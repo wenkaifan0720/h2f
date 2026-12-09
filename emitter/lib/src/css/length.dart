@@ -11,8 +11,9 @@ class Len {
 
   /// A length that reads the viewport through `min()`, `max()` or
   /// `clamp()`: [px] at the viewport the page is lowered at, [dart] the
-  /// same where the widget is built.
-  const Len.expr(this.px, this.dart) : share = null, vw = 0, vh = 0, keyword = null;
+  /// same where the widget is built. When [share] is non-null, [dart] is the
+  /// fixed/viewport offset added to [share] of the containing block.
+  const Len.expr(this.px, this.dart, [this.share]) : vw = 0, vh = 0, keyword = null;
 
   /// Dart for the length at the viewport the widget is built in, where it is
   /// more than px and shares of the viewport.
@@ -150,41 +151,92 @@ Len? parseLen(String? v) {
   return null;
 }
 
-/// Fold a linear CSS math expression (`+`, `-`, `*`, `/` with scalar factors)
-/// containing `%`, `px`, `vw`, `vh` into an exact [Len]. Returns null for
-/// non-linear `%` comparisons (`min(80%, 300px)`).
+/// Fold a linear CSS math expression (`+`, `-`, `*`, `/` with scalar factors,
+/// plus `%`-free `min()`/`max()`/`clamp()` viewport subexpressions) containing
+/// `%`, `px`, `vw`, `vh` into an exact [Len]. Returns null for non-linear `%`
+/// comparisons (`min(80%, 300px)`).
 Len? _tryLinearLen(_M e) {
-  ({double px, double share, double vw, double vh, bool hasShare, bool isNum, double numVal})? eval(_M m) {
+  String fixedDart(({double px, double vw, double vh, String? dart}) t) {
+    if (t.dart != null) return t.dart!;
+    final parts = <String>[
+      if (t.vw != 0) t.vw == 1 ? 'MediaQuery.sizeOf(context).width' : 'MediaQuery.sizeOf(context).width * ${_M._n(t.vw)}',
+      if (t.vh != 0) t.vh == 1 ? 'MediaQuery.sizeOf(context).height' : 'MediaQuery.sizeOf(context).height * ${_M._n(t.vh)}',
+      if (t.px != 0 || (t.vw == 0 && t.vh == 0)) _M._n(t.px),
+    ];
+    return parts.join(' + ').replaceAll('+ -', '- ');
+  }
+
+  ({double px, double share, double vw, double vh, String? dart, bool hasShare, bool isNum, double numVal})? eval(_M m) {
     if (m.op == null) {
       if (m.unit == '') {
-        return (px: 0, share: 0, vw: 0, vh: 0, hasShare: false, isNum: true, numVal: m.value);
+        return (px: 0, share: 0, vw: 0, vh: 0, dart: null, hasShare: false, isNum: true, numVal: m.value);
       }
       if (m.unit == '%') {
-        return (px: 0, share: m.value / 100, vw: 0, vh: 0, hasShare: true, isNum: false, numVal: 0);
+        return (px: 0, share: m.value / 100, vw: 0, vh: 0, dart: null, hasShare: true, isNum: false, numVal: 0);
       }
       if (m.unit == 'vw') {
-        return (px: 0, share: 0, vw: m.value / 100, vh: 0, hasShare: false, isNum: false, numVal: 0);
+        return (px: 0, share: 0, vw: m.value / 100, vh: 0, dart: null, hasShare: false, isNum: false, numVal: 0);
       }
       if (m.unit == 'vh') {
-        return (px: 0, share: 0, vw: 0, vh: m.value / 100, hasShare: false, isNum: false, numVal: 0);
+        return (px: 0, share: 0, vw: 0, vh: m.value / 100, dart: null, hasShare: false, isNum: false, numVal: 0);
       }
-      return (px: m.value, share: 0, vw: 0, vh: 0, hasShare: false, isNum: false, numVal: 0);
+      if (m.unit == 'vmin' || m.unit == 'vmax') {
+        return (
+          px: m.at(mathViewportWidth, mathViewportHeight),
+          share: 0,
+          vw: 0,
+          vh: 0,
+          dart: m.dart(),
+          hasShare: false,
+          isNum: false,
+          numVal: 0,
+        );
+      }
+      return (px: m.value, share: 0, vw: 0, vh: 0, dart: null, hasShare: false, isNum: false, numVal: 0);
     }
-    if (m.op == 'min' || m.op == 'max' || m.op == 'clamp') return null;
+    if (m.op == 'min' || m.op == 'max' || m.op == 'clamp') {
+      if (m.hasPercent || m.number) return null;
+      return (
+        px: m.at(mathViewportWidth, mathViewportHeight),
+        share: 0,
+        vw: 0,
+        vh: 0,
+        dart: m.viewport ? m.dart() : null,
+        hasShare: false,
+        isNum: false,
+        numVal: 0,
+      );
+    }
     final a = eval(m.args[0]);
     final b = eval(m.args[1]);
     if (a == null || b == null) return null;
     if (m.op == '+' || m.op == '-') {
       final sgn = m.op == '-' ? -1.0 : 1.0;
       if (a.isNum && b.isNum) {
-        return (px: 0, share: 0, vw: 0, vh: 0, hasShare: false, isNum: true, numVal: a.numVal + sgn * b.numVal);
+        return (px: 0, share: 0, vw: 0, vh: 0, dart: null, hasShare: false, isNum: true, numVal: a.numVal + sgn * b.numVal);
       }
       if (a.isNum != b.isNum) return null;
+      String? dart;
+      if (a.dart != null || b.dart != null) {
+        final aHasFixed = a.dart != null || a.px != 0 || a.vw != 0 || a.vh != 0;
+        final bHasFixed = b.dart != null || b.px != 0 || b.vw != 0 || b.vh != 0;
+        if (!aHasFixed && bHasFixed) {
+          final bd = fixedDart((px: b.px, vw: b.vw, vh: b.vh, dart: b.dart));
+          dart = sgn < 0 ? '-($bd)' : bd;
+        } else if (aHasFixed && !bHasFixed) {
+          dart = fixedDart((px: a.px, vw: a.vw, vh: a.vh, dart: a.dart));
+        } else if (aHasFixed && bHasFixed) {
+          final ad = fixedDart((px: a.px, vw: a.vw, vh: a.vh, dart: a.dart));
+          final bd = fixedDart((px: b.px, vw: b.vw, vh: b.vh, dart: b.dart));
+          dart = '($ad ${sgn < 0 ? '-' : '+'} $bd)';
+        }
+      }
       return (
         px: a.px + sgn * b.px,
         share: a.share + sgn * b.share,
-        vw: a.vw + sgn * b.vw,
-        vh: a.vh + sgn * b.vh,
+        vw: dart != null ? 0 : a.vw + sgn * b.vw,
+        vh: dart != null ? 0 : a.vh + sgn * b.vh,
+        dart: dart,
         hasShare: a.hasShare || b.hasShare,
         isNum: false,
         numVal: 0,
@@ -192,7 +244,7 @@ Len? _tryLinearLen(_M e) {
     }
     if (m.op == '*') {
       if (a.isNum && b.isNum) {
-        return (px: 0, share: 0, vw: 0, vh: 0, hasShare: false, isNum: true, numVal: a.numVal * b.numVal);
+        return (px: 0, share: 0, vw: 0, vh: 0, dart: null, hasShare: false, isNum: true, numVal: a.numVal * b.numVal);
       }
       final numSide = a.isNum ? a.numVal : (b.isNum ? b.numVal : null);
       final lenSide = a.isNum ? b : (b.isNum ? a : null);
@@ -202,6 +254,7 @@ Len? _tryLinearLen(_M e) {
         share: lenSide.share * numSide,
         vw: lenSide.vw * numSide,
         vh: lenSide.vh * numSide,
+        dart: lenSide.dart == null ? null : '(${_M._n(numSide)} * ${lenSide.dart})',
         hasShare: lenSide.hasShare,
         isNum: false,
         numVal: 0,
@@ -210,13 +263,14 @@ Len? _tryLinearLen(_M e) {
     if (m.op == '/') {
       if (!b.isNum || b.numVal == 0) return null;
       if (a.isNum) {
-        return (px: 0, share: 0, vw: 0, vh: 0, hasShare: false, isNum: true, numVal: a.numVal / b.numVal);
+        return (px: 0, share: 0, vw: 0, vh: 0, dart: null, hasShare: false, isNum: true, numVal: a.numVal / b.numVal);
       }
       return (
         px: a.px / b.numVal,
         share: a.share / b.numVal,
         vw: a.vw / b.numVal,
         vh: a.vh / b.numVal,
+        dart: a.dart == null ? null : '(${a.dart} / ${_M._n(b.numVal)})',
         hasShare: a.hasShare,
         isNum: false,
         numVal: 0,
@@ -227,6 +281,7 @@ Len? _tryLinearLen(_M e) {
 
   final r = eval(e);
   if (r == null || r.isNum) return null;
+  if (r.dart != null) return Len.expr(r.px, r.dart, r.hasShare ? r.share : null);
   return Len(r.px, r.hasShare ? r.share : null, r.vw, r.vh);
 }
 
@@ -250,6 +305,8 @@ class _M {
 
   bool get viewport =>
       op == null ? (unit == 'vw' || unit == 'vh' || unit == 'vmin' || unit == 'vmax') : args.any((a) => a.viewport);
+
+  bool get hasPercent => op == null ? unit == '%' : args.any((a) => a.hasPercent);
 
   /// Whether it is a number, not a length.
   bool get number => switch (op) {
@@ -439,12 +496,13 @@ String? percentLengthExpression(String? source, {required String basis}) {
   if (source == null) return null;
   final s = _expandEnv(source.trim().toLowerCase());
   if (!s.contains('%')) return null;
+  Len? parseArg(String arg) => parseLen(arg) ?? parseLen('calc($arg)');
   if (s.startsWith('clamp(') && s.endsWith(')')) {
     final args = splitCommas(s.substring(6, s.length - 1));
     if (args.length != 3) return null;
-    final lo = parseLen(args[0]);
-    final mid = parseLen(args[1]);
-    final hi = parseLen(args[2]);
+    final lo = parseArg(args[0]);
+    final mid = parseArg(args[1]);
+    final hi = parseArg(args[2]);
     if (lo != null && lo.isFixed && hi != null && hi.isFixed && mid != null && mid.keyword == null && mid.share != null) {
       return (preferred: mid, min: lo, max: hi);
     }
@@ -453,8 +511,8 @@ String? percentLengthExpression(String? source, {required String basis}) {
   if (s.startsWith('min(') && s.endsWith(')')) {
     final args = splitCommas(s.substring(4, s.length - 1));
     if (args.length != 2) return null;
-    final a = parseLen(args[0]);
-    final b = parseLen(args[1]);
+    final a = parseArg(args[0]);
+    final b = parseArg(args[1]);
     if (a == null || b == null || a.keyword != null || b.keyword != null) return null;
     if (a.share != null && b.isFixed) return (preferred: a, min: null, max: b);
     if (b.share != null && a.isFixed) return (preferred: b, min: null, max: a);
@@ -463,8 +521,8 @@ String? percentLengthExpression(String? source, {required String basis}) {
   if (s.startsWith('max(') && s.endsWith(')')) {
     final args = splitCommas(s.substring(4, s.length - 1));
     if (args.length != 2) return null;
-    final a = parseLen(args[0]);
-    final b = parseLen(args[1]);
+    final a = parseArg(args[0]);
+    final b = parseArg(args[1]);
     if (a == null || b == null || a.keyword != null || b.keyword != null) return null;
     if (a.share != null && b.isFixed) return (preferred: a, min: b, max: null);
     if (b.share != null && a.isFixed) return (preferred: b, min: a, max: null);

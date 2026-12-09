@@ -108,7 +108,14 @@ extension _Sizing on Emitter {
     // /states gh-pages e12: a 16 / 10 card link 1px over its ratio for the
     // shot inside).
     final shotRatio = tag == 'img' ? _natural[n]?.$3 : null;
-    if (shotRatio != null && shotRatio > 0 && !byRatio && h != null && h.share != null) {
+    // CSS Sizing 4 §5.1: a parent with a fixed height or stated `aspect-ratio`
+    // gives its block size definitely, so a `height: 100%` image fills that
+    // ratio rather than stretching the parent open to the photo's natural ratio.
+    final parentDefiniteH = ctx.tightH ||
+        (n.parent != null &&
+            ((_bb(n.parent!, 'height', horizontal: false)?.isFixed ?? false) ||
+                _statedRatio(n.parent!) != null));
+    if (shotRatio != null && shotRatio > 0 && !byRatio && h != null && h.share != null && !parentDefiniteH) {
       if (options.referenceOnly && !_allowChecked(n, 'ratio', 'C-RATIO', 'RatioBox', 'AspectRatio')) {
         _usesCssBox = true;
         content = _cssBox(
@@ -222,12 +229,20 @@ extension _Sizing on Emitter {
         }
       } else {
         _usesCssBox = true;
+        final fillReplacedOnly = _inFlow(n).isNotEmpty &&
+            _inFlow(n).every(
+              (k) =>
+                  (k is Run && k.text.trim().isEmpty) ||
+                  (k is Node && (k.tag == 'img' || k.tag == 'svg') && parseLen(k['height'])?.share != null),
+            );
         body = Call(
           'RatioBox',
           named: {
             'aspectRatio': nx(ratio!),
             'oneLine': _ratioOneLine(n),
-            'maxFloor': replaced || _clips(n) ? nx(0) : (ratioBounds?.$3 == null ? null : nx(ratioBounds!.$3!)),
+            'maxFloor': replaced || _clips(n) || fillReplacedOnly
+                ? nx(0)
+                : (ratioBounds?.$3 == null ? null : nx(ratioBounds!.$3!)),
             'child': body ?? Call('SizedBox'),
           },
         );
@@ -297,6 +312,24 @@ extension _Sizing on Emitter {
           },
           ctorConst: false,
         );
+      }
+      // CSS Values 4 §10.2: bounded percentage `max-width` (e.g. `min(88%, 640px)`).
+      if (maxW == null) {
+        if (_bbBounded(n, 'max-width', horizontal: true) case final bm? when bm.preferred.share != null) {
+          if (bm.max != null && bm.max!.isFixed && bm.min == null && !bm.preferred.viewport) {
+            _usesCssBox = true;
+            body = Call(
+              'FractionalConstraints',
+              named: {
+                'maxFactor': nx(bm.preferred.share!),
+                'maxOffset': bm.preferred.px == 0 ? null : nx(bm.preferred.px),
+                'otherMaxFactor': const Lit('0'),
+                'otherMaxOffset': _lenX(bm.max!),
+                'child': body,
+              },
+            );
+          }
+        }
       }
     }
     return body ?? Call('SizedBox');

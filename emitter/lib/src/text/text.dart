@@ -938,14 +938,23 @@ extension _Text on Emitter {
     final face = _face(t);
     final size = px(t['font-size']) ?? 16;
     final spacing = px(t['letter-spacing']) ?? 0;
+    // CSS Text 3 §5.2: `word-break: break-all` and `overflow-wrap: anywhere`
+    // allow soft wrap opportunities between typographic characters, so the
+    // min-content inline size is the widest single character, not the word.
+    final breakAnywhere = t['word-break'] == 'break-all' || t['overflow-wrap'] == 'anywhere';
     var widest = 0.0;
     for (final word in s.split(RegExp(r'\s+'))) {
       var w = 0.0;
       for (final cp in word.runes) {
         final adv = face == null ? null : glyphAdvance(face.file, cp);
-        w += (adv == null ? size * 0.6 : adv.$1 * size / adv.$2) + spacing;
+        final cw = (adv == null ? size * 0.6 : adv.$1 * size / adv.$2) + spacing;
+        if (breakAnywhere) {
+          if (cw > widest) widest = cw;
+        } else {
+          w += cw;
+        }
       }
-      if (w > widest) widest = w;
+      if (!breakAnywhere && w > widest) widest = w;
     }
     return widest;
   }

@@ -164,7 +164,7 @@ extension _Images on Emitter {
     if (!options.referenceOnly && !_hasVisibleSvgGeometry(markup)) {
       return null;
     }
-    markup = _svgFontFamilies(_unfilledLines(_dashedCircles(markup)));
+    markup = _svgFontFamilies(_unfilledLines(_dashedCircles(_svgRgbaToOpacity(markup))));
     if (!options.referenceOnly) markup = _minifySvg(markup);
     final name = _svgs.putIfAbsent(markup, () => '_svg${_svgs.length}');
     final open = RegExp(r'<svg\b[^>]*>').firstMatch(markup)?[0] ?? '';
@@ -222,6 +222,91 @@ extension _Images on Emitter {
       },
       ctorConst: false,
     );
+  }
+
+  /// SVG 1.1 / `flutter_svg` (`vector_graphics_compiler`) compatibility: split
+  /// CSS `rgba(r, g, b, a)` / `rgb(r g b / a)` on `stop-color`, `fill`, and
+  /// `stroke` (when `a < 1`) into `rgb(r, g, b)` plus the paired `*-opacity`
+  /// attribute (multiplying with any existing opacity attribute).
+  static String _svgRgbaToOpacity(String markup) {
+    if (!markup.contains('rgba(') && !markup.contains('/')) return markup;
+    final colorRx = RegExp(
+      r'rgba?\(\s*(\d{1,3})\s*[,\s]\s*(\d{1,3})\s*[,\s]\s*(\d{1,3})\s*[,/]\s*([0-9.]+%?)\s*\)',
+      caseSensitive: false,
+    );
+    double? parseAlpha(String raw) {
+      final pct = raw.endsWith('%');
+      final v = double.tryParse(pct ? raw.substring(0, raw.length - 1) : raw);
+      if (v == null) return null;
+      return (pct ? v / 100.0 : v).clamp(0.0, 1.0);
+    }
+
+    String fmtAlpha(double a) {
+      if (a <= 0) return '0';
+      if (a >= 1) return '1';
+      final s = a.toStringAsFixed(4).replaceAll(RegExp(r'0+$'), '').replaceAll(RegExp(r'\.$'), '');
+      return s.isEmpty ? '0' : s;
+    }
+
+    const pairs = [('stop-color', 'stop-opacity'), ('fill', 'fill-opacity'), ('stroke', 'stroke-opacity')];
+    return markup.replaceAllMapped(RegExp(r'''<[a-zA-Z][\w:.-]*(?:[^>"']|"[^"]*"|'[^']*')*>'''), (tm) {
+      var tag = tm[0]!;
+      if (!tag.contains('rgba(') && !tag.contains('rgb(')) return tag;
+      for (final (colorAttr, opAttr) in pairs) {
+        final attrRx = RegExp('''(\\s+$colorAttr\\s*=\\s*)(["'])([^"']*)\\2''', caseSensitive: false);
+        final m = attrRx.firstMatch(tag);
+        if (m == null) continue;
+        final cm = colorRx.firstMatch(m[3]!);
+        if (cm == null) continue;
+        final alpha = parseAlpha(cm[4]!);
+        if (alpha == null || alpha >= 1.0) continue;
+        final rgb = 'rgb(${cm[1]}, ${cm[2]}, ${cm[3]})';
+        final opRx = RegExp('''(\\s+$opAttr\\s*=\\s*)(["'])([^"']*)\\2''', caseSensitive: false);
+        final om = opRx.firstMatch(tag);
+        if (om != null) {
+          final prev = double.tryParse(om[3]!.trim()) ?? 1.0;
+          tag = tag.replaceRange(m.start, m.end, '${m[1]}${m[2]}$rgb${m[2]}');
+          tag = tag.replaceFirstMapped(opRx, (o) => '${o[1]}${o[2]}${fmtAlpha(prev * alpha)}${o[2]}');
+        } else {
+          tag = tag.replaceRange(m.start, m.end, '${m[1]}${m[2]}$rgb${m[2]} $opAttr="${fmtAlpha(alpha)}"');
+        }
+      }
+      // Also handle inline `style="...stop-color: rgba(...)..."`.
+      final styleRx = RegExp(r'''(\s+style\s*=\s*)(["'])([^"']*)\2''', caseSensitive: false);
+      final sm = styleRx.firstMatch(tag);
+      if (sm != null && (sm[3]!.contains('rgba(') || sm[3]!.contains('/'))) {
+        final decls = [for (final d in sm[3]!.split(';')) if (d.trim().isNotEmpty) d.trim()];
+        final map = <String, String>{};
+        final order = <String>[];
+        for (final d in decls) {
+          final colon = d.indexOf(':');
+          if (colon <= 0) continue;
+          final k = d.substring(0, colon).trim().toLowerCase();
+          final v = d.substring(colon + 1).trim();
+          if (!map.containsKey(k)) order.add(k);
+          map[k] = v;
+        }
+        var changed = false;
+        for (final (colorAttr, opAttr) in pairs) {
+          final v = map[colorAttr];
+          if (v == null) continue;
+          final cm = colorRx.firstMatch(v);
+          if (cm == null) continue;
+          final alpha = parseAlpha(cm[4]!);
+          if (alpha == null || alpha >= 1.0) continue;
+          map[colorAttr] = 'rgb(${cm[1]}, ${cm[2]}, ${cm[3]})';
+          final prev = double.tryParse(map[opAttr] ?? '') ?? 1.0;
+          if (!map.containsKey(opAttr)) order.add(opAttr);
+          map[opAttr] = fmtAlpha(prev * alpha);
+          changed = true;
+        }
+        if (changed) {
+          final next = [for (final k in order) '$k:${map[k]}'].join(';');
+          tag = tag.replaceRange(sm.start, sm.end, '${sm[1]}${sm[2]}$next${sm[2]}');
+        }
+      }
+      return tag;
+    });
   }
 
   /// SVG 2 §11.1.2 and CSS Fonts 4 §5. The vector renderer accepts one

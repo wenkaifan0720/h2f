@@ -70,8 +70,12 @@ extension _Flow on Emitter {
   /// An atomic inline: one unbreakable box on a line (CSS 2.1 9.2.2).
   bool _atomic(Node k) {
     final d = _display(k);
-    return const {'inline-block', 'inline-flex', 'inline-grid'}.contains(d) ||
-        ((k.tag == 'svg' || k.tag == 'img') && d == 'inline');
+    return const {'inline-block', 'inline-flex', 'inline-grid', 'ruby'}.contains(d) ||
+        ((k.tag == 'svg' || k.tag == 'img') && d == 'inline') ||
+        (d == 'inline' &&
+            k['position'] == 'relative' &&
+            k.kids.any((c) => c is Node && _isAbs(c)) &&
+            (_unbreakable(k) || Emitter._textOf(k).trim().split(RegExp(r'\s+')).length <= 1));
   }
 
   /// Content of a line: text, inline boxes round inline content, atomic
@@ -252,6 +256,7 @@ extension _Flow on Emitter {
             'Align',
             named: {
               'alignment': Lit(alignName),
+              'widthFactor': tightW ? null : const Lit('1'),
               'heightFactor': tightH ? null : const Lit('1'),
               'child': inline,
             },
@@ -1573,7 +1578,8 @@ extension _Flow on Emitter {
   }
 
   X _buildPlainChild(Node k, double top, double bottom, {bool forceFillW = false, bool tightH = false}) {
-    final centred = _centredMax(k);
+    final boundedMax = _centredBoundedMax(k);
+    final centred = boundedMax != null || _centredMax(k);
     final w = parseLen(k['width']), maxW = parseLen(k['max-width']);
     final fullShare = w != null && w.share == 1 && w.px == 0 && !w.viewport;
     final pctShare = !options.referenceOnly && w != null && w.share != null && w.share! > 0 && w.share! < 1 && w.px == 0 && !w.viewport;
@@ -1665,6 +1671,25 @@ extension _Flow on Emitter {
           'child': child,
         },
       );
+    } else if (boundedMax != null) {
+      child = Call(
+        'ConstrainedBox',
+        named: {
+          'constraints': Call('BoxConstraints', named: {'maxWidth': _lenX(boundedMax.maxW)}),
+          'child': child,
+        },
+        ctorConst: false,
+      );
+      child = Call('Center', named: {'child': child});
+      if (boundedMax.halfGutter case final hg?) {
+        child = Call(
+          'Padding',
+          named: {
+            'padding': Call('EdgeInsets.symmetric', named: {'horizontal': _lenX(hg)}),
+            'child': child,
+          },
+        );
+      }
     } else if (centred || alignCenter) {
       child = Call('Center', named: {'child': child});
     } else if (hasFixedW) {
@@ -1686,6 +1711,38 @@ extension _Flow on Emitter {
       );
     }
     return child;
+  }
+
+  /// Centered `width: min(100% - X, MAX); margin-left: auto; margin-right: auto;`
+  /// (with `X >= 0` fixed/viewport and `MAX` fixed), lowered idiomatically as
+  /// horizontal gutter `Padding` + `Center` + `ConstrainedBox(maxWidth: MAX)`.
+  ({Len maxW, Len? halfGutter})? _centredBoundedMax(Node k) {
+    if (options.referenceOnly) return null;
+    if (k['margin-left'] != 'auto' || k['margin-right'] != 'auto') return null;
+    final bw = _bbBounded(k, 'width', horizontal: true);
+    if (bw == null || bw.min != null || bw.max == null || !bw.max!.isFixed) return null;
+    final pref = bw.preferred;
+    if (pref.share == null || (pref.share! - 1.0).abs() > 1e-6) return null;
+    final minW = parseLen(k['min-width']);
+    if (minW != null && !minW.isZero && !minW.isAuto) return null;
+    final ownMax = _bb(k, 'max-width', horizontal: true);
+    if (k['max-width'] != null && ownMax == null) return null;
+    if (ownMax != null && !ownMax.isFixed && !ownMax.isAuto && ownMax.keyword != 'none') return null;
+    var cap = bw.max!;
+    if (ownMax != null && ownMax.isPx && cap.isPx && ownMax.px < cap.px) cap = ownMax;
+    if (pref.px > 0.01) return null;
+    Len? halfGutter;
+    if (pref.dart != null) {
+      final raw = pref.dart!.trim();
+      final posExpr = raw.startsWith('-(') && raw.endsWith(')') ? raw.substring(2, raw.length - 1) : '-($raw)';
+      halfGutter = Len.expr(math.max(0.0, -pref.px / 2), 'math.max<double>(0, ($posExpr) / 2)');
+    } else if (pref.vw != 0 || pref.vh != 0) {
+      if (pref.vw > 0 || pref.vh > 0) return null;
+      halfGutter = Len(-pref.px / 2, null, -pref.vw / 2, -pref.vh / 2);
+    } else if (pref.px < -0.01) {
+      halfGutter = Len(-pref.px / 2);
+    }
+    return (maxW: cap, halfGutter: halfGutter);
   }
 
   /// `max-width` and `margin: 0 auto` on a box of `auto` (or `100%` in plain
@@ -1763,8 +1820,11 @@ extension _Flow on Emitter {
       return 'a replaced item or control';
     }
     if (top < 0 || bottom < 0) return 'a negative margin';
-    if (!_centredMax(k)) {
+    if (_centredBoundedMax(k) == null && !_centredMax(k)) {
       final w = parseLen(k['width']), minW = parseLen(k['min-width']), maxW = parseLen(k['max-width']);
+      if (k['width'] != null && w == null) return 'an item of a bounded percentage width';
+      if (k['max-width'] != null && maxW == null) return 'an item with a bounded percentage max-width';
+      if (k['min-width'] != null && minW == null) return 'an item with a bounded percentage min-width';
       final fullShare = w != null && w.share == 1 && w.px == 0 && !w.viewport;
       final pctShare = w != null && w.share != null && w.share! > 0 && w.share! < 1 && w.px == 0 && !w.viewport && (maxW == null || maxW.keyword == 'none');
       final fitW = !options.referenceOnly && w != null && (w.keyword == 'fit-content' || w.keyword == '-webkit-fit-content');

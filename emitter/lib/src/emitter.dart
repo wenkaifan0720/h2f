@@ -1574,7 +1574,7 @@ class Emitter {
     final f = horizontal ? (_padding(n) + _border(n)).h : (_padding(n) + _border(n)).v;
     Len adjust(Len l) {
       if (_borderBox(n)) return l.isPx && l.px < f ? Len(f) : l;
-      if (l.dart case final d?) return Len.expr(l.px + f, f == 0 ? d : '$d + ${fmt(f)}');
+      if (l.dart case final d?) return Len.expr(l.px + f, f == 0 ? d : '($d + ${fmt(f)})', l.share);
       return Len(l.px + f, l.share, l.vw, l.vh);
     }
 
@@ -1792,6 +1792,8 @@ class Emitter {
         content = _grid(n);
       } else if (display == 'table' || display == 'inline-table') {
         content = _table(n, tightW: tightW);
+      } else if (display == 'ruby') {
+        content = _ruby(n);
       } else {
         content = _flow(n, tightW: tightW, tightH: tightH);
         if (content != null && _onBaseline(n) && _withoutFlowBaseline(n)) {
@@ -2815,6 +2817,62 @@ class Emitter {
       return (_alignment(lx.share == null ? -1 : 2 * fx - 1, ly.share == null ? -1 : 2 * fy - 1), origin);
     }
     return (alignment, origin);
+  }
+
+  /// CSS Ruby Layout 1: renders `<ruby>` base + `<rt>` annotation pairs inline
+  /// with each `<rt>` stacked centered above its base run, skipping `<rp>`.
+  X? _ruby(Node n) {
+    final pairs = <(List<Kid>, Node?)>[];
+    var curBase = <Kid>[];
+    for (final k in n.kids) {
+      if (k is Node && _display(k) == 'none') continue;
+      if (k is Node && (k.tag == 'rt' || _display(k) == 'ruby-text')) {
+        pairs.add((curBase, k));
+        curBase = <Kid>[];
+      } else {
+        curBase.add(k);
+      }
+    }
+    if (curBase.isNotEmpty && curBase.any((k) => k is Node || (k as Run).text.trim().isNotEmpty)) {
+      pairs.add((curBase, null));
+    }
+    if (pairs.isEmpty) return null;
+    final cells = <X>[];
+    for (final (baseKids, rtNode) in pairs) {
+      final hasBase = baseKids.any((k) => k is Node || (k as Run).text.trim().isNotEmpty);
+      final baseW = hasBase ? _text(n, baseKids) : null;
+      final rtW = rtNode == null ? null : _box(rtNode, const Ctx(Parent.column));
+      if (baseW != null && rtW != null) {
+        cells.add(
+          Call(
+            'Column',
+            named: {
+              'mainAxisSize': const Lit('MainAxisSize.min'),
+              'crossAxisAlignment': const Lit('CrossAxisAlignment.center'),
+              'children': ListX([rtW, baseW]),
+            },
+          ),
+        );
+      } else if (baseW != null) {
+        cells.add(baseW);
+      } else if (rtW != null) {
+        cells.add(rtW);
+      }
+    }
+    if (cells.isEmpty) return null;
+    final X inner = cells.length == 1
+        ? cells.single
+        : Call(
+            'Row',
+            named: {
+              'mainAxisSize': const Lit('MainAxisSize.min'),
+              'crossAxisAlignment': const Lit('CrossAxisAlignment.end'),
+              'children': ListX(cells),
+            },
+          );
+    // Align inline `<ruby>` on its base text's baseline (bottom child), not `<rt>`'s.
+    _usesCssBox = true;
+    return Call('LastBaseline', named: {'child': inner});
   }
 
   /// A table (CSS 2.1 17, css-tables-3) as css_box's [TableBox]: each row

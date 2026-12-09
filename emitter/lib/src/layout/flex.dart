@@ -801,7 +801,8 @@ extension _Flex on Emitter {
   X? _cellPx(Len? l) {
     if (l == null || l.keyword != null) return null;
     if (l.isFixed) return _lenX(l);
-    return l.px != 0 && l.vw == 0 && l.vh == 0 && l.dart == null ? nx(l.px) : null;
+    if (l.dart != null || l.vw != 0 || l.vh != 0) return _lenX(l);
+    return l.px != 0 ? nx(l.px) : null;
   }
 
   /// A `Row` or `Column` with `spacing`, where it provably lays out as the
@@ -924,6 +925,7 @@ extension _Flex on Emitter {
       'Align',
       named: {
         'alignment': Lit(alignment),
+        if (!inner.tightW) 'widthFactor': nx(1),
         if (!nHasH) 'heightFactor': nx(1),
         'child': child,
       },

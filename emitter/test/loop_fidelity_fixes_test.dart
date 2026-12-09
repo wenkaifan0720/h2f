@@ -20,6 +20,7 @@
 library;
 
 import 'package:h2f/h2f.dart';
+import 'package:h2f/src/css/length.dart';
 import 'package:h2f/src/defaults.dart';
 import 'package:h2f/src/form_controls.dart';
 import 'package:test/test.dart';
@@ -615,5 +616,306 @@ void main() {
     );
     expect(code, contains('FlexCell('));
     expect(code, contains('IntrinsicHeight('));
+  });
+
+  test('parseBoundedPercentLen parses min(100% - X, MAX) including nested viewport clamp()', () {
+    mathViewportWidth = 1440;
+    mathViewportHeight = 900;
+    final simple = parseBoundedPercentLen('min(100% - 40px, 1240px)');
+    expect(simple, isNotNull);
+    expect(simple!.preferred.share, closeTo(1.0, 1e-6));
+    expect(simple.preferred.px, closeTo(-40.0, 1e-6));
+    expect(simple.max?.px, closeTo(1240.0, 1e-6));
+
+    final flipped = parseBoundedPercentLen('min(1340px, 100% - 40px)');
+    expect(flipped, isNotNull);
+    expect(flipped!.preferred.share, closeTo(1.0, 1e-6));
+    expect(flipped.preferred.px, closeTo(-40.0, 1e-6));
+    expect(flipped.max?.px, closeTo(1340.0, 1e-6));
+
+    final vp = parseBoundedPercentLen('min(100% - (2 * clamp(16px, 4vw, 40px)), 1240px)');
+    expect(vp, isNotNull);
+    expect(vp!.preferred.share, closeTo(1.0, 1e-6));
+    expect(vp.preferred.px, closeTo(-80.0, 1e-6));
+    expect(vp.preferred.dart, contains('.clamp(16, 40)'));
+    expect(vp.max?.px, closeTo(1240.0, 1e-6));
+  });
+
+  test('centered width: min(100% - 40px, 1240px) emits gutter Padding + Center + ConstrainedBox', () {
+    final code = _emit({
+      'id': 'e0',
+      'tag': 'div',
+      'style': {'display': 'block', 'width': '1440px'},
+      'children': [
+        {
+          'id': 'shell',
+          'tag': 'div',
+          'style': {
+            'display': 'block',
+            'width': 'min(100% - 40px, 1240px)',
+            'margin-left': 'auto',
+            'margin-right': 'auto',
+          },
+          'children': [
+            {'text': 'Centered content'},
+          ],
+        },
+      ],
+    }, width: 1440);
+    expect(code, contains('maxWidth: 1240'));
+    expect(code, contains('alignment: .center'));
+    expect(code, contains('horizontal: 20'));
+  });
+
+  test('SVG stop-color/fill rgba() splits alpha into SVG 1.1 stop-opacity/fill-opacity', () {
+    final code = _emit({
+      'id': 'e0',
+      'tag': 'div',
+      'style': {'display': 'block', 'width': '300px'},
+      'children': [
+        {
+          'id': 'arch',
+          'tag': 'svg',
+          'style': {'display': 'block', 'width': '100px', 'height': '100px'},
+          'svg':
+              '<svg viewBox="0 0 100 100" xmlns="http://www.w3.org/2000/svg"><defs><radialGradient id="g"><stop offset="0" stop-color="rgba(240, 190, 92, 0.62)"/><stop offset="1" stop-color="rgba(224, 162, 58, 0)"/></radialGradient></defs><rect width="100" height="100" fill="url(#g)"/><circle cx="50" cy="50" r="10" fill="rgba(10, 20, 30, 0.5)" fill-opacity="0.5"/></svg>',
+          'children': const [],
+        },
+      ],
+    });
+    expect(code, contains('stop-opacity="0.62"'));
+    expect(code, contains('stop-opacity="0"'));
+    expect(code, contains('fill-opacity="0.25"'));
+    expect(code, isNot(contains('rgba(')));
+  });
+
+  test('height: 100% img inside aspect-ratio parent does not wrap in natural AspectRatio', () {
+    final code = _emit({
+      'id': 'e0',
+      'tag': 'div',
+      'style': {'display': 'block', 'width': '720px'},
+      'children': [
+        {
+          'id': 'fig',
+          'tag': 'figure',
+          'style': {'display': 'block', 'width': '100%', 'aspect-ratio': '4 / 3', 'position': 'relative'},
+          'children': [
+            {
+              'id': 'pic',
+              'tag': 'img',
+              'natural': {'width': 800, 'height': 800},
+              'attrs': {'src': 'data:image/png;base64,iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mNk+A8AAQUBAScY42YAAAAASUVORK5CYII='},
+              'style': {'display': 'block', 'width': '100%', 'height': '100%', 'object-fit': 'cover'},
+              'children': const [],
+            },
+            {
+              'id': 'cap',
+              'tag': 'figcaption',
+              'style': {'display': 'block', 'position': 'absolute', 'left': '12px', 'bottom': '12px'},
+              'children': [
+                {'text': 'Caption'},
+              ],
+            },
+          ],
+        },
+      ],
+    }, width: 720);
+    // Parent figure uses 4/3 ratio, while child 800x800 img must NOT emit AspectRatio(aspectRatio: 1).
+    expect(code, isNot(contains('AspectRatio(aspectRatio: 1,')));
+  });
+
+  test('inline-block button with align-content: center inside Wrap emits Align with widthFactor: 1', () {
+    final code = _emit({
+      'id': 'e0',
+      'tag': 'div',
+      'style': {'display': 'block', 'width': '600px'},
+      'children': [
+        {
+          'id': 'chips',
+          'tag': 'div',
+          'style': {'display': 'flex', 'flex-wrap': 'wrap', 'column-gap': '8px', 'row-gap': '8px'},
+          'children': [
+            {
+              'id': 'b1',
+              'tag': 'button',
+              'style': {
+                'display': 'inline-block',
+                'align-content': 'center',
+                'min-height': '36px',
+                'padding-left': '14px',
+                'padding-right': '14px',
+                'text-align': 'center',
+              },
+              'children': [
+                {'text': 'Collection code'},
+              ],
+            },
+          ],
+        },
+      ],
+    }, width: 600);
+    expect(code, contains('Wrap('));
+    expect(code, contains('widthFactor: 1'));
+  });
+
+  test('word-break: break-all text inside flex row stays Flexible instead of OverflowBox(maxWidth: infinity)', () {
+    final code = _emit({
+      'id': 'e0',
+      'tag': 'div',
+      'style': {'display': 'block', 'width': '350px'},
+      'text': {'font-size': '53px', 'line-height': '62px', 'color': 'rgb(255, 255, 255)'},
+      'children': [
+        {
+          'id': 'row',
+          'tag': 'div',
+          'style': {'display': 'flex', 'width': '326px'},
+          'children': [
+            {
+              'id': 'email',
+              'tag': 'div',
+              'style': {'display': 'block', 'word-break': 'break-all'},
+              'text': {
+                'font-size': '53px',
+                'line-height': '62px',
+                'word-break': 'break-all',
+                'overflow-wrap': 'anywhere',
+                'color': 'rgb(255, 255, 255)',
+              },
+              'children': [
+                {'text': 'eli.navarro@icloud.com'},
+              ],
+            },
+          ],
+        },
+      ],
+    }, width: 350);
+    expect(code, contains('Flexible('));
+    expect(code, isNot(contains("OverflowBox(alignment: .topLeft, minWidth: 0, maxWidth: double.infinity, fit: .deferToChild, child: IntrinsicHeight")));
+  });
+
+  test('CSS ruby renders rt above base inline and skips display: none rp', () {
+    final code = _emit({
+      'id': 'e0',
+      'tag': 'div',
+      'style': {'display': 'block', 'width': '400px'},
+      'children': [
+        {
+          'id': 'h1',
+          'tag': 'h1',
+          'style': {'display': 'block'},
+          'children': [
+            {'text': 'カフェで'},
+            {
+              'id': 'r1',
+              'tag': 'ruby',
+              'style': {'display': 'ruby'},
+              'children': [
+                {'text': '注'},
+                {
+                  'id': 'rp1',
+                  'tag': 'rp',
+                  'style': {'display': 'none'},
+                  'children': [
+                    {'text': '('},
+                  ],
+                },
+                {
+                  'id': 'rt1',
+                  'tag': 'rt',
+                  'style': {'display': 'ruby-text'},
+                  'children': [
+                    {'text': 'ちゅう'},
+                  ],
+                },
+              ],
+            },
+            {'text': 'する'},
+          ],
+        },
+      ],
+    }, width: 400);
+    expect(code, contains('InlineAtom('));
+    expect(code, contains('LastBaseline('));
+    expect(code, contains('ちゅう'));
+    expect(code, isNot(contains("'('")));
+  });
+
+  test('aspect-ratio box with only height: 100% img in-flow sets RatioBox maxFloor: 0', () {
+    final code = _emit({
+      'id': 'e0',
+      'tag': 'div',
+      'style': {'display': 'block', 'width': '720px'},
+      'children': [
+        {
+          'id': 'fig',
+          'tag': 'figure',
+          'style': {'display': 'block', 'width': '100%', 'aspect-ratio': '4 / 3', 'position': 'relative'},
+          'children': [
+            {
+              'id': 'pic',
+              'tag': 'img',
+              'natural': {'width': 800, 'height': 800},
+              'attrs': {'src': 'data:image/png;base64,iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mNk+A8AAQUBAScY42YAAAAASUVORK5CYII='},
+              'style': {'display': 'block', 'width': '100%', 'height': '100%', 'object-fit': 'cover'},
+              'children': const [],
+            },
+            {
+              'id': 'cap',
+              'tag': 'figcaption',
+              'style': {'display': 'block', 'position': 'absolute', 'left': '12px', 'bottom': '12px'},
+              'children': [
+                {'text': 'Caption'},
+              ],
+            },
+          ],
+        },
+      ],
+    }, width: 720);
+    expect(code, contains('RatioBox('));
+    expect(code, contains('maxFloor: 0'));
+  });
+
+  test('position: relative unbreakable inline span with absolute accent stays inline inside InlineFlow', () {
+    final code = _emit({
+      'id': 'e0',
+      'tag': 'div',
+      'style': {'display': 'block', 'width': '600px'},
+      'children': [
+        {
+          'id': 'h1',
+          'tag': 'h1',
+          'style': {'display': 'block'},
+          'children': [
+            {'text': 'A good walk, with a '},
+            {
+              'id': 'em',
+              'tag': 'em',
+              'style': {'display': 'inline', 'position': 'relative', 'text-wrap-mode': 'nowrap'},
+              'children': [
+                {'text': 'friend'},
+                {
+                  'id': 'u',
+                  'tag': 'span',
+                  'style': {
+                    'display': 'block',
+                    'position': 'absolute',
+                    'left': '0px',
+                    'bottom': '-4px',
+                    'width': '100%',
+                    'height': '4px',
+                    'background-color': 'rgb(200, 100, 50)',
+                  },
+                  'children': const [],
+                },
+              ],
+            },
+            {'text': ' they already know.'},
+          ],
+        },
+      ],
+    }, width: 600);
+    expect(code, contains('InlineFlow('));
+    expect(code, contains('InlineAtom('));
+    expect(code, contains('friend'));
   });
 }
