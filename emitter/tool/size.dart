@@ -18,7 +18,6 @@ import 'dart:io';
 import 'dart:math' as math;
 
 import 'package:h2f/h2f.dart';
-import 'package:h2f/src/defaults.dart' show cssBoxNames;
 
 final _fixtures = Platform.environment['H2F_FIXTURES'] ?? 'scratch/fixtures';
 

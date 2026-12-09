@@ -455,10 +455,10 @@ class Stage8Printer {
     // Package barrel export.
     files['lib/$packageName.dart'] = "export 'src/${prog.screenFileStem}.dart' show ${prog.screenClassName};\n";
 
-    // pubspec.yaml (with path dependency to css_box when supplied).
+    // pubspec.yaml (with path dependency to css_box when supplied, else pub.dev).
     final cssBoxDep = cssBoxPath != null
         ? '  css_box:\n    path: $cssBoxPath\n'
-        : '  css_box:\n    path: ../css_box\n';
+        : '  css_box: ^0.1.4\n';
     files['pubspec.yaml'] = '''name: $packageName
 publish_to: none
 environment:

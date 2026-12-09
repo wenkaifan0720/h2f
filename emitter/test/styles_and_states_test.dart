@@ -142,13 +142,10 @@ void main() {
     final dir = Directory.systemTemp.createTempSync('h2f_split_styles_');
     addTearDown(() => dir.deleteSync(recursive: true));
     final page = Page.fromJson(_cardStatePage(), id: 'card-demo');
-    final cssBox = '${Directory.current.parent.path}/third_party/css_box';
     writePackage(
       [page],
       dir.path,
       name: 'split_styles_test',
-      cssBox: cssBox,
-      cssBoxPath: cssBox,
       options: const Options(referenceOnly: true, sourceShapeOnly: true, states: true, splitStyles: true),
     );
 
@@ -251,13 +248,10 @@ void main() {
 
     final dir = Directory.systemTemp.createTempSync('h2f_stateful_loop_');
     addTearDown(() => dir.deleteSync(recursive: true));
-    final cssBox = '${Directory.current.parent.path}/third_party/css_box';
     writePackage(
       [page],
       dir.path,
       name: 'stateful_loop_test',
-      cssBox: cssBox,
-      cssBoxPath: cssBox,
       options: const Options(referenceOnly: true, sourceShapeOnly: true, states: true, splitStyles: true),
     );
 
@@ -315,13 +309,10 @@ void main() {
 
     final dir = Directory.systemTemp.createTempSync('h2f_bg_pic_');
     addTearDown(() => dir.deleteSync(recursive: true));
-    final cssBox = '${Directory.current.parent.path}/third_party/css_box';
     writePackage(
       [page],
       dir.path,
       name: 'bg_pic_test',
-      cssBox: cssBox,
-      cssBoxPath: cssBox,
       options: const Options(referenceOnly: true, sourceShapeOnly: true, states: true, splitStyles: true),
     );
 
@@ -439,13 +430,10 @@ void main() {
 
     final dir = Directory.systemTemp.createTempSync('h2f_sel_tabs_');
     addTearDown(() => dir.deleteSync(recursive: true));
-    final cssBox = '${Directory.current.parent.path}/third_party/css_box';
     writePackage(
       [page],
       dir.path,
       name: 'sel_tabs_test',
-      cssBox: cssBox,
-      cssBoxPath: cssBox,
       options: const Options(referenceOnly: true, sourceShapeOnly: true, states: true, splitStyles: true),
     );
 
@@ -865,13 +853,10 @@ void main() {
 
     final dir = Directory.systemTemp.createTempSync('h2f_wave12_');
     addTearDown(() => dir.deleteSync(recursive: true));
-    final cssBox = '${Directory.current.parent.path}/third_party/css_box';
     writePackage(
       [page],
       dir.path,
       name: 'wave12_test',
-      cssBox: cssBox,
-      cssBoxPath: cssBox,
       options: const Options(plain: true, sourceShapeOnly: true, states: true, splitStyles: true),
     );
 
@@ -1040,13 +1025,10 @@ void main() {
 
     final dir = Directory.systemTemp.createTempSync('h2f_wave13_');
     addTearDown(() => dir.deleteSync(recursive: true));
-    final cssBox = '${Directory.current.parent.path}/third_party/css_box';
     writePackage(
       [page],
       dir.path,
       name: 'wave13_test',
-      cssBox: cssBox,
-      cssBoxPath: cssBox,
       options: const Options(plain: true, sourceShapeOnly: true, states: true, splitStyles: true),
     );
 
@@ -1458,13 +1440,10 @@ void main() {
 
     final dir = Directory.systemTemp.createTempSync('h2f_wave14_');
     addTearDown(() => dir.deleteSync(recursive: true));
-    final cssBox = '${Directory.current.parent.path}/third_party/css_box';
     writePackage(
       [localPage, chartPage],
       dir.path,
       name: 'wave14_test',
-      cssBox: cssBox,
-      cssBoxPath: cssBox,
       options: const Options(plain: true, sourceShapeOnly: true, states: true, splitStyles: true),
     );
 
@@ -1940,13 +1919,10 @@ void main() {
 
     final dir = Directory.systemTemp.createTempSync('h2f_wave15_');
     addTearDown(() => dir.deleteSync(recursive: true));
-    final cssBox = '${Directory.current.parent.path}/third_party/css_box';
     writePackage(
       [page],
       dir.path,
       name: 'wave15_test',
-      cssBox: cssBox,
-      cssBoxPath: cssBox,
       options: const Options(plain: true, sourceShapeOnly: true, states: true, splitStyles: true),
     );
 
@@ -2350,13 +2326,10 @@ void main() {
 
     final dir = Directory.systemTemp.createTempSync('h2f_wave16_');
     addTearDown(() => dir.deleteSync(recursive: true));
-    final cssBox = '${Directory.current.parent.path}/third_party/css_box';
     writePackage(
       [page],
       dir.path,
       name: 'wave16_test',
-      cssBox: cssBox,
-      cssBoxPath: cssBox,
       options: const Options(plain: true, sourceShapeOnly: true, states: true, splitStyles: true),
     );
 
@@ -2596,13 +2569,10 @@ void main() {
 
       final dir = Directory.systemTemp.createTempSync('h2f_wave19_');
       addTearDown(() => dir.deleteSync(recursive: true));
-      final cssBox = '${Directory.current.parent.path}/third_party/css_box';
       writePackage(
         [page],
         dir.path,
         name: 'wave19_test',
-        cssBox: cssBox,
-        cssBoxPath: cssBox,
         options: const Options(plain: true, sourceShapeOnly: true, states: true, splitStyles: true),
       );
 
@@ -2835,13 +2805,10 @@ void main() {
 
       final dir = Directory.systemTemp.createTempSync('h2f_wave21_');
       addTearDown(() => dir.deleteSync(recursive: true));
-      final cssBox = '${Directory.current.parent.path}/third_party/css_box';
       writePackage(
         [page],
         dir.path,
         name: 'wave21_test',
-        cssBox: cssBox,
-        cssBoxPath: cssBox,
         options: const Options(plain: true, sourceShapeOnly: true, states: true, splitStyles: true),
       );
 
@@ -3078,13 +3045,10 @@ void main() {
 
       final dir = Directory.systemTemp.createTempSync('h2f_wave25_');
       addTearDown(() => dir.deleteSync(recursive: true));
-      final cssBox = '${Directory.current.parent.path}/third_party/css_box';
       writePackage(
         [page],
         dir.path,
         name: 'wave25_test',
-        cssBox: cssBox,
-        cssBoxPath: cssBox,
         options: const Options(plain: true, sourceShapeOnly: true, states: true, splitStyles: true),
       );
 
@@ -3289,13 +3253,10 @@ void main() {
 
       final dir = Directory.systemTemp.createTempSync('h2f_wave29_');
       addTearDown(() => dir.deleteSync(recursive: true));
-      final cssBox = '${Directory.current.parent.path}/third_party/css_box';
       writePackage(
         [page],
         dir.path,
         name: 'wave29_test',
-        cssBox: cssBox,
-        cssBoxPath: cssBox,
         options: const Options(plain: true, sourceShapeOnly: true, states: true, splitStyles: true),
       );
 
@@ -3461,13 +3422,10 @@ void main() {
 
       final dir = Directory.systemTemp.createTempSync('h2f_wave37_');
       addTearDown(() => dir.deleteSync(recursive: true));
-      final cssBox = '${Directory.current.parent.path}/third_party/css_box';
       writePackage(
         [page],
         dir.path,
         name: 'wave37_test',
-        cssBox: cssBox,
-        cssBoxPath: cssBox,
         options: const Options(plain: true, sourceShapeOnly: true, states: true, splitStyles: true),
       );
 
@@ -3690,13 +3648,10 @@ void main() {
 
       final dir = Directory.systemTemp.createTempSync('h2f_wave38_');
       addTearDown(() => dir.deleteSync(recursive: true));
-      final cssBox = '${Directory.current.parent.path}/third_party/css_box';
       writePackage(
         [page],
         dir.path,
         name: 'wave38_app',
-        cssBox: cssBox,
-        cssBoxPath: cssBox,
         options: const Options(
           plain: true,
           sourceShapeOnly: true,
@@ -3988,13 +3943,10 @@ void main() {
 
       final dir = Directory.systemTemp.createTempSync('h2f_wave39_');
       addTearDown(() => dir.deleteSync(recursive: true));
-      final cssBox = '${Directory.current.parent.path}/third_party/css_box';
       writePackage(
         pages,
         dir.path,
         name: 'wave39_multi',
-        cssBox: cssBox,
-        cssBoxPath: cssBox,
         options: const Options(
           plain: true,
           sourceShapeOnly: true,

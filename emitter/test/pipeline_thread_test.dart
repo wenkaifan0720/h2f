@@ -48,14 +48,12 @@ void main() {
 </html>''';
 
       final s2 = _runStage2(html, tmp);
-      final cssBoxPath = Directory('../third_party/css_box').absolute.path;
 
       // 1. Run with rewrites ON.
       final outOn = runPipelineFromStage2(
         s2,
         screenStem: 'thread',
         packageName: 'thread_pkg',
-        cssBoxPath: cssBoxPath,
         rewriteOptions: const RewriteOptions(enabled: true),
       );
 
@@ -100,7 +98,6 @@ void main() {
         s2,
         screenStem: 'thread',
         packageName: 'thread_pkg',
-        cssBoxPath: cssBoxPath,
         rewriteOptions: const RewriteOptions(enabled: false),
       );
       final offDart = outOff.printedPackage.files['lib/src/thread.dart']!;
@@ -116,7 +113,6 @@ void main() {
         s2,
         screenStem: 'thread',
         packageName: 'thread_pkg',
-        cssBoxPath: cssBoxPath,
         rewriteOptions: const RewriteOptions(enabled: true),
       );
       Stage8Printer.writeAtomic(outOn2.printedPackage, pkgDirB);
@@ -206,7 +202,6 @@ ${File('$pkgDirA/pubspec.yaml').readAsStringSync()}dev_dependencies:
         s2,
         screenStem: 'tags',
         packageName: 'tags_pkg',
-        cssBoxPath: Directory('../third_party/css_box').absolute.path,
       );
 
       // Zero CSS variables -> NO tokens.dart file emitted (`E/p0/SHAPE.md`).

@@ -60,10 +60,11 @@ packages:
   css_box:
     dependency: "direct main"
     description:
-      path: "../../third_party/css_box"
-      relative: true
-    source: path
-    version: "0.1.3"
+      name: css_box
+      sha256: b51b226306cc0ba1e91ad6fef3f7fe6d3bc65b9991a50b109a682e8f2074f3f6
+      url: "https://pub.dev"
+    source: hosted
+    version: "0.1.4"
   fake_async:
     dependency: transitive
     description:

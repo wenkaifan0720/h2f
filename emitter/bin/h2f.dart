@@ -11,7 +11,7 @@
 /// could not read as Chrome does is printed with its source location.
 /// `--site-root`: where the pages' root-relative addresses resolve, and
 /// `../` stops (the reader's; default each page's folder).
-/// `--css-box`: depend on that css_box where it is instead of a copy.
+/// `--css-box`: optional local path override for `css_box` (defaults to pub.dev `^0.1.4`).
 /// `--platforms macos,web`: `flutter create` the preview app's platform
 /// folders, so `flutter run` works in `<dir>/example`.
 library;
@@ -163,7 +163,6 @@ Future<void> main(List<String> args) async {
       pages,
       out,
       name: name,
-      cssBox: '${emitter.parent.path}/third_party/css_box',
       cssBoxPath: cssBoxPath,
       options: Options(
         states: states,

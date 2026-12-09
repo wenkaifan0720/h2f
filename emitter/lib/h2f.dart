@@ -17,8 +17,9 @@ import 'src/placeholders.dart';
 import 'src/runtime.dart';
 
 export 'src/code.dart' show Tokens;
+export 'src/defaults.dart' show cssBoxNames;
 export 'src/emitter.dart' show Emitter, Options, Stats, fileNameOf, screenClassOf;
-export 'src/package.dart' show Converted, packageNameOf, writePackage;
+export 'src/package.dart' show Converted, cssBoxVersion, packageNameOf, writePackage;
 export 'src/page.dart' show Face, Node, Page, Run;
 
 /// The file of picture [id] in [picsDir], where there is one.

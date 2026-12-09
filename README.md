@@ -5,14 +5,13 @@ Deterministic HTML/CSS-to-Flutter compiler.
 ## Layout
 
 - `resolver/` — Headless Chromium DOM & CSS resolver (`h2f.page/2` JSON).
-- `emitter/` — Dart `package:h2f` compiler that turns resolved `page.json` into Flutter widget code.
-- `third_party/css_box/` — Flutter layout & paint primitives for CSS constructs (CSS Grid `Tracks`, `FlexLine`, `InlineFlow`, `FloatFlow`, gradients, blend modes).
+- `emitter/` — Dart `package:h2f` compiler that turns resolved `page.json` into Flutter widget code (emitted code depends on [`css_box`](https://pub.dev/packages/css_box) from pub.dev).
 - `reader/` & `reader-compare/` — Static CSS reader and resolver comparison tools.
 - `guard/` & `conformance/` — Visual regression scoring and WPT/Taffy conformance harnesses.
 
 ## Consuming `h2f`
 
-- **TypeScript / Bun (`resolver` + `css_box` sources):**
+- **TypeScript / Bun (`resolver`):**
   ```json
   "dependencies": {
     "h2f": "github:wenkaifan0720/h2f#<commit>"

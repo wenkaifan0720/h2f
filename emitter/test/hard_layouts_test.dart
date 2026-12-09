@@ -319,13 +319,10 @@ void main() {
       Page.fromJson(_hardLayoutsPage(), id: 'hard-layouts'),
       Page.fromJson(_wave41NativePage(), id: 'wave41-native'),
     ];
-    final cssBoxPath = Directory('../third_party/css_box').absolute.path;
     writePackage(
       pages,
       tmp.path,
       name: 'h2f_hard_layouts_test',
-      cssBox: cssBoxPath,
-      cssBoxPath: cssBoxPath,
       options: const Options(plain: true, states: true, splitStyles: true, splitSections: true, webLinks: false),
     );
 

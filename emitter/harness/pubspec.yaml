@@ -10,9 +10,7 @@ environment:
 dependencies:
   flutter:
     sdk: flutter
-  # Vendored (h2f/third_party/css_box, PATCHES.md) until the patches are upstream.
-  css_box:
-    path: ../../third_party/css_box
+  css_box: ^0.1.4
   flutter_svg: ^2.2.0
 
 dev_dependencies:

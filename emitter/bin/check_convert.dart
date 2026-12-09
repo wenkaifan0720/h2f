@@ -462,7 +462,6 @@ Future<void> main(List<String> args) async {
   final watch = Stopwatch()..start();
   final emitterDir = File.fromUri(Isolate.resolvePackageUriSync(Uri.parse('package:h2f/h2f.dart'))!).parent.parent;
   final readerCli = '${emitterDir.parent.path}/reader/src/cli.ts';
-  final cssBoxPath = Directory('${emitterDir.parent.path}/third_party/css_box').absolute.path;
 
   final tmp = Directory.systemTemp.createTempSync('h2f_check_convert_');
   try {
@@ -523,8 +522,7 @@ environment:
 dependencies:
   flutter:
     sdk: flutter
-  css_box:
-    path: $cssBoxPath
+  css_box: ^0.1.4
   flutter_svg: ^2.2.0
 dev_dependencies:
   flutter_test:
@@ -759,8 +757,6 @@ flutter:
     final converted = writePackage(
       [page],
       absOut,
-      cssBox: cssBoxPath,
-      cssBoxPath: cssBoxPath,
       options: Options(
         keys: false,
         states: states,

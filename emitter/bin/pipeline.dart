@@ -40,7 +40,6 @@ Future<void> main(List<String> args) async {
 
   final emitterDir = File.fromUri(Isolate.resolvePackageUriSync(Uri.parse('package:h2f/h2f.dart'))!).parent.parent;
   final stage2Cli = '${emitterDir.parent.path}/reader/src/stage2/cli.ts';
-  cssBoxPath ??= '${emitterDir.parent.path}/third_party/css_box';
 
   final tmp = Directory.systemTemp.createTempSync('h2f_p1_stage2_');
   try {
@@ -60,7 +59,7 @@ Future<void> main(List<String> args) async {
       stage2,
       screenStem: stem,
       packageName: pkgName,
-      cssBoxPath: Directory(cssBoxPath).absolute.path,
+      cssBoxPath: cssBoxPath == null ? null : Directory(cssBoxPath).absolute.path,
       rewriteOptions: RewriteOptions(enabled: rewrites),
     );
 

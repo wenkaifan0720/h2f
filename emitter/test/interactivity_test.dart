@@ -15,7 +15,6 @@ void main() {
   test('Pure HTML/CSS 13-pattern conformance suite: zero CssStates, zero CSS vars, all live interactions work', () {
     final emitterRoot = Directory.current.path;
     final readerCli = File('$emitterRoot/../reader/src/cli.ts').absolute.path;
-    final cssBoxPath = Directory('$emitterRoot/../third_party/css_box').absolute.path;
 
     final dir = Directory.systemTemp.createTempSync('h2f_pure_css_suite_');
     addTearDown(() => dir.deleteSync(recursive: true));
@@ -172,8 +171,6 @@ void main() {
       [page],
       pkgDir.path,
       name: 'pure_css_demo',
-      cssBox: cssBoxPath,
-      cssBoxPath: cssBoxPath,
       options: const Options(plain: true, splitStyles: true),
     );
 
@@ -737,13 +734,10 @@ void main() {
     final tmp = Directory.systemTemp.createTempSync('h2f_w18_');
     addTearDown(() => tmp.deleteSync(recursive: true));
     final pkgDir = Directory('${tmp.path}/pkg');
-    final cssBox = '${Directory.current.parent.path}/third_party/css_box';
     writePackage(
       [page],
       pkgDir.path,
       name: 'pkg',
-      cssBox: cssBox,
-      cssBoxPath: cssBox,
       options: const Options(plain: true, states: true, sourceShapeOnly: true, splitStyles: true),
     );
 

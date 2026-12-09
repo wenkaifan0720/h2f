@@ -154,14 +154,10 @@ void main() {
   test('typed HtmlRequest links, downloads, fragments, and forms pass Flutter 3.47 analyze & widget test', () {
     final dir = Directory.systemTemp.createTempSync('h2f_html_req_');
     addTearDown(() => dir.deleteSync(recursive: true));
-    final cssBoxPath = Directory('${Directory.current.parent.path}/third_party/css_box').absolute.path;
-
     writePackage(
       [_buildNavPage()],
       dir.path,
       name: 'nav_pkg',
-      cssBox: cssBoxPath,
-      cssBoxPath: cssBoxPath,
     );
 
     expect(File('${dir.path}/lib/src/html_request.dart').existsSync(), isTrue);

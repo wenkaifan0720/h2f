@@ -2,14 +2,13 @@
 ///
 /// ```
 /// <out>/
-///   pubspec.yaml            Flutter 3.47; css_box (our copy) and flutter_svg
+///   pubspec.yaml            Flutter 3.47; css_box (^0.1.4) and flutter_svg
 ///   analysis_options.yaml
 ///   lib/<name>.dart         exports every screen
 ///   lib/src/<screen>.dart   one file a page, its own widgets in it
 ///   lib/src/tokens.dart     colours, styles and sizes the screens share
 ///   assets/fonts/           the faces the pages load, registered by family
 ///   assets/pictures/        the pictures they show
-///   packages/css_box/       the css_box the code was written against
 ///   example/                a preview app: one screen at a time
 /// ```
 ///
@@ -36,14 +35,17 @@ class Converted {
   final int fonts, pictures;
 }
 
-/// [pages] as the Flutter package [name] in [out]. [cssBox] is our copy of
-/// css_box, copied in; [cssBoxPath] instead names one to depend on where it
-/// is.
+/// Published `css_box` version constraint used when no local path override is given.
+const cssBoxVersion = '^0.1.4';
+
+/// [pages] as the Flutter package [name] in [out]. By default depends on
+/// `css_box: ^0.1.4` from pub.dev; pass [cssBoxPath] to depend on a local
+/// checkout instead, or [cssBox] to copy a local checkout into `packages/css_box`.
 Converted writePackage(
   List<Page> pages,
   String out, {
   String? name,
-  required String cssBox,
+  String? cssBox,
   String? cssBoxPath,
   Options options = const Options(splitStyles: true),
 }) {
@@ -112,9 +114,10 @@ Converted writePackage(
     }
   }
 
-  // css_box: our copy, with the patches the published one lacks.
-  final boxPath = cssBoxPath ?? 'packages/css_box';
-  if (cssBoxPath == null) {
+  // css_box: depend on pub.dev by default; allow local path or copy override.
+  String? boxPath = cssBoxPath;
+  if (cssBoxPath == null && cssBox != null) {
+    boxPath = 'packages/css_box';
     final to = Directory('$out/packages/css_box');
     if (to.existsSync()) to.deleteSync(recursive: true);
     _copyDir('$cssBox/lib', '${to.path}/lib');
@@ -182,7 +185,7 @@ int _weightOf(String w) {
   return ((ns.reduce(math.min) / 100).ceil() * 100).clamp(100, 900);
 }
 
-String _pubspec(String pkg, String cssBox, Map<String, List<(String, int, bool)>> fonts, bool pictures) {
+String _pubspec(String pkg, String? cssBoxPath, Map<String, List<(String, int, bool)>> fonts, bool pictures) {
   final b = StringBuffer()
     ..writeln('name: $pkg')
     ..writeln('description: Screens converted from HTML by h2f.')
@@ -195,10 +198,15 @@ String _pubspec(String pkg, String cssBox, Map<String, List<(String, int, bool)>
     ..writeln()
     ..writeln('dependencies:')
     ..writeln('  flutter:')
-    ..writeln('    sdk: flutter')
-    ..writeln('  # Our copy of css_box: it carries patches the published version lacks.')
-    ..writeln('  css_box:')
-    ..writeln('    path: $cssBox')
+    ..writeln('    sdk: flutter');
+  if (cssBoxPath != null) {
+    b
+      ..writeln('  css_box:')
+      ..writeln('    path: $cssBoxPath');
+  } else {
+    b.writeln('  css_box: $cssBoxVersion');
+  }
+  b
     ..writeln('  flutter_svg: ^2.2.0')
     ..writeln()
     ..writeln('dev_dependencies:')
