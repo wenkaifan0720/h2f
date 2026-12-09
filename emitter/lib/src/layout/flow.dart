@@ -874,6 +874,7 @@ extension _Flow on Emitter {
     final canFlexGrow = !options.referenceOnly &&
         safeFlexH &&
         boundedH &&
+        !_scrollsOn(n, 'y') &&
         (hasActiveGrow || hasActiveAutoTop || hasActiveAutoBottom) &&
         (!hasFixedH || _fixedColumnFits(n, kids, gap, skipGrowing: true));
     final canFixedJustify =
@@ -1374,7 +1375,9 @@ extension _Flow on Emitter {
   X _fitChild(Node k, {double? top, double? bottom}) {
     X child = _box(k, const Ctx(Parent.column, tightW: true));
     if (options.referenceOnly || !_contentWide(child)) {
-      child = Call('IntrinsicWidth', named: {'child': child});
+      child = !options.referenceOnly && !_unbreakable(k) && _needsTrueMinIntrinsicWidth(k)
+          ? _shrinkWidth(child)
+          : Call('IntrinsicWidth', named: {'child': child});
     }
     final m = _marginEdges(k, top: top, bottom: bottom);
     if (!m.isZero) {

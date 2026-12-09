@@ -50,9 +50,9 @@ extension _Inline on Emitter {
           _ => null,
         },
         'ellipsis': n['text-overflow'] == 'ellipsis' && _clips(n) ? const Lit('true') : null,
-        'maxLines': switch (int.tryParse(n['-webkit-line-clamp'] ?? '')) {
-          final int clamp when clamp > 0 && _display(n) == '-webkit-box' => Lit('$clamp'),
-          _ => null,
+        'maxLines': switch (_lineClamp(n)) {
+          final int clamp => Lit('$clamp'),
+          null => null,
         },
         'children': ListX(_inlineNodes(kids, t, style, font, emoji, spaces, n)),
       },

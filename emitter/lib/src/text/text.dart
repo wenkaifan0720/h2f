@@ -34,8 +34,21 @@ extension _Text on Emitter {
   /// (e.g. `<li><a href="#">Privacy</a></li>` or `<h3><a class="stretched">Title</a></h3>`):
   /// lowers directly to native [Text]/[Text.rich] wrapped in [StateOwner]/[HtmlLink]
   /// so inline links stay clickable and hoverable without `InlineFlow`.
+  /// Active `-webkit-line-clamp` count when CSS Overflow 4 / legacy box clamping
+  /// actually applies (`display: -webkit-box` or `-webkit-inline-box`, and
+  /// `-webkit-box-orient` not overriding to `horizontal`).
+  int? _lineClamp(Node n) {
+    final c = int.tryParse(n['-webkit-line-clamp'] ?? '');
+    if (c == null || c <= 0) return null;
+    final d = _display(n);
+    if (d != '-webkit-box' && d != '-webkit-inline-box') return null;
+    final orient = n['-webkit-box-orient'];
+    if (orient != null && orient != 'vertical') return null;
+    return c;
+  }
+
   X? _solePhrasing(Node n, List<Kid> kids, Map<String, String> t) {
-    if (int.tryParse(n['-webkit-line-clamp'] ?? '') != null) return null;
+    if (_lineClamp(n) != null) return null;
     final significant = <Kid>[
       for (final k in kids)
         if (k is Run ? k.text.trim().isNotEmpty : (_display(k as Node) != 'none' && !_isAbs(k))) k,
@@ -299,7 +312,7 @@ extension _Text on Emitter {
     // be told (it falls back to no loaded face on its own).
     final emoji = plainOut.any((p) => _emoji.hasMatch(p.$1));
     final base = _textStyle(t, emoji: emoji, node: n);
-    final clamp = int.tryParse(n['-webkit-line-clamp'] ?? '');
+    final clamp = _lineClamp(n);
     final ellipsis = n['text-overflow'] == 'ellipsis' && _clips(n);
     final align = switch (t['text-align']) {
       'center' || '-webkit-center' => 'TextAlign.center',
@@ -326,7 +339,7 @@ extension _Text on Emitter {
       'style': base,
       'textAlign': align == null ? null : Lit(align),
       'softWrap': (wraps && !singleWideWord) ? null : const Lit('false'),
-      'maxLines': clamp != null && _display(n) == '-webkit-box' ? Lit('$clamp') : null,
+      'maxLines': clamp != null ? Lit('$clamp') : null,
       'overflow': clamp != null || ellipsis
           ? const Lit('TextOverflow.ellipsis')
           : ((wraps && !singleWideWord) ? null : const Lit('TextOverflow.visible')),
@@ -496,7 +509,7 @@ extension _Text on Emitter {
     if (options.referenceOnly && !_allowChecked(n, 'text', 'C-TEXT', 'InlineFlow', 'Text')) {
       return 'reference path: inline formatting context';
     }
-    if (int.tryParse(n['-webkit-line-clamp'] ?? '') != null) return null;
+    if (_lineClamp(n) != null) return null;
     // Balanced or pretty lines: Flutter's Text has no line-balancing pass,
     // so keep InlineFlow when text-wrap-style asks for balance or (multi-line) pretty.
     final ws = t['white-space'] ?? 'normal';

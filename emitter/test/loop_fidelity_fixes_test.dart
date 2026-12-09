@@ -918,4 +918,335 @@ void main() {
     expect(code, contains('InlineAtom('));
     expect(code, contains('friend'));
   });
+
+  test('-webkit-line-clamp on display: block does not emit TextOverflow.ellipsis; -webkit-box does', () {
+    final blockCode = _emit({
+      'id': 'e0',
+      'tag': 'div',
+      'style': {'display': 'block', 'width': '350px'},
+      'children': [
+        {
+          'id': 'p1',
+          'tag': 'p',
+          'style': {
+            'display': 'block',
+            'overflow-x': 'hidden',
+            'overflow-y': 'hidden',
+            '-webkit-box-orient': 'vertical',
+            '-webkit-line-clamp': '2',
+          },
+          'children': [
+            {'text': 'Four nights in Lisbon with Jonas, 13–17 May. Book train.'},
+          ],
+        },
+      ],
+    }, width: 350);
+    expect(blockCode, isNot(contains('ellipsis')));
+    expect(blockCode, isNot(contains('maxLines: 2')));
+
+    final boxCode = _emit({
+      'id': 'e0',
+      'tag': 'div',
+      'style': {'display': 'block', 'width': '350px'},
+      'children': [
+        {
+          'id': 'p2',
+          'tag': 'p',
+          'style': {
+            'display': '-webkit-box',
+            'overflow-x': 'hidden',
+            'overflow-y': 'hidden',
+            '-webkit-box-orient': 'vertical',
+            '-webkit-line-clamp': '2',
+          },
+          'children': [
+            {'text': 'Four nights in Lisbon with Jonas, 13–17 May. Book train.'},
+          ],
+        },
+      ],
+    }, width: 350);
+    expect(boxCode, contains('maxLines: 2'));
+    expect(boxCode, contains('ellipsis'));
+  });
+
+  test('max-width block inside grid 1fr does not fuse width: double.infinity into Container(constraints: maxWidth)', () {
+    final code = _emit({
+      'id': 'e0',
+      'tag': 'div',
+      'style': {'display': 'grid', 'grid-template-columns': '1fr 600px', 'column-gap': '40px', 'width': '1100px'},
+      'children': [
+        {
+          'id': 'col0',
+          'tag': 'div',
+          'style': {'display': 'block'},
+          'children': [
+            {
+              'id': 'head',
+              'tag': 'div',
+              'style': {'display': 'block', 'max-width': '520px'},
+              'children': [
+                {'text': 'A wrapping heading that must not lock 1fr track min-content to 520px'},
+              ],
+            },
+          ],
+        },
+        {
+          'id': 'col1',
+          'tag': 'div',
+          'style': {'display': 'block'},
+          'children': [
+            {'text': 'Right 600px column'},
+          ],
+        },
+      ],
+    }, width: 1100);
+    expect(code, isNot(contains('width: double.infinity, constraints: const BoxConstraints(maxWidth: 520)')));
+    expect(code, contains('maxWidth: 520'));
+  });
+
+  test('shrinking column inside Row under horizontal FlexLine uses ShrinkWidth instead of IntrinsicWidth', () {
+    final code = _emit({
+      'id': 'e0',
+      'tag': 'div',
+      'style': {'display': 'flex', 'flex-direction': 'row', 'width': '688px', 'column-gap': '24px'},
+      'children': [
+        {
+          'id': 'photo',
+          'tag': 'div',
+          'style': {'display': 'block', 'flex-grow': '1', 'flex-shrink': '1', 'flex-basis': '0px', 'min-height': '260px', 'overflow-x': 'hidden', 'overflow-y': 'hidden'},
+          'children': const [],
+        },
+        {
+          'id': 'list',
+          'tag': 'ul',
+          'style': {'display': 'flex', 'flex-direction': 'column', 'flex-grow': '1', 'flex-shrink': '1', 'flex-basis': '0px', 'row-gap': '18px'},
+          'children': [
+            {
+              'id': 'li1',
+              'tag': 'li',
+              'style': {'display': 'flex', 'flex-direction': 'row', 'column-gap': '14px'},
+              'children': [
+                {
+                  'id': 'ic',
+                  'tag': 'div',
+                  'style': {'display': 'block', 'width': '24px', 'height': '24px', 'flex-shrink': '0'},
+                  'children': const [],
+                },
+                {
+                  'id': 'txt',
+                  'tag': 'div',
+                  'style': {'display': 'flex', 'flex-direction': 'column'},
+                  'children': [
+                    {'id': 't1', 'tag': 'div', 'style': {'display': 'block'}, 'children': [{'text': 'Opening hours'}]},
+                    {'id': 't2', 'tag': 'div', 'style': {'display': 'block'}, 'children': [{'text': 'Tue–Sat 18:00–23:00 · Sun 12:30–15:00 and 18:00–22:30 · Closed Mondays'}]},
+                  ],
+                },
+              ],
+            },
+          ],
+        },
+      ],
+    }, width: 768);
+    expect(code, contains('ShrinkWidth('));
+    expect(code, isNot(contains('Flexible(child: IntrinsicWidth(')));
+  });
+
+  test('tight space-between Row with wrappable label beside wide rigid seg-group falls back to FlexLine', () {
+    final code = _emit({
+      'id': 'e0',
+      'tag': 'div',
+      'style': {'display': 'block', 'width': '350px', 'padding-left': '20px', 'padding-right': '20px'},
+      'children': [
+        {
+          'id': 'bar',
+          'tag': 'div',
+          'style': {'display': 'flex', 'align-items': 'center', 'justify-content': 'space-between', 'column-gap': '10px'},
+          'children': [
+            {
+              'id': 'lbl',
+              'tag': 'span',
+              'style': {'font-size': '13px', 'font-weight': '600'},
+              'children': [{'text': 'Services'}],
+            },
+            {
+              'id': 'grp',
+              'tag': 'div',
+              'style': {'display': 'flex', 'flex-shrink': '0', 'column-gap': '4px', 'padding-left': '3px', 'padding-right': '3px'},
+              'children': [
+                {'id': 'b1', 'tag': 'button', 'style': {'padding-left': '12px', 'padding-right': '12px', 'font-size': '12px'}, 'children': [{'text': 'All (9)'}]},
+                {'id': 'b2', 'tag': 'button', 'style': {'padding-left': '12px', 'padding-right': '12px', 'font-size': '12px'}, 'children': [{'text': 'Degraded (2)'}]},
+                {'id': 'b3', 'tag': 'button', 'style': {'padding-left': '12px', 'padding-right': '12px', 'font-size': '12px'}, 'children': [{'text': 'Paused (1)'}]},
+              ],
+            },
+          ],
+        },
+      ],
+    }, width: 350);
+    expect(code, contains('FlexLine('));
+    expect(code, isNot(contains("Flexible(child: Text('Services'")));
+  });
+
+  test('flex-basis with calc viewport units emits size.width expression on FlexCell', () {
+    final code = _emit({
+      'id': 'e0',
+      'tag': 'div',
+      'style': {'display': 'flex', 'overflow-x': 'auto', 'width': '390px', 'column-gap': '12px'},
+      'children': [
+        {
+          'id': 'col1',
+          'tag': 'section',
+          'style': {'display': 'flex', 'flex-direction': 'column', 'flex-grow': '0', 'flex-shrink': '0', 'flex-basis': 'calc(-52px + 100vw)', 'min-width': '0px'},
+          'children': [
+            {'id': 't', 'tag': 'div', 'style': {'display': 'block'}, 'children': [{'text': 'Kanban column'}]},
+          ],
+        },
+      ],
+    }, width: 390);
+    expect(code, contains('basis: context.w - 52'));
+    expect(code, isNot(contains('basis: -52,')));
+  });
+
+  test('fixed top+bottom overflow-y: auto sidebar lowers to SingleChildScrollView without RenderFlex overflow', () {
+    final code = _emit({
+      'id': 'e0',
+      'tag': 'div',
+      'style': {'display': 'block', 'width': '390px', 'height': '844px'},
+      'children': [
+        {
+          'id': 'nav',
+          'tag': 'aside',
+          'style': {
+            'display': 'block',
+            'position': 'fixed',
+            'left': '0px',
+            'top': '64px',
+            'bottom': '0px',
+            'width': '300px',
+            'overflow-y': 'auto',
+          },
+          'children': [
+            {'id': 'i1', 'tag': 'div', 'style': {'display': 'block', 'height': '600px'}, 'children': [{'text': 'Top'}]},
+            {'id': 'i2', 'tag': 'div', 'style': {'display': 'block', 'height': '600px'}, 'children': [{'text': 'Bottom'}]},
+          ],
+        },
+      ],
+    }, width: 390);
+    expect(code, contains('SingleChildScrollView('));
+  });
+
+  test('responsive ranges[].svg override is parsed and emitted in desktop band', () {
+    final code = _emit({
+      'id': 'e0',
+      'tag': 'div',
+      'style': {'display': 'block', 'width': '390px'},
+      'children': [
+        {
+          'id': 'ic',
+          'tag': 'svg',
+          'style': {'display': 'block', 'width': '26px', 'height': '26px'},
+          'svg': '<svg viewBox="0 0 28 28" xmlns="http://www.w3.org/2000/svg"><path d="M2 2L26 26" stroke="rgb(29, 29, 36)"/></svg>',
+          'ranges': [
+            {
+              'min': 900,
+              'max': null,
+              'style': {'width': '30px', 'height': '30px'},
+              'svg': '<svg viewBox="0 0 28 28" xmlns="http://www.w3.org/2000/svg"><path d="M2 2L26 26" stroke="rgb(247, 248, 240)"/></svg>',
+            },
+          ],
+          'children': const [],
+        },
+      ],
+    }, width: 390);
+    expect(code, contains('#1d1d24'));
+    expect(code, contains('#f7f8f0'));
+    expect(code, contains('width >= 900 ? _svg1 : _svg0'));
+  });
+
+  test('RatioBox preserves exact 4 / 3 aspectRatio expression instead of 4-decimal 1.3333', () {
+    final code = _emit({
+      'id': 'e0',
+      'tag': 'div',
+      'style': {'display': 'grid', 'grid-template-columns': '1fr', 'width': '400px'},
+      'children': [
+        {
+          'id': 'img1',
+          'tag': 'img',
+          'natural': {'width': 1200, 'height': 900},
+          'attrs': {'src': 'data:image/png;base64,iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mNk+A8AAQUBAScY42YAAAAASUVORK5CYII='},
+          'style': {'display': 'block', 'width': '100%', 'height': 'auto', 'aspect-ratio': '4 / 3'},
+          'children': const [],
+        },
+      ],
+    }, width: 400);
+    expect(code, contains('aspectRatio: 4 / 3'));
+    expect(code, isNot(contains('aspectRatio: 1.3333')));
+  });
+
+  test('overflow-y: auto flex column with margin-top: auto stays FlexLine instead of Spacer inside ScrollBox', () {
+    final code = _emit({
+      'id': 'e0',
+      'tag': 'div',
+      'style': {'display': 'block', 'width': '390px', 'height': '844px'},
+      'children': [
+        {
+          'id': 'nav',
+          'tag': 'aside',
+          'style': {
+            'display': 'flex',
+            'flex-direction': 'column',
+            'position': 'fixed',
+            'left': '0px',
+            'top': '64px',
+            'bottom': '0px',
+            'width': '300px',
+            'overflow-y': 'auto',
+          },
+          'children': [
+            {'id': 'i1', 'tag': 'div', 'style': {'display': 'block', 'height': '600px'}, 'children': [{'text': 'Top'}]},
+            {'id': 'i2', 'tag': 'div', 'style': {'display': 'block', 'margin-top': 'auto', 'height': '300px'}, 'children': [{'text': 'Foot'}]},
+          ],
+        },
+      ],
+    }, width: 390);
+    expect(code, contains('FlexLine('));
+    expect(code, isNot(contains('Spacer(')));
+  });
+
+  test('wrappable flex row inside auto-width table-cell lowers to FlexLine instead of rigid Row', () {
+    final code = _emit({
+      'id': 'e0',
+      'tag': 'table',
+      'style': {'display': 'table', 'width': '100%'},
+      'children': [
+        {
+          'id': 'tr1',
+          'tag': 'tr',
+          'style': {'display': 'table-row'},
+          'children': [
+            {
+              'id': 'th1',
+              'tag': 'th',
+              'style': {'display': 'table-cell'},
+              'children': [
+                {
+                  'id': 'sp',
+                  'tag': 'span',
+                  'style': {'display': 'flex', 'align-items': 'center', 'column-gap': '6px'},
+                  'children': [
+                    {
+                      'id': 'lbl',
+                      'tag': 'span',
+                      'style': {'font-size': '14px', 'font-weight': '600'},
+                      'children': [{'text': 'Harbour Junction'}],
+                    },
+                  ],
+                },
+              ],
+            },
+          ],
+        },
+      ],
+    }, width: 390);
+    expect(code, isNot(contains("Row(mainAxisSize: .min, spacing: 6, children: [Text('Harbour Junction'")));
+  });
 }

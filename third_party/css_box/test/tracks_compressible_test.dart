@@ -79,4 +79,48 @@ void main() {
     expect(pic.width, 200);
     expect(pic.left, (1408 - 200) / 2);
   });
+
+  testWidgets('Compressible wrapping RatioBox matches layout height with zero intrinsic rounding drift', (tester) async {
+    await _pump(
+      tester,
+      Directionality(
+        textDirection: TextDirection.ltr,
+        child: Align(
+          alignment: Alignment.topLeft,
+          child: SizedBox(
+            width: 342,
+            child: IntrinsicHeight(
+              child: Row(
+                crossAxisAlignment: CrossAxisAlignment.stretch,
+                children: [
+                  Expanded(
+                    child: Column(
+                      crossAxisAlignment: CrossAxisAlignment.stretch,
+                      children: [
+                        Compressible(
+                          key: const ValueKey('comp'),
+                          natural: 896,
+                          naturalHeight: 597.3333,
+                          child: const RatioBox(
+                            aspectRatio: 1.5,
+                            maxFloor: 0,
+                            child: ColoredBox(color: Color(0xFF4488CC)),
+                          ),
+                        ),
+                        const Expanded(child: SizedBox(height: 24)),
+                      ],
+                    ),
+                  ),
+                ],
+              ),
+            ),
+          ),
+        ),
+      ),
+    );
+    expect(tester.takeException(), isNull);
+    final box = tester.renderObject<RenderBox>(find.byKey(const ValueKey('comp')));
+    expect(box.getMaxIntrinsicHeight(342), equals(342 / 1.5));
+    expect(box.size.height, equals(342 / 1.5));
+  });
 }

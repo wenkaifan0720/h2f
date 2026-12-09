@@ -624,3 +624,15 @@ tripping CanvasKit's `Rect` validator. `RenderScrollPort`, `furthestEdge`, and
 `RenderSticky.shift` now guard non-finite sizes and offsets, clamping scroll
 extents and sticky shifts to `0.0`.
 
+## Delegate finite-width Compressible intrinsic heights to RatioBox/AspectRatio
+
+When `Compressible` wraps a `RenderRatioBox` or `RenderAspectRatio` with rounded
+`naturalHeight` or `aspectRatio`, computing `width * naturalHeight / natural`
+could drift by `1e-5`–`6e-3` px from the child's own `width / aspectRatio` layout
+height, triggering sub-pixel `RenderFlex` overflows under `IntrinsicHeight` or
+`Tracks`. At finite widths, `RenderCompressible` now delegates
+`computeMinIntrinsicHeight` / `computeMaxIntrinsicHeight` directly to
+`RenderRatioBox` / `RenderAspectRatio` so intrinsic queries match `performLayout`
+bit-for-bit (`tracks_compressible_test.dart`).
+
+

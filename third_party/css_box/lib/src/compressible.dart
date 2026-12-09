@@ -2,6 +2,7 @@ import 'package:flutter/rendering.dart';
 import 'package:flutter/widgets.dart';
 
 import 'dry.dart';
+import 'ratio.dart';
 
 /// A REPLACED BOX SIZED BY A SHARE OF ITS CONTAINER, asked how wide it
 /// wants to be.
@@ -80,11 +81,19 @@ class RenderCompressible extends RenderProxyBox with ChildDryBaseline, KeptUnder
     return width.isFinite && _natural > 0 ? width * h / _natural : h;
   }
 
-  @override
-  double computeMinIntrinsicHeight(double width) =>
-      _height(width) ?? guardedSize(child, () => super.computeMinIntrinsicHeight(width));
+  /// When [child] already computes exact ratio-based intrinsic heights at a
+  /// finite width (`RenderRatioBox` / `RenderAspectRatio`), delegate to it so
+  /// intrinsic queries match `performLayout` bit-for-bit without rounding drift.
+  bool _delegatesFiniteHeight(double width) =>
+      width.isFinite && (child is RenderRatioBox || child is RenderAspectRatio);
 
   @override
-  double computeMaxIntrinsicHeight(double width) =>
-      _height(width) ?? guardedSize(child, () => super.computeMaxIntrinsicHeight(width));
+  double computeMinIntrinsicHeight(double width) => _delegatesFiniteHeight(width)
+      ? guardedSize(child, () => super.computeMinIntrinsicHeight(width))
+      : (_height(width) ?? guardedSize(child, () => super.computeMinIntrinsicHeight(width)));
+
+  @override
+  double computeMaxIntrinsicHeight(double width) => _delegatesFiniteHeight(width)
+      ? guardedSize(child, () => super.computeMaxIntrinsicHeight(width))
+      : (_height(width) ?? guardedSize(child, () => super.computeMaxIntrinsicHeight(width)));
 }

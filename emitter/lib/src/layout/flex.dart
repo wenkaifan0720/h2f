@@ -468,11 +468,17 @@ extension _Flex on Emitter {
     if (!row && basis?.share != null && c.parent != null && _autoBlockHeight(c.parent!)) {
       basis = const Len.keyword('content');
     }
-    double? basisPx, basisShare;
+    Len? basisLen;
+    double? basisShare;
     if (basis != null && basis.keyword == null) {
-      basisPx = basis.px + (_borderBox(c) ? 0 : frameMain);
+      final pad = _borderBox(c) ? 0.0 : frameMain;
       basisShare = basis.share;
-      if (basisShare != null && basisPx == 0) basisPx = null;
+      final sumPx = basis.px + pad;
+      if (basisShare == null || sumPx != 0 || basis.viewport || basis.dart != null) {
+        basisLen = basis.dart != null
+            ? Len.expr(sumPx, pad == 0 ? basis.dart! : '(${basis.dart}) + ${nx(pad).render(false)}')
+            : Len(sumPx, null, basis.vw, basis.vh);
+      }
     } else if (basis != null && basis.keyword != 'auto' && _flexKeyword(basis.keyword!) == null) {
       stats.gap('flex-basis: ${basis.keyword}');
     }
@@ -539,7 +545,7 @@ extension _Flex on Emitter {
         if (maxMain?.share != null) maxMain = null;
         if (basisShare != null) {
           basisShare = null;
-          basisPx = null;
+          basisLen = null;
         }
       }
     }
@@ -701,7 +707,8 @@ extension _Flex on Emitter {
       mainX = null;
     }
     final mainFrac = row ? plus(main?.share, mainX != null || main?.share != null) : main?.share;
-    final basisFrac = row ? plus(basisShare, basisPx != null || basisShare != null) : basisShare;
+    final basisX = _cellPx(basisLen);
+    final basisFrac = row ? plus(basisShare, basisX != null || basisShare != null) : basisShare;
     final crossFrac = row ? cross?.share : plus(cross?.share, crossX != null || cross?.share != null);
     // Along the line the child's own size is still asked where the cell may
     // shrink to its content (the automatic minimum, css-flexbox-1 4.5).
@@ -721,7 +728,7 @@ extension _Flex on Emitter {
             ? len(ownRatio)
             : null,
         'shrink': shrink == 1 ? null : nx(shrink),
-        'basis': len(basisPx),
+        'basis': basisX,
         'basisFraction': len(basisFrac),
         'basisKeyword': basisKw == null ? null : Lit('FlexKeyword.$basisKw'),
         'mainSize': mainX,
@@ -1216,6 +1223,15 @@ extension _Flex on Emitter {
             (!options.referenceOnly && _widthFromAbove(n, forLayout: true)));
     final hasGrowKid = kids.any((k) => k is Node && (_num(k['flex-grow']) ?? 0) > 0);
     final parentIsGrid = n.parent != null && (_display(n.parent!) == 'grid' || _display(n.parent!) == 'inline-grid');
+    var inTableCell = false;
+    for (var p = n.parent; p != null; p = p.parent) {
+      final pw = _bb(p, 'width', horizontal: true);
+      if (pw != null && pw.isPx) break;
+      if (_display(p) == 'table-cell') {
+        inTableCell = true;
+        break;
+      }
+    }
     final parentSqueezes = n.parent != null &&
         _isFlexBox(n.parent!) &&
         !_columnFlex(n.parent!) &&
@@ -1235,6 +1251,7 @@ extension _Flex on Emitter {
         !knownW &&
         !hasGrowKid &&
         !parentIsGrid &&
+        !inTableCell &&
         (_display(n) == 'inline-flex' || (_display(n) == 'flex' && (!parentSqueezes || parentFitsNatural))) &&
         (_bb(n, 'width', horizontal: true)?.isAuto ?? true) &&
         (n['max-width'] ?? 'none') == 'none' &&
@@ -1243,7 +1260,7 @@ extension _Flex on Emitter {
     final squeezed =
         !horizScroll &&
         !inlineFlexNatural &&
-        (options.referenceOnly || knownW || gapViewport || !_estimatedRigidFit(n, kids, gap)) &&
+        (options.referenceOnly || knownW || inTableCell || gapViewport || !_estimatedRigidFit(n, kids, gap)) &&
         !_atMaxContent(n);
     final t = n.text ?? _inheritedText(n);
     final ws = t['white-space'] ?? 'normal';
@@ -1402,7 +1419,27 @@ extension _Flex on Emitter {
                 !_unbreakable(k) &&
                 selfLeast <= _shortLeast &&
                 Emitter._textOf(k).trim().isNotEmpty;
-      if (!options.referenceOnly && hasWrappableText) continue;
+      if (!options.referenceOnly && hasWrappableText) {
+        // CSS Flexbox §4.5: even a short wrappable label must not be squeezed
+        // below its `min-width: auto` (longest word) by wide rigid siblings.
+        final nBox = _bb(n, 'width', horizontal: true);
+        final nFrameH = (_padding(n) + _border(n)).h;
+        final ancW = (nBox != null && nBox.isPx) ? nBox.px : _ancestorRoomW(n, allowRootFloor: true, bandFloor: true);
+        if (ancW != null) {
+          final availRoom = ancW - nFrameH;
+          var used = selfLeast + gap * (items.length - 1);
+          for (final (j, o) in items.indexed) {
+            if (j == i) continue;
+            if (o is Node) {
+              used += _estMinRigidSiblingW(o);
+            } else {
+              used += (o as Run).text.trim().length * (px(t['font-size']) ?? 14) * 0.5;
+            }
+          }
+          if (used > availRoom - 2.0) return no('a shrinking item held to its content');
+        }
+        continue;
+      }
       if (!options.referenceOnly && selfLeast.isInfinite) {
         // CSS Flexbox §4.5: an unshrinkable min-width:auto horizontal/fixed
         // child with no `min-width: 0` or clip does not shrink below its
@@ -1698,7 +1735,12 @@ extension _Flex on Emitter {
       }
       final w = _bb(kn, 'width', horizontal: true);
       if (kinds[i] != _Along.grows && !(w != null && w.isFixed) && !_contentWide(child)) {
-        child = Emitter._wrapInsideSticky(child, (inner) => Call('IntrinsicWidth', named: {'child': inner}));
+        final useShrink =
+            !options.referenceOnly && kinds[i] == _Along.shrinks && !_unbreakable(kn) && _needsTrueMinIntrinsicWidth(n);
+        child = Emitter._wrapInsideSticky(
+          child,
+          (inner) => useShrink ? _shrinkWidth(inner) : Call('IntrinsicWidth', named: {'child': inner}),
+        );
       }
       final m = _marginEdges(kn, skipHorizontal: autoL || autoR);
       if (!m.isZero) {
@@ -2292,7 +2334,7 @@ extension _Flex on Emitter {
   /// (subtracting intermediate padding, borders, margins, and fixed-width row
   /// siblings), capping `page.root` at 375px for mobile safety. Returns null
   /// across grids or rows with non-fixed siblings.
-  double? _ancestorRoomW(Node n, {bool allowRootFloor = false}) {
+  double? _ancestorRoomW(Node n, {bool allowRootFloor = false, bool bandFloor = false}) {
     var subtract = _pxOf(n, 'margin-left') + _pxOf(n, 'margin-right');
     var divisor = 1;
     double? cap;
@@ -2306,6 +2348,10 @@ extension _Flex on Emitter {
         subtract += l.px + r.px;
       }
       final pd = _display(p);
+      if (pd == 'table-cell' || pd == 'table' || pd == 'inline-table') {
+        final pw = _bb(p, 'width', horizontal: true);
+        if (pw == null || !pw.isPx) return null;
+      }
       if (pd == 'grid' || pd == 'inline-grid') {
         final gtc = (p['grid-template-columns'] ?? 'none').trim();
         final tracks = _Grid._plainGridTracks(gtc, allowSingle: true);
@@ -2353,7 +2399,12 @@ extension _Flex on Emitter {
       }
       if (identical(p, page.root)) {
         if (!allowRootFloor) return null;
-        final floorW = math.min(page.width, 375.0);
+        double floorW = page.width > 0 ? math.min(page.width, 375.0) : 375.0;
+        if (bandFloor) {
+          final bs = page.bands;
+          final idx = bs.lastIndexWhere((b) => b <= page.width);
+          if (idx > 0) floorW = bs[idx].toDouble();
+        }
         var avail = (floorW - pFrame - subtract) / divisor;
         if (cap != null) avail = math.min(avail, cap);
         return avail > 0 ? avail : null;
@@ -2627,12 +2678,48 @@ extension _Flex on Emitter {
     return walk(kid) ? kid : Call('IntrinsicHeight', named: {'child': kid});
   }
 
+  /// Conservative lower-bound width estimate of a rigid sibling in a `Row`
+  /// (padding + border + margins + gaps + fixed sizes + conservative glyph width)
+  /// so a tight row does not crush a `Flexible` wrappable sibling below its
+  /// CSS Flexbox §4.5 `min-width: auto`.
+  double _estMinRigidSiblingW(Node o) {
+    final mH = _pxOf(o, 'margin-left') + _pxOf(o, 'margin-right');
+    final w = _bb(o, 'width', horizontal: true);
+    if (w != null && w.isPx) return w.px + mH;
+    if (o.tag == 'svg') {
+      final sw = _svgAttrSize(o, attrsOnly: true).$1;
+      if (sw != null) return sw + mH;
+    }
+    final frameH = (_padding(o) + _border(o)).h;
+    final kids = _inFlow(o);
+    if (kids.isEmpty) return frameH + mH;
+    final d = _display(o);
+    final isRow = (d == 'flex' || d == 'inline-flex') && !_columnFlex(o);
+    if (isRow) {
+      final g = _gap(o['column-gap']);
+      var sum = frameH + g * math.max(0, kids.length - 1);
+      for (final c in kids) {
+        if (c is Node) {
+          sum += _estMinRigidSiblingW(c);
+        } else {
+          final fs = px((o.text ?? _inheritedText(o))['font-size']) ?? 14;
+          sum += (c as Run).text.trim().length * fs * 0.50;
+        }
+      }
+      return sum + mH;
+    }
+    final txt = Emitter._textOf(o).trim();
+    final fs = px((o.text ?? _inheritedText(o))['font-size']) ?? 14;
+    final icons = o.elementKids.where((c) => c.tag == 'svg' || c.tag == 'img' || c.tag == 'icon').length * 16.0;
+    return frameH + icons + txt.length * fs * 0.50 + mH;
+  }
+
   /// Whether [kid] is as wide as its content whatever width it is offered:
   /// an [IntrinsicWidth], or a box of a stated width, under wrappers that
   /// pass the width through.
   bool _contentWide(X kid) => switch (kid) {
     Ref r => _contentWide(r.body),
-    Call c when c.name == 'IntrinsicWidth' => true,
+    Call c when c.name == 'IntrinsicWidth' || c.name == 'ShrinkWidth' => true,
     Call c when c.name == 'SizedBox' =>
       c.named['width'] != null || (!options.referenceOnly && c.named['child'] != null && _contentWide(c.named['child']!)),
     Call c when c.name == 'Container' =>

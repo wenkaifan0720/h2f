@@ -157,7 +157,7 @@ extension _Sizing on Emitter {
         content = Call(
           'RatioBox',
           named: {
-            'aspectRatio': nx(ratio),
+            'aspectRatio': _aspectRatioExpr(n, ratio),
             'oneLine': _ratioOneLine(n),
             'maxFloor': replaced || _clips(n) ? nx(0) : (floorCap == null ? null : nx(floorCap)),
             'child': content ?? Call('SizedBox'),
@@ -238,7 +238,7 @@ extension _Sizing on Emitter {
         body = Call(
           'RatioBox',
           named: {
-            'aspectRatio': nx(ratio!),
+            'aspectRatio': _aspectRatioExpr(n, ratio!),
             'oneLine': _ratioOneLine(n),
             'maxFloor': replaced || _clips(n) || fillReplacedOnly
                 ? nx(0)
@@ -551,6 +551,31 @@ extension _Sizing on Emitter {
             pTracks.every((t) => t.kind == 'px' || (t.kind == 'fr' && t.minZero));
         if (!definite) return true;
       } else if (pd == 'inline-flex' || pd == 'inline-block' || pd == 'table' || pd == 'table-cell') {
+        return true;
+      }
+      final pw = _bb(p, 'width', horizontal: true);
+      if (pw != null && pw.isPx) return false;
+    }
+    return false;
+  }
+
+  /// Whether an ancestor can query this subtree's `minIntrinsicWidth` (including
+  /// horizontal `FlexLine` rows enforcing CSS Flexbox §4.5 `min-width: auto`,
+  /// non-`minmax(0,fr)` grids, inline-blocks, or tables). Wrapping wrappable
+  /// content in Flutter's `IntrinsicWidth` under such an ancestor poisons
+  /// `minIntrinsicWidth` to equal `maxIntrinsicWidth`; `ShrinkWidth` preserves it.
+  bool _needsTrueMinIntrinsicWidth(Node n) {
+    for (var p = n.parent; p != null; p = p.parent) {
+      final pd = _display(p);
+      if (pd == 'grid' || pd == 'inline-grid') {
+        final pTracks = _Grid._plainGridTracks(p['grid-template-columns'], allowSingle: true);
+        final definite = pd == 'grid' &&
+            pTracks != null &&
+            pTracks.every((t) => t.kind == 'px' || (t.kind == 'fr' && t.minZero));
+        if (!definite) return true;
+      } else if (pd == 'inline-flex' || pd == 'inline-block' || pd == 'table' || pd == 'table-cell') {
+        return true;
+      } else if (pd == 'flex' && !(p['flex-direction'] ?? 'row').startsWith('column')) {
         return true;
       }
       final pw = _bb(p, 'width', horizontal: true);

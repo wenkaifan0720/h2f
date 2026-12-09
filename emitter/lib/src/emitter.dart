@@ -7229,10 +7229,21 @@ class Emitter {
     if (c.name == 'ConstrainedBox' &&
         c.named.keys.every((k) => k == 'constraints' || k == 'child' || k == 'key')) {
       final cons = c.named['constraints'];
+      // `Container(width: double.infinity, constraints: BoxConstraints(maxWidth: M))`
+      // runs `constraints.tighten(width: double.infinity)` -> `minWidth: M, maxWidth: M`,
+      // poisoning `computeMinIntrinsicWidth` to `M` instead of `min(child, M)`!
+      // Keep `ConstrainedBox` outside `SizedBox`/`Container` whenever an axis is `double.infinity`.
+      bool hasInfinity(X? x) => switch (x) {
+        Lit l => l.code == 'double.infinity',
+        Pick p => p.runs.any((r) => hasInfinity(r.$2)),
+        _ => false,
+      };
       if (inner.name == 'Container' &&
           inner.named['constraints'] == null &&
           inner.named['margin'] == null &&
-          inner.named['child'] != null) {
+          inner.named['child'] != null &&
+          !hasInfinity(inner.named['width']) &&
+          !hasInfinity(inner.named['height'])) {
         return Call(
           'Container',
           named: {
@@ -7246,7 +7257,9 @@ class Emitter {
       if (inner.name == 'SizedBox' &&
           (inner.named['width'] != null || inner.named['height'] != null) &&
           inner.named['child'] != null &&
-          inner.named.keys.every((k) => k == 'width' || k == 'height' || k == 'child')) {
+          inner.named.keys.every((k) => k == 'width' || k == 'height' || k == 'child') &&
+          !hasInfinity(inner.named['width']) &&
+          !hasInfinity(inner.named['height'])) {
         return Call(
           'Container',
           named: {
@@ -12844,49 +12857,59 @@ class _FocusStateState extends State<_FocusState> {
 
   bool _scrollsOn(Node n, String side) => const {'auto', 'scroll'}.contains(n['overflow-$side'] ?? n['overflow']);
 
+  static bool _hasScrollFlexChild(X? x) => switch (x) {
+    null => false,
+    Ref r => _hasScrollFlexChild(r.body),
+    Call c when const {'Expanded', 'Flexible', 'Spacer'}.contains(c.name) => true,
+    _ => false,
+  };
+
+  static X? _unwrapScrollChild(X? x) => switch (x) {
+    Ref r => _unwrapScrollChild(r.body),
+    Call c
+        when const {
+          'Padding',
+          'DecoratedBox',
+          'ColoredBox',
+          'Container',
+          'KeyedSubtree',
+          'MouseRegion',
+          'StateOwner',
+          'StateToggle',
+          'IntrinsicHeight',
+          'ConstrainedBox',
+          'DefaultTextStyle',
+          'DefaultTextStyle.merge',
+        }.contains(c.name) =>
+      _unwrapScrollChild(c.named['child']),
+    _ => x,
+  };
+
+  static bool _isNonFlexingAxis(X? x, {required bool horizontal}) {
+    final inner = _unwrapScrollChild(x);
+    final want = horizontal ? 'Row' : 'Column';
+    if (inner case final Call c when c.name == want) {
+      final kids = c.named['children'];
+      return kids is ListX && !kids.items.any(_hasScrollFlexChild);
+    }
+    return false;
+  }
+
   bool _canNativeScroll(Node n, X child, {required bool horizontal}) {
     if (options.referenceOnly || _holdsSticky(n) || n['pointer-events'] == 'none') return false;
     if (n.elementKids.any(_Grid._hasStickyOrScroll)) return false;
-    bool hasFlex(X? x) => switch (x) {
-      null => false,
-      Ref r => hasFlex(r.body),
-      Call c when const {'Expanded', 'Flexible', 'Spacer'}.contains(c.name) => true,
-      _ => false,
-    };
-    X? unwrap(X? x) => switch (x) {
-      Ref r => unwrap(r.body),
-      Call c
-          when const {
-            'Padding',
-            'DecoratedBox',
-            'ColoredBox',
-            'Container',
-            'KeyedSubtree',
-            'MouseRegion',
-            'StateOwner',
-            'StateToggle',
-            'IntrinsicHeight',
-            'ConstrainedBox',
-          }.contains(c.name) =>
-        unwrap(c.named['child']),
-      _ => x,
-    };
-    final inner = unwrap(child);
+    final inner = _unwrapScrollChild(child);
     if (horizontal) {
-      if (inner case final Call c when c.name == 'Row') {
-        final kids = c.named['children'];
-        return kids is ListX && !kids.items.any(hasFlex);
-      }
-      return false;
+      return _isNonFlexingAxis(child, horizontal: true);
     } else {
       // Vertical inner scroller needs a bounded height so SingleChildScrollView doesn't throw.
       final h = _bb(n, 'height', horizontal: false);
       final mh = _bb(n, 'max-height', horizontal: false);
-      if ((h == null || !h.isFixed) && (mh == null || !mh.isFixed)) return false;
-      if (inner case final Call c when c.name == 'Column') {
-        final kids = c.named['children'];
-        return kids is ListX && !kids.items.any(hasFlex);
-      }
+      final fixedInsetH = n['position'] == 'fixed' &&
+          (parseLen(n['top'])?.isFixed ?? false) &&
+          (parseLen(n['bottom'])?.isFixed ?? false);
+      if ((h == null || !h.isFixed) && (mh == null || !mh.isFixed) && !fixedInsetH) return false;
+      if (_isNonFlexingAxis(child, horizontal: false)) return true;
       return inner is Call && const {'Wrap', 'Text', 'Text.rich'}.contains(inner.name);
     }
   }
@@ -12916,6 +12939,28 @@ class _FocusStateState extends State<_FocusState> {
       if (_holdsSticky(n)) {
         final pad = _padding(n);
         child = Call('StickyBlock', named: {'inset': pad.isZero ? null : _insets(pad), 'child': child});
+      }
+      // `ScrollBox` lays its child out under the scrollport's own bounded
+      // constraints so `furthestEdge` can measure overflow; guard a native
+      // Flutter `Column`/`Row` inside `ScrollBox` with `OverflowBox` so
+      // scrollable overflow never triggers RenderFlex overflow assertions.
+      if (!options.referenceOnly) {
+        final relaxY = sy && _isNonFlexingAxis(child, horizontal: false);
+        final relaxX = sx && _isNonFlexingAxis(child, horizontal: true);
+        if (relaxY || relaxX) {
+          child = Call(
+            'OverflowBox',
+            named: {
+              'alignment': const Lit('Alignment.topLeft'),
+              if (relaxX) 'minWidth': const Lit('0'),
+              if (relaxX) 'maxWidth': const Lit('double.infinity'),
+              if (relaxY) 'minHeight': const Lit('0'),
+              if (relaxY) 'maxHeight': const Lit('double.infinity'),
+              'fit': const Lit('.deferToChild'),
+              'child': child,
+            },
+          );
+        }
       }
       child = Call(
         'ScrollBox',

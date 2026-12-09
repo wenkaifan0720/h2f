@@ -464,6 +464,7 @@ class Node extends Kid {
             physical(strs(r['style'])),
             r['text'] == null ? null : strs(r['text']),
             _diffs(r['states']),
+            str(r['svg']),
           ),
       ],
       states: _diffs(j['states']),
@@ -899,7 +900,7 @@ class Node extends Kid {
     var text = band?.text == null || this.text == null ? this.text : {...this.text!, ...band!.text!};
     // A state's entry is at the base width: over a range it goes on top of
     // the range's own declarations, with the range's differences from it.
-    var markup = svg;
+    var markup = band?.svg ?? svg;
     var nextAttrs = attrs;
     for (final key in active) {
       (style, text) = _overlaid(key, style, text, band?.states ?? const {}, parent);
@@ -929,7 +930,7 @@ class Node extends Kid {
 /// One viewport-width range of an element (FORMAT v1.3): from [min] to
 /// [max] (null: no end), inclusive.
 class Band {
-  const Band(this.min, this.max, this.style, this.text, [this.states = const {}]);
+  const Band(this.min, this.max, this.style, this.text, [this.states = const {}, this.svg]);
   final int min;
   final int? max;
   final Map<String, String> style;
@@ -937,6 +938,9 @@ class Band {
 
   /// FORMAT v2: each state entry's differences over this range.
   final Map<String, StyleDiff> states;
+
+  /// Responsive SVG markup override for this viewport-width range.
+  final String? svg;
 }
 
 /// What a state key changes on an element (FORMAT v2): style declarations
