@@ -1,0 +1,2365 @@
+// page.json (FORMAT v2.5, the Chrome resolver's meaning) from an HTML file, read without a browser.
+import { counterStyle, markerText, representation } from "./counters.ts";
+import { existsSync, readFileSync } from "node:fs";
+import { serializeOuter } from "parse5";
+import { adapter } from "parse5-htmlparser2-tree-adapter";
+import { svgMarkup, svgTextRuns, type SvgCtx } from "./svg";
+import { coverageOf, fontInfo } from "./cmap.ts";
+import { fallbackClass, sysCoverage, systemFallback } from "./fallback.ts";
+import { authorSheets, inlineDecls, nonWs, uaSheets } from "./sheets.ts";
+import { candsFor, customProps, hintsOf, resolveVars, subst, physical, setRegistered, winners, type Cand, type ContainerCtx, type WinnerOut } from "./cascade.ts";
+import { containerQueriesMatch, estimateBox, type BoxEst } from "./container.ts";
+import { clearFontPending, fontPending } from "./registered.ts";
+import { compileList, disabledEl as isEffectivelyDisabled, menuSelect, selectSize, setForce, type Compiled, type Force } from "./selectors.ts";
+import type { Rule } from "./sheets.ts";
+import type { AtRule } from "postcss";
+import { analysePart, HAS_STATE, ORDER, type Analysed } from "./states.ts";
+import { setFaceMetrics, setScheme, setViewport, topLevelItems, type Style, type FaceMetrics } from "./computed.ts";
+import { expand } from "./expand.ts";
+import { parts, splitComma, tokenize } from "./values.ts";
+import { widthRanges } from "./media.ts";
+import { densityAdjusted, imageCandidate } from "./srcset.ts";
+import { Messages } from "./messages.ts";
+import { ORIGIN, Site } from "./site.ts";
+import { basename, dirname } from "node:path";
+import { createHash } from "node:crypto";
+import SYSFONTS from "./sysfonts.json" with { type: "json" };
+import { type AnyNode, type Element, attr, documentElement, elementChildren, getById, isElement, isText, locOf, parentElement, parseHtml, parseXhtml, isXhtmlPath, tagOf, textContent } from "./parse.ts";
+
+const SKIP_TAGS = new Set(["script", "style", "noscript", "template", "meta", "link", "title", "head", "base"]);
+const FALLBACK_HOSTS = new Set(["video", "audio", "canvas", "iframe", "meter", "progress"]);
+const ATTRS = ["id", "src", "alt", "href", "role", "aria-label", "aria-current", "aria-selected", "aria-pressed",
+  "aria-expanded", "aria-controls", "aria-checked", "aria-disabled", "title", "name", "type", "value", "placeholder",
+  "checked", "disabled", "selected", "multiple", "readonly", "required", "rows", "cols", "min", "max", "step",
+  "maxlength", "size", "for", "class", "colspan", "rowspan", "open", "hidden", "data-state",
+  "target", "download", "rel", "referrerpolicy", "action", "method", "enctype", "form", "formaction", "formmethod",
+  "formtarget", "formenctype",
+  "popover", "popovertarget", "popovertargetaction", "commandfor", "command", "closedby", "low", "high", "optimum",
+  "poster"];
+const CONTROL_TAGS = new Set(["input", "textarea", "select", "button", "progress", "meter", "output", "video", "audio"]);
+const TEXTUAL_INPUT = new Set(["text", "search", "url", "tel", "email", "password", "number"]);
+const ICON_ATTRS = ["name", "size", "color", "weight"];
+export const TEXT_PROPS = [
+  "font-family", "font-size", "font-weight", "font-style", "font-stretch", "line-height", "color",
+  "letter-spacing", "word-spacing", "white-space", "white-space-collapse", "text-wrap-mode", "text-wrap-style",
+  "font-variation-settings", "font-feature-settings", "font-variant-numeric", "font-variant-caps",
+  "font-variant-ligatures", "font-kerning", "font-optical-sizing", "font-synthesis", "text-align", "text-align-last",
+  "text-transform", "text-indent", "text-shadow", "text-rendering", "-webkit-font-smoothing", "overflow-wrap",
+  "word-break", "line-break", "hyphens", "tab-size", "direction", "writing-mode", "visibility",
+  "-webkit-text-stroke-width", "-webkit-text-stroke-color", "-webkit-text-fill-color",
+];
+const PIC_PREFIX = "http://h2f.local/__h2f/pic/";
+const BENCH_PIC = /(?:https?:\/\/[^\s"'()]*?)?\/api\/runs\/[^/\s"'()]+\/pictures\/([0-9a-zA-Z_-]+)(?:\?[^\s"'()]*)?/g;
+const unPic = (s: string) => s.split(PIC_PREFIX).join("picture:").replace(BENCH_PIC, "picture:$1");
+const OPEN_QUOTE = String.fromCodePoint(0x201c), CLOSE_QUOTE = String.fromCodePoint(0x201d);
+
+/** siteRoot: the directory served as the site (root-relative addresses), default the page's; fontsDir: the resolver's
+ * font store, read for its Google Fonts cache; picsDir: where picture files are copied (none: ids and sizes only). */
+export type ReadOpts = { viewport: { width: number; height: number }; boardId?: string; siteRoot?: string; fontsDir?: string; picsDir?: string; standIns?: string;
+  /** the read's preferred colour scheme; readPage writes the scheme:dark entries unless it is "light" (--no-scheme) */
+  scheme?: "light" | "dark";
+  /** (M2) the widths a range is resolved at when one lies inside it (the oracle widths; default 390, 768, 1440); ranges: false reads the base only */
+  widths?: number[]; ranges?: boolean;
+  /** (step 4) states: false leaves the states out (--no-states) */
+  states?: boolean };
+/** One reading at one width. allText: every node's computed text as textAll (a range pass diffs it); keepWs: whitespace
+ *  runs another range keeps (parent id/child index); svgText: an svg's computed text as textAll too (a state entry
+ *  compares an svg's currentColor text; a plain range entry does not). */
+type OnceOpts = { allText?: boolean; keepWs?: Set<string>; svgText?: boolean };
+/** faces: the fonts entries, each with its @font-face index (null: a system face) */
+type Once = { page: any; messages: Messages; media: string[]; mediaRules: string[]; wsKeys: Set<string>; faces: { f: any; order: number | null }[];
+  /** (step 4) a condition's node outputs (probe), the owners (plan), a condition's force (condOf), declared openers and closers */
+  probe: (c: any, extra?: Iterable<string>, all?: boolean) => ProbeOut; plan: (declared: Set<string>) => any[]; condOf: (owners: { id: string; states: string[] }[]) => any;
+  declaredOpeners: () => Record<string, string[]>; declaredClosers: (key: string) => string[];
+  /** every node of the read (a whole-page condition: the dark scheme), svgs with their inside transition */
+  everything: () => ProbeOut };
+/** (step 4) a condition's truth: node outputs of what was built again, the elements whose style is taken (built), and
+ *  those the condition reaches (affected: the text under them and their svgs are taken) */
+type ProbeOut = { out: Map<string, any>; built: Set<string>; affected: Set<string> };
+type ElState = { cands: Cand[]; customs: Map<string, string>; w: WinnerOut; cs: Style };
+
+export function textOf(cs: Style): Record<string, string> {
+  const t: Record<string, string> = {};
+  for (const p of TEXT_PROPS) {
+    const v = cs.resolved(p);
+    if (v !== "") t[p] = v;
+  }
+  if (t["-webkit-text-stroke-width"] === "0px") delete t["-webkit-text-stroke-color"];
+  if (t["-webkit-text-fill-color"] === t.color) delete t["-webkit-text-fill-color"];
+  return t;
+}
+
+function readOnce(site: Site, opts: ReadOpts, x: OnceOpts = {}): Once {
+  const htmlPath = site.htmlPath;
+  setViewport(opts.viewport);
+  let msgs = new Messages();
+  const buf = readFileSync(htmlPath);
+  const html = buf.toString("utf8");
+  const doc = isXhtmlPath(htmlPath) ? parseXhtml(html) : parseHtml(html);
+  const scheme = opts.scheme ?? "light";
+  setScheme(scheme);
+  const env = { width: opts.viewport.width, height: opts.viewport.height, scheme };
+  const ua = uaSheets(env, msgs);
+  const seen: string[] = [], mediaRules: string[] = [];
+  const author = authorSheets(doc, htmlPath, { ...env, seen, mediaRules }, msgs, site);
+  setRegistered(new Map(Object.entries(author.properties ?? {})));
+
+  // the page's @font-face faces by family, and CSS font matching among them
+  const weightOf = (w: string) => { const k = w.trim().toLowerCase(); return k === "normal" ? "400" : k === "bold" ? "700" : k; };
+  const facesOf = new Map<string, typeof author.fonts>();
+  for (const f of author.fonts) { const k = f.family.toLowerCase(); if (!facesOf.has(k)) facesOf.set(k, []); facesOf.get(k)!.push(f); }
+  const STRETCH_KW: Record<string, number> = { "ultra-condensed": 50, "extra-condensed": 62.5, condensed: 75, "semi-condensed": 87.5, normal: 100, "semi-expanded": 112.5, expanded: 125, "extra-expanded": 150, "ultra-expanded": 200 };
+  const stretchPct = (s: string) => STRETCH_KW[s.trim().toLowerCase()] ?? (parseFloat(s) || 100);
+  /** the face of an @font-face family CSS font matching picks: font-stretch, then font-style, then font-weight */
+  const authorFace = (faces: NonNullable<ReturnType<typeof facesOf.get>>, cs: Style) => {
+    const style = cs.get("font-style"), wt = parseFloat(cs.get("font-weight")) || 400, want = stretchPct(cs.get("font-stretch"));
+    const sRange = (f: (typeof faces)[0]) => { const p = (f.stretch || "normal").trim().split(/\s+/).map(stretchPct); return [p[0]!, p[1] ?? p[0]!] as [number, number]; };
+    const sDist = (f: (typeof faces)[0]) => {
+      const [lo, hi] = sRange(f);
+      if (want >= lo && want <= hi) return 0;
+      const near = want < lo ? lo : hi;
+      // at or under 100% narrower faces first, else wider first
+      return want <= 100 ? (near < want ? want - near : 1000 + near - want) : (near > want ? near - want : 1000 + want - near);
+    };
+    const bestS = Math.min(...faces.map(sDist));
+    const byStretch = faces.filter((f) => sDist(f) === bestS);
+    const sameStyle = byStretch.filter((f) => (f.style || "normal").toLowerCase().startsWith(style === "normal" ? "normal" : "italic") || ((f.style || "normal") === "oblique" && style !== "normal"));
+    const pool = sameStyle.length ? sameStyle : byStretch;
+    const range = (f: (typeof faces)[0]) => { const p = weightOf(f.weight).split(/\s+/).map(Number); return [p[0]!, p[1] ?? p[0]!] as [number, number]; };
+    const dist = (f: (typeof faces)[0]) => {
+      const [lo, hi] = range(f);
+      if (wt >= lo && wt <= hi) return 0;
+      // CSS font matching: 400-500 look up to 500 then down then up; under 400 down first; over 500 up first
+      const near = wt < lo ? lo : hi;
+      const below = near < wt;
+      if (wt >= 400 && wt <= 500) return near > wt && near <= 500 ? near - wt : below ? 1000 + (wt - near) : 2000 + (near - wt);
+      if (wt < 400) return below ? wt - near : 1000 + (near - wt);
+      return below ? 1000 + (wt - near) : near - wt;
+    };
+    return [...pool].sort((a, b) => dist(a) - dist(b))[0] ?? null;
+  };
+  const fileOfFace = (f: (typeof author.fonts)[0]) => f.urls.find((u) => !/^[a-z]+:/i.test(u) && existsSync(u)) ?? null;
+  // a face whose sources are all files of the page's site (its own addresses) that are not there fails to load; a source
+  // on another host (served to Chrome from the font cache) is taken as loading
+  const failedFace = (f: (typeof author.fonts)[0]) => f.urls.length > 0 && f.urls.every((u) => !/^[a-z]+:/i.test(u) || /^file:/i.test(u) || u.startsWith(ORIGIN + "/")) && !fileOfFace(f);
+  // ch and ex: the primary face's metrics (the first family the page or the machine has)
+  const faceMetrics = (cs: Style): FaceMetrics | null => {
+    for (const { name: fam, unknown } of fontFamilies(cs)) {
+      if (unknown) return null;
+      const faces = facesOf.get(fam);
+      if (faces) { const f = authorFace(faces, cs); const file = f ? fileOfFace(f) : null; if (file) return fontInfo(file); if (f && failedFace(f)) continue; return null; }
+      const sys = sysFamily(fam);
+      const f = sys ? nearestFace(sys, cs.get("font-style"), parseFloat(cs.get("font-weight")) || 400) : null;
+      // a system face's metrics come from the table (recorded once), not from the machine's font file
+      if (f) return { zero: f.zero ?? null, xHeight: f.xHeight ?? null };
+    }
+    return null;
+  };
+  setFaceMetrics(faceMetrics);
+  const docEl = documentElement(doc);
+  if (!docEl) throw new Error("no html element");
+  const where = (n: AnyNode) => { const l = locOf(n); return l ? `${htmlPath}:${l.line}:${l.col}` : htmlPath; };
+
+  // the root: a board's one child, else the document element
+  const board = getById(doc, opts.boardId ?? "h2f-board");
+  let root: Element = docEl;
+  if (board) {
+    const kids = elementChildren(board);
+    if (kids.length !== 1) throw new Error("the board holds " + kids.length + " elements, not one root");
+    root = kids[0]!;
+  }
+
+  // ids, as the resolver's stamp() gives them
+  const ids = new Map<Element, string>();
+  const fallbackHosts = new Set<string>();
+  let n = 0;
+  const stamp = (el: Element) => {
+    if (SKIP_TAGS.has(tagOf(el))) return;
+    const id = "e" + n++;
+    ids.set(el, id);
+    if (tagOf(el) === "svg") return;
+    if (FALLBACK_HOSTS.has(tagOf(el))) { fallbackHosts.add(id); return; }
+    for (const k of elementChildren(el)) stamp(k);
+  };
+  stamp(root);
+
+  // the cascade, parents first
+  let states = new Map<Element, ElState>();
+  let boxMemo = new Map<Element, BoxEst>();
+  let rootState: ElState | null = null;
+  // (step 4) a probe's cascade: an element it does not reach keeps the base's state; one whose matched rules are the
+  // base's keeps its candidates (its parent may differ)
+  let baseStates: Map<Element, ElState> | null = null, probeAffected: Set<Element> | null = null, probeChanged: Set<Element> | null = null;
+  let probing = false;
+  const displayParent = (el: Element): Element | null => {
+    let p = parentElement(el);
+    while (p && stateOf(p).cs.get("display") === "contents") p = parentElement(p);
+    return p;
+  };
+  const boxOf = (el: Element): BoxEst => {
+    const hit = boxMemo.get(el);
+    if (hit) return hit;
+    const dp = displayParent(el);
+    const pBox = dp ? boxOf(dp) : null;
+    const pCs = dp ? stateOf(dp).cs : null;
+    const st = stateOf(el);
+    const rootFs = rootState ? rootState.cs.fontSize() : (st.cs.fontSize() || 16);
+    const b = estimateBox(el, st.cs, dp, pBox, pCs, (sib) => stateOf(sib).cs, rootFs, opts.viewport.width, opts.viewport.height);
+    boxMemo.set(el, b);
+    return b;
+  };
+  const containerCtxFor = (el: Element | null): ContainerCtx | undefined => {
+    if (!author.hasContainer || !el) return undefined;
+    const stack = boxOf(el).containers;
+    const rootFs = rootState ? rootState.cs.fontSize() : 16;
+    return { stack, rootFontSize: rootFs, vw: opts.viewport.width, vh: opts.viewport.height };
+  };
+  // an element's custom properties and winners; a registered property's em and rem are computed against the element's
+  // font size and the root's (CSS Properties and Values 1, 2.4), so where one holds them the custom properties are
+  // computed again once the font size is known
+  const styled = (cands: Cand[], parentCustoms: Map<string, string> | null, ctx: Parameters<typeof winners>[2]) => {
+    clearFontPending();
+    let customs = customProps(cands, parentCustoms);
+    let w = winners(cands, customs, ctx);
+    if (fontPending()) {
+      clearFontPending();
+      const em = w.cs.fontSize();
+      customs = customProps(cands, parentCustoms, { em, rem: ctx.root ? ctx.root.fontSize() : em });
+      w = winners(cands, customs, ctx);
+    }
+    return { customs, w };
+  };
+  const stateOf = (el: Element): ElState => {
+    const hit = states.get(el);
+    if (hit) return hit;
+    if (baseStates && !probeAffected!.has(el)) { const b = baseStates.get(el); if (b) return b; }
+    const parent = parentElement(el);
+    const ps = parent ? stateOf(parent) : null;
+    const at = where(el);
+    const prev = baseStates && !probeChanged!.has(el) ? baseStates.get(el) : undefined;
+    const cands = prev ? prev.cands : candsFor(el, null, ua, author, inlineDecls(el, htmlPath, msgs, site), hintsOf(el, at), containerCtxFor(parent));
+    const dp = parent ? displayParent(el) : null;
+    const flexParent = !!dp && /^(inline-)?(flex|grid)$/.test(stateOf(dp).cs.get("display"));
+    const { customs, w } = styled(cands, ps ? ps.customs : null, { parent: ps ? ps.cs : null, root: rootState ? rootState.cs : null, isRoot: el === docEl, pseudo: null, tag: tagOf(el), menuSelect: menuSelect(el), flexParent, note: (m) => msgs.add(at, m) });
+    const st = { cands, customs, w, cs: w.cs };
+    states.set(el, st);
+    if (el === docEl) rootState = st;
+    return st;
+  };
+  stateOf(docEl);
+
+  const NO_AUTHOR = { rules: [], fonts: [], keyframes: {}, cssBytes: 0, layers: [] };
+  let svgAt = "";
+  const svgCtx: SvgCtx = {
+    cs: (el) => stateOf(el).cs,
+    under: (el, parent) => { const st = stateOf(el); return winners(st.cands, st.customs, { parent, root: rootState!.cs, isRoot: false, pseudo: null, tag: tagOf(el), flexParent: false, note: () => {} }).cs; },
+    withColor: (el, color) => {
+      const st = stateOf(el), p = parentElement(el);
+      const set: Cand = { name: "color", value: color, important: true, origin: "author", order: Number.MAX_SAFE_INTEGER, at: "probe" };
+      return winners([...st.cands, set], st.customs, { parent: p ? stateOf(p).cs : null, root: rootState!.cs, isRoot: el === docEl, pseudo: null, tag: tagOf(el), flexParent: false, note: () => {} }).cs;
+    },
+    bare: (el, parent) => winners(candsFor(el, null, ua, NO_AUTHOR, [], hintsOf(el, "bare")), new Map(), { parent, root: rootState!.cs, isRoot: false, pseudo: null, tag: tagOf(el), flexParent: false, note: () => {} }).cs,
+    note: (m) => msgs.add(svgAt, m),
+  };
+
+  // an element in a display: none tree (its own or an ancestor's): Chrome keeps no style for it, and CDP's matched rules
+  // for its ::before / ::after leave the browser's own out (probed, Chrome 156); nothing of it is laid out
+  let noneMemo = new Map<Element, boolean>();
+  const inNone = (el: Element): boolean => {
+    let v = noneMemo.get(el);
+    if (v === undefined) {
+      const p = parentElement(el);
+      v = stateOf(el).cs.get("display") === "none" || (!!p && inNone(p));
+      noneMemo.set(el, v);
+    }
+    return v;
+  };
+  // ComputedStyle::MarkerShouldBeInside: list-style-position: inside, or an inline list item
+  const markerInside = (cs: Style) => cs.get("list-style-position") === "inside" || /^inline\b.*\blist-item\b/.test(cs.get("display"));
+  const pseudoOf = (el: Element, which: string): WinnerOut | null => {
+    const st = stateOf(el);
+    const cands = candsFor(el, which, ua, author, [], [], containerCtxFor(el));
+    if (!cands.length && which !== "marker" && which !== "placeholder") return null;
+    const ctx = { parent: st.cs, root: rootState!.cs, isRoot: false, pseudo: which, tag: "::" + which, flexParent: /^(inline-)?(flex|grid)$/.test(st.cs.get("display")), note: (m: string) => msgs.add(where(el) + "::" + which, m), markerOutside: which === "marker" && !markerInside(st.cs) };
+    const all = styled(cands, st.customs, ctx).w;
+    if ((which !== "before" && which !== "after") || !inNone(el) || !cands.some((c) => c.origin === "ua")) return all;
+    // the style written from the author's rules alone; the computed style (content, text) from all of them
+    const own = cands.filter((c) => c.origin !== "ua");
+    const w = styled(own, st.customs, { ...ctx, note: () => {} }).w;
+    return { ...w, cs: all.cs };
+  };
+
+  // (v2.5) a control's standard parts (FORMAT: parts): for each part an author rule targets, the winning declarations
+  // of its rules, only the longhands an author rule declares. A part inherits from the host, the thumb from the track,
+  // a progress or meter value from its bar. Chrome sets the value's inline-size in its own style attribute, which wins
+  // over an author rule.
+  const num = (v: string | null): number | null => (v !== null && /^\s*[+-]?(\d+\.?\d*|\.\d+)(e[+-]?\d+)?\s*$/i.test(v) ? parseFloat(v) : null);
+  const partNames = (el: Element, tag: string, itype: string): string[] => {
+    if (tag === "progress") return ["progress-bar", "progress-value"];
+    if (tag === "meter") return ["meter-bar", "meter-" + meterRegion(el)];
+    if (tag !== "input") return [];
+    if (itype === "file") return ["file-selector-button"];
+    if (itype === "range") return ["slider-track", "slider-thumb"];
+    if (itype === "color") return ["color-swatch"];
+    if (/^(date|datetime-local|month|week|time)$/.test(itype)) return ["calendar-picker-indicator"];
+    if (itype === "search") return ["search-cancel-button"];
+    return [];
+  };
+  const meterNums = (el: Element) => {
+    const min = num(attr(el, "min")) ?? 0;
+    const max = Math.max(min, num(attr(el, "max")) ?? Math.max(min, 1));
+    const clamp = (x: number) => Math.min(max, Math.max(min, x));
+    const value = clamp(num(attr(el, "value")) ?? 0);
+    const low = clamp(num(attr(el, "low")) ?? min);
+    const high = Math.max(low, clamp(num(attr(el, "high")) ?? max));
+    const optimum = clamp(num(attr(el, "optimum")) ?? (min + max) / 2);
+    return { min, max, value, low, high, optimum };
+  };
+  // HTMLMeterElement::GetGaugeRegion
+  const meterRegion = (el: Element): string => {
+    const { value, low, high, optimum } = meterNums(el);
+    if (optimum < low) return value <= low ? "optimum" : value <= high ? "suboptimum" : "even-less-good";
+    if (high < optimum) return high <= value ? "optimum" : low <= value ? "suboptimum" : "even-less-good";
+    return low <= value && value <= high ? "optimum" : "suboptimum";
+  };
+  const valueWidth = (el: Element, tag: string): number | null => {
+    if (tag === "meter") { const m = meterNums(el); return m.max > m.min ? ((m.value - m.min) / (m.max - m.min)) * 100 : 0; }
+    const v = num(attr(el, "value"));
+    if (v === null) return null; // indeterminate: no width set
+    const max0 = num(attr(el, "max"));
+    const max = max0 !== null && max0 > 0 ? max0 : 1;
+    return (Math.min(max, Math.max(0, v)) / max) * 100;
+  };
+  const PART_TEXT = ["font-family", "font-size", "font-weight", "font-style", "font-stretch", "line-height", "color", "letter-spacing", "word-spacing", "text-align", "text-transform"];
+  const partsOf = (el: Element, tag: string, itype: string): Record<string, any> | null => {
+    const names = partNames(el, tag, itype);
+    if (!names.length) return null;
+    const st = stateOf(el);
+    const csOf = new Map<string, Style>();
+    const out: Record<string, any> = {};
+    for (const name of names) {
+      const cands = candsFor(el, "part:" + name, ua, author, [], []);
+      const authored = cands.filter((c) => c.origin === "author" && !c.name.startsWith("--"));
+      if (name === "progress-value" || name.startsWith("meter-") && name !== "meter-bar") {
+        const w = valueWidth(el, tag);
+        if (w !== null) cands.push({ name: "inline-size", value: fmtPct(w), important: false, origin: "author", order: 1e9, at: where(el) } as Cand);
+      }
+      const parent = name === "slider-thumb" ? csOf.get("slider-track") : name === "progress-value" ? csOf.get("progress-bar") : name.startsWith("meter-") && name !== "meter-bar" ? csOf.get("meter-bar") : null;
+      const ctx = { parent: parent ?? st.cs, root: rootState!.cs, isRoot: false, pseudo: "part:" + name, tag: "::" + name, flexParent: false, note: (m: string) => msgs.add(where(el) + "::" + name, m) };
+      const { w, customs } = styled(cands, st.customs, ctx);
+      csOf.set(name, w.cs);
+      if (!authored.length) continue;
+      const wm = w.cs.get("writing-mode"), rtl = w.cs.get("direction") === "rtl";
+      const mine = new Set(authored.flatMap((c) => {
+        const value = subst(c.value, (key) => customs.get(key) ?? null);
+        return expand(c.name, value ?? "unset").map(([lh]) => physical(lh, wm, rtl));
+      }));
+      const style = Object.fromEntries(Object.keys(w.style).sort().filter((k) => mine.has(k)).map((k) => [k, w.style[k]!]));
+      if (!Object.keys(style).length) continue;
+      const part: any = { style };
+      if (name === "file-selector-button") { const t = textOf(w.cs); part.text = Object.fromEntries(PART_TEXT.filter((k) => k in t).map((k) => [k, t[k]])); }
+      out[name] = part;
+    }
+    return Object.keys(out).length ? out : null;
+  };
+  const fmtPct = (x: number) => { const s = Number(x.toPrecision(6)); return String(s) + "%"; };
+
+  const isInlineLevel = (k: AnyNode | null): boolean => {
+    if (!k) return false;
+    if (isText(k)) return k.data.trim() !== "";
+    if (!isElement(k) || !ids.has(k)) return false;
+    const cs = stateOf(k).cs;
+    return cs.get("display").startsWith("inline") && cs.get("position") !== "absolute" && cs.get("position") !== "fixed" && cs.get("float") === "none";
+  };
+  // A trailing space in an inline element can separate its last glyph from
+  // content outside that element. Follow the same inline formatting context.
+  type Edge = "ink" | "space" | "break" | "empty";
+  const inlineEdge = (n: AnyNode, last: boolean, allowReplaced = true): Edge => {
+    if (isText(n)) {
+      if (!n.data) return "empty";
+      const c = last ? n.data.at(-1)! : n.data[0]!;
+      if (!/[ \t\r\n]/.test(c)) return "ink";
+      return last || !/[^ \t\r\n]/.test(n.data) ? "space" : "ink";
+    }
+    if (!isElement(n) || !ids.has(n)) return "empty";
+    const cs = stateOf(n).cs, display = cs.get("display");
+    if (display === "none" || cs.get("float") !== "none" || /^(absolute|fixed)$/.test(cs.get("position"))) return "empty";
+    if (tagOf(n) === "br") return "break";
+    const replaced = /^(img|input|select|textarea|button|svg|canvas|video|iframe|object|embed|meter|progress)$/.test(tagOf(n));
+    // The advance after a replaced box depends on its used width and the line break.
+    if (replaced && !allowReplaced) return "break";
+    if (display !== "inline" && display !== "contents") return display.startsWith("inline") ? "ink" : "break";
+    if (replaced) return "ink";
+    const children = n.children as AnyNode[];
+    for (let i = last ? children.length - 1 : 0; last ? i >= 0 : i < children.length; i += last ? -1 : 1) {
+      const e = inlineEdge(children[i]!, last, allowReplaced);
+      if (e !== "empty" && (last || e !== "space")) return e;
+    }
+    return "empty";
+  };
+  const followedByInlineInk = (el: Element): boolean => {
+    for (let p: Element | null = el; p && /^(inline|contents)$/.test(stateOf(p).cs.get("display")); p = parentElement(p)) {
+      const host = parentElement(p);
+      if (!host) break;
+      const inner = stateOf(p).cs, outer = stateOf(host).cs;
+      // An orthogonal inline establishes its own formatting context. A wrap
+      // opportunity inside a nowrap run can also discard the space at the break.
+      if (inner.get("writing-mode").startsWith("horizontal") !== outer.get("writing-mode").startsWith("horizontal") ||
+          (inner.get("text-wrap-mode") === "wrap" && outer.get("text-wrap-mode") === "nowrap")) break;
+      for (let n = p.next; n; n = n.next) {
+        const e = inlineEdge(n, false);
+        if (e === "ink" || e === "break") return e === "ink";
+      }
+    }
+    return false;
+  };
+  // whitespace runs kept here, by parent id and child index (a range pass keeps in the base what another width keeps)
+  let wsKeys = new Set<string>();
+  const wsKey = (t: AnyNode, parent: Element) => ids.get(parent) + "/" + (parent.children as AnyNode[]).indexOf(t);
+  const keepText = (t: AnyNode & { data: string }, parent: Element): boolean => {
+    if (t.data.trim() !== "") return true;
+    if (t.data === "") return false;
+    const key = wsKey(t, parent);
+    if (x.keepWs?.has(key)) return true;
+    const kept = keepText0(t, parent);
+    if (kept) wsKeys.add(key);
+    return kept;
+  };
+  const keepText0 = (t: AnyNode & { data: string }, parent: Element): boolean => {
+    const pcs = stateOf(parent).cs;
+    // A native select projects its options into the control. Whitespace in its
+    // light DOM (and between an optgroup's options) has no text rectangle,
+    // even when the inherited white-space value is pre.
+    const parentTag = tagOf(parent);
+    if (parentTag === "select" || parentTag === "optgroup") {
+      let select: Element | null = parent;
+      while (select && tagOf(select) !== "select") select = parentElement(select);
+      if (select && stateOf(select).cs.get("appearance") !== "base-select") {
+        return !/^(inline-)?(flex|grid)$|^none$|^contents$/.test(pcs.get("display")) && isInlineLevel(t.prev) && isInlineLevel(t.next);
+      }
+    }
+    // CSS collapses segment breaks, tabs and U+0020. The other spacing characters
+    // trimmed by JS (NBSP, ideographic space, etc.) still occupy a glyph advance.
+    if (/[^\t\n\f\r \uFEFF]/u.test(t.data) && pcs.get("font-size") !== "0px" && !inNone(parent)) return true;
+    if (/^(inline-)?(flex|grid)$|^none$|^contents$/.test(pcs.get("display"))) return false;
+    if (/^(preserve|preserve-spaces|break-spaces)$/.test(pcs.get("white-space-collapse"))) return true;
+    if (!t.next && t.prev && pcs.get("display") === "inline" && pcs.get("font-size") !== "0px" &&
+        !inNone(parent) && inlineEdge(t.prev, true, false) === "ink" && followedByInlineInk(parent)) return true;
+    // A hidden inline sibling contributes no box. Of the whitespace on both
+    // sides of it, the first run gets the separator's advance.
+    if (t.prev && isInlineLevel(t.prev) && inlineEdge(t.prev, true) === "ink" && isElement(t.next) &&
+        stateOf(t.next).cs.get("display") === "none" && !inNone(parent) && pcs.get("font-size") !== "0px") {
+      let n = t.next.next;
+      while (n && (isText(n) && !n.data.trim() || isElement(n) && stateOf(n).cs.get("display") === "none")) n = n.next;
+      if (n && isInlineLevel(n) && inlineEdge(n, false) === "ink") return true;
+    }
+    return isInlineLevel(t.prev) && isInlineLevel(t.next);
+  };
+  // Counter instances are shared with descendants and following siblings. A reset
+  // in a child list shadows the outer counter until traversal leaves that list.
+  type CounterFrame = { value: number; depth: number };
+  type CounterScope = Map<string, CounterFrame[]>;
+  const generatedCounters = new WeakMap<typeof states, Map<string, string[]>>();
+  const counterStrings = () => {
+    const known = generatedCounters.get(states);
+    if (known) return known;
+    const result = new Map<string, string[]>();
+    const apply = (cs: Style, scope: CounterScope, depth: number) => {
+      for (const prop of ["counter-reset", "counter-increment", "counter-set"]) {
+        const value = cs.get(prop);
+        if (!value || value === "none") continue;
+        const tokens = parts(tokenize(value));
+        for (let i = 0; i + 1 < tokens.length; i += 2) {
+          const name = tokens[i]!, number = tokens[i + 1]!;
+          if (name.t !== "ident" || number.t !== "num") continue;
+          const stack = scope.get(name.v) ?? [];
+          let frame = stack.at(-1);
+          if (!frame || (prop === "counter-reset" && frame.depth !== depth)) {
+            frame = { value: 0, depth };
+            scope.set(name.v, [...stack, frame]);
+          }
+          frame.value = prop === "counter-increment" ? Math.max(-2147483648, Math.min(2147483647, frame.value + number.n)) : number.n;
+        }
+      }
+    };
+    const visit = (el: Element, scope: CounterScope, depth: number) => {
+      const cs = stateOf(el).cs;
+      if (cs.get("display") === "none") return;
+      apply(cs, scope, depth);
+      const nested = new Map(scope);
+      const pseudo = (which: string) => {
+        const p = pseudoOf(el, which);
+        if (!p || p.cs.get("display") === "none") return;
+        const content = p.cs.get("content");
+        if (!content || content === "none" || content === "normal") return;
+        apply(p.cs, nested, depth + 1);
+        if (!/counters?\(/i.test(content)) return;
+        const values: string[] = [];
+        for (const t of tokenize(content)) {
+          if (t.t !== "fn" || !/^counters?$/i.test(t.name)) continue;
+          const args = splitComma(t.args).map(a => parts(a)[0]);
+          const name = args[0];
+          if (name?.t !== "ident") continue;
+          const multi = t.name.toLowerCase() === "counters", separator = multi ? args[1] : null;
+          const format = args[multi ? 2 : 1];
+          const style = counterStyle(format?.t === "ident" ? format.v : "decimal") ?? counterStyle("decimal")!;
+          const stack = nested.get(name.v)?.map(frame => frame.value) ?? [name.v === "list-item" && isListItem(el) ? ordinalOf(el) : 0];
+          values.push((multi ? stack : stack.slice(-1)).map(v => representation(style, v)).join(separator?.t === "str" ? separator.v : ""));
+        }
+        result.set(ids.get(el) + "::" + which, values);
+      };
+      pseudo("before");
+      for (const child of elementChildren(el)) if (ids.has(child)) visit(child, nested, depth + 1);
+      pseudo("after");
+    };
+    visit(root, new Map(), 0);
+    generatedCounters.set(states, result);
+    return result;
+  };
+  const pseudoText = (pcs: Style, el: Element, which: string): { text: string } | null => {
+    const c = pcs.get("content");
+    if (!c || c === "none" || c === "normal") return null;
+    const laidOut = !inNone(el);
+    let text = "", counterIndex = 0;
+    for (const t of tokenize(c)) {
+      if (t.t === "str") text += t.v;
+      else if (!laidOut) continue;
+      else if (t.t === "ident" && t.v.toLowerCase() === "open-quote") text += OPEN_QUOTE;
+      else if (t.t === "ident" && t.v.toLowerCase() === "close-quote") text += CLOSE_QUOTE;
+      else if (t.t === "fn" && t.name.toLowerCase() === "attr") {
+        const name = parts(t.args)[0];
+        if (name?.t === "ident") text += attr(el, name.v.toLowerCase()) ?? "";
+      } else if (t.t === "fn" && /^counters?$/i.test(t.name)) {
+        text += counterStrings().get(ids.get(el) + "::" + which)?.[counterIndex++] ?? "";
+      }
+    }
+    return { text };
+  };
+
+  // (v2.5) the ::marker of a list item: a symbol for disc/circle/square, else the counter text
+  // the list item's ordinal (Blink's ListItemOrdinal, probed in Chrome 156): its list is the nearest ol, ul or menu
+  // above it (else its parent), its items the list items under that list but not under a nearer list. An item's value
+  // is its value attribute, else the one before plus its increment (counter-increment: list-item N, else 1; reversed:
+  // minus). The first counts from an ol's start (else 1; reversed: the number of items). An author counter-reset of
+  // list-item on the list does not move it.
+  const htmlInt = (v: string | null): number | null => { const m = v === null ? null : /^\s*([+-]?\d+)/.exec(v); return m ? parseInt(m[1]!) : null; };
+  const isList = (e: Element) => /^(ol|ul|menu)$/.test(tagOf(e));
+  const isListItem = (e: Element) => ids.has(e) && !inNone(e) && stateOf(e).cs.get("display").includes("list-item");
+  const ordinals = new Map<Element, Map<Element, number>>();
+  const ordinalOf = (el: Element): number => {
+    let owner = parentElement(el);
+    while (owner && !isList(owner)) owner = parentElement(owner);
+    owner ??= parentElement(el);
+    if (!owner) return 1;
+    let m = ordinals.get(owner);
+    if (!m) {
+      const items: Element[] = [];
+      const walk = (p: Element) => { for (const k of elementChildren(p)) { if (isListItem(k)) items.push(k); if (!isList(k)) walk(k); } };
+      walk(owner);
+      const ol = tagOf(owner) === "ol";
+      const reversed = ol && attr(owner, "reversed") !== null;
+      const start = ol ? htmlInt(attr(owner, "start")) : null;
+      let v = reversed ? (start ?? items.length) + 1 : (start ?? 1) - 1;
+      m = new Map();
+      for (const it of items) {
+        const own = htmlInt(attr(it, "value"));
+        if (own !== null) v = own;
+        else {
+          const inc = /(?:^|\s)list-item(?:\s+([+-]?\d+))?/.exec(stateOf(it).cs.get("counter-increment"));
+          const n = inc ? (inc[1] !== undefined ? parseInt(inc[1]) : 1) : 1;
+          v += reversed ? -n : n;
+        }
+        m.set(it, v);
+      }
+      ordinals.set(owner, m);
+    }
+    return m.get(el) ?? 1;
+  };
+  const counterText = (el: Element, type: string): string => {
+    if (/^".*"$/.test(type)) return type.slice(1, -1);
+    const v = ordinalOf(el);
+    const t = markerText(type, v);
+    if (t !== null) return t;
+    msgs.add(where(el) + "::marker", "list-style-type " + type + ": no predefined counter style of that name (an @counter-style rule is not read here); decimal");
+    return markerText("decimal", v)!;
+  };
+  const markerOf = (el: Element, id: string, cs: Style): any => {
+    if (!cs.get("display").includes("list-item") || inNone(el)) return null;
+    const type = cs.get("list-style-type"), image = cs.get("list-style-image");
+    if (type === "none" && image === "none") return null;
+    const p = pseudoOf(el, "marker")!;
+    const o: any = { id: id + "::marker", tag: "::marker", name: null, attrs: {}, style: p.style, ...(Object.keys(p.vars).length ? { vars: p.vars } : {}), position: cs.get("list-style-position") === "inside" ? "inside" : "outside", children: [], states: {}, ranges: [] };
+    if (image !== "none") { const m = /url\(\s*["']?([^"')]+)["']?\s*\)/.exec(image); if (m) o.attrs.src = unPic(m[1]!); }
+    else if (/^(disc|circle|square|disclosure-open|disclosure-closed)$/.test(type)) o.symbol = type;
+    else o.children = [{ text: counterText(el, type) }];
+    o.text = textOf(p.cs);
+    return o;
+  };
+  const INPUT_TYPES = new Set(["text", "search", "url", "tel", "email", "password", "number", "checkbox", "radio", "button", "submit", "reset", "image", "file", "hidden", "range", "color", "date", "datetime-local", "month", "week", "time"]);
+  const typeOf = (e: Element) => { const t = (attr(e, "type") ?? "text").toLowerCase(); return INPUT_TYPES.has(t) ? t : "text"; };
+  const controlOf = (el: Element, tag: string): any => {
+    const kind = tag === "input" ? (attr(el, "type") ?? "text").toLowerCase() : tag;
+    const num = (a: string, d: number) => { const v = attr(el, a); const x = v === null ? NaN : parseFloat(v); return Number.isFinite(x) ? x : d; };
+    if (tag === "progress") { const max = num("max", 1); return { kind, value: attr(el, "value") === null ? null : Math.min(Math.max(num("value", 0), 0), max), max }; }
+    if (tag === "meter") { const min = num("min", 0), max = num("max", 1); const value = Math.min(Math.max(num("value", 0), min), max); return { kind, value, min, max, low: num("low", min), high: num("high", max), optimum: num("optimum", (min + max) / 2) }; }
+    if (tag === "output") return { kind, value: textContent(el) };
+    if (tag === "video" || tag === "audio") return { kind, controls: attr(el, "controls") !== null };
+    const disabled = isEffectivelyDisabled(el);
+    const value = tag === "textarea" ? textContent(el) : tag === "select" ? "" : attr(el, "value") ?? (kind === "checkbox" || kind === "radio" ? "on" : "");
+    const c: any = { kind, value, disabled };
+    if (kind === "checkbox" || kind === "radio") { c.checked = attr(el, "checked") !== null; c.indeterminate = false; }
+    if (tag === "textarea" || (tag === "input" && TEXTUAL_INPUT.has(kind))) c.placeholder = attr(el, "placeholder");
+    if (tag === "select") {
+      const opts: any[] = [];
+      const walkOpts = (p: Element, groupDisabled: boolean) => {
+        for (const k of elementChildren(p)) {
+          if (tagOf(k) === "option") opts.push({ value: attr(k, "value") ?? textContent(k).replace(/\s+/g, " ").trim(), label: attr(k, "label") ?? textContent(k).replace(/\s+/g, " ").trim(), selected: attr(k, "selected") !== null, disabled: groupDisabled || attr(k, "disabled") !== null });
+          else if (tagOf(k) === "optgroup") walkOpts(k, attr(k, "disabled") !== null);
+        }
+      };
+      walkOpts(el, false);
+      if (attr(el, "multiple") === null) {
+        if (!opts.some((o) => o.selected)) { const first = opts.find((o) => !o.disabled) ?? opts[0]; if (first) first.selected = true; }
+        else { let seen = false; for (let i = opts.length - 1; i >= 0; i--) if (opts[i].selected) { if (seen) opts[i].selected = false; seen = true; } }
+      }
+      c.options = opts;
+      c.value = opts.find((o) => o.selected)?.value ?? "";
+      c.selectedLabel = opts.find((o) => o.selected)?.label ?? "";
+    }
+    return c;
+  };
+
+  // The native list box shows its requested number of rows, each as tall as its
+  // tallest option border box. Option margins do not enter the intrinsic height.
+  const listHeight = (el: Element, cs: Style): string | null => {
+    if (cs.inNoneTree() || cs.opts.flexParent || cs.get("writing-mode") !== "horizontal-tb" ||
+        cs.get("field-sizing") === "content" || cs.get("appearance") === "base-select") return null;
+    const minimum = cs.lengthPx(cs.get("min-height"), cs.fontSize());
+    const maximum = cs.lengthPx(cs.get("max-height"), cs.fontSize());
+    if (!/^(auto|[.\d]+px)$/.test(minimum) || !/^(none|[.\d]+px)$/.test(maximum)) return null;
+    const paddingBorder = (style: Style) => {
+      const sizes = ["padding-top", "padding-bottom", "border-top-width", "border-bottom-width"]
+        .map(p => style.lengthPx(style.get(p), style.fontSize()));
+      return sizes.every(v => /^[-.\d]+px$/.test(v)) ? sizes.reduce((n, v) => n + parseFloat(v), 0) : NaN;
+    };
+    let tallest = 0;
+    for (const option of elementChildren(el)) {
+      if (tagOf(option) !== "option" || elementChildren(option).length) return null;
+      const row = stateOf(option).cs;
+      if (row.inNoneTree()) continue;
+      if (row.get("height") !== "auto" || row.get("white-space-collapse") === "preserve-breaks") return null;
+      const fs = row.fontSize(), metrics = faceMetrics(row)?.line;
+      if (!metrics || row.resolved("line-height") !== "normal") return null;
+      const line = Math.round(metrics.ascent * fs) + Math.round(metrics.descent * fs) + Math.round(metrics.gap * fs);
+      const minimum = row.lengthPx(row.get("min-height"), fs);
+      if (!/^(auto|[.\d]+px)$/.test(minimum)) return null;
+      const inset = paddingBorder(row);
+      const minBox = (parseFloat(minimum) || 0) + (row.get("box-sizing") === "border-box" ? 0 : inset);
+      tallest = Math.max(tallest, line + inset, minBox);
+    }
+    if (!tallest) return null;
+    const height = tallest * (selectSize(el) || 4) + (cs.get("box-sizing") === "border-box" ? paddingBorder(cs) : 0);
+    const constrained = Math.max(parseFloat(minimum) || 0, Math.min(height, maximum === "none" ? Infinity : parseFloat(maximum)));
+    return Number.isFinite(constrained) ? String(constrained) + "px" : null;
+  };
+  const node = (el: Element): any => {
+    const id = ids.get(el)!;
+    const tag = tagOf(el);
+    const st = stateOf(el);
+    const { style, unresolved, vars } = st.w;
+    if (unresolved.length) msgs.add(where(el), id + ": var() with no value in " + unresolved.join(", ") + " (computes as unset)");
+    const attrs: Record<string, string> = {};
+    for (const a of ATTRS) { const v = attr(el, a); if (v !== null) attrs[a] = unPic(v); }
+    const candidate = tag === "img" ? imageCandidate(el, env, st.cs) : null;
+    if (candidate) attrs.src = unPic(candidate.url);
+    let natural: any = null;
+    const picAttr = tag === "img" || (tag === "input" && (attr(el, "type") ?? "").toLowerCase() === "image") ? "src" : tag === "video" ? "poster" : null;
+    if (picAttr && attrs[picAttr] !== undefined && !attrs[picAttr]!.startsWith("picture:")) {
+      const raw = attrs[picAttr]!;
+      const pic = site.picture(raw, site.pageUrl);
+      if (pic) { attrs[picAttr] = pic.ref; natural = pic.natural; }
+      else {
+        msgs.add(where(el), id + ": " + picAttr + " not read as a picture: " + raw.slice(0, 120));
+        if (/^data:/i.test(raw.trim())) delete attrs[picAttr];
+      }
+    } else if (picAttr && attrs[picAttr]?.startsWith("picture:")) {
+        natural = site.pics.named(attrs[picAttr]!.slice(8));
+        if (!natural) msgs.add(where(el), id + ": picture not in the picture store: " + attrs[picAttr]!.slice(0, 120));
+      }
+    if (tag === "icon") for (const a of ICON_ATTRS) { const v = attr(el, a); if (v !== null) attrs[a] = v; }
+    const out: any = { id, tag, name: attr(el, "layer-name"), attrs, style };
+    if (tag === "select" && !menuSelect(el) && style.height === "auto" && st.cs.winners.get("height")?.computed) {
+      const height = listHeight(el, st.cs);
+      if (height !== null) out.style = { ...style, height };
+    }
+    if ((tag === "img" || tag === "video") && natural) out.natural = candidate ? densityAdjusted(natural, candidate.density) : natural;
+    if (Object.keys(vars).length) out.vars = vars;
+    const hookTag = attr(el, "data-h2f-hook");
+    if (hookTag) {
+      let ha: any = {};
+      const raw = attr(el, "data-h2f-hook-attrs");
+      if (raw) { try { ha = JSON.parse(raw); } catch { msgs.add(where(el), id + ": data-h2f-hook-attrs is not JSON"); } }
+      out.hook = { tag: hookTag, attrs: ha && typeof ha === "object" && !Array.isArray(ha) ? ha : {} };
+    }
+    const cs = st.cs;
+    if (tag === "svg") {
+      svgAt = where(el);
+      out.svg = svgMarkup(el, svgCtx);
+      if (/currentColor/i.test(out.svg)) out.text = textOf(cs);
+      if (x.svgText || probing) out.textAll = textOf(cs);
+    } else {
+      const children: any[] = [];
+      let hasText = false;
+      let lines = false;
+      for (const k of fallbackHosts.has(id) ? [] : (el.children as AnyNode[])) {
+        if (isElement(k)) {
+          if (!ids.has(k)) continue;
+          if (stateOf(k).cs.get("display").startsWith("inline")) lines = true;
+          children.push(node(k));
+        } else if (isText(k)) {
+          if (!keepText(k, el)) continue;
+          children.push({ text: k.data });
+          lines = true;
+          if (k.data.trim() !== "") hasText = true;
+        }
+      }
+      const pseudo: any = {};
+      const pw: Record<string, WinnerOut | null> = {};
+      for (const which of ["before", "after"]) {
+        pw[which] = pseudoOf(el, which);
+        const p = pw[which];
+        if (p && pseudoText(p.cs, el, which) && p.cs.get("display").startsWith("inline")) lines = true;
+      }
+      const isControl = CONTROL_TAGS.has(tag) && !(tag === "input" && (attr(el, "type") ?? "").toLowerCase() === "hidden");
+      if (hasText || (lines && !/^(inline-)?(flex|grid)$/.test(cs.get("display"))) || isControl) out.text = textOf(cs);
+      if (x.allText || probing) out.textAll = textOf(cs);
+      for (const which of ["before", "after"]) {
+        const p = pw[which];
+        if (!p) continue;
+        const content = pseudoText(p.cs, el, which);
+        if (!content || p.cs.get("display") === "none") continue;
+        const o: any = { id: id + "::" + which, tag: "::" + which, name: null, attrs: {}, style: p.style, ...(Object.keys(p.vars).length ? { vars: p.vars } : {}), children: content.text ? [{ text: content.text }] : [], states: {}, ranges: [] };
+        if (content.text.trim()) o.text = textOf(p.cs);
+        if (x.allText || probing) o.textAll = textOf(p.cs);
+        pseudo[which] = o;
+      }
+      const itype = (attr(el, "type") ?? "text").toLowerCase();
+      if ((tag === "textarea" || (tag === "input" && TEXTUAL_INPUT.has(itype))) && (attr(el, "placeholder") ?? "") !== "") {
+        const p = pseudoOf(el, "placeholder")!;
+        pseudo.placeholder = { id: id + "::placeholder", tag: "::placeholder", name: null, attrs: {}, style: p.style, ...(Object.keys(p.vars).length ? { vars: p.vars } : {}), text: textOf(p.cs), children: [{ text: attr(el, "placeholder") }], states: {}, ranges: [] };
+        if (x.allText || probing) pseudo.placeholder.textAll = pseudo.placeholder.text;
+      }
+      const marker = markerOf(el, id, cs);
+      if (marker) pseudo.marker = marker;
+      const parts = partsOf(el, tag, itype);
+      if (parts) out.parts = parts;
+      if (Object.keys(pseudo).length) out.pseudo = pseudo;
+      if (isControl) out.control = controlOf(el, tag);
+      if (tag === "video" && !attr(el, "poster")) msgs.add(where(el), "video with no poster: its first frame is not drawn here");
+      if (tag === "audio") delete attrs.src;
+      if (tag === "canvas" || tag === "iframe" || tag === "embed" || tag === "object") msgs.add(where(el), tag + ": what it draws needs a browser (left out)");
+      if (tag === "canvas") { const ft = textContent(el).replace(/\s+/g, " ").trim(); if (ft) out.fallbackText = ft; }
+      out.children = children;
+    }
+    out.states = {};
+    out.ranges = [];
+    return out;
+  };
+
+  const tree = node(root);
+
+  // fonts: the faces Chrome would load, one per (family, weight, style) some drawn text asks for: the first family of
+  // its list that the page declares, the face of that family nearest the weight and style (CSS font matching)
+  const fonts: any[] = [];
+  const picked = new Set<any>();
+  const sysPicked = new Map<string, any>();
+  const passed = new Set<(typeof author.fonts)[0]>();
+  // HTML elements only: an svg's inside is no CSS box, and replaced elements hold no line boxes
+  const isHtml = (el: Element) => ((el as any).namespace ?? "http://www.w3.org/1999/xhtml") === "http://www.w3.org/1999/xhtml";
+  const REPLACED = new Set(["img", "video", "canvas", "iframe", "embed", "object", "input", "select", "textarea", "button", "meter", "progress", "audio"]);
+  const linesOwnFont = (el: Element, cs: Style): boolean => {
+    if (!isHtml(el) || REPLACED.has(el.name)) return false;
+    if (!/^(block|inline-block|list-item|flow-root|table-cell|table-caption)$/.test(cs.get("display"))) return false;
+    for (const k of el.children as AnyNode[]) {
+      const ks = states.get(k as Element);
+      if (!ks || !isHtml(k as Element)) continue;
+      const pos = ks.cs.get("position");
+      if (/^inline/.test(ks.cs.get("display")) && pos !== "absolute" && pos !== "fixed" && ks.cs.get("float") === "none") return true;
+    }
+    return false;
+  };
+  /** The faces Chrome loads to draw text in this style. Character by character, the first family whose face has the
+   * character draws it (a system face's characters from sysfonts-cmap.json); a face that lacks it passes it on, and a
+   * later web face it reaches loads as well. A character no family has goes to Chrome's system fallback
+   * (sysfallback.json) from the primary face: the first character left is asked for, and the face that gives draws every
+   * character left that it has (FontFallbackIterator's hint), then the next one left is asked for. */
+  let emojiDrawn = false;
+  const FONT_DESC = ["font-family", "font-size", "font-weight", "font-style", "font-stretch", "font-variant-caps", "font-variant-numeric", "font-variant-ligatures", "font-variant-east-asian", "font-feature-settings", "font-variation-settings", "font-kerning", "font-optical-sizing", "letter-spacing", "word-spacing", "text-rendering", "-webkit-locale"];
+  const sysCovers = (ps: string, cp: number) => { const c = sysCoverage(ps); return c ? c(cp) : true; };
+  const siblingsOf = (ps: string) => SYS_BY_FAMILY.get(SYS_BY_PS.get(ps)?.family.toLowerCase() ?? "") ?? [];
+  const want = (cs: Style, text: string, space = false, scanSystem = true) => {
+    const style = cs.get("font-style"), wt = parseFloat(cs.get("font-weight")) || 400;
+    type Fam = { kind: "author"; face: (typeof author.fonts)[0] } | { kind: "sys"; face: any } | { kind: "unknown"; name: string };
+    const fams: Fam[] = [];
+    for (const { name: fam, unknown } of fontFamilies(cs)) {
+      if (unknown) { fams.push({ kind: "unknown", name: fam }); continue; }
+      const faces = facesOf.get(fam);
+      // a web face whose file is not there fails to load in Chrome: it draws nothing, and the next family draws (with
+      // none left, the default face); it is kept for the fonts message (probed, Chrome 156)
+      if (faces) { const best = authorFace(faces, cs); if (best && !failedFace(best)) fams.push({ kind: "author", face: best }); else if (best) picked.add(best); continue; }
+      const sys = sysFamily(fam);
+      const f = sys ? nearestFace(sys, style, wt) : null;
+      if (f) fams.push({ kind: "sys", face: f });
+    }
+    // an emoji sequence of more than one character (VS16, keycap, flag, modifier, ZWJ and tag sequences): Chrome draws it
+    // in Apple Color Emoji, even when a family of the list has its first character (probed, Chrome 156: "☀️" in Apple
+    // Symbols, "©️" in Helvetica). A single Emoji_Presentation character goes through the list as any character (Apple
+    // Symbols draws "⌚"), and the system fallback gives Apple Color Emoji for it (sysfallback.json); so does VS15 when
+    // no face of the list has the character (scripts/emoji-probe.ts)
+    if (EMOJI_HINT.test(text)) text = text.replace(EMOJI_SEQ, (seq: string, at: number, all: string) => { if ([...seq].length < 2 || all[at + seq.length] === "\u{FE0E}") return seq; emojiDrawn ||= scanSystem; return ""; });
+    // variation selectors and the zero width joiner draw no glyph of their own
+    const chars = new Set([...text].map((ch) => ch.codePointAt(0)!).filter((cp) => cp !== 0 && cp !== 9 && cp !== 10 && cp !== 13 && cp !== 32 && cp !== 0xa0 && cp !== 0x200d && !(cp >= 0xfe00 && cp <= 0xfe0f)));
+    // a space between words draws too (a glyph of the first family that has it)
+    if (space || /\S\s+\S/.test(text)) chars.add(0x20);
+    if (!fams.length) {
+      // no family the page or the machine has: Chrome's default face
+      const f = nearestFace(SYS_BY_FAMILY.get(localeGenerics(cs).standard)!, style, wt);
+      if (!f) return;
+      if (scanSystem) sysPicked.set(f.ps, f);
+      if (!chars.size) return;
+      fams.push({ kind: "sys", face: f });
+    }
+    // the primary font: Chrome passes every web face still loading until a face it can draw with now (a system face);
+    // only the first web face starts loading (FontFallbackList::DeterminePrimarySimpleFontData)
+    const firstWeb = fams.findIndex((f) => f.kind !== "author");
+    for (const f of firstWeb < 0 ? fams : fams.slice(0, firstWeb)) if (f.kind === "author") passed.add(f.face);
+    if (fams[0]?.kind === "author") picked.add(fams[0].face);
+    // text presentation asked for (VS15) on an Emoji_Presentation character: CoreText's text fallback
+    const vs15 = new Set<number>();
+    if (text.includes("\u{FE0E}")) for (const m of text.matchAll(/(\p{Emoji_Presentation})\u{FE0E}/gu)) vs15.add(m[1]!.codePointAt(0)!);
+    const left: number[] = [];
+    for (const cp of chars) {
+      let drawn = false;
+      for (const f of fams) {
+        if (f.kind === "unknown") {
+          // the system UI faces: a character their face lacks passes on, as for any system family
+          const ui = UI_FACE[f.name];
+          if (ui && !sysCovers(ui, cp)) continue;
+          if (scanSystem) msgs.add(htmlPath, "text in the " + f.name + " family: the face Chrome picks is not listed here");
+          drawn = true;
+          break;
+        }
+        if (f.kind === "sys") {
+          if (!sysCovers(f.face.ps, cp)) continue;
+          // Apple's colour face, listed as the resolver lists it (EMOJI_FACE)
+          if (scanSystem) {
+            if (f.face.family === EMOJI_FAMILY) emojiDrawn = true;
+            else sysPicked.set(f.face.ps, f.face);
+          }
+          drawn = true;
+          break;
+        }
+        picked.add(f.face);
+        const file = fileOfFace(f.face);
+        const cov = file ? coverageOf(file) : null;
+        if (!cov || cov(cp)) { drawn = true; break; }
+      }
+      if (!drawn) left.push(cp);
+    }
+    if (!scanSystem || !left.length) return;
+    // the system fallback's class: the primary face's (a web face, monospace or not, or a system family it records)
+    const p = fams[0]!;
+    const pFile = p.kind === "author" ? fileOfFace(p.face) : null;
+    const cls = p.kind === "author" ? (pFile && fontInfo(pFile)?.fixed ? "web-mono" : "web") : p.kind === "sys" ? fallbackClass(String(p.face.family).toLowerCase()) ?? "web" : "web";
+    const U = (cp: number) => "U+" + cp.toString(16).toUpperCase().padStart(4, "0") + " in " + cs.get("font-family");
+    // by script run (Common and Inherited characters join the run before them, or the one after at the start): within a
+    // run, Chrome asks the fallback for the first character left of the run's own script (else the first left), and the
+    // face it gives draws every character left that it has; then the next (probed, Chrome 156: "→Ж" in Courier draws
+    // Ж in Times and → in Menlo, though Menlo has Ж; "→Ȣ" draws both in Monaco, the face for Ȣ)
+    const holes = new Set(left);
+    const runs: number[][] = [];
+    let cur: number[] | null = null, curScript: string | null = null, lead: number[] = [];
+    for (const ch of text) {
+      const cp = ch.codePointAt(0)!;
+      const s = scriptOf(cp);
+      if (s !== null && s !== curScript) { cur = [...lead]; lead = []; runs.push(cur); curScript = s; }
+      const into = cur ?? lead;
+      if (holes.has(cp) && !into.includes(cp)) into.push(cp);
+    }
+    if (lead.length) runs.push(lead);
+    for (const run of runs) {
+      const rest = run.filter((cp) => holes.has(cp));
+      while (rest.length) {
+        const cp = rest.find((c) => scriptOf(c) !== null) ?? rest[0]!;
+        const ps = systemFallback(cls, cp, wt, style !== "normal", siblingsOf, sysCovers, vs15.has(cp));
+        let face = ps ? SYS_BY_PS.get(ps) : undefined;
+        // The fallback table is recorded without a language. Chrome uses the
+        // language's CJK family when the primary face lacks an East Asian glyph.
+        if (face?.family === "PingFang SC" && /[\p{Script_Extensions=Han}\p{Script_Extensions=Hiragana}\p{Script_Extensions=Katakana}\p{Script_Extensions=Hangul}\uFF00-\uFFEF]/u.test(String.fromCodePoint(cp))) {
+          const locale = localeGenerics(cs);
+          const local = locale !== LATIN_FACES ? SYS_BY_FAMILY.get(locale.standard) : undefined;
+          const chosen = local && nearestFace(local, style, wt);
+          if (chosen && sysCovers(chosen.ps, cp)) face = chosen;
+        }
+        if (!ps || !face) {
+          msgs.add(htmlPath, U(cp) + (ps ? ": Chrome's system fallback draws it in " + ps + ", a face with no file in the system font folders (not listed)" : ": no listed face has it and the fallback table has no answer for it (not listed)"));
+          rest.splice(rest.indexOf(cp), 1);
+          continue;
+        }
+        if (face.family === EMOJI_FAMILY) emojiDrawn = true;
+        else sysPicked.set(face.ps, face);
+        for (let i = rest.length - 1; i >= 0; i--) if (rest[i] === cp || sysCovers(face.ps, rest[i]!)) rest.splice(i, 1);
+      }
+    }
+  };
+  void wantWeightDist;
+  // a whitespace run the tree keeps (between inline-level boxes, or preserved) is laid out: collapsed, it draws one space
+  // in its parent's font (CSS.getPlatformFontsForNode counts it, at font-size 0 too), unless a <br> is beside it (a
+  // collapsible space before a forced break is removed, and one after it starts a line); preserved, its spaces and tabs
+  const isBr = (n: AnyNode | null) => !!n && isElement(n) && tagOf(n) === "br";
+  const keptWs = (k: AnyNode, el: Element) => isText(k) && k.data !== "" && k.data.trim() === "" && (wsKeys.has(wsKey(k, el)) || !!x.keepWs?.has(wsKey(k, el)));
+  const drawsSpace = (el: Element) => (el.children as AnyNode[]).some((k) => keptWs(k, el) && (/^(preserve|preserve-spaces|break-spaces)$/.test(stateOf(el).cs.get("white-space-collapse")) ? /[ \t]/.test((k as any).data as string) : !isBr(k.prev) && !isBr(k.next)));
+  const drawsText = (el: Element) => (el.children as AnyNode[]).some((k) => isText(k) && k.data.trim() !== "") || drawsSpace(el);
+  const ownText = (el: Element) => (el.children as AnyNode[]).filter(isText).map((k) => (k as any).data as string).join("");
+  // nothing in a display: none tree is laid out, so its text loads no face (the page's other widths are read too)
+  // a paragraph's text in one font description is shaped as one (Chrome's fallback chains across its inline boxes, not
+  // across blocks): the text of each element is put with its block container's, by font description, in document order
+  const blockOf = (el: Element): Element => { const d = stateOf(el).cs.get("display"); const p = parentElement(el); return (d === "inline" || d === "contents") && p ? blockOf(p) : el; };
+  const paragraphs = new Map<string, { cs: Style; text: string; space: boolean }>();
+  const blockIds = new Map<Element, number>();
+  for (const [el, st] of states) {
+    // a textarea's text is in its inner editor, whose glyphs the node's platform fonts never count (probed, Chrome 156)
+    if (!ids.has(el) || inNone(el) || !drawsText(el) || tagOf(el) === "textarea") continue;
+    const b = blockOf(el);
+    if (!blockIds.has(b)) blockIds.set(b, blockIds.size);
+    const key = blockIds.get(b) + "|" + FONT_DESC.map((k) => st.cs.get(k)).join("|");
+    const g = paragraphs.get(key);
+    const space = drawsSpace(el);
+    if (g) { g.text += ownText(el); g.space ||= space; }
+    else paragraphs.set(key, { cs: st.cs, text: ownText(el), space });
+  }
+  // a marker's text (a string or a counter; Chrome paints the symbols disc, circle, square and the disclosure triangles as
+  // shapes, no face): an outside marker is a block of its own, an inside one leads its list item's first line
+  for (const [el, st] of states) {
+    if (!ids.has(el) || inNone(el) || !st.cs.get("display").includes("list-item") || st.cs.get("list-style-image") !== "none") continue;
+    const type = st.cs.get("list-style-type");
+    if (/^(none|disc|circle|square|disclosure-open|disclosure-closed)$/.test(type)) continue;
+    const p = pseudoOf(el, "marker");
+    if (!p) continue;
+    const text = counterText(el, type);
+    if (!markerInside(st.cs)) { want(p.cs, text); continue; }
+    if (!blockIds.has(el)) blockIds.set(el, blockIds.size);
+    const key = blockIds.get(el) + "|" + FONT_DESC.map((k) => p.cs.get(k)).join("|");
+    const g = paragraphs.get(key);
+    if (g) g.text = text + g.text;
+    else want(p.cs, text);
+  }
+  // ::before/::after content (strings, attr(), quotes) draws in the pseudo-element's style: an inline one is in its
+  // element's paragraph, any other is a block of its own (the resolver reads a pseudo-element's fonts when it has text)
+  const NO_PSEUDO = /^(input|textarea|select|img|video|audio|canvas|iframe|embed|object|br|wbr|meter|progress)$/;
+  for (const [el] of states) {
+    if (!ids.has(el) || inNone(el) || NO_PSEUDO.test(tagOf(el)) || !isHtml(el)) continue;
+    for (const which of ["before", "after"]) {
+      const p = pseudoOf(el, which);
+      if (!p || p.cs.get("display") === "none") continue;
+      const t = pseudoText(p.cs, el, which);
+      if (!t || !/[^\t\r\n ]/.test(t.text)) continue;
+      if (!/^(inline|contents)$/.test(p.cs.get("display"))) { want(p.cs, t.text); continue; }
+      const b = blockOf(el);
+      if (!blockIds.has(b)) blockIds.set(b, blockIds.size);
+      const key = blockIds.get(b) + "|" + FONT_DESC.map((k) => p.cs.get(k)).join("|");
+      const g = paragraphs.get(key);
+      if (g) g.text = which === "before" ? t.text + g.text : g.text + t.text;
+      else paragraphs.set(key, { cs: p.cs, text: t.text, space: false });
+    }
+  }
+  // a control's own text, as CSS.getPlatformFontsForNode counts it (probed, Chrome 156): a text input's value, else its
+  // placeholder (in ::placeholder's style); a submit, reset or button input's label; a textarea's placeholder while it
+  // is empty (never its text)
+  const LABEL: Record<string, string> = { submit: "Submit", reset: "Reset", button: "" };
+  for (const [el, st] of states) {
+    if (!ids.has(el) || inNone(el)) continue;
+    const tag = tagOf(el);
+    if (tag !== "input" && tag !== "textarea") continue;
+    const type = typeOf(el);
+    const textual = tag === "input" && TEXTUAL_INPUT.has(type);
+    const ph = attr(el, "placeholder") ?? "";
+    if (textual) {
+      const v = attr(el, "value") ?? "";
+      if (v !== "") want(st.cs, type === "password" ? "\u{2022}".repeat([...v].length) : v);
+      else if (ph !== "") { const p = pseudoOf(el, "placeholder"); if (p) want(p.cs, ph); }
+    } else if (tag === "input" && type in LABEL) {
+      const label = attr(el, "value") ?? LABEL[type]!;
+      if (label !== "") want(st.cs, label);
+    } else if (tag === "textarea") {
+      // The native editor loads web faces, but CDP does not report its system glyphs on the textarea node.
+      const value = textContent(el);
+      if (value) want(st.cs, value, false, false);
+      else if (ph) {
+        const p = pseudoOf(el, "placeholder");
+        if (p) want(p.cs, ph);
+      }
+    }
+  }
+  // SVG descendants have no page node IDs. The text remains in svg markup and uses the same font matcher as HTML.
+  for (const el of ids.keys()) {
+    if (tagOf(el) !== "svg" || inNone(el)) continue;
+    for (const [cs, text] of svgTextRuns(el, svgCtx.cs)) want(cs, text);
+  }
+  for (const g of paragraphs.values()) want(g.cs, g.text, g.space);
+  // a block container whose line boxes hold an inline-level box needs its own primary font for the strut, text or not
+  for (const [el, st] of states) if (ids.has(el) && !inNone(el) && !drawsText(el) && linesOwnFont(el, st.cs)) want(st.cs, "");
+  // a face the primary-font walk passed reports loaded when its file arrives: one font resource per address, fetched by
+  // another face that started loading
+  const loadedFiles = new Set([...picked].map(fileOfFace).filter(Boolean));
+  for (const f of passed) if (!picked.has(f)) { const file = fileOfFace(f); if (file && loadedFiles.has(file)) picked.add(f); }
+  // FORMAT lists TrueType/OpenType: a WOFF or WOFF2 face is the resolver's converted copy, kept once per file by content
+  // under <fonts-dir>/files/<sha1, 12 digits>-<name>.ttf|.otf (fontTools stamps head.modified as it converts, so a
+  // conversion made here would not be the same file); the source file when the fonts directory has no copy
+  const sfntOf = (file: string, at: string): string => {
+    if (!/\.woff2?$/i.test(file)) return file;
+    if (opts.fontsDir) {
+      const hash = createHash("sha1").update(readFileSync(file)).digest("hex").slice(0, 12);
+      const stem = opts.fontsDir + "/files/" + hash + "-" + basename(file).replace(/\.(woff2?|ttf|otf|ttc)$/i, "").replace(/[^\w.-]+/g, "_").slice(0, 40);
+      for (const ext of [".ttf", ".otf"]) if (existsSync(stem + ext)) return stem + ext;
+    }
+    msgs.add(at, "page font " + basename(file) + " is WOFF: no TrueType/OpenType copy in the fonts directory (listed as it is)");
+    return file;
+  };
+  const fontOrder = new Map<any, number>();
+  for (const f of author.fonts) {
+    if (!picked.has(f)) continue;
+    const file = f.urls.find((u) => !/^[a-z]+:/i.test(u) && existsSync(u));
+    if (!file) { msgs.add(f.at, "@font-face " + f.family + ": no local file (" + f.urls.join(", ") + ")"); continue; }
+    const face: any = { family: f.family, file: sfntOf(file, f.at), weight: weightOf(f.weight), style: f.style || "normal" };
+    if (!/^(normal|100%)$/.test(f.stretch)) face.stretch = f.stretch;
+    fontOrder.set(face, author.fonts.indexOf(f));
+    fonts.push(face);
+  }
+  for (const f of sysPicked.values()) {
+    // A face past the first of a collection (.ttc) needs its own file: the one the resolver extracted into the fonts
+    // directory (sys/<PostScript name>.ttf), when it is there.
+    const own = f.index > 0 && opts.fontsDir ? opts.fontsDir + "/sys/" + f.ps + ".ttf" : null;
+    if (f.index > 0 && !(own && existsSync(own))) { msgs.add(htmlPath, "system face " + f.ps + " is face " + f.index + " of " + f.file + ": its own file is not extracted here (left out of fonts)"); continue; }
+    // listed under the name Chrome reports for the face (sysfonts.json name: "Avenir Next Medium" for AvenirNext-Medium)
+    fonts.push({ family: f.name ?? f.family, file: own ?? f.file, weight: f.weight, style: f.style });
+  }
+  // emoji: drawn in Apple's colour face, listed as the resolver lists it (EMOJI_FACE)
+  if (emojiDrawn) fonts.push({ family: EMOJI_FAMILY, file: "/System/Library/Fonts/Apple Color Emoji.ttc", weight: "1 1000", style: "normal" });
+  // ------------------------------------------------------------------------------------------- (step 5) motion
+  // FORMAT v2 motion, as the resolver's keyframes() and @starting-style read them.
+  // keyframes: for each element (document order) and its ::before/::after with content, each animation-name with an
+  // @keyframes rule: the frames resolved against that element (longhands, physical; var() substituted, em/rem and absolute
+  // units in px). A name whose frames differ on a later element is written again as name@<id> and that element's
+  // animation-name renamed.
+  const framesOf = (rule: AtRule, el: Element, cs: Style, customs: Map<string, string>, parentSize: number): any[] => {
+    const ownSize = parseFloat(cs.get("font-size")) || 16;
+    const wm = cs.get("writing-mode"), rtl = cs.get("direction") === "rtl";
+    const frames: any[] = [];
+    for (const kf of (rule.nodes ?? []) as any[]) {
+      if (kf.type !== "rule") continue;
+      const offsets = String(kf.selector).split(",").map((s) => s.trim().toLowerCase()).map((s) => (s === "from" ? 0 : s === "to" ? 1 : parseFloat(s) / 100)).filter((o) => Number.isFinite(o) && o >= 0 && o <= 1);
+      const style: Record<string, string> = {};
+      let easing: string | null = null;
+      for (const d of (kf.nodes ?? []) as any[]) {
+        if (d.type !== "decl" || d.important) continue;
+        const name = String(d.prop).toLowerCase();
+        let value = String(d.value);
+        if (/var\(/i.test(value)) {
+          const r = subst(value, (n) => customs.get(n) ?? null);
+          if (r === null || /^\s*$/.test(r)) continue;
+          value = r === value ? r : r.replace(/\s{2,}/g, " ").trim();
+        }
+        if (!value.trim()) continue;
+        if (name === "animation-timing-function") { const e = expand(name, value); if (e.length) easing = e[0]![1]; continue; }
+        // a keyframe takes no animation-* but its timing function (CSS Animations 1)
+        if (name.startsWith("animation")) continue;
+        for (const [lh0, v0] of expand(name, value)) {
+          const lh = physical(lh0, wm, rtl);
+          style[lh] = cs.absolutize(v0, lh === "font-size" ? parentSize : ownSize);
+        }
+      }
+      for (const o of offsets) frames.push(easing ? { offset: Math.round(o * 1e6) / 1e6, style, easing } : { offset: Math.round(o * 1e6) / 1e6, style });
+    }
+    frames.sort((a, b) => a.offset - b.offset);
+    return frames;
+  };
+  // starting: an element's style with the @starting-style rules that match it added last (their declarations after every
+  // other, as the resolver adds them), where it differs from the element's style
+  const startingOf = (el: Element, style: Record<string, string>): Record<string, string> | null => {
+    const rules = author.starting ?? [];
+    if (!rules.length) return null;
+    const sc: Cand[] = [];
+    let k = 0;
+    const cctx = containerCtxFor(parentElement(el));
+    for (const r of rules) {
+      if (r.containers?.length && (!cctx || !containerQueriesMatch(r.containers, cctx.stack, cctx.rootFontSize, cctx.vw, cctx.vh))) continue;
+      if (!r.sels.some((s) => !s.pseudo && s.test(el))) continue;
+      for (const d of r.decls) sc.push({ name: d.name, value: d.value, important: d.important, origin: "author", order: 9e8 + k++, at: r.at } as Cand);
+    }
+    if (!sc.length) return null;
+    const st = stateOf(el), parent = parentElement(el), dp = parent ? displayParent(el) : null;
+    const flexParent = !!dp && /^(inline-)?(flex|grid)$/.test(stateOf(dp).cs.get("display"));
+    const sw = winners([...st.cands, ...sc], st.customs, { parent: parent ? stateOf(parent).cs : null, root: rootState ? rootState.cs : null, isRoot: el === docEl, pseudo: null, tag: tagOf(el), menuSelect: menuSelect(el), flexParent, note: () => {} }).style;
+    const d: Record<string, string> = {};
+    for (const [lh, v] of Object.entries(sw)) if (style[lh] !== v) d[lh] = v;
+    return Object.keys(d).length ? d : null;
+  };
+  const motionOf = (tree: any) => {
+    const keyframes: Record<string, any[]> = {};
+    const sig: Record<string, string> = {};
+    const index = indexTree(tree);
+    for (const [el, id] of ids) {
+      const n = index.get(id);
+      if (n && !n.svg) { const s = startingOf(el, n.style ?? {}); if (s) n.starting = { style: s }; }
+      const st = stateOf(el);
+      const parent = parentElement(el);
+      for (const which of [null, "before", "after"] as const) {
+        let cs = st.cs;
+        if (which) { const p = pseudoOf(el, which); if (!p || !pseudoText(p.cs, el, which)) continue; cs = p.cs; }
+        const an = cs.get("animation-name");
+        if (!an || an === "none") continue;
+        const parentSize = parseFloat((which ? st.cs : parent ? stateOf(parent).cs : st.cs).get("font-size")) || 16;
+        for (const name0 of topLevelItems(an)) {
+          const name = name0.trim().replace(/^["']|["']$/g, "");
+          const rule = author.keyframes[name];
+          if (!rule?.node) continue;
+          const frames = framesOf(rule.node, el, cs, st.customs, parentSize);
+          const s = JSON.stringify(frames);
+          if (!(name in keyframes)) { keyframes[name] = frames; sig[name] = s; continue; }
+          if (sig[name] === s) continue;
+          const pid = id + (which ? "::" + which : "");
+          const alt = name + "@" + pid;
+          keyframes[alt] = frames;
+          const node = index.get(pid);
+          const v = node?.style?.["animation-name"];
+          if (typeof v === "string") node.style["animation-name"] = topLevelItems(v).map((x) => (x.trim() === name ? alt : x.trim())).join(", ");
+          else msgs.add(where(el), "keyframes " + alt + ": " + pid + " takes " + name + " from an ancestor's or a state's animation-name; not renamed");
+        }
+      }
+    }
+    return { keyframes };
+  };
+
+  // tokens: resolved custom properties declared on html by the page
+  const tokens: Record<string, string> = {};
+  const hs = states.get(docEl)!;
+  for (const c of hs.cands) {
+    if (c.name.startsWith("--") && c.origin !== "ua") {
+      const v = hs.customs.get(c.name);
+      if (v !== undefined) {
+        const resolved = /var\(/i.test(v) ? resolveVars(v, hs.customs) : v;
+        tokens[c.name] = (resolved || v).trim();
+      }
+    }
+  }
+  const motion = motionOf(tree);
+  const svgBytes = svgSpans(html).reduce((a, s) => a + nonWs(s), 0);
+  const isFrame = tree.style.width === opts.viewport.width + "px" && tree.style.height === opts.viewport.height + "px";
+  const page = {
+    format: "h2f.page/2",
+    source: htmlPath,
+    sourceBytes: { html: nonWsBuf(buf), css: author.cssBytes, svg: svgBytes },
+    viewport: { width: opts.viewport.width, height: opts.viewport.height },
+    frame: isFrame ? tree.id : null,
+    fonts,
+    tokens,
+    stateIndex: {},
+    keyframes: motion.keyframes,
+    root: tree,
+  };
+
+  // ------------------------------------------------------------------------------------------- (step 4) states
+  // A condition (FORMAT states): owners whose states are forced (hover, focus ...) or toggled (checked, disabled ...). A
+  // probe matches again only the rules that name those states; an element whose matches change, and what is under it,
+  // is cascaded again, and the nodes around them are built again. It answers the node outputs of those subtrees (the
+  // rest is the base's).
+  const allEls: Element[] = [];
+  const walkEls = (e: Element) => { allEls.push(e); for (const k of elementChildren(e)) walkEls(k); };
+  walkEls(docEl);
+  const elOf = new Map<string, Element>();
+  for (const [e, id] of ids) elOf.set(id, e);
+  const nearestStamped = (e: Element | null): Element | null => { for (let a = e; a; a = parentElement(a)) if (ids.has(a)) return a; return null; };
+  const KIND_RE: Record<string, RegExp> = {
+    hover: /:hover\b/i, active: /:active\b/i, focus: /:focus(?![-\w])/i, "focus-visible": /:focus-visible/i, "focus-within": /:focus-within/i,
+    checked: /:checked/i, disabled: /disabled|enabled|read-only|read-write/i, "placeholder-shown": /placeholder-shown/i,
+    open: /open|closed|details/i, modal: /modal|dialog|open|backdrop/i, "popover-open": /popover/i,
+    target: /:target(?![-\w])/i, "target-within": /:target-within\b/i, "user-invalid": /user-invalid/i,
+  };
+  const pseudoSig = (o: any) => JSON.stringify(Object.entries(o.pseudo ?? {}).map(([w, p]: [string, any]) => [w, p.style, p.text ?? null]));  const kindsOfRule = new Map<Rule, Set<string>>();
+  const ruleKinds = (r: Rule) => {
+    let k = kindsOfRule.get(r);
+    if (!k) {
+      k = new Set();
+      const t = r.sels.map((s) => s.text).join(",");
+      for (const [n, re] of Object.entries(KIND_RE)) if (re.test(t)) k.add(n);
+      kindsOfRule.set(r, k);
+    }
+    return k;
+  };
+  const baseMatch = new Map<Compiled, Set<Element>>();
+  const svgTransition = (svg: Element): Record<string, string> | null => {
+    let best: Record<string, string> | null = null, most = 0;
+    const secs = (v: string) => (/ms$/.test(v) ? parseFloat(v) / 1000 : parseFloat(v) || 0);
+    const split = (v: string) => topLevelItems(v);
+    const walk = (e: Element) => {
+      for (const el of elementChildren(e)) {
+        const cs = stateOf(el).cs;
+        const dur = split(cs.get("transition-duration")), del = split(cs.get("transition-delay")), prop = split(cs.get("transition-property")), fn = split(cs.get("transition-timing-function"));
+        for (let k = 0; k < prop.length; k++) {
+          const t = secs(dur[k % dur.length]!) + secs(del[k % del.length]!);
+          if (t > most && secs(dur[k % dur.length]!) > 0) {
+            most = t;
+            best = { "transition-property": prop[k]!, "transition-duration": dur[k % dur.length]!, "transition-timing-function": fn[k % fn.length]!, "transition-delay": del[k % del.length]! };
+          }
+        }
+        walk(el);
+      }
+    };
+    walk(svg);
+    return best;
+  };
+  type ProbeCond = { force: Force; attrs: [Element, string, string | null][]; kinds: Set<string>; owners: string[]; ownerStates: [string, string][] };
+  const withGlobals = <T,>(fn: () => T): T => {
+    setViewport(opts.viewport);
+    setScheme(scheme);
+    setRegistered(new Map(Object.entries(author.properties ?? {})));
+    setFaceMetrics(faceMetrics);
+    try { return fn(); } finally { setFaceMetrics(null); setRegistered(new Map()); }
+  };
+  /** A condition's truth, as the resolver's: the elements it reaches (its owners, those a state rule starts or stops
+   *  reaching, the extra ids a part of a combined key has an entry for; every element for an open state) are built
+   *  again with everything under them. built: those of them whose output is not the rest's, or that a rule or a part
+   *  key names. all: every element (an open state: the page's scripts could change any). */
+  const candElsCache = new Map<Compiled, Element[]>();
+  const candElsOf = (s: Compiled): Element[] => {
+    let list = candElsCache.get(s);
+    if (list) return list;
+    const a = analysePart(s.text) as Analysed | null;
+    if (a && !a.ua && !a.unsupported && a.relaxed && !/\[[^\]]*disabled/i.test(a.relaxed)) {
+      const rel = compileOne(a.relaxed);
+      if (rel) {
+        list = allEls.filter((e) => rel.test(e));
+        candElsCache.set(s, list);
+        return list;
+      }
+    }
+    list = allEls;
+    candElsCache.set(s, list);
+    return list;
+  };
+  let rulesByKind: Map<string, Rule[]> | null = null;
+  const selsForKinds = (kinds: Set<string>): Compiled[] => {
+    if (!rulesByKind) {
+      rulesByKind = new Map();
+      for (const r of [...ua.rules, ...author.rules]) {
+        for (const k of ruleKinds(r)) {
+          let l = rulesByKind.get(k);
+          if (!l) { l = []; rulesByKind.set(k, l); }
+          l.push(r);
+        }
+      }
+    }
+    const seenR = new Set<Rule>(), out: Compiled[] = [];
+    for (const k of kinds) {
+      for (const r of rulesByKind.get(k) ?? []) {
+        if (seenR.add(r)) for (const s of r.sels) out.push(s);
+      }
+    }
+    return out;
+  };
+  let uaRulesByKind: Map<string, Rule[]> | null = null;
+  const uaSelsForKinds = (kinds: Set<string>): Compiled[] => {
+    if (!uaRulesByKind) {
+      uaRulesByKind = new Map();
+      for (const r of ua.rules) {
+        for (const k of ruleKinds(r)) {
+          let l = uaRulesByKind.get(k);
+          if (!l) { l = []; uaRulesByKind.set(k, l); }
+          l.push(r);
+        }
+      }
+    }
+    const seenR = new Set<Rule>(), out: Compiled[] = [];
+    for (const k of kinds) {
+      for (const r of uaRulesByKind.get(k) ?? []) {
+        if (seenR.add(r)) for (const s of r.sels) out.push(s);
+      }
+    }
+    return out;
+  };
+  const probe = (c: ProbeCond, extra: Iterable<string> = [], all = false): ProbeOut => {
+    setViewport(opts.viewport);
+    setScheme(scheme);
+    setRegistered(new Map(Object.entries(author.properties ?? {})));
+    setFaceMetrics(faceMetrics);
+    const hasFieldsetDisabled = c.attrs.some(([e, name]) => name === "disabled" && tagOf(e) === "fieldset");
+    if (!stateParts) plan(new Set(Object.keys(declaredOpeners())));
+    const watched = new Set<Compiled>();
+    let focus = false;
+    for (const [id, st] of c.ownerStates) {
+      for (const s of stateParts!.get(id + "|" + st) ?? []) watched.add(s);
+      if (st === "focus" || st === "focus-visible") focus = true;
+      if (st === "target") {
+        const el = elOf.get(id);
+        for (let a: Element | null = el ?? null; a; a = parentElement(a)) {
+          const aid = ids.get(a);
+          if (aid) for (const s of stateParts!.get(aid + "|target-within") ?? []) watched.add(s);
+        }
+      }
+    }
+    for (const el of c.force.checked.keys()) {
+      const eid = ids.get(el);
+      if (eid) for (const s of stateParts!.get(eid + "|checked") ?? []) watched.add(s);
+    }
+    for (const [el, attrName] of c.attrs) {
+      const eid = ids.get(el);
+      if (eid) for (const s of stateParts!.get(eid + "|" + attrName) ?? []) watched.add(s);
+    }
+    if (focus) for (const s of fwParts) watched.add(s);
+    const sels = all || hasFieldsetDisabled ? selsForKinds(c.kinds) : uaSelsForKinds(c.kinds);
+    const toTest = new Set<Compiled>([...sels, ...watched]);
+    for (const s of toTest) if (!baseMatch.has(s)) { const m = new Set<Element>(); for (const e of candElsOf(s)) if (s.test(e)) m.add(e); baseMatch.set(s, m); }
+    const undo: (() => void)[] = [];
+    for (const [e, name, v] of c.attrs) {
+      const was = e.attribs[name];
+      undo.push(() => { if (was === undefined) delete e.attribs[name]; else e.attribs[name] = was; });
+      if (v === null) delete e.attribs[name];
+      else e.attribs[name] = v;
+    }
+    setForce(c.force);
+    const keepG = { states, boxMemo, rootState, noneMemo, msgs, wsKeys };
+    try {
+      // changed: what is cascaded again (any rule's reach changes); delta: what an author rule starts or stops reaching
+      // (the resolver's parts), kept whatever its computed values
+      const changed = new Set<Element>(), delta = new Set<Element>();
+      for (const [e] of c.attrs) changed.add(e);
+      const hasAttrChange = c.attrs.length > 0;
+      for (const s of toTest) {
+        const pool = hasAttrChange && /\[[^\]]*(disabled|open)/i.test(s.text) ? allEls : candElsOf(s);
+        const b = baseMatch.get(s)!;
+        for (const e of pool) if (s.test(e) !== b.has(e)) { changed.add(e); if (watched.has(s)) delta.add(e); }
+      }
+      const keep = new Set<string>();
+      for (const id of extra) keep.add(id.replace(/::.*$/, ""));
+      for (const e of delta) { const s = nearestStamped(e); if (s) keep.add(ids.get(s)!); }
+      for (const [e] of c.attrs) { const s = nearestStamped(e); if (s) { const sid = ids.get(s)!; if (!c.owners.includes(sid)) keep.add(sid); } }
+      const affected = new Set<string>([...c.owners, ...keep]);
+      const out = new Map<string, any>();
+      const built = new Set<string>();
+      if (all) for (const id of ids.values()) affected.add(id);
+      if (!affected.size) return { out, built, affected };
+      const under = new Set<Element>();
+      const down = (e: Element) => { if (under.has(e)) return; under.add(e); for (const k of elementChildren(e)) down(k); };
+      for (const e of changed) down(e);
+      // the nodes built again: each element reached, and around each changed one (its stamped parent: a child's
+      // display decides its text)
+      const roots = new Set<Element>();
+      if (all) roots.add(root);
+      else {
+        for (const id of affected) { const e = elOf.get(id); if (e) roots.add(e); }
+        for (const e of changed) { const s = nearestStamped(e); if (!s) continue; roots.add(nearestStamped(parentElement(s)) ?? s); }
+      }
+      const top = [...roots].filter((r) => { for (let a = parentElement(r); a; a = parentElement(a)) if (roots.has(a)) return false; return true; });
+      baseStates = states; probeAffected = under; probeChanged = changed; probing = true;
+      states = new Map(); boxMemo = new Map(); noneMemo = new Map(); msgs = new Messages(); wsKeys = new Set();
+      const collect = (o: any) => {
+        out.set(o.id, o);
+        if (o.tag === "svg") { const el = elOf.get(o.id); if (el) o.svgTr = svgTransition(el); }
+        for (const p of Object.values(o.pseudo ?? {}) as any[]) out.set(p.id, p);
+        for (const k of o.children ?? []) if (k.id) collect(k);
+      };
+      for (const r of top) collect(node(r));
+      // (the resolver's sigs) an element whose computed values, pseudo-elements and svg are the rest's is not built
+      const differs = (id: string, o: any) => {
+        const el = elOf.get(id), r = restSnap.get(id), rc = el ? keepG.states.get(el)?.cs : undefined;
+        if (!el || !r || !rc) return true;
+        const nc = stateOf(el).cs;
+        for (const k of new Set([...r.keys, ...Object.keys(o.style ?? {})])) if (rc.get(k) !== nc.get(k)) return true;
+        if (JSON.stringify(textOf(rc)) !== JSON.stringify(textOf(nc))) return true;
+        return r.svg !== (o.svg ?? null) || r.pseudo !== pseudoSig(o);
+      };
+      for (const id of affected) { const o = out.get(id); if (o && (keep.has(id) || differs(id, o))) built.add(id); }
+      // Inherited CSS custom properties (`--*`) set on a changed ancestor
+      // cascade to descendants in `under`; include every descendant whose
+      // custom property map and computed output changed.
+      const customsDiffer = (e: Element) => {
+        const prev = keepG.states.get(e)?.customs;
+        const cur = states.get(e)?.customs;
+        if (!prev || !cur) return false;
+        if (prev.size !== cur.size) return true;
+        for (const [k, v] of cur) if (prev.get(k) !== v) return true;
+        return false;
+      };
+      for (const d of under) {
+        const sid = ids.get(d);
+        if (!sid || built.has(sid)) continue;
+        if (!customsDiffer(d)) continue;
+        const o = out.get(sid);
+        if (o && differs(sid, o)) { affected.add(sid); built.add(sid); }
+      }
+      return { out, built, affected };
+    } finally {
+      states = keepG.states; boxMemo = keepG.boxMemo; rootState = keepG.rootState; noneMemo = keepG.noneMemo; msgs = keepG.msgs; wsKeys = keepG.wsKeys;
+      baseStates = null; probeAffected = null; probeChanged = null; probing = false;
+      setForce(null);
+      for (const u of undo.reverse()) u();
+      setFaceMetrics(null);
+      setRegistered(new Map());
+    }
+  };
+
+  // the owners: each element a state rule's host compound matches (states.js plan), and the browser's own state styles
+  const compileOne = (text: string): Compiled | null => { const r = compileList(text); return r.ok.length === 1 && !r.dropped.length ? r.ok[0]! : null; };
+
+  const FOCUSABLE_SELS = compileList('a[href], area[href], button, input:not([type=hidden]), select, textarea, summary, [tabindex], [contenteditable=""], [contenteditable=true], iframe, audio[controls], video[controls]').ok;
+  const DISABLED_SEL = compileOne(":disabled")!, PLACEHOLDER_SEL = compileOne(":placeholder-shown")!, CHECKED_SEL = compileOne(":checked")!;
+  const focusable = (e: Element) => {
+    if (!FOCUSABLE_SELS.some((s) => s.test(e))) return false;
+    if (/^(button|input|select|textarea|fieldset|optgroup|option)$/.test(tagOf(e)) && attr(e, "disabled") !== null) return false;
+    if (attr(e, "tabindex") === "-1" && !((tagOf(e) === "a" && attr(e, "href") !== null) || /^(button|input|select|textarea)$/.test(tagOf(e)))) return false;
+    const cs = stateOf(e).cs;
+    return cs.get("display") !== "none" && cs.get("visibility") !== "hidden";
+  };
+  const CHECKABLE = (e: Element) => tagOf(e) === "input" && /^(checkbox|radio)$/.test(typeOf(e));
+  const DISABLEABLE = (e: Element) => /^(button|input|select|textarea|fieldset|optgroup|option)$/.test(tagOf(e));
+  const HAS_PLACEHOLDER = (e: Element) => (tagOf(e) === "textarea" || (tagOf(e) === "input" && TEXTUAL_INPUT.has(typeOf(e)))) && (attr(e, "placeholder") ?? "") !== "";
+  const CONTROL = (e: Element) => /^(button|input|select|textarea)$/.test(tagOf(e)) && !(tagOf(e) === "input" && typeOf(e) === "hidden");
+  const CHECKBOX = (e: Element) => tagOf(e) === "input" && typeOf(e) === "checkbox";
+  const INVALID = (e: Element) => {
+    if (!CONTROL(e) || tagOf(e) === "button" || attr(e, "disabled") !== null || attr(e, "readonly") !== null || attr(e, "required") === null) return false;
+    if (CHECKABLE(e)) return attr(e, "checked") === null;
+    if (tagOf(e) === "textarea") return textContent(e) === "";
+    if (tagOf(e) === "select") return false;
+    return !/^(button|submit|reset|image|range|color|hidden)$/.test(typeOf(e)) && (attr(e, "value") ?? "") === "";
+  };
+  const POPOVER = (e: Element) => attr(e, "popover") !== null;
+  // what the page shows at rest of what opens (no script runs: a dialog is open only by its attribute, never modal; a
+  // popover is closed)
+  const restOpen = (e: Element) => ({ tag: tagOf(e), open: (tagOf(e) === "details" || tagOf(e) === "dialog") && attr(e, "open") !== null, modal: false, pop: POPOVER(e) ? false : null });
+  const byIdAttr = (v: string | null) => (v ? allEls.find((e) => attr(e, "id") === v) ?? null : null);
+  const formOf = (e: Element): Element | null => { const f = attr(e, "form"); if (f !== null) { const t = byIdAttr(f); return t && tagOf(t) === "form" ? t : null; } for (let a = parentElement(e); a; a = parentElement(a)) if (tagOf(a) === "form") return a; return null; };
+  const closest = (e: Element, tag: string) => { for (let a: Element | null = e; a; a = parentElement(a)) if (tagOf(a) === tag) return a; return null; };
+  const isSubmit = (e: Element) => (tagOf(e) === "button" && /^(submit|)$/.test((attr(e, "type") ?? "submit").toLowerCase()) ) || (tagOf(e) === "input" && typeOf(e) === "submit");
+  const firstSummary = (d: Element) => elementChildren(d).find((k) => tagOf(k) === "summary") ?? null;
+  const popoverTarget = (e: Element) => { if (!(tagOf(e) === "button" || (tagOf(e) === "input" && /^(button|submit|reset|image)$/.test(typeOf(e))))) return null; const t = byIdAttr(attr(e, "popovertarget")); return t && POPOVER(t) ? t : null; };
+  const popoverAction = (e: Element) => { const a = (attr(e, "popovertargetaction") ?? "toggle").toLowerCase(); return a === "show" || a === "hide" ? a : "toggle"; };
+  const commandTarget = (e: Element) => (tagOf(e) === "button" ? byIdAttr(attr(e, "commandfor")) : null);
+  const commandWant = (e: Element) => { const c = (attr(e, "command") ?? "").toLowerCase(); return c === "show-modal" ? "show-modal" : c === "close" || c === "request-close" ? "close" : c === "toggle-popover" ? "toggle" : c === "show-popover" ? "show" : c === "hide-popover" ? "hide" : null; };
+  const disabledEl = (e: Element) => /^(button|input|select|textarea|fieldset|optgroup|option)$/.test(tagOf(e)) && attr(e, "disabled") !== null;
+  /** (v2.5, the lead's scope for the reader: msg_e09cd8ac51ae) openers that static HTML declares: a details' first summary,
+   *  popovertarget, commandfor, a submit button of a form method=dialog inside a dialog. */
+  const declaredOpeners = (): Record<string, string[]> => {
+    const out: Record<string, string[]> = {};
+    const push = (key: string, id: string) => { const l = (out[key] ??= []); if (!l.includes(id)) l.push(id); };
+    const keyFor = (t: Element | null, want: string): string | null => {
+      const id = t ? ids.get(t) : undefined;
+      if (!t || !id) return null;
+      const a = restOpen(t);
+      if (a.tag === "dialog") {
+        if (want === "show-modal") return a.open ? null : id + ":modal";
+        if (want === "close") return a.open ? id + (a.modal ? ":not(:modal)" : ":not(:open)") : null;
+        return null;
+      }
+      if (a.pop === null) return null;
+      if (a.pop) return want === "toggle" || want === "hide" ? id + ":not(:popover-open)" : null;
+      return want === "toggle" || want === "show" ? id + ":popover-open" : null;
+    };
+    for (const e of allEls) {
+      const id = ids.get(e);
+      if (!id) continue;
+      const d = parentElement(e);
+      if (tagOf(e) === "summary" && d && tagOf(d) === "details" && firstSummary(d) === e && ids.has(d)) push(ids.get(d)! + (attr(d, "open") !== null ? ":not(:open)" : ":open"), id);
+      if (disabledEl(e)) continue;
+      const pt = popoverTarget(e);
+      if (pt) { const k = keyFor(pt, popoverAction(e)); if (k) push(k, id); }
+      const ct = commandTarget(e), cw = commandWant(e);
+      if (ct && cw) { const k = keyFor(ct, cw); if (k) push(k, id); }
+      const f = isSubmit(e) ? formOf(e) : null;
+      if (f && (attr(f, "method") ?? "").toLowerCase() === "dialog") { const k = keyFor(closest(f, "dialog"), "close"); if (k) push(k, id); }
+    }
+    return out;
+  };
+  /** The declared closers of one open state key: what returns its element to rest from that state. */
+  const declaredClosers = (key: string): string[] => {
+    const xid = key.split(":")[0]!, X = elOf.get(xid);
+    if (!X) return [];
+    const kind = key.slice(xid.length + 1).replace(/^not\(:(.*)\)$/, "$1"), neg = key.includes(":not(");
+    const rest = restOpen(X);
+    const now = { open: rest.open, modal: rest.modal, pop: rest.pop };
+    if (kind === "open" || kind === "modal") now.open = !neg;
+    if (kind === "modal") now.modal = !neg;
+    if (kind === "popover-open") now.pop = !neg;
+    const want = (w: string) => {
+      if (tagOf(X) === "dialog") {
+        if (w === "close") return now.open && !rest.open;
+        if (w === "show-modal") return !now.open && rest.open && rest.modal;
+        return false;
+      }
+      if (rest.pop === null) return false;
+      if (w === "toggle") return now.pop !== rest.pop;
+      if (w === "hide") return !!now.pop && !rest.pop;
+      if (w === "show") return !now.pop && !!rest.pop;
+      return false;
+    };
+    const out: string[] = [];
+    for (const e of allEls) {
+      const id = ids.get(e);
+      if (!id) continue;
+      if (tagOf(X) === "details" && tagOf(e) === "summary" && parentElement(e) === X && firstSummary(X) === e) { out.push(id); continue; }
+      if (disabledEl(e)) continue;
+      if (popoverTarget(e) === X && want(popoverAction(e))) { out.push(id); continue; }
+      const cw = commandWant(e);
+      if (commandTarget(e) === X && cw && want(cw === "show-modal" ? "show-modal" : cw)) { out.push(id); continue; }
+      const f = isSubmit(e) ? formOf(e) : null;
+      if (f && (attr(f, "method") ?? "").toLowerCase() === "dialog" && closest(f, "dialog") === X && want("close")) out.push(id);
+    }
+    return out;
+  };
+  const fragmentTargets = new Set<string>();
+  for (const e of allEls) {
+    if (tagOf(e) !== "a" && tagOf(e) !== "area") continue;
+    const href = attr(e, "href")?.trim();
+    if (href && href.startsWith("#") && href.length > 1) fragmentTargets.add(href.slice(1));
+  }
+  const isTargetHost = (e: Element) => {
+    const elId = attr(e, "id");
+    return !!elId && (fragmentTargets.size === 0 || fragmentTargets.has(elId));
+  };
+  type Owner = { id: string; states: string[]; base: { checked: boolean | null; disabled: boolean | null; placeholderShown: boolean | null; open: boolean | null; modal: boolean | null; popoverOpen: boolean | null; indeterminate: boolean | null } };
+  // (the resolver's partsOf) each owner's state rules: "id|state" -> the author selectors whose state there is that
+  // owner's; fwParts: those with a :focus-within (a forced :focus can start them reaching)
+  let stateParts: Map<string, Set<Compiled>> | null = null;
+  let fwParts = new Set<Compiled>();
+  const plan = (declared: Set<string>): Owner[] => {
+    const owners = new Map<Element, Set<string>>();
+    stateParts = new Map();
+    fwParts = new Set();
+    const add = (e: Element, st: string, part: Compiled | null = null) => {
+      const id = ids.get(e);
+      if (!id) return;
+      if (st === "indeterminate") return;
+      if (["modal", "open", "popover-open"].includes(st) && tagOf(e) !== "details" && !declared.has(id + ":" + st) && !declared.has(id + ":not(:" + st + ")")) return;
+      if (!owners.has(e)) owners.set(e, new Set());
+      owners.get(e)!.add(st);
+      if (part) { const k = id + "|" + st; if (!stateParts!.has(k)) stateParts!.set(k, new Set()); stateParts!.get(k)!.add(part); }
+    };
+    const openKind = (e: Element, st: string): string | null => {
+      if (st === "open") return tagOf(e) === "details" ? "open" : tagOf(e) === "dialog" ? "modal" : null;
+      if (st === "modal") return tagOf(e) === "dialog" ? (attr(e, "open") !== null ? "open" : "modal") : null;
+      if (st === "popover-open") return POPOVER(e) ? "popover-open" : null;
+      return st;
+    };
+    for (const r of author.rules) for (const s of r.sels) {
+      if (!HAS_STATE.test(s.text)) continue;
+      const a = analysePart(s.text) as Analysed | null;
+      if (!a || a.ua || a.unsupported) continue;
+      if (a.occ!.some((o) => o.state.toLowerCase() === "focus-within")) fwParts.add(s);
+      const rel = compileOne(a.relaxed!);
+      const subj = rel ? allEls.filter((e) => rel.test(e)) : [];
+      for (const o of a.occ!) {
+        const st = o.state.toLowerCase() === "enabled" ? "disabled" : o.state.toLowerCase();
+        let hosts: Element[];
+        const generic = !/[.#\[]|^[a-z]/i.test(o.host.replace(/:is\(\*\)|\[data-h2never\]/g, ""));
+        if (generic) {
+          const set = new Set<Element>();
+          const addDesc = (x: Element) => { set.add(x); for (const k of elementChildren(x)) addDesc(k); };
+          const addPrevSibs = (x: Element) => {
+            const p = parentElement(x);
+            if (!p) return;
+            for (const sib of elementChildren(p)) {
+              if (sib === x) break;
+              set.add(sib);
+            }
+          };
+          for (const e of subj) {
+            if (o.inHas) {
+              // Inside `:has(...)`, the state host is a descendant (or following sibling) of the subject or its ancestors.
+              for (let a: Element | null = e; a && a !== docEl; a = parentElement(a)) {
+                addDesc(a);
+                const p = parentElement(a);
+                if (p) {
+                  let after = false;
+                  for (const sib of elementChildren(p)) {
+                    if (after) addDesc(sib);
+                    if (sib === a) after = true;
+                  }
+                }
+              }
+            } else if (o.hasSibling) {
+              // Preceding sibling combinators (`+`, `~`) on the subject or an ancestor.
+              for (let a: Element | null = e; a && a !== docEl; a = parentElement(a)) {
+                set.add(a);
+                addPrevSibs(a);
+              }
+            } else {
+              for (let p: Element | null = e; p && p !== docEl; p = parentElement(p)) set.add(p);
+            }
+          }
+          hosts = [...set];
+        } else { const hc = compileOne(o.host); hosts = hc ? allEls.filter((e) => hc.test(e)) : []; }
+        for (const h of hosts) {
+          if (!ids.has(h)) continue;
+          if ((st === "focus" || st === "focus-visible") && !focusable(h)) continue;
+          if (st === "focus-within" && !(focusable(h) || allEls.some((d) => d !== h && contains(h, d) && FOCUSABLE_SELS.some((f) => f.test(d)) && focusable(d)))) continue;
+          if (st === "checked" && !CHECKABLE(h)) continue;
+          if (st === "disabled" && !DISABLEABLE(h)) continue;
+          if (st === "placeholder-shown" && !HAS_PLACEHOLDER(h)) continue;
+          if (st === "indeterminate" && !CHECKBOX(h)) continue;
+          if (st === "user-invalid" && !INVALID(h)) continue;
+          if (st === "target" && !isTargetHost(h)) continue;
+          if (st === "target-within" && !(isTargetHost(h) || allEls.some((d) => d !== h && contains(h, d) && isTargetHost(d)))) continue;
+          const k = openKind(h, st);
+          if (k) add(h, k, s);
+        }
+      }
+    }
+    for (const e of allEls) {
+      if (!ids.has(e)) continue;
+      if (focusable(e)) add(e, "focus-visible");
+      if (tagOf(e) === "a" && attr(e, "href") !== null) add(e, "active");
+      if (CONTROL(e)) add(e, "disabled");
+      if (tagOf(e) === "details") add(e, "open");
+      if (tagOf(e) === "dialog") add(e, attr(e, "open") !== null ? "open" : "modal");
+      if (POPOVER(e)) add(e, "popover-open");
+    }
+    return [...owners].map(([e, set]) => ({
+      id: ids.get(e)!,
+      states: ORDER.filter((s) => set.has(s)),
+      base: {
+        checked: CHECKABLE(e) ? CHECKED_SEL.test(e) : null,
+        disabled: DISABLEABLE(e) ? DISABLED_SEL.test(e) : null,
+        placeholderShown: HAS_PLACEHOLDER(e) ? PLACEHOLDER_SEL.test(e) : null,
+        open: tagOf(e) === "details" || tagOf(e) === "dialog" ? attr(e, "open") !== null : null,
+        modal: tagOf(e) === "dialog" ? false : null,
+        popoverOpen: POPOVER(e) ? false : null,
+        indeterminate: CHECKBOX(e) ? false : null,
+      },
+    }));
+  };
+  const contains = (a: Element, d: Element) => { for (let p: Element | null = d; p; p = parentElement(p)) if (p === a) return true; return false; };
+  /** A condition's force: owners and their state tokens (e7:not(:checked) ...), as the resolver applies them. */
+  const condOf = (owners: { id: string; states: string[] }[]): ProbeCond => {
+    const force: Force = { states: new Map(), checked: new Map(), placeholderShown: new Map() };
+    const attrs: [Element, string, string | null][] = [];
+    const kinds = new Set<string>();
+    const on = (e: Element, s: string) => { if (!force.states.has(e)) force.states.set(e, new Set()); force.states.get(e)!.add(s); };
+    for (const o of owners) {
+      const e = elOf.get(o.id);
+      if (!e) continue;
+      for (const tok of o.states) {
+        const neg = tok.startsWith("not(");
+        const s = tok.replace(/^not\(:(.*)\)$/, "$1");
+        kinds.add(s);
+        // (Chrome's CSS.forcePseudoState) a forced state is the owner's alone: a forced focus leaves its ancestors
+        // without :focus-within (general-raw contrail search: the field's label changes under its own :focus-within only)
+        if (["hover", "active", "focus", "focus-visible", "focus-within", "target", "target-within", "user-invalid"].includes(s)) {
+          on(e, s);
+          // (Chrome) a forced :focus is :focus-within on the owner and its ancestors too; a forced :focus-visible is not
+          // (states-raw focus-visible: .group:focus-within under the field's :focus; general-raw contrail search: the
+          // label unchanged under the field's :focus-visible)
+          if (s === "focus") { kinds.add("focus-within"); for (let a: Element | null = e; a; a = parentElement(a)) on(a, "focus-within"); }
+          if (s === "target") { kinds.add("target-within"); for (let a: Element | null = e; a; a = parentElement(a)) on(a, "target-within"); }
+        } else if (s === "checked") {
+          force.checked.set(e, !neg);
+          // checking a radio unchecks the others of its group
+          const name = attr(e, "name");
+          if (!neg && typeOf(e) === "radio" && name) {
+            const f = formOf(e);
+            for (const x of allEls) if (x !== e && tagOf(x) === "input" && typeOf(x) === "radio" && attr(x, "name") === name && formOf(x) === f) force.checked.set(x, false);
+          }
+        } else if (s === "disabled") attrs.push([e, "disabled", attr(e, "disabled") !== null ? null : ""]); // its own attribute toggled, as el.disabled = !el.disabled
+        else if (s === "placeholder-shown") force.placeholderShown.set(e, !neg);
+        else if (s === "open") {
+          attrs.push([e, "open", neg ? null : ""]);
+          // an exclusive group: opening one details closes the others of its name
+          const name = attr(e, "name");
+          if (!neg && tagOf(e) === "details" && name) for (const x of allEls) if (x !== e && tagOf(x) === "details" && attr(x, "name") === name && attr(x, "open") !== null) attrs.push([x, "open", null]);
+        } else if (s === "modal" || s === "popover-open") {
+          on(e, s);
+          if (s === "modal") attrs.push([e, "open", neg ? null : ""]);
+        }
+      }
+    }
+    return { force, attrs, kinds, owners: owners.map((o) => o.id), ownerStates: owners.flatMap((o) => o.states.map((s) => [o.id, s.replace(/^not\(:(.*)\)$/, "$1")] as [string, string])) };
+  };
+
+  setFaceMetrics(null);
+  setRegistered(new Map());
+  // a <picture>'s <source media> conditions are width conditions too
+  const sources: string[] = [];
+  const findSources = (el: Element) => { for (const k of elementChildren(el)) { if (tagOf(k) === "source" && tagOf(el) === "picture" && attr(k, "media")) sources.push(attr(k, "media")!); findSources(k); } };
+  findSources(docEl);
+  // each node at rest (before readPage adds ranges and states), what a probe's nodes are compared with
+  const restSnap = new Map<string, { keys: string[]; svg: string | null; pseudo: string }>();
+  for (const [id, o] of indexTree(page.root)) if (!id.includes("::")) restSnap.set(id, { keys: Object.keys(o.style ?? {}), svg: o.svg ?? null, pseudo: pseudoSig(o) });
+  const everything = (): ProbeOut => withGlobals(() => {
+    const out = indexTree(page.root);
+    for (const o of out.values()) if (o.tag === "svg") { const el = elOf.get(o.id); if (el) o.svgTr = svgTransition(el); }
+    const every = new Set([...out.keys()].filter((id) => !id.includes("::")));
+    return { out, built: every, affected: every };
+  });
+  let containerSig = "";
+  if (author.hasContainer) {
+    const cRules = author.rules.filter((r) => r.containers?.length);
+    const bits: string[] = [];
+    const rootFs = rootState ? rootState.cs.fontSize() : 16;
+    for (const [el, id] of ids) {
+      const st = boxOf(el);
+      if (!st.containers.length) continue;
+      const last = st.containers[st.containers.length - 1]!;
+      // Only include container-defining elements (where stack grew over parent).
+      const dp = displayParent(el);
+      const pLen = dp ? boxOf(dp).containers.length : 0;
+      if (st.containers.length === pLen) continue;
+      const matchedBits = cRules.map((r) =>
+        containerQueriesMatch(r.containers!, st.containers, rootFs, opts.viewport.width, opts.viewport.height) ? "1" : "0",
+      ).join("");
+      bits.push(`${id}:${last.names.join(",")}:${matchedBits}`);
+    }
+    containerSig = bits.join("|");
+  }
+  return { page, messages: msgs, media: [...sources, ...seen], mediaRules, wsKeys, probe, plan: (d: Set<string>) => withGlobals(() => plan(d)), condOf, declaredOpeners, declaredClosers, everything, faces: fonts.map((f) => ({ f, order: fontOrder.get(f) ?? null })), hasContainer: !!author.hasContainer, containerSig };
+}
+
+/** Discover integer viewport widths where any `@container` query flips truth value across [320, 1920]. */
+function containerWidthBounds(site: Site, opts: ReadOpts, media: string[]): number[] {
+  const sigCache = new Map<number, string>();
+  const sigAt = (w: number): string => {
+    const hit = sigCache.get(w);
+    if (hit !== undefined) return hit;
+    const s = readOnce(site, { ...opts, viewport: { width: w, height: opts.viewport.height } }, { allText: false }).containerSig;
+    sigCache.set(w, s);
+    return s;
+  };
+  const seeds = [...new Set([320, 390, 480, 560, 640, 768, 900, 1024, 1200, 1280, 1440, 1680, 1920, opts.viewport.width, ...widthRanges(media, opts.viewport.width, []).map((r) => r.min).filter((w) => w >= 320 && w <= 1920)])].sort((a, b) => a - b);
+  const bounds: number[] = [];
+  for (let i = 0; i + 1 < seeds.length; i++) {
+    let lo = seeds[i]!, hi = seeds[i + 1]!;
+    const sLo = sigAt(lo), sHi = sigAt(hi);
+    if (sLo === sHi) continue;
+    while (hi - lo > 1) {
+      const mid = (lo + hi) >> 1;
+      if (sigAt(mid) === sLo) lo = mid;
+      else hi = mid;
+    }
+    bounds.push(hi);
+  }
+  return bounds;
+}
+
+/** page.json for one HTML page: the base width, then (M2) each media range the page's width queries make, read again at
+ *  its width; each element keeps what differs there (the resolver's range pass, FORMAT ranges). Then (step 3, step 4)
+ *  the states and the dark scheme, at the base width and in each range (pageStates). */
+export function readPage(htmlPath: string, opts: ReadOpts): { page: any; messages: Messages } {
+  const site = new Site(opts.siteRoot ?? dirname(htmlPath), htmlPath, opts.fontsDir ?? null, opts.picsDir ?? null, opts.standIns ?? null);
+  const base0 = readOnce(site, opts);
+  const extraContainerBounds = opts.ranges !== false && base0.hasContainer ? containerWidthBounds(site, opts, base0.media) : [];
+  const list = opts.ranges === false ? [] : widthRanges(base0.media, opts.viewport.width, opts.widths ?? [390, 768, 1440], extraContainerBounds);
+  const others = list.filter((r) => !r.base);
+  const reads = others.map((r) => ({ r, got: readOnce(site, { ...opts, viewport: { width: r.at, height: opts.viewport.height } }, { allText: true }) }));
+  // a whitespace run another range keeps (between children that are blocks here and inline there) is in the base tree
+  const extra = new Set<string>();
+  for (const { got } of reads) for (const k of got.wsKeys) if (!base0.wsKeys.has(k)) extra.add(k);
+  const base = extra.size ? readOnce(site, opts, { keepWs: new Set([...base0.wsKeys, ...extra]) }) : base0;
+  setViewport(opts.viewport);
+  const index = indexTree(base.page.root);
+  if (reads.length) {
+    // fonts: the faces text laid out at any of the widths loads, @font-face faces in their order, then system faces
+    const key = (f: any) => [f.family, f.weight, f.style, f.stretch ?? "", typeof f.file === "string" ? f.file : JSON.stringify(f.file)].join("|");
+    const all = new Map<string, { f: any; order: number | null; seq: number }>();
+    let seq = 0;
+    for (const o of [base, ...reads.map((x) => x.got)]) for (const e of o.faces) if (!all.has(key(e.f))) all.set(key(e.f), { ...e, seq: seq++ });
+    const faces = [...all.values()];
+    base.page.fonts = [...faces.filter((e) => e.order !== null).sort((a, b) => a.order! - b.order!), ...faces.filter((e) => e.order === null).sort((a, b) => a.seq - b.seq)].map((e) => e.f);
+    for (const { r, got } of reads) {
+      const at = indexTree(got.page.root);
+      for (const [id, node] of index) {
+        const other = at.get(id);
+        if (!other) {
+          // a pseudo-element this range does not generate (display: none, content none) while its owner is there: as
+          // the states pass writes one a condition removes, content none (the resolver's range pass)
+          const m = /^(.*)::(before|after|marker|backdrop)$/.exec(id);
+          if (m && at.has(m[1]!) && node.style?.content !== "none") node.ranges.push({ min: r.min, max: r.max, style: { content: "none" } });
+          continue;
+        }
+        const entry: any = { min: r.min, max: r.max, style: diffStyle(node.style ?? {}, other.style ?? {}) };
+        const t = node.text ? diffText(node.text, other.textAll) : (other.text ?? null);
+        if (t) entry.text = t;
+        if (node.tag === "svg" && typeof other.svg === "string" && other.svg !== node.svg) entry.svg = other.svg;
+        if (node.tag === "img" && typeof other.attrs?.src === "string" && other.attrs.src !== node.attrs?.src) {
+          entry.attrs = { src: other.attrs.src };
+          if (other.natural) entry.natural = other.natural;
+        }
+        if (Object.keys(entry.style).length || entry.text || entry.svg || entry.attrs) node.ranges.push(entry);
+      }
+      // a ::before/::after only this range brings: listed with base content none, the range entry sets the rest
+      for (const [pid, other] of at) {
+        if (index.has(pid) || !/::(before|after)$/.test(pid)) continue;
+        const [oid, which] = pid.split("::") as [string, string];
+        const owner = index.get(oid);
+        if (!owner) continue;
+        const p: any = { id: pid, tag: "::" + which, name: null, attrs: {}, style: { content: "none" }, children: [], states: {}, ranges: [] };
+        owner.pseudo = { ...(owner.pseudo ?? {}), [which]: p };
+        index.set(pid, p);
+        const entry: any = { min: r.min, max: r.max, style: diffStyle(p.style, other.style ?? {}) };
+        if (other.text) entry.text = other.text;
+        p.ranges.push(entry);
+      }
+    }
+  }
+  if (opts.states !== false || opts.scheme !== "light") pageStates(site, opts, base, index, reads);
+  setScheme("light");
+  setViewport(opts.viewport);
+  if (Object.keys(site.pics.map).length) {
+    const refs = JSON.stringify([base.page.root, base.page.keyframes, base.page.tokens]).matchAll(/picture:([\w-]+)/g);
+    const pictures: typeof site.pics.map = {};
+    for (const [, id] of refs) {
+      if (id && Object.hasOwn(site.pics.map, id)) pictures[id] = site.pics.map[id]!;
+    }
+    if (Object.keys(pictures).length) base.page.pictures = pictures;
+  }
+  return { page: base.page, messages: base.messages };
+}
+
+// ------------------------------------------------------------------------------------------- (step 4) states
+type OwnerSpec = { id: string; states: string[] };
+type Cond = { key: string; owners: OwnerSpec[]; dark: boolean };
+type Eff = { style?: Record<string, string>; text?: Record<string, string>; svg?: { svg: string; transition: Record<string, string> | null }; attrs?: Record<string, string | null> };
+const ownerKey = (o: OwnerSpec) => `${o.id}:${o.states.join(":")}`;
+const condKey = (owners: OwnerSpec[], dark: boolean) => [dark ? "scheme:dark" : null, ...owners.map(ownerKey)].filter(Boolean).join(" ");
+const OPEN_KINDS = /^(not\(:)?(open|modal|popover-open)\)?$/;
+const opens = (c: Cond) => c.owners.some((o) => o.states.some((s) => OPEN_KINDS.test(s)));
+const sameMap = (a: Record<string, string> | undefined, b: Record<string, string> | undefined) => {
+  const ka = Object.keys(a ?? {}), kb = Object.keys(b ?? {});
+  return ka.length === kb.length && ka.every((k) => a![k] === b![k]);
+};
+const overlay = (cur: Record<string, string>, d: Record<string, string> | undefined) => { for (const [k, v] of Object.entries(d ?? {})) { if (v === "unset") delete cur[k]; else cur[k] = v; } };
+const idOrder = (a: string, b: string) => {
+  const na = (s: string) => s.split("::")[0]!.slice(1).split(" ")[0];
+  return Number(na(a)) - Number(na(b)) || a.localeCompare(b);
+};
+
+/** (step 3, step 4) The states (FORMAT v2, v2.5) as the resolver's resolveStates writes them, each from the page read with
+ *  the condition forced (Once.probe): 1. each owner's states alone; 2. press (hover:active) and keyboard focus
+ *  (focus:focus-visible) where layering differs; 3. nested owners (a pointer hovers or presses the owner and its
+ *  ancestors) where layering differs; 4. the dark scheme (on a page with a prefers-color-scheme: dark rule or a
+ *  color-scheme listing dark), and each condition under it where layering differs; 5. in each other width range, every
+ *  condition again, as differences from the composition there. Openers and closers: only those static HTML declares
+ *  (lead msg_e09cd8ac51ae). */
+function pageStates(site: Site, opts: ReadOpts, base: Once, index: Map<string, any>, reads: { r: { min: number; max: number | null; at: number }; got: Once }[]) {
+  const doStates = opts.states !== false, doDark = opts.scheme !== "light";
+  const conds = new Map<string, Cond>();
+  const keyIds = new Map<string, Set<string>>();
+  const idx = new Map<Once, Map<string, any>>();
+  const idxOf = (o: Once) => { let m = idx.get(o); if (!m) { m = indexTree(o.page.root); idx.set(o, m); } return m; };
+  const parentOf = new Map<string, string>();
+  const walkP = (n: any) => { for (const k of n.children ?? []) if (k.id) { parentOf.set(k.id, n.id); walkP(k); } };
+  walkP(base.page.root);
+  /** stamped ancestors, outermost first */
+  const ancestors = (id: string) => { const out: string[] = []; for (let p = parentOf.get(id); p; p = parentOf.get(p)) out.unshift(p); return out; };
+  const put = (cond: Cond, id: string, e: any) => {
+    const n = index.get(id);
+    (n.states ??= {})[cond.key] = e;
+    conds.set(cond.key, cond);
+    if (!keyIds.has(cond.key)) keyIds.set(cond.key, new Set());
+    keyIds.get(cond.key)!.add(id);
+  };
+  const conditionalPseudo = (ownerId: string, which: string) => {
+    const node = index.get(ownerId);
+    const p: any = { id: `${ownerId}::${which}`, tag: `::${which}`, name: null, attrs: {}, style: { content: "none" }, children: [], states: {}, ranges: [] };
+    node.pseudo = { ...(node.pseudo ?? {}), [which]: p };
+    index.set(p.id, p);
+    return p;
+  };
+  const attrsDiff = (a: Record<string, string>, b: Record<string, string>) => {
+    const d: Record<string, string | null> = {};
+    for (const [k, v] of Object.entries(b)) if (a[k] !== v) d[k] = v;
+    for (const k of Object.keys(a)) if (!(k in b)) d[k] = null;
+    return d;
+  };
+  // svgs and their stamped ancestors; the ids under an element that carry text (inherited text changes land on them)
+  const svgUp = new Map<string, string[]>();
+  for (const n of index.values()) if (n?.tag === "svg" && !String(n.id).includes("::")) svgUp.set(n.id, ancestors(n.id));
+  const textBelow = (id: string, into: Set<string>) => {
+    const n = index.get(id);
+    if (!n) return;
+    if (n.text) into.add(id);
+    for (const p of Object.values(n.pseudo ?? {}) as any[]) if (p.text) into.add(p.id);
+    for (const k of n.children ?? []) if (k.id) textBelow(k.id, into);
+  };
+  /** what a condition gives each element (the resolver's effectiveOf over its truth): the built elements' style (text
+   *  where the base has text) and pseudo-elements; the text of everything with text under the elements it reaches; the
+   *  markup of the svgs under them; (an open state) the attributes that changed */
+  const effectiveOf = (p: ProbeOut, opening: boolean) => {
+    const eff = new Map<string, Eff>();
+    for (const id of p.built) {
+      const o = p.out.get(id), bn = index.get(id);
+      if (!o || !bn) continue;
+      eff.set(id, { style: o.style, text: bn.text ? (o.textAll ?? o.text) : undefined });
+      for (const which of ["before", "after", "placeholder", "backdrop", "marker"]) {
+        const cp = o.pseudo?.[which] ?? null;
+        const pid = `${id}::${which}`;
+        let bp = index.get(pid);
+        if (cp && !bp && which !== "placeholder") bp = conditionalPseudo(id, which);
+        if (!bp) continue;
+        if (!cp) eff.set(pid, { style: { ...bp.style, content: "none" }, text: bp.text });
+        else eff.set(pid, { style: cp.style, text: bp.text ? (cp.textAll ?? cp.text) : cp.text });
+      }
+    }
+    const below = new Set<string>();
+    for (const id of p.affected) textBelow(id, below);
+    for (const tid of below) {
+      const o = p.out.get(tid), bn = index.get(tid);
+      if (!o || !bn?.text) continue;
+      const txt = o.textAll ?? o.text;
+      if (!txt) continue;
+      const e = eff.get(tid);
+      if (e) e.text = txt;
+      else eff.set(tid, { text: txt });
+    }
+    for (const [sid, up] of svgUp) {
+      if (!(p.affected.has(sid) || up.some((a) => p.affected.has(a)))) continue;
+      const o = p.out.get(sid);
+      if (!o || typeof o.svg !== "string") continue;
+      const s = { svg: o.svg, transition: o.svgTr ?? null };
+      const e = eff.get(sid);
+      if (e) e.svg = s;
+      else eff.set(sid, { svg: s });
+    }
+    if (opening) for (const [id, o] of p.out) {
+      if (id.includes("::")) continue;
+      const bn = index.get(id);
+      if (!bn) continue;
+      const d = attrsDiff(bn.attrs ?? {}, o.attrs ?? {});
+      if (!Object.keys(d).length) continue;
+      const e = eff.get(id);
+      if (e) e.attrs = d;
+      else eff.set(id, { attrs: d });
+    }
+    return eff;
+  };
+  const entryOf = (id: string, e: Eff) => {
+    const node = index.get(id);
+    const out: any = {};
+    if (e.style) { const d = diffStyle(node.style ?? {}, e.style); if (Object.keys(d).length) out.style = d; }
+    if (e.text) { const d = node.text ? diffStateText(node.text, e.text) : e.text; if (d && Object.keys(d).length) out.text = d; }
+    // (v2.2) an svg drawn otherwise: its whole markup, and the longest transition its inside carries as the svg's
+    // transition-* (unless the entry gives the svg one of its own)
+    if (e.svg && typeof node.svg === "string" && e.svg.svg !== node.svg) {
+      out.svg = e.svg.svg;
+      for (const [k, v] of Object.entries(e.svg.transition ?? {})) if (node.style?.[k] !== v && out.style?.[k] === undefined) (out.style ??= {})[k] = v;
+    }
+    if (e.attrs && Object.keys(e.attrs).length) out.attrs = e.attrs;
+    return out.style || out.text || out.svg || out.attrs ? out : null;
+  };
+  // the emitter's layering for one element under a condition (FORMAT v2 composition), leaving out the condition's own key
+  const layered = (id: string, cond: Cond) => {
+    const node = index.get(id);
+    const st = node.states ?? {};
+    const style: Record<string, string> = { ...(node.style ?? {}) };
+    const text: Record<string, string> | undefined = node.text ? { ...node.text } : undefined;
+    const add = (k: string) => { const e = k === cond.key ? null : st[k]; if (!e) return; overlay(style, e.style); if (text) overlay(text, e.text); };
+    if (cond.dark) add("scheme:dark");
+    if (!cond.owners.length) return { style, text };
+    const chain = condKey(cond.owners, false);
+    if (chain !== cond.key && st[chain]) { add(chain); return { style, text }; }
+    for (const o of cond.owners) {
+      const k = ownerKey(o);
+      if (o.states.length > 1 && k !== cond.key && st[k]) add(k);
+      else for (const s of o.states) add(`${o.id}:${s}`);
+    }
+    return { style, text };
+  };
+  let dark: Once | null = null;
+  const combine = (cond: Cond, partKeys: string[]) => {
+    const once = cond.dark ? dark! : base;
+    const extra = new Set<string>();
+    for (const k of partKeys) if (!(cond.dark && k === "scheme:dark")) for (const id of keyIds.get(k) ?? []) extra.add(id);
+    const eff = effectiveOf(once.probe(once.condOf(cond.owners), extra, opens(cond)), opens(cond));
+    let n = 0;
+    for (const [id, e] of eff) {
+      const l = layered(id, cond);
+      const styleSame = !e.style || sameMap(l.style, e.style);
+      const textSame = !e.text || !l.text || sameMap(l.text, e.text);
+      if (styleSame && textSame) continue;
+      const entry = entryOf(id, { style: e.style ?? l.style, text: e.text ?? l.text });
+      if (entry) { put(cond, id, entry); n++; }
+    }
+    return n;
+  };
+
+  const declared = doStates ? base.declaredOpeners() : {};
+  const declaredSet = new Set(Object.keys(declared));
+  const owners = doStates ? base.plan(declaredSet) : [];
+  const tokenOf = (o: any, s: string) => {
+    if (s === "checked" && o.base.checked) return "not(:checked)";
+    if (s === "disabled" && o.base.disabled) return "not(:disabled)";
+    if (s === "placeholder-shown" && o.base.placeholderShown) return "not(:placeholder-shown)";
+    if (s === "open" && o.base.open) return "not(:open)";
+    if (s === "modal" && o.base.modal) return "not(:modal)";
+    if (s === "popover-open" && o.base.popoverOpen) return "not(:popover-open)";
+    if (s === "indeterminate" && o.base.indeterminate) return "not(:indeterminate)";
+    return s;
+  };
+  // 1. one owner, one state
+  for (const o of owners) {
+    for (const s of o.states) {
+      const os = [{ id: o.id, states: [tokenOf(o, s)] }];
+      const cond: Cond = { key: condKey(os, false), owners: os, dark: false };
+      const eff = effectiveOf(base.probe(base.condOf(os), [], opens(cond)), opens(cond));
+      for (const [id, e] of eff) { const entry = entryOf(id, e); if (entry) put(cond, id, entry); }
+    }
+  }
+  const owns = new Map(owners.map((o: any) => [o.id, new Set<string>(o.states)]));
+  // 2. one owner, the states that come together
+  for (const o of owners) {
+    for (const pair of [["hover", "active"], ["focus", "focus-visible"]]) {
+      if (!pair.every((s) => owns.get(o.id)!.has(s))) continue;
+      const os = [{ id: o.id, states: pair }];
+      combine({ key: condKey(os, false), owners: os, dark: false }, pair.map((s) => `${o.id}:${s}`));
+    }
+  }
+  // 3. nested owners: a pointer hovers (presses) the owner and its ancestors
+  for (const o of owners) {
+    for (const press of [false, true]) {
+      const want = press ? ["hover", "active"] : ["hover"];
+      if (!owns.get(o.id)!.has(press ? "active" : "hover")) continue;
+      const chain = [...ancestors(o.id), o.id].map((id) => ({ id, states: want.filter((s) => owns.get(id)?.has(s)) })).filter((x) => x.states.length);
+      if (chain.length < 2) continue;
+      const cond: Cond = { key: condKey(chain, false), owners: chain, dark: false };
+      if (conds.has(cond.key)) continue;
+      combine(cond, chain.flatMap((x) => [ownerKey(x), ...x.states.map((s) => `${x.id}:${s}`)]));
+    }
+  }
+  // 4. the dark scheme: on a page with an @media rule for prefers-color-scheme: dark (matched or not), or an element
+  // whose color-scheme lists dark (at any width read), read again preferring dark; then each condition under it
+  const darkAt = new Map<number, Once>();
+  if (doDark) {
+    const ruled = [base, ...reads.map((x) => x.got)].some((o) => o.mediaRules.some((q) => /prefers-color-scheme\s*:\s*dark/i.test(q)));
+    const listsDark = (o: Once) => { for (const n of idxOf(o).values()) if (/\bdark\b/i.test(n.style?.["color-scheme"] ?? "")) return true; return false; };
+    if (ruled || [base, ...reads.map((x) => x.got)].some(listsDark)) {
+      // an svg's text (its currentColor) is compared in a state entry, not in a plain range entry (svgText)
+      dark = readOnce(site, { ...opts, scheme: "dark" }, { allText: true, svgText: true, keepWs: base.wsKeys });
+      const darkTokens: Record<string, string> = {};
+      for (const [k, v] of Object.entries(dark.page.tokens ?? {})) {
+        if ((base.page.tokens ?? {})[k] !== v) darkTokens[k] = v as string;
+      }
+      if (Object.keys(darkTokens).length) base.page.darkTokens = darkTokens;
+      const darkCond: Cond = { key: "scheme:dark", owners: [], dark: true };
+      const eff = effectiveOf(dark.everything(), false);
+      for (const [id, e] of eff) { const entry = entryOf(id, e); if (entry) put(darkCond, id, entry); }
+      if (doStates) for (const c of [...conds.values()]) {
+        if (c.dark) continue;
+        combine({ key: condKey(c.owners, true), owners: c.owners, dark: true }, ["scheme:dark", c.key]);
+      }
+      for (const { r } of reads) darkAt.set(r.at, readOnce(site, { ...opts, scheme: "dark", viewport: { width: r.at, height: opts.viewport.height } }, { allText: true, svgText: true }));
+    }
+  }
+  // 5. range × state: in each other width range, every condition written at the base (and each owner × state only that
+  // range has) again at the range's width; an element keeps, as the range entry's states, what differs from the
+  // composition there
+  const darkOnly: Cond = { key: "scheme:dark", owners: [], dark: true };
+  const baseConds = [...conds.values()];
+  for (const { r, got } of reads) {
+    const darkR = darkAt.get(r.at) ?? null;
+    const byKey = new Map<string, Cond>();
+    for (const c of baseConds) byKey.set(c.key, c);
+    const want = (os: OwnerSpec[]) => { const key = condKey(os, false); if (!byKey.has(key)) byKey.set(key, { key, owners: os, dark: false }); };
+    if (doStates) {
+      const planR = got.plan(new Set(Object.keys(got.declaredOpeners())));
+      const ownsR = new Map(planR.map((o: any) => [o.id, new Set<string>(o.states)]));
+      for (const o of planR) for (const s of o.states) want([{ id: o.id, states: [tokenOf(o, s)] }]);
+      for (const o of planR) {
+        for (const pair of [["hover", "active"], ["focus", "focus-visible"]]) if (pair.every((s) => ownsR.get(o.id)!.has(s))) want([{ id: o.id, states: pair }]);
+        for (const press of [false, true]) {
+          const st2 = press ? ["hover", "active"] : ["hover"];
+          if (!ownsR.get(o.id)!.has(press ? "active" : "hover")) continue;
+          const chain = [...ancestors(o.id), o.id].map((id) => ({ id, states: st2.filter((s) => ownsR.get(id)?.has(s)) })).filter((x) => x.states.length);
+          if (chain.length >= 2) want(chain);
+        }
+      }
+    }
+    if (darkR) byKey.set("scheme:dark", byKey.get("scheme:dark") ?? darkOnly);
+    const kind = (c: Cond) => (c.dark ? (c.owners.length ? 4 : 3) : c.owners.length > 1 ? 2 : c.owners[0]!.states.length > 1 ? 1 : 0);
+    const list = [...byKey.values()].sort((a, b) => kind(a) - kind(b));
+    const partKeysOf = (cond: Cond) => {
+      const out = [cond.key];
+      if (cond.dark && !cond.owners.length) out.push("scheme:dark");
+      if (cond.owners.length > 1) out.push(condKey(cond.owners, false));
+      for (const o of cond.owners) out.push(ownerKey(o), ...o.states.map((s) => `${o.id}:${s}`));
+      return out;
+    };
+    const runCond = (cond: Cond) => {
+      const once = cond.dark ? darkR : got;
+      if (!once) return;
+      let eff: Map<string, Eff>;
+      if (cond.dark && !cond.owners.length) eff = effectiveOf(once.everything(), false);
+      else {
+        const extra = new Set<string>();
+        for (const k of partKeysOf(cond)) for (const id of keyIds.get(k) ?? []) extra.add(id);
+        eff = effectiveOf(once.probe(once.condOf(cond.owners), extra, opens(cond)), opens(cond));
+      }
+      for (const [id, e] of eff) {
+        const node = index.get(id);
+        if (!node) continue;
+        const comp = composeAt(node, r.at, cond.key);
+        const ds = e.style ? diffStyle(comp.style, e.style) : {};
+        // (v2.2) the svg's inside transition is not compared with the svg's own computed transition-* (msg_853d838bc89b)
+        for (const [k, v] of Object.entries(e.svg?.transition ?? {})) {
+          if (ds[k] !== "unset") continue;
+          if (comp.style[k] === v) delete ds[k];
+          else ds[k] = v;
+        }
+        const dt = e.text ? (comp.text ? diffStateText0(comp.text, e.text) : e.text) : null;
+        if (!Object.keys(ds).length && !dt) continue;
+        let re = (node.ranges ?? []).find((x: any) => x.min === r.min && x.max === r.max);
+        if (!re) {
+          re = { min: r.min, max: r.max, style: {} };
+          node.ranges = [...(node.ranges ?? []), re].sort((a: any, b: any) => a.min - b.min);
+        }
+        const entry: any = {};
+        if (Object.keys(ds).length) entry.style = ds;
+        if (dt) entry.text = dt;
+        re.states = { ...(re.states ?? {}), [cond.key]: entry };
+        if (!conds.has(cond.key)) conds.set(cond.key, cond);
+        if (!keyIds.has(cond.key)) keyIds.set(cond.key, new Set());
+        keyIds.get(cond.key)!.add(id);
+      }
+    };
+    for (const cond of list) runCond(cond);
+    if (darkR && doStates) {
+      for (const c of [...conds.values()]) {
+        if (c.dark) continue;
+        const key = condKey(c.owners, true);
+        if (!list.some((x) => x.key === key)) runCond({ key, owners: c.owners, dark: true });
+      }
+    }
+  }
+  setScheme("light");
+  setViewport(opts.viewport);
+  const page = base.page;
+  page.stateIndex = Object.fromEntries([...keyIds].map(([k, ids]) => [k, [...ids].sort(idOrder)]));
+  // (v2.5) openers and closers static HTML declares, for the open states the page has; first in page.json
+  if (Object.keys(page.stateIndex).some((k) => /:(?:not\(:)?(?:open|modal|popover-open)\)?$/.test(k))) {
+    const si = page.stateIndex;
+    const sel = (m: Record<string, string[]>) => Object.fromEntries(Object.entries(m).filter(([k]) => k in si));
+    const closers: Record<string, string[]> = {};
+    for (const k of Object.keys(declared)) { const c = base.declaredClosers(k); if (c.length) closers[k] = c; }
+    const rest = { ...page };
+    for (const k of Object.keys(page)) delete page[k];
+    Object.assign(page, { openers: sel(declared), closers: sel(closers) }, rest);
+  }
+}
+
+/** A state's text, as the resolver takes it: an element's where its base node has text; a pseudo-element's also where
+ *  its content there is not empty. */
+function stateText(id: string, node: any, other: any): Record<string, string> | undefined {
+  if (node.text) return other.textAll ?? other.text;
+  return id.includes("::") ? other.text : undefined;
+}
+void stateText;
+/** The entries an element layers under a condition key, in order (FORMAT v2 composition, compose.ts layerKeys). */
+function layerKeys(states: Record<string, unknown> | undefined, key: string): string[] {
+  const st = states ?? {};
+  if (st[key]) return [key];
+  const parts = key.split(" ");
+  let darkK = false;
+  if (parts[0] === "scheme:dark") { darkK = true; parts.shift(); }
+  const owners = parts.map((p) => { const i = p.indexOf(":"); return { id: p.slice(0, i), states: p.slice(i + 1).match(/not\(:[a-z-]+\)|[a-z-]+/g) ?? [] }; });
+  const out: string[] = [];
+  if (darkK && st["scheme:dark"]) out.push("scheme:dark");
+  if (!owners.length) return out;
+  const hasDarkPart = darkK && owners.some((o) => {
+    const k = ownerKey(o);
+    return !!st[`scheme:dark ${k}`] || o.states.some((s) => !!st[`scheme:dark ${o.id}:${s}`]);
+  });
+  const chain = condKey(owners, false);
+  if (chain !== key && st[chain] && !hasDarkPart) return [...out, chain];
+  for (const o of owners) {
+    const k = ownerKey(o);
+    if (darkK && st[`scheme:dark ${k}`]) {
+      out.push(`scheme:dark ${k}`);
+    } else if (o.states.length > 1 && k !== key && st[k] && !(darkK && o.states.some((s) => !!st[`scheme:dark ${o.id}:${s}`]))) {
+      out.push(k);
+    } else {
+      for (const s of o.states) {
+        const ak = `${o.id}:${s}`;
+        if (darkK && st[`scheme:dark ${ak}`]) out.push(`scheme:dark ${ak}`);
+        else if (st[ak]) out.push(ak);
+      }
+    }
+  }
+  return out;
+}
+/** An element's style and text at width w under a condition key, as the emitter layers them (compose.ts composeAt): the
+ *  base, each range entry holding w, then the entries the key layers, each followed by the same key's entry in those
+ *  ranges; last a range's entry for the key itself when the layering did not use it. */
+function composeAt(el: any, w: number, key: string): { style: Record<string, string>; text?: Record<string, string> } {
+  const style: Record<string, string> = { ...(el.style ?? {}) };
+  let text: Record<string, string> | undefined = el.text ? { ...el.text } : undefined;
+  const rs = (el.ranges ?? []).filter((r: any) => w >= r.min && (r.max === null || w <= r.max));
+  const add = (e: any) => { if (!e) return; overlay(style, e.style); if (e.text) { text = text ?? {}; overlay(text, e.text); } };
+  for (const r of rs) add(r);
+  const keys = layerKeys(el.states, key);
+  for (const k of keys) { add(el.states[k]); for (const r of rs) add(r.states?.[k]); }
+  if (!keys.includes(key)) for (const r of rs) add(r.states?.[key]);
+  return { style, text };
+}
+/** A state's text: what differs (a property the state lacks is not unset). */
+function diffStateText(base: Record<string, string> | undefined, at: Record<string, string> | undefined): Record<string, string> | null {
+  if (!at) return null;
+  if (!base) return at;
+  const d: Record<string, string> = {};
+  for (const [k, v] of Object.entries(at)) if (base[k] !== v) d[k] = v;
+  return Object.keys(d).length ? d : null;
+}
+/** The resolver's diffText (states.ts): null without both sides. */
+function diffStateText0(base: Record<string, string> | undefined, at: Record<string, string> | undefined): Record<string, string> | null {
+  if (!at || !base) return null;
+  return diffStateText(base, at);
+}
+
+function indexTree(root: any): Map<string, any> {
+  const m = new Map<string, any>();
+  const walk = (n: any) => {
+    m.set(n.id, n);
+    for (const p of Object.values(n.pseudo ?? {})) m.set((p as any).id, p);
+    for (const k of n.children ?? []) if (k.id) walk(k);
+  };
+  walk(root);
+  return m;
+}
+/** A range's style: what differs from the base; a longhand that stops winning there is unset. */
+function diffStyle(base: Record<string, string>, at: Record<string, string>): Record<string, string> {
+  const d: Record<string, string> = {};
+  for (const [k, v] of Object.entries(at)) if (base[k] !== v) d[k] = v;
+  for (const k of Object.keys(base)) if (!(k in at)) d[k] = "unset";
+  return d;
+}
+function diffText(base: Record<string, string> | undefined, at: Record<string, string> | undefined): Record<string, string> | null {
+  if (!at) return null;
+  if (!base) return at;
+  const d: Record<string, string> = {};
+  for (const [k, v] of Object.entries(at)) if (base[k] !== v) d[k] = v;
+  for (const k of Object.keys(base)) if (!(k in at)) d[k] = k === "-webkit-text-fill-color" ? at.color! : "unset";
+  return Object.keys(d).length ? d : null;
+}
+
+// ------------------------------------------------------------------------------------------- system faces
+type SysFace = { ps: string; family: string; name?: string; weight: string; style: string; file: string; index: number; zero?: number | null; xHeight?: number | null };
+const SYS_BY_FAMILY = new Map<string, SysFace[]>();
+const SYS_BY_PS = new Map<string, SysFace>();
+const SYS_BY_NAME = new Map<string, SysFace[]>();
+for (const f of (SYSFONTS as { faces: SysFace[] }).faces) {
+  const k = f.family.toLowerCase();
+  if (!SYS_BY_FAMILY.has(k)) SYS_BY_FAMILY.set(k, []);
+  SYS_BY_FAMILY.get(k)!.push(f);
+  if (!SYS_BY_PS.has(f.ps)) SYS_BY_PS.set(f.ps, f);
+  if (f.name) { const n = f.name.toLowerCase(); if (!SYS_BY_NAME.has(n)) SYS_BY_NAME.set(n, []); SYS_BY_NAME.get(n)!.push(f); }
+}
+/** a system family by the name CSS gives: CoreText matches the family, else a face's legacy family name (name ID 1:
+ * font-family: "Avenir Next Medium" draws in AvenirNext-Medium; probed) */
+function sysFamily(fam: string): SysFace[] | undefined {
+  if (fam === "osaka-mono") return [SYS_BY_PS.get("Osaka-Mono")!];
+  return SYS_BY_FAMILY.get(fam) ?? SYS_BY_NAME.get(fam);
+}
+const EMOJI_FAMILY = "Apple Color Emoji";
+/** emoji presentation sequences (Chrome's emoji segmentation): RGI emoji (keycaps, flags, tag, modifier and ZWJ
+ * sequences, text-default characters with VS16), an Emoji_Presentation character (with a modifier), a character with
+ * VS16 */
+const EMOJI_SEQ = /\p{RGI_Emoji}|\p{Emoji_Presentation}\p{Emoji_Modifier}?|\p{Emoji}\u{FE0F}\u{20E3}?/gv;
+const EMOJI_HINT = /\p{Extended_Pictographic}|\u{FE0F}|\p{Regional_Indicator}/u;
+/** Headless Chrome on macOS maps system-ui and BlinkMacSystemFont to the system UI face. */
+const UI_FACE: Record<string, string> = { "system-ui": ".SFNS-Regular", blinkmacsystemfont: ".SFNS-Regular" };
+/** a character's script for the fallback's runs; null for Common and Inherited (they join a neighbouring run) */
+const SCRIPT_TESTS = ["Latin", "Cyrillic", "Greek", "Han", "Hiragana", "Katakana", "Hangul", "Arabic", "Hebrew", "Thai", "Devanagari", "Bengali", "Tamil", "Telugu", "Gujarati", "Gurmukhi", "Kannada", "Malayalam", "Oriya", "Sinhala", "Armenian", "Georgian", "Ethiopic", "Khmer", "Lao", "Myanmar", "Tibetan", "Mongolian", "Bopomofo", "Yi", "Braille", "Cherokee", "Syriac", "Thaana", "Nko", "Tifinagh", "Vai", "Coptic", "Runic", "Ogham"].map((s) => [s, new RegExp("^\\p{Script=" + s + "}$", "u")] as const);
+const COMMON = /^[\p{Script=Common}\p{Script=Inherited}]$/u;
+const scriptMemo = new Map<number, string | null>();
+function scriptOf(cp: number): string | null {
+  let s = scriptMemo.get(cp);
+  if (s !== undefined) return s;
+  const ch = String.fromCodePoint(cp);
+  s = COMMON.test(ch) ? null : SCRIPT_TESTS.find(([, re]) => re.test(ch))?.[0] ?? "Other";
+  scriptMemo.set(cp, s);
+  return s;
+}
+/** Chrome's default faces on macOS for the generic families (null: one not mapped here). */
+const GENERIC_FACE: Record<string, string | null> = { serif: "times", "sans-serif": "helvetica", monospace: "courier", cursive: "apple chancery", fantasy: "papyrus",
+  "system-ui": null, blinkmacsystemfont: null, math: null, emoji: null, fangsong: null };
+// Chrome 156 on macOS selects its generic family by the inherited language's script.
+const LOCALE_FACES: Record<string, { standard: string; serif: string; mono: string }> = {
+  Jpan: { standard: "hiragino kaku gothic pron", serif: "hiragino mincho pron", mono: "osaka-mono" },
+  Hans: { standard: "pingfang sc", serif: "songti sc", mono: "courier" },
+  Hant: { standard: "pingfang tc", serif: "songti tc", mono: "courier" },
+  Kore: { standard: "apple sd gothic neo", serif: "applemyungjo", mono: "courier" },
+};
+const LATIN_FACES = { standard: "times", serif: "times", mono: "courier" };
+const localeCache = new Map<string, typeof LATIN_FACES>();
+function localeGenerics(cs: Style) {
+  const lang = cs.get("-webkit-locale").replace(/^["']|["']$/g, "");
+  let faces = localeCache.get(lang);
+  if (!faces) {
+    faces = LATIN_FACES;
+    try { faces = LOCALE_FACES[new Intl.Locale(lang).maximize().script ?? ""] ?? LATIN_FACES; }
+    catch { /* An invalid or absent language uses the default script. */ }
+    localeCache.set(lang, faces);
+  }
+  return faces;
+}
+function fontFamilies(cs: Style) {
+  const locale = localeGenerics(cs);
+  // The initial computed string is "Times", including on Japanese pages. Only the initial family is localized.
+  let family = cs.get("font-family");
+  if (locale !== LATIN_FACES && family === "Times") {
+    let winner: string | undefined;
+    for (let style: Style | null = cs; style; style = style.parent) {
+      winner = style.winners.get("font-family")?.value;
+      if (winner && !/^(inherit|unset)$/i.test(winner)) break;
+    }
+    if (!winner || /^(inherit|unset|initial)$/i.test(winner)) family = locale.standard;
+  }
+  return topLevelItems(family).map((raw) => {
+    const lower = raw.toLowerCase();
+    const name = lower.replace(/^["']|["']$/g, "");
+    if (lower === "serif") return { name: locale.serif, unknown: false };
+    if (lower === "sans-serif" && locale !== LATIN_FACES) return { name: locale.standard, unknown: false };
+    if (lower === "monospace") return { name: locale.mono, unknown: false };
+    const mapped = Object.hasOwn(GENERIC_FACE, lower) ? GENERIC_FACE[lower] : undefined;
+    return { name: mapped ?? name, unknown: mapped === null };
+  });
+}
+function wantWeightDist(wt: number, lo: number, hi: number): number {
+  if (wt >= lo && wt <= hi) return 0;
+  const near = wt < lo ? lo : hi;
+  const below = near < wt;
+  if (wt >= 400 && wt <= 500) return near > wt && near <= 500 ? near - wt : below ? 1000 + (wt - near) : 2000 + (near - wt);
+  if (wt < 400) return below ? wt - near : 1000 + (near - wt);
+  return below ? 1000 + (wt - near) : near - wt;
+}
+function nearestFace(faces: SysFace[], style: string, wt: number): SysFace | null {
+  const italic = style !== "normal";
+  const same = faces.filter((f) => (f.style === "italic") === italic);
+  const pool = same.length ? same : faces;
+  const r = (f: SysFace) => { const p = f.weight.split(/\s+/).map(Number); return [p[0]!, p[1] ?? p[0]!] as const; };
+  return [...pool].sort((a, b) => wantWeightDist(wt, ...r(a)) - wantWeightDist(wt, ...r(b)) || a.index - b.index)[0] ?? null;
+}
+
+function nonWsBuf(b: Buffer): number {
+  let n = 0;
+  for (const x of b) if (x !== 0x20 && x !== 0x09 && x !== 0x0a && x !== 0x0d && x !== 0x0c) n++;
+  return n;
+}
+/** the outermost <svg>...</svg> spans of an HTML text */
+function svgSpans(html: string): string[] {
+  const out: string[] = [];
+  const re = /<svg\b[^>]*?(\/?)>|<\/svg\s*>/gi;
+  let depth = 0, start = -1;
+  for (let m = re.exec(html); m; m = re.exec(html)) {
+    const close = m[0][1] === "/";
+    if (!close && m[1] === "/") { if (depth === 0) out.push(m[0]); continue; }
+    if (!close) { if (depth++ === 0) start = m.index; }
+    else if (depth > 0 && --depth === 0) out.push(html.slice(start, m.index + m[0].length));
+  }
+  return out;
+}

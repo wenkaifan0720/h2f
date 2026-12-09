@@ -1,0 +1,29 @@
+<!doctype html>
+<html><head><meta charset="utf-8"><title>svg states</title>
+<style>
+  body { margin: 0; font-family: "SF Pro", system-ui, sans-serif; background: #fff; }
+  .phone { width: 390px; padding: 16px; box-sizing: border-box; display: flex; flex-direction: column; gap: 16px; }
+  .btn { display: inline-flex; align-items: center; gap: 8px; padding: 10px 14px; border-radius: 10px; border: 1px solid #ddd;
+         color: #333333; background: #fafafa; transition: color 0.2s ease; font-size: 15px; }
+  .btn:hover { color: #d9531e; }
+  @media (prefers-color-scheme: dark) { body { background: #111; } .btn { color: #f2f2f2; background: #222; border-color: #444; } }
+  .card { display: flex; align-items: center; gap: 12px; padding: 12px; border-radius: 12px; background: #f4f4f6; }
+  .card .icon path { fill: #2d6a4f; transition: fill 0.3s ease-out 0.05s; }
+  .card:hover .icon path { fill: #1b365d; }
+  .note::before { content: "\2192 "; font-family: "Courier"; color: #888; }
+  .wrap { padding: 8px; border: 1px dashed #ccc; }
+  .tip { display: none; font-family: "Times"; font-size: 14px; }
+  .wrap:hover .tip { display: block; }
+  .wide { display: none; font-family: "Georgia"; }
+  @media (min-width: 1000px) { .wide { display: block; } }
+  .bold { font-family: "Helvetica"; font-weight: 700; font-size: 16px; }
+</style></head>
+<body><div class="phone">
+  <button class="btn"><svg width="20" height="20" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><path d="M12 5v14M5 12h14"/></svg>Add habit</button>
+  <div class="card"><svg class="icon" width="24" height="24" viewBox="0 0 24 24"><path d="M4 4h16v16H4z"/></svg><span>Monthly limit</span></div>
+  <div class="btn"><svg width="24" height="24" viewBox="0 0 24 24"><g style="color: #7b2cbf"><circle cx="12" cy="12" r="8" fill="currentColor"/></g><rect x="2" y="2" width="4" height="4" fill="currentColor"/></svg>Own colour inside</div>
+  <p class="note">Gentle reminders</p>
+  <div class="wrap">Hover for a tip<div class="tip">Streaks reset at midnight</div></div>
+  <div class="wide">Only on a wide screen</div>
+  <div class="bold">Helvetica bold</div>
+</div></body></html>

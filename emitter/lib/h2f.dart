@@ -1,0 +1,440 @@
+/// h2f: an exact HTML/CSS to Flutter transpiler's second stage.
+library;
+
+import 'dart:convert';
+import 'dart:io';
+
+import 'src/code.dart';
+import 'src/components.dart';
+import 'src/defaults.dart';
+import 'src/emitter.dart';
+import 'src/form_controls.dart';
+import 'src/html_request.dart';
+import 'src/names.dart';
+import 'src/navigation.dart';
+import 'src/page.dart';
+import 'src/placeholders.dart';
+import 'src/runtime.dart';
+
+export 'src/code.dart' show Tokens;
+export 'src/emitter.dart' show Emitter, Options, Stats, fileNameOf, screenClassOf;
+export 'src/package.dart' show Converted, packageNameOf, writePackage;
+export 'src/page.dart' show Face, Node, Page, Run;
+
+/// The file of picture [id] in [picsDir], where there is one.
+File? pictureFile(String? picsDir, String id) {
+  if (picsDir == null) return null;
+  for (final ext in const ['png', 'jpg', 'jpeg', 'gif', 'webp', 'svg']) {
+    final f = File('$picsDir/$id.$ext');
+    if (f.existsSync()) return f;
+  }
+  return null;
+}
+
+/// What [emitPages] wrote.
+class Emitted {
+  Emitted(this.files, this.emitters);
+  final List<String> files;
+  final List<Emitter> emitters;
+}
+
+/// Lowers [pages] together, so they share `tokens.dart`, and writes them to
+/// [dir].
+Emitted emitPages(List<Page> pages, String dir, Options options) {
+  // A family that two pages give different files (a subset and the full
+  // face, two versions) is two families, each named by its files; one with
+  // the same files everywhere is registered once under its own name.
+  final fileSets = <String, Set<String>>{};
+  for (final p in pages) {
+    for (final f in p.fonts) {
+      fileSets.putIfAbsent(f.loadFamily, () => {}).add(p.familyKey(f));
+    }
+  }
+  final clashing = {
+    for (final e in fileSets.entries)
+      if (e.value.length > 1) e.key,
+  };
+  if (clashing.isNotEmpty) options = options.withKeyedFamilies(clashing);
+  // Reserve the fixed package API and the types the generated libraries
+  // import before assigning page, component, extension and token names.
+  final names = DartNames({
+    'screens',
+    'pictures',
+    'pictureFiles',
+    ...placeholderNames,
+    ...cssStateNames,
+    ...htmlRequestNames,
+    ...navigationNames,
+    ...formControlNames,
+    if (pages.length >= 2) ...sharedComponentHelperNames,
+    if (pages.length >= 2) 'AppTokens',
+    if (pages.length >= 2) 'AppColors',
+    'String',
+    'Map',
+    'Widget',
+    'BuildContext',
+    'StatelessWidget',
+    'MediaQuery',
+    'Brightness',
+    'Text',
+    'TextStyle',
+    'Color',
+    'Padding',
+    for (final call in argDefaults.keys) call.split('.').first,
+    ...cssBoxNames,
+  });
+  final filesByStem = DartNames([
+    'tokens',
+    'placeholders',
+    'css_states',
+    'html_request',
+    'navigation',
+    'form_controls',
+    'shared_styles',
+    'components',
+  ]);
+  final tokens = Tokens(names: names);
+  final emitters = <Emitter>[];
+  for (final p in pages) {
+    final preferred = screenClassOf(p.id);
+    final screen = names.claim(preferred, alternative: '${preferred}Screen');
+    final stem = fileNameOf(p.id).replaceFirst(RegExp(r'\.dart$'), '');
+    final file = filesByStem.claim(stem, alternative: '${stem}_screen');
+    if (options.splitStyles) filesByStem.claim('${file}_styles');
+    emitters.add(Emitter(p, tokens, options: options, screenClass: screen, fileName: '$file.dart'));
+  }
+  final darkExtension = names.claim('DarkScheme', alternative: 'DarkSchemeContext');
+  final viewportExtension = names.claim('ResponsiveContext', alternative: 'ViewportContext');
+  final bpExtension = names.claim('ResponsiveWidth', alternative: 'BreakpointWidth');
+  for (final e in emitters) {
+    e.lower();
+  }
+  final sharedVars = emitters.length >= 2 ? _buildSharedScreenVars(emitters) : null;
+  if (sharedVars != null) {
+    for (final e in emitters) {
+      e.screenVars.shared = sharedVars;
+    }
+  }
+  // Count what is used more than once, then name it.
+  for (final e in emitters) {
+    e.render();
+  }
+  tokens.frozen = true;
+
+  // Multi-page cross-screen sharing: promote identical styles/SVGs to
+  // `shared_styles.dart` and identical helpers/self-contained widgets to
+  // `components.dart` before writing final screen files.
+  SharedStyleSheet? sharedStyles;
+  SharedComponents? sharedComponents;
+  if (emitters.length >= 2) {
+    if (options.splitStyles) {
+      sharedStyles = SharedStyleSheet(tokens);
+      for (final e in emitters) {
+        e.sharedStyles = sharedStyles;
+      }
+      for (final e in emitters) {
+        e.render();
+      }
+      sharedStyles.freeze();
+    }
+    sharedComponents = SharedComponents(sharedStyleNames: sharedStyles?.promotedNames ?? const {});
+    var interactCount = 0, focusWithinCount = 0, focusStateCount = 0, unfocusCount = 0;
+    for (final e in emitters) {
+      if (e.usesInteractHelper) interactCount++;
+      if (e.usesFocusWithinHelper) focusWithinCount++;
+      if (e.usesFocusStateHelper) focusStateCount++;
+      if (e.usesUnfocusHelper) unfocusCount++;
+    }
+    sharedComponents
+      ..shareInteract = interactCount >= 2
+      ..shareFocusWithin = focusWithinCount >= 2
+      ..shareFocusState = focusStateCount >= 2
+      ..shareUnfocus = unfocusCount >= 2;
+    for (final e in emitters) {
+      e.sharedComponents = sharedComponents;
+    }
+    for (final e in emitters) {
+      e.render();
+    }
+    sharedComponents.freeze(names);
+  }
+  sharedVars?.resetUsed();
+
+  Directory(dir).createSync(recursive: true);
+  final files = <String>[];
+  var pictures = false;
+  for (final e in emitters) {
+    final rendered = e.render();
+    final path = '$dir/${e.relativePath}';
+    File(path)
+      ..parent.createSync(recursive: true)
+      ..writeAsStringSync(rendered);
+    files.add(path);
+    for (final MapEntry(key: relPart, value: partCode) in e.partFiles.entries) {
+      final partPath = '$dir/$relPart';
+      File(partPath)
+        ..parent.createSync(recursive: true)
+        ..writeAsStringSync(partCode);
+      files.add(partPath);
+    }
+    if (e.stylesSource case final stylesCode?) {
+      final stylesPath = '$dir/${e.stylesRelativePath}';
+      File(stylesPath)
+        ..parent.createSync(recursive: true)
+        ..writeAsStringSync(stylesCode);
+      files.add(stylesPath);
+    }
+    pictures = pictures || e.pictureIds.isNotEmpty;
+  }
+
+  final sharedStylesCode = sharedStyles?.renderFile();
+  if (sharedStylesCode != null) {
+    final sharedStylesPath = '$dir/shared_styles.dart';
+    File(sharedStylesPath).writeAsStringSync(sharedStylesCode);
+    files.add(sharedStylesPath);
+  }
+  final componentsCode = sharedComponents?.renderFile();
+  if (componentsCode != null) {
+    final componentsPath = '$dir/components.dart';
+    File(componentsPath).writeAsStringSync(componentsCode);
+    files.add(componentsPath);
+  }
+  // Ensure any AppTokens/AppColors fields referenced by `shared_styles.dart` or
+  // `components.dart` remain declared in `tokens.dart`.
+  if (sharedVars != null) {
+    final sharedCode = [?sharedStylesCode, ?componentsCode].join('\n');
+    if (sharedCode.isNotEmpty) {
+      for (final e in sharedVars.constColors.entries) {
+        if (RegExp('\\bAppTokens\\.${RegExp.escape(e.value.field)}\\b').hasMatch(sharedCode)) {
+          sharedVars.usedConst.add(e.key);
+        }
+      }
+      for (final e in sharedVars.constLengths.entries) {
+        if (RegExp('\\bAppTokens\\.${RegExp.escape(e.value.field)}\\b').hasMatch(sharedCode)) {
+          sharedVars.usedConst.add(e.key);
+        }
+      }
+      for (final e in sharedVars.themedColors.entries) {
+        if (RegExp('\\bAppColors\\.of\\(context\\)\\.${RegExp.escape(e.value.field)}\\b').hasMatch(sharedCode)) {
+          sharedVars.usedThemed.add(e.key);
+        }
+      }
+    }
+  }
+  final sharedVarDecls = sharedVars?.declarations() ?? const <String>[];
+  final decls = [...sharedVarDecls, ...tokens.declarations()];
+  final sharedJoined = [?sharedStylesCode, ?componentsCode].join('\n');
+  final words = RegExp(r'[A-Z]\w*').allMatches(decls.join('\n')).map((m) => m[0]).toSet();
+  final cssBox = words.any(cssBoxNames.contains);
+  final tokensPath = '$dir/tokens.dart';
+  File(tokensPath).writeAsStringSync(
+    [
+      '// Generated by h2f: what the screens in this folder share.',
+      if (cssBox) "import 'package:css_box/css_box.dart';",
+      "import 'package:flutter/widgets.dart';",
+      '',
+      ...() {
+        final picEntries = {
+          for (final e in emitters)
+            for (final id in e.pictureIds)
+              if (pictureFile(e.page.picsDir, id) case final f?) id: f.uri.pathSegments.last,
+        }.entries.toList()
+          ..sort((a, b) => a.key.compareTo(b.key));
+        return switch (options.package) {
+          null when picEntries.every((e) => e.value == '${e.key}.jpg') => [
+            '/// Where `picture:<id>` images come from. The app sets it.',
+            "ImageProvider Function(String id) pictures = (id) => AssetImage('pictures/\$id.jpg');",
+          ],
+          null => [
+            '/// Where `picture:<id>` images come from. The app sets it.',
+            'ImageProvider Function(String id) pictures =',
+            "    (id) => AssetImage('pictures/\${pictureFiles[id] ?? '\$id.jpg'}');",
+            '',
+            '/// The file of each picture in pictures/.',
+            'const pictureFiles = <String, String>{',
+            for (final MapEntry(key: id, value: f) in picEntries) "  '$id': '$f',",
+            '};',
+          ],
+          final pkg => [
+            '/// Where `picture:<id>` images come from: this package\'s assets.',
+            'ImageProvider Function(String id) pictures =',
+            "    (id) => AssetImage('assets/pictures/\${pictureFiles[id] ?? '\$id.jpg'}', package: '$pkg');",
+            '',
+            '/// The file of each picture in assets/pictures.',
+            'const pictureFiles = <String, String>{',
+            for (final MapEntry(key: id, value: f) in picEntries) "  '$id': '$f',",
+            '};',
+          ],
+        };
+      }(),
+      if (emitters.any((e) => e.usesDark) || sharedJoined.contains('context.isDark')) ...[
+        '',
+        '/// The dark scheme (`prefers-color-scheme: dark`): the platform\'s.',
+        'extension $darkExtension on BuildContext {',
+        '  bool get isDark => MediaQuery.platformBrightnessOf(this) == Brightness.dark;',
+        '}',
+      ],
+      if (emitters.any((e) => e.usesViewport) ||
+          decls.any((d) => RegExp(r'\bcontext\.[wh]\b').hasMatch(d)) ||
+          RegExp(r'\bcontext\.[wh]\b').hasMatch(sharedJoined)) ...[
+        '',
+        '/// Viewport size shortcuts.',
+        'extension $viewportExtension on BuildContext {',
+        '  double get w => MediaQuery.sizeOf(this).width;',
+        '  double get h => MediaQuery.sizeOf(this).height;',
+        '}',
+      ],
+      if (emitters.any((e) => e.usesBp) ||
+          decls.any((d) => RegExp(r'\.bp(?:<[^>]+>)?\(').hasMatch(d)) ||
+          RegExp(r'\.bp(?:<[^>]+>)?\(').hasMatch(sharedJoined)) ...[
+        '',
+        '/// Selects the value for the largest breakpoint `<= this`, falling back to [base].',
+        'extension $bpExtension on double {',
+        '  T bp<T>(T base, Map<int, T> at) {',
+        '    var out = base;',
+        '    for (final MapEntry(:key, :value) in at.entries) {',
+        '      if (this >= key) {',
+        '        out = value;',
+        '      }',
+        '    }',
+        '    return out;',
+        '  }',
+        '}',
+      ],
+      if (decls.isNotEmpty) '',
+      ...decls,
+      '',
+    ].join('\n'),
+  );
+  files.add(tokensPath);
+  // The faces for the app to register (pubspec `fonts:`), under the family
+  // names the screens use.
+  final faces = <String, Map<String, Map<String, String>>>{};
+  for (final p in pages) {
+    for (final f in p.fonts) {
+      final name = options.familyPerPage || options.keyedFamilies.contains(f.loadFamily)
+          ? p.familyKey(f)
+          : f.loadFamily;
+      faces.putIfAbsent(name, () => {})['${f.file}|${f.weight}|${f.style}'] = {
+        'file': f.file,
+        'weight': f.weight,
+        'style': f.style,
+        if (f.stretch != 'normal') 'stretch': f.stretch,
+      };
+    }
+  }
+  if (faces.isNotEmpty) {
+    final fontsPath = '$dir/fonts.json';
+    File(fontsPath).writeAsStringSync(
+      const JsonEncoder.withIndent(' ').convert({for (final e in faces.entries) e.key: e.value.values.toList()}),
+    );
+    files.add(fontsPath);
+  }
+  if (emitters.any((e) => e.usesPlaceholders)) {
+    final path = '$dir/placeholders.dart';
+    File(path).writeAsStringSync(placeholdersSource);
+    files.add(path);
+  }
+  final sharedNeedsStates = sharedJoined.contains("import 'css_states.dart';");
+  final sharedNeedsReq = sharedJoined.contains("import 'html_request.dart';");
+  final sharedNeedsNav = sharedJoined.contains("import 'navigation.dart';");
+  final sharedNeedsForms = sharedJoined.contains("import 'form_controls.dart';");
+  if (emitters.any((e) => e.usesStates) || sharedNeedsStates) {
+    final statesPath = '$dir/css_states.dart';
+    File(statesPath).writeAsStringSync(cssStatesSource);
+    files.add(statesPath);
+  }
+  if (emitters.any((e) => e.usesRequests) || sharedNeedsReq) {
+    final reqPath = '$dir/html_request.dart';
+    File(reqPath).writeAsStringSync(htmlRequestSource);
+    files.add(reqPath);
+  }
+  if (emitters.any((e) => e.usesNavigation) || sharedNeedsNav) {
+    final navPath = '$dir/navigation.dart';
+    File(navPath).writeAsStringSync(navigationSource);
+    files.add(navPath);
+  }
+  if (emitters.any((e) => e.usesFormControls) || sharedNeedsForms) {
+    final fcPath = '$dir/form_controls.dart';
+    File(fcPath).writeAsStringSync(formControlsSource);
+    files.add(fcPath);
+  }
+  return Emitted(files, emitters);
+}
+
+/// Builds the cross-page `AppTokens` / `AppColors` table for CSS custom
+/// properties whose resolved values agree across `>= 2` pages.
+ScreenVars? _buildSharedScreenVars(List<Emitter> emitters) {
+  final colorVotes = <String, Map<int, ({int count, String field})>>{};
+  final lenVotes = <String, Map<int, ({int count, double px, String field})>>{};
+  final themedVotes = <String, Map<(int, int), ({int count, String field})>>{};
+
+  for (final e in emitters) {
+    final sv = e.screenVars;
+    for (final entry in sv.constColors.entries) {
+      final byVal = colorVotes.putIfAbsent(entry.key, () => {});
+      final prev = byVal[entry.value.argb];
+      byVal[entry.value.argb] = (count: (prev?.count ?? 0) + 1, field: prev?.field ?? entry.value.field);
+    }
+    for (final entry in sv.constLengths.entries) {
+      final bucket = (entry.value.px * 1000).round();
+      final byVal = lenVotes.putIfAbsent(entry.key, () => {});
+      final prev = byVal[bucket];
+      byVal[bucket] = (count: (prev?.count ?? 0) + 1, px: entry.value.px, field: prev?.field ?? entry.value.field);
+    }
+    for (final entry in sv.themedColors.entries) {
+      final pair = (entry.value.light, entry.value.dark);
+      final byVal = themedVotes.putIfAbsent(entry.key, () => {});
+      final prev = byVal[pair];
+      byVal[pair] = (count: (prev?.count ?? 0) + 1, field: prev?.field ?? entry.value.field);
+    }
+  }
+
+  final constFieldNames = DartNames();
+  final themedFieldNames = DartNames();
+  final sharedColors = <String, ({String field, int argb})>{};
+  final sharedLengths = <String, ({String field, double px})>{};
+  final sharedThemed = <String, ({String field, int light, int dark})>{};
+
+  for (final entry in colorVotes.entries) {
+    MapEntry<int, ({int count, String field})>? best;
+    for (final v in entry.value.entries) {
+      if (v.value.count >= 2 && (best == null || v.value.count > best.value.count)) best = v;
+    }
+    if (best != null) {
+      final field = constFieldNames.claim(best.value.field);
+      sharedColors[entry.key] = (field: field, argb: best.key);
+    }
+  }
+  for (final entry in lenVotes.entries) {
+    MapEntry<int, ({int count, double px, String field})>? best;
+    for (final v in entry.value.entries) {
+      if (v.value.count >= 2 && (best == null || v.value.count > best.value.count)) best = v;
+    }
+    if (best != null) {
+      final field = constFieldNames.claim(best.value.field);
+      sharedLengths[entry.key] = (field: field, px: best.value.px);
+    }
+  }
+  for (final entry in themedVotes.entries) {
+    MapEntry<(int, int), ({int count, String field})>? best;
+    for (final v in entry.value.entries) {
+      if (v.value.count >= 2 && (best == null || v.value.count > best.value.count)) best = v;
+    }
+    if (best != null) {
+      final field = themedFieldNames.claim(best.value.field);
+      sharedThemed[entry.key] = (field: field, light: best.key.$1, dark: best.key.$2);
+    }
+  }
+
+  if (sharedColors.isEmpty && sharedLengths.isEmpty && sharedThemed.isEmpty) return null;
+  return ScreenVars(
+    screenClass: 'App',
+    constColors: sharedColors,
+    constLengths: sharedLengths,
+    themedColors: sharedThemed,
+    uniqueConstColorByArgb: const {},
+    uniqueThemedColorByPair: const {},
+    isAppShared: true,
+  );
+}

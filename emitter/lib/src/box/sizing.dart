@@ -1,0 +1,542 @@
+part of '../emitter.dart';
+
+/// What one box's size comes from, worked out once ([_Sizing._sizesOf]):
+/// its stated lengths, a picture's natural size and a preferred aspect
+/// ratio, and which of them decides.
+class _Sizes {
+  const _Sizes({
+    required this.w,
+    required this.h,
+    required this.wAuto,
+    required this.hAuto,
+    required this.ratio,
+    required this.ratioOfContent,
+    required this.natural,
+    required this.byRatio,
+    required this.ratioWidth,
+    required this.naturalBox,
+    required this.natW,
+    required this.natH,
+  });
+
+  /// `width` and `height` as the border box's, and whether each is `auto`.
+  final Len? w, h;
+  final bool wAuto, hAuto;
+
+  /// The preferred aspect ratio (css-sizing-4 5.1), and whether it is of
+  /// the content box: a picture's own is, a stated one under content-box.
+  final double? ratio;
+  final bool ratioOfContent;
+
+  /// A picture with a natural width and height and no width set keeps them.
+  final bool natural;
+
+  /// The height is the width's through the ratio.
+  final bool byRatio;
+
+  /// The width is the stated height's through the ratio.
+  final bool ratioWidth;
+
+  /// A picture with neither length set, sized as its picture will be
+  /// (css_box's NaturalSize), inside its border and padding.
+  final bool naturalBox;
+
+  /// The width and height a picture gives, or a ratio from a stated height.
+  final double? natW, natH;
+}
+
+/// A box's size (CSS 2.1 10, css-sizing-3, css-sizing-4): its lengths and
+/// their bounds, a picture's natural size, a preferred aspect ratio, the
+/// sizing keywords and shrink-to-fit, as the widgets that hold the box to
+/// them. [Emitter._boxOf] asks for each in turn, from the content out.
+extension _Sizing on Emitter {
+  /// What sizes box [n]: its border-box [w] and [h] and a picture's natural
+  /// [natW] and [natH]. A design [frame]'s root is the window's size.
+  _Sizes _sizesOf(Node n, Len? w, Len? h, {required bool replaced, required bool frame, double? natW, double? natH}) {
+    final tag = n.tag;
+    var nw = natW, nh = natH;
+    // A preferred aspect ratio (css-sizing-4 5.1): `aspect-ratio`, or a
+    // picture's own where it says `auto` and the picture has one. With one
+    // length auto, the ratio gives it from the other; a picture, or a box
+    // that clips, is not held open by its content.
+    double? ratio = tag == 'svg' ? _svgDims(n.svg ?? '').$3 : (tag == 'img' ? _natural[n]?.$3 : null);
+    final stated = Emitter._aspectRatio(n['aspect-ratio']);
+    // A picture's own ratio is of its content box; a stated one, of the box
+    // `box-sizing` names (css-sizing-4 5.1).
+    var ratioOfContent = ratio != null;
+    if (stated != null && stated.$2 != null && (!stated.$1 || ratio == null)) {
+      ratio = stated.$2;
+      ratioOfContent = n['box-sizing'] != 'border-box';
+    }
+    final hAuto = h == null || h.keyword == 'auto';
+    final wAuto = w == null || w.keyword == 'auto';
+    // A picture with a natural width and height and no width set keeps them.
+    final natural =
+        replaced && wAuto && natW != null && natH != null && (tag != 'svg' || _svgDims(n.svg ?? '').$1 != null);
+    final byRatio = ratio != null && ratio > 0 && hAuto && !natural && !frame;
+    var ratioWidth = false;
+    if (ratio != null && ratio > 0 && wAuto && !hAuto && h.isPx && !frame) {
+      ratioWidth = true;
+      nw = h.px * ratio;
+    }
+    if (byRatio) nw = nh = null;
+    return _Sizes(
+      w: w,
+      h: h,
+      wAuto: wAuto,
+      hAuto: hAuto,
+      ratio: ratio,
+      ratioOfContent: ratioOfContent,
+      natural: natural,
+      byRatio: byRatio,
+      ratioWidth: ratioWidth,
+      naturalBox: tag == 'img' && natural && hAuto,
+      natW: nw,
+      natH: nh,
+    );
+  }
+
+  /// The content box as a picture or a ratio sizes it, inside the border
+  /// and padding ([inset]).
+  X? _sizedContent(Node n, Ctx ctx, X? content, _Sizes s, {required bool replaced, required Edges inset}) {
+    final tag = n.tag, h = s.h, byRatio = s.byRatio, ratio = s.ratio, ratioOfContent = s.ratioOfContent;
+    final natW = s.natW, natH = s.natH, naturalBox = s.naturalBox;
+    // A picture that is a share of its box's height still has its own as
+    // its content (CSS 2.1 10.5: a share of a height the box takes from what
+    // is in it is `auto`): what it holds the box open to goes down its
+    // ratio, where an undecoded picture or a placeholder is nothing (fixtures
+    // /states gh-pages e12: a 16 / 10 card link 1px over its ratio for the
+    // shot inside).
+    final shotRatio = tag == 'img' ? _natural[n]?.$3 : null;
+    if (shotRatio != null && shotRatio > 0 && !byRatio && h != null && h.share != null) {
+      if (options.referenceOnly && !_allowChecked(n, 'ratio', 'C-RATIO', 'RatioBox', 'AspectRatio')) {
+        _usesCssBox = true;
+        content = _cssBox(
+          Call('RatioBox', named: {'aspectRatio': nx(shotRatio), 'maxFloor': nx(0), 'child': content ?? Call('SizedBox')}),
+          'reference path: replaced aspect ratio',
+        );
+      } else {
+        content = Call('AspectRatio', named: {'aspectRatio': _aspectRatioExpr(n, shotRatio), 'child': content ?? Call('SizedBox')});
+      }
+    }
+    // A picture with neither length set: its natural content box where
+    // nothing else sizes it, and where something gives it one length (a
+    // stretching line, a grid area, two insets), the other by its ratio, as
+    // the picture will be once it arrives.
+    if (naturalBox) {
+      _usesCssBox = true;
+      content = Call('NaturalSize', named: {'width': nx(natW!), 'height': nx(natH!), 'child': content});
+    }
+    if (byRatio && ratioOfContent && !inset.isZero) {
+      final hasFixedAxis = (s.w != null && s.w!.isFixed) || (h != null && h.isFixed);
+      final canNativeAspect = !options.referenceOnly &&
+          (replaced || _clips(n)) &&
+          _ratioOneLine(n) == null &&
+          (hasFixedAxis || ((ctx.tightW || ctx.fillW) && !_hasIntrinsicWidthAncestor(n)));
+      if (canNativeAspect) {
+        content = Call('AspectRatio', named: {'aspectRatio': _aspectRatioExpr(n, ratio!), 'child': content ?? Call('SizedBox')});
+        if (!hasFixedAxis && h == null) {
+          if (_effectiveMaxWidthPx(n) case final maxW? when maxW > 0) {
+            content = Call(
+              'ConstrainedBox',
+              named: {'constraints': Call('BoxConstraints', named: {'maxHeight': nx(maxW / ratio)}), 'child': content},
+            );
+          }
+        }
+      } else {
+        _usesCssBox = true;
+        final floorCap = _ratioBounds(n, ratio!, inset: inset).$3;
+        content = Call(
+          'RatioBox',
+          named: {
+            'aspectRatio': nx(ratio),
+            'oneLine': _ratioOneLine(n),
+            'maxFloor': replaced || _clips(n) ? nx(0) : (floorCap == null ? null : nx(floorCap)),
+            'child': content ?? Call('SizedBox'),
+          },
+        );
+      }
+    }
+    return content;
+  }
+
+  X _aspectRatioExpr(Node n, double ratio) {
+    if (!options.referenceOnly) {
+      final nat = _natural[n];
+      final nw = nat?.$1, nh = nat?.$2;
+      if (nw != null && nh != null && nw > 0 && nh > 0 && (nw / nh - ratio).abs() < 1e-4) {
+        if (nw == nw.roundToDouble() && nh == nh.roundToDouble()) {
+          int gcd(int a, int b) => b == 0 ? a : gcd(b, a % b);
+          final a = nw.round(), b = nh.round(), g = gcd(a, b);
+          return b == g ? Lit('${a ~/ g}') : Lit('${a ~/ g} / ${b ~/ g}');
+        }
+      }
+      final cssAr = n['aspect-ratio'];
+      if (cssAr != null) {
+        final m = RegExp(r'^\s*(\d+(?:\.\d+)?)\s*/\s*(\d+(?:\.\d+)?)\s*$').firstMatch(cssAr);
+        if (m != null) return Lit('${m[1]} / ${m[2]}');
+      }
+    }
+    return nx(ratio);
+  }
+
+  /// Flexbox §9.9.2 measures the intrinsic cross size of a single-line
+  /// row with its items at an indefinite inline size.
+  X? _ratioOneLine(Node n) =>
+      _isFlexBox(n) && (n['flex-direction'] ?? 'row').startsWith('row') && (n['flex-wrap'] ?? 'nowrap') == 'nowrap'
+      ? const Lit('true')
+      : null;
+
+  /// The whole box held to its size: a ratio round it, and its lengths and
+  /// their bounds where its parent does not hand it them. [inset] is its
+  /// padding and border.
+  X _sized(Node n, Ctx ctx, X? body, _Sizes s, {required bool replaced, required Edges inset}) {
+    final w = s.w, h = s.h, wAuto = s.wAuto, hAuto = s.hAuto, ratio = s.ratio, ratioOfContent = s.ratioOfContent;
+    final byRatio = s.byRatio, ratioWidth = s.ratioWidth, naturalBox = s.naturalBox, natW = s.natW, natH = s.natH;
+    // What the content can hold a ratio box open to stops at its greatest
+    // height, which a greatest width gives too through the ratio (css-sizing-4
+    // 4.3, 5.2): `max-width: 50px; aspect-ratio: 3` is 16.7 tall whatever its
+    // words need.
+    final ratioBounds = byRatio && !replaced && inset.isZero ? _ratioBounds(n, ratio!) : null;
+    if (byRatio && !(ratioOfContent && !inset.isZero)) {
+      final singleReplacedKid = !options.referenceOnly &&
+          n.elementKids.length == 1 &&
+          (n.elementKids.single.tag == 'img' || n.elementKids.single.tag == 'svg') &&
+          n.kids.every((k) => k is Node || (k as Run).text.trim().isEmpty);
+      final hasFixedAxis = (w != null && w.isFixed) || (h != null && h.isFixed);
+      final canNativeAspect = !options.referenceOnly &&
+          (replaced || _clips(n) || singleReplacedKid) &&
+          _ratioOneLine(n) == null &&
+          (hasFixedAxis || ((ctx.tightW || ctx.fillW) && !_hasIntrinsicWidthAncestor(n)));
+      if (canNativeAspect) {
+        body = Call('AspectRatio', named: {'aspectRatio': _aspectRatioExpr(n, ratio!), 'child': body ?? Call('SizedBox')});
+        if (!hasFixedAxis && h == null) {
+          if (_effectiveMaxWidthPx(n) case final maxW? when maxW > 0) {
+            body = Call(
+              'ConstrainedBox',
+              named: {'constraints': Call('BoxConstraints', named: {'maxHeight': nx(maxW / ratio)}), 'child': body},
+            );
+          }
+        }
+      } else {
+        _usesCssBox = true;
+        body = Call(
+          'RatioBox',
+          named: {
+            'aspectRatio': nx(ratio!),
+            'oneLine': _ratioOneLine(n),
+            'maxFloor': replaced || _clips(n) ? nx(0) : (ratioBounds?.$3 == null ? null : nx(ratioBounds!.$3!)),
+            'child': body ?? Call('SizedBox'),
+          },
+        );
+      }
+    }
+
+    // Size, where the parent does not hand it: a FlexLine sizes its cells
+    // from what FlexCell says; a replaced box always keeps its own size.
+    if (ctx.parent != Parent.flexLine || replaced || ratioWidth) {
+      final minW = _bb(n, 'min-width', horizontal: true), maxW = _bb(n, 'max-width', horizontal: true);
+      final minH = _bb(n, 'min-height', horizontal: false), maxH = _bb(n, 'max-height', horizontal: false);
+      X? floor(Len? l) => l != null && l.isFixed && (l.px > 0 || l.viewport) ? _lenX(l) : null;
+      X? ceil(Len? l) => l != null && l.isFixed ? _lenX(l) : null;
+      final cons = <String, X?>{
+        'minWidth': floor(minW),
+        'maxWidth': ceil(maxW),
+        'minHeight': floor(minH),
+        'maxHeight': ceil(maxH),
+      };
+      // Bounds that cannot all hold: a minimum over the maximum wins (CSS 2.1
+      // 10.4, 10.7), and no border box is smaller than its padding and border
+      // (css-sizing-3 3.1, `box-sizing`). Flutter asserts on the first and
+      // squeezes the padding on the second.
+      X? atLeast(Len? hi, Len? lo, double frame) {
+        if (hi == null || !hi.isPx) return null;
+        var v = math.max(hi.px, frame);
+        if (lo != null && lo.isPx) v = math.max(v, lo.px);
+        return v == hi.px ? null : nx(v);
+      }
+
+      final fixW = atLeast(maxW, minW, inset.h), fixH = atLeast(maxH, minH, inset.v);
+      if (fixW != null) cons['maxWidth'] = fixW;
+      if (fixH != null) cons['maxHeight'] = fixH;
+      // An auto width with a ratio is bounded by the height's bounds carried
+      // through it (css-sizing-4 5.2): `min-height: 50px; aspect-ratio: 0.5`
+      // is at least 25 wide.
+      if (ratioBounds != null && wAuto) {
+        final (lo, hi, _) = ratioBounds;
+        final curLo = minW != null && minW.isPx ? minW.px : 0.0,
+            curHi = maxW != null && maxW.isPx ? maxW.px : double.infinity;
+        if (lo != null && cons['minWidth'] == null && lo <= curHi) cons['minWidth'] = nx(lo);
+        if (hi != null && cons['maxWidth'] == null && hi >= curLo) cons['maxWidth'] = nx(hi);
+      }
+      final sw = w != null && w.isFixed
+          ? _lenX(w)
+          : naturalBox
+          ? null
+          : ((replaced || ratioWidth) && wAuto && natW != null
+                ? nx(natW)
+                : (ctx.fillW && (wAuto || (!options.referenceOnly && _isFullWidthShare(n)))
+                      ? const Lit('double.infinity')
+                      : null));
+      final sh = h != null && h.isFixed
+          ? _lenX(h)
+          : (replaced && hAuto && natH != null && !naturalBox ? nx(natH) : null);
+      if ((w?.share != null || h?.share != null) && ctx.parent != Parent.flexLine) stats.gap('% size outside flex');
+      if (sw != null || sh != null || body == null) {
+        body = Call('SizedBox', named: {'width': sw, 'height': sh, 'child': body});
+      }
+      if (cons.values.any((v) => v != null)) {
+        // Not a const constructor: it asserts its constraints are valid.
+        body = Call(
+          'ConstrainedBox',
+          named: {
+            'constraints': Call('BoxConstraints', named: cons),
+            'child': body,
+          },
+          ctorConst: false,
+        );
+      }
+    }
+    return body ?? Call('SizedBox');
+  }
+
+  /// The width keywords, and a picture at a share of its container, round
+  /// the sized box.
+  X _keywordWidth(Node n, Ctx ctx, X drawn, _Sizes s) {
+    final tag = n.tag, ratio = s.ratio;
+    // `width: fit-content` and `max-content` (css-sizing-3 3.2): the
+    // content's width, up to the room for fit-content.
+    switch (n['width']) {
+      case 'fit-content' || '-webkit-fit-content':
+        drawn = !options.referenceOnly && (_unbreakable(n) || _shortRigid(n))
+            ? Call('IntrinsicWidth', named: {'child': drawn})
+            : _shrinkWidth(drawn);
+      case 'max-content':
+        drawn = Call('IntrinsicWidth', named: {'child': drawn});
+      case 'min-content':
+        _usesCssBox = true;
+        drawn = Call('MinContentWidth', named: {'child': drawn});
+    }
+
+    if (const {'min-content', 'max-content', 'fit-content'}.contains(n['width']) &&
+        _display(n).contains('grid') &&
+        n.elementKids.any(_childRatioReadsHeight)) {
+      final height = _bb(n, 'height', horizontal: false);
+      if (height != null &&
+          height.isFixed &&
+          _bb(n, 'max-height', horizontal: false) == null &&
+          (_bb(n, 'min-height', horizontal: false)?.isZero ?? true)) {
+        drawn = Call('SizedBox', named: {'height': _lenX(height), 'child': drawn});
+      }
+    }
+
+    // A picture at a share of its container asks a track or a shrinking
+    // line for nothing at its narrowest and for its natural width at its
+    // widest (css-sizing-3 5.2.1). When its width is fixed from above
+    // (`_widthFromAbove`, so no bare `1fr` track or shrinking flex queries its
+    // `minIntrinsicWidth`) and it fills a tight width, omit `Compressible`.
+    final ratioFixedW =
+        (_statedRatio(n) != null || (n.parent != null && _statedRatio(n.parent!) != null)) &&
+        _widthFromAbove(n, forLayout: true);
+    if (_compressible(n) &&
+        (options.referenceOnly || !ctx.tightW || !_isFullWidthShare(n) || (!_widthFromAbove(n) && !ratioFixedW))) {
+      final natural = (tag == 'svg' ? _svgDims(n.svg ?? '').$1 : _natural[n]?.$1) ?? 300.0;
+      _usesCssBox = true;
+      drawn = Call(
+        'Compressible',
+        named: {
+          'natural': nx(natural),
+          'naturalHeight': ratio != null && ratio > 0 ? nx(natural / ratio) : null,
+          'child': drawn,
+        },
+      );
+    }
+    return drawn;
+  }
+
+  /// A table's width: a share of its box that its columns may run past, or
+  /// shrink-to-fit in a block flow.
+  X _tableWidth(Node n, X box) {
+    // A table as wide as a share of its box is still as wide as its columns
+    // need, past the box where they need more (CSS 2.1 17.5.2): the box is
+    // the room it reports, and the table inside runs on (css_box's TableBox
+    // takes a floor with no ceiling as the width it was given).
+    final d = _display(n);
+    if ((d == 'table' || d == 'inline-table') && (parseLen(n['width'])?.share ?? 0) > 0 && !_plainTables.contains(n)) {
+      _usesCssBox = true;
+      return Call('Spill', named: {'axis': const Lit('Axis.horizontal'), 'fill': const Lit('true'), 'child': box});
+    }
+    // A table of `auto` width in a block flow is as wide as its columns
+    // need, up to the room (CSS 2.1 17.5.2: shrink-to-fit), not stretched
+    // across it: css_box's TableBox takes a tight width as one worked out
+    // for it. An empty one is no wide at all.
+    if (d == 'table' && _tableShrinks(n)) {
+      return Call(
+        'Align',
+        named: {'alignment': Lit(_rtl(n.parent!) ? 'Alignment.topRight' : 'Alignment.topLeft'), 'child': box},
+      );
+    }
+    return box;
+  }
+
+  /// Whether table [n] sits at the start of a block flow at the width its
+  /// columns come to: `auto` width, in flow, its side margins not `auto`
+  /// (which the flow's cell places by) and no legacy centring round it.
+  bool _tableShrinks(Node n) {
+    final p = n.parent;
+    if (p == null || _isAbs(n) || (n['float'] ?? 'none') != 'none') return false;
+    if (!const {'block', 'flow-root', 'list-item', 'inline-block', 'table-cell'}.contains(_display(p))) return false;
+    final w = parseLen(n['width']);
+    if (w != null && !w.isAuto) return false;
+    for (final s in ['left', 'right']) {
+      if (parseLen(n['margin-$s'])?.isAuto ?? false) return false;
+    }
+    final align = (p.text ?? _inheritedText(p))['text-align'] ?? p['text-align'];
+    return align != '-webkit-center' && align != '-webkit-right';
+  }
+
+  /// The bounds a preferred aspect ratio [r] carries across for a box of no
+  /// frame: the least and greatest width its height bounds give, and its own
+  /// greatest height (the cap on what its content holds it open to). Px
+  /// bounds only.
+  (double?, double?, double?) _ratioBounds(Node n, double r, {Edges inset = Edges.zero}) {
+    double? px(String p, bool h) {
+      final l = _bb(n, p, horizontal: h);
+      return l != null && l.isPx ? math.max(0.0, l.px - (h ? inset.h : inset.v)) : null;
+    }
+
+    final minH = px('min-height', false), maxH = px('max-height', false);
+    final wLo = minH != null && minH > 0 ? minH * r : null, wHi = maxH == null ? null : maxH * r;
+    // The content holds the box open past its ratio up to its own greatest
+    // height (css-sizing-4 5.2, the automatic minimum size "capped by its
+    // maximum size"): Chrome keeps an in-flow `max-width: 40px;
+    // aspect-ratio: 2` 60 tall round 60 of content. A column flex item's
+    // content size suggestion is clamped by its greatest cross size through
+    // the ratio as well (css-flexbox-1 4.5), and Chrome caps an absolutely
+    // positioned box the same way: there `max-width: 50px; aspect-ratio: 3`
+    // is 16.7 tall whatever its words need.
+    final maxW = px('max-width', true);
+    final p = n.parent;
+    final column = p != null && _isFlexBox(p) && (p['flex-direction'] ?? 'row').startsWith('column');
+    final cap = maxW != null && (_isAbs(n) || column) ? math.min(maxH ?? double.infinity, maxW / r) : maxH;
+    return (wLo, wHi, cap);
+  }
+
+  /// Whether a flex item down a column is as wide as its content, up to
+  /// the line's width (css-flexbox-1 9.4, 9.5): an item that is not
+  /// stretched across the line, by its alignment or an auto margin, and
+  /// says no width of its own. A box laying out lines fills what it is
+  /// offered, so the content's width has to be asked for.
+  bool _shrinksAcross(Node c, {required bool row, String? alignSelf}) {
+    if (row || c.tag == 'svg' || c.tag == 'img') return false;
+    final w = parseLen(c['width']);
+    if (w != null && w.keyword != 'auto') return false;
+    final p = _boxParent(c);
+    if (p == null) return false;
+    final self = alignSelf ?? c['align-self'];
+    final a = self == null || self == 'auto' ? (p['align-items'] ?? 'normal') : self;
+    final autoX = (parseLen(c['margin-left'])?.isAuto ?? false) || (parseLen(c['margin-right'])?.isAuto ?? false);
+    return autoX || !(a == 'stretch' || a == 'normal');
+  }
+
+  /// Whether a grid item is as wide as its content, up to its area: one
+  /// justified other than `stretch`, or with an auto margin across, that
+  /// says no width (css-grid-1 11.3, css-align-3 6.1).
+  bool _shrinksInArea(Node c) {
+    if (c.tag == 'svg' || c.tag == 'img') return false;
+    final w = parseLen(c['width']);
+    if (w != null && w.keyword != 'auto') return false;
+    if (_isRenderedLegend(c)) return true;
+    final self = c['justify-self'];
+    final a = self == null || self == 'auto' ? (_boxParent(c)?['justify-items'] ?? 'normal') : self;
+    final autoX = (parseLen(c['margin-left'])?.isAuto ?? false) || (parseLen(c['margin-right'])?.isAuto ?? false);
+    return autoX || !(a == 'stretch' || a == 'normal' || a == 'legacy');
+  }
+
+  /// Shrink-to-fit (CSS 2.1 10.3.5): the content's width, narrowed to the
+  /// room where that is less, never under the longest word.
+  X _shrinkWidth(X child) {
+    if (!options.referenceOnly && _contentWide(child)) return child;
+    _usesCssBox = true;
+    return Call('ShrinkWidth', named: {'child': child});
+  }
+
+  bool _isFullWidthShare(Node n) {
+    final w = parseLen(n['width']);
+    return w != null && w.share == 1 && w.px == 0 && !w.viewport;
+  }
+
+  bool _isFullHeightShare(Node n) {
+    final h = parseLen(n['height']);
+    return h != null && h.share == 1 && h.px == 0 && !h.viewport;
+  }
+
+  /// Tightest definite pixel `max-width` bounding [n] (on [n] itself or an
+  /// ancestor before any fixed-width box or grid/row layout boundary).
+  ///
+  /// Flutter's `RenderConstrainedBox.computeMaxIntrinsicHeight(width)` passes
+  /// the unclamped `width` into `RenderAspectRatio`, inflating `IntrinsicHeight`
+  /// rows unless `maxHeight: maxW / ratio` bounds the intrinsic height.
+  double? _effectiveMaxWidthPx(Node n) {
+    double? best;
+    final selfMax = _bb(n, 'max-width', horizontal: true);
+    if (selfMax != null && selfMax.isPx) {
+      final avail = selfMax.px - (_padding(n) + _border(n)).h;
+      if (avail > 0) best = avail;
+    }
+    var insetH = (_padding(n) + _border(n)).h + _pxOf(n, 'margin-left') + _pxOf(n, 'margin-right');
+    for (var p = n.parent; p != null && !identical(p, page.root); p = p.parent) {
+      final pw = _bb(p, 'width', horizontal: true);
+      if (pw != null && pw.isPx) break;
+      final pm = _bb(p, 'max-width', horizontal: true);
+      if (pm != null && pm.isPx) {
+        final avail = pm.px - (_padding(p) + _border(p)).h - insetH;
+        if (avail > 0) best = best == null ? avail : math.min(best, avail);
+      }
+      final pd = _display(p);
+      if (pd == 'grid' || pd == 'inline-grid' || (pd == 'flex' && !(p['flex-direction'] ?? 'row').startsWith('column'))) {
+        break;
+      }
+      insetH += (_padding(p) + _border(p)).h + _pxOf(p, 'margin-left') + _pxOf(p, 'margin-right');
+    }
+    return best;
+  }
+
+  /// Whether an ancestor queries this subtree's `minIntrinsicWidth` (CSS Grid
+  /// auto tracks, inline-block/flex shrink-to-fit), where Flutter's
+  /// `RenderAspectRatio.computeMinIntrinsicWidth(finiteHeight)` returns
+  /// `height * aspectRatio` instead of CSS Sizing 4 §5.2's indefinite-height 0.
+  bool _hasIntrinsicWidthAncestor(Node n) {
+    for (var p = n.parent; p != null; p = p.parent) {
+      final pd = _display(p);
+      if (pd == 'grid' || pd == 'inline-grid') {
+        final pTracks = _Grid._plainGridTracks(p['grid-template-columns'], allowSingle: true);
+        final definite = pd == 'grid' &&
+            pTracks != null &&
+            pTracks.every((t) => t.kind == 'px' || (t.kind == 'fr' && t.minZero));
+        if (!definite) return true;
+      } else if (pd == 'inline-flex' || pd == 'inline-block' || pd == 'table' || pd == 'table-cell') {
+        return true;
+      }
+      final pw = _bb(p, 'width', horizontal: true);
+      if (pw != null && pw.isPx) return false;
+    }
+    return false;
+  }
+
+  /// Whether [n] is a picture whose `width` or `max-width` is a share.
+  bool _compressible(Node n) {
+    if (n.tag != 'svg' && n.tag != 'img') return false;
+    if (!options.referenceOnly) {
+      // Global CSS resets (`img, svg { max-width: 100% }`) do not make
+      // explicitly pixel-sized icons/avatars or bounded-width images compressible.
+      final w = parseLen(n['width']);
+      if (w != null && w.isPx && (w.px <= 160 || _widthFromAbove(n))) return false;
+      if (n.tag == 'svg' && (w == null || w.isAuto)) {
+        final aw = _svgAttrSize(n, attrsOnly: true).$1;
+        if (aw != null && aw <= 160) return false;
+      }
+    }
+    return (parseLen(n['width'])?.share ?? 0) != 0 || (parseLen(n['max-width'])?.share ?? 0) != 0;
+  }
+}

@@ -1,0 +1,85 @@
+import { expect, test } from "bun:test";
+import { mkdtempSync, rmSync, writeFileSync } from "node:fs";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
+import { readPage } from "../src/build.ts";
+
+// expected: the resolver's svgMarkup run in Chrome 156 (headless shell 156.0.8078.4) on the same documents
+function svgOf(html: string): string {
+  const dir = mkdtempSync(join(tmpdir(), "h2f-svg-"));
+  try {
+    const file = join(dir, "page.html");
+    writeFileSync(file, html);
+    const { page } = readPage(file, { viewport: { width: 390, height: 844 } }) as any;
+    const find = (n: any): any => n.svg ? n : (n.children ?? []).map((c: any) => (c.tag ? find(c) : null)).find(Boolean);
+    return find(page.root).svg;
+  } finally {
+    rmSync(dir, { recursive: true, force: true });
+  }
+}
+
+// expected: the resolver's svgMarkup with svgAuthor (v2.5) in Chrome 156 on the same markup
+test("computed paint onto shapes, text properties onto text, currentColor where paint follows the svg's color", () => {
+  expect(svgOf("<!doctype html><style>.ln{stroke:#15121c;stroke-width:2} .k{fill:#15121c} svg{color:#336699} .c{color:red}</style>\n<svg viewBox=\"0 0 10 10\" aria-hidden=\"true\"><path d=\"M0 0\" class=\"ln k\" stroke-width=\"3.2\"/><circle class=\"ln\" fill=\"currentColor\" r=\"2\"/><g class=\"c\"><rect fill=\"currentColor\" width=\"2\" height=\"2\" style=\"\"/></g><text font-size=\"4\" x=\"1\" y=\"5\">Hi</text><linearGradient id=\"g\"><stop offset=\"0\" stop-color=\"currentColor\"/></linearGradient><path d=\"M1 1\" fill=\"url(#g)\" stroke-dasharray=\"2 1\"/></svg>")).toBe("<svg viewBox=\"0 0 10 10\" aria-hidden=\"true\" xmlns=\"http://www.w3.org/2000/svg\"><path d=\"M0 0\" class=\"ln k\" stroke-width=\"2\" fill=\"rgb(21, 18, 28)\" stroke=\"rgb(21, 18, 28)\" stroke-linecap=\"butt\" stroke-linejoin=\"miter\"></path><circle class=\"ln\" fill=\"currentColor\" r=\"2\" stroke=\"rgb(21, 18, 28)\" stroke-width=\"2\" stroke-linecap=\"butt\" stroke-linejoin=\"miter\"></circle><g class=\"c\"><rect fill=\"rgb(255, 0, 0)\" width=\"2\" height=\"2\" stroke=\"none\" stroke-width=\"1\" stroke-linecap=\"butt\" stroke-linejoin=\"miter\"></rect></g><text font-size=\"4\" x=\"1\" y=\"5\" fill=\"rgb(0, 0, 0)\" stroke=\"none\" stroke-width=\"1\" stroke-linecap=\"butt\" stroke-linejoin=\"miter\" font-family=\"Times\" font-weight=\"400\" font-style=\"normal\" letter-spacing=\"normal\" text-anchor=\"start\" dominant-baseline=\"auto\">Hi</text><linearGradient id=\"g\"><stop offset=\"0\" stop-color=\"rgb(51, 102, 153)\"></stop></linearGradient><path d=\"M1 1\" fill=\"url(#g)\" stroke-dasharray=\"2, 1\" stroke=\"none\" stroke-width=\"1\" stroke-linecap=\"butt\" stroke-linejoin=\"miter\"></path></svg>");
+});
+
+test("an inherited currentColor fill is read against each element's own color", () => {
+  expect(svgOf("<!doctype html><style>svg{color:#336699}</style><svg viewBox=\"0 0 24 24\" fill=\"currentColor\"><path d=\"M1 1\"/><g style=\"color:red\"><path d=\"M2 2\"/></g><path d=\"M3 3\" fill=\"#123456\"/></svg>")).toBe("<svg viewBox=\"0 0 24 24\" fill=\"currentColor\" xmlns=\"http://www.w3.org/2000/svg\"><path d=\"M1 1\" fill=\"currentColor\" stroke=\"none\" stroke-width=\"1\" stroke-linecap=\"butt\" stroke-linejoin=\"miter\"></path><g style=\"color:red\"><path d=\"M2 2\" fill=\"rgb(255, 0, 0)\" stroke=\"none\" stroke-width=\"1\" stroke-linecap=\"butt\" stroke-linejoin=\"miter\"></path></g><path d=\"M3 3\" fill=\"rgb(18, 52, 86)\" stroke=\"none\" stroke-width=\"1\" stroke-linecap=\"butt\" stroke-linejoin=\"miter\"></path></svg>");
+});
+
+test("a presentation width with no unit stays out of style (CDP: parsedOk false) but sizes the svg; stroke-width keeps its number", () => {
+  const dir = mkdtempSync(join(tmpdir(), "h2f-svg-"));
+  try {
+    const file = join(dir, "page.html");
+    writeFileSync(file, '<!doctype html><svg width="40" height="40" stroke-width="3"><circle r="2"/></svg>');
+    const { page } = readPage(file, { viewport: { width: 390, height: 844 } }) as any;
+    const find = (n: any): any => n.svg ? n : (n.children ?? []).map((c: any) => (c.tag ? find(c) : null)).find(Boolean);
+    const svg = find(page.root);
+    expect(svg.style.width).toBeUndefined();
+    expect(svg.style.height).toBeUndefined();
+    expect(svg.style["stroke-width"]).toBe("3");
+  } finally {
+    rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test("(v2.5) author CSS the markup alone would lose is written as attributes: opacity, display, geometry", () => {
+  const dir = mkdtempSync(join(tmpdir(), "h2f-svg-"));
+  try {
+    const file = join(dir, "page.html");
+    writeFileSync(file, '<!doctype html><style>.dim{opacity:.45}.big{r:5px}.gone{display:none}</style><svg width="40" height="40"><rect class="dim" width="4" height="4"/><circle class="big" r="2"/><path style="opacity:0.35" d="M0 0h1"/><g class="gone"><circle r="1"/></g><circle r="3" opacity="0.5"/></svg>');
+    const { page } = readPage(file, { viewport: { width: 390, height: 844 } }) as any;
+    const find = (n: any): any => n.svg ? n : (n.children ?? []).map((c: any) => (c.tag ? find(c) : null)).find(Boolean);
+    const svg: string = find(page.root).svg;
+    expect(svg).toMatch(/<rect class="dim" width="4" height="4"[^>]* opacity="0.45">/);
+    expect(svg).toMatch(/<circle class="big" r="5"/);
+    expect(svg).toMatch(/<path style="opacity:0.35" d="M0 0h1"[^>]* opacity="0.35">/);
+    expect(svg).toMatch(/<g class="gone" display="none">/);
+    expect(svg).toMatch(/<circle r="3" opacity="0.5"[^>]*>/);
+    expect(svg).not.toMatch(/opacity="0.5"[^>]*opacity=/);
+  } finally {
+    rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test("SVG text keeps its glyphs and registers the inherited, tspan and fallback faces", () => {
+  const dir = mkdtempSync(join(tmpdir(), "h2f-svg-faces-"));
+  try {
+    const file = join(dir, "page.html");
+    writeFileSync(file, `<!doctype html><style>
+      @font-face {font-family: Label; font-weight: 651 1000; src: url(file:///System/Library/Fonts/Helvetica.ttc)}
+      svg {font-family: Label; font-weight: 700} tspan {font: 16px Courier}
+    </style><svg><defs><text font-family="Georgia">unused</text></defs>
+      <g display="none"><text font-family="Times">hidden</text></g><text>North 17<tspan>✍ A</tspan></text></svg>`);
+    const { page } = readPage(file, { viewport: { width: 390, height: 220 }, states: false }) as any;
+    const faces = page.fonts.map((f: any) => [f.family, f.weight]);
+    expect(faces).toContainEqual(["Label", "651 1000"]);
+    expect(faces).toContainEqual(["Courier", "400"]);
+    expect(faces.some(([family]: string[]) => family === "Georgia" || family === "Times")).toBe(false);
+    const svg = page.root.children.find((el: any) => el.tag === "body").children.find((el: any) => el.tag === "svg").svg;
+    expect(svg).toContain(">North 17<tspan");
+    expect(svg).toContain(">✍ A</tspan>");
+  } finally {
+    rmSync(dir, { recursive: true, force: true });
+  }
+});

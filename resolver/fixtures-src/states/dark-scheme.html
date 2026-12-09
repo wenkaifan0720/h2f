@@ -1,0 +1,22 @@
+<!doctype html>
+<html lang="en"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1">
+<title>Dark scheme</title>
+<style>
+*{box-sizing:border-box}
+body{margin:0;font-family:system-ui,sans-serif;font-size:16px;line-height:1.4;color:#1f2937;background:#f8fafc}
+button,input,select,textarea{font-family:inherit}
+main{max-width:720px;margin:0 auto;padding:32px 20px;display:flex;flex-direction:column;gap:20px}
+h1{font-size:22px;margin:0}
+
+:root{color-scheme:light dark;--bg:#ffffff;--ink:#111827;--card:#f3f4f6;--accent:#2563eb}
+@media (prefers-color-scheme:dark){:root{--bg:#0b1120;--ink:#e5e7eb;--card:#1f2937;--accent:#60a5fa}.badge{border:1px solid #334155}}
+body{background:var(--bg);color:var(--ink)}
+.card{padding:20px;border-radius:14px;background:var(--card)}
+.badge{display:inline-block;padding:4px 10px;border-radius:999px;background:var(--accent);color:#fff;font-size:13px}
+.card a{color:var(--accent)}
+.card a:hover{text-decoration:none}
+</style></head><body><main>
+<h1>Dark scheme</h1>
+<div class="card"><span class="badge">New</span><p>Your itinerary is ready. <a href="#">View it</a></p>
+<input placeholder="Plain input follows the scheme"> <button>Plain button</button></div>
+</main></body></html>

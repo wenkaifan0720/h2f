@@ -1,0 +1,6 @@
+{
+  "name": "h2f-conformance",
+  "private": true,
+  "type": "module",
+  "description": "h2f lane I, C1: WPT and Taffy conformance corpora through the resolver, the emitter's harness and the guard's score"
+}

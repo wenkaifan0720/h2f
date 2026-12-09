@@ -1,0 +1,12961 @@
+/// The emitter: one page to Flutter code.
+///
+/// One widget per element, mirroring the DOM. Layout runs at runtime: plain
+/// Flutter where it lays out identically, css_box where Flutter would lay
+/// out differently. Nothing is pre-measured and nothing is per width.
+library;
+
+import 'dart:convert';
+import 'dart:io';
+import 'dart:math' as math;
+
+import 'package:characters/characters.dart';
+
+import 'code.dart';
+import 'components.dart';
+import 'css/color.dart';
+import 'css/font.dart';
+import 'css/length.dart';
+import 'css/named.dart';
+import 'defaults.dart';
+import 'fonts.dart';
+import 'names.dart';
+import 'pipeline/checked_engine.dart';
+import 'raster.dart';
+import 'page.dart';
+
+part 'layout/grid.dart';
+part 'layout/margins.dart';
+part 'layout/flow.dart';
+part 'text/text.dart';
+part 'text/inline.dart';
+part 'layout/css_box_use.dart';
+part 'layout/flex.dart';
+part 'layout/positioned.dart';
+part 'box/sizing.dart';
+part 'box/cache.dart';
+part 'paint/background.dart';
+part 'paint/box.dart';
+part 'paint/filter.dart';
+part 'paint/image.dart';
+part 'shape/repeats.dart';
+part 'stateful.dart';
+part 'pure_states.dart';
+part 'styles.dart';
+
+/// What the emitter was asked for.
+class Options {
+  const Options({
+    this.keys = false,
+    this.names = true,
+    this.statusBarHeight = 62,
+    this.emojiFamily = 'Apple Color Emoji',
+    this.states = true,
+    this.plain = true,
+    bool? referenceOnly,
+    this.fillFrame = true,
+    this.checkedSites,
+    this.sourceShapeOnly = true,
+    this.splitStyles = false,
+    this.splitSections = false,
+    this.webLinks = true,
+    this.foldRepeats = false,
+    this.familyPerPage = false,
+    this.keyedFamilies = const {},
+    this.package,
+  }) : referenceOnly = referenceOnly ?? !plain;
+
+  /// These options with [keyedFamilies] as given.
+  Options withKeyedFamilies(Set<String> families) => Options(
+    keys: keys,
+    names: names,
+    statusBarHeight: statusBarHeight,
+    emojiFamily: emojiFamily,
+    states: states,
+    plain: plain,
+    referenceOnly: referenceOnly,
+    fillFrame: fillFrame,
+    checkedSites: checkedSites,
+    sourceShapeOnly: sourceShapeOnly,
+    splitStyles: splitStyles,
+    splitSections: splitSections,
+    webLinks: webLinks,
+    foldRepeats: foldRepeats,
+    familyPerPage: familyPerPage,
+    keyedFamilies: families,
+    package: package,
+  );
+
+  /// The package the output is (`h2f convert`): the fonts it bundles are
+  /// named in it (`TextStyle.package`), its pictures are its assets.
+  final String? package;
+
+  /// The families named by [Page.familyKey] in every page: those that pages
+  /// emitted together give different files ([emitPages]).
+  final Set<String> keyedFamilies;
+
+  /// Each face under [Page.familyKey], its family marked with its files on
+  /// the page: for the guard, whose one test process loads every page's
+  /// faces, so two pages' `webfont` that are different files stay apart.
+  final bool familyPerPage;
+
+  /// Plain Flutter (`Column`, `Center` over a `ConstrainedBox`) where it
+  /// lays out as css_box does; off writes css_box's widgets everywhere,
+  /// to check the two lay out alike.
+  final bool plain;
+
+  /// P1 Stage-4 reference path: disable all 8 ad-hoc standard-widget shortcut
+  /// families (`text`, `flex`, `flow`, `paint`, `grid`, `clip`, `image`,
+  /// `ratio`) so every node lowers through `css_box` before Stage 5 rules run.
+  final bool referenceOnly;
+
+  /// Caller-supplied fixed-frame option (P0 Decision 10, rulings 81 & 93):
+  /// stretch a root marked as a fixed frame to fill the device viewport.
+  final bool fillFrame;
+
+  /// P1 Stage 5 checked-candidate allowlist: when [referenceOnly] is true and
+  /// this set is non-null, a checked rule fires on a node ONLY if its site ID
+  /// (`<nodeId>:<family>`) is in this set.
+  final Set<String>? checkedSites;
+
+  /// P1 Exit Item 4: emit only source-derived names & CSS custom-property tokens
+  /// (zero value/position names, zero numbered names, zero guessed widgets).
+  final bool sourceShapeOnly;
+
+  /// Emit visual styles (`BoxDecoration`, `TextStyle`, `FaceMetrics`,
+  /// `InlineFont`, motion/animations, SVG assets) into a sibling
+  /// `<screen>_styles.dart` library imported `as styles;`.
+  final bool splitStyles;
+
+  /// Split large screens into modular `part` files inside `lib/src/<screen>/`
+  /// (`<screen>.dart`, `<screen>_styles.dart`, and section/state/animation parts).
+  final bool splitSections;
+
+  /// Emit HTML web-link/request runtime (`HtmlRequestScope`, `HtmlLink`,
+  /// `HtmlAnchorTarget`, `html_request.dart`). When `false` (app-scaffold mode),
+  /// links lower to lightweight `RouteScope.go` callbacks (`onNavigate`) and
+  /// form controls use standalone `form_controls.dart` only when needed.
+  final bool webLinks;
+
+  /// Fold contiguous repeated siblings into collection-`for` loops backed by
+  /// hoisted data tables. Off by default so emitted trees mirror the HTML
+  /// element structure directly alongside reusable class-based widgets.
+  final bool foldRepeats;
+
+  /// FORMAT v2 states, transitions and animations; off draws the page as
+  /// it first shows only.
+  final bool states;
+
+  /// The family a run with emoji falls back to, as Chrome's does on Apple
+  /// systems.
+  final String emojiFamily;
+
+  /// Element-id `Key`s for the guard; never in shipped output.
+  final bool keys;
+
+  /// `layer-name` as the name and doc comment of the element's widget.
+  final bool names;
+
+  /// The height of the `status-bar` placeholder where the page states none.
+  final double statusBarHeight;
+}
+
+/// What the page used, for the notes and the report.
+class Stats {
+  int elements = 0, flexLines = 0, plainFlex = 0, plainFlows = 0, texts = 0, placeholders = 0, positioned = 0;
+
+  /// The private widgets, the uses of them, and the deepest build method
+  /// (widgets nested in one `build`).
+  int widgets = 0, widgetUses = 0, maxBuildDepth = 0;
+
+  /// Blocks whose lines are an InlineFlow, and grid containers.
+  int inlineFlows = 0, grids = 0;
+
+  /// The page's bands of widths (FORMAT v1.3), and the places a widget
+  /// changes kind between them (its alternatives written side by side).
+  int bands = 1, bandForks = 0;
+  final Map<String, int> gaps = {};
+  void gap(String what) => gaps[what] = (gaps[what] ?? 0) + 1;
+
+  /// The css_box widgets the code calls, by name and the reason each is
+  /// css_box rather than a built-in widget (M1).
+  final Map<String, int> cssBox = {};
+}
+
+/// Who lays a box out.
+enum Parent { flexLine, row, column, stack, root }
+
+/// What a box's parent hands it: whether each axis comes tight.
+class Ctx {
+  const Ctx(this.parent, {this.tightW = false, this.tightH = false, this.fillW = false});
+  final Parent parent;
+  final bool tightW, tightH;
+
+  /// Whether the box fills the width it is let have, its own `auto` width
+  /// under a `Center` that loosens the column's.
+  final bool fillW;
+}
+
+/// Four edges in px.
+class Edges {
+  const Edges(this.l, this.t, this.r, this.b, {this.x});
+  static const zero = Edges(0, 0, 0, 0);
+  final double l, t, r, b;
+
+  /// Dart for the sides that read the viewport (`clamp(20px, 4vw, 56px)`),
+  /// by side name, where the widget is built; [l], [t], [r] and [b] are
+  /// those sides at the viewport the page is lowered at.
+  final Map<String, String>? x;
+  bool get isZero => l == 0 && t == 0 && r == 0 && b == 0 && (x == null || x!.isEmpty);
+  double get h => l + r;
+  double get v => t + b;
+  double side(String s) => switch (s) {
+    'left' => l,
+    'top' => t,
+    'right' => r,
+    _ => b,
+  };
+  Edges operator +(Edges o) {
+    final e = Edges(l + o.l, t + o.t, r + o.r, b + o.b);
+    if (x == null && o.x == null) return e;
+    String? sum(String s) {
+      final a = x?[s], c = o.x?[s];
+      if (a == null && c == null) return null;
+      if (c == null && o.side(s) == 0) return a;
+      if (a == null && side(s) == 0) return c;
+      return '${a ?? fmt(side(s))} + ${c ?? fmt(o.side(s))}';
+    }
+
+    final m = {
+      for (final s in const ['left', 'top', 'right', 'bottom'])
+        if (sum(s) case final v?) s: v,
+    };
+    return Edges(e.l, e.t, e.r, e.b, x: m.isEmpty ? null : m);
+  }
+}
+
+/// The Dart class name of a page.
+String screenClassOf(String id) {
+  final parts = id.split(RegExp(r'[^A-Za-z0-9]+')).where((p) => p.isNotEmpty);
+  final name = parts.map((p) => p[0].toUpperCase() + p.substring(1)).join();
+  if (name.isEmpty) return 'Page';
+  return RegExp(r'^[0-9]').hasMatch(name) ? 'Page$name' : name;
+}
+
+/// The Dart file name of a page.
+String fileNameOf(String id) {
+  final stem = id.toLowerCase().split(RegExp(r'[^a-z0-9]+')).where((p) => p.isNotEmpty).join('_');
+  return '${stem.isEmpty ? 'page' : stem}.dart';
+}
+
+/// One page, lowered to a widget tree and then rendered as Dart.
+///
+/// The CSS-to-css_box layout mapping is in the parts under layout/ (flex,
+/// grid, block flow and floats, margins, positioned boxes) and text/ (runs
+/// and inline formatting), each an extension on this class; structure,
+/// bands, states, names and paint are here.
+class Emitter {
+  Emitter(
+    this.page,
+    this.tokens, {
+    this.options = const Options(),
+    String? screenClass,
+    String? fileName,
+    Map<String, String>? svgs,
+    Map<String, Node>? origin,
+    ScreenVars? screenVars,
+    this.hintDirtyIds,
+    Map<String, (double, double)?>? rasterFiles,
+    Map<String, String?>? svgFiles,
+    Map<String, String?>? pictureFiles,
+    Set<String>? labelForIds,
+  }) : screenClass = screenClass ?? screenClassOf(page.id),
+       fileName = fileName ?? fileNameOf(page.id),
+       _svgs = svgs ?? {},
+       _originGiven = origin,
+       _screenVarsGiven = screenVars,
+       _rasterFiles = rasterFiles ?? {},
+       _svgFiles = svgFiles ?? {},
+       _pictureFiles = pictureFiles ?? {},
+       _labelForIdsGiven = labelForIds {
+    _containingBlocks();
+  }
+
+  final Map<String, Node>? _originGiven;
+  final ScreenVars? _screenVarsGiven;
+  final Set<String>? hintDirtyIds;
+  final Set<String>? _labelForIdsGiven;
+
+  /// The page's elements as the page.json has them, by id: what every
+  /// band and variant of an element is worked out from.
+  late final Map<String, Node> _origin =
+      _originGiven ??
+      {
+        for (final e in _elements)
+          if (e.id != null) e.id!: e,
+      };
+
+  final Page page;
+  late final _elements = page.elements.toList();
+  final Tokens tokens;
+  late final ScreenVars screenVars = _screenVarsGiven ?? _buildScreenVars();
+  final Options options;
+  final stats = Stats();
+  late final _hasFloats = _elements.any((n) => (n['float'] ?? 'none') != 'none');
+  final Map<Node, List<Node>> _absAt = {};
+  final Map<Node, String> _displays = {};
+  final Set<String> pictureIds = {};
+  final List<_DataDecl> _dataDecls = [];
+  bool _usesCssBox = false, _usesPictures = false, _usesUi = false;
+  bool usesRequests = false;
+  bool usesNavigation = false;
+  bool usesFormControls = false;
+  bool usesUnfocusHelper = false;
+
+  /// Optional cross-page shared stylesheet & components registries set by
+  /// `emitPages` when lowering `>= 2` pages together.
+  SharedStyleSheet? sharedStyles;
+  SharedComponents? sharedComponents;
+
+  bool get usesInteractHelper => _usesInteractHelper;
+  bool get usesFocusWithinHelper => _usesFocusWithinHelper;
+  bool get usesFocusStateHelper => _usesFocusStateHelper;
+
+  /// The page's svg markup, each once, as `const _svg<n>` at the end of
+  /// the file.
+  final Map<String, String> _svgs;
+  Map<String, _SvgRefTarget>? _svgRefCache;
+  X? _tree;
+
+  final String screenClass;
+  final String fileName;
+
+  /// Path of the screen's entry library relative to `lib/src/` (`home.dart` or
+  /// `home/home.dart` when [Options.splitSections] splits the screen).
+  late String relativePath = fileName;
+
+  /// Path of the sibling stylesheet relative to `lib/src/`.
+  late String stylesRelativePath = stylesFileName;
+
+  /// Modular `part` files emitted alongside [relativePath] (relative to
+  /// `lib/src/` -> Dart source starting with `part of '<fileName>';`).
+  final Map<String, String> partFiles = {};
+
+  /// The sibling stylesheet file name (`home_styles.dart`) when `options.splitStyles` is on.
+  String get stylesFileName => fileName.replaceFirst(RegExp(r'\.dart$'), '_styles.dart');
+
+  /// The sibling stylesheet Dart source written by the last [render] call, or null.
+  String? stylesSource;
+
+  /// Whether this page declares any `:target` pseudo-class states requiring
+  /// in-page `#fragment` tracking even when `options.webLinks` is false.
+  late final bool _hasTargetPseudo = page.stateIndex.keys.any((k) => k.contains(':target'));
+
+  /// Lowers the page; tokens are counted here and named once all the pages
+  /// sharing them are lowered.
+  void lower() {
+    final was = (mathViewportWidth, mathViewportHeight);
+    mathViewportWidth = page.width;
+    mathViewportHeight = page.height;
+    try {
+      final bands = page.bands;
+      // Each band's page before the base lowering writes resolved lengths
+      // into the base elements' styles.
+      if (options.sourceShapeOnly) tokens.sourceOnly = true;
+      final pages = _otherBandPages(page, bands);
+      if (_textBase == null) {
+        if (_pickTextBasePair() case (final light, final dark)) {
+          _textBase = light;
+          _textBaseDark = dark;
+        }
+      }
+      _cascadePlan ??= _buildCascadePlan();
+      if (bands.length > 1 || options.states && (page.stateIndex.isNotEmpty || page.keyframes.isNotEmpty)) {
+        _bandCaches = _LoweringCache(_owned, this);
+        _recordBoxes = _BoxCache();
+        _bandCaches!.bands[page.width] = _recordBoxes!;
+      }
+      _phase('lower', _lowerTree);
+      if (bands.length > 1) _phase('bands ${bands.length}', () => _mergeBands(bands, pages));
+      _phase('variants', () => _mergeVariants(bands));
+      if (_bandCaches != null) {
+        // The merged tree now owns the refs that widget extraction edits.
+        _recordBoxes = null;
+        _bandCaches = null;
+        _collectRefs();
+      }
+      _phase('scope states', _scopeStates);
+      _phase('tidy', _tidy);
+      final verifyWhole = Platform.environment.containsKey('H2F_VERIFY_WHOLE_TREE');
+      final beforeMemo = verifyWhole ? Map<X, String>.identity() : null;
+      final beforeWhole = verifyWhole ? _wholeTreeKey(_tree!, memo: beforeMemo) : null;
+      final beforeRefs = verifyWhole ? {for (final r in _refs) r: _wholeTreeKey(r.body, memo: beforeMemo)} : null;
+      _phase('widgets', _finishWidgets);
+      final defMapPre = verifyWhole ? {for (final d in _defs) d.name: d} : null;
+      final afterWidgetsWhole = verifyWhole ? _wholeTreeKey(_tree!, defs: defMapPre) : null;
+      _countCopies();
+      if (options.foldRepeats) _phase('repeats', _foldRepeats);
+      if (verifyWhole) {
+        final defMap = {for (final d in _defs) d.name: d};
+        final declMap = {for (final dd in _dataDecls) dd.name: dd.items};
+        final afterMemo = Map<X, String>.identity();
+        final afterWhole = _wholeTreeKey(_tree!, defs: defMap, dataDecls: declMap, memo: afterMemo);
+        if (beforeWhole != afterWhole) {
+          final stage = beforeWhole != afterWidgetsWhole ? 'WIDGETS' : 'REPEATS';
+          final badDefs = <String>[];
+          for (final r in _refs) {
+            if (r.call == null) continue;
+            final exp = _wholeTreeKey(r.call!, defs: defMap, dataDecls: declMap, memo: afterMemo);
+            if (exp != beforeRefs![r]) {
+              if (!badDefs.contains(r.call!.name)) badDefs.add(r.call!.name);
+            }
+          }
+          stderr.writeln(
+            'WHOLE_TREE_MISMATCH [$stage] ${page.id} (keys=${options.keys}) badDefs=$badDefs',
+          );
+        }
+      }
+      _phase('stateful widgets', _lowerLocalStatefulWidgets);
+      _phase('pure states', _eliminateCssStates);
+      if (!options.keys && !options.referenceOnly) {
+        _collapseHoverPressWidgets();
+        _factorDarkStateBranches();
+        _inlineTrivialSingleUseDefs();
+        _fuseContainersFinal();
+      }
+      _countCssBox();
+    } finally {
+      mathViewportWidth = was.$1;
+      mathViewportHeight = was.$2;
+    }
+    stats
+      ..widgets = _defs.length
+      ..widgetUses = _refs.where((r) => r.call != null).length
+      ..maxBuildDepth = [_buildDepth(_tree!), for (final d in _defs) _buildDepth(d.body)].fold(0, math.max);
+  }
+
+  /// P1 Stage 5 finite ledger of checked candidate sites enumerated during [lower].
+  final List<CheckedCandidateSite> enumeratedSites = [];
+  final Set<String> _seenSiteIds = {};
+
+  /// Enumerate a Stage-5 checked candidate site on [n] for [family] and decide
+  /// whether this trial permits it.
+  bool _allowChecked(Node n, String family, String ruleId, String refPart, String candPart) {
+    final nodeKey = n.id ?? 'anon_${enumeratedSites.length}';
+    final siteId = '$nodeKey:$family';
+    if (_seenSiteIds.add(siteId)) {
+      final lifetimeOk =
+          !n.ranges.any((b) => b.style.containsKey('display')) &&
+          !n.states.values.any((d) => d.style.containsKey('display'));
+      enumeratedSites.add(
+        CheckedCandidateSite(
+          siteId: siteId,
+          ruleId: ruleId,
+          sourceNodeId: nodeKey,
+          boxId: nodeKey,
+          referencePart: refPart,
+          candidatePart: candPart,
+          overlapsWith: const {},
+          partGatePassed: true,
+          lifetimePassed: lifetimeOk,
+        ),
+      );
+    }
+    if (!options.referenceOnly) return true;
+    final allowed = options.checkedSites;
+    return allowed != null && allowed.contains(siteId);
+  }
+
+  /// Runs one phase of [lower], its time on stderr where `H2F_TIMING` is set.
+  void _phase(String name, void Function() run) {
+    if (!Platform.environment.containsKey('H2F_TIMING')) return run();
+    final watch = Stopwatch()..start();
+    run();
+    stderr.writeln('${page.id} $name ${watch.elapsedMilliseconds} ms');
+  }
+
+  /// The tree at the page's width: a `clamp()` of viewport units is read
+  /// at it.
+  void _lowerTree() {
+    final was = (mathViewportWidth, mathViewportHeight);
+    mathViewportWidth = page.width;
+    mathViewportHeight = page.height;
+    try {
+      _lowerTreeAt();
+    } finally {
+      mathViewportWidth = was.$1;
+      mathViewportHeight = was.$2;
+    }
+  }
+
+  _BoxCache? _recordBoxes, _reuseBoxes;
+  _LoweringCache? _bandCaches;
+  Set<String> _dirtyBoxes = const {};
+  bool _mergingBands = false;
+
+  void _lowerTreeAt() {
+    for (final e in _elements) {
+      if (e.id == null || _display(e) != 'table-cell') continue;
+      for (Node? p = e.parent; p != null; p = p.parent) {
+        final d = _display(p);
+        if (d != 'table' && d != 'inline-table') continue;
+        if (p['border-collapse'] == 'collapse') _collapsedCells.add(e.id!);
+        break;
+      }
+    }
+    _collapsedOf.clear();
+    if (_originGiven == null) _nameColors();
+    for (final e in _elements) {
+      if (e.control != null) _controlSize(e);
+    }
+    // `ch` is the advance of "0" in the element's own face: px from here on.
+    final candidates = _bandCaches?.chProperties;
+    if (candidates == null || candidates.isNotEmpty) {
+      for (final e in _elements) {
+        final keys = candidates == null ? e.style.keys : candidates[e.id] ?? const <String>{};
+        for (final key in keys) {
+          final value = e.style[key];
+          if (value != null && value.contains('ch') && RegExp(r'\dch\b').hasMatch(value)) {
+            e.style[key] = _resolveCh(e, value);
+          }
+        }
+      }
+    }
+    final root = page.root;
+    final frame = options.fillFrame && page.frame != null && page.frame == root.id;
+    _isFrameRoot = frame;
+    // The page scrolls down in the window (css-overflow-3 3.3: the viewport
+    // is the root scroller), laid out at the window's size as it is
+    // unscrolled, so at rest nothing moves; its fixed boxes stay where the
+    // window is and its sticky ones stick (css_box's FixedLayer, Sticky).
+    claimCanvas();
+    _dirtyBoxes = _reuseBoxes?.dirty(this, hintIds: hintDirtyIds) ?? const {};
+    _recordBoxes?.remember(this);
+    if (_recordBoxes case final record?) {
+      final previous = _reuseBoxes;
+      if (previous != null) {
+        record.boxes.addEntries(previous.boxes.entries.where((e) => !_dirtyBoxes.contains(e.key.$1)));
+      }
+    }
+    final hasSticky = _elements.any((e) => e['position'] == 'sticky' && !_hidden(e));
+    final hasFixed = _elements.any((e) => e['position'] == 'fixed' && !_hidden(e));
+    final anyFixed = _elements.any(
+      (e) => e['position'] == 'fixed' || (_origin[e.id] ?? e).states.values.any((m) => m.style['position'] == 'fixed'),
+    );
+    final plainRoot = !options.referenceOnly && !frame && _plainDocRoot(root, allowFixed: !hasSticky);
+    final X rootScroll;
+    if (frame) {
+      final frameBox = _box(root, const Ctx(Parent.root, tightW: true, tightH: true), frame: true);
+      if (!options.referenceOnly && !hasSticky && !hasFixed && _clips(root)) {
+        rootScroll = frameBox;
+      } else {
+        _usesCssBox = true;
+        rootScroll = Call('ScrollBox', named: {'vertical': const Lit('true'), 'child': frameBox});
+      }
+    } else if (plainRoot && !hasSticky) {
+      final rw = _bb(root, 'width', horizontal: true);
+      final fixedW = rw != null && rw.isPx;
+      _liftedRootFixed = [];
+      X body = _box(root, Ctx(Parent.column, tightW: !fixedW));
+      final lifted = _liftedRootFixed!;
+      _liftedRootFixed = null;
+      if (fixedW) {
+        body = Call(
+          'OverflowBox',
+          named: {
+            'alignment': const Lit('Alignment.topLeft'),
+            'minWidth': const Lit('0'),
+            'maxWidth': const Lit('double.infinity'),
+            'fit': const Lit('.deferToChild'),
+            'child': body,
+          },
+        );
+      }
+      final scroller = Call('SingleChildScrollView', named: {'child': body});
+      rootScroll = (lifted.isEmpty && !anyFixed)
+          ? scroller
+          : Call(
+              'Stack',
+              named: {
+                'clipBehavior': const Lit('Clip.none'),
+                'children': ListX([
+                  Call('Positioned.fill', named: {'child': scroller}),
+                  ...lifted,
+                ]),
+              },
+            );
+    } else if (plainRoot && !hasFixed) {
+      _usesCssBox = true;
+      rootScroll = Call(
+        'ScrollBox',
+        named: {
+          'vertical': const Lit('true'),
+          'child': Call(
+            'OverflowBox',
+            named: {
+              'alignment': const Lit('Alignment.topLeft'),
+              'minHeight': const Lit('0'),
+              'maxHeight': const Lit('double.infinity'),
+              'child': _box(root, const Ctx(Parent.column, tightW: true)),
+            },
+          ),
+        },
+      );
+    } else {
+      _usesCssBox = true;
+      rootScroll = Call(
+        'ScrollBox',
+        named: {
+          'vertical': const Lit('true'),
+          'child': _cssBox(
+            Call(
+              'FlexLine',
+              named: {
+                'direction': const Lit('Axis.vertical'),
+                'children': ListX([
+                  switch (_cell(root, row: false)) {
+                    final Call c => _cssBox(c, 'the page board'),
+                    final x => x,
+                  },
+                ]),
+              },
+            ),
+            'the page board',
+          ),
+        },
+      );
+    }
+    _tree = _canvas(rootScroll);
+  }
+
+  bool _isFrameRoot = false;
+  List<X>? _liftedRootFixed;
+
+  /// Whether document [root] (`<html>`) is an unconstrained auto-height block
+  /// document root with no percentage-height direct child, allowing standard
+  /// `SingleChildScrollView` / `OverflowBox` + `Column` lowering.
+  bool _plainDocRoot(Node root, {bool allowFixed = false}) {
+    if (_display(root) != 'block' && !_columnFlex(root)) return false;
+    final w = _bb(root, 'width', horizontal: true), h = _bb(root, 'height', horizontal: false);
+    if (w != null && !w.isAuto && !w.isPx) return false;
+    if (h != null && !h.isAuto && !h.isPx) return false;
+    final minH = parseLen(root['min-height']);
+    if (minH != null && !minH.isAuto && !minH.isZero) return false;
+    if ((root['max-height'] ?? 'none') != 'none') return false;
+    if (!_marginEdges(root).isZero) return false;
+    final hasFixedH = h != null && h.isPx;
+    final rootAbs = _absAt[root] ?? const <Node>[];
+    final hasNonFixedRootAbs = rootAbs.any((a) => a['position'] != 'fixed');
+    if (hasNonFixedRootAbs && !hasFixedH) return false;
+    if (rootAbs.any((a) => a['position'] == 'fixed') && !allowFixed) return false;
+    if (_floatsIn(root) || _scrolls(root) || (_clips(root) && !hasFixedH)) return false;
+    // A flex-column document root with auto height whose items use viewport
+    // height (justify, flex-grow, or auto vertical margins) relies on
+    // ScrollBox's viewport-sized page board rather than SingleChildScrollView's
+    // unbounded height. A fixed-height root provides its own tight height.
+    if (_columnFlex(root) && !hasFixedH) {
+      final j = root['justify-content'];
+      if (j != null && !const {'normal', 'flex-start', 'start'}.contains(j)) return false;
+      for (final k in root.elementKids) {
+        if (_display(k) == 'none') continue;
+        if ((_num(k['flex-grow']) ?? 0) > 0) return false;
+        if (k['margin-top'] == 'auto' || k['margin-bottom'] == 'auto') return false;
+      }
+    }
+    // Never choose a root scroller type that another state would swap out when
+    // revealing a positioned descendant at root level (or `position: fixed`).
+    if (options.states) {
+      bool atRootCb(Node e) {
+        var cb = e.parent;
+        while (cb != null && cb != root && !_isPositioned(cb)) {
+          cb = cb.parent;
+        }
+        return cb == null || cb == root;
+      }
+
+      final hasRootOrFixedState = _elements.any((e) {
+        if (e == root || _isSrHiddenInput(e)) return false;
+        if (e['position'] == 'fixed') return !allowFixed;
+        if (_isAbs(e) && atRootCb(e)) return !hasFixedH;
+        return e.states.values.any((d) {
+          final p = d.style['position'];
+          return (p == 'fixed' && !allowFixed) || (p == 'absolute' && atRootCb(e) && !hasFixedH);
+        });
+      });
+      if (hasRootOrFixedState) return false;
+    }
+    for (final k in root.elementKids) {
+      if (_display(k) == 'none') continue;
+      for (final p in const ['height', 'min-height', 'max-height']) {
+        final l = parseLen(k[p]);
+        if (l != null && l.share != null) return false;
+      }
+      if ((_absAt[k] ?? const []).any((a) => (a['bottom'] ?? 'auto') != 'auto')) return false;
+    }
+    return true;
+  }
+
+  /// The page's text style, which every text is stated over
+  /// ([_Inline._pickTextBase]); null where the page has no text.
+  Call? _textBase;
+  Call? _textBaseDark;
+  Map<String, String>? _textBaseRaw;
+  String _textBaseKey = '';
+  Map<String, ({bool color, bool family})>? _cascadePlan;
+
+  /// The canvas (css-backgrounds-3 2.11.2): the root's background, or the
+  /// body's where the root has none, fills the window round and below the
+  /// page, as the browser paints it ([paintCanvas], lib/src/paint/).
+  X _canvas(X tree) => paintCanvas(tree);
+
+  /// The page's Dart file. Call after [lower] and after [Tokens.frozen].
+  String render() {
+    tokens.used.clear();
+    stylesSource = null;
+    final split = options.splitStyles && tokens.frozen;
+    final prevActiveVars = ScreenVars.active;
+    final prevInStyles = ScreenVars.inStylesFile;
+    screenVars
+      ..emitInStyles = split
+      ..resetUsed();
+    ScreenVars.active = screenVars;
+    ScreenVars.inStylesFile = false;
+    try {
+      return _renderBody(split);
+    } finally {
+      ScreenVars.active = prevActiveVars;
+      ScreenVars.inStylesFile = prevInStyles;
+    }
+  }
+
+  String _renderBody(bool split) {
+    _StyleSheet? sheet;
+    if (split) {
+      sheet = _StyleSheet(this, sharedStyles: sharedStyles)
+        ..prepareAssets()
+        ..prepareRepeatedPrimitives(_tree!, _defs);
+    }
+    final base = _textBase;
+    final baseStyle = (base != null && _textBaseDark != null) ? _dark(base, _textBaseDark!) : base;
+    final (rootLocals, tree) = _renderWithHoistedLocals(
+      _tree!,
+      sheet: sheet,
+      reserved: const {'context', 'width', 'height', 'size', 'styles', 'pictures', 'onRequest', 'onNavigate'},
+    );
+    // The page's text style, which each text is stated over.
+    final text = baseStyle == null
+        ? tree
+        : (sheet == null
+              ? Call('DefaultTextStyle', named: {'style': baseStyle, 'child': Lit(tree, k: false)})
+              : sheet.rewrite(Call('DefaultTextStyle', named: {'style': baseStyle, 'child': Lit(tree, k: false)})))
+            .render(false);
+    final scopeRead = _screenControllerClass != null && _screenScopeClass != null
+        ? '$_screenScopeClass.of(context)'
+        : null;
+    final normRootLocals = scopeRead == null
+        ? rootLocals
+        : [for (final (k, v) in rootLocals) (k, v.replaceAll(scopeRead, '_state'))];
+    final normText = scopeRead == null ? text : text.replaceAll(scopeRead, '_state');
+    final (sizeLocals, bodyWithSize, hoistedWithSizeRaw) = _readSizeOnceSplit(normRootLocals, normText);
+    var body = bodyWithSize;
+    var hoistedWithSize = hoistedWithSizeRaw;
+    var defs = [for (final d in _defs) _renderDef(d, sheet: sheet)];
+    var animDefs = [for (final ad in _animWidgetDefs) _renderAnimWidgetDef(ad, sheet: sheet)];
+    var dataDecls = [for (final d in _dataDecls) _renderDataDecl(d, sheet: sheet)];
+    const unfocusStmt = 'FocusManager.instance.primaryFocus?.unfocus();';
+    final unfocusParts = [body, ...hoistedWithSize, ...defs, ...animDefs, ...dataDecls];
+    final unfocusCount = unfocusParts.fold<int>(0, (acc, s) => acc + unfocusStmt.allMatches(s).length);
+    final useUnfocusHelper = unfocusCount >= 3 && !unfocusParts.any((s) => s.contains('_unfocus'));
+    usesUnfocusHelper = useUnfocusHelper;
+    final sc = sharedComponents;
+    final shareInteract = sc != null && sc.shareInteract && _usesInteractHelper;
+    final shareFocusWithin = sc != null && sc.shareFocusWithin && _usesFocusWithinHelper;
+    final shareFocusState = sc != null && sc.shareFocusState && _usesFocusStateHelper;
+    final shareUnfocus = sc != null && sc.shareUnfocus && useUnfocusHelper;
+    String rewriteSharedHelpers(String s) {
+      var out = s;
+      if (useUnfocusHelper) out = out.replaceAll(unfocusStmt, shareUnfocus ? 'unfocus();' : '_unfocus();');
+      if (shareInteract) out = out.replaceAll('_Interact(', 'Interact(');
+      if (shareFocusWithin) out = out.replaceAll('_FocusWithin(', 'FocusWithin(');
+      if (shareFocusState) out = out.replaceAll('_FocusState(', 'FocusState(');
+      return out;
+    }
+
+    if (useUnfocusHelper || shareInteract || shareFocusWithin || shareFocusState) {
+      body = rewriteSharedHelpers(body);
+      hoistedWithSize = [for (final s in hoistedWithSize) rewriteSharedHelpers(s)];
+      defs = [for (final s in defs) rewriteSharedHelpers(s)];
+      animDefs = [for (final s in animDefs) rewriteSharedHelpers(s)];
+      dataDecls = [for (final s in dataDecls) rewriteSharedHelpers(s)];
+    }
+
+    var promotedComponents = const <String, String>{};
+    if (sc != null) {
+      if (!sc.frozen) {
+        for (final d in defs) {
+          sc.recordDef(page.id, d);
+        }
+      } else {
+        promotedComponents = sc.promotedFor(page.id);
+        if (promotedComponents.isNotEmpty) {
+          final classDeclRx = RegExp(r'class\s+(_[A-Za-z][A-Za-z0-9]*)\s+extends\b');
+          defs = [
+            for (final d in defs)
+              if (!promotedComponents.containsKey(classDeclRx.firstMatch(d)?[1])) d,
+          ];
+          String replacePromoted(String s) {
+            var out = s;
+            for (final MapEntry(key: localName, value: pubName) in promotedComponents.entries) {
+              out = out.replaceAll(RegExp('\\b${RegExp.escape(localName)}\\b'), pubName);
+            }
+            return out;
+          }
+
+          body = replacePromoted(body);
+          hoistedWithSize = [for (final s in hoistedWithSize) replacePromoted(s)];
+          defs = [for (final s in defs) replacePromoted(s)];
+          animDefs = [for (final s in animDefs) replacePromoted(s)];
+          dataDecls = [for (final s in dataDecls) replacePromoted(s)];
+        }
+      }
+    }
+    final screenTokensUsed = Set<String>.from(tokens.used);
+    final totalSplitItems = defs.length + animDefs.length + _pureStateDecls.length + dataDecls.length;
+    final estLines = [body, ...defs, ...animDefs, ..._pureStateDecls, ...dataDecls]
+        .fold<int>(0, (acc, s) => acc + _estDeclLines(s));
+    final hasHelperParts =
+        (_usesInteractHelper && !shareInteract) ||
+        (_usesFocusWithinHelper && !shareFocusWithin) ||
+        (_usesFocusStateHelper && !shareFocusState) ||
+        (useUnfocusHelper && !shareUnfocus);
+    final splitIntoDir = options.splitSections &&
+        tokens.frozen &&
+        (defs.length >= 2 ||
+            (defs.isNotEmpty && (animDefs.isNotEmpty || _pureStateDecls.isNotEmpty || dataDecls.isNotEmpty || hasHelperParts)) ||
+            (totalSplitItems >= 2 && estLines >= 120));
+    final relPrefix = splitIntoDir ? '../' : '';
+    final rawStylesCode = sheet?.renderFile(relPrefix: relPrefix);
+    final allParts = [...sizeLocals, ...hoistedWithSize, body, ...defs, ...animDefs, ..._pureStateDecls, ...dataDecls];
+    final hasStyles =
+        rawStylesCode != null &&
+        (_motion.isNotEmpty || _anims.isNotEmpty || screenVars.hasUsed || allParts.any((s) => s.contains('styles.')));
+    final stylesCode = hasStyles ? rawStylesCode : null;
+    stylesSource = stylesCode;
+    if (hasStyles && sheet != null) {
+      tokens.used.addAll(sheet.usedTokens);
+    }
+    final combinedParts = [...allParts, if (hasStyles) stylesCode!];
+    // The width tests the lowering wrote (`if (width >= sm)`) name their
+    // breakpoints in tokens.dart.
+    for (final b in _bandStarts.skip(1)) {
+      final name = tokens.declaredBreakpoint(b);
+      if (name != null) {
+        final pat = RegExp('(?:[<>]=? |[{,]\\s*)${RegExp.escape(name)}\\b');
+        if (allParts.any(pat.hasMatch)) {
+          screenTokensUsed.add(name);
+          tokens.used.add(name);
+        } else if (hasStyles && pat.hasMatch(stylesCode!)) {
+          tokens.used.add(name);
+        }
+      }
+    }
+    final screenUsesAppVars = allParts.any((s) => s.contains('AppTokens.') || s.contains('AppColors.'));
+    final screenUsesTokens = screenTokensUsed.isNotEmpty || screenUsesAppVars;
+    usesPlaceholders = allParts.any(_slotUse.hasMatch);
+    final screenUsesDark = allParts.any((s) => s.contains('context.isDark'));
+    usesDark = combinedParts.any((s) => s.contains('context.isDark'));
+    final viewportRx = RegExp(r'\bcontext\.[wh]\b');
+    final bpRx = RegExp(r'\.bp(?:<[^>]+>)?\(');
+    final screenUsesViewport = allParts.any(viewportRx.hasMatch);
+    usesViewport = combinedParts.any(viewportRx.hasMatch);
+    final screenUsesBp = allParts.any(bpRx.hasMatch);
+    usesBp = combinedParts.any(bpRx.hasMatch);
+    final hasFormControlWidgets = allParts.any(
+      (s) =>
+          s.contains('HtmlTextInput(') ||
+          s.contains('HtmlRangeInput(') ||
+          s.contains('HtmlSelect(') ||
+          s.contains('HtmlSelectValue('),
+    );
+    final usesComponents =
+        (sc != null &&
+            ((shareInteract && allParts.any((s) => s.contains('Interact('))) ||
+                (shareFocusWithin && allParts.any((s) => s.contains('FocusWithin('))) ||
+                (shareFocusState && allParts.any((s) => s.contains('FocusState('))) ||
+                (shareUnfocus && allParts.any((s) => s.contains('unfocus();'))) ||
+                promotedComponents.values.any((p) => allParts.any((s) => RegExp('\\b${RegExp.escape(p)}\\b').hasMatch(s)))));
+    usesNavigation =
+        allParts.any((s) => s.contains('RouteScope.go(')) ||
+        (sc != null && promotedComponents.values.any(sc.componentUsesNavigation));
+    usesRequests =
+        _usesTargetFragment ||
+        (options.webLinks && hasFormControlWidgets) ||
+        allParts.any(
+          (s) => s.contains('HtmlLink(') || s.contains('HtmlAnchorTarget(') || s.contains('HtmlRequestScope.'),
+        ) ||
+        (sc != null && promotedComponents.values.any(sc.componentUsesRequests));
+    usesFormControls = !usesRequests && hasFormControlWidgets;
+    // The states runtime where the code reads it: the dark scheme alone is
+    // MediaQuery's.
+    _statesNeeded =
+        _usesStates && (_motion.isNotEmpty || _anims.isNotEmpty || combinedParts.any(_statesUse.hasMatch));
+    final title = page.root.name ?? page.id;
+    final usesMath = allParts.any((s) => s.contains('math.min<double>(') || s.contains('math.max<double>('));
+    final screenUsesUi = allParts.any((s) => s.contains('ImageFilter.'));
+    final screenUsesSvg = allParts.any((s) => s.contains('SvgPicture.'));
+    final screenUsesBase64 = !hasStyles && _images.isNotEmpty;
+    final screenUsesCssBox = RegExp(r'[A-Z]\w*').allMatches(allParts.join('\n')).any((m) => cssBoxNames.contains(m[0]));
+    final rootBodyText = [...hoistedWithSize, body].join('\n');
+    final bodyReadsState =
+        RegExp(r'context\.(state|stateOf|isOn|keyframes)\b|CssStates\.(activate|setOwnerState)\b').hasMatch(rootBodyText) ||
+        (sheet != null && sheet.stateReadingFns.any((fn) => rootBodyText.contains('styles.$fn(')));
+    final motionArg = _motion.isEmpty ? '' : (hasStyles ? 'motion: styles.motion, ' : 'motion: _motion, ');
+    final animsArg = _anims.isEmpty ? '' : (hasStyles ? 'animations: styles.animations, ' : 'animations: _animations, ');
+    final usedGroups = {
+      for (final e in _stateGroups.entries)
+        if (allParts.any((s) => s.contains("group: ${str(e.key)}"))) e.key: e.value,
+    };
+    final groupsArg = usedGroups.isEmpty
+        ? ''
+        : 'groups: const {${[for (final e in usedGroups.entries) '${str(e.key)}: [${e.value.map(str).join(', ')}]'].join(', ')}}, ';
+    final navNeedsBuilder = usesNavigation &&
+        !(_statesNeeded && bodyReadsState) &&
+        (body.contains('RouteScope.go(') || hoistedWithSize.any((s) => s.contains('RouteScope.go(')));
+    final useBuilderBlock = _statesNeeded && bodyReadsState && hoistedWithSize.isNotEmpty;
+    final locals = (useBuilderBlock || (navNeedsBuilder && hoistedWithSize.isNotEmpty))
+        ? sizeLocals
+        : [...sizeLocals, ...hoistedWithSize];
+    final innerReturn = useBuilderBlock
+        ? 'CssStates($motionArg$animsArg${groupsArg}child: Builder(builder: (context) { ${hoistedWithSize.join(' ')} return $body; }))'
+        : _statesNeeded && bodyReadsState
+        ? 'CssStates($motionArg$animsArg${groupsArg}child: Builder(builder: (context) => $body))'
+        : _statesNeeded
+        ? 'CssStates($motionArg$animsArg${groupsArg}child: $body)'
+        : body;
+    final screenIsStateful = _screenControllerClass != null || _screenStateFields.isNotEmpty;
+    final scopedReturn = _screenUsesScope
+        ? '$_screenScopeClass(controller: _state, child: $innerReturn)'
+        : innerReturn;
+    final tapRegionReturn = _usesTapRegionSurface ? 'TapRegionSurface(child: $scopedReturn)' : scopedReturn;
+    final navArg = screenIsStateful ? 'widget.onNavigate' : 'onNavigate';
+    final reqArg = screenIsStateful ? 'widget.onRequest' : 'onRequest';
+    var wrappedReturn = tapRegionReturn;
+    if (usesNavigation) {
+      final navChild = navNeedsBuilder
+          ? (hoistedWithSize.isNotEmpty
+                ? 'Builder(builder: (context) { ${hoistedWithSize.join(' ')} return $wrappedReturn; })'
+                : 'Builder(builder: (context) => $wrappedReturn)')
+          : wrappedReturn;
+      wrappedReturn = 'RouteScope(onNavigate: $navArg, child: $navChild)';
+    }
+    if (usesRequests) {
+      wrappedReturn = 'HtmlRequestScope(onRequest: $reqArg, child: $wrappedReturn)';
+    }
+    if (usesFormControls && allParts.any((s) => s.contains('HtmlSelect('))) {
+      wrappedReturn = 'FormOverlay(child: $wrappedReturn)';
+    }
+    final screenUsesPictures = allParts.any((s) => s.contains('pictures('));
+    final screenUsesAsync = _usesAsyncImport || allParts.any((s) => RegExp(r'\bTimer\(').hasMatch(s));
+    final screenUsesServices = _usesServicesImport || allParts.any((s) => s.contains('LogicalKeyboardKey.'));
+    final screenImportsTokens =
+        screenUsesTokens || screenUsesPictures || screenUsesDark || screenUsesViewport || screenUsesBp;
+    final screenStateClass = '_${screenClass}State';
+    final helperDecls = <String>[
+      if (_usesInteractHelper && !shareInteract) _interactHelperSource,
+      if (_usesFocusWithinHelper && !shareFocusWithin) _focusWithinHelperSource,
+      if (_usesFocusStateHelper && !shareFocusState) _focusStateHelperSource,
+      if (useUnfocusHelper && !shareUnfocus) 'void _unfocus() => FocusManager.instance.primaryFocus?.unfocus();',
+      if (allParts.any((s) => s.contains(_Text._joinedSlashLiteral)))
+        "/// Keeps a slash and the next letter together at a line break.\nconst _wordJoiner = r'\\u2060';".replaceAll(
+          r"r'\u2060'",
+          r"'\u2060'",
+        ),
+    ];
+
+    partFiles.clear();
+    final partNames = <String>[];
+    if (splitIntoDir) {
+      final stem = fileName.replaceFirst(RegExp(r'\.dart$'), '');
+      relativePath = '$stem/$fileName';
+      stylesRelativePath = '$stem/$stylesFileName';
+      final builtParts = _partitionPartFiles(
+        stem: stem,
+        defs: defs,
+        animDefs: animDefs,
+        stateDecls: _pureStateDecls,
+        dataDecls: dataDecls,
+        helperDecls: helperDecls,
+      );
+      for (final MapEntry(key: partFile, value: decls) in builtParts.entries) {
+        partNames.add(partFile);
+        partFiles['$stem/$partFile'] = [
+          "part of '$fileName';",
+          for (final d in decls) ...['', d],
+          '',
+        ].join('\n');
+      }
+      partNames.sort();
+    } else {
+      relativePath = fileName;
+      stylesRelativePath = stylesFileName;
+    }
+
+    final ctorParams = [
+      'super.key',
+      if (usesRequests) 'this.onRequest',
+      if (usesNavigation) 'this.onNavigate',
+    ].join(', ');
+    final relImports = <String>[
+      if (usesComponents) "import '${relPrefix}components.dart';",
+      if (_statesNeeded) "import '${relPrefix}css_states.dart';",
+      if (usesFormControls) "import '${relPrefix}form_controls.dart';",
+      if (usesRequests) "import '${relPrefix}html_request.dart';",
+      if (usesNavigation) "import '${relPrefix}navigation.dart';",
+      if (usesPlaceholders) "import '${relPrefix}placeholders.dart';",
+      if (hasStyles) "import '$stylesFileName' as styles;",
+      if (screenImportsTokens) "import '${relPrefix}tokens.dart';",
+    ]..sort();
+    return [
+      '// Generated by h2f from ${page.id}.',
+      if (screenUsesAsync) "import 'dart:async' show Timer;",
+      if (usesMath) "import 'dart:math' as math;",
+      if (screenUsesBase64) "import 'dart:convert' show base64Decode;",
+      if (screenUsesUi) "import 'dart:ui' show ImageFilter;",
+      if (screenUsesAsync || usesMath || screenUsesUi || screenUsesBase64) '',
+      if (screenUsesCssBox) "import 'package:css_box/css_box.dart';",
+      if (screenUsesServices) "import 'package:flutter/services.dart' show LogicalKeyboardKey;",
+      "import 'package:flutter/widgets.dart';",
+      if (screenUsesSvg) "import 'package:flutter_svg/flutter_svg.dart';",
+      if (relImports.isNotEmpty) '',
+      ...relImports,
+      if (partNames.isNotEmpty) '',
+      for (final p in partNames) "part '$p';",
+      '',
+      '/// ${title.replaceAll(RegExp(r'\s+'), ' ').trim()}.',
+      if (!screenIsStateful) ...[
+        'class $screenClass extends StatelessWidget {',
+        '  const $screenClass({$ctorParams});',
+        if (usesRequests || usesNavigation) '',
+        if (usesRequests) '  final HtmlRequestHandler? onRequest;',
+        if (usesNavigation) '  final RouteHandler? onNavigate;',
+        '',
+        '  @override',
+        '  Widget build(BuildContext context) {',
+        for (final l in locals) '    $l',
+        '    return $wrappedReturn;',
+        '  }',
+        '}',
+      ] else ...[
+        'class $screenClass extends StatefulWidget {',
+        '  const $screenClass({$ctorParams});',
+        if (usesRequests || usesNavigation) '',
+        if (usesRequests) '  final HtmlRequestHandler? onRequest;',
+        if (usesNavigation) '  final RouteHandler? onNavigate;',
+        '',
+        '  @override',
+        '  State<$screenClass> createState() => $screenStateClass();',
+        '}',
+        '',
+        'class $screenStateClass extends State<$screenClass> {',
+        if (_screenControllerClass != null) '  late final _state = $_screenControllerClass();',
+        for (final f in _screenStateFields) '  $f',
+        '',
+        '  @override',
+        '  void dispose() {',
+        if (_screenControllerClass != null) '    _state.dispose();',
+        for (final d in _screenStateDisposes) '    $d',
+        '    super.dispose();',
+        '  }',
+        '',
+        '  @override',
+        '  Widget build(BuildContext context) {',
+        for (final l in locals) '    $l',
+        '    return $wrappedReturn;',
+        '  }',
+        '}',
+      ],
+      if (!splitIntoDir) ...[
+        for (final d in defs) ...['', d],
+        for (final h in helperDecls) ...['', h],
+        for (final d in animDefs) ...['', d],
+        for (final d in _pureStateDecls) ...['', d],
+        for (final d in dataDecls) ...['', d],
+      ],
+      if (!hasStyles) ...[
+        for (final d in screenVars.declarations()) ...['', d],
+        for (final e in _svgs.entries)
+          if (allParts.any((s) => s.contains(e.value))) ...['', 'const ${e.value} = ${_raw(e.key)};'],
+        for (final e in _images.entries) ...['', "final ${e.value} = base64Decode('${e.key}');"],
+        if (_motion.isNotEmpty) ...[
+          '',
+          '/// Each element\'s transitions, going to a state (and coming back,',
+          '/// where that differs).',
+          'const _motion = <String, Map<String, Timing>>{',
+          for (final e in _motion.entries)
+            "  ${str(_so(e.key))}: {${[for (final m in e.value.entries) "${str(_motionKey(_so(e.key), _sk(m.key)))}: ${_bandTiming(m.value)}"].join(', ')}},",
+          '};',
+        ],
+        ...() {
+          final motionText = [
+            for (final e in _motion.entries)
+              for (final m in e.value.entries) _bandTiming(m.value),
+          ].join(' ');
+          final usedTimings = [
+            for (final t in _timingNames.entries)
+              if (allParts.any((s) => s.contains(t.value)) || motionText.contains(t.value))
+                'const ${t.value} = ${t.key};',
+          ];
+          return [if (usedTimings.isNotEmpty) '', ...usedTimings];
+        }(),
+        if (_anims.isNotEmpty) ...[
+          '',
+          '/// The animations, by element.',
+          'const _animations = <String, CssAnimation>{',
+          for (final e in _anims.entries) '  ${str(_sk(e.key))}: ${e.value},',
+          '};',
+        ],
+      ],
+      '',
+    ].join('\n');
+  }
+
+  static int _estDeclLines(String s) => '\n'.allMatches(s).length + (s.length ~/ 90) + 2;
+
+  static String _camelToSnake(String name) {
+    final clean = name.replaceFirst(RegExp(r'^_+'), '').replaceAll(RegExp(r'[^A-Za-z0-9]'), '');
+    if (clean.isEmpty) return 'section';
+    final s = clean
+        .replaceAllMapped(RegExp(r'([a-z0-9])([A-Z])'), (m) => '${m[1]}_${m[2]}')
+        .replaceAllMapped(RegExp(r'([A-Z]+)([A-Z][a-z])'), (m) => '${m[1]}_${m[2]}')
+        .toLowerCase();
+    return RegExp(r'^[a-z]').hasMatch(s) ? s : 'part_$s';
+  }
+
+  Map<String, List<String>> _partitionPartFiles({
+    required String stem,
+    required List<String> defs,
+    required List<String> animDefs,
+    required List<String> stateDecls,
+    required List<String> dataDecls,
+    required List<String> helperDecls,
+  }) {
+    final usedNames = <String>{stem, '${stem}_styles', 'state', 'animations', 'data', 'helpers'};
+    String claimPart(String base) {
+      var name = base;
+      if (usedNames.add(name)) return '$name.dart';
+      for (var i = 0; ; i++) {
+        final suffix = _StyleSheet._alphaSuffix(i + 1).toLowerCase();
+        name = '${base}_$suffix';
+        if (usedNames.add(name)) return '$name.dart';
+      }
+    }
+
+    String nameForDecl(String decl) {
+      final m = RegExp(r'\bclass\s+_?([A-Za-z][A-Za-z0-9]*)').firstMatch(decl);
+      return m == null ? 'section' : _camelToSnake(m[1]!);
+    }
+
+    final parts = <String, List<String>>{};
+    final groups = <List<String>>[];
+    var cur = <String>[];
+    var curLines = 0;
+    for (final d in defs) {
+      final dLines = _estDeclLines(d);
+      if (cur.isNotEmpty && (curLines + dLines > 280 || (dLines >= 100 && curLines >= 60))) {
+        groups.add(cur);
+        cur = <String>[];
+        curLines = 0;
+      }
+      cur.add(d);
+      curLines += dLines;
+    }
+    if (cur.isNotEmpty) groups.add(cur);
+
+    for (final g in groups) {
+      final base = nameForDecl(g.first);
+      parts[claimPart(base)] = g;
+    }
+    if (stateDecls.isNotEmpty) parts['state.dart'] = stateDecls;
+    if (animDefs.isNotEmpty) parts['animations.dart'] = animDefs;
+    if (dataDecls.isNotEmpty) parts['data.dart'] = dataDecls;
+    if (helperDecls.isNotEmpty) parts['helpers.dart'] = helperDecls;
+    return parts;
+  }
+
+  // ---------------------------------------------------------------- style
+
+  static const _blockTags = {
+    'div', 'p', 'section', 'header', 'footer', 'main', 'nav', 'article', 'aside', 'ul', 'ol', 'form', 'figure', //
+    'figcaption', 'blockquote', 'h1', 'h2', 'h3', 'h4', 'h5', 'h6', 'address', 'dl', 'dt', 'dd', 'fieldset',
+    'hr', 'pre', 'body', 'html', 'details', 'summary', 'dialog', 'menu', 'li',
+  };
+
+  bool _isAbs(Node n) => n['position'] == 'absolute' || n['position'] == 'fixed';
+  bool _isPositioned(Node n) => (n['position'] ?? 'static') != 'static';
+
+  String _display(Node n) {
+    final known = _displays[n];
+    if (known != null) return known;
+    final d = _displayOf(n);
+    _displays[n] = d;
+    return d;
+  }
+
+  /// Whether inline [n] holds a block-level box in flow, as its child or
+  /// through inline boxes in it (CSS 2.1 9.2.1.1). Read off the children's
+  /// own `display`: [_display] of a child asks after its parent's.
+  bool _holdsBlock(Node n) => n.kids.any((k) {
+    if (k is! Node || _isAbs(k) || (k['float'] ?? 'none') != 'none') return false;
+    if (k.pseudo != null && const {null, 'none', 'normal'}.contains(k['content'])) return false;
+    final d = (k['display'] ?? (_blockTags.contains(k.tag) ? 'block' : 'inline')).trim();
+    if (d == 'inline') return _holdsBlock(k);
+    return d.startsWith('list-item') || const {'block', 'flex', 'grid', 'table', 'flow-root'}.contains(d);
+  });
+
+  String _displayOf(Node n) {
+    // A pseudo-element that is there only in some state or range (FORMAT v2)
+    // has `content: none` in the others, or none at all (`normal`).
+    if (n.pseudo != null && const {null, 'none', 'normal'}.contains(n['content'])) return 'none';
+    var d = (n['display'] ?? (_blockTags.contains(n.tag) ? 'block' : 'inline')).trim();
+    if (d.startsWith('list-item')) d = 'block';
+    // An inline box with a block-level box in it is broken round that block
+    // into anonymous blocks (CSS 2.1 9.2.1.1): laid out as a block, its box
+    // is the one the browser reports, the union of its pieces.
+    if (d == 'inline' && n.pseudo == null && _holdsBlock(n)) d = 'block';
+    final p = n.parent;
+    final blockify = (p != null && _isFlexBox(p)) || _isAbs(n) || n == page.root;
+    if (blockify) {
+      d = switch (d) {
+        'inline' || 'inline-block' || 'inline list-item' => 'block',
+        'inline-flex' => 'flex',
+        'inline-grid' => 'grid',
+        '-webkit-inline-box' => '-webkit-box',
+        _ => d,
+      };
+    }
+    return d;
+  }
+
+  bool _isFlexBox(Node n) {
+    final d = _display(n);
+    return d == 'flex' || d == 'inline-flex';
+  }
+
+  bool _hidden(Node n) {
+    for (Node? p = n; p != null; p = p.parent) {
+      if (_display(p) == 'none') return true;
+    }
+    return false;
+  }
+
+  late final Set<String> _labelForIds =
+      _labelForIdsGiven ??
+      _bandCaches?.labelForIds ??
+      {
+        for (final e in _elements)
+          if (e.tag == 'label' && e.attrs['for'] != null) e.attrs['for']!.trim(),
+      };
+
+  /// Whether [n] is a visually hidden (`opacity: 0` or `<= 1px × 1px`) radio or
+  /// checkbox `<input>` that has an associated `<label>` acting as its control.
+  bool _isSrHiddenInput(Node n) {
+    if (options.keys || options.referenceOnly) return false;
+    if (n.tag != 'input') return false;
+    final type = (n.attrs['type'] ?? '').toLowerCase();
+    if (type != 'radio' && type != 'checkbox') return false;
+    final op = double.tryParse((n['opacity'] ?? '1').trim());
+    final w = parseLen(n['width']), h = parseLen(n['height']);
+    final tiny = (w != null && w.isPx && w.px <= 1.5) && (h != null && h.isPx && h.px <= 1.5);
+    final invisible = (op != null && op <= 0.001) || tiny;
+    if (!invisible) return false;
+    for (var p = n.parent; p != null; p = p.parent) {
+      if (p.tag == 'label') return true;
+    }
+    final domId = n.attrs['id']?.trim();
+    if (domId != null && domId.isNotEmpty) {
+      return _labelForIds.contains(domId);
+    }
+    return false;
+  }
+
+  void _containingBlocks() {
+    for (final n in _elements) {
+      if (n == page.root || !_isAbs(n) || _hidden(n) || _isSrHiddenInput(n)) continue;
+      var cb = n.parent;
+      bool auto(String s) => n[s] == null || n[s] == 'auto';
+      final parent = n.parent!;
+      final staticOnly = const ['top', 'right', 'bottom', 'left'].every(auto);
+      if (n['position'] == 'fixed') {
+        cb = page.root;
+      } else if (staticOnly && const {'block', 'flex', 'grid', 'flow-root'}.contains(_display(parent))) {
+        // With every inset `auto` the box stands where it would in its
+        // parent (CSS 2.1 10.3.7, css-flexbox-1 4.1): it is laid out there.
+        cb = parent;
+      } else {
+        while (cb != null && cb != page.root && !_isPositioned(cb)) {
+          cb = cb.parent;
+        }
+      }
+      _absAt.putIfAbsent(cb ?? page.root, () => []).add(n);
+    }
+  }
+
+  double _pxOf(Node n, String p) {
+    final v = n[p];
+    if (v == null) return 0;
+    final l = parseLen(_resolveCh(n, v));
+    if (l == null || l.keyword != null) return 0;
+    if (l.share != null) stats.gap('% $p');
+    return l.px;
+  }
+
+  /// Padding, which a calc() cannot take under 0 (css-values-4 10.12).
+  /// A side that reads the viewport through `clamp()` and the like is also
+  /// Dart for where the widget is built.
+  Edges _padding(Node n) {
+    final x = <String, String>{
+      for (final s in const ['left', 'top', 'right', 'bottom'])
+        if (parseLen(n['padding-$s'])?.dart case final d?) s: d,
+    };
+    return Edges(
+      math.max(0, _pxOf(n, 'padding-left')),
+      math.max(0, _pxOf(n, 'padding-top')),
+      math.max(0, _pxOf(n, 'padding-right')),
+      math.max(0, _pxOf(n, 'padding-bottom')),
+      x: x.isEmpty ? null : x,
+    );
+  }
+
+  /// Margin edges, preserving viewport-dependent Dart expressions (`vw`, `vh`,
+  /// `clamp(...)`) so plain Flutter `Padding` widgets match `FlexCell` across
+  /// viewport widths.
+  Edges _marginEdges(Node n, {double? top, double? bottom, bool skipHorizontal = false}) {
+    Len? len(String s) => parseLen(n['margin-$s']);
+    double mpx(Len? l) {
+      if (l == null || l.keyword != null) return 0;
+      if (l.dart != null) return l.px;
+      return l.px + l.vw * mathViewportWidth + l.vh * mathViewportHeight;
+    }
+
+    final ml = skipHorizontal ? null : len('left');
+    final mr = skipHorizontal ? null : len('right');
+    final mt = len('top');
+    final mb = len('bottom');
+    final mtPx = top ?? mpx(mt);
+    final mbPx = bottom ?? mpx(mb);
+    final x = <String, String>{
+      if (ml != null && ml.isFixed && ml.viewport) 'left': _lenX(ml).render(false),
+      if (mr != null && mr.isFixed && mr.viewport) 'right': _lenX(mr).render(false),
+      if (mt != null && mt.isFixed && mt.viewport && (top == null || (mtPx - mpx(mt)).abs() < 1e-6))
+        'top': _lenX(mt).render(false),
+      if (mb != null && mb.isFixed && mb.viewport && (bottom == null || (mbPx - mpx(mb)).abs() < 1e-6))
+        'bottom': _lenX(mb).render(false),
+    };
+    return Edges(mpx(ml), mtPx, mpx(mr), mbPx, x: x.isEmpty ? null : x);
+  }
+
+  double _borderSide(Node n, String side) {
+    final style = n['border-$side-style'] ?? 'none';
+    if (style == 'none' || style == 'hidden') return 0;
+    return borderWidth(n['border-$side-width']);
+  }
+
+  Edges _border(Node n) {
+    final e = Edges(_borderSide(n, 'left'), _borderSide(n, 'top'), _borderSide(n, 'right'), _borderSide(n, 'bottom'));
+    if (n.id == null || !_collapsedCells.contains(n.id)) {
+      final d = _display(n);
+      if ((d == 'table' || d == 'inline-table') && n['border-collapse'] == 'collapse') {
+        final c = _collapsed(n);
+        return c == null ? e : Edges(c.$1.l / 2, c.$1.t / 2, c.$1.r / 2, c.$1.b / 2);
+      }
+      return e;
+    }
+    // A cell of a `border-collapse: collapse` table has half of each border
+    // it shares in its own box (CSS 2.1 17.6.2): counting full 1px rules per
+    // cell makes each row 0.5px taller than Chrome. The border on an edge is
+    // the widest of the ones that meet there, the cell's or its neighbour's,
+    // row's or table's (17.6.2.1): a rule on the top of each cell is the bottom of the cell
+    // over it too, and half of it is in each.
+    final c = _collapsed(n);
+    return c == null ? e : Edges(c.$1.l / 2, c.$1.t / 2, c.$1.r / 2, c.$1.b / 2);
+  }
+
+  /// The resolved borders of a cell of a collapsed-border table, or of the
+  /// table itself, on each edge, with the box each is from (whose colour
+  /// and style it is drawn in). The table's are its outer cells' (CSS 2.1
+  /// 17.6.2: half of them is in its box).
+  (Edges, Map<String, (Node, String)>)? _collapsed(Node n) {
+    if (_collapsedOf.containsKey(n)) return _collapsedOf[n];
+    return _collapsedOf[n] = _resolveCollapsed(n);
+  }
+
+  final _collapsedOf = <Node, (Edges, Map<String, (Node, String)>)?>{};
+
+  (Edges, Map<String, (Node, String)>)? _resolveCollapsed(Node n) {
+    final d = _display(n);
+    final isTable = d == 'table' || d == 'inline-table';
+    if (isTable ? n['border-collapse'] != 'collapse' : (n.id == null || !_collapsedCells.contains(n.id))) return null;
+    Node? table;
+    if (isTable) {
+      table = n;
+    } else {
+      for (Node? p = n.parent; p != null && table == null; p = p.parent) {
+        final pd = _display(p);
+        if (pd == 'table' || pd == 'inline-table') table = p;
+      }
+    }
+    if (table == null) return null;
+    final rows = _tableRows(table);
+    List<Node> cells(Node tr) => [
+      for (final k in tr.kids)
+        if (k is Node && _display(k) == 'table-cell') k,
+    ];
+    (double, Node?, String) pick(List<(Node?, String)> from) {
+      var best = (0.0, null as Node?, '');
+      for (final (b, side) in from) {
+        if (b == null) continue;
+        final w = _borderSide(b, side);
+        if (w > best.$1) best = (w, b, side);
+      }
+      return best;
+    }
+
+    final src = <String, (Node, String)>{};
+    double put(String side, (double, Node?, String) r) {
+      if (r.$2 != null) src[side] = (r.$2!, r.$3);
+      return r.$1;
+    }
+
+    if (isTable) {
+      if (rows.isEmpty) return null;
+      final first = cells(rows.first), last = cells(rows.last);
+      (double, Node?, String) widest(List<Node> cs, String side) {
+        var best = (0.0, null as Node?, '');
+        for (final c in cs) {
+          final r = _collapsed(c);
+          final w = r?.$1.side(side) ?? 0;
+          final from = r?.$2[side];
+          if (w > best.$1 && from != null) best = (w, from.$1, from.$2);
+        }
+        return best;
+      }
+
+      final t = put('top', widest(first, 'top')), b = put('bottom', widest(last, 'bottom'));
+      final l = put('left', widest(first.take(1).toList(), 'left'));
+      final r = put('right', widest(first.isEmpty ? const [] : [first.last], 'right'));
+      return (Edges(l, t, r, b), src);
+    }
+    final tr = n.parent!;
+    final ri = rows.indexWhere((r) => identical(r, tr));
+    final mine = cells(tr);
+    final ci = mine.indexWhere((c) => identical(c, n));
+    Node? at(int r, int c) {
+      if (r < 0 || r >= rows.length) return null;
+      final cs = cells(rows[r]);
+      return c >= 0 && c < cs.length ? cs[c] : null;
+    }
+
+    Node? group(Node row) => identical(row.parent, table) ? null : row.parent;
+    final g = group(tr);
+    final firstInGroup = ri <= 0 || !identical(group(rows[ri - 1]), g);
+    final lastInGroup = ri < 0 || ri + 1 >= rows.length || !identical(group(rows[ri + 1]), g);
+    final up = ri > 0 ? rows[ri - 1] : null, down = ri >= 0 && ri + 1 < rows.length ? rows[ri + 1] : null;
+    final t = put(
+      'top',
+      pick([
+        (n, 'top'),
+        (at(ri - 1, ci), 'bottom'),
+        (tr, 'top'),
+        (up, 'bottom'),
+        if (firstInGroup) (g, 'top'),
+        if (firstInGroup && up != null) (group(up), 'bottom'),
+        if (ri == 0) (table, 'top'),
+      ]),
+    );
+    final b = put(
+      'bottom',
+      pick([
+        (n, 'bottom'),
+        (at(ri + 1, ci), 'top'),
+        (tr, 'bottom'),
+        (down, 'top'),
+        if (lastInGroup) (g, 'bottom'),
+        if (lastInGroup && down != null) (group(down), 'top'),
+        if (ri == rows.length - 1) (table, 'bottom'),
+      ]),
+    );
+    final l = put(
+      'left',
+      pick([
+        (n, 'left'),
+        (ci > 0 ? mine[ci - 1] : null, 'right'),
+        if (ci == 0) ...[(tr, 'left'), (g, 'left'), (table, 'left')],
+      ]),
+    );
+    final r = put(
+      'right',
+      pick([
+        (n, 'right'),
+        (ci + 1 < mine.length ? mine[ci + 1] : null, 'left'),
+        if (ci == mine.length - 1) ...[(tr, 'right'), (g, 'right'), (table, 'right')],
+      ]),
+    );
+    return (Edges(l, t, r, b), src);
+  }
+
+  /// A table's rows in the order it lays them out: its header group's
+  /// first, its footer group's last (CSS 2.1 17.2).
+  List<Node> _tableRows(Node table) => _rowsOf.putIfAbsent(table, () => _orderRows(table));
+
+  final _rowsOf = <Node, List<Node>>{};
+
+  List<Node> _orderRows(Node table) {
+    final parts = [
+      for (final k in table.kids)
+        if (k is Node && _display(k) != 'none') k,
+    ];
+    final head = parts.where((g) => _display(g) == 'table-header-group').take(1).toList();
+    final foot = parts.where((g) => _display(g) == 'table-footer-group').take(1).toList();
+    final ordered = [
+      ...head,
+      for (final g in parts)
+        if (!head.contains(g) && !foot.contains(g)) g,
+      ...foot,
+    ];
+    return [
+      for (final g in ordered)
+        if (_display(g) == 'table-row')
+          g
+        else
+          for (final k in g.kids)
+            if (k is Node && _display(k) == 'table-row') k,
+    ];
+  }
+
+  /// The ids of the cells of the page's collapsed-border tables ([_border]).
+  final _collapsedCells = <String>{};
+
+  bool _borderBox(Node n) => n['box-sizing'] == 'border-box';
+
+  /// A declared size as the border box's: under `content-box` the padding and
+  /// the border are added (CSS 2.1 10.2, css-sizing-3 3.1).
+  Len? _bb(Node n, String prop, {required bool horizontal}) {
+    final l = parseLen(n[prop] == null ? null : _resolveCh(n, n[prop]!));
+    if (l == null) {
+      if (n[prop] != null) stats.gap('$prop: ${n[prop]}'.split('(').first);
+      return null;
+    }
+    if (l.keyword != null) return l.keyword == 'auto' || l.keyword == 'none' ? null : l;
+    final f = horizontal ? (_padding(n) + _border(n)).h : (_padding(n) + _border(n)).v;
+    // A border box is never thinner than its padding and border: the content
+    // box under it floors at zero (css-sizing-3 3.1; an sr-only link's 1px
+    // with 16px of padding a side is 32px).
+    if (_borderBox(n)) return l.isPx && l.px < f ? Len(f) : l;
+    if (l.dart case final d?) return Len.expr(l.px + f, f == 0 ? d : '$d + ${fmt(f)}');
+    return Len(l.px + f, l.share, l.vw, l.vh);
+  }
+
+  /// Convert a bounded percentage math expression (`width: clamp(120px, 44%, 200px)`)
+  /// into border-box preferred/min/max lengths.
+  ({Len preferred, Len? min, Len? max})? _bbBounded(Node n, String prop, {required bool horizontal}) {
+    final raw = n[prop];
+    if (raw == null) return null;
+    final b = parseBoundedPercentLen(_resolveCh(n, raw));
+    if (b == null) return null;
+    final f = horizontal ? (_padding(n) + _border(n)).h : (_padding(n) + _border(n)).v;
+    Len adjust(Len l) {
+      if (_borderBox(n)) return l.isPx && l.px < f ? Len(f) : l;
+      if (l.dart case final d?) return Len.expr(l.px + f, f == 0 ? d : '$d + ${fmt(f)}');
+      return Len(l.px + f, l.share, l.vw, l.vh);
+    }
+
+    return (
+      preferred: adjust(b.preferred),
+      min: b.min == null ? null : adjust(b.min!),
+      max: b.max == null ? null : adjust(b.max!),
+    );
+  }
+
+  /// HTML §15.5.10: the rendered `<legend>` of a `<fieldset>` (first in-flow
+  /// `<legend>` child) is shrink-to-fit (`fit-content`) when `width: auto`.
+  bool _isRenderedLegend(Node n) {
+    if (n.tag != 'legend') return false;
+    final p = _boxParent(n);
+    if (p == null || p.tag != 'fieldset') return false;
+    for (final k in _inFlow(p)) {
+      if (k is Node && k.tag == 'legend') return identical(k, n);
+    }
+    return false;
+  }
+
+  double? _num(String? v) => v == null ? null : double.tryParse(v.trim());
+
+  bool _clips(Node n) {
+    bool c(String? v) => v != null && v != 'visible';
+    return c(n['overflow-x']) || c(n['overflow-y']) || c(n['overflow']);
+  }
+
+  // ---------------------------------------------------------------- boxes
+
+  /// The element's border box, keyed, moved by `position: relative`. Its
+  /// parent adds what places it (FlexCell, Positioned, Expanded).
+  X _box(Node n, Ctx ctx, {bool frame = false}) {
+    if (_bandCaches == null) return _buildBox(n, ctx, frame);
+    return _cachedBox(n, (ctx.parent, ctx.tightW, ctx.tightH, ctx.fillW, frame), () => _buildBox(n, ctx, frame));
+  }
+
+  X _buildBox(Node n, Ctx ctx, bool frame) {
+    final was = _useNode;
+    _useNode = n;
+    final X box;
+    try {
+      box = _closedOrBox(n, ctx, frame: frame);
+    } finally {
+      _useNode = was;
+    }
+    final sized = _tableWidth(n, box);
+    if (!(_Flex._lifts[n] ?? false)) return sized;
+    // Painted with its line's positioned layer, out of the item round it.
+    _usesCssBox = true;
+    return _cssBox(Call('Lifted', named: {'child': sized}), 'a stacking context painted over a later flex item');
+  }
+
+  X _closedOrBox(Node n, Ctx ctx, {bool frame = false}) {
+    final box = _boxOf(n, ctx, frame: frame);
+    if (!_inClosedDetails(n)) return box;
+    // Laid out in the room it would have, at no height, and not drawn.
+    return Call(
+      'SizedBox',
+      named: {
+        'height': nx(0),
+        'child': Call(
+          'OverflowBox',
+          named: {
+            'alignment': const Lit('Alignment.topLeft'),
+            'maxHeight': const Lit('double.infinity'),
+            'child': Call('Offstage', named: {'child': box}),
+          },
+        ),
+      },
+    );
+  }
+
+  // A block container can export a baseline from an in-flow line or a
+  // block child with its own baseline set (CSS Align 3 §9.1). An empty
+  // flex or grid container contributes none. A FlexLine used to lay out
+  // normal flow would otherwise synthesize one from its first child.
+  bool _withoutFlowBaseline(Node n) {
+    if (_Flow._replacedTags.contains(n.tag) || n.control != null) return false;
+    final display = _display(n);
+    final kids = _inFlow(n);
+    if (display == 'flex' || display == 'grid') return kids.isEmpty;
+    if (display != 'block' && display != 'flow-root') return false;
+    return kids.every((k) {
+      if (k is Run) return k.text.trim().isEmpty && (n.text?['white-space'] ?? 'normal') == 'normal';
+      final c = k as Node;
+      return _floated(c) || (!_inlineLike(c) && _withoutFlowBaseline(c));
+    });
+  }
+
+  /// Whether [n] is there for a screen reader alone, in every band and
+  /// state: the `sr-only` pattern -- out of the flow, a pixel square,
+  /// clipped to nothing -- round text and nothing else.
+  bool _srOnly(Node n) {
+    if (n.kids.any((k) => k is Node)) return false;
+    for (final s in _everyStyle(n)) {
+      if (s['position'] != 'absolute' || s['width'] != '1px' || s['height'] != '1px') return false;
+      if (s['overflow-x'] != 'hidden' && s['overflow-x'] != 'clip') return false;
+      final nothing = RegExp(r'^rect\(0(px)?,? 0(px)?,? 0(px)?,? 0(px)?\)$').hasMatch(s['clip'] ?? '');
+      if (!nothing && s['clip-path'] != 'inset(50%)') return false;
+    }
+    return true;
+  }
+
+  /// Whether [n] is what a `details` that is not open holds past its
+  /// summary: laid out where it would be, under the summary, and taking no
+  /// room and drawing nothing (html 4.11.1; Chrome's slot for it is
+  /// `content-visibility: hidden`, and measures it there). Without this check,
+  /// closed `<details>` children would lay out and inflate the box height.
+  bool _inClosedDetails(Node n) {
+    final p = n.parent;
+    if (p == null || p.tag != 'details' || p.attrs.containsKey('open')) return false;
+    for (final k in p.kids) {
+      if (k is Node && k.tag == 'summary') return !identical(k, n);
+    }
+    return true;
+  }
+
+  X _boxOf(Node n, Ctx ctx, {bool frame = false}) {
+    stats.elements++;
+    if (_srOnly(n)) {
+      // Read out, not drawn: its text as a label on an empty box of its
+      // size, where it is.
+      final label = _textOf(n).replaceAll(RegExp(r'\s+'), ' ').trim();
+      final box = Call(
+        'SizedBox',
+        named: {
+          'key': options.keys && n.id != null ? Call('Key', pos: [Lit(str(n.id!))]) : null,
+          'width': nx(_bb(n, 'width', horizontal: true)?.px ?? 1),
+          'height': nx(_bb(n, 'height', horizontal: false)?.px ?? 1),
+        },
+      );
+      if (label.isEmpty) return box;
+      return Call('Semantics', named: {'label': Lit(str(label)), 'child': box}, ctorConst: false);
+    }
+    final tag = n.tag;
+    final pad = _padding(n), bor = _border(n);
+    final w = frame ? null : _bb(n, 'width', horizontal: true);
+    final h = frame ? null : (_bb(n, 'height', horizontal: false) ?? _svgHeightAttr(n));
+    final tightW =
+        ctx.tightW ||
+        (w?.isPx ?? false) ||
+        (!options.referenceOnly &&
+            ((w?.isFixed ?? false) ||
+                (ctx.parent != Parent.flexLine &&
+                    ctx.fillW &&
+                    (w == null || w.isAuto || _isFullWidthShare(n)))));
+    final tightH = ctx.tightH || (h?.isPx ?? false);
+    final display = _display(n);
+
+    final cascade = n.id == null ? null : _cascadePlan?[n.id!];
+    Call? cascadeMerge;
+    final prevTextBase = _textBase;
+    final prevTextBaseKey = _textBaseKey;
+    if (cascade != null && _textBase != null) {
+      if (_pushCascadeTextBase(n, cascade) case (final mergeStyle, final nextBase, final nextKey)) {
+        cascadeMerge = mergeStyle;
+        _textBase = nextBase;
+        _textBaseKey = nextKey;
+      }
+    }
+
+    X? content;
+    X? body;
+    var replaced = false;
+    double? natW, natH;
+    final _Sizes sizes;
+    try {
+      if (tagHooks.contains(tag)) {
+        // The OS draws these, or the app: a placeholder of their height,
+        // nothing inside.
+        stats.placeholders++;
+        replaced = true;
+        natH = h != null && h.isPx ? h.px : (_staticHeight(n) ?? (tag == 'status-bar' ? options.statusBarHeight : 0));
+      } else if (tag == 'icon') {
+        // An icon of the design's set: a placeholder of its size.
+        stats.placeholders++;
+        replaced = true;
+        final rawSize = {...n.attrs, ...n.hookAttrs}['size'];
+        natW = natH = px(rawSize) ?? double.tryParse(rawSize ?? '') ?? 24;
+      } else if (tag == 'svg') {
+        replaced = true;
+        (natW, natH) = _svgSize(n);
+        content = _svg(n);
+      } else if (tag == 'img') {
+        replaced = true;
+        content = _image(n);
+        if (_natural[n] case (final nw, final nh, _)) (natW, natH) = (nw, nh);
+        if (content case final Call c when c.name == 'Image' || c.name == 'Image.memory') content = _snappedPicture(n, c);
+        // A replaced box's content is clipped to the curve inside its border
+        // (css-backgrounds-3 5.3).
+        final r = content == null ? null : _innerRadius(n, _border(n));
+        if (r != null) content = Call('ClipRRect', named: {'borderRadius': r, 'child': content});
+      } else if (_controlLine(n) case final line?) {
+        content = line;
+      } else if (display == 'flex' || display == 'inline-flex') {
+        // `Parent.flexLine` skips `_sized`'s `SizedBox(height: ...)` and queries
+        // intrinsic height under unbounded constraints, so never emit vertical
+        // `Spacer`/`Expanded` when `ctx.parent == Parent.flexLine`. An auto-width
+        // `inline-flex` box is shrink-to-fit, not stretched to a tight width.
+        final finiteH = ctx.parent != Parent.flexLine && ((h != null && h.isFixed) || ((h == null || h.isAuto) && ctx.tightH));
+        final flexTightW = display == 'inline-flex' && (w == null || w.isAuto) ? false : tightW;
+        content = _flex(
+          n,
+          Ctx(ctx.parent == Parent.flexLine ? Parent.flexLine : Parent.root, tightW: flexTightW, tightH: finiteH),
+        );
+      } else if (display == 'grid' || display == 'inline-grid') {
+        content = _grid(n);
+      } else if (display == 'table' || display == 'inline-table') {
+        content = _table(n, tightW: tightW);
+      } else {
+        content = _flow(n, tightW: tightW, tightH: tightH);
+        if (content != null && _onBaseline(n) && _withoutFlowBaseline(n)) {
+          content = Call('IgnoreBaseline', named: {'child': content});
+        }
+        // A cell's content moves inside the cell, which fills its row: the
+        // table says how far (`vertical-align`, CSS 2.1 17.5.3).
+        if (display == 'table-cell') {
+          if (ctx.parent != Parent.column) {
+            content = Call('TableShift', named: {'child': content});
+          } else if (content != null) {
+            final va = n['vertical-align'] ?? 'middle';
+            final ma = switch (va) {
+              'top' => null,
+              'bottom' => 'MainAxisAlignment.end',
+              _ => 'MainAxisAlignment.center',
+            };
+            final isPlainText = content is Call && (content.name == 'Text' || content.name == 'Text.rich');
+            if (ma != null || !isPlainText) {
+              content = Call(
+                'Column',
+                named: {
+                  'mainAxisSize': const Lit('MainAxisSize.min'),
+                  'mainAxisAlignment': ma == null ? null : Lit(ma),
+                  'crossAxisAlignment': const Lit('CrossAxisAlignment.stretch'),
+                  'children': ListX([content]),
+                },
+              );
+            }
+          }
+        }
+      }
+
+      // Percentage margins and padding (CSS 2.1 8.3, 8.4).
+      content = _sharesRoom(n, content, display: display, width: w, replaced: replaced);
+
+      sizes = _sizesOf(n, w, h, replaced: replaced, frame: frame, natW: natW, natH: natH);
+
+      // The padding box: the border inside, then the clip, the absolutely
+      // positioned children's Stack, the padding and the content.
+      final abs = tagHooks.contains(tag)
+          ? const <Node>[]
+          : [
+              for (final a in _absAt[n] ?? const <Node>[])
+                if (!_placedByParent(a)) a,
+            ];
+      final clip = _clips(n) && !replaced;
+      content = _sizedContent(n, ctx, content, sizes, replaced: replaced, inset: pad + bor);
+      body = content;
+      if (replaced && content == null) {
+        // The size says it all; what the phone or the app draws there is a
+        // slot for it, a plain stand-in until the app sets it
+        // (placeholders.dart).
+        if (_slot(n) case final slot?) body = slot;
+      } else if (abs.isEmpty && !clip) {
+        if (!(pad + bor).isZero) body = _pad(pad + bor, body);
+      } else {
+        // A flow with nothing in it is no widget: the Stack takes the size of
+        // a box of a set width and height, and elsewhere is as wide as the
+        // room and as tall as the padding.
+        final emptyFlow =
+            body is Call && body.name == 'FlexLine' && (body.named['children'] as ListX?)?.items.isEmpty == true;
+        final sized = w != null && w.isFixed && h != null && h.isFixed && ctx.parent != Parent.flexLine;
+        // As wide as the room, where there is one; a box that shrinks to fit
+        // (no room across: an absolutely positioned box of auto width, a
+        // float) has no content to be as wide as, so it is 0 wide (CSS 2.1
+        // 10.3.5, 10.3.7). [LimitedBox] caps only an unbounded width.
+        if (emptyFlow) {
+          body = abs.isEmpty
+              ? Call(
+                  'LimitedBox',
+                  named: {
+                    'maxWidth': nx(0),
+                    'child': Call('SizedBox', named: {'width': const Lit('double.infinity')}),
+                  },
+                )
+              : null;
+        }
+        if (!pad.isZero && (body != null || abs.isEmpty)) body = _pad(pad, body);
+        final flow = body;
+        if (abs.isNotEmpty) {
+          final sorted = [...abs]
+            ..sort((a, b) {
+              final z = _z(a).compareTo(_z(b));
+              return z != 0 ? z : _order[a]!.compareTo(_order[b]!);
+            });
+          // `position: fixed` is placed in the viewport (CSS 2.1 10.1), which
+          // at no scroll is the top of the page, as wide and as tall as the
+          // window.
+          bool isFixed(Node a) => a['position'] == 'fixed';
+          final fixed = sorted.where(isFixed).toList();
+          final liftFixed = identical(n, page.root) && _liftedRootFixed != null && fixed.isNotEmpty;
+          if (liftFixed) {
+            for (final a in fixed) {
+              _liftedRootFixed!.add(_positioned(a, n));
+            }
+          }
+          final nonFixed = sorted.where((a) => !isFixed(a)).toList();
+          if (fixed.isNotEmpty && !liftFixed) _usesCssBox = true;
+          if (nonFixed.isNotEmpty || (fixed.isNotEmpty && !liftFixed)) {
+            body = Call(
+              'Stack',
+              named: {
+                'clipBehavior': const Lit('Clip.none'),
+                'fit': const Lit('StackFit.passthrough'),
+                'children': ListX([
+                  for (final a in nonFixed.where((a) => _z(a) < 0 || _underFlow(n, a))) _positioned(a, n),
+                  body ?? Call('SizedBox.shrink'),
+                  for (final a in nonFixed.where((a) => _z(a) >= 0 && !_underFlow(n, a))) _positioned(a, n),
+                  if (fixed.isNotEmpty && !liftFixed)
+                    Call(
+                      'Positioned',
+                      named: {
+                        'left': const Lit('0'),
+                        'top': const Lit('0'),
+                        'right': const Lit('0'),
+                        'height': const Lit('MediaQuery.sizeOf(context).height', k: false),
+                        'child': Call(
+                          'FixedLayer',
+                          named: {
+                            'child': Call(
+                              'Stack',
+                              named: {
+                                'clipBehavior': const Lit('Clip.none'),
+                                'children': ListX([for (final a in fixed) _positioned(a, n)]),
+                              },
+                            ),
+                          },
+                        ),
+                      },
+                      ctorConst: false,
+                    ),
+                ]),
+              },
+            );
+            if (flow == null && !sized) {
+              body = Call(
+                'SizedBox',
+                named: {
+                  'width': emptyFlow ? const Lit('double.infinity') : nx(pad.l + pad.r),
+                  'height': nx(pad.t + pad.b),
+                  'child': body,
+                },
+              );
+              if (emptyFlow) body = Call('LimitedBox', named: {'maxWidth': nx(pad.l + pad.r), 'child': body});
+            }
+          }
+        }
+        if (clip) body = _clip(n, bor, _scroller(n, body ?? Call('SizedBox')));
+        if (!bor.isZero) body = _pad(bor, body);
+      }
+    } finally {
+      _textBase = prevTextBase;
+      _textBaseKey = prevTextBaseKey;
+    }
+    if (cascadeMerge != null && body != null) {
+      body = Call('DefaultTextStyle.merge', named: {'style': cascadeMerge, 'child': body}, ctorConst: false);
+    }
+
+    // Paint; a placeholder paints nothing.
+    final placeholder = replaced && content == null && tagHooks.contains(tag);
+    final backdrop = placeholder ? null : _filterParts(n['backdrop-filter']);
+    final decos = placeholder ? const <X>[] : _decorations(n, bor, shadows: backdrop == null);
+    if (body != null && (decos.isNotEmpty || backdrop != null)) {
+      // Where the element's paint ends and its content begins: a widget of
+      // its own if the paint layers leave the content too deep.
+      final inner = Ref(body, hint: '${_hint(n)}Body', forced: false, id: n.id ?? '', extractable: false);
+      _refs.add(inner);
+      _refNode[inner] = n;
+      body = inner;
+    }
+    body = _decorated(n, decos, body);
+    final mask = _maskGradient(n);
+    // An element filter and outer shadows are applied around the backdrop.
+    final maskInBackdrop =
+        mask != null && backdrop != null && (n['filter'] ?? 'none') == 'none' && (n['box-shadow'] ?? 'none') == 'none';
+    if (backdrop != null) {
+      // What is behind the box, filtered inside its border box (filter
+      // effects 2, backdrop-filter), under its own paint; the shadows are
+      // outside the clip.
+      final (radius, _) = _radius(n);
+      if (maskInBackdrop) body = _masked(mask, body ?? Call('SizedBox'), inBackdrop: true);
+      // Filter Effects 2 §2.1 clips the filtered backdrop to the border
+      // box before painting the element. Its descendants can overflow.
+      final separateContent = body != null && mask == null && n.elementKids.isNotEmpty && !_clips(n);
+      final filtered = _paintBackdrop(n, backdrop, separateContent ? null : body);
+      final clipped = radius == null
+          ? Call('ClipRect', named: {'child': filtered})
+          : Call('ClipRRect', named: {'borderRadius': radius, 'child': filtered});
+      body = separateContent
+          ? Call('Stack', named: {
+              'clipBehavior': const Lit('Clip.none'),
+              'fit': const Lit('StackFit.passthrough'),
+              'children': ListX([Call('Positioned.fill', named: {'child': clipped}), body]),
+            })
+          : clipped;
+      body = _shadowsRound(n, radius, body);
+    }
+
+    if (_holdsSticky(n) && !_scrolls(n)) {
+      // The containing block of the sticky children: the content box.
+      final inset = pad + bor;
+      _usesCssBox = true;
+      body = Call(
+        'StickyBlock',
+        named: {'inset': inset.isZero ? null : _insets(inset), 'child': body ?? Call('SizedBox')},
+      );
+    }
+
+    // A layout containment box has no baseline for its parent to align
+    // with, even when its content supplies one (CSS Containment 2 §3.2).
+    final containment = n['contain'];
+    if (body != null &&
+        containment != null &&
+        containment.split(' ').any((v) => v == 'layout' || v == 'strict' || v == 'content')) {
+      body = Call('IgnoreBaseline', named: {'child': body});
+    }
+    X drawn = _sized(n, ctx, body, sizes, replaced: replaced, inset: pad + bor);
+
+    drawn = _keywordWidth(n, ctx, drawn, sizes);
+
+    final blend = _mixMode(n['mix-blend-mode']) ??
+        (n['isolation'] == 'isolate' && _containsBlend(n) ? 'srcOver' : null);
+    final filter = _elementFilter(n['filter']);
+    if (filter != null) {
+      if (blend != null) {
+        drawn = Call('CanvasFiltered', named: {'imageFilter': filter.$1, 'child': drawn});
+      } else {
+        drawn = filter.$2
+            ? Call('ImageFiltered', named: {'imageFilter': filter.$1, 'child': drawn})
+            : Call('ColorFiltered', named: {'colorFilter': filter.$1, 'child': drawn});
+      }
+    }
+
+    if (_polygonClip(n['clip-path']) case final clipper?) {
+      drawn = Call('ClipPath', named: {'clipper': clipper, 'child': drawn});
+    } else if (_insetClip(n['clip-path'], drawn) case final clipped?) {
+      drawn = clipped;
+    }
+    if (mask != null && !maskInBackdrop) drawn = _masked(mask, drawn);
+
+    final opacity = _num(n['opacity']);
+    if (blend != null) {
+      _usesCssBox = true;
+      drawn = Call('Blend', named: {'mode': Lit('BlendMode.$blend'), 'opacity': nx(opacity ?? 1), 'child': drawn});
+    } else if (opacity != null && opacity < 1 || _changes(n, 'opacity')) {
+      drawn = Call('Opacity', named: {'opacity': nx(opacity ?? 1), 'child': drawn});
+    }
+
+    X out = drawn;
+    if (options.keys && n.id != null) {
+      if (out case final Call c when !c.named.containsKey('key')) {
+        out = c.withFirst('key', Call('Key', pos: [Lit(str(n.id!))]));
+      } else {
+        out = Call('KeyedSubtree', named: {'key': Call('Key', pos: [Lit(str(n.id!))]), 'child': out});
+      }
+    }
+
+    out = _transform(n, out);
+
+    // `position: relative` moves what is painted, not the room (CSS 2.1 9.4.3).
+    if (n['position'] == 'relative') {
+      final dx = _offset(n, 'left', 'right'), dy = _offset(n, 'top', 'bottom');
+      if (dx != 0 || dy != 0) {
+        out = Call(
+          'Transform.translate',
+          named: {
+            'offset': Call('Offset', pos: [nx(dx), nx(dy)]),
+            'child': out,
+          },
+          ctorConst: false,
+        );
+      }
+    }
+    if (options.names && n.name != null && n.name!.trim().isNotEmpty) {
+      out = Named(n.name!, out);
+    }
+    var wrapped = _ownerOf(n, _tapOf(n, out));
+    if ((options.webLinks || _hasTargetPseudo) &&
+        n.attrs['id'] != null &&
+        n.attrs['id']!.isNotEmpty &&
+        _fragmentTargets.contains(n.attrs['id'])) {
+      wrapped = Call('HtmlAnchorTarget', named: {'id': Lit(str(n.attrs['id']!)), 'child': wrapped});
+    }
+    var result = _candidate(n, wrapped);
+    // `position: sticky` (css-position-3 3.4): laid out in the flow, drawn
+    // shifted to stay inside the scrollport less its insets, and never out
+    // of its containing block (the parent, a StickyBlock). Keep `Sticky` as
+    // the outermost render box of the sticky element so parent layout boxes
+    // (e.g. `SizedBox(width: 248)`) never clip its shifted hit-test region.
+    if (n['position'] == 'sticky') {
+      X? inset(String side) {
+        final l = parseLen(n[side]);
+        return l == null || l.keyword != null || l.share != null ? null : nx(l.px);
+      }
+
+      X? share(String side) {
+        final l = parseLen(n[side]);
+        return l == null || l.keyword != null || l.share == null ? null : nx(l.share!);
+      }
+
+      final m = Edges(
+        _pxOf(n, 'margin-left'),
+        _pxOf(n, 'margin-top'),
+        _pxOf(n, 'margin-right'),
+        _pxOf(n, 'margin-bottom'),
+      );
+      final sides = {
+        'top': inset('top'),
+        'right': inset('right'),
+        'bottom': inset('bottom'),
+        'left': inset('left'),
+        'topShare': share('top'),
+        'rightShare': share('right'),
+        'bottomShare': share('bottom'),
+        'leftShare': share('left'),
+      };
+      if (sides.values.any((v) => v != null)) {
+        _usesCssBox = true;
+        result = Call(
+          'Sticky',
+          named: {
+            ...sides,
+            'margin': m.isZero ? null : _insets(m, prop: 'margin'),
+            'child': result,
+          },
+        );
+      }
+    }
+    return result;
+  }
+
+  /// Wraps [x] with [wrap] while keeping any outermost `Sticky` outside
+  /// layout-constraining boxes (`SizedBox`, `Padding`, `Align`, `IntrinsicWidth`)
+  /// so `RenderSticky.hitTest` is never clipped once scrolled past its layout height.
+  static X _wrapInsideSticky(X x, X Function(X inner) wrap) {
+    if (x is Call && x.name == 'Sticky' && x.named['child'] != null) {
+      return Call(
+        'Sticky',
+        pos: x.pos,
+        named: {...x.named, 'child': wrap(x.named['child']!)},
+        ctorConst: x.ctorConst,
+      )..why = x.why;
+    }
+    return wrap(x);
+  }
+
+  /// Element `id`s targeted by in-page `#fragment` links on this page.
+  late final Set<String> _fragmentTargets =
+      _bandCaches?.fragmentTargets ??
+      {
+        for (final e in _elements)
+          if (e.tag == 'a')
+            if (e.attrs['href'] case final h? when h.startsWith('#') && h.length > 1) h.substring(1),
+      };
+
+  Node? _enclosingForm(Node n) {
+    final formId = n.attrs['form']?.trim();
+    if (formId != null && formId.isNotEmpty) {
+      for (final e in _elements) {
+        if (e.tag == 'form' && e.attrs['id'] == formId) return e;
+      }
+    }
+    for (var p = n.parent; p != null; p = p.parent) {
+      if (p.tag == 'form') return p;
+    }
+    return null;
+  }
+
+  Map<String, String> _staticFormFields(Node form, Node submitter) {
+    final fields = <String, String>{};
+    void walk(Node cur) {
+      if (cur.attrs.containsKey('disabled')) return;
+      final name = cur.attrs['name'];
+      if (name != null && name.isNotEmpty) {
+        if (cur.tag == 'input') {
+          final type = (cur.attrs['type'] ?? 'text').toLowerCase();
+          if (type == 'checkbox' || type == 'radio') {
+            if (cur.attrs.containsKey('checked')) fields[name] = cur.attrs['value'] ?? 'on';
+          } else if (type != 'submit' && type != 'button' && type != 'reset' && type != 'image') {
+            fields[name] = cur.attrs['value'] ?? '';
+          }
+        } else if (cur.tag == 'textarea') {
+          fields[name] = _textOf(cur);
+        } else if (cur.tag == 'select') {
+          String? chosen;
+          for (final opt in cur.elementKids) {
+            if (opt.tag == 'option' && opt.attrs.containsKey('selected')) {
+              chosen = opt.attrs['value'] ?? _textOf(opt);
+              break;
+            }
+          }
+          chosen ??= cur.elementKids
+              .where((o) => o.tag == 'option')
+              .map((o) => o.attrs['value'] ?? _textOf(o))
+              .firstOrNull;
+          if (chosen != null) fields[name] = chosen;
+        }
+      }
+      for (final k in cur.elementKids) {
+        walk(k);
+      }
+    }
+
+    walk(form);
+    final subName = submitter.attrs['name'];
+    if (subName != null && subName.isNotEmpty) {
+      fields[subName] = submitter.attrs['value'] ?? '';
+    }
+    return fields;
+  }
+
+  /// [out] with what activating [n] does: typed [HtmlLink] for `<a href>` and
+  /// form submit controls (Decision 9), or [GestureDetector] for other controls.
+  X _tapOf(Node n, X out) {
+    if (n.attrs.containsKey('disabled')) return out;
+    final s = n.id == null ? null : _owned[n.id];
+    if (s != null && s.any((t) => t == 'checked' || t == 'not(:checked)')) return out;
+
+    final ariaLabel = n.attrs['aria-label']?.trim();
+    final labelArg = ariaLabel != null && ariaLabel.isNotEmpty ? Lit(str(ariaLabel)) : null;
+
+    if (n.tag == 'a' && n.attrs.containsKey('href')) {
+      final href = (n.attrs['href'] ?? '').trim();
+      final toggles = n.id != null && options.states ? _toggles[n.id] : null;
+      X? toggleCall;
+      if (toggles != null && toggles.isNotEmpty) {
+        _usesStates = true;
+        final t = toggles.first;
+        toggleCall = Call(
+          'CssStates.activate',
+          pos: [const Lit('context'), Lit(str(_sk(t.key)))],
+          named: {
+            if (t.group != null) 'group': Lit(str(t.group!)),
+            if (t.action != 'toggle') 'action': Lit(str(t.action)),
+          },
+          ctorConst: false,
+        );
+      }
+      final keepWebLink = options.webLinks || (_hasTargetPseudo && href.startsWith('#') && href.length > 1);
+      if (!keepWebLink) {
+        final hasRoute = href.isNotEmpty && href != '#' && !href.toLowerCase().startsWith('javascript:');
+        final X tapAction;
+        if (hasRoute && toggleCall != null) {
+          tapAction = Lit('() { ${toggleCall.render(false)}; RouteScope.go(context, ${str(href)}); }', k: false);
+        } else if (hasRoute) {
+          tapAction = Fn('', Call('RouteScope.go', pos: [const Lit('context'), Lit(str(href))], ctorConst: false));
+        } else if (toggleCall != null) {
+          tapAction = Fn('', toggleCall);
+        } else {
+          tapAction = Tap(n.id ?? '', _tapName(n));
+        }
+        return Call(
+          'MouseRegion',
+          named: {
+            'cursor': const Lit('SystemMouseCursors.click'),
+            'opaque': const Lit('false'),
+            'child': Call(
+              'GestureDetector',
+              named: {'behavior': const Lit('HitTestBehavior.translucent'), 'onTap': tapAction, 'child': out},
+              ctorConst: false,
+            ),
+          },
+          ctorConst: false,
+        );
+      }
+      final target = n.attrs['target']?.trim();
+      final referrerPolicy = n.attrs['referrerpolicy']?.trim();
+      final hasDownload = n.attrs.containsKey('download');
+      final rel = n.attrs['rel']?.trim();
+      final req = Call(
+        'HtmlRequest.link',
+        named: {
+          'uri': Lit(str(n.attrs['href'] ?? '')),
+          if (target != null && target.isNotEmpty) 'target': Lit(str(target)),
+          if (referrerPolicy != null && referrerPolicy.isNotEmpty) 'referrerPolicy': Lit(str(referrerPolicy)),
+          if (hasDownload) 'download': Lit(str(n.attrs['download'] ?? '')),
+          if (rel != null && rel.isNotEmpty) 'rel': Lit(str(rel)),
+        },
+      );
+      final onTap = toggleCall == null ? null : Fn('', toggleCall);
+      return Call(
+        'HtmlLink',
+        named: {'request': req, if (labelArg != null) 'label': labelArg, if (onTap != null) 'onTap': onTap, 'child': out},
+        ctorConst: onTap == null,
+      );
+    }
+
+    // Non-link elements with real HTML5/ARIA toggle behavior are wrapped by
+    // StateToggle in `_ownerOf`; do not place a dead GestureDetector inside.
+    if (n.id != null && options.states && (_toggles[n.id]?.isNotEmpty ?? false)) return out;
+
+    final isFormSubmit =
+        (n.tag == 'input' && const {'submit', 'image'}.contains((n.attrs['type'] ?? '').toLowerCase())) ||
+        (n.tag == 'button' && (n.attrs['type'] == null || n.attrs['type']!.toLowerCase() == 'submit'));
+    if (isFormSubmit) {
+      final form = _enclosingForm(n);
+      if (form != null) {
+        final action = (n.attrs['formaction'] ?? form.attrs['action'] ?? '').trim();
+        if (!options.webLinks) {
+          if (action.isNotEmpty && action != '#') {
+            return Call(
+              'MouseRegion',
+              named: {
+                'cursor': const Lit('SystemMouseCursors.click'),
+                'opaque': const Lit('false'),
+                'child': Call(
+                  'GestureDetector',
+                  named: {
+                    'behavior': const Lit('HitTestBehavior.translucent'),
+                    'onTap': Fn('', Call('RouteScope.go', pos: [const Lit('context'), Lit(str(action))], ctorConst: false)),
+                    'child': out,
+                  },
+                  ctorConst: false,
+                ),
+              },
+              ctorConst: false,
+            );
+          }
+          return Call('GestureDetector', named: {'onTap': Tap(n.id ?? '', _tapName(n)), 'child': out}, ctorConst: false);
+        }
+        final method = (n.attrs['formmethod'] ?? form.attrs['method'] ?? 'GET').trim().toUpperCase();
+        final target = (n.attrs['formtarget'] ?? form.attrs['target'])?.trim();
+        final referrerPolicy = form.attrs['referrerpolicy']?.trim();
+        final enctype = (n.attrs['formenctype'] ?? form.attrs['enctype'])?.trim();
+        final fields = _staticFormFields(form, n);
+        final req = Call(
+          'HtmlRequest.form',
+          named: {
+            'uri': Lit(str(n.attrs['formaction'] ?? form.attrs['action'] ?? '')),
+            if (method.isNotEmpty && method != 'GET') 'method': Lit(str(method)),
+            if (target != null && target.isNotEmpty) 'target': Lit(str(target)),
+            if (referrerPolicy != null && referrerPolicy.isNotEmpty) 'referrerPolicy': Lit(str(referrerPolicy)),
+            if (enctype != null && enctype.isNotEmpty) 'enctype': Lit(str(enctype)),
+            if (fields.isNotEmpty)
+              'fields': MapX(fields.keys.toList(), [for (final v in fields.values) Lit(str(v))]),
+          },
+        );
+        return Call('HtmlLink', named: {'request': req, if (labelArg != null) 'label': labelArg, 'child': out});
+      }
+    }
+
+    if (n.tag == 'select' && !options.referenceOnly && !n.attrs.containsKey('disabled')) {
+      if (_selectOptions(n) case (final opts, final initIdx)) {
+        return Call(
+          'HtmlSelect',
+          named: {
+            'options': ListX([for (final o in opts) Lit(str(o))]),
+            if (initIdx != 0) 'initialIndex': Lit('$initIdx'),
+            'child': out,
+          },
+          ctorConst: false,
+        );
+      }
+    }
+
+    final taps = switch (n.tag) {
+      'button' || 'summary' => true,
+      'input' => const {'button', 'submit', 'reset', 'image'}.contains(n.attrs['type']),
+      _ => const {'button', 'link', 'tab', 'menuitem', 'option'}.contains(n.attrs['role']),
+    };
+    if (!taps) return out;
+    return Call('GestureDetector', named: {'onTap': Tap(n.id ?? '', _tapName(n)), 'child': out}, ctorConst: false);
+  }
+
+  /// The name of what a tap on [n] does where a widget takes it: an owner of
+  /// states as its id is (`buyId`, `onBuy`), else for what the page calls
+  /// it, else `onTap`.
+  String _tapName(Node n) {
+    final owner = n.id == null || options.keys || !_ownerSet.contains(_so(n.id!)) ? null : _so(n.id!);
+    final name = owner?.replaceFirst(RegExp(r'\d+$'), '') ?? _stableName(n);
+    return 'on${_cap(name ?? 'tap')}';
+  }
+
+  /// The slot a placeholder's box holds (placeholders.dart).
+  Call? _slot(Node n) {
+    final a = {...n.attrs, ...n.hookAttrs};
+    final color = a['color'] == null ? null : _color(a['color']);
+    switch (n.tag) {
+      case 'tab-bar':
+        usesTabBar = true;
+        final on = int.tryParse(a['on'] ?? '') ?? 0;
+        return Call('TabBarSlot', named: {'selected': on == 0 ? null : Lit('$on')});
+      case 'status-bar':
+        return Call('StatusBarSlot', named: {'color': color});
+      case 'home-indicator':
+        return Call('HomeIndicatorSlot', named: {'color': color});
+      case 'icon':
+        final rawSize = a['size'];
+        final iconSize = px(rawSize) ?? double.tryParse(rawSize ?? '') ?? 24;
+        final iconWeight = double.tryParse(a['weight'] ?? '');
+        return Call(
+          'IconSlot',
+          pos: [Lit(str(a['name'] ?? ''))],
+          named: {
+            'size': nx(iconSize),
+            'color': color,
+            'weight': iconWeight == null || iconWeight == 2 ? null : nx(iconWeight),
+          },
+        );
+    }
+    return null;
+  }
+
+  /// The height a box comes to from what it states, without laying it out:
+  /// its own height, else its children's (stacked down a column, the
+  /// tallest across a row) and its frame. Null where text or a share
+  /// decides it. Only for the placeholders of the tag hooks.
+  double? _staticHeight(Node n) {
+    final h = parseLen(n['height']);
+    final frame = (_padding(n) + _border(n)).v;
+    if (h != null && h.isPx) return _borderBox(n) ? h.px : h.px + frame;
+    if (n.tag == 'svg') return _svgSize(n).$2;
+    final kids = _inFlow(n).whereType<Node>().toList();
+    if (_inFlow(n).any((k) => k is Run && k.text.trim().isNotEmpty)) {
+      final lh = n.text?['line-height'];
+      final size = px(n.text?['font-size']) ?? 16;
+      return (lh == null || lh == 'normal' ? size * 1.21 : (px(lh) ?? size * 1.2)) + frame;
+    }
+    if (kids.isEmpty) return frame;
+    final heights = [for (final k in kids) _staticHeight(k)];
+    if (heights.any((v) => v == null)) return null;
+    final column = _isFlexBox(n) && !(n['flex-direction'] ?? 'row').startsWith('row') || !_isFlexBox(n);
+    if (column) {
+      return heights.fold<double>(0, (a, v) => a + v!) + _gap(n['row-gap']) * (kids.length - 1) + frame;
+    }
+    return heights.fold<double>(0, (a, v) => a > v! ? a : v) + frame;
+  }
+
+  double _offset(Node n, String a, String b) {
+    // A share is of the containing block's content box: its width for
+    // `left`/`right`, its height for `top`/`bottom`; of a height that is not
+    // stated it is `auto` (CSS 2.1 9.3.2, 10.5), and the other side decides.
+    final cb = n.parent == null ? null : _cbContentPx(n.parent!, horizontal: a == 'left');
+    double? used(Len? l) {
+      if (l == null || l.keyword != null) return null;
+      if (l.share == null) return l.px;
+      if (cb == null) return null;
+      return l.px + l.share! * cb;
+    }
+
+    final ua = used(parseLen(n[a]));
+    if (ua != null) return ua;
+    final ub = used(parseLen(n[b]));
+    if (ub != null) return -ub;
+    return 0;
+  }
+
+  /// The width or height of [p]'s content box where [p] states it in px, so a
+  /// share of it is known before layout; the page's root box is the viewport.
+  double? _cbContentPx(Node p, {required bool horizontal}) {
+    if (p == page.root) return horizontal ? page.width : page.height;
+    final l = _bb(p, horizontal ? 'width' : 'height', horizontal: horizontal);
+    if (l == null || !l.isPx) return null;
+    final f = _padding(p) + _border(p);
+    return math.max(0, l.px - (horizontal ? f.h : f.v));
+  }
+
+  int _z(Node n) => int.tryParse(n['z-index'] ?? '') ?? 0;
+
+  late final Map<Node, int> _order = {for (final (i, e) in _elements.indexed) e: i};
+
+  /// Whether [a], placed in [n] at `z-index` auto or 0, paints under the
+  /// box's flow. CSS paints positioned boxes of one level in tree order
+  /// (CSS 2.1 Appendix E, step 8), so a backdrop written before a flow of
+  /// relatively positioned boxes is under them. A Stack paints the flow as
+  /// one child, so this holds only where every box of the flow is
+  /// positioned and comes after [a].
+  bool _underFlow(Node n, Node a) {
+    if (_z(a) != 0) return false;
+    // A hidden child or a hook lowered to an empty box contributes no
+    // paint phase. A visible tab-bar slot can paint app-provided content.
+    final flow = n.elementKids.where(
+      (k) => !_isAbs(k) && k['display'] != 'none' && !(tagHooks.contains(k.tag) && k.tag != 'tab-bar'),
+    );
+    if (flow.isEmpty) return false;
+    final at = _order[a]!;
+    return flow.every((k) => const {'relative', 'sticky'}.contains(k['position']) && _order[k]! > at);
+  }
+
+  static const _transformKeys = ['translate', 'rotate', 'scale', 'transform'];
+
+  /// The transform the individual transform properties and `transform` make
+  /// together, in the order CSS applies them: `translate`, `rotate`,
+  /// `scale`, then `transform` (css-transforms-2 6). Null where none is
+  /// set. A print sheet's focus rings are `translate: calc(-3px) calc(-3px)`
+  /// boxes, and stood 3px off with only `transform` read.
+  String? _transformValue(String? Function(String) get) {
+    final parts = <String>[];
+    final t = get('translate');
+    if (t != null && t != 'none') {
+      final a = splitSpaces(t);
+      if (a.length > 2 && parseLen(a[2])?.px != 0) stats.gap('translate in z');
+      parts.add('translate(${a[0]}, ${a.length > 1 ? a[1] : '0px'})');
+    }
+    final r = get('rotate');
+    if (r != null && r != 'none') {
+      final a = splitSpaces(r);
+      if (a.length == 1) {
+        parts.add('rotate(${a[0]})');
+      } else if (a.length == 2 && a[0] == 'z') {
+        parts.add('rotate(${a[1]})');
+      } else {
+        stats.gap('rotate about an axis');
+      }
+    }
+    final s = get('scale');
+    if (s != null && s != 'none') {
+      final a = splitSpaces(s);
+      if (a.length > 2 && a[2] != '1') stats.gap('scale in z');
+      parts.add('scale(${a[0]}, ${a.length > 1 ? a[1] : a[0]})');
+    }
+    final tr = get('transform');
+    if (tr != null && tr != 'none') parts.add(tr);
+    return parts.isEmpty ? null : parts.join(' ');
+  }
+
+  /// `transform` round the box, about its centre (css-transforms-1 6, the
+  /// initial `transform-origin`). The first function written is the
+  /// outermost, as CSS multiplies them left to right.
+  X _transform(Node n, X box) {
+    final moving = _transformKeys.any((p) => _changes(n, p));
+    var v = _transformValue((p) => n[p]);
+    // A transform a state or an animation brings is there, as its identity,
+    // where it is not: the two are one widget whose values run between them.
+    if ((v == null || v == 'none') && moving) v = _neutral(n);
+    if (v == null || v == 'none') return box;
+    final (alignment, origin) = _transformOrigin(n['transform-origin']);
+    // The functions at the top level, each with its arguments, a calc()
+    // among them kept whole (splitting only at top-level balanced parens).
+    final fns = _splitTransformFns(v);
+    _dropIdentity(n, fns);
+    var out = box;
+    for (final (name, args) in fns.reversed) {
+      double angle(String a) => _evalCssAngle(a);
+      double scale(String a) => _evalCssScale(a);
+      String arg(int i, String fallback) => args.length > i ? args[i] : fallback;
+
+      switch (name) {
+        case 'translate' || 'translateX' || 'translateY':
+          final x = name == 'translateY' ? null : parseLen(arg(0, '0'));
+          final y = name == 'translateX' ? null : parseLen(name == 'translateY' ? arg(0, '0') : arg(1, '0'));
+          final dx = x?.px ?? 0, dy = y?.px ?? 0;
+          final fx = x?.share ?? 0, fy = y?.share ?? 0;
+          if (fx != 0 || fy != 0 || (moving && (x?.share != null || y?.share != null))) {
+            out = Call(
+              'FractionalTranslation',
+              named: {
+                'translation': Call('Offset', pos: [nx(fx), nx(fy)]),
+                'child': out,
+              },
+            );
+          }
+          if (dx != 0 || dy != 0 || moving) {
+            out = Call(
+              'Transform.translate',
+              named: {
+                'offset': Call('Offset', pos: [nx(dx), nx(dy)]),
+                'child': out,
+              },
+              ctorConst: false,
+            );
+          }
+        case 'rotate' || 'rotateZ':
+          out = Call(
+            'Transform.rotate',
+            named: {'angle': nx(angle(arg(0, '0'))), 'alignment': alignment, 'origin': origin, 'child': out},
+            ctorConst: false,
+          );
+        case 'scale' || 'scaleX' || 'scaleY':
+          final sx = name == 'scaleY' ? 1.0 : scale(arg(0, '1'));
+          final sy = name == 'scaleX' ? 1.0 : (name == 'scaleY' ? scale(arg(0, '1')) : scale(arg(1, arg(0, '1'))));
+          out = Call(
+            'Transform.scale',
+            named: {'scaleX': nx(sx), 'scaleY': nx(sy), 'alignment': alignment, 'origin': origin, 'child': out},
+            ctorConst: false,
+          );
+        default:
+          stats.gap('transform: $name');
+      }
+    }
+    return out;
+  }
+
+  /// Takes out of [fns] each function that is the identity in every style
+  /// the element takes (bands, states, keyframes), where they all write the
+  /// same functions; joins `scaleX(a) scaleY(b)` into `scale(a, b)`.
+  /// Tailwind writes all six of its functions on every transformed element.
+  void _dropIdentity(Node n, List<(String, List<String>)> fns) {
+    List<String> names(String? v) => v == null ? const [] : [for (final f in _splitTransformFns(v)) f.$1];
+    final mine = [for (final f in fns) f.$1];
+    final o = (n.id == null ? null : _origin[n.id]) ?? n;
+    final cache = _transformsOf[o] ??= {};
+    final all = cache[mine.join(' ')] ??= () {
+      final all = <List<(String, List<String>)>>[];
+      for (final s in _everyStyle(n)) {
+        final v = _transformValue((p) => s[p]);
+        if (v == null || v.trim() == 'none') continue;
+        if (names(v).join(' ') != mine.join(' ')) return null;
+        all.add(_splitTransformFns(v));
+      }
+      return all;
+    }();
+    if (all == null) return;
+    final kept = [
+      for (final f in all) [...f],
+    ];
+    bool identity(String name, List<String> args) {
+      double num(String a) => double.tryParse(a.replaceAll(RegExp(r'[a-z%]+$'), '')) ?? double.nan;
+      return switch (name) {
+        'scale' || 'scaleX' || 'scaleY' => args.every((a) => _evalCssScale(a) == 1),
+        'rotate' || 'rotateZ' => args.every((a) => _evalCssAngle(a) == 0),
+        'translate' ||
+        'translateX' ||
+        'translateY' ||
+        'skew' ||
+        'skewX' ||
+        'skewY' => args.every((a) => num(a) == 0),
+        'matrix' => args.map(num).join(',') == '1.0,0.0,0.0,1.0,0.0,0.0',
+        _ => false,
+      };
+    }
+
+    for (var i = fns.length - 1; i >= 0; i--) {
+      if (kept.every((f) => identity(f[i].$1, f[i].$2)) && identity(fns[i].$1, fns[i].$2)) {
+        fns.removeAt(i);
+        for (final f in kept) {
+          f.removeAt(i);
+        }
+      }
+    }
+    for (var i = 0; i + 1 < fns.length; i++) {
+      if (fns[i].$1 == 'scaleX' && fns[i + 1].$1 == 'scaleY') {
+        fns[i] = ('scale', [fns[i].$2.first, fns[i + 1].$2.first]);
+        fns.removeAt(i + 1);
+      }
+    }
+  }
+
+  static final _transformsOf = Expando<Map<String, List<List<(String, List<String>)>>?>>();
+
+  /// The top-level functions of a CSS transform list, preserving nested
+  /// parentheses such as `rotate(calc(0deg + 90deg))`.
+  static List<(String, List<String>)> _splitTransformFns(String v) {
+    final fns = <(String, List<String>)>[];
+    var i = 0;
+    while (i < v.length) {
+      while (i < v.length && v.codeUnitAt(i) <= 32) {
+        i++;
+      }
+      final nameStart = i;
+      while (i < v.length && v[i] != '(' && v.codeUnitAt(i) > 32) {
+        i++;
+      }
+      if (i >= v.length || v[i] != '(') {
+        while (i < v.length && v.codeUnitAt(i) > 32) {
+          i++;
+        }
+        continue;
+      }
+      final name = v.substring(nameStart, i);
+      final bodyStart = ++i;
+      var depth = 1;
+      while (i < v.length && depth > 0) {
+        if (v[i] == '(') depth++;
+        if (v[i] == ')') depth--;
+        i++;
+      }
+      if (depth != 0) break;
+      final body = v.substring(bodyStart, i - 1);
+      fns.add((
+        name,
+        [
+          for (final a in splitCommas(body).expand(splitSpaces))
+            if (a.trim().isNotEmpty) a.trim(),
+        ],
+      ));
+    }
+    return fns;
+  }
+
+  /// Evaluates a CSS `<angle>` or `calc(...)` angle expression to radians
+  /// (CSS Values 4 §7.1, §10.1).
+  static double _evalCssAngle(String raw) => _evalCssExpr(raw.trim(), angle: true) ?? 0;
+
+  /// Evaluates a CSS scale factor (`<number>`, `<percentage>`, or `calc(...)`).
+  static double _evalCssScale(String raw) => _evalCssExpr(raw.trim(), angle: false) ?? 1;
+
+  static double? _evalCssExpr(String s, {required bool angle}) {
+    final expr = s.trim();
+    if (expr.isEmpty) return null;
+    if (expr.startsWith('calc(') && expr.endsWith(')')) {
+      return _evalCssExpr(expr.substring(5, expr.length - 1), angle: angle);
+    }
+    if (expr.startsWith('(') && expr.endsWith(')')) {
+      var depth = 0, wrapped = true;
+      for (var i = 0; i < expr.length - 1; i++) {
+        if (expr[i] == '(') depth++;
+        if (expr[i] == ')') depth--;
+        if (depth == 0) {
+          wrapped = false;
+          break;
+        }
+      }
+      if (wrapped) return _evalCssExpr(expr.substring(1, expr.length - 1), angle: angle);
+    }
+    // Split on top-level ` + ` or ` - ` (right-to-left for left-associativity).
+    var depth = 0;
+    for (var i = expr.length - 1; i >= 1; i--) {
+      final ch = expr[i];
+      if (ch == ')') depth++;
+      if (ch == '(') depth--;
+      if (depth == 0 && (ch == '+' || ch == '-') && i > 0 && expr[i - 1] == ' ' && i + 1 < expr.length && expr[i + 1] == ' ') {
+        final l = _evalCssExpr(expr.substring(0, i), angle: angle);
+        final r = _evalCssExpr(expr.substring(i + 1), angle: angle);
+        if (l == null || r == null) return null;
+        return ch == '+' ? l + r : l - r;
+      }
+    }
+    // Split on top-level `*` or `/`.
+    depth = 0;
+    for (var i = expr.length - 1; i >= 1; i--) {
+      final ch = expr[i];
+      if (ch == ')') depth++;
+      if (ch == '(') depth--;
+      if (depth == 0 && (ch == '*' || ch == '/')) {
+        final l = _evalCssExpr(expr.substring(0, i), angle: angle);
+        final r = _evalCssExpr(expr.substring(i + 1), angle: false);
+        if (l != null && r != null) return ch == '*' ? l * r : (r == 0 ? 0 : l / r);
+        final ln = _evalCssExpr(expr.substring(0, i), angle: false);
+        final ra = _evalCssExpr(expr.substring(i + 1), angle: angle);
+        if (ln != null && ra != null && ch == '*') return ln * ra;
+        return null;
+      }
+    }
+    if (angle) {
+      if (expr.endsWith('grad')) {
+        final d = double.tryParse(expr.substring(0, expr.length - 4));
+        return d == null ? null : d * math.pi / 200;
+      }
+      if (expr.endsWith('rad')) {
+        return double.tryParse(expr.substring(0, expr.length - 3));
+      }
+      if (expr.endsWith('turn')) {
+        final d = double.tryParse(expr.substring(0, expr.length - 4));
+        return d == null ? null : d * 2 * math.pi;
+      }
+      if (expr.endsWith('deg')) {
+        final d = double.tryParse(expr.substring(0, expr.length - 3));
+        return d == null ? null : d * math.pi / 180;
+      }
+      final d = double.tryParse(expr);
+      return d == null ? null : (d == 0 ? 0.0 : d * math.pi / 180);
+    }
+    if (expr.endsWith('%')) {
+      final d = double.tryParse(expr.substring(0, expr.length - 1));
+      return d == null ? null : d / 100;
+    }
+    return double.tryParse(expr);
+  }
+
+  /// Every style [n] takes: its own, over each range, under each state key
+  /// and at each keyframe. What one of them needs drawn, the others draw as
+  /// its identity, so the bands and states change values in place.
+  List<Map<String, String>> _everyStyle(Node n) {
+    final o = (n.id == null ? null : _origin[n.id]) ?? n;
+    return [n.style, ...(_everyOf[o] ??= _stylesOf(o))];
+  }
+
+  /// [_everyStyle]'s styles of an element as the page.json has it, worked
+  /// out once for all the bands and variants.
+  static final _everyOf = Expando<List<Map<String, String>>>();
+
+  List<Map<String, String>> _stylesOf(Node o) {
+    Map<String, String> over(Map<String, String> a, Map<String, String>? b) =>
+        b == null ? a : ({...a, ...b}..removeWhere((_, v) => v == 'unset'));
+    return [
+      o.style,
+      for (final r in o.ranges) over(o.style, r.style),
+      if (options.states) ...[
+        for (final d in o.states.values) over(o.style, d.style),
+        for (final r in o.ranges)
+          for (final MapEntry(:key, :value) in r.states.entries)
+            over(over(over(o.style, r.style), o.states[key]?.style), value.style),
+        for (final f in _keyframesOf(o)) over(o.style, f.style),
+      ],
+    ];
+  }
+
+  /// The point `transform-origin` turns and scales about (css-transforms-1
+  /// 7): the share of the box it names as the transform's alignment, a
+  /// length as an origin from there. Nulls for the centre, the initial
+  /// value (CSS Transforms 1 §8: transform-origin defaults to `50% 50%`).
+  (X?, X?) _transformOrigin(String? value) {
+    if (value == null) return (null, null);
+    final words = splitSpaces(value.trim());
+    if (words.isEmpty) return (null, null);
+    String share(String w) => switch (w) {
+      'left' || 'top' => '0%',
+      'center' => '50%',
+      'right' || 'bottom' => '100%',
+      _ => w,
+    };
+    var x = words[0], y = words.length > 1 ? words[1] : 'center';
+    if (words.length == 1 && (x == 'top' || x == 'bottom')) (x, y) = ('center', x);
+    if (x == 'top' || x == 'bottom' || y == 'left' || y == 'right') (x, y) = (y, x);
+    if (words.length > 2 && (parseLen(words[2])?.px ?? 0) != 0) stats.gap('transform-origin in z');
+    final lx = parseLen(share(x)), ly = parseLen(share(y));
+    if (lx == null || ly == null) {
+      stats.gap('transform-origin: $value');
+      return (null, null);
+    }
+    final fx = lx.share ?? 0, fy = ly.share ?? 0;
+    final alignment = fx == 0.5 && fy == 0.5 ? null : _alignment(2 * fx - 1, 2 * fy - 1);
+    final origin = lx.px == 0 && ly.px == 0 ? null : Call('Offset', pos: [nx(lx.px), nx(ly.px)]);
+    // A length alone is from the box's top left corner.
+    if (origin != null && alignment == null && lx.share == null && ly.share == null) {
+      return (const Lit('Alignment.topLeft'), origin);
+    }
+    if (origin != null && (lx.share == null || ly.share == null)) {
+      return (_alignment(lx.share == null ? -1 : 2 * fx - 1, ly.share == null ? -1 : 2 * fy - 1), origin);
+    }
+    return (alignment, origin);
+  }
+
+  /// A table (CSS 2.1 17, css-tables-3) as css_box's [TableBox]: each row
+  /// and row group a band over its tracks, each cell a slot that fills its
+  /// row, the columns sized from every cell in them. The header group comes
+  /// first and the footer group last, wherever they stand (17.2); a
+  /// `border-collapse: collapse` table has no spacing between its cells
+  /// (CSS 2.1 §17.6.2) and must lay out as a table rather than stacked blocks.
+  final Set<Node> _plainTables = {};
+
+  X _table(Node n, {bool tightW = false}) {
+    if (!options.referenceOnly) {
+      if (_plainTable(n, tightW: tightW) case final plain?) {
+        _plainTables.add(n);
+        return plain;
+      }
+    }
+    _usesCssBox = true;
+    final kids = <X>[];
+    final above = <X>[], below = <X>[];
+    var row = 0;
+    final parts = [
+      for (final k in n.kids)
+        if (k is Node && _display(k) != 'none') k,
+    ];
+    final head = parts.where((g) => _display(g) == 'table-header-group').take(1).toList();
+    final foot = parts.where((g) => _display(g) == 'table-footer-group').take(1).toList();
+    final ordered = [
+      ...head,
+      for (final g in parts)
+        if (!head.contains(g) && !foot.contains(g)) g,
+      ...foot,
+    ];
+    // Slots a cell spanning rows from above holds, by row.
+    final held = <int, Set<int>>{};
+    X? band(Node b) {
+      final bg = b['background-color'];
+      if (bg == null || bg == 'transparent' || bg == 'rgba(0, 0, 0, 0)') return null;
+      return Call('ColoredBox', named: {'color': _color(bg)});
+    }
+
+    void addRow(Node tr) {
+      final h = _bb(tr, 'height', horizontal: false);
+      kids.add(
+        Call(
+          'TableBand',
+          named: {
+            'key': _key(tr),
+            'row': row == 0 ? null : Lit('$row'),
+            'rows': const Lit('1'),
+            'height': h != null && h.isPx && h.px > 0 ? nx(h.px) : null,
+            'child': band(tr),
+          },
+        ),
+      );
+      var col = 0;
+      for (final td in tr.kids) {
+        if (td is! Node || _display(td) == 'none') continue;
+        while (held[row]?.contains(col) ?? false) {
+          col++;
+        }
+        final colSpan = math.max(1, int.tryParse(td.attrs['colspan'] ?? '') ?? 1);
+        final rowSpan = math.max(1, int.tryParse(td.attrs['rowspan'] ?? '') ?? 1);
+        for (var r = 1; r < rowSpan; r++) {
+          for (var c = 0; c < colSpan; c++) {
+            held.putIfAbsent(row + r, () => {}).add(col + c);
+          }
+        }
+        final w = _bb(td, 'width', horizontal: true);
+        final align = switch (td['vertical-align'] ?? 'middle') {
+          'top' => 'TableAlign.top',
+          'middle' => 'TableAlign.middle',
+          'bottom' => 'TableAlign.bottom',
+          _ => null,
+        };
+        kids.add(
+          Call(
+            'TableSlot',
+            named: {
+              'row': Lit('$row'),
+              'column': Lit('$col'),
+              'rowSpan': rowSpan == 1 ? null : Lit('$rowSpan'),
+              'colSpan': colSpan == 1 ? null : Lit('$colSpan'),
+              'align': align == null ? null : Lit(align),
+              'width': w != null && w.isPx && w.px > 0
+                  ? nx(w.px + (_borderBox(td) ? 0 : (_padding(td) + _border(td)).h))
+                  : null,
+              'widthFactor': w != null && w.share != null && w.px == 0 ? nx(w.share!) : null,
+              'child': _box(td, const Ctx(Parent.root)),
+            },
+          ),
+        );
+        col += colSpan;
+      }
+      row++;
+    }
+
+    for (final g in ordered) {
+      if (_isAbs(g)) {
+        // CSS 2.1 §10.3.7 / §10.6.4: an absolutely positioned table child (e.g.
+        // `<caption class="sr-only">`) with all-auto insets sits at its static
+        // position at the table's start edge without occupying table height.
+        if (g['position'] == 'absolute' &&
+            (g['top'] ?? 'auto') == 'auto' &&
+            (g['bottom'] ?? 'auto') == 'auto' &&
+            (g['left'] ?? 'auto') == 'auto' &&
+            (g['right'] ?? 'auto') == 'auto') {
+          ((g['caption-side'] ?? 'top') == 'bottom' ? below : above).add(_staticCell(g));
+        }
+        continue;
+      }
+      switch (_display(g)) {
+        case 'table-row':
+          addRow(g);
+        case 'table-caption':
+          ((g['caption-side'] ?? 'top') == 'bottom' ? below : above).add(_box(g, const Ctx(Parent.root)));
+        case 'table-column-group' || 'table-column':
+          stats.gap('table columns');
+        case 'table-header-group' || 'table-row-group' || 'table-footer-group':
+          final at = kids.length, start = row;
+          for (final tr in g.kids) {
+            if (tr is Node && _display(tr) == 'table-row') addRow(tr);
+          }
+          kids.insert(
+            at,
+            Call(
+              'TableBand',
+              named: {
+                'key': _key(g),
+                'row': start == 0 ? null : Lit('$start'),
+                'rows': Lit('${row - start}'),
+                'child': band(g),
+              },
+            ),
+          );
+        default:
+          stats.gap('${_display(g)} in a table');
+      }
+    }
+    final collapse = n['border-collapse'] == 'collapse';
+    final gaps = collapse ? const <String>[] : splitSpaces(n['border-spacing'] ?? '0px');
+    final sx = gaps.isEmpty ? 0.0 : (px(gaps[0]) ?? 0), sy = gaps.length > 1 ? (px(gaps[1]) ?? 0) : sx;
+    final table = Call(
+      'TableBox',
+      named: {
+        'spacing': sx == 0 && sy == 0 ? null : Call('Size', pos: [nx(sx), nx(sy)]),
+        'children': ListX(kids),
+      },
+    );
+    if (above.isEmpty && below.isEmpty) return table;
+    return Call(
+      'TableCaptions',
+      named: {
+        'above': above.isEmpty ? null : ListX(above),
+        'below': below.isEmpty ? null : ListX(below),
+        'table': table,
+      },
+      // css_box joins the lists in its constructor.
+      ctorConst: false,
+    );
+  }
+
+  /// Lowers a uniform HTML `<table>` (no colspan/rowspan, no cell spacing, no
+  /// RTL or baseline cell alignment) directly to Flutter's standard [Table] /
+  /// [TableRow].
+  X? _plainTable(Node n, {bool tightW = false}) {
+    if (_display(n) != 'table' || _rtl(n)) return null;
+    final collapse = n['border-collapse'] == 'collapse';
+    final gaps = collapse ? const <String>[] : splitSpaces(n['border-spacing'] ?? '0px');
+    final sx = gaps.isEmpty ? 0.0 : (px(gaps[0]) ?? 0), sy = gaps.length > 1 ? (px(gaps[1]) ?? 0) : sx;
+    if (sx != 0 || sy != 0) return null;
+    final parts = [
+      for (final k in n.kids)
+        if (k is Node && _display(k) != 'none') k,
+    ];
+    final head = parts.where((g) => _display(g) == 'table-header-group').take(1).toList();
+    final foot = parts.where((g) => _display(g) == 'table-footer-group').take(1).toList();
+    final ordered = [
+      ...head,
+      for (final g in parts)
+        if (!head.contains(g) && !foot.contains(g)) g,
+      ...foot,
+    ];
+    final rows = <({Node tr, String? bg, List<Node> cells})>[];
+    final above = <({Node node, bool abs})>[], below = <({Node node, bool abs})>[];
+    String? bgOf(Node m) {
+      final bg = m['background-color'];
+      if (bg == null || bg == 'transparent' || bg == 'rgba(0, 0, 0, 0)') return null;
+      return bg;
+    }
+
+    bool collectRow(Node tr, String? groupBg) {
+      if (_drawsBorder(tr.style)) return false;
+      final h = _bb(tr, 'height', horizontal: false);
+      if (h != null && !h.isAuto) return false;
+      final cells = <Node>[];
+      for (final td in tr.kids) {
+        if (td is! Node || _display(td) == 'none') continue;
+        if (_isAbs(td)) return false;
+        if (td['vertical-align'] == 'baseline') return false;
+        final cs = int.tryParse(td.attrs['colspan'] ?? '') ?? 1;
+        final rs = int.tryParse(td.attrs['rowspan'] ?? '') ?? 1;
+        if (cs > 1 || rs > 1) return false;
+        cells.add(td);
+      }
+      if (cells.isEmpty) return false;
+      rows.add((tr: tr, bg: bgOf(tr) ?? groupBg, cells: cells));
+      return true;
+    }
+
+    for (final g in ordered) {
+      if (_isAbs(g)) {
+        // CSS 2.1 §10.3.7 / §10.6.4: an absolutely positioned table child (e.g.
+        // `<caption class="sr-only">`) with all-auto insets sits at its static
+        // position without occupying table height.
+        if (g['position'] == 'absolute' &&
+            (g['top'] ?? 'auto') == 'auto' &&
+            (g['bottom'] ?? 'auto') == 'auto' &&
+            (g['left'] ?? 'auto') == 'auto' &&
+            (g['right'] ?? 'auto') == 'auto') {
+          ((g['caption-side'] ?? 'top') == 'bottom' ? below : above).add((node: g, abs: true));
+        }
+        continue;
+      }
+      switch (_display(g)) {
+        case 'table-row':
+          if (!collectRow(g, null)) return null;
+        case 'table-caption':
+          ((g['caption-side'] ?? 'top') == 'bottom' ? below : above).add((node: g, abs: false));
+        case 'table-header-group' || 'table-row-group' || 'table-footer-group':
+          if (_drawsBorder(g.style)) return null;
+          final gBg = bgOf(g);
+          for (final tr in g.kids) {
+            if (tr is Node && _display(tr) != 'none') {
+              if (_display(tr) != 'table-row' || !collectRow(tr, gBg)) return null;
+            }
+          }
+        default:
+          return null;
+      }
+    }
+    if (rows.isEmpty) return null;
+    final cols = rows.first.cells.length;
+    if (rows.any((r) => r.cells.length != cols)) return null;
+
+    final fixedLayout = n['table-layout'] == 'fixed';
+    final fillsWidth = (parseLen(n['width'])?.share ?? 0) > 0;
+    final colWidths = <int, X>{};
+    for (var c = 0; c < cols; c++) {
+      X? cw;
+      for (final r in rows) {
+        final td = r.cells[c];
+        final w = _bb(td, 'width', horizontal: true);
+        if (w != null && w.isPx && w.px > 0) {
+          final totalW = w.px + (_borderBox(td) ? 0 : (_padding(td) + _border(td)).h);
+          cw = Call('FixedColumnWidth', pos: [nx(totalW)]);
+          break;
+        }
+        if (w != null && w.share != null && w.px == 0 && w.share! > 0 && w.share! <= 1) {
+          cw = Call('FractionColumnWidth', pos: [nx(w.share!)]);
+          break;
+        }
+      }
+      if (cw != null) colWidths[c] = cw;
+    }
+    final X? defaultColW = fixedLayout
+        ? null // Flutter Table defaults to FlexColumnWidth()
+        : (fillsWidth
+              ? Call('IntrinsicColumnWidth', named: {'flex': const Lit('1')})
+              : Call('IntrinsicColumnWidth'));
+
+    final tableRows = <X>[];
+    for (final r in rows) {
+      final rowCells = <X>[
+        for (final td in r.cells) _box(td, const Ctx(Parent.column, tightW: true)),
+      ];
+      tableRows.add(
+        Call(
+          'TableRow',
+          named: {
+            'decoration': r.bg == null ? null : Call('BoxDecoration', named: {'color': _color(r.bg)}),
+            'children': ListX(rowCells),
+          },
+        ),
+      );
+    }
+
+    final X? colWidthsExpr = colWidths.isEmpty
+        ? null
+        : Lit('const {${[for (final e in colWidths.entries) '${e.key}: ${e.value.render(true)}'].join(', ')}}');
+    final table = Call(
+      'Table',
+      named: {
+        'columnWidths': colWidthsExpr,
+        'defaultColumnWidth': defaultColW,
+        'defaultVerticalAlignment': const Lit('TableCellVerticalAlignment.intrinsicHeight'),
+        'children': ListX(tableRows),
+      },
+      ctorConst: false,
+    );
+    if (above.isEmpty && below.isEmpty) return table;
+    X buildCap(({Node node, bool abs}) cap) {
+      if (!cap.abs) return _box(cap.node, const Ctx(Parent.column, tightW: true));
+      if (_srOnly(cap.node)) {
+        _markPlaced(cap.node);
+        return Call(
+          'SizedBox',
+          named: {
+            'width': const Lit('0'),
+            'height': const Lit('0'),
+            'child': Call(
+              'OverflowBox',
+              named: {
+                'alignment': const Lit('Alignment.topLeft'),
+                'maxWidth': const Lit('double.infinity'),
+                'maxHeight': const Lit('double.infinity'),
+                'child': _box(cap.node, const Ctx(Parent.stack, tightW: true, tightH: true)),
+              },
+            ),
+          },
+        );
+      }
+      return _staticCell(cap.node);
+    }
+
+    final needsStretchCap = tightW && [...above, ...below].any((c) => !c.abs);
+    return Call(
+      'Column',
+      named: {
+        'mainAxisSize': const Lit('MainAxisSize.min'),
+        'crossAxisAlignment': Lit(needsStretchCap ? 'CrossAxisAlignment.stretch' : 'CrossAxisAlignment.start'),
+        'children': ListX([
+          for (final cap in above) buildCap(cap),
+          table,
+          for (final cap in below) buildCap(cap),
+        ]),
+      },
+    );
+  }
+
+  /// [n]'s key where the build asks for them (`--keys`).
+  X? _key(Node n) => options.keys && n.id != null ? Call('Key', pos: [Lit(str(n.id!))]) : null;
+
+  X _pad(Edges e, X? child) => Call('Padding', named: {'padding': _insets(e), 'child': child});
+
+  /// [value] as a value the page's elements may share (FORMAT v1.2: what a
+  /// class rule gives every element it matches): written once in
+  /// tokens.dart, as `d<n>` (a decoration) or `p<n>` (insets), when the
+  /// pages use it more than once.
+  X _shared(String kind, Call value, {String? use}) => value.k ? Tok(tokens, kind, value, use: use) : value;
+
+  /// The element whose widget is being lowered: what a shared value made
+  /// now is named for ([_useOf]).
+  Node? _useNode;
+
+  /// The property a colour made now is the value of, for its name.
+  String _colorProp = 'color';
+
+  T _asProp<T>(String prop, T Function() f) {
+    final was = _colorProp;
+    _colorProp = prop;
+    try {
+      return f();
+    } finally {
+      _colorProp = was;
+    }
+  }
+
+  /// The name of a shared value [n] uses for [prop], from the page's own
+  /// words, in this order: the custom property the value came from
+  /// (FORMAT `vars`), the element's first class with the property, its
+  /// `layer-name` with the property. Null where it has none of them: the
+  /// value is then named for what it is (`insets3`, `textStyle2`).
+  String? _useOf(Node? n, String prop) {
+    if (n == null) return null;
+    final longhands = switch (prop) {
+      'background' => const ['background-color'],
+      'color' => const ['color'],
+      'border' ||
+      'borderWidth' => const ['border-top-color', 'border-right-color', 'border-bottom-color', 'border-left-color'],
+      'padding' => const ['padding-top', 'padding-right', 'padding-bottom', 'padding-left'],
+      'margin' => const ['margin-top', 'margin-right', 'margin-bottom', 'margin-left'],
+      _ => const <String>[],
+    };
+    final vars = {for (final l in longhands) ?n.vars[l]};
+    if (vars.length == 1) {
+      if (_Text._identifier(vars.single) case final id?) return id;
+    }
+    final base = _nameOf(n);
+    return base == null ? null : '$base${prop[0].toUpperCase()}${prop.substring(1)}';
+  }
+
+  /// [s] as a lowerCamelCase Dart name (`Buy button` is `buyButton`), or
+  /// null where it has no word or starts with a digit.
+  static String? _words(String? s) {
+    if (s == null) return null;
+    final ws = s.split(RegExp(r'[^A-Za-z0-9]+')).where((w) => w.isNotEmpty).toList();
+    if (ws.isEmpty || !RegExp(r'^[A-Za-z]').hasMatch(ws.first)) return null;
+    String word(String w, bool first) {
+      final low = w == w.toUpperCase() ? w.toLowerCase() : w;
+      return first ? low[0].toLowerCase() + low.substring(1) : low[0].toUpperCase() + low.substring(1);
+    }
+
+    return [for (final (i, w) in ws.indexed) word(w, i == 0)].join();
+  }
+
+  /// A length known without its box: px, or an expression of the viewport
+  /// for vw and vh (css-values-4 6.1.2), read where the widget is built.
+  X _lenX(Len l) {
+    if (l.dart case final d?) return Lit(d, k: false);
+    if (!l.viewport) return nx(l.px);
+    final terms = [
+      if (l.vw != 0) l.vw == 1 ? 'MediaQuery.sizeOf(context).width' : 'MediaQuery.sizeOf(context).width * ${fmt(l.vw)}',
+      if (l.vh != 0) l.vh == 1 ? 'MediaQuery.sizeOf(context).height' : 'MediaQuery.sizeOf(context).height * ${fmt(l.vh)}',
+      if (l.px != 0) fmt(l.px),
+    ];
+    return Lit(terms.join(' + ').replaceAll('+ -', '- '), k: false);
+  }
+
+  /// Returns a `const` per-screen length token (`<Screen>Tokens.<field>`) when
+  /// [n]'s [prop] has CSS custom-property provenance matching [px], else `nx(px)`.
+  X _lenTok(Node? n, String prop, double px) {
+    if (options.sourceShapeOnly && px > 0) {
+      final src = (n ?? _useNode)?.vars[prop];
+      if (src != null) {
+        final entry = screenVars.constLengths[src];
+        if (entry != null && (entry.px - px).abs() < 1e-4) {
+          return Tok(tokens, 'd', nx(px), cssVar: src, screenVars: screenVars);
+        }
+      }
+    }
+    return nx(px);
+  }
+
+  X _insets(Edges e, {String prop = 'padding', Node? of}) =>
+      _shared('p', _edgeInsets(e, prop: prop, of: of ?? _useNode), use: _useOf(of ?? _useNode, prop));
+
+  Call _edgeInsets(Edges e, {String? prop, Node? of}) {
+    X side(String s, double v) => prop == null ? nx(v) : _lenTok(of, '$prop-$s', v);
+    if (e.x case final x?) {
+      String? code(String s, double v) => x[s] ?? (v == 0 ? null : fmt(v));
+      X expr(String s, double v) => x[s] != null ? Lit(x[s]!, k: false) : side(s, v);
+      final cl = code('left', e.l), ct = code('top', e.t), cr = code('right', e.r), cb = code('bottom', e.b);
+      if (cl == null && ct == null && cr == null && cb == null) return Call('EdgeInsets.all', pos: [nx(0)]);
+      if (cl == cr && ct == cb) {
+        if (cl == ct) return Call('EdgeInsets.all', pos: [expr('left', e.l)]);
+        return Call(
+          'EdgeInsets.symmetric',
+          named: {
+            'horizontal': cl == null ? null : expr('left', e.l),
+            'vertical': ct == null ? null : expr('top', e.t),
+          },
+        );
+      }
+      final zeros = [cl, ct, cr, cb].where((v) => v == null).length;
+      if (zeros >= 2) {
+        return Call(
+          'EdgeInsets.only',
+          named: {
+            'left': cl == null ? null : expr('left', e.l),
+            'top': ct == null ? null : expr('top', e.t),
+            'right': cr == null ? null : expr('right', e.r),
+            'bottom': cb == null ? null : expr('bottom', e.b),
+          },
+        );
+      }
+      return Call(
+        'EdgeInsets.fromLTRB',
+        pos: [expr('left', e.l), expr('top', e.t), expr('right', e.r), expr('bottom', e.b)],
+      );
+    }
+    if (e.l == e.r && e.t == e.b) {
+      if (e.l == e.t) {
+        final sL = side('left', e.l), sT = side('top', e.t), sR = side('right', e.r), sB = side('bottom', e.b);
+        final allSameVar = sL is Tok && sT is Tok && sR is Tok && sB is Tok &&
+            sL.cssVar == sT.cssVar && sL.cssVar == sR.cssVar && sL.cssVar == sB.cssVar;
+        return Call('EdgeInsets.all', pos: [allSameVar ? sL : nx(e.l)]);
+      }
+      final sL = side('left', e.l), sR = side('right', e.r);
+      final sT = side('top', e.t), sB = side('bottom', e.b);
+      final hSame = sL is Tok && sR is Tok && sL.cssVar == sR.cssVar;
+      final vSame = sT is Tok && sB is Tok && sT.cssVar == sB.cssVar;
+      return Call(
+        'EdgeInsets.symmetric',
+        named: {
+          'horizontal': e.l == 0 ? null : (hSame ? sL : nx(e.l)),
+          'vertical': e.t == 0 ? null : (vSame ? sT : nx(e.t)),
+        },
+      );
+    }
+    final zeros = [e.l, e.t, e.r, e.b].where((v) => v == 0).length;
+    if (zeros >= 2) {
+      return Call(
+        'EdgeInsets.only',
+        named: {
+          'left': e.l == 0 ? null : side('left', e.l),
+          'top': e.t == 0 ? null : side('top', e.t),
+          'right': e.r == 0 ? null : side('right', e.r),
+          'bottom': e.b == 0 ? null : side('bottom', e.b),
+        },
+      );
+    }
+    return Call('EdgeInsets.fromLTRB', pos: [side('left', e.l), side('top', e.t), side('right', e.r), side('bottom', e.b)]);
+  }
+
+  /// The natural sizes of the image files the page names, read once.
+  final Map<String, (double, double)?> _rasterFiles;
+  final Map<String, String?> _svgFiles;
+  final Map<String, String?> _pictureFiles;
+
+  /// The page's raster data URLs, base64 to the name it goes by in the file.
+  final Map<String, String> _images = {};
+
+  /// An svg's `height` attribute in px: its CSS height where its CSS
+  /// states none (svg2 8.2, presentation attributes), so a `width: 100%`
+  /// chart of `height="132"` is 132 high whatever its viewBox's ratio.
+  Len? _svgHeightAttr(Node n) {
+    if (n.tag != 'svg' || n['height'] != null || !(_padding(n) + _border(n)).isZero) return null;
+    final open = RegExp(r'<svg\b[^>]*>').firstMatch(n.svg ?? '')?[0] ?? '';
+    final m = RegExp(r'''\sheight\s*=\s*["']\s*([0-9.]+)(px)?\s*["']''').firstMatch(open);
+    final v = m == null ? null : double.tryParse(m[1]!);
+    return v == null ? null : Len(v);
+  }
+
+  (double, double) _svgSize(Node n) {
+    final (w, h) = _svgAttrSize(n, attrsOnly: false);
+    return (w!, h!);
+  }
+
+  (double?, double?) _svgAttrSize(Node n, {required bool attrsOnly}) {
+    final (w, h, _) = _svgDims(n.svg ?? '');
+    if (attrsOnly) return (w, h);
+    return (w ?? 300, h ?? 150);
+  }
+
+  /// An svg's natural width and height from its width and height
+  /// attributes (one of them through the viewBox's ratio), and its natural
+  /// ratio: the two attributes', else the viewBox's (svg2 8.2).
+  (double?, double?, double?) _svgDims(String markup) {
+    final open = RegExp(r'<svg\b[^>]*>').firstMatch(markup)?[0] ?? '';
+    double? attr(String a) {
+      final m = RegExp('\\s$a\\s*=\\s*["\']([^"\']*)["\']').firstMatch(open);
+      return m == null ? null : px(m[1]!.trim().endsWith('px') ? m[1]! : '${m[1]}px');
+    }
+
+    final vb = RegExp(
+      r'viewBox\s*=\s*["'
+      "'"
+      r']([^"'
+      "'"
+      r']*)',
+    ).firstMatch(open)?[1];
+    final box = vb?.trim().split(RegExp(r'[\s,]+')).map(double.tryParse).toList();
+    var w = attr('width'), h = attr('height');
+    double? ratio = w != null && h != null && w > 0 && h > 0 ? w / h : null;
+    if (box != null && box.length == 4 && box[2] != null && box[3] != null && box[2]! > 0 && box[3]! > 0) {
+      if (w == null && h != null) w = h * box[2]! / box[3]!;
+      if (h == null && w != null) h = w * box[3]! / box[2]!;
+      ratio ??= box[2]! / box[3]!;
+    }
+    return (w, h, ratio);
+  }
+
+  /// The images the page draws from svg files: their markup, read once.
+  /// (Shared across band/variant emitters via `_svgFiles` above.)
+
+  /// An img's natural size and ratio, where its file says them.
+  final Map<Node, (double?, double?, double?)> _natural = {};
+
+  /// `aspect-ratio` (css-sizing-4 5.1): whether `auto` is in it, and the
+  /// ratio it states.
+  static (bool, double?)? _aspectRatio(String? v) {
+    if (v == null || v.trim().isEmpty) return null;
+    final s = v.trim();
+    final auto = s.contains('auto');
+    final m = RegExp(r'([0-9.]+)\s*(?:/\s*([0-9.]+))?').firstMatch(s.replaceAll('auto', ''));
+    if (m == null) return (auto, null);
+    final a = double.tryParse(m[1]!), b = m[2] == null ? 1.0 : double.tryParse(m[2]!);
+    if (a == null || b == null || a <= 0 || b <= 0) return (auto, null);
+    return (auto, a / b);
+  }
+
+  // ------------------------------------------------------------- variants
+
+  /// The trees merged with the base besides the widths' bands (FORMAT v2):
+  /// the page with each state key on, then at each frame of each animation.
+  _Variants? _variants;
+
+  /// The element whose subtree a merge is in: the one whose transition a
+  /// state's value runs on.
+  String _mergeOwner = '';
+
+  int get _baseIndex => _variants != null ? 0 : _baseBand;
+
+  /// Whether the page has states or motion: it is in a CssStates scope, from
+  /// `css_states.dart`.
+  bool _usesStates = false;
+
+  /// Whether the page has a tab bar: tokens.dart holds the slot the app's
+  /// bar goes in.
+  bool usesTabBar = false;
+
+  /// Whether the page's code holds a placeholder's slot (placeholders.dart);
+  /// known once [render] ran.
+  bool usesPlaceholders = false;
+
+  /// Whether the page's code reads the dark scheme (`context.isDark`,
+  /// tokens.dart); known once [render] ran.
+  bool usesDark = false;
+
+  /// Whether the page's code uses `context.w` / `context.h` (tokens.dart).
+  bool usesViewport = false;
+
+  /// Whether the page's code uses `double.bp(...)` (tokens.dart).
+  bool usesBp = false;
+  bool _statesNeeded = false;
+  static final _statesUse = RegExp(
+    r'\b(StateOwner|StateToggle|CssStates|CssAnimation|Timing|Steps)\b|context\.(state|stateOf|isOn|keyframes)\b',
+  );
+  static final _slotUse = RegExp(r'\b(StatusBar|TabBar|HomeIndicator|Icon)Slot\(');
+
+  /// Whether the page's file needs `css_states.dart` beside it.
+  /// Whether the page's code needs css_states.dart; known once [render] ran.
+  bool get usesStates => _statesNeeded;
+
+  /// Per element, per state key: the Timing code going to the state and
+  /// coming back from it.
+  final Map<String, Map<String, Map<int, (String?, String?)>>> _motion = {};
+
+  /// The CssAnimation code of each animation key.
+  final Map<String, String> _anims = {};
+
+  /// Structured specs for each CSS `@keyframes` animation (used by [_PureStates]).
+  final Map<String, _AnimSpec> _animSpecs = {};
+
+  /// Deferred `@keyframes` widget definitions rendered inside [_renderBody].
+  final List<_AnimWidgetDef> _animWidgetDefs = [];
+
+  /// Top-level helper classes/constants emitted by [_PureStates].
+  final List<String> _pureStateDecls = [];
+  String? _screenControllerClass;
+  String? _screenScopeClass;
+  bool _screenUsesScope = false;
+  bool _usesTargetFragment = false;
+  bool _usesServicesImport = false;
+  bool _usesAsyncImport = false;
+  bool _usesTapRegionSurface = false;
+  final List<String> _screenStateFields = [];
+  final List<String> _screenStateDisposes = [];
+
+  /// Owner id → the states its pointer, its focus or a tap on it hold.
+  late final Map<String, Set<String>> _owned = _bandCaches?.owners ?? _readOwners();
+
+  Map<String, Set<String>> _readOwners() {
+    final out = <String, Set<String>>{};
+    for (final key in page.stateIndex.keys) {
+      for (final part in key.split(' ')) {
+        if (part.startsWith('scheme:') || !part.contains(':')) continue;
+        final at = part.indexOf(':');
+        out.putIfAbsent(part.substring(0, at), () => {}).addAll(_statesOf(part.substring(at + 1)));
+      }
+    }
+    return out;
+  }
+
+  /// `hover:not(:checked)` as hover and not(:checked).
+  static List<String> _statesOf(String s) {
+    final out = <String>[];
+    var depth = 0, from = 0;
+    for (var i = 0; i < s.length; i++) {
+      if (s[i] == '(') depth++;
+      if (s[i] == ')') depth--;
+      if (s[i] == ':' && depth == 0) {
+        out.add(s.substring(from, i));
+        from = i + 1;
+      }
+    }
+    out.add(s.substring(from));
+    return out;
+  }
+
+  /// The page's state keys, the ones that win where two change one value
+  /// last: the dark scheme first, then by state (hover, focus, ..., the
+  /// toggles), keys of several states or owners after keys of one.
+  List<String> _stateKeys() {
+    const order = [
+      'hover',
+      'focus',
+      'focus-visible',
+      'focus-within',
+      'active',
+      'not(:checked)',
+      'checked',
+      'not(:disabled)',
+      'disabled',
+      'not(:placeholder-shown)',
+      'placeholder-shown',
+      'not(:open)',
+      'open',
+      'not(:modal)',
+      'modal',
+      'not(:popover-open)',
+      'popover-open',
+      'target-within',
+      'target',
+    ];
+    int rank(String key) {
+      final parts = key.split(' ');
+      var states = 0, top = -1;
+      for (final p in parts) {
+        if (p.startsWith('scheme:')) continue;
+        for (final s in _statesOf(p.substring(p.indexOf(':') + 1))) {
+          states++;
+          top = math.max(top, order.indexOf(s));
+        }
+      }
+      return (parts.length - 1) * 10000 + math.max(states - 1, 0) * 1000 + (top + 1) * 10;
+    }
+
+    final keys = [
+      for (final k in page.stateIndex.keys)
+        if (options.keys || (!k.contains(':disabled') && !k.contains(':not(:disabled)'))) k,
+    ];
+    final at = {for (final (i, k) in keys.indexed) k: i};
+    return keys..sort((a, b) {
+      final r = rank(a).compareTo(rank(b));
+      return r != 0 ? r : at[a]!.compareTo(at[b]!);
+    });
+  }
+
+  // ------------------------------------------------------------- controls
+
+  bool _baselineAtBottom(Node n) {
+    if (n.tag == 'textarea') return true;
+    final ox = n['overflow-x'] ?? n['overflow'], oy = n['overflow-y'] ?? n['overflow'];
+    bool hides(String? o) => o != null && o != 'visible' && o != 'clip';
+    return (hides(ox) || hides(oy)) && _display(n) == 'inline-block';
+  }
+
+  static const _lineInputs = {
+    'text', 'email', 'password', 'search', 'tel', 'url', 'number', //
+    'date', 'time', 'month', 'week', 'datetime-local', //
+    'submit', 'button', 'reset',
+  };
+
+  String _controlKind(Node n) => '${n.control?['kind'] ?? n.attrs['type'] ?? n.tag}'.toLowerCase();
+
+  (List<String>, int)? _selectOptions(Node n) {
+    final raw = n.control?['options'];
+    if (raw is! List || raw.isEmpty) return null;
+    final opts = <String>[];
+    var initIdx = 0;
+    for (final item in raw) {
+      if (item is! Map) continue;
+      final label = '${item['label'] ?? item['value'] ?? ''}'.trim();
+      if (item['selected'] == true) initIdx = opts.length;
+      opts.add(label);
+    }
+    return opts.isEmpty ? null : (opts, initIdx);
+  }
+
+  X? _firstGradientColor(String? bgImage) {
+    if (bgImage == null || bgImage == 'none') return null;
+    final m = RegExp(r'rgba?\([^)]+\)|#[0-9a-fA-F]{3,8}').firstMatch(bgImage);
+    return m == null ? null : _color(m[0]);
+  }
+
+  /// What a control shows on its one line (a textarea, its lines): the
+  /// value, a select's chosen option, or the placeholder in its
+  /// `::placeholder` colour; null for a control that draws no text.
+  X? _controlLine(Node n) {
+    final c = n.control;
+    if (c == null) return null;
+    final kind = _controlKind(n);
+    if (n.tag == 'input' &&
+        (kind == 'checkbox' || kind == 'radio') &&
+        !options.referenceOnly &&
+        (n['appearance'] ?? 'auto') != 'none' &&
+        !_isSrHiddenInput(n)) {
+      final accent = _color(n['accent-color']) ?? Call('Color', pos: [const Lit('0xFF0075FF')]);
+      final isRadio = kind == 'radio';
+      Call buildControl(bool checked) => Call(
+        'DecoratedBox',
+        named: {
+          'decoration': Call(
+            'BoxDecoration',
+            named: {
+              'color': checked && !isRadio ? accent : Call('Color', pos: [const Lit('0xFFFFFFFF')]),
+              'border': Call(
+                'Border.fromBorderSide',
+                pos: [
+                  Call(
+                    'BorderSide',
+                    named: {
+                      'color': checked ? accent : Call('Color', pos: [const Lit('0xFF767676')]),
+                      'width': const Lit('1'),
+                    },
+                  ),
+                ],
+              ),
+              if (isRadio)
+                'shape': const Lit('BoxShape.circle')
+              else
+                'borderRadius': Call('BorderRadius.all', pos: [Call('Radius.circular', pos: [const Lit('2.5')])]),
+            },
+          ),
+          'child': checked
+              ? (isRadio
+                    ? Call(
+                        'Center',
+                        named: {
+                          'child': Call(
+                            'SizedBox',
+                            named: {
+                              'width': const Lit('6'),
+                              'height': const Lit('6'),
+                              'child': Call(
+                                'DecoratedBox',
+                                named: {
+                                  'decoration': Call(
+                                    'BoxDecoration',
+                                    named: {'color': accent, 'shape': const Lit('BoxShape.circle')},
+                                  ),
+                                },
+                              ),
+                            },
+                          ),
+                        },
+                      )
+                    : Call(
+                        'Center',
+                        named: {
+                          'child': Call(
+                            'Text',
+                            pos: [const Lit("'✓'")],
+                            named: {
+                              'style': Call(
+                                'TextStyle',
+                                named: {
+                                  'color': Call('Color', pos: [const Lit('0xFFFFFFFF')]),
+                                  'fontSize': const Lit('10'),
+                                  'height': const Lit('1'),
+                                  'fontWeight': const Lit('FontWeight.w700'),
+                                },
+                              ),
+                            },
+                          ),
+                        },
+                      ))
+              : Call('SizedBox.expand'),
+        },
+      );
+
+      final initChecked = c['checked'] == true || n.attrs.containsKey('checked');
+      final isChecked =
+          n.active.any((k) => k == '${n.id}:checked' || k.endsWith(' ${n.id}:checked')) ||
+          (initChecked &&
+              !n.active.any((k) => k == '${n.id}:not(:checked)' || k.endsWith(' ${n.id}:not(:checked)')));
+      final orig = (n.id == null ? null : _origin[n.id]) ?? n;
+      final selfCheckedInStates =
+          n.id != null &&
+          orig.states.keys.any((k) => k.contains('${n.id}:checked') || k.contains('${n.id}:not(:checked)'));
+      if (options.states && !options.keys && n.id != null && !selfCheckedInStates) {
+        final flipKey = initChecked ? '${n.id}:not(:checked)' : '${n.id}:checked';
+        final holder = _so(n.id!);
+        _stateHolders.add(holder);
+        _usesStates = true;
+        return Call(
+          'context.stateOf',
+          pos: [
+            Lit(str(holder)),
+            buildControl(initChecked),
+            MapX([_sk(flipKey)], [buildControl(!initChecked)]),
+          ],
+          ctorConst: false,
+        );
+      }
+      return buildControl(isChecked);
+    }
+    if (n.tag == 'input' &&
+        kind == 'range' &&
+        !options.referenceOnly &&
+        !n.attrs.containsKey('disabled') &&
+        !_isSrHiddenInput(n)) {
+      final minVal = double.tryParse(n.attrs['min'] ?? '') ?? 0.0;
+      var maxVal = double.tryParse(n.attrs['max'] ?? '') ?? 100.0;
+      if (maxVal <= minVal) maxVal = minVal + 100.0;
+      final stepRaw = double.tryParse(n.attrs['step'] ?? '');
+      final stepVal = stepRaw == null ? 1.0 : (stepRaw <= 0 ? 0.0 : stepRaw);
+      final rawVal = double.tryParse('${c['value'] ?? n.attrs['value'] ?? ''}');
+      final initVal = (rawVal ?? (minVal + maxVal) / 2).clamp(minVal, maxVal);
+      final bgImg = n['background-image'];
+      final accent =
+          _color(n['accent-color']) ?? _firstGradientColor(bgImg) ?? Call('Color', pos: [const Lit('0xFF0075FF')]);
+      final hasGradientBg = bgImg != null && bgImg != 'none';
+      final trackBg = _color(n['background-color']);
+      final isNative = (n['appearance'] ?? 'auto') != 'none';
+      final hasSolidCustomTrack = !isNative && !hasGradientBg && trackBg != null;
+      return Call(
+        'HtmlRangeInput',
+        named: {
+          if (minVal != 0) 'min': Lit(fmt(minVal)),
+          if (maxVal != 100) 'max': Lit(fmt(maxVal)),
+          'initialValue': Lit(fmt(initVal)),
+          if (stepVal != 1) 'step': Lit(fmt(stepVal)),
+          'accentColor': accent,
+          if (trackBg != null && isNative) 'trackColor': trackBg,
+          if (isNative) 'thumbSize': const Lit('14'),
+          if (isNative || hasSolidCustomTrack) 'solidThumb': const Lit('true'),
+          if (isNative || (!hasGradientBg && trackBg == null)) 'paintTrackAtRest': const Lit('true'),
+          if (hasSolidCustomTrack) 'paintTrackOnDrag': const Lit('false'),
+        },
+        ctorConst: false,
+      );
+    }
+    final area = n.tag == 'textarea';
+    if (!area && n.tag != 'select' && !(n.tag == 'input' && _lineInputs.contains(kind))) return null;
+    var value = '${(n.tag == 'select' ? c['selectedLabel'] : c['value']) ?? ''}';
+    if (kind == 'password') value = '•' * value.length;
+    // HTML §4.10.5.1.12: `<input type="date">` stores ISO YYYY-MM-DD but renders
+    // in locale short form (en-US MM/DD/YYYY in Chrome).
+    if (kind == 'date') {
+      final m = RegExp(r'^(\d{4})-(\d{2})-(\d{2})$').firstMatch(value.trim());
+      if (m != null) value = '${m[2]}/${m[3]}/${m[1]}';
+    }
+    final placeholder = '${c['placeholder'] ?? ''}';
+    final hint = value.isEmpty && placeholder.isNotEmpty;
+    final t = n.text ?? _inheritedText(n);
+    final ph = n.placeholder;
+    final line = Node(
+      id: null,
+      tag: 'div',
+      name: null,
+      attrs: const {},
+      style: const {'display': 'block'},
+      text: {
+        ...t,
+        // `normal` as Blink takes it: the face's rounded ascent and descent.
+        'line-height': '${fmt(_lineHeightPx(t))}px',
+        if (!area) ...{'white-space': 'pre', 'white-space-collapse': 'preserve', 'text-wrap-mode': 'nowrap'},
+        if (hint) 'color': ph?.text?['color'] ?? ph?['color'] ?? 'rgb(117, 117, 117)',
+        if (const {'submit', 'button', 'reset'}.contains(kind)) 'text-align': 'center',
+      },
+      svg: null,
+      parent: n,
+    );
+    // An empty one is a line tall all the same.
+    line.kids.add(Run(hint ? placeholder : (value.isEmpty ? '\u{200b}' : value)));
+    var text = _text(line, line.kids);
+    final editable =
+        !options.referenceOnly &&
+        !n.attrs.containsKey('disabled') &&
+        !n.attrs.containsKey('readonly') &&
+        (area || (n.tag == 'input' && const {'text', 'email', 'password', 'search', 'tel', 'url', 'number'}.contains(kind)));
+    if (editable) {
+      final align = switch (t['text-align']) {
+        'center' || '-webkit-center' => 'TextAlign.center',
+        'right' || 'end' || '-webkit-right' => 'TextAlign.right',
+        'justify' => 'TextAlign.justify',
+        _ => null,
+      };
+      final owned = n.id != null && options.states ? _owned[n.id] : null;
+      final ownerName = n.id != null ? _so(n.id!) : null;
+      X? onFocusChanged;
+      if (ownerName != null && owned != null && (owned.contains('focus') || owned.contains('focus-within'))) {
+        _usesStates = true;
+        onFocusChanged = Fn(
+          'focused',
+          Call(
+            'CssStates.setOwnerState',
+            pos: [const Lit('context'), Lit(str(ownerName)), const Lit("'focus'"), const Lit('focused')],
+            ctorConst: false,
+          ),
+        );
+      }
+      X? onEmptyChanged;
+      if (ownerName != null &&
+          owned != null &&
+          (owned.contains('placeholder-shown') || owned.contains('not(:placeholder-shown)'))) {
+        _usesStates = true;
+        final neg = owned.contains('not(:placeholder-shown)');
+        onEmptyChanged = Fn(
+          'empty',
+          Call(
+            'CssStates.setOwnerState',
+            pos: [
+              const Lit('context'),
+              Lit(str(ownerName)),
+              Lit(str(neg ? 'not(:placeholder-shown)' : 'placeholder-shown')),
+              Lit(neg ? '!empty' : 'empty'),
+            ],
+            ctorConst: false,
+          ),
+        );
+      }
+      text = Call(
+        'HtmlTextInput',
+        named: {
+          'restChild': text,
+          if (value.isNotEmpty) 'initialValue': Lit(str(value)),
+          if (placeholder.isNotEmpty) 'placeholder': Lit(str(placeholder)),
+          'style': _textStyle(t, emoji: false, node: n),
+          if (align != null) 'textAlign': Lit(align),
+          if (kind == 'password') 'obscureText': const Lit('true'),
+          if (area) 'multiline': const Lit('true'),
+          if (onFocusChanged != null) 'onFocusChanged': onFocusChanged,
+          if (onEmptyChanged != null) 'onEmptyChanged': onEmptyChanged,
+        },
+        ctorConst: false,
+      );
+    } else if (n.tag == 'select' &&
+        !options.referenceOnly &&
+        !n.attrs.containsKey('disabled') &&
+        _selectOptions(n) != null) {
+      final hasCustomBg = n['background-image'] != null && n['background-image'] != 'none';
+      final nativeSelect = (n['appearance'] ?? 'auto') != 'none' && !hasCustomBg;
+      text = Call(
+        'HtmlSelectValue',
+        named: {
+          'restChild': text,
+          'style': _textStyle(t, emoji: false, node: n),
+          if (nativeSelect) 'showChevron': const Lit('true'),
+        },
+        ctorConst: false,
+      );
+    }
+    // HTML §15.5.3 (single-line text/button input controls): the inner line box
+    // is vertically centered inside the control's content box, carrying its
+    // alphabetic baseline with it.
+    if (!area && (n.tag == 'input' || (!options.referenceOnly && n.tag == 'select'))) {
+      if (!options.referenceOnly) {
+        final h = _bb(n, 'height', horizontal: false);
+        final minH = parseLen(n['min-height']);
+        if ((h == null || h.isAuto) && (minH == null || minH.isAuto || minH.isZero)) {
+          return text;
+        }
+        if (h != null && h.isPx && h.px - (_padding(n) + _border(n)).v >= _lineHeightPx(t) - 0.01) {
+          return Call(
+            'Column',
+            named: {
+              'mainAxisAlignment': const Lit('MainAxisAlignment.center'),
+              'crossAxisAlignment': const Lit('CrossAxisAlignment.stretch'),
+              'children': ListX([text]),
+            },
+          );
+        }
+      }
+      _usesCssBox = true;
+      return Call(
+        'FlexLine',
+        named: {
+          'direction': const Lit('Axis.vertical'),
+          'mainAxisAlignment': const Lit('MainAxisAlignment.center'),
+          'children': ListX([text]),
+        },
+      );
+    }
+    return text;
+  }
+
+  /// A control's width and height where the page leaves them `auto`,
+  /// written into its style: a text field 20 characters wide (Blink's
+  /// average character, the face's x-height where its OS/2 average is not
+  /// used), a check box or radio 13 px square, a range 129 by 16.
+  void _controlSize(Node n) {
+    final kind = _controlKind(n);
+    bool auto(String p) => n[p] == null || n[p] == 'auto';
+    final pad = _padding(n), bor = _border(n);
+    final border = n['box-sizing'] == 'border-box';
+    void set(String p, double content, double extra) {
+      if (auto(p)) n.style[p] = '${fmt(content + (border ? extra : 0))}px';
+    }
+
+    final dx = pad.l + pad.r + bor.l + bor.r, dy = pad.t + pad.b + bor.t + bor.b;
+    if (n.tag == 'input' && (kind == 'checkbox' || kind == 'radio')) {
+      set('width', 13, dx);
+      set('height', 13, dy);
+      return;
+    }
+    if (n.tag == 'input' && kind == 'range') {
+      set('width', 129, dx);
+      set('height', 16, dy);
+      return;
+    }
+    final text =
+        n.tag == 'textarea' ||
+        (n.tag == 'input' && const {'text', 'email', 'password', 'search', 'tel', 'url', 'number'}.contains(kind));
+    if (!text || !auto('width')) return;
+    // CSS Flexbox 1 §9.4 step 11: a text form control with `width: auto` in a
+    // column flex container stretches across the cross axis when cross alignment
+    // is `stretch`/`normal` and neither horizontal margin is `auto`. Do not lock
+    // its computed width to the 20-character intrinsic default there.
+    final bp = _boxParent(n);
+    if (bp != null &&
+        _isFlexBox(bp) &&
+        (bp['flex-direction'] ?? 'row').startsWith('column') &&
+        !_isAbs(n) &&
+        (n['margin-left'] != 'auto') &&
+        (n['margin-right'] != 'auto')) {
+      final self = n['align-self'];
+      final align = (self == null || self == 'auto') ? (bp['align-items'] ?? 'normal') : self;
+      if (align == 'normal' || align == 'stretch') return;
+    }
+    final t = n.text ?? _inheritedText(n);
+    final size = px(t['font-size'] ?? '') ?? 13.333;
+    final face = _face(t);
+    final m = face == null ? null : fontMetrics(face.file);
+    final cw = m == null || m.xHeight == 0 ? (size / 2).roundToDouble() : (m.xHeight * size / m.upem).roundToDouble();
+    final cols = n.tag == 'textarea'
+        ? (int.tryParse(n.attrs['cols'] ?? '') ?? 20)
+        : (int.tryParse(n.attrs['size'] ?? '') ?? 20);
+    stats.gap('control width from the face');
+    set('width', n.tag == 'textarea' ? cols * cw : cols * cw + size.roundToDouble() - cw, dx);
+  }
+
+  /// Whether a state entry or a keyframe of [n]'s animation sets [property].
+  bool _changes(Node n, String property) {
+    if (!options.states) return false;
+    if (n.states.values.any((d) => d.style.containsKey(property))) return true;
+    for (final f in _keyframesOf(n)) {
+      if (f.style.containsKey(property)) return true;
+    }
+    return false;
+  }
+
+  List<Keyframe> _keyframesOf(Node n) {
+    final name = splitCommas(n['animation-name'] ?? 'none').first.trim();
+    if (name == 'none') return const [];
+    return page.keyframes['$name@${n.id}'] ?? page.keyframes[name] ?? const [];
+  }
+
+  /// The identity of the first transform [n]'s states or keyframes set: each
+  /// function at its neutral value (css-transforms-1 9, `none` as the
+  /// identity of the other's functions).
+  String? _neutral(Node n) {
+    bool sets(Map<String, String> s) => _transformKeys.any(s.containsKey);
+    final set = [
+      _transformValue((p) => n.style[p]),
+      for (final d in n.states.values)
+        if (sets(d.style)) _transformValue((p) => d.style.containsKey(p) ? d.style[p] : n.style[p]),
+      for (final f in _keyframesOf(n))
+        if (sets(f.style)) _transformValue((p) => f.style[p] ?? n.style[p]),
+    ].nonNulls.where((v) => v.trim() != 'none');
+    if (set.isEmpty) return null;
+    return set.first.replaceAllMapped(RegExp(r'([a-zA-Z0-9]+)\(([^()]*(?:\([^()]*\)[^()]*)*)\)'), (m) {
+      final name = m[1]!;
+      final count = splitCommas(m[2]!).length;
+      final zero = name.startsWith('scale')
+          ? '1'
+          : (name.startsWith('rotate') || name.startsWith('skew') ? '0deg' : '0px');
+      if (name == 'matrix') return 'matrix(1, 0, 0, 1, 0, 0)';
+      return '$name(${List.filled(count, zero).join(', ')})';
+    });
+  }
+
+  /// The keyframes of each animated element, a track per property: the
+  /// frames that set it (the element's own value at 0 and 1 where none
+  /// does), each with its easing to the next; its CssAnimation in [_anims].
+  List<(String, List<_Track>)> _animations() {
+    final out = <(String, List<_Track>)>[];
+    for (final e in _elements) {
+      final id = e.id;
+      final names = splitCommas(e['animation-name'] ?? 'none').map((s) => s.trim()).toList();
+      if (id == null || names.isEmpty || names.first == 'none') continue;
+      final frames = page.keyframes['${names.first}@$id'] ?? page.keyframes[names.first];
+      if (frames == null || frames.isEmpty) continue;
+      if (names.length > 1) stats.gap('several animations on one element');
+      String first(String p, String d) => splitCommas(e[p] ?? d).first.trim();
+      final count = first('animation-iteration-count', '1');
+      final curve = _curve(first('animation-timing-function', 'ease'));
+      final ms = _ms(first('animation-duration', '0s'));
+      final delay = _ms(first('animation-delay', '0s'));
+      final direction = first('animation-direction', 'normal');
+      final fill = first('animation-fill-mode', 'none');
+      final iterations = count == 'infinite' ? -1.0 : (double.tryParse(count) ?? 1.0);
+      final pausedAtRest = first('animation-play-state', 'running') == 'paused';
+      final pauseKeys = <String>[];
+      final resumeKeys = <String>[];
+      for (final se in e.states.entries) {
+        final ps = se.value.style['animation-play-state'];
+        if (ps == null) continue;
+        final psFirst = splitCommas(ps).first.trim();
+        if (psFirst == 'paused') pauseKeys.add(se.key);
+        if (psFirst == 'running') resumeKeys.add(se.key);
+      }
+      _animSpecs['anim:$id'] = _AnimSpec(
+        animKey: 'anim:$id',
+        ownerName: _so(id),
+        ms: ms,
+        delay: delay,
+        iterations: iterations,
+        direction: direction,
+        fill: fill,
+        curve: curve,
+        pausedAtRest: pausedAtRest,
+        pauseKeys: pauseKeys,
+        resumeKeys: resumeKeys,
+      );
+      _anims['anim:$id'] = [
+        'CssAnimation(',
+        'ms: $ms, ',
+        'delay: $delay, ',
+        if (count != '1') 'iterations: ${count == 'infinite' ? '-1' : fmt(iterations)}, ',
+        if (direction != 'normal') "direction: '$direction', ",
+        if (fill != 'none') "fill: '$fill', ",
+        if (curve != 'Curves.ease') 'curve: $curve, ',
+        ')',
+      ].join();
+      final sorted = [...frames]..sort((a, b) => a.offset.compareTo(b.offset));
+      final props = {for (final f in sorted) ...f.style.keys};
+      final tracks = <_Track>[];
+      for (final p in props) {
+        final at = [
+          for (final f in sorted)
+            if (f.style.containsKey(p)) (f.offset, <String, String>{p: f.style[p]!}, f.easing),
+        ];
+        if (at.first.$1 > 0) at.insert(0, (0, const <String, String>{}, null));
+        if (at.last.$1 < 1) at.add((1, const <String, String>{}, null));
+        tracks.add(_Track(p, at));
+      }
+      out.add((id, tracks));
+    }
+    return out;
+  }
+
+  /// The page with each state key on and at each animation frame, merged
+  /// into the tree: a value one of them changes is an `sv` (or `kv`)
+  /// where it is, an element one of them shows or hides an `if`.
+  final _clock = Stopwatch();
+
+  void _mergeVariants(List<int> bands) {
+    if (!options.states) return;
+    final keys = _stateKeys();
+    final anims = _animations();
+    if (keys.isEmpty && anims.isEmpty) return;
+    final groups = <_Group>[];
+    final trees = <X>[_tree!];
+    _clock.reset();
+    _clock.start();
+    // A combined key applies its component overlays wherever it has no
+    // explicit entry. Keep one more reference tree for the component with
+    // the most repeated work (typically the page-wide dark scheme).
+    final component = _sharedComponent(keys, page.stateIndex);
+    _LoweringCache? shared;
+    // Pre-scan exact element IDs touched by every state key (including ranges &
+    // placeholders) and precompute per-band projected base pages ONCE so each
+    // state key only overlays its ~2-5 affected nodes instead of re-projecting
+    // the entire DOM across all bands.
+    final exactIdsByStateKey = <String, Set<String>>{};
+    for (final n in _elements) {
+      final id = n.id;
+      if (id == null) continue;
+      for (final sk in n.states.keys) {
+        (exactIdsByStateKey[sk] ??= {}).add(id);
+      }
+      for (final r in n.ranges) {
+        for (final sk in r.states.keys) {
+          (exactIdsByStateKey[sk] ??= {}).add(id);
+        }
+      }
+      if (n.placeholder case final ph?) {
+        for (final sk in ph.states.keys) {
+          (exactIdsByStateKey[sk] ??= {}).add(id);
+        }
+        for (final r in ph.ranges) {
+          for (final sk in r.states.keys) {
+            (exactIdsByStateKey[sk] ??= {}).add(id);
+          }
+        }
+      }
+    }
+
+    Map<String, Node> indexById(Page p) => {
+      for (final n in p.elements)
+        if (n.id != null) n.id!: n,
+    };
+
+    final baseOtherBands = _otherBandPages(page, bands);
+    final baseBandById = <int, Map<String, Node>>{
+      -1: _byId,
+      for (final e in baseOtherBands.entries) e.key: indexById(e.value),
+    };
+    Page? sharedBasePage;
+    Map<int, Page>? sharedOtherBands;
+    final prefixCaches = <String, _LoweringCache>{};
+    final prefixBasePages = <String, Page>{};
+    final prefixOtherBands = <String, Map<int, Page>>{};
+    final prefixRevealers = <String>{};
+
+    Set<String> deltaIdsFor(String key, {String? skipPart}) {
+      final out = <String>{};
+      void addKey(String k) {
+        if (exactIdsByStateKey[k] case final ids?) out.addAll(ids);
+      }
+
+      addKey(key);
+      final parts = key.split(' ');
+      final dark = parts.first == 'scheme:dark';
+      for (final part in parts) {
+        if (skipPart != null && part == skipPart) continue;
+        addKey(part);
+        if (dark && part != 'scheme:dark') addKey('scheme:dark $part');
+        final at = part.indexOf(':');
+        if (at > 0 && !part.startsWith('scheme:')) {
+          final owner = part.substring(0, at);
+          for (final a in _statesOf(part.substring(at + 1))) {
+            final ak = '$owner:$a';
+            addKey(ak);
+            if (dark) addKey('scheme:dark $ak');
+          }
+        }
+      }
+      if (dark && skipPart != 'scheme:dark') {
+        final chain = parts.sublist(1).join(' ');
+        if (chain.isNotEmpty) addKey(chain);
+      }
+      return out;
+    }
+
+    // For any state key whose affected elements all live inside an ancestor that
+    // is `display: none` at rest (e.g. a switch or hover state inside a hidden
+    // tab panel or closed popover), pair it with the key(s) that reveal that
+    // ancestor so its descendants are actually lowered when active.
+    if (!options.keys) {
+      final keySet = keys.toSet();
+      final revealersOf = <Node, List<String>>{};
+      for (final el in _elements) {
+        if (_display(el) != 'none') continue;
+        final revs = <String>[];
+        for (final entry in el.states.entries) {
+          final d = entry.value.style['display'];
+          if (d != null && d != 'none' && !entry.key.contains(' ') && entry.key != 'scheme:dark') {
+            revs.add(entry.key);
+          }
+        }
+        if (revs.isNotEmpty) revealersOf[el] = revs;
+      }
+      final revUseCount = <String, int>{};
+      if (revealersOf.isNotEmpty) {
+        for (final k in keys.toList()) {
+          if (k == 'scheme:dark' || k.contains(' ')) continue;
+          if (k.contains(':disabled') ||
+              k.contains(':focus-visible') ||
+              k.contains(':focus-within') ||
+              k.endsWith(':focus')) {
+            continue;
+          }
+          final ids = page.stateIndex[k];
+          if (ids == null || ids.isEmpty) continue;
+          Set<String>? commonRevealers;
+          var allHidden = true;
+          for (final id in ids) {
+            final node = _byId[id];
+            if (node == null) continue;
+            final nodeRevs = <String>{};
+            var hiddenAncestor = false;
+            for (var p = node.parent; p != null; p = p.parent) {
+              if (_display(p) == 'none') {
+                hiddenAncestor = true;
+                if (revealersOf[p] case final rs?) nodeRevs.addAll(rs);
+              }
+            }
+            if (!hiddenAncestor) {
+              allHidden = false;
+              break;
+            }
+            commonRevealers = commonRevealers == null ? nodeRevs : commonRevealers.intersection(nodeRevs);
+          }
+          if (allHidden && commonRevealers != null && commonRevealers.isNotEmpty) {
+            for (final rev in commonRevealers) {
+              if (rev == k) continue;
+              final combined = '$rev $k';
+              if (keySet.add(combined)) {
+                keys.add(combined);
+                revUseCount[rev] = (revUseCount[rev] ?? 0) + 1;
+              }
+            }
+          }
+        }
+      }
+      for (final e in revUseCount.entries) {
+        if (e.value >= 2 && e.key != component) prefixRevealers.add(e.key);
+      }
+    }
+
+    // atWidth, inState and atFrame use projected nodes. If projection changes
+    // token hints, use a projected reference at the original width too. The
+    // remaining bands are already projections. A small local overlay avoids
+    // reopening or closing a whole dialog for every later state.
+    var needsProjectedBase = _elements.any((n) => n.vars.isNotEmpty);
+    final local = needsProjectedBase ? _smallestLocalState(keys, component) : null;
+    Set<String> projectedBaseDirtyIds = const {};
+    final svgRefs = _svgRefTargets();
+    X lowered(
+      Page p, {
+      String? key,
+      Map<int, Page>? bandPages,
+      Set<String>? hintIds,
+      String? prefixKey,
+    }) {
+      final captureShared = key != null && key == component;
+      final capturePrefix = key != null && !captureShared && prefixRevealers.contains(key);
+      if (captureShared) shared = _LoweringCache(_owned, this);
+      if (capturePrefix) prefixCaches[key] = _LoweringCache(_owned, this);
+      final useShared = !capturePrefix && component != null && (key?.split(' ').contains(component) ?? false);
+      final _LoweringCache? cache;
+      final _BoxCache? previous;
+      if (captureShared) {
+        cache = shared;
+        previous = _bandCaches?.bands[p.width];
+      } else if (capturePrefix) {
+        cache = prefixCaches[key];
+        previous = _bandCaches?.bands[p.width];
+      } else if (prefixKey != null && prefixCaches[prefixKey] != null) {
+        cache = prefixCaches[prefixKey];
+        previous = cache!.bands[p.width];
+      } else {
+        cache = useShared ? shared ?? _bandCaches : _bandCaches;
+        previous = cache?.bands[p.width];
+      }
+      final projectBase =
+          !captureShared &&
+          !capturePrefix &&
+          prefixKey == null &&
+          (key != null && key == local ||
+              needsProjectedBase && !useShared && (key == null || !key.startsWith('scheme:') && !key.contains(' ')));
+      if (projectBase) {
+        needsProjectedBase = false;
+        if (key != null) projectedBaseDirtyIds = deltaIdsFor(key);
+      }
+      final record = captureShared || capturePrefix || projectBase ? _BoxCache() : null;
+      if (record != null) cache!.bands[p.width] = record;
+      final pages = bandPages ?? _otherBandPages(p, bands);
+      if (captureShared) {
+        sharedBasePage = p;
+        sharedOtherBands = pages;
+      } else if (capturePrefix) {
+        prefixBasePages[key] = p;
+        prefixOtherBands[key] = pages;
+      }
+      final effHints = captureShared || capturePrefix || projectBase || hintIds == null
+          ? null
+          : (!useShared && prefixKey == null && projectedBaseDirtyIds.isNotEmpty
+                ? {...hintIds, ...projectedBaseDirtyIds}
+                : hintIds);
+      final isDarkKey = key != null && (key == 'scheme:dark' || key.split(' ').contains('scheme:dark'));
+      final hasSvgDefChange =
+          effHints == null ||
+          effHints.any((id) {
+            final orig = _byId[id];
+            return orig != null &&
+                orig.states.values.any((d) => d.svg != null && (d.svg!.contains('<symbol') || d.svg!.contains('<defs')));
+          });
+      final v = Emitter(
+        p,
+        tokens,
+        options: options,
+        svgs: _svgs,
+        origin: _origin,
+        screenVars: screenVars,
+        hintDirtyIds: effHints,
+        rasterFiles: _rasterFiles,
+        svgFiles: _svgFiles,
+        pictureFiles: _pictureFiles,
+        labelForIds: _labelForIds,
+      )
+        .._svgRefCache = hasSvgDefChange ? null : svgRefs
+        .._bandCaches = cache
+        .._reuseBoxes = previous
+        .._recordBoxes = record
+        .._textBase = (isDarkKey ? _textBaseDark : null) ?? _textBase
+        .._cascadePlan = _cascadePlan
+        .._lowerTree();
+      if (bands.length > 1) {
+        v._mergeBands(bands, pages, effHints);
+      }
+      _usesCssBox |= v._usesCssBox;
+      _usesPictures |= v._usesPictures;
+      usesTabBar |= v.usesTabBar;
+      _usesUi |= v._usesUi;
+      _usesStates |= v._usesStates;
+      pictureIds.addAll(v.pictureIds);
+      return v._tree!;
+    }
+
+    for (final k in keys) {
+      final isCapture = k == component || prefixRevealers.contains(k);
+      final parts = k.contains(' ') ? k.split(' ') : const <String>[];
+      final useShared = !isCapture && component != null && parts.contains(component) && sharedBasePage != null;
+      final prefixKey = !isCapture && !useShared && parts.length == 2 && prefixBasePages.containsKey(parts.first)
+          ? parts.first
+          : null;
+      final isProject =
+          !isCapture &&
+          prefixKey == null &&
+          (k == local || (needsProjectedBase && !useShared && !k.startsWith('scheme:') && !k.contains(' ')));
+      if (isCapture || isProject) {
+        trees.add(lowered(page.inState(k), key: k));
+      } else {
+        final skipPart = useShared ? component : prefixKey;
+        final delta = deltaIdsFor(k, skipPart: skipPart);
+        final refBase = useShared
+            ? sharedBasePage!
+            : (prefixKey != null ? prefixBasePages[prefixKey]! : page);
+        final refBands = useShared
+            ? sharedOtherBands!
+            : (prefixKey != null ? prefixOtherBands[prefixKey]! : baseOtherBands);
+        final p = page.overlayStateOnBand(k, -1, refBase, baseBandById[-1]!, delta);
+        final bPages = bands.length > 1
+            ? {
+                for (final e in refBands.entries)
+                  e.key: page.overlayStateOnBand(k, e.key, e.value, baseBandById[e.key]!, delta),
+              }
+            : const <int, Page>{};
+        trees.add(lowered(p, key: k, bandPages: bPages, hintIds: delta, prefixKey: prefixKey));
+      }
+      groups.add(_Group(k, anim: false));
+    }
+    for (final (id, tracks) in anims) {
+      for (final t in tracks) {
+        for (final (offset, style, easing) in t.frames) {
+          trees.add(lowered(page.atFrame(id, style)));
+          groups.add(_Group('anim:$id', anim: true, track: t.property, offset: offset, easing: easing));
+        }
+      }
+    }
+    if (Platform.environment.containsKey('H2F_TIMING')) {
+      stderr.writeln(
+        '${page.id} variants: ${keys.length} keys, ${trees.length - 1 - keys.length} frames, lowered in ${_clock.elapsedMilliseconds} ms',
+      );
+      _clock.reset();
+    }
+    _variants = _Variants(groups);
+    _tree = _mergeAll(trees);
+    _variants = null;
+    if (Platform.environment.containsKey('H2F_TIMING')) {
+      stderr.writeln('${page.id} variants merged in ${_clock.elapsedMilliseconds} ms');
+    }
+    _motionTables(keys);
+    _usesStates = true;
+  }
+
+  /// A value the variants change: the base's under each state key that
+  /// changes it (`sv`), the frames' through each animation (`kv`).
+  X _variantLeaf(List<X> xs) {
+    final v = _variants!;
+    var out = xs[0];
+    // One `sv` per run of keys with one holder: its own keys short
+    // (`:hover`), in the order they apply.
+    final runs = <(String, List<String>, List<X>)>[];
+    // Track what the runtime already evaluates to from the emitted keys when
+    // all atoms of a higher-rank key are active. If the existing subset keys
+    // already yield the same value, the compound key is provably redundant
+    // (e.g., `scheme:dark card:hover btn:hover` where `btn:hover` changes nothing).
+    X? darkVal;
+    final emitted = <(Set<String>, X)>[];
+    bool redundant(int idx, X val) {
+      final g = v.groups[idx];
+      final atoms = g.atoms;
+      var effective = g.isDark && darkVal != null ? darkVal : xs[0];
+      for (final (subAtoms, subVal) in emitted) {
+        if (subAtoms.length <= atoms.length && subAtoms.every(atoms.contains)) effective = subVal;
+      }
+      return identical(effective, val) || _same(effective, val);
+    }
+
+    for (var i = 1; i < xs.length; i++) {
+      final g = v.groups[i - 1];
+      if (g.anim) continue;
+      if (g.key == 'scheme:dark') {
+        if (identical(xs[i], xs[0]) || _same(xs[i], xs[0])) continue;
+        // The platform's brightness, no element's state. It is the first
+        // key (_stateKeys), so the base it changes is what the others
+        // change in turn.
+        out = _dark(out, xs[i]);
+        darkVal = xs[i];
+        continue;
+      }
+      if (redundant(i - 1, xs[i])) continue;
+      emitted.add((g.atoms, xs[i]));
+      var effKey = g.key;
+      if (_revealStripKey != null && effKey.startsWith('$_revealStripKey ')) {
+        effKey = effKey.substring(_revealStripKey!.length + 1);
+      }
+      final holder = _so(_holderOf(effKey));
+      _stateHolders.add(holder);
+      final key = _sk(effKey);
+      final short = _motionKey(holder, key);
+      if (runs.isEmpty || runs.last.$1 != holder) runs.add((holder, [], []));
+      runs.last.$2.add(short);
+      runs.last.$3.add(xs[i]);
+    }
+    for (final (holder, keys, values) in runs) {
+      out = Call('context.stateOf', pos: [Lit(str(holder)), out, MapX(keys, values)], ctorConst: false);
+    }
+    final tracks = <String, List<(X, _Group)>>{};
+    for (var i = 1; i < xs.length; i++) {
+      final g = v.groups[i - 1];
+      if (g.anim) tracks.putIfAbsent('${g.key}|${g.track}', () => []).add((xs[i], g));
+    }
+    for (final frames in tracks.values) {
+      if (frames.every((f) => _same(f.$1, xs[0]))) continue;
+      final eased = frames.any((f) => f.$2.easing != null);
+      out = Call(
+        'context.keyframes',
+        pos: [
+          Lit(str(_sk(frames.first.$2.key))),
+          out,
+          ListX([for (final f in frames) Lit(fmt(f.$2.offset))]),
+          ListX([for (final f in frames) f.$1]),
+          if (eased) ListX([for (final f in frames) Lit(f.$2.easing == null ? 'null' : _curve(f.$2.easing))]),
+        ],
+        ctorConst: false,
+      );
+    }
+    return out;
+  }
+
+  /// [light] in the light scheme, [dark] in the dark: the test as deep as
+  /// one argument of theirs is all that differs
+  /// (`BoxDecoration(color: context.isDark ? a : b, ...)`).
+  X _dark(X light, X dark) {
+    // A shared value other than a colour or a text style is looked into: a
+    // decoration whose colour alone differs.
+    X open(X x) => x is Tok && x.kind != 'c' && x.kind != 't' ? x.value : x;
+    final l = open(light), d = open(dark);
+    if (l.runtimeType == Call &&
+        d.runtimeType == Call &&
+        l is Call &&
+        d is Call &&
+        l.name == d.name &&
+        l.name != darkScheme &&
+        l.pos.length == d.pos.length &&
+        l.named.length == d.named.length &&
+        l.named.keys.every(d.named.containsKey)) {
+      final pos = [
+        for (var i = 0; i < l.pos.length; i++)
+          if (!_same(l.pos[i], d.pos[i])) i,
+      ];
+      final named = [
+        for (final k in l.named.keys)
+          if (!_same(l.named[k]!, d.named[k]!)) k,
+      ];
+      const multiDiffDarkStyles = {
+        'BoxDecoration',
+        'Border',
+        'Border.all',
+        'Border.fromBorderSide',
+        'BorderSide',
+        'BoxShadow',
+        'TextStyle',
+        'LinearGradient',
+        'RadialGradient',
+        'SweepGradient',
+        'GradientBand',
+        'InnerShadow',
+        'OuterShadow',
+        'ColorFilter.mode',
+        'SvgTheme',
+      };
+      if (pos.length + named.length == 1 ||
+          (options.sourceShapeOnly &&
+              screenVars.themedColors.isNotEmpty &&
+              pos.length + named.length > 1 &&
+              multiDiffDarkStyles.contains(l.name))) {
+        final mergedPos = [
+          for (var i = 0; i < l.pos.length; i++) pos.contains(i) ? _dark(l.pos[i], d.pos[i]) : l.pos[i],
+        ];
+        final mergedNamed = {
+          for (final e in l.named.entries) e.key: named.contains(e.key) ? _dark(e.value, d.named[e.key]!) : e.value,
+        };
+        if (pos.length + named.length == 1 ||
+            !_containsDarkTernary(mergedPos) && !_containsDarkTernary(mergedNamed.values)) {
+          return Call(
+            l.name,
+            pos: mergedPos,
+            named: mergedNamed,
+            ctorConst: l.ctorConst,
+          );
+        }
+      }
+    }
+    if (options.sourceShapeOnly && screenVars.themedColors.isNotEmpty) {
+      final themed = _matchThemedColor(light, dark);
+      if (themed != null) {
+        return Call(paletteColorCall, pos: [Lit(themed), light, dark], ctorConst: false);
+      }
+    }
+    return Call(darkScheme, pos: [light, dark], ctorConst: false);
+  }
+
+  static bool _containsDarkTernary(Iterable<X> xs) {
+    bool has(X x) => switch (x) {
+      Sel s => has(s.on) || has(s.off),
+      Call c => c.name == darkScheme || c.pos.any(has) || c.named.values.any(has),
+      ListX l => l.items.any(has),
+      Tok t => has(t.value),
+      Pick p => p.runs.any((r) => has(r.$2)),
+      _ => false,
+    };
+    return xs.any(has);
+  }
+
+  String? _matchThemedColor(X light, X dark) {
+    int? argbOf(X x) {
+      final inner = x is Tok ? x.value : x;
+      if (inner is! Call || inner.name != 'Color' || inner.pos.length != 1) return null;
+      final lit = inner.pos.single;
+      if (lit is! Lit) return null;
+      final m = RegExp(r'^0x([0-9A-Fa-f]{8})$').firstMatch(lit.code.trim());
+      return m == null ? null : int.tryParse(m[1]!, radix: 16);
+    }
+
+    final la = argbOf(light), da = argbOf(dark);
+    if (la == null || da == null || la == da) return null;
+    final lv = light is Tok ? light.cssVar : null;
+    final dv = dark is Tok ? dark.cssVar : null;
+    if (lv != null) {
+      final entry = screenVars.themedColors[lv];
+      if (entry != null && entry.light == la && entry.dark == da) return lv;
+    }
+    if (dv != null) {
+      final entry = screenVars.themedColors[dv];
+      if (entry != null && entry.light == la && entry.dark == da) return dv;
+    }
+    return screenVars.uniqueThemedColorByPair[(la, da)];
+  }
+
+  late final Map<String, Node> _byId = {
+    for (final e in _elements)
+      if (e.id != null) e.id!: e,
+  };
+
+  /// The element whose entry under [key] a value in the merge's element
+  /// comes from: one the key changes, in it or under it (an inline box is
+  /// part of the flow that holds it); the element itself where none is.
+  String _holderOf(String key) {
+    final ids = page.stateIndex[key] ?? const <String>[];
+    if (ids.contains(_mergeOwner)) return _mergeOwner;
+    bool under(Node? n) {
+      for (var c = n; c != null; c = c.parent) {
+        if (c.id == _mergeOwner) return true;
+      }
+      return false;
+    }
+
+    final inside = [
+      for (final id in ids)
+        if (under(_byId[id])) id,
+    ];
+    return inside.length == 1 ? inside.single : _mergeOwner;
+  }
+
+  /// The test an item of a list is there under: true where the base has it
+  /// unless a key that takes it away is on, else a key that brings it.
+  String _variantTest(List<bool> on) {
+    final v = _variants!;
+    final off = <String>{}, bring = <String>{};
+    for (var i = 1; i < on.length; i++) {
+      final g = v.groups[i - 1];
+      if (g.anim || on[i] == on[0]) continue;
+      (on[i] ? bring : off).add(g.key);
+    }
+    Set<String> simplify(Set<String> keys) {
+      if (keys.length <= 1) return keys;
+      final parts = {for (final k in keys) k: k.split(' ').toSet()};
+      return {
+        for (final k in keys)
+          if (!keys.any((other) => other != k && parts[other]!.length < parts[k]!.length && parts[other]!.every(parts[k]!.contains)))
+            k,
+      };
+    }
+
+    if (on[0]) {
+      final s = simplify(off);
+      return s.isEmpty ? 'true' : s.map((k) => '!context.isOn(${str(_sk(k))})').join(' && ');
+    }
+    final s = simplify(bring);
+    return s.isEmpty ? 'false' : s.map((k) => 'context.isOn(${str(_sk(k))})').join(' || ');
+  }
+
+  /// Each element's transitions under each key: the destination style's
+  /// `transition-*` going there, the base's coming back (FORMAT v2), in
+  /// each band of widths whose ranges set them differently (from the width
+  /// each starts at).
+  void _motionTables(List<String> keys) {
+    final bands = page.bands;
+    for (final k in keys) {
+      for (final id in page.stateIndex[k] ?? const <String>[]) {
+        final n = _byId[id];
+        if (n == null) continue;
+        final byBand = <int, (String?, String?)>{};
+        (String?, String?)? last;
+        for (final b in bands) {
+          final t = _timingAt(n, k, b, n.changedAt(b, k));
+          if (t != last) byBand[b] = t;
+          last = t;
+        }
+        if (byBand.values.every((t) => t.$1 == null && t.$2 == null)) continue;
+        (_motion[id] ??= {})[k] = byBand;
+      }
+    }
+  }
+
+  /// The properties a child has from its parent where it sets none.
+  static const _inherited = {
+    'color', 'fill', 'fill-opacity', 'stroke', 'stroke-opacity', 'stroke-width', 'font-size', 'font-weight', //
+    'font-style', 'letter-spacing', 'word-spacing', 'line-height', 'text-shadow', 'visibility',
+  };
+
+  /// [n]'s transitions on [changed] under [key] at [width], going and coming
+  /// back. A property it has from its parent and runs no transition of its
+  /// own on follows the parent's: an svg's currentColor changes as the
+  /// button's colour does.
+  (String?, String?) _timingAt(Node n, String key, int width, Set<String> changed) {
+    final (on, onText) = n.at(width, key);
+    var into = _timingOf(on, changed), back = _timingOf(n.at(width).$1, changed);
+    final parent = n.parent;
+    if (parent == null || (into != null && back != null)) return (into, back);
+    final (up, upText) = parent.at(width, key);
+    final follow = {
+      for (final p in changed)
+        if (_inherited.contains(p) && _timingOf(on, {p}) == null && (on[p] ?? onText?[p]) == (up[p] ?? upText?[p])) p,
+    };
+    if (follow.isEmpty) return (into, back);
+    final (pi, pb) = _timingAt(parent, key, width, follow);
+    return (into ?? pi, back ?? pb);
+  }
+
+  /// The Timing code of the transition [style] runs on [changed], the
+  /// longest of the ones that cover any of them; null for none.
+  String? _timingOf(Map<String, String> style, Set<String> changed) {
+    List<String> list(String p, String d) => [for (final s in splitCommas(style[p] ?? d)) s.trim()];
+    final props = list('transition-property', 'all');
+    final durs = list('transition-duration', '0s');
+    final fns = list('transition-timing-function', 'ease');
+    final delays = list('transition-delay', '0s');
+    bool covers(String p, String c) =>
+        p == 'all' ||
+        p == c ||
+        c.startsWith('$p-') ||
+        (p == 'border-color' && c.startsWith('border-') && c.endsWith('-color')) ||
+        (p == 'border-width' && c.startsWith('border-') && c.endsWith('-width')) ||
+        (p == 'border-radius' && c.startsWith('border-') && c.endsWith('-radius')) ||
+        (p == 'inset' && const {'top', 'right', 'bottom', 'left'}.contains(c));
+    String? best;
+    var longest = 0;
+    for (var i = 0; i < props.length; i++) {
+      final p = props[i];
+      if (p == 'none' || !changed.any((c) => covers(p, c))) continue;
+      final ms = _ms(durs[i % durs.length]), delay = _ms(delays[i % delays.length]);
+      if (ms <= 0 && delay <= 0) continue;
+      if (ms + delay <= longest) continue;
+      longest = ms + delay;
+      final curve = _curve(fns[i % fns.length]);
+      best = delay == 0 ? 'Timing($ms, $curve)' : 'Timing($ms, $curve, delay: $delay)';
+    }
+    return best;
+  }
+
+  /// Whether [shortKey] references only the nearest owner (optionally paired
+  /// with `scheme:dark`), e.g. `:hover` or `scheme:dark :aria-pressed`.
+  static bool _isOwnLocalKey(String shortKey) {
+    var hasLocal = false;
+    for (final part in shortKey.split(' ')) {
+      if (part.startsWith(':')) {
+        hasLocal = true;
+      } else if (part != 'scheme:dark') {
+        return false;
+      }
+    }
+    return hasLocal;
+  }
+
+  /// Expands owner-relative `:...` parts in [key] with [owner].
+  static String _expandShortKey(String owner, String key) {
+    if (key.startsWith(':')) return '$owner$key';
+    if (!key.contains(' :')) return key;
+    return key.replaceAll(' :', ' $owner:');
+  }
+
+  /// A key of [element]'s own in the motion table, short: `:hover` or
+  /// `scheme:dark :hover`.
+  static String _motionKey(String element, String key) {
+    if (key.startsWith('$element:') && !key.contains(' ')) return key.substring(element.length);
+    if (!key.contains(' ')) return key;
+    final parts = key.split(' ');
+    if (parts.any((p) => p.startsWith('$element:')) &&
+        parts.every((p) => p == 'scheme:dark' || p.startsWith('$element:'))) {
+      return [
+        for (final p in parts) p.startsWith('$element:') ? p.substring(element.length) : p,
+      ].join(' ');
+    }
+    return key;
+  }
+
+  /// How many times the page's transitions use each timing.
+  Map<String, int>? _timingCounts;
+
+  /// What reads the states of the nearest owner reads them from it
+  /// (`context.state(base, {':hover': x})`, `context.isOn(':focus')`) and
+  /// the owner carries its own transitions (descendants with their own
+  /// transition timing pass `timing:` / `motion:` directly on `context.state`);
+  /// purely local owners drop their global `id:` so repeated widgets share
+  /// cleanly without fake ID parameters.
+  void _scopeStates() {
+    if (!options.states || !_usesStates) return;
+    _timingCode(null, null);
+
+    // Pre-pass (non-keyed builds): merge single-owner local toggle owners that
+    // have no `StateOwner` of their own (e.g. a hidden `<input type="checkbox">`
+    // inside its `<label>`'s `StateOwner`) onto their unique enclosing
+    // `StateOwner`, so descendants fold cleanly onto `context.state`.
+    if (!options.keys && !options.referenceOnly) {
+      final blocked = <String>{'scheme'};
+      void blockKey(String key) {
+        for (final part in key.split(' ')) {
+          if (ownerOf(part) case (final name, _)) blocked.add(name);
+        }
+      }
+
+      for (final k in _anims.keys) {
+        blockKey(_sk(k));
+      }
+      for (final slots in _stateGroups.values) {
+        for (final slot in slots) {
+          for (final part in slot.split('|')) {
+            blockKey(part);
+          }
+        }
+      }
+
+      final toggleAtoms = <String, Set<String>>{};
+      final ownerAtoms = <String, Set<String>>{};
+      final ownerFlags = <String, Set<String>>{};
+      final refScopes = <String, Set<Call?>>{};
+      final callOwnerName = Map<Call, String>.identity();
+      final ownSoCall = <String, Call?>{};
+      final ownSoParent = <String, Call?>{};
+      final hasNestedSo = <String>{};
+
+      void recordOwnerKey(String key, Call? curOwner, String? curOwnerName) {
+        for (final part in key.split(' ')) {
+          if (part.startsWith(':')) {
+            if (curOwnerName != null) {
+              ownerAtoms.putIfAbsent(curOwnerName, () => {}).addAll(cssStateAtoms(part.substring(1)));
+            }
+            continue;
+          }
+          if (ownerOf(part) case (final name, final at) when at == 0 && name != 'scheme') {
+            final atoms = cssStateAtoms(part.substring(name.length + 1));
+            ownerAtoms.putIfAbsent(name, () => {}).addAll(atoms);
+            refScopes.putIfAbsent(name, () => <Call?>{}).add(curOwner);
+          }
+        }
+      }
+
+      for (final e in _motion.entries) {
+        for (final rawK in e.value.keys) {
+          for (final part in _sk(rawK).split(' ')) {
+            if (ownerOf(part) case (final name, final at) when at == 0 && name != 'scheme') {
+              ownerAtoms.putIfAbsent(name, () => {}).addAll(cssStateAtoms(part.substring(name.length + 1)));
+            }
+          }
+        }
+      }
+
+      final visitedMerge = <(X, Call?)>{};
+      void scanMerge(X x, Call? curOwner, String? curOwnerName) {
+        if (!visitedMerge.add((x, curOwner))) return;
+        switch (x) {
+          case Ref r:
+            scanMerge(r.body, curOwner, curOwnerName);
+          case Call c when c.name == 'StateOwner':
+            final idLit = c.named['id'] as Lit?;
+            final rawId = idLit?.code;
+            final name = rawId?.substring(1, rawId.length - 1);
+            if (curOwnerName != null) hasNestedSo.add(curOwnerName);
+            if (name != null) {
+              callOwnerName[c] = name;
+              final flags = ownerFlags.putIfAbsent(name, () => {});
+              if (c.named['hover'] != null) flags.add('hover');
+              if (c.named['press'] != null) flags.add('active');
+              if (c.named['focus'] != null) flags.addAll(const ['focus', 'focus-visible', 'focus-within']);
+              if (c.named['within'] != null) flags.add('focus-within');
+              final cursor = c.named['cursor'];
+              final parentCursor = curOwner?.named['cursor'];
+              final cursorOk =
+                  cursor == null ||
+                  (cursor is Lit &&
+                      (cursor.code == 'MouseCursor.defer' ||
+                          (cursor.code == 'SystemMouseCursors.click' &&
+                              parentCursor is Lit &&
+                              parentCursor.code == 'SystemMouseCursors.click')));
+              if (c.named.containsKey('controller') || !cursorOk || ownSoCall.containsKey(name)) {
+                ownSoCall[name] = null;
+                blocked.add(name);
+              } else {
+                ownSoCall[name] = c;
+                ownSoParent[name] = curOwner;
+              }
+            }
+            for (final e in c.named.entries) {
+              if (e.key == 'id') continue;
+              if (e.key == 'child') {
+                scanMerge(e.value, name == null ? curOwner : c, name ?? curOwnerName);
+              } else {
+                scanMerge(e.value, curOwner, curOwnerName);
+              }
+            }
+          case Call c when c.name == 'StateToggle':
+            final act = c.named['action'];
+            final isToggle = act == null || (act is Lit && act.code == "'toggle'");
+            final rawLit = c.named['toggle'];
+            if (rawLit is Lit && rawLit.code.length >= 2 && rawLit.code.startsWith("'")) {
+              final raw = rawLit.code.substring(1, rawLit.code.length - 1);
+              if (c.named['group'] != null || !isToggle || raw.contains(' ')) {
+                blockKey(raw);
+              } else if (ownerOf(raw) case (final name, final at) when at == 0 && name != 'scheme') {
+                final atom = raw.substring(name.length + 1);
+                toggleAtoms.putIfAbsent(name, () => {}).add(atom);
+                recordOwnerKey(raw, curOwner, curOwnerName);
+              }
+            }
+            for (final e in c.named.entries) {
+              if (e.key != 'toggle') scanMerge(e.value, curOwner, curOwnerName);
+            }
+          case Call c when (c.name == 'CssStates.activate' || c.name == 'CssStates.setOwnerState') &&
+              c.pos.length >= 2 &&
+              c.pos[1] is Lit:
+            final lit = (c.pos[1] as Lit).code;
+            if (lit.length >= 2 && lit.startsWith("'")) {
+              final body = lit.substring(1, lit.length - 1);
+              blocked.add(body);
+              blockKey(body);
+            }
+            for (final p in c.pos) {
+              scanMerge(p, curOwner, curOwnerName);
+            }
+            for (final v in c.named.values) {
+              scanMerge(v, curOwner, curOwnerName);
+            }
+          case Call c when (c.name == 'context.state' || c.name == 'context.stateOf') &&
+              c.pos.length >= 2 &&
+              c.pos.last is MapX:
+            final map = c.pos.last as MapX;
+            final holder = c.name == 'context.stateOf' && c.pos.length == 3 && c.pos[0] is Lit
+                ? (c.pos[0] as Lit).code.substring(1, (c.pos[0] as Lit).code.length - 1)
+                : null;
+            for (final k in map.keys) {
+              if (k.startsWith(':') || k.contains(' :')) {
+                if (holder != null) {
+                  recordOwnerKey(_expandShortKey(holder, k), curOwner, curOwnerName);
+                } else {
+                  recordOwnerKey(k, curOwner, curOwnerName);
+                }
+              } else {
+                recordOwnerKey(k, curOwner, curOwnerName);
+              }
+            }
+            for (var i = 0; i < c.pos.length - 1; i++) {
+              if (i == 0 && c.name == 'context.stateOf') continue;
+              scanMerge(c.pos[i], curOwner, curOwnerName);
+            }
+            for (final item in map.items) {
+              scanMerge(item, curOwner, curOwnerName);
+            }
+            for (final v in c.named.values) {
+              scanMerge(v, curOwner, curOwnerName);
+            }
+          case Call c:
+            for (final p in c.pos) {
+              scanMerge(p, curOwner, curOwnerName);
+            }
+            for (final v in c.named.values) {
+              scanMerge(v, curOwner, curOwnerName);
+            }
+          case Lit l:
+            if (l.code.contains("'")) {
+              for (final m in RegExp(r"'([^'\\$]*)'").allMatches(l.code)) {
+                blockKey(m[1]!);
+                if (_isStateOwner(m[1]!)) blocked.add(m[1]!);
+              }
+            }
+          case MapX m:
+            for (final k in m.keys) {
+              blockKey(k);
+            }
+            for (final i in m.items) {
+              scanMerge(i, curOwner, curOwnerName);
+            }
+          case ListX l:
+            for (final i in l.items) {
+              scanMerge(i, curOwner, curOwnerName);
+            }
+          case Named nm:
+            scanMerge(nm.inner, curOwner, curOwnerName);
+          case Fn f:
+            scanMerge(f.body, curOwner, curOwnerName);
+          case Then t:
+            if (t.suffix.contains("'")) {
+              for (final m in RegExp(r"'([^'\\$]*)'").allMatches(t.suffix)) {
+                blockKey(m[1]!);
+                if (_isStateOwner(m[1]!)) blocked.add(m[1]!);
+              }
+            }
+            scanMerge(t.target, curOwner, curOwnerName);
+          case Pick p:
+            for (final (_, v) in p.runs) {
+              scanMerge(v, curOwner, curOwnerName);
+            }
+          case Cond c:
+            for (final m in RegExp(r"context\.isOn\('([^']*)'\)").allMatches(c.test)) {
+              recordOwnerKey(m[1]!, curOwner, curOwnerName);
+            }
+            scanMerge(c.item, curOwner, curOwnerName);
+          default:
+        }
+      }
+
+      scanMerge(_tree!, null, null);
+      for (final spec in _animSpecs.values) {
+        blocked.add(spec.ownerName);
+        for (final k in [...spec.pauseKeys, ...spec.resumeKeys]) {
+          blockKey(_sk(k));
+        }
+      }
+
+      final mergeTo = <String, String>{};
+      final unwrapSoCalls = Set<Call>.identity();
+      final addFlagsByTarget = Map<Call, Set<String>>.identity();
+      final claimedAtomsByTarget = <String, Set<String>>{};
+      bool isConstTrueFlag(Call so, String key) => so.named[key] is Lit && (so.named[key]! as Lit).code == 'true';
+      for (final e in toggleAtoms.entries) {
+        final cand = e.key;
+        if (blocked.contains(cand)) continue;
+        if (e.value.length != 1) continue;
+        final scopes = refScopes[cand];
+        if (scopes == null || scopes.isEmpty) continue;
+        final candAtoms = ownerAtoms[cand] ?? const <String>{};
+        Call? targetCall;
+        final candSo = ownSoCall[cand];
+        final neededFlags = <String>{};
+        final flagAtoms = <String>{};
+        if (candSo == null) {
+          // Candidate has no StateOwner of its own (e.g. display:none checkbox inside <label>).
+          if (scopes.length != 1 || scopes.single == null) continue;
+          targetCall = scopes.single;
+        } else {
+          // Candidate has a nested StateOwner inside its container (e.g. hidden/styled
+          // `<input type="checkbox">` inside `<label>`). Merge if all references stay
+          // inside the parent owner and any needed pointer/focus flags are disjoint.
+          if (hasNestedSo.contains(cand)) continue;
+          final parentSo = ownSoParent[cand];
+          if (parentSo == null) continue;
+          if (!scopes.every((s) => identical(s, parentSo) || identical(s, candSo))) continue;
+          if (candAtoms.contains('hover')) {
+            if (!isConstTrueFlag(candSo, 'hover')) continue;
+            neededFlags.add('hover');
+            flagAtoms.add('hover');
+          }
+          if (candAtoms.contains('active')) {
+            if (!isConstTrueFlag(candSo, 'press')) continue;
+            neededFlags.add('press');
+            flagAtoms.add('active');
+          }
+          if (candAtoms.contains('focus') || candAtoms.contains('focus-visible')) {
+            if (!isConstTrueFlag(candSo, 'focus')) continue;
+            neededFlags.add('focus');
+            flagAtoms.addAll(const ['focus', 'focus-visible', 'focus-within']);
+          } else if (candAtoms.contains('focus-within')) {
+            if (!isConstTrueFlag(candSo, 'within') && !isConstTrueFlag(candSo, 'focus')) continue;
+            neededFlags.add('within');
+            flagAtoms.add('focus-within');
+          }
+          targetCall = parentSo;
+        }
+        final target = targetCall == null ? null : callOwnerName[targetCall];
+        if (target == null || target == cand) continue;
+        final allCandAtoms = {...candAtoms, ...flagAtoms};
+        final targetUsed = {
+          ...(ownerAtoms[target] ?? const <String>{}),
+          ...(ownerFlags[target] ?? const <String>{}),
+          ...(claimedAtomsByTarget[target] ?? const <String>{}),
+        };
+        if (allCandAtoms.any(targetUsed.contains)) continue;
+        mergeTo[cand] = target;
+        if (candSo != null) unwrapSoCalls.add(candSo);
+        if (neededFlags.isNotEmpty) {
+          addFlagsByTarget.putIfAbsent(targetCall!, () => {}).addAll(neededFlags);
+        }
+        claimedAtomsByTarget.putIfAbsent(target, () => {}).addAll(allCandAtoms);
+      }
+
+      if (mergeTo.isNotEmpty) {
+        String remapMergedKey(String key) => [
+          for (final part in key.split(' '))
+            if (ownerOf(part) case (final name, final at) when at == 0 && mergeTo.containsKey(name))
+              '${mergeTo[name]}${part.substring(name.length)}'
+            else
+              part,
+        ].join(' ');
+
+        final rawByName = <String, String>{for (final e in _ownerNames.entries) e.value: e.key};
+        final rawMerge = <String, String>{
+          for (final e in mergeTo.entries) (rawByName[e.key] ?? e.key): (rawByName[e.value] ?? e.value),
+        };
+        for (final elemId in _motion.keys.toList()) {
+          final table = _motion[elemId]!;
+          final next = <String, Map<int, (String?, String?)>>{};
+          for (final e in table.entries) {
+            final nk = [
+              for (final part in e.key.split(' '))
+                if (ownerOf(part) case (final rawName, final at) when at == 0 && rawMerge.containsKey(rawName))
+                  '${rawMerge[rawName]}${part.substring(rawName.length)}'
+                else
+                  part,
+            ].join(' ');
+            next.putIfAbsent(nk, () => e.value);
+          }
+          _motion[elemId] = next;
+        }
+
+        final seenRewrite = Set<Ref>.identity();
+        X rewriteMerged(X x) {
+          switch (x) {
+            case Ref r:
+              if (seenRewrite.add(r)) r.body = rewriteMerged(r.body);
+              return r;
+            case Call c when c.name == 'StateOwner' && unwrapSoCalls.contains(c) && c.named['child'] != null:
+              return rewriteMerged(c.named['child']!);
+            case Call c when c.name == 'StateOwner' && addFlagsByTarget.containsKey(c):
+              final added = addFlagsByTarget[c]!;
+              return Call(
+                'StateOwner',
+                named: {
+                  for (final e in c.named.entries) e.key: rewriteMerged(e.value),
+                  for (final f in added) f: const Lit('true'),
+                },
+                ctorConst: c.ctorConst,
+              )..why = c.why;
+            case Call c when c.name == 'StateToggle' && c.named['group'] == null:
+              final rawLit = c.named['toggle'];
+              if (rawLit is Lit && rawLit.code.length >= 2 && rawLit.code.startsWith("'")) {
+                final raw = rawLit.code.substring(1, rawLit.code.length - 1);
+                final next = remapMergedKey(raw);
+                if (next != raw) {
+                  return Call(
+                    'StateToggle',
+                    named: {
+                      for (final e in c.named.entries)
+                        e.key: e.key == 'toggle' ? Lit(str(next)) : rewriteMerged(e.value),
+                    },
+                    ctorConst: c.ctorConst,
+                  )..why = c.why;
+                }
+              }
+              return Call(
+                c.name,
+                pos: [for (final p in c.pos) rewriteMerged(p)],
+                named: {for (final e in c.named.entries) e.key: rewriteMerged(e.value)},
+                ctorConst: c.ctorConst,
+              )..why = c.why;
+            case Call c when (c.name == 'context.state' || c.name == 'context.stateOf') &&
+                c.pos.length >= 2 &&
+                c.pos.last is MapX:
+              final map = c.pos.last as MapX;
+              final holder = c.name == 'context.stateOf' && c.pos.length == 3 && c.pos[0] is Lit
+                  ? (c.pos[0] as Lit).code.substring(1, (c.pos[0] as Lit).code.length - 1)
+                  : null;
+              final nextKeys = [
+                for (final k in map.keys)
+                  remapMergedKey(holder != null && mergeTo.containsKey(holder) ? _expandShortKey(holder, k) : k),
+              ];
+              final nextItems = [for (final item in map.items) rewriteMerged(item)];
+              return Call(
+                c.name,
+                pos: [for (var i = 0; i < c.pos.length - 1; i++) rewriteMerged(c.pos[i]), MapX(nextKeys, nextItems)],
+                named: {for (final e in c.named.entries) e.key: rewriteMerged(e.value)},
+                ctorConst: c.ctorConst,
+              )..why = c.why;
+            case Call c:
+              return Call(
+                c.name,
+                pos: [for (final p in c.pos) rewriteMerged(p)],
+                named: {for (final e in c.named.entries) e.key: rewriteMerged(e.value)},
+                ctorConst: c.ctorConst,
+              )..why = c.why;
+            case MapX m:
+              return MapX(m.keys, [for (final i in m.items) rewriteMerged(i)]);
+            case ListX l:
+              return ListX([for (final i in l.items) rewriteMerged(i)]);
+            case Named nm:
+              return Named(nm.name, rewriteMerged(nm.inner));
+            case Fn f:
+              return Fn(f.params, rewriteMerged(f.body));
+            case Then t:
+              return Then(rewriteMerged(t.target), t.suffix);
+            case Pick p:
+              return Pick([for (final (s, v) in p.runs) (s, rewriteMerged(v))], p.tokens);
+            case Cond c:
+              final nextTest = c.test.replaceAllMapped(
+                RegExp(r"context\.isOn\('([^']*)'\)"),
+                (m) => "context.isOn('${remapMergedKey(m[1]!)}')",
+              );
+              return Cond(nextTest, rewriteMerged(c.item));
+            default:
+              return x;
+          }
+        }
+
+        _tree = rewriteMerged(_tree!);
+      }
+    }
+
+    final elementOf = {for (final id in _motion.keys) _so(id): id};
+    final motionByKey = <String, Map<String, String>>{};
+    for (final e in _motion.entries) {
+      final elName = _so(e.key);
+      final map = motionByKey[elName] = {};
+      for (final entry in e.value.entries) {
+        final sk = _sk(entry.key);
+        final timing = _bandTiming(entry.value);
+        map[sk] = timing;
+        final short = _motionKey(elName, sk);
+        if (short != sk) map[short] = timing;
+      }
+    }
+    X timingLit(String code, {bool standalone = true}) =>
+        standalone && (code.startsWith('Timing(') || code.startsWith('Timing.widths('))
+        ? Lit('const $code')
+        : Lit(code);
+
+    final taken = <(String, List<String>)>[];
+    final seen = Set<Ref>.identity();
+    X walk(X x, String? owner) {
+      switch (x) {
+        case Ref r:
+          if (seen.add(r)) r.body = walk(r.body, owner);
+          return r;
+        case Call c when c.name == 'StateOwner':
+          final code = (c.named['id'] as Lit).code;
+          final name = code.substring(1, code.length - 1);
+          MapX? motion;
+          final element = elementOf[name];
+          final table = element == null ? null : _motion[element];
+          if (table != null) {
+            final own = [
+              for (final k in table.keys)
+                if (_isOwnLocalKey(_motionKey(name, _sk(k)))) k,
+            ];
+            if (own.isNotEmpty) {
+              motion = MapX(
+                [for (final k in own) _motionKey(name, _sk(k))],
+                [for (final k in own) Lit(_bandTiming(table[k]!))],
+              );
+              taken.add((element!, own));
+            }
+          }
+          final cursor = c.named['cursor'];
+          final dynamicCursor = cursor != null && !cursor.k;
+          var child = walk(c.named['child']!, name);
+          if (dynamicCursor) {
+            child = Call(
+              'MouseRegion',
+              named: {'cursor': walk(cursor, name), 'opaque': const Lit('false'), 'child': child},
+            );
+          }
+          return Call(
+            'StateOwner',
+            named: {
+              for (final e in c.named.entries)
+                if (e.key != 'child' && !(e.key == 'cursor' && dynamicCursor)) e.key: e.value,
+              'motion': motion,
+              'child': child,
+            },
+            ctorConst: c.ctorConst,
+          );
+        case Call c when c.name == 'StateToggle' && owner != null && c.named['group'] == null:
+          final act = c.named['action'];
+          final isToggle = act == null || (act is Lit && act.code == "'toggle'");
+          if (isToggle) {
+            if (c.named['toggle'] case final Lit tLit when tLit.code.length >= 2 && tLit.code.startsWith("'")) {
+              final raw = tLit.code.substring(1, tLit.code.length - 1);
+              final short = _motionKey(owner, raw);
+              if (short.startsWith(':') && !short.contains(' ')) {
+                return Call(
+                  'StateToggle',
+                  named: {
+                    for (final e in c.named.entries)
+                      e.key: e.key == 'toggle' ? Lit(str(short)) : walk(e.value, owner),
+                  },
+                  ctorConst: c.ctorConst,
+                )..why = c.why;
+              }
+            }
+          }
+          return Call(
+            c.name,
+            pos: [for (final p in c.pos) walk(p, owner)],
+            named: {for (final e in c.named.entries) e.key: walk(e.value, owner)},
+            ctorConst: c.ctorConst,
+          )..why = c.why;
+        case Call c when c.name == 'context.stateOf' && owner != null && c.pos.length == 3 && c.pos[0] is Lit:
+          final holderCode = (c.pos[0] as Lit).code;
+          if (holderCode == str(owner)) {
+            final nextMap = c.pos[2] is MapX
+                ? MapX(
+                    [for (final k in (c.pos[2] as MapX).keys) _motionKey(owner, k)],
+                    [for (final item in (c.pos[2] as MapX).items) walk(item, owner)],
+                  )
+                : walk(c.pos[2], owner);
+            return Call('context.state', pos: [walk(c.pos[1], owner), nextMap], ctorConst: false);
+          }
+          if (c.pos[2] case final MapX map when map.keys.isNotEmpty) {
+            final holder = holderCode.substring(1, holderCode.length - 1);
+            if (map.keys.every((k) => !k.startsWith(':') && !k.contains(' :') && _isOwnLocalKey(_motionKey(owner, k)))) {
+              final shortKeys = [for (final k in map.keys) _motionKey(owner, k)];
+              final ownerTimings = [for (final k in map.keys) motionByKey[owner]?[k]];
+              final holderTimings = [for (final k in map.keys) motionByKey[holder]?[k]];
+              final walkedBase = walk(c.pos[1], owner);
+              final walkedMap = MapX(shortKeys, [for (final item in map.items) walk(item, owner)]);
+              var sameAsOwner = true;
+              for (var i = 0; i < shortKeys.length; i++) {
+                if (holderTimings[i] != ownerTimings[i]) {
+                  sameAsOwner = false;
+                  break;
+                }
+              }
+              if (sameAsOwner) {
+                return Call('context.state', pos: [walkedBase, walkedMap], ctorConst: false);
+              }
+              if (holderTimings.toSet().length == 1) {
+                final t = holderTimings.first;
+                return Call(
+                  'context.state',
+                  pos: [walkedBase, walkedMap],
+                  named: {'timing': t == null ? const Lit('Timing.none') : timingLit(t)},
+                  ctorConst: false,
+                );
+              }
+              final mKeys = <String>[];
+              final mVals = <X>[];
+              for (var i = 0; i < shortKeys.length; i++) {
+                if (holderTimings[i] case final t?) {
+                  mKeys.add(shortKeys[i]);
+                  mVals.add(timingLit(t, standalone: false));
+                }
+              }
+              return Call(
+                'context.state',
+                pos: [walkedBase, walkedMap],
+                named: {'motion': MapX(mKeys, mVals)},
+                ctorConst: false,
+              );
+            }
+          }
+          return Call(
+            c.name,
+            pos: [for (final p in c.pos) walk(p, owner)],
+            named: {for (final e in c.named.entries) e.key: walk(e.value, owner)},
+            ctorConst: c.ctorConst,
+          )..why = c.why;
+        case Call c:
+          return Call(
+            c.name,
+            pos: [for (final p in c.pos) walk(p, owner)],
+            named: {for (final e in c.named.entries) e.key: walk(e.value, owner)},
+            ctorConst: c.ctorConst,
+          )..why = c.why;
+        case MapX m:
+          return MapX(m.keys, [for (final i in m.items) walk(i, owner)]);
+        case ListX l:
+          return ListX([for (final i in l.items) walk(i, owner)]);
+        case Named nm:
+          return Named(nm.name, walk(nm.inner, owner));
+        case Fn f:
+          return Fn(f.params, walk(f.body, owner));
+        case Then t:
+          return Then(walk(t.target, owner), t.suffix);
+        case Pick p:
+          return Pick([for (final (s, v) in p.runs) (s, walk(v, owner))], p.tokens);
+        case Cond c:
+          final test = owner == null
+              ? c.test
+              : c.test.replaceAllMapped(
+                  RegExp(r"context\.isOn\('([^']*)'\)"),
+                  (m) => "context.isOn('${_motionKey(owner, m[1]!)}')",
+                );
+          return Cond(test, walk(c.item, owner));
+        default:
+          return x;
+      }
+    }
+
+    _tree = walk(_tree!, null);
+    // Out of the page's table once every owner that carries them has them:
+    // an owner a band fork holds twice carries them on both sides.
+    for (final (element, keys) in taken) {
+      final table = _motion[element];
+      if (table == null) continue;
+      keys.forEach(table.remove);
+      if (table.isEmpty) _motion.remove(element);
+    }
+
+    // Prune any remaining page-level `_motion` entries whose `context.stateOf`
+    // reads were folded onto descendant `context.state(..., timing: ...)` calls.
+    if (_motion.isNotEmpty) {
+      final usedMotion = <(String, String)>{};
+      final seenM = Set<Ref>.identity();
+      void scanMotion(X x, String? owner) {
+        switch (x) {
+          case Ref r:
+            if (seenM.add(r)) scanMotion(r.body, owner);
+          case Call c when c.name == 'StateOwner':
+            final idLit = c.named['id'] as Lit?;
+            final next = idLit == null ? owner : idLit.code.substring(1, idLit.code.length - 1);
+            for (final e in c.named.entries) {
+              if (e.key != 'id') scanMotion(e.value, e.key == 'child' ? next : owner);
+            }
+          case Call c when c.name == 'context.stateOf' && c.pos.length == 3 && c.pos[0] is Lit && c.pos[2] is MapX:
+            final hc = (c.pos[0] as Lit).code;
+            final h = hc.substring(1, hc.length - 1);
+            final map = c.pos[2] as MapX;
+            for (final k in map.keys) {
+              usedMotion.add((h, _expandShortKey(h, k)));
+            }
+            for (final p in c.pos) {
+              scanMotion(p, owner);
+            }
+          case Call c when c.name == 'context.state' &&
+              owner != null &&
+              c.named.isEmpty &&
+              c.pos.length == 2 &&
+              c.pos[1] is MapX:
+            final map = c.pos[1] as MapX;
+            for (final k in map.keys) {
+              if (!_isOwnLocalKey(k)) usedMotion.add((owner, k));
+            }
+            for (final p in c.pos) {
+              scanMotion(p, owner);
+            }
+          case Call c:
+            for (final p in c.pos) {
+              scanMotion(p, owner);
+            }
+            for (final v in c.named.values) {
+              scanMotion(v, owner);
+            }
+          case MapX m:
+            for (final i in m.items) {
+              scanMotion(i, owner);
+            }
+          case ListX l:
+            for (final i in l.items) {
+              scanMotion(i, owner);
+            }
+          case Named nm:
+            scanMotion(nm.inner, owner);
+          case Fn f:
+            scanMotion(f.body, owner);
+          case Then t:
+            scanMotion(t.target, owner);
+          case Pick p:
+            for (final (_, v) in p.runs) {
+              scanMotion(v, owner);
+            }
+          case Cond c:
+            scanMotion(c.item, owner);
+          default:
+        }
+      }
+
+      scanMotion(_tree!, null);
+      for (final elemId in _motion.keys.toList()) {
+        final elName = _so(elemId);
+        final table = _motion[elemId]!;
+        table.removeWhere((rawK, _) => !usedMotion.contains((elName, _sk(rawK))));
+        if (table.isEmpty) _motion.remove(elemId);
+      }
+    }
+
+    // Drop unmounted-owner state reads, local `StateOwner.id`s, unreachable
+    // local state keys, and dead anonymous `StateOwner`s.
+    // `--keys` builds keep IDs and all keys so the guard harness can force states by element ID.
+    if (!options.keys) {
+      // 1. Collect all owners that can actually mutate state at runtime.
+      final liveOwners = <String>{'scheme'};
+      void addLiveKey(String key) {
+        for (final part in key.split(' ')) {
+          if (ownerOf(part) case (final name, _)) liveOwners.add(name);
+        }
+      }
+
+      for (final k in _anims.keys) {
+        addLiveKey(_sk(k));
+      }
+      for (final slots in _stateGroups.values) {
+        for (final slot in slots) {
+          for (final part in slot.split('|')) {
+            addLiveKey(part);
+          }
+        }
+      }
+      final seenLive = Set<Ref>.identity();
+      void scanLive(X x) {
+        switch (x) {
+          case Ref r:
+            if (seenLive.add(r)) scanLive(r.body);
+          case Call c when c.name == 'StateOwner':
+            if (c.named['id'] case final Lit idLit when idLit.code.length >= 2 && idLit.code.startsWith("'")) {
+              liveOwners.add(idLit.code.substring(1, idLit.code.length - 1));
+            }
+            for (final v in c.named.values) {
+              scanLive(v);
+            }
+          case Call c when c.name == 'StateToggle':
+            if (c.named['toggle'] case final Lit tLit when tLit.code.length >= 2 && tLit.code.startsWith("'")) {
+              addLiveKey(tLit.code.substring(1, tLit.code.length - 1));
+            }
+            for (final v in c.named.values) {
+              scanLive(v);
+            }
+          case Call c when c.name == 'CssStates.activate' && c.pos.length >= 2 && c.pos[1] is Lit:
+            final t = (c.pos[1] as Lit).code;
+            if (t.length >= 2 && t.startsWith("'")) addLiveKey(t.substring(1, t.length - 1));
+            for (final p in c.pos) {
+              scanLive(p);
+            }
+            for (final v in c.named.values) {
+              scanLive(v);
+            }
+          case Call c when c.name == 'CssStates.setOwnerState' && c.pos.length >= 2 && c.pos[1] is Lit:
+            final o = (c.pos[1] as Lit).code;
+            if (o.length >= 2 && o.startsWith("'")) liveOwners.add(o.substring(1, o.length - 1));
+            for (final p in c.pos) {
+              scanLive(p);
+            }
+            for (final v in c.named.values) {
+              scanLive(v);
+            }
+          case Call c:
+            for (final p in c.pos) {
+              scanLive(p);
+            }
+            for (final v in c.named.values) {
+              scanLive(v);
+            }
+          case MapX m:
+            for (final i in m.items) {
+              scanLive(i);
+            }
+          case ListX l:
+            for (final i in l.items) {
+              scanLive(i);
+            }
+          case Named nm:
+            scanLive(nm.inner);
+          case Fn f:
+            scanLive(f.body);
+          case Then t:
+            scanLive(t.target);
+          case Pick p:
+            for (final (_, v) in p.runs) {
+              scanLive(v);
+            }
+          case Cond c:
+            scanLive(c.item);
+          default:
+        }
+      }
+
+      scanLive(_tree!);
+
+      // 2. Prune state keys referencing unmounted/unreferenced owners (e.g. TextSpan links).
+      bool keyOwnersLive(String key, [String? holder]) {
+        for (final part in key.split(' ')) {
+          if (part.startsWith(':')) {
+            if (holder != null && !liveOwners.contains(holder)) return false;
+            continue;
+          }
+          if (ownerOf(part) case (final name, _)) {
+            if (!liveOwners.contains(name)) return false;
+          }
+        }
+        return true;
+      }
+
+      final seenPruneDead = Set<Ref>.identity();
+      X pruneUnmounted(X x) {
+        switch (x) {
+          case Ref r:
+            if (seenPruneDead.add(r)) r.body = pruneUnmounted(r.body);
+            return r;
+          case Call c when (c.name == 'context.state' || c.name == 'context.stateOf') &&
+              c.pos.length >= 2 &&
+              c.pos.last is MapX:
+            final holder = c.name == 'context.stateOf' &&
+                    c.pos.length >= 3 &&
+                    c.pos[0] is Lit &&
+                    (c.pos[0] as Lit).code.length >= 2 &&
+                    (c.pos[0] as Lit).code.startsWith("'")
+                ? (c.pos[0] as Lit).code.substring(1, (c.pos[0] as Lit).code.length - 1)
+                : null;
+            final map = c.pos.last as MapX;
+            final keptK = <String>[];
+            final keptV = <X>[];
+            for (var i = 0; i < map.keys.length; i++) {
+              if (keyOwnersLive(map.keys[i], holder)) {
+                keptK.add(map.keys[i]);
+                keptV.add(pruneUnmounted(map.items[i]));
+              }
+            }
+            final base = pruneUnmounted(c.pos[c.pos.length - 2]);
+            if (keptK.isEmpty) return base;
+            final lead = [for (final p in c.pos.take(c.pos.length - 2)) pruneUnmounted(p)];
+            final newNamed = <String, X>{};
+            for (final e in c.named.entries) {
+              if (e.key == 'motion' && e.value is MapX) {
+                final mm = e.value as MapX;
+                final mk = <String>[], mv = <X>[];
+                for (var i = 0; i < mm.keys.length; i++) {
+                  if (keptK.contains(mm.keys[i])) {
+                    mk.add(mm.keys[i]);
+                    mv.add(mm.items[i]);
+                  }
+                }
+                if (mk.isNotEmpty) newNamed['motion'] = MapX(mk, mv);
+              } else {
+                newNamed[e.key] = pruneUnmounted(e.value);
+              }
+            }
+            return Call(c.name, pos: [...lead, base, MapX(keptK, keptV)], named: newNamed, ctorConst: false);
+          case Call c:
+            return Call(
+              c.name,
+              pos: [for (final p in c.pos) pruneUnmounted(p)],
+              named: {for (final e in c.named.entries) e.key: pruneUnmounted(e.value)},
+              ctorConst: c.ctorConst,
+            )..why = c.why;
+          case MapX m:
+            return MapX(m.keys, [for (final i in m.items) pruneUnmounted(i)]);
+          case ListX l:
+            return ListX([for (final i in l.items) pruneUnmounted(i)]);
+          case Named nm:
+            return Named(nm.name, pruneUnmounted(nm.inner));
+          case Fn f:
+            return Fn(f.params, pruneUnmounted(f.body));
+          case Then t:
+            return Then(pruneUnmounted(t.target), t.suffix);
+          case Pick p:
+            return Pick([for (final (s, v) in p.runs) (s, pruneUnmounted(v))], p.tokens);
+          case Cond c:
+            return Cond(c.test, pruneUnmounted(c.item));
+          default:
+            return x;
+        }
+      }
+
+      _tree = pruneUnmounted(_tree!);
+      for (final elemId in _motion.keys.toList()) {
+        final table = _motion[elemId]!;
+        table.removeWhere((rawK, _) => !keyOwnersLive(_sk(rawK)));
+        if (table.isEmpty) _motion.remove(elemId);
+      }
+
+      // 3. Drop `id:` from purely local `StateOwner`s.
+      final externalRefs = <String>{};
+      void addOwnersInKey(String key) {
+        for (final part in key.split(' ')) {
+          if (ownerOf(part) case (final name, _)) externalRefs.add(name);
+        }
+      }
+
+      void addOwnersInCode(String code) {
+        if (!code.contains("'")) return;
+        for (final m in RegExp(r"'([^'\\$]*)'").allMatches(code)) {
+          final body = m[1]!;
+          if (_isStateOwner(body)) externalRefs.add(body);
+          addOwnersInKey(body);
+        }
+      }
+
+      for (final e in _motion.entries) {
+        externalRefs.add(_so(e.key));
+        for (final k in e.value.keys) {
+          addOwnersInKey(_sk(k));
+        }
+      }
+      for (final k in _anims.keys) {
+        addOwnersInKey(_sk(k));
+      }
+      for (final slots in _stateGroups.values) {
+        for (final slot in slots) {
+          for (final part in slot.split('|')) {
+            addOwnersInKey(part);
+          }
+        }
+      }
+      final seenRef = Set<Ref>.identity();
+      void scanRefs(X x) {
+        switch (x) {
+          case Ref r:
+            if (seenRef.add(r)) scanRefs(r.body);
+          case Lit l:
+            addOwnersInCode(l.code);
+          case Call c when c.name == 'StateOwner':
+            for (final p in c.pos) {
+              scanRefs(p);
+            }
+            for (final e in c.named.entries) {
+              if (e.key != 'id') scanRefs(e.value);
+            }
+          case Call c:
+            for (final p in c.pos) {
+              scanRefs(p);
+            }
+            for (final v in c.named.values) {
+              scanRefs(v);
+            }
+          case MapX m:
+            for (final k in m.keys) {
+              addOwnersInKey(k);
+            }
+            for (final i in m.items) {
+              scanRefs(i);
+            }
+          case ListX l:
+            for (final i in l.items) {
+              scanRefs(i);
+            }
+          case Named nm:
+            scanRefs(nm.inner);
+          case Fn f:
+            scanRefs(f.body);
+          case Then t:
+            addOwnersInCode(t.suffix);
+            scanRefs(t.target);
+          case Pick p:
+            for (final (_, v) in p.runs) {
+              scanRefs(v);
+            }
+          case Cond c:
+            addOwnersInCode(c.test);
+            scanRefs(c.item);
+          default:
+        }
+      }
+
+      scanRefs(_tree!);
+      final seenDrop = Set<Ref>.identity();
+      void dropLocalIds(X x) {
+        switch (x) {
+          case Ref r:
+            if (seenDrop.add(r)) dropLocalIds(r.body);
+          case Call c:
+            if (c.name == 'StateOwner' && c.named['id'] is Lit) {
+              final raw = (c.named['id']! as Lit).code;
+              final name = raw.substring(1, raw.length - 1);
+              if (!externalRefs.contains(name)) c.setNamed('id', null);
+            }
+            for (final p in c.pos) {
+              dropLocalIds(p);
+            }
+            for (final v in c.named.values) {
+              dropLocalIds(v);
+            }
+          case MapX m:
+            for (final i in m.items) {
+              dropLocalIds(i);
+            }
+          case ListX l:
+            for (final i in l.items) {
+              dropLocalIds(i);
+            }
+          case Named nm:
+            dropLocalIds(nm.inner);
+          case Fn f:
+            dropLocalIds(f.body);
+          case Then t:
+            dropLocalIds(t.target);
+          case Pick p:
+            for (final (_, v) in p.runs) {
+              dropLocalIds(v);
+            }
+          case Cond c:
+            dropLocalIds(c.item);
+          default:
+        }
+      }
+
+      dropLocalIds(_tree!);
+
+      // 4. Prune unreachable local state keys and unwrap dead anonymous `StateOwner`s.
+      bool localKeyReachable(String key, Set<String> producible) {
+        for (final part in key.split(' ')) {
+          if (!part.startsWith(':')) continue;
+          if (!cssStateAtoms(part.substring(1)).every(producible.contains)) return false;
+        }
+        return true;
+      }
+
+      X unwrapRefNamed(X x) => switch (x) {
+        Ref r => unwrapRefNamed(r.body),
+        Named nm => unwrapRefNamed(nm.inner),
+        _ => x,
+      };
+
+      // Count Ref references so shared Refs are never mutated in place for one owner's scope.
+      final refCounts = Map<Ref, int>.identity();
+      final seenCount = Set<X>.identity();
+      void countRefs(X x) {
+        if (x is Ref) refCounts[x] = (refCounts[x] ?? 0) + 1;
+        if (!seenCount.add(x)) return;
+        for (final k in _kids(x)) {
+          countRefs(k);
+        }
+      }
+
+      countRefs(_tree!);
+
+      X pruneOwnScope(X x, Set<String> producible, {String? activeToggle}) {
+        switch (x) {
+          case Ref r:
+            final next = pruneOwnScope(r.body, producible, activeToggle: activeToggle);
+            if (identical(next, r.body)) return r;
+            if ((refCounts[r] ?? 0) <= 1) {
+              r.body = next;
+              return r;
+            }
+            return _withBody(r, next);
+          case Call c when c.name == 'StateOwner':
+            return c; // Stop at nested StateOwner boundary.
+          case Call c when c.name == 'StateToggle' && c.named['group'] == null:
+            final act = c.named['action'];
+            final isToggle = act == null || (act is Lit && act.code == "'toggle'");
+            final rawLit = c.named['toggle'];
+            final keyCode = isToggle && rawLit is Lit && rawLit.code.startsWith("':") ? rawLit.code : null;
+            final onCh = c.named['onChanged'];
+            final noOpCb = onCh == null || (options.sourceShapeOnly && onCh is Tap);
+            if (keyCode != null && activeToggle == keyCode && noOpCb && c.named['child'] != null) {
+              return pruneOwnScope(c.named['child']!, producible, activeToggle: activeToggle);
+            }
+            final nextToggle = keyCode ?? activeToggle;
+            return Call(
+              c.name,
+              pos: [for (final p in c.pos) pruneOwnScope(p, producible, activeToggle: nextToggle)],
+              named: {
+                for (final e in c.named.entries)
+                  e.key: pruneOwnScope(e.value, producible, activeToggle: e.key == 'child' ? nextToggle : activeToggle),
+              },
+              ctorConst: c.ctorConst,
+            )..why = c.why;
+          case Call c when c.name == 'context.state' && c.pos.length == 2 && c.pos[1] is MapX:
+            final map = c.pos[1] as MapX;
+            final keptK = <String>[], keptV = <X>[];
+            for (var i = 0; i < map.keys.length; i++) {
+              if (localKeyReachable(map.keys[i], producible)) {
+                keptK.add(map.keys[i]);
+                keptV.add(pruneOwnScope(map.items[i], producible, activeToggle: activeToggle));
+              }
+            }
+            final base = pruneOwnScope(c.pos[0], producible, activeToggle: activeToggle);
+            if (keptK.isEmpty) return base;
+            final newNamed = <String, X>{};
+            for (final e in c.named.entries) {
+              if (e.key == 'motion' && e.value is MapX) {
+                final mm = e.value as MapX;
+                final mk = <String>[], mv = <X>[];
+                for (var i = 0; i < mm.keys.length; i++) {
+                  if (keptK.contains(mm.keys[i])) {
+                    mk.add(mm.keys[i]);
+                    mv.add(mm.items[i]);
+                  }
+                }
+                if (mk.isNotEmpty) newNamed['motion'] = MapX(mk, mv);
+              } else {
+                newNamed[e.key] = pruneOwnScope(e.value, producible, activeToggle: activeToggle);
+              }
+            }
+            return Call('context.state', pos: [base, MapX(keptK, keptV)], named: newNamed, ctorConst: false);
+          case Call c:
+            final rebuilt = Call(
+              c.name,
+              pos: [for (final p in c.pos) pruneOwnScope(p, producible, activeToggle: activeToggle)],
+              named: {
+                for (final e in c.named.entries)
+                  e.key: pruneOwnScope(e.value, producible, activeToggle: activeToggle),
+              },
+              ctorConst: c.ctorConst,
+            )..why = c.why;
+            if (rebuilt.name == 'MouseRegion' &&
+                rebuilt.pos.isEmpty &&
+                rebuilt.named.length == 3 &&
+                rebuilt.named['cursor'] is Lit &&
+                (rebuilt.named['cursor']! as Lit).code == 'MouseCursor.defer' &&
+                rebuilt.named['opaque'] is Lit &&
+                (rebuilt.named['opaque']! as Lit).code == 'false' &&
+                rebuilt.named['child'] != null) {
+              return rebuilt.named['child']!;
+            }
+            return rebuilt;
+          case MapX m:
+            return MapX(m.keys, [for (final i in m.items) pruneOwnScope(i, producible, activeToggle: activeToggle)]);
+          case ListX l:
+            return ListX([for (final i in l.items) pruneOwnScope(i, producible, activeToggle: activeToggle)]);
+          case Named nm:
+            return Named(nm.name, pruneOwnScope(nm.inner, producible, activeToggle: activeToggle));
+          case Fn f:
+            return Fn(f.params, pruneOwnScope(f.body, producible, activeToggle: activeToggle));
+          case Then t:
+            return Then(pruneOwnScope(t.target, producible, activeToggle: activeToggle), t.suffix);
+          case Pick p:
+            return Pick(
+              [for (final (s, v) in p.runs) (s, pruneOwnScope(v, producible, activeToggle: activeToggle))],
+              p.tokens,
+            );
+          case Cond c:
+            return Cond(c.test, pruneOwnScope(c.item, producible, activeToggle: activeToggle));
+          default:
+            return x;
+        }
+      }
+
+      ({bool anyRead, Set<String> atoms}) scanOwnReads(X root) {
+        var anyRead = false;
+        final atoms = <String>{};
+        final seen = Set<X>.identity();
+        void addLocalKey(String k) {
+          for (final part in k.split(' ')) {
+            if (part.startsWith(':')) atoms.addAll(cssStateAtoms(part.substring(1)));
+          }
+        }
+
+        void go(X x) {
+          if (!seen.add(x)) return;
+          switch (x) {
+            case Ref r:
+              go(r.body);
+            case Call c when c.name == 'StateOwner':
+              return;
+            case Call c when c.name == 'context.state':
+              anyRead = true;
+              if (c.pos.length == 2 && c.pos[1] is MapX) {
+                for (final k in (c.pos[1] as MapX).keys) {
+                  addLocalKey(k);
+                }
+              }
+              for (final p in c.pos) {
+                go(p);
+              }
+              for (final v in c.named.values) {
+                go(v);
+              }
+            case Call c:
+              for (final p in c.pos) {
+                go(p);
+              }
+              for (final v in c.named.values) {
+                go(v);
+              }
+            case ListX l:
+              for (final i in l.items) {
+                go(i);
+              }
+            case Named nm:
+              go(nm.inner);
+            case Fn f:
+              go(f.body);
+            case Then t:
+              go(t.target);
+            case Pick p:
+              for (final (_, v) in p.runs) {
+                go(v);
+              }
+            case Cond c:
+              for (final m in RegExp(r"context\.isOn\('([^']*)'\)").allMatches(c.test)) {
+                final k = m[1]!;
+                if (k.startsWith(':') || k.contains(' :')) {
+                  anyRead = true;
+                  addLocalKey(k);
+                }
+              }
+              go(c.item);
+            default:
+          }
+        }
+
+        go(root);
+        return (anyRead: anyRead, atoms: atoms);
+      }
+
+      ({Set<String> atoms, bool hasLocal}) scanOwnToggles(X root) {
+        final atoms = <String>{};
+        var hasLocal = false;
+        final seen = Set<X>.identity();
+        void go(X x) {
+          if (!seen.add(x)) return;
+          switch (x) {
+            case Ref r:
+              go(r.body);
+            case Call c when c.name == 'StateOwner':
+              return;
+            case Call c when c.name == 'StateToggle':
+              if (c.named['group'] == null) {
+                final act = c.named['action'];
+                if (act == null || (act is Lit && act.code == "'toggle'")) {
+                  if (c.named['toggle'] case final Lit tLit when tLit.code.length >= 2 && tLit.code.startsWith("'")) {
+                    final raw = tLit.code.substring(1, tLit.code.length - 1);
+                    if (raw.startsWith(':') && !raw.contains(' ')) {
+                      hasLocal = true;
+                      atoms.addAll(cssStateAtoms(raw.substring(1)));
+                    }
+                  }
+                }
+              }
+              for (final v in c.named.values) {
+                go(v);
+              }
+            case Call c:
+              for (final p in c.pos) {
+                go(p);
+              }
+              for (final v in c.named.values) {
+                go(v);
+              }
+            case ListX l:
+              for (final i in l.items) {
+                go(i);
+              }
+            case Named nm:
+              go(nm.inner);
+            case Fn f:
+              go(f.body);
+            case Then t:
+              go(t.target);
+            case Pick p:
+              for (final (_, v) in p.runs) {
+                go(v);
+              }
+            case Cond c:
+              go(c.item);
+            default:
+          }
+        }
+
+        go(root);
+        return (atoms: atoms, hasLocal: hasLocal);
+      }
+
+      final seenClean = Set<Ref>.identity();
+      X cleanLocalOwners(X x) {
+        switch (x) {
+          case Ref r:
+            if (seenClean.add(r)) r.body = cleanLocalOwners(r.body);
+            return r;
+          case Call c when c.name == 'StateOwner' &&
+              !c.named.containsKey('id') &&
+              !c.named.containsKey('controller'):
+            var child = cleanLocalOwners(c.named['child']!);
+            bool isTrueOrDynamic(String key) => c.named[key] != null && (c.named[key] is! Lit || (c.named[key]! as Lit).code == 'true');
+            bool isConstTrue(String key) => c.named[key] is Lit && (c.named[key]! as Lit).code == 'true';
+            final toggles = scanOwnToggles(child);
+            final producible = <String>{
+              if (isTrueOrDynamic('hover')) 'hover',
+              if (isTrueOrDynamic('press')) 'active',
+              if (isTrueOrDynamic('focus')) ...['focus', 'focus-visible', 'focus-within'],
+              if (isTrueOrDynamic('within')) 'focus-within',
+              ...toggles.atoms,
+            };
+            child = pruneOwnScope(child, producible);
+            var cursor = c.named['cursor'];
+            // Fold a collapsed constant inner MouseRegion cursor back onto StateOwner.
+            if (cursor == null &&
+                child is Call &&
+                child.name == 'MouseRegion' &&
+                child.pos.isEmpty &&
+                child.named.length == 3 &&
+                child.named['cursor'] is Lit &&
+                child.named['opaque'] is Lit &&
+                (child.named['opaque']! as Lit).code == 'false' &&
+                child.named['child'] != null) {
+              cursor = child.named['cursor'];
+              child = child.named['child']!;
+            }
+            final reads = scanOwnReads(child);
+            if (!reads.anyRead && !toggles.hasLocal) {
+              final inner = unwrapRefNamed(child);
+              final childHasClick = inner is Call && (inner.name == 'HtmlLink' || inner.name == 'StateToggle');
+              if (cursor == null ||
+                  (cursor is Lit &&
+                      (cursor.code == 'MouseCursor.defer' ||
+                          (cursor.code == 'SystemMouseCursors.click' && childHasClick)))) {
+                return child;
+              }
+              return Call('MouseRegion', named: {'cursor': cursor, 'opaque': const Lit('false'), 'child': child});
+            }
+            final named = <String, X>{};
+            for (final e in c.named.entries) {
+              if (e.key == 'child' || e.key == 'cursor' || e.key == 'motion') continue;
+              if (e.key == 'hover' && isConstTrue('hover') && !reads.atoms.contains('hover')) continue;
+              if (e.key == 'press' && isConstTrue('press') && !reads.atoms.contains('active')) continue;
+              if (e.key == 'focus' &&
+                  isConstTrue('focus') &&
+                  !reads.atoms.contains('focus') &&
+                  !reads.atoms.contains('focus-visible')) {
+                if (reads.atoms.contains('focus-within')) named['within'] = const Lit('true');
+                continue;
+              }
+              if (e.key == 'within' && isConstTrue('within') && !reads.atoms.contains('focus-within')) continue;
+              named[e.key] = e.value;
+            }
+            if (cursor != null && !(cursor is Lit && cursor.code == 'MouseCursor.defer')) {
+              named['cursor'] = cursor;
+            }
+            if (c.named['motion'] case final MapX mm) {
+              final mk = <String>[], mv = <X>[];
+              for (var i = 0; i < mm.keys.length; i++) {
+                if (localKeyReachable(mm.keys[i], reads.atoms)) {
+                  mk.add(mm.keys[i]);
+                  mv.add(mm.items[i]);
+                }
+              }
+              if (mk.isNotEmpty) named['motion'] = MapX(mk, mv);
+            }
+            named['child'] = child;
+            return Call('StateOwner', named: named, ctorConst: c.ctorConst);
+          case Call c:
+            return Call(
+              c.name,
+              pos: [for (final p in c.pos) cleanLocalOwners(p)],
+              named: {for (final e in c.named.entries) e.key: cleanLocalOwners(e.value)},
+              ctorConst: c.ctorConst,
+            )..why = c.why;
+          case MapX m:
+            return MapX(m.keys, [for (final i in m.items) cleanLocalOwners(i)]);
+          case ListX l:
+            return ListX([for (final i in l.items) cleanLocalOwners(i)]);
+          case Named nm:
+            return Named(nm.name, cleanLocalOwners(nm.inner));
+          case Fn f:
+            return Fn(f.params, cleanLocalOwners(f.body));
+          case Then t:
+            return Then(cleanLocalOwners(t.target), t.suffix);
+          case Pick p:
+            return Pick([for (final (s, v) in p.runs) (s, cleanLocalOwners(v))], p.tokens);
+          case Cond c:
+            return Cond(c.test, cleanLocalOwners(c.item));
+          default:
+            return x;
+        }
+      }
+
+      _tree = cleanLocalOwners(_tree!);
+
+      // 4b. Canonicalize subtree-local checkboxes (`~toggle:checked`) and
+      //     subtree-local radio groups (`~group:N`) onto their minimal enclosing
+      //     non-root `Ref` BEFORE `_finishWidgets`, so repeated cards carrying
+      //     per-card expand toggles or per-card radio pickers unify into one
+      //     clean parameterized widget instead of exploding into N copies.
+      if (!options.referenceOnly) {
+        final blockedLocalOwners = <String>{'scheme'};
+        for (final spec in _animSpecs.values) {
+          blockedLocalOwners.add(spec.ownerName);
+          for (final k in [...spec.pauseKeys, ...spec.resumeKeys]) {
+            for (final part in _sk(k).split(' ')) {
+              if (ownerOf(part) case (final name, _)) blockedLocalOwners.add(name);
+            }
+          }
+        }
+        for (final k in _anims.keys) {
+          for (final part in _sk(k).split(' ')) {
+            if (ownerOf(part) case (final name, _)) blockedLocalOwners.add(name);
+          }
+        }
+        // Any owner that is an element with `popover` or `:target` or has pointer states stays global/named.
+        for (final el in _elements) {
+          if (el.id == null) continue;
+          final oName = _so(el.id!);
+          if (el.attrs.containsKey('popover')) blockedLocalOwners.add(oName);
+        }
+        final groupMemberOwners = <String, String>{}; // owner -> groupName
+        final validLocalGroups = <String, ({List<String> owners, int initIdx})>{};
+        for (final e in _stateGroups.entries) {
+          final slots = e.value;
+          if (slots.length < 2) continue;
+          if (slots.any((s) => s.contains('|') || s.contains(' '))) continue;
+          var ok = true;
+          var initIdx = -1;
+          final owners = <String>[];
+          for (var i = 0; i < slots.length; i++) {
+            final at = slots[i].indexOf(':');
+            if (at <= 0) {
+              ok = false;
+              break;
+            }
+            final o = slots[i].substring(0, at);
+            final a = slots[i].substring(at + 1);
+            if (a != 'checked' && a != 'not(:checked)') {
+              ok = false;
+              break;
+            }
+            if (a == 'not(:checked)' && initIdx == -1) initIdx = i;
+            owners.add(o);
+          }
+          if (!ok) continue;
+          for (final o in owners) {
+            if (groupMemberOwners.containsKey(o)) {
+              ok = false;
+              break;
+            }
+          }
+          if (!ok) continue;
+          for (final o in owners) {
+            groupMemberOwners[o] = e.key;
+          }
+          validLocalGroups[e.key] = (owners: owners, initIdx: initIdx);
+        }
+
+        // Recount Ref occurrences after cleanLocalOwners.
+        final refUseCnt = Map<Ref, int>.identity();
+        final seenCnt = Set<X>.identity();
+        void recountRefs(X x) {
+          if (x is Ref) refUseCnt[x] = (refUseCnt[x] ?? 0) + 1;
+          if (!seenCnt.add(x)) return;
+          for (final k in _kids(x)) {
+            recountRefs(k);
+          }
+        }
+
+        recountRefs(_tree!);
+
+        // Track lowest common ancestor Ref chain, read/write counts, and atoms per owner.
+        final ownerRefPath = <String, List<Ref>>{};
+        final ownerAtomsSeen = <String, Set<String>>{};
+        final ownerReadCount = <String, int>{};
+        final ownerToggleCount = <String, int>{};
+        final ownerHasOwnStateOwner = <String>{};
+        final ownerInitChecked = <String, bool>{};
+        for (final el in _elements) {
+          if (el.id == null) continue;
+          final oName = _so(el.id!);
+          if (el.control?['checked'] == true || el.attrs.containsKey('checked')) {
+            ownerInitChecked[oName] = true;
+          }
+        }
+        final rootRef = _tree is Ref ? _tree! as Ref : null;
+
+        void recordOwnerPath(String owner, List<Ref> stack) {
+          if (owner == 'scheme' || owner.isEmpty) return;
+          final existing = ownerRefPath[owner];
+          if (existing == null) {
+            ownerRefPath[owner] = List<Ref>.of(stack);
+          } else {
+            var n = 0;
+            while (n < existing.length && n < stack.length && identical(existing[n], stack[n])) {
+              n++;
+            }
+            if (n < existing.length) existing.length = n;
+          }
+        }
+
+        void recordKeyRefs(String key, List<Ref> stack, {required bool isRead}) {
+          for (final part in key.split(' ')) {
+            if (part.isEmpty || part == 'scheme:dark' || part.startsWith(':')) continue;
+            if (ownerOf(part) case (final name, final at) when at == 0) {
+              recordOwnerPath(name, stack);
+              final atoms = cssStateAtoms(part.substring(name.length + 1));
+              ownerAtomsSeen.putIfAbsent(name, () => <String>{}).addAll(atoms);
+              if (atoms.contains('not(:checked)')) ownerInitChecked[name] = true;
+              if (isRead) ownerReadCount[name] = (ownerReadCount[name] ?? 0) + 1;
+            }
+          }
+        }
+
+        final seenScanSub = Set<X>.identity();
+        void scanSubtreeOwners(X x, List<Ref> stack) {
+          switch (x) {
+            case Ref r:
+              if (refUseCnt[r] != 1) {
+                // Shared Ref across multiple branches: record all owners under current stack without pushing r.
+                if (!seenScanSub.add(r)) return;
+                scanSubtreeOwners(r.body, stack);
+                return;
+              }
+              stack.add(r);
+              scanSubtreeOwners(r.body, stack);
+              stack.removeLast();
+            case Call c when c.name == 'StateOwner':
+              if (c.named['id'] case final Lit idLit when idLit.code.length >= 2 && idLit.code.startsWith("'")) {
+                final o = idLit.code.substring(1, idLit.code.length - 1);
+                ownerHasOwnStateOwner.add(o);
+                recordOwnerPath(o, stack);
+              }
+              for (final v in c.named.values) {
+                scanSubtreeOwners(v, stack);
+              }
+            case Call c when c.name == 'StateToggle':
+              if (c.named['toggle'] case final Lit tLit when tLit.code.length >= 2 && tLit.code.startsWith("'")) {
+                final raw = tLit.code.substring(1, tLit.code.length - 1);
+                if (!raw.startsWith(':') && !raw.contains(' ')) {
+                  if (ownerOf(raw) case (final name, final at) when at == 0) {
+                    recordOwnerPath(name, stack);
+                    final atoms = cssStateAtoms(raw.substring(name.length + 1));
+                    ownerAtomsSeen.putIfAbsent(name, () => <String>{}).addAll(atoms);
+                    if (atoms.contains('not(:checked)')) ownerInitChecked[name] = true;
+                    ownerToggleCount[name] = (ownerToggleCount[name] ?? 0) + 1;
+                    final act = c.named['action'];
+                    final isGroupToggle = c.named['group'] != null;
+                    if (act != null &&
+                        (act is! Lit ||
+                            (isGroupToggle
+                                ? (act.code != "'toggle'" && act.code != "'set'" && act.code != "'open'")
+                                : act.code != "'toggle'"))) {
+                      blockedLocalOwners.add(name);
+                    }
+                    final onCh = c.named['onChanged'];
+                    if (onCh != null && !(options.sourceShapeOnly && onCh is Tap)) {
+                      blockedLocalOwners.add(name);
+                    }
+                  }
+                }
+              }
+              for (final v in c.named.values) {
+                scanSubtreeOwners(v, stack);
+              }
+            case Call c when (c.name == 'context.state' || c.name == 'context.stateOf') &&
+                c.pos.length >= 2 &&
+                c.pos.last is MapX:
+              final map = c.pos.last as MapX;
+              for (final k in map.keys) {
+                recordKeyRefs(k, stack, isRead: true);
+              }
+              for (final p in c.pos) {
+                scanSubtreeOwners(p, stack);
+              }
+              for (final v in c.named.values) {
+                scanSubtreeOwners(v, stack);
+              }
+            case Call c when c.name == 'CssStates.activate' || c.name == 'CssStates.setOwnerState':
+              if (c.pos.length >= 2 && c.pos[1] is Lit) {
+                final raw = (c.pos[1] as Lit).code;
+                if (raw.length >= 2 && raw.startsWith("'")) {
+                  final body = raw.substring(1, raw.length - 1);
+                  if (ownerOf(body) case (final name, _)) {
+                    blockedLocalOwners.add(name);
+                  } else if (_isStateOwner(body)) {
+                    blockedLocalOwners.add(body);
+                  }
+                }
+              }
+              for (final p in c.pos) {
+                scanSubtreeOwners(p, stack);
+              }
+              for (final v in c.named.values) {
+                scanSubtreeOwners(v, stack);
+              }
+            case Call c:
+              for (final p in c.pos) {
+                scanSubtreeOwners(p, stack);
+              }
+              for (final v in c.named.values) {
+                scanSubtreeOwners(v, stack);
+              }
+            case MapX m:
+              for (final i in m.items) {
+                scanSubtreeOwners(i, stack);
+              }
+            case ListX l:
+              for (final i in l.items) {
+                scanSubtreeOwners(i, stack);
+              }
+            case Named nm:
+              scanSubtreeOwners(nm.inner, stack);
+            case Fn f:
+              scanSubtreeOwners(f.body, stack);
+            case Then t:
+              scanSubtreeOwners(t.target, stack);
+            case Pick p:
+              for (final (_, v) in p.runs) {
+                scanSubtreeOwners(v, stack);
+              }
+            case Cond c:
+              for (final m in RegExp(r"context\.isOn\('([^']*)'\)").allMatches(c.test)) {
+                recordKeyRefs(m[1]!, stack, isRead: true);
+              }
+              scanSubtreeOwners(c.item, stack);
+            default:
+          }
+        }
+
+        scanSubtreeOwners(_tree!, <Ref>[]);
+
+        // Select non-overlapping subtree-local checkboxes (`~toggle:checked`).
+        final refAncestors = Map<Ref, Set<Ref>>.identity();
+        void indexAncestors(X x, List<Ref> stack) {
+          if (x is Ref) {
+            if (refUseCnt[x] != 1) return;
+            refAncestors[x] = Set<Ref>.identity()..addAll(stack);
+            stack.add(x);
+            indexAncestors(x.body, stack);
+            stack.removeLast();
+            return;
+          }
+          for (final k in _kids(x)) {
+            indexAncestors(k, stack);
+          }
+        }
+
+        indexAncestors(_tree!, <Ref>[]);
+
+        final localToggleByRef = Map<Ref, ({String owner, bool initChecked})>.identity();
+        final toggleCandidates = <(Ref, String, bool, int)>[]; // (ref, owner, init, depth)
+        for (final e in ownerRefPath.entries) {
+          final o = e.key;
+          if (blockedLocalOwners.contains(o) ||
+              groupMemberOwners.containsKey(o) ||
+              ownerHasOwnStateOwner.contains(o)) {
+            continue;
+          }
+          if ((ownerToggleCount[o] ?? 0) == 0 || (ownerReadCount[o] ?? 0) == 0) continue;
+          final atoms = ownerAtomsSeen[o] ?? const <String>{};
+          if (atoms.isEmpty || !atoms.every((a) => a == 'checked' || a == 'not(:checked)')) continue;
+          final path = e.value;
+          // Need a non-root Ref (depth >= 2 when root is a Ref, or depth >= 1 otherwise).
+          final minLen = rootRef != null ? 2 : 1;
+          if (path.length < minLen) continue;
+          final targetRef = path.last;
+          if (identical(targetRef, rootRef) || refUseCnt[targetRef] != 1) continue;
+          toggleCandidates.add((targetRef, o, ownerInitChecked[o] ?? false, path.length));
+        }
+        String? repeatKey(Ref r) {
+          if (_identity(r) case final id?) return 'id:$id';
+          final n = _refNode[r];
+          if (n?.parent case final p?) return 'sib:${identityHashCode(p)}:${n!.tag}';
+          return null;
+        }
+
+        // Only canonicalize toggles/radio-groups that appear on repeated (>= 2)
+        // same-identity or sibling subtrees so single-use groups keep their
+        // semantic names or lower directly via `stateful.dart`.
+        final toggleKeyCounts = <String, int>{};
+        for (final (targetRef, _, _, _) in toggleCandidates) {
+          if (repeatKey(targetRef) case final rk?) {
+            toggleKeyCounts[rk] = (toggleKeyCounts[rk] ?? 0) + 1;
+          }
+        }
+        // Prefer deepest (most tightly scoped) candidates first; skip overlapping Refs.
+        toggleCandidates.sort((a, b) => b.$4.compareTo(a.$4));
+        for (final (targetRef, owner, initChecked, _) in toggleCandidates) {
+          final rk = repeatKey(targetRef);
+          if (rk == null || (toggleKeyCounts[rk] ?? 0) < 2) continue;
+          if (localToggleByRef.containsKey(targetRef)) continue;
+          final ancs = refAncestors[targetRef] ?? const <Ref>{};
+          final overlaps = localToggleByRef.keys.any(
+            (existing) => ancs.contains(existing) || (refAncestors[existing]?.contains(targetRef) ?? false),
+          );
+          if (overlaps) continue;
+          localToggleByRef[targetRef] = (owner: owner, initChecked: initChecked);
+        }
+
+        // Select non-overlapping subtree-local radio groups (`~group:N`).
+        final localGroupByRef = Map<Ref, ({String groupName, List<String> owners, int initIdx})>.identity();
+        final groupCandidates = <(Ref, String, List<String>, int, int)>[];
+        for (final e in validLocalGroups.entries) {
+          final gName = e.key;
+          final owners = e.value.owners;
+          final initIdx = e.value.initIdx;
+          if (owners.any(
+            (o) =>
+                blockedLocalOwners.contains(o) ||
+                ownerHasOwnStateOwner.contains(o) ||
+                !ownerRefPath.containsKey(o) ||
+                !(ownerAtomsSeen[o] ?? const <String>{}).every((a) => a == 'checked' || a == 'not(:checked)'),
+          )) {
+            continue;
+          }
+          if (!owners.any((o) => (ownerToggleCount[o] ?? 0) > 0)) continue;
+          if (!owners.any((o) => (ownerReadCount[o] ?? 0) > 0)) continue;
+          // LCA path across all owners in the radio group.
+          final common = List<Ref>.of(ownerRefPath[owners.first]!);
+          for (var i = 1; i < owners.length; i++) {
+            final p = ownerRefPath[owners[i]]!;
+            var n = 0;
+            while (n < common.length && n < p.length && identical(common[n], p[n])) {
+              n++;
+            }
+            common.length = n;
+          }
+          final minLen = rootRef != null ? 2 : 1;
+          if (common.length < minLen) continue;
+          final targetRef = common.last;
+          if (identical(targetRef, rootRef) || refUseCnt[targetRef] != 1) continue;
+          groupCandidates.add((targetRef, gName, owners, initIdx, common.length));
+        }
+        final groupKeyCounts = <String, int>{};
+        for (final (targetRef, _, _, _, _) in groupCandidates) {
+          if (repeatKey(targetRef) case final rk?) {
+            groupKeyCounts[rk] = (groupKeyCounts[rk] ?? 0) + 1;
+          }
+        }
+        groupCandidates.sort((a, b) => b.$5.compareTo(a.$5));
+        for (final (targetRef, gName, owners, initIdx, _) in groupCandidates) {
+          final rk = repeatKey(targetRef);
+          if (rk == null || (groupKeyCounts[rk] ?? 0) < 2) continue;
+          if (localGroupByRef.containsKey(targetRef)) continue;
+          final ancs = refAncestors[targetRef] ?? const <Ref>{};
+          final overlaps = localGroupByRef.keys.any(
+            (existing) => ancs.contains(existing) || (refAncestors[existing]?.contains(targetRef) ?? false),
+          );
+          if (overlaps) continue;
+          localGroupByRef[targetRef] = (groupName: gName, owners: owners, initIdx: initIdx);
+        }
+
+        if (localToggleByRef.isNotEmpty || localGroupByRef.isNotEmpty) {
+          for (final g in localGroupByRef.values) {
+            _stateGroups.remove(g.groupName);
+          }
+
+          String rewriteScopedKey(String key, String? toggleOwner, Map<String, int>? groupSlotByOwner) {
+            final parts = key.split(' ');
+            var changed = false;
+            for (var i = 0; i < parts.length; i++) {
+              final part = parts[i];
+              if (part.isEmpty || part == 'scheme:dark' || part.startsWith(':')) continue;
+              if (ownerOf(part) case (final name, final at) when at == 0) {
+                final rest = part.substring(name.length + 1);
+                if (toggleOwner != null && name == toggleOwner) {
+                  parts[i] = '~toggle:$rest';
+                  changed = true;
+                } else if (groupSlotByOwner != null && groupSlotByOwner.containsKey(name)) {
+                  final idx = groupSlotByOwner[name]!;
+                  final isNeg = rest.startsWith('not(:') && rest.endsWith(')');
+                  parts[i] = isNeg ? '~group:not(:$idx)' : '~group:$idx';
+                  changed = true;
+                }
+              }
+            }
+            return changed ? parts.join(' ') : key;
+          }
+
+          final seenRewrite = Map<Ref, Set<(String?, Map<String, int>?)>>.identity();
+          final wrappedToggleRefs = Set<Ref>.identity();
+          final wrappedGroupRefs = Set<Ref>.identity();
+          X rewriteSubtree(X x, String? toggleOwner, Map<String, int>? groupSlotByOwner) {
+            switch (x) {
+              case Ref r:
+                final tInfo = localToggleByRef[r];
+                final gInfo = localGroupByRef[r];
+                final nextToggle = tInfo?.owner ?? toggleOwner;
+                final nextGroup = gInfo == null
+                    ? groupSlotByOwner
+                    : {for (var i = 0; i < gInfo.owners.length; i++) gInfo.owners[i]: i};
+                if (!(seenRewrite[r] ??= <(String?, Map<String, int>?)>{}).add((nextToggle, nextGroup))) {
+                  return r;
+                }
+                if (nextToggle != null || nextGroup != null) {
+                  var body = rewriteSubtree(r.body, nextToggle, nextGroup);
+                  if (gInfo != null && wrappedGroupRefs.add(r)) {
+                    body = Call(
+                      'StateOwner',
+                      named: {'localGroup': Lit("'${gInfo.owners.length}:${gInfo.initIdx}'"), 'child': body},
+                      ctorConst: false,
+                    );
+                  }
+                  if (tInfo != null && wrappedToggleRefs.add(r)) {
+                    body = Call(
+                      'StateOwner',
+                      named: {'localToggle': Lit('${tInfo.initChecked}'), 'child': body},
+                      ctorConst: false,
+                    );
+                  }
+                  r.body = body;
+                } else {
+                  r.body = rewriteSubtree(r.body, toggleOwner, groupSlotByOwner);
+                }
+                return r;
+              case Call c when c.name == 'StateToggle' && (toggleOwner != null || groupSlotByOwner != null):
+                final rawLit = c.named['toggle'];
+                if (rawLit is Lit && rawLit.code.length >= 2 && rawLit.code.startsWith("'")) {
+                  final raw = rawLit.code.substring(1, rawLit.code.length - 1);
+                  final nextRaw = rewriteScopedKey(raw, toggleOwner, groupSlotByOwner);
+                  if (nextRaw != raw) {
+                    final newNamed = <String, X>{};
+                    for (final e in c.named.entries) {
+                      if (e.key == 'toggle') {
+                        newNamed['toggle'] = Lit(str(nextRaw));
+                      } else if (e.key == 'group' && nextRaw.startsWith('~group:')) {
+                        continue;
+                      } else {
+                        newNamed[e.key] = rewriteSubtree(e.value, toggleOwner, groupSlotByOwner);
+                      }
+                    }
+                    return Call(c.name, pos: c.pos, named: newNamed, ctorConst: c.ctorConst)..why = c.why;
+                  }
+                }
+                return Call(
+                  c.name,
+                  pos: [for (final p in c.pos) rewriteSubtree(p, toggleOwner, groupSlotByOwner)],
+                  named: {for (final e in c.named.entries) e.key: rewriteSubtree(e.value, toggleOwner, groupSlotByOwner)},
+                  ctorConst: c.ctorConst,
+                )..why = c.why;
+              case Call c when (c.name == 'context.state' || c.name == 'context.stateOf') &&
+                  c.pos.length >= 2 &&
+                  c.pos.last is MapX &&
+                  (toggleOwner != null || groupSlotByOwner != null):
+                final map = c.pos.last as MapX;
+                final newKeys = [for (final k in map.keys) rewriteScopedKey(k, toggleOwner, groupSlotByOwner)];
+                final anyKeyChanged = [for (var i = 0; i < map.keys.length; i++) newKeys[i] != map.keys[i]].any((b) => b);
+                final newItems = [for (final it in map.items) rewriteSubtree(it, toggleOwner, groupSlotByOwner)];
+                final baseVal = rewriteSubtree(c.pos[c.pos.length - 2], toggleOwner, groupSlotByOwner);
+                // When rewriting `context.stateOf(holder, base, map)` to scoped keys,
+                // inline any `_motion` timing from `holder` onto `context.state` so
+                // transitions stay intact AND `holder` no longer splits widget shapes.
+                if (anyKeyChanged &&
+                    c.name == 'context.stateOf' &&
+                    c.pos.length == 3 &&
+                    c.pos[0] is Lit &&
+                    c.named.isEmpty) {
+                  final hc = (c.pos[0] as Lit).code;
+                  final holder = hc.length >= 2 && hc.startsWith("'") ? hc.substring(1, hc.length - 1) : '';
+                  final holderTimings = [for (final k in map.keys) motionByKey[holder]?[k]];
+                  final unique = holderTimings.toSet();
+                  if (unique.length == 1) {
+                    final t = unique.first;
+                    return Call(
+                      'context.state',
+                      pos: [baseVal, MapX(newKeys, newItems)],
+                      named: t == null ? const {} : {'timing': timingLit(t)},
+                      ctorConst: false,
+                    )..why = c.why;
+                  }
+                  final mk = <String>[];
+                  final mv = <X>[];
+                  for (var i = 0; i < newKeys.length; i++) {
+                    if (holderTimings[i] case final t?) {
+                      mk.add(newKeys[i]);
+                      mv.add(timingLit(t, standalone: false));
+                    }
+                  }
+                  return Call(
+                    'context.state',
+                    pos: [baseVal, MapX(newKeys, newItems)],
+                    named: mk.isEmpty ? const {} : {'motion': MapX(mk, mv)},
+                    ctorConst: false,
+                  )..why = c.why;
+                }
+                final newPos = [
+                  for (var i = 0; i < c.pos.length - 1; i++) rewriteSubtree(c.pos[i], toggleOwner, groupSlotByOwner),
+                  MapX(newKeys, newItems),
+                ];
+                final newNamed = <String, X>{};
+                for (final e in c.named.entries) {
+                  if (e.key == 'motion' && e.value is MapX) {
+                    final mm = e.value as MapX;
+                    newNamed['motion'] = MapX(
+                      [for (final k in mm.keys) rewriteScopedKey(k, toggleOwner, groupSlotByOwner)],
+                      mm.items,
+                    );
+                  } else {
+                    newNamed[e.key] = rewriteSubtree(e.value, toggleOwner, groupSlotByOwner);
+                  }
+                }
+                return Call(c.name, pos: newPos, named: newNamed, ctorConst: c.ctorConst)..why = c.why;
+              case Call c:
+                return Call(
+                  c.name,
+                  pos: [for (final p in c.pos) rewriteSubtree(p, toggleOwner, groupSlotByOwner)],
+                  named: {for (final e in c.named.entries) e.key: rewriteSubtree(e.value, toggleOwner, groupSlotByOwner)},
+                  ctorConst: c.ctorConst,
+                )..why = c.why;
+              case MapX m:
+                return MapX(m.keys, [for (final i in m.items) rewriteSubtree(i, toggleOwner, groupSlotByOwner)]);
+              case ListX l:
+                return ListX([for (final i in l.items) rewriteSubtree(i, toggleOwner, groupSlotByOwner)]);
+              case Named nm:
+                return Named(nm.name, rewriteSubtree(nm.inner, toggleOwner, groupSlotByOwner));
+              case Fn f:
+                return Fn(f.params, rewriteSubtree(f.body, toggleOwner, groupSlotByOwner));
+              case Then t:
+                return Then(rewriteSubtree(t.target, toggleOwner, groupSlotByOwner), t.suffix);
+              case Pick p:
+                return Pick(
+                  [for (final (s, v) in p.runs) (s, rewriteSubtree(v, toggleOwner, groupSlotByOwner))],
+                  p.tokens,
+                );
+              case Cond c:
+                final nextTest = (toggleOwner != null || groupSlotByOwner != null)
+                    ? c.test.replaceAllMapped(
+                        RegExp(r"context\.isOn\('([^']*)'\)"),
+                        (m) => "context.isOn('${rewriteScopedKey(m[1]!, toggleOwner, groupSlotByOwner)}')",
+                      )
+                    : c.test;
+                return Cond(nextTest, rewriteSubtree(c.item, toggleOwner, groupSlotByOwner));
+              default:
+                return x;
+            }
+          }
+
+          _tree = rewriteSubtree(_tree!, null, null);
+        }
+      }
+
+      // 5. Allow repeated leaf interactive elements whose root is an active
+      // anonymous `StateOwner` (e.g. hoverable `<a>`/`<button>` links) to share one widget.
+      if (!options.referenceOnly) {
+        final seenEx = Set<Ref>.identity();
+        void markExtractable(X x) {
+          switch (x) {
+            case Ref r:
+              if (!seenEx.add(r)) return;
+              if (!r.pinned && !r.extractable) {
+                final b = r.body is Named ? (r.body as Named).inner : r.body;
+                if (b is Call &&
+                    b.name == 'StateOwner' &&
+                    !b.named.containsKey('id') &&
+                    !b.named.containsKey('controller')) {
+                  r.extractable = true;
+                }
+              }
+              markExtractable(r.body);
+            case Call c:
+              for (final p in c.pos) {
+                markExtractable(p);
+              }
+              for (final v in c.named.values) {
+                markExtractable(v);
+              }
+            case ListX l:
+              for (final i in l.items) {
+                markExtractable(i);
+              }
+            case Named nm:
+              markExtractable(nm.inner);
+            case Fn f:
+              markExtractable(f.body);
+            case Then t:
+              markExtractable(t.target);
+            case Pick p:
+              for (final (_, v) in p.runs) {
+                markExtractable(v);
+              }
+            case Cond c:
+              markExtractable(c.item);
+            default:
+          }
+        }
+
+        markExtractable(_tree!);
+      }
+      _pruneUnusedTimingNames();
+    }
+    _collectRefs();
+  }
+
+  /// One widget per element whatever the band or state: an element that
+  /// two widgets draw side by side (not one inside the other, as an
+  /// element's body is) is a subtree a fork copies. Counted in [stats].
+  void _countCopies() {
+    final copies = <String, Set<Ref>>{};
+    final seen = Set<Ref>.identity();
+    void walk(X x, Set<String> inside) {
+      switch (x) {
+        case Ref r:
+          if (r.id.isNotEmpty && !inside.contains(r.id)) (copies[r.id] ??= Set.identity()).add(r);
+          if (seen.add(r)) walk(r.body, r.id.isEmpty ? inside : {...inside, r.id});
+        case Call c:
+          for (final p in c.pos) {
+            walk(p, inside);
+          }
+          for (final v in c.named.values) {
+            walk(v, inside);
+          }
+        case MapX m:
+          for (final i in m.items) {
+            walk(i, inside);
+          }
+        case ListX l:
+          for (final i in l.items) {
+            walk(i, inside);
+          }
+        case Named nm:
+          walk(nm.inner, inside);
+        case Fn f:
+          walk(f.body, inside);
+        case Then t:
+          walk(t.target, inside);
+        case Pick p:
+          for (final (_, v) in p.runs) {
+            walk(v, inside);
+          }
+        case Cond c:
+          walk(c.item, inside);
+        default:
+      }
+    }
+
+    walk(_tree!, const {});
+    for (final MapEntry(:key, :value) in copies.entries) {
+      if (value.length > 1) {
+        stats.gap('an element that is more than one widget');
+        copiedIds.add(key);
+      }
+    }
+  }
+
+  /// The elements [_countCopies] found drawn by more than one widget.
+  final List<String> copiedIds = [];
+
+  /// What the merges leave longer than it need be: a scale the same on
+  /// both axes, under every state and band, is `scale:`.
+  static const _infWidth = 1 << 30;
+
+  static (int, int)? _narrowWidth(String test, int lo, int hi) {
+    if (test.contains('||')) return null;
+    final parts = test.split('&&').map((s) => s.trim()).toList();
+    var nLo = lo, nHi = hi;
+    var matched = false;
+    final ge = RegExp('^${RegExp.escape(viewportWidth)}\\s*>=\\s*(\\d+)\$');
+    final lt = RegExp('^${RegExp.escape(viewportWidth)}\\s*<\\s*(\\d+)\$');
+    for (final p in parts) {
+      if (ge.firstMatch(p) case final m?) {
+        nLo = math.max(nLo, int.parse(m[1]!));
+        matched = true;
+      } else if (lt.firstMatch(p) case final m?) {
+        nHi = math.min(nHi, int.parse(m[1]!));
+        matched = true;
+      }
+    }
+    return matched ? (nLo, nHi) : null;
+  }
+
+  static double? _staticNum(X? x) => switch (x) {
+    Tok t => _staticNum(t.value),
+    Lit l => double.tryParse(l.code.trim()),
+    _ => null,
+  };
+
+  static bool _sameQuad((double, double, double, double) a, (double, double, double, double) b) =>
+      (a.$1 - b.$1).abs() < 1e-9 &&
+      (a.$2 - b.$2).abs() < 1e-9 &&
+      (a.$3 - b.$3).abs() < 1e-9 &&
+      (a.$4 - b.$4).abs() < 1e-9;
+
+  static (double, double, double, double)? _allSameQuad(Iterable<X?> xs) {
+    (double, double, double, double)? first;
+    for (final x in xs) {
+      final q = _staticBorderWidths(x);
+      if (q == null) return null;
+      if (first == null) {
+        first = q;
+      } else if (!_sameQuad(first, q)) {
+        return null;
+      }
+    }
+    return first;
+  }
+
+  static Iterable<X>? _stateValues(Call c) {
+    if (c.pos.isEmpty || c.pos.last is! MapX) return null;
+    final items = (c.pos.last as MapX).items;
+    if (c.name == 'context.state') {
+      if (c.pos.length == 1) return items;
+      if (c.pos.length == 2) return [c.pos[0], ...items];
+    } else if (c.name == 'context.stateOf') {
+      if (c.pos.length == 2) return items;
+      if (c.pos.length == 3) return [c.pos[1], ...items];
+    }
+    return null;
+  }
+
+  static double? _staticBorderSideWidth(X? x) {
+    if (x == null) return 0.0;
+    if (x is Tok) return _staticBorderSideWidth(x.value);
+    if (x is Lit && (x.code == 'BorderSide.none' || x.code == 'null')) return 0.0;
+    if (x is Call && x.name == 'BorderSide' && x.pos.isEmpty) {
+      if (!x.named.keys.every((k) => k == 'color' || k == 'width')) return null;
+      if (!x.named.containsKey('width')) return 1.0;
+      return _staticNum(x.named['width']);
+    }
+    if (x is Call && x.name == darkScheme && x.pos.length == 2) {
+      final a = _staticBorderSideWidth(x.pos[0]), b = _staticBorderSideWidth(x.pos[1]);
+      return a != null && b != null && (a - b).abs() < 1e-9 ? a : null;
+    }
+    if (x is Call && (x.name == 'context.state' || x.name == 'context.stateOf')) {
+      final vals = _stateValues(x);
+      if (vals == null || vals.isEmpty) return null;
+      double? first;
+      for (final v in vals) {
+        final w = _staticBorderSideWidth(v);
+        if (w == null) return null;
+        if (first == null) {
+          first = w;
+        } else if ((w - first).abs() >= 1e-9) {
+          return null;
+        }
+      }
+      return first;
+    }
+    return null;
+  }
+
+  static (double, double, double, double)? _staticBorderExpr(X? x) {
+    if (x == null) return (0.0, 0.0, 0.0, 0.0);
+    if (x is Tok) return _staticBorderExpr(x.value);
+    if (x is Lit && x.code == 'null') return (0.0, 0.0, 0.0, 0.0);
+    if (x is Call) {
+      if (x.name == 'Border.fromBorderSide' && x.pos.length == 1 && x.named.isEmpty) {
+        final w = _staticBorderSideWidth(x.pos.single);
+        return w == null ? null : (w, w, w, w);
+      }
+      if (x.name == 'Border.all' && x.pos.isEmpty && x.named.keys.every((k) => k == 'color' || k == 'width')) {
+        final w = x.named.containsKey('width') ? _staticNum(x.named['width']) : 1.0;
+        return w == null ? null : (w, w, w, w);
+      }
+      if (x.name == 'Border' &&
+          x.pos.isEmpty &&
+          x.named.keys.every((k) => k == 'left' || k == 'top' || k == 'right' || k == 'bottom')) {
+        final l = _staticBorderSideWidth(x.named['left']);
+        final t = _staticBorderSideWidth(x.named['top']);
+        final r = _staticBorderSideWidth(x.named['right']);
+        final b = _staticBorderSideWidth(x.named['bottom']);
+        if (l == null || t == null || r == null || b == null) return null;
+        return (l, t, r, b);
+      }
+      if (x.name == darkScheme && x.pos.length == 2) {
+        final a = _staticBorderExpr(x.pos[0]), b = _staticBorderExpr(x.pos[1]);
+        return a != null && b != null && _sameQuad(a, b) ? a : null;
+      }
+      if (x.name == 'context.state' || x.name == 'context.stateOf') {
+        final vals = _stateValues(x);
+        if (vals == null || vals.isEmpty) return null;
+        (double, double, double, double)? first;
+        for (final v in vals) {
+          final q = _staticBorderExpr(v);
+          if (q == null) return null;
+          if (first == null) {
+            first = q;
+          } else if (!_sameQuad(q, first)) {
+            return null;
+          }
+        }
+        return first;
+      }
+    }
+    return null;
+  }
+
+  /// Exact static `(left, top, right, bottom)` border widths of a [Decoration]
+  /// expression when every state/scheme/band branch has the same constant
+  /// standard [Border] dimensions (or `(0, 0, 0, 0)` when borderless), or null
+  /// when border widths are unknown or vary across branches.
+  static (double, double, double, double)? _staticBorderWidths(X? x) => switch (x) {
+    null => (0.0, 0.0, 0.0, 0.0),
+    Lit l when l.code == 'null' => (0.0, 0.0, 0.0, 0.0),
+    Tok t => _staticBorderWidths(t.value),
+    Call c when c.name == 'BoxDecoration' => _staticBorderExpr(c.named['border']),
+    Call c when c.name == darkScheme && c.pos.length == 2 => _allSameQuad(c.pos),
+    Call c when c.name == 'context.state' || c.name == 'context.stateOf' => () {
+      final vals = _stateValues(c);
+      return vals == null || vals.isEmpty ? null : _allSameQuad(vals);
+    }(),
+    Pick p when p.runs.isNotEmpty => _allSameQuad([for (final r in p.runs) r.$2]),
+    Sel s => _allSameQuad([s.on, s.off]),
+    _ => null,
+  };
+
+  static (double, double, double, double)? _staticEdgeInsets(X? x) {
+    if (x == null) return null;
+    if (x is Tok) return _staticEdgeInsets(x.value);
+    if (x is Lit && x.code == 'EdgeInsets.zero') return (0.0, 0.0, 0.0, 0.0);
+    if (x is! Call) return null;
+    if (x.name == 'EdgeInsets.all' && x.pos.length == 1 && x.named.isEmpty) {
+      final v = _staticNum(x.pos.single);
+      return v == null ? null : (v, v, v, v);
+    }
+    if (x.name == 'EdgeInsets.symmetric' &&
+        x.pos.isEmpty &&
+        x.named.keys.every((k) => k == 'horizontal' || k == 'vertical')) {
+      final h = x.named.containsKey('horizontal') ? _staticNum(x.named['horizontal']) : 0.0;
+      final v = x.named.containsKey('vertical') ? _staticNum(x.named['vertical']) : 0.0;
+      return h == null || v == null ? null : (h, v, h, v);
+    }
+    if (x.name == 'EdgeInsets.only' &&
+        x.pos.isEmpty &&
+        x.named.keys.every((k) => k == 'left' || k == 'top' || k == 'right' || k == 'bottom')) {
+      final l = x.named.containsKey('left') ? _staticNum(x.named['left']) : 0.0;
+      final t = x.named.containsKey('top') ? _staticNum(x.named['top']) : 0.0;
+      final r = x.named.containsKey('right') ? _staticNum(x.named['right']) : 0.0;
+      final b = x.named.containsKey('bottom') ? _staticNum(x.named['bottom']) : 0.0;
+      return l == null || t == null || r == null || b == null ? null : (l, t, r, b);
+    }
+    if (x.name == 'EdgeInsets.fromLTRB' && x.pos.length == 4 && x.named.isEmpty) {
+      final l = _staticNum(x.pos[0]);
+      final t = _staticNum(x.pos[1]);
+      final r = _staticNum(x.pos[2]);
+      final b = _staticNum(x.pos[3]);
+      return l == null || t == null || r == null || b == null ? null : (l, t, r, b);
+    }
+    return null;
+  }
+
+  static ({X alignment, X child})? _plainAlign(X? x) {
+    if (x is! Call || x.pos.isNotEmpty) return null;
+    if (x.named['key'] != null || x.named['widthFactor'] != null || x.named['heightFactor'] != null) return null;
+    final child = x.named['child'];
+    if (child == null) return null;
+    if (x.name == 'Center' && x.named.keys.every((k) => k == 'child')) {
+      return (alignment: const Lit('Alignment.center'), child: child);
+    }
+    if (x.name == 'Align' && x.named.keys.every((k) => k == 'alignment' || k == 'child')) {
+      return (alignment: x.named['alignment'] ?? const Lit('Alignment.center'), child: child);
+    }
+    return null;
+  }
+
+  static Call? _plainPadding(X? x) {
+    if (x is! Call || x.name != 'Padding' || x.pos.isNotEmpty) return null;
+    if (x.named['key'] != null) return null;
+    if (!x.named.keys.every((k) => k == 'padding' || k == 'child')) return null;
+    return x.named['child'] != null ? x : null;
+  }
+
+  Call _fuseContainer(Call c, {bool peelInlineRefs = false}) {
+    if (options.referenceOnly || c.pos.isNotEmpty) return c;
+    final rawInner = c.named['child'];
+    // Peel through an internal un-extracted `...Body` Ref sitting between
+    // `_decorated` and `_pad` (emitter.dart:1275), or any inline (un-extracted)
+    // Ref during the final post-extraction sweep.
+    var inner = rawInner;
+    while (inner is Ref &&
+        ((peelInlineRefs && inner.call == null) || (!inner.forced && !inner.extractable))) {
+      inner = inner.body;
+    }
+    if (inner is! Call || inner.pos.isNotEmpty || inner.named['key'] != null) return c;
+    final key = c.named['key'];
+    if (c.name == 'DecoratedBox' &&
+        c.named['position'] == null &&
+        c.named.keys.every((k) => k == 'decoration' || k == 'child' || k == 'key')) {
+      final bw = _staticBorderWidths(c.named['decoration']);
+      if (bw != null) {
+        final borderless = _sameQuad(bw, (0.0, 0.0, 0.0, 0.0));
+        if (borderless) {
+          if (_plainPadding(inner) case final pad?) {
+            final child = pad.named['child']!;
+            final align = _plainAlign(child);
+            return Call(
+              'Container',
+              named: {
+                if (key != null) 'key': key,
+                if (align != null) 'alignment': align.alignment,
+                'padding': pad.named['padding'],
+                'decoration': c.named['decoration'],
+                'child': align != null ? align.child : child,
+              },
+              ctorConst: false,
+            )..why = c.why;
+          }
+          if (_plainAlign(inner) case final align?) {
+            return Call(
+              'Container',
+              named: {
+                if (key != null) 'key': key,
+                'alignment': align.alignment,
+                'decoration': c.named['decoration'],
+                'child': align.child,
+              },
+              ctorConst: false,
+            )..why = c.why;
+          }
+        } else if (_plainPadding(inner) case final borPad?) {
+          // Flutter's Container automatically adds `decoration.padding` (the
+          // border widths) on top of `Container.padding`, absorbing our
+          // explicit `_pad(bor, ...)` or merged `_pad(bor + pad, ...)` wrapper.
+          final sub = _subtractBorderFromInsets(borPad.named['padding'], bw);
+          if (sub != null) {
+            final (remPad, isZero) = sub;
+            final afterBor = borPad.named['child']!;
+            if (isZero) {
+              if (_plainPadding(afterBor) case final pad?) {
+                final child = pad.named['child']!;
+                final align = _plainAlign(child);
+                return Call(
+                  'Container',
+                  named: {
+                    if (key != null) 'key': key,
+                    if (align != null) 'alignment': align.alignment,
+                    'padding': pad.named['padding'],
+                    'decoration': c.named['decoration'],
+                    'child': align != null ? align.child : child,
+                  },
+                  ctorConst: false,
+                )..why = c.why;
+              }
+              if (_plainAlign(afterBor) case final align?) {
+                return Call(
+                  'Container',
+                  named: {
+                    if (key != null) 'key': key,
+                    'alignment': align.alignment,
+                    'decoration': c.named['decoration'],
+                    'child': align.child,
+                  },
+                  ctorConst: false,
+                )..why = c.why;
+              }
+              return Call(
+                'Container',
+                named: {
+                  if (key != null) 'key': key,
+                  'decoration': c.named['decoration'],
+                  'child': afterBor,
+                },
+                ctorConst: false,
+              )..why = c.why;
+            }
+            final align = _plainAlign(afterBor);
+            return Call(
+              'Container',
+              named: {
+                if (key != null) 'key': key,
+                if (align != null) 'alignment': align.alignment,
+                'padding': remPad,
+                'decoration': c.named['decoration'],
+                'child': align != null ? align.child : afterBor,
+              },
+              ctorConst: false,
+            )..why = c.why;
+          }
+        }
+      }
+    }
+    if (c.name == 'ColoredBox' &&
+        c.named.keys.every((k) => k == 'color' || k == 'child' || k == 'key')) {
+      if (_plainPadding(inner) case final pad?) {
+        final child = pad.named['child']!;
+        final align = _plainAlign(child);
+        return Call(
+          'Container',
+          named: {
+            if (key != null) 'key': key,
+            if (align != null) 'alignment': align.alignment,
+            'padding': pad.named['padding'],
+            'color': c.named['color'],
+            'child': align != null ? align.child : child,
+          },
+          ctorConst: false,
+        )..why = c.why;
+      }
+      if (_plainAlign(inner) case final align?) {
+        return Call(
+          'Container',
+          named: {
+            if (key != null) 'key': key,
+            'alignment': align.alignment,
+            'color': c.named['color'],
+            'child': align.child,
+          },
+          ctorConst: false,
+        )..why = c.why;
+      }
+    }
+    if (c.name == 'SizedBox' &&
+        (c.named['width'] != null || c.named['height'] != null) &&
+        c.named.keys.every((k) => k == 'width' || k == 'height' || k == 'child' || k == 'key')) {
+      final w = c.named['width'], h = c.named['height'];
+      if (inner.name == 'Container' &&
+          inner.named['width'] == null &&
+          inner.named['height'] == null &&
+          inner.named['constraints'] == null &&
+          inner.named['margin'] == null &&
+          inner.named['child'] != null) {
+        return Call(
+          'Container',
+          named: {
+            if (key != null) 'key': key,
+            if (w != null) 'width': w,
+            if (h != null) 'height': h,
+            ...inner.named,
+          },
+          ctorConst: false,
+        )..why = c.why ?? inner.why;
+      }
+      if (inner.name == 'DecoratedBox' &&
+          inner.named['position'] == null &&
+          inner.named.keys.every((k) => k == 'decoration' || k == 'child')) {
+        final hasChild = inner.named['child'] != null;
+        final bw = hasChild ? _staticBorderWidths(inner.named['decoration']) : (0.0, 0.0, 0.0, 0.0);
+        if (bw != null && _sameQuad(bw, (0.0, 0.0, 0.0, 0.0))) {
+          return Call(
+            'Container',
+            named: {
+              if (key != null) 'key': key,
+              if (w != null) 'width': w,
+              if (h != null) 'height': h,
+              'decoration': inner.named['decoration'],
+              if (hasChild) 'child': inner.named['child'],
+            },
+            ctorConst: false,
+          )..why = c.why ?? inner.why;
+        }
+      }
+      if (inner.name == 'ColoredBox' &&
+          inner.named.keys.every((k) => k == 'color' || k == 'child') &&
+          (inner.named['child'] != null || (w != null && h != null))) {
+        return Call(
+          'Container',
+          named: {
+            if (key != null) 'key': key,
+            if (w != null) 'width': w,
+            if (h != null) 'height': h,
+            'color': inner.named['color'],
+            if (inner.named['child'] != null) 'child': inner.named['child'],
+          },
+          ctorConst: false,
+        )..why = c.why ?? inner.why;
+      }
+      if (_plainPadding(inner) case final pad?) {
+        return Call(
+          'Container',
+          named: {
+            if (key != null) 'key': key,
+            if (w != null) 'width': w,
+            if (h != null) 'height': h,
+            'padding': pad.named['padding'],
+            'child': pad.named['child'],
+          },
+          ctorConst: false,
+        )..why = c.why ?? inner.why;
+      }
+      if (_plainAlign(inner) case final align?) {
+        return Call(
+          'Container',
+          named: {
+            if (key != null) 'key': key,
+            if (w != null) 'width': w,
+            if (h != null) 'height': h,
+            'alignment': align.alignment,
+            'child': align.child,
+          },
+          ctorConst: false,
+        )..why = c.why ?? inner.why;
+      }
+    }
+    if (c.name == 'ConstrainedBox' &&
+        c.named.keys.every((k) => k == 'constraints' || k == 'child' || k == 'key')) {
+      final cons = c.named['constraints'];
+      if (inner.name == 'Container' &&
+          inner.named['constraints'] == null &&
+          inner.named['margin'] == null &&
+          inner.named['child'] != null) {
+        return Call(
+          'Container',
+          named: {
+            if (key != null) 'key': key,
+            'constraints': cons,
+            ...inner.named,
+          },
+          ctorConst: false,
+        )..why = c.why ?? inner.why;
+      }
+      if (inner.name == 'SizedBox' &&
+          (inner.named['width'] != null || inner.named['height'] != null) &&
+          inner.named['child'] != null &&
+          inner.named.keys.every((k) => k == 'width' || k == 'height' || k == 'child')) {
+        return Call(
+          'Container',
+          named: {
+            if (key != null) 'key': key,
+            if (inner.named['width'] != null) 'width': inner.named['width'],
+            if (inner.named['height'] != null) 'height': inner.named['height'],
+            'constraints': cons,
+            'child': inner.named['child'],
+          },
+          ctorConst: false,
+        )..why = c.why ?? inner.why;
+      }
+      if (inner.name == 'ColoredBox' &&
+          inner.named.keys.every((k) => k == 'color' || k == 'child') &&
+          inner.named['child'] != null) {
+        return Call(
+          'Container',
+          named: {
+            if (key != null) 'key': key,
+            'constraints': cons,
+            'color': inner.named['color'],
+            'child': inner.named['child'],
+          },
+          ctorConst: false,
+        )..why = c.why ?? inner.why;
+      }
+      if (inner.name == 'DecoratedBox' &&
+          inner.named['position'] == null &&
+          inner.named.keys.every((k) => k == 'decoration' || k == 'child') &&
+          inner.named['child'] != null) {
+        final bw = _staticBorderWidths(inner.named['decoration']);
+        if (bw != null && _sameQuad(bw, (0.0, 0.0, 0.0, 0.0))) {
+          return Call(
+            'Container',
+            named: {
+              if (key != null) 'key': key,
+              'constraints': cons,
+              'decoration': inner.named['decoration'],
+              'child': inner.named['child'],
+            },
+            ctorConst: false,
+          )..why = c.why ?? inner.why;
+        }
+      }
+      if (_plainPadding(inner) case final pad?) {
+        return Call(
+          'Container',
+          named: {
+            if (key != null) 'key': key,
+            'constraints': cons,
+            'padding': pad.named['padding'],
+            'child': pad.named['child'],
+          },
+          ctorConst: false,
+        )..why = c.why ?? inner.why;
+      }
+      if (_plainAlign(inner) case final align?) {
+        return Call(
+          'Container',
+          named: {
+            if (key != null) 'key': key,
+            'constraints': cons,
+            'alignment': align.alignment,
+            'child': align.child,
+          },
+          ctorConst: false,
+        )..why = c.why ?? inner.why;
+      }
+    }
+    if (c.name == 'Container' &&
+        c.named['alignment'] == null &&
+        _plainAlign(inner) != null) {
+      final align = _plainAlign(inner)!;
+      return Call(
+        'Container',
+        named: {
+          for (final e in c.named.entries)
+            if (e.key != 'child') e.key: e.value,
+          'alignment': align.alignment,
+          'child': align.child,
+        },
+        ctorConst: false,
+      )..why = c.why ?? inner.why;
+    }
+    if (c.name == 'Padding' &&
+        c.named.keys.every((k) => k == 'padding' || k == 'child' || k == 'key') &&
+        inner.name == 'Container' &&
+        inner.named['margin'] == null &&
+        inner.named['child'] != null) {
+      return Call(
+        'Container',
+        named: {
+          if (key != null) 'key': key,
+          'margin': c.named['padding'],
+          ...inner.named,
+        },
+        ctorConst: false,
+      )..why = c.why ?? inner.why;
+    }
+    if (c.name == 'Padding' &&
+        c.named.keys.every((k) => k == 'padding' || k == 'child' || k == 'key')) {
+      if (inner.name == 'SizedBox' &&
+          (inner.named['width'] != null || inner.named['height'] != null) &&
+          inner.named['child'] != null &&
+          inner.named.keys.every((k) => k == 'width' || k == 'height' || k == 'child')) {
+        return Call(
+          'Container',
+          named: {
+            if (key != null) 'key': key,
+            'margin': c.named['padding'],
+            if (inner.named['width'] != null) 'width': inner.named['width'],
+            if (inner.named['height'] != null) 'height': inner.named['height'],
+            'child': inner.named['child'],
+          },
+          ctorConst: false,
+        )..why = c.why ?? inner.why;
+      }
+      if (inner.name == 'ColoredBox' &&
+          inner.named['child'] != null &&
+          inner.named.keys.every((k) => k == 'color' || k == 'child')) {
+        return Call(
+          'Container',
+          named: {
+            if (key != null) 'key': key,
+            'margin': c.named['padding'],
+            'color': inner.named['color'],
+            'child': inner.named['child'],
+          },
+          ctorConst: false,
+        )..why = c.why ?? inner.why;
+      }
+      if (inner.name == 'DecoratedBox' &&
+          inner.named['position'] == null &&
+          inner.named['child'] != null &&
+          inner.named.keys.every((k) => k == 'decoration' || k == 'child')) {
+        final bw = _staticBorderWidths(inner.named['decoration']);
+        if (bw != null && _sameQuad(bw, (0.0, 0.0, 0.0, 0.0))) {
+          return Call(
+            'Container',
+            named: {
+              if (key != null) 'key': key,
+              'margin': c.named['padding'],
+              'decoration': inner.named['decoration'],
+              'child': inner.named['child'],
+            },
+            ctorConst: false,
+          )..why = c.why ?? inner.why;
+        }
+      }
+    }
+    if (c.name == 'Padding' &&
+        c.named.keys.every((k) => k == 'padding' || k == 'child' || k == 'key') &&
+        _plainPadding(inner) != null) {
+      final p1 = _staticEdgeInsets(c.named['padding']);
+      final p2 = _staticEdgeInsets(inner.named['padding']);
+      if (p1 != null && p2 != null) {
+        return Call(
+          'Padding',
+          named: {
+            if (key != null) 'key': key,
+            'padding': _edgeInsets(Edges(p1.$1 + p2.$1, p1.$2 + p2.$2, p1.$3 + p2.$3, p1.$4 + p2.$4)),
+            'child': inner.named['child'],
+          },
+        )..why = c.why ?? inner.why;
+      }
+    }
+    return c;
+  }
+
+  /// Subtracts constant border widths [bw] from an [EdgeInsets] (or responsive
+  /// [Pick] of static [EdgeInsets]) when every side is `>= bw`, returning the
+  /// remaining `Container.padding` expression and whether all sides became zero.
+  (X?, bool)? _subtractBorderFromInsets(X? x, (double, double, double, double) bw) {
+    if (x == null) return null;
+    if (x is Tok) return _subtractBorderFromInsets(x.value, bw);
+    if (x is Pick && x.runs.isNotEmpty) {
+      final runs = <(int, X)>[];
+      var allZero = true;
+      for (final (from, v) in x.runs) {
+        final sub = _subtractBorderFromInsets(v, bw);
+        if (sub == null) return null;
+        if (!sub.$2) allZero = false;
+        runs.add((from, sub.$1 ?? const Lit('EdgeInsets.zero')));
+      }
+      return allZero ? (null, true) : (Pick(runs, x.tokens), false);
+    }
+    final pe = _staticEdgeInsets(x);
+    if (pe == null) return null;
+    const eps = 1e-6;
+    if (pe.$1 + eps < bw.$1 || pe.$2 + eps < bw.$2 || pe.$3 + eps < bw.$3 || pe.$4 + eps < bw.$4) return null;
+    double clamp0(double v) => v.abs() < eps ? 0.0 : v;
+    final rem = Edges(clamp0(pe.$1 - bw.$1), clamp0(pe.$2 - bw.$2), clamp0(pe.$3 - bw.$3), clamp0(pe.$4 - bw.$4));
+    if (rem.isZero) return (null, true);
+    return (_edgeInsets(rem), false);
+  }
+
+  static bool _isZeroOffset(X? x) => switch (x) {
+    Lit l when l.code == 'Offset.zero' => true,
+    Call c when c.name == 'Offset' && c.pos.length == 2 && c.named.isEmpty =>
+      _staticNum(c.pos[0]) == 0.0 && _staticNum(c.pos[1]) == 0.0,
+    Tok t => _isZeroOffset(t.value),
+    _ => false,
+  };
+
+  /// Strips constant no-op identity wrappers (e.g. `Transform.translate(0, 0)`,
+  /// `Transform.scale(1)`, `Opacity(1)`, `Padding(EdgeInsets.zero)`, empty
+  /// `SizedBox`/`DecoratedBox`/`ConstrainedBox`) in plain mode.
+  X _pruneIdentity(Call c) {
+    if (options.referenceOnly) return c;
+    if (c.name == 'Text') {
+      final rawStyle = c.named['style'];
+      final ts = rawStyle is Tok ? rawStyle.value : rawStyle;
+      if (ts is Call && ts.name == 'TextStyle' && ts.pos.isEmpty && ts.named.isEmpty) {
+        return Call(
+          c.name,
+          pos: c.pos,
+          named: {
+            for (final e in c.named.entries)
+              if (e.key != 'style') e.key: e.value,
+          },
+          ctorConst: c.ctorConst,
+        )..why = c.why;
+      }
+    }
+    if (c.pos.isNotEmpty || c.named['key'] != null) return c;
+    final child = c.named['child'];
+    if (child == null) return c;
+    switch (c.name) {
+      case 'Transform.translate':
+        if (c.named.keys.every((k) => k == 'offset' || k == 'child') && _isZeroOffset(c.named['offset'])) {
+          return child;
+        }
+      case 'Transform.scale':
+        if (c.named.keys.every((k) => const {'scale', 'scaleX', 'scaleY', 'alignment', 'child'}.contains(k))) {
+          final s = c.named['scale'], sx = c.named['scaleX'], sy = c.named['scaleY'];
+          final okS = s == null || _staticNum(s) == 1.0;
+          final okX = sx == null || _staticNum(sx) == 1.0;
+          final okY = sy == null || _staticNum(sy) == 1.0;
+          if ((s != null || sx != null || sy != null) && okS && okX && okY) return child;
+        }
+      case 'Opacity':
+        if (c.named.keys.every((k) => k == 'opacity' || k == 'child') && _staticNum(c.named['opacity']) == 1.0) {
+          return child;
+        }
+      case 'Padding':
+        if (c.named.keys.every((k) => k == 'padding' || k == 'child')) {
+          final pe = _staticEdgeInsets(c.named['padding']);
+          if (pe != null && _sameQuad(pe, (0.0, 0.0, 0.0, 0.0))) return child;
+        }
+      case 'SizedBox':
+        if (c.named.keys.every((k) => k == 'child')) return child;
+      case 'DecoratedBox':
+        if (c.named.keys.every((k) => k == 'decoration' || k == 'child')) {
+          final d = c.named['decoration'];
+          final innerD = d is Tok ? d.value : d;
+          if (innerD is Call && innerD.name == 'BoxDecoration' && innerD.pos.isEmpty && innerD.named.isEmpty) {
+            return child;
+          }
+        }
+      case 'ClipRect':
+        if (c.named.keys.every((k) => k == 'child') &&
+            child is Call &&
+            child.name == 'SingleChildScrollView' &&
+            child.named['clipBehavior'] == null) {
+          return child;
+        }
+      case 'ConstrainedBox':
+        if (c.named.keys.every((k) => k == 'constraints' || k == 'child')) {
+          final k = c.named['constraints'];
+          final innerK = k is Tok ? k.value : k;
+          if (innerK is Call && innerK.name == 'BoxConstraints' && innerK.pos.isEmpty && innerK.named.isEmpty) {
+            return child;
+          }
+        }
+    }
+    return c;
+  }
+
+  void _tidy() {
+    // Count references in O(N) so shared Refs are never specialized to one
+    // branch's narrowed viewport width interval.
+    final parentCount = Map<X, int>.identity();
+    final visited = Set<X>.identity();
+    void count(X x) {
+      parentCount[x] = (parentCount[x] ?? 0) + 1;
+      if (!visited.add(x)) return;
+      for (final k in _kids(x)) {
+        count(k);
+      }
+    }
+
+    count(_tree!);
+    final shared = Set<X>.identity();
+    void markShared(X x) {
+      if (!shared.add(x)) return;
+      for (final k in _kids(x)) {
+        markShared(k);
+      }
+    }
+
+    for (final e in parentCount.entries) {
+      if (e.value > 1) markShared(e.key);
+    }
+
+    final seenRef = Set<Ref>.identity();
+    final memo = Map<X, Map<(int, int), X>>.identity();
+    X walk(X x, int lo, int hi) {
+      if (x is Ref) {
+        if (seenRef.add(x)) {
+          final useFull = shared.contains(x);
+          x.body = walk(x.body, useFull ? 0 : lo, useFull ? _infWidth : hi);
+        }
+        return x;
+      }
+      final key = (lo, hi);
+      final byRange = memo[x];
+      if (byRange != null && byRange.containsKey(key)) return byRange[key]!;
+      final X out;
+      switch (x) {
+        case Call c:
+          var named = {for (final e in c.named.entries) e.key: walk(e.value, lo, hi)};
+          final sx = named['scaleX'], sy = named['scaleY'];
+          if (c.name == 'Transform.scale' && sx != null && sy != null && named['scale'] == null && _same(sx, sy)) {
+            named = {
+              'scale': sx,
+              for (final e in named.entries)
+                if (e.key != 'scaleX' && e.key != 'scaleY' && e.key != 'scale') e.key: e.value,
+            };
+          }
+          final rebuilt = Call(
+            c.name,
+            pos: [for (final p in c.pos) walk(p, lo, hi)],
+            named: named,
+            ctorConst: c.ctorConst,
+          )..why = c.why;
+          final pruned = _pruneIdentity(rebuilt);
+          if (pruned is Call) {
+            var cur = pruned;
+            for (var step = 0; step < 3; step++) {
+              final next = _fuseContainer(cur);
+              if (identical(next, cur)) break;
+              cur = next;
+            }
+            out = cur;
+          } else {
+            out = pruned;
+          }
+        case MapX m:
+          out = MapX(m.keys, [for (final i in m.items) walk(i, lo, hi)]);
+        case ListX l:
+          out = ListX([for (final i in l.items) walk(i, lo, hi)]);
+        case Named nm:
+          out = Named(nm.name, walk(nm.inner, lo, hi));
+        case Fn f:
+          out = Fn(f.params, walk(f.body, lo, hi));
+        case Then t:
+          out = Then(walk(t.target, lo, hi), t.suffix);
+        case Pick p:
+          final kept = <(int, X)>[];
+          for (var i = 0; i < p.runs.length; i++) {
+            final runLo = p.runs[i].$1;
+            final runHi = i + 1 < p.runs.length ? p.runs[i + 1].$1 : _infWidth;
+            final ovLo = math.max(lo, runLo);
+            final ovHi = math.min(hi, runHi);
+            if (ovLo >= ovHi) continue;
+            final val = walk(p.runs[i].$2, ovLo, ovHi);
+            if (kept.isNotEmpty && _same(kept.last.$2, val)) continue;
+            kept.add((runLo, val));
+          }
+          if (kept.length == 1) {
+            out = kept.single.$2;
+          } else {
+            final runs = kept.isEmpty ? [for (final (s, v) in p.runs) (s, walk(v, lo, hi))] : kept;
+            out = _factorStatePick(runs, p.tokens) ?? Pick(runs, p.tokens);
+          }
+        case Cond c:
+          final narrowed = _narrowWidth(c.test, lo, hi);
+          out = Cond(c.test, walk(c.item, narrowed?.$1 ?? lo, narrowed?.$2 ?? hi));
+        default:
+          out = x;
+      }
+      (memo[x] ??= {})[key] = out;
+      return out;
+    }
+
+    _tree = walk(_tree!, 0, _infWidth);
+    _collectRefs();
+  }
+
+  /// Factors an identical `context.state` / `context.stateOf` call out of a
+  /// responsive `Pick` when every band reads the exact same state keys and
+  /// transition timing, turning `N` nested `context.state(...)` branches into
+  /// a single `context.state` whose base/state values use `.bp(...)`.
+  X? _factorStatePick(List<(int, X)> runs, Tokens tokens) {
+    if (runs.length < 2) return null;
+    final calls = <(int, Call)>[];
+    for (final (w, v) in runs) {
+      if (v is! Call || (v.name != 'context.state' && v.name != 'context.stateOf')) return null;
+      if (v.pos.length < 2 || v.pos.last is! MapX) return null;
+      calls.add((w, v));
+    }
+    final first = calls.first.$2;
+    final firstMap = first.pos.last as MapX;
+    final keys = firstMap.keys;
+    for (final (_, c) in calls.skip(1)) {
+      if (c.name != first.name || c.pos.length != first.pos.length) return null;
+      for (var i = 0; i < first.pos.length - 2; i++) {
+        if (!_same(c.pos[i], first.pos[i])) return null;
+      }
+      if (c.named.length != first.named.length) return null;
+      for (final e in first.named.entries) {
+        if (!c.named.containsKey(e.key) || !_same(c.named[e.key]!, e.value)) return null;
+      }
+      final m = c.pos.last as MapX;
+      if (m.keys.length != keys.length) return null;
+      for (var i = 0; i < keys.length; i++) {
+        if (m.keys[i] != keys[i]) return null;
+      }
+    }
+    X collapse(List<(int, X)> arms) {
+      final merged = <(int, X)>[];
+      for (final (w, v) in arms) {
+        if (merged.isNotEmpty && _same(merged.last.$2, v)) continue;
+        merged.add((w, v));
+      }
+      return merged.length == 1 ? merged.single.$2 : Pick(merged, tokens);
+    }
+
+    final base = collapse([for (final (w, c) in calls) (w, c.pos[c.pos.length - 2])]);
+    final items = [
+      for (var j = 0; j < keys.length; j++) collapse([for (final (w, c) in calls) (w, (c.pos.last as MapX).items[j])]),
+    ];
+    return Call(
+      first.name,
+      pos: [...first.pos.take(first.pos.length - 2), base, MapX(keys, items)],
+      named: first.named,
+      ctorConst: false,
+    );
+  }
+
+  /// The timings the motion table names, by their code.
+  final Map<String, String> _timingNames = {};
+
+  /// One way's timing as the motion table writes it: a name where the page
+  /// uses it more than once; the way back only where it differs.
+  String _timingCode(String? into, String? back) {
+    final counts = _timingCounts ??= () {
+      final counts = <String, int>{};
+      for (final m in _motion.values) {
+        for (final (a, b) in m.values.expand((bands) => bands.values)) {
+          for (final t in {?a, ?b}) {
+            counts[t] = (counts[t] ?? 0) + 1;
+          }
+        }
+      }
+      return counts;
+    }();
+    String name(String t) {
+      if ((counts[t] ?? 0) < 2) return t;
+      return _timingNames.putIfAbsent(t, () {
+        final ms = RegExp(r'^Timing\((\d+)').firstMatch(t)?[1] ?? '';
+        final delay = RegExp(r'delay: (\d+)').firstMatch(t)?[1];
+        final curve = RegExp(r'^Timing\(\d+, Curves\.(\w+)').firstMatch(t)?[1] ?? 'cubic';
+        final base = '_$curve$ms${delay == null ? '' : 'After$delay'}';
+        var n = base;
+        for (var i = 2; _timingNames.containsValue(n); i++) {
+          n = '$base${String.fromCharCode(96 + i)}';
+        }
+        return n;
+      });
+    }
+
+    if (into == back) return name(into ?? 'Timing.none');
+    final to = into ?? 'Timing.none';
+    final inner = to.substring(0, to.length - 1);
+    final ret = name(back ?? 'Timing.none');
+    return to == 'Timing.none' ? 'Timing(0, Curves.linear, back: $ret)' : '$inner, back: $ret)';
+  }
+
+  /// One key's timing in each band of widths: `Timing.widths` where a
+  /// range sets it differently.
+  String _bandTiming(Map<int, (String?, String?)> bands) {
+    if (bands.length == 1) return _timingCode(bands.values.first.$1, bands.values.first.$2);
+    return 'Timing.widths({${[for (final e in bands.entries) '${e.key}: ${_timingCode(e.value.$1, e.value.$2)}'].join(', ')}})';
+  }
+
+  /// A CSS time in whole milliseconds.
+  static int _ms(String v) {
+    final s = v.trim();
+    if (s.endsWith('ms')) return (double.tryParse(s.substring(0, s.length - 2)) ?? 0).round();
+    if (s.endsWith('s')) return ((double.tryParse(s.substring(0, s.length - 1)) ?? 0) * 1000).round();
+    return 0;
+  }
+
+  /// A CSS easing function as a Flutter curve.
+  String _curve(String? f) {
+    final s = (f ?? 'ease').trim();
+    switch (s) {
+      case 'ease':
+        return 'Curves.ease';
+      case 'linear':
+        return 'Curves.linear';
+      case 'ease-in':
+        return 'Curves.easeIn';
+      case 'ease-out':
+        return 'Curves.easeOut';
+      case 'ease-in-out':
+        return 'Curves.easeInOut';
+      case 'step-start':
+        return 'Steps(1, start: true)';
+      case 'step-end':
+        return 'Steps(1)';
+    }
+    final m = RegExp(r'^(cubic-bezier|steps)\((.*)\)$').firstMatch(s);
+    if (m != null) {
+      final args = [for (final a in splitCommas(m[2]!)) a.trim()];
+      if (m[1] == 'cubic-bezier' && args.length == 4) {
+        return 'Cubic(${args.map((a) => fmt(double.tryParse(a) ?? 0)).join(', ')})';
+      }
+      if (m[1] == 'steps' && args.isNotEmpty) {
+        final start = args.length > 1 && (args[1] == 'start' || args[1] == 'jump-start');
+        return 'Steps(${int.tryParse(args[0]) ?? 1}${start ? ', start: true' : ''})';
+      }
+    }
+    stats.gap('easing $s');
+    return 'Curves.linear';
+  }
+
+  /// The names state keys give their owners in shipped code: each
+  /// element's first class, else its `layer-name`, else its tag, made
+  /// unique down the page (`buyButton`, `div3`). A `--keys` build keys
+  /// on element ids, which the guard holds states on by.
+  late final Map<String, String> _ownerNames =
+      _bandCaches?.ownerNames ??
+      () {
+        final out = <String, String>{}, taken = <String>{};
+        for (final e in _elements) {
+          final id = e.id;
+          if (id == null) continue;
+          final base = _nameOf(e) ?? _textName(e) ?? _words(e.tag) ?? 'element';
+          var name = base;
+          for (var i = 2; !taken.add(name); i++) {
+            name = '$base$i';
+          }
+          out[id] = name;
+        }
+        return out;
+      }();
+
+  /// [id]'s name in a state key ([_ownerNames]).
+  String _so(String id) => options.keys ? id : (_ownerNames[id] ?? id);
+
+  /// [key] with its owners named ([_so]): `e4:hover e5:focus` is
+  /// `buyButton:hover email:focus`.
+  String _sk(String key) {
+    if (options.keys) return key;
+    return [
+      for (final part in key.split(' '))
+        if (part.startsWith('scheme:'))
+          part
+        else if (part.startsWith('anim:'))
+          'anim:${_so(part.substring(5))}'
+        else if (part.indexOf(':') case final at when at > 0)
+          '${_so(part.substring(0, at))}${part.substring(at)}'
+        else
+          part,
+    ].join(' ');
+  }
+
+  /// Interactive state groups registered on `CssStates.groups` (key -> list of
+  /// remapped CSS state keys or pipe-separated synchronized keys).
+  final Map<String, List<String>> _stateGroups = {};
+
+  /// Per DOM element id, the HTML5 + WAI-ARIA 1.2 state toggles triggered by
+  /// activating it (`openers`/`closers`, checkboxes, radios, labels, and
+  /// `aria-current`/`aria-selected`/`aria-pressed`/`aria-expanded` controls).
+  late final Map<String, List<({String key, String? group, String action, bool emitOnChanged})>> _toggles =
+      _bandCaches?.toggles ?? _buildToggles();
+
+  Map<String, List<({String key, String? group, String action, bool emitOnChanged})>> _buildToggles() {
+    final out = <String, List<({String key, String? group, String action, bool emitOnChanged})>>{};
+    if (!options.states) return out;
+    final byId = <String, Node>{for (final e in _elements) if (e.id != null) e.id!: e};
+    final byDomId = <String, Node>{
+      for (final e in _elements)
+        if (e.attrs['id'] case final d? when d.isNotEmpty) d: e,
+    };
+
+    String addGroup(String base, List<String> slots) {
+      var name = base;
+      const suffixes = ['', 'B', 'C', 'D', 'E', 'F', 'G', 'H', 'I', 'J', 'K', 'L'];
+      for (var i = 0; i < suffixes.length; i++) {
+        final cand = '$base${suffixes[i]}';
+        if (!_stateGroups.containsKey(cand)) {
+          name = cand;
+          break;
+        }
+      }
+      if (_stateGroups.containsKey(name)) {
+        var k = 0;
+        while (_stateGroups.containsKey('${base}Alt${String.fromCharCode(65 + (k % 26))}')) {
+          k++;
+        }
+        name = '${base}Alt${String.fromCharCode(65 + (k % 26))}';
+      }
+      _stateGroups[name] = slots;
+      return name;
+    }
+
+    void add(String id, String key, {String? group, String action = 'toggle', bool emitOnChanged = false}) {
+      final list = out.putIfAbsent(id, () => []);
+      if (list.any((e) => e.key == key)) return;
+      list.add((key: key, group: group, action: action, emitOnChanged: emitOnChanged));
+    }
+
+    // 1. HTML5 declared openers and closers (`<details>/<summary>`,
+    // `popovertarget`, `commandfor`, `<form method="dialog">`).
+    final detailsGroups = <String, String>{};
+    final detailsByName = <String, List<(Node, String)>>{};
+    for (final k in page.openers.keys) {
+      final targetId = k.split(':').first;
+      final target = byId[targetId];
+      if (target != null && target.tag == 'details') {
+        final name = target.attrs['name']?.trim();
+        if (name != null && name.isNotEmpty) {
+          detailsByName.putIfAbsent(name, () => []).add((target, k));
+        }
+      }
+    }
+    for (final entry in detailsByName.entries) {
+      if (entry.value.length >= 2) {
+        final gName = addGroup('details', [for (final (_, k) in entry.value) _sk(k)]);
+        for (final (_, k) in entry.value) {
+          detailsGroups[k] = gName;
+        }
+      }
+    }
+    final allOpenKeys = {...page.openers.keys, ...page.closers.keys};
+    for (final key in allOpenKeys) {
+      final openers = (page.openers[key] ?? const <String>[]).toSet();
+      final closers = (page.closers[key] ?? const <String>[]).toSet();
+      for (final actor in {...openers, ...closers}) {
+        final action = openers.contains(actor) && closers.contains(actor)
+            ? 'toggle'
+            : (openers.contains(actor) ? 'open' : 'close');
+        add(actor, key, group: action == 'toggle' ? detailsGroups[key] : null, action: action);
+      }
+    }
+
+    // 2. HTML5 checkboxes & radio groups (`:checked` / `:not(:checked)`), plus
+    // associated `<label for="...">` and enclosing `<label>` elements.
+    // HTML §4.10.5.1.13: every radio button sharing `(form, name)` belongs to the
+    // same mutually-exclusive radio group whenever any member is styled on
+    // `:checked` or rendered as a visible native control.
+    final allRadioGroups = <String, List<Node>>{};
+    final checkKeyOf = <String, String>{};
+    bool isVisibleNativeCheck(Node e) =>
+        !options.referenceOnly &&
+        !options.keys &&
+        e.tag == 'input' &&
+        const {'checkbox', 'radio'}.contains((e.attrs['type'] ?? '').toLowerCase()) &&
+        (e['appearance'] ?? 'auto') != 'none' &&
+        !_isSrHiddenInput(e);
+
+    for (final e in _elements) {
+      final id = e.id;
+      if (id == null) continue;
+      if (e.tag == 'input' && (e.attrs['type'] ?? '').toLowerCase() == 'radio') {
+        final rname = e.attrs['name']?.trim();
+        if (rname != null && rname.isNotEmpty) {
+          final formId = _enclosingForm(e)?.id ?? '';
+          allRadioGroups.putIfAbsent('$formId|$rname', () => []).add(e);
+        }
+      }
+      final s = _owned[id];
+      if (s != null) {
+        for (final t in s) {
+          if (t != 'checked' && t != 'not(:checked)') continue;
+          checkKeyOf[id] = '$id:$t';
+        }
+      }
+      if (!checkKeyOf.containsKey(id) && isVisibleNativeCheck(e)) {
+        final initChecked = e.control?['checked'] == true || e.attrs.containsKey('checked');
+        checkKeyOf[id] = initChecked ? '$id:not(:checked)' : '$id:checked';
+      }
+    }
+    final radioGroupOf = <String, String>{};
+    for (final members in allRadioGroups.values) {
+      if (members.length < 2) continue;
+      if (!members.any((m) => m.id != null && checkKeyOf.containsKey(m.id))) continue;
+      final slots = <String>[];
+      for (final m in members) {
+        final id = m.id!;
+        final key = checkKeyOf.putIfAbsent(id, () {
+          final initChecked = m.control?['checked'] == true || m.attrs.containsKey('checked');
+          return initChecked ? '$id:not(:checked)' : '$id:checked';
+        });
+        slots.add(_sk(key));
+      }
+      final gName = addGroup('radio', slots);
+      for (final m in members) {
+        radioGroupOf[m.id!] = gName;
+      }
+    }
+    for (final entry in checkKeyOf.entries) {
+      add(entry.key, entry.value, group: radioGroupOf[entry.key], emitOnChanged: true);
+    }
+    for (final e in _elements) {
+      if (e.tag != 'label' || e.id == null) continue;
+      Node? target;
+      final forId = e.attrs['for']?.trim();
+      if (forId != null && forId.isNotEmpty) {
+        target = byDomId[forId];
+      } else {
+        // Find a single descendant checkable input inside this `<label>`.
+        final found = <Node>[];
+        void scan(Node cur) {
+          for (final k in cur.elementKids) {
+            if (k.tag == 'label') continue;
+            if (k.id != null && checkKeyOf.containsKey(k.id)) found.add(k);
+            scan(k);
+          }
+        }
+
+        scan(e);
+        if (found.length == 1) target = found.single;
+      }
+      if (target != null && target.id != null && checkKeyOf.containsKey(target.id)) {
+        add(e.id!, checkKeyOf[target.id!]!, group: radioGroupOf[target.id!]);
+      }
+    }
+
+    // 3. CSS `:target` links (`<a href="#id">` -> `<section id="...">:target`).
+    final targetSlots = <String>[];
+    final targetByDomId = <String, String>{};
+    for (final e in _elements) {
+      final id = e.id;
+      final domId = e.attrs['id']?.trim();
+      if (id == null || domId == null || domId.isEmpty) continue;
+      final s = _owned[id];
+      if (s == null || !s.contains('target')) continue;
+      final key = '$id:target';
+      targetByDomId[domId] = key;
+      targetSlots.add(_sk(key));
+    }
+    if (targetSlots.isNotEmpty) {
+      final gName = targetSlots.length >= 2 ? addGroup('target', targetSlots) : null;
+      for (final e in _elements) {
+        if (e.tag != 'a' || e.id == null) continue;
+        final href = e.attrs['href']?.trim();
+        if (href == null || !href.startsWith('#') || href.length <= 1) continue;
+        final targetKey = targetByDomId[href.substring(1)];
+        if (targetKey != null) {
+          add(e.id!, targetKey, group: gName, action: 'open');
+        }
+      }
+    }
+
+    return out;
+  }
+
+  /// [out] as the owner of the states the page keys on its id: the pointer
+  /// over it, a press, focus, a tap that toggles it.
+  X _ownerOf(Node n, X out) {
+    final s = n.id == null || !options.states ? null : _owned[n.id];
+    final linkHandled = n.tag == 'a' && n.attrs.containsKey('href');
+    final toggles = n.id == null || !options.states || linkHandled ? null : _toggles[n.id];
+    if ((s == null || s.isEmpty) && (toggles == null || toggles.isEmpty)) return out;
+    _usesStates = true;
+    final pointer = s != null && s.any(const {'hover', 'active', 'focus', 'focus-visible', 'focus-within'}.contains);
+    var w = out;
+    if (toggles != null) {
+      for (final (i, t) in toggles.indexed) {
+        w = Call(
+          'StateToggle',
+          named: {
+            'toggle': Lit(str(_sk(t.key))),
+            if (t.group != null) 'group': Lit(str(t.group!)),
+            if (t.action != 'toggle') 'action': Lit(str(t.action)),
+            if (i == 0 && t.emitOnChanged)
+              'onChanged': Tap(n.id!, '${_tapName(n)}Changed', args: 'checked', type: 'ValueChanged<bool>?'),
+            'child': w,
+          },
+        );
+      }
+    }
+    if (!pointer) return w;
+    final cursor = switch (n['cursor']) {
+      'pointer' => const Lit('SystemMouseCursors.click'),
+      'not-allowed' => const Lit('SystemMouseCursors.forbidden'),
+      'text' => const Lit('SystemMouseCursors.text'),
+      'grab' => const Lit('SystemMouseCursors.grab'),
+      'grabbing' => const Lit('SystemMouseCursors.grabbing'),
+      _ => null,
+    };
+    return Call(
+      'StateOwner',
+      named: {
+        'id': Lit(str(_so(n.id!))),
+        'hover': s.contains('hover') ? const Lit('true') : null,
+        'press': s.contains('active') ? const Lit('true') : null,
+        'focus': s.contains('focus') || s.contains('focus-visible') ? const Lit('true') : null,
+        'within': s.contains('focus-within') ? const Lit('true') : null,
+        'cursor': cursor,
+        'child': w,
+      },
+    );
+  }
+
+  // --------------------------------------------------------------- ranges
+
+  List<int> _bandStarts = const [0];
+  late int _baseBand;
+
+  // The base band's tree is already lowered directly at the page width.
+  Map<int, Page> _otherBandPages(Page p, List<int> bands) {
+    if (bands.length < 2) return const {};
+    final base = bands.lastIndexWhere((from) => from <= p.width);
+    return {
+      for (final (i, b) in bands.indexed)
+        if (i != base) b: p.atWidth(b),
+    };
+  }
+
+  /// FORMAT v1.3: the page lowered once per band of widths its styles are
+  /// the same over, and the trees merged into one -- a value that changes
+  /// is one breakpoint expression where it is, a text style that changes is
+  /// one responsive token, an element shown over some widths only is an
+  /// \`if\` in its parent's list; only where the widget itself changes kind
+  /// are its alternatives written side by side.
+  void _mergeBands(List<int> bands, [Map<int, Page> pages = const {}, Set<String>? hintDirtyIds]) {
+    _bandStarts = bands;
+    _baseBand = bands.lastIndexWhere((b) => b <= page.width);
+    final trees = <X>[];
+    for (final (i, from) in bands.indexed) {
+      if (i == _baseBand) {
+        trees.add(_tree!);
+        continue;
+      }
+      final caches = _bandCaches;
+      final record = caches != null && !caches.bands.containsKey(from.toDouble()) ? _BoxCache() : null;
+      final v = Emitter(
+        pages[from] ?? page.atWidth(from),
+        tokens,
+        options: options,
+        svgs: _svgs,
+        origin: _origin,
+        screenVars: screenVars,
+        hintDirtyIds: record != null ? null : hintDirtyIds,
+        rasterFiles: _rasterFiles,
+        svgFiles: _svgFiles,
+        pictureFiles: _pictureFiles,
+        labelForIds: _labelForIds,
+      )
+        .._svgRefCache = _svgRefCache
+        .._reuseBoxes = caches?.bands[from.toDouble()] ?? caches?.bands[page.width]
+        .._bandCaches = caches
+        .._recordBoxes = record
+        .._textBase = _textBase
+        .._cascadePlan = _cascadePlan
+        .._lowerTree();
+      _usesCssBox |= v._usesCssBox;
+      _usesPictures |= v._usesPictures;
+      usesTabBar |= v.usesTabBar;
+      _usesUi |= v._usesUi;
+      pictureIds.addAll(v.pictureIds);
+      if (record != null) caches!.bands[from.toDouble()] = record;
+      trees.add(v._tree!);
+    }
+    _mergingBands = true;
+    try {
+      _tree = _mergeAll(trees);
+    } finally {
+      _mergingBands = false;
+    }
+    stats.bands = bands.length;
+    if (_bandCaches != null) {
+      _tree = _fitMerged(_tree!);
+    } else {
+      _collectRefs();
+    }
+  }
+
+  /// The widgets are the merged tree's: its Refs, each with its element.
+  void _collectRefs() {
+    final refs = Set<Ref>.identity();
+    void collect(X x) {
+      switch (x) {
+        case Ref r:
+          // A state or width fork may share the same Ref on both sides.
+          // It has a single call site definition even when it renders twice.
+          if (refs.add(r)) collect(r.body);
+        case Call c:
+          c.pos.forEach(collect);
+          c.named.values.forEach(collect);
+        case ListX l:
+          l.items.forEach(collect);
+        case Named nm:
+          collect(nm.inner);
+        case Fn f:
+          collect(f.body);
+        case Then t:
+          collect(t.target);
+        case Pick p:
+          for (final (_, v) in p.runs) {
+            collect(v);
+          }
+        case Cond c:
+          collect(c.item);
+        default:
+      }
+    }
+
+    collect(_tree!);
+    final byId = {for (final e in _elements) e.id: e};
+    _refs
+      ..clear()
+      ..addAll(refs);
+    _refNode
+      ..clear()
+      ..addAll({
+        for (final r in refs)
+          if (byId[r.id] case final n?) r: n,
+      });
+    if (!options.sourceShapeOnly) {
+      for (final r in _refs.reversed) {
+        _fit(r.body);
+      }
+    }
+  }
+
+  /// One expression for [xs], the same thing over each band (null where it
+  /// is not there).
+  X _merge(List<X?> given) {
+    final cache = _bandCaches;
+    final variants = _variants;
+    if (variants != null && given.first != null) {
+      // A state with the same input as the base cannot change anything in this
+      // subtree. Likewise, a `scheme:dark <rest>` variant equal to `scheme:dark`
+      // cannot change anything in this subtree when none of `<rest>`'s atoms
+      // differ in light mode. Keep every animation frame.
+      var darkIdx = -1;
+      for (var i = 1; i < given.length; i++) {
+        final g = variants.groups[i - 1];
+        if (!g.anim && g.key == 'scheme:dark') {
+          darkIdx = i;
+          break;
+        }
+      }
+      final darkBase = darkIdx > 0 ? given[darkIdx] : null;
+      final keep = List<bool>.filled(given.length, true);
+      final activeNonDark = <String>{};
+      var pruned = false;
+      for (var i = 1; i < given.length; i++) {
+        final g = variants.groups[i - 1];
+        if (g.anim) continue;
+        if (g.isDark) continue;
+        if (_sameInput(given[i], given.first!)) {
+          keep[i] = false;
+          pruned = true;
+        } else {
+          activeNonDark.addAll(g.atoms);
+        }
+      }
+      if (darkBase != null) {
+        if (_sameInput(darkBase, given.first!)) {
+          keep[darkIdx] = false;
+          pruned = true;
+        }
+        for (var i = 1; i < given.length; i++) {
+          if (i == darkIdx) continue;
+          final g = variants.groups[i - 1];
+          if (g.anim || !g.isDark) continue;
+          if (_sameInput(given[i], darkBase) && !g.nonDarkAtoms.any(activeNonDark.contains)) {
+            keep[i] = false;
+            pruned = true;
+          }
+        }
+      }
+      if (pruned) {
+        final changed = <X?>[given.first];
+        final groups = <_Group>[];
+        for (var i = 1; i < given.length; i++) {
+          if (keep[i]) {
+            changed.add(given[i]);
+            groups.add(variants.groups[i - 1]);
+          }
+        }
+        if (changed.length == 1) return given.first!;
+        _variants = _Variants(groups);
+        try {
+          return _mergeValues(changed);
+        } finally {
+          _variants = variants;
+        }
+      }
+    }
+    // Record the reference projection's band inputs, including wrappers and
+    // lists around element Refs. Identical inputs in another variant produce
+    // the very same responsive subtree.
+    if (cache != null && _mergingBands) {
+      final node = given[_baseBand] ?? given.first;
+      if (node is Ref || node is Call || node is ListX) {
+        final entry = cache.merges[node!];
+        if (_recordBoxes == null && entry != null && _sameInputs(entry.$1, given)) return entry.$2;
+        final merged = _mergeValues(given);
+        if (_recordBoxes != null) cache.merges[node] = (given, merged);
+        return merged;
+      }
+    }
+    return _mergeValues(given);
+  }
+
+  String? _revealStripKey;
+
+  X _mergeValues(List<X?> given) {
+    final firstIdx = given.indexWhere((x) => x != null);
+    final first = given[firstIdx]!;
+    final prevStrip = _revealStripKey;
+    if (_variants != null && given[0] == null && firstIdx > 0 && !_variants!.groups[firstIdx - 1].anim) {
+      final k = _variants!.groups[firstIdx - 1].key;
+      if (!k.contains(' ') && k != 'scheme:dark') _revealStripKey = k;
+    }
+    try {
+      return _mergeValuesBody(given, first);
+    } finally {
+      _revealStripKey = prevStrip;
+    }
+  }
+
+  X _mergeValuesBody(List<X?> given, X first) {
+    var xs = [for (final x in given) x ?? first];
+    final base = xs[_baseIndex];
+    if (xs.every((x) => _same(x, base))) return base;
+    // A value the bands pick under the variants: merged only at the distinct
+    // breakpoint boundaries present in `xs` (never redundantly re-merging
+    // identical bands across nested Picks).
+    if (_variants != null && _bandStarts.length > 1 && xs.any((x) => x is Pick)) {
+      final starts = <int>{_bandStarts.first};
+      for (final x in xs) {
+        if (x is Pick) {
+          for (final (s, _) in x.runs) {
+            starts.add(s);
+          }
+        }
+      }
+      final sorted = starts.toList()..sort();
+      var per = [
+        for (final s in sorted) _merge([for (final x in xs) _pickAt(x, s)]),
+      ];
+      // Each element under the fork one widget over the bands, as a band
+      // fork has it (_hoist): merged band by band, the sides of a fork would
+      // each hold their own copy of it.
+      if (per.any(_holdsElement)) {
+        final variants = _variants;
+        final prevBandStarts = _bandStarts;
+        final prevBaseBand = _baseBand;
+        _variants = null;
+        _bandStarts = sorted;
+        final bi = sorted.lastIndexWhere((s) => s <= page.width.round());
+        _baseBand = bi < 0 ? 0 : bi;
+        try {
+          per = _hoist(per);
+        } finally {
+          _variants = variants;
+          _bandStarts = prevBandStarts;
+          _baseBand = prevBaseBand;
+        }
+      }
+      final runs = <(int, X)>[(sorted.first, per.first)];
+      for (var j = 1; j < per.length; j++) {
+        if (!_same(per[j], runs.last.$2)) runs.add((sorted[j], per[j]));
+      }
+      return runs.length == 1 ? runs.single.$2 : Pick(runs, tokens);
+    }
+    switch (base) {
+      case Ref b when b.id.isNotEmpty && xs.every((x) => x is Ref && x.id == b.id):
+        final rs = xs.cast<Ref>();
+        final owner = _mergeOwner;
+        _mergeOwner = b.id;
+        final body = _merge([for (final r in rs) r.body]);
+        _mergeOwner = owner;
+        return Ref(
+          body,
+          hint: b.hint,
+          forced: rs.any((r) => r.forced),
+          name: b.name,
+          id: b.id,
+          extractable: b.extractable,
+          pinned: b.pinned,
+        );
+      // Unforced/forced non-extractable `...Body` paint-boundary Refs are only
+      // wrapped around an element's content when that band/state paints
+      // decorations (or when an element has no HTML id). Peel them before
+      // merging so a decoration present only in `:hover` or `:focus-visible`
+      // merges its shared child in place instead of cloning it.
+      case _ when xs.any((x) => x is Ref && !x.extractable) && xs.every((x) => x is! Ref || !x.extractable):
+        final sample = xs.firstWhere((x) => x is Ref && !x.extractable) as Ref;
+        final peeled = [for (final x in xs) x is Ref && !x.extractable ? x.body : x];
+        final owner = _mergeOwner;
+        if (sample.id.isNotEmpty) _mergeOwner = sample.id;
+        final body = _merge(peeled);
+        _mergeOwner = owner;
+        return Ref(
+          body,
+          hint: sample.hint,
+          forced: xs.any((x) => x is Ref && !x.extractable && x.forced),
+          name: sample.name,
+          id: sample.id,
+          extractable: false,
+          pinned: sample.pinned,
+        );
+      case Named b when xs.every((x) => x is Named && x.name == b.name):
+        return Named(b.name, _merge([for (final x in xs) (x as Named).inner]));
+      case Call b
+          when xs.every(
+            (x) =>
+                x is Call &&
+                x.name == b.name &&
+                x.pos.length == b.pos.length &&
+                x.ctorConst == b.ctorConst &&
+                (!(b.name == 'context.state' || b.name == 'context.stateOf') ||
+                    (b.pos.isNotEmpty &&
+                        b.pos.last is MapX &&
+                        x.pos.last is MapX &&
+                        (b.name == 'context.state' || (b.pos.length >= 2 && _same(b.pos.first, x.pos.first))) &&
+                        _sameStrings((b.pos.last as MapX).keys, (x.pos.last as MapX).keys))),
+          ):
+        final calls = xs.cast<Call>();
+        final args = [for (final c in calls) c.named];
+        final keys = <String>[];
+        for (final a in [args[_baseIndex], ...args]) {
+          for (final k in a.keys) {
+            if (!keys.contains(k)) keys.add(k);
+          }
+        }
+        final named = <String, X?>{};
+        for (final k in keys) {
+          final d = argDefaults[b.name]?[k];
+          final fill = d == null ? const Lit('null') : Lit(d);
+          named[k] = _merge([for (final a in args) a[k] ?? fill]);
+        }
+        return Call(
+          b.name,
+          pos: [
+            for (var i = 0; i < b.pos.length; i++) _merge([for (final c in calls) c.pos[i]]),
+          ],
+          named: named,
+          ctorConst: b.ctorConst,
+        )..why = b.why ?? calls.map((c) => c.why).nonNulls.firstOrNull;
+      case MapX b when xs.every((x) => x is MapX && _sameStrings(x.keys, b.keys)):
+        final maps = xs.cast<MapX>();
+        return MapX(b.keys, [
+          for (var i = 0; i < b.keys.length; i++) _merge([for (final m in maps) m.items[i]]),
+        ]);
+      case ListX _ when base is! MapX && xs.every((x) => x is ListX && x is! MapX):
+        return _mergeList(xs.cast<ListX>());
+      case Fn b when xs.every((x) => x is Fn && x.params == b.params):
+        return Fn(b.params, _merge([for (final x in xs) (x as Fn).body]));
+      case Then b when xs.every((x) => x is Then && x.suffix == b.suffix):
+        return Then(_merge([for (final x in xs) (x as Then).target]), b.suffix);
+      // An item a band shows (`if` in its list) that a state changes: the
+      // change inside the `if`.
+      case Cond b when xs.every((x) => x is Cond && x.test == b.test):
+        return Cond(b.test, _merge([for (final x in xs) (x as Cond).item]));
+      case Cond _:
+        // Shown over other bands under a state: no list element says both.
+        stats.gap('a state that changes the bands an element shows over');
+        return base;
+      default:
+        // Unify SnappedBackground / DecoratedBox / ColoredBox across states and
+        // bands so changing ancestor transforms or hover paints merges decoration
+        // in place instead of forking the entire subtree.
+        if (_unifyPaintWrappers(xs) case final unified?) return _mergeValues(unified);
+        // Unify Stack([body, Positioned...]) vs bare `body` across states/bands
+        // (e.g. `:aria-current::before` / `:hover::after` overlays) so the shared
+        // flow body is not duplicated per state.
+        if (_unifyStackOverlay(xs) case final stacked?) return _mergeValues(stacked);
+        // A wrapper some bands have and others not, where it has a value that
+        // does nothing: the others get it at that value, and the bands
+        // change the value in place rather than fork the subtree under it
+        // (a toast at `translate-x: -50%` from 640 only).
+        if (_neutralWrap(xs) case final wrapped?) return _mergeValues(wrapped);
+        // Elements under a fork are one widget each, shared by its sides.
+        if (xs.any(_holdsElement)) {
+          xs = _hoist(xs);
+          if (_variants == null) stats.bandForks++;
+        }
+        if (_variants != null) return _variantLeaf(xs);
+        final runs = <(int, X)>[(_bandStarts.first, xs.first)];
+        for (var i = 1; i < xs.length; i++) {
+          if (!_same(xs[i], runs.last.$2)) runs.add((_bandStarts[i], xs[i]));
+        }
+        return runs.length == 1 ? runs.single.$2 : Pick(runs, tokens);
+    }
+  }
+
+  static bool _sameStrings(List<String> a, List<String> b) {
+    if (a.length != b.length) return false;
+    for (var i = 0; i < a.length; i++) {
+      if (a[i] != b[i]) return false;
+    }
+    return true;
+  }
+
+  static const _paintWrapperNames = {'SnappedBackground', 'DecoratedBox', 'ColoredBox'};
+  static const _anyDecorationNames = {'BoxDecoration', 'GradientBand', 'InnerShadow', 'OuterShadow', 'OutlineRing'};
+
+  // Only `BoxDecoration` fits `SnappedBackground`; `DecoratedBox` accepts any
+  // `Decoration` (`BoxDecoration`, `GradientBand`, `InnerShadow`, `OuterShadow`,
+  // `OutlineRing`) alongside `const BoxDecoration()`.
+  static bool _isDecorationExpr(X? d, {bool anyDecoration = false}) => switch (d) {
+    Tok t => _isDecorationExpr(t.value, anyDecoration: anyDecoration),
+    Call c when c.name == 'BoxDecoration' || (anyDecoration && _anyDecorationNames.contains(c.name)) => true,
+    Call c when c.name == darkScheme && c.pos.length == 2 =>
+      c.pos.every((e) => _isDecorationExpr(e, anyDecoration: anyDecoration)),
+    Call c when c.name == 'context.state' || c.name == 'context.stateOf' => () {
+      final vals = _stateValues(c);
+      return vals != null && vals.isNotEmpty && vals.every((e) => _isDecorationExpr(e, anyDecoration: anyDecoration));
+    }(),
+    Pick p when p.runs.isNotEmpty => p.runs.every((r) => _isDecorationExpr(r.$2, anyDecoration: anyDecoration)),
+    Sel s =>
+      _isDecorationExpr(s.on, anyDecoration: anyDecoration) && _isDecorationExpr(s.off, anyDecoration: anyDecoration),
+    _ => false,
+  };
+
+  /// Normalizes a mix of `Stack(children: [body, Positioned...])` and bare
+  /// `body` widgets across states/bands (e.g. a `::before` or `::after`
+  /// indicator that only exists in `:aria-current` or `:hover`) into matching
+  /// `Stack`s with `SizedBox.shrink()` in absent overlay slots, so `_mergeValues`
+  /// merges the shared `body` once instead of duplicating it per state.
+  List<X>? _unifyStackOverlay(List<X> xs) {
+    final stacks = <Call>[];
+    var hasBare = false;
+    for (final x in xs) {
+      if (x is Call && x.name == 'Stack' && x.pos.isEmpty && x.named['children'] is ListX) {
+        stacks.add(x);
+      } else {
+        hasBare = true;
+      }
+    }
+    if (stacks.isEmpty || !hasBare) return null;
+    final ref = stacks.first;
+    final refKids = (ref.named['children'] as ListX).items;
+    if (refKids.length < 2) return null;
+    bool isOverlay(X c) => c is Call && (c.name == 'Positioned' || c.name == 'Positioned.fill');
+    int? flowIdx;
+    for (var i = 0; i < refKids.length; i++) {
+      if (!isOverlay(refKids[i])) {
+        if (flowIdx != null) return null;
+        flowIdx = i;
+      }
+    }
+    if (flowIdx == null) return null;
+    for (final s in stacks.skip(1)) {
+      if (!_same(s.named['clipBehavior'], ref.named['clipBehavior']) ||
+          !_same(s.named['fit'], ref.named['fit']) ||
+          !_same(s.named['alignment'], ref.named['alignment']) ||
+          !_same(s.named['textDirection'], ref.named['textDirection'])) {
+        return null;
+      }
+      final kids = (s.named['children'] as ListX).items;
+      if (kids.length != refKids.length) return null;
+      for (var i = 0; i < kids.length; i++) {
+        if (i == flowIdx ? isOverlay(kids[i]) : !isOverlay(kids[i])) return null;
+      }
+    }
+    final out = <X>[];
+    for (final x in xs) {
+      if (x is Call && x.name == 'Stack') {
+        out.add(x);
+      } else {
+        final children = <X>[
+          for (var i = 0; i < refKids.length; i++) i == flowIdx ? x : Call('SizedBox.shrink'),
+        ];
+        out.add(
+          Call(
+            'Stack',
+            named: {
+              if (ref.named['clipBehavior'] case final v?) 'clipBehavior': v,
+              if (ref.named['fit'] case final v?) 'fit': v,
+              if (ref.named['alignment'] case final v?) 'alignment': v,
+              if (ref.named['textDirection'] case final v?) 'textDirection': v,
+              'children': ListX(children),
+            },
+          ),
+        );
+      }
+    }
+    return out;
+  }
+
+  /// Normalizes a heterogeneous list of paint wrappers (`SnappedBackground`,
+  /// `DecoratedBox`, `ColoredBox`) to one wrapper type so `_mergeValues` can
+  /// merge `decoration` and `child` in place without cloning the child subtree.
+  List<X>? _unifyPaintWrappers(List<X> xs) {
+    var hasSnapped = false, hasDecor = false, hasColored = false;
+    var hasOther = false;
+    for (final x in xs) {
+      if (x is Call && x.pos.isEmpty && _paintWrapperNames.contains(x.name)) {
+        if (x.name == 'DecoratedBox' && x.named.containsKey('position')) return null;
+        if ((x.name == 'SnappedBackground' || x.name == 'DecoratedBox') && !_isDecorationExpr(x.named['decoration'])) {
+          return null;
+        }
+        if (x.name == 'SnappedBackground') hasSnapped = true;
+        if (x.name == 'DecoratedBox') hasDecor = true;
+        if (x.name == 'ColoredBox') hasColored = true;
+      } else {
+        hasOther = true;
+      }
+    }
+    final kinds = (hasSnapped ? 1 : 0) + (hasDecor ? 1 : 0) + (hasColored ? 1 : 0);
+    if (kinds < 2) return null;
+    final target = hasSnapped ? 'SnappedBackground' : 'DecoratedBox';
+    Call convert(Call c) {
+      if (c.name == target) return c;
+      if (c.name == 'DecoratedBox' && target == 'SnappedBackground') {
+        _usesCssBox = true;
+        return Call(
+          'SnappedBackground',
+          named: {...c.named, 'snap': const Lit('false')},
+          ctorConst: c.ctorConst,
+        )..why = c.why ?? 'the border and background share pixel-aligned paint edges';
+      }
+      if (c.name == 'ColoredBox') {
+        if (target == 'SnappedBackground') _usesCssBox = true;
+        return Call(
+          target,
+          named: {
+            if (c.named['key'] case final k?) 'key': k,
+            'decoration': Call('BoxDecoration', named: {'color': c.named['color']}),
+            if (target == 'SnappedBackground') 'snap': const Lit('false'),
+            if (c.named['child'] case final ch?) 'child': ch,
+          },
+          ctorConst: c.ctorConst,
+        )..why = c.why;
+      }
+      return c;
+    }
+
+    // If all entries are paint wrappers, unify directly. If some entries lack a
+    // paint wrapper altogether (e.g., transparent at rest, painted on hover),
+    // unify the painted entries first so `_neutralWrap` can wrap the bare ones.
+    if (!hasOther) {
+      return [for (final x in xs) convert(x as Call)];
+    }
+    if (xs.any((x) => x is Call && _paintWrapperNames.contains(x.name) && x.named['child'] == null)) {
+      return null;
+    }
+    final normalized = [for (final x in xs) x is Call && _paintWrapperNames.contains(x.name) ? convert(x) : x];
+    return _neutralWrap(normalized);
+  }
+
+  /// The wrappers with a value at which they do nothing, by name: the
+  /// argument and that value.
+  static const _neutralWrappers = {
+    'FractionalTranslation': ('translation', 'Offset.zero'),
+    'Transform.translate': ('offset', 'Offset.zero'),
+    'Transform.rotate': ('angle', '0'),
+    'Transform.scale': ('scale', '1'),
+    'Opacity': ('opacity', '1'),
+    'Padding': ('padding', 'EdgeInsets.zero'),
+    'ConstrainedBox': ('constraints', 'BoxConstraints()'),
+    'DecoratedBox': ('decoration', 'BoxDecoration()'),
+    'SnappedBackground': ('decoration', 'BoxDecoration()'),
+    'ColoredBox': ('color', 'Color(0x00000000)'),
+    'ColorFiltered': ('colorFilter', 'ColorFilter.mode(Color(0x00000000), BlendMode.dst)'),
+  };
+
+  /// Paint wrappers with a value at which they paint nothing, for uses of
+  /// one widget where only some have one ([_unite]).
+  static const _neutralPaint = {
+    'DecoratedBox': ('decoration', 'BoxDecoration()'),
+    'ColoredBox': ('color', 'Color(0x00000000)'),
+  };
+
+  static const _parentDataWidgets = {
+    'Flexible',
+    'Expanded',
+    'Positioned',
+    'Positioned.fill',
+    'FlexCell',
+    'TrackCell',
+    'TableCell',
+  };
+
+  static bool _isParentDataWidget(X x) {
+    var cur = x;
+    while (cur is Ref && cur.call == null) {
+      cur = cur.body;
+    }
+    return cur is Call && _parentDataWidgets.contains(cur.name);
+  }
+
+  /// [xs] with a wrapper that some of them have round the others too, at
+  /// its neutral value ([_neutralWrappers]); null where none fits.
+  List<X>? _neutralWrap(List<X> xs) {
+    // ParentDataWidgets must remain direct children of their Flex/Stack/Tracks
+    // parent; never wrap them inside a neutral paint/transform wrapper.
+    if (xs.any(_isParentDataWidget)) return null;
+    // The neutral wrappers [x] starts with, outermost first.
+    List<String> chain(X x) {
+      final names = <String>[];
+      while (x is Call && _neutralWrappers.containsKey(x.name) && x.named['child'] != null) {
+        names.add(x.name);
+        x = x.named['child']!;
+      }
+      return names;
+    }
+
+    final chains = [for (final x in xs) chain(x)];
+    // Prefer outer CSS transform/opacity/padding wrappers before paint wrappers
+    // so `Transform.scale` wraps `SnappedBackground` (matching CSS stacking order)
+    // and paint wrappers inside merge into a single widget.
+    for (final wantPaint in const [false, true]) {
+      for (final x in xs) {
+        if (x is! Call || x.pos.isNotEmpty || x.named['child'] == null) continue;
+        final isPaint = _paintWrapperNames.contains(x.name);
+        if (isPaint != wantPaint) continue;
+        final n = _neutralWrappers[x.name];
+        if (n == null) continue;
+        if (xs.every((y) => y is Call && y.name == x.name)) return null;
+        // Only where the others lack it altogether: one that has it further in
+        // has other wrappers round it first, which go round this one.
+        if (chains.any((c) => c.isNotEmpty && c.first != x.name && c.contains(x.name))) continue;
+        // Transform.scale uses scaleX/scaleY (before _tidy collapses them) plus
+        // optional alignment/origin; Transform.rotate also carries alignment/origin.
+        // Identity scale (1, 1) and rotation (0) are no-ops for any alignment/origin.
+        final neutralArgs = <String, X>{};
+        if (x.name == 'Transform.scale') {
+          if (x.named.keys.any(
+            (k) => k != 'scale' && k != 'scaleX' && k != 'scaleY' && k != 'alignment' && k != 'origin' && k != 'child' && k != 'key',
+          )) {
+            continue;
+          }
+          if (x.named.containsKey('scale')) {
+            neutralArgs['scale'] = const Lit('1');
+          } else {
+            neutralArgs['scaleX'] = const Lit('1');
+            neutralArgs['scaleY'] = const Lit('1');
+          }
+          if (x.named['alignment'] case final a?) neutralArgs['alignment'] = a;
+          if (x.named['origin'] case final o?) neutralArgs['origin'] = o;
+        } else if (x.name == 'Transform.rotate') {
+          if (x.named.keys.any((k) => k != 'angle' && k != 'alignment' && k != 'origin' && k != 'child' && k != 'key')) {
+            continue;
+          }
+          neutralArgs['angle'] = const Lit('0');
+          if (x.named['alignment'] case final a?) neutralArgs['alignment'] = a;
+          if (x.named['origin'] case final o?) neutralArgs['origin'] = o;
+        } else if (x.name == 'SnappedBackground') {
+          if (x.named.keys.any((k) => k != 'decoration' && k != 'beforeScale' && k != 'snap' && k != 'child' && k != 'key')) {
+            continue;
+          }
+          if (!_isDecorationExpr(x.named['decoration'])) continue;
+          neutralArgs['decoration'] = Call('BoxDecoration');
+          if (x.named['beforeScale'] case final b?) neutralArgs['beforeScale'] = b;
+          if (x.named['snap'] case final s?) neutralArgs['snap'] = s;
+        } else if (x.name == 'DecoratedBox') {
+          if (x.named.keys.any((k) => k != 'decoration' && k != 'position' && k != 'child' && k != 'key')) continue;
+          if (!_isDecorationExpr(x.named['decoration'], anyDecoration: true)) continue;
+          final pos = x.named['position'];
+          if (xs.any((y) => y is Call && y.name == 'DecoratedBox' && !_same(y.named['position'], pos))) continue;
+          neutralArgs['decoration'] = Call('BoxDecoration');
+          if (pos != null) neutralArgs['position'] = pos;
+        } else if (x.name == 'ColoredBox') {
+          if (x.named.keys.any((k) => k != 'color' && k != 'child' && k != 'key')) continue;
+          neutralArgs['color'] = Call('Color', pos: [const Lit('0x00000000')]);
+        } else if (x.name == 'ColorFiltered') {
+          if (x.named.keys.any((k) => k != 'colorFilter' && k != 'child' && k != 'key')) continue;
+          neutralArgs['colorFilter'] = Call(
+            'ColorFilter.mode',
+            pos: [Call('Color', pos: [const Lit('0x00000000')]), const Lit('BlendMode.dst')],
+          );
+        } else if (x.name == 'ConstrainedBox') {
+          if (x.named.keys.any((k) => k != 'constraints' && k != 'child' && k != 'key')) continue;
+          neutralArgs['constraints'] = Call('BoxConstraints');
+        } else {
+          if (x.named.keys.any((k) => k != n.$1 && k != 'child' && k != 'key')) continue;
+          neutralArgs[n.$1] = Lit(n.$2);
+        }
+        return [
+          for (final y in xs)
+            y is Call && y.name == x.name
+                ? y
+                : (Call(x.name, named: {...neutralArgs, 'child': y}, ctorConst: x.ctorConst)..why = x.why),
+        ];
+      }
+    }
+    return null;
+  }
+
+  X _pickAt(X x, int from) => x is Pick ? x.runs.lastWhere((r) => r.$1 <= from, orElse: () => x.runs.first).$2 : x;
+
+  /// [xs] with each element subtree they hold made one widget: its bodies
+  /// merged over the bands or variants, the same widget wherever a side of
+  /// the fork holds it, so a fork copies only what is around elements.
+  List<X> _hoist(List<X> xs, {Set<String>? only}) {
+    // Memoize by AST object identity so shared subtrees across hundreds of
+    // variants are scanned and rewritten at most once, preserving object
+    // identity (and all structural-id caches) everywhere nothing is hoisted.
+    final refsOf = Map<X, List<Ref>>.identity();
+    List<Ref> scanRefs(X x) {
+      if (refsOf[x] case final cached?) return cached;
+      late final List<Ref> res;
+      switch (x) {
+        case Ref r when r.id.isNotEmpty && !r.pinned && (only == null || only.contains(r.id)):
+          res = [r];
+        case Ref r:
+          res = scanRefs(r.body);
+        case Call c:
+          final out = <Ref>[];
+          for (final p in c.pos) {
+            out.addAll(scanRefs(p));
+          }
+          for (final v in c.named.values) {
+            out.addAll(scanRefs(v));
+          }
+          res = out;
+        case ListX l:
+          final out = <Ref>[];
+          for (final item in l.items) {
+            out.addAll(scanRefs(item));
+          }
+          res = out;
+        case Named nm:
+          res = scanRefs(nm.inner);
+        case Fn f:
+          res = scanRefs(f.body);
+        case Then t:
+          res = scanRefs(t.target);
+        case Pick p:
+          final out = <Ref>[];
+          for (final (_, v) in p.runs) {
+            out.addAll(scanRefs(v));
+          }
+          res = out;
+        case Cond c:
+          res = scanRefs(c.item);
+        default:
+          res = const [];
+      }
+      return refsOf[x] = res;
+    }
+
+    final found = <String, List<Ref?>>{};
+    for (final (i, x) in xs.indexed) {
+      for (final r in scanRefs(x)) {
+        (found[r.id] ??= List<Ref?>.filled(xs.length, null))[i] ??= r;
+      }
+    }
+    if (found.isEmpty) return xs;
+    final shared = <String, Ref>{};
+    for (final MapEntry(key: id, value: rs) in found.entries) {
+      final b = rs.firstWhere((r) => r != null)!;
+      if (rs.every((r) => r == null || identical(r, b))) {
+        shared[id] = _bandCaches != null ? _withBody(b, b.body, forced: true) : (b..forced = true);
+        continue;
+      }
+      final owner = _mergeOwner;
+      _mergeOwner = id;
+      final body = _merge([for (final r in rs) r?.body]);
+      _mergeOwner = owner;
+      shared[id] = Ref(body, hint: b.hint, forced: true, name: b.name, id: id, extractable: b.extractable);
+    }
+    final swapped = Map<X, X>.identity();
+    X swap(X x) {
+      if (swapped[x] case final cached?) return cached;
+      if (refsOf[x]?.isEmpty ?? false) return x;
+      final X res;
+      if (x is Ref && x.id.isNotEmpty && shared.containsKey(x.id)) {
+        res = shared[x.id]!;
+      } else {
+        res = _mapChildren(x, swap);
+      }
+      return swapped[x] = res;
+    }
+
+    return [for (final x in xs) swap(x)];
+  }
+
+  /// The ids of the outermost element widgets in [x].
+  Set<String> _outerIds(X x) {
+    final cache = _bandCaches;
+    return cache == null ? _readOuterIds(x) : cache.outerIds[x] ??= _readOuterIds(x);
+  }
+
+  Set<String> _readOuterIds(X x) => switch (x) {
+    Ref r when r.id.isNotEmpty => {r.id},
+    Ref r => _outerIds(r.body),
+    Call c => {...c.pos.expand(_outerIds), ...c.named.values.expand(_outerIds)},
+    ListX l => {...l.items.expand(_outerIds)},
+    Named nm => _outerIds(nm.inner),
+    Fn f => _outerIds(f.body),
+    Then t => _outerIds(t.target),
+    Pick p => {...p.runs.expand((r) => _outerIds(r.$2))},
+    Cond c => _outerIds(c.item),
+    _ => const {},
+  };
+
+  bool _holdsElement(X x) => switch (x) {
+    Ref _ => true,
+    Call c => c.pos.any(_holdsElement) || c.named.values.any(_holdsElement),
+    ListX l => l.items.any(_holdsElement),
+    Named nm => _holdsElement(nm.inner),
+    _ => false,
+  };
+
+  /// A list's items matched across the bands by element id (else by kind
+  /// and place), each merged; one missing over some bands is an \`if\`.
+  X _mergeList(List<ListX> ls) {
+    // An element that different items hold over different bands (a toast
+    // positioned by its insets under 640 and by a share of the width from
+    // there) is one widget, shared by the items.
+    final holders = <String, Set<String>>{};
+    for (final l in ls) {
+      final seen = <String, int>{};
+      for (final x in l.items) {
+        final key =
+            _idOf(x) ??
+            () {
+              final kind = x is Call ? x.name : x.runtimeType.toString();
+              final n = seen[kind] = (seen[kind] ?? 0) + 1;
+              return '#$kind#$n';
+            }();
+        for (final id in _outerIds(x)) {
+          (holders[id] ??= {}).add(key);
+        }
+      }
+    }
+    final across = {
+      for (final MapEntry(:key, :value) in holders.entries)
+        if (value.length > 1) key,
+    };
+    if (across.isNotEmpty) ls = _hoist(ls, only: across).cast<ListX>();
+    final keyed = [
+      for (final l in ls)
+        () {
+          final seen = <String, int>{};
+          return [
+            for (final x in l.items)
+              (
+                _idOf(x) ??
+                    () {
+                      final kind = x is Call ? x.name : x.runtimeType.toString();
+                      final n = seen[kind] = (seen[kind] ?? 0) + 1;
+                      return '#$kind#$n';
+                    }(),
+                x,
+              ),
+          ];
+        }(),
+    ];
+    // Preserve the first occurrence when a list repeats an element id.
+    final byKey = [
+      for (final list in keyed) {for (final e in list.reversed) e.$1: e.$2},
+    ];
+    final baseKeys = [for (final e in keyed[_baseIndex]) e.$1];
+    final baseKeySet = baseKeys.toSet();
+    // Items in another order over some widths (`order` in a range): the
+    // lists side by side.
+    for (final (i, list) in keyed.indexed) {
+      final ks = [
+        for (final e in list)
+          if (baseKeySet.contains(e.$1)) e.$1,
+      ];
+      final bs = [
+        for (final k in baseKeys)
+          if (byKey[i].containsKey(k)) k,
+      ];
+      if (ks.join('|') != bs.join('|')) {
+        final hs = _hoist(ls);
+        if (_variants != null) return _variantLeaf(hs);
+        stats.bandForks++;
+        final runs = <(int, X)>[(_bandStarts.first, hs.first)];
+        for (var i = 1; i < hs.length; i++) {
+          if (!_same(hs[i], runs.last.$2)) runs.add((_bandStarts[i], hs[i]));
+        }
+        return Pick(runs, tokens);
+      }
+    }
+    final order = [...baseKeys];
+    for (final (i, list) in keyed.indexed) {
+      if (i == _baseIndex) continue;
+      String? prev;
+      for (final (k, _) in list) {
+        if (!order.contains(k)) order.insert(prev == null ? 0 : order.indexOf(prev) + 1, k);
+        prev = k;
+      }
+    }
+    final items = <X>[];
+    for (final k in order) {
+      final vals = [for (final items in byKey) items[k]];
+      final merged = _merge(vals);
+      final on = [for (final v in vals) v != null];
+      items.add(on.every((v) => v) ? merged : Cond(_variants != null ? _variantTest(on) : _test(on), merged));
+    }
+    return ListX(items);
+  }
+
+  String? _idOf(X x) => switch (x) {
+    Ref r when r.id.isNotEmpty => r.id,
+    Named nm => _idOf(nm.inner),
+    Call c when c.named['child'] != null => _idOf(c.named['child']!),
+    _ => null,
+  };
+
+  /// The width test true over the bands [on] marks.
+  String _test(List<bool> on) {
+    const w = viewportWidth;
+    final parts = <String>[];
+    for (var i = 0; i < on.length; i++) {
+      if (!on[i]) continue;
+      var j = i;
+      while (j + 1 < on.length && on[j + 1]) {
+        j++;
+      }
+      final lo = _bandStarts[i];
+      final hi = j + 1 < _bandStarts.length ? _bandStarts[j + 1] : null;
+      final from = lo == 0 ? null : tokens.breakpoint(lo), to = hi == null ? null : tokens.breakpoint(hi);
+      parts.add(
+        from == null ? (to == null ? 'true' : '$w < $to') : (to == null ? '$w >= $from' : '$w >= $from && $w < $to'),
+      );
+      i = j;
+    }
+    return parts.length == 1 ? parts.single : parts.map((p) => '($p)').join(' || ');
+  }
+
+  /// [child] without the width and height a SizedBox round it says again
+  /// after its cell: a FlexLine lays each child out at its cell's size
+  /// (`RenderFlexLine`, tight), so a cell's stated size is the child's.
+  X _unsized(X child, {X? width, X? height}) {
+    if (child is Ref) {
+      final body = _unsized(child.body, width: width, height: height);
+      if (_bandCaches != null) return identical(body, child.body) ? child : _withBody(child, body);
+      child.body = body;
+      return child;
+    }
+    if (child is! Call || child.name != 'SizedBox' || child.pos.isNotEmpty) return child;
+    final w = child.named['width'], h = child.named['height'];
+    final dropW = width != null && _same(w, width), dropH = height != null && _same(h, height);
+    if (!dropW && !dropH) return child;
+    final rest = {...child.named}
+      ..remove(dropW ? 'width' : '')
+      ..remove(dropH ? 'height' : '');
+    // A key (`--keys`) stays on the box it names.
+    final bare = !rest.containsKey('width') && !rest.containsKey('height') && !rest.containsKey('key');
+    if (bare && rest['child'] != null) return rest['child']!;
+    return Call('SizedBox', named: rest);
+  }
+
+  /// Whether two expressions are the same code.
+  bool _same(X? a, X? b) {
+    if (identical(a, b)) return true;
+    if (a == null || b == null) return false;
+    if (_sameIds != null) return _sameId(a) == _sameId(b);
+    switch ((a, b)) {
+      case (Lit x, Lit y):
+        return x.code == y.code && x.k == y.k;
+      case (Tok x, Tok y):
+        return x.key == y.key;
+      case (Call x, Call y):
+        if (x.name != y.name || x.ctorConst != y.ctorConst || x.pos.length != y.pos.length) return false;
+        for (var i = 0; i < x.pos.length; i++) {
+          if (!_same(x.pos[i], y.pos[i])) return false;
+        }
+        if (x.named.length != y.named.length) return false;
+        for (final e in x.named.entries) {
+          if (!_same(e.value, y.named[e.key])) return false;
+        }
+        return true;
+      case (ListX x, ListX y):
+        if ((x is MapX ? x.keys.join('|') : null) != (y is MapX ? y.keys.join('|') : null)) return false;
+        if (x.items.length != y.items.length) return false;
+        for (var i = 0; i < x.items.length; i++) {
+          if (!_same(x.items[i], y.items[i])) return false;
+        }
+        return true;
+      case (Named x, Named y):
+        return x.name == y.name && _same(x.inner, y.inner);
+      case (Ref x, Ref y):
+        return x.id == y.id && x.name == y.name && _same(x.body, y.body);
+      case (Fn x, Fn y):
+        return x.params == y.params && _same(x.body, y.body);
+      case (Then x, Then y):
+        return x.suffix == y.suffix && _same(x.target, y.target);
+      case (Param x, Param y):
+        return x.name == y.name;
+      case (Cond x, Cond y):
+        return x.test == y.test && _same(x.item, y.item);
+      case (Pick x, Pick y):
+        if (x.runs.length != y.runs.length) return false;
+        for (var i = 0; i < x.runs.length; i++) {
+          if (x.runs[i].$1 != y.runs[i].$1 || !_same(x.runs[i].$2, y.runs[i].$2)) return false;
+        }
+        return true;
+      default:
+        return false;
+    }
+  }
+
+  /// While a merge of the bands or the variants runs, each expression's
+  /// structural id: two have one id where [_same] holds, so [_same] is one
+  /// comparison and not a walk of both. A merge compares every variant
+  /// with the base at each level down to what differs; walked, that is the
+  /// variants times the page times its depth (learnly-course: 20 min).
+  Expando<int>? _sameIds;
+  final Map<String, int> _sameKeys = {};
+
+  /// [_merge] of [trees], with [_same] by structural ids.
+  X _mergeAll(List<X> trees) {
+    _sameIds = _bandCaches?.ids ?? Expando();
+    try {
+      return _merge(trees);
+    } finally {
+      _sameIds = null;
+      _sameKeys.clear();
+    }
+  }
+
+  int _sameId(X x) {
+    final keys = _bandCaches?.shapes ?? _sameKeys;
+    return _sameIds![x] ??= keys.putIfAbsent(_sameKey(x), () => keys.length);
+  }
+
+  // A variant equal to the base can be omitted only if it also carries the
+  // same extraction flags, token hints and source order.
+  bool _sameInput(X? x, X base) => identical(x, base) || x != null && _same(x, base) && _inputId(x) == _inputId(base);
+
+  int _inputId(X x) {
+    final cache = _bandCaches!;
+    return cache.inputIds[x] ??= cache.inputShapes.putIfAbsent(
+      _sameKey(x, exact: true),
+      () => cache.inputShapes.length,
+    );
+  }
+
+  /// What [_same] compares of [x], its parts by their ids.
+  String _sameKey(X x, {bool exact = false}) {
+    final id = exact ? _inputId : _sameId;
+    String s(String? v) => v == null ? '~' : '${v.length}:$v';
+    String ids(Iterable<X> xs) => xs.map(id).join(',');
+    String refFlags(Ref r) => exact ? '${s(r.hint)}:${r.forced}:${r.extractable}:${r.pinned}:' : '';
+    return switch (x) {
+      Lit l => 'L${l.k ? 1 : 0}${s(l.code)}',
+      Tok t when exact => 'T${s(t.kind)}${s(t.use)}${id(t.value)}',
+      Tok t => 'T${s(t.key)}',
+      MapX m when exact => 'M${m.keys.map(s).join()}:${ids(m.items)}',
+      MapX m => 'M${s(m.keys.join('|'))}${ids(m.items)}',
+      ListX l => 'A${ids(l.items)}',
+      Call c =>
+        'C${s(c.name)}${c.ctorConst ? 1 : 0}(${ids(c.pos)})'
+            '${(exact ? c.named.keys : ([...c.named.keys]..sort())).map((k) => '${s(k)}=${switch (c.named[k]) {
+              final v? => id(v),
+              null => -1,
+            }}').join(';')}',
+      Named n => 'N${s(n.name)}${id(n.inner)}',
+      Ref r => 'R${s(r.id)}${s(r.name)}${refFlags(r)}${id(r.body)}',
+      Fn f => 'F${s(f.params)}${id(f.body)}',
+      Then t => 'H${s(t.suffix)}${id(t.target)}',
+      Param p => 'P${s(p.name)}',
+      Cond c => 'D${s(c.test)}${id(c.item)}',
+      Pick p => 'K${p.runs.map((r) => '${r.$1}:${id(r.$2)}').join(',')}',
+      Tap t => 'G${s(t.id)}${s(t.role)}${s(t.args)}',
+      ForX f => 'O${f.count ?? s(f.binder)}${f.data == null ? '' : id(f.data!)}${id(f.body)}',
+      RecordX r => 'Q${r.fields.map((f) => '${s(f.$1)}=${id(f.$2)}').join(';')}',
+    };
+  }
+
+  // -------------------------------------------------------------- widgets
+
+  /// How many elements deep one build method may nest: elements, not
+  /// widgets, so a value that adds a widget or takes one away (a padding
+  /// from zero) moves no class boundary.
+  static const _maxDepth = 3;
+
+  final List<Ref> _refs = [];
+  final Map<Ref, Node> _refNode = Map.identity();
+  final List<_Def> _defs = [];
+
+  /// The element's subtree as a [Ref]: a private widget if it is
+  /// layer-named or too deep, or if the page repeats its shape.
+  X _candidate(Node n, X out) {
+    String? name;
+    var body = out;
+    if (body is Named) {
+      name = body.name;
+      body = body.inner;
+    }
+    final extractable = n != page.root && n.elementKids.isNotEmpty;
+    final named = n.name != null && n.name!.trim().isNotEmpty;
+    if (!options.sourceShapeOnly) {
+      if (_bandCaches != null) {
+        body = _fitCached(body);
+      } else {
+        _fit(body);
+      }
+    }
+    final hint = _hint(n);
+    final sourceLandmark =
+        options.sourceShapeOnly &&
+        extractable &&
+        const {'header', 'nav', 'footer', 'aside', 'form'}.contains(n.tag) &&
+        _widgets(body) >= 8;
+    final forced = options.sourceShapeOnly
+        ? ((extractable && named && !RegExp(r'\d+$').hasMatch(hint)) || sourceLandmark)
+        : (extractable && named);
+    final ref = Ref(
+      body,
+      hint: hint,
+      forced: forced,
+      name: name,
+      id: n.id ?? '',
+      extractable: extractable,
+      pinned: n == page.root,
+    );
+    _refs.add(ref);
+    _refNode[ref] = n;
+    return ref;
+  }
+
+  /// Widgets in a subtree, to tell whether sharing it saves code.
+  static int _widgets(X x) => switch (x) {
+    Call c =>
+      1 + c.pos.fold<int>(0, (s, i) => s + _widgets(i)) + c.named.values.fold<int>(0, (s, i) => s + _widgets(i)),
+    ListX l => l.items.fold<int>(0, (s, i) => s + _widgets(i)),
+    Named nm => _widgets(nm.inner),
+    Ref r => _widgets(r.body),
+    Fn f => _widgets(f.body),
+    Pick p => p.runs.fold<int>(0, (s, r) => s + _widgets(r.$2)),
+    Cond c => _widgets(c.item),
+    _ => 0,
+  };
+
+  /// An `EdgeInsets` call's left, top, right and bottom as Dart, or null.
+  static List<String>? _insetSides(Call c) {
+    String r(X? x) => x == null ? '0' : x.render(true);
+    final p = c.pos, n = c.named;
+    return switch (c.name) {
+      'EdgeInsets.all' when p.length == 1 => [r(p[0]), r(p[0]), r(p[0]), r(p[0])],
+      'EdgeInsets.symmetric' => [r(n['horizontal']), r(n['vertical']), r(n['horizontal']), r(n['vertical'])],
+      'EdgeInsets.only' => [r(n['left']), r(n['top']), r(n['right']), r(n['bottom'])],
+      'EdgeInsets.fromLTRB' when p.length == 4 => [r(p[0]), r(p[1]), r(p[2]), r(p[3])],
+      _ => null,
+    };
+  }
+
+  /// [a] against [b] with their runs of digits read as numbers: `9` before
+  /// `10`.
+  static int _naturalOrder(String a, String b) {
+    final ra = RegExp(r'\d+|\D+').allMatches(a).map((m) => m[0]!).toList();
+    final rb = RegExp(r'\d+|\D+').allMatches(b).map((m) => m[0]!).toList();
+    for (var i = 0; i < ra.length && i < rb.length; i++) {
+      final (x, y) = (ra[i], rb[i]);
+      final (nx, ny) = (int.tryParse(x), int.tryParse(y));
+      final c = nx != null && ny != null && nx != ny ? nx.compareTo(ny) : x.compareTo(y);
+      if (c != 0) return c;
+    }
+    return ra.length.compareTo(rb.length);
+  }
+
+  /// What the page calls the element as one of a kind: its tag and class
+  /// attribute, else its tag and layer-name. Null where it has neither.
+  String? _identity(Ref r) {
+    final n = _refNode[r];
+    if (n == null) return null;
+    final cls = n.attrs['class']?.trim().replaceAll(RegExp(r'\s+'), ' ');
+    if (cls != null && cls.isNotEmpty) return '${n.tag}.$cls';
+    final layer = n.name?.trim().replaceAll(RegExp(r'\s+'), ' ');
+    if (layer != null && layer.isNotEmpty) return '${n.tag}|$layer';
+    return null;
+  }
+
+  /// A class name from the layer-name, else the tag and the element's index.
+  String _hint(Node n) {
+    var w = _nameOf(n) ?? _textName(n);
+    if (w == null) {
+      // A box with no name of its own: its tag in what it is part of.
+      String? owner;
+      for (var p = n.parent; p != null && owner == null; p = p.parent) {
+        owner = _nameOf(p);
+      }
+      final tag = _generic.contains(n.tag) ? _role(n) : _words(n.tag) ?? 'box';
+      w = owner == null ? tag : '$owner${tag[0].toUpperCase()}${tag.substring(1)}';
+    }
+    return w[0].toUpperCase() + w.substring(1);
+  }
+
+  /// The tags that say nothing of what their element is: it is named for
+  /// its role ([_role]).
+  static const _generic = {'div', 'span', 'img', 'svg', 'picture'};
+
+  static String _cap(String w) => w[0].toUpperCase() + w.substring(1);
+
+  /// The class name of uses named apart that are all one [_role]: `_Pill`.
+  String? _roleOfAll(List<Ref> g) {
+    final roles = {
+      for (final r in g)
+        if (_refNode[r] case final n?) _generic.contains(n.tag) ? _role(n) : _words(n.tag) ?? 'box',
+    };
+    return roles.length == 1 ? '_${_cap(roles.single)}' : null;
+  }
+
+  /// What a box the page gives no name is, by how it looks and what it
+  /// holds, in lowerCamelCase: `pill` (text in a rounded paint), `avatar`
+  /// (a picture in a circle), `card` (boxes in a paint), `row`.
+  String _role(Node n) {
+    if (n.tag == 'img' || n.tag == 'picture') return 'picture';
+    if (n.tag == 'svg') return 'icon';
+    final kids = [
+      for (final k in _inFlow(n))
+        if (k is Node && k.pseudo == null) k,
+    ];
+    final text = _inFlow(n).any((k) => k is Run && k.text.trim().isNotEmpty);
+    final bg = n['background-color'];
+    final painted =
+        (bg != null && bg != 'transparent' && !RegExp(r'[,/]\s*0\)$').hasMatch(bg)) ||
+        ((parseLen(n['border-top-width'])?.px ?? 0) > 0 && (n['border-top-style'] ?? 'none') != 'none') ||
+        (n['box-shadow'] ?? 'none') != 'none';
+    final picture = (n['background-image'] ?? '').contains('url(');
+    final r = parseLen(n['border-top-left-radius']);
+    final w = parseLen(n['width']), h = parseLen(n['height']);
+    final hPx = h != null && h.isPx ? h.px : null, wPx = w != null && w.isPx ? w.px : null;
+    final half = r != null && ((r.share ?? 0) >= 0.5 || (r.isPx && (r.px >= 999 || (hPx != null && r.px * 2 >= hPx))));
+    final round = half && (wPx == null || hPx == null ? (r.share ?? 0) >= 0.5 : wPx == hPx);
+    final pill = half && !round;
+    if (kids.isEmpty && !text) {
+      if (picture) return round ? 'avatar' : 'picture';
+      if ((hPx != null && hPx <= 2) || (wPx != null && wPx <= 2)) return 'rule';
+      if (round) return 'dot';
+      if (pill) return 'bar';
+      return painted ? 'block' : 'spacer';
+    }
+    if (kids.isEmpty) {
+      if (round) return 'badge';
+      if (pill) return 'pill';
+      return painted ? 'tag' : 'label';
+    }
+    if (kids.length == 1 && !text && const {'img', 'svg', 'picture'}.contains(kids.single.tag)) {
+      if (round) return 'avatar';
+      return kids.single.tag == 'svg' ? 'iconBox' : 'frame';
+    }
+    if (painted) {
+      if (round) return 'badge';
+      return pill ? 'pill' : 'card';
+    }
+    if (_isFlexBox(n)) {
+      if ((n['flex-wrap'] ?? 'nowrap') != 'nowrap') return 'wrap';
+      return (n['flex-direction'] ?? 'row').startsWith('row') ? 'row' : 'column';
+    }
+    if ((n['display'] ?? '').contains('grid')) return 'grid';
+    if (text || kids.every((k) => (k['display'] ?? 'inline').startsWith('inline'))) return 'text';
+    return 'group';
+  }
+
+  /// What the page calls an element, in lowerCamelCase: its first class
+  /// that says what it is (not a utility class such as Tailwind's), its
+  /// `id`, its `aria-label` or `role`, a landmark's tag with its heading
+  /// (`menuSection`), its `layer-name`. Null where it has none.
+  String? _nameOf(Node n) => _names.putIfAbsent(n, () {
+    for (final c in (n.attrs['class'] ?? '').trim().split(RegExp(r'\s+'))) {
+      if (c.isNotEmpty && !_isUtility(c)) {
+        if (_words(c) case final w?) return w;
+      }
+    }
+    if (_words(n.attrs['id']) case final w?) return w;
+    if (_words(_few(n.attrs['aria-label'])) case final w?) return w;
+    final role = n.attrs['role'];
+    if (role != null && role != 'presentation' && role != 'none') {
+      if (_words(role) case final w?) return w;
+    }
+    if (const {'header', 'nav', 'main', 'footer', 'section', 'article', 'aside', 'form', 'dialog'}.contains(n.tag)) {
+      final heading = _headingOf(n);
+      final w = heading == null ? null : _words('${_few(heading)} ${n.tag}');
+      return w ?? n.tag;
+    }
+    return _words(n.name);
+  });
+
+  final Map<Node, String?> _names = {};
+
+  /// A control's or a heading's words with its tag: `addToCartButton`.
+  String? _textName(Node n) {
+    if (!const {
+      'button',
+      'a',
+      'label',
+      'h1',
+      'h2',
+      'h3',
+      'h4',
+      'h5',
+      'h6',
+      'li',
+      'summary',
+      'legend',
+      'th',
+    }.contains(n.tag)) {
+      return null;
+    }
+    final text = _few(_textOf(n));
+    if (text == null) return null;
+    final tag = switch (n.tag) {
+      'a' => 'link',
+      'h1' || 'h2' || 'h3' || 'h4' || 'h5' || 'h6' => 'heading',
+      'li' => 'item',
+      'th' => 'header',
+      _ => n.tag,
+    };
+    return _words('$text $tag');
+  }
+
+  /// The first heading under [n] (its own sections' aside), its text.
+  String? _headingOf(Node n) {
+    for (final k in n.elementKids) {
+      if (RegExp(r'^h[1-6]$').hasMatch(k.tag)) return _textOf(k);
+      if (const {'section', 'article', 'nav', 'aside'}.contains(k.tag)) continue;
+      if (_headingOf(k) case final h?) return h;
+    }
+    return null;
+  }
+
+  /// [n]'s text, its runs in order.
+  static String _textOf(Node n) {
+    final out = StringBuffer();
+    void walk(Node n) {
+      for (final k in n.kids) {
+        if (out.length > 60) return;
+        if (k is Run) out.write('${k.text} ');
+        if (k is Node && k.pseudo == null) walk(k);
+      }
+    }
+
+    walk(n);
+    return out.toString().trim();
+  }
+
+  /// The first few words of [s] (at most three), or null.
+  static String? _few(String? s) {
+    if (s == null) return null;
+    final ws = s.split(RegExp(r'[^A-Za-z0-9]+')).where((w) => w.isNotEmpty).take(3).toList();
+    return ws.isEmpty ? null : ws.join(' ');
+  }
+
+  /// Whether a class is a utility (Tailwind's `flex`, `px-4`, `md:grid`,
+  /// Bootstrap's `d-flex`, `mt-3`) rather than a name for what the
+  /// element is.
+  static bool _isUtility(String c) {
+    if (RegExp(r'[:\[\]/!.%#()]').hasMatch(c) || c.startsWith('-')) return true;
+    if (_utilityWords.contains(c)) return true;
+    return _utilityPrefix.hasMatch(c);
+  }
+
+  static const _utilityWords = {
+    'flex', 'grid', 'block', 'inline', 'hidden', 'contents', 'table', 'relative', 'absolute', 'fixed', 'sticky', //
+    'static', 'container', 'truncate', 'uppercase', 'lowercase', 'capitalize', 'italic', 'underline', 'antialiased',
+    'shrink', 'grow', 'isolate', 'transform', 'transition', 'filter', 'ring', 'border', 'rounded', 'shadow',
+    'outline', 'invisible', 'visible', 'group', 'peer', 'resize', 'grayscale', 'invert', 'sepia', 'dark', 'row',
+    'col', 'clearfix', 'ordinal', 'tabular-nums', 'sr-only', 'not-sr-only', 'prose', 'blur', 'snap',
+  };
+
+  static final _utilityPrefix = RegExp(
+    r'^(m|p)[trblxyse]?-|^(w|h|size|min-w|max-w|min-h|max-h|gap|gap-x|gap-y|space-x|space-y|inset|inset-x|inset-y|'
+    r'top|right|bottom|left|start|end|z|order|col|row|basis|grow|shrink|flex|grid|text|font|leading|tracking|bg|from|'
+    r'via|to|border|rounded|shadow|opacity|ring|outline|fill|stroke|items|justify|content|self|place|overflow|'
+    r'overscroll|object|aspect|translate|rotate|scale|skew|origin|transition|duration|ease|delay|animate|cursor|'
+    r'select|pointer-events|decoration|underline-offset|list|divide|backdrop|brightness|contrast|drop-shadow|'
+    r'hue-rotate|saturate|line-clamp|whitespace|break|columns|float|clear|mix-blend|bg-blend|accent|caret|scroll|'
+    r'touch|will-change|appearance|align|indent|auto-cols|auto-rows|d|display|sr|not|peer|group|has|aria|data|'
+    r'sm|md|lg|xl|2xl|fw|fs|lh|ms|me|ps|pe|mx|my|px|py|g|gx|gy|position|visually|is|js|u|ui|tw)-',
+  );
+
+  /// Makes widgets of [body]'s subtrees until it nests no more than
+  /// [_maxDepth] elements: each time, the outermost subtree on its deepest
+  /// path that is still written in place.
+  void _fit(X body, [int limit = _maxDepth]) {
+    for (var (d, r) = _deep(body); d > limit && r != null; (d, r) = _deep(body)) {
+      r.forced = true;
+      _fit(r.body);
+    }
+  }
+
+  /// How many elements [x] nests, down its `child` and `children` (a
+  /// widget of its own counts one), and the outermost subtree on the
+  /// deepest path that is written in place.
+  (int, Ref?) _deep(X x) {
+    final cache = _bandCaches;
+    return cache == null ? _deepOf(x) : cache.depths[x] ??= _deepOf(x);
+  }
+
+  (int, Ref?) _deepOf(X x) {
+    switch (x) {
+      case Ref r:
+        if (r.forced) return (1, null);
+        final (d, inner) = _deep(r.body);
+        return r.pinned ? (d, inner) : (d + 1, r);
+      case Pick p:
+        var best = (0, null as Ref?);
+        for (final (_, v) in p.runs) {
+          final d = _deep(v);
+          if (d.$1 > best.$1) best = d;
+        }
+        return best;
+      case Cond c:
+        return _deep(c.item);
+      case Named nm:
+        return _deep(nm.inner);
+      case Fn f:
+        return _deep(f.body);
+      case ListX l:
+        var best = (0, null as Ref?);
+        for (final i in l.items) {
+          final d = _deep(i);
+          if (d.$1 > best.$1) best = d;
+        }
+        return best;
+      case Sel s:
+        final (a, b) = (_deep(s.on), _deep(s.off));
+        return a.$1 >= b.$1 ? a : b;
+      case Call c:
+        var best = (0, null as Ref?);
+        for (final e in c.named.entries) {
+          if (e.key == 'child' || e.key == 'children' || e.value is Fn) {
+            final d = _deep(e.value);
+            if (d.$1 > best.$1) best = d;
+          }
+        }
+        return best;
+      default:
+        return (0, null);
+    }
+  }
+
+  /// Gives out the private widgets once the page is lowered: every
+  /// candidate's shape (its code with the text, ids, pictures and colours
+  /// left out) is grouped with the same shapes on the page; a group of two
+  /// or more is one widget, with parameters where its uses differ, and a
+  /// forced candidate is a widget alone.
+  void _finishWidgets() {
+    // The screen's own build puts CssStates and a Builder round the tree,
+    // and the page's text style.
+    final timing = Platform.environment.containsKey('H2F_TIMING');
+    final clock = Stopwatch()..start();
+    void lap(String what) {
+      if (!timing) return;
+      stderr.writeln('${page.id} $what ${clock.elapsedMilliseconds} ms');
+      clock.reset();
+    }
+
+    if (!options.sourceShapeOnly) _fit(_tree!);
+    lap('fit');
+    final preMemo = options.sourceShapeOnly ? Map<X, String>.identity() : null;
+    final preDigest = options.sourceShapeOnly
+        ? {for (final r in _refs) r: _wholeTreeKey(r.body, memo: preMemo)}
+        : null;
+    _uniteByAttribute();
+    lap('unite');
+    final groups = <String, List<Ref>>{};
+    final leavesOf = Map<Ref, List<_Leaf>>.identity();
+    final namesOf = Map<Ref, List<(X, String)>>.identity();
+    final expanded = Expando<int>();
+    if (timing) {
+      final sizes = [for (final r in _refs) _expanded(r.body, expanded)]..sort();
+      stderr.writeln('${page.id} shapes: ${sizes.length}, largest ${sizes.reversed.take(3).toList()}');
+    }
+    // Elements are one widget where the page says they are one thing: the
+    // elements of a class (its tag and class attribute), else of a
+    // layer-name ([_identity]), that are drawn alike. Whether they are, and
+    // what each passes, depends on how many elements have the name, never
+    // on which happen to be equal: an edit to one element of a widget makes
+    // it a widget of its own and leaves the others as they were.
+    final idNodes = <String, Set<Node>>{};
+    for (final r in _refs) {
+      if (!r.extractable && !r.forced) continue;
+      if (_identity(r) case final id?) (idNodes[id] ??= Set.identity()).add(_refNode[r]!);
+    }
+    final sigOf = Map<Ref, String>.identity();
+    for (final (i, r) in _refs.indexed) {
+      final sig = StringBuffer();
+      final leaves = <_Leaf>[];
+      final names = <(X, String)>[];
+      if (_expanded(r.body, expanded) > _shapeCap) {
+        // Spelled out, the subtree is past any shape worth comparing: a Ref
+        // shared by every side of forks nested deep is read on each side,
+        // so the shape grows with the sides to the power of the depth. It
+        // is a shape of its own.
+        stats.gap('widget shape past ${_shapeCap ~/ 1000}k nodes');
+        sig.write('#$i');
+      } else {
+        _slots = {};
+        _walk(r.body, sig, leaves, '', names);
+        _slots = null;
+      }
+      leavesOf[r] = leaves;
+      namesOf[r] = names;
+      sigOf[r] = sig.toString();
+    }
+    // The order, and the words that name a class apart, are read from the
+    // shape with its numbers left out, and from every instance of that: an
+    // edit to a number moves no class and renames none.
+    String skeleton(String k) => k.replaceAll(RegExp(r'\d+(\.\d+)?'), '#');
+    bool named(Ref r) {
+      final id = _identity(r);
+      return id != null && idNodes[id]!.length >= 2;
+    }
+
+    // Elements the page names no kind of are one widget by their shape, its
+    // numbers, texts and colours left out (a slot each), where the page has
+    // more than one element of the shape and sharing it saves code. How many
+    // have the shape, and how big it is, no edit to a number or a text
+    // changes.
+    final shapes = <String, Set<Node>>{};
+    for (final r in _refs) {
+      if ((r.extractable || r.forced) && !named(r)) {
+        (shapes['~${skeleton(sigOf[r]!)}'] ??= Set.identity()).add(_refNode[r]!);
+      }
+    }
+    final alone = <Ref>[];
+    final bucket = <String, String>{};
+    for (final r in _refs) {
+      if (!r.extractable && !r.forced) continue;
+      var id = _identity(r);
+      if (!named(r)) {
+        final shape = '~${skeleton(sigOf[r]!)}';
+        final count = shapes[shape]!.length;
+        if (options.sourceShapeOnly && !_hasSourceName(_refNode[r])) {
+          continue;
+        }
+        if (count < 2 || _widgets(r.body) * (count - 1) < 6) {
+          if (r.forced) alone.add(r);
+          continue;
+        }
+        id = shape;
+      }
+      // Instances drawn in other colours or text styles are other widgets:
+      // what one passes is its own content, never its look. Under sourceShapeOnly,
+      // identically structured source-named components unify and pass varying colors/styles.
+      final look = options.sourceShapeOnly
+          ? ''
+          : [
+              for (final l in leavesOf[r]!)
+                if (l.type == 'Color' || l.type == 'TextStyle') l.key,
+            ].join('|');
+      final k = '$id\n${sigOf[r]}\n$look';
+      groups.putIfAbsent(k, () => []).add(r);
+      bucket[k] = id!;
+    }
+    // Under sourceShapeOnly, if a shape group mixes distinct looks across many
+    // responsive/state TextStyle leaves (e.g. `:nth-child(even)` italic across
+    // 6 widths = 12 TextStyle params), split by look so each subgroup extracts
+    // cleanly with zero style params instead of aborting on param bloat.
+    if (options.sourceShapeOnly) {
+      final splitGroups = <String, List<Ref>>{};
+      final splitBucket = <String, String>{};
+      for (final MapEntry(key: k, value: g) in groups.entries) {
+        if (g.length >= 2) {
+          final first = leavesOf[g.first]!;
+          var styleDiffs = 0;
+          for (var i = 0; i < first.length; i++) {
+            if (first[i].type == 'TextStyle' &&
+                g.any((r) => leavesOf[r]!.length <= i || leavesOf[r]![i].key != first[i].key)) {
+              styleDiffs++;
+            }
+          }
+          if (styleDiffs > 4) {
+            final byLook = <String, List<Ref>>{};
+            for (final r in g) {
+              final lk = [
+                for (final l in leavesOf[r]!)
+                  if (l.type == 'Color' || l.type == 'TextStyle') l.key,
+              ].join('|');
+              byLook.putIfAbsent(lk, () => []).add(r);
+            }
+            if (byLook.length > 1) {
+              for (final MapEntry(key: lk, value: sub) in byLook.entries) {
+                final sk = '$k\n$lk';
+                splitGroups[sk] = sub;
+                splitBucket[sk] = bucket[k]!;
+              }
+              continue;
+            }
+          }
+        }
+        splitGroups[k] = g;
+        splitBucket[k] = bucket[k]!;
+      }
+      groups
+        ..clear()
+        ..addAll(splitGroups);
+      bucket
+        ..clear()
+        ..addAll(splitBucket);
+    }
+    final taken = <String>{screenClass};
+    // A name's classes are named in the order of their shapes, never of
+    // their elements, the first plainly and the others apart
+    // (`_StepsSeparator`): an element an edit takes out of a class leaves
+    // that class, and every other, its name.
+    final byId = <String, List<(String, List<Ref>)>>{};
+    for (final MapEntry(key: k, value: g) in groups.entries) {
+      (byId[bucket[k]!] ??= []).add((k, g));
+    }
+    final flatTasks = <(int, int, List<Ref>, List<Ref>?)>[];
+    final depthMemo = Expando<int>();
+    int refDepth(X x) {
+      if (depthMemo[x] case final d?) return d;
+      var maxChild = 0;
+      for (final k in _kids(x)) {
+        final d = refDepth(k);
+        if (d > maxChild) maxChild = d;
+      }
+      return depthMemo[x] = (x is Ref ? 1 : 0) + maxChild;
+    }
+
+    var seq = 0;
+    for (final gs in byId.values) {
+      final family = <String, List<Ref>>{};
+      final kin = <String, List<List<Ref>>>{};
+      for (final (k, g) in gs) {
+        (family[skeleton(k)] ??= []).addAll(g);
+        (kin[skeleton(k)] ??= []).add(g);
+      }
+      // A shape that stands among siblings of a kin shape before it (an
+      // instance an edit made other than its siblings) comes after every
+      // shape of its kin.
+      final keyOf = Map<List<Ref>, String>.identity();
+      for (final (k, g) in gs) {
+        keyOf[g] = k;
+      }
+      bool odd((String, List<Ref>) e) {
+        final parents = {for (final r in e.$2) _refNode[r]?.parent};
+        return kin[skeleton(e.$1)]!.any(
+          (o) =>
+              !identical(o, e.$2) &&
+              _naturalOrder(keyOf[o]!, e.$1) < 0 &&
+              o.any((r) => parents.contains(_refNode[r]?.parent)),
+        );
+      }
+
+      gs.sort((a, b) {
+        final c = skeleton(a.$1).compareTo(skeleton(b.$1));
+        if (c != 0) return c;
+        final o = (odd(a) ? 1 : 0).compareTo(odd(b) ? 1 : 0);
+        return o != 0 ? o : _naturalOrder(a.$1, b.$1);
+      });
+      for (final (k, g) in gs) {
+        if (options.sourceShapeOnly) {
+          flatTasks.add((refDepth(g.first.body), seq++, g, family[skeleton(k)]));
+        } else {
+          _share(g, leavesOf, namesOf, taken, instances: true, family: family[skeleton(k)]);
+        }
+      }
+    }
+    if (options.sourceShapeOnly) {
+      // Strict bottom-up extraction by Ref nesting depth guarantees inner
+      // widgets are always extracted before any enclosing outer widget while
+      // preserving deterministic intra-class tie-breaking.
+      flatTasks.sort((a, b) {
+        final c = a.$1.compareTo(b.$1);
+        return c != 0 ? c : a.$2.compareTo(b.$2);
+      });
+      for (final (_, _, g, fam) in flatTasks) {
+        _share(g, leavesOf, namesOf, taken, instances: true, family: fam);
+      }
+    }
+    lap('shapes and share');
+    // Never let a single-use `alone` widget hijack a subtree inside an already
+    // extracted parameterized `_Def` (which would swallow its `subst`/`owners`).
+    final protectedRefs = Set<Ref>.identity();
+    if (options.sourceShapeOnly) {
+      void markProtected(X x) {
+        if (x is Ref) {
+          if (!protectedRefs.add(x)) return;
+          if (x.call != null) {
+            markProtected(x.call!);
+            return;
+          }
+          markProtected(x.body);
+          return;
+        }
+        for (final k in _kids(x)) {
+          markProtected(k);
+        }
+      }
+
+      for (final d in _defs) {
+        if (d.params.isNotEmpty || d.owners.isNotEmpty) {
+          markProtected(d.body);
+        }
+      }
+    }
+    for (final r in alone) {
+      if (options.sourceShapeOnly && (_widgets(r.body) < 6 || protectedRefs.contains(r))) continue;
+      _share([r], leavesOf, namesOf, taken);
+    }
+    lap('alone');
+    _ownerBuilders();
+    _retainUsedWidgets();
+    if (options.sourceShapeOnly && _defs.isNotEmpty) {
+      // Post-extraction whole-tree safety net: verify every extracted widget
+      // expands identically to its pre-extraction subtree after all `alone`
+      // and `_ownerBuilders` edits; roll back any violating `_Def` to a fixpoint.
+      while (true) {
+        final defMap = {for (final d in _defs) d.name: d};
+        final afterMemo = Map<X, String>.identity();
+        final badNames = <String>{};
+        for (final r in _refs) {
+          final call = r.call;
+          if (call == null || !defMap.containsKey(call.name)) continue;
+          if (_wholeTreeKey(call, defs: defMap, memo: afterMemo) != preDigest![r]) {
+            badNames.add(call.name);
+          }
+        }
+        if (badNames.isEmpty) break;
+        if (Platform.environment.containsKey('H2F_DEBUG_ORACLE')) {
+          stderr.writeln('POST-EXTRACT ROLLBACK ${page.id}: $badNames');
+        }
+        for (final r in _refs) {
+          if (r.call != null && badNames.contains(r.call!.name)) r.call = null;
+        }
+        _defs.removeWhere((d) => badNames.contains(d.name));
+        _ownerBuilders();
+        _retainUsedWidgets();
+      }
+    }
+    // Which widgets the elements of each CSS class are (an element's own
+    // body, a widget inside it, left out).
+    void classes(X x, Set<String> inside) {
+      if (x is Ref && x.id.isNotEmpty && !inside.contains(x.id)) {
+        final n = _refNode[x], call = x.call;
+        final cls = n?.attrs['class']?.trim() ?? '';
+        if (n != null && call != null && cls.isNotEmpty) (widgetsOfClass['${n.tag}.$cls'] ??= {}).add(call.name);
+        inside = {...inside, x.id};
+      }
+      for (final k in _kids(x)) {
+        classes(k, inside);
+      }
+    }
+
+    classes(_tree!, const {});
+  }
+
+  /// Sharing a parent keeps one build body. A widget extracted inside a
+  /// different instance may consequently have no call from the screen.
+  void _retainUsedWidgets() {
+    final byName = {for (final d in _defs) d.name: d};
+    final used = <_Def>{};
+    void visit(X x) {
+      if (x is Ref) {
+        visit(x.call ?? x.body);
+        return;
+      }
+      final d = x is Call ? byName[x.name] : null;
+      if (d != null && used.add(d)) visit(d.body);
+      for (final child in _kids(x)) {
+        visit(child);
+      }
+    }
+
+    visit(_tree!);
+    _defs.removeWhere((d) => !used.contains(d));
+  }
+
+  /// The widgets the elements of each CSS class (tag and class attribute)
+  /// are, for `--stats`: one each where the class is the unit of reuse.
+  final Map<String, Set<String>> widgetsOfClass = {};
+
+  /// The state attributes a widget of a class takes as a parameter where
+  /// its elements differ in one, and the parameter each is.
+  static const _stateAttrs = {
+    'aria-selected': 'selected',
+    'aria-pressed': 'pressed',
+    'aria-expanded': 'expanded',
+    'aria-current': 'current',
+    'aria-checked': 'checked',
+    'aria-disabled': 'disabled',
+    'checked': 'checked',
+    'disabled': 'disabled',
+    'selected': 'selected',
+    'open': 'open',
+    'data-state': 'state',
+  };
+
+  /// The state of an ARIA role (WAI-ARIA 1.2) whose elements of one class
+  /// differ in it alone, for where the page keeps no attribute that says
+  /// how: a tab is selected, a switch checked, a tree item expanded. (Two
+  /// buttons or links of a class may differ in what they hold.)
+  static const _roleStates = {
+    'tab': 'selected',
+    'option': 'selected',
+    'checkbox': 'checked',
+    'radio': 'checked',
+    'switch': 'checked',
+    'menuitemcheckbox': 'checked',
+    'menuitemradio': 'checked',
+    'treeitem': 'expanded',
+  };
+
+  /// The uses of one CSS class (one tag and class attribute) that come in
+  /// two shapes, as a tab that is selected and tabs that are not: each made
+  /// the one shape, `(selected ? this : that)` where the two differ, the
+  /// flag a parameter ([Sel]). They are one widget after ([_share]). Where
+  /// the two differ in most of what they hold, they stay two.
+  void _uniteByAttribute() {
+    // An element the bands fork is more than one widget where it stands
+    // (its body may be a widget of its own too, inside it): left as it is.
+    final widgetsOf = <String, Set<Ref>>{};
+    void find(X x, Set<String> inside) {
+      if (x is Ref && x.id.isNotEmpty && !inside.contains(x.id)) {
+        (widgetsOf[x.id] ??= Set.identity()).add(x);
+        inside = {...inside, x.id};
+      }
+      for (final k in _kids(x)) {
+        find(k, inside);
+      }
+    }
+
+    find(_tree!, const {});
+    final byClass = <String, List<Ref>>{};
+    for (final r in _refs) {
+      final n = _refNode[r];
+      final cls = n?.attrs['class']?.trim();
+      if (n == null || cls == null || cls.isEmpty || (!r.extractable && !r.forced)) continue;
+      if (widgetsOf[r.id]?.length != 1 || !widgetsOf[r.id]!.contains(r)) continue;
+      final list = byClass.putIfAbsent('${n.tag} $cls', () => []);
+      if (!list.any((x) => identical(x, r))) list.add(r);
+    }
+    final sizes = Expando<int>();
+    for (final rs in byClass.values) {
+      if (rs.length < 2) continue;
+      final shapes = <String, List<Ref>>{};
+      for (final r in rs) {
+        shapes.putIfAbsent(_shapeOf(r.body, '', {}), () => []).add(r);
+      }
+      if (shapes.length != 2) continue;
+      final [a, b] = shapes.values.toList();
+      if (_expanded(a.first.body, sizes) + _expanded(b.first.body, sizes) > 20000) continue;
+      final (attr, aOn) = _stateBetween(a, b) ?? (null, false);
+      if (attr == null) continue;
+      final on = aOn ? a : b, off = aOn ? b : a;
+      // The two shapes side by side, once, to tell whether they are worth
+      // one widget: what differs no more than half of them.
+      final trial = Map<Ref, X>.identity(), memo = <(X, String), String>{};
+      var cost = 0;
+      final whole = _unite(on.first.body, off.first.body, true, attr, '', trial, memo, (n) => cost += n, sizes, {});
+      if (whole is Sel || cost * 2 > _expanded(on.first.body, sizes) + _expanded(off.first.body, sizes)) continue;
+      final bodies = Map<Ref, X>.identity();
+      for (final r in on) {
+        bodies[r] = _unite(r.body, off.first.body, true, attr, '', bodies, memo, (_) {}, sizes, {});
+      }
+      for (final r in off) {
+        bodies[r] = _unite(r.body, on.first.body, false, attr, '', bodies, memo, (_) {}, sizes, {});
+      }
+      for (final MapEntry(key: r, value: body) in bodies.entries) {
+        r.body = body;
+      }
+    }
+    _ownerOrder.clear();
+  }
+
+  /// The state that sets [a]'s elements apart from [b]'s, as a parameter
+  /// name, and whether [a]'s are the ones in it: the attribute they differ
+  /// in ([_stateAttrs]), else their role's state ([_roleStates]) held by
+  /// the fewer. Null where neither says: elements that differ for no state
+  /// stay apart.
+  (String, bool)? _stateBetween(List<Ref> a, List<Ref> b) {
+    bool isOn(String? v) => v != null && v != 'false';
+    for (final MapEntry(key: attr, value: name) in _stateAttrs.entries) {
+      final va = {for (final r in a) _refNode[r]!.attrs[attr]}, vb = {for (final r in b) _refNode[r]!.attrs[attr]};
+      if (va.length != 1 || vb.length != 1 || va.first == vb.first) continue;
+      if (attr == 'data-state') {
+        final fewer = a.length <= b.length ? va.first : vb.first;
+        final word = fewer == null ? null : Emitter._words(fewer);
+        if (word != null && word.isNotEmpty) return (word, a.length <= b.length);
+        continue;
+      }
+      if (isOn(va.first) != isOn(vb.first)) return (name, isOn(va.first));
+    }
+    final state = _roleStates[_refNode[a.first]!.attrs['role']];
+    return state == null ? null : (state, a.length <= b.length);
+  }
+
+  /// [x]'s shape as [_walk] writes it, its owners of states numbered from
+  /// it ([_ownedSig]).
+  String _shapeOf(X x, String ctx, Map<(X, String), String> memo) => memo[(x, ctx)] ??= () {
+    final slots = _slots, renames = _renames;
+    _slots = {};
+    _renames = null;
+    final b = StringBuffer();
+    _walk(x, b, <_Leaf>[], ctx);
+    _ownerOrder[(x, ctx)] = _slots!.keys.toList();
+    _slots = slots;
+    _renames = renames;
+    return b.toString();
+  }();
+
+  /// The owners of states a shape [_shapeOf] read names, in its order.
+  final Map<(X, String), List<String>> _ownerOrder = {};
+
+  /// The expressions [x] holds.
+  static Iterable<X> _kids(X x) => switch (x) {
+    Ref r => [r.body],
+    Call c => [...c.pos, ...c.named.values],
+    ListX l => l.items,
+    Named nm => [nm.inner],
+    Fn f => [f.body],
+    Then t => [t.target],
+    Pick p => [for (final (_, v) in p.runs) v],
+    Cond c => [c.item],
+    ForX f => [if (f.data != null) f.data!, f.body],
+    RecordX r => [for (final (_, v) in r.fields) v],
+    _ => const [],
+  };
+
+  /// [s] with the owners of states it names numbered from it.
+  String _ownerless(String s) {
+    final slots = _slots;
+    _slots = {};
+    final out = _ownedSig(s, <_Leaf>[]);
+    _slots = slots;
+    return out;
+  }
+
+  /// [own] in the one shape of itself and [other]: the same where they are
+  /// alike, `(attr ? on : off)` where they are not, [own] the side [ownOn]
+  /// says. The element widgets in both at one place are made so in turn,
+  /// their bodies into [bodies]; [spent] is told the size of each side by
+  /// side.
+  X _unite(
+    X own,
+    X other,
+    bool ownOn,
+    String attr,
+    String ctx,
+    Map<Ref, X> bodies,
+    Map<(X, String), String> memo,
+    void Function(int) spent,
+    Expando<int> sizes,
+    Map<String, String> renames,
+  ) {
+    if (identical(own, other)) return own;
+    if (_shapeOf(own, ctx, memo) == _shapeOf(other, ctx, memo)) {
+      // Alike, the two name owners of states in one order: the other's by
+      // this use's names, for what of the other's is written here.
+      final mine = _ownerOrder[(own, ctx)]!, theirs = _ownerOrder[(other, ctx)]!;
+      for (var i = 0; i < mine.length; i++) {
+        if (theirs[i] != mine[i]) renames.putIfAbsent(theirs[i], () => mine[i]);
+      }
+      return own;
+    }
+    X apart() {
+      spent(_expanded(own, sizes) + _expanded(other, sizes));
+      return Sel(attr, Lit('$ownOn'), ownOn ? own : other, ownOn ? other : own, renames: renames, otherOn: !ownOn);
+    }
+
+    X go(X x, X y, String ctx) => _unite(x, y, ownOn, attr, ctx, bodies, memo, spent, sizes, renames);
+    switch ((own, other)) {
+      case (Ref a, Ref b) when a.id.isNotEmpty && b.id.isNotEmpty:
+        bodies[a] = go(a.body, b.body, '');
+        return a;
+      case (Named a, Named b) when a.name == b.name:
+        return Named(a.name, go(a.inner, b.inner, ctx));
+      case (Sel _, _) || (_, Sel _):
+        return apart();
+      case (Call a, Call b) when a.name == b.name && a.pos.length == b.pos.length && a.ctorConst == b.ctorConst:
+        final named = <String, X>{};
+        // In one order whichever side is this use's, so the uses are one shape.
+        final (first, second) = ownOn ? (a, b) : (b, a);
+        for (final k in {...first.named.keys, ...second.named.keys}) {
+          final d = argDefaults[a.name]?[k];
+          final x = a.named[k] ?? (d == null ? null : Lit(d)), y = b.named[k] ?? (d == null ? null : Lit(d));
+          if (x == null || y == null) return apart();
+          named[k] = go(x, y, '${a.name}.$k');
+        }
+        return Call(
+          a.name,
+          pos: [for (var i = 0; i < a.pos.length; i++) go(a.pos[i], b.pos[i], a.name)],
+          named: named,
+          ctorConst: a.ctorConst,
+        )..why = a.why ?? b.why;
+      case (MapX a, MapX b) when a.keys.map(_ownerless).join('|') == b.keys.map(_ownerless).join('|'):
+        return MapX(a.keys, [for (var i = 0; i < a.items.length; i++) go(a.items[i], b.items[i], ctx)]);
+      case (MapX _, _) || (_, MapX _):
+        return apart();
+      case (ListX a, ListX b) when a.items.length == b.items.length:
+        final merged = [for (var i = 0; i < a.items.length; i++) go(a.items[i], b.items[i], ctx)];
+        if (merged.any((m) => m is Sel && (m.on is Cond || m.off is Cond))) return apart();
+        return ListX(merged);
+      case (Fn a, Fn b) when a.params == b.params:
+        return Fn(a.params, go(a.body, b.body, ctx));
+      case (Then a, Then b) when _ownerless(a.suffix) == _ownerless(b.suffix):
+        return Then(go(a.target, b.target, ctx), a.suffix);
+      case (Cond a, Cond b) when _ownerless(a.test) == _ownerless(b.test):
+        return Cond(a.test, go(a.item, b.item, ctx));
+      case (Pick a, Pick b) when a.runs.map((r) => r.$1).join(',') == b.runs.map((r) => r.$1).join(','):
+        return Pick([
+          for (var i = 0; i < a.runs.length; i++) (a.runs[i].$1, go(a.runs[i].$2, b.runs[i].$2, ctx)),
+        ], tokens);
+      default:
+        // A wrapper one has and the other not: round the other too, at a
+        // value that does nothing (a hover background only the tabs that
+        // are not selected have).
+        for (final (x, y) in [(own, other), (other, own)]) {
+          if (x is! Call || (y is Call && y.name == x.name) || _isParentDataWidget(y)) continue;
+          final n = _neutralWrappers[x.name] ?? _neutralPaint[x.name];
+          if (n == null || x.pos.isNotEmpty || x.named.keys.any((k) => k != n.$1 && k != 'child')) continue;
+          final neutral = n.$2.endsWith('()') ? Call(n.$2.substring(0, n.$2.length - 2)) : Lit(n.$2);
+          final wrapped = Call(x.name, named: {n.$1: neutral, 'child': y}, ctorConst: x.ctorConst)..why = x.why;
+          return identical(x, own) ? go(own, wrapped, ctx) : go(wrapped, other, ctx);
+        }
+        return apart();
+    }
+  }
+
+  /// HTML tags carrying semantic provenance (not anonymous `div`/`span` wrappers).
+  static const _sourceNamedTags = {
+    'header', 'nav', 'main', 'footer', 'section', 'article', 'aside', 'form', 'dialog',
+    'figure', 'figcaption', 'fieldset', 'details', 'summary', 'table', 'thead', 'tbody',
+    'tfoot', 'tr', 'th', 'td', 'ul', 'ol', 'li', 'button', 'a', 'label', 'blockquote',
+    'pre', 'code', 'h1', 'h2', 'h3', 'h4', 'h5', 'h6',
+  };
+
+  /// Whether [n] has genuine source provenance (authored class/id/layer-name/aria/semantic tag).
+  bool _hasSourceName(Node? n) => n != null && (_nameOf(n) != null || _sourceNamedTags.contains(n.tag));
+
+  /// [g]'s uses as one widget: what differs between them its parameters.
+  ///
+  /// The widget of elements the page has more than one of by a name
+  /// ([instances]) takes what each instance holds, its text, pictures and
+  /// ids, whether or not the instances happen to hold the same.
+  void _share(
+    List<Ref> g,
+    Map<Ref, List<_Leaf>> leavesOf,
+    Map<Ref, List<(X, String)>> namesOf,
+    Set<String> taken, {
+    bool instances = false,
+    List<Ref>? family,
+  }) {
+    // What names it, read from [family] where given: the instances of its
+    // shape with the numbers left out, whichever of them an edit takes out.
+    final named = family ?? g;
+    final first = leavesOf[g.first]!;
+    // Under sourceShapeOnly, require genuine source provenance on every member
+    // and verify expansion integrity against inner extracted widgets before committing.
+    if (options.sourceShapeOnly) {
+      if (!g.every((r) => _hasSourceName(_refNode[r]))) return;
+      final baseCalls = _innerRefCalls(g.first.body);
+      for (final r in g.skip(1)) {
+        final otherCalls = _innerRefCalls(r.body);
+        if (otherCalls.length != baseCalls.length) return;
+        for (var c = 0; c < baseCalls.length; c++) {
+          if (otherCalls[c] != baseCalls[c]) return;
+        }
+      }
+    }
+    // An instance class takes what any instance of its family holds apart,
+    // so one an edit takes out of it is a copy of it with the edit.
+    final over = instances ? named : g;
+    final differ = [
+      for (var i = 0; i < first.length; i++)
+        if (options.sourceShapeOnly
+            ? g.any((r) => leavesOf[r]!.length <= i || leavesOf[r]![i].key != first[i].key)
+            : ((instances && first[i].type == 'String') ||
+                  ((first[i].type != 'Color' && first[i].type != 'TextStyle') || !instances) &&
+                      over.any((r) => leavesOf[r]!.length <= i || leavesOf[r]![i].key != first[i].key)))
+          i,
+    ];
+    String seriesOf(int i) =>
+        (instances && !options.sourceShapeOnly) ? '#$i' : [for (final r in g) leavesOf[r]![i].key].join('|||');
+    if (options.sourceShapeOnly) {
+      final reachableSeries = <String>{
+        for (final i in differ)
+          if (first[i].owner != null || touches(g.first.body, {first[i].x: const Param('_')})) seriesOf(i),
+      };
+      for (final i in differ) {
+        if (!reachableSeries.contains(seriesOf(i))) return;
+      }
+    }
+    final names = <int, String>{};
+    final used = <String>{};
+    // Leaves that are alike in every use are one parameter.
+    final bySeries = <String, String>{};
+    // An instance's content is a parameter each, whatever another holds.
+    final roles = <String, Set<String>>{};
+    for (final i in differ) {
+      roles.putIfAbsent(first[i].role, () => {}).add(seriesOf(i));
+    }
+    final pendingReserve = <String>[];
+    final namingUses = options.sourceShapeOnly ? g : named;
+    for (final i in differ) {
+      final series = seriesOf(i);
+      if (bySeries[series] case final p?) {
+        names[i] = p;
+        continue;
+      }
+      final role = first[i].role;
+      String? p;
+      // A role more than one takes: each named for where it is
+      // (`priceText`, `badgeColor`), a number the last resort.
+      if (roles[role]!.length > 1 ||
+          (options.sourceShapeOnly &&
+              (_reservedParams.contains(role) || tokens.isTaken(role) || used.contains(role)))) {
+        for (final c in _paramNames([for (final r in namingUses) leavesOf[r]![i]], role)) {
+          if (c.length <= 28 &&
+              !used.contains(c) &&
+              !_reservedParams.contains(c) &&
+              !tokens.isTaken(c) &&
+              (!options.sourceShapeOnly || !RegExp(r'\d+$').hasMatch(c))) {
+            p = c;
+            break;
+          }
+        }
+      }
+      var name = p ?? role;
+      if (options.sourceShapeOnly) {
+        if (used.contains(name) || _reservedParams.contains(name) || tokens.isTaken(name)) {
+          final baseParam = name.replaceFirst(RegExp(r'\d+$'), '');
+          if (RegExp(r'^[a-z][A-Za-z0-9_]*$').hasMatch(baseParam)) {
+            for (var s = 1; s <= 52; s++) {
+              final cand = '$baseParam${_alphaSuffix(s)}';
+              if (!used.contains(cand) && !_reservedParams.contains(cand) && !tokens.isTaken(cand)) {
+                name = cand;
+                break;
+              }
+            }
+          }
+        }
+        if (used.contains(name) ||
+            _reservedParams.contains(name) ||
+            tokens.isTaken(name) ||
+            RegExp(r'\d+$').hasMatch(name) ||
+            !RegExp(r'^[a-z][A-Za-z0-9_]*$').hasMatch(name)) {
+          return;
+        }
+      } else {
+        for (var j = 2; used.contains(name); j++) {
+          name = '$role$j';
+        }
+      }
+      used.add(name);
+      pendingReserve.add(name);
+      names[i] = name;
+      bySeries[series] = name;
+    }
+    final base = _baseName(namingUses);
+    var name = base;
+    // A name a class of the page has taken: this one is named for what it
+    // holds as well (`_SeatRow`), a number the last resort. The first keeps
+    // the plain name, so a class split off by an edit renames no other.
+    if (taken.contains(base)) {
+      // What they hold, else where they are, else both: the first free.
+      final held = _holds(namingUses, base), at = _within(namingUses, base);
+      final made = options.sourceShapeOnly ? null : _madeOf(namingUses, base);
+      for (final w in [
+        ?held,
+        ?at,
+        ?made,
+        if (held != null && at != null) '$at$held',
+        if (made != null && at != null) '$at$made',
+      ]) {
+        final c = '_$w${base.substring(1)}';
+        if (c.length > 32) continue;
+        name = c;
+        if (!taken.contains(name)) break;
+      }
+    }
+    if (options.sourceShapeOnly) {
+      if (taken.contains(name) && !RegExp(r'\d+$').hasMatch(base)) {
+        for (var s = 1; s <= 52; s++) {
+          final cand = '$base${_alphaSuffix(s)}';
+          if (!taken.contains(cand)) {
+            name = cand;
+            break;
+          }
+        }
+      }
+      if (taken.contains(name) || RegExp(r'\d+$').hasMatch(name)) return;
+      if (!_verifyDefExpansion(g, leavesOf, differ, names)) {
+        if (Platform.environment.containsKey('H2F_DEBUG_ORACLE')) {
+          stderr.writeln('ORACLE DECLINED _share ${page.id}: $name (${g.length} uses)');
+        }
+        return;
+      }
+    } else {
+      final unnumbered = name;
+      for (var j = 2; taken.contains(name); j++) {
+        name = '$unnumbered$j';
+      }
+    }
+    // Commit reserved parameter names only after full validation succeeds.
+    for (final p in pendingReserve) {
+      tokens.reserve(p);
+    }
+    taken.add(name);
+    final subst = Map<X, X>.identity();
+    for (final i in differ) {
+      subst[first[i].x] = Param(names[i]!);
+    }
+    final comments = namesOf[g.first]!;
+    final silent = Set<X>.identity()
+      ..addAll([
+        for (var i = 0; i < comments.length; i++)
+          if (named.any((r) => namesOf[r]!.length != comments.length || namesOf[r]![i].$2 != comments[i].$2))
+            comments[i].$1,
+      ]);
+    final layer = g.first.name?.replaceAll(RegExp(r'\s+'), ' ').trim();
+    final doc =
+        layer != null && layer.isNotEmpty && named.every((r) => r.name?.replaceAll(RegExp(r'\s+'), ' ').trim() == layer)
+        ? layer
+        : null;
+    final params = <String, String>{for (final i in differ) names[i]!: first[i].type};
+    final owners = {
+      for (final i in differ)
+        if (first[i].owner case final o?) o: names[i]!,
+    };
+    _defs.add(
+      _Def(
+        name,
+        [for (final e in params.entries) (e.key, e.value)],
+        g.first.body,
+        subst,
+        silent,
+        doc: doc,
+        owners: owners,
+      ),
+    );
+    for (final r in g) {
+      r.call = Call(name, named: {for (final i in differ) names[i]!: leavesOf[r]![i].x});
+    }
+  }
+
+  /// A StateOwner whose content reads its states in the same build method
+  /// builds it with its own context, under it.
+  void _ownerBuilders() {
+    bool reads(X x) => switch (x) {
+      Call c when c.name == 'context.state' => true,
+      Call c when c.name == 'StateOwner' => false,
+      Call c => c.pos.any(reads) || c.named.values.any(reads),
+      Ref r => r.call != null ? reads(r.call!) : reads(r.body),
+      ListX l => l.items.any(reads),
+      Named nm => reads(nm.inner),
+      Fn f => !f.params.contains('context') && reads(f.body),
+      Then t => reads(t.target),
+      Pick p => p.runs.any((r) => reads(r.$2)),
+      Cond c => c.test.contains("context.isOn(':") || reads(c.item),
+      _ => false,
+    };
+    final seen = Set<X>.identity();
+    void visit(X x) {
+      if (!seen.add(x)) return;
+      switch (x) {
+        case Call c:
+          final child = c.named['child'];
+          if (c.name == 'StateOwner' && child != null && reads(child)) {
+            c.setNamed('child', null);
+            c.setNamed('builder', Fn('context', child));
+          }
+          c.pos.forEach(visit);
+          c.named.values.forEach(visit);
+        case Ref r:
+          visit(r.body);
+        case ListX l:
+          l.items.forEach(visit);
+        case Named nm:
+          visit(nm.inner);
+        case Fn f:
+          visit(f.body);
+        case Then t:
+          visit(t.target);
+        case Pick p:
+          for (final (_, v) in p.runs) {
+            visit(v);
+          }
+        case Cond c:
+          visit(c.item);
+        default:
+      }
+    }
+
+    visit(_tree!);
+  }
+
+  /// A shared widget's class name before it is made unique: one use is
+  /// named for itself; uses named alike for what they share; uses named
+  /// apart are items of what holds them.
+  String _baseName(List<Ref> g) {
+    if (g.every((r) => r.hint == g.first.hint)) {
+      return '_${g.first.hint}';
+    } else {
+      final parents = {for (final r in g) _refNode[r]?.parent};
+      final p = parents.length == 1 ? parents.first : null;
+      final common = _common(g);
+      return p != null && p.name != null && p.name!.trim().isNotEmpty
+          ? '_${_hint(p)}Item'
+          : common.length >= 3
+          ? '_$common'
+          : _roleOfAll(g) ?? '_${_cap(_role(_refNode[g.first]!))}Item';
+    }
+  }
+
+  /// A word for what a group's uses hold, the same in each: the name of
+  /// the first element in them the page names (`Seat`). Null where they
+  /// hold nothing alike.
+  String? _holds(List<Ref> g, String base) {
+    final own = base.toLowerCase();
+    final word = own.replaceAll('_', '');
+    String? fresh(String? w) => w == null || own.contains(w.toLowerCase()) || w.toLowerCase().contains(word) ? null : w;
+    String? of(Node n) {
+      // The first element in it the page names, nearest first.
+      final queue = [...n.elementKids];
+      while (queue.isNotEmpty) {
+        final k = queue.removeAt(0);
+        if (k.pseudo != null) continue;
+        if (fresh(_stableName(k)) case final w?) return w;
+        queue.addAll(k.elementKids);
+      }
+      // Not its text: a name from a label would change with the label.
+      return null;
+    }
+
+    final words = {
+      for (final r in g)
+        if (_refNode[r] case final n?) of(n),
+    };
+    if (words.length != 1 || words.single == null) return null;
+    final w = _cap(words.single!);
+    return w.length > 24 ? null : w;
+  }
+
+  /// A word for where a group's uses are, the same for each: the class or
+  /// id of the nearest element around them that has one (`Settings`).
+  /// Not a label or a heading, which an edit to the text would change.
+  String? _within(List<Ref> g, String base) {
+    final own = base.toLowerCase();
+    final words = <String?>{};
+    for (final r in g) {
+      final n = _refNode[r];
+      if (n == null) return null;
+      String? w;
+      final word = own.replaceAll('_', '');
+      for (var p = n.parent; p != null && w == null; p = p.parent) {
+        final name = _stableName(p);
+        if (name != null && !own.contains(name.toLowerCase()) && !name.toLowerCase().contains(word)) w = name;
+      }
+      words.add(w);
+    }
+    if (words.length != 1 || words.single == null) return null;
+    final w = _cap(words.single!);
+    return w.length > 24 ? null : w;
+  }
+
+  /// A word for what a group's uses are made of, the same for each: the
+  /// first two kinds of thing in them, through the boxes that only hold
+  /// others (`IconText`).
+  String? _madeOf(List<Ref> g, String base) {
+    const boxes = {'block', 'frame', 'card', 'wrap', 'row', 'column', 'grid', 'group'};
+    final own = base.toLowerCase();
+    String? of(Node n) {
+      final kinds = <String>[];
+      void walk(Node m) {
+        if (m.kids.any((k) => k is Run && k.text.trim().isNotEmpty) && !kinds.contains('text')) kinds.add('text');
+        for (final k in m.elementKids) {
+          if (kinds.length >= 2) return;
+          if (k.pseudo != null) continue;
+          final r = _role(k);
+          if (boxes.contains(r)) {
+            walk(k);
+          } else if (!kinds.contains(r) && !own.contains(r.toLowerCase())) {
+            kinds.add(r);
+          }
+        }
+      }
+
+      walk(n);
+      return kinds.isEmpty ? null : kinds.take(2).map(_cap).join();
+    }
+
+    final words = {
+      for (final r in g)
+        if (_refNode[r] case final n?) of(n),
+    };
+    if (words.length != 1 || words.single == null) return null;
+    final w = words.single!;
+    return w.length > 24 ? null : w;
+  }
+
+  /// What the page's author calls an element: its class or id, else its
+  /// layer-name. Not its label, heading or text, which an edit to the
+  /// words would change.
+  String? _stableName(Node n) => _structName(n) ?? _words(n.name);
+
+  /// An element's first class that says what it is, else its id.
+  String? _structName(Node n) {
+    for (final c in (n.attrs['class'] ?? '').trim().split(RegExp(r'\s+'))) {
+      if (c.isNotEmpty && !_isUtility(c)) {
+        if (_words(c) case final w?) return w;
+      }
+    }
+    return _words(n.attrs['id']);
+  }
+
+  /// A class name the group's uses share: their layer-names' common
+  /// leading words, else the first use's.
+  String _common(List<Ref> g) {
+    final words = [for (final r in g) RegExp(r'[A-Z][a-z0-9]*|[0-9]+').allMatches(r.hint).map((m) => m[0]!).toList()];
+    var n = 0;
+    while (n < words.first.length && words.every((w) => w.length > n && w[n] == words.first[n])) {
+      n++;
+    }
+    var out = words.first.take(n).join();
+    if (out.isEmpty) {
+      // The words they end on, where they begin differently.
+      var m = 0;
+      while (m < words.first.length &&
+          words.every((w) => w.length > m && w[w.length - 1 - m] == words.first[words.first.length - 1 - m])) {
+        m++;
+      }
+      out = words.first.skip(words.first.length - m).join();
+    }
+    return RegExp(r'^[0-9]').hasMatch(out) ? '' : out;
+  }
+
+  /// Widgets nested in one build method: a use of a private widget counts
+  /// one.
+  int _buildDepth(X x) => switch (x) {
+    Ref r => r.call != null ? 1 : _buildDepth(r.body),
+    Pick p => p.runs.fold(0, (m, r) => math.max(m, _buildDepth(r.$2))),
+    Cond c => _buildDepth(c.item),
+    ForX f => _buildDepth(f.body),
+    Named nm => _buildDepth(nm.inner),
+    ListX l => l.items.fold(0, (m, i) => math.max(m, _buildDepth(i))),
+    Fn f => _buildDepth(f.body),
+    Sel s => math.max(_buildDepth(s.on), _buildDepth(s.off)),
+    Call c =>
+      1 +
+          [
+            for (final e in c.named.entries)
+              if (e.key == 'child' || e.key == 'children' || e.value is Fn) e.value,
+          ].fold(0, (m, i) => math.max(m, _buildDepth(i))),
+    _ => 0,
+  };
+
+  /// The most nodes a candidate's subtree may come to, spelled out as
+  /// [_walk] reads it, for its shape to be compared with others'.
+  static const _shapeCap = 2000000;
+
+  /// How many nodes [x] comes to with every Ref spelled out where it
+  /// stands, as [_walk] reads it, counted once a node into [memo]; it stops
+  /// counting past twice [_shapeCap].
+  int _expanded(X x, Expando<int> memo) {
+    if (memo[x] case final n?) return n;
+    int sum(Iterable<X> xs) => xs.fold(1, (a, k) => math.min(a + _expanded(k, memo), 2 * _shapeCap));
+    final n = switch (x) {
+      Tok t when t.kind == 'd' || t.kind == 'p' => sum([t.value]),
+      Call c => sum([...c.pos, ...c.named.values]),
+      ListX l => sum(l.items),
+      Named nm => sum([nm.inner]),
+      Ref r => sum([r.body]),
+      Fn f => sum([f.body]),
+      Then t => sum([t.target]),
+      Pick p => sum([for (final run in p.runs) run.$2]),
+      Cond c => sum([c.item]),
+      ForX f => sum([if (f.data != null) f.data!, f.body]),
+      RecordX r => sum([for (final (_, v) in r.fields) v]),
+      _ => 1,
+    };
+    return memo[x] = n;
+  }
+
+  static final _colorLit = RegExp(r'^Color\(0x[0-9A-Fa-f]{8}\)$');
+
+  /// While [_walk] reads a use: the owners of states it names, in the order
+  /// it names them. Two uses that differ in which element owns a state they
+  /// read are one widget, the owner a parameter.
+  Map<String, int>? _slots;
+
+  /// While [_walk] reads a branch of a [Sel] that is another use's: its
+  /// owners of states by this use's names ([Sel.renames]).
+  Map<String, String>? _renames;
+
+  /// The parameter an owner of states is, named for its kind of element:
+  /// `tab2` is a `tabId`, `e7::after` (`--keys`) an `afterId`.
+  static String _ownerParam(String name) {
+    final pseudo = RegExp(r'::([a-z-]+)$').firstMatch(name)?[1];
+    final base = name.replaceFirst(RegExp(r'::[a-z-]+$'), '');
+    final words = [
+      if (!RegExp(r'^e\d+$').hasMatch(base)) base.replaceFirst(RegExp(r'\d+$'), ''),
+      ?pseudo,
+    ].join(' ').replaceAll(RegExp(r'[^A-Za-z0-9]+'), ' ').trim().split(' ').where((w) => w.isNotEmpty).toList();
+    final camel = [
+      for (final (i, w) in words.indexed)
+        i == 0 ? w[0].toLowerCase() + w.substring(1) : w[0].toUpperCase() + w.substring(1),
+    ].join();
+    return RegExp(r'^[a-z]').hasMatch(camel) ? '${camel}Id' : 'id';
+  }
+
+  /// Holders passed to `context.stateOf(holder, ...)` during lowering (including
+  /// `_holderOf` `_mergeOwner` fallbacks such as ancestor-scaled descendants).
+  final Set<String> _stateHolders = {};
+
+  /// The elements states name, by their names in state keys: the owners of
+  /// states and the elements whose values and transitions they change.
+  late final Set<String> _ownerSet = {
+    for (final id in _owned.keys) _so(id),
+    for (final ids in page.stateIndex.values)
+      for (final id in ids) _so(id),
+  };
+
+  bool _isStateOwner(String name) => _ownerSet.contains(name) || _stateHolders.contains(name);
+
+  /// [code] with each owner of states its strings name as its slot in the
+  /// use [_walk] reads, a leaf of [leaves] where the use names it first.
+  String _ownedSig(String code, List<_Leaf> leaves) {
+    final slots = _slots;
+    if (slots == null || !code.contains("'")) return code;
+    String slot(String name) =>
+        '⟨${slots.putIfAbsent(name, () {
+          leaves.add(
+            _Leaf(
+              Lit(str(name)),
+              'owner:$name',
+              'String',
+              _ownerParam(name),
+              owner: name,
+              at: _leafAt(),
+              label: _linkLabel(),
+            ),
+          );
+          return slots.length;
+        })}⟩';
+    final renames = _renames ?? const {};
+    return code.replaceAllMapped(RegExp(r"'([^'\\$]*)'"), (m) {
+      final body = m[1]!;
+      if (_isStateOwner(body)) return slot(renames[body] ?? body);
+      final parts = body.split(' ');
+      var hit = false;
+      for (var i = 0; i < parts.length; i++) {
+        if (ownerOf(parts[i]) case (final name, final at) when _isStateOwner(name)) {
+          parts[i] =
+              '${parts[i].substring(0, at)}${slot(renames[name] ?? name)}${parts[i].substring(at + name.length)}';
+          hit = true;
+        }
+      }
+      return hit ? "'${parts.join(' ')}'" : m[0]!;
+    });
+  }
+
+  /// The shape of [x] into [sig], and its leaves that may differ between
+  /// uses of one widget into [leaves]: text, element ids, pictures, svg
+  /// markup and colours.
+  /// Whether [_walk] is in what the dark scheme gives.
+  bool _darkSide = false;
+
+  /// Names for a parameter of a [role] others take too, the first free one
+  /// wins: for where it is in every use (`priceText`), what it paints
+  /// (`borderColor`), both, or two places.
+  Iterable<String> _paramNames(List<_Leaf> uses, String role) sync* {
+    final low = role.toLowerCase();
+    final first = uses.first;
+    final at = [
+      for (final (d, w) in first.at.indexed)
+        if (!low.contains(w.toLowerCase()) && uses.every((u) => u.at.length > d && u.at[d] == w)) w,
+    ];
+    final tail = role == 'text' ? '' : _cap(role);
+    final kind = first.kind;
+    if (first.label != null &&
+        first.label!.isNotEmpty &&
+        !low.contains(first.label!.toLowerCase()) &&
+        uses.every((u) => u.label == first.label)) {
+      yield '${first.label}$tail';
+    }
+    if (at.isNotEmpty) yield '${at[0]}$tail';
+    if (kind != null && !low.contains(kind.toLowerCase()) && uses.every((u) => u.kind == kind)) {
+      yield '$kind${_cap(role)}';
+      if (at.isNotEmpty) yield '${at[0]}${_cap(kind)}${_cap(role)}';
+    }
+    if (at.isNotEmpty && role == 'text' && !at[0].toLowerCase().contains('text')) {
+      yield '${at[0]}Text';
+    }
+    if (at.length > 1) yield '${at[1]}${_cap(at[0])}$tail';
+    if (at.length > 2) yield '${at[2]}${_cap(at[1])}${_cap(at[0])}$tail';
+  }
+
+  /// What a colour at [ctx] paints, where it says more than a colour:
+  /// `background`, `border`, `shadow`, the named argument's own word.
+  static String? _kindOf(String ctx) {
+    final dot = ctx.lastIndexOf('.');
+    final key = dot < 0 ? '' : ctx.substring(dot + 1);
+    final call = (dot < 0 ? ctx : ctx.substring(0, dot)).toLowerCase();
+    if (key.isNotEmpty && !const {'color', 'value', 'text', 'child', 'style'}.contains(key)) return _words(key);
+    if (call.contains('border')) return 'border';
+    if (call.contains('shadow')) return 'shadow';
+    if (call.contains('decoration') || call.contains('coloredbox') || call.contains('container')) return 'background';
+    if (call.contains('textstyle')) return 'text';
+    if (call.contains('svg') || call.contains('icon')) return 'icon';
+    return null;
+  }
+
+  /// The elements [_walk] is in, the nearest last.
+  final List<Node> _walkIn = [];
+
+  static const _semanticLeafTags = {
+    'h1': 'heading', 'h2': 'heading', 'h3': 'heading', 'h4': 'heading', 'h5': 'heading', 'h6': 'heading',
+    'figcaption': 'caption', 'strong': 'strong', 'b': 'strong', 'em': 'emphasis', 'i': 'emphasis',
+    'code': 'code', 'a': 'link', 'button': 'button', 'p': 'paragraph', 'time': 'time',
+    'label': 'label', 'small': 'note', 'blockquote': 'quote', 'dt': 'term', 'dd': 'detail',
+    'th': 'header', 'td': 'cell', 'li': 'item', 'summary': 'summary', 'legend': 'legend',
+    'img': 'image', 'svg': 'icon', 'cite': 'cite', 'abbr': 'abbr', 'mark': 'mark',
+  };
+
+  /// What a leaf's elements are, the nearest first and at most three: what
+  /// the page calls each, else its semantic HTML tag or [_role] where that
+  /// says more than a box.
+  List<String> _leafAt() {
+    final out = <String>[];
+    for (final n in _walkIn.reversed) {
+      final w = _leafWords.putIfAbsent(n, () {
+        final role = _role(n);
+        final w = _stableName(n) ?? _semanticLeafTags[n.tag] ?? (_boxRoles.contains(role) ? null : role);
+        final bare = w?.replaceFirst(RegExp(r'\d+$'), '');
+        return bare == null || bare.isEmpty ? null : bare[0].toLowerCase() + bare.substring(1);
+      });
+      if (w == null || out.contains(w)) continue;
+      out.add(w);
+      if (out.length == 3) break;
+    }
+    return out;
+  }
+
+  final Map<Node, String?> _leafWords = Map.identity();
+
+  static const _boxRoles = {'block', 'frame', 'row', 'column', 'wrap', 'grid', 'group', 'text', 'spacer'};
+
+  /// Names a widget's parameter may not take.
+  static const _reservedParams = {
+    'key', 'child', 'children', 'context', 'build', 'widget', 'styles', 'hashCode', 'runtimeType', 'toString', //
+    'abstract', 'as', 'assert', 'async', 'await', 'break', 'case', 'catch', 'class', 'const', 'continue',
+    'covariant', 'default', 'deferred', 'do', 'dynamic', 'else', 'enum', 'export', 'extends', 'extension',
+    'external', 'factory', 'false', 'final', 'finally', 'for', 'function', 'get', 'hide', 'if', 'implements',
+    'import', 'in', 'interface', 'is', 'late', 'library', 'mixin', 'new', 'null', 'of', 'on', 'operator',
+    'part', 'required', 'rethrow', 'return', 'set', 'show', 'static', 'super', 'switch', 'sync', 'this',
+    'throw', 'true', 'try', 'typedef', 'var', 'void', 'while', 'with', 'yield',
+  };
+
+  /// Constant accessible label of the nearest `<a>` or `<button>` ancestor for
+  /// naming invariant link URL parameters (`liveGalleryHref`, `sourceHref`).
+  String? _linkLabel() {
+    for (final n in _walkIn.reversed) {
+      if (n.tag == 'a' || n.tag == 'button') {
+        final raw = _few(_textOf(n));
+        if (raw == null) return null;
+        final w = _words(raw);
+        return w != null && w.isNotEmpty && !RegExp(r'\d+$').hasMatch(w) ? w : null;
+      }
+    }
+    return null;
+  }
+
+  void _walk(X x, StringBuffer sig, List<_Leaf> leaves, String ctx, [List<(X, String)>? names]) {
+    void leaf(X x, String key, String type, String role, {String? label}) {
+      sig.write('¤');
+      leaves.add(
+        _Leaf(
+          x,
+          key,
+          type,
+          _darkSide ? 'dark${role[0].toUpperCase()}${role.substring(1)}' : role,
+          at: _leafAt(),
+          kind: _kindOf(ctx),
+          label: label,
+        ),
+      );
+    }
+
+    switch (x) {
+      case Tap t:
+        // Under sourceShapeOnly, identical no-op taps (`() {}`) are invariant
+        // literals rather than per-instance parameters.
+        leaf(t, options.sourceShapeOnly ? 'tap:${t.args}' : 'tap:${t.id}:${t.args}', t.type, t.role);
+      case Lit l:
+        final c = l.code;
+        if (_colorLit.hasMatch(c)) {
+          leaf(l, c, 'Color', 'color');
+        } else if (c.startsWith("'") && (ctx == 'Text' || ctx == 'TextSpan.text' || ctx == 'InlineText')) {
+          leaf(l, c, 'String', 'text');
+        } else if (_ownedSig(c, leaves) case final owned when owned != c) {
+          sig.write(owned);
+        } else if (c.startsWith("'") && (ctx == 'Key' || ctx == 'StateOwner.id')) {
+          leaf(l, c, 'String', 'id');
+        } else if (c.startsWith("'") && ctx == 'pictures') {
+          leaf(l, c, 'String', 'picture');
+        } else if (c.startsWith("'") &&
+            (ctx == 'HtmlRequest.link.uri' || ctx == 'HtmlRequest.form.uri' || ctx == 'RouteScope.go')) {
+          leaf(l, c, 'String', ctx == 'RouteScope.go' ? 'route' : 'href', label: _linkLabel());
+        } else if (c.startsWith("'") && ctx == 'HtmlRequest.link.download') {
+          leaf(l, c, 'String', 'download', label: _linkLabel());
+        } else if (c.startsWith("'") && (ctx == 'HtmlRequest.link.target' || ctx == 'HtmlRequest.form.target')) {
+          leaf(l, c, 'String', 'target', label: _linkLabel());
+        } else if (c.startsWith("'") && ctx == 'HtmlLink.label') {
+          leaf(l, c, 'String', 'ariaLabel');
+        } else if (options.sourceShapeOnly &&
+            (ctx == 'Compressible.natural' || ctx == 'Compressible.naturalHeight') &&
+            double.tryParse(c) != null) {
+          leaf(l, c, 'double', ctx == 'Compressible.natural' ? 'naturalWidth' : 'naturalHeight');
+        } else if (ctx == 'StateOwner.localToggle' && (c == 'true' || c == 'false')) {
+          leaf(l, c, 'bool', 'initialChecked');
+        } else if (ctx == 'SvgPicture.string' && RegExp(r'^_svg\d+$').hasMatch(c)) {
+          leaf(l, c, 'String', 'svg');
+        } else {
+          sig.write(c);
+        }
+      case Tok t:
+        if (t.kind == 'c') {
+          leaf(t, t.key, 'Color', 'color');
+        } else if (t.kind == 't' && t.key.startsWith('TextStyle(')) {
+          leaf(t, t.key, 'TextStyle', 'style');
+        } else if (t.kind == 'd' || t.kind == 'p') {
+          // A shared decoration or inset is its structure here: the colours
+          // in it may differ between uses of one widget.
+          _walk(t.value, sig, leaves, ctx, names);
+        } else {
+          sig
+            ..write('T{')
+            ..write(t.key)
+            ..write('}');
+        }
+      case Sel s:
+        sig.write('?(');
+        leaf(s.flag, s.flag.render(false), 'bool', s.attr);
+        // The other use's branch with its owners of states named as this
+        // use's are.
+        void side(X x, bool other) {
+          final prev = _renames;
+          if (other && s.renames.isNotEmpty) {
+            _renames = {...?prev, for (final e in s.renames.entries) e.key: prev?[e.value] ?? e.value};
+          }
+          _walk(x, sig, leaves, ctx, names);
+          _renames = prev;
+        }
+
+        side(s.on, s.otherOn);
+        sig.write(':');
+        side(s.off, !s.otherOn);
+        sig.write(')');
+      case Call c when c.name == darkScheme:
+        // What the dark scheme gives is named for it: `darkColor`.
+        sig.write('dark(');
+        _walk(c.pos[0], sig, leaves, ctx, names);
+        sig.write(':');
+        final prev = _darkSide;
+        _darkSide = true;
+        _walk(c.pos[1], sig, leaves, ctx, names);
+        _darkSide = prev;
+        sig.write(')');
+      case Call c when options.sourceShapeOnly && c.name == 'Size' && ctx == 'SnappedPicture.natural' && c.k:
+        leaf(c, _exprKey(c), 'Size', 'naturalSize');
+      case Call c when _insetSides(c) != null:
+        // An inset by its sides, whichever constructor writes it: an edit
+        // to a side changes its numbers, never its shape.
+        sig.write('‹${_insetSides(c)!.join(',')}›');
+      case Call c:
+        final pushed = c.sourceNode is Node;
+        if (pushed) _walkIn.add(c.sourceNode! as Node);
+        sig
+          ..write(c.name)
+          ..write('(');
+        for (final p in c.pos) {
+          _walk(p, sig, leaves, c.name, names);
+          sig.write(',');
+        }
+        for (final e in c.named.entries) {
+          sig
+            ..write(e.key)
+            ..write(':');
+          _walk(e.value, sig, leaves, '${c.name}.${e.key}', names);
+          sig.write(',');
+        }
+        sig.write(')');
+        if (pushed) _walkIn.removeLast();
+      case ListX l:
+        sig.write(l is MapX ? '{${l.keys.map((k) => _ownedSig(str(k), leaves)).join('|')}' : '[');
+        for (final i in l.items) {
+          _walk(i, sig, leaves, ctx, names);
+          sig.write(',');
+        }
+        sig.write(']');
+      case Named nm:
+        // A comment is not the shape: uses that differ in it are one widget.
+        sig.write('//');
+        names?.add((nm, nm.name));
+        _walk(nm.inner, sig, leaves, ctx, names);
+      case Ref r:
+        sig.write('R(');
+        if (r.name != null) names?.add((r, r.name!));
+        final n = _refNode[r];
+        if (n != null) _walkIn.add(n);
+        _walk(r.body, sig, leaves, ctx, names);
+        if (n != null) _walkIn.removeLast();
+        sig.write(')');
+      case Fn f:
+        sig
+          ..write('Fn(')
+          ..write(f.params)
+          ..write(')');
+        _walk(f.body, sig, leaves, ctx, names);
+      case Then t:
+        _walk(t.target, sig, leaves, ctx, names);
+        sig.write(_ownedSig(t.suffix, leaves));
+      case Param p:
+        sig.write(p.name);
+      case Pick p:
+        // Under sourceShapeOnly, collect leaves across responsive runs so
+        // repeated responsive components unify cleanly (verified by the
+        // expansion oracle). Legacy mode keeps leaves baked into the shape.
+        sig.write('P[');
+        for (final (from, v) in p.runs) {
+          sig.write('$from:');
+          if (options.sourceShapeOnly) {
+            _walk(v, sig, leaves, ctx, names);
+          } else {
+            final inner = <_Leaf>[];
+            _walk(v, sig, inner, ctx);
+            sig.write(inner.map((l) => l.key).join(';'));
+          }
+          sig.write(',');
+        }
+        sig.write(']');
+      case Cond c:
+        sig
+          ..write('C(')
+          ..write(_ownedSig(c.test, leaves))
+          ..write(')');
+        _walk(c.item, sig, leaves, ctx, names);
+      case ForX f:
+        sig
+          ..write('F(')
+          ..write(f.count ?? f.binder)
+          ..write(')');
+        if (f.data != null) _walk(f.data!, sig, leaves, ctx, names);
+        _walk(f.body, sig, leaves, ctx, names);
+      case RecordX r:
+        sig.write('(');
+        for (final (k, v) in r.fields) {
+          sig
+            ..write(k)
+            ..write(':');
+          _walk(v, sig, leaves, ctx, names);
+          sig.write(',');
+        }
+        sig.write(')');
+    }
+  }
+
+  String _renderDataDecl(_DataDecl d, {_StyleSheet? sheet}) {
+    if (sheet == null) return d.render();
+    final ctx = _StyleSheet._cleanCtx(d.name);
+    final rendered = [for (final item in d.items) sheet.rewrite(item, ctx: ctx).render(true)];
+    return 'const ${d.name} = <${d.elementType}>[${rendered.join(', ')},];';
+  }
+
+  static String _alphaSuffix(int index) {
+    if (index == 1) return 'Alt';
+    var n = index - 1;
+    final chars = <int>[];
+    while (n > 0) {
+      chars.add(97 + (n % 26));
+      n ~/= 26;
+    }
+    final raw = String.fromCharCodes(chars.reversed);
+    return raw[0].toUpperCase() + raw.substring(1);
+  }
+
+  /// Splits `readSizeOnceBlock` into `(sizeLocals, body, hoistedLocals)` so the
+  /// screen root can place `sizeLocals` at the top of `build` and keep
+  /// state-reading hoisted widget locals inside `CssStates(child: Builder(...))`.
+  static (List<String>, String, List<String>) _readSizeOnceSplit(List<(String, String)> hoisted, String body) {
+    final (all, ret) = readSizeOnceBlock(hoisted, body);
+    final nSize = all.length - hoisted.length;
+    return (all.sublist(0, nSize), ret, all.sublist(nSize));
+  }
+
+  /// Renders [root], hoisting any unextracted [Ref] (`call == null`) shared
+  /// across `>= 2` sites in this lexical scope (e.g. both sides of a responsive
+  /// `width >= X` `bandFork`) into a single `final <name> = ...;` local.
+  (List<(String, String)>, String) _renderWithHoistedLocals(
+    X root, {
+    required Set<String> reserved,
+    _StyleSheet? sheet,
+    String ctx = '',
+    Map<X, X>? subst,
+    Map<String, String>? owners,
+  }) {
+    final counts = Map<Ref, int>.identity();
+    final postOrder = <Ref>[];
+
+    void scan(X x) {
+      switch (x) {
+        case Ref r:
+          if (r.call != null) {
+            scan(r.call!);
+            return;
+          }
+          if (r.pinned) {
+            scan(r.body);
+            return;
+          }
+          final prev = counts[r];
+          if (prev != null) {
+            counts[r] = prev + 1;
+            return; // Stop: don't over-count inner Refs of an already-shared Ref.
+          }
+          counts[r] = 1;
+          scan(r.body);
+          postOrder.add(r);
+        case Fn _ || ForX _:
+          return; // Separate lexical scope (`builder: (context) =>` or loop binder).
+        case Call c:
+          c.pos.forEach(scan);
+          c.named.values.forEach(scan);
+        case MapX m:
+          m.items.forEach(scan);
+        case ListX l:
+          l.items.forEach(scan);
+        case RecordX r:
+          for (final (_, v) in r.fields) {
+            scan(v);
+          }
+        case Named nm:
+          scan(nm.inner);
+        case Then t:
+          scan(t.target);
+        case Pick p:
+          for (final (_, v) in p.runs) {
+            scan(v);
+          }
+        case Cond c:
+          scan(c.item);
+        case Lit _ || Tok _ || Param _ || Tap _:
+          return;
+      }
+    }
+
+    scan(root);
+    final shared = [
+      for (final r in postOrder)
+        if (counts[r]! >= 2 && _widgets(r.body) >= 3) r,
+    ];
+    final usedNames = Set<String>.from(reserved)..addAll(_reservedParams);
+
+    bool hasSharedRefsInScope(X bodyRoot) {
+      final innerCounts = Map<Ref, int>.identity();
+      var found = false;
+      void scanInner(X x) {
+        if (found) return;
+        switch (x) {
+          case Ref r:
+            if (r.call != null) {
+              scanInner(r.call!);
+              return;
+            }
+            if (r.pinned) {
+              scanInner(r.body);
+              return;
+            }
+            final prev = innerCounts[r];
+            if (prev != null) {
+              if (_widgets(r.body) >= 3) found = true;
+              return;
+            }
+            innerCounts[r] = 1;
+            scanInner(r.body);
+          case Fn _ || ForX _:
+            return;
+          case Call c:
+            c.pos.forEach(scanInner);
+            c.named.values.forEach(scanInner);
+          case MapX m:
+            m.items.forEach(scanInner);
+          case ListX l:
+            l.items.forEach(scanInner);
+          case RecordX r:
+            for (final (_, v) in r.fields) {
+              scanInner(v);
+            }
+          case Named nm:
+            scanInner(nm.inner);
+          case Then t:
+            scanInner(t.target);
+          case Pick p:
+            for (final (_, v) in p.runs) {
+              scanInner(v);
+            }
+          case Cond c:
+            scanInner(c.item);
+          case Lit _ || Tok _ || Param _ || Tap _:
+            return;
+        }
+      }
+
+      scanInner(bodyRoot);
+      return found;
+    }
+
+    X hoistBuilderFns(X x, Map<X, X> activeSubst) {
+      if (activeSubst.containsKey(x)) return x;
+      switch (x) {
+        case Sel s:
+          final on = hoistBuilderFns(s.on, activeSubst), off = hoistBuilderFns(s.off, activeSubst);
+          return identical(on, s.on) && identical(off, s.off)
+              ? s
+              : Sel(s.attr, s.flag, on, off, renames: s.renames, otherOn: s.otherOn);
+        case Call c:
+          var diff = false;
+          final pos = [
+            for (final p in c.pos)
+              () {
+                final np = hoistBuilderFns(p, activeSubst);
+                if (!identical(np, p)) diff = true;
+                return np;
+              }(),
+          ];
+          final named = <String, X>{};
+          for (final e in c.named.entries) {
+            final v = e.value;
+            if (e.key == 'builder' && v is Fn && !activeSubst.containsKey(v)) {
+              if (hasSharedRefsInScope(v.body)) {
+                final fnParams = {
+                  for (final p in v.params.split(','))
+                    if (p.trim().isNotEmpty && p.trim() != '_') p.trim(),
+                };
+                final (innerLocals, innerBody) = _renderWithHoistedLocals(
+                  v.body,
+                  reserved: {...usedNames, ...fnParams},
+                  sheet: sheet,
+                  ctx: ctx,
+                  subst: activeSubst,
+                  owners: owners,
+                );
+                if (innerLocals.isNotEmpty) {
+                  final stmts = [for (final (k, rhs) in innerLocals) 'final $k = $rhs;'];
+                  named[e.key] = Lit('(${v.params}) { ${stmts.join(' ')} return $innerBody; }', k: false);
+                  diff = true;
+                  continue;
+                }
+              }
+              final nb = hoistBuilderFns(v.body, activeSubst);
+              if (!identical(nb, v.body)) {
+                named[e.key] = Fn(v.params, nb);
+                diff = true;
+                continue;
+              }
+              named[e.key] = v;
+              continue;
+            }
+            final nv = hoistBuilderFns(v, activeSubst);
+            if (!identical(nv, v)) diff = true;
+            named[e.key] = nv;
+          }
+          return diff ? (Call(c.name, pos: pos, named: named, ctorConst: c.ctorConst)..why = c.why) : c;
+        case MapX m:
+          var diff = false;
+          final items = [
+            for (final i in m.items)
+              () {
+                final ni = hoistBuilderFns(i, activeSubst);
+                if (!identical(ni, i)) diff = true;
+                return ni;
+              }(),
+          ];
+          return diff ? MapX(m.keys, items) : m;
+        case TypedListX tl:
+          var diff = false;
+          final items = [
+            for (final i in tl.items)
+              () {
+                final ni = hoistBuilderFns(i, activeSubst);
+                if (!identical(ni, i)) diff = true;
+                return ni;
+              }(),
+          ];
+          return diff ? TypedListX(tl.elementType, items) : tl;
+        case ListX l:
+          var diff = false;
+          final items = [
+            for (final i in l.items)
+              () {
+                final ni = hoistBuilderFns(i, activeSubst);
+                if (!identical(ni, i)) diff = true;
+                return ni;
+              }(),
+          ];
+          return diff ? ListX(items) : l;
+        case Named nm:
+          final ni = hoistBuilderFns(nm.inner, activeSubst);
+          return identical(ni, nm.inner) ? nm : Named(nm.name, ni);
+        case Fn f:
+          final nb = hoistBuilderFns(f.body, activeSubst);
+          return identical(nb, f.body) ? f : Fn(f.params, nb);
+        case Then t:
+          final nt = hoistBuilderFns(t.target, activeSubst);
+          return identical(nt, t.target) ? t : Then(nt, t.suffix);
+        case Pick p:
+          var diff = false;
+          final runs = [
+            for (final (bp, v) in p.runs)
+              () {
+                final nv = hoistBuilderFns(v, activeSubst);
+                if (!identical(nv, v)) diff = true;
+                return (bp, nv);
+              }(),
+          ];
+          return diff ? Pick(runs, p.tokens) : p;
+        case Cond c:
+          final ni = hoistBuilderFns(c.item, activeSubst);
+          return identical(ni, c.item) ? c : Cond(c.test, ni);
+        case Ref r:
+          if (r.call != null) return r;
+          final nb = hoistBuilderFns(r.body, activeSubst);
+          return identical(nb, r.body)
+              ? r
+              : Ref(
+                  nb,
+                  hint: r.hint,
+                  forced: r.forced,
+                  name: r.name,
+                  id: r.id,
+                  extractable: r.extractable,
+                  pinned: r.pinned,
+                );
+        default:
+          return x;
+      }
+    }
+
+    final activeSubst = Map<X, X>.identity();
+    if (subst != null) activeSubst.addAll(subst);
+    if (shared.isEmpty) {
+      final prepared = hoistBuilderFns(root, activeSubst);
+      final rewritten = sheet == null
+          ? prepared
+          : sheet.rewrite(prepared, ctx: ctx, subst: subst, owners: owners);
+      return (const [], rewritten.render(false));
+    }
+    String claimLocal(Ref r) {
+      final raw = (r.name ?? r.hint).replaceAll(RegExp(r'[^A-Za-z0-9]+'), ' ').trim();
+      final words = raw.split(RegExp(r'\s+')).where((w) => w.isNotEmpty).toList();
+      var base = words.isEmpty
+          ? 'section'
+          : [
+              words.first.toLowerCase(),
+              for (final w in words.skip(1)) w[0].toUpperCase() + w.substring(1).toLowerCase(),
+            ].join();
+      base = base.replaceFirst(RegExp(r'\d+$'), '');
+      if (base.isEmpty || !RegExp(r'^[a-z]').hasMatch(base)) base = 'section';
+      if (base.length > 26) base = base.substring(0, 26);
+      var cand = base;
+      for (var s = 1; usedNames.contains(cand) || tokens.isTaken(cand); s++) {
+        cand = '$base${_alphaSuffix(s)}';
+      }
+      usedNames.add(cand);
+      return cand;
+    }
+
+    final prevSubst = X.subst;
+    X.subst = activeSubst;
+    final hoisted = <(String, String)>[];
+    try {
+      for (final r in shared) {
+        final localName = claimLocal(r);
+        final localCtx = _StyleSheet._cleanCtx(r.name ?? r.hint);
+        final preparedLocal = hoistBuilderFns(r.body, activeSubst);
+        final localNode = sheet == null
+            ? preparedLocal
+            : sheet.rewrite(
+                preparedLocal,
+                ctx: localCtx.isEmpty ? ctx : localCtx,
+                subst: activeSubst,
+                owners: owners,
+              );
+        hoisted.add((localName, localNode.render(false)));
+        activeSubst[r] = Param(localName);
+      }
+      final preparedRoot = hoistBuilderFns(root, activeSubst);
+      final bodyNode = sheet == null
+          ? preparedRoot
+          : sheet.rewrite(preparedRoot, ctx: ctx, subst: activeSubst, owners: owners);
+      return (hoisted, bodyNode.render(false));
+    } finally {
+      X.subst = prevSubst;
+    }
+  }
+
+  /// Inlines trivial single-use, zero-parameter, stateless private widget
+  /// wrappers (<= 3 widget calls, no responsive/state branching) so tiny
+  /// 1-line indirections like `HtmlAnchorTarget(child: _ProjectLink())` don't
+  /// emit dedicated 8-line classes.
+  bool _usesInteractHelper = false;
+  bool _usesFocusWithinHelper = false;
+  bool _usesFocusStateHelper = false;
+
+  static const _interactHelperSource = '''
+class _Interact extends StatefulWidget {
+  const _Interact({this.cursor = MouseCursor.defer, required this.builder});
+
+  final MouseCursor cursor;
+  final Widget Function(BuildContext context, bool hovered, bool pressed) builder;
+
+  @override
+  State<_Interact> createState() => _InteractState();
+}
+
+class _InteractState extends State<_Interact> {
+  var _hovered = false;
+  var _pressed = false;
+
+  @override
+  Widget build(BuildContext context) {
+    return MouseRegion(
+      cursor: widget.cursor,
+      opaque: false,
+      onEnter: (_) => setState(() => _hovered = true),
+      onExit: (_) => setState(() => _hovered = false),
+      child: Listener(
+        behavior: .translucent,
+        onPointerDown: (_) => setState(() => _pressed = true),
+        onPointerUp: (_) => setState(() => _pressed = false),
+        onPointerCancel: (_) => setState(() => _pressed = false),
+        child: widget.builder(context, _hovered, _pressed),
+      ),
+    );
+  }
+}''';
+
+  static const _focusWithinHelperSource = '''
+class _FocusWithin extends StatefulWidget {
+  const _FocusWithin({required this.builder});
+
+  final Widget Function(BuildContext context, bool focusWithin) builder;
+
+  @override
+  State<_FocusWithin> createState() => _FocusWithinState();
+}
+
+class _FocusWithinState extends State<_FocusWithin> {
+  var _focusWithin = false;
+
+  @override
+  Widget build(BuildContext context) {
+    return Focus(
+      canRequestFocus: false,
+      skipTraversal: true,
+      onFocusChange: (hasFocus) => setState(() => _focusWithin = hasFocus),
+      child: widget.builder(context, _focusWithin),
+    );
+  }
+}''';
+
+  static const _focusStateHelperSource = '''
+class _FocusState extends StatefulWidget {
+  const _FocusState({required this.builder});
+
+  final Widget Function(BuildContext context, bool focused, bool focusVisible) builder;
+
+  @override
+  State<_FocusState> createState() => _FocusStateState();
+}
+
+class _FocusStateState extends State<_FocusState> {
+  var _focused = false;
+  var _focusVisible = false;
+
+  @override
+  Widget build(BuildContext context) {
+    return Focus(
+      onFocusChange: (hasFocus) => setState(() {
+        _focused = hasFocus;
+        _focusVisible = hasFocus && FocusManager.instance.highlightMode == FocusHighlightMode.traditional;
+      }),
+      child: widget.builder(context, _focused, _focusVisible),
+    );
+  }
+}''';
+
+  /// Consolidates pure hover/press/focus/focus-visible/focus-within local
+  /// [StatefulWidget] slots (from both `_lowerLocalStatefulWidgets` and
+  /// `_eliminateCssStates`) into shared `_Interact`, `_FocusWithin`, and
+  /// `_FocusState` helpers when >= 2 widgets use them.
+  void _collapseHoverPressWidgets() {
+    final hpFieldRx = RegExp(r'^_(?:hovered|pressed|focusWithin|focused|focusVisible)(?:[A-Z][a-z]*|\d+)?$');
+    final setterRx = RegExp(
+      r'^\(_\)\s*=>\s*setState\(\(\)\s*=>\s*(_(?:hovered|pressed)(?:[A-Z][a-z]*|\d+)?)\s*=\s*(true|false)\)$',
+    );
+    final fwSetterRx = RegExp(
+      r'^\(hasFocus\)\s*(?:=>\s*setState\(\(\)\s*=>\s*(_focusWithin(?:[A-Z][a-z]*|\d+)?)\s*=\s*hasFocus\)|\{\s*setState\(\(\)\s*=>\s*(_focusWithin(?:[A-Z][a-z]*|\d+)?)\s*=\s*hasFocus;\s*\})$',
+    );
+    final focusOnlyRx = RegExp(
+      r'^\(hasFocus\)\s*(?:=>|\{)\s*setState\(\(\)\s*=>\s*(_focused(?:[A-Z][a-z]*|\d+)?)\s*=\s*hasFocus\)\s*;?\s*\}?$',
+    );
+    final focusVisOnlyRx = RegExp(
+      r'^\(hasFocus\)\s*(?:=>|\{)\s*setState\(\(\)\s*=>\s*(_focusVisible(?:[A-Z][a-z]*|\d+)?)\s*=\s*hasFocus\s*&&\s*FocusManager\.instance\.highlightMode\s*==\s*FocusHighlightMode\.traditional\)\s*;?\s*\}?$',
+    );
+    final focusBothRx = RegExp(
+      r'^\(hasFocus\)\s*(?:=>|\{)\s*setState\(\(\)\s*\{\s*(_focused(?:[A-Z][a-z]*|\d+)?)\s*=\s*hasFocus;\s*(_focusVisible(?:[A-Z][a-z]*|\d+)?)\s*=\s*hasFocus\s*&&\s*FocusManager\.instance\.highlightMode\s*==\s*FocusHighlightMode\.traditional;\s*\}\)\s*;?\s*\}?$',
+    );
+
+    bool isPureSlot(_LocalStateSlot s) =>
+        !s.needsFocusNode && s.toggleAtom == null && (s.hover || s.press || s.focusWithin || s.focus || s.focusVisible);
+
+    bool isPureDisclosure(_LocalDisclosureSlot dis) =>
+        !dis.isLate && dis.initialExpr == 'false' && hpFieldRx.hasMatch(dis.fieldName);
+
+    bool isPureDef(_Def d) =>
+        d.localGroups.isEmpty &&
+        (d.localStates.isNotEmpty || d.localDisclosures.isNotEmpty) &&
+        d.localStates.every(isPureSlot) &&
+        d.localDisclosures.every(isPureDisclosure);
+
+    final eligible = [for (final d in _defs) if (isPureDef(d)) d];
+    if (eligible.length < 3) return;
+
+    String? exactSetterField(X? fn, Set<String> pool, bool expected) {
+      if (fn == null) return null;
+      final m = setterRx.firstMatch(fn.render(false).trim());
+      if (m == null) return null;
+      final field = m[1]!;
+      if ((m[2] == 'true') != expected || !pool.contains(field)) return null;
+      return field;
+    }
+
+    String? exactFocusWithinField(X? fn, Set<String> pool) {
+      if (fn == null) return null;
+      final m = fwSetterRx.firstMatch(fn.render(false).trim());
+      if (m == null) return null;
+      final field = (m[1] ?? m[2])!;
+      return pool.contains(field) ? field : null;
+    }
+
+    ({String? focused, String? focusVisible})? exactFocusStateFields(
+      X? fn,
+      Set<String> focusPool,
+      Set<String> focusVisPool,
+    ) {
+      if (fn == null) return null;
+      final code = fn.render(false).replaceAll(RegExp(r'\s+'), ' ').trim();
+      if (focusBothRx.firstMatch(code) case final m?) {
+        final f = m[1]!, fv = m[2]!;
+        if (focusPool.contains(f) && focusVisPool.contains(fv)) return (focused: f, focusVisible: fv);
+      }
+      if (focusVisOnlyRx.firstMatch(code) case final m?) {
+        final fv = m[1]!;
+        if (focusVisPool.contains(fv)) return (focused: null, focusVisible: fv);
+      }
+      if (focusOnlyRx.firstMatch(code) case final m?) {
+        final f = m[1]!;
+        if (focusPool.contains(f)) return (focused: f, focusVisible: null);
+      }
+      return null;
+    }
+
+    bool mentionsField(X x, RegExp rx) {
+      switch (x) {
+        case Lit l:
+          return rx.hasMatch(l.code);
+        case Param p:
+          return rx.hasMatch(p.name);
+        case Ref r:
+          return mentionsField(r.call ?? r.body, rx);
+        case Sel s:
+          return mentionsField(s.flag, rx) || mentionsField(s.on, rx) || mentionsField(s.off, rx);
+        case Call c:
+          return c.pos.any((e) => mentionsField(e, rx)) || c.named.values.any((e) => mentionsField(e, rx));
+        case ListX l:
+          return l.items.any((e) => mentionsField(e, rx));
+        case Named nm:
+          return mentionsField(nm.inner, rx);
+        case Fn f:
+          return mentionsField(f.body, rx);
+        case Then t:
+          return mentionsField(t.target, rx) || rx.hasMatch(t.suffix);
+        case Pick p:
+          return p.runs.any((r) => mentionsField(r.$2, rx));
+        case Cond c:
+          return rx.hasMatch(c.test) || mentionsField(c.item, rx);
+        case ForX f:
+          return (f.data != null && mentionsField(f.data!, rx)) || mentionsField(f.body, rx);
+        case RecordX r:
+          return r.fields.any((f) => mentionsField(f.$2, rx));
+        case Tap _ || Tok _:
+          return false;
+      }
+    }
+
+    Ref cloneRef(Ref r, {X? body, Call? call}) => Ref(
+      body ?? r.body,
+      hint: r.hint,
+      forced: r.forced,
+      name: r.name,
+      id: r.id,
+      extractable: r.extractable,
+      pinned: r.pinned,
+    )..call = call ?? r.call;
+
+    X renameRegex(X x, List<(RegExp, String)> replacements, Set<X> protected) {
+      if (protected.contains(x)) return x;
+      String ren(String s) {
+        var out = s;
+        for (final (rx, to) in replacements) {
+          out = out.replaceAll(rx, to);
+        }
+        return out;
+      }
+
+      switch (x) {
+        case Lit l:
+          final r = ren(l.code);
+          return r == l.code ? l : Lit(r, k: l.k);
+        case Param p:
+          final r = ren(p.name);
+          return r == p.name ? p : Param(r);
+        case Ref r:
+          if (r.call != null) {
+            final nc = renameRegex(r.call!, replacements, protected) as Call;
+            return identical(nc, r.call) ? r : cloneRef(r, call: nc);
+          } else {
+            final nb = renameRegex(r.body, replacements, protected);
+            return identical(nb, r.body) ? r : cloneRef(r, body: nb);
+          }
+        case Sel s:
+          final nf = renameRegex(s.flag, replacements, protected);
+          final no = renameRegex(s.on, replacements, protected);
+          final noff = renameRegex(s.off, replacements, protected);
+          if (identical(nf, s.flag) && identical(no, s.on) && identical(noff, s.off)) return s;
+          return Sel(s.attr, nf, no, noff, renames: s.renames, otherOn: s.otherOn);
+        case Call c:
+          var diff = false;
+          final pos = [
+            for (final p in c.pos)
+              () {
+                final np = renameRegex(p, replacements, protected);
+                if (!identical(np, p)) diff = true;
+                return np;
+              }(),
+          ];
+          final named = <String, X>{};
+          for (final e in c.named.entries) {
+            final nv = renameRegex(e.value, replacements, protected);
+            if (!identical(nv, e.value)) diff = true;
+            named[e.key] = nv;
+          }
+          return diff ? (Call(c.name, pos: pos, named: named, ctorConst: c.ctorConst)..why = c.why) : c;
+        case MapX m:
+          var diff = false;
+          final items = [
+            for (final i in m.items)
+              () {
+                final ni = renameRegex(i, replacements, protected);
+                if (!identical(ni, i)) diff = true;
+                return ni;
+              }(),
+          ];
+          return diff ? MapX(m.keys, items) : m;
+        case TypedListX tl:
+          var diff = false;
+          final items = [
+            for (final i in tl.items)
+              () {
+                final ni = renameRegex(i, replacements, protected);
+                if (!identical(ni, i)) diff = true;
+                return ni;
+              }(),
+          ];
+          return diff ? TypedListX(tl.elementType, items) : tl;
+        case ListX l:
+          var diff = false;
+          final items = [
+            for (final i in l.items)
+              () {
+                final ni = renameRegex(i, replacements, protected);
+                if (!identical(ni, i)) diff = true;
+                return ni;
+              }(),
+          ];
+          return diff ? ListX(items) : l;
+        case Named nm:
+          final ni = renameRegex(nm.inner, replacements, protected);
+          return identical(ni, nm.inner) ? nm : Named(nm.name, ni);
+        case Fn f:
+          final nb = renameRegex(f.body, replacements, protected);
+          return identical(nb, f.body) ? f : Fn(f.params, nb);
+        case Then t:
+          final nt = renameRegex(t.target, replacements, protected);
+          final ns = ren(t.suffix);
+          return identical(nt, t.target) && ns == t.suffix ? t : Then(nt, ns);
+        case Pick p:
+          var diff = false;
+          final runs = [
+            for (final (bp, v) in p.runs)
+              () {
+                final nv = renameRegex(v, replacements, protected);
+                if (!identical(nv, v)) diff = true;
+                return (bp, nv);
+              }(),
+          ];
+          return diff ? Pick(runs, p.tokens) : p;
+        case Cond c:
+          final nt = ren(c.test);
+          final ni = renameRegex(c.item, replacements, protected);
+          return nt == c.test && identical(ni, c.item) ? c : Cond(nt, ni);
+        case ForX f:
+          final nd = f.data == null ? null : renameRegex(f.data!, replacements, protected);
+          final nb = renameRegex(f.body, replacements, protected);
+          if (identical(nd, f.data) && identical(nb, f.body)) return f;
+          return f.count != null ? ForX.repeat(f.count!, nb) : ForX(f.binder, nd, nb);
+        case RecordX r:
+          var diff = false;
+          final fields = [
+            for (final (k, v) in r.fields)
+              () {
+                final nv = renameRegex(v, replacements, protected);
+                if (!identical(nv, v)) diff = true;
+                return (k, nv);
+              }(),
+          ];
+          return diff ? RecordX(fields) : r;
+        case Tap _ || Tok _:
+          return x;
+      }
+    }
+
+    final reserved = <String>{for (final d in _defs) d.name, screenClass};
+    final canInteract = !reserved.contains('_Interact') && !reserved.contains('_InteractState');
+    final canFocusWithin = !reserved.contains('_FocusWithin') && !reserved.contains('_FocusWithinState');
+    final canFocusState = !reserved.contains('_FocusState') && !reserved.contains('_FocusStateState');
+    if (!canInteract && !canFocusWithin && !canFocusState) return;
+
+    // Stage collapsed bodies so we only emit each helper when >= 2 defs use it.
+    final staged = <(_Def def, X body, bool usesInteract, bool usesFocusWithin, bool usesFocusState)>[];
+    for (final d in eligible) {
+      final protected = Set<X>.identity()..addAll(d.subst.keys);
+      final paramNames = {for (final p in d.params) p.$1};
+      final hoverFields = <String>{
+        for (final s in d.localStates)
+          if (s.hover) s.hoverField,
+        for (final dis in d.localDisclosures)
+          if (dis.fieldName.startsWith('_hovered')) dis.fieldName,
+      };
+      final pressFields = <String>{
+        for (final s in d.localStates)
+          if (s.press) s.pressField,
+        for (final dis in d.localDisclosures)
+          if (dis.fieldName.startsWith('_pressed')) dis.fieldName,
+      };
+      final fwFields = <String>{
+        for (final s in d.localStates)
+          if (s.focusWithin) s.focusWithinField,
+        for (final dis in d.localDisclosures)
+          if (dis.fieldName.startsWith('_focusWithin')) dis.fieldName,
+      };
+      final focusFields = <String>{
+        for (final s in d.localStates)
+          if (s.focus) s.focusField,
+        for (final dis in d.localDisclosures)
+          if (dis.fieldName.startsWith('_focused')) dis.fieldName,
+      };
+      final focusVisFields = <String>{
+        for (final s in d.localStates)
+          if (s.focusVisible) s.focusVisibleField,
+        for (final dis in d.localDisclosures)
+          if (dis.fieldName.startsWith('_focusVisible')) dis.fieldName,
+      };
+      if ((hoverFields.isNotEmpty || pressFields.isNotEmpty) && !canInteract) continue;
+      if (fwFields.isNotEmpty && !canFocusWithin) continue;
+      if ((focusFields.isNotEmpty || focusVisFields.isNotEmpty) && !canFocusState) continue;
+      final allFields = {...hoverFields, ...pressFields, ...fwFields, ...focusFields, ...focusVisFields};
+      if (allFields.any((f) => paramNames.contains(f.substring(1)))) continue;
+
+      final matchedFields = <String>{};
+      var defUsesInteract = false;
+      var defUsesFocusWithin = false;
+      var defUsesFocusState = false;
+
+      Call buildInteract({required X? cursor, String? hField, String? pField, required X inner}) {
+        defUsesInteract = true;
+        var curCursor = cursor;
+        var curInner = inner;
+        if (curCursor == null &&
+            curInner is Call &&
+            curInner.name == 'MouseRegion' &&
+            curInner.named['key'] == null &&
+            curInner.named['onEnter'] == null &&
+            curInner.named['onExit'] == null &&
+            curInner.named['onHover'] == null &&
+            curInner.named['cursor'] != null &&
+            curInner.named['child'] != null) {
+          curCursor = curInner.named['cursor'];
+          curInner = curInner.named['child']!;
+        }
+        final reps = <(RegExp, String)>[
+          if (hField != null) (RegExp('\\b${RegExp.escape(hField)}\\b'), hField.substring(1)),
+          if (pField != null) (RegExp('\\b${RegExp.escape(pField)}\\b'), pField.substring(1)),
+        ];
+        final renamed = renameRegex(curInner, reps, protected);
+        final hParam = hField == null ? '_' : hField.substring(1);
+        final pParam = pField == null ? '_' : pField.substring(1);
+        final hUsed = hField != null && mentionsField(renamed, RegExp('\\b${RegExp.escape(hParam)}\\b'));
+        final pUsed = pField != null && mentionsField(renamed, RegExp('\\b${RegExp.escape(pParam)}\\b'));
+        return Call(
+          '_Interact',
+          named: {
+            'cursor': curCursor,
+            'builder': Fn('context, ${hUsed ? hParam : '_'}, ${pUsed ? pParam : '_'}', renamed),
+          },
+          ctorConst: false,
+        );
+      }
+
+      Call buildFocusWithin({required String fwField, required X inner}) {
+        defUsesFocusWithin = true;
+        final fwParam = fwField.substring(1);
+        final renamed = renameRegex(inner, [(RegExp('\\b${RegExp.escape(fwField)}\\b'), fwParam)], protected);
+        final fwUsed = mentionsField(renamed, RegExp('\\b${RegExp.escape(fwParam)}\\b'));
+        return Call(
+          '_FocusWithin',
+          named: {
+            'builder': Fn('context, ${fwUsed ? fwParam : '_'}', renamed),
+          },
+          ctorConst: false,
+        );
+      }
+
+      Call buildFocusState({String? fField, String? fvField, required X inner}) {
+        defUsesFocusState = true;
+        final reps = <(RegExp, String)>[
+          if (fField != null) (RegExp('\\b${RegExp.escape(fField)}\\b'), fField.substring(1)),
+          if (fvField != null) (RegExp('\\b${RegExp.escape(fvField)}\\b'), fvField.substring(1)),
+        ];
+        final renamed = renameRegex(inner, reps, protected);
+        final fParam = fField == null ? '_' : fField.substring(1);
+        final fvParam = fvField == null ? '_' : fvField.substring(1);
+        final fUsed = fField != null && mentionsField(renamed, RegExp('\\b${RegExp.escape(fParam)}\\b'));
+        final fvUsed = fvField != null && mentionsField(renamed, RegExp('\\b${RegExp.escape(fvParam)}\\b'));
+        return Call(
+          '_FocusState',
+          named: {
+            'builder': Fn('context, ${fUsed ? fParam : '_'}, ${fvUsed ? fvParam : '_'}', renamed),
+          },
+          ctorConst: false,
+        );
+      }
+
+      X rewrite(X x) {
+        if (protected.contains(x)) return x;
+        // First check Focus / MouseRegion / Listener wrapper pairs before recursing on inner,
+        // recursing on the unwrapped inner subtree so nested slots use distinct names.
+        if (x is Call && x.named['key'] == null) {
+          if (x.name == 'Focus' &&
+              x.named['focusNode'] == null &&
+              x.named['autofocus'] == null &&
+              x.named['onKeyEvent'] == null) {
+            final inner = x.named['child'];
+            if (inner != null) {
+              if (_same(x.named['canRequestFocus'], const Lit('false')) &&
+                  _same(x.named['skipTraversal'], const Lit('true'))) {
+                final fwf = exactFocusWithinField(x.named['onFocusChange'], fwFields);
+                if (fwf != null) {
+                  matchedFields.add(fwf);
+                  return buildFocusWithin(fwField: fwf, inner: rewrite(inner));
+                }
+              } else if (x.named['canRequestFocus'] == null && x.named['skipTraversal'] == null) {
+                final fs = exactFocusStateFields(x.named['onFocusChange'], focusFields, focusVisFields);
+                if (fs != null) {
+                  if (fs.focused != null) matchedFields.add(fs.focused!);
+                  if (fs.focusVisible != null) matchedFields.add(fs.focusVisible!);
+                  return buildFocusState(fField: fs.focused, fvField: fs.focusVisible, inner: rewrite(inner));
+                }
+              }
+            }
+          }
+          if (x.name == 'MouseRegion' && x.named['onHover'] == null) {
+            final hf = exactSetterField(x.named['onEnter'], hoverFields, true);
+            if (hf != null && exactSetterField(x.named['onExit'], hoverFields, false) == hf) {
+              var inner = x.named['child'];
+              if (inner != null) {
+                var peeled = inner;
+                while (peeled is Ref && peeled.call == null) {
+                  peeled = peeled.body;
+                }
+                String? pf;
+                if (peeled is Call && peeled.name == 'Listener' && peeled.named['key'] == null) {
+                  final cand = exactSetterField(peeled.named['onPointerDown'], pressFields, true);
+                  if (cand != null &&
+                      exactSetterField(peeled.named['onPointerUp'], pressFields, false) == cand &&
+                      (peeled.named['onPointerCancel'] == null ||
+                          exactSetterField(peeled.named['onPointerCancel'], pressFields, false) == cand) &&
+                      peeled.named['child'] != null) {
+                    pf = cand;
+                    inner = peeled.named['child']!;
+                  }
+                }
+                matchedFields.add(hf);
+                if (pf != null) matchedFields.add(pf);
+                final cursor = x.named['cursor'] == null ? null : rewrite(x.named['cursor']!);
+                return buildInteract(cursor: cursor, hField: hf, pField: pf, inner: rewrite(inner));
+              }
+            }
+          }
+          if (x.name == 'Listener') {
+            final pf = exactSetterField(x.named['onPointerDown'], pressFields, true);
+            if (pf != null &&
+                exactSetterField(x.named['onPointerUp'], pressFields, false) == pf &&
+                (x.named['onPointerCancel'] == null ||
+                    exactSetterField(x.named['onPointerCancel'], pressFields, false) == pf)) {
+              var inner = x.named['child'];
+              if (inner != null) {
+                var peeled = inner;
+                while (peeled is Ref && peeled.call == null) {
+                  peeled = peeled.body;
+                }
+                String? hf;
+                X? cursor;
+                if (peeled is Call &&
+                    peeled.name == 'MouseRegion' &&
+                    peeled.named['key'] == null &&
+                    peeled.named['onHover'] == null) {
+                  final cand = exactSetterField(peeled.named['onEnter'], hoverFields, true);
+                  if (cand != null &&
+                      exactSetterField(peeled.named['onExit'], hoverFields, false) == cand &&
+                      peeled.named['child'] != null) {
+                    hf = cand;
+                    cursor = peeled.named['cursor'] == null ? null : rewrite(peeled.named['cursor']!);
+                    inner = peeled.named['child']!;
+                  }
+                }
+                matchedFields.add(pf);
+                if (hf != null) matchedFields.add(hf);
+                return buildInteract(cursor: cursor, hField: hf, pField: pf, inner: rewrite(inner));
+              }
+            }
+          }
+        }
+        switch (x) {
+          case Ref r:
+            if (r.call != null) return r;
+            final nb = rewrite(r.body);
+            return identical(nb, r.body) ? r : cloneRef(r, body: nb);
+          case Sel sel:
+            final no = rewrite(sel.on), noff = rewrite(sel.off);
+            return identical(no, sel.on) && identical(noff, sel.off)
+                ? sel
+                : Sel(sel.attr, sel.flag, no, noff, renames: sel.renames, otherOn: sel.otherOn);
+          case Call c:
+            var diff = false;
+            final pos = [
+              for (final p in c.pos)
+                () {
+                  final np = rewrite(p);
+                  if (!identical(np, p)) diff = true;
+                  return np;
+                }(),
+            ];
+            final named = <String, X>{};
+            for (final e in c.named.entries) {
+              final nv = rewrite(e.value);
+              if (!identical(nv, e.value)) diff = true;
+              named[e.key] = nv;
+            }
+            return diff ? (Call(c.name, pos: pos, named: named, ctorConst: c.ctorConst)..why = c.why) : c;
+          case MapX m:
+            var diff = false;
+            final items = [
+              for (final i in m.items)
+                () {
+                  final ni = rewrite(i);
+                  if (!identical(ni, i)) diff = true;
+                  return ni;
+                }(),
+            ];
+            return diff ? MapX(m.keys, items) : m;
+          case TypedListX tl:
+            var diff = false;
+            final items = [
+              for (final i in tl.items)
+                () {
+                  final ni = rewrite(i);
+                  if (!identical(ni, i)) diff = true;
+                  return ni;
+                }(),
+            ];
+            return diff ? TypedListX(tl.elementType, items) : tl;
+          case ListX l:
+            var diff = false;
+            final items = [
+              for (final i in l.items)
+                () {
+                  final ni = rewrite(i);
+                  if (!identical(ni, i)) diff = true;
+                  return ni;
+                }(),
+            ];
+            return diff ? ListX(items) : l;
+          case Pick p:
+            var diff = false;
+            final runs = [
+              for (final (bp, v) in p.runs)
+                () {
+                  final nv = rewrite(v);
+                  if (!identical(nv, v)) diff = true;
+                  return (bp, nv);
+                }(),
+            ];
+            return diff ? Pick(runs, p.tokens) : p;
+          case Cond c:
+            final ni = rewrite(c.item);
+            return identical(ni, c.item) ? c : Cond(c.test, ni);
+          case Fn f:
+            final nb = rewrite(f.body);
+            return identical(nb, f.body) ? f : Fn(f.params, nb);
+          case Named nm:
+            final ni = rewrite(nm.inner);
+            return identical(ni, nm.inner) ? nm : Named(nm.name, ni);
+          case Lit _ || Param _ || Tap _ || Tok _ || Then _ || ForX _ || RecordX _:
+            return x;
+        }
+      }
+
+      var next = rewrite(d.body);
+      if (matchedFields.length != allFields.length) continue;
+      if (allFields.any((f) => mentionsField(next, RegExp('\\b${RegExp.escape(f)}\\b')))) continue;
+      if (d.params.isNotEmpty) {
+        final stripWidget = [
+          for (final p in d.params) (RegExp('\\bwidget\\.${RegExp.escape(p.$1)}\\b'), p.$1),
+        ];
+        next = renameRegex(next, stripWidget, protected);
+      }
+      if (mentionsField(next, RegExp(r'\bwidget\.')) || mentionsField(next, RegExp(r'\bsetState\s*\('))) continue;
+      staged.add((d, next, defUsesInteract, defUsesFocusWithin, defUsesFocusState));
+    }
+    final interactCount = staged.where((e) => e.$3).length;
+    final fwCount = staged.where((e) => e.$4).length;
+    final fsCount = staged.where((e) => e.$5).length;
+    for (final (d, next, uI, uF, uS) in staged) {
+      if (uI && interactCount < 3) continue;
+      if (uF && fwCount < 2) continue;
+      if (uS && fsCount < 2) continue;
+      d.body = next;
+      d.localStates.clear();
+      d.localDisclosures.clear();
+      if (uI) _usesInteractHelper = true;
+      if (uF) _usesFocusWithinHelper = true;
+      if (uS) _usesFocusStateHelper = true;
+    }
+  }
+
+  /// Factors paired light/dark conditional branches across all `Sel` chains:
+  ///   `(context.isDark && P) ? darkVal : P ? lightVal : rest`
+  ///   -> `P ? darkScheme(lightVal, darkVal) : rest`
+  /// so `_StyleSheet` hoists a single theme-aware style instead of emitting
+  /// duplicated dark/light branches and declarations.
+  void _factorDarkStateBranches() {
+    final protected = Set<X>.identity();
+    for (final d in _defs) {
+      protected.addAll(d.subst.keys);
+    }
+
+    String stripOuterParens(String s) {
+      var cur = s.trim();
+      while (cur.startsWith('(') && cur.endsWith(')')) {
+        var depth = 0, wraps = true;
+        for (var i = 0; i < cur.length; i++) {
+          final ch = cur[i];
+          if (ch == '(') {
+            depth++;
+          } else if (ch == ')') {
+            depth--;
+            if (depth == 0 && i < cur.length - 1) {
+              wraps = false;
+              break;
+            }
+          }
+        }
+        if (!wraps) break;
+        cur = cur.substring(1, cur.length - 1).trim();
+      }
+      return cur;
+    }
+
+    String? flagCode(X flag, Map<X, X> subst, {required bool isStateful}) {
+      final eff = subst[flag] ?? flag;
+      return switch (eff) {
+        Param p => isStateful && subst.containsKey(flag) ? 'widget.${p.name}' : p.name,
+        Lit l => l.code,
+        _ => null,
+      };
+    }
+
+    X walk(X x, Map<X, X> subst, {required bool isStateful}) {
+      if (protected.contains(x)) return x;
+      switch (x) {
+        case Sel s when s.renames.isEmpty && !s.otherOn && flagCode(s.flag, subst, isStateful: isStateful) != null:
+          final branches = <(String attr, X flagNode, String cond, X val)>[];
+          X cur = s;
+          while (cur is Sel && !protected.contains(cur) && cur.renames.isEmpty && !cur.otherOn) {
+            final fc = flagCode(cur.flag, subst, isStateful: isStateful);
+            if (fc == null) break;
+            branches.add((cur.attr, cur.flag, fc, walk(cur.on, subst, isStateful: isStateful)));
+            cur = cur.off;
+          }
+          var base = walk(cur, subst, isStateful: isStateful);
+          var changed = false;
+          var factored = true;
+          while (factored) {
+            factored = false;
+            for (var i = 0; i < branches.length && !factored; i++) {
+              final maxK = (branches.length - i) ~/ 2;
+              for (var k = maxK; k >= 1; k--) {
+                var match = true;
+                for (var r = 0; r < k; r++) {
+                  final stripped = _PureStates._stripDarkConjunct(branches[i + r].$3);
+                  if (stripped == null ||
+                      stripOuterParens(stripped) != stripOuterParens(branches[i + k + r].$3)) {
+                    match = false;
+                    break;
+                  }
+                }
+                if (!match) continue;
+                for (var r = 0; r < k; r++) {
+                  final attr = branches[i + k + r].$1;
+                  final baseFlag = branches[i + k + r].$2;
+                  final baseCond = branches[i + k + r].$3;
+                  final darkVal = branches[i + r].$4;
+                  final lightVal = branches[i + k + r].$4;
+                  branches[i + r] = (attr, baseFlag, baseCond, _dark(lightVal, darkVal));
+                }
+                branches.removeRange(i + k, i + 2 * k);
+                factored = true;
+                changed = true;
+                break;
+              }
+            }
+          }
+          if (branches.isNotEmpty && stripOuterParens(branches.last.$3) == darkScheme) {
+            base = _dark(base, branches.removeLast().$4);
+            changed = true;
+          }
+          if (!changed) {
+            final no = walk(s.on, subst, isStateful: isStateful), noff = walk(s.off, subst, isStateful: isStateful);
+            return identical(no, s.on) && identical(noff, s.off)
+                ? s
+                : Sel(s.attr, s.flag, no, noff, renames: s.renames, otherOn: s.otherOn);
+          }
+          var out = base;
+          for (var i = branches.length - 1; i >= 0; i--) {
+            final (attr, flagNode, _, val) = branches[i];
+            out = Sel(attr, flagNode, val, out);
+          }
+          return out;
+        case Sel s:
+          final no = walk(s.on, subst, isStateful: isStateful), noff = walk(s.off, subst, isStateful: isStateful);
+          return identical(no, s.on) && identical(noff, s.off)
+              ? s
+              : Sel(s.attr, s.flag, no, noff, renames: s.renames, otherOn: s.otherOn);
+        case Call c:
+          var diff = false;
+          final pos = [
+            for (final p in c.pos)
+              () {
+                final np = walk(p, subst, isStateful: isStateful);
+                if (!identical(np, p)) diff = true;
+                return np;
+              }(),
+          ];
+          final named = <String, X>{};
+          for (final e in c.named.entries) {
+            final nv = walk(e.value, subst, isStateful: isStateful);
+            if (!identical(nv, e.value)) diff = true;
+            named[e.key] = nv;
+          }
+          return diff ? (Call(c.name, pos: pos, named: named, ctorConst: c.ctorConst)..why = c.why) : c;
+        case MapX m:
+          var diff = false;
+          final items = [
+            for (final i in m.items)
+              () {
+                final ni = walk(i, subst, isStateful: isStateful);
+                if (!identical(ni, i)) diff = true;
+                return ni;
+              }(),
+          ];
+          return diff ? MapX(m.keys, items) : m;
+        case TypedListX tl:
+          var diff = false;
+          final items = [
+            for (final i in tl.items)
+              () {
+                final ni = walk(i, subst, isStateful: isStateful);
+                if (!identical(ni, i)) diff = true;
+                return ni;
+              }(),
+          ];
+          return diff ? TypedListX(tl.elementType, items) : tl;
+        case ListX l:
+          var diff = false;
+          final items = [
+            for (final i in l.items)
+              () {
+                final ni = walk(i, subst, isStateful: isStateful);
+                if (!identical(ni, i)) diff = true;
+                return ni;
+              }(),
+          ];
+          return diff ? ListX(items) : l;
+        case Named nm:
+          final ni = walk(nm.inner, subst, isStateful: isStateful);
+          return identical(ni, nm.inner) ? nm : Named(nm.name, ni);
+        case Fn f:
+          final nb = walk(f.body, subst, isStateful: isStateful);
+          return identical(nb, f.body) ? f : Fn(f.params, nb);
+        case Then t:
+          final nt = walk(t.target, subst, isStateful: isStateful);
+          return identical(nt, t.target) ? t : Then(nt, t.suffix);
+        case Pick p:
+          var diff = false;
+          final runs = [
+            for (final (bp, v) in p.runs)
+              () {
+                final nv = walk(v, subst, isStateful: isStateful);
+                if (!identical(nv, v)) diff = true;
+                return (bp, nv);
+              }(),
+          ];
+          return diff ? Pick(runs, p.tokens) : p;
+        case Cond c:
+          final ni = walk(c.item, subst, isStateful: isStateful);
+          return identical(ni, c.item) ? c : Cond(c.test, ni);
+        case Ref r:
+          if (r.call == null) r.body = walk(r.body, subst, isStateful: isStateful);
+          return r;
+        default:
+          return x;
+      }
+    }
+
+    if (_tree != null) _tree = walk(_tree!, const {}, isStateful: false);
+    for (final d in _defs) {
+      d.body = walk(d.body, d.subst, isStateful: d.isStateful);
+    }
+  }
+
+  void _inlineTrivialSingleUseDefs() {
+    if (_defs.isEmpty || _tree == null) return;
+    const valueCallNames = {
+      'EdgeInsets', 'EdgeInsetsDirectional', 'BorderRadius', 'Radius', 'Border', 'BorderSide',
+      'BoxConstraints', 'BoxDecoration', 'TextStyle', 'Color', 'Offset', 'Size', 'Alignment',
+      'LinearGradient', 'RadialGradient', 'SweepGradient', 'BoxShadow', 'Shadow', 'FontFeature',
+      'FontVariation', 'Duration', 'Cubic', 'HtmlRequest', 'Key', 'TextSpan', 'SvgTheme',
+    };
+    bool isValueCall(String name) => valueCallNames.contains(name.split('.').first);
+
+    var changed = true;
+    while (changed) {
+      changed = false;
+      final useCount = <String, int>{};
+      final usedInRoot = <String>{};
+      final singleCall = <String, Call>{};
+      void countUses(X root, {bool inRoot = false}) {
+        final seen = Set<X>.identity();
+        void walk(X x, {bool inLoop = false}) {
+          if (!inLoop && !seen.add(x)) return;
+          switch (x) {
+            case Ref r:
+              walk(r.call ?? r.body, inLoop: inLoop);
+            case Sel s:
+              walk(s.flag, inLoop: inLoop);
+              walk(s.on, inLoop: inLoop);
+              walk(s.off, inLoop: inLoop);
+            case Call c:
+              useCount[c.name] = (useCount[c.name] ?? 0) + (inLoop ? 2 : 1);
+              if (useCount[c.name] == 1) singleCall[c.name] = c;
+              if (inRoot) usedInRoot.add(c.name);
+              for (final p in c.pos) {
+                walk(p, inLoop: inLoop);
+              }
+              for (final v in c.named.values) {
+                walk(v, inLoop: inLoop);
+              }
+            case ListX l:
+              for (final i in l.items) {
+                walk(i, inLoop: inLoop);
+              }
+            case Named nm:
+              walk(nm.inner, inLoop: inLoop);
+            case Fn f:
+              walk(f.body, inLoop: inLoop);
+            case Then t:
+              walk(t.target, inLoop: inLoop);
+            case Pick p:
+              for (final (_, v) in p.runs) {
+                walk(v, inLoop: inLoop);
+              }
+            case Cond c:
+              walk(c.item, inLoop: inLoop);
+            case ForX f:
+              if (f.data != null) walk(f.data!, inLoop: inLoop);
+              walk(f.body, inLoop: true);
+            case RecordX r:
+              for (final (_, v) in r.fields) {
+                walk(v, inLoop: inLoop);
+              }
+            case Lit _ || Param _ || Tap _ || Tok _:
+          }
+        }
+
+        walk(root);
+      }
+
+      countUses(_tree!, inRoot: true);
+      for (final d in _defs) {
+        countUses(d.body);
+      }
+
+      final toInline = <String, _Def>{};
+      for (final d in _defs) {
+        if (d.isStateful || d.owners.isNotEmpty || d.silent.isNotEmpty) continue;
+        if (d.params.any((p) => p.$2 == 'bool')) continue;
+        if (useCount[d.name] != 1) continue;
+        final callSite = singleCall[d.name];
+        if (callSite == null) continue;
+        if (d.params.isNotEmpty) {
+          if (callSite.pos.isNotEmpty || !d.params.every((p) => callSite.named.containsKey(p.$1))) continue;
+        }
+        final paramNames = {for (final p in d.params) p.$1};
+        final paramRx = paramNames.isEmpty
+            ? null
+            : RegExp('\\b(?:${paramNames.map(RegExp.escape).join('|')})\\b');
+        final substParamUseCount = <String, int>{};
+        final maxWidgets = d.doc == null ? 24 : 18;
+        var widgetCalls = 0;
+        var ok = true;
+        var usesStateScope = false;
+        final seen = Set<X>.identity();
+        void inspect(X x) {
+          if (!ok) return;
+          if (d.subst.containsKey(x)) {
+            final sub = d.subst[x]!;
+            if (sub is Param && paramNames.contains(sub.name)) {
+              substParamUseCount[sub.name] = (substParamUseCount[sub.name] ?? 0) + 1;
+            }
+            return;
+          }
+          if (!seen.add(x)) return;
+          switch (x) {
+            case Ref r:
+              inspect(r.call ?? r.body);
+            case ForX _:
+              ok = false;
+            case Pick p:
+              for (final (_, v) in p.runs) {
+                inspect(v);
+              }
+            case Sel s:
+              inspect(s.flag);
+              inspect(s.on);
+              inspect(s.off);
+            case Cond c:
+              if (c.test.contains('StateScope.of(')) usesStateScope = true;
+              if (paramRx != null && paramRx.hasMatch(c.test)) ok = false;
+              inspect(c.item);
+            case Lit l:
+              if (l.code.contains('StateScope.of(')) usesStateScope = true;
+              if (paramRx != null && paramRx.hasMatch(l.code)) ok = false;
+            case Param p:
+              if (p.name.contains('StateScope.of(')) usesStateScope = true;
+              if (paramRx != null && paramRx.hasMatch(p.name)) ok = false;
+            case Call c:
+              if (c.name.contains('StateScope.of')) usesStateScope = true;
+              if (c.name == 'StateOwner' || c.name == 'CssStates' || c.name == 'Builder') {
+                ok = false;
+                return;
+              }
+              if (!isValueCall(c.name)) {
+                widgetCalls++;
+                if (widgetCalls > maxWidgets) {
+                  ok = false;
+                  return;
+                }
+              }
+              c.pos.forEach(inspect);
+              c.named.values.forEach(inspect);
+            case ListX l:
+              l.items.forEach(inspect);
+            case Named nm:
+              inspect(nm.inner);
+            case Fn f:
+              inspect(f.body);
+            case Then t:
+              if (t.suffix.contains('StateScope.of(')) usesStateScope = true;
+              if (paramRx != null && paramRx.hasMatch(t.suffix)) ok = false;
+              inspect(t.target);
+            case RecordX r:
+              for (final (_, v) in r.fields) {
+                inspect(v);
+              }
+            case Tap _ || Tok _:
+          }
+        }
+
+        inspect(d.body);
+        if (ok && d.params.isNotEmpty) {
+          for (final (pName, _) in d.params) {
+            final arg = callSite.named[pName]!;
+            if ((substParamUseCount[pName] ?? 0) > 1 && arg is! Lit && arg is! Param) {
+              ok = false;
+              break;
+            }
+          }
+        }
+        if (usesStateScope && usedInRoot.contains(d.name)) ok = false;
+        if (ok && widgetCalls > 0) toInline[d.name] = d;
+      }
+      if (toInline.isEmpty) break;
+
+      X instantiateDef(_Def target, Call call) {
+        if (target.subst.isEmpty) return target.body;
+        X sub(X x) {
+          if (target.subst.containsKey(x)) {
+            final mapped = target.subst[x]!;
+            if (mapped is Param && call.named.containsKey(mapped.name)) {
+              return call.named[mapped.name]!;
+            }
+            return mapped;
+          }
+          return switch (x) {
+            Ref r => r.call != null
+                ? (Ref(
+                    r.body,
+                    hint: r.hint,
+                    forced: r.forced,
+                    name: r.name,
+                    id: r.id,
+                    extractable: r.extractable,
+                    pinned: r.pinned,
+                  )..call = sub(r.call!) as Call)
+                : Ref(
+                    sub(r.body),
+                    hint: r.hint,
+                    forced: r.forced,
+                    name: r.name,
+                    id: r.id,
+                    extractable: r.extractable,
+                    pinned: r.pinned,
+                  ),
+            Sel s => Sel(s.attr, sub(s.flag), sub(s.on), sub(s.off), renames: s.renames, otherOn: s.otherOn),
+            Call c => Call(
+              c.name,
+              pos: [for (final p in c.pos) sub(p)],
+              named: {for (final e in c.named.entries) e.key: sub(e.value)},
+              ctorConst: c.ctorConst,
+            )
+              ..why = c.why
+              ..sourceNode = c.sourceNode,
+            MapX m => MapX(m.keys, [for (final i in m.items) sub(i)]),
+            TypedListX l => TypedListX(l.elementType, [for (final i in l.items) sub(i)]),
+            ListX l => ListX([for (final i in l.items) sub(i)]),
+            Named nm => Named(nm.name, sub(nm.inner)),
+            Fn f => Fn(f.params, sub(f.body)),
+            Then t => Then(sub(t.target), t.suffix),
+            Pick p => Pick([for (final (w, v) in p.runs) (w, sub(v))], p.tokens),
+            Cond c => Cond(c.test, sub(c.item)),
+            ForX f => f.count != null
+                ? ForX.repeat(f.count!, sub(f.body))
+                : ForX(f.binder, f.data == null ? null : sub(f.data!), sub(f.body)),
+            RecordX r => RecordX([for (final (k, v) in r.fields) (k, sub(v))]),
+            _ => x,
+          };
+        }
+
+        return sub(target.body);
+      }
+
+      // Avoid cascading an inline target into another target in the same pass.
+      final inlined = <String>{};
+      final parentSubst = Set<X>.identity();
+      for (final d in _defs) {
+        parentSubst.addAll(d.subst.keys);
+      }
+      X replace(X x) {
+        if (parentSubst.contains(x)) return x;
+        return switch (x) {
+          Ref r when r.call != null && toInline.containsKey(r.call!.name) => () {
+            final target = toInline[r.call!.name]!;
+            final call = r.call!;
+            inlined.add(target.name);
+            r.call = null;
+            r.body = instantiateDef(target, call);
+            return r;
+          }(),
+          Ref r => () {
+            if (r.call != null) {
+              r.call = replace(r.call!) as Call;
+            } else {
+              r.body = replace(r.body);
+            }
+            return r;
+          }(),
+          Sel s => Sel(s.attr, replace(s.flag), replace(s.on), replace(s.off), renames: s.renames, otherOn: s.otherOn),
+          Call c when toInline.containsKey(c.name) => () {
+            final target = toInline[c.name]!;
+            inlined.add(target.name);
+            return instantiateDef(target, c);
+          }(),
+          Call c => Call(
+            c.name,
+            pos: [for (final p in c.pos) replace(p)],
+            named: {for (final e in c.named.entries) e.key: replace(e.value)},
+            ctorConst: c.ctorConst,
+          )
+            ..why = c.why
+            ..sourceNode = c.sourceNode,
+          MapX m => MapX(m.keys, [for (final i in m.items) replace(i)]),
+          TypedListX l => TypedListX(l.elementType, [for (final i in l.items) replace(i)]),
+          ListX l => ListX([for (final i in l.items) replace(i)]),
+          Named nm => Named(nm.name, replace(nm.inner)),
+          Fn f => Fn(f.params, replace(f.body)),
+          Then t => Then(replace(t.target), t.suffix),
+          Pick p => Pick([for (final (w, v) in p.runs) (w, replace(v))], p.tokens),
+          Cond c => Cond(c.test, replace(c.item)),
+          ForX f => f.count != null
+              ? ForX.repeat(f.count!, replace(f.body))
+              : ForX(f.binder, f.data == null ? null : replace(f.data!), replace(f.body)),
+          RecordX r => RecordX([for (final (k, v) in r.fields) (k, replace(v))]),
+          _ => x,
+        };
+      }
+      // Only substitute into non-inline defs and root first so chained targets resolve cleanly across passes.
+      _tree = replace(_tree!);
+      for (final d in _defs) {
+        if (!toInline.containsKey(d.name)) {
+          d.body = replace(d.body);
+        }
+      }
+      if (inlined.isEmpty) break;
+      _defs.removeWhere((d) => inlined.contains(d.name));
+      changed = true;
+    }
+  }
+
+  /// Final post-extraction widget cleanup sweep:
+  /// 1) Unwraps nested `ListenableBuilder`s subscribing only to listenables
+  ///    already active in an enclosing `ListenableBuilder` of the same widget.
+  /// 2) Merges adjacent `MouseRegion -> MouseRegion` wrappers and drops
+  ///    cursor-only `MouseRegion(cursor: click)` directly wrapping `HtmlLink`.
+  /// 3) Bottom-up `Container` fusion peeling un-extracted inline `Ref`s while
+  ///    preserving AST object identity for `subst`-keyed parameter nodes.
+  void _fuseContainersFinal() {
+    final protected = Set<X>.identity();
+    for (final d in _defs) {
+      protected.addAll(d.subst.keys);
+    }
+
+    Set<String>? listenableLeaves(X? x) {
+      if (x == null) return null;
+      if (x is Call && x.name == 'Listenable.merge' && x.pos.length == 1 && x.named.isEmpty) {
+        final list = x.pos.single;
+        if (list is ListX) {
+          final out = <String>{};
+          for (final item in list.items) {
+            final sub = listenableLeaves(item);
+            if (sub == null) return null;
+            out.addAll(sub);
+          }
+          return out.isEmpty ? null : out;
+        }
+        return null;
+      }
+      final rendered = x.render(false).trim();
+      return rendered.isEmpty ? null : {rendered};
+    }
+
+    X walk(X x, Set<String> activeListenables) {
+      if (protected.contains(x)) return x;
+      switch (x) {
+        case Sel s:
+          final on = walk(s.on, activeListenables), off = walk(s.off, activeListenables);
+          if (identical(on, s.on) && identical(off, s.off)) return s;
+          return Sel(s.attr, s.flag, on, off, renames: s.renames, otherOn: s.otherOn);
+        case Call c:
+          // 1) Deduplicate nested ListenableBuilder subscribing to already-active listenables.
+          if (c.name == 'ListenableBuilder' &&
+              c.pos.isEmpty &&
+              c.named['key'] == null &&
+              c.named['child'] == null &&
+              c.named['builder'] is Fn) {
+            final fn = c.named['builder']! as Fn;
+            final leaves = listenableLeaves(c.named['listenable']);
+            if (leaves != null && fn.params.contains(',') && !protected.contains(fn) && !protected.contains(fn.body)) {
+              if (leaves.every(activeListenables.contains)) {
+                return walk(fn.body, activeListenables);
+              }
+              final remaining = [for (final l in leaves) if (!activeListenables.contains(l)) l];
+              final trimmedListenable = remaining.length < leaves.length
+                  ? (remaining.length == 1
+                        ? Lit(remaining.single, k: false)
+                        : Call('Listenable.merge', pos: [ListX([for (final l in remaining) Lit(l, k: false)])], ctorConst: false))
+                  : c.named['listenable']!;
+              final nextActive = {...activeListenables, ...leaves};
+              final nb = walk(fn.body, nextActive);
+              if (identical(nb, fn.body) && identical(trimmedListenable, c.named['listenable'])) return c;
+              return Call(
+                c.name,
+                named: {...c.named, 'listenable': trimmedListenable, 'builder': Fn(fn.params, nb)},
+                ctorConst: c.ctorConst,
+              )..why = c.why;
+            }
+          }
+          var diff = false;
+          final pos = [
+            for (final p in c.pos)
+              () {
+                final np = walk(p, activeListenables);
+                if (!identical(np, p)) diff = true;
+                return np;
+              }(),
+          ];
+          final named = <String, X>{};
+          final baseCall = c.name.contains('<') ? c.name.substring(0, c.name.indexOf('<')) : c.name;
+          final preservesListenables = const {
+            '_Interact',
+            '_FocusWithin',
+            '_FocusState',
+            'LayoutBuilder',
+            'TweenAnimationBuilder',
+            'AnimatedBuilder',
+            'Builder',
+          }.contains(baseCall);
+          for (final e in c.named.entries) {
+            final v = e.value;
+            final nv = (e.key == 'builder' && preservesListenables && v is Fn && !protected.contains(v))
+                ? () {
+                    final nb = walk(v.body, activeListenables);
+                    return identical(nb, v.body) ? v : Fn(v.params, nb);
+                  }()
+                : walk(v, activeListenables);
+            if (!identical(nv, v)) diff = true;
+            named[e.key] = nv;
+          }
+          var cur = diff
+              ? (Call(c.name, pos: pos, named: named, ctorConst: c.ctorConst)..why = c.why)
+              : c;
+          final rawChild = cur.named['child'];
+          if (rawChild != null && !protected.contains(rawChild)) {
+            var peeled = rawChild;
+            while (peeled is Ref && peeled.call == null) {
+              peeled = peeled.body;
+            }
+            if (!protected.contains(peeled)) {
+              // 2) Merge adjacent MouseRegion -> MouseRegion or drop cursor-only MouseRegion over HtmlLink.
+              if (cur.name == 'MouseRegion' && cur.pos.isEmpty && cur.named['key'] == null && peeled is Call) {
+                if (peeled.name == 'HtmlLink' &&
+                    cur.named['onEnter'] == null &&
+                    cur.named['onExit'] == null &&
+                    cur.named['onHover'] == null &&
+                    cur.named['hitTestBehavior'] == null &&
+                    _same(cur.named['cursor'], const Lit('SystemMouseCursors.click'))) {
+                  return peeled;
+                }
+                if (peeled.name == 'MouseRegion' &&
+                    peeled.pos.isEmpty &&
+                    peeled.named['key'] == null &&
+                    cur.named['hitTestBehavior'] == null &&
+                    peeled.named['hitTestBehavior'] == null &&
+                    !(cur.named['onEnter'] != null && peeled.named['onEnter'] != null) &&
+                    !(cur.named['onExit'] != null && peeled.named['onExit'] != null) &&
+                    !(cur.named['onHover'] != null && peeled.named['onHover'] != null) &&
+                    (cur.named['opaque'] == null ||
+                        peeled.named['opaque'] == null ||
+                        _same(cur.named['opaque'], peeled.named['opaque']))) {
+                  final merged = <String, X>{
+                    if (peeled.named['cursor'] != null)
+                      'cursor': peeled.named['cursor']!
+                    else if (cur.named['cursor'] != null)
+                      'cursor': cur.named['cursor']!,
+                    if (cur.named['opaque'] != null)
+                      'opaque': cur.named['opaque']!
+                    else if (peeled.named['opaque'] != null)
+                      'opaque': peeled.named['opaque']!,
+                    if (cur.named['onEnter'] != null)
+                      'onEnter': cur.named['onEnter']!
+                    else if (peeled.named['onEnter'] != null)
+                      'onEnter': peeled.named['onEnter']!,
+                    if (cur.named['onExit'] != null)
+                      'onExit': cur.named['onExit']!
+                    else if (peeled.named['onExit'] != null)
+                      'onExit': peeled.named['onExit']!,
+                    if (cur.named['onHover'] != null)
+                      'onHover': cur.named['onHover']!
+                    else if (peeled.named['onHover'] != null)
+                      'onHover': peeled.named['onHover']!,
+                    if (peeled.named['child'] != null) 'child': peeled.named['child']!,
+                  };
+                  cur = Call('MouseRegion', named: merged, ctorConst: cur.ctorConst && peeled.ctorConst)
+                    ..why = cur.why ?? peeled.why;
+                }
+              }
+              // 3) Bottom-up Container fusion.
+              for (var step = 0; step < 3; step++) {
+                final next = _fuseContainer(cur, peelInlineRefs: true);
+                if (identical(next, cur)) break;
+                cur = next;
+              }
+            }
+          }
+          return cur;
+        case MapX m:
+          var diff = false;
+          final items = [
+            for (final i in m.items)
+              () {
+                final ni = walk(i, activeListenables);
+                if (!identical(ni, i)) diff = true;
+                return ni;
+              }(),
+          ];
+          return diff ? MapX(m.keys, items) : m;
+        case TypedListX tl:
+          var diff = false;
+          final items = [
+            for (final i in tl.items)
+              () {
+                final ni = walk(i, activeListenables);
+                if (!identical(ni, i)) diff = true;
+                return ni;
+              }(),
+          ];
+          return diff ? TypedListX(tl.elementType, items) : tl;
+        case ListX l:
+          var diff = false;
+          final items = [
+            for (final i in l.items)
+              () {
+                final ni = walk(i, activeListenables);
+                if (!identical(ni, i)) diff = true;
+                return ni;
+              }(),
+          ];
+          return diff ? ListX(items) : l;
+        case Named nm:
+          final ni = walk(nm.inner, activeListenables);
+          return identical(ni, nm.inner) ? nm : Named(nm.name, ni);
+        case Fn f:
+          final nb = walk(f.body, const {});
+          return identical(nb, f.body) ? f : Fn(f.params, nb);
+        case Then t:
+          final nt = walk(t.target, activeListenables);
+          return identical(nt, t.target) ? t : Then(nt, t.suffix);
+        case Pick p:
+          var diff = false;
+          final runs = [
+            for (final (bp, v) in p.runs)
+              () {
+                final nv = walk(v, activeListenables);
+                if (!identical(nv, v)) diff = true;
+                return (bp, nv);
+              }(),
+          ];
+          return diff ? Pick(runs, p.tokens) : p;
+        case Cond c:
+          final ni = walk(c.item, activeListenables);
+          return identical(ni, c.item) ? c : Cond(c.test, ni);
+        case Ref r:
+          if (r.call == null) {
+            r.body = walk(r.body, activeListenables);
+          }
+          return r;
+        default:
+          return x;
+      }
+    }
+
+    if (_tree != null) _tree = walk(_tree!, const {});
+    for (final d in _defs) {
+      d.body = walk(d.body, const {});
+    }
+  }
+
+  String _renderDef(_Def d, {_StyleSheet? sheet}) {
+    final stateful = d.isStateful;
+    final renderSubst = stateful
+        ? (Map<X, X>.identity()
+            ..addAll({
+              for (final e in d.subst.entries)
+                e.key: e.value is Param ? Param('widget.${(e.value as Param).name}') : e.value,
+            }))
+        : d.subst;
+    final renderOwners = stateful
+        ? {for (final e in d.owners.entries) e.key: 'widget.${e.value}'}
+        : d.owners;
+    final prev = X.subst, prevSilent = X.silent, prevOwners = X.owners;
+    X.subst = renderSubst;
+    X.silent = d.silent;
+    X.owners = renderOwners;
+    final reservedDefNames = {
+      'context',
+      'width',
+      'height',
+      'size',
+      'styles',
+      'pictures',
+      for (final p in d.params) p.$1,
+      for (final s in d.localStates) ...s.fieldNames,
+      for (final g in d.localGroups) g.fieldName,
+      for (final dis in d.localDisclosures) dis.fieldName,
+    };
+    final (hoistedLocals, body) = _renderWithHoistedLocals(
+      d.body,
+      reserved: reservedDefNames,
+      sheet: sheet,
+      ctx: _StyleSheet._cleanCtx(d.name),
+      subst: renderSubst,
+      owners: renderOwners,
+    );
+    X.subst = prev;
+    X.silent = prevSilent;
+    X.owners = prevOwners;
+    final (locals, ret) = readSizeOnceBlock(hoistedLocals, body, reserved: reservedDefNames);
+    final ctor = d.params.isEmpty
+        ? 'const ${d.name}();'
+        : 'const ${d.name}({${d.params.map((p) => 'required this.${p.$1}').join(', ')}});';
+    final doc = d.doc;
+    if (!stateful) {
+      return [
+        if (doc != null) '/// ${doc.endsWith('.') ? doc : '$doc.'}',
+        'class ${d.name} extends StatelessWidget {',
+        '  $ctor',
+        if (d.params.isNotEmpty) '',
+        for (final p in d.params) '  final ${p.$2} ${p.$1};',
+        '',
+        '  @override',
+        '  Widget build(BuildContext context) {',
+        for (final l in locals) '    $l',
+        '    return $ret;',
+        '  }',
+        '}',
+      ].join('\n');
+    }
+    final existingNames = {screenClass, for (final other in _defs) other.name};
+    var stateClass = '${d.name}State';
+    if (existingNames.contains(stateClass)) stateClass = '${d.name}WidgetState';
+    final focusNodes = [for (final s in d.localStates) if (s.needsFocusNode) s.focusNodeField];
+    return [
+      if (doc != null) '/// ${doc.endsWith('.') ? doc : '$doc.'}',
+      'class ${d.name} extends StatefulWidget {',
+      '  $ctor',
+      if (d.params.isNotEmpty) '',
+      for (final p in d.params) '  final ${p.$2} ${p.$1};',
+      '',
+      '  @override',
+      '  State<${d.name}> createState() => $stateClass();',
+      '}',
+      '',
+      'class $stateClass extends State<${d.name}> {',
+      for (final g in d.localGroups) '  var ${g.fieldName} = ${g.initialIndex};',
+      for (final dis in d.localDisclosures)
+        dis.isLate ? '  late var ${dis.fieldName} = ${dis.initialExpr};' : '  var ${dis.fieldName} = ${dis.initialExpr};',
+      for (final s in d.localStates) ...[
+        if (s.hover) '  var ${s.hoverField} = false;',
+        if (s.press) '  var ${s.pressField} = false;',
+        if (s.focus) '  var ${s.focusField} = false;',
+        if (s.focusVisible) '  var ${s.focusVisibleField} = false;',
+        if (s.focusWithin) '  var ${s.focusWithinField} = false;',
+        if (s.toggleAtom != null) '  var ${s.toggleField} = false;',
+        if (s.needsFocusNode) '  late final ${s.focusNodeField} = FocusNode();',
+      ],
+      if (focusNodes.isNotEmpty) ...[
+        '',
+        '  @override',
+        '  void dispose() {',
+        for (final fn in focusNodes) '    $fn.dispose();',
+        '    super.dispose();',
+        '  }',
+      ],
+      '',
+      '  @override',
+      '  Widget build(BuildContext context) {',
+      for (final l in locals) '    $l',
+      '    return $ret;',
+      '  }',
+      '}',
+    ].join('\n');
+  }
+
+  // ---------------------------------------------------------------- paint
+
+  ScreenVars _buildScreenVars() {
+    final constColors = <String, ({String field, int argb})>{};
+    final constLengths = <String, ({String field, double px})>{};
+    final themedColors = <String, ({String field, int light, int dark})>{};
+    final constNames = DartNames({'light', 'dark', 'of'});
+    final themedNames = DartNames({'light', 'dark', 'of'});
+
+    for (final MapEntry(:key, :value) in page.tokens.entries) {
+      final rawId = _Text._identifier(key);
+      if (rawId == null) continue;
+      final lightArgb = cssColor(value);
+      final darkVal = page.darkTokens[key];
+      if (lightArgb != null && lightArgb >>> 24 > 0) {
+        final darkArgb = darkVal == null ? null : cssColor(darkVal);
+        if (darkArgb != null && darkArgb >>> 24 > 0 && darkArgb != lightArgb) {
+          final field = themedNames.claim(rawId);
+          themedColors[key] = (field: field, light: lightArgb, dark: darkArgb);
+        } else if (darkVal == null) {
+          final field = constNames.claim(rawId);
+          constColors[key] = (field: field, argb: lightArgb);
+        }
+        continue;
+      }
+      if (darkVal == null) {
+        final len = parseLen(value);
+        if (len != null && len.isPx && len.px > 0) {
+          final field = constNames.claim(rawId);
+          constLengths[key] = (field: field, px: len.px);
+        }
+      }
+    }
+
+    // Build unambiguous value maps (only when exactly ONE `:root` variable holds that value).
+    final constByArgb = <int, String?>{};
+    for (final e in constColors.entries) {
+      constByArgb[e.value.argb] = constByArgb.containsKey(e.value.argb) ? null : e.key;
+    }
+    final uniqueConst = <int, String>{
+      for (final e in constByArgb.entries)
+        if (e.value != null) e.key: e.value!,
+    };
+    final themedByPair = <(int, int), String?>{};
+    for (final e in themedColors.entries) {
+      final pair = (e.value.light, e.value.dark);
+      themedByPair[pair] = themedByPair.containsKey(pair) ? null : e.key;
+    }
+    final uniqueThemed = <(int, int), String>{
+      for (final e in themedByPair.entries)
+        if (e.value != null) e.key: e.value!,
+    };
+    return ScreenVars(
+      screenClass: screenClass,
+      constColors: constColors,
+      constLengths: constLengths,
+      themedColors: themedColors,
+      uniqueConstColorByArgb: uniqueConst,
+      uniqueThemedColorByPair: uniqueThemed,
+    );
+  }
+
+  X? _color(String? v) {
+    final c = cssColor(v);
+    if (c == null) return null;
+    final colorCall = Call('Color', pos: [Lit('0x${c.toRadixString(16).padLeft(8, '0').toUpperCase()}')]);
+    String? cssVar;
+    ScreenVars? ownerVars;
+    if (options.sourceShapeOnly) {
+      final src = _useNode?.vars[_colorProp];
+      if (src != null) {
+        final cc = screenVars.constColors[src];
+        if (cc != null && cc.argb == c) {
+          cssVar = src;
+          ownerVars = screenVars;
+        } else {
+          final tc = screenVars.themedColors[src];
+          if (tc != null && (tc.light == c || tc.dark == c)) {
+            cssVar = src;
+          }
+        }
+      } else if (c >>> 24 > 0) {
+        final uniq = screenVars.uniqueConstColorByArgb[c];
+        if (uniq != null) {
+          cssVar = uniq;
+          ownerVars = screenVars;
+        }
+      }
+    }
+    return Tok(
+      tokens,
+      'c',
+      colorCall,
+      use: _useOf(_useNode, _colorProp),
+      cssVar: cssVar,
+      screenVars: ownerVars,
+    );
+  }
+
+  /// Whether [n] has a sticky child in view, whose block it is.
+  bool _holdsSticky(Node n) => n.elementKids.any((k) => k['position'] == 'sticky' && !_hidden(k));
+
+  /// Whether [n] scrolls what runs past it on either axis.
+  bool _scrolls(Node n) => _scrollsOn(n, 'x') || _scrollsOn(n, 'y');
+
+  bool _scrollsOn(Node n, String side) => const {'auto', 'scroll'}.contains(n['overflow-$side'] ?? n['overflow']);
+
+  bool _canNativeScroll(Node n, X child, {required bool horizontal}) {
+    if (options.referenceOnly || _holdsSticky(n) || n['pointer-events'] == 'none') return false;
+    if (n.elementKids.any(_Grid._hasStickyOrScroll)) return false;
+    bool hasFlex(X? x) => switch (x) {
+      null => false,
+      Ref r => hasFlex(r.body),
+      Call c when const {'Expanded', 'Flexible', 'Spacer'}.contains(c.name) => true,
+      _ => false,
+    };
+    X? unwrap(X? x) => switch (x) {
+      Ref r => unwrap(r.body),
+      Call c
+          when const {
+            'Padding',
+            'DecoratedBox',
+            'ColoredBox',
+            'Container',
+            'KeyedSubtree',
+            'MouseRegion',
+            'StateOwner',
+            'StateToggle',
+            'IntrinsicHeight',
+            'ConstrainedBox',
+          }.contains(c.name) =>
+        unwrap(c.named['child']),
+      _ => x,
+    };
+    final inner = unwrap(child);
+    if (horizontal) {
+      if (inner case final Call c when c.name == 'Row') {
+        final kids = c.named['children'];
+        return kids is ListX && !kids.items.any(hasFlex);
+      }
+      return false;
+    } else {
+      // Vertical inner scroller needs a bounded height so SingleChildScrollView doesn't throw.
+      final h = _bb(n, 'height', horizontal: false);
+      final mh = _bb(n, 'max-height', horizontal: false);
+      if ((h == null || !h.isFixed) && (mh == null || !mh.isFixed)) return false;
+      if (inner case final Call c when c.name == 'Column') {
+        final kids = c.named['children'];
+        return kids is ListX && !kids.items.any(hasFlex);
+      }
+      return inner is Call && const {'Wrap', 'Text', 'Text.rich'}.contains(inner.name);
+    }
+  }
+
+  /// [child] in a scrollport where [n] scrolls what runs past it, with the
+  /// block of its sticky children inside it.
+  X _scroller(Node n, X child) {
+    // `auto` and `scroll` scroll what runs past the box; `hidden` and
+    // `clip` only cut it (css-overflow-3 3.1). Laid out as the clip lays
+    // it out, so at rest the picture is the same (css_box's ScrollBox).
+    bool scrolls(String side) => _scrollsOn(n, side);
+    final sx = scrolls('x'), sy = scrolls('y');
+    if (sx || sy) {
+      if ((sx != sy && _canNativeScroll(n, child, horizontal: sx)) ||
+          (sx && sy && !options.referenceOnly && _canNativeScroll(n, child, horizontal: false))) {
+        return Call(
+          'SingleChildScrollView',
+          named: {
+            'scrollDirection': (sx && !sy) ? const Lit('Axis.horizontal') : null,
+            'child': child,
+          },
+        );
+      }
+      _usesCssBox = true;
+      // The block of its sticky children is its content box as it scrolls,
+      // inside the scrollport, which is what holds them (css-position-3 3.4).
+      if (_holdsSticky(n)) {
+        final pad = _padding(n);
+        child = Call('StickyBlock', named: {'inset': pad.isZero ? null : _insets(pad), 'child': child});
+      }
+      child = Call(
+        'ScrollBox',
+        named: {
+          'vertical': sy ? const Lit('true') : null,
+          'horizontal': sx ? const Lit('true') : null,
+          'takesPointer': n['pointer-events'] == 'none' ? const Lit('false') : null,
+          'child': child,
+        },
+      );
+    }
+    return child;
+  }
+
+  // ---------------------------------------------------------------- grid
+
+  // ------------------------------------------------------------- margins
+
+  final Map<Node, (_MarginGroup, _MarginGroup)> _outerMargins = {};
+
+  // ---------------------------------------------------------------- flow
+
+  // ---------------------------------------------------------------- text
+
+  // ---------------------------------------------------------------- inline
+
+  // ---------------------------------------------------------------- flex
+
+  // ---------------------------------------------------------------- positioned
+}
+
+/// A private widget: its name, its parameters (name, type), the subtree
+/// its first use was and which of that subtree's leaves are parameters.
+class _Def {
+  _Def(this.name, this.params, this.body, this.subst, this.silent, {this.doc, Map<String, String> owners = const {}})
+    : owners = Map<String, String>.of(owners);
+  final String name;
+
+  /// The owners of states its uses differ in, and their parameters.
+  final Map<String, String> owners;
+
+  /// The layer-name its uses share, its doc comment.
+  final String? doc;
+  final List<(String, String)> params;
+  X body;
+  final Map<X, X> subst;
+  final Set<X> silent;
+  final List<_LocalStateSlot> localStates = [];
+  final List<_LocalGroupSlot> localGroups = [];
+  final List<_LocalDisclosureSlot> localDisclosures = [];
+  bool get isStateful => localStates.isNotEmpty || localGroups.isNotEmpty || localDisclosures.isNotEmpty;
+}
+
+/// The trees merged with the base (FORMAT v2): what each one is.
+class _Variants {
+  _Variants(this.groups);
+
+  /// The group of each tree after the base, in order.
+  final List<_Group> groups;
+}
+
+/// A state key's tree, or one keyframe of a property an animation key runs.
+class _Group {
+  _Group(this.key, {required this.anim, this.track = '', this.offset = 0, this.easing})
+    : atoms = _atomsOf(key),
+      isDark = key == 'scheme:dark' || key.startsWith('scheme:dark ') || key.contains(' scheme:dark') {
+    nonDarkAtoms = isDark ? {for (final a in atoms) if (a != 'scheme:dark') a} : atoms;
+  }
+  final String key;
+  final bool anim;
+  final String track;
+  final double offset;
+  final String? easing;
+  final Set<String> atoms;
+  final bool isDark;
+  late final Set<String> nonDarkAtoms;
+
+  static Set<String> _atomsOf(String key) {
+    final out = <String>{};
+    for (final part in key.split(' ')) {
+      if (part.startsWith('scheme:')) {
+        out.add(part);
+        continue;
+      }
+      final at = part.indexOf(':');
+      if (at <= 0) {
+        out.add(part);
+        continue;
+      }
+      final owner = part.substring(0, at);
+      for (final s in Emitter._statesOf(part.substring(at + 1))) {
+        out.add('$owner:$s');
+      }
+    }
+    return out;
+  }
+}
+
+/// The keyframes that set one property: offset, the declaration (none for
+/// the element's own value) and the easing to the next.
+class _Track {
+  _Track(this.property, this.frames);
+  final String property;
+  final List<(double, Map<String, String>, String?)> frames;
+}
+
+/// A leaf of a subtree that may differ between uses of one widget.
+class _Leaf {
+  _Leaf(this.x, this.key, this.type, this.role, {this.owner, this.at = const [], this.kind, this.label});
+  final X x;
+  final String key, type, role;
+
+  /// What it paints where that is not all a colour says (`border`).
+  final String? kind;
+
+  /// Invariant label of an enclosing `<a>` or `<button>` (for naming `href` params).
+  final String? label;
+
+  /// Words for the elements it is in, the nearest first ([Emitter._leafAt]).
+  final List<String> at;
+
+  /// The owner of states this leaf is ([Emitter._ownedSig]): the strings
+  /// that name it are the parameter.
+  final String? owner;
+}

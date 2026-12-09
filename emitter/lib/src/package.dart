@@ -1,0 +1,568 @@
+/// `h2f convert`: pages as an importable Flutter package.
+///
+/// ```
+/// <out>/
+///   pubspec.yaml            Flutter 3.47; css_box (our copy) and flutter_svg
+///   analysis_options.yaml
+///   lib/<name>.dart         exports every screen
+///   lib/src/<screen>.dart   one file a page, its own widgets in it
+///   lib/src/tokens.dart     colours, styles and sizes the screens share
+///   assets/fonts/           the faces the pages load, registered by family
+///   assets/pictures/        the pictures they show
+///   packages/css_box/       the css_box the code was written against
+///   example/                a preview app: one screen at a time
+/// ```
+///
+/// lib/ and assets/ are written again on each conversion; what else is in
+/// [out] (the preview's platform folders) is left.
+library;
+
+import 'dart:convert';
+import 'dart:io';
+import 'dart:math' as math;
+
+import '../h2f.dart';
+import 'fonts.dart' show systemFontsDir;
+
+/// What [writePackage] wrote.
+class Converted {
+  Converted(this.name, this.emitted, this.fonts, this.pictures);
+
+  /// The package's name.
+  final String name;
+  final Emitted emitted;
+
+  /// The font files and pictures copied into assets/.
+  final int fonts, pictures;
+}
+
+/// [pages] as the Flutter package [name] in [out]. [cssBox] is our copy of
+/// css_box, copied in; [cssBoxPath] instead names one to depend on where it
+/// is.
+Converted writePackage(
+  List<Page> pages,
+  String out, {
+  String? name,
+  required String cssBox,
+  String? cssBoxPath,
+  Options options = const Options(splitStyles: true),
+}) {
+  final pkg = name ?? packageNameOf(out);
+  for (final d in ['lib', 'assets']) {
+    final dir = Directory('$out/$d');
+    if (dir.existsSync()) dir.deleteSync(recursive: true);
+  }
+  final emitted = emitPages(
+    pages,
+    '$out/lib/src',
+    Options(
+      keys: options.keys,
+      names: options.names,
+      statusBarHeight: options.statusBarHeight,
+      emojiFamily: options.emojiFamily,
+      states: options.states,
+      plain: options.plain,
+      referenceOnly: options.referenceOnly,
+      fillFrame: options.fillFrame,
+      checkedSites: options.checkedSites,
+      sourceShapeOnly: options.sourceShapeOnly,
+      splitStyles: options.splitStyles,
+      splitSections: options.splitSections,
+      webLinks: options.webLinks,
+      foldRepeats: options.foldRepeats,
+      package: pkg,
+    ),
+  );
+
+  // The faces, by the family the screens name them by.
+  final fontsJson = File('$out/lib/src/fonts.json');
+  final families = <String, List<Map<String, dynamic>>>{};
+  if (fontsJson.existsSync()) {
+    for (final e in (jsonDecode(fontsJson.readAsStringSync()) as Map<String, dynamic>).entries) {
+      families[e.key] = [for (final f in e.value as List) f as Map<String, dynamic>];
+    }
+    fontsJson.deleteSync();
+  }
+  final fontEntries = <String, List<(String, int, bool)>>{};
+  final copied = <String, String>{};
+  for (final MapEntry(key: family, value: faces) in families.entries) {
+    for (final f in faces) {
+      final file = '${f['file']}';
+      // The system's faces are the system's to give.
+      if (file.startsWith(systemFontsDir) || !File(file).existsSync()) continue;
+      final asset = copied[file] ??= () {
+        var base = file.split('/').last;
+        if (copied.values.contains('assets/fonts/$base')) base = '${_slug(family)}_$base';
+        final to = 'assets/fonts/$base';
+        _copy(file, '$out/$to');
+        return to;
+      }();
+      (fontEntries[family] ??= []).add((asset, _weightOf('${f['weight']}'), '${f['style']}'.startsWith('italic')));
+    }
+  }
+
+  // The pictures the screens show.
+  final pictures = <String>{};
+  for (final e in emitted.emitters) {
+    for (final id in e.pictureIds) {
+      final f = pictureFile(e.page.picsDir, id);
+      if (f == null) continue;
+      final to = 'assets/pictures/${f.uri.pathSegments.last}';
+      if (pictures.add(to)) _copy(f.path, '$out/$to');
+    }
+  }
+
+  // css_box: our copy, with the patches the published one lacks.
+  final boxPath = cssBoxPath ?? 'packages/css_box';
+  if (cssBoxPath == null) {
+    final to = Directory('$out/packages/css_box');
+    if (to.existsSync()) to.deleteSync(recursive: true);
+    _copyDir('$cssBox/lib', '${to.path}/lib');
+    for (final f in ['pubspec.yaml', 'LICENSE', 'README.md', 'PATCHES.md', 'CHANGELOG.md']) {
+      if (File('$cssBox/$f').existsSync()) _copy('$cssBox/$f', '${to.path}/$f');
+    }
+  }
+
+  final screens = [for (final e in emitted.emitters) (e.screenClass, e.relativePath, e.page.root.name ?? e.page.id)];
+  final tests = Directory('$out/test');
+  if (tests.existsSync()) tests.deleteSync(recursive: true);
+  _write('$out/pubspec.yaml', _pubspec(pkg, boxPath, fontEntries, pictures.isNotEmpty));
+  _write('$out/analysis_options.yaml', _analysisOptions);
+  _write(
+    '$out/lib/$pkg.dart',
+    _library(
+      screens,
+      placeholders: File('$out/lib/src/placeholders.dart').existsSync(),
+      requests: File('$out/lib/src/html_request.dart').existsSync(),
+      navigation: File('$out/lib/src/navigation.dart').existsSync(),
+      components: File('$out/lib/src/components.dart').existsSync(),
+    ),
+  );
+  _write('$out/test/screens_test.dart', _smokeTest(pkg, fontEntries));
+  _write('$out/example/pubspec.yaml', _previewPubspec(pkg));
+  _write('$out/example/analysis_options.yaml', _analysisOptions);
+  _write('$out/example/lib/main.dart', _preview(pkg, emitted.emitters));
+  // As `dart format -l 120 .` in the package leaves it, so an edit to a page
+  // changes its own lines only.
+  final format = Process.runSync(_dart, ['format', '-l', '120', '$out/lib', '$out/test', '$out/example/lib']);
+  if (format.exitCode != 0) throw StateError('dart format: ${format.stderr}');
+  return Converted(pkg, emitted, copied.length, pictures.length);
+}
+
+/// The dart that runs this, else the one on the PATH.
+String get _dart {
+  final exe = Platform.resolvedExecutable;
+  return RegExp(r'(^|/)dart(\.exe)?$').hasMatch(exe) ? exe : 'dart';
+}
+
+/// A package name from a folder name: lower case words joined by `_`.
+String packageNameOf(String dir) {
+  final base = Directory(dir).absolute.uri.pathSegments.where((s) => s.isNotEmpty).last;
+  var s = base.replaceAll(RegExp(r'[^A-Za-z0-9]+'), '_').replaceAll(RegExp(r'^_+|_+$'), '').toLowerCase();
+  if (s.isEmpty || RegExp(r'^[0-9]').hasMatch(s)) s = 'screens_$s';
+  return _reserved.contains(s) ? '${s}_screens' : s;
+}
+
+const _reserved = {'flutter', 'css_box', 'flutter_svg', 'test', 'h2f', 'dart', 'main'};
+
+String _slug(String s) => s.replaceAll(RegExp(r'[^A-Za-z0-9]+'), '_').toLowerCase();
+
+/// A face's weight as pubspec states it: a multiple of 100, the middle of a
+/// range.
+int _weightOf(String w) {
+  final ns = [
+    for (final p in w.trim().split(RegExp(r'\s+')))
+      switch (p) {
+        'normal' => 400.0,
+        'bold' => 700.0,
+        _ => double.tryParse(p) ?? 400,
+      },
+  ];
+  // A range's face is drawn from its lower end up: 651 to 1000 is a bold.
+  return ((ns.reduce(math.min) / 100).ceil() * 100).clamp(100, 900);
+}
+
+String _pubspec(String pkg, String cssBox, Map<String, List<(String, int, bool)>> fonts, bool pictures) {
+  final b = StringBuffer()
+    ..writeln('name: $pkg')
+    ..writeln('description: Screens converted from HTML by h2f.')
+    ..writeln('version: 0.1.0')
+    ..writeln('publish_to: none')
+    ..writeln()
+    ..writeln('environment:')
+    ..writeln('  sdk: ^3.10.0')
+    ..writeln('  flutter: ">=3.47.0"')
+    ..writeln()
+    ..writeln('dependencies:')
+    ..writeln('  flutter:')
+    ..writeln('    sdk: flutter')
+    ..writeln('  # Our copy of css_box: it carries patches the published version lacks.')
+    ..writeln('  css_box:')
+    ..writeln('    path: $cssBox')
+    ..writeln('  flutter_svg: ^2.2.0')
+    ..writeln()
+    ..writeln('dev_dependencies:')
+    ..writeln('  flutter_lints: ^5.0.0')
+    ..writeln('  flutter_test:')
+    ..writeln('    sdk: flutter')
+    ..writeln()
+    ..writeln('flutter:')
+    ..writeln('  uses-material-design: false');
+  if (pictures) {
+    b
+      ..writeln('  assets:')
+      ..writeln('    - assets/pictures/');
+  }
+  if (fonts.isNotEmpty) {
+    b.writeln('  fonts:');
+    for (final MapEntry(key: family, value: faces) in fonts.entries) {
+      b
+        ..writeln('    - family: ${_yaml(family)}')
+        ..writeln('      fonts:');
+      final seen = <String>{};
+      for (final (asset, weight, italic) in faces) {
+        if (!seen.add('$asset|$weight|$italic')) continue;
+        b.writeln('        - asset: ${_yaml(asset)}');
+        if (weight != 400) b.writeln('          weight: $weight');
+        if (italic) b.writeln('          style: italic');
+      }
+    }
+  }
+  return b.toString();
+}
+
+String _previewPubspec(String pkg) =>
+    '''
+name: ${pkg}_preview
+description: A preview of the screens in package:$pkg.
+version: 0.1.0
+publish_to: none
+
+environment:
+  sdk: ^3.10.0
+  flutter: ">=3.47.0"
+
+dependencies:
+  flutter:
+    sdk: flutter
+  $pkg:
+    path: ..
+
+dev_dependencies:
+  flutter_lints: ^5.0.0
+
+flutter:
+  uses-material-design: false
+''';
+
+/// The package's library: every screen, and the list of them.
+String _library(
+  List<(String, String, String)> screens, {
+  required bool placeholders,
+  bool requests = false,
+  bool navigation = false,
+  bool components = false,
+}) => [
+  '/// Screens converted from HTML by h2f.',
+  'library;',
+  '',
+  "import 'package:flutter/widgets.dart' show Widget;",
+  '',
+  for (final (_, file, _) in screens) "import 'src/$file';",
+  '',
+  for (final (_, file, _) in screens) "export 'src/$file';",
+  "export 'src/tokens.dart';",
+  if (components) "export 'src/components.dart';",
+  if (placeholders) "export 'src/placeholders.dart';",
+  if (requests) "export 'src/html_request.dart' show HtmlRequest, HtmlRequestHandler, HtmlRequestKind;",
+  if (navigation) "export 'src/navigation.dart' show RouteHandler;",
+  '',
+  "/// Every screen in the package, with its page's title.",
+  'const screens = <(String, Widget)>[',
+  for (final (cls, _, title) in screens) '  (${_quote(title.replaceAll(RegExp(r'\s+'), ' ').trim())}, $cls()),',
+  '];',
+  '',
+].join('\n');
+
+String _preview(String pkg, List<Emitter> emitters) {
+  final hasRouter = emitters.length >= 2 && emitters.any((e) => e.usesNavigation || e.usesRequests);
+  if (!hasRouter) {
+    return '''
+// Generated by h2f: a preview of the screens in package:$pkg.
+import 'package:flutter/widgets.dart';
+import 'package:$pkg/$pkg.dart' show screens;
+
+void main() => runApp(const Preview());
+
+/// The package's screens, one at a time; the bar below the screen steps
+/// through them.
+class Preview extends StatefulWidget {
+  const Preview({super.key});
+
+  @override
+  State<Preview> createState() => _PreviewState();
+}
+
+class _PreviewState extends State<Preview> {
+  var _at = 0;
+
+  @override
+  Widget build(BuildContext context) {
+    return WidgetsApp(
+      color: const Color(0xFF000000),
+      builder: (context, _) => Column(
+        children: [
+          Expanded(child: screens[_at].\$2),
+          if (screens.length > 1)
+            DefaultTextStyle(
+              style: const TextStyle(fontSize: 14, color: Color(0xFFFFFFFF)),
+              child: ColoredBox(
+                color: const Color(0xFF222222),
+                child: Row(
+                  children: [
+                    _step('<', -1),
+                    Expanded(child: Center(child: Text(screens[_at].\$1))),
+                    _step('>', 1),
+                  ],
+                ),
+              ),
+            ),
+        ],
+      ),
+    );
+  }
+
+  Widget _step(String label, int by) => GestureDetector(
+    onTap: () => setState(() => _at = (_at + by) % screens.length),
+    child: Padding(padding: const EdgeInsets.all(12), child: Text(label)),
+  );
+}
+''';
+  }
+
+  final routeMap = <String, int>{};
+  void addRoute(String key, int idx) => routeMap.putIfAbsent(key.toLowerCase(), () => idx);
+  for (var i = 0; i < emitters.length; i++) {
+    final e = emitters[i];
+    final id = e.page.id;
+    final stem = e.fileName.replaceFirst(RegExp(r'\.dart$'), '');
+    for (final alias in [
+      '/$stem',
+      '/$stem.html',
+      '$stem.html',
+      './$stem.html',
+      stem,
+      '/$id',
+      '/$id.html',
+      '$id.html',
+      id,
+    ]) {
+      addRoute(alias, i);
+    }
+    if (stem == 'index' || stem == 'home') {
+      for (final rootAlias in const ['/', '/index', '/index.html', 'index.html', './index.html']) {
+        addRoute(rootAlias, i);
+      }
+    }
+  }
+  addRoute('/', 0);
+  addRoute('/index.html', 0);
+
+  final screenCases = [
+    for (var i = 0; i < emitters.length; i++)
+      () {
+        final e = emitters[i];
+        final args = [
+          if (e.usesNavigation) 'onNavigate: _navigate',
+          if (e.usesRequests) 'onRequest: (r) => _navigate(r.uri)',
+        ].join(', ');
+        final ctor = args.isEmpty ? 'const ${e.screenClass}()' : '${e.screenClass}($args)';
+        return '      $i => $ctor,';
+      }(),
+  ];
+  final titles = [for (final e in emitters) _quote((e.page.root.name ?? e.page.id).replaceAll(RegExp(r'\s+'), ' ').trim())];
+  final routeEntries = [for (final entry in routeMap.entries) '    ${_quote(entry.key)}: ${entry.value},'];
+
+  return '''
+// Generated by h2f: live multi-page preview router for package:$pkg.
+import 'package:flutter/widgets.dart';
+import 'package:$pkg/$pkg.dart';
+
+void main() => runApp(const Preview());
+
+/// Preview app with live inter-page routing across all screens in package:$pkg.
+class Preview extends StatefulWidget {
+  const Preview({super.key});
+
+  @override
+  State<Preview> createState() => _PreviewState();
+}
+
+class _PreviewState extends State<Preview> {
+  static const _titles = <String>[${titles.join(', ')}];
+  static const _routes = <String, int>{
+${routeEntries.join('\n')}
+  };
+
+  var _at = 0;
+
+  void _navigate(String raw) {
+    final clean = raw.split(RegExp(r'[?#]')).first.trim().toLowerCase();
+    final trimmed = clean.length > 1 && clean.endsWith('/') ? clean.substring(0, clean.length - 1) : clean;
+    final seg = trimmed.contains('/') ? trimmed.split('/').last : trimmed;
+    final next = _routes[trimmed] ?? _routes['/\$seg'] ?? _routes[seg];
+    if (next != null && next != _at) {
+      setState(() => _at = next);
+    }
+  }
+
+  Widget _buildScreen(int index) => switch (index) {
+${screenCases.join('\n')}
+      _ => const ${emitters.first.screenClass}(),
+    };
+
+  @override
+  Widget build(BuildContext context) {
+    return WidgetsApp(
+      color: const Color(0xFF000000),
+      builder: (context, _) => Column(
+        children: [
+          Expanded(child: _buildScreen(_at)),
+          DefaultTextStyle(
+            style: const TextStyle(fontSize: 14, color: Color(0xFFFFFFFF)),
+            child: ColoredBox(
+              color: const Color(0xFF222222),
+              child: Row(
+                children: [
+                  _step('<', -1),
+                  Expanded(child: Center(child: Text(_titles[_at]))),
+                  _step('>', 1),
+                ],
+              ),
+            ),
+          ),
+        ],
+      ),
+    );
+  }
+
+  Widget _step(String label, int by) => GestureDetector(
+    onTap: () => setState(() => _at = (_at + by) % _titles.length),
+    child: Padding(padding: const EdgeInsets.all(12), child: Text(label)),
+  );
+}
+''';
+}
+
+String _smokeTest(String pkg, Map<String, List<(String, int, bool)>> fonts) {
+  final uniqueFonts = <String, List<String>>{};
+  for (final MapEntry(key: family, value: faces) in fonts.entries) {
+    final assets = <String>[];
+    final seen = <String>{};
+    for (final (asset, _, _) in faces) {
+      if (seen.add(asset)) assets.add(asset);
+    }
+    if (assets.isNotEmpty) uniqueFonts[family] = assets;
+  }
+  final b = StringBuffer()
+    ..writeln("// Generated by h2f: each screen builds and lays out at a phone's size.");
+  if (uniqueFonts.isNotEmpty) {
+    b
+      ..writeln("import 'dart:io';")
+      ..writeln()
+      ..writeln("import 'package:flutter/services.dart' show ByteData, FontLoader;");
+  }
+  b
+    ..writeln("import 'package:flutter/widgets.dart';")
+    ..writeln("import 'package:flutter_test/flutter_test.dart';")
+    ..writeln("import 'package:$pkg/$pkg.dart' show screens;")
+    ..writeln();
+  if (uniqueFonts.isNotEmpty) {
+    b
+      ..writeln('Future<void> _loadFonts() async {')
+      ..writeln('  TestWidgetsFlutterBinding.ensureInitialized();')
+      ..writeln('  const families = <String, List<String>>{');
+    for (final MapEntry(key: family, value: assets) in uniqueFonts.entries) {
+      final list = assets.map(_quote).join(', ');
+      b.writeln('    ${_quote(family)}: [$list],');
+    }
+    b
+      ..writeln('  };')
+      ..writeln('  for (final MapEntry(:key, :value) in families.entries) {')
+      ..writeln("    for (final name in [key, 'packages/$pkg/\$key']) {")
+      ..writeln('      final loader = FontLoader(name);')
+      ..writeln('      for (final path in value) {')
+      ..writeln('        final file = File(path);')
+      ..writeln('        if (file.existsSync()) {')
+      ..writeln('          loader.addFont(Future<ByteData>.value(ByteData.sublistView(file.readAsBytesSync())));')
+      ..writeln('        }')
+      ..writeln('      }')
+      ..writeln('      await loader.load();')
+      ..writeln('    }')
+      ..writeln('  }')
+      ..writeln('}')
+      ..writeln();
+  }
+  b.writeln('void main() {');
+  if (uniqueFonts.isNotEmpty) {
+    b.writeln('  setUpAll(_loadFonts);');
+  }
+  b
+    ..writeln('  for (final (title, screen) in screens) {')
+    ..writeln('    testWidgets(title, (tester) async {')
+    ..writeln('      tester.view.physicalSize = const Size(390, 844);')
+    ..writeln('      tester.view.devicePixelRatio = 1;')
+    ..writeln('      addTearDown(tester.view.reset);')
+    ..writeln('      await tester.pumpWidget(')
+    ..writeln('        Directionality(')
+    ..writeln('          textDirection: TextDirection.ltr,')
+    ..writeln('          child: MediaQuery(data: const MediaQueryData(size: Size(390, 844)), child: screen),')
+    ..writeln('        ),')
+    ..writeln('      );')
+    ..writeln('      expect(tester.takeException(), isNull);')
+    ..writeln('    });')
+    ..writeln('  }')
+    ..writeln('}');
+  return b.toString();
+}
+
+String _quote(String s) => "'${s.replaceAll(r'\', r'\\').replaceAll("'", r"\'").replaceAll(r'$', r'\$')}'";
+
+const _analysisOptions = '''
+include: package:flutter_lints/flutter.yaml
+
+formatter:
+  page_width: 120
+
+analyzer:
+  exclude:
+    - build/**
+    - packages/**
+    - example/**
+    - android/**
+    - ios/**
+    - linux/**
+    - macos/**
+    - web/**
+    - windows/**
+''';
+
+String _yaml(String s) => RegExp(r'^[A-Za-z0-9_./ -]+$').hasMatch(s) && !s.startsWith(' ') ? s : jsonEncode(s);
+
+void _write(String path, String text) {
+  File(path)
+    ..parent.createSync(recursive: true)
+    ..writeAsStringSync(text);
+}
+
+void _copy(String from, String to) {
+  File(to).parent.createSync(recursive: true);
+  File(from).copySync(to);
+}
+
+void _copyDir(String from, String to) {
+  for (final e in Directory(from).listSync(recursive: true)) {
+    if (e is! File) continue;
+    _copy(e.path, '$to${e.path.substring(from.length)}');
+  }
+}

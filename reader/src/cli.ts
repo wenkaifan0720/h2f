@@ -1,0 +1,68 @@
+// bun h2f/reader/src/cli.ts <page.html>... -o <dir> [--viewport WxH] [--board <id>] [--site-root <dir>] [--fonts-dir <dir>] [--pics <dir>] [--stand-ins <dir>]
+//   [--widths 390,768,1440] [--no-ranges] [--no-scheme] [--no-states]
+// bun h2f/reader/src/cli.ts --pages <list> -o <dir> [...]: each line "<id><TAB><page.html>[<TAB><site root>]", written to <dir>/<id>/.
+// Each page: <dir>/<id>/page.json and <dir>/<id>/messages.json, id the HTML file's basename without its extension
+// (or the id --pages gives). Exit 1 only when a page could not be read at all; what isn't supported is a message.
+// The site root is where root-relative addresses resolve (default: the page's directory); --fonts-dir is the resolver's
+// font store, read for its Google Fonts cache; --pics copies each picture file there. The page is read as it is (as
+// bench-raw and catalog-raw were resolved); --stand-ins <dir> applies drip's stand-in rule as the resolver's plain pages
+// have it (general, Taffy), native's stand-in faces read from <dir> (packages/native/assets/fonts). Nothing else is read
+// outside the page's site and the folders given.
+// (M2) Media ranges: the page is read again at a width inside each range its width queries make, the first of --widths
+// inside it (default 390,768,1440, the responsive sets' oracle widths; bench and catalog were resolved with 375,390,430),
+// else its lower bound; each element keeps what differs there (FORMAT ranges). --no-ranges reads the base width only.
+// (step 3) The dark scheme: a page with an @media (prefers-color-scheme: dark) rule or a color-scheme listing dark is read
+// again preferring dark; each element keeps what differs as its scheme:dark state. --no-scheme leaves it out.
+// (step 4) The states (FORMAT v2, v2.5): each owner's pseudo-class states, read with the state forced; the pairs, the nested
+// owners, each under the dark scheme and in each width range; openers and closers static HTML declares. --no-states
+// leaves them out.
+import { mkdirSync, readFileSync, writeFileSync } from "node:fs";
+import { basename, join, resolve } from "node:path";
+import { readPage } from "./build.ts";
+
+const args = process.argv.slice(2);
+const jobs: { id: string | null; html: string; siteRoot?: string }[] = [];
+let widths: number[] | undefined, ranges = true;
+let scheme: "light" | undefined;
+let states = true;
+let out = "", vw = 390, vh = 844, board: string | undefined, siteRoot: string | undefined, fontsDir: string | undefined, picsDir: string | undefined, standIns: string | undefined;
+for (let i = 0; i < args.length; i++) {
+  const a = args[i]!;
+  if (a === "-o" || a === "--out") out = args[++i]!;
+  else if (a === "--viewport") { const m = /^(\d+)x(\d+)$/.exec(args[++i] ?? ""); if (!m) throw new Error("--viewport WxH"); vw = +m[1]!; vh = +m[2]!; }
+  else if (a === "--board") board = args[++i];
+  else if (a === "--widths") { widths = (args[++i] ?? "").split(",").map(Number); if (!widths.length || widths.some((w) => !Number.isFinite(w) || w <= 0)) throw new Error("--widths W,W,..."); }
+  else if (a === "--no-ranges") ranges = false;
+  else if (a === "--no-scheme") scheme = "light";
+  else if (a === "--no-states") states = false;
+  else if (a === "--site-root") siteRoot = resolve(args[++i]!);
+  else if (a === "--fonts-dir") fontsDir = resolve(args[++i]!);
+  else if (a === "--pics") picsDir = resolve(args[++i]!);
+  else if (a === "--stand-ins") standIns = resolve(args[++i]!);
+  else if (a === "--pages") {
+    for (const line of readFileSync(args[++i]!, "utf8").split("\n")) {
+      if (!line.trim()) continue;
+      const [id, html, root] = line.split("\t");
+      jobs.push({
+        id: id!,
+        html: resolve(html!),
+        siteRoot: root ? resolve(root) : undefined,
+      });
+    }
+  } else jobs.push({ id: null, html: resolve(a) });
+}
+if (!jobs.length || !out) { console.error("usage: cli.ts <page.html>... | --pages <list>  -o <dir> [--viewport WxH] [--board id] [--site-root dir] [--fonts-dir dir] [--pics dir] [--stand-ins dir] [--widths W,W,...] [--no-ranges] [--no-scheme] [--no-states]"); process.exit(2); }
+let failed = 0;
+for (const j of jobs) {
+  const dir = join(out, j.id ?? basename(j.html).replace(/\.[^.]+$/, ""));
+  try {
+    const { page, messages } = readPage(j.html, { viewport: { width: vw, height: vh }, boardId: board, siteRoot: j.siteRoot ?? siteRoot, fontsDir, picsDir, standIns, widths, ranges, scheme, states });
+    mkdirSync(dir, { recursive: true });
+    writeFileSync(join(dir, "page.json"), JSON.stringify(page, null, 1) + "\n");
+    writeFileSync(join(dir, "messages.json"), JSON.stringify(messages.list, null, 1) + "\n");
+  } catch (e) {
+    failed++;
+    console.error(j.html + ": " + ((e as Error).stack ?? e));
+  }
+}
+process.exit(failed ? 1 : 0);

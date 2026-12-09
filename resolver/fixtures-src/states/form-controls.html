@@ -1,0 +1,44 @@
+<!doctype html>
+<html lang="en"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1">
+<title>Form controls, styled</title>
+<style>
+*{box-sizing:border-box}
+body{margin:0;font-family:system-ui,sans-serif;font-size:16px;line-height:1.4;color:#1f2937;background:#f8fafc}
+button,input,select,textarea{font-family:inherit}
+main{max-width:720px;margin:0 auto;padding:32px 20px;display:flex;flex-direction:column;gap:20px}
+h1{font-size:22px;margin:0}
+
+form{display:grid;gap:14px}
+label{font-size:14px;font-weight:600}
+.in,textarea,select{width:100%;padding:12px 14px;border:1px solid #cbd5e1;border-radius:10px;background:#fff;font:16px system-ui,sans-serif;color:#0f172a}
+.in::placeholder,textarea::placeholder{color:#94a3b8;font-style:italic}
+textarea{min-height:96px;resize:vertical}
+select{appearance:none;background-image:linear-gradient(45deg,transparent 50%,#64748b 50%),linear-gradient(135deg,#64748b 50%,transparent 50%);background-position:calc(100% - 20px) 50%,calc(100% - 15px) 50%;background-size:5px 5px;background-repeat:no-repeat}
+.row{display:flex;gap:16px;align-items:center}
+.cb{appearance:none;width:22px;height:22px;border:2px solid #64748b;border-radius:6px;display:grid;place-content:center;margin:0}
+.cb::before{content:"";width:12px;height:12px;border-radius:2px;background:#2563eb;transform:scale(0);transition:transform .15s}
+.cb:checked::before{transform:scale(1)}
+input[type=radio]{accent-color:#db2777;width:20px;height:20px}
+input[type=range]{accent-color:#0891b2;width:100%}
+.native{all:revert}
+button{padding:12px 18px;border:0;border-radius:10px;background:#0f172a;color:#fff;font:600 16px system-ui,sans-serif}
+button.ghost{background:transparent;color:#0f172a;border:1px solid #0f172a}
+.fl{position:relative}
+.fl .in{padding-top:20px}
+.fl span{position:absolute;left:15px;top:5px;font-size:12px;color:#64748b;transition:all .15s}
+.fl .in:placeholder-shown+span{top:14px;font-size:16px}
+</style></head><body><main>
+<h1>Form controls, styled</h1>
+<form>
+<label>Name <input class="in" type="text" placeholder="Ada Lovelace"></label>
+<label>Email <input class="in" type="email" value="ada@example.com"></label>
+<div class="fl"><input class="in" type="text" placeholder=" "><span>Floating label</span></div>
+<label>Notes <textarea placeholder="Anything we should know?"></textarea></label>
+<label>Seat <select><option>Window</option><option selected>Aisle</option><option disabled>Middle</option></select></label>
+<div class="row"><input class="cb" type="checkbox" checked> Custom checkbox <input class="cb" type="checkbox"> unchecked</div>
+<div class="row"><input type="radio" name="r" checked> One <input type="radio" name="r"> Two</div>
+<input type="range" min="0" max="10" value="7">
+<div class="row"><input class="native" type="checkbox" checked> Native checkbox <input class="native" type="text" value="Native text"> </div>
+<div class="row"><button type="button">Save</button><button class="ghost" type="button">Cancel</button></div>
+</form>
+</main></body></html>

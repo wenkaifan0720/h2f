@@ -1,0 +1,1511 @@
+/// A small Dart expression tree that knows where `const` goes.
+library;
+
+import 'names.dart';
+
+/// A Dart expression being built.
+sealed class X {
+  const X();
+
+  /// Whether the whole expression can be a constant.
+  bool get k;
+
+  /// The code, inside a constant context or not.
+  String render(bool inConst);
+
+  /// While a shared widget's body is written: the leaves of its first use
+  /// that are parameters, by identity, and the parameter each one is.
+  static Map<X, X>? subst;
+
+  /// While a shared widget's body is written: the layer-name comments in
+  /// it its uses disagree on, which are left out.
+  static Set<X>? silent;
+
+  /// While a shared widget's body is written: the owners of states (the
+  /// names state keys start with) its uses differ in, and the parameter
+  /// each one is ([ownedCode]).
+  static Map<String, String>? owners;
+
+  /// While a branch of a [Sel] that is another use's is written: its owners
+  /// of states by the names this use's have.
+  static Map<String, String>? renames;
+}
+
+final _quoted = RegExp(r"'((?:[^'\\$]|\\.)*)'");
+
+/// [code] with the owners of states its strings name as their parameters
+/// ([X.owners]), after [X.renames]: `'tab2:hover'` is `'$id:hover'`,
+/// `'tab2'` is `id`.
+String ownedCode(String code) => owned(code).$1;
+
+/// [ownedCode], and whether it put a parameter in.
+(String, bool) owned(String code) {
+  final owners = X.owners ?? const {}, renames = X.renames ?? const {};
+  if ((owners.isEmpty && renames.isEmpty) || !code.contains("'")) return (code, false);
+  var param = false;
+  final out = code.replaceAllMapped(_quoted, (m) {
+    final body = m[1]!;
+    final whole = renames[body] ?? body;
+    if (owners[whole] case final p?) {
+      param = true;
+      return p;
+    }
+    if (whole != body) return "'$whole'";
+    var hit = false;
+    final parts = body.split(' ');
+    for (var i = 0; i < parts.length; i++) {
+      if (ownerOf(parts[i]) case (final name, final at)) {
+        final to = renames[name] ?? name;
+        final p = owners[to];
+        if (p == null && to == name) continue;
+        final after = parts[i].substring(at + name.length);
+        // `${p}` where an identifier letter follows it or `p` is a property access (e.g. `widget.id`).
+        final ref = ((p != null && p.contains('.')) || RegExp(r'^[A-Za-z0-9_]').hasMatch(after)) ? '\${$p}' : '\$$p';
+        parts[i] = '${parts[i].substring(0, at)}${p == null ? to : ref}$after';
+        param |= p != null;
+        hit = true;
+      }
+    }
+    return hit ? "'${parts.join(' ')}'" : m[0]!;
+  });
+  return (out, param);
+}
+
+/// A state read as the emitter holds it (`context.state(base, {':hover':
+/// x})`) written with Flutter's states: a [WidgetStateMap] whose first key
+/// that is on wins, the most specific first and `WidgetState.any`, the
+/// base, last, as `WidgetStateProperty.fromMap` resolves it.
+String _stateRead(Call c) {
+  final map = _StateMap.of(c.pos.last, c.pos[c.pos.length - 2])!;
+  final lead = [for (final p in c.pos.take(c.pos.length - 2)) p.render(false)];
+  final named = [for (final e in c.named.entries) '${e.key}: ${e.value.render(false)}'];
+  return '${c.name}(${[...lead, map.render(false), ...named].join(', ')})';
+}
+
+/// A state read's map with its base, as Flutter's `WidgetStateMap`
+/// ([_stateRead]); a choice between two maps of one widget's uses ([Sel])
+/// a choice between two such.
+class _StateMap extends Lit {
+  _StateMap(this.map, this.base) : super('');
+  final MapX map;
+  final X base;
+
+  static X? of(X x, X base) => switch (x) {
+    MapX m => _StateMap(m, base),
+    Sel s => switch ((of(s.on, base), of(s.off, base))) {
+      (final on?, final off?) => Sel(s.attr, s.flag, on, off, renames: s.renames, otherOn: s.otherOn),
+      _ => null,
+    },
+    _ => null,
+  };
+
+  List<(String, bool)> get _keys => [for (final k in map.keys) stateKeyCode(k)];
+
+  @override
+  bool get k => base.k && map.items.every((x) => x.k) && _keys.every((k) => k.$2);
+
+  @override
+  String render(bool inConst) {
+    final keys = _keys;
+    final konst = base.k && map.items.every((x) => x.k) && keys.every((k) => k.$2);
+    final inner = inConst || konst;
+    final entries = [
+      for (var i = map.items.length - 1; i >= 0; i--) '${keys[i].$1}: ${map.items[i].render(inner)}',
+      'WidgetState.any: ${base.render(inner)}',
+    ];
+    return '${!inConst && konst ? 'const ' : ''}{${entries.join(', ')},}';
+  }
+}
+
+/// The Flutter state a CSS state key is, and whether it is a constant: an
+/// element's own (`:hover`) a [WidgetState] (`WidgetState.hovered`), two
+/// at once both (`WidgetState.hovered & WidgetState.pressed`),
+/// `:focus-visible` and `:focus-within` the runtime's `focusVisible` and
+/// `focusWithin`; any other (another element's, the colour scheme's,
+/// `:placeholder-shown`) a `CssState` of the key.
+(String, bool) stateKeyCode(String key) {
+  if (key.startsWith(':') && !key.contains(' ')) {
+    final parts = [for (final a in cssStateAtoms(key.substring(1))) _flutterStates[a]];
+    if (parts.length == 1 && parts.single != null) return (parts.single!, !parts.single!.startsWith('~'));
+    if (parts.length == 2 && parts.every((p) => p != null && (p.startsWith('WidgetState.') || p.startsWith('~')))) {
+      return (parts.join(' & '), false);
+    }
+  }
+  final (code, param) = owned(str(key));
+  return ('CssState($code)', !param);
+}
+
+const _flutterStates = {
+  'hover': 'WidgetState.hovered',
+  'active': 'WidgetState.pressed',
+  'focus': 'WidgetState.focused',
+  'checked': 'WidgetState.selected',
+  'disabled': 'WidgetState.disabled',
+  'not(:checked)': '~WidgetState.selected',
+  'not(:disabled)': '~WidgetState.disabled',
+  'focus-visible': 'focusVisible',
+  'focus-within': 'focusWithin',
+};
+
+/// `hover:not(:checked)` as `hover` and `not(:checked)`.
+List<String> cssStateAtoms(String s) {
+  final out = <String>[];
+  var depth = 0, start = 0;
+  for (var i = 0; i < s.length; i++) {
+    final ch = s[i];
+    if (ch == '(') depth++;
+    if (ch == ')') depth--;
+    if (ch == ':' && depth == 0) {
+      out.add(s.substring(start, i));
+      start = i + 1;
+    }
+  }
+  out.add(s.substring(start));
+  return out.where((a) => a.isNotEmpty).toList();
+}
+
+/// [test] with each `context.isOn('key')` in it written with Flutter's
+/// states: the nearest owner's `context.isOn(WidgetState.focused)`,
+/// another's `context.isOn(WidgetState.hovered, 'card')`, a key of
+/// several or none an element's `context.isOn(CssState('...'))`.
+String typedIsOn(String test) => test.replaceAllMapped(RegExp(r"context\.isOn\('([^']*)'\)"), (m) {
+  final key = m[1]!;
+  if (key.startsWith(':') && !key.contains(' ')) return 'context.isOn(${stateKeyCode(key).$1})';
+  final at = key.indexOf(':');
+  if (!key.contains(' ') && at > 0 && !key.startsWith('scheme:')) {
+    return "context.isOn(${stateKeyCode(key.substring(at)).$1}, '${key.substring(0, at)}')";
+  }
+  return 'context.isOn(CssState(${str(key)}))';
+});
+
+/// The owner a part of a state key names, and where: `tab2` in
+/// `tab2:hover` and in `anim:tab2`.
+(String, int)? ownerOf(String part) {
+  if (part.startsWith('anim:')) return (part.substring(5), 5);
+  final at = part.indexOf(':');
+  return at > 0 ? (part.substring(0, at), 0) : null;
+}
+
+/// Code written as it is: a number, a string, a name.
+class Lit extends X {
+  const Lit(this.code, {bool k = true}) : _isConst = k;
+  final String code;
+  final bool _isConst;
+  @override
+  bool get k => _isConst && !(X.subst?.containsKey(this) ?? false) && !owned(code).$2;
+  @override
+  String render(bool inConst) => X.subst?[this]?.render(inConst) ?? ownedCode(code);
+}
+
+/// Whether [x] holds any of [subst]'s keys.
+bool touches(X x, Map<X, X> subst) {
+  if (subst.containsKey(x)) return true;
+  return switch (x) {
+    Tok t => touches(t.value, subst),
+    Call c => c.pos.any((p) => touches(p, subst)) || c.named.values.any((v) => touches(v, subst)),
+    ListX l => l.items.any((i) => touches(i, subst)),
+    Named n => touches(n.inner, subst),
+    Ref r => touches(r.call ?? r.body, subst),
+    Fn f => touches(f.body, subst),
+    Then t => touches(t.target, subst),
+    Pick p => p.runs.any((r) => touches(r.$2, subst)),
+    Cond c => touches(c.item, subst),
+    ForX f => (f.data != null && touches(f.data!, subst)) || touches(f.body, subst),
+    RecordX r => r.fields.any((f) => touches(f.$2, subst)),
+    _ => false,
+  };
+}
+
+/// The viewport's width where a widget is built; a build reads it once
+/// ([readSizeOnce]).
+const viewportWidth = 'MediaQuery.sizeOf(context).width';
+
+/// The name of the breakpoint at [from] px: Tailwind's where it is one of
+/// its screens (`sm` 640, `lg` 1024), else `bp900`.
+String breakpointName(int from) => const {640: 'sm', 768: 'md', 1024: 'lg', 1280: 'xl', 1536: 'xxl'}[from] ?? 'bp$from';
+
+/// [body], a build's return expression, with the viewport's size read once
+/// before it: (the locals, the expression reading them). The size is the
+/// same under every context of one build.
+(List<String>, String) readSizeOnce(String body) => readSizeOnceBlock(const [], body);
+
+/// Hoists `MediaQuery.sizeOf(context)`, theme color palette lookups, and screen
+/// state-scope lookups once across [hoistedLocals] (`(name, rhs)`) and [body].
+(List<String>, String) readSizeOnceBlock(
+  List<(String, String)> hoistedLocals,
+  String body, {
+  Set<String> reserved = const {},
+}) {
+  final (sizeLocals, sizeBody) = _readSizeOnceCore(hoistedLocals, body);
+  final (colLocals, colBody) = _hoistPaletteColors(sizeLocals, sizeBody, reserved: reserved);
+  return _hoistStateScope(colLocals, colBody, reserved: reserved);
+}
+
+final _paletteReadRx = RegExp(r'\b((?:styles\.)?(?:_Colors|[A-Z][A-Za-z0-9_]*Colors)\.of\(context\))\.');
+final _stateScopeReadRx = RegExp(r'\b(_[A-Za-z0-9_]*StateScope\.of\(context\))\.');
+
+(List<String>, String) _hoistPaletteColors(
+  List<String> locals,
+  String body, {
+  Set<String> reserved = const {},
+}) {
+  final allText = [...locals, body].join('\n');
+  final matches = _paletteReadRx.allMatches(allText).toList();
+  if (matches.length < 2) return (locals, body);
+  final expr = matches.first[1]!;
+  final count = matches.where((m) => m[1] == expr).length;
+  if (count < 2) return (locals, body);
+  String free(String base) {
+    for (var n = base, i = 2; ; n = '$base$i', i++) {
+      if (!reserved.contains(n) &&
+          !RegExp(r'(?<![\w.$])' + RegExp.escape(n) + r'(?![\w$]|\s*:(?!:))').hasMatch(allText)) {
+        return n;
+      }
+    }
+  }
+  final name = free('colors');
+  return (
+    ['final $name = $expr;', for (final l in locals) l.replaceAll('$expr.', '$name.')],
+    body.replaceAll('$expr.', '$name.'),
+  );
+}
+
+(List<String>, String) _hoistStateScope(
+  List<String> locals,
+  String body, {
+  Set<String> reserved = const {},
+}) {
+  final allText = [...locals, body].join('\n');
+  final matches = _stateScopeReadRx.allMatches(allText).toList();
+  if (matches.length < 2) return (locals, body);
+  final expr = matches.first[1]!;
+  final scopeClass = expr.substring(0, expr.indexOf('.'));
+  if (body.contains('$scopeClass(')) return (locals, body);
+  final count = matches.where((m) => m[1] == expr).length;
+  if (count < 2) return (locals, body);
+  String free(String base) {
+    for (var n = base, i = 2; ; n = '$base$i', i++) {
+      if (!reserved.contains(n) &&
+          !RegExp(r'(?<![\w.$])' + RegExp.escape(n) + r'(?![\w$]|\s*:(?!:))').hasMatch(allText)) {
+        return n;
+      }
+    }
+  }
+  final name = free('state');
+  return (
+    ['final $name = $expr;', for (final l in locals) l.replaceAll('$expr.', '$name.')],
+    body.replaceAll('$expr.', '$name.'),
+  );
+}
+
+(List<String>, String) _readSizeOnceCore(List<(String, String)> hoistedLocals, String body) {
+  const w = viewportWidth, h = 'MediaQuery.sizeOf(context).height';
+  final reads = w.split('.width').first;
+  final allText = [for (final (n, e) in hoistedLocals) '$n = $e', body].join('\n');
+  if (!allText.contains(reads)) {
+    return ([for (final (n, e) in hoistedLocals) 'final $n = $e;'], body);
+  }
+  final hasH = allText.contains(h);
+  final takenNames = {for (final (n, _) in hoistedLocals) n};
+  // A name the expression already uses for something else is left to it.
+  String free(String name) {
+    for (var n = name, i = 2; ; n = '$name$i', i++) {
+      if (!takenNames.contains(n) &&
+          !RegExp(r'(?<![\w.$])' + RegExp.escape(n) + r'(?![\w$]|\s*:(?!:))').hasMatch(allText)) {
+        return n;
+      }
+    }
+  }
+
+  if (!hasH && allText.split(reads).length - 1 == allText.split(w).length - 1) {
+    final wCount = allText.split(w).length - 1;
+    if (wCount == 1) {
+      return (
+        [for (final (n, e) in hoistedLocals) 'final $n = ${e.replaceAll(w, 'context.w')};'],
+        body.replaceAll(w, 'context.w'),
+      );
+    }
+    final name = free('width');
+    return (
+      ['final $name = context.w;', for (final (n, e) in hoistedLocals) 'final $n = ${e.replaceAll(w, name)};'],
+      body.replaceAll(w, name),
+    );
+  }
+  if (hasH && allText.split(reads).length - 1 == allText.split(h).length - 1) {
+    final hCount = allText.split(h).length - 1;
+    if (hCount == 1) {
+      return (
+        [for (final (n, e) in hoistedLocals) 'final $n = ${e.replaceAll(h, 'context.h')};'],
+        body.replaceAll(h, 'context.h'),
+      );
+    }
+    final name = free('height');
+    return (
+      ['final $name = context.h;', for (final (n, e) in hoistedLocals) 'final $n = ${e.replaceAll(h, name)};'],
+      body.replaceAll(h, name),
+    );
+  }
+  final name = free('size');
+  return (
+    ['final $name = $reads;', for (final (n, e) in hoistedLocals) 'final $n = ${e.replaceAll(reads, name)};'],
+    body.replaceAll(reads, name),
+  );
+}
+
+/// A value that changes with the viewport's width (FORMAT v1.3 ranges):
+/// [runs] are (the width a run starts at, its value), in order; the first
+/// starts at 0. A text style that changes is one responsive token of
+/// [tokens], named once and called with the context.
+class Pick extends X {
+  Pick(this.runs, this.tokens);
+  final List<(int, X)> runs;
+  final Tokens tokens;
+
+  /// Active enclosing viewport width bounds `[min, max)` while rendering
+  /// inside an outer [Pick] arm, so dominated width tests fold away.
+  static int? activeMinWidth;
+  static int? activeMaxWidth;
+
+  @override
+  bool get k => false;
+
+  List<(int, int?, X)> _activeRuns() {
+    final loBound = activeMinWidth ?? 0;
+    final hiBound = activeMaxWidth;
+    final out = <(int, int?, X)>[];
+    for (var i = 0; i < runs.length; i++) {
+      final lo = runs[i].$1;
+      final hi = i + 1 < runs.length ? runs[i + 1].$1 : null;
+      if (hi != null && hi <= loBound) continue;
+      if (hiBound != null && lo >= hiBound) continue;
+      final effLo = lo < loBound ? loBound : lo;
+      final effHi = hiBound == null ? hi : (hi == null || hiBound < hi ? hiBound : hi);
+      out.add((effLo, effHi, runs[i].$2));
+    }
+    return out.isEmpty ? [(runs.first.$1, null, runs.first.$2)] : out;
+  }
+
+  /// The width test chain, `w >= 1024 ? b : a`, over [w], or `w.bp(base, const {...})`
+  /// when 3+ pure-constant breakpoints exist.
+  String chain(String w, String Function(X) r) {
+    if (runs.length >= 3 && runs.every((run) => _isBpValue(run.$2))) {
+      final base = r(runs.first.$2);
+      final entries = [for (final (from, v) in runs.skip(1)) '${tokens.breakpoint(from)}: ${r(v)}'];
+      return '$w.bp($base, const {${entries.join(', ')}})';
+    }
+    var out = r(runs.first.$2);
+    for (final (from, v) in runs.skip(1)) {
+      out = '$w >= ${tokens.breakpoint(from)} ? ${r(v)} : $out';
+    }
+    return out;
+  }
+
+  static bool _isBpValue(X x) => switch (x) {
+    Lit l => l.k,
+    Tok t => t.k,
+    Call c when c.k => _bpValueCall(c.name),
+    ListX l when l.k => l.items.every(_isBpValue),
+    _ => false,
+  };
+
+  static bool _bpValueCall(String name) {
+    final head = name.split('.').first;
+    return const {
+      'EdgeInsets',
+      'EdgeInsetsDirectional',
+      'TextStyle',
+      'BoxDecoration',
+      'GradientBand',
+      'InnerShadow',
+      'Color',
+      'Offset',
+      'Size',
+      'Alignment',
+      'AlignmentDirectional',
+      'FractionalOffset',
+      'BorderRadius',
+      'Radius',
+      'Border',
+      'BorderSide',
+      'BoxConstraints',
+      'BoxShadow',
+      'Shadow',
+      'LinearGradient',
+      'RadialGradient',
+      'SweepGradient',
+      'ColorFilter',
+      'DecorationImage',
+      'FaceMetrics',
+      'InlineFont',
+      'Timing',
+      'Steps',
+      'Cubic',
+      'AutoEdges',
+      'FontFeature',
+      'FontVariation',
+    }.contains(head);
+  }
+
+  static final _numLit = RegExp(r'^-?(?:\d+(?:\.\d+)?|double\.infinity)$');
+
+  @override
+  String render(bool inConst) => renderTyped(inConst, null);
+
+  String renderTyped(bool inConst, String? expectedType) {
+    final active = _activeRuns();
+    if (active.length == 1) {
+      final (lo, hi, v) = active.single;
+      final prevMin = activeMinWidth, prevMax = activeMaxWidth;
+      activeMinWidth = lo;
+      activeMaxWidth = hi;
+      try {
+        return _renderWithType(v, inConst, expectedType);
+      } finally {
+        activeMinWidth = prevMin;
+        activeMaxWidth = prevMax;
+      }
+    }
+    if (activeMinWidth == null &&
+        activeMaxWidth == null &&
+        !tokens.sourceOnly &&
+        runs.every((r) => r.$2 is Tok && (r.$2 as Tok).kind == 't')) {
+      return '${tokens.responsive(this)}(context)';
+    }
+    final armType = active.any((a) => _isNullExpr(a.$3)) ? null : expectedType;
+    String renderArm(int lo, int? hi, X v, {bool armConst = false}) {
+      final prevMin = activeMinWidth, prevMax = activeMaxWidth;
+      activeMinWidth = lo;
+      activeMaxWidth = hi;
+      try {
+        return _renderWithType(v, armConst, armType);
+      } finally {
+        activeMinWidth = prevMin;
+        activeMaxWidth = prevMax;
+      }
+    }
+
+    if (active.length >= 3 && active.every((a) => _isBpValue(a.$3) && !_isNullExpr(a.$3))) {
+      final base = renderArm(active.first.$1, active.first.$2, active.first.$3, armConst: false);
+      final vals = [
+        for (final (lo, hi, v) in active.skip(1)) (lo, renderArm(lo, hi, v, armConst: true)),
+      ];
+      final allRendered = [base, for (final (_, s) in vals) s];
+      final allNum = allRendered.every(_numLit.hasMatch);
+      final hasFloat = allNum && allRendered.any((s) => s.contains('.'));
+      final typeArg = (hasFloat || (allNum && expectedType == 'double')) ? '<double>' : '';
+      final entries = [for (final (lo, s) in vals) '${tokens.breakpoint(lo)}: $s'];
+      return '$viewportWidth.bp$typeArg($base, const {${entries.join(', ')}})';
+    }
+
+    var out = renderArm(active.first.$1, active.first.$2, active.first.$3);
+    for (final (lo, hi, v) in active.skip(1)) {
+      out = '$viewportWidth >= ${tokens.breakpoint(lo)} ? ${renderArm(lo, hi, v)} : $out';
+    }
+    return '($out)';
+  }
+}
+
+/// An item of a list that is only there over some widths: `if (cond) item`.
+class Cond extends X {
+  Cond(this.test, this.item);
+  final String test;
+  final X item;
+  @override
+  bool get k => false;
+  @override
+  String render(bool inConst) => 'if (${ownedCode(typedIsOn(test))}) ${item.render(false)}';
+}
+
+/// A repeated contiguous run of sibling items folded into a Dart collection-`for`:
+/// `for (final binder in data) body`, or `for (var i = 0; i < count; i++) body`.
+class ForX extends X {
+  ForX(this.binder, this.data, this.body) : count = null;
+  ForX.repeat(this.count, this.body) : binder = '', data = null;
+
+  final String binder;
+  final X? data;
+  final int? count;
+  final X body;
+
+  @override
+  bool get k => false;
+
+  @override
+  String render(bool inConst) => count != null
+      ? 'for (var i = 0; i < $count; i++) ${body.render(false)}'
+      : 'for (final $binder in ${data!.render(false)}) ${body.render(false)}';
+}
+
+/// A Dart named record literal `(field1: v1, field2: v2)` for a repeat-loop row.
+class RecordX extends X {
+  RecordX(this.fields);
+  final List<(String, X)> fields;
+
+  @override
+  bool get k => fields.every((f) => f.$2.k);
+
+  @override
+  String render(bool inConst) {
+    final parts = [for (final (name, val) in fields) '$name: ${val.render(inConst)}'];
+    final trailing = fields.length == 1 ? ',' : '';
+    return '(${parts.join(', ')}$trailing)';
+  }
+}
+
+/// `(flag ? on : off)`: what differs between uses of one widget whose
+/// elements differ in a state attribute (`aria-selected`), [flag] the
+/// parameter named for it, [attr]. Where [flag] is written as it is, the
+/// one side it picks.
+class Sel extends Call {
+  Sel(this.attr, X flag, X on, X off, {this.renames = const {}, this.otherOn = false})
+    : super('?', pos: [flag, on, off], ctorConst: false);
+  final String attr;
+
+  /// The owners of states the branch that is another use's names, by the
+  /// names this use's have; [otherOn]: that branch is [on].
+  final Map<String, String> renames;
+  final bool otherOn;
+  X get flag => pos[0];
+  X get on => pos[1];
+  X get off => pos[2];
+
+  @override
+  bool get k => flag.k && (flag.render(false) == 'true' ? on.k : off.k);
+
+  /// [x] written, as the other use's branch where [other] says.
+  String _side(X x, bool other, bool inConst, [String? expectedType]) {
+    if (!other || renames.isEmpty) return _renderWithType(x, inConst, expectedType);
+    final prev = X.renames;
+    X.renames = {...?prev, for (final e in renames.entries) e.key: prev?[e.value] ?? e.value};
+    try {
+      return _renderWithType(x, inConst, expectedType);
+    } finally {
+      X.renames = prev;
+    }
+  }
+
+  @override
+  String render(bool inConst) => renderTyped(inConst, null);
+
+  static final _simpleNegTarget = RegExp(r'^[A-Za-z_][A-Za-z0-9_.]*$');
+
+  String _renderChain(bool inConst, String? expectedType) {
+    final f = flag.render(false);
+    if (f == 'true') return _side(on, otherOn, inConst, expectedType);
+    if (f == 'false') return _side(off, !otherOn, inConst, expectedType);
+    final armType = _isNullExpr(on) || _isNullExpr(off) ? null : expectedType;
+    final a = _side(on, otherOn, false, armType);
+    final String b;
+    if (off is Sel && (renames.isEmpty || otherOn)) {
+      b = (off as Sel)._renderChain(false, armType);
+    } else {
+      b = _side(off, !otherOn, false, armType);
+    }
+    if (a == b) return a;
+    if (a == 'true' && b == 'false') return f;
+    if (a == 'false' && b == 'true') {
+      return _simpleNegTarget.hasMatch(f) || (f.startsWith('(') && f.endsWith(')')) ? '!$f' : '!($f)';
+    }
+    return '$f ? $a : $b';
+  }
+
+  @override
+  String renderTyped(bool inConst, String? expectedType) {
+    final f = flag.render(false);
+    if (f == 'true') return _side(on, otherOn, inConst, expectedType);
+    if (f == 'false') return _side(off, !otherOn, inConst, expectedType);
+    final res = _renderChain(inConst, expectedType);
+    return res.contains(' ? ') ? '($res)' : res;
+  }
+}
+
+/// A parameter of a shared widget, as its body reads it.
+class Param extends X {
+  const Param(this.name);
+  final String name;
+  @override
+  bool get k => false;
+  @override
+  String render(bool inConst) => name;
+}
+
+/// [target] with code after it: a method call on it, `.createShader(rect)`.
+class Then extends X {
+  Then(this.target, this.suffix);
+  final X target;
+  final String suffix;
+  @override
+  bool get k => false;
+  @override
+  String render(bool inConst) => '${target.render(false)}${ownedCode(suffix)}';
+}
+
+/// A function literal: `(params) => body`.
+class Fn extends X {
+  Fn(this.params, this.body);
+  final String params;
+  final X body;
+  @override
+  bool get k => false;
+  @override
+  String render(bool inConst) => '($params) => ${body.render(false)}';
+}
+
+/// An element's subtree that may become a private widget of its own: a
+/// layer-named subtree, one nested too deep to read, or one whose shape the
+/// page repeats. [call] is set once the page is lowered and the widgets are
+/// known; until then, and where it stays null, the subtree is written where
+/// it is.
+class Ref extends X {
+  Ref(
+    this.body, {
+    required this.hint,
+    required this.forced,
+    this.name,
+    this.id = '',
+    this.extractable = true,
+    this.pinned = false,
+  });
+
+  /// The element's id: what a subtree is matched by across widths.
+  final String id;
+
+  /// Whether it may be shared with others of its shape (an element with
+  /// element children); any Ref but a [pinned] one may be made a widget of
+  /// its own to keep a build method shallow.
+  bool extractable;
+
+  /// The page's root: never a widget of its own.
+  final bool pinned;
+
+  /// The subtree, without the element's layer-name comment ([name]).
+  X body;
+
+  /// What the widget is called where nothing better is known.
+  final String hint;
+
+  /// Whether it is a widget of its own whatever else the page holds.
+  bool forced;
+
+  /// The element's layer-name, written over the call.
+  final String? name;
+
+  Call? call;
+
+  @override
+  bool get k => (X.subst?.containsKey(this) ?? false) ? X.subst![this]!.k : (call?.k ?? body.k);
+
+  @override
+  String render(bool inConst) {
+    if (X.subst?[this] case final p?) return p.render(inConst);
+    return call?.render(inConst) ?? body.render(inConst);
+  }
+}
+
+/// The name of a [Call] that resolves a light/dark CSS custom property through
+/// the screen's typed `<Screen>Colors.of(context).<field>` palette.
+const paletteColorCall = '__paletteColor';
+
+/// The name of a [Call] that is what the dark scheme changes
+/// (`prefers-color-scheme: dark`): `(context.isDark ? dark : light)` of
+/// its two positional arguments, light first. The platform's brightness,
+/// read through MediaQuery (tokens.dart's `isDark`).
+const darkScheme = 'context.isDark';
+
+/// A constructor or function call.
+class Call extends X {
+  Call(this.name, {List<X>? pos, Map<String, X?>? named, this.ctorConst = true})
+    : pos = pos ?? const [],
+      named = {
+        for (final e in (named ?? const <String, X?>{}).entries)
+          if (e.value != null) e.key: e.value!,
+      };
+
+  final String name;
+  final List<X> pos;
+  final Map<String, X> named;
+  final bool ctorConst;
+
+  /// Why this css_box widget is one rather than a built-in widget, for the
+  /// emit stats (M1); kept by every copy of the call.
+  String? why;
+
+  /// Optional originating DOM node for inline spans (used by Stage 7 parameter
+  /// naming; never emitted into Dart code).
+  Object? sourceNode;
+
+  bool? _k;
+
+  /// Clears any cached const-ness result after tree transforms (e.g. repeat-loop folding).
+  void resetConstCache() => _k = null;
+
+  // Not kept while a shared body is written: a parameter in it is not const.
+  @override
+  bool get k => X.subst == null ? (_k ??= _konst) : (!(X.subst!.containsKey(this)) && _konst);
+  bool get _konst => ctorConst && pos.every((x) => x.k) && named.values.every((x) => x.k);
+
+  /// Sets (or, with null, takes away) a named argument.
+  void setNamed(String key, X? value) {
+    if (value == null) {
+      named.remove(key);
+    } else {
+      named[key] = value;
+    }
+    _k = null;
+  }
+
+  /// The same call with [arg] added first among the named arguments.
+  Call withFirst(String key, X arg) =>
+      Call(name, pos: pos, named: {key: arg, ...named}, ctorConst: ctorConst)..why = why;
+
+  @override
+  String render(bool inConst) => renderTyped(inConst, null);
+
+  String renderTyped(bool inConst, String? expectedType) {
+    if (X.subst?[this] case final p?) return p.render(inConst);
+    if (name == paletteColorCall) {
+      final cssVar = (pos[0] as Lit).code;
+      final sv = ScreenVars.active;
+      if (sv != null && sv.themedColors.containsKey(cssVar)) {
+        return sv.referThemed(cssVar, inStyles: ScreenVars.inStylesFile);
+      }
+      final armType = _isNullExpr(pos[1]) || _isNullExpr(pos[2]) ? null : expectedType;
+      return '(context.isDark ? ${_renderWithType(pos[2], false, armType)} : ${_renderWithType(pos[1], false, armType)})';
+    }
+    if (name == darkScheme) {
+      final armType = _isNullExpr(pos[0]) || _isNullExpr(pos[1]) ? null : expectedType;
+      return '(context.isDark ? ${_renderWithType(pos[1], false, armType)} : ${_renderWithType(pos[0], false, armType)})';
+    }
+    if ((name == 'context.state' || name == 'context.stateOf') &&
+        pos.length >= 2 &&
+        _StateMap.of(pos.last, pos[pos.length - 2]) != null) {
+      return _stateRead(this);
+    }
+    var callName = name;
+    if (expectedType != null && name.startsWith('$expectedType.')) {
+      final ctor = name.substring(expectedType.length + 1);
+      if (_shortenableCtors[expectedType]?.contains(ctor) == true) {
+        callName = '.$ctor';
+      }
+    }
+    final c = k;
+    final inner = inConst || c;
+    // `child` and `children` go last (sort_child_properties_last).
+    final keys = [
+      ...named.keys.where((n) => n != 'child' && n != 'children'),
+      ...named.keys.where((n) => n == 'child' || n == 'children'),
+    ];
+    final args = [
+      for (var i = 0; i < pos.length; i++) _renderWithType(pos[i], inner, _posArgType(name, i)),
+      for (final n in keys) '$n: ${_renderWithType(named[n]!, inner, _namedArgType(name, n))}',
+    ];
+    final prefix = !inConst && c ? 'const ' : '';
+    final multi = args.length > 1 || args.any((a) => a.length > 40);
+    return '$prefix$callName(${args.join(', ')}${multi ? ',' : ''})';
+  }
+}
+
+final _staticMemberName = RegExp(r'^[a-z][A-Za-z0-9_]*$');
+
+bool _isNullExpr(X x) => x is Lit && x.code.trim() == 'null';
+
+/// Renders [x] using Dart 3.10 dot shorthands when [expectedType] is a
+/// statically known parameter type on the enclosing constructor call.
+String _renderWithType(X x, bool inConst, String? expectedType) {
+  if (expectedType == null) return x.render(inConst);
+  if (X.subst?[x] case final p?) return p.render(inConst);
+  switch (x) {
+    case Lit l:
+      final code = ownedCode(l.code);
+      if (expectedType != 'double' && code.startsWith('$expectedType.')) {
+        final member = code.substring(expectedType.length + 1);
+        if (_staticMemberName.hasMatch(member)) return '.$member';
+      }
+      return code;
+    case Pick p:
+      return p.renderTyped(inConst, expectedType);
+    case Call c:
+      return c.renderTyped(inConst, expectedType);
+    case Tok t:
+      if (X.subst case final s? when touches(t.value, s)) return _renderWithType(t.value, inConst, expectedType);
+      if (t.screenVars != null && t.cssVar != null) {
+        if (!t.tokens.frozen) return _renderWithType(t.value, inConst, expectedType);
+        final sv = ScreenVars.active ?? t.screenVars!;
+        if (sv.constColors.containsKey(t.cssVar) || sv.constLengths.containsKey(t.cssVar)) {
+          return sv.referConst(t.cssVar!, inStyles: ScreenVars.inStylesFile);
+        }
+      }
+      if (!t.tokens.frozen) {
+        t.tokens.count(t);
+        return _renderWithType(t.value, inConst, expectedType);
+      }
+      final name = t.tokens.nameOf(t);
+      if (name == null) return _renderWithType(t.value, inConst, expectedType);
+      t.tokens.used.add(name);
+      return name;
+    default:
+      return x.render(inConst);
+  }
+}
+
+/// Named constructors verified to resolve via Dart 3.10 dot shorthands on
+/// Flutter 3.47 (including `EdgeInsetsGeometry`, `BorderRadiusGeometry`, and `BoxBorder`).
+const _shortenableCtors = <String, Set<String>>{
+  'EdgeInsets': {'all', 'symmetric', 'only', 'fromLTRB'},
+  'BorderRadius': {'all', 'only', 'circular', 'horizontal', 'vertical'},
+  'Radius': {'circular', 'elliptical'},
+  'Border': {'all', 'fromBorderSide'},
+  'BoxConstraints': {'tightFor', 'expand', 'loose', 'tight'},
+  'ColorFilter': {'mode', 'matrix'},
+};
+
+String? _posArgType(String callee, int index) => switch ((callee, index)) {
+  ('BorderRadius.all', 0) => 'Radius',
+  ('ColorFilter.mode', 1) => 'BlendMode',
+  _ => null,
+};
+
+String? _namedArgType(String callee, String arg) => switch ((callee, arg)) {
+  ('Column' || 'Row' || 'Flex' || 'FlexLine', 'mainAxisAlignment') => 'MainAxisAlignment',
+  ('Column' || 'Row' || 'Flex' || 'FlexLine', 'crossAxisAlignment') => 'CrossAxisAlignment',
+  ('Column' || 'Row' || 'Flex', 'mainAxisSize') => 'MainAxisSize',
+  ('Flex' || 'FlexLine' || 'Wrap', 'direction') => 'Axis',
+  ('SingleChildScrollView' || 'ListView', 'scrollDirection') => 'Axis',
+  ('Column' || 'Row' || 'Flex' || 'FlexLine' || 'Wrap' || 'Stack' || 'Text' || 'RichText' || 'Directionality' || 'Tracks' || 'KeywordClamp' || 'FractionalConstraints' || 'MultiColumn', 'textDirection') => 'TextDirection',
+  ('Column' || 'Row' || 'Flex' || 'FlexLine' || 'TextStyle' || 'StrutStyle', 'textBaseline') => 'TextBaseline',
+  ('Baseline', 'baselineType') => 'TextBaseline',
+  ('Wrap', 'alignment' || 'runAlignment') => 'WrapAlignment',
+  ('Wrap', 'crossAxisAlignment') => 'WrapCrossAlignment',
+  ('Stack', 'fit') => 'StackFit',
+  ('Stack' || 'Align' || 'Container' || 'AnimatedContainer' || 'OverflowBox' || 'FractionallySizedBox' || 'FittedBox' || 'Transform' || 'Transform.scale' || 'AnimatedScale' || 'Transform.rotate' || 'Image' || 'DecorationImage' || 'SnappedPicture' || 'SvgPicture.string' || 'AlignBox' || 'FractionalWidth', 'alignment') => 'Alignment',
+  ('LinearGradient', 'begin' || 'end') => 'Alignment',
+  ('RadialGradient' || 'SweepGradient', 'center' || 'focal') => 'Alignment',
+  ('LinearGradient' || 'RadialGradient' || 'SweepGradient' || 'ImageFilter.blur', 'tileMode') => 'TileMode',
+  ('Padding' || 'AnimatedPadding' || 'Container' || 'AnimatedContainer' || 'SingleChildScrollView' || 'ListView' || 'InlineBox', 'padding') => 'EdgeInsets',
+  ('Container' || 'AnimatedContainer' || 'FlexCell' || 'TrackCell' || 'InlineFrame' || 'InlineFrameSpan' || 'InlineBox' || 'InlineAtom' || 'FloatSlot', 'margin') => 'EdgeInsets',
+  ('InlineFrameSpan', 'insets') => 'EdgeInsets',
+  ('FlexCell' || 'FloatSlot', 'frame') => 'EdgeInsets',
+  ('FlexCell', 'marginFraction' || 'frameFraction') => 'EdgeInsets',
+  ('TrackCell' || 'FloatSlot', 'marginShare' || 'frameShare') => 'EdgeInsets',
+  ('Tracks', 'subgridFrame') => 'EdgeInsets',
+  ('StickyBlock' || 'InnerShadow', 'inset') => 'EdgeInsets',
+  ('InsetClip' || 'RoundInsetClip', 'px' || 'share') => 'EdgeInsets',
+  ('FlexCell' || 'TrackCell', 'autoMargin') => 'AutoEdges',
+  ('Column' || 'Row' || 'Flex' || 'Wrap' || 'Stack' || 'Container' || 'AnimatedContainer' || 'ClipRRect' || 'ClipPath' || 'ClipRect' || 'ClipOval' || 'SingleChildScrollView' || 'FittedBox', 'clipBehavior') => 'Clip',
+  ('ClipRRect' || 'BoxDecoration' || 'RoundInsetClip' || 'CornerShapeBorder' || 'SnappedBackground' || 'InnerShadow', 'borderRadius') => 'BorderRadius',
+  ('RoundInsetClip', 'borderRadiusShare') => 'BorderRadius',
+  ('BorderRadius.only', 'topLeft' || 'topRight' || 'bottomLeft' || 'bottomRight') => 'Radius',
+  ('BoxDecoration', 'border') => 'Border',
+  ('BoxDecoration', 'shape') => 'BoxShape',
+  ('BoxDecoration', 'backgroundBlendMode') => 'BlendMode',
+  ('Border' || 'DashedBorder', 'top' || 'right' || 'bottom' || 'left') => 'BorderSide',
+  ('BorderSide', 'style') => 'BorderStyle',
+  ('DecoratedBox', 'position') => 'DecorationPosition',
+  ('ConstrainedBox' || 'Container' || 'AnimatedContainer', 'constraints') => 'BoxConstraints',
+  ('ColorFiltered', 'colorFilter') => 'ColorFilter',
+  ('ShaderMask' || 'InlineBox', 'blendMode') => 'BlendMode',
+  ('Image', 'colorBlendMode') => 'BlendMode',
+  ('Image' || 'DecorationImage' || 'FittedBox' || 'SnappedPicture' || 'SvgPicture.string', 'fit') => 'BoxFit',
+  ('Image' || 'DecorationImage', 'repeat') => 'ImageRepeat',
+  ('Text' || 'AnimatedDefaultTextStyle' || 'RichText' || 'InlineFlow' || 'LineBox' || 'EditableText' || 'HtmlTextInput', 'textAlign') => 'TextAlign',
+  ('Text' || 'AnimatedDefaultTextStyle' || 'RichText' || 'TextStyle', 'overflow') => 'TextOverflow',
+  ('TextStyle' || 'StrutStyle' || 'InlineFont', 'fontWeight') => 'FontWeight',
+  ('TextStyle' || 'StrutStyle' || 'InlineFont', 'fontStyle') => 'FontStyle',
+  ('TextStyle' || 'StrutStyle', 'fontSize' || 'letterSpacing' || 'height' || 'decorationThickness') => 'double',
+  ('InlineFont', 'size' || 'lineHeight') => 'double',
+  ('SizedBox', 'width' || 'height') => 'double',
+  ('BoxConstraints', 'minWidth' || 'maxWidth' || 'minHeight' || 'maxHeight') => 'double',
+  ('TextStyle', 'decoration') => 'TextDecoration',
+  ('TextStyle', 'decorationStyle') => 'TextDecorationStyle',
+  ('TextStyle' || 'StrutStyle', 'leadingDistribution') => 'TextLeadingDistribution',
+  ('GestureDetector' || 'Listener', 'behavior') => 'HitTestBehavior',
+  ('Table', 'defaultVerticalAlignment') => 'TableCellVerticalAlignment',
+  ('TableCell', 'verticalAlignment') => 'TableCellVerticalAlignment',
+  ('Tracks', 'flow') => 'TrackFlow',
+  ('Tracks', 'align' || 'justify') => 'CellAlign',
+  ('InlineFlow', 'whiteSpace') => 'WhiteSpace',
+  ('InlineFlow', 'wordBreak') => 'WordBreak',
+  ('InlineFlow', 'overflowWrap') => 'OverflowWrap',
+  ('InlineFlow' || 'BlockEllipsis', 'textWrap') => 'TextWrapStyle',
+  ('InlineBox' || 'InlineAtom', 'verticalAlign') => 'VerticalAlign',
+  ('FloatSlot', 'float') => 'FloatSide',
+  ('FloatSlot', 'clear') => 'FloatClear',
+  _ => null,
+};
+
+/// A list literal.
+class ListX extends X {
+  ListX(this.items);
+  final List<X> items;
+  bool? _k;
+
+  /// Clears any cached const-ness result after in-place item folding.
+  void resetConstCache() => _k = null;
+
+  @override
+  bool get k => X.subst == null ? (_k ??= items.every((x) => x.k)) : (X.subst![this]?.k ?? items.every((x) => x.k));
+  @override
+  String render(bool inConst) {
+    // A list whose items a shared widget is given ([Emitter._share]).
+    if (X.subst?[this] case final s?) return s.render(inConst);
+    final c = k;
+    final prefix = !inConst && c ? 'const ' : '';
+    return '$prefix[${items.map((x) => x.render(inConst || c)).join(', ')}${items.length > 1 ? ',' : ''}]';
+  }
+}
+
+/// A typed list literal `<T>[...]` for repeat-loop data.
+class TypedListX extends ListX {
+  TypedListX(this.elementType, super.items);
+  final String elementType;
+
+  @override
+  String render(bool inConst) {
+    if (X.subst?[this] case final s?) return s.render(inConst);
+    final c = k;
+    final prefix = !inConst && c ? 'const ' : '';
+    return '$prefix<$elementType>[${items.map((x) => x.render(inConst || c)).join(', ')}${items.length > 1 ? ',' : ''}]';
+  }
+}
+
+/// A map literal with string keys: its values are [items], so whatever
+/// walks a list walks them.
+class MapX extends ListX {
+  MapX(this.keys, super.items);
+  final List<String> keys;
+  @override
+  bool get k => super.k && !keys.any((key) => owned(str(key)).$2);
+  @override
+  String render(bool inConst) {
+    final c = k;
+    final prefix = !inConst && c ? 'const ' : '';
+    final entries = [
+      for (var i = 0; i < items.length; i++) '${ownedCode(str(keys[i]))}: ${items[i].render(inConst || c)}',
+    ];
+    return '$prefix{${entries.join(', ')}${items.length > 1 ? ',' : ''}}';
+  }
+}
+
+/// A value that may become a constant in `tokens.dart`, by its kind
+/// ([Tokens.nameOf]).
+class Tok extends X {
+  Tok(this.tokens, this.kind, this.value, {this.use, this.cssVar, this.screenVars}) : key = value.render(true);
+
+  final Tokens tokens;
+
+  /// The name of where the value is used (the element's custom property,
+  /// class or layer-name and the property), or null.
+  final String? use;
+
+  /// Source CSS custom property provenance (e.g. `--accent`), when known.
+  final String? cssVar;
+
+  /// Per-screen Flutter token table owning this invariant CSS variable, if any.
+  final ScreenVars? screenVars;
+
+  /// `c` for colours, `t` for text styles, `d` for double lengths, `s` for other shared values.
+  final String kind;
+  final X value;
+  final String key;
+
+  @override
+  bool get k => value.k && !(X.subst?.containsKey(this) ?? false) && (X.subst == null || !touches(value, X.subst!));
+
+  @override
+  String render(bool inConst) {
+    if (X.subst?[this] case final p?) return p.render(inConst);
+    // A shared value with a parameter of a widget in it is that widget's own.
+    if (X.subst case final s? when touches(value, s)) return value.render(inConst);
+    if (screenVars != null && cssVar != null) {
+      if (!tokens.frozen) return value.render(inConst);
+      final sv = ScreenVars.active ?? screenVars!;
+      if (sv.constColors.containsKey(cssVar) || sv.constLengths.containsKey(cssVar)) {
+        return sv.referConst(cssVar!, inStyles: ScreenVars.inStylesFile);
+      }
+    }
+    if (!tokens.frozen) {
+      tokens.count(this);
+      return value.render(inConst);
+    }
+    final name = tokens.nameOf(this);
+    if (name == null) return value.render(inConst);
+    tokens.used.add(name);
+    return name;
+  }
+}
+
+/// Per-screen Flutter variables converted from `:root` CSS custom properties:
+/// scheme-invariant tokens live on an `abstract final class` (`static const`),
+/// and light/dark tokens live on an immutable `<Screen>Colors` palette with
+/// `static const light` / `dark` and `of(BuildContext context)`.
+class ScreenVars {
+  ScreenVars({
+    required this.screenClass,
+    required this.constColors,
+    required this.constLengths,
+    required this.themedColors,
+    required this.uniqueConstColorByArgb,
+    required this.uniqueThemedColorByPair,
+    this.isAppShared = false,
+  });
+
+  final String screenClass;
+  final Map<String, ({String field, int argb})> constColors;
+  final Map<String, ({String field, double px})> constLengths;
+  final Map<String, ({String field, int light, int dark})> themedColors;
+  final Map<int, String> uniqueConstColorByArgb;
+  final Map<(int, int), String> uniqueThemedColorByPair;
+
+  /// Whether this table represents the app-wide `AppTokens`/`AppColors` in
+  /// `tokens.dart` shared across multiple pages.
+  final bool isAppShared;
+
+  /// Optional cross-page shared theme table to delegate matching CSS vars to.
+  ScreenVars? shared;
+
+  /// Whether the current render pass splits styles into `<screen>_styles.dart`.
+  bool emitInStyles = false;
+
+  /// CSS custom property keys referenced in the current render pass.
+  final Set<String> usedConst = {};
+  final Set<String> usedThemed = {};
+
+  /// Shared app-level token classes (`AppTokens`/`AppColors`) referenced in the
+  /// current render pass.
+  final Set<String> usedSharedClasses = {};
+
+  static bool inStylesFile = false;
+  static ScreenVars? active;
+
+  String get tokensClass => isAppShared ? 'AppTokens' : (emitInStyles ? '${screenClass}Tokens' : '_Tokens');
+  String get colorsClass => isAppShared ? 'AppColors' : (emitInStyles ? '${screenClass}Colors' : '_Colors');
+
+  bool get hasUsed => usedConst.isNotEmpty || usedThemed.isNotEmpty;
+
+  void resetUsed() {
+    usedConst.clear();
+    usedThemed.clear();
+    usedSharedClasses.clear();
+  }
+
+  String referConst(String cssVar, {required bool inStyles}) {
+    final s = shared;
+    if (s != null) {
+      final myC = constColors[cssVar];
+      final shC = s.constColors[cssVar];
+      if (myC != null && shC != null && myC.argb == shC.argb) {
+        s.usedConst.add(cssVar);
+        usedSharedClasses.add(s.tokensClass);
+        return '${s.tokensClass}.${shC.field}';
+      }
+      final myL = constLengths[cssVar];
+      final shL = s.constLengths[cssVar];
+      if (myL != null && shL != null && (myL.px - shL.px).abs() <= 1e-6) {
+        s.usedConst.add(cssVar);
+        usedSharedClasses.add(s.tokensClass);
+        return '${s.tokensClass}.${shL.field}';
+      }
+    }
+    usedConst.add(cssVar);
+    final field = constColors[cssVar]?.field ?? constLengths[cssVar]!.field;
+    final prefix = emitInStyles && !inStyles ? 'styles.' : '';
+    return '$prefix$tokensClass.$field';
+  }
+
+  String referThemed(String cssVar, {required bool inStyles}) {
+    final s = shared;
+    if (s != null) {
+      final myT = themedColors[cssVar];
+      final shT = s.themedColors[cssVar];
+      if (myT != null && shT != null && myT.light == shT.light && myT.dark == shT.dark) {
+        s.usedThemed.add(cssVar);
+        usedSharedClasses.add(s.colorsClass);
+        return '${s.colorsClass}.of(context).${shT.field}';
+      }
+    }
+    usedThemed.add(cssVar);
+    final field = themedColors[cssVar]!.field;
+    final prefix = emitInStyles && !inStyles ? 'styles.' : '';
+    return '$prefix$colorsClass.of(context).$field';
+  }
+
+  static String _colorLit(int argb) => 'Color(0x${argb.toRadixString(16).padLeft(8, '0').toUpperCase()})';
+
+  List<String> declarations() {
+    final out = <String>[];
+    if (usedConst.isNotEmpty) {
+      final fields = <String>[];
+      for (final e in constColors.entries) {
+        if (!usedConst.contains(e.key)) continue;
+        fields.add('  static const ${e.value.field} = ${_colorLit(e.value.argb)};');
+      }
+      for (final e in constLengths.entries) {
+        if (!usedConst.contains(e.key)) continue;
+        fields.add('  static const double ${e.value.field} = ${fmt(e.value.px)};');
+      }
+      if (fields.isNotEmpty) {
+        out.add(['abstract final class $tokensClass {', ...fields, '}'].join('\n'));
+      }
+    }
+    if (usedThemed.isNotEmpty) {
+      final entries = [
+        for (final e in themedColors.entries)
+          if (usedThemed.contains(e.key)) e.value,
+      ];
+      if (entries.isNotEmpty) {
+        out.add(
+          [
+            '@immutable',
+            'final class $colorsClass {',
+            '  const $colorsClass({',
+            for (final e in entries) '    required this.${e.field},',
+            '  });',
+            '',
+            for (final e in entries) '  final Color ${e.field};',
+            '',
+            '  static const light = $colorsClass(',
+            for (final e in entries) '    ${e.field}: ${_colorLit(e.light)},',
+            '  );',
+            '',
+            '  static const dark = $colorsClass(',
+            for (final e in entries) '    ${e.field}: ${_colorLit(e.dark)},',
+            '  );',
+            '',
+            '  static $colorsClass of(BuildContext context) =>',
+            '      MediaQuery.platformBrightnessOf(context) == Brightness.dark ? dark : light;',
+            '}',
+          ].join('\n'),
+        );
+      }
+    }
+    return out;
+  }
+}
+
+/// Token votes cast while building a box (including nested token literals).
+/// Reusing the box must cast the same votes in the same order.
+class TokenTrace {
+  static List<Tok>? _active;
+
+  static T record<T>(List<Tok> log, T Function() build) {
+    final previous = _active;
+    _active = log;
+    try {
+      return build();
+    } finally {
+      _active = previous;
+    }
+  }
+}
+
+/// The page's constants: its colours, text styles and faces' metrics.
+class Tokens {
+  Tokens({DartNames? names}) : namespace = names ?? DartNames();
+
+  /// The package's public declarations share a single name allocator.
+  final DartNames namespace;
+  final Map<String, (String, Pick)> _responsive = {};
+
+  /// The widths the layout changes at, each a constant ([breakpointName]).
+  final Map<int, String> _breakpoints = {};
+
+  String? declaredBreakpoint(int from) => _breakpoints[from];
+
+  /// The constant that names the breakpoint at [from] px.
+  String breakpoint(int from) {
+    if (sourceOnly) return '$from';
+    final name = _breakpoints.putIfAbsent(from, () => namespace.claim(breakpointName(from), avoid: _kept));
+    used.add(name);
+    return name;
+  }
+
+  /// The name of the responsive text style [p] picks, given out the first
+  /// time it is asked for.
+  String responsive(Pick p) {
+    final key = [for (final (from, v) in p.runs) '$from:${(v as Tok).key}'].join('|');
+    final name = _responsive.putIfAbsent(key, () => (namespace.claim('rt${_responsive.length}', avoid: _kept), p)).$1;
+    used.add(name);
+    return name;
+  }
+
+  /// The kinds of value that are constants: colours, text styles and
+  /// faces' metrics.
+  static const _named = {'c', 't', 'f'};
+
+  final Map<String, Tok> _first = {};
+  final Map<String, String> _names = {};
+
+  /// Top-level identifiers already declared in `tokens.dart`.
+  Iterable<String> get declaredNames => [
+    ..._names.values,
+    ..._breakpoints.values,
+    for (final (name, _) in _responsive.values) name,
+  ];
+
+  /// Whether [name] is a constant's, kept from them ([reserve]), or a
+  /// custom property's colour.
+  bool isTaken(String name) => namespace.contains(name) || colorRoles.containsValue(name);
+
+  /// Keeps [name] from the constants: a widget's parameter has it, and a
+  /// constant of that name would be hidden in the widget.
+  void reserve(String name) => _kept.add(name);
+
+  final Set<String> _kept = {};
+
+  /// Names for colours, by their ARGB in eight lowercase hex digits: the
+  /// page's custom properties'. A colour with none is named where it is
+  /// used, else for its hex.
+  final Map<String, String> colorRoles = {};
+
+  /// The names the last rendered page used.
+  final Set<String> used = {};
+
+  /// When true (P1 Exit Item 4), only source CSS custom properties (`colorRoles`)
+  /// become named tokens; values the source did not name stay inline with zero
+  /// hex-value, value-derived, or numbered names.
+  bool sourceOnly = false;
+
+  /// Whether names are given out: false while the page is still being
+  /// lowered and counted.
+  bool frozen = false;
+
+  void count(Tok t) {
+    TokenTrace._active?.add(t);
+    _first.putIfAbsent(t.key, () => t);
+    final votes = _hints.putIfAbsent(t.key, () => {});
+    votes[t.use ?? ''] = (votes[t.use ?? ''] ?? 0) + 1;
+  }
+
+  /// The names the uses of each value give it, with how many give each (''
+  /// for a use with none).
+  final Map<String, Map<String, int>> _hints = {};
+
+  /// The name more than half of a value's uses give it: a name the first
+  /// use gave a value the page uses elsewhere for other things misleads
+  /// (`tabColor` for the body's background).
+  String? _agreed(String key) {
+    final votes = _hints[key];
+    if (votes == null) return null;
+    final total = votes.values.fold(0, (a, b) => a + b);
+    MapEntry<String, int>? best;
+    for (final e in votes.entries) {
+      if (e.key.isNotEmpty && (best == null || e.value > best.value)) best = e;
+    }
+    return best != null && best.value * 2 > total ? best.key : null;
+  }
+
+  final Map<String, int> _neutral = {};
+
+  /// Pure predicate: whether [t] would resolve to a named token (without
+  /// mutating [_names] or [namespace]).
+  bool hasName(Tok t) {
+    if (t.screenVars != null && t.cssVar != null) return true;
+    if (!frozen || !t.value.k || !_named.contains(t.kind)) return false;
+    if (_names.containsKey(t.key)) return true;
+    if (sourceOnly) {
+      if (t.kind != 'c') return false;
+      final hex = RegExp(r'0x([0-9A-Fa-f]{8})').firstMatch(t.key)?[1]?.toLowerCase();
+      final role = hex == null ? null : colorRoles[hex];
+      if (role == null || role.isEmpty) return false;
+      return !namespace.contains(role) && !_kept.contains(role);
+    }
+    return true;
+  }
+
+  String? nameOf(Tok t) {
+    // Whether a value is a constant depends on its kind alone, never on how
+    // many times it is used, which an edit to the page can change: colours,
+    // text styles and faces' metrics always are; insets and decorations,
+    // what one element is drawn with, are written where it is.
+    if (!frozen || !t.value.k || !_named.contains(t.kind)) return null;
+    if (_names[t.key] case final existing?) return existing;
+    if (sourceOnly) {
+      if (t.kind != 'c') return null;
+      final hex = RegExp(r'0x([0-9A-Fa-f]{8})').firstMatch(t.key)?[1]?.toLowerCase();
+      final role = hex == null ? null : colorRoles[hex];
+      if (role == null || role.isEmpty) return null;
+      if (namespace.contains(role) || _kept.contains(role)) return null;
+      _first.putIfAbsent(t.key, () => t);
+      return _names.putIfAbsent(t.key, () => namespace.claim(role, avoid: _kept));
+    }
+    // A responsive text style's picks are first rendered as its declaration
+    // is written, after the pages are counted: declared all the same.
+    _first.putIfAbsent(t.key, () => t);
+    return _names.putIfAbsent(t.key, () {
+      final base = switch (t.kind) {
+        'c' =>
+          colorRoles[RegExp(r'0x([0-9A-Fa-f]{8})').firstMatch(t.key)?[1]?.toLowerCase()] ??
+              _agreed(t.key) ??
+              _colorName(t.key),
+        'f' => _hints[t.key]?.keys.where((k) => k.isNotEmpty).firstOrNull ?? _neutralName(t.kind),
+        _ => _agreed(t.key) ?? _valueName(t) ?? _neutralName(t.kind),
+      };
+      return namespace.claim(base, avoid: _kept);
+    });
+  }
+
+  /// A value no use names, by what it is where that reads short: insets by
+  /// their sides (`insetX24Y12`, `insetT8`), a text style by its face, size
+  /// and weight (`dmSans15Semibold`). Null for any other.
+  static String? _valueName(Tok t) {
+    String? n(X? x) {
+      if (x is! Lit || double.tryParse(x.code) == null) return null;
+      final v = x.code;
+      return v.startsWith('-') ? 'Neg${v.substring(1).replaceAll('.', 'p')}' : v.replaceAll('.', 'p');
+    }
+
+    final v = t.value;
+    if (v is! Call) return null;
+    switch ((t.kind, v.name)) {
+      case ('p', 'EdgeInsets.all'):
+        final a = n(v.pos.single);
+        return a == null ? null : 'inset$a';
+      case ('p', 'EdgeInsets.symmetric'):
+        final h = v.named['horizontal'], vv = v.named['vertical'];
+        final x = h == null ? '' : n(h), y = vv == null ? '' : n(vv);
+        return x == null || y == null ? null : 'inset${x.isEmpty ? '' : 'X$x'}${y.isEmpty ? '' : 'Y$y'}';
+      case ('p', 'EdgeInsets.only'):
+        final parts = <String>[];
+        for (final (side, letter) in const [('top', 'T'), ('right', 'R'), ('bottom', 'B'), ('left', 'L')]) {
+          final s = v.named[side];
+          if (s == null) continue;
+          final a = n(s);
+          if (a == null) return null;
+          parts.add('$letter$a');
+        }
+        return 'inset${parts.join()}';
+      case ('p', 'EdgeInsets.fromLTRB'):
+        final s = [for (final p in v.pos) n(p)];
+        if (s.any((x) => x == null)) return null;
+        return 'insetT${s[1]}R${s[2]}B${s[3]}L${s[0]}';
+      case ('t', 'TextStyle'):
+        final family = v.named['fontFamily'], size = n(v.named['fontSize']) ?? '';
+        final words = family is Lit
+            ? family.code.replaceAll(RegExp("['\"]"), '').split(RegExp(r'[^A-Za-z0-9]+')).where((w) => w.isNotEmpty)
+            : const <String>[];
+        final face = words.isEmpty || !RegExp(r'^[A-Za-z]').hasMatch(words.first)
+            ? 'text'
+            : [
+                for (final (i, w) in words.indexed)
+                  i == 0 ? w.toLowerCase() : w[0].toUpperCase() + w.substring(1).toLowerCase(),
+              ].join();
+        final weight = switch ((v.named['fontWeight'] as Lit?)?.code) {
+          'FontWeight.w100' => 'Thin',
+          'FontWeight.w200' => 'ExtraLight',
+          'FontWeight.w300' => 'Light',
+          'FontWeight.w500' => 'Medium',
+          'FontWeight.w600' => 'Semibold',
+          'FontWeight.w700' => 'Bold',
+          'FontWeight.w800' => 'ExtraBold',
+          'FontWeight.w900' => 'Black',
+          _ => '',
+        };
+        final italic = (v.named['fontStyle'] as Lit?)?.code == 'FontStyle.italic' ? 'Italic' : '';
+        if (face == 'text' && size.isEmpty && weight.isEmpty && italic.isEmpty) return null;
+        return '$face$size$weight$italic';
+    }
+    return null;
+  }
+
+  /// A value no use names, for what it is: `insets3`, `textStyle2`,
+  /// `decoration4`.
+  String _neutralName(String kind) {
+    final word = switch (kind) {
+      'p' => 'insets',
+      't' => 'textStyle',
+      'd' => 'decoration',
+      _ => kind,
+    };
+    final i = _neutral[kind] = (_neutral[kind] ?? 0) + 1;
+    return '$word$i';
+  }
+
+  static String _colorName(String code) {
+    final m = RegExp(r'0x([0-9A-Fa-f]{8})').firstMatch(code);
+    if (m == null) return 'color';
+    final hex = m[1]!.toLowerCase();
+    return hex.startsWith('ff') ? 'c${hex.substring(2)}' : 'c$hex';
+  }
+
+  /// The `const` declarations, in the order the names were given.
+  List<String> declarations() {
+    final out = <String>[];
+    // The responsive text styles first: they can name a token for the first
+    // time.
+    final responsive = [
+      for (final (name, p) in _responsive.values)
+        if (p.runs.length == 2 || p.runs.every((r) => Pick._isBpValue(r.$2)))
+          'TextStyle $name(BuildContext context) => ${p.chain('context.w', (v) => v.render(true))};'
+        else ...[
+          'TextStyle $name(BuildContext context) {',
+          '  final width = context.w;',
+          '  return ${p.chain('width', (v) => v.render(true))};',
+          '}',
+        ],
+    ];
+    // A declaration can name another token for the first time, so the list
+    // grows while it is written.
+    for (var i = 0; i < _names.length; i++) {
+      final e = _names.entries.elementAt(i);
+      out.add('const ${e.value} = ${_first[e.key]!.value.render(true)};');
+    }
+    final breakpoints = [
+      if (_breakpoints.isNotEmpty) '/// The viewport widths the layout changes at.',
+      for (final b in [..._breakpoints.keys]..sort()) 'const ${_breakpoints[b]} = $b;',
+    ];
+    return [...breakpoints, ...out, ...responsive];
+  }
+}
+
+/// A number as Dart writes it short: `46`, `-1.75`, `14.33`.
+String fmt(double v) {
+  if (v.isNaN) return '0';
+  // Dart has no literal for it; the constant is one wherever a number is.
+  if (v.isInfinite) return v > 0 ? 'double.infinity' : '-double.infinity';
+  if (v == v.roundToDouble() && v.abs() < 1e15) return v.toInt().toString();
+  var s = v.toStringAsFixed(4);
+  s = s.replaceFirst(RegExp(r'0+$'), '').replaceFirst(RegExp(r'\.$'), '');
+  return s == '-0' ? '0' : s;
+}
+
+/// A Dart string literal.
+String str(String s) {
+  final escaped = s
+      .replaceAll('\\', '\\\\')
+      .replaceAll("'", "\\'")
+      .replaceAll('\$', '\\\$')
+      .replaceAll('\n', '\\n')
+      .replaceAll('\t', '\\t')
+      .replaceAll('\r', '\\r')
+      .replaceAll(String.fromCharCode(0x200B), r'\u200B');
+  return "'$escaped'";
+}
+
+Lit nx(double v) => Lit(fmt(v));
+
+/// What a tap on a control does: nothing until the app says
+/// (`onTap: () {}`). Each control's is its own, so the uses of one widget
+/// take theirs as a parameter ([role] its name there).
+class Tap extends X {
+  const Tap(this.id, this.role, {this.args = '', this.type = 'VoidCallback?'});
+  final String id, role;
+
+  /// What it is called with (`checked`), and the parameter's type.
+  final String args, type;
+  @override
+  bool get k => false;
+  @override
+  String render(bool inConst) => X.subst?[this]?.render(inConst) ?? '($args) {}';
+}
+
+/// An expression with the element's `layer-name`: the name of the widget
+/// it becomes, and its doc comment, where it becomes one.
+class Named extends X {
+  Named(this.name, this.inner);
+  final String name;
+  final X inner;
+  @override
+  bool get k => inner.k;
+  @override
+  String render(bool inConst) => inner.render(inConst);
+}

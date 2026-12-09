@@ -1,0 +1,14 @@
+{
+  "name": "h2f",
+  "version": "0.1.0",
+  "description": "Deterministic HTML/CSS to Flutter compiler (Chrome resolver, Dart emitter, css_box runtime, and conformance suites).",
+  "type": "module",
+  "exports": {
+    "./resolver": "./resolver/src/resolve.ts",
+    "./resolver/bench": "./resolver/src/bench.ts"
+  },
+  "peerDependencies": {
+    "playwright-core": ">=1.50.0",
+    "pngjs": ">=7.0.0"
+  }
+}

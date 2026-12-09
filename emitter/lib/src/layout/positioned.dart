@@ -1,0 +1,510 @@
+part of '../emitter.dart';
+
+/// Positioned boxes: absolute and fixed boxes in their containing
+/// block's Stack, their insets and static positions (CSS 2.1 9.6, 10.3.7).
+extension _Positioned on Emitter {
+  X _positioned(Node a, Node cb) {
+    stats.positioned++;
+    final positioned = _placeIn(a, cb);
+    // CSS 2 §10.1. The initial containing block is the viewport. An
+    // otherwise empty document may have a shorter root border box.
+    if (cb == page.root &&
+        cb.tag == 'html' &&
+        !_isPositioned(cb) &&
+        a['position'] == 'absolute' &&
+        (a['top'] ?? 'auto') != 'auto' &&
+        (a['bottom'] ?? 'auto') != 'auto') {
+      return Call(
+        'Positioned',
+        named: {
+          'top': nx(0),
+          'left': nx(0),
+          'width': const Lit('MediaQuery.sizeOf(context).width', k: false),
+          'height': const Lit('MediaQuery.sizeOf(context).height', k: false),
+          'child': Call(
+            'Stack',
+            named: {
+              'clipBehavior': const Lit('Clip.none'),
+              'children': ListX([positioned]),
+            },
+          ),
+        },
+      );
+    }
+    return positioned;
+  }
+
+  X _placeIn(Node a, Node cb) {
+    final pad = _padding(cb);
+    Len? inset(String s) {
+      final l = parseLen(a[s]);
+      if (l == null || l.keyword != null) return null;
+      return l;
+    }
+
+    double mpx(String s) {
+      final l = parseLen(a['margin-$s']);
+      return l == null || l.keyword != null ? 0 : l.px;
+    }
+
+    final shares = {
+      for (final s in ['left', 'right', 'top', 'bottom'])
+        if (inset(s)?.share case final f?) s: f,
+    };
+    // `_ratio` in [shares] asks for the containing block's size to be read
+    // where the box is laid out (the width a ratio gives from the insets).
+    var l = inset('left')?.px, r = inset('right')?.px, t = inset('top')?.px, b = inset('bottom')?.px;
+    if (l != null) l += mpx('left');
+    if (r != null) r += mpx('right');
+    if (t != null) t += mpx('top');
+    if (b != null) b += mpx('bottom');
+    // With coincident or conflicting definite bounds, an auto size has
+    // one possible used value (CSS 2 §§10.4, 10.7). Solve the opposing
+    // insets with that value, before Stack turns them into a tight size.
+    Len? size(String axis, bool horizontal, bool opposing) {
+      final preferred = _bb(a, axis, horizontal: horizontal);
+      if (!opposing || (preferred != null && !preferred.isAuto)) return preferred;
+      final lo = _bb(a, 'min-$axis', horizontal: horizontal);
+      final hi = _bb(a, 'max-$axis', horizontal: horizontal);
+      return lo != null && hi != null && lo.isPx && hi.isPx && lo.px >= hi.px ? lo : preferred;
+    }
+
+    // Resolve the inset-modified containing block at layout time. Passing
+    // both edges to Positioned would make its tight constraint override the
+    // child's min/max sizes (CSS Position §4, CSS 2 §§10.4 and 10.7).
+    X? bounded(String axis, bool horizontal, double? before, double? after) {
+      if (before == null || after == null || (a['aspect-ratio'] ?? 'auto') != 'auto') return null;
+      final preferred = _bb(a, axis, horizontal: horizontal);
+      if (preferred != null &&
+          (!horizontal || preferred.keyword != null || (a['margin-left'] != 'auto' && a['margin-right'] != 'auto'))) {
+        return null;
+      }
+      final lo = _bb(a, 'min-$axis', horizontal: horizontal);
+      final hi = _bb(a, 'max-$axis', horizontal: horizontal);
+      if ((lo == null || lo.isZero) && hi == null) return null;
+      if ((lo != null && lo.keyword != null) || (hi != null && hi.keyword != null)) return null;
+      // The equal/conflicting fixed bounds already take the fixed-size path.
+      if (preferred == null && lo != null && hi != null && lo.isPx && hi.isPx && lo.px >= hi.px) return null;
+      final extent = horizontal ? 'box.maxWidth' : 'box.maxHeight';
+      String length(Len l) => l.isFixed ? _lenX(l).render(false) : _shareOf(l, extent);
+      final start = _sharePlus(shares[horizontal ? 'left' : 'top'] ?? 0, before, extent);
+      final end = _sharePlus(shares[horizontal ? 'right' : 'bottom'] ?? 0, after, extent);
+      final space = preferred == null ? '($extent - ($start) - ($end))' : '(${length(preferred)})';
+      final frame = _padding(a) + _border(a);
+      var value = hi == null ? space : '$space.clamp(0.0, (${length(hi)}).clamp(0.0, double.infinity).toDouble())';
+      if (lo != null) value = '($value).clamp((${length(lo)}).clamp(0.0, double.infinity).toDouble(), double.infinity)';
+      return Lit('($value).clamp(${fmt(horizontal ? frame.h : frame.v)}, double.infinity).toDouble()', k: false);
+    }
+
+    final boundedWidth = bounded('width', true, l, r);
+    final boundedHeight = bounded('height', false, t, b);
+    if (boundedHeight != null) {
+      b = null;
+      shares.remove('bottom');
+    }
+    final w = size('width', true, l != null && r != null), h = size('height', false, t != null && b != null);
+    // A share of the containing block across or down (CSS 2.1 10.2, 10.5),
+    // including non-linear percentage math (`width: max(100%, 320px)`, css-values-4 §10).
+    final wShare = w != null && w.keyword == null && w.share != null;
+    final hShare = h != null && h.keyword == null && h.share != null;
+    final wPercentExpr = w == null ? percentLengthExpression(a['width'], basis: 'box.maxWidth') : null;
+    final hPercentExpr = h == null ? percentLengthExpression(a['height'], basis: 'box.maxHeight') : null;
+    final hasDynamicW = wShare || wPercentExpr != null;
+    final hasDynamicH = hShare || hPercentExpr != null;
+
+    /// Clamp a dynamic positioned border-box size expression against `min-*`
+    /// and `max-*` (CSS 2.1 §§10.4, 10.7; CSS Position 3 §4), because
+    /// `Positioned(width: ...)` passes a tight constraint that overrides child
+    /// `ConstrainedBox` limits.
+    String clampAxisExpr(String rawExpr, String axis, bool horizontal) {
+      final frame = _padding(a) + _border(a);
+      final frameSpan = horizontal ? frame.h : frame.v;
+      final extent = horizontal ? 'box.maxWidth' : 'box.maxHeight';
+      var value = _borderBox(a) || frameSpan == 0 || (horizontal ? wShare : hShare)
+          ? rawExpr
+          : '(($rawExpr) + ${fmt(frameSpan)})';
+      String? boundExpr(String prop) {
+        final bl = _bb(a, prop, horizontal: horizontal);
+        if (bl != null && bl.keyword == null) {
+          return bl.isFixed ? _lenX(bl).render(false) : _shareOf(bl, extent);
+        }
+        final pe = percentLengthExpression(a[prop], basis: extent);
+        if (pe == null) return null;
+        return _borderBox(a) || frameSpan == 0 ? pe : '(($pe) + ${fmt(frameSpan)})';
+      }
+
+      final hi = boundExpr('max-$axis');
+      final lo = boundExpr('min-$axis');
+      if (hi != null) {
+        value = '($value).clamp(0.0, ($hi).clamp(0.0, double.infinity).toDouble())';
+      }
+      if (lo != null) {
+        value = '($value).clamp(($lo).clamp(0.0, double.infinity).toDouble(), double.infinity)';
+      }
+      if (hi != null || lo != null || frameSpan > 0) {
+        value = '($value).clamp(${fmt(frameSpan)}, double.infinity).toDouble()';
+      }
+      return value;
+    }
+
+    final dynamicWidthExpr = wShare
+        ? clampAxisExpr(_shareOf(w, 'box.maxWidth'), 'width', true)
+        : (wPercentExpr != null ? clampAxisExpr(wPercentExpr, 'width', true) : null);
+    final dynamicHeightExpr = hShare
+        ? clampAxisExpr(_shareOf(h, 'box.maxHeight'), 'height', false)
+        : (hPercentExpr != null ? clampAxisExpr(hPercentExpr, 'height', false) : null);
+    // `width: auto`, a share of the height and a stated ratio of the border
+    // box: the width goes from the height (css-sizing-4 5.1), where the
+    // insets do not give one. (A height in px the box works out itself.)
+    X? ratioW;
+    final stated = Emitter._aspectRatio(a['aspect-ratio']);
+    if (w == null &&
+        hShare &&
+        h.vw == 0 &&
+        h.vh == 0 &&
+        stated != null &&
+        (stated.$2 ?? 0) > 0 &&
+        _borderBox(a) &&
+        (inset('left') == null || inset('right') == null)) {
+      ratioW = Lit('${fmt(stated.$2!)} * (${_shareOf(h, 'box.maxHeight')})', k: false);
+    }
+    // Both insets and the size stated, and a margin on that axis `auto`:
+    // the auto margins take what is left, equally where both are (CSS 2.1
+    // 10.3.7, 10.6.4). The box keeps both insets and is aligned between them.
+    bool isAuto(String s) => parseLen(a['margin-$s'])?.isAuto ?? false;
+    double? alignY;
+    X? centeredLeft, centeredRight;
+    final marginWidth =
+        boundedWidth ??
+        (w != null && w.isFixed
+            ? _lenX(w)
+            : dynamicWidthExpr != null
+            ? Lit(dynamicWidthExpr, k: false)
+            : null);
+    if (l != null && r != null && marginWidth != null && (isAuto('left') || isAuto('right'))) {
+      if (isAuto('left') && isAuto('right')) {
+        // CSS 2 §10.3.7: split positive free space; when the item
+        // overflows, its inline-start margin is zero.
+        final left = _sharePlus(shares['left'] ?? 0, l, 'box.maxWidth');
+        final right = _sharePlus(shares['right'] ?? 0, r, 'box.maxWidth');
+        final half =
+            '((box.maxWidth - ($left) - ($right) - (${marginWidth.render(false)})) / 2).clamp(0.0, double.infinity).toDouble()';
+        if (_rtl(cb)) {
+          centeredRight = Lit('($right) + $half', k: false);
+          l = null;
+          shares.remove('left');
+        } else {
+          centeredLeft = Lit('($left) + $half', k: false);
+          r = null;
+          shares.remove('right');
+        }
+      } else if (isAuto('left')) {
+        // The one auto margin absorbs even negative space (CSS 2.1
+        // §10.3.7). Anchor at the opposite inset so the box keeps its width.
+        l = null;
+        shares.remove('left');
+      } else {
+        r = null;
+        shares.remove('right');
+      }
+    }
+    if (boundedWidth != null && l != null && r != null) {
+      if (_rtl(cb)) {
+        l = null;
+        shares.remove('left');
+      } else {
+        r = null;
+        shares.remove('right');
+      }
+    }
+    if (t != null && b != null && h != null && h.isPx && (isAuto('top') || isAuto('bottom'))) {
+      alignY = isAuto('top') && isAuto('bottom') ? 0 : (isAuto('top') ? 1 : -1);
+    }
+    if ((l != null || shares.containsKey('left')) &&
+        (r != null || shares.containsKey('right')) &&
+        ((w != null && (w.isPx || wShare)) || wPercentExpr != null)) {
+      if (_rtl(cb)) {
+        l = null;
+        shares.remove('left');
+      } else {
+        r = null;
+        shares.remove('right');
+      }
+    }
+    // A stated ratio with both sizes auto (css-position-3 6.1, css-sizing-4
+    // 5.1): with both insets across, the width is theirs and the height comes
+    // through the ratio, `bottom` giving way; with both insets down and not
+    // across, the height is theirs and the width comes through the ratio.
+    final ratioOnly =
+        w == null &&
+        h == null &&
+        stated != null &&
+        !stated.$1 &&
+        (stated.$2 ?? 0) > 0 &&
+        (_borderBox(a) || (_padding(a) + _border(a)).isZero);
+    final across = (l != null || shares.containsKey('left')) && (r != null || shares.containsKey('right'));
+    final down = (t != null || shares.containsKey('top')) && (b != null || shares.containsKey('bottom'));
+    if (ratioOnly && across && down) {
+      b = null;
+      shares.remove('bottom');
+    } else if (ratioOnly && down && !across && ratioW == null) {
+      String part(String s, double? v) {
+        final f = shares[s];
+        if (f == null) return fmt(v ?? 0);
+        return _sharePlus(f, v ?? 0, 'box.maxHeight');
+      }
+
+      ratioW = Lit('${fmt(stated.$2!)} * (box.maxHeight - (${part('top', t)}) - (${part('bottom', b)}))', k: false);
+      shares.putIfAbsent('_ratio', () => 0);
+    }
+    if (alignY == null &&
+        (t != null || shares.containsKey('top')) &&
+        (b != null || shares.containsKey('bottom')) &&
+        ((h != null && (h.isPx || hShare)) || hPercentExpr != null)) {
+      b = null;
+      shares.remove('bottom');
+    }
+
+    // `width: stretch` / `height: stretch` fill the containing block less
+    // the insets and margins, an `auto` inset counting as 0 (css-sizing-4
+    // 3.1, css-position-3 6.1).
+    bool stretches(String p) => const {'stretch', '-webkit-fill-available'}.contains(a[p]);
+    if (stretches('width')) {
+      if (l == null && !shares.containsKey('left')) l = mpx('left');
+      if (r == null && !shares.containsKey('right')) r = mpx('right');
+    }
+    if (stretches('height')) {
+      if (t == null && !shares.containsKey('top')) t = mpx('top');
+      if (b == null && !shares.containsKey('bottom')) b = mpx('bottom');
+    }
+
+    // The static position, for an axis with both insets `auto` (CSS 2.1
+    // 10.3.7; css-flexbox-1 4.1 for the child of a flex box).
+    double ax = -1, ay = -1;
+    var centre = false;
+    if (l == null && r == null) {
+      final where = _staticAlong(a, cb, horizontal: true);
+      if (where == 0) {
+        centre = true;
+        ax = 0;
+        l = pad.l;
+        r = pad.r;
+      } else if (where > 0) {
+        r = pad.r + mpx('right');
+        ax = 1;
+      } else {
+        l = pad.l + _staticBlockInset(a, cb) + mpx('left');
+      }
+    } else if (l == null) {
+      ax = 1;
+    }
+    if (t == null && b == null) {
+      final where = _staticAlong(a, cb, horizontal: false);
+      if (where == 0) {
+        centre = true;
+        ay = 0;
+        t = pad.t;
+        b = pad.b;
+      } else if (where > 0) {
+        b = pad.b + mpx('bottom');
+        ay = 1;
+      } else {
+        t = pad.t + mpx('top');
+      }
+    } else if (t == null) {
+      ay = 1;
+    }
+    final tightW = (l != null && r != null && !centre) || (w?.isPx ?? false) || hasDynamicW || ratioW != null;
+    final tightH = (t != null && b != null && !centre) || (h?.isPx ?? false) || hasDynamicH;
+    X child = _box(a, Ctx(Parent.stack, tightW: tightW, tightH: tightH));
+    if (alignY != null) {
+      child = Call(
+        'Align',
+        named: {
+          'alignment': Call('Alignment', pos: [nx(-1), nx(alignY)]),
+          'child': child,
+        },
+      );
+    }
+    if (centre) {
+      // The Align that centres one axis loosens both: the other keeps the
+      // length the Positioned gives it, a share or both insets, which the
+      // box states no length for.
+      if (ax != 0 && tightW && !(w?.isPx ?? false)) {
+        child = Call('SizedBox', named: {'width': const Lit('double.infinity'), 'child': child});
+      }
+      if (ay != 0 && tightH && !(h?.isPx ?? false)) {
+        child = Call('SizedBox', named: {'height': const Lit('double.infinity'), 'child': child});
+      }
+      child = Call(
+        'Align',
+        named: {
+          'alignment': Call('Alignment', pos: [nx(ax), nx(ay)]),
+          'child': child,
+        },
+      );
+    }
+    X? len(double? v) => v == null ? null : nx(v);
+    if (centeredLeft != null ||
+        centeredRight != null ||
+        boundedWidth != null ||
+        boundedHeight != null ||
+        shares.isNotEmpty ||
+        hasDynamicW ||
+        hasDynamicH) {
+      // A share of the containing block's padding box, which a Stack cannot
+      // state: the box's size is read where it is laid out.
+      X side(String s, double? v) {
+        final f = shares[s];
+        if (f == null) return len(v) ?? const Lit('null');
+        return Lit(_sharePlus(f, v ?? 0, s == 'left' || s == 'right' ? 'box.maxWidth' : 'box.maxHeight'), k: false);
+      }
+
+      final placed = Call(
+        'Positioned',
+        named: {
+          if (l != null || shares.containsKey('left')) 'left': centeredLeft ?? side('left', l),
+          if (t != null || shares.containsKey('top')) 'top': side('top', t),
+          if (r != null || shares.containsKey('right')) 'right': centeredRight ?? side('right', r),
+          if (b != null || shares.containsKey('bottom')) 'bottom': side('bottom', b),
+          if (centeredLeft != null || centeredRight != null)
+            'width': marginWidth
+          else if (boundedWidth != null)
+            'width': boundedWidth
+          else if (dynamicWidthExpr != null)
+            'width': Lit(dynamicWidthExpr, k: false),
+          if (boundedHeight != null)
+            'height': boundedHeight
+          else if (dynamicHeightExpr != null)
+            'height': Lit(dynamicHeightExpr, k: false),
+          if (ratioW != null &&
+              !((l != null || shares.containsKey('left')) && (r != null || shares.containsKey('right'))))
+            'width': ratioW,
+          'child': child,
+        },
+      );
+      final stack = Call(
+        'Stack',
+        named: {
+          'clipBehavior': const Lit('Clip.none'),
+          'children': ListX([placed]),
+        },
+      );
+      return Call(
+        'Positioned.fill',
+        named: {
+          'child': Call('LayoutBuilder', named: {'builder': Fn('context, box', stack)}),
+        },
+      );
+    }
+    return Call(
+      'Positioned',
+      named: {'left': len(l), 'top': len(t), 'right': len(r), 'bottom': len(b), 'child': child},
+    );
+  }
+
+  /// The inline-start of the static-position rectangle within intervening
+  /// normal-flow blocks (CSS Position 3 §3.5.2). A common example is the
+  /// initial containing block positioning a child of a body with margins.
+  double _staticBlockInset(Node child, Node cb) {
+    if (child['position'] != 'absolute' || _rtl(child) || _isFlexBox(child.parent ?? cb)) return 0;
+    var offset = 0.0;
+    for (var p = child.parent; p != cb; p = p.parent) {
+      if (p == null ||
+          p.parent == null ||
+          _rtl(p) ||
+          !_blockInFlow(p) ||
+          _display(p) != 'block' ||
+          _display(p.parent!) != 'block' ||
+          _floatsIn(p.parent!)) {
+        return 0;
+      }
+      final margin = parseLen(p['margin-left']), padding = parseLen(p['padding-left']);
+      if ((margin != null && !margin.isPx) || (padding != null && !padding.isPx)) return 0;
+      offset += (margin?.px ?? 0) + (padding?.px ?? 0) + _border(p).l;
+    }
+    return offset;
+  }
+
+  /// Absolutely positioned boxes their parent's own layout placed (a grid's
+  /// out-of-flow item, a box at its static position in a block flow), which
+  /// the Stack of their containing block leaves out. An extension holds no
+  /// fields, so the mark hangs off the box.
+  static final _inParentLayout = Expando<bool>('inParentLayout');
+
+  bool _placedByParent(Node a) => _inParentLayout[a] ?? false;
+
+  /// `f * of + px` for a share of [of] plus a length.
+  String _shareOf(Len l, String of) => _sharePlus(l.share!, l.px, of);
+
+  /// `f * of + px`: a whole [of] bare, none of it the length alone.
+  String _sharePlus(double f, double px, String of) {
+    if (f == 0) return fmt(px);
+    final head = f == 1 ? of : '${fmt(f)} * $of';
+    final tail = px == 0 ? '' : (px < 0 ? ' - ${fmt(-px)}' : ' + ${fmt(px)}');
+    return '$head$tail';
+  }
+
+  /// Where a box with both insets on an axis `auto` sits along it: -1 at
+  /// the start of its containing block's content box, 0 centred, 1 at the
+  /// end. Only its own flex parent moves it here; anything else is the
+  /// start, and a box whose parent is not its containing block is a gap.
+  int _staticAlong(Node a, Node cb, {required bool horizontal}) {
+    if (a.parent != cb) {
+      stats.gap('static position of a hoisted box');
+      return -1;
+    }
+    if (!_isFlexBox(cb)) return horizontal && _rtl(cb) ? 1 : -1;
+    // As the flex container's sole item (css-flexbox-1 4.1): its
+    // `justify-content` along the main axis, which `flex-direction` and
+    // `direction` orient; its `align-self` across, which `flex-wrap:
+    // wrap-reverse` flips. A distribution falls back as for one item
+    // (css-align-3 4.3): space-between to the start, around and evenly to the
+    // centre. `safe` keeps the position along the main axis, as `unsafe`
+    // does; across, an item that overflows goes to the start instead
+    // (css-align-3 4.4), as Chrome places it.
+    final dir = cb['flex-direction'] ?? 'row';
+    final row = dir.startsWith('row');
+    final mainAxis = row == horizontal;
+    final cbRtl = _rtl(cb), selfRtl = _rtl(a);
+    // The physical side a writing-mode start is on along this axis.
+    final wmStart = horizontal && cbRtl ? 1 : -1;
+    final flip = mainAxis ? dir.endsWith('-reverse') : cb['flex-wrap'] == 'wrap-reverse';
+    final flexStart = flip ? -wmStart : wmStart;
+    var v = mainAxis
+        ? cb['justify-content'] ?? 'normal'
+        : (a['align-self'] != null && a['align-self'] != 'auto' ? a['align-self']! : cb['align-items'] ?? 'normal');
+    final safe = v.startsWith('safe ');
+    v = v.replaceFirst(RegExp(r'^(safe|unsafe)\s+'), '');
+    final at = switch (v) {
+      'center' || 'space-around' || 'space-evenly' => 0,
+      'flex-end' => -flexStart,
+      'end' => -wmStart,
+      'start' => wmStart,
+      'self-end' => horizontal && selfRtl ? -1 : 1,
+      // An out-of-flow box has no baseline-sharing group. CSS Align §5.4.
+      'baseline' || 'first baseline' || 'self-start' => horizontal && selfRtl ? 1 : -1,
+      'last baseline' => horizontal && selfRtl ? -1 : 1,
+      'right' when horizontal => 1,
+      'left' when horizontal => -1,
+      _ => flexStart,
+    };
+    return safe && !mainAxis && at != wmStart && _overflowsAlong(a, cb, horizontal: horizontal) ? wmStart : at;
+  }
+
+  /// Whether [a]'s margin box is larger than [cb]'s content box along an
+  /// axis, where the page states both lengths; false where it does not.
+  bool _overflowsAlong(Node a, Node cb, {required bool horizontal}) {
+    final p = horizontal ? 'width' : 'height';
+    final own = _bb(a, p, horizontal: horizontal), room = _bb(cb, p, horizontal: horizontal);
+    if (own == null || !own.isPx || room == null || !room.isPx) return false;
+    final frame = _padding(cb) + _border(cb);
+    double m(String s) {
+      final l = parseLen(a['margin-$s']);
+      return l == null || !l.isPx ? 0 : l.px;
+    }
+
+    final outer = own.px + (horizontal ? m('left') + m('right') : m('top') + m('bottom'));
+    return outer > room.px - (horizontal ? frame.l + frame.r : frame.t + frame.b);
+  }
+}

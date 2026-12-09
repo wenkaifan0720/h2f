@@ -1,0 +1,200 @@
+/**
+ * svg markup (FORMAT: "svg"), as the resolver's svgMarkup writes it: the outer markup with the computed paint written
+ * onto the shapes, text properties onto text, stop-color onto stops, and currentColor kept wherever a paint follows the
+ * svg element's own color. Following the svg's color is found as the resolver finds it: the cascade again under the svg
+ * with its color a probe value, and whatever comes out as the probe follows it.
+ */
+import type { Element, AnyNode } from "domhandler";
+import { serializeOuter } from "parse5";
+import { adapter } from "parse5-htmlparser2-tree-adapter";
+import type { Style } from "./computed";
+
+export const SVG_NS = "http://www.w3.org/2000/svg";
+const PROBE = "rgb(1, 2, 3)";
+const TRACKED = ["fill", "stroke", "stop-color", "flood-color", "lighting-color", "color"];
+const SVG_PAINT = ["fill", "fill-opacity", "fill-rule", "stroke", "stroke-width", "stroke-opacity", "stroke-linecap",
+  "stroke-linejoin", "stroke-miterlimit", "stroke-dasharray", "stroke-dashoffset", "clip-rule", "visibility"];
+const SVG_TEXT = ["font-family", "font-size", "font-weight", "font-style", "letter-spacing", "text-anchor", "dominant-baseline"];
+const SVG_SHAPES = new Set(["path", "circle", "rect", "ellipse", "line", "polyline", "polygon", "text", "tspan", "textpath", "use", "image"]);
+
+export type SvgCtx = {
+  /** an element's computed style */
+  cs: (el: Element) => Style;
+  /** an element's computed style under another parent style (the probe pass) */
+  under: (el: Element, parent: Style) => Style;
+  /** the svg element's computed style with its color set (color: <probe> !important on it, as the resolver sets it) */
+  withColor: (el: Element, color: string) => Style;
+  /** (v2.5 svgAuthor) an element's computed style with no author CSS: the user-agent sheets and its attributes only,
+   * under the given parent style (null: everything initial) */
+  bare?: (el: Element, parent: Style | null) => Style;
+  note?: (what: string) => void;
+};
+
+const isEl = (n: AnyNode): n is Element => n.type === "tag" || n.type === "script" || n.type === "style";
+function inOrder(el: Element, out: Element[] = []): Element[] {
+  out.push(el);
+  for (const k of el.children) if (isEl(k)) inOrder(k, out);
+  return out;
+}
+// setAttribute: an attribute already there keeps its place, a new one goes last
+const setAttr = (el: Element, name: string, value: string) => { el.attribs[name] = value; };
+
+export function svgMarkup(svg: Element, ctx: SvgCtx): string {
+  const src = inOrder(svg);
+  const clone = svg.cloneNode(true) as Element;
+  const dst = inOrder(clone);
+  // the probe pass: which of TRACKED come out as the svg's color
+  const probe = new Map<Element, Style>([[svg, ctx.withColor(svg, PROBE)]]);
+  const tracks = src.map((el) => {
+    let p = probe.get(el);
+    if (!p) { p = ctx.under(el, probe.get(el.parent as Element)!); probe.set(el, p); }
+    return new Set(TRACKED.filter((t) => p!.resolved(t) === PROBE));
+  });
+  const inSymbol = new Set<Element>();
+  for (let i = 0; i < src.length; i++) {
+    const s = src[i]!;
+    if (s.name.toLowerCase() === "symbol" || (s.parent && inSymbol.has(s.parent as Element))) {
+      inSymbol.add(s);
+    }
+  }
+  const svgColor = ctx.cs(svg).resolved("color");
+  for (let i = 0; i < src.length; i++) {
+    const s = src[i]!, d = dst[i]!;
+    const cs = ctx.cs(s);
+    const tag = s.name.toLowerCase();
+    const track = tracks[i]!;
+    const cur = track.has("color") ? "currentColor" : cs.resolved("color");
+    for (const [k, v] of Object.entries(d.attribs)) if (/currentcolor/i.test(v)) d.attribs[k] = v.replace(/currentcolor/gi, cur);
+    if (tag === "use" && cur && cur !== "currentColor" && cur !== svgColor && !("color" in d.attribs)) {
+      setAttr(d, "color", cur);
+    }
+    if (SVG_SHAPES.has(tag)) {
+      const symChild = inSymbol.has(s);
+      for (const p of SVG_PAINT) {
+        let v = cs.resolved(p);
+        if (!v) continue;
+        if (p === "visibility" && v === "visible") continue;
+        if ((p === "fill-opacity" || p === "stroke-opacity") && v === "1") continue;
+        if (p === "stroke-miterlimit" && v === "4") continue;
+        if (p === "stroke-dasharray" && v === "none") continue;
+        if (p === "stroke-dashoffset" && v === "0px") continue;
+        if ((p === "clip-rule" || p === "fill-rule") && v === "nonzero" && !(p in d.attribs)) continue;
+        // SVG 2 §5.6: shapes inside <symbol> inherit paint from <use>; do not freeze initial defaults.
+        if (symChild && !(p in d.attribs)) {
+          if (p === "fill" && v === "rgb(0, 0, 0)") continue;
+          if (p === "stroke" && v === "none") continue;
+          if (p === "stroke-width" && (v === "1px" || v === "1")) continue;
+          if (p === "stroke-linecap" && v === "butt") continue;
+          if (p === "stroke-linejoin" && v === "miter") continue;
+        }
+        v = v.replace(/url\("([^"]*)"\)/g, "url($1)");
+        if (p === "stroke-width" || p === "stroke-dashoffset" || p === "stroke-dasharray") {
+          v = v.replace(/calc\(\s*([+-]?(?:\d+\.?\d*|\.\d+)(?:[eE][+-]?\d+)?)(?:px)?\s*\)/gi, "$1");
+        }
+        if (p === "stroke-width" || p === "stroke-dashoffset") v = v.replace(/px$/, "");
+        if (p === "stroke-dasharray") v = v.replace(/px/g, "");
+        if ((p === "fill" || p === "stroke") && track.has(p)) v = "currentColor";
+        setAttr(d, p, v);
+      }
+      if (tag === "text" || tag === "tspan" || tag === "textpath") {
+        for (const p of SVG_TEXT) {
+          const v = cs.resolved(p);
+          if (v) setAttr(d, p, p === "font-size" ? v.replace(/px$/, "") : v);
+        }
+        const tt = cs.resolved("text-transform");
+        if (tt && tt !== "none") setAttr(d, "text-transform", tt);
+      }
+    }
+    if (tag === "stop") {
+      setAttr(d, "stop-color", track.has("stop-color") ? "currentColor" : cs.resolved("stop-color"));
+      const so = cs.resolved("stop-opacity");
+      if (so && so !== "1") setAttr(d, "stop-opacity", so);
+    }
+    const st = d.attribs.style;
+    if (st !== undefined && /currentcolor/i.test(st)) d.attribs.style = st.replace(/currentcolor/gi, cur);
+    if (d.attribs.style === "") delete d.attribs.style;
+  }
+  if (ctx.bare) svgAuthor(src, clone, dst, tracks, ctx as Required<SvgCtx>);
+  // Strip CSS custom property declarations (`--foo: ...`) from inline style
+  // attributes once computed paints/geometry have been materialized on the SVG
+  // elements: Flutter's SVG renderer does not evaluate CSS variables.
+  for (const d of dst) {
+    const st = d.attribs.style;
+    if (st === undefined) continue;
+    const kept = st
+      .split(";")
+      .map((part) => part.trim())
+      .filter((part) => part.length > 0 && !part.startsWith("--") && !/var\(/i.test(part));
+    if (kept.length) d.attribs.style = kept.join("; ");
+    else delete d.attribs.style;
+  }
+  if (!clone.attribs.xmlns) setAttr(clone, "xmlns", SVG_NS);
+  clone.parent = null;
+  return serializeOuter(clone as any, { treeAdapter: adapter } as any);
+}
+
+// (v2.5) svg markup carries author CSS, as the resolver's svgAuthor writes it: the markup as written so far, its style
+// attributes and <style> text taken out, is read with no page CSS and nothing inherited; where the page's computed value
+// differs from that one, the value is written as an attribute. Inherited paint is compared on the shapes, opacity and
+// display (stop-color, stop-opacity on stops) on every element, geometry on the elements it belongs to.
+const SVG_INHERITED = ["fill", "fill-opacity", "fill-rule", "stroke", "stroke-width", "stroke-opacity", "stroke-dasharray",
+  "stroke-dashoffset", "stroke-linecap", "stroke-linejoin", "stroke-miterlimit", "visibility"];
+const SVG_OWN = ["opacity", "display", "stop-color", "stop-opacity"];
+export const SVG_GEOMETRY: Record<string, string[]> = { cx: ["circle", "ellipse"], cy: ["circle", "ellipse"], r: ["circle"], rx: ["ellipse", "rect"], ry: ["ellipse", "rect"],
+  x: ["rect", "image", "svg", "foreignobject", "use"], y: ["rect", "image", "svg", "foreignobject", "use"],
+  width: ["rect", "image", "svg", "foreignobject", "use"], height: ["rect", "image", "svg", "foreignobject", "use"] };
+const SVG_UNDRAWN = new Set(["defs", "symbol", "clippath", "mask", "pattern", "marker", "lineargradient", "radialgradient", "filter"]);
+/** Text runs drawn directly inside an inline SVG. Definitions and descriptive markup do not draw in place. */
+export function* svgTextRuns(el: Element, cs: (el: Element) => Style, inText = false): Generator<[Style, string]> {
+  const tag = el.name.toLowerCase();
+  if (el.namespace !== SVG_NS || SVG_UNDRAWN.has(tag) || ["title", "desc", "metadata", "style", "script"].includes(tag)) return;
+  const style = cs(el);
+  if (style.get("display") === "none") return;
+  inText = inText || tag === "text";
+  for (const child of el.children) {
+    if (isEl(child)) yield* svgTextRuns(child, cs, inText);
+    else if (inText && child.type === "text" && child.data.trim()) yield [style, child.data];
+  }
+}
+const SVG_NO_TRANSFORM = new Set(["svg", "tspan", "textpath", "stop", "title", "desc", "metadata", "style", "script"]);
+function svgValue(p: string, v: string, track: Set<string>): string {
+  v = v.replace(/url\("([^"]*)"\)/g, "url($1)");
+  if ((p === "fill" || p === "stroke") && track.has(p)) return "currentColor";
+  if (p === "stroke-width" || p === "stroke-dashoffset" || p === "stroke-dasharray") {
+    v = v.replace(/calc\(\s*([+-]?(?:\d+\.?\d*|\.\d+)(?:[eE][+-]?\d+)?)(?:px)?\s*\)/gi, "$1");
+  }
+  if (p === "stroke-width" || p === "stroke-dashoffset") return v.replace(/px$/, "");
+  if (p === "stroke-dasharray") return v.replace(/px/g, "");
+  if (p in SVG_GEOMETRY) return /^-?[\d.e+-]+px$/.test(v) ? v.replace(/px$/, "") : v;
+  return v;
+}
+function svgAuthor(src: Element[], clone: Element, dst: Element[], tracks: Set<string>[], ctx: Required<SvgCtx>) {
+  const bare = clone.cloneNode(true) as Element;
+  const bs = inOrder(bare);
+  for (const b of bs) {
+    delete b.attribs.style;
+    if (b.name.toLowerCase() === "style") b.children = [];
+  }
+  const bareCs = new Map<Element, Style>();
+  for (const b of bs) bareCs.set(b, ctx.bare(b, b === bare ? null : bareCs.get(b.parent as Element) ?? null));
+  for (let i = 1; i < src.length; i++) {
+    const s = src[i]!, d = dst[i]!, b = bs[i]!;
+    const tag = s.name.toLowerCase();
+    let undrawn = false;
+    for (let a: Element | null = s; a && a !== src[0]; a = a.parent as Element | null) if (SVG_UNDRAWN.has(a.name.toLowerCase())) { undrawn = true; break; }
+    const cs = ctx.cs(s), bcs = bareCs.get(b)!;
+    const props = [...(SVG_SHAPES.has(tag) ? SVG_INHERITED : []), ...SVG_OWN.filter((p) => tag === "stop" || !p.startsWith("stop-")), ...Object.keys(SVG_GEOMETRY).filter((p) => SVG_GEOMETRY[p]!.includes(tag))];
+    for (const p of props) {
+      const v = cs.resolved(p), bv = bcs.resolved(p);
+      if (!v || v === bv) continue;
+      if ((p === "display" || p === "visibility") && (v === "none") === (bv === "none") && (v === "visible") === (bv === "visible")) continue;
+      if ((p === "fill" || p === "stroke") && tracks[i]!.has(p) && d.attribs[p] === "currentColor") continue;
+      const w = svgValue(p, v, tracks[i]!);
+      if (d.attribs[p] === w) continue;
+      setAttr(d, p, w);
+    }
+    if (undrawn || SVG_NO_TRANSFORM.has(tag)) continue;
+    const moved = ["transform", "translate", "rotate", "scale"].some((p) => cs.get(p) !== "none" && cs.get(p) !== bcs.get(p));
+    if (moved) ctx.note("svg <" + tag + ">: a CSS transform is not written into the markup yet (the resolver writes it as a matrix)");
+  }
+}

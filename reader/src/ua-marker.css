@@ -1,0 +1,16 @@
+/*
+ * h2f reader: the browser's ::marker sheet, read after ua.css through the same cascade (origin "ua").
+ * Source: Chromium third_party/blink/renderer/core/css/marker.css at tag 156.0.8078.4 (Chrome 156), as fetched from
+ * https://chromium.googlesource.com/chromium/src/+/refs/tags/156.0.8078.4/third_party/blink/renderer/core/css/marker.css
+ * Blink loads it as a default style sheet beside html.css (CSSDefaultStyleSheets). The file has no licence header of
+ * its own; it is under the licence of the Chromium tree it comes from (its LICENSE file, BSD-style). Unchanged below
+ * this note.
+ */
+::marker, ::before::marker, ::after::marker {
+  unicode-bidi: isolate;
+  font-variant-numeric: tabular-nums;
+  text-transform: none;
+  text-indent: 0 !important;
+  text-align: start !important;
+  text-align-last: auto !important;
+}

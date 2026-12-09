@@ -1,0 +1,16 @@
+name: h2f_conformance
+description: >-
+  h2f lane I, C1: the WPT and Taffy corpora through the emitter and the guard
+  harness (lane E's), batch by batch.
+version: 0.1.0
+publish_to: none
+
+environment:
+  sdk: ^3.10.0
+
+dependencies:
+  h2f:
+    path: ../emitter
+
+dev_dependencies:
+  lints: ^5.0.0

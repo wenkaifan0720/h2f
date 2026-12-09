@@ -1,0 +1,389 @@
+{
+ "about": "The stand-in faces of the h2f font map (h2f/resolver/fonts.json, drip's standins.ts rule at the corpus revision), those whose file is native's (packages/native/assets/fonts): the faces a page that is not a catalog phone carries. Copied, not derived. file is a name in the folder --stand-ins gives.",
+ "faces": [
+  {
+   "family": "SF Pro",
+   "file": "NativeInter-300.ttf",
+   "weight": "1 350",
+   "style": "normal"
+  },
+  {
+   "family": "SF Pro",
+   "file": "NativeInter-400.ttf",
+   "weight": "351 450",
+   "style": "normal"
+  },
+  {
+   "family": "SF Pro",
+   "file": "NativeInter-500.ttf",
+   "weight": "451 550",
+   "style": "normal"
+  },
+  {
+   "family": "SF Pro",
+   "file": "NativeInter-600.ttf",
+   "weight": "551 650",
+   "style": "normal"
+  },
+  {
+   "family": "SF Pro",
+   "file": "NativeInter-700.ttf",
+   "weight": "651 1000",
+   "style": "normal"
+  },
+  {
+   "family": "SF Pro Text",
+   "file": "NativeInter-300.ttf",
+   "weight": "1 350",
+   "style": "normal"
+  },
+  {
+   "family": "SF Pro Text",
+   "file": "NativeInter-400.ttf",
+   "weight": "351 450",
+   "style": "normal"
+  },
+  {
+   "family": "SF Pro Text",
+   "file": "NativeInter-500.ttf",
+   "weight": "451 550",
+   "style": "normal"
+  },
+  {
+   "family": "SF Pro Text",
+   "file": "NativeInter-600.ttf",
+   "weight": "551 650",
+   "style": "normal"
+  },
+  {
+   "family": "SF Pro Text",
+   "file": "NativeInter-700.ttf",
+   "weight": "651 1000",
+   "style": "normal"
+  },
+  {
+   "family": "SF Pro Display",
+   "file": "NativeInter-300.ttf",
+   "weight": "1 350",
+   "style": "normal"
+  },
+  {
+   "family": "SF Pro Display",
+   "file": "NativeInter-400.ttf",
+   "weight": "351 450",
+   "style": "normal"
+  },
+  {
+   "family": "SF Pro Display",
+   "file": "NativeInter-500.ttf",
+   "weight": "451 550",
+   "style": "normal"
+  },
+  {
+   "family": "SF Pro Display",
+   "file": "NativeInter-600.ttf",
+   "weight": "551 650",
+   "style": "normal"
+  },
+  {
+   "family": "SF Pro Display",
+   "file": "NativeInter-700.ttf",
+   "weight": "651 1000",
+   "style": "normal"
+  },
+  {
+   "family": "SF Pro Rounded",
+   "file": "NativeRounded.ttf",
+   "weight": "200 1000",
+   "style": "normal"
+  },
+  {
+   "family": "New York",
+   "file": "NativeSerif.ttf",
+   "weight": "200 800",
+   "style": "normal"
+  },
+  {
+   "family": "SF Mono",
+   "file": "NativeMono.ttf",
+   "weight": "1 1000",
+   "style": "normal"
+  },
+  {
+   "family": "SFPro-Ultralight",
+   "file": "NativeInter-300.ttf",
+   "weight": "1 1000",
+   "style": "normal"
+  },
+  {
+   "family": "SFPro-UltralightItalic",
+   "file": "NativeInter-300.ttf",
+   "weight": "1 1000",
+   "style": "normal"
+  },
+  {
+   "family": "SFProRounded-Ultralight",
+   "file": "NativeRounded.ttf",
+   "weight": "200",
+   "style": "normal"
+  },
+  {
+   "family": "SFPro-Thin",
+   "file": "NativeInter-300.ttf",
+   "weight": "1 1000",
+   "style": "normal"
+  },
+  {
+   "family": "SFPro-ThinItalic",
+   "file": "NativeInter-300.ttf",
+   "weight": "1 1000",
+   "style": "normal"
+  },
+  {
+   "family": "SFProRounded-Thin",
+   "file": "NativeRounded.ttf",
+   "weight": "200",
+   "style": "normal"
+  },
+  {
+   "family": "SFPro-Light",
+   "file": "NativeInter-300.ttf",
+   "weight": "1 1000",
+   "style": "normal"
+  },
+  {
+   "family": "SFPro-LightItalic",
+   "file": "NativeInter-300.ttf",
+   "weight": "1 1000",
+   "style": "normal"
+  },
+  {
+   "family": "SFProRounded-Light",
+   "file": "NativeRounded.ttf",
+   "weight": "300",
+   "style": "normal"
+  },
+  {
+   "family": "SFPro-Regular",
+   "file": "NativeInter-400.ttf",
+   "weight": "1 1000",
+   "style": "normal"
+  },
+  {
+   "family": "SFPro-RegularItalic",
+   "file": "NativeInter-400.ttf",
+   "weight": "1 1000",
+   "style": "normal"
+  },
+  {
+   "family": "SFProRounded-Regular",
+   "file": "NativeRounded.ttf",
+   "weight": "400",
+   "style": "normal"
+  },
+  {
+   "family": "SFPro-Medium",
+   "file": "NativeInter-500.ttf",
+   "weight": "1 1000",
+   "style": "normal"
+  },
+  {
+   "family": "SFPro-MediumItalic",
+   "file": "NativeInter-500.ttf",
+   "weight": "1 1000",
+   "style": "normal"
+  },
+  {
+   "family": "SFProRounded-Medium",
+   "file": "NativeRounded.ttf",
+   "weight": "500",
+   "style": "normal"
+  },
+  {
+   "family": "SFPro-Semibold",
+   "file": "NativeInter-600.ttf",
+   "weight": "1 1000",
+   "style": "normal"
+  },
+  {
+   "family": "SFPro-SemiboldItalic",
+   "file": "NativeInter-600.ttf",
+   "weight": "1 1000",
+   "style": "normal"
+  },
+  {
+   "family": "SFProRounded-Semibold",
+   "file": "NativeRounded.ttf",
+   "weight": "600",
+   "style": "normal"
+  },
+  {
+   "family": "SFPro-Bold",
+   "file": "NativeInter-700.ttf",
+   "weight": "1 1000",
+   "style": "normal"
+  },
+  {
+   "family": "SFPro-BoldItalic",
+   "file": "NativeInter-700.ttf",
+   "weight": "1 1000",
+   "style": "normal"
+  },
+  {
+   "family": "SFProRounded-Bold",
+   "file": "NativeRounded.ttf",
+   "weight": "700",
+   "style": "normal"
+  },
+  {
+   "family": "SFPro-Heavy",
+   "file": "NativeInter-700.ttf",
+   "weight": "1 1000",
+   "style": "normal"
+  },
+  {
+   "family": "SFPro-HeavyItalic",
+   "file": "NativeInter-700.ttf",
+   "weight": "1 1000",
+   "style": "normal"
+  },
+  {
+   "family": "SFProRounded-Heavy",
+   "file": "NativeRounded.ttf",
+   "weight": "800",
+   "style": "normal"
+  },
+  {
+   "family": "SFPro-Black",
+   "file": "NativeInter-700.ttf",
+   "weight": "1 1000",
+   "style": "normal"
+  },
+  {
+   "family": "SFPro-BlackItalic",
+   "file": "NativeInter-700.ttf",
+   "weight": "1 1000",
+   "style": "normal"
+  },
+  {
+   "family": "SFProRounded-Black",
+   "file": "NativeRounded.ttf",
+   "weight": "900",
+   "style": "normal"
+  },
+  {
+   "family": "SFPro-ExpandedBold",
+   "file": "NativeInter-700.ttf",
+   "weight": "1 1000",
+   "style": "normal"
+  },
+  {
+   "family": "NewYork-Regular",
+   "file": "NativeSerif.ttf",
+   "weight": "400",
+   "style": "normal"
+  },
+  {
+   "family": "NewYork-RegularItalic",
+   "file": "NativeSerif.ttf",
+   "weight": "400",
+   "style": "normal"
+  },
+  {
+   "family": "NewYork-Medium",
+   "file": "NativeSerif.ttf",
+   "weight": "500",
+   "style": "normal"
+  },
+  {
+   "family": "NewYork-MediumItalic",
+   "file": "NativeSerif.ttf",
+   "weight": "500",
+   "style": "normal"
+  },
+  {
+   "family": "NewYork-Semibold",
+   "file": "NativeSerif.ttf",
+   "weight": "600",
+   "style": "normal"
+  },
+  {
+   "family": "NewYork-SemiboldItalic",
+   "file": "NativeSerif.ttf",
+   "weight": "600",
+   "style": "normal"
+  },
+  {
+   "family": "NewYork-Bold",
+   "file": "NativeSerif.ttf",
+   "weight": "700",
+   "style": "normal"
+  },
+  {
+   "family": "NewYork-BoldItalic",
+   "file": "NativeSerif.ttf",
+   "weight": "700",
+   "style": "normal"
+  },
+  {
+   "family": "NewYork-Heavy",
+   "file": "NativeSerif.ttf",
+   "weight": "800",
+   "style": "normal"
+  },
+  {
+   "family": "NewYork-HeavyItalic",
+   "file": "NativeSerif.ttf",
+   "weight": "800",
+   "style": "normal"
+  },
+  {
+   "family": "NewYork-Black",
+   "file": "NativeSerif.ttf",
+   "weight": "800",
+   "style": "normal"
+  },
+  {
+   "family": "NewYork-BlackItalic",
+   "file": "NativeSerif.ttf",
+   "weight": "800",
+   "style": "normal"
+  },
+  {
+   "family": "SFMono-Light",
+   "file": "NativeMono.ttf",
+   "weight": "1 1000",
+   "style": "normal"
+  },
+  {
+   "family": "SFMono-Regular",
+   "file": "NativeMono.ttf",
+   "weight": "1 1000",
+   "style": "normal"
+  },
+  {
+   "family": "SFMono-Medium",
+   "file": "NativeMono.ttf",
+   "weight": "1 1000",
+   "style": "normal"
+  },
+  {
+   "family": "SFMono-Semibold",
+   "file": "NativeMono.ttf",
+   "weight": "1 1000",
+   "style": "normal"
+  },
+  {
+   "family": "SFMono-Bold",
+   "file": "NativeMono.ttf",
+   "weight": "1 1000",
+   "style": "normal"
+  },
+  {
+   "family": "SFMono-Heavy",
+   "file": "NativeMono.ttf",
+   "weight": "1 1000",
+   "style": "normal"
+  }
+ ]
+}

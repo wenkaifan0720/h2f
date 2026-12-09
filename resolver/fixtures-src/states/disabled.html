@@ -1,0 +1,21 @@
+<!doctype html>
+<html lang="en"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1">
+<title>:disabled</title>
+<style>
+*{box-sizing:border-box}
+body{margin:0;font-family:system-ui,sans-serif;font-size:16px;line-height:1.4;color:#1f2937;background:#f8fafc}
+button,input,select,textarea{font-family:inherit}
+main{max-width:720px;margin:0 auto;padding:32px 20px;display:flex;flex-direction:column;gap:20px}
+h1{font-size:22px;margin:0}
+
+.btn{padding:12px 18px;border:0;border-radius:10px;background:#7c3aed;color:#fff;font:600 16px system-ui,sans-serif}
+.btn:disabled{background:#c4b5fd;color:#f5f3ff;cursor:not-allowed}
+input{padding:10px;border:1px solid #94a3b8;border-radius:8px;font:16px system-ui,sans-serif}
+input:disabled{background:#f1f5f9;border-style:dashed;color:#94a3b8}
+fieldset:disabled legend{color:#94a3b8}
+</style></head><body><main>
+<h1>:disabled</h1>
+<p><button class="btn">Continue</button> <button class="btn" disabled>Pay now</button></p>
+<p><input value="Editable"> <input value="Locked" disabled></p>
+<fieldset disabled><legend>Shipping</legend><input value="Inside a disabled fieldset"></fieldset>
+</main></body></html>

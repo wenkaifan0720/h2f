@@ -1,0 +1,24 @@
+name: h2f_harness
+description: The guard's Flutter side for h2f, the HTML/CSS to Flutter transpiler.
+publish_to: none
+version: 0.0.1
+
+environment:
+  sdk: ^3.10.0
+  flutter: ">=3.38.5"
+
+dependencies:
+  flutter:
+    sdk: flutter
+  # Vendored (h2f/third_party/css_box, PATCHES.md) until the patches are upstream.
+  css_box:
+    path: ../../third_party/css_box
+  flutter_svg: ^2.2.0
+
+dev_dependencies:
+  flutter_test:
+    sdk: flutter
+  flutter_lints: ^5.0.0
+
+flutter:
+  uses-material-design: false

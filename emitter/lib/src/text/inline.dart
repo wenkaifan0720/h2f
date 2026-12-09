@@ -1,0 +1,1143 @@
+part of '../emitter.dart';
+
+/// Inline formatting: an InlineFlow of text, inline boxes and atoms
+/// (CSS 2.1 9.4.2, 10.8), and the font metrics its struts stand on.
+extension _Inline on Emitter {
+  /// A block's lines, laid out the way CSS lays them (css_box InlineFlow):
+  /// each inline element an InlineBox with its own frame and box, each
+  /// atomic inline an InlineAtom, each br an InlineBreak.
+  X _inlineFlow(Node n, List<Kid> kids, Map<String, String> t) {
+    _usesCssBox = true;
+    stats.inlineFlows++;
+    bool hasEmoji(List<Kid> ks) =>
+        ks.any((k) => k is Run ? _Text._emoji.hasMatch(k.text) : (k as Node).tag != 'svg' && hasEmoji(k.kids));
+    final emoji = hasEmoji(kids);
+    final style = _textStyle(t, emoji: emoji, node: n);
+    final font = _inlineFont(t);
+    final face = _strutFace(t);
+    final indent = px(t['text-indent']);
+    final spaces = _Spaces();
+    final flow = Call(
+      'InlineFlow',
+      named: {
+        // The strut is the face at the style's size and line height where the
+        // style says them both; stated where it does not.
+        'font': face == null ? font : null,
+        'face': face,
+        'style': style,
+        'textAlign': switch (t['text-align']) {
+          'center' || '-webkit-center' => const Lit('TextAlign.center'),
+          'right' || 'end' || '-webkit-right' => const Lit('TextAlign.right'),
+          'justify' => const Lit('TextAlign.justify'),
+          _ => null,
+        },
+        'textIndent': indent == null || indent == 0 ? null : nx(indent),
+        'whiteSpace': _whiteSpace(t['white-space']),
+        'wordBreak': switch (t['word-break']) {
+          'break-all' => const Lit('WordBreak.breakAll'),
+          'keep-all' => const Lit('WordBreak.keepAll'),
+          'break-word' => const Lit('WordBreak.breakWord'),
+          _ => null,
+        },
+        'overflowWrap': switch (t['overflow-wrap']) {
+          'anywhere' => const Lit('OverflowWrap.anywhere'),
+          'break-word' => const Lit('OverflowWrap.breakWord'),
+          _ => null,
+        },
+        'textWrap': switch (t['text-wrap-style']) {
+          'balance' => const Lit('TextWrapStyle.balance'),
+          'pretty' => const Lit('TextWrapStyle.pretty'),
+          _ => null,
+        },
+        'ellipsis': n['text-overflow'] == 'ellipsis' && _clips(n) ? const Lit('true') : null,
+        'maxLines': switch (int.tryParse(n['-webkit-line-clamp'] ?? '')) {
+          final int clamp when clamp > 0 && _display(n) == '-webkit-box' => Lit('$clamp'),
+          _ => null,
+        },
+        'children': ListX(_inlineNodes(kids, t, style, font, emoji, spaces, n)),
+      },
+    );
+    spaces.end();
+    return flow;
+  }
+
+  Lit? _whiteSpace(String? ws) => switch (ws) {
+    'nowrap' => const Lit('WhiteSpace.nowrap'),
+    'pre' => const Lit('WhiteSpace.pre'),
+    'pre-wrap' => const Lit('WhiteSpace.preWrap'),
+    'pre-line' => const Lit('WhiteSpace.preLine'),
+    'break-spaces' => const Lit('WhiteSpace.breakSpaces'),
+    _ => null,
+  };
+
+  List<X> _inlineNodes(
+    List<Kid> kids,
+    Map<String, String> t,
+    Tok style,
+    X font,
+    bool emoji,
+    _Spaces spaces,
+    Node parentNode,
+  ) {
+    final out = <X>[];
+    for (final k in kids) {
+      if (k is Run) {
+        final text = spaces.run(k.text, t['white-space'] ?? 'normal');
+        if (text.isEmpty) continue;
+        final shown = _transformText(text, t);
+        // An emoji presentation sequence is set in the emoji face
+        // (_Text._pictured).
+        for (final (part, pictured) in _Text._emojiParts(shown)) {
+          final call = pictured
+              ? Call('InlineText', pos: [Lit(str(part))], named: {'style': _spanStyle(_inEmojiFace(t), t, emoji)})
+              : Call('InlineText', pos: [Lit(str(part))]);
+          out.add(call);
+          spaces.wrote(out, call, part);
+        }
+        continue;
+      }
+      final kn = k as Node;
+      if (_display(kn) == 'none' || _isAbs(kn) || _isSrHiddenInput(kn)) continue;
+      if (kn.tag == 'br') {
+        out.add(Call('InlineBreak'));
+        spaces.lineStart();
+        continue;
+      }
+      final va = _verticalAlign(kn, t);
+      final margin = Edges(_pxOf(kn, 'margin-left'), 0, _pxOf(kn, 'margin-right'), 0);
+      final inlineToggle =
+          !options.referenceOnly &&
+          options.states &&
+          kn.id != null &&
+          (_toggles[kn.id]?.isNotEmpty ?? false);
+      if (_atomic(kn) || inlineToggle) {
+        final m = Edges(
+          _pxOf(kn, 'margin-left'),
+          _pxOf(kn, 'margin-top'),
+          _pxOf(kn, 'margin-right'),
+          _pxOf(kn, 'margin-bottom'),
+        );
+        var child = _box(kn, const Ctx(Parent.root));
+        final iw = _bb(kn, 'width', horizontal: true);
+        if (iw != null && iw.keyword == null && iw.share != null) {
+          // A share of the line's containing block, standing on the line
+          // as wide as that and no wider.
+          _usesCssBox = true;
+          child = Call(
+            'FractionalWidth',
+            named: {
+              'factor': nx(iw.share!),
+              'offset': iw.px == 0 ? null : nx(iw.px),
+              'fill': const Lit('false'),
+              'child': child,
+            },
+          );
+        } else if (!(iw?.isPx ?? false) && kn.tag != 'svg' && kn.tag != 'img') {
+          // An inline-block is as wide as its content where no width is
+          // said (CSS 2.1 10.3.9, shrink-to-fit).
+          child = _shrinkWidth(child);
+        }
+        spaces.content();
+        out.add(
+          Call(
+            'InlineAtom',
+            named: {
+              'child': child,
+              'verticalAlign': va,
+              'margin': m.isZero ? null : _insets(m, prop: 'margin', of: kn),
+              // An inline-block that hides its overflow, or holds no line,
+              // stands on its bottom margin edge (CSS 2.1 10.8.1): a
+              // textarea, a select, a box of its own.
+              'ownBaseline': _baselineAtBottom(kn) ? const Lit('false') : null,
+            },
+          ),
+        );
+        continue;
+      }
+      stats.elements++;
+      final kt = kn.text ?? t;
+      final kStyle = _textStyle(kt, emoji: emoji, parent: t, node: kn, parentNode: parentNode);
+      final kFont = _inlineFont(kt);
+      final pad = _padding(kn), bor = _border(kn);
+      final (radius, rounded) = _radius(kn);
+      final bg = kn['background-color'];
+      final paint = bg != null && bg != 'transparent' && bg != 'rgba(0, 0, 0, 0)';
+      final border = bor.isZero ? null : _borderX(kn, bor, rounded);
+      final opacity = double.tryParse(kn['opacity'] ?? '');
+      out.add(
+        Call(
+          'InlineBox',
+          named: {
+            'key': options.keys && kn.id != null ? Call('Key', pos: [Lit(str(kn.id!))]) : null,
+            // Stated over the parent's: nothing where it has nothing of its own.
+            'style': kStyle.key == 'TextStyle()' ? null : kStyle,
+            'font': kFont.render(true) == font.render(true) ? null : kFont,
+            'verticalAlign': va,
+            'whiteSpace': kt['white-space'] == t['white-space'] ? null : _whiteSpace(kt['white-space']),
+            'padding': pad.isZero ? null : _insets(pad, of: kn),
+            'margin': margin.isZero ? null : _insets(margin, prop: 'margin', of: kn),
+            'decoration': paint || border != null
+                ? Call(
+                    'BoxDecoration',
+                    named: {'color': paint ? _color(bg) : null, 'border': border, 'borderRadius': radius},
+                  )
+                : null,
+            'opacity': opacity == null || opacity == 1 ? null : nx(opacity),
+            'children': ListX(_inlineNodes(kn.kids, kt, kStyle, kFont, emoji, spaces, kn)),
+          },
+        )..sourceNode = kn,
+      );
+      if (kn.kids.any((c) => c is Node && _isAbs(c))) stats.gap('absolute box inside an inline box');
+    }
+    return out;
+  }
+
+  String _transformText(String s, Map<String, String> t) => switch (t['text-transform']) {
+    'uppercase' => s.toUpperCase(),
+    'lowercase' => s.toLowerCase(),
+    'capitalize' => s.replaceAllMapped(RegExp(r'(^|\s)(\S)'), (m) => '${m[1]}${m[2]!.toUpperCase()}'),
+    _ => s,
+  };
+
+  /// vertical-align (CSS 2.1 10.8.1); null for baseline.
+  X? _verticalAlign(Node n, Map<String, String> t) {
+    final v = n['vertical-align'];
+    switch (v) {
+      case null || 'baseline':
+        return null;
+      case 'middle':
+        return const Lit('VerticalAlign.middle');
+      case 'sub':
+        return const Lit('VerticalAlign.sub');
+      case 'super':
+        return const Lit('VerticalAlign.superscript');
+      case 'text-top':
+        return const Lit('VerticalAlign.textTop');
+      case 'text-bottom':
+        return const Lit('VerticalAlign.textBottom');
+      case 'top':
+        return const Lit('VerticalAlign.top');
+      case 'bottom':
+        return const Lit('VerticalAlign.bottom');
+    }
+    final l = parseLen(v);
+    if (l == null) {
+      stats.gap('vertical-align $v');
+      return null;
+    }
+    final lh = _lineHeightPx(n.text ?? t);
+    final raise = l.px + (l.share ?? 0) * lh;
+    return raise == 0 ? null : Call('VerticalAlign.length', pos: [nx(raise)]);
+  }
+
+  /// The face CSS font matching picks for [t], if the page has one.
+  Face? _face(Map<String, String> t) {
+    final faces = _stretched(_family(t['font-family']), stretchOf(t['font-stretch']));
+    if (faces.isEmpty) return null;
+    final italic = (t['font-style'] ?? 'normal') != 'normal';
+    final styled = faces.where((f) => (f.style != 'normal') == italic).toList();
+    final pool = styled.isEmpty ? faces : styled;
+    final v = pool.where((f) => f.variable);
+    if (v.isNotEmpty) return v.first;
+    final w = _matchWeight(pool, parseFontWeight(t['font-weight'] ?? '400').toDouble());
+    return pool.firstWhere((f) => f.minWeight == w, orElse: () => pool.first);
+  }
+
+  /// The face's metrics at [t]'s size, as Blink rounds them: the ascent and
+  /// the descent each to a whole pixel, and the line gap.
+  (double, double, double, double?) _fontBox(Map<String, String> t) {
+    final size = px(t['font-size']) ?? 16;
+    final face = _face(t);
+    final m = face == null ? null : fontMetrics(face.file);
+    if (m == null) return ((size * 0.8).roundToDouble(), (size * 0.2).roundToDouble(), 0, null);
+    final k = size / m.upem;
+    final a = (m.ascent * k).roundToDouble(), d = (-m.descent * k).roundToDouble();
+    return (
+      a + (_tallerOnMac(face!.file) ? ((a + d) * 0.15 + 0.5).floorToDouble() : 0),
+      d,
+      (m.lineGap * k).roundToDouble(),
+      m.xHeight > 0 ? double.parse((m.xHeight * k).toStringAsFixed(3)) : null,
+    );
+  }
+
+  /// The face of [t]'s strut where the text style states its size and a
+  /// line height that is the strut's ([_inlineFont]): InlineFlow reads them
+  /// off the style. Null where the strut is stated.
+  X? _strutFace(Map<String, String> t) {
+    final face = _faceMetrics(t);
+    final height = double.tryParse((_styleCall(t, false).named['height'] as Lit?)?.code ?? '');
+    if (face == null || height == null) return null;
+    final size = px(t['font-size']) ?? 16;
+    final line = double.parse(_lineHeightPx(t).toStringAsFixed(4));
+    // A rounded TextStyle.height can put a following box just above a
+    // half-pixel paint boundary. Keep the CSS line height explicit then.
+    return height * size == line ? face : null;
+  }
+
+  /// The metrics of [t]'s face as css_box's FaceMetrics, named once in
+  /// tokens.dart for its family; null where the face cannot be read.
+  X? _faceMetrics(Map<String, String> t) {
+    final face = _face(t);
+    final m = face == null ? null : fontMetrics(face.file);
+    if (face == null || m == null) return null;
+    final italic = face.style != 'normal';
+    return Tok(
+      tokens,
+      'f',
+      Call(
+        'FaceMetrics',
+        named: {
+          'unitsPerEm': Lit('${m.upem}'),
+          'ascent': Lit('${m.ascent}'),
+          'descent': Lit('${-m.descent}'),
+          'lineGap': m.lineGap == 0 ? null : Lit('${m.lineGap}'),
+          'xHeight': m.xHeight > 0 ? Lit('${m.xHeight}') : null,
+          'macTaller': _tallerOnMac(face.file) ? const Lit('true') : null,
+        },
+      ),
+      use: Emitter._words('${face.family}${italic ? ' italic' : ''}'),
+    );
+  }
+
+  /// Whether the face is one Blink on macOS raises the ascent of by 15% of
+  /// its content area, as Safari does, to match the line of its Microsoft
+  /// counterpart (`FontMetrics::AscentDescentWithHacks`: Times, Helvetica
+  /// and Courier). On macOS, Blink adds 15% ascent/descent padding to these
+  /// system faces over their raw table metrics (e.g. 13px Courier is 15px tall).
+  static bool _tallerOnMac(String file) {
+    final name = file.split('/').last;
+    return name == 'Times.ttc' || name == 'Helvetica.ttc' || name == 'Courier.ttc';
+  }
+
+  double _lineHeightPx(Map<String, String> t) {
+    final size = px(t['font-size']) ?? 16;
+    final raw = t['line-height'] ?? 'normal';
+    if (raw != 'normal') {
+      final l = px(raw);
+      if (l != null) return l;
+      final f = double.tryParse(raw);
+      if (f != null) return f * size;
+    }
+    final (a, d, g, _) = _fontBox(t);
+    return a + d + g;
+  }
+
+  /// The strut of [t]'s font (FORMAT v1.1: the text of an element that lays
+  /// out lines): its content area and line height.
+  X _inlineFont(Map<String, String> t) {
+    final size = px(t['font-size']) ?? 16;
+    final face = _faceMetrics(t);
+    if (face != null) {
+      return Call(
+        'InlineFont',
+        named: {'size': nx(size), 'lineHeight': nx(double.parse(_lineHeightPx(t).toStringAsFixed(4))), 'face': face},
+      );
+    }
+    final (a, d, _, xh) = _fontBox(t);
+    return Call(
+      'InlineFont',
+      named: {
+        'size': nx(size),
+        'ascent': nx(a),
+        'descent': nx(d),
+        'lineHeight': nx(double.parse(_lineHeightPx(t).toStringAsFixed(4))),
+        'xHeight': xh == null ? null : nx(xh),
+      },
+    );
+  }
+
+  /// A span's style over its parent's; null where it has none of its own.
+  Tok? _spanStyle(Map<String, String> style, Map<String, String> parent, bool emoji, {Node? node, Node? parentNode}) {
+    final s = _textStyle(style, emoji: emoji, parent: parent, node: node, parentNode: parentNode);
+    return s.key == 'TextStyle()' ? null : s;
+  }
+
+  X _richWithGaps(
+    List<(String, Map<String, String>, double?, X?)> out,
+    Map<String, String> t,
+    Map<String, X?> named,
+    bool emoji, [
+    Map<Map<String, String>, Node>? styleNodes,
+    Node? parentNode,
+  ]) {
+    return Call(
+      'Text.rich',
+      pos: [
+        Call(
+          'TextSpan',
+          named: {
+            'children': ListX([
+              for (final (s, style, gap, widget) in out)
+                if (widget != null)
+                  widget
+                else if (gap != null)
+                  Call('WidgetSpan', named: {'child': Call('SizedBox', named: {'width': nx(gap)})})
+                else
+                  Call(
+                    'TextSpan',
+                    named: {
+                      'text': _Text._paragraphLiteral(s),
+                      'style': identical(style, t) && styleNodes?[style] == null
+                          ? null
+                          : _spanStyle(style, t, emoji, node: styleNodes?[style], parentNode: parentNode),
+                    },
+                  )..sourceNode = styleNodes?[style],
+            ]),
+          },
+        ),
+      ],
+      named: named,
+    );
+  }
+
+  X _rich(
+    List<(String, Map<String, String>)> out,
+    Map<String, String> t,
+    Map<String, X?> named,
+    bool emoji, [
+    Map<Map<String, String>, Node>? styleNodes,
+    Node? parentNode,
+  ]) {
+    return Call(
+      'Text.rich',
+      pos: [
+        Call(
+          'TextSpan',
+          named: {
+            'children': ListX([
+              for (final (s, style) in out)
+                Call(
+                  'TextSpan',
+                  named: {
+                    'text': _Text._paragraphLiteral(s),
+                    'style': identical(style, t) && styleNodes?[style] == null
+                        ? null
+                        : _spanStyle(style, t, emoji, node: styleNodes?[style], parentNode: parentNode),
+                  },
+                )..sourceNode = styleNodes?[style],
+            ]),
+          },
+        ),
+      ],
+      named: named,
+    );
+  }
+
+  Map<String, String> _inheritedText(Node n) {
+    for (Node? p = n; p != null; p = p.parent) {
+      if (p.text != null) return p.text!;
+    }
+    return const {};
+  }
+
+  String _family(String? v) {
+    final names = (v ?? '').split(',').map((s) => s.trim().replaceAll('"', '').replaceAll("'", '')).toList();
+    final have = page.fonts.map((f) => f.family).toSet();
+    for (final f in names) {
+      if (have.contains(f)) return f;
+    }
+    return names.firstWhere((s) => s.isNotEmpty, orElse: () => have.isEmpty ? 'sans-serif' : have.first);
+  }
+
+  /// The weight of the face CSS font matching picks (css-fonts-4 5.2).
+  double _matchWeight(List<Face> faces, double want) {
+    if (faces.isEmpty) return want;
+    final ws = faces.map((f) => f.minWeight).toSet().toList()..sort();
+    if (ws.contains(want)) return want;
+    if (want >= 400 && want <= 500) {
+      final up = ws.where((w) => w > want && w <= 500);
+      if (up.isNotEmpty) return up.first;
+      final down = ws.where((w) => w < want);
+      if (down.isNotEmpty) return down.last;
+      return ws.first;
+    }
+    if (want < 400) {
+      final down = ws.where((w) => w < want);
+      if (down.isNotEmpty) return down.last;
+      return ws.first;
+    }
+    final up = ws.where((w) => w > want);
+    if (up.isNotEmpty) return up.first;
+    return ws.last;
+  }
+
+  /// The faces of [family] at the stretch CSS font matching picks for [want]
+  /// (css-fonts-4 5.2: narrower first at or under normal, wider first over).
+  List<Face> _stretched(String family, double want) {
+    final faces = page.fonts.where((f) => f.family == family).toList();
+    final have = faces.map((f) => f.stretchPercent).toSet().toList()..sort();
+    if (have.length < 2 && (have.isEmpty || have.single == 100)) return faces;
+    final under = have.where((s) => s <= want), over = have.where((s) => s >= want);
+    final pick = want <= 100
+        ? (under.isNotEmpty ? under.last : over.first)
+        : (over.isNotEmpty ? over.first : under.last);
+    return faces.where((f) => f.stretchPercent == pick).toList();
+  }
+
+  /// [t]'s text style; within [parent]'s text, it states again what the
+  /// parent sets and [t] leaves at its initial value, since a span's style
+  /// is merged over its parent's (a `letter-spacing: normal` span in a
+  /// spaced line is not spaced).
+  Tok _textStyle(
+    Map<String, String> t, {
+    bool emoji = false,
+    Map<String, String>? parent,
+    Node? node,
+    Node? parentNode,
+  }) {
+    final call = _styleCall(t, emoji, node: node);
+    final use = _useOf(_useNode, 'text');
+    if (parent == null || (identical(parent, t) && node == null)) {
+      // Stated over the page's text style, which the root sets once.
+      final base = _textBase;
+      if (base == null) return Tok(tokens, 't', call, use: use);
+      // `line-height: normal` under a base that states one: no merge says
+      // it, so the style is whole and inherits nothing.
+      if (base.named.containsKey('height') && !call.named.containsKey('height')) {
+        return Tok(
+          tokens,
+          't',
+          Call(
+            'TextStyle',
+            named: {
+              'inherit': const Lit('false'),
+              'textBaseline': const Lit('TextBaseline.alphabetic'),
+              ...call.named,
+            },
+          ),
+          use: use,
+        );
+      }
+      return Tok(tokens, 't', _over(call, base, t), use: use);
+    }
+    return Tok(tokens, 't', _over(call, _styleCall(parent, emoji, node: parentNode), t), use: use);
+  }
+
+  /// [call] as it is stated where [over] is merged under it (a span's
+  /// parent, the page's DefaultTextStyle): what differs, and the initial
+  /// value of what [over] sets and [call] leaves at it (a
+  /// `letter-spacing: normal` span in a spaced line is not spaced).
+  Call _over(Call call, Call over, Map<String, String> t) {
+    final named = <String, X?>{
+      for (final e in call.named.entries)
+        if (e.key != 'package' && !_same(e.value, over.named[e.key])) e.key: e.value,
+    };
+    // A family of the package's is named in it wherever it is stated; one
+    // inherited is already.
+    if (named.containsKey('fontFamily') && call.named['package'] != null) named['package'] = call.named['package'];
+    for (final key in over.named.keys) {
+      if (call.named.containsKey(key) || key == 'package') continue;
+      if (key == 'decorationColor' || key == 'decorationStyle' || key == 'decorationThickness') continue;
+      named[key] = switch (key) {
+        'letterSpacing' => nx(0),
+        'fontWeight' => const Lit('FontWeight.w400'),
+        'fontStyle' => const Lit('FontStyle.normal'),
+        'height' => nx(double.parse((_lineHeightPx(t) / (px(t['font-size']) ?? 16)).toStringAsFixed(5))),
+        'leadingDistribution' => const Lit('TextLeadingDistribution.even'),
+        'decoration' => const Lit('TextDecoration.none'),
+        _ => ListX([]),
+      };
+    }
+    return Call('TextStyle', named: named);
+  }
+
+  /// The text style most of the page's texts have: the root states it once
+  /// (DefaultTextStyle) and each text what it has of its own.
+  (Call, Call?)? _pickTextBasePair() {
+    const keys = [
+      'color',
+      'font-family',
+      'font-size',
+      'font-weight',
+      'font-style',
+      'font-stretch',
+      'line-height',
+      'letter-spacing',
+      'text-shadow',
+      'font-variant-numeric',
+      'font-variant-ligatures',
+      'font-variant-caps',
+      'font-feature-settings',
+      'font-variation-settings',
+      'font-optical-sizing',
+    ];
+    const nonRenderedTags = {'option', 'optgroup', 'script', 'style', 'head', 'title', 'meta', 'link'};
+    const nonTextInputs = {'checkbox', 'radio', 'range', 'hidden', 'color', 'file'};
+    bool isVisibleTextNode(Node n) {
+      if (nonRenderedTags.contains(n.tag) || _hidden(n) || _isSrHiddenInput(n)) return false;
+      if (n.tag == 'input' && nonTextInputs.contains((n.attrs['type'] ?? '').toLowerCase())) return false;
+      return true;
+    }
+
+    final visible = [
+      for (final n in page.elements)
+        if (n.text != null && isVisibleTextNode(n)) n,
+    ];
+    final pool = visible.isNotEmpty
+        ? visible
+        : [
+            for (final n in page.elements)
+              if (n.text != null) n,
+          ];
+    final counts = <String, (int, Map<String, String>, List<Node>)>{};
+    final pairCounts = <(String, String), int>{};
+    for (final n in pool) {
+      final t = n.text!;
+      final k = [for (final key in keys) t[key] ?? ''].join('|');
+      final prev = counts[k];
+      if (prev == null) {
+        counts[k] = (1, t, [n]);
+      } else {
+        prev.$3.add(n);
+        counts[k] = (prev.$1 + 1, prev.$2, prev.$3);
+      }
+      final pair = (t['font-family'] ?? '', t['color'] ?? '');
+      pairCounts[pair] = (pairCounts[pair] ?? 0) + 1;
+    }
+    if (counts.isEmpty) return null;
+    // Prefer the most frequent (font-family, color) pair among visible text nodes
+    // so the root DefaultTextStyle cascades the page's primary family and ink color
+    // (including light/dark theme tokens) rather than UA control defaults like Arial.
+    (String, String)? bestPair;
+    var bestPairCount = 0;
+    for (final e in pairCounts.entries) {
+      if (e.value > bestPairCount) {
+        bestPairCount = e.value;
+        bestPair = e.key;
+      }
+    }
+    final candidates = bestPair == null
+        ? counts.values
+        : counts.values.where((v) => (v.$2['font-family'] ?? '', v.$2['color'] ?? '') == bestPair);
+    final best = (candidates.isNotEmpty ? candidates : counts.values).reduce((a, b) => b.$1 > a.$1 ? b : a);
+    _textBaseRaw = best.$2;
+    final lightCall = _styleCall(best.$2, false);
+    if (!options.states || !page.stateIndex.containsKey('scheme:dark')) {
+      return (lightCall, null);
+    }
+    final lightColor = best.$2['color'];
+    if (lightColor == null) return (lightCall, null);
+    // Check if the winning base text color maps consistently to a dark color in
+    // `prefers-color-scheme: dark` (e.g. `body { color: var(--ink) }`).
+    final darkColors = <String>{};
+    var matchedDark = 0;
+    final sameLightNodes = [
+      for (final n in pool)
+        if (n.text?['color'] == lightColor) n,
+    ];
+    for (final n in sameLightNodes) {
+      final d = n.states['scheme:dark'];
+      final dc = d?.text?['color'] ?? d?.style['color'];
+      if (dc != null && dc != lightColor) {
+        darkColors.add(dc);
+        matchedDark++;
+      }
+    }
+    if (darkColors.length == 1 && matchedDark * 2 >= sameLightNodes.length) {
+      final darkStyle = {...best.$2, 'color': darkColors.single};
+      final darkCall = _styleCall(darkStyle, false);
+      return (lightCall, darkCall);
+    }
+    return (lightCall, null);
+  }
+
+  /// The family [face] is registered under: its own, or marked with its
+  /// files where pages emitted together give it different ones
+  /// ([Options.keyedFamilies]) or the guard loads every page's faces at once
+  /// ([Options.familyPerPage]).
+  String _loadFamily(Face face) =>
+      options.familyPerPage || options.keyedFamilies.contains(face.loadFamily) ? page.familyKey(face) : face.loadFamily;
+
+  /// CSS lists the frontmost shadow first. Flutter draws the list in order.
+  X? _textShadows(Map<String, String> t) {
+    final shadows = t['text-shadow'];
+    if (shadows == null || shadows == 'none') return null;
+    final out = <X>[];
+    for (final shadow in splitCommas(shadows).reversed) {
+      final lengths = <double>[];
+      var color = t['color'] ?? '#000000';
+      for (final part in splitSpaces(shadow)) {
+        if (px(part) case final length?) {
+          lengths.add(length);
+        } else if (part.toLowerCase() != 'currentcolor') {
+          color = part;
+        }
+      }
+      if (lengths.length < 2 || lengths.length > 3) continue;
+      final blur = lengths.length == 3 ? lengths[2] : 0.0;
+      // Blink paints with sigma = blur / 2. dart:ui encodes a positive
+      // Shadow.blurRadius as a sigma with r * 0.57735 + 0.5.
+      // For a sigma below 0.5, choose the closer representable sigma.
+      final radius = switch (blur) {
+        <= 0.5 => null,
+        <= 1 => const Lit('double.minPositive'),
+        _ => nx((blur / 2 - 0.5) / 0.57735),
+      };
+      out.add(
+        Call(
+          'Shadow',
+          named: {
+            'color': _color(color),
+            'offset': lengths[0] == 0 && lengths[1] == 0 ? null : Call('Offset', pos: [nx(lengths[0]), nx(lengths[1])]),
+            'blurRadius': radius,
+          },
+        ),
+      );
+    }
+    return out.isEmpty ? null : ListX(out);
+  }
+
+  /// CSS Text Decoration 3 §2: resolve `text-decoration-line` (and its color,
+  /// style, and thickness) for [node], checking in-flow ancestor propagation
+  /// up to the nearest formatting-context boundary.
+  ({X? line, X? color, X? style, X? thickness}) _textDecoration(Node? node, Map<String, String> t) {
+    if (node == null) return (line: null, color: null, style: null, thickness: null);
+    Node? carrier;
+    for (Node? cur = node; cur != null; cur = cur.parent) {
+      final raw = cur['text-decoration-line'];
+      if (raw != null && raw != 'none') {
+        carrier = cur;
+        break;
+      }
+      // CSS Text Decoration 3 §2.1: inline-block/inline-flex/inline-grid/
+      // out-of-flow boxes do not receive ancestor text decorations.
+      final d = _display(cur);
+      if (const {'inline-block', 'inline-flex', 'inline-grid', 'inline-table'}.contains(d) ||
+          const {'absolute', 'fixed'}.contains(cur['position']) ||
+          (cur['float'] ?? 'none') != 'none') {
+        break;
+      }
+    }
+    if (carrier == null) return (line: null, color: null, style: null, thickness: null);
+    final tokens = splitSpaces(carrier['text-decoration-line']!);
+    final decs = <String>[
+      if (tokens.contains('underline')) 'TextDecoration.underline',
+      if (tokens.contains('line-through')) 'TextDecoration.lineThrough',
+      if (tokens.contains('overline')) 'TextDecoration.overline',
+    ];
+    if (decs.isEmpty) return (line: null, color: null, style: null, thickness: null);
+    final X line = decs.length == 1
+        ? Lit(decs.single)
+        : Call('TextDecoration.combine', pos: [ListX([for (final d in decs) Lit(d)])], ctorConst: false);
+    final rawStyle = carrier['text-decoration-style'];
+    final X? decStyle = switch (rawStyle) {
+      'double' => const Lit('TextDecorationStyle.double'),
+      'dotted' => const Lit('TextDecorationStyle.dotted'),
+      'dashed' => const Lit('TextDecorationStyle.dashed'),
+      'wavy' => const Lit('TextDecorationStyle.wavy'),
+      _ => null,
+    };
+    X? decColor;
+    final rawColor = carrier['text-decoration-color'];
+    if (rawColor != null && rawColor != 'currentcolor') {
+      final dc = cssColor(rawColor);
+      final tc = cssColor(t['color'] ?? '#000000');
+      if (dc != null && dc != tc) decColor = _color(rawColor);
+    }
+    return (line: line, color: decColor, style: decStyle, thickness: null);
+  }
+
+  (String family, bool bundled) _resolvedFamily(Map<String, String> t) {
+    final cssFamily = _family(t['font-family']);
+    final stretch = stretchOf(t['font-stretch']);
+    final faces = _stretched(cssFamily, stretch);
+    final family = faces.isEmpty ? cssFamily : _loadFamily(faces.first);
+    // A face the package bundles is named in it; the system's are not.
+    final bundled = options.package != null && faces.isNotEmpty && !faces.first.file.startsWith(systemFontsDir);
+    return (family, bundled);
+  }
+
+  /// Plans CSS-like subtree `DefaultTextStyle.merge` cascades for containers
+  /// that override inherited `color` or `font-family` for multiple descendant
+  /// text nodes. Computed once on the canonical base page so bands and state
+  /// variants keep identical widget nesting.
+  Map<String, ({bool color, bool family})> _buildCascadePlan() {
+    final rootText = _textBaseRaw;
+    if (rootText == null || _textBase == null) return const {};
+    final plan = <String, ({bool color, bool family})>{};
+
+    String? nodeProp(Node n, String prop) => n.text?[prop] ?? n[prop];
+
+    bool changesTextProp(Node n, String prop) {
+      if (prop == 'color' && _changes(n, 'color')) return true;
+      final baseVal = nodeProp(n, prop);
+      for (final r in n.ranges) {
+        final rv = r.text?[prop] ?? r.style[prop];
+        if (rv != null && rv != baseVal) return true;
+        for (final e in r.states.entries) {
+          if (e.key == 'scheme:dark') continue;
+          final sv = e.value.text?[prop] ?? e.value.style[prop];
+          if (sv != null && sv != (rv ?? baseVal)) return true;
+        }
+      }
+      for (final e in n.states.entries) {
+        if (e.key == 'scheme:dark') continue;
+        final sv = e.value.text?[prop] ?? e.value.style[prop];
+        if (sv != null && sv != baseVal) return true;
+      }
+      return false;
+    }
+
+    bool isCascadeContainer(Node n) {
+      final tag = n.tag;
+      if (n.id == null || n.parent == null || tag == 'body' || tag == 'html') return false;
+      if (tagHooks.contains(tag) || tag == 'svg' || tag == 'img' || n.control != null) return false;
+      if (n.elementKids.isEmpty) return false;
+      final d = _display(n);
+      final isLayout =
+          d == 'flex' || d == 'inline-flex' || d == 'grid' || d == 'inline-grid' || d == 'table' || d == 'inline-table';
+      if (!isLayout && n.kids.every(_inlineLike)) return false;
+      return true;
+    }
+
+    bool hasTextLeaf(Node n) =>
+        n.control != null || n.kids.any((k) => k is Run && k.text.trim().isNotEmpty);
+
+    int countColorMatches(Node root, int targetColor) {
+      var count = 0;
+      void scan(Node cur) {
+        for (final c in cur.elementKids) {
+          final raw = nodeProp(c, 'color');
+          if (raw != null && cssColor(raw) != targetColor) continue;
+          if (hasTextLeaf(c) && c.text != null && cssColor(c.text!['color'] ?? '#000000') == targetColor) {
+            count++;
+            if (count >= 2) return;
+          }
+          scan(c);
+          if (count >= 2) return;
+        }
+      }
+
+      scan(root);
+      return count;
+    }
+
+    int countFamilyMatches(Node root, String targetFam, bool targetBundled) {
+      var count = 0;
+      void scan(Node cur) {
+        for (final c in cur.elementKids) {
+          final rawFam = nodeProp(c, 'font-family');
+          if (rawFam != null) {
+            final (cf, cb) = _resolvedFamily(c.text ?? {'font-family': rawFam, 'font-stretch': c['font-stretch'] ?? ''});
+            if (cf != targetFam || cb != targetBundled) continue;
+          }
+          if (hasTextLeaf(c) && c.text != null) {
+            final (cf, cb) = _resolvedFamily(c.text!);
+            if (cf == targetFam && cb == targetBundled) {
+              count++;
+              if (count >= 2) return;
+            }
+          }
+          scan(c);
+          if (count >= 2) return;
+        }
+      }
+
+      scan(root);
+      return count;
+    }
+
+    bool siblingHasDifferentProp(Node n, String prop, bool Function(String a, String b) same) {
+      final cls = n.attrs['class']?.trim() ?? '';
+      if (cls.isEmpty || n.parent == null) return false;
+      final nv = nodeProp(n, prop);
+      if (nv == null) return false;
+      for (final s in n.parent!.elementKids) {
+        if (identical(s, n)) continue;
+        if (s.tag == n.tag && (s.attrs['class']?.trim() ?? '') == cls) {
+          final sv = nodeProp(s, prop);
+          if (sv == null || !same(nv, sv)) return true;
+        }
+      }
+      return false;
+    }
+
+    void walk(Node n, int? curColor, String curFam, bool curBundled) {
+      var nextColor = curColor;
+      var nextFam = curFam;
+      var nextBundled = curBundled;
+      if (isCascadeContainer(n)) {
+        var doColor = false;
+        var doFamily = false;
+        final rawColor = nodeProp(n, 'color');
+        if (rawColor != null) {
+          final nc = cssColor(rawColor);
+          if (nc != null &&
+              nc != curColor &&
+              !changesTextProp(n, 'color') &&
+              !siblingHasDifferentProp(n, 'color', (a, b) => cssColor(a) == cssColor(b)) &&
+              countColorMatches(n, nc) >= 2) {
+            doColor = true;
+            nextColor = nc;
+          }
+        }
+        final rawFam = nodeProp(n, 'font-family');
+        if (rawFam != null) {
+          final (nf, nb) = _resolvedFamily(n.text ?? {'font-family': rawFam, 'font-stretch': n['font-stretch'] ?? ''});
+          if ((nf != curFam || nb != curBundled) &&
+              !changesTextProp(n, 'font-family') &&
+              !siblingHasDifferentProp(n, 'font-family', (a, b) => _family(a) == _family(b)) &&
+              countFamilyMatches(n, nf, nb) >= 2) {
+            doFamily = true;
+            nextFam = nf;
+            nextBundled = nb;
+          }
+        }
+        if (doColor || doFamily) {
+          plan[n.id!] = (color: doColor, family: doFamily);
+        }
+      }
+      for (final c in n.elementKids) {
+        walk(c, nextColor, nextFam, nextBundled);
+      }
+    }
+
+    final rootColor = cssColor(rootText['color'] ?? '#000000');
+    final (rootFam, rootBundled) = _resolvedFamily(rootText);
+    walk(page.root, rootColor, rootFam, rootBundled);
+    return plan;
+  }
+
+  (Call mergeStyle, Call nextBase, String nextKey)? _pushCascadeTextBase(
+    Node n,
+    ({bool color, bool family}) cascade,
+  ) {
+    final base = _textBase;
+    if (base == null) return null;
+    final mergeNamed = <String, X?>{};
+    final nextNamed = <String, X?>{...base.named};
+    var colorTag = '';
+    var familyTag = '';
+    if (cascade.color) {
+      final raw = n.text?['color'] ?? n['color'];
+      if (raw != null) {
+        final cx = _color(raw);
+        mergeNamed['color'] = cx;
+        nextNamed['color'] = cx;
+        colorTag = '${cssColor(raw) ?? raw}';
+      }
+    }
+    if (cascade.family) {
+      final rawFam = n.text?['font-family'] ?? n['font-family'];
+      if (rawFam != null) {
+        final (fam, bundled) = _resolvedFamily(
+          n.text ?? {'font-family': rawFam, 'font-stretch': n['font-stretch'] ?? ''},
+        );
+        final famX = Lit(str(fam));
+        mergeNamed['fontFamily'] = famX;
+        nextNamed['fontFamily'] = famX;
+        if (bundled && options.package != null) {
+          final pkgX = Lit(str(options.package!));
+          mergeNamed['package'] = pkgX;
+          nextNamed['package'] = pkgX;
+          familyTag = '$fam@${options.package}';
+        } else {
+          nextNamed.remove('package');
+          familyTag = fam;
+        }
+      }
+    }
+    if (mergeNamed.isEmpty) return null;
+    return (
+      Call('TextStyle', named: mergeNamed),
+      Call('TextStyle', named: nextNamed),
+      '$_textBaseKey/$colorTag|$familyTag',
+    );
+  }
+
+  Call _styleCall(Map<String, String> t, bool emoji, {Node? node}) {
+    final cssFamily = _family(t['font-family']);
+    final size = px(t['font-size']) ?? 16;
+    final weight = parseFontWeight(t['font-weight'] ?? '400').toDouble();
+    final stretch = stretchOf(t['font-stretch']);
+    final faces = _stretched(cssFamily, stretch);
+    final family = faces.isEmpty ? cssFamily : _loadFamily(faces.first);
+    // A face the package bundles is named in it; the system's are not.
+    final bundled = options.package != null && faces.isNotEmpty && !faces.first.file.startsWith(systemFontsDir);
+    final variable = faces.any((f) => f.variable);
+    final faceWeight = variable ? weight : _matchWeight(faces, weight);
+    final step = ((faceWeight / 100).round() * 100).clamp(100, 900);
+    final variations = <String, double>{
+      for (final (tag, v) in parseFontVariations(t['font-variation-settings'] ?? 'normal')) tag: v,
+    };
+    if (stretch != 100 && faces.any((f) => f.axes.containsKey('wdth'))) variations.putIfAbsent('wdth', () => stretch);
+    // font-optical-sizing: auto sets the optical size to the font size.
+    if (t['font-optical-sizing'] != 'none') {
+      for (final f in faces) {
+        if (f.axes['opsz'] case (final lo, final def, final hi)) {
+          if (size.clamp(lo, hi) != def) variations.putIfAbsent('opsz', () => size.clamp(lo, hi).toDouble());
+          break;
+        }
+      }
+    }
+    // Keep 'wght' last: Flutter Web CanvasKit applies only the last axis when
+    // multiple FontVariations are present, so putting 'wght' last preserves
+    // font weight in web previews while keeping all axes on native renderers.
+    if (variable) {
+      final w = variations.remove('wght') ?? weight;
+      variations['wght'] = w;
+    }
+    final lsRaw = t['letter-spacing'];
+    final ls = lsRaw == null || lsRaw == 'normal' ? null : px(lsRaw);
+    final variant = [
+      t['font-variant-numeric'],
+      t['font-variant-ligatures'],
+      t['font-variant-caps'],
+    ].where((v) => v != null && v != 'normal').join(' ');
+    final features = parseFontFeatures(
+      variant,
+      t['font-feature-settings'] ?? 'normal',
+      spaced: ls != null && ls != 0,
+    ).split(',').where((f) => f.contains(':')).toList();
+    final lhRaw = t['line-height'] ?? 'normal';
+    double? height;
+    // The emoji face's ascent and descent are the platform's, by size
+    // (Chrome on macOS: 14 and 4 at 11px, 20 and 6 at 16px), not its file's.
+    // At `normal` its text takes them, not a height stated over it.
+    final platformEmoji = lhRaw == 'normal' && _family(t['font-family']) == options.emojiFamily;
+    if (lhRaw != 'normal') {
+      final l = px(lhRaw);
+      height = l != null ? l / size : double.tryParse(lhRaw);
+    } else if (_face(t) case final face? when !platformEmoji && _needsNormalHeight(face, size)) {
+      // `normal` is the face's ascent, descent and line gap, each rounded
+      // (Blink's SimpleFontData), whereas Skia sums the three before rounding
+      // (e.g. 11px Arial rounds to 12px in Chrome vs 13px in Skia).
+      height = _lineHeightPx(t) / size;
+    }
+    final italic = (t['font-style'] ?? 'normal').startsWith('italic') || (t['font-style'] ?? '').startsWith('oblique');
+    final dec = _textDecoration(node, t);
+    return Call(
+      'TextStyle',
+      named: {
+        'color': _color(t['color'] ?? '#000000'),
+        'fontFamily': Lit(str(family)),
+        'package': bundled ? Lit(str(options.package!)) : null,
+        'fontSize': nx(size),
+        'fontWeight': step == 400 ? null : Lit('FontWeight.w$step'),
+        'fontStyle': italic ? const Lit('FontStyle.italic') : null,
+        'letterSpacing': ls == null || ls == 0 ? null : nx(ls),
+        'decoration': dec.line,
+        'decorationColor': dec.color,
+        'decorationStyle': dec.style,
+        'decorationThickness': dec.thickness,
+        'shadows': _textShadows(t),
+        // Text of no size has no share of a line to state; its strut's line
+        // height is the line.
+        'height': platformEmoji
+            ? const Lit('kTextHeightNone')
+            : height == null || !height.isFinite
+            ? null
+            : nx(double.parse(height.toStringAsFixed(5))),
+        'leadingDistribution': height == null ? null : const Lit('TextLeadingDistribution.even'),
+        // The package names its fallbacks too; the system's emoji is no
+        // family of it, and the system falls back to it anyway.
+        'fontFamilyFallback': emoji && !bundled ? ListX([Lit(str(options.emojiFamily))]) : null,
+        'fontFeatures': features.isEmpty
+            ? null
+            : ListX([
+                for (final f in features)
+                  f.endsWith(':1')
+                      ? Call('FontFeature', pos: [Lit(str(f.split(':')[0]))])
+                      : Call('FontFeature', pos: [Lit(str(f.split(':')[0])), Lit(f.split(':')[1])]),
+              ]),
+        'fontVariations': variations.isEmpty
+            ? null
+            : ListX([
+                for (final e in variations.entries) Call('FontVariation', pos: [Lit(str(e.key)), nx(e.value)]),
+              ]),
+      },
+    );
+  }
+
+  // SkParagraph rounds the sum. Blink SimpleFontData::PlatformInit rounds
+  // each metric before adding. Only state a normal line height when the
+  // face's natural SkParagraph line would have a different height.
+  bool _needsNormalHeight(Face face, double size) {
+    final m = fontMetrics(face.file);
+    if (m == null) return false;
+    final k = size / m.upem;
+    return _tallerOnMac(face.file) ||
+        m.lineGap != 0 ||
+        ((m.ascent - m.descent) * k).round() != (m.ascent * k).round() + (-m.descent * k).round();
+  }
+
+  // Blink rounds the two metrics separately and floors the top half of
+  // the leading (FontMetrics::AscentDescentWithHacks, CalculateLeadingSpace).
+  // SkParagraph rounds the baseline for paint after distributing leading.
+  double _cssBaselineOffset(Map<String, String> t, {bool exact = false}) {
+    final face = _face(t);
+    final m = face == null ? null : fontMetrics(face.file);
+    if (m == null || face == null) return 0;
+    final size = px(t['font-size']) ?? 16;
+    final k = size / m.upem;
+    final (a, d, _, _) = _fontBox(t);
+    final line = _lineHeightPx(t);
+    final explicit = (t['line-height'] ?? 'normal') != 'normal' || _needsNormalHeight(face, size);
+    final native = explicit ? (line + (m.ascent + m.descent) * k) / 2 : (m.ascent + m.lineGap / 2) * k;
+    final blink = a + ((line - a - d) / 2).floor();
+    final diff = blink - native;
+    return (exact || diff.abs() >= 0.68) ? (blink - native.round()).toDouble() : 0;
+  }
+
+  bool _needsCssBaseline(Map<String, String> t) => _cssBaselineOffset(t) != 0;
+}
+
+/// White space in one inline formatting context as css-text-3 4.1.1
+/// collapses it, written into the strings: each run of collapsible spaces
+/// one space, none after another across inline boxes, none at the start of
+/// the flow or after a break, none at its end.
+class _Spaces {
+  /// Whether what came before ends in a collapsible space, or nothing has.
+  bool _after = true;
+
+  /// The last text written, the list it is in and its string, while it
+  /// ends in a collapsible space.
+  (List<X>, Call, String)? _open;
+
+  /// [s] of a run whose `white-space` is [ws], collapsed.
+  String run(String s, String ws) {
+    final collapse = ws == 'normal' || ws == 'nowrap' || ws == 'pre-line';
+    if (!collapse) {
+      if (s.isNotEmpty) content();
+      return s;
+    }
+    s = ws == 'pre-line'
+        ? s.replaceAll(RegExp(r'[ \t\f\r]+'), ' ').replaceAll(RegExp(r' ?\n ?'), '\n')
+        : s.replaceAll(RegExp(r'[ \t\n\r\f]+'), ' ');
+    if (_after && s.startsWith(' ')) s = s.substring(1);
+    if (s.isEmpty) return s;
+    _after = s.endsWith(' ') || s.endsWith('\n');
+    return s;
+  }
+
+  /// Records [call], [text] just written into [list] after [run].
+  void wrote(List<X> list, Call call, String text) => _open = _after && text.endsWith(' ') ? (list, call, text) : null;
+
+  /// Something not white space came: an atom, preserved text.
+  void content() {
+    _after = false;
+    _open = null;
+  }
+
+  /// A forced break: the next line starts here, and the space before it
+  /// ends a line.
+  void lineStart() {
+    _trimOpen();
+    _after = true;
+  }
+
+  /// The flow's end: a space at it ends the last line.
+  void end() => _trimOpen();
+
+  void _trimOpen() {
+    final open = _open;
+    _open = null;
+    if (open == null) return;
+    final (list, call, text) = open;
+    if (text.length == 1) {
+      list.remove(call);
+    } else {
+      call.pos[0] = Lit(str(text.substring(0, text.length - 1)));
+    }
+  }
+}

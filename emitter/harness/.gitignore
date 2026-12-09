@@ -1,0 +1,5 @@
+.dart_tool/
+build/
+/lib/pages/
+/lib/registry.dart
+.flutter-plugins*

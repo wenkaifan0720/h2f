@@ -1,0 +1,12 @@
+{
+  "name": "h2f-guard",
+  "private": true,
+  "type": "module",
+  "scripts": {
+    "score": "bun score.ts"
+  },
+  "dependencies": {
+    "jpeg-js": "^0.4.4",
+    "pngjs": "^7.0.0"
+  }
+}

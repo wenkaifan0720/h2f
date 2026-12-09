@@ -1,0 +1,17 @@
+<!doctype html>
+<html lang="en"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1">
+<title>Keyframe fade-in</title>
+<style>
+*{box-sizing:border-box}
+body{margin:0;font-family:system-ui,sans-serif;font-size:16px;line-height:1.4;color:#1f2937;background:#f8fafc}
+button,input,select,textarea{font-family:inherit}
+main{max-width:720px;margin:0 auto;padding:32px 20px;display:flex;flex-direction:column;gap:20px}
+h1{font-size:22px;margin:0}
+
+@keyframes rise{from{opacity:0;transform:translateY(24px)}60%{opacity:1;animation-timing-function:ease-out}to{opacity:1;transform:none}}
+.card{padding:20px;border-radius:16px;background:#fff;box-shadow:0 4px 16px rgba(0,0,0,.08);animation:rise .8s ease-in .2s both}
+.card+.card{animation-delay:.4s}
+</style></head><body><main>
+<h1>Keyframe fade-in</h1>
+<div class="card">First card fades in</div><div class="card">Second card, later</div>
+</main></body></html>

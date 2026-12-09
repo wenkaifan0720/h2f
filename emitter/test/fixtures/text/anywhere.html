@@ -1,0 +1,15 @@
+<!doctype html>
+<meta charset="utf-8">
+<style>
+@font-face { font-family: DM; src: url(fonts/DMSans.ttf); font-weight: 100 900 }
+html { overflow-wrap: anywhere }
+body { margin: 0; font: 400 33px/38px DM; color: black; background: white }
+section { width: 208px }
+.row { display: flex }
+.grid { display: grid; grid-template-columns: 1fr }
+</style>
+<section class="row"><span>surveys@observatory.example</span></section>
+<section class="grid"><div>surveys@observatory.example</div></section>
+<section>surveys@observatory.example</section>
+<section style="overflow-wrap: normal">surveys@observatory.example</section>
+<section class="row" style="white-space: nowrap"><span>surveys@observatory.example</span></section>

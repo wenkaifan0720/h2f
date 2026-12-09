@@ -1,0 +1,19 @@
+<!doctype html>
+<html lang="en"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1">
+<title>Hover colour transition</title>
+<style>
+*{box-sizing:border-box}
+body{margin:0;font-family:system-ui,sans-serif;font-size:16px;line-height:1.4;color:#1f2937;background:#f8fafc}
+button,input,select,textarea{font-family:inherit}
+main{max-width:720px;margin:0 auto;padding:32px 20px;display:flex;flex-direction:column;gap:20px}
+h1{font-size:22px;margin:0}
+
+.btn{display:inline-block;padding:12px 20px;border-radius:10px;background:#2563eb;color:#fff;text-decoration:none;font-weight:600;transition:background-color .3s ease,color .3s ease}
+.btn:hover{background:#1e3a8a;color:#fde68a}
+.chip{padding:6px 12px;border:1px solid #cbd5e1;border-radius:999px;transition:border-color .2s linear .1s}
+.chip:hover{border-color:#0f172a}
+</style></head><body><main>
+<h1>Hover colour transition</h1>
+<p><a class="btn" href="#">Book a table</a></p>
+<p><span class="chip">Filter</span> <span class="chip">Sort</span></p>
+</main></body></html>

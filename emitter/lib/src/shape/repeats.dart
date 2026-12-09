@@ -1,0 +1,1443 @@
+part of '../emitter.dart';
+
+/// A hoisted top-level `const` data list backing a folded collection-`for` loop.
+class _DataDecl {
+  _DataDecl(this.name, this.elementType, this.items);
+  final String name;
+  String elementType;
+  final List<X> items;
+
+  String render() {
+    final rendered = [for (final item in items) item.render(true)];
+    return 'const $name = <$elementType>[${rendered.join(', ')},];';
+  }
+}
+
+/// Outer single-child wrapper chain around an extracted `_Def` call
+/// (e.g. `FlexCell(shrink: 0, child: _Slide(...))`).
+class _WrapSpec {
+  _WrapSpec(this.sig, this.wrappers);
+  final String sig;
+  final List<Call> wrappers;
+
+  X wrap(X inner) {
+    var out = inner;
+    for (final w in wrappers.reversed) {
+      out = Call(
+        w.name,
+        pos: w.pos,
+        named: {
+          for (final e in w.named.entries) e.key: e.key == 'child' ? out : e.value,
+        },
+        ctorConst: w.ctorConst,
+      )
+        ..why = w.why
+        ..sourceNode = w.sourceNode;
+    }
+    return out;
+  }
+}
+
+/// Stage 7 contiguous sibling repeat-loop folding (`SHAPE.md`).
+///
+/// Folds contiguous sibling runs in `children` lists into idiomatic Dart
+/// collection-`for` expressions:
+/// 1. Contiguous runs of `>= 2` calls to the same extracted `_Def` widget
+///    (optionally wrapped in an identical layout cell like `FlexCell`/`TrackCell`),
+///    hoisting pure constant data tables to source-named `const` declarations.
+/// 2. Contiguous runs of `>= 3` (or `>= 2` nontrivial) unextracted sibling subtrees
+///    sharing an exact skeleton with unambiguous source-derived varying columns,
+///    emitted inline with zero invented widget names.
+extension _RepeatLoops on Emitter {
+  static const _illegalRecordFields = {'hashCode', 'runtimeType', 'noSuchMethod', 'toString'};
+  static const _fallbackBinders = ['item', 'entry', 'row', 'cell', 'value', 'el'];
+
+  /// Whether [name] is a legal unnumbered Dart named record field / parameter.
+  static bool _isLegalRecordField(String name) =>
+      name.isNotEmpty &&
+      RegExp(r'^[a-z][A-Za-z0-9_]*$').hasMatch(name) &&
+      !Emitter._reservedParams.contains(name) &&
+      !_illegalRecordFields.contains(name);
+
+  /// Pure canonical expression key without calling `Tok.render` (zero side-effects
+  /// on `Tokens` vote counting while `tokens.frozen == false`). When [subst] or
+  /// [owners] are supplied (inside an extracted `_Def`), substituted leaves and
+  /// rewritten owner strings resolve to their symbolic parameters so two siblings
+  /// where only one is parameterized never compare equal.
+  String _exprKey(X x, {Map<X, X>? subst, Map<String, String>? owners}) {
+    if (subst != null && subst.containsKey(x)) {
+      return _exprKey(subst[x]!);
+    }
+    String rec(X n) => _exprKey(n, subst: subst, owners: owners);
+    return switch (x) {
+      Lit l => 'L(${_rewriteOwners(l.code, owners)})',
+      Tok t => subst != null && touches(t.value, subst) ? rec(t.value) : 'T(${t.kind}:${t.key})',
+      Param p => 'P(${p.name})',
+      Tap t => 'Tap(${t.args})',
+      Named nm => rec(nm.inner),
+      Ref r => r.call != null ? rec(r.call!) : 'R(${rec(r.body)})',
+      Call c =>
+        'C(${c.name}|${c.pos.map(rec).join(',')}|'
+            '${[for (final k in c.named.keys.toList()..sort()) '$k:${rec(c.named[k]!)}'].join(',')})',
+      MapX m =>
+        'M(${[for (var i = 0; i < m.items.length; i++) '${_rewriteOwners("'${m.keys[i]}'", owners)}:${rec(m.items[i])}'].join(',')})',
+      ListX l => 'A(${l.items.map(rec).join(',')})',
+      RecordX r => 'Rec(${r.fields.map((f) => '${f.$1}:${rec(f.$2)}').join(',')})',
+      Fn f => 'Fn(${f.params}:${rec(f.body)})',
+      Then t => 'Th(${rec(t.target)}${_rewriteOwners(t.suffix, owners)})',
+      Pick p => 'Pk(${p.runs.map((r) => '${r.$1}:${rec(r.$2)}').join(',')})',
+      Cond c => 'Cd(${_rewriteOwners(c.test, owners)}:${rec(c.item)})',
+      ForX f => 'Fr(${f.count ?? f.binder}:${f.data == null ? '' : rec(f.data!)}:${rec(f.body)})',
+    };
+  }
+
+  /// Rewrites state-owner strings in [code] according to [owners] (for symbolic
+  /// expansion checks without touching global [X.owners] / [X.renames]).
+  static String _rewriteOwners(String code, Map<String, String>? owners) {
+    if (owners == null || owners.isEmpty || !code.contains("'")) return code;
+    return code.replaceAllMapped(RegExp(r"'((?:[^'\\$]|\\.)*)'"), (m) {
+      final body = m[1]!;
+      if (owners[body] case final repl?) return "'$repl'";
+      final parts = body.split(' ');
+      var hit = false;
+      for (var i = 0; i < parts.length; i++) {
+        if (ownerOf(parts[i]) case (final name, final at)) {
+          if (owners[name] case final repl?) {
+            parts[i] = '${parts[i].substring(0, at)}$repl${parts[i].substring(at + name.length)}';
+            hit = true;
+          }
+        }
+      }
+      return hit ? "'${parts.join(' ')}'" : m[0]!;
+    });
+  }
+
+  /// Pure canonical structural key of [x] after symbolically substituting leaf
+  /// [subst], parameter [env], and state [owners] (SHAPE.md Expansion Oracle).
+  /// Never calls `Tok.render` so `Tokens` vote counts stay completely untouched.
+  String _expandedKey(
+    X x, {
+    Map<X, X>? subst,
+    Map<String, X>? env,
+    Map<String, String>? owners,
+    Map<X, String>? memo,
+  }) {
+    final activeMemo = memo ?? Map<X, String>.identity();
+    if (subst != null && subst.containsKey(x)) {
+      return _expandedKey(subst[x]!);
+    }
+    if (activeMemo[x] case final hit?) return hit;
+    String rec(X n) => _expandedKey(n, subst: subst, env: env, owners: owners, memo: activeMemo);
+    final String out;
+    switch (x) {
+      case Param p:
+        if (env != null && env.containsKey(p.name)) {
+          out = _expandedKey(env[p.name]!, subst: subst, owners: owners);
+        } else {
+          out = 'P(${p.name})';
+        }
+      case Lit l:
+        out = 'L(${_rewriteOwners(l.code, owners)})';
+      case Tok t:
+        out = (subst != null && touches(t.value, subst)) ? rec(t.value) : _expandedKey(t.value);
+      case Tap t:
+        out = 'Tap(${t.args})';
+      case Named nm:
+        out = rec(nm.inner);
+      case Ref r:
+        out = r.call != null ? rec(r.call!) : rec(r.body);
+      case Sel s:
+        final fk = rec(s.flag);
+        Map<String, String>? mergeRenames(bool other) {
+          if (!other || s.renames.isEmpty) return owners;
+          return {
+            ...?owners,
+            for (final e in s.renames.entries) e.key: owners?[e.value] ?? e.value,
+          };
+        }
+        if (fk == 'L(true)') {
+          final mo = mergeRenames(s.otherOn);
+          out = _expandedKey(
+            s.on,
+            subst: subst,
+            env: env,
+            owners: mo,
+            memo: identical(mo, owners) ? activeMemo : Map<X, String>.identity(),
+          );
+        } else if (fk == 'L(false)') {
+          final mo = mergeRenames(!s.otherOn);
+          out = _expandedKey(
+            s.off,
+            subst: subst,
+            env: env,
+            owners: mo,
+            memo: identical(mo, owners) ? activeMemo : Map<X, String>.identity(),
+          );
+        } else {
+          final moOn = mergeRenames(s.otherOn);
+          final moOff = mergeRenames(!s.otherOn);
+          final onK = _expandedKey(
+            s.on,
+            subst: subst,
+            env: env,
+            owners: moOn,
+            memo: identical(moOn, owners) ? activeMemo : Map<X, String>.identity(),
+          );
+          final offK = _expandedKey(
+            s.off,
+            subst: subst,
+            env: env,
+            owners: moOff,
+            memo: identical(moOff, owners) ? activeMemo : Map<X, String>.identity(),
+          );
+          out = _compactDigest('Sel($fk?$onK:$offK)');
+        }
+      case Call c:
+        final pos = c.pos.map(rec).join(',');
+        final keys = c.named.keys.toList()..sort();
+        final named = [for (final k in keys) '$k:${rec(c.named[k]!)}'].join(',');
+        out = _compactDigest('C(${c.name}|$pos|$named)');
+      case MapX m:
+        out = _compactDigest(
+          'M(${[for (var i = 0; i < m.items.length; i++) '${_rewriteOwners("'${m.keys[i]}'", owners)}:${rec(m.items[i])}'].join(',')})',
+        );
+      case ListX l:
+        out = _compactDigest('A(${l.items.map(rec).join(',')})');
+      case RecordX r:
+        out = _compactDigest('Rec(${r.fields.map((f) => '${f.$1}:${rec(f.$2)}').join(',')})');
+      case Fn f:
+        out = _compactDigest('Fn(${f.params}:${rec(f.body)})');
+      case Then t:
+        out = _compactDigest('Th(${rec(t.target)}${_rewriteOwners(t.suffix, owners)})');
+      case Pick p:
+        out = _compactDigest('Pk(${p.runs.map((r) => '${r.$1}:${rec(r.$2)}').join(',')})');
+      case Cond c:
+        out = _compactDigest('Cd(${_rewriteOwners(c.test, owners)}:${rec(c.item)})');
+      case ForX f:
+        final innerEnv = env == null || f.binder.isEmpty
+            ? env
+            : {
+                for (final e in env.entries)
+                  if (e.key != f.binder && !e.key.startsWith('${f.binder}.')) e.key: e.value,
+              };
+        final dataK = f.data == null ? '' : rec(f.data!);
+        final bodyK = _expandedKey(
+          f.body,
+          subst: subst,
+          env: innerEnv,
+          owners: owners,
+          memo: identical(innerEnv, env) ? activeMemo : Map<X, String>.identity(),
+        );
+        out = _compactDigest('Fr(${f.count ?? f.binder}:$dataK:$bodyK)');
+    }
+    return activeMemo[x] = out;
+  }
+
+  /// SHAPE.md Expansion Oracle for `_share`: verifies symbolically that calling
+  /// the proposed `_Def` with each member's exact arguments expands to that
+  /// member's exact pre-extraction widget tree.
+  bool _verifyDefExpansion(
+    List<Ref> g,
+    Map<Ref, List<_Leaf>> leavesOf,
+    List<int> differ,
+    Map<int, String> names,
+  ) {
+    if (g.length <= 1) return true;
+    final first = leavesOf[g.first]!;
+    for (final r in g) {
+      final leaves = leavesOf[r]!;
+      final callArgs = <String, X>{for (final i in differ) names[i]!: leaves[i].x};
+      final substForR = Map<X, X>.identity();
+      final ownersForR = <String, String>{};
+      for (final i in differ) {
+        final argX = callArgs[names[i]!]!;
+        substForR[first[i].x] = argX;
+        if (first[i].owner case final o?) {
+          if (leaves[i].owner case final ro?) ownersForR[o] = ro;
+        }
+      }
+      final expanded = _expandedKey(g.first.body, subst: substForR, owners: ownersForR.isEmpty ? null : ownersForR);
+      final actual = _expandedKey(r.body);
+      if (expanded != actual) return false;
+    }
+    return true;
+  }
+
+  /// SHAPE.md Expansion Oracle for `ForX`: verifies symbolically that unrolling
+  /// [loop] across all [rowEnvs] reproduces every original sibling in [original]
+  /// under [enclosingDef]'s active parameter substitutions and state owners.
+  bool _verifyForExpansion(
+    ForX loop,
+    List<X> original,
+    List<Map<String, X>> rowEnvs, {
+    _Def? enclosingDef,
+  }) {
+    if (original.length != rowEnvs.length) return false;
+    final subst = enclosingDef != null && enclosingDef.subst.isNotEmpty ? enclosingDef.subst : null;
+    final owners = enclosingDef != null && enclosingDef.owners.isNotEmpty ? enclosingDef.owners : null;
+    for (var i = 0; i < original.length; i++) {
+      final unrolled = _expandedKey(loop.body, subst: subst, env: rowEnvs[i], owners: owners);
+      final expected = _expandedKey(original[i], subst: subst, owners: owners);
+      if (unrolled != expected) {
+        if (Platform.environment.containsKey('H2F_DEBUG_ORACLE')) {
+          var p = 0;
+          while (p < unrolled.length && p < expected.length && unrolled[p] == expected[p]) {
+            p++;
+          }
+          final s = p > 40 ? p - 40 : 0;
+          stderr.writeln(
+            '  row $i mismatch at $p:\n'
+            '    got: ${unrolled.substring(s, math.min(unrolled.length, p + 80))}\n'
+            '    exp: ${expected.substring(s, math.min(expected.length, p + 80))}',
+          );
+        }
+        return false;
+      }
+    }
+    return true;
+  }
+
+  /// Compact 128-bit digest of [s] when longer than 80 chars, keeping short
+  /// leaf strings verbatim for readable diagnostics and preventing DAG blowup.
+  static String _compactDigest(String s) {
+    if (s.length <= 80) return s;
+    var h1 = 0x811c9dc5;
+    var h2 = 0x243f6a88;
+    for (var i = 0; i < s.length; i++) {
+      final c = s.codeUnitAt(i);
+      h1 = ((h1 ^ c) * 0x01000193) & 0x7fffffff;
+      h2 = ((h2 * 33) ^ (c + i)) & 0x7fffffff;
+    }
+    return '#${h1.toRadixString(16)}_${h2.toRadixString(16)}_${s.length}';
+  }
+
+  /// Whole-program symbolic expansion digest (SHAPE.md Expansion Oracle) that
+  /// fully inlines every `_Def` call (proper caller->callee scoping) and
+  /// unrolls every `ForX` loop (including hoisted `_dataDecls`). Memoized over
+  /// the empty scope so responsive `Pick` DAGs run in linear time.
+  String _wholeTreeKey(
+    X root, {
+    Map<String, _Def>? defs,
+    Map<String, List<X>>? dataDecls,
+    Map<X, String>? memo,
+    bool compact = true,
+  }) {
+    final emptyMemo = memo ?? Map<X, String>.identity();
+    String wrap(String s) => compact ? _compactDigest(s) : s;
+
+    String eval(
+      X x, {
+      Map<X, String>? substVal,
+      Map<String, String>? envVal,
+      Map<String, String>? owners,
+      Map<String, String>? renames,
+      Map<X, String>? localMemo,
+    }) {
+      if (substVal != null && substVal.containsKey(x)) {
+        return substVal[x]!;
+      }
+      final activeMemo = localMemo ?? emptyMemo;
+      if (activeMemo[x] case final hit?) return hit;
+      String rec(X n) => eval(
+        n,
+        substVal: substVal,
+        envVal: envVal,
+        owners: owners,
+        renames: renames,
+        localMemo: activeMemo,
+      );
+      String rewriteBody(String body) {
+        final whole = renames?[body] ?? body;
+        if (owners?[whole] case final repl?) return repl;
+        if (whole != body) return whole;
+        final parts = body.split(' ');
+        var hit = false;
+        for (var i = 0; i < parts.length; i++) {
+          if (ownerOf(parts[i]) case (final name, final at)) {
+            final to = renames?[name] ?? name;
+            final repl = owners?[to] ?? to;
+            if (repl != name) {
+              parts[i] = '${parts[i].substring(0, at)}$repl${parts[i].substring(at + name.length)}';
+              hit = true;
+            }
+          }
+        }
+        return hit ? parts.join(' ') : body;
+      }
+
+      String rewrite(String code) {
+        if ((owners == null || owners.isEmpty) && (renames == null || renames.isEmpty)) return code;
+        if (!code.contains("'")) return code;
+        return code.replaceAllMapped(RegExp(r"'((?:[^'\\$]|\\.)*)'"), (m) => "'${rewriteBody(m[1]!)}'");
+      }
+
+      final String out;
+      switch (x) {
+        case Param p:
+          out = (envVal != null && envVal.containsKey(p.name)) ? envVal[p.name]! : 'P(${p.name})';
+        case Lit l:
+          out = 'L(${rewrite(l.code)})';
+        case Tok t:
+          out = rec(t.value);
+        case Tap t:
+          out = 'Tap(${t.args})';
+        case Named nm:
+          out = rec(nm.inner);
+        case Ref r:
+          out = r.call != null ? rec(r.call!) : rec(r.body);
+        case Sel s:
+          final fk = rec(s.flag);
+          Map<String, String>? mergeRenames(bool other) {
+            if (!other || s.renames.isEmpty) return renames;
+            return {
+              ...?renames,
+              for (final e in s.renames.entries) e.key: renames?[e.value] ?? e.value,
+            };
+          }
+          if (fk == 'L(true)') {
+            final mr = mergeRenames(s.otherOn);
+            out = eval(
+              s.on,
+              substVal: substVal,
+              envVal: envVal,
+              owners: owners,
+              renames: mr,
+              localMemo: identical(mr, renames) ? activeMemo : Map<X, String>.identity(),
+            );
+          } else if (fk == 'L(false)') {
+            final mr = mergeRenames(!s.otherOn);
+            out = eval(
+              s.off,
+              substVal: substVal,
+              envVal: envVal,
+              owners: owners,
+              renames: mr,
+              localMemo: identical(mr, renames) ? activeMemo : Map<X, String>.identity(),
+            );
+          } else {
+            final mrOn = mergeRenames(s.otherOn);
+            final mrOff = mergeRenames(!s.otherOn);
+            final onK = eval(
+              s.on,
+              substVal: substVal,
+              envVal: envVal,
+              owners: owners,
+              renames: mrOn,
+              localMemo: identical(mrOn, renames) ? activeMemo : Map<X, String>.identity(),
+            );
+            final offK = eval(
+              s.off,
+              substVal: substVal,
+              envVal: envVal,
+              owners: owners,
+              renames: mrOff,
+              localMemo: identical(mrOff, renames) ? activeMemo : Map<X, String>.identity(),
+            );
+            out = wrap('Sel($fk?$onK:$offK)');
+          }
+        case Call c:
+          if (defs?[c.name] case final d?) {
+            final argVals = <String, String>{for (final e in c.named.entries) e.key: rec(e.value)};
+            final nextSubst = Map<X, String>.identity();
+            for (final e in d.subst.entries) {
+              if (e.value case final Param p) {
+                nextSubst[e.key] = argVals[p.name] ?? 'MISSING(${p.name})';
+              }
+            }
+            final nextOwners = <String, String>{};
+            for (final e in d.owners.entries) {
+              final raw = argVals[e.value] ?? '';
+              final m = RegExp(r"^L\('(.*)'\)$").firstMatch(raw);
+              if (m != null) nextOwners[e.key] = m[1]!;
+            }
+            out = eval(
+              d.body,
+              substVal: nextSubst.isEmpty ? null : nextSubst,
+              owners: nextOwners.isEmpty ? null : nextOwners,
+              localMemo: (nextSubst.isEmpty && nextOwners.isEmpty) ? emptyMemo : Map<X, String>.identity(),
+            );
+          } else {
+            final normNamed = (c.name == 'StateOwner' && c.named['builder'] is Fn)
+                ? {
+                    for (final e in c.named.entries)
+                      if (e.key != 'builder') e.key: e.value,
+                    'child': (c.named['builder']! as Fn).body,
+                  }
+                : c.named;
+            final defaults = argDefaults[c.name];
+            final evalNamed = <String, String>{};
+            for (final e in normNamed.entries) {
+              final v = rec(e.value);
+              if (defaults?[e.key] case final def? when v == 'L($def)') continue;
+              evalNamed[e.key] = v;
+            }
+            String? unwrappedNeutral;
+            if (Emitter._neutralWrappers[c.name] case (final prop, final def)?
+                when c.pos.isEmpty && evalNamed.length == 2 && evalNamed.containsKey('child')) {
+              final pv = evalNamed[prop];
+              final isNeutral = def.endsWith('()')
+                  ? pv == 'C(${def.substring(0, def.length - 2)}||)'
+                  : (pv == 'L($def)' ||
+                        (def == 'Color(0x00000000)' && pv == 'C(Color|L(0x00000000)|)') ||
+                        (def == 'ColorFilter.mode(Color(0x00000000), BlendMode.dst)' &&
+                            pv == 'C(ColorFilter.mode|C(Color|L(0x00000000)|),L(BlendMode.dst)|)'));
+              if (isNeutral) unwrappedNeutral = evalNamed['child'];
+            }
+            if (unwrappedNeutral != null) {
+              out = unwrappedNeutral;
+            } else {
+              final pos = c.pos.map(rec).join(',');
+              final keys = evalNamed.keys.toList()..sort();
+              final named = [for (final k in keys) '$k:${evalNamed[k]}'].join(',');
+              out = wrap('C(${c.name}|$pos|$named)');
+            }
+          }
+        case MapX m:
+          out = wrap(
+            'M(${[for (var i = 0; i < m.items.length; i++) '${rewriteBody(m.keys[i])}:${rec(m.items[i])}'].join(',')})',
+          );
+        case ListX l:
+          final expandedItems = <String>[];
+          for (final item in l.items) {
+            if (item is ForX) {
+              if (item.count != null) {
+                final k = rec(item.body);
+                for (var i = 0; i < item.count!; i++) {
+                  expandedItems.add(k);
+                }
+              } else {
+                List<X>? rows;
+                if (item.data case final ListX dl) {
+                  rows = dl.items;
+                } else if (item.data case final Lit lit when dataDecls != null && dataDecls.containsKey(lit.code)) {
+                  rows = dataDecls[lit.code]!;
+                }
+                if (rows == null) {
+                  expandedItems.add(rec(item));
+                } else {
+                  for (final row in rows) {
+                    final nextEnv = <String, String>{...?envVal};
+                    if (row is RecordX) {
+                      for (final (fn, fv) in row.fields) {
+                        nextEnv['${item.binder}.$fn'] = rec(fv);
+                      }
+                    } else {
+                      nextEnv[item.binder] = rec(row);
+                    }
+                    expandedItems.add(
+                      eval(
+                        item.body,
+                        substVal: substVal,
+                        envVal: nextEnv,
+                        owners: owners,
+                        renames: renames,
+                        localMemo: Map<X, String>.identity(),
+                      ),
+                    );
+                  }
+                }
+              }
+            } else {
+              expandedItems.add(rec(item));
+            }
+          }
+          out = wrap('A(${expandedItems.join(',')})');
+        case RecordX r:
+          out = wrap('Rec(${r.fields.map((f) => '${f.$1}:${rec(f.$2)}').join(',')})');
+        case Fn f:
+          out = wrap('Fn(${f.params}:${rec(f.body)})');
+        case Then t:
+          out = wrap('Th(${rec(t.target)}${rewrite(t.suffix)})');
+        case Pick p:
+          out = wrap('Pk(${p.runs.map((r) => '${r.$1}:${rec(r.$2)}').join(',')})');
+        case Cond c:
+          out = wrap('Cd(${rewrite(c.test)}:${rec(c.item)})');
+        case ForX f:
+          out = wrap('Fr(${f.count ?? f.binder}:${f.data == null ? '' : rec(f.data!)}:${rec(f.body)})');
+      }
+      activeMemo[x] = out;
+      return out;
+    }
+
+    return eval(root);
+  }
+
+  /// Whether [x] can safely live inside a top-level `const` list declaration.
+  bool _isHoistableConst(X x) {
+    if (!x.k) return false;
+    bool safe(X n) => switch (n) {
+      Lit l =>
+        !l.code.contains('context') &&
+            !l.code.contains('MediaQuery') &&
+            !RegExp(r'\b_image\d+\b').hasMatch(l.code),
+      Tok t => t.value.k && safe(t.value),
+      Call c => c.ctorConst && c.pos.every(safe) && c.named.values.every(safe),
+      ListX l => l.items.every(safe),
+      RecordX r => r.fields.every((f) => safe(f.$2)),
+      Named nm => safe(nm.inner),
+      Ref r => r.call != null ? safe(r.call!) : safe(r.body),
+      Param _ || Tap _ || Pick _ || Cond _ || ForX _ || Fn _ || Then _ => false,
+    };
+    return safe(x);
+  }
+
+  /// Whether [x] contains any `Tap`, `Key`, or `StateOwner` that makes identical
+  /// repetition unsafe.
+  bool _hasUniqueIdentity(X x) => switch (x) {
+    Tap _ => true,
+    Call c when c.name == 'Key' || (c.name == 'StateOwner' && c.named.containsKey('id')) => true,
+    Call c => c.pos.any(_hasUniqueIdentity) || c.named.values.any(_hasUniqueIdentity),
+    ListX l => l.items.any(_hasUniqueIdentity),
+    Named nm => _hasUniqueIdentity(nm.inner),
+    Ref r => r.call != null ? _hasUniqueIdentity(r.call!) : _hasUniqueIdentity(r.body),
+    Fn f => _hasUniqueIdentity(f.body),
+    Then t => _hasUniqueIdentity(t.target),
+    Pick p => p.runs.any((r) => _hasUniqueIdentity(r.$2)),
+    Cond c => _hasUniqueIdentity(c.item),
+    ForX f => _hasUniqueIdentity(f.body),
+    RecordX r => r.fields.any((f) => _hasUniqueIdentity(f.$2)),
+    _ => false,
+  };
+
+  /// Unwraps a direct `_Def` call or a single-child layout shell around one
+  /// (e.g., `FlexCell(shrink: 0, child: _Slide(...))`).
+  ({_Def def, Call call, _WrapSpec wrap})? _unwrapDefCall(
+    X x,
+    Map<String, _Def> byName, {
+    _Def? enclosingDef,
+  }) {
+    final subst = enclosingDef != null && enclosingDef.subst.isNotEmpty ? enclosingDef.subst : null;
+    final owners = enclosingDef != null && enclosingDef.owners.isNotEmpty ? enclosingDef.owners : null;
+    final wrappers = <Call>[];
+    final sig = StringBuffer();
+    var cur = x;
+    while (true) {
+      if (cur is Named) {
+        cur = cur.inner;
+        continue;
+      }
+      if (cur is Ref) {
+        final call = cur.call;
+        if (call != null) {
+          final def = byName[call.name];
+          if (def != null) {
+            return (def: def, call: call, wrap: _WrapSpec(sig.toString(), wrappers));
+          }
+          return null;
+        }
+        cur = cur.body;
+        continue;
+      }
+      if (cur is Call && cur is! Sel && cur.named.containsKey('child') && wrappers.length < 3) {
+        final def = byName[cur.name];
+        if (def != null) {
+          return (def: def, call: cur, wrap: _WrapSpec(sig.toString(), wrappers));
+        }
+        wrappers.add(cur);
+        sig
+          ..write(cur.name)
+          ..write('(')
+          ..write(cur.pos.map((p) => _exprKey(p, subst: subst, owners: owners)).join(','))
+          ..write('|');
+        for (final k in cur.named.keys.toList()..sort()) {
+          if (k == 'child') continue;
+          sig
+            ..write(k)
+            ..write(':')
+            ..write(_exprKey(cur.named[k]!, subst: subst, owners: owners))
+            ..write(',');
+        }
+        sig.write(')>');
+        cur = cur.named['child']!;
+        continue;
+      }
+      return null;
+    }
+  }
+
+  /// Pluralizes a private widget name (`_Card` -> `_cards`, `_IconBtn` -> `_iconBtns`,
+  /// `_Category` -> `_categories`) for a hoisted `const` data list.
+  static String? _pluralDataName(String widgetName, String? sectionPrefix) {
+    var stem = widgetName.startsWith('_') ? widgetName.substring(1) : widgetName;
+    if (stem.isEmpty || !RegExp(r'^[A-Za-z][A-Za-z0-9]*$').hasMatch(stem)) return null;
+    if (RegExp(r'\d+$').hasMatch(stem)) return null;
+    final lower = stem[0].toLowerCase() + stem.substring(1);
+    String plural(String w) {
+      if (w.endsWith('s') || w.endsWith('x') || w.endsWith('ch') || w.endsWith('sh')) return '${w}es';
+      if (w.length >= 2 && w.endsWith('y') && !'aeiou'.contains(w[w.length - 2])) {
+        return '${w.substring(0, w.length - 1)}ies';
+      }
+      return '${w}s';
+    }
+
+    final base = sectionPrefix == null || sectionPrefix.isEmpty
+        ? plural(lower)
+        : '$sectionPrefix${stem[0].toUpperCase()}${plural(lower).substring(1)}';
+    final out = '_$base';
+    return out.length <= 36 ? out : null;
+  }
+
+  /// Chooses a clean non-shadowing binder identifier for a collection-`for` loop.
+  String? _pickBinder(String? preferred, Set<String> bound) {
+    bool ok(String name) =>
+        _isLegalRecordField(name) &&
+        !bound.contains(name) &&
+        !tokens.isTaken(name) &&
+        name != 'width' &&
+        name != 'size';
+    if (preferred != null && preferred.isNotEmpty) {
+      var stem = preferred.startsWith('_') ? preferred.substring(1) : preferred;
+      if (stem.isNotEmpty) {
+        final camel = stem[0].toLowerCase() + stem.substring(1);
+        if (ok(camel)) return camel;
+      }
+    }
+    for (final c in _fallbackBinders) {
+      if (ok(c)) return c;
+    }
+    return null;
+  }
+
+  /// Collects inner `Ref.call?.name` sequence in deterministic walk order so two
+  /// subtrees are only merged if inner extracted widgets agree.
+  List<String?> _innerRefCalls(X root) {
+    final out = <String?>[];
+    void walk(X x) {
+      switch (x) {
+        case Ref r:
+          out.add(r.call?.name);
+          if (r.call == null) walk(r.body);
+        case Call c:
+          c.pos.forEach(walk);
+          c.named.values.forEach(walk);
+        case ListX l:
+          l.items.forEach(walk);
+        case Named nm:
+          walk(nm.inner);
+        case Fn f:
+          walk(f.body);
+        case Then t:
+          walk(t.target);
+        case Pick p:
+          for (final (_, v) in p.runs) {
+            walk(v);
+          }
+        case Cond c:
+          walk(c.item);
+        case ForX f:
+          if (f.data != null) walk(f.data!);
+          walk(f.body);
+        case RecordX r:
+          for (final (_, v) in r.fields) {
+            walk(v);
+          }
+        default:
+      }
+    }
+
+    walk(root);
+    return out;
+  }
+
+  /// Shallow copy of [x] replacing any node present by identity in [repl].
+  /// Preserves identity of every unchanged subtree so `X.subst` / `X.silent` stay intact.
+  X _substCopy(X x, Map<X, X> repl) {
+    if (repl[x] case final sub?) return sub;
+    switch (x) {
+      case Sel s:
+        final nf = _substCopy(s.flag, repl);
+        final non = _substCopy(s.on, repl);
+        final noff = _substCopy(s.off, repl);
+        if (identical(nf, s.flag) && identical(non, s.on) && identical(noff, s.off)) return s;
+        return Sel(s.attr, nf, non, noff, renames: s.renames, otherOn: s.otherOn);
+      case Call c:
+        var changed = false;
+        final pos = [
+          for (final p in c.pos)
+            () {
+              final np = _substCopy(p, repl);
+              if (!identical(np, p)) changed = true;
+              return np;
+            }(),
+        ];
+        final named = <String, X>{};
+        for (final e in c.named.entries) {
+          final nv = _substCopy(e.value, repl);
+          if (!identical(nv, e.value)) changed = true;
+          named[e.key] = nv;
+        }
+        return changed
+            ? (Call(c.name, pos: pos, named: named, ctorConst: c.ctorConst)
+              ..why = c.why
+              ..sourceNode = c.sourceNode)
+            : c;
+      case MapX m:
+        var changed = false;
+        final items = [
+          for (final i in m.items)
+            () {
+              final ni = _substCopy(i, repl);
+              if (!identical(ni, i)) changed = true;
+              return ni;
+            }(),
+        ];
+        return changed ? MapX(m.keys, items) : m;
+      case TypedListX l:
+        var changed = false;
+        final items = [
+          for (final i in l.items)
+            () {
+              final ni = _substCopy(i, repl);
+              if (!identical(ni, i)) changed = true;
+              return ni;
+            }(),
+        ];
+        return changed ? TypedListX(l.elementType, items) : l;
+      case ListX l:
+        var changed = false;
+        final items = [
+          for (final i in l.items)
+            () {
+              final ni = _substCopy(i, repl);
+              if (!identical(ni, i)) changed = true;
+              return ni;
+            }(),
+        ];
+        return changed ? ListX(items) : l;
+      case Tok t:
+        final nv = _substCopy(t.value, repl);
+        return identical(nv, t.value) ? t : nv;
+      case Named nm:
+        final ni = _substCopy(nm.inner, repl);
+        return identical(ni, nm.inner) ? nm : Named(nm.name, ni);
+      case Ref r:
+        if (r.call != null) {
+          final nc = _substCopy(r.call!, repl);
+          if (identical(nc, r.call)) return r;
+          return Ref(
+            r.body,
+            hint: r.hint,
+            forced: r.forced,
+            name: r.name,
+            id: r.id,
+            extractable: r.extractable,
+            pinned: r.pinned,
+          )..call = nc as Call;
+        }
+        final nb = _substCopy(r.body, repl);
+        if (identical(nb, r.body)) return r;
+        return Ref(
+          nb,
+          hint: r.hint,
+          forced: r.forced,
+          name: r.name,
+          id: r.id,
+          extractable: r.extractable,
+          pinned: r.pinned,
+        );
+      case Fn f:
+        final nb = _substCopy(f.body, repl);
+        return identical(nb, f.body) ? f : Fn(f.params, nb);
+      case Then t:
+        final nt = _substCopy(t.target, repl);
+        return identical(nt, t.target) ? t : Then(nt, t.suffix);
+      case Pick p:
+        var changed = false;
+        final runs = [
+          for (final (w, v) in p.runs)
+            () {
+              final nv = _substCopy(v, repl);
+              if (!identical(nv, v)) changed = true;
+              return (w, nv);
+            }(),
+        ];
+        return changed ? Pick(runs, p.tokens) : p;
+      case Cond c:
+        final ni = _substCopy(c.item, repl);
+        return identical(ni, c.item) ? c : Cond(c.test, ni);
+      case ForX f:
+        final nd = f.data == null ? null : _substCopy(f.data!, repl);
+        final nb = _substCopy(f.body, repl);
+        if (identical(nd, f.data) && identical(nb, f.body)) return f;
+        return f.count != null ? ForX.repeat(f.count, nb) : ForX(f.binder, nd, nb);
+      case RecordX r:
+        var changed = false;
+        final fields = [
+          for (final (k, v) in r.fields)
+            () {
+              final nv = _substCopy(v, repl);
+              if (!identical(nv, v)) changed = true;
+              return (k, nv);
+            }(),
+        ];
+        return changed ? RecordX(fields) : r;
+      default:
+        return x;
+    }
+  }
+
+  /// Clears cached `_k` flags on every `Call` and `ListX` reachable from [root].
+  void _resetConstCaches(X root) {
+    final seen = Set<X>.identity();
+    void walk(X x) {
+      if (!seen.add(x)) return;
+      switch (x) {
+        case Call c:
+          c.resetConstCache();
+          c.pos.forEach(walk);
+          c.named.values.forEach(walk);
+        case ListX l:
+          l.resetConstCache();
+          l.items.forEach(walk);
+        case Ref r:
+          if (r.call != null) walk(r.call!);
+          walk(r.body);
+        case Named nm:
+          walk(nm.inner);
+        case Fn f:
+          walk(f.body);
+        case Then t:
+          walk(t.target);
+        case Pick p:
+          for (final (_, v) in p.runs) {
+            walk(v);
+          }
+        case Cond c:
+          walk(c.item);
+        case ForX f:
+          if (f.data != null) walk(f.data!);
+          walk(f.body);
+        case RecordX r:
+          for (final (_, v) in r.fields) {
+            walk(v);
+          }
+        default:
+      }
+    }
+
+    walk(root);
+  }
+
+  /// Whether [x] already contains a folded `ForX` loop (never re-fold inline
+  /// across a descendant `ForX` to avoid binder capture/shadowing).
+  bool _containsForX(X x) => switch (x) {
+    ForX _ => true,
+    Call c => c.pos.any(_containsForX) || c.named.values.any(_containsForX),
+    ListX l => l.items.any(_containsForX),
+    Named nm => _containsForX(nm.inner),
+    Ref r => r.call != null ? _containsForX(r.call!) : _containsForX(r.body),
+    Fn f => _containsForX(f.body),
+    Then t => _containsForX(t.target),
+    Pick p => p.runs.any((r) => _containsForX(r.$2)),
+    Cond c => _containsForX(c.item),
+    RecordX r => r.fields.any((f) => _containsForX(f.$2)),
+    _ => false,
+  };
+
+  /// Collects any `ForX` binder names nested inside [x] so enclosing loops
+  /// never shadow a descendant binder.
+  Set<String> _descendantBinders(X x) {
+    final out = <String>{};
+    void walk(X n) {
+      switch (n) {
+        case ForX f:
+          if (f.binder.isNotEmpty) out.add(f.binder);
+          if (f.data != null) walk(f.data!);
+          walk(f.body);
+        case Call c:
+          c.pos.forEach(walk);
+          c.named.values.forEach(walk);
+        case ListX l:
+          l.items.forEach(walk);
+        case Named nm:
+          walk(nm.inner);
+        case Ref r:
+          walk(r.call ?? r.body);
+        case Fn f:
+          walk(f.body);
+        case Then t:
+          walk(t.target);
+        case Pick p:
+          for (final (_, v) in p.runs) {
+            walk(v);
+          }
+        case Cond c:
+          walk(c.item);
+        case RecordX r:
+          for (final (_, v) in r.fields) {
+            walk(v);
+          }
+        default:
+      }
+    }
+
+    walk(x);
+    return out;
+  }
+
+  /// Main Stage-7 repeat-loop pass: folds contiguous sibling runs in `_tree` and
+  /// every extracted `_Def.body`.
+  void _foldRepeats() {
+    final byName = {for (final d in _defs) d.name: d};
+    final expandedMemo = Expando<int>();
+    final takenData = <String>{
+      screenClass,
+      for (final d in _defs) d.name,
+      ..._svgs.values,
+      ..._images.values,
+    };
+
+    final dataByContent = <String, String>{};
+
+    String? hoistData(String widgetName, String? sectionPrefix, String elemType, List<X> rows) {
+      final contentKey = '$elemType\u001E${rows.map(_exprKey).join('\u001F')}';
+      if (dataByContent[contentKey] case final existing?) return existing;
+      final base = _pluralDataName(widgetName, null);
+      final prefixed = sectionPrefix == null ? null : _pluralDataName(widgetName, sectionPrefix);
+      String? name;
+      for (final cand in [?base, ?prefixed]) {
+        if (!takenData.contains(cand) && !tokens.isTaken(cand)) {
+          name = cand;
+          break;
+        }
+      }
+      if (name == null && base != null) {
+        for (var s = 1; s <= 52; s++) {
+          final cand = '$base${Emitter._alphaSuffix(s)}';
+          if (cand.length <= 36 && !takenData.contains(cand) && !tokens.isTaken(cand)) {
+            name = cand;
+            break;
+          }
+        }
+      }
+      if (name == null) return null;
+      takenData.add(name);
+      _dataDecls.add(_DataDecl(name, elemType, rows));
+      dataByContent[contentKey] = name;
+      return name;
+    }
+
+    void visit(X x, _Def? enclosingDef, Set<String> bound, String? section) {
+      switch (x) {
+        case Ref r:
+          if (r.call != null) return;
+          final n = _refNode[r];
+          final nextSection = n == null ? section : (_structName(n) ?? section);
+          visit(r.body, enclosingDef, bound, nextSection);
+        case Call c:
+          for (final p in c.pos) {
+            visit(p, enclosingDef, bound, section);
+          }
+          for (final e in c.named.entries) {
+            final v = e.value;
+            visit(v, enclosingDef, bound, section);
+            if (e.key == 'children' &&
+                v is ListX &&
+                v is! MapX &&
+                v.items.length >= 2 &&
+                (enclosingDef == null || !enclosingDef.subst.containsKey(v))) {
+              _foldChildrenList(v, byName, enclosingDef, bound, section, hoistData, expandedMemo);
+            }
+          }
+        case ListX l:
+          for (final item in l.items) {
+            visit(item, enclosingDef, bound, section);
+          }
+        case Named nm:
+          visit(nm.inner, enclosingDef, bound, section);
+        case Fn f:
+          visit(f.body, enclosingDef, bound, section);
+        case Then t:
+          visit(t.target, enclosingDef, bound, section);
+        case Pick p:
+          for (final (_, v) in p.runs) {
+            visit(v, enclosingDef, bound, section);
+          }
+        case Cond c:
+          visit(c.item, enclosingDef, bound, section);
+        case ForX f:
+          final nextBound = f.binder.isEmpty ? bound : {...bound, f.binder};
+          visit(f.body, enclosingDef, nextBound, section);
+        default:
+      }
+    }
+
+    visit(_tree!, null, const {}, null);
+    for (final d in _defs) {
+      final paramBound = {for (final (p, _) in d.params) p};
+      visit(d.body, d, paramBound, null);
+    }
+
+    _resetConstCaches(_tree!);
+    for (final d in _defs) {
+      _resetConstCaches(d.body);
+    }
+  }
+
+  void _foldChildrenList(
+    ListX list,
+    Map<String, _Def> byName,
+    _Def? enclosingDef,
+    Set<String> bound,
+    String? section,
+    String? Function(String widgetName, String? sectionPrefix, String elemType, List<X> rows) hoistData,
+    Expando<int> expandedMemo,
+  ) {
+    final items = list.items;
+    final out = <X>[];
+    var changed = false;
+    var i = 0;
+
+    while (i < items.length) {
+      // Priority 1: contiguous run of >= 2 calls to the same extracted `_Def`.
+      final firstDef = _unwrapDefCall(items[i], byName, enclosingDef: enclosingDef);
+      if (firstDef != null) {
+        final runCalls = <Call>[firstDef.call];
+        var j = i + 1;
+        while (j < items.length) {
+          final next = _unwrapDefCall(items[j], byName, enclosingDef: enclosingDef);
+          if (next == null || !identical(next.def, firstDef.def) || next.wrap.sig != firstDef.wrap.sig) break;
+          runCalls.add(next.call);
+          j++;
+        }
+        if (runCalls.length >= 2) {
+          final folded = _tryFoldDefRun(
+            firstDef.def,
+            firstDef.wrap,
+            runCalls,
+            items.sublist(i, j),
+            enclosingDef,
+            bound,
+            section,
+            hoistData,
+          );
+          if (folded != null) {
+            out.add(folded);
+            changed = true;
+            i = j;
+            continue;
+          }
+        }
+        for (var k = i; k < j; k++) {
+          out.add(items[k]);
+        }
+        i = j;
+        continue;
+      }
+
+      // Priority 2: contiguous run of unextracted sibling subtrees with identical skeleton.
+      final foldedAnon = _tryFoldAnonymousRun(items, i, enclosingDef, bound, expandedMemo);
+      if (foldedAnon != null) {
+        out.add(foldedAnon.loop);
+        changed = true;
+        i = foldedAnon.nextIndex;
+        continue;
+      }
+
+      out.add(items[i]);
+      i++;
+    }
+
+    if (changed) {
+      items
+        ..clear()
+        ..addAll(out);
+    }
+  }
+
+  /// Folds a contiguous run of `>= 2` calls to [def] (wrapped in [wrap]).
+  ForX? _tryFoldDefRun(
+    _Def def,
+    _WrapSpec wrap,
+    List<Call> runCalls,
+    List<X> originalItems,
+    _Def? enclosingDef,
+    Set<String> bound,
+    String? section,
+    String? Function(String widgetName, String? sectionPrefix, String elemType, List<X> rows) hoistData,
+  ) {
+    final firstItem = originalItems.first;
+    // Only consider params that actually appear on every call in the run.
+    for (final (pName, _) in def.params) {
+      if (runCalls.any((c) => !c.named.containsKey(pName))) return null;
+    }
+
+    final subst = enclosingDef != null && enclosingDef.subst.isNotEmpty ? enclosingDef.subst : null;
+    final owners = enclosingDef != null && enclosingDef.owners.isNotEmpty ? enclosingDef.owners : null;
+    final varying = <(String, String)>[];
+    for (final (pName, pType) in def.params) {
+      final firstKey = _exprKey(runCalls.first.named[pName]!, subst: subst, owners: owners);
+      if (runCalls.skip(1).any((c) => _exprKey(c.named[pName]!, subst: subst, owners: owners) != firstKey)) {
+        varying.add((pName, pType));
+      }
+    }
+
+    // 0 varying params: exact-count repetition when safe (no unique keys/taps/state owners).
+    if (varying.isEmpty) {
+      if (_hasUniqueIdentity(firstItem) || _hasUniqueIdentity(def.body)) return null;
+      final loop = ForX.repeat(runCalls.length, firstItem);
+      final envs = List<Map<String, X>>.filled(runCalls.length, const {});
+      if (!_verifyForExpansion(loop, originalItems, envs, enclosingDef: enclosingDef)) {
+        if (Platform.environment.containsKey('H2F_DEBUG_ORACLE')) {
+          stderr.writeln('ORACLE DECLINED def-repeat ${page.id}: ${def.name}');
+        }
+        return null;
+      }
+      return loop;
+    }
+
+    final touchesDef =
+        enclosingDef != null &&
+        (enclosingDef.owners.isNotEmpty ||
+            runCalls.any((c) => c.named.values.any((v) => touches(v, enclosingDef.subst))));
+
+    final allBound = {...bound, ..._descendantBinders(firstItem)};
+
+    // 1 varying param: plain typed scalar list (no record wrapper needed).
+    if (varying.length == 1) {
+      final (pName, pType) = varying.single;
+      final binder = _pickBinder(pName, allBound);
+      if (binder == null) return null;
+      final rows = [for (final c in runCalls) c.named[pName]!];
+      final call = Call(
+        def.name,
+        named: {
+          for (final (k, _) in def.params) k: k == pName ? Param(binder) : runCalls.first.named[k]!,
+        },
+      );
+      final body = wrap.wrap(call);
+      final envs = [for (final r in rows) {binder: r}];
+      final probe = ForX(binder, TypedListX(pType, rows), body);
+      if (!_verifyForExpansion(probe, originalItems, envs, enclosingDef: enclosingDef)) {
+        if (Platform.environment.containsKey('H2F_DEBUG_ORACLE')) {
+          stderr.writeln('ORACLE DECLINED def-for(1) ${page.id}: ${def.name}');
+        }
+        return null;
+      }
+      final canHoist = !touchesDef && rows.every(_isHoistableConst);
+      X dataX;
+      if (canHoist) {
+        final hoisted = hoistData(def.name, section, pType, rows);
+        dataX = hoisted != null ? Lit(hoisted, k: false) : TypedListX(pType, rows);
+      } else {
+        dataX = TypedListX(pType, rows);
+      }
+      return ForX(binder, dataX, body);
+    }
+
+    // 2+ varying params: immutable typed Dart record list.
+    // Folding only 2 unwrapped calls with multiple varying fields adds record-type boilerplate
+    // larger than keeping the 2 direct calls.
+    if (runCalls.length < 3 && wrap.wrappers.isEmpty) return null;
+    if (varying.any((p) => !_isLegalRecordField(p.$1))) return null;
+    final binder = _pickBinder(def.name, allBound);
+    if (binder == null) return null;
+    final recordType = '({${varying.map((p) => '${p.$2} ${p.$1}').join(', ')}})';
+    final rows = <X>[
+      for (final c in runCalls) RecordX([for (final (pName, _) in varying) (pName, c.named[pName]!)]),
+    ];
+    final varyingNames = {for (final (pName, _) in varying) pName};
+    final call = Call(
+      def.name,
+      named: {
+        for (final (k, _) in def.params)
+          k: varyingNames.contains(k) ? Param('$binder.$k') : runCalls.first.named[k]!,
+      },
+    );
+    final body = wrap.wrap(call);
+    final envs = [
+      for (final c in runCalls) {for (final (pName, _) in varying) '$binder.$pName': c.named[pName]!},
+    ];
+    final probe = ForX(binder, TypedListX(recordType, rows), body);
+    if (!_verifyForExpansion(probe, originalItems, envs, enclosingDef: enclosingDef)) {
+      if (Platform.environment.containsKey('H2F_DEBUG_ORACLE')) {
+        stderr.writeln('ORACLE DECLINED def-for(${varying.length}) ${page.id}: ${def.name}');
+      }
+      return null;
+    }
+    final canHoist = !touchesDef && rows.every(_isHoistableConst);
+    X dataX;
+    if (canHoist) {
+      final hoisted = hoistData(def.name, section, recordType, rows);
+      dataX = hoisted != null ? Lit(hoisted, k: false) : TypedListX(recordType, rows);
+    } else {
+      dataX = TypedListX(recordType, rows);
+    }
+    return ForX(binder, dataX, body);
+  }
+
+  /// Tries to fold a contiguous run of unextracted sibling items starting at [start]
+  /// into an inline collection-`for` loop (zero invented widget names).
+  ({ForX loop, int nextIndex})? _tryFoldAnonymousRun(
+    List<X> items,
+    int start,
+    _Def? enclosingDef,
+    Set<String> bound,
+    Expando<int> expandedMemo,
+  ) {
+    final first = items[start];
+    if (first is Cond || first is ForX || first is Pick || first is Lit || first is Param || first is Tap) {
+      return null;
+    }
+    if (_expanded(first, expandedMemo) > 4000 || _containsForX(first)) return null;
+
+    ({String sig, List<_Leaf> leaves, List<String?> innerCalls})? measure(X item) {
+      if (item is Cond || item is ForX || item is Pick || item is Lit || item is Param || item is Tap) {
+        return null;
+      }
+      final prevSlots = _slots, prevRenames = _renames;
+      final prevWalkLen = _walkIn.length;
+      _slots = {};
+      _renames = null;
+      final sig = StringBuffer();
+      final leaves = <_Leaf>[];
+      try {
+        _walk(item, sig, leaves, '');
+        if (_slots!.isNotEmpty) return null; // State owners stay explicit unless extracted.
+      } finally {
+        _slots = prevSlots;
+        _renames = prevRenames;
+        while (_walkIn.length > prevWalkLen) {
+          _walkIn.removeLast();
+        }
+      }
+      return (sig: sig.toString(), leaves: leaves, innerCalls: _innerRefCalls(item));
+    }
+
+    final m0 = measure(first);
+    if (m0 == null) return null;
+    final runLeaves = <List<_Leaf>>[m0.leaves];
+    var j = start + 1;
+    while (j < items.length) {
+      final mj = measure(items[j]);
+      if (mj == null || mj.sig != m0.sig || mj.leaves.length != m0.leaves.length) break;
+      if (mj.innerCalls.length != m0.innerCalls.length) break;
+      var sameCalls = true;
+      for (var c = 0; c < m0.innerCalls.length; c++) {
+        if (mj.innerCalls[c] != m0.innerCalls[c]) {
+          sameCalls = false;
+          break;
+        }
+      }
+      if (!sameCalls) break;
+      var sameMeta = true;
+      for (var k = 0; k < m0.leaves.length; k++) {
+        if (mj.leaves[k].type != m0.leaves[k].type || mj.leaves[k].role != m0.leaves[k].role) {
+          sameMeta = false;
+          break;
+        }
+      }
+      if (!sameMeta) break;
+      runLeaves.add(mj.leaves);
+      j++;
+    }
+
+    final len = j - start;
+    final wCount = Emitter._widgets(first);
+    if (len < 3 && !(len >= 2 && wCount >= 4)) return null;
+
+    const scalarTypes = {'String', 'Color', 'TextStyle', 'bool', 'double', 'int', 'Size'};
+    final subst = enclosingDef != null && enclosingDef.subst.isNotEmpty ? enclosingDef.subst : null;
+    final owners = enclosingDef != null && enclosingDef.owners.isNotEmpty ? enclosingDef.owners : null;
+    final differ = <int>[];
+    for (var k = 0; k < m0.leaves.length; k++) {
+      final l0 = m0.leaves[k];
+      final k0 = _exprKey(l0.x, subst: subst, owners: owners);
+      final varies = runLeaves.skip(1).any((ls) => _exprKey(ls[k].x, subst: subst, owners: owners) != k0);
+      if (!varies) continue;
+      // Refuse non-scalar, key-id, or unreachable leaves.
+      if (!scalarTypes.contains(l0.type) || l0.role == 'id') return null;
+      if (enclosingDef != null && touches(l0.x, enclosingDef.subst)) return null;
+      if (!touches(first, {l0.x: const Param('_')})) return null;
+      differ.add(k);
+    }
+
+    final original = items.sublist(start, j);
+
+    // 0 varying leaves: exact-count repetition when safe.
+    if (differ.isEmpty) {
+      if (_hasUniqueIdentity(first)) return null;
+      final loop = ForX.repeat(len, first);
+      final envs = List<Map<String, X>>.filled(len, const {});
+      if (!_verifyForExpansion(loop, original, envs, enclosingDef: enclosingDef)) {
+        if (Platform.environment.containsKey('H2F_DEBUG_ORACLE')) {
+          stderr.writeln('ORACLE DECLINED anon-repeat ${page.id} (len=$len)');
+        }
+        return null;
+      }
+      return (loop: loop, nextIndex: j);
+    }
+
+    // 1 varying scalar leaf: inline typed scalar list.
+    if (differ.length == 1) {
+      final idx = differ.single;
+      final l0 = m0.leaves[idx];
+      final binder = _pickBinder(l0.role, bound);
+      if (binder == null) return null;
+      final template = _substCopy(first, {l0.x: Param(binder)});
+      final rows = [for (final ls in runLeaves) ls[idx].x];
+      final loop = ForX(binder, TypedListX(l0.type, rows), template);
+      final envs = [for (final r in rows) {binder: r}];
+      if (!_verifyForExpansion(loop, original, envs, enclosingDef: enclosingDef)) {
+        if (Platform.environment.containsKey('H2F_DEBUG_ORACLE')) {
+          stderr.writeln('ORACLE DECLINED anon-for(1) ${page.id} (len=$len, role=${l0.role})');
+        }
+        return null;
+      }
+      return (loop: loop, nextIndex: j);
+    }
+
+    // 2+ varying leaves: require unambiguous unnumbered source-derived field names.
+    final colNames = <int, String>{};
+    final usedCols = <String>{};
+    final roleCounts = <String, int>{};
+    for (final k in differ) {
+      final r = m0.leaves[k].role;
+      roleCounts[r] = (roleCounts[r] ?? 0) + 1;
+    }
+    for (final k in differ) {
+      final role = m0.leaves[k].role;
+      String? chosen;
+      if (roleCounts[role]! > 1 || !_isLegalRecordField(role) || usedCols.contains(role)) {
+        for (final c in _paramNames([for (final ls in runLeaves) ls[k]], role)) {
+          if (c.length <= 28 &&
+              _isLegalRecordField(c) &&
+              !usedCols.contains(c) &&
+              !RegExp(r'\d+$').hasMatch(c)) {
+            chosen = c;
+            break;
+          }
+        }
+      }
+      chosen ??= role;
+      if (!_isLegalRecordField(chosen) || usedCols.contains(chosen) || RegExp(r'\d+$').hasMatch(chosen)) {
+        return null;
+      }
+      usedCols.add(chosen);
+      colNames[k] = chosen;
+    }
+
+    final binder = _pickBinder(null, bound);
+    if (binder == null) return null;
+    final repl = Map<X, X>.identity();
+    for (final k in differ) {
+      repl[m0.leaves[k].x] = Param('$binder.${colNames[k]!}');
+    }
+    final template = _substCopy(first, repl);
+    final recordType = '({${differ.map((k) => '${m0.leaves[k].type} ${colNames[k]!}').join(', ')}})';
+    final rows = <X>[
+      for (final ls in runLeaves) RecordX([for (final k in differ) (colNames[k]!, ls[k].x)]),
+    ];
+    final loop = ForX(binder, TypedListX(recordType, rows), template);
+    final envs = [
+      for (final ls in runLeaves) {for (final k in differ) '$binder.${colNames[k]!}': ls[k].x},
+    ];
+    if (!_verifyForExpansion(loop, original, envs, enclosingDef: enclosingDef)) {
+      if (Platform.environment.containsKey('H2F_DEBUG_ORACLE')) {
+        stderr.writeln('ORACLE DECLINED anon-for(${differ.length}) ${page.id} (len=$len)');
+      }
+      return null;
+    }
+    return (loop: loop, nextIndex: j);
+  }
+}

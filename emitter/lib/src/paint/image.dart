@@ -1,0 +1,1239 @@
+part of '../emitter.dart';
+
+/// Pictures: an img's picture, a data: URL, an svg drawn from its markup,
+/// and the natural sizes their files give.
+extension _Images on Emitter {
+  /// The resolver's markup through flutter_svg, drawn into the box the svg
+  /// is laid out at as its viewBox says (svg2 8.2, preserveAspectRatio:
+  /// xMidYMid meet unless stated); an svg with no viewBox is not scaled.
+  ///
+  /// FORMAT v2.2 keeps `currentColor` in the markup where it is the svg's
+  /// own colour: the element's text colour, passed as the theme, so states,
+  /// dark and transitions follow it.
+  X? _svg(Node n) {
+    final raw = n.svg;
+    final markup = raw == null ? null : _expandTextPaths(_resolveSvgUses(_outerBoxStyle(raw)), n);
+    X? current;
+    if (markup != null && markup.contains('currentColor')) {
+      // The text record may describe the inherited ink at the base width.
+      // A color declared on the SVG itself supplies currentColor in this band.
+      current = _asProp('color', () => n['color'] == null
+          ? _color((n.text ?? _inheritedText(n))['color'])
+          : _paintColor(n, 'currentcolor'));
+    }
+    return _svgPicture(markup, currentColor: current);
+  }
+
+  /// SVG 2 §8.2 and CSS Transforms 1 §§6, 7: an inline svg element is a CSS
+  /// box, and its transform and opacity apply to that box, which is lowered
+  /// as any element's. The markup keeps them in the svg's style attribute,
+  /// where the vector renderer applies them again inside the picture, about
+  /// its origin: a rotate(90deg) icon turned out of its own viewport, a
+  /// translucent icon twice as faint.
+  String _outerBoxStyle(String markup) {
+    final open = RegExp(r'''<svg\b(?:[^>"']|"[^"]*"|'[^']*')*>''').firstMatch(markup);
+    if (open == null) return markup;
+    final tag = open[0]!;
+    final restyled = tag.replaceFirstMapped(RegExp(r'''(\s+style\s*=\s*)(["'])(.*?)\2''', dotAll: true), (m) {
+      final kept = [
+        for (final d in m[3]!.split(';'))
+          if (d.trim().isNotEmpty && !_boxOnly.contains(d.split(':').first.trim().toLowerCase())) d.trim(),
+      ];
+      return kept.isEmpty ? '' : '${m[1]}${m[2]}${kept.join(';')}${m[2]}';
+    });
+    return restyled == tag ? markup : markup.replaceRange(open.start, open.end, restyled);
+  }
+
+  static const _boxOnly = {'transform', 'transform-origin', 'transform-box', 'translate', 'rotate', 'scale', 'opacity'};
+
+  static final _svgNonRenderBlocks = RegExp(
+    r'<!--[\s\S]*?-->|<defs\b[^>]*>[\s\S]*?</defs>|<symbol\b[^>]*>[\s\S]*?</symbol>|<title\b[^>]*>[\s\S]*?</title>|<desc\b[^>]*>[\s\S]*?</desc>|<style\b[^>]*>[\s\S]*?</style>',
+    caseSensitive: false,
+  );
+  static final _svgVisibleShape = RegExp(
+    r'<(?:path|rect|circle|ellipse|line|polyline|polygon|text|image|use|foreignObject)\b',
+    caseSensitive: false,
+  );
+  static final _svgIgnoredAttrs = RegExp(
+    r'''\s+(?:class|role|focusable|aria-[a-z0-9-]+|data-[a-z0-9-]+|xmlns:xlink)\s*=\s*(?:"[^"]*"|'[^']*')''',
+    caseSensitive: false,
+  );
+  static final _svgMetadataBlocks = RegExp(
+    r'<!--[\s\S]*?-->|<(title|desc|metadata)\b[^>]*>[\s\S]*?</\1>',
+    caseSensitive: false,
+  );
+  static final _svgTextBlocks = RegExp(r'<text\b[^>]*>[\s\S]*?</text>', caseSensitive: false);
+  static final _svgIdRef = RegExp(r'''url\(\s*#([^)\s"']+)|(?:xlink:)?href\s*=\s*["']#([^"']+)["']''', caseSensitive: false);
+  static final _svgIdAttr = RegExp(r'''\s+id\s*=\s*(?:"([^"]*)"|'([^']*)')''', caseSensitive: false);
+  static final _svgRgbColor = RegExp(
+    r'rgba?\(\s*(\d{1,3})\s*,\s*(\d{1,3})\s*,\s*(\d{1,3})(?:\s*,\s*1(?:\.0+)?)?\s*\)',
+    caseSensitive: false,
+  );
+  static final _svgEmptyClose = RegExp(
+    r'<(path|circle|rect|line|ellipse|polygon|polyline|stop)\b([^>]*)></\1>',
+    caseSensitive: false,
+  );
+
+  /// Whether [markup] contains any visible SVG geometry (as opposed to a
+  /// hidden `<symbol>`/`<defs>`-only sprite sheet).
+  static bool _hasVisibleSvgGeometry(String markup) =>
+      _svgVisibleShape.hasMatch(markup.replaceAll(_svgNonRenderBlocks, ''));
+
+  static String _rgbToHex(Match m) {
+    final r = int.parse(m[1]!).clamp(0, 255);
+    final g = int.parse(m[2]!).clamp(0, 255);
+    final b = int.parse(m[3]!).clamp(0, 255);
+    final rh = r.toRadixString(16).padLeft(2, '0');
+    final gh = g.toRadixString(16).padLeft(2, '0');
+    final bh = b.toRadixString(16).padLeft(2, '0');
+    if (rh[0] == rh[1] && gh[0] == gh[1] && bh[0] == bh[1]) {
+      return '#${rh[0]}${gh[0]}${bh[0]}';
+    }
+    return '#$rh$gh$bh';
+  }
+
+  /// Losslessly strips metadata, unused IDs, ignored attributes, redundant SVG
+  /// 1.1 defaults (when not overridden on an enclosing `<svg>`/`<g>`), verbose
+  /// `rgb(...)` literals, and inter-tag whitespace ignored by `flutter_svg`,
+  /// while preserving `<text>` content verbatim.
+  static String _minifySvg(String markup) {
+    var out = markup.replaceAll(_svgMetadataBlocks, '');
+    final refIds = <String>{
+      for (final m in _svgIdRef.allMatches(out)) (m[1] ?? m[2])!,
+    };
+    // Detect which presentation attrs are ever set on container tags (<svg>, <g>)
+    // so we only strip SVG 1.1 spec defaults when no ancestor overrides them.
+    final containerTags = [
+      for (final m in RegExp(r'<(?:svg|g)\b[^>]*>', caseSensitive: false).allMatches(out)) m[0]!,
+    ].join(' ');
+    bool containerSets(String attr) => RegExp('\\b$attr\\s*=', caseSensitive: false).hasMatch(containerTags);
+    final defaultAttrPatterns = <RegExp>[
+      if (!containerSets('stroke')) RegExp(r'''\s+stroke\s*=\s*(?:"none"|'none')''', caseSensitive: false),
+      if (!containerSets('stroke-width')) RegExp(r'''\s+stroke-width\s*=\s*(?:"1(?:px)?"|'1(?:px)?')''', caseSensitive: false),
+      if (!containerSets('stroke-linecap')) RegExp(r'''\s+stroke-linecap\s*=\s*(?:"butt"|'butt')''', caseSensitive: false),
+      if (!containerSets('stroke-linejoin')) RegExp(r'''\s+stroke-linejoin\s*=\s*(?:"miter"|'miter')''', caseSensitive: false),
+      if (!containerSets('stroke-miterlimit')) RegExp(r'''\s+stroke-miterlimit\s*=\s*(?:"4"|'4')''', caseSensitive: false),
+      if (!containerSets('stroke-dasharray')) RegExp(r'''\s+stroke-dasharray\s*=\s*(?:"none"|'none')''', caseSensitive: false),
+      if (!containerSets('stroke-opacity')) RegExp(r'''\s+stroke-opacity\s*=\s*(?:"1(?:\.0+)?"|'1(?:\.0+)?')''', caseSensitive: false),
+      if (!containerSets('fill-opacity')) RegExp(r'''\s+fill-opacity\s*=\s*(?:"1(?:\.0+)?"|'1(?:\.0+)?')''', caseSensitive: false),
+      if (!containerSets('fill-rule')) RegExp(r'''\s+fill-rule\s*=\s*(?:"nonzero"|'nonzero')''', caseSensitive: false),
+      if (!containerSets('dominant-baseline')) RegExp(r'''\s+dominant-baseline\s*=\s*(?:"auto"|'auto')''', caseSensitive: false),
+      if (!containerSets('font-style')) RegExp(r'''\s+font-style\s*=\s*(?:"normal"|'normal')''', caseSensitive: false),
+      if (!containerSets('opacity')) RegExp(r'''\s+opacity\s*=\s*(?:"1(?:\.0+)?"|'1(?:\.0+)?')''', caseSensitive: false),
+    ];
+    String stripDefaults(String tag) {
+      var res = tag;
+      for (final rx in defaultAttrPatterns) {
+        res = res.replaceAll(rx, '');
+      }
+      return res;
+    }
+
+    final textBlocks = <String>[];
+    out = out.replaceAllMapped(_svgTextBlocks, (m) {
+      var block = m[0]!;
+      // Minify only opening tag attributes inside <text>/<tspan>, never text content.
+      block = block.replaceAllMapped(RegExp(r'<[^>]+>'), (tm) {
+        var tag = stripDefaults(tm[0]!.replaceAll(_svgIgnoredAttrs, '').replaceAllMapped(_svgRgbColor, _rgbToHex));
+        tag = tag.replaceAllMapped(_svgIdAttr, (im) => refIds.contains(im[1] ?? im[2]) ? im[0]! : '');
+        return tag.replaceAll(RegExp(r'\s{2,}'), ' ').replaceAll(RegExp(r'\s+(/?>)'), r'$1');
+      });
+      final idx = textBlocks.length;
+      textBlocks.add(block);
+      return '\u0000T$idx\u0000';
+    });
+    out = out.replaceAll(_svgIgnoredAttrs, '');
+    out = out.replaceAllMapped(_svgIdAttr, (m) => refIds.contains(m[1] ?? m[2]) ? m[0]! : '');
+    out = out.replaceAllMapped(_svgRgbColor, _rgbToHex);
+    out = out.replaceAll(RegExp(r'>\s+<'), '><').trim();
+    out = out.replaceAllMapped(RegExp(r'<[^>]+>'), (m) {
+      return stripDefaults(m[0]!).replaceAll(RegExp(r'\s{2,}'), ' ').replaceAll(RegExp(r'\s+(/?>)'), r'$1');
+    });
+    out = out.replaceAllMapped(_svgEmptyClose, (m) => '<${m[1]}${m[2]}/>');
+    for (var i = 0; i < textBlocks.length; i++) {
+      out = out.replaceFirst('\u0000T$i\u0000', textBlocks[i]);
+    }
+    return out;
+  }
+
+  X? _svgPicture(String? markup, {X? currentColor, Node? img}) {
+    if (markup == null || markup.trim().isEmpty) {
+      stats.placeholders++;
+      return null;
+    }
+    if (!options.referenceOnly && !_hasVisibleSvgGeometry(markup)) {
+      return null;
+    }
+    markup = _svgFontFamilies(_unfilledLines(_dashedCircles(markup)));
+    if (!options.referenceOnly) markup = _minifySvg(markup);
+    final name = _svgs.putIfAbsent(markup, () => '_svg${_svgs.length}');
+    final open = RegExp(r'<svg\b[^>]*>').firstMatch(markup)?[0] ?? '';
+    final hasBox = RegExp(r'\sviewBox\s*=').hasMatch(open);
+    final par = RegExp(r'''\spreserveAspectRatio\s*=\s*["']([^"']*)["']''').firstMatch(open)?[1]?.trim() ?? '';
+    String? fit;
+    X? alignment;
+    if (!hasBox) {
+      fit = 'BoxFit.none';
+      alignment = const Lit('Alignment.topLeft');
+    } else if (par.startsWith('none')) {
+      fit = 'BoxFit.fill';
+    } else if (par.isNotEmpty) {
+      final m = RegExp(r'x(Min|Mid|Max)Y(Min|Mid|Max)').firstMatch(par);
+      double at(String? s) => s == 'Min' ? -1 : (s == 'Max' ? 1 : 0);
+      if (m != null) alignment = _alignment(at(m[1]), at(m[2]), center: true);
+      if (par.contains('slice')) fit = 'BoxFit.cover';
+    }
+    // An img's `object-fit` other than `fill` fits the picture's natural
+    // size into the box, the svg drawn whole in it (css-images-3 5.5, 5.6);
+    // under `fill` the box is the svg's viewport, its own
+    // preserveAspectRatio fitting it. General contrail: a 900x785 map
+    // at `object-fit: cover` in a 768x340 hero, drawn contained.
+    // A picture with a ratio and no natural size is sized as `contain`
+    // under `none` and `scale-down` (css-images-3 5.3, the default sizing
+    // algorithm: the box is the default object size). `object-view-box` is
+    // not read, so a picture that sets one keeps its own fit.
+    final dims = _svgDims(markup);
+    final sized = dims.$1 != null && dims.$2 != null;
+    final objectFit = (img?['object-view-box'] ?? 'none') != 'none'
+        ? null
+        : switch (img?['object-fit']) {
+            'cover' => 'BoxFit.cover',
+            'contain' => 'BoxFit.contain',
+            'none' => sized ? 'BoxFit.none' : 'BoxFit.contain',
+            'scale-down' => sized ? 'BoxFit.scaleDown' : 'BoxFit.contain',
+            _ => null,
+          };
+    if (objectFit != null && hasBox) {
+      fit = objectFit;
+      final at = splitSpaces(img!['object-position'] ?? '50% 50%');
+      alignment = _alignment(
+        _along(at.isNotEmpty ? at[0] : '50%') ?? 0,
+        _along(at.length > 1 ? at[1] : '50%') ?? 0,
+        center: true,
+      );
+    }
+    return Call(
+      'SvgPicture.string',
+      pos: [Lit(name)],
+      named: {
+        'fit': fit == null ? null : Lit(fit),
+        'alignment': alignment,
+        'theme': currentColor == null ? null : Call('SvgTheme', named: {'currentColor': currentColor}),
+      },
+      ctorConst: false,
+    );
+  }
+
+  /// SVG 2 §11.1.2 and CSS Fonts 4 §5. The vector renderer accepts one
+  /// Flutter family name. Select the registered face just as HTML text does.
+  String _svgFontFamilies(String markup) {
+    if (!markup.contains('font-family') || !markup.contains('<text')) return markup;
+    return markup.replaceAllMapped(
+      RegExp(r'''<(?:text|tspan|g|svg)\b(?:[^>"']|"[^"]*"|'[^']*')*>'''),
+      (tag) => tag[0]!.replaceAllMapped(RegExp(r'''(\s+[\w:.-]+)\s*=\s*(["'])(.*?)\2''', dotAll: true), (attr) {
+        if (attr[1]!.trim() != 'font-family') return attr[0]!;
+        final names = attr[3]!.replaceAll('&quot;', '"').replaceAll('&apos;', "'").replaceAll('&amp;', '&');
+        final faces = _stretched(_family(names), 100);
+        if (faces.isEmpty) return attr[0]!;
+        final loaded = _loadFamily(faces.first);
+        final bundled = options.package != null && !faces.first.file.startsWith(systemFontsDir);
+        final resolved = bundled ? 'packages/${options.package}/$loaded' : loaded;
+        return '${attr[1]}="${const HtmlEscape(HtmlEscapeMode.attribute).convert(resolved)}"';
+      }),
+    );
+  }
+
+  /// An img whose src is a data URL (RFC 2397): svg markup is drawn as the
+  /// page's other svgs are; a raster's bytes go in the file, once each, as
+  /// `final _image<n>`, its natural size read off its header.
+  X? _dataImage(Node n, String src) {
+    final comma = src.indexOf(',');
+    final head = comma < 0 ? '' : src.substring(5, comma).toLowerCase();
+    final body = comma < 0 ? '' : src.substring(comma + 1);
+    final isBase64 = head.split(';').contains('base64');
+    List<int>? bytes;
+    try {
+      bytes = isBase64 ? base64Decode(body.replaceAll(RegExp(r'\s'), '')) : _percentDecoded(body);
+    } on FormatException {
+      bytes = null;
+    }
+    if (bytes == null) {
+      stats.gap('img data URL not readable');
+      stats.placeholders++;
+      return null;
+    }
+    if (head.startsWith('image/svg')) {
+      final markup = utf8.decode(bytes, allowMalformed: true);
+      _natural[n] = _svgDims(markup);
+      return _svgPicture(markup, img: n);
+    }
+    final size = rasterSize(bytes);
+    if (size == null) {
+      stats.gap('img data URL not a known raster');
+      stats.placeholders++;
+      return null;
+    }
+    _natural[n] = (size.$1, size.$2, size.$2 > 0 ? size.$1 / size.$2 : null);
+    final b64 = isBase64 ? body.replaceAll(RegExp(r'\s'), '') : base64Encode(bytes);
+    final name = _images.putIfAbsent(b64, () => '_image${_images.length}');
+    final fit = switch (n['object-fit']) {
+      'cover' => 'BoxFit.cover',
+      'contain' => 'BoxFit.contain',
+      'none' => 'BoxFit.none',
+      'scale-down' => 'BoxFit.scaleDown',
+      _ => 'BoxFit.fill',
+    };
+    final at = splitSpaces(n['object-position'] ?? '50% 50%');
+    final ax = _along(at.isNotEmpty ? at[0] : '50%') ?? 0, ay = _along(at.length > 1 ? at[1] : '50%') ?? 0;
+    return Call(
+      'Image.memory',
+      pos: [Lit(name)],
+      named: {'fit': Lit(fit), 'alignment': _alignment(ax, ay, center: true)},
+      ctorConst: false,
+    );
+  }
+
+  /// A picture's natural width and height (FORMAT v2.4): as the page
+  /// states it, else off its file's header; null where neither says.
+  (double, double)? _pictureSize(String id) {
+    if (page.pictures[id] case final s?) return s;
+    final path = _pictureFile(id);
+    if (path == null || path.endsWith('.svg')) return null;
+    return _rasterFiles.putIfAbsent(path, () => _readRaster(path));
+  }
+
+  /// The file of picture [id] in the page's pictures folder, whichever of
+  /// the extensions the resolver writes it has; null where there is none.
+  String? _pictureFile(String id) {
+    final dir = page.picsDir;
+    if (dir == null) return null;
+    final key = '$dir/$id';
+    if (_pictureFiles.containsKey(key)) return _pictureFiles[key];
+    for (final ext in const ['png', 'jpg', 'gif', 'webp', 'svg']) {
+      final f = File('$dir/$id.$ext');
+      if (f.existsSync()) return _pictureFiles[key] = f.path;
+    }
+    return _pictureFiles[key] = null;
+  }
+
+  /// Whether [n]'s picture fills its box and the box is sized by its layout
+  /// (a percentage, a share of a line or track, its natural size scaled)
+  /// rather than a whole number of pixels it states. Blink paints a replaced
+  /// element's image into its content rect snapped before device scaling, where
+  /// Flutter draws it at the fractional edges and they blend: a cover photo
+  /// in a column 124.67px wide (css_box's SnappedPicture).
+  bool _snapsPicture(Node n) {
+    if (!const {'cover', 'fill'}.contains(n['object-fit'] ?? 'fill')) return false;
+    bool whole(String side) {
+      final len = parseLen(n[side]);
+      return len != null && len.isPx && len.px == len.px.roundToDouble();
+    }
+
+    return !whole('width') || !whole('height');
+  }
+
+  /// [image] painted as Blink paints it, where [_snapsPicture]: a cover
+  /// picture placed by its natural size, its fit and its position, and
+  /// drawn to fill that rect; a filling one as it is. A cover picture of no
+  /// known size is left as it is.
+  X _snappedPicture(Node n, Call image) {
+    if (!options.referenceOnly) return image;
+    if (!_snapsPicture(n)) return image;
+    final Call snapped;
+    if ((n['object-fit'] ?? 'fill') == 'fill') {
+      snapped = Call('SnappedPicture', named: {'child': image});
+    } else if (_natural[n] case (final double w, final double h, _) when w > 0 && h > 0) {
+      snapped = Call(
+        'SnappedPicture',
+        named: {
+          'natural': Call('Size', pos: [nx(w), nx(h)]),
+          'fit': image.named['fit'],
+          'alignment': image.named['alignment'],
+          'child': Call(
+            image.name,
+            pos: image.pos,
+            named: {...image.named, 'fit': const Lit('BoxFit.fill'), 'alignment': null},
+            ctorConst: false,
+          ),
+        },
+        ctorConst: false,
+      );
+    } else {
+      return image;
+    }
+    _usesCssBox = true;
+    return _cssBox(snapped, 'a raster image snapped to whole CSS pixels');
+  }
+
+  X? _image(Node n) {
+    final src = n.attrs['src'] ?? '';
+    if (src.toLowerCase().endsWith('.svg')) {
+      final markup = _svgFiles.putIfAbsent(src, () {
+        final f = File(src);
+        return f.existsSync() ? f.readAsStringSync() : null;
+      });
+      if (markup != null) {
+        _natural[n] = _svgDims(markup);
+        return _svgPicture(markup, img: n);
+      }
+    }
+    if (src.startsWith('data:')) return _dataImage(n, src);
+    if (!src.startsWith('picture:')) {
+      // Not drawn, but sized: a file the page names gives its natural size
+      // off its header, which the box's ratio and floor read (e.g. a 16/10
+      // card link held open by its image's intrinsic aspect ratio).
+      final size = src.startsWith('/') ? _rasterFiles.putIfAbsent(src, () => _readRaster(src)) : null;
+      if (size != null) _natural[n] = (size.$1, size.$2, size.$2 > 0 ? size.$1 / size.$2 : null);
+      stats.gap('img src not a picture');
+      stats.placeholders++;
+      return null;
+    }
+    final id = src.substring('picture:'.length);
+    // An svg picture is drawn as the page's own svgs are (an Image draws
+    // no svg).
+    final path = _pictureFile(id);
+    if (path != null && path.endsWith('.svg')) {
+      final markup = _svgFiles.putIfAbsent(path, () => File(path).readAsStringSync());
+      if (markup != null) {
+        _natural[n] = _svgDims(markup);
+        return _svgPicture(markup, img: n);
+      }
+    }
+    if (_pictureSize(id) case (final w, final h)) _natural[n] = (w, h, h > 0 ? w / h : null);
+    pictureIds.add(id);
+    _usesPictures = true;
+    final fit = switch (n['object-fit']) {
+      'cover' => 'BoxFit.cover',
+      'contain' => 'BoxFit.contain',
+      'none' => 'BoxFit.none',
+      'scale-down' => 'BoxFit.scaleDown',
+      _ => 'BoxFit.fill',
+    };
+    // object-position, 50% 50% unless stated (css-images-3 5.6).
+    final at = splitSpaces(n['object-position'] ?? '50% 50%');
+    final ax = _along(at.isNotEmpty ? at[0] : '50%') ?? 0, ay = _along(at.length > 1 ? at[1] : '50%') ?? 0;
+    return Call(
+      'Image',
+      named: {
+        'image': Call('pictures', pos: [Lit(str(id))], ctorConst: false),
+        'fit': Lit(fit),
+        'alignment': _alignment(ax, ay, center: true),
+      },
+      ctorConst: false,
+    );
+  }
+}
+
+/// The bytes of a data URL's body that is not base64: each `%` and two hex
+/// digits a byte, everything else its UTF-8. A `%` that starts no escape
+/// is itself, as a browser reads it (url 4.4, percent-decode), where
+/// [Uri.decodeComponent] throws.
+List<int> _percentDecoded(String s) {
+  int? hex(int i) => i < s.length ? int.tryParse(s[i], radix: 16) : null;
+  final out = <int>[];
+  for (var i = 0; i < s.length; i++) {
+    final hi = s[i] == '%' ? hex(i + 1) : null, lo = hi == null ? null : hex(i + 2);
+    if (hi != null && lo != null) {
+      out.add(hi * 16 + lo);
+      i += 2;
+    } else {
+      out.addAll(utf8.encode(s[i]));
+    }
+  }
+  return out;
+}
+
+(double, double)? _readRaster(String path) {
+  try {
+    final f = File(path);
+    return f.existsSync() ? rasterSize(f.readAsBytesSync()) : null;
+  } on FileSystemException {
+    return null;
+  }
+}
+
+/// A Dart string literal of [s]: raw and multi-line where it can be.
+String _raw(String s) => s.contains("'''") || s.endsWith("'") ? str(s) : "r'''$s'''";
+
+/// A line segment has no interior to fill (SVG 2 §13.4). flutter_svg's
+/// path renderer can draw its fill as a hairline under a translucent stroke.
+const _svgNumber = r'[+-]?(?:[0-9]+(?:[.][0-9]*)?|[.][0-9]+)(?:[eE][+-]?[0-9]+)?';
+const _svgPoint = '$_svgNumber[\\s,]*$_svgNumber';
+final _oneSegment = RegExp('^\\s*[Mm]\\s*$_svgPoint\\s*(?:[HhVv]\\s*$_svgNumber|[Ll]\\s*$_svgPoint)\\s*[Zz]?\\s*\$');
+final _pathData = RegExp(r'''\sd\s*=\s*(["'])(.*?)\1''', dotAll: true);
+
+String _unfilledLines(String markup) => markup.replaceAllMapped(
+  RegExp(r'<(line|path)\b([^>]*?)(/?)>'),
+  (m) {
+    final attrs = m[2]!;
+    if (m[1] == 'path' && !_oneSegment.hasMatch(_pathData.firstMatch(attrs)?[2] ?? '')) return m[0]!;
+    final rest = attrs.replaceAll(RegExp(r'''\sfill\s*=\s*("[^"]*"|'[^']*')'''), '');
+    return '<${m[1]}$rest fill="none"${m[3]}>';
+  },
+);
+
+/// SVG 2 §§10.3, 13.5.6. A circle's stroke starts at three o'clock.
+/// vector_graphics starts its oval at twelve and discards dashoffset.
+/// Describe the painted arcs in the circle's own units before its transform.
+String _dashedCircles(String markup) {
+  if (!markup.contains('<circle') || !markup.contains('stroke-dasharray')) return markup;
+  return markup.replaceAllMapped(
+    RegExp(r'''<circle\b((?:[^>"']|"[^"]*"|'[^']*')*?)(?:/\s*>|>\s*</circle\s*>)'''),
+    (tag) {
+      final attrs = tag[1]!;
+      final attr = RegExp(r'''\s+([\w:.-]+)\s*=\s*(["'])(.*?)\2''', dotAll: true);
+      final values = {for (final m in attr.allMatches(attrs)) m[1]!: m[3]!};
+      final dash = values['stroke-dasharray'];
+      if (dash == null || values['fill'] != 'none' || values.containsKey('style')) return tag[0]!;
+      double? number(String? s) {
+        if (s == null) return null;
+        var t = s.trim();
+        final cm = RegExp(r'^calc\(\s*(.+?)\s*\)$', caseSensitive: false).firstMatch(t);
+        if (cm != null) t = cm[1]!.trim();
+        return double.tryParse(t.replaceFirst(RegExp(r'px$', caseSensitive: false), ''));
+      }
+      final r = number(values['r']), cx = number(values['cx'] ?? '0'), cy = number(values['cy'] ?? '0');
+      final offset = number(values['stroke-dashoffset'] ?? '0');
+      if (r == null || r <= 0 || cx == null || cy == null || offset == null) return tag[0]!;
+      final length = 2 * math.pi * r;
+      final pathLength = number(values['pathLength'] ?? length.toString());
+      if (pathLength == null || pathLength <= 0) return tag[0]!;
+      final intervals = <double>[];
+      for (final part in dash.trim().split(RegExp(r'[\s,]+'))) {
+        final n = number(part);
+        if (n == null || n <= 0 || !n.isFinite) return tag[0]!;
+        intervals.add(n * length / pathLength);
+      }
+      if (intervals.length.isOdd) intervals.addAll([...intervals]);
+      final period = intervals.reduce((a, b) => a + b);
+      // Keep very dense patterns compact in the original vector renderer.
+      if (!length.isFinite || !period.isFinite || !offset.isFinite || length / period * intervals.length > 4096) {
+        return tag[0]!;
+      }
+      var phase = (offset * length / pathLength) % period;
+      var index = 0;
+      while (index < intervals.length - 1 && phase >= intervals[index]) {
+        phase -= intervals[index++];
+      }
+      final spans = <(double, double)>[];
+      for (var at = 0.0; at < length;) {
+        final end = math.min(length, at + intervals[index] - phase);
+        if (index.isEven && end > at) spans.add((at, end));
+        at = end;
+        phase = 0;
+        index = (index + 1) % intervals.length;
+      }
+      final kept = attrs.replaceAllMapped(attr, (m) =>
+          const {'cx', 'cy', 'r', 'pathLength', 'stroke-dasharray', 'stroke-dashoffset'}.contains(m[1]) ? '' : m[0]!);
+      if (spans.length == 1 && spans.first == (0.0, length)) {
+        return '<circle$kept cx="$cx" cy="$cy" r="$r" stroke-dasharray="none"/>';
+      }
+      // A dash crossing the closing point has one join there, without caps.
+      if (spans.length > 1 && spans.first.$1 == 0 && spans.last.$2 == length) {
+        final first = spans.removeAt(0), last = spans.removeLast();
+        spans.add((last.$1, length + first.$2));
+      }
+      String point(double at) => '${fmt(cx + r * math.cos(at / r))} ${fmt(cy + r * math.sin(at / r))}';
+      // Arcs over half the circle are drawn as two halves, so a dash whose
+      // ends nearly meet keeps distinct end points after rounding.
+      String arc(double a, double b) => 'A${fmt(r)} ${fmt(r)} 0 0 1 ${point(b)}';
+      final arcs = [
+        for (final (a, b) in spans)
+          b - a > length / 2 ? 'M${point(a)} ${arc(a, (a + b) / 2)} ${arc((a + b) / 2, b)}' : 'M${point(a)} ${arc(a, b)}',
+      ];
+      return '<path$kept stroke-dasharray="none" d="${arcs.join(' ')}"/>';
+    },
+  );
+}
+
+/// An indexed `<symbol>` or `<defs>` target from a page-level SVG sprite sheet.
+class _SvgRefTarget {
+  const _SvgRefTarget({
+    required this.tag,
+    required this.inner,
+    required this.full,
+    this.viewBox,
+    this.preserveAspectRatio,
+  });
+  final String tag;
+  final String inner;
+  final String full;
+  final String? viewBox;
+  final String? preserveAspectRatio;
+}
+
+final _svgAttrRe = RegExp(r'''\s+([\w:.-]+)\s*=\s*(["'])(.*?)\2''', dotAll: true);
+final _svgSymbolRe = RegExp(r'''<symbol\b((?:[^>"']|"[^"]*"|'[^']*')*)>([\s\S]*?)</symbol\s*>''', caseSensitive: false);
+final _svgUseRe = RegExp(r'''<use\b((?:[^>"']|"[^"]*"|'[^']*')*?)(?:/\s*>|>\s*</use\s*>)''', caseSensitive: false);
+final _svgDefElRe = RegExp(
+  r'''<(linearGradient|radialGradient|clipPath|mask|g|path|circle|rect|ellipse|line|polygon|polyline)\b((?:[^>"']|"[^"]*"|'[^']*')*)(?:/>|>([\s\S]*?)</\1\s*>)''',
+  caseSensitive: false,
+);
+final _svgOpenRe = RegExp(r'''<svg\b(?:[^>"']|"[^"]*"|'[^']*')*>''', caseSensitive: false);
+
+Map<String, String> _parseXmlAttrs(String attrs) => {
+  for (final m in _svgAttrRe.allMatches(attrs)) m[1]!: m[3]!,
+};
+
+/// Strips SVG initial-default paint attributes (`fill="rgb(0, 0, 0)"`,
+/// `stroke="none"`, `stroke-width="1"`, `stroke-linecap="butt"`,
+/// `stroke-linejoin="miter"`) frozen onto unstyled shapes inside hidden
+/// `<symbol>` sprite templates so they inherit from `<use>` (SVG 2 §5.6).
+String _stripFrozenSymbolDefaults(String inner) => inner.replaceAllMapped(
+  RegExp(r'''<(path|circle|rect|ellipse|line|polyline|polygon)\b((?:[^>"']|"[^"]*"|'[^']*')*?)(/?)>''', caseSensitive: false),
+  (m) {
+    final attrs = m[2]!;
+    final parsed = _parseXmlAttrs(attrs);
+    final fill = parsed['fill']?.trim().toLowerCase();
+    final stroke = parsed['stroke']?.trim().toLowerCase();
+    if (!((fill == 'rgb(0, 0, 0)' || fill == '#000' || fill == '#000000' || fill == 'black') && stroke == 'none')) {
+      return m[0]!;
+    }
+    final cleaned = attrs.replaceAllMapped(_svgAttrRe, (am) {
+      final k = am[1]!;
+      final v = am[3]!.trim().toLowerCase();
+      if (k == 'fill' && (v == 'rgb(0, 0, 0)' || v == '#000' || v == '#000000' || v == 'black')) return '';
+      if (k == 'stroke' && v == 'none') return '';
+      if (k == 'stroke-width' && (v == '1' || v == '1px')) return '';
+      if (k == 'stroke-linecap' && v == 'butt') return '';
+      if (k == 'stroke-linejoin' && v == 'miter') return '';
+      return am[0]!;
+    });
+    return '<${m[1]}$cleaned${m[3]}>';
+  },
+);
+
+extension _SvgSpritesAndTextPath on Emitter {
+  /// Lazily indexes all `<symbol id="...">` and paint/shape `<defs>` targets
+  /// across every SVG in the page (SVG 2 §5.6 document-level sprite sheets).
+  Map<String, _SvgRefTarget> _svgRefTargets() {
+    if (_svgRefCache case final cached?) return cached;
+    final map = <String, _SvgRefTarget>{};
+    for (final el in _elements) {
+      final s = el.svg;
+      if (s == null || !s.contains('id=')) continue;
+      for (final m in _svgSymbolRe.allMatches(s)) {
+        final a = _parseXmlAttrs(m[1]!);
+        final id = a['id'];
+        if (id == null || id.isEmpty) continue;
+        map.putIfAbsent(
+          id,
+          () => _SvgRefTarget(
+            tag: 'symbol',
+            inner: m[2]!,
+            full: m[0]!,
+            viewBox: a['viewBox'],
+            preserveAspectRatio: a['preserveAspectRatio'],
+          ),
+        );
+      }
+      for (final m in _svgDefElRe.allMatches(s)) {
+        final a = _parseXmlAttrs(m[2]!);
+        final id = a['id'];
+        if (id == null || id.isEmpty) continue;
+        map.putIfAbsent(
+          id,
+          () => _SvgRefTarget(
+            tag: m[1]!,
+            inner: m[3] ?? '',
+            full: m[0]!,
+            viewBox: a['viewBox'],
+            preserveAspectRatio: a['preserveAspectRatio'],
+          ),
+        );
+      }
+    }
+    return _svgRefCache = map;
+  }
+
+  /// SVG 2 §5.6: resolves `<use href="#id">` / `<use xlink:href="#id">` against
+  /// local and page-level `<symbol>` sprite sheets so `flutter_svg` can render
+  /// standalone SVG icons with their symbol `viewBox` and `currentColor`.
+  String _resolveSvgUses(String markup) {
+    if (!markup.contains('<use') && !markup.contains('<USE')) return markup;
+    final globalTargets = _svgRefTargets();
+    var out = markup;
+    for (var pass = 0; pass < 4; pass++) {
+      if (!_svgUseRe.hasMatch(out)) break;
+      final localSymbols = <String, _SvgRefTarget>{};
+      for (final m in _svgSymbolRe.allMatches(out)) {
+        final a = _parseXmlAttrs(m[1]!);
+        final id = a['id'];
+        if (id != null && id.isNotEmpty) {
+          localSymbols[id] = _SvgRefTarget(
+            tag: 'symbol',
+            inner: m[2]!,
+            full: m[0]!,
+            viewBox: a['viewBox'],
+            preserveAspectRatio: a['preserveAspectRatio'],
+          );
+        }
+      }
+      final openMatch = _svgOpenRe.firstMatch(out);
+      final outerHasViewBox = openMatch != null && RegExp(r'\sviewBox\s*=').hasMatch(openMatch[0]!);
+      final useMatches = _svgUseRe.allMatches(out).toList();
+      final singleUse = useMatches.length == 1;
+      String? hoistedViewBox;
+      String? hoistedPar;
+      var changed = false;
+
+      out = out.replaceAllMapped(_svgUseRe, (m) {
+        final attrs = _parseXmlAttrs(m[1]!);
+        final rawHref = attrs['href'] ?? attrs['xlink:href'] ?? '';
+        if (!rawHref.startsWith('#')) return m[0]!;
+        final id = rawHref.substring(1);
+        final target = localSymbols[id] ?? globalTargets[id];
+        if (target == null) return m[0]!;
+        changed = true;
+
+        final x = attrs['x'];
+        final y = attrs['y'];
+        final w = attrs['width'];
+        final h = attrs['height'];
+        final transform = attrs['transform'];
+        final opacity = attrs['opacity'];
+
+        const usePresKeys = [
+          'fill',
+          'fill-opacity',
+          'fill-rule',
+          'stroke',
+          'stroke-width',
+          'stroke-opacity',
+          'stroke-linecap',
+          'stroke-linejoin',
+          'stroke-miterlimit',
+          'stroke-dasharray',
+          'stroke-dashoffset',
+          'color',
+        ];
+        final presEntries = <String>[
+          for (final k in usePresKeys)
+            if (attrs[k] case final v?) '$k="$v"',
+        ];
+        final useFill = attrs['fill']?.trim().toLowerCase();
+        final useStroke = attrs['stroke']?.trim().toLowerCase();
+        final useOverridesPaint =
+            (useStroke != null && useStroke != 'none') ||
+            (useFill != null && useFill != 'rgb(0, 0, 0)' && useFill != '#000' && useFill != '#000000' && useFill != 'black');
+
+        if (target.tag == 'symbol') {
+          var inner = useOverridesPaint ? _stripFrozenSymbolDefaults(target.inner) : target.inner;
+          if (attrs['color'] case final useColor? when useColor.toLowerCase() != 'currentcolor') {
+            inner = inner.replaceAll(RegExp('currentcolor', caseSensitive: false), useColor);
+          }
+          final hasPosOrSize = x != null || y != null || w != null || h != null;
+          if (singleUse && !outerHasViewBox && !hasPosOrSize && target.viewBox != null) {
+            hoistedViewBox = target.viewBox;
+            hoistedPar = target.preserveAspectRatio;
+            final gAttrs = [
+              if (transform != null) 'transform="$transform"',
+              if (opacity != null) 'opacity="$opacity"',
+              ...presEntries,
+            ].join(' ');
+            return gAttrs.isEmpty ? inner : '<g $gAttrs>$inner</g>';
+          }
+          final wrappedInner = presEntries.isEmpty ? inner : '<g ${presEntries.join(' ')}>$inner</g>';
+          // SVG 2 §5.6 + §8.2: convert a positioned/sized `<symbol>` instance with a
+          // numeric `viewBox` into an explicit `<g transform="translate(...) scale(...)">`
+          // group because `flutter_svg`'s `vector_graphics_compiler` drops nested
+          // `<svg x="..." y="..." width="..." height="..." viewBox="...">` elements.
+          final vbParts = target.viewBox
+              ?.trim()
+              .split(RegExp(r'[\s,]+'))
+              .map(double.tryParse)
+              .toList();
+          final xVal = x == null ? 0.0 : _svgCoord(x);
+          final yVal = y == null ? 0.0 : _svgCoord(y);
+          final wVal = w == null ? null : _svgCoord(w);
+          final hVal = h == null ? null : _svgCoord(h);
+          if (vbParts != null &&
+              vbParts.length == 4 &&
+              vbParts.every((v) => v != null) &&
+              xVal != null &&
+              yVal != null) {
+            final vx = vbParts[0]!, vy = vbParts[1]!, vw = vbParts[2]!, vh = vbParts[3]!;
+            if (vw > 0 && vh > 0) {
+              final targetW = wVal ?? vw;
+              final targetH = hVal ?? vh;
+              final par = (target.preserveAspectRatio ?? 'xMidYMid meet').trim();
+              double sx, sy, tx, ty;
+              if (par == 'none') {
+                sx = targetW / vw;
+                sy = targetH / vh;
+                tx = xVal - vx * sx;
+                ty = yVal - vy * sy;
+              } else {
+                final slice = par.contains('slice');
+                final s = slice ? math.max(targetW / vw, targetH / vh) : math.min(targetW / vw, targetH / vh);
+                sx = s;
+                sy = s;
+                final ax = par.contains('xMin') ? 0.0 : (par.contains('xMax') ? 1.0 : 0.5);
+                final ay = par.contains('YMin') ? 0.0 : (par.contains('YMax') ? 1.0 : 0.5);
+                tx = xVal + (targetW - vw * s) * ax - vx * s;
+                ty = yVal + (targetH - vh * s) * ay - vy * s;
+              }
+              final parts = <String>[
+                if (transform != null) transform,
+                if (tx != 0 || ty != 0) 'translate(${fmt(tx)}, ${fmt(ty)})',
+                if (sx != 1 || sy != 1)
+                  (sx == sy ? 'scale(${fmt(sx)})' : 'scale(${fmt(sx)}, ${fmt(sy)})'),
+              ];
+              final gAttrs = <String>[
+                if (parts.isNotEmpty) 'transform="${parts.join(' ')}"',
+                if (opacity != null) 'opacity="$opacity"',
+              ].join(' ');
+              return gAttrs.isEmpty ? wrappedInner : '<g $gAttrs>$wrappedInner</g>';
+            }
+          }
+          final nestedAttrs = <String>[
+            if (x != null) 'x="$x"',
+            if (y != null) 'y="$y"',
+            if (w != null) 'width="$w"',
+            if (h != null) 'height="$h"',
+            if (target.viewBox != null) 'viewBox="${target.viewBox}"',
+            if (target.preserveAspectRatio != null) 'preserveAspectRatio="${target.preserveAspectRatio}"',
+            if (opacity != null) 'opacity="$opacity"',
+          ].join(' ');
+          final body = '<svg${nestedAttrs.isEmpty ? '' : ' $nestedAttrs'}>$wrappedInner</svg>';
+          return transform != null ? '<g transform="$transform">$body</g>' : body;
+        }
+
+        // Non-symbol element reference (`<g>`, `<path>`, etc.): inline without duplicate id.
+        final stripped = target.full.replaceFirst(RegExp(r'''\sid\s*=\s*(["']).*?\1'''), '');
+        final tx = [
+          if (x != null || y != null) 'translate(${x ?? '0'}, ${y ?? '0'})',
+          if (transform != null) transform,
+        ].join(' ');
+        final gAttrs = [
+          if (tx.isNotEmpty) 'transform="$tx"',
+          if (opacity != null) 'opacity="$opacity"',
+          ...presEntries,
+        ].join(' ');
+        return gAttrs.isEmpty ? stripped : '<g $gAttrs>$stripped</g>';
+      });
+
+      if (hoistedViewBox != null) {
+        final om = _svgOpenRe.firstMatch(out);
+        if (om != null) {
+          final inject =
+              ' viewBox="$hoistedViewBox"${hoistedPar == null ? '' : ' preserveAspectRatio="$hoistedPar"'}';
+          out = out.replaceRange(om.start + 4, om.start + 4, inject);
+        }
+      }
+
+      // If any inlined symbol references `url(#defId)` from the sprite sheet's
+      // `<defs>`, copy those paint servers into a local `<defs>`.
+      final neededDefs = <String>[];
+      for (final um in RegExp(r'url\(#([^)\s]+)\)').allMatches(out)) {
+        final defId = um[1]!;
+        if (!RegExp('''\\bid\\s*=\\s*["']${RegExp.escape(defId)}["']''').hasMatch(out)) {
+          if (globalTargets[defId] case final t?) {
+            neededDefs.add(t.full);
+          }
+        }
+      }
+      if (neededDefs.isNotEmpty) {
+        final om = _svgOpenRe.firstMatch(out);
+        if (om != null) {
+          out = out.replaceRange(om.end, om.end, '<defs>${neededDefs.join()}</defs>');
+        }
+      }
+
+      if (!changed) break;
+    }
+    return out;
+  }
+
+  /// Parses an SVG length/coordinate attribute (`7`, `26`, `26px`) as a finite
+  /// number, or null for percentages or non-numeric strings.
+  static double? _svgCoord(String raw) {
+    final s = raw.trim();
+    if (s.endsWith('%')) return null;
+    final cleaned = s.endsWith('px') ? s.substring(0, s.length - 2).trim() : s;
+    final v = double.tryParse(cleaned);
+    return (v != null && v.isFinite) ? v : null;
+  }
+
+  /// SVG 2 §11.5: expands `<text>...<textPath href="#id">...</textPath>...</text>`
+  /// into per-character rotated `<text>` glyphs sampled along the referenced
+  /// `<path d="...">` geometry so `flutter_svg` renders curved text faithfully.
+  String _expandTextPaths(String markup, Node? node) {
+    if (!markup.contains('<textPath') && !markup.contains('<textpath')) return markup;
+    final paths = <String, String>{};
+    for (final m in RegExp(r'''<path\b((?:[^>"']|"[^"]*"|'[^']*')*?)/?\s*>''', caseSensitive: false).allMatches(markup)) {
+      final a = _parseXmlAttrs(m[1]!);
+      final id = a['id'];
+      final d = a['d'];
+      if (id != null && id.isNotEmpty && d != null && d.isNotEmpty) {
+        paths[id] = d;
+      }
+    }
+    if (paths.isEmpty) return markup;
+
+    final textElRe = RegExp(
+      r'''<text\b((?:[^>"']|"[^"]*"|'[^']*')*)>([\s\S]*?)</text\s*>''',
+      caseSensitive: false,
+    );
+    final tpRe = RegExp(
+      r'''<textPath\b((?:[^>"']|"[^"]*"|'[^']*')*)>([\s\S]*?)</textPath\s*>''',
+      caseSensitive: false,
+    );
+
+    return markup.replaceAllMapped(textElRe, (tm) {
+      final textBody = tm[2]!;
+      final tpMatch = tpRe.firstMatch(textBody);
+      if (tpMatch == null) return tm[0]!;
+
+      final tAttrs = _parseXmlAttrs(tm[1]!);
+      final tpAttrs = _parseXmlAttrs(tpMatch[1]!);
+      final merged = {...tAttrs, ...tpAttrs};
+      final rawHref = tpAttrs['href'] ?? tpAttrs['xlink:href'] ?? '';
+      if (!rawHref.startsWith('#')) return tm[0]!;
+      final d = paths[rawHref.substring(1)];
+      if (d == null) return tm[0]!;
+
+      final sampler = _SvgPathSampler.parse(d);
+      if (sampler.totalLength <= 0) return tm[0]!;
+
+      var rawText = tpMatch[2]!
+          .replaceAll(RegExp(r'<[^>]+>'), '')
+          .replaceAll('&amp;', '&')
+          .replaceAll('&lt;', '<')
+          .replaceAll('&gt;', '>')
+          .replaceAll('&quot;', '"')
+          .replaceAll('&#39;', "'")
+          .replaceAll('&apos;', "'")
+          .replaceAll('&middot;', '·')
+          .replaceAll(RegExp(r'\s+'), ' ')
+          .trim();
+      if (rawText.isEmpty) return '';
+
+      final transform =
+          merged['text-transform'] ?? node?.text?['text-transform'] ?? node?['text-transform'] ?? 'none';
+      if (transform == 'uppercase') {
+        rawText = rawText.toUpperCase();
+      } else if (transform == 'lowercase') {
+        rawText = rawText.toLowerCase();
+      } else if (transform == 'capitalize') {
+        rawText = rawText.replaceAllMapped(RegExp(r'(^|\s)(\S)'), (m) => '${m[1]}${m[2]!.toUpperCase()}');
+      }
+
+      double? parseNum(String? s) =>
+          s == null ? null : double.tryParse(s.trim().replaceFirst(RegExp(r'px$', caseSensitive: false), ''));
+      final fontSize = parseNum(merged['font-size']) ?? 16.0;
+      final letterSpacing = parseNum(merged['letter-spacing']) ?? 0.0;
+      final textLength = parseNum(tpAttrs['textLength'] ?? tAttrs['textLength']);
+
+      var startOffset = 0.0;
+      final soRaw = (tpAttrs['startOffset'] ?? '').trim();
+      if (soRaw.endsWith('%')) {
+        final pct = double.tryParse(soRaw.substring(0, soRaw.length - 1));
+        if (pct != null) startOffset = sampler.totalLength * pct / 100.0;
+      } else if (parseNum(soRaw) case final n?) {
+        startOffset = n;
+      }
+
+      final chars = rawText.runes.map(String.fromCharCode).toList();
+      final widths = [for (final ch in chars) _approxGlyphWidth(ch) * fontSize];
+      final baseSum = widths.fold(0.0, (a, b) => a + b);
+      final double gap;
+      if (textLength != null && chars.length > 1) {
+        gap = (textLength - baseSum) / (chars.length - 1);
+      } else {
+        gap = letterSpacing;
+      }
+
+      final totalAdvance = baseSum + gap * math.max(0, chars.length - 1);
+      final anchor = (merged['text-anchor'] ?? 'start').trim();
+      if (anchor == 'middle') {
+        startOffset -= totalAdvance / 2;
+      } else if (anchor == 'end') {
+        startOffset -= totalAdvance;
+      }
+
+      const dropAttrs = {
+        'href',
+        'xlink:href',
+        'textLength',
+        'lengthAdjust',
+        'startOffset',
+        'x',
+        'y',
+        'dx',
+        'dy',
+        'text-anchor',
+        'letter-spacing',
+        'text-transform',
+      };
+      final charAttrs = [
+        for (final e in merged.entries)
+          if (!dropAttrs.contains(e.key)) '${e.key}="${e.value}"',
+      ].join(' ');
+
+      final buf = StringBuffer('<g text-anchor="middle"${charAttrs.isEmpty ? '' : ' $charAttrs'}>');
+      var cursor = startOffset;
+      for (var i = 0; i < chars.length; i++) {
+        final ch = chars[i];
+        final w = widths[i];
+        final mid = cursor + w / 2;
+        cursor += w + gap;
+        if (ch.trim().isEmpty) continue;
+        if (mid < 0 || mid > sampler.totalLength) continue;
+        final (px, py, deg) = sampler.sampleAt(mid);
+        final escaped = const HtmlEscape().convert(ch);
+        buf.write(
+          '<text x="${fmt(px)}" y="${fmt(py)}" '
+          'transform="rotate(${fmt(deg)},${fmt(px)},${fmt(py)})">$escaped</text>',
+        );
+      }
+      buf.write('</g>');
+      return buf.toString();
+    });
+  }
+}
+
+double _approxGlyphWidth(String ch) {
+  if (ch == ' ') return 0.30;
+  if ('iIl1!|.,:;\'`·•'.contains(ch)) return 0.34;
+  if ('fjrt()-/'.contains(ch)) return 0.44;
+  if ('mwMW@#%&'.contains(ch)) return 0.86;
+  final cu = ch.codeUnitAt(0);
+  if (cu >= 65 && cu <= 90) return 0.68; // A-Z
+  if (cu >= 48 && cu <= 57) return 0.58; // 0-9
+  return 0.56;
+}
+
+/// Piecewise-linear arc-length sampler for SVG 2 path data (`M/L/H/V/A/C/S/Q/T/Z`),
+/// using SVG 2 §F.6.5 endpoint-to-center elliptical arc parameterization.
+class _SvgPathSampler {
+  _SvgPathSampler._(this._segs, this._cum, this.totalLength);
+  final List<(double, double, double, double)> _segs;
+  final List<double> _cum;
+  final double totalLength;
+
+  static final _tokRe = RegExp(r'[MmLlHhVvAaCcSsQqTtZz]|[+-]?(?:\d+\.?\d*|\.\d+)(?:[eE][+-]?[0-9]+)?');
+
+  static _SvgPathSampler parse(String d) {
+    final tokens = [for (final m in _tokRe.allMatches(d)) m[0]!];
+    final segs = <(double, double, double, double)>[];
+    var i = 0;
+    var cmd = '';
+    var cx = 0.0, cy = 0.0, sx = 0.0, sy = 0.0;
+    double? lastCtrlX, lastCtrlY;
+    String? lastCmd;
+
+    bool hasNum() => i < tokens.length && !RegExp(r'^[A-Za-z]$').hasMatch(tokens[i]);
+    double nextNum() => double.parse(tokens[i++]);
+    void lineTo(double x, double y) {
+      if ((x - cx).abs() > 1e-6 || (y - cy).abs() > 1e-6) {
+        segs.add((cx, cy, x, y));
+      }
+      cx = x;
+      cy = y;
+    }
+
+    while (i < tokens.length) {
+      if (RegExp(r'^[A-Za-z]$').hasMatch(tokens[i])) {
+        cmd = tokens[i++];
+      }
+      if (cmd == 'Z' || cmd == 'z') {
+        lineTo(sx, sy);
+        lastCtrlX = lastCtrlY = null;
+        lastCmd = cmd;
+        continue;
+      }
+      if (!hasNum()) break;
+      final rel = cmd == cmd.toLowerCase();
+      switch (cmd.toUpperCase()) {
+        case 'M':
+          // SVG 2 §9.3.3: MoveTo starts a new subpath without drawing a segment.
+          final x = nextNum() + (rel ? cx : 0);
+          final y = nextNum() + (rel ? cy : 0);
+          cx = sx = x;
+          cy = sy = y;
+          cmd = rel ? 'l' : 'L';
+          lastCtrlX = lastCtrlY = null;
+          lastCmd = 'M';
+        case 'L':
+          final x = nextNum() + (rel ? cx : 0);
+          final y = nextNum() + (rel ? cy : 0);
+          lineTo(x, y);
+          lastCtrlX = lastCtrlY = null;
+          lastCmd = 'L';
+        case 'H':
+          final x = nextNum() + (rel ? cx : 0);
+          lineTo(x, cy);
+          lastCtrlX = lastCtrlY = null;
+          lastCmd = 'H';
+        case 'V':
+          final y = nextNum() + (rel ? cy : 0);
+          lineTo(cx, y);
+          lastCtrlX = lastCtrlY = null;
+          lastCmd = 'V';
+        case 'A':
+          final rx = nextNum().abs();
+          final ry = nextNum().abs();
+          final xRot = nextNum();
+          final largeArc = nextNum() != 0;
+          final sweep = nextNum() != 0;
+          final x0 = cx, y0 = cy;
+          final x = nextNum() + (rel ? x0 : 0);
+          final y = nextNum() + (rel ? y0 : 0);
+          _sampleArc(x0, y0, rx, ry, xRot, largeArc, sweep, x, y, lineTo);
+          lastCtrlX = lastCtrlY = null;
+          lastCmd = 'A';
+        case 'C':
+          final x0 = cx, y0 = cy;
+          final x1 = nextNum() + (rel ? x0 : 0), y1 = nextNum() + (rel ? y0 : 0);
+          final x2 = nextNum() + (rel ? x0 : 0), y2 = nextNum() + (rel ? y0 : 0);
+          final x = nextNum() + (rel ? x0 : 0), y = nextNum() + (rel ? y0 : 0);
+          for (var s = 1; s <= 24; s++) {
+            final t = s / 24, mt = 1 - t;
+            lineTo(
+              mt * mt * mt * x0 + 3 * mt * mt * t * x1 + 3 * mt * t * t * x2 + t * t * t * x,
+              mt * mt * mt * y0 + 3 * mt * mt * t * y1 + 3 * mt * t * t * y2 + t * t * t * y,
+            );
+          }
+          lastCtrlX = x2;
+          lastCtrlY = y2;
+          lastCmd = 'C';
+        case 'S':
+          final x0 = cx, y0 = cy;
+          final x1 = (lastCmd == 'C' || lastCmd == 'S') && lastCtrlX != null ? 2 * x0 - lastCtrlX : x0;
+          final y1 = (lastCmd == 'C' || lastCmd == 'S') && lastCtrlY != null ? 2 * y0 - lastCtrlY : y0;
+          final x2 = nextNum() + (rel ? x0 : 0), y2 = nextNum() + (rel ? y0 : 0);
+          final x = nextNum() + (rel ? x0 : 0), y = nextNum() + (rel ? y0 : 0);
+          for (var s = 1; s <= 24; s++) {
+            final t = s / 24, mt = 1 - t;
+            lineTo(
+              mt * mt * mt * x0 + 3 * mt * mt * t * x1 + 3 * mt * t * t * x2 + t * t * t * x,
+              mt * mt * mt * y0 + 3 * mt * mt * t * y1 + 3 * mt * t * t * y2 + t * t * t * y,
+            );
+          }
+          lastCtrlX = x2;
+          lastCtrlY = y2;
+          lastCmd = 'S';
+        case 'Q':
+          final x0 = cx, y0 = cy;
+          final x1 = nextNum() + (rel ? x0 : 0), y1 = nextNum() + (rel ? y0 : 0);
+          final x = nextNum() + (rel ? x0 : 0), y = nextNum() + (rel ? y0 : 0);
+          for (var s = 1; s <= 20; s++) {
+            final t = s / 20, mt = 1 - t;
+            lineTo(mt * mt * x0 + 2 * mt * t * x1 + t * t * x, mt * mt * y0 + 2 * mt * t * y1 + t * t * y);
+          }
+          lastCtrlX = x1;
+          lastCtrlY = y1;
+          lastCmd = 'Q';
+        case 'T':
+          final x0 = cx, y0 = cy;
+          final x1 = (lastCmd == 'Q' || lastCmd == 'T') && lastCtrlX != null ? 2 * x0 - lastCtrlX : x0;
+          final y1 = (lastCmd == 'Q' || lastCmd == 'T') && lastCtrlY != null ? 2 * y0 - lastCtrlY : y0;
+          final x = nextNum() + (rel ? x0 : 0), y = nextNum() + (rel ? y0 : 0);
+          for (var s = 1; s <= 20; s++) {
+            final t = s / 20, mt = 1 - t;
+            lineTo(mt * mt * x0 + 2 * mt * t * x1 + t * t * x, mt * mt * y0 + 2 * mt * t * y1 + t * t * y);
+          }
+          lastCtrlX = x1;
+          lastCtrlY = y1;
+          lastCmd = 'T';
+        default:
+          i++;
+      }
+    }
+
+    if (segs.isEmpty) return _SvgPathSampler._(const [], const [0], 0);
+    final cum = <double>[0];
+    var total = 0.0;
+    for (final seg in segs) {
+      final dx = seg.$3 - seg.$1;
+      final dy = seg.$4 - seg.$2;
+      total += math.sqrt(dx * dx + dy * dy);
+      cum.add(total);
+    }
+    return _SvgPathSampler._(segs, cum, total);
+  }
+
+  /// SVG 2 §F.6.5 endpoint-to-center elliptical arc conversion.
+  static void _sampleArc(
+    double x1,
+    double y1,
+    double rx,
+    double ry,
+    double phiDeg,
+    bool largeArc,
+    bool sweep,
+    double x2,
+    double y2,
+    void Function(double, double) addPt,
+  ) {
+    if (rx == 0 || ry == 0 || (x1 == x2 && y1 == y2)) {
+      addPt(x2, y2);
+      return;
+    }
+    final phi = phiDeg * math.pi / 180.0;
+    final cosP = math.cos(phi), sinP = math.sin(phi);
+    final dx2 = (x1 - x2) / 2, dy2 = (y1 - y2) / 2;
+    final x1p = cosP * dx2 + sinP * dy2;
+    final y1p = -sinP * dx2 + cosP * dy2;
+    var rx2 = rx * rx, ry2 = ry * ry;
+    final x1p2 = x1p * x1p, y1p2 = y1p * y1p;
+    final lambda = x1p2 / rx2 + y1p2 / ry2;
+    if (lambda > 1) {
+      final s = math.sqrt(lambda);
+      rx *= s;
+      ry *= s;
+      rx2 = rx * rx;
+      ry2 = ry * ry;
+    }
+    final num = math.max(0.0, rx2 * ry2 - rx2 * y1p2 - ry2 * x1p2);
+    final den = rx2 * y1p2 + ry2 * x1p2;
+    final coef = (largeArc == sweep ? -1 : 1) * (den == 0 ? 0.0 : math.sqrt(num / den));
+    final cxp = coef * rx * y1p / ry;
+    final cyp = -coef * ry * x1p / rx;
+    final cx = cosP * cxp - sinP * cyp + (x1 + x2) / 2;
+    final cy = sinP * cxp + cosP * cyp + (y1 + y2) / 2;
+
+    double angle(double ux, double uy, double vx, double vy) {
+      final dot = ux * vx + uy * vy;
+      final len = math.sqrt((ux * ux + uy * uy) * (vx * vx + vy * vy));
+      final a = math.acos((dot / (len == 0 ? 1 : len)).clamp(-1.0, 1.0));
+      return (ux * vy - uy * vx < 0) ? -a : a;
+    }
+
+    final vx = (x1p - cxp) / rx, vy = (y1p - cyp) / ry;
+    final wx = (-x1p - cxp) / rx, wy = (-y1p - cyp) / ry;
+    final theta1 = angle(1, 0, vx, vy);
+    var dTheta = angle(vx, vy, wx, wy);
+    if (!sweep && dTheta > 0) dTheta -= 2 * math.pi;
+    if (sweep && dTheta < 0) dTheta += 2 * math.pi;
+
+    final steps = math.max(16, (dTheta.abs() * 36 / math.pi).ceil());
+    for (var s = 1; s <= steps; s++) {
+      final t = theta1 + dTheta * (s / steps);
+      final ct = math.cos(t), st = math.sin(t);
+      addPt(cx + cosP * rx * ct - sinP * ry * st, cy + sinP * rx * ct + cosP * ry * st);
+    }
+  }
+
+  /// Returns `(x, y, tangentAngleDegrees)` at arc-length distance [s].
+  (double, double, double) sampleAt(double s) {
+    final target = s.clamp(0.0, totalLength);
+    var lo = 0, hi = _segs.length - 1;
+    while (lo < hi) {
+      final mid = (lo + hi) >> 1;
+      if (_cum[mid + 1] < target) {
+        lo = mid + 1;
+      } else {
+        hi = mid;
+      }
+    }
+    final segLen = _cum[lo + 1] - _cum[lo];
+    final t = segLen <= 1e-9 ? 0.0 : (target - _cum[lo]) / segLen;
+    final (x0, y0, x1, y1) = _segs[lo];
+    final x = x0 + (x1 - x0) * t;
+    final y = y0 + (y1 - y0) * t;
+    final deg = math.atan2(y1 - y0, x1 - x0) * 180.0 / math.pi;
+    return (x, y, deg);
+  }
+}

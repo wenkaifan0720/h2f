@@ -1,0 +1,3 @@
+#!/bin/sh
+# h2f guard score: see score.ts. Usage: h2f/guard/score <set folder> [--widths …] [--out dir] [--self]
+exec bun "$(dirname "$0")/score.ts" "$@"

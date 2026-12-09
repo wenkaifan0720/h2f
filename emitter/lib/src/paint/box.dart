@@ -1,0 +1,819 @@
+part of '../emitter.dart';
+
+/// Per emitter, the element whose background layers the canvas paints
+/// ([_BoxPaint.claimCanvas]).
+final _canvasLayers = Expando<Node>('canvas layers');
+
+/// A box's own paint (css-backgrounds-3): its background colour, borders
+/// and corners, shadows, and the clip inside its border.
+extension _BoxPaint on Emitter {
+  /// A corner's radii in px. A share is of the border box's width
+  /// (horizontal) and height (vertical) (css-backgrounds-3 5.1); where the
+  /// size is not stated, half or more is a pill, which Flutter gets by
+  /// scaling a radius too big for the box down to it (5.5).
+  (double, double)? _corner(Node n, String c) {
+    final v = n['border-$c-radius'];
+    if (v == null) return null;
+    final parts = splitSpaces(v);
+    final a = parseLen(parts[0]), b = parts.length > 1 ? parseLen(parts[1]) : a;
+    if (a == null || b == null || a.keyword != null || b.keyword != null) return null;
+    double? resolve(Len l, bool horizontal) {
+      if (l.isPx) return l.px;
+      // Viewport units: the radius at the band's width.
+      if (l.share == null) return l.px;
+      final box = _bb(n, horizontal ? 'width' : 'height', horizontal: horizontal);
+      if (box != null && box.isPx) return l.px + l.share! * box.px;
+      if (l.share! >= 0.5) return 9999;
+      stats.gap('% border-radius of an unstated size');
+      return null;
+    }
+
+    final x = resolve(a, true), y = resolve(b, false);
+    if (x == null || y == null || (x == 0 && y == 0)) return null;
+    return (x, y);
+  }
+
+  (X?, bool) _radius(Node n, [Edges inset = Edges.zero]) {
+    X? corner(String c, double horizontal, double vertical) {
+      final r = _corner(n, c);
+      if (r == null) return null;
+      final x = r.$1 - horizontal, y = r.$2 - vertical;
+      if (x <= 0 || y <= 0) return null;
+      return x == y
+          ? Call('Radius.circular', pos: [horizontal == 0 && vertical == 0 ? _lenTok(n, 'border-$c-radius', x) : nx(x)])
+          : Call('Radius.elliptical', pos: [nx(x), nx(y)]);
+    }
+
+    final tl = corner('top-left', inset.l, inset.t), tr = corner('top-right', inset.r, inset.t);
+    final br = corner('bottom-right', inset.r, inset.b), bl = corner('bottom-left', inset.l, inset.b);
+    if (tl == null && tr == null && br == null && bl == null) return (null, false);
+    final all = [tl, tr, br, bl].map((x) => x?.render(true)).toSet();
+    if (all.length == 1) return (Call('BorderRadius.all', pos: [tl!]), true);
+    return (
+      Call('BorderRadius.only', named: {'topLeft': tl, 'topRight': tr, 'bottomRight': br, 'bottomLeft': bl}),
+      true,
+    );
+  }
+
+  /// The two radii of the padding edge exclude the adjacent border widths
+  /// on their respective axes (CSS Backgrounds 3, Corner Shaping).
+  X? _innerRadius(Node n, Edges bor) => _radius(n, bor).$1;
+
+  /// What runs past [n]'s padding box cut off there, along the inside of
+  /// its border's corners.
+  X _clip(Node n, Edges bor, X child) {
+    final r = _innerRadius(n, bor);
+    // CSS Align §9.1.1. A scroll container exports its content baseline
+    // clamped to the scrollport. Its parent's native clip cannot convey
+    // that adjustment through an intervening block.
+    final p = n.parent;
+    if (p != null &&
+        const {'block', 'flow-root', 'list-item'}.contains(_display(p)) &&
+        (n['overflow-y'] ?? n['overflow']) == 'hidden' &&
+        _baselineUsed(n)) {
+      _usesCssBox = true;
+      return Call('ClipBox', named: {'borderRadius': r, 'floors': const Lit('false'), 'child': child});
+    }
+    if (r == null) {
+      if (options.referenceOnly && !_allowChecked(n, 'clip', 'C-CLIP', 'ClipBox', 'ClipRect')) {
+        _usesCssBox = true;
+        return _cssBox(Call('ClipBox', named: {'floors': const Lit('false'), 'child': child}), 'reference path: rectangular clip');
+      }
+      return Call('ClipRect', named: {'child': child});
+    }
+    if (options.referenceOnly &&
+        (!_allowChecked(n, 'clip', 'C-CLIP', 'SnappedClipRRect', 'ClipRRect') ||
+            (!_backgroundTransform(n).beforeScale && n.elementKids.any((k) => _backgroundTransform(k).beforeScale)))) {
+      _usesCssBox = true;
+      return _cssBox(
+        Call('SnappedClipRRect', named: {'borderRadius': r, 'child': child}),
+        'the scaled child shares the rounded overflow edge of the background',
+      );
+    }
+    return Call('ClipRRect', named: {'borderRadius': r, 'child': child});
+  }
+
+  /// The element whose background is the canvas's (css-backgrounds-3
+  /// 2.11.2): the root's where it paints one, else its body's; null where
+  /// neither does, or the page's root is not a document's html (a component
+  /// captured on its own paints its box).
+  Node? _canvasSource({bool layers = true}) {
+    final root = page.root;
+    if (root.tag != 'html') return null;
+    bool paints(Node n) =>
+        (cssColor(n['background-color']) ?? 0) >>> 24 != 0 ||
+        _changes(n, 'background-color') ||
+        (layers && _hasLayers(n));
+    final body = root.elementKids.where((k) => k.tag == 'body').firstOrNull;
+    return paints(root) ? root : (body != null && paints(body) ? body : null);
+  }
+
+  bool _hasLayers(Node n) {
+    final v = n['background-image'];
+    return v != null && v != 'none';
+  }
+
+  /// Called before the root's box is built: the background layers of the
+  /// element the canvas takes its background from ([_canvasSource]) are the
+  /// canvas's, painted by [paintCanvas] over the whole window and not in
+  /// that element's box ([_decorations]). A body's dotted pattern covers the
+  /// page, not the body's box less its margins.
+  // Called from emitter.dart once E applies the call site
+  // (c3/patches/canvas-layers.emitter.patch); the ignore goes with it.
+  void claimCanvas() {
+    final from = _canvasSource();
+    if (from == null || !_hasLayers(from)) return;
+    // The layers are sized and placed in the root's box (2.11.2: "as if
+    // painted for that element alone"), here the window: so only where
+    // the root's box is the window's width and the page's height -- no
+    // margin, no stated size, in the flow. A root 100x50 at
+    // `background-size: 100%` is a 100x50 picture, not one the window wide
+    // (background-size-percentage-root); there the layers stay the box's.
+    final root = page.root;
+    bool none(String k) {
+      final v = root[k];
+      return v == null || v == 'auto' || v == '0px' || v == '0';
+    }
+
+    if (!['margin-top', 'margin-right', 'margin-bottom', 'margin-left', 'width', 'height'].every(none)) return;
+    if (root['position'] == 'fixed' || root['position'] == 'absolute') return;
+    // And the root's box is as tall as the page, which may be taller than
+    // the window: only tiles of a size of their own, placed from the box's
+    // corner, are the same laid in the window. A gradient the size of the
+    // box (`linear-gradient(135deg, ...)` down a page four windows tall)
+    // stays in the element's box.
+    List<String> all(String k, String initial) =>
+        splitCommas(from[k] ?? initial).map((s) => s.trim()).toList();
+    final images = all('background-image', 'none'), sizes = all('background-size', 'auto');
+    final xs = all('background-position-x', '0%'), ys = all('background-position-y', '0%');
+    bool length(String t) {
+      final l = parseLen(t);
+      return l != null && l.keyword == null && l.share == null && !l.viewport;
+    }
+
+    bool fromCorner(String p) => splitSpaces(p).every((t) {
+      if (t == 'left' || t == 'top') return true;
+      final l = parseLen(t);
+      return l != null && l.keyword == null && (l.share ?? 0) == 0;
+    });
+    for (var i = 0; i < images.length; i++) {
+      if (images[i] == 'none') continue;
+      final s = splitSpaces(sizes[i % sizes.length]);
+      final picture = images[i].startsWith('url(');
+      final sized = picture
+          ? s.every((t) => t == 'auto' || length(t))
+          : s.length == 2 && s.every(length);
+      if (!sized || !fromCorner(xs[i % xs.length]) || !fromCorner(ys[i % ys.length])) return;
+    }
+    _canvasLayers[this] = from;
+  }
+
+  /// The canvas (css-backgrounds-3 2.11.2) round [tree]: the root's
+  /// background, or the body's where the root has none, fills the window
+  /// round and below the page, as the browser paints it. Its colour; and
+  /// where [claimCanvas] has claimed them, its layers too, laid in the
+  /// window (the root's box, at a page as tall as the window or taller).
+  X paintCanvas(X tree) {
+    if (_canvasLayers[this] case final from?) {
+      return _decorated(from, _decorations(from, Edges.zero, shadows: false, canvas: true), tree) ?? tree;
+    }
+    // The colour alone: the element's that paints one.
+    final from = _canvasSource(layers: false);
+    if (from == null) return tree;
+    return Call(
+      'ColoredBox',
+      named: {'color': _color(from['background-color']) ?? Lit('Color(0x00000000)'), 'child': tree},
+    );
+  }
+
+  /// [body] in [n]'s paint: its content drawn in a `background-clip: text`
+  /// layer ([_textClip]), then [decos] ([_decorations]) round it, the one
+  /// painted first outermost.
+  X? _decorated(Node n, List<X> decos, X? body) {
+    body = _textClip(n, body);
+    final transform = _backgroundTransform(n);
+    for (final deco in decos.reversed) {
+      if (deco is Call && deco.name == 'Positioned.fill') {
+        // A picture tile ([_svgTile]): a widget under what is over it,
+        // the size of the box (the content's; none, the box's least).
+        body = Call(
+          'Stack',
+          named: {
+            'clipBehavior': const Lit('Clip.none'),
+            'fit': const Lit('StackFit.passthrough'),
+            'children': ListX([deco, body ?? Call('SizedBox.shrink')]),
+          },
+        );
+        continue;
+      }
+      final fill = deco is Tok ? deco.value : deco;
+      // CSS borders use the snapped border box for straight edges and arcs
+      // alike. A rectangular gradient shares its edge with its backing.
+      final fields = fill is Call && fill.name == 'BoxDecoration' ? fill.named.keys : const <String>[];
+      final bordered = fields.contains('border');
+      final filled = (fields.contains('color') || fields.contains('gradient')) &&
+          fields.every((k) => k == 'color' || k == 'gradient' || k == 'borderRadius') &&
+          ((fields.contains('gradient') && !fields.contains('borderRadius')) || transform.canSnap);
+      final insetTile = fill is Call && fill.name == 'GradientBand' && fill.named.containsKey('inset') &&
+          !['width', 'widthFactor', 'height', 'heightFactor'].any(fill.named.containsKey) &&
+          transform.canSnap;
+      // An inset shadow without blur has a hard edge at the padding box.
+      final insetShadows = fill is Call && fill.name == 'InnerShadow' ? fill.named['shadows'] : null;
+      final hardInset = transform.canSnap && insetShadows is ListX &&
+          insetShadows.items.every((s) => s is Call && !s.named.containsKey('blurRadius'));
+      final args = {'decoration': deco, 'child': body};
+      final canTryDecor =
+          (filled || bordered || (!options.referenceOnly && (insetTile || hardInset))) &&
+          (!options.referenceOnly || (!insetTile && !hardInset && !transform.beforeScale));
+      final useDecor = canTryDecor && (!options.referenceOnly || _allowChecked(n, 'paint', 'C-DECOR', 'SnappedBackground', 'DecoratedBox'));
+      if (!useDecor && (bordered || filled || insetTile || hardInset)) {
+        if (transform.beforeScale) args['beforeScale'] = const Lit('true');
+        _usesCssBox = true;
+        body = _cssBox(Call('SnappedBackground', named: args), 'the border and background share pixel-aligned paint edges');
+      } else if (useDecor &&
+          fill is Call &&
+          fill.name == 'BoxDecoration' &&
+          fill.named.length == 1 &&
+          fill.named.containsKey('color')) {
+        body = Call('ColoredBox', named: {'color': fill.named['color'], 'child': body});
+      } else {
+        body = Call('DecoratedBox', named: args);
+      }
+    }
+    return body;
+  }
+
+  /// A CSS transform moves pixels after the box has been painted. Snapping
+  /// an independently translated fill in viewport space would undo part of
+  /// that translation, including for descendants of the transformed box.
+  ({bool canSnap, bool beforeScale}) _backgroundTransform(Node n) {
+    var scaled = false;
+    for (Node? box = n; box != null; box = box.parent) {
+      if ((box['translate'] ?? 'none') != 'none' || (box['rotate'] ?? 'none') != 'none') {
+        return (canSnap: false, beforeScale: false);
+      }
+      final transform = box['transform'] ?? 'none';
+      final individual = (box['scale'] ?? 'none') != 'none';
+      if (transform == 'none' && !individual) continue;
+      if (scaled ||
+          (transform != 'none' && (individual || !RegExp(r'^scale(?:X|Y)?\([^()]+\)$').hasMatch(transform)))) {
+        return (canSnap: false, beforeScale: false);
+      }
+      scaled = true;
+    }
+    return (canSnap: true, beforeScale: scaled);
+  }
+
+  /// The box's paint as decorations, the one painted first first: the
+  /// background colour and the shadows, then the background layers from the
+  /// bottom one up (CSS backgrounds 3, 2.3: the first layer written is on
+  /// top), then the border over them all. A [BoxDecoration] holds one fill
+  /// and one picture over it, so a layer that cannot go into the one below
+  /// it starts another.
+  List<X> _decorations(Node n, Edges bor, {bool shadows = true, bool canvas = false}) {
+    final (radius, rounded) = _radius(n);
+    final border = canvas ? null : _asProp('border', () => _borderX(n, bor, rounded));
+    final outer = shadows ? _asProp('shadow', () => _shadowList(n, inset: false)) : const <X>[];
+    final bg = _asProp('background', () => _color(n['background-color']));
+    final argb = cssColor(n['background-color']) ?? 0;
+    final transparent = bg == null || argb == 0;
+    // The layers the canvas paints ([claimCanvas]) are not the box's too.
+    final layers = canvas || !identical(_canvasLayers[this], n) ? _backgroundLayers(n) : const <(String, X)>[];
+    // What any style the element takes paints is there, empty, in the
+    // others: a state or a band changes the decoration, not the widgets.
+    final (_, anyBox) = _paints(n, shadows);
+    final cut = shadows && _cutsShadows(n, outer);
+    final decos = <Map<String, X?>>[
+      {'color': transparent ? null : bg, 'boxShadow': outer.isEmpty || cut ? null : ListX(outer)},
+    ];
+    final first = <X>[];
+    if (cut) first.add(_outerShadow(outer, radius));
+    for (final (kind, x) in layers.reversed) {
+      final top = decos.last;
+      if (kind == 'band' || kind == 'tile') {
+        // A tile of its own: a decoration of its own ([GradientBand]), or a
+        // widget ([_svgTile]).
+        decos.add({kind: x});
+      } else if (kind == 'gradient' &&
+          !top.containsKey('band') &&
+          !top.containsKey('tile') &&
+          top['color'] == null &&
+          top['gradient'] == null &&
+          top['image'] == null) {
+        top['gradient'] = x;
+      } else if (kind == 'image' && !top.containsKey('band') && !top.containsKey('tile') && top['image'] == null) {
+        top['image'] = x;
+      } else {
+        decos.add({kind: x});
+      }
+    }
+    // Inset shadows are over the background and under the border and the
+    // content (css-backgrounds-3 7.1.1), cut to the padding box. A single
+    // uniform zero-blur, zero-offset positive-spread inset ring (`inset 0 0 0 Wpx c`)
+    // on a borderless box paints identically as a native `BoxDecoration.border`.
+    final inner = canvas ? const <X>[] : _shadowList(n, inset: true);
+    X? innerShadow;
+    X? insetRingBorder;
+    if (inner.isNotEmpty) {
+      if (!options.referenceOnly &&
+          bor.isZero &&
+          border == null &&
+          !_everyStyle(n).any(_drawsBorder) &&
+          !_everyStyle(n).any((s) => _hasNonRingInsetShadow(s['box-shadow']))) {
+        insetRingBorder = _insetRingBorder(inner);
+      }
+      if (insetRingBorder == null) {
+        _usesCssBox = true;
+        innerShadow = Call(
+          'InnerShadow',
+          named: {
+            'shadows': ListX(inner),
+            'inset': bor.isZero ? null : _insets(bor),
+            'borderRadius': _innerRadius(n, bor),
+          },
+        );
+      }
+    }
+    final effectiveBorder = border ?? insetRingBorder;
+    if (effectiveBorder != null && innerShadow == null) {
+      if (decos.length > 1) stats.gap('border over several background layers');
+      if (decos.last.containsKey('band') || decos.last.containsKey('tile')) {
+        decos.add({'border': effectiveBorder});
+      } else {
+        decos.last['border'] = effectiveBorder;
+      }
+    }
+    final out = <X>[...first];
+    for (final d in decos) {
+      if (d['band'] ?? d['tile'] case final band?) {
+        if (!options.referenceOnly && bor.isZero && !rounded && d['band'] != null) {
+          if (_hairlineBorderFromBand(band) case final hairline?) {
+            out.add(_shared('d', Call('BoxDecoration', named: {'border': hairline}), use: _useOf(n, 'decoration')));
+            continue;
+          }
+        }
+        out.add(band);
+        continue;
+      }
+      if (d.values.every((v) => v == null) && !(anyBox && identical(d, decos.first))) continue;
+      out.add(_shared('d', Call('BoxDecoration', named: {...d, 'borderRadius': radius}), use: _useOf(n, 'decoration')));
+    }
+    if (innerShadow != null) {
+      out.add(innerShadow);
+      if (border != null) {
+        out.add(
+          _shared(
+            'd',
+            Call('BoxDecoration', named: {'border': border, 'borderRadius': radius}),
+            use: _useOf(n, 'border'),
+          ),
+        );
+      }
+    }
+    return out;
+  }
+
+  X? _borderX(Node n, Edges bor, bool rounded) {
+    if (bor.isZero) return null;
+    final sides = <String, (double, int, String)>{};
+    final from = _collapsed(n)?.$2 ?? const <String, (Node, String)>{};
+    for (final (s, w) in [('top', bor.t), ('right', bor.r), ('bottom', bor.b), ('left', bor.l)]) {
+      if (w == 0) continue;
+      final (b, bs) = from[s] ?? (n, s);
+      final color = cssColor(b['border-$bs-color'] ?? 'currentcolor') ?? 0xFF000000;
+      final style = b['border-$bs-style'] ?? 'solid';
+      if (style != 'solid' && style != 'dashed' && style != 'dotted') stats.gap('border-style: $style');
+      sides[s] = (w, color, style);
+    }
+    final colors = sides.values.map((s) => s.$2).toSet();
+    X side((double, int, String) s) {
+      final c = s.$2;
+      return Call(
+        'BorderSide',
+        named: {'color': c == 0xFF000000 ? null : _color(_hex(c)), 'width': s.$1 == 1 ? null : nx(s.$1)},
+      );
+    }
+
+    // Dashes and dots are Blink's, through css_box (Flutter's BorderStyle
+    // has only solid).
+    final styles = sides.values.map((s) => s.$3).toSet();
+    if (styles.contains('dashed') || styles.contains('dotted')) {
+      if (styles.length > 1) stats.gap('border sides of several styles');
+      _usesCssBox = true;
+      final dotted = styles.contains('dotted') && !styles.contains('dashed');
+      final all = sides.length == 4 && sides.values.map((s) => '${s.$1} ${s.$2}').toSet().length == 1;
+      if (all) {
+        return Call(
+          'DashedBorder.fromBorderSide',
+          pos: [side(sides['top']!)],
+          named: {'dotted': dotted ? const Lit('true') : null},
+        );
+      }
+      return Call(
+        'DashedBorder',
+        named: {
+          for (final s in ['top', 'right', 'bottom', 'left'])
+            if (sides[s] != null) s: side(sides[s]!),
+          'dotted': dotted ? const Lit('true') : null,
+        },
+      );
+    }
+    final uniform = sides.length == 4 && sides.values.map((s) => '${s.$1} ${s.$2}').toSet().length == 1;
+    if (uniform) return Call('Border.fromBorderSide', pos: [side(sides['top']!)]);
+    // The two colors meet along the diagonal through the outer and inner
+    // corners (CSS Backgrounds 3 §5.4). Flutter's Border only accepts one
+    // color when given a radius. MiteredBorder paints these curved joins.
+    final mitered = rounded && colors.length > 1;
+    if (mitered) _usesCssBox = true;
+    return Call(
+      mitered ? 'MiteredBorder' : 'Border',
+      named: {
+        for (final s in ['top', 'right', 'bottom', 'left'])
+          if (sides[s] != null) s: side(sides[s]!),
+      },
+    );
+  }
+
+  /// Whether any style [n] takes cuts its outer shadow out of a box that is
+  /// not opaque, and whether any paints a box at all.
+  (bool, bool) _paints(Node n, bool shadows) {
+    final o = (n.id == null ? null : _origin[n.id]) ?? n;
+    final key = '$shadows|${n.style['box-shadow']}|${n.style['background-color']}';
+    final cache = _paintsOf[o] ??= {};
+    return cache[key] ??= () {
+      final every = _everyStyle(n);
+      final anyCut = shadows && every.any(_needsOuterCut);
+      final anyBox = every.any(
+        (s) =>
+            ((cssColor(s['background-color']) ?? 0) >>> 24) != 0 ||
+            _drawsBorder(s) ||
+            (shadows && !anyCut && _drawsShadow(s['box-shadow'], inset: false)) ||
+            (s['background-image'] ?? 'none') != 'none',
+      );
+      return (anyCut, anyBox);
+    }();
+  }
+
+  /// The shadows of [n]'s list of [count] that draw nothing in every style
+  /// it takes, by place.
+  Set<int> _quietShadows(Node n, int count) {
+    final o = (n.id == null ? null : _origin[n.id]) ?? n;
+    final cache = _quietOf[o] ??= {};
+    return cache['$count|${n.style['box-shadow']}'] ??= () {
+      final every = [
+        for (final s in _everyStyle(n))
+          if (s['box-shadow'] case final b? when b != 'none') splitCommas(b),
+      ];
+      if (!every.every((e) => e.length == count)) return const <int>{};
+      return {
+        for (var i = 0; i < count; i++)
+          if (every.every((e) => _drawsNothing(e[i]))) i,
+      };
+    }();
+  }
+
+  /// Whether a `box-shadow` value draws an outer (or an inset) shadow.
+  bool _drawsShadow(String? v, {required bool inset}) {
+    if (v == null || v == 'none') return false;
+    return splitCommas(v).any((one) => splitSpaces(one).contains('inset') == inset && !_drawsNothing(one));
+  }
+
+  /// Maximum forward reach (px along the flex main axis: `offset + blur + spread`)
+  /// of visible outer shadows (alpha >= 10%) so flex containers only preserve
+  /// late stacking order when a shadow actually crosses the gap onto later siblings.
+  double _shadowReach(String? v, {required bool row}) {
+    if (v == null || v == 'none') return 0;
+    var best = 0.0;
+    for (final one in splitCommas(v)) {
+      final parts = splitSpaces(one.trim());
+      if (parts.contains('inset') || _drawsNothing(one)) continue;
+      final lens = [for (final p in parts) parseLen(p)].whereType<Len>().where((l) => l.isFixed).toList();
+      if (lens.length < 2) continue;
+      final color = parts.where((p) => parseLen(p) == null).join(' ');
+      final argb = color.isEmpty ? null : parseCssColor(color);
+      if (argb != null && (argb >>> 24) < 25) continue;
+      final offset = row ? lens[0].px : lens[1].px;
+      final blur = lens.length >= 3 ? lens[2].px : 0.0;
+      final spread = lens.length >= 4 ? lens[3].px : 0.0;
+      best = math.max(best, offset + blur + spread);
+    }
+    return best;
+  }
+
+  /// Whether a shadow draws nothing: no colour, or no size.
+  bool _drawsNothing(String one) {
+    final parts = splitSpaces(one.trim())..remove('inset');
+    final lens = [for (final p in parts) parseLen(p)].whereType<Len>().where((l) => l.isFixed).toList();
+    final color = parts.where((p) => parseLen(p) == null).join(' ');
+    final argb = color.isEmpty ? null : parseCssColor(color);
+    return (argb != null && argb >>> 24 == 0) || (lens.length >= 2 && lens.every((l) => !l.viewport && l.px == 0));
+  }
+
+  /// Whether a style draws a border on some side.
+  bool _drawsBorder(Map<String, String> s) => const ['top', 'right', 'bottom', 'left'].any((side) {
+    final w = parseLen(s['border-$side-width'] ?? '0')?.px ?? 0;
+    final style = s['border-$side-style'] ?? 'none';
+    return w > 0 && style != 'none' && style != 'hidden';
+  });
+
+  /// Whether every outer shadow in [v] is a zero-spread drop shadow whose
+  /// combined Porter-Duff interior bleed under a background of alpha [bgAlpha]
+  /// (`sum((1 - bgAlpha/255) * shAlpha/255) <= 0.055`) is imperceptible,
+  /// allowing native `BoxDecoration(boxShadow: ...)`.
+  bool _subtleDropShadows(String? v, {int bgAlpha = 0xCC}) {
+    if (v == null || v == 'none') return true;
+    final transmit = 1.0 - (bgAlpha / 255.0);
+    var bleed = 0.0;
+    for (final one in splitCommas(v)) {
+      final parts = splitSpaces(one.trim());
+      if (parts.contains('inset')) continue;
+      if (_drawsNothing(one)) continue;
+      final lens = [for (final p in parts) parseLen(p)].whereType<Len>().where((l) => l.isFixed).toList();
+      final spread = lens.length >= 4 ? lens[3].px : 0.0;
+      if (spread > 0.01) return false;
+      final color = parts.where((p) => parseLen(p) == null).join(' ');
+      final argb = color.isEmpty ? null : parseCssColor(color);
+      if (argb == null) return false;
+      final shA = (argb >>> 24) / 255.0;
+      if (bgAlpha < 0xE6 && (argb >>> 24) > 0x45) return false;
+      bleed += transmit * shA;
+      if (bleed > 0.055) return false;
+    }
+    return true;
+  }
+
+  /// Whether a `box-shadow` string contains any inset shadow that is NOT a
+  /// single uniform zero-blur, zero-offset positive-spread ring (`inset 0 0 0 Wpx c`).
+  bool _hasNonRingInsetShadow(String? v) {
+    if (v == null || v == 'none') return false;
+    var rings = 0;
+    for (final one in splitCommas(v)) {
+      final parts = splitSpaces(one.trim());
+      if (!parts.contains('inset') || _drawsNothing(one)) continue;
+      parts.remove('inset');
+      final lens = [for (final p in parts) parseLen(p)].whereType<Len>().toList();
+      if (lens.length < 4 || !lens.every((l) => l.isPx)) return true;
+      if (lens[0].px != 0 || lens[1].px != 0 || lens[2].px > 1 || lens[3].px <= 0) return true;
+      rings++;
+      if (rings > 1) return true;
+    }
+    return false;
+  }
+
+  /// Converts a single zero-blur, zero-offset positive-spread inset `BoxShadow`
+  /// into a native `Border.fromBorderSide(...)`, or null if not a ring.
+  X? _insetRingBorder(List<X> inner) {
+    if (inner.length != 1) return null;
+    final s = inner.single;
+    if (s is! Call || s.name != 'BoxShadow') return null;
+    if (s.named['offset'] != null || s.named['blurRadius'] != null) return null;
+    final spread = Emitter._staticNum(s.named['spreadRadius']);
+    if (spread == null || spread <= 0) return null;
+    return Call(
+      'Border.fromBorderSide',
+      pos: [
+        Call('BorderSide', named: {'color': s.named['color'], 'width': spread == 1 ? null : nx(spread)}),
+      ],
+    );
+  }
+
+  /// Lowers a solid single-color full-width top/bottom hairline `GradientBand`
+  /// (`background: linear-gradient(c, c) 0 100% / 100% 1px no-repeat`) into a
+  /// native `Border(top/bottom: BorderSide(...))`.
+  X? _hairlineBorderFromBand(X band) {
+    if (band is! Call || band.name != 'GradientBand') return null;
+    if (band.named['repeatX'] != null || band.named['repeatY'] != null || band.named['clip'] != null) return null;
+    if (Emitter._staticNum(band.named['widthFactor']) != 1.0) return null;
+    final h = Emitter._staticNum(band.named['height']);
+    if (h == null || h <= 0 || h > 4) return null;
+    if ((Emitter._staticNum(band.named['x']) ?? 0) != 0) return null;
+    if ((Emitter._staticNum(band.named['dx']) ?? 0) != 0 || (Emitter._staticNum(band.named['dy']) ?? 0) != 0) return null;
+    final y = Emitter._staticNum(band.named['y']);
+    if (y != 0.0 && y != 1.0) return null;
+    final g = band.named['gradient'];
+    if (g is! Call || g.name != 'LinearGradient') return null;
+    final colors = g.named['colors'];
+    if (colors is! ListX || colors.items.isEmpty) return null;
+    final first = colors.items.first;
+    if (!colors.items.every((c) => _same(c, first))) return null;
+    return Call(
+      'Border',
+      named: {
+        y == 1.0 ? 'bottom' : 'top': Call('BorderSide', named: {'color': first, 'width': h == 1 ? null : nx(h)}),
+      },
+    );
+  }
+
+  /// Whether [s] paints an opaque CSS gradient covering the whole border box.
+  bool _hasOpaqueGradient(Map<String, String> s) {
+    final v = s['background-image'];
+    if (v == null || v == 'none') return false;
+    final sz = (s['background-size'] ?? 'auto').trim();
+    if (sz != 'auto' && sz != 'cover' && sz != '100% 100%' && sz != '100%') return false;
+    if ((s['background-clip'] ?? 'border-box').contains('text')) return false;
+    for (final layer in splitCommas(v)) {
+      final t = layer.trim();
+      if (!t.startsWith('linear-gradient(') && !t.startsWith('radial-gradient(')) continue;
+      final open = t.indexOf('('), close = t.lastIndexOf(')');
+      if (open < 0 || close <= open) continue;
+      final args = splitCommas(t.substring(open + 1, close));
+      var foundColor = false;
+      var allOpaque = true;
+      for (final a in args) {
+        final parts = splitSpaces(a.trim());
+        for (final p in parts) {
+          final c = parseCssColor(p);
+          if (c != null) {
+            foundColor = true;
+            if ((c >>> 24) != 0xFF) allOpaque = false;
+            break;
+          }
+        }
+      }
+      if (foundColor && allOpaque) return true;
+    }
+    return false;
+  }
+
+  /// Whether [s] has a non-zero `border-radius` on any corner.
+  bool _hasNonZeroRadius(Map<String, String> s) {
+    for (final corner in const ['top-left', 'top-right', 'bottom-right', 'bottom-left']) {
+      final raw = s['border-$corner-radius'];
+      if (raw == null) continue;
+      for (final part in splitSpaces(raw.trim())) {
+        final l = parseLen(part);
+        if (l != null && (l.px > 0 || (l.share ?? 0) > 0)) return true;
+      }
+    }
+    return false;
+  }
+
+  /// Whether [v] contains an outer `box-shadow` with non-zero spread distance.
+  ///
+  /// CSS Backgrounds Level 3 §7.1.1 adjusts a rounded box's shadow corner radii
+  /// with `spread`, whereas Flutter's `BoxDecoration.boxShadow` calls
+  /// `RRect.inflate(spreadRadius)` without adjusting corner radii. Such shadows
+  /// need [OuterShadow] even over an opaque background.
+  bool _hasSpreadShadow(String? v) {
+    if (v == null || v == 'none') return false;
+    for (final one in splitCommas(v)) {
+      final parts = splitSpaces(one.trim());
+      if (parts.contains('inset') || _drawsNothing(one)) continue;
+      final lens = [for (final p in parts) parseLen(p)].whereType<Len>().where((l) => l.isFixed).toList();
+      if (lens.length >= 4 && lens[3].px.abs() > 0.01) return true;
+    }
+    return false;
+  }
+
+  /// Whether every corner of [s] is a full pill/circle radius (`>= 999px` or
+  /// `>= 50%` on a fixed square box), where Flutter's `RRect.inflate(spread)`
+  /// already produces exact concentric circles/pills without [OuterShadow].
+  bool _isFullPillRadius(Map<String, String> s) {
+    final w = parseLen(s['width']), h = parseLen(s['height']);
+    final isFixedSquare = w != null && w.isPx && h != null && h.isPx && (w.px - h.px).abs() <= 0.5;
+    for (final corner in const ['top-left', 'top-right', 'bottom-right', 'bottom-left']) {
+      final raw = s['border-$corner-radius'];
+      if (raw == null) return false;
+      final parts = splitSpaces(raw.trim());
+      if (parts.isEmpty) return false;
+      for (final part in parts) {
+        final l = parseLen(part);
+        if (l == null) return false;
+        final isHugePx = l.isPx && l.px >= 999;
+        final isHalfPct = isFixedSquare && l.share != null && l.share! >= 0.5 && l.px == 0;
+        if (!isHugePx && !isHalfPct) return false;
+      }
+    }
+    return true;
+  }
+
+  bool _needsOuterCut(Map<String, String> s) {
+    if (!_drawsShadow(s['box-shadow'], inset: false)) return false;
+    final bgAlpha = (cssColor(s['background-color']) ?? 0) >>> 24;
+    if (_hasSpreadShadow(s['box-shadow']) && _hasNonZeroRadius(s)) {
+      if (options.referenceOnly || bgAlpha != 0xFF || !_isFullPillRadius(s)) return true;
+    }
+    if (bgAlpha == 0xFF) return false;
+    if (!options.referenceOnly && _hasOpaqueGradient(s)) return false;
+    if (!options.referenceOnly && bgAlpha >= 0xCC && _subtleDropShadows(s['box-shadow'], bgAlpha: bgAlpha)) return false;
+    return true;
+  }
+
+  /// Whether [n]'s outer shadows ([outer], in this style) are cut out of
+  /// its border box: a shadow falls only OUTSIDE it (css-backgrounds-3
+  /// 7.1.1), where a [BoxDecoration]'s fills the box too, which only an
+  /// opaque background hides -- in this style, or in any the element takes,
+  /// so that a state or a band changes the decoration, not the widgets.
+  bool _cutsShadows(Node n, List<X> outer) {
+    if (outer.isNotEmpty && _needsOuterCut(n.style)) return true;
+    return _paints(n, true).$1;
+  }
+
+  /// [outer] cut out of the border box [radius] rounds ([OuterShadow]).
+  X _outerShadow(List<X> outer, X? radius) {
+    _usesCssBox = true;
+    return Call('OuterShadow', named: {'shadows': ListX(outer), 'borderRadius': radius});
+  }
+
+  /// [body] with [n]'s outer shadows round it, where its own paint is apart
+  /// from them: a `backdrop-filter` box, whose paint is clipped to its
+  /// border box. Cut out of the box as [_decorations] cuts them
+  /// ([_cutsShadows]): a frosted card, white at 62% over what it blurs, is
+  /// not drawn grey by a shadow 26% dark under all of it.
+  X? _shadowsRound(Node n, X? radius, X? body) {
+    final out = _shadowList(n, inset: false);
+    final cut = _cutsShadows(n, out);
+    if (out.isEmpty && !cut) return body;
+    return Call(
+      'DecoratedBox',
+      named: {
+        'decoration': cut
+            ? _outerShadow(out, radius)
+            : _shared(
+                'd',
+                Call('BoxDecoration', named: {'borderRadius': radius, 'boxShadow': ListX(out)}),
+                use: _useOf(n, 'shadow'),
+              ),
+        'child': body,
+      },
+    );
+  }
+
+  /// The outer or the `inset` shadows, in Flutter's paint order (the last
+  /// on top, which is the first CSS names).
+  List<X> _shadowList(Node n, {required bool inset}) {
+    final v = n['box-shadow'];
+    if (v == null || v == 'none') return const [];
+    final out = <X>[];
+    final mine = splitCommas(v);
+    // A shadow that draws nothing in every style the element takes (no
+    // colour, or no size): Tailwind's `0 0 #0000` ring and shadow slots.
+    final quiet = _quietShadows(n, mine.length);
+    for (final (i, one) in mine.indexed) {
+      if (quiet.contains(i)) continue;
+      final parts = splitSpaces(one);
+      if (parts.contains('inset') != inset) continue;
+      parts.remove('inset');
+      final lens = <Len>[];
+      String? color;
+      for (final p in parts) {
+        final l = parseLen(p);
+        if (l != null && l.isFixed) {
+          lens.add(l);
+        } else {
+          color = p;
+        }
+      }
+      if (lens.length < 2) continue;
+      final ox = lens[0], oy = lens[1];
+      final blurLen = lens.length > 2 ? lens[2] : const Len(0);
+      final spreadLen = lens.length > 3 ? lens[3] : const Len(0);
+      final blur = blurLen.dart != null ? blurLen.px : (blurLen.px + blurLen.vw * page.width + blurLen.vh * page.height);
+      // CSS blurs by a Gaussian of sigma blur / 2 (css-backgrounds-3 7.1);
+      // Flutter's BoxShadow turns its radius into sigma as r * 0.57735 + 0.5.
+      final radius = blur <= 1 ? 0.0 : (blur / 2 - 0.5) / 0.57735;
+      out.add(
+        Call(
+          'BoxShadow',
+          named: {
+            'color': _paintColor(n, color),
+            'offset': (!ox.viewport && ox.px == 0 && !oy.viewport && oy.px == 0)
+                ? null
+                : Call('Offset', pos: [_lenX(ox), _lenX(oy)]),
+            'blurRadius': radius == 0 ? null : nx(double.parse(radius.toStringAsFixed(3))),
+            'spreadRadius': (!spreadLen.viewport && spreadLen.px == 0) ? null : _lenX(spreadLen),
+          },
+        ),
+      );
+    }
+    // CSS paints the first shadow on top; Flutter paints them in order.
+    return out.reversed.toList();
+  }
+
+  X? _paintColor(Node n, String? color) {
+    final value = color ?? 'currentcolor';
+    if (!value.toLowerCase().contains('currentcolor')) return _color(value);
+    // CSS Color 4 §6.4. A non-text box need not have a text record.
+    // Walk the color declarations, including inherited or mixed currentColor.
+    int foreground(Node? box) {
+      if (box == null) return 0xFF000000;
+      final ink = box['color'] ?? box.text?['color'];
+      if (ink != null && !ink.toLowerCase().contains('currentcolor')) {
+        if (cssColor(ink) case final argb?) return argb;
+      }
+      final inherited = foreground(box.parent);
+      return cssColor(ink, currentColor: inherited) ?? inherited;
+    }
+    final argb = cssColor(value, currentColor: foreground(n));
+    return argb == null ? null : _color(_hex(argb));
+  }
+}
+
+String _hex(int argb) {
+  final h = argb.toRadixString(16).padLeft(8, '0');
+  return '#${h.substring(2)}${h.substring(0, 2)}';
+}
+
+final _paintsOf = Expando<Map<String, (bool, bool)>>();
+
+final _quietOf = Expando<Map<String, Set<int>>>();

@@ -1,0 +1,18 @@
+<!doctype html>
+<html lang="en"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1">
+<title>Pseudo-elements only in a range or a state</title>
+<style>
+*{box-sizing:border-box}
+body{margin:0;font-family:system-ui,sans-serif;font-size:16px;line-height:1.4;color:#1f2937;background:#f8fafc}
+button,input,select,textarea{font-family:inherit}
+main{max-width:720px;margin:0 auto;padding:32px 20px;display:flex;flex-direction:column;gap:20px}
+h1{font-size:22px;margin:0}
+
+.tag{display:inline-block;padding:6px 10px;background:#eef2ff;border-radius:8px}
+@media (min-width:1024px){.tag::after{content:" — wide screens";color:#6366f1}}
+.more{color:#2563eb}
+.more:hover::after{content:" →"}
+</style></head><body><main>
+<h1>Pseudo-elements only in a range or a state</h1>
+<p><span class="tag">Range-only suffix</span></p><p><a class="more" href="#">Read more</a></p>
+</main></body></html>

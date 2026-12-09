@@ -1,0 +1,35 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>range × state</title>
+<style>
+  body { margin: 0; font: 16px/1.4 Helvetica, Arial, sans-serif; color: #222; }
+  /* a hover that differs inside a range */
+  .btn { display: inline-block; margin: 16px; padding: 10px 16px; border: 0; background: #246; color: #fff; font: inherit; }
+  .btn:hover { background: #468; }
+  @media (min-width: 1024px) { .btn:hover { background: #c40; padding: 12px 24px; } }
+  /* a hover only a range has, reaching a child */
+  .card { margin: 16px; padding: 16px; border: 1px solid #ccc; }
+  .title { font-weight: 700; }
+  @media (min-width: 1024px) { .card { display: flex; gap: 16px; } .card:hover { border-color: #c40; } .card:hover .title { color: #c40; letter-spacing: 2px; } }
+  /* a range rule that beats the hover in the base range only */
+  .nav { display: flex; gap: 8px; padding: 8px 16px; }
+  .nav a { color: #333; text-decoration: none; padding: 4px; }
+  .nav a:hover { color: #06c; text-decoration: underline; }
+  @media (max-width: 600px) { .nav .l.l { color: #090; } }
+  /* a press that differs inside a range */
+  .chip { display: inline-block; margin: 0 16px; padding: 6px 10px; border-radius: 12px; background: #eee; }
+  .chip:hover { background: #ddd; }
+  .chip:active { background: #bbb; }
+  @media (min-width: 601px) and (max-width: 1023px) { .chip:hover:active { background: #036; color: #fff; } }
+</style>
+</head>
+<body>
+  <nav class="nav"><a class="l" href="#a">Home</a><a class="l" href="#b">About</a></nav>
+  <button class="btn">Buy now</button>
+  <div class="card"><div class="title">Card title</div><p>Card body text that wraps at narrow widths.</p></div>
+  <span class="chip">Chip</span>
+</body>
+</html>

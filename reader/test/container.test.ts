@@ -1,0 +1,112 @@
+import { describe, expect, test } from "bun:test";
+import { mkdtempSync, rmSync, writeFileSync } from "node:fs";
+import { join } from "node:path";
+import { tmpdir } from "node:os";
+import { readPage } from "../src/build.ts";
+
+function runHtml(html: string, width = 1440, ranges = true) {
+  const dir = mkdtempSync(join(tmpdir(), "h2f_cq_"));
+  try {
+    const file = join(dir, "index.html");
+    writeFileSync(file, html);
+    return readPage(file, {
+      viewport: { width, height: 900 },
+      ranges,
+      states: false,
+      scheme: "light",
+    });
+  } finally {
+    rmSync(dir, { recursive: true, force: true });
+  }
+}
+
+function findByClass(node: any, cls: string): any {
+  if (node?.attrs?.class?.split(/\s+/).includes(cls)) return node;
+  for (const k of node?.children ?? []) {
+    const hit = findByClass(k, cls);
+    if (hit) return hit;
+  }
+  return null;
+}
+
+describe("CSS Containment Level 3: @container size queries", () => {
+  test("evaluates max-width / min-width against nearest inline-size container content width", () => {
+    const html = `<!doctype html><html><head><style>
+      body { margin: 0; }
+      .panel { width: 460px; padding: 20px; box-sizing: border-box; container-type: inline-size; }
+      .item { display: flex; gap: 16px; }
+      @container (max-width: 440px) {
+        .item { display: grid; gap: 8px; }
+      }
+      @container (min-width: 500px) {
+        .item { gap: 32px; }
+      }
+    </style></head><body>
+      <div class="panel"><div class="item"><span>A</span><span>B</span></div></div>
+    </body></html>`;
+    const { page, messages } = runHtml(html, 1200, false);
+    // 460px border-box - 40px horizontal padding = 420px content width <= 440px
+    const item = findByClass(page.root, "item");
+    expect(item.style.display).toBe("grid");
+    expect(item.style["row-gap"]).toBe("8px");
+    expect(messages.list.some((m) => m.what.includes("@container"))).toBe(false);
+  });
+
+  test("resolves named @container queries against matching container-name ancestor", () => {
+    const html = `<!doctype html><html><head><style>
+      body { margin: 0; }
+      .outer { width: 800px; container-name: shell; container-type: inline-size; }
+      .inner { width: 300px; container-name: card; container-type: inline-size; }
+      .target { color: rgb(10, 10, 10); }
+      @container shell (inline-size >= 700px) {
+        .target { color: rgb(0, 128, 0); }
+      }
+      @container card (width >= 500px) {
+        .target { color: rgb(255, 0, 0); }
+      }
+    </style></head><body>
+      <div class="outer"><div class="inner"><div class="target">Hi</div></div></div>
+    </body></html>`;
+    const { page } = runHtml(html, 1200, false);
+    const target = findByClass(page.root, "target");
+    expect(target.text.color).toBe("rgb(0, 128, 0)");
+  });
+
+  test("computes grid-column container widths and auto-discovers responsive breakpoints", () => {
+    const html = `<!doctype html><html><head><style>
+      body { margin: 0; }
+      .grid { display: grid; grid-template-columns: repeat(12, minmax(0, 1fr)); column-gap: 20px; padding: 0 20px; box-sizing: border-box; }
+      .half { grid-column: span 6; container-type: inline-size; }
+      .card { display: flex; }
+      @container (min-width: 500px) {
+        .card { display: grid; grid-template-columns: 1fr 1fr; }
+      }
+    </style></head><body>
+      <div class="grid"><div class="half"><div class="card"><span>1</span><span>2</span></div></div></div>
+    </body></html>`;
+    // At 1440px: avail = 1400, 12 cols with 20px gap -> col = (1400 - 220)/12 = 98.33, span 6 = 690px >= 500px -> grid
+    // At 390px: avail = 350, span 6 = 165px < 500px -> flex
+    const { page } = runHtml(html, 1440, true);
+    const card = findByClass(page.root, "card");
+    expect(card.style.display).toBe("grid");
+    const narrowRange = (card.ranges ?? []).find((r: any) => r.min <= 390 && (r.max === null || r.max >= 390));
+    expect(narrowRange).toBeDefined();
+    expect(narrowRange.style.display).toBe("flex");
+  });
+
+  test("warns cleanly and fails closed on non-size @container style() queries", () => {
+    const html = `<!doctype html><html><head><style>
+      .box { container-type: inline-size; --theme: dark; }
+      .label { color: rgb(0, 0, 0); }
+      @container style(--theme: dark) {
+        .label { color: rgb(255, 255, 255); }
+      }
+    </style></head><body>
+      <div class="box"><div class="label">Text</div></div>
+    </body></html>`;
+    const { page, messages } = runHtml(html, 800, false);
+    const label = findByClass(page.root, "label");
+    expect(label.text.color).toBe("rgb(0, 0, 0)");
+    expect(messages.list.some((m) => m.what.includes("@container non-size query"))).toBe(true);
+  });
+});

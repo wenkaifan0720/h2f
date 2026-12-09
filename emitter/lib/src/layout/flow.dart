@@ -1,0 +1,2356 @@
+part of '../emitter.dart';
+
+/// Block flow: a column of block boxes, the plain Column where it lays
+/// out the same, floats among them (CSS 2.1 9.4.1, 9.5), and replaced
+/// boxes in it.
+extension _Flow on Emitter {
+  /// Nearest ancestor that actually generates a box (skipping `display: contents`,
+  /// css-display-3 §2.1).
+  Node? _boxParent(Node n) {
+    var p = n.parent;
+    while (p != null && _display(p) == 'contents') {
+      p = p.parent;
+    }
+    return p;
+  }
+
+  /// Whether [n] has children whose `display` toggles between `none` and
+  /// non-`none` across states or responsive ranges (e.g. tab panels or filter
+  /// grids), with at least two children that are visible in some state.
+  bool _hasConditionalChildren(Node n) {
+    final orig = (n.id == null ? null : _origin[n.id]) ?? n;
+    var dynamicKids = 0;
+    var everVisible = 0;
+    for (final k in orig.kids) {
+      if (k is! Node || _isAbs(k) || _isSrHiddenInput(k)) continue;
+      final styles = _everyStyle(k);
+      final someNone = styles.any((s) => s['display'] == 'none');
+      final someShown = styles.any((s) => s['display'] != 'none');
+      if (someShown) everVisible++;
+      if (someNone && someShown) dynamicKids++;
+    }
+    return dynamicKids > 0 && everVisible >= 2;
+  }
+
+  /// Children that take room: not absolutely positioned, not `display: none`,
+  /// with `display: contents` wrappers flattened (css-display-3 §2.1).
+  /// A flex or grid container's are in `order`, then in the document's
+  /// (css-flexbox-1 5.4, css-grid-1 4.2).
+  List<Kid> _inFlow(Node n) {
+    final kids = <Kid>[];
+    void collect(Node parent) {
+      for (final k in parent.kids) {
+        if (k is Run) {
+          kids.add(k);
+        } else if (k is Node && !_isAbs(k) && !_isSrHiddenInput(k)) {
+          final d = _display(k);
+          if (d == 'none') continue;
+          if (d == 'contents') {
+            collect(k);
+          } else {
+            kids.add(k);
+          }
+        }
+      }
+    }
+
+    collect(n);
+    int order(Kid k) => k is Node ? (int.tryParse(k['order'] ?? '') ?? 0) : 0;
+    if (!const {'flex', 'inline-flex', 'grid', 'inline-grid'}.contains(_display(n)) ||
+        kids.every((k) => order(k) == 0)) {
+      return kids;
+    }
+    final at = {for (final (i, k) in kids.indexed) k: i};
+    return kids..sort((a, b) {
+      final o = order(a).compareTo(order(b));
+      return o != 0 ? o : at[a]!.compareTo(at[b]!);
+    });
+  }
+
+  /// An atomic inline: one unbreakable box on a line (CSS 2.1 9.2.2).
+  bool _atomic(Node k) {
+    final d = _display(k);
+    return const {'inline-block', 'inline-flex', 'inline-grid'}.contains(d) ||
+        ((k.tag == 'svg' || k.tag == 'img') && d == 'inline');
+  }
+
+  /// Content of a line: text, inline boxes round inline content, atomic
+  /// inlines and forced breaks.
+  bool _inlineLike(Kid k) {
+    if (k is Run) return true;
+    final n = k as Node;
+    if (tagHooks.contains(n.tag) || _isAbs(n) || _display(n) == 'none') return false;
+    if (n.tag == 'br' || _atomic(n)) return true;
+    // An absolutely positioned child is out of the flow (CSS 2.1 9.3.1): it
+    // leaves the inline box inline, and its containing block places it. A
+    // positioned inline box is that containing block itself (CSS 2.1 10.1),
+    // which inline layout has no place for: such a box is laid out as before.
+    return _display(n) == 'inline' &&
+        n.kids.every(
+          (k) =>
+              (k is Node &&
+                  (_display(k) == 'none' || (_isAbs(k) && (k['position'] == 'fixed' || !_isPositioned(n))))) ||
+              _inlineLike(k),
+        );
+  }
+
+  /// Whether [a] is an absolutely positioned box with every inset `auto`
+  /// whose parent is a block container: it stands where it would in that
+  /// flow (CSS 2.1 10.3.7, 10.6.4) -- under the boxes before it, not at the
+  /// top of its parent -- and nothing inline beside it would put it on a line.
+  bool _staticInFlow(Node a) {
+    if (a['position'] != 'absolute' || _hidden(a) || _isSrHiddenInput(a)) return false;
+    if (!const ['top', 'right', 'bottom', 'left'].every((s) => a[s] == null || a[s] == 'auto')) return false;
+    // A share of the containing block's height needs that height, which the
+    // flow does not give the box: it stays in the containing block's Stack.
+    for (final s in const ['height', 'min-height', 'max-height']) {
+      final l = parseLen(a[s]);
+      if (l != null && l.keyword == null && l.share != null) return false;
+    }
+    final p = a.parent;
+    if (p == null || tagHooks.contains(p.tag) || !const {'block', 'list-item', 'flow-root'}.contains(_display(p))) {
+      return false;
+    }
+    final kids = [
+      for (final k in p.kids)
+        if (k is Node ? (_display(k) != 'none' && !_isSrHiddenInput(k)) : (k as Run).text.trim().isNotEmpty) k,
+    ];
+    final i = kids.indexOf(a);
+    bool inline(int j) => j >= 0 && j < kids.length && _inlineLike(kids[j]);
+    return !inline(i - 1) && !inline(i + 1);
+  }
+
+  /// [a] at its static position: a cell of no height in its parent's flow,
+  /// the box hanging from its top at the start, its top and left margins
+  /// moving it there as they would (CSS 2.1 10.3.7).
+  X _staticCell(Node a) {
+    _markPlaced(a);
+    _usesCssBox = true;
+    final w = _bb(a, 'width', horizontal: true), h = _bb(a, 'height', horizontal: false);
+    X child = _box(a, Ctx(Parent.stack, tightW: w?.isPx ?? false, tightH: h?.isPx ?? false));
+    double mpx(String s) {
+      final l = parseLen(a['margin-$s']);
+      return l == null || l.keyword != null ? 0 : l.px;
+    }
+
+    final ml = mpx('left'), mt = mpx('top');
+    if (ml != 0 || mt != 0) {
+      child = Call(
+        'Inset',
+        named: {
+          'insets': Call('EdgeInsets.only', named: {'left': ml == 0 ? null : nx(ml), 'top': mt == 0 ? null : nx(mt)}),
+          'child': child,
+        },
+      );
+    }
+    return Call(
+      'FlexCell',
+      named: {
+        'shrink': const Lit('0'),
+        'child': Call(
+          'SizedBox',
+          named: {
+            'height': const Lit('0'),
+            'child': Call(
+              'OverflowBox',
+              named: {
+                'alignment': const Lit('AlignmentDirectional.topStart'),
+                'minWidth': const Lit('0'),
+                'minHeight': const Lit('0'),
+                'maxHeight': const Lit('double.infinity'),
+                'child': child,
+              },
+            ),
+          },
+        ),
+      },
+    );
+  }
+
+  /// A block container: its text, or its block children stacked.
+  X? _flow(Node n, {bool tightW = false, bool tightH = false}) {
+    final inFlow = _inFlow(n);
+    if (inFlow.isEmpty || inFlow.every((k) => k is Run && k.text.trim().isEmpty)) {
+      if (!options.referenceOnly && _hasConditionalChildren(n)) {
+        return Call(
+          'Column',
+          named: {
+            'crossAxisAlignment': const Lit('CrossAxisAlignment.stretch'),
+            'children': ListX(const []),
+          },
+        );
+      }
+      return null;
+    }
+    // The boxes at their static position, in the document's order among the rest.
+    final statics = <Node>{};
+    void collectStatics(Node parent) {
+      for (final k in parent.kids) {
+        if (k is Node) {
+          if (_display(k) == 'contents') {
+            collectStatics(k);
+          } else if (_staticInFlow(k)) {
+            statics.add(k);
+          }
+        }
+      }
+    }
+
+    collectStatics(n);
+    final kids = <Kid>[];
+    if (statics.isEmpty) {
+      kids.addAll(inFlow);
+    } else {
+      final inFlowSet = inFlow.toSet();
+      void collectAll(Node parent) {
+        for (final k in parent.kids) {
+          if (k is Node && _display(k) == 'contents') {
+            collectAll(k);
+          } else if (inFlowSet.contains(k) || (k is Node && statics.contains(k))) {
+            kids.add(k);
+          }
+        }
+      }
+
+      collectAll(n);
+    }
+    if (_multiColumn(n, kids) case final columns?) return columns;
+    // A flow that places floats, or a plain block in one: css_box's FloatFlow.
+    if ((_nestedFlows[n] ?? false)) return _floatFlow(n, kids, nested: true);
+    if (n != page.root && _floatsIn(n)) return _floatFlow(n, kids, nested: false);
+    final blockAlign = _blockMainAlign(n);
+    if (kids.every(_inlineLike)) {
+      final p = n.parent;
+      if (p != null && _ownContext(n) && _floatsIn(p) && _simpleFloatLines(n)) return _floatParagraph(n, kids);
+      final inline = _text(n, kids);
+      if (blockAlign == null) return inline;
+      if (!options.referenceOnly &&
+          !_columnRtl(n) &&
+          !const {'safe end', 'safe center'}.contains(n['align-content'])) {
+        final h = _bb(n, 'height', horizontal: false);
+        final minH = parseLen(n['min-height']);
+        final autoH = !tightH && (h == null || h.isAuto) && (minH == null || minH.isAuto || minH.isZero);
+        if (autoH) return inline;
+        final t = n.text ?? _inheritedText(n);
+        final fits = h == null || !h.isPx || _lineHeightPx(t) <= h.px - (_padding(n) + _border(n)).v + 0.01;
+        if (fits && t['text-align'] != 'justify') {
+          final isCenter = blockAlign.code == 'MainAxisAlignment.center';
+          final alignName = switch (t['text-align'] ?? n['text-align']) {
+            'center' || '-webkit-center' => isCenter ? 'Alignment.center' : 'Alignment.bottomCenter',
+            'right' || 'end' || '-webkit-right' => isCenter ? 'Alignment.centerRight' : 'Alignment.bottomRight',
+            _ => isCenter ? 'Alignment.centerLeft' : 'Alignment.bottomLeft',
+          };
+          return Call(
+            'Align',
+            named: {
+              'alignment': Lit(alignName),
+              'heightFactor': tightH ? null : const Lit('1'),
+              'child': inline,
+            },
+          );
+        }
+      }
+      _usesCssBox = true;
+      return Call(
+        'FlexLine',
+        named: {
+          'direction': const Lit('Axis.vertical'),
+          'textDirection': _columnRtl(n) ? const Lit('TextDirection.rtl') : null,
+          'safeMainAxis': const {'safe end', 'safe center'}.contains(n['align-content']) ? const Lit('true') : null,
+          'mainAxisAlignment': blockAlign,
+          'children': ListX([Call('FlexCell', named: {'shrink': const Lit('0'), 'child': inline})]),
+        },
+      )..why = _flowWhy[n] == null ? 'a block flow' : 'a block flow: ${_flowWhy[n]}';
+    }
+    if (kids.any((k) => k is Node && _display(k) == 'inline-block')) stats.gap('inline-block in a block');
+    if (!options.referenceOnly || _allowChecked(n, 'flow', 'C-COL', 'FlexLine', 'Column')) {
+      if (_plainFlow(n, kids, tightW: tightW, tightH: tightH, blockAlign: blockAlign) case final column?) return column;
+    }
+    // Block children, each a cell of a column that stretches them: block
+    // flow without margin collapsing.
+    _usesCssBox = true;
+    final cells = <X>[];
+    var run = <Kid>[];
+
+    final margins = _flowMargins(n, kids);
+    void flush() {
+      if (run.any((k) => k is! Run || k.text.trim().isNotEmpty)) {
+        cells.add(Call('FlexCell', named: {'shrink': const Lit('0'), 'child': _text(n, run)}));
+      }
+      run = [];
+    }
+
+    for (final k in kids) {
+      if (_inlineLike(k)) {
+        run.add(k);
+        continue;
+      }
+      flush();
+      final kn = k as Node;
+      if (statics.contains(kn)) {
+        cells.add(_staticCell(kn));
+        continue;
+      }
+      if (_blockInFlow(kn)) {
+        final (top, bottom) = margins[kn]!;
+        cells.add(_cell(kn, row: false, block: true, vMargin: (top, bottom)));
+        continue;
+      }
+      final atomic = const {'inline-block', 'inline-flex', 'inline-grid', 'inline'}.contains(_display(kn));
+      String? along;
+      if (atomic) {
+        stats.gap('inline-level box in a block (one per line)');
+        along = switch ((n.text ?? _inheritedText(n))['text-align'] ?? n['text-align']) {
+          'center' || '-webkit-center' => 'center',
+          'right' || 'end' || '-webkit-right' => 'flex-end',
+          _ => 'flex-start',
+        };
+      }
+      cells.add(_cell(kn, row: false, block: true, alignSelf: along));
+    }
+    flush();
+    stats.flexLines++;
+    for (final c in cells) {
+      if (c is Call) c.why ??= _flowWhy[n] == null ? 'a block flow' : 'a block flow: ${_flowWhy[n]}';
+    }
+    return Call(
+      'FlexLine',
+      named: {
+        'direction': const Lit('Axis.vertical'),
+        // In rtl a block's children start at its right edge.
+        'textDirection': _columnRtl(n) ? const Lit('TextDirection.rtl') : null,
+        // `align-content` on a block container (css-align-3 5.4): the content
+        // as a whole moves down the box; a distribution falls back to `safe
+        // center` (space-around, space-evenly) or to `start` (space-between).
+        'safeMainAxis': const {'safe end', 'safe center'}.contains(n['align-content']) ? const Lit('true') : null,
+        'mainAxisAlignment': blockAlign,
+        'children': ListX(cells),
+      },
+    )..why = _flowWhy[n] == null ? 'a block flow' : 'a block flow: ${_flowWhy[n]}';
+  }
+
+  /// Block-container `align-content` (CSS Align 3 §5.4), plus Blink's HTML
+  /// §15.5.4 UA default (`button { -internal-align-content-block: center }`).
+  static Lit? _blockMainAlign(Node n) {
+    final raw = n['align-content'];
+    final ac = (raw == null || raw == 'normal') && n.tag == 'button' ? 'center' : raw;
+    return switch (ac) {
+      'center' || 'safe center' || 'unsafe center' || 'space-around' || 'space-evenly' => const Lit('MainAxisAlignment.center'),
+      'end' || 'flex-end' || 'safe end' || 'unsafe end' => const Lit('MainAxisAlignment.end'),
+      _ => null,
+    };
+  }
+
+  /// A multi-column container (css-multicol-1) whose in-flow children are
+  /// blocks that do not break: `break-inside: avoid`, or monolithic (a
+  /// replaced box, a box that clips; css-break-3 4.4). css_box's
+  /// `MultiColumn` balances them. The container is a formatting context of
+  /// its own (css-multicol-1 2), so margins collapse between its children
+  /// and not through it; the first child's top margin is the space above it.
+  X? _multiColumn(Node n, List<Kid> kids) {
+    final count = int.tryParse(n['column-count'] ?? '');
+    final width = px(n['column-width']);
+    if ((count == null || count < 2) && width == null) return null;
+    final pieces = <Node>[];
+    for (final k in kids) {
+      if (k is Run) {
+        if (k.text.trim().isEmpty) continue;
+        stats.gap('multi-column text');
+        return null;
+      }
+      final kn = k as Node;
+      final w = parseLen(kn['width']);
+      final whole =
+          const {'avoid', 'avoid-column'}.contains(kn['break-inside']) || _replacedTags.contains(kn.tag) || _clips(kn);
+      final fills = w == null || w.keyword == 'auto' || (w.share == 1 && w.px == 0 && w.vw == 0 && w.vh == 0);
+      if (!_blockInFlow(kn) || !whole || !fills || kn['margin-left'] == 'auto' || kn['margin-right'] == 'auto') {
+        stats.gap('multi-column flow that breaks');
+        return null;
+      }
+      pieces.add(kn);
+    }
+    if (pieces.isEmpty) return null;
+    _usesCssBox = true;
+    final t = n.text ?? _inheritedText(n);
+    final gap = (n['column-gap'] ?? 'normal') == 'normal' ? (px(t['font-size']) ?? 16) : (px(n['column-gap']) ?? 0);
+    return Call(
+      'MultiColumn',
+      named: {
+        'count': count == null || count < 1 ? null : Lit('$count'),
+        'width': width == null ? null : nx(width),
+        'gap': gap == 0 ? null : nx(gap),
+        'spaces': ListX([
+          for (final (i, k) in pieces.indexed)
+            nx(i == 0 ? _outer(k).$1 : _Margins._collapse([_outer(pieces[i - 1]).$2, _outer(k).$1])),
+        ]),
+        'end': _outer(pieces.last).$2 == 0 ? null : nx(_outer(pieces.last).$2),
+        'children': ListX([for (final k in pieces) _plainChild(k, 0, 0)]),
+      },
+    );
+  }
+
+  /// A block flow as a `Column` that stretches its children, where it lays
+  /// out as the FlexLine does: [n] is as tall as what is in it (a block of
+  /// `auto` height in a block flow, so nothing overflows the column), and
+  /// every child is a run of text or a block box of `auto` width with no
+  /// least or greatest width, no negative margin, nothing it clips, shrinks
+  /// or stacks -- or a box of `auto` width and a greatest one, both side
+  /// margins `auto` (CSS 2.1 10.3.3), which is a `Center` over its
+  /// `ConstrainedBox`. The margins, collapsed as the FlexLine has them, are
+  /// `Padding`. A column stands on its first child with a baseline and a
+  /// FlexLine on its first child, so a first child with none is a FlexLine's
+  /// where anything asks.
+  X? _plainFlow(Node n, List<Kid> kids, {bool tightW = false, bool tightH = false, Lit? blockAlign}) {
+    X? no(String why) {
+      _flowWhy[n] = why;
+      return null;
+    }
+
+    final aligned = !_contentTall(n) && !_stretchedFlow(n) && _alignedItem(n);
+    final shrinkWrapH = !options.referenceOnly && (_isAbs(n) || n['position'] == 'sticky');
+    final normalTall = _contentTall(n) || _stretchedFlow(n) || aligned;
+    if (!normalTall && (options.referenceOnly || blockAlign != null || _childShares(n))) {
+      return no(_tallWhy(n));
+    }
+    if (_childShares(n)) return no('a child with a percentage margin or padding');
+    final parts = <(List<Kid>?, Node?, double, double, bool)>[];
+    var run = <Kid>[];
+    final margins = _flowMargins(n, kids);
+    final hasNegMargin = margins.values.any((m) => m.$1 < 0 || m.$2 < 0);
+    void flush() {
+      if (run.any((k) => k is! Run || k.text.trim().isNotEmpty)) {
+        parts.add((run, null, 0, 0, false));
+      }
+      run = [];
+    }
+
+    for (final k in kids) {
+      if (_inlineLike(k)) {
+        run.add(k);
+        continue;
+      }
+      flush();
+      final kn = k as Node;
+      if (_blockInFlow(kn)) {
+        final (top, bottom) = margins[kn]!;
+        parts.add((null, kn, top, bottom, false));
+        continue;
+      }
+      // CSS 2.1 §9.2.1.1: a standalone inline-level box on its own line in a
+      // block flow is aligned horizontally by the parent's `text-align`.
+      final standaloneInline = !options.referenceOnly &&
+          normalTall &&
+          !_isAbs(kn) &&
+          const {'inline-block', 'inline-flex', 'inline-grid'}.contains(_display(kn)) &&
+          !_inClosedDetails(kn) &&
+          !_scrolls(kn) &&
+          !_compressible(kn) &&
+          kn['position'] != 'sticky' &&
+          !(_isPositioned(kn) && _z(kn) != 0);
+      if (standaloneInline) {
+        var badM = false;
+        for (final s in const ['left', 'top', 'right', 'bottom']) {
+          final ml = parseLen(kn['margin-$s']);
+          if (ml != null && (ml.keyword != null || ml.share != null || ml.px < 0)) badM = true;
+        }
+        final iw = parseLen(kn['width']);
+        if (!badM && (iw == null || iw.isAuto || iw.isFixed)) {
+          parts.add((null, kn, 0, 0, true));
+          continue;
+        }
+      }
+      return no(normalTall ? 'a child at its static position or of its own line' : _tallWhy(n));
+    }
+    flush();
+    if (parts.isEmpty) return null;
+
+    if (!options.referenceOnly &&
+        !identical(n, page.root) &&
+        !_hasConditionalChildren(n) &&
+        parts.length == 1 &&
+        parts.single.$2 != null &&
+        !parts.single.$5 &&
+        blockAlign == null) {
+      final (_, node0, top0, bottom0, _) = parts.single;
+      final node = node0!;
+      if (top0 == 0 &&
+          bottom0 == 0 &&
+          !_inClosedDetails(node) &&
+          !_scrolls(node) &&
+          node['position'] != 'sticky' &&
+          !(_isPositioned(node) && _z(node) != 0) &&
+          node['margin-left'] != 'auto' &&
+          node['margin-right'] != 'auto' &&
+          (node['max-width'] ?? 'none') == 'none' &&
+          (node['min-width'] ?? 'auto') == 'auto' &&
+          (node['max-height'] ?? 'none') == 'none' &&
+          (node['min-height'] ?? 'auto') == 'auto' &&
+          _marginEdges(node).isZero &&
+          (_borderBox(node) || (_padding(node) + _border(node)).isZero) &&
+          _statedRatio(node) == null &&
+          (node.tag != 'img' && node.tag != 'svg' || _isFullWidthShare(node))) {
+        final w = parseLen(node['width']);
+        final h = parseLen(node['height']);
+        final wFrac = w != null && w.keyword == null && w.share != null && w.px == 0 && !w.viewport && w.share! >= 0 && w.share! <= 1
+            ? w.share!
+            : null;
+        final hFrac = h != null && h.keyword == null && h.share != null && h.px == 0 && !h.viewport && h.share! >= 0 && h.share! <= 1
+            ? h.share!
+            : null;
+        final okW = wFrac != null ? tightW : (w == null || w.isAuto);
+        final nBoxH = _bb(n, 'height', horizontal: false);
+        final knownPxH = hFrac != null && nBoxH != null && nBoxH.isPx
+            ? math.max(0.0, nBoxH.px - (_padding(n) + _border(n)).v) * hFrac
+            : null;
+        // Inside a FlexLine, `_measureMain` probes dry layout with unbounded
+        // `maxHeight`, which crashes `Stack` if a child emits
+        // `FractionallySizedBox(heightFactor: ...)`. Resolve a definite pixel
+        // parent height to `SizedBox(height: ...)` instead, and only emit a
+        // bare `heightFactor` when a local aspect-ratio or non-FlexLine parent
+        // guarantees finite dry-layout height.
+        final parentFlexLine = n.parent != null && (_isFlexBox(n.parent!) || _display(n.parent!) == 'block');
+        final okH = hFrac != null
+            ? (knownPxH != null ||
+                _statedRatio(n) != null ||
+                (tightH && (hFrac == 1.0 || !parentFlexLine)))
+            : (h == null || h.isAuto || h.isFixed);
+        if ((wFrac != null || hFrac != null) && okW && okH) {
+          if ((wFrac == null || wFrac == 1.0) && hFrac == 1.0 && knownPxH == null) {
+            stats.plainFlows++;
+            return _box(node, const Ctx(Parent.column, tightW: true, tightH: true));
+          }
+          if ((wFrac != null && wFrac < 1.0) || (hFrac != null && (hFrac < 1.0 || knownPxH != null))) {
+            stats.plainFlows++;
+            X innerBox = _box(node, Ctx(Parent.column, tightW: wFrac != null || tightW, tightH: hFrac != null));
+            if (knownPxH != null) {
+              innerBox = Call('SizedBox', named: {'height': nx(knownPxH), 'child': innerBox});
+              if (wFrac == null || wFrac == 1.0) return innerBox;
+              return Call(
+                'FractionallySizedBox',
+                named: {
+                  'alignment': const Lit('Alignment.topLeft'),
+                  'widthFactor': nx(wFrac),
+                  'child': innerBox,
+                },
+              );
+            }
+            return Call(
+              'FractionallySizedBox',
+              named: {
+                'alignment': const Lit('Alignment.topLeft'),
+                'widthFactor': wFrac == null || wFrac == 1.0 ? null : nx(wFrac),
+                'heightFactor': hFrac == null ? null : nx(hFrac),
+                'child': innerBox,
+              },
+            );
+          }
+        }
+      }
+    }
+
+    if (!normalTall) {
+      // Single-child block container (e.g. aspect-ratio photo wrapper or
+      // fixed-height card): avoids FlexLine/FlexCell with zero RenderFlex
+      // overflow risk. Never rewrite the page root itself.
+      if (identical(n, page.root)) return no(_tallWhy(n));
+      if (parts.length != 1) {
+        // CSS 2.1 §10.6.3 & §11.1.1: a multi-child definite-height block flow
+        // stacks its children downward from top-left and lets overflow protrude
+        // past its bottom edge (clipped by parent ClipRect if overflow clips).
+        final hasDefiniteH = tightH || (_bb(n, 'height', horizontal: false)?.isFixed ?? false) || _statedRatio(n) != null;
+        if (!options.referenceOnly &&
+            hasDefiniteH &&
+            tightW &&
+            blockAlign == null &&
+            !(parts.first.$1 == null && _baselineAsked(n))) {
+          var okMulti = true;
+          for (final (partRun, kn, top, bottom, isInline) in parts) {
+            if (partRun == null && !isInline && _plainBlockWhy(kn!, top, bottom, hasNegMargin: hasNegMargin) != null) {
+              okMulti = false;
+              break;
+            }
+          }
+          if (okMulti) {
+            final ta = (n.text ?? _inheritedText(n))['text-align'] ?? n['text-align'];
+            final inlineAlign = switch (ta) {
+              'center' || '-webkit-center' => 'Alignment.topCenter',
+              'right' || 'end' || '-webkit-right' => 'Alignment.topRight',
+              _ => 'Alignment.topLeft',
+            };
+            X buildMultiPart((List<Kid>?, Node?, double, double, bool) p) {
+              final (partRun, kn, top, bottom, isInline) = p;
+              if (partRun != null) return _text(n, partRun);
+              if (isInline) {
+                return Call('Align', named: {'alignment': Lit(inlineAlign), 'child': _fitChild(kn!)});
+              }
+              return _plainChild(kn!, top, bottom);
+            }
+
+            stats.plainFlows++;
+            return Call(
+              'OverflowBox',
+              named: {
+                'alignment': const Lit('Alignment.topLeft'),
+                'minHeight': const Lit('0'),
+                'maxHeight': const Lit('double.infinity'),
+                'fit': const Lit('.deferToChild'),
+                'child': Call(
+                  'Column',
+                  named: {
+                    'mainAxisSize': const Lit('MainAxisSize.min'),
+                    'crossAxisAlignment': const Lit('CrossAxisAlignment.stretch'),
+                    'children': ListX([for (final p in parts) buildMultiPart(p)]),
+                  },
+                ),
+              },
+            );
+          }
+        }
+        return no(_tallWhy(n));
+      }
+      final (onlyRun, kn, top, bottom, _) = parts.single;
+      if (onlyRun != null) {
+        if (!tightW) return no(_tallWhy(n));
+        stats.plainFlows++;
+        final txt = _text(n, onlyRun);
+        return (tightH || _statedRatio(n) != null)
+            ? Call('Align', named: {'alignment': const Lit('Alignment.topLeft'), 'child': txt})
+            : txt;
+      }
+      final node = kn!;
+      final nodeMaxW = parseLen(node['max-width']);
+      final okNodeMaxW = nodeMaxW == null ||
+          nodeMaxW.keyword == 'none' ||
+          (!options.referenceOnly && nodeMaxW.share == 1 && nodeMaxW.px == 0 && !nodeMaxW.viewport);
+      if (top == 0 &&
+          bottom == 0 &&
+          _isFullHeightShare(node) &&
+          (tightH || _statedRatio(n) != null) &&
+          !_inClosedDetails(node) &&
+          !_scrolls(node) &&
+          node['position'] != 'sticky' &&
+          !(_isPositioned(node) && _z(node) != 0) &&
+          node['margin-left'] != 'auto' &&
+          node['margin-right'] != 'auto' &&
+          okNodeMaxW &&
+          (node['min-width'] ?? 'auto') == 'auto' &&
+          _marginEdges(node).isZero) {
+        final w = parseLen(node['width']);
+        if (w == null || w.isAuto || _isFullWidthShare(node)) {
+          stats.plainFlows++;
+          return _box(node, const Ctx(Parent.column, tightW: true, tightH: true));
+        }
+      }
+      if (!tightW || _centredMax(node)) return no(_tallWhy(n));
+      // Flutter's Align clamps a child taller than a fixed-height parent,
+      // whereas CSS overflow:visible lets it protrude (CSS 2.1 §11.1.1) and
+      // overflow:hidden/clip clips it via the outer box's ClipRect/ClipRRect.
+      final parentH = _bb(n, 'height', horizontal: false);
+      var needsSingleOverflow = _clips(n);
+      if (parentH != null && parentH.isPx) {
+        final roomH = parentH.px - (_padding(n) + _border(n)).v;
+        final childH = _bb(node, 'height', horizontal: false);
+        if (childH == null || !childH.isPx || childH.px + top + bottom > roomH + 0.01) {
+          needsSingleOverflow = true;
+        }
+      }
+      if (_plainBlockWhy(node, top, bottom, hasNegMargin: hasNegMargin) != null) return no(_tallWhy(n));
+      if (_baselineAsked(n)) return no('a baseline asked of it');
+      if (needsSingleOverflow) {
+        if (options.referenceOnly || !(tightH || (parentH != null && parentH.isFixed) || _statedRatio(n) != null)) {
+          return no(_tallWhy(n));
+        }
+        stats.plainFlows++;
+        return Call(
+          'OverflowBox',
+          named: {
+            'alignment': const Lit('Alignment.topLeft'),
+            'minHeight': const Lit('0'),
+            'maxHeight': const Lit('double.infinity'),
+            'fit': const Lit('.deferToChild'),
+            'child': _buildPlainChild(node, top, bottom, forceFillW: true),
+          },
+        );
+      }
+      stats.plainFlows++;
+      if (tightH || _statedRatio(n) != null) {
+        final built = _buildPlainChild(node, top, bottom, forceFillW: true);
+        if (built is Call &&
+            built.name == 'Align' &&
+            (built.named['alignment']?.render(true).startsWith('Alignment.top') ?? false)) {
+          return built;
+        }
+        return Call('Align', named: {'alignment': const Lit('Alignment.topLeft'), 'child': built});
+      }
+      return _plainChild(node, top, bottom);
+    }
+
+    for (final (partRun, kn, top, bottom, isInline) in parts) {
+      if (partRun == null && !isInline) {
+        if (_plainBlockWhy(kn!, top, bottom, hasNegMargin: hasNegMargin) case final why?) return no(why);
+      }
+    }
+    if (parts.first.$1 == null && _baselineAsked(n)) return no('a baseline asked of it');
+    final ta = (n.text ?? _inheritedText(n))['text-align'] ?? n['text-align'];
+    final inlineAlign = switch (ta) {
+      'center' || '-webkit-center' => 'Alignment.topCenter',
+      'right' || 'end' || '-webkit-right' => 'Alignment.topRight',
+      _ => 'Alignment.topLeft',
+    };
+    X buildPart((List<Kid>?, Node?, double, double, bool) p) {
+      final (partRun, kn, top, bottom, isInline) = p;
+      if (partRun != null) return _text(n, partRun);
+      if (isInline) {
+        return Call('Align', named: {'alignment': Lit(inlineAlign), 'child': _fitChild(kn!)});
+      }
+      return _plainChild(kn!, top, bottom);
+    }
+
+    stats.plainFlows++;
+    if (!options.referenceOnly &&
+        !_hasConditionalChildren(n) &&
+        parts.length == 1 &&
+        !aligned &&
+        !tightH &&
+        blockAlign == null) {
+      return buildPart(parts.single);
+    }
+    final pNode = n.parent;
+    final pAlign = (n['align-self'] == null || n['align-self'] == 'auto')
+        ? (pNode?['align-items'] ?? 'normal')
+        : n['align-self'];
+    final alignedInBoundedParent = !options.referenceOnly &&
+        !tightH &&
+        pNode != null &&
+        (const {'center', 'start', 'end', 'flex-start', 'flex-end', 'self-start', 'self-end'}.contains(pAlign) ||
+            n['margin-top'] == 'auto' ||
+            n['margin-bottom'] == 'auto');
+    return Call(
+      'Column',
+      named: {
+        'mainAxisSize': (aligned || shrinkWrapH || alignedInBoundedParent) ? const Lit('MainAxisSize.min') : null,
+        'crossAxisAlignment': const Lit('CrossAxisAlignment.stretch'),
+        'children': ListX([for (final p in parts) buildPart(p)]),
+      },
+    );
+  }
+
+  /// A flex column as tall as its items, or one that puts nothing in the
+  /// room past them ([_startColumnWhy]), as a `Column` with `spacing`: with
+  /// no free space to give there is nothing to grow, shrink or justify
+  /// (css-flexbox-1 9.7), so where every item has an `auto` basis and is a
+  /// plain column's child ([_plainBlockWhy]), with no auto margin, the column
+  /// lays out as the FlexLine does: its items stretched, or each at its
+  /// fit-content width where [align] does not stretch them ([_fitChild]).
+  X? _contentColumn(
+    Node n,
+    List<Kid> kids,
+    double gap, {
+    X? gapX,
+    String align = 'CrossAxisAlignment.stretch',
+    String justify = 'MainAxisAlignment.start',
+    bool tightH = false,
+  }) {
+    X? no(String why) {
+      _Flex._lineWhy[n] = 'a column: $why';
+      return null;
+    }
+
+    if (kids.isEmpty) return null;
+    final stretch = align == 'CrossAxisAlignment.stretch';
+    if (!stretch && !_columnAligns.contains(align)) return no('items not stretched');
+    final contentTall = _contentTall(n, flex: true);
+    final aligned = !contentTall && _alignedItem(n);
+    final shrinkWrapH = !options.referenceOnly && (_isAbs(n) || n['position'] == 'sticky');
+    final minH = parseLen(n['min-height']);
+    final noFreeSpaceGrow = !options.referenceOnly &&
+        contentTall &&
+        !tightH &&
+        (minH == null || minH.isZero || minH.isAuto);
+    final hasGrow = kids.any((k) => k is Node && (_num(k['flex-grow']) ?? 0) > 0);
+    final hasActiveGrow = hasGrow && !noFreeSpaceGrow;
+    final hasAutoTop = kids.any((k) => k is Node && k['margin-top'] == 'auto');
+    final hasAutoBottom = kids.any((k) => k is Node && k['margin-bottom'] == 'auto');
+    final hasActiveAutoTop = hasAutoTop && !noFreeSpaceGrow;
+    final hasActiveAutoBottom = hasAutoBottom && !noFreeSpaceGrow;
+    final hasFixedH = _bb(n, 'height', horizontal: false)?.isFixed ?? false;
+    // `tightH` is already gated on `ctx.parent != Parent.flexLine` in `_buildBox`,
+    // so when `tightH` is true the column's height is guaranteed finite and tight
+    // (fixed height, page root, or stretched inside a native Row/IntrinsicHeight).
+    final safeFlexH = tightH && (!options.referenceOnly || hasFixedH || identical(n, page.root));
+    // CSS Flexbox §9.7 / §4.5: a single-child definite-height flex column whose
+    // sole unshrinkable child grows (`flex-grow > 0`, `min-height: auto`) takes
+    // `max(innerHeight, contentHeight)` starting at `topLeft`. Flutter's
+    // `OverflowBox(maxHeight: double.infinity)` preserves `minHeight` from the
+    // parent while allowing vertical overflow past the container's bottom.
+    final singleOverflowGrow = !options.referenceOnly &&
+        safeFlexH &&
+        stretch &&
+        kids.length == 1 &&
+        kids.single is Node &&
+        justify == 'MainAxisAlignment.start' &&
+        !_baselineAsked(n) &&
+        !_childShares(n) &&
+        !_columnRtl(n) &&
+        () {
+          final kn = kids.single as Node;
+          final g = _num(kn['flex-grow']) ?? 0;
+          if (g <= 0 || noFreeSpaceGrow || _leastZero(kn, row: false)) return false;
+          final b = parseLen(kn['flex-basis']);
+          if (b != null && !b.isAuto && !(b.keyword == null && b.px == 0 && (b.share ?? 0) == 0 && !b.viewport)) {
+            return false;
+          }
+          final s = _Flex._bare(kn['align-self']);
+          if (s != null && s != 'auto' && s != 'normal' && s != 'stretch') return false;
+          if (_bb(kn, 'height', horizontal: false) != null || (kn['max-height'] ?? 'none') != 'none') return false;
+          for (final side in ['top', 'bottom']) {
+            final m = parseLen(kn['margin-$side']);
+            if (m != null && (m.keyword != null || m.share != null || m.px < 0)) return false;
+          }
+          return _plainBlockWhy(kn, 0, 0, flex: true) == null;
+        }();
+    if (singleOverflowGrow) {
+      final kn = kids.single as Node;
+      final mt = _pxOf(kn, 'margin-top');
+      final mb = _pxOf(kn, 'margin-bottom');
+      stats.plainFlows++;
+      return Call(
+        'OverflowBox',
+        named: {
+          'alignment': const Lit('Alignment.topLeft'),
+          'maxHeight': const Lit('double.infinity'),
+          'fit': const Lit('.deferToChild'),
+          'child': _plainChild(kn, mt, mb, tightH: false),
+        },
+      );
+    }
+    final canFlexGrow = !options.referenceOnly &&
+        safeFlexH &&
+        (hasActiveGrow || hasActiveAutoTop || hasActiveAutoBottom) &&
+        (!hasFixedH || _fixedColumnFits(n, kids, gap, skipGrowing: true));
+    final canFixedJustify =
+        !options.referenceOnly &&
+        safeFlexH &&
+        !hasActiveGrow &&
+        !hasActiveAutoTop &&
+        !hasActiveAutoBottom &&
+        _fixedColumnFits(n, kids, gap, fallbackMinH: minH != null && minH.isPx ? minH.px : null);
+    // Flutter's RenderFlex applies `constraints.minHeight` even with
+    // `MainAxisSize.min` (setting `mainAxisFreeSpace = max(0, minH - contentH)`),
+    // so an auto-height non-clipping flex column with a definite `min-height`
+    // and no growing/auto-margin items lowers directly to `Column` without
+    // requiring finite `maxHeight`.
+    final canMinHJustify =
+        !options.referenceOnly &&
+        !tightH &&
+        !hasFixedH &&
+        (parseLen(n['max-height'])?.keyword ?? 'none') == 'none' &&
+        !_clips(n) &&
+        !hasGrow &&
+        !hasAutoTop &&
+        !hasAutoBottom &&
+        minH != null &&
+        minH.isFixed &&
+        !minH.isZero &&
+        !_Flex._isSafe(n['justify-content']);
+    final startWhy = _startColumnWhy(
+      n,
+      kids,
+      allowJustify: !options.referenceOnly && !hasActiveGrow && !hasActiveAutoTop && !hasActiveAutoBottom,
+    );
+    bool unshrinkableColKid(Kid k) {
+      if (k is Run) return true;
+      final kn = k as Node;
+      if ((_num(kn['flex-shrink']) ?? 1) == 0) return true;
+      if (_leastZero(kn, row: false)) return false;
+      // CSS Flexbox §4.5: in a flex column, a non-clipping item with
+      // `min-height: auto` has automatic minimum height = min(specified, content),
+      // so without an explicit `min-height: 0` or clip it never shrinks below its
+      // natural height.
+      return (kn['max-height'] ?? 'none') == 'none';
+    }
+
+    final canOverflowCol = !options.referenceOnly &&
+        !contentTall &&
+        !aligned &&
+        !canFlexGrow &&
+        !canFixedJustify &&
+        !canMinHJustify &&
+        startWhy != null &&
+        !hasGrow &&
+        !hasAutoTop &&
+        !hasAutoBottom &&
+        (safeFlexH || hasFixedH) &&
+        !_Flex._isSafe(n['justify-content']) &&
+        const {'MainAxisAlignment.start', 'MainAxisAlignment.center', 'MainAxisAlignment.end'}.contains(justify) &&
+        kids.every(unshrinkableColKid);
+    if (!contentTall && !aligned && !canFlexGrow && !canFixedJustify && !canMinHJustify && !canOverflowCol) {
+      if (startWhy != null) {
+        return no(
+          'not as tall as its content: ${_tallWhy(n)}${startWhy == 'not in a flex row or a grid' ? '' : ': $startWhy'}',
+        );
+      }
+    }
+    if (_baselineAsked(n)) return no('a baseline asked of it');
+    if (_childShares(n)) return no('an item sized by a share');
+    if (_columnRtl(n)) return no('right to left');
+    final okMinH = !options.referenceOnly &&
+        ((justify == 'MainAxisAlignment.start' && !hasGrow && !hasAutoTop && !hasAutoBottom && !_clips(n)) ||
+            (safeFlexH && (canFlexGrow || canFixedJustify)) ||
+            canMinHJustify ||
+            canOverflowCol);
+    if (minH != null && !minH.isZero && !minH.isAuto && !okMinH) return no('a least height');
+    if ((n['row-gap'] ?? '').contains('%')) return no('a percentage gap');
+    final j = n['justify-content'];
+    if (canFlexGrow && j != null && !const {'normal', 'flex-start', 'start'}.contains(j)) {
+      return no('items justified');
+    }
+    final hasNegMargin = kids.any(
+      (k) =>
+          k is Node &&
+          ((parseLen(k['margin-top'])?.px ?? 0) < 0 || (parseLen(k['margin-bottom'])?.px ?? 0) < 0),
+    );
+    var promoteColStretch = false;
+    final colWidthBounded = !options.referenceOnly && _widthFromAbove(n, forLayout: true);
+    for (final k in kids) {
+      if (k is! Node) {
+        if (options.referenceOnly) return no('a run of text as an item');
+        continue;
+      }
+      final s = _Flex._bare(k['align-self']);
+      // Where the column does not stretch, an item's own `normal` or
+      // `stretch` does (css-align-3 6.1): a Column aligns all alike. In plain
+      // mode, a stretched Column (or bounded-width Column promoted to stretch)
+      // can align individual items via Align.
+      final ownAlign = stretch
+          ? s != null && s != 'auto' && s != 'normal' && s != 'stretch'
+          : s != null && s != 'auto';
+      final okSelfAlign = !options.referenceOnly &&
+          (stretch || colWidthBounded) &&
+          !_Flex._isSafe(k['align-self']) &&
+          const {'start', 'flex-start', 'center', 'end', 'flex-end'}.contains(s);
+      final okSelfStretch = !options.referenceOnly &&
+          !stretch &&
+          !_Flex._isSafe(k['align-self']) &&
+          (s == 'stretch' || s == 'normal') &&
+          colWidthBounded;
+      if (ownAlign && !okSelfAlign && !okSelfStretch) return no('an item aligned on its own');
+      if (!stretch && ownAlign && okSelfAlign) promoteColStretch = true;
+      final grow = _num(k['flex-grow']) ?? 0;
+      final b = parseLen(k['flex-basis']);
+      final zeroBasis = b != null && b.keyword == null && b.px == 0 && (b.share ?? 0) == 0 && !b.viewport;
+      // Under CSS Flexbox §9.7 & §7.2.3, an unconstrained auto-height column
+      // has zero free space, and a percentage `flex-basis` (e.g. `flex: 1` ->
+      // `0%`) resolves to `content` against an indefinite height, so
+      // `flex-grow > 0` distributes 0px.
+      final pctZeroBasis = !options.referenceOnly &&
+          b != null &&
+          b.share != null &&
+          b.px == 0 &&
+          !b.viewport &&
+          (_bb(k, 'height', horizontal: false)?.isAuto ?? true);
+      final inertGrow = grow > 0 && noFreeSpaceGrow && (b == null || b.isAuto || pctZeroBasis);
+      final activeGrowCount = kids.where((c) => c is Node && (_num(c['flex-grow']) ?? 0) > 0).length;
+      if (grow > 0 && !inertGrow) {
+        final emptySpacer = k.kids.every((c) => c is Run && c.text.trim().isEmpty) && (_padding(k) + _border(k)).v == 0;
+        final stretchedSingleGrow = !options.referenceOnly &&
+            activeGrowCount == 1 &&
+            _stretchedFlow(n, flex: true);
+        final okGrowMin = _leastZero(k, row: false) ||
+            (!options.referenceOnly &&
+                (stretchedSingleGrow || _fixedColumnFits(n, kids, gap, skipGrowing: emptySpacer)));
+        if (options.referenceOnly || !safeFlexH || !okGrowMin) return no('an item that grows');
+        if (grow != grow.roundToDouble()) return no('a fractional flex-grow');
+        // An Align wrapper around a fixed-width growing child would loosen its
+        // tight height from Expanded, unless its width matches the parent's.
+        final kw = parseLen(k['width']);
+        final kMaxW = parseLen(k['max-width']);
+        final pW = identical(n, page.root) ? null : _bb(n, 'width', horizontal: true);
+        final pRoomW = pW != null && pW.isPx ? pW.px - (_padding(n) + _border(n)).h : null;
+        final matchesParentW = kw != null && kw.isPx && pRoomW != null && (kw.px - pRoomW).abs() <= 0.01;
+        if ((kMaxW != null && kMaxW.isFixed) ||
+            (kw != null && kw.isFixed && !matchesParentW && !_isFullWidthShare(k))) {
+          return no('an item that grows');
+        }
+      }
+      if (b != null && !b.isAuto && !(grow > 0 && (inertGrow || zeroBasis))) return no('an item with a stated basis');
+      for (final side in ['top', 'bottom']) {
+        final m = parseLen(k['margin-$side']);
+        if (m != null && m.isAuto && !options.referenceOnly && (noFreeSpaceGrow || (safeFlexH && !hasActiveGrow))) {
+          continue;
+        }
+        if (m != null && (m.keyword != null || m.share != null || m.px < 0)) {
+          return no('an item with an auto, percentage or negative margin');
+        }
+      }
+      if (_plainBlockWhy(k, 0, 0, flex: true, hasNegMargin: hasNegMargin, growsTightH: !options.referenceOnly && safeFlexH && grow > 0 && !inertGrow) case final why?) {
+        return no(why);
+      }
+      // Auto side margins take a flex item's free space (8.1), which a
+      // Column does not give where it does not stretch.
+      if (!stretch && !okSelfStretch && _centredMax(k)) return no('an item centred by its margins');
+      // A fit-content width is never under the least content width
+      // (css-sizing-3 5.1), which an IntrinsicWidth under the column's room
+      // would cut: a line of rigid items is that wide. Block flow only, or
+      // fixed/inline-level/non-wrapping column or short flex items in plain mode.
+      final kd = _display(k);
+      final okUnstretched =
+          const {'block', 'flow-root', 'list-item'}.contains(kd) ||
+          (!options.referenceOnly &&
+              (k['flex-wrap'] ?? 'nowrap') == 'nowrap' &&
+              (const {'inline-block', 'inline-flex', 'inline-grid'}.contains(kd) ||
+                  (_bb(k, 'width', horizontal: true)?.isFixed ?? false) ||
+                  (kd == 'flex' &&
+                      (_columnFlex(k) ||
+                          _shortRigid(k) ||
+                          _estimatedRigidFit(
+                            k,
+                            [
+                              for (final ck in _inFlow(k))
+                                if (ck is Node || (ck as Run).text.trim().isNotEmpty) ck,
+                            ],
+                            _gap(k['column-gap']),
+                            maxLimit: 320.0,
+                          )))));
+      if (((!stretch && !okSelfStretch) || okSelfAlign) && !okUnstretched) {
+        return no('an item that may be wider than the column');
+      }
+    }
+    stats.plainFlows++;
+    final children = <X>[];
+    // CSS Flexbox §8.1: `row-gap` sits only between adjacent flex items, never
+    // between an item and an auto-margin `Spacer`. Flutter's `Column(spacing:)`
+    // adds spacing on both sides of `Spacer()`, inflating the minimum height by
+    // an extra `gap`, so emit explicit `SizedBox(height:)` gaps between items
+    // whenever any item carries `margin-top/bottom: auto`.
+    final explicitGap = !options.referenceOnly && (hasAutoTop || hasAutoBottom) && (gapX != null || gap != 0);
+    for (var i = 0; i < kids.length; i++) {
+      final k = kids[i];
+      if (explicitGap && i > 0) {
+        children.add(Call('SizedBox', named: {'height': gapX ?? nx(gap)}));
+      }
+      if (k is Run) {
+        children.add(_text(n, [k]));
+        continue;
+      }
+      final kn = k as Node;
+      final grow = _num(kn['flex-grow']) ?? 0;
+      final autoTop = !options.referenceOnly && safeFlexH && !hasActiveGrow && !noFreeSpaceGrow && kn['margin-top'] == 'auto';
+      final autoBottom = !options.referenceOnly && safeFlexH && !hasActiveGrow && !noFreeSpaceGrow && kn['margin-bottom'] == 'auto';
+      if (autoTop) children.add(Call('Spacer'));
+      final mt = (autoTop || (noFreeSpaceGrow && kn['margin-top'] == 'auto')) ? 0.0 : _pxOf(kn, 'margin-top');
+      final mb = (autoBottom || (noFreeSpaceGrow && kn['margin-bottom'] == 'auto')) ? 0.0 : _pxOf(kn, 'margin-bottom');
+      final fullShare = _isFullWidthShare(kn);
+      final growsTightH = !options.referenceOnly && safeFlexH && grow > 0 && !noFreeSpaceGrow;
+      final s = _Flex._bare(kn['align-self']);
+      final customSelfAlign = !options.referenceOnly &&
+          (stretch || promoteColStretch) &&
+          const {'start', 'flex-start', 'center', 'end', 'flex-end'}.contains(s);
+      final customSelfStretch = !options.referenceOnly && !stretch && (s == 'stretch' || s == 'normal');
+      X item;
+      if (customSelfAlign) {
+        final al = switch (s) {
+          'center' => 'Alignment.topCenter',
+          'end' || 'flex-end' => 'Alignment.topRight',
+          _ => 'Alignment.topLeft',
+        };
+        item = Call('Align', named: {'alignment': Lit(al), 'child': _fitChild(kn, top: mt, bottom: mb)});
+      } else if (promoteColStretch && !customSelfStretch && !fullShare) {
+        final al = switch (align) {
+          'CrossAxisAlignment.center' => 'Alignment.topCenter',
+          'CrossAxisAlignment.end' => 'Alignment.topRight',
+          _ => 'Alignment.topLeft',
+        };
+        item = Call('Align', named: {'alignment': Lit(al), 'child': _fitChild(kn, top: mt, bottom: mb)});
+      } else if (promoteColStretch && (customSelfStretch || fullShare)) {
+        item = _plainChild(kn, mt, mb, tightH: growsTightH);
+      } else if (customSelfStretch || (!options.referenceOnly && !stretch && fullShare)) {
+        item = Call(
+          'SizedBox',
+          named: {'width': const Lit('double.infinity'), 'child': _plainChild(kn, mt, mb, tightH: growsTightH)},
+        );
+      } else {
+        item = stretch ? _plainChild(kn, mt, mb, tightH: growsTightH) : _fitChild(kn, top: mt, bottom: mb);
+      }
+      if (growsTightH) {
+        item = Call('Expanded', named: {'flex': grow == 1 ? null : Lit('${grow.round()}'), 'child': item});
+      }
+      children.add(item);
+      if (autoBottom) children.add(Call('Spacer'));
+    }
+    if (!options.referenceOnly &&
+        children.length == 1 &&
+        stretch &&
+        !aligned &&
+        !tightH &&
+        _contentTall(n, flex: true) &&
+        justify == 'MainAxisAlignment.start') {
+      return children.single;
+    }
+    X col = Call(
+      'Column',
+      named: {
+        // Not stretched, it is as tall as its items, in more room.
+        'mainAxisSize': (aligned || shrinkWrapH || canMinHJustify || canOverflowCol) ? const Lit('MainAxisSize.min') : null,
+        'mainAxisAlignment': (justify == 'MainAxisAlignment.start' || aligned || canOverflowCol) ? null : Lit(justify),
+        'crossAxisAlignment': Lit(promoteColStretch ? 'CrossAxisAlignment.stretch' : align),
+        'spacing': explicitGap ? null : (gapX ?? (gap == 0 ? null : nx(gap))),
+        'children': ListX(children),
+      },
+    );
+    if (canOverflowCol) {
+      final vAl = switch (justify) {
+        'MainAxisAlignment.center' => 'Alignment.centerLeft',
+        'MainAxisAlignment.end' => 'Alignment.bottomLeft',
+        _ => 'Alignment.topLeft',
+      };
+      col = Call(
+        'OverflowBox',
+        named: {
+          'alignment': Lit(vAl),
+          'minHeight': const Lit('0'),
+          'maxHeight': const Lit('double.infinity'),
+          'fit': const Lit('.deferToChild'),
+          'child': col,
+        },
+      );
+    }
+    return col;
+  }
+
+  static const _columnAligns = {'CrossAxisAlignment.start', 'CrossAxisAlignment.center', 'CrossAxisAlignment.end'};
+
+  /// Conservative upper-bound height estimate for [k] when checking whether a
+  /// fixed-height flex column fits inside its definite height without overflow.
+  double? _estColumnItemHeight(Node k, {int depth = 0, double availW = 340.0}) {
+    if (depth > 10) return null;
+    final ch = _bb(k, 'height', horizontal: false);
+    if (ch != null && ch.isPx) return ch.px;
+    if (ch != null && !ch.isAuto) return null;
+    if (k.tag == 'svg') {
+      final sh = _svgSize(k).$2;
+      return sh > 0 ? sh + (_padding(k) + _border(k)).v : null;
+    }
+    final kw = _bb(k, 'width', horizontal: true);
+    final boxW = kw != null && kw.isPx ? kw.px : availW;
+    final innerW = math.max(120.0, boxW - (_padding(k) + _border(k)).h);
+    final th = _textHigh(k);
+    if (th != null) {
+      final txt = Emitter._textOf(k).trim();
+      if (_unbreakable(k) || txt.length <= 24) return th;
+      final t = k.text ?? _inheritedText(k);
+      final fs = px(t['font-size']) ?? 14;
+      final lh = _lineHeightPx(t);
+      final lines = ((txt.length * fs * 0.56) / innerW).ceil().clamp(1, 24);
+      return lines * lh + (_padding(k) + _border(k)).v;
+    }
+    final d = _display(k);
+    final frameV = (_padding(k) + _border(k)).v;
+    final flowKids = [
+      for (final c in _inFlow(k))
+        if (c is Node || (c as Run).text.trim().isNotEmpty) c,
+    ];
+    if (flowKids.isEmpty) return frameV;
+    // Inline-only block (e.g. `<p>About <span>$264</span> free until payday.</p>`):
+    // all children share one inline formatting context rather than stacking vertically.
+    if (flowKids.every((c) => c is Run || (_display(c as Node) == 'inline' && _inFlow(c).every((gc) => gc is Run)))) {
+      final txt = Emitter._textOf(k).trim();
+      final t = k.text ?? _inheritedText(k);
+      var fs = px(t['font-size']) ?? 14;
+      var lh = _lineHeightPx(t);
+      for (final c in flowKids) {
+        if (c is Node) {
+          final ct = c.text ?? _inheritedText(c);
+          fs = math.max(fs, px(ct['font-size']) ?? fs);
+          lh = math.max(lh, _lineHeightPx(ct));
+        }
+      }
+      if (_unbreakable(k) || txt.length <= 24) return lh + frameV;
+      final lines = ((txt.length * fs * 0.56) / innerW).ceil().clamp(1, 24);
+      return lines * lh + frameV;
+    }
+    double estRunH(Node host, String raw, double w) {
+      final txt = raw.trim();
+      final t = host.text ?? _inheritedText(host);
+      final lh = _lineHeightPx(t);
+      if (_unbreakable(host) || txt.length <= 24) return lh;
+      final fs = px(t['font-size']) ?? 14;
+      final lines = ((txt.length * fs * 0.56) / math.max(120.0, w)).ceil().clamp(1, 24);
+      return lines * lh;
+    }
+
+    if ((d == 'flex' || d == 'inline-flex') && !(k['flex-direction'] ?? 'row').startsWith('column')) {
+      if ((k['flex-wrap'] ?? 'nowrap') != 'nowrap') return null;
+      var maxH = 0.0;
+      var fixedSibW = _gap(k['column-gap']) * math.max(0, flowKids.length - 1);
+      var flexCount = 0;
+      for (final c in flowKids) {
+        if (c is Node) {
+          final cw = _bb(c, 'width', horizontal: true);
+          if (cw != null && cw.isPx) {
+            fixedSibW += cw.px + _pxOf(c, 'margin-left') + _pxOf(c, 'margin-right');
+            continue;
+          }
+          if (c.tag == 'svg') {
+            final sw = _svgSize(c).$1;
+            if (sw > 0) {
+              fixedSibW += sw + _pxOf(c, 'margin-left') + _pxOf(c, 'margin-right');
+              continue;
+            }
+          }
+        }
+        flexCount++;
+      }
+      final slotW = math.max(120.0, (innerW - fixedSibW) / math.max(1, flexCount));
+      for (final c in flowKids) {
+        if (c is Run) {
+          maxH = math.max(maxH, estRunH(k, c.text, slotW));
+        } else {
+          final cn = c as Node;
+          final h = _estColumnItemHeight(cn, depth: depth + 1, availW: slotW);
+          if (h == null) return null;
+          maxH = math.max(maxH, h + _pxOf(cn, 'margin-top') + _pxOf(cn, 'margin-bottom'));
+        }
+      }
+      return maxH + frameV;
+    }
+    if (d == 'grid' || d == 'inline-grid') {
+      final tracks = _Grid._plainGridTracks(k['grid-template-columns'], allowSingle: true);
+      final cols = tracks?.length ?? 1;
+      if (flowKids.every((c) => c is Node && (c['grid-row-start'] ?? 'auto') == 'auto' && (c['grid-column-start'] ?? 'auto') == 'auto')) {
+        final rowGap = _gap(k['row-gap']);
+        final slotW = math.max(120.0, (innerW - _gap(k['column-gap']) * math.max(0, cols - 1)) / cols);
+        var sumH = 0.0;
+        var rowCount = 0;
+        for (var i = 0; i < flowKids.length; i += cols) {
+          var rowMax = 0.0;
+          for (var j = i; j < math.min(flowKids.length, i + cols); j++) {
+            final cn = flowKids[j] as Node;
+            final h = _estColumnItemHeight(cn, depth: depth + 1, availW: slotW);
+            if (h == null) return null;
+            rowMax = math.max(rowMax, h + _pxOf(cn, 'margin-top') + _pxOf(cn, 'margin-bottom'));
+          }
+          sumH += rowMax;
+          rowCount++;
+        }
+        return sumH + rowGap * math.max(0, rowCount - 1) + frameV;
+      }
+    }
+    if (const {'block', 'flow-root', 'list-item', 'inline-block'}.contains(d) || _columnFlex(k)) {
+      if (_columnFlex(k) && (k['flex-wrap'] ?? 'nowrap') != 'nowrap') return null;
+      if (_floatsIn(k)) return null;
+      final rowGap = _columnFlex(k) ? _gap(k['row-gap']) : 0.0;
+      var sumH = rowGap * math.max(0, flowKids.length - 1);
+      for (final c in flowKids) {
+        if (c is Run) {
+          sumH += estRunH(k, c.text, innerW);
+        } else {
+          final cn = c as Node;
+          final childW = math.max(120.0, innerW - _pxOf(cn, 'margin-left') - _pxOf(cn, 'margin-right'));
+          final h = _estColumnItemHeight(cn, depth: depth + 1, availW: childW);
+          if (h == null) return null;
+          sumH += h + _pxOf(cn, 'margin-top') + _pxOf(cn, 'margin-bottom');
+        }
+      }
+      return sumH + frameV;
+    }
+    return null;
+  }
+
+  /// Conservative check that every item in a fixed-height flex column fits
+  /// within the container's inner height so `Column` cannot overflow.
+  bool _fixedColumnFits(Node n, List<Kid> kids, double gap, {double? fallbackMinH, bool skipGrowing = false}) {
+    final boxH = _bb(n, 'height', horizontal: false);
+    final double totalH;
+    if (boxH != null && boxH.isPx) {
+      totalH = boxH.px;
+    } else if (boxH != null && boxH.isFixed && boxH.viewport && boxH.vh > 0 && boxH.vw == 0) {
+      // Conservative mobile viewport height so `height: 100vh` app shells with
+      // growing content keep native `Column`.
+      totalH = boxH.px + boxH.vh * 667.0;
+    } else if (fallbackMinH != null && fallbackMinH > 0) {
+      totalH = fallbackMinH;
+    } else {
+      return false;
+    }
+    final roomH = totalH - (_padding(n) + _border(n)).v;
+    final boxW = _bb(n, 'width', horizontal: true);
+    final innerW = math.max(160.0, (boxW != null && boxW.isPx ? boxW.px : 360.0) - (_padding(n) + _border(n)).h);
+    var estH = gap * (kids.length - 1);
+    var allExplicitPx = true;
+    for (final k in kids) {
+      if (k is Run) {
+        final t = n.text ?? _inheritedText(n);
+        final txt = k.text.trim();
+        final lh = _lineHeightPx(t);
+        allExplicitPx = false;
+        if (_unbreakable(n) || txt.length <= 24) {
+          estH += lh;
+        } else {
+          final fs = px(t['font-size']) ?? 14;
+          final lines = ((txt.length * fs * 0.56) / innerW).ceil().clamp(1, 24);
+          estH += lines * lh;
+        }
+        continue;
+      }
+      final kn = k as Node;
+      if (skipGrowing && (_num(kn['flex-grow']) ?? 0) > 0) {
+        // A flex-grow spacer or zero-min-height growing item shrinks to 0 when
+        // non-growing siblings fill the fixed height; a non-zero min-height or
+        // unshrinkable growing item still contributes its minimum height.
+        final mh = _bb(kn, 'min-height', horizontal: false);
+        if (mh != null && mh.isPx) estH += mh.px;
+        estH += _pxOf(kn, 'margin-top') + _pxOf(kn, 'margin-bottom');
+        continue;
+      }
+      final ch = _bb(kn, 'height', horizontal: false);
+      final double? hPx;
+      if (ch != null && ch.isPx) {
+        hPx = ch.px;
+      } else if (_textHigh(kn) case final th? when _unbreakable(kn)) {
+        hPx = th;
+      } else {
+        allExplicitPx = false;
+        final childW = math.max(120.0, innerW - _pxOf(kn, 'margin-left') - _pxOf(kn, 'margin-right'));
+        hPx = _estColumnItemHeight(kn, availW: childW);
+      }
+      if (hPx == null) return false;
+      estH += hPx + _pxOf(kn, 'margin-top') + _pxOf(kn, 'margin-bottom');
+    }
+    return estH <= roomH + (allExplicitPx ? 0.01 : -4.0);
+  }
+
+  /// An item of a column that does not stretch it: as wide as its content
+  /// allows, its fit-content width (css-flexbox-1 9.4, css-sizing-3 5.1),
+  /// in its margins.
+  X _fitChild(Node k, {double? top, double? bottom}) {
+    X child = _box(k, const Ctx(Parent.column, tightW: true));
+    if (options.referenceOnly || !_contentWide(child)) {
+      child = Call('IntrinsicWidth', named: {'child': child});
+    }
+    final m = _marginEdges(k, top: top, bottom: bottom);
+    if (!m.isZero) {
+      child = Call(
+        'Padding',
+        named: {
+          'padding': _insets(m, prop: 'margin', of: k),
+          'child': child,
+        },
+      );
+    }
+    return child;
+  }
+
+  /// Why [n], a flex column in a flex row, grid, or growing flex column slot
+  /// that may make it taller than its content, does not lay its items out as a
+  /// `Column` does, or null where it does: it states no height of its own, no
+  /// item grows and they start at its top, so the room it has past them is left
+  /// empty below them (css-flexbox-1 9.7, 9.5). Its items are never pressed
+  /// shorter than their content, the least an item takes (4.5).
+  String? _startColumnWhy(Node n, List<Kid> kids, {bool allowJustify = false}) {
+    final p = n.parent;
+    if (p == null || identical(n, page.root)) return 'the page root';
+    final pd = _display(p);
+    final inRow = (pd == 'flex' || pd == 'inline-flex') && !(p['flex-direction'] ?? 'row').startsWith('column');
+    final growingInCol = !options.referenceOnly &&
+        _columnFlex(p) &&
+        (_num(n['flex-grow']) ?? 0) > 0 &&
+        !_clips(n) &&
+        (parseLen(n['min-height'])?.isAuto ?? true);
+    if (!inRow && !growingInCol && pd != 'grid' && pd != 'inline-grid') return 'not in a flex row or a grid';
+    if (_display(n) != 'flex' || !_blockInFlowItem(n)) return 'out of the flow';
+    // Only a stretched item is given its line's (or area's) height; one the
+    // parent aligns otherwise is as tall as its content, which a Column
+    // given that room would not be.
+    if (!growingInCol) {
+      final self = n['align-self'];
+      final along = self == null || self == 'auto' ? (p['align-items'] ?? 'normal') : self;
+      if (along != 'normal' && along != 'stretch') return 'not stretched';
+    }
+    if (n['margin-top'] == 'auto' || n['margin-bottom'] == 'auto') return 'an auto margin';
+    if (n['aspect-ratio'] != null && n['aspect-ratio'] != 'auto') return 'a ratio';
+    final h = _bb(n, 'height', horizontal: false);
+    if (h != null && !h.isAuto) return 'a stated height';
+    final mh = parseLen(n['max-height']);
+    if (mh != null && mh.keyword != 'none') return 'a greatest height';
+    final j = n['justify-content'];
+    if ((!allowJustify || growingInCol) && j != null && !const {'normal', 'flex-start', 'start'}.contains(j)) {
+      return 'items justified';
+    }
+    if (allowJustify && j != null && _Flex._isSafe(j)) return 'items justified';
+    if (!kids.every((k) => k is! Node || (_num(k['flex-grow']) ?? 0) == 0)) return 'an item that grows';
+    return null;
+  }
+
+  /// Whether [n], a block container that is a flex row's or a grid's item,
+  /// is stretched to a height its content fits in: the parent gives it its
+  /// line's or area's height, which is no less than its content's -- a grid
+  /// row sized by its items (css-grid-1 12.5), or the line of a flex row
+  /// that is as tall as its content ([_contentTall]), so as tall as its
+  /// tallest item (css-flexbox-1 9.4). The content starts at its top and
+  /// the room past it stays empty, as in a `Column`.
+  bool _stretchedFlow(Node n, {bool flex = false, bool grid = false}) {
+    final p = n.parent;
+    if (p == null || identical(n, page.root)) return false;
+    final shapes = flex
+        ? const {'flex'}
+        : grid
+        ? const {'grid'}
+        : const {'block', 'flow-root', 'list-item'};
+    if (!shapes.contains(_display(n))) return false;
+    if (!_blockInFlowItem(n) || _inClosedDetails(n)) return false;
+    final self = n['align-self'];
+    final along = self == null || self == 'auto' ? (p['align-items'] ?? 'normal') : self;
+    if (along != 'normal' && along != 'stretch') return false;
+    if (n['margin-top'] == 'auto' || n['margin-bottom'] == 'auto') return false;
+    if (n['aspect-ratio'] != null && n['aspect-ratio'] != 'auto') return false;
+    final h = _bb(n, 'height', horizontal: false);
+    if (h != null && !h.isAuto) return false;
+    final mh = parseLen(n['max-height']);
+    if (mh != null && mh.keyword != 'none') return false;
+    final ac = n['align-content'];
+    if (ac != null && ac != 'normal' && ac != 'start' && ac != 'flex-start') return false;
+    return _roomFits(p);
+  }
+
+  /// Whether [p], a grid or a flex row, gives each item a height its
+  /// content fits in: a grid whose rows are sized by their items (css-grid-1
+  /// 12.5), or a flex row that wraps or is as tall as its content, whose
+  /// line is as tall as its tallest item (css-flexbox-1 9.4).
+  bool _roomFits(Node p) {
+    final pd = _display(p);
+    if (pd == 'grid' || pd == 'inline-grid') {
+      bool sized(String? v) =>
+          v == null ||
+          v == 'none' ||
+          v.split(RegExp(r'\s+')).every((t) => const {'auto', 'min-content', 'max-content', ''}.contains(t));
+      return sized(p['grid-template-rows']) && sized(p['grid-auto-rows']);
+    }
+    if (pd != 'flex' && pd != 'inline-flex') return false;
+    if ((p['flex-direction'] ?? 'row').startsWith('column')) return false;
+    final pmh = parseLen(p['max-height']);
+    if (pmh != null && pmh.keyword != 'none') return false;
+    // CSS Flexbox §4.5: a flex row with auto height and max-height: none never
+    // shrinks shorter than its items' cross-axis height unless it scrolls
+    // vertically or is itself compressed by a fixed-height ancestor.
+    final gp = p.parent;
+    final uncompressedClip = _clips(p) &&
+        !_scrollsOn(p, 'y') &&
+        gp != null &&
+        (const {'block', 'flow-root', 'list-item'}.contains(_display(gp)) ||
+            (_columnFlex(gp) && ((_num(p['flex-shrink']) ?? 1) == 0 || _contentTall(gp, flex: true))));
+    final autoHeightRow = !options.referenceOnly &&
+        (_bb(p, 'height', horizontal: false)?.isAuto ?? true) &&
+        (!_clips(p) || uncompressedClip) &&
+        !(parseLen(p['min-height'])?.isZero ?? false) &&
+        (!_isAbs(p) || (p['top'] ?? 'auto') == 'auto' || (p['bottom'] ?? 'auto') == 'auto');
+    return p['flex-wrap'] == 'wrap' ||
+        _contentTall(p, flex: true) ||
+        autoHeightRow ||
+        (!options.referenceOnly && (_stretchedFlow(p, flex: true) || _alignedItem(p)));
+  }
+
+  /// Whether [n], an item of a grid or a flex row ([_roomFits]) that aligns
+  /// it at its start, centre or end rather than stretching it, is as tall
+  /// as its content: its height is `auto`, which there is its fit-content
+  /// height (css-align-3 6.1, css-flexbox-1 9.4), placed in its row or line.
+  bool _alignedItem(Node n) {
+    final p = n.parent;
+    if (p == null || identical(n, page.root)) return false;
+    if (!_blockInFlowItem(n) || _inClosedDetails(n)) return false;
+    final self = n['align-self'];
+    final along = self == null || self == 'auto' ? (p['align-items'] ?? 'normal') : self;
+    if (!const {
+      'start',
+      'end',
+      'center',
+      'flex-start',
+      'flex-end',
+      'self-start',
+      'self-end',
+      'baseline',
+      'first baseline',
+      'last baseline',
+    }.contains(along)) {
+      return false;
+    }
+    if (n['aspect-ratio'] != null && n['aspect-ratio'] != 'auto') return false;
+    final h = _bb(n, 'height', horizontal: false);
+    if (h != null && !h.isAuto) return false;
+    final mh = parseLen(n['max-height']);
+    if (mh != null && mh.keyword != 'none') return false;
+    if (_roomFits(p)) return true;
+    // A fixed-height flex row still fits a non-stretched auto-height flex
+    // column whose conservative child heights + gaps fit inside the row's
+    // inner height without clipping or overflowing.
+    if (!options.referenceOnly && _columnFlex(n)) {
+      final pd = _display(p);
+      final pBoxH = _bb(p, 'height', horizontal: false);
+      if ((pd == 'flex' || pd == 'inline-flex') &&
+          !(p['flex-direction'] ?? 'row').startsWith('column') &&
+          pBoxH != null &&
+          pBoxH.isPx &&
+          (parseLen(p['max-height'])?.keyword ?? 'none') == 'none') {
+        final roomH = pBoxH.px - (_padding(p) + _border(p)).v - (_padding(n) + _border(n)).v - _pxOf(n, 'margin-top') - _pxOf(n, 'margin-bottom');
+        final kids = [
+          for (final k in _inFlow(n))
+            if (k is Node || (k as Run).text.trim().isNotEmpty) k,
+        ];
+        final rowGap = _gap(n['row-gap']);
+        var estH = rowGap * math.max(0, kids.length - 1);
+        var ok = kids.isNotEmpty && roomH > 0;
+        for (final k in kids) {
+          if (!ok) break;
+          if (k is! Node) {
+            ok = false;
+            break;
+          }
+          final ch = _bb(k, 'height', horizontal: false);
+          final hPx = ch != null && ch.isPx ? ch.px : _estColumnItemHeight(k);
+          if (hPx == null) {
+            ok = false;
+            break;
+          }
+          estH += hPx + _pxOf(k, 'margin-top') + _pxOf(k, 'margin-bottom');
+        }
+        if (ok && estH + 2.0 <= roomH) return true;
+      }
+    }
+    return false;
+  }
+
+  /// Whether [n] is an item in its parent's flow: not out of it, not stuck.
+  bool _blockInFlowItem(Node n) => !const {'absolute', 'fixed', 'sticky'}.contains(n['position']);
+
+  /// A block box of a plain column: a `Center` over its greatest width
+  /// where its side margins are `auto`, its margins a `Padding`.
+  X _plainChild(Node k, double top, double bottom, {bool tightH = false}) {
+    if (_bandCaches == null) return _buildPlainChild(k, top, bottom, tightH: tightH);
+    return _cachedBox(k, (top, bottom, tightH, _useNode?.id), () => _buildPlainChild(k, top, bottom, tightH: tightH));
+  }
+
+  X _buildPlainChild(Node k, double top, double bottom, {bool forceFillW = false, bool tightH = false}) {
+    final centred = _centredMax(k);
+    final w = parseLen(k['width']), maxW = parseLen(k['max-width']);
+    final fullShare = w != null && w.share == 1 && w.px == 0 && !w.viewport;
+    final pctShare = !options.referenceOnly && w != null && w.share != null && w.share! > 0 && w.share! < 1 && w.px == 0 && !w.viewport;
+    final fitW = !options.referenceOnly && w != null && (w.keyword == 'fit-content' || w.keyword == '-webkit-fit-content');
+    final hasMaxW = maxW != null && maxW.isFixed;
+    final intrinsicReplacedW =
+        !options.referenceOnly &&
+        (k.tag == 'icon' ||
+            ((k.tag == 'svg' || k.tag == 'img') &&
+                (w == null || w.isAuto) &&
+                (k.tag == 'svg' ? _svgAttrSize(k, attrsOnly: true).$1 != null : _natural[k]?.$1 != null)));
+    final pW = (k.parent == null || identical(k.parent, page.root)) ? null : _bb(k.parent!, 'width', horizontal: true);
+    final pRoomW = pW != null && pW.isPx ? pW.px - (_padding(k.parent!) + _border(k.parent!)).h : null;
+    final matchesParentW = tightH &&
+        !centred &&
+        !(maxW != null && maxW.isFixed) &&
+        w != null &&
+        w.isPx &&
+        pRoomW != null &&
+        (w.px - pRoomW).abs() <= 0.01;
+    final hasFixedW = !centred && !matchesParentW && !pctShare && (hasMaxW || fitW || (!fullShare && w != null && w.isFixed) || intrinsicReplacedW);
+    final alignRight = (hasFixedW || pctShare) && k['margin-left'] == 'auto' && k['margin-right'] != 'auto';
+    final alignCenter = (hasFixedW || pctShare) && k['margin-left'] == 'auto' && k['margin-right'] == 'auto';
+    final overflowsParentW = !options.referenceOnly &&
+        hasFixedW &&
+        !tightH &&
+        !hasMaxW &&
+        !fitW &&
+        w != null &&
+        w.isPx &&
+        (() {
+          final room = pRoomW ?? _ancestorRoomW(k, allowRootFloor: true);
+          return room == null ? w.px > 240 : w.px > room + 0.01;
+        })();
+    // Plain undecorated left-aligned blocks with `max-width` and `width: auto`
+    // do not need `SizedBox(width: double.infinity)`, which would break
+    // `RenderConstrainedBox.computeMaxIntrinsicHeight` inside `IntrinsicHeight`.
+    final kTa = (k.text ?? _inheritedText(k))['text-align'] ?? k['text-align'] ?? 'start';
+    final plainMaxWText = !options.referenceOnly &&
+        hasMaxW &&
+        !centred &&
+        !alignCenter &&
+        !alignRight &&
+        (w == null || w.isAuto) &&
+        const {'block', 'flow-root', 'list-item'}.contains(_display(k)) &&
+        const {'start', 'left', '-webkit-left'}.contains(kTa) &&
+        !_paints(k, true).$2 &&
+        k.elementKids.every((c) => _display(c) == 'inline');
+    X child = _box(
+      k,
+      Ctx(
+        Parent.column,
+        tightW: pctShare || (!forceFillW && !centred && !hasFixedW),
+        tightH: tightH,
+        fillW: !pctShare &&
+            (forceFillW ||
+                centred ||
+                (hasFixedW && !fitW && !intrinsicReplacedW && !plainMaxWText && (w == null || w.isAuto || fullShare))),
+      ),
+    );
+    if (pctShare) {
+      child = Call(
+        'FractionallySizedBox',
+        named: {
+          'alignment': Lit(alignCenter ? 'Alignment.topCenter' : (alignRight ? 'Alignment.topRight' : 'Alignment.topLeft')),
+          'widthFactor': nx(w.share!),
+          'child': child,
+        },
+      );
+    } else if (overflowsParentW) {
+      child = Call(
+        'OverflowBox',
+        named: {
+          'alignment': Lit(alignCenter ? 'Alignment.topCenter' : (alignRight ? 'Alignment.topRight' : 'Alignment.topLeft')),
+          'minWidth': const Lit('0'),
+          'maxWidth': const Lit('double.infinity'),
+          'fit': const Lit('.deferToChild'),
+          'child': child,
+        },
+      );
+    } else if (centred || alignCenter) {
+      child = Call('Center', named: {'child': child});
+    } else if (hasFixedW) {
+      child = Call(
+        'Align',
+        named: {'alignment': Lit(alignRight ? 'Alignment.topRight' : 'Alignment.topLeft'), 'child': child},
+      );
+    }
+    final m = (!options.referenceOnly && _inClosedDetails(k))
+        ? Edges.zero
+        : _marginEdges(k, top: top, bottom: bottom, skipHorizontal: centred || alignCenter || alignRight);
+    if (!m.isZero) {
+      child = Call(
+        'Padding',
+        named: {
+          'padding': _insets(m, prop: 'margin', of: k),
+          'child': child,
+        },
+      );
+    }
+    return child;
+  }
+
+  /// `max-width` and `margin: 0 auto` on a box of `auto` (or `100%` in plain
+  /// mode) width.
+  bool _centredMax(Node k) {
+    final maxW = _bb(k, 'max-width', horizontal: true);
+    final w = parseLen(k['width']), minW = parseLen(k['min-width']);
+    final okW = w == null || w.isAuto || (!options.referenceOnly && _isFullWidthShare(k));
+    return k['margin-left'] == 'auto' &&
+        k['margin-right'] == 'auto' &&
+        maxW != null &&
+        maxW.isFixed &&
+        okW &&
+        (minW == null || minW.isZero || minW.isAuto);
+  }
+
+  static const _replacedTags = {
+    'img', 'svg', 'video', 'canvas', 'iframe', 'picture', 'object', 'embed', 'input', 'select', 'textarea', //
+    'button', ...tagHooks,
+  };
+
+  /// Why [k], a block box in block flow, is no plain column's child (see
+  /// [_plainFlow]), or null where it is one.
+  String? _plainBlockWhy(
+    Node k,
+    double top,
+    double bottom, {
+    bool flex = false,
+    bool hasNegMargin = false,
+    bool growsTightH = false,
+  }) {
+    if (_inClosedDetails(k) && (options.referenceOnly || (flex && _gap(k.parent?['row-gap']) != 0))) {
+      return 'an item in closed details';
+    }
+    if (_compressible(k) && (options.referenceOnly || !_isFullWidthShare(k))) {
+      return 'a picture of a percentage width';
+    }
+    if (_scrolls(k) &&
+        (options.referenceOnly ||
+            (!growsTightH && _scrollsOn(k, 'y') && !(_bb(k, 'height', horizontal: false)?.isFixed ?? false)))) {
+      return 'an item that clips';
+    }
+    if (k['position'] == 'sticky' ||
+        (_isPositioned(k) &&
+            _z(k) != 0 &&
+            (options.referenceOnly || hasNegMargin || (_absAt[k] ?? const []).isNotEmpty))) {
+      return 'a sticky or stacked item';
+    }
+    if (options.referenceOnly && (_replacedTags.contains(k.tag) || _controlLine(k) != null)) {
+      return 'a replaced item or control';
+    }
+    final parentW =
+        (k.parent == null || identical(k.parent, page.root)) ? null : _bb(k.parent!, 'width', horizontal: true);
+    final parentRoomW = parentW != null && parentW.isPx
+        ? parentW.px - (_padding(k.parent!) + _border(k.parent!)).h
+        : (options.referenceOnly ? null : _ancestorRoomW(k, allowRootFloor: true));
+    bool fitsColW(double px) => parentRoomW == null ? px <= 240 : px <= parentRoomW + 0.01;
+    final repW = _bb(k, 'width', horizontal: true);
+    final repMaxW = parseLen(k['max-width']);
+    final svgAttrW = k.tag == 'svg' ? _svgAttrSize(k, attrsOnly: true).$1 : null;
+    final okPlainReplaced = tagHooks.contains(k.tag) ||
+        ((k.tag == 'img' || k.tag == 'svg') &&
+            (_isFullWidthShare(k) ||
+                (repW != null &&
+                    repW.isFixed &&
+                    (!repW.isPx ||
+                        fitsColW(repW.px) ||
+                        (!growsTightH && (repMaxW == null || repMaxW.keyword == 'none')))) ||
+                (svgAttrW != null && fitsColW(svgAttrW))));
+    if (!options.referenceOnly &&
+        _replacedTags.contains(k.tag) &&
+        k.tag != 'button' &&
+        _controlLine(k) == null &&
+        !okPlainReplaced) {
+      return 'a replaced item or control';
+    }
+    if (top < 0 || bottom < 0) return 'a negative margin';
+    if (!_centredMax(k)) {
+      final w = parseLen(k['width']), minW = parseLen(k['min-width']), maxW = parseLen(k['max-width']);
+      final fullShare = w != null && w.share == 1 && w.px == 0 && !w.viewport;
+      final pctShare = w != null && w.share != null && w.share! > 0 && w.share! < 1 && w.px == 0 && !w.viewport && (maxW == null || maxW.keyword == 'none');
+      final fitW = !options.referenceOnly && w != null && (w.keyword == 'fit-content' || w.keyword == '-webkit-fit-content');
+      final okFixedW = !options.referenceOnly &&
+          ((w != null && w.isFixed && (!w.isPx || fitsColW(w.px) || (!growsTightH && (maxW == null || maxW.keyword == 'none')))) ||
+              fullShare ||
+              pctShare ||
+              fitW);
+      final fullMaxShare = maxW != null && maxW.share == 1 && maxW.px == 0 && !maxW.viewport;
+      final okMaxW = !options.referenceOnly && maxW != null && (maxW.isFixed || fullMaxShare);
+      if (w != null && !w.isAuto && !okFixedW) return 'an item of a stated width';
+      if (minW != null && !minW.isZero && !minW.isAuto) return 'an item with a least width';
+      if (maxW != null && maxW.keyword != 'none' && !okMaxW) return 'an item with a greatest width';
+      final hasW = okFixedW || (maxW != null && maxW.isFixed);
+      for (final s in ['left', 'right']) {
+        final m = parseLen(k['margin-$s']);
+        if (m != null && m.isAuto && hasW && !options.referenceOnly) continue;
+        if (m != null && (m.keyword != null || m.share != null || m.px < 0)) {
+          return 'an item with an auto, percentage or negative side margin';
+        }
+      }
+    }
+    final h = _bb(k, 'height', horizontal: false);
+    final frameV = (_padding(k) + _border(k)).v;
+    final fitContentH = !options.referenceOnly &&
+        h != null &&
+        (h.keyword == 'fit-content' || h.keyword == '-webkit-fit-content');
+    final pctHeightIndefinite = !options.referenceOnly &&
+        !growsTightH &&
+        h != null &&
+        h.share != null &&
+        !h.viewport &&
+        k.parent != null &&
+        _contentTall(k.parent!, flex: _columnFlex(k.parent!));
+    final okHeight =
+        h == null ||
+        h.isAuto ||
+        fitContentH ||
+        pctHeightIndefinite ||
+        (h.isPx && h.px >= frameV) ||
+        (!options.referenceOnly && h.isFixed && h.viewport);
+    if (!okHeight) return 'an item of a height not in px';
+    for (final p in ['min-height', 'max-height']) {
+      final l = _bb(k, p, horizontal: false);
+      if (l != null && l.keyword == null && !l.isFixed) return 'an item with a least or greatest height not fixed';
+    }
+    return null;
+  }
+
+  static final _flowWhy = Expando<String>('why a block flow is a FlexLine');
+
+  /// Why [n] is not as tall as what is in it ([_contentTall]), for the
+  /// emit stats; it reads as [_contentTall] does.
+  String _tallWhy(Node n) {
+    final p = n.parent;
+    if (p == null || identical(n, page.root)) return 'the page root';
+    if (n['aspect-ratio'] != null && n['aspect-ratio'] != 'auto') return 'a ratio';
+    if (_columnFlex(p)) {
+      if ((_num(n['flex-grow']) ?? 0) != 0) return 'an item a flex column grows';
+      if (_clips(n)) return 'an item of a flex column that clips';
+      final b = parseLen(n['flex-basis']);
+      if (b != null && !b.isAuto) return 'an item of a flex column with a basis';
+      final mh = n['min-height'];
+      if (mh != null && mh != 'auto') return 'an item of a flex column with a least height';
+    } else {
+      final d = _display(p);
+      if (d == 'flex' || d == 'inline-flex') return 'an item of a flex row';
+      if (d == 'grid' || d == 'inline-grid') return 'a grid item';
+      if (!const {'block', 'flow-root', 'list-item', 'inline-block', 'table-cell'}.contains(d)) return 'in a $d';
+    }
+    if (_replacedTags.contains(p.tag) || _controlLine(p) != null) return 'in a control';
+    if (!_blockInFlow(n)) return 'out of the flow';
+    if (n['position'] == 'sticky') return 'sticky';
+    if (_inClosedDetails(n)) return 'in closed details';
+    final h = _bb(n, 'height', horizontal: false);
+    if (h != null && !h.isAuto) return 'a stated height';
+    return 'a greatest height';
+  }
+
+  /// Whether [n] is as tall as what is in it: a block of `auto` height and
+  /// no greatest one, in its parent's block flow, which lays it out at its
+  /// content's height (or its least height, which is more).
+  bool _contentTall(Node n, {bool flex = false, bool grid = false}) {
+    final p = n.parent;
+    if (p == null || identical(n, page.root)) {
+      if (!options.referenceOnly &&
+          !grid &&
+          identical(n, page.root) &&
+          !_isFrameRoot &&
+          _plainDocRoot(n, allowFixed: !_elements.any((e) => e['position'] == 'sticky' && !_hidden(e)))) {
+        final rh = _bb(n, 'height', horizontal: false);
+        if (rh == null || rh.isAuto) return true;
+      }
+      return false;
+    }
+    // A ratio gives the height from the width.
+    if (n['aspect-ratio'] != null && n['aspect-ratio'] != 'auto') return false;
+    final shapes = flex
+        ? const {'flex'}
+        : grid
+        ? const {'grid'}
+        : const {'block', 'flow-root', 'list-item'};
+    if (!shapes.contains(_display(n))) return false;
+    if (_inClosedDetails(n)) return false;
+    final h = _bb(n, 'height', horizontal: false);
+    final fitContentH = !options.referenceOnly &&
+        h != null &&
+        (h.keyword == 'fit-content' || h.keyword == '-webkit-fit-content');
+    final pctHeightIndefinite = !options.referenceOnly &&
+        h != null &&
+        h.share != null &&
+        !h.viewport &&
+        !_isAbs(n) &&
+        _contentTall(p, flex: _columnFlex(p));
+    if (h != null && !h.isAuto && !fitContentH && !pctHeightIndefinite) return false;
+    final mh = parseLen(n['max-height']);
+    if (mh != null && mh.keyword != 'none') return false;
+    if (!options.referenceOnly && _isAbs(n)) {
+      // Out-of-flow box (popover, dropdown, tooltip) with auto height and at
+      // most one vertical inset is shrink-to-fit vertically (CSS 2.1 §10.6.4).
+      final hasTop = n['top'] != null && n['top'] != 'auto';
+      final hasBottom = n['bottom'] != null && n['bottom'] != 'auto';
+      if (hasTop && hasBottom) return false;
+      final w = _bb(n, 'width', horizontal: true);
+      final hasL = n['left'] != null && n['left'] != 'auto';
+      final hasR = n['right'] != null && n['right'] != 'auto';
+      return (w != null && w.isFixed) || (hasL && hasR);
+    }
+    if (_columnFlex(p)) {
+      // A flex column's item that does not grow, with no basis, no least
+      // height and nothing it clips, is as tall as its content: it shrinks no
+      // further than its automatic minimum, which is its content's height
+      // (css-flexbox-1 4.5, 9.7). When the parent column itself has auto height
+      // (no negative free space), a clipped item never shrinks either.
+      if ((_num(n['flex-grow']) ?? 0) != 0 ||
+          n['aspect-ratio'] != null ||
+          (_clips(n) &&
+              (options.referenceOnly ||
+                  _scrollsOn(n, 'y') ||
+                  ((_num(n['flex-shrink']) ?? 1) != 0 &&
+                      !_contentTall(p, flex: true) &&
+                      !_stretchedFlow(p, flex: true) &&
+                      !_alignedItem(p) &&
+                      !_fixedColumnFits(
+                        p,
+                        [
+                          for (final pk in _inFlow(p))
+                            if (pk is Node || (pk as Run).text.trim().isNotEmpty) pk,
+                        ],
+                        _gap(p['row-gap']),
+                      ))))) {
+        return false;
+      }
+      final b = parseLen(n['flex-basis']);
+      if (b != null && !b.isAuto) return false;
+      final mh = n['min-height'];
+      if (mh != null && mh != 'auto') return false;
+    } else if (!const {'block', 'flow-root', 'list-item', 'inline-block', 'table-cell'}.contains(_display(p))) {
+      // A 1-column auto-row CSS Grid stacks each item in its own auto-height row
+      // (CSS Grid §11.5), so an auto-height item has no cross-row sibling stretch.
+      final singleColAutoGrid = !options.referenceOnly &&
+          _display(p) == 'grid' &&
+          (p['grid-template-areas'] ?? 'none') == 'none' &&
+          ((p['grid-auto-flow'] ?? 'row').trim().startsWith('row') || (p['grid-auto-flow'] ?? '').trim() == 'dense') &&
+          const {'none', 'auto'}.contains((p['grid-template-rows'] ?? 'none').trim()) &&
+          (p['grid-auto-rows'] ?? 'auto').trim() == 'auto' &&
+          (const {'none', 'auto', '1fr', 'minmax(0px, 1fr)', 'minmax(0, 1fr)'}.contains((p['grid-template-columns'] ?? 'none').trim()) ||
+              (_Grid._plainGridTracks(p['grid-template-columns'], allowSingle: true)?.length == 1));
+      if (!singleColAutoGrid) return false;
+    }
+    final okButtonParent = !options.referenceOnly && p.tag == 'button' && _controlLine(p) == null && (_bb(p, 'height', horizontal: false)?.isAuto ?? true);
+    if ((_replacedTags.contains(p.tag) && !okButtonParent) || _controlLine(p) != null) return false;
+    if (!_blockInFlow(n)) return false;
+    if (options.referenceOnly && n['position'] == 'sticky') return false;
+    return true;
+  }
+
+  /// A flex column, not reversed, that sets nothing on a baseline: its
+  /// first baseline is its first item's (css-flexbox-1 8.5).
+  bool _columnFlex(Node p) {
+    final d = _display(p), dir = p['flex-direction'] ?? 'row';
+    if ((d != 'flex' && d != 'inline-flex') || !dir.startsWith('column') || dir.endsWith('-reverse')) return false;
+    if ((p['align-items'] ?? '').contains('baseline')) return false;
+    return !p.elementKids.any((k) => (k['align-self'] ?? '').contains('baseline'));
+  }
+
+  /// Whether a box's first baseline may be asked of [n]'s: [n] is first in
+  /// each block flow up to a parent that is no block flow of its own (a
+  /// flex or grid line, a table, a line of text), which may stand on it.
+  bool _baselineAsked(Node n) {
+    for (var c = n; ;) {
+      final p = c.parent;
+      if (p == null) return false;
+      final d = _display(p);
+      // A flex row or grid that sets nothing on a baseline asks none of its
+      // items; its own first baseline is its first item's (css-flexbox-1
+      // 8.5, css-grid-1 11.8), asked only where its parent asks for it.
+      final quiet = (d == 'flex' || d == 'grid') && !_alignsBaseline(p);
+      if (!const {'block', 'flow-root', 'list-item'}.contains(d) && !_columnFlex(p) && !quiet) return true;
+      final first = _inFlow(p).where((k) => k is! Run || k.text.trim().isNotEmpty).firstOrNull;
+      if (!identical(first, c)) return false;
+      c = p;
+    }
+  }
+
+  /// Whether [p] sets any of its items on a baseline.
+  bool _alignsBaseline(Node p) =>
+      (p['align-items'] ?? '').contains('baseline') ||
+      (p['justify-items'] ?? '').contains('baseline') ||
+      p.elementKids.any(
+        (k) => (k['align-self'] ?? '').contains('baseline') || (k['justify-self'] ?? '').contains('baseline'),
+      );
+
+  /// Whether [n]'s block children are laid out from the right: [n]'s own
+  /// direction, but for an inline box laid out as a block because it holds
+  /// one (CSS 2.1 9.2.1.1) its block container's. Its children are in that
+  /// container's anonymous block boxes, which inherit from the container,
+  /// and a block's over-constrained margins follow its containing block's
+  /// direction (10.3.3), not the inline's.
+  bool _columnRtl(Node n) {
+    var c = n;
+    for (Node? p = c.parent; p != null; p = c.parent) {
+      if ((c['display'] ?? 'inline') != 'inline' || c.pseudo != null || _isAbs(c) || _isFlexBox(p)) break;
+      c = p;
+    }
+    return _rtl(c);
+  }
+
+  /// Whether the element's `direction` is rtl. It is inherited
+  /// (css-writing-modes-4 2.1), and page.json states it only where it is set,
+  /// so the nearest element that states it decides.
+  bool _rtl(Node n) {
+    for (Node? p = n; p != null; p = p.parent) {
+      final d = p['direction'];
+      if (d != null) return d == 'rtl';
+    }
+    return false;
+  }
+
+  // ---------------------------------------------------------------- floats
+
+  /// Whether [k] starts a block formatting context of its own as a child of a
+  /// flow (CSS 2.1 9.4.1): a float, a box that clips, one that is not a plain
+  /// block, one whose layout or paint is contained.
+  bool _ownContext(Node k) {
+    if (_floated(k) || _isAbs(k) || _clips(k)) return true;
+    if (!const {'block', 'list-item'}.contains(_display(k))) return true;
+    final c = k['contain'] ?? '';
+    return c.contains('layout') || c.contains('paint') || c == 'strict' || c == 'content';
+  }
+
+  // An extension holds no fields: what it keeps per box hangs off the box.
+  static final _floatsInCache = Expando<bool>('floatsIn');
+
+  /// Whether [k] floats: `float` applies to the box [k] generates, and one
+  /// with `display: contents` generates none (css-display-3 2.5).
+  bool _floated(Node k) => (k['float'] ?? 'none') != 'none' && k['display'] != 'contents';
+
+  /// Whether [n]'s formatting context places floats that a [FloatFlow] lays
+  /// out: a float is a child of [n], or of a plain block in it (CSS 2.1 9.5),
+  /// and no line there comes after one or shares a run with one. Lines a
+  /// float shortens are a `FloatText`'s, which is not emitted, so such a
+  /// context keeps the column.
+  bool _floatsIn(Node n) =>
+      _hasFloats && (_floatsInCache[n] ??= _floatPlaced(n) && (!_linesBesideFloats(n) || _simpleFloatLines(n)));
+
+  bool _floatPlaced(Node n) =>
+      _inFlow(n).any((k) => k is Node && (_floated(k) || (!_ownContext(k) && _floatPlaced(k))));
+
+  /// Whether a line in [n]'s formatting context, through the plain blocks in
+  /// it, comes after a float or stands in the run a float is in.
+  bool _linesBesideFloats(Node n) {
+    bool line(Kid k) => k is Run ? k.text.trim().isNotEmpty : _inlineLike(k) && !_floated(k as Node);
+    var afterFloat = false;
+    bool walk(Node b) {
+      final kids = _inFlow(b);
+      final lines = kids.any(line);
+      for (final k in kids) {
+        if (k is Node && _floated(k)) {
+          if (lines) return true;
+          afterFloat = true;
+        } else if (line(k)) {
+          if (afterFloat) return true;
+        } else if (k is Node && !_ownContext(k) && walk(k)) {
+          return true;
+        }
+      }
+      return false;
+    }
+
+    return walk(n);
+  }
+
+  // FloatText handles a plain paragraph and hard breaks, including floats
+  // anchored between words. In plain mode, it also handles inline elements
+  // (styled TextSpans and atomic inline-block/inline-flex/img/svg WidgetSpans)
+  // so rich editorial paragraphs wrap cleanly beside CSS floats.
+  bool _simpleFloatLines(Node n) {
+    final t = n.text ?? _inheritedText(n);
+    if ((t['white-space'] ?? 'normal') != 'normal' || (t['text-transform'] ?? 'none') != 'none') return false;
+    return _inFlow(n).every(
+      (k) =>
+          k is Run ||
+          k is Node &&
+              (_floated(k) ||
+                  k.tag == 'br' ||
+                  (!options.referenceOnly && _inlineLike(k)) ||
+                  (!_inlineLike(k) && (_ownContext(k) || _simpleFloatLines(k)))),
+    );
+  }
+
+  X _floatParagraph(Node n, List<Kid> run) {
+    final t = n.text ?? _inheritedText(n);
+    final hasInlineNode = !options.referenceOnly && run.any((k) => k is Node && k.tag != 'br' && !_floated(k));
+    final X spanExpr;
+    final bool hasEmoji;
+    if (!hasInlineNode) {
+      final buffer = StringBuffer();
+      var spaced = true;
+      for (final k in run) {
+        if (k is Run) {
+          var part = k.text.replaceAll(RegExp(r'[ \n\r\t\f]+'), ' ');
+          if (spaced && part.startsWith(' ')) part = part.substring(1);
+          if (part.isEmpty) continue;
+          buffer.write(part);
+          spaced = part.endsWith(' ');
+        } else if ((k as Node).tag == 'br') {
+          buffer.write('\n');
+          spaced = true;
+        } else {
+          buffer.write('\uFFFC');
+        }
+      }
+      // Out-of-flow anchors do not preserve a collapsible space at the end
+      // of a line. Keep their order while removing that space (CSS Text 3 §4.1).
+      final text = buffer.toString().replaceAllMapped(RegExp(r' [ \uFFFC]*(?=\n|$)'), (m) => m[0]!.replaceAll(' ', ''));
+      hasEmoji = _Text._emoji.hasMatch(text);
+      spanExpr = Call('TextSpan', named: {'text': Lit(str(text))});
+    } else {
+      var spaced = true;
+      var foundEmoji = false;
+      List<X> buildSpans(List<Kid> items, Map<String, String> parentT, Node parentNode) {
+        final out = <X>[];
+        for (final k in items) {
+          if (k is Run) {
+            var part = k.text.replaceAll(RegExp(r'[ \n\r\t\f]+'), ' ');
+            if (spaced && part.startsWith(' ')) part = part.substring(1);
+            if (part.isEmpty) continue;
+            spaced = part.endsWith(' ');
+            if (_Text._emoji.hasMatch(part)) foundEmoji = true;
+            out.add(Call('TextSpan', named: {'text': Lit(str(part))}));
+            continue;
+          }
+          final kn = k as Node;
+          if (kn.tag == 'br') {
+            out.add(Call('TextSpan', named: {'text': Lit(str('\n'))}));
+            spaced = true;
+            continue;
+          }
+          if (_floated(kn)) {
+            out.add(Call('TextSpan', named: {'text': Lit(str('\uFFFC'))}));
+            continue;
+          }
+          if (_atomic(kn)) {
+            X child = _box(kn, const Ctx(Parent.row));
+            if (!_contentWide(child)) child = Call('IntrinsicWidth', named: {'child': child});
+            final m = _marginEdges(kn);
+            if (!m.isZero) child = _pad(m, child);
+            final va = kn['vertical-align'] ?? 'baseline';
+            final (pa, _, _, pxh) = _fontBox(parentT);
+            var align = 'PlaceholderAlignment.baseline';
+            if (va == 'middle') {
+              final halfX = double.parse(((pxh ?? (px(parentT['font-size']) ?? 16) / 2) / 2).toStringAsFixed(3));
+              child = Call('MiddleBaseline', named: {'over': nx(halfX), 'child': child});
+            } else if (va == 'text-top') {
+              child = Call('TopBaseline', named: {'at': nx(pa), 'child': child});
+            } else if (va == 'top') {
+              align = 'PlaceholderAlignment.top';
+            } else if (va == 'bottom' || va == 'text-bottom') {
+              align = 'PlaceholderAlignment.bottom';
+            }
+            out.add(
+              Call(
+                'WidgetSpan',
+                named: {
+                  'alignment': Lit(align),
+                  'baseline': align == 'PlaceholderAlignment.baseline' ? const Lit('TextBaseline.alphabetic') : null,
+                  'child': child,
+                },
+              ),
+            );
+            spaced = false;
+            continue;
+          }
+          // Inline element (`<span>`, `<a>`, `<mark>`, `<code>`, etc.): preserve
+          // style deltas and box frames (`InlineFrameSpan` + `edgeSpan`) across
+          // wrapped lines.
+          final kt = kn.text ?? parentT;
+          final kidsOut = buildSpans(_inFlow(kn), kt, kn);
+          if (kidsOut.isEmpty) continue;
+          final prevUse = _useNode;
+          _useNode = kn;
+          final Tok? styleTok;
+          final Call? dec;
+          final Edges pad = _padding(kn), bor = _border(kn), mar = _marginEdges(kn);
+          try {
+            styleTok = _spanStyle(kt, parentT, foundEmoji, node: kn, parentNode: parentNode);
+            final bgRaw = kn['background-color'];
+            final bgArgb = bgRaw == null ? null : cssColor(bgRaw);
+            final hasBg = bgArgb != null && (bgArgb >>> 24) > 0;
+            final (radius, rounded) = _radius(kn);
+            final border = bor.isZero ? null : _borderX(kn, bor, rounded);
+            dec = hasBg || border != null
+                ? Call(
+                    'BoxDecoration',
+                    named: {
+                      'color': hasBg ? _asProp('background-color', () => _paintColor(kn, bgRaw!)) : null,
+                      'border': border,
+                      'borderRadius': radius,
+                    },
+                  )
+                : null;
+          } finally {
+            _useNode = prevUse;
+          }
+          final leadEdge = mar.l + bor.l + pad.l;
+          final trailEdge = mar.r + bor.r + pad.r;
+          if (dec != null) {
+            final (ka, kd, _, _) = _fontBox(kt);
+            final vert = Edges(0, pad.t + bor.t, 0, pad.b + bor.b);
+            final horizMar = Edges(mar.l, 0, mar.r, 0);
+            final frameKids = <X>[
+              if (leadEdge > 0) Call('edgeSpan', pos: [nx(leadEdge)], ctorConst: false),
+              ...kidsOut,
+              if (trailEdge > 0) Call('edgeSpan', pos: [nx(trailEdge)], ctorConst: false),
+            ];
+            out.add(
+              Call(
+                'InlineFrameSpan',
+                named: {
+                  'decoration': dec,
+                  'insets': vert.isZero ? null : _insets(vert, of: kn),
+                  'margin': horizMar.isZero ? null : _insets(horizMar, prop: 'margin', of: kn),
+                  'ascent': nx(ka),
+                  'descent': nx(kd),
+                  'style': styleTok,
+                  'children': ListX(frameKids),
+                },
+              )..sourceNode = kn,
+            );
+          } else if (leadEdge > 0 || trailEdge > 0) {
+            out.add(
+              Call(
+                'TextSpan',
+                named: {
+                  'style': styleTok,
+                  'children': ListX([
+                    if (leadEdge > 0) Call('edgeSpan', pos: [nx(leadEdge)], ctorConst: false),
+                    ...kidsOut,
+                    if (trailEdge > 0) Call('edgeSpan', pos: [nx(trailEdge)], ctorConst: false),
+                  ]),
+                },
+              )..sourceNode = kn,
+            );
+          } else if (kidsOut.length == 1 &&
+              kidsOut.single is Call &&
+              (kidsOut.single as Call).name == 'TextSpan' &&
+              (kidsOut.single as Call).named['style'] == null &&
+              (kidsOut.single as Call).named['children'] == null) {
+            final single = kidsOut.single as Call;
+            out.add(Call('TextSpan', named: {'text': single.named['text'], 'style': styleTok})..sourceNode = kn);
+          } else {
+            out.add(Call('TextSpan', named: {'style': styleTok, 'children': ListX(kidsOut)})..sourceNode = kn);
+          }
+        }
+        return out;
+      }
+
+      final built = buildSpans(run, t, n);
+      // Strip trailing collapsible space on the final text span.
+      if (built.isNotEmpty && built.last is Call) {
+        final last = built.last as Call;
+        if (last.name == 'TextSpan' && last.named['text'] is Lit && last.named['children'] == null) {
+          final raw = (last.named['text'] as Lit).code;
+          if (raw.endsWith(" '") || raw.endsWith(' "')) {
+            final trimmed = raw.substring(0, raw.length - 2) + raw[raw.length - 1];
+            built[built.length - 1] = Call('TextSpan', named: {...last.named, 'text': Lit(trimmed)});
+          }
+        }
+      }
+      hasEmoji = foundEmoji;
+      spanExpr = Call('TextSpan', named: {'children': ListX(built)});
+    }
+    final (a, d, _, _) = _fontBox(t);
+    final line = _lineHeightPx(t);
+    return Call(
+      'FloatText',
+      pos: [spanExpr],
+      named: {
+        'style': _textStyle(t, emoji: hasEmoji, node: options.referenceOnly ? null : n),
+        'lineHeight': nx(line),
+        'ascent': nx(a + ((line - a - d) / 2).floorToDouble()),
+        'textDirection': _rtl(n) ? const Lit('TextDirection.rtl') : null,
+        'textAlign': switch (t['text-align']) {
+          'center' => const Lit('TextAlign.center'),
+          'end' => const Lit('TextAlign.end'),
+          'right' => const Lit('TextAlign.right'),
+          'justify' => const Lit('TextAlign.justify'),
+          _ => null,
+        },
+      },
+    );
+  }
+
+  /// Plain blocks laid out by the FloatFlow above them, as flows nested in it.
+  static final _nestedFlows = Expando<bool>('nestedFlow');
+
+  /// A block container whose formatting context places floats, as a css_box
+  /// FloatFlow: the floats taken out of the stack, clearance, the room a
+  /// context of its own finds beside them, and the margins that collapse
+  /// between the blocks, through empty ones and through the blocks nested in it.
+  X _floatFlow(Node n, List<Kid> kids, {required bool nested}) {
+    _usesCssBox = true;
+    final slots = <X>[];
+    var run = <Kid>[];
+    final simple = _simpleFloatLines(n);
+    void flush() {
+      final words = run.any(
+        (k) => k is Run ? k.text.trim().isNotEmpty : (options.referenceOnly ? (k as Node).tag == 'br' : !_floated(k as Node)),
+      );
+      if (simple && words) {
+        slots.add(Call('FloatSlot', named: {'child': _floatParagraph(n, run)}));
+        for (final k in run.whereType<Node>().where(_floated)) {
+          slots.add(_floatSlot(k, onLine: true));
+        }
+      } else if (simple) {
+        for (final k in run.whereType<Node>().where(_floated)) {
+          slots.add(_floatSlot(k));
+        }
+      } else if (run.any((k) => k is! Run || k.text.trim().isNotEmpty)) {
+        slots.add(Call('FloatSlot', named: {'child': _text(n, run)}));
+      }
+      run = [];
+    }
+
+    // At the root of a context the first and last blocks' margins that
+    // collapse with the box's own are the box's ([_edgeChild]).
+    final first = nested ? null : _edgeChild(n, true), last = nested ? null : _edgeChild(n, false);
+    for (final k in kids) {
+      if (k is Run || (k is Node && (_floated(k) ? simple : _inlineLike(k)))) {
+        run.add(k);
+        continue;
+      }
+      flush();
+      slots.add(_floatSlot(k as Node, dropTop: k == first, dropBottom: k == last));
+    }
+    flush();
+    return Call('FloatFlow', named: {'nested': nested ? const Lit('true') : null, 'children': ListX(slots)});
+  }
+
+  /// One child of a FloatFlow: how it floats or clears, its sizes and its
+  /// margins, which the flow places and collapses rather than the child.
+  X _floatSlot(Node c, {bool dropTop = false, bool dropBottom = false, bool onLine = false}) {
+    final side = switch (c['float']) {
+      'left' || 'inline-start' => 'FloatSide.left',
+      'right' || 'inline-end' => 'FloatSide.right',
+      _ => null,
+    };
+    final clear = switch (c['clear']) {
+      'left' || 'inline-start' => 'FloatClear.left',
+      'right' || 'inline-end' => 'FloatClear.right',
+      'both' => 'FloatClear.both',
+      _ => null,
+    };
+    final own = side == null && _ownContext(c);
+    if (side == null && !own && (_simpleFloatLines(c) || _inFlow(c).any((k) => k is Node && !_inlineLike(k)))) {
+      _nestedFlows[c] = true;
+    }
+    final keyword = switch (c['width']) {
+      'min-content' => 'FloatWidth.minContent',
+      'max-content' => 'FloatWidth.maxContent',
+      'fit-content' || '-webkit-fit-content' => 'FloatWidth.fitContent',
+      'stretch' || '-webkit-fill-available' => 'FloatWidth.stretch',
+      _ => null,
+    };
+    // A length is the border box; a share is of the flow's content width,
+    // the child's content box under `content-box` (FloatSlot.contentBox).
+    (X?, X?) size(String p, bool horizontal) {
+      final raw = parseLen(c[p]);
+      if (raw == null || raw.keyword != null) return (null, null);
+      if (raw.share != null) return (raw.px == 0 ? null : nx(raw.px), nx(raw.share!));
+      final b = _bb(c, p, horizontal: horizontal);
+      return (b == null || !b.isFixed ? null : _lenX(b), null);
+    }
+
+    final (w, wf) = size('width', true);
+    final (h, hf) = size('height', false);
+    final (minW, minWf) = size('min-width', true);
+    final (maxW, maxWf) = size('max-width', true);
+    final (minH, minHf) = size('min-height', false);
+    final (maxH, maxHf) = size('max-height', false);
+    Len? m(String s) => parseLen(c['margin-$s']);
+    double mpx(Len? l) => l == null || l.keyword != null ? 0 : l.px;
+    double msh(Len? l) => l == null || l.keyword != null ? 0 : (l.share ?? 0);
+    final ml = m('left'), mt = m('top'), mr = m('right'), mb = m('bottom');
+    final margin = Edges(mpx(ml), dropTop ? 0 : mpx(mt), mpx(mr), dropBottom ? 0 : mpx(mb));
+    final share = Edges(msh(ml), dropTop ? 0 : msh(mt), msh(mr), dropBottom ? 0 : msh(mb));
+    final frame = _padding(c) + _border(c);
+    final anyShare = [wf, hf, minWf, maxWf, minHf, maxHf].any((x) => x != null);
+    return Call(
+      'FloatSlot',
+      named: {
+        'float': side == null ? null : Lit(side),
+        'onLine': onLine ? const Lit('true') : null,
+        'clear': clear == null ? null : Lit(clear),
+        'bfc': own ? const Lit('true') : null,
+        'width': keyword == null ? w : null,
+        'widthFraction': keyword == null ? wf : null,
+        'widthKeyword': keyword == null ? null : Lit(keyword),
+        'height': h,
+        'heightFraction': hf,
+        'minWidth': minW,
+        'maxWidth': maxW,
+        'minHeight': minH,
+        'maxHeight': maxH,
+        'minWidthFraction': minWf,
+        'maxWidthFraction': maxWf,
+        'minHeightFraction': minHf,
+        'maxHeightFraction': maxHf,
+        'margin': margin.isZero ? null : _insets(margin, prop: 'margin', of: c),
+        'marginShare': share.isZero
+            ? null
+            : Call('EdgeInsets.fromLTRB', pos: [nx(share.l), nx(share.t), nx(share.r), nx(share.b)]),
+        'autoLeft': (ml?.isAuto ?? false) ? const Lit('true') : null,
+        'autoRight': (mr?.isAuto ?? false) ? const Lit('true') : null,
+        'contentBox': anyShare && !_borderBox(c) ? const Lit('true') : null,
+        'frame': frame.isZero ? null : _insets(frame, prop: 'frame', of: c),
+        'lifted': _isPositioned(c) ? const Lit('true') : null,
+        'child': _box(c, const Ctx(Parent.flexLine, tightW: true, tightH: true)),
+      },
+    );
+  }
+}

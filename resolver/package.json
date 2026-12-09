@@ -1,0 +1,14 @@
+{
+  "name": "h2f-resolver",
+  "private": true,
+  "type": "module",
+  "scripts": {
+    "resolve": "bun src/cli.ts",
+    "validate": "bun src/validate.ts"
+  },
+  "dependencies": {
+    "jpeg-js": "^0.4.4",
+    "playwright-core": "^1.65.1",
+    "pngjs": "^7.0.0"
+  }
+}

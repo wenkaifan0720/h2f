@@ -1,0 +1,92 @@
+[
+  {
+    "group": "space",
+    "id": "tab-length",
+    "development_path": "css/css-text/tab-size/tab-size-length-001.html",
+    "path": "tab-length.html"
+  },
+  {
+    "group": "space",
+    "id": "preserve-breaks",
+    "development_path": "css/css-text/white-space/white-space-collapse-preserve-breaks-001.xht",
+    "path": "preserve-breaks.html"
+  },
+  {
+    "group": "space",
+    "id": "nested-white-space",
+    "development_path": "css/css-text/white-space/white-space-pre-031.html",
+    "path": "nested-white-space.html"
+  },
+  {
+    "group": "abs",
+    "id": "grid-static-end",
+    "development_path": "css/css-grid/abspos/grid-abspos-staticpos-align-items-end-large-border-padding.html",
+    "path": "grid-static-end.html"
+  },
+  {
+    "group": "abs",
+    "id": "static-after-block",
+    "development_path": "css/css-position/static-position/inline-level-absolute-in-block-level-context-004.html",
+    "path": "static-after-block.html"
+  },
+  {
+    "group": "abs",
+    "id": "negative-inset",
+    "development_path": "css/css-position/position-absolute-large-negative-inset.html",
+    "path": "negative-inset.html"
+  },
+  {
+    "group": "text",
+    "id": "zero-leading",
+    "development_path": "css/CSS2/linebox/line-height-002.xht",
+    "path": "zero-leading.html"
+  },
+  {
+    "group": "text",
+    "id": "last-line",
+    "development_path": "css/css-text/text-align/text-align-last-simple.html",
+    "path": "last-line.html"
+  },
+  {
+    "group": "text",
+    "id": "word-spacing",
+    "development_path": "css/css-text/word-spacing/word-spacing-002.html",
+    "path": "word-spacing.html"
+  },
+  {
+    "group": "atomic",
+    "id": "empty-atomic",
+    "development_path": "css/CSS2/normal-flow/height-applies-to-012.xht",
+    "path": "empty-atomic.html"
+  },
+  {
+    "group": "atomic",
+    "id": "atomic-wrap",
+    "development_path": "css/css-text/line-breaking/line-breaking-atomic-007.html",
+    "path": "atomic-wrap.html"
+  },
+  {
+    "group": "atomic",
+    "id": "row-group-offset",
+    "development_path": "css/css-position/position-relative-table-tbody-left.html",
+    "path": "row-group-offset.html"
+  },
+  {
+    "group": "ratio",
+    "id": "block-ratio",
+    "development_path": "css/css-sizing/aspect-ratio/block-aspect-ratio-002.html",
+    "path": "block-ratio.html"
+  },
+  {
+    "group": "ratio",
+    "id": "border-box-ratio",
+    "development_path": "css/css-sizing/aspect-ratio/block-aspect-ratio-006.html",
+    "path": "border-box-ratio.html"
+  },
+  {
+    "group": "ratio",
+    "id": "flex-ratio-min",
+    "development_path": "css/css-sizing/aspect-ratio/flex-aspect-ratio-002.html",
+    "path": "flex-ratio-min.html"
+  }
+]

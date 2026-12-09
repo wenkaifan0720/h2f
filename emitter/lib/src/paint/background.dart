@@ -1,0 +1,1165 @@
+part of '../emitter.dart';
+
+/// Background layers (css-backgrounds-3 2, css-images-3 3): pictures,
+/// their size and place, and linear and radial gradients.
+extension _Backgrounds on Emitter {
+  /// The background layers, top one first: a picture (`url("picture:ID")`)
+  /// as a [DecorationImage] and a `linear-gradient()` as a [LinearGradient].
+  /// Whether a `background-size` states a zero length (`0px` or `0%`).
+  /// CSS Backgrounds 3 §3.9: an image with zero width or height is not rendered.
+  static bool _zeroSize(String size) => splitSpaces(size).any((t) {
+    final l = parseLen(t);
+    return l != null && ((l.isPx && l.px <= 0) || (l.share != null && l.share == 0 && l.px == 0));
+  });
+
+  /// Whether a `background-size` states a length under half a pixel.
+  static bool _noPixel(String size) => splitSpaces(size).any((t) {
+    final l = parseLen(t);
+    return l != null && l.isPx && l.px < 0.5;
+  });
+
+  String _resolveStopColor(Node n, String color) {
+    if (!color.toLowerCase().contains('currentcolor')) return color;
+    for (Node? cur = n; cur != null; cur = cur.parent) {
+      final ink = cur['color'] ?? cur.text?['color'];
+      if (ink != null && !ink.toLowerCase().contains('currentcolor')) {
+        return color.replaceAll(RegExp('currentcolor', caseSensitive: false), ink);
+      }
+    }
+    return color.replaceAll(RegExp('currentcolor', caseSensitive: false), '#000000');
+  }
+
+  List<(String, X)> _backgroundLayers(Node n) {
+    final v = n['background-image'];
+    if (v == null || v == 'none') return const [];
+    final out = <(String, X)>[];
+    final layers = splitCommas(v).map((s) => s.trim()).toList();
+    String nth(String property, int i, String initial) {
+      final all = splitCommas(n[property] ?? initial).map((s) => s.trim()).toList();
+      return all.isEmpty ? initial : all[i % all.length];
+    }
+
+    for (var i = 0; i < layers.length; i++) {
+      final layer = layers[i];
+      if (layer == 'none') continue;
+      // Cut to the text, not the box: [_textClip].
+      if (nth('background-clip', i, 'border-box') == 'text') continue;
+      final url = RegExp(r'''^url\(\s*["']?picture:([^"')\s]+)["']?\s*\)$''').firstMatch(layer);
+      if (url != null) {
+        // A picture's tile that rounds to no pixel on a side paints nothing,
+        // as Chrome has it (background-size-near-zero-png: 0.2px tiles over
+        // a 100px box are white there, where the layer was drawn whole).
+        if (_noPixel(nth('background-size', i, 'auto'))) continue;
+        final id = url[1]!;
+        final path = _pictureFile(id);
+        if (path != null && path.endsWith('.svg')) {
+          final tile = _svgTile(
+            n,
+            path,
+            origin: nth('background-origin', i, 'padding-box'),
+            clip: nth('background-clip', i, 'border-box'),
+            size: nth('background-size', i, 'auto'),
+            x: nth('background-position-x', i, '0%'),
+            y: nth('background-position-y', i, '0%'),
+            repeat: nth('background-repeat', i, 'repeat'),
+          );
+          if (tile != null) {
+            out.add(('tile', tile));
+            continue;
+          }
+        } else if (path != null) {
+          final tile = _rasterTile(
+            n,
+            id,
+            origin: nth('background-origin', i, 'padding-box'),
+            clip: nth('background-clip', i, 'border-box'),
+            size: nth('background-size', i, 'auto'),
+            x: nth('background-position-x', i, '0%'),
+            y: nth('background-position-y', i, '0%'),
+            repeat: nth('background-repeat', i, 'repeat'),
+          );
+          if (tile != null) {
+            out.add(('tile', tile));
+            continue;
+          }
+        }
+        pictureIds.add(id);
+        _usesPictures = true;
+        final size = nth('background-size', i, 'auto');
+        final image = _decorationImage(
+          n,
+          id,
+          origin: nth('background-origin', i, 'padding-box'),
+          size: size,
+          x: nth('background-position-x', i, '0%'),
+          y: nth('background-position-y', i, '0%'),
+          repeat: nth('background-repeat', i, 'repeat'),
+        );
+        final parent = n.parent;
+        if (size == 'cover' && parent != null && _isFlexBox(parent) &&
+            (parent['justify-content'] == 'center' || (n['align-self'] ?? parent['align-items']) == 'center')) {
+          // A centered flex item can start at half a CSS pixel. Blink snaps
+          // the image's destination independently of the layout rectangle.
+          // Paint the cover crop at its own origin, then place it as one tile.
+          final (radius, _) = _radius(n);
+          final decoration = Call('BoxDecoration', named: {'image': image, 'borderRadius': radius});
+          final tile = _cssBox(Call('PictureTile', named: {
+            'repeatX': const Lit('false'), 'repeatY': const Lit('false'),
+            'child': Call('DecoratedBox', named: {'decoration': decoration}),
+          }), 'a centered background picture snapped to its paint rectangle');
+          _usesCssBox = true;
+          out.add(('tile', Call('Positioned.fill', named: {'child': tile})));
+        } else {
+          out.add(('image', image));
+        }
+      } else if (layer.startsWith('linear-gradient(') ||
+          layer.startsWith('repeating-linear-gradient(') ||
+          layer.startsWith('radial-gradient(') ||
+          layer.startsWith('repeating-radial-gradient(')) {
+        // A gradient's is drawn over the whole area instead, as it was before
+        // its tiles were laid ([_band]).
+        final size = nth('background-size', i, 'auto');
+        // CSS Backgrounds 3 §3.9: a zero width or height background image paints nothing.
+        if (_zeroSize(size)) continue;
+        final band = _band(
+          n,
+          size: _noPixel(size) ? 'auto' : size,
+          x: nth('background-position-x', i, '0%'),
+          y: nth('background-position-y', i, '0%'),
+          repeat: nth('background-repeat', i, 'repeat'),
+          origin: nth('background-origin', i, 'padding-box'),
+          clip: nth('background-clip', i, 'border-box'),
+        );
+        final g = layer.contains('linear-gradient(')
+            ? _linearGradient(n, layer, tile: band != null)
+            : _radialGradient(n, layer, tile: band != null);
+        if (g != null) {
+          if (band == null) {
+            out.add(('gradient', g));
+          } else {
+            _usesCssBox = true;
+            out.add(('band', Call('GradientBand', named: {'gradient': g, ...band})));
+          }
+        }
+      } else {
+        stats.gap('background-image: ${layer.split('(').first}');
+      }
+    }
+    return out;
+  }
+
+  /// `background-clip: text` (css-backgrounds-4 4.2.1): a layer cut to the
+  /// box's text, painted under it. Where the text's fill is clear
+  /// (`-webkit-text-fill-color: transparent`) the layer is what the text
+  /// shows: [body], the content, drawn in the top such gradient
+  /// ([ShaderMask], srcIn: the gradient where the glyphs are), as
+  /// scorebug's two-tone digits are. An opaque fill covers the layer.
+  X? _textClip(Node n, X? body) {
+    final v = n['background-image'];
+    if (body == null || v == null || v == 'none') return body;
+    final layers = splitCommas(v).map((s) => s.trim()).toList();
+    final clips = splitCommas(n['background-clip'] ?? 'border-box').map((s) => s.trim()).toList();
+    final i = [
+      for (var i = 0; i < layers.length; i++) i,
+    ].firstWhere((i) => clips[i % clips.length] == 'text', orElse: () => -1);
+    if (i < 0) return body;
+    final fill = cssColor(n['-webkit-text-fill-color'] ?? n.text?['-webkit-text-fill-color'] ?? n['color']);
+    if (fill == null || (fill >>> 24) == 0xFF) return body;
+    if ((fill >>> 24) != 0) stats.gap('background-clip: text under a fill not clear');
+    final layer = layers[i];
+    final g = layer.contains('linear-gradient(')
+        ? _linearGradient(n, layer)
+        : layer.contains('radial-gradient(')
+        ? _radialGradient(n, layer)
+        : null;
+    if (g == null) {
+      stats.gap('background-clip: text of ${layer.split('(').first}');
+      return body;
+    }
+    final glyphs = Call(
+      'ShaderMask',
+      named: {
+        'blendMode': const Lit('BlendMode.srcIn'),
+        'shaderCallback': Fn('rect', Then(g, '.createShader(rect)')),
+        'child': body,
+      },
+      ctorConst: false,
+    );
+    // The background paints only inside this box. A glyph in a descendant
+    // can overflow the border box even with a transparent text fill.
+    return Call('ClipRect', named: {'child': glyphs});
+  }
+
+  /// A gradient layer whose `background-size` states a size on some axis
+  /// (css-backgrounds-3 3.9): the named arguments of the [GradientBand]
+  /// that lays it out as that TILE -- where `background-position` puts it
+  /// (3.6), repeated as `background-repeat` says (3.4), in the box
+  /// `background-origin` names (3.7) and cut to the one `background-clip`
+  /// does (3.8). Null where the tile is the box: a gradient has no size of
+  /// its own, so `auto`, `cover` and `contain` are the positioning area,
+  /// which a [BoxDecoration] gradient covers already.
+  /// `background-size: 100% 1px; background-repeat: no-repeat` is a
+  /// hairline along the top of a card, not the whole card in its colours.
+  Map<String, X?>? _band(
+    Node n, {
+    required String size,
+    required String x,
+    required String y,
+    required String repeat,
+    required String origin,
+    required String clip,
+  }) {
+    var sizes = splitSpaces(size);
+    bool fills(String s) => s == 'auto' || s == 'cover' || s == 'contain';
+    final bor = _border(n);
+    final inset = switch (origin) {
+      'border-box' => Edges.zero,
+      'content-box' => bor + _padding(n),
+      _ => bor,
+    };
+    if (sizes.every(fills)) {
+      // A gradient fills the positioning area. Where that area is smaller
+      // than the painting area, the adjacent tile shows under a clear
+      // border. A shader clamped to the border box cannot paint that strip.
+      if (inset.isZero) return null;
+      sizes = ['auto'];
+    }
+    // One value: the height is `auto`, which for a gradient is the area's.
+    (double?, double?)? side(String s) {
+      if (s == 'auto') return (null, null);
+      final l = parseLen(s);
+      if (l == null || l.keyword != null) return null;
+      return (l.share == null || l.px != 0 ? l.px : null, l.share);
+    }
+
+    final w = side(sizes[0]), h = side(sizes.length > 1 ? sizes[1] : 'auto');
+    if (w == null || h == null) {
+      stats.gap('background-size: $size');
+      return null;
+    }
+    final px = _tilePlace(x, 'left', 'right'), py = _tilePlace(y, 'top', 'bottom');
+    if (px == null || py == null) {
+      stats.gap('background-position: $x $y');
+      return null;
+    }
+    final reps = splitSpaces(repeat);
+    final (rx, ry) = switch (reps) {
+      ['repeat-x'] => ('repeat', 'no-repeat'),
+      ['repeat-y'] => ('no-repeat', 'repeat'),
+      [final one] => (one, one),
+      [final a, final b, ...] => (a, b),
+      _ => ('repeat', 'repeat'),
+    };
+    if (rx == 'round' || ry == 'round') stats.gap('background-repeat: round on a gradient');
+    var clipInset = false;
+    switch (clip) {
+      case 'border-box':
+        break;
+      case 'padding-box' when origin == 'padding-box' || bor.isZero:
+        clipInset = !bor.isZero;
+      case 'content-box' when origin == 'content-box':
+        clipInset = !inset.isZero;
+      default:
+        stats.gap('background-clip: $clip over background-origin: $origin');
+    }
+    final (radius, _) = _radius(n);
+    X? b(bool v) => v ? const Lit('true') : null;
+    return {
+      'width': w.$1 == null ? null : nx(w.$1!),
+      'height': h.$1 == null ? null : nx(h.$1!),
+      'widthFactor': w.$2 == null ? null : nx(w.$2!),
+      'heightFactor': h.$2 == null ? null : nx(h.$2!),
+      'x': nx(px.$1),
+      'y': nx(py.$1),
+      'dx': nx(px.$2),
+      'dy': nx(py.$2),
+      'inset': inset.isZero ? null : _insets(inset),
+      'borderRadius': radius,
+      'repeatX': b(rx == 'repeat' || rx == 'round'),
+      'repeatY': b(ry == 'repeat' || ry == 'round'),
+      'spaceX': b(rx == 'space'),
+      'spaceY': b(ry == 'space'),
+      'clipInset': b(clipInset),
+    };
+  }
+
+  /// A tile's position on one axis (css-backgrounds-3 3.6): a share of the
+  /// room the tile leaves and a length on top; from the far side with
+  /// `right` or `bottom` and an offset. Null where it is neither.
+  (double, double)? _tilePlace(String p, String near, String far) {
+    final t = splitSpaces(p);
+    double? key(String k) => k == near ? 0 : (k == far ? 1 : (k == 'center' ? 0.5 : null));
+    if (t.length == 1) {
+      final k = key(t[0]);
+      if (k != null) return (k, 0);
+      final l = parseLen(t[0]);
+      if (l == null || l.keyword != null) return null;
+      return (l.share ?? 0, l.px);
+    }
+    if (t.length == 2) {
+      final k = key(t[0]), l = parseLen(t[1]);
+      if (k == null || l == null || l.keyword != null) return null;
+      return k == 1 ? (1 - (l.share ?? 0), -l.px) : ((l.share ?? 0), l.px);
+    }
+    return null;
+  }
+
+  /// A picture layer drawn from an svg file (`background-image:
+  /// url(pattern.svg)`, css-backgrounds-3 3): the svg as the page's other
+  /// svgs are drawn, in a [PictureTile] laid over the box under its content
+  /// ([_decorated]). A [DecorationImage] draws an [ImageProvider], which an
+  /// svg is not, so the layer was not drawn at all. The tile is css-images-3
+  /// 5.3's default sizing (css-backgrounds-3 3.9): `auto` is the svg's
+  /// natural size where its width and height attributes give one, else its
+  /// shape at the largest the area holds (`contain`), else the area; a
+  /// side stated with the other `auto` takes the other through the shape,
+  /// else the natural length, else the area's. It is placed (3.6), repeated
+  /// (3.4) and laid in the box `background-origin` names (3.7), a
+  /// [Positioned] that box's insets in. Null where it cannot be said here,
+  /// and the layer is read as any other picture's.
+  X? _svgTile(
+    Node n,
+    String path, {
+    required String size,
+    required String x,
+    required String y,
+    required String repeat,
+    required String origin,
+    required String clip,
+  }) {
+    final markup = _svgFiles.putIfAbsent(path, () => File(path).readAsStringSync());
+    if (markup == null) return null;
+    return _pictureTile(
+      n,
+      () => _svgPicture(markup),
+      _svgDims(markup),
+      size: size,
+      x: x,
+      y: y,
+      repeat: repeat,
+      origin: origin,
+      clip: clip,
+    );
+  }
+
+  /// A raster picture layer that a [DecorationImage] cannot place, drawn
+  /// as [_svgTile] draws an svg's, from the file's natural size: a
+  /// DecorationImage lays its picture in the BORDER box and places it by a
+  /// share alone, where CSS lays it in the box `background-origin` names
+  /// (3.7, the padding box unless stated: under a 1px border a picture
+  /// starts a pixel in) and moves it by a length too (3.6); it has no
+  /// `round` or `space` (3.4), nor a size two shares of the box
+  /// ([_tileScale]). Null where none of those is so, or the size is not
+  /// known, and the layer stays a DecorationImage.
+  X? _rasterTile(
+    Node n,
+    String id, {
+    required String size,
+    required String x,
+    required String y,
+    required String repeat,
+    required String origin,
+    required String clip,
+  }) {
+    final cut = switch (origin) {
+      'border-box' => Edges.zero,
+      'content-box' => _border(n) + _padding(n),
+      _ => _border(n),
+    };
+    bool byLength(String p) => splitSpaces(p).any((t) {
+      final l = parseLen(t);
+      return l != null && l.keyword == null && l.px != 0;
+    });
+    final placed = !cut.isZero || byLength(x) || byLength(y) || RegExp(r'round|space').hasMatch(repeat);
+    final sized = !const {'cover', 'contain', '100% 100%', '100%', '100% auto', 'auto 100%', 'auto', 'auto auto'}.contains(size) &&
+        _tileScale(n, id, size, origin) == null;
+    if (!placed && !sized) return null;
+    final natural = _pictureSize(id);
+    if (natural == null || natural.$1 <= 0 || natural.$2 <= 0) return null;
+    final tile = _pictureTile(
+      n,
+      () => Call(
+        'Image',
+        named: {'image': Call('pictures', pos: [Lit(str(id))], ctorConst: false), 'fit': const Lit('BoxFit.fill')},
+        ctorConst: false,
+      ),
+      (natural.$1, natural.$2, natural.$1 / natural.$2),
+      size: size,
+      x: x,
+      y: y,
+      repeat: repeat,
+      origin: origin,
+      clip: clip,
+    );
+    if (tile != null) {
+      pictureIds.add(id);
+      _usesPictures = true;
+    }
+    return tile;
+  }
+
+  /// A picture layer as a [PictureTile] of [child] (built only when the
+  /// tile is: an svg's markup is kept in the file once drawn), [natural]
+  /// its natural width, height and ratio where known: see [_svgTile].
+  X? _pictureTile(
+    Node n,
+    X? Function() child,
+    (double?, double?, double?) natural, {
+    required String size,
+    required String x,
+    required String y,
+    required String repeat,
+    required String origin,
+    required String clip,
+  }) {
+    final (nw, nh, ratio) = natural;
+    final bor = _border(n);
+    final inset = switch (origin) {
+      'border-box' => Edges.zero,
+      'content-box' => bor + _padding(n),
+      _ => bor,
+    };
+    final sizes = splitSpaces(size);
+    double? w, h, wf, hf;
+    if (sizes.length == 1 && (sizes[0] == 'contain' || sizes[0] == 'cover')) {
+      if (sizes[0] == 'cover' && ratio != null) {
+        // The shape at the smallest size that covers the area: which side
+        // the area fills is the area's shape against the picture's.
+        final bw = _bb(n, 'width', horizontal: true), bh = _bb(n, 'height', horizontal: false);
+        if (bw == null || bh == null || !bw.isPx || !bh.isPx) return null;
+        final aw = bw.px - inset.h, ah = bh.px - inset.v;
+        if (aw <= 0 || ah <= 0) return null;
+        if (aw / ah > ratio) {
+          w = aw;
+          h = aw / ratio;
+        } else {
+          h = ah;
+          w = ah * ratio;
+        }
+      }
+      // `contain` (or `cover` of a picture with no shape): the tile's own
+      // contain, through the ratio, else the area.
+    } else {
+      (double?, double?)? side(String s) {
+        if (s == 'auto') return (null, null);
+        final l = parseLen(s);
+        if (l == null || l.keyword != null || l.viewport) return null;
+        return (l.share == null || l.px != 0 ? l.px : null, l.share);
+      }
+
+      final a = side(sizes[0]), b = side(sizes.length > 1 ? sizes[1] : 'auto');
+      if (a == null || b == null) return null;
+      (w, wf) = a;
+      (h, hf) = b;
+      final autoW = w == null && wf == null, autoH = h == null && hf == null;
+      if (autoW && autoH) {
+        w = nw;
+        h = nh;
+      } else if (autoH && ratio == null) {
+        h = nh;
+      } else if (autoW && ratio == null) {
+        w = nw;
+      }
+    }
+    // A tile less than a pixel on a side: Chrome draws none
+    // (background-size-near-zero-svg, 0.2px), where the tile would draw the
+    // picture at its own size; the layer is read as before.
+    if ((w != null && w < 1) || (h != null && h < 1)) return null;
+    final px = _tilePlace(x, 'left', 'right'), py = _tilePlace(y, 'top', 'bottom');
+    if (px == null || py == null) return null;
+    final reps = splitSpaces(repeat);
+    final (rx, ry) = switch (reps) {
+      ['repeat-x'] => ('repeat', 'no-repeat'),
+      ['repeat-y'] => ('no-repeat', 'repeat'),
+      [final one] => (one, one),
+      [final a, final b, ...] => (a, b),
+      _ => ('repeat', 'repeat'),
+    };
+    // Drawn in the box `background-clip` names, laid out in the origin's
+    // inside it (PictureTile.inset): a picture covering the padding box
+    // shows under a clear border too. `border-area` (css-backgrounds-4) and
+    // the like are read as before.
+    final Edges clipBox;
+    switch (clip) {
+      case 'border-box':
+        clipBox = Edges.zero;
+      case 'padding-box':
+        clipBox = bor;
+      case 'content-box':
+        clipBox = bor + _padding(n);
+      default:
+        return null;
+    }
+    // A rounded box cuts its layers to its curve (css-backgrounds-3 5.3):
+    // the border box's here; an inner box's curve is not, and is read as
+    // before.
+    final (radius, rounded) = _radius(n);
+    if (rounded && !clipBox.isZero) return null;
+    final svg = child();
+    if (svg == null) return null;
+    final area = Edges(inset.l - clipBox.l, inset.t - clipBox.t, inset.r - clipBox.r, inset.b - clipBox.b);
+    _usesCssBox = true;
+    X? b(bool v) => v ? const Lit('true') : null;
+    X? d(double? v) => v == null ? null : nx(_round6(v));
+    final tile = Call(
+      'PictureTile',
+      named: {
+        'width': d(w),
+        'height': d(h),
+        'widthFactor': d(wf),
+        'heightFactor': d(hf),
+        'ratio': d(ratio),
+        'x': px.$1 == 0 ? null : d(px.$1),
+        'y': py.$1 == 0 ? null : d(py.$1),
+        'dx': px.$2 == 0 ? null : d(px.$2),
+        'dy': py.$2 == 0 ? null : d(py.$2),
+        'repeatX': rx == 'no-repeat' ? const Lit('false') : null,
+        'repeatY': ry == 'no-repeat' ? const Lit('false') : null,
+        'roundX': b(rx == 'round'),
+        'roundY': b(ry == 'round'),
+        'spaceX': b(rx == 'space'),
+        'spaceY': b(ry == 'space'),
+        'inset': area.isZero ? null : _insets(area),
+        'child': svg,
+      },
+    );
+    return Call(
+      'Positioned.fill',
+      named: {
+        'left': clipBox.l == 0 ? null : nx(clipBox.l),
+        'top': clipBox.t == 0 ? null : nx(clipBox.t),
+        'right': clipBox.r == 0 ? null : nx(clipBox.r),
+        'bottom': clipBox.b == 0 ? null : nx(clipBox.b),
+        'child': rounded ? Call('ClipRRect', named: {'borderRadius': radius, 'child': tile}) : tile,
+      },
+    );
+  }
+
+  /// A position along one axis (`left`, `42%`) as an alignment, -1 to 1.
+  double? _along(String p) => switch (p) {
+    'left' || 'top' => -1,
+    'center' => 0,
+    'right' || 'bottom' => 1,
+    _ => () {
+      final l = parseLen(p);
+      if (l == null || l.keyword != null) return null;
+      if (l.px != 0) stats.gap('position in px');
+      return (l.share ?? 0) * 2 - 1;
+    }(),
+  };
+
+  X _decorationImage(
+    Node n,
+    String id, {
+    required String size,
+    required String x,
+    required String y,
+    required String repeat,
+    required String origin,
+  }) {
+    var fit = switch (size) {
+      'cover' => 'BoxFit.cover',
+      'contain' => 'BoxFit.contain',
+      '100% 100%' => 'BoxFit.fill',
+      '100%' || '100% auto' => 'BoxFit.fitWidth',
+      'auto 100%' => 'BoxFit.fitHeight',
+      'auto' || 'auto auto' => 'BoxFit.none',
+      _ => null,
+    };
+    double? scale;
+    if (fit == null) {
+      scale = _tileScale(n, id, size, origin);
+      if (scale != null) {
+        fit = 'BoxFit.none';
+      } else {
+        stats.gap('background-size: $size');
+      }
+    }
+    final ax = _along(x) ?? -1, ay = _along(y) ?? -1;
+    final rep = switch (repeat) {
+      'repeat' || 'repeat repeat' => 'ImageRepeat.repeat',
+      'repeat-x' || 'repeat no-repeat' => 'ImageRepeat.repeatX',
+      'repeat-y' || 'no-repeat repeat' => 'ImageRepeat.repeatY',
+      _ => null,
+    };
+    return Call(
+      'DecorationImage',
+      named: {
+        'image': Call('pictures', pos: [Lit(str(id))], ctorConst: false),
+        'fit': Lit(fit ?? 'BoxFit.cover'),
+        'scale': scale == null || scale == 1 ? null : nx(_round6(scale)),
+        'alignment': _alignment(ax, ay),
+        'repeat': fit == 'BoxFit.cover' || fit == 'BoxFit.fill' || rep == null ? null : Lit(rep),
+        'filterQuality': size == 'cover' && _coverUsesFullImage(n, id) ? const Lit('FilterQuality.low') : null,
+      },
+    );
+  }
+
+  // A cover image scales by the larger axis. If either known side exceeds
+  // half the source, Blink samples the original with bilinear filtering.
+  // Flutter's medium sampling also blends in a half-resolution mip level.
+  bool _coverUsesFullImage(Node n, String id) {
+    if ((n['image-rendering'] ?? 'auto') != 'auto') return false;
+    final natural = _pictureSize(id);
+    if (natural == null) return false;
+    final width = _bb(n, 'width', horizontal: true);
+    final height = _bb(n, 'height', horizontal: false);
+    return (width != null && width.isPx && width.px > natural.$1 / 2) ||
+        (height != null && height.isPx && height.px > natural.$2 / 2);
+  }
+
+  /// A picture tile of [size] (css-backgrounds-3 3.9) as the
+  /// [DecorationImage.scale] that draws it so, natural px over drawn px:
+  /// one side stated and the other `auto`, which keeps the picture's shape,
+  /// or both in that shape. A share is of the box the background is
+  /// positioned in (3.7), where the box's size is known here. Null where
+  /// not: `background-size: 180% auto` on a 52px avatar is the face, not
+  /// the whole photo [BoxFit.cover] gives.
+  double? _tileScale(Node n, String id, String size, String origin) {
+    // The scale is of the file's pixels, which the picture is drawn from.
+    final path = _pictureFile(id);
+    final natural = path == null || path.endsWith('.svg')
+        ? null
+        : _rasterFiles.putIfAbsent(path, () => _readRaster(path));
+    if (natural == null || natural.$1 <= 0 || natural.$2 <= 0) return null;
+    final s = splitSpaces(size);
+    final cut = switch (origin) {
+      'border-box' => Edges.zero,
+      'content-box' => _border(n) + _padding(n),
+      _ => _border(n),
+    };
+    double? side(String t, {required bool horizontal}) {
+      if (t == 'auto') return null;
+      final l = parseLen(t);
+      if (l == null || l.keyword != null || l.viewport) return double.nan;
+      if (l.share == null) return l.px;
+      final box = _bb(n, horizontal ? 'width' : 'height', horizontal: horizontal);
+      if (box == null || !box.isPx) return double.nan;
+      return l.share! * (box.px - (horizontal ? cut.h : cut.v)) + l.px;
+    }
+
+    final w = side(s[0], horizontal: true), h = side(s.length > 1 ? s[1] : 'auto', horizontal: false);
+    if ((w?.isNaN ?? false) || (h?.isNaN ?? false)) return null;
+    if (w == null && h == null) return 1;
+    final byW = w == null ? null : natural.$1 / w, byH = h == null ? null : natural.$2 / h;
+    if (byW != null && byH != null && (byW - byH).abs() > 1e-3 * byW) return null;
+    final scale = byW ?? byH!;
+    return scale > 0 && scale.isFinite ? scale : null;
+  }
+
+  /// Remove an interpolation method from the prelude. An `in` nested in
+  /// a color-mix() stop belongs to that color (CSS Images 4, gradients).
+  (List<String>, String?) _gradientPrelude(String first) {
+    final words = splitSpaces(first);
+    final i = words.indexOf('in');
+    if (i < 0 || i + 1 >= words.length) return (words, null);
+    final end = i + 3 < words.length && words[i + 3] == 'hue' ? i + 4 : i + 2;
+    final method = words.sublist(i, end).join(' ');
+    if (_polar(method)) stats.gap('gradient interpolation $method');
+    words.removeRange(i, end);
+    return (words, method);
+  }
+
+  /// `linear-gradient()` (css-images-3 3.1). The gradient line runs through
+  /// the centre at the angle (0deg up, clockwise) and is as long as the box
+  /// is across it, so the corners get the first and the last stop; Flutter's
+  /// line is begin to end in the box's own units, which is the same line
+  /// where the box's size is known (and a right angle on any box), and the
+  /// one for a square box elsewhere.
+  X? _linearGradient(Node n, String v, {bool tile = false}) {
+    final repeating = v.startsWith('repeating-');
+    final args = splitCommas(v.substring(v.indexOf('(') + 1, v.length - 1)).map((s) => s.trim()).toList();
+    if (args.isEmpty) return null;
+    var angle = 180.0;
+    X? toward;
+    final (tokens, method) = _gradientPrelude(args.first);
+    final head = tokens.join(' ');
+    var isHead = method != null;
+    if (head.startsWith('to ')) {
+      final sides = head.substring(3).split(RegExp(r'\s+')).toSet();
+      final dx = sides.contains('left') ? -1.0 : (sides.contains('right') ? 1.0 : 0.0);
+      final dy = sides.contains('top') ? -1.0 : (sides.contains('bottom') ? 1.0 : 0.0);
+      angle = switch ((dx, dy)) {
+        (0.0, -1.0) => 0,
+        (1.0, 0.0) => 90,
+        (0.0, 1.0) => 180,
+        (-1.0, 0.0) => 270,
+        (1.0, -1.0) => 45,
+        (1.0, 1.0) => 135,
+        (-1.0, 1.0) => 225,
+        _ => 315,
+      };
+      if (dx != 0 && dy != 0) toward = _alignment(dx, dy);
+      isHead = true;
+    } else if (RegExp(r'^-?[\d.]+(deg|rad|turn|grad)$').hasMatch(head)) {
+      final d = double.parse(head.replaceAll(RegExp(r'[a-z]+$'), ''));
+      angle = head.endsWith('grad')
+          ? d * 0.9
+          : head.endsWith('rad') && !head.endsWith('grad')
+          ? d * 180 / 3.141592653589793
+          : head.endsWith('turn')
+          ? d * 360
+          : d;
+      isHead = true;
+    } else if (head.isEmpty) {
+      isHead = true;
+    }
+    final stopArgs = isHead ? args.sublist(1) : args;
+
+    // The stops: a colour and up to two positions; a lone position is a hint.
+    // A position is a share of the gradient line and px along it.
+    final colors = <String>[];
+    final given = <(double, double)?>[];
+    for (final s in stopArgs) {
+      final parts = splitSpaces(s);
+      final lens = <Len>[];
+      String? color;
+      for (final p in parts) {
+        final l = parseLen(p);
+        if (l != null && l.keyword == null) {
+          lens.add(l);
+        } else {
+          color = p;
+        }
+      }
+      if (color == null) {
+        stats.gap('gradient colour hint');
+        continue;
+      }
+      final resolvedColor = _resolveStopColor(n, color);
+      (double, double)? at(Len l) {
+        if (!l.viewport) return (l.share ?? 0, l.px);
+        stats.gap('gradient stop in viewport units');
+        return null;
+      }
+
+      if (lens.isEmpty) {
+        colors.add(resolvedColor);
+        given.add(null);
+      }
+      for (final l in lens.take(2)) {
+        colors.add(resolvedColor);
+        given.add(at(l));
+      }
+    }
+    if (colors.length < 2) return null;
+    final clear = _premultiplied(
+      _inSpace([for (final (i, p) in _fillStopsAt(given).indexed) (colors[i], p)], method),
+      polar: _polar(method),
+    );
+    colors
+      ..clear()
+      ..addAll([for (final s in clear) s.$1]);
+    final at = [for (final s in clear) s.$2];
+    final pos = [for (final p in at) p.$1];
+    final lengths = at.any((p) => p.$2 != 0);
+
+    // A line at a slant, toward a corner or over a border is css_box's: it
+    // works the CSS line out from the box it is painted in.
+    // A tile is laid out in a rect of its own ([GradientBand]), past any border.
+    final bor = tile ? Edges.zero : _border(n);
+    final inks = ListX([for (final c in colors) _color(c) ?? Lit('Color(0x00000000)')]);
+
+    // A repeating gradient of px stops (css-images-3 3.6): one period, from
+    // the first stop to the last, laid along the line where the first stop
+    // is and repeated both ways ([GradientStripe]).
+    if (repeating && at.every((p) => p.$1 == 0) && at.last.$2 > at.first.$2) {
+      _usesCssBox = true;
+      final start = at.first.$2, period = at.last.$2 - start;
+      final named = {'start': nx(start), 'period': nx(period), 'inset': bor.isZero ? null : _insets(bor)};
+      return Call(
+        'LinearGradient',
+        named: {
+          'transform': toward != null
+              ? Call('GradientStripe.toward', pos: [toward], named: named)
+              : Call('GradientStripe', named: {'degrees': nx(angle), ...named}),
+          'colors': inks,
+          'stops': ListX([for (final p in at) nx(_round6((p.$2 - start) / period))]),
+          'tileMode': const Lit('TileMode.repeated'),
+        },
+      );
+    }
+    if (repeating) stats.gap(lengths ? 'repeating-linear-gradient of shares and px' : 'repeating-linear-gradient');
+
+    X? transform;
+    if (toward != null || (angle % 90).abs() > 1e-9 || !bor.isZero) {
+      _usesCssBox = true;
+      final inset = bor.isZero ? null : _insets(bor);
+      transform = toward != null
+          ? Call('GradientAngle.toward', pos: [toward], named: {'inset': inset})
+          : Call('GradientAngle', pos: [nx(angle)], named: {'inset': inset});
+    }
+
+    // The line, in the box's units.
+    final rad = angle * 3.141592653589793 / 180;
+    var sin = _round6(_sin(rad)), cos = _round6(_cos(rad));
+    final w = tile ? null : _bb(n, 'width', horizontal: true), h = tile ? null : _bb(n, 'height', horizontal: false);
+    double ex, ey;
+    if (w != null && w.isPx && h != null && h.isPx && w.px > 0 && h.px > 0) {
+      final len = (w.px * sin).abs() + (h.px * cos).abs();
+      ex = sin * len / w.px;
+      ey = -cos * len / h.px;
+    } else {
+      final len = sin.abs() + cos.abs();
+      ex = sin * len;
+      ey = -cos * len;
+    }
+    ex = _round6(ex);
+    ey = _round6(ey);
+    // Flutter's line runs from centerLeft to centerRight unless told.
+    final begin = transform != null || (ex == 1 && ey == 0) ? null : _alignment(-ex, -ey);
+    final end = transform != null || (ex == 1 && ey == 0) ? null : _alignment(ex, ey);
+    // A stop in px: a share of a line only the box decides the length of
+    // (css-images-3 3.5.1), placed at paint time ([LengthStopsGradient]).
+    if (lengths && !repeating) {
+      _usesCssBox = true;
+      return Call(
+        'LengthStopsGradient',
+        named: {
+          'begin': begin,
+          'end': end,
+          'transform': transform,
+          'colors': inks,
+          'stops': ListX([for (final p in pos) nx(p)]),
+          'lengths': ListX([for (final p in at) nx(p.$2)]),
+        },
+      );
+    }
+    if (lengths) stats.gap('gradient stop in px');
+    final even = [for (var i = 0; i < pos.length; i++) i / (pos.length - 1)];
+    final stops = [for (var i = 0; i < pos.length; i++) (pos[i] - even[i]).abs() < 1e-9];
+    return Call(
+      'LinearGradient',
+      named: {
+        'begin': begin,
+        'end': end,
+        'transform': transform,
+        'colors': inks,
+        'stops': stops.every((s) => s) ? null : ListX([for (final p in pos) nx(p)]),
+        'tileMode': repeating ? const Lit('TileMode.repeated') : null,
+      },
+    );
+  }
+
+  /// `radial-gradient()` (css-images-3 3.2) as a [RadialGradient] css_box's
+  /// [GradientOval] maps onto the ending shape the box says, at paint time;
+  /// stops in px through [LengthStopsRadialGradient].
+  X? _radialGradient(Node n, String v, {bool tile = false}) {
+    final repeating = v.startsWith('repeating-');
+    if (repeating) stats.gap('repeating-radial-gradient');
+    final args = splitCommas(v.substring(v.indexOf('(') + 1, v.length - 1)).map((s) => s.trim()).toList();
+    if (args.isEmpty) return null;
+    final (tokens, method) = _gradientPrelude(args.first);
+    final isHead = method != null || tokens.every((t) => cssColor(t) == null);
+    var circle = false, ellipse = false;
+    String? extent;
+    final sizes = <Len>[];
+    double x = 0, xShare = 0.5, y = 0, yShare = 0.5;
+    if (isHead) {
+      final at = tokens.indexOf('at');
+      for (final t in at < 0 ? tokens : tokens.sublist(0, at)) {
+        switch (t) {
+          case 'circle':
+            circle = true;
+          case 'ellipse':
+            ellipse = true;
+          case 'closest-side' || 'closest-corner' || 'farthest-side' || 'farthest-corner':
+            extent = switch (t) {
+              'closest-side' => 'closestSide',
+              'closest-corner' => 'closestCorner',
+              'farthest-side' => 'farthestSide',
+              _ => 'farthestCorner',
+            };
+          default:
+            final l = parseLen(t);
+            if (l != null && l.keyword == null) sizes.add(l);
+        }
+      }
+      if (sizes.length == 1 && !ellipse) circle = true;
+      if (at >= 0) {
+        var p = tokens.sublist(at + 1);
+        (double, double)? one(String t) => switch (t) {
+          'left' || 'top' => (0, 0),
+          'center' => (0, 0.5),
+          'right' || 'bottom' => (0, 1),
+          _ => () {
+            final l = parseLen(t);
+            return l == null || l.keyword != null ? null : (l.px, l.share ?? 0);
+          }(),
+        };
+        if (p.length == 1) p = p[0] == 'top' || p[0] == 'bottom' ? ['center', p[0]] : [p[0], 'center'];
+        if (p.length > 2) stats.gap('radial-gradient position of four values');
+        if (p.length >= 2) {
+          if (p[0] == 'top' || p[0] == 'bottom' || p[1] == 'left' || p[1] == 'right') p = [p[1], p[0]];
+          final a = one(p[0]), b = one(p[1]);
+          if (a != null) (x, xShare) = a;
+          if (b != null) (y, yShare) = b;
+        }
+      }
+    }
+    final stopArgs = isHead ? args.sublist(1) : args;
+    final colors = <String>[];
+    final shares = <double?>[];
+    final lengths = <double>[];
+    for (final s in stopArgs) {
+      final parts = splitSpaces(s);
+      final lens = <Len>[];
+      String? color;
+      for (final p in parts) {
+        final l = parseLen(p);
+        if (l != null && l.keyword == null) {
+          lens.add(l);
+        } else {
+          color = p;
+        }
+      }
+      if (color == null) {
+        stats.gap('gradient colour hint');
+        continue;
+      }
+      final resolvedColor = _resolveStopColor(n, color);
+      if (lens.isEmpty) {
+        colors.add(resolvedColor);
+        shares.add(null);
+        lengths.add(0);
+      }
+      for (final l in lens.take(2)) {
+        colors.add(resolvedColor);
+        shares.add(l.share ?? 0);
+        lengths.add(l.px);
+      }
+    }
+    if (colors.length < 2) return null;
+    final clear = _premultiplied(
+      _inSpace([for (final (i, p) in _fillStops(shares).indexed) (colors[i], (p, lengths[i]))], method),
+      polar: _polar(method),
+    );
+    colors
+      ..clear()
+      ..addAll([for (final s in clear) s.$1]);
+    final pos = [for (final s in clear) s.$2.$1];
+    lengths
+      ..clear()
+      ..addAll([for (final s in clear) s.$2.$2]);
+    _usesCssBox = true;
+    final bor = tile ? Edges.zero : _border(n);
+    final oval = Call(
+      'GradientOval',
+      named: {
+        'x': x == 0 ? null : nx(x),
+        'xShare': xShare == 0.5 ? null : nx(xShare),
+        'y': y == 0 ? null : nx(y),
+        'yShare': yShare == 0.5 ? null : nx(yShare),
+        'extent': extent == null || extent == 'farthestCorner' ? null : Lit('OvalExtent.$extent'),
+        'circle': circle ? const Lit('true') : null,
+        'rx': sizes.isNotEmpty && sizes[0].px != 0 ? nx(sizes[0].px) : null,
+        'rxShare': sizes.isNotEmpty && sizes[0].share != null ? nx(sizes[0].share!) : null,
+        'ry': sizes.length > 1 && sizes[1].px != 0 ? nx(sizes[1].px) : null,
+        'ryShare': sizes.length > 1 && sizes[1].share != null ? nx(sizes[1].share!) : null,
+        'inset': bor.isZero ? null : _insets(bor),
+      },
+    );
+    final inks = ListX([for (final c in colors) _color(c) ?? Lit('Color(0x00000000)')]);
+    if (lengths.any((l) => l != 0)) {
+      return Call(
+        'LengthStopsRadialGradient',
+        named: {
+          'colors': inks,
+          'stops': ListX([for (final p in pos) nx(p)]),
+          'lengths': ListX([for (final l in lengths) nx(l)]),
+          'transform': oval,
+        },
+      );
+    }
+    final even = [for (var i = 0; i < pos.length; i++) i / (pos.length - 1)];
+    final plain = [for (var i = 0; i < pos.length; i++) (pos[i] - even[i]).abs() < 1e-9].every((s) => s);
+    return Call(
+      'RadialGradient',
+      named: {
+        'colors': inks,
+        'stops': plain ? null : ListX([for (final p in pos) nx(p)]),
+        'tileMode': repeating ? const Lit('TileMode.repeated') : null,
+        'transform': oval,
+      },
+    );
+  }
+}
+
+X? _alignment(double x, double y, {bool center = false}) {
+  String? side(double v, List<String> words) => v == -1 ? words[0] : (v == 0 ? words[1] : (v == 1 ? words[2] : null));
+  if (x == 0 && y == 0) return center ? null : const Lit('Alignment.center');
+  final row = side(y, const ['top', 'center', 'bottom']), col = side(x, const ['Left', 'Center', 'Right']);
+  if (row != null && col != null) return Lit('Alignment.$row$col');
+  return Call('Alignment', pos: [nx(x), nx(y)]);
+}
+
+/// An angle in radians: deg, rad, grad, turn, or a bare number of degrees.
+double _angle(String a) {
+  final d = double.tryParse(a.replaceAll(RegExp(r'[a-z]+$'), '')) ?? 0;
+  if (a.endsWith('grad')) return d * math.pi / 200;
+  if (a.endsWith('rad')) return d;
+  if (a.endsWith('turn')) return d * 2 * math.pi;
+  return d * math.pi / 180;
+}
+
+/// Stops as the gradient's interpolation space blends them (css-images-4
+/// 3.5.2, css-color-4 12): Chrome blends `in oklab` (and lab, xyz,
+/// srgb-linear, display-p3 ...) premultiplied in that space, and Flutter
+/// blends the stops' sRGB channels. Between two stops of different colours
+/// the colour the space gives is added where a straight sRGB run would be
+/// off by more than a level, halving each part up to 32 parts: a red to
+/// blue `160deg in oklab` band passes violet, not sRGB's dark purple.
+/// Each added stop is at the same share and px of the line between its
+/// stops. sRGB and the polar spaces keep their stops.
+List<(String, (double, double))> _inSpace(List<(String, (double, double))> stops, String? method) {
+  if (method == null || _polar(method)) return stops;
+  final space = splitSpaces(method);
+  if (space.length < 2 || space[1] == 'srgb') return stops;
+  String rgba(int c) =>
+      'rgba(${(c >> 16) & 0xFF}, ${(c >> 8) & 0xFF}, ${c & 0xFF}, ${_round6(((c >>> 24) & 0xFF) / 255)})';
+  final out = <(String, (double, double))>[stops.first];
+  for (var i = 1; i < stops.length; i++) {
+    final (a, pa) = stops[i - 1];
+    final (b, pb) = stops[i];
+    final ca = cssColor(a), cb = cssColor(b);
+    if (ca != null && cb != null && ca != cb && pa != pb) {
+      int? mix(double t) => t == 0
+          ? ca
+          : t == 1
+          ? cb
+          : cssColor('color-mix(${space.take(2).join(' ')}, $a ${((1 - t) * 100).toStringAsFixed(4)}%, $b)');
+      final added = <(double, int)>[];
+      void part(double t0, int c0, double t1, int c1, int depth) {
+        final t = (t0 + t1) / 2, c = mix(t);
+        if (c == null) return;
+        var off = 0;
+        for (final shift in const [24, 16, 8, 0]) {
+          final lerp = (((c0 >> shift) & 0xFF) + ((c1 >> shift) & 0xFF)) / 2;
+          off = math.max(off, (((c >> shift) & 0xFF) - lerp).abs().ceil());
+        }
+        if (off <= 1 || depth == 5) return;
+        part(t0, c0, t, c, depth + 1);
+        added.add((t, c));
+        part(t, c, t1, c1, depth + 1);
+      }
+
+      part(0, ca, 1, cb, 0);
+      for (final (t, c) in added) {
+        out.add((rgba(c), (pa.$1 + (pb.$1 - pa.$1) * t, pa.$2 + (pb.$2 - pa.$2) * t)));
+      }
+    }
+    out.add(stops[i]);
+  }
+  return out;
+}
+
+/// Whether a gradient's `in <space>` is a polar one, whose hue is blended.
+bool _polar(String? space) => space != null && RegExp(r'\bin\s+(hsl|hwb|lch|oklch)\b').hasMatch(space);
+
+double _sin(double r) => math.sin(r);
+
+double _cos(double r) => math.cos(r);
+
+/// Stops as CSS blends them, premultiplied (css-images-3 3.5.2): toward a
+/// clear stop a colour keeps its hue and only fades. Flutter blends the
+/// colours as written, toward the clear stop's own channels -- `transparent`
+/// is clear black, so a glow fades through dark. A clear stop is written as
+/// its neighbours' colours made clear, in two at one place where the two
+/// differ. (study3's `#632479 0%, transparent 62%` card glow came out a
+/// third darker halfway.)
+///
+/// Not in a [polar] space (`in hsl`, `hwb`, `lch`, `oklch`): there the hue
+/// is not premultiplied (css-color-4 12.3) and a clear stop's own hue is
+/// blended toward, `red` to a clear `hwb(120deg ...)` passing yellow
+/// (gradient-powerless-hue-hwb); the stops are left as written.
+List<(String, P)> _premultiplied<P>(List<(String, P)> stops, {bool polar = false}) {
+  if (polar) return stops;
+  int? argb(String c) => cssColor(c);
+  String clear(int c) => 'rgba(${(c >> 16) & 0xFF}, ${(c >> 8) & 0xFF}, ${c & 0xFF}, 0)';
+  final out = <(String, P)>[];
+  for (var i = 0; i < stops.length; i++) {
+    final (c, p) = stops[i];
+    final v = argb(c);
+    if (v == null || (v >>> 24) != 0) {
+      out.add(stops[i]);
+      continue;
+    }
+    final before = i > 0 ? argb(stops[i - 1].$1) : null, after = i < stops.length - 1 ? argb(stops[i + 1].$1) : null;
+    final l = before == null ? null : before & 0xFFFFFF, r = after == null ? null : after & 0xFFFFFF;
+    if (l == null && r == null) {
+      out.add(stops[i]);
+    } else if (l == null || r == null || l == r) {
+      out.add((clear(l ?? r!), p));
+    } else {
+      out
+        ..add((clear(l), p))
+        ..add((clear(r), p));
+    }
+  }
+  return out;
+}
+
+/// Stop positions, each a share of the line and px along it, with the
+/// missing ones filled in (css-images-3 3.5.3): the first at 0, the last at
+/// 1, a run of missing ones spread evenly, and none before the one before
+/// it -- moved up to it here only where the two are in the same units, the
+/// rest at paint time, where the line's length is known
+/// ([LengthStopsGradient]).
+List<(double, double)> _fillStopsAt(List<(double, double)?> given) {
+  final pos = [...given];
+  pos[0] ??= (0, 0);
+  pos[pos.length - 1] ??= (1, 0);
+  var most = pos[0]!;
+  for (var i = 1; i < pos.length; i++) {
+    final p = pos[i];
+    if (p == null) continue;
+    if ((p.$2 == 0 && most.$2 == 0 && p.$1 < most.$1) || (p.$1 == most.$1 && p.$2 < most.$2)) pos[i] = most;
+    most = pos[i]!;
+  }
+  for (var i = 1; i < pos.length; i++) {
+    if (pos[i] != null) continue;
+    var j = i;
+    while (pos[j] == null) {
+      j++;
+    }
+    final from = pos[i - 1]!, to = pos[j]!;
+    for (var k = i; k < j; k++) {
+      final t = (k - i + 1) / (j - i + 1);
+      pos[k] = (from.$1 + (to.$1 - from.$1) * t, from.$2 + (to.$2 - from.$2) * t);
+    }
+  }
+  return [for (final p in pos) p!];
+}
+
+/// Stop positions with the missing ones filled in (css-images-3 3.5.3):
+/// the first at 0, the last at 1, none before the one before it, and a
+/// run of missing ones spread evenly.
+List<double> _fillStops(List<double?> given) {
+  final pos = [...given];
+  pos[0] ??= 0;
+  pos[pos.length - 1] ??= 1;
+  var most = pos[0]!;
+  for (var i = 1; i < pos.length; i++) {
+    if (pos[i] != null) {
+      if (pos[i]! < most) pos[i] = most;
+      most = pos[i]!;
+    }
+  }
+  for (var i = 1; i < pos.length; i++) {
+    if (pos[i] != null) continue;
+    var j = i;
+    while (pos[j] == null) {
+      j++;
+    }
+    final from = pos[i - 1]!, to = pos[j]!;
+    for (var k = i; k < j; k++) {
+      pos[k] = from + (to - from) * (k - i + 1) / (j - i + 1);
+    }
+  }
+  return [for (final p in pos) p!];
+}
+
+double _round6(double v) {
+  final r = (v * 1e6).roundToDouble() / 1e6;
+  return r == 0 ? 0 : r;
+}

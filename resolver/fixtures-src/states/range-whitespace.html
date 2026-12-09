@@ -1,0 +1,22 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>range whitespace</title>
+<style>
+  body { margin: 0; font: 16px/1.4 Helvetica, Arial, sans-serif; color: #222; padding: 16px; }
+  /* blocks at the base width, inline in the wide range: the space between them is drawn only there */
+  .stamp span { font-weight: 700; }
+  @media (max-width: 1023px) { .stamp span { display: block; } }
+  .row { display: block; }
+  @media (min-width: 1024px) { .row em { display: inline; } }
+  .row em { display: block; font-style: normal; color: #555; }
+</style>
+</head>
+<body>
+  <p class="stamp"><span>2019.</span> <span>Second line</span> <span>third</span></p>
+  <p class="row"><em>Left part</em>
+    <em>right part</em></p>
+</body>
+</html>

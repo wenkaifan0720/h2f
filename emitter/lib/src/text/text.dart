@@ -1,0 +1,1006 @@
+part of '../emitter.dart';
+
+/// Text: a run as a Text with its TextStyle, the LineBox that holds its
+/// lines as Blink does, and white space (css-text-3).
+extension _Text on Emitter {
+  X _text(Node n, List<Kid> kids) {
+    stats.texts++;
+    final t = n.text ?? _inheritedText(n);
+    final ws = t['white-space'] ?? 'normal';
+    final wraps = ws != 'nowrap' && ws != 'pre';
+    if (!options.referenceOnly) {
+      if (_solePhrasing(n, kids, t) case final wrapped?) return wrapped;
+      if (_atomicLines(n, kids, t) case final lines?) return lines;
+    }
+    if (_inlineFlowReason(n, kids, t) case final reason?) {
+      final paragraph = _inlineFlow(n, kids, t);
+      if (paragraph is Call) _cssBox(paragraph, reason);
+      // A direct text run is an anonymous flex item (css-flexbox-1 §§4, 9.4).
+      // Its line box takes its fit-content width in a non-stretching column.
+      if (kids.length == 1 &&
+          kids.single is Run &&
+          _isFlexBox(n) &&
+          (n['flex-direction'] ?? 'row').startsWith('column') &&
+          _Flex._align(n['align-items']) != 'CrossAxisAlignment.stretch') {
+        return _shrinkWidth(paragraph);
+      }
+      return paragraph;
+    }
+    final collapse = ws == 'normal' || ws == 'nowrap' || ws == 'pre-line';
+    return _buildPlainText(n, kids, t, ws: ws, wraps: wraps, collapse: collapse);
+  }
+
+  /// A block whose sole non-whitespace child is one inline phrasing element
+  /// (e.g. `<li><a href="#">Privacy</a></li>` or `<h3><a class="stretched">Title</a></h3>`):
+  /// lowers directly to native [Text]/[Text.rich] wrapped in [StateOwner]/[HtmlLink]
+  /// so inline links stay clickable and hoverable without `InlineFlow`.
+  X? _solePhrasing(Node n, List<Kid> kids, Map<String, String> t) {
+    if (int.tryParse(n['-webkit-line-clamp'] ?? '') != null) return null;
+    final significant = <Kid>[
+      for (final k in kids)
+        if (k is Run ? k.text.trim().isNotEmpty : (_display(k as Node) != 'none' && !_isAbs(k))) k,
+    ];
+    if (significant.length != 1 || significant.single is! Node) return null;
+    final k = significant.single as Node;
+    if (k.tag == 'br' || k.pseudo != null || !_phrasing.contains(k.tag) || (k['display'] ?? 'inline') != 'inline') {
+      return null;
+    }
+    if (k.attrs['for'] != null || (k.attrs['id'] != null && _fragmentTargets.contains(k.attrs['id']))) return null;
+    // Only take this path when `_spanOnly` would reject `k` (i.e. `k` owns
+    // states, has focus/hover states, or is a link); plain spans already go
+    // directly through `_buildPlainText`.
+    final isLink = k.tag == 'a' && k.attrs.containsKey('href');
+    final isOwned = k.id != null && options.states && (_owned.containsKey(k.id) || (_toggles[k.id]?.isNotEmpty ?? false));
+    final hasStates = k.states.isNotEmpty || k.ranges.any((b) => b.states.isNotEmpty);
+    if (!isLink && !isOwned && !hasStates) return null;
+    if (k.starting != null || k.frame != null) return null;
+    if ((k['vertical-align'] ?? 'baseline') != 'baseline' || (k['position'] ?? 'static') != 'static') return null;
+    for (final side in const ['top', 'right', 'bottom', 'left']) {
+      if ((parseLen(k['padding-$side'])?.px ?? 0) != 0) return null;
+      final m = parseLen(k['margin-$side'])?.px ?? 0;
+      if (m != 0 && (side == 'top' || side == 'bottom' || m < 0)) return null;
+      if ((parseLen(k['border-$side-width'])?.px ?? 0) > 0 && (k['border-$side-style'] ?? 'none') != 'none') {
+        return null;
+      }
+    }
+    final bg = k['background-color'];
+    if (bg != null && bg != 'transparent' && !RegExp(r'[,/]\s*0\)$').hasMatch(bg)) return null;
+    // Check base-style outline/box-shadow on the origin node so `:focus` /
+    // `:focus-visible` snapshots (already validated by `badStateMap`) stay on
+    // the exact same native widget shape instead of cloning into `InlineFlow`.
+    final orig = (k.id == null ? null : _origin[k.id]) ?? k;
+    for (final (p, none) in const [
+      ('background-image', 'none'),
+      ('transform', 'none'),
+      ('filter', 'none'),
+      ('opacity', '1'),
+      ('mix-blend-mode', 'normal'),
+    ]) {
+      if ((k[p] ?? none) != none) return null;
+    }
+    for (final (p, none) in const [('box-shadow', 'none'), ('outline-style', 'none')]) {
+      if ((orig[p] ?? none) != none) return null;
+    }
+    final kt = k.text ?? t;
+    if (k.kids.any(
+      (c) => c is! Run && (c is! Node || (_display(c) != 'none' && !_isAbs(c) && !_spanOnly(c, kt))),
+    )) {
+      return null;
+    }
+    bool badStateMap(Map<String, StyleDiff> states) {
+      for (final entry in states.entries) {
+        if (entry.key == 'scheme:dark') continue;
+        final isFocusOnly = entry.key.contains(':focus');
+        final d = entry.value;
+        for (final p in d.style.keys) {
+          if (_spanStateStyleProps.contains(p)) continue;
+          if (isFocusOnly && (p.startsWith('outline') || p == 'box-shadow')) continue;
+          return true;
+        }
+        for (final p in d.text?.keys ?? const <String>[]) {
+          if (!_spanStateStyleProps.contains(p)) return true;
+        }
+      }
+      return false;
+    }
+
+    if (badStateMap(k.states) || k.ranges.any((b) => badStateMap(b.states))) return null;
+    final ws = t['white-space'] ?? 'normal';
+    final wraps = ws != 'nowrap' && ws != 'pre';
+    final collapse = ws == 'normal' || ws == 'nowrap' || ws == 'pre-line';
+    var out = _buildPlainText(n, [k], t, ws: ws, wraps: wraps, collapse: collapse, skipChipNode: k);
+    out = _tapOf(k, out);
+    out = _ownerOf(k, out);
+    return out;
+  }
+
+  /// A block whose inline children are purely atomic inline boxes (at most one
+  /// per `<br>`-separated line, e.g. stacked `inline-flex` links or a single
+  /// `inline-block` icon/badge), lowered to native `Align`/`Column`.
+  X? _atomicLines(Node n, List<Kid> kids, Map<String, String> t) {
+    final significant = <Kid>[
+      for (final k in kids)
+        if (k is Run ? k.text.trim().isNotEmpty : (_display(k as Node) != 'none' && !_isAbs(k))) k,
+    ];
+    if (significant.isEmpty) return null;
+    final atoms = <Node>[];
+    var expectAtom = true;
+    for (final k in significant) {
+      if (k is! Node) return null;
+      if (k.tag == 'br') {
+        if (expectAtom) return null; // empty blank line
+        expectAtom = true;
+        continue;
+      }
+      if (!expectAtom || !_atomic(k)) return null;
+      final va = k['vertical-align'] ?? 'baseline';
+      if (!const {'baseline', 'top', 'middle', 'bottom', 'text-top', 'text-bottom'}.contains(va)) return null;
+      final iw = _bb(k, 'width', horizontal: true);
+      if (iw != null && iw.keyword == null && iw.share != null) return null;
+      // An auto-width `inline-block` with wrappable text needs CSS shrink-to-fit
+      // (wrapping at available width); Flutter's IntrinsicWidth would lock its
+      // minIntrinsicWidth to the unwrapped single-line width.
+      if (!(iw?.isPx ?? false) &&
+          k.tag != 'svg' &&
+          k.tag != 'img' &&
+          _display(k) != 'inline-flex' &&
+          !_unbreakable(k)) {
+        return null;
+      }
+      atoms.add(k);
+      expectAtom = false;
+    }
+    if (atoms.isEmpty) return null;
+    final ta = t['text-align'] ?? n['text-align'];
+    final align = switch (ta) {
+      'center' || '-webkit-center' => ('Alignment.topCenter', 'CrossAxisAlignment.center'),
+      'right' || 'end' || '-webkit-right' => ('Alignment.topRight', 'CrossAxisAlignment.end'),
+      _ => ('Alignment.topLeft', 'CrossAxisAlignment.start'),
+    };
+    if (atoms.length > 1 && align.$2 != 'CrossAxisAlignment.start') return null;
+
+    X buildAtom(Node k) {
+      var child = _box(k, const Ctx(Parent.column));
+      final iw = _bb(k, 'width', horizontal: true);
+      if (!(iw?.isPx ?? false) && k.tag != 'svg' && k.tag != 'img' && !_contentWide(child)) {
+        child = Call('IntrinsicWidth', named: {'child': child});
+      }
+      final m = _marginEdges(k);
+      if (!m.isZero) {
+        child = Call('Padding', named: {'padding': _insets(m, prop: 'margin', of: k), 'child': child});
+      }
+      return child;
+    }
+
+    if (atoms.length == 1) {
+      return Call(
+        'Align',
+        named: {'alignment': Lit(align.$1), 'heightFactor': const Lit('1'), 'child': buildAtom(atoms.single)},
+      );
+    }
+    return Call(
+      'Column',
+      named: {
+        'mainAxisSize': const Lit('MainAxisSize.min'),
+        'crossAxisAlignment': Lit(align.$2),
+        'children': ListX([for (final a in atoms) buildAtom(a)]),
+      },
+    );
+  }
+
+  X _buildPlainText(
+    Node n,
+    List<Kid> kids,
+    Map<String, String> t, {
+    required String ws,
+    required bool wraps,
+    required bool collapse,
+    Node? skipChipNode,
+  }) {
+    final keepBreaks = ws.startsWith('pre') || ws == 'break-spaces';
+    // A `br` is a forced break (third field), which white space does not
+    // collapse. A positive fourth field is an inline horizontal gap
+    // (from an inline span's left/right margin), emitted as a `WidgetSpan`.
+    final pieces = <(String, Map<String, String>, bool, double?, X?)>[];
+    final styleNodes = Map<Map<String, String>, Node>.identity();
+    void collect(List<Kid> list, Map<String, String> parentStyle) {
+      for (final k in list) {
+        if (k is Run) {
+          pieces.add((k.text, parentStyle, false, null, null));
+        } else if (k is Node) {
+          if (_display(k) == 'none' || _isAbs(k)) continue;
+          if (k.tag == 'br') {
+            pieces.add(('\n', parentStyle, true, null, null));
+            continue;
+          }
+          if (!options.referenceOnly && !identical(k, skipChipNode) && _isInlineChip(k, parentStyle)) {
+            pieces.add(('', parentStyle, false, null, _buildInlineChip(k, parentStyle)));
+            continue;
+          }
+          final ml = parseLen(k['margin-left'])?.px ?? 0;
+          final mr = parseLen(k['margin-right'])?.px ?? 0;
+          if (ml > 0) pieces.add(('', parentStyle, false, ml, null));
+          final rawKt = k.text ?? parentStyle;
+          final hasOwnDec = k['text-decoration-line'] != null && k['text-decoration-line'] != 'none';
+          final hasState = k.states.isNotEmpty || k.ranges.any((b) => b.states.isNotEmpty);
+          final kt = (identical(rawKt, parentStyle) && (hasOwnDec || hasState))
+              ? Map<String, String>.of(parentStyle)
+              : rawKt;
+          if (!identical(kt, parentStyle) || hasOwnDec || hasState) styleNodes[kt] = k;
+          collect(k.kids, kt);
+          if (mr > 0) pieces.add(('', parentStyle, false, mr, null));
+        }
+      }
+    }
+
+    collect(kids, t);
+    // White space (css-text-3 4.1): collapse runs of spaces, drop the ones at
+    // the start and the end of the block.
+    final out = <(String, Map<String, String>, double?, X?)>[];
+    var lastSpace = true;
+    for (final (s0, style, br, gap, widget) in pieces) {
+      if (widget != null) {
+        out.add(('', style, null, widget));
+        lastSpace = false;
+        continue;
+      }
+      if (gap != null) {
+        out.add(('', style, gap, null));
+        continue;
+      }
+      if (br) {
+        // The spaces before it hang at the line's end, and the ones after it
+        // start the next line: both go.
+        if (collapse && out.isNotEmpty && out.last.$3 == null && out.last.$4 == null && out.last.$1.endsWith(' ')) {
+          final last = out.removeLast();
+          if (last.$1.length > 1) out.add((last.$1.substring(0, last.$1.length - 1), last.$2, null, null));
+        }
+        out.add((s0, style, null, null));
+        lastSpace = true;
+        continue;
+      }
+      var s = s0;
+      if (collapse) {
+        s = keepBreaks
+            ? s.replaceAll(RegExp(r'[ \t]+'), ' ').replaceAll(RegExp(r' ?\n ?'), '\n')
+            : s.replaceAll(RegExp(r'[ \t\n\r\f]+'), ' ');
+        if (lastSpace && s.startsWith(' ')) s = s.substring(1);
+        if (s.isEmpty) continue;
+        lastSpace = s.endsWith(' ') || s.endsWith('\n');
+      }
+      final tt = style['text-transform'] ?? n['text-transform'];
+      if (tt == 'uppercase') s = s.toUpperCase();
+      if (tt == 'lowercase') s = s.toLowerCase();
+      if (tt == 'capitalize') s = s.replaceAllMapped(RegExp(r'(^|\s)(\S)'), (m) => '${m[1]}${m[2]!.toUpperCase()}');
+      // Blink breaks a line after any space, where UAX #14 keeps a space
+      // with a `/` after it (LB13: `142 / 200` is `142 /` and `200` to
+      // Skia, three lines to Chrome): a zero width space after it is the
+      // break, and the line box measures the least width there.
+      if (wraps) s = s.replaceAll(' /', ' $_zwsp/');
+      // Blink keeps a slash with the following ASCII letter (and/or).
+      // Keep that boundary in Skia even when a span ends at the slash.
+      if (wraps && t['text-wrap-mode'] != 'nowrap') {
+        s = s.replaceAll(_slashBeforeLetter, '/$_wordJoiner');
+        if (out.isNotEmpty && out.last.$3 == null && out.last.$4 == null && out.last.$1.endsWith('/') && _startsWithLetter.hasMatch(s)) {
+          final (before, beforeStyle, _, _) = out.removeLast();
+          out.add(('$before$_wordJoiner', beforeStyle, null, null));
+        }
+      }
+      out.add((s, style, null, null));
+    }
+    if (collapse && out.isNotEmpty && out.last.$3 == null && out.last.$4 == null && out.last.$1.endsWith(' ')) {
+      final last = out.removeLast();
+      if (last.$1.length > 1) out.add((last.$1.substring(0, last.$1.length - 1), last.$2, null, null));
+    }
+    final hasGapSpan = out.any((p) => p.$3 != null || p.$4 != null);
+    final plainOut = [for (final p in out) if (p.$3 == null && p.$4 == null) (p.$1, p.$2)];
+    // A glyph the face has none of is drawn by the system's face for it;
+    // Chrome falls back to Apple Color Emoji for emoji, and Flutter has to
+    // be told (it falls back to no loaded face on its own).
+    final emoji = plainOut.any((p) => _emoji.hasMatch(p.$1));
+    final base = _textStyle(t, emoji: emoji, node: n);
+    final clamp = int.tryParse(n['-webkit-line-clamp'] ?? '');
+    final ellipsis = n['text-overflow'] == 'ellipsis' && _clips(n);
+    final align = switch (t['text-align']) {
+      'center' || '-webkit-center' => 'TextAlign.center',
+      'right' || 'end' || '-webkit-right' => 'TextAlign.right',
+      'justify' => 'TextAlign.justify',
+      _ => null,
+    };
+    final ow = t['overflow-wrap'] ?? t['word-wrap'], wb = t['word-break'];
+    final anywhere = ow == 'anywhere' || wb == 'break-word';
+    final breaks = anywhere || ow == 'break-word' || wb == 'break-all';
+    final singleWideWord = !options.referenceOnly &&
+        wraps &&
+        !breaks &&
+        !hasGapSpan &&
+        clamp == null &&
+        !ellipsis &&
+        plainOut.isNotEmpty &&
+        () {
+          final allText = plainOut.map((p) => p.$1).join();
+          return !_breakOpportunity.hasMatch(allText) &&
+              plainOut.any((p) => _longestWord(p.$1, p.$2) > 100);
+        }();
+    final named = <String, X?>{
+      'style': base,
+      'textAlign': align == null ? null : Lit(align),
+      'softWrap': (wraps && !singleWideWord) ? null : const Lit('false'),
+      'maxLines': clamp != null && _display(n) == '-webkit-box' ? Lit('$clamp') : null,
+      'overflow': clamp != null || ellipsis
+          ? const Lit('TextOverflow.ellipsis')
+          : ((wraps && !singleWideWord) ? null : const Lit('TextOverflow.visible')),
+    };
+    final firstStyle = plainOut.isEmpty || (identical(plainOut.first.$2, t) && styleNodes[plainOut.first.$2] == null)
+        ? base
+        : _textStyle(plainOut.first.$2, emoji: emoji, node: styleNodes[plainOut.first.$2] ?? n);
+    final sameStyle = !hasGapSpan &&
+        plainOut.skip(1).every(
+          (p) =>
+              (identical(p.$2, plainOut.first.$2) && styleNodes[p.$2] == styleNodes[plainOut.first.$2]) ||
+              _textStyle(p.$2, emoji: emoji, node: styleNodes[p.$2] ?? n).key == firstStyle.key,
+        );
+    X text;
+    final pictured = hasGapSpan ? null : _pictured(plainOut);
+    if (pictured != null && _sameStrut(plainOut, t)) {
+      // A face fallen back to is no box of its own: with a stated line
+      // height, the line is the strut's, whatever the emoji face's ascent
+      // and descent (Blink counts the faces a text uses only for
+      // `line-height: normal`, InlineBoxState::ComputeTextMetrics).
+      final s = _styleCall(t, emoji).named;
+      named['strutStyle'] = Call(
+        'StrutStyle',
+        named: {
+          for (final k in const ['fontFamily', 'fontSize', 'fontWeight', 'fontStyle', 'height', 'leadingDistribution'])
+            k: s[k],
+          'forceStrutHeight': const Lit('true'),
+        },
+      );
+    } else if (!options.referenceOnly) {
+      // CSS 2.1 §10.8.1: every line box starts with the block's strut as its
+      // minimum line height, even when a child span (or sole span) sets a
+      // smaller line-height.
+      final blockLh = _lineHeightPx(t);
+      if (plainOut.any((p) => !identical(p.$2, t) && _lineHeightPx(p.$2) < blockLh - 0.01)) {
+        final s = _styleCall(t, emoji).named;
+        named['strutStyle'] = Call(
+          'StrutStyle',
+          named: {
+            for (final k in const ['fontFamily', 'fontSize', 'fontWeight', 'fontStyle', 'height', 'leadingDistribution'])
+              k: s[k],
+          },
+        );
+      }
+    }
+    if (pictured == null && sameStyle) {
+      // A block containing only a strong or emphasis span uses the span's style.
+      named['style'] = firstStyle;
+      text = Call('Text', pos: [_Text._paragraphLiteral(plainOut.map((p) => p.$1).join())], named: named);
+    } else if (hasGapSpan) {
+      text = _richWithGaps(out, t, named, emoji, styleNodes, n);
+    } else {
+      text = _rich(pictured ?? plainOut, t, named, emoji, styleNodes, n);
+    }
+    // Skia draws a line at whole pixels, a browser on a 1/64 grid: a
+    // 24.65px line is 25 here. Where every run is set in one line height,
+    // the lines are counted and given that height back.
+    final lh = _lineHeightPx(t);
+    final oneLine = plainOut.every(
+      (p) =>
+          identical(p.$2, t) ||
+          (p.$2['font-size'] == t['font-size'] &&
+              p.$2['line-height'] == t['line-height'] &&
+              p.$2['font-family'] == t['font-family']),
+    );
+    final offGrid = (lh - lh.roundToDouble()).abs() > 0.01 && oneLine;
+    final emitOffGrid = options.referenceOnly && offGrid;
+    final wideWord = wraps && !breaks && !singleWideWord && plainOut.any((p) => _longestWord(p.$1, p.$2) > 120);
+    final hasBreakControl = wraps && !breaks && plainOut.any((p) => p.$1.contains(_zwsp) || p.$1.contains(_wordJoiner));
+    // Emergency breaks in overflow-wrap:anywhere also count toward the
+    // min-content width (css-text-3 §5.5). A native paragraph reports the
+    // whole word even when it would wrap at a smaller assigned width. In plain
+    // mode, native Text already breaks overlong words within assigned bounds,
+    // so LineBox is only needed when an auto-sized ancestor could squeeze a
+    // genuinely long unbroken word below its word width.
+    final hasLongWord = plainOut.any((p) => _longestWord(p.$1, p.$2) > 80);
+    final needsAnywhereBox =
+        wraps && anywhere && (options.referenceOnly || (!_widthFromAbove(n, forLayout: true) && hasLongWord));
+    if (emitOffGrid || (options.referenceOnly && (wideWord || hasBreakControl)) || needsAnywhereBox) {
+      final (a, d, _, _) = _fontBox(t);
+      // Blink keeps the floor of half the leading above the baseline, in
+      // whole pixels, and the rest under it (CalculateLeadingSpace): the
+      // face's metrics say where, at the text's size.
+      final half = ((lh - a - d) / 2).floorToDouble();
+      final face = emitOffGrid ? _faceMetrics(t) : null;
+      _usesCssBox = true;
+      text = Call(
+        'LineBox',
+        named: {
+          'keepWords': wraps && !breaks ? null : const Lit('false'),
+          'anywhere': anywhere ? const Lit('true') : null,
+          'lineHeight': emitOffGrid ? nx(double.parse(lh.toStringAsFixed(4))) : null,
+          'ascent': emitOffGrid && face == null ? nx(double.parse((a + half).toStringAsFixed(4))) : null,
+          'face': face,
+          'child': text,
+        },
+      );
+    }
+    // Text that does not wrap is as wide at its narrowest as at its widest
+    // (css-sizing-3 5.1: min-content is the longest line), where Flutter's
+    // paragraph answers its longest word. A single unbreakable token already
+    // reports its full line width as minIntrinsicWidth.
+    if (!wraps && named['maxLines'] == null && named['overflow']?.render(true) != 'TextOverflow.ellipsis') {
+      final allText = plainOut.map((p) => p.$1).join();
+      final singleToken = !options.referenceOnly && !hasGapSpan && !_breakOpportunity.hasMatch(allText);
+      if (!singleToken) {
+        text = Call('IntrinsicWidth', named: {'child': text});
+      }
+    }
+    final trackingStyle = plainOut.isEmpty ? t : plainOut.first.$2;
+    final tracking = px(trackingStyle['letter-spacing']) ?? 0;
+    final dx = (tracking != 0 &&
+            (options.referenceOnly || tracking.abs() >= 0.3) &&
+            plainOut.every((p) => (px(p.$2['letter-spacing']) ?? 0) == tracking && !_cursiveScript.hasMatch(p.$1)))
+        ? -tracking / 2
+        : 0.0;
+    final dy = !options.referenceOnly && oneLine && plainOut.isNotEmpty ? _cssBaselineOffset(t, exact: dx != 0) : 0.0;
+    if (dx != 0 || dy != 0) {
+      // SkParagraph shifts each line by half its first cluster's spacing
+      // (whereas Blink adds tracking after drawing ink) and rounds the
+      // baseline after leading distribution (whereas Blink floors half
+      // leading separately). A paint-only translate matches Blink's glyph
+      // placement while keeping standard Flutter Text with zero layout shift.
+      text = Call(
+        'Transform.translate',
+        named: {
+          'offset': Call('Offset', pos: [nx(dx), nx(dy)]),
+          'child': text,
+        },
+        ctorConst: false,
+      );
+    }
+    return text;
+  }
+
+  static final _cursiveScript = RegExp(
+    r'[\p{Script=Arabic}\p{Script=Hanifi_Rohingya}\p{Script=Mandaic}\p{Script=Mongolian}\p{Script=Nko}\p{Script=Phags_Pa}\p{Script=Syriac}]',
+    unicode: true,
+  );
+
+  static final _zwsp = String.fromCharCode(0x200B);
+  static const _wordJoiner = '\u2060';
+  static const _joinedSlashLiteral = r'/${_wordJoiner}';
+  static final _slashBeforeLetter = RegExp(r'/(?=[A-Za-z])');
+  static final _startsWithLetter = RegExp(r'^[A-Za-z]');
+  static final _breakOpportunity = RegExp(r'[\s\-/\u200B\u00AD]');
+  static const _spanStateStyleProps = {
+    'color',
+    'text-decoration-line',
+    'text-decoration-color',
+    'text-decoration-style',
+    'text-decoration-thickness',
+    'font-weight',
+    'font-style',
+    'font-size',
+    'letter-spacing',
+    'text-shadow',
+  };
+
+  static Lit _paragraphLiteral(String text) => Lit(str(text).replaceAll('/$_wordJoiner', _joinedSlashLiteral));
+
+  /// Why [n]'s text is set by css_box's InlineFlow rather than as a
+  /// Text: where Blink puts its lines or baseline where Skia's paragraph
+  /// does not, or where an element in it is more than a style of its words.
+  /// A line-clamped block is a Text (its maxLines).
+  String? _inlineFlowReason(Node n, List<Kid> kids, Map<String, String> t) {
+    if (options.referenceOnly && !_allowChecked(n, 'text', 'C-TEXT', 'InlineFlow', 'Text')) {
+      return 'reference path: inline formatting context';
+    }
+    if (int.tryParse(n['-webkit-line-clamp'] ?? '') != null) return null;
+    // Balanced or pretty lines: Flutter's Text has no line-balancing pass,
+    // so keep InlineFlow when text-wrap-style asks for balance or (multi-line) pretty.
+    final ws = t['white-space'] ?? 'normal';
+    final wrapStyle = t['text-wrap-style'];
+    if (ws != 'nowrap' && ws != 'pre' && t['text-wrap-mode'] != 'nowrap') {
+      if (wrapStyle == 'balance') return 'lines of inline boxes: balanced or pretty lines';
+      if (wrapStyle == 'pretty' &&
+          (options.referenceOnly || Emitter._textOf(n).trim().length > 16)) {
+        return 'lines of inline boxes: balanced or pretty lines';
+      }
+    }
+    if (options.referenceOnly) {
+      // A flex item set on its baseline (css-flexbox-1 8.3) stands where Blink
+      // puts the baseline, which InlineFlow's lines do and Skia's rounding
+      // does not; nor does Skia's line where the metrics round.
+      if (_onBaseline(n)) return 'lines of inline boxes: a flex item on its baseline';
+      if (_atomBaseline(n)) return 'lines of inline boxes: an inline-block on its baseline';
+      if (_needsCssBaseline(t)) return 'lines of inline boxes: a baseline Skia rounds';
+    }
+    if (kids.any((k) => k is Node && !_spanOnly(k, t))) return 'lines of inline boxes: inline elements in it';
+    return null;
+  }
+
+  /// Whether inline element [k] in text styled [t] is only a style of its
+  /// words, a span of the Text (`<b>`, `<em>`, a link): no box of its own
+  /// (padding, border, margin, a paint, a shift off the baseline), no states
+  /// or motion, nothing in it but words, set in the text's face, size and
+  /// line height so the lines are as high as the text's own.
+  bool _spanOnly(Node k, Map<String, String> t) {
+    if (k.tag == 'br') return true;
+    if (!options.referenceOnly && _isInlineChip(k, t)) return true;
+    final okPseudo = !options.referenceOnly && (k.pseudo == 'before' || k.pseudo == 'after') && k.kids.isNotEmpty;
+    if ((k.pseudo != null && !okPseudo) ||
+        (!okPseudo && !_phrasing.contains(k.tag)) ||
+        (k['display'] ?? 'inline') != 'inline') {
+      return false;
+    }
+    if ((options.referenceOnly && k.attrs['href'] != null) ||
+        k.attrs['for'] != null ||
+        (k.attrs['id'] != null && _fragmentTargets.contains(k.attrs['id']))) {
+      return false;
+    }
+    final kt = k.text ?? t;
+    if (k.kids.any(
+      (c) =>
+          c is! Run &&
+          (c is! Node ||
+              (_display(c) != 'none' && !_isAbs(c) && (options.referenceOnly || !_spanOnly(c, kt)))),
+    )) {
+      return false;
+    }
+    bool hasNonTextState(Node x) {
+      bool badMap(Map<String, StyleDiff> states) {
+        for (final entry in states.entries) {
+          if (entry.key == 'scheme:dark') continue;
+          final isFocusOnly = entry.key.contains(':focus');
+          final d = entry.value;
+          for (final p in d.style.keys) {
+            if (_spanStateStyleProps.contains(p)) continue;
+            if (isFocusOnly && (p.startsWith('outline') || p == 'box-shadow')) continue;
+            return true;
+          }
+          if ((d.text?.keys ?? const <String>[]).any((p) => !_spanStateStyleProps.contains(p))) return true;
+        }
+        return false;
+      }
+
+      bool isSelfPseudoKey(String key, String? id) {
+        final parts = key.split(' ');
+        for (final p in parts) {
+          if (p == 'scheme:dark') continue;
+          final suffix = (id != null && p.startsWith('$id:')) ? p.substring(id.length) : p;
+          if (suffix != ':hover' && suffix != ':focus' && suffix != ':focus-visible') return false;
+        }
+        return true;
+      }
+
+      if (x.id != null && _owned.containsKey(x.id)) {
+        // An inline `<a>` whose only states are self `:hover`/`:focus` text-style
+        // diffs (`InlineBox` does not mount a `StateOwner` either) can lower to
+        // a native `TextSpan` inside `Text.rich`.
+        final plainHoverLink =
+            !options.referenceOnly &&
+            x.tag == 'a' &&
+            x.attrs['href'] != null &&
+            !(page.stateIndex[x.id]?.any((other) => other != x.id) ?? false) &&
+            x.states.keys.every((key) => isSelfPseudoKey(key, x.id)) &&
+            x.ranges.every((b) => b.states.keys.every((key) => isSelfPseudoKey(key, x.id)));
+        if (!plainHoverLink) return true;
+      }
+      if (badMap(x.states)) return true;
+      return x.ranges.any((b) => badMap(b.states));
+    }
+
+    if ((options.referenceOnly
+            ? (k.states.isNotEmpty || k.ranges.any((b) => b.states.isNotEmpty))
+            : hasNonTextState(k)) ||
+        k.starting != null ||
+        k.frame != null) {
+      return false;
+    }
+    if (options.referenceOnly) {
+      for (final p in const ['font-family', 'font-size', 'line-height', 'text-shadow']) {
+        if (kt[p] != t[p]) return false;
+      }
+    } else if (kt['font-family'] != t['font-family'] && _mixedSpanHeightDrift(kt, t)) {
+      return false;
+    }
+    if ((k['vertical-align'] ?? 'baseline') != 'baseline' || (k['position'] ?? 'static') != 'static') return false;
+    for (final side in const ['top', 'right', 'bottom', 'left']) {
+      if ((parseLen(k['padding-$side'])?.px ?? 0) != 0) return false;
+      final m = parseLen(k['margin-$side'])?.px ?? 0;
+      if (m != 0 && (options.referenceOnly || side == 'top' || side == 'bottom' || m < 0)) return false;
+      if ((parseLen(k['border-$side-width'])?.px ?? 0) > 0 && (k['border-$side-style'] ?? 'none') != 'none') {
+        return false;
+      }
+    }
+    final bg = k['background-color'];
+    if (bg != null && bg != 'transparent' && !RegExp(r'[,/]\s*0\)$').hasMatch(bg)) return false;
+    final orig = (!options.referenceOnly && k.id != null) ? (_origin[k.id] ?? k) : k;
+    for (final (p, none) in const [
+      ('background-image', 'none'),
+      ('transform', 'none'),
+      ('filter', 'none'),
+      ('opacity', '1'),
+      ('mix-blend-mode', 'normal'),
+    ]) {
+      if ((k[p] ?? none) != none) return false;
+    }
+    for (final (p, none) in const [('box-shadow', 'none'), ('outline-style', 'none')]) {
+      if ((orig[p] ?? none) != none) return false;
+    }
+    return true;
+  }
+
+  /// Whether inline span [kt] inside block [t] produces a different line-box
+  /// height in Skia's `Text.rich` vs Blink's CSS 2.1 §10.8.1 inline formatting.
+  bool _mixedSpanHeightDrift(Map<String, String> kt, Map<String, String> t) {
+    final (a1, d1, _, _) = _fontBox(t);
+    final (a2, d2, _, _) = _fontBox(kt);
+    final lh1 = _lineHeightPx(t);
+    final lh2 = _lineHeightPx(kt);
+    final bTop1 = a1 + ((lh1 - a1 - d1) / 2).floorToDouble();
+    final bBot1 = lh1 - bTop1;
+    final bTop2 = a2 + ((lh2 - a2 - d2) / 2).floorToDouble();
+    final bBot2 = lh2 - bTop2;
+    final blinkH = math.max(bTop1, bTop2) + math.max(bBot1, bBot2);
+    double skTop(Map<String, String> s, double lh) {
+      final f = _face(s);
+      final m = f == null ? null : fontMetrics(f.file);
+      if (m == null) return (lh * 0.8).roundToDouble();
+      final k = (px(s['font-size']) ?? 16) / m.upem;
+      return ((lh + (m.ascent + m.descent) * k) / 2).roundToDouble();
+    }
+
+    final sTop1 = skTop(t, lh1);
+    final sBot1 = lh1.roundToDouble() - sTop1;
+    final sTop2 = skTop(kt, lh2);
+    final sBot2 = lh2.roundToDouble() - sTop2;
+    final skiaH = math.max(sTop1, sTop2) + math.max(sBot1, sBot2);
+    final blinkExtra = blinkH - math.max(lh1, lh2);
+    final skiaExtra = skiaH - math.max(lh1.roundToDouble(), lh2.roundToDouble());
+    return (blinkExtra - skiaExtra).abs() >= 0.85;
+  }
+
+  /// A short inline styled chip/code badge (`<code>`, `<span>`, `<kbd>`, `<mark>`),
+  /// superscript (`<sup>`), or short inline `<a>` link (optionally wrapping a
+  /// single `<code>`/`<span>`) that lowers cleanly to a native [WidgetSpan]
+  /// inside `Text.rich`.
+  bool _isInlineChip(Node k, Map<String, String> t) {
+    if (k.pseudo != null || (k['display'] ?? 'inline') != 'inline') return false;
+    if (k.attrs['for'] != null || (k.attrs['id'] != null && _fragmentTargets.contains(k.attrs['id']))) {
+      return false;
+    }
+    if (k.starting != null || k.frame != null || (k['position'] ?? 'static') != 'static') return false;
+    final isShortLink = k.tag == 'a' && k.attrs['href'] != null;
+    if (!isShortLink && k.attrs['href'] != null) return false;
+    if (isShortLink) {
+      if (page.stateIndex[k.id]?.any((other) => other != k.id) ?? false) return false;
+      bool badLinkStates(Map<String, StyleDiff> states) {
+        for (final entry in states.entries) {
+          if (entry.key == 'scheme:dark') continue;
+          for (final p in entry.key.split(' ')) {
+            if (p == 'scheme:dark') continue;
+            final suffix = (k.id != null && p.startsWith('${k.id}:')) ? p.substring(k.id!.length) : p;
+            if (suffix != ':hover' && suffix != ':focus' && suffix != ':focus-visible' && suffix != ':active') {
+              return true;
+            }
+          }
+          final isFocusOnly = entry.key.contains(':focus');
+          final d = entry.value;
+          for (final p in d.style.keys) {
+            if (_spanStateStyleProps.contains(p)) continue;
+            if (isFocusOnly && (p.startsWith('outline') || p == 'box-shadow')) continue;
+            return true;
+          }
+          if ((d.text?.keys ?? const <String>[]).any((p) => !_spanStateStyleProps.contains(p))) return true;
+        }
+        return false;
+      }
+
+      if (badLinkStates(k.states) || k.ranges.any((b) => badLinkStates(b.states))) return false;
+    } else {
+      if (k.id != null && _owned.containsKey(k.id)) return false;
+      if (k.states.keys.any((s) => s != 'scheme:dark') || k.ranges.any((b) => b.states.keys.any((s) => s != 'scheme:dark'))) {
+        return false;
+      }
+    }
+    Node contentNode = k;
+    if (isShortLink && k.kids.length == 1 && k.kids.single is Node) {
+      final inner = k.kids.single as Node;
+      if (!const {'code', 'kbd', 'samp', 'mark', 'span', 'strong', 'em', 'b', 'i'}.contains(inner.tag) ||
+          inner.pseudo != null ||
+          (inner['display'] ?? 'inline') != 'inline' ||
+          inner.states.keys.any((s) => s != 'scheme:dark') ||
+          inner.ranges.any((b) => b.states.keys.any((s) => s != 'scheme:dark')) ||
+          (inner.id != null && _owned.containsKey(inner.id))) {
+        return false;
+      }
+      contentNode = inner;
+    }
+    if (contentNode.kids.isEmpty || contentNode.kids.any((c) => c is! Run)) return false;
+    final txt = [for (final c in contentNode.kids) (c as Run).text].join().trim();
+    if (txt.isEmpty || txt.length > (isShortLink ? 20 : 28) || _emojiPresentation.hasMatch(txt)) return false;
+    if (isShortLink && txt.contains(' ') && txt.length > 14) return false;
+    final va = contentNode['vertical-align'] ?? k['vertical-align'] ?? 'baseline';
+    final isSup = !isShortLink && (k.tag == 'sup' || va == 'super') && txt.length <= 8;
+    if (va != 'baseline' && !isSup) return false;
+    if (!isShortLink && !isSup && !const {'code', 'kbd', 'samp', 'mark', 'span'}.contains(k.tag)) return false;
+    for (final node in [k, if (!identical(contentNode, k)) contentNode]) {
+      final origNode = (node.id != null ? _origin[node.id] : null) ?? node;
+      for (final (p, none) in const [
+        ('background-image', 'none'),
+        ('transform', 'none'),
+        ('filter', 'none'),
+        ('opacity', '1'),
+      ]) {
+        if ((node[p] ?? none) != none) return false;
+      }
+      for (final (p, none) in const [('box-shadow', 'none'), ('outline-style', 'none')]) {
+        if ((origNode[p] ?? none) != none) return false;
+      }
+      if ((parseLen(node['margin-top'])?.px ?? 0) != 0 || (parseLen(node['margin-bottom'])?.px ?? 0) != 0) return false;
+      if ((parseLen(node['margin-left'])?.px ?? 0) < 0 || (parseLen(node['margin-right'])?.px ?? 0) < 0) return false;
+    }
+    final pad = _padding(contentNode), bor = _border(contentNode);
+    final bg = contentNode['background-color'];
+    final hasBg = bg != null && bg != 'transparent' && !RegExp(r'[,/]\s*0\)$').hasMatch(bg);
+    final hasBox = !pad.isZero || !bor.isZero || hasBg;
+    if (!isSup && !isShortLink && !hasBox) return false;
+    return true;
+  }
+
+  X _buildInlineChip(Node k, Map<String, String> parentStyle) {
+    final isShortLink = k.tag == 'a' && k.attrs['href'] != null;
+    final contentNode = (isShortLink && k.kids.length == 1 && k.kids.single is Node) ? k.kids.single as Node : k;
+    final kt = contentNode.text ?? k.text ?? parentStyle;
+    var s = [for (final c in contentNode.kids) (c as Run).text].join().replaceAll(RegExp(r'[ \t\n\r\f]+'), ' ').trim();
+    final tt = kt['text-transform'] ?? contentNode['text-transform'] ?? k['text-transform'];
+    if (tt == 'uppercase') s = s.toUpperCase();
+    if (tt == 'lowercase') s = s.toLowerCase();
+    final emoji = _emoji.hasMatch(s);
+    final style = _textStyle(kt, emoji: emoji, node: identical(contentNode, k) ? k : k);
+    final va = contentNode['vertical-align'] ?? k['vertical-align'] ?? 'baseline';
+    final isSup = !isShortLink && (k.tag == 'sup' || va == 'super');
+    final pad = _padding(contentNode), bor = _border(contentNode);
+    final ml = (parseLen(k['margin-left'])?.px ?? 0) + (identical(contentNode, k) ? 0 : (parseLen(contentNode['margin-left'])?.px ?? 0));
+    final mr = (parseLen(k['margin-right'])?.px ?? 0) + (identical(contentNode, k) ? 0 : (parseLen(contentNode['margin-right'])?.px ?? 0));
+    final margin = (ml > 0 || mr > 0) ? Edges(ml, 0, mr, 0) : Edges.zero;
+    final (radius, rounded) = _radius(contentNode);
+    final border = _borderX(contentNode, bor, rounded);
+    final bg = _color(contentNode['background-color']);
+    final argb = cssColor(contentNode['background-color']) ?? 0;
+    final hasBg = bg != null && argb != 0;
+    X chip = Call('Text', pos: [_Text._paragraphLiteral(s)], named: {'style': style});
+    final dec = (hasBg || border != null || radius != null)
+        ? _shared(
+            'd',
+            Call('BoxDecoration', named: {'color': hasBg ? bg : null, 'border': border, 'borderRadius': radius}),
+            use: _useOf(contentNode, 'decoration'),
+          )
+        : null;
+    if (dec != null || !pad.isZero || !margin.isZero) {
+      chip = Call(
+        'Container',
+        named: {
+          if (!margin.isZero) 'margin': _insets(margin, prop: 'margin', of: contentNode),
+          if (!pad.isZero) 'padding': _insets(pad, prop: 'padding', of: contentNode),
+          if (dec != null) 'decoration': dec,
+          'child': chip,
+        },
+        ctorConst: false,
+      );
+    }
+    if (isShortLink) {
+      chip = _tapOf(k, chip);
+      chip = _ownerOf(k, chip);
+    }
+    return Call(
+      'WidgetSpan',
+      named: {
+        'alignment': Lit(isSup ? 'PlaceholderAlignment.top' : 'PlaceholderAlignment.baseline'),
+        if (!isSup) 'baseline': const Lit('TextBaseline.alphabetic'),
+        'child': chip,
+      },
+    );
+  }
+
+  /// The elements that hold words and may be no more than their style.
+  static const _phrasing = {
+    'span', 'b', 'strong', 'em', 'i', 'u', 's', 'small', 'mark', 'code', 'a', 'abbr', 'cite', 'q', //
+    'del', 'ins', 'kbd', 'samp', 'var', 'time', 'label', 'data', 'bdi', 'dfn', 'font',
+  };
+
+  /// Whether [n]'s last line is the baseline of an inline-level box its
+  /// parent's line sets on it (CSS 2.1 10.8.1: an inline-block's baseline is
+  /// its last line box's): [n] is that box, or the last thing in it. The
+  /// line stands it where Blink puts the baseline, its ascent and the half
+  /// leading over it in whole pixels, where Skia's own is a fraction off.
+  bool _atomBaseline(Node n) {
+    bool atom(Node c) => const {'inline-block', 'inline-flex', 'inline-grid'}.contains(c['display']);
+    if (atom(n)) return true;
+    final p = n.parent;
+    if (p == null || p['display'] != 'inline-block') return false;
+    final flow = p.kids.whereType<Node>().where((k) => !_isAbs(k) && (k['float'] ?? 'none') == 'none').toList();
+    return flow.isNotEmpty && identical(flow.last, n);
+  }
+
+  /// Whether [n] is in an item a flex row sets on its baseline, whose first
+  /// baseline may be [n]'s own.
+  bool _onBaseline(Node n) {
+    for (var c = n; c.parent != null; c = c.parent!) {
+      final p = c.parent!;
+      if (_isFlexBox(p) &&
+          (p['flex-direction'] ?? 'row').startsWith('row') &&
+          (c['align-self'] == 'baseline' ||
+              ((c['align-self'] ?? 'auto') == 'auto' && (p['align-items'] ?? '').endsWith('baseline')))) {
+        return true;
+      }
+    }
+    return false;
+  }
+
+  /// The colours' names in tokens.dart ([Tokens.colorRoles]): the page's
+  /// custom properties, the first page of a folder to name a colour keeping
+  /// it. A colour no custom property names is named where it is used
+  /// ([_useOf]), else for its value; no colour is named for a part it is
+  /// guessed to play.
+  void _nameColors() {
+    if (options.sourceShapeOnly) return;
+    final roles = tokens.colorRoles;
+    String hex(int argb) => argb.toRadixString(16).padLeft(8, '0');
+    final taken = roles.values.toSet();
+    for (final MapEntry(:key, :value) in page.tokens.entries) {
+      final id = _identifier(key), argb = cssColor(value);
+      if (id == null || argb == null || argb >>> 24 == 0) continue;
+      if (roles.containsKey(hex(argb)) || taken.contains(id)) continue;
+      roles[hex(argb)] = id;
+      taken.add(id);
+    }
+  }
+
+  static const _reserved = {
+    'as',
+    'assert',
+    'async',
+    'await',
+    'break',
+    'case',
+    'catch',
+    'class',
+    'const',
+    'continue',
+    'default',
+    'do',
+    'else',
+    'enum',
+    'extends',
+    'false',
+    'final',
+    'finally',
+    'for',
+    'if',
+    'in',
+    'is',
+    'new',
+    'null',
+    'return',
+    'super',
+    'switch',
+    'this',
+    'throw',
+    'true',
+    'try',
+    'var',
+    'void',
+    'while',
+    'with',
+    'context',
+    'width',
+    'height',
+    'key',
+    'child',
+    'children',
+    'pictures',
+    'color',
+  };
+
+  /// A custom property's name as a Dart name: `--ink-2` is `ink2`,
+  /// `--brand-blue` `brandBlue`; null where nothing of it is left.
+  static String? _identifier(String property) {
+    final parts = property
+        .replaceFirst(RegExp(r'^-+'), '')
+        .split(RegExp(r'[-_]+'))
+        .map((p) => p.replaceAll(RegExp(r'[^A-Za-z0-9]'), ''));
+    final words = [
+      for (final p in parts)
+        if (p.isNotEmpty) p,
+    ];
+    if (words.isEmpty) return null;
+    var id =
+        words.first.toLowerCase() +
+        [for (final w in words.skip(1)) w[0].toUpperCase() + w.substring(1).toLowerCase()].join();
+    if (!RegExp(r'^[a-z]').hasMatch(id)) return null;
+    // Not a keyword, a token's own name, or a widget's parameter (`text`,
+    // `id2`, ...).
+    if (_reserved.contains(id) ||
+        RegExp(r'^(c|t|d|p|rt)\d').hasMatch(id) ||
+        RegExp(r'^(color|text|id|picture|svg|style)\d*$').hasMatch(id) ||
+        const {'sv', 'kv', 'son'}.contains(id)) {
+      id = '${id}Color';
+    }
+    return id;
+  }
+
+  /// The advance of the widest word of [s] set in [t], in px, from the
+  /// face's own advances (no kerning).
+  double _longestWord(String s, Map<String, String> t) {
+    final face = _face(t);
+    final size = px(t['font-size']) ?? 16;
+    final spacing = px(t['letter-spacing']) ?? 0;
+    var widest = 0.0;
+    for (final word in s.split(RegExp(r'\s+'))) {
+      var w = 0.0;
+      for (final cp in word.runes) {
+        final adv = face == null ? null : glyphAdvance(face.file, cp);
+        w += (adv == null ? size * 0.6 : adv.$1 * size / adv.$2) + spacing;
+      }
+      if (w > widest) widest = w;
+    }
+    return widest;
+  }
+
+  static final _emoji = RegExp(r'[\u{2190}-\u{2BFF}\u{1F000}-\u{1FAFF}\u{FE0F}]', unicode: true);
+
+  static final _emojiPresentation = RegExp(r'[\uFE0F\p{Emoji_Presentation}]', unicode: true);
+
+  /// Font selection applies to the whole extended grapheme cluster (UAX #29).
+  /// A VS16 can sit in the middle of a ZWJ sequence with skin-tone modifiers.
+  static Iterable<(String, bool)> _emojiParts(String s) sync* {
+    if (!_emojiPresentation.hasMatch(s)) {
+      yield (s, false);
+      return;
+    }
+    var textStart = 0;
+    var offset = 0;
+    for (final cluster in s.characters) {
+      if (_emojiPresentation.hasMatch(cluster)) {
+        if (textStart < offset) yield (s.substring(textStart, offset), false);
+        yield (cluster, true);
+        textStart = offset + cluster.length;
+      }
+      offset += cluster.length;
+    }
+    if (textStart < s.length) yield (s.substring(textStart), false);
+  }
+
+  /// [out] with each emoji presentation sequence a piece of its own in the
+  /// emoji face ([_inEmojiFace]); null where it has none. Chrome draws the
+  /// sequence in a colour emoji face even where the text's own face has the
+  /// character (`❤` in Inter), and Skia in that face, as text.
+  List<(String, Map<String, String>)>? _pictured(List<(String, Map<String, String>)> out) {
+    if (!out.any((p) => _emojiPresentation.hasMatch(p.$1))) return null;
+    return [
+      for (final (s, style) in out)
+        for (final (part, pictured) in _emojiParts(s)) (part, pictured ? _inEmojiFace(style) : style),
+    ];
+  }
+
+  /// Whether every piece of [out] is set in [t]'s face, size and stated
+  /// line height: one inline box, whose line is its strut.
+  bool _sameStrut(List<(String, Map<String, String>)> out, Map<String, String> t) {
+    if ((t['line-height'] ?? 'normal') == 'normal') return false;
+    return out.every(
+      (p) =>
+          identical(p.$2, t) ||
+          (p.$2['font-size'] == t['font-size'] &&
+              p.$2['line-height'] == t['line-height'] &&
+              p.$2['font-family'] == t['font-family'] &&
+              p.$2['font-weight'] == t['font-weight'] &&
+              p.$2['font-style'] == t['font-style']),
+    );
+  }
+
+  /// [style] set in the emoji face.
+  Map<String, String> _inEmojiFace(Map<String, String> style) => {...style, 'font-family': '"${options.emojiFamily}"'};
+}

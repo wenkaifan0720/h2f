@@ -1,0 +1,22 @@
+<!doctype html>
+<html lang="en"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1">
+<title>:checked toggle</title>
+<style>
+*{box-sizing:border-box}
+body{margin:0;font-family:system-ui,sans-serif;font-size:16px;line-height:1.4;color:#1f2937;background:#f8fafc}
+button,input,select,textarea{font-family:inherit}
+main{max-width:720px;margin:0 auto;padding:32px 20px;display:flex;flex-direction:column;gap:20px}
+h1{font-size:22px;margin:0}
+
+.switch{display:flex;align-items:center;gap:12px;cursor:pointer}
+.switch input{position:absolute;opacity:0;width:1px;height:1px}
+.track{position:relative;width:52px;height:30px;border-radius:15px;background:#cbd5e1;transition:background-color .25s}
+.knob{position:absolute;top:3px;left:3px;width:24px;height:24px;border-radius:50%;background:#fff;box-shadow:0 1px 3px rgba(0,0,0,.3);transition:left .25s ease}
+.switch input:checked+.track{background:#22c55e}
+.switch input:checked+.track .knob{left:25px}
+.switch input:checked~.label{font-weight:700}
+</style></head><body><main>
+<h1>:checked toggle</h1>
+<label class="switch"><input type="checkbox"><span class="track"><span class="knob"></span></span><span class="label">Notifications</span></label>
+<label class="switch"><input type="checkbox" checked><span class="track"><span class="knob"></span></span><span class="label">Location</span></label>
+</main></body></html>
