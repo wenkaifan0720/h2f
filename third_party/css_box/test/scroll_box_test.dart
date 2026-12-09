@@ -378,4 +378,40 @@ void main() {
       expect((under, panel), (0, 1));
     });
   });
+
+  testWidgets('ScrollBox inside an unbounded outer SingleChildScrollView paints without NaN', (tester) async {
+    await tester.pumpWidget(
+      Directionality(
+        textDirection: TextDirection.ltr,
+        child: SingleChildScrollView(
+          child: ConstrainedBox(
+            constraints: const BoxConstraints(minHeight: 400),
+            child: const ScrollBox(
+              vertical: true,
+              child: OverflowBox(
+                alignment: Alignment.topLeft,
+                minHeight: 0,
+                maxHeight: double.infinity,
+                fit: OverflowBoxFit.deferToChild,
+                child: StickyBlock(
+                  child: ColoredBox(
+                    color: Color(0xFFFFFFFF),
+                    child: Column(
+                      mainAxisSize: MainAxisSize.min,
+                      children: [
+                        Sticky(top: 0, child: SizedBox(width: 200, height: 60, child: ColoredBox(color: Color(0xFF1E88E5)))),
+                        SizedBox(width: 200, height: 600, child: ColoredBox(color: Color(0xFF43A047))),
+                      ],
+                    ),
+                  ),
+                ),
+              ),
+            ),
+          ),
+        ),
+      ),
+    );
+    expect(tester.takeException(), isNull);
+    expect(_position(tester, Axis.vertical).pixels.isFinite, isTrue);
+  });
 }

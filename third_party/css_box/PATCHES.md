@@ -613,3 +613,14 @@ glyphs by the difference to the *layout* baseline can put them a device
 pixel high or low. Paint using the difference to the rounded glyph baseline.
 The regression compares the ink at four different quarter-pixel origins.
 [SkParagraph baseline snapping](https://skia.googlesource.com/skia/+/8df24be66531469e576a806749a0202ae26b8d08/modules/skparagraph/src/TextLine.cpp#374).
+
+## Guard ScrollPort, furthestEdge, and Sticky against non-finite extents
+
+When a `ScrollBox` is mounted inside an unbounded outer `SingleChildScrollView`
+(such as an app frame wrapping a lowered sticky document), a non-finite child or
+viewport extent caused `far - view` (`infinity - infinity`) to pass `NaN` into
+`ViewportOffset.applyContentDimensions`, painting at `Offset(0, NaN)` and
+tripping CanvasKit's `Rect` validator. `RenderScrollPort`, `furthestEdge`, and
+`RenderSticky.shift` now guard non-finite sizes and offsets, clamping scroll
+extents and sticky shifts to `0.0`.
+

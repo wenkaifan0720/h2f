@@ -318,8 +318,9 @@ class RenderSticky extends RenderProxyBox with ChildDryBaseline, KeptUnderHatch,
       if (p is RenderScrollPort) continue;
       if (p is RenderAbstractViewport || p is RenderStickyPort) break;
     }
-    if (port == null || !port.hasSize) return Offset.zero;
+    if (port == null || !port.hasSize || !port.size.isFinite) return Offset.zero;
     final at = MatrixUtils.transformPoint(getTransformTo(port), Offset.zero);
+    if (!at.isFinite) return Offset.zero;
     final room = port.size;
     double toward(double d, double room) => d > 0 ? math.min(d, math.max(0.0, room)) : math.max(d, math.min(0.0, room));
     final top = _inset(_top, _topShare, room.height), bottom = _inset(_bottom, _bottomShare, room.height);
@@ -329,23 +330,25 @@ class RenderSticky extends RenderProxyBox with ChildDryBaseline, KeptUnderHatch,
     if (dy == 0.0 && bottom != null) dy = math.min(0.0, (room.height - bottom) - (at.dy + size.height));
     if (left case final l?) dx = math.max(0.0, l - at.dx);
     if (dx == 0.0 && right != null) dx = math.min(0.0, (room.width - right) - (at.dx + size.width));
-    if (block != null && block.hasSize) {
+    if (block != null && block.hasSize && block.size.isFinite) {
       final b = MatrixUtils.transformPoint(block.getTransformTo(port), Offset.zero);
-      final e = block.inset;
-      dy = toward(
-        dy,
-        dy > 0
-            ? (b.dy + block.size.height - e.bottom - _margin.bottom) - (at.dy + size.height)
-            : (b.dy + e.top + _margin.top) - at.dy,
-      );
-      dx = toward(
-        dx,
-        dx > 0
-            ? (b.dx + block.size.width - e.right - _margin.right) - (at.dx + size.width)
-            : (b.dx + e.left + _margin.left) - at.dx,
-      );
+      if (b.isFinite) {
+        final e = block.inset;
+        dy = toward(
+          dy,
+          dy > 0
+              ? (b.dy + block.size.height - e.bottom - _margin.bottom) - (at.dy + size.height)
+              : (b.dy + e.top + _margin.top) - at.dy,
+        );
+        dx = toward(
+          dx,
+          dx > 0
+              ? (b.dx + block.size.width - e.right - _margin.right) - (at.dx + size.width)
+              : (b.dx + e.left + _margin.left) - at.dx,
+        );
+      }
     }
-    return Offset(dx, dy);
+    return Offset(dx.isFinite ? dx : 0.0, dy.isFinite ? dy : 0.0);
   }
 
   @override

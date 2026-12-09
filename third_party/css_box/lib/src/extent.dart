@@ -95,7 +95,7 @@ double furthestEdge(RenderBox child, Axis axis) {
       if (o is! RenderPositionedBox || o.parent is! RenderFractionalTranslation) {
         final r = MatrixUtils.transformRect(m, Offset.zero & o.size);
         final edge = math.min(down ? r.bottom : r.right, cap);
-        if (edge > far) far = edge;
+        if (edge.isFinite && edge > far) far = edge;
       }
       if (o is RenderClipRect) {
         final clip = o.clipper?.getClip(o.size);

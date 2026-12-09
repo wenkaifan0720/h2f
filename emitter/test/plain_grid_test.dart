@@ -133,4 +133,70 @@ void main() {
     });
     expect(code, contains('Tracks('));
   });
+
+  test('minmax(0, 1fr) grid with white-space:nowrap child inside auto grid stays Tracks', () {
+    final page = Page.fromJson({
+      'viewport': {'width': 320, 'height': 200},
+      'root': {
+        'id': 'e0',
+        'tag': 'div',
+        'style': {'display': 'block'},
+        'text': {'font-size': '14px', 'color': 'rgb(0, 0, 0)'},
+        'children': [
+          {
+            'id': 'legend',
+            'tag': 'ul',
+            'style': {'display': 'grid', 'row-gap': '6px'},
+            'children': [
+              {
+                'id': 'item',
+                'tag': 'li',
+                'style': {
+                  'display': 'grid',
+                  'grid-template-columns': '10px minmax(0px, 1fr) auto',
+                  'column-gap': '12px',
+                  'align-items': 'center',
+                },
+                'children': [
+                  {
+                    'id': 'sw',
+                    'tag': 'span',
+                    'style': {'display': 'block', 'width': '10px', 'height': '30px'},
+                  },
+                  {
+                    'id': 'meta',
+                    'tag': 'span',
+                    'style': {'display': 'block'},
+                    'children': [
+                      {
+                        'id': 'val',
+                        'tag': 'span',
+                        'style': {'display': 'block'},
+                        'text': {'white-space': 'nowrap', 'font-size': '14px', 'color': 'rgb(0, 0, 0)'},
+                        'children': [
+                          {'text': '8,432 / 10,000 steps'},
+                        ],
+                      },
+                    ],
+                  },
+                  {
+                    'id': 'pct',
+                    'tag': 'span',
+                    'style': {'display': 'block'},
+                    'children': [
+                      {'text': '84%'},
+                    ],
+                  },
+                ],
+              },
+            ],
+          },
+        ],
+      },
+    }, id: 'ring_item');
+    final emitter = Emitter(page, Tokens(), options: const Options(keys: true))..lower();
+    final code = emitter.render().replaceAll(RegExp(r'\s+'), ' ');
+    expect(code, contains("Tracks(key: Key('item')"));
+    expect(code, contains('TrackSize.between(TrackSize.fixed(0), TrackSize.flex(1),'));
+  });
 }

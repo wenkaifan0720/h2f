@@ -1206,7 +1206,11 @@ extension _Flex on Emitter {
         !(options.referenceOnly ? (parseLen(cg)?.isPx ?? false) : (parseLen(cg)?.isFixed ?? false))) {
       return no('a gap not in px');
     }
-    final knownW = !horizScroll && (inner.tightW || (!options.referenceOnly && _widthFromAbove(n, forLayout: true)));
+    // `FlexCell` passes `tightW: true` even when the cell is intrinsically sized,
+    // so require `_widthFromAbove` for `Parent.flexLine` (matching `_plainWrap`).
+    final knownW = !horizScroll &&
+        ((inner.tightW && inner.parent != Parent.flexLine) ||
+            (!options.referenceOnly && _widthFromAbove(n, forLayout: true)));
     final hasGrowKid = kids.any((k) => k is Node && (_num(k['flex-grow']) ?? 0) > 0);
     final parentIsGrid = n.parent != null && (_display(n.parent!) == 'grid' || _display(n.parent!) == 'inline-grid');
     final parentSqueezes = n.parent != null &&
@@ -1313,8 +1317,30 @@ extension _Flex on Emitter {
               keep = i;
             }
           }
-          for (final i in shrinkIdx) {
-            if (i != keep) kinds[i] = _Along.rigid;
+          final nBox = _bb(n, 'width', horizontal: true);
+          final ancRoom = (nBox != null && nBox.isPx) ? nBox.px : _ancestorRoomW(n, allowRootFloor: true);
+          final keepItem = items[keep];
+          final keepLeast = keepItem is Run
+              ? _longestWord(keepItem.text, t)
+              : ((_contentLeastWidth(keepItem as Node) ?? _leastWidth(keepItem)) ?? 80.0) +
+                  _pxOf(keepItem, 'margin-left') +
+                  _pxOf(keepItem, 'margin-right');
+          final others = [
+            for (var i = 0; i < items.length; i++)
+              if (i != keep) items[i],
+          ];
+          final keepHasRoom = ancRoom != null &&
+              (others.isEmpty ||
+                  _estimatedRigidFit(
+                    n,
+                    others,
+                    gap,
+                    maxLimit: ancRoom - (_padding(n) + _border(n)).h - keepLeast - gap - 4,
+                  ));
+          if (keepHasRoom) {
+            for (final i in shrinkIdx) {
+              if (i != keep) kinds[i] = _Along.rigid;
+            }
           }
         }
       }

@@ -678,8 +678,10 @@ extension _Grid on Emitter {
     // inside such an ancestor so auto tracks never stretch past their card.
     if (tracks.any((t) => t.minZero)) {
       bool hasNowrapOrEllipsis(Node nd) {
-        final ws = nd['white-space'];
+        final ws = nd.text?['white-space'] ?? nd['white-space'];
         if (ws == 'nowrap' || ws == 'pre') return true;
+        final twm = nd.text?['text-wrap-mode'] ?? nd['text-wrap-mode'];
+        if (twm == 'nowrap') return true;
         final to = nd['text-overflow'];
         if (to != null && to != 'clip') return true;
         for (final k in nd.elementKids) {

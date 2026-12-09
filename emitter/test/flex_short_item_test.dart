@@ -71,4 +71,140 @@ void main() {
     );
     expect(code, isNot(contains('Flexible(')));
   });
+
+  test('many short shrinkable pills that exceed room stay FlexLine instead of crushing one Flexible', () {
+    final page = Page.fromJson({
+      'viewport': {'width': 400, 'height': 200},
+      'root': {
+        'id': 'e0',
+        'tag': 'div',
+        'style': {'display': 'block', 'width': '400px'},
+        'text': {'font-size': '12px', 'line-height': '18px', 'color': 'rgb(0, 0, 0)'},
+        'children': [
+          {
+            'id': 'nav',
+            'tag': 'nav',
+            'style': {'display': 'flex', 'column-gap': '6px', 'align-items': 'center'},
+            'children': [
+              for (final (i, text) in [
+                '2D Bento',
+                'auto·1fr Grid',
+                'Flex Shrink',
+                'Wrap+Grow',
+                'Inline+Float',
+                'Sticky+Scroll',
+              ].indexed)
+                {
+                  'id': 'p$i',
+                  'tag': 'a',
+                  'style': {'display': 'block', 'padding-left': '11px', 'padding-right': '11px'},
+                  'children': [
+                    {'text': text},
+                  ],
+                },
+            ],
+          },
+        ],
+      },
+    }, id: 'nav');
+    final emitter = Emitter(page, Tokens(), options: const Options(keys: true))..lower();
+    final code = emitter.render().replaceAll(RegExp(r'\s+'), ' ');
+    expect(code, contains("FlexLine(key: Key('nav')"));
+    expect(code, isNot(contains('Flexible(')));
+  });
+
+  test('an auto-width flex row inside a squeezing FlexLine stays FlexLine without asymmetric Flexible', () {
+    final page = Page.fromJson({
+      'viewport': {'width': 1024, 'height': 768},
+      'root': {
+        'id': 'e0',
+        'tag': 'div',
+        'style': {'display': 'block'},
+        'text': {'font-size': '12px', 'line-height': '16px', 'color': 'rgb(0, 0, 0)'},
+        'children': [
+          {
+            'id': 'controls',
+            'tag': 'div',
+            'style': {'display': 'flex', 'column-gap': '8px', 'align-items': 'center'},
+            'children': [
+              {
+                'id': 'search',
+                'tag': 'div',
+                'style': {'display': 'flex', 'padding-left': '12px', 'padding-right': '12px'},
+                'children': [
+                  {
+                    'id': 'input',
+                    'tag': 'div',
+                    'style': {'display': 'block', 'width': '260px'},
+                    'children': [
+                      {'text': 'Filter services...'},
+                    ],
+                  },
+                ],
+              },
+              {
+                'id': 'seg',
+                'tag': 'div',
+                'style': {'display': 'flex', 'column-gap': '2px', 'padding-left': '3px', 'padding-right': '3px'},
+                'children': [
+                  {
+                    'id': 'b0',
+                    'tag': 'button',
+                    'style': {'display': 'block', 'padding-left': '10px', 'padding-right': '10px'},
+                    'children': [
+                      {'text': 'All (9)'},
+                    ],
+                  },
+                  {
+                    'id': 'b1',
+                    'tag': 'button',
+                    'style': {'display': 'block', 'padding-left': '10px', 'padding-right': '10px'},
+                    'children': [
+                      {'text': 'Degraded (2)'},
+                    ],
+                  },
+                ],
+              },
+            ],
+          },
+        ],
+      },
+    }, id: 'seg');
+    final emitter = Emitter(page, Tokens(), options: const Options(keys: true))..lower();
+    final code = emitter.render().replaceAll(RegExp(r'\s+'), ' ');
+    expect(code, contains("Padding(key: const Key('seg')"));
+    expect(code, contains('FlexLine(spacing: 2,'));
+    expect(code, isNot(contains('Flexible(')));
+  });
+
+  test('sticky plain document root emits OverflowBox with deferToChild fit', () {
+    final page = Page.fromJson({
+      'viewport': {'width': 1024, 'height': 1280},
+      'root': {
+        'id': 'e0',
+        'tag': 'div',
+        'style': {'display': 'block'},
+        'text': {'font-size': '14px', 'color': 'rgb(0, 0, 0)'},
+        'children': [
+          {
+            'id': 'hdr',
+            'tag': 'header',
+            'style': {'display': 'block', 'position': 'sticky', 'top': '0px', 'height': '64px'},
+            'children': [
+              {'text': 'Header'},
+            ],
+          },
+          {
+            'id': 'main',
+            'tag': 'div',
+            'style': {'display': 'block', 'height': '1600px'},
+          },
+        ],
+      },
+    }, id: 'sticky_root');
+    final emitter = Emitter(page, Tokens(), options: const Options())..lower();
+    final code = emitter.render().replaceAll(RegExp(r'\s+'), ' ');
+    expect(code, contains('ScrollBox('));
+    expect(code, contains('fit: .deferToChild'));
+  });
 }

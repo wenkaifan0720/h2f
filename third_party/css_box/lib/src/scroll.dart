@@ -202,7 +202,7 @@ class RenderScrollPort extends RenderProxyBox with ChildDryBaseline, KeptUnderHa
 
   /// Where the content is drawn: moved back along [axis] by the scroll.
   Offset get _shift {
-    final px = _offset.hasPixels ? _offset.pixels : 0.0;
+    final px = _offset.hasPixels && _offset.pixels.isFinite ? _offset.pixels : 0.0;
     return _axis == Axis.vertical ? Offset(0, -px) : Offset(-px, 0);
   }
 
@@ -219,8 +219,14 @@ class RenderScrollPort extends RenderProxyBox with ChildDryBaseline, KeptUnderHa
       });
     }
     final view = _axis == Axis.vertical ? size.height : size.width;
+    if (!view.isFinite) {
+      _offset.applyViewportDimension(0);
+      _offset.applyContentDimensions(0, 0);
+      return;
+    }
+    final maxExtent = far.isFinite ? math.max(0.0, far - view) : 0.0;
     _offset.applyViewportDimension(view);
-    _offset.applyContentDimensions(0, math.max(0, far - view));
+    _offset.applyContentDimensions(0, maxExtent);
   }
 
   @override

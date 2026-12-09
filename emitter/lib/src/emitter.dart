@@ -596,6 +596,7 @@ class Emitter {
               'alignment': const Lit('Alignment.topLeft'),
               'minHeight': const Lit('0'),
               'maxHeight': const Lit('double.infinity'),
+              'fit': const Lit('.deferToChild'),
               'child': _box(root, const Ctx(Parent.column, tightW: true)),
             },
           ),
