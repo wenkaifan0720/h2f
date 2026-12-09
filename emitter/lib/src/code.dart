@@ -712,10 +712,15 @@ const paletteColorCall = '__paletteColor';
 /// read through MediaQuery (tokens.dart's `isDark`).
 const darkScheme = 'context.isDark';
 
+/// Constructors in Flutter that are never `const` (e.g. they assert on non-const
+/// methods like `constraints.debugAssertIsValid()` or perform runtime checks).
+const _neverConstCtors = {'ConstrainedBox', 'Container'};
+
 /// A constructor or function call.
 class Call extends X {
-  Call(this.name, {List<X>? pos, Map<String, X?>? named, this.ctorConst = true})
-    : pos = pos ?? const [],
+  Call(this.name, {List<X>? pos, Map<String, X?>? named, bool ctorConst = true})
+    : ctorConst = ctorConst && !_neverConstCtors.contains(name),
+      pos = pos ?? const [],
       named = {
         for (final e in (named ?? const <String, X?>{}).entries)
           if (e.value != null) e.key: e.value!,

@@ -340,6 +340,69 @@ void main() {
           }),
         );
       }
+      if (_appFrame) {
+        // Also mount inside Drip's DesignedScreen body wrapper (unbounded vertical
+        // SingleChildScrollView + minHeight) and paint a frame so layout overflows,
+        // unbounded Spacer/Expanded, and paint-time NaN/Rect errors are caught.
+        final savedOnError = FlutterError.onError;
+        final frameErrs = <String>[];
+        FlutterError.onError = (details) {
+          final lines = details.toString().split('\n');
+          final wIdx = lines.indexWhere((l) => l.contains('relevant error-causing widget'));
+          final who = (wIdx >= 0 && wIdx + 2 < lines.length)
+              ? ' @ ${lines[wIdx + 1].trim()} (${lines[wIdx + 2].trim().split('/').last})'
+              : '';
+          frameErrs.add('${details.exceptionAsString().split('\n').first}$who');
+        };
+        try {
+          await tester.pumpWidget(const SizedBox());
+          for (final w in p.widths) {
+            frameErrs.clear();
+            try {
+              await tester.pumpWidget(const SizedBox());
+              tester.view.physicalSize = Size(w, height);
+              tester.view.devicePixelRatio = 1;
+              await tester.pumpWidget(
+                MediaQuery(
+                  data: MediaQueryData(size: Size(w, height)),
+                  child: Directionality(
+                    textDirection: TextDirection.ltr,
+                    child: RepaintBoundary(
+                      key: _shot,
+                      child: ColoredBox(
+                        color: const Color(0xFFFFFFFF),
+                        child: SingleChildScrollView(
+                          physics: const ClampingScrollPhysics(),
+                          child: ConstrainedBox(
+                            constraints: BoxConstraints(minHeight: height, minWidth: w, maxWidth: w),
+                            child: p.build(),
+                          ),
+                        ),
+                      ),
+                    ),
+                  ),
+                ),
+              );
+              await tester.pump();
+              final boundary = tester.renderObject<RenderRepaintBoundary>(find.byKey(_shot));
+              await tester.runAsync(() async {
+                final img = await boundary.toImage(pixelRatio: 1);
+                img.dispose();
+              });
+            } catch (e) {
+              frameErrs.add('$e'.split('\n').first);
+            }
+            final thrown = tester.takeException();
+            if (thrown != null) frameErrs.add('$thrown'.split('\n').first);
+            for (final msg in frameErrs.toSet()) {
+              problems.add('app-frame ${w.toInt()}: $msg');
+            }
+          }
+          await tester.pumpWidget(const SizedBox());
+        } finally {
+          FlutterError.onError = savedOnError;
+        }
+      }
       if (problems.isNotEmpty) errors[p.id] = problems;
       debugDisableShadows = true;
       addTearDown(tester.view.reset);
@@ -355,6 +418,7 @@ void main() {
 /// page each, all of them would be gigabytes and hours a set
 /// (`guard.dart --frame-shots`).
 const _frameShots = int.fromEnvironment('H2F_FRAME_SHOTS');
+const _appFrame = bool.fromEnvironment('H2F_APP_FRAME');
 
 File _writeNew(String path) {
   final f = File(path);

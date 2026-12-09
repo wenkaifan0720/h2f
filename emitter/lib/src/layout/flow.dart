@@ -122,10 +122,11 @@ extension _Flow on Emitter {
 
   /// [a] at its static position: a cell of no height in its parent's flow,
   /// the box hanging from its top at the start, its top and left margins
-  /// moving it there as they would (CSS 2.1 10.3.7).
-  X _staticCell(Node a) {
+  /// An out-of-flow absolutely positioned box with all-auto insets at its
+  /// static position (CSS 2.1 §10.3.7), without a [FlexCell] wrapper so it can
+  /// be placed inside `TableCaptions` or a plain `Column`.
+  X _staticBox(Node a) {
     _markPlaced(a);
-    _usesCssBox = true;
     final w = _bb(a, 'width', horizontal: true), h = _bb(a, 'height', horizontal: false);
     X child = _box(a, Ctx(Parent.stack, tightW: w?.isPx ?? false, tightH: h?.isPx ?? false));
     double mpx(String s) {
@@ -135,6 +136,7 @@ extension _Flow on Emitter {
 
     final ml = mpx('left'), mt = mpx('top');
     if (ml != 0 || mt != 0) {
+      _usesCssBox = true;
       child = Call(
         'Inset',
         named: {
@@ -144,25 +146,31 @@ extension _Flow on Emitter {
       );
     }
     return Call(
+      'SizedBox',
+      named: {
+        'height': const Lit('0'),
+        'child': Call(
+          'OverflowBox',
+          named: {
+            'alignment': const Lit('AlignmentDirectional.topStart'),
+            'minWidth': const Lit('0'),
+            'minHeight': const Lit('0'),
+            'maxHeight': const Lit('double.infinity'),
+            'child': child,
+          },
+        ),
+      },
+    );
+  }
+
+  /// moving it there as they would (CSS 2.1 10.3.7).
+  X _staticCell(Node a) {
+    _usesCssBox = true;
+    return Call(
       'FlexCell',
       named: {
         'shrink': const Lit('0'),
-        'child': Call(
-          'SizedBox',
-          named: {
-            'height': const Lit('0'),
-            'child': Call(
-              'OverflowBox',
-              named: {
-                'alignment': const Lit('AlignmentDirectional.topStart'),
-                'minWidth': const Lit('0'),
-                'minHeight': const Lit('0'),
-                'maxHeight': const Lit('double.infinity'),
-                'child': child,
-              },
-            ),
-          },
-        ),
+        'child': _staticBox(a),
       },
     );
   }
@@ -525,6 +533,15 @@ extension _Flow on Emitter {
             if (knownPxH != null) {
               innerBox = Call('SizedBox', named: {'height': nx(knownPxH), 'child': innerBox});
               if (wFrac == null || wFrac == 1.0) return innerBox;
+              if (wFrac == 0.0) {
+                return Call(
+                  'Align',
+                  named: {
+                    'alignment': const Lit('Alignment.topLeft'),
+                    'child': Call('SizedBox', named: {'width': const Lit('0'), 'child': innerBox}),
+                  },
+                );
+              }
               return Call(
                 'FractionallySizedBox',
                 named: {
@@ -533,6 +550,30 @@ extension _Flow on Emitter {
                   'child': innerBox,
                 },
               );
+            }
+            if (wFrac == 0.0 || hFrac == 0.0) {
+              X zeroed = Call(
+                'SizedBox',
+                named: {
+                  if (wFrac == 0.0) 'width': const Lit('0'),
+                  if (hFrac == 0.0) 'height': const Lit('0'),
+                  'child': innerBox,
+                },
+              );
+              final remW = wFrac != null && wFrac > 0.0 && wFrac < 1.0 ? nx(wFrac) : null;
+              final remH = hFrac != null && hFrac > 0.0 && hFrac < 1.0 ? nx(hFrac) : null;
+              if (remW != null || remH != null) {
+                return Call(
+                  'FractionallySizedBox',
+                  named: {
+                    'alignment': const Lit('Alignment.topLeft'),
+                    'widthFactor': remW,
+                    'heightFactor': remH,
+                    'child': zeroed,
+                  },
+                );
+              }
+              return Call('Align', named: {'alignment': const Lit('Alignment.topLeft'), 'child': zeroed});
             }
             return Call(
               'FractionallySizedBox',
@@ -750,6 +791,7 @@ extension _Flow on Emitter {
     String align = 'CrossAxisAlignment.stretch',
     String justify = 'MainAxisAlignment.start',
     bool tightH = false,
+    bool boundedH = true,
   }) {
     X? no(String why) {
       _Flex._lineWhy[n] = 'a column: $why';
@@ -826,6 +868,7 @@ extension _Flow on Emitter {
     }
     final canFlexGrow = !options.referenceOnly &&
         safeFlexH &&
+        boundedH &&
         (hasActiveGrow || hasActiveAutoTop || hasActiveAutoBottom) &&
         (!hasFixedH || _fixedColumnFits(n, kids, gap, skipGrowing: true));
     final canFixedJustify =
@@ -1592,14 +1635,25 @@ extension _Flow on Emitter {
       ),
     );
     if (pctShare) {
-      child = Call(
-        'FractionallySizedBox',
-        named: {
-          'alignment': Lit(alignCenter ? 'Alignment.topCenter' : (alignRight ? 'Alignment.topRight' : 'Alignment.topLeft')),
-          'widthFactor': nx(w.share!),
-          'child': child,
-        },
-      );
+      final alignLit = Lit(alignCenter ? 'Alignment.topCenter' : (alignRight ? 'Alignment.topRight' : 'Alignment.topLeft'));
+      if (w.share! == 0.0) {
+        child = Call(
+          'Align',
+          named: {
+            'alignment': alignLit,
+            'child': Call('SizedBox', named: {'width': const Lit('0'), 'child': child}),
+          },
+        );
+      } else {
+        child = Call(
+          'FractionallySizedBox',
+          named: {
+            'alignment': alignLit,
+            'widthFactor': nx(w.share!),
+            'child': child,
+          },
+        );
+      }
     } else if (overflowsParentW) {
       child = Call(
         'OverflowBox',

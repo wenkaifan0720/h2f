@@ -384,6 +384,9 @@ extension _Grid on Emitter {
       }
       if (cw == null || !cw.isPx || ch == null || !ch.isPx) {
         if (options.referenceOnly) return no('an item of no stated size');
+        if ((cw != null && cw.share != null) || (ch != null && ch.share != null)) {
+          return no('a percentage-sized grid item');
+        }
       }
       Len? m(String s) => parseLen(c['margin-$s']);
       final ml = m('left'), mr = m('right'), mt = m('top'), mb = m('bottom');
@@ -511,6 +514,61 @@ extension _Grid on Emitter {
       if (_hasStickyOrScroll(k)) return true;
     }
     return false;
+  }
+
+  /// Conservative lower bound on [n]'s available content width across the
+  /// viewport widths covered by the active media band.
+  double _gridMinAvailW(Node n) {
+    final selfW = _bb(n, 'width', horizontal: true);
+    if (selfW != null && selfW.isPx) {
+      return math.max(0.0, selfW.px - (_padding(n) + _border(n)).h);
+    }
+    var bandFloor = 0;
+    final pwInt = page.width.round();
+    for (final b in page.bands) {
+      if (b <= pwInt && b > bandFloor) bandFloor = b;
+    }
+    var avail = bandFloor > 0 ? bandFloor.toDouble() : math.min(page.width, 360.0);
+    final selfChrome = (_padding(n) + _border(n)).h + _pxOf(n, 'margin-left') + _pxOf(n, 'margin-right');
+    var divisor = 1;
+    for (var cur = n, p = n.parent; p != null; cur = p, p = p.parent) {
+      final pw = identical(p, page.root) ? null : _bb(p, 'width', horizontal: true);
+      final pFrame = (_padding(p) + _border(p)).h;
+      if (pw != null && pw.isPx) {
+        avail = math.min(avail, pw.px - pFrame);
+      } else {
+        avail -= pFrame;
+      }
+      final pd = _display(p);
+      if (pd == 'grid' || pd == 'inline-grid') {
+        final pTracks = _plainGridTracks(p['grid-template-columns']);
+        if (pTracks != null && pTracks.length > 1) {
+          avail -= _gap(p['column-gap']) * (pTracks.length - 1);
+          var fixedPx = 0.0;
+          var frCount = 0;
+          for (final tr in pTracks) {
+            if (tr.kind == 'px') {
+              fixedPx += tr.val;
+            } else if (tr.kind == 'fr') {
+              frCount++;
+            }
+          }
+          avail -= fixedPx;
+          if (frCount > 1) divisor *= frCount;
+        }
+      } else if ((pd == 'flex' || pd == 'inline-flex') && !(p['flex-direction'] ?? 'row').startsWith('column')) {
+        for (final s in _inFlow(p)) {
+          if (s is Node && !identical(s, cur)) {
+            final sw = _bb(s, 'width', horizontal: true);
+            if (sw != null && sw.isPx) {
+              avail -= sw.px + _pxOf(s, 'margin-left') + _pxOf(s, 'margin-right') + _gap(p['column-gap']);
+            }
+          }
+        }
+      }
+      avail -= _pxOf(p, 'margin-left') + _pxOf(p, 'margin-right');
+    }
+    return math.max(0.0, avail / divisor - selfChrome);
   }
 
   static int _gcd(int a, int b) => b == 0 ? a : _gcd(b, a % b);
@@ -726,6 +784,53 @@ extension _Grid on Emitter {
         }
       }
     }
+    // CSS Grid §7.2.3: a bare `Nfr` track (`minZero == false`) means
+    // `minmax(auto, Nfr)`, so a column never shrinks below its items'
+    // min-content width. Lowering to `Row([Expanded, ...])` forces equal
+    // `minmax(0, Nfr)` shares and crushes words (e.g. "Emerald" -> "Emera\nld")
+    // or causes RenderFlex overflows whenever min-content exceeds the share at
+    // the active band's narrowest width. Keep `Tracks` in that case.
+    if (tracks.any((t) => t.kind == 'fr' && !t.minZero)) {
+      final availW = _gridMinAvailW(n);
+      final colGap = _gap(n['column-gap']);
+      var fixedPx = colGap * (cols - 1);
+      var totalFr = 0.0;
+      for (final tr in tracks) {
+        if (tr.kind == 'px') {
+          fixedPx += tr.val;
+        } else if (tr.kind == 'fr') {
+          totalFr += tr.val;
+        }
+      }
+      if (totalFr > 0) {
+        final perFr = (availW - fixedPx) / totalFr;
+        for (final r in rows) {
+          for (final cell in r) {
+            final c = cell.node;
+            if (c == null) continue;
+            var hasNonZeroFr = false;
+            var spanFr = 0.0;
+            var spanPx = 0.0;
+            for (var j = cell.start; j < cell.start + cell.span; j++) {
+              final tr = tracks[j];
+              if (tr.kind == 'fr') {
+                spanFr += tr.val;
+                if (!tr.minZero) hasNonZeroFr = true;
+              } else if (tr.kind == 'px') {
+                spanPx += tr.val;
+              }
+            }
+            if (!hasNonZeroFr) continue;
+            if (_leastZero(c, row: true)) continue;
+            final cellShare = spanPx + perFr * spanFr + colGap * (cell.span - 1);
+            final least = _leastWidth(c);
+            if (least == null || least + _pxOf(c, 'margin-left') + _pxOf(c, 'margin-right') > cellShare - 2.0) {
+              return null;
+            }
+          }
+        }
+      }
+    }
     for (final r in rows) {
       for (final cell in r) {
         if (cell.node != null && _statedRatio(cell.node!) != null && tracks[cell.start].kind == 'auto') {
@@ -751,10 +856,15 @@ extension _Grid on Emitter {
       }
     }
 
-    // Check whether stretched rows can safely use IntrinsicHeight (never wrap Sticky/Scroll).
+    // Check whether stretched rows can safely use IntrinsicHeight (never wrap Sticky/Scroll
+    // or auto-height max-width/fixed-width text boxes that Flutter's RenderConstrainedBox
+    // mis-measures in computeMaxIntrinsicHeight).
     for (final r in rows) {
       final rowHasStickyOrScroll = r.length > 1 && r.any((cell) => cell.node != null && _hasStickyOrScroll(cell.node!));
       final rowWantsStretch = r.any((cell) => cell.cellCross == 'CrossAxisAlignment.stretch');
+      if (rowWantsStretch && r.length > 1 && r.any((cell) => cell.node != null && _hasNarrowConstrainedText(cell.node!))) {
+        return null;
+      }
       if (rowWantsStretch && rowHasStickyOrScroll) {
         // Single-row sticky shell (e.g. `248px 1fr` with `height: 100vh` sticky
         // sidebar + auto-height main): safe with `CrossAxisAlignment.start` when
@@ -928,6 +1038,53 @@ extension _Grid on Emitter {
       );
       if (rowStretch && rowChildren.length > 1) {
         row = Call('IntrinsicHeight', named: {'child': row});
+      }
+      // CSS Grid §11.1 / CSS Overflow: a single-row fixed-height grid whose
+      // non-stretched cells can wrap taller than the fixed height protrudes
+      // smoothly instead of causing Flutter RenderFlex bottom overflow stripes.
+      if (rows.length == 1 && !rowStretch) {
+        final high = _bb(n, 'height', horizontal: false);
+        if (high != null && high.isPx) {
+          final crossRoomH = math.max(0.0, high.px - (_padding(n) + _border(n)).v);
+          final mayOverflowV = r.any((cell) {
+            final c = cell.node;
+            if (c == null) return false;
+            final ch = _bb(c, 'height', horizontal: false);
+            if (ch != null && ch.isPx) {
+              return ch.px + _pxOf(c, 'margin-top') + _pxOf(c, 'margin-bottom') > crossRoomH + 0.01;
+            }
+            if (c.tag == 'svg') {
+              final sh = _svgSize(c).$2;
+              return sh + (_padding(c) + _border(c)).v > crossRoomH + 0.01;
+            }
+            final th = _textHigh(c);
+            if (th != null && (_unbreakable(c) || Emitter._textOf(c).trim().length <= 24) && th <= crossRoomH + 0.01) {
+              return false;
+            }
+            if (!_unbreakable(c) && (c.elementKids.length >= 2 || Emitter._textOf(c).trim().length > 20)) {
+              return true;
+            }
+            final estH = _estColumnItemHeight(c);
+            return estH == null || estH + _pxOf(c, 'margin-top') + _pxOf(c, 'margin-bottom') > crossRoomH + 0.01;
+          });
+          if (mayOverflowV) {
+            final vAl = switch (effectiveRowCross) {
+              'CrossAxisAlignment.center' => 'centerLeft',
+              'CrossAxisAlignment.end' => 'bottomLeft',
+              _ => 'topLeft',
+            };
+            row = Call(
+              'OverflowBox',
+              named: {
+                'alignment': Lit('Alignment.$vAl'),
+                'minHeight': nx(crossRoomH),
+                'maxHeight': const Lit('double.infinity'),
+                'fit': const Lit('.deferToChild'),
+                'child': row,
+              },
+            );
+          }
+        }
       }
       return row;
     }

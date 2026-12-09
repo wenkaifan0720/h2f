@@ -23,6 +23,8 @@ extension _BoxPaint on Emitter {
       if (l.share == null) return l.px;
       final box = _bb(n, horizontal ? 'width' : 'height', horizontal: horizontal);
       if (box != null && box.isPx) return l.px + l.share! * box.px;
+      final minBox = _bb(n, horizontal ? 'min-width' : 'min-height', horizontal: horizontal);
+      if (minBox != null && minBox.isPx && minBox.px > 0) return l.px + l.share! * minBox.px;
       if (l.share! >= 0.5) return 9999;
       stats.gap('% border-radius of an unstated size');
       return null;

@@ -140,6 +140,7 @@ extension _Sizing on Emitter {
             content = Call(
               'ConstrainedBox',
               named: {'constraints': Call('BoxConstraints', named: {'maxHeight': nx(maxW / ratio)}), 'child': content},
+              ctorConst: false,
             );
           }
         }
@@ -215,6 +216,7 @@ extension _Sizing on Emitter {
             body = Call(
               'ConstrainedBox',
               named: {'constraints': Call('BoxConstraints', named: {'maxHeight': nx(maxW / ratio)}), 'child': body},
+              ctorConst: false,
             );
           }
         }

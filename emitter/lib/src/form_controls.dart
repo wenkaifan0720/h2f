@@ -226,99 +226,126 @@ class _HtmlRangeInputState extends State<HtmlRangeInput> {
     }
   }
 
+  double _currentWidth() {
+    final ro = context.findRenderObject();
+    return ro is RenderBox && ro.hasSize ? ro.size.width : 120.0;
+  }
+
   @override
   Widget build(BuildContext context) {
-    return LayoutBuilder(
-      builder: (context, constraints) {
-        final w = constraints.maxWidth.isFinite ? constraints.maxWidth : 120.0;
-        final h = constraints.maxHeight.isFinite && constraints.maxHeight > 0 ? constraints.maxHeight : 6.0;
-        final railH = widget.trackHeight ?? (h > 8.0 ? 5.0 : h);
-        final railTop = (h - railH) / 2;
-        final thumb = widget.thumbSize;
-        final usable = (w - thumb).clamp(0.0, double.infinity);
-        final left = _fraction * usable;
-        final thumbTop = (h - thumb) / 2;
-        final fillW = (left + thumb / 2).clamp(0.0, w);
-        final showTrack = widget.paintTrackAtRest || (_interacted && widget.paintTrackOnDrag);
-
-        return MouseRegion(
-          cursor: SystemMouseCursors.click,
-          child: GestureDetector(
-            behavior: HitTestBehavior.opaque,
-            onTapDown: (d) => _updateFromDx(d.localPosition.dx, w),
-            onHorizontalDragStart: (d) {
-              setState(() => _dragging = true);
-              _updateFromDx(d.localPosition.dx, w);
-            },
-            onHorizontalDragUpdate: (d) => _updateFromDx(d.localPosition.dx, w),
-            onHorizontalDragEnd: (_) => setState(() => _dragging = false),
-            onHorizontalDragCancel: () => setState(() => _dragging = false),
-            child: SizedBox(
-              width: w,
-              height: h,
-              child: Stack(
-                clipBehavior: Clip.none,
-                children: [
-                  if (showTrack)
-                    Positioned(
-                      left: 0,
-                      right: 0,
-                      top: railTop,
-                      height: railH,
-                      child: DecoratedBox(
-                        decoration: BoxDecoration(
-                          color: widget.trackColor,
-                          borderRadius: BorderRadius.all(Radius.circular(railH / 2)),
-                        ),
-                      ),
-                    ),
-                  if (showTrack)
-                    Positioned(
-                      left: 0,
-                      top: railTop,
-                      height: railH,
-                      width: fillW,
-                      child: DecoratedBox(
-                        decoration: BoxDecoration(
-                          color: widget.accentColor,
-                          borderRadius: BorderRadius.all(Radius.circular(railH / 2)),
-                        ),
-                      ),
-                    ),
-                  Positioned(
-                    left: left,
-                    top: thumbTop,
-                    width: thumb,
-                    height: thumb,
-                    child: AnimatedScale(
-                      duration: const Duration(milliseconds: 120),
-                      scale: _dragging ? 1.15 : 1.0,
-                      child: DecoratedBox(
-                        decoration: BoxDecoration(
-                          color: widget.solidThumb ? widget.accentColor : const Color(0xFFFFFFFF),
-                          shape: BoxShape.circle,
-                          border: widget.solidThumb
-                              ? Border.all(color: const Color(0xD9FFFFFF), width: 2)
-                              : Border.all(color: widget.accentColor, width: 2),
-                          boxShadow: const [
-                            BoxShadow(
-                              color: Color(0x28000000),
-                              blurRadius: 4,
-                              offset: Offset(0, 1),
-                            ),
-                          ],
-                        ),
-                      ),
-                    ),
-                  ),
+    final showTrack = widget.paintTrackAtRest || (_interacted && widget.paintTrackOnDrag);
+    final thumb = Align(
+      alignment: Alignment(_fraction * 2 - 1, 0),
+      child: SizedBox(
+        width: widget.thumbSize,
+        height: 0,
+        child: OverflowBox(
+          minWidth: widget.thumbSize,
+          maxWidth: widget.thumbSize,
+          minHeight: widget.thumbSize,
+          maxHeight: widget.thumbSize,
+          child: AnimatedScale(
+            scale: _dragging ? 1.15 : 1.0,
+            duration: const Duration(milliseconds: 90),
+            child: DecoratedBox(
+              decoration: BoxDecoration(
+                color: widget.solidThumb ? widget.accentColor : const Color(0xFFFFFFFF),
+                shape: BoxShape.circle,
+                border: Border.all(
+                  color: widget.solidThumb ? const Color(0xD9FFFFFF) : widget.accentColor,
+                  width: 2,
+                ),
+                boxShadow: const [
+                  BoxShadow(color: Color(0x28000000), blurRadius: 4, offset: Offset(0, 1)),
                 ],
               ),
             ),
           ),
-        );
-      },
+        ),
+      ),
+    );
+    return LimitedBox(
+      maxWidth: 120.0,
+      maxHeight: 6.0,
+      child: SizedBox.expand(
+        child: MouseRegion(
+          cursor: SystemMouseCursors.click,
+          child: GestureDetector(
+            behavior: HitTestBehavior.opaque,
+            onTapDown: (d) => _updateFromDx(d.localPosition.dx, _currentWidth()),
+            onHorizontalDragStart: (d) {
+              setState(() => _dragging = true);
+              _updateFromDx(d.localPosition.dx, _currentWidth());
+            },
+            onHorizontalDragUpdate: (d) => _updateFromDx(d.localPosition.dx, _currentWidth()),
+            onHorizontalDragEnd: (_) => setState(() => _dragging = false),
+            onHorizontalDragCancel: () => setState(() => _dragging = false),
+            child: Stack(
+              clipBehavior: Clip.none,
+              children: [
+                if (showTrack)
+                  Positioned.fill(
+                    child: CustomPaint(
+                      painter: _HtmlRangeTrackPainter(
+                        fraction: _fraction,
+                        accentColor: widget.accentColor,
+                        trackColor: widget.trackColor,
+                        thumbSize: widget.thumbSize,
+                        trackHeight: widget.trackHeight,
+                      ),
+                    ),
+                  ),
+                Positioned.fill(child: thumb),
+              ],
+            ),
+          ),
+        ),
+      ),
     );
   }
+}
+
+class _HtmlRangeTrackPainter extends CustomPainter {
+  const _HtmlRangeTrackPainter({
+    required this.fraction,
+    required this.accentColor,
+    required this.trackColor,
+    required this.thumbSize,
+    required this.trackHeight,
+  });
+
+  final double fraction;
+  final Color accentColor;
+  final Color trackColor;
+  final double thumbSize;
+  final double? trackHeight;
+
+  @override
+  void paint(Canvas canvas, Size size) {
+    final w = size.width;
+    final h = size.height;
+    final railH = trackHeight ?? (h > 8.0 ? 5.0 : h);
+    final railTop = (h - railH) / 2;
+    final usable = (w - thumbSize).clamp(0.0, double.infinity);
+    final fillW = (fraction * usable + thumbSize / 2).clamp(0.0, w);
+    final rr = Radius.circular(railH / 2);
+    canvas.drawRRect(
+      RRect.fromRectAndRadius(Rect.fromLTWH(0, railTop, w, railH), rr),
+      Paint()..color = trackColor,
+    );
+    canvas.drawRRect(
+      RRect.fromRectAndRadius(Rect.fromLTWH(0, railTop, fillW, railH), rr),
+      Paint()..color = accentColor,
+    );
+  }
+
+  @override
+  bool shouldRepaint(_HtmlRangeTrackPainter oldDelegate) =>
+      oldDelegate.fraction != fraction ||
+      oldDelegate.accentColor != accentColor ||
+      oldDelegate.trackColor != trackColor ||
+      oldDelegate.thumbSize != thumbSize ||
+      oldDelegate.trackHeight != trackHeight;
 }
 
 class _HtmlSelectScope extends InheritedWidget {

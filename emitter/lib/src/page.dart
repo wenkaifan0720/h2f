@@ -194,13 +194,15 @@ class Page {
   );
 
   /// The pictures folder nearest a page's folder going up: `pics` beside
-  /// the page set folders, or `_shared/pics` in a corpus tree.
+  /// the page set folders, or `_shared/pics` in a corpus tree, or `H2F_PICTURES`.
   static String? _picsNear(Directory page) {
     for (var d = page.parent; d.parent.path != d.path; d = d.parent) {
       for (final p in ['${d.path}/pics', '${d.path}/_shared/pics']) {
         if (Directory(p).existsSync()) return p;
       }
     }
+    final envPics = Platform.environment['H2F_PICTURES'];
+    if (envPics != null && envPics.isNotEmpty && Directory(envPics).existsSync()) return envPics;
     return null;
   }
 

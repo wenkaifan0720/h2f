@@ -23,7 +23,7 @@ final _pictures = Platform.environment['H2F_PICTURES'] ?? '$_fixtures/pics';
 Future<void> main(List<String> args) async {
   String? set, dir, harnessDir, logRoot;
   var only = <String>{};
-  var emitOnly = false, wait = true, withStates = true, baseOnly = false, withSweep = true;
+  var emitOnly = false, wait = true, withStates = true, baseOnly = false, withSweep = true, appFrame = false;
   var frameShots = 0;
   for (var i = 0; i < args.length; i++) {
     switch (args[i]) {
@@ -51,6 +51,8 @@ Future<void> main(List<String> args) async {
         withStates = false;
         withSweep = false;
         baseOnly = true;
+      case '--app-frame':
+        appFrame = true;
     }
   }
   set ??= 'dev';
@@ -236,6 +238,7 @@ Future<void> main(List<String> args) async {
     '--asset-dir',
     bundle,
     if (frameShots > 0) '--dart-define=H2F_FRAME_SHOTS=$frameShots',
+    if (appFrame) '--dart-define=H2F_APP_FRAME=true',
   ], workingDirectory: harness);
   final built = Future.wait([build.stdout.forEach(sink.add), build.stderr.forEach(sink.add)]);
   var code = await build.exitCode.timeout(

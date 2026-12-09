@@ -187,13 +187,18 @@ enum Parent { flexLine, row, column, stack, root }
 
 /// What a box's parent hands it: whether each axis comes tight.
 class Ctx {
-  const Ctx(this.parent, {this.tightW = false, this.tightH = false, this.fillW = false});
+  const Ctx(this.parent, {this.tightW = false, this.tightH = false, this.fillW = false, this.boundedH = true});
   final Parent parent;
   final bool tightW, tightH;
 
   /// Whether the box fills the width it is let have, its own `auto` width
   /// under a `Center` that loosens the column's.
   final bool fillW;
+
+  /// Whether a tight/stretch vertical constraint from above is guaranteed to
+  /// remain finitely bounded by the host (`false` at a `fillFrame` root, which
+  /// an app shell may mount inside an unbounded vertical `SingleChildScrollView`).
+  final bool boundedH;
 }
 
 /// Four edges in px.
@@ -545,7 +550,7 @@ class Emitter {
     final plainRoot = !options.referenceOnly && !frame && _plainDocRoot(root, allowFixed: !hasSticky);
     final X rootScroll;
     if (frame) {
-      final frameBox = _box(root, const Ctx(Parent.root, tightW: true, tightH: true), frame: true);
+      final frameBox = _box(root, const Ctx(Parent.root, tightW: true, tightH: true, boundedH: false), frame: true);
       if (!options.referenceOnly && !hasSticky && !hasFixed && _clips(root)) {
         rootScroll = frameBox;
       } else {
@@ -572,14 +577,17 @@ class Emitter {
         );
       }
       final scroller = Call('SingleChildScrollView', named: {'child': body});
+      // Keep `scroller` non-positioned so the root `Stack` always has a sized
+      // child even when mounted inside an unbounded vertical `SingleChildScrollView`.
       rootScroll = (lifted.isEmpty && !anyFixed)
           ? scroller
           : Call(
               'Stack',
               named: {
                 'clipBehavior': const Lit('Clip.none'),
+                'fit': const Lit('StackFit.passthrough'),
                 'children': ListX([
-                  Call('Positioned.fill', named: {'child': scroller}),
+                  scroller,
                   ...lifted,
                 ]),
               },
@@ -1769,10 +1777,16 @@ class Emitter {
         // `Spacer`/`Expanded` when `ctx.parent == Parent.flexLine`. An auto-width
         // `inline-flex` box is shrink-to-fit, not stretched to a tight width.
         final finiteH = ctx.parent != Parent.flexLine && ((h != null && h.isFixed) || ((h == null || h.isAuto) && ctx.tightH));
+        final boundedH = (h != null && h.isFixed) || ctx.boundedH;
         final flexTightW = display == 'inline-flex' && (w == null || w.isAuto) ? false : tightW;
         content = _flex(
           n,
-          Ctx(ctx.parent == Parent.flexLine ? Parent.flexLine : Parent.root, tightW: flexTightW, tightH: finiteH),
+          Ctx(
+            ctx.parent == Parent.flexLine ? Parent.flexLine : Parent.root,
+            tightW: flexTightW,
+            tightH: finiteH,
+            boundedH: boundedH,
+          ),
         );
       } else if (display == 'grid' || display == 'inline-grid') {
         content = _grid(n);
@@ -2908,7 +2922,7 @@ class Emitter {
             (g['bottom'] ?? 'auto') == 'auto' &&
             (g['left'] ?? 'auto') == 'auto' &&
             (g['right'] ?? 'auto') == 'auto') {
-          ((g['caption-side'] ?? 'top') == 'bottom' ? below : above).add(_staticCell(g));
+          ((g['caption-side'] ?? 'top') == 'bottom' ? below : above).add(_staticBox(g));
         }
         continue;
       }
@@ -3123,7 +3137,7 @@ class Emitter {
           },
         );
       }
-      return _staticCell(cap.node);
+      return _staticBox(cap.node);
     }
 
     final needsStretchCap = tightW && [...above, ...below].any((c) => !c.abs);
@@ -3698,6 +3712,15 @@ class Emitter {
       final hasGradientBg = bgImg != null && bgImg != 'none';
       final trackBg = _color(n['background-color']);
       final isNative = (n['appearance'] ?? 'auto') != 'none';
+      final rawBg = n['background-color']?.trim().toLowerCase();
+      final isDefaultNativeBg = rawBg == null ||
+          rawBg == 'rgb(255, 255, 255)' ||
+          rawBg == 'rgba(255, 255, 255, 1)' ||
+          rawBg == '#ffffff' ||
+          rawBg == '#fff' ||
+          rawBg == 'white' ||
+          rawBg == 'transparent' ||
+          rawBg == 'rgba(0, 0, 0, 0)';
       final hasSolidCustomTrack = !isNative && !hasGradientBg && trackBg != null;
       return Call(
         'HtmlRangeInput',
@@ -3707,7 +3730,7 @@ class Emitter {
           'initialValue': Lit(fmt(initVal)),
           if (stepVal != 1) 'step': Lit(fmt(stepVal)),
           'accentColor': accent,
-          if (trackBg != null && isNative) 'trackColor': trackBg,
+          if (trackBg != null && isNative && !isDefaultNativeBg) 'trackColor': trackBg,
           if (isNative) 'thumbSize': const Lit('14'),
           if (isNative || hasSolidCustomTrack) 'solidThumb': const Lit('true'),
           if (isNative || (!hasGradientBg && trackBg == null)) 'paintTrackAtRest': const Lit('true'),

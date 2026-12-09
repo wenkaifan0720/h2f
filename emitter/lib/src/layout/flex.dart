@@ -189,6 +189,7 @@ extension _Flex on Emitter {
           align: align,
           justify: justify,
           tightH: inner.tightH,
+          boundedH: inner.boundedH,
         ) case final column?) {
           return column;
         }
@@ -1302,8 +1303,31 @@ extension _Flex on Emitter {
       } else if (shrinkIdx.length > 1) {
         final nonShort = [for (final i in shrinkIdx) if (!isShort(items[i])) i];
         if (nonShort.length == 1) {
-          for (final i in shrinkIdx) {
-            if (i != nonShort.single) kinds[i] = _Along.rigid;
+          final keep = nonShort.single;
+          final nBox = _bb(n, 'width', horizontal: true);
+          final ancRoom = (nBox != null && nBox.isPx) ? nBox.px : _ancestorRoomW(n, allowRootFloor: true);
+          final keepItem = items[keep];
+          final keepLeast = keepItem is Run
+              ? _longestWord(keepItem.text, t)
+              : ((_contentLeastWidth(keepItem as Node) ?? _leastWidth(keepItem)) ?? 40.0) +
+                  _pxOf(keepItem, 'margin-left') +
+                  _pxOf(keepItem, 'margin-right');
+          final others = [
+            for (var i = 0; i < items.length; i++)
+              if (i != keep) items[i],
+          ];
+          final keepHasRoom = ancRoom != null &&
+              (others.isEmpty ||
+                  _estimatedRigidFit(
+                    n,
+                    others,
+                    gap,
+                    maxLimit: ancRoom - (_padding(n) + _border(n)).h - keepLeast - gap - 4,
+                  ));
+          if (keepHasRoom) {
+            for (final i in shrinkIdx) {
+              if (i != keep) kinds[i] = _Along.rigid;
+            }
           }
         } else if (nonShort.isEmpty) {
           var keep = shrinkIdx.first;
@@ -1595,11 +1619,14 @@ extension _Flex on Emitter {
     }
     // Where every item states its depth and none is aligned apart, none is
     // stretched: each stands at the top.
+    final high = _bb(n, 'height', horizontal: false);
+    // When `n` is a FlexLine item, its stated height is hoisted onto `FlexCell`,
+    // not a `SizedBox(height: ...)` around `Row`, so `FlexLine._measureMain`
+    // probes `Row` with unbounded height and still needs `IntrinsicHeight`.
+    final hasOwnSizedH = inner.parent != Parent.flexLine && (high != null && high.isFixed);
     var rowAlign = align;
     if (mixedCross) {
-      final high = _bb(n, 'height', horizontal: false);
-      final needsIntrinsic = !(high != null && high.isFixed);
-      if (needsIntrinsic && items.any((k) => k is Node && _Grid._hasStickyOrScroll(k))) {
+      if (!hasOwnSizedH && items.any((k) => k is Node && _Grid._hasStickyOrScroll(k))) {
         return no('an item aligned apart from the others');
       }
       rowAlign = stretchA;
@@ -1607,6 +1634,14 @@ extension _Flex on Emitter {
       rowAlign = 'CrossAxisAlignment.start';
     }
     final rowStretch = rowAlign == stretchA;
+    if (rowStretch && !hasOwnSizedH && items.any((k) => k is Node && _Grid._hasStickyOrScroll(k))) {
+      return no('sticky or scroll inside IntrinsicHeight row');
+    }
+    if (rowStretch &&
+        !hasOwnSizedH &&
+        items.any((k) => k is Node && _hasNarrowConstrainedText(k))) {
+      return no('max-width text inside IntrinsicHeight row');
+    }
     final explicitGap = hasAutoH && (gapX != null || gap != 0);
     final children = <X>[];
     for (final (i, k) in items.indexed) {
@@ -1699,10 +1734,10 @@ extension _Flex on Emitter {
       },
     );
     // Stretched items need the line's depth: as deep as its deepest item.
-    // Only a stated height bounds it in every pass: css_box measures a
-    // column's items with no height to come to (FlexLine._measureMain).
-    final high = _bb(n, 'height', horizontal: false);
-    if (rowStretch && !(high != null && high.isFixed)) row = Call('IntrinsicHeight', named: {'child': row});
+    // Only a stated height kept on this box bounds it in every pass: css_box
+    // measures a column's items with no height to come to (FlexLine._measureMain),
+    // and hoists a FlexLine item's height onto its parent FlexCell.
+    if (rowStretch && !hasOwnSizedH) row = Call('IntrinsicHeight', named: {'child': row});
     final crossRoomH = high != null && high.isPx ? math.max(0.0, high.px - (_padding(n) + _border(n)).v) : null;
     final overflowCross = !options.referenceOnly &&
         crossRoomH != null &&
@@ -1786,8 +1821,7 @@ extension _Flex on Emitter {
     double limit;
     if (box != null && box.isPx) {
       limit = box.px - (_padding(n) + _border(n)).h;
-    } else if (maxLimit != null) {
-      limit = maxLimit;
+      if (maxLimit != null) limit = math.min(limit, maxLimit);
     } else {
       final selfChrome =
           (_padding(n) + _border(n)).h + _pxOf(n, 'margin-left') + _pxOf(n, 'margin-right');
@@ -1906,6 +1940,7 @@ extension _Flex on Emitter {
         if (divisor >= 4) break;
       }
       limit = (avail / divisor) - selfChrome - (allFixedPx ? 2.0 : 24.0);
+      if (maxLimit != null) limit = math.min(limit, maxLimit);
     }
     if (limit <= 0) return false;
     var used = gap * (items.length - 1);
@@ -2397,6 +2432,30 @@ extension _Flex on Emitter {
   /// The least content width a shrinking item may be held to and still be
   /// a `Flexible` (the widest word [_Text._longestWord] reckons wide).
   static const _shortLeast = 120.0;
+
+  /// Whether [root] contains an in-flow auto-height text container constrained
+  /// by a definite pixel `max-width` (or nested fixed `width`), which Flutter's
+  /// `RenderConstrainedBox.computeMaxIntrinsicHeight` mis-measures under
+  /// `IntrinsicHeight` by passing the unclamped cell width to `Text`.
+  bool _hasNarrowConstrainedText(Node root) {
+    bool walk(Node cur, bool isRoot) {
+      if (_display(cur) == 'none' || _isAbs(cur)) return false;
+      final hasFixedH = _bb(cur, 'height', horizontal: false)?.isFixed ?? false;
+      final maxW = _bb(cur, 'max-width', horizontal: true);
+      final fixedW = !isRoot ? _bb(cur, 'width', horizontal: true) : null;
+      final narrowW = (maxW != null && maxW.isPx) || (fixedW != null && fixedW.isPx);
+      if (narrowW && !hasFixedH && !_unbreakable(cur) && Emitter._textOf(cur).trim().isNotEmpty) {
+        return true;
+      }
+      if (hasFixedH) return false;
+      for (final k in _inFlow(cur)) {
+        if (k is Node && walk(k, false)) return true;
+      }
+      return false;
+    }
+
+    return walk(root, true);
+  }
 
   /// [n]'s least content width (css-sizing-3 5.1), from its declarations:
   /// its widest word, a box of a stated width or a picture of a stated size
