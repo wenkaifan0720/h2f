@@ -1,0 +1,52 @@
+name: ci
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+
+jobs:
+  emitter:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dart-lang/setup-dart@v1
+        with:
+          sdk: 3.13.0
+      - name: Pub get, analyze, and source lint
+        working-directory: emitter
+        run: |
+          dart pub get --enforce-lockfile
+          dart analyze
+          dart run tool/source_lint.dart
+      - name: Unit tests
+        working-directory: emitter
+        run: >-
+          dart test
+          test/plain_column_test.dart
+          test/plain_grid_test.dart
+          test/css_layout_fixes_test.dart
+          test/css_color5_test.dart
+          test/package_names_test.dart
+          test/color_mix_weight_test.dart
+          test/border_paint_test.dart
+          test/rounded_border_color_test.dart
+          test/shadow_color_test.dart
+          test/solid_fill_test.dart
+          test/gradient_first_stop_test.dart
+          test/gradient_origin_test.dart
+          test/gradient_space_test.dart
+          test/polygon_math_test.dart
+
+  resolver:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: oven-sh/setup-bun@v2
+        with:
+          bun-version: 1.3.14
+      - name: Bundle check
+        run: >-
+          bun build resolver/src/resolve.ts resolver/src/bench.ts
+          --target=bun --external playwright-core --external pngjs
+          --outdir=/tmp/h2f-ci-check

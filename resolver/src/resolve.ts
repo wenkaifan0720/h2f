@@ -116,14 +116,54 @@ export const SYSTEM_FONT_DIRS = [
 ];
 type SysFace = { ps: string; family: string; weight: string; style: string; file: string; index: number };
 let sysFaceIndex: Map<string, SysFace> | null = null;
+const SYSFACES_CACHE = join(tmpdir(), "h2f-sysfaces-cache-v1.json");
+function sysFontDirsStamp(): string {
+  return SYSTEM_FONT_DIRS.map((d) => {
+    try {
+      return `${d}:${Math.floor(statSync(d).mtimeMs)}`;
+    } catch {
+      return `${d}:-`;
+    }
+  }).join("|");
+}
 export function systemFaces(): Map<string, SysFace> {
   if (sysFaceIndex) return sysFaceIndex;
+  const stamp = sysFontDirsStamp();
+  try {
+    if (existsSync(SYSFACES_CACHE)) {
+      const cached = JSON.parse(readFileSync(SYSFACES_CACHE, "utf8")) as { stamp?: string; faces?: SysFace[] };
+      if (cached.stamp === stamp && Array.isArray(cached.faces)) {
+        sysFaceIndex = new Map();
+        for (const f of cached.faces) if (f.ps && !sysFaceIndex.has(f.ps)) sysFaceIndex.set(f.ps, f);
+        return sysFaceIndex;
+      }
+    }
+  } catch {}
   const tmp = join(tmpdir(), `h2f-sysfaces-${process.pid}.json`);
   const r = spawnSync("python3", ["-I", SYSFACES_PY, tmp, ...SYSTEM_FONT_DIRS]);
   sysFaceIndex = new Map();
-  if (r.status === 0 && existsSync(tmp)) for (const f of JSON.parse(readFileSync(tmp, "utf8")) as SysFace[]) if (f.ps && !sysFaceIndex.has(f.ps)) sysFaceIndex.set(f.ps, f);
+  let faces: SysFace[] = [];
+  if (r.status === 0 && existsSync(tmp)) {
+    faces = JSON.parse(readFileSync(tmp, "utf8")) as SysFace[];
+    for (const f of faces) if (f.ps && !sysFaceIndex.has(f.ps)) sysFaceIndex.set(f.ps, f);
+    try {
+      writeAtomic(SYSFACES_CACHE, JSON.stringify({ stamp, faces }));
+    } catch {}
+  }
   rmSync(tmp, { force: true });
   return sysFaceIndex;
+}
+
+/** Closes a Playwright Chromium instance without stalling on Bun's 10s graceful-exit timeout. */
+export async function closeBrowserFast(browser: Browser, timeoutMs = 400): Promise<void> {
+  try {
+    const cdp = await browser.newBrowserCDPSession();
+    await cdp.send("Browser.close").catch(() => {});
+  } catch {}
+  await Promise.race([
+    browser.close().catch(() => {}),
+    new Promise<void>((resolve) => setTimeout(resolve, timeoutMs)),
+  ]);
 }
 
 /** (v2.2) one face of a collection as its own file, <fontsDir>/sys/<PostScriptName>.ttf (made once) */
