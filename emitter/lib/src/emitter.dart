@@ -4367,6 +4367,44 @@ class Emitter {
       return v._tree!;
     }
 
+    // HTML radio groups: when a node hides on `initId:not(:checked)`
+    // (`display: none`) and a sibling radio `otherId` in the same `name` group
+    // doesn't explicitly override it, checking `otherId` unchecks `initId`, so
+    // propagate `display: none` to `otherId:checked` (matching h2f/reader).
+    final radiosByName = <String, List<Node>>{};
+    for (final n in _elements) {
+      if (n.tag == 'input' && n.attrs['type']?.toLowerCase() == 'radio' && n.id != null) {
+        final name = n.attrs['name'];
+        if (name != null && name.isNotEmpty) {
+          (radiosByName[name] ??= []).add(n);
+        }
+      }
+    }
+    for (final members in radiosByName.values) {
+      if (members.length < 2) continue;
+      String? initCheckedId;
+      for (final m in members) {
+        if (m.attrs.containsKey('checked')) initCheckedId = m.id;
+      }
+      if (initCheckedId == null) continue;
+      final neg = '$initCheckedId:not(:checked)';
+      final hideIds = exactIdsByStateKey[neg];
+      if (hideIds == null || hideIds.isEmpty) continue;
+      for (final id in hideIds.toList()) {
+        final node = _byId[id];
+        final negDiff = node?.states[neg];
+        if (node == null || negDiff == null || negDiff.style['display'] != 'none') continue;
+        for (final m in members) {
+          if (m.id == initCheckedId) continue;
+          final sibKey = '${m.id}:checked';
+          if (!node.states.containsKey(sibKey)) {
+            node.states[sibKey] = negDiff;
+            (exactIdsByStateKey[sibKey] ??= {}).add(id);
+          }
+        }
+      }
+    }
+
     for (final k in keys) {
       final isCapture = k == component || prefixRevealers.contains(k);
       final parts = k.contains(' ') ? k.split(' ') : const <String>[];
@@ -8217,7 +8255,7 @@ class Emitter {
         final g = variants.groups[i - 1];
         if (g.anim) continue;
         if (g.isDark) continue;
-        if (_sameInput(given[i], given.first!)) {
+        if (given[i] == null || _sameInput(given[i], given.first!)) {
           keep[i] = false;
           pruned = true;
         } else {
@@ -8233,7 +8271,7 @@ class Emitter {
           if (i == darkIdx) continue;
           final g = variants.groups[i - 1];
           if (g.anim || !g.isDark) continue;
-          if (_sameInput(given[i], darkBase) && !g.nonDarkAtoms.any(activeNonDark.contains)) {
+          if ((given[i] == null || _sameInput(given[i], darkBase)) && !g.nonDarkAtoms.any(activeNonDark.contains)) {
             keep[i] = false;
             pruned = true;
           }
@@ -8291,7 +8329,31 @@ class Emitter {
   }
 
   X _mergeValuesBody(List<X?> given, X first) {
-    var xs = [for (final x in given) x ?? first];
+    final variants = _variants;
+    X? darkFill;
+    if (variants != null && given.any((x) => x == null)) {
+      for (var i = 1; i < given.length; i++) {
+        final g = variants.groups[i - 1];
+        if (!g.anim && g.key == 'scheme:dark' && given[i] != null) {
+          darkFill = given[i];
+          break;
+        }
+      }
+      darkFill ??= () {
+        for (var i = 1; i < given.length; i++) {
+          final g = variants.groups[i - 1];
+          if (!g.anim && g.isDark && given[i] != null) return given[i];
+        }
+        return null;
+      }();
+    }
+    var xs = [
+      for (var i = 0; i < given.length; i++)
+        given[i] ??
+            (i > 0 && variants != null && !variants.groups[i - 1].anim && variants.groups[i - 1].isDark
+                ? (darkFill ?? first)
+                : first),
+    ];
     final base = xs[_baseIndex];
     if (xs.every((x) => _same(x, base))) return base;
     // A value the bands pick under the variants: merged only at the distinct

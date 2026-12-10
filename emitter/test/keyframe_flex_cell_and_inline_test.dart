@@ -108,4 +108,138 @@ void main() {
       expect(declared, contains(c), reason: 'Dangling call to $c with no class declaration');
     }
   });
+
+  test('dark-mode hidden card does not leak light colors into descendant text', () {
+    final page = Page.fromJson({
+      'stateIndex': {
+        'scheme:dark': ['title1', 'title2'],
+        'r2:checked': ['card1'],
+        'scheme:dark r2:checked': ['card1'],
+      },
+      'root': {
+        'id': 'root',
+        'tag': 'div',
+        'style': {'display': 'block'},
+        'children': [
+          {
+            'id': 'r1',
+            'tag': 'input',
+            'attrs': {'type': 'radio', 'name': 'cat', 'checked': ''},
+            'style': {'display': 'none'},
+            'children': const <Object>[],
+          },
+          {
+            'id': 'r2',
+            'tag': 'input',
+            'attrs': {'type': 'radio', 'name': 'cat'},
+            'style': {'display': 'none'},
+            'children': const <Object>[],
+          },
+          {
+            'id': 'card1',
+            'tag': 'div',
+            'style': {'display': 'block'},
+            'states': {
+              'r2:checked': {'style': {'display': 'none'}},
+            },
+            'children': [
+              {
+                'id': 'title1',
+                'tag': 'h3',
+                'style': {'display': 'block'},
+                'text': {'color': 'rgb(26, 22, 19)', 'font-size': '20px'},
+                'states': {
+                  'scheme:dark': {'text': {'color': 'rgb(245, 240, 232)'}},
+                },
+                'children': [{'text': 'Casa Dolomia'}],
+              },
+            ],
+          },
+        ],
+      },
+    }, id: 'dark_hidden');
+
+    final dart = (Emitter(page, Tokens())..lower()).render();
+    // Title color must depend ONLY on context.isDark, never reverting to light color on (isDark && r2:checked).
+    expect(dart, contains('Color(0xFFF5F0E8)'));
+    expect(dart, isNot(contains('context.isDark &&')));
+  });
+
+  test('initially-checked radio initId:not(:checked) display:none hides default InlineFlow span on sibling radio', () {
+    final page = Page.fromJson({
+      'stateIndex': {
+        'eq1:checked': ['rflat'],
+        'eq2:not(:checked)': ['rwarm'],
+        'eq3:checked': ['rnight'],
+      },
+      'root': {
+        'id': 'root',
+        'tag': 'div',
+        'style': {'display': 'block'},
+        'children': [
+          {
+            'id': 'eq1',
+            'tag': 'input',
+            'attrs': {'type': 'radio', 'name': 'eq'},
+            'style': {'display': 'none'},
+            'children': const <Object>[],
+          },
+          {
+            'id': 'eq2',
+            'tag': 'input',
+            'attrs': {'type': 'radio', 'name': 'eq', 'checked': ''},
+            'style': {'display': 'none'},
+            'children': const <Object>[],
+          },
+          {
+            'id': 'eq3',
+            'tag': 'input',
+            'attrs': {'type': 'radio', 'name': 'eq'},
+            'style': {'display': 'none'},
+            'children': const <Object>[],
+          },
+          {
+            'id': 'readout',
+            'tag': 'p',
+            'style': {'display': 'block'},
+            'children': [
+              {
+                'id': 'rflat',
+                'tag': 'span',
+                'style': {'display': 'none'},
+                'states': {
+                  'eq1:checked': {'style': {'display': 'inline'}},
+                },
+                'children': [{'text': 'FLAT'}],
+              },
+              {
+                'id': 'rwarm',
+                'tag': 'span',
+                'style': {'display': 'inline'},
+                'states': {
+                  'eq2:not(:checked)': {'style': {'display': 'none'}},
+                },
+                'children': [{'text': 'WARM'}],
+              },
+              {
+                'id': 'rnight',
+                'tag': 'span',
+                'style': {'display': 'none'},
+                'states': {
+                  'eq3:checked': {'style': {'display': 'inline'}},
+                },
+                'children': [{'text': 'NIGHT'}],
+              },
+            ],
+          },
+        ],
+      },
+    }, id: 'radio_inline');
+
+    final dart = (Emitter(page, Tokens())..lower()).render();
+    // Each branch renders strictly ONE readout span (never FLAT+WARM or NIGHT+WARM together).
+    expect(dart, contains("children: [InlineBox(children: [InlineText('FLAT')])]"));
+    expect(dart, contains("children: [InlineBox(children: [InlineText('WARM')])]"));
+    expect(dart, contains("children: [InlineBox(children: [InlineText('NIGHT')])]"));
+  });
 }
