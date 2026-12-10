@@ -433,5 +433,138 @@ void main() {
         }
       }
     });
+
+    test('preserves external hover reads of every item folded into a collection-for record loop', () {
+      Map<String, dynamic> legendRow(String id, String label, String value, String pct, String color) => {
+        'id': id,
+        'tag': 'li',
+        'attrs': const {'class': 'ring-item'},
+        'style': const {
+          'display': 'flex',
+          'flex-direction': 'row',
+          'align-items': 'center',
+          'padding-top': '8px',
+          'padding-bottom': '8px',
+          'padding-left': '10px',
+          'padding-right': '10px',
+          'background-color': 'rgba(0, 0, 0, 0)',
+          'border-top-left-radius': '12px',
+          'border-top-right-radius': '12px',
+          'border-bottom-right-radius': '12px',
+          'border-bottom-left-radius': '12px',
+          'border-top-width': '1px',
+          'border-top-style': 'solid',
+          'border-top-color': 'rgb(227, 229, 235)',
+        },
+        'states': {
+          '$id:hover': {
+            'style': const {'background-color': 'rgb(244, 245, 248)'},
+          },
+        },
+        'children': [
+          {
+            'id': '${id}_dot',
+            'tag': 'span',
+            'style': {
+              'display': 'block',
+              'width': '10px',
+              'height': '30px',
+              'background-color': color,
+              'border-top-left-radius': '5px',
+              'border-top-right-radius': '5px',
+              'border-bottom-right-radius': '5px',
+              'border-bottom-left-radius': '5px',
+            },
+          },
+          {
+            'id': '${id}_info',
+            'tag': 'div',
+            'style': const {'display': 'flex', 'flex-direction': 'column', 'padding-left': '12px'},
+            'children': [
+              {
+                'id': '${id}_lbl',
+                'tag': 'span',
+                'style': const {'display': 'block'},
+                'text': const {'font-size': '13px', 'color': 'rgb(78, 85, 100)'},
+                'children': [{'text': label}],
+              },
+              {
+                'id': '${id}_val',
+                'tag': 'span',
+                'style': const {'display': 'block'},
+                'text': const {'font-size': '18px', 'font-weight': '700', 'color': 'rgb(20, 20, 24)'},
+                'children': [{'text': value}],
+              },
+            ],
+          },
+          {
+            'id': '${id}_pct',
+            'tag': 'span',
+            'style': const {'display': 'block', 'margin-left': 'auto'},
+            'text': const {'font-size': '14px', 'font-weight': '700', 'color': 'rgb(20, 20, 24)'},
+            'children': [{'text': pct}],
+          },
+        ],
+      };
+
+      const baseSvg = '<svg viewBox="0 0 100 100" xmlns="http://www.w3.org/2000/svg"><circle cx="50" cy="50" r="40" stroke="#e11d48" stroke-width="8" fill="none"/><circle cx="50" cy="50" r="28" stroke="#3f9b0b" stroke-width="8" fill="none"/><circle cx="50" cy="50" r="16" stroke="#0284c7" stroke-width="8" fill="none"/></svg>';
+      const hover1Svg = '<svg viewBox="0 0 100 100" xmlns="http://www.w3.org/2000/svg"><circle cx="50" cy="50" r="40" stroke="#e11d48" stroke-width="8" fill="none"/><circle cx="50" cy="50" r="28" stroke="#3f9b0b" stroke-width="8" fill="none" opacity="0.35"/><circle cx="50" cy="50" r="16" stroke="#0284c7" stroke-width="8" fill="none" opacity="0.35"/></svg>';
+      const hover2Svg = '<svg viewBox="0 0 100 100" xmlns="http://www.w3.org/2000/svg"><circle cx="50" cy="50" r="40" stroke="#e11d48" stroke-width="8" fill="none" opacity="0.35"/><circle cx="50" cy="50" r="28" stroke="#3f9b0b" stroke-width="8" fill="none"/><circle cx="50" cy="50" r="16" stroke="#0284c7" stroke-width="8" fill="none" opacity="0.35"/></svg>';
+      const hover3Svg = '<svg viewBox="0 0 100 100" xmlns="http://www.w3.org/2000/svg"><circle cx="50" cy="50" r="40" stroke="#e11d48" stroke-width="8" fill="none" opacity="0.35"/><circle cx="50" cy="50" r="28" stroke="#3f9b0b" stroke-width="8" fill="none" opacity="0.35"/><circle cx="50" cy="50" r="16" stroke="#0284c7" stroke-width="8" fill="none"/></svg>';
+
+      final page = Page.fromJson(
+        {
+          'viewport': {'width': 800, 'height': 600},
+          'fonts': const [],
+          'stateIndex': {
+            'r1:hover': ['rings', 'r1'],
+            'r2:hover': ['rings', 'r2'],
+            'r3:hover': ['rings', 'r3'],
+          },
+          'root': {
+            'id': 'root',
+            'tag': 'body',
+            'style': const {'display': 'flex', 'flex-direction': 'row'},
+            'children': [
+              {
+                'id': 'rings',
+                'tag': 'svg',
+                'style': const {'display': 'block', 'width': '100px', 'height': '100px'},
+                'svg': baseSvg,
+                'states': {
+                  'r1:hover': {'svg': hover1Svg},
+                  'r2:hover': {'svg': hover2Svg},
+                  'r3:hover': {'svg': hover3Svg},
+                },
+              },
+              {
+                'id': 'legend',
+                'tag': 'div',
+                'style': const {'display': 'flex', 'flex-direction': 'column'},
+                'children': [
+                  legendRow('r1', 'Move', '486 kcal', '78%', 'rgb(225, 29, 72)'),
+                  legendRow('r2', 'Exercise', '32 min', '71%', 'rgb(63, 155, 11)'),
+                  legendRow('r3', 'Stand', '9 hrs', '75%', 'rgb(2, 132, 199)'),
+                ],
+              },
+            ],
+          },
+        },
+        id: 'rings_demo',
+      );
+      final tokens = Tokens();
+      final em = Emitter(page, tokens, options: const Options(plain: true, states: true, names: true, foldRepeats: true));
+      em.lower();
+      em.render();
+      tokens.frozen = true;
+      final dart = em.render();
+
+      // The 3 legend rows fold into a collection-for loop, AND all 3 owners must
+      // still have live hover notifiers wired to the sibling SVG's ListenableBuilder.
+      expect(dart, contains('for (final '));
+      expect(RegExp(r'ValueNotifier<bool>').allMatches(dart).length, greaterThanOrEqualTo(3));
+      expect(dart, contains('Listenable.merge(['));
+      expect(RegExp(r'opacity="0\.35"').allMatches(dart).length, greaterThanOrEqualTo(6));
+    });
   });
 }

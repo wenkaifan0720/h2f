@@ -923,7 +923,7 @@ extension _PureStates on Emitter {
         final callerStringParams = callerDef == null
             ? const <String>{}
             : {for (final p in callerDef.params) if (p.$2 == 'String') p.$1};
-        void go(X x, Map<String, _DataDecl> activeLoops) {
+        void go(X x, Map<String, List<X>> activeLoops) {
           if (subst.containsKey(x) || !seen.add(x)) return;
           switch (x) {
             case Ref r:
@@ -931,9 +931,14 @@ extension _PureStates on Emitter {
             case ForX f:
               if (f.data != null) go(f.data!, activeLoops);
               var nextLoops = activeLoops;
-              if (f.binder.isNotEmpty && f.data is Lit) {
-                final dd = dataByName[(f.data! as Lit).code];
-                if (dd != null) nextLoops = {...activeLoops, f.binder: dd};
+              if (f.binder.isNotEmpty) {
+                List<X>? loopItems;
+                if (f.data is Lit) {
+                  loopItems = dataByName[(f.data! as Lit).code]?.items;
+                } else if (f.data is TypedListX) {
+                  loopItems = (f.data! as TypedListX).items;
+                }
+                if (loopItems != null) nextLoops = {...activeLoops, f.binder: loopItems};
               }
               go(f.body, nextLoops);
             case Sel s:
@@ -949,7 +954,29 @@ extension _PureStates on Emitter {
                   if (rawArg == null) continue;
                   final arg = subst[rawArg] ?? rawArg;
                   final out = passedOwnersByDefParam.putIfAbsent((callee, pName), () => <String>{});
-                  if (arg is Param && callerDef != null && callerStringParams.contains(arg.name)) {
+                  final refCode = arg is Param ? arg.name : (arg is Lit ? arg.code : null);
+                  if (refCode != null && activeLoops.containsKey(refCode)) {
+                    for (final i in activeLoops[refCode]!) {
+                      if (i is Lit && i.code.length >= 2 && i.code.startsWith("'") && i.code.endsWith("'")) {
+                        out.add(i.code.substring(1, i.code.length - 1));
+                      }
+                    }
+                  } else if (refCode != null && refCode.contains('.')) {
+                    final dot = refCode.indexOf('.');
+                    final loopItems = activeLoops[refCode.substring(0, dot)];
+                    final field = refCode.substring(dot + 1);
+                    if (loopItems != null) {
+                      for (final i in loopItems) {
+                        if (i is RecordX) {
+                          for (final (fk, fv) in i.fields) {
+                            if (fk == field && fv is Lit && fv.code.length >= 2 && fv.code.startsWith("'") && fv.code.endsWith("'")) {
+                              out.add(fv.code.substring(1, fv.code.length - 1));
+                            }
+                          }
+                        }
+                      }
+                    }
+                  } else if (arg is Param && callerDef != null && callerStringParams.contains(arg.name)) {
                     forwardedEdges.add(((callerDef, arg.name), (callee, pName)));
                   } else if (arg is Lit && callerDef != null && callerStringParams.contains(arg.code)) {
                     forwardedEdges.add(((callerDef, arg.code), (callee, pName)));
@@ -960,28 +987,6 @@ extension _PureStates on Emitter {
                       forwardedEdges.add(((callerDef, fwdParam), (callee, pName)));
                     } else {
                       out.add(rawStr);
-                    }
-                  } else if (arg is Lit && activeLoops.containsKey(arg.code)) {
-                    final dd = activeLoops[arg.code]!;
-                    for (final i in dd.items) {
-                      if (i is Lit && i.code.length >= 2 && i.code.startsWith("'") && i.code.endsWith("'")) {
-                        out.add(i.code.substring(1, i.code.length - 1));
-                      }
-                    }
-                  } else if (arg is Lit && arg.code.contains('.')) {
-                    final dot = arg.code.indexOf('.');
-                    final dd = activeLoops[arg.code.substring(0, dot)];
-                    final field = arg.code.substring(dot + 1);
-                    if (dd != null) {
-                      for (final i in dd.items) {
-                        if (i is RecordX) {
-                          for (final (fk, fv) in i.fields) {
-                            if (fk == field && fv is Lit && fv.code.length >= 2 && fv.code.startsWith("'") && fv.code.endsWith("'")) {
-                              out.add(fv.code.substring(1, fv.code.length - 1));
-                            }
-                          }
-                        }
-                      }
                     }
                   }
                 }
