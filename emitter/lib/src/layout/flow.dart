@@ -1683,7 +1683,7 @@ extension _Flow on Emitter {
         },
         ctorConst: false,
       );
-      child = Call('Center', named: {'child': child});
+      child = Call('Align', named: {'alignment': const Lit('Alignment.topCenter'), 'child': child});
       if (boundedMax.halfGutter case final hg?) {
         child = Call(
           'Padding',
@@ -1694,7 +1694,7 @@ extension _Flow on Emitter {
         );
       }
     } else if (centred || alignCenter) {
-      child = Call('Center', named: {'child': child});
+      child = Call('Align', named: {'alignment': const Lit('Alignment.topCenter'), 'child': child});
     } else if (hasFixedW) {
       child = Call(
         'Align',

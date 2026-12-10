@@ -641,7 +641,7 @@ void main() {
     expect(vp.max?.px, closeTo(1240.0, 1e-6));
   });
 
-  test('centered width: min(100% - 40px, 1240px) emits gutter Padding + Center + ConstrainedBox', () {
+  test('centered width: min(100% - 40px, 1240px) emits gutter Padding + topCenter Align + ConstrainedBox', () {
     final code = _emit({
       'id': 'e0',
       'tag': 'div',
@@ -663,7 +663,8 @@ void main() {
       ],
     }, width: 1440);
     expect(code, contains('maxWidth: 1240'));
-    expect(code, contains('alignment: .center'));
+    expect(code, contains('alignment: .topCenter'));
+    expect(code, isNot(contains('Center(')));
     expect(code, contains('horizontal: 20'));
   });
 
