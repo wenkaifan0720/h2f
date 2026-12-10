@@ -43,6 +43,7 @@ class _AnimWidgetDef {
     required this.hasChild,
     required this.builderBody,
     required this.tracks,
+    this.usesBuilder = false,
   });
 
   final String cls;
@@ -50,7 +51,8 @@ class _AnimWidgetDef {
   final _AnimSpec spec;
   final bool hasDynamicPause;
   final bool hasChild;
-  final X builderBody;
+  final bool usesBuilder;
+  X builderBody;
   final List<({String field, List<double> offsets, List<X> values, List<String> curves, X base})> tracks;
 }
 
@@ -4568,6 +4570,7 @@ extension _PureStates on Emitter {
     final existingClassNames = <String>{screenClass, for (final d in _defs) d.name};
     final animClassNames = DartNames(existingClassNames);
     final defNames = {for (final d in _defs) d.name};
+    var kfParamSeq = 0;
 
     X rewriteRootStateToScope(X x) {
       if (scopeClass == null) return x;
@@ -4655,7 +4658,13 @@ extension _PureStates on Emitter {
       return found;
     }
 
-    String? firstAnimKey(X x, Map<X, X> defSubst) {
+    /// Finds the first `context.keyframes('anim:...', ...)` key reachable from [x]
+    /// WITHOUT descending into any nested wrap-safe widget (unless [stopAtWrapSafe]
+    /// is false). Used so wrap-safe containers (`FlexLine`, `Tracks`, `Stack`,
+    /// `Row`, `Column`) catch keyframes living on direct non-wrap-safe children
+    /// (`FlexCell`, `TrackCell`, `Positioned`, `Expanded`, `Flexible`) while
+    /// leaving nested wrap-safe widgets to lower their own keyframes tightly.
+    String? firstDirectAnimKey(X x, Map<X, X> defSubst, {required bool stopAtWrapSafe}) {
       String? key;
       final seen = Set<X>.identity();
       void walk(X n) {
@@ -4670,6 +4679,8 @@ extension _PureStates on Emitter {
           case Call c when c.name == 'context.keyframes' && c.pos.isNotEmpty && c.pos[0] is Lit:
             final code = (c.pos[0] as Lit).code;
             if (code.length >= 2 && code.startsWith("'")) key = code.substring(1, code.length - 1);
+          case Call c when stopAtWrapSafe && _isWrapSafeWidget(c, defNames):
+            return;
           case Call c:
             c.pos.forEach(walk);
             c.named.values.forEach(walk);
@@ -4772,32 +4783,41 @@ extension _PureStates on Emitter {
       required bool inDef,
       required Map<String, String> defOwners,
       required bool defIsStateful,
+      bool useBuilder = false,
     }) {
       // Walk down the single-child wrapper chain (`Transform -> Opacity ->
       // SizedBox -> DecoratedBox -> child`) so ALL keyframe tracks belonging to
       // the same `animKey` share ONE `AnimationController` and the static
       // innermost `child` is lifted once into `AnimatedBuilder.child`!
+      // When `useBuilder` is true (keyframes on non-wrap-safe children like
+      // `FlexCell`/`TrackCell`/`Positioned`, or inside an extracted `_Def` that
+      // may capture enclosing parameters/locals), keep `target` inline inside a
+      // typed `builder: (context, kf1, ...) => ...` closure so every lexical
+      // binding stays in scope and `ParentDataWidget` hierarchy stays intact.
       Call liftOwner = target;
       X? liftedChild;
-      while (true) {
-        final ch = liftOwner.named['child'];
-        if (ch == null) break;
-        if (!containsKeyframes(ch, defSubst)) {
-          liftedChild = ch;
+      if (!useBuilder) {
+        while (true) {
+          final ch = liftOwner.named['child'];
+          if (ch == null) break;
+          if (!containsKeyframes(ch, defSubst)) {
+            liftedChild = ch;
+            break;
+          }
+          if (ch is Call &&
+              ch is! Sel &&
+              _isWrapSafeWidget(ch, defNames) &&
+              containsKeyframesFor(ch, animKey, defSubst) &&
+              ch.named.containsKey('child')) {
+            liftOwner = ch;
+            continue;
+          }
           break;
         }
-        if (ch is Call &&
-            ch is! Sel &&
-            _isWrapSafeWidget(ch, defNames) &&
-            containsKeyframesFor(ch, animKey, defSubst) &&
-            ch.named.containsKey('child')) {
-          liftOwner = ch;
-          continue;
-        }
-        break;
       }
 
       final tracks = <({String field, List<double> offsets, List<X> values, List<String> curves, X base})>[];
+      final builderParams = <String>[];
       var trackIdx = 0;
 
       X replaceKf(X x) {
@@ -4817,6 +4837,11 @@ extension _PureStates on Emitter {
             final base = c.pos[1];
             final isColor = inferTween(values).type == 'Color?';
             tracks.add((field: field, offsets: offsets, values: values, curves: curves, base: base));
+            if (useBuilder) {
+              final pName = 'kf${++kfParamSeq}';
+              builderParams.add(pName);
+              return Lit(pName, k: false);
+            }
             return isColor
                 ? Call('__kfColor', pos: [Lit(field, k: false), base], ctorConst: false)
                 : Lit('$field.evaluate(_controller)', k: false);
@@ -4826,7 +4851,7 @@ extension _PureStates on Emitter {
               pos: [for (final p in c.pos) replaceKf(p)],
               named: {
                 for (final e in c.named.entries)
-                  e.key: (identical(c, liftOwner) && e.key == 'child' && liftedChild != null)
+                  e.key: (!useBuilder && identical(c, liftOwner) && e.key == 'child' && liftedChild != null)
                       ? const Lit('child!', k: false)
                       : replaceKf(e.value),
               },
@@ -4863,9 +4888,10 @@ extension _PureStates on Emitter {
       }
 
       // Lower any keyframes belonging to OTHER elements nested inside `builderBody`
-      // (e.g. a continuously spinning badge inside an entrance-animated hero card).
+      // (e.g. staggered sibling `FlexCell` bars or a spinning badge inside a card).
+      final replacedTarget = replaceKf(target);
       final builderBody = walkTree(
-        rewriteRootStateToScope(replaceKf(target)),
+        useBuilder ? replacedTarget : rewriteRootStateToScope(replacedTarget),
         defSubst,
         inDef: inDef,
         defOwners: defOwners,
@@ -4892,8 +4918,9 @@ extension _PureStates on Emitter {
           stateCls: stateCls,
           spec: spec,
           hasDynamicPause: hasDynamicPause,
-          hasChild: liftedChild != null,
-          builderBody: builderBody,
+          hasChild: !useBuilder && liftedChild != null,
+          usesBuilder: useBuilder,
+          builderBody: useBuilder ? const Lit('const SizedBox.shrink()') : builderBody,
           tracks: tracks,
         ),
       );
@@ -4907,13 +4934,15 @@ extension _PureStates on Emitter {
         pauseDeps = p.deps;
       }
 
+      final fnSig = ['context', ...builderParams].join(', ');
       X animCall = Call(
         cls,
         named: {
           if (pausedArg != null) 'paused': pausedArg,
-          if (liftedChild != null) 'child': liftedChild,
+          if (useBuilder) 'builder': Fn(fnSig, builderBody),
+          if (!useBuilder && liftedChild != null) 'child': liftedChild,
         },
-        ctorConst: pausedArg == null && liftedChild == null,
+        ctorConst: !useBuilder && pausedArg == null && liftedChild == null,
       );
       if (pauseDeps.isNotEmpty) {
         animCall = wrapListenable(animCall, pauseDeps);
@@ -4951,22 +4980,48 @@ extension _PureStates on Emitter {
           );
         case Call c when _isWrapSafeWidget(c, defNames):
           // Check if ANY non-child argument of `c` contains `context.keyframes`,
-          // or if `c` is the tightest wrap-safe widget enclosing a keyframe.
-          var directKf = false;
+          // OR if `child`/`children` contains a keyframe on a direct non-wrap-safe
+          // child (`FlexCell`, `TrackCell`, `Positioned`, `Expanded`, `Flexible`)
+          // that has no closer wrap-safe ancestor.
+          String? directKey;
+          var fromChildOrChildren = false;
           for (final p in c.pos) {
-            if (containsKeyframes(p, defSubst)) directKf = true;
+            directKey ??= firstDirectAnimKey(p, defSubst, stopAtWrapSafe: false);
           }
           for (final e in c.named.entries) {
             if (e.key == 'child' || e.key == 'children') continue;
-            if (containsKeyframes(e.value, defSubst)) directKf = true;
+            directKey ??= firstDirectAnimKey(e.value, defSubst, stopAtWrapSafe: false);
           }
-          if (directKf) {
-            final k = firstAnimKey(c, defSubst);
-            final spec = k == null ? null : specBySk[k];
-            if (k != null && spec != null) {
+          if (directKey == null) {
+            for (final e in c.named.entries) {
+              if (e.key != 'child' && e.key != 'children') continue;
+              final k = firstDirectAnimKey(e.value, defSubst, stopAtWrapSafe: true);
+              if (k != null) {
+                directKey = k;
+                fromChildOrChildren = true;
+                break;
+              }
+            }
+          }
+          if (directKey != null) {
+            final spec = specBySk[directKey];
+            if (spec != null) {
+              final useBuilder = fromChildOrChildren || inDef;
+              if (useBuilder) {
+                return lowerWidgetWithKeyframes(
+                  c,
+                  directKey,
+                  spec,
+                  defSubst,
+                  inDef: inDef,
+                  defOwners: defOwners,
+                  defIsStateful: defIsStateful,
+                  useBuilder: true,
+                );
+              }
               // Lower any keyframes of OTHER elements inside `child`/`children`,
-              // while keeping `k`'s own nested wrappers intact so they share one controller.
-              X lowerOtherKfs(X sub) => containsKeyframesFor(sub, k, defSubst) ? sub : rec(sub);
+              // while keeping `directKey`'s own nested wrappers intact so they share one controller.
+              X lowerOtherKfs(X sub) => containsKeyframesFor(sub, directKey!, defSubst) ? sub : rec(sub);
               final nextNamed = {
                 for (final e in c.named.entries)
                   e.key: (e.key == 'child' || e.key == 'children') ? lowerOtherKfs(e.value) : e.value,
@@ -4974,7 +5029,7 @@ extension _PureStates on Emitter {
               final loweredChild = Call(c.name, pos: c.pos, named: nextNamed, ctorConst: c.ctorConst)..why = c.why;
               return lowerWidgetWithKeyframes(
                 loweredChild,
-                k,
+                directKey,
                 spec,
                 defSubst,
                 inDef: inDef,
@@ -5143,13 +5198,30 @@ extension _PureStates on Emitter {
       _ => initVal,
     };
 
+    final trackTypes = [
+      for (final tr in def.tracks)
+        inferTween(tr.values).type == 'Color?' ? 'Color' : inferTween(tr.values).type,
+    ];
+    final builderFieldType = trackTypes.isEmpty
+        ? 'Widget Function(BuildContext context)'
+        : 'Widget Function(BuildContext context, ${trackTypes.join(', ')})';
+    final evalArgs = [
+      'context',
+      for (final tr in def.tracks)
+        inferTween(tr.values).type == 'Color?'
+            ? '(${tr.field}.evaluate(_controller) ?? ${renderVal(tr.base)})'
+            : '${tr.field}.evaluate(_controller)',
+    ];
+
     final ctorParams = <String>[
       if (def.hasDynamicPause) 'this.paused = ${spec.pausedAtRest}',
-      if (def.hasChild) 'required this.child',
+      if (def.usesBuilder) 'required this.builder',
+      if (!def.usesBuilder && def.hasChild) 'required this.child',
     ];
     final fields = <String>[
       if (def.hasDynamicPause) '  final bool paused;',
-      if (def.hasChild) '  final Widget child;',
+      if (def.usesBuilder) '  final $builderFieldType builder;',
+      if (!def.usesBuilder && def.hasChild) '  final Widget child;',
     ];
 
     final startBody = <String>[
@@ -5165,10 +5237,13 @@ extension _PureStates on Emitter {
       ],
     ];
 
-    final resolvedBody = resolveKfColors(def.builderBody);
-    final builderCode = renderVal(resolvedBody);
-    final needsSize = RegExp(r'\bsize\.').hasMatch(builderCode);
-    final needsColors = screenVars.usedThemed.isNotEmpty && RegExp(r'\bcolors\.').hasMatch(builderCode);
+    final resolvedBody = def.usesBuilder ? def.builderBody : resolveKfColors(def.builderBody);
+    final builderCode = def.usesBuilder
+        ? 'widget.builder(${evalArgs.join(', ')})'
+        : renderVal(resolvedBody);
+    final codeForDeps = def.usesBuilder ? '${tweenDecls.join('\n')}\n$builderCode' : builderCode;
+    final needsSize = RegExp(r'\bsize\.').hasMatch(codeForDeps);
+    final needsColors = screenVars.usedThemed.isNotEmpty && RegExp(r'\bcolors\.').hasMatch(codeForDeps);
     final colorsExpr = sheet != null ? 'styles.${screenVars.colorsClass}.of(context)' : '${screenVars.colorsClass}.of(context)';
 
     return [

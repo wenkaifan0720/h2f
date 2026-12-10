@@ -12179,6 +12179,9 @@ class _FocusStateState extends State<_FocusState> {
       for (final d in _defs) {
         countUses(d.body);
       }
+      for (final ad in _animWidgetDefs) {
+        if (!ad.usesBuilder) countUses(ad.builderBody);
+      }
 
       final toInline = <String, _Def>{};
       for (final d in _defs) {
@@ -12398,6 +12401,11 @@ class _FocusStateState extends State<_FocusState> {
       for (final d in _defs) {
         if (!toInline.containsKey(d.name)) {
           d.body = replace(d.body);
+        }
+      }
+      for (final ad in _animWidgetDefs) {
+        if (!ad.usesBuilder) {
+          ad.builderBody = replace(ad.builderBody);
         }
       }
       if (inlined.isEmpty) break;
