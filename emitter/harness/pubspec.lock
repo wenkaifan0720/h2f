@@ -61,10 +61,10 @@ packages:
     dependency: "direct main"
     description:
       name: css_box
-      sha256: b51b226306cc0ba1e91ad6fef3f7fe6d3bc65b9991a50b109a682e8f2074f3f6
+      sha256: "68dc52f949b72daa5e5ccab1c37dde93bbdf94ad1d01bee7c784d3f8a447660a"
       url: "https://pub.dev"
     source: hosted
-    version: "0.1.4"
+    version: "0.1.5"
   fake_async:
     dependency: transitive
     description:

@@ -11,7 +11,7 @@
 /// could not read as Chrome does is printed with its source location.
 /// `--site-root`: where the pages' root-relative addresses resolve, and
 /// `../` stops (the reader's; default each page's folder).
-/// `--css-box`: optional local path override for `css_box` (defaults to pub.dev `^0.1.4`).
+/// `--css-box`: optional local path override for `css_box` (defaults to pub.dev `^0.1.5`).
 /// `--platforms macos,web`: `flutter create` the preview app's platform
 /// folders, so `flutter run` works in `<dir>/example`.
 library;
