@@ -102,3 +102,27 @@ test("sibling :has(:hover) targeting inner svg <g> descendants re-serializes enc
   expect(hoverKeys.length).toBe(2);
   for (const k of hoverKeys) expect(svg.states[k].svg).toContain('opacity="0.35"');
 }, 120000);
+
+test("svg <use x y> keeps its own CSS color and never subtracts x/y into a negative matrix transform", async () => {
+  const dir = mkdtempSync(join(tmpdir(), "svg-use-xy-"));
+  const html = join(dir, "index.html");
+  writeFileSync(html, `<!doctype html><style>
+    body { margin: 0; color: #0e1a2b }
+    .disc { fill: #0d4c63 }
+    .bird { color: #ffffff }
+  </style><svg style="display:none"><symbol id="i-lark" viewBox="0 0 24 24"><path fill="currentColor" d="M2 14L18 5L12 18Z"/></symbol></svg>
+  <svg id="logo" width="36" height="36" viewBox="0 0 40 40"><circle class="disc" cx="20" cy="20" r="20"/><use class="bird" href="#i-lark" x="7" y="7" width="26" height="26"/></svg>`);
+  const browser = await chromium.launch({ executablePath: CHROME, headless: true });
+  try {
+    await resolvePage(browser, { html, out: dir, widths: [], faces: [], scriptsOff: true, states: false, ranges: false });
+  } finally { await browser.close(); }
+  const page = JSON.parse(readFileSync(join(dir, "page.json"), "utf8"));
+  const findAll = (n: any, out: any[] = []): any[] => {
+    if (n.tag === "svg") out.push(n);
+    for (const c of n.children ?? []) findAll(c, out);
+    return out;
+  };
+  const logo = findAll(page.root).find((s) => typeof s.svg === "string" && s.svg.includes('viewBox="0 0 40 40"'));
+  expect(logo?.svg).toContain('color="rgb(255, 255, 255)"');
+  expect(logo?.svg).not.toContain("matrix(1 0 0 1 -7 -7)");
+}, 120000);

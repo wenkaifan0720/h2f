@@ -679,6 +679,9 @@
         const so = cs.getPropertyValue("stop-opacity");
         if (so && so !== "1") d.setAttribute("stop-opacity", so);
       }
+      if (tag === "use" && !track.has("color") && color) {
+        d.setAttribute("color", color);
+      }
       d.removeAttribute("data-h2f-id");
       d.removeAttribute("data-h2f-hook");
       d.removeAttribute("data-h2f-hook-attrs");
@@ -765,8 +768,8 @@
         if (!c || !pc) { stats.skipped++; continue; }
         let m = DOMMatrix.fromMatrix(pc).inverse().multiply(DOMMatrix.fromMatrix(c));
         if ([m.a, m.b, m.c, m.d, m.e, m.f].some((n) => !Number.isFinite(n))) { stats.skipped++; continue; }
-        // a use's x and y come after its transform (a translation of the content it refers to)
-        if (tag === "use") m = m.multiply(new DOMMatrix().translate(-(s.x?.animVal?.value || 0), -(s.y?.animVal?.value || 0)));
+        // Chrome's `<use>.getScreenCTM()` already excludes the `x`/`y` attributes (SVG 2 §5.6),
+        // so `m` is solely the CSS/attribute transform without subtracting `x`/`y`.
         const at = b.transform && b.transform.baseVal && b.transform.baseVal.numberOfItems ? b.transform.baseVal.consolidate().matrix : null;
         const a = at ? DOMMatrix.fromMatrix(at) : new DOMMatrix();
         const near = (x, y) => Math.abs(x - y) <= 1e-4 * Math.max(1, Math.abs(x), Math.abs(y));
