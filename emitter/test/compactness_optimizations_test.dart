@@ -573,7 +573,9 @@ void main() {
       final oneSrc = File('${tmp.path}/one.dart').readAsStringSync();
       final compSrc = File('${tmp.path}/components.dart').readAsStringSync();
       expect(compSrc, contains('class KeyframeDriver extends StatefulWidget'));
-      expect(oneSrc, contains('KeyframeDriver('));
+      expect(compSrc, contains('KeyframeDriver('));
+      expect(compSrc, contains('class Div2Anim extends StatelessWidget'));
+      expect(oneSrc, contains('Div2Anim('));
       expect(oneSrc, isNot(contains('class _KeyframeDriver')));
       expect(oneSrc, contains('SvgPicture.string('));
       expect(oneSrc, contains('width: 18'));
@@ -879,6 +881,243 @@ void main() {
       expect(ledgSrc, contains('BrandBar('));
       expect(portSrc, isNot(contains('class _BrandBar')));
       expect(ledgSrc, isNot(contains('class _BrandBar')));
+    } finally {
+      tmp.deleteSync(recursive: true);
+    }
+  });
+
+  test('styles factor shared invariant TextStyle properties via copyWith and extract tabularNoLigatures', () {
+    Map<String, dynamic> cell(String id, String text, String lightColor, String darkColor) => {
+      'id': id,
+      'tag': 'span',
+      'style': {'display': 'block'},
+      'text': {
+        'font-family': 'Geist Mono',
+        'font-size': '12px',
+        'font-weight': '500',
+        'letter-spacing': '-0.12px',
+        'font-feature-settings': '"tnum" 1, "liga" 0, "clig" 0, "calt" 0, "zero" 0',
+        'font-variation-settings': '"wght" 500',
+        'color': lightColor,
+      },
+      'states': {
+        'scheme:dark': {
+          'text': {'color': darkColor},
+        },
+      },
+      'children': [
+        {'text': text},
+      ],
+    };
+
+    final page = Page.fromJson({
+      'width': 800,
+      'height': 600,
+      'stateIndex': {
+        'scheme:dark': ['a', 'b', 'c'],
+      },
+      'root': {
+        'id': 'r',
+        'tag': 'div',
+        'style': {'display': 'block'},
+        'text': {'font-family': 'Inter', 'font-size': '14px', 'color': 'rgb(10, 10, 10)'},
+        'children': [
+          {
+            'id': 'w1',
+            'tag': 'div',
+            'style': {'display': 'block'},
+            'children': [cell('a', '100', 'rgb(17, 18, 20)', 'rgb(245, 246, 248)')],
+          },
+          {
+            'id': 'w2',
+            'tag': 'div',
+            'style': {'display': 'block'},
+            'children': [cell('b', '200', 'rgb(15, 107, 74)', 'rgb(45, 212, 150)')],
+          },
+          {
+            'id': 'w3',
+            'tag': 'div',
+            'style': {'display': 'block'},
+            'children': [cell('c', '300', 'rgb(180, 67, 47)', 'rgb(255, 125, 105)')],
+          },
+          {
+            'id': 'other',
+            'tag': 'p',
+            'style': {'display': 'block'},
+            'text': {'font-family': 'Inter', 'font-size': '14px', 'color': 'rgb(10, 10, 10)'},
+            'children': [
+              {'text': 'Body'},
+            ],
+          },
+        ],
+      },
+    }, id: 'copywith_styles');
+
+    final tokens = Tokens();
+    final e = Emitter(
+      page,
+      tokens,
+      options: const Options(plain: true, states: true, splitStyles: true, sourceShapeOnly: true),
+    )..lower();
+    e.render();
+    tokens.frozen = true;
+    e.render();
+    final st = e.stylesSource!;
+    expect(st, contains('const tabularZeroNoLigatures = '));
+    expect(st, contains('.copyWith(color:'));
+  });
+
+  test('staggered builder keyframe animations deduplicate into one class with delay parameter', () {
+    Map<String, dynamic> bar(String id, String delay) => {
+      'id': id,
+      'tag': 'div',
+      'attrs': {'class': 'bar'},
+      'style': {
+        'display': 'block',
+        'width': '4px',
+        'height': '20px',
+        'background-color': 'rgb(200, 90, 30)',
+        'animation-name': 'eq',
+        'animation-duration': '900ms',
+        'animation-delay': delay,
+        'animation-iteration-count': 'infinite',
+      },
+    };
+    final page = Page.fromJson({
+      'width': 400,
+      'height': 200,
+      'keyframes': {
+        'eq': [
+          {
+            'offset': 0,
+            'style': {'opacity': '0.4'},
+          },
+          {
+            'offset': 1,
+            'style': {'opacity': '1'},
+          },
+        ],
+      },
+      'root': {
+        'id': 'r',
+        'tag': 'div',
+        'style': {'display': 'flex', 'flex-direction': 'row'},
+        'children': [bar('b1', '0ms'), bar('b2', '120ms'), bar('b3', '240ms')],
+      },
+    }, id: 'stagger');
+
+    final e = Emitter(
+      page,
+      Tokens(),
+      options: const Options(plain: true, states: true, splitStyles: true, sourceShapeOnly: true),
+    )..lower();
+    final code = e.render();
+    final animClasses = RegExp(r'class _\w+Anim extends StatelessWidget').allMatches(code).length;
+    expect(animClasses, 1);
+    expect(code, contains('final Duration delay;'));
+    expect(code, contains('delay: const Duration(milliseconds: 120)'));
+    expect(code, contains('delay: const Duration(milliseconds: 240)'));
+  });
+
+  test('SharedComponents promotes cross-screen widgets differing only by a screen-local style tear-off', () {
+    Map<String, dynamic> makeScreen(String labelColorLight, String labelColorDark) => {
+      'width': 1000,
+      'height': 800,
+      'stateIndex': {
+        'scheme:dark': ['r', 'side', 'h1', 'h2'],
+      },
+      'root': {
+        'id': 'r',
+        'tag': 'div',
+        'style': {'display': 'block', 'background-color': 'rgb(250, 250, 248)'},
+        'states': {
+          'scheme:dark': {
+            'style': {'background-color': 'rgb(16, 16, 18)'},
+          },
+        },
+        'children': [
+          {
+            'id': 'side',
+            'tag': 'aside',
+            'attrs': {'class': 'side'},
+            'style': {'display': 'block', 'width': '220px'},
+            'children': [
+              {
+                'id': 'h1',
+                'tag': 'div',
+                'style': {'display': 'block', 'padding-top': '8px'},
+                'text': {'font-size': '11px', 'letter-spacing': '1.2px', 'color': labelColorLight},
+                'states': {
+                  'scheme:dark': {
+                    'text': {'color': labelColorDark},
+                  },
+                },
+                'children': [
+                  {'text': 'LISTEN'},
+                ],
+              },
+              {
+                'id': 'h2',
+                'tag': 'div',
+                'style': {'display': 'block', 'padding-top': '8px'},
+                'text': {'font-size': '11px', 'letter-spacing': '1.2px', 'color': labelColorLight},
+                'states': {
+                  'scheme:dark': {
+                    'text': {'color': labelColorDark},
+                  },
+                },
+                'children': [
+                  {'text': 'ROOMS'},
+                ],
+              },
+              for (var i = 0; i < 10; i++)
+                {
+                  'id': 'row$i',
+                  'tag': 'div',
+                  'style': {
+                    'display': 'flex',
+                    'flex-direction': 'row',
+                    'padding-left': '8px',
+                    'padding-top': '4px',
+                    'height': '28px',
+                  },
+                  'children': [
+                    {
+                      'id': 'row${i}_l',
+                      'tag': 'span',
+                      'style': {'display': 'block'},
+                      'text': {'font-size': '14px', 'color': 'rgb(20, 20, 22)'},
+                      'children': [
+                        {'text': 'Item $i'},
+                      ],
+                    },
+                  ],
+                },
+            ],
+          },
+        ],
+      },
+    };
+
+    final tmp = Directory.systemTemp.createTempSync('h2f_param_comp_');
+    try {
+      emitPages(
+        [
+          Page.fromJson(makeScreen('rgb(159, 152, 142)', 'rgb(111, 104, 95)'), id: 'discover'),
+          Page.fromJson(makeScreen('rgb(120, 115, 110)', 'rgb(150, 145, 140)'), id: 'listen'),
+        ],
+        tmp.path,
+        const Options(plain: true, states: true, splitStyles: true, sourceShapeOnly: true),
+      );
+      final compSrc = File('${tmp.path}/components.dart').readAsStringSync();
+      final discSrc = File('${tmp.path}/discover.dart').readAsStringSync();
+      final listSrc = File('${tmp.path}/listen.dart').readAsStringSync();
+      expect(compSrc, contains('class Side extends StatelessWidget'));
+      expect(compSrc, contains('TextStyle Function(BuildContext)'));
+      expect(discSrc, contains('Side(textStyle: styles.'));
+      expect(listSrc, contains('Side(textStyle: styles.'));
+      expect(discSrc, isNot(contains('class _Side')));
+      expect(listSrc, isNot(contains('class _Side')));
     } finally {
       tmp.deleteSync(recursive: true);
     }

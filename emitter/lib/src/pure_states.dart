@@ -52,6 +52,8 @@ class _AnimWidgetDef {
   final bool hasDynamicPause;
   final bool hasChild;
   final bool usesBuilder;
+  bool hasDurationParam = false;
+  bool hasDelayParam = false;
   X builderBody;
   final List<({String field, List<double> offsets, List<X> values, List<String> curves, X base})> tracks;
 }
@@ -4569,6 +4571,7 @@ extension _PureStates on Emitter {
     };
     final existingClassNames = <String>{screenClass, for (final d in _defs) d.name};
     final animClassNames = DartNames(existingClassNames);
+    final reusableBuilderAnims = <String, _AnimWidgetDef>{};
     final defNames = {for (final d in _defs) d.name};
     var kfParamSeq = 0;
 
@@ -4906,24 +4909,60 @@ extension _PureStates on Emitter {
           defIsStateful: defIsStateful,
         );
       }
-      final classBase = '_${Emitter._cap(spec.ownerName.replaceFirst(RegExp(r'^_+'), ''))}Anim';
-      final cls = animClassNames.claim(classBase);
-      final stateCls = '${cls}State';
       final hasDynamicPause = spec.pauseKeys.isNotEmpty || spec.resumeKeys.isNotEmpty;
       if (spec.delay > 0) _usesAsyncImport = true;
 
-      _animWidgetDefs.add(
-        _AnimWidgetDef(
+      String cls;
+      X? durationArg;
+      X? delayArg;
+      final trackSig = [
+        for (final tr in tracks)
+          '${tr.offsets.join(',')}|${tr.curves.join(',')}|${tr.values.map(_exprKey).join(',')}|${_exprKey(tr.base)}',
+      ].join(';');
+      String bodySig;
+      if (useBuilder) {
+        bodySig = 'BUILDER';
+      } else {
+        var rawBodyKey = _exprKey(builderBody);
+        for (var i = 0; i < tracks.length; i++) {
+          rawBodyKey = rawBodyKey.replaceAll(RegExp('\\b${RegExp.escape(tracks[i].field)}\\b'), '__TR${i}__');
+        }
+        bodySig = 'CHILD:${liftedChild != null}|$rawBodyKey';
+      }
+      final animSig =
+          '${spec.iterations}|${spec.direction}|${spec.fill}|${spec.curve}|$hasDynamicPause|${spec.pausedAtRest}|$trackSig|$bodySig';
+      final existing = reusableBuilderAnims[animSig];
+      if (existing != null) {
+        cls = existing.cls;
+        final ms = spec.ms <= 0 ? 1 : spec.ms;
+        final baseMs = existing.spec.ms <= 0 ? 1 : existing.spec.ms;
+        if (ms != baseMs) {
+          existing.hasDurationParam = true;
+          durationArg = Lit('const Duration(milliseconds: $ms)', k: true);
+        }
+        if (spec.delay != existing.spec.delay) {
+          existing.hasDelayParam = true;
+          delayArg = Lit(
+            spec.delay <= 0 ? 'Duration.zero' : 'const Duration(milliseconds: ${spec.delay})',
+            k: true,
+          );
+        }
+      } else {
+        final classBase = '_${Emitter._cap(spec.ownerName.replaceFirst(RegExp(r'^_+'), ''))}Anim';
+        cls = animClassNames.claim(classBase);
+        final def = _AnimWidgetDef(
           cls: cls,
-          stateCls: stateCls,
+          stateCls: '${cls}State',
           spec: spec,
           hasDynamicPause: hasDynamicPause,
           hasChild: !useBuilder && liftedChild != null,
           usesBuilder: useBuilder,
           builderBody: useBuilder ? const Lit('const SizedBox.shrink()') : builderBody,
           tracks: tracks,
-        ),
-      );
+        );
+        _animWidgetDefs.add(def);
+        reusableBuilderAnims[animSig] = def;
+      }
 
       // Build pure Flutter `paused:` expression if `animation-play-state` varies across states!
       X? pausedArg;
@@ -4938,6 +4977,8 @@ extension _PureStates on Emitter {
       X animCall = Call(
         cls,
         named: {
+          if (durationArg != null) 'duration': durationArg,
+          if (delayArg != null) 'delay': delayArg,
           if (pausedArg != null) 'paused': pausedArg,
           if (useBuilder) 'builder': Fn(fnSig, builderBody),
           if (!useBuilder && liftedChild != null) 'child': liftedChild,
@@ -5212,12 +5253,18 @@ extension _PureStates on Emitter {
             : '${tr.field}.evaluate(anim)',
     ];
 
+    final defaultMs = spec.ms <= 0 ? 1 : spec.ms;
+    final defaultDelay = spec.delay <= 0 ? 'Duration.zero' : 'const Duration(milliseconds: ${spec.delay})';
     final ctorParams = <String>[
+      if (def.hasDurationParam) 'this.duration = const Duration(milliseconds: $defaultMs)',
+      if (def.hasDelayParam) 'this.delay = $defaultDelay',
       if (def.hasDynamicPause) 'this.paused = ${spec.pausedAtRest}',
       if (def.usesBuilder) 'required this.builder',
       if (!def.usesBuilder && def.hasChild) 'required this.child',
     ];
     final fields = <String>[
+      if (def.hasDurationParam) '  final Duration duration;',
+      if (def.hasDelayParam) '  final Duration delay;',
       if (def.hasDynamicPause) '  final bool paused;',
       if (def.usesBuilder) '  final $builderFieldType builder;',
       if (!def.usesBuilder && def.hasChild) '  final Widget child;',
@@ -5253,8 +5300,8 @@ extension _PureStates on Emitter {
     }
 
     final driverArgs = <String>[
-      '      duration: const Duration(milliseconds: ${spec.ms <= 0 ? 1 : spec.ms}),',
-      if (hasDelay) '      delay: const Duration(milliseconds: ${spec.delay}),',
+      def.hasDurationParam ? '      duration: duration,' : '      duration: const Duration(milliseconds: $defaultMs),',
+      if (def.hasDelayParam) '      delay: delay,' else if (hasDelay) '      delay: const Duration(milliseconds: ${spec.delay}),',
       if (!isInfinite) '      iterations: ${spec.iterations.ceil()},',
       if (isReverse) '      reverse: true,',
       if (isAlternate) '      alternate: true,',

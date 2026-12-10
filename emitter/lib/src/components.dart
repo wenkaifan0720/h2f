@@ -14,9 +14,19 @@ const sharedComponentHelperNames = {
   'unfocus',
 };
 
-/// Collects identical self-contained extracted widgets and recurring interaction
-/// helpers across `>= 2` pages in a multi-page conversion and emits them once in
-/// `lib/src/components.dart`.
+/// How a screen-local private widget maps to a promoted public widget in
+/// `components.dart`, including any screen-local style tear-off / const args
+/// lifted as constructor parameters.
+class PromotedComponentRef {
+  const PromotedComponentRef(this.pubName, [this.extraArgs = const []]);
+
+  final String pubName;
+  final List<(String paramName, String callExpr)> extraArgs;
+}
+
+/// Collects identical (or style-parameterized) self-contained extracted widgets
+/// and recurring interaction helpers across `>= 2` pages in a multi-page
+/// conversion and emits them once in `lib/src/components.dart`.
 class SharedComponents {
   SharedComponents({required this.sharedStyleNames, this.tokenNames = const {}});
 
@@ -37,10 +47,19 @@ class SharedComponents {
 
   /// Candidate declarations collected across screens before iterative bottom-up
   /// cross-screen promotion in [freeze].
-  final List<({String screenId, String localName, bool isStateful, String decl})> _candidates = [];
+  final List<
+    ({
+      String screenId,
+      String localName,
+      bool isStateful,
+      String decl,
+      Set<String> nullableStyleNames,
+    })
+  >
+  _candidates = [];
 
-  /// Maps `(screenId, localPrivateClassName)` -> promoted public class name.
-  final Map<String, Map<String, String>> _screenMap = {};
+  /// Maps `(screenId, localPrivateClassName)` -> promoted public class mapping.
+  final Map<String, Map<String, PromotedComponentRef>> _screenMap = {};
 
   /// Promoted public widget declarations, ordered deterministically.
   final List<({String name, String decl, bool usesNavigation, bool usesRequests})> _promoted = [];
@@ -51,26 +70,32 @@ class SharedComponents {
     r'^((?:///[^\n]*\n)*)class\s+(_[A-Za-z][A-Za-z0-9]*)\s+extends\s+(StatelessWidget|StatefulWidget)\b',
   );
   static final _privateClassRefRx = RegExp(r'\b(_[A-Z][A-Za-z0-9]*)\b');
-  static final _stylesRefRx = RegExp(r'\bstyles\.([A-Za-z_][A-Za-z0-9_]*)\b');
+  static final _stylesRefRx = RegExp(r'\bstyles\.([A-Za-z_][A-Za-z0-9_]*)(\s*\(([^)]*)\))?');
   static final _screenVarClassRx = RegExp(r'\b(?:[A-Z][A-Za-z0-9]*Tokens|[A-Z][A-Za-z0-9]*Colors|_Tokens|_Colors)\.');
 
   bool get isEmpty =>
       !shareInteract && !shareFocusWithin && !shareFocusState && !shareKeyframeDriver && !shareUnfocus && _promoted.isEmpty;
 
   /// Records a rendered widget declaration [decl] from [screenId] if it has no
-  /// screen-local state/token/style dependencies (nested private widget refs are
-  /// resolved iteratively bottom-up during [freeze]).
-  void recordDef(String screenId, String decl) {
+  /// screen-local state/token dependencies (screen-local `styles.*` refs on
+  /// `StatelessWidget`s and nested private widget refs are resolved during [freeze]).
+  void recordDef(String screenId, String decl, {Set<String> nullableStyleNames = const {}}) {
     if (frozen) return;
     final m = _classDeclRx.firstMatch(decl.trimLeft());
     if (m == null) return;
     final localName = m[2]!;
     final isStateful = m[3]! == 'StatefulWidget';
-    if (!_hasOnlySharedDeps(decl)) return;
-    _candidates.add((screenId: screenId, localName: localName, isStateful: isStateful, decl: decl));
+    if (!_hasOnlySharedDeps(decl, isStateful: isStateful)) return;
+    _candidates.add((
+      screenId: screenId,
+      localName: localName,
+      isStateful: isStateful,
+      decl: decl,
+      nullableStyleNames: nullableStyleNames,
+    ));
   }
 
-  bool _hasOnlySharedDeps(String decl) {
+  bool _hasOnlySharedDeps(String decl, {required bool isStateful}) {
     if (decl.contains('_state.') ||
         decl.contains('StateScope.of(') ||
         decl.contains('StateController') ||
@@ -94,11 +119,165 @@ class SharedComponents {
       final cls = m[0]!;
       if (cls != 'AppTokens.' && cls != 'AppColors.') return false;
     }
-    // Every `styles.<ident>` reference must belong to `shared_styles.dart`.
-    for (final m in _stylesRefRx.allMatches(decl)) {
-      if (!sharedStyleNames.contains(m[1]!)) return false;
+    // Stateful widgets require all `styles.<ident>` refs to already be shared.
+    if (isStateful) {
+      for (final m in _stylesRefRx.allMatches(decl)) {
+        if (!sharedStyleNames.contains(m[1]!)) return false;
+      }
     }
     return true;
+  }
+
+  static (String baseType, String paramSeed)? _inferStyleTypeFromName(String styleIdent) {
+    // Strip `_alphaSuffix` / `Alt` disambiguator from style identifiers emitted by `_StyleSheet`.
+    var base = styleIdent;
+    if (base.endsWith('Alt') && base.length > 3) {
+      base = base.substring(0, base.length - 3);
+    } else if (RegExp(r'[a-z][B-Z]$').hasMatch(base)) {
+      base = base.substring(0, base.length - 1);
+    } else if (RegExp(r'[a-z][A-Z][a-z]$').hasMatch(base) && !base.endsWith('Text') && !base.endsWith('Font')) {
+      base = base.substring(0, base.length - 2);
+    }
+    if (base.endsWith('Text')) return ('TextStyle', 'textStyle');
+    if (base.endsWith('Surface')) return ('Decoration', 'surface');
+    if (base.endsWith('Padding')) return ('EdgeInsets', 'padding');
+    if (base.endsWith('Radius')) return ('BorderRadius', 'borderRadius');
+    if (base.endsWith('Face')) return ('FaceMetrics', 'face');
+    if (base.endsWith('Font')) return ('InlineFont', 'font');
+    if (base.endsWith('ColorFilter')) return ('ColorFilter', 'colorFilter');
+    if (base.endsWith('Duration')) return ('Duration', 'duration');
+    if (base.endsWith('Curve')) return ('Curve', 'curve');
+    return null;
+  }
+
+  /// Checks whether character index [pos] inside [src] lies inside a `const `
+  /// widget/collection sub-expression (so non-const constructor field params
+  /// are never substituted into a `const` context).
+  static bool _isInsideConstExpr(String src, int pos) {
+    // Scan forward from `Widget build(` tracking paren/bracket/brace depth and
+    // marking when we enter a `const ` expression.
+    final buildIdx = src.indexOf('Widget build(');
+    if (buildIdx < 0 || pos <= buildIdx) return false;
+    final constDepths = <int>[];
+    var depth = 0;
+    String? quote;
+    for (var i = buildIdx; i < pos; i++) {
+      final ch = src[i];
+      if (quote != null) {
+        if (ch == '\\' && i + 1 < pos) {
+          i++;
+        } else if (ch == quote) {
+          quote = null;
+        }
+        continue;
+      }
+      if (ch == "'" || ch == '"') {
+        quote = ch;
+        continue;
+      }
+      if (ch == 'c' &&
+          src.startsWith('const', i) &&
+          (i == 0 || !RegExp(r'[A-Za-z0-9_.]').hasMatch(src[i - 1])) &&
+          i + 5 < src.length &&
+          src[i + 5] == ' ') {
+        constDepths.add(depth);
+        i += 5;
+        continue;
+      }
+      if (ch == '(' || ch == '[' || ch == '{') {
+        depth++;
+      } else if (ch == ')' || ch == ']' || ch == '}') {
+        depth--;
+        while (constDepths.isNotEmpty && depth <= constDepths.last) {
+          constDepths.removeLast();
+        }
+      } else if (ch == ',' || ch == ';') {
+        while (constDepths.isNotEmpty && depth <= constDepths.last) {
+          constDepths.removeLast();
+        }
+      }
+    }
+    return constDepths.isNotEmpty;
+  }
+
+  /// Normalizes screen-local `styles.*` references in a `StatelessWidget` [decl]
+  /// into typed `__EXTRA_k__` slots (`<= 4` distinct slots) whose call-site
+  /// values are `const`-safe top-level style references or function tear-offs.
+  ({String decl, List<({String fieldType, String paramSeed, String callExpr})> slots})? _extractLocalStyleSlots(
+    String decl,
+    Set<String> nullableStyleNames, {
+    required bool isStateful,
+  }) {
+    final matches = _stylesRefRx.allMatches(decl).toList();
+    final localMatches = <RegExpMatch>[];
+    for (final m in matches) {
+      if (!sharedStyleNames.contains(m[1]!)) localMatches.add(m);
+    }
+    if (localMatches.isEmpty) return (decl: decl, slots: const []);
+    if (isStateful) return null;
+
+    final slotByKey = <String, int>{};
+    final slots = <({String fieldType, String paramSeed, String callExpr})>[];
+    final out = StringBuffer();
+    var cursor = 0;
+
+    for (final m in localMatches) {
+      final ident = m[1]!;
+      final hasCall = m[2] != null;
+      final argsText = m[3]?.trim() ?? '';
+      if (hasCall && argsText != 'context') return null;
+      if (!hasCall && _isInsideConstExpr(decl, m.start)) return null;
+      final inferred = _inferStyleTypeFromName(ident);
+      if (inferred == null) return null;
+      final (baseType, seed) = inferred;
+      final isNullable = hasCall && nullableStyleNames.contains(ident);
+      final fieldType = hasCall ? '${isNullable ? '$baseType?' : baseType} Function(BuildContext)' : baseType;
+      final key = '$ident|$hasCall';
+      var idx = slotByKey[key];
+      if (idx == null) {
+        if (slots.length >= 4) return null;
+        idx = slots.length;
+        slotByKey[key] = idx;
+        slots.add((fieldType: fieldType, paramSeed: seed, callExpr: 'styles.$ident'));
+      }
+      out.write(decl.substring(cursor, m.start));
+      out.write(hasCall ? '__EXTRA_${idx}__(context)' : '__EXTRA_${idx}__');
+      cursor = m.end;
+    }
+    out.write(decl.substring(cursor));
+    return (decl: out.toString(), slots: slots);
+  }
+
+  /// Rewrites calls to promoted local widgets in [code], injecting any lifted
+  /// style arguments cleanly while keeping `const` calls valid `const`.
+  static String rewriteCallSites(String code, Map<String, PromotedComponentRef> promoted) {
+    var out = code;
+    for (final MapEntry(key: localName, value: ref) in promoted.entries) {
+      if (ref.extraArgs.isEmpty) {
+        out = out.replaceAll(RegExp('\\b${RegExp.escape(localName)}\\b'), ref.pubName);
+      } else {
+        final argPrefix = [for (final (p, expr) in ref.extraArgs) '$p: $expr'].join(', ');
+        final callRx = RegExp('\\b${RegExp.escape(localName)}\\s*\\(');
+        final buf = StringBuffer();
+        var cursor = 0;
+        for (final m in callRx.allMatches(out)) {
+          buf.write(out.substring(cursor, m.start));
+          var next = m.end;
+          while (next < out.length && (out[next] == ' ' || out[next] == '\n' || out[next] == '\t')) {
+            next++;
+          }
+          if (next < out.length && out[next] == ')') {
+            buf.write('${ref.pubName}($argPrefix');
+          } else {
+            buf.write('${ref.pubName}($argPrefix, ');
+          }
+          cursor = m.end;
+        }
+        buf.write(out.substring(cursor));
+        out = buf.toString();
+      }
+    }
+    return out;
   }
 
   static bool _hasOnlyOwnPrivateRefs(String decl, String localName, {required bool isStateful}) {
@@ -127,52 +306,109 @@ class SharedComponents {
     frozen = true;
     var remaining = List.of(_candidates);
     while (remaining.isNotEmpty) {
-      final screensByNorm = <String, Set<String>>{};
-      final sitesByNorm = <String, Set<(String screenId, String localName)>>{};
-      final normInfo = <String, ({String norm, String suggestedName})>{};
+      final screensByKey = <String, Set<String>>{};
+      final sitesByKey = <String, List<({String screenId, String localName, List<String> callExprs})>>{};
+      final keyInfo =
+          <
+            String,
+            ({
+              String norm,
+              String suggestedName,
+              List<({String fieldType, String paramSeed})> slotDefs,
+            })
+          >{};
 
       for (final c in remaining) {
         var decl = c.decl;
         final promotedForScreen = _screenMap[c.screenId];
         if (promotedForScreen != null && promotedForScreen.isNotEmpty) {
-          for (final MapEntry(key: childLocal, value: childPub) in promotedForScreen.entries) {
-            decl = decl.replaceAll(RegExp('\\b${RegExp.escape(childLocal)}\\b'), childPub);
-          }
+          decl = rewriteCallSites(decl, promotedForScreen);
         }
         if (!_hasOnlyOwnPrivateRefs(decl, c.localName, isStateful: c.isStateful)) continue;
-        final norm = _normalizeDecl(decl, c.localName, isStateful: c.isStateful);
-        screensByNorm.putIfAbsent(norm, () => {}).add(c.screenId);
-        sitesByNorm.putIfAbsent(norm, () => {}).add((c.screenId, c.localName));
-        normInfo.putIfAbsent(norm, () => (norm: norm, suggestedName: c.localName.substring(1)));
+        final extracted = _extractLocalStyleSlots(decl, c.nullableStyleNames, isStateful: c.isStateful);
+        if (extracted == null) continue;
+        final norm = _normalizeDecl(extracted.decl, c.localName, isStateful: c.isStateful);
+        final slotTypes = [for (final s in extracted.slots) s.fieldType];
+        final key = slotTypes.isEmpty ? norm : '$norm\n@@SLOTS:${slotTypes.join(',')}';
+        screensByKey.putIfAbsent(key, () => {}).add(c.screenId);
+        sitesByKey.putIfAbsent(key, () => []).add((
+          screenId: c.screenId,
+          localName: c.localName,
+          callExprs: [for (final s in extracted.slots) s.callExpr],
+        ));
+        keyInfo.putIfAbsent(
+          key,
+          () => (
+            norm: norm,
+            suggestedName: c.localName.substring(1),
+            slotDefs: [for (final s in extracted.slots) (fieldType: s.fieldType, paramSeed: s.paramSeed)],
+          ),
+        );
       }
 
       var promotedAny = false;
-      for (final MapEntry(key: norm, value: screens) in screensByNorm.entries) {
+      for (final MapEntry(key: key, value: screens) in screensByKey.entries) {
         if (screens.length < 2) continue;
         promotedAny = true;
-        final info = normInfo[norm]!;
+        final info = keyInfo[key]!;
         final pubName = names.claim(info.suggestedName, alternative: '${info.suggestedName}Widget');
-        var pubDecl = norm
+        var pubDecl = info.norm
             .replaceAll('__COMP_STATE__', '_${pubName}State')
             .replaceAll('__COMP__', pubName);
-        // Public widget constructors must accept `super.key` (`use_key_in_widget_constructors`).
-        pubDecl = pubDecl
-            .replaceFirstMapped(
-              RegExp('((?:const\\s+)?${RegExp.escape(pubName)}\\()\\)'),
-              (m) => '${m[1]}{super.key})',
-            )
-            .replaceFirstMapped(
-              RegExp('((?:const\\s+)?${RegExp.escape(pubName)}\\(\\{)(?!super\\.key\\b)'),
-              (m) => '${m[1]}super.key, ',
-            );
+
+        // Claim collision-free parameter names for any lifted screen-local style slots.
+        final paramNames = <String>[];
+        if (info.slotDefs.isNotEmpty) {
+          final usedIdents = {for (final m in RegExp(r'\b([A-Za-z_]\w*)\b').allMatches(pubDecl)) m[1]!};
+          for (var i = 0; i < info.slotDefs.length; i++) {
+            final seed = info.slotDefs[i].paramSeed;
+            var cand = seed;
+            if (!usedIdents.add(cand)) {
+              cand = '${seed}Alt';
+              if (!usedIdents.add(cand)) {
+                for (var n = 2; ; n++) {
+                  cand = '$seed$n';
+                  if (usedIdents.add(cand)) break;
+                }
+              }
+            }
+            paramNames.add(cand);
+            pubDecl = pubDecl.replaceAll('__EXTRA_${i}__', cand);
+          }
+        }
+
+        // Public widget constructors must accept `super.key` (`use_key_in_widget_constructors`)
+        // plus any lifted screen-local style parameters.
+        final extraCtor = [for (final p in paramNames) 'required this.$p'].join(', ');
+        final extraFields = [
+          for (var i = 0; i < paramNames.length; i++) '  final ${info.slotDefs[i].fieldType} ${paramNames[i]};',
+        ].join('\n');
+
+        final emptyCtorRx = RegExp('((?:const\\s+)?${RegExp.escape(pubName)}\\()\\)');
+        final namedCtorRx = RegExp('((?:const\\s+)?${RegExp.escape(pubName)}\\(\\{)(?!super\\.key\\b)');
+        if (emptyCtorRx.hasMatch(pubDecl)) {
+          final ctorArgs = extraCtor.isEmpty ? '{super.key}' : '{super.key, $extraCtor}';
+          pubDecl = pubDecl.replaceFirstMapped(emptyCtorRx, (m) => '${m[1]}$ctorArgs)');
+        } else if (namedCtorRx.hasMatch(pubDecl)) {
+          final prefix = extraCtor.isEmpty ? 'super.key, ' : 'super.key, $extraCtor, ';
+          pubDecl = pubDecl.replaceFirstMapped(namedCtorRx, (m) => '${m[1]}$prefix');
+        }
+        if (extraFields.isNotEmpty) {
+          final ctorStmtRx = RegExp('((?:const\\s+)?${RegExp.escape(pubName)}\\([^;]*\\);)');
+          pubDecl = pubDecl.replaceFirstMapped(ctorStmtRx, (m) => '${m[1]}\n\n$extraFields');
+        }
+
         final usesNav = pubDecl.contains('RouteScope.go(');
         final usesReq =
             pubDecl.contains('HtmlLink(') || pubDecl.contains('HtmlAnchorTarget(') || pubDecl.contains('HtmlRequestScope.');
         _promoted.add((name: pubName, decl: pubDecl, usesNavigation: usesNav, usesRequests: usesReq));
         _navByName[pubName] = usesNav;
         _reqByName[pubName] = usesReq;
-        for (final (screenId, localName) in sitesByNorm[norm]!) {
-          (_screenMap[screenId] ??= {})[localName] = pubName;
+        for (final site in sitesByKey[key]!) {
+          final extraArgs = [
+            for (var i = 0; i < paramNames.length; i++) (paramNames[i], site.callExprs[i]),
+          ];
+          (_screenMap[site.screenId] ??= {})[site.localName] = PromotedComponentRef(pubName, extraArgs);
         }
       }
       if (!promotedAny) break;
@@ -183,8 +419,8 @@ class SharedComponents {
     }
   }
 
-  /// Map of `localPrivateClass -> PublicClass` promoted out of [screenId].
-  Map<String, String> promotedFor(String screenId) => _screenMap[screenId] ?? const {};
+  /// Map of `localPrivateClass -> PromotedComponentRef` promoted out of [screenId].
+  Map<String, PromotedComponentRef> promotedFor(String screenId) => _screenMap[screenId] ?? const {};
 
   bool componentUsesNavigation(String pubName) => _navByName[pubName] ?? false;
 

@@ -1141,15 +1141,31 @@ function readOnce(site: Site, opts: ReadOpts, x: OnceOpts = {}): Once {
     return { keyframes };
   };
 
-  // tokens: resolved custom properties declared on html by the page
+  // tokens: resolved custom properties declared on html, body, or the page's
+  // top-level wrapper root (e.g. `.app-root` / `.page-root` inside `#h2f-board`).
   const tokens: Record<string, string> = {};
-  const hs = states.get(docEl)!;
-  for (const c of hs.cands) {
-    if (c.name.startsWith("--") && c.origin !== "ua") {
-      const v = hs.customs.get(c.name);
-      if (v !== undefined) {
-        const resolved = /var\(/i.test(v) ? resolveVars(v, hs.customs) : v;
-        tokens[c.name] = (resolved || v).trim();
+  const tokenRoots: Element[] = [docEl];
+  const bodyEl = elementChildren(docEl).find((e) => tagOf(e) === "body");
+  if (bodyEl) tokenRoots.push(bodyEl);
+  if (root !== docEl && root !== bodyEl) {
+    tokenRoots.push(root);
+  } else if (bodyEl) {
+    const contentKids = elementChildren(bodyEl).filter(
+      (e) => !/^(?:style|script|link|meta|template)$/i.test(tagOf(e)),
+    );
+    if (contentKids.length === 1) tokenRoots.push(contentKids[0]!);
+  }
+  for (const el of tokenRoots) {
+    const st = states.get(el);
+    if (!st) continue;
+    for (const c of st.cands) {
+      if (c.name.startsWith("--") && c.origin !== "ua") {
+        const v = st.customs.get(c.name);
+        if (v !== undefined) {
+          const resolved = /var\(/i.test(v) ? resolveVars(v, st.customs) : v;
+          const clean = (resolved || v).trim();
+          if (clean && !/var\(/i.test(clean)) tokens[c.name] = clean;
+        }
       }
     }
   }

@@ -802,11 +802,15 @@ class Emitter {
       dataDecls = [for (final s in dataDecls) rewriteSharedHelpers(s)];
     }
 
-    var promotedComponents = const <String, String>{};
+    var promotedComponents = const <String, PromotedComponentRef>{};
     if (sc != null) {
+      final nullableStyles = sheet?.nullableFnNames ?? const <String>{};
       if (!sc.frozen) {
         for (final d in defs) {
-          sc.recordDef(page.id, d);
+          sc.recordDef(page.id, d, nullableStyleNames: nullableStyles);
+        }
+        for (final d in animDefs) {
+          sc.recordDef(page.id, d, nullableStyleNames: nullableStyles);
         }
       } else {
         promotedComponents = sc.promotedFor(page.id);
@@ -816,13 +820,11 @@ class Emitter {
             for (final d in defs)
               if (!promotedComponents.containsKey(classDeclRx.firstMatch(d)?[1])) d,
           ];
-          String replacePromoted(String s) {
-            var out = s;
-            for (final MapEntry(key: localName, value: pubName) in promotedComponents.entries) {
-              out = out.replaceAll(RegExp('\\b${RegExp.escape(localName)}\\b'), pubName);
-            }
-            return out;
-          }
+          animDefs = [
+            for (final d in animDefs)
+              if (!promotedComponents.containsKey(classDeclRx.firstMatch(d)?[1])) d,
+          ];
+          String replacePromoted(String s) => SharedComponents.rewriteCallSites(s, promotedComponents);
 
           body = replacePromoted(body);
           hoistedWithSize = [for (final s in hoistedWithSize) replacePromoted(s)];
@@ -898,17 +900,19 @@ class Emitter {
                 (shareFocusState && allParts.any((s) => s.contains('FocusState('))) ||
                 (shareKeyframeDriver && allParts.any((s) => s.contains('KeyframeDriver('))) ||
                 (shareUnfocus && allParts.any((s) => s.contains('unfocus();'))) ||
-                promotedComponents.values.any((p) => allParts.any((s) => RegExp('\\b${RegExp.escape(p)}\\b').hasMatch(s)))));
+                promotedComponents.values.any(
+                  (p) => allParts.any((s) => RegExp('\\b${RegExp.escape(p.pubName)}\\b').hasMatch(s)),
+                )));
     usesNavigation =
         allParts.any((s) => s.contains('RouteScope.go(')) ||
-        (sc != null && promotedComponents.values.any(sc.componentUsesNavigation));
+        (sc != null && promotedComponents.values.any((p) => sc.componentUsesNavigation(p.pubName)));
     usesRequests =
         _usesTargetFragment ||
         (options.webLinks && hasFormControlWidgets) ||
         allParts.any(
           (s) => s.contains('HtmlLink(') || s.contains('HtmlAnchorTarget(') || s.contains('HtmlRequestScope.'),
         ) ||
-        (sc != null && promotedComponents.values.any(sc.componentUsesRequests));
+        (sc != null && promotedComponents.values.any((p) => sc.componentUsesRequests(p.pubName)));
     usesFormControls = !usesRequests && hasFormControlWidgets;
     // The states runtime where the code reads it: the dark scheme alone is
     // MediaQuery's.
@@ -4561,7 +4565,7 @@ class Emitter {
   X _dark(X light, X dark) {
     // A shared value other than a colour or a text style is looked into: a
     // decoration whose colour alone differs.
-    X open(X x) => x is Tok && x.kind != 'c' && x.kind != 't' ? x.value : x;
+    X open(X x) => x is Tok && x.kind != 'c' && (options.sourceShapeOnly || x.kind != 't') ? x.value : x;
     final l = open(light), d = open(dark);
     if (l.runtimeType == Call &&
         d.runtimeType == Call &&
@@ -14089,22 +14093,18 @@ class _FocusStateState extends State<_FocusState> {
       for (final e in constByArgb.entries)
         if (e.value != null) e.key: e.value!,
     };
-    final themedByPair = <(int, int), String?>{};
+    final themedByPair = <(int, int), String>{};
     for (final e in themedColors.entries) {
       final pair = (e.value.light, e.value.dark);
-      themedByPair[pair] = themedByPair.containsKey(pair) ? null : e.key;
+      themedByPair.putIfAbsent(pair, () => e.key);
     }
-    final uniqueThemed = <(int, int), String>{
-      for (final e in themedByPair.entries)
-        if (e.value != null) e.key: e.value!,
-    };
     return ScreenVars(
       screenClass: screenClass,
       constColors: constColors,
       constLengths: constLengths,
       themedColors: themedColors,
       uniqueConstColorByArgb: uniqueConst,
-      uniqueThemedColorByPair: uniqueThemed,
+      uniqueThemedColorByPair: themedByPair,
     );
   }
 

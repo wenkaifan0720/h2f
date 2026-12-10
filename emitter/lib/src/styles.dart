@@ -16,8 +16,8 @@ class SharedStyleSheet {
   bool frozen = false;
   final Set<String> _taken = {};
 
-  final Set<String> _noLigaturesScreens = {};
-  String? _promotedNoLigatures;
+  final Map<String, Set<String>> _featurePresetScreens = {};
+  final Map<String, String> _promotedFeaturePresets = {};
 
   final Map<String, Set<String>> _svgScreens = {};
   final Map<String, String> _promotedSvgs = {};
@@ -44,17 +44,17 @@ class SharedStyleSheet {
   final Set<String> usedTokens = {};
 
   bool get isEmpty =>
-      _promotedNoLigatures == null && _promotedSvgs.isEmpty && _promotedConsts.isEmpty && _promotedFns.isEmpty;
+      _promotedFeaturePresets.isEmpty && _promotedSvgs.isEmpty && _promotedConsts.isEmpty && _promotedFns.isEmpty;
 
   Set<String> get promotedNames => {
-    ?_promotedNoLigatures,
+    ..._promotedFeaturePresets.values,
     ..._promotedSvgs.values,
     ..._promotedConsts.values,
     ..._promotedFns.values,
   };
 
-  void recordNoLigatures(String screenId) {
-    if (!frozen) _noLigaturesScreens.add(screenId);
+  void recordFeaturePreset(String screenId, String presetKey) {
+    if (!frozen) _featurePresetScreens.putIfAbsent(presetKey, () => {}).add(screenId);
   }
 
   void recordSvg(String screenId, String rawSvg) {
@@ -123,9 +123,20 @@ class SharedStyleSheet {
   void freeze() {
     if (frozen) return;
     frozen = true;
-    if (_noLigaturesScreens.length >= 2) {
-      _promotedNoLigatures = _claim('noLigatures');
+    for (final MapEntry(key: presetKey, value: screens) in _featurePresetScreens.entries) {
+      if (screens.length < 2) continue;
+      _promotedFeaturePresets[presetKey] = _claim(presetKey);
     }
+    bool missingPreset(String code) {
+      for (final presetKey in _StyleSheet._fontFeaturePresets.keys) {
+        if (RegExp('\\b${RegExp.escape(presetKey)}\\b').hasMatch(code) &&
+            !_promotedFeaturePresets.containsKey(presetKey)) {
+          return true;
+        }
+      }
+      return false;
+    }
+
     for (final MapEntry(key: rawSvg, value: screens) in _svgScreens.entries) {
       if (screens.length < 2) continue;
       _promotedSvgs[rawSvg] = _claim('vectorSvg');
@@ -133,9 +144,7 @@ class SharedStyleSheet {
     for (final MapEntry(key: key, value: screens) in _constScreens.entries) {
       if (screens.length < 2) continue;
       final meta = _constMeta[key]!;
-      // If a const references `noLigatures`, only promote it when `noLigatures`
-      // itself is promoted into `shared_styles.dart`.
-      if (RegExp(r'\bnoLigatures\b').hasMatch(meta.expr) && _promotedNoLigatures == null) continue;
+      if (missingPreset(meta.expr)) continue;
       _promotedConsts[key] = _claim(meta.suggested);
       usedTokens.addAll(meta.usedTokens);
     }
@@ -143,13 +152,13 @@ class SharedStyleSheet {
       if (screens.length < 2) continue;
       final meta = _fnMeta[key]!;
       final full = '${meta.locals.join(' ')} ${meta.body}';
-      if (RegExp(r'\bnoLigatures\b').hasMatch(full) && _promotedNoLigatures == null) continue;
+      if (missingPreset(full)) continue;
       _promotedFns[key] = _claim(meta.suggested);
       usedTokens.addAll(meta.usedTokens);
     }
   }
 
-  String? promotedNoLigatures() => frozen ? _promotedNoLigatures : null;
+  String? promotedFeaturePreset(String presetKey) => frozen ? _promotedFeaturePresets[presetKey] : null;
   String? promotedSvg(String rawSvg) => frozen ? _promotedSvgs[rawSvg] : null;
   String? promotedConst(String key) => frozen ? _promotedConsts[key] : null;
   String? promotedFn(String key) => frozen ? _promotedFns[key] : null;
@@ -157,33 +166,48 @@ class SharedStyleSheet {
   /// Renders `lib/src/shared_styles.dart`, or null when nothing was shared.
   String? renderFile() {
     if (isEmpty) return null;
-    String fixNoLigatures(String s) => _promotedNoLigatures != null && _promotedNoLigatures != 'noLigatures'
-        ? s.replaceAll(RegExp(r'\bnoLigatures\b'), _promotedNoLigatures!)
-        : s;
+    String fixPresets(String s) {
+      var out = s;
+      for (final MapEntry(key: presetKey, value: promoted) in _promotedFeaturePresets.entries) {
+        if (promoted != presetKey) {
+          out = out.replaceAll(RegExp('\\b${RegExp.escape(presetKey)}\\b'), promoted);
+        }
+      }
+      return out;
+    }
 
-    final bodyParts = <String>[
-      if (_promotedNoLigatures != null)
-        "const $_promotedNoLigatures = [FontFeature('liga', 0), FontFeature('clig', 0), FontFeature('calt', 0)];",
+    final rawConsts = <String>[
       for (final MapEntry(key: key, value: name) in _promotedConsts.entries)
         () {
           final meta = _constMeta[key]!;
-          final expr = fixNoLigatures(meta.expr);
+          final expr = fixPresets(meta.expr);
           return meta.explicitType != null ? 'const $name = ${meta.explicitType}$expr;' : 'const $name = $expr;';
         }(),
+    ];
+    final rawFns = <String>[
       for (final MapEntry(key: key, value: name) in _promotedFns.entries)
         () {
           final meta = _fnMeta[key]!;
-          final body = fixNoLigatures(meta.body);
+          final body = fixPresets(meta.body);
           if (meta.locals.isEmpty) {
             return '${meta.returnType} $name(${meta.sigParams}) => $body;';
           }
           return [
             '${meta.returnType} $name(${meta.sigParams}) {',
-            for (final l in meta.locals) '  ${fixNoLigatures(l)}',
+            for (final l in meta.locals) '  ${fixPresets(l)}',
             '  return $body;',
             '}',
           ].join('\n');
         }(),
+    ];
+    final (baseDecls, factoredFns) = _StyleSheet._factorStyleCopyWith(rawConsts, rawFns, _taken);
+
+    final bodyParts = <String>[
+      for (final MapEntry(key: presetKey, value: name) in _promotedFeaturePresets.entries)
+        'const $name = ${_StyleSheet._fontFeaturePresets[presetKey]!};',
+      ...rawConsts,
+      ...baseDecls,
+      ...factoredFns,
       for (final MapEntry(key: rawSvg, value: name) in _promotedSvgs.entries) 'const $name = ${_raw(rawSvg)};',
     ];
     final joined = bodyParts.join('\n');
@@ -357,11 +381,14 @@ class _StyleSheet {
     }
   }
   final Map<String, String> _timingAliases = {};
-  String? _noLigaturesName;
+  final Map<String, String> _featurePresetNames = {};
 
   /// Extracted style functions whose body reads `CssStates`
   /// (`context.state`, `context.stateOf`, `context.isOn`, `context.keyframes`).
   final Set<String> stateReadingFns = {};
+
+  /// Extracted style functions whose return type is nullable (e.g. `TextStyle?`).
+  final Set<String> nullableFnNames = {};
 
   /// Token names referenced inside `<screen>_styles.dart`.
   final Set<String> usedTokens = {};
@@ -369,7 +396,7 @@ class _StyleSheet {
   bool get isEmpty =>
       !_emitter.screenVars.hasUsed &&
       _usedSharedStyles.isEmpty &&
-      _noLigaturesName == null &&
+      _featurePresetNames.isEmpty &&
       _constDecls.isEmpty &&
       _finalDecls.isEmpty &&
       _fnDecls.isEmpty &&
@@ -844,6 +871,7 @@ class _StyleSheet {
     usedTokens.addAll(localTokens);
     return _fnByKey.putIfAbsent(key, () {
       final name = _claim(_styleBaseName(kind, ctx, val));
+      if (returnType.endsWith('?')) nullableFnNames.add(name);
       if (RegExp(r'context\.(state|stateOf|isOn|keyframes)\b').hasMatch(raw)) {
         stateReadingFns.add(name);
       }
@@ -1017,13 +1045,13 @@ class _StyleSheet {
       case TypedListX l:
         return TypedListX(l.elementType, [for (final item in l.items) rec(item)]);
       case ListX l:
-        if (_isNoLigaturesList(l)) {
-          sharedStyles?.recordNoLigatures(_emitter.page.id);
-          if (sharedStyles?.promotedNoLigatures() case final sharedName?) {
+        if (_fontFeaturePresetOf(l) case final presetKey?) {
+          sharedStyles?.recordFeaturePreset(_emitter.page.id, presetKey);
+          if (sharedStyles?.promotedFeaturePreset(presetKey) case final sharedName?) {
             _usedSharedStyles.add(sharedName);
             return Lit(insideStyles ? sharedName : 'styles.$sharedName', k: true);
           }
-          final name = _noLigaturesName ??= _claim('noLigatures');
+          final name = _featurePresetNames.putIfAbsent(presetKey, () => _claim(presetKey));
           return Lit(insideStyles ? name : 'styles.$name', k: true);
         }
         return ListX([for (final item in l.items) rec(item)]);
@@ -1603,34 +1631,291 @@ class _StyleSheet {
     return Call(ctor, named: mergedNamed, ctorConst: calls.first.ctorConst);
   }
 
-  static bool _isNoLigaturesList(ListX l) {
-    if (l is MapX || l is TypedListX || l.items.length != 3) return false;
-    const tags = ["'liga'", "'clig'", "'calt'"];
-    for (var i = 0; i < 3; i++) {
-      final item = l.items[i];
-      if (item is! Call || item.name != 'FontFeature' || item.named.isNotEmpty || item.pos.length != 2) {
-        return false;
-      }
-      final tag = item.pos[0];
-      final val = item.pos[1];
-      if (tag is! Lit || tag.code != tags[i] || val is! Lit || val.code != '0') {
-        return false;
+  static const _fontFeaturePresets = <String, String>{
+    'noLigatures': "[FontFeature('liga', 0), FontFeature('clig', 0), FontFeature('calt', 0)]",
+    'tabularNoLigatures': "[FontFeature('tnum'), FontFeature('liga', 0), FontFeature('clig', 0), FontFeature('calt', 0)]",
+    'tabularZeroNoLigatures':
+        "[FontFeature('tnum'), FontFeature('liga', 0), FontFeature('clig', 0), FontFeature('calt', 0), FontFeature('zero', 0)]",
+  };
+
+  static String? _fontFeaturePresetOf(ListX l) {
+    if (l is MapX || l is TypedListX || l.items.length < 3 || l.items.length > 5) return null;
+    final parts = <String>[];
+    for (final item in l.items) {
+      if (item is! Call || item.name != 'FontFeature' || item.named.isNotEmpty) return null;
+      if (item.pos.length == 1 && item.pos[0] is Lit) {
+        parts.add((item.pos[0] as Lit).code);
+      } else if (item.pos.length == 2 && item.pos[0] is Lit && item.pos[1] is Lit) {
+        parts.add('${(item.pos[0] as Lit).code}:${(item.pos[1] as Lit).code}');
+      } else {
+        return null;
       }
     }
-    return true;
+    final sorted = [...parts]..sort();
+    return switch (sorted.join(',')) {
+      "'calt':0,'clig':0,'liga':0" => 'noLigatures',
+      "'calt':0,'clig':0,'liga':0,'tnum'" => 'tabularNoLigatures',
+      "'calt':0,'clig':0,'liga':0,'tnum','zero':0" => 'tabularZeroNoLigatures',
+      _ => null,
+    };
+  }
+
+  /// Splits top-level comma-separated `key: value` named arguments inside [args].
+  static List<(String key, String value)>? _splitNamedArgs(String args) {
+    final out = <(String, String)>[];
+    var paren = 0, bracket = 0, brace = 0;
+    String? quote;
+    var start = 0;
+    bool flush(int end) {
+      final chunk = args.substring(start, end).trim();
+      start = end + 1;
+      if (chunk.isEmpty) return true;
+      // Find top-level colon separating key and value.
+      var p = 0, b = 0, c = 0;
+      String? q;
+      var colon = -1;
+      for (var j = 0; j < chunk.length; j++) {
+        final ch = chunk[j];
+        if (q != null) {
+          if (ch == '\\' && j + 1 < chunk.length) {
+            j++;
+          } else if (ch == q) {
+            q = null;
+          }
+          continue;
+        }
+        if (ch == "'" || ch == '"') {
+          q = ch;
+        } else if (ch == '(') {
+          p++;
+        } else if (ch == ')') {
+          p--;
+        } else if (ch == '[') {
+          b++;
+        } else if (ch == ']') {
+          b--;
+        } else if (ch == '{') {
+          c++;
+        } else if (ch == '}') {
+          c--;
+        } else if (ch == ':' && p == 0 && b == 0 && c == 0) {
+          colon = j;
+          break;
+        }
+      }
+      if (colon <= 0) return false;
+      final key = chunk.substring(0, colon).trim();
+      final val = chunk.substring(colon + 1).trim();
+      if (!RegExp(r'^[a-zA-Z_]\w*$').hasMatch(key) || val.isEmpty) return false;
+      out.add((key, val));
+      return true;
+    }
+
+    for (var i = 0; i < args.length; i++) {
+      final ch = args[i];
+      if (quote != null) {
+        if (ch == '\\' && i + 1 < args.length) {
+          i++;
+        } else if (ch == quote) {
+          quote = null;
+        }
+        continue;
+      }
+      if (ch == "'" || ch == '"') {
+        quote = ch;
+      } else if (ch == '(') {
+        paren++;
+      } else if (ch == ')') {
+        paren--;
+      } else if (ch == '[') {
+        bracket++;
+      } else if (ch == ']') {
+        bracket--;
+      } else if (ch == '{') {
+        brace++;
+      } else if (ch == '}') {
+        brace--;
+      } else if (ch == ',' && paren == 0 && bracket == 0 && brace == 0) {
+        if (!flush(i)) return null;
+      }
+    }
+    if (paren != 0 || bracket != 0 || brace != 0 || quote != null) return null;
+    if (!flush(args.length)) return null;
+    return out;
+  }
+
+  /// Strips `const ` keywords outside string literals so pure-const invariant
+  /// expressions placed inside `const TextStyle(...)`/`const BoxDecoration(...)`
+  /// never emit `unnecessary_const` lint warnings.
+  static String _stripConstOutsideStrings(String src) {
+    final out = StringBuffer();
+    String? quote;
+    var i = 0;
+    while (i < src.length) {
+      final ch = src[i];
+      if (quote != null) {
+        out.write(ch);
+        if (ch == '\\' && i + 1 < src.length) {
+          out.write(src[++i]);
+        } else if (ch == quote) {
+          quote = null;
+        }
+        i++;
+        continue;
+      }
+      if (ch == "'" || ch == '"') {
+        quote = ch;
+        out.write(ch);
+        i++;
+        continue;
+      }
+      if (ch == 'c' &&
+          src.startsWith('const', i) &&
+          (i == 0 || !RegExp(r'[A-Za-z0-9_.]').hasMatch(src[i - 1])) &&
+          i + 5 < src.length &&
+          src[i + 5] == ' ') {
+        i += 6;
+        while (i < src.length && src[i] == ' ') {
+          i++;
+        }
+        continue;
+      }
+      out.write(ch);
+      i++;
+    }
+    return out.toString();
+  }
+
+  static final _nonConstStyleValueRx = RegExp(
+    r'\b(?:context|colors|AppColors|CssStates|width|height|size|owner|base64Decode)\b|\bmath\.|\?',
+  );
+
+  /// Factors shared invariant `TextStyle` / `BoxDecoration` base properties
+  /// across `fnDecls` (and matching existing `constDecls`) into idiomatic
+  /// `<base>.copyWith(...)` expressions. Base declarations only include
+  /// strictly invariant non-color properties, so `.copyWith(...)` is 100%
+  /// semantically identical even when a varying expression evaluates to `null`.
+  static (List<String> baseDecls, List<String> fnDecls) _factorStyleCopyWith(
+    List<String> constDecls,
+    List<String> fnDecls,
+    Set<String> taken,
+  ) {
+    if (fnDecls.isEmpty) return (const [], fnDecls);
+    const varyingColorKeys = {'color', 'backgroundColor', 'decorationColor'};
+    final fnHeadRx = RegExp(
+      r'^(TextStyle|BoxDecoration|Decoration)\s+([A-Za-z_]\w*)\(BuildContext context\)\s*=>\s*(TextStyle|BoxDecoration)\(([\s\S]+)\);$',
+    );
+    final constHeadRx = RegExp(r'^const\s+([A-Za-z_]\w*)\s*=\s*(TextStyle|BoxDecoration)\(([\s\S]+)\);$');
+
+    // Index pure existing `const TextStyle(...)` / `const BoxDecoration(...)` bases
+    // that have no varying color keys so derived functions can reuse them directly.
+    final existingBases = <String, String>{};
+    for (final c in constDecls) {
+      final m = constHeadRx.firstMatch(c.trim());
+      if (m == null) continue;
+      final name = m[1]!;
+      final ctor = m[2]!;
+      final args = _splitNamedArgs(m[3]!);
+      if (args == null || args.length < 2) continue;
+      if (args.any((a) => varyingColorKeys.contains(a.$1))) continue;
+      final invCode = [for (final (k, v) in args) '$k: ${_stripConstOutsideStrings(v)}'].join(', ');
+      if (invCode.length < 55) continue;
+      existingBases.putIfAbsent('$ctor|$invCode', () => name);
+    }
+
+    final parsed =
+        <
+          int,
+          ({
+            String retType,
+            String fnName,
+            String ctor,
+            String sig,
+            String invCode,
+            String varyCode,
+          })
+        >{};
+    final groups = <String, List<int>>{};
+
+    for (var i = 0; i < fnDecls.length; i++) {
+      final m = fnHeadRx.firstMatch(fnDecls[i].trim());
+      if (m == null) continue;
+      final retType = m[1]!;
+      final fnName = m[2]!;
+      final ctor = m[3]!;
+      final args = _splitNamedArgs(m[4]!);
+      if (args == null || args.length < 3) continue;
+      final inv = <(String, String)>[];
+      final vary = <(String, String)>[];
+      for (final (k, v) in args) {
+        final isVarying = varyingColorKeys.contains(k) ||
+            _nonConstStyleValueRx.hasMatch(v) ||
+            (ctor == 'BoxDecoration' && (k == 'border' || k == 'boxShadow' || k == 'gradient') && v.contains('context'));
+        if (isVarying) {
+          vary.add((k, v));
+        } else {
+          inv.add((k, _stripConstOutsideStrings(v)));
+        }
+      }
+      if (vary.isEmpty || inv.length < 2) continue;
+      final invCode = [for (final (k, v) in inv) '$k: $v'].join(', ');
+      if (invCode.length < 55) continue;
+      final varyCode = [for (final (k, v) in vary) '$k: $v'].join(', ');
+      final sig = '$ctor|$invCode';
+      parsed[i] = (retType: retType, fnName: fnName, ctor: ctor, sig: sig, invCode: invCode, varyCode: varyCode);
+      groups.putIfAbsent(sig, () => []).add(i);
+    }
+
+    if (groups.isEmpty) return (const [], fnDecls);
+
+    final baseDecls = <String>[];
+    final baseNameBySig = <String, String>{};
+    final localTaken = {...taken};
+    String claimPrivateBase(String seed) {
+      var cand = '_${seed}Base';
+      if (localTaken.add(cand)) return cand;
+      for (var n = 2; ; n++) {
+        cand = '_${seed}Base$n';
+        if (localTaken.add(cand)) return cand;
+      }
+    }
+
+    for (final MapEntry(key: sig, value: indices) in groups.entries) {
+      if (existingBases[sig] case final existing?) {
+        baseNameBySig[sig] = existing;
+        continue;
+      }
+      if (indices.length < 2) continue;
+      final first = parsed[indices.first]!;
+      final baseName = claimPrivateBase(first.fnName);
+      baseNameBySig[sig] = baseName;
+      baseDecls.add('const $baseName = ${first.ctor}(${first.invCode});');
+    }
+
+    if (baseNameBySig.isEmpty) return (const [], fnDecls);
+    final outFns = [
+      for (var i = 0; i < fnDecls.length; i++)
+        if (parsed[i] case final p? when baseNameBySig.containsKey(p.sig))
+          '${p.retType} ${p.fnName}(BuildContext context) => ${baseNameBySig[p.sig]!}.copyWith(${p.varyCode});'
+        else
+          fnDecls[i],
+    ];
+    return (baseDecls, outFns);
   }
 
   /// Renders `<screen>_styles.dart`, or null if nothing was hoisted into it.
   String? renderFile({String relPrefix = ''}) {
     if (isEmpty) return null;
     final screenVarDecls = _emitter.screenVars.declarations();
+    final (baseDecls, factoredFns) = _factorStyleCopyWith(_constDecls, _fnDecls, _taken);
     final bodyParts = <String>[
       for (final d in screenVarDecls) d,
-      if (_noLigaturesName != null)
-        "const $_noLigaturesName = [FontFeature('liga', 0), FontFeature('clig', 0), FontFeature('calt', 0)];",
+      for (final MapEntry(key: presetKey, value: name) in _featurePresetNames.entries)
+        'const $name = ${_fontFeaturePresets[presetKey]!};',
       for (final d in _constDecls) d,
+      for (final d in baseDecls) d,
       for (final d in _finalDecls) d,
-      for (final d in _fnDecls) d,
+      for (final d in factoredFns) d,
       for (final e in _emitter._svgs.entries)
         if (_usedSvgs.contains(e.value)) 'const ${_svgAliases[e.value]!} = ${_raw(e.key)};',
       for (final e in _emitter._images.entries) "final ${_imgAliases[e.value]!} = base64Decode('${e.key}');",
