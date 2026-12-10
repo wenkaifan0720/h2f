@@ -26,14 +26,31 @@ class SharedStyleSheet {
   final Map<String, ({String expr, String? explicitType, String suggested, Set<String> usedTokens})> _constMeta = {};
   final Map<String, String> _promotedConsts = {};
 
+  final Map<String, Set<String>> _fnScreens = {};
+  final Map<
+    String,
+    ({
+      String returnType,
+      String sigParams,
+      List<String> locals,
+      String body,
+      String suggested,
+      Set<String> usedTokens,
+    })
+  >
+  _fnMeta = {};
+  final Map<String, String> _promotedFns = {};
+
   final Set<String> usedTokens = {};
 
-  bool get isEmpty => _promotedNoLigatures == null && _promotedSvgs.isEmpty && _promotedConsts.isEmpty;
+  bool get isEmpty =>
+      _promotedNoLigatures == null && _promotedSvgs.isEmpty && _promotedConsts.isEmpty && _promotedFns.isEmpty;
 
   Set<String> get promotedNames => {
     ?_promotedNoLigatures,
     ..._promotedSvgs.values,
     ..._promotedConsts.values,
+    ..._promotedFns.values,
   };
 
   void recordNoLigatures(String screenId) {
@@ -57,6 +74,31 @@ class SharedStyleSheet {
     _constMeta.putIfAbsent(
       key,
       () => (expr: expr, explicitType: explicitType, suggested: suggested, usedTokens: Set<String>.from(tokensUsed)),
+    );
+  }
+
+  void recordFn(
+    String screenId,
+    String key,
+    String returnType,
+    String sigParams,
+    List<String> locals,
+    String body,
+    String suggested,
+    Set<String> tokensUsed,
+  ) {
+    if (frozen) return;
+    _fnScreens.putIfAbsent(key, () => {}).add(screenId);
+    _fnMeta.putIfAbsent(
+      key,
+      () => (
+        returnType: returnType,
+        sigParams: sigParams,
+        locals: List<String>.from(locals),
+        body: body,
+        suggested: suggested,
+        usedTokens: Set<String>.from(tokensUsed),
+      ),
     );
   }
 
@@ -97,25 +139,50 @@ class SharedStyleSheet {
       _promotedConsts[key] = _claim(meta.suggested);
       usedTokens.addAll(meta.usedTokens);
     }
+    for (final MapEntry(key: key, value: screens) in _fnScreens.entries) {
+      if (screens.length < 2) continue;
+      final meta = _fnMeta[key]!;
+      final full = '${meta.locals.join(' ')} ${meta.body}';
+      if (RegExp(r'\bnoLigatures\b').hasMatch(full) && _promotedNoLigatures == null) continue;
+      _promotedFns[key] = _claim(meta.suggested);
+      usedTokens.addAll(meta.usedTokens);
+    }
   }
 
   String? promotedNoLigatures() => frozen ? _promotedNoLigatures : null;
   String? promotedSvg(String rawSvg) => frozen ? _promotedSvgs[rawSvg] : null;
   String? promotedConst(String key) => frozen ? _promotedConsts[key] : null;
+  String? promotedFn(String key) => frozen ? _promotedFns[key] : null;
 
   /// Renders `lib/src/shared_styles.dart`, or null when nothing was shared.
   String? renderFile() {
     if (isEmpty) return null;
+    String fixNoLigatures(String s) => _promotedNoLigatures != null && _promotedNoLigatures != 'noLigatures'
+        ? s.replaceAll(RegExp(r'\bnoLigatures\b'), _promotedNoLigatures!)
+        : s;
+
     final bodyParts = <String>[
       if (_promotedNoLigatures != null)
         "const $_promotedNoLigatures = [FontFeature('liga', 0), FontFeature('clig', 0), FontFeature('calt', 0)];",
       for (final MapEntry(key: key, value: name) in _promotedConsts.entries)
         () {
           final meta = _constMeta[key]!;
-          final expr = _promotedNoLigatures != null && _promotedNoLigatures != 'noLigatures'
-              ? meta.expr.replaceAll(RegExp(r'\bnoLigatures\b'), _promotedNoLigatures!)
-              : meta.expr;
+          final expr = fixNoLigatures(meta.expr);
           return meta.explicitType != null ? 'const $name = ${meta.explicitType}$expr;' : 'const $name = $expr;';
+        }(),
+      for (final MapEntry(key: key, value: name) in _promotedFns.entries)
+        () {
+          final meta = _fnMeta[key]!;
+          final body = fixNoLigatures(meta.body);
+          if (meta.locals.isEmpty) {
+            return '${meta.returnType} $name(${meta.sigParams}) => $body;';
+          }
+          return [
+            '${meta.returnType} $name(${meta.sigParams}) {',
+            for (final l in meta.locals) '  ${fixNoLigatures(l)}',
+            '  return $body;',
+            '}',
+          ].join('\n');
         }(),
       for (final MapEntry(key: rawSvg, value: name) in _promotedSvgs.entries) 'const $name = ${_raw(rawSvg)};',
     ];
@@ -129,8 +196,14 @@ class SharedStyleSheet {
         joined.contains('CssState(') ||
         joined.contains('Timing(') ||
         joined.contains('Steps(');
+    final usesDark = joined.contains('context.isDark');
+    final usesViewport = RegExp(r'\bcontext\.[wh]\b').hasMatch(joined);
+    final usesBp = RegExp(r'\.bp(?:<[^>]+>)?\(').hasMatch(joined);
     final usesTokens =
         usedTokens.isNotEmpty ||
+        usesDark ||
+        usesViewport ||
+        usesBp ||
         joined.contains('AppTokens.') ||
         joined.contains('AppColors.') ||
         joined.contains('pictures(');
@@ -733,7 +806,7 @@ class _StyleSheet {
     Pick.activeMaxWidth = prevMaxW;
     X.owners = prevOwners;
     X.renames = prevRenames;
-    usedTokens.addAll(_emitter.tokens.used);
+    final localTokens = Set<String>.from(_emitter.tokens.used);
     _emitter.tokens.used
       ..clear()
       ..addAll(prevUsed);
@@ -744,6 +817,31 @@ class _StyleSheet {
     ].join(', ');
     final (locals, body) = readSizeOnce(raw);
     final key = '$returnType|$sigParams|${locals.join(';')}|$body';
+    final shared = sharedStyles;
+    if (shared != null && ownerParams.isEmpty) {
+      if (!shared.frozen) {
+        final full = locals.isEmpty ? body : '${locals.join(' ')} $body';
+        final readsCssState = RegExp(r'context\.(state|stateOf|isOn|keyframes)\b|CssStates\.').hasMatch(raw);
+        if (!readsCssState &&
+            _isShareableConstExpr(full) &&
+            !_fnByKey.values.any((local) => RegExp('\\b${RegExp.escape(local)}\\b').hasMatch(full))) {
+          shared.recordFn(
+            _emitter.page.id,
+            key,
+            returnType,
+            sigParams,
+            locals,
+            body,
+            _styleBaseName(kind, ctx, val),
+            localTokens,
+          );
+        }
+      } else if (shared.promotedFn(key) case final sharedName?) {
+        _usedSharedStyles.add(sharedName);
+        return sharedName;
+      }
+    }
+    usedTokens.addAll(localTokens);
     return _fnByKey.putIfAbsent(key, () {
       final name = _claim(_styleBaseName(kind, ctx, val));
       if (RegExp(r'context\.(state|stateOf|isOn|keyframes)\b').hasMatch(raw)) {

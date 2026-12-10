@@ -2586,6 +2586,7 @@ extension _LocalStatefulWidgets on Emitter {
             id: r.id,
             extractable: r.extractable,
             pinned: r.pinned,
+            paintBoundary: r.paintBoundary,
           );
           loweredByIdentity[r] = copy;
           return copy;
@@ -3013,6 +3014,7 @@ extension _LocalStatefulWidgets on Emitter {
                 id: r.id,
                 extractable: r.extractable,
                 pinned: r.pinned,
+                paintBoundary: r.paintBoundary,
               );
       case Call c when c.name == 'StateOwner':
         return c;
@@ -3167,6 +3169,7 @@ extension _LocalStatefulWidgets on Emitter {
                   id: r.id,
                   extractable: r.extractable,
                   pinned: r.pinned,
+                  paintBoundary: r.paintBoundary,
                 );
         case Call c when c.name == 'StateOwner':
           return c;

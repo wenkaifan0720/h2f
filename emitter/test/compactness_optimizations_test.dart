@@ -583,4 +583,304 @@ void main() {
       tmp.deleteSync(recursive: true);
     }
   });
+
+  test('paint-boundary Refs and SizedBox height changes share responsive children without duplication', () {
+    final page = Page.fromJson({
+      'width': 1200,
+      'height': 800,
+      'bands': [0, 860],
+      'root': {
+        'id': 'root',
+        'tag': 'div',
+        'style': {'display': 'block'},
+        'children': [
+          {
+            'id': 'panel',
+            'tag': 'aside',
+            'attrs': {'class': 'atlas'},
+            'style': {
+              'display': 'flex',
+              'flex-direction': 'column',
+              'width': '240px',
+              'padding-top': '16px',
+              'padding-right': '16px',
+              'padding-bottom': '16px',
+              'padding-left': '16px',
+              'background-color': 'rgb(255, 255, 255)',
+              'border-right-width': '1px',
+              'border-right-style': 'solid',
+              'border-right-color': 'rgb(220, 220, 220)',
+            },
+            'ranges': [
+              {
+                'min': 0,
+                'max': 859,
+                'style': {
+                  'flex-direction': 'row',
+                  'flex-wrap': 'wrap',
+                  'width': 'auto',
+                  'height': '280px',
+                  'border-right-width': '0px',
+                  'border-right-style': 'none',
+                  'border-bottom-width': '1px',
+                  'border-bottom-style': 'solid',
+                  'border-bottom-color': 'rgb(220, 220, 220)',
+                },
+              },
+            ],
+            'children': [
+              {
+                'id': 'brand',
+                'tag': 'div',
+                'attrs': {'class': 'brand'},
+                'style': {'display': 'flex', 'flex-direction': 'row', 'column-gap': '8px'},
+                'children': [
+                  {
+                    'id': 'b1',
+                    'tag': 'span',
+                    'style': {'display': 'block'},
+                    'text': {'font-size': '16px', 'font-weight': '700', 'color': 'rgb(15, 23, 42)'},
+                    'children': [
+                      {'text': 'AtlasOps'},
+                    ],
+                  },
+                  {
+                    'id': 'b2',
+                    'tag': 'span',
+                    'style': {'display': 'block'},
+                    'text': {'font-size': '12px', 'color': 'rgb(100, 116, 139)'},
+                    'children': [
+                      {'text': 'prod-us-east'},
+                    ],
+                  },
+                ],
+              },
+            ],
+          },
+        ],
+      },
+    }, id: 'resp_panel');
+
+    final emitter = Emitter(page, Tokens(), options: const Options(plain: true, splitStyles: true))..lower();
+    final code = emitter.render();
+    expect('AtlasOps'.allMatches(code).length, 1);
+    expect('prod-us-east'.allMatches(code).length, 1);
+  });
+
+  test('HTML5 dl > div definition groups extract one shared widget across responsive grids', () {
+    Map<String, dynamic> item(String id, String term, String val, String unit) => {
+      'id': id,
+      'tag': 'div',
+      'style': {
+        'display': 'block',
+        'padding-top': '10px',
+        'padding-right': '10px',
+        'padding-bottom': '10px',
+        'padding-left': '10px',
+        'background-color': 'rgb(255, 255, 255)',
+        'border-top-left-radius': '10px',
+        'border-top-right-radius': '10px',
+        'border-bottom-right-radius': '10px',
+        'border-bottom-left-radius': '10px',
+      },
+      'children': [
+        {
+          'id': '${id}_dt',
+          'tag': 'dt',
+          'style': {'display': 'block'},
+          'text': {'font-size': '12px', 'color': 'rgb(100, 116, 139)'},
+          'children': [
+            {'text': term},
+          ],
+        },
+        {
+          'id': '${id}_dd',
+          'tag': 'dd',
+          'style': {'display': 'block', 'margin-top': '2px'},
+          'text': {'font-size': '18px', 'font-weight': '600', 'color': 'rgb(15, 23, 42)'},
+          'children': [
+            {'text': val},
+            {
+              'id': '${id}_u',
+              'tag': 'span',
+              'style': {'display': 'inline', 'margin-left': '2px'},
+              'text': {'font-size': '12px', 'color': 'rgb(100, 116, 139)'},
+              'children': [
+                {'text': unit},
+              ],
+            },
+          ],
+        },
+      ],
+    };
+
+    final page = Page.fromJson({
+      'width': 1200,
+      'height': 800,
+      'bands': [0, 640],
+      'root': {
+        'id': 'dl',
+        'tag': 'dl',
+        'attrs': {'class': 'nutrition'},
+        'style': {
+          'display': 'grid',
+          'grid-template-columns': 'repeat(6, 1fr)',
+          'column-gap': '8px',
+          'row-gap': '8px',
+        },
+        'ranges': [
+          {
+            'min': 0,
+            'max': 639,
+            'style': {'grid-template-columns': 'repeat(3, 1fr)'},
+          },
+        ],
+        'children': [
+          item('n1', 'Calories', '690', 'kcal'),
+          item('n2', 'Fat', '41', 'g'),
+          item('n3', 'Saturates', '24', 'g'),
+          item('n4', 'Carbs', '72', 'g'),
+          item('n5', 'Sugars', '44', 'g'),
+          item('n6', 'Protein', '7', 'g'),
+        ],
+      },
+    }, id: 'dl_grid');
+
+    final emitter = Emitter(
+      page,
+      Tokens(),
+      options: const Options(plain: true, splitStyles: true, foldRepeats: true, sourceShapeOnly: true),
+    )..lower();
+    final code = emitter.render();
+    expect(code, contains('class _NutritionItem extends StatelessWidget'));
+  });
+
+  test('multi-page emitPages promotes shared dark-mode style fns and nested components bottom-up', () {
+    Map<String, dynamic> pillChip(String id, String label) => {
+      'id': id,
+      'tag': 'div',
+      'attrs': {'class': 'pill-chip'},
+      'style': {
+        'display': 'flex',
+        'flex-direction': 'row',
+        'padding-left': '10px',
+        'padding-right': '10px',
+        'padding-top': '4px',
+        'padding-bottom': '4px',
+        'background-color': 'rgb(240, 240, 236)',
+        'border-top-left-radius': '999px',
+        'border-top-right-radius': '999px',
+        'border-bottom-right-radius': '999px',
+        'border-bottom-left-radius': '999px',
+      },
+      'states': {
+        'scheme:dark': {
+          'style': {'background-color': 'rgb(42, 42, 46)'},
+        },
+      },
+      'children': [
+        {
+          'id': '${id}_t',
+          'tag': 'span',
+          'style': {'display': 'block'},
+          'text': {'font-size': '12px', 'color': 'rgb(20, 20, 22)'},
+          'states': {
+            'scheme:dark': {
+              'text': {'color': 'rgb(240, 240, 242)'},
+            },
+          },
+          'children': [
+            {'text': label},
+          ],
+        },
+      ],
+    };
+
+    const labels = ['Overview', 'Activity', 'Holdings', 'Transfers', 'Cards', 'Tax', 'Vault', 'Advisor', 'Settings', 'Help'];
+    Map<String, dynamic> screenJson(String uniqueTitle) => {
+      'width': 1200,
+      'height': 800,
+      'stateIndex': {
+        'scheme:dark': [
+          'r',
+          'hdr',
+          for (var i = 0; i < labels.length; i++) ...['b$i', 'b${i}_t'],
+          'main_title',
+        ],
+      },
+      'root': {
+        'id': 'r',
+        'tag': 'div',
+        'style': {'display': 'block', 'background-color': 'rgb(248, 248, 246)'},
+        'states': {
+          'scheme:dark': {
+            'style': {'background-color': 'rgb(15, 15, 16)'},
+          },
+        },
+        'children': [
+          {
+            'id': 'hdr',
+            'tag': 'header',
+            'name': 'BrandBar',
+            'attrs': {'class': 'brand-bar'},
+            'style': {
+              'display': 'flex',
+              'flex-direction': 'row',
+              'column-gap': '12px',
+              'padding-top': '12px',
+              'padding-right': '16px',
+              'padding-bottom': '12px',
+              'padding-left': '16px',
+              'background-color': 'rgb(255, 255, 255)',
+            },
+            'states': {
+              'scheme:dark': {
+                'style': {'background-color': 'rgb(26, 26, 28)'},
+              },
+            },
+            'children': [for (var i = 0; i < labels.length; i++) pillChip('b$i', labels[i])],
+          },
+          {
+            'id': 'main_title',
+            'tag': 'h1',
+            'style': {'display': 'block'},
+            'text': {'font-size': '24px', 'color': 'rgb(15, 15, 16)'},
+            'states': {
+              'scheme:dark': {
+                'text': {'color': 'rgb(245, 245, 247)'},
+              },
+            },
+            'children': [
+              {'text': uniqueTitle},
+            ],
+          },
+        ],
+      },
+    };
+
+    final tmp = Directory.systemTemp.createTempSync('h2f_shared_dark_');
+    try {
+      emitPages(
+        [
+          Page.fromJson(screenJson('Portfolio'), id: 'portfolio'),
+          Page.fromJson(screenJson('Ledger'), id: 'ledger'),
+        ],
+        tmp.path,
+        const Options(plain: true, states: true, splitStyles: true, sourceShapeOnly: true),
+      );
+      final sharedStyles = File('${tmp.path}/shared_styles.dart').readAsStringSync();
+      final compSrc = File('${tmp.path}/components.dart').readAsStringSync();
+      final portSrc = File('${tmp.path}/portfolio.dart').readAsStringSync();
+      final ledgSrc = File('${tmp.path}/ledger.dart').readAsStringSync();
+      expect(sharedStyles, contains('context.isDark'));
+      expect(compSrc, contains('class PillChip extends StatelessWidget'));
+      expect(compSrc, contains('class BrandBar extends StatelessWidget'));
+      expect(portSrc, contains('BrandBar('));
+      expect(ledgSrc, contains('BrandBar('));
+      expect(portSrc, isNot(contains('class _BrandBar')));
+      expect(ledgSrc, isNot(contains('class _BrandBar')));
+    } finally {
+      tmp.deleteSync(recursive: true);
+    }
+  });
 }

@@ -665,6 +665,7 @@ class Ref extends X {
     this.id = '',
     this.extractable = true,
     this.pinned = false,
+    this.paintBoundary = false,
   });
 
   /// The element's id: what a subtree is matched by across widths.
@@ -677,6 +678,12 @@ class Ref extends X {
 
   /// The page's root: never a widget of its own.
   final bool pinned;
+
+  /// Synthetic inner paint-boundary `...Body` Ref created between an element's
+  /// decorations and its content. Never treated as a child element boundary by
+  /// `_hoist` or `_outerIds` so responsive/state forks still descend into and
+  /// share the real child elements underneath.
+  final bool paintBoundary;
 
   /// The subtree, without the element's layer-name comment ([name]).
   X body;

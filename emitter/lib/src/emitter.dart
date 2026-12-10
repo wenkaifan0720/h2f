@@ -1970,7 +1970,14 @@ class Emitter {
     if (body != null && (decos.isNotEmpty || backdrop != null)) {
       // Where the element's paint ends and its content begins: a widget of
       // its own if the paint layers leave the content too deep.
-      final inner = Ref(body, hint: '${_hint(n)}Body', forced: false, id: n.id ?? '', extractable: false);
+      final inner = Ref(
+        body,
+        hint: '${_hint(n)}Body',
+        forced: false,
+        id: n.id ?? '',
+        extractable: false,
+        paintBoundary: true,
+      );
       _refs.add(inner);
       _refNode[inner] = n;
       body = inner;
@@ -8525,6 +8532,7 @@ class Emitter {
           id: b.id,
           extractable: b.extractable,
           pinned: b.pinned,
+          paintBoundary: b.paintBoundary,
         );
       // Unforced/forced non-extractable `...Body` paint-boundary Refs are only
       // wrapped around an element's content when that band/state paints
@@ -8546,6 +8554,7 @@ class Emitter {
           id: sample.id,
           extractable: false,
           pinned: sample.pinned,
+          paintBoundary: sample.paintBoundary,
         );
       case Named b when xs.every((x) => x is Named && x.name == b.name):
         return Named(b.name, _merge([for (final x in xs) (x as Named).inner]));
@@ -8838,7 +8847,9 @@ class Emitter {
     // The neutral wrappers [x] starts with, outermost first.
     List<String> chain(X x) {
       final names = <String>[];
-      while (x is Call && _neutralWrappers.containsKey(x.name) && x.named['child'] != null) {
+      while (x is Call &&
+          (_neutralWrappers.containsKey(x.name) || x.name == 'SizedBox') &&
+          x.named['child'] != null) {
         names.add(x.name);
         x = x.named['child']!;
       }
@@ -8854,8 +8865,9 @@ class Emitter {
         if (x is! Call || x.pos.isNotEmpty || x.named['child'] == null) continue;
         final isPaint = _paintWrapperNames.contains(x.name);
         if (isPaint != wantPaint) continue;
+        final isSized = x.name == 'SizedBox';
         final n = _neutralWrappers[x.name];
-        if (n == null) continue;
+        if (n == null && !isSized) continue;
         if (xs.every((y) => y is Call && y.name == x.name)) return null;
         // Only where the others lack it altogether: one that has it further in
         // has other wrappers round it first, which go round this one.
@@ -8912,9 +8924,39 @@ class Emitter {
         } else if (x.name == 'ConstrainedBox') {
           if (x.named.keys.any((k) => k != 'constraints' && k != 'child' && k != 'key')) continue;
           neutralArgs['constraints'] = Call('BoxConstraints');
+        } else if (isSized) {
+          if (x.named.keys.any((k) => k != 'width' && k != 'height' && k != 'child' && k != 'key')) continue;
+          X peelNeutral(X node) {
+            var cur = node;
+            while (true) {
+              if (cur is Ref && cur.paintBoundary) {
+                cur = cur.body;
+                continue;
+              }
+              if (cur is Call &&
+                  cur.pos.isEmpty &&
+                  (_neutralWrappers.containsKey(cur.name) || cur.name == 'SizedBox') &&
+                  cur.named['child'] != null) {
+                cur = cur.named['child']!;
+                continue;
+              }
+              return cur;
+            }
+          }
+
+          final xCore = peelNeutral(x.named['child']!);
+          final xIds = _outerIds(xCore);
+          final aligns = xs.any((y) {
+            if (y is Call && y.name == 'SizedBox') return false;
+            final yCore = peelNeutral(y);
+            if (xCore is Call && yCore is Call && xCore.name == yCore.name) return true;
+            if (xIds.isNotEmpty && _outerIds(yCore).any(xIds.contains)) return true;
+            return false;
+          });
+          if (!aligns) continue;
         } else {
-          if (x.named.keys.any((k) => k != n.$1 && k != 'child' && k != 'key')) continue;
-          neutralArgs[n.$1] = Lit(n.$2);
+          if (x.named.keys.any((k) => k != n!.$1 && k != 'child' && k != 'key')) continue;
+          neutralArgs[n!.$1] = Lit(n.$2);
         }
         return [
           for (final y in xs)
@@ -8941,7 +8983,7 @@ class Emitter {
       if (refsOf[x] case final cached?) return cached;
       late final List<Ref> res;
       switch (x) {
-        case Ref r when r.id.isNotEmpty && !r.pinned && (only == null || only.contains(r.id)):
+        case Ref r when r.id.isNotEmpty && !r.pinned && !r.paintBoundary && (only == null || only.contains(r.id)):
           res = [r];
         case Ref r:
           res = scanRefs(r.body);
@@ -8998,14 +9040,22 @@ class Emitter {
       _mergeOwner = id;
       final body = _merge([for (final r in rs) r?.body]);
       _mergeOwner = owner;
-      shared[id] = Ref(body, hint: b.hint, forced: true, name: b.name, id: id, extractable: b.extractable);
+      shared[id] = Ref(
+        body,
+        hint: b.hint,
+        forced: true,
+        name: b.name,
+        id: id,
+        extractable: b.extractable,
+        paintBoundary: b.paintBoundary,
+      );
     }
     final swapped = Map<X, X>.identity();
     X swap(X x) {
       if (swapped[x] case final cached?) return cached;
       if (refsOf[x]?.isEmpty ?? false) return x;
       final X res;
-      if (x is Ref && x.id.isNotEmpty && shared.containsKey(x.id)) {
+      if (x is Ref && !x.paintBoundary && x.id.isNotEmpty && shared.containsKey(x.id)) {
         res = shared[x.id]!;
       } else {
         res = _mapChildren(x, swap);
@@ -9023,7 +9073,7 @@ class Emitter {
   }
 
   Set<String> _readOuterIds(X x) => switch (x) {
-    Ref r when r.id.isNotEmpty => {r.id},
+    Ref r when r.id.isNotEmpty && !r.paintBoundary => {r.id},
     Ref r => _outerIds(r.body),
     Call c => {...c.pos.expand(_outerIds), ...c.named.values.expand(_outerIds)},
     ListX l => {...l.items.expand(_outerIds)},
@@ -9566,11 +9616,19 @@ class Emitter {
     if (cls != null && cls.isNotEmpty) return '${n.tag}.$cls';
     final layer = n.name?.trim().replaceAll(RegExp(r'\s+'), ' ');
     if (layer != null && layer.isNotEmpty) return '${n.tag}|$layer';
+    if (n.tag == 'div' && n.parent?.tag == 'dl') {
+      final parentName = _nameOf(n.parent!);
+      if (parentName != null) return 'dl.$parentName>div';
+    }
     return null;
   }
 
   /// A class name from the layer-name, else the tag and the element's index.
   String _hint(Node n) {
+    if (n.tag == 'div' && n.parent?.tag == 'dl' && _nameOf(n) == null) {
+      final parentName = _nameOf(n.parent!);
+      if (parentName != null) return '${parentName[0].toUpperCase()}${parentName.substring(1)}Item';
+    }
     var w = _nameOf(n) ?? _textName(n);
     if (w == null) {
       // A box with no name of its own: its tag in what it is part of.
@@ -10418,8 +10476,13 @@ class Emitter {
     'pre', 'code', 'h1', 'h2', 'h3', 'h4', 'h5', 'h6',
   };
 
-  /// Whether [n] has genuine source provenance (authored class/id/layer-name/aria/semantic tag).
-  bool _hasSourceName(Node? n) => n != null && (_nameOf(n) != null || _sourceNamedTags.contains(n.tag));
+  /// Whether [n] has genuine source provenance (authored class/id/layer-name/aria/semantic tag,
+  /// or an HTML5 `<dl> > <div>` definition group inside a named `<dl>`).
+  bool _hasSourceName(Node? n) =>
+      n != null &&
+      (_nameOf(n) != null ||
+          _sourceNamedTags.contains(n.tag) ||
+          (n.tag == 'div' && n.parent?.tag == 'dl' && _nameOf(n.parent!) != null));
 
   /// [g]'s uses as one widget: what differs between them its parameters.
   ///
@@ -11602,6 +11665,7 @@ class Emitter {
                   id: r.id,
                   extractable: r.extractable,
                   pinned: r.pinned,
+                  paintBoundary: r.paintBoundary,
                 );
         default:
           return x;
@@ -11876,6 +11940,7 @@ class Emitter {
                     id: r.id,
                     extractable: r.extractable,
                     pinned: r.pinned,
+                    paintBoundary: r.paintBoundary,
                   );
           case Fn _ || ForX _ || Lit _ || Tok _ || Param _ || Tap _ || RecordX _:
             return x;
@@ -12074,6 +12139,7 @@ class Emitter {
                   id: r.id,
                   extractable: r.extractable,
                   pinned: r.pinned,
+                  paintBoundary: r.paintBoundary,
                 );
         default:
           return x;
@@ -12106,7 +12172,26 @@ class Emitter {
           ? preparedRoot
           : sheet.rewrite(preparedRoot, ctx: ctx, subst: activeSubst, owners: owners);
       final finalBody = hoistStructuralDuplicates(bodyNode, hoisted, activeSubst);
-      return (hoisted, finalBody.render(false));
+      final renderedBody = finalBody.render(false);
+      // Prune any hoisted local left unreferenced after `Pick` active-width
+      // folding or outer structural hoisting (reverse order preserves chains).
+      if (hoisted.isNotEmpty) {
+        final kept = <(String, String)>[];
+        final activeText = StringBuffer(renderedBody);
+        for (var i = hoisted.length - 1; i >= 0; i--) {
+          final entry = hoisted[i];
+          if (RegExp('\\b${RegExp.escape(entry.$1)}\\b').hasMatch(activeText.toString())) {
+            kept.add(entry);
+            activeText
+              ..write('\n')
+              ..write(entry.$2);
+          }
+        }
+        hoisted
+          ..clear()
+          ..addAll(kept.reversed);
+      }
+      return (hoisted, renderedBody);
     } finally {
       X.subst = prevSubst;
     }
@@ -12429,6 +12514,7 @@ class _FocusStateState extends State<_FocusState> {
       id: r.id,
       extractable: r.extractable,
       pinned: r.pinned,
+      paintBoundary: r.paintBoundary,
     )..call = call ?? r.call;
 
     X renameRegex(X x, List<(RegExp, String)> replacements, Set<X> protected) {
@@ -13492,6 +13578,7 @@ class _FocusStateState extends State<_FocusState> {
                     id: r.id,
                     extractable: r.extractable,
                     pinned: r.pinned,
+                    paintBoundary: r.paintBoundary,
                   )..call = sub(r.call!) as Call)
                 : Ref(
                     sub(r.body),
@@ -13501,6 +13588,7 @@ class _FocusStateState extends State<_FocusState> {
                     id: r.id,
                     extractable: r.extractable,
                     pinned: r.pinned,
+                    paintBoundary: r.paintBoundary,
                   ),
             Sel s => Sel(s.attr, sub(s.flag), sub(s.on), sub(s.off), renames: s.renames, otherOn: s.otherOn),
             Call c => Call(

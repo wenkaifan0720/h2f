@@ -362,6 +362,7 @@ Ref _withBody(Ref ref, X body, {bool? forced}) => Ref(
   id: ref.id,
   extractable: ref.extractable,
   pinned: ref.pinned,
+  paintBoundary: ref.paintBoundary,
 );
 
 /// Copy paths to changed children, retaining identities everywhere else.

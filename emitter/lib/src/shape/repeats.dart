@@ -472,7 +472,14 @@ extension _RepeatLoops on Emitter {
               evalNamed[e.key] = v;
             }
             String? unwrappedNeutral;
-            if (Emitter._neutralWrappers[c.name] case (final prop, final def)?
+            if (c.name == 'SizedBox' &&
+                c.pos.isEmpty &&
+                evalNamed.containsKey('child') &&
+                evalNamed.entries.every(
+                  (e) => e.key == 'child' || ((e.key == 'width' || e.key == 'height') && e.value == 'L(null)'),
+                )) {
+              unwrappedNeutral = evalNamed['child'];
+            } else if (Emitter._neutralWrappers[c.name] case (final prop, final def)?
                 when c.pos.isEmpty && evalNamed.length == 2 && evalNamed.containsKey('child')) {
               final pv = evalNamed[prop];
               final isNeutral = def.endsWith('()')
@@ -822,6 +829,7 @@ extension _RepeatLoops on Emitter {
             id: r.id,
             extractable: r.extractable,
             pinned: r.pinned,
+            paintBoundary: r.paintBoundary,
           )..call = nc as Call;
         }
         final nb = _substCopy(r.body, repl);
@@ -834,6 +842,7 @@ extension _RepeatLoops on Emitter {
           id: r.id,
           extractable: r.extractable,
           pinned: r.pinned,
+          paintBoundary: r.paintBoundary,
         );
       case Fn f:
         final nb = _substCopy(f.body, repl);

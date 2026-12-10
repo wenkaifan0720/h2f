@@ -18,10 +18,14 @@ const sharedComponentHelperNames = {
 /// helpers across `>= 2` pages in a multi-page conversion and emits them once in
 /// `lib/src/components.dart`.
 class SharedComponents {
-  SharedComponents({required this.sharedStyleNames});
+  SharedComponents({required this.sharedStyleNames, this.tokenNames = const {}});
 
   /// Identifiers exported by `shared_styles.dart` (safe to reference via `styles.<name>`).
   final Set<String> sharedStyleNames;
+
+  /// Identifiers declared in `tokens.dart` so `components.dart` imports `tokens.dart`
+  /// whenever any promoted component references a token or breakpoint.
+  final Set<String> tokenNames;
 
   bool frozen = false;
 
@@ -31,8 +35,9 @@ class SharedComponents {
   bool shareKeyframeDriver = false;
   bool shareUnfocus = false;
 
-  final Map<String, Set<String>> _screensByNorm = {};
-  final Map<String, ({String norm, String suggestedName})> _normInfo = {};
+  /// Candidate declarations collected across screens before iterative bottom-up
+  /// cross-screen promotion in [freeze].
+  final List<({String screenId, String localName, bool isStateful, String decl})> _candidates = [];
 
   /// Maps `(screenId, localPrivateClassName)` -> promoted public class name.
   final Map<String, Map<String, String>> _screenMap = {};
@@ -41,8 +46,6 @@ class SharedComponents {
   final List<({String name, String decl, bool usesNavigation, bool usesRequests})> _promoted = [];
   final Map<String, bool> _navByName = {};
   final Map<String, bool> _reqByName = {};
-
-  final Map<String, Set<(String screenId, String localName)>> _sitesByNorm = {};
 
   static final _classDeclRx = RegExp(
     r'^((?:///[^\n]*\n)*)class\s+(_[A-Za-z][A-Za-z0-9]*)\s+extends\s+(StatelessWidget|StatefulWidget)\b',
@@ -54,23 +57,20 @@ class SharedComponents {
   bool get isEmpty =>
       !shareInteract && !shareFocusWithin && !shareFocusState && !shareKeyframeDriver && !shareUnfocus && _promoted.isEmpty;
 
-  /// Records a rendered widget declaration [decl] from [screenId] if it is
-  /// completely self-contained and eligible for cross-page promotion.
+  /// Records a rendered widget declaration [decl] from [screenId] if it has no
+  /// screen-local state/token/style dependencies (nested private widget refs are
+  /// resolved iteratively bottom-up during [freeze]).
   void recordDef(String screenId, String decl) {
     if (frozen) return;
     final m = _classDeclRx.firstMatch(decl.trimLeft());
     if (m == null) return;
     final localName = m[2]!;
-    final kind = m[3]!;
-    if (!_isSelfContained(decl, localName, isStateful: kind == 'StatefulWidget')) return;
-
-    final norm = _normalizeDecl(decl, localName, isStateful: kind == 'StatefulWidget');
-    _screensByNorm.putIfAbsent(norm, () => {}).add(screenId);
-    _sitesByNorm.putIfAbsent(norm, () => {}).add((screenId, localName));
-    _normInfo.putIfAbsent(norm, () => (norm: norm, suggestedName: localName.substring(1)));
+    final isStateful = m[3]! == 'StatefulWidget';
+    if (!_hasOnlySharedDeps(decl)) return;
+    _candidates.add((screenId: screenId, localName: localName, isStateful: isStateful, decl: decl));
   }
 
-  bool _isSelfContained(String decl, String localName, {required bool isStateful}) {
+  bool _hasOnlySharedDeps(String decl) {
     if (decl.contains('_state.') ||
         decl.contains('StateScope.of(') ||
         decl.contains('StateController') ||
@@ -98,7 +98,10 @@ class SharedComponents {
     for (final m in _stylesRefRx.allMatches(decl)) {
       if (!sharedStyleNames.contains(m[1]!)) return false;
     }
-    // Every private PascalCase class reference must be this widget itself or its own State.
+    return true;
+  }
+
+  static bool _hasOnlyOwnPrivateRefs(String decl, String localName, {required bool isStateful}) {
     final allowedPrivate = <String>{localName, if (isStateful) '${localName}State'};
     for (final m in _privateClassRefRx.allMatches(decl)) {
       if (!allowedPrivate.contains(m[1]!)) return false;
@@ -115,37 +118,68 @@ class SharedComponents {
     return out;
   }
 
-  /// Freezes cross-page components seen in `>= 2` distinct screens and claims
-  /// collision-free public names from [names].
+  /// Freezes cross-page components seen in `>= 2` distinct screens using
+  /// iterative bottom-up promotion (leaf widgets first, then parent widgets that
+  /// compose already-promoted shared widgets) and claims collision-free public
+  /// names from [names].
   void freeze(DartNames names) {
     if (frozen) return;
     frozen = true;
-    for (final MapEntry(key: norm, value: screens) in _screensByNorm.entries) {
-      if (screens.length < 2) continue;
-      final info = _normInfo[norm]!;
-      final pubName = names.claim(info.suggestedName, alternative: '${info.suggestedName}Widget');
-      var pubDecl = norm
-          .replaceAll('__COMP_STATE__', '_${pubName}State')
-          .replaceAll('__COMP__', pubName);
-      // Public widget constructors must accept `super.key` (`use_key_in_widget_constructors`).
-      pubDecl = pubDecl
-          .replaceFirstMapped(
-            RegExp('((?:const\\s+)?${RegExp.escape(pubName)}\\()\\)'),
-            (m) => '${m[1]}{super.key})',
-          )
-          .replaceFirstMapped(
-            RegExp('((?:const\\s+)?${RegExp.escape(pubName)}\\(\\{)(?!super\\.key\\b)'),
-            (m) => '${m[1]}super.key, ',
-          );
-      final usesNav = pubDecl.contains('RouteScope.go(');
-      final usesReq =
-          pubDecl.contains('HtmlLink(') || pubDecl.contains('HtmlAnchorTarget(') || pubDecl.contains('HtmlRequestScope.');
-      _promoted.add((name: pubName, decl: pubDecl, usesNavigation: usesNav, usesRequests: usesReq));
-      _navByName[pubName] = usesNav;
-      _reqByName[pubName] = usesReq;
-      for (final (screenId, localName) in _sitesByNorm[norm]!) {
-        (_screenMap[screenId] ??= {})[localName] = pubName;
+    var remaining = List.of(_candidates);
+    while (remaining.isNotEmpty) {
+      final screensByNorm = <String, Set<String>>{};
+      final sitesByNorm = <String, Set<(String screenId, String localName)>>{};
+      final normInfo = <String, ({String norm, String suggestedName})>{};
+
+      for (final c in remaining) {
+        var decl = c.decl;
+        final promotedForScreen = _screenMap[c.screenId];
+        if (promotedForScreen != null && promotedForScreen.isNotEmpty) {
+          for (final MapEntry(key: childLocal, value: childPub) in promotedForScreen.entries) {
+            decl = decl.replaceAll(RegExp('\\b${RegExp.escape(childLocal)}\\b'), childPub);
+          }
+        }
+        if (!_hasOnlyOwnPrivateRefs(decl, c.localName, isStateful: c.isStateful)) continue;
+        final norm = _normalizeDecl(decl, c.localName, isStateful: c.isStateful);
+        screensByNorm.putIfAbsent(norm, () => {}).add(c.screenId);
+        sitesByNorm.putIfAbsent(norm, () => {}).add((c.screenId, c.localName));
+        normInfo.putIfAbsent(norm, () => (norm: norm, suggestedName: c.localName.substring(1)));
       }
+
+      var promotedAny = false;
+      for (final MapEntry(key: norm, value: screens) in screensByNorm.entries) {
+        if (screens.length < 2) continue;
+        promotedAny = true;
+        final info = normInfo[norm]!;
+        final pubName = names.claim(info.suggestedName, alternative: '${info.suggestedName}Widget');
+        var pubDecl = norm
+            .replaceAll('__COMP_STATE__', '_${pubName}State')
+            .replaceAll('__COMP__', pubName);
+        // Public widget constructors must accept `super.key` (`use_key_in_widget_constructors`).
+        pubDecl = pubDecl
+            .replaceFirstMapped(
+              RegExp('((?:const\\s+)?${RegExp.escape(pubName)}\\()\\)'),
+              (m) => '${m[1]}{super.key})',
+            )
+            .replaceFirstMapped(
+              RegExp('((?:const\\s+)?${RegExp.escape(pubName)}\\(\\{)(?!super\\.key\\b)'),
+              (m) => '${m[1]}super.key, ',
+            );
+        final usesNav = pubDecl.contains('RouteScope.go(');
+        final usesReq =
+            pubDecl.contains('HtmlLink(') || pubDecl.contains('HtmlAnchorTarget(') || pubDecl.contains('HtmlRequestScope.');
+        _promoted.add((name: pubName, decl: pubDecl, usesNavigation: usesNav, usesRequests: usesReq));
+        _navByName[pubName] = usesNav;
+        _reqByName[pubName] = usesReq;
+        for (final (screenId, localName) in sitesByNorm[norm]!) {
+          (_screenMap[screenId] ??= {})[localName] = pubName;
+        }
+      }
+      if (!promotedAny) break;
+      remaining = [
+        for (final c in remaining)
+          if (!(_screenMap[c.screenId]?.containsKey(c.localName) ?? false)) c,
+      ];
     }
   }
 
@@ -192,7 +226,8 @@ class SharedComponents {
         codeOnly.contains('context.isDark') ||
         codeOnly.contains('pictures(') ||
         RegExp(r'\bcontext\.[wh]\b').hasMatch(codeOnly) ||
-        RegExp(r'\.bp(?:<[^>]+>)?\(').hasMatch(codeOnly);
+        RegExp(r'\.bp(?:<[^>]+>)?\(').hasMatch(codeOnly) ||
+        tokenNames.any((t) => RegExp('\\b${RegExp.escape(t)}\\b').hasMatch(codeOnly));
     final relImports = <String>[
       if (usesForms) "import 'form_controls.dart';",
       if (usesReq) "import 'html_request.dart';",

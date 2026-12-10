@@ -138,7 +138,10 @@ Emitted emitPages(List<Page> pages, String dir, Options options) {
       }
       sharedStyles.freeze();
     }
-    sharedComponents = SharedComponents(sharedStyleNames: sharedStyles?.promotedNames ?? const {});
+    sharedComponents = SharedComponents(
+      sharedStyleNames: sharedStyles?.promotedNames ?? const {},
+      tokenNames: {...tokens.declaredNames, ...tokens.colorRoles.values},
+    );
     var interactCount = 0, focusWithinCount = 0, focusStateCount = 0, keyframeDriverCount = 0, unfocusCount = 0;
     for (final e in emitters) {
       if (e.usesInteractHelper) interactCount++;
@@ -202,31 +205,45 @@ Emitted emitPages(List<Page> pages, String dir, Options options) {
     File(componentsPath).writeAsStringSync(componentsCode);
     files.add(componentsPath);
   }
-  // Ensure any AppTokens/AppColors fields referenced by `shared_styles.dart` or
-  // `components.dart` remain declared in `tokens.dart`.
-  if (sharedVars != null) {
-    final sharedCode = [?sharedStylesCode, ?componentsCode].join('\n');
-    if (sharedCode.isNotEmpty) {
-      for (final e in sharedVars.constColors.entries) {
-        if (RegExp('\\bAppTokens\\.${RegExp.escape(e.value.field)}\\b').hasMatch(sharedCode)) {
-          sharedVars.usedConst.add(e.key);
-        }
+  // Ensure any AppTokens/AppColors fields or declared tokens referenced by
+  // `shared_styles.dart` or `components.dart` remain declared in `tokens.dart`.
+  final sharedJoined = [?sharedStylesCode, ?componentsCode].join('\n');
+  if (sharedStyles != null) {
+    tokens.used.addAll(sharedStyles.usedTokens);
+  }
+  if (sharedJoined.isNotEmpty) {
+    for (final name in tokens.declaredNames) {
+      if (RegExp('\\b${RegExp.escape(name)}\\b').hasMatch(sharedJoined)) {
+        tokens.used.add(name);
       }
-      for (final e in sharedVars.constLengths.entries) {
-        if (RegExp('\\bAppTokens\\.${RegExp.escape(e.value.field)}\\b').hasMatch(sharedCode)) {
-          sharedVars.usedConst.add(e.key);
-        }
+    }
+    for (final name in tokens.colorRoles.values) {
+      if (RegExp('\\b${RegExp.escape(name)}\\b').hasMatch(sharedJoined)) {
+        tokens.used.add(name);
       }
-      for (final e in sharedVars.themedColors.entries) {
-        if (RegExp('\\bAppColors\\.of\\(context\\)\\.${RegExp.escape(e.value.field)}\\b').hasMatch(sharedCode)) {
-          sharedVars.usedThemed.add(e.key);
-        }
+    }
+  }
+  if (sharedVars != null && sharedJoined.isNotEmpty) {
+    final usesAppColors = sharedJoined.contains('AppColors.of(context)');
+    for (final e in sharedVars.constColors.entries) {
+      if (RegExp('\\bAppTokens\\.${RegExp.escape(e.value.field)}\\b').hasMatch(sharedJoined)) {
+        sharedVars.usedConst.add(e.key);
+      }
+    }
+    for (final e in sharedVars.constLengths.entries) {
+      if (RegExp('\\bAppTokens\\.${RegExp.escape(e.value.field)}\\b').hasMatch(sharedJoined)) {
+        sharedVars.usedConst.add(e.key);
+      }
+    }
+    for (final e in sharedVars.themedColors.entries) {
+      final fieldRx = RegExp('\\b(?:AppColors\\.of\\(context\\)|colors)\\.${RegExp.escape(e.value.field)}\\b');
+      if (usesAppColors && fieldRx.hasMatch(sharedJoined)) {
+        sharedVars.usedThemed.add(e.key);
       }
     }
   }
   final sharedVarDecls = sharedVars?.declarations() ?? const <String>[];
   final decls = [...sharedVarDecls, ...tokens.declarations()];
-  final sharedJoined = [?sharedStylesCode, ?componentsCode].join('\n');
   final words = RegExp(r'[A-Z]\w*').allMatches(decls.join('\n')).map((m) => m[0]).toSet();
   final cssBox = words.any(cssBoxNames.contains);
   final tokensPath = '$dir/tokens.dart';
