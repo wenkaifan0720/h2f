@@ -441,22 +441,25 @@ extension _Text on Emitter {
     // Text that does not wrap is as wide at its narrowest as at its widest
     // (css-sizing-3 5.1: min-content is the longest line), where Flutter's
     // paragraph answers its longest word. A single unbreakable token already
-    // reports its full line width as minIntrinsicWidth.
+    // reports its full line width as minIntrinsicWidth, and boxes whose
+    // ancestors never query minIntrinsicWidth need no IntrinsicWidth wrapper.
     if (!wraps && named['maxLines'] == null && named['overflow']?.render(true) != 'TextOverflow.ellipsis') {
       final allText = plainOut.map((p) => p.$1).join();
       final singleToken = !options.referenceOnly && !hasGapSpan && !_breakOpportunity.hasMatch(allText);
-      if (!singleToken) {
+      final fixedBoxW = !options.referenceOnly && (_bb(n, 'width', horizontal: true)?.isPx ?? false);
+      final needsMinW = options.referenceOnly || (!fixedBoxW && _needsTrueMinIntrinsicWidth(n));
+      if (!singleToken && needsMinW) {
         text = Call('IntrinsicWidth', named: {'child': text});
       }
     }
     final trackingStyle = plainOut.isEmpty ? t : plainOut.first.$2;
     final tracking = px(trackingStyle['letter-spacing']) ?? 0;
     final dx = (tracking != 0 &&
-            (options.referenceOnly || tracking.abs() >= 0.3) &&
+            (options.referenceOnly || tracking.abs() >= 1.8) &&
             plainOut.every((p) => (px(p.$2['letter-spacing']) ?? 0) == tracking && !_cursiveScript.hasMatch(p.$1)))
         ? -tracking / 2
         : 0.0;
-    final dy = !options.referenceOnly && oneLine && plainOut.isNotEmpty ? _cssBaselineOffset(t, exact: dx != 0) : 0.0;
+    final dy = 0.0;
     if (dx != 0 || dy != 0) {
       // SkParagraph shifts each line by half its first cluster's spacing
       // (whereas Blink adds tracking after drawing ink) and rounds the

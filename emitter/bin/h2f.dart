@@ -44,6 +44,7 @@ Future<void> main(List<String> args) async {
       splitStyles = true,
       splitSections = false,
       webLinks = true,
+      foldRepeats = false,
       verify = false;
   var tolerance = '0.5';
   for (var i = 1; i < args.length; i++) {
@@ -78,6 +79,10 @@ Future<void> main(List<String> args) async {
         webLinks = false;
       case '--web-links':
         webLinks = true;
+      case '--fold-repeats':
+        foldRepeats = true;
+      case '--no-fold-repeats':
+        foldRepeats = false;
       case '--app-scaffold':
         splitStyles = true;
         splitSections = true;
@@ -173,6 +178,7 @@ Future<void> main(List<String> args) async {
         splitStyles: splitStyles,
         splitSections: splitSections,
         webLinks: webLinks,
+        foldRepeats: foldRepeats,
       ),
     );
     if (platforms != null) {

@@ -139,17 +139,19 @@ Emitted emitPages(List<Page> pages, String dir, Options options) {
       sharedStyles.freeze();
     }
     sharedComponents = SharedComponents(sharedStyleNames: sharedStyles?.promotedNames ?? const {});
-    var interactCount = 0, focusWithinCount = 0, focusStateCount = 0, unfocusCount = 0;
+    var interactCount = 0, focusWithinCount = 0, focusStateCount = 0, keyframeDriverCount = 0, unfocusCount = 0;
     for (final e in emitters) {
       if (e.usesInteractHelper) interactCount++;
       if (e.usesFocusWithinHelper) focusWithinCount++;
       if (e.usesFocusStateHelper) focusStateCount++;
+      if (e.usesKeyframeDriverHelper) keyframeDriverCount++;
       if (e.usesUnfocusHelper) unfocusCount++;
     }
     sharedComponents
       ..shareInteract = interactCount >= 2
       ..shareFocusWithin = focusWithinCount >= 2
       ..shareFocusState = focusStateCount >= 2
+      ..shareKeyframeDriver = keyframeDriverCount >= 1
       ..shareUnfocus = unfocusCount >= 2;
     for (final e in emitters) {
       e.sharedComponents = sharedComponents;

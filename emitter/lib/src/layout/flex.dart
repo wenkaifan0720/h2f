@@ -1245,7 +1245,7 @@ extension _Flex on Emitter {
               if (pk is Node || (pk as Run).text.trim().isNotEmpty) pk,
           ],
           _gap(n.parent!['column-gap']),
-          maxLimit: 320.0,
+          maxLimit: _ancestorRoomW(n.parent!, allowRootFloor: true, bandFloor: true) ?? 320.0,
         );
     final inlineFlexNatural = !options.referenceOnly &&
         !knownW &&
@@ -1301,7 +1301,7 @@ extension _Flex on Emitter {
       ];
       if ((hasGrow || hasAutoH) && shrinkIdx.isNotEmpty) {
         final nBox = _bb(n, 'width', horizontal: true);
-        final ancRoom = (nBox != null && nBox.isPx) ? nBox.px : _ancestorRoomW(n, allowRootFloor: true);
+        final ancRoom = (nBox != null && nBox.isPx) ? nBox.px : _ancestorRoomW(n, allowRootFloor: true, bandFloor: true);
         final nonGrowItems = [
           for (var i = 0; i < items.length; i++)
             if (kinds[i] != _Along.grows) items[i],
@@ -1311,7 +1311,8 @@ extension _Flex on Emitter {
               n,
               nonGrowItems,
               gap,
-              maxLimit: ancRoom - (_padding(n) + _border(n)).h - gap * (items.length - nonGrowItems.length) - 16,
+              maxLimit:
+                  ancRoom - (_padding(n) + _border(n)).h - gap * (items.length - nonGrowItems.length) - (hasGrow ? 16 : 4),
             );
         for (final i in shrinkIdx) {
           if ((isShort(items[i]) && (!explicitShrink(items[i]) || roomFitsAll)) ||
@@ -1324,7 +1325,7 @@ extension _Flex on Emitter {
         if (nonShort.length == 1) {
           final keep = nonShort.single;
           final nBox = _bb(n, 'width', horizontal: true);
-          final ancRoom = (nBox != null && nBox.isPx) ? nBox.px : _ancestorRoomW(n, allowRootFloor: true);
+          final ancRoom = (nBox != null && nBox.isPx) ? nBox.px : _ancestorRoomW(n, allowRootFloor: true, bandFloor: true);
           final keepItem = items[keep];
           final keepLeast = keepItem is Run
               ? _longestWord(keepItem.text, t)
@@ -1361,7 +1362,7 @@ extension _Flex on Emitter {
             }
           }
           final nBox = _bb(n, 'width', horizontal: true);
-          final ancRoom = (nBox != null && nBox.isPx) ? nBox.px : _ancestorRoomW(n, allowRootFloor: true);
+          final ancRoom = (nBox != null && nBox.isPx) ? nBox.px : _ancestorRoomW(n, allowRootFloor: true, bandFloor: true);
           final keepItem = items[keep];
           final keepLeast = keepItem is Run
               ? _longestWord(keepItem.text, t)
@@ -1462,7 +1463,7 @@ extension _Flex on Emitter {
       }
       final nBox = _bb(n, 'width', horizontal: true);
       final nFrameH = (_padding(n) + _border(n)).h;
-      final ancW = (nBox != null && nBox.isPx) ? nBox.px : _ancestorRoomW(n, allowRootFloor: true);
+      final ancW = (nBox != null && nBox.isPx) ? nBox.px : _ancestorRoomW(n, allowRootFloor: true, bandFloor: true);
       final availRoom = (ancW ?? 280.0) - nFrameH;
       var used = selfLeast + gap * (items.length - 1);
       var allOtherShort = !options.referenceOnly &&
@@ -1559,7 +1560,7 @@ extension _Flex on Emitter {
       final nFrameH = (_padding(n) + _border(n)).h;
       final ancW = (nBox != null && nBox.isPx)
           ? null
-          : _ancestorRoomW(n, allowRootFloor: !options.referenceOnly);
+          : _ancestorRoomW(n, allowRootFloor: !options.referenceOnly, bandFloor: !options.referenceOnly);
       final rowRoomW = (nBox != null && nBox.isPx)
           ? nBox.px - nFrameH
           : (ancW != null ? ancW - nFrameH : null);
@@ -1863,8 +1864,14 @@ extension _Flex on Emitter {
     if (items.length > (allFixedPx ? 12 : 8)) return false;
     final box = _bb(n, 'width', horizontal: true);
     double limit;
+    final ancRoom = (!options.referenceOnly && !(box != null && box.isPx))
+        ? _ancestorRoomW(n, allowRootFloor: true, bandFloor: true)
+        : null;
     if (box != null && box.isPx) {
       limit = box.px - (_padding(n) + _border(n)).h;
+      if (maxLimit != null) limit = math.min(limit, maxLimit);
+    } else if (ancRoom != null) {
+      limit = ancRoom - (_padding(n) + _border(n)).h;
       if (maxLimit != null) limit = math.min(limit, maxLimit);
     } else {
       final selfChrome =
@@ -1993,7 +2000,7 @@ extension _Flex on Emitter {
         final len = k.text.trim().length;
         if (len > 40) return false;
         final fs = px((n.text ?? _inheritedText(n))['font-size']) ?? 14;
-        used += len * fs * 0.64;
+        used += len * fs * 0.60;
         if (used > limit) return false;
         continue;
       }
@@ -2331,12 +2338,13 @@ extension _Flex on Emitter {
   }
 
   /// Definite inner width available to [n] from its nearest fixed-px ancestor
-  /// (subtracting intermediate padding, borders, margins, and fixed-width row
-  /// siblings), capping `page.root` at 375px for mobile safety. Returns null
-  /// across grids or rows with non-fixed siblings.
+  /// (subtracting intermediate padding, borders, margins, fixed-width row
+  /// siblings, and definite `px`/`fr` CSS Grid column tracks), capping
+  /// `page.root` at 375px (or the active band floor when [bandFloor] is set).
+  /// Tracks the exact affine transform `avail = ancestorInnerW * scale - offset`.
   double? _ancestorRoomW(Node n, {bool allowRootFloor = false, bool bandFloor = false}) {
-    var subtract = _pxOf(n, 'margin-left') + _pxOf(n, 'margin-right');
-    var divisor = 1;
+    var scale = 1.0;
+    var offset = _pxOf(n, 'margin-left') + _pxOf(n, 'margin-right');
     double? cap;
     for (var cur = n, p = n.parent; p != null; cur = p, p = p.parent) {
       final pos = cur['position'];
@@ -2345,7 +2353,7 @@ extension _Flex on Emitter {
         final l = parseLen(cur['left']), r = parseLen(cur['right']);
         if (l == null || !l.isPx || r == null || !r.isPx) return null;
         if (!identical(p, page.root) && !_isPositioned(p)) return null;
-        subtract += l.px + r.px;
+        offset += (l.px + r.px) * scale;
       }
       final pd = _display(p);
       if (pd == 'table-cell' || pd == 'table' || pd == 'inline-table') {
@@ -2355,17 +2363,93 @@ extension _Flex on Emitter {
       if (pd == 'grid' || pd == 'inline-grid') {
         final gtc = (p['grid-template-columns'] ?? 'none').trim();
         final tracks = _Grid._plainGridTracks(gtc, allowSingle: true);
-        final singleCol = const {'none', 'auto', '1fr', 'minmax(0px, 1fr)', 'minmax(0, 1fr)'}.contains(gtc) ||
+        final cs = (cur['grid-column-start'] ?? 'auto').trim();
+        final ce = (cur['grid-column-end'] ?? 'auto').trim();
+        final fullSpan = cs == '1' && ce == '-1';
+        final singleCol = fullSpan ||
+            const {'none', 'auto', '1fr', 'minmax(0px, 1fr)', 'minmax(0, 1fr)'}.contains(gtc) ||
             (tracks != null && tracks.length == 1 && tracks.single.kind == 'fr');
-        final equalFr = tracks != null &&
-            tracks.length >= 2 &&
-            tracks.length <= 4 &&
-            tracks.every((t) => t.kind == 'fr' && (t.val - tracks.first.val).abs() < 0.01);
-        if (equalFr && (cur['grid-column-start'] ?? 'auto') == 'auto' && (cur['grid-column-end'] ?? 'auto') == 'auto') {
-          subtract += _gap(p['column-gap']) * (tracks.length - 1);
-          divisor *= tracks.length;
-        } else if (!singleCol) {
-          return null;
+        if (!singleCol) {
+          if (tracks == null || tracks.isEmpty || !tracks.every((t) => t.kind == 'px' || t.kind == 'fr')) {
+            return null;
+          }
+          final colGap = _gap(p['column-gap']);
+          final equalFr = tracks.length >= 2 &&
+              tracks.length <= 6 &&
+              tracks.every((t) => t.kind == 'fr' && (t.val - tracks.first.val).abs() < 0.01);
+          int? curCol;
+          if (equalFr && cs == 'auto' && ce == 'auto') {
+            curCol = 0;
+          } else if (!options.referenceOnly && (p['grid-auto-flow'] ?? 'row').trim().startsWith('row')) {
+            // Walk in-flow grid items up to `cur` when placement is simple row auto-flow.
+            var col = 0;
+            var ok = true;
+            for (final k in _inFlow(p)) {
+              if (k is Run) {
+                if (k.text.trim().isNotEmpty) {
+                  ok = false;
+                  break;
+                }
+                continue;
+              }
+              final item = k as Node;
+              if ((item['grid-row-start'] ?? 'auto') != 'auto' || (item['grid-row-end'] ?? 'auto') != 'auto') {
+                ok = false;
+                break;
+              }
+              final ics = (item['grid-column-start'] ?? 'auto').trim();
+              final ice = (item['grid-column-end'] ?? 'auto').trim();
+              int itemCol;
+              if (ics == '1' && ice == '-1') {
+                if (identical(item, cur)) {
+                  ok = false;
+                  break;
+                }
+                col = 0;
+                continue;
+              } else if (ics == 'auto' && ice == 'auto') {
+                itemCol = col;
+                col = (col + 1) % tracks.length;
+              } else {
+                final sIdx = int.tryParse(ics);
+                final eIdx = int.tryParse(ice);
+                if (sIdx != null &&
+                    sIdx >= 1 &&
+                    sIdx <= tracks.length &&
+                    (ice == 'auto' || ice == 'span 1' || eIdx == sIdx + 1)) {
+                  itemCol = sIdx - 1;
+                  col = sIdx % tracks.length;
+                } else {
+                  ok = false;
+                  break;
+                }
+              }
+              if (identical(item, cur)) {
+                curCol = itemCol;
+                break;
+              }
+            }
+            if (!ok) curCol = null;
+          }
+          if (curCol == null) return null;
+          final tr = tracks[curCol];
+          if (tr.kind == 'px') {
+            var avail = tr.val * scale - offset;
+            if (cap != null) avail = math.min(avail, cap);
+            return avail > 0 ? avail : null;
+          }
+          var totalFr = 0.0;
+          var fixedPx = colGap * (tracks.length - 1);
+          for (final t in tracks) {
+            if (t.kind == 'fr') {
+              totalFr += t.val;
+            } else if (t.kind == 'px') {
+              fixedPx += t.val;
+            }
+          }
+          if (totalFr <= 0) return null;
+          scale *= tr.val / totalFr;
+          offset += fixedPx * scale;
         }
       }
       if ((pd == 'flex' || pd == 'inline-flex') && !_columnFlex(p)) {
@@ -2384,14 +2468,14 @@ extension _Flex on Emitter {
             if (spx == null) return null;
             fixedSibs += spx + _pxOf(s, 'margin-left') + _pxOf(s, 'margin-right');
           }
-          subtract += fixedSibs + pGap;
+          offset += (fixedSibs + pGap) * scale;
         }
       }
       final pFrame = (_padding(p) + _border(p)).h;
       final pMaxW = parseLen(p['max-width']);
       if (pMaxW != null && !pMaxW.isAuto && pMaxW.keyword != 'none') {
         if (pMaxW.isPx) {
-          final c = pMaxW.px - pFrame - subtract;
+          final c = (pMaxW.px - pFrame) * scale - offset;
           cap = cap == null ? c : math.min(cap, c);
         } else if (!(pMaxW.share == 1 && pMaxW.px == 0 && !pMaxW.viewport)) {
           return null;
@@ -2405,20 +2489,20 @@ extension _Flex on Emitter {
           final idx = bs.lastIndexWhere((b) => b <= page.width);
           if (idx > 0) floorW = bs[idx].toDouble();
         }
-        var avail = (floorW - pFrame - subtract) / divisor;
+        var avail = (floorW - pFrame) * scale - offset;
         if (cap != null) avail = math.min(avail, cap);
         return avail > 0 ? avail : null;
       }
       final pw = _bb(p, 'width', horizontal: true);
       if (pw != null && pw.isPx) {
-        var avail = (pw.px - pFrame - subtract) / divisor;
+        var avail = (pw.px - pFrame) * scale - offset;
         if (cap != null) avail = math.min(avail, cap);
         return avail > 0 ? avail : null;
       }
       if (pw != null && !pw.isAuto && !(pw.share == 1 && pw.px == 0 && !pw.viewport)) {
         return null;
       }
-      subtract += pFrame + _pxOf(p, 'margin-left') + _pxOf(p, 'margin-right');
+      offset += (pFrame + _pxOf(p, 'margin-left') + _pxOf(p, 'margin-right')) * scale;
     }
     return null;
   }
@@ -2431,7 +2515,7 @@ extension _Flex on Emitter {
     if (box != null && box.isPx) {
       room = box.px - (_padding(n) + _border(n)).h;
     } else if (!options.referenceOnly) {
-      final anc = _ancestorRoomW(n, allowRootFloor: true);
+      final anc = _ancestorRoomW(n, allowRootFloor: true, bandFloor: true);
       if (anc == null) return false;
       room = anc - (_padding(n) + _border(n)).h;
     } else {

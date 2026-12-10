@@ -5961,6 +5961,28 @@ extension _LocalStatefulWidgets on Emitter {
         }
 
         // Remove `deadParams` from every `Call(d.name, ...)` across `_tree` and `_defs`.
+        final droppedDataLists = <String>{};
+        bool usesBinder(X node, String binder) {
+          final rx = RegExp('\\b${RegExp.escape(binder)}\\b');
+          bool walk(X x) => switch (x) {
+            Lit l => rx.hasMatch(l.code),
+            Param p => rx.hasMatch(p.name),
+            Ref r => walk(r.call ?? r.body),
+            Sel s => walk(s.flag) || walk(s.on) || walk(s.off),
+            Call c => c.pos.any(walk) || c.named.values.any(walk),
+            ListX l => l.items.any(walk),
+            Named nm => walk(nm.inner),
+            Fn fn => walk(fn.body),
+            Then t => walk(t.target) || rx.hasMatch(t.suffix),
+            Pick p => p.runs.any((r) => walk(r.$2)),
+            Cond c => rx.hasMatch(c.test) || walk(c.item),
+            ForX fx => (fx.data != null && walk(fx.data!)) || (fx.binder != binder && walk(fx.body)),
+            RecordX r => r.fields.any((f) => walk(f.$2)),
+            Tap _ || Tok _ => false,
+          };
+          return walk(node);
+        }
+
         final stripMemo = Map<X, X>.identity();
         X stripCalls(X x, ForX? curLoop, Set<String>? inlineDrop) {
           if (curLoop == null) {
@@ -5981,6 +6003,18 @@ extension _LocalStatefulWidgets on Emitter {
               final childDrop = <String>{};
               final nextBody = stripCalls(f.body, f, childDrop);
               X? nextData = f.data == null ? null : stripCalls(f.data!, curLoop, inlineDrop);
+              if (f.count == null && !usesBinder(nextBody, f.binder)) {
+                if (nextData is TypedListX) {
+                  return ForX.repeat(nextData.items.length, nextBody);
+                }
+                if (nextData is Lit) {
+                  final dd = dataByName[nextData.code];
+                  if (dd != null) {
+                    droppedDataLists.add(dd.name);
+                    return ForX.repeat(dd.items.length, nextBody);
+                  }
+                }
+              }
               if (childDrop.isNotEmpty && nextData is TypedListX && nextData.items.every((it) => it is RecordX)) {
                 final pruned = pruneRecordList(nextData.elementType, nextData.items, childDrop);
                 if (pruned != null) nextData = TypedListX(pruned.$1, pruned.$2);
@@ -6055,6 +6089,59 @@ extension _LocalStatefulWidgets on Emitter {
         if (_tree != null) _tree = stripCalls(_tree!, null, null);
         for (final other in _defs) {
           other.body = stripCalls(other.body, null, null);
+        }
+        if (droppedDataLists.isNotEmpty) {
+          final stillUsed = <String>{};
+          void collectUsed(X x) {
+            switch (x) {
+              case Lit l when droppedDataLists.contains(l.code):
+                stillUsed.add(l.code);
+              case Ref r:
+                collectUsed(r.call ?? r.body);
+              case Sel s:
+                collectUsed(s.flag);
+                collectUsed(s.on);
+                collectUsed(s.off);
+              case Call c:
+                for (final p in c.pos) {
+                  collectUsed(p);
+                }
+                for (final v in c.named.values) {
+                  collectUsed(v);
+                }
+              case ListX l:
+                for (final i in l.items) {
+                  collectUsed(i);
+                }
+              case Named nm:
+                collectUsed(nm.inner);
+              case Fn fn:
+                collectUsed(fn.body);
+              case Then t:
+                collectUsed(t.target);
+              case Pick p:
+                for (final (_, v) in p.runs) {
+                  collectUsed(v);
+                }
+              case Cond c:
+                collectUsed(c.item);
+              case ForX fx:
+                if (fx.data != null) collectUsed(fx.data!);
+                collectUsed(fx.body);
+              case RecordX r:
+                for (final (_, v) in r.fields) {
+                  collectUsed(v);
+                }
+              case Lit _ || Param _ || Tap _ || Tok _:
+                break;
+            }
+          }
+
+          if (_tree != null) collectUsed(_tree!);
+          for (final other in _defs) {
+            collectUsed(other.body);
+          }
+          _dataDecls.removeWhere((dd) => droppedDataLists.contains(dd.name) && !stillUsed.contains(dd.name));
         }
       }
 

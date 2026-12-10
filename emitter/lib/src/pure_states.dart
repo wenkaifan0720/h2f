@@ -5191,7 +5191,6 @@ extension _PureStates on Emitter {
     final isReverse = spec.direction == 'reverse' || spec.direction == 'alternate-reverse';
     final isAlternate = spec.direction == 'alternate' || spec.direction == 'alternate-reverse';
     final hasDelay = spec.delay > 0;
-    final needsStatusListener = !isInfinite && spec.iterations > 1;
     final initVal = isReverse ? '1.0' : '0.0';
     final restVal = switch (spec.fill) {
       'forwards' || 'both' => isReverse ? '0.0' : '1.0',
@@ -5209,8 +5208,8 @@ extension _PureStates on Emitter {
       'context',
       for (final tr in def.tracks)
         inferTween(tr.values).type == 'Color?'
-            ? '(${tr.field}.evaluate(_controller) ?? ${renderVal(tr.base)})'
-            : '${tr.field}.evaluate(_controller)',
+            ? '(${tr.field}.evaluate(anim) ?? ${renderVal(tr.base)})'
+            : '${tr.field}.evaluate(anim)',
     ];
 
     final ctorParams = <String>[
@@ -5224,118 +5223,62 @@ extension _PureStates on Emitter {
       if (!def.usesBuilder && def.hasChild) '  final Widget child;',
     ];
 
-    final startBody = <String>[
-      if (def.hasDynamicPause) '    if (widget.paused) return;',
-      if (!def.hasDynamicPause && spec.pausedAtRest) '    return;',
-      if (isInfinite)
-        '    _controller.repeat(reverse: $isAlternate);'
-      else if (spec.iterations == 1)
-        isReverse ? '    _controller.reverse(from: 1.0);' : '    _controller.forward();'
-      else ...[
-        '    _remaining = ${spec.iterations.ceil()};',
-        if (isReverse) '    _controller.reverse(from: 1.0);' else '    _controller.forward();',
-      ],
-    ];
-
     final resolvedBody = def.usesBuilder ? def.builderBody : resolveKfColors(def.builderBody);
-    final builderCode = def.usesBuilder
-        ? 'widget.builder(${evalArgs.join(', ')})'
-        : renderVal(resolvedBody);
-    final codeForDeps = def.usesBuilder ? '${tweenDecls.join('\n')}\n$builderCode' : builderCode;
+    final rawBuilderCode = def.usesBuilder
+        ? 'builder(${evalArgs.join(', ')})'
+        : renderVal(resolvedBody).replaceAll(RegExp(r'\b_controller\b'), 'anim');
+    final codeForDeps = def.usesBuilder ? '${tweenDecls.join('\n')}\n$rawBuilderCode' : rawBuilderCode;
     final needsSize = RegExp(r'\bsize\.').hasMatch(codeForDeps);
     final needsColors = screenVars.usedThemed.isNotEmpty && RegExp(r'\bcolors\.').hasMatch(codeForDeps);
     final colorsExpr = sheet != null ? 'styles.${screenVars.colorsClass}.of(context)' : '${screenVars.colorsClass}.of(context)';
 
+    final staticTweens = <String>[];
+    final buildTweens = <String>[];
+    var builderCode = rawBuilderCode;
+    for (final d in tweenDecls) {
+      final rhs = d.replaceFirst(RegExp(r'^\s*late final '), '');
+      if (RegExp(r'\b(context|colors|size)\b').hasMatch(rhs)) {
+        final m = RegExp(r'^(_[A-Za-z0-9_]+)\s*=').firstMatch(rhs);
+        if (m != null) {
+          final oldName = m[1]!;
+          final localName = '${oldName.substring(1)}Tween';
+          buildTweens.add('    final $localName =${rhs.substring(oldName.length + 2)}');
+          builderCode = builderCode.replaceAll(RegExp('\\b${RegExp.escape(oldName)}\\b'), localName);
+        } else {
+          buildTweens.add('    final $rhs');
+        }
+      } else {
+        staticTweens.add('  static final $rhs');
+      }
+    }
+
+    final driverArgs = <String>[
+      '      duration: const Duration(milliseconds: ${spec.ms <= 0 ? 1 : spec.ms}),',
+      if (hasDelay) '      delay: const Duration(milliseconds: ${spec.delay}),',
+      if (!isInfinite) '      iterations: ${spec.iterations.ceil()},',
+      if (isReverse) '      reverse: true,',
+      if (isAlternate) '      alternate: true,',
+      if (def.hasDynamicPause) '      paused: paused,' else if (spec.pausedAtRest) '      paused: true,',
+      if (restVal != '0.0') '      restValue: $restVal,',
+      if (def.hasChild) '      child: child,',
+      '      builder: (context, anim, child) => $builderCode,',
+    ];
+
     return [
-      'class ${def.cls} extends StatefulWidget {',
+      'class ${def.cls} extends StatelessWidget {',
       '  const ${def.cls}(${ctorParams.isEmpty ? '' : '{${ctorParams.join(', ')}}'});',
       if (fields.isNotEmpty) '',
       ...fields,
-      '',
-      '  @override',
-      '  State<${def.cls}> createState() => ${def.stateCls}();',
-      '}',
-      '',
-      'class ${def.stateCls} extends State<${def.cls}> with SingleTickerProviderStateMixin {',
-      '  late final AnimationController _controller;',
-      if (hasDelay) '  Timer? _delayTimer;',
-      if (needsStatusListener) '  var _remaining = ${spec.iterations.ceil()};',
-      '  var _started = false;',
-      ...tweenDecls,
-      '',
-      '  @override',
-      '  void initState() {',
-      '    super.initState();',
-      '    _controller = AnimationController(',
-      '      vsync: this,',
-      '      duration: const Duration(milliseconds: ${spec.ms <= 0 ? 1 : spec.ms}),',
-      '      value: $initVal,',
-      '    );',
-      if (needsStatusListener) ...[
-        '    _controller.addStatusListener((status) {',
-        '      if (status != AnimationStatus.completed && status != AnimationStatus.dismissed) return;',
-        '      if (--_remaining <= 0) return;',
-        if (isAlternate)
-          '      if (status == AnimationStatus.completed) { _controller.reverse(); } else { _controller.forward(); }'
-        else if (isReverse)
-          '      _controller.reverse(from: 1.0);'
-        else
-          '      _controller.forward(from: 0.0);',
-        '    });',
-      ],
-      '  }',
-      '',
-      '  void _start() {',
-      ...startBody,
-      '  }',
-      '',
-      '  @override',
-      '  void didChangeDependencies() {',
-      '    super.didChangeDependencies();',
-      '    if (MediaQuery.disableAnimationsOf(context)) {',
-      if (hasDelay) '      _delayTimer?.cancel();',
-      '      _controller.stop();',
-      '      _controller.value = $restVal;',
-      '      return;',
-      '    }',
-      '    if (_started) return;',
-      '    _started = true;',
-      if (hasDelay) ...[
-        '    _delayTimer = Timer(const Duration(milliseconds: ${spec.delay}), () {',
-        '      if (mounted) _start();',
-        '    });',
-      ] else
-        '    _start();',
-      '  }',
-      if (def.hasDynamicPause) ...[
-        '',
-        '  @override',
-        '  void didUpdateWidget(covariant ${def.cls} oldWidget) {',
-        '    super.didUpdateWidget(oldWidget);',
-        '    if (widget.paused == oldWidget.paused) return;',
-        '    if (widget.paused) {',
-        '      _controller.stop(canceled: false);',
-        '    } else if (!MediaQuery.disableAnimationsOf(context)) {',
-        '      _start();',
-        '    }',
-        '  }',
-      ],
-      '',
-      '  @override',
-      '  void dispose() {',
-      if (hasDelay) '    _delayTimer?.cancel();',
-      '    _controller.dispose();',
-      '    super.dispose();',
-      '  }',
+      if (staticTweens.isNotEmpty) '',
+      ...staticTweens,
       '',
       '  @override',
       '  Widget build(BuildContext context) {',
       if (needsSize) '    final size = MediaQuery.sizeOf(context);',
       if (needsColors) '    final colors = $colorsExpr;',
-      '    return AnimatedBuilder(',
-      '      animation: _controller,',
-      if (def.hasChild) '      child: widget.child,',
-      '      builder: (context, child) => $builderCode,',
+      ...buildTweens,
+      '    return _KeyframeDriver(',
+      ...driverArgs,
       '    );',
       '  }',
       '}',

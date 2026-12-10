@@ -325,6 +325,7 @@ class Emitter {
   bool get usesInteractHelper => _usesInteractHelper;
   bool get usesFocusWithinHelper => _usesFocusWithinHelper;
   bool get usesFocusStateHelper => _usesFocusStateHelper;
+  bool get usesKeyframeDriverHelper => _animWidgetDefs.isNotEmpty;
 
   /// The page's svg markup, each once, as `const _svg<n>` at the end of
   /// the file.
@@ -422,6 +423,7 @@ class Emitter {
       }
       _phase('stateful widgets', _lowerLocalStatefulWidgets);
       _phase('pure states', _eliminateCssStates);
+      _simplifyDeadLoops();
       if (!options.keys && !options.referenceOnly) {
         _collapseHoverPressWidgets();
         _factorDarkStateBranches();
@@ -780,6 +782,7 @@ class Emitter {
     final shareInteract = sc != null && sc.shareInteract && _usesInteractHelper;
     final shareFocusWithin = sc != null && sc.shareFocusWithin && _usesFocusWithinHelper;
     final shareFocusState = sc != null && sc.shareFocusState && _usesFocusStateHelper;
+    final shareKeyframeDriver = sc != null && sc.shareKeyframeDriver && animDefs.isNotEmpty;
     final shareUnfocus = sc != null && sc.shareUnfocus && useUnfocusHelper;
     String rewriteSharedHelpers(String s) {
       var out = s;
@@ -787,10 +790,11 @@ class Emitter {
       if (shareInteract) out = out.replaceAll('_Interact(', 'Interact(');
       if (shareFocusWithin) out = out.replaceAll('_FocusWithin(', 'FocusWithin(');
       if (shareFocusState) out = out.replaceAll('_FocusState(', 'FocusState(');
+      if (shareKeyframeDriver) out = out.replaceAll('_KeyframeDriver(', 'KeyframeDriver(');
       return out;
     }
 
-    if (useUnfocusHelper || shareInteract || shareFocusWithin || shareFocusState) {
+    if (useUnfocusHelper || shareInteract || shareFocusWithin || shareFocusState || shareKeyframeDriver) {
       body = rewriteSharedHelpers(body);
       hoistedWithSize = [for (final s in hoistedWithSize) rewriteSharedHelpers(s)];
       defs = [for (final s in defs) rewriteSharedHelpers(s)];
@@ -836,6 +840,7 @@ class Emitter {
         (_usesInteractHelper && !shareInteract) ||
         (_usesFocusWithinHelper && !shareFocusWithin) ||
         (_usesFocusStateHelper && !shareFocusState) ||
+        (animDefs.isNotEmpty && !shareKeyframeDriver) ||
         (useUnfocusHelper && !shareUnfocus);
     final splitIntoDir = options.splitSections &&
         tokens.frozen &&
@@ -891,6 +896,7 @@ class Emitter {
             ((shareInteract && allParts.any((s) => s.contains('Interact('))) ||
                 (shareFocusWithin && allParts.any((s) => s.contains('FocusWithin('))) ||
                 (shareFocusState && allParts.any((s) => s.contains('FocusState('))) ||
+                (shareKeyframeDriver && allParts.any((s) => s.contains('KeyframeDriver('))) ||
                 (shareUnfocus && allParts.any((s) => s.contains('unfocus();'))) ||
                 promotedComponents.values.any((p) => allParts.any((s) => RegExp('\\b${RegExp.escape(p)}\\b').hasMatch(s)))));
     usesNavigation =
@@ -964,12 +970,16 @@ class Emitter {
       wrappedReturn = 'FormOverlay(child: $wrappedReturn)';
     }
     final screenUsesPictures = allParts.any((s) => s.contains('pictures('));
-    final screenUsesAsync = _usesAsyncImport || allParts.any((s) => RegExp(r'\bTimer\(').hasMatch(s));
+    final screenUsesAsync =
+        _usesAsyncImport ||
+        (animDefs.isNotEmpty && !shareKeyframeDriver) ||
+        allParts.any((s) => RegExp(r'\bTimer\(').hasMatch(s));
     final screenUsesServices = _usesServicesImport || allParts.any((s) => s.contains('LogicalKeyboardKey.'));
     final screenImportsTokens =
         screenUsesTokens || screenUsesPictures || screenUsesDark || screenUsesViewport || screenUsesBp;
     final screenStateClass = '_${screenClass}State';
     final helperDecls = <String>[
+      if (animDefs.isNotEmpty && !shareKeyframeDriver) _keyframeDriverSource,
       if (_usesInteractHelper && !shareInteract) _interactHelperSource,
       if (_usesFocusWithinHelper && !shareFocusWithin) _focusWithinHelperSource,
       if (_usesFocusStateHelper && !shareFocusState) _focusStateHelperSource,
@@ -6927,7 +6937,9 @@ class Emitter {
     if (x is Tok) return _staticBorderExpr(x.value);
     if (x is Lit && x.code == 'null') return (0.0, 0.0, 0.0, 0.0);
     if (x is Call) {
-      if (x.name == 'Border.fromBorderSide' && x.pos.length == 1 && x.named.isEmpty) {
+      if ((x.name == 'Border.fromBorderSide' || x.name == 'DashedBorder.fromBorderSide') &&
+          x.pos.length == 1 &&
+          x.named.isEmpty) {
         final w = _staticBorderSideWidth(x.pos.single);
         return w == null ? null : (w, w, w, w);
       }
@@ -6935,7 +6947,7 @@ class Emitter {
         final w = x.named.containsKey('width') ? _staticNum(x.named['width']) : 1.0;
         return w == null ? null : (w, w, w, w);
       }
-      if (x.name == 'Border' &&
+      if ((x.name == 'Border' || x.name == 'DashedBorder') &&
           x.pos.isEmpty &&
           x.named.keys.every((k) => k == 'left' || k == 'top' || k == 'right' || k == 'bottom')) {
         final l = _staticBorderSideWidth(x.named['left']);
@@ -7045,17 +7057,43 @@ class Emitter {
 
   Call _fuseContainer(Call c, {bool peelInlineRefs = false}) {
     if (options.referenceOnly || c.pos.isNotEmpty) return c;
-    final rawInner = c.named['child'];
     // Peel through an internal un-extracted `...Body` Ref sitting between
     // `_decorated` and `_pad` (emitter.dart:1275), or any inline (un-extracted)
     // Ref during the final post-extraction sweep.
-    var inner = rawInner;
-    while (inner is Ref &&
-        ((peelInlineRefs && inner.call == null) || (!inner.forced && !inner.extractable))) {
-      inner = inner.body;
+    X? peel(X? x) {
+      var cur = x;
+      while (cur is Ref &&
+          ((peelInlineRefs && cur.call == null) || (!cur.forced && !cur.extractable))) {
+        cur = cur.body;
+      }
+      return cur;
     }
-    if (inner is! Call || inner.pos.isNotEmpty || inner.named['key'] != null) return c;
+
+    final inner = peel(c.named['child']);
+    if (inner is! Call || inner.named['key'] != null) return c;
     final key = c.named['key'];
+    // Fuse `SizedBox(width: W, height: H, child: SvgPicture.string(svg, ...))` into
+    // `SvgPicture.string(svg, width: W, height: H, ...)` when finite dimensions aren't already set.
+    if (c.name == 'SizedBox' &&
+        (c.named['width'] != null || c.named['height'] != null) &&
+        c.named.keys.every((k) => k == 'width' || k == 'height' || k == 'child' || k == 'key') &&
+        inner.name == 'SvgPicture.string' &&
+        inner.pos.length == 1 &&
+        inner.named['width'] == null &&
+        inner.named['height'] == null) {
+      return Call(
+        'SvgPicture.string',
+        pos: inner.pos,
+        named: {
+          if (key != null) 'key': key,
+          if (c.named['width'] != null) 'width': c.named['width']!,
+          if (c.named['height'] != null) 'height': c.named['height']!,
+          ...inner.named,
+        },
+        ctorConst: inner.ctorConst,
+      )..why = c.why ?? inner.why;
+    }
+    if (inner.pos.isNotEmpty) return c;
     if (c.name == 'DecoratedBox' &&
         c.named['position'] == null &&
         c.named.keys.every((k) => k == 'decoration' || k == 'child' || k == 'key')) {
@@ -7186,6 +7224,21 @@ class Emitter {
         (c.named['width'] != null || c.named['height'] != null) &&
         c.named.keys.every((k) => k == 'width' || k == 'height' || k == 'child' || k == 'key')) {
       final w = c.named['width'], h = c.named['height'];
+      if (inner.name == 'SizedBox' &&
+          inner.named.keys.every((k) => k == 'width' || k == 'height' || k == 'child') &&
+          (w == null || inner.named['width'] == null || _same(w, inner.named['width'])) &&
+          (h == null || inner.named['height'] == null || _same(h, inner.named['height']))) {
+        return Call(
+          'SizedBox',
+          named: {
+            if (key != null) 'key': key,
+            if ((w ?? inner.named['width']) case final mw?) 'width': mw,
+            if ((h ?? inner.named['height']) case final mh?) 'height': mh,
+            if (inner.named['child'] != null) 'child': inner.named['child'],
+          },
+          ctorConst: c.ctorConst && inner.ctorConst,
+        )..why = c.why ?? inner.why;
+      }
       if (inner.name == 'Container' &&
           inner.named['width'] == null &&
           inner.named['height'] == null &&
@@ -7220,6 +7273,57 @@ class Emitter {
             },
             ctorConst: false,
           )..why = c.why ?? inner.why;
+        }
+        // A tightly sized box (`width` + `height`) with a symmetric border and a
+        // centered `Align` child (`Alignment.center`) has the exact same box size
+        // and center point as `Container(width, height, alignment: .center, decoration)`.
+        if (w != null &&
+            h != null &&
+            bw != null &&
+            (bw.$1 - bw.$3).abs() < 1e-9 &&
+            (bw.$2 - bw.$4).abs() < 1e-9 &&
+            hasChild) {
+          final align = _plainAlign(peel(inner.named['child']));
+          final al = align?.alignment.render(true);
+          if (align != null && (al == 'Alignment.center' || al == '.center')) {
+            return Call(
+              'Container',
+              named: {
+                if (key != null) 'key': key,
+                'width': w,
+                'height': h,
+                'alignment': align.alignment,
+                'decoration': inner.named['decoration'],
+                'child': align.child,
+              },
+              ctorConst: false,
+            )..why = c.why ?? inner.why;
+          }
+        }
+        // Empty bordered box of fixed width & height (`SizedBox -> DecoratedBox -> Padding(bor)`
+        // with no child): `Container(width, height, decoration)` renders the exact same box.
+        if (w != null && h != null && bw != null && hasChild) {
+          final maybePad = peel(inner.named['child']);
+          if (maybePad is Call &&
+              maybePad.name == 'Padding' &&
+              maybePad.pos.isEmpty &&
+              maybePad.named['child'] == null &&
+              maybePad.named['key'] == null &&
+              maybePad.named.keys.every((k) => k == 'padding')) {
+            final sub = _subtractBorderFromInsets(maybePad.named['padding'], bw);
+            if (sub != null && sub.$2) {
+              return Call(
+                'Container',
+                named: {
+                  if (key != null) 'key': key,
+                  'width': w,
+                  'height': h,
+                  'decoration': inner.named['decoration'],
+                },
+                ctorConst: false,
+              )..why = c.why ?? inner.why;
+            }
+          }
         }
       }
       if (inner.name == 'ColoredBox' &&
@@ -7549,6 +7653,15 @@ class Emitter {
         }
       case 'SizedBox':
         if (c.named.keys.every((k) => k == 'child')) return child;
+      case 'IntrinsicWidth' || 'IntrinsicHeight':
+        if (c.named.keys.every((k) => k == 'child') &&
+            child is Call &&
+            child.name == c.name &&
+            child.pos.isEmpty &&
+            child.named['key'] == null &&
+            child.named.keys.every((k) => k == 'child')) {
+          return child;
+        }
       case 'DecoratedBox':
         if (c.named.keys.every((k) => k == 'decoration' || k == 'child')) {
           final d = c.named['decoration'];
@@ -9432,6 +9545,20 @@ class Emitter {
 
   /// What the page calls the element as one of a kind: its tag and class
   /// attribute, else its tag and layer-name. Null where it has neither.
+  String? _groupIdentity(Ref r) {
+    final id = _identity(r);
+    if (!options.sourceShapeOnly || id == null) return id;
+    final n = _refNode[r];
+    final cls = n?.attrs['class']?.trim().replaceAll(RegExp(r'\s+'), ' ');
+    if (n != null && cls != null && cls.contains(' ')) {
+      // Group modifier-class variants (`pill ok` vs `pill warn`, `card active` vs `card`)
+      // under their shared base class (`span.pill`, `div.card`); `sigOf` still requires
+      // identical widget structure before unifying.
+      return '${n.tag}.${cls.split(' ').first}';
+    }
+    return id;
+  }
+
   String? _identity(Ref r) {
     final n = _refNode[r];
     if (n == null) return null;
@@ -9743,7 +9870,7 @@ class Emitter {
     final idNodes = <String, Set<Node>>{};
     for (final r in _refs) {
       if (!r.extractable && !r.forced) continue;
-      if (_identity(r) case final id?) (idNodes[id] ??= Set.identity()).add(_refNode[r]!);
+      if (_groupIdentity(r) case final id?) (idNodes[id] ??= Set.identity()).add(_refNode[r]!);
     }
     final sigOf = Map<Ref, String>.identity();
     for (final (i, r) in _refs.indexed) {
@@ -9771,7 +9898,7 @@ class Emitter {
     // edit to a number moves no class and renames none.
     String skeleton(String k) => k.replaceAll(RegExp(r'\d+(\.\d+)?'), '#');
     bool named(Ref r) {
-      final id = _identity(r);
+      final id = _groupIdentity(r);
       return id != null && idNodes[id]!.length >= 2;
     }
 
@@ -9790,7 +9917,7 @@ class Emitter {
     final bucket = <String, String>{};
     for (final r in _refs) {
       if (!r.extractable && !r.forced) continue;
-      var id = _identity(r);
+      var id = _groupIdentity(r);
       if (!named(r)) {
         final shape = '~${skeleton(sigOf[r]!)}';
         final count = shapes[shape]!.length;
@@ -10927,6 +11054,35 @@ class Emitter {
     return null;
   }
 
+  static const _numericLeafRoleMap = {
+    'FractionallySizedBox.widthFactor': 'widthFactor',
+    'FractionallySizedBox.heightFactor': 'heightFactor',
+    'SizedBox.width': 'width',
+    'SizedBox.height': 'height',
+    'Container.width': 'width',
+    'Container.height': 'height',
+    'Positioned.left': 'left',
+    'Positioned.top': 'top',
+    'Positioned.right': 'right',
+    'Positioned.bottom': 'bottom',
+    'Positioned.width': 'width',
+    'Positioned.height': 'height',
+    'Opacity.opacity': 'opacity',
+    'Transform.rotate.angle': 'angle',
+    'FlexCell.mainSize': 'mainSize',
+    'FlexCell.crossSize': 'crossSize',
+    'TrackCell.width': 'width',
+    'TrackCell.height': 'height',
+  };
+
+  static const _insetLeafCtx = {
+    'Padding.padding',
+    'Container.padding',
+    'Container.margin',
+    'FlexCell.margin',
+    'FlexCell.frame',
+  };
+
   void _walk(X x, StringBuffer sig, List<_Leaf> leaves, String ctx, [List<(X, String)>? names]) {
     void leaf(X x, String key, String type, String role, {String? label}) {
       sig.write('¤');
@@ -10973,6 +11129,10 @@ class Emitter {
             (ctx == 'Compressible.natural' || ctx == 'Compressible.naturalHeight') &&
             double.tryParse(c) != null) {
           leaf(l, c, 'double', ctx == 'Compressible.natural' ? 'naturalWidth' : 'naturalHeight');
+        } else if (options.sourceShapeOnly && double.tryParse(c) != null && _numericLeafRoleMap.containsKey(ctx)) {
+          leaf(l, c, 'double', _numericLeafRoleMap[ctx]!);
+        } else if (options.sourceShapeOnly && c == 'EdgeInsets.zero' && _insetLeafCtx.contains(ctx)) {
+          leaf(l, '‹0,0,0,0›', 'EdgeInsets', ctx.endsWith('.margin') ? 'margin' : 'padding');
         } else if (ctx == 'StateOwner.localToggle' && (c == 'true' || c == 'false')) {
           leaf(l, c, 'bool', 'initialChecked');
         } else if (ctx == 'SvgPicture.string' && RegExp(r'^_svg\d+$').hasMatch(c)) {
@@ -10985,6 +11145,18 @@ class Emitter {
           leaf(t, t.key, 'Color', 'color');
         } else if (t.kind == 't' && t.key.startsWith('TextStyle(')) {
           leaf(t, t.key, 'TextStyle', 'style');
+        } else if (options.sourceShapeOnly &&
+            t.kind == 'p' &&
+            _insetLeafCtx.contains(ctx) &&
+            t.value is Call &&
+            _insetSides(t.value as Call) != null &&
+            t.value.k) {
+          leaf(
+            t,
+            '‹${_insetSides(t.value as Call)!.join(',')}›',
+            'EdgeInsets',
+            ctx.endsWith('.margin') ? 'margin' : 'padding',
+          );
         } else if (t.kind == 'd' || t.kind == 'p') {
           // A shared decoration or inset is its structure here: the colours
           // in it may differ between uses of one widget.
@@ -11026,9 +11198,13 @@ class Emitter {
       case Call c when options.sourceShapeOnly && c.name == 'Size' && ctx == 'SnappedPicture.natural' && c.k:
         leaf(c, _exprKey(c), 'Size', 'naturalSize');
       case Call c when _insetSides(c) != null:
-        // An inset by its sides, whichever constructor writes it: an edit
-        // to a side changes its numbers, never its shape.
-        sig.write('‹${_insetSides(c)!.join(',')}›');
+        if (options.sourceShapeOnly && c.k && _insetLeafCtx.contains(ctx)) {
+          leaf(c, '‹${_insetSides(c)!.join(',')}›', 'EdgeInsets', ctx.endsWith('.margin') ? 'margin' : 'padding');
+        } else {
+          // An inset by its sides, whichever constructor writes it: an edit
+          // to a side changes its numbers, never its shape.
+          sig.write('‹${_insetSides(c)!.join(',')}›');
+        }
       case Call c:
         final pushed = c.sourceNode is Node;
         if (pushed) _walkIn.add(c.sourceNode! as Node);
@@ -11944,6 +12120,115 @@ class Emitter {
   bool _usesFocusWithinHelper = false;
   bool _usesFocusStateHelper = false;
 
+  static const _keyframeDriverSource = '''
+class _KeyframeDriver extends StatefulWidget {
+  const _KeyframeDriver({
+    required this.duration,
+    this.delay = Duration.zero, // ignore: unused_element_parameter
+    this.iterations = -1, // ignore: unused_element_parameter
+    this.reverse = false, // ignore: unused_element_parameter
+    this.alternate = false, // ignore: unused_element_parameter
+    this.paused = false, // ignore: unused_element_parameter
+    this.restValue = 0.0, // ignore: unused_element_parameter
+    this.child, // ignore: unused_element_parameter
+    required this.builder,
+  });
+
+  final Duration duration;
+  final Duration delay;
+  final int iterations;
+  final bool reverse;
+  final bool alternate;
+  final bool paused;
+  final double restValue;
+  final Widget? child;
+  final Widget Function(BuildContext context, Animation<double> anim, Widget? child) builder;
+
+  @override
+  State<_KeyframeDriver> createState() => _KeyframeDriverState();
+}
+
+class _KeyframeDriverState extends State<_KeyframeDriver> with SingleTickerProviderStateMixin {
+  late final AnimationController _controller;
+  Timer? _delayTimer;
+  var _remaining = 0;
+  var _started = false;
+
+  @override
+  void initState() {
+    super.initState();
+    _controller = AnimationController(vsync: this, duration: widget.duration, value: widget.reverse ? 1.0 : 0.0);
+    if (widget.iterations > 1) {
+      _controller.addStatusListener((status) {
+        if ((status != AnimationStatus.completed && status != AnimationStatus.dismissed) || --_remaining <= 0) return;
+        if (widget.alternate) {
+          status == AnimationStatus.completed ? _controller.reverse() : _controller.forward();
+        } else {
+          widget.reverse ? _controller.reverse(from: 1.0) : _controller.forward(from: 0.0);
+        }
+      });
+    }
+  }
+
+  void _start() {
+    if (widget.paused) return;
+    if (widget.iterations < 0) {
+      _controller.repeat(reverse: widget.alternate);
+      return;
+    }
+    _remaining = widget.iterations;
+    widget.reverse ? _controller.reverse(from: 1.0) : _controller.forward();
+  }
+
+  @override
+  void didChangeDependencies() {
+    super.didChangeDependencies();
+    if (MediaQuery.disableAnimationsOf(context)) {
+      _delayTimer?.cancel();
+      _controller
+        ..stop()
+        ..value = widget.restValue;
+      return;
+    }
+    if (_started) return;
+    _started = true;
+    if (widget.delay > Duration.zero) {
+      _delayTimer = Timer(widget.delay, () {
+        if (mounted) _start();
+      });
+    } else {
+      _start();
+    }
+  }
+
+  @override
+  void didUpdateWidget(covariant _KeyframeDriver oldWidget) {
+    super.didUpdateWidget(oldWidget);
+    if (widget.paused == oldWidget.paused) return;
+    if (widget.paused) {
+      _controller.stop(canceled: false);
+    } else if (!MediaQuery.disableAnimationsOf(context)) {
+      _start();
+    }
+  }
+
+  @override
+  void dispose() {
+    _delayTimer?.cancel();
+    _controller.dispose();
+    super.dispose();
+  }
+
+  @override
+  Widget build(BuildContext context) {
+    return AnimatedBuilder(
+      animation: _controller,
+      child: widget.child,
+      builder: (context, child) => widget.builder(context, _controller, child),
+    );
+  }
+}''';
+
   static const _interactHelperSource = '''
 class _Interact extends StatefulWidget {
   const _Interact({this.cursor = MouseCursor.defer, required this.builder});
@@ -12329,16 +12614,16 @@ class _FocusStateState extends State<_FocusState> {
         defUsesInteract = true;
         var curCursor = cursor;
         var curInner = inner;
-        if (curCursor == null &&
-            curInner is Call &&
+        while (curInner is Call &&
             curInner.name == 'MouseRegion' &&
             curInner.named['key'] == null &&
             curInner.named['onEnter'] == null &&
             curInner.named['onExit'] == null &&
             curInner.named['onHover'] == null &&
             curInner.named['cursor'] != null &&
-            curInner.named['child'] != null) {
-          curCursor = curInner.named['cursor'];
+            curInner.named['child'] != null &&
+            (curCursor == null || _same(curCursor, curInner.named['cursor']!))) {
+          curCursor ??= curInner.named['cursor'];
           curInner = curInner.named['child']!;
         }
         final reps = <(RegExp, String)>[
@@ -12789,6 +13074,225 @@ class _FocusStateState extends State<_FocusState> {
     if (_tree != null) _tree = walk(_tree!, const {}, isStateful: false);
     for (final d in _defs) {
       d.body = walk(d.body, d.subst, isStateful: d.isStateful);
+    }
+  }
+
+  /// Converts any `ForX(binder, data, body)` whose `body` no longer references
+  /// `binder` (e.g. after stateful/pure-state passes drop all per-item id params)
+  /// into `ForX.repeat(count, body)` and prunes now-unused `_dataDecls`.
+  void _simplifyDeadLoops() {
+    if (_tree == null) return;
+    final dataByName = {for (final dd in _dataDecls) dd.name: dd};
+    bool usesBinder(X node, String binder) {
+      final rx = RegExp('\\b${RegExp.escape(binder)}\\b');
+      bool walk(X x) => switch (x) {
+        Lit l => rx.hasMatch(l.code),
+        Param p => rx.hasMatch(p.name),
+        Ref r => walk(r.call ?? r.body),
+        Sel s => walk(s.flag) || walk(s.on) || walk(s.off),
+        Call c => c.pos.any(walk) || c.named.values.any(walk),
+        ListX l => l.items.any(walk),
+        Named nm => walk(nm.inner),
+        Fn fn => walk(fn.body),
+        Then t => walk(t.target) || rx.hasMatch(t.suffix),
+        Pick p => p.runs.any((r) => walk(r.$2)),
+        Cond c => rx.hasMatch(c.test) || walk(c.item),
+        ForX fx => (fx.data != null && walk(fx.data!)) || (fx.binder != binder && walk(fx.body)),
+        RecordX r => r.fields.any((f) => walk(f.$2)),
+        Tap _ || Tok _ => false,
+      };
+      return walk(node);
+    }
+
+    var changed = false;
+    final memo = Map<X, X>.identity();
+    X rewrite(X x) {
+      if (memo[x] case final hit?) return hit;
+      final X out;
+      switch (x) {
+        case Ref r:
+          if (r.call != null) {
+            final nc = rewrite(r.call!);
+            if (!identical(nc, r.call) && nc is Call) r.call = nc;
+            out = r;
+          } else {
+            final nb = rewrite(r.body);
+            out = identical(nb, r.body) ? r : _withBody(r, nb);
+          }
+        case ForX f:
+          final nb = rewrite(f.body);
+          final nd = f.data == null ? null : rewrite(f.data!);
+          if (f.count == null && !usesBinder(nb, f.binder)) {
+            if (nd is TypedListX) {
+              changed = true;
+              out = ForX.repeat(nd.items.length, nb);
+              break;
+            }
+            if (nd is Lit) {
+              final dd = dataByName[nd.code];
+              if (dd != null) {
+                changed = true;
+                out = ForX.repeat(dd.items.length, nb);
+                break;
+              }
+            }
+          }
+          out = identical(nb, f.body) && identical(nd, f.data)
+              ? f
+              : (f.count != null ? ForX.repeat(f.count!, nb) : ForX(f.binder, nd, nb));
+        case Sel s:
+          final nf = rewrite(s.flag), na = rewrite(s.on), nb = rewrite(s.off);
+          out = identical(nf, s.flag) && identical(na, s.on) && identical(nb, s.off)
+              ? s
+              : Sel(s.attr, nf, na, nb, renames: s.renames, otherOn: s.otherOn);
+        case Call c:
+          var diff = false;
+          final pos = [
+            for (final p in c.pos)
+              () {
+                final np = rewrite(p);
+                if (!identical(np, p)) diff = true;
+                return np;
+              }(),
+          ];
+          final named = <String, X>{};
+          for (final e in c.named.entries) {
+            final nv = rewrite(e.value);
+            if (!identical(nv, e.value)) diff = true;
+            named[e.key] = nv;
+          }
+          out = diff ? (Call(c.name, pos: pos, named: named, ctorConst: c.ctorConst)..why = c.why) : c;
+        case MapX m:
+          var diff = false;
+          final items = [
+            for (final i in m.items)
+              () {
+                final ni = rewrite(i);
+                if (!identical(ni, i)) diff = true;
+                return ni;
+              }(),
+          ];
+          out = diff ? MapX(m.keys, items) : m;
+        case TypedListX tl:
+          var diff = false;
+          final items = [
+            for (final i in tl.items)
+              () {
+                final ni = rewrite(i);
+                if (!identical(ni, i)) diff = true;
+                return ni;
+              }(),
+          ];
+          out = diff ? TypedListX(tl.elementType, items) : tl;
+        case ListX l:
+          var diff = false;
+          final items = [
+            for (final i in l.items)
+              () {
+                final ni = rewrite(i);
+                if (!identical(ni, i)) diff = true;
+                return ni;
+              }(),
+          ];
+          out = diff ? ListX(items) : l;
+        case Named nm:
+          final ni = rewrite(nm.inner);
+          out = identical(ni, nm.inner) ? nm : Named(nm.name, ni);
+        case Fn fn:
+          final nb = rewrite(fn.body);
+          out = identical(nb, fn.body) ? fn : Fn(fn.params, nb);
+        case Then t:
+          final nt = rewrite(t.target);
+          out = identical(nt, t.target) ? t : Then(nt, t.suffix);
+        case Pick p:
+          var diff = false;
+          final runs = [
+            for (final (w, v) in p.runs)
+              () {
+                final nv = rewrite(v);
+                if (!identical(nv, v)) diff = true;
+                return (w, nv);
+              }(),
+          ];
+          out = diff ? Pick(runs, p.tokens) : p;
+        case Cond c:
+          final ni = rewrite(c.item);
+          out = identical(ni, c.item) ? c : Cond(c.test, ni);
+        case RecordX r:
+          var diff = false;
+          final fields = [
+            for (final (k, v) in r.fields)
+              () {
+                final nv = rewrite(v);
+                if (!identical(nv, v)) diff = true;
+                return (k, nv);
+              }(),
+          ];
+          out = diff ? RecordX(fields) : r;
+        case Lit _ || Param _ || Tap _ || Tok _:
+          out = x;
+      }
+      return memo[x] = out;
+    }
+
+    _tree = rewrite(_tree!);
+    for (final d in _defs) {
+      d.body = rewrite(d.body);
+    }
+    if (changed && _dataDecls.isNotEmpty) {
+      final used = <String>{};
+      final seen = Set<X>.identity();
+      void collect(X x) {
+        if (!seen.add(x)) return;
+        switch (x) {
+          case Lit l when dataByName.containsKey(l.code):
+            used.add(l.code);
+          case Ref r:
+            collect(r.call ?? r.body);
+          case Sel s:
+            collect(s.flag);
+            collect(s.on);
+            collect(s.off);
+          case Call c:
+            for (final p in c.pos) {
+              collect(p);
+            }
+            for (final v in c.named.values) {
+              collect(v);
+            }
+          case ListX l:
+            for (final i in l.items) {
+              collect(i);
+            }
+          case Named nm:
+            collect(nm.inner);
+          case Fn fn:
+            collect(fn.body);
+          case Then t:
+            collect(t.target);
+          case Pick p:
+            for (final (_, v) in p.runs) {
+              collect(v);
+            }
+          case Cond c:
+            collect(c.item);
+          case ForX fx:
+            if (fx.data != null) collect(fx.data!);
+            collect(fx.body);
+          case RecordX r:
+            for (final (_, v) in r.fields) {
+              collect(v);
+            }
+          case Lit _ || Param _ || Tap _ || Tok _:
+            break;
+        }
+      }
+
+      collect(_tree!);
+      for (final d in _defs) {
+        collect(d.body);
+      }
+      _dataDecls.removeWhere((dd) => !used.contains(dd.name));
     }
   }
 
@@ -13254,6 +13758,18 @@ class _FocusStateState extends State<_FocusState> {
                   cur = Call('MouseRegion', named: merged, ctorConst: cur.ctorConst && peeled.ctorConst)
                     ..why = cur.why ?? peeled.why;
                 }
+              }
+              // 2b) Collapse redundant nested IntrinsicWidth/IntrinsicHeight wrappers.
+              if ((cur.name == 'IntrinsicWidth' || cur.name == 'IntrinsicHeight') &&
+                  cur.pos.isEmpty &&
+                  cur.named['key'] == null &&
+                  cur.named.keys.every((k) => k == 'child') &&
+                  peeled is Call &&
+                  peeled.name == cur.name &&
+                  peeled.pos.isEmpty &&
+                  peeled.named['key'] == null &&
+                  peeled.named.keys.every((k) => k == 'child')) {
+                return peeled;
               }
               // 3) Bottom-up Container fusion.
               for (var step = 0; step < 3; step++) {

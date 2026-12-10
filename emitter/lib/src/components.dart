@@ -10,6 +10,7 @@ const sharedComponentHelperNames = {
   'Interact',
   'FocusWithin',
   'FocusState',
+  'KeyframeDriver',
   'unfocus',
 };
 
@@ -27,6 +28,7 @@ class SharedComponents {
   bool shareInteract = false;
   bool shareFocusWithin = false;
   bool shareFocusState = false;
+  bool shareKeyframeDriver = false;
   bool shareUnfocus = false;
 
   final Map<String, Set<String>> _screensByNorm = {};
@@ -49,7 +51,8 @@ class SharedComponents {
   static final _stylesRefRx = RegExp(r'\bstyles\.([A-Za-z_][A-Za-z0-9_]*)\b');
   static final _screenVarClassRx = RegExp(r'\b(?:[A-Z][A-Za-z0-9]*Tokens|[A-Z][A-Za-z0-9]*Colors|_Tokens|_Colors)\.');
 
-  bool get isEmpty => !shareInteract && !shareFocusWithin && !shareFocusState && !shareUnfocus && _promoted.isEmpty;
+  bool get isEmpty =>
+      !shareInteract && !shareFocusWithin && !shareFocusState && !shareKeyframeDriver && !shareUnfocus && _promoted.isEmpty;
 
   /// Records a rendered widget declaration [decl] from [screenId] if it is
   /// completely self-contained and eligible for cross-page promotion.
@@ -76,6 +79,7 @@ class SharedComponents {
         decl.contains('_Interact(') ||
         decl.contains('_FocusWithin(') ||
         decl.contains('_FocusState(') ||
+        decl.contains('_KeyframeDriver(') ||
         decl.contains('CssStates.') ||
         decl.contains('StateOwner(') ||
         decl.contains('StateToggle(') ||
@@ -159,6 +163,7 @@ class SharedComponents {
       if (shareInteract) _publicInteractSource,
       if (shareFocusWithin) _publicFocusWithinSource,
       if (shareFocusState) _publicFocusStateSource,
+      if (shareKeyframeDriver) _publicKeyframeDriverSource,
       if (shareUnfocus) '/// Dismisses the active focus node.\nvoid unfocus() => FocusManager.instance.primaryFocus?.unfocus();',
       for (final p in _promoted) p.decl,
     ];
@@ -295,6 +300,117 @@ class _FocusStateState extends State<FocusState> {
         _focusVisible = hasFocus && FocusManager.instance.highlightMode == FocusHighlightMode.traditional;
       }),
       child: widget.builder(context, _focused, _focusVisible),
+    );
+  }
+}''';
+
+  static const _publicKeyframeDriverSource = '''
+/// Drives a CSS `@keyframes` animation timeline with delay, repeat, and reduced-motion support.
+class KeyframeDriver extends StatefulWidget {
+  const KeyframeDriver({
+    super.key,
+    required this.duration,
+    this.delay = Duration.zero,
+    this.iterations = -1,
+    this.reverse = false,
+    this.alternate = false,
+    this.paused = false,
+    this.restValue = 0.0,
+    this.child,
+    required this.builder,
+  });
+
+  final Duration duration;
+  final Duration delay;
+  final int iterations;
+  final bool reverse;
+  final bool alternate;
+  final bool paused;
+  final double restValue;
+  final Widget? child;
+  final Widget Function(BuildContext context, Animation<double> anim, Widget? child) builder;
+
+  @override
+  State<KeyframeDriver> createState() => _KeyframeDriverState();
+}
+
+class _KeyframeDriverState extends State<KeyframeDriver> with SingleTickerProviderStateMixin {
+  late final AnimationController _controller;
+  Timer? _delayTimer;
+  var _remaining = 0;
+  var _started = false;
+
+  @override
+  void initState() {
+    super.initState();
+    _controller = AnimationController(vsync: this, duration: widget.duration, value: widget.reverse ? 1.0 : 0.0);
+    if (widget.iterations > 1) {
+      _controller.addStatusListener((status) {
+        if ((status != AnimationStatus.completed && status != AnimationStatus.dismissed) || --_remaining <= 0) return;
+        if (widget.alternate) {
+          status == AnimationStatus.completed ? _controller.reverse() : _controller.forward();
+        } else {
+          widget.reverse ? _controller.reverse(from: 1.0) : _controller.forward(from: 0.0);
+        }
+      });
+    }
+  }
+
+  void _start() {
+    if (widget.paused) return;
+    if (widget.iterations < 0) {
+      _controller.repeat(reverse: widget.alternate);
+      return;
+    }
+    _remaining = widget.iterations;
+    widget.reverse ? _controller.reverse(from: 1.0) : _controller.forward();
+  }
+
+  @override
+  void didChangeDependencies() {
+    super.didChangeDependencies();
+    if (MediaQuery.disableAnimationsOf(context)) {
+      _delayTimer?.cancel();
+      _controller
+        ..stop()
+        ..value = widget.restValue;
+      return;
+    }
+    if (_started) return;
+    _started = true;
+    if (widget.delay > Duration.zero) {
+      _delayTimer = Timer(widget.delay, () {
+        if (mounted) _start();
+      });
+    } else {
+      _start();
+    }
+  }
+
+  @override
+  void didUpdateWidget(covariant KeyframeDriver oldWidget) {
+    super.didUpdateWidget(oldWidget);
+    if (widget.paused == oldWidget.paused) return;
+    if (widget.paused) {
+      _controller.stop(canceled: false);
+    } else if (!MediaQuery.disableAnimationsOf(context)) {
+      _start();
+    }
+  }
+
+  @override
+  void dispose() {
+    _delayTimer?.cancel();
+    _controller.dispose();
+    super.dispose();
+  }
+
+  @override
+  Widget build(BuildContext context) {
+    return AnimatedBuilder(
+      animation: _controller,
+      child: widget.child,
+      builder: (context, child) => widget.builder(context, _controller, child),
     );
   }
 }''';

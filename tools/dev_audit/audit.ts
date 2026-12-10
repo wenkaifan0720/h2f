@@ -310,6 +310,7 @@ async function main() {
       "--fonts-dir",
       defaultFontsDir,
       "--no-split-sections",
+      "--fold-repeats",
     ],
     {
       cwd: path.join(H2F_ROOT, "emitter"),

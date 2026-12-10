@@ -1,3 +1,5 @@
+import 'dart:io';
+
 import 'package:h2f/h2f.dart';
 import 'package:test/test.dart';
 
@@ -354,5 +356,231 @@ void main() {
 
     // The `< 641` background color `0xFFEBEAE5` on the reordered `nav` must survive into generated Dart/styles.
     expect('$code\n$styles', contains('0xFFEBEAE5'));
+  });
+
+  test('mixed px+fr CSS Grid ancestors lower inner auto-margin flex rows to Row + Spacer', () {
+    final page = Page.fromJson({
+      'viewport': {'width': 1280, 'height': 800},
+      'root': {
+        'id': 'shell',
+        'tag': 'div',
+        'style': {
+          'display': 'grid',
+          'grid-template-columns': '220px minmax(0, 1fr)',
+          'column-gap': '0px',
+        },
+        'ranges': [
+          {
+            'min': 0,
+            'max': 959,
+            'style': {'grid-template-columns': 'minmax(0, 1fr)'},
+          },
+        ],
+        'children': [
+          {
+            'id': 'side',
+            'tag': 'aside',
+            'style': {'display': 'block', 'padding-left': '12px', 'padding-right': '12px'},
+            'children': [
+              {
+                'id': 'navLink',
+                'tag': 'a',
+                'style': {
+                  'display': 'flex',
+                  'flex-direction': 'row',
+                  'align-items': 'center',
+                  'column-gap': '10px',
+                  'padding-left': '10px',
+                  'padding-right': '10px',
+                },
+                'children': [
+                  {
+                    'id': 'dot',
+                    'tag': 'span',
+                    'style': {'display': 'block', 'width': '16px', 'height': '16px', 'flex-shrink': '0'},
+                  },
+                  {
+                    'id': 'label',
+                    'tag': 'span',
+                    'style': {'display': 'block'},
+                    'text': {'font-size': '13px', 'color': 'rgb(20, 20, 20)'},
+                    'children': [
+                      {'text': 'Discover Rooms'},
+                    ],
+                  },
+                  {
+                    'id': 'count',
+                    'tag': 'span',
+                    'style': {'display': 'block', 'margin-left': 'auto'},
+                    'text': {'font-size': '12px', 'color': 'rgb(100, 100, 100)'},
+                    'children': [
+                      {'text': '5'},
+                    ],
+                  },
+                ],
+              },
+            ],
+          },
+          {
+            'id': 'main',
+            'tag': 'main',
+            'style': {'display': 'block', 'padding-left': '24px', 'padding-right': '24px'},
+            'children': [
+              {
+                'id': 'hdr',
+                'tag': 'div',
+                'style': {
+                  'display': 'flex',
+                  'flex-direction': 'row',
+                  'align-items': 'center',
+                  'justify-content': 'space-between',
+                  'column-gap': '12px',
+                },
+                'children': [
+                  {
+                    'id': 'title',
+                    'tag': 'span',
+                    'style': {'display': 'block'},
+                    'text': {'font-size': '18px', 'color': 'rgb(20, 20, 20)'},
+                    'children': [
+                      {'text': 'Portfolio Overview'},
+                    ],
+                  },
+                  {
+                    'id': 'pill',
+                    'tag': 'span',
+                    'style': {'display': 'block'},
+                    'text': {'font-size': '12px', 'color': 'rgb(10, 120, 70)'},
+                    'children': [
+                      {'text': '+2.4%'},
+                    ],
+                  },
+                ],
+              },
+            ],
+          },
+        ],
+      },
+    }, id: 'mixed_grid_flex');
+
+    final code = (Emitter(page, Tokens(), options: const Options(plain: true))..lower()).render();
+    expect(code, contains('Spacer()'));
+    expect(code, contains("Text('Discover Rooms')"));
+    expect(code, contains("Row(mainAxisAlignment: .spaceBetween"));
+    expect(code, contains("Text('Portfolio Overview'"));
+  });
+
+  test('plain mode skips sub-pixel text Transform.translate and redundant IntrinsicWidth on fixed-width nowrap', () {
+    final page = Page.fromJson({
+      'viewport': {'width': 600, 'height': 400},
+      'root': {
+        'id': 'root',
+        'tag': 'div',
+        'style': {'display': 'block', 'width': '400px'},
+        'children': [
+          {
+            'id': 'lbl',
+            'tag': 'div',
+            'style': {'display': 'block', 'width': '240px'},
+            'text': {
+              'font-size': '12px',
+              'line-height': '16px',
+              'letter-spacing': '0.5px',
+              'white-space': 'nowrap',
+              'color': 'rgb(20, 20, 20)',
+            },
+            'children': [
+              {'text': 'Holdings Summary'},
+            ],
+          },
+          {
+            'id': 'dot',
+            'tag': 'div',
+            'style': {
+              'display': 'block',
+              'width': '9px',
+              'height': '9px',
+              'box-sizing': 'border-box',
+              'border-top-width': '1px',
+              'border-right-width': '1px',
+              'border-bottom-width': '1px',
+              'border-left-width': '1px',
+              'border-top-style': 'solid',
+              'border-right-style': 'solid',
+              'border-bottom-style': 'solid',
+              'border-left-style': 'solid',
+              'border-top-color': 'rgb(200, 200, 200)',
+              'border-right-color': 'rgb(200, 200, 200)',
+              'border-bottom-color': 'rgb(200, 200, 200)',
+              'border-left-color': 'rgb(200, 200, 200)',
+            },
+          },
+        ],
+      },
+    }, id: 'text_cleanup');
+
+    final code = (Emitter(page, Tokens(), options: const Options(plain: true))..lower()).render();
+    expect(code, isNot(contains('Transform.translate(')));
+    expect(code, isNot(contains('IntrinsicWidth(')));
+    expect(code, contains('Container(width: 9, height: 9'));
+  });
+
+  test('fuses SizedBox around SvgPicture.string and shares KeyframeDriver in components.dart', () {
+    Map<String, Object> animPage(String id) => {
+      'viewport': {'width': 400, 'height': 300},
+      'keyframes': {
+        'pulse': [
+          {'offset': 0, 'style': {'opacity': '1'}},
+          {'offset': 1, 'style': {'opacity': '0.3'}},
+        ],
+      },
+      'root': {
+        'id': 'root',
+        'tag': 'div',
+        'style': {'display': 'block'},
+        'children': [
+          {
+            'id': 'icon',
+            'tag': 'svg',
+            'attrs': {'width': '18', 'height': '18'},
+            'svg': '<svg viewBox="0 0 18 18"><circle cx="9" cy="9" r="7"/></svg>',
+            'style': {'display': 'block', 'width': '18px', 'height': '18px'},
+          },
+          {
+            'id': 'dot',
+            'tag': 'div',
+            'style': {
+              'display': 'block',
+              'width': '8px',
+              'height': '8px',
+              'background-color': 'rgb(40, 200, 120)',
+              'animation-name': 'pulse',
+              'animation-duration': '2s',
+              'animation-iteration-count': 'infinite',
+            },
+          },
+        ],
+      },
+    };
+
+    final tmp = Directory.systemTemp.createTempSync('h2f_compact_kf_');
+    try {
+      final pages = [
+        Page.fromJson(animPage('one'), id: 'one'),
+        Page.fromJson(animPage('two'), id: 'two'),
+      ];
+      emitPages(pages, tmp.path, const Options(plain: true, states: true, splitStyles: true));
+      final oneSrc = File('${tmp.path}/one.dart').readAsStringSync();
+      final compSrc = File('${tmp.path}/components.dart').readAsStringSync();
+      expect(compSrc, contains('class KeyframeDriver extends StatefulWidget'));
+      expect(oneSrc, contains('KeyframeDriver('));
+      expect(oneSrc, isNot(contains('class _KeyframeDriver')));
+      expect(oneSrc, contains('SvgPicture.string('));
+      expect(oneSrc, contains('width: 18'));
+      expect(oneSrc, contains('height: 18'));
+      expect(oneSrc, isNot(contains('SizedBox(width: 18, height: 18, child: SvgPicture.string(')));
+    } finally {
+      tmp.deleteSync(recursive: true);
+    }
   });
 }
