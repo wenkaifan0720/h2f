@@ -433,7 +433,10 @@
     return [...set];
   }
   let snap0 = new Map();
-  const matchSet = (p) => new Set((qsa(p.base) || []).filter(stamped));
+  // Map inner SVG descendants (e.g. `.rings-card:has(.ring-move:hover) .rings .g-move`) up to their
+  // enclosing stamped `<svg data-h2f-id="...">` so per-state `svgOf` re-serializes the SVG.
+  const stampedOrSvg = (e) => (stamped(e) ? e : (e && e.closest ? e.closest("svg[data-h2f-id]") : null));
+  const matchSet = (p) => new Set((qsa(p.base) || []).filter((e) => !!stampedOrSvg(e)));
   function snapParts(pis) { snap0 = new Map(pis.map((pi) => [pi, matchSet(parts[pi])])); return pis.length; }
   function deltaParts(pis) {
     const out = new Map();
@@ -442,7 +445,13 @@
       const a0 = snap0.get(pi) || new Set();
       const a1 = matchSet(p);
       const ps = p.pseudo ? p.pseudo.replace(/^::?/, "").toLowerCase() : "";
-      const note = (e) => { const id = idOf(e); if (!out.has(id)) out.set(id, new Set()); out.get(id).add(ps); };
+      const note = (e) => {
+        const host = stampedOrSvg(e);
+        if (!host) return;
+        const id = idOf(host);
+        if (!out.has(id)) out.set(id, new Set());
+        out.get(id).add(ps);
+      };
       for (const e of a1) if (!a0.has(e)) note(e);
       for (const e of a0) if (!a1.has(e)) note(e);
     }

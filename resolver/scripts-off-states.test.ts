@@ -82,3 +82,23 @@ test("a range keeps an svg's inside transition under a state where it runs there
   expect(svg.states["e2:hover"].style).toMatchObject({ "transition-property": "fill", "transition-duration": "0.3s" });
   expect(JSON.stringify(svg.ranges ?? [])).not.toContain("unset");
 }, 120000);
+
+test("sibling :has(:hover) targeting inner svg <g> descendants re-serializes enclosing <svg> per state", async () => {
+  const dir = mkdtempSync(join(tmpdir(), "svg-has-hover-"));
+  const html = join(dir, "index.html");
+  writeFileSync(html, `<!doctype html><style>
+    body { margin: 0 }
+    .card:has(.row:hover) svg g { opacity: 0.35 }
+    .card:has(.row-a:hover) svg .ga, .card:has(.row-b:hover) svg .gb { opacity: 1 }
+  </style><div class="card"><svg width="40" height="40" viewBox="0 0 40 40"><g class="ga"><circle cx="20" cy="20" r="14" stroke="#e00" stroke-width="4" fill="none"/></g><g class="gb"><circle cx="20" cy="20" r="8" stroke="#0a0" stroke-width="4" fill="none"/></g></svg><div class="row row-a">A</div><div class="row row-b">B</div></div>`);
+  const browser = await chromium.launch({ executablePath: CHROME, headless: true });
+  try {
+    await resolvePage(browser, { html, out: dir, widths: [], faces: [], scriptsOff: true, states: true, ranges: false });
+  } finally { await browser.close(); }
+  const page = JSON.parse(readFileSync(join(dir, "page.json"), "utf8"));
+  const find = (n: any, tag: string): any => n.tag === tag ? n : (n.children ?? []).map((c: any) => find(c, tag)).find(Boolean);
+  const svg = find(page.root, "svg");
+  const hoverKeys = Object.keys(svg.states ?? {}).filter((k) => k.endsWith(":hover"));
+  expect(hoverKeys.length).toBe(2);
+  for (const k of hoverKeys) expect(svg.states[k].svg).toContain('opacity="0.35"');
+}, 120000);
