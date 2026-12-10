@@ -353,10 +353,22 @@ extension _Positioned on Emitter {
         hasDynamicW ||
         hasDynamicH) {
       // A share of the containing block's padding box, which a Stack cannot
-      // state: the box's size is read where it is laid out.
+      // state: the box's size is read where it is laid out. If every share is 0
+      // (e.g. `bottom: 0%`) and no dynamic/bounded/centered box-dependent term
+      // is present, emit `Positioned` directly without a `LayoutBuilder`.
+      var usesBox = centeredLeft != null ||
+          centeredRight != null ||
+          boundedWidth != null ||
+          boundedHeight != null ||
+          hasDynamicW ||
+          hasDynamicH ||
+          ratioW != null;
       X side(String s, double? v) {
         final f = shares[s];
-        if (f == null) return len(v) ?? const Lit('null');
+        if (f == null || f == 0) {
+          return len(v ?? (f == 0 ? 0 : null)) ?? const Lit('null');
+        }
+        usesBox = true;
         return Lit(_sharePlus(f, v ?? 0, s == 'left' || s == 'right' ? 'box.maxWidth' : 'box.maxHeight'), k: false);
       }
 
@@ -383,6 +395,7 @@ extension _Positioned on Emitter {
           'child': child,
         },
       );
+      if (!usesBox) return placed;
       final stack = Call(
         'Stack',
         named: {

@@ -8981,8 +8981,11 @@ class Emitter {
     ];
     final baseKeys = [for (final e in keyed[_baseIndex]) e.$1];
     final baseKeySet = baseKeys.toSet();
-    // Items in another order over some widths (`order` in a range): the
-    // lists side by side.
+    // Items in another order over some states/widths (e.g. a hovered Stack pin
+    // raising `z-index` or a responsive `order` change): first try splitting the
+    // small set of moved keys by their preceding stationary anchor so the rest
+    // of the list stays merged in place instead of N-way forking the entire list.
+    var hasOrderConflict = false;
     for (final (i, list) in keyed.indexed) {
       final ks = [
         for (final e in list)
@@ -8993,6 +8996,147 @@ class Emitter {
           if (byKey[i].containsKey(k)) k,
       ];
       if (ks.join('|') != bs.join('|')) {
+        hasOrderConflict = true;
+        break;
+      }
+    }
+    var activeKeyed = keyed;
+    var activeByKey = byKey;
+    var activeBaseKeys = baseKeys;
+    if (hasOrderConflict) {
+      // Per-variant LCS against `baseKeys`: keep items in each variant's LCS
+      // under their original key and re-key only the items that actually moved
+      // out of base order in that variant by their preceding LCS anchor (e.g.
+      // a hovered Stack pin raised to the top becomes `pin@@moved@lastPin`).
+      // This merges N-way hover z-index stacks cleanly into one flat list even
+      // when every sibling raises itself in its own hover state.
+      final rekeyed = <List<(String, X)>>[];
+      var anyMoved = false;
+      for (final (i, list) in keyed.indexed) {
+        final ks = [
+          for (final e in list)
+            if (baseKeySet.contains(e.$1)) e.$1,
+        ];
+        final bs = [
+          for (final k in baseKeys)
+            if (byKey[i].containsKey(k)) k,
+        ];
+        if (ks.join('|') == bs.join('|')) {
+          rekeyed.add(list);
+          continue;
+        }
+        final n = ks.length, m = bs.length;
+        final dp = List.generate(n + 1, (_) => List<int>.filled(m + 1, 0));
+        for (var a = n - 1; a >= 0; a--) {
+          for (var b = m - 1; b >= 0; b--) {
+            dp[a][b] = ks[a] == bs[b] ? dp[a + 1][b + 1] + 1 : math.max(dp[a + 1][b], dp[a][b + 1]);
+          }
+        }
+        final inLcs = <String>{};
+        var a = 0, b = 0;
+        while (a < n && b < m) {
+          if (ks[a] == bs[b]) {
+            inLcs.add(ks[a]);
+            a++;
+            b++;
+          } else if (dp[a + 1][b] >= dp[a][b + 1]) {
+            a++;
+          } else {
+            b++;
+          }
+        }
+        var anchor = '^';
+        final out = <(String, X)>[];
+        for (final (k, x) in list) {
+          if (baseKeySet.contains(k) && !inLcs.contains(k)) {
+            anyMoved = true;
+            out.add(('$k@@moved@$anchor', x));
+          } else {
+            if (inLcs.contains(k)) anchor = k;
+            out.add((k, x));
+          }
+        }
+        rekeyed.add(out);
+      }
+      var resolvedByAnchor = false;
+      if (anyMoved) {
+        final rByKey = [
+          for (final list in rekeyed) {for (final e in list.reversed) e.$1: e.$2},
+        ];
+        final rBaseKeys = [for (final e in rekeyed[_baseIndex]) e.$1];
+        final rBaseSet = rBaseKeys.toSet();
+        // Verify all lists now agree on relative order (no remaining pairwise inversions).
+        var stillConflicts = false;
+        final rOrder = [...rBaseKeys];
+        for (final (i, list) in rekeyed.indexed) {
+          final ks = [
+            for (final e in list)
+              if (rBaseSet.contains(e.$1)) e.$1,
+          ];
+          final bs = [
+            for (final k in rBaseKeys)
+              if (rByKey[i].containsKey(k)) k,
+          ];
+          if (ks.join('|') != bs.join('|')) {
+            stillConflicts = true;
+            break;
+          }
+          if (i == _baseIndex) continue;
+          String? prev;
+          for (final (k, _) in list) {
+            if (!rOrder.contains(k)) rOrder.insert(prev == null ? 0 : rOrder.indexOf(prev) + 1, k);
+            prev = k;
+          }
+        }
+        if (!stillConflicts) {
+          // Verify every variant's exact subsequence matches `rOrder`.
+          final posOf = {for (var i = 0; i < rOrder.length; i++) rOrder[i]: i};
+          for (final list in rekeyed) {
+            var last = -1;
+            for (final (k, _) in list) {
+              final p = posOf[k]!;
+              if (p < last) {
+                stillConflicts = true;
+                break;
+              }
+              last = p;
+            }
+            if (stillConflicts) break;
+          }
+        }
+        if (!stillConflicts) {
+          // Any element split across two keys (its base slot and a `@@moved@` slot)
+          // must first be hoisted into one shared `Ref` across all variants/bands
+          // (just like `across` above and the `_hoist(ls)` fallback below), so
+          // band/state-specific decorations on the moved element are merged into
+          // that shared `Ref` and never clobbered by an enclosing `_hoist`.
+          final movedIds = <String>{};
+          for (var i = 0; i < rekeyed.length; i++) {
+            for (final (k, x) in rekeyed[i]) {
+              if (k.contains('@@moved@')) movedIds.addAll(_outerIds(x));
+            }
+          }
+          if (movedIds.isNotEmpty) {
+            final hoistedLs = _hoist(ls, only: movedIds).cast<ListX>();
+            final mergedRekeyed = [
+              for (var i = 0; i < rekeyed.length; i++)
+                [
+                  for (var j = 0; j < rekeyed[i].length; j++) (rekeyed[i][j].$1, hoistedLs[i].items[j]),
+                ],
+            ];
+            activeKeyed = mergedRekeyed;
+            activeByKey = [
+              for (final list in mergedRekeyed) {for (final e in list.reversed) e.$1: e.$2},
+            ];
+          } else {
+            activeKeyed = rekeyed;
+            activeByKey = rByKey;
+          }
+          activeBaseKeys = rBaseKeys;
+          resolvedByAnchor = true;
+        }
+      }
+      if (!resolvedByAnchor) {
         final hs = _hoist(ls);
         if (_variants != null) return _variantLeaf(hs);
         stats.bandForks++;
@@ -9003,8 +9147,8 @@ class Emitter {
         return Pick(runs, tokens);
       }
     }
-    final order = [...baseKeys];
-    for (final (i, list) in keyed.indexed) {
+    final order = [...activeBaseKeys];
+    for (final (i, list) in activeKeyed.indexed) {
       if (i == _baseIndex) continue;
       String? prev;
       for (final (k, _) in list) {
@@ -9014,7 +9158,7 @@ class Emitter {
     }
     final items = <X>[];
     for (final k in order) {
-      final vals = [for (final items in byKey) items[k]];
+      final vals = [for (final items in activeByKey) items[k]];
       final merged = _merge(vals);
       final on = [for (final v in vals) v != null];
       items.add(on.every((v) => v) ? merged : Cond(_variants != null ? _variantTest(on) : _test(on), merged));
@@ -9026,6 +9170,9 @@ class Emitter {
     Ref r when r.id.isNotEmpty => r.id,
     Named nm => _idOf(nm.inner),
     Call c when c.named['child'] != null => _idOf(c.named['child']!),
+    Call c when c.name == 'LayoutBuilder' && c.named['builder'] is Fn => _idOf((c.named['builder'] as Fn).body),
+    Call c when c.name == 'Stack' && c.named['children'] is ListX && (c.named['children'] as ListX).items.length == 1 =>
+      _idOf((c.named['children'] as ListX).items.single),
     _ => null,
   };
 
@@ -11125,6 +11272,35 @@ class Emitter {
       return found;
     }
 
+    bool hasBranchingInScope(X bodyRoot) {
+      var found = false;
+      void walk(X x) {
+        if (found) return;
+        switch (x) {
+          case Sel _ || Pick _ || Cond _:
+            found = true;
+          case Ref r:
+            walk(r.call ?? r.body);
+          case Call c:
+            c.pos.forEach(walk);
+            c.named.values.forEach(walk);
+          case MapX m:
+            m.items.forEach(walk);
+          case ListX l:
+            l.items.forEach(walk);
+          case Named nm:
+            walk(nm.inner);
+          case Then t:
+            walk(t.target);
+          case Fn _ || ForX _ || Lit _ || Param _ || Tap _ || Tok _ || RecordX _:
+            return;
+        }
+      }
+
+      walk(bodyRoot);
+      return found;
+    }
+
     X hoistBuilderFns(X x, Map<X, X> activeSubst) {
       if (activeSubst.containsKey(x)) return x;
       switch (x) {
@@ -11147,7 +11323,7 @@ class Emitter {
           for (final e in c.named.entries) {
             final v = e.value;
             if (e.key == 'builder' && v is Fn && !activeSubst.containsKey(v)) {
-              if (hasSharedRefsInScope(v.body)) {
+              if (hasSharedRefsInScope(v.body) || hasBranchingInScope(v.body)) {
                 final fnParams = {
                   for (final p in v.params.split(','))
                     if (p.trim().isNotEmpty && p.trim() != '_') p.trim(),
@@ -11256,17 +11432,31 @@ class Emitter {
       }
     }
 
-    final activeSubst = Map<X, X>.identity();
-    if (subst != null) activeSubst.addAll(subst);
-    if (shared.isEmpty) {
-      final prepared = hoistBuilderFns(root, activeSubst);
-      final rewritten = sheet == null
-          ? prepared
-          : sheet.rewrite(prepared, ctx: ctx, subst: subst, owners: owners);
-      return (const [], rewritten.render(false));
+    bool isHoistableWidgetCall(Call c) {
+      final base = c.name.contains('.') ? c.name.split('.').first : c.name;
+      if (base.isEmpty) return false;
+      final firstCh = base.codeUnitAt(0);
+      // Allow private widget classes (`_Card`, `_Pin`) and uppercase Flutter/css_box widgets.
+      final isWidgetName = (firstCh == 95 && base.length > 1 && base.codeUnitAt(1) >= 65 && base.codeUnitAt(1) <= 90) ||
+          (firstCh >= 65 && firstCh <= 90);
+      if (!isWidgetName) return false;
+      const nonWidgets = {
+        'TextStyle', 'BoxDecoration', 'ShapeDecoration', 'OuterShadow', 'InnerShadow',
+        'EdgeInsets', 'EdgeInsetsDirectional', 'BorderRadius', 'Border', 'BorderSide', 'Radius',
+        'BoxConstraints', 'Color', 'Offset', 'Size', 'Alignment', 'AlignmentDirectional',
+        'LinearGradient', 'RadialGradient', 'SweepGradient', 'BoxShadow', 'Shadow',
+        'FontFeature', 'FontVariation', 'Duration', 'Cubic', 'Matrix4', 'Rect',
+        'HtmlRequest', 'Key', 'ValueKey', 'GlobalKey', 'ObjectKey', 'UniqueKey',
+        'TextSpan', 'WidgetSpan', 'InlineFont', 'FaceMetrics', 'TrackSize', 'AutoEdges',
+        'SvgTheme', 'SingleActivator', 'Listenable', 'Timing', 'Steps', 'CssState',
+        'StateOwner', 'StateToggle', 'CssStates', 'MediaQueryData',
+      };
+      if (nonWidgets.contains(base)) return false;
+      return true;
     }
-    String claimLocal(Ref r) {
-      final raw = (r.name ?? r.hint).replaceAll(RegExp(r'[^A-Za-z0-9]+'), ' ').trim();
+
+    String claimHintLocal(String hint) {
+      final raw = hint.replaceAll(RegExp(r'[^A-Za-z0-9]+'), ' ').trim();
       final words = raw.split(RegExp(r'\s+')).where((w) => w.isNotEmpty).toList();
       var base = words.isEmpty
           ? 'section'
@@ -11285,14 +11475,445 @@ class Emitter {
       return cand;
     }
 
+    /// Structurally hoists repeated identical widget subtrees (e.g. a
+    /// `Positioned.fill(LayoutBuilder(...))` placed in two z-index slots or
+    /// repeated `_Card(...)` calls across a responsive breakpoint ternary) into
+    /// `final <name> = ...;` locals within this scope.
+    X hoistStructuralDuplicates(X node, List<(String, String)> hoistedOut, Map<X, X> activeSubst) {
+      // Pass 1: render candidate widget Calls and count identical code occurrences
+      // within this lexical scope (never descending into ForX, Fn bodies, or
+      // already-substituted Refs).
+      final codeOf = Map<Call, String>.identity();
+      final codeCounts = <String, int>{};
+      final codeOrder = <String>[];
+      final sampleCall = <String, Call>{};
+
+      bool hasUnsafeKey(String code) =>
+          code.contains('GlobalKey(') || code.contains('ValueKey(') || code.contains('Key(');
+
+      void collect(X x) {
+        if (activeSubst.containsKey(x)) return;
+        switch (x) {
+          case Sel s:
+            collect(s.on);
+            collect(s.off);
+          case Call c:
+            if (isHoistableWidgetCall(c)) {
+              final code = c.render(false);
+              final minLen = c.name.startsWith('_') ? 65 : 110;
+              if (code.length >= minLen && !hasUnsafeKey(code)) {
+                codeOf[c] = code;
+                final prev = codeCounts[code];
+                if (prev == null) {
+                  codeCounts[code] = 1;
+                  codeOrder.add(code);
+                  sampleCall[code] = c;
+                } else {
+                  codeCounts[code] = prev + 1;
+                  return; // Don't double-count descendants of an already-repeated subtree.
+                }
+              }
+            }
+            for (final p in c.pos) {
+              collect(p);
+            }
+            for (final v in c.named.values) {
+              collect(v);
+            }
+          case MapX m:
+            m.items.forEach(collect);
+          case ListX l:
+            l.items.forEach(collect);
+          case Named nm:
+            collect(nm.inner);
+          case Then t:
+            collect(t.target);
+          case Pick p:
+            for (final (_, v) in p.runs) {
+              collect(v);
+            }
+          case Cond c:
+            collect(c.item);
+          case Ref r:
+            collect(r.call ?? r.body);
+          case Fn _ || ForX _ || Lit _ || Tok _ || Param _ || Tap _ || RecordX _:
+            return;
+        }
+      }
+
+      collect(node);
+
+      // Keep only outer repeated candidates (if a smaller repeated code only occurs
+      // strictly inside a larger repeated code, skip it by recounting after
+      // stopping at repeated calls).
+      final repeated = <String>{
+        for (final code in codeOrder)
+          if ((codeCounts[code] ?? 0) >= 2) code,
+      };
+      if (repeated.isEmpty) return node;
+
+      final topCounts = <String, int>{};
+      final topOrder = <String>[];
+      void countTop(X x) {
+        if (activeSubst.containsKey(x)) return;
+        switch (x) {
+          case Sel s:
+            countTop(s.on);
+            countTop(s.off);
+          case Call c:
+            final code = codeOf[c];
+            if (code != null && repeated.contains(code)) {
+              if (!topCounts.containsKey(code)) topOrder.add(code);
+              topCounts[code] = (topCounts[code] ?? 0) + 1;
+              return;
+            }
+            c.pos.forEach(countTop);
+            c.named.values.forEach(countTop);
+          case MapX m:
+            m.items.forEach(countTop);
+          case ListX l:
+            l.items.forEach(countTop);
+          case Named nm:
+            countTop(nm.inner);
+          case Then t:
+            countTop(t.target);
+          case Pick p:
+            for (final (_, v) in p.runs) {
+              countTop(v);
+            }
+          case Cond c:
+            countTop(c.item);
+          case Ref r:
+            countTop(r.call ?? r.body);
+          case Fn _ || ForX _ || Lit _ || Tok _ || Param _ || Tap _ || RecordX _:
+            return;
+        }
+      }
+
+      countTop(node);
+      final nameByCode = <String, String>{};
+      for (final code in topOrder) {
+        if ((topCounts[code] ?? 0) < 2) continue;
+        final c = sampleCall[code]!;
+        final rawHint = c.name.startsWith('_') ? c.name.substring(1) : c.name.split('.').first;
+        final localName = claimHintLocal(rawHint);
+        hoistedOut.add((localName, code));
+        nameByCode[code] = localName;
+      }
+      if (nameByCode.isEmpty) return node;
+
+      X replaceDup(X x) {
+        if (activeSubst.containsKey(x)) return x;
+        switch (x) {
+          case Sel s:
+            final on = replaceDup(s.on), off = replaceDup(s.off);
+            return identical(on, s.on) && identical(off, s.off)
+                ? s
+                : Sel(s.attr, s.flag, on, off, renames: s.renames, otherOn: s.otherOn);
+          case Call c:
+            final code = codeOf[c];
+            if (code != null && nameByCode.containsKey(code)) {
+              return Param(nameByCode[code]!);
+            }
+            var diff = false;
+            final pos = [
+              for (final p in c.pos)
+                () {
+                  final np = replaceDup(p);
+                  if (!identical(np, p)) diff = true;
+                  return np;
+                }(),
+            ];
+            final named = <String, X>{};
+            for (final e in c.named.entries) {
+              final nv = replaceDup(e.value);
+              if (!identical(nv, e.value)) diff = true;
+              named[e.key] = nv;
+            }
+            return diff ? (Call(c.name, pos: pos, named: named, ctorConst: c.ctorConst)..why = c.why) : c;
+          case MapX m:
+            var diff = false;
+            final items = [
+              for (final i in m.items)
+                () {
+                  final ni = replaceDup(i);
+                  if (!identical(ni, i)) diff = true;
+                  return ni;
+                }(),
+            ];
+            return diff ? MapX(m.keys, items) : m;
+          case TypedListX tl:
+            var diff = false;
+            final items = [
+              for (final i in tl.items)
+                () {
+                  final ni = replaceDup(i);
+                  if (!identical(ni, i)) diff = true;
+                  return ni;
+                }(),
+            ];
+            return diff ? TypedListX(tl.elementType, items) : tl;
+          case ListX l:
+            var diff = false;
+            final items = [
+              for (final i in l.items)
+                () {
+                  final ni = replaceDup(i);
+                  if (!identical(ni, i)) diff = true;
+                  return ni;
+                }(),
+            ];
+            return diff ? ListX(items) : l;
+          case Named nm:
+            final ni = replaceDup(nm.inner);
+            return identical(ni, nm.inner) ? nm : Named(nm.name, ni);
+          case Then t:
+            final nt = replaceDup(t.target);
+            return identical(nt, t.target) ? t : Then(nt, t.suffix);
+          case Pick p:
+            var diff = false;
+            final runs = [
+              for (final (bp, v) in p.runs)
+                () {
+                  final nv = replaceDup(v);
+                  if (!identical(nv, v)) diff = true;
+                  return (bp, nv);
+                }(),
+            ];
+            return diff ? Pick(runs, p.tokens) : p;
+          case Cond c:
+            final ni = replaceDup(c.item);
+            return identical(ni, c.item) ? c : Cond(c.test, ni);
+          case Ref r:
+            if (r.call != null) {
+              final nc = replaceDup(r.call!);
+              return identical(nc, r.call) ? r : nc;
+            }
+            final nb = replaceDup(r.body);
+            return identical(nb, r.body)
+                ? r
+                : Ref(
+                    nb,
+                    hint: r.hint,
+                    forced: r.forced,
+                    name: r.name,
+                    id: r.id,
+                    extractable: r.extractable,
+                    pinned: r.pinned,
+                  );
+          case Fn _ || ForX _ || Lit _ || Tok _ || Param _ || Tap _ || RecordX _:
+            return x;
+        }
+      }
+
+      return replaceDup(node);
+    }
+
+    /// Collapses consecutive `Positioned.fill(child: LayoutBuilder(builder:
+    /// (context, box) => Stack(clipBehavior: Clip.none, children: [...]))`
+    /// siblings inside a `Stack` (including conditional `if (cond) Positioned.fill(...)`
+    /// items) into a single shared `LayoutBuilder` + inner `Stack`, cutting 9 lines
+    /// of boilerplate per percentage-positioned sibling while preserving exact
+    /// paint order, constraints, and hit-testing.
+    List<X>? unwrapPosFill(X item, Map<X, X> activeSubst) {
+      if (activeSubst.containsKey(item)) return null;
+      if (item is Ref) {
+        if (item.call != null) return null;
+        return unwrapPosFill(item.body, activeSubst);
+      }
+      if (item is Cond) {
+        final inner = unwrapPosFill(item.item, activeSubst);
+        if (inner == null) return null;
+        return [for (final c in inner) Cond(item.test, c)];
+      }
+      if (item is Call && item.name == 'Positioned.fill' && item.pos.isEmpty && item.named.length == 1) {
+        var lb = item.named['child'];
+        while (lb is Ref && lb.call == null && !activeSubst.containsKey(lb)) {
+          lb = lb.body;
+        }
+        if (lb is Call && lb.name == 'LayoutBuilder' && lb.pos.isEmpty && lb.named.length == 1) {
+          final fn = lb.named['builder'];
+          if (fn is Fn && fn.params == 'context, box') {
+            var st = fn.body;
+            while (st is Ref && st.call == null && !activeSubst.containsKey(st)) {
+              st = st.body;
+            }
+            if (st is Call &&
+                st.name == 'Stack' &&
+                st.pos.isEmpty &&
+                st.named.length == 2 &&
+                st.named['clipBehavior'] is Lit &&
+                (st.named['clipBehavior'] as Lit).code == 'Clip.none' &&
+                st.named['children'] is ListX) {
+              return (st.named['children'] as ListX).items;
+            }
+          }
+        }
+      }
+      return null;
+    }
+
+    X mergeAdjacentPosBuilders(X x, Map<X, X> activeSubst) {
+      if (activeSubst.containsKey(x)) return x;
+      switch (x) {
+        case Sel s:
+          final on = mergeAdjacentPosBuilders(s.on, activeSubst);
+          final off = mergeAdjacentPosBuilders(s.off, activeSubst);
+          return identical(on, s.on) && identical(off, s.off)
+              ? s
+              : Sel(s.attr, s.flag, on, off, renames: s.renames, otherOn: s.otherOn);
+        case Call c:
+          var diff = false;
+          final pos = [
+            for (final p in c.pos)
+              () {
+                final np = mergeAdjacentPosBuilders(p, activeSubst);
+                if (!identical(np, p)) diff = true;
+                return np;
+              }(),
+          ];
+          final named = <String, X>{};
+          for (final e in c.named.entries) {
+            var nv = mergeAdjacentPosBuilders(e.value, activeSubst);
+            if (c.name == 'Stack' && e.key == 'children' && nv is ListX && nv.items.length >= 2) {
+              final items = nv.items;
+              final out = <X>[];
+              var mergedAny = false;
+              var i = 0;
+              while (i < items.length) {
+                final first = unwrapPosFill(items[i], activeSubst);
+                if (first == null) {
+                  out.add(items[i++]);
+                  continue;
+                }
+                final runInner = <X>[...first];
+                var j = i + 1;
+                while (j < items.length) {
+                  final next = unwrapPosFill(items[j], activeSubst);
+                  if (next == null) break;
+                  runInner.addAll(next);
+                  j++;
+                }
+                if (j - i >= 2) {
+                  mergedAny = true;
+                  out.add(
+                    Call(
+                      'Positioned.fill',
+                      named: {
+                        'child': Call(
+                          'LayoutBuilder',
+                          named: {
+                            'builder': Fn(
+                              'context, box',
+                              Call(
+                                'Stack',
+                                named: {'clipBehavior': const Lit('Clip.none'), 'children': ListX(runInner)},
+                              ),
+                            ),
+                          },
+                        ),
+                      },
+                    ),
+                  );
+                } else {
+                  out.add(items[i]);
+                }
+                i = j;
+              }
+              if (mergedAny) {
+                nv = ListX(out);
+                diff = true;
+              }
+            }
+            if (!identical(nv, e.value)) diff = true;
+            named[e.key] = nv;
+          }
+          return diff ? (Call(c.name, pos: pos, named: named, ctorConst: c.ctorConst)..why = c.why) : c;
+        case MapX m:
+          var diff = false;
+          final items = [
+            for (final i in m.items)
+              () {
+                final ni = mergeAdjacentPosBuilders(i, activeSubst);
+                if (!identical(ni, i)) diff = true;
+                return ni;
+              }(),
+          ];
+          return diff ? MapX(m.keys, items) : m;
+        case TypedListX tl:
+          var diff = false;
+          final items = [
+            for (final i in tl.items)
+              () {
+                final ni = mergeAdjacentPosBuilders(i, activeSubst);
+                if (!identical(ni, i)) diff = true;
+                return ni;
+              }(),
+          ];
+          return diff ? TypedListX(tl.elementType, items) : tl;
+        case ListX l:
+          var diff = false;
+          final items = [
+            for (final i in l.items)
+              () {
+                final ni = mergeAdjacentPosBuilders(i, activeSubst);
+                if (!identical(ni, i)) diff = true;
+                return ni;
+              }(),
+          ];
+          return diff ? ListX(items) : l;
+        case Named nm:
+          final ni = mergeAdjacentPosBuilders(nm.inner, activeSubst);
+          return identical(ni, nm.inner) ? nm : Named(nm.name, ni);
+        case Fn f:
+          final nb = mergeAdjacentPosBuilders(f.body, activeSubst);
+          return identical(nb, f.body) ? f : Fn(f.params, nb);
+        case Then t:
+          final nt = mergeAdjacentPosBuilders(t.target, activeSubst);
+          return identical(nt, t.target) ? t : Then(nt, t.suffix);
+        case Pick p:
+          var diff = false;
+          final runs = [
+            for (final (bp, v) in p.runs)
+              () {
+                final nv = mergeAdjacentPosBuilders(v, activeSubst);
+                if (!identical(nv, v)) diff = true;
+                return (bp, nv);
+              }(),
+          ];
+          return diff ? Pick(runs, p.tokens) : p;
+        case Cond c:
+          final ni = mergeAdjacentPosBuilders(c.item, activeSubst);
+          return identical(ni, c.item) ? c : Cond(c.test, ni);
+        case Ref r:
+          if (r.call != null) return r;
+          final nb = mergeAdjacentPosBuilders(r.body, activeSubst);
+          return identical(nb, r.body)
+              ? r
+              : Ref(
+                  nb,
+                  hint: r.hint,
+                  forced: r.forced,
+                  name: r.name,
+                  id: r.id,
+                  extractable: r.extractable,
+                  pinned: r.pinned,
+                );
+        default:
+          return x;
+      }
+    }
+
+    final activeSubst = Map<X, X>.identity();
+    if (subst != null) activeSubst.addAll(subst);
     final prevSubst = X.subst;
     X.subst = activeSubst;
     final hoisted = <(String, String)>[];
     try {
       for (final r in shared) {
-        final localName = claimLocal(r);
+        final localName = claimHintLocal(r.name ?? r.hint);
         final localCtx = _StyleSheet._cleanCtx(r.name ?? r.hint);
-        final preparedLocal = hoistBuilderFns(r.body, activeSubst);
+        final preparedLocal = hoistBuilderFns(mergeAdjacentPosBuilders(r.body, activeSubst), activeSubst);
         final localNode = sheet == null
             ? preparedLocal
             : sheet.rewrite(
@@ -11304,11 +11925,12 @@ class Emitter {
         hoisted.add((localName, localNode.render(false)));
         activeSubst[r] = Param(localName);
       }
-      final preparedRoot = hoistBuilderFns(root, activeSubst);
+      final preparedRoot = hoistBuilderFns(mergeAdjacentPosBuilders(root, activeSubst), activeSubst);
       final bodyNode = sheet == null
           ? preparedRoot
           : sheet.rewrite(preparedRoot, ctx: ctx, subst: activeSubst, owners: owners);
-      return (hoisted, bodyNode.render(false));
+      final finalBody = hoistStructuralDuplicates(bodyNode, hoisted, activeSubst);
+      return (hoisted, finalBody.render(false));
     } finally {
       X.subst = prevSubst;
     }

@@ -1062,7 +1062,16 @@ class _StyleSheet {
 
     final newNamed = <String, X>{};
     for (final e in c.named.entries) {
-      final slot = _styleSlot(c.name, e.key);
+      var slot = _styleSlot(c.name, e.key);
+      if (slot == null && !insideStyles && c.name == 'BackdropFilter' && e.key == 'filter') {
+        final u = _unwrapTok(e.value);
+        if (u is Call && (u.name == 'ColorFilter.matrix' || u.name == 'ColorFilter.mode')) {
+          slot = ('filter', 'ColorFilter', false);
+        }
+      }
+      if (slot == null && !insideStyles && c.name.startsWith('_')) {
+        slot = _inferredValueSlot(e.value);
+      }
       if (slot != null && !insideStyles) {
         final (kind, returnType, nullable) = slot;
         final hoisted = _hoistSlotOrBranches(
@@ -1186,6 +1195,52 @@ class _StyleSheet {
       default:
         return null;
     }
+  }
+
+  /// Infers a hoistable style slot (`TextStyle` / `BoxDecoration` / `ShapeDecoration`)
+  /// for style arguments passed directly to extracted private widgets (e.g.
+  /// `_Card(labelStyle: TextStyle(...))`). Uses the concrete subtype so it stays
+  /// assignable to both concrete (`BoxDecoration`) and abstract (`Decoration`) params.
+  (String kind, String returnType, bool nullable)? _inferredValueSlot(X val) {
+    final u = _unwrapTok(val);
+    if (u is Call) {
+      if (u.name == 'TextStyle') return ('textStyle', 'TextStyle', false);
+      if (u.name == 'BoxDecoration') return ('decoration', 'BoxDecoration', false);
+      if (u.name == 'ShapeDecoration') return ('decoration', 'ShapeDecoration', false);
+    }
+    if (u is Sel) {
+      final a = _inferredValueSlot(u.on);
+      final b = _inferredValueSlot(u.off);
+      if (a != null && b != null && a.$1 == b.$1 && a.$2 == b.$2) {
+        return (a.$1, a.$2, a.$3 || b.$3);
+      }
+      if (a != null && u.off is Lit && (u.off as Lit).code == 'null') {
+        return (a.$1, a.$2, true);
+      }
+      if (b != null && u.on is Lit && (u.on as Lit).code == 'null') {
+        return (b.$1, b.$2, true);
+      }
+    }
+    if (u is Pick && u.runs.isNotEmpty) {
+      (String, String, bool)? first;
+      var nullable = false;
+      for (final (_, value) in u.runs) {
+        if (value is Lit && value.code == 'null') {
+          nullable = true;
+          continue;
+        }
+        final s = _inferredValueSlot(value);
+        if (s == null) return null;
+        if (first == null) {
+          first = s;
+        } else if (first.$1 != s.$1 || first.$2 != s.$2) {
+          return null;
+        }
+        nullable = nullable || s.$3;
+      }
+      if (first != null) return (first.$1, first.$2, nullable);
+    }
+    return null;
   }
 
   /// Hoists [val] directly when closed (modulo owner params), or recurses into
