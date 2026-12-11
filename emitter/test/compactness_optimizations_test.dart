@@ -1,6 +1,8 @@
 import 'dart:io';
 
 import 'package:h2f/h2f.dart';
+import 'package:h2f/src/components.dart';
+import 'package:h2f/src/names.dart';
 import 'package:test/test.dart';
 
 void main() {
@@ -1121,5 +1123,25 @@ void main() {
     } finally {
       tmp.deleteSync(recursive: true);
     }
+  });
+
+  test('SharedComponents skips promoting widgets referencing screen-local private top-level tables', () {
+    final sc = SharedComponents(sharedStyleNames: const {});
+    const decl = '''
+class _Bar extends StatelessWidget {
+  const _Bar();
+
+  @override
+  Widget build(BuildContext context) {
+    return Row(
+      children: [for (final item in _barItems) Text(item)],
+    );
+  }
+}''';
+    sc.recordDef('s0', decl);
+    sc.recordDef('s1', decl);
+    sc.freeze(DartNames());
+    expect(sc.promotedFor('s0'), isEmpty);
+    expect(sc.promotedFor('s1'), isEmpty);
   });
 }

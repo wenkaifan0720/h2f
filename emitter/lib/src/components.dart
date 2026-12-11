@@ -70,6 +70,10 @@ class SharedComponents {
     r'^((?:///[^\n]*\n)*)class\s+(_[A-Za-z][A-Za-z0-9]*)\s+extends\s+(StatelessWidget|StatefulWidget)\b',
   );
   static final _privateClassRefRx = RegExp(r'\b(_[A-Z][A-Za-z0-9]*)\b');
+  static final _privateValueRefRx = RegExp(r'(?<![.\w])(_[a-z][A-Za-z0-9_]*)\b');
+  static final _localPrivateDeclRx = RegExp(
+    r'(?:(?:late\s+)?(?:final|var|const)\s+(?:[A-Za-z_][A-Za-z0-9_?]*(?:<[^>\n]+>)?\??\s+)?|(?:^|\n)\s*(?:static\s+)?(?:[A-Z][A-Za-z0-9_?]*(?:<[^>\n]+>)?\??|int|double|bool|num|String|void)\s+|this\.)(_[a-z][A-Za-z0-9_]*)\b',
+  );
   static final _stylesRefRx = RegExp(r'\bstyles\.([A-Za-z_][A-Za-z0-9_]*)(\s*\(([^)]*)\))?');
   static final _screenVarClassRx = RegExp(r'\b(?:[A-Z][A-Za-z0-9]*Tokens|[A-Z][A-Za-z0-9]*Colors|_Tokens|_Colors)\.');
 
@@ -280,10 +284,48 @@ class SharedComponents {
     return out;
   }
 
+  static String _stripStringsAndComments(String src) {
+    final buf = StringBuffer();
+    String? quote;
+    for (var i = 0; i < src.length; i++) {
+      final ch = src[i];
+      if (quote != null) {
+        if (ch == '\\' && i + 1 < src.length) {
+          i++;
+        } else if (ch == quote) {
+          quote = null;
+        }
+        buf.write(' ');
+        continue;
+      }
+      if (ch == '/' && i + 1 < src.length && src[i + 1] == '/') {
+        while (i < src.length && src[i] != '\n') {
+          i++;
+        }
+        buf.write('\n');
+        continue;
+      }
+      if (ch == "'" || ch == '"') {
+        quote = ch;
+        buf.write(' ');
+        continue;
+      }
+      buf.write(ch);
+    }
+    return buf.toString();
+  }
+
   static bool _hasOnlyOwnPrivateRefs(String decl, String localName, {required bool isStateful}) {
+    final code = _stripStringsAndComments(decl);
     final allowedPrivate = <String>{localName, if (isStateful) '${localName}State'};
-    for (final m in _privateClassRefRx.allMatches(decl)) {
+    for (final m in _privateClassRefRx.allMatches(code)) {
       if (!allowedPrivate.contains(m[1]!)) return false;
+    }
+    final localPrivates = <String>{
+      for (final m in _localPrivateDeclRx.allMatches(code)) m[1]!,
+    };
+    for (final m in _privateValueRefRx.allMatches(code)) {
+      if (!localPrivates.contains(m[1]!)) return false;
     }
     return true;
   }
