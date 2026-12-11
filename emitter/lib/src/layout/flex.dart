@@ -1815,6 +1815,34 @@ extension _Flex on Emitter {
           }
           return false;
         }();
+    if (!options.referenceOnly &&
+        !overflowRow &&
+        !overflowCross &&
+        !rowStretch &&
+        knownW &&
+        hasOwnSizedH &&
+        items.length == 1 &&
+        children.length == 1 &&
+        kinds[0] != _Along.grows &&
+        justify == 'MainAxisAlignment.center' &&
+        rowAlign == 'CrossAxisAlignment.center') {
+      final k = items.single;
+      if (k is Node && k['position'] != 'sticky') {
+        final nW = _bb(n, 'width', horizontal: true);
+        final roomW = nW != null && nW.isPx ? math.max(0.0, nW.px - (_padding(n) + _border(n)).h) : null;
+        final kW = _bb(k, 'width', horizontal: true);
+        final itemW = k.tag == 'svg'
+            ? _svgSize(k).$1 + (_padding(k) + _border(k)).h + _pxOf(k, 'margin-left') + _pxOf(k, 'margin-right')
+            : (kW != null && kW.isPx ? kW.px + _pxOf(k, 'margin-left') + _pxOf(k, 'margin-right') : 0.0);
+        if (roomW != null && itemW > 0 && itemW <= roomW + 0.01) {
+          var single = children.single;
+          if (single is Call && single.name == 'Flexible' && single.named.keys.every((key) => key == 'child')) {
+            single = single.named['child']!;
+          }
+          return Call('Center', named: {'child': single});
+        }
+      }
+    }
     if (overflowRow || overflowCross) {
       final hAl = overflowRow
           ? switch (justify) {
