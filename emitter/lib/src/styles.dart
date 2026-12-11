@@ -2018,6 +2018,7 @@ class _StyleSheet {
     'FontVariation',
     'FontWeight',
     'Gradient',
+    'GradientRotation',
     'ImageRepeat',
     'LinearGradient',
     'MediaQuery',

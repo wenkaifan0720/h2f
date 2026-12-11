@@ -433,6 +433,7 @@ class Pick extends X {
       'LinearGradient',
       'RadialGradient',
       'SweepGradient',
+      'GradientRotation',
       'ColorFilter',
       'DecorationImage',
       'FaceMetrics',

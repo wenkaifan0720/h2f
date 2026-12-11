@@ -1792,7 +1792,14 @@ class Emitter {
         // `inline-flex` box is shrink-to-fit, not stretched to a tight width.
         final finiteH = ctx.parent != Parent.flexLine && ((h != null && h.isFixed) || ((h == null || h.isAuto) && ctx.tightH));
         final boundedH = (h != null && h.isFixed) || ctx.boundedH;
-        final flexTightW = display == 'inline-flex' && (w == null || w.isAuto) ? false : tightW;
+        final flexTightW =
+            (w == null || w.isAuto) &&
+                    (display == 'inline-flex' ||
+                        (!options.referenceOnly &&
+                            ctx.parent == Parent.column &&
+                            !_widthFromAbove(n, forLayout: true)))
+                ? false
+                : tightW;
         content = _flex(
           n,
           Ctx(
@@ -2054,7 +2061,7 @@ class Emitter {
     } else if (_insetClip(n['clip-path'], drawn) case final clipped?) {
       drawn = clipped;
     }
-    if (mask != null && !maskInBackdrop) drawn = _masked(mask, drawn);
+    if (mask != null && !maskInBackdrop) drawn = _masked(mask, drawn, inBackdrop: blend != null);
 
     final opacity = _num(n['opacity']);
     if (blend != null) {
@@ -7085,13 +7092,17 @@ class Emitter {
     final key = c.named['key'];
     // Fuse `SizedBox(width: W, height: H, child: SvgPicture.string(svg, ...))` into
     // `SvgPicture.string(svg, width: W, height: H, ...)` when finite dimensions aren't already set.
+    // Never fuse both `width` and `height` when an explicit `fit` (`BoxFit.cover`/`fill`/etc.)
+    // is set: `vector_graphics`'s `VectorGraphic.build` overwrites `width` with
+    // `height * pictureAspect` whenever `height != null`, defeating `BoxFit.cover`/`fill`.
     if (c.name == 'SizedBox' &&
         (c.named['width'] != null || c.named['height'] != null) &&
         c.named.keys.every((k) => k == 'width' || k == 'height' || k == 'child' || k == 'key') &&
         inner.name == 'SvgPicture.string' &&
         inner.pos.length == 1 &&
         inner.named['width'] == null &&
-        inner.named['height'] == null) {
+        inner.named['height'] == null &&
+        (inner.named['fit'] == null || c.named['width'] == null || c.named['height'] == null)) {
       return Call(
         'SvgPicture.string',
         pos: inner.pos,
@@ -11688,7 +11699,7 @@ class Emitter {
         'TextStyle', 'BoxDecoration', 'ShapeDecoration', 'OuterShadow', 'InnerShadow',
         'EdgeInsets', 'EdgeInsetsDirectional', 'BorderRadius', 'Border', 'BorderSide', 'Radius',
         'BoxConstraints', 'Color', 'Offset', 'Size', 'Alignment', 'AlignmentDirectional',
-        'LinearGradient', 'RadialGradient', 'SweepGradient', 'BoxShadow', 'Shadow',
+        'LinearGradient', 'RadialGradient', 'SweepGradient', 'GradientRotation', 'BoxShadow', 'Shadow',
         'FontFeature', 'FontVariation', 'Duration', 'Cubic', 'Matrix4', 'Rect',
         'HtmlRequest', 'Key', 'ValueKey', 'GlobalKey', 'ObjectKey', 'UniqueKey',
         'TextSpan', 'WidgetSpan', 'InlineFont', 'FaceMetrics', 'TrackSize', 'AutoEdges',
@@ -13391,7 +13402,7 @@ class _FocusStateState extends State<_FocusState> {
     const valueCallNames = {
       'EdgeInsets', 'EdgeInsetsDirectional', 'BorderRadius', 'Radius', 'Border', 'BorderSide',
       'BoxConstraints', 'BoxDecoration', 'TextStyle', 'Color', 'Offset', 'Size', 'Alignment',
-      'LinearGradient', 'RadialGradient', 'SweepGradient', 'BoxShadow', 'Shadow', 'FontFeature',
+      'LinearGradient', 'RadialGradient', 'SweepGradient', 'GradientRotation', 'BoxShadow', 'Shadow', 'FontFeature',
       'FontVariation', 'Duration', 'Cubic', 'HtmlRequest', 'Key', 'TextSpan', 'SvgTheme',
     };
     bool isValueCall(String name) => valueCallNames.contains(name.split('.').first);

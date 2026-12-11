@@ -1273,4 +1273,151 @@ class _Bar extends StatelessWidget {
     expect(code, contains('Align('));
     expect(code, contains('width: 36'));
   });
+
+  test('Blend + mask-image uses foreground DecoratedBox dstIn instead of ShaderMask', () {
+    final page = Page.fromJson({
+      'viewport': {'width': 390, 'height': 844},
+      'pictures': {
+        'aura': {'width': 512, 'height': 512, 'ratio': 1.0},
+      },
+      'root': {
+        'id': 'root',
+        'tag': 'div',
+        'style': {'display': 'block', 'width': '390px', 'height': '390px'},
+        'children': [
+          {
+            'id': 'img1',
+            'tag': 'img',
+            'attrs': {'src': 'picture:aura'},
+            'style': {
+              'display': 'block',
+              'width': '254px',
+              'height': '254px',
+              'object-fit': 'contain',
+              'mix-blend-mode': 'screen',
+              'mask-image': 'radial-gradient(circle, rgb(0, 0, 0) 56%, rgba(0, 0, 0, 0) 74%)',
+            },
+          },
+        ],
+      },
+    }, id: 'blend_mask');
+    final code = (Emitter(page, Tokens(), options: const Options(plain: true))..lower()).render();
+    expect(code, contains('Blend('));
+    expect(code, contains('BlendMode.screen'));
+    expect(code, contains('DecoratedBox('));
+    expect(code, contains('dstIn'));
+    expect(code, isNot(contains('ShaderMask(')));
+  });
+
+  test('wrapping text-overflow ellipsis omits Flutter ellipsis; slice SVG strips root dims; conic-gradient emits SweepGradient', () {
+    final page = Page.fromJson({
+      'viewport': {'width': 390, 'height': 844},
+      'root': {
+        'id': 'root',
+        'tag': 'div',
+        'style': {'display': 'flex', 'flex-direction': 'column', 'width': '390px', 'height': '844px'},
+        'children': [
+          {
+            'id': 'wrapTitle',
+            'tag': 'div',
+            'style': {
+              'display': 'block',
+              'overflow': 'hidden',
+              'text-overflow': 'ellipsis',
+              'white-space': 'normal',
+            },
+            'text': {'font-size': '20px', 'color': 'rgb(0, 0, 0)', 'white-space': 'normal'},
+            'children': [
+              {'text': 'Half Dome via Mist & John Muir Trails'},
+            ],
+          },
+          {
+            'id': 'mapSvg',
+            'tag': 'svg',
+            'svg': '<svg width="358" height="84" viewBox="0 0 390 260" preserveAspectRatio="xMidYMid slice" style="width:358px;height:84px;display:block"><rect width="390" height="260" fill="#222"/></svg>',
+            'style': {'display': 'block', 'width': '358px', 'height': '84px'},
+          },
+          {
+            'id': 'disc',
+            'tag': 'div',
+            'style': {
+              'display': 'block',
+              'width': '200px',
+              'height': '200px',
+              'background-image': 'conic-gradient(from 40deg, rgba(255, 255, 255, 0.22), rgba(0, 0, 0, 0) 50%, rgba(255, 255, 255, 0.22))',
+            },
+          },
+          {
+            'id': 'centerCol',
+            'tag': 'div',
+            'style': {'display': 'flex', 'flex-direction': 'column', 'align-items': 'center'},
+            'children': [
+              {
+                'id': 'pill',
+                'tag': 'div',
+                'style': {'display': 'inline-flex', 'align-items': 'center', 'column-gap': '6px', 'padding-left': '12px', 'padding-right': '12px'},
+                'children': [
+                  {
+                    'id': 'lbl',
+                    'tag': 'span',
+                    'style': {'display': 'block'},
+                    'text': {'font-size': '14px', 'color': 'rgb(0, 0, 0)'},
+                    'children': [
+                      {'text': 'Singapore Dollar'},
+                    ],
+                  },
+                ],
+              },
+            ],
+          },
+          {
+            'id': 'gridFill',
+            'tag': 'div',
+            'style': {
+              'display': 'grid',
+              'flex-grow': '1',
+              'flex-shrink': '1',
+              'flex-basis': '0%',
+              'grid-template-columns': '1fr 1fr',
+              'row-gap': '12px',
+              'column-gap': '12px',
+            },
+            'children': [
+              for (var i = 0; i < 4; i++)
+                {
+                  'id': 'card$i',
+                  'tag': 'div',
+                  'style': {'display': 'block', 'background-color': 'rgb(20, 20, 20)'},
+                  'children': [
+                    {'text': 'Card $i'},
+                  ],
+                },
+            ],
+          },
+        ],
+      },
+    }, id: 'showcase_visual_fixes');
+    final tokens = Tokens();
+    final e = Emitter(page, tokens, options: const Options(plain: true, splitStyles: true))..lower();
+    e.render();
+    tokens.frozen = true;
+    final code = e.render();
+    final styles = e.stylesSource ?? '';
+    // Wrapping text-overflow: ellipsis without -webkit-line-clamp must not truncate to 1 line.
+    expect(code, isNot(contains('ellipsis')));
+    // Slice SVG strips width/height/preserveAspectRatio from markup, keeps outer SizedBox
+    // (avoiding vector_graphics width override when both width+height are passed), and uses BoxFit.cover.
+    expect(code, contains('SizedBox(width: 358, height: 84, child: SvgPicture.string('));
+    expect(code, contains('cover'));
+    expect(styles, contains('viewBox="0 0 390 260"'));
+    expect(styles, isNot(contains('width="358"')));
+    expect(styles, isNot(contains('preserveAspectRatio=')));
+    // conic-gradient lowers to SweepGradient with GradientRotation.
+    expect(styles, contains('SweepGradient('));
+    expect(styles, contains('GradientRotation('));
+    // Auto-width inline-flex pill does not wrap its short label in Flexible.
+    expect(code, isNot(contains('Flexible(')));
+    // Definite-height multi-row auto grid keeps Tracks for CSS Grid §11.5 row stretching.
+    expect(code, contains('Tracks('));
+  });
 }

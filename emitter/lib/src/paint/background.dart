@@ -115,7 +115,9 @@ extension _Backgrounds on Emitter {
       } else if (layer.startsWith('linear-gradient(') ||
           layer.startsWith('repeating-linear-gradient(') ||
           layer.startsWith('radial-gradient(') ||
-          layer.startsWith('repeating-radial-gradient(')) {
+          layer.startsWith('repeating-radial-gradient(') ||
+          layer.startsWith('conic-gradient(') ||
+          layer.startsWith('repeating-conic-gradient(')) {
         // A gradient's is drawn over the whole area instead, as it was before
         // its tiles were laid ([_band]).
         final size = nth('background-size', i, 'auto');
@@ -132,6 +134,8 @@ extension _Backgrounds on Emitter {
         );
         final g = layer.contains('linear-gradient(')
             ? _linearGradient(n, layer, tile: band != null)
+            : layer.contains('conic-gradient(')
+            ? _conicGradient(n, layer)
             : _radialGradient(n, layer, tile: band != null);
         if (g != null) {
           if (band == null) {
@@ -171,6 +175,8 @@ extension _Backgrounds on Emitter {
         ? _linearGradient(n, layer)
         : layer.contains('radial-gradient(')
         ? _radialGradient(n, layer)
+        : layer.contains('conic-gradient(')
+        ? _conicGradient(n, layer)
         : null;
     if (g == null) {
       stats.gap('background-clip: text of ${layer.split('(').first}');
@@ -980,6 +986,108 @@ extension _Backgrounds on Emitter {
         'stops': plain ? null : ListX([for (final p in pos) nx(p)]),
         'tileMode': repeating ? const Lit('TileMode.repeated') : null,
         'transform': oval,
+      },
+    );
+  }
+
+  /// `conic-gradient()` (css-images-4 3.4) as a Flutter [SweepGradient].
+  /// CSS starts at 12 o'clock (`0deg`) clockwise whereas Flutter's
+  /// [SweepGradient] starts at 3 o'clock (`0 rad`), so `from <angle>` maps to
+  /// `GradientRotation(fromRad - pi / 2)`.
+  X? _conicGradient(Node n, String v) {
+    final repeating = v.startsWith('repeating-');
+    if (repeating) stats.gap('repeating-conic-gradient');
+    final args = splitCommas(v.substring(v.indexOf('(') + 1, v.length - 1)).map((s) => s.trim()).toList();
+    if (args.isEmpty) return null;
+    final (tokens, method) = _gradientPrelude(args.first);
+    final isHead = method != null ||
+        (tokens.isNotEmpty && (tokens.first == 'from' || tokens.first == 'at') && tokens.every((t) => cssColor(t) == null));
+    var fromRad = 0.0;
+    double xShare = 0.5, yShare = 0.5;
+    if (isHead) {
+      final at = tokens.indexOf('at');
+      final headPart = at < 0 ? tokens : tokens.sublist(0, at);
+      for (var i = 0; i < headPart.length; i++) {
+        if (headPart[i] == 'from' && i + 1 < headPart.length) {
+          fromRad = _angle(headPart[i + 1]);
+          i++;
+        }
+      }
+      if (at >= 0) {
+        var p = tokens.sublist(at + 1);
+        double? one(String t) => switch (t) {
+          'left' || 'top' => 0.0,
+          'center' => 0.5,
+          'right' || 'bottom' => 1.0,
+          _ => parseLen(t)?.share,
+        };
+        if (p.length == 1) p = p[0] == 'top' || p[0] == 'bottom' ? ['center', p[0]] : [p[0], 'center'];
+        if (p.length >= 2) {
+          if (p[0] == 'top' || p[0] == 'bottom' || p[1] == 'left' || p[1] == 'right') p = [p[1], p[0]];
+          xShare = one(p[0]) ?? xShare;
+          yShare = one(p[1]) ?? yShare;
+        }
+      }
+    }
+    final stopArgs = isHead ? args.sublist(1) : args;
+    final colors = <String>[];
+    final shares = <double?>[];
+    final angleRe = RegExp(r'^-?(?:\d+\.?\d*|\.\d+)(?:deg|rad|grad|turn)$');
+    double? stopFrac(String p) {
+      if (p.endsWith('%')) {
+        final v = double.tryParse(p.substring(0, p.length - 1));
+        return v == null ? null : v / 100;
+      }
+      if (angleRe.hasMatch(p)) return _angle(p) / (2 * math.pi);
+      if (p == '0') return 0.0;
+      return null;
+    }
+
+    for (final s in stopArgs) {
+      final parts = splitSpaces(s);
+      final fracs = <double>[];
+      String? color;
+      for (final p in parts) {
+        final f = stopFrac(p);
+        if (f != null) {
+          fracs.add(f);
+        } else {
+          color = p;
+        }
+      }
+      if (color == null) {
+        stats.gap('gradient colour hint');
+        continue;
+      }
+      final resolvedColor = _resolveStopColor(n, color);
+      if (fracs.isEmpty) {
+        colors.add(resolvedColor);
+        shares.add(null);
+      } else {
+        for (final f in fracs.take(2)) {
+          colors.add(resolvedColor);
+          shares.add(f);
+        }
+      }
+    }
+    if (colors.length < 2) return null;
+    final clear = _premultiplied(
+      _inSpace([for (final (i, p) in _fillStops(shares).indexed) (colors[i], (p, 0.0))], method),
+      polar: _polar(method),
+    );
+    final pos = [for (final s in clear) s.$2.$1];
+    final inks = ListX([for (final s in clear) _color(s.$1) ?? Lit('Color(0x00000000)')]);
+    final even = [for (var i = 0; i < pos.length; i++) i / (pos.length - 1)];
+    final plain = [for (var i = 0; i < pos.length; i++) (pos[i] - even[i]).abs() < 1e-9].every((s) => s);
+    final rot = fromRad - math.pi / 2;
+    return Call(
+      'SweepGradient',
+      named: {
+        'center': _alignment(2 * xShare - 1, 2 * yShare - 1, center: true),
+        'colors': inks,
+        'stops': plain ? null : ListX([for (final p in pos) nx(p)]),
+        'tileMode': repeating ? const Lit('TileMode.repeated') : null,
+        'transform': rot.abs() < 1e-9 ? null : Call('GradientRotation', pos: [nx(double.parse(rot.toStringAsFixed(5)))]),
       },
     );
   }

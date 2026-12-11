@@ -724,6 +724,13 @@ extension _Grid on Emitter {
     final hasStickyChild = items.any((it) => it.node['position'] == 'sticky') || _holdsSticky(n);
     if ((rawRows != 'none' || hasStickyChild) && rows.length != 1) return null;
 
+    // CSS Grid §11.5: under `align-content: normal/stretch` (default), a
+    // multi-row grid whose height comes from its container (`flex: 1`, fixed
+    // `height`, etc.) stretches its `auto` row tracks equally to fill free
+    // block space. Keep `Tracks` so row track distribution matches CSS.
+    final stretchesAutoRows = ac == null || ac == 'normal' || ac == 'stretch';
+    if (rows.length > 1 && stretchesAutoRows && !_contentTall(n, grid: true)) return null;
+
     // Multi-row grids with `auto` tracks would not align column widths across
     // independent Rows; allow `auto` tracks only in a single-row grid.
     final hasAuto = tracks.any((t) => t.kind == 'auto');

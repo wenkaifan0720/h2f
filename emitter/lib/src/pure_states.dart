@@ -141,6 +141,7 @@ extension _PureStates on Emitter {
     'LinearGradient',
     'RadialGradient',
     'SweepGradient',
+    'GradientRotation',
     'GradientBand',
     'GradientOval',
     'GradientStripe',

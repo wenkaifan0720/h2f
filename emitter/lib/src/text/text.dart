@@ -313,7 +313,7 @@ extension _Text on Emitter {
     final emoji = plainOut.any((p) => _emoji.hasMatch(p.$1));
     final base = _textStyle(t, emoji: emoji, node: n);
     final clamp = _lineClamp(n);
-    final ellipsis = n['text-overflow'] == 'ellipsis' && _clips(n);
+    final ellipsis = n['text-overflow'] == 'ellipsis' && _clips(n) && (!wraps || clamp != null);
     final align = switch (t['text-align']) {
       'center' || '-webkit-center' => 'TextAlign.center',
       'right' || 'end' || '-webkit-right' => 'TextAlign.right',
@@ -364,11 +364,26 @@ extension _Text on Emitter {
       named['strutStyle'] = Call(
         'StrutStyle',
         named: {
-          for (final k in const ['fontFamily', 'fontSize', 'fontWeight', 'fontStyle', 'height', 'leadingDistribution'])
+          for (final k in const [
+            'fontFamily',
+            'package',
+            'fontSize',
+            'fontWeight',
+            'fontStyle',
+            'height',
+            'leadingDistribution',
+          ])
             k: s[k],
           'forceStrutHeight': const Lit('true'),
         },
       );
+    } else if (!options.referenceOnly && pictured == null && _hasMissingFallbackSymbol(plainOut, t)) {
+      // Lock the line box to the primary font's exact CSS line-height (using
+      // explicit `height` even for `line-height: normal`, because Flutter's
+      // `StrutStyle(height: null, forceStrutHeight: true)` shrinks to 1.0x em)
+      // so CanvasKit's tall fallback symbol fonts (`▾`, `★`, `●`) don't inflate
+      // the line box.
+      named['strutStyle'] = _missingFallbackStrut(t, emoji: emoji);
     } else if (!options.referenceOnly) {
       // CSS 2.1 §10.8.1: every line box starts with the block's strut as its
       // minimum line height, even when a child span (or sole span) sets a
@@ -379,7 +394,15 @@ extension _Text on Emitter {
         named['strutStyle'] = Call(
           'StrutStyle',
           named: {
-            for (final k in const ['fontFamily', 'fontSize', 'fontWeight', 'fontStyle', 'height', 'leadingDistribution'])
+            for (final k in const [
+              'fontFamily',
+              'package',
+              'fontSize',
+              'fontWeight',
+              'fontStyle',
+              'height',
+              'leadingDistribution',
+            ])
               k: s[k],
           },
         );
@@ -787,7 +810,14 @@ extension _Text on Emitter {
     final bg = _color(contentNode['background-color']);
     final argb = cssColor(contentNode['background-color']) ?? 0;
     final hasBg = bg != null && argb != 0;
-    X chip = Call('Text', pos: [_Text._paragraphLiteral(s)], named: {'style': style});
+    final chipStrut = !options.referenceOnly && _hasMissingFallbackSymbol([(s, kt)], kt)
+        ? _missingFallbackStrut(kt, emoji: emoji)
+        : null;
+    X chip = Call(
+      'Text',
+      pos: [_Text._paragraphLiteral(s)],
+      named: {'style': style, if (chipStrut != null) 'strutStyle': chipStrut},
+    );
     final dec = (hasBg || border != null || radius != null)
         ? _shared(
             'd',
@@ -1024,6 +1054,57 @@ extension _Text on Emitter {
               p.$2['font-weight'] == t['font-weight'] &&
               p.$2['font-style'] == t['font-style']),
     );
+  }
+
+  Call _missingFallbackStrut(Map<String, String> t, {required bool emoji}) {
+    final s = _styleCall(t, emoji).named;
+    final size = px(t['font-size']) ?? 16;
+    final h = s['height'] ?? nx(double.parse((_lineHeightPx(t) / size).toStringAsFixed(5)));
+    return Call(
+      'StrutStyle',
+      named: {
+        for (final k in const ['fontFamily', 'package', 'fontSize', 'fontWeight', 'fontStyle']) k: s[k],
+        'height': h,
+        'leadingDistribution': s['leadingDistribution'] ?? const Lit('TextLeadingDistribution.even'),
+        'forceStrutHeight': const Lit('true'),
+      },
+    );
+  }
+
+  /// Whether every piece of [out] shares [t]'s font family, size and
+  /// line-height and contains a non-ASCII symbol missing from the bundled
+  /// primary face's `cmap` (so CanvasKit would fall back to Noto Sans Symbols
+  /// and inflate the line box by ~7–8px).
+  bool _hasMissingFallbackSymbol(List<(String, Map<String, String>)> out, Map<String, String> t) {
+    if (out.isEmpty) return false;
+    final sameLine = out.every(
+      (p) =>
+          identical(p.$2, t) ||
+          (p.$2['font-size'] == t['font-size'] &&
+              p.$2['line-height'] == t['line-height'] &&
+              p.$2['font-family'] == t['font-family']),
+    );
+    if (!sameLine) return false;
+    final face = _face(t);
+    if (face == null || face.file.startsWith(systemFontsDir)) return false;
+    for (final (s, _) in out) {
+      for (final cp in s.runes) {
+        if (cp <= 0x7F || cp >= 0x1F000) continue;
+        if (cp == 0x00A0 ||
+            cp == 0x200B ||
+            cp == 0x200C ||
+            cp == 0x200D ||
+            cp == 0x2060 ||
+            cp == 0xFEFF ||
+            cp == 0xFE0E ||
+            cp == 0xFE0F) {
+          continue;
+        }
+        if (_emojiPresentation.hasMatch(String.fromCharCode(cp))) continue;
+        if (glyphAdvance(face.file, cp) == null) return true;
+      }
+    }
+    return false;
   }
 
   /// [style] set in the emoji face.

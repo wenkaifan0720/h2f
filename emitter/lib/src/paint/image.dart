@@ -166,8 +166,8 @@ extension _Images on Emitter {
     }
     markup = _svgFontFamilies(_unfilledLines(_dashedCircles(_svgRgbaToOpacity(markup))));
     if (!options.referenceOnly) markup = _minifySvg(markup);
-    final name = _svgs.putIfAbsent(markup, () => '_svg${_svgs.length}');
-    final open = RegExp(r'<svg\b[^>]*>').firstMatch(markup)?[0] ?? '';
+    final openMatch = RegExp(r'<svg\b[^>]*>').firstMatch(markup);
+    final open = openMatch?[0] ?? '';
     final hasBox = RegExp(r'\sviewBox\s*=').hasMatch(open);
     final par = RegExp(r'''\spreserveAspectRatio\s*=\s*["']([^"']*)["']''').firstMatch(open)?[1]?.trim() ?? '';
     String? fit;
@@ -212,6 +212,31 @@ extension _Images on Emitter {
         center: true,
       );
     }
+    // `flutter_svg`'s `vector_graphics_compiler` ignores
+    // `preserveAspectRatio="... slice"` / `"none"` and pre-letterboxes the
+    // `viewBox` into the root `<svg>` `width`/`height` viewport, defeating
+    // Flutter's `BoxFit.cover` / `BoxFit.fill`. Strip root viewport dimensions
+    // so Flutter receives the raw `viewBox` picture and crops/fills accurately.
+    if (!options.referenceOnly && hasBox && openMatch != null && (fit == 'BoxFit.cover' || fit == 'BoxFit.fill')) {
+      var cleanOpen = open
+          .replaceAll(RegExp(r'''\s+(?:width|height|preserveAspectRatio)\s*=\s*(?:"[^"]*"|'[^']*')'''), '')
+          .replaceAllMapped(RegExp(r'''(\sstyle\s*=\s*)(["'])([^"']*)\2'''), (m) {
+            final decls = m[3]!
+                .split(';')
+                .map((d) => d.trim())
+                .where((d) {
+                  if (d.isEmpty) return false;
+                  final prop = d.split(':').first.trim().toLowerCase();
+                  return prop != 'width' && prop != 'height';
+                })
+                .join(';');
+            return decls.isEmpty ? '' : '${m[1]}${m[2]}$decls${m[2]}';
+          })
+          .replaceAll(RegExp(r'\s{2,}'), ' ')
+          .replaceAll(RegExp(r'\s+>'), '>');
+      markup = markup.replaceRange(openMatch.start, openMatch.end, cleanOpen);
+    }
+    final name = _svgs.putIfAbsent(markup, () => '_svg${_svgs.length}');
     return Call(
       'SvgPicture.string',
       pos: [Lit(name)],

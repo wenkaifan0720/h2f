@@ -293,6 +293,7 @@ extension _Filters on Emitter {
     X? g;
     if (layers.length == 1 && layer.startsWith('linear-gradient(')) g = _linearGradient(n, layer);
     if (layers.length == 1 && layer.startsWith('radial-gradient(')) g = _radialGradient(n, layer);
+    if (layers.length == 1 && layer.startsWith('conic-gradient(')) g = _conicGradient(n, layer);
     if (g == null) {
       stats.gap('mask-image: ${layer.split('(').first}');
     }
@@ -301,9 +302,10 @@ extension _Filters on Emitter {
 
   X _masked(X gradient, X body, {bool inBackdrop = false}) {
     if (inBackdrop) {
-      // The backdrop layer already contains the filtered source and the
-      // element. Apply alpha to both before that layer is restored. A
-      // ShaderMask outside it would start the filter on an empty surface.
+      // An enclosing backdrop or Blend already owns an isolated saveLayer
+      // containing this element. Paint the mask directly into that layer via
+      // BlendMode.dstIn rather than pushing a ShaderMaskLayer, which would
+      // split the PaintingContext and drop the enclosing Blend / Backdrop.
       return Call('DecoratedBox', named: {
         'position': const Lit('DecorationPosition.foreground'),
         'decoration': Call('BoxDecoration', named: {
