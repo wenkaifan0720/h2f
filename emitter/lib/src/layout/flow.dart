@@ -1124,11 +1124,12 @@ extension _Flow on Emitter {
       if (growsTightH) {
         item = Call('Expanded', named: {'flex': grow == 1 ? null : Lit('${grow.round()}'), 'child': item});
       }
-      children.add(item);
+      children.add(_wrapSlotLoop(kn, item));
       if (autoBottom) children.add(Call('Spacer'));
     }
     if (!options.referenceOnly &&
         children.length == 1 &&
+        children.single is! ForX &&
         stretch &&
         !aligned &&
         !tightH &&

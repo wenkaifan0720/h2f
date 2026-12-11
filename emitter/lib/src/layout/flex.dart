@@ -131,10 +131,11 @@ extension _Flex on Emitter {
     for (final t in lifts) {
       _lifts[t] = true;
     }
+    final hasSlotLoop = kids.any((k) => k is Node && k.slotLoop != null);
     if (latePaint.isNotEmpty || lifts.isNotEmpty) {
       _lineWhy[n] = 'an item painted with the positioned ones over a later flex item';
     } else {
-      final plain = !allowFlex || gapShare != null || runShare != null || gapViewport || runGapViewport
+      final plain = !allowFlex || hasSlotLoop || gapShare != null || runShare != null || gapViewport || runGapViewport
           ? null
           : _plain(n, kids, row: row, reverse: reverse, wrap: wrap, gap: gap, justify: justify, align: align);
       if (plain != null) return plain;
@@ -196,7 +197,7 @@ extension _Flex on Emitter {
       } else if (!row && !reverse && wrap == 'nowrap') {
         _lineWhy[n] = 'a column: a percentage gap';
       }
-      if (allowFlex && !options.referenceOnly && !reverse && wrap == 'nowrap' && kids.length == 1 && kids.single is Node) {
+      if (allowFlex && !hasSlotLoop && !options.referenceOnly && !reverse && wrap == 'nowrap' && kids.length == 1 && kids.single is Node) {
         if (_singleFlexChild(n, kids.single as Node, inner, row: row, justify: justify, align: align)
             case final single?) {
           return single;
@@ -215,7 +216,7 @@ extension _Flex on Emitter {
             },
           )
         else
-          _cell(k as Node, row: row, latePaint: latePaint.contains(k)),
+          _wrapSlotLoop(k as Node, _cell(k, row: row, latePaint: latePaint.contains(k))),
     ];
     // A wrapping column's automatic height depends on where max-height
     // breaks its items into lines (Flexbox §§9.3, 9.9.1). The parent cell
@@ -1093,11 +1094,11 @@ extension _Flex on Emitter {
         if (ml != null && (ml.keyword == 'auto' || ml.share != null || ml.px < 0)) return null;
       }
       var child = _box(kn, const Ctx(Parent.row));
-      if (!selfSized && !_contentWide(child)) {
+      if (!selfSized && kn.slotExpr == null && !_contentWide(child)) {
         child = Emitter._wrapInsideSticky(child, (inner) => Call('IntrinsicWidth', named: {'child': inner}));
       }
       if (!m.isZero) child = Emitter._wrapInsideSticky(child, (inner) => _pad(m, inner));
-      children.add(child);
+      children.add(_wrapSlotLoop(kn, child));
     }
     stats.plainFlex++;
     return Call(
@@ -1735,7 +1736,7 @@ extension _Flex on Emitter {
         }
       }
       final w = _bb(kn, 'width', horizontal: true);
-      if (kinds[i] != _Along.grows && !(w != null && w.isFixed) && !_contentWide(child)) {
+      if (kinds[i] != _Along.grows && kn.slotExpr == null && !(w != null && w.isFixed) && !_contentWide(child)) {
         final useShrink =
             !options.referenceOnly && kinds[i] == _Along.shrinks && !_unbreakable(kn) && _needsTrueMinIntrinsicWidth(n);
         child = Emitter._wrapInsideSticky(
@@ -1762,7 +1763,7 @@ extension _Flex on Emitter {
       } else if (kinds[i] == _Along.shrinks) {
         child = Call('Flexible', named: {'child': child});
       }
-      children.add(child);
+      children.add(_wrapSlotLoop(kn, child));
       if (autoR) children.add(Call('Spacer'));
     }
     stats.plainFlex++;

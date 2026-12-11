@@ -70,16 +70,29 @@ const FIXED: Record<string, string> = {
   "scripting": "enabled", "update": "fast", "prefers-reduced-transparency": "no-preference", "inverted-colors": "none", "dynamic-range": "standard",
   "video-dynamic-range": "standard", "overflow-block": "scroll", "overflow-inline": "scroll", "prefers-reduced-data": "no-preference",
 };
+function ratio(v: string): number | null {
+  const s = v.trim();
+  const frac = /^([\d.]+)\s*\/\s*([\d.]+)$/.exec(s);
+  if (frac) {
+    const a = parseFloat(frac[1]!);
+    const b = parseFloat(frac[2]!);
+    return b > 0 ? a / b : null;
+  }
+  const n = /^([\d.]+)$/.exec(s);
+  return n ? parseFloat(n[1]!) : null;
+}
 function feature(f: string, env: Env, msgs?: Messages, at = ""): boolean {
   if (FIXED.orientation === "") FIXED.orientation = "";
-  // range syntax: width >= 600px, 400px <= width <= 800px
-  const r = /^(?:([\d.]+(?:px|em|rem)?)\s*(<=|<|>=|>)\s*)?(width|height|aspect-ratio)\s*(?:(<=|<|>=|>|=)\s*([\d.]+(?:px|em|rem)?))?$/.exec(f);
+  // range syntax: width >= 600px, 400px <= width <= 800px, aspect-ratio >= 16/9
+  const r = /^(?:([\d.]+(?:\s*\/\s*[\d.]+|px|em|rem)?)\s*(<=|<|>=|>)\s*)?(width|height|aspect-ratio)\s*(?:(<=|<|>=|>|=)\s*([\d.]+(?:\s*\/\s*[\d.]+|px|em|rem)?))?$/.exec(f);
   if (r && (r[1] || r[5])) {
-    const val = r[3] === "width" ? env.width : env.height;
-    const cmp = (a: number, op: string, b: number) => (op === "<" ? a < b : op === "<=" ? a <= b : op === ">" ? a > b : op === ">=" ? a >= b : a === b);
+    const isRatio = r[3] === "aspect-ratio";
+    const val = isRatio ? (env.height > 0 ? env.width / env.height : 0) : r[3] === "width" ? env.width : env.height;
+    const parseBound = isRatio ? ratio : px;
+    const cmp = (a: number, op: string, b: number) => (op === "<" ? a < b : op === "<=" ? a <= b : op === ">" ? a > b : op === ">=" ? a >= b : Math.abs(a - b) < 1e-6);
     let ok = true;
-    if (r[1]) { const a = px(r[1]); if (a === null) return false; ok = ok && cmp(a, r[2]!, val); }
-    if (r[5]) { const b = px(r[5]); if (b === null) return false; ok = ok && cmp(val, r[4]!, b); }
+    if (r[1]) { const a = parseBound(r[1]); if (a === null) return false; ok = ok && cmp(a, r[2]!, val); }
+    if (r[5]) { const b = parseBound(r[5]); if (b === null) return false; ok = ok && cmp(val, r[4]!, b); }
     return ok;
   }
   const m = /^([a-z-]+)\s*(?::\s*(.+))?$/.exec(f);
@@ -92,6 +105,14 @@ function feature(f: string, env: Env, msgs?: Messages, at = ""): boolean {
     const n = px(v);
     if (n === null) { msgs?.add(at, "media value not read: (" + f + ")"); return false; }
     return dim[1] === "min-" ? val >= n : dim[1] === "max-" ? val <= n : val === n;
+  }
+  const ar = /^(min-|max-)?(device-)?aspect-ratio$/.exec(name);
+  if (ar) {
+    const val = env.height > 0 ? env.width / env.height : 0;
+    if (!v) return val > 0;
+    const n = ratio(v);
+    if (n === null) { msgs?.add(at, "media value not read: (" + f + ")"); return false; }
+    return ar[1] === "min-" ? val >= n - 1e-6 : ar[1] === "max-" ? val <= n + 1e-6 : Math.abs(val - n) < 1e-6;
   }
   if (name === "orientation") return v === (env.height >= env.width ? "portrait" : "landscape");
   if (/^(min-|max-)?(-webkit-)?(device-pixel-ratio|resolution)$/.test(name) || name === "-webkit-min-device-pixel-ratio" || name === "-webkit-max-device-pixel-ratio") {

@@ -492,7 +492,7 @@ extension _Images on Emitter {
       // Not drawn, but sized: a file the page names gives its natural size
       // off its header, which the box's ratio and floor read (e.g. a 16/10
       // card link held open by its image's intrinsic aspect ratio).
-      final size = src.startsWith('/') ? _rasterFiles.putIfAbsent(src, () => _readRaster(src)) : null;
+      final size = n.natural ?? (src.startsWith('/') ? _rasterFiles.putIfAbsent(src, () => _readRaster(src)) : null);
       if (size != null) _natural[n] = (size.$1, size.$2, size.$2 > 0 ? size.$1 / size.$2 : null);
       stats.gap('img src not a picture');
       stats.placeholders++;
@@ -509,7 +509,7 @@ extension _Images on Emitter {
         return _svgPicture(markup, img: n);
       }
     }
-    if (_pictureSize(id) case (final w, final h)) _natural[n] = (w, h, h > 0 ? w / h : null);
+    if ((n.natural ?? _pictureSize(id)) case (final w, final h)) _natural[n] = (w, h, h > 0 ? w / h : null);
     pictureIds.add(id);
     _usesPictures = true;
     final fit = switch (n['object-fit']) {

@@ -1708,8 +1708,14 @@ class Emitter {
     return true;
   }
 
+  X _wrapSlotLoop(Node n, X item) => switch (n.slotLoop) {
+    final loop? => ForX.indexed(loop.varName, loop.countExpr, item),
+    null => item,
+  };
+
   X _boxOf(Node n, Ctx ctx, {bool frame = false}) {
     stats.elements++;
+    if (n.slotExpr case final expr?) return Lit(expr, k: false);
     if (_srOnly(n)) {
       // Read out, not drawn: its text as a label on an empty box of its
       // size, where it is.
@@ -9546,21 +9552,23 @@ class Emitter {
       }
     }
     final hint = _hint(n);
+    final hasSlots = n.hasSlots;
+    final canExtract = extractable && !hasSlots;
     final sourceLandmark =
         options.sourceShapeOnly &&
-        extractable &&
+        canExtract &&
         const {'header', 'nav', 'footer', 'aside', 'form'}.contains(n.tag) &&
         _widgets(body) >= 8;
     final forced = options.sourceShapeOnly
-        ? ((extractable && named && !RegExp(r'\d+$').hasMatch(hint)) || sourceLandmark)
-        : (extractable && named);
+        ? ((canExtract && named && !RegExp(r'\d+$').hasMatch(hint)) || sourceLandmark)
+        : (canExtract && named);
     final ref = Ref(
       body,
       hint: hint,
       forced: forced,
       name: name,
       id: n.id ?? '',
-      extractable: extractable,
+      extractable: canExtract,
       pinned: n == page.root,
     );
     _refs.add(ref);

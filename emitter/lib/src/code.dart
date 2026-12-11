@@ -518,21 +518,26 @@ class Cond extends X {
 }
 
 /// A repeated contiguous run of sibling items folded into a Dart collection-`for`:
-/// `for (final binder in data) body`, or `for (var i = 0; i < count; i++) body`.
+/// `for (final binder in data) body`, `for (var i = 0; i < count; i++) body`, or
+/// `for (var binder = 0; binder < countExpr; binder++) body`.
 class ForX extends X {
-  ForX(this.binder, this.data, this.body) : count = null;
-  ForX.repeat(this.count, this.body) : binder = '', data = null;
+  ForX(this.binder, this.data, this.body) : count = null, countExpr = null;
+  ForX.repeat(this.count, this.body) : binder = '', data = null, countExpr = null;
+  ForX.indexed(this.binder, this.countExpr, this.body) : data = null, count = null;
 
   final String binder;
   final X? data;
   final int? count;
+  final String? countExpr;
   final X body;
 
   @override
   bool get k => false;
 
   @override
-  String render(bool inConst) => count != null
+  String render(bool inConst) => countExpr != null
+      ? 'for (var $binder = 0; $binder < $countExpr; $binder++) ${body.render(false)}'
+      : count != null
       ? 'for (var i = 0; i < $count; i++) ${body.render(false)}'
       : 'for (final $binder in ${data!.render(false)}) ${body.render(false)}';
 }

@@ -230,6 +230,14 @@ class Page {
       if (src.startsWith('picture:') && natural != null) {
         out.putIfAbsent(src.substring('picture:'.length), () => natural);
       }
+      for (final r in (n['ranges'] as List? ?? const [])) {
+        if (r is! Map) continue;
+        final rSrc = '${(r['attrs'] as Map?)?['src'] ?? ''}';
+        final rNat = size(r['natural']);
+        if (rSrc.startsWith('picture:') && rNat != null) {
+          out.putIfAbsent(rSrc.substring('picture:'.length), () => rNat);
+        }
+      }
       for (final c in (n['children'] as List? ?? const [])) {
         walk(c);
       }
@@ -413,6 +421,15 @@ class Run extends Kid {
 /// what the app puts there (`tab-bar`).
 const tagHooks = {'status-bar', 'home-indicator', 'tab-bar'};
 
+/// A declarative loop template for a dynamic slot child (emitted directly as a
+/// Dart `for (var <varName> = 0; <varName> < <countExpr>; <varName>++)` loop in
+/// its parent layout container without string/regex splicing).
+class SlotLoop {
+  const SlotLoop({required this.varName, required this.countExpr});
+  final String varName;
+  final String countExpr;
+}
+
 /// One element.
 class Node extends Kid {
   Node({
@@ -431,6 +448,9 @@ class Node extends Kid {
     this.control,
     this.placeholder,
     this.hookAttrs = const {},
+    this.natural,
+    this.slotExpr,
+    this.slotLoop,
   });
 
   factory Node.fromJson(Map<String, dynamic> j, Node? parent) {
@@ -438,6 +458,19 @@ class Node extends Kid {
     Map<String, String> strs(Object? m) => {
       for (final e in ((m as Map?) ?? const {}).entries) '${e.key}': '${e.value}',
     };
+    (double, double)? natSize(Object? v) => switch (v) {
+      {'width': final num w, 'height': final num h} => (w.toDouble(), h.toDouble()),
+      [final num w, final num h, ...] => (w.toDouble(), h.toDouble()),
+      _ => null,
+    };
+    SlotLoop? parseSlotLoop(Object? v) {
+      if (v is! Map) return null;
+      final vn = str(v['var']);
+      final ce = str(v['count']);
+      if (vn == null || vn.isEmpty || ce == null || ce.isEmpty) return null;
+      return SlotLoop(varName: vn, countExpr: ce);
+    }
+
     // A tag hook (FORMAT v2.2) is the element its host put in place of the
     // placeholder: a status bar, a home indicator or a tab bar is that, of
     // whatever HTML the host drew it with.
@@ -465,11 +498,16 @@ class Node extends Kid {
             r['text'] == null ? null : strs(r['text']),
             _diffs(r['states']),
             str(r['svg']),
+            r['attrs'] == null ? null : strs(r['attrs']),
+            natSize(r['natural']),
           ),
       ],
       states: _diffs(j['states']),
       starting: j['starting'] == null ? null : physical(strs((j['starting'] as Map)['style'])),
       control: (j['control'] as Map?)?.cast<String, Object?>(),
+      natural: natSize(j['natural']),
+      slotExpr: str(j['slotExpr']),
+      slotLoop: parseSlotLoop(j['slotLoop']),
     );
     if (((j['pseudo'] as Map?) ?? const {})['placeholder'] case final Map<String, dynamic> p) {
       n.placeholder = Node.fromJson(p, n)..pseudo = 'placeholder';
@@ -728,12 +766,25 @@ class Node extends Kid {
     return out ?? base;
   }
 
+  /// Natural intrinsic dimensions `(width, height)` for an image/replaced element (FORMAT v2.4).
+  final (double, double)? natural;
+
+  /// Optional host-supplied non-const Dart expression replacing this node's body directly in the IR.
+  final String? slotExpr;
+
+  /// Optional host-supplied loop template wrapping this node's lowered parent cell directly in the IR.
+  final SlotLoop? slotLoop;
+
+  /// Whether this node or any descendant carries a host-bound slot expression or loop.
+  bool get hasSlots => slotExpr != null || slotLoop != null || elementKids.any((k) => k.hasSlots);
+
   Node _copy(
     Node? parent,
     Map<String, String> style,
     Map<String, String>? text, [
     String? markup,
     Map<String, String>? attrs,
+    (double, double)? natural,
   ]) => Node(
     id: id,
     tag: tag,
@@ -749,6 +800,9 @@ class Node extends Kid {
     starting: starting,
     control: control,
     hookAttrs: hookAttrs,
+    natural: natural ?? this.natural,
+    slotExpr: slotExpr,
+    slotLoop: slotLoop,
   )..pseudo = pseudo;
 
   String? _contentIn(String key, [Map<String, StyleDiff> extra = const {}]) {
@@ -901,14 +955,15 @@ class Node extends Kid {
     // A state's entry is at the base width: over a range it goes on top of
     // the range's own declarations, with the range's differences from it.
     var markup = band?.svg ?? svg;
-    var nextAttrs = attrs;
+    var nextAttrs = (band?.attrs == null || band!.attrs!.isEmpty) ? attrs : {...attrs, ...band.attrs!};
+    final nextNatural = band?.natural ?? natural;
     for (final key in active) {
       (style, text) = _overlaid(key, style, text, band?.states ?? const {}, parent);
       markup = _svgIn(key, markup, band?.states ?? const {});
       nextAttrs = _attrsIn(key, nextAttrs, band?.states ?? const {});
     }
     if (frame case final f?) style = {...style, ...f};
-    final n = _copy(parent, style, text, markup, nextAttrs)
+    final n = _copy(parent, style, text, markup, nextAttrs, nextNatural)
       ..active = active
       ..frame = frame;
     n.placeholder = placeholder?.atWidth(width, n);
@@ -930,7 +985,7 @@ class Node extends Kid {
 /// One viewport-width range of an element (FORMAT v1.3): from [min] to
 /// [max] (null: no end), inclusive.
 class Band {
-  const Band(this.min, this.max, this.style, this.text, [this.states = const {}, this.svg]);
+  const Band(this.min, this.max, this.style, this.text, [this.states = const {}, this.svg, this.attrs, this.natural]);
   final int min;
   final int? max;
   final Map<String, String> style;
@@ -941,6 +996,12 @@ class Band {
 
   /// Responsive SVG markup override for this viewport-width range.
   final String? svg;
+
+  /// Responsive element attribute overrides (e.g. `<picture>` / `<img src>` per width band).
+  final Map<String, String>? attrs;
+
+  /// Responsive intrinsic natural size `(width, height)` when `attrs['src']` switches per band.
+  final (double, double)? natural;
 }
 
 /// What a state key changes on an element (FORMAT v2): style declarations
