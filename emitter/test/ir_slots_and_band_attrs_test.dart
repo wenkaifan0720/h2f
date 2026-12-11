@@ -107,7 +107,11 @@ void main() {
 
     final tmp = Directory.systemTemp.createTempSync('h2f_ir_slots_');
     try {
-      emitPages([page], tmp.path, const Options(plain: true, names: true, foldRepeats: true));
+      emitPages(
+        [page],
+        tmp.path,
+        const Options(plain: true, names: true, foldRepeats: true, splitStyles: true),
+      );
       final dart = File('${tmp.path}/tab_shell.dart').readAsStringSync();
       expect(dart, contains('for (var i = 0; i < kAppTabCount; i++)'));
       expect(dart, contains('_tabSlot(context, i, index == i, onSelect)'));

@@ -1033,9 +1033,7 @@ class _StyleSheet {
       case Cond c:
         return Cond(c.test, rec(c.item));
       case ForX f:
-        return f.count != null
-            ? ForX.repeat(f.count, rec(f.body))
-            : ForX(f.binder, f.data == null ? null : rec(f.data!), rec(f.body));
+        return f.withParts(f.data == null ? null : rec(f.data!), rec(f.body));
       case RecordX r:
         return RecordX([
           for (final (k, v) in r.fields) (k, _maybeHoistDataField(k, v, ctx, subst, owners, renames, insideStyles)),

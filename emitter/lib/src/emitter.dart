@@ -9517,7 +9517,7 @@ class Emitter {
       Cond c => 'D${s(c.test)}${id(c.item)}',
       Pick p => 'K${p.runs.map((r) => '${r.$1}:${id(r.$2)}').join(',')}',
       Tap t => 'G${s(t.id)}${s(t.role)}${s(t.args)}',
-      ForX f => 'O${f.count ?? s(f.binder)}${f.data == null ? '' : id(f.data!)}${id(f.body)}',
+      ForX f => 'O${f.count ?? (f.countExpr != null ? '${s(f.binder)}<${s(f.countExpr!)}' : s(f.binder))}${f.data == null ? '' : id(f.data!)}${id(f.body)}',
       RecordX r => 'Q${r.fields.map((f) => '${s(f.$1)}=${id(f.$2)}').join(';')}',
     };
   }
@@ -12650,7 +12650,7 @@ class _FocusStateState extends State<_FocusState> {
           final nd = f.data == null ? null : renameRegex(f.data!, replacements, protected);
           final nb = renameRegex(f.body, replacements, protected);
           if (identical(nd, f.data) && identical(nb, f.body)) return f;
-          return f.count != null ? ForX.repeat(f.count!, nb) : ForX(f.binder, nd, nb);
+          return f.withParts(nd, nb);
         case RecordX r:
           var diff = false;
           final fields = [
@@ -13231,7 +13231,7 @@ class _FocusStateState extends State<_FocusState> {
         case ForX f:
           final nb = rewrite(f.body);
           final nd = f.data == null ? null : rewrite(f.data!);
-          if (f.count == null && !usesBinder(nb, f.binder)) {
+          if (f.count == null && f.countExpr == null && !usesBinder(nb, f.binder)) {
             if (nd is TypedListX) {
               changed = true;
               out = ForX.repeat(nd.items.length, nb);
@@ -13246,9 +13246,7 @@ class _FocusStateState extends State<_FocusState> {
               }
             }
           }
-          out = identical(nb, f.body) && identical(nd, f.data)
-              ? f
-              : (f.count != null ? ForX.repeat(f.count!, nb) : ForX(f.binder, nd, nb));
+          out = identical(nb, f.body) && identical(nd, f.data) ? f : f.withParts(nd, nb);
         case Sel s:
           final nf = rewrite(s.flag), na = rewrite(s.on), nb = rewrite(s.off);
           out = identical(nf, s.flag) && identical(na, s.on) && identical(nb, s.off)
@@ -13630,9 +13628,7 @@ class _FocusStateState extends State<_FocusState> {
             Then t => Then(sub(t.target), t.suffix),
             Pick p => Pick([for (final (w, v) in p.runs) (w, sub(v))], p.tokens),
             Cond c => Cond(c.test, sub(c.item)),
-            ForX f => f.count != null
-                ? ForX.repeat(f.count!, sub(f.body))
-                : ForX(f.binder, f.data == null ? null : sub(f.data!), sub(f.body)),
+            ForX f => f.withParts(f.data == null ? null : sub(f.data!), sub(f.body)),
             RecordX r => RecordX([for (final (k, v) in r.fields) (k, sub(v))]),
             _ => x,
           };
@@ -13688,9 +13684,7 @@ class _FocusStateState extends State<_FocusState> {
           Then t => Then(replace(t.target), t.suffix),
           Pick p => Pick([for (final (w, v) in p.runs) (w, replace(v))], p.tokens),
           Cond c => Cond(c.test, replace(c.item)),
-          ForX f => f.count != null
-              ? ForX.repeat(f.count!, replace(f.body))
-              : ForX(f.binder, f.data == null ? null : replace(f.data!), replace(f.body)),
+          ForX f => f.withParts(f.data == null ? null : replace(f.data!), replace(f.body)),
           RecordX r => RecordX([for (final (k, v) in r.fields) (k, replace(v))]),
           _ => x,
         };

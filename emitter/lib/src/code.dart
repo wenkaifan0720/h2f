@@ -531,6 +531,13 @@ class ForX extends X {
   final String? countExpr;
   final X body;
 
+  /// Rebuilds this loop preserving its kind (indexed, fixed repeat, or data-backed).
+  ForX withParts(X? nextData, X nextBody) => countExpr != null
+      ? ForX.indexed(binder, countExpr!, nextBody)
+      : count != null
+      ? ForX.repeat(count, nextBody)
+      : ForX(binder, nextData, nextBody);
+
   @override
   bool get k => false;
 

@@ -1525,9 +1525,7 @@ extension _PureStates on Emitter {
                     Then t => Then(swapFx(t.target), t.suffix),
                     Pick p => Pick([for (final (bp, v) in p.runs) (bp, swapFx(v))], p.tokens),
                     Cond cd => Cond(cd.test, swapFx(cd.item)),
-                    ForX f2 => f2.count != null
-                        ? ForX.repeat(f2.count!, swapFx(f2.body))
-                        : ForX(f2.binder, swapFx(f2.data!), swapFx(f2.body)),
+                    ForX f2 => f2.withParts(f2.data == null ? null : swapFx(f2.data!), swapFx(f2.body)),
                     RecordX r => RecordX([for (final (k, v) in r.fields) (k, swapFx(v))]),
                     _ => x,
                   };
@@ -3526,9 +3524,7 @@ extension _PureStates on Emitter {
             final bodyRes = walk(f.body, curOwner, ownerMotion);
             deps.addAll(bodyRes.deps);
             return (
-              node: f.count != null
-                  ? ForX.repeat(f.count!, bodyRes.node)
-                  : ForX(f.binder, dataRes!.node, bodyRes.node),
+              node: f.withParts(dataRes?.node, bodyRes.node),
               deps: deps,
               timing: null,
             );
@@ -4535,9 +4531,7 @@ extension _PureStates on Emitter {
             final nextTest = c.test.replaceAll("context.isOn(${str(matchKey)})", condCode);
             return Cond(nextTest, rewrite(c.item));
           case ForX f:
-            return f.count != null
-                ? ForX.repeat(f.count!, rewrite(f.body))
-                : ForX(f.binder, rewrite(f.data!), rewrite(f.body));
+            return f.withParts(f.data == null ? null : rewrite(f.data!), rewrite(f.body));
           case RecordX r:
             return RecordX([for (final (k, v) in r.fields) (k, rewrite(v))]);
           case Lit _ || Param _ || Tap _ || Tok _:
@@ -4605,9 +4599,10 @@ extension _PureStates on Emitter {
         Then t => Then(rewriteRootStateToScope(t.target), t.suffix),
         Pick p => Pick([for (final (bp, v) in p.runs) (bp, rewriteRootStateToScope(v))], p.tokens),
         Cond c => Cond(fix(c.test), rewriteRootStateToScope(c.item)),
-        ForX f => f.count != null
-            ? ForX.repeat(f.count!, rewriteRootStateToScope(f.body))
-            : ForX(f.binder, rewriteRootStateToScope(f.data!), rewriteRootStateToScope(f.body)),
+        ForX f => f.withParts(
+          f.data == null ? null : rewriteRootStateToScope(f.data!),
+          rewriteRootStateToScope(f.body),
+        ),
         RecordX r => RecordX([for (final (k, v) in r.fields) (k, rewriteRootStateToScope(v))]),
         Ref r => rewriteRootStateToScope(r.call ?? r.body),
         Tap _ || Tok _ => x,
@@ -4878,9 +4873,7 @@ extension _PureStates on Emitter {
           case Cond c:
             return Cond(c.test, replaceKf(c.item));
           case ForX f:
-            return f.count != null
-                ? ForX.repeat(f.count!, replaceKf(f.body))
-                : ForX(f.binder, replaceKf(f.data!), replaceKf(f.body));
+            return f.withParts(f.data == null ? null : replaceKf(f.data!), replaceKf(f.body));
           case RecordX r:
             return RecordX([for (final (k, v) in r.fields) (k, replaceKf(v))]);
           case Ref r when r.call == null && containsKeyframesFor(r.body, animKey, defSubst):
@@ -5110,9 +5103,7 @@ extension _PureStates on Emitter {
         case Cond c:
           return Cond(c.test, rec(c.item));
         case ForX f:
-          return f.count != null
-              ? ForX.repeat(f.count!, rec(f.body))
-              : ForX(f.binder, rec(f.data!), rec(f.body));
+          return f.withParts(f.data == null ? null : rec(f.data!), rec(f.body));
         case RecordX r:
           return RecordX([for (final (k, v) in r.fields) (k, rec(v))]);
         case Lit _ || Param _ || Tap _ || Tok _:

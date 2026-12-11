@@ -3300,9 +3300,7 @@ extension _LocalStatefulWidgets on Emitter {
           );
           return Cond(test, rewriteBody(c.item));
         case ForX f:
-          return f.count != null
-              ? ForX.repeat(f.count, rewriteBody(f.body))
-              : ForX(f.binder, f.data == null ? null : rewriteBody(f.data!), rewriteBody(f.body));
+          return f.withParts(f.data == null ? null : rewriteBody(f.data!), rewriteBody(f.body));
         case RecordX r:
           return RecordX([for (final (k, v) in r.fields) (k, rewriteBody(v))]);
         default:
@@ -5623,13 +5621,10 @@ extension _LocalStatefulWidgets on Emitter {
                 }
                 return Cond(nextTest, walkBody(c.item, ren, activeIdx, curScoped, hasClick));
               case ForX f:
-                return f.count != null
-                    ? ForX.repeat(f.count, walkBody(f.body, ren, activeIdx, curScoped, hasClick))
-                    : ForX(
-                        f.binder,
-                        f.data == null ? null : walkBody(f.data!, ren, activeIdx, curScoped, hasClick),
-                        walkBody(f.body, ren, activeIdx, curScoped, hasClick),
-                      );
+                return f.withParts(
+                  f.data == null ? null : walkBody(f.data!, ren, activeIdx, curScoped, hasClick),
+                  walkBody(f.body, ren, activeIdx, curScoped, hasClick),
+                );
               case RecordX r:
                 return RecordX([for (final (k, v) in r.fields) (k, walkBody(v, ren, activeIdx, curScoped, hasClick))]);
               default:
@@ -5773,9 +5768,7 @@ extension _LocalStatefulWidgets on Emitter {
               case Cond c:
                 return Cond(c.test, dropId(c.item));
               case ForX f:
-                return f.count != null
-                    ? ForX.repeat(f.count, dropId(f.body))
-                    : ForX(f.binder, f.data == null ? null : dropId(f.data!), dropId(f.body));
+                return f.withParts(f.data == null ? null : dropId(f.data!), dropId(f.body));
               case RecordX r:
                 return RecordX([for (final (k, v) in r.fields) (k, dropId(v))]);
               default:
@@ -6006,7 +5999,7 @@ extension _LocalStatefulWidgets on Emitter {
               final childDrop = <String>{};
               final nextBody = stripCalls(f.body, f, childDrop);
               X? nextData = f.data == null ? null : stripCalls(f.data!, curLoop, inlineDrop);
-              if (f.count == null && !usesBinder(nextBody, f.binder)) {
+              if (f.count == null && f.countExpr == null && !usesBinder(nextBody, f.binder)) {
                 if (nextData is TypedListX) {
                   return ForX.repeat(nextData.items.length, nextBody);
                 }
@@ -6022,7 +6015,7 @@ extension _LocalStatefulWidgets on Emitter {
                 final pruned = pruneRecordList(nextData.elementType, nextData.items, childDrop);
                 if (pruned != null) nextData = TypedListX(pruned.$1, pruned.$2);
               }
-              return f.count != null ? ForX.repeat(f.count, nextBody) : ForX(f.binder, nextData, nextBody);
+              return f.withParts(nextData, nextBody);
             case Sel s:
               return Sel(
                 s.attr,

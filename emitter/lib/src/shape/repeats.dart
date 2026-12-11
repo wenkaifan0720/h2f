@@ -87,7 +87,7 @@ extension _RepeatLoops on Emitter {
       Then t => 'Th(${rec(t.target)}${_rewriteOwners(t.suffix, owners)})',
       Pick p => 'Pk(${p.runs.map((r) => '${r.$1}:${rec(r.$2)}').join(',')})',
       Cond c => 'Cd(${_rewriteOwners(c.test, owners)}:${rec(c.item)})',
-      ForX f => 'Fr(${f.count ?? f.binder}:${f.data == null ? '' : rec(f.data!)}:${rec(f.body)})',
+      ForX f => 'Fr(${f.count ?? (f.countExpr != null ? '${f.binder}<${f.countExpr}' : f.binder)}:${f.data == null ? '' : rec(f.data!)}:${rec(f.body)})',
     };
   }
 
@@ -560,7 +560,7 @@ extension _RepeatLoops on Emitter {
         case Cond c:
           out = wrap('Cd(${rewrite(c.test)}:${rec(c.item)})');
         case ForX f:
-          out = wrap('Fr(${f.count ?? f.binder}:${f.data == null ? '' : rec(f.data!)}:${rec(f.body)})');
+          out = wrap('Fr(${f.count ?? (f.countExpr != null ? '${f.binder}<${f.countExpr}' : f.binder)}:${f.data == null ? '' : rec(f.data!)}:${rec(f.body)})');
       }
       activeMemo[x] = out;
       return out;
@@ -868,7 +868,7 @@ extension _RepeatLoops on Emitter {
         final nd = f.data == null ? null : _substCopy(f.data!, repl);
         final nb = _substCopy(f.body, repl);
         if (identical(nd, f.data) && identical(nb, f.body)) return f;
-        return f.count != null ? ForX.repeat(f.count, nb) : ForX(f.binder, nd, nb);
+        return f.withParts(nd, nb);
       case RecordX r:
         var changed = false;
         final fields = [
