@@ -1144,4 +1144,133 @@ class _Bar extends StatelessWidget {
     expect(sc.promotedFor('s0'), isEmpty);
     expect(sc.promotedFor('s1'), isEmpty);
   });
+
+  test('percentage-height inline img inside fixed-height parent resolves height and omits Compressible naturalHeight', () {
+    final page = Page.fromJson({
+      'viewport': {'width': 390, 'height': 844},
+      'pictures': {
+        'hero': {'width': 1024, 'height': 1024, 'ratio': 1.0},
+      },
+      'root': {
+        'id': 'root',
+        'tag': 'div',
+        'style': {'display': 'block', 'width': '390px'},
+        'children': [
+          {
+            'id': 'card',
+            'tag': 'div',
+            'style': {'display': 'block', 'position': 'relative', 'height': '132px'},
+            'children': [
+              {
+                'id': 'img1',
+                'tag': 'img',
+                'attrs': {'src': 'picture:hero'},
+                'style': {'display': 'inline', 'width': '100%', 'height': '100%', 'object-fit': 'cover'},
+              },
+            ],
+          },
+          {
+            'id': 'strip',
+            'tag': 'div',
+            'style': {'display': 'grid', 'grid-template-columns': '1fr 1fr', 'column-gap': '6px'},
+            'children': [
+              {
+                'id': 'p1',
+                'tag': 'img',
+                'attrs': {'src': 'picture:hero'},
+                'style': {'display': 'block', 'width': '100%', 'height': '112px', 'object-fit': 'cover'},
+              },
+              {
+                'id': 'p2',
+                'tag': 'img',
+                'attrs': {'src': 'picture:hero'},
+                'style': {'display': 'block', 'width': '100%', 'height': '112px', 'object-fit': 'cover'},
+              },
+            ],
+          },
+        ],
+      },
+    }, id: 'img_sizing');
+    final code = (Emitter(page, Tokens(), options: const Options(plain: true))..lower()).render();
+    expect(code, contains('height: 132'));
+    expect(code, contains('height: 112'));
+    expect(code, isNot(contains('naturalHeight:')));
+  });
+
+  test('aspect-ratio img inside min-width:auto flex:1 item keeps Compressible and fixed-width 1fr grid item aligns', () {
+    final page = Page.fromJson({
+      'viewport': {'width': 390, 'height': 844},
+      'pictures': {
+        'cov': {'width': 1024, 'height': 1024, 'ratio': 1.0},
+      },
+      'root': {
+        'id': 'root',
+        'tag': 'div',
+        'style': {'display': 'block', 'width': '390px'},
+        'children': [
+          {
+            'id': 'hdr',
+            'tag': 'div',
+            'style': {'display': 'grid', 'grid-template-columns': '1fr auto 1fr', 'align-items': 'center'},
+            'children': [
+              {
+                'id': 'closeBtn',
+                'tag': 'div',
+                'style': {'display': 'block', 'width': '36px', 'height': '36px', 'background-color': 'rgb(255, 255, 255)'},
+              },
+              {
+                'id': 'ttl',
+                'tag': 'span',
+                'style': {'display': 'block'},
+                'text': {'font-size': '14px', 'color': 'rgb(0, 0, 0)'},
+                'children': [
+                  {'text': 'Title'},
+                ],
+              },
+              {
+                'id': 'cnt',
+                'tag': 'span',
+                'style': {'display': 'block'},
+                'text': {'font-size': '13px', 'color': 'rgb(0, 0, 0)', 'text-align': 'right'},
+                'children': [
+                  {'text': '2/3'},
+                ],
+              },
+            ],
+          },
+          {
+            'id': 'row',
+            'tag': 'div',
+            'style': {'display': 'flex', 'flex-direction': 'row', 'column-gap': '12px'},
+            'children': [
+              for (var i = 0; i < 2; i++)
+                {
+                  'id': 'col$i',
+                  'tag': 'div',
+                  'style': {
+                    'display': 'flex',
+                    'flex-direction': 'column',
+                    'flex-grow': '1',
+                    'flex-shrink': '1',
+                    'flex-basis': '0%',
+                  },
+                  'children': [
+                    {
+                      'id': 'art$i',
+                      'tag': 'img',
+                      'attrs': {'src': 'picture:cov'},
+                      'style': {'display': 'block', 'width': '100%', 'aspect-ratio': '1 / 1', 'object-fit': 'cover'},
+                    },
+                  ],
+                },
+            ],
+          },
+        ],
+      },
+    }, id: 'flex_and_grid_sizing');
+    final code = (Emitter(page, Tokens(), options: const Options(plain: true))..lower()).render();
+    expect(code, contains('Compressible('));
+    expect(code, contains('Align('));
+    expect(code, contains('width: 36'));
+  });
 }

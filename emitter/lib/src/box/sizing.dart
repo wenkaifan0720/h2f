@@ -112,6 +112,7 @@ extension _Sizing on Emitter {
     // gives its block size definitely, so a `height: 100%` image fills that
     // ratio rather than stretching the parent open to the photo's natural ratio.
     final parentDefiniteH = ctx.tightH ||
+        _definiteContentHeight(n.parent) != null ||
         (n.parent != null &&
             ((_bb(n.parent!, 'height', horizontal: false)?.isFixed ?? false) ||
                 _statedRatio(n.parent!) != null));
@@ -295,10 +296,33 @@ extension _Sizing on Emitter {
                 : (ctx.fillW && (wAuto || (!options.referenceOnly && _isFullWidthShare(n)))
                       ? const Lit('double.infinity')
                       : null));
+      // CSS 2.1 §10.5: resolve percentage `height` against an in-flow
+      // containing block whose content height is statically definite (e.g.
+      // `<div style="position:relative; height:132px"><img style="width:100%;height:100%">`).
+      double? resolvedShareH;
+      if (!ctx.tightH &&
+          !_isAbs(n) &&
+          h != null &&
+          h.keyword == null &&
+          h.share != null &&
+          !h.viewport &&
+          h.dart == null) {
+        final parentH = _definiteContentHeight(n.parent);
+        if (parentH != null) {
+          var v = math.max(inset.v, parentH * h.share! + h.px);
+          if (maxH != null && maxH.isPx) v = math.min(v, math.max(maxH.px, inset.v));
+          if (minH != null && minH.isPx) v = math.max(v, minH.px);
+          resolvedShareH = v;
+        }
+      }
       final sh = h != null && h.isFixed
           ? _lenX(h)
+          : resolvedShareH != null
+          ? nx(resolvedShareH)
           : (replaced && hAuto && natH != null && !naturalBox ? nx(natH) : null);
-      if ((w?.share != null || h?.share != null) && ctx.parent != Parent.flexLine) stats.gap('% size outside flex');
+      if ((w?.share != null || (h?.share != null && resolvedShareH == null)) && ctx.parent != Parent.flexLine) {
+        stats.gap('% size outside flex');
+      }
       if (sw != null || sh != null || body == null) {
         body = Call('SizedBox', named: {'width': sw, 'height': sh, 'child': body});
       }
@@ -370,18 +394,31 @@ extension _Sizing on Emitter {
     // widest (css-sizing-3 5.2.1). When its width is fixed from above
     // (`_widthFromAbove`, so no bare `1fr` track or shrinking flex queries its
     // `minIntrinsicWidth`) and it fills a tight width, omit `Compressible`.
+    // Keep `Compressible` whenever an ancestor is a row flex item with
+    // `min-width: auto` (`!_leastZero`), because `FlexLine` queries its
+    // `minIntrinsicWidth` to compute automatic minimum width.
+    final autoMinFlex = _hasAutoMinRowFlexAncestor(n);
     final ratioFixedW =
+        !autoMinFlex &&
         (_statedRatio(n) != null || (n.parent != null && _statedRatio(n.parent!) != null)) &&
         _widthFromAbove(n, forLayout: true);
     if (_compressible(n) &&
-        (options.referenceOnly || !ctx.tightW || !_isFullWidthShare(n) || (!_widthFromAbove(n) && !ratioFixedW))) {
+        (options.referenceOnly ||
+            autoMinFlex ||
+            !ctx.tightW ||
+            !_isFullWidthShare(n) ||
+            (!_widthFromAbove(n) && !ratioFixedW))) {
       final natural = (tag == 'svg' ? _svgDims(n.svg ?? '').$1 : _natural[n]?.$1) ?? 300.0;
       _usesCssBox = true;
       drawn = Call(
         'Compressible',
         named: {
           'natural': nx(natural),
-          'naturalHeight': ratio != null && ratio > 0 ? nx(natural / ratio) : null,
+          // Only advertise ratio-derived `naturalHeight` when height actually
+          // comes from `aspect-ratio` (`s.byRatio`); otherwise an explicit
+          // `height: 112px` would be overridden by `RenderCompressible`'s
+          // intrinsic height query inside `IntrinsicHeight` rows.
+          'naturalHeight': s.byRatio && ratio != null && ratio > 0 ? nx(natural / ratio) : null,
           'child': drawn,
         },
       );
@@ -582,6 +619,45 @@ extension _Sizing on Emitter {
       if (pw != null && pw.isPx) return false;
     }
     return false;
+  }
+
+  /// Statically definite content-box height of containing block [p] (CSS 2.1
+  /// §10.5), walking through fixed-px or static percentage chains while
+  /// refusing viewport-relative or responsive-range heights.
+  double? _definiteContentHeight(Node? p) {
+    if (p == null) return null;
+    if (p.ranges.any((r) => r.style.containsKey('height') || r.style.containsKey('padding-top') || r.style.containsKey('padding-bottom'))) {
+      return null;
+    }
+    final ph = _bb(p, 'height', horizontal: false);
+    if (ph == null || ph.keyword != null || ph.viewport || ph.dart != null) return null;
+    final insetV = (_padding(p) + _border(p)).v;
+    if (ph.isPx) return math.max(0.0, ph.px - insetV);
+    if (ph.share != null && !_isAbs(p)) {
+      final anc = _definiteContentHeight(p.parent);
+      if (anc != null) return math.max(0.0, anc * ph.share! + ph.px - insetV);
+    }
+    return null;
+  }
+
+  /// Whether [n] sits inside a horizontal flex item whose `min-width` is
+  /// `auto` (`!_leastZero`), before any fixed-width box cuts off intrinsic
+  /// width propagation.
+  bool _hasAutoMinRowFlexAncestor(Node n) {
+    for (var c = n; ;) {
+      if (!identical(c, n)) {
+        final w = _bb(c, 'width', horizontal: true);
+        if (w != null && w.isFixed) return false;
+      }
+      final p = c.parent;
+      if (p == null) return false;
+      if (_isAbs(c)) return false;
+      final pd = _display(p);
+      if ((pd == 'flex' || pd == 'inline-flex') && !_columnFlex(p)) {
+        if (!_leastZero(c, row: true)) return true;
+      }
+      c = p;
+    }
   }
 
   /// Whether [n] is a picture whose `width` or `max-width` is a share.

@@ -892,30 +892,52 @@ extension _Grid on Emitter {
     }) {
       final ch = _bb(c, 'height', horizontal: false);
       final statedH = (ch != null && ch.isFixed) || (c.tag == 'svg' && ch == null && _svgAttrSize(c, attrsOnly: true).$2 != null);
+      final cw = _bb(c, 'width', horizontal: true);
+      final statedW = (cw != null && cw.isFixed) || (c.tag == 'svg' && cw == null && _svgAttrSize(c, attrsOnly: true).$1 != null);
+      final js = c['justify-self'];
+      final ownJ = (js == null || js == 'auto') ? (ji ?? 'stretch') : js;
+      final explicitJustify = alignJustify && ownJ != 'stretch' && ownJ != 'normal' && ownJ != 'legacy';
+      // CSS Grid §11.3 / CSS Align §6.1: `justify-self: stretch` only applies
+      // to `width: auto` items; an item with a definite fixed `width` aligns
+      // to `start` inside its `1fr` cell rather than stretching to fill it.
+      final fixedWJustify = alignJustify && tightW && statedW && !explicitJustify;
+      final needsJustifyAlign = explicitJustify || fixedWJustify;
       final nonStretchedInStretch = crossAlignInStretchedRow != null && crossAlignInStretchedRow != 'CrossAxisAlignment.stretch';
       final itemTightH = tightH && !statedH && !nonStretchedInStretch;
       final wrapAlign = tightH && (statedH || nonStretchedInStretch);
       X child = _box(
         c,
-        Ctx(Parent.row, tightW: tightW && !wrapAlign, tightH: itemTightH, fillW: tightW && wrapAlign),
+        Ctx(
+          Parent.row,
+          tightW: tightW && !wrapAlign && !needsJustifyAlign,
+          tightH: itemTightH,
+          fillW: tightW && wrapAlign && !needsJustifyAlign,
+        ),
       );
-      if (wrapAlign) {
-        final vAlign = switch (crossAlignInStretchedRow) {
-          'CrossAxisAlignment.center' => 'Alignment.centerLeft',
-          'CrossAxisAlignment.end' => 'Alignment.bottomLeft',
-          _ => 'Alignment.topLeft',
+      if (wrapAlign || needsJustifyAlign) {
+        final hAlign = needsJustifyAlign
+            ? (fixedWJustify
+                  ? (_rtl(n) ? 'Right' : 'Left')
+                  : switch (ownJ) {
+                      'center' => 'Center',
+                      'end' || 'flex-end' || 'right' => 'Right',
+                      _ => 'Left',
+                    })
+            : 'Left';
+        final vAlign = wrapAlign
+            ? switch (crossAlignInStretchedRow) {
+                'CrossAxisAlignment.center' => 'center',
+                'CrossAxisAlignment.end' => 'bottom',
+                _ => 'top',
+              }
+            : 'center';
+        final align = switch ((vAlign, hAlign)) {
+          ('center', 'Center') => 'Alignment.center',
+          ('top', 'Center') => 'Alignment.topCenter',
+          ('bottom', 'Center') => 'Alignment.bottomCenter',
+          _ => 'Alignment.$vAlign$hAlign',
         };
-        child = Emitter._wrapInsideSticky(child, (inner) => Call('Align', named: {'alignment': Lit(vAlign), 'child': inner}));
-      }
-      final js = c['justify-self'];
-      final ownJ = (js == null || js == 'auto') ? (ji ?? 'stretch') : js;
-      if (alignJustify && ownJ != 'stretch' && ownJ != 'normal' && ownJ != 'legacy') {
-        final align = switch (ownJ) {
-          'center' => 'Alignment.center',
-          'end' || 'flex-end' || 'right' => 'Alignment.centerRight',
-          _ => 'Alignment.centerLeft',
-        };
-        if (!_contentWide(child)) {
+        if (needsJustifyAlign && !statedW && !_contentWide(child)) {
           child = Emitter._wrapInsideSticky(child, (inner) => Call('IntrinsicWidth', named: {'child': inner}));
         }
         child = Emitter._wrapInsideSticky(child, (inner) => Call('Align', named: {'alignment': Lit(align), 'child': inner}));

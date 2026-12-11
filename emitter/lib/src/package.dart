@@ -181,8 +181,14 @@ int _weightOf(String w) {
         _ => double.tryParse(p) ?? 400,
       },
   ];
-  // A range's face is drawn from its lower end up: 651 to 1000 is a bold.
-  return ((ns.reduce(math.min) / 100).ceil() * 100).clamp(100, 900);
+  final lo = ns.reduce(math.min);
+  final hi = ns.reduce(math.max);
+  // A single variable font spanning regular through bold (e.g. `1 1000` or
+  // `100 900`) registers as weight 400 in pubspec.yaml so Flutter selects it
+  // naturally while applying `FontVariation('wght', ...)`.
+  if (lo <= 400 && hi >= 700) return 400;
+  // A narrow range's face is drawn from its lower end up: 651 to 1000 is bold.
+  return ((lo / 100).ceil() * 100).clamp(100, 900);
 }
 
 String _pubspec(String pkg, String? cssBoxPath, Map<String, List<(String, int, bool)>> fonts, bool pictures) {
