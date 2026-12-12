@@ -185,6 +185,18 @@ extension _Text on Emitter {
             return null;
           }
         }
+      } else if (va == 'baseline' && k.tag == 'img' && _display(k) == 'inline') {
+        final parentFs = px(t['font-size']) ?? 16;
+        final plh = _lineHeightPx(t);
+        if (parentFs > 0.5 && plh > 0.5) {
+          final (pa, pd, _, _) = _fontBox(t);
+          final halfLead = (plh - pa - pd) / 2;
+          final strutAbove = pa + halfLead;
+          final ih = _bb(k, 'height', horizontal: false);
+          if (ih == null || !ih.isPx || ih.px + _marginEdges(k).t < strutAbove - 0.5) {
+            return null;
+          }
+        }
       }
       atoms.add(k);
       expectAtom = false;
@@ -204,7 +216,22 @@ extension _Text on Emitter {
       if (!(iw?.isPx ?? false) && k.tag != 'svg' && k.tag != 'img' && !_contentWide(child)) {
         child = Call('IntrinsicWidth', named: {'child': child});
       }
-      final m = _marginEdges(k);
+      var m = _marginEdges(k);
+      // CSS 2.1 §10.8.1: a baseline-aligned `display: inline` `<img>` rests its
+      // bottom margin edge on the parent line box's alphabetic baseline, leaving
+      // the parent strut's descender below it. Preserve that descender gap in
+      // pure Flutter Padding without dropping back to InlineFlow.
+      if (k.tag == 'img' && _display(k) == 'inline' && (k['vertical-align'] ?? 'baseline') == 'baseline') {
+        final parentFs = px(t['font-size']) ?? 16;
+        final plh = _lineHeightPx(t);
+        if (parentFs > 0.5 && plh > 0.5) {
+          final (pa, pd, _, _) = _fontBox(t);
+          final strutBelow = pd + (plh - pa - pd) / 2;
+          if (strutBelow > 0.5) {
+            m = Edges(m.l, m.t, m.r, m.b + double.parse(strutBelow.toStringAsFixed(2)), x: m.x);
+          }
+        }
+      }
       if (!m.isZero) {
         child = Call('Padding', named: {'padding': _insets(m, prop: 'margin', of: k), 'child': child});
       }
@@ -462,17 +489,18 @@ extension _Text on Emitter {
     );
     final offGrid = (lh - lh.roundToDouble()).abs() > 0.01 && oneLine;
     final totalPlainChars = plainOut.fold<int>(0, (acc, p) => acc + p.$1.length);
-    // In plain mode, multi-line wrapping paragraphs with fractional line-height
-    // (e.g. 15px * 1.5 = 22.5px -> Skia rounds each line up to 23px) accumulate
-    // 2–8px of vertical drift across paragraphs/lists; wrap only those in a
-    // concise LineBox(lineHeight: ...).
+    final estTextW = totalPlainChars * (px(t['font-size']) ?? 16) * 0.55;
+    // In plain mode, multi-line wrapping paragraphs & display headlines with
+    // fractional line-height (e.g. 15px * 1.5 = 22.5px, 30px * 1.15 = 34.5px)
+    // accumulate vertical drift across lines when Skia rounds each line to an
+    // integer; wrap only likely multi-line text in a concise LineBox.
     final multiLineOffGrid =
         !options.referenceOnly &&
         offGrid &&
         wraps &&
         !hasGapSpan &&
         (lh - lh.roundToDouble()).abs() >= 0.15 &&
-        totalPlainChars >= 45;
+        estTextW > 320;
     final emitOffGrid = (options.referenceOnly && offGrid) || multiLineOffGrid;
     final wideWord = wraps && !breaks && !singleWideWord && plainOut.any((p) => _longestWord(p.$1, p.$2) > 120);
     final hasBreakControl = wraps && !breaks && plainOut.any((p) => p.$1.contains(_zwsp) || p.$1.contains(_wordJoiner));
@@ -500,7 +528,7 @@ extension _Text on Emitter {
           'keepWords': wraps && !breaks ? null : const Lit('false'),
           'anywhere': anywhere ? const Lit('true') : null,
           'lineHeight': emitOffGrid ? nx(double.parse(lh.toStringAsFixed(4))) : null,
-          'ascent': exactMetrics && face == null ? nx(double.parse((a + half).toStringAsFixed(4))) : null,
+          'ascent': emitOffGrid && face == null ? nx(double.parse((a + half).toStringAsFixed(4))) : null,
           'face': face,
           'child': text,
         },
