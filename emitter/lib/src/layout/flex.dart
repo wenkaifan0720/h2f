@@ -632,7 +632,10 @@ extension _Flex on Emitter {
       final own = selfAlign == null || selfAlign == 'auto' ? (_boxParent(c)?['align-items']) : selfAlign;
       if (_selfSide(c, own, row: row) case final side?) selfAlign = side;
     }
-    final clips = _clips(c);
+    // CSS Flexbox §4.5: only a scroll container (`overflow` hidden/scroll/auto,
+    // NOT `overflow: clip` which is UA default on replaced `<img>`/`<svg>`)
+    // zeroes out the automatic minimum main size.
+    final clips = _isScrollContainer(c);
     X? len(double? v) => v == null ? null : nx(v);
     var child = _box(c, const Ctx(Parent.flexLine, tightW: true, tightH: true));
     if (legendFit || (!block && _shrinksAcross(c, row: row, alignSelf: alignSelf))) child = _shrinkWidth(child);
@@ -2201,6 +2204,13 @@ extension _Flex on Emitter {
       }
       // Its content would hold it open past its share (4.5).
       if (options.referenceOnly && !_leastZero(k, row: row)) return (null, 'a growing item held to its content');
+      // CSS Flexbox §4.5: a replaced picture (`img`, `video`, `canvas`, `svg`)
+      // with `flex: 1` and `min-width: auto` (no `min-width: 0` or clip) has a
+      // hard transferred/intrinsic minimum main size (e.g. `height: 140px` +
+      // 1:1 photo -> 140px min-width); Flutter `Expanded` would squeeze it.
+      if (!options.referenceOnly && row && _pictureTags.contains(k.tag) && !_leastZero(k, row: row)) {
+        return (null, 'a growing replaced item held to its min-width:auto');
+      }
       // From an auto basis it may only shrink where its factor lets it.
       if (!_basisZero(k) && shrink == 0) return (null, 'a growing item that does not shrink');
       return (_Along.grows, null);
@@ -2719,11 +2729,17 @@ extension _Flex on Emitter {
     return b != null && b.keyword == null && b.px == 0 && (b.share ?? 0) == 0 && !b.viewport;
   }
 
-  /// A least size of 0 along the line: stated, or that of a box that clips
-  /// (css-flexbox-1 4.5: no automatic minimum for a scroll container).
+  bool _isScrollContainer(Node n) {
+    bool s(String? v) => v == 'hidden' || v == 'scroll' || v == 'auto' || v == 'overlay';
+    return s(n['overflow-x']) || s(n['overflow-y']) || s(n['overflow']);
+  }
+
+  /// A least size of 0 along the line: stated, or that of a scroll container
+  /// (css-flexbox-1 4.5: no automatic minimum for a scroll container; `overflow: clip`
+  /// on replaced `<img>` does not create a scroll container).
   bool _leastZero(Node k, {required bool row}) {
     final m = parseLen(k[row ? 'min-width' : 'min-height']);
-    if ((m != null && m.isZero) || _clips(k)) return true;
+    if ((m != null && m.isZero) || _isScrollContainer(k)) return true;
     // CSS Flexbox §4.5: an empty non-replaced flex item with zero padding/border
     // along the main axis has content size 0, so its automatic minimum size is 0.
     if (!options.referenceOnly &&

@@ -160,6 +160,32 @@ extension _Text on Emitter {
           !_unbreakable(k)) {
         return null;
       }
+      // CSS 2.1 §10.8.1: a baseline-aligned atomic inline box on its own line
+      // still shares the line box with the parent block's strut. Lowering to a
+      // bare Align/Column drops that strut (losing 3-6px when a smaller
+      // inline-flex/inline-block sits inside a larger parent font-size). Only
+      // take the bare shortcut when the parent strut is zero or the atom's own
+      // vertical box comfortably absorbs both strut ascent and descent.
+      if (va == 'baseline' && const {'inline-flex', 'inline-block', 'inline-grid'}.contains(_display(k))) {
+        final parentFs = px(t['font-size']) ?? 16;
+        final plh = _lineHeightPx(t);
+        if (parentFs > 0.5 && plh > 0.5) {
+          final (pa, pd, _, _) = _fontBox(t);
+          final halfLead = (plh - pa - pd) / 2;
+          final strutAbove = pa + halfLead;
+          final strutBelow = pd + halfLead;
+          final pad = _padding(k), bor = _border(k), mar = _marginEdges(k);
+          final kt = k.text ?? t;
+          final (ka, kd, _, _) = _fontBox(kt);
+          final klh = _lineHeightPx(kt);
+          final khl = (klh - ka - kd) / 2;
+          final atomAbove = mar.t + pad.t + bor.t + ka + khl;
+          final atomBelow = _baselineAtBottom(k) ? mar.b : (mar.b + pad.b + bor.b + kd + khl);
+          if (atomAbove < strutAbove - 0.5 || atomBelow < strutBelow - 0.5) {
+            return null;
+          }
+        }
+      }
       atoms.add(k);
       expectAtom = false;
     }
@@ -378,12 +404,11 @@ extension _Text on Emitter {
         },
       );
     } else if (!options.referenceOnly && pictured == null && _hasMissingFallbackSymbol(plainOut, t)) {
-      // Lock the line box to the primary font's exact CSS line-height (using
-      // explicit `height` even for `line-height: normal`, because Flutter's
-      // `StrutStyle(height: null, forceStrutHeight: true)` shrinks to 1.0x em)
-      // so CanvasKit's tall fallback symbol fonts (`▾`, `★`, `●`) don't inflate
-      // the line box.
-      named['strutStyle'] = _missingFallbackStrut(t, emoji: emoji);
+      // Lock the line box to the true CSS line-height (including taller resolved
+      // fallback faces when `line-height: normal`, e.g. Hiragino Sans for ☀/♥)
+      // so CanvasKit's tall Noto Sans Symbols doesn't inflate boxes while real
+      // fallback metrics aren't crushed either.
+      named['strutStyle'] = _missingFallbackStrut(plainOut, t, emoji: emoji);
     } else if (!options.referenceOnly) {
       // CSS 2.1 §10.8.1: every line box starts with the block's strut as its
       // minimum line height, even when a child span (or sole span) sets a
@@ -786,6 +811,22 @@ extension _Text on Emitter {
     final hasBg = bg != null && bg != 'transparent' && !RegExp(r'[,/]\s*0\)$').hasMatch(bg);
     final hasBox = !pad.isZero || !bor.isZero || hasBg;
     if (!isSup && !isShortLink && !hasBox) return false;
+    // CSS Inline Layout §2.1: vertical padding and border on `display: inline`
+    // paint visually outside the inline box without expanding the line box.
+    // A native WidgetSpan expands the line box to its full padded height, so
+    // stay on InlineFlow whenever vertical padding/border protrudes past the
+    // parent line box's strut.
+    if (!isSup && (pad.t + bor.t > 0 || pad.b + bor.b > 0)) {
+      final kt = contentNode.text ?? k.text ?? t;
+      final (ka, kd, _, _) = _fontBox(kt);
+      final (pa, pd, _, _) = _fontBox(t);
+      final plh = _lineHeightPx(t);
+      final halfLead = (plh - pa - pd) / 2;
+      if (ka + pad.t + bor.t > pa + halfLead + 0.5 ||
+          kd + pad.b + bor.b > pd + halfLead + 0.5) {
+        return false;
+      }
+    }
     return true;
   }
 
@@ -811,7 +852,7 @@ extension _Text on Emitter {
     final argb = cssColor(contentNode['background-color']) ?? 0;
     final hasBg = bg != null && argb != 0;
     final chipStrut = !options.referenceOnly && _hasMissingFallbackSymbol([(s, kt)], kt)
-        ? _missingFallbackStrut(kt, emoji: emoji)
+        ? _missingFallbackStrut([(s, kt)], kt, emoji: emoji)
         : null;
     X chip = Call(
       'Text',
@@ -1056,10 +1097,73 @@ extension _Text on Emitter {
     );
   }
 
-  Call _missingFallbackStrut(Map<String, String> t, {required bool emoji}) {
+  Call _missingFallbackStrut(List<(String, Map<String, String>)> out, Map<String, String> t, {required bool emoji}) {
     final s = _styleCall(t, emoji).named;
     final size = px(t['font-size']) ?? 16;
-    final h = s['height'] ?? nx(double.parse((_lineHeightPx(t) / size).toStringAsFixed(5)));
+    double targetPx = _lineHeightPx(t);
+    // When CSS `line-height: normal`, Blink computes the line box across BOTH
+    // the primary face and any fallback face resolved for missing glyphs
+    // (InlineBoxState::ComputeTextMetrics). Honor taller resolved fallback
+    // faces in `page.fonts` (e.g. Hiragino Sans for ☀ / ♥) so we don't crush
+    // them to the primary webfont's height while still shielding CanvasKit
+    // from inflated Noto Sans Symbols fallbacks.
+    if ((t['line-height'] ?? 'normal') == 'normal') {
+      final primary = _face(t);
+      if (primary != null) {
+        final missingCps = <int>{};
+        for (final (str, _) in out) {
+          for (final cp in str.runes) {
+            if (cp <= 0x7F || cp >= 0x1F000) continue;
+            if (cp == 0x00A0 ||
+                cp == 0x200B ||
+                cp == 0x200C ||
+                cp == 0x200D ||
+                cp == 0x2060 ||
+                cp == 0xFEFF ||
+                cp == 0xFE0E ||
+                cp == 0xFE0F) {
+              continue;
+            }
+            if (_emojiPresentation.hasMatch(String.fromCharCode(cp))) continue;
+            if (glyphAdvance(primary.file, cp) == null) missingCps.add(cp);
+          }
+        }
+        if (missingCps.isNotEmpty) {
+          // Follow CSS font fallback order: declared fallback families in
+          // `t['font-family']` first, then system fallback faces resolved in
+          // `page.fonts` (e.g. Hiragino Sans for ☀ / ♥), ignoring unrelated
+          // bundled faces used elsewhere on the page (like SF Pro status bar).
+          final declared = <String>[
+            for (final raw in (t['font-family'] ?? '').split(','))
+              raw.trim().replaceAll(RegExp('^["\']|["\']\$'), '').toLowerCase(),
+          ];
+          final candidates = <Face>[
+            for (final fam in declared)
+              for (final f in page.fonts)
+                if (f.file != primary.file && f.family.toLowerCase() == fam) f,
+            for (final f in page.fonts)
+              if (f.file != primary.file && f.file.startsWith(systemFontsDir) && f.family != options.emojiFamily) f,
+          ];
+          for (final cp in missingCps) {
+            for (final f in candidates) {
+              if (glyphAdvance(f.file, cp) == null) continue;
+              final m = fontMetrics(f.file);
+              if (m == null) break;
+              final k = size / m.upem;
+              final a = (m.ascent * k).roundToDouble();
+              final d = (-m.descent * k).roundToDouble();
+              final lg = (m.lineGap * k).roundToDouble();
+              final fbH = a + d + lg;
+              if (fbH > targetPx) targetPx = fbH;
+              break;
+            }
+          }
+        }
+      }
+    }
+    final h = (t['line-height'] ?? 'normal') != 'normal' && s['height'] != null
+        ? s['height']!
+        : nx(double.parse((targetPx / size).toStringAsFixed(5)));
     return Call(
       'StrutStyle',
       named: {
