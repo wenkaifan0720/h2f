@@ -412,25 +412,32 @@ extension _Text on Emitter {
     } else if (!options.referenceOnly) {
       // CSS 2.1 §10.8.1: every line box starts with the block's strut as its
       // minimum line height, even when a child span (or sole span) sets a
-      // smaller line-height.
+      // smaller line-height. Skip when a single-line block already contains a
+      // full-height run (e.g. `52 bpm`, `9 days`, `04:18.6`): Flutter's
+      // StrutStyle without forceStrutHeight inflates tight line-heights
+      // (`height < natural`) and `height: null` on fonts whose OS/2 win > hhea.
       final blockLh = _lineHeightPx(t);
       if (plainOut.any((p) => !identical(p.$2, t) && _lineHeightPx(p.$2) < blockLh - 0.01)) {
-        final s = _styleCall(t, emoji).named;
-        named['strutStyle'] = Call(
-          'StrutStyle',
-          named: {
-            for (final k in const [
-              'fontFamily',
-              'package',
-              'fontSize',
-              'fontWeight',
-              'fontStyle',
-              'height',
-              'leadingDistribution',
-            ])
-              k: s[k],
-          },
-        );
+        final hasFullRun = plainOut.any((p) => p.$1.trim().isNotEmpty && _lineHeightPx(p.$2) >= blockLh - 0.01);
+        final hasBreak = plainOut.any((p) => p.$1.contains('\n'));
+        final totalChars = plainOut.fold<int>(0, (acc, p) => acc + p.$1.length);
+        final skipSingleLineStrut = hasFullRun && !hasBreak && (!wraps || totalChars <= 24);
+        if (!skipSingleLineStrut) {
+          final s = _styleCall(t, emoji).named;
+          final size = px(t['font-size']) ?? 16;
+          final h = s['height'] ?? nx(double.parse((blockLh / size).toStringAsFixed(5)));
+          final forceTight = (t['line-height'] ?? 'normal') != 'normal' &&
+              plainOut.every((p) => _lineHeightPx(p.$2) <= blockLh + 0.01);
+          named['strutStyle'] = Call(
+            'StrutStyle',
+            named: {
+              for (final k in const ['fontFamily', 'package', 'fontSize', 'fontWeight', 'fontStyle']) k: s[k],
+              'height': h,
+              'leadingDistribution': s['leadingDistribution'] ?? const Lit('TextLeadingDistribution.even'),
+              if (forceTight) 'forceStrutHeight': const Lit('true'),
+            },
+          );
+        }
       }
     }
     if (pictured == null && sameStyle) {
@@ -454,7 +461,19 @@ extension _Text on Emitter {
               p.$2['font-family'] == t['font-family']),
     );
     final offGrid = (lh - lh.roundToDouble()).abs() > 0.01 && oneLine;
-    final emitOffGrid = options.referenceOnly && offGrid;
+    final totalPlainChars = plainOut.fold<int>(0, (acc, p) => acc + p.$1.length);
+    // In plain mode, multi-line wrapping paragraphs with fractional line-height
+    // (e.g. 15px * 1.5 = 22.5px -> Skia rounds each line up to 23px) accumulate
+    // 2–8px of vertical drift across paragraphs/lists; wrap only those in a
+    // concise LineBox(lineHeight: ...).
+    final multiLineOffGrid =
+        !options.referenceOnly &&
+        offGrid &&
+        wraps &&
+        !hasGapSpan &&
+        (lh - lh.roundToDouble()).abs() >= 0.15 &&
+        totalPlainChars >= 45;
+    final emitOffGrid = (options.referenceOnly && offGrid) || multiLineOffGrid;
     final wideWord = wraps && !breaks && !singleWideWord && plainOut.any((p) => _longestWord(p.$1, p.$2) > 120);
     final hasBreakControl = wraps && !breaks && plainOut.any((p) => p.$1.contains(_zwsp) || p.$1.contains(_wordJoiner));
     // Emergency breaks in overflow-wrap:anywhere also count toward the
@@ -472,7 +491,8 @@ extension _Text on Emitter {
       // whole pixels, and the rest under it (CalculateLeadingSpace): the
       // face's metrics say where, at the text's size.
       final half = ((lh - a - d) / 2).floorToDouble();
-      final face = emitOffGrid ? _faceMetrics(t) : null;
+      final exactMetrics = options.referenceOnly && emitOffGrid;
+      final face = exactMetrics ? _faceMetrics(t) : null;
       _usesCssBox = true;
       text = Call(
         'LineBox',
@@ -480,7 +500,7 @@ extension _Text on Emitter {
           'keepWords': wraps && !breaks ? null : const Lit('false'),
           'anywhere': anywhere ? const Lit('true') : null,
           'lineHeight': emitOffGrid ? nx(double.parse(lh.toStringAsFixed(4))) : null,
-          'ascent': emitOffGrid && face == null ? nx(double.parse((a + half).toStringAsFixed(4))) : null,
+          'ascent': exactMetrics && face == null ? nx(double.parse((a + half).toStringAsFixed(4))) : null,
           'face': face,
           'child': text,
         },
@@ -839,7 +859,6 @@ extension _Text on Emitter {
     if (tt == 'uppercase') s = s.toUpperCase();
     if (tt == 'lowercase') s = s.toLowerCase();
     final emoji = _emoji.hasMatch(s);
-    final style = _textStyle(kt, emoji: emoji, node: identical(contentNode, k) ? k : k);
     final va = contentNode['vertical-align'] ?? k['vertical-align'] ?? 'baseline';
     final isSup = !isShortLink && (k.tag == 'sup' || va == 'super');
     final pad = _padding(contentNode), bor = _border(contentNode);
@@ -851,8 +870,16 @@ extension _Text on Emitter {
     final bg = _color(contentNode['background-color']);
     final argb = cssColor(contentNode['background-color']) ?? 0;
     final hasBg = bg != null && argb != 0;
-    final chipStrut = !options.referenceOnly && _hasMissingFallbackSymbol([(s, kt)], kt)
-        ? _missingFallbackStrut([(s, kt)], kt, emoji: emoji)
+    // CSS Inline Layout §2.1: a `display: inline` box's painted background and
+    // padding wrap its font content box (normal height), NOT extra leading
+    // inherited from an ancestor paragraph (e.g. `line-height: 1.42`).
+    final hasBox = hasBg || border != null || !pad.isZero;
+    final chipKt = (hasBox && (kt['line-height'] ?? 'normal') != 'normal')
+        ? (Map<String, String>.of(kt)..['line-height'] = 'normal')
+        : kt;
+    final style = _textStyle(chipKt, emoji: emoji, node: identical(contentNode, k) ? k : k);
+    final chipStrut = !options.referenceOnly && _hasMissingFallbackSymbol([(s, chipKt)], chipKt)
+        ? _missingFallbackStrut([(s, chipKt)], chipKt, emoji: emoji)
         : null;
     X chip = Call(
       'Text',
