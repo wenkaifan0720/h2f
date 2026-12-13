@@ -3,7 +3,7 @@
 import { createHash } from "node:crypto";
 import { existsSync, readFileSync, realpathSync, statSync } from "node:fs";
 import { extname, join, relative, resolve, sep } from "node:path";
-import { fileURLToPath } from "node:url";
+import { fileURLToPath, pathToFileURL } from "node:url";
 import type { Messages } from "./messages.ts";
 import { Pictures } from "./images.ts";
 
@@ -46,16 +46,25 @@ export class Site {
   private readonly gfRoot: string | null;
   private readonly sheetCache = new Map<string, Loaded>();
   /** standIns: the folder of the stand-in faces (fontmap.json's files); null reads the page as it is, the stand-in rule off */
-  constructor(readonly root: string, readonly htmlPath: string, readonly fontsDir: string | null, picsDir: string | null, readonly standIns: string | null = null) {
+  constructor(readonly root: string, readonly htmlPath: string, readonly fontsDir: string | null, picsDir: string | null, readonly standIns: string | null = null, extraRoots: string[] = []) {
     const rel = relative(root, htmlPath);
     if (rel.startsWith("..")) throw new Error(htmlPath + " is not under the site root " + root);
     this.pageUrl = new URL("/" + rel.split(sep).map(encodeURIComponent).join("/"), ORIGIN).href;
     // picture:<id> references: the site's pics folder (where reader-compare stages them), then --pics
     this.pics = new Pictures(picsDir, [join(root, "pics"), ...(picsDir ? [picsDir] : [])]);
-    this.allowedRoots = [realDir(root), realDir(fontsDir), realDir(picsDir), realDir(standIns)].filter(
+    this.allowedRoots = [realDir(root), realDir(fontsDir), realDir(picsDir), realDir(standIns), ...extraRoots.map(realDir)].filter(
       (d): d is string => !!d,
     );
     this.gfRoot = fontsDir ? realDir(join(fontsDir, "gf")) : null;
+  }
+  /** Canonical URL for an authorized local file: site-origin when under site root, else file:// URL. */
+  urlOfFile(filePath: string): string {
+    const abs = resolve(filePath);
+    const rel = relative(this.root, abs);
+    if (rel && !rel.startsWith("..") && !rel.startsWith(sep)) {
+      return new URL("/" + rel.split(sep).map(encodeURIComponent).join("/"), ORIGIN).href;
+    }
+    return pathToFileURL(abs).href;
   }
   private isConfined(file: string, allowSystemFont = false): string | null {
     if (!existsSync(file)) return null;

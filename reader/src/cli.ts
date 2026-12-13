@@ -22,41 +22,87 @@ import { readPage } from "./build.ts";
 
 const args = process.argv.slice(2);
 const jobs: { id: string | null; html: string; siteRoot?: string }[] = [];
+const extraCss: string[] = [];
 let widths: number[] | undefined, ranges = true;
 let scheme: "light" | undefined;
 let states = true;
 let out = "", vw = 390, vh = 844, board: string | undefined, siteRoot: string | undefined, fontsDir: string | undefined, picsDir: string | undefined, standIns: string | undefined;
+
+const USAGE = "usage: cli.ts <page.html>... | --pages <list> -o <dir> [--viewport WxH] [--board id] [--site-root dir] [--fonts-dir dir] [--pics dir] [--stand-ins dir] [--extra-css file.css] [--widths W,W,...] [--no-ranges] [--no-scheme] [--no-states]";
+function needVal(flag: string, i: number): string {
+  if (i >= args.length) {
+    console.error(`${flag}: missing value`);
+    process.exit(2);
+  }
+  return args[i]!;
+}
+function validId(id: string): boolean {
+  if (!id || id === "." || id === ".." || id.toLowerCase() === "pics") return false;
+  if (/[/\\:\r\n\t\0]/.test(id) || id.includes("..")) return false;
+  return true;
+}
+
+let endOpts = false;
 for (let i = 0; i < args.length; i++) {
   const a = args[i]!;
-  if (a === "-o" || a === "--out") out = args[++i]!;
-  else if (a === "--viewport") { const m = /^(\d+)x(\d+)$/.exec(args[++i] ?? ""); if (!m) throw new Error("--viewport WxH"); vw = +m[1]!; vh = +m[2]!; }
-  else if (a === "--board") board = args[++i];
-  else if (a === "--widths") { widths = (args[++i] ?? "").split(",").map(Number); if (!widths.length || widths.some((w) => !Number.isFinite(w) || w <= 0)) throw new Error("--widths W,W,..."); }
+  if (endOpts) { jobs.push({ id: null, html: resolve(a) }); continue; }
+  if (a === "--") { endOpts = true; continue; }
+  if (a === "-h" || a === "--help") { console.log(USAGE); process.exit(0); }
+  else if (a === "-o" || a === "--out") out = needVal(a, ++i);
+  else if (a === "--viewport") {
+    const v = needVal(a, ++i);
+    const m = /^(\d+)x(\d+)$/.exec(v);
+    if (!m || +m[1]! <= 0 || +m[2]! <= 0) { console.error("--viewport expects WxH with positive integers"); process.exit(2); }
+    vw = +m[1]!; vh = +m[2]!;
+  }
+  else if (a === "--board") board = needVal(a, ++i);
+  else if (a === "--widths") {
+    widths = needVal(a, ++i).split(",").map(Number);
+    if (!widths.length || widths.some((w) => !Number.isFinite(w) || w <= 0)) { console.error("--widths expects positive comma-separated numbers"); process.exit(2); }
+  }
   else if (a === "--no-ranges") ranges = false;
   else if (a === "--no-scheme") scheme = "light";
   else if (a === "--no-states") states = false;
-  else if (a === "--site-root") siteRoot = resolve(args[++i]!);
-  else if (a === "--fonts-dir") fontsDir = resolve(args[++i]!);
-  else if (a === "--pics") picsDir = resolve(args[++i]!);
-  else if (a === "--stand-ins") standIns = resolve(args[++i]!);
+  else if (a === "--site-root") siteRoot = resolve(needVal(a, ++i));
+  else if (a === "--fonts-dir") fontsDir = resolve(needVal(a, ++i));
+  else if (a === "--pics") picsDir = resolve(needVal(a, ++i));
+  else if (a === "--stand-ins") standIns = resolve(needVal(a, ++i));
+  else if (a === "--extra-css") extraCss.push(resolve(needVal(a, ++i)));
   else if (a === "--pages") {
-    for (const line of readFileSync(args[++i]!, "utf8").split("\n")) {
+    const listFile = needVal(a, ++i);
+    for (const line of readFileSync(listFile, "utf8").split("\n")) {
       if (!line.trim()) continue;
-      const [id, html, root] = line.split("\t");
+      const parts = line.split("\t");
+      const [id, html, root] = parts;
+      if (!id || !html || !validId(id)) {
+        console.error(`${listFile}: invalid --pages entry (unsafe or missing id/path): ${line}`);
+        process.exit(2);
+      }
       jobs.push({
-        id: id!,
-        html: resolve(html!),
+        id,
+        html: resolve(html),
         siteRoot: root ? resolve(root) : undefined,
       });
     }
-  } else jobs.push({ id: null, html: resolve(a) });
+  } else if (a.startsWith("-") && a !== "-") {
+    console.error(`unknown option: ${a}\n${USAGE}`);
+    process.exit(2);
+  } else {
+    jobs.push({ id: null, html: resolve(a) });
+  }
 }
-if (!jobs.length || !out) { console.error("usage: cli.ts <page.html>... | --pages <list>  -o <dir> [--viewport WxH] [--board id] [--site-root dir] [--fonts-dir dir] [--pics dir] [--stand-ins dir] [--widths W,W,...] [--no-ranges] [--no-scheme] [--no-states]"); process.exit(2); }
+if (!jobs.length || !out) { console.error(USAGE); process.exit(2); }
 let failed = 0;
 for (const j of jobs) {
-  const dir = join(out, j.id ?? basename(j.html).replace(/\.[^.]+$/, ""));
+  const id = j.id ?? basename(j.html).replace(/\.[^.]+$/, "");
+  if (!validId(id)) {
+    failed++;
+    console.error(`${j.html}: unsafe page id "${id}"`);
+    continue;
+  }
+  const dir = join(out, id);
   try {
-    const { page, messages } = readPage(j.html, { viewport: { width: vw, height: vh }, boardId: board, siteRoot: j.siteRoot ?? siteRoot, fontsDir, picsDir, standIns, widths, ranges, scheme, states });
+    const { page, messages } = readPage(j.html, { viewport: { width: vw, height: vh }, boardId: board, siteRoot: j.siteRoot ?? siteRoot, fontsDir, picsDir, standIns, widths, ranges, scheme, states, extraCss: extraCss.length ? extraCss : undefined });
     mkdirSync(dir, { recursive: true });
     writeFileSync(join(dir, "page.json"), JSON.stringify(page, null, 1) + "\n");
     writeFileSync(join(dir, "messages.json"), JSON.stringify(messages.list, null, 1) + "\n");

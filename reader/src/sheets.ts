@@ -352,7 +352,7 @@ export function uaSheets(env: Env, msgs: Messages): Sheets {
 
 // ------------------------------------------------------------------------------------------- the page's sheets
 /** The page's <style> blocks and linked sheets in document order, after the font map's stand-in faces. */
-export function authorSheets(doc: Document, file: string, env: Env, msgs: Messages, site: Site | null = null, astCache?: Map<string, Root>): Sheets {
+export function authorSheets(doc: Document, file: string, env: Env, msgs: Messages, site: Site | null = null, astCache?: Map<string, Root>, extraCss: string[] = []): Sheets {
   const out: Sheets = { rules: [], fonts: [], keyframes: {}, cssBytes: 0, layers: [] };
   const base = site ? site.pageUrl : pathToFileURL(file).href;
   // the stand-in rule (--stand-ins): native's faces declared ahead of the page's own, from the folder given
@@ -406,6 +406,22 @@ export function authorSheets(doc: Document, file: string, env: Env, msgs: Messag
     for (const k of elementChildren(el)) visit(k);
   };
   for (const k of elementChildren(doc)) visit(k);
+  for (const cssPath of extraCss) {
+    const absPath = resolvePath(cssPath);
+    if (!existsSync(absPath)) {
+      msgs.add(cssPath, "extra stylesheet not found: " + cssPath);
+      continue;
+    }
+    let text = readFileSync(absPath, "utf8");
+    if (text.startsWith("\ufeff")) text = text.slice(1);
+    const cssUrl = site ? site.urlOfFile(absPath) : pathToFileURL(absPath).href;
+    readSheet(
+      site?.standIns ? standIn(text, "'") : text,
+      cssUrl,
+      text,
+      { origin: "author", where: { file: absPath, line0: 1, col0: 1 }, env, msgs, out, layerPrefix: "", parentSel: null, base: cssUrl, anon, site, astCache },
+    );
+  }
   return out;
 }
 

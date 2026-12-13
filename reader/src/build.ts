@@ -21,7 +21,7 @@ import { widthRanges } from "./media.ts";
 import { densityAdjusted, imageCandidate } from "./srcset.ts";
 import { Messages } from "./messages.ts";
 import { ORIGIN, Site } from "./site.ts";
-import { basename, dirname } from "node:path";
+import { basename, dirname, resolve } from "node:path";
 import { createHash } from "node:crypto";
 import SYSFONTS from "./sysfonts.json" with { type: "json" };
 import { type AnyNode, type Document, type Element, attr, documentElement, elementChildren, getById, isElement, isText, locOf, parentElement, parseHtml, parseXhtml, isXhtmlPath, tagOf, textContent } from "./parse.ts";
@@ -61,7 +61,9 @@ export type ReadOpts = { viewport: { width: number; height: number }; boardId?: 
   /** (M2) the widths a range is resolved at when one lies inside it (the oracle widths; default 390, 768, 1440); ranges: false reads the base only */
   widths?: number[]; ranges?: boolean;
   /** (step 4) states: false leaves the states out (--no-states) */
-  states?: boolean };
+  states?: boolean;
+  /** Ordered standalone CSS files appended after document stylesheets (each resolved with its own URL). */
+  extraCss?: string[] };
 /** One reading at one width. allText: every node's computed text as textAll (a range pass diffs it); keepWs: whitespace
  *  runs another range keeps (parent id/child index); svgText: an svg's computed text as textAll too (a state entry
  *  compares an svg's currentColor text; a plain range entry does not). */
@@ -188,7 +190,7 @@ function readOnce(site: Site, opts: ReadOpts, x: OnceOpts = {}, cache?: PageCach
   const env = { width: opts.viewport.width, height: opts.viewport.height, scheme };
   const ua = uaSheets(env, msgs);
   const seen: string[] = [], mediaRules: string[] = [];
-  const author = authorSheets(doc, htmlPath, { ...env, seen, mediaRules }, msgs, site, pc.cssAstCache);
+  const author = authorSheets(doc, htmlPath, { ...env, seen, mediaRules }, msgs, site, pc.cssAstCache, opts.extraCss ?? []);
   setRegistered(new Map(Object.entries(author.properties ?? {})));
 
   // the page's @font-face faces by family, and CSS font matching among them
@@ -2146,7 +2148,8 @@ function containerWidthBounds(site: Site, opts: ReadOpts, media: string[], cache
  *  its width; each element keeps what differs there (the resolver's range pass, FORMAT ranges). Then (step 3, step 4)
  *  the states and the dark scheme, at the base width and in each range (pageStates). */
 export function readPage(htmlPath: string, opts: ReadOpts): { page: any; messages: Messages } {
-  const site = new Site(opts.siteRoot ?? dirname(htmlPath), htmlPath, opts.fontsDir ?? null, opts.picsDir ?? null, opts.standIns ?? null);
+  const extraDirs = (opts.extraCss ?? []).map((p) => dirname(resolve(p)));
+  const site = new Site(opts.siteRoot ?? dirname(htmlPath), htmlPath, opts.fontsDir ?? null, opts.picsDir ?? null, opts.standIns ?? null, extraDirs);
   const cache = buildPageCache(htmlPath, opts.boardId);
   const base0 = readOnce(site, opts, {}, cache);
   const extraContainerBounds = opts.ranges !== false && base0.hasContainer ? containerWidthBounds(site, opts, base0.media, cache) : [];
