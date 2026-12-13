@@ -71,6 +71,8 @@ type Ctx = {
   starting?: boolean;
   /** CSS Containment 3: enclosing @container size queries */
   containers?: ContainerQuery[];
+  /** Per-page cache of parsed PostCSS roots so repeated reads across widths/schemes skip postcss.parse. */
+  astCache?: Map<string, Root>;
 };
 
 /** url() images in a value as picture:<id> (local files of the site); other addresses stay, with a message. */
@@ -239,10 +241,11 @@ function walk(nodes: CssNode[] | undefined, c: Ctx) {
     }
     // the last @keyframes of a name whose @media hold wins (CSS Animations 1)
     if (name === "keyframes" || name === "-webkit-keyframes") {
-      if (c.origin === "author") a.walkDecls((d) => {
+      const kf = c.astCache ? a.clone() : a;
+      if (c.origin === "author") kf.walkDecls((d) => {
         d.value = picUrls(d.value, c.base, c.site, c.msgs, at(c.where, d));
       });
-      c.out.keyframes[a.params.trim().replace(/^["']|["']$/g, "")] = { at: where, text: a.toString(), node: a };
+      c.out.keyframes[kf.params.trim().replace(/^["']|["']$/g, "")] = { at: where, text: kf.toString(), node: kf };
       continue;
     }
     // (step 5) @starting-style: its rules are the style an element starts from on its first render
@@ -310,8 +313,12 @@ function importSheet(a: AtRule, c: Ctx, where: string) {
 function readSheet(served: string, url: string, counted: string, c: Ctx) {
   c.out.cssBytes += nonWs(counted);
   const file = c.site?.fileOf(url) ?? url;
-  let root: Root;
-  try { root = postcss.parse(served, { from: file }); } catch (e) { c.msgs.add(file, "stylesheet not parsed: " + (e as Error).message); return; }
+  const cacheKey = file + "\0" + served;
+  let root = c.astCache?.get(cacheKey);
+  if (!root) {
+    try { root = postcss.parse(served, { from: file }); } catch (e) { c.msgs.add(file, "stylesheet not parsed: " + (e as Error).message); return; }
+    c.astCache?.set(cacheKey, root);
+  }
   walk(root.nodes, { ...c, where: { file, line0: 1, col0: 1 }, base: url, parentSel: null, seenRule: { v: false }, ns: { v: null } });
 }
 
@@ -345,7 +352,7 @@ export function uaSheets(env: Env, msgs: Messages): Sheets {
 
 // ------------------------------------------------------------------------------------------- the page's sheets
 /** The page's <style> blocks and linked sheets in document order, after the font map's stand-in faces. */
-export function authorSheets(doc: Document, file: string, env: Env, msgs: Messages, site: Site | null = null): Sheets {
+export function authorSheets(doc: Document, file: string, env: Env, msgs: Messages, site: Site | null = null, astCache?: Map<string, Root>): Sheets {
   const out: Sheets = { rules: [], fonts: [], keyframes: {}, cssBytes: 0, layers: [] };
   const base = site ? site.pageUrl : pathToFileURL(file).href;
   // the stand-in rule (--stand-ins): native's faces declared ahead of the page's own, from the folder given
@@ -367,9 +374,14 @@ export function authorSheets(doc: Document, file: string, env: Env, msgs: Messag
       out.cssBytes += nonWs(text);
       const tl = (el.children[0] as any)?.sourceCodeLocation;
       const where: Where = { file, line0: tl ? tl.startLine : l?.line ?? 1, col0: tl ? tl.startCol : l?.col ?? 1 };
-      let root: Root;
-      try { root = postcss.parse(site?.standIns ? standIn(text, '"') : text, { from: file }); } catch (e) { msgs.add(where0, "style block not parsed: " + (e as Error).message); return; }
-      walk(root.nodes, { origin: "author", where, env, msgs, out, layerPrefix: "", parentSel: null, base, anon, site, seenRule: { v: false }, ns: { v: null } });
+      const served = site?.standIns ? standIn(text, '"') : text;
+      const cacheKey = where0 + "\0" + served;
+      let root = astCache?.get(cacheKey);
+      if (!root) {
+        try { root = postcss.parse(served, { from: file }); } catch (e) { msgs.add(where0, "style block not parsed: " + (e as Error).message); return; }
+        astCache?.set(cacheKey, root);
+      }
+      walk(root.nodes, { origin: "author", where, env, msgs, out, layerPrefix: "", parentSel: null, base, anon, site, seenRule: { v: false }, ns: { v: null }, astCache });
       return;
     }
     if (t === "link" && /(^|\s)stylesheet(\s|$)/i.test(attr(el, "rel") ?? "")) {
@@ -383,7 +395,7 @@ export function authorSheets(doc: Document, file: string, env: Env, msgs: Messag
       const abs = site.abs(href, base);
       const got = abs ? site.sheet(abs, msgs, where0) : null;
       if (!got) return;
-      readSheet(got.google || !site.standIns ? got.text : standIn(got.text, "'"), got.url, got.counted, { origin: "author", where: { file, line0: 1, col0: 1 }, env, msgs, out, layerPrefix: "", parentSel: null, base, anon, site });
+      readSheet(got.google || !site.standIns ? got.text : standIn(got.text, "'"), got.url, got.counted, { origin: "author", where: { file, line0: 1, col0: 1 }, env, msgs, out, layerPrefix: "", parentSel: null, base, anon, site, astCache });
       return;
     }
     if (t === "svg") {

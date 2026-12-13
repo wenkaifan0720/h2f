@@ -3,9 +3,10 @@
 // (the resolver's winners(): the same ranks, orders and reset rules), with a computed style for what needs one.
 import { registeredValue, type FontCtx } from "./registered.ts";
 import { expand } from "./expand.ts";
-import { fmt, Style, type Winner } from "./computed.ts";
+import { fmt, INHERITED, Style, type Winner } from "./computed.ts";
 import { LAYER_NONE, type Decl, type Rule, type Sheets } from "./sheets.ts";
 import { containerQueriesMatch, type QueryContainer } from "./container.ts";
+import { attrValue, nameOf, type Compiled } from "./selectors.ts";
 import { type Element, attr, ownLang, tagOf } from "./parse.ts";
 import { adapter } from "parse5-htmlparser2-tree-adapter";
 
@@ -14,25 +15,32 @@ export type Cand = { name: string; value: string; important: boolean; origin: Or
 
 export type ContainerCtx = { stack: QueryContainer[]; rootFontSize: number; vw: number; vh: number };
 
-/** Rules of one origin matching el (or its pseudo-element), with the specificity they matched at, in Chrome's order. */
-function matched(el: Element, rules: Rule[], pseudo: string | null, containerCtx?: ContainerCtx): { rule: Rule; spec: number }[] {
-  const out: { rule: Rule; spec: number }[] = [];
-  for (const rule of rules) {
-    if (rule.containers?.length) {
-      if (!containerCtx || !containerQueriesMatch(rule.containers, containerCtx.stack, containerCtx.rootFontSize, containerCtx.vw, containerCtx.vh)) {
-        continue;
-      }
-    }
-    let spec = -1;
-    for (const s of rule.sels) if (s.pseudo === pseudo && s.spec > spec && s.test(el)) spec = s.spec;
-    // Chrome's placeholder is a <div> in the field's shadow tree: the UA's div rules apply to it too (display: block,
-    // unicode-bidi: isolate)
-    if (pseudo === "placeholder" && rule.origin === "ua") for (const s of rule.sels) if (s.pseudo === null && s.spec > spec && s.test(SHADOW_DIV)) spec = s.spec;
-    if (spec >= 0) out.push({ rule, spec });
-  }
-  out.sort((a, b) => a.rule.layer - b.rule.layer || a.spec - b.spec || a.rule.src - b.rule.src);
+type RuleEntry = { rule: Rule; sel: Compiled };
+type PseudoIndex = {
+  byId: Map<string, RuleEntry[]>;
+  byClass: Map<string, RuleEntry[]>;
+  byTag: Map<string, RuleEntry[]>;
+  any: RuleEntry[];
+};
+type RuleIndex = {
+  byPseudo: Map<string | null, PseudoIndex>;
+  shadowDivMatches: { rule: Rule; spec: number }[];
+};
+
+const RULE_INDEX = new WeakMap<Rule[], RuleIndex>();
+const CLASS_SPLIT_CACHE = new Map<string, string[]>();
+const CLASS_SPLIT_MAX = 10000;
+
+function splitClasses(raw: string): string[] {
+  const hit = CLASS_SPLIT_CACHE.get(raw);
+  if (hit !== undefined) return hit;
+  const trimmed = raw.trim();
+  const out = trimmed ? trimmed.split(/\s+/) : [];
+  if (CLASS_SPLIT_CACHE.size >= CLASS_SPLIT_MAX) CLASS_SPLIT_CACHE.clear();
+  CLASS_SPLIT_CACHE.set(raw, out);
   return out;
 }
+
 // inside a stand-in parent, so :root does not match it
 const SHADOW_DIV = (() => {
   const host = adapter.createElement("h2f-shadow", "http://www.w3.org/1999/xhtml" as never, []);
@@ -40,6 +48,108 @@ const SHADOW_DIV = (() => {
   adapter.appendChild(host, div);
   return div as unknown as Element;
 })();
+
+function buildRuleIndex(rules: Rule[]): RuleIndex {
+  const byPseudo = new Map<string | null, PseudoIndex>();
+  const shadowDivMatches: { rule: Rule; spec: number }[] = [];
+  const getBucket = (pseudo: string | null): PseudoIndex => {
+    let b = byPseudo.get(pseudo);
+    if (!b) {
+      b = { byId: new Map(), byClass: new Map(), byTag: new Map(), any: [] };
+      byPseudo.set(pseudo, b);
+    }
+    return b;
+  };
+  const pushMap = (m: Map<string, RuleEntry[]>, k: string, e: RuleEntry) => {
+    let list = m.get(k);
+    if (!list) { list = []; m.set(k, list); }
+    list.push(e);
+  };
+  for (const rule of rules) {
+    let shadowSpec = -1;
+    for (const sel of rule.sels) {
+      const b = getBucket(sel.pseudo);
+      const entry: RuleEntry = { rule, sel };
+      const key = sel.key;
+      if (key.kind === "id") pushMap(b.byId, key.value, entry);
+      else if (key.kind === "class") pushMap(b.byClass, key.value, entry);
+      else if (key.kind === "tag") pushMap(b.byTag, key.value, entry);
+      else b.any.push(entry);
+      if (rule.origin === "ua" && sel.pseudo === null && sel.spec > shadowSpec && sel.test(SHADOW_DIV)) {
+        shadowSpec = sel.spec;
+      }
+    }
+    if (shadowSpec >= 0) shadowDivMatches.push({ rule, spec: shadowSpec });
+  }
+  return { byPseudo, shadowDivMatches };
+}
+
+function ruleIndexOf(rules: Rule[]): RuleIndex {
+  let idx = RULE_INDEX.get(rules);
+  if (!idx) {
+    idx = buildRuleIndex(rules);
+    RULE_INDEX.set(rules, idx);
+  }
+  return idx;
+}
+
+/** Rules of one origin matching el (or its pseudo-element), with the specificity they matched at, in Chrome's order. */
+function matched(el: Element, rules: Rule[], pseudo: string | null, containerCtx?: ContainerCtx): { rule: Rule; spec: number }[] {
+  if (!rules.length) return [];
+  const idx = ruleIndexOf(rules);
+  const pidx = idx.byPseudo.get(pseudo);
+  const hasShadow = pseudo === "placeholder" && idx.shadowDivMatches.length > 0;
+  if (!pidx && !hasShadow) return [];
+
+  const specs = new Map<Rule, number>();
+  let containerOk: Map<Rule["containers"], boolean> | null = null;
+  const checkList = (list: RuleEntry[] | undefined) => {
+    if (!list) return;
+    for (let i = 0; i < list.length; i++) {
+      const { rule, sel } = list[i]!;
+      const prev = specs.get(rule);
+      if (prev !== undefined && sel.spec <= prev) continue;
+      if (rule.containers?.length) {
+        if (!containerCtx) continue;
+        let ok = containerOk?.get(rule.containers);
+        if (ok === undefined) {
+          ok = containerQueriesMatch(rule.containers, containerCtx.stack, containerCtx.rootFontSize, containerCtx.vw, containerCtx.vh);
+          if (!containerOk) containerOk = new Map();
+          containerOk.set(rule.containers, ok);
+        }
+        if (!ok) continue;
+      }
+      if (sel.test(el)) specs.set(rule, sel.spec);
+    }
+  };
+
+  if (pidx) {
+    checkList(pidx.any);
+    if (pidx.byTag.size) checkList(pidx.byTag.get(nameOf(el)));
+    if (pidx.byId.size) {
+      const id = attrValue(el, "id");
+      if (id) checkList(pidx.byId.get(id));
+    }
+    if (pidx.byClass.size) {
+      const clsRaw = attrValue(el, "class");
+      if (clsRaw) {
+        const classes = splitClasses(clsRaw);
+        for (let i = 0; i < classes.length; i++) checkList(pidx.byClass.get(classes[i]!));
+      }
+    }
+  }
+  if (hasShadow) {
+    for (const m of idx.shadowDivMatches) {
+      const prev = specs.get(m.rule);
+      if (prev === undefined || m.spec > prev) specs.set(m.rule, m.spec);
+    }
+  }
+  if (!specs.size) return [];
+  const out: { rule: Rule; spec: number }[] = [];
+  for (const [rule, spec] of specs) out.push({ rule, spec });
+  out.sort((a, b) => a.rule.layer - b.rule.layer || a.spec - b.spec || a.rule.src - b.rule.src);
+  return out;
+}
 
 /** Candidates in cascade order (the resolver's candsOf). */
 export function candsFor(el: Element, pseudo: string | null, ua: Sheets, author: Sheets, inline: Decl[], hints: Decl[], containerCtx?: ContainerCtx): Cand[] {
@@ -71,16 +181,31 @@ const rankOf = (c: { important: boolean; origin: Origin }) => (c.important ? (c.
  *  on every element (none: guaranteed invalid, so var() takes its fallback); at the root every one does. */
 export type Registered = { syntax: string; inherits: boolean; initial: string | null };
 let REGISTERED = new Map<string, Registered>();
-export function setRegistered(m: Map<string, Registered>) { REGISTERED = m; }
+let HAS_NON_INHERITING = false;
+export function setRegistered(m: Map<string, Registered>) {
+  REGISTERED = m;
+  HAS_NON_INHERITING = false;
+  for (const r of m.values()) {
+    if (!r.inherits) { HAS_NON_INHERITING = true; break; }
+  }
+}
 
 /** An element's custom properties: its own winners, the rest inherited; var() inside them substituted. */
 export function customProps(cands: Cand[], parent: Map<string, string> | null, fonts?: FontCtx): Map<string, string> {
+  let hasCustom = false;
+  for (let i = 0; i < cands.length; i++) {
+    const nm = cands[i]!.name;
+    if (nm.charCodeAt(0) === 45 && nm.charCodeAt(1) === 45) { hasCustom = true; break; }
+  }
+  if (!hasCustom && parent !== null && !HAS_NON_INHERITING) return parent;
   const best = new Map<string, Cand>();
-  for (const c of cands) {
-    if (!c.name.startsWith("--")) continue;
-    const p = best.get(c.name);
-    if (p && (rankOf(p) > rankOf(c) || (rankOf(p) === rankOf(c) && p.order > c.order))) continue;
-    best.set(c.name, c);
+  if (hasCustom) {
+    for (const c of cands) {
+      if (c.name.charCodeAt(0) !== 45 || c.name.charCodeAt(1) !== 45) continue;
+      const p = best.get(c.name);
+      if (p && (rankOf(p) > rankOf(c) || (rankOf(p) === rankOf(c) && p.order > c.order))) continue;
+      best.set(c.name, c);
+    }
   }
   const out = new Map(parent ?? []);
   // a registered property holds its computed value (registered.ts): what var() substitutes
@@ -266,7 +391,7 @@ function uaValue(v: string): string | null {
   return s;
 }
 
-export type WinnerOut = { style: Record<string, string>; vars: Record<string, string>; unresolved: string[]; cs: Style };
+export type WinnerOut = { style: Record<string, string>; vars: Record<string, string>; unresolved: string[]; cs: Style; readsNonInheritedParent?: boolean };
 type Best = { value: string; rank: number; order: number; origin: Origin; implicit: boolean; computed: boolean; src: string | null; unlisted?: boolean };
 
 /** (CSS Cascade 5) revert and revert-layer, as Blink's StyleCascade resolves them: the cascaded value of an earlier
@@ -287,7 +412,8 @@ function rollBack(list: Best[], cur: Best): Best | null {
   }
   return out;
 }
-const REVERT = /^\s*(revert|revert-layer)\s*$/i;
+const KEYWORD_SET = new Set(["initial", "inherit", "unset", "revert", "revert-layer"]);
+const isKeyword = (v: string): boolean => v.length >= 5 && v.length <= 12 && KEYWORD_SET.has(v.toLowerCase());
 
 export function physical(lh: string, wm: string, rtl: boolean): string {
   if (!/block|inline|-(start|end)-/.test(lh)) return lh;
@@ -372,10 +498,11 @@ export function winners(
     if (c.name.startsWith("--")) continue;
     let value = c.value;
     let invalidAtComputed = false;
-    const hasVar = /var\(/i.test(value);
+    const hasParen = value.includes("(");
+    const hasVar = hasParen && /var\(/i.test(value);
     const src = hasVar ? varSource(value, customs) : null;
     const varRefs = hasVar && !src ? extractVarRefs(value, customs) : constEmptyVarRefs;
-    if (/(?:var|env)\(/i.test(value)) {
+    if (hasParen && (hasVar || /env\(/i.test(value))) {
       value = resolveVars(value, customs);
       if (!value) { unresolved.push(c.name); value = "unset"; invalidAtComputed = true; }
     }
@@ -393,7 +520,7 @@ export function winners(
       }
     } else longs = expand(c.name, value);
     if (!longs.length) {
-      if (/var\(/i.test(c.value)) unresolved.push(c.name);
+      if (hasVar) unresolved.push(c.name);
       else if (c.origin !== "ua") ctx.note(c.at + ": declaration not read: " + c.name + ": " + c.value);
       continue;
     }
@@ -405,8 +532,8 @@ export function winners(
       if (uaBorderReset && lh0.startsWith("border-image-")) continue;
       const lh = physical(lh0, wm, rtl);
       const computed = opaque || (c.origin === "ua" && (UA_OPAQUE.test(v0) || v0 === ""));
-      if (!(shorthand && !computed && !invalidAtComputed && (RESET[lh] === v0 || /^initial$/i.test(v0)))) nonReset.set(lh, (nonReset.get(lh) || 0) + 1);
-      const schemed = /\blight-dark\(/i.test(v0);
+      if (!(shorthand && !computed && !invalidAtComputed && (RESET[lh] === v0 || (v0.length === 7 && v0.toLowerCase() === "initial")))) nonReset.set(lh, (nonReset.get(lh) || 0) + 1);
+      const schemed = v0.includes("(") && /\blight-dark\(/i.test(v0);
       const matchesVal = (rv: string): boolean => {
         const vl = v0.trim().toLowerCase(), rvl = rv.trim().toLowerCase();
         if (vl === rvl) return true;
@@ -438,7 +565,13 @@ export function winners(
   for (const [lh, b0] of best) {
     // the node's style keeps the keyword (its computed value); the computed style takes what it rolls back to
     let b: Best | null = b0;
-    for (let k = 0; b && REVERT.test(b.value) && k < 16; k++) b = rollBack(stack.get(lh)!, b);
+    for (let k = 0; b && k < 16; k++) {
+      const bv = b.value.trim();
+      if (bv.length < 6 || bv.length > 12) break;
+      const bl = bv.toLowerCase();
+      if (bl !== "revert" && bl !== "revert-layer") break;
+      b = rollBack(stack.get(lh)!, b);
+    }
     if (!b) continue;
     wmap.set(lh, { value: lh === "font-family" ? familyAliases(b.value) : b.value, computed: b.computed });
   }
@@ -446,10 +579,15 @@ export function winners(
   const parentCs = ctx.parent;
   const style: Record<string, string> = {};
   const vars: Record<string, string> = {};
+  let readsNonInheritedParent = allDecls.length > 0;
   const sorted = [...best.entries()].sort((a, b) => a[1].order - b[1].order);
   for (const [lh, w] of sorted) {
     if (w.value === "" || w.unlisted) continue;
-    const keyword = /^(initial|inherit|unset|revert|revert-layer)$/i.test(w.value);
+    const keyword = isKeyword(w.value);
+    if (!readsNonInheritedParent && keyword && !INHERITED.has(lh)) {
+      const kl = w.value.toLowerCase();
+      if (kl === "inherit" || (w.implicit && !nonReset.get(lh) && kl === "initial")) readsNonInheritedParent = true;
+    }
     if (w.implicit && RESET[lh] === w.value && !nonReset.get(lh)) continue;
     if (w.implicit && !nonReset.get(lh) && keyword && w.value.toLowerCase() === "initial" && cs.resolved(lh) === (parentCs ? parentCs.resolved(lh) : cs.resolved(lh))) continue; // getComputedStyle's values: currentcolor resolved
     let v: string;
@@ -459,7 +597,7 @@ export function winners(
     style[lh] = v;
     if (w.src && !keyword) vars[lh] = w.src;
   }
-  return { style, vars, unresolved, cs };
+  return { style, vars, unresolved, cs, readsNonInheritedParent };
 }
 
 /** Chrome computes the family name BlinkMacSystemFont as the string "system-ui" (not the generic). */

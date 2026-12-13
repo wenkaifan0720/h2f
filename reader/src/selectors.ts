@@ -23,7 +23,8 @@ export const PART_OF: Record<string, string> = {
 };
 const LEGACY_PSEUDO_EL = new Set(["before", "after", "first-line", "first-letter"]);
 
-export type Compiled = { test: (el: Element) => boolean; spec: number; pseudo: string | null; text: string };
+export type SelKey = { kind: "id" | "class" | "tag" | "any"; value: string };
+export type Compiled = { test: (el: Element) => boolean; spec: number; pseudo: string | null; text: string; key: SelKey };
 export type CompileResult = { ok: Compiled[]; dropped: { text: string; why: string }[] };
 
 const SUBSELECT = new Set(["is", "where", "not", "has", "matches", "-webkit-any"]);
@@ -216,7 +217,7 @@ const BUILTIN = new Set(["empty", "first-child", "last-child", "only-child", "fi
  *  adjusted names (viewBox, preserveAspectRatio), and Chrome compares the name ASCII case-insensitively for it
  *  (Blink's AnyAttributeMatches; probed, Chrome 156): the exact name first, then any case. Values keep their own rule. */
 const XHTML_NS = "http://www.w3.org/1999/xhtml";
-function attrValue(el: Element, name: string): string | undefined {
+export function attrValue(el: Element, name: string): string | undefined {
   const a = (el as any).attribs as Record<string, string> | undefined;
   if (!a) return undefined;
   const v = a[name];
@@ -228,14 +229,29 @@ function attrValue(el: Element, name: string): string | undefined {
 }
 /** Type selectors likewise: css-select lowercases the selector's name, and Chrome matches a foreign element's name
  *  (foreignObject, linearGradient) in any case in an HTML document. */
-function nameOf(el: Element): string {
+export function nameOf(el: Element): string {
   const ns = (el as any).namespace;
   return ns && ns !== XHTML_NS ? el.name.toLowerCase() : el.name;
 }
+function findOneFast(isMatch: (el: any) => boolean, nodes: any, shouldRecurse = true): any {
+  const list = Array.isArray(nodes) ? nodes : [nodes];
+  for (let i = 0; i < list.length; i++) {
+    const node = list[i];
+    if (isTag(node) && isMatch(node)) return node;
+    if (shouldRecurse && node && node.children && node.children.length > 0) {
+      const found = findOneFast(isMatch, node.children, true);
+      if (found) return found;
+    }
+  }
+  return null;
+}
+function existsOneFast(isMatch: (el: any) => boolean, nodes: any): boolean {
+  return findOneFast(isMatch, nodes, true) !== null;
+}
 const ADAPTER = {
-  isTag, existsOne: DomUtils.existsOne, getChildren: DomUtils.getChildren, getName: nameOf,
+  isTag, existsOne: existsOneFast, getChildren: DomUtils.getChildren, getName: nameOf,
   getParent: DomUtils.getParent, getSiblings: DomUtils.getSiblings, prevElementSibling: DomUtils.prevElementSibling,
-  getText: DomUtils.getText, removeSubsets: DomUtils.removeSubsets, findAll: DomUtils.findAll, findOne: DomUtils.findOne,
+  getText: DomUtils.getText, removeSubsets: DomUtils.removeSubsets, findAll: DomUtils.findAll, findOne: findOneFast,
   getAttributeValue: attrValue, hasAttrib: (el: Element, name: string) => attrValue(el, name) !== undefined,
 };
 
@@ -254,7 +270,38 @@ function withNamespace(sel: Selector[], key: string): Selector[] {
   out.push(mark);
   return out;
 }
+function keyOfRightmost(sel: Selector[]): SelKey {
+  let start = 0;
+  for (let i = sel.length - 1; i >= 0; i--) {
+    if (isCombinator(sel[i]!)) { start = i + 1; break; }
+  }
+  let id: string | null = null;
+  let cls: string | null = null;
+  let tag: string | null = null;
+  for (let i = start; i < sel.length; i++) {
+    const t = sel[i]!;
+    if (t.type === "attribute" && t.ignoreCase !== true && t.value) {
+      if (t.name === "id" && t.action === "equals") { id = t.value; break; }
+      if (t.name === "class" && t.action === "element") {
+        if (!cls || t.value.length > cls.length) cls = t.value;
+      }
+    } else if (t.type === "tag" && t.name) {
+      tag = t.name.toLowerCase();
+    }
+  }
+  if (id) return { kind: "id", value: id };
+  if (cls) return { kind: "class", value: cls };
+  if (tag) return { kind: "tag", value: tag };
+  return { kind: "any", value: "" };
+}
+
+const COMPILE_CACHE = new Map<string, CompileResult>();
+const COMPILE_CACHE_MAX = 50000;
+
 export function compileList(text: string, ns: string | null = null): CompileResult {
+  const cacheKey = (ns ?? "") + "\0" + text;
+  const cached = COMPILE_CACHE.get(cacheKey);
+  if (cached !== undefined) return cached;
   const out: CompileResult = { ok: [], dropped: [] };
   let list: Selector[][];
   try { list = cssWhatParse(text); } catch (e) { out.dropped.push({ text, why: "selector not parsed: " + (e as Error).message }); return out; }
@@ -287,11 +334,13 @@ export function compileList(text: string, ns: string | null = null): CompileResu
     if (unknown) { out.dropped.push({ text: one, why: ":" + unknown + " is not read" }); continue; }
     try {
       const test = compile([rw], { pseudos, xmlMode: false, cacheResults: false, adapter: ADAPTER as any }) as unknown as (el: Element) => boolean;
-      out.ok.push({ test, spec, pseudo, text: one });
+      out.ok.push({ test, spec, pseudo, text: one, key: keyOfRightmost(rw) });
     } catch (e) {
       out.dropped.push({ text: one, why: (e as Error).message });
     }
   }
+  if (COMPILE_CACHE.size >= COMPILE_CACHE_MAX) COMPILE_CACHE.clear();
+  COMPILE_CACHE.set(cacheKey, out);
   return out;
 }
 function collectPseudos(sel: Selector[], f: (name: string, hasArg: boolean) => void) {

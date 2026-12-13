@@ -316,21 +316,37 @@ function four(ps: Tok[]): Tok[] | null {
 /** Values only the browser's own sheet may write (Chrome rejects them from an author). */
 const UA_ONLY = /-internal-|\bmatch-parent\b/i;
 
+const EXPAND_CACHE = new Map<string, [string, string][]>();
+const EXPAND_CACHE_MAX = 50000;
+
 export function expand(name: string, value: string, opts: { ua?: boolean } = {}): [string, string][] {
-  name = name.toLowerCase();
-  name = ALIAS[name] ?? name;
-  if (!opts.ua && UA_ONLY.test(value)) return [];
-  // text-align: match-parent is in html.css (li) but Chrome 156's parser drops it there as well
-  if (/\bmatch-parent\b/i.test(value)) return [];
-  const got = expandRaw(name, value);
-  if (opts.ua) return got;
-  const out: [string, string][] = [];
-  for (const [lh, v] of got) {
-    const k = keywordValue(lh, v);
-    if (k === null) return [];
-    out.push([lh, k === undefined ? v : k]);
+  const ua = !!opts.ua;
+  const cacheKey = (ua ? "1:" : "0:") + name + "\0" + value;
+  const cached = EXPAND_CACHE.get(cacheKey);
+  if (cached !== undefined) return cached;
+  const lower = name.toLowerCase();
+  const prop = ALIAS[lower] ?? lower;
+  let result: [string, string][];
+  if ((!ua && UA_ONLY.test(value)) || /\bmatch-parent\b/i.test(value)) {
+    result = [];
+  } else {
+    const got = expandRaw(prop, value);
+    if (ua) {
+      result = got;
+    } else {
+      const out: [string, string][] = [];
+      let valid = true;
+      for (const [lh, v] of got) {
+        const k = keywordValue(lh, v);
+        if (k === null) { valid = false; break; }
+        out.push([lh, k === undefined ? v : k]);
+      }
+      result = valid ? out : [];
+    }
   }
-  return out;
+  if (EXPAND_CACHE.size >= EXPAND_CACHE_MAX) EXPAND_CACHE.clear();
+  EXPAND_CACHE.set(cacheKey, result);
+  return result;
 }
 
 function expandRaw(name: string, value: string): [string, string][] {

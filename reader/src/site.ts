@@ -44,6 +44,7 @@ export class Site {
   readonly pics: Pictures;
   private readonly allowedRoots: string[];
   private readonly gfRoot: string | null;
+  private readonly sheetCache = new Map<string, Loaded>();
   /** standIns: the folder of the stand-in faces (fontmap.json's files); null reads the page as it is, the stand-in rule off */
   constructor(readonly root: string, readonly htmlPath: string, readonly fontsDir: string | null, picsDir: string | null, readonly standIns: string | null = null) {
     const rel = relative(root, htmlPath);
@@ -109,6 +110,8 @@ export class Site {
   }
   /** A stylesheet: a file of the site, or a Google Fonts sheet from the cache. */
   sheet(url: string, msgs: Messages, at: string): Loaded | null {
+    const cached = this.sheetCache.get(url);
+    if (cached) return cached;
     let u: URL;
     try { u = new URL(url); } catch { msgs.add(at, "stylesheet address not read: " + url); return null; }
     if (u.hostname === "fonts.googleapis.com") {
@@ -116,12 +119,16 @@ export class Site {
       const cache = this.fontsDir ? join(this.fontsDir, "gf", "css-" + sha(real, 16) + ".css") : null;
       if (!cache || !existsSync(cache)) { msgs.add(at, "Google Fonts sheet not in the font cache" + (this.fontsDir ? "" : " (no --fonts-dir)") + ": " + real); return null; }
       const text = gfCss(readFileSync(cache, "utf8"));
-      return { text, url: real, counted: text, google: true };
+      const loaded: Loaded = { text, url: real, counted: text, google: true };
+      this.sheetCache.set(url, loaded);
+      return loaded;
     }
     const f = this.fileOf(url);
     if (!f) { msgs.add(at, (u.origin === ORIGIN ? "stylesheet not found: " : "stylesheet on another host not read: ") + url); return null; }
     let text = readFileSync(f, "utf8");
     if (text.startsWith(BOM)) text = text.slice(1);
-    return { text, url, counted: text, google: false };
+    const loaded: Loaded = { text, url, counted: text, google: false };
+    this.sheetCache.set(url, loaded);
+    return loaded;
   }
 }

@@ -180,10 +180,22 @@ const replaceOcc = (s, occ, from, to, fn) => {
   return out;
 };
 
+const ANALYSE_CACHE = new Map<string, Analysed | null>();
+const ANALYSE_CACHE_MAX = 20000;
+
 // A complex selector part, analysed: the host compound of each state, the
 // marker selector that emulates states with attributes, and the relaxed
 // selector that matches every element the part could style.
 const analysePart = (part) => {
+  const cached = ANALYSE_CACHE.get(part);
+  if (cached !== undefined) return cached;
+  const res = analysePartUncached(part);
+  if (ANALYSE_CACHE.size >= ANALYSE_CACHE_MAX) ANALYSE_CACHE.clear();
+  ANALYSE_CACHE.set(part, res);
+  return res;
+};
+
+const analysePartUncached = (part) => {
   const pe = pseudoElement(part);
   // (v2.2) a state on a UA pseudo-element (::-webkit-calendar-picker-indicator:hover) is left out: controls become
   // Flutter controls
