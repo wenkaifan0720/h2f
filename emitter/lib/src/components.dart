@@ -3,6 +3,7 @@
 library;
 
 import 'defaults.dart' show usesCssBoxCode;
+import 'layout_paths.dart';
 import 'names.dart';
 
 /// Top-level helper names reserved for `components.dart` when shared across pages.
@@ -468,8 +469,8 @@ class SharedComponents {
 
   bool componentUsesRequests(String pubName) => _reqByName[pubName] ?? false;
 
-  /// Renders `lib/src/components.dart`, or null when nothing was shared.
-  String? renderFile() {
+  /// Renders `components.dart` (at [paths.components]), or null when nothing was shared.
+  String? renderFile({SrcPaths paths = const SrcPaths(PackageLayout.flat)}) {
     if (isEmpty) return null;
     final bodyParts = <String>[
       if (shareInteract) _publicInteractSource,
@@ -505,11 +506,11 @@ class SharedComponents {
         RegExp(r'\.bp(?:<[^>]+>)?\(').hasMatch(codeOnly) ||
         tokenNames.any((t) => RegExp('\\b${RegExp.escape(t)}\\b').hasMatch(codeOnly));
     final relImports = <String>[
-      if (usesForms) "import 'form_controls.dart';",
-      if (usesReq) "import 'html_request.dart';",
-      if (usesNav) "import 'navigation.dart';",
-      if (usesSharedStyles) "import 'shared_styles.dart' as styles;",
-      if (usesTokens) "import 'tokens.dart';",
+      if (usesForms) "import '${SrcPaths.relativeUri(paths.components, paths.formControls)}';",
+      if (usesReq) "import '${SrcPaths.relativeUri(paths.components, paths.htmlRequest)}';",
+      if (usesNav) "import '${SrcPaths.relativeUri(paths.components, paths.navigation)}';",
+      if (usesSharedStyles) "import '${SrcPaths.relativeUri(paths.components, paths.sharedStyles)}' as styles;",
+      if (usesTokens) "import '${SrcPaths.relativeUri(paths.components, paths.tokens)}';",
     ]..sort();
 
     return [

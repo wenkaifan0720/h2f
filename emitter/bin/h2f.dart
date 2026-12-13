@@ -94,6 +94,7 @@ Future<void> main(List<String> args) async {
       webLinks = true,
       foldRepeats = true,
       verify = false;
+  var layout = PackageLayout.flat;
   var tolerance = '0.5';
 
   var endOpts = false;
@@ -141,6 +142,19 @@ Future<void> main(List<String> args) async {
       case '--platforms':
         platforms = needVal();
         if (platforms == null) return;
+      case '--layout':
+        final rawLayout = needVal();
+        if (rawLayout == null) return;
+        switch (rawLayout) {
+          case 'flat':
+            layout = PackageLayout.flat;
+          case 'modular':
+            layout = PackageLayout.modular;
+          default:
+            stderr.writeln('--layout expects "flat" or "modular" (got "$rawLayout")');
+            exitCode = 64;
+            return;
+        }
       case '--no-states':
         states = false;
       case '--no-web-links':
@@ -338,6 +352,7 @@ Future<void> main(List<String> args) async {
           splitSections: splitSections,
           webLinks: webLinks,
           foldRepeats: foldRepeats,
+          layout: layout,
         ),
       );
     } on ArgumentError catch (e) {
@@ -707,5 +722,6 @@ Options:
       --fonts-dir <dir>   Local font cache directory
       --no-states         Skip interactive CSS states (:hover, :checked, etc.)
       --no-web-links      Disable external URL launcher links
+      --layout <mode>     Output layout: flat (default) or modular (theme/components/screens/runtime)
       --platforms <list>  Generate preview app platforms via flutter create (e.g. web,macos)
   -h, --help              Show this help''';

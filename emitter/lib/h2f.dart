@@ -10,6 +10,7 @@ import 'src/defaults.dart';
 import 'src/emitter.dart';
 import 'src/form_controls.dart';
 import 'src/html_request.dart';
+import 'src/layout_paths.dart';
 import 'src/names.dart';
 import 'src/navigation.dart';
 import 'src/page.dart';
@@ -19,6 +20,7 @@ import 'src/runtime.dart';
 export 'src/code.dart' show Tokens;
 export 'src/defaults.dart' show cssBoxNames;
 export 'src/emitter.dart' show Emitter, Options, Stats, fileNameOf, screenClassOf;
+export 'src/layout_paths.dart' show PackageLayout;
 export 'src/package.dart' show Converted, cssBoxVersion, packageNameOf, writePackage;
 export 'src/page.dart' show Face, Node, Page, Run;
 
@@ -70,17 +72,154 @@ Emitted emitPages(List<Page> pages, String dir, Options options) {
     if (pages.length >= 2) ...sharedComponentHelperNames,
     if (pages.length >= 2) 'AppTokens',
     if (pages.length >= 2) 'AppColors',
+    'Object',
     'String',
     'Map',
+    'List',
+    'Set',
+    'Duration',
+    'Timer',
+    'Key',
+    'ValueKey',
     'Widget',
     'BuildContext',
     'StatelessWidget',
+    'StatefulWidget',
+    'State',
+    'InheritedWidget',
+    'ValueNotifier',
+    'Listenable',
+    'ListenableBuilder',
+    'ChangeNotifier',
+    'Focus',
+    'FocusNode',
+    'FocusManager',
+    'AnimationController',
+    'SingleTickerProviderStateMixin',
+    'TickerProviderStateMixin',
+    'AnimatedBuilder',
+    'Tween',
+    'TweenSequence',
+    'TweenSequenceItem',
+    'CurveTween',
+    'CurvedAnimation',
+    'Interval',
     'MediaQuery',
+    'MediaQueryData',
     'Brightness',
+    'Directionality',
+    'LayoutBuilder',
+    'Builder',
+    'Container',
+    'Center',
+    'Align',
+    'SizedBox',
+    'Spacer',
+    'Padding',
+    'Row',
+    'Column',
+    'Flex',
+    'Expanded',
+    'Flexible',
+    'Wrap',
+    'Stack',
+    'Positioned',
+    'Table',
+    'TableCell',
+    'TableRow',
+    'Image',
+    'AssetImage',
+    'MemoryImage',
+    'NetworkImage',
+    'ImageProvider',
+    'SvgPicture',
+    'SvgTheme',
+    'DecoratedBox',
+    'ColoredBox',
+    'ConstrainedBox',
+    'OverflowBox',
+    'AspectRatio',
+    'FractionallySizedBox',
+    'FittedBox',
+    'IntrinsicWidth',
+    'IntrinsicHeight',
+    'Opacity',
+    'Transform',
+    'FractionalTranslation',
+    'ClipRect',
+    'ClipRRect',
+    'ClipOval',
+    'ClipPath',
+    'BackdropFilter',
+    'ColorFiltered',
+    'ShaderMask',
+    'ImageFilter',
+    'SingleChildScrollView',
+    'ListView',
+    'GestureDetector',
+    'MouseRegion',
+    'Listener',
+    'TapRegion',
+    'TapRegionSurface',
+    'CallbackShortcuts',
+    'SingleActivator',
+    'LogicalKeyboardKey',
+    'DefaultTextStyle',
+    'RichText',
     'Text',
     'TextStyle',
+    'TextSpan',
+    'WidgetSpan',
+    'StrutStyle',
     'Color',
-    'Padding',
+    'AnimatedContainer',
+    'AnimatedPadding',
+    'AnimatedOpacity',
+    'AnimatedScale',
+    'AnimatedDefaultTextStyle',
+    'AnimatedSlide',
+    'AnimatedRotation',
+    'AnimatedPositioned',
+    'TweenAnimationBuilder',
+    'BoxDecoration',
+    'BoxConstraints',
+    'BoxShadow',
+    'Shadow',
+    'Border',
+    'BorderSide',
+    'BorderRadius',
+    'Radius',
+    'EdgeInsets',
+    'Alignment',
+    'Offset',
+    'Size',
+    'Rect',
+    'Curve',
+    'Curves',
+    'Cubic',
+    'FontWeight',
+    'FontStyle',
+    'FontFeature',
+    'FontVariation',
+    'LinearGradient',
+    'RadialGradient',
+    'SweepGradient',
+    'ColorFilter',
+    'SystemMouseCursors',
+    'MouseCursor',
+    'TextDirection',
+    'TextAlign',
+    'TextOverflow',
+    'Axis',
+    'Clip',
+    'BoxFit',
+    'BlendMode',
+    'TileMode',
+    'MainAxisAlignment',
+    'CrossAxisAlignment',
+    'MainAxisSize',
+    'StackFit',
+    'HitTestBehavior',
     for (final call in argDefaults.keys) call.split('.').first,
     ...cssBoxNames,
   });
@@ -167,43 +306,36 @@ Emitted emitPages(List<Page> pages, String dir, Options options) {
   sharedVars?.resetUsed();
 
   Directory(dir).createSync(recursive: true);
+  final paths = SrcPaths(options.layout);
   final files = <String>[];
+  void writeSrc(String relPath, String contents) {
+    final full = '$dir/$relPath';
+    File(full)
+      ..parent.createSync(recursive: true)
+      ..writeAsStringSync(contents);
+    files.add(full);
+  }
+
   var pictures = false;
   for (final e in emitters) {
     final rendered = e.render();
-    final path = '$dir/${e.relativePath}';
-    File(path)
-      ..parent.createSync(recursive: true)
-      ..writeAsStringSync(rendered);
-    files.add(path);
+    writeSrc(e.relativePath, rendered);
     for (final MapEntry(key: relPart, value: partCode) in e.partFiles.entries) {
-      final partPath = '$dir/$relPart';
-      File(partPath)
-        ..parent.createSync(recursive: true)
-        ..writeAsStringSync(partCode);
-      files.add(partPath);
+      writeSrc(relPart, partCode);
     }
     if (e.stylesSource case final stylesCode?) {
-      final stylesPath = '$dir/${e.stylesRelativePath}';
-      File(stylesPath)
-        ..parent.createSync(recursive: true)
-        ..writeAsStringSync(stylesCode);
-      files.add(stylesPath);
+      writeSrc(e.stylesRelativePath, stylesCode);
     }
     pictures = pictures || e.pictureIds.isNotEmpty;
   }
 
-  final sharedStylesCode = sharedStyles?.renderFile();
+  final sharedStylesCode = sharedStyles?.renderFile(paths: paths);
   if (sharedStylesCode != null) {
-    final sharedStylesPath = '$dir/shared_styles.dart';
-    File(sharedStylesPath).writeAsStringSync(sharedStylesCode);
-    files.add(sharedStylesPath);
+    writeSrc(paths.sharedStyles, sharedStylesCode);
   }
-  final componentsCode = sharedComponents?.renderFile();
+  final componentsCode = sharedComponents?.renderFile(paths: paths);
   if (componentsCode != null) {
-    final componentsPath = '$dir/components.dart';
-    File(componentsPath).writeAsStringSync(componentsCode);
-    files.add(componentsPath);
+    writeSrc(paths.components, componentsCode);
   }
   // Ensure any AppTokens/AppColors fields or declared tokens referenced by
   // `shared_styles.dart` or `components.dart` remain declared in `tokens.dart`.
@@ -246,9 +378,7 @@ Emitted emitPages(List<Page> pages, String dir, Options options) {
   final decls = [...sharedVarDecls, ...tokens.declarations()];
   final words = RegExp(r'[A-Z]\w*').allMatches(decls.join('\n')).map((m) => m[0]).toSet();
   final cssBox = words.any(cssBoxNames.contains);
-  final tokensPath = '$dir/tokens.dart';
-  File(tokensPath).writeAsStringSync(
-    [
+  final tokensCode = [
       '// Generated by h2f: what the screens in this folder share.',
       if (cssBox) "import 'package:css_box/css_box.dart';",
       "import 'package:flutter/widgets.dart';",
@@ -324,9 +454,8 @@ Emitted emitPages(List<Page> pages, String dir, Options options) {
       if (decls.isNotEmpty) '',
       ...decls,
       '',
-    ].join('\n'),
-  );
-  files.add(tokensPath);
+    ].join('\n');
+  writeSrc(paths.tokens, tokensCode);
   // The faces for the app to register (pubspec `fonts:`), under the family
   // names the screens use.
   final faces = <String, Map<String, Map<String, String>>>{};
@@ -351,33 +480,23 @@ Emitted emitPages(List<Page> pages, String dir, Options options) {
     files.add(fontsPath);
   }
   if (emitters.any((e) => e.usesPlaceholders)) {
-    final path = '$dir/placeholders.dart';
-    File(path).writeAsStringSync(placeholdersSource);
-    files.add(path);
+    writeSrc(paths.placeholders, placeholdersSource);
   }
-  final sharedNeedsStates = sharedJoined.contains("import 'css_states.dart';");
-  final sharedNeedsReq = sharedJoined.contains("import 'html_request.dart';");
-  final sharedNeedsNav = sharedJoined.contains("import 'navigation.dart';");
-  final sharedNeedsForms = sharedJoined.contains("import 'form_controls.dart';");
+  final sharedNeedsStates = sharedJoined.contains("css_states.dart';");
+  final sharedNeedsReq = sharedJoined.contains("html_request.dart';");
+  final sharedNeedsNav = sharedJoined.contains("navigation.dart';");
+  final sharedNeedsForms = sharedJoined.contains("form_controls.dart';");
   if (emitters.any((e) => e.usesStates) || sharedNeedsStates) {
-    final statesPath = '$dir/css_states.dart';
-    File(statesPath).writeAsStringSync(cssStatesSource);
-    files.add(statesPath);
+    writeSrc(paths.cssStates, cssStatesSource);
   }
   if (emitters.any((e) => e.usesRequests) || sharedNeedsReq) {
-    final reqPath = '$dir/html_request.dart';
-    File(reqPath).writeAsStringSync(htmlRequestSource);
-    files.add(reqPath);
+    writeSrc(paths.htmlRequest, htmlRequestSource);
   }
   if (emitters.any((e) => e.usesNavigation) || sharedNeedsNav) {
-    final navPath = '$dir/navigation.dart';
-    File(navPath).writeAsStringSync(navigationSource);
-    files.add(navPath);
+    writeSrc(paths.navigation, navigationSource);
   }
   if (emitters.any((e) => e.usesFormControls) || sharedNeedsForms) {
-    final fcPath = '$dir/form_controls.dart';
-    File(fcPath).writeAsStringSync(formControlsSource);
-    files.add(fcPath);
+    writeSrc(paths.formControls, formControlsSource);
   }
   return Emitted(files, emitters);
 }
