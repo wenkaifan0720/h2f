@@ -659,7 +659,7 @@ class Emitter {
     final hasNonFixedRootAbs = rootAbs.any((a) => a['position'] != 'fixed');
     if (hasNonFixedRootAbs && !hasFixedH) return false;
     if (rootAbs.any((a) => a['position'] == 'fixed') && !allowFixed) return false;
-    if (_floatsIn(root) || _scrolls(root) || (_clips(root) && !hasFixedH)) return false;
+    if (_floatsIn(root) || _scrolls(root)) return false;
     // A flex-column document root with auto height whose items use viewport
     // height (justify, flex-grow, or auto vertical margins) relies on
     // ScrollBox's viewport-sized page board rather than SingleChildScrollView's

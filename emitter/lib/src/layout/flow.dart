@@ -797,6 +797,7 @@ extension _Flow on Emitter {
     String justify = 'MainAxisAlignment.start',
     bool tightH = false,
     bool boundedH = true,
+    bool reverse = false,
   }) {
     X? no(String why) {
       _Flex._lineWhy[n] = 'a column: $why';
@@ -831,6 +832,7 @@ extension _Flow on Emitter {
     // `OverflowBox(maxHeight: double.infinity)` preserves `minHeight` from the
     // parent while allowing vertical overflow past the container's bottom.
     final singleOverflowGrow = !options.referenceOnly &&
+        !reverse &&
         safeFlexH &&
         stretch &&
         kids.length == 1 &&
@@ -875,11 +877,11 @@ extension _Flow on Emitter {
         safeFlexH &&
         boundedH &&
         !_scrollsOn(n, 'y') &&
-        (hasActiveGrow || hasActiveAutoTop || hasActiveAutoBottom) &&
+        (hasActiveGrow || (!reverse && (hasActiveAutoTop || hasActiveAutoBottom))) &&
         (!hasFixedH || _fixedColumnFits(n, kids, gap, skipGrowing: true));
     final canFixedJustify =
         !options.referenceOnly &&
-        safeFlexH &&
+        (safeFlexH || hasFixedH) &&
         !hasActiveGrow &&
         !hasActiveAutoTop &&
         !hasActiveAutoBottom &&
@@ -1025,7 +1027,7 @@ extension _Flow on Emitter {
       if (b != null && !b.isAuto && !(grow > 0 && (inertGrow || zeroBasis))) return no('an item with a stated basis');
       for (final side in ['top', 'bottom']) {
         final m = parseLen(k['margin-$side']);
-        if (m != null && m.isAuto && !options.referenceOnly && (noFreeSpaceGrow || (safeFlexH && !hasActiveGrow))) {
+        if (m != null && m.isAuto && !options.referenceOnly && !reverse && (noFreeSpaceGrow || (safeFlexH && !hasActiveGrow))) {
           continue;
         }
         if (m != null && (m.keyword != null || m.share != null || m.px < 0)) {
@@ -1048,6 +1050,7 @@ extension _Flow on Emitter {
           (!options.referenceOnly &&
               (k['flex-wrap'] ?? 'nowrap') == 'nowrap' &&
               (const {'inline-block', 'inline-flex', 'inline-grid'}.contains(kd) ||
+                  _isFullWidthShare(k) ||
                   (_bb(k, 'width', horizontal: true)?.isFixed ?? false) ||
                   (kd == 'flex' &&
                       (_columnFlex(k) ||
@@ -1133,6 +1136,7 @@ extension _Flow on Emitter {
       if (autoBottom) children.add(Call('Spacer'));
     }
     if (!options.referenceOnly &&
+        !reverse &&
         children.length == 1 &&
         children.single is! ForX &&
         stretch &&
@@ -1149,6 +1153,7 @@ extension _Flow on Emitter {
         'mainAxisSize': (aligned || shrinkWrapH || canMinHJustify || canOverflowCol) ? const Lit('MainAxisSize.min') : null,
         'mainAxisAlignment': (justify == 'MainAxisAlignment.start' || aligned || canOverflowCol) ? null : Lit(justify),
         'crossAxisAlignment': Lit(promoteColStretch ? 'CrossAxisAlignment.stretch' : align),
+        'verticalDirection': reverse ? const Lit('VerticalDirection.up') : null,
         'spacing': explicitGap ? null : (gapX ?? (gap == 0 ? null : nx(gap))),
         'children': ListX(children),
       },
@@ -1156,8 +1161,8 @@ extension _Flow on Emitter {
     if (canOverflowCol) {
       final vAl = switch (justify) {
         'MainAxisAlignment.center' => 'Alignment.centerLeft',
-        'MainAxisAlignment.end' => 'Alignment.bottomLeft',
-        _ => 'Alignment.topLeft',
+        'MainAxisAlignment.end' => reverse ? 'Alignment.topLeft' : 'Alignment.bottomLeft',
+        _ => reverse ? 'Alignment.bottomLeft' : 'Alignment.topLeft',
       };
       col = Call(
         'OverflowBox',
@@ -1538,9 +1543,10 @@ extension _Flow on Emitter {
     if (mh != null && mh.keyword != 'none') return false;
     if (_roomFits(p)) return true;
     // A fixed-height flex row still fits a non-stretched auto-height flex
-    // column whose conservative child heights + gaps fit inside the row's
-    // inner height without clipping or overflowing.
-    if (!options.referenceOnly && _columnFlex(n)) {
+    // column or block flow whose conservative child heights + gaps fit inside
+    // the row's inner height without clipping or overflowing.
+    final nd = _display(n);
+    if (!options.referenceOnly && (_columnFlex(n) || const {'block', 'flow-root', 'list-item'}.contains(nd))) {
       final pd = _display(p);
       final pBoxH = _bb(p, 'height', horizontal: false);
       if ((pd == 'flex' || pd == 'inline-flex') &&
@@ -1553,14 +1559,19 @@ extension _Flow on Emitter {
           for (final k in _inFlow(n))
             if (k is Node || (k as Run).text.trim().isNotEmpty) k,
         ];
-        final rowGap = _gap(n['row-gap']);
+        final rowGap = _columnFlex(n) ? _gap(n['row-gap']) : 0.0;
         var estH = rowGap * math.max(0, kids.length - 1);
         var ok = kids.isNotEmpty && roomH > 0;
         for (final k in kids) {
           if (!ok) break;
           if (k is! Node) {
-            ok = false;
-            break;
+            final lh = _textHigh(n);
+            if (lh == null) {
+              ok = false;
+              break;
+            }
+            estH += lh;
+            continue;
           }
           final ch = _bb(k, 'height', horizontal: false);
           final hPx = ch != null && ch.isPx ? ch.px : _estColumnItemHeight(k);

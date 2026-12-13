@@ -181,7 +181,7 @@ extension _Flex on Emitter {
       } else {
         _lineWhy[n] = 'a column';
       }
-      if (allowFlex && gapShare == null && (!options.referenceOnly || !gapViewport) && !row && !reverse && wrap == 'nowrap') {
+      if (allowFlex && gapShare == null && (!options.referenceOnly || (!gapViewport && !reverse)) && !row && wrap == 'nowrap') {
         if (_contentColumn(
           n,
           kids,
@@ -191,6 +191,7 @@ extension _Flex on Emitter {
           justify: justify,
           tightH: inner.tightH,
           boundedH: inner.boundedH,
+          reverse: reverse,
         ) case final column?) {
           return column;
         }
