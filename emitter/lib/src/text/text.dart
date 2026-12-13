@@ -55,7 +55,7 @@ extension _Text on Emitter {
     ];
     if (significant.length != 1 || significant.single is! Node) return null;
     final k = significant.single as Node;
-    if (k.tag == 'br' || k.pseudo != null || !_phrasing.contains(k.tag) || (k['display'] ?? 'inline') != 'inline') {
+    if (k.tag == 'br' || k.tag == 'wbr' || k.pseudo != null || !_phrasing.contains(k.tag) || (k['display'] ?? 'inline') != 'inline') {
       return null;
     }
     if (k.attrs['for'] != null || (k.attrs['id'] != null && _fragmentTargets.contains(k.attrs['id']))) return null;
@@ -216,10 +216,16 @@ extension _Text on Emitter {
               }
             }
           }
+          final isCheckboxOrRadio =
+              k.tag == 'input' && const {'checkbox', 'radio'}.contains(_controlKind(k));
           final atomBelow = _baselineAtBottom(k)
               ? mar.b
               : (flexReplacedBelow ?? (mar.b + pad.b + bor.b + kd + khl));
-          if (atomAbove < strutAbove - 0.25 || atomBelow < strutBelow - 0.25) {
+          if (isCheckboxOrRadio) {
+            final kh = _bb(k, 'height', horizontal: false);
+            final cbH = kh != null && kh.isPx ? kh.px : 13.0;
+            if (mar.t + cbH < strutAbove - 0.5) return null;
+          } else if (atomAbove < strutAbove - 0.25 || atomBelow < strutBelow - 0.25) {
             return null;
           }
         }
@@ -269,11 +275,15 @@ extension _Text on Emitter {
         child = Call('IntrinsicWidth', named: {'child': child});
       }
       var m = _marginEdges(k);
-      // CSS 2.1 §10.8.1: a baseline-aligned `display: inline` `<img>` rests its
-      // bottom margin edge on the parent line box's alphabetic baseline, leaving
-      // the parent strut's descender below it. Preserve that descender gap in
-      // pure Flutter Padding without dropping back to InlineFlow.
-      if (k.tag == 'img' && _display(k) == 'inline' && (k['vertical-align'] ?? 'baseline') == 'baseline') {
+      // CSS 2.1 §10.8.1: a baseline-aligned `display: inline` `<img>` or
+      // replaced `<input type="checkbox|radio">` rests its bottom margin edge
+      // on the parent line box's alphabetic baseline, leaving the parent
+      // strut's descender below it. Preserve that descender gap in pure Flutter
+      // Padding without dropping back to InlineFlow.
+      final needsBottomStrutGap =
+          (k.tag == 'img' && _display(k) == 'inline') ||
+          (k.tag == 'input' && const {'checkbox', 'radio'}.contains(_controlKind(k)));
+      if (needsBottomStrutGap && (k['vertical-align'] ?? 'baseline') == 'baseline') {
         final parentFs = px(t['font-size']) ?? 16;
         final plh = _lineHeightPx(t);
         if (parentFs > 0.5 && plh > 0.5) {
@@ -286,6 +296,28 @@ extension _Text on Emitter {
       }
       if (!m.isZero) {
         child = Call('Padding', named: {'padding': _insets(m, prop: 'margin', of: k), 'child': child});
+      }
+      // CSS 2.1 §10.3.7: all-auto `position: absolute` siblings (e.g.
+      // `<label class="sr-only">` right before `<input type="checkbox">` inside
+      // a `<td>`) sit at their static position at the atom's start corner.
+      if (atoms.length == 1) {
+        final inlineStatics = <Node>[
+          for (final sib in n.kids)
+            if (sib is Node && _isAutoStaticAbs(sib) && !_placedByParent(sib)) sib,
+        ];
+        if (inlineStatics.isNotEmpty) {
+          child = Call(
+            'Stack',
+            named: {
+              'clipBehavior': const Lit('Clip.none'),
+              'children': ListX([
+                child,
+                for (final a in inlineStatics)
+                  Call('Positioned', named: {'left': const Lit('0'), 'top': const Lit('0'), 'child': _staticBox(a, zeroWidth: true)}),
+              ]),
+            },
+          );
+        }
       }
       return child;
     }
@@ -342,6 +374,10 @@ extension _Text on Emitter {
             pieces.add(('\n', parentStyle, true, null, null));
             continue;
           }
+          if (k.tag == 'wbr') {
+            pieces.add((_zwsp, parentStyle, false, null, null));
+            continue;
+          }
           if (!options.referenceOnly && !identical(k, skipChipNode) && _isInlineChip(k, parentStyle)) {
             final chipH = _lineHeightPx(k.text ?? parentStyle) + (_padding(k) + _border(k)).v;
             if (chipH > parentLhPx + 0.01) tallInlineChip = true;
@@ -388,6 +424,10 @@ extension _Text on Emitter {
         }
         out.add((s0, style, null, null));
         lastSpace = true;
+        continue;
+      }
+      if (s0 == _zwsp) {
+        out.add((_zwsp, style, null, null));
         continue;
       }
       var s = s0;
@@ -438,7 +478,8 @@ extension _Text on Emitter {
       'justify' => 'TextAlign.justify',
       _ => null,
     };
-    final ow = t['overflow-wrap'] ?? t['word-wrap'], wb = t['word-break'];
+    final ow = t['overflow-wrap'] ?? t['word-wrap'] ?? n['overflow-wrap'] ?? n['word-wrap'];
+    final wb = t['word-break'] ?? n['word-break'];
     final anywhere = ow == 'anywhere' || wb == 'break-word';
     final breaks = anywhere || ow == 'break-word' || wb == 'break-all';
     final singleWideWord = !options.referenceOnly &&
@@ -509,7 +550,26 @@ extension _Text on Emitter {
       // StrutStyle without forceStrutHeight inflates tight line-heights
       // (`height < natural`) and `height: null` on fonts whose OS/2 win > hhea.
       final blockLh = _lineHeightPx(t);
-      if (plainOut.any((p) => !identical(p.$2, t) && _lineHeightPx(p.$2) < blockLh - 0.01)) {
+      final hasShorterSpan = plainOut.any((p) => !identical(p.$2, t) && _lineHeightPx(p.$2) < blockLh - 0.01);
+      // Also emit a non-forced CSS 2.1 §10.8.1 strut when a smaller inline span
+      // (e.g. `<small>` 11.2px/20px inside 14px/20px) inherits the block's
+      // line-height but has a smaller ascent + deeper descent: on wrapped lines
+      // containing only `<small>`, Blink keeps the block strut's ascent so each
+      // line expands by `blinkExtra` (~1px), whereas Skia drops the strut.
+      bool spanNeedsStrutAscent(Map<String, String> kt) {
+        if (identical(kt, t) || kt['font-size'] == t['font-size']) return false;
+        final (a1, d1, _, _) = _fontBox(t);
+        final (a2, d2, _, _) = _fontBox(kt);
+        final lh2 = _lineHeightPx(kt);
+        final bTop1 = a1 + ((blockLh - a1 - d1) / 2).floorToDouble();
+        final bBot1 = blockLh - bTop1;
+        final bTop2 = a2 + ((lh2 - a2 - d2) / 2).floorToDouble();
+        final bBot2 = lh2 - bTop2;
+        return bTop2 < bTop1 - 0.5 && bBot2 > bBot1 + 0.5;
+      }
+
+      final hasDeeperSpan = wraps && plainOut.any((p) => spanNeedsStrutAscent(p.$2));
+      if (hasShorterSpan || hasDeeperSpan) {
         final hasFullRun = plainOut.any((p) => p.$1.trim().isNotEmpty && _lineHeightPx(p.$2) >= blockLh - 0.01);
         final hasBreak = plainOut.any((p) => p.$1.contains('\n'));
         final totalChars = plainOut.fold<int>(0, (acc, p) => acc + p.$1.length);
@@ -518,7 +578,8 @@ extension _Text on Emitter {
           final s = _styleCall(t, emoji).named;
           final size = px(t['font-size']) ?? 16;
           final h = s['height'] ?? nx(double.parse((blockLh / size).toStringAsFixed(5)));
-          final forceTight = (t['line-height'] ?? 'normal') != 'normal' &&
+          final forceTight = !hasDeeperSpan &&
+              (t['line-height'] ?? 'normal') != 'normal' &&
               plainOut.every((p) => _lineHeightPx(p.$2) <= blockLh + 0.01);
           named['strutStyle'] = Call(
             'StrutStyle',
@@ -576,24 +637,8 @@ extension _Text on Emitter {
     // (`hasGapSpan`) via `_dryExact` (float64) before layout and `_exact`
     // (Skia float32) during layout; the ~1e-5 px difference overflows a stock
     // `Column` handed a tight height by a stretched flex/grid row or fixed box.
-    bool inTightHeightAncestor() {
-      for (var p = n.parent; p != null; p = p.parent) {
-        final pd = _display(p);
-        if (pd == 'grid' ||
-            pd == 'inline-grid' ||
-            pd == 'table' ||
-            pd == 'table-cell' ||
-            ((pd == 'flex' || pd == 'inline-flex') && !(p['flex-direction'] ?? 'row').startsWith('column'))) {
-          return true;
-        }
-        final ph = _bb(p, 'height', horizontal: false);
-        if (ph != null && ph.isFixed) return true;
-      }
-      return false;
-    }
-
     final lhFrac = (lh - lh.roundToDouble()).abs();
-    final allowGapSpanOffGrid = !hasGapSpan || !inTightHeightAncestor();
+    final allowGapSpanOffGrid = !hasGapSpan || !_inTightHeightAncestor(n);
     final multiLineOffGrid =
         !options.referenceOnly &&
         offGrid &&
@@ -654,9 +699,19 @@ extension _Text on Emitter {
     // mode, native Text already breaks overlong words within assigned bounds,
     // so LineBox is only needed when an auto-sized ancestor could squeeze a
     // genuinely long unbroken word below its word width.
-    final hasLongWord = plainOut.any((p) => _longestWord(p.$1, p.$2) > 80);
+    final hasLongWord = plainOut.any((p) => _longestWord(p.$1, p.$2, ignoreBreakAnywhere: true) > 80);
+    final isAnonRowFlexRun = kids.length == 1 &&
+        kids.single is Run &&
+        _isFlexBox(n) &&
+        !(n['flex-direction'] ?? 'row').startsWith('column');
+    final inRowFlex = n.parent != null &&
+        _isFlexBox(n.parent!) &&
+        !(n.parent!['flex-direction'] ?? 'row').startsWith('column');
     final needsAnywhereBox =
-        wraps && anywhere && (options.referenceOnly || (!_widthFromAbove(n, forLayout: true) && hasLongWord));
+        wraps &&
+        anywhere &&
+        (options.referenceOnly ||
+            ((isAnonRowFlexRun || inRowFlex || !_widthFromAbove(n, forLayout: true)) && hasLongWord));
     if (emitOffGrid || narrowGridKeepWords || (options.referenceOnly && (wideWord || hasBreakControl)) || needsAnywhereBox) {
       final (a, d, _, _) = _fontBox(t);
       // Blink keeps the floor of half the leading above the baseline, in
@@ -744,6 +799,80 @@ extension _Text on Emitter {
 
   static Lit _paragraphLiteral(String text) => Lit(str(text).replaceAll('/$_wordJoiner', _joinedSlashLiteral));
 
+  bool _inTightHeightAncestor(Node n) {
+    for (var p = n.parent; p != null; p = p.parent) {
+      final pd = _display(p);
+      if (pd == 'grid' ||
+          pd == 'inline-grid' ||
+          pd == 'table' ||
+          pd == 'table-cell' ||
+          ((pd == 'flex' || pd == 'inline-flex') && !(p['flex-direction'] ?? 'row').startsWith('column'))) {
+        return true;
+      }
+      final ph = _bb(p, 'height', horizontal: false);
+      if (ph != null && ph.isFixed) return true;
+    }
+    return false;
+  }
+
+  /// Whether [kids] contains any inline chip (`<code>` with padding/border)
+  /// or positive horizontal inline margin that `_buildPlainText` would emit
+  /// as a `WidgetSpan`.
+  bool _hasInlineWidgetSpan(List<Kid> kids, Map<String, String> parentStyle) {
+    for (final k in kids) {
+      if (k is! Node || _display(k) == 'none' || _isAbs(k)) continue;
+      if (k.tag == 'br' || k.tag == 'wbr') continue;
+      if (_isInlineChip(k, parentStyle)) return true;
+      if ((parseLen(k['margin-left'])?.px ?? 0) > 0 || (parseLen(k['margin-right'])?.px ?? 0) > 0) return true;
+      if (_hasInlineWidgetSpan(k.kids, k.text ?? parentStyle)) return true;
+    }
+    return false;
+  }
+
+  /// Whether [n] sits in an `align-items: baseline` flex/grid row where a
+  /// sibling already uses a Blink-computed baseline (e.g. fractional `LineBox`
+  /// or `_cssBaselineOffset != 0`). Mixing one Blink-baseline item with one
+  /// Skia-baseline item inside the same baseline row shifts row height by
+  /// ~0.3–0.5px, so match baselines across the row without perturbing rows
+  /// where all siblings use Skia's native baseline.
+  bool _baselineRowUsesBlinkBaseline(Node n) {
+    var cur = n;
+    Node? row;
+    for (var p = cur.parent; p != null; cur = p, p = p.parent) {
+      final pd = _display(p);
+      final isRowFlex =
+          (pd == 'flex' || pd == 'inline-flex') && !(p['flex-direction'] ?? 'row').startsWith('column');
+      final isGrid = pd == 'grid' || pd == 'inline-grid';
+      if ((isRowFlex || isGrid) &&
+          ((p['align-items'] ?? '') == 'baseline' || (cur['align-self'] ?? '') == 'baseline')) {
+        row = p;
+        break;
+      }
+      if (!const {'block', 'flow-root', 'list-item'}.contains(pd)) break;
+    }
+    if (row == null) return false;
+    Map<String, String>? firstText(Node x) {
+      if (x.text != null) return x.text;
+      for (final k in _inFlow(x)) {
+        if (k is Node) {
+          final ft = firstText(k);
+          if (ft != null) return ft;
+        }
+      }
+      return null;
+    }
+
+    for (final k in _inFlow(row)) {
+      if (k is! Node || identical(k, cur)) continue;
+      final st = firstText(k);
+      if (st == null) continue;
+      if (_cssBaselineOffset(st) != 0) return true;
+      final slh = _lineHeightPx(st);
+      if ((slh - slh.roundToDouble()).abs() >= 0.25) return true;
+    }
+    return false;
+  }
+
   /// Why [n]'s text is set by css_box's InlineFlow rather than as a
   /// Text: where Blink puts its lines or baseline where Skia's paragraph
   /// does not, or where an element in it is more than a style of its words.
@@ -771,10 +900,23 @@ extension _Text on Emitter {
       if (_onBaseline(n)) return 'lines of inline boxes: a flex item on its baseline';
       if (_atomBaseline(n)) return 'lines of inline boxes: an inline-block on its baseline';
       if (_needsCssBaseline(t)) return 'lines of inline boxes: a baseline Skia rounds';
-    } else if (_onBaseline(n) && _needsCssBaseline(t)) {
+    } else if (_onBaseline(n) &&
+        (_needsCssBaseline(t) || (_baselineRowUsesBlinkBaseline(n) && _needsCssBaseline(t, onBaseline: true)))) {
       return 'lines of inline boxes: a baseline Skia rounds';
     }
     if (kids.any((k) => k is Node && !_spanOnly(k, t))) return 'lines of inline boxes: inline elements in it';
+    // In plain mode, a paragraph with inline chips (`<code>`) AND a fractional
+    // CSS line-height inside a tight-height ancestor (`grid`/`table`/row-flex)
+    // cannot safely use `LineBox`+`WidgetSpan` (float64 dry vs float32 layout
+    // mismatch overflows tight `Column`s), while dropping `LineBox` rounds
+    // every line to whole pixels (+0.5px/line). `InlineFlow` handles both
+    // inline chips and exact 1/64 CSS line-heights without `WidgetSpan`s.
+    if (!options.referenceOnly && _hasInlineWidgetSpan(kids, t) && _inTightHeightAncestor(n)) {
+      final lh = _lineHeightPx(t);
+      if ((lh - lh.roundToDouble()).abs() >= 0.15 && _fluidFontSize(n, t) == null) {
+        return 'lines of inline boxes: fractional line-height with inline chip';
+      }
+    }
     return null;
   }
 
@@ -784,8 +926,9 @@ extension _Text on Emitter {
   /// or motion, nothing in it but words, set in the text's face, size and
   /// line height so the lines are as high as the text's own.
   bool _spanOnly(Node k, Map<String, String> t) {
-    if (k.tag == 'br') return true;
+    if (k.tag == 'br' || k.tag == 'wbr') return true;
     if (!options.referenceOnly && _isInlineChip(k, t)) return true;
+    if (k.pseudo == 'marker' && k.markerSymbol == null && k.kids.isNotEmpty) return true;
     final okPseudo = !options.referenceOnly && (k.pseudo == 'before' || k.pseudo == 'after') && k.kids.isNotEmpty;
     if ((k.pseudo != null && !okPseudo) ||
         (!okPseudo && !_phrasing.contains(k.tag)) ||
@@ -1222,14 +1365,14 @@ extension _Text on Emitter {
 
   /// The advance of the widest word of [s] set in [t], in px, from the
   /// face's own advances (no kerning).
-  double _longestWord(String s, Map<String, String> t) {
+  double _longestWord(String s, Map<String, String> t, {bool ignoreBreakAnywhere = false}) {
     final face = _face(t);
     final size = px(t['font-size']) ?? 16;
     final spacing = px(t['letter-spacing']) ?? 0;
     // CSS Text 3 §5.2: `word-break: break-all` and `overflow-wrap: anywhere`
     // allow soft wrap opportunities between typographic characters, so the
     // min-content inline size is the widest single character, not the word.
-    final breakAnywhere = t['word-break'] == 'break-all' || t['overflow-wrap'] == 'anywhere';
+    final breakAnywhere = !ignoreBreakAnywhere && (t['word-break'] == 'break-all' || t['overflow-wrap'] == 'anywhere');
     var widest = 0.0;
     for (final word in s.split(RegExp(r'\s+'))) {
       var w = 0.0;

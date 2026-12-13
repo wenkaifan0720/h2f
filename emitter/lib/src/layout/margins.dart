@@ -198,6 +198,26 @@ extension _Margins on Emitter {
       return {for (final k in kids.whereType<Node>()) k: (0, 0)};
     }
     final firstThrough = _edgeChild(n, true), lastThrough = _edgeChild(n, false);
+    // CSS 2.1 §8.3.1: when the last child collapses through (zero height, no
+    // vertical padding/border, no BFC), its margins and any immediately
+    // preceding contiguous self-collapsing siblings (plus the bottom margin of
+    // the block right before them) collapse through `n`'s bottom edge instead
+    // of adding height inside `n`.
+    final trailingEscape = <Node>{};
+    Node? escapePredecessor;
+    if (lastThrough != null && _collapsesThrough(lastThrough)) {
+      for (var i = kids.length - 1; i >= 0; i--) {
+        final k = kids[i];
+        if (k is Run && k.text.trim().isEmpty) continue;
+        if (k is! Node || !_blockInFlow(k) || _inlineLike(k)) break;
+        if (_collapsesThrough(k)) {
+          trailingEscape.add(k);
+        } else {
+          escapePredecessor = k;
+          break;
+        }
+      }
+    }
     // The margins that meet since the last edge laid out, and how much of
     // their collapse is laid out already.
     var chain = const _MarginGroup(0, 0);
@@ -212,6 +232,11 @@ extension _Margins on Emitter {
         }
         continue;
       }
+      if (trailingEscape.contains(k)) {
+        out[k] = (0, 0);
+        through = null;
+        continue;
+      }
       final (t, b) = _outerGroups(k);
       chain = chain.join(t);
       final top = k == firstThrough ? 0.0 : chain.size - laid;
@@ -223,7 +248,7 @@ extension _Margins on Emitter {
         continue;
       }
       through = null;
-      final bottom = k == lastThrough ? 0.0 : b.size;
+      final bottom = (k == lastThrough || k == escapePredecessor) ? 0.0 : b.size;
       out[k] = (top, bottom);
       chain = b;
       laid = bottom;
@@ -246,7 +271,24 @@ extension _Margins on Emitter {
     var t = _MarginGroup.single(_vMargin(n, 'top')), b = _MarginGroup.single(_vMargin(n, 'bottom'));
     final f = _edgeChild(n, true), l = _edgeChild(n, false);
     if (f != null) t = t.join(_outerGroups(f).$1);
-    if (l != null) b = b.join(_outerGroups(l).$2);
+    if (l != null) {
+      if (_collapsesThrough(l)) {
+        final kids = _inFlow(n).where((k) => (k is! Run || k.text.trim().isNotEmpty) && !(k is Node && _inClosedDetails(k))).toList();
+        for (var i = kids.length - 1; i >= 0; i--) {
+          final k = kids[i];
+          if (k is! Node || !_blockInFlow(k) || _inlineLike(k)) break;
+          final (kt, kb) = _outerGroups(k);
+          b = b.join(kb);
+          if (_collapsesThrough(k)) {
+            b = b.join(kt);
+          } else {
+            break;
+          }
+        }
+      } else {
+        b = b.join(_outerGroups(l).$2);
+      }
+    }
     if (_emptyMarginsAtTop(n)) {
       for (final child in _inFlow(n).whereType<Node>()) {
         final (top, bottom) = _outerGroups(child);

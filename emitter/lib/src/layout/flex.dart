@@ -2925,15 +2925,37 @@ extension _Flex on Emitter {
   double _minContentFloor(Node n, {bool flexOrGridItem = false}) {
     if (_display(n) == 'none' || _isAbs(n)) return 0;
     final ox = n['overflow-x'] ?? n['overflow'];
+    final w = _bb(n, 'width', horizontal: true);
+    if (flexOrGridItem) {
+      final minW = parseLen(n['min-width']);
+      final fb = parseLen(n['flex-basis']);
+      if (minW != null && minW.isZero && fb != null && fb.isZero) {
+        return (_padding(n) + _border(n)).h;
+      }
+    }
     if (ox != null &&
         ox != 'visible' &&
-        (flexOrGridItem || n['text-overflow'] == 'ellipsis' || (_bb(n, 'width', horizontal: true)?.isPx ?? false))) {
+        (flexOrGridItem || (w != null && (w.isPx || w.share != null)))) {
       return (_padding(n) + _border(n)).h;
     }
-    final w = _bb(n, 'width', horizontal: true);
     if (w != null && w.isPx) return w.px;
     if (n.tag == 'svg') return _svgAttrSize(n, attrsOnly: true).$1 ?? 0;
-    if (_pictureTags.contains(n.tag) || _formTags.contains(n.tag) || _embedTags.contains(n.tag)) {
+    if (_pictureTags.contains(n.tag) || _embedTags.contains(n.tag)) {
+      return (_padding(n) + _border(n)).h;
+    }
+    if (_formTags.contains(n.tag) && n.tag != 'button') {
+      final minW = parseLen(n['min-width']);
+      if ((minW != null && minW.isZero) || (w != null && w.share != null)) {
+        return (_padding(n) + _border(n)).h;
+      }
+      if (n.tag == 'input' || n.tag == 'textarea' || n.tag == 'select') {
+        final type = (n.attrs['type'] ?? 'text').toLowerCase();
+        if (n.tag == 'input' && const {'checkbox', 'radio', 'hidden', 'range', 'color'}.contains(type)) {
+          return (_padding(n) + _border(n)).h + (type == 'hidden' ? 0 : 14);
+        }
+        final fs = px((n.text ?? _inheritedText(n))['font-size']) ?? 13.333;
+        return (_padding(n) + _border(n)).h + (n.tag == 'select' ? fs * 6 : fs * 11);
+      }
       return (_padding(n) + _border(n)).h;
     }
     final t = n.text ?? _inheritedText(n);
@@ -2952,6 +2974,36 @@ extension _Flex on Emitter {
       return total + (_padding(n) + _border(n)).h;
     }
     final d = _display(n);
+    if ((d == 'grid' || d == 'inline-grid') && (n['grid-template-columns'] ?? 'none') != 'none') {
+      final gtc = n['grid-template-columns']!;
+      final tracks = _Grid._plainGridTracks(gtc);
+      final flowKids = _inFlow(n);
+      final hasExplicitPlacement = flowKids.any(
+        (k) =>
+            k is Node &&
+            ((k['grid-column-start'] ?? 'auto') != 'auto' || (k['grid-column-end'] ?? 'auto') != 'auto'),
+      );
+      if (tracks != null && tracks.length >= 2 && !gtc.contains('minmax(0') && !hasExplicitPlacement) {
+        final colMins = List<double>.filled(tracks.length, 0.0);
+        var idx = 0;
+        for (final k in flowKids) {
+          if (k is Run) {
+            if (k.text.trim().isEmpty) continue;
+            colMins[idx % tracks.length] = math.max(colMins[idx % tracks.length], _longestWord(k.text, t));
+            idx++;
+          } else {
+            final kn = k as Node;
+            final kw = _minContentFloor(kn, flexOrGridItem: true) + _pxOf(kn, 'margin-left') + _pxOf(kn, 'margin-right');
+            colMins[idx % tracks.length] = math.max(colMins[idx % tracks.length], kw);
+            idx++;
+          }
+        }
+        final g = parseLen(n['column-gap']);
+        final gapPx = (g != null && g.isPx) ? g.px : 0.0;
+        final sum = colMins.fold<double>(0.0, (a, v) => a + v) + gapPx * (tracks.length - 1);
+        return sum + (_padding(n) + _border(n)).h;
+      }
+    }
     final side =
         (d == 'flex' || d == 'inline-flex') &&
         (n['flex-direction'] ?? 'row').startsWith('row') &&
@@ -2975,7 +3027,10 @@ extension _Flex on Emitter {
       final g = parseLen(n['column-gap']);
       if (g != null && g.isPx) least += g.px * (count - 1);
     }
-    return least + (_padding(n) + _border(n)).h;
+    final result = least + (_padding(n) + _border(n)).h;
+    final maxW = _bb(n, 'max-width', horizontal: true);
+    if (maxW != null && maxW.isPx) return math.min(result, maxW.px);
+    return result;
   }
 
   /// The height of [k] where it holds one line of text and nothing else

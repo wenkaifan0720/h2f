@@ -85,7 +85,7 @@ extension _Flow on Emitter {
     if (k is Run) return true;
     final n = k as Node;
     if (tagHooks.contains(n.tag) || _isAbs(n) || _display(n) == 'none') return false;
-    if (n.tag == 'br' || _atomic(n)) return true;
+    if (n.tag == 'br' || n.tag == 'wbr' || _atomic(n)) return true;
     // An absolutely positioned child is out of the flow (CSS 2.1 9.3.1): it
     // leaves the inline box inline, and its containing block places it. A
     // positioned inline box is that containing block itself (CSS 2.1 10.1),
@@ -103,17 +103,24 @@ extension _Flow on Emitter {
   /// whose parent is a block container: it stands where it would in that
   /// flow (CSS 2.1 10.3.7, 10.6.4) -- under the boxes before it, not at the
   /// top of its parent -- and nothing inline beside it would put it on a line.
-  bool _staticInFlow(Node a) {
+  /// Whether [a] is an absolutely positioned box with all four insets `auto`
+  /// and no percentage height (suitable for static-position placement).
+  bool _isAutoStaticAbs(Node a) {
     if (a['position'] != 'absolute' || _hidden(a) || _isSrHiddenInput(a)) return false;
     if (!const ['top', 'right', 'bottom', 'left'].every((s) => a[s] == null || a[s] == 'auto')) return false;
-    // A share of the containing block's height needs that height, which the
-    // flow does not give the box: it stays in the containing block's Stack.
     for (final s in const ['height', 'min-height', 'max-height']) {
       final l = parseLen(a[s]);
       if (l != null && l.keyword == null && l.share != null) return false;
     }
+    return true;
+  }
+
+  bool _staticInFlow(Node a) {
+    if (!_isAutoStaticAbs(a)) return false;
     final p = a.parent;
-    if (p == null || tagHooks.contains(p.tag) || !const {'block', 'list-item', 'flow-root'}.contains(_display(p))) {
+    if (p == null ||
+        tagHooks.contains(p.tag) ||
+        !const {'block', 'list-item', 'flow-root', 'table-cell'}.contains(_display(p))) {
       return false;
     }
     final kids = [
@@ -130,7 +137,7 @@ extension _Flow on Emitter {
   /// An out-of-flow absolutely positioned box with all-auto insets at its
   /// static position (CSS 2.1 §10.3.7), without a [FlexCell] wrapper so it can
   /// be placed inside `TableCaptions` or a plain `Column`.
-  X _staticBox(Node a) {
+  X _staticBox(Node a, {bool zeroWidth = false}) {
     _markPlaced(a);
     final w = _bb(a, 'width', horizontal: true), h = _bb(a, 'height', horizontal: false);
     X child = _box(a, Ctx(Parent.stack, tightW: w?.isPx ?? false, tightH: h?.isPx ?? false));
@@ -153,12 +160,14 @@ extension _Flow on Emitter {
     return Call(
       'SizedBox',
       named: {
+        'width': zeroWidth ? const Lit('0') : null,
         'height': const Lit('0'),
         'child': Call(
           'OverflowBox',
           named: {
             'alignment': const Lit('AlignmentDirectional.topStart'),
             'minWidth': const Lit('0'),
+            'maxWidth': zeroWidth ? const Lit('double.infinity') : null,
             'minHeight': const Lit('0'),
             'maxHeight': const Lit('double.infinity'),
             'child': child,
@@ -182,19 +191,6 @@ extension _Flow on Emitter {
 
   /// A block container: its text, or its block children stacked.
   X? _flow(Node n, {bool tightW = false, bool tightH = false}) {
-    final inFlow = _inFlow(n);
-    if (inFlow.isEmpty || inFlow.every((k) => k is Run && k.text.trim().isEmpty)) {
-      if (!options.referenceOnly && _hasConditionalChildren(n)) {
-        return Call(
-          'Column',
-          named: {
-            'crossAxisAlignment': const Lit('CrossAxisAlignment.stretch'),
-            'children': ListX(const []),
-          },
-        );
-      }
-      return null;
-    }
     // The boxes at their static position, in the document's order among the rest.
     final statics = <Node>{};
     void collectStatics(Node parent) {
@@ -210,6 +206,33 @@ extension _Flow on Emitter {
     }
 
     collectStatics(n);
+    final inFlow = [
+      if (n.marker != null && n.marker!.markerPosition == 'inside') n.marker!,
+      ..._inFlow(n),
+    ];
+    if (inFlow.isEmpty || inFlow.every((k) => k is Run && k.text.trim().isEmpty)) {
+      if (statics.isNotEmpty) {
+        if (statics.length == 1) return _staticBox(statics.single);
+        return Call(
+          'Column',
+          named: {
+            'mainAxisSize': const Lit('MainAxisSize.min'),
+            'crossAxisAlignment': const Lit('CrossAxisAlignment.stretch'),
+            'children': ListX([for (final a in statics) _staticBox(a)]),
+          },
+        );
+      }
+      if (!options.referenceOnly && _hasConditionalChildren(n)) {
+        return Call(
+          'Column',
+          named: {
+            'crossAxisAlignment': const Lit('CrossAxisAlignment.stretch'),
+            'children': ListX(const []),
+          },
+        );
+      }
+      return null;
+    }
     final kids = <Kid>[];
     if (statics.isEmpty) {
       kids.addAll(inFlow);
@@ -2181,6 +2204,7 @@ extension _Flow on Emitter {
           k is Node &&
               (_floated(k) ||
                   k.tag == 'br' ||
+                  k.tag == 'wbr' ||
                   (!options.referenceOnly && _inlineLike(k)) ||
                   (!_inlineLike(k) && (_ownContext(k) || _simpleFloatLines(k)))),
     );
@@ -2188,7 +2212,7 @@ extension _Flow on Emitter {
 
   X _floatParagraph(Node n, List<Kid> run) {
     final t = n.text ?? _inheritedText(n);
-    final hasInlineNode = !options.referenceOnly && run.any((k) => k is Node && k.tag != 'br' && !_floated(k));
+    final hasInlineNode = !options.referenceOnly && run.any((k) => k is Node && k.tag != 'br' && k.tag != 'wbr' && !_floated(k));
     final X spanExpr;
     final bool hasEmoji;
     if (!hasInlineNode) {
@@ -2204,6 +2228,8 @@ extension _Flow on Emitter {
         } else if ((k as Node).tag == 'br') {
           buffer.write('\n');
           spaced = true;
+        } else if (k.tag == 'wbr') {
+          buffer.write(_Text._zwsp);
         } else {
           buffer.write('\uFFFC');
         }
@@ -2232,6 +2258,10 @@ extension _Flow on Emitter {
           if (kn.tag == 'br') {
             out.add(Call('TextSpan', named: {'text': Lit(str('\n'))}));
             spaced = true;
+            continue;
+          }
+          if (kn.tag == 'wbr') {
+            out.add(Call('TextSpan', named: {'text': Lit(str(_Text._zwsp))}));
             continue;
           }
           if (_floated(kn)) {
