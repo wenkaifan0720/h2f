@@ -1111,11 +1111,17 @@ extension _Flow on Emitter {
           'end' || 'flex-end' => 'Alignment.topRight',
           _ => 'Alignment.topLeft',
         };
-        item = !options.referenceOnly && fullShare
-            ? _plainChild(kn, mt, mb, tightH: growsTightH, defaultAlign: al)
-            : Call('Align', named: {'alignment': Lit(al), 'child': _fitChild(kn, top: mt, bottom: mb)});
+        if (!options.referenceOnly && fullShare) {
+          item = _plainChild(kn, mt, mb, tightH: growsTightH, defaultAlign: al);
+        } else {
+          X fit = _fitChild(kn, top: mt, bottom: mb);
+          if (growsTightH) fit = Call('SizedBox', named: {'height': const Lit('double.infinity'), 'child': fit});
+          item = Call('Align', named: {'alignment': Lit(al), 'child': fit});
+        }
       } else if (promoteColStretch && !customSelfStretch && !fullShare) {
-        item = Call('Align', named: {'alignment': Lit(colAl), 'child': _fitChild(kn, top: mt, bottom: mb)});
+        X fit = _fitChild(kn, top: mt, bottom: mb);
+        if (growsTightH) fit = Call('SizedBox', named: {'height': const Lit('double.infinity'), 'child': fit});
+        item = Call('Align', named: {'alignment': Lit(colAl), 'child': fit});
       } else if (promoteColStretch && (customSelfStretch || fullShare)) {
         item = _plainChild(kn, mt, mb, tightH: growsTightH, defaultAlign: customSelfStretch ? 'Alignment.topLeft' : colAl);
       } else if (customSelfStretch || (!options.referenceOnly && !stretch && fullShare)) {

@@ -1026,7 +1026,9 @@ class HtmlSelectValue extends StatelessWidget {
                       maintainSize: true,
                       maintainAnimation: true,
                       maintainState: true,
-                      child: Text(scope.longestLabel, style: style, softWrap: false),
+                      child: IntrinsicWidth(
+                        child: Text(scope.longestLabel, style: style, softWrap: false),
+                      ),
                     ),
                   ),
                 ),
