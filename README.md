@@ -2,16 +2,61 @@
 
 Deterministic HTML/CSS-to-Flutter compiler.
 
-## Layout
+Compiles plain HTML/CSS pages, multi-page static sites, or pre-resolved `h2f.page/2` JSON into clean, responsive, interactive Flutter packages (`flutter analyze --fatal-infos --fatal-warnings` clean) for any screen width (`390` / `768` / `1024` / `1440px` and live viewport resizing).
 
-- `resolver/` — Headless Chromium DOM & CSS resolver (`h2f.page/2` JSON).
-- `emitter/` — Dart `package:h2f` compiler that turns resolved `page.json` into Flutter widget code (emitted code depends on [`css_box`](https://pub.dev/packages/css_box) from pub.dev).
-- `reader/` & `reader-compare/` — Static CSS reader and resolver comparison tools.
+## Quick Start (CLI)
+
+```bash
+# Single HTML page (or folder of nested HTML/CSS/images/SVGs)
+cd emitter
+dart run bin/h2f.dart convert /path/to/site -o /path/to/out_pkg
+
+# Clean modular Flutter package layout + explicit responsive widths
+dart run bin/h2f.dart convert /path/to/site \
+  --widths 390,768,1024,1440 \
+  --layout modular \
+  --name my_ui_pkg \
+  -o /path/to/out_pkg
+
+# Standalone HTML + external stylesheet(s) applied in order
+dart run bin/h2f.dart convert page.html theme.css overrides.css -o /path/to/out_pkg
+```
+
+### Supported Inputs
+
+- **HTML files** (`.html` / `.htm`), including HTML fragments, `<base href>`, relative & root-relative (`/styles.css`, `../assets/hero.jpg`), `<link media>` / `@import` / `<style media>`, CSS custom properties (`--*`), `@layer`, `@property`, CSS nesting, and external `<svg><use href="sprite.svg#id">`.
+- **Standalone CSS files** (`.css`), applied in order alongside HTML inputs.
+- **Project directories**, discovering HTML pages recursively while skipping `.git`, `node_modules`, `build`/`dist` (unless explicitly passed as the input directory), symlink cycles, and the output directory.
+- **Pre-resolved `page.json`** files or folders.
+
+### Key CLI Options
+
+| Flag | Description |
+|---|---|
+| `-o, --out <dir>` | Output Flutter package directory (required; refuses to clobber non-h2f directories or overlap inputs) |
+| `--name <pkg>` | Dart package name (`snake_case`, validated) |
+| `--viewport <WxH>` | Base viewport size (default: `390x844`) |
+| `--widths <W,W,...>` | Sample widths for responsive `@media` ranges (default: `390,768,1440`) |
+| `--site-root <dir>` | Project root for resolving `/...` and `../` asset URLs |
+| `--fonts-dir <dir>` | Local font cache directory |
+| `--layout flat\|modular` | Output structure under `lib/src/` (`flat` default; `modular` groups `theme/`, `components/`, `screens/`, `runtime/`) |
+| `--no-states` | Skip interactive CSS states (`:hover`, `:checked`, `:focus-visible`, etc.) |
+| `--no-web-links` | Emit lightweight `RouteScope` callbacks instead of external `HtmlRequest` wrappers |
+| `--platforms <list>` | Generate preview app platforms via `flutter create` (e.g. `web,macos`) |
+
+Every converted package includes `h2f_manifest.json` (screen classes, entry/style/part files, responsive bands, assets), a smoke test in `test/screens_test.dart`, and a runnable preview app in `example/`.
+
+## Repository Layout
+
+- `reader/` — Fast static HTML/CSS cascade, selector, state, and responsive-range reader (Bun/TypeScript, default frontend).
+- `emitter/` — Dart `package:h2f` compiler that lowers `h2f.page/2` trees into Flutter widget code (depends on [`css_box`](https://pub.dev/packages/css_box) from pub.dev).
+- `resolver/` — Headless Chromium DOM & CSS resolver (`h2f.page/2` JSON, reference oracle & Drip integration exports).
+- `tools/dev_audit/` — End-to-end visual fidelity, live viewport resize, and interactive click parity auditor.
 - `guard/` & `conformance/` — Visual regression scoring and WPT/Taffy conformance harnesses.
 
 ## Consuming `h2f`
 
-- **TypeScript / Bun (`resolver`):**
+- **TypeScript / Bun (`reader` & `resolver`):**
   ```json
   "dependencies": {
     "h2f": "github:wenkaifan0720/h2f#<commit>"
@@ -27,12 +72,15 @@ Deterministic HTML/CSS-to-Flutter compiler.
         ref: <commit>
   ```
 
-## Development
+## Development & Verification
 
 ```bash
-# Dart emitter analysis & tests
-cd emitter && dart pub get && dart analyze && dart test
+# Dart emitter analysis, source lint, and tests
+cd emitter && dart pub get --enforce-lockfile && dart analyze && dart run tool/source_lint.dart && dart test
 
-# Resolver tests (Bun)
-cd resolver && bun install && bun test
+# Static reader tests (Bun)
+cd reader && bun install --frozen-lockfile && bun test
+
+# Resolver bundle check (Bun)
+bun build resolver/src/resolve.ts resolver/src/bench.ts --target=bun --external playwright-core --external pngjs --outdir=/tmp/h2f-check
 ```
