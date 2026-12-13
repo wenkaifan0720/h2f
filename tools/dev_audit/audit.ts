@@ -267,7 +267,7 @@ async function main() {
           });
           page.id = key;
           fs.writeFileSync(path.join(pDir, "page.json"), JSON.stringify(page));
-          readerMsgs = messages.items?.length ?? 0;
+          readerMsgs = messages.list?.length ?? 0;
         } else {
           await resolverMod!.resolvePage(resolveBrowser!, {
             html: stageHtmlPath,

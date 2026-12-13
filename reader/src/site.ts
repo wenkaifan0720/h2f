@@ -1,8 +1,8 @@
 // Addresses as the resolver serves a page: the page at http://h2f.local/<path under its site root>, its site's own files
 // by path, Google Fonts sheets from the resolver's font cache (<fontsDir>/gf/, never fetched here), nothing else.
 import { createHash } from "node:crypto";
-import { existsSync, readFileSync, statSync } from "node:fs";
-import { extname, join, relative, sep } from "node:path";
+import { existsSync, readFileSync, realpathSync, statSync } from "node:fs";
+import { extname, join, relative, resolve, sep } from "node:path";
 import { fileURLToPath } from "node:url";
 import type { Messages } from "./messages.ts";
 import { Pictures } from "./images.ts";
@@ -11,6 +11,17 @@ export const ORIGIN = "http://h2f.local";
 const GF_PREFIX = ORIGIN + "/__h2f/gf/";
 const sha = (s: string, n = 8) => createHash("sha1").update(s).digest("hex").slice(0, n);
 const BOM = String.fromCharCode(0xfeff);
+const SYSTEM_FONT_ROOTS = ["/System/Library/Fonts", "/Library/Fonts", "/usr/share/fonts", "/usr/local/share/fonts"];
+const FONT_EXTS = new Set([".ttf", ".otf", ".ttc", ".woff", ".woff2"]);
+
+function realDir(p: string | null): string | null {
+  if (!p) return null;
+  try { return realpathSync(p); } catch { return resolve(p); }
+}
+
+function insideRoot(realFile: string, realRoot: string): boolean {
+  return realFile === realRoot || realFile.startsWith(realRoot + sep);
+}
 
 /** A Google Fonts sheet as the resolver serves it: each gstatic file named in its cache (h2f/resolver googleFontsCss). */
 function gfCss(css: string): string {
@@ -31,6 +42,8 @@ export type Loaded = { text: string; url: string; counted: string; google: boole
 export class Site {
   readonly pageUrl: string;
   readonly pics: Pictures;
+  private readonly allowedRoots: string[];
+  private readonly gfRoot: string | null;
   /** standIns: the folder of the stand-in faces (fontmap.json's files); null reads the page as it is, the stand-in rule off */
   constructor(readonly root: string, readonly htmlPath: string, readonly fontsDir: string | null, picsDir: string | null, readonly standIns: string | null = null) {
     const rel = relative(root, htmlPath);
@@ -38,6 +51,21 @@ export class Site {
     this.pageUrl = new URL("/" + rel.split(sep).map(encodeURIComponent).join("/"), ORIGIN).href;
     // picture:<id> references: the site's pics folder (where reader-compare stages them), then --pics
     this.pics = new Pictures(picsDir, [join(root, "pics"), ...(picsDir ? [picsDir] : [])]);
+    this.allowedRoots = [realDir(root), realDir(fontsDir), realDir(picsDir), realDir(standIns)].filter(
+      (d): d is string => !!d,
+    );
+    this.gfRoot = fontsDir ? realDir(join(fontsDir, "gf")) : null;
+  }
+  private isConfined(file: string, allowSystemFont = false): string | null {
+    if (!existsSync(file)) return null;
+    let real: string;
+    try { real = realpathSync(file); } catch { return null; }
+    try { if (!statSync(real).isFile()) return null; } catch { return null; }
+    if (this.allowedRoots.some((r) => insideRoot(real, r))) return file;
+    if (allowSystemFont && FONT_EXTS.has(extname(real).toLowerCase())) {
+      if (SYSTEM_FONT_ROOTS.some((r) => insideRoot(real, r))) return file;
+    }
+    return null;
   }
   abs(u: string, base: string): string | null {
     try { return new URL(u.trim(), base).href; } catch { return null; }
@@ -49,22 +77,35 @@ export class Site {
     const file = abs && this.fileOf(abs);
     return file ? this.pics.idOf(file) : null;
   }
-  /** The local file an address names: a file of the site, a cached Google Fonts file, a file: address. */
+  /** The local file an address names: a confined file of the site, a cached Google Fonts file, or an authorized font file:. */
   fileOf(url: string): string | null {
     let u: URL;
     try { u = new URL(url); } catch { return null; }
-    const isFile = (f: string) => existsSync(f) && statSync(f).isFile();
-    if (u.protocol === "file:") { const f = fileURLToPath(u); return isFile(f) ? f : null; }
+    if (u.protocol === "file:") {
+      let f: string;
+      try { f = fileURLToPath(u); } catch { return null; }
+      return this.isConfined(f, true);
+    }
     if (url.startsWith(GF_PREFIX)) {
-      if (!this.fontsDir) return null;
-      const f = join(this.fontsDir, "gf", decodeURIComponent(u.pathname.slice("/__h2f/gf/".length)));
-      return isFile(f) ? f : null;
+      if (!this.fontsDir || !this.gfRoot) return null;
+      let relName: string;
+      try { relName = decodeURIComponent(u.pathname.slice("/__h2f/gf/".length)); } catch { return null; }
+      const f = resolve(this.fontsDir, "gf", relName);
+      if (!existsSync(f)) return null;
+      let real: string;
+      try { real = realpathSync(f); } catch { return null; }
+      try { if (!statSync(real).isFile()) return null; } catch { return null; }
+      return insideRoot(real, this.gfRoot) ? real : null;
     }
     if (u.origin !== ORIGIN) return null;
-    let f = join(this.root, decodeURIComponent(u.pathname));
-    if (f !== this.root && !f.startsWith(this.root + sep)) return null;
+    let pathname: string;
+    try { pathname = decodeURIComponent(u.pathname); } catch { return null; }
+    if (pathname.includes("\0")) return null;
+    let f = resolve(this.root, "." + (pathname.startsWith("/") ? pathname : "/" + pathname));
+    const lexicalRoot = resolve(this.root);
+    if (!insideRoot(f, lexicalRoot)) return null;
     if (existsSync(f) && statSync(f).isDirectory()) f = join(f, "index.html");
-    return isFile(f) ? f : null;
+    return this.isConfined(f, false);
   }
   /** A stylesheet: a file of the site, or a Google Fonts sheet from the cache. */
   sheet(url: string, msgs: Messages, at: string): Loaded | null {

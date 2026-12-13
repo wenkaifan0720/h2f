@@ -87,16 +87,16 @@ class Page {
     final json = jsonDecode(File(path).readAsStringSync()) as Map<String, dynamic>;
     final dir = File(path).absolute.parent;
     final pics = _picsNear(dir) ?? (source == null ? null : _picsNear(Directory(File(source).absolute.path)));
-    return Page.fromJson(json, id: dir.path.split(Platform.pathSeparator).last, picsDir: pics);
+    return Page.fromJson(json, id: dir.path.split(Platform.pathSeparator).last, picsDir: pics, source: source);
   }
 
-  factory Page.fromJson(Map<String, dynamic> j, {required String id, String? picsDir}) {
+  factory Page.fromJson(Map<String, dynamic> j, {required String id, String? picsDir, String? source}) {
     final viewport = (j['viewport'] as Map?) ?? const {};
     return Page(
       pictures: _pictureSizes(j),
       picsDir: picsDir,
       id: id,
-      source: (j['source'] ?? '') as String,
+      source: ((j['source'] as String?)?.isNotEmpty ?? false) ? j['source'] as String : (source ?? ''),
       width: ((viewport['width'] ?? 390) as num).toDouble(),
       height: ((viewport['height'] ?? 844) as num).toDouble(),
       frame: j['frame'] as String?,
