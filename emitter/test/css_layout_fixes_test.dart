@@ -913,4 +913,365 @@ void main() {
       expect(code, contains('FlexLine('));
     });
   });
+
+  group('PR #5 HTML5 & CSS fidelity fixes', () {
+    test('CSS Ruby Layout 1: keeps full base line-height and overlaps <rt> via OverflowBox', () {
+      final code = _emit(
+        {
+          'id': 'root',
+          'tag': 'div',
+          'style': {'display': 'block'},
+          'children': [
+            {
+              'id': 'r1',
+              'tag': 'ruby',
+              'style': {'display': 'ruby', 'ruby-align': 'center'},
+              'text': {'font-size': '28px', 'line-height': '40px', 'color': 'rgb(0, 0, 0)'},
+              'children': [
+                {'text': '小'},
+                {
+                  'id': 'rt1',
+                  'tag': 'rt',
+                  'style': {'display': 'ruby-text', 'font-size': '12px', 'line-height': '14px'},
+                  'text': {'font-size': '12px', 'line-height': '14px', 'color': 'rgb(0, 0, 0)'},
+                  'children': [{'text': 'xiǎo'}],
+                },
+              ],
+            },
+          ],
+        },
+        referenceOnly: false,
+      );
+      expect(code, contains('OverflowBox('));
+      expect(code, contains('LastBaseline('));
+      // Base keeps its full 40px/28px line-height instead of shrinking to ~32px.
+      expect(code, contains('1.4286'));
+    });
+
+    test('CSS Lists 3: renders outside text and circle ::marker pseudo-elements with const Border', () {
+      final code = _emit(
+        {
+          'id': 'root',
+          'tag': 'ul',
+          'style': {'display': 'block', 'padding-left': '24px'},
+          'children': [
+            {
+              'id': 'li1',
+              'tag': 'li',
+              'style': {'display': 'list-item'},
+              'text': {'font-size': '16px', 'line-height': '24px', 'color': 'rgb(0, 0, 0)'},
+              'pseudo': {
+                'marker': {
+                  'id': 'li1::marker',
+                  'tag': '::marker',
+                  'position': 'outside',
+                  'style': {'color': 'rgb(14, 124, 134)'},
+                  'text': {'font-size': '16px', 'line-height': '24px', 'color': 'rgb(14, 124, 134)'},
+                  'children': [{'text': '01. '}],
+                },
+              },
+              'children': [{'text': 'First item'}],
+            },
+            {
+              'id': 'li2',
+              'tag': 'li',
+              'style': {'display': 'list-item'},
+              'text': {'font-size': '16px', 'line-height': '24px', 'color': 'rgb(0, 0, 0)'},
+              'pseudo': {
+                'marker': {
+                  'id': 'li2::marker',
+                  'tag': '::marker',
+                  'position': 'outside',
+                  'symbol': 'circle',
+                  'style': {'color': 'rgb(14, 124, 134)'},
+                  'text': {'font-size': '16px', 'line-height': '24px', 'color': 'rgb(14, 124, 134)'},
+                  'children': [],
+                },
+              },
+              'children': [{'text': 'Second item'}],
+            },
+          ],
+        },
+        referenceOnly: false,
+      );
+      expect(code, contains("'01. '"));
+      expect(code, contains('OverflowBox('));
+      expect(code, contains('.fromBorderSide('));
+      expect(code, isNot(contains('Border.all(')));
+    });
+
+    test('HTML §4.5.28: <wbr> emits U+200B break opportunity without joining slashes', () {
+      final code = _emit(
+        {
+          'id': 'root',
+          'tag': 'a',
+          'attrs': {'href': 'https://example.org/a/b'},
+          'style': {'display': 'block', 'overflow-wrap': 'anywhere', 'font-size': '14px', 'line-height': '20px'},
+          'text': {'font-size': '14px', 'line-height': '20px', 'overflow-wrap': 'anywhere', 'color': 'rgb(0, 0, 0)'},
+          'children': [
+            {'text': 'https://'},
+            {'id': 'w1', 'tag': 'wbr', 'style': {}, 'children': []},
+            {'text': 'example.org/'},
+            {'id': 'w2', 'tag': 'wbr', 'style': {}, 'children': []},
+            {'text': 'path'},
+          ],
+        },
+        referenceOnly: false,
+      );
+      expect(code, contains(r'https://\u200Bexample.org/\u200Bpath'));
+      expect(code, isNot(contains(r'\u2060')));
+    });
+
+    test('CSS Text 3 §5.1: InlineFlow emits U+200B soft wrap opportunity before InlineAtom', () {
+      final code = _emit(
+        {
+          'id': 'root',
+          'tag': 'td',
+          'style': {'display': 'block', 'font-size': '14px', 'line-height': '20px'},
+          'text': {'font-size': '14px', 'line-height': '20px', 'color': 'rgb(0, 0, 0)'},
+          'children': [
+            {
+              'id': 's1',
+              'tag': 'span',
+              'style': {'display': 'inline', 'font-weight': '700'},
+              'text': {'font-size': '14px', 'font-weight': '700', 'line-height': '20px', 'color': 'rgb(0, 0, 0)'},
+              'children': [{'text': 'Tilery Brighton'}],
+            },
+            {
+              'id': 'b1',
+              'tag': 'button',
+              'style': {'display': 'inline-flex', 'margin-left': '8px'},
+              'text': {'font-size': '11px', 'line-height': '14px', 'color': 'rgb(0, 0, 0)'},
+              'children': [{'text': 'Photo'}],
+            },
+          ],
+        },
+        referenceOnly: false,
+      );
+      expect(code, contains('InlineFlow('));
+      expect(code, contains(r"InlineText('\u200B')"));
+      expect(code, contains('InlineAtom('));
+    });
+
+    test('CSS Text 3 §5.5: overflow-wrap: anywhere on inline-flex anonymous text run emits LineBox(anywhere: true)', () {
+      final code = _emit(
+        {
+          'id': 'root',
+          'tag': 'a',
+          'attrs': {'href': 'mailto:legal@northwindstorage.com'},
+          'style': {
+            'display': 'inline-flex',
+            'align-items': 'center',
+            'column-gap': '6px',
+            'max-width': '100%',
+            'overflow-wrap': 'anywhere',
+            'font-size': '13px',
+            'line-height': '18px',
+          },
+          'text': {
+            'font-size': '13px',
+            'line-height': '18px',
+            'overflow-wrap': 'anywhere',
+            'color': 'rgb(0, 0, 0)',
+          },
+          'children': [
+            {
+              'id': 'ic',
+              'tag': 'span',
+              'style': {'display': 'block', 'width': '14px', 'height': '14px', 'flex-shrink': '0'},
+              'children': [],
+            },
+            {'text': 'legal@northwindstorage.com'},
+          ],
+        },
+        referenceOnly: false,
+      );
+      expect(code, contains('LineBox('));
+      expect(code, contains('anywhere: true'));
+    });
+
+    test('CSS 2.1 §8.3.1: trailing self-collapsing empty child collapses its top margin out of parent', () {
+      final code = _emit(
+        {
+          'id': 'root',
+          'tag': 'div',
+          'style': {'display': 'block', 'width': '350px'},
+          'children': [
+            {
+              'id': 'wrap',
+              'tag': 'div',
+              'style': {'display': 'block'},
+              'children': [
+                {
+                  'id': 'c1',
+                  'tag': 'div',
+                  'style': {'display': 'block', 'height': '40px'},
+                  'children': [],
+                },
+                {
+                  'id': 'c2',
+                  'tag': 'p',
+                  'style': {'display': 'block', 'margin-top': '12px'},
+                  'children': [],
+                },
+              ],
+            },
+          ],
+        },
+        referenceOnly: false,
+      );
+      // Empty trailing <p> margin-top: 12px must escape instead of adding 12px padding inside `wrap`.
+      expect(code, isNot(contains('top: 12')));
+    });
+
+    test('CSS 2.1 §10.3.7 & §10.8.1: table-cell static sr-only label stays in cell and checkbox keeps strut descender', () {
+      final code = _emit(
+        {
+          'id': 'root',
+          'tag': 'table',
+          'style': {'display': 'table', 'width': '200px'},
+          'children': [
+            {
+              'id': 'tr1',
+              'tag': 'tr',
+              'style': {'display': 'table-row'},
+              'children': [
+                {
+                  'id': 'td1',
+                  'tag': 'td',
+                  'style': {'display': 'table-cell', 'text-align': 'center', 'vertical-align': 'middle'},
+                  'text': {'font-size': '14px', 'line-height': '20px', 'color': 'rgb(0, 0, 0)'},
+                  'children': [
+                    {
+                      'id': 'lbl',
+                      'tag': 'label',
+                      'style': {
+                        'position': 'absolute',
+                        'width': '1px',
+                        'height': '1px',
+                        'margin-top': '-1px',
+                        'margin-left': '-1px',
+                        'overflow-x': 'hidden',
+                        'overflow-y': 'hidden',
+                        'clip': 'rect(0px, 0px, 0px, 0px)',
+                      },
+                      'children': [{'text': 'Enable notifications'}],
+                    },
+                    {
+                      'id': 'cb',
+                      'tag': 'input',
+                      'attrs': {'type': 'checkbox'},
+                      'control': {'kind': 'checkbox', 'checked': false, 'disabled': false},
+                      'style': {'display': 'inline-block', 'width': '18px', 'height': '18px'},
+                      'text': {'font-size': '14px', 'line-height': '20px', 'color': 'rgb(0, 0, 0)'},
+                      'children': [],
+                    },
+                  ],
+                },
+              ],
+            },
+          ],
+        },
+        referenceOnly: false,
+      );
+      // Positioned static box must constrain width: 0, height: 0 around OverflowBox.
+      expect(code, contains('width: 0,'));
+      expect(code, contains('height: 0,'));
+      // Baseline-aligned checkbox preserves strut descender gap (bottom padding > 0).
+      expect(code, contains('bottom:'));
+    });
+
+    test('flutter_svg aspect guard: does not fuse SizedBox into SvgPicture.string when viewBox aspect differs', () {
+      final code = _emit(
+        {
+          'id': 'root',
+          'tag': 'div',
+          'style': {'display': 'block', 'width': '320px'},
+          'children': [
+            {
+              'id': 's1',
+              'tag': 'svg',
+              'svg': '<svg viewBox="0 0 120 38" fill="none" xmlns="http://www.w3.org/2000/svg"><path d="M0 0L120 38"/></svg>',
+              'style': {'display': 'block', 'width': '96px', 'height': '36px'},
+              'children': [],
+            },
+          ],
+        },
+        referenceOnly: false,
+      );
+      expect(code, contains('SizedBox(width: 96, height: 36, child: SvgPicture.string('));
+    });
+
+    test('Fractional line-height paragraph with inline code chip inside grid uses InlineFlow instead of dropping LineBox', () {
+      final code = _emit(
+        {
+          'id': 'root',
+          'tag': 'div',
+          'style': {'display': 'grid', 'grid-template-columns': '200px 1fr', 'width': '900px'},
+          'children': [
+            {
+              'id': 'aside',
+              'tag': 'aside',
+              'style': {'display': 'block'},
+              'children': [{'text': 'Sidebar'}],
+            },
+            {
+              'id': 'p1',
+              'tag': 'p',
+              'style': {'display': 'block', 'font-size': '18px', 'line-height': '31.5px'},
+              'text': {'font-size': '18px', 'line-height': '31.5px', 'color': 'rgb(0, 0, 0)'},
+              'children': [
+                {'text': 'Run '},
+                {
+                  'id': 'c1',
+                  'tag': 'code',
+                  'style': {
+                    'display': 'inline',
+                    'font-size': '15px',
+                    'line-height': '26px',
+                    'padding-top': '1px',
+                    'padding-bottom': '1px',
+                    'padding-left': '4px',
+                    'padding-right': '4px',
+                    'background-color': 'rgb(240, 240, 240)',
+                  },
+                  'text': {'font-size': '15px', 'line-height': '26px', 'color': 'rgb(0, 0, 0)'},
+                  'children': [{'text': 'pnpm install'}],
+                },
+                {'text': ' to restore the cache across builds.'},
+              ],
+            },
+          ],
+        },
+        referenceOnly: false,
+      );
+      expect(code, contains('InlineFlow('));
+      expect(code, contains('lineHeight: 31.5'));
+    });
+
+    test('CSS 2.1 §10.8.1: wrapping paragraph with smaller same-line-height <small> emits non-forced StrutStyle on Text.rich', () {
+      final code = _emit(
+        {
+          'id': 'root',
+          'tag': 'figcaption',
+          'style': {'display': 'block', 'width': '400px', 'font-size': '14px', 'line-height': '20px'},
+          'text': {'font-size': '14px', 'line-height': '20px', 'color': 'rgb(100, 116, 139)'},
+          'children': [
+            {'text': 'Slack water is the still hour between two tides. '},
+            {
+              'id': 's1',
+              'tag': 'small',
+              'style': {'display': 'inline', 'font-size': '11.2px', 'line-height': '20px'},
+              'text': {'font-size': '11.2px', 'line-height': '20px', 'color': 'rgb(100, 116, 139)'},
+              'children': [{'text': 'Recorded across fourteen coastal stations during spring tide cycles.'}],
+            },
+          ],
+        },
+        referenceOnly: false,
+      );
+      expect(code, contains('Text.rich('));
+      expect(code, contains('StrutStyle('));
+      expect(code, isNot(contains('forceStrutHeight: true')));
+    });
+  });
 }

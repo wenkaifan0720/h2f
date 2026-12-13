@@ -1319,6 +1319,7 @@ class Emitter {
   String _displayOf(Node n) {
     // A pseudo-element that is there only in some state or range (FORMAT v2)
     // has `content: none` in the others, or none at all (`normal`).
+    if (n.pseudo == 'marker') return 'inline';
     if (n.pseudo != null && const {null, 'none', 'normal'}.contains(n['content'])) return 'none';
     var d = (n['display'] ?? (_blockTags.contains(n.tag) ? 'block' : 'inline')).trim();
     if (d.startsWith('list-item')) d = 'block';
@@ -1889,6 +1890,8 @@ class Emitter {
     var replaced = false;
     double? natW, natH;
     final _Sizes sizes;
+    final outsideMarker = n.marker != null && n.marker!.markerPosition != 'inside' ? n.marker! : null;
+    double markerTopOffset = 0;
     try {
       if (tagHooks.contains(tag)) {
         // The OS draws these, or the app: a placeholder of their height,
@@ -1991,7 +1994,13 @@ class Emitter {
         } else {
           content = gridBody;
         }
-      } else if (display == 'table' || display == 'inline-table') {
+      } else if (display == 'table' ||
+          display == 'inline-table' ||
+          ((display == 'table-header-group' ||
+                  display == 'table-row-group' ||
+                  display == 'table-footer-group' ||
+                  display == 'block') &&
+              n.kids.any((k) => k is Node && _display(k) == 'table-row' && !_isAbs(k)))) {
         content = _table(n, tightW: tightW);
       } else if (display == 'ruby') {
         content = _ruby(n);
@@ -2025,6 +2034,23 @@ class Emitter {
               );
             }
           }
+        }
+      }
+
+      // Outside `::marker` baseline alignment: if the marker's ascent exceeds
+      // the list item's first-line ascent, push content down so baselines align
+      // (CSS Lists 3 §3.1).
+      if (outsideMarker != null && !replaced) {
+        final (contentShift, mkTop) = _outsideMarkerOffsets(n, outsideMarker);
+        markerTopOffset = mkTop;
+        if (contentShift > 0.25 && content != null) {
+          content = Call(
+            'Padding',
+            named: {
+              'padding': Call('EdgeInsets.only', named: {'top': nx(double.parse(contentShift.toStringAsFixed(2)))}),
+              'child': content,
+            },
+          );
         }
       }
 
@@ -2252,6 +2278,9 @@ class Emitter {
     }
 
     X out = drawn;
+    if (outsideMarker != null && !replaced) {
+      out = _wrapOutsideMarker(n, outsideMarker, out, topOffset: bor.t + pad.t + markerTopOffset);
+    }
     if (options.keys && n.id != null) {
       if (out case final Call c when !c.named.containsKey('key')) {
         out = c.withFirst('key', Call('Key', pos: [Lit(str(n.id!))]));
@@ -3068,6 +3097,7 @@ class Emitter {
     for (final (baseKids, rtNode) in pairs) {
       final hasBase = baseKids.any((k) => k is Node || (k as Run).text.trim().isNotEmpty);
       X? baseW;
+      var extra = 0.0;
       if (hasBase) {
         if (rtNode != null) {
           final rtT = rtNode.text ?? baseT;
@@ -3082,20 +3112,23 @@ class Emitter {
             baseLh,
             (under ? baseLineAscent + baseEmDescent : baseEmAscent + baseLineDescent) + rtEff,
           );
-          final baseBoxH = math.max(baseFs, targetH - rtLh);
-          final tightBase = Node(
-            id: null,
-            tag: 'span',
-            name: null,
-            attrs: const {},
-            style: const {'display': 'inline'},
-            text: {...baseT, 'line-height': '${fmt(double.parse(baseBoxH.toStringAsFixed(2)))}px'},
-            svg: null,
-            parent: n,
-          );
-          baseW = _text(tightBase, baseKids);
-        } else {
-          baseW = _text(n, baseKids);
+          extra = double.parse(math.max(0.0, targetH - baseLh).toStringAsFixed(2));
+        }
+        // Keep baseW at its full `baseLh` so its alphabetic baseline never
+        // shifts relative to baseline-aligned siblings; `<rt>` overlaps baseW's
+        // annotation-side half-leading via a `SizedBox(height: extra)` +
+        // `OverflowBox` slot.
+        final origBaseAlign = n.text?['text-align'];
+        if (centerRt && rtNode != null && (origBaseAlign == null || origBaseAlign == 'start')) {
+          n.text?['text-align'] = 'center';
+        }
+        baseW = _text(n, baseKids);
+        if (centerRt && rtNode != null && (origBaseAlign == null || origBaseAlign == 'start')) {
+          if (origBaseAlign == null) {
+            n.text?.remove('text-align');
+          } else {
+            n.text?['text-align'] = origBaseAlign;
+          }
         }
       }
       X? rtW;
@@ -3114,7 +3147,22 @@ class Emitter {
         }
       }
       if (baseW != null && rtW != null) {
-        final colKids = under ? [baseW, rtW] : [rtW, baseW];
+        final rtSlot = Call(
+          'SizedBox',
+          named: {
+            'height': nx(extra),
+            'child': Call(
+              'OverflowBox',
+              named: {
+                'alignment': Lit(under ? 'Alignment.bottomCenter' : 'Alignment.topCenter'),
+                'minHeight': const Lit('0'),
+                'maxHeight': const Lit('double.infinity'),
+                'child': rtW,
+              },
+            ),
+          },
+        );
+        final colKids = under ? [baseW, rtSlot] : [rtSlot, baseW];
         cells.add(
           Call(
             'IntrinsicWidth',
@@ -3151,6 +3199,211 @@ class Emitter {
     // Align inline `<ruby>` on its base text's baseline (bottom child), not `<rt>`'s.
     _usesCssBox = true;
     return Call('LastBaseline', named: {'child': inner});
+  }
+
+  /// First-line baseline ascent of [n]'s in-flow content (for aligning an
+  /// outside `::marker` pseudo-element, CSS Lists 3 §3.1).
+  double? _firstLineAscent(Node n) {
+    final ownT = n.text ?? _inheritedText(n);
+    final ownLh = _lineHeightPx(ownT);
+    final (oa, od, _, _) = _fontBox(ownT);
+    final ownAscent = oa + (ownLh - oa - od) / 2;
+    final kids = _inFlow(n);
+    for (final k in kids) {
+      if (k is Run) {
+        if (k.text.trim().isEmpty) continue;
+        return ownAscent;
+      }
+      final kn = k as Node;
+      final kd = _display(kn);
+      if (kd == 'none' || _isAbs(kn)) continue;
+      if (_inlineLike(kn)) {
+        final t = kn.text ?? ownT;
+        final lh = _lineHeightPx(t);
+        final (a, d, _, _) = _fontBox(t);
+        // CSS 2.1 §10.8.1: every line box in `n` starts with `n`'s own strut.
+        return math.max(ownAscent, a + (lh - a - d) / 2);
+      }
+      final pad = _padding(kn), bor = _border(kn);
+      final inner = _firstLineAscent(kn);
+      if (inner != null) return math.max(0.0, _vMargin(kn, 'top')) + pad.t + bor.t + inner;
+    }
+    return null;
+  }
+
+  /// Returns `(contentShiftDown, markerTopOffset)` to baseline-align an
+  /// outside `::marker` with the first line of [li].
+  (double, double) _outsideMarkerOffsets(Node li, Node mk) {
+    // Painted symbol bullets (`disc`/`circle`/`square`/disclosure) center on
+    // the first line without pushing list item content down.
+    if (mk.markerSymbol != null) return (0, 0);
+    final liT = li.text ?? _inheritedText(li);
+    final liLh = _lineHeightPx(liT);
+    final (la, ld, _, _) = _fontBox(liT);
+    final liAscent = la + (liLh - la - ld) / 2;
+    final mt = mk.text ?? liT;
+    final mlh = _lineHeightPx(mt);
+    final (ma, md, _, _) = _fontBox(mt);
+    final markerAscent = ma + (mlh - ma - md) / 2;
+    final firstAscent = _firstLineAscent(li);
+    if (firstAscent == null) return (0, 0);
+    // Only push list-item content down when the marker itself has a taller
+    // ascent than both the list item's own strut and its first line.
+    if (markerAscent > liAscent + 0.25 && markerAscent > firstAscent + 0.25) {
+      return (markerAscent - firstAscent, 0);
+    }
+    return (0, math.max(0.0, firstAscent - markerAscent));
+  }
+
+  /// Builds the visual widget for a `::marker` pseudo-element (text counter,
+  /// custom string, or painted `disc`/`circle`/`square`/disclosure symbol).
+  X? _buildMarkerWidget(Node li, Node mk, {required bool outside}) {
+    final mt = mk.text ?? li.text ?? _inheritedText(li);
+    final fs = px(mt['font-size']) ?? 16.0;
+    final lh = _lineHeightPx(mt);
+    final col = _color(mt['color'] ?? 'rgb(0, 0, 0)');
+    final sym = mk.markerSymbol;
+    X? widget;
+    double outsideGap = 0;
+    if (sym != null) {
+      final symW = (fs * 0.45).roundToDouble().clamp(4.0, 14.0);
+      final dot = (fs * 0.36).roundToDouble().clamp(4.0, 12.0);
+      outsideGap = outside ? (fs * 0.65).roundToDouble().clamp(6.0, 16.0) : (fs * 0.35).roundToDouble().clamp(4.0, 10.0);
+      final X shape = switch (sym) {
+        'circle' => Call(
+          'SizedBox',
+          named: {
+            'width': nx(dot),
+            'height': nx(dot),
+            'child': Call(
+              'DecoratedBox',
+              named: {
+                'decoration': Call(
+                  'BoxDecoration',
+                  named: {
+                    'shape': const Lit('BoxShape.circle'),
+                    'border': Call(
+                      'Border.fromBorderSide',
+                      pos: [Call('BorderSide', named: {'color': col, 'width': const Lit('1')})],
+                    ),
+                  },
+                ),
+              },
+            ),
+          },
+        ),
+        'square' => Call(
+          'SizedBox',
+          named: {
+            'width': nx(dot),
+            'height': nx(dot),
+            'child': Call('ColoredBox', named: {'color': col}),
+          },
+        ),
+        'disclosure-open' || 'disclosure-closed' => Call(
+          'Text',
+          pos: [Lit(str(sym == 'disclosure-open' ? '▾' : '▸'))],
+          named: {
+            'softWrap': const Lit('false'),
+            'style': Call('TextStyle', named: {'color': col, 'fontSize': nx(double.parse((fs * 0.75).toStringAsFixed(2))), 'height': const Lit('1')}),
+          },
+        ),
+        _ => Call(
+          'SizedBox',
+          named: {
+            'width': nx(dot),
+            'height': nx(dot),
+            'child': Call(
+              'DecoratedBox',
+              named: {
+                'decoration': Call('BoxDecoration', named: {'color': col, 'shape': const Lit('BoxShape.circle')}),
+              },
+            ),
+          },
+        ),
+      };
+      widget = Call(
+        'SizedBox',
+        named: {
+          'key': options.keys && mk.id != null ? Call('Key', pos: [Lit(str(mk.id!))]) : null,
+          'width': nx(symW),
+          'height': nx(double.parse(lh.toStringAsFixed(2))),
+          'child': Call('Center', named: {'child': shape}),
+        },
+      );
+    } else {
+      final buf = StringBuffer();
+      for (final k in mk.kids) {
+        if (k is Run) buf.write(k.text);
+      }
+      final text = buf.toString();
+      if (text.isEmpty) return null;
+      final emoji = _Text._emoji.hasMatch(text);
+      widget = Call(
+        'Text',
+        pos: [Lit(str(text))],
+        named: {
+          'key': options.keys && mk.id != null ? Call('Key', pos: [Lit(str(mk.id!))]) : null,
+          'softWrap': const Lit('false'),
+          'overflow': const Lit('TextOverflow.visible'),
+          'style': _textStyle(mt, emoji: emoji, node: mk),
+        },
+      );
+    }
+    if (outsideGap > 0) {
+      final rtl = _rtl(li);
+      widget = Call(
+        'Padding',
+        named: {
+          'padding': Call('EdgeInsets.only', named: {rtl ? 'left' : 'right': nx(outsideGap)}),
+          'child': widget,
+        },
+      );
+    }
+    return widget;
+  }
+
+  /// Wraps a list item's border box with its outside `::marker` anchored to
+  /// its inline-start edge without affecting the list item's width.
+  X _wrapOutsideMarker(Node li, Node mk, X child, {required double topOffset}) {
+    final markerW = _buildMarkerWidget(li, mk, outside: true);
+    if (markerW == null) return child;
+    final rtl = _rtl(li);
+    return Call(
+      'Stack',
+      named: {
+        'clipBehavior': const Lit('Clip.none'),
+        'fit': const Lit('StackFit.passthrough'),
+        'children': ListX([
+          child,
+          Call(
+            'Positioned',
+            named: {
+              rtl ? 'right' : 'left': const Lit('0'),
+              'top': nx(double.parse(topOffset.toStringAsFixed(2))),
+              'child': Call(
+                'SizedBox',
+                named: {
+                  'width': const Lit('0'),
+                  'height': const Lit('0'),
+                  'child': Call(
+                    'OverflowBox',
+                    named: {
+                      'alignment': Lit(rtl ? 'Alignment.topLeft' : 'Alignment.topRight'),
+                      'minWidth': const Lit('0'),
+                      'maxWidth': const Lit('double.infinity'),
+                      'minHeight': const Lit('0'),
+                      'maxHeight': const Lit('double.infinity'),
+                      'child': markerW,
+                    },
+                  ),
+                },
+              ),
+            },
+          ),
+        ]),
+      },
+    );
   }
 
   /// A table (CSS 2.1 17, css-tables-3) as css_box's [TableBox]: each row
@@ -3976,7 +4229,8 @@ class Emitter {
   // ------------------------------------------------------------- controls
 
   bool _baselineAtBottom(Node n) {
-    if (n.tag == 'textarea') return true;
+    if (n.tag == 'textarea' || n.tag == 'progress' || n.tag == 'meter') return true;
+    if (n.tag == 'input' && const {'checkbox', 'radio', 'range', 'color'}.contains(_controlKind(n))) return true;
     final ox = n['overflow-x'] ?? n['overflow'], oy = n['overflow-y'] ?? n['overflow'];
     bool hides(String? o) => o != null && o != 'visible' && o != 'clip';
     return (hides(ox) || hides(oy)) && _display(n) == 'inline-block';
@@ -8100,9 +8354,45 @@ class Emitter {
     final key = c.named['key'];
     // Fuse `SizedBox(width: W, height: H, child: SvgPicture.string(svg, ...))` into
     // `SvgPicture.string(svg, width: W, height: H, ...)` when finite dimensions aren't already set.
-    // Never fuse both `width` and `height` when an explicit `fit` (`BoxFit.cover`/`fill`/etc.)
-    // is set: `vector_graphics`'s `VectorGraphic.build` overwrites `width` with
-    // `height * pictureAspect` whenever `height != null`, defeating `BoxFit.cover`/`fill`.
+    // `vector_graphics`'s `VectorGraphic.build` overwrites `width` with
+    // `height * pictureAspect` whenever `height != null`, so only fuse BOTH
+    // `width` and `height` when `fit == null` AND the SVG's natural aspect ratio
+    // matches `W / H` (otherwise keep `SizedBox` so tight constraints hold `W`).
+    bool svgAspectMatches(X svgPos, X wX, X hX) {
+      final w = _staticNum(wX), h = _staticNum(hX);
+      if (w == null || h == null || w <= 0 || h <= 0) return false;
+      if (svgPos is! Lit) return false;
+      String? markup;
+      for (final e in _svgs.entries) {
+        if (e.value == svgPos.code) {
+          markup = e.key;
+          break;
+        }
+      }
+      if (markup == null) return false;
+      final open = RegExp(r'<svg\b[^>]*>', caseSensitive: false).firstMatch(markup)?[0];
+      if (open == null) return false;
+      final vb = RegExp(r'''viewBox\s*=\s*["']([^"']+)["']''', caseSensitive: false).firstMatch(open)?[1];
+      double? natW, natH;
+      if (vb != null) {
+        final parts = vb.trim().split(RegExp(r'[\s,]+'));
+        if (parts.length == 4) {
+          natW = double.tryParse(parts[2]);
+          natH = double.tryParse(parts[3]);
+        }
+      }
+      if (natW == null || natH == null || natW <= 0 || natH <= 0) {
+        final wm = RegExp(r'''\bwidth\s*=\s*["']([0-9.]+)(?:px)?["']''', caseSensitive: false).firstMatch(open)?[1];
+        final hm = RegExp(r'''\bheight\s*=\s*["']([0-9.]+)(?:px)?["']''', caseSensitive: false).firstMatch(open)?[1];
+        natW = wm == null ? null : double.tryParse(wm);
+        natH = hm == null ? null : double.tryParse(hm);
+      }
+      if (natW == null || natH == null || natW <= 0 || natH <= 0) return false;
+      final natAspect = natW / natH;
+      final boxAspect = w / h;
+      return (boxAspect - natAspect).abs() / natAspect <= 0.005;
+    }
+
     if (c.name == 'SizedBox' &&
         (c.named['width'] != null || c.named['height'] != null) &&
         c.named.keys.every((k) => k == 'width' || k == 'height' || k == 'child' || k == 'key') &&
@@ -8110,7 +8400,9 @@ class Emitter {
         inner.pos.length == 1 &&
         inner.named['width'] == null &&
         inner.named['height'] == null &&
-        (inner.named['fit'] == null || c.named['width'] == null || c.named['height'] == null)) {
+        (c.named['width'] == null ||
+            c.named['height'] == null ||
+            (inner.named['fit'] == null && svgAspectMatches(inner.pos.first, c.named['width']!, c.named['height']!)))) {
       return Call(
         'SvgPicture.string',
         pos: inner.pos,

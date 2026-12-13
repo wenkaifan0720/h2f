@@ -80,11 +80,55 @@ extension _Inline on Emitter {
     Node parentNode,
   ) {
     final out = <X>[];
+    final ws = t['white-space'] ?? 'normal';
+    final canWrap = ws != 'nowrap' && ws != 'pre' && t['text-wrap-mode'] != 'nowrap';
+    var prevWasAtom = false;
+    var prevEndedBreakOrOpen = true;
+    bool isOpenOrSpace(String s) {
+      if (s.isEmpty) return true;
+      final last = s.runes.last;
+      return last == 0x20 ||
+          last == 0x09 ||
+          last == 0x0A ||
+          last == 0x0D ||
+          last == 0x00A0 ||
+          last == 0x200B ||
+          last == 0x28 || // (
+          last == 0x5B || // [
+          last == 0x7B || // {
+          last == 0x201C || // “
+          last == 0x2018; // ‘
+    }
+    bool isCloseOrSpace(String s) {
+      if (s.isEmpty) return true;
+      final first = s.runes.first;
+      return first == 0x20 ||
+          first == 0x09 ||
+          first == 0x0A ||
+          first == 0x0D ||
+          first == 0x00A0 ||
+          first == 0x200B ||
+          first == 0x29 || // )
+          first == 0x5D || // ]
+          first == 0x7D || // }
+          first == 0x2C || // ,
+          first == 0x2E || // .
+          first == 0x3A || // :
+          first == 0x3B || // ;
+          first == 0x21 || // !
+          first == 0x3F || // ?
+          first == 0x201D || // ”
+          first == 0x2019; // ’
+    }
     for (final k in kids) {
       if (k is Run) {
-        final text = spaces.run(k.text, t['white-space'] ?? 'normal');
+        final text = spaces.run(k.text, ws);
         if (text.isEmpty) continue;
         final shown = _transformText(text, t);
+        if (prevWasAtom && canWrap && !isCloseOrSpace(shown)) {
+          out.add(Call('InlineText', pos: [Lit(str(_Text._zwsp))]));
+        }
+        prevWasAtom = false;
         // An emoji presentation sequence is set in the emoji face
         // (_Text._pictured).
         for (final (part, pictured) in _Text._emojiParts(shown)) {
@@ -94,6 +138,7 @@ extension _Inline on Emitter {
           out.add(call);
           spaces.wrote(out, call, part);
         }
+        prevEndedBreakOrOpen = isOpenOrSpace(shown);
         continue;
       }
       final kn = k as Node;
@@ -101,6 +146,24 @@ extension _Inline on Emitter {
       if (kn.tag == 'br') {
         out.add(Call('InlineBreak'));
         spaces.lineStart();
+        prevWasAtom = false;
+        prevEndedBreakOrOpen = true;
+        continue;
+      }
+      if (kn.tag == 'wbr') {
+        out.add(Call('InlineText', pos: [Lit(str(_Text._zwsp))]));
+        prevWasAtom = false;
+        prevEndedBreakOrOpen = true;
+        continue;
+      }
+      if (kn.pseudo == 'marker' && kn.markerSymbol != null) {
+        final mkW = _buildMarkerWidget(parentNode, kn, outside: false);
+        if (mkW != null) {
+          spaces.content();
+          out.add(Call('InlineAtom', named: {'child': mkW, 'ownBaseline': const Lit('false')}));
+          prevWasAtom = true;
+          prevEndedBreakOrOpen = false;
+        }
         continue;
       }
       final va = _verticalAlign(kn, t);
@@ -111,6 +174,13 @@ extension _Inline on Emitter {
           kn.id != null &&
           (_toggles[kn.id]?.isNotEmpty ?? false);
       if (_atomic(kn) || inlineToggle) {
+        // CSS Text 3 §5.1 / UAX #14: soft wrap opportunity between text and an
+        // atomic inline (`inline-block`, `inline-flex`, `button`, `img`, `svg`).
+        // Adjacent atoms already get break opportunities from `InlineFlow`'s
+        // `_breakBetweenAtomics()`, so skip emitting a synthetic `\u200B` there.
+        if (canWrap && out.isNotEmpty && !prevEndedBreakOrOpen && !prevWasAtom) {
+          out.add(Call('InlineText', pos: [Lit(str(_Text._zwsp))]));
+        }
         final m = Edges(
           _pxOf(kn, 'margin-left'),
           _pxOf(kn, 'margin-top'),
@@ -152,8 +222,16 @@ extension _Inline on Emitter {
             },
           ),
         );
+        prevWasAtom = true;
+        prevEndedBreakOrOpen = false;
         continue;
       }
+      if (prevWasAtom && canWrap) {
+        final txt = Emitter._textOf(kn);
+        if (!isCloseOrSpace(txt)) out.add(Call('InlineText', pos: [Lit(str(_Text._zwsp))]));
+      }
+      prevWasAtom = false;
+      prevEndedBreakOrOpen = isOpenOrSpace(Emitter._textOf(kn));
       stats.elements++;
       final kt = kn.text ?? t;
       final kStyle = _textStyle(kt, emoji: emoji, parent: t, node: kn, parentNode: parentNode);
@@ -1203,7 +1281,21 @@ extension _Inline on Emitter {
     return (exact || diff.abs() >= 0.68) ? (blink - native.round()).toDouble() : 0;
   }
 
-  bool _needsCssBaseline(Map<String, String> t) => _cssBaselineOffset(t) != 0;
+  bool _needsCssBaseline(Map<String, String> t, {bool onBaseline = false}) {
+    if (_cssBaselineOffset(t) != 0) return true;
+    if (!onBaseline) return false;
+    final face = _face(t);
+    final m = face == null ? null : fontMetrics(face.file);
+    if (m == null || face == null) return false;
+    final size = px(t['font-size']) ?? 16;
+    final k = size / m.upem;
+    final (a, d, _, _) = _fontBox(t);
+    final line = _lineHeightPx(t);
+    final explicit = (t['line-height'] ?? 'normal') != 'normal' || _needsNormalHeight(face, size);
+    final native = explicit ? (line + (m.ascent + m.descent) * k) / 2 : (m.ascent + m.lineGap / 2) * k;
+    final blink = a + ((line - a - d) / 2).floor();
+    return (blink - native).abs() >= 0.35;
+  }
 }
 
 /// White space in one inline formatting context as css-text-3 4.1.1

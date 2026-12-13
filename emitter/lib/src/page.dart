@@ -454,6 +454,9 @@ class Node extends Kid {
     this.starting,
     this.control,
     this.placeholder,
+    this.marker,
+    this.markerPosition,
+    this.markerSymbol,
     this.fileButton,
     this.hookAttrs = const {},
     this.natural,
@@ -531,6 +534,12 @@ class Node extends Kid {
     if (((j['pseudo'] as Map?) ?? const {})['placeholder'] case final Map<String, dynamic> p) {
       n.placeholder = Node.fromJson(p, n)..pseudo = 'placeholder';
     }
+    if (((j['pseudo'] as Map?) ?? const {})['marker'] case final Map<String, dynamic> m) {
+      n.marker = Node.fromJson(m, n)
+        ..pseudo = 'marker'
+        ..markerPosition = str(m['position']) ?? 'outside'
+        ..markerSymbol = str(m['symbol']);
+    }
     if (((j['parts'] as Map?) ?? const {})['file-selector-button'] case final Map<String, dynamic> fb) {
       n.fileButton = Node(
         id: null,
@@ -591,6 +600,15 @@ class Node extends Kid {
 
   /// FORMAT v2: an input's `::placeholder`: its style, text and words.
   Node? placeholder;
+
+  /// FORMAT v2.5: a list item's `::marker` pseudo-element (`outside` or `inside`).
+  Node? marker;
+
+  /// `outside` or `inside` for a `::marker` pseudo-element.
+  String? markerPosition;
+
+  /// Symbol keyword (`disc`, `circle`, `square`, `disclosure-open`, `disclosure-closed`) for a `::marker`.
+  String? markerSymbol;
 
   /// FORMAT v2: a file input's `::file-selector-button` part style & text.
   Node? fileButton;
@@ -838,7 +856,10 @@ class Node extends Kid {
     natural: natural ?? this.natural,
     slotExpr: slotExpr,
     slotLoop: slotLoop,
-  )..pseudo = pseudo;
+  )
+    ..pseudo = pseudo
+    ..markerPosition = markerPosition
+    ..markerSymbol = markerSymbol;
 
   String? _contentIn(String key, [Map<String, StyleDiff> extra = const {}]) {
     if (states.isEmpty && extra.isEmpty) return null;
@@ -915,6 +936,25 @@ class Node extends Kid {
         ..active = [...phBase.active, key]
         ..frame = phBase.frame;
     }
+    if (marker != null) {
+      final mkBase = base.marker ?? marker!;
+      final mkBand = mkBase.bandAt(width);
+      final mkExtra = mkBand?.states ?? const <String, StyleDiff>{};
+      final (ms, mt) = mkBase._overlaid(key, {...mkBase.style}, mkBase.text, mkExtra, n);
+      final mk = mkBase._copy(
+        n,
+        ms,
+        mt,
+        mkBase._svgIn(key, mkBase.svg, mkExtra),
+        mkBase._attrsIn(key, mkBase.attrs, mkExtra),
+      )
+        ..active = [...mkBase.active, key]
+        ..frame = mkBase.frame;
+      for (final k in mkBase.kids) {
+        mk.kids.add(k);
+      }
+      n.marker = mk;
+    }
     return n;
   }
 
@@ -931,6 +971,7 @@ class Node extends Kid {
         ..active = active
         ..frame = frame;
       n.placeholder = placeholder?._overlayOnBand(key, width, n, baseBandById, hintIds);
+      n.marker = marker?._overlayOnBand(key, width, n, baseBandById, hintIds);
       for (final k in kids) {
         n.kids.add(k is Node ? k._overlayOnBand(key, width, n, baseBandById, hintIds) : k);
       }
@@ -971,6 +1012,25 @@ class Node extends Kid {
         ..active = [...phBase.active, key]
         ..frame = phBase.frame;
     }
+    if (marker != null) {
+      final mkBase = base.marker ?? marker!;
+      final mkBand = mkBase.bandAt(width);
+      final mkExtra = mkBand?.states ?? const <String, StyleDiff>{};
+      final (ms, mt) = mkBase._overlaid(key, {...mkBase.style}, mkBase.text, mkExtra, n);
+      final mk = mkBase._copy(
+        n,
+        ms,
+        mt,
+        mkBase._svgIn(key, mkBase.svg, mkExtra),
+        mkBase._attrsIn(key, mkBase.attrs, mkExtra),
+      )
+        ..active = [...mkBase.active, key]
+        ..frame = mkBase.frame;
+      for (final k in mkBase.kids) {
+        mk.kids.add(k);
+      }
+      n.marker = mk;
+    }
     if (nextContent != null) {
       for (final k in kids) {
         if (k is Node) n.kids.add(k._overlayOnBand(key, width, n, baseBandById, hintIds));
@@ -998,6 +1058,7 @@ class Node extends Kid {
       ..active = [...active, key]
       ..frame = frame;
     n.placeholder = placeholder?.inState(key, n);
+    n.marker = marker?.inState(key, n);
     if (nextContent != null) {
       for (final k in kids) {
         if (k is Node) n.kids.add(k.inState(key, n));
@@ -1030,6 +1091,7 @@ class Node extends Kid {
       ..active = active
       ..frame = mine ? keyframe : frame;
     n.placeholder = placeholder?.atFrame(target, keyframe, n);
+    n.marker = marker?.atFrame(target, keyframe, n);
     for (final k in kids) {
       n.kids.add(k is Node ? k.atFrame(target, keyframe, n) : k);
     }
@@ -1062,6 +1124,7 @@ class Node extends Kid {
       ..active = active
       ..frame = frame;
     n.placeholder = placeholder?.atWidth(width, n);
+    n.marker = marker?.atWidth(width, n);
     for (final k in kids) {
       n.kids.add(k is Node ? k.atWidth(width, n) : k);
     }
