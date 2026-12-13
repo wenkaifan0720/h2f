@@ -13882,17 +13882,41 @@ class _FocusStateState extends State<_FocusState> {
                     ..why = cur.why ?? peeled.why;
                 }
               }
-              // 2b) Collapse redundant nested IntrinsicWidth/IntrinsicHeight wrappers.
+              // 2b) Collapse redundant nested IntrinsicWidth/IntrinsicHeight wrappers
+              // and redundant IntrinsicWidth around naturally content-wide Text.
               if ((cur.name == 'IntrinsicWidth' || cur.name == 'IntrinsicHeight') &&
                   cur.pos.isEmpty &&
                   cur.named['key'] == null &&
                   cur.named.keys.every((k) => k == 'child') &&
                   peeled is Call &&
-                  peeled.name == cur.name &&
+                  peeled.named['key'] == null) {
+                if (peeled.name == cur.name && peeled.pos.isEmpty && peeled.named.keys.every((k) => k == 'child')) {
+                  return peeled;
+                }
+                if (cur.name == 'IntrinsicWidth' && (peeled.name == 'Text' || peeled.name == 'Text.rich')) {
+                  return peeled;
+                }
+              }
+              // 2c) Fuse redundant back-to-back ClipRect / ClipRRect wrappers
+              // (when no custom clipper is attached).
+              if ((cur.name == 'ClipRect' || cur.name == 'ClipRRect') &&
+                  cur.pos.isEmpty &&
+                  cur.named['clipper'] == null &&
+                  peeled is Call &&
                   peeled.pos.isEmpty &&
                   peeled.named['key'] == null &&
-                  peeled.named.keys.every((k) => k == 'child')) {
-                return peeled;
+                  peeled.named['clipper'] == null &&
+                  (peeled.name == 'ClipRect' || peeled.name == 'ClipRRect')) {
+                if (cur.name == 'ClipRect' && cur.named['key'] == null) {
+                  return peeled;
+                }
+                if (peeled.name == 'ClipRect' && peeled.named['child'] != null) {
+                  cur = Call(
+                    cur.name,
+                    named: {...cur.named, 'child': peeled.named['child']!},
+                    ctorConst: cur.ctorConst,
+                  )..why = cur.why ?? peeled.why;
+                }
               }
               // 3) Bottom-up Container fusion.
               for (var step = 0; step < 3; step++) {

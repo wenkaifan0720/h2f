@@ -149,7 +149,8 @@ extension _Text on Emitter {
       final va = k['vertical-align'] ?? 'baseline';
       if (!const {'baseline', 'top', 'middle', 'bottom', 'text-top', 'text-bottom'}.contains(va)) return null;
       final iw = _bb(k, 'width', horizontal: true);
-      if (iw != null && iw.keyword == null && iw.share != null) return null;
+      final fullWidthImg = !options.referenceOnly && k.tag == 'img' && _display(k) == 'inline' && _isFullWidthShare(k);
+      if (iw != null && iw.keyword == null && iw.share != null && !fullWidthImg) return null;
       // An auto-width `inline-block` with wrappable text needs CSS shrink-to-fit
       // (wrapping at available width); Flutter's IntrinsicWidth would lock its
       // minIntrinsicWidth to the unwrapped single-line width.
@@ -211,9 +212,13 @@ extension _Text on Emitter {
     if (atoms.length > 1 && align.$2 != 'CrossAxisAlignment.start') return null;
 
     X buildAtom(Node k) {
-      var child = _box(k, const Ctx(Parent.column));
+      final fullWidthImg = !options.referenceOnly && k.tag == 'img' && _display(k) == 'inline' && _isFullWidthShare(k);
+      var child = _box(
+        k,
+        fullWidthImg ? const Ctx(Parent.column, tightW: true, fillW: true) : const Ctx(Parent.column),
+      );
       final iw = _bb(k, 'width', horizontal: true);
-      if (!(iw?.isPx ?? false) && k.tag != 'svg' && k.tag != 'img' && !_contentWide(child)) {
+      if (!fullWidthImg && !(iw?.isPx ?? false) && k.tag != 'svg' && k.tag != 'img' && !_contentWide(child)) {
         child = Call('IntrinsicWidth', named: {'child': child});
       }
       var m = _marginEdges(k);
@@ -239,9 +244,13 @@ extension _Text on Emitter {
     }
 
     if (atoms.length == 1) {
+      final single = atoms.single;
+      if (!options.referenceOnly && single.tag == 'img' && _display(single) == 'inline' && _isFullWidthShare(single)) {
+        return buildAtom(single);
+      }
       return Call(
         'Align',
-        named: {'alignment': Lit(align.$1), 'heightFactor': const Lit('1'), 'child': buildAtom(atoms.single)},
+        named: {'alignment': Lit(align.$1), 'heightFactor': const Lit('1'), 'child': buildAtom(single)},
       );
     }
     return Call(

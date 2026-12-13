@@ -1172,12 +1172,10 @@ extension _Flex on Emitter {
         'widthFactor': inner.tightW ? null : const Lit('1'),
         'heightFactor': inner.tightH ? null : const Lit('1'),
         // The item is as wide as its text, as FlexLine lays it out.
-        'child': Call(
-          'IntrinsicWidth',
-          named: {
-            'child': _text(n, [kids.first as Run]),
-          },
-        ),
+        'child': () {
+          final txt = _text(n, [kids.first as Run]);
+          return (!options.referenceOnly && _contentWide(txt)) ? txt : Call('IntrinsicWidth', named: {'child': txt});
+        }(),
       },
     );
   }

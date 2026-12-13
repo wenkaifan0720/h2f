@@ -1474,11 +1474,40 @@ class Tokens {
       final e = _names.entries.elementAt(i);
       out.add('const ${e.value} = ${_first[e.key]!.value.render(true)};');
     }
+    // Hoist repeated common FontFeature lists inside tokens.dart when they
+    // appear at least twice across shared TextStyle tokens.
+    const featurePresets = <(String, String)>[
+      (
+        '_tabularZeroNoLigatures',
+        "[FontFeature('tnum'), FontFeature('zero', 0), FontFeature('liga', 0), FontFeature('clig', 0), FontFeature('calt', 0)]",
+      ),
+      (
+        '_tabularNoLigatures',
+        "[FontFeature('tnum'), FontFeature('liga', 0), FontFeature('clig', 0), FontFeature('calt', 0)]",
+      ),
+      (
+        '_noLigatures',
+        "[FontFeature('liga', 0), FontFeature('clig', 0), FontFeature('calt', 0)]",
+      ),
+    ];
+    final hoistedPresets = <String>[];
+    for (final (presetName, literal) in featurePresets) {
+      var hits = 0;
+      for (final d in out) {
+        if (d.contains(literal)) hits++;
+      }
+      if (hits >= 2) {
+        hoistedPresets.add('const $presetName = $literal;');
+        for (var i = 0; i < out.length; i++) {
+          out[i] = out[i].replaceAll(literal, presetName);
+        }
+      }
+    }
     final breakpoints = [
       if (_breakpoints.isNotEmpty) '/// The viewport widths the layout changes at.',
       for (final b in [..._breakpoints.keys]..sort()) 'const ${_breakpoints[b]} = $b;',
     ];
-    return [...breakpoints, ...out, ...responsive];
+    return [...breakpoints, ...hoistedPresets, ...out, ...responsive];
   }
 }
 

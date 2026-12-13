@@ -1135,15 +1135,26 @@ extension _Flow on Emitter {
       children.add(_wrapSlotLoop(kn, item));
       if (autoBottom) children.add(Call('Spacer'));
     }
+    final singleMatchesH = !options.referenceOnly &&
+        tightH &&
+        kids.length == 1 &&
+        kids.single is Node &&
+        () {
+          final kn = kids.single as Node;
+          final nh = _bb(n, 'height', horizontal: false);
+          final kh = _bb(kn, 'height', horizontal: false);
+          if (nh == null || !nh.isPx || kh == null || !kh.isPx) return false;
+          final nRoomH = nh.px - (_padding(n) + _border(n)).v;
+          return (kh.px - nRoomH).abs() <= 0.01 && _pxOf(kn, 'margin-top') == 0 && _pxOf(kn, 'margin-bottom') == 0;
+        }();
     if (!options.referenceOnly &&
         !reverse &&
         children.length == 1 &&
         children.single is! ForX &&
         stretch &&
         !aligned &&
-        !tightH &&
-        _contentTall(n, flex: true) &&
-        justify == 'MainAxisAlignment.start') {
+        justify == 'MainAxisAlignment.start' &&
+        ((!tightH && _contentTall(n, flex: true)) || singleMatchesH)) {
       return children.single;
     }
     X col = Call(
@@ -1624,7 +1635,7 @@ extension _Flow on Emitter {
                 (k.tag == 'svg' ? _svgAttrSize(k, attrsOnly: true).$1 != null : _natural[k]?.$1 != null)));
     final pW = (k.parent == null || identical(k.parent, page.root)) ? null : _bb(k.parent!, 'width', horizontal: true);
     final pRoomW = pW != null && pW.isPx ? pW.px - (_padding(k.parent!) + _border(k.parent!)).h : null;
-    final matchesParentW = tightH &&
+    final matchesParentW = (tightH || !options.referenceOnly) &&
         !centred &&
         !(maxW != null && maxW.isFixed) &&
         w != null &&
