@@ -48,7 +48,7 @@ extension _Grid on Emitter {
     // Tracks paints its children by [_paintLevel], ties in the order given
     // (CSS 2.1 Appendix E), and places only those in the flow.
     final children = <X>[];
-    final later = [...outOfFlow]..sort((a, b) => _order[a]!.compareTo(_order[b]!));
+    final later = [...outOfFlow]..sort((a, b) => _orderOf(a).compareTo(_orderOf(b)));
     var next = 0;
     for (final k in _inFlow(n)) {
       if (k is Run) {
@@ -62,7 +62,7 @@ extension _Grid on Emitter {
         }
         continue;
       }
-      while (next < later.length && _order[later[next]]! < _order[k as Node]!) {
+      while (next < later.length && _orderOf(later[next]) < _orderOf(k as Node)) {
         children.add(_trackCell(later[next++], areas, grid: n, positionedIn: pad));
       }
       children.add(_trackCell(k as Node, areas, grid: n));

@@ -282,10 +282,62 @@ class Emitter {
        _rasterFiles = rasterFiles ?? {},
        _svgFiles = svgFiles ?? {},
        _pictureFiles = pictureFiles ?? {},
-       _labelForIdsGiven = labelForIds {
+       _labelForIdsGiven = labelForIds,
+       _byIdPatch = null,
+       _byIdBase = null,
+       _hasFloatsGiven = null,
+       _orderGiven = null,
+       _orderPatch = null {
     _containingBlocks();
   }
 
+  Emitter._forPatch(
+    Emitter ref,
+    this._byIdPatch,
+    Set<String> dirtyBoxes, {
+    required Map<Node, Node> oldToNew,
+    required Map<Node, int> this._orderPatch,
+  }) : page = ref.page,
+       tokens = ref.tokens,
+       options = ref.options,
+       screenClass = ref.screenClass,
+       fileName = ref.fileName,
+       _svgs = ref._svgs,
+       _originGiven = ref._origin,
+       _screenVarsGiven = ref.screenVars,
+       hintDirtyIds = null,
+       _rasterFiles = ref._rasterFiles,
+       _svgFiles = ref._svgFiles,
+       _pictureFiles = ref._pictureFiles,
+       _labelForIdsGiven = ref._labelForIds,
+       _byIdBase = ref._byId,
+       _hasFloatsGiven = ref._hasFloats,
+       _orderGiven = ref._order {
+    _isFrameRoot = ref._isFrameRoot;
+    _svgRefCache = ref._svgRefCache;
+    _bandCaches = ref._bandCaches;
+    _reuseBoxes = ref._recordBoxes ?? ref._reuseBoxes;
+    _textBase = ref._textBase;
+    _cascadePlan = ref._cascadePlan;
+    _dirtyBoxes = dirtyBoxes;
+    if (ref._collapsedCells.isNotEmpty) _collapsedCells.addAll(ref._collapsedCells);
+    if (_canvasLayers[ref] case final c?) _canvasLayers[this] = c;
+    if (_paintsOf[ref] case final p?) _paintsOf[this] = p;
+    if (_quietOf[ref] case final q?) _quietOf[this] = q;
+    if (_transformsOf[ref] case final t?) _transformsOf[this] = t;
+    if (_everyOf[ref] case final e?) _everyOf[this] = e;
+    for (final entry in oldToNew.entries) {
+      if (ref._absAt[entry.key] case final list?) {
+        _absAt[entry.value] = [for (final a in list) oldToNew[a] ?? a];
+      }
+    }
+  }
+
+  final Map<String, Node>? _byIdPatch;
+  final Map<String, Node>? _byIdBase;
+  final bool? _hasFloatsGiven;
+  final Map<Node, int>? _orderGiven;
+  final Map<Node, int>? _orderPatch;
   final Map<String, Node>? _originGiven;
   final ScreenVars? _screenVarsGiven;
   final Set<String>? hintDirtyIds;
@@ -301,12 +353,12 @@ class Emitter {
       };
 
   final Page page;
-  late final _elements = page.elements.toList();
+  late final List<Node> _elements = page.elements;
   final Tokens tokens;
   late final ScreenVars screenVars = _screenVarsGiven ?? _buildScreenVars();
   final Options options;
   final stats = Stats();
-  late final _hasFloats = _elements.any((n) => (n['float'] ?? 'none') != 'none');
+  late final bool _hasFloats = _hasFloatsGiven ?? _elements.any((n) => (n['float'] ?? 'none') != 'none');
   final Map<Node, List<Node>> _absAt = {};
   final Map<Node, String> _displays = {};
   final Set<String> pictureIds = {};
@@ -522,7 +574,7 @@ class Emitter {
         final keys = candidates == null ? e.style.keys : candidates[e.id] ?? const <String>{};
         for (final key in keys) {
           final value = e.style[key];
-          if (value != null && value.contains('ch') && RegExp(r'\dch\b').hasMatch(value)) {
+          if (value != null && value.contains('ch') && _chUnitRx.hasMatch(value)) {
             e.style[key] = _resolveCh(e, value);
           }
         }
@@ -541,7 +593,12 @@ class Emitter {
     if (_recordBoxes case final record?) {
       final previous = _reuseBoxes;
       if (previous != null) {
-        record.boxes.addEntries(previous.boxes.entries.where((e) => !_dirtyBoxes.contains(e.key.$1)));
+        for (final e in previous.boxes.entries) {
+          if (!_dirtyBoxes.contains(e.key.$1)) {
+            record.boxes[e.key] = e.value;
+            record.recordBoxEntry(e.key.$1, e.value);
+          }
+        }
       }
     }
     final hasSticky = _elements.any((e) => e['position'] == 'sticky' && !_hidden(e));
@@ -637,7 +694,11 @@ class Emitter {
       );
     }
     _tree = _canvas(rootScroll);
+    _recordBoxes?.rootTree = _tree;
   }
+
+  static final _chUnitRx = RegExp(r'\dch\b');
+  static final _skelNumRx = RegExp(r'\d+(\.\d+)?');
 
   bool _isFrameRoot = false;
   List<X>? _liftedRootFixed;
@@ -1642,7 +1703,13 @@ class Emitter {
   /// parent adds what places it (FlexCell, Positioned, Expanded).
   X _box(Node n, Ctx ctx, {bool frame = false}) {
     if (_bandCaches == null) return _buildBox(n, ctx, frame);
-    return _cachedBox(n, (ctx.parent, ctx.tightW, ctx.tightH, ctx.fillW, frame), () => _buildBox(n, ctx, frame));
+    return _cachedBox(
+      n,
+      (ctx.parent, ctx.tightW, ctx.tightH, ctx.fillW, frame),
+      () => _buildBox(n, ctx, frame),
+      boxCtx: ctx,
+      boxFrame: frame,
+    );
   }
 
   X _buildBox(Node n, Ctx ctx, bool frame) {
@@ -1923,7 +1990,7 @@ class Emitter {
           final sorted = [...abs]
             ..sort((a, b) {
               final z = _z(a).compareTo(_z(b));
-              return z != 0 ? z : _order[a]!.compareTo(_order[b]!);
+              return z != 0 ? z : _orderOf(a).compareTo(_orderOf(b));
             });
           // `position: fixed` is placed in the viewport (CSS 2.1 10.1), which
           // at no scroll is the top of the page, as wide and as tall as the
@@ -2506,7 +2573,8 @@ class Emitter {
 
   int _z(Node n) => int.tryParse(n['z-index'] ?? '') ?? 0;
 
-  late final Map<Node, int> _order = {for (final (i, e) in _elements.indexed) e: i};
+  late final Map<Node, int> _order = _orderGiven ?? {for (final (i, e) in _elements.indexed) e: i};
+  int _orderOf(Node n) => _orderPatch?[n] ?? _order[n]!;
 
   /// Whether [a], placed in [n] at `z-index` auto or 0, paints under the
   /// box's flow. CSS paints positioned boxes of one level in tree order
@@ -2522,8 +2590,8 @@ class Emitter {
       (k) => !_isAbs(k) && k['display'] != 'none' && !(tagHooks.contains(k.tag) && k.tag != 'tab-bar'),
     );
     if (flow.isEmpty) return false;
-    final at = _order[a]!;
-    return flow.every((k) => const {'relative', 'sticky'}.contains(k['position']) && _order[k]! > at);
+    final at = _orderOf(a);
+    return flow.every((k) => const {'relative', 'sticky'}.contains(k['position']) && _orderOf(k) > at);
   }
 
   static const _transformKeys = ['translate', 'rotate', 'scale', 'transform'];
@@ -4320,13 +4388,368 @@ class Emitter {
     }
 
     // atWidth, inState and atFrame use projected nodes. If projection changes
-    // token hints, use a projected reference at the original width too. The
-    // remaining bands are already projections. A small local overlay avoids
-    // reopening or closing a whole dialog for every later state.
-    var needsProjectedBase = _elements.any((n) => n.vars.isNotEmpty);
+    // token hints, use a projected reference at the original width too. Under
+    // sourceOnly token hints are unused, so the pristine base cache is reused
+    // directly without polluting every later key with local dirty IDs.
+    var needsProjectedBase = !tokens.sourceOnly && _elements.any((n) => n.vars.isNotEmpty);
     final local = needsProjectedBase ? _smallestLocalState(keys, component) : null;
     Set<String> projectedBaseDirtyIds = const {};
     final svgRefs = _svgRefTargets();
+
+    X? tryPatchBand(
+      String key,
+      int bandWidth,
+      _BoxCache? reuse,
+      Map<String, Node> bandBaseById,
+      Set<String> effHints,
+      X? expectedTextBase,
+    ) {
+      if (!tokens.sourceOnly || reuse == null || reuse.rootTree == null || !reuse.indexed || reuse.reference._hasFloats) {
+        return null;
+      }
+      if (!identical(reuse.reference._textBase, expectedTextBase)) return null;
+      final ref = reuse.reference;
+      final changedIds = <String>{};
+      final patchTargets = <String, Node>{};
+      final dirtyDescIds = <String>{};
+      for (final id in effHints) {
+        final old = ref._byId[id];
+        if (old == null) return null;
+        final baseNode = bandBaseById[id] ?? old;
+        if (baseNode.hasContentChange(key, bandWidth)) return null;
+        final nextSelf = old.overlaySelfOnBand(key, bandWidth, old.parent, bandBaseById);
+        final same =
+            _BoxCache._mapsEqual(old.style, nextSelf.style) &&
+            _BoxCache._mapsEqual(old.text, nextSelf.text) &&
+            _BoxCache._mapsEqual(old.attrs, nextSelf.attrs) &&
+            _BoxCache._mapsEqual(old.vars, nextSelf.vars) &&
+            old.svg == nextSelf.svg &&
+            _BoxCache._mapsEqual(old.placeholder?.style, nextSelf.placeholder?.style) &&
+            _BoxCache._mapsEqual(old.placeholder?.text, nextSelf.placeholder?.text);
+        if (same) continue;
+        // Any change on a node that remains inside a `display: none` subtree
+        // both before and after this state has zero effect on the lowered tree.
+        if (old.tag != 'html' && old.tag != 'body' && old.tag != 'svg' && old['float'] == nextSelf['float']) {
+          var stillHidden = false;
+          for (Node? a = old; a != null; a = a.parent) {
+            if (ref._display(a) != 'none') continue;
+            final nextDisp = identical(a, old)
+                ? (nextSelf['display'] ?? ref._display(old))
+                : (a.id != null && effHints.contains(a.id)
+                      ? (a.overlaySelfOnBand(key, bandWidth, a.parent, bandBaseById)['display'] ?? ref._display(a))
+                      : 'none');
+            if (nextDisp == 'none') {
+              stillHidden = true;
+              break;
+            }
+          }
+          if (stillHidden) continue;
+        }
+        final match = reuse.localPatchTarget(old, nextSelf);
+        if (match == null) return null;
+        changedIds.add(id);
+        patchTargets[id] = match.target;
+        if (match.dirtyDescendants) dirtyDescIds.add(id);
+      }
+      if (changedIds.isEmpty) return reuse.rootTree!;
+
+      // Resolve each changed node to its enclosing lowered `_box` host:
+      // pseudo-elements (`::before`/`::after`), inline text spans, and flex
+      // shadow-lift candidates promote up to the nearest ancestor with a live
+      // `_box` entry.
+      final promotedIds = <String>{};
+      for (final id in changedIds) {
+        Node? cur = patchTargets[id] ?? ref._byId[id];
+        if (cur?.pseudo != null) cur = cur!.parent;
+        while (cur != null) {
+          final cid = cur.id;
+          if (cid != null && cur.tag != 'html' && cur.tag != 'body') {
+            final entries = reuse.boxEntriesById[cid];
+            if (entries != null &&
+                entries.isNotEmpty &&
+                entries.every(
+                  (saved) =>
+                      saved.boxCtx != null &&
+                      (identical(saved.tree, reuse.rootTree) || reuse.parentMap.containsKey(saved.tree)),
+                )) {
+              promotedIds.add(cid);
+              break;
+            }
+          }
+          cur = cur.parent;
+        }
+        if (cur == null) return null;
+      }
+      final patchRoots = <String>[];
+      for (final id in promotedIds) {
+        var hasAnc = false;
+        for (var p = ref._byId[id]?.parent; p != null; p = p.parent) {
+          if (p.id != null && promotedIds.contains(p.id)) {
+            hasAnc = true;
+            break;
+          }
+        }
+        if (!hasAnc) patchRoots.add(id);
+      }
+
+      final rootEntries = <(String, List<_SavedBox>)>[
+        for (final rid in patchRoots) (rid, reuse.boxEntriesById[rid]!),
+      ];
+
+      // Build dirty set covering changedIds, any dirty-descendant subtrees, and
+      // their ancestors up to each patch root.
+      final dirtyIds = <String>{...changedIds, ...promotedIds};
+      void addDesc(Node n) {
+        if (n.id case final nid?) dirtyIds.add(nid);
+        for (final k in n.kids) {
+          if (k is Node) addDesc(k);
+        }
+      }
+
+      for (final id in dirtyDescIds) {
+        if (ref._byId[id] case final n?) addDesc(n);
+      }
+      for (final id in changedIds) {
+        for (var p = ref._byId[id]?.parent; p != null; p = p.parent) {
+          if (p.id case final pid?) {
+            dirtyIds.add(pid);
+            if (patchRoots.contains(pid)) break;
+          }
+        }
+      }
+
+      final replacements = Map<X, X>.identity();
+      final wasVp = (mathViewportWidth, mathViewportHeight);
+      mathViewportWidth = ref.page.width;
+      mathViewportHeight = ref.page.height;
+      try {
+        for (final (rid, entries) in rootEntries) {
+          final oldRoot = ref._byId[rid]!;
+          final patchedSubtree = oldRoot.overlaySubtreeOnBand(key, bandWidth, oldRoot.parent, bandBaseById, effHints);
+          final patchedById = <String, Node>{};
+          final oldToNew = Map<Node, Node>.identity();
+          final orderPatch = Map<Node, int>.identity();
+          void pairSub(Node o, Node n) {
+            oldToNew[o] = n;
+            orderPatch[n] = ref._orderOf(o);
+            if (n.id case final nid?) patchedById[nid] = n;
+            var oi = 0, ni = 0;
+            while (oi < o.kids.length && ni < n.kids.length) {
+              while (oi < o.kids.length && o.kids[oi] is! Node) {
+                oi++;
+              }
+              while (ni < n.kids.length && n.kids[ni] is! Node) {
+                ni++;
+              }
+              if (oi < o.kids.length && ni < n.kids.length) {
+                pairSub(o.kids[oi++] as Node, n.kids[ni++] as Node);
+              }
+            }
+          }
+
+          pairSub(oldRoot, patchedSubtree);
+          final patcher = Emitter._forPatch(ref, patchedById, dirtyIds, oldToNew: oldToNew, orderPatch: orderPatch);
+          final parent = oldRoot.parent;
+          final swapIdx = parent == null ? -1 : parent.kids.indexOf(oldRoot);
+          if (parent != null && swapIdx >= 0) parent.kids[swapIdx] = patchedSubtree;
+          try {
+            for (final saved in entries) {
+              _Flow._nestedFlows[patchedSubtree] = saved.boxNestedFlow;
+              _Flex._lifts[patchedSubtree] = saved.boxLifted;
+              _Positioned._inParentLayout[patchedSubtree] = saved.boxInParentLayout;
+              patcher._textBase = saved.boxTextBase;
+              replacements[saved.tree] = patcher._buildBox(patchedSubtree, saved.boxCtx!, saved.boxFrame);
+            }
+          } finally {
+            if (parent != null && swapIdx >= 0) parent.kids[swapIdx] = oldRoot;
+          }
+          _usesCssBox |= patcher._usesCssBox;
+          _usesPictures |= patcher._usesPictures;
+          usesTabBar |= patcher.usesTabBar;
+          _usesUi |= patcher._usesUi;
+          pictureIds.addAll(patcher.pictureIds);
+        }
+      } finally {
+        mathViewportWidth = wasVp.$1;
+        mathViewportHeight = wasVp.$2;
+      }
+      return reuse.patchTree(replacements);
+    }
+
+    X? tryPatchFrameBand(
+      String targetId,
+      Map<String, String> frameStyle,
+      _BoxCache? reuse,
+    ) {
+      if (!tokens.sourceOnly || reuse == null || reuse.rootTree == null || !reuse.indexed || reuse.reference._hasFloats) {
+        return null;
+      }
+      final ref = reuse.reference;
+      final old = ref._byId[targetId];
+      if (old == null) return null;
+      if (old.tag != 'html' &&
+          old.tag != 'body' &&
+          old.tag != 'svg' &&
+          (frameStyle['float'] == null || frameStyle['float'] == old['float'])) {
+        final parentHidden = old.parent != null && ref._hidden(old.parent!);
+        final selfStillHidden = ref._display(old) == 'none' && (frameStyle['display'] ?? 'none') == 'none';
+        if (parentHidden || selfStillHidden) return reuse.rootTree!;
+      }
+      final nextSelf = Node(
+        id: old.id,
+        tag: old.tag,
+        name: old.name,
+        attrs: old.attrs,
+        style: {...old.style, ...frameStyle},
+        vars: old.vars,
+        text: old.text,
+        svg: old.svg,
+        parent: old.parent,
+        ranges: old.ranges,
+        states: old.states,
+        starting: old.starting,
+        control: old.control,
+        hookAttrs: old.hookAttrs,
+        natural: old.natural,
+        slotExpr: old.slotExpr,
+        slotLoop: old.slotLoop,
+      )
+        ..pseudo = old.pseudo
+        ..active = old.active
+        ..frame = frameStyle
+        ..placeholder = old.placeholder;
+      final match = reuse.localPatchTarget(old, nextSelf);
+      if (match == null) return null;
+      final target = match.target;
+      Node? cur = target.pseudo != null ? target.parent : target;
+      String? patchRootId;
+      List<_SavedBox>? entries;
+      while (cur != null) {
+        final cid = cur.id;
+        if (cid != null && cur.tag != 'html' && cur.tag != 'body') {
+          final cand = reuse.boxEntriesById[cid];
+          if (cand != null &&
+              cand.isNotEmpty &&
+              cand.every(
+                (saved) =>
+                    saved.boxCtx != null &&
+                    (identical(saved.tree, reuse.rootTree) || reuse.parentMap.containsKey(saved.tree)),
+              )) {
+            patchRootId = cid;
+            entries = cand;
+            break;
+          }
+        }
+        cur = cur.parent;
+      }
+      if (patchRootId == null || entries == null) return null;
+      final oldRoot = ref._byId[patchRootId]!;
+      final patchedSubtree = oldRoot.atFrame(targetId, frameStyle, oldRoot.parent);
+      final patchedById = <String, Node>{};
+      final oldToNew = Map<Node, Node>.identity();
+      final orderPatch = Map<Node, int>.identity();
+      void pairSub(Node o, Node n) {
+        oldToNew[o] = n;
+        orderPatch[n] = ref._orderOf(o);
+        if (n.id case final nid?) patchedById[nid] = n;
+        var oi = 0, ni = 0;
+        while (oi < o.kids.length && ni < n.kids.length) {
+          while (oi < o.kids.length && o.kids[oi] is! Node) {
+            oi++;
+          }
+          while (ni < n.kids.length && n.kids[ni] is! Node) {
+            ni++;
+          }
+          if (oi < o.kids.length && ni < n.kids.length) {
+            pairSub(o.kids[oi++] as Node, n.kids[ni++] as Node);
+          }
+        }
+      }
+
+      pairSub(oldRoot, patchedSubtree);
+      final dirtyIds = <String>{targetId, patchRootId};
+      if (match.dirtyDescendants) {
+        void addDesc(Node n) {
+          if (n.id case final nid?) dirtyIds.add(nid);
+          for (final k in n.kids) {
+            if (k is Node) addDesc(k);
+          }
+        }
+
+        addDesc(old);
+      }
+      for (var p = old.parent; p != null; p = p.parent) {
+        if (p.id case final pid?) {
+          dirtyIds.add(pid);
+          if (pid == patchRootId) break;
+        }
+      }
+      final patcher = Emitter._forPatch(ref, patchedById, dirtyIds, oldToNew: oldToNew, orderPatch: orderPatch);
+      final replacements = Map<X, X>.identity();
+      final wasVp = (mathViewportWidth, mathViewportHeight);
+      mathViewportWidth = ref.page.width;
+      mathViewportHeight = ref.page.height;
+      final parent = oldRoot.parent;
+      final swapIdx = parent == null ? -1 : parent.kids.indexOf(oldRoot);
+      if (parent != null && swapIdx >= 0) parent.kids[swapIdx] = patchedSubtree;
+      try {
+        for (final saved in entries) {
+          _Flow._nestedFlows[patchedSubtree] = saved.boxNestedFlow;
+          _Flex._lifts[patchedSubtree] = saved.boxLifted;
+          _Positioned._inParentLayout[patchedSubtree] = saved.boxInParentLayout;
+          patcher._textBase = saved.boxTextBase;
+          replacements[saved.tree] = patcher._buildBox(patchedSubtree, saved.boxCtx!, saved.boxFrame);
+        }
+      } finally {
+        if (parent != null && swapIdx >= 0) parent.kids[swapIdx] = oldRoot;
+        mathViewportWidth = wasVp.$1;
+        mathViewportHeight = wasVp.$2;
+      }
+      _usesCssBox |= patcher._usesCssBox;
+      _usesPictures |= patcher._usesPictures;
+      usesTabBar |= patcher.usesTabBar;
+      _usesUi |= patcher._usesUi;
+      pictureIds.addAll(patcher.pictureIds);
+      return reuse.patchTree(replacements);
+    }
+
+    X lowerSingleBandFallback(
+      Page bp,
+      _LoweringCache? cache,
+      _BoxCache? previous,
+      Set<String>? effHints,
+      Call? expectedTextBase,
+      bool hasSvgDefChange,
+    ) {
+      final v = Emitter(
+        bp,
+        tokens,
+        options: options,
+        svgs: _svgs,
+        origin: _origin,
+        screenVars: screenVars,
+        hintDirtyIds: effHints,
+        rasterFiles: _rasterFiles,
+        svgFiles: _svgFiles,
+        pictureFiles: _pictureFiles,
+        labelForIds: _labelForIds,
+      )
+        .._svgRefCache = hasSvgDefChange ? null : svgRefs
+        .._bandCaches = cache
+        .._reuseBoxes = previous
+        .._recordBoxes = null
+        .._textBase = expectedTextBase
+        .._cascadePlan = _cascadePlan
+        .._lowerTree();
+      _usesCssBox |= v._usesCssBox;
+      _usesPictures |= v._usesPictures;
+      usesTabBar |= v.usesTabBar;
+      _usesUi |= v._usesUi;
+      _usesStates |= v._usesStates;
+      pictureIds.addAll(v.pictureIds);
+      return v._tree!;
+    }
+
     X lowered(
       Page p, {
       String? key,
@@ -4457,6 +4880,10 @@ class Emitter {
       }
     }
 
+    // Reuse the merged tree whenever every band resolves to its exact base tree.
+    X? sharedMergedTree;
+    final prefixMergedTrees = <String, X>{};
+
     for (final k in keys) {
       final isCapture = k == component || prefixRevealers.contains(k);
       final parts = k.contains(' ') ? k.split(' ') : const <String>[];
@@ -4469,7 +4896,10 @@ class Emitter {
           prefixKey == null &&
           (k == local || (needsProjectedBase && !useShared && !k.startsWith('scheme:') && !k.contains(' ')));
       if (isCapture || isProject) {
-        trees.add(lowered(page.inState(k), key: k));
+        final t = lowered(page.inState(k), key: k);
+        if (k == component) sharedMergedTree = t;
+        if (prefixRevealers.contains(k)) prefixMergedTrees[k] = t;
+        trees.add(t);
       } else {
         final skipPart = useShared ? component : prefixKey;
         final delta = deltaIdsFor(k, skipPart: skipPart);
@@ -4479,21 +4909,165 @@ class Emitter {
         final refBands = useShared
             ? sharedOtherBands!
             : (prefixKey != null ? prefixOtherBands[prefixKey]! : baseOtherBands);
-        final p = page.overlayStateOnBand(k, -1, refBase, baseBandById[-1]!, delta);
-        final bPages = bands.length > 1
-            ? {
-                for (final e in refBands.entries)
-                  e.key: page.overlayStateOnBand(k, e.key, e.value, baseBandById[e.key]!, delta),
+        final refMergedTree = useShared
+            ? sharedMergedTree
+            : (prefixKey != null ? prefixMergedTrees[prefixKey] : trees.first);
+        final cache = prefixKey != null && prefixCaches[prefixKey] != null
+            ? prefixCaches[prefixKey]!
+            : (useShared ? (shared ?? _bandCaches) : _bandCaches);
+        final effHints = (!useShared && prefixKey == null && projectedBaseDirtyIds.isNotEmpty)
+            ? {...delta, ...projectedBaseDirtyIds}
+            : delta;
+        final isDarkKey = k == 'scheme:dark' || k.split(' ').contains('scheme:dark');
+        final expectedTextBase = (isDarkKey ? _textBaseDark : null) ?? _textBase;
+        final hasSvgDefChange = effHints.any((id) {
+          final orig = _byId[id];
+          return orig != null &&
+              orig.states.values.any((d) => d.svg != null && (d.svg!.contains('<symbol') || d.svg!.contains('<defs')));
+        });
+
+        X? patchedMerged;
+        if (!hasSvgDefChange && cache != null) {
+          final baseBoxCache = cache.bands[refBase.width];
+          final basePatched = tryPatchBand(k, -1, baseBoxCache, baseBandById[-1]!, effHints, expectedTextBase);
+          if (bands.length <= 1) {
+            patchedMerged = basePatched;
+          } else {
+            // Hybrid per-band patching: reuse fast local patches for every band
+            // that qualifies and fall back to single-band lowering only for
+            // bands that actually have layout/structural changes.
+            final bandTrees = <X>[];
+            var allUnchanged = refMergedTree != null;
+            final baseBandIdx = bands.lastIndexWhere((b) => b <= refBase.width);
+            for (final (bi, from) in bands.indexed) {
+              if (bi == baseBandIdx) {
+                final bt =
+                    basePatched ??
+                    lowerSingleBandFallback(
+                      page.overlayStateOnBand(k, -1, refBase, baseBandById[-1]!, delta),
+                      cache,
+                      baseBoxCache,
+                      effHints,
+                      expectedTextBase,
+                      hasSvgDefChange,
+                    );
+                if (allUnchanged && !identical(bt, baseBoxCache?.rootTree)) allUnchanged = false;
+                bandTrees.add(bt);
+                continue;
               }
-            : const <int, Page>{};
-        trees.add(lowered(p, key: k, bandPages: bPages, hintIds: delta, prefixKey: prefixKey));
+              final bCache = cache.bands[from.toDouble()];
+              final bp = tryPatchBand(k, from, bCache, baseBandById[from]!, effHints, expectedTextBase);
+              final bt =
+                  bp ??
+                  lowerSingleBandFallback(
+                    page.overlayStateOnBand(k, from, refBands[from]!, baseBandById[from]!, delta),
+                    cache,
+                    bCache ?? baseBoxCache,
+                    effHints,
+                    expectedTextBase,
+                    hasSvgDefChange,
+                  );
+              if (allUnchanged && !identical(bt, bCache?.rootTree)) allUnchanged = false;
+              bandTrees.add(bt);
+            }
+            if (allUnchanged) {
+              patchedMerged = refMergedTree;
+            } else {
+              final prevCaches = _bandCaches;
+              final prevRecord = _recordBoxes;
+              final prevBandStarts = _bandStarts;
+              final prevBaseBand = _baseBand;
+              _bandCaches = cache;
+              _recordBoxes = null;
+              _bandStarts = bands;
+              _baseBand = baseBandIdx;
+              _mergingBands = true;
+              try {
+                patchedMerged = _fitMerged(_mergeAll(bandTrees));
+              } finally {
+                _mergingBands = false;
+                _bandCaches = prevCaches;
+                _recordBoxes = prevRecord;
+                _bandStarts = prevBandStarts;
+                _baseBand = prevBaseBand;
+              }
+            }
+          }
+        }
+        if (patchedMerged != null) {
+          trees.add(patchedMerged);
+        } else {
+          final p = page.overlayStateOnBand(k, -1, refBase, baseBandById[-1]!, delta);
+          final bPages = bands.length > 1
+              ? {
+                  for (final e in refBands.entries)
+                    e.key: page.overlayStateOnBand(k, e.key, e.value, baseBandById[e.key]!, delta),
+                }
+              : const <int, Page>{};
+          trees.add(lowered(p, key: k, bandPages: bPages, hintIds: delta, prefixKey: prefixKey));
+        }
       }
       groups.add(_Group(k, anim: false));
     }
     for (final (id, tracks) in anims) {
       for (final t in tracks) {
         for (final (offset, style, easing) in t.frames) {
-          trees.add(lowered(page.atFrame(id, style)));
+          X? patchedFrame;
+          if (_bandCaches != null) {
+            final baseBandIdx = bands.lastIndexWhere((b) => b <= page.width);
+            final baseBoxCache = _bandCaches!.bands[page.width];
+            final basePatched = tryPatchFrameBand(id, style, baseBoxCache);
+            if (bands.length <= 1) {
+              patchedFrame = basePatched;
+            } else if (basePatched != null) {
+              final bandTrees = <X>[];
+              var ok = true;
+              var allUnchanged = identical(basePatched, baseBoxCache?.rootTree);
+              for (final (bi, from) in bands.indexed) {
+                if (bi == baseBandIdx) {
+                  bandTrees.add(basePatched);
+                  continue;
+                }
+                final bCache = _bandCaches!.bands[from.toDouble()];
+                final bp = tryPatchFrameBand(id, style, bCache);
+                if (bp == null) {
+                  ok = false;
+                  break;
+                }
+                if (allUnchanged && !identical(bp, bCache?.rootTree)) allUnchanged = false;
+                bandTrees.add(bp);
+              }
+              if (ok) {
+                if (allUnchanged) {
+                  patchedFrame = trees.first;
+                } else {
+                  final prevRecord = _recordBoxes;
+                  final prevBandStarts = _bandStarts;
+                  final prevBaseBand = _baseBand;
+                  _recordBoxes = null;
+                  _bandStarts = bands;
+                  _baseBand = baseBandIdx;
+                  _mergingBands = true;
+                  try {
+                    patchedFrame = _fitMerged(_mergeAll(bandTrees));
+                  } finally {
+                    _mergingBands = false;
+                    _recordBoxes = prevRecord;
+                    _bandStarts = prevBandStarts;
+                    _baseBand = prevBaseBand;
+                  }
+                }
+              }
+            }
+          }
+          if (patchedFrame != null) {
+            trees.add(patchedFrame);
+          } else {
+            final bPages = bands.length > 1
+                ? {for (final e in baseOtherBands.entries) e.key: e.value.atFrame(id, style)}
+                : const <int, Page>{};
+            trees.add(lowered(page.atFrame(id, style), bandPages: bPages, hintIds: {id}));
+          }
           groups.add(_Group('anim:$id', anim: true, track: t.property, offset: offset, easing: easing));
         }
       }
@@ -4700,10 +5274,15 @@ class Emitter {
     return screenVars.uniqueThemedColorByPair[(la, da)];
   }
 
-  late final Map<String, Node> _byId = {
-    for (final e in _elements)
-      if (e.id != null) e.id!: e,
-  };
+  late final Map<String, Node> _byId = _byIdBase != null
+      ? {
+          ..._byIdBase,
+          ...?_byIdPatch,
+        }
+      : {
+          for (final e in _elements)
+            if (e.id != null) e.id!: e,
+        };
 
   /// The element whose entry under [key] a value in the merge's element
   /// comes from: one the key changes, in it or under it (an inline box is
@@ -8391,6 +8970,17 @@ class Emitter {
   /// One expression for [xs], the same thing over each band (null where it
   /// is not there).
   X _merge(List<X?> given) {
+    final first = given.first;
+    if (first != null) {
+      var allIdent = true;
+      for (var i = 1; i < given.length; i++) {
+        if (!identical(given[i], first)) {
+          allIdent = false;
+          break;
+        }
+      }
+      if (allIdent) return first;
+    }
     final cache = _bandCaches;
     final variants = _variants;
     if (variants != null && given.first != null) {
@@ -9948,7 +10538,10 @@ class Emitter {
     lap('fit');
     final preMemo = options.sourceShapeOnly ? Map<X, String>.identity() : null;
     final preDigest = options.sourceShapeOnly
-        ? {for (final r in _refs) r: _wholeTreeKey(r.body, memo: preMemo)}
+        ? {
+            for (final r in _refs)
+              if (r.extractable || r.forced) r: _wholeTreeKey(r.body, memo: preMemo),
+          }
         : null;
     _uniteByAttribute();
     lap('unite');
@@ -9973,6 +10566,7 @@ class Emitter {
     }
     final sigOf = Map<Ref, String>.identity();
     for (final (i, r) in _refs.indexed) {
+      if (!r.extractable && !r.forced) continue;
       final sig = StringBuffer();
       final leaves = <_Leaf>[];
       final names = <(X, String)>[];
@@ -9995,7 +10589,8 @@ class Emitter {
     // The order, and the words that name a class apart, are read from the
     // shape with its numbers left out, and from every instance of that: an
     // edit to a number moves no class and renames none.
-    String skeleton(String k) => k.replaceAll(RegExp(r'\d+(\.\d+)?'), '#');
+    final skelMemo = <String, String>{};
+    String skeleton(String k) => skelMemo[k] ??= k.replaceAll(_skelNumRx, '#');
     bool named(Ref r) {
       final id = _groupIdentity(r);
       return id != null && idNodes[id]!.length >= 2;
