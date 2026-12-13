@@ -14,7 +14,7 @@ extension _Inline on Emitter {
     final emoji = hasEmoji(kids);
     final style = _textStyle(t, emoji: emoji, node: n);
     final font = _inlineFont(t);
-    final face = _strutFace(t);
+    final face = _strutFace(t, node: n);
     final indent = px(t['text-indent']);
     final spaces = _Spaces();
     final flow = Call(
@@ -263,10 +263,11 @@ extension _Inline on Emitter {
   /// The face of [t]'s strut where the text style states its size and a
   /// line height that is the strut's ([_inlineFont]): InlineFlow reads them
   /// off the style. Null where the strut is stated.
-  X? _strutFace(Map<String, String> t) {
+  X? _strutFace(Map<String, String> t, {Node? node}) {
     final face = _faceMetrics(t);
-    final height = double.tryParse((_styleCall(t, false).named['height'] as Lit?)?.code ?? '');
+    final height = double.tryParse((_styleCall(t, false, node: node).named['height'] as Lit?)?.code ?? '');
     if (face == null || height == null) return null;
+    if (_fluidFontSize(node, t) != null) return face;
     final size = px(t['font-size']) ?? 16;
     final line = double.parse(_lineHeightPx(t).toStringAsFixed(4));
     // A rounded TextStyle.height can put a following box just above a
@@ -952,9 +953,61 @@ extension _Inline on Emitter {
     );
   }
 
+  /// If [node] (or the nearest ancestor declaring `font-size`) uses a viewport-
+  /// relative length such as `clamp(36px, 4.6vw, 62px)` whose evaluated px at
+  /// this band matches [t]'s `font-size`, return that [Len] so `TextStyle`
+  /// emits a continuous responsive expression instead of discrete band steps.
+  Len? _fluidFontSize(Node? node, Map<String, String> t) {
+    if (node == null) return null;
+    final targetPx = px(t['font-size']);
+    if (targetPx == null || targetPx <= 0) return null;
+    for (Node? cur = node; cur != null; cur = cur.parent) {
+      final raw = cur['font-size'];
+      if (raw == null) continue;
+      final l = parseLen(raw);
+      if (l != null && l.isFixed && l.viewport) return l;
+      return null;
+    }
+    return null;
+  }
+
+  /// When [fontSize] is fluid (`clamp(..., vw, ...)`) and `letter-spacing` was
+  /// written in `em` (which the reader resolves to px per band), detect the
+  /// constant `letter-spacing / font-size` ratio across [node]'s responsive
+  /// ranges so `letterSpacing` scales continuously with `fontSize`.
+  double? _fluidLetterSpacingRatio(Node? node, double size, double ls) {
+    if (node == null || size <= 0 || ls == 0) return null;
+    final ratio = ls / size;
+    for (Node? cur = node; cur != null; cur = cur.parent) {
+      if (cur.ranges.isEmpty) {
+        if (cur['letter-spacing'] != null) return null;
+        continue;
+      }
+      final samples = <Map<String, String>>[
+        if (cur.text != null) cur.text!,
+        for (final r in cur.ranges)
+          if (r.text != null) r.text!,
+      ];
+      for (final s in samples) {
+        final otherFs = px(s['font-size']);
+        final otherLs = s['letter-spacing'] == null || s['letter-spacing'] == 'normal' ? null : px(s['letter-spacing']);
+        if (otherFs == null || otherLs == null || otherFs <= 0) continue;
+        if ((otherFs - size).abs() > 1.0 && (otherLs - ls).abs() > 0.01) {
+          if (((otherLs / otherFs) - ratio).abs() < 1e-4) {
+            return double.parse(ratio.toStringAsFixed(5));
+          }
+        }
+      }
+      if (cur['letter-spacing'] != null) return null;
+    }
+    return null;
+  }
+
   Call _styleCall(Map<String, String> t, bool emoji, {Node? node}) {
     final cssFamily = _family(t['font-family']);
     final size = px(t['font-size']) ?? 16;
+    final fluidFs = _fluidFontSize(node, t);
+    final fluidFsX = fluidFs == null ? null : _lenX(fluidFs);
     final weight = parseFontWeight(t['font-weight'] ?? '400').toDouble();
     final stretch = stretchOf(t['font-stretch']);
     final faces = _stretched(cssFamily, stretch);
@@ -969,10 +1022,18 @@ extension _Inline on Emitter {
     };
     if (stretch != 100 && faces.any((f) => f.axes.containsKey('wdth'))) variations.putIfAbsent('wdth', () => stretch);
     // font-optical-sizing: auto sets the optical size to the font size.
+    (double, double)? fluidOpszBounds;
     if (t['font-optical-sizing'] != 'none') {
       for (final f in faces) {
         if (f.axes['opsz'] case (final lo, final def, final hi)) {
-          if (size.clamp(lo, hi) != def) variations.putIfAbsent('opsz', () => size.clamp(lo, hi).toDouble());
+          if (!variations.containsKey('opsz')) {
+            if (fluidFsX != null && lo < hi) {
+              fluidOpszBounds = (lo, hi);
+              variations['opsz'] = size.clamp(lo, hi).toDouble();
+            } else if (size.clamp(lo, hi) != def) {
+              variations['opsz'] = size.clamp(lo, hi).toDouble();
+            }
+          }
           break;
         }
       }
@@ -986,6 +1047,7 @@ extension _Inline on Emitter {
     }
     final lsRaw = t['letter-spacing'];
     final ls = lsRaw == null || lsRaw == 'normal' ? null : px(lsRaw);
+    final fluidLsRatio = (fluidFsX != null && ls != null && ls != 0) ? _fluidLetterSpacingRatio(node, size, ls) : null;
     final variant = [
       t['font-variant-numeric'],
       t['font-variant-ligatures'],
@@ -1019,10 +1081,14 @@ extension _Inline on Emitter {
         'color': _color(t['color'] ?? '#000000'),
         'fontFamily': Lit(str(family)),
         'package': bundled ? Lit(str(options.package!)) : null,
-        'fontSize': nx(size),
+        'fontSize': fluidFsX ?? nx(size),
         'fontWeight': step == 400 ? null : Lit('FontWeight.w$step'),
         'fontStyle': italic ? const Lit('FontStyle.italic') : null,
-        'letterSpacing': ls == null || ls == 0 ? null : nx(ls),
+        'letterSpacing': ls == null || ls == 0
+            ? null
+            : (fluidLsRatio != null && fluidFsX != null
+                  ? Lit('(${fluidFsX.render(false)} * ${fmt(fluidLsRatio)})', k: false)
+                  : nx(ls)),
         'decoration': dec.line,
         'decorationColor': dec.color,
         'decorationStyle': dec.style,
@@ -1050,7 +1116,20 @@ extension _Inline on Emitter {
         'fontVariations': variations.isEmpty
             ? null
             : ListX([
-                for (final e in variations.entries) Call('FontVariation', pos: [Lit(str(e.key)), nx(e.value)]),
+                for (final e in variations.entries)
+                  Call(
+                    'FontVariation',
+                    pos: [
+                      Lit(str(e.key)),
+                      if (e.key == 'opsz' && fluidOpszBounds != null && fluidFsX != null)
+                        Lit(
+                          '(${fluidFsX.render(false)}).clamp(${fmt(fluidOpszBounds.$1)}, ${fmt(fluidOpszBounds.$2)}).toDouble()',
+                          k: false,
+                        )
+                      else
+                        nx(e.value),
+                    ],
+                  ),
               ]),
       },
     );

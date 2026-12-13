@@ -1097,26 +1097,31 @@ extension _Flow on Emitter {
           const {'start', 'flex-start', 'center', 'end', 'flex-end'}.contains(s);
       final customSelfStretch = !options.referenceOnly && !stretch && (s == 'stretch' || s == 'normal');
       X item;
+      final colAl = switch (align) {
+        'CrossAxisAlignment.center' => 'Alignment.topCenter',
+        'CrossAxisAlignment.end' => 'Alignment.topRight',
+        _ => 'Alignment.topLeft',
+      };
       if (customSelfAlign) {
         final al = switch (s) {
           'center' => 'Alignment.topCenter',
           'end' || 'flex-end' => 'Alignment.topRight',
           _ => 'Alignment.topLeft',
         };
-        item = Call('Align', named: {'alignment': Lit(al), 'child': _fitChild(kn, top: mt, bottom: mb)});
+        item = !options.referenceOnly && fullShare
+            ? _plainChild(kn, mt, mb, tightH: growsTightH, defaultAlign: al)
+            : Call('Align', named: {'alignment': Lit(al), 'child': _fitChild(kn, top: mt, bottom: mb)});
       } else if (promoteColStretch && !customSelfStretch && !fullShare) {
-        final al = switch (align) {
-          'CrossAxisAlignment.center' => 'Alignment.topCenter',
-          'CrossAxisAlignment.end' => 'Alignment.topRight',
-          _ => 'Alignment.topLeft',
-        };
-        item = Call('Align', named: {'alignment': Lit(al), 'child': _fitChild(kn, top: mt, bottom: mb)});
+        item = Call('Align', named: {'alignment': Lit(colAl), 'child': _fitChild(kn, top: mt, bottom: mb)});
       } else if (promoteColStretch && (customSelfStretch || fullShare)) {
-        item = _plainChild(kn, mt, mb, tightH: growsTightH);
+        item = _plainChild(kn, mt, mb, tightH: growsTightH, defaultAlign: customSelfStretch ? 'Alignment.topLeft' : colAl);
       } else if (customSelfStretch || (!options.referenceOnly && !stretch && fullShare)) {
         item = Call(
           'SizedBox',
-          named: {'width': const Lit('double.infinity'), 'child': _plainChild(kn, mt, mb, tightH: growsTightH)},
+          named: {
+            'width': const Lit('double.infinity'),
+            'child': _plainChild(kn, mt, mb, tightH: growsTightH, defaultAlign: customSelfStretch ? 'Alignment.topLeft' : colAl),
+          },
         );
       } else {
         item = stretch ? _plainChild(kn, mt, mb, tightH: growsTightH) : _fitChild(kn, top: mt, bottom: mb);
@@ -1576,12 +1581,23 @@ extension _Flow on Emitter {
 
   /// A block box of a plain column: a `Center` over its greatest width
   /// where its side margins are `auto`, its margins a `Padding`.
-  X _plainChild(Node k, double top, double bottom, {bool tightH = false}) {
-    if (_bandCaches == null) return _buildPlainChild(k, top, bottom, tightH: tightH);
-    return _cachedBox(k, (top, bottom, tightH, _useNode?.id), () => _buildPlainChild(k, top, bottom, tightH: tightH));
+  X _plainChild(Node k, double top, double bottom, {bool tightH = false, String defaultAlign = 'Alignment.topLeft'}) {
+    if (_bandCaches == null) return _buildPlainChild(k, top, bottom, tightH: tightH, defaultAlign: defaultAlign);
+    return _cachedBox(
+      k,
+      (top, bottom, tightH, defaultAlign, _useNode?.id),
+      () => _buildPlainChild(k, top, bottom, tightH: tightH, defaultAlign: defaultAlign),
+    );
   }
 
-  X _buildPlainChild(Node k, double top, double bottom, {bool forceFillW = false, bool tightH = false}) {
+  X _buildPlainChild(
+    Node k,
+    double top,
+    double bottom, {
+    bool forceFillW = false,
+    bool tightH = false,
+    String defaultAlign = 'Alignment.topLeft',
+  }) {
     final boundedMax = _centredBoundedMax(k);
     final centred = boundedMax != null || _centredMax(k);
     final w = parseLen(k['width']), maxW = parseLen(k['max-width']);
@@ -1645,7 +1661,7 @@ extension _Flow on Emitter {
       ),
     );
     if (pctShare) {
-      final alignLit = Lit(alignCenter ? 'Alignment.topCenter' : (alignRight ? 'Alignment.topRight' : 'Alignment.topLeft'));
+      final alignLit = Lit(alignCenter ? 'Alignment.topCenter' : (alignRight ? 'Alignment.topRight' : defaultAlign));
       if (w.share! == 0.0) {
         child = Call(
           'Align',
@@ -1668,7 +1684,7 @@ extension _Flow on Emitter {
       child = Call(
         'OverflowBox',
         named: {
-          'alignment': Lit(alignCenter ? 'Alignment.topCenter' : (alignRight ? 'Alignment.topRight' : 'Alignment.topLeft')),
+          'alignment': Lit(alignCenter ? 'Alignment.topCenter' : (alignRight ? 'Alignment.topRight' : defaultAlign)),
           'minWidth': const Lit('0'),
           'maxWidth': const Lit('double.infinity'),
           'fit': const Lit('.deferToChild'),
@@ -1699,7 +1715,7 @@ extension _Flow on Emitter {
     } else if (hasFixedW) {
       child = Call(
         'Align',
-        named: {'alignment': Lit(alignRight ? 'Alignment.topRight' : 'Alignment.topLeft'), 'child': child},
+        named: {'alignment': Lit(alignRight ? 'Alignment.topRight' : defaultAlign), 'child': child},
       );
     }
     final m = (!options.referenceOnly && _inClosedDetails(k))

@@ -1560,9 +1560,26 @@ class Emitter {
 
   bool _borderBox(Node n) => n['box-sizing'] == 'border-box';
 
+  /// Whether [n] is a non-replaced authored `display: inline` element that was
+  /// promoted to `'block'` solely because it wraps an in-flow block child
+  /// (CSS 2.1 §9.2.1.1 anonymous block splitting). `width`, `height`, `min-*`,
+  /// `max-*`, and `overflow` do not apply to non-replaced inline elements
+  /// (CSS 2.1 §10.2, §10.6.1, CSS Overflow §3).
+  bool _isSplitInline(Node n) {
+    if (n.pseudo != null || _isAbs(n) || identical(n, page.root)) return false;
+    final p = n.parent;
+    if (p != null) {
+      final pd = _display(p);
+      if (pd == 'flex' || pd == 'inline-flex' || pd == 'grid' || pd == 'inline-grid') return false;
+    }
+    final raw = (n['display'] ?? (_blockTags.contains(n.tag) ? 'block' : 'inline')).trim();
+    return raw == 'inline' && _holdsBlock(n);
+  }
+
   /// A declared size as the border box's: under `content-box` the padding and
   /// the border are added (CSS 2.1 10.2, css-sizing-3 3.1).
   Len? _bb(Node n, String prop, {required bool horizontal}) {
+    if (_isSplitInline(n)) return null;
     final l = parseLen(n[prop] == null ? null : _resolveCh(n, n[prop]!));
     if (l == null) {
       if (n[prop] != null) stats.gap('$prop: ${n[prop]}'.split('(').first);
@@ -1614,6 +1631,7 @@ class Emitter {
   double? _num(String? v) => v == null ? null : double.tryParse(v.trim());
 
   bool _clips(Node n) {
+    if (_isSplitInline(n)) return false;
     bool c(String? v) => v != null && v != 'visible';
     return c(n['overflow-x']) || c(n['overflow-y']) || c(n['overflow']);
   }

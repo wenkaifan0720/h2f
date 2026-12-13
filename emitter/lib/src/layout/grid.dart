@@ -239,12 +239,22 @@ extension _Grid on Emitter {
       }
     }
     stats.plainFlows++;
+    final effectiveCross = j == 'center' && cross == 'CrossAxisAlignment.stretch' ? 'CrossAxisAlignment.center' : cross;
+    final gridAl = switch (effectiveCross) {
+      'CrossAxisAlignment.center' => 'Alignment.topCenter',
+      'CrossAxisAlignment.end' => 'Alignment.topRight',
+      _ => 'Alignment.topLeft',
+    };
+    final promoteGridStretch =
+        !options.referenceOnly &&
+        effectiveCross != 'CrossAxisAlignment.stretch' &&
+        items.any((c) => !_shrinksInArea(c));
     final colWidget = Call(
       'Column',
       named: {
         'mainAxisSize': (aligned || display == 'inline-grid') ? const Lit('MainAxisSize.min') : null,
         'mainAxisAlignment': mainAlign == 'MainAxisAlignment.start' || aligned ? null : Lit(mainAlign),
-        'crossAxisAlignment': Lit(j == 'center' && cross == 'CrossAxisAlignment.stretch' ? 'CrossAxisAlignment.center' : cross),
+        'crossAxisAlignment': Lit(promoteGridStretch ? 'CrossAxisAlignment.stretch' : effectiveCross),
         'spacing': gap,
         'children': ListX([
           for (final c in items) () {
@@ -254,17 +264,27 @@ extension _Grid on Emitter {
                 js != 'auto' &&
                 js != 'normal' &&
                 js != 'stretch';
+            final mt = _pxOf(c, 'margin-top'), mb = _pxOf(c, 'margin-bottom');
             if (customJ) {
               final al = switch (js) {
                 'center' => 'Alignment.topCenter',
                 'end' || 'flex-end' || 'right' => 'Alignment.topRight',
                 _ => 'Alignment.topLeft',
               };
+              if (!_shrinksInArea(c)) {
+                return _plainChild(c, mt, mb, defaultAlign: al);
+              }
               return Call('Align', named: {'alignment': Lit(al), 'child': _fitChild(c)});
             }
-            return cross == 'CrossAxisAlignment.stretch' && j != 'center'
-                ? _plainChild(c, _pxOf(c, 'margin-top'), _pxOf(c, 'margin-bottom'))
-                : _fitChild(c);
+            if (effectiveCross == 'CrossAxisAlignment.stretch') {
+              return _plainChild(c, mt, mb);
+            }
+            if (promoteGridStretch) {
+              return _shrinksInArea(c)
+                  ? Call('Align', named: {'alignment': Lit(gridAl), 'child': _fitChild(c)})
+                  : _plainChild(c, mt, mb, defaultAlign: gridAl);
+            }
+            return _fitChild(c);
           }(),
         ]),
       },

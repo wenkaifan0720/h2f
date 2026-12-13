@@ -499,6 +499,7 @@ extension _Text on Emitter {
         offGrid &&
         wraps &&
         !hasGapSpan &&
+        _fluidFontSize(n, t) == null &&
         (lh - lh.roundToDouble()).abs() >= 0.15 &&
         estTextW > 320;
     final emitOffGrid = (options.referenceOnly && offGrid) || multiLineOffGrid;
