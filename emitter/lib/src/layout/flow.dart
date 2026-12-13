@@ -1385,7 +1385,11 @@ extension _Flow on Emitter {
       final double? hPx;
       if (ch != null && ch.isPx) {
         hPx = ch.px;
+        if ((ch.px - ch.px.roundToDouble()).abs() > 1e-4) allExplicitPx = false;
       } else if (_textHigh(kn) case final th? when _unbreakable(kn)) {
+        // Text height is computed at runtime in float32 by Skia/LineBox and can
+        // exceed CSS double height by ~1e-5 px, overflowing a tight Column.
+        allExplicitPx = false;
         hPx = th;
       } else {
         allExplicitPx = false;
@@ -1395,7 +1399,8 @@ extension _Flow on Emitter {
       if (hPx == null) return false;
       estH += hPx + _pxOf(kn, 'margin-top') + _pxOf(kn, 'margin-bottom');
     }
-    return estH <= roomH + (allExplicitPx ? 0.01 : -4.0);
+    if ((roomH - roomH.roundToDouble()).abs() > 1e-4) allExplicitPx = false;
+    return estH <= roomH + (allExplicitPx ? 0.0 : -4.0);
   }
 
   /// An item of a column that does not stretch it: as wide as its content
@@ -1636,7 +1641,8 @@ extension _Flow on Emitter {
     final fitW =
         legendFit ||
         (!options.referenceOnly && w != null && (w.keyword == 'fit-content' || w.keyword == '-webkit-fit-content'));
-    final hasMaxW = maxW != null && maxW.isFixed;
+    final hasMaxW =
+        maxW != null && (maxW.isFixed || (maxW.keyword == null && maxW.share != null && !maxW.viewport));
     final intrinsicReplacedW =
         !options.referenceOnly &&
         (k.tag == 'icon' ||
@@ -1666,20 +1672,6 @@ extension _Flow on Emitter {
           final room = pRoomW ?? _ancestorRoomW(k, allowRootFloor: true);
           return room == null ? w.px > 240 : w.px > room + 0.01;
         })();
-    // Plain undecorated left-aligned blocks with `max-width` and `width: auto`
-    // do not need `SizedBox(width: double.infinity)`, which would break
-    // `RenderConstrainedBox.computeMaxIntrinsicHeight` inside `IntrinsicHeight`.
-    final kTa = (k.text ?? _inheritedText(k))['text-align'] ?? k['text-align'] ?? 'start';
-    final plainMaxWText = !options.referenceOnly &&
-        hasMaxW &&
-        !centred &&
-        !alignCenter &&
-        !alignRight &&
-        (w == null || w.isAuto) &&
-        const {'block', 'flow-root', 'list-item'}.contains(_display(k)) &&
-        const {'start', 'left', '-webkit-left'}.contains(kTa) &&
-        !_paints(k, true).$2 &&
-        k.elementKids.every((c) => _display(c) == 'inline');
     X child = _box(
       k,
       Ctx(
@@ -1689,7 +1681,7 @@ extension _Flow on Emitter {
         fillW: !pctShare &&
             (forceFillW ||
                 centred ||
-                (hasFixedW && !fitW && !intrinsicReplacedW && !plainMaxWText && (w == null || w.isAuto || fullShare))),
+                (hasFixedW && !fitW && !intrinsicReplacedW && (w == null || w.isAuto || fullShare))),
       ),
     );
     if (legendFit && !options.referenceOnly && !_contentWide(child)) {

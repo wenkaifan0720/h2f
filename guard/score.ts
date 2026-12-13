@@ -139,6 +139,13 @@ type WidthScore =
       compared: number;
       ok: number;
       edges_ok: number;
+      /** (non-cascading) count/share of compared elements whose own width & height are within tol */
+      size_ok_count: number;
+      size_ok: number;
+      /** (non-cascading) failing elements attributed to carried: parent / carried: sibling vs own root failure */
+      carried_fails: number;
+      root_fails: number;
+      own_edges_ok: number;
       chrome_elements: number;
       missing: { chrome_only: string[]; flutter_only: string[] };
       mae: number | null;
@@ -410,7 +417,7 @@ export function scoreWidth(dir: string, name: number | string, tol: number, self
   const flutter = without(flutterAll, pi.skip);
   if (!flutter) return { score: { status: "missing", pass: false, reason: `no boxes.flutter.${name}.json` }, errs: [] };
   const errs: ElementErr[] = [];
-  let compared = 0, ok = 0;
+  let compared = 0, ok = 0, sizeOkCount = 0;
   const chromeOnly: string[] = [], flutterOnly: string[] = [];
   for (const [id, c] of Object.entries(chrome)) {
     const f = flutter[id];
@@ -419,9 +426,17 @@ export function scoreWidth(dir: string, name: number | string, tol: number, self
     const edges = [f[0] - c[0], f[1] - c[1], f[0] + f[2] - (c[0] + c[2]), f[1] + f[3] - (c[1] + c[3])].map(r4);
     const err = Math.max(...edges.map(Math.abs));
     if (err <= tol) ok++;
+    if (Math.abs(f[2] - c[2]) <= tol && Math.abs(f[3] - c[3]) <= tol) sizeOkCount++;
     errs.push({ id, width: w, chrome: c, flutter: f, err: r4(err), edges, tag: pi.info.get(id)?.tag });
   }
-  for (const e of errs) if (e.err > tol) e.cause = causeOf(e, pi.info, pi.frame, chrome, flutter, tol);
+  let carriedFails = 0;
+  for (const e of errs) {
+    if (e.err > tol) {
+      e.cause = causeOf(e, pi.info, pi.frame, chrome, flutter, tol);
+      if (e.cause === "carried: parent" || e.cause === "carried: sibling") carriedFails++;
+    }
+  }
+  const rootFails = Math.max(0, compared - ok - carriedFails);
   for (const id of Object.keys(flutter)) if (!(id in chrome)) flutterOnly.push(id);
   const chromeShot = join(dir, `shot.chrome.${name}.png`);
   const cmp = shotCompare(chromeShot, self ? chromeShot : join(dir, `shot.flutter.${name}.png`), px, hookRects(pi, chromeAll));
@@ -437,6 +452,11 @@ export function scoreWidth(dir: string, name: number | string, tol: number, self
       compared,
       ok,
       edges_ok: compared ? r4(ok / compared) : 0,
+      size_ok_count: sizeOkCount,
+      size_ok: compared ? r4(sizeOkCount / compared) : 0,
+      carried_fails: carriedFails,
+      root_fails: rootFails,
+      own_edges_ok: compared ? r4((compared - rootFails) / compared) : 0,
       chrome_elements: Object.keys(chrome).length,
       missing: { chrome_only: chromeOnly.sort(byNum), flutter_only: flutterOnly.sort(byNum) },
       mae: cmp?.mae ?? null,
@@ -554,8 +574,8 @@ function main() {
 
   const pages: any[] = [];
   const overallMask = maskTotals();
-  const perWidth: Record<number, MaskTotals & { compared: number; ok: number; chrome_elements: number; chrome_only: number; flutter_only: number; mae: number[]; scored: number; missing: number; pix_off: number; pix_total: number; pix_frames: number; pass: number; pass_mean: number; pass_boxes: number }> = {};
-  for (const w of widths) perWidth[w] = { ...maskTotals(), compared: 0, ok: 0, chrome_elements: 0, chrome_only: 0, flutter_only: 0, mae: [], scored: 0, missing: 0, pix_off: 0, pix_total: 0, pix_frames: 0, pass: 0, pass_mean: 0, pass_boxes: 0 };
+  const perWidth: Record<number, MaskTotals & { compared: number; ok: number; size_ok_count: number; carried_fails: number; root_fails: number; chrome_elements: number; chrome_only: number; flutter_only: number; mae: number[]; scored: number; missing: number; pix_off: number; pix_total: number; pix_frames: number; pass: number; pass_mean: number; pass_boxes: number }> = {};
+  for (const w of widths) perWidth[w] = { ...maskTotals(), compared: 0, ok: 0, size_ok_count: 0, carried_fails: 0, root_fails: 0, chrome_elements: 0, chrome_only: 0, flutter_only: 0, mae: [], scored: 0, missing: 0, pix_off: 0, pix_total: 0, pix_frames: 0, pass: 0, pass_mean: 0, pass_boxes: 0 };
   // (M6) regions by family over the set's base frames
   const families: Record<string, { regions: number; px: number; pages: Set<string>; examples: any[] }> = {};
   const sheetRows: Array<{ page: any; imgs: string }> = [];
@@ -596,6 +616,9 @@ function main() {
         addMasked(pageMask, s.score);
         pw.compared += s.score.compared;
         pw.ok += s.score.ok;
+        pw.size_ok_count += s.score.size_ok_count;
+        pw.carried_fails += s.score.carried_fails;
+        pw.root_fails += s.score.root_fails;
         pw.chrome_elements += s.score.chrome_elements;
         pw.chrome_only += s.score.missing.chrome_only.length;
         pw.flutter_only += s.score.missing.flutter_only.length;
@@ -614,6 +637,9 @@ function main() {
     const scored = Object.values(byWidth).filter((s) => s.status === "scored") as Extract<WidthScore, { status: "scored" }>[];
     const compared = scored.reduce((a, s) => a + s.compared, 0);
     const ok = scored.reduce((a, s) => a + s.ok, 0);
+    const sizeOkCount = scored.reduce((a, s) => a + s.size_ok_count, 0);
+    const carriedFails = scored.reduce((a, s) => a + s.carried_fails, 0);
+    const rootFails = scored.reduce((a, s) => a + s.root_fails, 0);
     const maes = scored.map((s) => s.mae).filter((m): m is number => m !== null);
     errs = errs.filter((e) => e.err > tol).sort((a, b) => b.err - a.err);
     for (const [c, n] of Object.entries(pageCauses)) causes[c]!.count += n;
@@ -688,6 +714,10 @@ function main() {
       regions_n: scored.reduce((a, s) => a + (s.pixels?.regions_n ?? 0), 0),
       edges_ok: compared ? r4(ok / compared) : null,
       edges_ok_of_chrome: scored.reduce((a, s) => a + s.chrome_elements, 0) ? r4(ok / scored.reduce((a, s) => a + s.chrome_elements, 0)) : null,
+      own_edges_ok: compared ? r4((compared - rootFails) / compared) : null,
+      size_ok: compared ? r4(sizeOkCount / compared) : null,
+      root_fails: rootFails,
+      carried_fails: carriedFails,
       compared,
       ok,
       mae: maes.length ? r4(maes.reduce((a, b) => a + b, 0) / maes.length) : null,
@@ -731,7 +761,7 @@ function main() {
     sheetRows.push({ page, imgs });
   }
 
-  const sum = (k: "compared" | "ok" | "chrome_elements" | "chrome_only" | "flutter_only" | "scored" | "missing") =>
+  const sum = (k: "compared" | "ok" | "size_ok_count" | "carried_fails" | "root_fails" | "chrome_elements" | "chrome_only" | "flutter_only" | "scored" | "missing") =>
     widths.reduce((a, w) => a + perWidth[w]![k], 0);
   const allMae = widths.flatMap((w) => perWidth[w]!.mae);
   const scoredPages = pages.filter((p) => p.status !== "missing");
@@ -741,6 +771,10 @@ function main() {
     edges_ok: sum("compared") ? r4(sum("ok") / sum("compared")) : null,
     edges_ok_page_mean: scoredPages.length ? r4(scoredPages.reduce((a, p) => a + (p.edges_ok ?? 0), 0) / scoredPages.length) : null,
     edges_ok_of_chrome: sum("chrome_elements") ? r4(sum("ok") / sum("chrome_elements")) : null,
+    own_edges_ok: sum("compared") ? r4((sum("compared") - sum("root_fails")) / sum("compared")) : null,
+    size_ok: sum("compared") ? r4(sum("size_ok_count") / sum("compared")) : null,
+    root_fails: sum("root_fails"),
+    carried_fails: sum("carried_fails"),
     compared: sum("compared"),
     ok: sum("ok"),
     chrome_elements: sum("chrome_elements"),
@@ -795,6 +829,10 @@ function main() {
         return [w, {
           ...maskSummary(pw),
           edges_ok: pw.compared ? r4(pw.ok / pw.compared) : null,
+          own_edges_ok: pw.compared ? r4((pw.compared - pw.root_fails) / pw.compared) : null,
+          size_ok: pw.compared ? r4(pw.size_ok_count / pw.compared) : null,
+          root_fails: pw.root_fails,
+          carried_fails: pw.carried_fails,
           compared: pw.compared, ok: pw.ok, chrome_elements: pw.chrome_elements,
           missing_ids: { chrome_only: pw.chrome_only, flutter_only: pw.flutter_only },
           mae: pw.mae.length ? r4(pw.mae.reduce((a, b) => a + b, 0) / pw.mae.length) : null,
@@ -892,6 +930,7 @@ ol.regs{margin:4px 0 0 0;padding-left:18px;font-size:11px;color:#333;max-width:3
 <table class="sum"><tr><th>pass (full-frame MAE &lt; 2, no region of ${REGION_FAIL_PX} px or more)</th><td><b>${o.pages_pass}/${report.pages_total}</b> pages (${pct(o.pass_pct)}) · boxes only ${o.pages_pass_boxes}/${report.pages_total} (${pct(o.pass_boxes_pct)})</td></tr>
 <tr><th>pixels_ok (pooled)</th><td><b>${pct(o.pixels_ok)}</b> · page mean ${pct(o.pixels_ok_page_mean)} · ${o.page_widths_with_shots} page-widths with shots · T ${px.T}, A ${px.A} px, P ${px.P}</td></tr>
 <tr><th>edges_ok (pooled)</th><td><b>${pct(o.edges_ok)}</b> (${o.ok}/${o.compared})</td></tr>
+<tr><th>own_edges_ok (non-cascading)</th><td><b>${pct(o.own_edges_ok)}</b> (${o.root_fails} root fails · ${o.carried_fails} carried) · size_ok <b>${pct(o.size_ok)}</b></td></tr>
 <tr><th>edges_ok (page mean)</th><td>${pct(o.edges_ok_page_mean)}</td></tr>
 <tr><th>ok of all Chrome elements</th><td>${pct(o.edges_ok_of_chrome)} (${o.ok}/${o.chrome_elements})</td></tr>
 <tr><th>missing ids</th><td>Chrome only ${o.missing_ids.chrome_only} · Flutter only ${o.missing_ids.flutter_only}</td></tr>

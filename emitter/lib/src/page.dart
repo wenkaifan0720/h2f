@@ -351,7 +351,14 @@ List<Face> _withSystemFaces(List<Face> fonts, Object? root) {
   final out = [...fonts];
   for (final list in lists) {
     final names = [for (final s in list.split(',')) s.trim().replaceAll('"', '').replaceAll("'", '')];
-    if (names.any((n) => have.contains(n.toLowerCase()))) continue;
+    if (names.any((n) {
+      final lo = n.toLowerCase();
+      if (have.contains(lo)) return true;
+      final alias = genericFontAliases[lo];
+      return alias != null && have.contains(alias.toLowerCase());
+    })) {
+      continue;
+    }
     for (final name in names) {
       final faces = systemFaces[name.toLowerCase()];
       if (faces == null || !File('$systemFontsDir/${faces.first.$1}').existsSync()) continue;

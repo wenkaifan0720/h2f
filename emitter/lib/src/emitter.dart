@@ -3054,37 +3054,46 @@ class Emitter {
     final baseT = n.text ?? _inheritedText(n);
     final baseFs = px(baseT['font-size'] ?? '') ?? 16.0;
     final baseLh = _lineHeightPx(baseT);
-    // CSS Ruby §4.2: `<rt>` sits adjacent to the base's em-box, absorbing the
-    // half-leading on the annotation side while preserving the opposite side's
-    // half-leading.
-    final halfLead = math.max(0.0, (baseLh - baseFs) / 2);
+    final (baseA, baseD, _, _) = _fontBox(baseT);
+    // CSS Ruby §4.2 / Blink RubyColumn: `<rt>` sits above the base's em-box
+    // top (`min(baseA, 0.88 * fs)`) for `ruby-position: over`, or below the
+    // base's em-box bottom (`min(baseD, 0.12 * fs)`) for `ruby-position: under`,
+    // and the line box grows only by the portion of `<rt>` extending past the
+    // base's half-leading.
+    final baseEmAscent = math.min(baseA, baseFs * 0.88);
+    final baseEmDescent = math.min(baseD, baseFs * 0.12);
+    final baseLineAscent = baseA + (baseLh - baseA - baseD) / 2;
+    final baseLineDescent = baseD + (baseLh - baseA - baseD) / 2;
     final cells = <X>[];
     for (final (baseKids, rtNode) in pairs) {
       final hasBase = baseKids.any((k) => k is Node || (k as Run).text.trim().isNotEmpty);
       X? baseW;
       if (hasBase) {
-        if (rtNode != null && halfLead > 0.5) {
+        if (rtNode != null) {
+          final rtT = rtNode.text ?? baseT;
+          final rtFs = px(rtT['font-size'] ?? '') ?? baseFs * 0.5;
+          final rtLh = _lineHeightPx(rtT);
+          final (rtA, rtD, _, _) = _fontBox(rtT);
+          final rtContent = rtA + rtD;
+          final rtEff = math.max(rtContent, rtLh) -
+              math.max(0.0, (rtLh - rtFs) / 2) -
+              math.max(0.0, (rtContent - rtLh) / 2);
+          final targetH = math.max(
+            baseLh,
+            (under ? baseLineAscent + baseEmDescent : baseEmAscent + baseLineDescent) + rtEff,
+          );
+          final baseBoxH = math.max(baseFs, targetH - rtLh);
           final tightBase = Node(
             id: null,
             tag: 'span',
             name: null,
             attrs: const {},
             style: const {'display': 'inline'},
-            text: {...baseT, 'line-height': '${fmt(baseFs)}px'},
+            text: {...baseT, 'line-height': '${fmt(double.parse(baseBoxH.toStringAsFixed(2)))}px'},
             svg: null,
             parent: n,
           );
           baseW = _text(tightBase, baseKids);
-          baseW = Call(
-            'Padding',
-            named: {
-              'padding': Call(
-                'EdgeInsets.only',
-                named: {under ? 'top' : 'bottom': nx(double.parse(halfLead.toStringAsFixed(2)))},
-              ),
-              'child': baseW,
-            },
-          );
         } else {
           baseW = _text(n, baseKids);
         }
@@ -3239,6 +3248,43 @@ class Emitter {
       row++;
     }
 
+    final colBands = <X>[];
+    var colCursor = 0;
+    void addColBand(Node colNode, int startCol, int span) {
+      final w = _bb(colNode, 'width', horizontal: true);
+      final wPx = w != null && w.isPx && w.px > 0 ? nx(w.px) : null;
+      final wShare = w != null && w.share != null && w.px == 0 && w.share! > 0 ? nx(w.share!) : null;
+      colBands.add(
+        Call(
+          'TableBand',
+          named: {
+            'key': _key(colNode),
+            'column': startCol == 0 ? null : Lit('$startCol'),
+            'columns': Lit('$span'),
+            'width': span == 1 ? wPx : null,
+            'widthFactor': span == 1 ? wShare : null,
+            'child': band(colNode),
+          },
+        ),
+      );
+      if (span > 1 && (wPx != null || wShare != null)) {
+        for (var i = 0; i < span; i++) {
+          final c = startCol + i;
+          colBands.add(
+            Call(
+              'TableBand',
+              named: {
+                'column': c == 0 ? null : Lit('$c'),
+                'columns': const Lit('1'),
+                'width': wPx,
+                'widthFactor': wShare,
+              },
+            ),
+          );
+        }
+      }
+    }
+
     for (final g in ordered) {
       if (_isAbs(g)) {
         // CSS 2.1 §10.3.7 / §10.6.4: an absolutely positioned table child (e.g.
@@ -3257,9 +3303,48 @@ class Emitter {
         case 'table-row':
           addRow(g);
         case 'table-caption':
-          ((g['caption-side'] ?? 'top') == 'bottom' ? below : above).add(_box(g, const Ctx(Parent.root)));
-        case 'table-column-group' || 'table-column':
-          stats.gap('table columns');
+          var cap = _box(g, const Ctx(Parent.root));
+          final capM = _marginEdges(g);
+          if (!capM.isZero) {
+            cap = Call('Padding', named: {'padding': _insets(capM, prop: 'margin', of: g), 'child': cap});
+          }
+          ((g['caption-side'] ?? 'top') == 'bottom' ? below : above).add(cap);
+        case 'table-column-group':
+          final colsInGroup = [
+            for (final c in g.kids)
+              if (c is Node && _display(c) == 'table-column') c,
+          ];
+          if (colsInGroup.isEmpty) {
+            final span = math.max(1, int.tryParse(g.attrs['span'] ?? '') ?? 1);
+            addColBand(g, colCursor, span);
+            colCursor += span;
+          } else {
+            final start = colCursor;
+            final groupInsertAt = colBands.length;
+            var totalSpan = 0;
+            for (final col in colsInGroup) {
+              final span = math.max(1, int.tryParse(col.attrs['span'] ?? '') ?? 1);
+              addColBand(col, colCursor, span);
+              colCursor += span;
+              totalSpan += span;
+            }
+            colBands.insert(
+              groupInsertAt,
+              Call(
+                'TableBand',
+                named: {
+                  'key': _key(g),
+                  'column': start == 0 ? null : Lit('$start'),
+                  'columns': Lit('$totalSpan'),
+                  'child': band(g),
+                },
+              ),
+            );
+          }
+        case 'table-column':
+          final span = math.max(1, int.tryParse(g.attrs['span'] ?? '') ?? 1);
+          addColBand(g, colCursor, span);
+          colCursor += span;
         case 'table-header-group' || 'table-row-group' || 'table-footer-group':
           final at = kids.length, start = row;
           for (final tr in g.kids) {
@@ -3281,6 +3366,7 @@ class Emitter {
           stats.gap('${_display(g)} in a table');
       }
     }
+    if (colBands.isNotEmpty) kids.insertAll(0, colBands);
     final collapse = n['border-collapse'] == 'collapse';
     final gaps = collapse ? const <String>[] : splitSpaces(n['border-spacing'] ?? '0px');
     final sx = gaps.isEmpty ? 0.0 : (px(gaps[0]) ?? 0), sy = gaps.length > 1 ? (px(gaps[1]) ?? 0) : sx;
@@ -3288,6 +3374,7 @@ class Emitter {
       'TableBox',
       named: {
         'spacing': sx == 0 && sy == 0 ? null : Call('Size', pos: [nx(sx), nx(sy)]),
+        'fixed': n['table-layout'] == 'fixed' ? const Lit('true') : null,
         'children': ListX(kids),
       },
     );
@@ -3407,6 +3494,13 @@ class Emitter {
       }
       if (cw != null) colWidths[c] = cw;
     }
+    // CSS Tables 3 §8.2: Flutter's `Table` with `IntrinsicColumnWidth(flex: 1)`
+    // distributes width equally (`tableWidth / N`) instead of proportionally to
+    // each column's intrinsic max-content width. Keep `TableBox` for multi-column
+    // `table-layout: auto` tables filling a definite width with unsized columns.
+    if (!fixedLayout && fillsWidth && cols >= 2 && colWidths.length < cols) {
+      return null;
+    }
     final X? defaultColW = fixedLayout
         ? null // Flutter Table defaults to FlexColumnWidth()
         : (fillsWidth
@@ -3444,7 +3538,14 @@ class Emitter {
     );
     if (above.isEmpty && below.isEmpty) return table;
     X buildCap(({Node node, bool abs}) cap) {
-      if (!cap.abs) return _box(cap.node, const Ctx(Parent.column, tightW: true));
+      if (!cap.abs) {
+        var box = _box(cap.node, const Ctx(Parent.column, tightW: true));
+        final capM = _marginEdges(cap.node);
+        if (!capM.isZero) {
+          box = Call('Padding', named: {'padding': _insets(capM, prop: 'margin', of: cap.node), 'child': box});
+        }
+        return box;
+      }
       if (_srOnly(cap.node)) {
         _markPlaced(cap.node);
         return Call(
@@ -4203,6 +4304,41 @@ class Emitter {
     // An empty one is a line tall all the same.
     line.kids.add(Run(hint ? placeholder : (value.isEmpty ? '\u{200b}' : value)));
     var text = _text(line, line.kids);
+    // Skia rounds a single-line control's fractional line-height (e.g.
+    // `16px * 1.4 = 22.4px` -> `22px`), causing cumulative drift across stacked
+    // form fields when `height: auto`. Keep exact CSS line height via `LineBox`.
+    if (!area && !options.referenceOnly) {
+      final ch = _bb(n, 'height', horizontal: false);
+      final ctlLh = _lineHeightPx(t);
+      if ((ch == null || ch.isAuto) && (ctlLh - ctlLh.roundToDouble()).abs() >= 0.15) {
+        final (a, d, _, _) = _fontBox(t);
+        final half = ((ctlLh - a - d) / 2).floorToDouble();
+        _usesCssBox = true;
+        text = Call(
+          'LineBox',
+          named: {
+            'keepWords': const Lit('false'),
+            'lineHeight': nx(double.parse(ctlLh.toStringAsFixed(4))),
+            'ascent': nx(double.parse((a + half).toStringAsFixed(4))),
+            'child': text,
+          },
+        );
+      }
+      // Blink UA stylesheet (`input::-webkit-datetime-edit-fields-wrapper`):
+      // temporal picker inputs wrap their editable fields with `padding: 1px 0`
+      // (+2px vertical content height when `height: auto`).
+      if ((ch == null || ch.isAuto) &&
+          n.tag == 'input' &&
+          const {'date', 'time', 'month', 'week', 'datetime-local'}.contains(kind)) {
+        text = Call(
+          'Padding',
+          named: {
+            'padding': Call('EdgeInsets.symmetric', named: {'vertical': nx(1)}),
+            'child': text,
+          },
+        );
+      }
+    }
     final editable =
         !options.referenceOnly &&
         !n.attrs.containsKey('disabled') &&

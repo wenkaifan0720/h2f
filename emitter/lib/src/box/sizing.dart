@@ -323,7 +323,23 @@ extension _Sizing on Emitter {
       if ((w?.share != null || (h?.share != null && resolvedShareH == null)) && ctx.parent != Parent.flexLine) {
         stats.gap('% size outside flex');
       }
-      if (sw != null || sh != null || body == null) {
+      // Inside a `ConstrainedBox(maxWidth: X)` or percentage `FractionalConstraints`
+      // cap, use `FractionallySizedBox(widthFactor: 1)` rather than
+      // `SizedBox(width: double.infinity)` so `computeMaxIntrinsicHeight` and
+      // `computeMaxIntrinsicWidth` preserve finite bounded widths instead of
+      // propagating `double.infinity` into `Text`/`IntrinsicHeight`.
+      final shareMaxW = maxW != null && maxW.keyword == null && maxW.share != null && !maxW.viewport;
+      final shareMinW = minW != null && minW.keyword == null && minW.share != null && !minW.viewport;
+      final fracFillW = !options.referenceOnly &&
+          (cons['maxWidth'] != null || shareMaxW) &&
+          sw != null &&
+          sw.render(true) == 'double.infinity';
+      if (fracFillW) {
+        if (sh != null || body == null) {
+          body = Call('SizedBox', named: {'height': sh, 'child': body});
+        }
+        body = Call('FractionallySizedBox', named: {'widthFactor': const Lit('1'), 'child': body});
+      } else if (sw != null || sh != null || body == null) {
         body = Call('SizedBox', named: {'width': sw, 'height': sh, 'child': body});
       }
       if (cons.values.any((v) => v != null)) {
@@ -337,8 +353,21 @@ extension _Sizing on Emitter {
           ctorConst: false,
         );
       }
-      // CSS Values 4 §10.2: bounded percentage `max-width` (e.g. `min(88%, 640px)`).
-      if (maxW == null) {
+      // CSS Sizing 3 / Values 4: percentage or `calc(P% ± Xpx)` `max-width` /
+      // `min-width` (e.g. `max-width: calc(50% - 10px)` or `min(88%, 640px)`).
+      if (shareMaxW || shareMinW) {
+        _usesCssBox = true;
+        body = Call(
+          'FractionalConstraints',
+          named: {
+            if (shareMinW) 'minFactor': nx(minW.share!),
+            if (shareMinW && minW.px != 0) 'minOffset': nx(minW.px),
+            if (shareMaxW) 'maxFactor': nx(maxW.share!),
+            if (shareMaxW && maxW.px != 0) 'maxOffset': nx(maxW.px),
+            'child': body,
+          },
+        );
+      } else if (maxW == null) {
         if (_bbBounded(n, 'max-width', horizontal: true) case final bm? when bm.preferred.share != null) {
           if (bm.max != null && bm.max!.isFixed && bm.min == null && !bm.preferred.viewport) {
             _usesCssBox = true;

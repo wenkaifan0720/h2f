@@ -193,12 +193,39 @@ const systemFaces = <String, List<(String, String, String)>>{
   ],
   'helvetica': _helvetica,
   'sans-serif': _helvetica,
+  'system-ui': _sfns,
+  '-apple-system': _sfns,
+  'blinkmacsystemfont': _sfns,
+  'ui-sans-serif': _sfns,
   'times': _times,
   'serif': _times,
+  'ui-serif': _times,
   'menlo': _menlo,
   'monaco': [('Monaco.ttf', '400', 'normal')],
   'courier': _courier,
+  'ui-monospace': _courier,
 };
+
+/// CSS generic and platform font-family keywords mapped to the macOS family
+/// name Chrome resolves them to (matching `reader/src/build.ts`).
+const genericFontAliases = <String, String>{
+  '-apple-system': '.SF NS',
+  'blinkmacsystemfont': '.SF NS',
+  'system-ui': '.SF NS',
+  'ui-sans-serif': '.SF NS',
+  'sans-serif': 'Helvetica',
+  'serif': 'Times',
+  'ui-serif': 'Times',
+  'monospace': 'Courier',
+  'ui-monospace': 'Courier',
+  'cursive': 'Apple Chancery',
+  'fantasy': 'Papyrus',
+};
+
+const _sfns = [
+  ('SFNS.ttf', '1 1000', 'normal'),
+  ('SFNSItalic.ttf', '1 1000', 'italic'),
+];
 
 const _helvetica = [
   ('Helvetica.ttc', '300', 'normal'),
@@ -243,8 +270,12 @@ const systemFontsDir = '/System/Library/Fonts';
 /// Bold.ttf` is Arial's, `Helvetica.ttc` Helvetica's. The platform's font
 /// manager knows a family by that name, and not by a page's generic or
 /// lower-case one (`sans-serif`, `helvetica`).
-String systemFamilyOf(String file) => file
-    .split('/')
-    .last
-    .replaceFirst(RegExp(r'\.(ttc|ttf|otf)$'), '')
-    .replaceFirst(RegExp(r'( Bold)?( Italic)?$'), '');
+String systemFamilyOf(String file) {
+  final stem = file
+      .split('/')
+      .last
+      .replaceFirst(RegExp(r'\.(ttc|ttf|otf)$'), '')
+      .replaceFirst(RegExp(r'( Bold)?( Italic)?$'), '');
+  if (stem == 'SFNS' || stem == 'SFNSItalic') return '.SF NS';
+  return stem;
+}
