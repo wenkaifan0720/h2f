@@ -447,6 +447,7 @@ class Node extends Kid {
     this.starting,
     this.control,
     this.placeholder,
+    this.fileButton,
     this.hookAttrs = const {},
     this.natural,
     this.slotExpr,
@@ -523,6 +524,18 @@ class Node extends Kid {
     if (((j['pseudo'] as Map?) ?? const {})['placeholder'] case final Map<String, dynamic> p) {
       n.placeholder = Node.fromJson(p, n)..pseudo = 'placeholder';
     }
+    if (((j['parts'] as Map?) ?? const {})['file-selector-button'] case final Map<String, dynamic> fb) {
+      n.fileButton = Node(
+        id: null,
+        tag: 'button',
+        name: null,
+        attrs: const {},
+        style: physical(strs(fb['style'])),
+        text: fb['text'] == null ? null : strs(fb['text']),
+        svg: null,
+        parent: n,
+      );
+    }
     final pseudo = (j['pseudo'] as Map?) ?? const {};
     if (pseudo['before'] case final Map<String, dynamic> b) n.kids.add(Node.fromJson(b, n)..pseudo = 'before');
     for (final c in (j['children'] as List? ?? const [])) {
@@ -571,6 +584,9 @@ class Node extends Kid {
 
   /// FORMAT v2: an input's `::placeholder`: its style, text and words.
   Node? placeholder;
+
+  /// FORMAT v2: a file input's `::file-selector-button` part style & text.
+  Node? fileButton;
 
   /// The state keys this element is overlaid with, applied again over a
   /// range ([atWidth]).
@@ -810,6 +826,7 @@ class Node extends Kid {
     states: states,
     starting: starting,
     control: control,
+    fileButton: fileButton,
     hookAttrs: hookAttrs,
     natural: natural ?? this.natural,
     slotExpr: slotExpr,

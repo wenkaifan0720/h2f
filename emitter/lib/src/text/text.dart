@@ -260,7 +260,12 @@ extension _Text on Emitter {
       }
       return Call(
         'Align',
-        named: {'alignment': Lit(align.$1), 'heightFactor': const Lit('1'), 'child': buildAtom(single)},
+        named: {
+          'alignment': Lit(align.$1),
+          'widthFactor': const Lit('1'),
+          'heightFactor': const Lit('1'),
+          'child': buildAtom(single),
+        },
       );
     }
     return Call(

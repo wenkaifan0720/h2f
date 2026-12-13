@@ -1455,13 +1455,31 @@ extension _Flex on Emitter {
           if (contentLeast != null && contentLeast < selfLeast) selfLeast = contentLeast;
         }
       }
+      final rawTxt = k is Run ? k.text.trim() : Emitter._textOf(k as Node).trim();
+      final hasSpace = RegExp(r'\s').hasMatch(rawTxt);
       final hasWrappableText = k is Run
-          ? !runUnbreakable
+          ? !runUnbreakable && hasSpace
           : (!_isFlexBox(k as Node) || _columnFlex(k)) &&
                 !_display(k).contains('grid') &&
                 !_unbreakable(k) &&
                 selfLeast <= _shortLeast &&
-                Emitter._textOf(k).trim().isNotEmpty;
+                hasSpace;
+      // CSS Flexbox §4.5: a single word with `overflow-wrap: normal` cannot
+      // wrap (`min-content == max-content`). Never put it in Flutter's
+      // `Flexible` unless the container's available width is known to fit it
+      // alongside its siblings; otherwise Flutter mid-word breaks it.
+      if (!options.referenceOnly &&
+          !hasSpace &&
+          rawTxt.isNotEmpty &&
+          (k is Run ||
+              ((!_isFlexBox(k as Node) || _columnFlex(k)) &&
+                  !_display(k).contains('grid') &&
+                  !const {'break-word', 'anywhere'}.contains(k['overflow-wrap']) &&
+                  k['word-break'] != 'break-all'))) {
+        final nBox = _bb(n, 'width', horizontal: true);
+        final ancW = (nBox != null && nBox.isPx) ? nBox.px : _ancestorRoomW(n, allowRootFloor: true, bandFloor: true);
+        if (ancW == null) return no('a single-word shrinking item held to its content');
+      }
       if (!options.referenceOnly && hasWrappableText) {
         // CSS Flexbox §4.5: even a short wrappable label must not be squeezed
         // below its `min-width: auto` (longest word) by wide rigid siblings.
@@ -1596,8 +1614,50 @@ extension _Flex on Emitter {
       return no('a line measured by its content whose widths a Row does not give');
     }
     if ((growing > 0 || shrinking > 0) && !knownW) return no('a flexible item in a line of no given width');
+    if (growing == 1 && !options.referenceOnly) {
+      final gi = kinds.indexOf(_Along.grows);
+      final kn = items[gi] as Node;
+      if (!_leastZero(kn, row: true)) {
+        final least = _leastWidth(kn);
+        // CSS Flexbox §4.5: a growing horizontal flex row or grid item without
+        // `min-width: 0` / scroll clipping has a non-zero automatic minimum
+        // width (`min-content`); Flutter `Expanded` would squeeze it past that.
+        final isHorizBox =
+            (_isFlexBox(kn) && !_columnFlex(kn)) || _display(kn) == 'grid' || _display(kn) == 'inline-grid';
+        if (isHorizBox && least == null) {
+          return no('a growing item held to its content');
+        }
+        if (least != null) {
+          final nBox = _bb(n, 'width', horizontal: true);
+          final nFrameH = (_padding(n) + _border(n)).h;
+          final ancW = (nBox != null && nBox.isPx)
+              ? null
+              : _ancestorRoomW(n, allowRootFloor: true, bandFloor: true);
+          final rowRoomW = (nBox != null && nBox.isPx)
+              ? nBox.px - nFrameH
+              : (ancW != null ? ancW - nFrameH : null);
+          if (rowRoomW != null) {
+            var nonGrowW = gap * (items.length - 1);
+            for (final (j, o) in items.indexed) {
+              if (j == gi) continue;
+              if (o is Node) {
+                nonGrowW += _estMinRigidSiblingW(o);
+              } else {
+                nonGrowW += (o as Run).text.trim().length * (px(t['font-size']) ?? 14) * 0.5;
+              }
+            }
+            if (least + _pxOf(kn, 'margin-left') + _pxOf(kn, 'margin-right') > rowRoomW - nonGrowW - 2.0) {
+              return no('a growing item held to its content');
+            }
+          } else if (isHorizBox && least > 80.0) {
+            return no('a growing item held to its content');
+          }
+        }
+      }
+    }
     if (growing > 1) {
       double? sharedFrameH;
+      double? sharedGrow;
       final nBox = _bb(n, 'width', horizontal: true);
       final nFrameH = (_padding(n) + _border(n)).h;
       final ancW = (nBox != null && nBox.isPx)
@@ -1643,15 +1703,19 @@ extension _Flex on Emitter {
         }
         // Padding and borders stand outside the shares under content-box (9.7),
         // and under border-box they floor `flex-basis: 0` at `padding + border`,
-        // so unequal horizontal frame widths across growing siblings skew the
-        // distribution compared to equal Expanded shares.
+        // so unequal horizontal frame widths — OR unequal `flex-grow` weights
+        // with any non-zero horizontal frame — skew the distribution compared
+        // to Flutter `Expanded(flex: grow)` shares.
         final frameH = (_padding(kn) + _border(kn)).h;
+        final growW = _num(kn['flex-grow']) ?? 1.0;
         if (frameH != 0 && (options.referenceOnly || !_borderBox(kn))) {
           return no('growing items with padding or borders along the line');
         }
         if (sharedFrameH == null) {
           sharedFrameH = frameH;
-        } else if ((frameH - sharedFrameH).abs() > 0.5) {
+          sharedGrow = growW;
+        } else if ((frameH - sharedFrameH).abs() > 0.5 ||
+            ((frameH > 0.5 || sharedFrameH > 0.5) && (growW - sharedGrow!).abs() > 0.01)) {
           return no('growing items with padding or borders along the line');
         }
       }

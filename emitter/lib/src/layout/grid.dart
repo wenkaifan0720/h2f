@@ -222,6 +222,54 @@ extension _Grid on Emitter {
       items.add(c);
     }
     if (items.isEmpty) return null;
+    // CSS Grid §7.2.3 / §12.5: a single `1fr` or `auto` column (`minZero ==
+    // false`) means `minmax(auto, 1fr)`, so the track expands past the grid's
+    // width when an item's min-content exceeds the container (unlike a plain
+    // Flutter `Column`, which clamps to `constraints.maxWidth`). Keep `Tracks`
+    // whenever a non-zero-min item may widen the column past `_gridMinAvailW`.
+    final singleMinZero = columns == 'minmax(0px, 1fr)' || columns == 'minmax(0, 1fr)' || columns == '100%';
+    if (!options.referenceOnly && !singleMinZero) {
+      final availW = _gridMinAvailW(n);
+      bool hasWideMinCandidate(Node nd) {
+        final d = _display(nd);
+        if ((d == 'flex' || d == 'inline-flex') &&
+            !(nd['flex-direction'] ?? 'row').startsWith('column') &&
+            (nd['flex-wrap'] ?? 'nowrap') == 'nowrap' &&
+            !_isScrollContainer(nd) &&
+            nd.elementKids.length >= 2) {
+          return true;
+        }
+        if (d == 'table' || d == 'inline-table') return true;
+        if ((d == 'grid' || d == 'inline-grid') &&
+            (_Grid._plainGridTracks(nd['grid-template-columns'])?.length ?? 1) >= 2 &&
+            !_isScrollContainer(nd)) {
+          return true;
+        }
+        if ((nd.tag == 'input' || nd.tag == 'select') &&
+            (parseLen(nd['width'])?.share ?? 0) == 0 &&
+            !(parseLen(nd['width'])?.isPx ?? false)) {
+          return true;
+        }
+        for (final k in nd.elementKids) {
+          if (_display(k) != 'none' && !_isAbs(k) && !_isScrollContainer(k) && hasWideMinCandidate(k)) {
+            return true;
+          }
+        }
+        return false;
+      }
+
+      for (final c in items) {
+        if (_leastZero(c, row: true)) continue;
+        final least = _leastWidth(c);
+        final marginH = _pxOf(c, 'margin-left') + _pxOf(c, 'margin-right');
+        if (least != null && least + marginH > availW - 2.0) {
+          return no('1fr item min-content exceeds column');
+        }
+        if (least == null && hasWideMinCandidate(c)) {
+          return no('1fr item min-content may exceed column');
+        }
+      }
+    }
     // CSS Grid §11.8 / Box Alignment §5.2: honor `align-items` and item
     // `align-self` on a 1-column grid whose height may exceed its content.
     var effectiveMainAlign = mainAlign;

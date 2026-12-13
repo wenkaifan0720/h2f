@@ -24,6 +24,9 @@ extension _Margins on Emitter {
     if (d != 'block' && d != 'list-item') return true;
     if (_clips(n) || _isAbs(n) || (n['float'] ?? 'none') != 'none') return true;
     if (_contained(n)) return true;
+    // CSS Multi-column Layout 1 §2: a multi-column container establishes an
+    // independent block formatting context, containing its children's margins.
+    if ((n['column-count'] ?? 'auto') != 'auto' || (n['column-width'] ?? 'auto') != 'auto') return true;
     final pd = _display(p);
     return pd == 'flex' || pd == 'inline-flex' || pd == 'grid' || pd == 'inline-grid';
   }
