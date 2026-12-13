@@ -7465,6 +7465,16 @@ class Emitter {
   /// both axes, under every state and band, is `scale:`.
   static const _infWidth = 1 << 30;
 
+  static bool? _narrowDark(String test) {
+    if (test.contains('||')) return null;
+    for (final raw in test.split('&&')) {
+      final p = raw.trim();
+      if (p == 'context.isDark' || p == "context.isOn('scheme:dark')") return true;
+      if (p == '!context.isDark' || p == "!context.isOn('scheme:dark')") return false;
+    }
+    return null;
+  }
+
   static (int, int)? _narrowWidth(String test, int lo, int hi) {
     if (test.contains('||')) return null;
     final parts = test.split('&&').map((s) => s.trim()).toList();
@@ -8342,22 +8352,34 @@ class Emitter {
     }
 
     final seenRef = Set<Ref>.identity();
-    final memo = Map<X, Map<(int, int), X>>.identity();
-    X walk(X x, int lo, int hi) {
+    final memo = Map<X, Map<(int, int, bool?), X>>.identity();
+    X walk(X x, int lo, int hi, bool? dark) {
       if (x is Ref) {
         if (seenRef.add(x)) {
           final useFull = shared.contains(x);
-          x.body = walk(x.body, useFull ? 0 : lo, useFull ? _infWidth : hi);
+          x.body = walk(x.body, useFull ? 0 : lo, useFull ? _infWidth : hi, useFull ? null : dark);
         }
         return x;
       }
-      final key = (lo, hi);
+      final key = (lo, hi, dark);
       final byRange = memo[x];
       if (byRange != null && byRange.containsKey(key)) return byRange[key]!;
       final X out;
       switch (x) {
+        case Call c when c.name == darkScheme && c.pos.length == 2:
+          if (dark == false) {
+            out = walk(c.pos[0], lo, hi, false);
+          } else if (dark == true) {
+            out = walk(c.pos[1], lo, hi, true);
+          } else {
+            final light = walk(c.pos[0], lo, hi, false);
+            final dk = walk(c.pos[1], lo, hi, true);
+            out = _same(light, dk)
+                ? light
+                : (Call(c.name, pos: [light, dk], named: c.named, ctorConst: c.ctorConst)..why = c.why);
+          }
         case Call c:
-          var named = {for (final e in c.named.entries) e.key: walk(e.value, lo, hi)};
+          var named = {for (final e in c.named.entries) e.key: walk(e.value, lo, hi, dark)};
           final sx = named['scaleX'], sy = named['scaleY'];
           if (c.name == 'Transform.scale' && sx != null && sy != null && named['scale'] == null && _same(sx, sy)) {
             named = {
@@ -8368,7 +8390,7 @@ class Emitter {
           }
           final rebuilt = Call(
             c.name,
-            pos: [for (final p in c.pos) walk(p, lo, hi)],
+            pos: [for (final p in c.pos) walk(p, lo, hi, dark)],
             named: named,
             ctorConst: c.ctorConst,
           )..why = c.why;
@@ -8385,15 +8407,15 @@ class Emitter {
             out = pruned;
           }
         case MapX m:
-          out = MapX(m.keys, [for (final i in m.items) walk(i, lo, hi)]);
+          out = MapX(m.keys, [for (final i in m.items) walk(i, lo, hi, dark)]);
         case ListX l:
-          out = ListX([for (final i in l.items) walk(i, lo, hi)]);
+          out = ListX([for (final i in l.items) walk(i, lo, hi, dark)]);
         case Named nm:
-          out = Named(nm.name, walk(nm.inner, lo, hi));
+          out = Named(nm.name, walk(nm.inner, lo, hi, dark));
         case Fn f:
-          out = Fn(f.params, walk(f.body, lo, hi));
+          out = Fn(f.params, walk(f.body, lo, hi, dark));
         case Then t:
-          out = Then(walk(t.target, lo, hi), t.suffix);
+          out = Then(walk(t.target, lo, hi, dark), t.suffix);
         case Pick p:
           final kept = <(int, X)>[];
           for (var i = 0; i < p.runs.length; i++) {
@@ -8402,19 +8424,20 @@ class Emitter {
             final ovLo = math.max(lo, runLo);
             final ovHi = math.min(hi, runHi);
             if (ovLo >= ovHi) continue;
-            final val = walk(p.runs[i].$2, ovLo, ovHi);
+            final val = walk(p.runs[i].$2, ovLo, ovHi, dark);
             if (kept.isNotEmpty && _same(kept.last.$2, val)) continue;
             kept.add((runLo, val));
           }
           if (kept.length == 1) {
             out = kept.single.$2;
           } else {
-            final runs = kept.isEmpty ? [for (final (s, v) in p.runs) (s, walk(v, lo, hi))] : kept;
+            final runs = kept.isEmpty ? [for (final (s, v) in p.runs) (s, walk(v, lo, hi, dark))] : kept;
             out = _factorStatePick(runs, p.tokens) ?? Pick(runs, p.tokens);
           }
         case Cond c:
           final narrowed = _narrowWidth(c.test, lo, hi);
-          out = Cond(c.test, walk(c.item, narrowed?.$1 ?? lo, narrowed?.$2 ?? hi));
+          final nextDark = _narrowDark(c.test) ?? dark;
+          out = Cond(c.test, walk(c.item, narrowed?.$1 ?? lo, narrowed?.$2 ?? hi, nextDark));
         default:
           out = x;
       }
@@ -8422,7 +8445,7 @@ class Emitter {
       return out;
     }
 
-    _tree = walk(_tree!, 0, _infWidth);
+    _tree = walk(_tree!, 0, _infWidth, null);
     _collectRefs();
   }
 
@@ -9239,15 +9262,17 @@ class Emitter {
       // change inside the `if`.
       case Cond b when xs.every((x) => x is Cond && x.test == b.test):
         return Cond(b.test, _merge([for (final x in xs) (x as Cond).item]));
-      case Cond _:
-        // Shown over other bands under a state: no list element says both.
-        stats.gap('a state that changes the bands an element shows over');
-        return base;
+      case _ when xs.any((x) => x is Cond):
+        return _mergeCond(given, xs);
       default:
         // Unify SnappedBackground / DecoratedBox / ColoredBox across states and
         // bands so changing ancestor transforms or hover paints merges decoration
         // in place instead of forking the entire subtree.
         if (_unifyPaintWrappers(xs) case final unified?) return _mergeValues(unified);
+        // Unify Row/Column -> Flex(direction: ...) and ClipRRect/ClipRect ->
+        // ClipRRect(borderRadius: ...) so responsive direction or radius changes
+        // merge their children in place instead of duplicating whole subtrees.
+        if (_unifyLayoutWrappers(xs) case final layoutUnified?) return _mergeValues(layoutUnified);
         // Unify Stack([body, Positioned...]) vs bare `body` across states/bands
         // (e.g. `:aria-current::before` / `:hover::after` overlays) so the shared
         // flow body is not duplicated per state.
@@ -9269,6 +9294,162 @@ class Emitter {
         }
         return runs.length == 1 ? runs.single.$2 : Pick(runs, tokens);
     }
+  }
+
+  static bool _hasTopLevelOp(String s, String op) {
+    var depth = 0;
+    for (var i = 0; i < s.length; i++) {
+      final ch = s[i];
+      if (ch == '(') {
+        depth++;
+      } else if (ch == ')') {
+        depth--;
+      } else if (depth == 0 && s.startsWith(op, i)) {
+        return true;
+      }
+    }
+    return false;
+  }
+
+  static String _wrapForAnd(String e) => _hasTopLevelOp(e, ' || ') ? '($e)' : e;
+  static String _wrapForOr(String e) => _hasTopLevelOp(e, ' && ') ? '($e)' : e;
+
+  static String _andBool(String a, String b) {
+    final ta = a.trim(), tb = b.trim();
+    if (ta == 'false' || tb == 'false') return 'false';
+    if (ta == 'true') return tb;
+    if (tb == 'true') return ta;
+    if (ta == tb) return ta;
+    return '${_wrapForAnd(ta)} && ${_wrapForAnd(tb)}';
+  }
+
+  static String _orBool(String a, String b) {
+    final ta = a.trim(), tb = b.trim();
+    if (ta == 'true' || tb == 'true') return 'true';
+    if (ta == 'false') return tb;
+    if (tb == 'false') return ta;
+    if (ta == tb) return ta;
+    return '${_wrapForOr(ta)} || ${_wrapForOr(tb)}';
+  }
+
+  static String _negAtom(String c) => c.startsWith('!') ? c.substring(1) : '!$c';
+
+  static String _boolIf(String cond, String whenTrue, String whenFalse) {
+    final t = whenTrue.trim(), f = whenFalse.trim();
+    if (t == f) return f;
+    if (t == 'true' && f == 'false') return cond;
+    if (t == 'false' && f == 'true') return _negAtom(cond);
+    if (t == 'true') return _orBool(cond, f);
+    if (f == 'true') return _orBool(_negAtom(cond), t);
+    if (t == 'false') return _andBool(_negAtom(cond), f);
+    if (f == 'false') return _andBool(cond, t);
+    return _orBool(_andBool(cond, t), _andBool(_negAtom(cond), f));
+  }
+
+  /// Merges list items where at least one variant/band is a `Cond(test, item)`
+  /// and others have different band tests or are unconditional (`true`),
+  /// combining both the inner item and the exact state+width predicate.
+  X _mergeCond(List<X?> given, List<X> xs) {
+    final inner = _merge([
+      for (var i = 0; i < given.length; i++)
+        given[i] == null ? null : (xs[i] is Cond ? (xs[i] as Cond).item : xs[i]),
+    ]);
+    String testAt(int i) => xs[i] is Cond ? (xs[i] as Cond).test : 'true';
+    final variants = _variants;
+    if (variants == null) {
+      var expr = 'false';
+      for (var i = 0; i < xs.length; i++) {
+        final t = testAt(i);
+        if (t == 'false') continue;
+        final mask = List<bool>.filled(xs.length, false)..[i] = true;
+        expr = _orBool(expr, _andBool(_test(mask), t));
+      }
+      return expr == 'true' ? inner : Cond(expr, inner);
+    }
+
+    final baseTest = testAt(0);
+    String? darkTest;
+    final emitted = <(Set<String>, String)>[];
+    final overrides = <(String, String)>[];
+    for (var i = 1; i < xs.length; i++) {
+      final g = variants.groups[i - 1];
+      if (g.anim || given[i] == null) continue;
+      final t = testAt(i);
+      if (g.key == 'scheme:dark') {
+        if (t != baseTest) darkTest = t;
+        continue;
+      }
+      final atoms = g.atoms;
+      var effective = g.isDark && darkTest != null ? darkTest : baseTest;
+      for (final (subAtoms, subT) in emitted) {
+        if (subAtoms.length <= atoms.length && subAtoms.every(atoms.contains)) {
+          effective = subT;
+        }
+      }
+      if (effective == t) continue;
+      emitted.add((atoms, t));
+      var effKey = g.key;
+      if (_revealStripKey != null && effKey.startsWith('$_revealStripKey ')) {
+        effKey = effKey.substring(_revealStripKey!.length + 1);
+      }
+      overrides.add((effKey, t));
+    }
+    var expr = baseTest;
+    if (darkTest != null && darkTest != baseTest) {
+      expr = _boolIf('context.isDark', darkTest, expr);
+    }
+    for (final (k, t) in overrides) {
+      final cond = k == 'scheme:dark' ? 'context.isDark' : 'context.isOn(${str(_sk(k))})';
+      expr = _boolIf(cond, t, expr);
+    }
+    return expr == 'true' ? inner : Cond(expr, inner);
+  }
+
+  /// Unifies isomorphic Flutter layout/clip widget pairs across bands/states so
+  /// their shared children merge in place instead of cloning entire subtrees:
+  /// - `Row` <-> `Column` -> `Flex(direction: Axis.horizontal | Axis.vertical)`
+  /// - `ClipRRect` <-> `ClipRect` -> `ClipRRect(borderRadius: ... | BorderRadius.zero)`
+  List<X>? _unifyLayoutWrappers(List<X> xs) {
+    if (xs.every((x) => x is Call && x.pos.isEmpty && (x.name == 'Row' || x.name == 'Column'))) {
+      final calls = xs.cast<Call>();
+      if (calls.any((c) => c.name == 'Row') && calls.any((c) => c.name == 'Column')) {
+        final ctorConst = calls.every((c) => c.ctorConst);
+        return [
+          for (final c in calls)
+            Call(
+              'Flex',
+              named: {
+                'direction': Lit(c.name == 'Row' ? 'Axis.horizontal' : 'Axis.vertical'),
+                ...c.named,
+              },
+              ctorConst: ctorConst,
+            )..why = c.why,
+        ];
+      }
+    }
+    if (xs.every(
+      (x) =>
+          x is Call &&
+          x.pos.isEmpty &&
+          (x.name == 'ClipRRect' || x.name == 'ClipRect') &&
+          !x.named.containsKey('clipper'),
+    )) {
+      final calls = xs.cast<Call>();
+      if (calls.any((c) => c.name == 'ClipRRect') && calls.any((c) => c.name == 'ClipRect')) {
+        final ctorConst = calls.every((c) => c.ctorConst);
+        return [
+          for (final c in calls)
+            c.name == 'ClipRRect'
+                ? c
+                : (Call(
+                    'ClipRRect',
+                    named: {'borderRadius': const Lit('BorderRadius.zero'), ...c.named},
+                    ctorConst: ctorConst,
+                  )..why = c.why),
+        ];
+      }
+    }
+    return null;
   }
 
   static bool _sameStrings(List<String> a, List<String> b) {
@@ -9954,7 +10135,16 @@ class Emitter {
       final vals = [for (final items in activeByKey) items[k]];
       final merged = _merge(vals);
       final on = [for (final v in vals) v != null];
-      items.add(on.every((v) => v) ? merged : Cond(_variants != null ? _variantTest(on) : _test(on), merged));
+      if (on.every((v) => v)) {
+        items.add(merged);
+      } else {
+        final outer = _variants != null ? _variantTest(on) : _test(on);
+        if (merged case final Cond inner) {
+          items.add(Cond(_andBool(outer, inner.test), inner.item));
+        } else {
+          items.add(Cond(outer, merged));
+        }
+      }
     }
     return ListX(items);
   }
@@ -9962,6 +10152,7 @@ class Emitter {
   String? _idOf(X x) => switch (x) {
     Ref r when r.id.isNotEmpty => r.id,
     Named nm => _idOf(nm.inner),
+    Cond c => _idOf(c.item),
     Call c when c.named['child'] != null => _idOf(c.named['child']!),
     Call c when c.name == 'LayoutBuilder' && c.named['builder'] is Fn => _idOf((c.named['builder'] as Fn).body),
     Call c when c.name == 'Stack' && c.named['children'] is ListX && (c.named['children'] as ListX).items.length == 1 =>
@@ -11771,6 +11962,8 @@ class Emitter {
     'Transform.rotate.angle': 'angle',
     'FlexCell.mainSize': 'mainSize',
     'FlexCell.crossSize': 'crossSize',
+    'FlexCell.mainSizeFraction': 'mainSizeFraction',
+    'FlexCell.crossSizeFraction': 'crossSizeFraction',
     'TrackCell.width': 'width',
     'TrackCell.height': 'height',
   };
@@ -11895,6 +12088,26 @@ class Emitter {
         _walk(c.pos[1], sig, leaves, ctx, names);
         _darkSide = prev;
         sig.write(')');
+      case Call c when (c.name == 'context.state' || c.name == 'context.stateOf') && c.pos.length >= 2 && c.pos.last is MapX:
+        final pushed = c.sourceNode is Node;
+        if (pushed) _walkIn.add(c.sourceNode! as Node);
+        sig
+          ..write(c.name)
+          ..write('(');
+        for (var i = 0; i < c.pos.length; i++) {
+          final argCtx = i >= c.pos.length - 2 ? ctx : c.name;
+          _walk(c.pos[i], sig, leaves, argCtx, names);
+          sig.write(',');
+        }
+        for (final e in c.named.entries) {
+          sig
+            ..write(e.key)
+            ..write(':');
+          _walk(e.value, sig, leaves, '${c.name}.${e.key}', names);
+          sig.write(',');
+        }
+        sig.write(')');
+        if (pushed) _walkIn.removeLast();
       case Call c when options.sourceShapeOnly && c.name == 'Size' && ctx == 'SnappedPicture.natural' && c.k:
         leaf(c, _exprKey(c), 'Size', 'naturalSize');
       case Call c when _insetSides(c) != null:
@@ -14030,52 +14243,68 @@ class _FocusStateState extends State<_FocusState> {
     var changed = true;
     while (changed) {
       changed = false;
+      final defNameSet = {for (final d in _defs) d.name};
       final useCount = <String, int>{};
+      final sharedSameScopeDefs = <String>{};
       final usedInRoot = <String>{};
       final singleCall = <String, Call>{};
       void countUses(X root, {bool inRoot = false}) {
-        final seen = Set<X>.identity();
-        void walk(X x, {bool inLoop = false}) {
-          if (!inLoop && !seen.add(x)) return;
+        // Track `(node, enclosingFn)` so a shared `Ref` rendered in two
+        // DIFFERENT `Fn` scopes (e.g. one inside a `LayoutBuilder` and one
+        // outside) is counted as 2 uses (never inlined + duplicated!), while a
+        // shared `Ref` rendered twice in the SAME `Fn` scope is counted once
+        // and tagged in `sharedSameScopeDefs` so only `Pick`-free small widgets
+        // (which `code.dart` hoists into one `final` local) can inline.
+        final seenInScope = <Fn?, Set<X>>{};
+        void walk(X x, {bool inLoop = false, Fn? scope}) {
+          final scopeSet = seenInScope.putIfAbsent(scope, Set<X>.identity);
+          if (!inLoop && !scopeSet.add(x)) {
+            if (x is Ref && x.call != null && defNameSet.contains(x.call!.name)) {
+              sharedSameScopeDefs.add(x.call!.name);
+            }
+            return;
+          }
           switch (x) {
             case Ref r:
-              walk(r.call ?? r.body, inLoop: inLoop);
+              walk(r.call ?? r.body, inLoop: inLoop, scope: scope);
             case Sel s:
-              walk(s.flag, inLoop: inLoop);
-              walk(s.on, inLoop: inLoop);
-              walk(s.off, inLoop: inLoop);
+              walk(s.flag, inLoop: inLoop, scope: scope);
+              walk(s.on, inLoop: inLoop, scope: scope);
+              walk(s.off, inLoop: inLoop, scope: scope);
             case Call c:
-              useCount[c.name] = (useCount[c.name] ?? 0) + (inLoop ? 2 : 1);
-              if (useCount[c.name] == 1) singleCall[c.name] = c;
-              if (inRoot) usedInRoot.add(c.name);
+              if (defNameSet.contains(c.name)) {
+                useCount[c.name] = (useCount[c.name] ?? 0) + (inLoop ? 2 : 1);
+                if (useCount[c.name] == 1) singleCall[c.name] = c;
+                if (inRoot) usedInRoot.add(c.name);
+              }
               for (final p in c.pos) {
-                walk(p, inLoop: inLoop);
+                walk(p, inLoop: inLoop, scope: scope);
               }
               for (final v in c.named.values) {
-                walk(v, inLoop: inLoop);
+                walk(v, inLoop: inLoop, scope: scope);
               }
             case ListX l:
               for (final i in l.items) {
-                walk(i, inLoop: inLoop);
+                walk(i, inLoop: inLoop, scope: scope);
               }
             case Named nm:
-              walk(nm.inner, inLoop: inLoop);
+              walk(nm.inner, inLoop: inLoop, scope: scope);
             case Fn f:
-              walk(f.body, inLoop: inLoop);
+              walk(f.body, inLoop: inLoop, scope: f);
             case Then t:
-              walk(t.target, inLoop: inLoop);
+              walk(t.target, inLoop: inLoop, scope: scope);
             case Pick p:
               for (final (_, v) in p.runs) {
-                walk(v, inLoop: inLoop);
+                walk(v, inLoop: inLoop, scope: scope);
               }
             case Cond c:
-              walk(c.item, inLoop: inLoop);
+              walk(c.item, inLoop: inLoop, scope: scope);
             case ForX f:
-              if (f.data != null) walk(f.data!, inLoop: inLoop);
-              walk(f.body, inLoop: true);
+              if (f.data != null) walk(f.data!, inLoop: inLoop, scope: scope);
+              walk(f.body, inLoop: true, scope: scope);
             case RecordX r:
               for (final (_, v) in r.fields) {
-                walk(v, inLoop: inLoop);
+                walk(v, inLoop: inLoop, scope: scope);
               }
             case Lit _ || Param _ || Tap _ || Tok _:
           }
@@ -14128,6 +14357,10 @@ class _FocusStateState extends State<_FocusState> {
             case ForX _:
               ok = false;
             case Pick p:
+              if (sharedSameScopeDefs.contains(d.name)) {
+                ok = false;
+                return;
+              }
               for (final (_, v) in p.runs) {
                 inspect(v);
               }

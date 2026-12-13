@@ -696,6 +696,8 @@ class _StyleSheet {
         return 'boxSurface';
       case 'face':
         return _joinCamel(ctx, 'face');
+      case 'strutStyle':
+        return _joinCamel(ctx, 'strut');
       case 'font':
         return _joinCamel(ctx, 'font');
       case 'filter':
@@ -1078,7 +1080,8 @@ class _StyleSheet {
         unwrapped is Call) {
       final kind = switch (unwrapped.name) {
         'TextStyle' => 'textStyle',
-        'BoxDecoration' || 'GradientBand' || 'InnerShadow' => 'decoration',
+        'StrutStyle' => 'strutStyle',
+        'BoxDecoration' || 'GradientBand' || 'InnerShadow' || 'OuterShadow' || 'OutlineRing' => 'decoration',
         'FaceMetrics' => 'face',
         'InlineFont' => 'font',
         'ColorFilter.matrix' || 'ColorFilter.mode' => 'filter',
@@ -1120,8 +1123,9 @@ class _StyleSheet {
     // so identical hover/dark/rest decorations share one `const`.
     if (insideStyles && c.k && _isClosed(c, subst, owners, renames: renames) && !_isTrivialStyle(c)) {
       final innerKind = switch (c.name) {
-        'BoxDecoration' || 'GradientBand' || 'InnerShadow' => 'decoration',
+        'BoxDecoration' || 'GradientBand' || 'InnerShadow' || 'OuterShadow' || 'OutlineRing' => 'decoration',
         'TextStyle' => 'textStyle',
+        'StrutStyle' => 'strutStyle',
         'FaceMetrics' => 'face',
         'InlineFont' => 'font',
         'ColorFilter.matrix' || 'ColorFilter.mode' => 'filter',
@@ -1272,6 +1276,8 @@ class _StyleSheet {
         'style',
       ):
         return ('textStyle', 'TextStyle', true);
+      case ('Text' || 'Text.rich', 'strutStyle'):
+        return ('strutStyle', 'StrutStyle', true);
       case ('Padding' || 'Container' || 'AnimatedContainer' || 'AnimatedPadding', 'padding'):
         return ('padding', 'EdgeInsets', false);
       case ('Container' || 'AnimatedContainer' || 'InlineBox' || 'InlineFrameSpan', 'margin'):
@@ -2036,6 +2042,7 @@ class _StyleSheet {
     'Rect',
     'Shadow',
     'Size',
+    'StrutStyle',
     'SweepGradient',
     'TextDecoration',
     'TextDecorationStyle',

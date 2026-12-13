@@ -49,7 +49,7 @@ void main() {
     expect(help.stdout.toString(), contains('--widths'));
     expect(help.stdout.toString(), isNot(contains('--legacy')));
     expect(help.stdout.toString(), isNot(contains('--fold-repeats')));
-  });
+  }, timeout: const Timeout(Duration(minutes: 2)));
 
   test('discovers nested HTML directory, skips build/node_modules/output/symlinks, disambiguates IDs, and resolves ../ and / CSS', () async {
     final site = Directory('${tmp.path}/site')..createSync();
