@@ -97,6 +97,7 @@ type PageCache = {
   sources: string[];
   fragmentTargets: Set<string>;
   cssAstCache: Map<string, Root>;
+  baseHref: string | null;
 };
 
 const compileOne = (text: string): Compiled | null => { const r = compileList(text); return r.ok.length === 1 && !r.dropped.length ? r.ok[0]! : null; };
@@ -160,7 +161,20 @@ function buildPageCache(htmlPath: string, boardId?: string): PageCache {
   const elOf = new Map<string, Element>();
   for (const [e, id] of ids) elOf.set(id, e);
   const svgBytes = svgSpans(html).reduce((a, s) => a + nonWs(s), 0);
-  return { buf, html, doc, docEl, root, ids, fallbackHosts, allEls, elOf, byIdAttrMap, svgBytes, sources, fragmentTargets, cssAstCache: new Map() };
+  // HTML §4.2.3: only the first <base href="..."> (outside <template>/<svg>) sets the document base URL.
+  let baseHref: string | null = null;
+  const findBase = (el: Element) => {
+    if (baseHref !== null) return;
+    const t = tagOf(el);
+    if (t === "template" || t === "svg") return;
+    if (t === "base") {
+      const h = attr(el, "href");
+      if (h !== null) { baseHref = h; return; }
+    }
+    for (const k of elementChildren(el)) findBase(k);
+  };
+  findBase(docEl);
+  return { buf, html, doc, docEl, root, ids, fallbackHosts, allEls, elOf, byIdAttrMap, svgBytes, sources, fragmentTargets, cssAstCache: new Map(), baseHref };
 }
 
 export function textOf(cs: Style): Record<string, string> {
@@ -450,6 +464,8 @@ function readOnce(site: Site, opts: ReadOpts, x: OnceOpts = {}, cache?: PageCach
     },
     bare: (el, parent) => winners(candsFor(el, null, ua, NO_AUTHOR, [], hintsOf(el, "bare")), new Map(), { parent, root: rootState!.cs, isRoot: false, pseudo: null, tag: tagOf(el), flexParent: false, note: () => {} }).cs,
     note: (m) => msgs.add(svgAt, m),
+    resolveExternalSvg: (rawUrl, baseUrl) => site.readSvgFile(rawUrl, baseUrl ?? site.baseUrl),
+    baseUrl: site.baseUrl,
   };
 
   // an element in a display: none tree (its own or an ancestor's): Chrome keeps no style for it, and CDP's matched rules
@@ -937,13 +953,32 @@ function readOnce(site: Site, opts: ReadOpts, x: OnceOpts = {}, cache?: PageCach
     if (unresolved.length) msgs.add(where(el), id + ": var() with no value in " + unresolved.join(", ") + " (computes as unset)");
     const attrs: Record<string, string> = {};
     for (const a of ATTRS) { const v = attr(el, a); if (v !== null) attrs[a] = unPic(v); }
+    if (site.hasBaseHref) {
+      const resolveNavAttr = (attrName: string) => {
+        const raw = attrs[attrName];
+        if (!raw) return;
+        const trimmed = raw.trim();
+        if (!trimmed || trimmed.startsWith("#") || /^[a-z][a-z0-9+.-]*:/i.test(trimmed)) return;
+        const abs = site.abs(trimmed, site.baseUrl);
+        if (!abs) return;
+        try {
+          const u = new URL(abs);
+          attrs[attrName] = u.origin === ORIGIN ? u.pathname + u.search + u.hash : abs;
+        } catch {
+          attrs[attrName] = abs;
+        }
+      };
+      if (tag === "a" || tag === "area") resolveNavAttr("href");
+      if (tag === "form") resolveNavAttr("action");
+      if (tag === "button" || tag === "input") resolveNavAttr("formaction");
+    }
     const candidate = tag === "img" ? imageCandidate(el, env, st.cs) : null;
     if (candidate) attrs.src = unPic(candidate.url);
     let natural: any = null;
     const picAttr = tag === "img" || (tag === "input" && (attr(el, "type") ?? "").toLowerCase() === "image") ? "src" : tag === "video" ? "poster" : null;
     if (picAttr && attrs[picAttr] !== undefined && !attrs[picAttr]!.startsWith("picture:")) {
       const raw = attrs[picAttr]!;
-      const pic = site.picture(raw, site.pageUrl);
+      const pic = site.picture(raw, site.baseUrl);
       if (pic) { attrs[picAttr] = pic.ref; natural = pic.natural; }
       else {
         msgs.add(where(el), id + ": " + picAttr + " not read as a picture: " + raw.slice(0, 120));
@@ -2151,6 +2186,7 @@ export function readPage(htmlPath: string, opts: ReadOpts): { page: any; message
   const extraDirs = (opts.extraCss ?? []).map((p) => dirname(resolve(p)));
   const site = new Site(opts.siteRoot ?? dirname(htmlPath), htmlPath, opts.fontsDir ?? null, opts.picsDir ?? null, opts.standIns ?? null, extraDirs);
   const cache = buildPageCache(htmlPath, opts.boardId);
+  site.setBaseHref(cache.baseHref);
   const base0 = readOnce(site, opts, {}, cache);
   const extraContainerBounds = opts.ranges !== false && base0.hasContainer ? containerWidthBounds(site, opts, base0.media, cache) : [];
   const list = opts.ranges === false ? [] : widthRanges(base0.media, opts.viewport.width, opts.widths ?? [390, 768, 1440], extraContainerBounds);

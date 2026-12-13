@@ -4,9 +4,10 @@
  * svg element's own color. Following the svg's color is found as the resolver finds it: the cascade again under the svg
  * with its color a probe value, and whatever comes out as the probe follows it.
  */
-import type { Element, AnyNode } from "domhandler";
+import { Element, type AnyNode } from "domhandler";
 import { serializeOuter } from "parse5";
 import { adapter } from "parse5-htmlparser2-tree-adapter";
+import { parseHtml, parseXhtml } from "./parse.ts";
 import type { Style } from "./computed";
 
 export const SVG_NS = "http://www.w3.org/2000/svg";
@@ -28,6 +29,9 @@ export type SvgCtx = {
    * under the given parent style (null: everything initial) */
   bare?: (el: Element, parent: Style | null) => Style;
   note?: (what: string) => void;
+  /** Resolve a confined external SVG file (for <use href="sprite.svg#id">). */
+  resolveExternalSvg?: (rawUrl: string, baseUrl?: string) => { text: string; url: string } | null;
+  baseUrl?: string;
 };
 
 const isEl = (n: AnyNode): n is Element => n.type === "tag" || n.type === "script" || n.type === "style";
@@ -128,9 +132,163 @@ export function svgMarkup(svg: Element, ctx: SvgCtx): string {
     if (kept.length) d.attribs.style = kept.join("; ");
     else delete d.attribs.style;
   }
+  if (ctx.resolveExternalSvg) resolveExternalUses(clone, ctx);
   if (!clone.attribs.xmlns) setAttr(clone, "xmlns", SVG_NS);
   clone.parent = null;
   return serializeOuter(clone as any, { treeAdapter: adapter } as any);
+}
+
+const MAX_EXTERNAL_USE_DEPTH = 4;
+const MAX_EXTERNAL_USE_INLINES = 64;
+
+function parseSvgDoc(text: string): Element | null {
+  try {
+    const doc = parseXhtml(text);
+    const root = doc.children.find(isEl);
+    if (root) return root;
+  } catch {
+    // Fall back to permissive HTML5 parser if external SVG has non-strict XML syntax.
+  }
+  const doc = parseHtml(text);
+  const stack: AnyNode[] = [...doc.children];
+  while (stack.length) {
+    const cur = stack.shift()!;
+    if (isEl(cur)) {
+      if (cur.name.toLowerCase() === "svg") return cur;
+      stack.push(...cur.children);
+    }
+  }
+  return null;
+}
+
+function resolveExternalUses(rootSvg: Element, ctx: SvgCtx) {
+  const resolver = ctx.resolveExternalSvg;
+  if (!resolver) return;
+  let counter = 0;
+  let inlinedCount = 0;
+  let hostDefs: Element | null = null;
+  const importedFiles = new Map<string, { prefix: string; idMap: Map<string, string>; defsAdded: boolean; doc: Element }>();
+
+  const getHostDefs = (): Element => {
+    if (hostDefs) return hostDefs;
+    const existing = rootSvg.children.find((c) => isEl(c) && c.name.toLowerCase() === "defs") as Element | undefined;
+    if (existing) {
+      hostDefs = existing;
+      return existing;
+    }
+    const defs = new Element("defs", {}, []);
+    defs.namespace = SVG_NS;
+    defs.parent = rootSvg;
+    rootSvg.children.unshift(defs);
+    hostDefs = defs;
+    return defs;
+  };
+
+  const rewriteRefs = (el: Element, idMap: Map<string, string>) => {
+    for (const node of inOrder(el)) {
+      const id = node.attribs.id;
+      if (id && idMap.has(id)) node.attribs.id = idMap.get(id)!;
+      for (const [k, v] of Object.entries(node.attribs)) {
+        if (!v) continue;
+        if (k === "href" || k === "xlink:href") {
+          if (v.startsWith("#")) {
+            const mapped = idMap.get(v.slice(1));
+            if (mapped) node.attribs[k] = "#" + mapped;
+          }
+        } else if (v.includes("url(#")) {
+          node.attribs[k] = v.replace(/url\(\s*['"]?#([^)'"\s]+)['"]?\s*\)/g, (whole, refId: string) => {
+            const mapped = idMap.get(refId);
+            return mapped ? `url(#${mapped})` : whole;
+          });
+        }
+      }
+    }
+  };
+
+  const expandTree = (container: Element, currentBase: string | undefined, depth: number, active: Set<string>) => {
+    for (const el of inOrder(container)) {
+      if (el.name.toLowerCase() !== "use") continue;
+      const rawHref = (el.attribs.href ?? el.attribs["xlink:href"] ?? "").trim();
+      const hashIdx = rawHref.indexOf("#");
+      if (hashIdx <= 0) continue; // Internal `#id` or missing fragment — handled by emitter/flutter_svg.
+      const filePart = rawHref.slice(0, hashIdx);
+      const fragId = rawHref.slice(hashIdx + 1).trim();
+      if (!fragId) continue;
+      if (depth >= MAX_EXTERNAL_USE_DEPTH) {
+        ctx.note?.("external svg <use> nested too deep: " + rawHref);
+        continue;
+      }
+      if (inlinedCount >= MAX_EXTERNAL_USE_INLINES) {
+        ctx.note?.("external svg <use> limit reached: " + rawHref);
+        return;
+      }
+      const loaded = resolver(filePart, currentBase);
+      if (!loaded) {
+        ctx.note?.("external svg <use> file not found: " + rawHref);
+        continue;
+      }
+      const cycleKey = `${loaded.url}#${fragId}`;
+      if (active.has(cycleKey)) {
+        ctx.note?.("external svg <use> cycle ignored: " + rawHref);
+        continue;
+      }
+      let entry = importedFiles.get(loaded.url);
+      if (!entry) {
+        const extRoot = parseSvgDoc(loaded.text);
+        if (!extRoot) {
+          ctx.note?.("external svg <use> could not be parsed: " + rawHref);
+          continue;
+        }
+        const prefix = `h2f_ext_${counter++}_`;
+        const idMap = new Map<string, string>();
+        for (const n of inOrder(extRoot)) {
+          if (n.attribs.id && !idMap.has(n.attribs.id)) {
+            idMap.set(n.attribs.id, prefix + n.attribs.id);
+          }
+        }
+        entry = { prefix, idMap, defsAdded: false, doc: extRoot };
+        importedFiles.set(loaded.url, entry);
+      }
+      const target = inOrder(entry.doc).find((n) => n.attribs.id === fragId);
+      if (!target) {
+        ctx.note?.(`external svg <use> target #${fragId} not found in ${filePart}`);
+        continue;
+      }
+      inlinedCount++;
+      const defs = getHostDefs();
+      if (!entry.defsAdded) {
+        entry.defsAdded = true;
+        for (const n of inOrder(entry.doc)) {
+          if (n.name.toLowerCase() === "defs") {
+            for (const child of n.children) {
+              if (!isEl(child)) continue;
+              const clonedDef = child.cloneNode(true) as Element;
+              rewriteRefs(clonedDef, entry.idMap);
+              clonedDef.parent = defs;
+              defs.children.push(clonedDef);
+            }
+          }
+        }
+      }
+      const scopedTargetId = entry.idMap.get(fragId) ?? (entry.prefix + fragId);
+      // Avoid duplicating the same target if referenced multiple times from the same SVG.
+      const alreadyInDefs = defs.children.some((c) => isEl(c) && c.attribs.id === scopedTargetId);
+      if (!alreadyInDefs) {
+        const clonedTarget = target.cloneNode(true) as Element;
+        rewriteRefs(clonedTarget, entry.idMap);
+        clonedTarget.attribs.id = scopedTargetId;
+        const nextActive = new Set(active);
+        nextActive.add(cycleKey);
+        expandTree(clonedTarget, loaded.url, depth + 1, nextActive);
+        clonedTarget.parent = defs;
+        defs.children.push(clonedTarget);
+      }
+      el.attribs.href = "#" + scopedTargetId;
+      if ("xlink:href" in el.attribs) delete el.attribs["xlink:href"];
+    }
+  };
+
+  expandTree(rootSvg, ctx.baseUrl, 0, new Set());
 }
 
 // (v2.5) svg markup carries author CSS, as the resolver's svgAuthor writes it: the markup as written so far, its style

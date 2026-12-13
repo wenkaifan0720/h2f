@@ -41,21 +41,55 @@ export type Loaded = { text: string; url: string; counted: string; google: boole
 
 export class Site {
   readonly pageUrl: string;
+  baseUrl: string;
+  hasBaseHref = false;
   readonly pics: Pictures;
   private readonly allowedRoots: string[];
   private readonly gfRoot: string | null;
   private readonly sheetCache = new Map<string, Loaded>();
+  private readonly svgFileCache = new Map<string, { text: string; url: string } | null>();
   /** standIns: the folder of the stand-in faces (fontmap.json's files); null reads the page as it is, the stand-in rule off */
   constructor(readonly root: string, readonly htmlPath: string, readonly fontsDir: string | null, picsDir: string | null, readonly standIns: string | null = null, extraRoots: string[] = []) {
     const rel = relative(root, htmlPath);
     if (rel.startsWith("..")) throw new Error(htmlPath + " is not under the site root " + root);
     this.pageUrl = new URL("/" + rel.split(sep).map(encodeURIComponent).join("/"), ORIGIN).href;
+    this.baseUrl = this.pageUrl;
     // picture:<id> references: the site's pics folder (where reader-compare stages them), then --pics
     this.pics = new Pictures(picsDir, [join(root, "pics"), ...(picsDir ? [picsDir] : [])]);
     this.allowedRoots = [realDir(root), realDir(fontsDir), realDir(picsDir), realDir(standIns), ...extraRoots.map(realDir)].filter(
       (d): d is string => !!d,
     );
     this.gfRoot = fontsDir ? realDir(join(fontsDir, "gf")) : null;
+  }
+  setBaseHref(href: string | null) {
+    if (href == null || !href.trim()) {
+      this.baseUrl = this.pageUrl;
+      this.hasBaseHref = false;
+      return;
+    }
+    const resolved = this.abs(href, this.pageUrl);
+    this.baseUrl = resolved ?? this.pageUrl;
+    this.hasBaseHref = resolved !== null;
+  }
+  /** Read a confined external SVG file (for <svg><use href="sprite.svg#id">), cached per site. */
+  readSvgFile(rawUrl: string, base: string): { text: string; url: string } | null {
+    const abs = this.abs(rawUrl, base);
+    if (!abs) return null;
+    if (this.svgFileCache.has(abs)) return this.svgFileCache.get(abs)!;
+    const f = this.fileOf(abs);
+    if (!f) { this.svgFileCache.set(abs, null); return null; }
+    try {
+      const st = statSync(f);
+      if (st.size > 4 * 1024 * 1024) { this.svgFileCache.set(abs, null); return null; }
+      let text = readFileSync(f, "utf8");
+      if (text.startsWith(BOM)) text = text.slice(1);
+      const res = { text, url: abs };
+      this.svgFileCache.set(abs, res);
+      return res;
+    } catch {
+      this.svgFileCache.set(abs, null);
+      return null;
+    }
   }
   /** Canonical URL for an authorized local file: site-origin when under site root, else file:// URL. */
   urlOfFile(filePath: string): string {

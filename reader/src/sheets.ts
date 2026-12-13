@@ -73,7 +73,11 @@ type Ctx = {
   containers?: ContainerQuery[];
   /** Per-page cache of parsed PostCSS roots so repeated reads across widths/schemes skip postcss.parse. */
   astCache?: Map<string, Root>;
+  /** Active @import URL stack for cycle detection while still allowing legitimate repeated imports. */
+  activeImports?: Set<string>;
 };
+
+const MAX_IMPORT_CSS_BYTES = 16 * 1024 * 1024;
 
 /** url() images in a value as picture:<id> (local files of the site); other addresses stay, with a message. */
 export function picUrls(value: string, base: string, site: Site | null, msgs: Messages, where: string): string {
@@ -302,15 +306,23 @@ function importSheet(a: AtRule, c: Ctx, where: string) {
     p = p.slice(i + 1).trim();
     if (!supports(/^\s*\(|^\s*not\s|^\s*selector\(/i.test(cond) ? cond : "(" + cond + ")")) return;
   }
-  if (p && !mediaMatches(p, c.env, c.msgs, where)) return;
+  if (p) {
+    c.env.seen?.push(p);
+    c.env.mediaRules?.push(p);
+    if (!mediaMatches(p, c.env, c.msgs, where)) return;
+  }
   const abs = c.site.abs(href, c.base);
   if (!abs) { c.msgs.add(where, "@import address not read: " + href); return; }
+  if (c.activeImports?.has(abs)) { c.msgs.add(where, "@import cycle ignored: " + href); return; }
+  if (c.out.cssBytes > MAX_IMPORT_CSS_BYTES) { c.msgs.add(where, "@import byte limit exceeded"); return; }
   const got = c.site.sheet(abs, c.msgs, where);
   if (!got) return;
   readSheet(got.google || !c.site?.standIns ? got.text : standIn(got.text, "'"), got.url, got.counted, { ...c, layerPrefix: layer === null ? c.layerPrefix : c.layerPrefix ? c.layerPrefix + "." + layer : layer, depth: (c.depth ?? 0) + 1 });
 }
 /** One sheet (its text as served) walked in place, its source bytes counted. */
 function readSheet(served: string, url: string, counted: string, c: Ctx) {
+  if (c.activeImports?.has(url)) { c.msgs.add(url, "@import cycle ignored: " + url); return; }
+  if (c.out.cssBytes > MAX_IMPORT_CSS_BYTES) { c.msgs.add(url, "@import byte limit exceeded"); return; }
   c.out.cssBytes += nonWs(counted);
   const file = c.site?.fileOf(url) ?? url;
   const cacheKey = file + "\0" + served;
@@ -319,7 +331,9 @@ function readSheet(served: string, url: string, counted: string, c: Ctx) {
     try { root = postcss.parse(served, { from: file }); } catch (e) { c.msgs.add(file, "stylesheet not parsed: " + (e as Error).message); return; }
     c.astCache?.set(cacheKey, root);
   }
-  walk(root.nodes, { ...c, where: { file, line0: 1, col0: 1 }, base: url, parentSel: null, seenRule: { v: false }, ns: { v: null } });
+  const nextActive = new Set(c.activeImports);
+  nextActive.add(url);
+  walk(root.nodes, { ...c, where: { file, line0: 1, col0: 1 }, base: url, parentSel: null, seenRule: { v: false }, ns: { v: null }, activeImports: nextActive });
 }
 
 // ------------------------------------------------------------------------------------------- the browser's sheet
@@ -354,7 +368,7 @@ export function uaSheets(env: Env, msgs: Messages): Sheets {
 /** The page's <style> blocks and linked sheets in document order, after the font map's stand-in faces. */
 export function authorSheets(doc: Document, file: string, env: Env, msgs: Messages, site: Site | null = null, astCache?: Map<string, Root>, extraCss: string[] = []): Sheets {
   const out: Sheets = { rules: [], fonts: [], keyframes: {}, cssBytes: 0, layers: [] };
-  const base = site ? site.pageUrl : pathToFileURL(file).href;
+  const base = site ? site.baseUrl : pathToFileURL(file).href;
   // the stand-in rule (--stand-ins): native's faces declared ahead of the page's own, from the folder given
   if (site?.standIns) for (const f of STAND_IN_FACES) {
     const file = join(site.standIns, f.file);
@@ -370,7 +384,11 @@ export function authorSheets(doc: Document, file: string, env: Env, msgs: Messag
       const l = locOf(el);
       const where0 = l ? `${file}:${l.line}:${l.col}` : file;
       const text = textContent(el);
-      if (media && !mediaMatches(media, env, msgs, where0)) return;
+      if (media) {
+        env.seen?.push(media);
+        env.mediaRules?.push(media);
+        if (!mediaMatches(media, env, msgs, where0)) return;
+      }
       out.cssBytes += nonWs(text);
       const tl = (el.children[0] as any)?.sourceCodeLocation;
       const where: Where = { file, line0: tl ? tl.startLine : l?.line ?? 1, col0: tl ? tl.startCol : l?.col ?? 1 };
@@ -391,7 +409,11 @@ export function authorSheets(doc: Document, file: string, env: Env, msgs: Messag
       if (/(^|\s)alternate(\s|$)/i.test(attr(el, "rel") ?? "") || attr(el, "disabled") !== null || !href?.trim()) return;
       if (!site) { msgs.add(where0, "linked stylesheet not read (no site): " + href); return; }
       const media = attr(el, "media");
-      if (media && !mediaMatches(media, env, msgs, where0)) return;
+      if (media) {
+        env.seen?.push(media);
+        env.mediaRules?.push(media);
+        if (!mediaMatches(media, env, msgs, where0)) return;
+      }
       const abs = site.abs(href, base);
       const got = abs ? site.sheet(abs, msgs, where0) : null;
       if (!got) return;
@@ -432,7 +454,7 @@ export function inlineDecls(el: Element, file: string, msgs: Messages, site: Sit
   const l = (el as any).sourceCodeLocation?.attrs?.style;
   const where = l ? `${file}:${l.startLine}:${l.startCol}` : file;
   if (!site) return declList(s, where, msgs);
-  return declList(site.standIns ? standIn(s, '"') : s, where, msgs).map((d) => ({ ...d, value: picUrls(d.value, site.pageUrl, site, msgs, where) }));
+  return declList(site.standIns ? standIn(s, '"') : s, where, msgs).map((d) => ({ ...d, value: picUrls(d.value, site.baseUrl, site, msgs, where) }));
 }
 /** A declaration list read with CSS's error recovery: each part up to a top-level ";" is a declaration when it is
  * <name>: <value>; a part that isn't is dropped (with a message) and the rest are kept, as browsers do. */
