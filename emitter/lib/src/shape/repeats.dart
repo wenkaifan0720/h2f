@@ -1134,6 +1134,58 @@ extension _RepeatLoops on Emitter {
         continue;
       }
 
+      // Priority 1b: interleaved divider + extracted `_Def` pairs (`[D, A1, D, A2, ...]`)
+      // folded into `for (final item in data) ...[D, A(item)]`.
+      if (i + 3 < items.length) {
+        final sep = items[i];
+        final firstPaired = _unwrapDefCall(items[i + 1], byName, enclosingDef: enclosingDef);
+        if (firstPaired != null &&
+            sep is! Cond &&
+            sep is! ForX &&
+            sep is! Pick &&
+            !_containsForX(sep) &&
+            !_hasUniqueIdentity(sep)) {
+          final subst = enclosingDef != null && enclosingDef.subst.isNotEmpty ? enclosingDef.subst : null;
+          final owners = enclosingDef != null && enclosingDef.owners.isNotEmpty ? enclosingDef.owners : null;
+          final sepKey = _exprKey(sep, subst: subst, owners: owners);
+          final sepCall = _unwrapDefCall(sep, byName, enclosingDef: enclosingDef);
+          // Only treat `sep` as a divider when it is not itself the same `_Def` as the paired item.
+          if (sepCall == null || !identical(sepCall.def, firstPaired.def)) {
+            final runCalls = <Call>[firstPaired.call];
+            final callItems = <X>[items[i + 1]];
+            var j = i + 2;
+            while (j + 1 < items.length) {
+              if (_exprKey(items[j], subst: subst, owners: owners) != sepKey) break;
+              final next = _unwrapDefCall(items[j + 1], byName, enclosingDef: enclosingDef);
+              if (next == null || !identical(next.def, firstPaired.def) || next.wrap.sig != firstPaired.wrap.sig) {
+                break;
+              }
+              runCalls.add(next.call);
+              callItems.add(items[j + 1]);
+              j += 2;
+            }
+            if (runCalls.length >= 2) {
+              final folded = _tryFoldDefRun(
+                firstPaired.def,
+                firstPaired.wrap,
+                runCalls,
+                callItems,
+                enclosingDef,
+                bound,
+                section,
+                hoistData,
+              );
+              if (folded != null) {
+                out.add(folded.withParts(folded.data, ListX([sep, folded.body])));
+                changed = true;
+                i = j;
+                continue;
+              }
+            }
+          }
+        }
+      }
+
       // Priority 2: contiguous run of unextracted sibling subtrees with identical skeleton.
       final foldedAnon = _tryFoldAnonymousRun(items, i, enclosingDef, bound, expandedMemo);
       if (foldedAnon != null) {
@@ -1141,6 +1193,33 @@ extension _RepeatLoops on Emitter {
         changed = true;
         i = foldedAnon.nextIndex;
         continue;
+      }
+
+      // Priority 2b: interleaved divider + unextracted sibling pairs (`[D, row1, D, row2, ...]`).
+      if (i + 3 < items.length) {
+        final sep = items[i];
+        if (sep is! Cond && sep is! ForX && sep is! Pick && !_containsForX(sep) && !_hasUniqueIdentity(sep)) {
+          final subst = enclosingDef != null && enclosingDef.subst.isNotEmpty ? enclosingDef.subst : null;
+          final owners = enclosingDef != null && enclosingDef.owners.isNotEmpty ? enclosingDef.owners : null;
+          final sepKey = _exprKey(sep, subst: subst, owners: owners);
+          if (_exprKey(items[i + 2], subst: subst, owners: owners) == sepKey) {
+            final oddItems = <X>[];
+            var j = i;
+            while (j + 1 < items.length && _exprKey(items[j], subst: subst, owners: owners) == sepKey) {
+              oddItems.add(items[j + 1]);
+              j += 2;
+            }
+            if (oddItems.length >= 2) {
+              final foldedOdd = _tryFoldAnonymousRun(oddItems, 0, enclosingDef, bound, expandedMemo);
+              if (foldedOdd != null && foldedOdd.nextIndex >= 2) {
+                out.add(foldedOdd.loop.withParts(foldedOdd.loop.data, ListX([sep, foldedOdd.loop.body])));
+                changed = true;
+                i += foldedOdd.nextIndex * 2;
+                continue;
+              }
+            }
+          }
+        }
       }
 
       out.add(items[i]);

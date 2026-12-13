@@ -476,11 +476,22 @@ class Node extends Kid {
     // whatever HTML the host drew it with.
     final hook = str((j['hook'] as Map?)?['tag']);
     final tag = (str(j['tag']) ?? 'div').toLowerCase();
+    // An unhooked self-closing `<status-bar/>` or `<icon .../>` in raw HTML5 is
+    // parsed as an open element wrapping its following siblings; replacing it
+    // with an empty placeholder would silently drop real page content.
+    final hasRealKids = (j['children'] as List? ?? const []).any(
+      (c) => c is Map && (c.containsKey('tag') || (c['text'] is String && (c['text'] as String).trim().isNotEmpty)),
+    );
+    final resolvedTag = tagHooks.contains(hook)
+        ? hook!
+        : (hook == 'icon' && tag != 'svg'
+              ? 'icon'
+              : (hook == null && hasRealKids && (tagHooks.contains(tag) || tag == 'icon') ? 'span' : tag));
     final n = Node(
       id: str(j['id']),
       // An icon the host drew as an svg is that svg; one it left as the
       // placeholder is an icon (`<icon name size color>`).
-      tag: tagHooks.contains(hook) ? hook! : (hook == 'icon' && tag != 'svg' ? 'icon' : tag),
+      tag: resolvedTag,
       hookAttrs: strs((j['hook'] as Map?)?['attrs']),
       name: str(j['name']),
       attrs: strs(j['attrs']),

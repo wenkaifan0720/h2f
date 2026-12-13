@@ -467,3 +467,24 @@ const cssBoxNames = <String>{
   'TrackSize',
   'Tracks',
 };
+
+final _dartStringsAndComments = RegExp(
+  r"//[^\n]*|r?'''[\s\S]*?'''|"
+  'r?"""[\\s\\S]*?"""|'
+  r"r'[^'\n]*'|"
+  'r"[^"\\n]*"|'
+  r"'(?:\\.|[^'\\])*'|"
+  '"(?:\\\\.|[^"\\\\])*"',
+);
+final _dartIdentifier = RegExp(r'(?<!\.)\b[A-Za-z_]\w*\b');
+
+/// Strips Dart comments and string literals from [source] for identifier scans.
+String stripDartStringsAndComments(String source) => source.replaceAll(_dartStringsAndComments, ' ');
+
+/// Whether Dart [source] references any exported `css_box` symbol outside
+/// comments and string literals (preventing false-positive unused imports from
+/// text like `'Cash Balance'` or `'Latest 20 Tracks'`).
+bool usesCssBoxCode(String source) {
+  final stripped = stripDartStringsAndComments(source);
+  return _dartIdentifier.allMatches(stripped).any((m) => cssBoxNames.contains(m[0]));
+}

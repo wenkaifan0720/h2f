@@ -2,7 +2,7 @@
 /// (`components.dart`), emitted when `emitPages` lowers `>= 2` pages together.
 library;
 
-import 'defaults.dart' show cssBoxNames;
+import 'defaults.dart' show usesCssBoxCode;
 import 'names.dart';
 
 /// Top-level helper names reserved for `components.dart` when shared across pages.
@@ -484,8 +484,7 @@ class SharedComponents {
     final usesAsync = RegExp(r'\bTimer\(').hasMatch(codeOnly);
     final usesMath = codeOnly.contains('math.min<double>(') || codeOnly.contains('math.max<double>(');
     final usesUi = codeOnly.contains('ImageFilter.');
-    final words = RegExp(r'[A-Z]\w*').allMatches(codeOnly).map((m) => m[0]).toSet();
-    final usesCssBox = words.any(cssBoxNames.contains);
+    final usesCssBox = usesCssBoxCode(codeOnly);
     final usesServices = codeOnly.contains('LogicalKeyboardKey.');
     final usesSvg = codeOnly.contains('SvgPicture.');
     final usesNav = codeOnly.contains('RouteScope.go(');

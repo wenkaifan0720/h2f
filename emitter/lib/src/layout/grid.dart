@@ -239,12 +239,22 @@ extension _Grid on Emitter {
       }
     }
     stats.plainFlows++;
+    final effectiveCross = j == 'center' && cross == 'CrossAxisAlignment.stretch' ? 'CrossAxisAlignment.center' : cross;
+    final gridAl = switch (effectiveCross) {
+      'CrossAxisAlignment.center' => 'Alignment.topCenter',
+      'CrossAxisAlignment.end' => 'Alignment.topRight',
+      _ => 'Alignment.topLeft',
+    };
+    final promoteGridStretch =
+        !options.referenceOnly &&
+        effectiveCross != 'CrossAxisAlignment.stretch' &&
+        items.any((c) => !_shrinksInArea(c));
     final colWidget = Call(
       'Column',
       named: {
         'mainAxisSize': (aligned || display == 'inline-grid') ? const Lit('MainAxisSize.min') : null,
         'mainAxisAlignment': mainAlign == 'MainAxisAlignment.start' || aligned ? null : Lit(mainAlign),
-        'crossAxisAlignment': Lit(j == 'center' && cross == 'CrossAxisAlignment.stretch' ? 'CrossAxisAlignment.center' : cross),
+        'crossAxisAlignment': Lit(promoteGridStretch ? 'CrossAxisAlignment.stretch' : effectiveCross),
         'spacing': gap,
         'children': ListX([
           for (final c in items) () {
@@ -254,17 +264,27 @@ extension _Grid on Emitter {
                 js != 'auto' &&
                 js != 'normal' &&
                 js != 'stretch';
+            final mt = _pxOf(c, 'margin-top'), mb = _pxOf(c, 'margin-bottom');
             if (customJ) {
               final al = switch (js) {
                 'center' => 'Alignment.topCenter',
                 'end' || 'flex-end' || 'right' => 'Alignment.topRight',
                 _ => 'Alignment.topLeft',
               };
+              if (!_shrinksInArea(c)) {
+                return _plainChild(c, mt, mb, defaultAlign: al);
+              }
               return Call('Align', named: {'alignment': Lit(al), 'child': _fitChild(c)});
             }
-            return cross == 'CrossAxisAlignment.stretch' && j != 'center'
-                ? _plainChild(c, _pxOf(c, 'margin-top'), _pxOf(c, 'margin-bottom'))
-                : _fitChild(c);
+            if (effectiveCross == 'CrossAxisAlignment.stretch') {
+              return _plainChild(c, mt, mb);
+            }
+            if (promoteGridStretch) {
+              return _shrinksInArea(c)
+                  ? Call('Align', named: {'alignment': Lit(gridAl), 'child': _fitChild(c)})
+                  : _plainChild(c, mt, mb, defaultAlign: gridAl);
+            }
+            return _fitChild(c);
           }(),
         ]),
       },
@@ -528,7 +548,11 @@ extension _Grid on Emitter {
     for (final b in page.bands) {
       if (b <= pwInt && b > bandFloor) bandFloor = b;
     }
-    var avail = bandFloor > 0 ? bandFloor.toDouble() : math.min(page.width, 360.0);
+    final baseFloor = math.min(page.width, 360.0);
+    if (bandFloor > 0 && bandFloor.toDouble() != baseFloor && _recordBoxes != null) {
+      _BoxCache._ancestors(n, _recordBoxes!.bandSensitive);
+    }
+    var avail = bandFloor > 0 ? bandFloor.toDouble() : baseFloor;
     final selfChrome = (_padding(n) + _border(n)).h + _pxOf(n, 'margin-left') + _pxOf(n, 'margin-right');
     var divisor = 1;
     for (var cur = n, p = n.parent; p != null; cur = p, p = p.parent) {
@@ -896,6 +920,7 @@ extension _Grid on Emitter {
       required bool tightH,
       required bool alignJustify,
       String? crossAlignInStretchedRow,
+      double? cellShareW,
     }) {
       final ch = _bb(c, 'height', horizontal: false);
       final statedH = (ch != null && ch.isFixed) || (c.tag == 'svg' && ch == null && _svgAttrSize(c, attrsOnly: true).$2 != null);
@@ -905,25 +930,41 @@ extension _Grid on Emitter {
       final ownJ = (js == null || js == 'auto') ? (ji ?? 'stretch') : js;
       final explicitJustify = alignJustify && ownJ != 'stretch' && ownJ != 'normal' && ownJ != 'legacy';
       // CSS Grid §11.3 / CSS Align §6.1: `justify-self: stretch` only applies
-      // to `width: auto` items; an item with a definite fixed `width` aligns
-      // to `start` inside its `1fr` cell rather than stretching to fill it.
-      final fixedWJustify = alignJustify && tightW && statedW && !explicitJustify;
+      // to `width: auto` items; an item with a definite fixed `width` (or a
+      // definite transferred width from `height` + `aspect-ratio`, e.g.
+      // `aspect-ratio: 2/3; height: 186px`) aligns to `start` inside its `1fr`
+      // cell and may overflow the track rather than being clamped to it.
+      final ratio = _statedRatio(c);
+      final transferredW = !statedW && statedH && ch != null && ch.isPx && ratio != null && ratio > 0
+          ? (_borderBox(c) ? ch.px * ratio : math.max(0.0, ch.px - (_padding(c) + _border(c)).v) * ratio + (_padding(c) + _border(c)).h)
+          : null;
+      final effectiveFixedW = (cw != null && cw.isPx) ? cw.px : transferredW;
+      final fixedWJustify = alignJustify && tightW && (statedW || transferredW != null) && !explicitJustify;
       final needsJustifyAlign = explicitJustify || fixedWJustify;
       final nonStretchedInStretch = crossAlignInStretchedRow != null && crossAlignInStretchedRow != 'CrossAxisAlignment.stretch';
       final itemTightH = tightH && !statedH && !nonStretchedInStretch;
       final wrapAlign = tightH && (statedH || nonStretchedInStretch);
+      // Check if an item with a definite fixed/transferred width overflows its
+      // `1fr` track (possible when `overflow: hidden` zeroes min-content track
+      // contribution). Inside `Expanded`, `Align` clamps `maxWidth` to the track
+      // width, whereas CSS Grid lets the item paint at its true width.
+      final overflowsTrack = !options.referenceOnly &&
+          tightW &&
+          effectiveFixedW != null &&
+          cellShareW != null &&
+          effectiveFixedW + _pxOf(c, 'margin-left') + _pxOf(c, 'margin-right') > cellShareW + 0.5;
       X child = _box(
         c,
         Ctx(
           Parent.row,
-          tightW: tightW && !wrapAlign && !needsJustifyAlign,
+          tightW: tightW && !wrapAlign && !needsJustifyAlign && !overflowsTrack,
           tightH: itemTightH,
-          fillW: tightW && wrapAlign && !needsJustifyAlign,
+          fillW: tightW && wrapAlign && !needsJustifyAlign && !overflowsTrack,
         ),
       );
-      if (wrapAlign || needsJustifyAlign) {
-        final hAlign = needsJustifyAlign
-            ? (fixedWJustify
+      if (wrapAlign || needsJustifyAlign || overflowsTrack) {
+        final hAlign = (needsJustifyAlign || overflowsTrack)
+            ? (fixedWJustify || !explicitJustify
                   ? (_rtl(n) ? 'Right' : 'Left')
                   : switch (ownJ) {
                       'center' => 'Center',
@@ -944,10 +985,24 @@ extension _Grid on Emitter {
           ('bottom', 'Center') => 'Alignment.bottomCenter',
           _ => 'Alignment.$vAlign$hAlign',
         };
-        if (needsJustifyAlign && !statedW && !_contentWide(child)) {
+        if (needsJustifyAlign && !statedW && transferredW == null && !_contentWide(child)) {
           child = Emitter._wrapInsideSticky(child, (inner) => Call('IntrinsicWidth', named: {'child': inner}));
         }
-        child = Emitter._wrapInsideSticky(child, (inner) => Call('Align', named: {'alignment': Lit(align), 'child': inner}));
+        child = Emitter._wrapInsideSticky(
+          child,
+          (inner) => overflowsTrack
+              ? Call(
+                  'OverflowBox',
+                  named: {
+                    'alignment': Lit(align),
+                    'minWidth': const Lit('0'),
+                    'maxWidth': const Lit('double.infinity'),
+                    'fit': const Lit('.deferToChild'),
+                    'child': inner,
+                  },
+                )
+              : Call('Align', named: {'alignment': Lit(align), 'child': inner}),
+        );
       }
       final m = _marginEdges(c);
       if (!m.isZero) {
@@ -1012,12 +1067,32 @@ extension _Grid on Emitter {
         final cellAlign = rowStretch ? cell.cellCross : null;
         if (tr.kind == 'fr') {
           final f = flexes[frIdx++] ~/ g;
+          double? shareW;
+          final availW = _gridMinAvailW(n);
+          var fixedPx = colGapPx * (cols - 1);
+          var totalFr = 0.0;
+          for (final t0 in tracks) {
+            if (t0.kind == 'px') {
+              fixedPx += t0.val;
+            } else if (t0.kind == 'fr') {
+              totalFr += t0.val;
+            }
+          }
+          if (totalFr > 0 && availW > 0) {
+            var spanFr = 0.0, spanPx = 0.0;
+            for (var j = cell.start; j < cell.start + cell.span; j++) {
+              if (tracks[j].kind == 'fr') spanFr += tracks[j].val;
+              if (tracks[j].kind == 'px') spanPx += tracks[j].val;
+            }
+            shareW = spanPx + (availW - fixedPx) * (spanFr / totalFr) + colGapPx * (cell.span - 1);
+          }
           final child = buildItem(
             c,
             tightW: true,
             tightH: rowStretch,
             alignJustify: true,
             crossAlignInStretchedRow: cellAlign,
+            cellShareW: shareW,
           );
           rowChildren.add(Call('Expanded', named: {'flex': f == 1 ? null : Lit('$f'), 'child': child}));
         } else if (tr.kind == 'px') {

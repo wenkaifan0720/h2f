@@ -797,6 +797,7 @@ extension _Flow on Emitter {
     String justify = 'MainAxisAlignment.start',
     bool tightH = false,
     bool boundedH = true,
+    bool reverse = false,
   }) {
     X? no(String why) {
       _Flex._lineWhy[n] = 'a column: $why';
@@ -831,6 +832,7 @@ extension _Flow on Emitter {
     // `OverflowBox(maxHeight: double.infinity)` preserves `minHeight` from the
     // parent while allowing vertical overflow past the container's bottom.
     final singleOverflowGrow = !options.referenceOnly &&
+        !reverse &&
         safeFlexH &&
         stretch &&
         kids.length == 1 &&
@@ -875,11 +877,11 @@ extension _Flow on Emitter {
         safeFlexH &&
         boundedH &&
         !_scrollsOn(n, 'y') &&
-        (hasActiveGrow || hasActiveAutoTop || hasActiveAutoBottom) &&
+        (hasActiveGrow || (!reverse && (hasActiveAutoTop || hasActiveAutoBottom))) &&
         (!hasFixedH || _fixedColumnFits(n, kids, gap, skipGrowing: true));
     final canFixedJustify =
         !options.referenceOnly &&
-        safeFlexH &&
+        (safeFlexH || hasFixedH) &&
         !hasActiveGrow &&
         !hasActiveAutoTop &&
         !hasActiveAutoBottom &&
@@ -1025,7 +1027,7 @@ extension _Flow on Emitter {
       if (b != null && !b.isAuto && !(grow > 0 && (inertGrow || zeroBasis))) return no('an item with a stated basis');
       for (final side in ['top', 'bottom']) {
         final m = parseLen(k['margin-$side']);
-        if (m != null && m.isAuto && !options.referenceOnly && (noFreeSpaceGrow || (safeFlexH && !hasActiveGrow))) {
+        if (m != null && m.isAuto && !options.referenceOnly && !reverse && (noFreeSpaceGrow || (safeFlexH && !hasActiveGrow))) {
           continue;
         }
         if (m != null && (m.keyword != null || m.share != null || m.px < 0)) {
@@ -1048,6 +1050,7 @@ extension _Flow on Emitter {
           (!options.referenceOnly &&
               (k['flex-wrap'] ?? 'nowrap') == 'nowrap' &&
               (const {'inline-block', 'inline-flex', 'inline-grid'}.contains(kd) ||
+                  _isFullWidthShare(k) ||
                   (_bb(k, 'width', horizontal: true)?.isFixed ?? false) ||
                   (kd == 'flex' &&
                       (_columnFlex(k) ||
@@ -1097,26 +1100,31 @@ extension _Flow on Emitter {
           const {'start', 'flex-start', 'center', 'end', 'flex-end'}.contains(s);
       final customSelfStretch = !options.referenceOnly && !stretch && (s == 'stretch' || s == 'normal');
       X item;
+      final colAl = switch (align) {
+        'CrossAxisAlignment.center' => 'Alignment.topCenter',
+        'CrossAxisAlignment.end' => 'Alignment.topRight',
+        _ => 'Alignment.topLeft',
+      };
       if (customSelfAlign) {
         final al = switch (s) {
           'center' => 'Alignment.topCenter',
           'end' || 'flex-end' => 'Alignment.topRight',
           _ => 'Alignment.topLeft',
         };
-        item = Call('Align', named: {'alignment': Lit(al), 'child': _fitChild(kn, top: mt, bottom: mb)});
+        item = !options.referenceOnly && fullShare
+            ? _plainChild(kn, mt, mb, tightH: growsTightH, defaultAlign: al)
+            : Call('Align', named: {'alignment': Lit(al), 'child': _fitChild(kn, top: mt, bottom: mb)});
       } else if (promoteColStretch && !customSelfStretch && !fullShare) {
-        final al = switch (align) {
-          'CrossAxisAlignment.center' => 'Alignment.topCenter',
-          'CrossAxisAlignment.end' => 'Alignment.topRight',
-          _ => 'Alignment.topLeft',
-        };
-        item = Call('Align', named: {'alignment': Lit(al), 'child': _fitChild(kn, top: mt, bottom: mb)});
+        item = Call('Align', named: {'alignment': Lit(colAl), 'child': _fitChild(kn, top: mt, bottom: mb)});
       } else if (promoteColStretch && (customSelfStretch || fullShare)) {
-        item = _plainChild(kn, mt, mb, tightH: growsTightH);
+        item = _plainChild(kn, mt, mb, tightH: growsTightH, defaultAlign: customSelfStretch ? 'Alignment.topLeft' : colAl);
       } else if (customSelfStretch || (!options.referenceOnly && !stretch && fullShare)) {
         item = Call(
           'SizedBox',
-          named: {'width': const Lit('double.infinity'), 'child': _plainChild(kn, mt, mb, tightH: growsTightH)},
+          named: {
+            'width': const Lit('double.infinity'),
+            'child': _plainChild(kn, mt, mb, tightH: growsTightH, defaultAlign: customSelfStretch ? 'Alignment.topLeft' : colAl),
+          },
         );
       } else {
         item = stretch ? _plainChild(kn, mt, mb, tightH: growsTightH) : _fitChild(kn, top: mt, bottom: mb);
@@ -1127,14 +1135,26 @@ extension _Flow on Emitter {
       children.add(_wrapSlotLoop(kn, item));
       if (autoBottom) children.add(Call('Spacer'));
     }
+    final singleMatchesH = !options.referenceOnly &&
+        tightH &&
+        kids.length == 1 &&
+        kids.single is Node &&
+        () {
+          final kn = kids.single as Node;
+          final nh = _bb(n, 'height', horizontal: false);
+          final kh = _bb(kn, 'height', horizontal: false);
+          if (nh == null || !nh.isPx || kh == null || !kh.isPx) return false;
+          final nRoomH = nh.px - (_padding(n) + _border(n)).v;
+          return (kh.px - nRoomH).abs() <= 0.01 && _pxOf(kn, 'margin-top') == 0 && _pxOf(kn, 'margin-bottom') == 0;
+        }();
     if (!options.referenceOnly &&
+        !reverse &&
         children.length == 1 &&
         children.single is! ForX &&
         stretch &&
         !aligned &&
-        !tightH &&
-        _contentTall(n, flex: true) &&
-        justify == 'MainAxisAlignment.start') {
+        justify == 'MainAxisAlignment.start' &&
+        ((!tightH && _contentTall(n, flex: true)) || singleMatchesH)) {
       return children.single;
     }
     X col = Call(
@@ -1144,6 +1164,7 @@ extension _Flow on Emitter {
         'mainAxisSize': (aligned || shrinkWrapH || canMinHJustify || canOverflowCol) ? const Lit('MainAxisSize.min') : null,
         'mainAxisAlignment': (justify == 'MainAxisAlignment.start' || aligned || canOverflowCol) ? null : Lit(justify),
         'crossAxisAlignment': Lit(promoteColStretch ? 'CrossAxisAlignment.stretch' : align),
+        'verticalDirection': reverse ? const Lit('VerticalDirection.up') : null,
         'spacing': explicitGap ? null : (gapX ?? (gap == 0 ? null : nx(gap))),
         'children': ListX(children),
       },
@@ -1151,8 +1172,8 @@ extension _Flow on Emitter {
     if (canOverflowCol) {
       final vAl = switch (justify) {
         'MainAxisAlignment.center' => 'Alignment.centerLeft',
-        'MainAxisAlignment.end' => 'Alignment.bottomLeft',
-        _ => 'Alignment.topLeft',
+        'MainAxisAlignment.end' => reverse ? 'Alignment.topLeft' : 'Alignment.bottomLeft',
+        _ => reverse ? 'Alignment.bottomLeft' : 'Alignment.topLeft',
       };
       col = Call(
         'OverflowBox',
@@ -1533,9 +1554,10 @@ extension _Flow on Emitter {
     if (mh != null && mh.keyword != 'none') return false;
     if (_roomFits(p)) return true;
     // A fixed-height flex row still fits a non-stretched auto-height flex
-    // column whose conservative child heights + gaps fit inside the row's
-    // inner height without clipping or overflowing.
-    if (!options.referenceOnly && _columnFlex(n)) {
+    // column or block flow whose conservative child heights + gaps fit inside
+    // the row's inner height without clipping or overflowing.
+    final nd = _display(n);
+    if (!options.referenceOnly && (_columnFlex(n) || const {'block', 'flow-root', 'list-item'}.contains(nd))) {
       final pd = _display(p);
       final pBoxH = _bb(p, 'height', horizontal: false);
       if ((pd == 'flex' || pd == 'inline-flex') &&
@@ -1548,14 +1570,19 @@ extension _Flow on Emitter {
           for (final k in _inFlow(n))
             if (k is Node || (k as Run).text.trim().isNotEmpty) k,
         ];
-        final rowGap = _gap(n['row-gap']);
+        final rowGap = _columnFlex(n) ? _gap(n['row-gap']) : 0.0;
         var estH = rowGap * math.max(0, kids.length - 1);
         var ok = kids.isNotEmpty && roomH > 0;
         for (final k in kids) {
           if (!ok) break;
           if (k is! Node) {
-            ok = false;
-            break;
+            final lh = _textHigh(n);
+            if (lh == null) {
+              ok = false;
+              break;
+            }
+            estH += lh;
+            continue;
           }
           final ch = _bb(k, 'height', horizontal: false);
           final hPx = ch != null && ch.isPx ? ch.px : _estColumnItemHeight(k);
@@ -1576,12 +1603,23 @@ extension _Flow on Emitter {
 
   /// A block box of a plain column: a `Center` over its greatest width
   /// where its side margins are `auto`, its margins a `Padding`.
-  X _plainChild(Node k, double top, double bottom, {bool tightH = false}) {
-    if (_bandCaches == null) return _buildPlainChild(k, top, bottom, tightH: tightH);
-    return _cachedBox(k, (top, bottom, tightH, _useNode?.id), () => _buildPlainChild(k, top, bottom, tightH: tightH));
+  X _plainChild(Node k, double top, double bottom, {bool tightH = false, String defaultAlign = 'Alignment.topLeft'}) {
+    if (_bandCaches == null) return _buildPlainChild(k, top, bottom, tightH: tightH, defaultAlign: defaultAlign);
+    return _cachedBox(
+      k,
+      (top, bottom, tightH, defaultAlign, _useNode?.id),
+      () => _buildPlainChild(k, top, bottom, tightH: tightH, defaultAlign: defaultAlign),
+    );
   }
 
-  X _buildPlainChild(Node k, double top, double bottom, {bool forceFillW = false, bool tightH = false}) {
+  X _buildPlainChild(
+    Node k,
+    double top,
+    double bottom, {
+    bool forceFillW = false,
+    bool tightH = false,
+    String defaultAlign = 'Alignment.topLeft',
+  }) {
     final boundedMax = _centredBoundedMax(k);
     final centred = boundedMax != null || _centredMax(k);
     final w = parseLen(k['width']), maxW = parseLen(k['max-width']);
@@ -1597,7 +1635,7 @@ extension _Flow on Emitter {
                 (k.tag == 'svg' ? _svgAttrSize(k, attrsOnly: true).$1 != null : _natural[k]?.$1 != null)));
     final pW = (k.parent == null || identical(k.parent, page.root)) ? null : _bb(k.parent!, 'width', horizontal: true);
     final pRoomW = pW != null && pW.isPx ? pW.px - (_padding(k.parent!) + _border(k.parent!)).h : null;
-    final matchesParentW = tightH &&
+    final matchesParentW = (tightH || !options.referenceOnly) &&
         !centred &&
         !(maxW != null && maxW.isFixed) &&
         w != null &&
@@ -1645,7 +1683,7 @@ extension _Flow on Emitter {
       ),
     );
     if (pctShare) {
-      final alignLit = Lit(alignCenter ? 'Alignment.topCenter' : (alignRight ? 'Alignment.topRight' : 'Alignment.topLeft'));
+      final alignLit = Lit(alignCenter ? 'Alignment.topCenter' : (alignRight ? 'Alignment.topRight' : defaultAlign));
       if (w.share! == 0.0) {
         child = Call(
           'Align',
@@ -1668,7 +1706,7 @@ extension _Flow on Emitter {
       child = Call(
         'OverflowBox',
         named: {
-          'alignment': Lit(alignCenter ? 'Alignment.topCenter' : (alignRight ? 'Alignment.topRight' : 'Alignment.topLeft')),
+          'alignment': Lit(alignCenter ? 'Alignment.topCenter' : (alignRight ? 'Alignment.topRight' : defaultAlign)),
           'minWidth': const Lit('0'),
           'maxWidth': const Lit('double.infinity'),
           'fit': const Lit('.deferToChild'),
@@ -1699,7 +1737,7 @@ extension _Flow on Emitter {
     } else if (hasFixedW) {
       child = Call(
         'Align',
-        named: {'alignment': Lit(alignRight ? 'Alignment.topRight' : 'Alignment.topLeft'), 'child': child},
+        named: {'alignment': Lit(alignRight ? 'Alignment.topRight' : defaultAlign), 'child': child},
       );
     }
     final m = (!options.referenceOnly && _inClosedDetails(k))

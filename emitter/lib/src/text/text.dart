@@ -149,7 +149,8 @@ extension _Text on Emitter {
       final va = k['vertical-align'] ?? 'baseline';
       if (!const {'baseline', 'top', 'middle', 'bottom', 'text-top', 'text-bottom'}.contains(va)) return null;
       final iw = _bb(k, 'width', horizontal: true);
-      if (iw != null && iw.keyword == null && iw.share != null) return null;
+      final fullWidthImg = !options.referenceOnly && k.tag == 'img' && _display(k) == 'inline' && _isFullWidthShare(k);
+      if (iw != null && iw.keyword == null && iw.share != null && !fullWidthImg) return null;
       // An auto-width `inline-block` with wrappable text needs CSS shrink-to-fit
       // (wrapping at available width); Flutter's IntrinsicWidth would lock its
       // minIntrinsicWidth to the unwrapped single-line width.
@@ -159,6 +160,54 @@ extension _Text on Emitter {
           _display(k) != 'inline-flex' &&
           !_unbreakable(k)) {
         return null;
+      }
+      // CSS 2.1 §10.8.1: a baseline-aligned atomic inline box on its own line
+      // still shares the line box with the parent block's strut. Lowering to a
+      // bare Align/Column drops that strut (losing 3-6px when a smaller
+      // inline-flex/inline-block sits inside a larger parent font-size). Only
+      // take the bare shortcut when the parent strut is zero or the atom's own
+      // vertical box comfortably absorbs both strut ascent and descent.
+      if (va == 'baseline' && const {'inline-flex', 'inline-block', 'inline-grid'}.contains(_display(k))) {
+        final parentFs = px(t['font-size']) ?? 16;
+        final plh = _lineHeightPx(t);
+        if (parentFs > 0.5 && plh > 0.5) {
+          final (pa, pd, _, _) = _fontBox(t);
+          final halfLead = (plh - pa - pd) / 2;
+          final strutAbove = pa + halfLead;
+          final strutBelow = pd + halfLead;
+          final pad = _padding(k), bor = _border(k), mar = _marginEdges(k);
+          final kt = k.text ?? t;
+          final (ka, kd, _, _) = _fontBox(kt);
+          final klh = _lineHeightPx(kt);
+          final khl = (klh - ka - kd) / 2;
+          final atomAbove = mar.t + pad.t + bor.t + ka + khl;
+          final atomBelow = _baselineAtBottom(k) ? mar.b : (mar.b + pad.b + bor.b + kd + khl);
+          if (atomAbove < strutAbove - 0.5 || atomBelow < strutBelow - 0.5) {
+            return null;
+          }
+        }
+      } else if (va == 'baseline' && k.tag == 'img' && _display(k) == 'inline') {
+        // When the containing block fixes a definite height or max-height,
+        // lowering a standalone inline <img> via `Padding(bottom: desc)` would
+        // shrink/clamp the image inside that tight box instead of letting CSS
+        // inline layout overflow past the box edge. Leave it to InlineFlow.
+        final nh = _bb(n, 'height', horizontal: false);
+        final nMaxH = parseLen(n['max-height']);
+        if ((nh != null && !nh.isAuto) ||
+            (nMaxH != null && !nMaxH.isAuto && nMaxH.keyword != 'none')) {
+          return null;
+        }
+        final parentFs = px(t['font-size']) ?? 16;
+        final plh = _lineHeightPx(t);
+        if (parentFs > 0.5 && plh > 0.5) {
+          final (pa, pd, _, _) = _fontBox(t);
+          final halfLead = (plh - pa - pd) / 2;
+          final strutAbove = pa + halfLead;
+          final ih = _bb(k, 'height', horizontal: false);
+          if (ih == null || !ih.isPx || ih.px + _marginEdges(k).t < strutAbove - 0.5) {
+            return null;
+          }
+        }
       }
       atoms.add(k);
       expectAtom = false;
@@ -173,12 +222,31 @@ extension _Text on Emitter {
     if (atoms.length > 1 && align.$2 != 'CrossAxisAlignment.start') return null;
 
     X buildAtom(Node k) {
-      var child = _box(k, const Ctx(Parent.column));
+      final fullWidthImg = !options.referenceOnly && k.tag == 'img' && _display(k) == 'inline' && _isFullWidthShare(k);
+      var child = _box(
+        k,
+        fullWidthImg ? const Ctx(Parent.column, tightW: true, fillW: true) : const Ctx(Parent.column),
+      );
       final iw = _bb(k, 'width', horizontal: true);
-      if (!(iw?.isPx ?? false) && k.tag != 'svg' && k.tag != 'img' && !_contentWide(child)) {
+      if (!fullWidthImg && !(iw?.isPx ?? false) && k.tag != 'svg' && k.tag != 'img' && !_contentWide(child)) {
         child = Call('IntrinsicWidth', named: {'child': child});
       }
-      final m = _marginEdges(k);
+      var m = _marginEdges(k);
+      // CSS 2.1 §10.8.1: a baseline-aligned `display: inline` `<img>` rests its
+      // bottom margin edge on the parent line box's alphabetic baseline, leaving
+      // the parent strut's descender below it. Preserve that descender gap in
+      // pure Flutter Padding without dropping back to InlineFlow.
+      if (k.tag == 'img' && _display(k) == 'inline' && (k['vertical-align'] ?? 'baseline') == 'baseline') {
+        final parentFs = px(t['font-size']) ?? 16;
+        final plh = _lineHeightPx(t);
+        if (parentFs > 0.5 && plh > 0.5) {
+          final (pa, pd, _, _) = _fontBox(t);
+          final strutBelow = pd + (plh - pa - pd) / 2;
+          if (strutBelow > 0.5) {
+            m = Edges(m.l, m.t, m.r, m.b + double.parse(strutBelow.toStringAsFixed(2)), x: m.x);
+          }
+        }
+      }
       if (!m.isZero) {
         child = Call('Padding', named: {'padding': _insets(m, prop: 'margin', of: k), 'child': child});
       }
@@ -186,9 +254,13 @@ extension _Text on Emitter {
     }
 
     if (atoms.length == 1) {
+      final single = atoms.single;
+      if (!options.referenceOnly && single.tag == 'img' && _display(single) == 'inline' && _isFullWidthShare(single)) {
+        return buildAtom(single);
+      }
       return Call(
         'Align',
-        named: {'alignment': Lit(align.$1), 'heightFactor': const Lit('1'), 'child': buildAtom(atoms.single)},
+        named: {'alignment': Lit(align.$1), 'heightFactor': const Lit('1'), 'child': buildAtom(single)},
       );
     }
     return Call(
@@ -378,34 +450,40 @@ extension _Text on Emitter {
         },
       );
     } else if (!options.referenceOnly && pictured == null && _hasMissingFallbackSymbol(plainOut, t)) {
-      // Lock the line box to the primary font's exact CSS line-height (using
-      // explicit `height` even for `line-height: normal`, because Flutter's
-      // `StrutStyle(height: null, forceStrutHeight: true)` shrinks to 1.0x em)
-      // so CanvasKit's tall fallback symbol fonts (`▾`, `★`, `●`) don't inflate
-      // the line box.
-      named['strutStyle'] = _missingFallbackStrut(t, emoji: emoji);
+      // Lock the line box to the true CSS line-height (including taller resolved
+      // fallback faces when `line-height: normal`, e.g. Hiragino Sans for ☀/♥)
+      // so CanvasKit's tall Noto Sans Symbols doesn't inflate boxes while real
+      // fallback metrics aren't crushed either.
+      named['strutStyle'] = _missingFallbackStrut(plainOut, t, emoji: emoji);
     } else if (!options.referenceOnly) {
       // CSS 2.1 §10.8.1: every line box starts with the block's strut as its
       // minimum line height, even when a child span (or sole span) sets a
-      // smaller line-height.
+      // smaller line-height. Skip when a single-line block already contains a
+      // full-height run (e.g. `52 bpm`, `9 days`, `04:18.6`): Flutter's
+      // StrutStyle without forceStrutHeight inflates tight line-heights
+      // (`height < natural`) and `height: null` on fonts whose OS/2 win > hhea.
       final blockLh = _lineHeightPx(t);
       if (plainOut.any((p) => !identical(p.$2, t) && _lineHeightPx(p.$2) < blockLh - 0.01)) {
-        final s = _styleCall(t, emoji).named;
-        named['strutStyle'] = Call(
-          'StrutStyle',
-          named: {
-            for (final k in const [
-              'fontFamily',
-              'package',
-              'fontSize',
-              'fontWeight',
-              'fontStyle',
-              'height',
-              'leadingDistribution',
-            ])
-              k: s[k],
-          },
-        );
+        final hasFullRun = plainOut.any((p) => p.$1.trim().isNotEmpty && _lineHeightPx(p.$2) >= blockLh - 0.01);
+        final hasBreak = plainOut.any((p) => p.$1.contains('\n'));
+        final totalChars = plainOut.fold<int>(0, (acc, p) => acc + p.$1.length);
+        final skipSingleLineStrut = hasFullRun && !hasBreak && (!wraps || totalChars <= 24);
+        if (!skipSingleLineStrut) {
+          final s = _styleCall(t, emoji).named;
+          final size = px(t['font-size']) ?? 16;
+          final h = s['height'] ?? nx(double.parse((blockLh / size).toStringAsFixed(5)));
+          final forceTight = (t['line-height'] ?? 'normal') != 'normal' &&
+              plainOut.every((p) => _lineHeightPx(p.$2) <= blockLh + 0.01);
+          named['strutStyle'] = Call(
+            'StrutStyle',
+            named: {
+              for (final k in const ['fontFamily', 'package', 'fontSize', 'fontWeight', 'fontStyle']) k: s[k],
+              'height': h,
+              'leadingDistribution': s['leadingDistribution'] ?? const Lit('TextLeadingDistribution.even'),
+              if (forceTight) 'forceStrutHeight': const Lit('true'),
+            },
+          );
+        }
       }
     }
     if (pictured == null && sameStyle) {
@@ -429,7 +507,21 @@ extension _Text on Emitter {
               p.$2['font-family'] == t['font-family']),
     );
     final offGrid = (lh - lh.roundToDouble()).abs() > 0.01 && oneLine;
-    final emitOffGrid = options.referenceOnly && offGrid;
+    final totalPlainChars = plainOut.fold<int>(0, (acc, p) => acc + p.$1.length);
+    final estTextW = totalPlainChars * (px(t['font-size']) ?? 16) * 0.55;
+    // In plain mode, multi-line wrapping paragraphs & display headlines with
+    // fractional line-height (e.g. 15px * 1.5 = 22.5px, 30px * 1.15 = 34.5px)
+    // accumulate vertical drift across lines when Skia rounds each line to an
+    // integer; wrap only likely multi-line text in a concise LineBox.
+    final multiLineOffGrid =
+        !options.referenceOnly &&
+        offGrid &&
+        wraps &&
+        !hasGapSpan &&
+        _fluidFontSize(n, t) == null &&
+        (lh - lh.roundToDouble()).abs() >= 0.15 &&
+        estTextW > 320;
+    final emitOffGrid = (options.referenceOnly && offGrid) || multiLineOffGrid;
     final wideWord = wraps && !breaks && !singleWideWord && plainOut.any((p) => _longestWord(p.$1, p.$2) > 120);
     final hasBreakControl = wraps && !breaks && plainOut.any((p) => p.$1.contains(_zwsp) || p.$1.contains(_wordJoiner));
     // Emergency breaks in overflow-wrap:anywhere also count toward the
@@ -447,7 +539,8 @@ extension _Text on Emitter {
       // whole pixels, and the rest under it (CalculateLeadingSpace): the
       // face's metrics say where, at the text's size.
       final half = ((lh - a - d) / 2).floorToDouble();
-      final face = emitOffGrid ? _faceMetrics(t) : null;
+      final exactMetrics = options.referenceOnly && emitOffGrid;
+      final face = exactMetrics ? _faceMetrics(t) : null;
       _usesCssBox = true;
       text = Call(
         'LineBox',
@@ -786,6 +879,22 @@ extension _Text on Emitter {
     final hasBg = bg != null && bg != 'transparent' && !RegExp(r'[,/]\s*0\)$').hasMatch(bg);
     final hasBox = !pad.isZero || !bor.isZero || hasBg;
     if (!isSup && !isShortLink && !hasBox) return false;
+    // CSS Inline Layout §2.1: vertical padding and border on `display: inline`
+    // paint visually outside the inline box without expanding the line box.
+    // A native WidgetSpan expands the line box to its full padded height, so
+    // stay on InlineFlow whenever vertical padding/border protrudes past the
+    // parent line box's strut.
+    if (!isSup && (pad.t + bor.t > 0 || pad.b + bor.b > 0)) {
+      final kt = contentNode.text ?? k.text ?? t;
+      final (ka, kd, _, _) = _fontBox(kt);
+      final (pa, pd, _, _) = _fontBox(t);
+      final plh = _lineHeightPx(t);
+      final halfLead = (plh - pa - pd) / 2;
+      if (ka + pad.t + bor.t > pa + halfLead + 0.5 ||
+          kd + pad.b + bor.b > pd + halfLead + 0.5) {
+        return false;
+      }
+    }
     return true;
   }
 
@@ -798,7 +907,6 @@ extension _Text on Emitter {
     if (tt == 'uppercase') s = s.toUpperCase();
     if (tt == 'lowercase') s = s.toLowerCase();
     final emoji = _emoji.hasMatch(s);
-    final style = _textStyle(kt, emoji: emoji, node: identical(contentNode, k) ? k : k);
     final va = contentNode['vertical-align'] ?? k['vertical-align'] ?? 'baseline';
     final isSup = !isShortLink && (k.tag == 'sup' || va == 'super');
     final pad = _padding(contentNode), bor = _border(contentNode);
@@ -810,8 +918,16 @@ extension _Text on Emitter {
     final bg = _color(contentNode['background-color']);
     final argb = cssColor(contentNode['background-color']) ?? 0;
     final hasBg = bg != null && argb != 0;
-    final chipStrut = !options.referenceOnly && _hasMissingFallbackSymbol([(s, kt)], kt)
-        ? _missingFallbackStrut(kt, emoji: emoji)
+    // CSS Inline Layout §2.1: a `display: inline` box's painted background and
+    // padding wrap its font content box (normal height), NOT extra leading
+    // inherited from an ancestor paragraph (e.g. `line-height: 1.42`).
+    final hasBox = hasBg || border != null || !pad.isZero;
+    final chipKt = (hasBox && (kt['line-height'] ?? 'normal') != 'normal')
+        ? (Map<String, String>.of(kt)..['line-height'] = 'normal')
+        : kt;
+    final style = _textStyle(chipKt, emoji: emoji, node: identical(contentNode, k) ? k : k);
+    final chipStrut = !options.referenceOnly && _hasMissingFallbackSymbol([(s, chipKt)], chipKt)
+        ? _missingFallbackStrut([(s, chipKt)], chipKt, emoji: emoji)
         : null;
     X chip = Call(
       'Text',
@@ -1056,10 +1172,73 @@ extension _Text on Emitter {
     );
   }
 
-  Call _missingFallbackStrut(Map<String, String> t, {required bool emoji}) {
+  Call _missingFallbackStrut(List<(String, Map<String, String>)> out, Map<String, String> t, {required bool emoji}) {
     final s = _styleCall(t, emoji).named;
     final size = px(t['font-size']) ?? 16;
-    final h = s['height'] ?? nx(double.parse((_lineHeightPx(t) / size).toStringAsFixed(5)));
+    double targetPx = _lineHeightPx(t);
+    // When CSS `line-height: normal`, Blink computes the line box across BOTH
+    // the primary face and any fallback face resolved for missing glyphs
+    // (InlineBoxState::ComputeTextMetrics). Honor taller resolved fallback
+    // faces in `page.fonts` (e.g. Hiragino Sans for ☀ / ♥) so we don't crush
+    // them to the primary webfont's height while still shielding CanvasKit
+    // from inflated Noto Sans Symbols fallbacks.
+    if ((t['line-height'] ?? 'normal') == 'normal') {
+      final primary = _face(t);
+      if (primary != null) {
+        final missingCps = <int>{};
+        for (final (str, _) in out) {
+          for (final cp in str.runes) {
+            if (cp <= 0x7F || cp >= 0x1F000) continue;
+            if (cp == 0x00A0 ||
+                cp == 0x200B ||
+                cp == 0x200C ||
+                cp == 0x200D ||
+                cp == 0x2060 ||
+                cp == 0xFEFF ||
+                cp == 0xFE0E ||
+                cp == 0xFE0F) {
+              continue;
+            }
+            if (_emojiPresentation.hasMatch(String.fromCharCode(cp))) continue;
+            if (glyphAdvance(primary.file, cp) == null) missingCps.add(cp);
+          }
+        }
+        if (missingCps.isNotEmpty) {
+          // Follow CSS font fallback order: declared fallback families in
+          // `t['font-family']` first, then system fallback faces resolved in
+          // `page.fonts` (e.g. Hiragino Sans for ☀ / ♥), ignoring unrelated
+          // bundled faces used elsewhere on the page (like SF Pro status bar).
+          final declared = <String>[
+            for (final raw in (t['font-family'] ?? '').split(','))
+              raw.trim().replaceAll(RegExp('^["\']|["\']\$'), '').toLowerCase(),
+          ];
+          final candidates = <Face>[
+            for (final fam in declared)
+              for (final f in page.fonts)
+                if (f.file != primary.file && f.family.toLowerCase() == fam) f,
+            for (final f in page.fonts)
+              if (f.file != primary.file && f.file.startsWith(systemFontsDir) && f.family != options.emojiFamily) f,
+          ];
+          for (final cp in missingCps) {
+            for (final f in candidates) {
+              if (glyphAdvance(f.file, cp) == null) continue;
+              final m = fontMetrics(f.file);
+              if (m == null) break;
+              final k = size / m.upem;
+              final a = (m.ascent * k).roundToDouble();
+              final d = (-m.descent * k).roundToDouble();
+              final lg = (m.lineGap * k).roundToDouble();
+              final fbH = a + d + lg;
+              if (fbH > targetPx) targetPx = fbH;
+              break;
+            }
+          }
+        }
+      }
+    }
+    final h = (t['line-height'] ?? 'normal') != 'normal' && s['height'] != null
+        ? s['height']!
+        : nx(double.parse((targetPx / size).toStringAsFixed(5)));
     return Call(
       'StrutStyle',
       named: {

@@ -659,7 +659,7 @@ class Emitter {
     final hasNonFixedRootAbs = rootAbs.any((a) => a['position'] != 'fixed');
     if (hasNonFixedRootAbs && !hasFixedH) return false;
     if (rootAbs.any((a) => a['position'] == 'fixed') && !allowFixed) return false;
-    if (_floatsIn(root) || _scrolls(root) || (_clips(root) && !hasFixedH)) return false;
+    if (_floatsIn(root) || _scrolls(root)) return false;
     // A flex-column document root with auto height whose items use viewport
     // height (justify, flex-grow, or auto vertical margins) relies on
     // ScrollBox's viewport-sized page board rather than SingleChildScrollView's
@@ -923,7 +923,7 @@ class Emitter {
     final screenUsesUi = allParts.any((s) => s.contains('ImageFilter.'));
     final screenUsesSvg = allParts.any((s) => s.contains('SvgPicture.'));
     final screenUsesBase64 = !hasStyles && _images.isNotEmpty;
-    final screenUsesCssBox = RegExp(r'[A-Z]\w*').allMatches(allParts.join('\n')).any((m) => cssBoxNames.contains(m[0]));
+    final screenUsesCssBox = usesCssBoxCode(allParts.join('\n'));
     final rootBodyText = [...hoistedWithSize, body].join('\n');
     final bodyReadsState =
         RegExp(r'context\.(state|stateOf|isOn|keyframes)\b|CssStates\.(activate|setOwnerState)\b').hasMatch(rootBodyText) ||
@@ -1560,9 +1560,26 @@ class Emitter {
 
   bool _borderBox(Node n) => n['box-sizing'] == 'border-box';
 
+  /// Whether [n] is a non-replaced authored `display: inline` element that was
+  /// promoted to `'block'` solely because it wraps an in-flow block child
+  /// (CSS 2.1 §9.2.1.1 anonymous block splitting). `width`, `height`, `min-*`,
+  /// `max-*`, and `overflow` do not apply to non-replaced inline elements
+  /// (CSS 2.1 §10.2, §10.6.1, CSS Overflow §3).
+  bool _isSplitInline(Node n) {
+    if (n.pseudo != null || _isAbs(n) || identical(n, page.root)) return false;
+    final p = n.parent;
+    if (p != null) {
+      final pd = _display(p);
+      if (pd == 'flex' || pd == 'inline-flex' || pd == 'grid' || pd == 'inline-grid') return false;
+    }
+    final raw = (n['display'] ?? (_blockTags.contains(n.tag) ? 'block' : 'inline')).trim();
+    return raw == 'inline' && _holdsBlock(n);
+  }
+
   /// A declared size as the border box's: under `content-box` the padding and
   /// the border are added (CSS 2.1 10.2, css-sizing-3 3.1).
   Len? _bb(Node n, String prop, {required bool horizontal}) {
+    if (_isSplitInline(n)) return null;
     final l = parseLen(n[prop] == null ? null : _resolveCh(n, n[prop]!));
     if (l == null) {
       if (n[prop] != null) stats.gap('$prop: ${n[prop]}'.split('(').first);
@@ -1614,6 +1631,7 @@ class Emitter {
   double? _num(String? v) => v == null ? null : double.tryParse(v.trim());
 
   bool _clips(Node n) {
+    if (_isSplitInline(n)) return false;
     bool c(String? v) => v != null && v != 'visible';
     return c(n['overflow-x']) || c(n['overflow-y']) || c(n['overflow']);
   }
@@ -13864,17 +13882,79 @@ class _FocusStateState extends State<_FocusState> {
                     ..why = cur.why ?? peeled.why;
                 }
               }
-              // 2b) Collapse redundant nested IntrinsicWidth/IntrinsicHeight wrappers.
+              // 2b) Collapse redundant nested IntrinsicWidth/IntrinsicHeight wrappers
+              // and redundant IntrinsicWidth around naturally content-wide Text.
               if ((cur.name == 'IntrinsicWidth' || cur.name == 'IntrinsicHeight') &&
                   cur.pos.isEmpty &&
                   cur.named['key'] == null &&
                   cur.named.keys.every((k) => k == 'child') &&
                   peeled is Call &&
-                  peeled.name == cur.name &&
+                  peeled.named['key'] == null) {
+                if (peeled.name == cur.name && peeled.pos.isEmpty && peeled.named.keys.every((k) => k == 'child')) {
+                  return peeled;
+                }
+                if (cur.name == 'IntrinsicWidth' && (peeled.name == 'Text' || peeled.name == 'Text.rich')) {
+                  return peeled;
+                }
+              }
+              // 2c) Fuse redundant back-to-back ClipRect / ClipRRect wrappers
+              // (when no custom clipper is attached).
+              if ((cur.name == 'ClipRect' || cur.name == 'ClipRRect') &&
+                  cur.pos.isEmpty &&
+                  cur.named['clipper'] == null &&
+                  peeled is Call &&
                   peeled.pos.isEmpty &&
                   peeled.named['key'] == null &&
-                  peeled.named.keys.every((k) => k == 'child')) {
-                return peeled;
+                  peeled.named['clipper'] == null &&
+                  (peeled.name == 'ClipRect' || peeled.name == 'ClipRRect')) {
+                if (cur.name == 'ClipRect' && cur.named['key'] == null) {
+                  return peeled;
+                }
+                if (peeled.name == 'ClipRect' && peeled.named['child'] != null) {
+                  cur = Call(
+                    cur.name,
+                    named: {...cur.named, 'child': peeled.named['child']!},
+                    ctorConst: cur.ctorConst,
+                  )..why = cur.why ?? peeled.why;
+                }
+              }
+              // 2d) Collapse `SizedBox(width: W, height: H, child: ClipRect(child: Container(width: W, height: H, ..., child: ClipRect/ClipRRect(...))))`
+              // when the outer box has identical fixed dimensions and no extra paint/key.
+              if (cur.name == 'SizedBox' &&
+                  cur.pos.isEmpty &&
+                  cur.named['key'] == null &&
+                  cur.named['width'] != null &&
+                  cur.named['height'] != null &&
+                  cur.named.keys.every((k) => k == 'width' || k == 'height' || k == 'child') &&
+                  peeled is Call &&
+                  peeled.name == 'ClipRect' &&
+                  peeled.pos.isEmpty &&
+                  peeled.named['key'] == null &&
+                  peeled.named['clipper'] == null &&
+                  peeled.named['child'] != null) {
+                var box2 = peeled.named['child']!;
+                while (box2 is Ref && box2.call == null) {
+                  box2 = box2.body;
+                }
+                if (box2 is Call &&
+                    box2.name == 'Container' &&
+                    box2.pos.isEmpty &&
+                    box2.named['margin'] == null &&
+                    box2.named['transform'] == null &&
+                    box2.named['width'] != null &&
+                    box2.named['height'] != null &&
+                    _same(cur.named['width']!, box2.named['width']!) &&
+                    _same(cur.named['height']!, box2.named['height']!)) {
+                  var innerClip = box2.named['child'];
+                  while (innerClip is Ref && innerClip.call == null) {
+                    innerClip = innerClip.body;
+                  }
+                  if (innerClip is Call &&
+                      (innerClip.name == 'ClipRect' || innerClip.name == 'ClipRRect') &&
+                      innerClip.named['clipper'] == null) {
+                    return box2;
+                  }
+                }
               }
               // 3) Bottom-up Container fusion.
               for (var step = 0; step < 3; step++) {

@@ -542,11 +542,16 @@ class ForX extends X {
   bool get k => false;
 
   @override
-  String render(bool inConst) => countExpr != null
-      ? 'for (var $binder = 0; $binder < $countExpr; $binder++) ${body.render(false)}'
-      : count != null
-      ? 'for (var i = 0; i < $count; i++) ${body.render(false)}'
-      : 'for (final $binder in ${data!.render(false)}) ${body.render(false)}';
+  String render(bool inConst) {
+    final bodyCode = body is ListX
+        ? '...[${(body as ListX).items.map((x) => x.render(false)).join(', ')}]'
+        : body.render(false);
+    return countExpr != null
+        ? 'for (var $binder = 0; $binder < $countExpr; $binder++) $bodyCode'
+        : count != null
+        ? 'for (var i = 0; i < $count; i++) $bodyCode'
+        : 'for (final $binder in ${data!.render(false)}) $bodyCode';
+  }
 }
 
 /// A Dart named record literal `(field1: v1, field2: v2)` for a repeat-loop row.
@@ -1474,11 +1479,49 @@ class Tokens {
       final e = _names.entries.elementAt(i);
       out.add('const ${e.value} = ${_first[e.key]!.value.render(true)};');
     }
+    // Hoist repeated common FontFeature lists inside tokens.dart when they
+    // appear at least twice across shared TextStyle tokens.
+    final featurePresets = <(String, RegExp, String)>[
+      (
+        '_tabularZeroNoLigatures',
+        RegExp(
+          r"\[FontFeature\('tnum'\),\s*FontFeature\('zero',\s*0,?\),\s*FontFeature\('liga',\s*0,?\),\s*FontFeature\('clig',\s*0,?\),\s*FontFeature\('calt',\s*0,?\),?\]",
+        ),
+        "[FontFeature('tnum'), FontFeature('zero', 0), FontFeature('liga', 0), FontFeature('clig', 0), FontFeature('calt', 0)]",
+      ),
+      (
+        '_tabularNoLigatures',
+        RegExp(
+          r"\[FontFeature\('tnum'\),\s*FontFeature\('liga',\s*0,?\),\s*FontFeature\('clig',\s*0,?\),\s*FontFeature\('calt',\s*0,?\),?\]",
+        ),
+        "[FontFeature('tnum'), FontFeature('liga', 0), FontFeature('clig', 0), FontFeature('calt', 0)]",
+      ),
+      (
+        '_noLigatures',
+        RegExp(
+          r"\[FontFeature\('liga',\s*0,?\),\s*FontFeature\('clig',\s*0,?\),\s*FontFeature\('calt',\s*0,?\),?\]",
+        ),
+        "[FontFeature('liga', 0), FontFeature('clig', 0), FontFeature('calt', 0)]",
+      ),
+    ];
+    final hoistedPresets = <String>[];
+    for (final (presetName, pattern, literal) in featurePresets) {
+      var hits = 0;
+      for (final d in out) {
+        if (pattern.hasMatch(d)) hits++;
+      }
+      if (hits >= 2) {
+        hoistedPresets.add('const $presetName = $literal;');
+        for (var i = 0; i < out.length; i++) {
+          out[i] = out[i].replaceAll(pattern, presetName);
+        }
+      }
+    }
     final breakpoints = [
       if (_breakpoints.isNotEmpty) '/// The viewport widths the layout changes at.',
       for (final b in [..._breakpoints.keys]..sort()) 'const ${_breakpoints[b]} = $b;',
     ];
-    return [...breakpoints, ...out, ...responsive];
+    return [...breakpoints, ...hoistedPresets, ...out, ...responsive];
   }
 }
 

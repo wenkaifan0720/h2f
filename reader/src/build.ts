@@ -147,7 +147,31 @@ function readOnce(site: Site, opts: ReadOpts, x: OnceOpts = {}): Once {
     for (const { name: fam, unknown } of fontFamilies(cs)) {
       if (unknown) return null;
       const faces = facesOf.get(fam);
-      if (faces) { const f = authorFace(faces, cs); const file = f ? fileOfFace(f) : null; if (file) return fontInfo(file); if (f && failedFace(f)) continue; return null; }
+      if (faces) {
+        const f = authorFace(faces, cs);
+        const file = f ? fileOfFace(f) : null;
+        if (file) {
+          const info = fontInfo(file);
+          if (!info) return null;
+          if (!info.zeroAt) return info;
+          const axes: Record<string, number> = {};
+          const wt = parseFloat(cs.get("font-weight"));
+          if (Number.isFinite(wt)) axes.wght = wt;
+          const st = parseFloat(cs.get("font-stretch"));
+          if (Number.isFinite(st)) axes.wdth = st;
+          if (cs.get("font-optical-sizing") !== "none") axes.opsz = cs.fontSize();
+          const fvs = cs.get("font-variation-settings");
+          if (fvs && fvs !== "normal") {
+            for (const m of fvs.matchAll(/["']([A-Za-z0-9 ]{4})["']\s+(-?(?:\d+\.?\d*|\.\d+))/g)) {
+              axes[m[1]!] = parseFloat(m[2]!);
+            }
+          }
+          const zero = info.zeroAt(axes) ?? info.zero;
+          return { zero, xHeight: info.xHeight, line: info.line };
+        }
+        if (f && failedFace(f)) continue;
+        return null;
+      }
       const sys = sysFamily(fam);
       const f = sys ? nearestFace(sys, cs.get("font-style"), parseFloat(cs.get("font-weight")) || 400) : null;
       // a system face's metrics come from the table (recorded once), not from the machine's font file
