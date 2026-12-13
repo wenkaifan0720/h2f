@@ -597,7 +597,7 @@ void main() {
     expect(code, contains('FlexLine('));
   });
 
-  test('R10: inline margin gap WidgetSpan uses default alignment (no computeDryBaseline crash)', () {
+  test('R10: inline margin gap WidgetSpan uses aboveBaseline (no line inflation, no computeDryBaseline crash)', () {
     final code = emitPage(inBody({
       'id': 'p1',
       'tag': 'p',
@@ -617,6 +617,7 @@ void main() {
       ],
     }));
     expect(code, contains('WidgetSpan('));
+    expect(code, contains('PlaceholderAlignment.aboveBaseline'));
     expect(code, isNot(contains('PlaceholderAlignment.baseline')));
   });
 }

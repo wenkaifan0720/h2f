@@ -372,7 +372,17 @@ extension _Inline on Emitter {
                 if (widget != null)
                   widget
                 else if (gap != null)
-                  Call('WidgetSpan', named: {'child': Call('SizedBox', named: {'width': nx(gap)})})
+                  Call(
+                    'WidgetSpan',
+                    named: {
+                      // Zero-height horizontal margin gap sits on the baseline without
+                      // calling `getDryBaseline` (which asserts on RenderSemanticsAnnotations
+                      // inside IntrinsicHeight/IntrinsicWidth in Flutter 3.47).
+                      'alignment': const Lit('PlaceholderAlignment.aboveBaseline'),
+                      'baseline': const Lit('TextBaseline.alphabetic'),
+                      'child': Call('SizedBox', named: {'width': nx(gap)}),
+                    },
+                  )
                 else
                   Call(
                     'TextSpan',
