@@ -15,10 +15,26 @@ import 'dart:math' as math;
 
 import 'length.dart' show parseLen, splitSpaces;
 
+final _fromRx = RegExp(r'^\s*from\s+');
+final _colorSepRx = RegExp(r'[,\s]+');
+final _colorCache = <String, int?>{};
+const _colorCacheMax = 8000;
+
 /// The colour, or null where the value is not one this knows -- which is a
 /// refusal, not a black box: the caller says so.
 int? parseCssColor(String? v, {int currentColor = 0xFF000000}) {
-  if (v == null) return null;
+  if (v == null || v.isEmpty) return null;
+  final mayUseCurrent = v.contains('current') || v.contains('CURRENT') || v.contains('Current');
+  if (!mayUseCurrent && _colorCache.containsKey(v)) return _colorCache[v];
+  final res = _parseCssColorUncached(v, currentColor: currentColor);
+  if (!mayUseCurrent) {
+    if (_colorCache.length >= _colorCacheMax) _colorCache.clear();
+    _colorCache[v] = res;
+  }
+  return res;
+}
+
+int? _parseCssColorUncached(String v, {int currentColor = 0xFF000000}) {
   final s = v.trim().toLowerCase();
   if (s.isEmpty || s == 'none') return null;
   if (s == 'transparent') return 0x00000000;
@@ -46,7 +62,7 @@ int? parseCssColor(String? v, {int currentColor = 0xFF000000}) {
   // `rgb(1, 2, 3)`, `rgb(1 2 3 / 0.5)`, `color(srgb 0.1 0.2 0.3 / 0.5)`,
   // or CSS Color 5 relative color syntax `rgb(from <origin> r g b / 0.5)`.
   var body = s.substring(open + 1, s.length - 1);
-  if (RegExp(r'^\s*from\s+').hasMatch(body)) {
+  if (_fromRx.hasMatch(body)) {
     return relativeColor(fn, body, currentColor: currentColor);
   }
   double? alpha;
@@ -59,7 +75,7 @@ int? parseCssColor(String? v, {int currentColor = 0xFF000000}) {
     alpha = a == 'none' ? 0 : _number(a);
     body = body.substring(0, slash);
   }
-  final parts = body.split(RegExp(r'[,\s]+')).where((p) => p.isNotEmpty).toList();
+  final parts = body.split(_colorSepRx).where((p) => p.isNotEmpty).toList();
   switch (fn) {
     case 'rgb':
     case 'rgba':

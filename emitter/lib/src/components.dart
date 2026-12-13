@@ -3,6 +3,7 @@
 library;
 
 import 'defaults.dart' show usesCssBoxCode;
+import 'layout_paths.dart';
 import 'names.dart';
 
 /// Top-level helper names reserved for `components.dart` when shared across pages.
@@ -186,6 +187,42 @@ class SharedComponents {
           src[i + 5] == ' ') {
         constDepths.add(depth);
         i += 5;
+        // Skip optional type/constructor name and generic type arguments
+        // (e.g. `const <({String svg, TextStyle style})>[...]`) so closing `)`
+        // or `}` inside a record type argument never prematurely pops `const`.
+        var k = i + 1;
+        while (k < pos && (src[k] == ' ' || src[k] == '\n' || src[k] == '\t')) {
+          k++;
+        }
+        while (k < pos && RegExp(r'[A-Za-z0-9_.]').hasMatch(src[k])) {
+          k++;
+        }
+        if (k < pos && src[k] == '<') {
+          var ang = 0;
+          String? q;
+          while (k < pos) {
+            final c = src[k];
+            if (q != null) {
+              if (c == '\\' && k + 1 < pos) {
+                k++;
+              } else if (c == q) {
+                q = null;
+              }
+            } else if (c == "'" || c == '"') {
+              q = c;
+            } else if (c == '<') {
+              ang++;
+            } else if (c == '>') {
+              ang--;
+              if (ang == 0) {
+                k++;
+                break;
+              }
+            }
+            k++;
+          }
+          i = k - 1;
+        }
         continue;
       }
       if (ch == '(' || ch == '[' || ch == '{') {
@@ -468,8 +505,8 @@ class SharedComponents {
 
   bool componentUsesRequests(String pubName) => _reqByName[pubName] ?? false;
 
-  /// Renders `lib/src/components.dart`, or null when nothing was shared.
-  String? renderFile() {
+  /// Renders `components.dart` (at [paths.components]), or null when nothing was shared.
+  String? renderFile({SrcPaths paths = const SrcPaths(PackageLayout.flat)}) {
     if (isEmpty) return null;
     final bodyParts = <String>[
       if (shareInteract) _publicInteractSource,
@@ -498,19 +535,18 @@ class SharedComponents {
             codeOnly.contains('HtmlSelectValue('));
     final usesSharedStyles = codeOnly.contains('styles.');
     final usesTokens =
-        codeOnly.contains('AppTokens.') ||
-        codeOnly.contains('AppColors.') ||
+        RegExp(r'\b(?:AppTokens|AppColors)\.').hasMatch(codeOnly) ||
         codeOnly.contains('context.isDark') ||
         codeOnly.contains('pictures(') ||
         RegExp(r'\bcontext\.[wh]\b').hasMatch(codeOnly) ||
         RegExp(r'\.bp(?:<[^>]+>)?\(').hasMatch(codeOnly) ||
         tokenNames.any((t) => RegExp('\\b${RegExp.escape(t)}\\b').hasMatch(codeOnly));
     final relImports = <String>[
-      if (usesForms) "import 'form_controls.dart';",
-      if (usesReq) "import 'html_request.dart';",
-      if (usesNav) "import 'navigation.dart';",
-      if (usesSharedStyles) "import 'shared_styles.dart' as styles;",
-      if (usesTokens) "import 'tokens.dart';",
+      if (usesForms) "import '${SrcPaths.relativeUri(paths.components, paths.formControls)}';",
+      if (usesReq) "import '${SrcPaths.relativeUri(paths.components, paths.htmlRequest)}';",
+      if (usesNav) "import '${SrcPaths.relativeUri(paths.components, paths.navigation)}';",
+      if (usesSharedStyles) "import '${SrcPaths.relativeUri(paths.components, paths.sharedStyles)}' as styles;",
+      if (usesTokens) "import '${SrcPaths.relativeUri(paths.components, paths.tokens)}';",
     ]..sort();
 
     return [

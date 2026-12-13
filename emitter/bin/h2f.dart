@@ -1,19 +1,7 @@
-/// `dart run h2f:h2f convert <page.html | page.json | folder>... -o <dir> [--name <package>] [--reader <command>] [--viewport WxH] [--site-root <dir>] [--css-box <path>] [--platforms <list>] [--no-states]`
+/// `dart run h2f:h2f convert <html | css | page.json | dir>... -o <dir> [options]`
 ///
-/// Writes the pages as an importable Flutter package in `<dir>`
-/// (lib/src/package.dart). A page.json (or a folder holding one) is read as
-/// it is. The HTML files go through the source reader first, all in one run:
-/// `--reader`, or `H2F_READER`, lane R's CLI (`h2f/reader/src/cli.ts`, run
-/// with bun, the default once `bun install` ran there; or a command) as
-/// `<reader> --pages <list> -o <dir> [--viewport WxH]`,
-/// each page read to `<dir>/<id>/page.json` and
-/// `messages.json`, the id the file's name without `.html`. What the reader
-/// could not read as Chrome does is printed with its source location.
-/// `--site-root`: where the pages' root-relative addresses resolve, and
-/// `../` stops (the reader's; default each page's folder).
-/// `--css-box`: optional local path override for `css_box` (defaults to pub.dev `^0.1.5`).
-/// `--platforms macos,web`: `flutter create` the preview app's platform
-/// folders, so `flutter run` works in `<dir>/example`.
+/// Converts plain HTML/CSS files, static-site folders, or pre-resolved
+/// `page.json` outputs into an importable Flutter package in `<dir>`.
 library;
 
 import 'dart:convert';
@@ -29,14 +17,74 @@ String get _flutter {
   return File(sibling).existsSync() ? sibling : 'flutter';
 }
 
+const _alwaysSkipDirs = {
+  '.git',
+  '.hg',
+  '.svn',
+  'node_modules',
+  '.dart_tool',
+  '.next',
+  '.nuxt',
+  '.svelte-kit',
+  '.cache',
+  'vendor',
+};
+
+const _buildSkipDirs = {'dist', 'build', 'out', 'target'};
+
+final _htmlExt = RegExp(r'\.html?$', caseSensitive: false);
+final _cssExt = RegExp(r'\.css$', caseSensitive: false);
+final _jsonExt = RegExp(r'\.json$', caseSensitive: false);
+final _viewportRx = RegExp(r'^(\d+)x(\d+)$');
+
+class _InputJob {
+  _InputJob.json(this.path)
+    : isHtml = false,
+      rootDir = null,
+      explicitDirRoot = false,
+      sourcePath = null;
+
+  _InputJob.html(this.path, {this.rootDir, this.explicitDirRoot = false})
+    : isHtml = true,
+      sourcePath = path;
+
+  final String path;
+  final bool isHtml;
+  final String? rootDir;
+  final bool explicitDirRoot;
+  final String? sourcePath;
+  String? id;
+  String? siteRoot;
+  String? jsonPath;
+}
+
 Future<void> main(List<String> args) async {
-  if (args.isEmpty || args.first != 'convert') {
+  if (args.isEmpty) {
     stderr.writeln(_usage);
     exitCode = 64;
     return;
   }
-  final inputs = <String>[];
-  String? out, name, reader = Platform.environment['H2F_READER'], cssBoxPath, platforms, viewport, siteRoot, fontsDir, harness;
+  if (args.first == '-h' || args.first == '--help') {
+    stdout.writeln(_usage);
+    return;
+  }
+  if (args.first != 'convert') {
+    stderr.writeln('unknown command: ${args.first}\n\n$_usage');
+    exitCode = 64;
+    return;
+  }
+
+  final rawInputs = <String>[];
+  String? out,
+      name,
+      reader = Platform.environment['H2F_READER'],
+      cssBoxPath,
+      platforms,
+      viewport,
+      widths,
+      siteRoot,
+      fontsDir,
+      harness;
   var states = true,
       referenceOnly = false,
       fillFrame = true,
@@ -44,29 +92,80 @@ Future<void> main(List<String> args) async {
       splitStyles = true,
       splitSections = false,
       webLinks = true,
-      foldRepeats = false,
+      foldRepeats = true,
       verify = false;
+  var layout = PackageLayout.flat;
   var tolerance = '0.5';
+
+  var endOpts = false;
   for (var i = 1; i < args.length; i++) {
-    switch (args[i]) {
+    final arg = args[i];
+    if (endOpts) {
+      rawInputs.add(arg);
+      continue;
+    }
+    if (arg == '--') {
+      endOpts = true;
+      continue;
+    }
+    String? needVal() {
+      if (i + 1 >= args.length) {
+        stderr.writeln('$arg: missing value');
+        exitCode = 64;
+        return null;
+      }
+      return args[++i];
+    }
+
+    switch (arg) {
+      case '-h' || '--help':
+        stdout.writeln(_usage);
+        return;
       case '-o' || '--out':
-        out = args[++i];
+        out = needVal();
+        if (out == null) return;
       case '--name':
-        name = args[++i];
-      case '--reader':
-        reader = args[++i];
+        name = needVal();
+        if (name == null) return;
       case '--viewport':
-        viewport = args[++i];
+        viewport = needVal();
+        if (viewport == null) return;
+      case '--widths':
+        widths = needVal();
+        if (widths == null) return;
       case '--site-root':
-        siteRoot = args[++i];
+        siteRoot = needVal();
+        if (siteRoot == null) return;
       case '--fonts-dir':
-        fontsDir = args[++i];
-      case '--css-box':
-        cssBoxPath = args[++i];
+        fontsDir = needVal();
+        if (fontsDir == null) return;
       case '--platforms':
-        platforms = args[++i];
+        platforms = needVal();
+        if (platforms == null) return;
+      case '--layout':
+        final rawLayout = needVal();
+        if (rawLayout == null) return;
+        switch (rawLayout) {
+          case 'flat':
+            layout = PackageLayout.flat;
+          case 'modular':
+            layout = PackageLayout.modular;
+          default:
+            stderr.writeln('--layout expects "flat" or "modular" (got "$rawLayout")');
+            exitCode = 64;
+            return;
+        }
       case '--no-states':
         states = false;
+      case '--no-web-links':
+        webLinks = false;
+      // Advanced & legacy/compatibility aliases (accepted silently; omitted from public --help).
+      case '--reader':
+        reader = needVal();
+        if (reader == null) return;
+      case '--css-box':
+        cssBoxPath = needVal();
+        if (cssBoxPath == null) return;
       case '--inline-styles':
         splitStyles = false;
       case '--split-styles':
@@ -75,8 +174,6 @@ Future<void> main(List<String> args) async {
         splitSections = true;
       case '--no-split-sections':
         splitSections = false;
-      case '--no-web-links':
-        webLinks = false;
       case '--web-links':
         webLinks = true;
       case '--fold-repeats':
@@ -105,23 +202,61 @@ Future<void> main(List<String> args) async {
       case '--verify':
         verify = true;
       case '--tolerance':
-        tolerance = args[++i];
+        final v = needVal();
+        if (v == null) return;
+        tolerance = v;
       case '--harness':
-        harness = args[++i];
-      case '-h' || '--help':
-        stdout.writeln(_usage);
-        return;
+        harness = needVal();
+        if (harness == null) return;
       default:
-        inputs.add(args[i]);
+        if (arg.startsWith('-') && arg != '-') {
+          stderr.writeln('unknown option: $arg\n\n$_usage');
+          exitCode = 64;
+          return;
+        }
+        rawInputs.add(arg);
     }
   }
-  if (inputs.isEmpty || out == null) {
+
+  if (rawInputs.isEmpty || out == null) {
     stderr.writeln(_usage);
     exitCode = 64;
     return;
   }
+
+  if (viewport != null) {
+    final m = _viewportRx.firstMatch(viewport);
+    if (m == null || int.parse(m.group(1)!) <= 0 || int.parse(m.group(2)!) <= 0) {
+      stderr.writeln('--viewport expects WxH with positive integers (got "$viewport")');
+      exitCode = 64;
+      return;
+    }
+  }
+  if (widths != null) {
+    final parts = widths.split(',');
+    final ok = parts.isNotEmpty && parts.every((p) {
+      final n = num.tryParse(p.trim());
+      return n != null && n.isFinite && n > 0;
+    });
+    if (!ok) {
+      stderr.writeln('--widths expects positive comma-separated numbers (got "$widths")');
+      exitCode = 64;
+      return;
+    }
+  }
+  if (siteRoot != null && !Directory(siteRoot).existsSync()) {
+    stderr.writeln('--site-root does not exist: $siteRoot');
+    exitCode = 64;
+    return;
+  }
+  if (fontsDir != null && !Directory(fontsDir).existsSync()) {
+    stderr.writeln('--fonts-dir does not exist: $fontsDir');
+    exitCode = 64;
+    return;
+  }
+
   if (verify) {
-    if (inputs.length != 1) {
+    if (rawInputs.length != 1) {
       stderr.writeln('--verify currently accepts a single input page');
       exitCode = 64;
       return;
@@ -130,7 +265,7 @@ Future<void> main(List<String> args) async {
     final checkArgs = [
       'run',
       '${emitterRoot.path}/bin/check_convert.dart',
-      inputs.single,
+      rawInputs.single,
       '-o',
       out,
       '--tolerance',
@@ -148,39 +283,87 @@ Future<void> main(List<String> args) async {
     exitCode = await proc.exitCode;
     return;
   }
+
+  final discovered = _discoverInputs(rawInputs, out);
+  if (discovered == null) {
+    exitCode = 64;
+    return;
+  }
+  final jobs = discovered.jobs;
+  final extraCss = discovered.extraCss;
+  final htmlJobs = [for (final j in jobs) if (j.isHtml) j];
+  if (jobs.isEmpty) {
+    if (extraCss.isNotEmpty) {
+      stderr.writeln('CSS files must be passed alongside at least one HTML file or directory');
+    } else {
+      stderr.writeln('no convertible inputs found');
+    }
+    exitCode = 64;
+    return;
+  }
+  if (extraCss.isNotEmpty && htmlJobs.isEmpty) {
+    stderr.writeln('warning: extra CSS files are ignored when all inputs are pre-resolved page.json files');
+  }
+  if (!_assignSiteRoots(htmlJobs, siteRoot)) {
+    exitCode = 64;
+    return;
+  }
+  _assignHtmlIds(htmlJobs);
+
   final watch = Stopwatch()..start();
   final tmp = Directory.systemTemp.createTempSync('h2f_convert_');
   try {
     final emitter = File.fromUri(Isolate.resolvePackageUriSync(Uri.parse('package:h2f/h2f.dart'))!).parent.parent;
-    // The reader beside the emitter (h2f/reader), where its packages are in.
+    // The reader beside the emitter (h2f/reader), where its packages are installed.
     final sibling = '${emitter.parent.path}/reader';
     reader ??= Directory('$sibling/node_modules').existsSync() ? '$sibling/src/cli.ts' : null;
-    final jsons = await _pageJsons(inputs, reader, viewport, siteRoot, fontsDir, tmp);
-    if (jsons == null) {
-      exitCode = 65;
+    final readerExit = await _resolveHtmlJobs(
+      htmlJobs,
+      extraCss: extraCss,
+      reader: reader,
+      viewport: viewport,
+      widths: widths,
+      states: states,
+      fontsDir: fontsDir,
+      tmp: tmp,
+    );
+    if (readerExit != 0) {
+      exitCode = readerExit;
       return;
     }
     final pages = [
-      for (final (i, json) in jsons.indexed) Page.read(json, source: json.startsWith(tmp.path) ? inputs[i] : null),
+      for (final j in jobs) Page.read(j.jsonPath ?? j.path, source: j.sourcePath),
     ];
     final read = watch.elapsedMilliseconds;
-    final c = writePackage(
-      pages,
-      out,
-      name: name,
-      cssBoxPath: cssBoxPath,
-      options: Options(
-        states: states,
-        plain: !referenceOnly,
-        referenceOnly: referenceOnly,
-        fillFrame: fillFrame,
-        sourceShapeOnly: sourceShapeOnly,
-        splitStyles: splitStyles,
-        splitSections: splitSections,
-        webLinks: webLinks,
-        foldRepeats: foldRepeats,
-      ),
-    );
+    final Converted c;
+    try {
+      c = writePackage(
+        pages,
+        out,
+        name: name,
+        cssBoxPath: cssBoxPath,
+        options: Options(
+          states: states,
+          plain: !referenceOnly,
+          referenceOnly: referenceOnly,
+          fillFrame: fillFrame,
+          sourceShapeOnly: sourceShapeOnly,
+          splitStyles: splitStyles,
+          splitSections: splitSections,
+          webLinks: webLinks,
+          foldRepeats: foldRepeats,
+          layout: layout,
+        ),
+      );
+    } on ArgumentError catch (e) {
+      stderr.writeln(e.message ?? e.toString());
+      exitCode = 64;
+      return;
+    } on StateError catch (e) {
+      stderr.writeln(e.message);
+      exitCode = 64;
+      return;
+    }
     if (platforms != null) {
       final savedMain = File('$out/example/lib/main.dart').readAsStringSync();
       final savedPubspec = File('$out/example/pubspec.yaml').readAsStringSync();
@@ -192,108 +375,316 @@ Future<void> main(List<String> args) async {
         '${c.name}_preview',
         '.',
       ], workingDirectory: '$out/example');
-      if (r.exitCode != 0) stderr.writeln('flutter create: ${r.stderr}');
-      // flutter create's own main.dart, pubspec and test give way to the preview's.
+      // Always restore the preview app's main.dart and pubspec.yaml.
       File('$out/example/lib/main.dart').writeAsStringSync(savedMain);
       File('$out/example/pubspec.yaml').writeAsStringSync(savedPubspec);
       final t = File('$out/example/test/widget_test.dart');
       if (t.existsSync()) t.deleteSync();
+      if (r.exitCode != 0) {
+        stderr.writeln('flutter create failed (exit ${r.exitCode}): ${r.stderr}');
+        exitCode = r.exitCode;
+        return;
+      }
     }
     stdout.writeln(
       'package:${c.name} in $out: ${c.emitted.emitters.length} screens, ${c.fonts} font files, '
       '${c.pictures} pictures; read $read ms, written ${watch.elapsedMilliseconds - read} ms',
     );
   } finally {
-    tmp.deleteSync(recursive: true);
+    if (tmp.existsSync()) tmp.deleteSync(recursive: true);
   }
 }
 
-/// The page.json of each input, in order: itself, the one in a folder, or
-/// what the source reader writes for an HTML file. Null where one is
-/// missing, said on stderr.
-Future<List<String>?> _pageJsons(
-  List<String> inputs,
-  String? reader,
-  String? viewport,
-  String? siteRoot,
-  String? fontsDir,
-  Directory tmp,
-) async {
-  final jsons = <String?>[];
-  final html = <int, String>{}; // input's index: its id
-  final ids = <String>{};
-  for (final (i, input) in inputs.indexed) {
-    if (input.endsWith('.json')) {
-      jsons.add(input);
-    } else if (FileSystemEntity.isDirectorySync(input)) {
-      final p = '$input/page.json';
-      if (!File(p).existsSync()) {
-        stderr.writeln('$input: no page.json in it');
+String _canonicalPath(String p) {
+  final abs = File(p).absolute.path;
+  try {
+    return File(abs).resolveSymbolicLinksSync();
+  } catch (_) {
+    try {
+      return Directory(abs).resolveSymbolicLinksSync();
+    } catch (_) {
+      return Uri.file(abs).normalizePath().toFilePath(windows: Platform.isWindows);
+    }
+  }
+}
+
+bool _isInsideDir(String child, String dir) {
+  final sep = Platform.pathSeparator;
+  final cleanDir = dir.endsWith(sep) && dir.length > 1 ? dir.substring(0, dir.length - 1) : dir;
+  return child == cleanDir || child.startsWith('$cleanDir$sep');
+}
+
+({List<_InputJob> jobs, List<String> extraCss})? _discoverInputs(List<String> rawInputs, String outDir) {
+  final jobs = <_InputJob>[];
+  final extraCss = <String>[];
+  final seenJobs = <String>{};
+  final seenCss = <String>{};
+  final outReal = _canonicalPath(outDir);
+
+  for (final input in rawInputs) {
+    final type = FileSystemEntity.typeSync(input, followLinks: true);
+    if (type == FileSystemEntityType.notFound) {
+      stderr.writeln('$input: file or directory not found');
+      return null;
+    }
+    if (type == FileSystemEntityType.directory) {
+      final dirReal = _canonicalPath(input);
+      // Preserve JSON-folder precedence: a folder holding page.json is a single pre-resolved page.
+      final jsonFile = File('$dirReal${Platform.pathSeparator}page.json');
+      if (jsonFile.existsSync()) {
+        final realJson = _canonicalPath(jsonFile.path);
+        if (seenJobs.add(realJson)) jobs.add(_InputJob.json(realJson));
+        continue;
+      }
+      final found = <String>[];
+      final visited = <String>{};
+      void scan(Directory dir, {required bool isRoot}) {
+        final real = _canonicalPath(dir.path);
+        if (!visited.add(real)) return;
+        if (!isRoot && _isInsideDir(real, outReal)) return;
+        List<FileSystemEntity> entries;
+        try {
+          entries = dir.listSync(followLinks: true);
+        } on FileSystemException {
+          return;
+        }
+        final htmlHere = <File>[];
+        final subDirs = <Directory>[];
+        for (final e in entries) {
+          final base = e.uri.pathSegments.where((s) => s.isNotEmpty).lastOrNull ?? '';
+          if (base.isEmpty) continue;
+          final eType = FileSystemEntity.typeSync(e.path, followLinks: true);
+          if (eType == FileSystemEntityType.directory) {
+            if (_alwaysSkipDirs.contains(base) || _buildSkipDirs.contains(base)) continue;
+            subDirs.add(Directory(e.path));
+          } else if (eType == FileSystemEntityType.file && _htmlExt.hasMatch(base)) {
+            htmlHere.add(File(e.path));
+          }
+        }
+        htmlHere.sort((a, b) {
+          final na = a.uri.pathSegments.last.toLowerCase();
+          final nb = b.uri.pathSegments.last.toLowerCase();
+          final ia = na == 'index.html' || na == 'index.htm';
+          final ib = nb == 'index.html' || nb == 'index.htm';
+          if (ia != ib) return ia ? -1 : 1;
+          return na.compareTo(nb);
+        });
+        subDirs.sort((a, b) => a.path.toLowerCase().compareTo(b.path.toLowerCase()));
+        for (final f in htmlHere) {
+          final rf = _canonicalPath(f.path);
+          if (_isInsideDir(rf, outReal)) continue;
+          found.add(rf);
+        }
+        for (final d in subDirs) {
+          scan(d, isRoot: false);
+        }
+      }
+
+      scan(Directory(dirReal), isRoot: true);
+      if (found.isEmpty) {
+        stderr.writeln('$input: no page.json or .html files found');
         return null;
       }
-      jsons.add(p);
-    } else if (RegExp(r'\.html?$').hasMatch(input)) {
-      html[i] = '';
-      jsons.add(null);
+      for (final rf in found) {
+        if (seenJobs.add(rf)) jobs.add(_InputJob.html(rf, rootDir: dirReal, explicitDirRoot: true));
+      }
+      continue;
+    }
+
+    final realFile = _canonicalPath(input);
+    if (_jsonExt.hasMatch(realFile)) {
+      if (seenJobs.add(realFile)) jobs.add(_InputJob.json(realFile));
+    } else if (_cssExt.hasMatch(realFile)) {
+      if (seenCss.add(realFile)) extraCss.add(realFile);
+    } else if (_htmlExt.hasMatch(realFile)) {
+      if (seenJobs.add(realFile)) jobs.add(_InputJob.html(realFile));
     } else {
-      stderr.writeln('$input: an HTML file, a page.json or a folder holding one');
+      stderr.writeln('$input: expected an .html/.htm file, .css file, page.json, or directory');
       return null;
     }
   }
-  if (html.isEmpty) return jsons.cast<String>();
-  // A page's id (its screen's name) is the file's name without .html; its
-  // folder's where that is index.html or another input's name too
-  // (bench-raw's <id>/screen.html).
-  String stem(String path) => File(path).uri.pathSegments.last.replaceAll(RegExp(r'\.html?$'), '');
-  String folder(String path) => File(path).absolute.parent.uri.pathSegments.where((s) => s.isNotEmpty).last;
-  final stems = [for (final i in html.keys) stem(inputs[i])];
-  for (final i in html.keys) {
-    final s = stem(inputs[i]);
-    final base = s == 'index' || stems.where((t) => t == s).length > 1 ? folder(inputs[i]) : s;
+  return (jobs: jobs, extraCss: extraCss);
+}
+
+/// Assigns a bounded `siteRoot` to each HTML job:
+/// 1. Explicit `--site-root` (every HTML input must lie inside it).
+/// 2. Explicit directory input root (for pages discovered from a directory).
+/// 3. For loose HTML files: the shallowest parent directory of any explicitly
+///    passed loose HTML file that contains this file (never widening above an
+///    explicitly passed input's own directory).
+bool _assignSiteRoots(List<_InputJob> htmlJobs, String? explicitSiteRoot) {
+  if (htmlJobs.isEmpty) return true;
+  if (explicitSiteRoot != null) {
+    final rootReal = _canonicalPath(explicitSiteRoot);
+    for (final j in htmlJobs) {
+      if (!_isInsideDir(j.path, rootReal)) {
+        stderr.writeln('${j.path}: outside --site-root $rootReal');
+        return false;
+      }
+      j.siteRoot = rootReal;
+    }
+    return true;
+  }
+  final looseParents = <String>[
+    for (final j in htmlJobs)
+      if (!j.explicitDirRoot) _canonicalPath(File(j.path).parent.path),
+  ]..sort((a, b) => a.length.compareTo(b.length));
+  for (final j in htmlJobs) {
+    if (j.explicitDirRoot && j.rootDir != null) {
+      j.siteRoot = j.rootDir;
+      continue;
+    }
+    final ownParent = _canonicalPath(File(j.path).parent.path);
+    String chosen = ownParent;
+    for (final candidate in looseParents) {
+      if (_isInsideDir(j.path, candidate)) {
+        chosen = candidate;
+        break;
+      }
+    }
+    j.siteRoot = chosen;
+  }
+  return true;
+}
+
+String _sanitizeId(String raw) {
+  var s = raw
+      .replaceAll(RegExp(r'[^A-Za-z0-9_-]+'), '_')
+      .replaceAll(RegExp(r'_+'), '_')
+      .replaceAll(RegExp(r'^[_-]+|[_-]+$'), '');
+  if (s.isEmpty || s == '.' || s == '..') s = 'page';
+  if (s.toLowerCase() == 'pics') s = 'pics_page';
+  return s;
+}
+
+List<String> _relSegments(String filePath, String? rootDir) {
+  final sep = Platform.pathSeparator;
+  if (rootDir != null && _isInsideDir(filePath, rootDir)) {
+    final prefix = rootDir.endsWith(sep) ? rootDir : '$rootDir$sep';
+    final rel = filePath.startsWith(prefix) ? filePath.substring(prefix.length) : filePath;
+    final parts = rel.split(sep).where((p) => p.isNotEmpty).toList();
+    if (parts.isNotEmpty) return parts;
+  }
+  final segs = File(filePath).uri.pathSegments.where((s) => s.isNotEmpty).toList();
+  return segs;
+}
+
+void _assignHtmlIds(List<_InputJob> htmlJobs) {
+  if (htmlJobs.isEmpty) return;
+
+  final stems = <String>[];
+  final dirSegs = <List<String>>[];
+  for (final j in htmlJobs) {
+    final segs = _relSegments(j.path, j.rootDir ?? j.siteRoot);
+    final file = segs.isNotEmpty ? segs.last : 'page.html';
+    stems.add(file.replaceAll(_htmlExt, ''));
+    final dirs = segs.length > 1 ? segs.sublist(0, segs.length - 1) : const <String>[];
+    dirSegs.add(dirs);
+  }
+
+  final stemCounts = <String, int>{};
+  for (final s in stems) {
+    final k = s.toLowerCase();
+    stemCounts[k] = (stemCounts[k] ?? 0) + 1;
+  }
+
+  // Build clean human-readable base IDs before deduplication.
+  final candidates = <String>[];
+  for (var i = 0; i < htmlJobs.length; i++) {
+    final j = htmlJobs[i];
+    final stem = stems[i];
+    final lowerStem = stem.toLowerCase();
+    final dirs = dirSegs[i];
+    if (lowerStem == 'index') {
+      if (dirs.isNotEmpty) {
+        candidates.add(dirs.join('_'));
+      } else if (!j.explicitDirRoot) {
+        final parentName = File(j.path).parent.uri.pathSegments.where((s) => s.isNotEmpty).lastOrNull ?? 'index';
+        candidates.add(parentName);
+      } else {
+        candidates.add('index');
+      }
+    } else if ((stemCounts[lowerStem] ?? 0) > 1) {
+      if (dirs.isNotEmpty) {
+        candidates.add(lowerStem == 'screen' ? dirs.join('_') : '${dirs.join('_')}_$stem');
+      } else {
+        final parentName = File(j.path).parent.uri.pathSegments.where((s) => s.isNotEmpty).lastOrNull;
+        candidates.add(parentName != null && parentName.isNotEmpty
+            ? (lowerStem == 'screen' ? parentName : '${parentName}_$stem')
+            : stem);
+      }
+    } else {
+      candidates.add(stem);
+    }
+  }
+
+  final usedLowerIds = <String>{'pics'};
+  final usedDartStems = <String>{};
+  for (var i = 0; i < htmlJobs.length; i++) {
+    final base = _sanitizeId(candidates[i]);
     var id = base;
-    for (var n = 2; !ids.add(id); n++) {
+    for (var n = 2; ; n++) {
+      final low = id.toLowerCase();
+      final dartStem = fileNameOf(id);
+      if (!usedLowerIds.contains(low) && !usedDartStems.contains(dartStem)) {
+        usedLowerIds.add(low);
+        usedDartStems.add(dartStem);
+        break;
+      }
       id = '${base}_$n';
     }
-    html[i] = id;
+    htmlJobs[i].id = id;
   }
+}
+
+Future<int> _resolveHtmlJobs(
+  List<_InputJob> htmlJobs, {
+  required List<String> extraCss,
+  required String? reader,
+  required String? viewport,
+  required String? widths,
+  required bool states,
+  required String? fontsDir,
+  required Directory tmp,
+}) async {
+  if (htmlJobs.isEmpty) return 0;
   if (reader == null) {
     stderr.writeln(
-      '${inputs[html.keys.first]}: the source reader is not set (--reader, H2F_READER, or bun install in h2f/reader)',
+      '${htmlJobs.first.path}: the source reader is not set (run `bun install` in h2f/reader or set H2F_READER)',
     );
-    return null;
+    return 65;
   }
   final rawList = File('${tmp.path}/pages_raw.txt')
     ..writeAsStringSync([
-      for (final e in html.entries)
-        '${e.value}\t${File(inputs[e.key]).absolute.path}${siteRoot != null ? '\t${Directory(siteRoot).absolute.path}' : ''}\n',
+      for (final j in htmlJobs) '${j.id}\t${j.path}\t${j.siteRoot}\n',
     ].join());
-  final listPath = rawList.path;
   final dir = '${tmp.path}/read';
   final command = _command(reader);
   final r = await Process.run(command.first, [
     ...command.skip(1),
     '--pages',
-    listPath,
+    rawList.path,
     '-o',
     dir,
-    // Beside the pages' folders, where Page.read looks for them.
     '--pics',
     '$dir/pics',
     if (viewport != null) ...['--viewport', viewport],
-    if (siteRoot != null) ...['--site-root', siteRoot],
+    if (widths != null) ...['--widths', widths],
+    if (!states) '--no-states',
     if (fontsDir != null) ...['--fonts-dir', fontsDir],
+    for (final css in extraCss) ...['--extra-css', css],
   ]);
   stderr.write(r.stderr);
   var missing = false, messages = 0;
-  for (final MapEntry(key: i, value: id) in html.entries) {
-    final json = '$dir/$id/page.json';
+  for (final j in htmlJobs) {
+    final json = '$dir/${j.id}/page.json';
     if (!File(json).existsSync()) {
-      stderr.writeln('${inputs[i]}: the reader wrote no page.json (exit ${r.exitCode})');
+      stderr.writeln('${j.path}: the reader wrote no page.json (exit ${r.exitCode})');
       missing = true;
       continue;
     }
-    jsons[i] = json;
-    final m = File('$dir/$id/messages.json');
+    j.jsonPath = json;
+    final m = File('$dir/${j.id}/messages.json');
     if (m.existsSync()) {
       for (final e in jsonDecode(m.readAsStringSync()) as List) {
         stderr.writeln('${(e as Map)['at']}: warning: ${e['what']}');
@@ -302,7 +693,8 @@ Future<List<String>?> _pageJsons(
     }
   }
   if (messages > 0) stderr.writeln('$messages reader warnings: what the reader could not read as Chrome does');
-  return missing ? null : jsons.cast<String>();
+  if (r.exitCode != 0) return r.exitCode;
+  return missing ? 65 : 0;
 }
 
 /// The reader as a command: a TypeScript file runs with bun, another file
@@ -312,10 +704,24 @@ List<String> _command(String reader) {
   return reader.split(' ').where((p) => p.isNotEmpty).toList();
 }
 
-const _usage =
-    'dart run h2f:h2f convert <page.html | page.json | folder>... -o <dir> '
-    '[--name <package>] [--reader <command>] [--viewport WxH] [--site-root <dir>] '
-    '[--fonts-dir <dir>] [--inline-styles | --split-styles] [--split-sections] '
-    '[--no-web-links] [--app-scaffold] '
-    '[--css-box <path>] [--platforms <list>] [--no-states] [--fill-frame | --no-fill-frame] '
-    '[--verify [--tolerance 0.5] [--harness <dir>]] [--legacy]';
+const _usage = '''
+Usage: h2f convert <html | css | page.json | dir>... -o <dir> [options]
+
+Inputs:
+  <file.html>     HTML page (multiple files and nested folders supported)
+  <file.css>      Standalone stylesheet applied in order to HTML inputs
+  <dir>           Directory of HTML pages (or a folder containing page.json)
+  <page.json>     Pre-resolved page.json
+
+Options:
+  -o, --out <dir>         Output Flutter package directory (required)
+      --name <pkg>        Dart package name (snake_case)
+      --viewport <WxH>    Base viewport size (default: 390x844)
+      --widths <W,W,...>  Sample widths for responsive media ranges (default: 390,768,1440)
+      --site-root <dir>   Project root for resolving /... and ../ asset URLs
+      --fonts-dir <dir>   Local font cache directory
+      --no-states         Skip interactive CSS states (:hover, :checked, etc.)
+      --no-web-links      Disable external URL launcher links
+      --layout <mode>     Output layout: flat (default) or modular (theme/components/screens/runtime)
+      --platforms <list>  Generate preview app platforms via flutter create (e.g. web,macos)
+  -h, --help              Show this help''';

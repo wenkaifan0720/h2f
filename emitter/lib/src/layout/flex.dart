@@ -1716,6 +1716,10 @@ extension _Flex on Emitter {
       rowAlign = 'CrossAxisAlignment.start';
     }
     final rowStretch = rowAlign == stretchA;
+    if (rowAlign == 'CrossAxisAlignment.baseline' &&
+        items.any((k) => k is Node && !_hasRealTextBaseline(k))) {
+      return no('a baseline-aligned item without a text baseline');
+    }
     if (rowStretch && !hasOwnSizedH && items.any((k) => k is Node && _Grid._hasStickyOrScroll(k))) {
       return no('sticky or scroll inside IntrinsicHeight row');
     }
@@ -1770,7 +1774,11 @@ extension _Flex on Emitter {
                   'CrossAxisAlignment.end' => 'Alignment.bottomLeft',
                   _ => 'Alignment.topLeft',
                 }),
-                'child': inner,
+                // `Align` loosens both axes; preserve `Expanded`'s tight main-axis
+                // width so growing empty/divider items do not collapse to `minWidth`.
+                'child': kinds[i] == _Along.grows
+                    ? Call('SizedBox', named: {'width': const Lit('double.infinity'), 'child': inner})
+                    : inner,
               },
             ),
           );
@@ -2367,8 +2375,8 @@ extension _Flex on Emitter {
     }
     if (main != null && main.isFixed && _pictureTags.contains(k.tag)) return (_Along.rigid, null);
     // Text that does not wrap is as narrow at its least as at its most,
-    // unless it clips, which takes away its automatic least size (4.5).
-    if (row && _unbreakable(k) && !_clips(k)) return (_Along.rigid, null);
+    // unless it is a scroll container, which takes away its automatic least size (4.5).
+    if (row && _unbreakable(k) && !_isScrollContainer(k)) return (_Along.rigid, null);
     if (minMain != null && !minMain.isAuto && !minMain.isZero) return (null, 'a shrinking item with a least size');
     // Its content would hold it open past what the line leaves it (4.5),
     // where a Flexible lets it narrow to nothing: alike where its least
@@ -2387,7 +2395,7 @@ extension _Flex on Emitter {
     final w = _bb(k, 'width', horizontal: true);
     if (w != null && w.isFixed) return true;
     if (k.tag == 'svg' && _svgAttrSize(k, attrsOnly: true).$1 != null) return true;
-    return _unbreakable(k) && !_clips(k);
+    return _unbreakable(k) && !_isScrollContainer(k);
   }
 
   /// Whether [n]'s width is set from above, whatever it holds, by its
@@ -2897,6 +2905,21 @@ extension _Flex on Emitter {
         _controlLine(k) == null) {
       final f = _padding(k) + _border(k);
       if ((row ? f.h : f.v) == 0) return true;
+    }
+    return false;
+  }
+
+  /// Whether [k] has a real alphabetic text baseline that Flutter's native
+  /// `Row(crossAxisAlignment: CrossAxisAlignment.baseline)` can align against.
+  /// Per CSS Flexbox §8.3 / Box Alignment §9.1, empty boxes, replaced elements,
+  /// and scroll containers synthesize their baseline at their margin-box bottom
+  /// edge instead (handled by `FlexLine`).
+  bool _hasRealTextBaseline(Node k) {
+    if (_isScrollContainer(k) || _pictureTags.contains(k.tag) || k.tag == 'hr') return false;
+    if (_controlLine(k) != null) return true;
+    for (final c in _inFlow(k)) {
+      if (c is Run && c.text.trim().isNotEmpty) return true;
+      if (c is Node && _hasRealTextBaseline(c)) return true;
     }
     return false;
   }

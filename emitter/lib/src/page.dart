@@ -87,16 +87,16 @@ class Page {
     final json = jsonDecode(File(path).readAsStringSync()) as Map<String, dynamic>;
     final dir = File(path).absolute.parent;
     final pics = _picsNear(dir) ?? (source == null ? null : _picsNear(Directory(File(source).absolute.path)));
-    return Page.fromJson(json, id: dir.path.split(Platform.pathSeparator).last, picsDir: pics);
+    return Page.fromJson(json, id: dir.path.split(Platform.pathSeparator).last, picsDir: pics, source: source);
   }
 
-  factory Page.fromJson(Map<String, dynamic> j, {required String id, String? picsDir}) {
+  factory Page.fromJson(Map<String, dynamic> j, {required String id, String? picsDir, String? source}) {
     final viewport = (j['viewport'] as Map?) ?? const {};
     return Page(
       pictures: _pictureSizes(j),
       picsDir: picsDir,
       id: id,
-      source: (j['source'] ?? '') as String,
+      source: ((j['source'] as String?)?.isNotEmpty ?? false) ? j['source'] as String : (source ?? ''),
       width: ((viewport['width'] ?? 390) as num).toDouble(),
       height: ((viewport['height'] ?? 844) as num).toDouble(),
       frame: j['frame'] as String?,
@@ -134,7 +134,7 @@ class Page {
 
   /// Where the page's ranges start and end: the first width of each band of
   /// widths its styles are the same over, 0 first.
-  List<int> get bands {
+  late final List<int> bands = () {
     final out = <int>{0};
     for (final e in elements) {
       for (final r in e.ranges) {
@@ -143,7 +143,7 @@ class Page {
       }
     }
     return out.toList()..sort();
-  }
+  }();
 
   /// The page as it is at [width] with [key] overlaid onto an already-projected
   /// [refBand] (`atWidth(width)` for light or for a shared component like
@@ -271,7 +271,7 @@ class Page {
   }
 
   /// Every element, in document order.
-  List<Node> get elements {
+  late final List<Node> elements = () {
     final out = <Node>[];
     void walk(Node n) {
       out.add(n);
@@ -282,7 +282,7 @@ class Page {
 
     walk(root);
     return out;
-  }
+  }();
 }
 
 /// Logical longhands as the physical ones they are in a left-to-right,
@@ -787,7 +787,7 @@ class Node extends Kid {
   final SlotLoop? slotLoop;
 
   /// Whether this node or any descendant carries a host-bound slot expression or loop.
-  bool get hasSlots => slotExpr != null || slotLoop != null || elementKids.any((k) => k.hasSlots);
+  late final bool hasSlots = slotExpr != null || slotLoop != null || elementKids.any((k) => k.hasSlots);
 
   Node _copy(
     Node? parent,
@@ -831,9 +831,69 @@ class Node extends Kid {
     return out;
   }
 
+  /// Whether [key] at [width] overrides this node's text content run.
+  bool hasContentChange(String key, int width) {
+    final band = bandAt(width);
+    return _contentIn(key, band?.states ?? const {}) != null;
+  }
+
   /// Fast band-overlaid state projection: reuses [this]'s already-band-projected
   /// maps verbatim outside [hintIds], applying [key] over [baseBandById] only on
   /// nodes in [hintIds].
+  Node overlaySubtreeOnBand(
+    String key,
+    int width,
+    Node? parent,
+    Map<String, Node> baseBandById,
+    Set<String> hintIds,
+  ) => _overlayOnBand(key, width, parent, baseBandById, hintIds);
+
+  /// Computes only this single node's overlaid fields (without descending into
+  /// children) for fast change detection and local visual patching.
+  Node overlaySelfOnBand(
+    String key,
+    int width,
+    Node? parent,
+    Map<String, Node> baseBandById,
+  ) {
+    final base = baseBandById[id] ?? this;
+    final band = base.bandAt(width);
+    final extra = band?.states ?? const <String, StyleDiff>{};
+    final baseStyle = {...base.style};
+    var (s, t) = base._overlaid(key, baseStyle, base.text, extra, parent);
+    final nextContent = base._contentIn(key, extra);
+    if (nextContent != null && t == null) {
+      for (var p = parent; t == null && p != null; p = p.parent) {
+        t = p.text;
+      }
+    }
+    final n = base._copy(
+      parent,
+      s,
+      t,
+      base._svgIn(key, base.svg, extra),
+      base._attrsIn(key, base.attrs, extra),
+    )
+      ..active = [...active, key]
+      ..frame = frame;
+    if (placeholder != null) {
+      final phBase = base.placeholder ?? placeholder!;
+      final phBand = phBase.bandAt(width);
+      final phExtra = phBand?.states ?? const <String, StyleDiff>{};
+      final (ps, pt) = phBase._overlaid(key, {...phBase.style}, phBase.text, phExtra, n);
+      n.placeholder = phBase._copy(
+        n,
+        ps,
+        pt,
+        phBase._svgIn(key, phBase.svg, phExtra),
+        phBase._attrsIn(key, phBase.attrs, phExtra),
+      )
+        ..active = [...phBase.active, key]
+        ..frame = phBase.frame;
+    }
+    return n;
+  }
+
   Node _overlayOnBand(
     String key,
     int width,

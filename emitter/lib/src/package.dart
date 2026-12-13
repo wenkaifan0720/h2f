@@ -22,6 +22,7 @@ import 'dart:math' as math;
 
 import '../h2f.dart';
 import 'fonts.dart' show systemFontsDir;
+import 'layout_paths.dart';
 
 /// What [writePackage] wrote.
 class Converted {
@@ -49,7 +50,8 @@ Converted writePackage(
   String? cssBoxPath,
   Options options = const Options(splitStyles: true),
 }) {
-  final pkg = name ?? packageNameOf(out);
+  final pkg = name == null ? packageNameOf(out) : _validatePackageName(name);
+  _guardOutputDir(out, pages);
   for (final d in ['lib', 'assets']) {
     final dir = Directory('$out/$d');
     if (dir.existsSync()) dir.deleteSync(recursive: true);
@@ -72,6 +74,9 @@ Converted writePackage(
       splitSections: options.splitSections,
       webLinks: options.webLinks,
       foldRepeats: options.foldRepeats,
+      familyPerPage: options.familyPerPage,
+      keyedFamilies: options.keyedFamilies,
+      layout: options.layout,
       package: pkg,
     ),
   );
@@ -126,7 +131,23 @@ Converted writePackage(
     }
   }
 
+  final paths = SrcPaths(options.layout);
   final screens = [for (final e in emitted.emitters) (e.screenClass, e.relativePath, e.page.root.name ?? e.page.id)];
+  final hasPlaceholders = File('$out/lib/src/${paths.placeholders}').existsSync();
+  final hasRequests = File('$out/lib/src/${paths.htmlRequest}').existsSync();
+  final hasNavigation = File('$out/lib/src/${paths.navigation}').existsSync();
+  final hasComponents = File('$out/lib/src/${paths.components}').existsSync();
+  final hasSharedStyles = File('$out/lib/src/${paths.sharedStyles}').existsSync();
+  final runtimeFiles = <String>[
+    for (final rel in [
+      paths.cssStates,
+      paths.formControls,
+      paths.htmlRequest,
+      paths.navigation,
+      paths.placeholders,
+    ])
+      if (File('$out/lib/src/$rel').existsSync()) 'lib/src/$rel',
+  ];
   final tests = Directory('$out/test');
   if (tests.existsSync()) tests.deleteSync(recursive: true);
   _write('$out/pubspec.yaml', _pubspec(pkg, boxPath, fontEntries, pictures.isNotEmpty));
@@ -135,11 +156,42 @@ Converted writePackage(
     '$out/lib/$pkg.dart',
     _library(
       screens,
-      placeholders: File('$out/lib/src/placeholders.dart').existsSync(),
-      requests: File('$out/lib/src/html_request.dart').existsSync(),
-      navigation: File('$out/lib/src/navigation.dart').existsSync(),
-      components: File('$out/lib/src/components.dart').existsSync(),
+      paths: paths,
+      placeholders: hasPlaceholders,
+      requests: hasRequests,
+      navigation: hasNavigation,
+      components: hasComponents,
     ),
+  );
+  _write(
+    '$out/h2f_manifest.json',
+    const JsonEncoder.withIndent('  ').convert({
+      'schemaVersion': 1,
+      'package': pkg,
+      'layout': options.layout.name,
+      'library': 'lib/$pkg.dart',
+      'tokens': 'lib/src/${paths.tokens}',
+      'sharedStyles': hasSharedStyles ? 'lib/src/${paths.sharedStyles}' : null,
+      'components': hasComponents ? 'lib/src/${paths.components}' : null,
+      'runtime': runtimeFiles,
+      'screens': [
+        for (final e in emitted.emitters)
+          {
+            'id': e.page.id,
+            'title': (e.page.root.name ?? e.page.id).replaceAll(RegExp(r'\s+'), ' ').trim(),
+            'className': e.screenClass,
+            'entry': 'lib/src/${e.relativePath}',
+            'styles': e.stylesSource != null ? 'lib/src/${e.stylesRelativePath}' : null,
+            'parts': [for (final p in (e.partFiles.keys.toList()..sort())) 'lib/src/$p'],
+            'widths': e.page.bands,
+            'pictures': e.pictureIds.toList()..sort(),
+          },
+      ],
+      'assets': {
+        'fonts': copied.values.toList()..sort(),
+        'pictures': pictures.toList()..sort(),
+      },
+    }),
   );
   _write('$out/test/screens_test.dart', _smokeTest(pkg, fontEntries));
   _write('$out/example/pubspec.yaml', _previewPubspec(pkg));
@@ -167,6 +219,59 @@ String packageNameOf(String dir) {
 }
 
 const _reserved = {'flutter', 'css_box', 'flutter_svg', 'test', 'h2f', 'dart', 'main'};
+
+final _validPackageName = RegExp(r'^[a-z][a-z0-9_]*$');
+
+String _validatePackageName(String raw) {
+  final name = raw.trim();
+  if (!_validPackageName.hasMatch(name) || _reserved.contains(name)) {
+    throw ArgumentError.value(raw, 'name', 'must be a valid non-reserved Dart package identifier (lowercase_with_underscores)');
+  }
+  return name;
+}
+
+/// Refuses to overwrite an existing non-h2f directory (e.g., if a user
+/// accidentally passes `-o .` inside a real project) or an output directory
+/// that overlaps any input page's source or picture folder.
+void _guardOutputDir(String out, List<Page> pages) {
+  final outDir = Directory(out);
+  if (!outDir.existsSync()) return;
+  final outReal = outDir.resolveSymbolicLinksSync();
+  for (final p in pages) {
+    for (final raw in [p.source, p.picsDir]) {
+      if (raw == null || raw.isEmpty) continue;
+      final entity = FileSystemEntity.isDirectorySync(raw) ? Directory(raw) : File(raw).parent;
+      if (!entity.existsSync()) continue;
+      final inReal = entity.resolveSymbolicLinksSync();
+      if (inReal == outReal || inReal.startsWith('$outReal${Platform.pathSeparator}')) {
+        throw ArgumentError.value(out, 'out', 'output directory overlaps input path: $raw');
+      }
+    }
+  }
+  final ownedDirs = ['lib', 'assets', 'test'].where((d) => Directory('$out/$d').existsSync()).toList();
+  if (ownedDirs.isEmpty) return;
+  if (_looksLikeH2fOutput(outDir)) return;
+  throw StateError(
+    'Refusing to overwrite existing non-h2f directory "$out" (found ${ownedDirs.join(', ')} without h2f markers). '
+    'Pass a fresh output directory or remove the existing files first.',
+  );
+}
+
+bool _looksLikeH2fOutput(Directory outDir) {
+  if (File('${outDir.path}/h2f_manifest.json').existsSync()) return true;
+  final smoke = File('${outDir.path}/test/screens_test.dart');
+  if (smoke.existsSync() && smoke.readAsStringSync().startsWith('// Generated by h2f')) return true;
+  final lib = Directory('${outDir.path}/lib');
+  if (lib.existsSync()) {
+    for (final e in lib.listSync(recursive: true, followLinks: false)) {
+      if (e is File && e.path.endsWith('.dart')) {
+        final head = e.readAsStringSync();
+        if (head.startsWith('// Generated by h2f')) return true;
+      }
+    }
+  }
+  return false;
+}
 
 String _slug(String s) => s.replaceAll(RegExp(r'[^A-Za-z0-9]+'), '_').toLowerCase();
 
@@ -272,6 +377,7 @@ flutter:
 /// The package's library: every screen, and the list of them.
 String _library(
   List<(String, String, String)> screens, {
+  required SrcPaths paths,
   required bool placeholders,
   bool requests = false,
   bool navigation = false,
@@ -285,11 +391,11 @@ String _library(
   for (final (_, file, _) in screens) "import 'src/$file';",
   '',
   for (final (_, file, _) in screens) "export 'src/$file';",
-  "export 'src/tokens.dart';",
-  if (components) "export 'src/components.dart';",
-  if (placeholders) "export 'src/placeholders.dart';",
-  if (requests) "export 'src/html_request.dart' show HtmlRequest, HtmlRequestHandler, HtmlRequestKind;",
-  if (navigation) "export 'src/navigation.dart' show RouteHandler;",
+  "export 'src/${paths.tokens}';",
+  if (components) "export 'src/${paths.components}';",
+  if (placeholders) "export 'src/${paths.placeholders}';",
+  if (requests) "export 'src/${paths.htmlRequest}' show HtmlRequest, HtmlRequestHandler, HtmlRequestKind;",
+  if (navigation) "export 'src/${paths.navigation}' show RouteHandler;",
   '',
   "/// Every screen in the package, with its page's title.",
   'const screens = <(String, Widget)>[',

@@ -94,10 +94,43 @@ String _expandEnv(String input) {
   return s;
 }
 
+final _mathFnRx = RegExp(r'^(calc|min|max|clamp)\(');
+final _staticLenCache = <String, Len?>{};
+final _vpLenCache = <String, Len?>{};
+double _vpCacheW = -1, _vpCacheH = -1;
+const _lenCacheMax = 16000;
+
 /// [v] as a [Len], or null where it is not one this reads (vw, an unknown
 /// function). em/rem never arrive: the resolver writes them as px.
 Len? parseLen(String? v) {
-  if (v == null) return null;
+  if (v == null || v.isEmpty) return null;
+  if (v == '0px' || v == '0') return const Len(0);
+  if (v == 'auto') return const Len.keyword('auto');
+  if (v == 'none') return const Len.keyword('none');
+  if (v == 'normal') return const Len.keyword('normal');
+  if (v == '100%') return const Len(0, 1);
+
+  final vpDep = v.contains('(') || v.contains('vmin') || v.contains('vmax') || v.contains('VMIN') || v.contains('VMAX');
+  if (!vpDep) {
+    if (_staticLenCache.containsKey(v)) return _staticLenCache[v];
+    final res = _parseLenUncached(v);
+    if (_staticLenCache.length >= _lenCacheMax) _staticLenCache.clear();
+    _staticLenCache[v] = res;
+    return res;
+  }
+  if (_vpCacheW != mathViewportWidth || _vpCacheH != mathViewportHeight) {
+    _vpLenCache.clear();
+    _vpCacheW = mathViewportWidth;
+    _vpCacheH = mathViewportHeight;
+  }
+  if (_vpLenCache.containsKey(v)) return _vpLenCache[v];
+  final res = _parseLenUncached(v);
+  if (_vpLenCache.length >= _lenCacheMax) _vpLenCache.clear();
+  _vpLenCache[v] = res;
+  return res;
+}
+
+Len? _parseLenUncached(String v) {
   final s = _expandEnv(v.trim().toLowerCase());
   if (s.isEmpty) return null;
   if (s == 'auto' ||
@@ -132,7 +165,7 @@ Len? parseLen(String? v) {
     if (_calc(s.substring(5, s.length - 1)) case final l?) return l;
   }
   if (s.startsWith('round(') && s.endsWith(')')) return _round(s.substring(6, s.length - 1));
-  if (RegExp(r'^(calc|min|max|clamp)\(').hasMatch(s)) {
+  if (_mathFnRx.hasMatch(s)) {
     final p = _MathParser(s);
     final e = p.factor();
     if (e != null && p.done && !e.number) {

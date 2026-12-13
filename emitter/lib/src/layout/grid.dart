@@ -48,7 +48,7 @@ extension _Grid on Emitter {
     // Tracks paints its children by [_paintLevel], ties in the order given
     // (CSS 2.1 Appendix E), and places only those in the flow.
     final children = <X>[];
-    final later = [...outOfFlow]..sort((a, b) => _order[a]!.compareTo(_order[b]!));
+    final later = [...outOfFlow]..sort((a, b) => _orderOf(a).compareTo(_orderOf(b)));
     var next = 0;
     for (final k in _inFlow(n)) {
       if (k is Run) {
@@ -62,7 +62,7 @@ extension _Grid on Emitter {
         }
         continue;
       }
-      while (next < later.length && _order[later[next]]! < _order[k as Node]!) {
+      while (next < later.length && _orderOf(later[next]) < _orderOf(k as Node)) {
         children.add(_trackCell(later[next++], areas, grid: n, positionedIn: pad));
       }
       children.add(_trackCell(k as Node, areas, grid: n));
@@ -222,6 +222,29 @@ extension _Grid on Emitter {
       items.add(c);
     }
     if (items.isEmpty) return null;
+    // CSS Grid §11.8 / Box Alignment §5.2: honor `align-items` and item
+    // `align-self` on a 1-column grid whose height may exceed its content.
+    var effectiveMainAlign = mainAlign;
+    final ai = n['align-items'];
+    if (items.length == 1 && (ac == null || ac == 'normal' || ac == 'stretch')) {
+      final cSelf = items.single['align-self'];
+      final singleAi = (cSelf != null && cSelf != 'auto') ? cSelf : ai;
+      if (singleAi == 'center') {
+        effectiveMainAlign = 'MainAxisAlignment.center';
+      } else if (singleAi == 'end' || singleAi == 'flex-end') {
+        effectiveMainAlign = 'MainAxisAlignment.end';
+      } else if (singleAi != null && !const {'normal', 'stretch', 'start', 'flex-start'}.contains(singleAi)) {
+        return no('item vertical alignment');
+      }
+    } else if (items.length > 1 &&
+        (!_contentTall(n, grid: true) || (minH != null && !minH.isZero && !minH.isAuto) || rawRows == '1fr')) {
+      final nonStartAi = ai != null && !const {'normal', 'stretch', 'start', 'flex-start'}.contains(ai);
+      final nonStartSelf = items.any((c) {
+        final cs = c['align-self'];
+        return cs != null && !const {'auto', 'normal', 'stretch', 'start', 'flex-start'}.contains(cs);
+      });
+      if (nonStartAi || nonStartSelf) return no('item vertical alignment in multi-row grid');
+    }
     if (fixedBoxAlign && !_contentTall(n, grid: true) && !_stretchedFlow(n, grid: true) && !aligned) {
       if (items.length < 2) return no('not as tall as its content');
       final boxH = _bb(n, 'height', horizontal: false);
@@ -253,7 +276,9 @@ extension _Grid on Emitter {
       'Column',
       named: {
         'mainAxisSize': (aligned || display == 'inline-grid') ? const Lit('MainAxisSize.min') : null,
-        'mainAxisAlignment': mainAlign == 'MainAxisAlignment.start' || aligned ? null : Lit(mainAlign),
+        'mainAxisAlignment': effectiveMainAlign == 'MainAxisAlignment.start' || (aligned && mainAlign == effectiveMainAlign)
+            ? null
+            : Lit(effectiveMainAlign),
         'crossAxisAlignment': Lit(promoteGridStretch ? 'CrossAxisAlignment.stretch' : effectiveCross),
         'spacing': gap,
         'children': ListX([

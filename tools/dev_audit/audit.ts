@@ -267,7 +267,7 @@ async function main() {
           });
           page.id = key;
           fs.writeFileSync(path.join(pDir, "page.json"), JSON.stringify(page));
-          readerMsgs = messages.items?.length ?? 0;
+          readerMsgs = messages.list?.length ?? 0;
         } else {
           await resolverMod!.resolvePage(resolveBrowser!, {
             html: stageHtmlPath,
@@ -321,7 +321,36 @@ async function main() {
   const totalEmitMs = Math.round(performance.now() - tEmit0);
   console.log(`Emitted ${items.length} screens in ${totalEmitMs}ms`);
 
-  // Inspect generated Dart metrics per screen
+  // Inspect generated Dart metrics per screen + full physical lib/ inventory
+  function walkDartFiles(dir: string): string[] {
+    if (!fs.existsSync(dir)) return [];
+    const out: string[] = [];
+    for (const ent of fs.readdirSync(dir, { withFileTypes: true })) {
+      const full = path.join(dir, ent.name);
+      if (ent.isDirectory()) out.push(...walkDartFiles(full));
+      else if (ent.isFile() && ent.name.endsWith(".dart")) out.push(full);
+    }
+    return out.sort();
+  }
+  const approxTokens = (s: string) => (s.match(/[A-Za-z_]\w*|\d+(?:\.\d+)?|[^\s]/g) || []).length;
+  const allLibDart = walkDartFiles(path.join(pkgDir, "lib"));
+  let physicalLibDartLines = 0;
+  let physicalLibDartTokens = 0;
+  const libLinesByRole: Record<string, number> = { screens: 0, styles: 0, theme: 0, components: 0, runtime: 0, barrel: 0 };
+  for (const fp of allLibDart) {
+    const rel = path.relative(path.join(pkgDir, "lib"), fp).replace(/\\/g, "/");
+    const txt = fs.readFileSync(fp, "utf8");
+    const lines = txt ? txt.split("\n").length : 0;
+    physicalLibDartLines += lines;
+    physicalLibDartTokens += approxTokens(txt);
+    if (!rel.includes("/")) libLinesByRole.barrel! += lines;
+    else if (rel.endsWith("_styles.dart") || rel.includes("shared_styles.dart")) libLinesByRole.styles! += lines;
+    else if (rel.includes("tokens.dart") || rel.includes("/theme/")) libLinesByRole.theme! += lines;
+    else if (rel.includes("components.dart") || rel.includes("/components/")) libLinesByRole.components! += lines;
+    else if (/(?:css_states|form_controls|navigation|html_request|placeholders)\.dart$|\/runtime\//.test(rel)) libLinesByRole.runtime! += lines;
+    else libLinesByRole.screens! += lines;
+  }
+
   const dartMetrics = new Map<string, {
     screenLines: number;
     stylesLines: number;
@@ -336,8 +365,18 @@ async function main() {
   let grandTotalLines = 0;
   for (const it of items) {
     const stem = dartFileStem(it.key);
-    const scrFile = path.join(pkgDir, "lib/src", `${stem}.dart`);
-    const styFile = path.join(pkgDir, "lib/src", `${stem}_styles.dart`);
+    const scrCandidates = [
+      path.join(pkgDir, "lib/src", `${stem}.dart`),
+      path.join(pkgDir, "lib/src/screens", `${stem}.dart`),
+      path.join(pkgDir, "lib/src/screens", stem, `${stem}.dart`),
+    ];
+    const styCandidates = [
+      path.join(pkgDir, "lib/src", `${stem}_styles.dart`),
+      path.join(pkgDir, "lib/src/screens", `${stem}_styles.dart`),
+      path.join(pkgDir, "lib/src/screens", stem, `${stem}_styles.dart`),
+    ];
+    const scrFile = scrCandidates.find((f) => fs.existsSync(f)) ?? scrCandidates[0]!;
+    const styFile = styCandidates.find((f) => fs.existsSync(f)) ?? styCandidates[0]!;
     const sTxt = fs.existsSync(scrFile) ? fs.readFileSync(scrFile, "utf8") : "";
     const stTxt = fs.existsSync(styFile) ? fs.readFileSync(styFile, "utf8") : "";
     const sL = sTxt ? sTxt.split("\n").length : 0;
@@ -403,6 +442,9 @@ async function main() {
       totalResolveMs: items.reduce((a, b) => a + b.resolveMs, 0),
       totalEmitMs,
       grandTotalLines,
+      physicalLibDartLines,
+      physicalLibDartTokens,
+      libLinesByRole,
       analyzeOk,
       rows: reportRows,
     };
@@ -544,7 +586,6 @@ ${cases}
         await pH.waitForTimeout(150);
         const ov = await pH.evaluate(() => document.documentElement.scrollWidth > document.documentElement.clientWidth + 2);
         const htmlPng = await pH.screenshot();
-        await ctxH.close();
 
         const ctxF = await browser.newContext({ viewport: { width: vp.vw, height: vp.vh }, colorScheme: vp.theme });
         const pF = await ctxF.newPage();
@@ -563,6 +604,7 @@ ${cases}
         let stickyTopOk: boolean | null = null;
         let stickyLeftOk: boolean | null = null;
         let fixedBottomOk: boolean | null = null;
+        let liveResizeOk: boolean | null = null;
 
         if (vp.testScroll) {
           await pF.mouse.move(Math.round(vp.vw * 0.65), Math.round(vp.vh * 0.5));
@@ -591,41 +633,115 @@ ${cases}
           await pF.waitForTimeout(250);
         }
 
-        const clicksOut: Array<{ label: string; found: boolean; changed: boolean }> = [];
+        const clicksOut: Array<{ label: string; found: boolean; changed: boolean; htmlFound: boolean; htmlChanged: boolean }> = [];
         if (vp.clicks.length > 0) {
           await pF.evaluate(() => (document.querySelector("flt-semantics-placeholder") as HTMLElement | null)?.click());
           await pF.waitForTimeout(600);
-          for (const label of vp.clicks) {
-            const target = await pF.evaluate(({ q, vw }) => {
+          const findFlutterTarget = (q: string) =>
+            pF.evaluate(({ q, vw, vh }) => {
               const ql = q.toLowerCase();
               const esc = ql.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
               const re = new RegExp(`(?:^|\\W)${esc}(?:$|\\W)`, "i");
-              const cands: Array<{ text: string; x: number; y: number; area: number; exact: boolean }> = [];
+              const interactiveRoles = new Set(["button", "checkbox", "radio", "tab", "switch", "link", "option", "menuitem"]);
+              const cands: Array<{ text: string; x: number; y: number; area: number; exact: boolean; interactive: boolean }> = [];
               for (const el of document.querySelectorAll("flt-semantics")) {
                 const text = ((el.getAttribute("aria-label") || "") + " " + (el.textContent || "")).replace(/\s+/g, " ").trim();
-                if (!text || text.length > 100) continue;
+                if (!text || text.length > 120) continue;
                 const r = el.getBoundingClientRect();
-                if (r.width <= 2 || r.height <= 2 || r.width > Math.min(460, vw) || r.height > 150) continue;
+                if (r.width <= 2 || r.height <= 2 || r.width > Math.min(480, vw) || r.height > 160) continue;
                 const cx = Math.round(r.x + r.width / 2), cy = Math.round(r.y + r.height / 2);
-                if (cy < 6 || cy > 894 || cx < 0 || cx > vw) continue;
+                if (cy < 6 || cy > vh - 6 || cx < 0 || cx > vw) continue;
                 if (text.toLowerCase().includes(ql) && re.test(text)) {
-                  cands.push({ text, x: cx, y: cy, area: r.width * r.height, exact: text.toLowerCase() === ql });
+                  const role = (el.getAttribute("role") || "").toLowerCase();
+                  const interactive = interactiveRoles.has(role) || el.hasAttribute("tabindex") || el.hasAttribute("aria-checked") || el.hasAttribute("aria-pressed");
+                  cands.push({ text, x: cx, y: cy, area: r.width * r.height, exact: text.toLowerCase() === ql, interactive });
+                }
+              }
+              cands.sort((a, b) =>
+                a.interactive !== b.interactive
+                  ? (a.interactive ? -1 : 1)
+                  : a.exact !== b.exact
+                    ? (a.exact ? -1 : 1)
+                    : a.area - b.area,
+              );
+              return cands[0] ?? null;
+            }, { q, vw: vp.vw, vh: vp.vh });
+
+          for (const label of vp.clicks) {
+            // 1. Verify against Chrome HTML reference (scrolling into view when offscreen).
+            const htmlRes = await pH.evaluate((q) => {
+              const ql = q.toLowerCase();
+              const esc = ql.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
+              const re = new RegExp(`(?:^|\\W)${esc}(?:$|\\W)`, "i");
+              const sel = "label, button, a, summary, input, select, [role=button], [role=tab], [role=checkbox], [role=radio]";
+              const cands: Array<{ el: HTMLElement; exact: boolean; area: number }> = [];
+              for (const el of document.querySelectorAll<HTMLElement>(sel)) {
+                const text = (el.textContent || el.getAttribute("aria-label") || "").replace(/\s+/g, " ").trim();
+                if (!text || text.length > 120) continue;
+                const r = el.getBoundingClientRect();
+                if (r.width <= 2 || r.height <= 2) continue;
+                if (text.toLowerCase().includes(ql) && re.test(text)) {
+                  cands.push({ el, exact: text.toLowerCase() === ql, area: r.width * r.height });
                 }
               }
               cands.sort((a, b) => (a.exact !== b.exact ? (a.exact ? -1 : 1) : a.area - b.area));
-              return cands[0] ?? null;
-            }, { q: label, vw: vp.vw });
-            if (!target) {
-              clicksOut.push({ label, found: false, changed: false });
-              continue;
+              const chosen = cands[0]?.el;
+              if (!chosen) return null;
+              chosen.scrollIntoView({ block: "center", behavior: "instant" });
+              const r = chosen.getBoundingClientRect();
+              return { x: Math.round(r.x + r.width / 2), y: Math.round(r.y + r.height / 2) };
+            }, label);
+            let htmlChanged = false;
+            if (htmlRes) {
+              const hb1 = await pH.screenshot();
+              await pH.mouse.click(htmlRes.x, htmlRes.y);
+              await pH.waitForTimeout(200);
+              const hb2 = await pH.screenshot();
+              htmlChanged = !hb1.equals(hb2);
             }
-            const b1 = await pF.screenshot();
-            await pF.mouse.click(target.x, target.y);
-            await pF.waitForTimeout(450);
-            const b2 = await pF.screenshot();
-            clicksOut.push({ label, found: true, changed: !b1.equals(b2) });
+
+            // 2. Find target in Flutter semantics, scrolling down if below the fold.
+            let target = await findFlutterTarget(label);
+            let scrolledSteps = 0;
+            if (!target) {
+              await pF.mouse.move(Math.round(vp.vw * 0.65), Math.round(vp.vh * 0.5));
+              for (let s = 0; s < 5 && !target; s++) {
+                await pF.mouse.wheel(0, 360);
+                await pF.waitForTimeout(200);
+                scrolledSteps++;
+                target = await findFlutterTarget(label);
+              }
+            }
+            if (!target) {
+              clicksOut.push({ label, found: false, changed: false, htmlFound: !!htmlRes, htmlChanged });
+            } else {
+              const b1 = await pF.screenshot();
+              await pF.mouse.click(target.x, target.y);
+              await pF.waitForTimeout(450);
+              const b2 = await pF.screenshot();
+              clicksOut.push({ label, found: true, changed: !b1.equals(b2), htmlFound: !!htmlRes, htmlChanged });
+            }
+            if (scrolledSteps > 0) {
+              for (let s = 0; s < scrolledSteps + 1; s++) {
+                await pF.mouse.wheel(0, -400);
+                await pF.waitForTimeout(60);
+              }
+              await pF.waitForTimeout(200);
+            }
           }
         }
+
+        // Live resize verification (1280 -> 768 -> 390 -> 1280) on primary desktop pass.
+        if (vp.tag === "1280_light") {
+          const errsBefore = row.errors.length;
+          for (const rw of [768, 390, 1280]) {
+            await pF.setViewportSize({ width: rw, height: vp.vh });
+            await pF.waitForTimeout(250);
+          }
+          liveResizeOk = row.errors.length === errsBefore;
+        }
+
+        await ctxH.close();
 
         if (mae > 10) {
           fs.writeFileSync(path.join(shotsDir, `${it.key}_${vp.tag}_html.png`), htmlPng);
@@ -633,7 +749,7 @@ ${cases}
         }
 
         await ctxF.close();
-        row.viewports[vp.tag] = { htmlOverflow: ov, mae, diffPct, cyDiff, scrollMoved, stickyTopOk, stickyLeftOk, fixedBottomOk, clicks: clicksOut };
+        row.viewports[vp.tag] = { htmlOverflow: ov, mae, diffPct, cyDiff, scrollMoved, stickyTopOk, stickyLeftOk, fixedBottomOk, liveResizeOk, clicks: clicksOut };
       }
 
       reportRows.push(row);
@@ -656,6 +772,9 @@ ${cases}
     totalResolveMs: items.reduce((a, b) => a + b.resolveMs, 0),
     totalEmitMs,
     grandTotalLines,
+    physicalLibDartLines,
+    physicalLibDartTokens,
+    libLinesByRole,
     analyzeOk,
     rows: reportRows,
   };
@@ -664,7 +783,7 @@ ${cases}
 }
 
 function printTable(summary: any) {
-  console.log(`\n=== SUMMARY (${summary.engine}) | resolve=${summary.totalResolveMs}ms | emit=${summary.totalEmitMs}ms | lines=${summary.grandTotalLines} | analyze=${summary.analyzeOk ? "OK" : "FAIL"} ===`);
+  console.log(`\n=== SUMMARY (${summary.engine}) | resolve=${summary.totalResolveMs}ms | emit=${summary.totalEmitMs}ms | screenLines=${summary.grandTotalLines} | physicalLib=${summary.physicalLibDartLines}L (${summary.physicalLibDartTokens} tok) | analyze=${summary.analyzeOk ? "OK" : "FAIL"} ===`);
   for (const r of summary.rows) {
     const vL = r.viewports?.["1280_light"];
     const vD = r.viewports?.["1280_dark"];

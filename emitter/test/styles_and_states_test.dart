@@ -3440,8 +3440,9 @@ void main() {
       expect(screen, isNot(contains('FlexLine(')));
       // 4) Negative spread shadow on rounded opaque box keeps OuterShadow.
       expect(styles, contains('OuterShadow('));
-      // 5) Single-span block keeps StrutStyle for block line-height 24.
-      expect(screen, contains('StrutStyle('));
+      // 5) Single-span block keeps StrutStyle for block line-height 24 (hoisted to styles).
+      expect(styles, contains('StrutStyle('));
+      expect(screen, contains('strutStyle: styles.'));
       // 6) Single wide word emits softWrap: false + TextOverflow.visible.
       expect(screen, contains('softWrap: false'));
       expect(screen, contains('overflow: .visible'));

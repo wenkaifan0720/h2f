@@ -12,19 +12,19 @@ import { containerQueriesMatch, estimateBox, type BoxEst } from "./container.ts"
 import { clearFontPending, fontPending } from "./registered.ts";
 import { compileList, disabledEl as isEffectivelyDisabled, menuSelect, selectSize, setForce, type Compiled, type Force } from "./selectors.ts";
 import type { Rule } from "./sheets.ts";
-import type { AtRule } from "postcss";
+import type { AtRule, Root } from "postcss";
 import { analysePart, HAS_STATE, ORDER, type Analysed } from "./states.ts";
-import { setFaceMetrics, setScheme, setViewport, topLevelItems, type Style, type FaceMetrics } from "./computed.ts";
+import { INHERITED, setFaceMetrics, setScheme, setViewport, topLevelItems, type Style, type FaceMetrics } from "./computed.ts";
 import { expand } from "./expand.ts";
 import { parts, splitComma, tokenize } from "./values.ts";
 import { widthRanges } from "./media.ts";
 import { densityAdjusted, imageCandidate } from "./srcset.ts";
 import { Messages } from "./messages.ts";
 import { ORIGIN, Site } from "./site.ts";
-import { basename, dirname } from "node:path";
+import { basename, dirname, resolve } from "node:path";
 import { createHash } from "node:crypto";
 import SYSFONTS from "./sysfonts.json" with { type: "json" };
-import { type AnyNode, type Element, attr, documentElement, elementChildren, getById, isElement, isText, locOf, parentElement, parseHtml, parseXhtml, isXhtmlPath, tagOf, textContent } from "./parse.ts";
+import { type AnyNode, type Document, type Element, attr, documentElement, elementChildren, getById, isElement, isText, locOf, parentElement, parseHtml, parseXhtml, isXhtmlPath, tagOf, textContent } from "./parse.ts";
 
 const SKIP_TAGS = new Set(["script", "style", "noscript", "template", "meta", "link", "title", "head", "base"]);
 const FALLBACK_HOSTS = new Set(["video", "audio", "canvas", "iframe", "meter", "progress"]);
@@ -61,22 +61,121 @@ export type ReadOpts = { viewport: { width: number; height: number }; boardId?: 
   /** (M2) the widths a range is resolved at when one lies inside it (the oracle widths; default 390, 768, 1440); ranges: false reads the base only */
   widths?: number[]; ranges?: boolean;
   /** (step 4) states: false leaves the states out (--no-states) */
-  states?: boolean };
+  states?: boolean;
+  /** Ordered standalone CSS files appended after document stylesheets (each resolved with its own URL). */
+  extraCss?: string[] };
 /** One reading at one width. allText: every node's computed text as textAll (a range pass diffs it); keepWs: whitespace
  *  runs another range keeps (parent id/child index); svgText: an svg's computed text as textAll too (a state entry
  *  compares an svg's currentColor text; a plain range entry does not). */
-type OnceOpts = { allText?: boolean; keepWs?: Set<string>; svgText?: boolean };
+type OnceOpts = { allText?: boolean; keepWs?: Set<string>; svgText?: boolean; containerSigOnly?: boolean };
 /** faces: the fonts entries, each with its @font-face index (null: a system face) */
 type Once = { page: any; messages: Messages; media: string[]; mediaRules: string[]; wsKeys: Set<string>; faces: { f: any; order: number | null }[];
   /** (step 4) a condition's node outputs (probe), the owners (plan), a condition's force (condOf), declared openers and closers */
   probe: (c: any, extra?: Iterable<string>, all?: boolean) => ProbeOut; plan: (declared: Set<string>) => any[]; condOf: (owners: { id: string; states: string[] }[]) => any;
   declaredOpeners: () => Record<string, string[]>; declaredClosers: (key: string) => string[];
   /** every node of the read (a whole-page condition: the dark scheme), svgs with their inside transition */
-  everything: () => ProbeOut };
+  everything: () => ProbeOut;
+  hasContainer: boolean;
+  containerSig: string };
 /** (step 4) a condition's truth: node outputs of what was built again, the elements whose style is taken (built), and
  *  those the condition reaches (affected: the text under them and their svgs are taken) */
 type ProbeOut = { out: Map<string, any>; built: Set<string>; affected: Set<string> };
-type ElState = { cands: Cand[]; customs: Map<string, string>; w: WinnerOut; cs: Style };
+type ElState = { cands: Cand[]; customs: Map<string, string>; w: WinnerOut; cs: Style; textMemo?: Record<string, string> };
+
+type PageCache = {
+  buf: Buffer;
+  html: string;
+  doc: Document;
+  docEl: Element;
+  root: Element;
+  ids: Map<Element, string>;
+  fallbackHosts: Set<string>;
+  allEls: Element[];
+  elOf: Map<string, Element>;
+  byIdAttrMap: Map<string, Element>;
+  svgBytes: number;
+  sources: string[];
+  fragmentTargets: Set<string>;
+  cssAstCache: Map<string, Root>;
+  baseHref: string | null;
+};
+
+const compileOne = (text: string): Compiled | null => { const r = compileList(text); return r.ok.length === 1 && !r.dropped.length ? r.ok[0]! : null; };
+const FOCUSABLE_SELS = compileList('a[href], area[href], button, input:not([type=hidden]), select, textarea, summary, [tabindex], [contenteditable=""], [contenteditable=true], iframe, audio[controls], video[controls]').ok;
+const DISABLED_SEL = compileOne(":disabled")!;
+const PLACEHOLDER_SEL = compileOne(":placeholder-shown")!;
+const CHECKED_SEL = compileOne(":checked")!;
+
+function mapsDiffer(a: Map<string, string> | undefined, b: Map<string, string> | undefined): boolean {
+  if (a === b) return false;
+  if (!a || !b) return true;
+  if (a.size !== b.size) return true;
+  for (const [k, v] of a) if (b.get(k) !== v) return true;
+  return false;
+}
+
+function buildPageCache(htmlPath: string, boardId?: string): PageCache {
+  const buf = readFileSync(htmlPath);
+  const html = buf.toString("utf8");
+  const doc = isXhtmlPath(htmlPath) ? parseXhtml(html) : parseHtml(html);
+  const docEl = documentElement(doc);
+  if (!docEl) throw new Error("no html element");
+  const board = getById(doc, boardId ?? "h2f-board");
+  let root: Element = docEl;
+  if (board) {
+    const kids = elementChildren(board);
+    if (kids.length !== 1) throw new Error("the board holds " + kids.length + " elements, not one root");
+    root = kids[0]!;
+  }
+  const ids = new Map<Element, string>();
+  const fallbackHosts = new Set<string>();
+  let n = 0;
+  const stamp = (el: Element) => {
+    if (SKIP_TAGS.has(tagOf(el))) return;
+    const id = "e" + n++;
+    ids.set(el, id);
+    if (tagOf(el) === "svg") return;
+    if (FALLBACK_HOSTS.has(tagOf(el))) { fallbackHosts.add(id); return; }
+    for (const k of elementChildren(el)) stamp(k);
+  };
+  stamp(root);
+  const allEls: Element[] = [];
+  const byIdAttrMap = new Map<string, Element>();
+  const sources: string[] = [];
+  const fragmentTargets = new Set<string>();
+  const walkEls = (e: Element) => {
+    allEls.push(e);
+    const idAttr = attr(e, "id");
+    if (idAttr && !byIdAttrMap.has(idAttr)) byIdAttrMap.set(idAttr, e);
+    const t = tagOf(e);
+    if (t === "a" || t === "area") {
+      const href = attr(e, "href")?.trim();
+      if (href && href.startsWith("#") && href.length > 1) fragmentTargets.add(href.slice(1));
+    }
+    for (const k of elementChildren(e)) {
+      if (tagOf(k) === "source" && t === "picture" && attr(k, "media")) sources.push(attr(k, "media")!);
+      walkEls(k);
+    }
+  };
+  walkEls(docEl);
+  const elOf = new Map<string, Element>();
+  for (const [e, id] of ids) elOf.set(id, e);
+  const svgBytes = svgSpans(html).reduce((a, s) => a + nonWs(s), 0);
+  // HTML §4.2.3: only the first <base href="..."> (outside <template>/<svg>) sets the document base URL.
+  let baseHref: string | null = null;
+  const findBase = (el: Element) => {
+    if (baseHref !== null) return;
+    const t = tagOf(el);
+    if (t === "template" || t === "svg") return;
+    if (t === "base") {
+      const h = attr(el, "href");
+      if (h !== null) { baseHref = h; return; }
+    }
+    for (const k of elementChildren(el)) findBase(k);
+  };
+  findBase(docEl);
+  return { buf, html, doc, docEl, root, ids, fallbackHosts, allEls, elOf, byIdAttrMap, svgBytes, sources, fragmentTargets, cssAstCache: new Map(), baseHref };
+}
 
 export function textOf(cs: Style): Record<string, string> {
   const t: Record<string, string> = {};
@@ -89,19 +188,23 @@ export function textOf(cs: Style): Record<string, string> {
   return t;
 }
 
-function readOnce(site: Site, opts: ReadOpts, x: OnceOpts = {}): Once {
+function textOfState(st: ElState): Record<string, string> {
+  if (!st.textMemo) st.textMemo = textOf(st.cs);
+  return st.textMemo;
+}
+
+function readOnce(site: Site, opts: ReadOpts, x: OnceOpts = {}, cache?: PageCache): Once {
   const htmlPath = site.htmlPath;
+  const pc = cache ?? buildPageCache(htmlPath, opts.boardId);
   setViewport(opts.viewport);
   let msgs = new Messages();
-  const buf = readFileSync(htmlPath);
-  const html = buf.toString("utf8");
-  const doc = isXhtmlPath(htmlPath) ? parseXhtml(html) : parseHtml(html);
+  const { buf, html, doc, docEl, root, ids, fallbackHosts, allEls, elOf, byIdAttrMap, svgBytes, sources, fragmentTargets } = pc;
   const scheme = opts.scheme ?? "light";
   setScheme(scheme);
   const env = { width: opts.viewport.width, height: opts.viewport.height, scheme };
   const ua = uaSheets(env, msgs);
   const seen: string[] = [], mediaRules: string[] = [];
-  const author = authorSheets(doc, htmlPath, { ...env, seen, mediaRules }, msgs, site);
+  const author = authorSheets(doc, htmlPath, { ...env, seen, mediaRules }, msgs, site, pc.cssAstCache, opts.extraCss ?? []);
   setRegistered(new Map(Object.entries(author.properties ?? {})));
 
   // the page's @font-face faces by family, and CSS font matching among them
@@ -138,7 +241,15 @@ function readOnce(site: Site, opts: ReadOpts, x: OnceOpts = {}): Once {
     };
     return [...pool].sort((a, b) => dist(a) - dist(b))[0] ?? null;
   };
-  const fileOfFace = (f: (typeof author.fonts)[0]) => f.urls.find((u) => !/^[a-z]+:/i.test(u) && existsSync(u)) ?? null;
+  const fileOfFaceCache = new Map<(typeof author.fonts)[0], string | null>();
+  const fileOfFace = (f: (typeof author.fonts)[0]) => {
+    let v = fileOfFaceCache.get(f);
+    if (v === undefined) {
+      v = f.urls.find((u) => !/^[a-z]+:/i.test(u) && existsSync(u)) ?? null;
+      fileOfFaceCache.set(f, v);
+    }
+    return v;
+  };
   // a face whose sources are all files of the page's site (its own addresses) that are not there fails to load; a source
   // on another host (served to Chrome from the font cache) is taken as loading
   const failedFace = (f: (typeof author.fonts)[0]) => f.urls.length > 0 && f.urls.every((u) => !/^[a-z]+:/i.test(u) || /^file:/i.test(u) || u.startsWith(ORIGIN + "/")) && !fileOfFace(f);
@@ -180,40 +291,27 @@ function readOnce(site: Site, opts: ReadOpts, x: OnceOpts = {}): Once {
     return null;
   };
   setFaceMetrics(faceMetrics);
-  const docEl = documentElement(doc);
-  if (!docEl) throw new Error("no html element");
   const where = (n: AnyNode) => { const l = locOf(n); return l ? `${htmlPath}:${l.line}:${l.col}` : htmlPath; };
-
-  // the root: a board's one child, else the document element
-  const board = getById(doc, opts.boardId ?? "h2f-board");
-  let root: Element = docEl;
-  if (board) {
-    const kids = elementChildren(board);
-    if (kids.length !== 1) throw new Error("the board holds " + kids.length + " elements, not one root");
-    root = kids[0]!;
-  }
-
-  // ids, as the resolver's stamp() gives them
-  const ids = new Map<Element, string>();
-  const fallbackHosts = new Set<string>();
-  let n = 0;
-  const stamp = (el: Element) => {
-    if (SKIP_TAGS.has(tagOf(el))) return;
-    const id = "e" + n++;
-    ids.set(el, id);
-    if (tagOf(el) === "svg") return;
-    if (FALLBACK_HOSTS.has(tagOf(el))) { fallbackHosts.add(id); return; }
-    for (const k of elementChildren(el)) stamp(k);
-  };
-  stamp(root);
 
   // the cascade, parents first
   let states = new Map<Element, ElState>();
   let boxMemo = new Map<Element, BoxEst>();
   let rootState: ElState | null = null;
+  let pseudoMemo = new Map<Element, Map<string, WinnerOut | null>>();
   // (step 4) a probe's cascade: an element it does not reach keeps the base's state; one whose matched rules are the
   // base's keeps its candidates (its parent may differ)
   let baseStates: Map<Element, ElState> | null = null, probeAffected: Set<Element> | null = null, probeChanged: Set<Element> | null = null;
+  let baseRootState: ElState | null = null;
+  let baseBoxMemo: Map<Element, BoxEst> | null = null;
+  let probeBoxDirty: Set<Element> | null = null;
+  let basePseudoMemo: Map<Element, Map<string, WinnerOut | null>> | null = null;
+  let baseNoneMemo: Map<Element, boolean> | null = null;
+  let probeImpact: Map<Element, 0 | 1 | 2> | null = null;
+  let probeHasChangedDesc: Set<Element> | null = null;
+  let probeNeedWalk: Set<Element> | null = null;
+  let probeDisplayDirty: Set<Element> | null = null;
+  let probeCountersDirty = false;
+  let probeAll = false;
   let probing = false;
   const displayParent = (el: Element): Element | null => {
     let p = parentElement(el);
@@ -223,8 +321,16 @@ function readOnce(site: Site, opts: ReadOpts, x: OnceOpts = {}): Once {
   const boxOf = (el: Element): BoxEst => {
     const hit = boxMemo.get(el);
     if (hit) return hit;
+    if (baseBoxMemo && probeBoxDirty && !probeBoxDirty.has(el) && rootState === baseRootState) {
+      const b = baseBoxMemo.get(el);
+      if (b) return b;
+    }
     const dp = displayParent(el);
-    const pBox = dp ? boxOf(dp) : null;
+    let pBox = dp ? boxOf(dp) : null;
+    // Do not mutate a cached base BoxEst's gridChildW map when computing a dirty child.
+    if (pBox && baseBoxMemo && dp && pBox === baseBoxMemo.get(dp)) {
+      pBox = { contentW: pBox.contentW, contentH: pBox.contentH, containers: pBox.containers };
+    }
     const pCs = dp ? stateOf(dp).cs : null;
     const st = stateOf(el);
     const rootFs = rootState ? rootState.cs.fontSize() : (st.cs.fontSize() || 16);
@@ -253,24 +359,98 @@ function readOnce(site: Site, opts: ReadOpts, x: OnceOpts = {}): Once {
     }
     return { customs, w };
   };
+  const classifyImpact = (st: ElState, base: ElState | undefined, parentImp: 0 | 1 | 2): 0 | 1 | 2 => {
+    if (parentImp === 2 || !base) return 2;
+    if (mapsDiffer(st.customs, base.customs)) return 2;
+    if (st.cs.get("display") !== base.cs.get("display")) return 2;
+    let nonInhDiff = false;
+    const checkKey = (k: string): boolean => {
+      if (INHERITED.has(k) || k.startsWith("counter-") || k === "display") return true;
+      nonInhDiff = true;
+      return false;
+    };
+    const s1 = st.w.style, s2 = base.w.style;
+    for (const k in s1) if (s1[k] !== s2[k] && checkKey(k)) return 2;
+    for (const k in s2) if (!(k in s1) && checkKey(k)) return 2;
+    const w1 = st.cs.winners, w2 = base.cs.winners;
+    for (const [k, v] of w1) {
+      const o = w2.get(k);
+      if ((!o || o.value !== v.value || o.computed !== v.computed) && checkKey(k)) return 2;
+    }
+    for (const k of w2.keys()) if (!w1.has(k) && checkKey(k)) return 2;
+    return nonInhDiff ? 1 : 0;
+  };
   const stateOf = (el: Element): ElState => {
     const hit = states.get(el);
     if (hit) return hit;
     if (baseStates && !probeAffected!.has(el)) { const b = baseStates.get(el); if (b) return b; }
     const parent = parentElement(el);
     const ps = parent ? stateOf(parent) : null;
-    const at = where(el);
     const prev = baseStates && !probeChanged!.has(el) ? baseStates.get(el) : undefined;
+    if (prev && probeImpact && rootState === baseRootState) {
+      const pImp = parent ? (probeImpact.get(parent) ?? 0) : 0;
+      if (pImp === 0 || (pImp === 1 && !prev.w.readsNonInheritedParent)) {
+        states.set(el, prev);
+        probeImpact.set(el, 0);
+        return prev;
+      }
+    }
+    const at = where(el);
     const cands = prev ? prev.cands : candsFor(el, null, ua, author, inlineDecls(el, htmlPath, msgs, site), hintsOf(el, at), containerCtxFor(parent));
     const dp = parent ? displayParent(el) : null;
     const flexParent = !!dp && /^(inline-)?(flex|grid)$/.test(stateOf(dp).cs.get("display"));
     const { customs, w } = styled(cands, ps ? ps.customs : null, { parent: ps ? ps.cs : null, root: rootState ? rootState.cs : null, isRoot: el === docEl, pseudo: null, tag: tagOf(el), menuSelect: menuSelect(el), flexParent, note: (m) => msgs.add(at, m) });
-    const st = { cands, customs, w, cs: w.cs };
+    const st: ElState = { cands, customs, w, cs: w.cs };
     states.set(el, st);
     if (el === docEl) rootState = st;
+    if (probeImpact) {
+      const pImp = parent ? (probeImpact.get(parent) ?? 0) : 0;
+      probeImpact.set(el, classifyImpact(st, baseStates!.get(el), pImp));
+    }
     return st;
   };
   stateOf(docEl);
+
+  const computeContainerSig = (): string => {
+    if (!author.hasContainer) return "";
+    const cRules = author.rules.filter((r) => r.containers?.length);
+    const declRules = author.rules.filter((r) =>
+      r.decls.some((d) => d.name === "container-type" || d.name === "container" || d.name === "all"),
+    );
+    const declSels = declRules.flatMap((r) => r.sels.filter((s) => s.pseudo === null));
+    const bits: string[] = [];
+    const rootFs = rootState ? rootState.cs.fontSize() : 16;
+    for (const [el, id] of ids) {
+      const inlineStyle = attr(el, "style");
+      const mayBeContainer = (!!inlineStyle && /\b(?:container(?:-type)?|all)\s*:/i.test(inlineStyle))
+        || declSels.some((s) => s.test(el));
+      if (!mayBeContainer) continue;
+      const st = boxOf(el);
+      if (!st.containers.length) continue;
+      const last = st.containers[st.containers.length - 1]!;
+      // Only include container-defining elements (where stack grew over parent).
+      const dp = displayParent(el);
+      const pLen = dp ? boxOf(dp).containers.length : 0;
+      if (st.containers.length === pLen) continue;
+      const matchedBits = cRules.map((r) =>
+        containerQueriesMatch(r.containers!, st.containers, rootFs, opts.viewport.width, opts.viewport.height) ? "1" : "0",
+      ).join("");
+      bits.push(`${id}:${last.names.join(",")}:${matchedBits}`);
+    }
+    return bits.join("|");
+  };
+  if (x.containerSigOnly) {
+    const containerSig = computeContainerSig();
+    setFaceMetrics(null);
+    setRegistered(new Map());
+    return {
+      page: null, messages: msgs, media: [...sources, ...seen], mediaRules, wsKeys: new Set(), faces: [],
+      probe: () => ({ out: new Map(), built: new Set(), affected: new Set() }),
+      plan: () => [], condOf: () => null, declaredOpeners: () => ({}), declaredClosers: () => [],
+      everything: () => ({ out: new Map(), built: new Set(), affected: new Set() }),
+      hasContainer: !!author.hasContainer, containerSig,
+    };
+  }
 
   const NO_AUTHOR = { rules: [], fonts: [], keyframes: {}, cssBytes: 0, layers: [] };
   let svgAt = "";
@@ -284,6 +464,8 @@ function readOnce(site: Site, opts: ReadOpts, x: OnceOpts = {}): Once {
     },
     bare: (el, parent) => winners(candsFor(el, null, ua, NO_AUTHOR, [], hintsOf(el, "bare")), new Map(), { parent, root: rootState!.cs, isRoot: false, pseudo: null, tag: tagOf(el), flexParent: false, note: () => {} }).cs,
     note: (m) => msgs.add(svgAt, m),
+    resolveExternalSvg: (rawUrl, baseUrl) => site.readSvgFile(rawUrl, baseUrl ?? site.baseUrl),
+    baseUrl: site.baseUrl,
   };
 
   // an element in a display: none tree (its own or an ancestor's): Chrome keeps no style for it, and CDP's matched rules
@@ -298,19 +480,49 @@ function readOnce(site: Site, opts: ReadOpts, x: OnceOpts = {}): Once {
     }
     return v;
   };
+  const baseInNone = (el: Element): boolean => {
+    let v = baseNoneMemo!.get(el);
+    if (v === undefined) {
+      const p = parentElement(el);
+      v = (baseStates!.get(el)?.cs.get("display") === "none") || (!!p && baseInNone(p));
+      baseNoneMemo!.set(el, v);
+    }
+    return v;
+  };
   // ComputedStyle::MarkerShouldBeInside: list-style-position: inside, or an inline list item
   const markerInside = (cs: Style) => cs.get("list-style-position") === "inside" || /^inline\b.*\blist-item\b/.test(cs.get("display"));
   const pseudoOf = (el: Element, which: string): WinnerOut | null => {
+    let pm = pseudoMemo.get(el);
+    if (pm && pm.has(which)) return pm.get(which)!;
     const st = stateOf(el);
+    if (basePseudoMemo && !probeChanged!.has(el) && rootState === baseRootState && st === baseStates!.get(el) && inNone(el) === baseInNone(el)) {
+      const bm = basePseudoMemo.get(el);
+      if (bm && bm.has(which)) {
+        const bv = bm.get(which)!;
+        if (!pm) { pm = new Map(); pseudoMemo.set(el, pm); }
+        pm.set(which, bv);
+        return bv;
+      }
+    }
     const cands = candsFor(el, which, ua, author, [], [], containerCtxFor(el));
-    if (!cands.length && which !== "marker" && which !== "placeholder") return null;
-    const ctx = { parent: st.cs, root: rootState!.cs, isRoot: false, pseudo: which, tag: "::" + which, flexParent: /^(inline-)?(flex|grid)$/.test(st.cs.get("display")), note: (m: string) => msgs.add(where(el) + "::" + which, m), markerOutside: which === "marker" && !markerInside(st.cs) };
-    const all = styled(cands, st.customs, ctx).w;
-    if ((which !== "before" && which !== "after") || !inNone(el) || !cands.some((c) => c.origin === "ua")) return all;
-    // the style written from the author's rules alone; the computed style (content, text) from all of them
-    const own = cands.filter((c) => c.origin !== "ua");
-    const w = styled(own, st.customs, { ...ctx, note: () => {} }).w;
-    return { ...w, cs: all.cs };
+    let res: WinnerOut | null;
+    if (!cands.length && which !== "marker" && which !== "placeholder") {
+      res = null;
+    } else {
+      const ctx = { parent: st.cs, root: rootState!.cs, isRoot: false, pseudo: which, tag: "::" + which, flexParent: /^(inline-)?(flex|grid)$/.test(st.cs.get("display")), note: (m: string) => msgs.add(where(el) + "::" + which, m), markerOutside: which === "marker" && !markerInside(st.cs) };
+      const all = styled(cands, st.customs, ctx).w;
+      if ((which !== "before" && which !== "after") || !inNone(el) || !cands.some((c) => c.origin === "ua")) {
+        res = all;
+      } else {
+        // the style written from the author's rules alone; the computed style (content, text) from all of them
+        const own = cands.filter((c) => c.origin !== "ua");
+        const w = styled(own, st.customs, { ...ctx, note: () => {} }).w;
+        res = { ...w, cs: all.cs };
+      }
+    }
+    if (!pm) { pm = new Map(); pseudoMemo.set(el, pm); }
+    pm.set(which, res);
+    return res;
   };
 
   // (v2.5) a control's standard parts (FORMAT: parts): for each part an author rule targets, the winning declarations
@@ -686,21 +898,87 @@ function readOnce(site: Site, opts: ReadOpts, x: OnceOpts = {}): Once {
     const constrained = Math.max(parseFloat(minimum) || 0, Math.min(height, maximum === "none" ? Infinity : parseFloat(maximum)));
     return Number.isFinite(constrained) ? String(constrained) + "px" : null;
   };
+  type BaseSnap = { id: string; tag: string; attrs: Record<string, string>; style: Record<string, string>; text?: Record<string, string>; svg?: string; pseudo?: Record<string, { id: string; tag: string; style: Record<string, string>; text?: Record<string, string>; textAll?: Record<string, string> }>; childEls: Element[] };
+  const baseSnapByEl = new Map<Element, BaseSnap>();
+  const baseProbeCache = new Map<Element, any>();
+  const baseSvgTr = new Map<Element, Record<string, string> | null>();
+  const baseProbeNode = (el: Element): any => {
+    const cached = baseProbeCache.get(el);
+    if (cached) return cached;
+    const snap = baseSnapByEl.get(el);
+    if (!snap) return null;
+    const st = baseStates!.get(el);
+    if (!st) return null;
+    const o: any = {
+      id: snap.id,
+      tag: snap.tag,
+      attrs: snap.attrs,
+      style: snap.style,
+      ...(snap.text !== undefined ? { text: snap.text } : {}),
+      textAll: textOfState(st),
+    };
+    if (snap.svg !== undefined) {
+      o.svg = snap.svg;
+      let tr = baseSvgTr.get(el);
+      if (tr === undefined) { tr = svgTransition(el); baseSvgTr.set(el, tr); }
+      o.svgTr = tr;
+    }
+    if (snap.pseudo) {
+      const pseudo: Record<string, any> = {};
+      for (const [which, p] of Object.entries(snap.pseudo)) {
+        const pw = basePseudoMemo?.get(el)?.get(which);
+        const textAll = p.textAll ?? (pw ? textOf(pw.cs) : p.text);
+        pseudo[which] = { id: p.id, tag: p.tag, style: p.style, ...(p.text !== undefined ? { text: p.text } : {}), ...(textAll !== undefined ? { textAll } : {}) };
+      }
+      o.pseudo = pseudo;
+    }
+    const children: any[] = [];
+    for (const ce of snap.childEls) {
+      const cn = baseProbeNode(ce);
+      if (cn) children.push(cn);
+    }
+    o.children = children;
+    baseProbeCache.set(el, o);
+    return o;
+  };
   const node = (el: Element): any => {
     const id = ids.get(el)!;
     const tag = tagOf(el);
     const st = stateOf(el);
+    if (probing && !probeCountersDirty && !probeChanged!.has(el) && !probeHasChangedDesc!.has(el) && !(probeDisplayDirty?.has(el)) && rootState === baseRootState && st === baseStates!.get(el) && inNone(el) === baseInNone(el)) {
+      const reused = baseProbeNode(el);
+      if (reused) return reused;
+    }
     const { style, unresolved, vars } = st.w;
     if (unresolved.length) msgs.add(where(el), id + ": var() with no value in " + unresolved.join(", ") + " (computes as unset)");
     const attrs: Record<string, string> = {};
     for (const a of ATTRS) { const v = attr(el, a); if (v !== null) attrs[a] = unPic(v); }
+    if (site.hasBaseHref) {
+      const resolveNavAttr = (attrName: string) => {
+        const raw = attrs[attrName];
+        if (!raw) return;
+        const trimmed = raw.trim();
+        if (!trimmed || trimmed.startsWith("#") || /^[a-z][a-z0-9+.-]*:/i.test(trimmed)) return;
+        const abs = site.abs(trimmed, site.baseUrl);
+        if (!abs) return;
+        try {
+          const u = new URL(abs);
+          attrs[attrName] = u.origin === ORIGIN ? u.pathname + u.search + u.hash : abs;
+        } catch {
+          attrs[attrName] = abs;
+        }
+      };
+      if (tag === "a" || tag === "area") resolveNavAttr("href");
+      if (tag === "form") resolveNavAttr("action");
+      if (tag === "button" || tag === "input") resolveNavAttr("formaction");
+    }
     const candidate = tag === "img" ? imageCandidate(el, env, st.cs) : null;
     if (candidate) attrs.src = unPic(candidate.url);
     let natural: any = null;
     const picAttr = tag === "img" || (tag === "input" && (attr(el, "type") ?? "").toLowerCase() === "image") ? "src" : tag === "video" ? "poster" : null;
     if (picAttr && attrs[picAttr] !== undefined && !attrs[picAttr]!.startsWith("picture:")) {
       const raw = attrs[picAttr]!;
-      const pic = site.picture(raw, site.pageUrl);
+      const pic = site.picture(raw, site.baseUrl);
       if (pic) { attrs[picAttr] = pic.ref; natural = pic.natural; }
       else {
         msgs.add(where(el), id + ": " + picAttr + " not read as a picture: " + raw.slice(0, 120));
@@ -729,8 +1007,8 @@ function readOnce(site: Site, opts: ReadOpts, x: OnceOpts = {}): Once {
     if (tag === "svg") {
       svgAt = where(el);
       out.svg = svgMarkup(el, svgCtx);
-      if (/currentColor/i.test(out.svg)) out.text = textOf(cs);
-      if (x.svgText || probing) out.textAll = textOf(cs);
+      if (/currentColor/i.test(out.svg)) out.text = textOfState(st);
+      if (x.svgText || probing) out.textAll = textOfState(st);
     } else {
       const children: any[] = [];
       let hasText = false;
@@ -739,6 +1017,7 @@ function readOnce(site: Site, opts: ReadOpts, x: OnceOpts = {}): Once {
         if (isElement(k)) {
           if (!ids.has(k)) continue;
           if (stateOf(k).cs.get("display").startsWith("inline")) lines = true;
+          if (probing && !probeAll && !probeNeedWalk!.has(k)) continue;
           children.push(node(k));
         } else if (isText(k)) {
           if (!keepText(k, el)) continue;
@@ -755,8 +1034,8 @@ function readOnce(site: Site, opts: ReadOpts, x: OnceOpts = {}): Once {
         if (p && pseudoText(p.cs, el, which) && p.cs.get("display").startsWith("inline")) lines = true;
       }
       const isControl = CONTROL_TAGS.has(tag) && !(tag === "input" && (attr(el, "type") ?? "").toLowerCase() === "hidden");
-      if (hasText || (lines && !/^(inline-)?(flex|grid)$/.test(cs.get("display"))) || isControl) out.text = textOf(cs);
-      if (x.allText || probing) out.textAll = textOf(cs);
+      if (hasText || (lines && !/^(inline-)?(flex|grid)$/.test(cs.get("display"))) || isControl) out.text = textOfState(st);
+      if (x.allText || probing) out.textAll = textOfState(st);
       for (const which of ["before", "after"]) {
         const p = pw[which];
         if (!p) continue;
@@ -1194,7 +1473,6 @@ function readOnce(site: Site, opts: ReadOpts, x: OnceOpts = {}): Once {
     }
   }
   const motion = motionOf(tree);
-  const svgBytes = svgSpans(html).reduce((a, s) => a + nonWs(s), 0);
   const isFrame = tree.style.width === opts.viewport.width + "px" && tree.style.height === opts.viewport.height + "px";
   const page = {
     format: "h2f.page/2",
@@ -1214,11 +1492,6 @@ function readOnce(site: Site, opts: ReadOpts, x: OnceOpts = {}): Once {
   // probe matches again only the rules that name those states; an element whose matches change, and what is under it,
   // is cascaded again, and the nodes around them are built again. It answers the node outputs of those subtrees (the
   // rest is the base's).
-  const allEls: Element[] = [];
-  const walkEls = (e: Element) => { allEls.push(e); for (const k of elementChildren(e)) walkEls(k); };
-  walkEls(docEl);
-  const elOf = new Map<string, Element>();
-  for (const [e, id] of ids) elOf.set(id, e);
   const nearestStamped = (e: Element | null): Element | null => { for (let a = e; a; a = parentElement(a)) if (ids.has(a)) return a; return null; };
   const KIND_RE: Record<string, RegExp> = {
     hover: /:hover\b/i, active: /:active\b/i, focus: /:focus(?![-\w])/i, "focus-visible": /:focus-visible/i, "focus-within": /:focus-within/i,
@@ -1359,7 +1632,19 @@ function readOnce(site: Site, opts: ReadOpts, x: OnceOpts = {}): Once {
     if (focus) for (const s of fwParts) watched.add(s);
     const sels = all || hasFieldsetDisabled ? selsForKinds(c.kinds) : uaSelsForKinds(c.kinds);
     const toTest = new Set<Compiled>([...sels, ...watched]);
-    for (const s of toTest) if (!baseMatch.has(s)) { const m = new Set<Element>(); for (const e of candElsOf(s)) if (s.test(e)) m.add(e); baseMatch.set(s, m); }
+    const purePseudoForce = c.attrs.length === 0 && c.force.checked.size === 0 && c.force.placeholderShown.size === 0;
+    const forcedEls = purePseudoForce ? [...c.force.states.keys()] : null;
+    const selfOnlyPre = new Map<Compiled, boolean[]>();
+    for (const s of toTest) {
+      if (purePseudoForce) {
+        const a = analysePart(s.text) as Analysed | null;
+        if (a && !a.ua && !a.unsupported && a.occ?.length && a.occ.every((o) => o.self && !o.inHas && !o.hasSibling)) {
+          selfOnlyPre.set(s, forcedEls!.map((e) => s.test(e)));
+          continue;
+        }
+      }
+      if (!baseMatch.has(s)) { const m = new Set<Element>(); for (const e of candElsOf(s)) if (s.test(e)) m.add(e); baseMatch.set(s, m); }
+    }
     const undo: (() => void)[] = [];
     for (const [e, name, v] of c.attrs) {
       const was = e.attribs[name];
@@ -1368,7 +1653,7 @@ function readOnce(site: Site, opts: ReadOpts, x: OnceOpts = {}): Once {
       else e.attribs[name] = v;
     }
     setForce(c.force);
-    const keepG = { states, boxMemo, rootState, noneMemo, msgs, wsKeys };
+    const keepG = { states, boxMemo, rootState, noneMemo, pseudoMemo, msgs, wsKeys };
     try {
       // changed: what is cascaded again (any rule's reach changes); delta: what an author rule starts or stops reaching
       // (the resolver's parts), kept whatever its computed values
@@ -1376,6 +1661,14 @@ function readOnce(site: Site, opts: ReadOpts, x: OnceOpts = {}): Once {
       for (const [e] of c.attrs) changed.add(e);
       const hasAttrChange = c.attrs.length > 0;
       for (const s of toTest) {
+        const pre = selfOnlyPre.get(s);
+        if (pre) {
+          for (let i = 0; i < forcedEls!.length; i++) {
+            const e = forcedEls![i]!;
+            if (s.test(e) !== pre[i]) { changed.add(e); if (watched.has(s)) delta.add(e); }
+          }
+          continue;
+        }
         const pool = hasAttrChange && /\[[^\]]*(disabled|open)/i.test(s.text) ? allEls : candElsOf(s);
         const b = baseMatch.get(s)!;
         for (const e of pool) if (s.test(e) !== b.has(e)) { changed.add(e); if (watched.has(s)) delta.add(e); }
@@ -1392,56 +1685,149 @@ function readOnce(site: Site, opts: ReadOpts, x: OnceOpts = {}): Once {
       const under = new Set<Element>();
       const down = (e: Element) => { if (under.has(e)) return; under.add(e); for (const k of elementChildren(e)) down(k); };
       for (const e of changed) down(e);
-      // the nodes built again: each element reached, and around each changed one (its stamped parent: a child's
-      // display decides its text)
-      const roots = new Set<Element>();
-      if (all) roots.add(root);
-      else {
-        for (const id of affected) { const e = elOf.get(id); if (e) roots.add(e); }
-        for (const e of changed) { const s = nearestStamped(e); if (!s) continue; roots.add(nearestStamped(parentElement(s)) ?? s); }
+      const hasChangedDesc = new Set<Element>();
+      for (const e of changed) {
+        for (let a = parentElement(e); a; a = parentElement(a)) {
+          if (hasChangedDesc.has(a)) break;
+          hasChangedDesc.add(a);
+        }
       }
+      let boxDirty: Set<Element> | null = null;
+      if (author.hasContainer) {
+        boxDirty = new Set<Element>(under);
+        const markDown = (e: Element) => { if (boxDirty!.has(e)) return; boxDirty!.add(e); for (const k of elementChildren(e)) markDown(k); };
+        for (const e of changed) {
+          const p = parentElement(e);
+          if (p) for (const sib of elementChildren(p)) markDown(sib);
+        }
+      }
+      baseStates = keepG.states;
+      baseRootState = keepG.rootState;
+      baseBoxMemo = keepG.boxMemo;
+      probeBoxDirty = boxDirty;
+      basePseudoMemo = keepG.pseudoMemo;
+      baseNoneMemo = keepG.noneMemo;
+      probeAffected = under;
+      probeChanged = changed;
+      probeHasChangedDesc = hasChangedDesc;
+      probeImpact = new Map();
+      probeAll = all;
+      probing = true;
+      states = new Map(); boxMemo = new Map(); noneMemo = new Map(); pseudoMemo = new Map(); msgs = new Messages(); wsKeys = new Set();
+
+      // Pre-evaluate changed elements to know whether display, counters, or custom properties changed.
+      let anyCustomsChanged = false;
+      let anyDisplayChanged = false;
+      let countersDirty = false;
+      let displayDirty: Set<Element> | null = null;
+      for (const e of changed) {
+        const st = stateOf(e);
+        const prev = keepG.states.get(e);
+        if (!prev) { anyDisplayChanged = true; anyCustomsChanged = true; countersDirty = true; continue; }
+        if (mapsDiffer(st.customs, prev.customs)) anyCustomsChanged = true;
+        const curDisp = st.cs.get("display"), prevDisp = prev.cs.get("display");
+        if (curDisp !== prevDisp) {
+          anyDisplayChanged = true;
+          if (curDisp.includes("list-item") || prevDisp.includes("list-item")) countersDirty = true;
+          if (!displayDirty) displayDirty = new Set<Element>();
+          const p = parentElement(e);
+          if (p) {
+            displayDirty.add(p);
+            for (const sib of elementChildren(p)) displayDirty.add(sib);
+            for (let a: Element | null = p; a; a = parentElement(a)) {
+              const ad = keepG.states.get(a)?.cs.get("display") ?? "";
+              if (ad === "inline" || ad === "contents") displayDirty.add(a);
+              else break;
+            }
+          }
+        }
+        if (!countersDirty) {
+          for (const cp of ["counter-reset", "counter-increment", "counter-set"]) {
+            if (st.cs.get(cp) !== prev.cs.get(cp)) { countersDirty = true; break; }
+          }
+        }
+      }
+      probeCountersDirty = countersDirty;
+      probeDisplayDirty = displayDirty;
+
+      const roots = new Set<Element>();
+      let needWalk: Set<Element> | null = null;
+      if (all) {
+        roots.add(root);
+      } else {
+        needWalk = new Set<Element>();
+        const addSubtree = (e: Element) => {
+          if (needWalk!.has(e)) return;
+          needWalk!.add(e);
+          if (tagOf(e) === "svg") return;
+          for (const k of elementChildren(e)) if (ids.has(k)) addSubtree(k);
+        };
+        for (const id of affected) {
+          const e = elOf.get(id);
+          if (e) { roots.add(e); addSubtree(e); }
+        }
+        if (anyCustomsChanged) {
+          for (const e of changed) {
+            const s = nearestStamped(e);
+            if (s) { roots.add(s); addSubtree(s); }
+          }
+        }
+        if (anyDisplayChanged) {
+          for (const e of changed) {
+            const s = nearestStamped(e);
+            if (!s) continue;
+            const p = nearestStamped(parentElement(s));
+            if (p && needWalk.has(p)) roots.add(p);
+          }
+        }
+        for (const e of [...needWalk]) {
+          for (let a = parentElement(e); a; a = parentElement(a)) {
+            if (needWalk.has(a)) break;
+            needWalk.add(a);
+          }
+        }
+      }
+      probeNeedWalk = needWalk;
       const top = [...roots].filter((r) => { for (let a = parentElement(r); a; a = parentElement(a)) if (roots.has(a)) return false; return true; });
-      baseStates = states; probeAffected = under; probeChanged = changed; probing = true;
-      states = new Map(); boxMemo = new Map(); noneMemo = new Map(); msgs = new Messages(); wsKeys = new Set();
       const collect = (o: any) => {
         out.set(o.id, o);
-        if (o.tag === "svg") { const el = elOf.get(o.id); if (el) o.svgTr = svgTransition(el); }
+        if (o.tag === "svg" && o.svgTr === undefined) { const el = elOf.get(o.id); if (el) o.svgTr = svgTransition(el); }
         for (const p of Object.values(o.pseudo ?? {}) as any[]) out.set(p.id, p);
         for (const k of o.children ?? []) if (k.id) collect(k);
       };
       for (const r of top) collect(node(r));
       // (the resolver's sigs) an element whose computed values, pseudo-elements and svg are the rest's is not built
       const differs = (id: string, o: any) => {
-        const el = elOf.get(id), r = restSnap.get(id), rc = el ? keepG.states.get(el)?.cs : undefined;
+        const el = elOf.get(id), r = restSnap.get(id), baseSt = el ? keepG.states.get(el) : undefined;
+        const rc = baseSt?.cs;
         if (!el || !r || !rc) return true;
-        const nc = stateOf(el).cs;
+        const newSt = stateOf(el);
+        if (newSt === baseSt && r.svg === (o.svg ?? null) && r.pseudo === pseudoSig(o)) return false;
+        const nc = newSt.cs;
         for (const k of new Set([...r.keys, ...Object.keys(o.style ?? {})])) if (rc.get(k) !== nc.get(k)) return true;
-        if (JSON.stringify(textOf(rc)) !== JSON.stringify(textOf(nc))) return true;
+        if (JSON.stringify(textOfState(baseSt)) !== JSON.stringify(textOfState(newSt))) return true;
         return r.svg !== (o.svg ?? null) || r.pseudo !== pseudoSig(o);
       };
       for (const id of affected) { const o = out.get(id); if (o && (keep.has(id) || differs(id, o))) built.add(id); }
       // Inherited CSS custom properties (`--*`) set on a changed ancestor
       // cascade to descendants in `under`; include every descendant whose
       // custom property map and computed output changed.
-      const customsDiffer = (e: Element) => {
-        const prev = keepG.states.get(e)?.customs;
-        const cur = states.get(e)?.customs;
-        if (!prev || !cur) return false;
-        if (prev.size !== cur.size) return true;
-        for (const [k, v] of cur) if (prev.get(k) !== v) return true;
-        return false;
-      };
-      for (const d of under) {
-        const sid = ids.get(d);
-        if (!sid || built.has(sid)) continue;
-        if (!customsDiffer(d)) continue;
-        const o = out.get(sid);
-        if (o && differs(sid, o)) { affected.add(sid); built.add(sid); }
+      if (anyCustomsChanged) {
+        const customsDiffer = (e: Element) => mapsDiffer(keepG.states.get(e)?.customs, states.get(e)?.customs);
+        for (const d of under) {
+          const sid = ids.get(d);
+          if (!sid || built.has(sid)) continue;
+          if (!customsDiffer(d)) continue;
+          const o = out.get(sid);
+          if (o && differs(sid, o)) { affected.add(sid); built.add(sid); }
+        }
       }
       return { out, built, affected };
     } finally {
-      states = keepG.states; boxMemo = keepG.boxMemo; rootState = keepG.rootState; noneMemo = keepG.noneMemo; msgs = keepG.msgs; wsKeys = keepG.wsKeys;
-      baseStates = null; probeAffected = null; probeChanged = null; probing = false;
+      states = keepG.states; boxMemo = keepG.boxMemo; rootState = keepG.rootState; noneMemo = keepG.noneMemo; pseudoMemo = keepG.pseudoMemo; msgs = keepG.msgs; wsKeys = keepG.wsKeys;
+      baseStates = null; baseRootState = null; baseBoxMemo = null; probeBoxDirty = null; basePseudoMemo = null; baseNoneMemo = null;
+      probeAffected = null; probeChanged = null; probeHasChangedDesc = null; probeImpact = null; probeNeedWalk = null;
+      probeCountersDirty = false; probeDisplayDirty = null; probeAll = false; probing = false;
       setForce(null);
       for (const u of undo.reverse()) u();
       setFaceMetrics(null);
@@ -1450,10 +1836,6 @@ function readOnce(site: Site, opts: ReadOpts, x: OnceOpts = {}): Once {
   };
 
   // the owners: each element a state rule's host compound matches (states.js plan), and the browser's own state styles
-  const compileOne = (text: string): Compiled | null => { const r = compileList(text); return r.ok.length === 1 && !r.dropped.length ? r.ok[0]! : null; };
-
-  const FOCUSABLE_SELS = compileList('a[href], area[href], button, input:not([type=hidden]), select, textarea, summary, [tabindex], [contenteditable=""], [contenteditable=true], iframe, audio[controls], video[controls]').ok;
-  const DISABLED_SEL = compileOne(":disabled")!, PLACEHOLDER_SEL = compileOne(":placeholder-shown")!, CHECKED_SEL = compileOne(":checked")!;
   const focusable = (e: Element) => {
     if (!FOCUSABLE_SELS.some((s) => s.test(e))) return false;
     if (/^(button|input|select|textarea|fieldset|optgroup|option)$/.test(tagOf(e)) && attr(e, "disabled") !== null) return false;
@@ -1477,7 +1859,7 @@ function readOnce(site: Site, opts: ReadOpts, x: OnceOpts = {}): Once {
   // what the page shows at rest of what opens (no script runs: a dialog is open only by its attribute, never modal; a
   // popover is closed)
   const restOpen = (e: Element) => ({ tag: tagOf(e), open: (tagOf(e) === "details" || tagOf(e) === "dialog") && attr(e, "open") !== null, modal: false, pop: POPOVER(e) ? false : null });
-  const byIdAttr = (v: string | null) => (v ? allEls.find((e) => attr(e, "id") === v) ?? null : null);
+  const byIdAttr = (v: string | null) => (v ? byIdAttrMap.get(v) ?? null : null);
   const formOf = (e: Element): Element | null => { const f = attr(e, "form"); if (f !== null) { const t = byIdAttr(f); return t && tagOf(t) === "form" ? t : null; } for (let a = parentElement(e); a; a = parentElement(a)) if (tagOf(a) === "form") return a; return null; };
   const closest = (e: Element, tag: string) => { for (let a: Element | null = e; a; a = parentElement(a)) if (tagOf(a) === tag) return a; return null; };
   const isSubmit = (e: Element) => (tagOf(e) === "button" && /^(submit|)$/.test((attr(e, "type") ?? "submit").toLowerCase()) ) || (tagOf(e) === "input" && typeOf(e) === "submit");
@@ -1556,12 +1938,6 @@ function readOnce(site: Site, opts: ReadOpts, x: OnceOpts = {}): Once {
     }
     return out;
   };
-  const fragmentTargets = new Set<string>();
-  for (const e of allEls) {
-    if (tagOf(e) !== "a" && tagOf(e) !== "area") continue;
-    const href = attr(e, "href")?.trim();
-    if (href && href.startsWith("#") && href.length > 1) fragmentTargets.add(href.slice(1));
-  }
   const isTargetHost = (e: Element) => {
     const elId = attr(e, "id");
     return !!elId && (fragmentTargets.size === 0 || fragmentTargets.has(elId));
@@ -1575,6 +1951,20 @@ function readOnce(site: Site, opts: ReadOpts, x: OnceOpts = {}): Once {
     const owners = new Map<Element, Set<string>>();
     stateParts = new Map();
     fwParts = new Set();
+    const focusableSet = new Set<Element>();
+    const hasFocusableDesc = new Set<Element>();
+    const targetHostSet = new Set<Element>();
+    const hasTargetDesc = new Set<Element>();
+    for (const e of allEls) {
+      if (focusable(e)) {
+        focusableSet.add(e);
+        for (let a = parentElement(e); a; a = parentElement(a)) hasFocusableDesc.add(a);
+      }
+      if (isTargetHost(e)) {
+        targetHostSet.add(e);
+        for (let a = parentElement(e); a; a = parentElement(a)) hasTargetDesc.add(a);
+      }
+    }
     const add = (e: Element, st: string, part: Compiled | null = null) => {
       const id = ids.get(e);
       if (!id) return;
@@ -1640,15 +2030,15 @@ function readOnce(site: Site, opts: ReadOpts, x: OnceOpts = {}): Once {
         } else { const hc = compileOne(o.host); hosts = hc ? allEls.filter((e) => hc.test(e)) : []; }
         for (const h of hosts) {
           if (!ids.has(h)) continue;
-          if ((st === "focus" || st === "focus-visible") && !focusable(h)) continue;
-          if (st === "focus-within" && !(focusable(h) || allEls.some((d) => d !== h && contains(h, d) && FOCUSABLE_SELS.some((f) => f.test(d)) && focusable(d)))) continue;
+          if ((st === "focus" || st === "focus-visible") && !focusableSet.has(h)) continue;
+          if (st === "focus-within" && !(focusableSet.has(h) || hasFocusableDesc.has(h))) continue;
           if (st === "checked" && !CHECKABLE(h)) continue;
           if (st === "disabled" && !DISABLEABLE(h)) continue;
           if (st === "placeholder-shown" && !HAS_PLACEHOLDER(h)) continue;
           if (st === "indeterminate" && !CHECKBOX(h)) continue;
           if (st === "user-invalid" && !INVALID(h)) continue;
-          if (st === "target" && !isTargetHost(h)) continue;
-          if (st === "target-within" && !(isTargetHost(h) || allEls.some((d) => d !== h && contains(h, d) && isTargetHost(d)))) continue;
+          if (st === "target" && !targetHostSet.has(h)) continue;
+          if (st === "target-within" && !(targetHostSet.has(h) || hasTargetDesc.has(h))) continue;
           const k = openKind(h, st);
           if (k) add(h, k, s);
         }
@@ -1656,7 +2046,7 @@ function readOnce(site: Site, opts: ReadOpts, x: OnceOpts = {}): Once {
     }
     for (const e of allEls) {
       if (!ids.has(e)) continue;
-      if (focusable(e)) add(e, "focus-visible");
+      if (focusableSet.has(e)) add(e, "focus-visible");
       if (tagOf(e) === "a" && attr(e, "href") !== null) add(e, "active");
       if (CONTROL(e)) add(e, "disabled");
       if (tagOf(e) === "details") add(e, "open");
@@ -1726,49 +2116,50 @@ function readOnce(site: Site, opts: ReadOpts, x: OnceOpts = {}): Once {
 
   setFaceMetrics(null);
   setRegistered(new Map());
-  // a <picture>'s <source media> conditions are width conditions too
-  const sources: string[] = [];
-  const findSources = (el: Element) => { for (const k of elementChildren(el)) { if (tagOf(k) === "source" && tagOf(el) === "picture" && attr(k, "media")) sources.push(attr(k, "media")!); findSources(k); } };
-  findSources(docEl);
   // each node at rest (before readPage adds ranges and states), what a probe's nodes are compared with
   const restSnap = new Map<string, { keys: string[]; svg: string | null; pseudo: string }>();
-  for (const [id, o] of indexTree(page.root)) if (!id.includes("::")) restSnap.set(id, { keys: Object.keys(o.style ?? {}), svg: o.svg ?? null, pseudo: pseudoSig(o) });
+  for (const [id, o] of indexTree(page.root)) {
+    if (id.includes("::")) continue;
+    restSnap.set(id, { keys: Object.keys(o.style ?? {}), svg: o.svg ?? null, pseudo: pseudoSig(o) });
+    const el = elOf.get(id);
+    if (el) {
+      let pseudoSnap: BaseSnap["pseudo"] | undefined;
+      if (o.pseudo) {
+        pseudoSnap = {};
+        for (const [w, p] of Object.entries(o.pseudo) as [string, any][]) {
+          pseudoSnap[w] = { id: p.id, tag: p.tag, style: p.style, ...(p.text !== undefined ? { text: p.text } : {}), ...(p.textAll !== undefined ? { textAll: p.textAll } : {}) };
+        }
+      }
+      const childEls: Element[] = [];
+      for (const c of o.children ?? []) {
+        if (c.id) { const ce = elOf.get(c.id); if (ce) childEls.push(ce); }
+      }
+      baseSnapByEl.set(el, {
+        id: o.id, tag: o.tag, attrs: o.attrs, style: o.style,
+        ...(o.text !== undefined ? { text: o.text } : {}),
+        ...(o.svg !== undefined ? { svg: o.svg } : {}),
+        ...(pseudoSnap ? { pseudo: pseudoSnap } : {}),
+        childEls,
+      });
+    }
+  }
   const everything = (): ProbeOut => withGlobals(() => {
     const out = indexTree(page.root);
     for (const o of out.values()) if (o.tag === "svg") { const el = elOf.get(o.id); if (el) o.svgTr = svgTransition(el); }
     const every = new Set([...out.keys()].filter((id) => !id.includes("::")));
     return { out, built: every, affected: every };
   });
-  let containerSig = "";
-  if (author.hasContainer) {
-    const cRules = author.rules.filter((r) => r.containers?.length);
-    const bits: string[] = [];
-    const rootFs = rootState ? rootState.cs.fontSize() : 16;
-    for (const [el, id] of ids) {
-      const st = boxOf(el);
-      if (!st.containers.length) continue;
-      const last = st.containers[st.containers.length - 1]!;
-      // Only include container-defining elements (where stack grew over parent).
-      const dp = displayParent(el);
-      const pLen = dp ? boxOf(dp).containers.length : 0;
-      if (st.containers.length === pLen) continue;
-      const matchedBits = cRules.map((r) =>
-        containerQueriesMatch(r.containers!, st.containers, rootFs, opts.viewport.width, opts.viewport.height) ? "1" : "0",
-      ).join("");
-      bits.push(`${id}:${last.names.join(",")}:${matchedBits}`);
-    }
-    containerSig = bits.join("|");
-  }
+  const containerSig = computeContainerSig();
   return { page, messages: msgs, media: [...sources, ...seen], mediaRules, wsKeys, probe, plan: (d: Set<string>) => withGlobals(() => plan(d)), condOf, declaredOpeners, declaredClosers, everything, faces: fonts.map((f) => ({ f, order: fontOrder.get(f) ?? null })), hasContainer: !!author.hasContainer, containerSig };
 }
 
 /** Discover integer viewport widths where any `@container` query flips truth value across [320, 1920]. */
-function containerWidthBounds(site: Site, opts: ReadOpts, media: string[]): number[] {
+function containerWidthBounds(site: Site, opts: ReadOpts, media: string[], cache: PageCache): number[] {
   const sigCache = new Map<number, string>();
   const sigAt = (w: number): string => {
     const hit = sigCache.get(w);
     if (hit !== undefined) return hit;
-    const s = readOnce(site, { ...opts, viewport: { width: w, height: opts.viewport.height } }, { allText: false }).containerSig;
+    const s = readOnce(site, { ...opts, viewport: { width: w, height: opts.viewport.height } }, { allText: false, containerSigOnly: true }, cache).containerSig;
     sigCache.set(w, s);
     return s;
   };
@@ -1792,16 +2183,19 @@ function containerWidthBounds(site: Site, opts: ReadOpts, media: string[]): numb
  *  its width; each element keeps what differs there (the resolver's range pass, FORMAT ranges). Then (step 3, step 4)
  *  the states and the dark scheme, at the base width and in each range (pageStates). */
 export function readPage(htmlPath: string, opts: ReadOpts): { page: any; messages: Messages } {
-  const site = new Site(opts.siteRoot ?? dirname(htmlPath), htmlPath, opts.fontsDir ?? null, opts.picsDir ?? null, opts.standIns ?? null);
-  const base0 = readOnce(site, opts);
-  const extraContainerBounds = opts.ranges !== false && base0.hasContainer ? containerWidthBounds(site, opts, base0.media) : [];
+  const extraDirs = (opts.extraCss ?? []).map((p) => dirname(resolve(p)));
+  const site = new Site(opts.siteRoot ?? dirname(htmlPath), htmlPath, opts.fontsDir ?? null, opts.picsDir ?? null, opts.standIns ?? null, extraDirs);
+  const cache = buildPageCache(htmlPath, opts.boardId);
+  site.setBaseHref(cache.baseHref);
+  const base0 = readOnce(site, opts, {}, cache);
+  const extraContainerBounds = opts.ranges !== false && base0.hasContainer ? containerWidthBounds(site, opts, base0.media, cache) : [];
   const list = opts.ranges === false ? [] : widthRanges(base0.media, opts.viewport.width, opts.widths ?? [390, 768, 1440], extraContainerBounds);
   const others = list.filter((r) => !r.base);
-  const reads = others.map((r) => ({ r, got: readOnce(site, { ...opts, viewport: { width: r.at, height: opts.viewport.height } }, { allText: true }) }));
+  const reads = others.map((r) => ({ r, got: readOnce(site, { ...opts, viewport: { width: r.at, height: opts.viewport.height } }, { allText: true }, cache) }));
   // a whitespace run another range keeps (between children that are blocks here and inline there) is in the base tree
   const extra = new Set<string>();
   for (const { got } of reads) for (const k of got.wsKeys) if (!base0.wsKeys.has(k)) extra.add(k);
-  const base = extra.size ? readOnce(site, opts, { keepWs: new Set([...base0.wsKeys, ...extra]) }) : base0;
+  const base = extra.size ? readOnce(site, opts, { keepWs: new Set([...base0.wsKeys, ...extra]) }, cache) : base0;
   setViewport(opts.viewport);
   const index = indexTree(base.page.root);
   if (reads.length) {
@@ -1848,7 +2242,7 @@ export function readPage(htmlPath: string, opts: ReadOpts): { page: any; message
       }
     }
   }
-  if (opts.states !== false || opts.scheme !== "light") pageStates(site, opts, base, index, reads);
+  if (opts.states !== false || opts.scheme !== "light") pageStates(site, opts, base, index, reads, cache);
   setScheme("light");
   setViewport(opts.viewport);
   if (Object.keys(site.pics.map).length) {
@@ -1887,7 +2281,7 @@ const idOrder = (a: string, b: string) => {
  *  color-scheme listing dark), and each condition under it where layering differs; 5. in each other width range, every
  *  condition again, as differences from the composition there. Openers and closers: only those static HTML declares
  *  (lead msg_e09cd8ac51ae). */
-function pageStates(site: Site, opts: ReadOpts, base: Once, index: Map<string, any>, reads: { r: { min: number; max: number | null; at: number }; got: Once }[]) {
+function pageStates(site: Site, opts: ReadOpts, base: Once, index: Map<string, any>, reads: { r: { min: number; max: number | null; at: number }; got: Once }[], cache: PageCache) {
   const doStates = opts.states !== false, doDark = opts.scheme !== "light";
   const conds = new Map<string, Cond>();
   const keyIds = new Map<string, Set<string>>();
@@ -2080,7 +2474,7 @@ function pageStates(site: Site, opts: ReadOpts, base: Once, index: Map<string, a
     const listsDark = (o: Once) => { for (const n of idxOf(o).values()) if (/\bdark\b/i.test(n.style?.["color-scheme"] ?? "")) return true; return false; };
     if (ruled || [base, ...reads.map((x) => x.got)].some(listsDark)) {
       // an svg's text (its currentColor) is compared in a state entry, not in a plain range entry (svgText)
-      dark = readOnce(site, { ...opts, scheme: "dark" }, { allText: true, svgText: true, keepWs: base.wsKeys });
+      dark = readOnce(site, { ...opts, scheme: "dark" }, { allText: true, svgText: true, keepWs: base.wsKeys }, cache);
       const darkTokens: Record<string, string> = {};
       for (const [k, v] of Object.entries(dark.page.tokens ?? {})) {
         if ((base.page.tokens ?? {})[k] !== v) darkTokens[k] = v as string;
@@ -2093,7 +2487,7 @@ function pageStates(site: Site, opts: ReadOpts, base: Once, index: Map<string, a
         if (c.dark) continue;
         combine({ key: condKey(c.owners, true), owners: c.owners, dark: true }, ["scheme:dark", c.key]);
       }
-      for (const { r } of reads) darkAt.set(r.at, readOnce(site, { ...opts, scheme: "dark", viewport: { width: r.at, height: opts.viewport.height } }, { allText: true, svgText: true }));
+      for (const { r } of reads) darkAt.set(r.at, readOnce(site, { ...opts, scheme: "dark", viewport: { width: r.at, height: opts.viewport.height } }, { allText: true, svgText: true }, cache));
     }
   }
   // 5. range × state: in each other width range, every condition written at the base (and each owner × state only that
@@ -2169,10 +2563,11 @@ function pageStates(site: Site, opts: ReadOpts, base: Once, index: Map<string, a
     };
     for (const cond of list) runCond(cond);
     if (darkR && doStates) {
+      const listKeys = new Set(list.map((x) => x.key));
       for (const c of [...conds.values()]) {
         if (c.dark) continue;
         const key = condKey(c.owners, true);
-        if (!list.some((x) => x.key === key)) runCond({ key, owners: c.owners, dark: true });
+        if (!listKeys.has(key)) runCond({ key, owners: c.owners, dark: true });
       }
     }
   }

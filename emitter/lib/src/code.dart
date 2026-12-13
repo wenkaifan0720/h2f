@@ -32,6 +32,8 @@ sealed class X {
 }
 
 final _quoted = RegExp(r"'((?:[^'\\$]|\\.)*)'");
+final _identStart = RegExp(r'^[A-Za-z0-9_]');
+final _tokHexRx = RegExp(r'0x([0-9A-Fa-f]{8})');
 
 /// [code] with the owners of states its strings name as their parameters
 /// ([X.owners]), after [X.renames]: `'tab2:hover'` is `'$id:hover'`,
@@ -60,7 +62,7 @@ String ownedCode(String code) => owned(code).$1;
         if (p == null && to == name) continue;
         final after = parts[i].substring(at + name.length);
         // `${p}` where an identifier letter follows it or `p` is a property access (e.g. `widget.id`).
-        final ref = ((p != null && p.contains('.')) || RegExp(r'^[A-Za-z0-9_]').hasMatch(after)) ? '\${$p}' : '\$$p';
+        final ref = ((p != null && p.contains('.')) || _identStart.hasMatch(after)) ? '\${$p}' : '\$$p';
         parts[i] = '${parts[i].substring(0, at)}${p == null ? to : ref}$after';
         param |= p != null;
         hit = true;
@@ -1300,6 +1302,10 @@ class Tokens {
   bool frozen = false;
 
   void count(Tok t) {
+    if (sourceOnly) {
+      if (t.kind == 'c') _first.putIfAbsent(t.key, () => t);
+      return;
+    }
     TokenTrace._active?.add(t);
     _first.putIfAbsent(t.key, () => t);
     final votes = _hints.putIfAbsent(t.key, () => {});
@@ -1334,7 +1340,7 @@ class Tokens {
     if (_names.containsKey(t.key)) return true;
     if (sourceOnly) {
       if (t.kind != 'c') return false;
-      final hex = RegExp(r'0x([0-9A-Fa-f]{8})').firstMatch(t.key)?[1]?.toLowerCase();
+      final hex = _tokHexRx.firstMatch(t.key)?[1]?.toLowerCase();
       final role = hex == null ? null : colorRoles[hex];
       if (role == null || role.isEmpty) return false;
       return !namespace.contains(role) && !_kept.contains(role);
@@ -1351,7 +1357,7 @@ class Tokens {
     if (_names[t.key] case final existing?) return existing;
     if (sourceOnly) {
       if (t.kind != 'c') return null;
-      final hex = RegExp(r'0x([0-9A-Fa-f]{8})').firstMatch(t.key)?[1]?.toLowerCase();
+      final hex = _tokHexRx.firstMatch(t.key)?[1]?.toLowerCase();
       final role = hex == null ? null : colorRoles[hex];
       if (role == null || role.isEmpty) return null;
       if (namespace.contains(role) || _kept.contains(role)) return null;

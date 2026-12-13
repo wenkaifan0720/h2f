@@ -61,16 +61,252 @@ typedef _BoxKey = (String, Object, bool, String);
 /// their resolved inputs, including overlays on pseudo-elements, to this one.
 class _BoxCache {
   final boxes = <_BoxKey, _SavedBox>{};
+  final boxEntriesById = <String, List<_SavedBox>>{};
   final log = <Tok>[];
   final placements = <String>[];
   late final Emitter reference;
+  X? rootTree;
+  Map<X, List<X>>? _parentMap;
   final unsafe = <String>{};
   final bandSensitive = <String>{};
   final hasFixedDescendant = <String>{};
+  final flexShadowRisk = <Node>{};
+  final absContainer = Map<Node, Node>.identity();
   bool indexed = true;
+
+  void recordBoxEntry(String id, _SavedBox saved) {
+    if (saved.boxCtx != null) {
+      (boxEntriesById[id] ??= []).add(saved);
+    }
+  }
+
+  Map<X, List<X>> get parentMap => _parentMap ??= _buildParentMap(rootTree!);
+
+  static Map<X, List<X>> _buildParentMap(X root) {
+    final parents = Map<X, List<X>>.identity();
+    final seen = Set<X>.identity();
+    void visit(X x) {
+      if (!seen.add(x)) return;
+      void edge(X child) {
+        (parents[child] ??= []).add(x);
+        visit(child);
+      }
+
+      switch (x) {
+        case Ref r:
+          edge(r.body);
+        case Call c:
+          for (final a in c.pos) {
+            edge(a);
+          }
+          for (final v in c.named.values) {
+            edge(v);
+          }
+        case ListX l:
+          for (final item in l.items) {
+            edge(item);
+          }
+        case Named n:
+          edge(n.inner);
+        case Fn f:
+          edge(f.body);
+        case Then t:
+          edge(t.target);
+        case Cond c:
+          edge(c.item);
+        case Pick p:
+          for (final (_, v) in p.runs) {
+            edge(v);
+          }
+        default:
+      }
+    }
+
+    visit(root);
+    return parents;
+  }
+
+  X patchTree(Map<X, X> replacements) {
+    final root = rootTree!;
+    if (replacements.isEmpty) return root;
+    final pmap = parentMap;
+    final onPath = Set<X>.identity();
+    final stack = <X>[...replacements.keys];
+    while (stack.isNotEmpty) {
+      final cur = stack.removeLast();
+      if (!onPath.add(cur)) continue;
+      if (pmap[cur] case final ps?) stack.addAll(ps);
+    }
+    final memo = Map<X, X>.identity();
+    X walk(X x) {
+      if (replacements[x] case final rep?) return rep;
+      if (!onPath.contains(x)) return x;
+      return memo[x] ??= _mapChildren(x, walk);
+    }
+
+    return walk(root);
+  }
+
+  static const _localTextVisualProps = {
+    'color',
+    'visibility',
+    'text-decoration-color',
+    '-webkit-text-fill-color',
+    '-webkit-text-stroke-color',
+  };
+
+  static const _localExtraVisualProps = {
+    'color',
+    'visibility',
+    'text-decoration-color',
+    'text-decoration-line',
+    'text-decoration-style',
+    'text-decoration-thickness',
+    'text-underline-offset',
+    'fill',
+    'stroke',
+  };
+
+  static bool _textDiffLocalVisual(Map<String, String>? a, Map<String, String>? b) {
+    if (_mapsEqual(a, b)) return true;
+    final ma = a ?? const <String, String>{};
+    final mb = b ?? const <String, String>{};
+    for (final e in ma.entries) {
+      if (mb[e.key] != e.value && !_localTextVisualProps.contains(e.key)) return false;
+    }
+    for (final k in mb.keys) {
+      if (!ma.containsKey(k) && !_localTextVisualProps.contains(k)) return false;
+    }
+    return true;
+  }
+
+  /// Returns the node to locally re-lower when [old] → [next] can be patched
+  /// without rebuilding the full band tree, along with whether [old]'s own
+  /// descendants must be marked dirty (e.g. when `transform` changes `canSnap`).
+  ({Node target, bool dirtyDescendants})? localPatchTarget(Node old, Node next) {
+    final id = old.id;
+    if (!indexed || id == null || unsafe.contains(id) || reference._hasFloats) return null;
+    if (old.tag == 'html' || old.tag == 'body' || old.slotExpr != null || old.slotLoop != null) {
+      return null;
+    }
+    if (!_mapsEqual(old.placeholder?.style, next.placeholder?.style) ||
+        !_mapsEqual(old.placeholder?.text, next.placeholder?.text)) {
+      return null;
+    }
+    if (!_mapsEqual(old.vars, next.vars) || !_mapsEqual(old.attrs, next.attrs)) return null;
+    if (old.svg != next.svg && old.tag != 'svg') return null;
+    if (!_textDiffLocalVisual(old.text, next.text)) return null;
+    for (Node? p = old; p != null; p = p.parent) {
+      if (p['border-collapse'] == 'collapse' || p.tag == 'tr' || p.tag == 'table') return null;
+    }
+
+    // Check if an ancestor flex container could alter shadow/stacking lifting.
+    Node? enclosingFlex;
+    for (var p = old.parent; p != null; p = p.parent) {
+      if (reference._isFlexBox(p)) {
+        enclosingFlex = p;
+        break;
+      }
+      if (p.elementKids.length != 1) break;
+    }
+    final inRiskyFlex = enclosingFlex != null && flexShadowRisk.contains(enclosingFlex);
+    bool flexLiftTriggers(Node node) {
+      if (enclosingFlex == null) return false;
+      final row = !(enclosingFlex['flex-direction'] ?? 'row').startsWith('column');
+      final gap = reference._gap(enclosingFlex[row ? 'column-gap' : 'row-gap']);
+      final lateCandidate = reference._isPositioned(node) || reference._stacks(node);
+      if (!lateCandidate) return false;
+      return reference._drawsShadow(node['box-shadow'], inset: false) &&
+          (reference.options.referenceOnly || reference._shadowReach(node['box-shadow'], row: row) > gap + 2.0);
+    }
+
+    final triggersLift = inRiskyFlex || flexLiftTriggers(old) || flexLiftTriggers(next);
+    final canPromoteToFlex =
+        triggersLift &&
+        enclosingFlex != null &&
+        enclosingFlex.id != null &&
+        enclosingFlex.tag != 'html' &&
+        enclosingFlex.tag != 'body' &&
+        !unsafe.contains(enclosingFlex.id) &&
+        enclosingFlex.elementKids.length >= 2;
+    final isAbs = reference._isAbs(old);
+    final absCb = isAbs && old['position'] == 'absolute' ? absContainer[old] : null;
+    final canPromoteToCb =
+        absCb != null &&
+        absCb != reference.page.root &&
+        absCb.id != null &&
+        absCb.tag != 'html' &&
+        absCb.tag != 'body' &&
+        !unsafe.contains(absCb.id);
+    final oldBg = reference._backgroundTransform(old);
+    final nextBg = reference._backgroundTransform(next);
+    final bgBeforeScaleChanged = oldBg.beforeScale != nextBg.beforeScale;
+    final allowOpacityBase = !hasFixedDescendant.contains(id);
+    // Under referenceOnly, a parent's ClipRRect checks child.beforeScale;
+    // outside referenceOnly, beforeScale is unused and canSnap only affects
+    // `old` itself (matching `dirty()`).
+    final allowTransformBg = !reference.options.referenceOnly || !bgBeforeScaleChanged;
+    var needsFlexPromote = false;
+    var needsAbsPromote = false;
+    var dirtyDescendants = false;
+
+    bool propOk(String k, String? v1, String? v2) {
+      if (v1 == v2) return true;
+      if ((v1 != null && v1.contains('ch')) || (v2 != null && v2.contains('ch'))) return false;
+      if (k == 'box-shadow') {
+        if (!triggersLift) return true;
+        if (canPromoteToFlex) {
+          needsFlexPromote = true;
+          return true;
+        }
+        return false;
+      }
+      if (k == 'opacity') {
+        if (!allowOpacityBase) return false;
+        if (!triggersLift) return true;
+        if (canPromoteToFlex) {
+          needsFlexPromote = true;
+          return true;
+        }
+        return false;
+      }
+      if (k == 'transform' || k == 'translate' || k == 'scale' || k == 'rotate') {
+        if (hasFixedDescendant.contains(id) || !allowTransformBg) return false;
+        if (bgBeforeScaleChanged) dirtyDescendants = true;
+        if (isAbs) {
+          if (canPromoteToCb) {
+            needsAbsPromote = true;
+            return true;
+          }
+          return false;
+        }
+        if (!triggersLift) return true;
+        if (canPromoteToFlex) {
+          needsFlexPromote = true;
+          return true;
+        }
+        return false;
+      }
+      return _paintOnlyProperties.contains(k) || _localExtraVisualProps.contains(k);
+    }
+
+    for (final e in old.style.entries) {
+      if (!propOk(e.key, e.value, next.style[e.key])) return null;
+    }
+    for (final e in next.style.entries) {
+      if (!old.style.containsKey(e.key) && !propOk(e.key, null, e.value)) return null;
+    }
+    final target = needsAbsPromote ? absCb! : (needsFlexPromote ? enclosingFlex! : old);
+    return (target: target, dirtyDescendants: dirtyDescendants);
+  }
 
   void remember(Emitter emitter) {
     reference = emitter;
+    for (final entry in emitter._absAt.entries) {
+      for (final a in entry.value) {
+        absContainer[a] = entry.key;
+      }
+    }
     final ids = <String>{};
     for (final n in emitter._elements) {
       final id = n.id;
@@ -81,6 +317,26 @@ class _BoxCache {
       }
       if (n['position'] == 'fixed') {
         _ancestors(n.parent, hasFixedDescendant);
+      }
+      if (emitter._isFlexBox(n)) {
+        final row = !(n['flex-direction'] ?? 'row').startsWith('column');
+        final gap = emitter._gap(n[row ? 'column-gap' : 'row-gap']);
+        var risky = false;
+        for (final k in n.elementKids) {
+          final m1 = parseLen(k[row ? 'margin-left' : 'margin-top'])?.px ?? 0;
+          final m2 = parseLen(k[row ? 'margin-right' : 'margin-bottom'])?.px ?? 0;
+          if (m1 < 0 || m2 < 0) {
+            risky = true;
+            break;
+          }
+          if ((emitter._isPositioned(k) || emitter._stacks(k)) &&
+              emitter._drawsShadow(k['box-shadow'], inset: false) &&
+              (emitter.options.referenceOnly || emitter._shadowReach(k['box-shadow'], row: row) > gap + 2.0)) {
+            risky = true;
+            break;
+          }
+        }
+        if (risky) flexShadowRisk.add(n);
       }
     }
   }
@@ -348,11 +604,29 @@ class _BoxCache {
 }
 
 class _SavedBox {
-  _SavedBox(this.tree, this.log, this.start, this.end, this.placed);
+  _SavedBox(
+    this.tree,
+    this.log,
+    this.start,
+    this.end,
+    this.placed, {
+    this.boxCtx,
+    this.boxFrame = false,
+    this.boxNestedFlow = false,
+    this.boxLifted = false,
+    this.boxInParentLayout = false,
+    this.boxTextBase,
+  });
   final List<String> placed;
   final X tree;
   final List<Tok> log;
   final int start, end;
+  final Ctx? boxCtx;
+  final bool boxFrame;
+  final bool boxNestedFlow;
+  final bool boxLifted;
+  final bool boxInParentLayout;
+  final Call? boxTextBase;
   Iterable<Tok> get votes => log.getRange(start, end);
 }
 
@@ -436,16 +710,28 @@ extension _CachedLowering on Emitter {
     return best;
   }
 
-  X _cachedBox(Node n, Object context, X Function() build) {
+  X _cachedBox(
+    Node n,
+    Object context,
+    X Function() build, {
+    Ctx? boxCtx,
+    bool boxFrame = false,
+  }) {
     final id = n.id;
     final record = _recordBoxes, reuse = _reuseBoxes;
     if (id == null || (record == null && reuse == null)) return build();
-    final key = (id, context, _Flow._nestedFlows[n] ?? false, _textBaseKey);
+    final nestedFlow = _Flow._nestedFlows[n] ?? false;
+    final key = (id, context, nestedFlow, _textBaseKey);
     final box = _dirtyBoxes.contains(id) ? null : reuse?.boxes[key];
     if (box != null) {
-      record?.boxes[key] = box;
-      for (final token in box.votes) {
-        tokens.count(token);
+      if (record != null) {
+        record.boxes[key] = box;
+        record.recordBoxEntry(id, box);
+      }
+      if (!tokens.sourceOnly) {
+        for (final token in box.votes) {
+          tokens.count(token);
+        }
       }
       for (final id in box.placed) {
         if (_byId[id] case final placed?) _markPlaced(placed);
@@ -454,8 +740,22 @@ extension _CachedLowering on Emitter {
     }
     if (record == null) return build();
     final start = record.log.length, placed = record.placements.length;
-    final x = TokenTrace.record(record.log, build);
-    record.boxes[key] = _SavedBox(x, record.log, start, record.log.length, record.placements.sublist(placed));
+    final x = tokens.sourceOnly ? build() : TokenTrace.record(record.log, build);
+    final saved = _SavedBox(
+      x,
+      record.log,
+      start,
+      record.log.length,
+      record.placements.sublist(placed),
+      boxCtx: boxCtx,
+      boxFrame: boxFrame,
+      boxNestedFlow: nestedFlow,
+      boxLifted: _Flex._lifts[n] ?? false,
+      boxInParentLayout: _Positioned._inParentLayout[n] ?? false,
+      boxTextBase: _textBase,
+    );
+    record.boxes[key] = saved;
+    record.recordBoxEntry(id, saved);
     return x;
   }
 

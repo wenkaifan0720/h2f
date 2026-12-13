@@ -96,7 +96,38 @@ extension _Images on Emitter {
   /// 1.1 defaults (when not overridden on an enclosing `<svg>`/`<g>`), verbose
   /// `rgb(...)` literals, and inter-tag whitespace ignored by `flutter_svg`,
   /// while preserving `<text>` content verbatim.
+  static final _svgContainerTagRx = RegExp(r'<(?:svg|g)\b[^>]*>', caseSensitive: false);
+  static final _svgAnyTagRx = RegExp(r'<[^>]+>');
+  static final _svgMultiWsRx = RegExp(r'\s{2,}');
+  static final _svgCloseSpaceRx = RegExp(r'\s+(/?>)');
+  static final _svgBetweenTagsRx = RegExp(r'>\s+<');
+  static final _svgDefaultAttrs = <(RegExp, RegExp)>[
+    (RegExp(r'\bstroke\s*=', caseSensitive: false), RegExp(r'''\s+stroke\s*=\s*(?:"none"|'none')''', caseSensitive: false)),
+    (RegExp(r'\bstroke-width\s*=', caseSensitive: false), RegExp(r'''\s+stroke-width\s*=\s*(?:"1(?:px)?"|'1(?:px)?')''', caseSensitive: false)),
+    (RegExp(r'\bstroke-linecap\s*=', caseSensitive: false), RegExp(r'''\s+stroke-linecap\s*=\s*(?:"butt"|'butt')''', caseSensitive: false)),
+    (RegExp(r'\bstroke-linejoin\s*=', caseSensitive: false), RegExp(r'''\s+stroke-linejoin\s*=\s*(?:"miter"|'miter')''', caseSensitive: false)),
+    (RegExp(r'\bstroke-miterlimit\s*=', caseSensitive: false), RegExp(r'''\s+stroke-miterlimit\s*=\s*(?:"4"|'4')''', caseSensitive: false)),
+    (RegExp(r'\bstroke-dasharray\s*=', caseSensitive: false), RegExp(r'''\s+stroke-dasharray\s*=\s*(?:"none"|'none')''', caseSensitive: false)),
+    (RegExp(r'\bstroke-opacity\s*=', caseSensitive: false), RegExp(r'''\s+stroke-opacity\s*=\s*(?:"1(?:\.0+)?"|'1(?:\.0+)?')''', caseSensitive: false)),
+    (RegExp(r'\bfill-opacity\s*=', caseSensitive: false), RegExp(r'''\s+fill-opacity\s*=\s*(?:"1(?:\.0+)?"|'1(?:\.0+)?')''', caseSensitive: false)),
+    (RegExp(r'\bfill-rule\s*=', caseSensitive: false), RegExp(r'''\s+fill-rule\s*=\s*(?:"nonzero"|'nonzero')''', caseSensitive: false)),
+    (RegExp(r'\bdominant-baseline\s*=', caseSensitive: false), RegExp(r'''\s+dominant-baseline\s*=\s*(?:"auto"|'auto')''', caseSensitive: false)),
+    (RegExp(r'\bfont-style\s*=', caseSensitive: false), RegExp(r'''\s+font-style\s*=\s*(?:"normal"|'normal')''', caseSensitive: false)),
+    (RegExp(r'\bopacity\s*=', caseSensitive: false), RegExp(r'''\s+opacity\s*=\s*(?:"1(?:\.0+)?"|'1(?:\.0+)?')''', caseSensitive: false)),
+  ];
+  static final _minifySvgCache = <String, String>{};
+  static const _minifySvgCacheMax = 4000;
+
   static String _minifySvg(String markup) {
+    final cached = _minifySvgCache[markup];
+    if (cached != null) return cached;
+    final res = _minifySvgUncached(markup);
+    if (_minifySvgCache.length >= _minifySvgCacheMax) _minifySvgCache.clear();
+    _minifySvgCache[markup] = res;
+    return res;
+  }
+
+  static String _minifySvgUncached(String markup) {
     var out = markup.replaceAll(_svgMetadataBlocks, '');
     final refIds = <String>{
       for (final m in _svgIdRef.allMatches(out)) (m[1] ?? m[2])!,
@@ -104,22 +135,11 @@ extension _Images on Emitter {
     // Detect which presentation attrs are ever set on container tags (<svg>, <g>)
     // so we only strip SVG 1.1 spec defaults when no ancestor overrides them.
     final containerTags = [
-      for (final m in RegExp(r'<(?:svg|g)\b[^>]*>', caseSensitive: false).allMatches(out)) m[0]!,
+      for (final m in _svgContainerTagRx.allMatches(out)) m[0]!,
     ].join(' ');
-    bool containerSets(String attr) => RegExp('\\b$attr\\s*=', caseSensitive: false).hasMatch(containerTags);
     final defaultAttrPatterns = <RegExp>[
-      if (!containerSets('stroke')) RegExp(r'''\s+stroke\s*=\s*(?:"none"|'none')''', caseSensitive: false),
-      if (!containerSets('stroke-width')) RegExp(r'''\s+stroke-width\s*=\s*(?:"1(?:px)?"|'1(?:px)?')''', caseSensitive: false),
-      if (!containerSets('stroke-linecap')) RegExp(r'''\s+stroke-linecap\s*=\s*(?:"butt"|'butt')''', caseSensitive: false),
-      if (!containerSets('stroke-linejoin')) RegExp(r'''\s+stroke-linejoin\s*=\s*(?:"miter"|'miter')''', caseSensitive: false),
-      if (!containerSets('stroke-miterlimit')) RegExp(r'''\s+stroke-miterlimit\s*=\s*(?:"4"|'4')''', caseSensitive: false),
-      if (!containerSets('stroke-dasharray')) RegExp(r'''\s+stroke-dasharray\s*=\s*(?:"none"|'none')''', caseSensitive: false),
-      if (!containerSets('stroke-opacity')) RegExp(r'''\s+stroke-opacity\s*=\s*(?:"1(?:\.0+)?"|'1(?:\.0+)?')''', caseSensitive: false),
-      if (!containerSets('fill-opacity')) RegExp(r'''\s+fill-opacity\s*=\s*(?:"1(?:\.0+)?"|'1(?:\.0+)?')''', caseSensitive: false),
-      if (!containerSets('fill-rule')) RegExp(r'''\s+fill-rule\s*=\s*(?:"nonzero"|'nonzero')''', caseSensitive: false),
-      if (!containerSets('dominant-baseline')) RegExp(r'''\s+dominant-baseline\s*=\s*(?:"auto"|'auto')''', caseSensitive: false),
-      if (!containerSets('font-style')) RegExp(r'''\s+font-style\s*=\s*(?:"normal"|'normal')''', caseSensitive: false),
-      if (!containerSets('opacity')) RegExp(r'''\s+opacity\s*=\s*(?:"1(?:\.0+)?"|'1(?:\.0+)?')''', caseSensitive: false),
+      for (final (checkRx, stripRx) in _svgDefaultAttrs)
+        if (!checkRx.hasMatch(containerTags)) stripRx,
     ];
     String stripDefaults(String tag) {
       var res = tag;
@@ -133,10 +153,10 @@ extension _Images on Emitter {
     out = out.replaceAllMapped(_svgTextBlocks, (m) {
       var block = m[0]!;
       // Minify only opening tag attributes inside <text>/<tspan>, never text content.
-      block = block.replaceAllMapped(RegExp(r'<[^>]+>'), (tm) {
+      block = block.replaceAllMapped(_svgAnyTagRx, (tm) {
         var tag = stripDefaults(tm[0]!.replaceAll(_svgIgnoredAttrs, '').replaceAllMapped(_svgRgbColor, _rgbToHex));
         tag = tag.replaceAllMapped(_svgIdAttr, (im) => refIds.contains(im[1] ?? im[2]) ? im[0]! : '');
-        return tag.replaceAll(RegExp(r'\s{2,}'), ' ').replaceAll(RegExp(r'\s+(/?>)'), r'$1');
+        return tag.replaceAll(_svgMultiWsRx, ' ').replaceAll(_svgCloseSpaceRx, r'$1');
       });
       final idx = textBlocks.length;
       textBlocks.add(block);
@@ -145,9 +165,9 @@ extension _Images on Emitter {
     out = out.replaceAll(_svgIgnoredAttrs, '');
     out = out.replaceAllMapped(_svgIdAttr, (m) => refIds.contains(m[1] ?? m[2]) ? m[0]! : '');
     out = out.replaceAllMapped(_svgRgbColor, _rgbToHex);
-    out = out.replaceAll(RegExp(r'>\s+<'), '><').trim();
-    out = out.replaceAllMapped(RegExp(r'<[^>]+>'), (m) {
-      return stripDefaults(m[0]!).replaceAll(RegExp(r'\s{2,}'), ' ').replaceAll(RegExp(r'\s+(/?>)'), r'$1');
+    out = out.replaceAll(_svgBetweenTagsRx, '><').trim();
+    out = out.replaceAllMapped(_svgAnyTagRx, (m) {
+      return stripDefaults(m[0]!).replaceAll(_svgMultiWsRx, ' ').replaceAll(_svgCloseSpaceRx, r'$1');
     });
     out = out.replaceAllMapped(_svgEmptyClose, (m) => '<${m[1]}${m[2]}/>');
     for (var i = 0; i < textBlocks.length; i++) {
