@@ -187,6 +187,42 @@ class SharedComponents {
           src[i + 5] == ' ') {
         constDepths.add(depth);
         i += 5;
+        // Skip optional type/constructor name and generic type arguments
+        // (e.g. `const <({String svg, TextStyle style})>[...]`) so closing `)`
+        // or `}` inside a record type argument never prematurely pops `const`.
+        var k = i + 1;
+        while (k < pos && (src[k] == ' ' || src[k] == '\n' || src[k] == '\t')) {
+          k++;
+        }
+        while (k < pos && RegExp(r'[A-Za-z0-9_.]').hasMatch(src[k])) {
+          k++;
+        }
+        if (k < pos && src[k] == '<') {
+          var ang = 0;
+          String? q;
+          while (k < pos) {
+            final c = src[k];
+            if (q != null) {
+              if (c == '\\' && k + 1 < pos) {
+                k++;
+              } else if (c == q) {
+                q = null;
+              }
+            } else if (c == "'" || c == '"') {
+              q = c;
+            } else if (c == '<') {
+              ang++;
+            } else if (c == '>') {
+              ang--;
+              if (ang == 0) {
+                k++;
+                break;
+              }
+            }
+            k++;
+          }
+          i = k - 1;
+        }
         continue;
       }
       if (ch == '(' || ch == '[' || ch == '{') {

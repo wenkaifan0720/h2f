@@ -2,6 +2,8 @@ import 'dart:convert';
 import 'dart:io';
 
 import 'package:h2f/h2f.dart';
+import 'package:h2f/src/components.dart';
+import 'package:h2f/src/names.dart';
 import 'package:test/test.dart';
 
 /// Round 1 production safety & caller contract tests:
@@ -116,5 +118,31 @@ void main() {
     expect(File('${dir.path}/home.dart').existsSync(), isTrue);
     expect(File('${dir.path}/settings.dart').existsSync(), isTrue);
     expect(File('${dir.path}/tokens.dart').existsSync(), isTrue);
+  });
+
+  test('SharedComponents never lifts local style refs inside const record-typed list literals', () {
+    final sc = SharedComponents(sharedStyleNames: const {'sharedSvg'}, tokenNames: const {});
+    const decl = '''
+class _TabBar extends StatelessWidget {
+  const _TabBar();
+
+  @override
+  Widget build(BuildContext context) {
+    return Row(
+      children: [
+        for (final item in const <({String text, TextStyle style})>[
+          (text: 'One', style: styles.activeTabText),
+          (text: 'Two', style: styles.idleTabText),
+        ])
+          Text(item.text, style: item.style),
+      ],
+    );
+  }
+}''';
+    sc.recordDef('screen_a', decl, nullableStyleNames: const {});
+    sc.recordDef('screen_b', decl, nullableStyleNames: const {});
+    sc.freeze(DartNames());
+    expect(sc.promotedFor('screen_a'), isEmpty);
+    expect(sc.promotedFor('screen_b'), isEmpty);
   });
 }
