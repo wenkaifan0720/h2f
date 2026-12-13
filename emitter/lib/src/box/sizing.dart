@@ -398,12 +398,24 @@ extension _Sizing on Emitter {
     // `min-width: auto` (`!_leastZero`), because `FlexLine` queries its
     // `minIntrinsicWidth` to compute automatic minimum width.
     final autoMinFlex = _hasAutoMinRowFlexAncestor(n);
+    final autoMinGrid = !autoMinFlex && _hasAutoMinGridAncestor(n);
     final ratioFixedW =
         !autoMinFlex &&
         (_statedRatio(n) != null || (n.parent != null && _statedRatio(n.parent!) != null)) &&
         _widthFromAbove(n, forLayout: true);
     final stackFixedW = !options.referenceOnly && !autoMinFlex && ctx.parent == Parent.stack && ctx.tightW;
-    if (_compressible(n) &&
+    final formPctControl =
+        !options.referenceOnly &&
+        (autoMinFlex || autoMinGrid) &&
+        (tag == 'input' || tag == 'select' || tag == 'textarea') &&
+        (parseLen(n['width'])?.share ?? 0) != 0;
+    if (formPctControl) {
+      _usesCssBox = true;
+      drawn = Call(
+        'Compressible',
+        named: {'natural': nx(200), 'child': drawn},
+      );
+    } else if (_compressible(n) &&
         !stackFixedW &&
         (options.referenceOnly ||
             autoMinFlex ||
@@ -657,6 +669,31 @@ extension _Sizing on Emitter {
       final pd = _display(p);
       if ((pd == 'flex' || pd == 'inline-flex') && !_columnFlex(p)) {
         if (!_leastZero(c, row: true)) return true;
+      }
+      c = p;
+    }
+  }
+
+  /// Whether [n] sits inside a CSS Grid ancestor with an `auto` or bare `fr`
+  /// column track (which queries descendants' `minIntrinsicWidth` to size the
+  /// track) without an intervening fixed width or `min-width: 0` cutoff.
+  bool _hasAutoMinGridAncestor(Node n) {
+    var c = n;
+    while (true) {
+      if (!identical(c, n)) {
+        final w = _bb(c, 'width', horizontal: true);
+        if (w != null && w.isFixed) return false;
+      }
+      final p = c.parent;
+      if (p == null || _isAbs(c)) return false;
+      final pd = _display(p);
+      if (pd == 'grid' || pd == 'inline-grid') {
+        if (!_leastZero(c, row: true)) {
+          final cols = (p['grid-template-columns'] ?? 'none').trim();
+          final pTracks = _Grid._plainGridTracks(cols, allowSingle: true);
+          final allMinZero = pTracks != null && pTracks.every((t) => t.kind == 'px' || (t.kind == 'fr' && t.minZero));
+          if (!allMinZero) return true;
+        }
       }
       c = p;
     }

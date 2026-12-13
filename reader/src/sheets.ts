@@ -2,6 +2,9 @@
 // linked sheets and what they @import). Each declaration keeps where it was written; what isn't read gives a message there.
 // The page's CSS is read as the resolver serves it: the font map's stand-in put into font lists (standins.ts), the
 // stand-in faces declared first, image addresses as picture:<id>.
+import UA_CSS from "./ua.css" with { type: "text" };
+import UA_SVG_CSS from "./ua-svg.css" with { type: "text" };
+import UA_MARKER_CSS from "./ua-marker.css" with { type: "text" };
 import { validRegistration } from "./registered.ts";
 import postcss, { type AtRule, type ChildNode as CssNode, type Declaration, type Root, type Rule as CssRule } from "postcss";
 import { existsSync, readFileSync } from "node:fs";
@@ -337,9 +340,6 @@ function readSheet(served: string, url: string, counted: string, c: Ctx) {
 }
 
 // ------------------------------------------------------------------------------------------- the browser's sheet
-const UA_PATH = resolvePath(dirname(fileURLToPath(import.meta.url)), "ua.css");
-const UA_SVG_PATH = resolvePath(dirname(fileURLToPath(import.meta.url)), "ua-svg.css");
-const UA_MARKER_PATH = resolvePath(dirname(fileURLToPath(import.meta.url)), "ua-marker.css");
 let uaRoot: Root | null = null;
 let uaMarkerRoot: Root | null = null;
 let uaSvgRoot: Root | null = null;
@@ -349,13 +349,13 @@ export function uaSheets(env: Env, msgs: Messages): Sheets {
   const hit = uaCache.get(key);
   if (hit) return hit;
   // html.css writes the quirks-mode em as 1__qem (Chrome's parser reads it as em)
-  if (!uaRoot) uaRoot = postcss.parse(readFileSync(UA_PATH, "utf8").replace(/__qem\b/g, "em"), { from: UA_PATH });
+  if (!uaRoot) uaRoot = postcss.parse(UA_CSS.replace(/__qem\b/g, "em"), { from: "ua.css" });
   // The multi-field date/time control sheet is loaded separately from html.css.
   const dateCursor = 'input[type="date" i], input[type="datetime-local" i], input[type="month" i], input[type="time" i], input[type="week" i] { cursor: default }';
   const out: Sheets = { rules: [], fonts: [], keyframes: {}, cssBytes: 0, layers: [] };
-  if (!uaSvgRoot) uaSvgRoot = postcss.parse(readFileSync(UA_SVG_PATH, "utf8"), { from: UA_SVG_PATH });
-  if (!uaMarkerRoot) uaMarkerRoot = postcss.parse(readFileSync(UA_MARKER_PATH, "utf8"), { from: UA_MARKER_PATH });
-  const base = pathToFileURL(dirname(UA_PATH) + "/").href;
+  if (!uaSvgRoot) uaSvgRoot = postcss.parse(UA_SVG_CSS, { from: "ua-svg.css" });
+  if (!uaMarkerRoot) uaMarkerRoot = postcss.parse(UA_MARKER_CSS, { from: "ua-marker.css" });
+  const base = "file:///h2f-ua/";
   walk(uaRoot.nodes, { origin: "ua", where: { file: "ua.css", line0: 1, col0: 1 }, env, msgs, out, layerPrefix: "", parentSel: null, base, site: null, anon: { n: 0 }, ns: { v: null } });
   walk(uaSvgRoot.nodes, { origin: "ua", where: { file: "ua-svg.css", line0: 1, col0: 1 }, env, msgs, out, layerPrefix: "", parentSel: null, base, site: null, anon: { n: 0 }, ns: { v: null } });
   walk(uaMarkerRoot.nodes, { origin: "ua", where: { file: "ua-marker.css", line0: 1, col0: 1 }, env, msgs, out, layerPrefix: "", parentSel: null, base, site: null, anon: { n: 0 }, ns: { v: null } });

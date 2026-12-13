@@ -7,7 +7,7 @@ import 'package:h2f/h2f.dart';
 import 'package:h2f/src/css/length.dart';
 import 'package:test/test.dart';
 
-String _emit(Map<String, dynamic> root, {double width = 390, double height = 844}) {
+String _emit(Map<String, dynamic> root, {double width = 390, double height = 844, bool referenceOnly = true}) {
   final page = Page.fromJson(
     {
       'viewport': {'width': width, 'height': height},
@@ -17,7 +17,7 @@ String _emit(Map<String, dynamic> root, {double width = 390, double height = 844
     id: 'spec_layout',
   );
   final tokens = Tokens();
-  final em = Emitter(page, tokens, options: const Options(referenceOnly: true, keys: false));
+  final em = Emitter(page, tokens, options: Options(referenceOnly: referenceOnly, plain: !referenceOnly, keys: false));
   em.lower();
   em.render();
   tokens.frozen = true;
@@ -234,22 +234,224 @@ void main() {
       expect(code, contains('height: 16'));
     });
 
-    test('shrink-to-fits rendered <legend> inside <fieldset> (HTML §15.5.10)', () {
-      final code = _emit({
-        'id': 'e0',
-        'tag': 'fieldset',
-        'style': {'display': 'grid'},
-        'children': [
-          {
-            'id': 'e1',
-            'tag': 'legend',
-            'style': {'display': 'block'},
-            'children': [{'text': 'Contact'}],
-          },
-        ],
-      });
-      expect(code, contains('justify: CellAlign.start'));
-      expect(code, contains('ShrinkWidth('));
+    test('shrink-to-fits rendered <legend> and hoists it outside flex/grid <fieldset> gap (HTML §15.5.8 & §15.5.10)', () {
+      final code = _emit(
+        {
+          'id': 'e0',
+          'tag': 'fieldset',
+          'style': {'display': 'flex', 'flex-direction': 'column', 'row-gap': '12px'},
+          'children': [
+            {
+              'id': 'e1',
+              'tag': 'legend',
+              'style': {'display': 'block', 'margin-bottom': '8px'},
+              'children': [{'text': 'Contact'}],
+            },
+            {
+              'id': 'e2',
+              'tag': 'div',
+              'style': {'display': 'block'},
+              'children': [{'text': 'Field A'}],
+            },
+            {
+              'id': 'e3',
+              'tag': 'div',
+              'style': {'display': 'block'},
+              'children': [{'text': 'Field B'}],
+            },
+          ],
+        },
+        referenceOnly: false,
+      );
+      // Legend is shrink-to-fit aligned at topLeft, hoisted outside the inner
+      // spacing: 12 column so row-gap applies only between Field A and Field B.
+      expect(code, contains('alignment: .topLeft'));
+      expect(code, contains('spacing: 12'));
+      expect(code.indexOf('Contact'), lessThan(code.indexOf('spacing: 12')));
+    });
+
+    test('HTML §15.5.14: <textarea rows="4"> with width: 100% resolves intrinsic rows height', () {
+      final code = _emit(
+        {
+          'id': 'root',
+          'tag': 'body',
+          'style': {'display': 'block'},
+          'children': [
+            {
+              'id': 'ta1',
+              'tag': 'textarea',
+              'attrs': {'rows': '4', 'placeholder': 'Short'},
+              'control': {'kind': 'textarea', 'value': '', 'placeholder': 'Short'},
+              'style': {
+                'display': 'block',
+                'width': '100%',
+                'box-sizing': 'border-box',
+                'padding-top': '10px',
+                'padding-bottom': '10px',
+                'border-top-width': '1px',
+                'border-bottom-width': '1px',
+                'border-top-style': 'solid',
+                'border-bottom-style': 'solid',
+                'font-size': '14px',
+                'line-height': '22.75px',
+              },
+              'text': {'font-size': '14px', 'line-height': '22.75px', 'color': 'rgb(0, 0, 0)'},
+            },
+          ],
+        },
+        referenceOnly: false,
+      );
+      // 4 * 22.75 + 20 padding + 2 border = 113px
+      expect(code, contains('height: 113'));
+    });
+
+    test('HTML <input type="file"> renders ::file-selector-button part', () {
+      final code = _emit(
+        {
+          'id': 'root',
+          'tag': 'body',
+          'style': {'display': 'block'},
+          'children': [
+            {
+              'id': 'f1',
+              'tag': 'input',
+              'attrs': {'type': 'file', 'multiple': ''},
+              'control': {'kind': 'file', 'value': ''},
+              'style': {'display': 'block', 'width': '100%', 'padding-top': '4px', 'padding-bottom': '4px'},
+              'text': {'font-size': '13px', 'line-height': '18px', 'color': 'rgb(0, 0, 0)'},
+              'parts': {
+                'file-selector-button': {
+                  'style': {'height': '40px', 'padding-left': '16px', 'padding-right': '16px', 'margin-right': '12px'},
+                  'text': {'font-size': '14px', 'font-weight': '700', 'color': 'rgb(31, 77, 58)'},
+                },
+              },
+            },
+          ],
+        },
+        referenceOnly: false,
+      );
+      expect(code, contains('Choose Files'));
+      expect(code, contains('No file chosen'));
+      expect(code, contains('height: 40'));
+    });
+
+    test('CSS Multi-column Layout §2: column-count establishes BFC containing child margins', () {
+      final code = _emit(
+        {
+          'id': 'root',
+          'tag': 'body',
+          'style': {'display': 'block'},
+          'children': [
+            {
+              'id': 'wrap',
+              'tag': 'div',
+              'style': {'display': 'block', 'padding-top': '10px', 'padding-bottom': '10px'},
+              'children': [
+                {
+                  'id': 'mc',
+                  'tag': 'div',
+                  'style': {'display': 'block', 'column-count': '2', 'column-gap': '20px'},
+                  'children': [
+                    {
+                      'id': 'card1',
+                      'tag': 'div',
+                      'style': {'display': 'block', 'margin-bottom': '20px'},
+                      'children': [{'text': 'A'}],
+                    },
+                  ],
+                },
+              ],
+            },
+          ],
+        },
+        referenceOnly: false,
+      );
+      // Child's margin-bottom: 20px must stay inside multi-column container, not collapse onto wrap.
+      expect(code, isNot(contains('padding: const .only(bottom: 20)')));
+    });
+
+    test('CSS Flexbox §9.7: border-box unequal flex-grow with horizontal padding keeps FlexLine', () {
+      final code = _emit(
+        {
+          'id': 'root',
+          'tag': 'div',
+          'style': {'display': 'flex', 'width': '400px'},
+          'children': [
+            {
+              'id': 'a',
+              'tag': 'div',
+              'style': {
+                'display': 'block',
+                'box-sizing': 'border-box',
+                'flex-grow': '2',
+                'flex-basis': '0px',
+                'min-width': '0px',
+                'padding-left': '8px',
+                'padding-right': '8px',
+              },
+              'children': [{'text': 'A'}],
+            },
+            {
+              'id': 'b',
+              'tag': 'div',
+              'style': {
+                'display': 'block',
+                'box-sizing': 'border-box',
+                'flex-grow': '4',
+                'flex-basis': '0px',
+                'min-width': '0px',
+                'padding-left': '8px',
+                'padding-right': '8px',
+              },
+              'children': [{'text': 'B'}],
+            },
+          ],
+        },
+        referenceOnly: false,
+      );
+      expect(code, contains('FlexLine('));
+    });
+
+    test('single inline-flex atom inside Wrap label sets widthFactor: 1 to preserve shrink-to-fit', () {
+      final code = _emit(
+        {
+          'id': 'root',
+          'tag': 'div',
+          'style': {'display': 'flex', 'flex-wrap': 'wrap', 'column-gap': '8px'},
+          'children': [
+            {
+              'id': 'lbl',
+              'tag': 'label',
+              'style': {'position': 'relative'},
+              'children': [
+                {
+                  'id': 'inp',
+                  'tag': 'input',
+                  'attrs': {'type': 'radio'},
+                  'style': {
+                    'position': 'absolute',
+                    'top': '0px',
+                    'right': '0px',
+                    'bottom': '0px',
+                    'left': '0px',
+                    'width': '100%',
+                    'height': '100%',
+                    'opacity': '0',
+                  },
+                },
+                {
+                  'id': 'pill',
+                  'tag': 'span',
+                  'style': {'display': 'inline-flex', 'padding-left': '12px', 'padding-right': '12px'},
+                  'children': [{'text': 'Chip'}],
+                },
+              ],
+            },
+          ],
+        },
+        referenceOnly: false,
+      );
+      expect(code, contains('widthFactor: 1'));
     });
 
     test('CSS 2.1 §10.3.7: abs-positioned auto-inset table caption sits at static table position', () {

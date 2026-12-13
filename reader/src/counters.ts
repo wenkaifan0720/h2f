@@ -1,8 +1,6 @@
 // Counter styles (CSS Counter Styles 3) as Blink generates them: the predefined styles of ua-counter-styles.css (Blink's
 // own rule text), and the algorithms of third_party/blink/renderer/core/css/counter_style.cc at 156.0.8078.4, ported.
-import { readFileSync } from "node:fs";
-import { dirname, resolve as resolvePath } from "node:path";
-import { fileURLToPath } from "node:url";
+import UA_COUNTER_STYLES_CSS from "./ua-counter-styles.css" with { type: "text" };
 
 /** CounterStyle's limit on a representation's length (kCounterLengthLimit) */
 const LENGTH_LIMIT = 120;
@@ -57,12 +55,11 @@ export type CounterStyle = {
   fallback: string;
 };
 
-const PATH = resolvePath(dirname(fileURLToPath(import.meta.url)), "ua-counter-styles.css");
 let rules: Map<string, Rule> | null = null;
 function uaRules(): Map<string, Rule> {
   if (rules) return rules;
   rules = new Map();
-  const text = readFileSync(PATH, "utf8").replace(/\/\*[\s\S]*?\*\//g, "");
+  const text = UA_COUNTER_STYLES_CSS.replace(/\/\*[\s\S]*?\*\//g, "");
   for (const m of text.matchAll(/@counter-style\s+([\w-]+)\s*\{([^}]*)\}/g)) {
     const r: Rule = new Map();
     // descriptors end at a semicolon outside a string

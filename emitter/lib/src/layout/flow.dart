@@ -43,6 +43,7 @@ extension _Flow on Emitter {
         if (k is Run) {
           kids.add(k);
         } else if (k is Node && !_isAbs(k) && !_isSrHiddenInput(k)) {
+          if (identical(k, _hoistedLegend)) continue;
           final d = _display(k);
           if (d == 'none') continue;
           if (d == 'contents') {
@@ -1631,7 +1632,10 @@ extension _Flow on Emitter {
     final w = parseLen(k['width']), maxW = parseLen(k['max-width']);
     final fullShare = w != null && w.share == 1 && w.px == 0 && !w.viewport;
     final pctShare = !options.referenceOnly && w != null && w.share != null && w.share! > 0 && w.share! < 1 && w.px == 0 && !w.viewport;
-    final fitW = !options.referenceOnly && w != null && (w.keyword == 'fit-content' || w.keyword == '-webkit-fit-content');
+    final legendFit = _isRenderedLegend(k) && (w == null || w.isAuto);
+    final fitW =
+        legendFit ||
+        (!options.referenceOnly && w != null && (w.keyword == 'fit-content' || w.keyword == '-webkit-fit-content'));
     final hasMaxW = maxW != null && maxW.isFixed;
     final intrinsicReplacedW =
         !options.referenceOnly &&
@@ -1688,6 +1692,9 @@ extension _Flow on Emitter {
                 (hasFixedW && !fitW && !intrinsicReplacedW && !plainMaxWText && (w == null || w.isAuto || fullShare))),
       ),
     );
+    if (legendFit && !options.referenceOnly && !_contentWide(child)) {
+      child = _shrinkWidth(child);
+    }
     if (pctShare) {
       final alignLit = Lit(alignCenter ? 'Alignment.topCenter' : (alignRight ? 'Alignment.topRight' : defaultAlign));
       if (w.share! == 0.0) {
@@ -1875,7 +1882,10 @@ extension _Flow on Emitter {
       if (k['min-width'] != null && minW == null) return 'an item with a bounded percentage min-width';
       final fullShare = w != null && w.share == 1 && w.px == 0 && !w.viewport;
       final pctShare = w != null && w.share != null && w.share! > 0 && w.share! < 1 && w.px == 0 && !w.viewport && (maxW == null || maxW.keyword == 'none');
-      final fitW = !options.referenceOnly && w != null && (w.keyword == 'fit-content' || w.keyword == '-webkit-fit-content');
+      final legendFit = _isRenderedLegend(k) && (w == null || w.isAuto);
+    final fitW =
+        legendFit ||
+        (!options.referenceOnly && w != null && (w.keyword == 'fit-content' || w.keyword == '-webkit-fit-content'));
       final okFixedW = !options.referenceOnly &&
           ((w != null && w.isFixed && (!w.isPx || fitsColW(w.px) || (!growsTightH && (maxW == null || maxW.keyword == 'none')))) ||
               fullShare ||

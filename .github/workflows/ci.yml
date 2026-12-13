@@ -89,3 +89,32 @@ jobs:
           bun build resolver/src/resolve.ts resolver/src/bench.ts
           --target=bun --external playwright-core --external pngjs
           --outdir=/tmp/h2f-ci-check
+
+  standalone:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dart-lang/setup-dart@v1
+        with:
+          sdk: 3.13.0
+      - uses: oven-sh/setup-bun@v2
+        with:
+          bun-version: 1.3.14
+      - name: Build and verify standalone CLI binaries outside repo
+        run: |
+          ./scripts/build-cli.sh --out /tmp/h2f-dist --install /tmp/h2f-prefix --archive /tmp/h2f-dist.tar.gz
+          mkdir -p /tmp/h2f-site
+          cat > /tmp/h2f-site/index.html <<'HTML'
+          <!doctype html>
+          <html><head><style>
+            body { margin: 0; font-family: sans-serif; }
+            .grid { display: grid; grid-template-columns: 1fr; gap: 12px; padding: 16px; }
+            @media (min-width: 768px) { .grid { grid-template-columns: 1fr 1fr; } }
+          </style></head>
+          <body><main class="grid"><section><h1>Standalone CI</h1></section><section><p>OK</p></section></main></body></html>
+          HTML
+          cd /tmp
+          /tmp/h2f-prefix/bin/h2f --version
+          /tmp/h2f-prefix/bin/h2f convert /tmp/h2f-site --layout modular --name ci_standalone -o /tmp/h2f-out
+          test -f /tmp/h2f-out/h2f_manifest.json
+          test -f /tmp/h2f-out/lib/ci_standalone.dart

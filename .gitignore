@@ -2,6 +2,7 @@
 node_modules/
 .dart_tool/
 build/
+dist/
 coverage/
 scratch/
 *.log

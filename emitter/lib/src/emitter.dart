@@ -1391,7 +1391,16 @@ class Emitter {
       final staticOnly = const ['top', 'right', 'bottom', 'left'].every(auto);
       if (n['position'] == 'fixed') {
         cb = page.root;
-      } else if (staticOnly && const {'block', 'flex', 'grid', 'flow-root'}.contains(_display(parent))) {
+      } else if (staticOnly &&
+          const {
+            'block',
+            'inline-block',
+            'flex',
+            'inline-flex',
+            'grid',
+            'inline-grid',
+            'flow-root',
+          }.contains(_display(parent))) {
         // With every inset `auto` the box stands where it would in its
         // parent (CSS 2.1 10.3.7, css-flexbox-1 4.1): it is laid out there.
         cb = parent;
@@ -1697,16 +1706,28 @@ class Emitter {
     );
   }
 
+  /// Rendered `<legend>` hoisted out of a flex/grid `<fieldset>` (HTML §15.5.8).
+  Node? _hoistedLegend;
+
+  /// HTML §15.5.8: the rendered `<legend>` of a `<fieldset>` (first in-flow
+  /// `<legend>` child).
+  Node? _renderedLegendOf(Node fs) {
+    if (fs.tag != 'fieldset') return null;
+    for (final k in fs.kids) {
+      if (k is Node && !_isAbs(k) && _display(k) != 'none' && k.tag == 'legend') {
+        return k;
+      }
+    }
+    return null;
+  }
+
   /// HTML §15.5.10: the rendered `<legend>` of a `<fieldset>` (first in-flow
   /// `<legend>` child) is shrink-to-fit (`fit-content`) when `width: auto`.
   bool _isRenderedLegend(Node n) {
     if (n.tag != 'legend') return false;
     final p = _boxParent(n);
     if (p == null || p.tag != 'fieldset') return false;
-    for (final k in _inFlow(p)) {
-      if (k is Node && k.tag == 'legend') return identical(k, n);
-    }
-    return false;
+    return identical(_renderedLegendOf(p), n);
   }
 
   double? _num(String? v) => v == null ? null : double.tryParse(v.trim());
@@ -1897,31 +1918,79 @@ class Emitter {
       } else if (_controlLine(n) case final line?) {
         content = line;
       } else if (display == 'flex' || display == 'inline-flex') {
-        // `Parent.flexLine` skips `_sized`'s `SizedBox(height: ...)` and queries
-        // intrinsic height under unbounded constraints, so never emit vertical
-        // `Spacer`/`Expanded` when `ctx.parent == Parent.flexLine`. An auto-width
-        // `inline-flex` box is shrink-to-fit, not stretched to a tight width.
-        final finiteH = ctx.parent != Parent.flexLine && ((h != null && h.isFixed) || ((h == null || h.isAuto) && ctx.tightH));
-        final boundedH = (h != null && h.isFixed) || ctx.boundedH;
-        final flexTightW =
-            (w == null || w.isAuto) &&
-                    (display == 'inline-flex' ||
-                        (!options.referenceOnly &&
-                            ctx.parent == Parent.column &&
-                            !_widthFromAbove(n, forLayout: true)))
-                ? false
-                : tightW;
-        content = _flex(
-          n,
-          Ctx(
-            ctx.parent == Parent.flexLine ? Parent.flexLine : Parent.root,
-            tightW: flexTightW,
-            tightH: finiteH,
-            boundedH: boundedH,
-          ),
-        );
+        // HTML §15.5.8: a `<fieldset>`'s rendered `<legend>` sits above its
+        // anonymous flex content box rather than participating as a flex item
+        // (so `row-gap`/`column-gap` and flex row layout do not apply to it).
+        final fsLegend = _renderedLegendOf(n);
+        final prevHoisted = _hoistedLegend;
+        if (fsLegend != null) _hoistedLegend = fsLegend;
+        final X flexBody;
+        try {
+          // `Parent.flexLine` skips `_sized`'s `SizedBox(height: ...)` and queries
+          // intrinsic height under unbounded constraints, so never emit vertical
+          // `Spacer`/`Expanded` when `ctx.parent == Parent.flexLine`. An auto-width
+          // `inline-flex` box is shrink-to-fit, not stretched to a tight width.
+          final finiteH =
+              ctx.parent != Parent.flexLine &&
+              ((h != null && h.isFixed) || ((h == null || h.isAuto) && ctx.tightH)) &&
+              fsLegend == null;
+          final boundedH = (h != null && h.isFixed) || ctx.boundedH;
+          final flexTightW =
+              (w == null || w.isAuto) &&
+                  (display == 'inline-flex' ||
+                      (!options.referenceOnly &&
+                          ctx.parent == Parent.column &&
+                          !_widthFromAbove(n, forLayout: true)))
+              ? false
+              : tightW;
+          flexBody = _flex(
+            n,
+            Ctx(
+              ctx.parent == Parent.flexLine ? Parent.flexLine : Parent.root,
+              tightW: flexTightW,
+              tightH: finiteH,
+              boundedH: boundedH,
+            ),
+          );
+        } finally {
+          _hoistedLegend = prevHoisted;
+        }
+        if (fsLegend != null) {
+          final legW = _plainChild(fsLegend, _pxOf(fsLegend, 'margin-top'), _pxOf(fsLegend, 'margin-bottom'));
+          content = Call(
+            'Column',
+            named: {
+              'mainAxisSize': const Lit('MainAxisSize.min'),
+              'crossAxisAlignment': const Lit('CrossAxisAlignment.stretch'),
+              'children': ListX([legW, flexBody]),
+            },
+          );
+        } else {
+          content = flexBody;
+        }
       } else if (display == 'grid' || display == 'inline-grid') {
-        content = _grid(n);
+        final fsLegend = _renderedLegendOf(n);
+        final prevHoisted = _hoistedLegend;
+        if (fsLegend != null) _hoistedLegend = fsLegend;
+        final X gridBody;
+        try {
+          gridBody = _grid(n);
+        } finally {
+          _hoistedLegend = prevHoisted;
+        }
+        if (fsLegend != null) {
+          final legW = _plainChild(fsLegend, _pxOf(fsLegend, 'margin-top'), _pxOf(fsLegend, 'margin-bottom'));
+          content = Call(
+            'Column',
+            named: {
+              'mainAxisSize': const Lit('MainAxisSize.min'),
+              'crossAxisAlignment': const Lit('CrossAxisAlignment.stretch'),
+              'children': ListX([legW, gridBody]),
+            },
+          );
+        } else {
+          content = gridBody;
+        }
       } else if (display == 'table' || display == 'inline-table') {
         content = _table(n, tightW: tightW);
       } else if (display == 'ruby') {
@@ -2960,7 +3029,9 @@ class Emitter {
   }
 
   /// CSS Ruby Layout 1: renders `<ruby>` base + `<rt>` annotation pairs inline
-  /// with each `<rt>` stacked centered above its base run, skipping `<rp>`.
+  /// with each `<rt>` stacked over (or under, for `ruby-position: under`) its
+  /// base run, overlapping the base's half-leading on the annotation side
+  /// (§4.2) and stretching `<rt>` across its base column, skipping `<rp>`.
   X? _ruby(Node n) {
     final pairs = <(List<Kid>, Node?)>[];
     var curBase = <Kid>[];
@@ -2977,19 +3048,76 @@ class Emitter {
       pairs.add((curBase, null));
     }
     if (pairs.isEmpty) return null;
+    final under = (n['ruby-position'] ?? '').trim().contains('under');
+    final rAlign = (n['ruby-align'] ?? 'space-around').trim();
+    final centerRt = rAlign != 'start';
+    final baseT = n.text ?? _inheritedText(n);
+    final baseFs = px(baseT['font-size'] ?? '') ?? 16.0;
+    final baseLh = _lineHeightPx(baseT);
+    // CSS Ruby §4.2: `<rt>` sits adjacent to the base's em-box, absorbing the
+    // half-leading on the annotation side while preserving the opposite side's
+    // half-leading.
+    final halfLead = math.max(0.0, (baseLh - baseFs) / 2);
     final cells = <X>[];
     for (final (baseKids, rtNode) in pairs) {
       final hasBase = baseKids.any((k) => k is Node || (k as Run).text.trim().isNotEmpty);
-      final baseW = hasBase ? _text(n, baseKids) : null;
-      final rtW = rtNode == null ? null : _box(rtNode, const Ctx(Parent.column));
+      X? baseW;
+      if (hasBase) {
+        if (rtNode != null && halfLead > 0.5) {
+          final tightBase = Node(
+            id: null,
+            tag: 'span',
+            name: null,
+            attrs: const {},
+            style: const {'display': 'inline'},
+            text: {...baseT, 'line-height': '${fmt(baseFs)}px'},
+            svg: null,
+            parent: n,
+          );
+          baseW = _text(tightBase, baseKids);
+          baseW = Call(
+            'Padding',
+            named: {
+              'padding': Call(
+                'EdgeInsets.only',
+                named: {under ? 'top' : 'bottom': nx(double.parse(halfLead.toStringAsFixed(2)))},
+              ),
+              'child': baseW,
+            },
+          );
+        } else {
+          baseW = _text(n, baseKids);
+        }
+      }
+      X? rtW;
+      if (rtNode != null) {
+        final origAlign = rtNode.text?['text-align'];
+        if (centerRt && (origAlign == null || origAlign == 'start')) {
+          rtNode.text?['text-align'] = 'center';
+        }
+        rtW = _box(rtNode, const Ctx(Parent.column));
+        if (centerRt && (origAlign == null || origAlign == 'start')) {
+          if (origAlign == null) {
+            rtNode.text?.remove('text-align');
+          } else {
+            rtNode.text?['text-align'] = origAlign;
+          }
+        }
+      }
       if (baseW != null && rtW != null) {
+        final colKids = under ? [baseW, rtW] : [rtW, baseW];
         cells.add(
           Call(
-            'Column',
+            'IntrinsicWidth',
             named: {
-              'mainAxisSize': const Lit('MainAxisSize.min'),
-              'crossAxisAlignment': const Lit('CrossAxisAlignment.center'),
-              'children': ListX([rtW, baseW]),
+              'child': Call(
+                'Column',
+                named: {
+                  'mainAxisSize': const Lit('MainAxisSize.min'),
+                  'crossAxisAlignment': const Lit('CrossAxisAlignment.stretch'),
+                  'children': ListX(colKids),
+                },
+              ),
             },
           ),
         );
@@ -3006,10 +3134,11 @@ class Emitter {
             'Row',
             named: {
               'mainAxisSize': const Lit('MainAxisSize.min'),
-              'crossAxisAlignment': const Lit('CrossAxisAlignment.end'),
+              'crossAxisAlignment': Lit(under ? 'CrossAxisAlignment.start' : 'CrossAxisAlignment.end'),
               'children': ListX(cells),
             },
           );
+    if (under) return inner;
     // Align inline `<ruby>` on its base text's baseline (bottom child), not `<rt>`'s.
     _usesCssBox = true;
     return Call('LastBaseline', named: {'child': inner});
@@ -3937,6 +4066,109 @@ class Emitter {
         ctorConst: false,
       );
     }
+    if (n.tag == 'input' &&
+        kind == 'file' &&
+        !_isSrHiddenInput(n) &&
+        !((px(n['width']) ?? 99) <= 2 && (px(n['height']) ?? 99) <= 2)) {
+      final fb = n.fileButton;
+      final t = n.text ?? _inheritedText(n);
+      final btnStyle = fb != null
+          ? <String, String>{
+              ...fb.style,
+              'display': 'inline-flex',
+              'align-items': 'center',
+              'justify-content': 'center',
+              'box-sizing': 'border-box',
+              'white-space': 'nowrap',
+            }
+          : <String, String>{
+              'display': 'inline-flex',
+              'align-items': 'center',
+              'justify-content': 'center',
+              'box-sizing': 'border-box',
+              'background-color': 'rgb(239, 239, 239)',
+              'border-top-width': '1px',
+              'border-right-width': '1px',
+              'border-bottom-width': '1px',
+              'border-left-width': '1px',
+              'border-top-style': 'solid',
+              'border-right-style': 'solid',
+              'border-bottom-style': 'solid',
+              'border-left-style': 'solid',
+              'border-top-color': 'rgb(118, 118, 118)',
+              'border-right-color': 'rgb(118, 118, 118)',
+              'border-bottom-color': 'rgb(118, 118, 118)',
+              'border-left-color': 'rgb(118, 118, 118)',
+              'border-top-left-radius': '2px',
+              'border-top-right-radius': '2px',
+              'border-bottom-right-radius': '2px',
+              'border-bottom-left-radius': '2px',
+              'padding-top': '1px',
+              'padding-bottom': '1px',
+              'padding-left': '6px',
+              'padding-right': '6px',
+              'margin-right': '4px',
+              'white-space': 'nowrap',
+            };
+      final btnText = fb?.text ??
+          <String, String>{
+            ...t,
+            'color': btnStyle['color'] ?? 'rgb(0, 0, 0)',
+          };
+      final btnMarginR = px(btnStyle['margin-right'] ?? '') ?? 4.0;
+      btnStyle.remove('margin-right');
+      btnStyle.remove('margin-left');
+      btnStyle.remove('margin-top');
+      btnStyle.remove('margin-bottom');
+      final btnNode = Node(
+        id: null,
+        tag: 'button',
+        name: null,
+        attrs: const {},
+        style: btnStyle,
+        text: {
+          ...btnText,
+          'white-space': 'pre',
+          'white-space-collapse': 'preserve',
+          'text-wrap-mode': 'nowrap',
+        },
+        svg: null,
+        parent: n,
+      )..kids.add(Run(n.attrs.containsKey('multiple') ? 'Choose Files' : 'Choose File'));
+      final statusNode = Node(
+        id: null,
+        tag: 'span',
+        name: null,
+        attrs: const {},
+        style: const {'display': 'block'},
+        text: {
+          ...t,
+          'line-height': '${fmt(_lineHeightPx(t))}px',
+          'white-space': 'pre',
+          'white-space-collapse': 'preserve',
+          'text-wrap-mode': 'nowrap',
+        },
+        svg: null,
+        parent: n,
+      )..kids.add(Run('No file chosen'));
+      final btnW = _box(btnNode, const Ctx(Parent.row));
+      final statusW = Call(
+        'Flexible',
+        named: {'child': _text(statusNode, statusNode.kids)},
+      );
+      return Call(
+        'Row',
+        named: {
+          'mainAxisSize': const Lit('MainAxisSize.min'),
+          'crossAxisAlignment': const Lit('CrossAxisAlignment.center'),
+          'children': ListX([
+            btnW,
+            if (btnMarginR > 0) Call('SizedBox', named: {'width': nx(btnMarginR)}),
+            statusW,
+          ]),
+        },
+      );
+    }
     final area = n.tag == 'textarea';
     if (!area && n.tag != 'select' && !(n.tag == 'input' && _lineInputs.contains(kind))) return null;
     var value = '${(n.tag == 'select' ? c['selectedLabel'] : c['value']) ?? ''}';
@@ -4105,6 +4337,13 @@ class Emitter {
       set('width', 129, dx);
       set('height', 16, dy);
       return;
+    }
+    // HTML §15.5.14: `<textarea>` has an intrinsic block size of `rows` lines
+    // (default 2) when `height: auto`, independent of whether `width` is auto.
+    if (n.tag == 'textarea' && auto('height')) {
+      final t = n.text ?? _inheritedText(n);
+      final rows = math.max(1, int.tryParse(n.attrs['rows'] ?? '') ?? 2);
+      set('height', rows * _lineHeightPx(t), dy);
     }
     final text =
         n.tag == 'textarea' ||

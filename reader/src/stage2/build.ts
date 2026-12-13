@@ -11,6 +11,7 @@ import postcss, { type AtRule, type ChildNode as CssNode, type Declaration, type
 import { INHERITED, initialOf } from "../computed.ts";
 import { expand } from "../expand.ts";
 import INITIAL from "../initial.json" with { type: "json" };
+import UA_CSS_TEXT from "../ua.css" with { type: "text" };
 import { Messages } from "../messages.ts";
 import { type AnyNode, type Document, type Element, attr, isElement, isText, isXhtmlPath, parseHtml, parseXhtml, tagOf } from "../parse.ts";
 import { validRegistration } from "../registered.ts";
@@ -415,8 +416,8 @@ export function readStyledSource(htmlPath: string, opts: Stage2Options = {}): St
   const htmlSha = sha256Hex(rawBuf);
   const utf16ToByte = buildUtf16ToByteTable(rawHtml);
 
-  const uaPath = resolvePath(opts.uaCssPath ?? UA_CSS_PATH);
-  const uaBuf = readFileSync(uaPath);
+  const uaPath = opts.uaCssPath ? resolvePath(opts.uaCssPath) : UA_CSS_PATH;
+  const uaBuf = opts.uaCssPath ? readFileSync(uaPath) : Buffer.from(UA_CSS_TEXT, "utf8");
   const uaCss = uaBuf.toString("utf8");
   const uaSha = sha256Hex(uaBuf);
   const uaUtf16ToByte = buildUtf16ToByteTable(uaCss);

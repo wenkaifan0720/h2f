@@ -6,6 +6,24 @@ Compiles plain HTML/CSS pages, multi-page static sites, or pre-resolved `h2f.pag
 
 ## Quick Start (CLI)
 
+### Standalone Native Binary (No Source Checkout Needed)
+
+Build self-contained `h2f` (Dart AOT) and `h2f-reader` (Bun single-file) binaries:
+
+```bash
+# Build into ./dist/ (h2f + h2f-reader)
+./scripts/build-cli.sh
+
+# Optionally install into a prefix (symlinks <prefix>/bin/h2f -> <prefix>/libexec/h2f/h2f)
+./scripts/build-cli.sh --install "$HOME/.local"
+
+# Run anywhere without the repository checkout
+h2f --version
+h2f convert /path/to/site --layout modular --widths 390,768,1024,1440 -o /path/to/out_pkg
+```
+
+### Running from Source
+
 ```bash
 # Single HTML page (or folder of nested HTML/CSS/images/SVGs)
 cd emitter

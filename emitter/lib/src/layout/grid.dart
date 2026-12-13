@@ -222,6 +222,24 @@ extension _Grid on Emitter {
       items.add(c);
     }
     if (items.isEmpty) return null;
+    // CSS Grid §7.2.3 / §12.5: a single `1fr` or `auto` column (`minZero ==
+    // false`) means `minmax(auto, 1fr)`, so the track expands past the grid's
+    // width when an item's proven CSS min-content exceeds the container. Keep
+    // `Tracks` only when `_leastWidth` proves the item's min-content exceeds
+    // `_gridMinAvailW` (never speculatively on arbitrary subtrees whose Flutter
+    // `minIntrinsicWidth` may over-report past CSS min-content).
+    final singleMinZero = columns == 'minmax(0px, 1fr)' || columns == 'minmax(0, 1fr)' || columns == '100%';
+    if (!options.referenceOnly && !singleMinZero) {
+      final availW = _gridMinAvailW(n);
+      for (final c in items) {
+        if (_leastZero(c, row: true)) continue;
+        final least = _leastWidth(c);
+        final marginH = _pxOf(c, 'margin-left') + _pxOf(c, 'margin-right');
+        if (least != null && least + marginH > availW - 2.0) {
+          return no('1fr item min-content exceeds column');
+        }
+      }
+    }
     // CSS Grid §11.8 / Box Alignment §5.2: honor `align-items` and item
     // `align-self` on a 1-column grid whose height may exceed its content.
     var effectiveMainAlign = mainAlign;
