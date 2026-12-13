@@ -402,7 +402,9 @@ extension _Sizing on Emitter {
         !autoMinFlex &&
         (_statedRatio(n) != null || (n.parent != null && _statedRatio(n.parent!) != null)) &&
         _widthFromAbove(n, forLayout: true);
+    final stackFixedW = !options.referenceOnly && !autoMinFlex && ctx.parent == Parent.stack && ctx.tightW;
     if (_compressible(n) &&
+        !stackFixedW &&
         (options.referenceOnly ||
             autoMinFlex ||
             !ctx.tightW ||

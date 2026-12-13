@@ -865,6 +865,19 @@ extension _Flex on Emitter {
     // CSS Flexbox rather than clamping to `Align`'s parent width, so leave them
     // to `FlexLine`.
     if (!fullW) return null;
+    final fullH = _isFullHeightShare(k);
+    if (fullW &&
+        fullH &&
+        inner.tightW &&
+        inner.tightH &&
+        (maxW == null || maxW.keyword == 'none') &&
+        (minW == null || minW.isZero || minW.isAuto) &&
+        (maxH == null || maxH.keyword == 'none') &&
+        (minH == null || minH.isZero || minH.isAuto) &&
+        _marginEdges(k).isZero) {
+      stats.plainFlows++;
+      return _box(k, const Ctx(Parent.column, tightW: true, tightH: true));
+    }
     if (h != null && !h.isAuto && !h.isFixed) return null;
     if (maxW != null && maxW.keyword != 'none' && !maxW.isFixed) return null;
     if (minW != null && !minW.isZero && !minW.isAuto && !minW.isFixed) return null;
@@ -1325,70 +1338,90 @@ extension _Flex on Emitter {
             kinds[i] = _Along.rigid;
           }
         }
-      } else if (shrinkIdx.length > 1) {
-        final nonShort = [for (final i in shrinkIdx) if (!isShort(items[i])) i];
-        if (nonShort.length == 1) {
-          final keep = nonShort.single;
-          final nBox = _bb(n, 'width', horizontal: true);
-          final ancRoom = (nBox != null && nBox.isPx) ? nBox.px : _ancestorRoomW(n, allowRootFloor: true, bandFloor: true);
-          final keepItem = items[keep];
-          final keepLeast = keepItem is Run
-              ? _longestWord(keepItem.text, t)
-              : ((_contentLeastWidth(keepItem as Node) ?? _leastWidth(keepItem)) ?? 40.0) +
-                  _pxOf(keepItem, 'margin-left') +
-                  _pxOf(keepItem, 'margin-right');
-          final others = [
-            for (var i = 0; i < items.length; i++)
-              if (i != keep) items[i],
-          ];
-          final keepHasRoom = ancRoom != null &&
-              (others.isEmpty ||
-                  _estimatedRigidFit(
-                    n,
-                    others,
-                    gap,
-                    maxLimit: ancRoom - (_padding(n) + _border(n)).h - keepLeast - gap - 4,
-                  ));
-          if (keepHasRoom) {
-            for (final i in shrinkIdx) {
-              if (i != keep) kinds[i] = _Along.rigid;
-            }
-          }
-        } else if (nonShort.isEmpty) {
-          var keep = shrinkIdx.first;
-          var bestLen = -1;
+      } else if (!knownW && !hasGrow && !hasAutoH && shrinkIdx.isNotEmpty && (n['max-width'] ?? 'none') == 'none') {
+        final singleFixed = items.length == 1 &&
+            items.single is Node &&
+            ((_bb(items.single as Node, 'width', horizontal: true)?.isPx ?? false) ||
+                ((items.single as Node).tag == 'svg' && _svgSize(items.single as Node).$1 > 0));
+        if (singleFixed || (!gapViewport && _estimatedRigidFit(n, items, gap, maxLimit: 240.0))) {
           for (final i in shrinkIdx) {
-            final len = items[i] is Run
-                ? (items[i] as Run).text.trim().length
-                : Emitter._textOf(items[i] as Node).trim().length;
-            if (len > bestLen) {
-              bestLen = len;
-              keep = i;
-            }
+            if (!explicitShrink(items[i])) kinds[i] = _Along.rigid;
           }
-          final nBox = _bb(n, 'width', horizontal: true);
-          final ancRoom = (nBox != null && nBox.isPx) ? nBox.px : _ancestorRoomW(n, allowRootFloor: true, bandFloor: true);
-          final keepItem = items[keep];
-          final keepLeast = keepItem is Run
-              ? _longestWord(keepItem.text, t)
-              : ((_contentLeastWidth(keepItem as Node) ?? _leastWidth(keepItem)) ?? 80.0) +
-                  _pxOf(keepItem, 'margin-left') +
-                  _pxOf(keepItem, 'margin-right');
-          final others = [
-            for (var i = 0; i < items.length; i++)
-              if (i != keep) items[i],
-          ];
-          final keepHasRoom = ancRoom != null &&
-              (others.isEmpty ||
-                  _estimatedRigidFit(
-                    n,
-                    others,
-                    gap,
-                    maxLimit: ancRoom - (_padding(n) + _border(n)).h - keepLeast - gap - 4,
-                  ));
-          if (keepHasRoom) {
-            for (final i in shrinkIdx) {
-              if (i != keep) kinds[i] = _Along.rigid;
+        }
+      } else if (shrinkIdx.length > 1) {
+        final nBoxFit = _bb(n, 'width', horizontal: true);
+        final ancRoomFit =
+            (nBoxFit != null && nBoxFit.isPx) ? nBoxFit.px : _ancestorRoomW(n, allowRootFloor: true, bandFloor: true);
+        final fitsComfortably = ancRoomFit != null &&
+            !gapViewport &&
+            _estimatedRigidFit(n, items, gap, maxLimit: ancRoomFit - (_padding(n) + _border(n)).h - 8);
+        if (fitsComfortably) {
+          for (final i in shrinkIdx) {
+            if (!explicitShrink(items[i])) kinds[i] = _Along.rigid;
+          }
+        }
+        final remShrink = [for (final i in shrinkIdx) if (kinds[i] == _Along.shrinks) i];
+        if (remShrink.length > 1) {
+          final nonShort = [for (final i in remShrink) if (!isShort(items[i])) i];
+          if (nonShort.length == 1) {
+            final keep = nonShort.single;
+            final keepItem = items[keep];
+            final keepLeast = keepItem is Run
+                ? _longestWord(keepItem.text, t)
+                : ((_contentLeastWidth(keepItem as Node) ?? _leastWidth(keepItem)) ?? 40.0) +
+                    _pxOf(keepItem, 'margin-left') +
+                    _pxOf(keepItem, 'margin-right');
+            final others = [
+              for (var i = 0; i < items.length; i++)
+                if (i != keep) items[i],
+            ];
+            final keepHasRoom = ancRoomFit != null &&
+                (others.isEmpty ||
+                    _estimatedRigidFit(
+                      n,
+                      others,
+                      gap,
+                      maxLimit: ancRoomFit - (_padding(n) + _border(n)).h - keepLeast - gap - 4,
+                    ));
+            if (keepHasRoom) {
+              for (final i in remShrink) {
+                if (i != keep) kinds[i] = _Along.rigid;
+              }
+            }
+          } else if (nonShort.isEmpty) {
+            var keep = remShrink.first;
+            var bestLen = -1;
+            for (final i in remShrink) {
+              final len = items[i] is Run
+                  ? (items[i] as Run).text.trim().length
+                  : Emitter._textOf(items[i] as Node).trim().length;
+              if (len > bestLen) {
+                bestLen = len;
+                keep = i;
+              }
+            }
+            final keepItem = items[keep];
+            final keepLeast = keepItem is Run
+                ? _longestWord(keepItem.text, t)
+                : ((_contentLeastWidth(keepItem as Node) ?? _leastWidth(keepItem)) ?? 80.0) +
+                    _pxOf(keepItem, 'margin-left') +
+                    _pxOf(keepItem, 'margin-right');
+            final others = [
+              for (var i = 0; i < items.length; i++)
+                if (i != keep) items[i],
+            ];
+            final keepHasRoom = ancRoomFit != null &&
+                (others.isEmpty ||
+                    _estimatedRigidFit(
+                      n,
+                      others,
+                      gap,
+                      maxLimit: ancRoomFit - (_padding(n) + _border(n)).h - keepLeast - gap - 4,
+                    ));
+            if (keepHasRoom) {
+              for (final i in remShrink) {
+                if (i != keep) kinds[i] = _Along.rigid;
+              }
             }
           }
         }
@@ -1997,7 +2030,7 @@ extension _Flex on Emitter {
                         break;
                       }
                       sibEst += l + _pxOf(sn, 'margin-left') + _pxOf(sn, 'margin-right');
-                    } else if (_shortRigid(sn) && (_num(cur['flex-shrink']) ?? 1) == 0) {
+                    } else if (_shortRigid(sn)) {
                       final txt = Emitter._textOf(sn).trim();
                       final fs = px((sn.text ?? _inheritedText(sn))['font-size']) ?? 14;
                       sibEst += txt.length * fs * 0.62 + (_padding(sn) + _border(sn)).h + _pxOf(sn, 'margin-left') + _pxOf(sn, 'margin-right') + 12;
@@ -2047,50 +2080,130 @@ extension _Flex on Emitter {
       } else if (svg != null) {
         used += svg.$1 + padBor + mar;
       } else {
-        if (!_shortRigid(kn)) {
-          // Allow bounded non-fixed items up to 42 chars / 4 child elements
-          // when their conservative estimated width + child chrome still fits
-          // inside `limit`.
-          if (w != null && !w.isAuto) return false;
-          final kd = _display(kn);
-          if (_formTags.contains(kn.tag) ||
-              _embedTags.contains(kn.tag) ||
-              kd.startsWith('table') ||
-              kd == 'grid' ||
-              kd == 'inline-grid') {
-            return false;
-          }
-          final txt = Emitter._textOf(kn).trim();
-          if (txt.length > 42 || kn.elementKids.length > 4) return false;
-          final fs = px((kn.text ?? _inheritedText(kn))['font-size']) ?? 14;
-          var extraChrome = 0.0;
-          var iconEst = 0.0;
-          for (final c in kn.elementKids) {
-            if (_display(c) == 'none' || _isAbs(c)) continue;
-            if (c.tag == 'svg' || c.tag == 'img' || c.tag == 'icon') {
-              final cw = _bb(c, 'width', horizontal: true);
-              iconEst += (cw != null && cw.isPx) ? cw.px : (c.tag == 'svg' && _svgSize(c).$1 > 0 ? _svgSize(c).$1 : 24.0);
-            }
-            extraChrome += (_padding(c) + _border(c)).h + _pxOf(c, 'margin-left') + _pxOf(c, 'margin-right');
-          }
-          if ((kd == 'flex' || kd == 'inline-flex') && !_columnFlex(kn) && kn.elementKids.length > 1) {
-            extraChrome += _gap(kn['column-gap']) * (kn.elementKids.length - 1);
-          }
-          final textEst = txt.length * fs * 0.65 + iconEst + extraChrome + padBor + mar + 10;
-          final descW = _minDescendantFixedW(kn) + mar;
-          used += math.max(textEst, descW);
-        } else {
-          final txt = Emitter._textOf(kn).trim();
-          final fs = px((kn.text ?? _inheritedText(kn))['font-size']) ?? 14;
-          final iconEst = kn.elementKids.where((c) => c.tag == 'svg' || c.tag == 'img' || c.tag == 'icon').length * 24.0;
-          final textEst = txt.length * fs * 0.62 + iconEst + padBor + mar + 8;
-          final descW = _minDescendantFixedW(kn) + mar;
-          used += math.max(textEst, descW);
-        }
+        final est = _estNaturalNodeW(kn);
+        if (est == null) return false;
+        used += est + mar;
       }
       if (used > limit) return false;
     }
     return used <= limit;
+  }
+
+  /// Conservative natural border-box width of [kn] for horizontal flex-fit
+  /// estimation: measures each text run at its own font/size (summing exact
+  /// glyph advances when the face is known), sums horizontal rows/inline runs,
+  /// and takes the max across vertically stacked column/block children.
+  double? _estNaturalNodeW(Node kn, {int depth = 0}) {
+    if (depth > 4) return null;
+    final w = _bb(kn, 'width', horizontal: true);
+    final padBor = (_padding(kn) + _border(kn)).h;
+    if (w != null && w.isPx) return w.px;
+    if (w != null && !w.isAuto) return null;
+    if (kn.tag == 'svg') {
+      final sw = _svgSize(kn).$1;
+      return sw > 0 ? sw + padBor : null;
+    }
+    if (kn.tag == 'img' || kn.tag == 'icon') {
+      final nw = kn.tag == 'img' ? _natural[kn]?.$1 : (px(kn.attrs['size']) ?? 24.0);
+      return nw != null && nw <= 160 ? nw + padBor : null;
+    }
+    final kd = _display(kn);
+    if (_formTags.contains(kn.tag) ||
+        _embedTags.contains(kn.tag) ||
+        kd.startsWith('table') ||
+        kd == 'grid' ||
+        kd == 'inline-grid') {
+      return null;
+    }
+    final inFlowKids = [
+      for (final c in _inFlow(kn))
+        if (c is Node || (c as Run).text.trim().isNotEmpty) c,
+    ];
+    if (inFlowKids.length > 6) return null;
+    final t = kn.text ?? _inheritedText(kn);
+    final isHorizFlex = (kd == 'flex' || kd == 'inline-flex') && !_columnFlex(kn);
+    final allInline = !isHorizFlex && !_columnFlex(kn) && inFlowKids.every(_inlineLike);
+
+    double measureTextLine(String s, Map<String, String> st) {
+      final fs = px(st['font-size']) ?? 14;
+      final ls = st['letter-spacing'] == null || st['letter-spacing'] == 'normal' ? 0.0 : (px(st['letter-spacing']) ?? 0.0);
+      final face = _face(st);
+      var lineW = 0.0;
+      for (final cp in s.runes) {
+        final adv = face == null ? null : glyphAdvance(face.file, cp);
+        lineW += (adv == null ? fs * 0.58 : adv.$1 * fs / adv.$2) + ls;
+      }
+      return lineW + 2.0;
+    }
+
+    var contentW = 0.0;
+    if (isHorizFlex) {
+      for (final c in inFlowKids) {
+        if (c is Run) {
+          final txt = c.text.trim();
+          if (txt.length > 48) return null;
+          var best = 0.0;
+          for (final seg in txt.split('\n')) {
+            final lw = measureTextLine(seg.trim(), t);
+            if (lw > best) best = lw;
+          }
+          contentW += best;
+        } else {
+          final cn = c as Node;
+          final cw = _estNaturalNodeW(cn, depth: depth + 1);
+          if (cw == null) return null;
+          contentW += cw + _pxOf(cn, 'margin-left') + _pxOf(cn, 'margin-right');
+        }
+      }
+      if (inFlowKids.length > 1) contentW += _gap(kn['column-gap']) * (inFlowKids.length - 1);
+    } else if (allInline) {
+      var curLine = 0.0;
+      for (final c in inFlowKids) {
+        if (c is Node && c.tag == 'br') {
+          if (curLine > contentW) contentW = curLine;
+          curLine = 0;
+          continue;
+        }
+        if (c is Run) {
+          final raw = c.text;
+          if (raw.length > 56) return null;
+          final lines = raw.split('\n');
+          for (var li = 0; li < lines.length; li++) {
+            final seg = lines[li].replaceAll(RegExp(r'\s+'), ' ').trim();
+            if (seg.isNotEmpty) curLine += measureTextLine(seg, t);
+            if (li + 1 < lines.length) {
+              if (curLine > contentW) contentW = curLine;
+              curLine = 0;
+            }
+          }
+        } else {
+          final cn = c as Node;
+          final cw = _estNaturalNodeW(cn, depth: depth + 1);
+          if (cw == null) return null;
+          curLine += cw + _pxOf(cn, 'margin-left') + _pxOf(cn, 'margin-right');
+        }
+      }
+      if (curLine > contentW) contentW = curLine;
+    } else {
+      for (final c in inFlowKids) {
+        if (c is Run) {
+          final txt = c.text.trim();
+          if (txt.length > 48) return null;
+          for (final seg in txt.split('\n')) {
+            final lw = measureTextLine(seg.trim(), t);
+            if (lw > contentW) contentW = lw;
+          }
+        } else {
+          final cn = c as Node;
+          final cw = _estNaturalNodeW(cn, depth: depth + 1);
+          if (cw == null) return null;
+          final total = cw + _pxOf(cn, 'margin-left') + _pxOf(cn, 'margin-right');
+          if (total > contentW) contentW = total;
+        }
+      }
+    }
+    final descW = _minDescendantFixedW(kn);
+    return math.max(contentW + padBor, descW);
   }
 
   /// Lower bound on [k]'s minimum horizontal border-box width from explicit
