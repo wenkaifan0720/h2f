@@ -6,8 +6,8 @@
  *   (scripts/fallback-probe.ts, then scripts/fallback-table.ts), by the class of the primary face (a web face, a
  *   monospace web face, or a system family), and its weight and style.
  */
-import { readFileSync } from "node:fs";
-import { fileURLToPath } from "node:url";
+import SYSFONTS_CMAP from "./sysfonts-cmap.json" with { type: "json" };
+import SYSFALLBACK from "./sysfallback.json" with { type: "json" };
 
 /** [first, last] ranges as written in the tables: gap.length in base 36, comma-separated (gap from the range before) */
 export function encodeRanges(ranges: [number, number][], tags?: number[]): string {
@@ -44,17 +44,14 @@ function find(r: Runs, cp: number): number {
   }
   return -1;
 }
-const own = (name: string) => JSON.parse(readFileSync(fileURLToPath(new URL("./" + name, import.meta.url)), "utf8"));
-
-let cmapTable: { of: Record<string, number>; cmaps: string[] } | null = null;
+const cmapTable = SYSFONTS_CMAP as { of: Record<string, number>; cmaps: string[] };
 const decoded = new Map<number, Runs>();
 /** whether a system face (by PostScript name) has a glyph for cp; null when the table has no cmap for it */
 export function sysCoverage(ps: string): ((cp: number) => boolean) | null {
-  cmapTable ??= own("sysfonts-cmap.json");
-  const k = cmapTable!.of[ps];
+  const k = cmapTable.of[ps];
   if (k === undefined) return null;
   let r = decoded.get(k);
-  if (!r) { r = decodeRanges(cmapTable!.cmaps[k]!); decoded.set(k, r); }
+  if (!r) { r = decodeRanges(cmapTable.cmaps[k]!); decoded.set(k, r); }
   const runs = r;
   return (cp) => find(runs, cp) >= 0;
 }
@@ -63,7 +60,7 @@ type FallbackTable = { ps: string[]; classes: Record<string, string>; textClasse
 let fb: { t: FallbackTable; classes: Map<string, Runs>; textClasses: Map<string, Runs>; exceptions: Map<string, Runs> } | null = null;
 const table = () => {
   if (fb) return fb;
-  const t = own("sysfallback.json") as FallbackTable;
+  const t = SYSFALLBACK as FallbackTable;
   fb = { t, classes: new Map(Object.entries(t.classes).map(([k, v]) => [k, decodeRanges(v)])), textClasses: new Map(Object.entries(t.textClasses ?? {}).map(([k, v]) => [k, decodeRanges(v)])), exceptions: new Map(Object.entries(t.exceptions).map(([k, v]) => [k, decodeRanges(v)])) };
   return fb;
 };

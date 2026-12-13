@@ -10,11 +10,76 @@ import 'dart:isolate';
 
 import 'package:h2f/h2f.dart';
 
+const _version = '0.1.0';
+
 String get _flutter {
   final env = Platform.environment['H2F_FLUTTER'];
   if (env != null && env.isNotEmpty) return env;
   final sibling = '${File(Platform.resolvedExecutable).parent.path}/flutter';
   return File(sibling).existsSync() ? sibling : 'flutter';
+}
+
+/// Resolves the `emitter/` directory when running from a Dart source checkout
+/// (`dart run`), or returns null when running from a compiled AOT executable.
+Directory? _resolveEmitterRoot() {
+  try {
+    final uri = Isolate.resolvePackageUriSync(Uri.parse('package:h2f/h2f.dart'));
+    if (uri != null && uri.scheme == 'file') {
+      final root = File.fromUri(uri).parent.parent;
+      if (root.existsSync()) return root;
+    }
+  } catch (_) {}
+  return null;
+}
+
+/// Discovers the HTML/CSS reader executable in priority order:
+/// 1. Explicit `--reader` flag or `H2F_READER` environment variable.
+/// 2. Sibling compiled `h2f-reader` binary next to this executable (including
+///    following symlinks, e.g. `/usr/local/bin/h2f -> .../libexec/h2f/h2f`,
+///    and checking `../libexec/h2f/h2f-reader`).
+/// 3. `h2f-reader` on `PATH`.
+/// 4. Source checkout fallback (`../reader/src/cli.ts` beside `emitter/`).
+String? _resolveReaderBinary(String? explicit) {
+  if (explicit != null && explicit.trim().isNotEmpty) return explicit.trim();
+  final binName = Platform.isWindows ? 'h2f-reader.exe' : 'h2f-reader';
+  final sep = Platform.pathSeparator;
+  final dirs = <String>[];
+  void addDir(String path) {
+    if (!dirs.contains(path)) dirs.add(path);
+  }
+
+  final rawExe = File(Platform.resolvedExecutable);
+  addDir(rawExe.parent.path);
+  addDir('${rawExe.parent.parent.path}${sep}libexec${sep}h2f');
+  try {
+    final realExe = File(rawExe.resolveSymbolicLinksSync());
+    addDir(realExe.parent.path);
+    addDir('${realExe.parent.parent.path}${sep}libexec${sep}h2f');
+  } catch (_) {}
+
+  for (final d in dirs) {
+    final candidate = '$d$sep$binName';
+    if (File(candidate).existsSync()) return candidate;
+  }
+
+  final pathEnv = Platform.environment['PATH'];
+  if (pathEnv != null && pathEnv.isNotEmpty) {
+    final pathSep = Platform.isWindows ? ';' : ':';
+    for (final entry in pathEnv.split(pathSep)) {
+      if (entry.isEmpty) continue;
+      final candidate = '$entry$sep$binName';
+      if (File(candidate).existsSync()) return candidate;
+    }
+  }
+
+  final emitter = _resolveEmitterRoot();
+  if (emitter != null) {
+    final sibling = '${emitter.parent.path}${sep}reader';
+    if (Directory('$sibling${sep}node_modules').existsSync()) {
+      return '$sibling${sep}src${sep}cli.ts';
+    }
+  }
+  return null;
 }
 
 const _alwaysSkipDirs = {
@@ -66,6 +131,10 @@ Future<void> main(List<String> args) async {
   }
   if (args.first == '-h' || args.first == '--help') {
     stdout.writeln(_usage);
+    return;
+  }
+  if (args.first == '-V' || args.first == '--version') {
+    stdout.writeln('h2f $_version');
     return;
   }
   if (args.first != 'convert') {
@@ -261,7 +330,12 @@ Future<void> main(List<String> args) async {
       exitCode = 64;
       return;
     }
-    final emitterRoot = File.fromUri(Isolate.resolvePackageUriSync(Uri.parse('package:h2f/h2f.dart'))!).parent.parent;
+    final emitterRoot = _resolveEmitterRoot();
+    if (emitterRoot == null) {
+      stderr.writeln('--verify requires an h2f source checkout (`dart run bin/h2f.dart convert --verify ...`)');
+      exitCode = 64;
+      return;
+    }
     final checkArgs = [
       'run',
       '${emitterRoot.path}/bin/check_convert.dart',
@@ -277,7 +351,10 @@ Future<void> main(List<String> args) async {
       if (fontsDir != null) ...['--fonts-dir', fontsDir],
       if (harness != null) ...['--harness', harness],
     ];
-    final proc = await Process.start(Platform.resolvedExecutable, checkArgs, workingDirectory: emitterRoot.path);
+    final dartBin = RegExp(r'(^|[\\/])dart(\.exe)?$').hasMatch(Platform.resolvedExecutable)
+        ? Platform.resolvedExecutable
+        : 'dart';
+    final proc = await Process.start(dartBin, checkArgs, workingDirectory: emitterRoot.path);
     await stdout.addStream(proc.stdout);
     await stderr.addStream(proc.stderr);
     exitCode = await proc.exitCode;
@@ -313,10 +390,7 @@ Future<void> main(List<String> args) async {
   final watch = Stopwatch()..start();
   final tmp = Directory.systemTemp.createTempSync('h2f_convert_');
   try {
-    final emitter = File.fromUri(Isolate.resolvePackageUriSync(Uri.parse('package:h2f/h2f.dart'))!).parent.parent;
-    // The reader beside the emitter (h2f/reader), where its packages are installed.
-    final sibling = '${emitter.parent.path}/reader';
-    reader ??= Directory('$sibling/node_modules').existsSync() ? '$sibling/src/cli.ts' : null;
+    reader = _resolveReaderBinary(reader);
     final readerExit = await _resolveHtmlJobs(
       htmlJobs,
       extraCss: extraCss,
@@ -650,7 +724,7 @@ Future<int> _resolveHtmlJobs(
   if (htmlJobs.isEmpty) return 0;
   if (reader == null) {
     stderr.writeln(
-      '${htmlJobs.first.path}: the source reader is not set (run `bun install` in h2f/reader or set H2F_READER)',
+      '${htmlJobs.first.path}: HTML/CSS reader not found (place h2f-reader beside h2f or on PATH, run `bun install` in h2f/reader, or set H2F_READER)',
     );
     return 65;
   }
@@ -724,4 +798,5 @@ Options:
       --no-web-links      Disable external URL launcher links
       --layout <mode>     Output layout: flat (default) or modular (theme/components/screens/runtime)
       --platforms <list>  Generate preview app platforms via flutter create (e.g. web,macos)
+  -V, --version           Print h2f version
   -h, --help              Show this help''';

@@ -199,15 +199,57 @@ Converted writePackage(
   _write('$out/example/lib/main.dart', _preview(pkg, emitted.emitters));
   // As `dart format -l 120 .` in the package leaves it, so an edit to a page
   // changes its own lines only.
-  final format = Process.runSync(_dart, ['format', '-l', '120', '$out/lib', '$out/test', '$out/example/lib']);
-  if (format.exitCode != 0) throw StateError('dart format: ${format.stderr}');
+  final dartBin = _findDart();
+  if (dartBin == null) {
+    stderr.writeln('warning: dart executable not found; skipping dart format');
+  } else {
+    final format = Process.runSync(dartBin, ['format', '-l', '120', '$out/lib', '$out/test', '$out/example/lib']);
+    if (format.exitCode != 0) throw StateError('dart format: ${format.stderr}');
+  }
   return Converted(pkg, emitted, copied.length, pictures.length);
 }
 
-/// The dart that runs this, else the one on the PATH.
-String get _dart {
+/// Locates a runnable `dart` executable for `dart format`, supporting both
+/// `dart run` and standalone AOT `h2f` binaries (checking `H2F_DART`, sibling
+/// `H2F_FLUTTER`, and `PATH`). Returns null if Dart is not installed.
+String? _findDart() {
   final exe = Platform.resolvedExecutable;
-  return RegExp(r'(^|/)dart(\.exe)?$').hasMatch(exe) ? exe : 'dart';
+  if (RegExp(r'(^|[\\/])dart(\.exe)?$').hasMatch(exe)) return exe;
+
+  final dartName = Platform.isWindows ? 'dart.exe' : 'dart';
+  final flutterName = Platform.isWindows ? 'flutter.bat' : 'flutter';
+  final sep = Platform.pathSeparator;
+
+  final envDart = Platform.environment['H2F_DART'];
+  if (envDart != null && envDart.isNotEmpty && File(envDart).existsSync()) return envDart;
+
+  final envFlutter = Platform.environment['H2F_FLUTTER'];
+  if (envFlutter != null && envFlutter.isNotEmpty) {
+    final sibling = '${File(envFlutter).parent.path}$sep$dartName';
+    if (File(sibling).existsSync()) return sibling;
+  }
+
+  final pathEnv = Platform.environment['PATH'];
+  if (pathEnv != null && pathEnv.isNotEmpty) {
+    final pathSep = Platform.isWindows ? ';' : ':';
+    for (final dir in pathEnv.split(pathSep)) {
+      if (dir.isEmpty) continue;
+      final d = '$dir$sep$dartName';
+      if (File(d).existsSync()) return d;
+    }
+    for (final dir in pathEnv.split(pathSep)) {
+      if (dir.isEmpty) continue;
+      final f = '$dir$sep$flutterName';
+      if (File(f).existsSync()) {
+        try {
+          final realF = File(f).resolveSymbolicLinksSync();
+          final sibling = '${File(realF).parent.path}$sep$dartName';
+          if (File(sibling).existsSync()) return sibling;
+        } catch (_) {}
+      }
+    }
+  }
+  return null;
 }
 
 /// A package name from a folder name: lower case words joined by `_`.
