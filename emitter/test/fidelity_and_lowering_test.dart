@@ -514,4 +514,46 @@ void main() {
     expect(code, contains('for (final '));
     expect(code, contains('...['));
   });
+
+  test('R10: css_box import scan ignores string literals like Cash Balance and Latest 20 Tracks', () {
+    final code = emitPage(inBody({
+      'id': 't1',
+      'tag': 'div',
+      'style': {'display': 'block'},
+      'text': {'font-size': '16px', 'line-height': '20px', 'color': 'rgb(20, 20, 20)'},
+      'children': [
+        {'text': 'Cash Balance · Latest 20 Tracks'},
+      ],
+    }));
+    expect(code, isNot(contains("import 'package:css_box/css_box.dart';")));
+  });
+
+  test('R10: standalone display:inline img inside fixed-height parent stays in InlineFlow instead of shrinking', () {
+    final code = emitPage(inBody({
+      'id': 'hero',
+      'tag': 'div',
+      'style': {
+        'display': 'block',
+        'height': '82px',
+        'overflow-x': 'hidden',
+        'overflow-y': 'hidden',
+      },
+      'text': {'font-size': '16px', 'line-height': '22px'},
+      'children': [
+        {
+          'id': 'photo',
+          'tag': 'img',
+          'attrs': {'src': 'pic.png'},
+          'style': {
+            'display': 'inline',
+            'width': '100%',
+            'height': '140px',
+            'object-fit': 'cover',
+          },
+        },
+      ],
+    }));
+    expect(code, contains('InlineFlow('));
+    expect(code, isNot(contains('padding: const .only(bottom:')));
+  });
 }

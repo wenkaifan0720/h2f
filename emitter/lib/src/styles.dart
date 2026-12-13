@@ -213,8 +213,9 @@ class SharedStyleSheet {
     final joined = bodyParts.join('\n');
     final usesMath = joined.contains('math.min<double>(') || joined.contains('math.max<double>(');
     final usesUi = joined.contains('ImageFilter.');
-    final words = RegExp(r'[A-Z]\w*').allMatches(joined).map((m) => m[0]).toSet();
-    final usesCssBox = words.any(cssBoxNames.contains);
+    final stripped = stripDartStringsAndComments(joined);
+    final words = RegExp(r'[A-Z]\w*').allMatches(stripped).map((m) => m[0]).toSet();
+    final usesCssBox = usesCssBoxCode(joined);
     final usesStates =
         Emitter._statesUse.hasMatch(joined) ||
         joined.contains('CssState(') ||
@@ -1936,8 +1937,9 @@ class _StyleSheet {
     final usesBase64 = _emitter._images.isNotEmpty;
     final usesMath = joined.contains('math.min<double>(') || joined.contains('math.max<double>(');
     final usesUi = joined.contains('ImageFilter.');
-    final words = RegExp(r'[A-Z]\w*').allMatches(joined).map((m) => m[0]).toSet();
-    final usesCssBox = words.any(cssBoxNames.contains);
+    final stripped = stripDartStringsAndComments(joined);
+    final words = RegExp(r'[A-Z]\w*').allMatches(stripped).map((m) => m[0]).toSet();
+    final usesCssBox = usesCssBoxCode(joined);
     final usesStates =
         _emitter._motion.isNotEmpty ||
         _emitter._anims.isNotEmpty ||

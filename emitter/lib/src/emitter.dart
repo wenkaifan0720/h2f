@@ -923,7 +923,7 @@ class Emitter {
     final screenUsesUi = allParts.any((s) => s.contains('ImageFilter.'));
     final screenUsesSvg = allParts.any((s) => s.contains('SvgPicture.'));
     final screenUsesBase64 = !hasStyles && _images.isNotEmpty;
-    final screenUsesCssBox = RegExp(r'[A-Z]\w*').allMatches(allParts.join('\n')).any((m) => cssBoxNames.contains(m[0]));
+    final screenUsesCssBox = usesCssBoxCode(allParts.join('\n'));
     final rootBodyText = [...hoistedWithSize, body].join('\n');
     final bodyReadsState =
         RegExp(r'context\.(state|stateOf|isOn|keyframes)\b|CssStates\.(activate|setOwnerState)\b').hasMatch(rootBodyText) ||

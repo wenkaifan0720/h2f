@@ -187,6 +187,16 @@ extension _Text on Emitter {
           }
         }
       } else if (va == 'baseline' && k.tag == 'img' && _display(k) == 'inline') {
+        // When the containing block fixes a definite height or max-height,
+        // lowering a standalone inline <img> via `Padding(bottom: desc)` would
+        // shrink/clamp the image inside that tight box instead of letting CSS
+        // inline layout overflow past the box edge. Leave it to InlineFlow.
+        final nh = _bb(n, 'height', horizontal: false);
+        final nMaxH = parseLen(n['max-height']);
+        if ((nh != null && !nh.isAuto) ||
+            (nMaxH != null && !nMaxH.isAuto && nMaxH.keyword != 'none')) {
+          return null;
+        }
         final parentFs = px(t['font-size']) ?? 16;
         final plh = _lineHeightPx(t);
         if (parentFs > 0.5 && plh > 0.5) {
