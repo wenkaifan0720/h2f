@@ -225,12 +225,11 @@ class SharedStyleSheet {
     final usesViewport = RegExp(r'\bcontext\.[wh]\b').hasMatch(joined);
     final usesBp = RegExp(r'\.bp(?:<[^>]+>)?\(').hasMatch(joined);
     final usesTokens =
-        usedTokens.isNotEmpty ||
+        usedTokens.any((t) => RegExp('(?<![.\\w])${RegExp.escape(t)}\\b(?!\\s*:)').hasMatch(stripped)) ||
         usesDark ||
         usesViewport ||
         usesBp ||
-        joined.contains('AppTokens.') ||
-        joined.contains('AppColors.') ||
+        RegExp(r'\b(?:AppTokens|AppColors)\.').hasMatch(stripped) ||
         joined.contains('pictures(');
     final usesWidgets =
         usesCssBox ||
@@ -1952,8 +1951,15 @@ class _StyleSheet {
     final usesViewport = RegExp(r'\bcontext\.[wh]\b').hasMatch(joined);
     final usesBp = RegExp(r'\.bp(?:<[^>]+>)?\(').hasMatch(joined);
     final usesPictures = joined.contains('pictures(');
-    final usesAppVars = joined.contains('AppTokens.') || joined.contains('AppColors.');
-    final usesTokens = usedTokens.isNotEmpty || usesDark || usesViewport || usesBp || usesPictures || usesAppVars;
+    final usesAppVars = RegExp(r'\b(?:AppTokens|AppColors)\.').hasMatch(stripped);
+    final nonVarStripped = stripDartStringsAndComments(bodyParts.skip(screenVarDecls.length).join('\n'));
+    final usesTokens =
+        usedTokens.any((t) => RegExp('(?<![.\\w])${RegExp.escape(t)}\\b(?!\\s*:)').hasMatch(nonVarStripped)) ||
+        usesDark ||
+        usesViewport ||
+        usesBp ||
+        usesPictures ||
+        usesAppVars;
     final importedSharedInBody = _usedSharedStyles.any((name) => RegExp('\\b${RegExp.escape(name)}\\b').hasMatch(joined));
     final usesWidgets =
         usesCssBox ||

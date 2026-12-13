@@ -936,7 +936,8 @@ class Emitter {
         }
       }
     }
-    final screenUsesAppVars = allParts.any((s) => s.contains('AppTokens.') || s.contains('AppColors.'));
+    final appVarsRx = RegExp(r'\b(?:AppTokens|AppColors)\.');
+    final screenUsesAppVars = allParts.any(appVarsRx.hasMatch);
     final screenUsesTokens = screenTokensUsed.isNotEmpty || screenUsesAppVars;
     usesPlaceholders = allParts.any(_slotUse.hasMatch);
     final screenUsesDark = allParts.any((s) => s.contains('context.isDark'));

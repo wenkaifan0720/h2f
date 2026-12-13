@@ -498,8 +498,7 @@ class SharedComponents {
             codeOnly.contains('HtmlSelectValue('));
     final usesSharedStyles = codeOnly.contains('styles.');
     final usesTokens =
-        codeOnly.contains('AppTokens.') ||
-        codeOnly.contains('AppColors.') ||
+        RegExp(r'\b(?:AppTokens|AppColors)\.').hasMatch(codeOnly) ||
         codeOnly.contains('context.isDark') ||
         codeOnly.contains('pictures(') ||
         RegExp(r'\bcontext\.[wh]\b').hasMatch(codeOnly) ||
