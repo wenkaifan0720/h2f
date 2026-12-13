@@ -548,7 +548,11 @@ extension _Grid on Emitter {
     for (final b in page.bands) {
       if (b <= pwInt && b > bandFloor) bandFloor = b;
     }
-    var avail = bandFloor > 0 ? bandFloor.toDouble() : math.min(page.width, 360.0);
+    final baseFloor = math.min(page.width, 360.0);
+    if (bandFloor > 0 && bandFloor.toDouble() != baseFloor && _recordBoxes != null) {
+      _BoxCache._ancestors(n, _recordBoxes!.bandSensitive);
+    }
+    var avail = bandFloor > 0 ? bandFloor.toDouble() : baseFloor;
     final selfChrome = (_padding(n) + _border(n)).h + _pxOf(n, 'margin-left') + _pxOf(n, 'margin-right');
     var divisor = 1;
     for (var cur = n, p = n.parent; p != null; cur = p, p = p.parent) {

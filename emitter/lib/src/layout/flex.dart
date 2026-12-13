@@ -1336,7 +1336,12 @@ extension _Flex on Emitter {
             kinds[i] = _Along.rigid;
           }
         }
-      } else if (!knownW && !hasGrow && !hasAutoH && shrinkIdx.isNotEmpty && (n['max-width'] ?? 'none') == 'none') {
+      } else if (!knownW &&
+          !hasGrow &&
+          !hasAutoH &&
+          (!parentSqueezes || parentFitsNatural) &&
+          shrinkIdx.isNotEmpty &&
+          (n['max-width'] ?? 'none') == 'none') {
         final singleFixed = items.length == 1 &&
             items.single is Node &&
             ((_bb(items.single as Node, 'width', horizontal: true)?.isPx ?? false) ||
@@ -2126,10 +2131,11 @@ extension _Flex on Emitter {
       final fs = px(st['font-size']) ?? 14;
       final ls = st['letter-spacing'] == null || st['letter-spacing'] == 'normal' ? 0.0 : (px(st['letter-spacing']) ?? 0.0);
       final face = _face(st);
+      final bundled = face != null && !face.file.startsWith(systemFontsDir);
       var lineW = 0.0;
       for (final cp in s.runes) {
-        final adv = face == null ? null : glyphAdvance(face.file, cp);
-        lineW += (adv == null ? fs * 0.58 : adv.$1 * fs / adv.$2) + ls;
+        final adv = bundled ? glyphAdvance(face.file, cp) : null;
+        lineW += (adv == null ? fs * 1.0 : adv.$1 * fs / adv.$2) + ls;
       }
       return lineW + 2.0;
     }
@@ -2638,7 +2644,13 @@ extension _Flex on Emitter {
         if (bandFloor) {
           final bs = page.bands;
           final idx = bs.lastIndexWhere((b) => b <= page.width);
-          if (idx > 0) floorW = bs[idx].toDouble();
+          if (idx > 0) {
+            final bf = bs[idx].toDouble();
+            if (bf != floorW && _recordBoxes != null) {
+              _BoxCache._ancestors(n, _recordBoxes!.bandSensitive);
+            }
+            floorW = bf;
+          }
         }
         var avail = (floorW - pFrame) * scale - offset;
         if (cap != null) avail = math.min(avail, cap);

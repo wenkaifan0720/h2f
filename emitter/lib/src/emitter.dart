@@ -13918,6 +13918,44 @@ class _FocusStateState extends State<_FocusState> {
                   )..why = cur.why ?? peeled.why;
                 }
               }
+              // 2d) Collapse `SizedBox(width: W, height: H, child: ClipRect(child: Container(width: W, height: H, ..., child: ClipRect/ClipRRect(...))))`
+              // when the outer box has identical fixed dimensions and no extra paint/key.
+              if (cur.name == 'SizedBox' &&
+                  cur.pos.isEmpty &&
+                  cur.named['key'] == null &&
+                  cur.named['width'] != null &&
+                  cur.named['height'] != null &&
+                  cur.named.keys.every((k) => k == 'width' || k == 'height' || k == 'child') &&
+                  peeled is Call &&
+                  peeled.name == 'ClipRect' &&
+                  peeled.pos.isEmpty &&
+                  peeled.named['key'] == null &&
+                  peeled.named['clipper'] == null &&
+                  peeled.named['child'] != null) {
+                var box2 = peeled.named['child']!;
+                while (box2 is Ref && box2.call == null) {
+                  box2 = box2.body;
+                }
+                if (box2 is Call &&
+                    box2.name == 'Container' &&
+                    box2.pos.isEmpty &&
+                    box2.named['margin'] == null &&
+                    box2.named['transform'] == null &&
+                    box2.named['width'] != null &&
+                    box2.named['height'] != null &&
+                    _same(cur.named['width']!, box2.named['width']!) &&
+                    _same(cur.named['height']!, box2.named['height']!)) {
+                  var innerClip = box2.named['child'];
+                  while (innerClip is Ref && innerClip.call == null) {
+                    innerClip = innerClip.body;
+                  }
+                  if (innerClip is Call &&
+                      (innerClip.name == 'ClipRect' || innerClip.name == 'ClipRRect') &&
+                      innerClip.named['clipper'] == null) {
+                    return box2;
+                  }
+                }
+              }
               // 3) Bottom-up Container fusion.
               for (var step = 0; step < 3; step++) {
                 final next = _fuseContainer(cur, peelInlineRefs: true);

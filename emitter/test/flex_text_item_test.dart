@@ -32,7 +32,7 @@ void main() {
   test('a centred run of text', () {
     final code = emit({'align-items': 'center', 'justify-content': 'center'});
     expect(code, contains('alignment: .center,'));
-    expect(code, contains(RegExp(r'child: (?:const )?IntrinsicWidth\(')));
+    expect(code, contains(RegExp(r"child: (?:const )?Text\('NA'")));
     expect(code, isNot(contains("FlexLine(key: Key('tab')")));
   });
 

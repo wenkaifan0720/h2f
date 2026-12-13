@@ -65,6 +65,7 @@ class _BoxCache {
   final placements = <String>[];
   late final Emitter reference;
   final unsafe = <String>{};
+  final bandSensitive = <String>{};
   final hasFixedDescendant = <String>{};
   bool indexed = true;
 
@@ -180,6 +181,7 @@ class _BoxCache {
     final dirty = {...unsafe};
     final roots = <Node>{};
     final widthChanged = reference.page.width != current.page.width;
+    if (widthChanged) dirty.addAll(bandSensitive);
     void changed(Node n) {
       roots.add(n);
       _ancestors(n, dirty);
