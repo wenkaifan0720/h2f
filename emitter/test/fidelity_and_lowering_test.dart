@@ -556,4 +556,67 @@ void main() {
     expect(code, contains('InlineFlow('));
     expect(code, isNot(contains('padding: const .only(bottom:')));
   });
+
+  test('R10: flex row inside table-cell does not assume 240px room and stays shrinkable FlexLine', () {
+    final code = emitPage(inBody({
+      'id': 'tbl',
+      'tag': 'table',
+      'style': {'display': 'table', 'width': '100%'},
+      'children': [
+        {
+          'id': 'tr1',
+          'tag': 'tr',
+          'style': {'display': 'table-row'},
+          'children': [
+            {
+              'id': 'td1',
+              'tag': 'td',
+              'style': {'display': 'table-cell'},
+              'children': [
+                {
+                  'id': 'cell_flex',
+                  'tag': 'span',
+                  'style': {'display': 'flex', 'align-items': 'center', 'column-gap': '6px'},
+                  'text': {'font-size': '14px', 'line-height': '18px'},
+                  'children': [
+                    {
+                      'id': 'dot',
+                      'tag': 'span',
+                      'style': {'display': 'block', 'width': '8px', 'height': '8px'},
+                      'children': const <Object>[],
+                    },
+                    {'text': 'Station Name'},
+                  ],
+                },
+              ],
+            },
+          ],
+        },
+      ],
+    }));
+    expect(code, contains('FlexLine('));
+  });
+
+  test('R10: inline margin gap WidgetSpan uses default alignment (no computeDryBaseline crash)', () {
+    final code = emitPage(inBody({
+      'id': 'p1',
+      'tag': 'p',
+      'style': {'display': 'block'},
+      'text': {'font-size': '16px', 'line-height': '22px'},
+      'children': [
+        {
+          'id': 's1',
+          'tag': 'span',
+          'style': {'display': 'inline', 'margin-right': '6px'},
+          'text': {'font-size': '14px', 'font-weight': '700'},
+          'children': [
+            {'text': '01'},
+          ],
+        },
+        {'text': 'Roast profile'},
+      ],
+    }));
+    expect(code, contains('WidgetSpan('));
+    expect(code, isNot(contains('PlaceholderAlignment.baseline')));
+  });
 }

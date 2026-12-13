@@ -372,14 +372,7 @@ extension _Inline on Emitter {
                 if (widget != null)
                   widget
                 else if (gap != null)
-                  Call(
-                    'WidgetSpan',
-                    named: {
-                      'alignment': const Lit('PlaceholderAlignment.baseline'),
-                      'baseline': const Lit('TextBaseline.alphabetic'),
-                      'child': Call('SizedBox', named: {'width': nx(gap)}),
-                    },
-                  )
+                  Call('WidgetSpan', named: {'child': Call('SizedBox', named: {'width': nx(gap)})})
                 else
                   Call(
                     'TextSpan',

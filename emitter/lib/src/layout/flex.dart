@@ -1339,6 +1339,7 @@ extension _Flex on Emitter {
       } else if (!knownW &&
           !hasGrow &&
           !hasAutoH &&
+          !inTableCell &&
           (!parentSqueezes || parentFitsNatural) &&
           shrinkIdx.isNotEmpty &&
           (n['max-width'] ?? 'none') == 'none') {
@@ -1357,7 +1358,7 @@ extension _Flex on Emitter {
             (nBoxFit != null && nBoxFit.isPx) ? nBoxFit.px : _ancestorRoomW(n, allowRootFloor: true, bandFloor: true);
         final fitsComfortably = ancRoomFit != null &&
             !gapViewport &&
-            _estimatedRigidFit(n, items, gap, maxLimit: ancRoomFit - (_padding(n) + _border(n)).h - 8);
+            _estimatedRigidFit(n, items, gap, maxLimit: ancRoomFit - (_padding(n) + _border(n)).h - 16);
         if (fitsComfortably) {
           for (final i in shrinkIdx) {
             if (!explicitShrink(items[i])) kinds[i] = _Along.rigid;
@@ -1937,10 +1938,10 @@ extension _Flex on Emitter {
         ? _ancestorRoomW(n, allowRootFloor: true, bandFloor: true)
         : null;
     if (box != null && box.isPx) {
-      limit = box.px - (_padding(n) + _border(n)).h;
+      limit = box.px - (_padding(n) + _border(n)).h - (allFixedPx ? 0.5 : 6.0);
       if (maxLimit != null) limit = math.min(limit, maxLimit);
     } else if (ancRoom != null) {
-      limit = ancRoom - (_padding(n) + _border(n)).h;
+      limit = ancRoom - (_padding(n) + _border(n)).h - (allFixedPx ? 0.5 : 4.0);
       if (maxLimit != null) limit = math.min(limit, maxLimit);
     } else {
       final selfChrome =
@@ -2066,10 +2067,15 @@ extension _Flex on Emitter {
     var used = gap * (items.length - 1);
     for (final k in items) {
       if (k is Run) {
-        final len = k.text.trim().length;
-        if (len > 40) return false;
-        final fs = px((n.text ?? _inheritedText(n))['font-size']) ?? 14;
-        used += len * fs * 0.60;
+        final txt = k.text.trim();
+        if (txt.length > 40) return false;
+        final st = n.text ?? _inheritedText(n);
+        var best = 0.0;
+        for (final seg in txt.split('\n')) {
+          final lw = _measureEstTextLine(seg.trim(), st);
+          if (lw > best) best = lw;
+        }
+        used += best;
         if (used > limit) return false;
         continue;
       }
@@ -2090,6 +2096,35 @@ extension _Flex on Emitter {
       if (used > limit) return false;
     }
     return used <= limit;
+  }
+
+  /// Conservative single-line text width estimate honoring `text-transform`,
+  /// `letter-spacing`, bundled font glyph advances, and bold variable-font
+  /// widening (since `hmtx` holds default-weight metrics). Falls back to
+  /// `1.0 * fontSize` for unbundled/system fonts so Flutter tests (Ahem) and
+  /// cross-OS fallbacks never overflow a lowered `Row`.
+  double _measureEstTextLine(String raw, Map<String, String> st) {
+    final s = switch (st['text-transform']) {
+      'uppercase' => raw.toUpperCase(),
+      'lowercase' => raw.toLowerCase(),
+      'capitalize' => raw.replaceAllMapped(RegExp(r'\b[a-z]'), (m) => m[0]!.toUpperCase()),
+      _ => raw,
+    };
+    final fs = px(st['font-size']) ?? 14;
+    final ls =
+        st['letter-spacing'] == null || st['letter-spacing'] == 'normal' ? 0.0 : (px(st['letter-spacing']) ?? 0.0);
+    final face = _face(st);
+    final bundled = face != null && !face.file.startsWith(systemFontsDir);
+    final weight = parseFontWeight(st['font-weight'] ?? '400');
+    final boldScale = (bundled && face.variable && weight > 450)
+        ? 1.0 + ((weight - 400) / 500.0) * 0.14
+        : 1.04;
+    var lineW = 0.0;
+    for (final cp in s.runes) {
+      final adv = bundled ? glyphAdvance(face.file, cp) : null;
+      lineW += (adv == null ? fs * 1.0 : adv.$1 * fs / adv.$2 * boldScale) + ls;
+    }
+    return lineW + 4.0;
   }
 
   /// Conservative natural border-box width of [kn] for horizontal flex-fit
@@ -2127,18 +2162,7 @@ extension _Flex on Emitter {
     final isHorizFlex = (kd == 'flex' || kd == 'inline-flex') && !_columnFlex(kn);
     final allInline = !isHorizFlex && !_columnFlex(kn) && inFlowKids.every(_inlineLike);
 
-    double measureTextLine(String s, Map<String, String> st) {
-      final fs = px(st['font-size']) ?? 14;
-      final ls = st['letter-spacing'] == null || st['letter-spacing'] == 'normal' ? 0.0 : (px(st['letter-spacing']) ?? 0.0);
-      final face = _face(st);
-      final bundled = face != null && !face.file.startsWith(systemFontsDir);
-      var lineW = 0.0;
-      for (final cp in s.runes) {
-        final adv = bundled ? glyphAdvance(face.file, cp) : null;
-        lineW += (adv == null ? fs * 1.0 : adv.$1 * fs / adv.$2) + ls;
-      }
-      return lineW + 2.0;
-    }
+    double measureTextLine(String s, Map<String, String> st) => _measureEstTextLine(s, st);
 
     var contentW = 0.0;
     if (isHorizFlex) {
