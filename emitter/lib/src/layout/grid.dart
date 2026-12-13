@@ -233,9 +233,9 @@ extension _Grid on Emitter {
       final availW = _gridMinAvailW(n);
       for (final c in items) {
         if (_leastZero(c, row: true)) continue;
-        final least = _leastWidth(c);
+        final least = _leastWidth(c) ?? _minContentFloor(c);
         final marginH = _pxOf(c, 'margin-left') + _pxOf(c, 'margin-right');
-        if (least != null && least + marginH > availW - 2.0) {
+        if (least + marginH > availW - 2.0) {
           return no('1fr item min-content exceeds column');
         }
       }
@@ -968,6 +968,9 @@ extension _Grid on Emitter {
       final ch = _bb(c, 'height', horizontal: false);
       final statedH = (ch != null && ch.isFixed) || (c.tag == 'svg' && ch == null && _svgAttrSize(c, attrsOnly: true).$2 != null);
       final cw = _bb(c, 'width', horizontal: true);
+      final cMaxW = _bb(c, 'max-width', horizontal: true);
+      final hasShareMaxW = cMaxW != null && cMaxW.keyword == null && cMaxW.share != null && !cMaxW.viewport;
+      final hasBoundedMaxW = (cMaxW != null && cMaxW.isFixed) || hasShareMaxW;
       final statedW = (cw != null && cw.isFixed) || (c.tag == 'svg' && cw == null && _svgAttrSize(c, attrsOnly: true).$1 != null);
       final js = c['justify-self'];
       final ownJ = (js == null || js == 'auto') ? (ji ?? 'stretch') : js;
@@ -982,7 +985,8 @@ extension _Grid on Emitter {
           ? (_borderBox(c) ? ch.px * ratio : math.max(0.0, ch.px - (_padding(c) + _border(c)).v) * ratio + (_padding(c) + _border(c)).h)
           : null;
       final effectiveFixedW = (cw != null && cw.isPx) ? cw.px : transferredW;
-      final fixedWJustify = alignJustify && tightW && (statedW || transferredW != null) && !explicitJustify;
+      final fixedWJustify =
+          alignJustify && tightW && (statedW || transferredW != null || hasBoundedMaxW) && !explicitJustify;
       final needsJustifyAlign = explicitJustify || fixedWJustify;
       final nonStretchedInStretch = crossAlignInStretchedRow != null && crossAlignInStretchedRow != 'CrossAxisAlignment.stretch';
       final itemTightH = tightH && !statedH && !nonStretchedInStretch;
@@ -1002,7 +1006,8 @@ extension _Grid on Emitter {
           Parent.row,
           tightW: tightW && !wrapAlign && !needsJustifyAlign && !overflowsTrack,
           tightH: itemTightH,
-          fillW: tightW && wrapAlign && !needsJustifyAlign && !overflowsTrack,
+          fillW: (tightW && wrapAlign && !needsJustifyAlign && !overflowsTrack) ||
+              (tightW && hasBoundedMaxW && !statedW && transferredW == null && !explicitJustify && !overflowsTrack),
         ),
       );
       if (wrapAlign || needsJustifyAlign || overflowsTrack) {
@@ -1028,7 +1033,7 @@ extension _Grid on Emitter {
           ('bottom', 'Center') => 'Alignment.bottomCenter',
           _ => 'Alignment.$vAlign$hAlign',
         };
-        if (needsJustifyAlign && !statedW && transferredW == null && !_contentWide(child)) {
+        if (needsJustifyAlign && !statedW && !hasBoundedMaxW && transferredW == null && !_contentWide(child)) {
           child = Emitter._wrapInsideSticky(child, (inner) => Call('IntrinsicWidth', named: {'child': inner}));
         }
         child = Emitter._wrapInsideSticky(
@@ -1388,6 +1393,18 @@ extension _Grid on Emitter {
       n['grid-template-rows'],
       positioned: true,
     );
+    // CSS Grid §9.1 / CSS 2.1 §10.3.7: an out-of-flow grid child with no
+    // explicit grid lines and all-auto insets sits at its static position
+    // inside the grid's content box (offset by `pad`), whereas `Tracks`
+    // anchors auto-line positioned cells at the grid's padding edge.
+    if (column == null &&
+        columnEnd == null &&
+        row == null &&
+        rowEnd == null &&
+        !pad.isZero &&
+        sides.every((s) => (a[s] ?? 'auto') == 'auto')) {
+      return false;
+    }
     final wider = (column == null && pad.l != 0) || (columnEnd == null && pad.r != 0);
     final taller = (row == null && pad.t != 0) || (rowEnd == null && pad.b != 0);
     const across = [
@@ -1494,8 +1511,10 @@ extension _Grid on Emitter {
     double mpx(Len? l) => l == null || l.keyword != null ? 0 : l.px;
     final marginE = Edges(mpx(ml), mpx(mt), mpx(mr), mpx(mb));
     final autoM = [ml, mt, mr, mb].map((l) => l?.isAuto ?? false).toList();
-    X? px1(Len? l) => l != null && l.isFixed ? _lenX(l) : null;
-    X? share(Len? l) => l != null && l.keyword == null && l.share != null && l.px == 0 ? nx(l.share!) : null;
+    X? px1(Len? l) => l != null && l.isFixed
+        ? _lenX(l)
+        : (l != null && l.keyword == null && l.share != null && !l.viewport && l.px != 0 ? nx(l.px) : null);
+    X? share(Len? l) => l != null && l.keyword == null && l.share != null && !l.viewport ? nx(l.share!) : null;
     if (c.tag == 'svg') {
       final (aw, ah) = _svgAttrSize(c, attrsOnly: true);
       if (c['width'] == null) sw ??= aw == null ? null : Len(aw);
@@ -1533,7 +1552,9 @@ extension _Grid on Emitter {
         'height': px1(sh),
         'heightFraction': share(sh),
         'minWidth': px1(minW),
+        'minWidthFraction': share(minW),
         'maxWidth': px1(maxW),
+        'maxWidthFraction': share(maxW),
         'minHeight': px1(minH),
         'maxHeight': px1(maxH),
         'clips': _clips(c) ? const Lit('true') : null,

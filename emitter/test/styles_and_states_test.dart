@@ -3065,7 +3065,7 @@ void main() {
       expect(screen, contains('BoxConstraints(minHeight: context.h)'));
       expect(screen, contains('alignment: .topCenter'));
       expect(screen, contains('BoxConstraints(maxWidth: 560)'));
-      expect(screen, contains('width: double.infinity'));
+      expect(screen, contains('widthFactor: 1'));
 
       // 3. Native slider & select fidelity.
       expect(screen, contains('solidThumb: true'));

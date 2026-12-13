@@ -1212,7 +1212,12 @@ extension _Flex on Emitter {
     if (options.referenceOnly && align == 'CrossAxisAlignment.baseline') return no('items aligned on their baselines');
     if (_rtl(n)) return no('right to left');
     if (_childShares(n)) return no('an item with a percentage margin or padding');
-    if (options.referenceOnly && _baselineUsed(n)) {
+    if (_baselineUsed(n) &&
+        (options.referenceOnly ||
+            (kids.length >= 2 &&
+                kids.first is Node &&
+                align != 'CrossAxisAlignment.baseline' &&
+                Emitter._textOf(kids.first as Node).trim().isEmpty))) {
       return no('its first baseline is used, and a Row stands on its highest item');
     }
     final overX = n['overflow-x'] ?? n['overflow'];
@@ -2525,7 +2530,6 @@ extension _Flex on Emitter {
                 pd == 'grid' &&
                 ((gtc == 'none' || gtc == 'auto') &&
                         ((p['grid-auto-flow'] ?? 'row').startsWith('row') || p['grid-auto-flow'] == 'dense') ||
-                    _Grid._plainGridTracks(gtc, allowSingle: true) != null ||
                     _definiteLayoutColumns(gtc)));
         if (!gridOk) return false;
         final js = _bare(c['justify-self']) ?? _bare(p['justify-items']);
@@ -2839,9 +2843,17 @@ extension _Flex on Emitter {
       final hasFixedH = _bb(cur, 'height', horizontal: false)?.isFixed ?? false;
       final maxW = _bb(cur, 'max-width', horizontal: true);
       final fixedW = !isRoot ? _bb(cur, 'width', horizontal: true) : null;
-      final narrowW = (maxW != null && maxW.isPx) || (fixedW != null && fixedW.isPx);
+      final narrowW = (maxW != null && (maxW.isPx || maxW.share != null)) || (fixedW != null && fixedW.isPx);
       if (narrowW && !hasFixedH && !_unbreakable(cur) && Emitter._textOf(cur).trim().isNotEmpty) {
         return true;
+      }
+      // `LineBox` computes `computeMaxIntrinsicHeight` in float64 with
+      // `baseline = null`, while `performLayout` reads Skia float32 metrics
+      // and baselines; the ~1e-5 px discrepancy overflows a stock `Column`
+      // handed a tight height by `IntrinsicHeight`.
+      if (!hasFixedH && cur.text != null) {
+        final lh = _lineHeightPx(cur.text!);
+        if ((lh - lh.roundToDouble()).abs() >= 0.15) return true;
       }
       if (hasFixedH) return false;
       for (final k in _inFlow(cur)) {
@@ -2903,6 +2915,65 @@ extension _Flex on Emitter {
       final g = parseLen(n['column-gap']);
       if (g != null && g.keyword == null && !g.isPx) return null;
       least += (g == null || g.keyword != null ? 0 : g.px) * (count - 1);
+    }
+    return least + (_padding(n) + _border(n)).h;
+  }
+
+  /// Conservative lower bound on [n]'s CSS min-content width that still
+  /// traverses `<form>`/`<fieldset>`/`nowrap` subtrees (treating replaced,
+  /// form, and horizontally clipped subtrees as 0 so it never over-estimates).
+  double _minContentFloor(Node n, {bool flexOrGridItem = false}) {
+    if (_display(n) == 'none' || _isAbs(n)) return 0;
+    final ox = n['overflow-x'] ?? n['overflow'];
+    if (ox != null &&
+        ox != 'visible' &&
+        (flexOrGridItem || n['text-overflow'] == 'ellipsis' || (_bb(n, 'width', horizontal: true)?.isPx ?? false))) {
+      return (_padding(n) + _border(n)).h;
+    }
+    final w = _bb(n, 'width', horizontal: true);
+    if (w != null && w.isPx) return w.px;
+    if (n.tag == 'svg') return _svgAttrSize(n, attrsOnly: true).$1 ?? 0;
+    if (_pictureTags.contains(n.tag) || _formTags.contains(n.tag) || _embedTags.contains(n.tag)) {
+      return (_padding(n) + _border(n)).h;
+    }
+    final t = n.text ?? _inheritedText(n);
+    final ws = t['white-space'] ?? 'normal';
+    if (ws == 'nowrap' || ws == 'pre' || t['text-wrap-mode'] == 'nowrap') {
+      final txt = Emitter._textOf(n).trim();
+      if (txt.isEmpty) return (_padding(n) + _border(n)).h;
+      final face = _face(t);
+      final size = px(t['font-size']) ?? 14;
+      final spacing = px(t['letter-spacing']) ?? 0;
+      var total = 0.0;
+      for (final cp in txt.runes) {
+        final adv = face == null ? null : glyphAdvance(face.file, cp);
+        total += (adv == null ? size * 0.55 : adv.$1 * size / adv.$2) + spacing;
+      }
+      return total + (_padding(n) + _border(n)).h;
+    }
+    final d = _display(n);
+    final side =
+        (d == 'flex' || d == 'inline-flex') &&
+        (n['flex-direction'] ?? 'row').startsWith('row') &&
+        (n['flex-wrap'] ?? 'nowrap') == 'nowrap';
+    final childIsItem = d == 'flex' || d == 'inline-flex' || d == 'grid' || d == 'inline-grid';
+    var least = 0.0;
+    var count = 0;
+    for (final k in _inFlow(n)) {
+      double kw;
+      if (k is Run) {
+        if (k.text.trim().isEmpty) continue;
+        kw = _longestWord(k.text, t);
+      } else {
+        final kn = k as Node;
+        kw = _minContentFloor(kn, flexOrGridItem: childIsItem) + _pxOf(kn, 'margin-left') + _pxOf(kn, 'margin-right');
+      }
+      count++;
+      least = side ? least + kw : math.max(least, kw);
+    }
+    if (side && count > 1) {
+      final g = parseLen(n['column-gap']);
+      if (g != null && g.isPx) least += g.px * (count - 1);
     }
     return least + (_padding(n) + _border(n)).h;
   }

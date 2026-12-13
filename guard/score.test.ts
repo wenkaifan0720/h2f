@@ -104,3 +104,63 @@ test("a 10x10 wrong patch fails although the full-frame mean is under 2; text-ed
     rmSync(dir, { recursive: true, force: true });
   }
 });
+
+test("non-cascading metrics isolate root failures from carried parent/sibling shifts", () => {
+  const dir = mkdtempSync(join(tmpdir(), "h2f-noncascade-"));
+  const put = (file: string, data: string) => writeFileSync(join(dir, file), data);
+  try {
+    put("page.json", JSON.stringify({
+      root: {
+        id: "e0",
+        tag: "div",
+        style: { display: "block" },
+        children: [
+          { id: "e1", tag: "div", style: { display: "block" }, children: [{ text: "Header" }] },
+          {
+            id: "e2",
+            tag: "div",
+            style: { display: "block" },
+            children: [
+              { id: "e3", tag: "p", style: { display: "block" }, children: [{ text: "Body" }] },
+            ],
+          },
+          { id: "e4", tag: "div", style: { display: "block" }, children: [{ text: "Footer" }] },
+        ],
+      },
+    }));
+    // e1 is +5px taller on Flutter; e2, e3, e4 all have exact own sizes and relative positions,
+    // shifted down +5px purely by e1 (e0 also grows +5px).
+    put("boxes.chrome.390.json", JSON.stringify({
+      boxes: {
+        e0: [0, 0, 390, 100],
+        e1: [0, 0, 390, 20],
+        e2: [0, 20, 390, 40],
+        e3: [10, 30, 370, 20],
+        e4: [0, 60, 390, 40],
+      },
+    }));
+    put("boxes.flutter.390.json", JSON.stringify({
+      boxes: {
+        e0: [0, 0, 390, 105],
+        e1: [0, 0, 390, 25],
+        e2: [0, 25, 390, 40],
+        e3: [10, 35, 370, 20],
+        e4: [0, 65, 390, 40],
+      },
+    }));
+    const s = scoreWidth(dir, 390, 2, false, pageInfo(dir)).score;
+    expect(s.status).toBe("scored");
+    if (s.status === "scored") {
+      expect(s.ok).toBe(0);
+      expect(s.edges_ok).toBe(0);
+      // e2 & e4 are carried: sibling, e3 is carried: parent; only e0 (root/frame) and e1 (text height) are root fails.
+      expect(s.carried_fails).toBe(3);
+      expect(s.root_fails).toBe(2);
+      expect(s.size_ok_count).toBe(3);
+      expect(s.size_ok).toBe(0.6);
+      expect(s.own_edges_ok).toBe(0.6);
+    }
+  } finally {
+    rmSync(dir, { recursive: true, force: true });
+  }
+});

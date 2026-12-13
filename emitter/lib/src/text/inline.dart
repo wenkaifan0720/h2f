@@ -164,6 +164,23 @@ extension _Inline on Emitter {
       final paint = bg != null && bg != 'transparent' && bg != 'rgba(0, 0, 0, 0)';
       final border = bor.isZero ? null : _borderX(kn, bor, rounded);
       final opacity = double.tryParse(kn['opacity'] ?? '');
+      // CSS 2.1 §9.4.3: relatively positioned inline boxes shift visually
+      // (and in boxRects) by `left`/`right` and `top`/`bottom` without
+      // affecting line-box layout.
+      var relDx = 0.0;
+      var relDy = 0.0;
+      var relShare = 0.0;
+      if (kn['position'] == 'relative') {
+        final left = parseLen(kn['left']), right = parseLen(kn['right']);
+        if (left != null && left.keyword == null) {
+          relDx = left.px;
+          relShare = left.share ?? 0.0;
+        } else if (right != null && right.keyword == null) {
+          relDx = -right.px;
+          relShare = -(right.share ?? 0.0);
+        }
+        relDy = _offset(kn, 'top', 'bottom');
+      }
       out.add(
         Call(
           'InlineBox',
@@ -183,6 +200,8 @@ extension _Inline on Emitter {
                   )
                 : null,
             'opacity': opacity == null || opacity == 1 ? null : nx(opacity),
+            'offset': relDx == 0 && relDy == 0 ? null : Call('Offset', pos: [nx(relDx), nx(relDy)]),
+            'offsetShare': relShare == 0 ? null : nx(relShare),
             'children': ListX(_inlineNodes(kn.kids, kt, kStyle, kFont, emoji, spaces, kn)),
           },
         )..sourceNode = kn,
@@ -307,7 +326,12 @@ extension _Inline on Emitter {
   /// system faces over their raw table metrics (e.g. 13px Courier is 15px tall).
   static bool _tallerOnMac(String file) {
     final name = file.split('/').last;
-    return name == 'Times.ttc' || name == 'Helvetica.ttc' || name == 'Courier.ttc';
+    return name == 'Times.ttc' ||
+        name == 'Helvetica.ttc' ||
+        name == 'Courier.ttc' ||
+        name.startsWith('Times-') ||
+        name.startsWith('Helvetica-') ||
+        name.startsWith('Courier-');
   }
 
   double _lineHeightPx(Map<String, String> t) {
@@ -444,9 +468,20 @@ extension _Inline on Emitter {
   String _family(String? v) {
     final names = (v ?? '').split(',').map((s) => s.trim().replaceAll('"', '').replaceAll("'", '')).toList();
     final have = page.fonts.map((f) => f.family).toSet();
+    final byLower = {for (final f in have) f.toLowerCase(): f};
     for (final f in names) {
       if (have.contains(f)) return f;
+      final lo = f.toLowerCase();
+      if (byLower[lo] case final matched?) return matched;
+      if (genericFontAliases[lo] case final alias?) {
+        if (have.contains(alias)) return alias;
+        if (byLower[alias.toLowerCase()] case final matched?) return matched;
+      }
     }
+    // CSS Fonts 4 §5.2 step 5: when none of the listed families (nor any
+    // generic fallback) exists in the page's loaded/system faces, Chrome on
+    // macOS falls back to its standard default font (`Times`).
+    if (byLower['times'] case final fallback?) return fallback;
     return names.firstWhere((s) => s.isNotEmpty, orElse: () => have.isEmpty ? 'sans-serif' : have.first);
   }
 

@@ -525,4 +525,392 @@ void main() {
       expect(code, contains('12/05/2026'));
     });
   });
+
+  group('Sprint 4 long-tail CSS fidelity fixes', () {
+    test('CSS Tables 3: emits <colgroup>/<col> TableBand, TableBox(fixed: true), and <caption> margins', () {
+      final code = _emit(
+        {
+          'id': 'root',
+          'tag': 'body',
+          'style': {'display': 'block'},
+          'children': [
+            {
+              'id': 'tbl',
+              'tag': 'table',
+              'style': {'display': 'table', 'width': '100%', 'table-layout': 'fixed'},
+              'children': [
+                {
+                  'id': 'cap',
+                  'tag': 'caption',
+                  'style': {'display': 'table-caption', 'margin-bottom': '12px'},
+                  'children': [{'text': 'Quarterly Ledger'}],
+                },
+                {
+                  'id': 'cg',
+                  'tag': 'colgroup',
+                  'style': {'display': 'table-column-group'},
+                  'children': [
+                    {'id': 'c1', 'tag': 'col', 'style': {'display': 'table-column', 'width': '96px'}},
+                    {'id': 'c2', 'tag': 'col', 'attrs': {'span': '2'}, 'style': {'display': 'table-column', 'width': '25%'}},
+                  ],
+                },
+                {
+                  'id': 'tb',
+                  'tag': 'tbody',
+                  'style': {'display': 'table-row-group'},
+                  'children': [
+                    {
+                      'id': 'r1',
+                      'tag': 'tr',
+                      'style': {'display': 'table-row'},
+                      'children': [
+                        {'id': 'd1', 'tag': 'td', 'style': {'display': 'table-cell'}, 'children': [{'text': 'A'}]},
+                        {'id': 'd2', 'tag': 'td', 'style': {'display': 'table-cell'}, 'children': [{'text': 'B'}]},
+                        {'id': 'd3', 'tag': 'td', 'style': {'display': 'table-cell'}, 'children': [{'text': 'C'}]},
+                      ],
+                    },
+                  ],
+                },
+              ],
+            },
+          ],
+        },
+        referenceOnly: false,
+      );
+      expect(code, contains('TableBox('));
+      expect(code, contains('fixed: true'));
+      expect(code, contains('TableBand('));
+      expect(code, contains('width: 96'));
+      expect(code, contains('widthFactor: 0.25'));
+      expect(code, contains('bottom: 12'));
+    });
+
+    test('CSS Tables 3 §8.2: auto-layout multi-column width:100% table with unsized columns uses TableBox', () {
+      final code = _emit(
+        {
+          'id': 'root',
+          'tag': 'body',
+          'style': {'display': 'block'},
+          'children': [
+            {
+              'id': 'tbl',
+              'tag': 'table',
+              'style': {'display': 'table', 'width': '100%', 'table-layout': 'auto'},
+              'children': [
+                {
+                  'id': 'r1',
+                  'tag': 'tr',
+                  'style': {'display': 'table-row'},
+                  'children': [
+                    {'id': 'd1', 'tag': 'td', 'style': {'display': 'table-cell'}, 'children': [{'text': 'Item'}]},
+                    {'id': 'd2', 'tag': 'td', 'style': {'display': 'table-cell'}, 'children': [{'text': 'Value'}]},
+                  ],
+                },
+              ],
+            },
+          ],
+        },
+        referenceOnly: false,
+      );
+      expect(code, contains('TableBox('));
+    });
+
+    test('CSS Fonts 4 §5.2: resolves system-ui/-apple-system to loaded .SF NS and omits emoji fallback on bare arrow', () {
+      final page = Page.fromJson(
+        {
+          'viewport': {'width': 390, 'height': 844},
+          'fonts': [
+            {'family': '.SF NS', 'file': '/System/Library/Fonts/SFNS.ttf', 'weight': '1 1000', 'style': 'normal'},
+          ],
+          'root': {
+            'id': 'root',
+            'tag': 'body',
+            'style': {'display': 'block'},
+            'children': [
+              {
+                'id': 's1',
+                'tag': 'span',
+                'style': {'display': 'block', 'font-size': '12px', 'font-weight': '600'},
+                'text': {
+                  'font-family': '-apple-system, BlinkMacSystemFont, Inter, system-ui, sans-serif',
+                  'font-size': '12px',
+                  'font-weight': '600',
+                  'line-height': 'normal',
+                  'color': 'rgb(0, 0, 0)',
+                },
+                'children': [{'text': 'Inspect \u2192'}],
+              },
+            ],
+          },
+        },
+        id: 'sfns_test',
+      );
+      final tokens = Tokens();
+      final em = Emitter(page, tokens, options: const Options(referenceOnly: false, plain: true, keys: false));
+      em.lower();
+      em.render();
+      tokens.frozen = true;
+      final code = em.render();
+      expect(code, contains("fontFamily: '.SF NS'"));
+      expect(code, isNot(contains("fontFamily: 'Helvetica'")));
+      expect(code, isNot(contains('Apple Color Emoji')));
+    });
+
+    test('CSS 2.1 §9.4.3: relative-positioned inline span emits InlineBox offset', () {
+      final code = _emit(
+        {
+          'id': 'root',
+          'tag': 'p',
+          'style': {'display': 'block'},
+          'text': {'font-size': '16px', 'line-height': '24px', 'color': 'rgb(0, 0, 0)'},
+          'children': [
+            {'text': 'Note'},
+            {
+              'id': 'sup1',
+              'tag': 'sup',
+              'style': {'display': 'inline', 'position': 'relative', 'top': '-6px', 'font-size': '11px'},
+              'text': {'font-size': '11px', 'line-height': '16px', 'color': 'rgb(0, 0, 0)'},
+              'children': [{'text': '1'}],
+            },
+          ],
+        },
+        referenceOnly: false,
+      );
+      expect(code, contains('InlineBox('));
+      expect(code, contains('offset: Offset(0, -6'));
+    });
+
+    test('CSS Sizing 3 / Grid 2: calc(50% - 10px) max-width emits FractionalConstraints and TrackCell maxWidthFraction', () {
+      final code = _emit(
+        {
+          'id': 'root',
+          'tag': 'body',
+          'style': {'display': 'block'},
+          'children': [
+            {
+              'id': 'blk',
+              'tag': 'div',
+              'style': {'display': 'block', 'max-width': 'calc(50% - 10px)'},
+              'children': [{'text': 'Half'}],
+            },
+            {
+              'id': 'grd',
+              'tag': 'div',
+              'style': {'display': 'grid', 'grid-template-columns': '1fr'},
+              'children': [
+                {
+                  'id': 'cell',
+                  'tag': 'div',
+                  'style': {'display': 'block', 'max-width': 'calc(50% - 10px)'},
+                  'children': [{'text': 'GridHalf'}],
+                },
+              ],
+            },
+          ],
+        },
+        referenceOnly: false,
+      );
+      expect(code, contains('crossMax: -10'));
+      expect(code, contains('crossMaxFraction: 0.5'));
+      expect(code, contains('maxWidthFraction: 0.5'));
+      expect(code, contains('maxWidth: -10'));
+    });
+
+    test('CSS Sizing 3: ConstrainedBox max-width uses FractionallySizedBox instead of double.infinity', () {
+      final code = _emit(
+        {
+          'id': 'root',
+          'tag': 'body',
+          'style': {'display': 'block'},
+          'children': [
+            {
+              'id': 'card',
+              'tag': 'div',
+              'style': {'display': 'block', 'max-width': '640px'},
+              'children': [{'text': 'Bounded paragraph text'}],
+            },
+          ],
+        },
+        referenceOnly: false,
+      );
+      expect(code, contains('maxWidth: 640'));
+      expect(code, contains('FractionallySizedBox('));
+      expect(code, isNot(contains('SizedBox(width: double.infinity')));
+    });
+
+    test('CSS Grid 2: auto grid track does not falsely promote wrapping flex child to plain Wrap with spacing', () {
+      final code = _emit(
+        {
+          'id': 'root',
+          'tag': 'div',
+          'style': {'display': 'grid', 'grid-template-columns': 'auto 1fr'},
+          'children': [
+            {
+              'id': 'fx',
+              'tag': 'div',
+              'style': {'display': 'flex', 'flex-wrap': 'wrap', 'column-gap': '20px'},
+              'children': [
+                {'id': 'a', 'tag': 'span', 'style': {'display': 'inline-block'}, 'children': [{'text': 'One'}]},
+                {'id': 'b', 'tag': 'span', 'style': {'display': 'inline-block'}, 'children': [{'text': 'Two'}]},
+              ],
+            },
+            {'id': 'c', 'tag': 'div', 'style': {'display': 'block'}, 'children': [{'text': 'Right'}]},
+          ],
+        },
+        referenceOnly: false,
+      );
+      expect(code, contains('FlexLine('));
+      expect(code, isNot(contains('Wrap(')));
+    });
+
+    test('CSS Flexbox §9.9: baseline-aligned inline-flex with empty ::before bar keeps FlexLine', () {
+      final code = _emit(
+        {
+          'id': 'root',
+          'tag': 'p',
+          'style': {'display': 'block'},
+          'text': {'font-size': '16px', 'line-height': '24px', 'color': 'rgb(0, 0, 0)'},
+          'children': [
+            {'text': 'Intro '},
+            {
+              'id': 'tag1',
+              'tag': 'span',
+              'style': {'display': 'inline-flex', 'align-items': 'center', 'column-gap': '6px'},
+              'children': [
+                {
+                  'id': 'bar',
+                  'tag': 'span',
+                  'style': {'display': 'block', 'width': '16px', 'height': '2px', 'background-color': 'rgb(0, 0, 0)'},
+                  'children': const [],
+                },
+                {'text': 'Chapter 1'},
+              ],
+            },
+          ],
+        },
+        referenceOnly: false,
+      );
+      expect(code, contains('FlexLine('));
+    });
+
+    test('CSS Line Height: fractional nowrap label and multi-line <pre> emit LineBox', () {
+      final code = _emit(
+        {
+          'id': 'root',
+          'tag': 'body',
+          'style': {'display': 'block'},
+          'children': [
+            {
+              'id': 'lbl',
+              'tag': 'span',
+              'style': {'display': 'block', 'white-space': 'nowrap', 'font-size': '12px', 'line-height': '14.4px'},
+              'text': {'font-size': '12px', 'line-height': '14.4px', 'white-space': 'nowrap', 'color': 'rgb(0, 0, 0)'},
+              'children': [{'text': 'Rent & home'}],
+            },
+            {
+              'id': 'codeblk',
+              'tag': 'pre',
+              'style': {'display': 'block', 'white-space': 'pre', 'font-size': '13px', 'line-height': '22.75px'},
+              'text': {'font-size': '13px', 'line-height': '22.75px', 'white-space': 'pre', 'color': 'rgb(0, 0, 0)'},
+              'children': [{'text': 'line 1\nline 2\nline 3'}],
+            },
+          ],
+        },
+        referenceOnly: false,
+      );
+      expect(code, contains('lineHeight: 14.4'));
+      expect(code, contains('lineHeight: 22.75'));
+    });
+
+    test('HTML temporal input includes Blink UA 2px vertical padding on auto height', () {
+      final code = _emit(
+        {
+          'id': 'root',
+          'tag': 'body',
+          'style': {'display': 'block'},
+          'children': [
+            {
+              'id': 'd1',
+              'tag': 'input',
+              'attrs': {'type': 'date'},
+              'control': {'kind': 'date', 'value': '2026-12-05'},
+              'style': {
+                'display': 'block',
+                'width': '180px',
+                'box-sizing': 'border-box',
+                'padding-top': '10px',
+                'padding-bottom': '10px',
+                'border-top-width': '1px',
+                'border-bottom-width': '1px',
+                'border-top-style': 'solid',
+                'border-bottom-style': 'solid',
+                'font-size': '14px',
+                'line-height': '21px',
+              },
+              'text': {'font-size': '14px', 'line-height': '21px', 'color': 'rgb(0, 0, 0)'},
+            },
+          ],
+        },
+        referenceOnly: false,
+      );
+      // 10px CSS padding + 1px Blink datetime-edit vertical padding each side = 11px vertical padding.
+      expect(code, contains('vertical: 11'));
+    });
+
+    test('Fixed-height flex column with zero slack for fractional text height wraps in OverflowBox to prevent Column float overflow', () {
+      final code = _emit(
+        {
+          'id': 'root',
+          'tag': 'div',
+          'style': {'display': 'flex', 'flex-direction': 'column', 'height': '22.4px'},
+          'children': [
+            {
+              'id': 't1',
+              'tag': 'span',
+              'style': {'display': 'block', 'white-space': 'nowrap', 'font-size': '16px', 'line-height': '22.4px'},
+              'text': {'font-size': '16px', 'line-height': '22.4px', 'white-space': 'nowrap', 'color': 'rgb(0, 0, 0)'},
+              'children': [{'text': 'Tight'}],
+            },
+          ],
+        },
+        referenceOnly: false,
+      );
+      expect(code, contains('OverflowBox('));
+    });
+
+    test('Stretched flex row with fractional line-height text child skips IntrinsicHeight to avoid LineBox float overflow', () {
+      final code = _emit(
+        {
+          'id': 'root',
+          'tag': 'div',
+          'style': {'display': 'flex', 'align-items': 'stretch', 'width': '360px'},
+          'children': [
+            {
+              'id': 'c1',
+              'tag': 'div',
+              'style': {'display': 'block', 'flex-grow': '1', 'flex-basis': '0px', 'min-width': '0px'},
+              'children': [
+                {
+                  'id': 'p1',
+                  'tag': 'p',
+                  'style': {'display': 'block', 'font-size': '16px', 'line-height': '22.4px'},
+                  'text': {'font-size': '16px', 'line-height': '22.4px', 'color': 'rgb(0, 0, 0)'},
+                  'children': [{'text': 'Fractional line height card text inside stretched row'}],
+                },
+              ],
+            },
+            {
+              'id': 'c2',
+              'tag': 'div',
+              'style': {'display': 'block', 'flex-grow': '1', 'flex-basis': '0px', 'min-width': '0px'},
+              'children': [{'text': 'Sibling'}],
+            },
+          ],
+        },
+        referenceOnly: false,
+      );
+      expect(code, isNot(contains('IntrinsicHeight(')));
+      expect(code, contains('FlexLine('));
+    });
+  });
 }
