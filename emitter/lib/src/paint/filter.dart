@@ -139,6 +139,25 @@ extension _Filters on Emitter {
     if (blur <= 0) return body;
     for (var p = n.parent; p != null && p != page.root; p = p.parent) {
       if (_clips(p)) {
+        // A sole full-viewport root frame chain (e.g. `html > body > #h2f-board > .screen`)
+        // has no exterior siblings that BackdropFilter could sample, so standard
+        // Flutter `BackdropFilter` matches identically.
+        final pw = _bb(p, 'width', horizontal: true);
+        final ph = _bb(p, 'height', horizontal: false);
+        final fullW = p.tag == 'body' || (pw?.isAuto ?? true) || (pw!.isPx && pw.px >= page.width - 1);
+        final fullH = p.tag == 'body' || (ph?.isAuto ?? true) || (ph!.isPx && ph.px >= page.height - 1);
+        var soleRootFrame = !options.referenceOnly && fullW && fullH;
+        if (soleRootFrame) {
+          for (var a = p.parent; a != null; a = a.parent) {
+            final visKids = a.elementKids.where((c) => _display(c) != 'none').length;
+            if (visKids != 1) {
+              soleRootFrame = false;
+              break;
+            }
+            if (identical(a, page.root)) break;
+          }
+        }
+        if (soleRootFrame) continue;
         _usesCssBox = true;
         return _cssBox(Call('ClippedBackdropBlur', named: {'sigma': nx(blur), 'child': body}),
             'a backdrop blur clipped by an ancestor');

@@ -101,7 +101,12 @@ void main() {
       return (Emitter(page, Tokens(), options: const Options(plain: true))..lower()).render();
     }
 
-    final autoGrid = <String, Object>{
+    final autoTrackGrid = <String, Object>{
+      'id': 'e0',
+      'tag': 'div',
+      'style': {'display': 'grid', 'grid-template-columns': 'repeat(4, auto)'},
+    };
+    final plainFrGrid = <String, Object>{
       'id': 'e0',
       'tag': 'div',
       'style': {'display': 'grid', 'grid-template-columns': 'repeat(4, 1fr)'},
@@ -129,17 +134,24 @@ void main() {
       'style': {'display': 'block'},
     };
 
-    // Inside auto-min grid / responsive grid: inserts U+200B after breakable hyphens + LineBox.
-    final gridCode = emitInParent('FRM-142', autoGrid);
+    // Inside auto-min Tracks grid / responsive grid: inserts U+200B after breakable hyphens + LineBox.
+    final gridCode = emitInParent('FRM-142', autoTrackGrid);
     expect(gridCode, contains(r'LineBox('));
     expect(gridCode, contains(r"Text('FRM-\u200B142'"));
+
+    // A plain lowered `repeat(4, 1fr)` grid (`Row` + `Expanded`) passes tight width directly
+    // without querying minIntrinsicWidth, so short hyphenated text stays stock Text.
+    final plainGridCode = emitInParent('FRM-142', plainFrGrid);
+    expect(plainGridCode, contains('Expanded('));
+    expect(plainGridCode, isNot(contains('LineBox(')));
+    expect(plainGridCode, contains("Text('FRM-142')"));
 
     final respCode = emitInParent('us-east-1 · eu-central', responsiveGrid);
     expect(respCode, contains(r'LineBox('));
     expect(respCode, contains(r"Text('us-\u200Beast-\u200B1 · eu-\u200Bcentral'"));
 
-    // Space-slash (`7:54 /mi`) inside auto-min grid or horizontal flex row gets LineBox so Skia honors U+200B minIntrinsicWidth.
-    final paceGridCode = emitInParent('7:54 /mi', autoGrid);
+    // Space-slash (`7:54 /mi`) inside auto-min Tracks grid or horizontal flex row gets LineBox so Skia honors U+200B minIntrinsicWidth.
+    final paceGridCode = emitInParent('7:54 /mi', autoTrackGrid);
     expect(paceGridCode, contains(r'LineBox('));
     expect(paceGridCode, contains(r"Text('7:54 \u200B/${_wordJoiner}mi'"));
 
@@ -158,12 +170,12 @@ void main() {
     expect(blockCode, isNot(contains(r'\u200B')));
 
     // When a longer non-hyphen word already governs min-content width, skip U+200B and LineBox.
-    final dominatedCode = emitInParent('real-time observability', autoGrid);
+    final dominatedCode = emitInParent('real-time observability', autoTrackGrid);
     expect(dominatedCode, isNot(contains('LineBox(')));
     expect(dominatedCode, isNot(contains(r'\u200B')));
 
     // Leading minus signs and double-hyphens are not breakable hyphens.
-    final negCode = emitInParent('-42 (-5%) --flag', autoGrid);
+    final negCode = emitInParent('-42 (-5%) --flag', autoTrackGrid);
     expect(negCode, isNot(contains('LineBox(')));
     expect(negCode, isNot(contains(r'\u200B')));
   });

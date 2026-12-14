@@ -3413,6 +3413,7 @@ class Emitter {
   /// `border-collapse: collapse` table has no spacing between its cells
   /// (CSS 2.1 §17.6.2) and must lay out as a table rather than stacked blocks.
   final Set<Node> _plainTables = {};
+  final Set<Node> _plainExpandedNodes = {};
 
   X _table(Node n, {bool tightW = false}) {
     if (!options.referenceOnly) {

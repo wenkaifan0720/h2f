@@ -932,6 +932,7 @@ extension _Flow on Emitter {
       n,
       kids,
       allowJustify: !options.referenceOnly && !hasActiveGrow && !hasActiveAutoTop && !hasActiveAutoBottom,
+      tightH: safeFlexH && boundedH,
     );
     bool unshrinkableColKid(Kid k) {
       if (k is Run) return true;
@@ -985,6 +986,37 @@ extension _Flow on Emitter {
           k is Node &&
           ((parseLen(k['margin-top'])?.px ?? 0) < 0 || (parseLen(k['margin-bottom'])?.px ?? 0) < 0),
     );
+    // In plain mode, a small negative margin between consecutive items that is
+    // fully offset by the column's `row-gap` (`gap + prevMb + mt >= 0`) still
+    // produces a non-negative `SizedBox(height: netGap)` in a stock `Column`.
+    var hasCompensatedNegMargin = false;
+    final netGaps = <double>[];
+    if (!options.referenceOnly &&
+        hasNegMargin &&
+        !reverse &&
+        gap > 0 &&
+        !(parseLen(n['row-gap'])?.viewport ?? false) &&
+        !(n['row-gap'] ?? '').contains('%') &&
+        !hasAutoTop &&
+        !hasAutoBottom &&
+        !hasActiveGrow) {
+      var ok = true;
+      for (var i = 0; i < kids.length; i++) {
+        final k = kids[i];
+        final mt = k is Node ? (parseLen(k['margin-top'])?.px ?? 0) : 0.0;
+        final mb = k is Node ? (parseLen(k['margin-bottom'])?.px ?? 0) : 0.0;
+        if (i == 0 && mt < 0) ok = false;
+        if (i == kids.length - 1 && mb < 0) ok = false;
+        if (i > 0) {
+          final prev = kids[i - 1];
+          final prevMb = prev is Node ? (parseLen(prev['margin-bottom'])?.px ?? 0) : 0.0;
+          final net = gap + prevMb + mt;
+          if (net < -0.01) ok = false;
+          netGaps.add(math.max(0.0, net));
+        }
+      }
+      hasCompensatedNegMargin = ok;
+    }
     var promoteColStretch = false;
     final colWidthBounded = !options.referenceOnly && _widthFromAbove(n, forLayout: true);
     for (final k in kids) {
@@ -1054,6 +1086,9 @@ extension _Flow on Emitter {
         if (m != null && m.isAuto && !options.referenceOnly && !reverse && (noFreeSpaceGrow || (safeFlexH && !hasActiveGrow))) {
           continue;
         }
+        if (m != null && m.keyword == null && m.share == null && m.px < 0 && hasCompensatedNegMargin) {
+          continue;
+        }
         if (m != null && (m.keyword != null || m.share != null || m.px < 0)) {
           return no('an item with an auto, percentage or negative margin');
         }
@@ -1099,11 +1134,18 @@ extension _Flow on Emitter {
     // adds spacing on both sides of `Spacer()`, inflating the minimum height by
     // an extra `gap`, so emit explicit `SizedBox(height:)` gaps between items
     // whenever any item carries `margin-top/bottom: auto`.
-    final explicitGap = !options.referenceOnly && (hasAutoTop || hasAutoBottom) && (gapX != null || gap != 0);
+    final explicitGap =
+        !options.referenceOnly &&
+        (hasCompensatedNegMargin || ((hasAutoTop || hasAutoBottom) && (gapX != null || gap != 0)));
     for (var i = 0; i < kids.length; i++) {
       final k = kids[i];
       if (explicitGap && i > 0) {
-        children.add(Call('SizedBox', named: {'height': gapX ?? nx(gap)}));
+        if (hasCompensatedNegMargin) {
+          final g = netGaps[i - 1];
+          if (g > 0.01) children.add(Call('SizedBox', named: {'height': nx(g)}));
+        } else {
+          children.add(Call('SizedBox', named: {'height': gapX ?? nx(gap)}));
+        }
       }
       if (k is Run) {
         children.add(_text(n, [k]));
@@ -1114,8 +1156,12 @@ extension _Flow on Emitter {
       final autoTop = !options.referenceOnly && safeFlexH && !hasActiveGrow && !noFreeSpaceGrow && kn['margin-top'] == 'auto';
       final autoBottom = !options.referenceOnly && safeFlexH && !hasActiveGrow && !noFreeSpaceGrow && kn['margin-bottom'] == 'auto';
       if (autoTop) children.add(Call('Spacer'));
-      final mt = (autoTop || (noFreeSpaceGrow && kn['margin-top'] == 'auto')) ? 0.0 : _pxOf(kn, 'margin-top');
-      final mb = (autoBottom || (noFreeSpaceGrow && kn['margin-bottom'] == 'auto')) ? 0.0 : _pxOf(kn, 'margin-bottom');
+      final mt = (autoTop || (noFreeSpaceGrow && kn['margin-top'] == 'auto') || (hasCompensatedNegMargin && i > 0))
+          ? 0.0
+          : _pxOf(kn, 'margin-top');
+      final mb = (autoBottom || (noFreeSpaceGrow && kn['margin-bottom'] == 'auto') || (hasCompensatedNegMargin && i < kids.length - 1))
+          ? 0.0
+          : _pxOf(kn, 'margin-bottom');
       final fullShare = _isFullWidthShare(kn);
       final growsTightH = !options.referenceOnly && safeFlexH && grow > 0 && !noFreeSpaceGrow;
       final s = _Flex._bare(kn['align-self']);
@@ -1455,7 +1501,7 @@ extension _Flow on Emitter {
   /// item grows and they start at its top, so the room it has past them is left
   /// empty below them (css-flexbox-1 9.7, 9.5). Its items are never pressed
   /// shorter than their content, the least an item takes (4.5).
-  String? _startColumnWhy(Node n, List<Kid> kids, {bool allowJustify = false}) {
+  String? _startColumnWhy(Node n, List<Kid> kids, {bool allowJustify = false, bool tightH = false}) {
     final p = n.parent;
     if (p == null || identical(n, page.root)) return 'the page root';
     final pd = _display(p);
@@ -1482,7 +1528,7 @@ extension _Flow on Emitter {
     final mh = parseLen(n['max-height']);
     if (mh != null && mh.keyword != 'none') return 'a greatest height';
     final j = n['justify-content'];
-    if ((!allowJustify || growingInCol) && j != null && !const {'normal', 'flex-start', 'start'}.contains(j)) {
+    if ((!allowJustify || (growingInCol && !tightH)) && j != null && !const {'normal', 'flex-start', 'start'}.contains(j)) {
       return 'items justified';
     }
     if (allowJustify && j != null && _Flex._isSafe(j)) return 'items justified';
@@ -1627,7 +1673,13 @@ extension _Flow on Emitter {
           }
           estH += hPx + _pxOf(k, 'margin-top') + _pxOf(k, 'margin-bottom');
         }
-        if (ok && estH + 2.0 <= roomH) return true;
+        final tightPad = kids.every(
+          (k) =>
+              k is Node &&
+              ((_bb(k, 'height', horizontal: false)?.isPx ?? false) ||
+                  (Emitter._textOf(k).trim().length <= 12 && _textHigh(k) != null)),
+        );
+        if (ok && estH + (tightPad ? 0.0 : 2.0) <= roomH) return true;
       }
     }
     return false;
@@ -1708,7 +1760,7 @@ extension _Flow on Emitter {
       ),
     );
     if (legendFit && !options.referenceOnly && !_contentWide(child)) {
-      child = _shrinkWidth(child);
+      child = _shrinkWidth(child, node: k);
     }
     if (pctShare) {
       final alignLit = Lit(alignCenter ? 'Alignment.topCenter' : (alignRight ? 'Alignment.topRight' : defaultAlign));
@@ -1911,7 +1963,7 @@ extension _Flow on Emitter {
       if (w != null && !w.isAuto && !okFixedW) return 'an item of a stated width';
       if (minW != null && !minW.isZero && !minW.isAuto) return 'an item with a least width';
       if (maxW != null && maxW.keyword != 'none' && !okMaxW) return 'an item with a greatest width';
-      final hasW = okFixedW || (maxW != null && maxW.isFixed);
+      final hasW = okFixedW || (maxW != null && maxW.isFixed) || svgAttrW != null;
       for (final s in ['left', 'right']) {
         final m = parseLen(k['margin-$s']);
         if (m != null && m.isAuto && hasW && !options.referenceOnly) continue;
@@ -2024,7 +2076,14 @@ extension _Flow on Emitter {
       final w = _bb(n, 'width', horizontal: true);
       final hasL = n['left'] != null && n['left'] != 'auto';
       final hasR = n['right'] != null && n['right'] != 'auto';
-      return (w != null && w.isFixed) || (hasL && hasR);
+      if ((w != null && w.isFixed) || (hasL && hasR)) return true;
+      // Floating auto-width flex columns (e.g. vertical map control pills) with
+      // non-stretched cross alignment are shrink-to-fit vertically.
+      if (flex && _columnFlex(n)) {
+        final ai = n['align-items'] ?? 'normal';
+        if (ai != 'normal' && ai != 'stretch') return true;
+      }
+      return false;
     }
     if (_columnFlex(p)) {
       // A flex column's item that does not grow, with no basis, no least

@@ -700,7 +700,6 @@ extension _Grid on Emitter {
       }
       final c = k as Node;
       if (_inClosedDetails(c)) return null;
-      if (_paintLevel(c) != 0 && (_absAt[c] ?? const []).isNotEmpty) return null;
       if ((c['grid-row-start'] ?? 'auto') != 'auto' || (c['grid-row-end'] ?? 'auto') != 'auto') return null;
       final cs = (c['grid-column-start'] ?? 'auto').trim();
       final ce = (c['grid-column-end'] ?? 'auto').trim();
@@ -755,6 +754,13 @@ extension _Grid on Emitter {
       items.add((node: c, fixedStart: fixedStart, span: span, cellCross: cellCross));
     }
     if (items.isEmpty) return null;
+    // Uniform z-index across all cells (e.g. every card establishing a local
+    // stacking context with `position: relative; z-index: 1`) preserves document
+    // paint order; only bail when mixed paint levels reorder overlapping cells.
+    final paintLevels = {for (final it in items) _paintLevel(it.node)};
+    if (paintLevels.length > 1 && items.any((it) => _paintLevel(it.node) != 0 && (_absAt[it.node] ?? const []).isNotEmpty)) {
+      return null;
+    }
 
     // Pack items into rows (supporting explicit `grid-column: start / end`).
     final rows = <List<({Node? node, int start, int span, String cellCross})>>[];
@@ -1134,23 +1140,35 @@ extension _Grid on Emitter {
             }
             shareW = spanPx + (availW - fixedPx) * (spanFr / totalFr) + colGapPx * (cell.span - 1);
           }
-          final child = buildItem(
-            c,
-            tightW: true,
-            tightH: rowStretch,
-            alignJustify: true,
-            crossAlignInStretchedRow: cellAlign,
-            cellShareW: shareW,
-          );
+          _plainExpandedNodes.add(c);
+          final X child;
+          try {
+            child = buildItem(
+              c,
+              tightW: true,
+              tightH: rowStretch,
+              alignJustify: true,
+              crossAlignInStretchedRow: cellAlign,
+              cellShareW: shareW,
+            );
+          } finally {
+            _plainExpandedNodes.remove(c);
+          }
           rowChildren.add(Call('Expanded', named: {'flex': f == 1 ? null : Lit('$f'), 'child': child}));
         } else if (tr.kind == 'px') {
-          var child = buildItem(
-            c,
-            tightW: true,
-            tightH: rowStretch,
-            alignJustify: true,
-            crossAlignInStretchedRow: cellAlign,
-          );
+          _plainExpandedNodes.add(c);
+          X child;
+          try {
+            child = buildItem(
+              c,
+              tightW: true,
+              tightH: rowStretch,
+              alignJustify: true,
+              crossAlignInStretchedRow: cellAlign,
+            );
+          } finally {
+            _plainExpandedNodes.remove(c);
+          }
           child = Emitter._wrapInsideSticky(child, (inner) => Call('SizedBox', named: {'width': nx(tr.val), 'child': inner}));
           rowChildren.add(child);
         } else {
