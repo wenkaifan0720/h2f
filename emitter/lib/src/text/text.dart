@@ -675,11 +675,15 @@ extension _Text on Emitter {
     // `Column` handed a tight height by a stretched flex/grid row or fixed box.
     final lhFrac = (lh - lh.roundToDouble()).abs();
     final allowGapSpanOffGrid = !hasGapSpan || !_inTightHeightAncestor(n);
+    final fluidFs = _fluidFontSize(n, t);
+    final fluidLhRatio = (!options.referenceOnly && oneLine && !hasGapSpan && fluidFs != null && wraps)
+        ? _fluidNumberLineHeight(n, t)
+        : null;
     final multiLineOffGrid =
         !options.referenceOnly &&
         offGrid &&
         allowGapSpanOffGrid &&
-        _fluidFontSize(n, t) == null &&
+        fluidFs == null &&
         ((!hasGapSpan && lhFrac >= 0.25) ||
             (lhFrac >= 0.15 && (estTextW > 320 || hasExplicitNewline || (wraps && lhFrac >= 0.19 && estTextW > 80))));
     final emitOffGrid = (options.referenceOnly && offGrid) || multiLineOffGrid;
@@ -751,6 +755,7 @@ extension _Text on Emitter {
         (options.referenceOnly ||
             ((isAnonRowFlexRun || inRowFlex || !_widthFromAbove(n, forLayout: true)) && hasLongWord));
     if (emitOffGrid ||
+        fluidLhRatio != null ||
         narrowGridKeepWords ||
         needsZwspFloor ||
         (options.referenceOnly && (wideWord || hasBreakControl)) ||
@@ -768,6 +773,7 @@ extension _Text on Emitter {
         named: {
           'keepWords': wraps && !breaks ? null : const Lit('false'),
           'anywhere': anywhere ? const Lit('true') : null,
+          'height': fluidLhRatio != null ? nx(fluidLhRatio) : null,
           'lineHeight': emitOffGrid ? nx(double.parse(lh.toStringAsFixed(4))) : null,
           'ascent': emitOffGrid && face == null ? nx(double.parse((a + half).toStringAsFixed(4))) : null,
           'face': face,
@@ -1438,18 +1444,53 @@ extension _Text on Emitter {
   static final _emoji = RegExp(r'[\u{1F000}-\u{1FAFF}\uFE0F\p{Emoji_Presentation}]', unicode: true);
 
   static final _emojiPresentation = RegExp(r'[\uFE0F\p{Emoji_Presentation}]', unicode: true);
+  static final _smpEmoji = RegExp(r'[\u{1F000}-\u{1FAFF}]', unicode: true);
+
+  /// Unitless CSS `line-height` multiplier (e.g. `1.08`) when [n] uses a fluid
+  /// `clamp()` font size whose `line-height / font-size` ratio is constant
+  /// across all width ranges and produces a fractional pixel line-height.
+  double? _fluidNumberLineHeight(Node n, Map<String, String> t) {
+    final lhRaw = t['line-height'] ?? 'normal';
+    if (lhRaw == 'normal') return null;
+    final size = px(t['font-size']);
+    final lh = px(lhRaw);
+    if (size == null || size <= 0 || lh == null || lh <= 0) return null;
+    final ratio = lh / size;
+    var anyFractional = (lh - lh.roundToDouble()).abs() >= 0.15;
+    for (final b in n.ranges) {
+      final rFs = px(b.text?['font-size'] ?? b.style['font-size']);
+      final rLh = px(b.text?['line-height'] ?? b.style['line-height']);
+      if (rFs == null && rLh == null) continue;
+      final fs = rFs ?? size;
+      final l = rLh ?? lh;
+      if (fs <= 0 || ((l / fs) - ratio).abs() > 0.002) return null;
+      if ((l - l.roundToDouble()).abs() >= 0.15) anyFractional = true;
+    }
+    if (!anyFractional) return null;
+    return double.parse(ratio.toStringAsFixed(5));
+  }
+
+  /// Whether grapheme [cluster] draws in the colour emoji face: explicit emoji
+  /// presentation (`\p{Emoji_Presentation}` / VS16), or an SMP pictograph
+  /// (`U+1F000..U+1FAFF`, e.g. `🌤`, `🌧`) missing from the primary face.
+  static bool _isPicturedCluster(String cluster, Face? primary) {
+    if (_emojiPresentation.hasMatch(cluster)) return true;
+    if (!_smpEmoji.hasMatch(cluster)) return false;
+    if (primary == null) return true;
+    return cluster.runes.any((cp) => cp >= 0x1F000 && cp <= 0x1FAFF && glyphAdvance(primary.file, cp) == null);
+  }
 
   /// Font selection applies to the whole extended grapheme cluster (UAX #29).
   /// A VS16 can sit in the middle of a ZWJ sequence with skin-tone modifiers.
-  static Iterable<(String, bool)> _emojiParts(String s) sync* {
-    if (!_emojiPresentation.hasMatch(s)) {
+  static Iterable<(String, bool)> _emojiParts(String s, {Face? primary}) sync* {
+    if (!_emoji.hasMatch(s)) {
       yield (s, false);
       return;
     }
     var textStart = 0;
     var offset = 0;
     for (final cluster in s.characters) {
-      if (_emojiPresentation.hasMatch(cluster)) {
+      if (_isPicturedCluster(cluster, primary)) {
         if (textStart < offset) yield (s.substring(textStart, offset), false);
         yield (cluster, true);
         textStart = offset + cluster.length;
@@ -1464,11 +1505,17 @@ extension _Text on Emitter {
   /// sequence in a colour emoji face even where the text's own face has the
   /// character (`❤` in Inter), and Skia in that face, as text.
   List<(String, Map<String, String>)>? _pictured(List<(String, Map<String, String>)> out) {
-    if (!out.any((p) => _emojiPresentation.hasMatch(p.$1))) return null;
-    return [
-      for (final (s, style) in out)
-        for (final (part, pictured) in _emojiParts(s)) (part, pictured ? _inEmojiFace(style) : style),
-    ];
+    if (!out.any((p) => _emoji.hasMatch(p.$1))) return null;
+    final parts = <(String, Map<String, String>)>[];
+    var anyPictured = false;
+    for (final (s, style) in out) {
+      final primary = _face(style);
+      for (final (part, pictured) in _emojiParts(s, primary: primary)) {
+        if (pictured) anyPictured = true;
+        parts.add((part, pictured ? _inEmojiFace(style) : style));
+      }
+    }
+    return anyPictured ? parts : null;
   }
 
   /// Whether every piece of [out] is set in [t]'s face, size and stated
