@@ -78,4 +78,93 @@ void main() {
     final code = emit([strong('maps@x')]);
     expect(code, contains(RegExp(r"Text\('maps@x', style: (?:const )?TextStyle\([^)]*fontWeight: \.w700")));
   });
+
+  test('hyphenated and space-slash tokens inside auto-min grid/flex use LineBox for true min-content width', () {
+    String emitInParent(String text, Map<String, Object> parent) {
+      final page = Page.fromJson({
+        'frame': 'e0',
+        'root': {
+          ...parent,
+          'children': [
+            {
+              'id': 'e1',
+              'tag': 'div',
+              'style': {'display': 'block'},
+              'text': normal,
+              'children': [
+                {'text': text},
+              ],
+            },
+          ],
+        },
+      }, id: 'hyphen_min');
+      return (Emitter(page, Tokens(), options: const Options(plain: true))..lower()).render();
+    }
+
+    final autoGrid = <String, Object>{
+      'id': 'e0',
+      'tag': 'div',
+      'style': {'display': 'grid', 'grid-template-columns': 'repeat(4, 1fr)'},
+    };
+    final rowFlex = <String, Object>{
+      'id': 'e0',
+      'tag': 'div',
+      'style': {'display': 'flex', 'flex-direction': 'row'},
+    };
+    final responsiveGrid = <String, Object>{
+      'id': 'e0',
+      'tag': 'div',
+      'style': {'display': 'block'},
+      'ranges': [
+        {
+          'min': 768,
+          'max': null,
+          'style': {'display': 'grid', 'grid-template-columns': 'repeat(4, 1fr)'},
+        },
+      ],
+    };
+    final plainBlock = <String, Object>{
+      'id': 'e0',
+      'tag': 'div',
+      'style': {'display': 'block'},
+    };
+
+    // Inside auto-min grid / responsive grid: inserts U+200B after breakable hyphens + LineBox.
+    final gridCode = emitInParent('FRM-142', autoGrid);
+    expect(gridCode, contains(r'LineBox('));
+    expect(gridCode, contains(r"Text('FRM-\u200B142'"));
+
+    final respCode = emitInParent('us-east-1 · eu-central', responsiveGrid);
+    expect(respCode, contains(r'LineBox('));
+    expect(respCode, contains(r"Text('us-\u200Beast-\u200B1 · eu-\u200Bcentral'"));
+
+    // Space-slash (`7:54 /mi`) inside auto-min grid or horizontal flex row gets LineBox so Skia honors U+200B minIntrinsicWidth.
+    final paceGridCode = emitInParent('7:54 /mi', autoGrid);
+    expect(paceGridCode, contains(r'LineBox('));
+    expect(paceGridCode, contains(r"Text('7:54 \u200B/${_wordJoiner}mi'"));
+
+    final paceFlexCode = emitInParent('7:54 /mi', rowFlex);
+    expect(paceFlexCode, contains(r'LineBox('));
+    expect(paceFlexCode, contains(r"Text('7:54 \u200B/${_wordJoiner}mi'"));
+
+    // Plain horizontal flex rows keep hyphenated labels clean without mutating string text.
+    final rowLabelCode = emitInParent('prod-us-east', rowFlex);
+    expect(rowLabelCode, contains("Text('prod-us-east'"));
+    expect(rowLabelCode, isNot(contains(r'\u200B')));
+
+    // Ordinary block text stays stock Text with no U+200B or LineBox clutter.
+    final blockCode = emitInParent('Real-time FRM-142', plainBlock);
+    expect(blockCode, isNot(contains('LineBox(')));
+    expect(blockCode, isNot(contains(r'\u200B')));
+
+    // When a longer non-hyphen word already governs min-content width, skip U+200B and LineBox.
+    final dominatedCode = emitInParent('real-time observability', autoGrid);
+    expect(dominatedCode, isNot(contains('LineBox(')));
+    expect(dominatedCode, isNot(contains(r'\u200B')));
+
+    // Leading minus signs and double-hyphens are not breakable hyphens.
+    final negCode = emitInParent('-42 (-5%) --flag', autoGrid);
+    expect(negCode, isNot(contains('LineBox(')));
+    expect(negCode, isNot(contains(r'\u200B')));
+  });
 }

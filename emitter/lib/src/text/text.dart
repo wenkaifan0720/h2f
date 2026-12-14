@@ -6,7 +6,7 @@ extension _Text on Emitter {
   X _text(Node n, List<Kid> kids) {
     stats.texts++;
     final t = n.text ?? _inheritedText(n);
-    final ws = t['white-space'] ?? 'normal';
+    final ws = t['white-space'] ?? n['white-space'] ?? 'normal';
     final wraps = ws != 'nowrap' && ws != 'pre';
     if (!options.referenceOnly) {
       if (_solePhrasing(n, kids, t) case final wrapped?) return wrapped;
@@ -118,7 +118,7 @@ extension _Text on Emitter {
     }
 
     if (badStateMap(k.states) || k.ranges.any((b) => badStateMap(b.states))) return null;
-    final ws = t['white-space'] ?? 'normal';
+    final ws = t['white-space'] ?? n['white-space'] ?? 'normal';
     final wraps = ws != 'nowrap' && ws != 'pre';
     final collapse = ws == 'normal' || ws == 'nowrap' || ws == 'pre-line';
     var out = _buildPlainText(n, [k], t, ws: ws, wraps: wraps, collapse: collapse, skipChipNode: k);
@@ -464,6 +464,46 @@ extension _Text on Emitter {
       if (last.$1.length > 1) out.add((last.$1.substring(0, last.$1.length - 1), last.$2, null, null));
     }
     final hasGapSpan = out.any((p) => p.$3 != null || p.$4 != null);
+    final ow = t['overflow-wrap'] ?? t['word-wrap'] ?? n['overflow-wrap'] ?? n['word-wrap'];
+    final wb = t['word-break'] ?? n['word-break'];
+    final anywhere = ow == 'anywhere' || wb == 'break-word';
+    final breaks = anywhere || ow == 'break-word' || wb == 'break-all';
+    final breaksMin = anywhere || wb == 'break-all';
+    final hasRangeW = n.ranges.any((b) => b.style.containsKey('width'));
+    final fixedBoxW = !options.referenceOnly && !hasRangeW && (_bb(n, 'width', horizontal: true)?.isPx ?? false);
+    final needsMinW = options.referenceOnly || (!fixedBoxW && _needsTrueMinIntrinsicWidth(n));
+    final needsHyphenMinW = options.referenceOnly || (!fixedBoxW && _hasIntrinsicWidthAncestor(n));
+    // Skia's `minIntrinsicWidth` ignores ASCII hyphen break opportunities
+    // (e.g. `FRM-142`, `ap-northeast-1`, `eu-central`), inflating auto-min
+    // grid tracks, tables, and shrink-to-fit boxes. Only when an intrinsic-width
+    // ancestor queries minIntrinsicWidth AND a hyphenated token can widen the
+    // paragraph's min-content floor, insert U+200B after breakable hyphens so
+    // `LineBox` reports Blink's true min-content width.
+    if (wraps && !breaksMin && !hasGapSpan && t['text-wrap-mode'] != 'nowrap' && needsHyphenMinW) {
+      var maxHyphenW = 0.0;
+      var maxPlainW = 0.0;
+      for (final (s, style, _, _) in out) {
+        if (s.isEmpty) continue;
+        for (final tok in s.split(RegExp(r'[\s\u200B]+'))) {
+          if (tok.isEmpty) continue;
+          final w = _longestWord(tok, style, ignoreBreakAnywhere: true);
+          if (_breakableHyphen.hasMatch(tok)) {
+            if (w > maxHyphenW) maxHyphenW = w;
+          } else {
+            if (w > maxPlainW) maxPlainW = w;
+          }
+        }
+      }
+      if (maxHyphenW > 0 && maxHyphenW >= maxPlainW * 0.85) {
+        for (var i = 0; i < out.length; i++) {
+          final (s, style, gap, widget) = out[i];
+          if (s.contains('-')) {
+            final next = s.replaceAllMapped(_breakableHyphen, (_) => '-$_zwsp');
+            if (next != s) out[i] = (next, style, gap, widget);
+          }
+        }
+      }
+    }
     final plainOut = [for (final p in out) if (p.$3 == null && p.$4 == null) (p.$1, p.$2)];
     // A glyph the face has none of is drawn by the system's face for it;
     // Chrome falls back to Apple Color Emoji for emoji, and Flutter has to
@@ -478,10 +518,6 @@ extension _Text on Emitter {
       'justify' => 'TextAlign.justify',
       _ => null,
     };
-    final ow = t['overflow-wrap'] ?? t['word-wrap'] ?? n['overflow-wrap'] ?? n['word-wrap'];
-    final wb = t['word-break'] ?? n['word-break'];
-    final anywhere = ow == 'anywhere' || wb == 'break-word';
-    final breaks = anywhere || ow == 'break-word' || wb == 'break-all';
     final singleWideWord = !options.referenceOnly &&
         wraps &&
         !breaks &&
@@ -693,6 +729,8 @@ extension _Text on Emitter {
           return lw > share - 2;
         })();
     final hasBreakControl = wraps && !breaks && plainOut.any((p) => p.$1.contains(_zwsp) || p.$1.contains(_wordJoiner));
+    final hasZwsp = wraps && !breaksMin && !hasGapSpan && plainOut.any((p) => p.$1.contains(_zwsp));
+    final needsZwspFloor = hasZwsp && needsMinW;
     // Emergency breaks in overflow-wrap:anywhere also count toward the
     // min-content width (css-text-3 §5.5). A native paragraph reports the
     // whole word even when it would wrap at a smaller assigned width. In plain
@@ -712,7 +750,11 @@ extension _Text on Emitter {
         anywhere &&
         (options.referenceOnly ||
             ((isAnonRowFlexRun || inRowFlex || !_widthFromAbove(n, forLayout: true)) && hasLongWord));
-    if (emitOffGrid || narrowGridKeepWords || (options.referenceOnly && (wideWord || hasBreakControl)) || needsAnywhereBox) {
+    if (emitOffGrid ||
+        narrowGridKeepWords ||
+        needsZwspFloor ||
+        (options.referenceOnly && (wideWord || hasBreakControl)) ||
+        needsAnywhereBox) {
       final (a, d, _, _) = _fontBox(t);
       // Blink keeps the floor of half the leading above the baseline, in
       // whole pixels, and the rest under it (CalculateLeadingSpace): the
@@ -741,8 +783,6 @@ extension _Text on Emitter {
     if (!wraps && named['maxLines'] == null && named['overflow']?.render(true) != 'TextOverflow.ellipsis') {
       final allText = plainOut.map((p) => p.$1).join();
       final singleToken = !options.referenceOnly && !hasGapSpan && !_breakOpportunity.hasMatch(allText);
-      final fixedBoxW = !options.referenceOnly && (_bb(n, 'width', horizontal: true)?.isPx ?? false);
-      final needsMinW = options.referenceOnly || (!fixedBoxW && _needsTrueMinIntrinsicWidth(n));
       if (!singleToken && needsMinW) {
         text = Call('IntrinsicWidth', named: {'child': text});
       }
@@ -782,6 +822,7 @@ extension _Text on Emitter {
   static const _wordJoiner = '\u2060';
   static const _joinedSlashLiteral = r'/${_wordJoiner}';
   static final _slashBeforeLetter = RegExp(r'/(?=[A-Za-z])');
+  static final _breakableHyphen = RegExp(r'(?<=[\p{L}\p{N}%])-(?=[\p{L}\p{N}])', unicode: true);
   static final _startsWithLetter = RegExp(r'^[A-Za-z]');
   static final _breakOpportunity = RegExp(r'[\s\-/\u200B\u00AD]');
   static const _spanStateStyleProps = {
@@ -884,7 +925,7 @@ extension _Text on Emitter {
     if (_lineClamp(n) != null) return null;
     // Balanced or pretty lines: Flutter's Text has no line-balancing pass,
     // so keep InlineFlow when text-wrap-style asks for balance or (multi-line) pretty.
-    final ws = t['white-space'] ?? 'normal';
+    final ws = t['white-space'] ?? n['white-space'] ?? 'normal';
     final wrapStyle = t['text-wrap-style'];
     if (ws != 'nowrap' && ws != 'pre' && t['text-wrap-mode'] != 'nowrap') {
       if (wrapStyle == 'balance') return 'lines of inline boxes: balanced or pretty lines';
@@ -1374,9 +1415,10 @@ extension _Text on Emitter {
     // min-content inline size is the widest single character, not the word.
     final breakAnywhere = !ignoreBreakAnywhere && (t['word-break'] == 'break-all' || t['overflow-wrap'] == 'anywhere');
     var widest = 0.0;
-    for (final word in s.split(RegExp(r'\s+'))) {
+    for (final word in s.split(RegExp(r'[\s\u200B]+'))) {
       var w = 0.0;
       for (final cp in word.runes) {
+        if (cp == 0x2060) continue;
         final adv = face == null ? null : glyphAdvance(face.file, cp);
         final cw = (adv == null ? size * 0.6 : adv.$1 * size / adv.$2) + spacing;
         if (breakAnywhere) {

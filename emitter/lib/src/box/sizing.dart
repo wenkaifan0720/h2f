@@ -621,47 +621,53 @@ extension _Sizing on Emitter {
   /// auto tracks, inline-block/flex shrink-to-fit), where Flutter's
   /// `RenderAspectRatio.computeMinIntrinsicWidth(finiteHeight)` returns
   /// `height * aspectRatio` instead of CSS Sizing 4 §5.2's indefinite-height 0.
-  bool _hasIntrinsicWidthAncestor(Node n) {
-    for (var p = n.parent; p != null; p = p.parent) {
-      final pd = _display(p);
-      if (pd == 'grid' || pd == 'inline-grid') {
-        final pTracks = _Grid._plainGridTracks(p['grid-template-columns'], allowSingle: true);
-        final definite = pd == 'grid' &&
-            pTracks != null &&
-            pTracks.every((t) => t.kind == 'px' || (t.kind == 'fr' && t.minZero));
-        if (!definite) return true;
-      } else if (pd == 'inline-flex' || pd == 'inline-block' || pd == 'table' || pd == 'table-cell') {
-        return true;
-      }
-      final pw = _bb(p, 'width', horizontal: true);
-      if (pw != null && pw.isPx) return false;
-    }
-    return false;
-  }
+  bool _hasIntrinsicWidthAncestor(Node n) => _hasMinIntrinsicAncestor(n, includeRowFlex: false);
 
   /// Whether an ancestor can query this subtree's `minIntrinsicWidth` (including
   /// horizontal `FlexLine` rows enforcing CSS Flexbox §4.5 `min-width: auto`,
   /// non-`minmax(0,fr)` grids, inline-blocks, or tables). Wrapping wrappable
   /// content in Flutter's `IntrinsicWidth` under such an ancestor poisons
   /// `minIntrinsicWidth` to equal `maxIntrinsicWidth`; `ShrinkWidth` preserves it.
-  bool _needsTrueMinIntrinsicWidth(Node n) {
-    for (var p = n.parent; p != null; p = p.parent) {
-      final pd = _display(p);
-      if (pd == 'grid' || pd == 'inline-grid') {
-        final pTracks = _Grid._plainGridTracks(p['grid-template-columns'], allowSingle: true);
-        final definite = pd == 'grid' &&
+  bool _needsTrueMinIntrinsicWidth(Node n) => _hasMinIntrinsicAncestor(n, includeRowFlex: true);
+
+  bool _hasMinIntrinsicAncestor(Node n, {required bool includeRowFlex}) {
+    bool queriesMin(String? d, String? gtc, String? flexDir) {
+      if (d == 'grid' || d == 'inline-grid') {
+        final pTracks = _Grid._plainGridTracks(gtc, allowSingle: true);
+        final definite = d == 'grid' &&
             pTracks != null &&
             pTracks.every((t) => t.kind == 'px' || (t.kind == 'fr' && t.minZero));
-        if (!definite) return true;
-      } else if (pd == 'inline-flex' || pd == 'inline-block' || pd == 'table' || pd == 'table-cell') {
-        return true;
-      } else if (pd == 'flex' && !(p['flex-direction'] ?? 'row').startsWith('column')) {
+        return !definite;
+      }
+      if (d == 'inline-flex' || d == 'inline-block' || d == 'table' || d == 'table-cell') {
         return true;
       }
-      final pw = _bb(p, 'width', horizontal: true);
-      if (pw != null && pw.isPx) return false;
+      if (includeRowFlex && d == 'flex' && !(flexDir ?? 'row').startsWith('column')) {
+        return true;
+      }
+      return false;
     }
-    return false;
+
+    for (var c = n; ;) {
+      if (_isAbs(c)) return false;
+      final p = c.parent;
+      if (p == null) return false;
+      final pd = _display(p);
+      if (queriesMin(pd, p['grid-template-columns'], p['flex-direction'])) return true;
+      for (final b in p.ranges) {
+        if (queriesMin(
+          b.style['display'] ?? pd,
+          b.style['grid-template-columns'] ?? p['grid-template-columns'],
+          b.style['flex-direction'] ?? p['flex-direction'],
+        )) {
+          return true;
+        }
+      }
+      final pw = _bb(p, 'width', horizontal: true);
+      final hasRangeW = p.ranges.any((b) => b.style.containsKey('width'));
+      if (pw != null && pw.isPx && !hasRangeW) return false;
+      c = p;
+    }
   }
 
   /// Statically definite content-box height of containing block [p] (CSS 2.1
