@@ -230,25 +230,33 @@ extension _Text on Emitter {
           }
         }
       } else if (va == 'baseline' && k.tag == 'img' && _display(k) == 'inline') {
-        // When the containing block fixes a definite height or max-height,
-        // lowering a standalone inline <img> via `Padding(bottom: desc)` would
-        // shrink/clamp the image inside that tight box instead of letting CSS
-        // inline layout overflow past the box edge. Leave it to InlineFlow.
         final nh = _bb(n, 'height', horizontal: false);
         final nMaxH = parseLen(n['max-height']);
-        if ((nh != null && !nh.isAuto) ||
-            (nMaxH != null && !nMaxH.isAuto && nMaxH.keyword != 'none')) {
-          return null;
-        }
-        final parentFs = px(t['font-size']) ?? 16;
-        final plh = _lineHeightPx(t);
-        if (parentFs > 0.5 && plh > 0.5) {
-          final (pa, pd, _, _) = _fontBox(t);
-          final halfLead = (plh - pa - pd) / 2;
-          final strutAbove = pa + halfLead;
-          final ih = _bb(k, 'height', horizontal: false);
-          if (ih == null || !ih.isPx || ih.px + _marginEdges(k).t < strutAbove - 0.5) {
+        final clippedFullImg = !options.referenceOnly &&
+            fullWidthImg &&
+            _isFullHeightShare(k) &&
+            nh != null &&
+            nh.isPx &&
+            _clips(n);
+        if (!clippedFullImg) {
+          // When the containing block fixes a definite height or max-height,
+          // lowering a standalone inline <img> via `Padding(bottom: desc)` would
+          // shrink/clamp the image inside that tight box instead of letting CSS
+          // inline layout overflow past the box edge. Leave it to InlineFlow.
+          if ((nh != null && !nh.isAuto) ||
+              (nMaxH != null && !nMaxH.isAuto && nMaxH.keyword != 'none')) {
             return null;
+          }
+          final parentFs = px(t['font-size']) ?? 16;
+          final plh = _lineHeightPx(t);
+          if (parentFs > 0.5 && plh > 0.5) {
+            final (pa, pd, _, _) = _fontBox(t);
+            final halfLead = (plh - pa - pd) / 2;
+            final strutAbove = pa + halfLead;
+            final ih = _bb(k, 'height', horizontal: false);
+            if (ih == null || !ih.isPx || ih.px + _marginEdges(k).t < strutAbove - 0.5) {
+              return null;
+            }
           }
         }
       }
@@ -266,9 +274,13 @@ extension _Text on Emitter {
 
     X buildAtom(Node k) {
       final fullWidthImg = !options.referenceOnly && k.tag == 'img' && _display(k) == 'inline' && _isFullWidthShare(k);
+      final nh = _bb(n, 'height', horizontal: false);
+      final clippedFullImg = fullWidthImg && _isFullHeightShare(k) && nh != null && nh.isPx && _clips(n);
       var child = _box(
         k,
-        fullWidthImg ? const Ctx(Parent.column, tightW: true, fillW: true) : const Ctx(Parent.column),
+        clippedFullImg
+            ? const Ctx(Parent.column, tightW: true, tightH: true, fillW: true)
+            : (fullWidthImg ? const Ctx(Parent.column, tightW: true, fillW: true) : const Ctx(Parent.column)),
       );
       final iw = _bb(k, 'width', horizontal: true);
       if (!fullWidthImg && !(iw?.isPx ?? false) && k.tag != 'svg' && k.tag != 'img' && !_contentWide(child)) {
@@ -281,7 +293,7 @@ extension _Text on Emitter {
       // strut's descender below it. Preserve that descender gap in pure Flutter
       // Padding without dropping back to InlineFlow.
       final needsBottomStrutGap =
-          (k.tag == 'img' && _display(k) == 'inline') ||
+          (!clippedFullImg && k.tag == 'img' && _display(k) == 'inline') ||
           (k.tag == 'input' && const {'checkbox', 'radio'}.contains(_controlKind(k)));
       if (needsBottomStrutGap && (k['vertical-align'] ?? 'baseline') == 'baseline') {
         final parentFs = px(t['font-size']) ?? 16;
@@ -382,6 +394,14 @@ extension _Text on Emitter {
             final chipH = _lineHeightPx(k.text ?? parentStyle) + (_padding(k) + _border(k)).v;
             if (chipH > parentLhPx + 0.01) tallInlineChip = true;
             pieces.add(('', parentStyle, false, null, _buildInlineChip(k, parentStyle)));
+            continue;
+          }
+          if (!options.referenceOnly && !identical(k, skipChipNode) && _isInlineAtomSpan(k, parentStyle)) {
+            final atomH = k.tag == 'svg'
+                ? _svgSize(k).$2 + (_padding(k) + _border(k)).v + _marginEdges(k).v
+                : ((_bb(k, 'height', horizontal: false)?.px ?? 0) + _marginEdges(k).v);
+            if (atomH > _lineHeightPx(parentStyle) + 0.5) tallInlineChip = true;
+            pieces.add(('', parentStyle, false, null, _buildInlineAtomSpan(k)));
             continue;
           }
           final ml = parseLen(k['margin-left'])?.px ?? 0;
@@ -676,7 +696,22 @@ extension _Text on Emitter {
     final lhFrac = (lh - lh.roundToDouble()).abs();
     final allowGapSpanOffGrid = !hasGapSpan || !_inTightHeightAncestor(n);
     final fluidFs = _fluidFontSize(n, t);
-    final fluidLhRatio = (!options.referenceOnly && oneLine && !hasGapSpan && fluidFs != null && wraps)
+    // In plain mode, Skia rounds fractional line-heights to whole pixels
+    // (<= 0.5px on a single line, zero accumulation). Keep `LineBox` for
+    // multi-line paragraphs / `<pre>` blocks where sub-pixel rounding
+    // accumulates across lines, while letting single-line labels and headings
+    // emit clean stock Flutter `Text`.
+    final nBoxW = _bb(n, 'width', horizontal: true);
+    final ancLineW = (nBoxW != null && nBoxW.isPx)
+        ? nBoxW.px
+        : _ancestorRoomW(n, allowRootFloor: true, bandFloor: true);
+    final availLineW = math.max(90.0, (ancLineW ?? 320.0) - (_padding(n) + _border(n)).h);
+    final mayWrapMultiLine = hasExplicitNewline || (wraps && estTextW > availLineW * 0.78);
+    // Single-line text enclosed by a fixed-height box (buttons, tabs, nav bars,
+    // badges, fixed-height rows) absorbs ±0.5px of Skia line-height rounding
+    // with zero cumulative vertical drift on surrounding siblings.
+    final inFixedSingleLine = !mayWrapMultiLine && lhFrac < 0.48 && _inFixedHeightBox(n);
+    final fluidLhRatio = (!options.referenceOnly && oneLine && !hasGapSpan && fluidFs != null && !inFixedSingleLine)
         ? _fluidNumberLineHeight(n, t)
         : null;
     final multiLineOffGrid =
@@ -684,6 +719,7 @@ extension _Text on Emitter {
         offGrid &&
         allowGapSpanOffGrid &&
         fluidFs == null &&
+        !inFixedSingleLine &&
         ((!hasGapSpan && lhFrac >= 0.25) ||
             (lhFrac >= 0.15 && (estTextW > 320 || hasExplicitNewline || (wraps && lhFrac >= 0.19 && estTextW > 80))));
     final emitOffGrid = (options.referenceOnly && offGrid) || multiLineOffGrid;
@@ -869,9 +905,26 @@ extension _Text on Emitter {
     for (final k in kids) {
       if (k is! Node || _display(k) == 'none' || _isAbs(k)) continue;
       if (k.tag == 'br' || k.tag == 'wbr') continue;
-      if (_isInlineChip(k, parentStyle)) return true;
+      if (_isInlineChip(k, parentStyle) || _isInlineAtomSpan(k, parentStyle)) return true;
       if ((parseLen(k['margin-left'])?.px ?? 0) > 0 || (parseLen(k['margin-right'])?.px ?? 0) > 0) return true;
       if (_hasInlineWidgetSpan(k.kids, k.text ?? parentStyle)) return true;
+    }
+    return false;
+  }
+
+  bool _inFixedHeightBox(Node n) {
+    var cur = n;
+    for (var depth = 0; depth < 2; depth++) {
+      final h = _bb(cur, 'height', horizontal: false);
+      if (h != null && h.isPx && h.px <= 160 && !_scrollsOn(cur, 'y')) return true;
+      final p = _boxParent(cur);
+      if (p == null || identical(p, page.root)) return false;
+      if (_alignsBaseline(p)) return false;
+      final pd = _display(p);
+      final isHorizFlex = (pd == 'flex' || pd == 'inline-flex') && !(p['flex-direction'] ?? 'row').startsWith('column');
+      final soleKid = _inFlow(p).where((k) => k is Node || (k as Run).text.trim().isNotEmpty).length == 1;
+      if (!isHorizFlex && !soleKid) return false;
+      cur = p;
     }
     return false;
   }
@@ -974,7 +1027,7 @@ extension _Text on Emitter {
   /// line height so the lines are as high as the text's own.
   bool _spanOnly(Node k, Map<String, String> t) {
     if (k.tag == 'br' || k.tag == 'wbr') return true;
-    if (!options.referenceOnly && _isInlineChip(k, t)) return true;
+    if (!options.referenceOnly && (_isInlineChip(k, t) || _isInlineAtomSpan(k, t))) return true;
     if (k.pseudo == 'marker' && k.markerSymbol == null && k.kids.isNotEmpty) return true;
     final okPseudo = !options.referenceOnly && (k.pseudo == 'before' || k.pseudo == 'after') && k.kids.isNotEmpty;
     if ((k.pseudo != null && !okPseudo) ||
@@ -1279,6 +1332,83 @@ extension _Text on Emitter {
         'alignment': Lit(isSup ? 'PlaceholderAlignment.top' : 'PlaceholderAlignment.baseline'),
         if (!isSup) 'baseline': const Lit('TextBaseline.alphabetic'),
         'child': chip,
+      },
+    );
+  }
+
+  /// Whether [k] is a compact inline atomic element (inline `<svg>` icon or
+  /// non-stateful `inline-block`/`inline-flex` badge/pill/dot) that lowers
+  /// cleanly to a stock Flutter [WidgetSpan] inside `Text.rich`.
+  bool _isInlineAtomSpan(Node k, Map<String, String> t) {
+    if (k.pseudo != null || k.attrs['for'] != null) return false;
+    if (k.attrs['id'] != null && _fragmentTargets.contains(k.attrs['id'])) return false;
+    if (k.starting != null || k.frame != null || (k['position'] ?? 'static') != 'static') return false;
+    if (k.attrs.containsKey('href')) return false;
+    bool hasInteractiveState(Node x) {
+      if (x.id != null && _owned.containsKey(x.id)) return true;
+      if (x.states.keys.any((s) => s != 'scheme:dark') ||
+          x.ranges.any((b) => b.states.keys.any((s) => s != 'scheme:dark'))) {
+        return true;
+      }
+      for (final c in x.elementKids) {
+        if (hasInteractiveState(c)) return true;
+      }
+      return false;
+    }
+
+    if (hasInteractiveState(k)) return false;
+    final va = k['vertical-align'] ?? 'baseline';
+    if (!const {'baseline', 'middle', 'top', 'bottom', 'text-top', 'text-bottom'}.contains(va)) return false;
+    for (final side in const ['top', 'right', 'bottom', 'left']) {
+      final m = parseLen(k['margin-$side']);
+      if (m != null && (m.keyword != null || m.share != null || m.px < 0)) return false;
+    }
+    final w = parseLen(k['width']);
+    if (w != null && w.share != null) return false;
+    final h = parseLen(k['height']);
+    if (h != null && h.share != null) return false;
+    if (va != 'baseline' && va != 'middle') return false;
+    if (k.tag == 'svg') {
+      final svgH = _svgSize(k).$2 + (_padding(k) + _border(k)).v + _marginEdges(k).v;
+      return svgH > 0 && svgH <= _lineHeightPx(t) + 0.5;
+    }
+    final parentWs = t['white-space'] ?? 'normal';
+    final parentWraps = parentWs != 'nowrap' && parentWs != 'pre' && t['text-wrap-mode'] != 'nowrap';
+    if (parentWraps && (w == null || !w.isPx)) return false;
+    final d = _display(k);
+    if (d != 'inline-block' && d != 'inline-flex') return false;
+    if (_Grid._hasStickyOrScroll(k) || (_absAt[k]?.isNotEmpty ?? false)) return false;
+    return _shortRigid(k) && Emitter._textOf(k).trim().length <= 24;
+  }
+
+  X _buildInlineAtomSpan(Node k) {
+    var child = _box(k, const Ctx(Parent.row));
+    final iw = _bb(k, 'width', horizontal: true);
+    if (!(iw?.isPx ?? false) && k.tag != 'svg' && k.tag != 'img' && !_contentWide(child)) {
+      child = Call('IntrinsicWidth', named: {'child': child});
+    }
+    final m = _marginEdges(k);
+    if (!m.isZero) {
+      child = Call(
+        'Padding',
+        named: {'padding': _insets(m, prop: 'margin', of: k), 'child': child},
+      );
+    }
+    final va = k['vertical-align'] ?? 'baseline';
+    final hasText = k.tag != 'svg' && k.tag != 'img' && Emitter._textOf(k).trim().isNotEmpty;
+    final align = switch (va) {
+      'middle' => 'PlaceholderAlignment.middle',
+      'top' || 'text-top' => 'PlaceholderAlignment.top',
+      'bottom' || 'text-bottom' => 'PlaceholderAlignment.bottom',
+      _ => hasText ? 'PlaceholderAlignment.baseline' : 'PlaceholderAlignment.aboveBaseline',
+    };
+    return Call(
+      'WidgetSpan',
+      named: {
+        'alignment': Lit(align),
+        if (align == 'PlaceholderAlignment.baseline' || align == 'PlaceholderAlignment.aboveBaseline')
+          'baseline': const Lit('TextBaseline.alphabetic'),
+        'child': child,
       },
     );
   }

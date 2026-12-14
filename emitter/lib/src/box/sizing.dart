@@ -212,9 +212,12 @@ extension _Sizing on Emitter {
           n.elementKids.length == 1 &&
           (n.elementKids.single.tag == 'img' || n.elementKids.single.tag == 'svg') &&
           n.kids.every((k) => k is Node || (k as Run).text.trim().isEmpty);
+      final emptyBox = !options.referenceOnly &&
+          n.kids.every((k) => k is Run && k.text.trim().isEmpty) &&
+          (_absAt[n]?.isEmpty ?? true);
       final hasFixedAxis = (w != null && w.isFixed) || (h != null && h.isFixed);
       final canNativeAspect = !options.referenceOnly &&
-          (replaced || _clips(n) || singleReplacedKid) &&
+          (replaced || _clips(n) || singleReplacedKid || emptyBox) &&
           _ratioOneLine(n) == null &&
           (hasFixedAxis || ((ctx.tightW || ctx.fillW) && !_hasIntrinsicWidthAncestor(n)));
       if (canNativeAspect) {
@@ -355,18 +358,44 @@ extension _Sizing on Emitter {
       }
       // CSS Sizing 3 / Values 4: percentage or `calc(P% ± Xpx)` `max-width` /
       // `min-width` (e.g. `max-width: calc(50% - 10px)` or `min(88%, 640px)`).
-      if (shareMaxW || shareMinW) {
-        _usesCssBox = true;
-        body = Call(
-          'FractionalConstraints',
-          named: {
-            if (shareMinW) 'minFactor': nx(minW.share!),
-            if (shareMinW && minW.px != 0) 'minOffset': nx(minW.px),
-            if (shareMaxW) 'maxFactor': nx(maxW.share!),
-            if (shareMaxW && maxW.px != 0) 'maxOffset': nx(maxW.px),
-            'child': body,
-          },
-        );
+      final swUnfixed = sw == null || sw.render(true) == 'double.infinity';
+      final redundantFullMaxW = !options.referenceOnly &&
+          shareMaxW &&
+          !shareMinW &&
+          maxW.share == 1 &&
+          maxW.px == 0 &&
+          swUnfixed &&
+          !_Flow._replacedTags.contains(n.tag) &&
+          !_display(n).startsWith('table') &&
+          (fracFillW || ctx.tightW || ctx.fillW || _widthFromAbove(n, forLayout: true));
+      if ((shareMaxW || shareMinW) && !redundantFullMaxW) {
+        if (!options.referenceOnly &&
+            shareMaxW &&
+            !shareMinW &&
+            maxW.px == 0 &&
+            maxW.share! > 0 &&
+            maxW.share! < 1 &&
+            fracFillW &&
+            body is Call &&
+            body.name == 'FractionallySizedBox' &&
+            body.named['widthFactor']?.render(true) == '1') {
+          body = Call(
+            'FractionallySizedBox',
+            named: {'widthFactor': nx(maxW.share!), 'child': body.named['child']},
+          );
+        } else {
+          _usesCssBox = true;
+          body = Call(
+            'FractionalConstraints',
+            named: {
+              if (shareMinW) 'minFactor': nx(minW.share!),
+              if (shareMinW && minW.px != 0) 'minOffset': nx(minW.px),
+              if (shareMaxW) 'maxFactor': nx(maxW.share!),
+              if (shareMaxW && maxW.px != 0) 'maxOffset': nx(maxW.px),
+              'child': body,
+            },
+          );
+        }
       } else if (maxW == null) {
         if (_bbBounded(n, 'max-width', horizontal: true) case final bm? when bm.preferred.share != null) {
           if (bm.max != null && bm.max!.isFixed && bm.min == null && !bm.preferred.viewport) {
@@ -398,7 +427,7 @@ extension _Sizing on Emitter {
       case 'fit-content' || '-webkit-fit-content':
         drawn = !options.referenceOnly && (_unbreakable(n) || _shortRigid(n))
             ? Call('IntrinsicWidth', named: {'child': drawn})
-            : _shrinkWidth(drawn);
+            : _shrinkWidth(drawn, node: n);
       case 'max-content':
         drawn = Call('IntrinsicWidth', named: {'child': drawn});
       case 'min-content':
@@ -448,9 +477,10 @@ extension _Sizing on Emitter {
         !stackFixedW &&
         (options.referenceOnly ||
             autoMinFlex ||
-            !ctx.tightW ||
+            (!ctx.tightW && !ctx.fillW) ||
             !_isFullWidthShare(n) ||
-            (!_widthFromAbove(n) && !ratioFixedW))) {
+            (!_widthFromAbove(n, forLayout: true) && !ratioFixedW) ||
+            (autoMinGrid && !ratioFixedW))) {
       final natural = (tag == 'svg' ? _svgDims(n.svg ?? '').$1 : _natural[n]?.$1) ?? 300.0;
       _usesCssBox = true;
       drawn = Call(
@@ -570,8 +600,17 @@ extension _Sizing on Emitter {
 
   /// Shrink-to-fit (CSS 2.1 10.3.5): the content's width, narrowed to the
   /// room where that is less, never under the longest word.
-  X _shrinkWidth(X child) {
+  X _shrinkWidth(X child, {Node? node}) {
     if (!options.referenceOnly && _contentWide(child)) return child;
+    if (!options.referenceOnly &&
+        node != null &&
+        !_needsTrueMinIntrinsicWidth(node) &&
+        node.tag != 'img' &&
+        node.tag != 'svg' &&
+        (node['aspect-ratio'] ?? 'auto') == 'auto' &&
+        !node.elementKids.any((k) => (k['aspect-ratio'] ?? 'auto') != 'auto' || k.tag == 'img')) {
+      return Call('IntrinsicWidth', named: {'child': child});
+    }
     _usesCssBox = true;
     return Call('ShrinkWidth', named: {'child': child});
   }
@@ -630,6 +669,16 @@ extension _Sizing on Emitter {
   /// `minIntrinsicWidth` to equal `maxIntrinsicWidth`; `ShrinkWidth` preserves it.
   bool _needsTrueMinIntrinsicWidth(Node n) => _hasMinIntrinsicAncestor(n, includeRowFlex: true);
 
+  bool _isPlainExpandedSlot(Node c, Node p) =>
+      !options.referenceOnly &&
+      _plainExpandedNodes.contains(c) &&
+      !p.ranges.any(
+        (b) =>
+            b.style.containsKey('display') ||
+            b.style.containsKey('grid-template-columns') ||
+            b.style.containsKey('flex-direction'),
+      );
+
   bool _hasMinIntrinsicAncestor(Node n, {required bool includeRowFlex}) {
     bool queriesMin(String? d, String? gtc, String? flexDir) {
       if (d == 'grid' || d == 'inline-grid') {
@@ -652,6 +701,10 @@ extension _Sizing on Emitter {
       if (_isAbs(c)) return false;
       final p = c.parent;
       if (p == null) return false;
+      if (_isPlainExpandedSlot(c, p)) {
+        c = p;
+        continue;
+      }
       final pd = _display(p);
       if (queriesMin(pd, p['grid-template-columns'], p['flex-direction'])) return true;
       for (final b in p.ranges) {
@@ -701,6 +754,10 @@ extension _Sizing on Emitter {
       final p = c.parent;
       if (p == null) return false;
       if (_isAbs(c)) return false;
+      if (_isPlainExpandedSlot(c, p)) {
+        c = p;
+        continue;
+      }
       final pd = _display(p);
       if ((pd == 'flex' || pd == 'inline-flex') && !_columnFlex(p)) {
         if (!_leastZero(c, row: true)) return true;
@@ -721,6 +778,10 @@ extension _Sizing on Emitter {
       }
       final p = c.parent;
       if (p == null || _isAbs(c)) return false;
+      if (_isPlainExpandedSlot(c, p)) {
+        c = p;
+        continue;
+      }
       final pd = _display(p);
       if (pd == 'grid' || pd == 'inline-grid') {
         if (!_leastZero(c, row: true)) {

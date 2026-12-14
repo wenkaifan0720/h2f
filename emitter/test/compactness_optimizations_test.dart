@@ -1269,9 +1269,79 @@ class _Bar extends StatelessWidget {
       },
     }, id: 'flex_and_grid_sizing');
     final code = (Emitter(page, Tokens(), options: const Options(plain: true))..lower()).render();
-    expect(code, contains('Compressible('));
+    // Equal flex:1 photo columns lower cleanly to stock Row + Expanded + AspectRatio
+    // (no FlexLine or Compressible needed when Row passes tight width directly).
+    expect(code, isNot(contains('FlexLine(')));
+    expect(code, isNot(contains('Compressible(')));
+    expect(code, contains('Expanded('));
+    expect(code, contains('AspectRatio('));
     expect(code, contains('Align('));
     expect(code, contains('width: 36'));
+
+    // When a min-width:auto flex row stays FlexLine (e.g. unequal padding along
+    // the line), the percentage-width img inside it still keeps Compressible.
+    final flexLinePage = Page.fromJson({
+      'viewport': {'width': 390, 'height': 844},
+      'pictures': {
+        'cov': {'width': 1024, 'height': 1024, 'ratio': 1.0},
+      },
+      'root': {
+        'id': 'root',
+        'tag': 'div',
+        'style': {'display': 'block', 'width': '390px'},
+        'children': [
+          {
+            'id': 'row',
+            'tag': 'div',
+            'style': {'display': 'flex', 'flex-direction': 'row', 'column-gap': '12px'},
+            'children': [
+              {
+                'id': 'col0',
+                'tag': 'div',
+                'style': {
+                  'display': 'flex',
+                  'flex-direction': 'column',
+                  'flex-grow': '1',
+                  'flex-shrink': '1',
+                  'flex-basis': '0%',
+                  'padding-left': '8px',
+                },
+                'children': [
+                  {
+                    'id': 'art0',
+                    'tag': 'img',
+                    'attrs': {'src': 'picture:cov'},
+                    'style': {'display': 'block', 'width': '100%', 'aspect-ratio': '1 / 1', 'object-fit': 'cover'},
+                  },
+                ],
+              },
+              {
+                'id': 'col1',
+                'tag': 'div',
+                'style': {
+                  'display': 'flex',
+                  'flex-direction': 'column',
+                  'flex-grow': '1',
+                  'flex-shrink': '1',
+                  'flex-basis': '0%',
+                },
+                'children': [
+                  {
+                    'id': 'art1',
+                    'tag': 'img',
+                    'attrs': {'src': 'picture:cov'},
+                    'style': {'display': 'block', 'width': '100%', 'aspect-ratio': '1 / 1', 'object-fit': 'cover'},
+                  },
+                ],
+              },
+            ],
+          },
+        ],
+      },
+    }, id: 'flex_line_compressible');
+    final flCode = (Emitter(flexLinePage, Tokens(), options: const Options(plain: true))..lower()).render();
+    expect(flCode, contains('FlexLine('));
+    expect(flCode, contains('Compressible('));
   });
 
   test('Blend + mask-image uses foreground DecoratedBox dstIn instead of ShaderMask', () {
@@ -1419,5 +1489,168 @@ class _Bar extends StatelessWidget {
     expect(code, isNot(contains('Flexible(')));
     // Definite-height multi-row auto grid keeps Tracks for CSS Grid §11.5 row stretching.
     expect(code, contains('Tracks('));
+  });
+
+  test('Standard Flutter widget lowerings: BackdropFilter, WidgetSpan, LineBox, RatioBox, ShrinkWidth, net gaps', () {
+    final page = Page.fromJson({
+      'viewport': {'width': 390, 'height': 844},
+      'pictures': {
+        'hero': {'width': 800, 'height': 600, 'ratio': 4 / 3},
+      },
+      'root': {
+        'id': 'html',
+        'tag': 'html',
+        'style': {'display': 'block', 'width': '390px', 'height': '844px', 'overflow-x': 'hidden', 'overflow-y': 'hidden'},
+        'children': [
+          {
+            'id': 'body',
+            'tag': 'div',
+            'style': {
+              'display': 'flex',
+              'flex-direction': 'column',
+              'width': '390px',
+              'height': '844px',
+              'overflow-x': 'hidden',
+              'overflow-y': 'hidden',
+              'row-gap': '10px',
+            },
+            'children': [
+              // 1. Sole root frame chain backdrop blur -> stock BackdropFilter (no ClippedBackdropBlur).
+              {
+                'id': 'blurBar',
+                'tag': 'div',
+                'style': {
+                  'display': 'flex',
+                  'flex-direction': 'row',
+                  'height': '48px',
+                  'align-items': 'center',
+                  'backdrop-filter': 'blur(16px)',
+                  'background-color': 'rgba(255, 255, 255, 0.8)',
+                },
+                'children': [
+                  // 2. Single-line fractional line-height inside fixed-height bar -> stock Text (no LineBox).
+                  {
+                    'id': 'barTitle',
+                    'tag': 'span',
+                    'style': {'display': 'block'},
+                    'text': {'font-size': '14px', 'line-height': '19.6px', 'color': 'rgb(0, 0, 0)'},
+                    'children': [
+                      {'text': 'Overview'},
+                    ],
+                  },
+                ],
+              },
+              // 3. Flex column with compensated negative top margin (`row-gap: 10px` + `margin-top: -4px` -> `SizedBox(height: 6)`).
+              {
+                'id': 'colGap',
+                'tag': 'div',
+                'style': {'display': 'flex', 'flex-direction': 'column', 'row-gap': '10px'},
+                'children': [
+                  {
+                    'id': 'topLine',
+                    'tag': 'div',
+                    'style': {'display': 'block'},
+                    'text': {'font-size': '14px', 'line-height': '20px', 'color': 'rgb(0, 0, 0)'},
+                    'children': [
+                      {'text': 'Header'},
+                    ],
+                  },
+                  {
+                    'id': 'compLabel',
+                    'tag': 'div',
+                    'style': {'display': 'block', 'margin-top': '-4px'},
+                    'text': {'font-size': '14px', 'line-height': '20px', 'color': 'rgb(0, 0, 0)'},
+                    'children': [
+                      // 4. Inline <svg> icon + fixed-width inline-block dot -> stock Text.rich + WidgetSpan.
+                      {
+                        'id': 'dot',
+                        'tag': 'span',
+                        'style': {
+                          'display': 'inline-block',
+                          'width': '8px',
+                          'height': '8px',
+                          'vertical-align': 'middle',
+                          'background-color': 'rgb(16, 185, 129)',
+                        },
+                      },
+                      {'text': ' Live status '},
+                      {
+                        'id': 'ic',
+                        'tag': 'svg',
+                        'svg': '<svg viewBox="0 0 12 12" width="12" height="12"><circle cx="6" cy="6" r="5"/></svg>',
+                        'style': {'display': 'inline', 'width': '12px', 'height': '12px', 'vertical-align': 'middle'},
+                      },
+                    ],
+                  },
+                ],
+              },
+              // 5. Empty aspect-ratio box -> stock AspectRatio (no RatioBox).
+              {
+                'id': 'emptyAr',
+                'tag': 'div',
+                'style': {
+                  'display': 'block',
+                  'width': '100%',
+                  'aspect-ratio': '16 / 9',
+                  'background-color': 'rgb(240, 240, 240)',
+                },
+              },
+              // 6. Redundant `max-width: 100%` elided -> no FractionalConstraints.
+              {
+                'id': 'pctRedundant',
+                'tag': 'div',
+                'style': {'display': 'block', 'width': '100%', 'max-width': '100%', 'height': '20px'},
+              },
+              // 7. `width: fit-content` outside minIntrinsicWidth ancestor -> IntrinsicWidth (no ShrinkWidth).
+              {
+                'id': 'fitBox',
+                'tag': 'div',
+                'style': {'display': 'block', 'width': 'fit-content', 'padding-left': '8px', 'padding-right': '8px'},
+                'text': {'font-size': '14px', 'line-height': '20px', 'color': 'rgb(0, 0, 0)'},
+                'children': [
+                  {'text': 'Fit-content badge label with several words'},
+                ],
+              },
+              // 8. Full-width + full-height clipped inline <img> -> stock Image (no InlineFlow/Compressible).
+              {
+                'id': 'clipWrap',
+                'tag': 'div',
+                'style': {
+                  'display': 'block',
+                  'width': '100%',
+                  'height': '120px',
+                  'overflow-x': 'hidden',
+                  'overflow-y': 'hidden',
+                },
+                'children': [
+                  {
+                    'id': 'clipImg',
+                    'tag': 'img',
+                    'attrs': {'src': 'picture:hero'},
+                    'style': {'display': 'inline', 'width': '100%', 'height': '100%', 'object-fit': 'cover'},
+                  },
+                ],
+              },
+            ],
+          },
+        ],
+      },
+    }, id: 'standard_flutter_lowerings');
+
+    final code = (Emitter(page, Tokens(), options: const Options(plain: true))..lower()).render();
+    expect(code, contains('BackdropFilter('));
+    expect(code, isNot(contains('ClippedBackdropBlur(')));
+    expect(code, isNot(contains('LineBox(')));
+    expect(code, contains('WidgetSpan('));
+    expect(code, isNot(contains('InlineFlow(')));
+    expect(code, contains('AspectRatio('));
+    expect(code, isNot(contains('RatioBox(')));
+    expect(code, contains('FractionallySizedBox('));
+    expect(code, isNot(contains('FractionalConstraints(')));
+    expect(code, isNot(contains('ShrinkWidth(')));
+    expect(code, isNot(contains('Compressible(')));
+    expect(code, contains('SizedBox(height: 6)'));
+    // Body column (with compensated negative margin) and all inner sections stay pure Flutter Column/Row.
+    expect(code, contains("const Text('Header'), const SizedBox(height: 6)"));
   });
 }

@@ -1303,7 +1303,7 @@ extension _Flex on Emitter {
         continue;
       }
       final kn = k as Node;
-      final apart = _itemApart(kn, allowAutoH: !options.referenceOnly && knownW);
+      final apart = _itemApart(kn, allowAutoH: !options.referenceOnly && knownW, allowUniformZ: !options.referenceOnly && kids.length == 1);
       if (apart != null) return no(apart);
       if (kn['margin-left'] == 'auto' || kn['margin-right'] == 'auto') hasAutoH = true;
       final (kind, why) = _flexAlong(kn, row: true, squeezed: squeezed);
@@ -1361,9 +1361,16 @@ extension _Flex on Emitter {
         final nBoxFit = _bb(n, 'width', horizontal: true);
         final ancRoomFit =
             (nBoxFit != null && nBoxFit.isPx) ? nBoxFit.px : _ancestorRoomW(n, allowRootFloor: true, bandFloor: true);
-        final fitsComfortably = ancRoomFit != null &&
-            !gapViewport &&
-            _estimatedRigidFit(n, items, gap, maxLimit: ancRoomFit - (_padding(n) + _border(n)).h - 16);
+        final fitsComfortably = !gapViewport &&
+            ((ancRoomFit != null &&
+                    (inner.parent != Parent.flexLine || !parentSqueezes || parentFitsNatural) &&
+                    _estimatedRigidFit(n, items, gap, maxLimit: ancRoomFit - (_padding(n) + _border(n)).h - 16)) ||
+                (ancRoomFit == null &&
+                    inner.parent != Parent.flexLine &&
+                    (!parentSqueezes || parentFitsNatural) &&
+                    !inTableCell &&
+                    items.every((k) => !explicitShrink(k) && isShort(k)) &&
+                    _estimatedRigidFit(n, items, gap, maxLimit: 220.0)));
         if (fitsComfortably) {
           for (final i in shrinkIdx) {
             if (!explicitShrink(items[i])) kinds[i] = _Along.rigid;
@@ -1618,6 +1625,26 @@ extension _Flex on Emitter {
     if (options.referenceOnly && !exact && !_widthFromAbove(n)) {
       return no('a line measured by its content whose widths a Row does not give');
     }
+    // An intrinsically-sized row (`!knownW`) with no growing items and a single
+    // non-ellipsis shrinking item measures to its content width in CSS Flexbox
+    // (§9.2), so promote that item to rigid when the row fits comfortably.
+    if (!options.referenceOnly &&
+        !knownW &&
+        inner.parent != Parent.flexLine &&
+        (!parentSqueezes || parentFitsNatural) &&
+        growing == 0 &&
+        shrinking == 1 &&
+        !hasAutoH &&
+        !inTableCell) {
+      final si = kinds.indexOf(_Along.shrinks);
+      final sk = items[si];
+      final explicit = sk is Node && (_leastZero(sk, row: true) || sk['text-overflow'] == 'ellipsis');
+      final short = sk is Run ? sk.text.trim().length <= 20 : _shortRigid(sk as Node);
+      if (!explicit && (short || (!gapViewport && _estimatedRigidFit(n, items, gap, maxLimit: 260.0)))) {
+        kinds[si] = _Along.rigid;
+        shrinking = 0;
+      }
+    }
     if ((growing > 0 || shrinking > 0) && !knownW) return no('a flexible item in a line of no given width');
     if (growing == 1 && !options.referenceOnly) {
       final gi = kinds.indexOf(_Along.grows);
@@ -1829,7 +1856,14 @@ extension _Flex on Emitter {
       final autoR = kn['margin-right'] == 'auto';
       if (autoL) children.add(Call('Spacer'));
       final stretched = rowStretch && crossOf[i] == stretchA && !stated[i];
-      X child = _box(kn, Ctx(Parent.row, tightW: kinds[i] == _Along.grows, tightH: stretched));
+      final isExpandedSlot = kinds[i] == _Along.grows;
+      if (isExpandedSlot) _plainExpandedNodes.add(kn);
+      X child;
+      try {
+        child = _box(kn, Ctx(Parent.row, tightW: isExpandedSlot, tightH: stretched));
+      } finally {
+        if (isExpandedSlot) _plainExpandedNodes.remove(kn);
+      }
       if (!stretched) {
         if (!stated[i]) child = _contentHigh(child);
         if (rowStretch) {
@@ -2115,6 +2149,8 @@ extension _Flex on Emitter {
                       final txt = Emitter._textOf(sn).trim();
                       final fs = px((sn.text ?? _inheritedText(sn))['font-size']) ?? 14;
                       sibEst += txt.length * fs * 0.62 + (_padding(sn) + _border(sn)).h + _pxOf(sn, 'margin-left') + _pxOf(sn, 'margin-right') + 12;
+                    } else if (_estNaturalNodeW(sn) case final natW?) {
+                      sibEst += natW + _pxOf(sn, 'margin-left') + _pxOf(sn, 'margin-right');
                     } else {
                       boundedSibs = false;
                       break;
@@ -2360,11 +2396,11 @@ extension _Flex on Emitter {
 
   /// Why [k] can be no plain child of a Row or a Column, read off its
   /// declarations; null where it can.
-  String? _itemApart(Node k, {bool allowAutoH = false}) {
+  String? _itemApart(Node k, {bool allowAutoH = false, bool allowUniformZ = false}) {
     if (_inClosedDetails(k)) return 'an item hidden in a closed details';
     if (_compressible(k)) return 'a picture of a percentage width';
     if (k['position'] == 'sticky') return 'a sticky item';
-    if (_isPositioned(k) && _z(k) != 0) return 'an item stacked by z-index';
+    if (!allowUniformZ && _isPositioned(k) && _z(k) != 0) return 'an item stacked by z-index';
     if (k['order'] != null && k['order'] != '0') return 'an item placed by order';
     if (k['aspect-ratio'] != null && k['aspect-ratio'] != 'auto') {
       final aw = _bb(k, 'width', horizontal: true), ah = _bb(k, 'height', horizontal: false);
@@ -2443,6 +2479,26 @@ extension _Flex on Emitter {
       return (_Along.rigid, null);
     }
     if (main != null && main.isFixed && _pictureTags.contains(k.tag)) return (_Along.rigid, null);
+    // CSS Flexbox §4.5: small fixed decorative boxes (`<= 48px`, empty),
+    // non-clipping icon/emoji boxes (`<= 48px`), and non-clipping fixed-width
+    // items whose content min-width + padding/border already meets their width
+    // do not shrink in flex rows.
+    if (!options.referenceOnly && row && main != null && main.isPx) {
+      final rawTxt = Emitter._textOf(k).trim();
+      if (main.px <= 48 && k.elementKids.isEmpty && rawTxt.isEmpty) {
+        return (_Along.rigid, null);
+      }
+      if (!_leastZero(k, row: true)) {
+        final padBorH = (_padding(k) + _border(k)).h;
+        if (main.px <= 48 && !RegExp(r'\s').hasMatch(rawTxt) && rawTxt.runes.length <= 4 && k.elementKids.length <= 1) {
+          return (_Along.rigid, null);
+        }
+        final contentMinW = _contentLeastWidth(k);
+        if (contentMinW != null && contentMinW + padBorH >= main.px - 0.5) {
+          return (_Along.rigid, null);
+        }
+      }
+    }
     // Text that does not wrap is as narrow at its least as at its most,
     // unless it is a scroll container, which takes away its automatic least size (4.5).
     if (row && _unbreakable(k) && !_isScrollContainer(k)) return (_Along.rigid, null);
@@ -2875,6 +2931,7 @@ extension _Flex on Emitter {
     final w = _bb(n, 'width', horizontal: true);
     if (w != null && w.isPx) return w.px;
     if (n.tag == 'svg') return _svgAttrSize(n, attrsOnly: true).$1 ?? (options.referenceOnly ? null : _svgSize(n).$1);
+    if (!options.referenceOnly && _compressible(n)) return (_padding(n) + _border(n)).h;
     if (_pictureTags.contains(n.tag) || _formTags.contains(n.tag) || _embedTags.contains(n.tag)) return null;
     if (w != null && !w.isAuto && (options.referenceOnly || (w.keyword != 'fit-content' && w.keyword != '-webkit-fit-content'))) {
       return null;
@@ -3224,6 +3281,14 @@ extension _Flex on Emitter {
       true,
     Call c when !options.referenceOnly && c.name == 'Row' && c.named['mainAxisSize']?.render(true) == 'MainAxisSize.min' =>
       true,
+    Call c when !options.referenceOnly && c.name == 'Stack' && c.named['children'] is ListX =>
+      () {
+        final nonPos = [
+          for (final item in (c.named['children'] as ListX).items)
+            if (item is! Call || (item.name != 'Positioned' && item.name != 'Positioned.fill')) item,
+        ];
+        return nonPos.length == 1 && _contentWide(nonPos.single);
+      }(),
     Call c when _widthThrough.contains(c.name) => c.named['child'] != null && _contentWide(c.named['child']!),
     _ => false,
   };
