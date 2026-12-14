@@ -897,6 +897,30 @@ extension _Flow on Emitter {
         },
       );
     }
+    // Single child with `height: 100%` filling a definite-height column (e.g.
+    // a full-height tab bar row inside a fixed-height nav pill) lowers directly
+    // to that child with tight height.
+    if (!options.referenceOnly &&
+        !reverse &&
+        safeFlexH &&
+        boundedH &&
+        stretch &&
+        kids.length == 1 &&
+        kids.single is Node &&
+        justify == 'MainAxisAlignment.start' &&
+        !_baselineAsked(n) &&
+        !_columnRtl(n)) {
+      final kn = kids.single as Node;
+      final s = _Flex._bare(kn['align-self']);
+      if (_isFullHeightShare(kn) &&
+          (s == null || s == 'auto' || s == 'normal' || s == 'stretch') &&
+          (_pxOf(kn, 'margin-top') == 0 && _pxOf(kn, 'margin-bottom') == 0) &&
+          (kn['margin-top'] != 'auto' && kn['margin-bottom'] != 'auto') &&
+          _plainBlockWhy(kn, 0, 0, flex: true, growsTightH: true, allowFullHeightShare: true) == null) {
+        stats.plainFlows++;
+        return _plainChild(kn, 0, 0, tightH: true);
+      }
+    }
     final canFlexGrow = !options.referenceOnly &&
         safeFlexH &&
         boundedH &&
@@ -1093,7 +1117,16 @@ extension _Flow on Emitter {
           return no('an item with an auto, percentage or negative margin');
         }
       }
-      if (_plainBlockWhy(k, 0, 0, flex: true, hasNegMargin: hasNegMargin, growsTightH: !options.referenceOnly && safeFlexH && grow > 0 && !inertGrow) case final why?) {
+      if (_plainBlockWhy(
+            k,
+            0,
+            0,
+            flex: true,
+            hasNegMargin: hasNegMargin,
+            growsTightH: !options.referenceOnly && safeFlexH && grow > 0 && !inertGrow,
+            allowAutoCenter: stretch || promoteColStretch,
+          )
+          case final why?) {
         return no(why);
       }
       // Auto side margins take a flex item's free space (8.1), which a
@@ -1165,6 +1198,13 @@ extension _Flow on Emitter {
       final fullShare = _isFullWidthShare(kn);
       final growsTightH = !options.referenceOnly && safeFlexH && grow > 0 && !noFreeSpaceGrow;
       final s = _Flex._bare(kn['align-self']);
+      final autoCenterAutoW = !options.referenceOnly &&
+          (stretch || promoteColStretch) &&
+          kn['margin-left'] == 'auto' &&
+          kn['margin-right'] == 'auto' &&
+          (_bb(kn, 'width', horizontal: true)?.isAuto ?? true) &&
+          ((_bb(kn, 'max-width', horizontal: true)?.keyword ?? 'none') == 'none') &&
+          !(kn.tag == 'svg' && _svgAttrSize(kn, attrsOnly: true).$1 != null);
       final customSelfAlign = !options.referenceOnly &&
           (stretch || promoteColStretch) &&
           const {'start', 'flex-start', 'center', 'end', 'flex-end'}.contains(s);
@@ -1175,7 +1215,11 @@ extension _Flow on Emitter {
         'CrossAxisAlignment.end' => 'Alignment.topRight',
         _ => 'Alignment.topLeft',
       };
-      if (customSelfAlign) {
+      if (autoCenterAutoW) {
+        X fit = _fitChild(kn, top: mt, bottom: mb);
+        if (growsTightH) fit = Call('SizedBox', named: {'height': const Lit('double.infinity'), 'child': fit});
+        item = Call('Align', named: {'alignment': const Lit('Alignment.topCenter'), 'child': fit});
+      } else if (customSelfAlign) {
         final al = switch (s) {
           'center' => 'Alignment.topCenter',
           'end' || 'flex-end' => 'Alignment.topRight',
@@ -1223,12 +1267,23 @@ extension _Flow on Emitter {
           final nRoomH = nh.px - (_padding(n) + _border(n)).v;
           return (kh.px - nRoomH).abs() <= 0.01 && _pxOf(kn, 'margin-top') == 0 && _pxOf(kn, 'margin-bottom') == 0;
         }();
+    final inUnstretchedRowFlex = !options.referenceOnly &&
+        !tightH &&
+        n.parent != null &&
+        const {'flex', 'inline-flex'}.contains(_display(n.parent!)) &&
+        !(n.parent!['flex-direction'] ?? 'row').startsWith('column') &&
+        (() {
+          final self = _Flex._bare(n['align-self']);
+          final eff = (self == null || self == 'auto') ? _Flex._bare(n.parent!['align-items']) : self;
+          return const {'flex-start', 'start', 'center', 'flex-end', 'end', 'self-start', 'self-end'}.contains(eff);
+        })();
     if (!options.referenceOnly &&
         !reverse &&
         children.length == 1 &&
         children.single is! ForX &&
         stretch &&
         !aligned &&
+        !inUnstretchedRowFlex &&
         justify == 'MainAxisAlignment.start' &&
         ((!tightH && _contentTall(n, flex: true)) || singleMatchesH)) {
       return children.single;
@@ -1237,7 +1292,9 @@ extension _Flow on Emitter {
       'Column',
       named: {
         // Not stretched, it is as tall as its items, in more room.
-        'mainAxisSize': (aligned || shrinkWrapH || canMinHJustify || canOverflowCol) ? const Lit('MainAxisSize.min') : null,
+        'mainAxisSize': (aligned || shrinkWrapH || canMinHJustify || canOverflowCol || inUnstretchedRowFlex)
+            ? const Lit('MainAxisSize.min')
+            : null,
         'mainAxisAlignment': (justify == 'MainAxisAlignment.start' || aligned || canOverflowCol) ? null : Lit(justify),
         'crossAxisAlignment': Lit(promoteColStretch ? 'CrossAxisAlignment.stretch' : align),
         'verticalDirection': reverse ? const Lit('VerticalDirection.up') : null,
@@ -1277,6 +1334,14 @@ extension _Flow on Emitter {
     if (k.tag == 'svg') {
       final sh = _svgSize(k).$2;
       return sh > 0 ? sh + (_padding(k) + _border(k)).v : null;
+    }
+    if (k.tag == 'img') {
+      final kw = _bb(k, 'width', horizontal: true);
+      final ar = Emitter._aspectRatio(k['aspect-ratio'])?.$2 ?? _natural[k]?.$3;
+      if (kw != null && kw.isPx && ar != null && ar > 0) {
+        return kw.px / ar + (_padding(k) + _border(k)).v;
+      }
+      return null;
     }
     final kw = _bb(k, 'width', horizontal: true);
     final boxW = kw != null && kw.isPx ? kw.px : availW;
@@ -1640,13 +1705,27 @@ extension _Flow on Emitter {
     final nd = _display(n);
     if (!options.referenceOnly && (_columnFlex(n) || const {'block', 'flow-root', 'list-item'}.contains(nd))) {
       final pd = _display(p);
-      final pBoxH = _bb(p, 'height', horizontal: false);
+      double? resolveFixedH(Node x) {
+        var cur = x;
+        var inset = 0.0;
+        for (var d = 0; d < 4; d++) {
+          final h = _bb(cur, 'height', horizontal: false);
+          if (h != null && h.isPx) return h.px - inset;
+          if (!_isFullHeightShare(cur)) return null;
+          final par = _boxParent(cur);
+          if (par == null) return null;
+          inset += (_padding(par) + _border(par)).v + _pxOf(cur, 'margin-top') + _pxOf(cur, 'margin-bottom');
+          cur = par;
+        }
+        return null;
+      }
+
+      final pBoxHPx = resolveFixedH(p);
       if ((pd == 'flex' || pd == 'inline-flex') &&
           !(p['flex-direction'] ?? 'row').startsWith('column') &&
-          pBoxH != null &&
-          pBoxH.isPx &&
+          pBoxHPx != null &&
           (parseLen(p['max-height'])?.keyword ?? 'none') == 'none') {
-        final roomH = pBoxH.px - (_padding(p) + _border(p)).v - (_padding(n) + _border(n)).v - _pxOf(n, 'margin-top') - _pxOf(n, 'margin-bottom');
+        final roomH = pBoxHPx - (_padding(p) + _border(p)).v - (_padding(n) + _border(n)).v - _pxOf(n, 'margin-top') - _pxOf(n, 'margin-bottom');
         final kids = [
           for (final k in _inFlow(n))
             if (k is Node || (k as Run).text.trim().isNotEmpty) k,
@@ -1895,6 +1974,8 @@ extension _Flow on Emitter {
     bool flex = false,
     bool hasNegMargin = false,
     bool growsTightH = false,
+    bool allowFullHeightShare = false,
+    bool allowAutoCenter = false,
   }) {
     if (_inClosedDetails(k) && (options.referenceOnly || (flex && _gap(k.parent?['row-gap']) != 0))) {
       return 'an item in closed details';
@@ -1964,9 +2045,17 @@ extension _Flow on Emitter {
       if (minW != null && !minW.isZero && !minW.isAuto) return 'an item with a least width';
       if (maxW != null && maxW.keyword != 'none' && !okMaxW) return 'an item with a greatest width';
       final hasW = okFixedW || (maxW != null && maxW.isFixed) || svgAttrW != null;
+      final autoCenterFlex = !options.referenceOnly &&
+          flex &&
+          allowAutoCenter &&
+          k['margin-left'] == 'auto' &&
+          k['margin-right'] == 'auto' &&
+          (w == null || w.isAuto) &&
+          (maxW == null || maxW.keyword == 'none') &&
+          !growsTightH;
       for (final s in ['left', 'right']) {
         final m = parseLen(k['margin-$s']);
-        if (m != null && m.isAuto && hasW && !options.referenceOnly) continue;
+        if (m != null && m.isAuto && (hasW || autoCenterFlex) && !options.referenceOnly) continue;
         if (m != null && (m.keyword != null || m.share != null || m.px < 0)) {
           return 'an item with an auto, percentage or negative side margin';
         }
@@ -1989,6 +2078,7 @@ extension _Flow on Emitter {
         h.isAuto ||
         fitContentH ||
         pctHeightIndefinite ||
+        (allowFullHeightShare && _isFullHeightShare(k)) ||
         (h.isPx && h.px >= frameV) ||
         (!options.referenceOnly && h.isFixed && h.viewport);
     if (!okHeight) return 'an item of a height not in px';
@@ -2083,6 +2173,21 @@ extension _Flow on Emitter {
         final ai = n['align-items'] ?? 'normal';
         if (ai != 'normal' && ai != 'stretch') return true;
       }
+      // Static-position unpainted auto-width block overlays inside a flex box
+      // (e.g. centered ring/gauge text stacks with `text-align: center`).
+      if (!flex && !grid && !hasL && !hasR && !hasTop && !hasBottom && _isFlexBox(p)) {
+        final unpainted = (n['background-color'] ?? 'rgba(0, 0, 0, 0)') == 'rgba(0, 0, 0, 0)' &&
+            (n['background-image'] ?? 'none') == 'none' &&
+            _border(n).isZero &&
+            !_drawsShadow(n['box-shadow'], inset: false) &&
+            (n['backdrop-filter'] ?? 'none') == 'none';
+        final ta = (n.text ?? _inheritedText(n))['text-align'] ?? n['text-align'];
+        final pj = p['justify-content'] ?? 'normal';
+        final alignSafe = ta == 'center' ||
+            ta == '-webkit-center' ||
+            const {'normal', 'flex-start', 'start'}.contains(pj);
+        if (unpainted && alignSafe) return true;
+      }
       return false;
     }
     if (_columnFlex(p)) {
@@ -2125,7 +2230,21 @@ extension _Flow on Emitter {
           (p['grid-auto-rows'] ?? 'auto').trim() == 'auto' &&
           (const {'none', 'auto', '1fr', 'minmax(0px, 1fr)', 'minmax(0, 1fr)'}.contains((p['grid-template-columns'] ?? 'none').trim()) ||
               (_Grid._plainGridTracks(p['grid-template-columns'], allowSingle: true)?.length == 1));
-      if (!singleColAutoGrid) return false;
+      // CSS Flexbox §9.4: a non-stretched auto-height flex column in an
+      // auto-height horizontal flex row is sized strictly to its content height
+      // along the cross axis without risk of overflowing a shorter row height.
+      final unstretchedRowFlexItem = !options.referenceOnly &&
+          flex &&
+          const {'flex', 'inline-flex'}.contains(_display(p)) &&
+          !(p['flex-direction'] ?? 'row').startsWith('column') &&
+          (_bb(p, 'height', horizontal: false)?.isAuto ?? true) &&
+          (parseLen(p['max-height'])?.keyword ?? 'none') == 'none' &&
+          (() {
+            final self = _Flex._bare(n['align-self']);
+            final eff = (self == null || self == 'auto') ? _Flex._bare(p['align-items']) : self;
+            return const {'flex-start', 'start', 'center', 'flex-end', 'end', 'self-start', 'self-end'}.contains(eff);
+          })();
+      if (!singleColAutoGrid && !unstretchedRowFlexItem) return false;
     }
     final okButtonParent = !options.referenceOnly && p.tag == 'button' && _controlLine(p) == null && (_bb(p, 'height', horizontal: false)?.isAuto ?? true);
     if ((_replacedTags.contains(p.tag) && !okButtonParent) || _controlLine(p) != null) return false;

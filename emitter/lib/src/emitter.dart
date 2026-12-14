@@ -3414,6 +3414,9 @@ class Emitter {
   /// (CSS 2.1 §17.6.2) and must lay out as a table rather than stacked blocks.
   final Set<Node> _plainTables = {};
   final Set<Node> _plainExpandedNodes = {};
+  final Set<Node> _boundedFlexSlotNodes = {};
+  final Set<Node> _plainRowNodes = {};
+  final Set<Node> _fitRigidSlotNodes = {};
 
   X _table(Node n, {bool tightW = false}) {
     if (!options.referenceOnly) {
@@ -8265,6 +8268,31 @@ class Emitter {
   /// expression when every state/scheme/band branch has the same constant
   /// standard [Border] dimensions (or `(0, 0, 0, 0)` when borderless), or null
   /// when border widths are unknown or vary across branches.
+  static X? _staticBoxDecorationRadius(X? x) => switch (x) {
+    Tok t => _staticBoxDecorationRadius(t.value),
+    Call c when c.name == 'BoxDecoration' && c.named['shape'] == null => c.named['borderRadius'],
+    _ => null,
+  };
+
+  static bool _isPlainRectDecoration(X? x) => switch (x) {
+    Tok t => _isPlainRectDecoration(t.value),
+    Call c when c.name == 'BoxDecoration' => c.named['shape'] == null && c.named['borderRadius'] == null,
+    _ => false,
+  };
+
+  static bool _containsBackdropFilter(X? x) => switch (x) {
+    null => false,
+    Ref r => r.call == null && _containsBackdropFilter(r.body),
+    Call c =>
+      c.name == 'BackdropFilter' ||
+          c.name == 'ClippedBackdropBlur' ||
+          c.pos.any(_containsBackdropFilter) ||
+          c.named.values.any(_containsBackdropFilter),
+    ListX l => l.items.any(_containsBackdropFilter),
+    Pick p => p.runs.any((r) => _containsBackdropFilter(r.$2)),
+    _ => false,
+  };
+
   static (double, double, double, double)? _staticBorderWidths(X? x) => switch (x) {
     null => (0.0, 0.0, 0.0, 0.0),
     Lit l when l.code == 'null' => (0.0, 0.0, 0.0, 0.0),
@@ -8424,6 +8452,67 @@ class Emitter {
       if (bw != null) {
         final borderless = _sameQuad(bw, (0.0, 0.0, 0.0, 0.0));
         if (borderless) {
+          // Fuse `DecoratedBox(decoration: D, child: ClipRRect/ClipRect(child: ...))`
+          // into `Container(decoration: D, clipBehavior: .antiAlias / .hardEdge, ...)`
+          // when D has no border, matching borderRadius (or plain rect), and no
+          // BackdropFilter inside (Flutter's Container clips inside DecoratedBox
+          // and outside Padding, preserving boxShadow outside the clip).
+          if ((inner.name == 'ClipRRect' || inner.name == 'ClipRect') &&
+              inner.named['clipper'] == null &&
+              inner.named['child'] != null &&
+              !_containsBackdropFilter(inner.named['child'])) {
+            final dec = c.named['decoration'];
+            final matchRRect = inner.name == 'ClipRRect' &&
+                inner.named['borderRadius'] != null &&
+                _staticBoxDecorationRadius(dec) != null &&
+                _same(_staticBoxDecorationRadius(dec)!, inner.named['borderRadius']!);
+            final matchRect = inner.name == 'ClipRect' && _isPlainRectDecoration(dec);
+            if (matchRRect || matchRect) {
+              final clip = matchRRect ? const Lit('Clip.antiAlias') : const Lit('Clip.hardEdge');
+              final clipped = peel(inner.named['child']);
+              if (clipped is Call && _plainPadding(clipped) != null) {
+                final pad = _plainPadding(clipped)!;
+                final child = pad.named['child']!;
+                final align = _plainAlign(child);
+                return Call(
+                  'Container',
+                  named: {
+                    if (key != null) 'key': key,
+                    if (align != null) 'alignment': align.alignment,
+                    'padding': pad.named['padding'],
+                    'decoration': dec,
+                    'clipBehavior': clip,
+                    'child': align != null ? align.child : child,
+                  },
+                  ctorConst: false,
+                )..why = c.why;
+              }
+              if (clipped != null && _plainAlign(clipped) != null) {
+                final align = _plainAlign(clipped)!;
+                return Call(
+                  'Container',
+                  named: {
+                    if (key != null) 'key': key,
+                    'alignment': align.alignment,
+                    'decoration': dec,
+                    'clipBehavior': clip,
+                    'child': align.child,
+                  },
+                  ctorConst: false,
+                )..why = c.why;
+              }
+              return Call(
+                'Container',
+                named: {
+                  if (key != null) 'key': key,
+                  'decoration': dec,
+                  'clipBehavior': clip,
+                  'child': inner.named['child'],
+                },
+                ctorConst: false,
+              )..why = c.why;
+            }
+          }
           if (_plainPadding(inner) case final pad?) {
             final child = pad.named['child']!;
             final align = _plainAlign(child);
@@ -8563,8 +8652,8 @@ class Emitter {
         )..why = c.why ?? inner.why;
       }
       if (inner.name == 'Container' &&
-          inner.named['width'] == null &&
-          inner.named['height'] == null &&
+          (w == null || inner.named['width'] == null || _same(w, inner.named['width'])) &&
+          (h == null || inner.named['height'] == null || _same(h, inner.named['height'])) &&
           inner.named['constraints'] == null &&
           inner.named['margin'] == null &&
           inner.named['child'] != null) {
@@ -8572,9 +8661,10 @@ class Emitter {
           'Container',
           named: {
             if (key != null) 'key': key,
-            if (w != null) 'width': w,
-            if (h != null) 'height': h,
-            ...inner.named,
+            if ((w ?? inner.named['width']) case final mw?) 'width': mw,
+            if ((h ?? inner.named['height']) case final mh?) 'height': mh,
+            for (final e in inner.named.entries)
+              if (e.key != 'width' && e.key != 'height') e.key: e.value,
           },
           ctorConst: false,
         )..why = c.why ?? inner.why;
@@ -8792,6 +8882,39 @@ class Emitter {
           },
           ctorConst: false,
         )..why = c.why ?? inner.why;
+      }
+    }
+    if (c.name == 'Container' &&
+        c.named['decoration'] != null &&
+        c.named['color'] == null &&
+        c.named['padding'] == null &&
+        c.named['alignment'] == null &&
+        c.named['clipBehavior'] == null &&
+        (inner.name == 'ClipRRect' || inner.name == 'ClipRect') &&
+        inner.named['clipper'] == null &&
+        inner.named['child'] != null &&
+        !_containsBackdropFilter(inner.named['child'])) {
+      final dec = c.named['decoration'];
+      final bw = _staticBorderWidths(dec);
+      if (bw != null && _sameQuad(bw, (0.0, 0.0, 0.0, 0.0))) {
+        final matchRRect = inner.name == 'ClipRRect' &&
+            inner.named['borderRadius'] != null &&
+            _staticBoxDecorationRadius(dec) != null &&
+            _same(_staticBoxDecorationRadius(dec)!, inner.named['borderRadius']!);
+        final matchRect = inner.name == 'ClipRect' && _isPlainRectDecoration(dec);
+        if (matchRRect || matchRect) {
+          final clip = matchRRect ? const Lit('Clip.antiAlias') : const Lit('Clip.hardEdge');
+          return Call(
+            'Container',
+            named: {
+              for (final e in c.named.entries)
+                if (e.key != 'child') e.key: e.value,
+              'clipBehavior': clip,
+              'child': inner.named['child'],
+            },
+            ctorConst: false,
+          )..why = c.why ?? inner.why;
+        }
       }
     }
     if (c.name == 'Container' &&
@@ -15461,14 +15584,71 @@ class _FocusStateState extends State<_FocusState> {
                     box2.named['height'] != null &&
                     _same(cur.named['width']!, box2.named['width']!) &&
                     _same(cur.named['height']!, box2.named['height']!)) {
+                  // Read-only probe through extracted Refs and DefaultTextStyle wrappers
+                  // to detect when the Container's body already starts with a ClipRect/ClipRRect.
                   var innerClip = box2.named['child'];
-                  while (innerClip is Ref && innerClip.call == null) {
-                    innerClip = innerClip.body;
+                  for (var hops = 0; hops < 4; hops++) {
+                    if (innerClip is Ref) {
+                      innerClip = innerClip.body;
+                    } else if (innerClip is Call &&
+                        (innerClip.name == 'DefaultTextStyle' || innerClip.name == 'DefaultTextStyle.merge') &&
+                        innerClip.named['child'] != null) {
+                      innerClip = innerClip.named['child'];
+                    } else {
+                      break;
+                    }
                   }
                   if (innerClip is Call &&
                       (innerClip.name == 'ClipRect' || innerClip.name == 'ClipRRect') &&
                       innerClip.named['clipper'] == null) {
                     return box2;
+                  }
+                }
+              }
+              // 2e) Collapse duplicate nested ColoredBox(C) -> ColoredBox(C) and
+              // ColoredBox(C) -> ClipRect -> ColoredBox(C) chains (pure proxy boxes
+              // sharing identical layout bounds).
+              if (cur.name == 'ColoredBox' &&
+                  cur.pos.isEmpty &&
+                  cur.named['key'] == null &&
+                  cur.named['color'] != null &&
+                  cur.named.keys.every((k) => k == 'color' || k == 'child') &&
+                  peeled is Call &&
+                  peeled.pos.isEmpty &&
+                  peeled.named['key'] == null) {
+                if (peeled.name == 'ColoredBox' &&
+                    peeled.named['color'] != null &&
+                    _same(cur.named['color']!, peeled.named['color']!) &&
+                    peeled.named['child'] != null) {
+                  cur = Call('ColoredBox', named: {'color': cur.named['color']!, 'child': peeled.named['child']!}, ctorConst: cur.ctorConst)
+                    ..why = cur.why ?? peeled.why;
+                } else if (peeled.name == 'ClipRect' &&
+                    peeled.named['clipper'] == null &&
+                    peeled.named['child'] != null) {
+                  var innerBox = peeled.named['child']!;
+                  while (innerBox is Ref && innerBox.call == null) {
+                    innerBox = innerBox.body;
+                  }
+                  if (innerBox is Call &&
+                      innerBox.name == 'ColoredBox' &&
+                      innerBox.pos.isEmpty &&
+                      innerBox.named['key'] == null &&
+                      innerBox.named['color'] != null &&
+                      _same(cur.named['color']!, innerBox.named['color']!) &&
+                      innerBox.named['child'] != null) {
+                    var innerClip = innerBox.named['child']!;
+                    while (innerClip is Ref && innerClip.call == null) {
+                      innerClip = innerClip.body;
+                    }
+                    final nextChild = (innerClip is Call &&
+                            (innerClip.name == 'ClipRect' || innerClip.name == 'ClipRRect') &&
+                            innerClip.pos.isEmpty &&
+                            innerClip.named['key'] == null &&
+                            innerClip.named['clipper'] == null)
+                        ? innerClip
+                        : Call('ClipRect', named: {...peeled.named, 'child': innerBox.named['child']!}, ctorConst: peeled.ctorConst);
+                    cur = Call('ColoredBox', named: {'color': cur.named['color']!, 'child': nextChild}, ctorConst: cur.ctorConst)
+                      ..why = cur.why ?? peeled.why;
                   }
                 }
               }

@@ -597,14 +597,18 @@ extension _Grid on Emitter {
     }
     var avail = bandFloor > 0 ? bandFloor.toDouble() : baseFloor;
     final selfChrome = (_padding(n) + _border(n)).h + _pxOf(n, 'margin-left') + _pxOf(n, 'margin-right');
+    var innerChrome = 0.0;
     var divisor = 1;
     for (var cur = n, p = n.parent; p != null; cur = p, p = p.parent) {
       final pw = identical(p, page.root) ? null : _bb(p, 'width', horizontal: true);
       final pFrame = (_padding(p) + _border(p)).h;
       if (pw != null && pw.isPx) {
-        avail = math.min(avail, pw.px - pFrame);
+        avail = math.min(avail, pw.px - pFrame - innerChrome);
+        if ((p['max-width'] ?? 'none') == 'none') break;
+        innerChrome += pFrame;
       } else {
         avail -= pFrame;
+        innerChrome += pFrame;
       }
       final pd = _display(p);
       if (pd == 'grid' || pd == 'inline-grid') {
@@ -633,7 +637,9 @@ extension _Grid on Emitter {
           }
         }
       }
-      avail -= _pxOf(p, 'margin-left') + _pxOf(p, 'margin-right');
+      final pmH = _pxOf(p, 'margin-left') + _pxOf(p, 'margin-right');
+      avail -= pmH;
+      innerChrome += pmH;
     }
     return math.max(0.0, avail / divisor - selfChrome);
   }
@@ -754,11 +760,20 @@ extension _Grid on Emitter {
       items.add((node: c, fixedStart: fixedStart, span: span, cellCross: cellCross));
     }
     if (items.isEmpty) return null;
-    // Uniform z-index across all cells (e.g. every card establishing a local
-    // stacking context with `position: relative; z-index: 1`) preserves document
-    // paint order; only bail when mixed paint levels reorder overlapping cells.
-    final paintLevels = {for (final it in items) _paintLevel(it.node)};
-    if (paintLevels.length > 1 && items.any((it) => _paintLevel(it.node) != 0 && (_absAt[it.node] ?? const []).isNotEmpty)) {
+    // Monotonically non-decreasing paint levels in document order preserve
+    // exact CSS Appendix E paint order inside Row/Column; only bail when an
+    // earlier cell has a strictly higher paint level than a later cell.
+    var maxPaintLevel = -0x7fffffff;
+    var paintReordered = false;
+    for (final it in items) {
+      final lvl = _paintLevel(it.node);
+      if (lvl < maxPaintLevel) {
+        paintReordered = true;
+        break;
+      }
+      maxPaintLevel = lvl;
+    }
+    if (paintReordered && items.any((it) => _paintLevel(it.node) != 0 && (_absAt[it.node] ?? const []).isNotEmpty)) {
       return null;
     }
 
@@ -1074,9 +1089,19 @@ extension _Grid on Emitter {
       }
       final rowHasStickyOrScroll = r.length > 1 && r.any((cell) => cell.node != null && _hasStickyOrScroll(cell.node!));
       final allSameCross = r.every((cell) => cell.cellCross == r.first.cellCross);
-      final effectiveRowCross = rowHasStickyOrScroll
+      var effectiveRowCross = rowHasStickyOrScroll
           ? 'CrossAxisAlignment.start'
           : (allSameCross ? r.first.cellCross : 'CrossAxisAlignment.stretch');
+      if (effectiveRowCross == 'CrossAxisAlignment.stretch' &&
+          allSameCross &&
+          r.every((cell) {
+            final c = cell.node;
+            if (c == null) return true;
+            final ch = _bb(c, 'height', horizontal: false);
+            return (ch != null && ch.isFixed) || (c.tag == 'svg' && ch == null && _svgAttrSize(c, attrsOnly: true).$2 != null);
+          })) {
+        effectiveRowCross = 'CrossAxisAlignment.start';
+      }
       final rowStretch = effectiveRowCross == 'CrossAxisAlignment.stretch';
 
       // Compute simplified integer flex weights for `fr` cells in this row.
