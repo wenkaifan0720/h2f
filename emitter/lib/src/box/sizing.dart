@@ -679,6 +679,16 @@ extension _Sizing on Emitter {
             b.style.containsKey('flex-direction'),
       );
 
+  bool _isPlainRowParent(Node p) =>
+      !options.referenceOnly &&
+      _plainRowNodes.contains(p) &&
+      !p.ranges.any(
+        (b) =>
+            b.style.containsKey('display') ||
+            b.style.containsKey('grid-template-columns') ||
+            b.style.containsKey('flex-direction'),
+      );
+
   bool _hasMinIntrinsicAncestor(Node n, {required bool includeRowFlex}) {
     bool queriesMin(String? d, String? gtc, String? flexDir) {
       if (d == 'grid' || d == 'inline-grid') {
@@ -701,7 +711,7 @@ extension _Sizing on Emitter {
       if (_isAbs(c)) return false;
       final p = c.parent;
       if (p == null) return false;
-      if (_isPlainExpandedSlot(c, p)) {
+      if (_isPlainExpandedSlot(c, p) || _isPlainRowParent(p)) {
         c = p;
         continue;
       }

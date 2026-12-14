@@ -1653,4 +1653,347 @@ class _Bar extends StatelessWidget {
     // Body column (with compensated negative margin) and all inner sections stay pure Flutter Column/Row.
     expect(code, contains("const Text('Header'), const SizedBox(height: 6)"));
   });
+
+  test('Wave 2 standard-widget lowerings & nesting reductions eliminate FlexLine/Tracks/LineBox/ClipRRect/IntrinsicHeight', () {
+    final page = Page.fromJson({
+      'viewport': {'width': 390, 'height': 844},
+      'pictures': {
+        'photo': {'width': 800, 'height': 600, 'ratio': 800 / 600},
+      },
+      'root': {
+        'id': 'html',
+        'tag': 'html',
+        'style': {
+          'display': 'block',
+          'width': '390px',
+          'background-color': 'rgb(20, 20, 24)',
+          'overflow-x': 'hidden',
+          'overflow-y': 'hidden',
+        },
+        'children': [
+          {
+            'id': 'body',
+            'tag': 'body',
+            'style': {
+              'display': 'flex',
+              'flex-direction': 'column',
+              'width': '390px',
+              'background-color': 'rgb(20, 20, 24)',
+              'overflow-x': 'hidden',
+              'overflow-y': 'hidden',
+            },
+            'children': [
+              // 1. Borderless rounded card with overflow:hidden -> Container(clipBehavior: .antiAlias) (no ClipRRect).
+              {
+                'id': 'roundedCard',
+                'tag': 'div',
+                'style': {
+                  'display': 'block',
+                  'background-color': 'rgb(30, 32, 38)',
+                  'border-top-left-radius': '16px',
+                  'border-top-right-radius': '16px',
+                  'border-bottom-right-radius': '16px',
+                  'border-bottom-left-radius': '16px',
+                  'overflow-x': 'hidden',
+                  'overflow-y': 'hidden',
+                  'padding-top': '12px',
+                  'padding-bottom': '12px',
+                  'padding-left': '14px',
+                  'padding-right': '14px',
+                },
+                'children': [
+                  // 2. HTML-attr <svg width="16"> stays rigid (no Flexible(SvgPicture.string)),
+                  //    and slash text in stock Row omits arg-less LineBox.
+                  {
+                    'id': 'goalRow',
+                    'tag': 'div',
+                    'style': {
+                      'display': 'flex',
+                      'flex-direction': 'row',
+                      'justify-content': 'space-between',
+                      'align-items': 'center',
+                    },
+                    'children': [
+                      {
+                        'id': 'goalTitle',
+                        'tag': 'span',
+                        'style': {'display': 'block'},
+                        'text': {'font-size': '14px', 'line-height': '20px', 'color': 'rgb(255, 255, 255)'},
+                        'children': [
+                          {'text': '142 / 150'},
+                        ],
+                      },
+                      {
+                        'id': 'chev',
+                        'tag': 'svg',
+                        'attrs': {'width': '16', 'height': '16'},
+                        'svg': '<svg width="16" height="16" viewBox="0 0 16 16"><path d="M6 4l4 4-4 4"/></svg>',
+                        'style': {'display': 'block'},
+                      },
+                    ],
+                  },
+                  // 3. Equal-height single-line stretch Row omits IntrinsicHeight.
+                  {
+                    'id': 'metaRow',
+                    'tag': 'div',
+                    'style': {
+                      'display': 'flex',
+                      'flex-direction': 'row',
+                      'justify-content': 'space-between',
+                      'align-items': 'stretch',
+                    },
+                    'children': [
+                      {
+                        'id': 'metaL',
+                        'tag': 'span',
+                        'style': {'display': 'block'},
+                        'text': {'font-size': '12px', 'line-height': '16px', 'color': 'rgb(160, 160, 170)'},
+                        'children': [
+                          {'text': '173 likes'},
+                        ],
+                      },
+                      {
+                        'id': 'metaR',
+                        'tag': 'span',
+                        'style': {'display': 'block'},
+                        'text': {'font-size': '12px', 'line-height': '16px', 'color': 'rgb(160, 160, 170)'},
+                        'children': [
+                          {'text': '2h ago'},
+                        ],
+                      },
+                    ],
+                  },
+                ],
+              },
+              // 4. Non-stretched flex column item in horizontal Row -> Column(mainAxisSize: .min).
+              {
+                'id': 'tabRow',
+                'tag': 'div',
+                'style': {
+                  'display': 'flex',
+                  'flex-direction': 'row',
+                  'justify-content': 'space-around',
+                  'align-items': 'center',
+                  'height': '64px',
+                },
+                'children': [
+                  {
+                    'id': 'tabItem',
+                    'tag': 'div',
+                    'style': {
+                      'display': 'flex',
+                      'flex-direction': 'column',
+                      'align-items': 'center',
+                      'row-gap': '3px',
+                    },
+                    'children': [
+                      {
+                        'id': 'tabDot',
+                        'tag': 'div',
+                        'style': {'display': 'block', 'width': '24px', 'height': '24px', 'background-color': 'rgb(99, 102, 241)'},
+                      },
+                      {
+                        'id': 'tabLbl',
+                        'tag': 'span',
+                        'style': {'display': 'block'},
+                        'text': {'font-size': '11px', 'line-height': '14px', 'color': 'rgb(255, 255, 255)'},
+                        'children': [
+                          {'text': 'Home'},
+                        ],
+                      },
+                    ],
+                  },
+                ],
+              },
+              // 5. Flex-wrap: wrap row with tiny pill badges -> Row(mainAxisSize: .min) (no FlexLine).
+              {
+                'id': 'badgeWrap',
+                'tag': 'div',
+                'style': {
+                  'display': 'flex',
+                  'flex-direction': 'row',
+                  'flex-wrap': 'wrap',
+                  'column-gap': '6px',
+                  'row-gap': '6px',
+                },
+                'children': [
+                  {
+                    'id': 'pill1',
+                    'tag': 'div',
+                    'style': {
+                      'display': 'flex',
+                      'flex-direction': 'row',
+                      'align-items': 'center',
+                      'column-gap': '6px',
+                      'padding-left': '8px',
+                      'padding-right': '8px',
+                    },
+                    'children': [
+                      {
+                        'id': 'pdot',
+                        'tag': 'div',
+                        'style': {'display': 'block', 'width': '8px', 'height': '8px', 'background-color': 'rgb(34, 197, 94)'},
+                      },
+                      {
+                        'id': 'plbl',
+                        'tag': 'span',
+                        'style': {'display': 'block'},
+                        'text': {'font-size': '12px', 'line-height': '16px', 'color': 'rgb(255, 255, 255)'},
+                        'children': [
+                          {'text': 'Core Team'},
+                        ],
+                      },
+                    ],
+                  },
+                ],
+              },
+              // 6. Static-position centered ring text overlay -> Column(mainAxisSize: .min) (no FlexLine).
+              {
+                'id': 'ringBox',
+                'tag': 'div',
+                'style': {
+                  'display': 'flex',
+                  'flex-direction': 'row',
+                  'align-items': 'center',
+                  'justify-content': 'center',
+                  'position': 'relative',
+                  'width': '116px',
+                  'height': '116px',
+                },
+                'children': [
+                  {
+                    'id': 'ringText',
+                    'tag': 'div',
+                    'style': {'display': 'block', 'position': 'absolute', 'text-align': 'center'},
+                    'text': {'text-align': 'center', 'font-size': '12px', 'line-height': '16px', 'color': 'rgb(255, 255, 255)'},
+                    'children': [
+                      {
+                        'id': 'r1',
+                        'tag': 'div',
+                        'style': {'display': 'block'},
+                        'children': [
+                          {'text': '89'},
+                        ],
+                      },
+                      {
+                        'id': 'r2',
+                        'tag': 'div',
+                        'style': {'display': 'block'},
+                        'children': [
+                          {'text': 'High'},
+                        ],
+                      },
+                    ],
+                  },
+                ],
+              },
+              // 7. 1fr 1fr 0.85fr grid with monotonic z-index + fixed heights -> Row of Expanded (no Tracks/IntrinsicHeight).
+              {
+                'id': 'photoGrid',
+                'tag': 'div',
+                'style': {
+                  'display': 'grid',
+                  'grid-template-columns': '1fr 1fr 0.85fr',
+                  'column-gap': '8px',
+                  'row-gap': '8px',
+                },
+                'children': [
+                  {
+                    'id': 'g1',
+                    'tag': 'img',
+                    'attrs': {'src': 'picture:photo'},
+                    'style': {'display': 'block', 'width': '100%', 'height': '120px', 'object-fit': 'cover'},
+                  },
+                  {
+                    'id': 'g2',
+                    'tag': 'img',
+                    'attrs': {'src': 'picture:photo'},
+                    'style': {'display': 'block', 'width': '100%', 'height': '120px', 'object-fit': 'cover'},
+                  },
+                  {
+                    'id': 'g3',
+                    'tag': 'div',
+                    'style': {'display': 'block', 'position': 'relative', 'z-index': '1', 'height': '120px'},
+                    'children': [
+                      {
+                        'id': 'g3ov',
+                        'tag': 'div',
+                        'style': {
+                          'display': 'block',
+                          'position': 'absolute',
+                          'left': '0px',
+                          'top': '0px',
+                          'right': '0px',
+                          'bottom': '0px',
+                        },
+                      },
+                    ],
+                  },
+                ],
+              },
+              // 8. Cross-axis negative margin-top on align-items:flex-start fixed-height Row -> Transform.translate (no FlexLine).
+              {
+                'id': 'negCrossRow',
+                'tag': 'div',
+                'style': {
+                  'display': 'flex',
+                  'flex-direction': 'row',
+                  'align-items': 'flex-start',
+                  'justify-content': 'space-around',
+                  'height': '64px',
+                },
+                'children': [
+                  {
+                    'id': 'nc1',
+                    'tag': 'div',
+                    'style': {'display': 'block', 'width': '24px', 'height': '24px', 'flex-shrink': '0'},
+                  },
+                  {
+                    'id': 'nc2',
+                    'tag': 'div',
+                    'style': {
+                      'display': 'block',
+                      'width': '30px',
+                      'height': '30px',
+                      'margin-top': '-4px',
+                      'flex-shrink': '0',
+                    },
+                  },
+                ],
+              },
+              // 9. Auto-width `margin: 0 auto` child in stretched flex column -> Align(alignment: .topCenter).
+              {
+                'id': 'autoCenterKid',
+                'tag': 'div',
+                'style': {
+                  'display': 'block',
+                  'margin-left': 'auto',
+                  'margin-right': 'auto',
+                },
+                'text': {'font-size': '13px', 'line-height': '18px', 'color': 'rgb(200, 200, 210)'},
+                'children': [
+                  {'text': 'Centered caption'},
+                ],
+              },
+            ],
+          },
+        ],
+      },
+    }, id: 'wave2_std_widgets_and_nesting');
+
+    final code = (Emitter(page, Tokens(), options: const Options(plain: true))..lower()).render();
+    expect(code, isNot(contains('FlexLine(')));
+    expect(code, isNot(contains('FlexCell(')));
+    expect(code, isNot(contains('Tracks(')));
+    expect(code, isNot(contains('TrackCell(')));
+    expect(code, isNot(contains('LineBox(')));
+    expect(code, isNot(contains('IntrinsicHeight(')));
+    expect(code, isNot(contains('ClipRRect(')));
+    expect(code, contains('clipBehavior: .antiAlias'));
+    expect(code, isNot(contains('Flexible(child: SvgPicture.string')));
+    expect(code, contains('Transform.translate(offset: const Offset(0, -4'));
+    expect(code, contains('Align(alignment: .topCenter'));
+    expect(code, contains('flex: 20'));
+    expect(code, contains('flex: 17'));
+  });
 }

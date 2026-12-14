@@ -149,7 +149,11 @@ extension _Filters on Emitter {
         var soleRootFrame = !options.referenceOnly && fullW && fullH;
         if (soleRootFrame) {
           for (var a = p.parent; a != null; a = a.parent) {
-            final visKids = a.elementKids.where((c) => _display(c) != 'none').length;
+            final visKids = a.elementKids.where((c) {
+              if (_display(c) == 'none') return false;
+              if (const {'style', 'script', 'link', 'meta', 'title', 'head'}.contains(c.tag)) return false;
+              return true;
+            }).length;
             if (visKids != 1) {
               soleRootFrame = false;
               break;

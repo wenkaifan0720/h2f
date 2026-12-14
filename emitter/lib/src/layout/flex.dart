@@ -1257,17 +1257,28 @@ extension _Flex on Emitter {
         _isFlexBox(n.parent!) &&
         !_columnFlex(n.parent!) &&
         (_num(n['flex-shrink']) ?? 1) != 0;
-    final parentFitsNatural = parentSqueezes &&
-        !options.referenceOnly &&
-        _estimatedRigidFit(
-          n.parent!,
-          [
-            for (final pk in _inFlow(n.parent!))
-              if (pk is Node || (pk as Run).text.trim().isNotEmpty) pk,
-          ],
-          _gap(n.parent!['column-gap']),
-          maxLimit: _ancestorRoomW(n.parent!, allowRootFloor: true, bandFloor: true) ?? 320.0,
-        );
+    final parentWrapRoom = parentSqueezes &&
+            !options.referenceOnly &&
+            (n.parent!['flex-wrap'] ?? 'nowrap') != 'nowrap'
+        ? (() {
+            final pw = _bb(n.parent!, 'width', horizontal: true);
+            final r = (pw != null && pw.isPx) ? pw.px : _ancestorRoomW(n.parent!, allowRootFloor: true, bandFloor: true);
+            return r == null ? null : r - (_padding(n.parent!) + _border(n.parent!)).h - 8;
+          })()
+        : null;
+    final parentFitsNatural = (parentSqueezes &&
+            !options.referenceOnly &&
+            ((parentWrapRoom != null && !gapViewport && _estimatedRigidFit(n, kids, gap, maxLimit: parentWrapRoom)) ||
+                _estimatedRigidFit(
+                  n.parent!,
+                  [
+                    for (final pk in _inFlow(n.parent!))
+                      if (pk is Node || (pk as Run).text.trim().isNotEmpty) pk,
+                  ],
+                  _gap(n.parent!['column-gap']),
+                  maxLimit: _ancestorRoomW(n.parent!, allowRootFloor: true, bandFloor: true) ?? 320.0,
+                ))) ||
+        (!options.referenceOnly && _fitRigidSlotNodes.contains(n));
     final inlineFlexNatural = !options.referenceOnly &&
         !knownW &&
         !hasGrowKid &&
@@ -1289,6 +1300,17 @@ extension _Flex on Emitter {
     final items = <Kid>[];
     final kinds = <_Along>[];
     var hasAutoH = false;
+    final rowHigh = _bb(n, 'height', horizontal: false);
+    final rowRoomH = rowHigh != null && rowHigh.isPx ? rowHigh.px - (_padding(n) + _border(n)).v : null;
+    final allowCrossNegSide = !options.referenceOnly &&
+        rowRoomH != null &&
+        inner.parent != Parent.flexLine &&
+        !horizScroll &&
+        !_isSafe(n['align-items'])
+        ? (align == 'CrossAxisAlignment.start'
+              ? 'top'
+              : (align == 'CrossAxisAlignment.end' ? 'bottom' : null))
+        : null;
     for (final k in kids) {
       if (k is Run) {
         if (!squeezed || runUnbreakable) {
@@ -1303,7 +1325,13 @@ extension _Flex on Emitter {
         continue;
       }
       final kn = k as Node;
-      final apart = _itemApart(kn, allowAutoH: !options.referenceOnly && knownW, allowUniformZ: !options.referenceOnly && kids.length == 1);
+      final apart = _itemApart(
+        kn,
+        allowAutoH: !options.referenceOnly && knownW,
+        allowUniformZ: !options.referenceOnly && kids.length == 1,
+        allowCrossNegRoomH: allowCrossNegSide != null ? rowRoomH : null,
+        allowCrossNegSide: allowCrossNegSide,
+      );
       if (apart != null) return no(apart);
       if (kn['margin-left'] == 'auto' || kn['margin-right'] == 'auto') hasAutoH = true;
       final (kind, why) = _flexAlong(kn, row: true, squeezed: squeezed);
@@ -1352,9 +1380,13 @@ extension _Flex on Emitter {
             items.single is Node &&
             ((_bb(items.single as Node, 'width', horizontal: true)?.isPx ?? false) ||
                 ((items.single as Node).tag == 'svg' && _svgSize(items.single as Node).$1 > 0));
-        if (singleFixed || (!gapViewport && _estimatedRigidFit(n, items, gap, maxLimit: 240.0))) {
+        final fitParentSlot = _fitRigidSlotNodes.contains(n);
+        final fitLimit = fitParentSlot ? (_ancestorRoomW(n, allowRootFloor: true, bandFloor: true) ?? 320.0) : 240.0;
+        if (singleFixed || (!gapViewport && _estimatedRigidFit(n, items, gap, maxLimit: fitLimit))) {
           for (final i in shrinkIdx) {
-            if (!explicitShrink(items[i])) kinds[i] = _Along.rigid;
+            final k = items[i];
+            final hasEllipsis = k is Node && k['text-overflow'] == 'ellipsis';
+            if (!explicitShrink(k) || (fitParentSlot && !hasEllipsis)) kinds[i] = _Along.rigid;
           }
         }
       } else if (shrinkIdx.length > 1) {
@@ -1638,14 +1670,63 @@ extension _Flex on Emitter {
         !inTableCell) {
       final si = kinds.indexOf(_Along.shrinks);
       final sk = items[si];
-      final explicit = sk is Node && (_leastZero(sk, row: true) || sk['text-overflow'] == 'ellipsis');
+      final fitParentSlot = _fitRigidSlotNodes.contains(n);
+      final hasEllipsis = sk is Node && sk['text-overflow'] == 'ellipsis';
+      final explicit = sk is Node && (_leastZero(sk, row: true) || hasEllipsis);
       final short = sk is Run ? sk.text.trim().length <= 20 : _shortRigid(sk as Node);
-      if (!explicit && (short || (!gapViewport && _estimatedRigidFit(n, items, gap, maxLimit: 260.0)))) {
+      final fitLimit = fitParentSlot ? (_ancestorRoomW(n, allowRootFloor: true, bandFloor: true) ?? 320.0) : 260.0;
+      if ((!explicit || (fitParentSlot && !hasEllipsis)) &&
+          (short || (!gapViewport && _estimatedRigidFit(n, items, gap, maxLimit: fitLimit)))) {
         kinds[si] = _Along.rigid;
         shrinking = 0;
       }
     }
-    if ((growing > 0 || shrinking > 0) && !knownW) return no('a flexible item in a line of no given width');
+    // A row inside a stock outer Row's `Flexible` slot (`_boundedFlexSlotNodes`)
+    // receives finite bounded `maxWidth`, so `Row(mainAxisSize: .min, children:
+    // [..., Flexible(...)])` lowers cleanly with zero IntrinsicWidth and zero
+    // overflow risk. Keep unpainted left-aligned/spaceBetween-head rows exact
+    // even when the shrinking child is a stretched Column; require a naturally
+    // content-wide shrinking child whenever `n` paints its own box or is centered/ended.
+    final nestedFlexibleRow = !options.referenceOnly &&
+        !knownW &&
+        _boundedFlexSlotNodes.contains(n) &&
+        growing == 0 &&
+        shrinking == 1 &&
+        !hasAutoH &&
+        !inTableCell &&
+        (() {
+          // If a non-shrinking fixed sibling does not declare `flex-shrink: 0`
+          // and the row can overflow, CSS shrinks that sibling proportionally
+          // whereas `Row` keeps it fixed — keep `FlexLine` for exact shrink.
+          if (!parentFitsNatural) {
+            for (var i = 0; i < items.length; i++) {
+              if (kinds[i] != _Along.rigid) continue;
+              final ok = items[i];
+              if (ok is Node && (_num(ok['flex-shrink']) ?? 1) != 0) {
+                final kw = _bb(ok, 'width', horizontal: true);
+                if (kw != null && kw.isPx) return false;
+              }
+            }
+          }
+          final p = n.parent;
+          if (p == null) return false;
+          final ownPaint = (n['background-color'] ?? 'rgba(0, 0, 0, 0)') != 'rgba(0, 0, 0, 0)' ||
+              (n['background-image'] ?? 'none') != 'none' ||
+              !(_padding(n) + _border(n)).isZero ||
+              _drawsShadow(n['box-shadow'], inset: false);
+          final pj = p['justify-content'] ?? 'normal';
+          final pKids = [for (final c in _inFlow(p)) if (c is Node || (c as Run).text.trim().isNotEmpty) c];
+          final safeStretchHost = !ownPaint &&
+              (const {'normal', 'flex-start', 'start'}.contains(pj) ||
+                  (pj == 'space-between' && pKids.length == 2 && identical(pKids.first, n)));
+          if (safeStretchHost) return true;
+          final si = kinds.indexOf(_Along.shrinks);
+          final sk = items[si];
+          return sk is Run || (sk is Node && sk.elementKids.isEmpty && !_isFlexBox(sk));
+        })();
+    if ((growing > 0 || shrinking > 0) && !knownW && !nestedFlexibleRow) {
+      return no('a flexible item in a line of no given width');
+    }
     if (growing == 1 && !options.referenceOnly) {
       final gi = kinds.indexOf(_Along.grows);
       final kn = items[gi] as Node;
@@ -1752,19 +1833,6 @@ extension _Flex on Emitter {
         }
       }
     }
-    // Flutter holds an item to the line's depth, where CSS lets a taller
-    // one hang out of a line of a stated height: a line of text, in its
-    // frame, taller than the room across a row of a stated height.
-    final rowHigh = _bb(n, 'height', horizontal: false);
-    if (rowHigh != null && rowHigh.isPx) {
-      final room = rowHigh.px - (_padding(n) + _border(n)).v;
-      for (final k in items) {
-        final h = k is Run
-            ? _lineHeightPx(t)
-            : (options.referenceOnly ? _textHigh(k as Node) : _minItemHeight(k as Node));
-        if (h != null && h > room + 0.01) return no('an item taller than the line');
-      }
-    }
     // Across the line: an item is stretched to the line's depth unless it
     // states its own (css-flexbox-1 9.4 step 11) or is aligned apart.
     const stretchA = 'CrossAxisAlignment.stretch';
@@ -1808,10 +1876,120 @@ extension _Flex on Emitter {
         return no('an item aligned apart from the others');
       }
       rowAlign = stretchA;
-    } else if (align == stretchA && crossOf.every((o) => o == stretchA) && stated.every((s) => s)) {
-      rowAlign = 'CrossAxisAlignment.start';
+    } else if (align == stretchA && crossOf.every((o) => o == stretchA)) {
+      // Every item either states its own fixed height, OR every item is a
+      // single-line non-wrapping unpainted leaf with the EXACT same line height
+      // (so CrossAxisAlignment.start produces identical layout box heights AND
+      // pixels without an IntrinsicHeight pass).
+      if (stated.every((s) => s)) {
+        rowAlign = 'CrossAxisAlignment.start';
+      } else if (!options.referenceOnly && items.length >= 2) {
+        final nBox = _bb(n, 'width', horizontal: true);
+        final roomW = (nBox != null && nBox.isPx) ? nBox.px : _ancestorRoomW(n, allowRootFloor: true, bandFloor: true);
+        final rowFitsOneLine = !gapViewport &&
+            roomW != null &&
+            _estimatedRigidFit(n, items, gap, maxLimit: roomW - (_padding(n) + _border(n)).h - 8);
+        double? commonH;
+        var allEqualSingleLine = true;
+        for (var i = 0; i < items.length; i++) {
+          final k = items[i];
+          double? ih;
+          if (stated[i]) {
+            final kn = k as Node;
+            final kh = _bb(kn, 'height', horizontal: false);
+            final baseH = kh != null && kh.isPx ? kh.px : (kn.tag == 'svg' ? _svgAttrSize(kn, attrsOnly: true).$2 : null);
+            if (baseH != null) ih = baseH + _pxOf(kn, 'margin-top') + _pxOf(kn, 'margin-bottom');
+          } else if (k is Run) {
+            if (rowFitsOneLine && k.text.trim().length <= 24 && !k.text.contains('\n')) {
+              ih = _lineHeightPx(t);
+            }
+          } else {
+            final kn = k as Node;
+            final kh = _bb(kn, 'height', horizontal: false);
+            final kMinH = parseLen(kn['min-height']);
+            final kd = _display(kn);
+            final isPlainLeaf = (_absAt[kn] ?? const []).isEmpty &&
+                !_clips(kn) &&
+                !_scrolls(kn) &&
+                (kn['background-color'] ?? 'rgba(0, 0, 0, 0)') == 'rgba(0, 0, 0, 0)' &&
+                (kn['background-image'] ?? 'none') == 'none' &&
+                _border(kn).isZero &&
+                !_drawsShadow(kn['box-shadow'], inset: false) &&
+                (kn['outline-style'] ?? 'none') == 'none' &&
+                (kn['backdrop-filter'] ?? 'none') == 'none' &&
+                _pxOf(kn, 'margin-top') == 0 &&
+                _pxOf(kn, 'margin-bottom') == 0 &&
+                (kh == null || kh.isAuto) &&
+                (kMinH == null || kMinH.isAuto || kMinH.isZero) &&
+                kd != 'flex' &&
+                kd != 'inline-flex' &&
+                kd != 'grid' &&
+                kd != 'inline-grid' &&
+                !kd.startsWith('table') &&
+                !_pictureTags.contains(kn.tag) &&
+                !_formTags.contains(kn.tag) &&
+                !_embedTags.contains(kn.tag) &&
+                kn.elementKids.isEmpty;
+            if (isPlainLeaf) {
+              final th = _textHigh(kn);
+              final txt = Emitter._textOf(kn).trim();
+              if (th != null && (_unbreakable(kn) || (rowFitsOneLine && txt.length <= 24 && !txt.contains('\n')))) {
+                ih = th;
+              }
+            }
+          }
+          if (ih == null) {
+            allEqualSingleLine = false;
+            break;
+          }
+          if (commonH == null) {
+            commonH = ih;
+          } else if ((ih - commonH).abs() > 0.1) {
+            allEqualSingleLine = false;
+            break;
+          }
+        }
+        if (allEqualSingleLine && commonH != null) {
+          rowAlign = 'CrossAxisAlignment.start';
+        }
+      }
     }
     final rowStretch = rowAlign == stretchA;
+    // Flutter holds an item to the line's depth, where CSS lets a taller
+    // one hang out of a line of a stated height: defer to `OverflowBox`
+    // (`overflowCross`) only when every precondition for `overflowCross` holds.
+    var forceOverflowCross = false;
+    if (rowHigh != null && rowHigh.isPx) {
+      final room = rowHigh.px - (_padding(n) + _border(n)).v;
+      var hasTallItem = false;
+      for (final k in items) {
+        final h = k is Run
+            ? _lineHeightPx(t)
+            : (options.referenceOnly ? _textHigh(k as Node) : _minItemHeight(k as Node));
+        if (h != null && h > room + 0.01) {
+          hasTallItem = true;
+          break;
+        }
+      }
+      if (hasTallItem) {
+        final canOverflowCross = !options.referenceOnly &&
+            hasOwnSizedH &&
+            !n.ranges.any(
+              (r) =>
+                  r.style.containsKey('height') ||
+                  r.style.containsKey('padding-top') ||
+                  r.style.containsKey('padding-bottom'),
+            ) &&
+            !horizScroll &&
+            !rowStretch &&
+            !mixedCross &&
+            rowAlign != 'CrossAxisAlignment.baseline' &&
+            !_isSafe(n['align-items']) &&
+            items.every((k) => k is Node && (parseLen(k['height'])?.share ?? 0) == 0);
+        if (!canOverflowCross) return no('an item taller than the line');
+        forceOverflowCross = true;
+      }
+    }
     if (rowAlign == 'CrossAxisAlignment.baseline' &&
         items.any((k) => k is Node && !_hasRealTextBaseline(k))) {
       return no('a baseline-aligned item without a text baseline');
@@ -1857,12 +2035,33 @@ extension _Flex on Emitter {
       if (autoL) children.add(Call('Spacer'));
       final stretched = rowStretch && crossOf[i] == stretchA && !stated[i];
       final isExpandedSlot = kinds[i] == _Along.grows;
+      final isBoundedFlexSlot = !options.referenceOnly && knownW && kinds[i] == _Along.shrinks;
+      final isFitRigidSlot = !options.referenceOnly &&
+          knownW &&
+          kinds[i] == _Along.rigid &&
+          _isFlexBox(kn) &&
+          !_columnFlex(kn) &&
+          !overflowRow &&
+          growing == 0 &&
+          shrinking == 0 &&
+          !gapViewport &&
+          (() {
+            final nBox = _bb(n, 'width', horizontal: true);
+            final room = (nBox != null && nBox.isPx) ? nBox.px : _ancestorRoomW(n, allowRootFloor: true, bandFloor: true);
+            return room != null && _estimatedRigidFit(n, items, gap, maxLimit: room - (_padding(n) + _border(n)).h - 4);
+          })();
       if (isExpandedSlot) _plainExpandedNodes.add(kn);
+      if (isBoundedFlexSlot) _boundedFlexSlotNodes.add(kn);
+      if (isFitRigidSlot) _fitRigidSlotNodes.add(kn);
+      _plainRowNodes.add(n);
       X child;
       try {
         child = _box(kn, Ctx(Parent.row, tightW: isExpandedSlot, tightH: stretched));
       } finally {
+        _plainRowNodes.remove(n);
         if (isExpandedSlot) _plainExpandedNodes.remove(kn);
+        if (isBoundedFlexSlot) _boundedFlexSlotNodes.remove(kn);
+        if (isFitRigidSlot) _fitRigidSlotNodes.remove(kn);
       }
       if (!stretched) {
         if (!stated[i]) child = _contentHigh(child);
@@ -1896,7 +2095,15 @@ extension _Flex on Emitter {
           (inner) => useShrink ? _shrinkWidth(inner) : Call('IntrinsicWidth', named: {'child': inner}),
         );
       }
-      final m = _marginEdges(kn, skipHorizontal: autoL || autoR);
+      final rawMt = parseLen(kn['margin-top'])?.px ?? 0;
+      final rawMb = parseLen(kn['margin-bottom'])?.px ?? 0;
+      final crossShiftY = rawMt < 0 ? rawMt : (rawMb < 0 ? -rawMb : 0.0);
+      final m = _marginEdges(
+        kn,
+        top: rawMt < 0 ? 0.0 : null,
+        bottom: rawMb < 0 ? 0.0 : null,
+        skipHorizontal: autoL || autoR,
+      );
       if (!m.isZero) {
         child = Emitter._wrapInsideSticky(
           child,
@@ -1906,6 +2113,16 @@ extension _Flex on Emitter {
               'padding': _insets(m, prop: 'margin', of: kn),
               'child': inner,
             },
+          ),
+        );
+      }
+      if (crossShiftY != 0.0) {
+        child = Emitter._wrapInsideSticky(
+          child,
+          (inner) => Call(
+            'Transform.translate',
+            named: {'offset': Call('Offset', pos: [const Lit('0'), nx(crossShiftY)]), 'child': inner},
+            ctorConst: false,
           ),
         );
       }
@@ -1941,33 +2158,34 @@ extension _Flex on Emitter {
         crossRoomH != null &&
         !rowStretch &&
         !items.any((k) => k is Node && (parseLen(k['height'])?.share ?? 0) > 0) &&
-        () {
-          final roomH = crossRoomH;
-          for (final k in items) {
-            if (k is! Node) continue;
-            if ((parseLen(k['margin-top'])?.px ?? 0) < 0 || (parseLen(k['margin-bottom'])?.px ?? 0) < 0) {
-              return true;
-            }
-            final kh = _bb(k, 'height', horizontal: false);
-            if (kh != null && kh.isPx) {
-              if (kh.px + _pxOf(k, 'margin-top') + _pxOf(k, 'margin-bottom') > roomH + 0.01) return true;
-              continue;
-            }
-            if (k.tag == 'svg') {
-              final sh = _svgSize(k).$2;
-              if (sh > 0 && sh + (_padding(k) + _border(k)).v <= roomH + 0.01) continue;
-            }
-            final th = _textHigh(k);
-            if (th != null && (_unbreakable(k) || Emitter._textOf(k).trim().length <= 24) && th <= roomH + 0.01) {
-              continue;
-            }
-            final estH = _estColumnItemHeight(k);
-            if (estH == null || estH + _pxOf(k, 'margin-top') + _pxOf(k, 'margin-bottom') > roomH + 0.01) {
-              return true;
-            }
-          }
-          return false;
-        }();
+        (forceOverflowCross ||
+            () {
+              final roomH = crossRoomH;
+              for (final k in items) {
+                if (k is! Node) continue;
+                if ((parseLen(k['margin-top'])?.px ?? 0) < 0 || (parseLen(k['margin-bottom'])?.px ?? 0) < 0) {
+                  return true;
+                }
+                final kh = _bb(k, 'height', horizontal: false);
+                if (kh != null && kh.isPx) {
+                  if (kh.px + _pxOf(k, 'margin-top') + _pxOf(k, 'margin-bottom') > roomH + 0.01) return true;
+                  continue;
+                }
+                if (k.tag == 'svg') {
+                  final sh = _svgSize(k).$2;
+                  if (sh > 0 && sh + (_padding(k) + _border(k)).v <= roomH + 0.01) continue;
+                }
+                final th = _textHigh(k);
+                if (th != null && (_unbreakable(k) || Emitter._textOf(k).trim().length <= 24) && th <= roomH + 0.01) {
+                  continue;
+                }
+                final estH = _estColumnItemHeight(k);
+                if (estH == null || estH + _pxOf(k, 'margin-top') + _pxOf(k, 'margin-bottom') > roomH + 0.01) {
+                  return true;
+                }
+              }
+              return false;
+            }());
     if (!options.referenceOnly &&
         !overflowRow &&
         !overflowCross &&
@@ -2396,7 +2614,13 @@ extension _Flex on Emitter {
 
   /// Why [k] can be no plain child of a Row or a Column, read off its
   /// declarations; null where it can.
-  String? _itemApart(Node k, {bool allowAutoH = false, bool allowUniformZ = false}) {
+  String? _itemApart(
+    Node k, {
+    bool allowAutoH = false,
+    bool allowUniformZ = false,
+    double? allowCrossNegRoomH,
+    String? allowCrossNegSide,
+  }) {
     if (_inClosedDetails(k)) return 'an item hidden in a closed details';
     if (_compressible(k)) return 'a picture of a percentage width';
     if (k['position'] == 'sticky') return 'a sticky item';
@@ -2412,6 +2636,12 @@ extension _Flex on Emitter {
       if (m == null) continue;
       final l = parseLen(m);
       if (allowAutoH && (s == 'left' || s == 'right') && (l?.isAuto ?? false)) continue;
+      if (allowCrossNegRoomH != null && s == allowCrossNegSide && l != null && l.isPx && l.px < 0) {
+        final kh = _bb(k, 'height', horizontal: false);
+        final otherSide = s == 'top' ? 'bottom' : 'top';
+        final otherPx = parseLen(k['margin-$otherSide'])?.px ?? 0;
+        if (otherPx >= 0 && kh != null && kh.isPx && kh.px + otherPx <= allowCrossNegRoomH) continue;
+      }
       if (l == null || !l.isPx || l.px < 0) return 'an item with an auto, negative or relative margin';
     }
     final self = _bare(k['align-self']);
@@ -2479,6 +2709,9 @@ extension _Flex on Emitter {
       return (_Along.rigid, null);
     }
     if (main != null && main.isFixed && _pictureTags.contains(k.tag)) return (_Along.rigid, null);
+    if (!options.referenceOnly && row && k.tag == 'svg' && main == null && _svgAttrSize(k, attrsOnly: true).$1 != null) {
+      return (_Along.rigid, null);
+    }
     // CSS Flexbox §4.5: small fixed decorative boxes (`<= 48px`, empty),
     // non-clipping icon/emoji boxes (`<= 48px`), and non-clipping fixed-width
     // items whose content min-width + padding/border already meets their width
@@ -3303,12 +3536,12 @@ extension _Flex on Emitter {
   static const _heightThrough = {
     'Padding', 'DecoratedBox', 'ClipRect', 'ClipRRect', 'ClipPath', 'Opacity', 'Semantics', 'KeyedSubtree', //
     'Transform', 'Transform.translate', 'Transform.scale', 'FractionalTranslation', 'ConstrainedBox', //
-    'IntrinsicWidth', 'DefaultTextStyle', 'DefaultTextStyle.merge', 'ColoredBox', 'MouseRegion', 'SnappedPicture', //
+    'IntrinsicWidth', 'ShrinkWidth', 'Spill', 'DefaultTextStyle', 'DefaultTextStyle.merge', 'ColoredBox', 'MouseRegion', 'SnappedPicture', //
     'StateOwner', 'StateToggle', 'HtmlLink', 'HtmlAnchorTarget', 'AnimatedScale', 'AnimatedOpacity', 'GestureDetector',
   };
   static const _contentTallWidgets = {
     'Text', 'Text.rich', 'RichText', 'InlineFlow', 'FlexLine', 'Row', 'Wrap', 'IntrinsicHeight', 'Tracks', 'LineBox', //
-    'SvgPicture.string', 'Image', 'Image.memory',
+    'TableBox', 'TableCaptions', 'Table', 'SvgPicture.string', 'Image', 'Image.memory',
   };
 
   /// Whether anything lays [n] out on its first baseline: up from [n] while
