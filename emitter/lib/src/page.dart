@@ -261,7 +261,7 @@ class Page {
     if (isSystemFamily(face)) return face.loadFamily;
     final files = [
       for (final f in fonts)
-        if (f.loadFamily == face.loadFamily) f.file,
+        if (f.loadFamily == face.loadFamily) '${f.fileIdentity}|${f.weight}|${f.style}|${f.stretch}',
     ]..sort();
     var h = 0x811c9dc5; // FNV-1a, stable from run to run.
     for (final c in files.join('|').codeUnits) {
@@ -395,6 +395,29 @@ class Face {
 
   /// A file of macOS's own ([systemFontsDir]).
   bool get system => file.startsWith(systemFontsDir);
+
+  /// Stable identity for this face file across runs and staging directories:
+  /// basename, byte length, and FNV-1a byte digest (falling back to [file]
+  /// when the path does not exist on disk).
+  String get fileIdentity => _fileDigests.putIfAbsent(file, () {
+    final name = file.split(Platform.pathSeparator).last;
+    try {
+      final f = File(file);
+      if (f.existsSync()) {
+        final bytes = f.readAsBytesSync();
+        var h = 0x811c9dc5;
+        for (final b in bytes) {
+          h = ((h ^ b) * 0x01000193) & 0xFFFFFFFF;
+        }
+        return '$name:${bytes.length}:${h.toRadixString(16)}';
+      }
+    } on Object {
+      // Fall through to raw path for synthetic/non-existent paths.
+    }
+    return file;
+  });
+
+  static final Map<String, String> _fileDigests = {};
 
   /// The stretch as a percentage of the normal width.
   double get stretchPercent => stretchOf(stretch);

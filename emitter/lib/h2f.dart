@@ -44,18 +44,20 @@ class Emitted {
 /// Lowers [pages] together, so they share `tokens.dart`, and writes them to
 /// [dir].
 Emitted emitPages(List<Page> pages, String dir, Options options) {
-  // A family that two pages give different files (a subset and the full
-  // face, two versions) is two families, each named by its files; one with
-  // the same files everywhere is registered once under its own name.
-  final fileSets = <String, Set<String>>{};
+  // A family clashes only when two pages bind the same face slot
+  // (weight, style, stretch) to different font files — NOT when one page
+  // simply uses a subset of weights (e.g. 400 vs 400+700).
+  final slotFiles = <String, Map<String, Set<String>>>{};
   for (final p in pages) {
     for (final f in p.fonts) {
-      fileSets.putIfAbsent(f.loadFamily, () => {}).add(p.familyKey(f));
+      if (p.isSystemFamily(f)) continue;
+      final slot = '${f.weight}|${f.style}|${f.stretch}';
+      slotFiles.putIfAbsent(f.loadFamily, () => {}).putIfAbsent(slot, () => {}).add(f.fileIdentity);
     }
   }
   final clashing = {
-    for (final e in fileSets.entries)
-      if (e.value.length > 1) e.key,
+    for (final e in slotFiles.entries)
+      if (e.value.values.any((files) => files.length > 1)) e.key,
   };
   if (clashing.isNotEmpty) options = options.withKeyedFamilies(clashing);
   // Reserve the fixed package API and the types the generated libraries
@@ -464,7 +466,7 @@ Emitted emitPages(List<Page> pages, String dir, Options options) {
       final name = options.familyPerPage || options.keyedFamilies.contains(f.loadFamily)
           ? p.familyKey(f)
           : f.loadFamily;
-      faces.putIfAbsent(name, () => {})['${f.file}|${f.weight}|${f.style}'] = {
+      faces.putIfAbsent(name, () => {})['${f.fileIdentity}|${f.weight}|${f.style}|${f.stretch}'] = {
         'file': f.file,
         'weight': f.weight,
         'style': f.style,
