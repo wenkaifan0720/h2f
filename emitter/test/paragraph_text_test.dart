@@ -167,4 +167,65 @@ void main() {
     expect(negCode, isNot(contains('LineBox(')));
     expect(negCode, isNot(contains(r'\u200B')));
   });
+
+  test('fluid font-size with constant fractional line-height ratio emits LineBox(height:)', () {
+    final page = Page.fromJson({
+      'viewport': {'width': 1440, 'height': 900},
+      'bands': [0, 640, 1024],
+      'root': {
+        'id': 'e0',
+        'tag': 'div',
+        'style': {'display': 'block'},
+        'children': [
+          {
+            'id': 'e1',
+            'tag': 'h1',
+            'style': {'display': 'block'},
+            'text': {'font-size': '44px', 'line-height': '47.52px', 'font-weight': '600'},
+            'ranges': [
+              {
+                'min': 0,
+                'max': 639,
+                'style': const <String, String>{},
+                'text': {'font-size': '30.18px', 'line-height': '32.5944px'},
+              },
+              {
+                'min': 640,
+                'max': 1023,
+                'style': const <String, String>{},
+                'text': {'font-size': '38.496px', 'line-height': '41.5757px'},
+              },
+            ],
+            'children': [
+              {'text': 'Cast-iron peach tatin with brown-butter caramel'},
+            ],
+          },
+        ],
+      },
+    }, id: 'fluid_lh');
+    final code = (Emitter(page, Tokens(), options: const Options(plain: true))..lower()).render();
+    expect(code, contains('LineBox('));
+    expect(code, contains('height: 1.08'));
+  });
+
+  test('font face with broken OS/2 weight 0 defaults to 400 rather than FontWeight.w100', () {
+    final page = Page.fromJson({
+      'viewport': {'width': 390, 'height': 844},
+      'fonts': [
+        {'family': 'Apple Chancery', 'file': '/System/Library/Fonts/Supplemental/Apple Chancery.ttf', 'weight': '0', 'style': 'normal'},
+      ],
+      'root': {
+        'id': 'e0',
+        'tag': 'div',
+        'style': {'display': 'block'},
+        'text': {'font-family': 'Apple Chancery', 'font-size': '24px', 'font-weight': '400'},
+        'children': [
+          {'text': 'pick cave wall color'},
+        ],
+      },
+    }, id: 'zero_weight');
+    final code = (Emitter(page, Tokens(), options: const Options(plain: true))..lower()).render();
+    expect(code, isNot(contains('FontWeight.w100')));
+    expect(code, isNot(contains('.w100')));
+  });
 }

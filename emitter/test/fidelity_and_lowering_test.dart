@@ -185,8 +185,10 @@ void main() {
     }, width: 1024, height: 900);
     expect(code, contains('.clamp(36, 62)'));
     expect(code, contains('* -0.025'));
-    // Fluid branch (>= 640) must NOT be wrapped in a fixed-px LineBox.
-    expect(code, contains("width >= 640 ? Text('Houses that hold"));
+    // Fluid branch (>= 640) must use unitless LineBox(height: 1.02), never a fixed-px lineHeight.
+    expect(code, contains('LineBox('));
+    expect(code, contains('height: 1.02'));
+    expect(code, isNot(contains('lineHeight: 48')));
   });
 
   test('R5: aligned single-column grid with width:100% max-width child does not wrap in ShrinkWidth', () {

@@ -1177,12 +1177,17 @@ extension _Inline on Emitter {
     final lhRaw = t['line-height'] ?? 'normal';
     double? height;
     // The emoji face's ascent and descent are the platform's, by size
-    // (Chrome on macOS: 14 and 4 at 11px, 20 and 6 at 16px), not its file's.
-    // At `normal` its text takes them, not a height stated over it.
+    // (Chrome on macOS: 18 at 11px, 26 at 16px, 28 at 18px), not its file's.
+    // Reference mode delegates to native macOS CoreText via `kTextHeightNone`;
+    // production mode emits Chrome's exact ratio so Flutter Web CanvasKit and
+    // cross-platform targets preserve exact row/card height without system
+    // `Apple Color Emoji`.
     final platformEmoji = lhRaw == 'normal' && _family(t['font-family']) == options.emojiFamily;
     if (lhRaw != 'normal') {
       final l = px(lhRaw);
       height = l != null ? l / size : double.tryParse(lhRaw);
+    } else if (platformEmoji && !options.referenceOnly) {
+      height = _emojiNormalLineHeight(size) / size;
     } else if (_face(t) case final face? when !platformEmoji && _needsNormalHeight(face, size)) {
       // `normal` is the face's ascent, descent and line gap, each rounded
       // (Blink's SimpleFontData), whereas Skia sums the three before rounding
@@ -1212,7 +1217,7 @@ extension _Inline on Emitter {
         'shadows': _textShadows(t),
         // Text of no size has no share of a line to state; its strut's line
         // height is the line.
-        'height': platformEmoji
+        'height': platformEmoji && options.referenceOnly
             ? const Lit('kTextHeightNone')
             : height == null || !height.isFinite
             ? null
@@ -1249,6 +1254,15 @@ extension _Inline on Emitter {
               ]),
       },
     );
+  }
+
+  /// Chrome on macOS `Apple Color Emoji` `line-height: normal` box height by
+  /// font size (17 at 10px, 18 at 11px, 20 at 12px, 23 at 14px, 26 at 16px,
+  /// 28 at 18px, 29 at 20px, 30 at 22px, 32 at 24px, 1.3125× above 24px).
+  static double _emojiNormalLineHeight(double size) {
+    if (size <= 16) return (size * 1.25).roundToDouble() + (size * 0.375).roundToDouble();
+    if (size < 24) return 26 + ((size - 16) * 0.75).roundToDouble() - (size >= 21 && size <= 22 ? 1 : 0);
+    return size.roundToDouble() + (size * 0.3125).roundToDouble();
   }
 
   // SkParagraph rounds the sum. Blink SimpleFontData::PlatformInit rounds

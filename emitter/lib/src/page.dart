@@ -410,8 +410,15 @@ class Face {
   /// The file's variation axes, tag → (min, default, max).
   Map<String, (double, double, double)> get axes => fontAxes(file);
 
-  double get minWeight => double.tryParse(weight.trim().split(RegExp(r'\s+')).first) ?? 400;
-  double get maxWeight => double.tryParse(weight.trim().split(RegExp(r'\s+')).last) ?? 400;
+  double get minWeight {
+    final w = double.tryParse(weight.trim().split(RegExp(r'\s+')).first) ?? 400;
+    return w <= 0 ? 400 : w;
+  }
+
+  double get maxWeight {
+    final w = double.tryParse(weight.trim().split(RegExp(r'\s+')).last) ?? 400;
+    return w <= 0 ? 400 : w;
+  }
 }
 
 /// A child of an element: an element or a run of text.
