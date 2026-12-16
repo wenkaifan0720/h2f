@@ -952,7 +952,7 @@ void main() {
         workingDirectory: pkgDir.path,
       );
       expect(an.exitCode, 0, reason: 'dart analyze failed:\n${an.stdout}\n${an.stderr}');
-      final ft = Process.runSync(_flutter, ['test', 'test/$testFileName'], workingDirectory: pkgDir.path);
+      final ft = Process.runSync(_flutter, ['test', '--no-pub', 'test/$testFileName'], workingDirectory: pkgDir.path);
       expect(ft.exitCode, 0, reason: 'flutter test failed:\n${ft.stdout}\n${ft.stderr}');
     }
 
@@ -1267,7 +1267,7 @@ void main() {
         tmp,
         'sdk_slot_live_test.dart',
         '''
-import 'package:flutter/material.dart';
+import 'package:flutter/widgets.dart';
 import 'package:flutter_test/flutter_test.dart';
 import 'package:sdk_slot_pkg/sdk_slot_pkg.dart';
 
@@ -1619,6 +1619,243 @@ void main() {
       return w is ColoredBox && w.color == const Color(0xFFE6F0FF);
     });
     expect(hasHoveredColor, isTrue);
+  });
+}
+''',
+      );
+    });
+
+    test('Re-review P0 #3: transitive Flutter re-exports (Alignment, TextSpan, Axis, Key) never collide on AST or stateful Pass-3 promotion', () {
+      Map<String, dynamic> simpleBlock(String id, String cls, String title, String sub, {required int extraSpans}) => _el(
+        'section',
+        id: id,
+        attrs: {'class': cls},
+        style: const {
+          'display': 'flex',
+          'flex-direction': 'column',
+          'padding-top': '10px',
+          'padding-bottom': '10px',
+          'background-color': 'rgb(245, 247, 250)',
+          'row-gap': '4px',
+        },
+        kids: [
+          _el('span', id: '${id}_1', style: const {'display': 'block'}, text: const {'font-size': '15px', 'color': 'rgb(15, 23, 42)'}, kids: [title]),
+          _el('span', id: '${id}_2', style: const {'display': 'block'}, text: const {'font-size': '13px', 'color': 'rgb(71, 85, 105)'}, kids: [sub]),
+          for (var s = 0; s < extraSpans; s++)
+            _el('span', id: '${id}_m$s', style: const {'display': 'block'}, text: const {'font-size': '12px', 'color': 'rgb(100, 116, 139)'}, kids: ['Meta $s']),
+        ],
+      );
+
+      // Uses inline bold text so the emitted component calls Flutter's `TextSpan(...)` inside its own body!
+      Map<String, dynamic> richTextSpanBlock(String id, String prefix, String boldWord) => _el(
+        'section',
+        id: id,
+        attrs: const {'class': 'textSpan'},
+        style: const {
+          'display': 'flex',
+          'flex-direction': 'column',
+          'padding-top': '10px',
+          'padding-bottom': '10px',
+          'background-color': 'rgb(255, 255, 255)',
+          'row-gap': '4px',
+        },
+        kids: [
+          _el(
+            'p',
+            id: '${id}_p',
+            style: const {'display': 'block'},
+            text: const {'font-size': '14px', 'color': 'rgb(20, 20, 24)'},
+            kids: [
+              '$prefix ',
+              _el('strong', id: '${id}_b', style: const {'display': 'inline'}, text: const {'font-size': '14px', 'font-weight': '700', 'color': 'rgb(20, 20, 24)'}, kids: [boldWord]),
+            ],
+          ),
+          _el('span', id: '${id}_s1', style: const {'display': 'block'}, text: const {'font-size': '12px', 'color': 'rgb(90, 90, 100)'}, kids: const ['Sub']),
+          _el('span', id: '${id}_s2', style: const {'display': 'block'}, text: const {'font-size': '12px', 'color': 'rgb(90, 90, 100)'}, kids: const ['Foot']),
+        ],
+      );
+
+      // 3 self-hovering blocks on each screen -> stateful Pass-3 promotion (`SharedComponents.freeze`)!
+      Map<String, dynamic> hoverAxisBlock(String id, String label) => _el(
+        'section',
+        id: id,
+        attrs: const {'class': 'axis'},
+        style: const {
+          'display': 'flex',
+          'flex-direction': 'row',
+          'padding-top': '8px',
+          'padding-bottom': '8px',
+          'background-color': 'rgb(255, 255, 255)',
+          'column-gap': '6px',
+        },
+        states: {
+          '$id:hover': {
+            'style': {'background-color': 'rgb(235, 242, 255)'},
+          },
+        },
+        kids: [
+          _el('span', id: '${id}_l', style: const {'display': 'block'}, text: const {'font-size': '14px', 'color': 'rgb(20, 20, 24)'}, kids: [label]),
+          _el('span', id: '${id}_r', style: const {'display': 'block'}, text: const {'font-size': '12px', 'color': 'rgb(90, 90, 100)'}, kids: const ['>']),
+        ],
+      );
+
+      Page makePage(String id, int idx) => Page.fromJson(
+        {
+          'viewport': {'width': 390, 'height': 844},
+          'fonts': const [],
+          'stateIndex': {
+            '${id}_ax1:hover': ['${id}_ax1'],
+            '${id}_ax2:hover': ['${id}_ax2'],
+            '${id}_ax3:hover': ['${id}_ax3'],
+          },
+          'root': _el(
+            'body',
+            id: '${id}_root',
+            style: const {'display': 'flex', 'flex-direction': 'column', 'row-gap': '8px'},
+            kids: [
+              simpleBlock('${id}_al', 'alignment', 'Align $idx', 'Sub $idx', extraSpans: 1),
+              simpleBlock('${id}_ky', 'key', 'Key $idx', 'Sub $idx', extraSpans: 2),
+              richTextSpanBlock('${id}_ts', 'Hello', 'World $idx'),
+              hoverAxisBlock('${id}_ax1', 'Axis A'),
+              hoverAxisBlock('${id}_ax2', 'Axis B'),
+              hoverAxisBlock('${id}_ax3', 'Axis C'),
+            ],
+          ),
+        },
+        id: id,
+      );
+
+      final tmp = Directory.systemTemp.createTempSync('h2f_p0_reexports_');
+      addTearDown(() => tmp.deleteSync(recursive: true));
+      writePackage(
+        [makePage('first', 1), makePage('second', 2)],
+        tmp.path,
+        name: 'reexports_pkg',
+        options: const Options(plain: true, sourceShapeOnly: true, states: true, splitStyles: true, foldRepeats: true),
+      );
+
+      final compSrc = File('${tmp.path}/lib/src/components.dart').readAsStringSync();
+      for (final forbidden in const ['Alignment', 'TextSpan', 'Axis', 'Key']) {
+        expect(
+          RegExp('\\bclass\\s+$forbidden\\s+extends\\b').hasMatch(compSrc),
+          isFalse,
+          reason: 'Transitive Flutter re-export $forbidden collided in:\n$compSrc',
+        );
+      }
+      expect(compSrc, contains('class AlignmentWidget extends StatelessWidget'));
+      expect(compSrc, contains('class TextSpanWidget extends StatelessWidget'));
+      expect(compSrc, contains('class KeyWidget extends StatelessWidget'));
+      expect(compSrc, contains('class AxisWidget extends StatefulWidget'));
+
+      runPubAnalyzeAndTest(
+        tmp,
+        'reexports_live_test.dart',
+        '''
+import 'package:flutter/widgets.dart';
+import 'package:flutter_test/flutter_test.dart';
+import 'package:reexports_pkg/reexports_pkg.dart';
+
+void main() {
+  testWidgets('Alignment, TextSpan, Axis, Key promotions compile and render cleanly', (tester) async {
+    await tester.pumpWidget(
+      const MediaQuery(
+        data: MediaQueryData(size: Size(390, 1200)),
+        child: Directionality(textDirection: TextDirection.ltr, child: SingleChildScrollView(child: First())),
+      ),
+    );
+    expect(find.text('Align 1'), findsOneWidget);
+    expect(find.text('Key 1'), findsOneWidget);
+    expect(find.textContaining('World 1'), findsOneWidget);
+    expect(find.text('Axis A'), findsOneWidget);
+  });
+}
+''',
+      );
+    });
+
+    test('Re-review P1 & P2: CSS-derived PromoHtmlLink/CustomHtmlTextInput avoid false runtime imports and literal \${_wordJoiner} avoids unused helper', () {
+      Map<String, dynamic> plainBlock(String id, String cls, String heading, String body, {required int extraSpans}) => _el(
+        'section',
+        id: id,
+        attrs: {'class': cls},
+        style: const {
+          'display': 'flex',
+          'flex-direction': 'column',
+          'padding-top': '10px',
+          'padding-bottom': '10px',
+          'background-color': 'rgb(255, 255, 255)',
+          'row-gap': '4px',
+        },
+        kids: [
+          _el('span', id: '${id}_1', style: const {'display': 'block'}, text: const {'font-size': '15px', 'color': 'rgb(15, 23, 42)'}, kids: [heading]),
+          _el('span', id: '${id}_2', style: const {'display': 'block'}, text: const {'font-size': '13px', 'color': 'rgb(71, 85, 105)'}, kids: [body]),
+          for (var s = 0; s < extraSpans; s++)
+            _el('span', id: '${id}_e$s', style: const {'display': 'block'}, text: const {'font-size': '12px', 'color': 'rgb(100, 116, 139)'}, kids: ['Plain $s']),
+        ],
+      );
+
+      Page makePage(String id, int idx) => Page.fromJson(
+        {
+          'viewport': {'width': 390, 'height': 844},
+          'fonts': const [],
+          'root': _el(
+            'body',
+            id: '${id}_root',
+            style: const {'display': 'flex', 'flex-direction': 'column', 'row-gap': '8px'},
+            kids: [
+              plainBlock('${id}_phl', 'promo-html-link', 'Promo $idx', 'Body $idx', extraSpans: 1),
+              plainBlock('${id}_chti', 'custom-html-text-input', 'Custom $idx', 'Input $idx', extraSpans: 2),
+              plainBlock('${id}_lit', 'literal-note', 'Note $idx', r'literal ${_wordJoiner} text', extraSpans: 3),
+            ],
+          ),
+        },
+        id: id,
+      );
+
+      final tmp = Directory.systemTemp.createTempSync('h2f_p1_wholeword_lit_');
+      addTearDown(() => tmp.deleteSync(recursive: true));
+      writePackage(
+        [makePage('first', 1), makePage('second', 2)],
+        tmp.path,
+        name: 'wholeword_lit_pkg',
+        options: const Options(plain: true, sourceShapeOnly: true, states: false, splitStyles: true, foldRepeats: true, webLinks: false),
+      );
+
+      final compSrc = File('${tmp.path}/lib/src/components.dart').readAsStringSync();
+      final firstSrc = File('${tmp.path}/lib/src/first.dart').readAsStringSync();
+      expect(compSrc, contains('class PromoHtmlLink extends StatelessWidget'));
+      expect(compSrc, contains('class CustomHtmlTextInput extends StatelessWidget'));
+      expect(compSrc, contains('class LiteralNote extends StatelessWidget'));
+      // Zero false runtime files, imports, or scopes!
+      expect(File('${tmp.path}/lib/src/html_request.dart').existsSync(), isFalse);
+      expect(File('${tmp.path}/lib/src/form_controls.dart').existsSync(), isFalse);
+      expect(File('${tmp.path}/lib/src/navigation.dart').existsSync(), isFalse);
+      expect(firstSrc, isNot(contains('HtmlRequestScope')));
+      expect(firstSrc, isNot(contains('FormOverlay')));
+      expect(firstSrc, isNot(contains('onRequest')));
+      // Escaped literal `\${_wordJoiner}` must NOT emit an unused `const _wordJoiner` declaration!
+      expect(compSrc, isNot(contains('const _wordJoiner =')));
+      expect(firstSrc, isNot(contains('const _wordJoiner =')));
+
+      runPubAnalyzeAndTest(
+        tmp,
+        'wholeword_lit_live_test.dart',
+        '''
+import 'package:flutter/widgets.dart';
+import 'package:flutter_test/flutter_test.dart';
+import 'package:wholeword_lit_pkg/wholeword_lit_pkg.dart';
+
+void main() {
+  testWidgets('PromoHtmlLink, CustomHtmlTextInput, and literal wordJoiner text compile cleanly and render verbatim', (tester) async {
+    await tester.pumpWidget(
+      const MediaQuery(
+        data: MediaQueryData(size: Size(390, 1200)),
+        child: Directionality(textDirection: TextDirection.ltr, child: SingleChildScrollView(child: First())),
+      ),
+    );
+    expect(find.text('Promo 1'), findsOneWidget);
+    expect(find.text('Custom 1'), findsOneWidget);
+    expect(find.text(r'literal \${_wordJoiner} text'), findsOneWidget);
   });
 }
 ''',

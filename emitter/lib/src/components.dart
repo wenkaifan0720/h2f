@@ -18,6 +18,74 @@ const sharedComponentHelperNames = {
   'unfocus',
 };
 
+/// Whole-word detectors for generated h2f runtime widgets/helpers (applied to
+/// comment/string-stripped Dart code so CSS-derived component names like
+/// `PromoHtmlLink` or `CustomHtmlTextInput` never false-match).
+final routeScopeGoRx = RegExp(r'(?<![.\w])RouteScope\.go\s*\(');
+final htmlRequestRuntimeRx = RegExp(r'(?<![.\w])(?:HtmlLink\s*\(|HtmlAnchorTarget\s*\(|HtmlRequestScope\.)');
+final htmlSelectCallRx = RegExp(r'(?<![.\w])HtmlSelect\s*\(');
+final htmlFormControlCallRx = RegExp(
+  r'(?<![.\w])(?:HtmlTextInput|HtmlRangeInput|HtmlSelect|HtmlSelectValue|HtmlCheckbox|HtmlRadio|HtmlDatePickerIcon)\s*\(',
+);
+
+/// Returns true iff [src] contains an actual unescaped Dart string interpolation
+/// referencing `_wordJoiner` (`${_wordJoiner}` or `$_wordJoiner`) inside a
+/// non-raw string literal (ignoring comments, raw strings, and escaped `\$`).
+bool usesWordJoinerInterpolation(String src) {
+  final n = src.length;
+  var i = 0;
+  while (i < n) {
+    final c = src[i];
+    // Skip line comments.
+    if (c == '/' && i + 1 < n && src[i + 1] == '/') {
+      i += 2;
+      while (i < n && src[i] != '\n') {
+        i++;
+      }
+      continue;
+    }
+    // Skip block comments.
+    if (c == '/' && i + 1 < n && src[i + 1] == '*') {
+      i += 2;
+      while (i + 1 < n && !(src[i] == '*' && src[i + 1] == '/')) {
+        i++;
+      }
+      i += 2;
+      continue;
+    }
+    // Check raw vs non-raw string literal.
+    final isRaw = c == 'r' && i + 1 < n && (src[i + 1] == "'" || src[i + 1] == '"');
+    if (isRaw || c == "'" || c == '"') {
+      if (isRaw) i++;
+      final q = src[i];
+      final triple = i + 2 < n && src[i + 1] == q && src[i + 2] == q;
+      final delim = triple ? '$q$q$q' : q;
+      i += delim.length;
+      while (i < n) {
+        if (!isRaw && src[i] == '\\') {
+          i += 2;
+          continue;
+        }
+        if (src.startsWith(delim, i)) {
+          i += delim.length;
+          break;
+        }
+        if (!isRaw && src[i] == r'$') {
+          if (src.startsWith(r'${_wordJoiner}', i)) return true;
+          if (src.startsWith(r'$_wordJoiner', i)) {
+            final after = i + r'$_wordJoiner'.length;
+            if (after >= n || !RegExp(r'[A-Za-z0-9_]').hasMatch(src[after])) return true;
+          }
+        }
+        i++;
+      }
+      continue;
+    }
+    i++;
+  }
+  return false;
+}
+
 /// How a screen-local private widget maps to a promoted public widget in
 /// `components.dart`, including any screen-local style tear-off / const args
 /// lifted as constructor parameters.
@@ -90,17 +158,10 @@ class SharedComponents {
 
   static ({bool nav, bool req, bool forms, bool select}) _directRequirements(String decl) {
     final codeOnly = stripDartStringsAndComments(decl);
-    final nav = codeOnly.contains('RouteScope.go(');
-    final req =
-        codeOnly.contains('HtmlLink(') ||
-        codeOnly.contains('HtmlAnchorTarget(') ||
-        codeOnly.contains('HtmlRequestScope.');
-    final select = codeOnly.contains('HtmlSelect(');
-    final forms =
-        select ||
-        codeOnly.contains('HtmlTextInput(') ||
-        codeOnly.contains('HtmlRangeInput(') ||
-        codeOnly.contains('HtmlSelectValue(');
+    final nav = routeScopeGoRx.hasMatch(codeOnly);
+    final req = htmlRequestRuntimeRx.hasMatch(codeOnly);
+    final select = htmlSelectCallRx.hasMatch(codeOnly);
+    final forms = select || htmlFormControlCallRx.hasMatch(codeOnly);
     return (nav: nav, req: req, forms: forms, select: select);
   }
 
@@ -652,16 +713,16 @@ class SharedComponents {
       for (final p in _promoted) p.decl,
       for (final e in _privateSvgs.entries) "const ${e.value} = ${_rawLiteral(e.key)};",
     ];
-    if (bodyParts.any((p) => p.contains(r'${_wordJoiner}') || p.contains(r'$_wordJoiner'))) {
+    if (bodyParts.any(usesWordJoinerInterpolation)) {
       bodyParts.add(
         "/// Keeps a slash and the next letter together at a line break.\nconst _wordJoiner = '\\u2060';",
       );
     }
     final joined = bodyParts.join('\n');
     final codeOnly = stripDartStringsAndComments(joined);
-    final usesAsync = RegExp(r'\bTimer\(').hasMatch(codeOnly);
+    final usesAsync = RegExp(r'(?<![.\w])Timer\s*\(').hasMatch(codeOnly);
     final usesMath = codeOnly.contains('math.min<double>(') || codeOnly.contains('math.max<double>(');
-    final usesUi = codeOnly.contains('ImageFilter.');
+    final usesUi = RegExp(r'(?<![.\w])ImageFilter\.').hasMatch(codeOnly);
     final usesCssBox = usesCssBoxCode(codeOnly);
     final materialSymbols = <String>[
       if (RegExp(r'(?<![.\w])Checkbox\s*\(').hasMatch(codeOnly)) 'Checkbox',
@@ -669,16 +730,11 @@ class SharedComponents {
       if (RegExp(r'(?<![.\w])LinearProgressIndicator\s*\(').hasMatch(codeOnly)) 'LinearProgressIndicator',
       if (RegExp(r'(?<![.\w])Radio\s*\(').hasMatch(codeOnly)) 'Radio',
     ];
-    final usesServices = codeOnly.contains('LogicalKeyboardKey.');
-    final usesSvg = codeOnly.contains('SvgPicture.');
-    final usesNav = codeOnly.contains('RouteScope.go(');
-    final hasFormWidgets =
-        codeOnly.contains('HtmlTextInput(') ||
-        codeOnly.contains('HtmlRangeInput(') ||
-        codeOnly.contains('HtmlSelect(') ||
-        codeOnly.contains('HtmlSelectValue(');
-    final directReq =
-        codeOnly.contains('HtmlLink(') || codeOnly.contains('HtmlAnchorTarget(') || codeOnly.contains('HtmlRequestScope.');
+    final usesServices = RegExp(r'(?<![.\w])LogicalKeyboardKey\.').hasMatch(codeOnly);
+    final usesSvg = RegExp(r'(?<![.\w])SvgPicture\.').hasMatch(codeOnly);
+    final usesNav = routeScopeGoRx.hasMatch(codeOnly);
+    final hasFormWidgets = htmlFormControlCallRx.hasMatch(codeOnly);
+    final directReq = htmlRequestRuntimeRx.hasMatch(codeOnly);
     final usesReq = directReq || (hasFormWidgets && (webLinks || useRequestRuntimeForForms));
     final usesForms = hasFormWidgets && !usesReq;
     final usesPlaceholders = placeholderNames.any((p) => RegExp('\\b${RegExp.escape(p)}\\b').hasMatch(codeOnly));

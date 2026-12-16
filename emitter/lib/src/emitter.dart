@@ -971,44 +971,37 @@ class Emitter {
     usesViewport = combinedParts.any(viewportRx.hasMatch);
     final screenUsesBp = allParts.any(bpRx.hasMatch);
     usesBp = combinedParts.any(bpRx.hasMatch);
-    final hasFormControlWidgets = allParts.any(
-      (s) =>
-          s.contains('HtmlTextInput(') ||
-          s.contains('HtmlRangeInput(') ||
-          s.contains('HtmlSelect(') ||
-          s.contains('HtmlSelectValue('),
-    );
+    final screenCodeOnly = stripDartStringsAndComments(allParts.join('\n'));
+    final hasFormControlWidgets = htmlFormControlCallRx.hasMatch(screenCodeOnly);
     final activePublicNames = <String>{
       ..._promotedPublicNames,
       for (final p in promotedComponents.values) p.pubName,
     };
     final usedPublicNames = [
       for (final pubName in activePublicNames)
-        if (allParts.any((s) => RegExp('\\b${RegExp.escape(pubName)}\\b').hasMatch(s))) pubName,
+        if (RegExp('(?<![.\\w])${RegExp.escape(pubName)}\\b').hasMatch(screenCodeOnly)) pubName,
     ];
     final usesComponents =
         (sc != null &&
-            ((shareInteract && allParts.any((s) => s.contains('Interact('))) ||
-                (shareFocusWithin && allParts.any((s) => s.contains('FocusWithin('))) ||
-                (shareFocusState && allParts.any((s) => s.contains('FocusState('))) ||
-                (shareKeyframeDriver && allParts.any((s) => s.contains('KeyframeDriver('))) ||
-                (shareUnfocus && allParts.any((s) => s.contains('unfocus();'))) ||
+            ((shareInteract && RegExp(r'(?<![.\w])Interact\s*\(').hasMatch(screenCodeOnly)) ||
+                (shareFocusWithin && RegExp(r'(?<![.\w])FocusWithin\s*\(').hasMatch(screenCodeOnly)) ||
+                (shareFocusState && RegExp(r'(?<![.\w])FocusState\s*\(').hasMatch(screenCodeOnly)) ||
+                (shareKeyframeDriver && RegExp(r'(?<![.\w])KeyframeDriver\s*\(').hasMatch(screenCodeOnly)) ||
+                (shareUnfocus && RegExp(r'(?<![.\w])unfocus\s*\(\s*\)\s*;').hasMatch(screenCodeOnly)) ||
                 usedPublicNames.isNotEmpty));
     final hasPromotedForms = sc != null && usedPublicNames.any(sc.componentUsesFormControls);
     final hasPromotedSelect = sc != null && usedPublicNames.any(sc.componentUsesSelectPopup);
     final needsRequestForForms = sc != null && sc.useRequestRuntimeForForms && hasPromotedForms;
     usesNavigation =
-        allParts.any((s) => s.contains('RouteScope.go(')) ||
+        routeScopeGoRx.hasMatch(screenCodeOnly) ||
         (sc != null && usedPublicNames.any(sc.componentUsesNavigation));
     usesRequests =
         _usesTargetFragment ||
         (options.webLinks && hasFormControlWidgets) ||
         needsRequestForForms ||
-        allParts.any(
-          (s) => s.contains('HtmlLink(') || s.contains('HtmlAnchorTarget(') || s.contains('HtmlRequestScope.'),
-        ) ||
+        htmlRequestRuntimeRx.hasMatch(screenCodeOnly) ||
         (sc != null && usedPublicNames.any(sc.componentUsesRequests));
-    final wrapFormOverlay = !usesRequests && (allParts.any((s) => s.contains('HtmlSelect(')) || hasPromotedSelect);
+    final wrapFormOverlay = !usesRequests && (htmlSelectCallRx.hasMatch(screenCodeOnly) || hasPromotedSelect);
     usesFormControls = !usesRequests && (hasFormControlWidgets || wrapFormOverlay);
     // The states runtime where the code reads it: the dark scheme alone is
     // MediaQuery's.
@@ -1035,7 +1028,7 @@ class Emitter {
         : 'groups: const {${[for (final e in usedGroups.entries) '${str(e.key)}: [${e.value.map(str).join(', ')}]'].join(', ')}}, ';
     final navNeedsBuilder = usesNavigation &&
         !(_statesNeeded && bodyReadsState) &&
-        (body.contains('RouteScope.go(') || hoistedWithSize.any((s) => s.contains('RouteScope.go(')));
+        routeScopeGoRx.hasMatch(stripDartStringsAndComments(rootBodyText));
     final useBuilderBlock = _statesNeeded && bodyReadsState && hoistedWithSize.isNotEmpty;
     final locals = (useBuilderBlock || (navNeedsBuilder && hoistedWithSize.isNotEmpty))
         ? sizeLocals
@@ -1084,7 +1077,7 @@ class Emitter {
       if (_usesFocusWithinHelper && !shareFocusWithin) _focusWithinHelperSource,
       if (_usesFocusStateHelper && !shareFocusState) _focusStateHelperSource,
       if (useUnfocusHelper && !shareUnfocus) 'void _unfocus() => FocusManager.instance.primaryFocus?.unfocus();',
-      if (allParts.any((s) => s.contains(_Text._joinedSlashLiteral)))
+      if (allParts.any(usesWordJoinerInterpolation))
         "/// Keeps a slash and the next letter together at a line break.\nconst _wordJoiner = r'\\u2060';".replaceAll(
           r"r'\u2060'",
           r"'\u2060'",
@@ -1131,7 +1124,6 @@ class Emitter {
       if (hasStyles) "import '${SrcPaths.relativeUri(entryRelPath, stylesRelPath)}' as styles;",
       if (screenImportsTokens) imp(paths.tokens),
     ]..sort();
-    final screenCodeOnly = stripDartStringsAndComments(allParts.join('\n'));
     final screenMaterialSymbols = <String>[
       if (RegExp(r'(?<![.\w])Checkbox\s*\(').hasMatch(screenCodeOnly)) 'Checkbox',
       if (RegExp(r'(?<![.\w])Icons\.').hasMatch(screenCodeOnly)) 'Icons',
