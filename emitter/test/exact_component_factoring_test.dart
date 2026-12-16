@@ -1860,6 +1860,68 @@ void main() {
 }
 ''',
       );
+
+      // Also verify exact CSS class names `html-checkbox`, `html-radio`, `html-date-picker-icon`
+      // cannot claim reserved runtime names in EITHER `webLinks: false` or `webLinks: true` mode.
+      for (final webLinks in [false, true]) {
+        Page makeExactRuntimePage(String id, int idx) => Page.fromJson(
+          {
+            'viewport': {'width': 390, 'height': 844},
+            'fonts': const [],
+            'root': _el(
+              'body',
+              id: '${id}_root',
+              style: const {'display': 'flex', 'flex-direction': 'column', 'row-gap': '8px'},
+              kids: [
+                plainBlock('${id}_hc', 'html-checkbox', 'Cb $idx', 'Body $idx', extraSpans: 1),
+                plainBlock('${id}_hr', 'html-radio', 'Rd $idx', 'Body $idx', extraSpans: 2),
+                plainBlock('${id}_hd', 'html-date-picker-icon', 'Dt $idx', 'Body $idx', extraSpans: 3),
+              ],
+            ),
+          },
+          id: id,
+        );
+        final modeDir = Directory.systemTemp.createTempSync('h2f_p1_exact_rt_${webLinks ? 'web' : 'app'}_');
+        addTearDown(() => modeDir.deleteSync(recursive: true));
+        writePackage(
+          [makeExactRuntimePage('first', 1), makeExactRuntimePage('second', 2)],
+          modeDir.path,
+          name: 'exact_rt_${webLinks ? 'web' : 'app'}_pkg',
+          options: Options(plain: true, sourceShapeOnly: true, states: false, splitStyles: true, foldRepeats: true, webLinks: webLinks),
+        );
+        final rtComp = File('${modeDir.path}/lib/src/components.dart').readAsStringSync();
+        final rtFirst = File('${modeDir.path}/lib/src/first.dart').readAsStringSync();
+        expect(rtComp, isNot(contains('class HtmlCheckbox ')));
+        expect(rtComp, isNot(contains('class HtmlRadio ')));
+        expect(rtComp, isNot(contains('class HtmlDatePickerIcon ')));
+        expect(File('${modeDir.path}/lib/src/form_controls.dart').existsSync(), isFalse);
+        expect(File('${modeDir.path}/lib/src/html_request.dart').existsSync(), isFalse);
+        expect(rtFirst, isNot(contains('HtmlRequestScope')));
+        expect(rtFirst, isNot(contains('onRequest')));
+        runPubAnalyzeAndTest(
+          modeDir,
+          'exact_rt_live_test.dart',
+          '''
+import 'package:flutter/widgets.dart';
+import 'package:flutter_test/flutter_test.dart';
+import 'package:exact_rt_${webLinks ? 'web' : 'app'}_pkg/exact_rt_${webLinks ? 'web' : 'app'}_pkg.dart';
+
+void main() {
+  testWidgets('reserved runtime CSS class names promote safely', (tester) async {
+    await tester.pumpWidget(
+      const MediaQuery(
+        data: MediaQueryData(size: Size(390, 1200)),
+        child: Directionality(textDirection: TextDirection.ltr, child: SingleChildScrollView(child: First())),
+      ),
+    );
+    expect(find.text('Cb 1'), findsOneWidget);
+    expect(find.text('Rd 1'), findsOneWidget);
+    expect(find.text('Dt 1'), findsOneWidget);
+  });
+}
+''',
+        );
+      }
     });
   });
 }
