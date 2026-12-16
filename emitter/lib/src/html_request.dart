@@ -424,6 +424,7 @@ class HtmlLink extends StatelessWidget {
       link: !isForm,
       button: isForm,
       label: label,
+      excludeSemantics: label != null,
       onTap: activate,
       child: FocusableActionDetector(
         mouseCursor: SystemMouseCursors.click,
@@ -1098,15 +1099,22 @@ class HtmlCheckbox extends StatelessWidget {
     super.key,
     required this.checked,
     this.accentColor = const Color(0xFF0075FF),
+    this.label,
+    this.enabled = true,
   });
 
   final bool checked;
   final Color accentColor;
+  final String? label;
+  final bool enabled;
 
   @override
   Widget build(BuildContext context) {
     return Semantics(
       checked: checked,
+      enabled: enabled,
+      label: label,
+      excludeSemantics: true,
       child: DecoratedBox(
         decoration: BoxDecoration(
           color: checked ? accentColor : const Color(0xFFFFFFFF),
@@ -1139,16 +1147,23 @@ class HtmlRadio extends StatelessWidget {
     super.key,
     required this.selected,
     this.accentColor = const Color(0xFF0075FF),
+    this.label,
+    this.enabled = true,
   });
 
   final bool selected;
   final Color accentColor;
+  final String? label;
+  final bool enabled;
 
   @override
   Widget build(BuildContext context) {
     return Semantics(
       inMutuallyExclusiveGroup: true,
       checked: selected,
+      enabled: enabled,
+      label: label,
+      excludeSemantics: true,
       child: DecoratedBox(
         decoration: BoxDecoration(
           color: const Color(0xFFFFFFFF),

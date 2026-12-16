@@ -500,3 +500,11 @@ bool usesCssBoxCode(String source) {
   final stripped = stripDartStringsAndComments(source);
   return _dartIdentifier.allMatches(stripped).any((m) => cssBoxNames.contains(m[0]));
 }
+
+final _formControlCtorRx = RegExp(
+  r'(?<!\.)\b(?:HtmlCheckbox|HtmlDatePickerIcon|HtmlRadio|HtmlTextInput|HtmlRangeInput|HtmlSelect|HtmlSelectValue)\s*\(',
+);
+
+/// Whether Dart [source] invokes any emitted form-control widget outside
+/// comments and string literals.
+bool usesFormControlCode(String source) => _formControlCtorRx.hasMatch(stripDartStringsAndComments(source));

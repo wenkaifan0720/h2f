@@ -946,18 +946,22 @@ extension _Flow on Emitter {
         !_columnRtl(n) &&
         kids.length >= 2) {
       final nh = _bb(n, 'height', horizontal: false);
-      if (nh != null && nh.isPx) {
+      final totalGap = gap * (kids.length - 1);
+      if (nh != null && nh.isPx && gapX == null) {
         final roomH = nh.px - (_padding(n) + _border(n)).v;
-        if (roomH > 0) {
+        if (roomH > 0 && totalGap < roomH - 0.01) {
           final shrinkPairs = <(Node, double)>[];
-          var totalH = gap * (kids.length - 1);
+          var totalH = totalGap;
           var okProp = true;
           for (final k in kids) {
+            final kb = k is Node ? parseLen(k['flex-basis']) : null;
             if (k is! Node ||
+                k.slotLoop != null ||
                 k.kids.isNotEmpty ||
                 _controlLine(k) != null ||
                 k.tag == 'svg' ||
                 k.tag == 'img' ||
+                (kb != null && !kb.isAuto) ||
                 (_num(k['flex-shrink']) ?? 1) != 1 ||
                 _pxOf(k, 'margin-top') != 0 ||
                 _pxOf(k, 'margin-bottom') != 0 ||
@@ -1087,6 +1091,7 @@ extension _Flow on Emitter {
             !hasAutoTop &&
             !hasAutoBottom &&
             !_clips(n) &&
+            !_isAbs(n) &&
             (_bb(n, 'height', horizontal: false)?.isAuto ?? true) &&
             (parseLen(n['max-height'])?.keyword ?? 'none') == 'none' &&
             n.parent != null &&
@@ -1216,6 +1221,14 @@ extension _Flow on Emitter {
         final stretchedSingleGrow = !options.referenceOnly &&
             activeGrowCount == 1 &&
             _stretchedFlow(n, flex: true);
+        bool inflexiblePreceding(Kid s) {
+          if (s is! Node) return true;
+          if ((_num(s['flex-shrink']) ?? 1) == 0) return true;
+          final sh = _bb(s, 'height', horizontal: false);
+          final smh = parseLen(s['min-height']);
+          return sh != null && sh.isPx && smh != null && smh.isPx && smh.px >= sh.px - 0.01;
+        }
+
         final lastClippingOverflowGrow = !options.referenceOnly &&
             !reverse &&
             safeFlexH &&
@@ -1224,6 +1237,7 @@ extension _Flow on Emitter {
             activeGrowCount == 1 &&
             identical(k, kids.last) &&
             !_scrollsOn(k, 'y') &&
+            kids.take(kids.length - 1).every(inflexiblePreceding) &&
             _fixedColumnFits(n, kids, gap, skipGrowing: true);
         final okGrowMin = _leastZero(k, row: false) ||
             (!options.referenceOnly &&
@@ -1237,8 +1251,7 @@ extension _Flow on Emitter {
             !_fixedColumnFits(n, kids, gap, skipGrowing: emptySpacer)) {
           overflowGrowNodes.add(k);
         }
-        if (grow != grow.roundToDouble() &&
-            (options.referenceOnly || _Flex._rationalFlexWeights([(k, grow)]) == null)) {
+        if (grow != grow.roundToDouble() && options.referenceOnly) {
           return no('a fractional flex-grow');
         }
         // An Align wrapper around a fixed-width growing child would loosen its
@@ -1314,6 +1327,10 @@ extension _Flow on Emitter {
         if (k is Node && (_num(k['flex-grow']) ?? 0) > 0 && !noFreeSpaceGrow && safeFlexH)
           (k, _num(k['flex-grow'])!),
     ];
+    final totalActiveGrow = activeGrowPairs.fold<double>(0.0, (acc, e) => acc + e.$2);
+    if (activeGrowPairs.isNotEmpty && totalActiveGrow < 1.0 - 1e-4) {
+      return no('partial flex-grow sum < 1');
+    }
     final colGrowFlex = activeGrowPairs.isEmpty ? const <Node, int>{} : _Flex._rationalFlexWeights(activeGrowPairs);
     if (colGrowFlex == null) return no('a fractional flex-grow');
     stats.plainFlows++;

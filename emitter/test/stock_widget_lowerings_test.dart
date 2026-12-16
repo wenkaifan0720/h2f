@@ -299,8 +299,8 @@ void main() {
       expect(code, contains('Expanded('));
     });
 
-    test('clipping fixed-height column with last growing child lowers via Expanded + OverflowBox', () {
-      final code = _emit({
+    test('clipping fixed-height column lowers via Expanded + OverflowBox only when preceding siblings are inflexible', () {
+      Map<String, Object?> makeShell({required String headerShrink}) => {
         'id': 'root',
         'tag': 'div',
         'style': {'display': 'block', 'width': '390px'},
@@ -320,7 +320,12 @@ void main() {
               {
                 'id': 'hdr',
                 'tag': 'div',
-                'style': {'display': 'block', 'height': '60px', 'background-color': 'rgb(255, 255, 255)'},
+                'style': {
+                  'display': 'block',
+                  'height': '60px',
+                  'flex-shrink': headerShrink,
+                  'background-color': 'rgb(255, 255, 255)',
+                },
               },
               {
                 'id': 'main',
@@ -337,10 +342,16 @@ void main() {
             ],
           },
         ],
-      });
-      expect(code, isNot(contains('FlexLine(')));
-      expect(code, contains('Expanded('));
-      expect(code, contains('OverflowBox('));
+      };
+      final inflexibleCode = _emit(makeShell(headerShrink: '0'));
+      expect(inflexibleCode, isNot(contains('FlexLine(')));
+      expect(inflexibleCode, contains('Expanded('));
+      expect(inflexibleCode, contains('OverflowBox('));
+
+      // When a preceding header can shrink (`flex-shrink: 1`), CSS shrinks it
+      // before clipping, so retain FlexLine instead of keeping full 60px.
+      final shrinkableCode = _emit(makeShell(headerShrink: '1'));
+      expect(shrinkableCode, contains('FlexLine('));
     });
 
     test('SVG with explicit width attribute inside plain Column lowers without FlexLine', () {
@@ -375,6 +386,337 @@ void main() {
       expect(code, isNot(contains('FlexLine(')));
       expect(code, contains('SvgPicture.string('));
       expect(code, contains('Column('));
+    });
+
+    test('position: absolute flex column inside horizontal flex row keeps FlexLine instead of unbounded Column', () {
+      final code = _emit({
+        'id': 'root',
+        'tag': 'div',
+        'style': {
+          'display': 'flex',
+          'position': 'relative',
+          'align-items': 'center',
+          'width': '26px',
+          'height': '26px',
+        },
+        'children': [
+          {
+            'id': 'abs_col',
+            'tag': 'div',
+            'style': {
+              'position': 'absolute',
+              'left': '0px',
+              'top': '0px',
+              'display': 'flex',
+              'flex-direction': 'column',
+            },
+            'children': [
+              {
+                'id': 'ico',
+                'tag': 'svg',
+                'style': {'display': 'block', 'width': '26px', 'height': '26px', 'flex-shrink': '0'},
+                'svg': '<svg width="26" height="26" viewBox="0 0 26 26"><circle cx="13" cy="13" r="13"/></svg>',
+              },
+            ],
+          },
+        ],
+      });
+      expect(code, contains('Positioned('));
+      expect(code, contains('FlexLine('));
+      expect(code, isNot(contains('crossAxisAlignment: .stretch')));
+    });
+
+    test('new stock-widget fast paths reject slotLoop children so loop variables remain bound', () {
+      final pctRowNoGap = _emit({
+        'id': 'root',
+        'tag': 'div',
+        'style': {'display': 'block', 'width': '360px'},
+        'children': [
+          {
+            'id': 'row',
+            'tag': 'div',
+            'style': {'display': 'flex', 'width': '360px', 'height': '12px'},
+            'children': [
+              {
+                'id': 'seg',
+                'tag': 'div',
+                'slotLoop': {'var': 'i', 'count': '2'},
+                'slotExpr': 'SizedBox(key: ValueKey(i))',
+                'style': {'display': 'block', 'width': '25%', 'height': '12px'},
+              },
+            ],
+          },
+        ],
+      });
+      expect(pctRowNoGap, contains('for (var i = 0; i < 2; i++)'));
+
+      final pctRowGap = _emit({
+        'id': 'root',
+        'tag': 'div',
+        'style': {'display': 'block', 'width': '360px'},
+        'children': [
+          {
+            'id': 'row',
+            'tag': 'div',
+            'style': {'display': 'flex', 'column-gap': '4px', 'width': '360px', 'height': '12px'},
+            'children': [
+              {
+                'id': 'seg',
+                'tag': 'div',
+                'slotLoop': {'var': 'i', 'count': '2'},
+                'slotExpr': 'SizedBox(key: ValueKey(i))',
+                'style': {'display': 'block', 'width': '25%', 'height': '12px'},
+              },
+            ],
+          },
+        ],
+      });
+      expect(pctRowGap, contains('for (var i = 0; i < 2; i++)'));
+
+      final colShrink = _emit({
+        'id': 'root',
+        'tag': 'div',
+        'style': {'display': 'block', 'width': '360px'},
+        'children': [
+          {
+            'id': 'bar',
+            'tag': 'div',
+            'style': {'display': 'flex', 'flex-direction': 'column', 'width': '24px', 'height': '80px'},
+            'children': [
+              {
+                'id': 'b1',
+                'tag': 'div',
+                'slotLoop': {'var': 'i', 'count': '2'},
+                'slotExpr': 'SizedBox(key: ValueKey(i))',
+                'style': {'display': 'block', 'height': '60px'},
+              },
+              {
+                'id': 'b2',
+                'tag': 'div',
+                'style': {'display': 'block', 'height': '40px'},
+              },
+            ],
+          },
+        ],
+      });
+      expect(colShrink, contains('for (var i = 0; i < 2; i++)'));
+    });
+
+    test('gapped percentage row inside stretching flex row avoids LayoutBuilder under IntrinsicHeight', () {
+      final code = _emit({
+        'id': 'root',
+        'tag': 'div',
+        'style': {'display': 'flex', 'align-items': 'stretch', 'width': '360px'},
+        'children': [
+          {
+            'id': 'lbl',
+            'tag': 'div',
+            'style': {'display': 'block', 'flex-shrink': '0'},
+            'text': {'font-size': '14px', 'line-height': '20px', 'color': 'rgb(0, 0, 0)'},
+            'children': [
+              {'text': 'Label'},
+            ],
+          },
+          {
+            'id': 'inner',
+            'tag': 'div',
+            'style': {'display': 'flex', 'flex-grow': '1', 'flex-basis': '0%', 'min-width': '0px', 'column-gap': '8px'},
+            'children': [
+              {
+                'id': 'a',
+                'tag': 'div',
+                'style': {'display': 'block', 'width': '45%', 'height': '50px', 'background-color': 'rgb(10, 10, 10)'},
+              },
+              {
+                'id': 'b',
+                'tag': 'div',
+                'style': {'display': 'block', 'width': '45%', 'height': '20px', 'background-color': 'rgb(20, 20, 20)'},
+              },
+            ],
+          },
+        ],
+      });
+      expect(code, isNot(contains('LayoutBuilder(')));
+    });
+
+    test('percentage row retains FlexLine when gapped items overflow container or mix fixed/auto heights in stretch', () {
+      // Two 45% items + 20px gap in 100px = 110px > 100px: must shrink to 40px each via FlexLine.
+      final overflowGap = _emit({
+        'id': 'root',
+        'tag': 'div',
+        'style': {'display': 'flex', 'width': '100px', 'height': '20px', 'column-gap': '20px'},
+        'children': [
+          {
+            'id': 'a',
+            'tag': 'div',
+            'style': {'display': 'block', 'width': '45%', 'height': '20px', 'background-color': 'rgb(10, 10, 10)'},
+          },
+          {
+            'id': 'b',
+            'tag': 'div',
+            'style': {'display': 'block', 'width': '45%', 'height': '20px', 'background-color': 'rgb(20, 20, 20)'},
+          },
+        ],
+      });
+      expect(overflowGap, contains('FlexLine('));
+
+      // Mixed fixed 10px height + auto height in stretched 200x40 50% row: must not stretch 10px to 40px.
+      final mixedH = _emit({
+        'id': 'root',
+        'tag': 'div',
+        'style': {'display': 'flex', 'width': '200px', 'height': '40px', 'align-items': 'stretch'},
+        'children': [
+          {
+            'id': 'a',
+            'tag': 'div',
+            'style': {'display': 'block', 'width': '50%', 'height': '10px', 'background-color': 'rgb(10, 10, 10)'},
+          },
+          {
+            'id': 'b',
+            'tag': 'div',
+            'style': {'display': 'block', 'width': '50%', 'background-color': 'rgb(20, 20, 20)'},
+          },
+        ],
+      });
+      expect(mixedH, contains('FlexLine('));
+    });
+
+    test('partial flex-grow with total active grow < 1 retains FlexLine on both row and column', () {
+      final rowPartial = _emit({
+        'id': 'root',
+        'tag': 'div',
+        'style': {'display': 'flex', 'width': '200px', 'height': '40px'},
+        'children': [
+          {
+            'id': 'a',
+            'tag': 'div',
+            'style': {
+              'display': 'block',
+              'flex-grow': '0.5',
+              'flex-shrink': '1',
+              'flex-basis': '0%',
+              'min-width': '0px',
+              'background-color': 'rgb(10, 10, 10)',
+            },
+          },
+        ],
+      });
+      expect(rowPartial, contains('FlexLine('));
+      expect(rowPartial, isNot(contains('Expanded(')));
+
+      final colPartial = _emit({
+        'id': 'root',
+        'tag': 'div',
+        'style': {'display': 'flex', 'flex-direction': 'column', 'width': '40px', 'height': '200px'},
+        'children': [
+          {
+            'id': 'a',
+            'tag': 'div',
+            'style': {
+              'display': 'block',
+              'flex-grow': '0.5',
+              'flex-shrink': '1',
+              'flex-basis': '0%',
+              'min-height': '0px',
+              'background-color': 'rgb(10, 10, 10)',
+            },
+          },
+        ],
+      });
+      expect(colPartial, contains('FlexLine('));
+      expect(colPartial, isNot(contains('Expanded(')));
+    });
+
+    test('stacked column shrink rejects stated flex-basis and gaps exceeding container height', () {
+      final statedBasis = _emit({
+        'id': 'root',
+        'tag': 'div',
+        'style': {'display': 'flex', 'flex-direction': 'column', 'width': '40px', 'height': '80px'},
+        'children': [
+          {
+            'id': 'a',
+            'tag': 'div',
+            'style': {'display': 'block', 'height': '60px', 'flex-basis': '20px', 'background-color': 'rgb(10, 10, 10)'},
+          },
+          {
+            'id': 'b',
+            'tag': 'div',
+            'style': {'display': 'block', 'height': '40px', 'flex-basis': '20px', 'background-color': 'rgb(20, 20, 20)'},
+          },
+        ],
+      });
+      expect(statedBasis, contains('FlexLine('));
+
+      final hugeGap = _emit({
+        'id': 'root',
+        'tag': 'div',
+        'style': {'display': 'flex', 'flex-direction': 'column', 'width': '40px', 'height': '20px', 'row-gap': '32px'},
+        'children': [
+          {
+            'id': 'a',
+            'tag': 'div',
+            'style': {'display': 'block', 'height': '16px', 'background-color': 'rgb(10, 10, 10)'},
+          },
+          {
+            'id': 'b',
+            'tag': 'div',
+            'style': {'display': 'block', 'height': '16px', 'background-color': 'rgb(20, 20, 20)'},
+          },
+        ],
+      });
+      expect(hugeGap, contains('FlexLine('));
+    });
+
+    test('border-box padding hoisting excludes abspos containing blocks and interactive items', () {
+      final code = _emit({
+        'id': 'root',
+        'tag': 'div',
+        'style': {'display': 'flex', 'width': '300px', 'height': '40px'},
+        'children': [
+          {
+            'id': 'rel',
+            'tag': 'div',
+            'style': {
+              'display': 'block',
+              'position': 'relative',
+              'box-sizing': 'border-box',
+              'flex-grow': '1',
+              'flex-basis': '0%',
+              'min-width': '0px',
+              'padding-left': '30px',
+            },
+            'children': [
+              {
+                'id': 'badge',
+                'tag': 'div',
+                'style': {
+                  'display': 'block',
+                  'position': 'absolute',
+                  'left': '0px',
+                  'top': '0px',
+                  'width': '10px',
+                  'height': '10px',
+                  'background-color': 'rgb(255, 0, 0)',
+                },
+              },
+            ],
+          },
+          {
+            'id': 'sib',
+            'tag': 'div',
+            'style': {
+              'display': 'block',
+              'box-sizing': 'border-box',
+              'flex-grow': '1',
+              'flex-basis': '0%',
+              'min-width': '0px',
+            },
+          },
+        ],
+      });
+      // Must NOT hoist 30px padding out of positioned `rel` into a sibling SizedBox.
+      expect(code, contains('FlexLine('));
+      expect(code, isNot(contains('SizedBox(width: 30)')));
     });
   });
 }

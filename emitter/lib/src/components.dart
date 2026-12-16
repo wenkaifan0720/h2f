@@ -2,7 +2,7 @@
 /// (`components.dart`), emitted when `emitPages` lowers `>= 2` pages together.
 library;
 
-import 'defaults.dart' show usesCssBoxCode;
+import 'defaults.dart' show usesCssBoxCode, usesFormControlCode;
 import 'layout_paths.dart';
 import 'names.dart';
 
@@ -527,15 +527,7 @@ class SharedComponents {
     final usesNav = codeOnly.contains('RouteScope.go(');
     final usesReq =
         codeOnly.contains('HtmlLink(') || codeOnly.contains('HtmlAnchorTarget(') || codeOnly.contains('HtmlRequestScope.');
-    final usesForms =
-        !usesReq &&
-        (codeOnly.contains('HtmlCheckbox(') ||
-            codeOnly.contains('HtmlDatePickerIcon(') ||
-            codeOnly.contains('HtmlRadio(') ||
-            codeOnly.contains('HtmlTextInput(') ||
-            codeOnly.contains('HtmlRangeInput(') ||
-            codeOnly.contains('HtmlSelect(') ||
-            codeOnly.contains('HtmlSelectValue('));
+    final usesForms = !usesReq && usesFormControlCode(joined);
     final usesSharedStyles = codeOnly.contains('styles.');
     final usesTokens =
         RegExp(r'\b(?:AppTokens|AppColors)\.').hasMatch(codeOnly) ||

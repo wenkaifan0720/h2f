@@ -1045,16 +1045,7 @@ class Emitter {
     usesViewport = combinedParts.any(viewportRx.hasMatch);
     final screenUsesBp = allParts.any(bpRx.hasMatch);
     usesBp = combinedParts.any(bpRx.hasMatch);
-    final hasFormControlWidgets = allParts.any(
-      (s) =>
-          s.contains('HtmlCheckbox(') ||
-          s.contains('HtmlDatePickerIcon(') ||
-          s.contains('HtmlRadio(') ||
-          s.contains('HtmlTextInput(') ||
-          s.contains('HtmlRangeInput(') ||
-          s.contains('HtmlSelect(') ||
-          s.contains('HtmlSelectValue('),
-    );
+    final hasFormControlWidgets = allParts.any(usesFormControlCode);
     final usesComponents =
         (sc != null &&
             ((shareInteract && allParts.any((s) => s.contains('Interact('))) ||
@@ -2533,15 +2524,46 @@ class Emitter {
     return fields;
   }
 
+  bool _isDisabled(Node n) => n.attrs.containsKey('disabled') || n.control?['disabled'] == true;
+
+  bool _variesProp(Node n, String prop) {
+    final orig = (n.id == null ? null : _origin[n.id]) ?? n;
+    bool hasIn(Node x) =>
+        x.states.values.any((d) => d.style.containsKey(prop)) ||
+        x.ranges.any((r) => r.style.containsKey(prop) || r.states.values.any((d) => d.style.containsKey(prop)));
+    if (hasIn(n)) return true;
+    for (Node? cur = orig; cur != null; cur = cur.parent) {
+      if (hasIn(cur)) return true;
+    }
+    return false;
+  }
+
   /// [out] with what activating [n] does: typed [HtmlLink] for `<a href>` and
   /// form submit controls (Decision 9), or [GestureDetector] for other controls.
   X _tapOf(Node n, X out) {
-    if (n.attrs.containsKey('disabled')) return out;
-    final s = n.id == null ? null : _owned[n.id];
-    if (s != null && s.any((t) => t == 'checked' || t == 'not(:checked)')) return out;
-
     final ariaLabel = n.attrs['aria-label']?.trim();
     final labelArg = ariaLabel != null && ariaLabel.isNotEmpty ? Lit(str(ariaLabel)) : null;
+
+    if (_isDisabled(n)) {
+      final isBtn = n.tag == 'button' ||
+          n.tag == 'summary' ||
+          (n.tag == 'input' && const {'button', 'submit', 'reset', 'image'}.contains(n.attrs['type']));
+      if (isBtn) {
+        return Call(
+          'Semantics',
+          named: {
+            'button': const Lit('true'),
+            'enabled': const Lit('false'),
+            if (labelArg != null) 'label': labelArg,
+            'child': labelArg != null ? Call('ExcludeSemantics', named: {'child': out}) : out,
+          },
+          ctorConst: false,
+        );
+      }
+      return out;
+    }
+    final s = n.id == null ? null : _owned[n.id];
+    if (s != null && s.any((t) => t == 'checked' || t == 'not(:checked)')) return out;
 
     if (n.tag == 'a' && n.attrs.containsKey('href')) {
       final href = (n.attrs['href'] ?? '').trim();
@@ -2573,6 +2595,7 @@ class Emitter {
         } else {
           tapAction = Tap(n.id ?? '', _tapName(n));
         }
+        final visualChild = labelArg != null ? Call('ExcludeSemantics', named: {'child': out}) : out;
         X interactive = Call(
           'MouseRegion',
           named: {
@@ -2580,7 +2603,7 @@ class Emitter {
             'opaque': const Lit('false'),
             'child': Call(
               'GestureDetector',
-              named: {'behavior': const Lit('HitTestBehavior.translucent'), 'onTap': tapAction, 'child': out},
+              named: {'behavior': const Lit('HitTestBehavior.translucent'), 'onTap': tapAction, 'child': visualChild},
               ctorConst: false,
             ),
           },
@@ -2619,7 +2642,12 @@ class Emitter {
 
     // Non-link elements with real HTML5/ARIA toggle behavior are wrapped by
     // StateToggle in `_ownerOf`; do not place a dead GestureDetector inside.
-    if (n.id != null && options.states && (_toggles[n.id]?.isNotEmpty ?? false)) return out;
+    if (n.id != null && options.states && (_toggles[n.id]?.isNotEmpty ?? false)) {
+      if (labelArg != null && (n.tag == 'button' || n.tag == 'summary')) {
+        return Call('ExcludeSemantics', named: {'child': out});
+      }
+      return out;
+    }
 
     final isFormSubmit =
         (n.tag == 'input' && const {'submit', 'image'}.contains((n.attrs['type'] ?? '').toLowerCase())) ||
@@ -2629,6 +2657,7 @@ class Emitter {
       if (form != null) {
         final action = (n.attrs['formaction'] ?? form.attrs['action'] ?? '').trim();
         if (!options.webLinks) {
+          final visualChild = labelArg != null ? Call('ExcludeSemantics', named: {'child': out}) : out;
           X interactive;
           if (action.isNotEmpty && action != '#') {
             interactive = Call(
@@ -2641,7 +2670,7 @@ class Emitter {
                   named: {
                     'behavior': const Lit('HitTestBehavior.translucent'),
                     'onTap': Fn('', Call('RouteScope.go', pos: [const Lit('context'), Lit(str(action))], ctorConst: false)),
-                    'child': out,
+                    'child': visualChild,
                   },
                   ctorConst: false,
                 ),
@@ -2649,7 +2678,7 @@ class Emitter {
               ctorConst: false,
             );
           } else {
-            interactive = Call('GestureDetector', named: {'onTap': Tap(n.id ?? '', _tapName(n)), 'child': out}, ctorConst: false);
+            interactive = Call('GestureDetector', named: {'onTap': Tap(n.id ?? '', _tapName(n)), 'child': visualChild}, ctorConst: false);
           }
           if (labelArg != null) {
             interactive = Call(
@@ -2681,7 +2710,7 @@ class Emitter {
       }
     }
 
-    if (n.tag == 'select' && !options.referenceOnly && !n.attrs.containsKey('disabled')) {
+    if (n.tag == 'select' && !options.referenceOnly && !_isDisabled(n)) {
       if (_selectOptions(n) case (final opts, final initIdx)) {
         return Call(
           'HtmlSelect',
@@ -2701,8 +2730,10 @@ class Emitter {
       _ => const {'button', 'link', 'tab', 'menuitem', 'option'}.contains(n.attrs['role']),
     };
     if (!taps) return out;
-    X interactive = Call('GestureDetector', named: {'onTap': Tap(n.id ?? '', _tapName(n)), 'child': out}, ctorConst: false);
-    if (labelArg != null && (n.tag == 'button' || n.tag == 'summary' || n.tag == 'input')) {
+    final hasBtnLabel = labelArg != null && (n.tag == 'button' || n.tag == 'summary' || n.tag == 'input');
+    final visualChild = hasBtnLabel ? Call('ExcludeSemantics', named: {'child': out}) : out;
+    X interactive = Call('GestureDetector', named: {'onTap': Tap(n.id ?? '', _tapName(n)), 'child': visualChild}, ctorConst: false);
+    if (hasBtnLabel) {
       interactive = Call(
         'Semantics',
         named: {'button': const Lit('true'), 'label': labelArg, 'child': interactive},
@@ -4428,6 +4459,7 @@ class Emitter {
         }
       }
       final partStyle = n.parts?[isProgress ? 'progress-value' : 'meter-$meterRegion'];
+      final trackPart = n.parts?[isProgress ? 'progress-bar' : 'meter-bar'];
       final defaultBarHex = isProgress
           ? '0xFF0075FF'
           : switch (meterRegion) {
@@ -4440,8 +4472,19 @@ class Emitter {
           _color(n['accent-color']) ??
           (isProgress ? _color(n['color']) : null) ??
           Call('Color', pos: [Lit(defaultBarHex)]);
-      final X bar = frac <= 0
-          ? Call('SizedBox.expand')
+      final trackBgRaw = trackPart?['background-color'];
+      final trackBg = (trackBgRaw != null && (cssColor(trackBgRaw) ?? 0) != 0) ? _color(trackBgRaw) : null;
+      final trackRadiusPx = parseLen(trackPart?['border-top-left-radius'])?.px ?? 0.0;
+      final cw = _bb(n, 'width', horizontal: true);
+      final ch = _bb(n, 'height', horizontal: false);
+      final boundedW = (cw != null && cw.isPx) ||
+          (cw != null && cw.share != null && _display(n) == 'block' && _widthFromAbove(n, forLayout: true));
+      final boundedH = ch != null && ch.isPx;
+      final fs = px((n.text ?? _inheritedText(n))['font-size']) ?? 16.0;
+      final defaultW = isProgress ? fs * 10 : fs * 5;
+      final defaultH = fs;
+      X bar = frac <= 0
+          ? Call('SizedBox.shrink')
           : Call(
               'Align',
               named: {
@@ -4456,9 +4499,39 @@ class Emitter {
                 ),
               },
             );
+      if (trackBg != null) {
+        if (trackRadiusPx > 0) {
+          final radX = Call('BorderRadius.all', pos: [Call('Radius.circular', pos: [nx(trackRadiusPx)])]);
+          if (frac > 0) {
+            bar = Call('ClipRRect', named: {'borderRadius': radX, 'child': bar});
+          }
+          bar = Call(
+            'DecoratedBox',
+            named: {
+              'decoration': Call('BoxDecoration', named: {'color': trackBg, 'borderRadius': radX}),
+              'child': bar,
+            },
+          );
+        } else {
+          bar = Call('ColoredBox', named: {'color': trackBg, 'child': bar});
+        }
+      }
+      if (!boundedW || !boundedH) {
+        bar = Call(
+          'SizedBox',
+          named: {
+            if (!boundedW) 'width': nx(defaultW),
+            if (!boundedH) 'height': nx(defaultH),
+            'child': bar,
+          },
+        );
+      }
+      final ariaLabel = n.attrs['aria-label']?.trim();
+      final labelArg = ariaLabel != null && ariaLabel.isNotEmpty ? Lit(str(ariaLabel)) : null;
       return Call(
         'Semantics',
         named: {
+          if (labelArg != null) 'label': labelArg,
           'value': Lit(str('${(frac * 100).round()}%')),
           'child': bar,
         },
@@ -4477,12 +4550,19 @@ class Emitter {
       final customAccent = _color(n['accent-color']);
       final isDefaultAccent =
           customAccent == null || customAccent.render(false) == 'const Color(0xFF0075FF)';
+      final hasAccentVariant = _variesProp(n, 'accent-color');
+      final isDisabled = _isDisabled(n);
+      final ariaLabel = n.attrs['aria-label']?.trim();
+      final labelArg = ariaLabel != null && ariaLabel.isNotEmpty ? Lit(str(ariaLabel)) : null;
       final isRadio = kind == 'radio';
       Call buildControl(X stateExpr) => Call(
         isRadio ? 'HtmlRadio' : 'HtmlCheckbox',
         named: {
           if (isRadio) 'selected': stateExpr else 'checked': stateExpr,
-          if (!isDefaultAccent) 'accentColor': customAccent,
+          if (!isDefaultAccent || hasAccentVariant)
+            'accentColor': customAccent ?? Call('Color', pos: [const Lit('0xFF0075FF')]),
+          if (labelArg != null) 'label': labelArg,
+          if (isDisabled) 'enabled': const Lit('false'),
         },
       );
 
@@ -4495,7 +4575,7 @@ class Emitter {
       final selfCheckedInStates =
           n.id != null &&
           orig.states.keys.any((k) => k.contains('${n.id}:checked') || k.contains('${n.id}:not(:checked)'));
-      if (options.states && !options.keys && n.id != null && !selfCheckedInStates) {
+      if (options.states && !options.keys && !isDisabled && n.id != null && !selfCheckedInStates) {
         final flipKey = initChecked ? '${n.id}:not(:checked)' : '${n.id}:checked';
         final holder = _so(n.id!);
         _stateHolders.add(holder);
@@ -4517,7 +4597,7 @@ class Emitter {
     if (n.tag == 'input' &&
         kind == 'range' &&
         !options.referenceOnly &&
-        !n.attrs.containsKey('disabled') &&
+        !_isDisabled(n) &&
         !_isSrHiddenInput(n)) {
       final minVal = double.tryParse(n.attrs['min'] ?? '') ?? 0.0;
       var maxVal = double.tryParse(n.attrs['max'] ?? '') ?? 100.0;
@@ -4541,6 +4621,7 @@ class Emitter {
           rawBg == 'white' ||
           rawBg == 'transparent' ||
           rawBg == 'rgba(0, 0, 0, 0)';
+      final hasBgVariant = _variesProp(n, 'background-color');
       final hasSolidCustomTrack = !isNative && !hasGradientBg && trackBg != null;
       return Call(
         'HtmlRangeInput',
@@ -4550,7 +4631,10 @@ class Emitter {
           'initialValue': Lit(fmt(initVal)),
           if (stepVal != 1) 'step': Lit(fmt(stepVal)),
           'accentColor': accent,
-          if (trackBg != null && isNative && !isDefaultNativeBg) 'trackColor': trackBg,
+          if (isNative && (hasBgVariant || (trackBg != null && !isDefaultNativeBg)))
+            'trackColor': (trackBg != null && !isDefaultNativeBg)
+                ? trackBg
+                : Call('Color', pos: [const Lit('0xFFEFEFEF')]),
           if (isNative) 'thumbSize': const Lit('16'),
           if (isNative || hasSolidCustomTrack) 'solidThumb': const Lit('true'),
           if (isNative || (!hasGradientBg && trackBg == null)) 'paintTrackAtRest': const Lit('true'),
@@ -4721,26 +4805,43 @@ class Emitter {
         );
       }
       // Blink renders a native calendar picker indicator on the trailing edge of
-      // date/month/week/datetime-local inputs even with `appearance: none`.
+      // date/month/week/datetime-local inputs even with `appearance: none`,
+      // unless suppressed by `::-webkit-calendar-picker-indicator { display: none }`.
       if (n.tag == 'input' && const {'date', 'month', 'week', 'datetime-local'}.contains(kind)) {
-        final iconColor = _color(t['color'] ?? n['color']);
-        final icon = Call('HtmlDatePickerIcon', named: {if (iconColor != null) 'color': iconColor});
+        final pickerPart = n.parts?['calendar-picker-indicator'];
+        final hidePicker = pickerPart != null &&
+            (pickerPart['display'] == 'none' ||
+                pickerPart['visibility'] == 'hidden' ||
+                (double.tryParse(pickerPart['opacity'] ?? '') ?? 1.0) <= 0.01);
         final cw = _bb(n, 'width', horizontal: true);
-        final boundedW = (cw != null && !cw.isAuto) || _display(n) == 'block';
-        text = Call(
-          'Row',
-          named: {
-            if (!boundedW) 'mainAxisSize': const Lit('MainAxisSize.min'),
-            if (boundedW) 'mainAxisAlignment': const Lit('MainAxisAlignment.spaceBetween'),
-            'crossAxisAlignment': const Lit('CrossAxisAlignment.center'),
-            if (!boundedW) 'spacing': nx(8),
-            'children': ListX([
-              if (boundedW) Call('Flexible', named: {'child': text}) else text,
-              if (boundedW) Call('SizedBox', named: {'width': nx(4)}),
-              icon,
-            ]),
-          },
-        );
+        final innerPxW = (cw != null && cw.isPx) ? cw.px - (_padding(n) + _border(n)).h : null;
+        final ancRoomW = _ancestorRoomW(n, allowRootFloor: false, bandFloor: true);
+        final tooNarrow = (innerPxW != null && innerPxW < 24.0) || (innerPxW == null && ancRoomW != null && ancRoomW < 24.0);
+        if (!hidePicker && !tooNarrow) {
+          final iconColor = _color(pickerPart?['color']) ?? _color(t['color'] ?? n['color']);
+          final hasColorVariant = _variesProp(n, 'color');
+          final icon = Call(
+            'HtmlDatePickerIcon',
+            named: {
+              if (iconColor != null || hasColorVariant) 'color': iconColor ?? Call('Color', pos: [const Lit('0xFF1F1F1F')]),
+            },
+          );
+          final boundedW = _widthFromAbove(n, forLayout: true);
+          text = Call(
+            'Row',
+            named: {
+              if (!boundedW) 'mainAxisSize': const Lit('MainAxisSize.min'),
+              if (boundedW) 'mainAxisAlignment': const Lit('MainAxisAlignment.spaceBetween'),
+              'crossAxisAlignment': const Lit('CrossAxisAlignment.center'),
+              if (!boundedW) 'spacing': nx(8),
+              'children': ListX([
+                if (boundedW) Call('Flexible', named: {'child': text}) else text,
+                if (boundedW) Call('SizedBox', named: {'width': nx(4)}),
+                icon,
+              ]),
+            },
+          );
+        }
       }
       // Blink UA stylesheet (`input::-webkit-datetime-edit-fields-wrapper`):
       // temporal picker inputs wrap their editable fields with `padding: 1px 0`
@@ -4759,7 +4860,7 @@ class Emitter {
     }
     final editable =
         !options.referenceOnly &&
-        !n.attrs.containsKey('disabled') &&
+        !_isDisabled(n) &&
         !n.attrs.containsKey('readonly') &&
         (area || (n.tag == 'input' && const {'text', 'email', 'password', 'search', 'tel', 'url', 'number'}.contains(kind)));
     if (editable) {
@@ -9687,6 +9788,7 @@ class Emitter {
     bool isVisibleNativeCheck(Node e) =>
         !options.referenceOnly &&
         !options.keys &&
+        !_isDisabled(e) &&
         e.tag == 'input' &&
         const {'checkbox', 'radio'}.contains((e.attrs['type'] ?? '').toLowerCase()) &&
         (e['appearance'] ?? 'auto') != 'none' &&
@@ -9695,6 +9797,7 @@ class Emitter {
     for (final e in _elements) {
       final id = e.id;
       if (id == null) continue;
+      if (e.tag == 'input' && _isDisabled(e)) continue;
       if (e.tag == 'input' && (e.attrs['type'] ?? '').toLowerCase() == 'radio') {
         final rname = e.attrs['name']?.trim();
         if (rname != null && rname.isNotEmpty) {
@@ -9812,6 +9915,16 @@ class Emitter {
             'child': w,
           },
         );
+      }
+      if (n.tag == 'button' || n.tag == 'summary') {
+        final ariaLabel = n.attrs['aria-label']?.trim();
+        if (ariaLabel != null && ariaLabel.isNotEmpty) {
+          w = Call(
+            'Semantics',
+            named: {'button': const Lit('true'), 'label': Lit(str(ariaLabel)), 'child': w},
+            ctorConst: false,
+          );
+        }
       }
     }
     if (!pointer) return w;

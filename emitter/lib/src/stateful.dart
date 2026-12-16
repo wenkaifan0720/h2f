@@ -134,6 +134,7 @@ extension _LocalStatefulWidgets on Emitter {
     'Container',
     'DecoratedBox',
     'DefaultTextStyle',
+    'ExcludeSemantics',
     'Expanded',
     'Flex',
     'FlexCell',

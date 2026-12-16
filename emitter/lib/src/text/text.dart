@@ -708,7 +708,7 @@ extension _Text on Emitter {
     final offGrid = (lh - lh.roundToDouble()).abs() > 0.01 && oneLine;
     final totalPlainChars = plainOut.fold<int>(0, (acc, p) => acc + p.$1.length);
     final estTextW = totalPlainChars * (px(t['font-size']) ?? 16) * 0.55;
-    final hasExplicitNewline = !wraps && plainOut.any((p) => p.$1.contains('\n'));
+    final hasHardBreak = plainOut.any((p) => p.$1.contains('\n'));
     // In plain mode, Skia rounds fractional line-heights to whole pixels
     // (e.g. `12px * 1.2 = 14.4px` -> `14px`, `25.6px * 1.2 = 30.72px` -> `31px`,
     // `15px * 1.45 = 21.75px` -> `22px`, `29.75px` paragraphs, `22.75px` `<pre>`).
@@ -732,7 +732,7 @@ extension _Text on Emitter {
         ? nBoxW.px
         : _ancestorRoomW(n, allowRootFloor: true, bandFloor: true);
     final availLineW = math.max(90.0, (ancLineW ?? 320.0) - (_padding(n) + _border(n)).h);
-    final mayWrapMultiLine = hasExplicitNewline || (wraps && estTextW > availLineW * 0.78);
+    final mayWrapMultiLine = hasHardBreak || (wraps && estTextW > availLineW * 0.78);
     // Single-line text enclosed by a fixed-height box (buttons, tabs, nav bars,
     // badges, fixed-height rows) absorbs ±0.5px of Skia line-height rounding
     // with zero cumulative vertical drift on surrounding siblings.
@@ -747,7 +747,7 @@ extension _Text on Emitter {
         fluidFs == null &&
         !inFixedSingleLine &&
         ((!hasGapSpan && lhFrac >= 0.25) ||
-            (lhFrac >= 0.15 && (estTextW > 320 || hasExplicitNewline || (wraps && lhFrac >= 0.19 && estTextW > 80))));
+            (lhFrac >= 0.15 && (estTextW > 320 || hasHardBreak || (wraps && lhFrac >= 0.19 && estTextW > 80))));
     final emitOffGrid = (options.referenceOnly && offGrid) || multiLineOffGrid;
     // When Skia rounds a fractional line-height UP (e.g. 22.5 -> 23, 20.7 -> 21,
     // 25.5 -> 26), Skia adds `round(lh) - lh` onto the ascent, pushing the

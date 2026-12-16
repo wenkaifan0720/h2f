@@ -298,5 +298,123 @@ void main() {
       expect(code, contains('InlineFlow('));
       expect(code, contains('FlexLine('));
     });
+
+    test('forced multiline text (<br> and pre-wrap newlines) inside fixed-height box retains LineBox', () {
+      final brCode = _emit({
+        'id': 'root',
+        'tag': 'div',
+        'style': {'display': 'block', 'width': '240px', 'height': '100px'},
+        'children': [
+          {
+            'id': 'p1',
+            'tag': 'div',
+            'style': {'display': 'block', 'font-size': '14px', 'line-height': '20.5px'},
+            'text': {'font-size': '14px', 'line-height': '20.5px', 'color': 'rgb(0, 0, 0)'},
+            'children': [
+              {'text': 'A'},
+              {'id': 'b1', 'tag': 'br', 'style': {}},
+              {'text': 'B'},
+              {'id': 'b2', 'tag': 'br', 'style': {}},
+              {'text': 'C'},
+              {'id': 'b3', 'tag': 'br', 'style': {}},
+              {'text': 'D'},
+            ],
+          },
+        ],
+      });
+      expect(brCode, contains('LineBox('));
+      expect(brCode, contains('lineHeight: 20.5'));
+
+      final preWrapCode = _emit({
+        'id': 'root',
+        'tag': 'div',
+        'style': {'display': 'block', 'width': '240px', 'height': '100px'},
+        'children': [
+          {
+            'id': 'p1',
+            'tag': 'div',
+            'style': {'display': 'block', 'white-space': 'pre-wrap', 'font-size': '14px', 'line-height': '20.5px'},
+            'text': {
+              'white-space': 'pre-wrap',
+              'font-size': '14px',
+              'line-height': '20.5px',
+              'color': 'rgb(0, 0, 0)',
+            },
+            'children': [
+              {'text': 'A\nB\nC\nD'},
+            ],
+          },
+        ],
+      });
+      expect(preWrapCode, contains('LineBox('));
+      expect(preWrapCode, contains('lineHeight: 20.5'));
+    });
+
+    test('date input respects hidden picker indicator, unbounded abspos width, and narrow width guard', () {
+      final hiddenPicker = _emit({
+        'id': 'root',
+        'tag': 'div',
+        'style': {'display': 'block', 'width': '200px'},
+        'children': [
+          {
+            'id': 'd1',
+            'tag': 'input',
+            'attrs': {'type': 'date', 'value': '2026-12-13'},
+            'control': {'kind': 'date', 'value': '2026-12-13'},
+            'parts': {
+              'calendar-picker-indicator': {
+                'style': {'display': 'none'},
+              },
+            },
+            'style': {'display': 'block', 'width': '180px', 'font-size': '14px', 'line-height': '20px'},
+            'text': {'font-size': '14px', 'line-height': '20px', 'color': 'rgb(0, 0, 0)'},
+          },
+        ],
+      });
+      expect(hiddenPicker, isNot(contains('HtmlDatePickerIcon(')));
+
+      final absDate = _emit({
+        'id': 'root',
+        'tag': 'div',
+        'style': {'display': 'block', 'position': 'relative', 'width': '300px', 'height': '100px'},
+        'children': [
+          {
+            'id': 'd2',
+            'tag': 'input',
+            'attrs': {'type': 'date', 'value': '2026-12-13'},
+            'control': {'kind': 'date', 'value': '2026-12-13'},
+            'style': {
+              'display': 'block',
+              'position': 'absolute',
+              'left': '0px',
+              'top': '0px',
+              'font-size': '14px',
+              'line-height': '20px',
+            },
+            'text': {'font-size': '14px', 'line-height': '20px', 'color': 'rgb(0, 0, 0)'},
+          },
+        ],
+      });
+      expect(absDate, contains('HtmlDatePickerIcon('));
+      expect(absDate, contains('mainAxisSize: .min'));
+      expect(absDate, isNot(contains('spaceBetween')));
+
+      final narrowDate = _emit({
+        'id': 'root',
+        'tag': 'div',
+        'style': {'display': 'block', 'width': '200px'},
+        'children': [
+          {
+            'id': 'd3',
+            'tag': 'input',
+            'attrs': {'type': 'date', 'value': '2026-12-13', 'disabled': ''},
+            'control': {'kind': 'date', 'value': '2026-12-13', 'disabled': true},
+            'style': {'display': 'inline-block', 'width': '20px', 'font-size': '14px', 'line-height': '20px'},
+            'text': {'font-size': '14px', 'line-height': '20px', 'color': 'rgb(0, 0, 0)'},
+          },
+        ],
+      });
+      expect(narrowDate, isNot(contains('HtmlDatePickerIcon(')));
+    });
   });
 }
