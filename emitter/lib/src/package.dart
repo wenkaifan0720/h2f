@@ -74,6 +74,8 @@ Converted writePackage(
       splitSections: options.splitSections,
       webLinks: options.webLinks,
       foldRepeats: options.foldRepeats,
+      reservedNames: options.reservedNames,
+      factorInteractiveComponents: options.factorInteractiveComponents,
       familyPerPage: options.familyPerPage,
       keyedFamilies: options.keyedFamilies,
       layout: options.layout,
@@ -112,7 +114,7 @@ Converted writePackage(
   final pictures = <String>{};
   for (final e in emitted.emitters) {
     for (final id in e.pictureIds) {
-      final f = pictureFile(e.page.picsDir, id);
+      final f = pictureFile(e.page.picsDir, id, sourcePath: e.page.pictureResources[id]?.sourcePath);
       if (f == null) continue;
       final to = 'assets/pictures/${f.uri.pathSegments.last}';
       if (pictures.add(to)) _copy(f.path, '$out/$to');

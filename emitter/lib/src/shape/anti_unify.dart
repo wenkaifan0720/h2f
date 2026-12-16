@@ -950,6 +950,7 @@ class CrossScreenFactorer {
     // 1. Stateless, ownerless screen-local `_Def`s.
     for (final d in e._defs) {
       if (d.isStateful || d.owners.isNotEmpty) continue;
+      if (!e.options.factorInteractiveComponents && d.sources.any((n) => n.controlTags.isNotEmpty)) continue;
       if (_hasParentDataRoot(d.body)) continue;
       final uiCount = _uiWidgetCount(d.body);
       if (uiCount < 3) continue;
@@ -1006,6 +1007,7 @@ class CrossScreenFactorer {
           scanRefs(r.body, enclosingDef, outerBinders);
           if (!r.extractable || r.pinned || r.paintBoundary) return;
           if (e._refNode[r]?.hasSlots == true) return;
+          if (!e.options.factorInteractiveComponents && (e._refNode[r]?.controlTags.isNotEmpty ?? false)) return;
           if (_hasParentDataRoot(r.body)) return;
           if (enclosingDef != null && (enclosingDef.isStateful || enclosingDef.owners.isNotEmpty)) return;
           if (enclosingDef != null && touches(r.body, enclosingDef.subst)) return;
@@ -1916,12 +1918,18 @@ class CrossScreenFactorer {
     // Commit call-site rewrites on every participating screen.
     for (final c in group) {
       c.emitter._promotedPublicNames.add(pubName);
+      final sources = c.emitter._crossSources.putIfAbsent(
+        pubName,
+        () =>
+            _ComponentSources([for (final (name, type, i) in paramOrder) _parameter(name, type, first.leaves[i].role)]),
+      );
+      sources.nodes.addAll(c.def?.sources ?? [if (c.emitter._refNode[c.ref] case final n?) n]);
+      for (final (_, _, i) in paramOrder) {
+        c.emitter._dynamicLeaf(c.leaves[i].x, first.leaves[i].role);
+      }
       mutatedEmitters.add(c.emitter);
       if (c.ref case final r?) {
-        r.call = Call(
-          pubName,
-          named: {for (final (pName, _, idx) in paramOrder) pName: c.leaves[idx].x},
-        );
+        r.call = Call(pubName, named: {for (final (pName, _, idx) in paramOrder) pName: c.leaves[idx].x});
         touchedRefs.add(r);
         _collectInnerRefs(r.body, touchedRefs.add);
       } else if (c.def case final d?) {

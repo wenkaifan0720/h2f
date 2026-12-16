@@ -129,7 +129,7 @@ const ABS_UNIT: Record<string, number> = { px: 1, in: 96, cm: 96 / 2.54, mm: 96 
 /** fmt as the resolver writes px it computed: four decimals at most. */
 export const fmt = (x: number): string => { const r = Math.round(x * 10000) / 10000; return String(Object.is(r, -0) ? 0 : r); };
 
-export type Winner = { value: string; computed: boolean };
+export type Winner = { value: string; computed: boolean; authored?: boolean };
 export type Note = (what: string) => void;
 
 /** One element's (or pseudo-element's) computed style. */

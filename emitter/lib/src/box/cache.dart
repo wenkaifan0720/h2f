@@ -186,13 +186,14 @@ class _BoxCache {
   ({Node target, bool dirtyDescendants})? localPatchTarget(Node old, Node next) {
     final id = old.id;
     if (!indexed || id == null || unsafe.contains(id) || reference._hasFloats) return null;
-    if (old.tag == 'html' || old.tag == 'body' || old.slotExpr != null || old.slotLoop != null) {
+    if (old.tag == 'html' || old.tag == 'body' || old.hasSlot || old.hasRepeat) {
       return null;
     }
     if (!_mapsEqual(old.placeholder?.style, next.placeholder?.style) ||
         !_mapsEqual(old.placeholder?.text, next.placeholder?.text)) {
       return null;
     }
+    if (old.control != next.control || old.parts != next.parts) return null;
     if (!_mapsEqual(old.vars, next.vars) || !_mapsEqual(old.attrs, next.attrs)) return null;
     if (old.svg != next.svg && old.tag != 'svg') return null;
     if (!_textDiffLocalVisual(old.text, next.text)) return null;
@@ -463,6 +464,8 @@ class _BoxCache {
           _mapsEqual(n.attrs, old.attrs) &&
           _mapsEqual(n.text, old.text) &&
           n.svg == old.svg &&
+          n.parts == old.parts &&
+          n.control == old.control &&
           _sameRuns(n, old) &&
           _mapsEqual(ph?.style, oldPh?.style) &&
           _mapsEqual(ph?.text, oldPh?.text);

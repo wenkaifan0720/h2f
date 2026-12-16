@@ -7,6 +7,59 @@ final _canvasLayers = Expando<Node>('canvas layers');
 /// A box's own paint (css-backgrounds-3): its background colour, borders
 /// and corners, shadows, and the clip inside its border.
 extension _BoxPaint on Emitter {
+  /// An outline paints above the border without changing the box constraints.
+  X _outline(Node n, X child) {
+    final style = n['outline-style'];
+    // A UA focus-visible ring delegates painting to the native control.
+    if (style == null || style == 'none' || style == 'hidden' || style == 'auto') return child;
+    final width = switch (n['outline-width']) {
+      'thin' => 1.0,
+      'thick' => 5.0,
+      'medium' || null => 3.0,
+      final w => px(w) ?? 0.0,
+    };
+    if (width <= 0) return child;
+    if (style != 'solid') stats.gap('outline-style: $style as solid');
+    final edge = -(width + (px(n['outline-offset']) ?? 0));
+    final radius = _radius(n, Edges(edge, edge, edge, edge)).$1;
+    final color =
+        _color(n['outline-color']) ?? _color(n['color']) ?? _color(_inheritedText(n)['color']) ?? _color('black');
+    final overlay = Call(
+      'DecoratedBox',
+      named: {
+        'decoration': Call(
+          'BoxDecoration',
+          named: {
+            'borderRadius': radius,
+            'border': Call(
+              'Border.fromBorderSide',
+              pos: [
+                Call('BorderSide', named: {'width': nx(width), 'color': color}),
+              ],
+            ),
+          },
+        ),
+      },
+    );
+    return Call(
+      'Stack',
+      named: {
+        'clipBehavior': const Lit('Clip.none'),
+        'fit': const Lit('StackFit.passthrough'),
+        'children': ListX([
+          child,
+          Call(
+            'Positioned.fill',
+            named: {
+              for (final side in const ['left', 'top', 'right', 'bottom']) side: nx(edge),
+              'child': Call('IgnorePointer', named: {'child': overlay}),
+            },
+          ),
+        ]),
+      },
+    );
+  }
+
   /// A corner's radii in px. A share is of the border box's width
   /// (horizontal) and height (vertical) (css-backgrounds-3 5.1); where the
   /// size is not stated, half or more is a pill, which Flutter gets by

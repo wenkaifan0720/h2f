@@ -38,7 +38,10 @@ test("a range entry holds what differs there; a longhand that stops winning is u
     @media (max-width: 1023px) { .b { width: 10px; } }
     @media (min-width: 1024px) { .c::after { content: "x"; } }
   </style><p class=a layer-name=a>a</p><div class=b layer-name=b></div><p class=c layer-name=c>c</p>`).root);
-  expect(n.a.ranges).toEqual([{ min: 1024, max: null, style: { color: "red", display: "none" }, text: { color: "rgb(255, 0, 0)" } }]);
+  // The media rule also replaces the UA's display declaration with an authored one.
+  expect(n.a.uaProperties).toContain("display");
+  expect(n.a.ranges).toEqual([{ min: 1024, max: null, style: { color: "red", display: "none" },
+    text: { color: "rgb(255, 0, 0)" }, uaProperties: n.a.uaProperties.filter((p: string) => p !== "display") }]);
   expect(n.b.ranges).toEqual([{ min: 1024, max: null, style: { width: "unset" } }]);
   // a pseudo only a range brings: base content none, the range entry sets the rest
   expect(n.c.pseudo.after.style).toEqual({ content: "none" });

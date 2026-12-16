@@ -7,6 +7,7 @@ part of 'emitter.dart';
 class _AnimSpec {
   const _AnimSpec({
     required this.animKey,
+    required this.source,
     required this.ownerName,
     required this.ms,
     required this.delay,
@@ -20,6 +21,7 @@ class _AnimSpec {
   });
 
   final String animKey;
+  final Node source;
   final String ownerName;
   final int ms;
   final int delay;
@@ -49,6 +51,7 @@ class _AnimWidgetDef {
   final String cls;
   final String stateCls;
   final _AnimSpec spec;
+  final Set<Node> sources = {};
   final bool hasDynamicPause;
   final bool hasChild;
   final bool usesBuilder;
@@ -5018,6 +5021,7 @@ extension _PureStates on Emitter {
           '${spec.iterations}|${spec.direction}|${spec.fill}|${spec.curve}|$hasDynamicPause|${spec.pausedAtRest}|$trackSig|$bodySig';
       final existing = reusableBuilderAnims[animSig];
       if (existing != null) {
+        existing.sources.add(spec.source);
         cls = existing.cls;
         final ms = spec.ms <= 0 ? 1 : spec.ms;
         final baseMs = existing.spec.ms <= 0 ? 1 : existing.spec.ms;
@@ -5045,6 +5049,7 @@ extension _PureStates on Emitter {
           builderBody: useBuilder ? const Lit('const SizedBox.shrink()') : builderBody,
           tracks: tracks,
         );
+        def.sources.add(spec.source);
         _animWidgetDefs.add(def);
         reusableBuilderAnims[animSig] = def;
       }

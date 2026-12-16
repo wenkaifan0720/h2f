@@ -20,6 +20,63 @@ Stage2Document _runStage2(String htmlContent, Directory tmp, {String fileName = 
 }
 
 void main() {
+  test('staged printer reports unsupported media with its source node', () {
+    final tmp = Directory.systemTemp.createTempSync('h2f_staged_media_');
+    addTearDown(() => tmp.deleteSync(recursive: true));
+    final output = runPipelineFromStage2(
+      _runStage2('<!doctype html><body><img src="picture:logo"></body>', tmp),
+      screenStem: 'art',
+      packageName: 'art_pkg',
+    );
+    final decisions = output.printedPackage.conversionReport['capabilityDecisions'] as List;
+    expect(
+      decisions,
+      contains(
+        predicate((d) => d is Map && d['nodeId'] != null && d['feature'] == 'provisional' && d['status'] == 'rejected'),
+      ),
+    );
+  });
+
+  test('staged printer identifies unsupported conditions by source id', () {
+    final tmp = Directory.systemTemp.createTempSync('h2f_staged_condition_');
+    addTearDown(() => tmp.deleteSync(recursive: true));
+    final base = runPipelineFromStage2(
+      _runStage2('<!doctype html><body>Label</body>', tmp),
+      screenStem: 'label',
+      packageName: 'label_pkg',
+    ).structuredProgram;
+    final node = InlineFlowIr(
+      provenance: base.root.provenance,
+      text: 'Label',
+      fontSize: 14,
+      lineHeight: 20,
+      color: const ConditionalColor(
+        fallback: LiteralColor(0xff000000),
+        branches: [(UnsupportedCond(condId: 'unknown', kind: 'test'), LiteralColor(0xffffffff))],
+      ),
+    );
+    final result = Stage8Printer.printPackage(
+      StructuredProgram(
+        root: node,
+        simplifyResult: base.simplifyResult,
+        screenClassName: base.screenClassName,
+        screenFileStem: base.screenFileStem,
+        tokens: base.tokens,
+        sections: base.sections,
+        repeatWitnesses: base.repeatWitnesses,
+        authoredIdentifiers: base.authoredIdentifiers,
+        sourceOracle: base.sourceOracle,
+        expansionOracle: base.expansionOracle,
+        lintCounts: base.lintCounts,
+      ),
+      packageName: 'label_pkg',
+    );
+    final decision = (result.conversionReport['capabilityDecisions'] as List).single as Map;
+    expect(decision['nodeId'], node.provenance.sourceNodeId);
+    expect(decision['feature'], 'condition:unknown');
+    expect(decision['status'], 'rejected');
+  });
+
   test('Milestone 1 Thread: all 8 stages end-to-end, universal rules, both oracles, Flutter 3.47 analyze & mount', () {
     final tmp = Directory.systemTemp.createTempSync('h2f_m1_thread_');
     try {

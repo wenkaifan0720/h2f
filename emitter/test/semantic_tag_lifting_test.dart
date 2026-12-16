@@ -152,7 +152,8 @@ void main() {
       expect(code, contains('Color(0xFFE6E8EB)'));
       expect(code, contains("value: '58%'"));
       expect(code, contains('widthFactor: 0.5806'));
-      expect(code, isNot(contains('package:flutter/material.dart')));
+      expect(code, contains('LinearProgressIndicator('));
+      expect(code, contains('show LinearProgressIndicator;'));
     });
 
     test('genuine <button> and <a> exclude decorative child text when aria-label is set; styled <div> is never lifted', () {

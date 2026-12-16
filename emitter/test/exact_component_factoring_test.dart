@@ -134,6 +134,22 @@ void main() {
         ],
       );
 
+      final tmp = Directory.systemTemp.createTempSync('repeat_schema_');
+      addTearDown(() => tmp.deleteSync(recursive: true));
+      final manifest = emitPages(
+        [
+          Page.fromJson({'root': pageWith(3)}, id: 'stats'),
+        ],
+        tmp.path,
+        const Options(states: false, foldRepeats: true),
+      ).manifest;
+      final table = manifest.repeatTables.single;
+      expect(table.rows.first.values, contains('Steps'));
+      expect(table.params.map((p) => p.semanticRole), containsAll(['text', 'color']));
+      expect(table.rows.first.values, contains(0xFF2563EB));
+      expect(() => table.rows.first.clear(), throwsUnsupportedError);
+      expect(manifest.declarations.any((d) => d.kind == 'record_table' && d.isConst && d.hasColor), isTrue);
+
       // Only 2 anonymous uses: must NOT invent a widget class.
       final dart2 = _emitSingle(pageWith(2));
       expect(RegExp(r'\bclass _\w+ extends StatelessWidget').hasMatch(dart2), isFalse, reason: dart2);
@@ -579,10 +595,102 @@ void main() {
       ],
     );
 
-    test('promotes single-per-screen headers and unifies screen-local _Def + single Ref cleanly with dart analyze PASS', () {
-      // Screen 1 has TopHeader (1x) + 3 _anonStatCards (extracted into a screen-local _Def).
-      final p1 = Page.fromJson(
-        {
+    test('reserved host names apply before promotion and manifest retains every icon use', () {
+      final tmp = Directory.systemTemp.createTempSync('reserved_');
+      addTearDown(() => tmp.deleteSync(recursive: true));
+      Page page(String id) => Page.fromJson({
+        'root': _el(
+          'body',
+          id: 'root',
+          kids: [
+            appHeader('header', 'Heading $id', iconName: id)
+              ..['name'] = 'Barcode'
+              ..['children'].add(_el(
+                'img',
+                id: 'map',
+                attrs: {'src': 'picture:map-$id'},
+                style: const {'width': '64px', 'height': '64px', 'object-fit': 'cover'},
+              )),
+            _el('icon', id: 'fixed', attrs: {'name': id}, style: const {'width': '20px', 'height': '20px'}),
+            _el('span', id: 'end', kids: ['Footer $id']),
+          ],
+        ),
+      }, id: id);
+      const reserved = {'Barcode', 'BarcodeWidget', 'Episode', 'Account', 'AppIcon', 'MapPlate'};
+      final result = emitPages(
+        [page('home'), page('search')],
+        tmp.path,
+        const Options(
+          reservedNames: reserved,
+          states: false,
+          splitStyles: true,
+          foldRepeats: true,
+        ).withKeyedFamilies({'Face'}),
+      );
+      final m = result.manifest;
+      expect(m.components, isNotEmpty);
+      expect(m.components.map((c) => c.name).toSet().intersection(reserved), isEmpty);
+      final card = m.components.singleWhere((c) => c.params.any((p) => p.semanticRole == 'picture'));
+      expect(card.params.any((p) => p.semanticRole == 'icon'), isTrue);
+      expect(card.screenIds, unorderedEquals(['home', 'search']));
+      expect(card.iconNames, containsAll(['home', 'search']));
+      expect(card.pictureIds, containsAll(['map-home', 'map-search']));
+      expect(card.glyphKeys, isNotEmpty);
+      expect(
+        m.pictures.where((u) => u.dynamic && u.phase == 'postFactor' && u.kind == 'map').map((u) => u.id),
+        containsAll(['map-home', 'map-search']),
+      );
+      expect(
+        m.icons.where((u) => u.dynamic && u.phase == 'postFactor').map((u) => u.name),
+        containsAll(['home', 'search']),
+      );
+      expect(m.icons.where((u) => u.nodeId == 'fixed' && u.dynamic), isEmpty);
+      expect(m.screens.every((s) => s.componentDeps.contains(card.name)), isTrue);
+      expect(m.declarations.any((d) => d.name == card.name && d.module == 'components.dart'), isTrue);
+      expect(m.runtimeCapabilities.usesPlaceholders, isTrue);
+    });
+
+    test('skip promotion of interactive descendants by default including original click handlers', () {
+      final tmp = Directory.systemTemp.createTempSync('interactive_');
+      addTearDown(() => tmp.deleteSync(recursive: true));
+      for (final tag in ['button', 'input', 'textarea', 'select', 'a', 'div']) {
+        Page page(String id) => Page.fromJson({
+          'root': _el(
+            'body',
+            id: 'root',
+            kids: [
+              appHeader('header', 'Title $id', iconName: id)
+                ..['children'].add(
+                  _el(
+                    tag,
+                    id: 'action',
+                    attrs: {if (tag == 'a') 'href': '/go', if (tag == 'div') 'onclick': 'submit()'},
+                    kids: const ['Go'],
+                  ),
+                ),
+              _el('span', id: 'end', kids: ['Footer $id']),
+            ],
+          ),
+        }, id: id);
+        final m = emitPages([page('home'), page('search')], tmp.path, const Options(states: false)).manifest;
+        expect(m.components.any((c) => c.hasInteractiveControls), isFalse, reason: tag);
+        expect(m.components.map((c) => c.name), isNot(contains('TopHeader')), reason: tag);
+        if (tag == 'div') {
+          final shared = emitPages(
+            [page('home'), page('search')],
+            tmp.path,
+            const Options(states: false, factorInteractiveComponents: true),
+          ).manifest;
+          expect(shared.components.any((c) => c.hasInteractiveControls && c.controlTags.contains('div')), isTrue);
+        }
+      }
+    });
+
+    test(
+      'promotes single-per-screen headers and unifies screen-local _Def + single Ref cleanly with dart analyze PASS',
+      () {
+        // Screen 1 has TopHeader (1x) + 3 _anonStatCards (extracted into a screen-local _Def).
+        final p1 = Page.fromJson({
           'viewport': {'width': 390, 'height': 844},
           'fonts': const [],
           'root': _el(
@@ -1391,10 +1499,21 @@ void main() {
         final tmp = Directory.systemTemp.createTempSync('h2f_p1_app_nav_select_');
         addTearDown(() => tmp.deleteSync(recursive: true));
         writePackage(
-          [buildPage('home', 'Home Banner', 'Go Pricing', '/pricing'), buildPage('pricing', 'Pricing Banner', 'Go Home', '/home')],
+          [
+            buildPage('home', 'Home Banner', 'Go Pricing', '/pricing'),
+            buildPage('pricing', 'Pricing Banner', 'Go Home', '/home'),
+          ],
           tmp.path,
           name: 'app_nav_select_pkg',
-          options: const Options(plain: true, sourceShapeOnly: true, states: false, splitStyles: true, foldRepeats: true, webLinks: false),
+          options: const Options(
+            factorInteractiveComponents: true,
+            plain: true,
+            sourceShapeOnly: true,
+            states: false,
+            splitStyles: true,
+            foldRepeats: true,
+            webLinks: false,
+          ),
         );
 
         final compSrc = File('${tmp.path}/lib/src/components.dart').readAsStringSync();
@@ -1451,10 +1570,21 @@ void main() {
         final tmp = Directory.systemTemp.createTempSync('h2f_p1_web_req_select_');
         addTearDown(() => tmp.deleteSync(recursive: true));
         writePackage(
-          [buildPage('home', 'Home Banner', 'Go Pricing', 'https://example.com/pricing'), buildPage('pricing', 'Pricing Banner', 'Go Home', 'https://example.com/home')],
+          [
+            buildPage('home', 'Home Banner', 'Go Pricing', 'https://example.com/pricing'),
+            buildPage('pricing', 'Pricing Banner', 'Go Home', 'https://example.com/home'),
+          ],
           tmp.path,
           name: 'web_req_select_pkg',
-          options: const Options(plain: true, sourceShapeOnly: true, states: false, splitStyles: true, foldRepeats: true, webLinks: true),
+          options: const Options(
+            factorInteractiveComponents: true,
+            plain: true,
+            sourceShapeOnly: true,
+            states: false,
+            splitStyles: true,
+            foldRepeats: true,
+            webLinks: true,
+          ),
         );
 
         final compSrc = File('${tmp.path}/lib/src/components.dart').readAsStringSync();
@@ -1988,7 +2118,15 @@ void main() {
           [makeDatePage('first', 1, withDirect: true), makeDatePage('second', 2)],
           dateDir.path,
           name: 'mixed_date_${modeName}_pkg',
-          options: Options(plain: true, sourceShapeOnly: true, states: false, splitStyles: true, foldRepeats: true, webLinks: webLinks),
+          options: Options(
+            factorInteractiveComponents: true,
+            plain: true,
+            sourceShapeOnly: true,
+            states: false,
+            splitStyles: true,
+            foldRepeats: true,
+            webLinks: webLinks,
+          ),
         );
         final compSrc = File('${dateDir.path}/lib/src/components.dart').readAsStringSync();
         expect(compSrc, contains('class DateCard extends StatelessWidget'));

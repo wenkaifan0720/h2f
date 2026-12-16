@@ -7,7 +7,7 @@ import { fmt, INHERITED, Style, type Winner } from "./computed.ts";
 import { LAYER_NONE, type Decl, type Rule, type Sheets } from "./sheets.ts";
 import { containerQueriesMatch, type QueryContainer } from "./container.ts";
 import { attrValue, nameOf, type Compiled } from "./selectors.ts";
-import { type Element, attr, ownLang, tagOf } from "./parse.ts";
+import { type Element, attr, isElement, isText, ownLang, tagOf } from "./parse.ts";
 import { adapter } from "parse5-htmlparser2-tree-adapter";
 
 export type Origin = "ua" | "attr" | "author";
@@ -297,7 +297,7 @@ function resolveVars(value: string, customs: Map<string, string>): string {
   return r === null ? "" : /^\s*$/.test(r) ? "" : r === value ? r : r.replace(/\s{2,}/g, " ").trim();
 }
 /** The custom property a value that is one var() takes its value from (the resolver's varSource). */
-function varSource(value: string, customs: Map<string, string>, depth = 0): string | null {
+export function varSource(value: string, customs: Map<string, string>, depth = 0): string | null {
   const v = value.trim();
   if (depth > 20 || !/^var\(/i.test(v) || v[v.length - 1] !== ")") return null;
   let d = 0, j = 3;
@@ -391,8 +391,8 @@ function uaValue(v: string): string | null {
   return s;
 }
 
-export type WinnerOut = { style: Record<string, string>; vars: Record<string, string>; unresolved: string[]; cs: Style; readsNonInheritedParent?: boolean };
-type Best = { value: string; rank: number; order: number; origin: Origin; implicit: boolean; computed: boolean; src: string | null; unlisted?: boolean };
+export type WinnerOut = { style: Record<string, string>; logicalStyle?: Record<string, string>; uaProperties?: string[]; vars: Record<string, string>; unresolved: string[]; cs: Style; readsNonInheritedParent?: boolean };
+type Best = { authoredName?: string; value: string; rank: number; order: number; origin: Origin; implicit: boolean; computed: boolean; src: string | null; unlisted?: boolean };
 
 /** (CSS Cascade 5) revert and revert-layer, as Blink's StyleCascade resolves them: the cascaded value of an earlier
  *  origin or layer stands in. revert from the author origin (presentational hints included) goes back to the browser's
@@ -552,7 +552,7 @@ export function winners(
           }
         }
       }
-      const entry: Best = { value: v0, rank, order: c.order, origin: c.origin, implicit: shorthand && !computed && !schemed && !invalidAtComputed, computed: computed || schemed, src: from, unlisted: !!c.unlisted };
+      const entry: Best = { authoredName: c.origin === "author" ? lh0 : lh, value: v0, rank, order: c.order, origin: c.origin, implicit: shorthand && !computed && !schemed && !invalidAtComputed, computed: computed || schemed, src: from, unlisted: !!c.unlisted };
       let st = stack.get(lh);
       if (!st) stack.set(lh, (st = []));
       st.push(entry);
@@ -573,12 +573,14 @@ export function winners(
       b = rollBack(stack.get(lh)!, b);
     }
     if (!b) continue;
-    wmap.set(lh, { value: lh === "font-family" ? familyAliases(b.value) : b.value, computed: b.computed });
+    wmap.set(lh, { value: lh === "font-family" ? familyAliases(b.value) : b.value, computed: b.computed, authored: b.origin === "author" });
   }
   const cs = new Style(ctx.parent, wmap, { root: ctx.root, isRoot: ctx.isRoot, pseudo: ctx.pseudo, tag: ctx.tag, menuSelect: ctx.menuSelect, note: ctx.note, flexParent: ctx.flexParent, markerOutside: ctx.markerOutside });
   const parentCs = ctx.parent;
   const style: Record<string, string> = {};
   const vars: Record<string, string> = {};
+  const logicalStyle: Record<string, string> = {};
+  const uaProperties: string[] = [];
   let readsNonInheritedParent = allDecls.length > 0;
   const sorted = [...best.entries()].sort((a, b) => a[1].order - b[1].order);
   for (const [lh, w] of sorted) {
@@ -593,11 +595,18 @@ export function winners(
     let v: string;
     if (keyword || w.computed) v = cs.resolved(lh);
     else v = cs.absolutize(w.value, lh === "font-size" ? cs.parentFontSize() : cs.fontSize());
-    // Chrome's computed value names BlinkMacSystemFont system-ui (cs.resolved has it); a value as written keeps it
+    // Physical longhands are the layout contract, including for host adapters.
+    // Retain the winning logical spelling separately for directional targets.
     style[lh] = v;
     if (w.src && !keyword) vars[lh] = w.src;
+    if (w.authoredName && w.authoredName !== lh) logicalStyle[w.authoredName] = v;
+    if (w.origin === "ua") uaProperties.push(lh);
   }
-  return { style, vars, unresolved, cs, readsNonInheritedParent };
+  return {
+    style, vars, unresolved, cs, readsNonInheritedParent,
+    ...(Object.keys(logicalStyle).length ? { logicalStyle } : {}),
+    ...(uaProperties.length ? { uaProperties: uaProperties.sort() } : {}),
+  };
 }
 
 /** Chrome computes the family name BlinkMacSystemFont as the string "system-ui" (not the generic). */
@@ -632,6 +641,23 @@ const dimension = (v: string): string | null => {
   if (!m) return null;
   return m[2] === "%" ? m[1] + "%" : m[1] + "px";
 };
+// Resolve dir=auto from the first strong character. Nested direction
+// isolates and non-rendered script/style content do not determine the outer direction.
+function autoDirection(el: Element): string | null {
+  const first = (text: string) => {
+    const strong = /[\p{L}\u200e\u200f]/u.exec(text)?.[0];
+    if (!strong) return null;
+    return /[\u0590-\u08ff\u200f\ufb1d-\ufdff\ufe70-\ufeff\u{10800}-\u{10fff}\u{1e800}-\u{1efff}]/u.test(strong) ? "rtl" : "ltr";
+  };
+  if (tagOf(el) === "input") return first(attr(el, "value") ?? "");
+  for (const child of el.children) {
+    if (isElement(child) && (attr(child, "dir") !== null || /^(bdi|script|style|textarea)$/.test(tagOf(child)))) continue;
+    const dir = isText(child) ? first(child.data) : isElement(child) ? autoDirection(child) : null;
+    if (dir) return dir;
+  }
+  return null;
+}
+
 /** The style an element's attributes give (Chrome's attributesStyle), as declarations. */
 export function hintsOf(el: Element, at: string): Decl[] {
   const t = tagOf(el);
@@ -671,6 +697,10 @@ export function hintsOf(el: Element, at: string): Decl[] {
   if (lang !== null) add("-webkit-locale", JSON.stringify(lang));
   const dir = attr(el, "dir");
   if (dir !== null && /^(ltr|rtl)$/i.test(dir.trim())) add("direction", dir.trim().toLowerCase());
+  if (dir?.trim().toLowerCase() === "auto") {
+    const resolved = autoDirection(el);
+    if (resolved) add("direction", resolved);
+  }
   if (t === "font") {
     const c = attr(el, "color"); if (c) add("color", c);
     const f = attr(el, "face"); if (f) add("font-family", f);

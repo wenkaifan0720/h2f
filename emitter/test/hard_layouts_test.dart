@@ -21,6 +21,27 @@ Map<String, dynamic> _el(
 
 Map<String, dynamic> _txt(String text) => {'text': text};
 
+// Hand-written v3 inputs may still use logical names directly in style.
+Map<String, dynamic> _logicalControlsPage() => {
+  'format': 'h2f.page/3',
+  'root': _el('body', 'body', {
+    'display': 'flex',
+    'flex-direction': 'column',
+    'align-items': 'flex-start',
+    'padding-inline-start': '16px',
+  }, [
+    for (final kind in ['checkbox', 'radio', 'email', 'textarea', 'range'])
+      {
+        ..._el(kind, kind == 'textarea' ? kind : 'input', {
+          'display': 'block',
+          'margin-inline-start': '3px',
+          'padding-inline-end': '2px',
+        }, [], {'type': kind}),
+        'control': {'kind': kind},
+      },
+  ]),
+};
+
 Map<String, dynamic> _hardLayoutsPage() => {
   'width': 1440,
   'height': 1800,
@@ -318,6 +339,7 @@ void main() {
     final pages = [
       Page.fromJson(_hardLayoutsPage(), id: 'hard-layouts'),
       Page.fromJson(_wave41NativePage(), id: 'wave41-native'),
+      Page.fromJson(_logicalControlsPage(), id: 'logical-controls'),
     ];
     writePackage(
       pages,
@@ -332,6 +354,7 @@ import 'package:css_box/css_box.dart';
 import 'package:flutter/widgets.dart';
 import 'package:flutter_test/flutter_test.dart';
 import 'package:h2f_hard_layouts_test/h2f_hard_layouts_test.dart';
+import 'package:h2f_hard_layouts_test/src/form_controls.dart';
 
 void main() {
   for (final width in [320.0, 390.0, 1440.0]) {
@@ -385,6 +408,28 @@ void main() {
       await tester.tap(find.text('Inspect'));
       await tester.pump();
       expect(lastRoute, '/logs/842');
+    });
+  }
+
+  for (final width in [360.0, 390.0, 402.0, 440.0]) {
+    testWidgets('Control sizes survive logical edges at ${width.toInt()}px', (tester) async {
+      tester.view.physicalSize = Size(width, 844);
+      tester.view.devicePixelRatio = 1.0;
+      addTearDown(tester.view.resetPhysicalSize);
+      addTearDown(tester.view.resetDevicePixelRatio);
+      await tester.pumpWidget(WidgetsApp(
+        color: const Color(0xFFFFFFFF),
+        builder: (context, _) => const LogicalControls(),
+      ));
+      await tester.pumpAndSettle();
+      expect(tester.takeException(), isNull);
+      expect(tester.getSize(find.byType(HtmlCheckbox)), const Size.square(13));
+      expect(tester.getSize(find.byType(HtmlRadio)), const Size.square(13));
+      expect(tester.getSize(find.byType(HtmlRangeInput)), const Size(129, 16));
+      expect(find.byType(HtmlTextInput), findsNWidgets(2));
+      for (final field in find.byType(HtmlTextInput).evaluate()) {
+        expect(field.size!.width, inInclusiveRange(120, 180));
+      }
     });
   }
 

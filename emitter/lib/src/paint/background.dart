@@ -51,6 +51,7 @@ extension _Backgrounds on Emitter {
         // a 100px box are white there, where the layer was drawn whole).
         if (_noPixel(nth('background-size', i, 'auto'))) continue;
         final id = url[1]!;
+        _assetsOf(n).pictures.add(id);
         final path = _pictureFile(id);
         if (path != null && path.endsWith('.svg')) {
           final tile = _svgTile(
@@ -386,7 +387,10 @@ extension _Backgrounds on Emitter {
       n,
       () => Call(
         'Image',
-        named: {'image': Call('pictures', pos: [Lit(str(id))], ctorConst: false), 'fit': const Lit('BoxFit.fill')},
+        named: {
+          'image': Call('pictures', pos: [_assetLiteral(n, id)], ctorConst: false),
+          'fit': const Lit('BoxFit.fill'),
+        },
         ctorConst: false,
       ),
       (natural.$1, natural.$2, natural.$1 / natural.$2),
@@ -591,7 +595,7 @@ extension _Backgrounds on Emitter {
     return Call(
       'DecorationImage',
       named: {
-        'image': Call('pictures', pos: [Lit(str(id))], ctorConst: false),
+        'image': Call('pictures', pos: [_assetLiteral(n, id)], ctorConst: false),
         'fit': Lit(fit ?? 'BoxFit.cover'),
         'scale': scale == null || scale == 1 ? null : nx(_round6(scale)),
         'alignment': _alignment(ax, ay),
@@ -1039,7 +1043,7 @@ extension _Backgrounds on Emitter {
         return v == null ? null : v / 100;
       }
       if (angleRe.hasMatch(p)) return _angle(p) / (2 * math.pi);
-      if (p == '0') return 0.0;
+      if (p == '0' || p == '0px') return 0.0; // Legacy readers wrote unitless zero as a length.
       return null;
     }
 

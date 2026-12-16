@@ -132,6 +132,31 @@ export function svgMarkup(svg: Element, ctx: SvgCtx): string {
     if (kept.length) d.attribs.style = kept.join("; ");
     else delete d.attribs.style;
   }
+  function suppressPaint(el: Element, paint: "stroke" | "fill") {
+    // Inline CSS takes precedence over presentation attributes.
+    const kept = el.attribs.style?.split(";").filter(p => ![paint, "paint-order"].includes(p.split(":")[0]!.trim().toLowerCase()));
+    if (kept?.length) el.attribs.style = kept.join(";").trim();
+    else delete el.attribs.style;
+    delete el.attribs["paint-order"];
+    el.attribs[paint] = "none";
+  }
+  // flutter_svg paints the stroke last. Materialize the two paint passes
+  // after the author pass so its parallel source/clone lists stay aligned.
+  for (let i = 0; i < src.length; i++) {
+    const text = dst[i]!;
+    if (text.name.toLowerCase() !== "text" || !text.parent) continue;
+    const order = ctx.cs(src[i]!).get("paint-order").split(/\s+/);
+    if (!order.includes("stroke") || (order.includes("fill") && order.indexOf("fill") < order.indexOf("stroke"))) continue;
+    const back = text.cloneNode(true) as Element;
+    for (const n of inOrder(back)) {
+      delete n.attribs.id;
+      suppressPaint(n, "fill");
+    }
+    for (const n of inOrder(text)) suppressPaint(n, "stroke");
+    back.attribs["aria-hidden"] = "true";
+    back.parent = text.parent;
+    back.parent.children.splice(back.parent.children.indexOf(text), 0, back);
+  }
   if (ctx.resolveExternalSvg) resolveExternalUses(clone, ctx);
   if (!clone.attribs.xmlns) setAttr(clone, "xmlns", SVG_NS);
   clone.parent = null;

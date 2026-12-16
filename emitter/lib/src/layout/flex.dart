@@ -131,7 +131,7 @@ extension _Flex on Emitter {
     for (final t in lifts) {
       _lifts[t] = true;
     }
-    final hasSlotLoop = kids.any((k) => k is Node && k.slotLoop != null);
+    final hasSlotLoop = kids.any((k) => k is Node && k.hasRepeat);
     if (latePaint.isNotEmpty || lifts.isNotEmpty) {
       _lineWhy[n] = 'an item painted with the positioned ones over a later flex item';
     } else {
@@ -1259,7 +1259,7 @@ extension _Flex on Emitter {
       var okShares = true;
       for (final k in kids) {
         if (k is! Node ||
-            k.slotLoop != null ||
+            k.hasRepeat ||
             _pictureTags.contains(k.tag) ||
             _itemApart(k, allowUniformZ: kids.length == 1, allowWidthShare: true) != null ||
             (_num(k['flex-grow']) ?? 0) != 0 ||
@@ -2079,7 +2079,7 @@ extension _Flex on Emitter {
           : (280.0 / items.length) - gap - 8;
       bool canHoistHorizPad(Node kn) {
         if (options.referenceOnly || !_borderBox(kn) || !_basisZero(kn)) return false;
-        if (kn.slotLoop != null || kn.slotExpr != null) return false;
+        if (kn.hasRepeat || kn.hasSlot) return false;
         if ((kn['position'] ?? 'static') != 'static' || (_absAt[kn]?.isNotEmpty ?? false)) return false;
         if ((kn['transform'] ?? 'none') != 'none' ||
             (kn['filter'] ?? 'none') != 'none' ||

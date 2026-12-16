@@ -12,6 +12,7 @@ library;
 import 'dart:convert';
 import 'dart:io';
 
+import '../target_capabilities.dart';
 import 'stage2_ir.dart';
 import 'stage4_reference.dart';
 import 'stage5_rewrites.dart';
@@ -171,9 +172,10 @@ class Stage8Printer {
   }) {
     final tokenByBinding = {for (final t in prog.tokens) t.bindingId: t.dartName};
     final sideEntries = <SideMapEntry>[];
+    final decisions = <CapabilityDecision>[];
     final screenFile = 'lib/src/${prog.screenFileStem}.dart';
 
-    String printCond(CondExpr c, {required bool hoistedWidth, required bool hoistedHeight}) {
+    String printCond(CondExpr c, String sourceId, {required bool hoistedWidth, required bool hoistedHeight}) {
       switch (c) {
         case AlwaysCond():
           return 'true';
@@ -189,13 +191,23 @@ class Stage8Printer {
           final cmp = c.scheme == 'dark' ? '==' : '!=';
           return 'MediaQuery.platformBrightnessOf(context) $cmp Brightness.dark';
         case AllCond():
-          return c.operands.map((o) => '(${printCond(o, hoistedWidth: hoistedWidth, hoistedHeight: hoistedHeight)})').join(' && ');
+          return c.operands
+              .map((o) => '(${printCond(o, sourceId, hoistedWidth: hoistedWidth, hoistedHeight: hoistedHeight)})')
+              .join(' && ');
         case UnsupportedCond():
+          decisions.add(
+            CapabilityDecision(
+              sourceId,
+              'condition:${c.condId}',
+              CapabilityStatus.rejected,
+              'Unsupported ${c.kind} condition evaluates to false.',
+            ),
+          );
           return 'false';
       }
     }
 
-    String printColor(ColorExpr c, {required bool hoistedWidth, required bool hoistedHeight}) {
+    String printColor(ColorExpr c, String sourceId, {required bool hoistedWidth, required bool hoistedHeight}) {
       switch (c) {
         case LiteralColor():
           return _fmtColorArgb(c.argb);
@@ -203,10 +215,10 @@ class Stage8Printer {
           final tok = tokenByBinding[c.bindingId];
           return tok ?? _fmtColorArgb(c.resolvedArgb);
         case ConditionalColor():
-          var expr = printColor(c.fallback, hoistedWidth: hoistedWidth, hoistedHeight: hoistedHeight);
+          var expr = printColor(c.fallback, sourceId, hoistedWidth: hoistedWidth, hoistedHeight: hoistedHeight);
           for (final b in c.branches.reversed) {
-            final condStr = printCond(b.$1, hoistedWidth: hoistedWidth, hoistedHeight: hoistedHeight);
-            final valStr = printColor(b.$2, hoistedWidth: hoistedWidth, hoistedHeight: hoistedHeight);
+            final condStr = printCond(b.$1, sourceId, hoistedWidth: hoistedWidth, hoistedHeight: hoistedHeight);
+            final valStr = printColor(b.$2, sourceId, hoistedWidth: hoistedWidth, hoistedHeight: hoistedHeight);
             expr = '$condStr ? $valStr : $expr';
           }
           return expr;
@@ -222,6 +234,7 @@ class Stage8Printer {
     }
 
     String printNode(IrNode node, int indent, {required bool hoistedWidth, required bool hoistedHeight}) {
+      final sourceId = node.provenance.sourceNodeId;
       final pad = '  ' * indent;
       final pad2 = '  ' * (indent + 1);
 
@@ -315,14 +328,14 @@ class Stage8Printer {
               '$pad)';
 
         case SnappedBackgroundIr():
-          final col = printColor(node.color, hoistedWidth: hoistedWidth, hoistedHeight: hoistedHeight);
+          final col = printColor(node.color, sourceId, hoistedWidth: hoistedWidth, hoistedHeight: hoistedHeight);
           return 'SnappedBackground(\n'
               '${pad2}decoration: BoxDecoration(color: $col),\n'
               '${pad2}child: ${printNode(node.child, indent + 1, hoistedWidth: hoistedWidth, hoistedHeight: hoistedHeight)},\n'
               '$pad)';
 
         case InlineFlowIr():
-          final col = printColor(node.color, hoistedWidth: hoistedWidth, hoistedHeight: hoistedHeight);
+          final col = printColor(node.color, sourceId, hoistedWidth: hoistedWidth, hoistedHeight: hoistedHeight);
           final textArg = node.textParamName ?? _escapeDartString(node.text);
           final ascent = (node.fontSize * 0.8).roundToDouble();
           final descent = (node.fontSize * 0.2).roundToDouble();
@@ -337,9 +350,26 @@ class Stage8Printer {
           return 'const ${node.sectionClassName}()';
 
         case RepeatLoopIr():
-          return 'const SizedBox.shrink()';
+          decisions.add(
+            CapabilityDecision(
+              sourceId,
+              'repeat',
+              CapabilityStatus.fallback,
+              'Repeat outside a list is wrapped in a vertical column.',
+            ),
+          );
+          return 'Column(mainAxisSize: MainAxisSize.min, children: [for (final ${node.itemParamName} in ${node.dataConstName}) '
+              '${printNode(node.template, indent + 1, hoistedWidth: hoistedWidth, hoistedHeight: hoistedHeight)}])';
 
         case ProvisionalIr():
+          decisions.add(
+            CapabilityDecision(
+              sourceId,
+              'provisional',
+              node.items.isEmpty ? CapabilityStatus.rejected : CapabilityStatus.fallback,
+              node.reason,
+            ),
+          );
           if (node.items.isEmpty) return 'const SizedBox.shrink()';
           return 'FlexLine(\n'
               '${pad2}direction: Axis.vertical,\n'
@@ -481,6 +511,7 @@ $cssBoxDep''';
 
     final conversionReport = <String, dynamic>{
       'format': 'h2f.conversion-report/0.1',
+      'capabilityDecisions': [for (final d in decisions) d.toJson()],
       'pinnedEnvironment': {
         'flutter': '3.47.0',
         'targetBrowser': 'Chrome for Testing 156.0.8078.4',

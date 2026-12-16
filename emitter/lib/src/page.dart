@@ -1,4 +1,4 @@
-/// The resolved page (`page.json`, contracts `h2f.page/1` and `h2f.page/2`).
+/// The resolved page (`page.json`, contracts `h2f.page/1` through `h2f.page/3`).
 library;
 
 import 'dart:convert';
@@ -22,6 +22,7 @@ class Page {
     this.openers = const {},
     this.closers = const {},
     this.keyframes = const {},
+    this.pictureResources = const {},
     this.pictures = const {},
     this.picsDir,
   });
@@ -50,6 +51,11 @@ class Page {
   /// page's `pictures`, and an img's own `natural` where that is all
   /// there is.
   final Map<String, (double, double)> pictures;
+  final Map<String, PictureResource> pictureResources;
+  Map<String, double> get aspectRatios => {
+    for (final e in pictureResources.entries)
+      if (e.value.aspectRatio case final r?) e.key: r,
+  };
 
   /// The folder the picture files are in (`<id>.<ext>`), as the resolver
   /// writes it ([_picsNear]). Null for a page not read from a file.
@@ -77,6 +83,7 @@ class Page {
     closers: closers,
     keyframes: keyframes,
     pictures: pictures,
+    pictureResources: pictureResources,
     picsDir: picsDir,
   );
 
@@ -86,23 +93,47 @@ class Page {
   static Page read(String path, {String? source}) {
     final json = jsonDecode(File(path).readAsStringSync()) as Map<String, dynamic>;
     final dir = File(path).absolute.parent;
-    final pics = _picsNear(dir) ?? (source == null ? null : _picsNear(Directory(File(source).absolute.path)));
+    final pics = json['resources'] != null
+        ? null
+        : _picsNear(dir) ?? (source == null ? null : _picsNear(Directory(File(source).absolute.path)));
     return Page.fromJson(json, id: dir.path.split(Platform.pathSeparator).last, picsDir: pics, source: source);
   }
 
-  factory Page.fromJson(Map<String, dynamic> j, {required String id, String? picsDir, String? source}) {
+  factory Page.fromJson(
+    Map<String, dynamic> j, {
+    required String id,
+    String? picsDir,
+    String? source,
+    PageResources? resources,
+  }) {
+    // The original JSON-folder CLI also accepted the numeric v2 header.
+    if (j.containsKey('format') && !const <Object>{2, 'h2f.page/1', 'h2f.page/2', 'h2f.page/3'}.contains(j['format'])) {
+      throw FormatException("Unsupported page format ${j['format']}");
+    }
+    final resolved = resources ?? (j['resources'] is Map ? PageResources.fromJson(j['resources'] as Map) : null);
+    final table = <String, PictureResource>{
+      for (final e in (j['pictures'] as Map? ?? {}).entries)
+        if (e.value is Map) '${e.key}': PictureResource.fromJson(e.value as Map),
+      ...?resolved?.pictures,
+    };
+    final faces =
+        resolved?.fonts ??
+        [for (final f in (j['fonts'] as List? ?? const [])) Face.fromJson(f as Map<String, dynamic>)];
     final viewport = (j['viewport'] as Map?) ?? const {};
     return Page(
-      pictures: _pictureSizes(j),
-      picsDir: picsDir,
+      pictureResources: table,
+      pictures: {
+        ..._pictureSizes(j),
+        for (final e in table.entries)
+          if ((e.value.width, e.value.height) case (final w?, final h?)) e.key: (w, h),
+      },
+      picsDir: picsDir ?? resolved?.picsDir,
       id: id,
       source: ((j['source'] as String?)?.isNotEmpty ?? false) ? j['source'] as String : (source ?? ''),
       width: ((viewport['width'] ?? 390) as num).toDouble(),
       height: ((viewport['height'] ?? 844) as num).toDouble(),
       frame: j['frame'] as String?,
-      fonts: _withSystemFaces([
-        for (final f in (j['fonts'] as List? ?? const [])) Face.fromJson(f as Map<String, dynamic>),
-      ], j['root']),
+      fonts: resolved == null ? _withSystemFaces(faces, j['root']) : faces,
       tokens: {for (final e in ((j['tokens'] as Map?) ?? const {}).entries) '${e.key}': '${e.value}'},
       darkTokens: {for (final e in ((j['darkTokens'] as Map?) ?? const {}).entries) '${e.key}': '${e.value}'},
       root: Node.fromJson(j['root'] as Map<String, dynamic>, null),
@@ -122,11 +153,7 @@ class Page {
         for (final e in ((j['keyframes'] as Map?) ?? const {}).entries)
           '${e.key}': [
             for (final f in (e.value as List))
-              Keyframe(
-                ((f as Map)['offset'] as num).toDouble(),
-                physical({for (final s in ((f['style'] as Map?) ?? const {}).entries) '${s.key}': '${s.value}'}),
-                f['easing'] as String?,
-              ),
+              Keyframe(((f as Map)['offset'] as num).toDouble(), _strings(f['style']), f['easing'] as String?),
           ],
       },
     );
@@ -150,33 +177,30 @@ class Page {
   /// `scheme:dark`). Nodes outside [hintIds] reuse [refBand]'s computed maps
   /// directly, while nodes in [hintIds] apply [key] over [baseBandById] in
   /// exact FORMAT v2 layering order.
-  Page overlayStateOnBand(
-    String key,
-    int width,
-    Page refBand,
-    Map<String, Node> baseBandById,
-    Set<String> hintIds,
-  ) => Page(
-    pictures: pictures,
-    picsDir: picsDir,
-    id: id,
-    source: source,
-    width: refBand.width,
-    height: height,
-    frame: frame,
-    fonts: fonts,
-    tokens: tokens,
-    darkTokens: darkTokens,
-    root: refBand.root._overlayOnBand(key, width, null, baseBandById, hintIds),
-    stateIndex: stateIndex,
-    openers: openers,
-    closers: closers,
-    keyframes: keyframes,
-  );
+  Page overlayStateOnBand(String key, int width, Page refBand, Map<String, Node> baseBandById, Set<String> hintIds) =>
+      Page(
+        pictures: pictures,
+        pictureResources: pictureResources,
+        picsDir: picsDir,
+        id: id,
+        source: source,
+        width: refBand.width,
+        height: height,
+        frame: frame,
+        fonts: fonts,
+        tokens: tokens,
+        darkTokens: darkTokens,
+        root: refBand.root._overlayOnBand(key, width, null, baseBandById, hintIds),
+        stateIndex: stateIndex,
+        openers: openers,
+        closers: closers,
+        keyframes: keyframes,
+      );
 
   /// The page as it is at [width].
   Page atWidth(int width) => Page(
     pictures: pictures,
+    pictureResources: pictureResources,
     picsDir: picsDir,
     id: id,
     source: source,
@@ -285,16 +309,37 @@ class Page {
   }();
 }
 
-/// Logical longhands as the physical ones they are in a left-to-right,
-/// horizontal page (css-logical-1 4). Where the page states both, the one
-/// written later wins, as it does in the cascade: `padding: 12px;
-/// padding-inline: 16px` comes as `padding-left: 12px` before
-/// `padding-inline-start: 16px`, and the left padding is 16.
-Map<String, String> physical(Map<String, String> style) {
-  if (!style.keys.any((k) => _logical.containsKey(k))) return style;
+/// Resolve after composition so inherited direction and conditional writing
+/// modes apply equally to declarations in the base, a band or a state.
+Map<String, String> physical(Map<String, String> style, {String? direction, String? writingMode}) {
+  if (!style.keys.any(_logical.containsKey)) return style;
+  final rtl = (direction ?? style['direction']) == 'rtl';
+  final mode = writingMode ?? style['writing-mode'] ?? 'horizontal-tb';
+  final vertical = !mode.startsWith('horizontal');
+  final sides = {
+    'left': vertical ? (rtl ? 'bottom' : 'top') : (rtl ? 'right' : 'left'),
+    'right': vertical ? (rtl ? 'top' : 'bottom') : (rtl ? 'left' : 'right'),
+    'top': vertical ? (mode.endsWith('lr') ? 'left' : 'right') : 'top',
+    'bottom': vertical ? (mode.endsWith('lr') ? 'right' : 'left') : 'bottom',
+    'width': vertical ? 'height' : 'width',
+    'height': vertical ? 'width' : 'height',
+  };
   final out = <String, String>{};
   for (final e in style.entries) {
-    final key = _logical[e.key] ?? e.key;
+    var key = e.key;
+    if (_logical[e.key] case final logical?) {
+      // In a border longhand 'width' is the thickness, not the inline size.
+      final pieces = logical
+          .split('-')
+          .map((k) => k == 'width' && logical.startsWith('border-') ? k : sides[k] ?? k)
+          .toList();
+      if (pieces.last == 'radius' && vertical) {
+        final x = pieces[1];
+        pieces[1] = pieces[2];
+        pieces[2] = x;
+      }
+      key = pieces.join('-');
+    }
     out.remove(key);
     out[key] = e.value;
   }
@@ -364,7 +409,9 @@ List<Face> _withSystemFaces(List<Face> fonts, Object? root) {
       if (faces == null || !File('$systemFontsDir/${faces.first.$1}').existsSync()) continue;
       have.add(name.toLowerCase());
       for (final (file, weight, style) in faces) {
-        if (File('$systemFontsDir/$file').existsSync()) out.add(Face.system(name, '$systemFontsDir/$file', weight, style));
+        if (File('$systemFontsDir/$file').existsSync()) {
+          out.add(Face.system(name, '$systemFontsDir/$file', weight, style));
+        }
       }
       break;
     }
@@ -372,26 +419,65 @@ List<Face> _withSystemFaces(List<Face> fonts, Object? root) {
   return out;
 }
 
+/// Resolved inputs opt out of ambient system font and picture discovery.
+class PageResources {
+  const PageResources({this.fonts, this.pictures = const {}, this.picsDir});
+  final List<Face>? fonts;
+  final Map<String, PictureResource> pictures;
+  final String? picsDir;
+  factory PageResources.fromJson(Map j) => PageResources(
+    picsDir: j['picsDir'] as String?,
+    fonts: j['fonts'] == null
+        ? null
+        : [for (final f in j['fonts'] as List) Face.fromJson(Map<String, dynamic>.from(f as Map))],
+    pictures: {
+      for (final e in (j['pictures'] as Map? ?? {}).entries) e.key.toString(): PictureResource.fromJson(e.value as Map),
+    },
+  );
+}
+
+class PictureResource {
+  const PictureResource({this.width, this.height, this.aspectRatio, this.kind, this.sourcePath, this.contentHash});
+  final double? width, height, aspectRatio;
+  final String? sourcePath, contentHash, kind;
+  factory PictureResource.fromJson(Map j) {
+    final w = (j['width'] as num?)?.toDouble(), h = (j['height'] as num?)?.toDouble();
+    return PictureResource(
+      width: w,
+      height: h,
+      aspectRatio:
+          ((j['aspectRatio'] ?? j['ratio']) as num?)?.toDouble() ?? (w != null && h != null && h > 0 ? w / h : null),
+      kind: j['kind'] as String?,
+      sourcePath: (j['sourcePath'] ?? j['file']) as String?,
+      contentHash: j['contentHash'] as String?,
+    );
+  }
+}
+
 /// A font face both sides load.
 class Face {
-  Face(this.family, this.file, this.weight, this.style, [this.stretch = 'normal']) : _platform = null;
+  Face(this.family, this.file, this.weight, this.style, [this.stretch = 'normal', this.contentHash]) : _platform = null;
 
   /// A face of [systemFaces] for the family a page names it by ([family]);
   /// it loads under the family macOS gives its file ([systemFamilyOf]).
-  Face.system(this.family, this.file, this.weight, this.style) : stretch = 'normal', _platform = systemFamilyOf(file);
+  Face.system(this.family, this.file, this.weight, this.style)
+    : stretch = 'normal',
+      contentHash = null,
+      _platform = systemFamilyOf(file);
 
   factory Face.fromJson(Map<String, dynamic> j) => Face(
     '${j['family']}',
-    '${j['file']}',
+    '${j['file'] ?? j['sourcePath'] ?? ''}',
     '${j['weight'] ?? '400'}',
     '${j['style'] ?? 'normal'}',
     '${j['stretch'] ?? 'normal'}',
+    j['contentHash'] as String?,
   );
 
   /// `stretch` (FORMAT v1.4): a keyword or a percentage, `normal` where the
   /// page does not say.
   final String family, file, weight, style, stretch;
-  final String? _platform;
+  final String? _platform, contentHash;
 
   /// A file of macOS's own ([systemFontsDir]).
   bool get system => file.startsWith(systemFontsDir);
@@ -399,23 +485,25 @@ class Face {
   /// Stable identity for this face file across runs and staging directories:
   /// basename, byte length, and FNV-1a byte digest (falling back to [file]
   /// when the path does not exist on disk).
-  String get fileIdentity => _fileDigests.putIfAbsent(file, () {
-    final name = file.split(Platform.pathSeparator).last;
-    try {
-      final f = File(file);
-      if (f.existsSync()) {
-        final bytes = f.readAsBytesSync();
-        var h = 0x811c9dc5;
-        for (final b in bytes) {
-          h = ((h ^ b) * 0x01000193) & 0xFFFFFFFF;
+  String get fileIdentity =>
+      contentHash ??
+      _fileDigests.putIfAbsent(file, () {
+        final name = file.split(Platform.pathSeparator).last;
+        try {
+          final f = File(file);
+          if (f.existsSync()) {
+            final bytes = f.readAsBytesSync();
+            var h = 0x811c9dc5;
+            for (final b in bytes) {
+              h = ((h ^ b) * 0x01000193) & 0xFFFFFFFF;
+            }
+            return '$name:${bytes.length}:${h.toRadixString(16)}';
+          }
+        } on Object {
+          // Fall through to raw path for synthetic/non-existent paths.
         }
-        return '$name:${bytes.length}:${h.toRadixString(16)}';
-      }
-    } on Object {
-      // Fall through to raw path for synthetic/non-existent paths.
-    }
-    return file;
-  });
+        return file;
+      });
 
   static final Map<String, String> _fileDigests = {};
 
@@ -467,6 +555,89 @@ class SlotLoop {
   final String countExpr;
 }
 
+Map<String, String> _strings(Object? raw) => {for (final e in (raw as Map? ?? {}).entries) '${e.key}': '${e.value}'};
+Set<String>? _uaProperties(Object? raw) => raw is List ? raw.cast<String>().toSet() : null;
+Map<String, String?>? _changes(Object? raw) =>
+    raw is! Map ? null : {for (final e in raw.entries) '${e.key}': e.value?.toString()};
+typedef PartDelta = Map<String, Map<String, String>?>;
+PartDelta? _partsOf(Object? raw) => raw is! Map
+    ? null
+    : {for (final e in raw.entries) '${e.key}': e.value == null ? null : _strings(e.value['style'] ?? e.value)};
+
+Map<String, T> _patch<T>(Map<String, T> base, Map<String, T?>? patch) {
+  if (patch == null || patch.isEmpty) return base;
+  final result = {...base};
+  for (final e in patch.entries) {
+    if (e.value == null) {
+      result.remove(e.key);
+    } else {
+      result[e.key] = e.value as T;
+    }
+  }
+  return result;
+}
+
+class HostHook {
+  const HostHook({required this.kind, this.attrs = const {}});
+  final String kind;
+  final Map<String, Object?> attrs;
+  factory HostHook.fromJson(Map j) =>
+      HostHook(kind: (j['kind'] ?? j['tag']) as String, attrs: Map<String, Object?>.from(j['attrs'] as Map? ?? {}));
+  Map<String, Object?> toJson() => {'kind': kind, 'attrs': attrs};
+}
+
+/// Parameters are JSON literals or structured reference objects with a ref key.
+class HostSlot {
+  const HostSlot({required this.role, this.owner, this.params = const {}, this.actionId});
+  final String role;
+  final String? owner, actionId;
+  final Map<String, Object?> params;
+  factory HostSlot.fromJson(Map j) => HostSlot(
+    role: j['role'] as String,
+    owner: j['owner'] as String?,
+    params: Map<String, Object?>.from(j['params'] as Map? ?? {}),
+    actionId: j['actionId'] as String?,
+  );
+  Map<String, Object?> toJson() => {
+    'role': role,
+    if (owner != null) 'owner': owner,
+    if (params.isNotEmpty) 'params': params,
+    if (actionId != null) 'actionId': actionId,
+  };
+}
+
+class HostRepeat {
+  const HostRepeat({
+    required this.collection,
+    this.itemVar = 'i',
+    this.countExpr,
+    this.itemId,
+    this.selectionPredicate,
+    this.templateRef,
+    this.measuredBy,
+  });
+  final String collection, itemVar;
+  final String? countExpr, itemId, selectionPredicate, templateRef, measuredBy;
+  factory HostRepeat.fromJson(Map j) => HostRepeat(
+    collection: j['collection'] as String,
+    itemVar: j['itemVar'] as String? ?? 'i',
+    countExpr: j['countExpr']?.toString(),
+    itemId: j['itemId'] as String?,
+    selectionPredicate: j['selectionPredicate'] as String?,
+    templateRef: j['templateRef'] as String?,
+    measuredBy: j['measuredBy'] as String?,
+  );
+  Map<String, Object?> toJson() => {
+    'collection': collection,
+    'itemVar': itemVar,
+    if (countExpr != null) 'countExpr': countExpr,
+    if (itemId != null) 'itemId': itemId,
+    if (selectionPredicate != null) 'selectionPredicate': selectionPredicate,
+    if (templateRef != null) 'templateRef': templateRef,
+    if (measuredBy != null) 'measuredBy': measuredBy,
+  };
+}
+
 /// One element.
 class Node extends Kid {
   Node({
@@ -475,6 +646,8 @@ class Node extends Kid {
     required this.name,
     required this.attrs,
     this.vars = const {},
+    this.logicalStyle = const {},
+    this.uaProperties = const {},
     required this.style,
     required this.text,
     required this.svg,
@@ -493,7 +666,14 @@ class Node extends Kid {
     this.natural,
     this.slotExpr,
     this.slotLoop,
-  });
+    this.hostSlot,
+    this.hostRepeat,
+    this.hostHook,
+    this.accessibleName,
+    this.accessibleDescription,
+    this.interactive = false,
+    String? originalTag,
+  }) : originalTag = originalTag ?? tag;
 
   factory Node.fromJson(Map<String, dynamic> j, Node? parent) {
     String? str(Object? v) => v == null ? null : '$v';
@@ -516,7 +696,9 @@ class Node extends Kid {
     // A tag hook (FORMAT v2.2) is the element its host put in place of the
     // placeholder: a status bar, a home indicator or a tab bar is that, of
     // whatever HTML the host drew it with.
-    final hook = str((j['hook'] as Map?)?['tag']);
+    final rawHook = j['hostHook'] ?? j['hook'];
+    final hostHook = rawHook is Map ? HostHook.fromJson(rawHook) : null;
+    final hook = hostHook?.kind;
     final tag = (str(j['tag']) ?? 'div').toLowerCase();
     // An unhooked self-closing `<status-bar/>` or `<icon .../>` in raw HTML5 is
     // parsed as an open element wrapping its following siblings; replacing it
@@ -530,26 +712,26 @@ class Node extends Kid {
               ? 'icon'
               : (hook == null && hasRealKids && (tagHooks.contains(tag) || tag == 'icon') ? 'span' : tag));
     final rawParts = j['parts'] as Map?;
-    Map<String, Map<String, String>>? parsedParts;
-    if (rawParts != null && rawParts.isNotEmpty) {
-      parsedParts = {};
-      for (final e in rawParts.entries) {
-        if (e.value is Map && (e.value as Map)['style'] is Map) {
-          parsedParts['${e.key}'] = physical(strs((e.value as Map)['style']));
-        }
-      }
-      if (parsedParts.isEmpty) parsedParts = null;
-    }
+    final parsedParts = _partsOf(rawParts);
     final n = Node(
       id: str(j['id']),
       // An icon the host drew as an svg is that svg; one it left as the
       // placeholder is an icon (`<icon name size color>`).
       tag: resolvedTag,
-      hookAttrs: strs((j['hook'] as Map?)?['attrs']),
+      originalTag: str(j['originalTag'] ?? j['tag']),
+      hookAttrs: strs(hostHook?.attrs),
+      hostHook: hostHook,
+      hostSlot: j['hostSlot'] is Map ? HostSlot.fromJson(j['hostSlot'] as Map) : null,
+      hostRepeat: j['hostRepeat'] is Map ? HostRepeat.fromJson(j['hostRepeat'] as Map) : null,
+      interactive: j['interactive'] == true,
+      accessibleName: str(j['accessibleName']),
+      accessibleDescription: str(j['accessibleDescription']),
       name: str(j['name']),
       attrs: strs(j['attrs']),
       vars: strs(j['vars']),
-      style: physical(strs(j['style'])),
+      logicalStyle: strs(j['logicalStyle']),
+      uaProperties: _uaProperties(j['uaProperties']) ?? const {},
+      style: strs(j['style']),
       text: j['text'] == null ? null : strs(j['text']),
       svg: str(j['svg']),
       parent: parent,
@@ -558,18 +740,23 @@ class Node extends Kid {
           Band(
             ((r as Map)['min'] as num).toInt(),
             (r['max'] as num?)?.toInt(),
-            physical(strs(r['style'])),
+            strs(r['style']),
             r['text'] == null ? null : strs(r['text']),
             _diffs(r['states']),
             str(r['svg']),
-            r['attrs'] == null ? null : strs(r['attrs']),
+            _changes(r['attrs']),
             natSize(r['natural']),
+            _changes(r['vars']),
+            (r['control'] as Map?)?.cast<String, Object?>(),
+            _partsOf(r['parts']),
+            _changes(r['logicalStyle']),
+            _uaProperties(r['uaProperties']),
           ),
       ],
       states: _diffs(j['states']),
-      starting: j['starting'] == null ? null : physical(strs((j['starting'] as Map)['style'])),
+      starting: j['starting'] == null ? null : strs((j['starting'] as Map)['style']),
       control: (j['control'] as Map?)?.cast<String, Object?>(),
-      parts: parsedParts,
+      parts: parsedParts == null ? null : _patch<Map<String, String>>({}, parsedParts),
       natural: natSize(j['natural']),
       slotExpr: str(j['slotExpr']),
       slotLoop: parseSlotLoop(j['slotLoop']),
@@ -589,7 +776,7 @@ class Node extends Kid {
         tag: 'button',
         name: null,
         attrs: const {},
-        style: physical(strs(fb['style'])),
+        style: strs(fb['style']),
         text: fb['text'] == null ? null : strs(fb['text']),
         svg: null,
         parent: n,
@@ -610,7 +797,60 @@ class Node extends Kid {
   }
 
   final String? id;
-  final String tag;
+  final String tag, originalTag;
+  final HostHook? hostHook;
+  final HostSlot? hostSlot;
+  final HostRepeat? hostRepeat;
+  final String? accessibleName, accessibleDescription;
+  String? get label => (accessibleName?.isNotEmpty ?? false) ? accessibleName : attrs['aria-label'];
+  final bool interactive;
+  bool get isControl =>
+      interactive ||
+      hostSlot?.actionId != null ||
+      const {'button', 'input', 'textarea', 'select', 'summary'}.contains(tag) ||
+      (tag == 'a' && attrs.containsKey('href')) ||
+      const {'button', 'link', 'tab', 'option', 'menuitem', 'switch', 'checkbox', 'radio'}.contains(attrs['role']) ||
+      attrs.keys.any((k) => k.startsWith('on') || k == 'data-action') ||
+      style['cursor'] == 'pointer';
+  late final Set<String> controlTags = {if (isControl) tag, for (final k in elementKids) ...k.controlTags};
+  bool get hasRepeat => slotLoop != null || hostRepeat != null;
+  bool get hasSlot => slotExpr != null || hostSlot != null;
+
+  Map<String, Object?> toJson() => {
+    'id': id,
+    'tag': originalTag,
+    if (name != null) 'name': name,
+    'attrs': attrs,
+    'style': style,
+    if (vars.isNotEmpty) 'vars': vars,
+    if (logicalStyle.isNotEmpty) 'logicalStyle': logicalStyle,
+    if (uaProperties.isNotEmpty) 'uaProperties': uaProperties.toList(),
+    if (text != null) 'text': text,
+    if (svg != null) 'svg': svg,
+    if (hostHook != null) 'hostHook': hostHook!.toJson(),
+    if (hostSlot != null) 'hostSlot': hostSlot!.toJson(),
+    if (hostRepeat != null) 'hostRepeat': hostRepeat!.toJson(),
+    if (slotExpr != null) 'slotExpr': slotExpr,
+    if (slotLoop != null) 'slotLoop': {'var': slotLoop!.varName, 'count': slotLoop!.countExpr},
+    if (control != null) 'control': control,
+    if (parts != null) 'parts': _partsJson(parts!),
+    if (accessibleName != null) 'accessibleName': accessibleName,
+    if (accessibleDescription != null) 'accessibleDescription': accessibleDescription,
+    if (interactive) 'interactive': true,
+    if (starting != null) 'starting': {'style': starting},
+    if (natural case final size?) 'natural': [size.$1, size.$2],
+    if (ranges.isNotEmpty) 'ranges': [for (final r in ranges) r.toJson()],
+    if (states.isNotEmpty) 'states': _statesJson(states),
+    'children': [
+      for (final k in kids)
+        if (k is Run) {'text': k.text} else if (k is Node && k.pseudo == null) k.toJson(),
+    ],
+    if (placeholder != null || marker != null || elementKids.any((k) => k.pseudo != null))
+      'pseudo': {
+        for (final k in [...elementKids, ?placeholder, ?marker])
+          if (k.pseudo != null) k.pseudo!: k.toJson(),
+      },
+  };
   final String? name;
   final Map<String, String> attrs;
 
@@ -621,6 +861,12 @@ class Node extends Kid {
   /// FORMAT `vars`: the custom property each longhand's winning
   /// declaration took its value from, by longhand.
   final Map<String, String> vars;
+
+  /// Logical spellings of winning author declarations. Layout uses [style].
+  final Map<String, String> logicalStyle;
+
+  /// Physical longhands supplied by the user agent, for diagnostic filtering.
+  final Set<String> uaProperties;
   final Map<String, String> style;
 
   /// The computed inherited text properties, on an element with a text child.
@@ -662,6 +908,7 @@ class Node extends Kid {
   /// The state keys this element is overlaid with, applied again over a
   /// range ([atWidth]).
   List<String> active = const [];
+  Band? _projectedBand;
 
   /// The keyframe this element is styled with, applied over its ranges.
   Map<String, String>? frame;
@@ -781,7 +1028,9 @@ class Node extends Kid {
     final hasDarkPart =
         dark &&
         owners.any(
-          (p) => states.containsKey('scheme:dark $p') || _ownerAtomKeys(p).any((ak) => states.containsKey('scheme:dark $ak')),
+          (p) =>
+              states.containsKey('scheme:dark $p') ||
+              _ownerAtomKeys(p).any((ak) => states.containsKey('scheme:dark $ak')),
         );
     final chain = owners.join(' ');
     if (chain != key && states.containsKey(chain) && !hasDarkPart) {
@@ -816,7 +1065,11 @@ class Node extends Kid {
   static Set<String> _svgChanges(String a, String b) {
     final attr = RegExp(r'([\w:-]+)="([^"]*)"');
     final x = attr.allMatches(a).toList(), y = attr.allMatches(b).toList();
-    if (x.length != y.length) return {for (final m in [...x, ...y]) m[1]!};
+    if (x.length != y.length) {
+      return {
+        for (final m in [...x, ...y]) m[1]!,
+      };
+    }
     return {
       for (var i = 0; i < x.length; i++)
         if (x[i][1] != y[i][1] || x[i][2] != y[i][2]) ...{x[i][1]!, y[i][1]!},
@@ -874,7 +1127,7 @@ class Node extends Kid {
   final SlotLoop? slotLoop;
 
   /// Whether this node or any descendant carries a host-bound slot expression or loop.
-  late final bool hasSlots = slotExpr != null || slotLoop != null || elementKids.any((k) => k.hasSlots);
+  late final bool hasSlots = hasSlot || hasRepeat || elementKids.any((k) => k.hasSlots);
 
   Node _copy(
     Node? parent,
@@ -883,30 +1136,69 @@ class Node extends Kid {
     String? markup,
     Map<String, String>? attrs,
     (double, double)? natural,
-  ]) => Node(
-    id: id,
-    tag: tag,
-    name: name,
-    attrs: attrs ?? this.attrs,
-    style: style,
-    vars: vars,
-    text: text,
-    svg: markup ?? svg,
-    parent: parent,
-    ranges: ranges,
-    states: states,
-    starting: starting,
-    control: control,
-    parts: parts,
-    fileButton: fileButton,
-    hookAttrs: hookAttrs,
-    natural: natural ?? this.natural,
-    slotExpr: slotExpr,
-    slotLoop: slotLoop,
-  )
-    ..pseudo = pseudo
-    ..markerPosition = markerPosition
-    ..markerSymbol = markerSymbol;
+    Band? band,
+    Iterable<String> keys = const [],
+    Map<String, StyleDiff> extra = const {},
+  ]) {
+    var nextVars = _patch(vars, band?.vars);
+    var nextLogical = _patch(logicalStyle, band?.logicalStyle);
+    var nextUa = band?.uaProperties ?? uaProperties;
+    var nextParts = band?.parts == null ? parts : _patch<Map<String, String>>(parts ?? {}, band?.parts);
+    var nextControl = band?.control ?? control;
+    void apply(StyleDiff? d) {
+      if (d == null) return;
+      nextVars = _patch(nextVars, d.vars);
+      nextLogical = _patch(nextLogical, d.logicalStyle);
+      nextUa = d.uaProperties ?? nextUa;
+      if (d.parts != null) nextParts = _patch<Map<String, String>>(nextParts ?? {}, d.parts);
+      nextControl = d.control ?? nextControl;
+    }
+
+    for (final key in keys) {
+      final layers = _parts(key);
+      for (final layer in layers) {
+        apply(states[layer]);
+        apply(extra[layer]);
+      }
+      if (!layers.contains(key)) apply(extra[key]);
+    }
+    return Node(
+        id: id,
+        tag: tag,
+        name: name,
+        attrs: attrs ?? this.attrs,
+        style: style,
+        vars: nextVars,
+        logicalStyle: nextLogical,
+        uaProperties: nextUa,
+        text: text,
+        svg: markup ?? svg,
+        parent: parent,
+        ranges: ranges,
+        states: states,
+        starting: starting,
+        control: nextControl,
+        parts: nextParts,
+        originalTag: originalTag,
+        hostHook: hostHook,
+        hostSlot: hostSlot,
+        hostRepeat: hostRepeat,
+        accessibleName: accessibleName,
+        accessibleDescription: accessibleDescription,
+        interactive: interactive,
+        fileButton: fileButton,
+        hookAttrs: hookAttrs,
+        natural: natural ?? this.natural,
+        slotExpr: slotExpr,
+        slotLoop: slotLoop,
+      )
+      ..pseudo = pseudo
+      ..markerPosition = markerPosition
+      ..markerSymbol = markerSymbol
+      .._projectedBand = _projectedBand
+      ..readProperties = readProperties
+      ..unsupportedCss = unsupportedCss;
+  }
 
   String? _contentIn(String key, [Map<String, StyleDiff> extra = const {}]) {
     if (states.isEmpty && extra.isEmpty) return null;
@@ -932,22 +1224,12 @@ class Node extends Kid {
   /// Fast band-overlaid state projection: reuses [this]'s already-band-projected
   /// maps verbatim outside [hintIds], applying [key] over [baseBandById] only on
   /// nodes in [hintIds].
-  Node overlaySubtreeOnBand(
-    String key,
-    int width,
-    Node? parent,
-    Map<String, Node> baseBandById,
-    Set<String> hintIds,
-  ) => _overlayOnBand(key, width, parent, baseBandById, hintIds);
+  Node overlaySubtreeOnBand(String key, int width, Node? parent, Map<String, Node> baseBandById, Set<String> hintIds) =>
+      _overlayOnBand(key, width, parent, baseBandById, hintIds);
 
   /// Computes only this single node's overlaid fields (without descending into
   /// children) for fast change detection and local visual patching.
-  Node overlaySelfOnBand(
-    String key,
-    int width,
-    Node? parent,
-    Map<String, Node> baseBandById,
-  ) {
+  Node overlaySelfOnBand(String key, int width, Node? parent, Map<String, Node> baseBandById) {
     final base = baseBandById[id] ?? this;
     final band = base.bandAt(width);
     final extra = band?.states ?? const <String, StyleDiff>{};
@@ -959,44 +1241,51 @@ class Node extends Kid {
         t = p.text;
       }
     }
-    final n = base._copy(
-      parent,
-      s,
-      t,
-      base._svgIn(key, base.svg, extra),
-      base._attrsIn(key, base.attrs, extra),
-    )
-      ..active = [...active, key]
-      ..frame = frame;
+    final n =
+        base._copy(parent, s, t, base._svgIn(key, base.svg, extra), base._attrsIn(key, base.attrs, extra), null, null, [
+            key,
+          ], extra)
+          ..active = [...active, key]
+          ..frame = frame;
     if (placeholder != null) {
       final phBase = base.placeholder ?? placeholder!;
       final phBand = phBase.bandAt(width);
       final phExtra = phBand?.states ?? const <String, StyleDiff>{};
       final (ps, pt) = phBase._overlaid(key, {...phBase.style}, phBase.text, phExtra, n);
-      n.placeholder = phBase._copy(
-        n,
-        ps,
-        pt,
-        phBase._svgIn(key, phBase.svg, phExtra),
-        phBase._attrsIn(key, phBase.attrs, phExtra),
-      )
-        ..active = [...phBase.active, key]
-        ..frame = phBase.frame;
+      n.placeholder =
+          phBase._copy(
+              n,
+              ps,
+              pt,
+              phBase._svgIn(key, phBase.svg, phExtra),
+              phBase._attrsIn(key, phBase.attrs, phExtra),
+              null,
+              null,
+              [key],
+              phExtra,
+            )
+            ..active = [...phBase.active, key]
+            ..frame = phBase.frame;
     }
     if (marker != null) {
       final mkBase = base.marker ?? marker!;
       final mkBand = mkBase.bandAt(width);
       final mkExtra = mkBand?.states ?? const <String, StyleDiff>{};
       final (ms, mt) = mkBase._overlaid(key, {...mkBase.style}, mkBase.text, mkExtra, n);
-      final mk = mkBase._copy(
-        n,
-        ms,
-        mt,
-        mkBase._svgIn(key, mkBase.svg, mkExtra),
-        mkBase._attrsIn(key, mkBase.attrs, mkExtra),
-      )
-        ..active = [...mkBase.active, key]
-        ..frame = mkBase.frame;
+      final mk =
+          mkBase._copy(
+              n,
+              ms,
+              mt,
+              mkBase._svgIn(key, mkBase.svg, mkExtra),
+              mkBase._attrsIn(key, mkBase.attrs, mkExtra),
+              null,
+              null,
+              [key],
+              mkExtra,
+            )
+            ..active = [...mkBase.active, key]
+            ..frame = mkBase.frame;
       for (final k in mkBase.kids) {
         mk.kids.add(k);
       }
@@ -1005,13 +1294,7 @@ class Node extends Kid {
     return n;
   }
 
-  Node _overlayOnBand(
-    String key,
-    int width,
-    Node? parent,
-    Map<String, Node> baseBandById,
-    Set<String> hintIds,
-  ) {
+  Node _overlayOnBand(String key, int width, Node? parent, Map<String, Node> baseBandById, Set<String> hintIds) {
     final touched = id != null && hintIds.contains(id);
     if (!touched) {
       final n = _copy(parent, style, text, svg, attrs)
@@ -1035,44 +1318,51 @@ class Node extends Kid {
         t = p.text;
       }
     }
-    final n = base._copy(
-      parent,
-      s,
-      t,
-      base._svgIn(key, base.svg, extra),
-      base._attrsIn(key, base.attrs, extra),
-    )
-      ..active = [...active, key]
-      ..frame = frame;
+    final n =
+        base._copy(parent, s, t, base._svgIn(key, base.svg, extra), base._attrsIn(key, base.attrs, extra), null, null, [
+            key,
+          ], extra)
+          ..active = [...active, key]
+          ..frame = frame;
     if (placeholder != null) {
       final phBase = base.placeholder ?? placeholder!;
       final phBand = phBase.bandAt(width);
       final phExtra = phBand?.states ?? const <String, StyleDiff>{};
       final (ps, pt) = phBase._overlaid(key, {...phBase.style}, phBase.text, phExtra, n);
-      n.placeholder = phBase._copy(
-        n,
-        ps,
-        pt,
-        phBase._svgIn(key, phBase.svg, phExtra),
-        phBase._attrsIn(key, phBase.attrs, phExtra),
-      )
-        ..active = [...phBase.active, key]
-        ..frame = phBase.frame;
+      n.placeholder =
+          phBase._copy(
+              n,
+              ps,
+              pt,
+              phBase._svgIn(key, phBase.svg, phExtra),
+              phBase._attrsIn(key, phBase.attrs, phExtra),
+              null,
+              null,
+              [key],
+              phExtra,
+            )
+            ..active = [...phBase.active, key]
+            ..frame = phBase.frame;
     }
     if (marker != null) {
       final mkBase = base.marker ?? marker!;
       final mkBand = mkBase.bandAt(width);
       final mkExtra = mkBand?.states ?? const <String, StyleDiff>{};
       final (ms, mt) = mkBase._overlaid(key, {...mkBase.style}, mkBase.text, mkExtra, n);
-      final mk = mkBase._copy(
-        n,
-        ms,
-        mt,
-        mkBase._svgIn(key, mkBase.svg, mkExtra),
-        mkBase._attrsIn(key, mkBase.attrs, mkExtra),
-      )
-        ..active = [...mkBase.active, key]
-        ..frame = mkBase.frame;
+      final mk =
+          mkBase._copy(
+              n,
+              ms,
+              mt,
+              mkBase._svgIn(key, mkBase.svg, mkExtra),
+              mkBase._attrsIn(key, mkBase.attrs, mkExtra),
+              null,
+              null,
+              [key],
+              mkExtra,
+            )
+            ..active = [...mkBase.active, key]
+            ..frame = mkBase.frame;
       for (final k in mkBase.kids) {
         mk.kids.add(k);
       }
@@ -1094,14 +1384,15 @@ class Node extends Kid {
 
   /// This element and what it holds with [key] on.
   Node inState(String key, Node? parent) {
-    var (s, t) = _overlaid(key, style, text, const {}, parent);
-    final nextContent = _contentIn(key);
+    final extra = _projectedBand?.states ?? const <String, StyleDiff>{};
+    var (s, t) = _overlaid(key, style, text, extra, parent);
+    final nextContent = _contentIn(key, extra);
     if (nextContent != null && t == null) {
       for (var p = parent; t == null && p != null; p = p.parent) {
         t = p.text;
       }
     }
-    final n = _copy(parent, s, t, _svgIn(key, svg), _attrsIn(key, attrs))
+    final n = _copy(parent, s, t, _svgIn(key, svg, extra), _attrsIn(key, attrs, extra), null, null, [key], extra)
       ..active = [...active, key]
       ..frame = frame;
     n.placeholder = placeholder?.inState(key, n);
@@ -1159,7 +1450,7 @@ class Node extends Kid {
     // A state's entry is at the base width: over a range it goes on top of
     // the range's own declarations, with the range's differences from it.
     var markup = band?.svg ?? svg;
-    var nextAttrs = (band?.attrs == null || band!.attrs!.isEmpty) ? attrs : {...attrs, ...band.attrs!};
+    var nextAttrs = _patch(attrs, band?.attrs);
     final nextNatural = band?.natural ?? natural;
     for (final key in active) {
       (style, text) = _overlaid(key, style, text, band?.states ?? const {}, parent);
@@ -1167,7 +1458,8 @@ class Node extends Kid {
       nextAttrs = _attrsIn(key, nextAttrs, band?.states ?? const {});
     }
     if (frame case final f?) style = {...style, ...f};
-    final n = _copy(parent, style, text, markup, nextAttrs, nextNatural)
+    final n = _copy(parent, style, text, markup, nextAttrs, nextNatural, band, active, band?.states ?? const {})
+      .._projectedBand = band
       ..active = active
       ..frame = frame;
     n.placeholder = placeholder?.atWidth(width, n);
@@ -1184,13 +1476,83 @@ class Node extends Kid {
 
   Iterable<Node> get elementKids => kids.whereType<Node>();
 
-  String? operator [](String property) => style[property];
+  // Share reads between projected copies. Bulk map copies made during
+  // cascade and cache comparisons do not count as CSS consumption.
+  Set<String> readProperties = {};
+  Set<(String, String)> unsupportedCss = {};
+  String get direction {
+    final dir = (style['direction'] ?? attrs['dir'])?.trim().toLowerCase();
+    if (dir == 'rtl' || dir == 'ltr') return dir!;
+    if (dir == 'auto') return _autoDirection() ?? parent?.direction ?? 'ltr';
+    return parent?.direction ?? 'ltr';
+  }
+
+  static final _strongLetter = RegExp(r'[\p{L}\u200e\u200f]', unicode: true);
+  static final _rtlLetter = RegExp(
+    r'[\u0590-\u08ff\u200f\ufb1d-\ufdff\ufe70-\ufeff\u{10800}-\u{10fff}\u{1e800}-\u{1efff}]',
+    unicode: true,
+  );
+
+  String? _autoDirection() {
+    String? first(String text) {
+      final strong = _strongLetter.firstMatch(text)?[0];
+      return strong == null
+          ? null
+          : _rtlLetter.hasMatch(strong)
+          ? 'rtl'
+          : 'ltr';
+    }
+
+    if (tag == 'input') return first(attrs['value'] ?? control?['value']?.toString() ?? '');
+    for (final child in kids) {
+      if (child is Node &&
+          (child.attrs.containsKey('dir') || const {'bdi', 'script', 'style', 'textarea'}.contains(child.tag))) {
+        continue;
+      }
+      final dir = child is Run ? first(child.text) : (child as Node)._autoDirection();
+      if (dir != null) return dir;
+    }
+    return null;
+  }
+
+  String get writingMode => style['writing-mode'] ?? parent?.writingMode ?? 'horizontal-tb';
+
+  // Hand-written IR may contain logical names in style. Cache only their
+  // mapping, never values: layout resolves ch and injects control sizes later.
+  late final Map<String, String>? _sourceKeys = style.keys.any(_logical.containsKey)
+      ? physical({for (final k in style.keys) k: k}, direction: direction, writingMode: writingMode)
+      : null;
+
+  void setUsedSize(String property, String value) {
+    style[property] = value;
+    _sourceKeys?[property] = property;
+  }
+
+  String? operator [](String property) {
+    final value = style[_sourceKeys?[property] ?? property];
+    if (value != null) readProperties.add(property);
+    return value;
+  }
 }
 
 /// One viewport-width range of an element (FORMAT v1.3): from [min] to
 /// [max] (null: no end), inclusive.
 class Band {
-  const Band(this.min, this.max, this.style, this.text, [this.states = const {}, this.svg, this.attrs, this.natural]);
+  const Band(
+    this.min,
+    this.max,
+    this.style,
+    this.text, [
+    this.states = const {},
+    this.svg,
+    this.attrs,
+    this.natural,
+    this.vars,
+    this.control,
+    this.parts,
+    this.logicalStyle,
+    this.uaProperties,
+  ]);
   final int min;
   final int? max;
   final Map<String, String> style;
@@ -1203,7 +1565,18 @@ class Band {
   final String? svg;
 
   /// Responsive element attribute overrides (e.g. `<picture>` / `<img src>` per width band).
-  final Map<String, String>? attrs;
+  final Map<String, String?>? attrs, vars;
+  final Map<String, Object?>? control;
+  final PartDelta? parts;
+  final Map<String, String?>? logicalStyle;
+  final Set<String>? uaProperties;
+  Map<String, Object?> toJson() => {
+    'min': min,
+    'max': max,
+    ...StyleDiff(style, text, svg, attrs, null, vars, control, parts, logicalStyle, uaProperties).toJson(),
+    if (states.isNotEmpty) 'states': _statesJson(states),
+    if (natural case final size?) 'natural': [size.$1, size.$2],
+  };
 
   /// Responsive intrinsic natural size `(width, height)` when `attrs['src']` switches per band.
   final (double, double)? natural;
@@ -1212,7 +1585,18 @@ class Band {
 /// What a state key changes on an element (FORMAT v2): style declarations
 /// (`unset` taking one away) and inherited text properties.
 class StyleDiff {
-  const StyleDiff(this.style, this.text, [this.svg, this.attrs, this.content]);
+  const StyleDiff(
+    this.style,
+    this.text, [
+    this.svg,
+    this.attrs,
+    this.content,
+    this.vars,
+    this.control,
+    this.parts,
+    this.logicalStyle,
+    this.uaProperties,
+  ]);
   final Map<String, String> style;
   final Map<String, String>? text;
 
@@ -1225,7 +1609,31 @@ class StyleDiff {
 
   /// Live hydrated leaf text content change under a WAI-ARIA interactive state.
   final String? content;
+  final Map<String, String?>? vars;
+  final Map<String, Object?>? control;
+  final PartDelta? parts;
+  final Map<String, String?>? logicalStyle;
+  final Set<String>? uaProperties;
+  Map<String, Object?> toJson() => {
+    'style': style,
+    if (text != null) 'text': text,
+    if (svg != null) 'svg': svg,
+    if (attrs != null) 'attrs': attrs,
+    if (content != null) 'content': content,
+    if (vars != null) 'vars': vars,
+    if (logicalStyle != null) 'logicalStyle': logicalStyle,
+    if (uaProperties != null) 'uaProperties': uaProperties!.toList(),
+    if (control != null) 'control': control,
+    if (parts != null) 'parts': _partsJson(parts!),
+  };
 }
+
+Map<String, Object?> _statesJson(Map<String, StyleDiff> states) => {
+  for (final e in states.entries) e.key: e.value.toJson(),
+};
+Map<String, Object?> _partsJson(PartDelta parts) => {
+  for (final e in parts.entries) e.key: e.value == null ? null : {'style': e.value},
+};
 
 /// One frame of a `@keyframes` rule (FORMAT v2).
 class Keyframe {
@@ -1238,7 +1646,7 @@ class Keyframe {
 Map<String, StyleDiff> _diffs(Object? m) => {
   for (final e in ((m as Map?) ?? const {}).entries)
     '${e.key}': StyleDiff(
-      physical({for (final s in (((e.value as Map)['style'] as Map?) ?? const {}).entries) '${s.key}': '${s.value}'}),
+      _strings((e.value as Map)['style']),
       (e.value as Map)['text'] == null
           ? null
           : {for (final s in ((e.value as Map)['text'] as Map).entries) '${s.key}': '${s.value}'},
@@ -1247,6 +1655,11 @@ Map<String, StyleDiff> _diffs(Object? m) => {
           ? null
           : {for (final a in ((e.value as Map)['attrs'] as Map).entries) '${a.key}': a.value?.toString()},
       (e.value as Map)['content'] as String?,
+      _changes(e.value['vars']),
+      (e.value['control'] as Map?)?.cast<String, Object?>(),
+      _partsOf(e.value['parts']),
+      _changes(e.value['logicalStyle']),
+      _uaProperties(e.value['uaProperties']),
     ),
 };
 

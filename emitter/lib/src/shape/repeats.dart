@@ -2,7 +2,9 @@ part of '../emitter.dart';
 
 /// A hoisted top-level `const` data list backing a folded collection-`for` loop.
 class _DataDecl {
-  _DataDecl(this.name, this.elementType, this.items);
+  _DataDecl(this.name, this.elementType, this.items, this.params, this.sources);
+  final List<(String, String, String)> params;
+  final List<Node> sources;
   final String name;
   String elementType;
   final List<X> items;
@@ -1009,6 +1011,7 @@ extension _RepeatLoops on Emitter {
     final byName = {for (final d in _defs) d.name: d};
     final expandedMemo = Expando<int>();
     final takenData = <String>{
+      ...options.reservedNames,
       screenClass,
       for (final d in _defs) d.name,
       ..._svgs.values,
@@ -1017,7 +1020,13 @@ extension _RepeatLoops on Emitter {
 
     final dataByContent = <String, String>{};
 
-    String? hoistData(String widgetName, String? sectionPrefix, String elemType, List<X> rows) {
+    String? hoistData(
+      String widgetName,
+      String? sectionPrefix,
+      String elemType,
+      List<X> rows,
+      List<(String, String)> columns,
+    ) {
       final contentKey = '$elemType\u001E${rows.map(_exprKey).join('\u001F')}';
       if (dataByContent[contentKey] case final existing?) return existing;
       final base = _pluralDataName(widgetName, null);
@@ -1040,7 +1049,12 @@ extension _RepeatLoops on Emitter {
       }
       if (name == null) return null;
       takenData.add(name);
-      _dataDecls.add(_DataDecl(name, elemType, rows));
+      final def = byName[widgetName]!;
+      _dataDecls.add(
+        _DataDecl(name, elemType, rows, [
+          for (final (key, type) in columns) (key, type, def.roles[key] ?? key),
+        ], def.sources),
+      );
       dataByContent[contentKey] = name;
       return name;
     }
@@ -1108,7 +1122,14 @@ extension _RepeatLoops on Emitter {
     _Def? enclosingDef,
     Set<String> bound,
     String? section,
-    String? Function(String widgetName, String? sectionPrefix, String elemType, List<X> rows) hoistData,
+    String? Function(
+      String widgetName,
+      String? sectionPrefix,
+      String elemType,
+      List<X> rows,
+      List<(String, String)> columns,
+    )
+    hoistData,
     Expando<int> expandedMemo,
   ) {
     final items = list.items;
@@ -1261,7 +1282,14 @@ extension _RepeatLoops on Emitter {
     _Def? enclosingDef,
     Set<String> bound,
     String? section,
-    String? Function(String widgetName, String? sectionPrefix, String elemType, List<X> rows) hoistData,
+    String? Function(
+      String widgetName,
+      String? sectionPrefix,
+      String elemType,
+      List<X> rows,
+      List<(String, String)> columns,
+    )
+    hoistData,
   ) {
     final firstItem = originalItems.first;
     // Only consider params that actually appear on every call in the run.
@@ -1324,7 +1352,7 @@ extension _RepeatLoops on Emitter {
       final canHoist = !touchesDef && rows.every(_isHoistableConst);
       X dataX;
       if (canHoist) {
-        final hoisted = hoistData(def.name, section, pType, rows);
+        final hoisted = hoistData(def.name, section, pType, rows, varying);
         dataX = hoisted != null ? Lit(hoisted, k: false) : TypedListX(pType, rows);
       } else {
         dataX = TypedListX(pType, rows);
@@ -1365,7 +1393,7 @@ extension _RepeatLoops on Emitter {
     final canHoist = !touchesDef && rows.every(_isHoistableConst);
     X dataX;
     if (canHoist) {
-      final hoisted = hoistData(def.name, section, recordType, rows);
+      final hoisted = hoistData(def.name, section, recordType, rows, varying);
       dataX = hoisted != null ? Lit(hoisted, k: false) : TypedListX(recordType, rows);
     } else {
       dataX = TypedListX(recordType, rows);

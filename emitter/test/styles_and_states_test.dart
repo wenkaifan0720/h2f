@@ -3949,6 +3949,7 @@ void main() {
         dir.path,
         name: 'wave39_multi',
         options: const Options(
+          factorInteractiveComponents: true,
           plain: true,
           sourceShapeOnly: true,
           states: true,

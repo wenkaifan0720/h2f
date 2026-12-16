@@ -72,7 +72,7 @@ extension _Flow on Emitter {
   bool _atomic(Node k) {
     final d = _display(k);
     return const {'inline-block', 'inline-flex', 'inline-grid', 'ruby'}.contains(d) ||
-        ((k.tag == 'svg' || k.tag == 'img') && d == 'inline') ||
+        ((k.tag == 'svg' || k.tag == 'img' || k.tag == 'icon') && d == 'inline') ||
         (d == 'inline' &&
             k['position'] == 'relative' &&
             k.kids.any((c) => c is Node && _isAbs(c)) &&
@@ -873,7 +873,7 @@ extension _Flow on Emitter {
         !_columnRtl(n) &&
         () {
           final kn = kids.single as Node;
-          if (kn.slotLoop != null) return false;
+          if (kn.hasRepeat) return false;
           final g = _num(kn['flex-grow']) ?? 0;
           if (g < 1.0 - 1e-4 || noFreeSpaceGrow || _leastZero(kn, row: false)) return false;
           final b = parseLen(kn['flex-basis']);
@@ -919,7 +919,7 @@ extension _Flow on Emitter {
         !_columnRtl(n)) {
       final kn = kids.single as Node;
       final s = _Flex._bare(kn['align-self']);
-      if (kn.slotLoop == null &&
+      if (!kn.hasRepeat &&
           _isFullHeightShare(kn) &&
           (s == null || s == 'auto' || s == 'normal' || s == 'stretch') &&
           (_pxOf(kn, 'margin-top') == 0 && _pxOf(kn, 'margin-bottom') == 0) &&
@@ -958,7 +958,7 @@ extension _Flow on Emitter {
           for (final k in kids) {
             final kb = k is Node ? parseLen(k['flex-basis']) : null;
             if (k is! Node ||
-                k.slotLoop != null ||
+                k.hasRepeat ||
                 k.kids.isNotEmpty ||
                 _hasControlLine(k) ||
                 k.tag == 'svg' ||
@@ -1241,9 +1241,10 @@ extension _Flow on Emitter {
             !_scrollsOn(k, 'y') &&
             kids.take(kids.length - 1).every(inflexiblePreceding) &&
             _fixedColumnFits(n, kids, gap, skipGrowing: true);
-        final okGrowMin = _leastZero(k, row: false) ||
+        final okGrowMin =
+            _leastZero(k, row: false) ||
             (!options.referenceOnly &&
-                k.slotLoop == null &&
+                !k.hasRepeat &&
                 (stretchedSingleGrow ||
                     _fixedColumnFits(n, kids, gap, skipGrowing: emptySpacer) ||
                     lastClippingOverflowGrow));
@@ -2530,13 +2531,7 @@ extension _Flow on Emitter {
   /// Whether the element's `direction` is rtl. It is inherited
   /// (css-writing-modes-4 2.1), and page.json states it only where it is set,
   /// so the nearest element that states it decides.
-  bool _rtl(Node n) {
-    for (Node? p = n; p != null; p = p.parent) {
-      final d = p['direction'];
-      if (d != null) return d == 'rtl';
-    }
-    return false;
-  }
+  bool _rtl(Node n) => n.direction == 'rtl';
 
   // ---------------------------------------------------------------- floats
 

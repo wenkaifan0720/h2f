@@ -118,6 +118,9 @@ class SharedComponents {
 
   bool frozen = false;
 
+  bool importsMaterial = false, importsCssBox = false;
+  Iterable<String> get privateSvgNames => _privateSvgs.values;
+
   bool shareInteract = false;
   bool shareFocusWithin = false;
   bool shareFocusState = false;
@@ -142,6 +145,7 @@ class SharedComponents {
 
   /// Promoted public widget declarations, ordered deterministically.
   final List<({String name, String decl})> _promoted = [];
+  final liftedFields = <String, List<(String, String)>>{};
   final Map<String, bool> _navByName = {};
   final Map<String, bool> _reqByName = {};
   final Map<String, bool> _formsByName = {};
@@ -667,6 +671,7 @@ class SharedComponents {
           pubDecl = pubDecl.replaceFirstMapped(ctorStmtRx, (m) => '${m[1]}\n\n$extraFields');
         }
 
+        liftedFields[pubName] = [for (final (i, p) in paramNames.indexed) (p, info.slotDefs[i].fieldType)];
         final reqs = _directRequirements(pubDecl);
         _promoted.add((name: pubName, decl: pubDecl));
         _navByName[pubName] = reqs.nav;
@@ -729,6 +734,8 @@ class SharedComponents {
       if (RegExp(r'(?<![.\w])LinearProgressIndicator\s*\(').hasMatch(codeOnly)) 'LinearProgressIndicator',
       if (RegExp(r'(?<![.\w])Radio\s*\(').hasMatch(codeOnly)) 'Radio',
     ];
+    importsMaterial = materialSymbols.isNotEmpty;
+    importsCssBox = usesCssBox;
     final usesServices = RegExp(r'(?<![.\w])LogicalKeyboardKey\.').hasMatch(codeOnly);
     final usesSvg = RegExp(r'(?<![.\w])SvgPicture\.').hasMatch(codeOnly);
     final usesNav = routeScopeGoRx.hasMatch(codeOnly);
@@ -761,6 +768,7 @@ class SharedComponents {
       if (usesUi) "import 'dart:ui' show ImageFilter;",
       if (usesAsync || usesMath || usesUi) '',
       if (usesCssBox) "import 'package:css_box/css_box.dart';",
+      if (materialSymbols.isNotEmpty) '// ignore: deprecated_member_use',
       if (materialSymbols.isNotEmpty) "import 'package:flutter/material.dart' show ${materialSymbols.join(', ')};",
       if (usesServices) "import 'package:flutter/services.dart' show LogicalKeyboardKey;",
       "import 'package:flutter/widgets.dart';",

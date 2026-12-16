@@ -2,7 +2,7 @@
 
 Deterministic HTML/CSS-to-Flutter compiler.
 
-Compiles plain HTML/CSS pages, multi-page static sites, or pre-resolved `h2f.page/2` JSON into clean, responsive, interactive Flutter packages (`flutter analyze --fatal-infos --fatal-warnings` clean) for any screen width (`390` / `768` / `1024` / `1440px` and live viewport resizing).
+Compiles plain HTML/CSS pages, multi-page static sites, or pre-resolved page JSON (versions 1–3) into clean, responsive, interactive Flutter packages (`flutter analyze --fatal-infos --fatal-warnings` clean) for any screen width (`390` / `768` / `1024` / `1440px` and live viewport resizing).
 
 ## Quick Start (CLI)
 
@@ -64,10 +64,48 @@ dart run bin/h2f.dart convert page.html theme.css overrides.css -o /path/to/out_
 
 Every converted package includes `h2f_manifest.json` (screen classes, entry/style/part files, responsive bands, assets), a smoke test in `test/screens_test.dart`, and a runnable preview app in `example/`.
 
+## Page IR and emission metadata
+
+The static reader writes `h2f.page/3`. The Dart decoder accepts majors 1, 2, and 3, legacy numeric `2`, and page fixtures without a header. Other explicit formats raise `FormatException`. Pass `PageResources` to `Page.fromJson` or supply a `resources` object in JSON to use resolved fonts and pictures without ambient font or picture discovery. Picture metadata can supply just `aspectRatio`.
+
+The reader emits physical edges in `style` for layout consumers and preserves their winning logical declarations in `logicalStyle`. The emitter also accepts hand-written logical edges in `style` and resolves them using inherited `direction` and `writing-mode`. Optional `uaProperties` lists browser defaults so diagnostics can distinguish them from authored CSS. Ranges, states, and range-specific states can change `attrs`, `vars`, `parts`, `control`, and `svg`. A null attribute, variable, or part removes that entry. A changed part replaces its earlier snapshot. Controls and SVGs are complete replacements.
+
+```dart
+final result = emitPagesDetailed(pages, outputDirectory, const Options(
+  reservedNames: {'Barcode', 'Episode', 'AppIcon'},
+  foldRepeats: true,
+));
+final manifestJson = jsonEncode(result.manifest);
+final decisions = checkTargetCapabilities(pages.first, TargetProfile.widgetkit);
+```
+
+`emitPages` returns the same `Emitted` object shape. Its immutable `h2f.manifest/1` snapshot records icon and picture uses at `preFactor` and `postFactor`, glyphs, fonts, declarations, component parameters, repeat rows, runtime dependencies, screens, and diagnostics. The `usesCssBoxRuntime` flag covers responsive and theme extensions, interaction helpers, navigation, and form controls, including locally bundled implementations. The CLI package inventory in `h2f_manifest.json` retains its existing format. Cross-screen factoring skips controls by default. Set `factorInteractiveComponents: true` when the host can wire the shared controls.
+
+A `hostSlot` names the host builder and its arguments. A `hostRepeat` can provide a collection, index variable, selection expression, and measurement keys. The host supplies those identifiers in the generated screen's scope. This example calls `shell.tab(context, index: i, itemId: tabs[i].id, selected: selected == i, title: tabs[i].title, onTap: onSelect)` for each index. Legacy `slotExpr` and `slotLoop` remain supported.
+
+```json
+{
+  "hostSlot": {
+    "role": "tab",
+    "owner": "shell",
+    "params": {"title": {"ref": "tabs[i].title"}},
+    "actionId": "onSelect"
+  },
+  "hostRepeat": {
+    "collection": "tabs",
+    "itemVar": "i",
+    "itemId": "tabs[i].id",
+    "selectionPredicate": "selected == i"
+  }
+}
+```
+
+The Flutter, SwiftUI, WidgetKit, Compose, and Glance profiles classify features as supported, fallback, or rejected. Code generation targets Flutter.
+
 ## Repository Layout
 
 - `reader/` — Fast static HTML/CSS cascade, selector, state, and responsive-range reader (Bun/TypeScript, default frontend).
-- `emitter/` — Dart `package:h2f` compiler that lowers `h2f.page/2` trees into Flutter widget code (depends on [`css_box`](https://pub.dev/packages/css_box) from pub.dev).
+- `emitter/` — Dart `package:h2f` compiler that lowers page IR versions 1–3 into Flutter widget code (depends on [`css_box`](https://pub.dev/packages/css_box) from pub.dev).
 - `resolver/` — Headless Chromium DOM & CSS resolver (`h2f.page/2` JSON, reference oracle & Drip integration exports).
 - `tools/dev_audit/` — End-to-end visual fidelity, live viewport resize, and interactive click parity auditor.
 - `guard/` & `conformance/` — Visual regression scoring and WPT/Taffy conformance harnesses.

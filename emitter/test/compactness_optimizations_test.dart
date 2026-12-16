@@ -561,6 +561,8 @@ void main() {
               'animation-iteration-count': 'infinite',
             },
           },
+          // An unrelated interactive sibling must not block sharing the animation.
+          {'id': 'action', 'tag': 'button', 'style': {'display': 'block'}},
         ],
       },
     };
@@ -571,7 +573,10 @@ void main() {
         Page.fromJson(animPage('one'), id: 'one'),
         Page.fromJson(animPage('two'), id: 'two'),
       ];
-      emitPages(pages, tmp.path, const Options(plain: true, states: true, splitStyles: true));
+      final emitted = emitPagesDetailed(pages, tmp.path, const Options(plain: true, states: true, splitStyles: true));
+      expect(emitted.manifest.runtimeCapabilities.usesCssBoxRuntime, isTrue);
+      final anim = emitted.manifest.components.singleWhere((c) => c.name == 'Div2Anim');
+      expect(anim.hasInteractiveControls, isFalse);
       final oneSrc = File('${tmp.path}/one.dart').readAsStringSync();
       final compSrc = File('${tmp.path}/components.dart').readAsStringSync();
       expect(compSrc, contains('class KeyframeDriver extends StatefulWidget'));
