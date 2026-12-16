@@ -153,6 +153,10 @@ extension _Positioned on Emitter {
     final dynamicHeightExpr = hShare
         ? clampAxisExpr(_shareOf(h, 'box.maxHeight'), 'height', false)
         : (hPercentExpr != null ? clampAxisExpr(hPercentExpr, 'height', false) : null);
+    final dynamicWConst = dynamicWidthExpr != null && double.tryParse(dynamicWidthExpr) != null;
+    final dynamicHConst = dynamicHeightExpr != null && double.tryParse(dynamicHeightExpr) != null;
+    final dynamicWUsesBox = dynamicWidthExpr != null && dynamicWidthExpr.contains('box.');
+    final dynamicHUsesBox = dynamicHeightExpr != null && dynamicHeightExpr.contains('box.');
     // `width: auto`, a share of the height and a stated ratio of the border
     // box: the width goes from the height (css-sizing-4 5.1), where the
     // insets do not give one. (A height in px the box works out itself.)
@@ -179,7 +183,7 @@ extension _Positioned on Emitter {
         (w != null && w.isFixed
             ? _lenX(w)
             : dynamicWidthExpr != null
-            ? Lit(dynamicWidthExpr, k: false)
+            ? Lit(dynamicWidthExpr, k: dynamicWConst)
             : null);
     if (l != null && r != null && marginWidth != null && (isAuto('left') || isAuto('right'))) {
       if (isAuto('left') && isAuto('right')) {
@@ -360,8 +364,8 @@ extension _Positioned on Emitter {
           centeredRight != null ||
           boundedWidth != null ||
           boundedHeight != null ||
-          hasDynamicW ||
-          hasDynamicH ||
+          dynamicWUsesBox ||
+          dynamicHUsesBox ||
           ratioW != null;
       X side(String s, double? v) {
         final f = shares[s];
@@ -384,11 +388,11 @@ extension _Positioned on Emitter {
           else if (boundedWidth != null)
             'width': boundedWidth
           else if (dynamicWidthExpr != null)
-            'width': Lit(dynamicWidthExpr, k: false),
+            'width': Lit(dynamicWidthExpr, k: dynamicWConst),
           if (boundedHeight != null)
             'height': boundedHeight
           else if (dynamicHeightExpr != null)
-            'height': Lit(dynamicHeightExpr, k: false),
+            'height': Lit(dynamicHeightExpr, k: dynamicHConst),
           if (ratioW != null &&
               !((l != null || shares.containsKey('left')) && (r != null || shares.containsKey('right'))))
             'width': ratioW,

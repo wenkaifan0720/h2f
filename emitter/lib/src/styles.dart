@@ -550,6 +550,7 @@ class _StyleSheet {
         code.contains('StateController.') ||
         code.contains('_state.') ||
         code.contains('_controller') ||
+        RegExp(r'\bkf\d+\b').hasMatch(code) ||
         RegExp(r'\b(?:_?hovered|_?pressed|_?focusWithin|_?focused|_?focusVisible)(?:[A-Z][a-z]*|\d+)?\b').hasMatch(code) ||
         RegExp(r'\b_[a-zA-Z0-9]+\.value\b').hasMatch(code);
 

@@ -261,6 +261,99 @@ extension _PureStates on Emitter {
     if (!options.states || options.keys || options.referenceOnly) return;
     if (!_usesStates && _motion.isEmpty && _anims.isEmpty && _stateGroups.isEmpty) return;
 
+    // 0. Distribute `context.state(base, Sel(cond, MapX_a, MapX_b))` into
+    //    `Sel(cond, context.state(base, MapX_a), context.state(base, MapX_b))`
+    //    so all downstream MapX-based lowering passes handle anti-unified
+    //    state maps cleanly (preventing orphaned `context.state` / timing refs).
+    X distributeSelStateMaps(X x) {
+      X pushSel(Call c, X mapExpr) {
+        if (mapExpr is Sel) {
+          return Sel(
+            mapExpr.attr,
+            distributeSelStateMaps(mapExpr.flag),
+            pushSel(c, mapExpr.on),
+            pushSel(c, mapExpr.off),
+            renames: mapExpr.renames,
+            otherOn: mapExpr.otherOn,
+          );
+        }
+        return Call(
+          c.name,
+          pos: [
+            for (var i = 0; i < c.pos.length - 1; i++) distributeSelStateMaps(c.pos[i]),
+            distributeSelStateMaps(mapExpr),
+          ],
+          named: {for (final e in c.named.entries) e.key: distributeSelStateMaps(e.value)},
+          ctorConst: c.ctorConst,
+        )..why = c.why;
+      }
+
+      switch (x) {
+        case Sel s:
+          return Sel(
+            s.attr,
+            distributeSelStateMaps(s.flag),
+            distributeSelStateMaps(s.on),
+            distributeSelStateMaps(s.off),
+            renames: s.renames,
+            otherOn: s.otherOn,
+          );
+        case Call c when (c.name == 'context.state' || c.name == 'context.stateOf') &&
+            c.pos.length >= 2 &&
+            c.pos.last is Sel:
+          return pushSel(c, c.pos.last);
+        case Call c:
+          for (var i = 0; i < c.pos.length; i++) {
+            c.pos[i] = distributeSelStateMaps(c.pos[i]);
+          }
+          for (final k in c.named.keys.toList()) {
+            c.named[k] = distributeSelStateMaps(c.named[k]!);
+          }
+          c.resetConstCache();
+          return c;
+        case MapX m:
+          for (var i = 0; i < m.items.length; i++) {
+            m.items[i] = distributeSelStateMaps(m.items[i]);
+          }
+          m.resetConstCache();
+          return m;
+        case ListX l:
+          for (var i = 0; i < l.items.length; i++) {
+            l.items[i] = distributeSelStateMaps(l.items[i]);
+          }
+          l.resetConstCache();
+          return l;
+        case Named nm:
+          return Named(nm.name, distributeSelStateMaps(nm.inner));
+        case Ref r:
+          if (r.call != null) {
+            r.call = distributeSelStateMaps(r.call!) as Call;
+          } else {
+            r.body = distributeSelStateMaps(r.body);
+          }
+          return r;
+        case Fn f:
+          return Fn(f.params, distributeSelStateMaps(f.body));
+        case Then t:
+          return Then(distributeSelStateMaps(t.target), t.suffix);
+        case Pick p:
+          return Pick([for (final (w, v) in p.runs) (w, distributeSelStateMaps(v))], p.tokens);
+        case Cond c:
+          return Cond(c.test, distributeSelStateMaps(c.item));
+        case ForX f:
+          return f.withParts(f.data == null ? null : distributeSelStateMaps(f.data!), distributeSelStateMaps(f.body));
+        case RecordX r:
+          return RecordX([for (final (k, v) in r.fields) (k, distributeSelStateMaps(v))]);
+        default:
+          return x;
+      }
+    }
+
+    if (_tree != null) _tree = distributeSelStateMaps(_tree!);
+    for (final d in _defs) {
+      d.body = distributeSelStateMaps(d.body);
+    }
+
     // 1. Build element metadata maps for `:target`, `:target-within`, and `popover`.
     final targetDomIdByOwner = <String, String>{};
     final targetWithinDomIdsByOwner = <String, Set<String>>{};
@@ -4854,7 +4947,7 @@ extension _PureStates on Emitter {
                       ? const Lit('child!', k: false)
                       : replaceKf(e.value),
               },
-              ctorConst: false,
+              ctorConst: c.ctorConst,
             )..why = c.why;
           case MapX m:
             return MapX(m.keys, [for (final i in m.items) replaceKf(i)]);
@@ -4904,7 +4997,6 @@ extension _PureStates on Emitter {
         );
       }
       final hasDynamicPause = spec.pauseKeys.isNotEmpty || spec.resumeKeys.isNotEmpty;
-      if (spec.delay > 0) _usesAsyncImport = true;
 
       String cls;
       X? durationArg;
@@ -5210,8 +5302,9 @@ extension _PureStates on Emitter {
         final a = renderVal(tr.values[i]);
         final b = renderVal(tr.values[i + 1]);
         final segCurve = tr.curves[i] == 'null' ? spec.curve : tr.curves[i];
+        final curveExpr = segCurve.startsWith('Cubic(') ? 'const $segCurve' : segCurve;
         final rawTween = a == b ? 'ConstantTween<${info.type}>($a)' : info.tween(a, b);
-        final chained = segCurve == 'Curves.linear' ? rawTween : '$rawTween.chain(CurveTween(curve: $segCurve))';
+        final chained = curveExpr == 'Curves.linear' ? rawTween : '$rawTween.chain(CurveTween(curve: $curveExpr))';
         items.add('TweenSequenceItem<${info.type}>(tween: $chained, weight: ${fmt(weight)})');
       }
       final initCode = items.isEmpty

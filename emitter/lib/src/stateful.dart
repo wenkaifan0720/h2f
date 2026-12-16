@@ -2639,7 +2639,7 @@ extension _LocalStatefulWidgets on Emitter {
               forwardedChildren: forwardedChildren,
             );
             if (lowered != null) {
-              addedSlots.add(lowered.slot);
+              if (lowered.slot case final s?) addedSlots.add(s);
               loweredOwnersOut?.add(c);
               changed = true;
               loweredByIdentity[c] = lowered.widget;
@@ -2746,7 +2746,7 @@ extension _LocalStatefulWidgets on Emitter {
     return changed ? (body: nextBody, slots: addedSlots) : null;
   }
 
-  ({X widget, _LocalStateSlot slot})? _tryLowerOwnerCall(
+  ({X widget, _LocalStateSlot? slot})? _tryLowerOwnerCall(
     Call so,
     _Def d,
     String suffix,
@@ -2915,23 +2915,65 @@ extension _LocalStatefulWidgets on Emitter {
         ? _replaceScopeStates(cursor, d, (k) => Param(_condStringForKey(k, slot)))
         : null;
 
+    // Trim any local state flags that were present in `rawInner` before
+    // simplification/rewriting but are never actually read in `rewrittenInner`
+    // or `loweredCursor` (prevents `unused_field` warnings and dead `Focus`/
+    // `MouseRegion`/`Listener` wrappers).
+    bool readsField(X? root, String fieldName) {
+      if (root == null) return false;
+      final rx = RegExp('\\b${RegExp.escape(fieldName)}\\b');
+      bool walk(X x) => switch (x) {
+        Param p => rx.hasMatch(p.name),
+        Lit l => rx.hasMatch(l.code),
+        Tok t => walk(t.value),
+        Ref r => walk(r.call ?? r.body),
+        Call c => c.pos.any(walk) || c.named.values.any(walk),
+        ListX l => l.items.any(walk),
+        Named nm => walk(nm.inner),
+        Fn f => walk(f.body),
+        Then t => rx.hasMatch(t.suffix) || walk(t.target),
+        Pick p => p.runs.any((r) => walk(r.$2)),
+        Cond c => rx.hasMatch(c.test) || walk(c.item),
+        ForX f => (f.data != null && walk(f.data!)) || walk(f.body),
+        RecordX r => r.fields.any((f) => walk(f.$2)),
+        _ => false,
+      };
+      return walk(root);
+    }
+
+    final liveHover = slot.hover && (readsField(rewrittenInner, slot.hoverField) || readsField(loweredCursor, slot.hoverField));
+    final livePress = slot.press && (readsField(rewrittenInner, slot.pressField) || readsField(loweredCursor, slot.pressField));
+    final liveFocus = slot.focus && (readsField(rewrittenInner, slot.focusField) || readsField(loweredCursor, slot.focusField));
+    final liveFocusVisible = slot.focusVisible && (readsField(rewrittenInner, slot.focusVisibleField) || readsField(loweredCursor, slot.focusVisibleField));
+    final liveFocusWithin = slot.focusWithin && (readsField(rewrittenInner, slot.focusWithinField) || readsField(loweredCursor, slot.focusWithinField));
+    final liveSlot = _LocalStateSlot(
+      suffix: slot.suffix,
+      hover: liveHover,
+      press: livePress,
+      focus: liveFocus,
+      focusVisible: liveFocusVisible,
+      focusWithin: liveFocusWithin,
+      toggleAtom: slot.toggleAtom,
+      toggleAltAtom: slot.toggleAltAtom,
+    );
+
     var out = rewrittenInner;
-    if (slot.press) {
+    if (liveSlot.press) {
       out = Call(
         'Listener',
         named: {
           'behavior': const Lit('HitTestBehavior.translucent'),
           'onPointerDown': Fn(
             '_',
-            Call('setState', pos: [Fn('', Lit('${slot.pressField} = true', k: false))], ctorConst: false),
+            Call('setState', pos: [Fn('', Lit('${liveSlot.pressField} = true', k: false))], ctorConst: false),
           ),
           'onPointerUp': Fn(
             '_',
-            Call('setState', pos: [Fn('', Lit('${slot.pressField} = false', k: false))], ctorConst: false),
+            Call('setState', pos: [Fn('', Lit('${liveSlot.pressField} = false', k: false))], ctorConst: false),
           ),
           'onPointerCancel': Fn(
             '_',
-            Call('setState', pos: [Fn('', Lit('${slot.pressField} = false', k: false))], ctorConst: false),
+            Call('setState', pos: [Fn('', Lit('${liveSlot.pressField} = false', k: false))], ctorConst: false),
           ),
           'child': out,
         },
@@ -2939,20 +2981,20 @@ extension _LocalStatefulWidgets on Emitter {
       );
     }
 
-    if (slot.hover || loweredCursor != null) {
+    if (liveSlot.hover || loweredCursor != null) {
       out = Call(
         'MouseRegion',
         named: {
           if (loweredCursor != null) 'cursor': loweredCursor,
-          if (slot.hover)
+          if (liveSlot.hover)
             'onEnter': Fn(
               '_',
-              Call('setState', pos: [Fn('', Lit('${slot.hoverField} = true', k: false))], ctorConst: false),
+              Call('setState', pos: [Fn('', Lit('${liveSlot.hoverField} = true', k: false))], ctorConst: false),
             ),
-          if (slot.hover)
+          if (liveSlot.hover)
             'onExit': Fn(
               '_',
-              Call('setState', pos: [Fn('', Lit('${slot.hoverField} = false', k: false))], ctorConst: false),
+              Call('setState', pos: [Fn('', Lit('${liveSlot.hoverField} = false', k: false))], ctorConst: false),
             ),
           'opaque': const Lit('false'),
           'child': out,
@@ -2961,16 +3003,16 @@ extension _LocalStatefulWidgets on Emitter {
       );
     }
 
-    if (slot.needsFocusWidget) {
+    if (liveSlot.needsFocusWidget) {
       final updates = <String>[
-        if (slot.focus) '${slot.focusField} = ${slot.focusNodeField}.hasPrimaryFocus;',
-        if (slot.focusVisible)
-          '${slot.focusVisibleField} = ${slot.focusNodeField}.hasPrimaryFocus && FocusManager.instance.highlightMode == FocusHighlightMode.traditional;',
-        if (slot.focusWithin) '${slot.focusWithinField} = hasFocus;',
+        if (liveSlot.focus) '${liveSlot.focusField} = ${liveSlot.focusNodeField}.hasPrimaryFocus;',
+        if (liveSlot.focusVisible)
+          '${liveSlot.focusVisibleField} = ${liveSlot.focusNodeField}.hasPrimaryFocus && FocusManager.instance.highlightMode == FocusHighlightMode.traditional;',
+        if (liveSlot.focusWithin) '${liveSlot.focusWithinField} = hasFocus;',
       ];
       final focusCallback = updates.length == 1
           ? Fn(
-              slot.focusWithin ? 'hasFocus' : '_',
+              liveSlot.focusWithin ? 'hasFocus' : '_',
               Call(
                 'setState',
                 pos: [Fn('', Lit(updates.single.substring(0, updates.single.length - 1), k: false))],
@@ -2978,15 +3020,15 @@ extension _LocalStatefulWidgets on Emitter {
               ),
             )
           : Lit(
-              '(${slot.focusWithin ? 'hasFocus' : '_'}) => setState(() { ${updates.join(' ')} })',
+              '(${liveSlot.focusWithin ? 'hasFocus' : '_'}) => setState(() { ${updates.join(' ')} })',
               k: false,
             );
       out = Call(
         'Focus',
         named: {
-          if (slot.needsFocusNode) 'focusNode': Param(slot.focusNodeField),
-          if (!slot.needsFocusNode) 'canRequestFocus': const Lit('false'),
-          if (!slot.needsFocusNode) 'skipTraversal': const Lit('true'),
+          if (liveSlot.needsFocusNode) 'focusNode': Param(liveSlot.focusNodeField),
+          if (!liveSlot.needsFocusNode) 'canRequestFocus': const Lit('false'),
+          if (!liveSlot.needsFocusNode) 'skipTraversal': const Lit('true'),
           'onFocusChange': focusCallback,
           'child': out,
         },
@@ -2994,7 +3036,7 @@ extension _LocalStatefulWidgets on Emitter {
       );
     }
 
-    return (widget: out, slot: slot);
+    return (widget: out, slot: liveSlot.fieldNames.isEmpty ? null : liveSlot);
   }
 
   /// Replaces every `context.state` inside a validated argument expression with chained `Sel`s.

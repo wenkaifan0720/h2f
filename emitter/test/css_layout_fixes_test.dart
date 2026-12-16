@@ -1174,9 +1174,8 @@ void main() {
         },
         referenceOnly: false,
       );
-      // Positioned static box must constrain width: 0, height: 0 around OverflowBox.
-      expect(code, contains('width: 0,'));
-      expect(code, contains('height: 0,'));
+      // Positioned static box must constrain 0x0 around OverflowBox (`SizedBox.shrink`).
+      expect(code, contains('SizedBox.shrink(child: OverflowBox('));
       // Baseline-aligned checkbox preserves strut descender gap (bottom padding > 0).
       expect(code, contains('bottom:'));
     });

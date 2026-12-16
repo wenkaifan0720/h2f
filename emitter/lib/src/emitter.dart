@@ -489,6 +489,7 @@ class Emitter {
         _inlineTrivialSingleUseDefs();
         _fuseContainersFinal();
       }
+      _pruneDegenerateSelsAndDeadLocalStates();
       _countCssBox();
     } finally {
       mathViewportWidth = was.$1;
@@ -814,6 +815,57 @@ class Emitter {
         ..prepareAssets()
         ..prepareRepeatedPrimitives(_tree!, _defs);
     }
+    // Reset cached const-ness across the lowered AST before rendering so
+    // late mutations (pure-state lowering, repeat folding, responsive arms)
+    // never leave stale `_k = false` caches that trigger `prefer_const_*`.
+    void clearConstCaches(X? x) {
+      switch (x) {
+        case Call c:
+          c.resetConstCache();
+          c.pos.forEach(clearConstCaches);
+          c.named.values.forEach(clearConstCaches);
+        case ListX l:
+          l.resetConstCache();
+          l.items.forEach(clearConstCaches);
+        case Ref r:
+          if (r.call != null) {
+            clearConstCaches(r.call);
+          } else {
+            clearConstCaches(r.body);
+          }
+        case Named nm:
+          clearConstCaches(nm.inner);
+        case Fn f:
+          clearConstCaches(f.body);
+        case Then t:
+          clearConstCaches(t.target);
+        case Pick p:
+          for (final (_, v) in p.runs) {
+            clearConstCaches(v);
+          }
+        case Cond c:
+          clearConstCaches(c.item);
+        case ForX f:
+          if (f.data != null) clearConstCaches(f.data);
+          clearConstCaches(f.body);
+        case RecordX r:
+          for (final (_, v) in r.fields) {
+            clearConstCaches(v);
+          }
+        case Tok t:
+          clearConstCaches(t.value);
+        default:
+      }
+    }
+
+    clearConstCaches(_tree);
+    for (final d in _defs) {
+      clearConstCaches(d.body);
+    }
+    for (final ad in _animWidgetDefs) {
+      clearConstCaches(ad.builderBody);
+    }
+
     final base = _textBase;
     final baseStyle = (base != null && _textBaseDark != null) ? _dark(base, _textBaseDark!) : base;
     final (rootLocals, tree) = _renderWithHoistedLocals(
@@ -821,12 +873,13 @@ class Emitter {
       sheet: sheet,
       reserved: const {'context', 'width', 'height', 'size', 'styles', 'pictures', 'onRequest', 'onNavigate'},
     );
+    final treeChildLit = tree.startsWith('const ') ? Lit(tree.substring(6), k: true) : Lit(tree, k: false);
     // The page's text style, which each text is stated over.
     final text = baseStyle == null
         ? tree
         : (sheet == null
-              ? Call('DefaultTextStyle', named: {'style': baseStyle, 'child': Lit(tree, k: false)})
-              : sheet.rewrite(Call('DefaultTextStyle', named: {'style': baseStyle, 'child': Lit(tree, k: false)})))
+              ? Call('DefaultTextStyle', named: {'style': baseStyle, 'child': treeChildLit})
+              : sheet.rewrite(Call('DefaultTextStyle', named: {'style': baseStyle, 'child': treeChildLit})))
             .render(false);
     final scopeRead = _screenControllerClass != null && _screenScopeClass != null
         ? '$_screenScopeClass.of(context)'
@@ -902,6 +955,36 @@ class Emitter {
         }
       }
     }
+    // Prune any unreachable private widget / animation / data declarations left
+    // orphaned by late pure-state, disclosure, or component rewrites so
+    // `dart analyze` never emits `unused_element` warnings.
+    {
+      final classDeclRx = RegExp(r'class\s+(_[A-Za-z][A-Za-z0-9_]*)\s+extends\b');
+      final dataDeclRx = RegExp(r'(?:const|final)\s+(_[A-Za-z][A-Za-z0-9_]*)\s*=');
+      final defEntries = [for (final d in defs) (classDeclRx.firstMatch(d)?[1], d)];
+      final animEntries = [for (final d in animDefs) (classDeclRx.firstMatch(d)?[1], d)];
+      final dataEntries = [for (final d in dataDecls) (dataDeclRx.firstMatch(d)?[1], d)];
+      final reachable = <String>{};
+      final queue = <String>[...sizeLocals, ...hoistedWithSize, body, ..._pureStateDecls];
+      void scanSource(String src, List<(String?, String)> pool, Set<String> seen) {
+        for (final (name, code) in pool) {
+          if (name == null || seen.contains(name)) continue;
+          if (RegExp('\\b${RegExp.escape(name)}\\b').hasMatch(src)) {
+            seen.add(name);
+            queue.add(code);
+          }
+        }
+      }
+
+      final allPool = [...defEntries, ...animEntries, ...dataEntries];
+      for (var i = 0; i < queue.length; i++) {
+        scanSource(queue[i], allPool, reachable);
+      }
+      defs = [for (final (name, code) in defEntries) if (name == null || reachable.contains(name)) code];
+      animDefs = [for (final (name, code) in animEntries) if (name == null || reachable.contains(name)) code];
+      dataDecls = [for (final (name, code) in dataEntries) if (name == null || reachable.contains(name)) code];
+    }
+
     final screenTokensUsed = Set<String>.from(tokens.used);
     final totalSplitItems = defs.length + animDefs.length + _pureStateDecls.length + dataDecls.length;
     final estLines = [body, ...defs, ...animDefs, ..._pureStateDecls, ...dataDecls]
@@ -991,9 +1074,10 @@ class Emitter {
         (sc != null && promotedComponents.values.any((p) => sc.componentUsesRequests(p.pubName)));
     usesFormControls = !usesRequests && hasFormControlWidgets;
     // The states runtime where the code reads it: the dark scheme alone is
-    // MediaQuery's.
+    // MediaQuery's. Strip strings/comments so words like `'Steps'` never false-trigger.
     _statesNeeded =
-        _usesStates && (_motion.isNotEmpty || _anims.isNotEmpty || combinedParts.any(_statesUse.hasMatch));
+        (_usesStates && (_motion.isNotEmpty || _anims.isNotEmpty)) ||
+        combinedParts.any((s) => _statesUse.hasMatch(stripDartStringsAndComments(s)));
     final title = page.root.name ?? page.id;
     final usesMath = allParts.any((s) => s.contains('math.min<double>(') || s.contains('math.max<double>('));
     final screenUsesUi = allParts.any((s) => s.contains('ImageFilter.'));
@@ -1051,7 +1135,6 @@ class Emitter {
     }
     final screenUsesPictures = allParts.any((s) => s.contains('pictures('));
     final screenUsesAsync =
-        _usesAsyncImport ||
         (animDefs.isNotEmpty && !shareKeyframeDriver) ||
         allParts.any((s) => RegExp(r'\bTimer\(').hasMatch(s));
     final screenUsesServices = _usesServicesImport || allParts.any((s) => s.contains('LogicalKeyboardKey.'));
@@ -4145,7 +4228,6 @@ class Emitter {
   bool _screenUsesScope = false;
   bool _usesTargetFragment = false;
   bool _usesServicesImport = false;
-  bool _usesAsyncImport = false;
   bool _usesTapRegionSurface = false;
   final List<String> _screenStateFields = [];
   final List<String> _screenStateDisposes = [];
@@ -4422,7 +4504,6 @@ class Emitter {
           if (isNative || (!hasGradientBg && trackBg == null)) 'paintTrackAtRest': const Lit('true'),
           if (hasSolidCustomTrack) 'paintTrackOnDrag': const Lit('false'),
         },
-        ctorConst: false,
       );
     }
     if (n.tag == 'input' &&
@@ -4656,7 +4737,6 @@ class Emitter {
           if (onFocusChanged != null) 'onFocusChanged': onFocusChanged,
           if (onEmptyChanged != null) 'onEmptyChanged': onEmptyChanged,
         },
-        ctorConst: false,
       );
     } else if (n.tag == 'select' &&
         !options.referenceOnly &&
@@ -4671,7 +4751,6 @@ class Emitter {
           'style': _textStyle(t, emoji: false, node: n),
           if (nativeSelect) 'showChevron': const Lit('true'),
         },
-        ctorConst: false,
       );
     }
     // HTML §15.5.3 (single-line text/button input controls): the inner line box
@@ -13236,7 +13315,7 @@ class Emitter {
                   owners: owners,
                 );
                 if (innerLocals.isNotEmpty) {
-                  final stmts = [for (final (k, rhs) in innerLocals) 'final $k = $rhs;'];
+                  final stmts = [for (final (k, rhs) in innerLocals) localDecl(k, rhs)];
                   named[e.key] = Lit('(${v.params}) { ${stmts.join(' ')} return $innerBody; }', k: false);
                   diff = true;
                   continue;
@@ -13513,7 +13592,8 @@ class Emitter {
           case Call c:
             final code = codeOf[c];
             if (code != null && nameByCode.containsKey(code)) {
-              return Param(nameByCode[code]!);
+              final localName = nameByCode[code]!;
+              return c.k && isWholeConstExpr(code) ? Lit(localName, k: true) : Param(localName);
             }
             var diff = false;
             final pos = [
@@ -13824,8 +13904,10 @@ class Emitter {
                 subst: activeSubst,
                 owners: owners,
               );
-        hoisted.add((localName, localNode.render(false)));
-        activeSubst[r] = Param(localName);
+        final localIsConst = localNode.k;
+        final localCode = localNode.render(false);
+        hoisted.add((localName, localCode));
+        activeSubst[r] = localIsConst && isWholeConstExpr(localCode) ? Lit(localName, k: true) : Param(localName);
       }
       final preparedRoot = hoistBuilderFns(mergeAdjacentPosBuilders(root, activeSubst), activeSubst);
       final bodyNode = sheet == null
@@ -15730,6 +15812,393 @@ class _FocusStateState extends State<_FocusState> {
     if (_tree != null) _tree = walk(_tree!, const {});
     for (final d in _defs) {
       d.body = walk(d.body, const {});
+    }
+  }
+
+  /// Collapses degenerate `Sel` nodes (`a == b` or constant flag) and 1-run
+  /// `Pick` nodes across the lowered AST, then trims any local `StatefulWidget`
+  /// state fields (and their write-only `Focus`/`MouseRegion`/`Listener`
+  /// wrappers) that are never read after lowering.
+  void _pruneDegenerateSelsAndDeadLocalStates() {
+    X pruneTree(X root, Map<X, X> subst, Set<X> silent, Map<String, String> owners) {
+      final prevSubst = X.subst, prevSilent = X.silent, prevOwners = X.owners;
+      X.subst = subst;
+      X.silent = silent;
+      X.owners = owners;
+      try {
+        X walk(X x) {
+          if (subst.containsKey(x)) return x;
+          switch (x) {
+            case Sel s:
+              final nf = walk(s.flag);
+              final non = walk(s.on);
+              final noff = walk(s.off);
+              if (s.renames.isEmpty) {
+                final fCode = nf.render(false);
+                if (fCode == 'true') return non;
+                if (fCode == 'false') return noff;
+                if (non.render(false) == noff.render(false)) return noff;
+              }
+              return identical(nf, s.flag) && identical(non, s.on) && identical(noff, s.off)
+                  ? s
+                  : Sel(s.attr, nf, non, noff, renames: s.renames, otherOn: s.otherOn);
+            case Pick p:
+              if (p.runs.length == 1) return walk(p.runs.single.$2);
+              var diff = false;
+              final runs = [
+                for (final (bp, v) in p.runs)
+                  () {
+                    final nv = walk(v);
+                    if (!identical(nv, v)) diff = true;
+                    return (bp, nv);
+                  }(),
+              ];
+              return diff ? Pick(runs, p.tokens) : p;
+            case Call c:
+              var diff = false;
+              final pos = [
+                for (final p in c.pos)
+                  () {
+                    final np = walk(p);
+                    if (!identical(np, p)) diff = true;
+                    return np;
+                  }(),
+              ];
+              final named = <String, X>{};
+              for (final e in c.named.entries) {
+                final nv = walk(e.value);
+                if (!identical(nv, e.value)) diff = true;
+                named[e.key] = nv;
+              }
+              return diff
+                  ? (Call(c.name, pos: pos, named: named, ctorConst: c.ctorConst)
+                      ..why = c.why
+                      ..sourceNode = c.sourceNode)
+                  : c;
+            case MapX m:
+              var diff = false;
+              final items = [
+                for (final i in m.items)
+                  () {
+                    final ni = walk(i);
+                    if (!identical(ni, i)) diff = true;
+                    return ni;
+                  }(),
+              ];
+              return diff ? MapX(m.keys, items) : m;
+            case TypedListX tl:
+              var diff = false;
+              final items = [
+                for (final i in tl.items)
+                  () {
+                    final ni = walk(i);
+                    if (!identical(ni, i)) diff = true;
+                    return ni;
+                  }(),
+              ];
+              return diff ? TypedListX(tl.elementType, items) : tl;
+            case ListX l:
+              var diff = false;
+              final items = [
+                for (final i in l.items)
+                  () {
+                    final ni = walk(i);
+                    if (!identical(ni, i)) diff = true;
+                    return ni;
+                  }(),
+              ];
+              return diff ? ListX(items) : l;
+            case Named nm:
+              final ni = walk(nm.inner);
+              return identical(ni, nm.inner) ? nm : Named(nm.name, ni);
+            case Fn f:
+              final nb = walk(f.body);
+              return identical(nb, f.body) ? f : Fn(f.params, nb);
+            case Then t:
+              final nt = walk(t.target);
+              return identical(nt, t.target) ? t : Then(nt, t.suffix);
+            case Cond c:
+              final ni = walk(c.item);
+              return identical(ni, c.item) ? c : Cond(c.test, ni);
+            case ForX f:
+              final nd = f.data == null ? null : walk(f.data!);
+              final nb = walk(f.body);
+              return identical(nd, f.data) && identical(nb, f.body) ? f : f.withParts(nd, nb);
+            case RecordX r:
+              var diff = false;
+              final fields = [
+                for (final (k, v) in r.fields)
+                  () {
+                    final nv = walk(v);
+                    if (!identical(nv, v)) diff = true;
+                    return (k, nv);
+                  }(),
+              ];
+              return diff ? RecordX(fields) : r;
+            case Ref r:
+              if (r.call == null) {
+                r.body = walk(r.body);
+              }
+              return r;
+            default:
+              return x;
+          }
+        }
+        return walk(root);
+      } finally {
+        X.subst = prevSubst;
+        X.silent = prevSilent;
+        X.owners = prevOwners;
+      }
+    }
+
+    if (_tree != null) _tree = pruneTree(_tree!, const {}, const {}, const {});
+    for (final d in _defs) {
+      d.body = pruneTree(d.body, d.subst, d.silent, d.owners);
+    }
+
+    // Trim unused local pointer/focus state fields and their dead wrappers.
+    for (final d in _defs) {
+      if (d.localStates.isEmpty) continue;
+      final slotList = d.localStates;
+      final allFocusFields = {
+        for (final s in slotList) ...[
+          if (s.focus) s.focusField,
+          if (s.focusVisible) s.focusVisibleField,
+          if (s.focusWithin) s.focusWithinField,
+        ],
+      };
+      final allHoverFields = {for (final s in slotList) if (s.hover) s.hoverField};
+      final allPressFields = {for (final s in slotList) if (s.press) s.pressField};
+
+      bool isPureWriteCallback(X? cb, Set<String> allowedFields) {
+        if (cb == null || allowedFields.isEmpty) return false;
+        final code = cb.render(false);
+        if (code.contains('.value =') || !code.contains('setState(')) return false;
+        return allowedFields.any((f) => RegExp('\\b${RegExp.escape(f)}\\s*=').hasMatch(code));
+      }
+
+      final readText = StringBuffer();
+      void collectReads(X x) {
+        if (d.subst.containsKey(x)) return;
+        switch (x) {
+          case Param p:
+            readText..write(' ')..write(p.name);
+          case Lit l:
+            readText..write(' ')..write(l.code);
+          case Tok t:
+            collectReads(t.value);
+          case Ref r:
+            collectReads(r.call ?? r.body);
+          case Call c:
+            final skipFocus = c.name == 'Focus' && isPureWriteCallback(c.named['onFocusChange'], allFocusFields);
+            final skipHover =
+                c.name == 'MouseRegion' &&
+                (isPureWriteCallback(c.named['onEnter'], allHoverFields) ||
+                    isPureWriteCallback(c.named['onExit'], allHoverFields));
+            final skipPress =
+                c.name == 'Listener' &&
+                (isPureWriteCallback(c.named['onPointerDown'], allPressFields) ||
+                    isPureWriteCallback(c.named['onPointerUp'], allPressFields) ||
+                    isPureWriteCallback(c.named['onPointerCancel'], allPressFields));
+            for (final p in c.pos) {
+              collectReads(p);
+            }
+            for (final e in c.named.entries) {
+              if (skipFocus && (e.key == 'onFocusChange' || e.key == 'focusNode')) continue;
+              if (skipHover && (e.key == 'onEnter' || e.key == 'onExit')) continue;
+              if (skipPress &&
+                  (e.key == 'onPointerDown' || e.key == 'onPointerUp' || e.key == 'onPointerCancel')) {
+                continue;
+              }
+              collectReads(e.value);
+            }
+          case ListX l:
+            l.items.forEach(collectReads);
+          case Named nm:
+            collectReads(nm.inner);
+          case Fn f:
+            collectReads(f.body);
+          case Then t:
+            readText..write(' ')..write(t.suffix);
+            collectReads(t.target);
+          case Pick p:
+            for (final (_, v) in p.runs) {
+              collectReads(v);
+            }
+          case Cond c:
+            readText..write(' ')..write(c.test);
+            collectReads(c.item);
+          case ForX f:
+            if (f.data != null) collectReads(f.data!);
+            collectReads(f.body);
+          case RecordX r:
+            for (final (_, v) in r.fields) {
+              collectReads(v);
+            }
+          default:
+        }
+      }
+
+      collectReads(d.body);
+      final readsStr = readText.toString();
+      bool isRead(String field) => RegExp('\\b${RegExp.escape(field)}\\b').hasMatch(readsStr);
+
+      final nextSlots = <_LocalStateSlot>[];
+      final changedSlots = <(_LocalStateSlot oldSlot, _LocalStateSlot newSlot)>[];
+      for (final s in slotList) {
+        final liveHover = s.hover && isRead(s.hoverField);
+        final livePress = s.press && isRead(s.pressField);
+        final liveFocus = s.focus && isRead(s.focusField);
+        final liveFocusVisible = s.focusVisible && isRead(s.focusVisibleField);
+        final liveFocusWithin = s.focusWithin && isRead(s.focusWithinField);
+        if (liveHover != s.hover ||
+            livePress != s.press ||
+            liveFocus != s.focus ||
+            liveFocusVisible != s.focusVisible ||
+            liveFocusWithin != s.focusWithin) {
+          final ns = _LocalStateSlot(
+            suffix: s.suffix,
+            hover: liveHover,
+            press: livePress,
+            focus: liveFocus,
+            focusVisible: liveFocusVisible,
+            focusWithin: liveFocusWithin,
+            toggleAtom: s.toggleAtom,
+            toggleAltAtom: s.toggleAltAtom,
+          );
+          changedSlots.add((s, ns));
+          if (ns.fieldNames.isNotEmpty) nextSlots.add(ns);
+        } else {
+          nextSlots.add(s);
+        }
+      }
+      if (changedSlots.isEmpty) continue;
+      // Guard against flipping a StatefulWidget to StatelessWidget if baked `widget.` refs exist.
+      final wouldBecomeStateless =
+          nextSlots.isEmpty && d.localGroups.isEmpty && d.localDisclosures.isEmpty;
+      if (wouldBecomeStateless && d.params.isNotEmpty && RegExp(r'\bwidget\.').hasMatch(readsStr)) {
+        continue;
+      }
+
+      X stripDeadWrappers(X x) {
+        if (d.subst.containsKey(x)) return x;
+        switch (x) {
+          case Sel s:
+            final nf = stripDeadWrappers(s.flag);
+            final non = stripDeadWrappers(s.on);
+            final noff = stripDeadWrappers(s.off);
+            return identical(nf, s.flag) && identical(non, s.on) && identical(noff, s.off)
+                ? s
+                : Sel(s.attr, nf, non, noff, renames: s.renames, otherOn: s.otherOn);
+          case Call c:
+            final pos = [for (final p in c.pos) stripDeadWrappers(p)];
+            final named = <String, X>{for (final e in c.named.entries) e.key: stripDeadWrappers(e.value)};
+            var cur = Call(c.name, pos: pos, named: named, ctorConst: c.ctorConst)
+              ..why = c.why
+              ..sourceNode = c.sourceNode;
+            if (cur.name == 'Focus' && cur.named['child'] != null) {
+              final cb = cur.named['onFocusChange'];
+              final cbCode = cb?.render(false) ?? '';
+              for (final (oldS, newS) in changedSlots) {
+                final oldFields = {
+                  if (oldS.focus) oldS.focusField,
+                  if (oldS.focusVisible) oldS.focusVisibleField,
+                  if (oldS.focusWithin) oldS.focusWithinField,
+                };
+                if (oldFields.isEmpty || !isPureWriteCallback(cb, oldFields)) continue;
+                final matchesThis = oldFields.any((f) => RegExp('\\b${RegExp.escape(f)}\\s*=').hasMatch(cbCode));
+                if (!matchesThis) continue;
+                if (!newS.needsFocusWidget) return cur.named['child']!;
+                final updates = <String>[
+                  if (newS.focus) '${newS.focusField} = ${newS.focusNodeField}.hasPrimaryFocus;',
+                  if (newS.focusVisible)
+                    '${newS.focusVisibleField} = ${newS.focusNodeField}.hasPrimaryFocus && FocusManager.instance.highlightMode == FocusHighlightMode.traditional;',
+                  if (newS.focusWithin) '${newS.focusWithinField} = hasFocus;',
+                ];
+                final focusCallback = updates.length == 1
+                    ? Fn(
+                        newS.focusWithin ? 'hasFocus' : '_',
+                        Call(
+                          'setState',
+                          pos: [Fn('', Lit(updates.single.substring(0, updates.single.length - 1), k: false))],
+                          ctorConst: false,
+                        ),
+                      )
+                    : Lit('(${newS.focusWithin ? 'hasFocus' : '_'}) => setState(() { ${updates.join(' ')} })', k: false);
+                return Call(
+                  'Focus',
+                  named: {
+                    if (newS.needsFocusNode) 'focusNode': Param(newS.focusNodeField),
+                    if (!newS.needsFocusNode) 'canRequestFocus': const Lit('false'),
+                    if (!newS.needsFocusNode) 'skipTraversal': const Lit('true'),
+                    'onFocusChange': focusCallback,
+                    'child': cur.named['child']!,
+                  },
+                  ctorConst: false,
+                );
+              }
+            }
+            if (cur.name == 'MouseRegion' && cur.named['child'] != null) {
+              for (final (oldS, newS) in changedSlots) {
+                if (!oldS.hover || newS.hover) continue;
+                final f = {oldS.hoverField};
+                if (!isPureWriteCallback(cur.named['onEnter'], f) && !isPureWriteCallback(cur.named['onExit'], f)) {
+                  continue;
+                }
+                final nextNamed = {...cur.named}
+                  ..remove('onEnter')
+                  ..remove('onExit');
+                if (nextNamed.keys.every((k) => k == 'child' || k == 'opaque')) {
+                  return nextNamed['child']!;
+                }
+                cur = Call('MouseRegion', named: nextNamed, ctorConst: cur.ctorConst);
+              }
+            }
+            if (cur.name == 'Listener' && cur.named['child'] != null) {
+              for (final (oldS, newS) in changedSlots) {
+                if (!oldS.press || newS.press) continue;
+                final f = {oldS.pressField};
+                if (isPureWriteCallback(cur.named['onPointerDown'], f) ||
+                    isPureWriteCallback(cur.named['onPointerUp'], f) ||
+                    isPureWriteCallback(cur.named['onPointerCancel'], f)) {
+                  return cur.named['child']!;
+                }
+              }
+            }
+            return cur;
+          case MapX m:
+            return MapX(m.keys, [for (final i in m.items) stripDeadWrappers(i)]);
+          case TypedListX tl:
+            return TypedListX(tl.elementType, [for (final i in tl.items) stripDeadWrappers(i)]);
+          case ListX l:
+            return ListX([for (final i in l.items) stripDeadWrappers(i)]);
+          case Named nm:
+            return Named(nm.name, stripDeadWrappers(nm.inner));
+          case Fn f:
+            return Fn(f.params, stripDeadWrappers(f.body));
+          case Then t:
+            return Then(stripDeadWrappers(t.target), t.suffix);
+          case Pick p:
+            return Pick([for (final (bp, v) in p.runs) (bp, stripDeadWrappers(v))], p.tokens);
+          case Cond c:
+            return Cond(c.test, stripDeadWrappers(c.item));
+          case ForX f:
+            return f.withParts(f.data == null ? null : stripDeadWrappers(f.data!), stripDeadWrappers(f.body));
+          case RecordX r:
+            return RecordX([for (final (k, v) in r.fields) (k, stripDeadWrappers(v))]);
+          case Ref r:
+            if (r.call == null) r.body = stripDeadWrappers(r.body);
+            return r;
+          default:
+            return x;
+        }
+      }
+
+      d.body = stripDeadWrappers(d.body);
+      d.localStates
+        ..clear()
+        ..addAll(nextSlots);
     }
   }
 
