@@ -7,6 +7,7 @@ library;
 const formControlNames = {
   'FormOverlay',
   'HtmlCheckbox',
+  'HtmlDatePickerIcon',
   'HtmlRadio',
   'HtmlTextInput',
   'HtmlRangeInput',
@@ -177,7 +178,7 @@ class HtmlRangeInput extends StatefulWidget {
     required this.initialValue,
     this.step = 1,
     this.accentColor = const Color(0xFF0075FF),
-    this.trackColor = const Color(0xFFD5DBE3),
+    this.trackColor = const Color(0xFFEFEFEF),
     this.thumbSize = 18,
     this.trackHeight,
     this.solidThumb = false,
@@ -253,13 +254,14 @@ class _HtmlRangeInputState extends State<HtmlRangeInput> {
               decoration: BoxDecoration(
                 color: widget.solidThumb ? widget.accentColor : const Color(0xFFFFFFFF),
                 shape: BoxShape.circle,
-                border: Border.all(
-                  color: widget.solidThumb ? const Color(0xD9FFFFFF) : widget.accentColor,
-                  width: 2,
-                ),
-                boxShadow: const [
-                  BoxShadow(color: Color(0x28000000), blurRadius: 4, offset: Offset(0, 1)),
-                ],
+                border: widget.solidThumb
+                    ? null
+                    : Border.fromBorderSide(BorderSide(color: widget.accentColor, width: 2)),
+                boxShadow: widget.solidThumb
+                    ? null
+                    : const [
+                        BoxShadow(color: Color(0x28000000), blurRadius: 4, offset: Offset(0, 1)),
+                      ],
               ),
             ),
           ),
@@ -326,7 +328,8 @@ class _HtmlRangeTrackPainter extends CustomPainter {
   void paint(Canvas canvas, Size size) {
     final w = size.width;
     final h = size.height;
-    final railH = trackHeight ?? (h > 8.0 ? 5.0 : h);
+    final isNativeRail = trackHeight == null && h > 8.0;
+    final railH = trackHeight ?? (h > 8.0 ? 6.0 : h);
     final railTop = (h - railH) / 2;
     final usable = (w - thumbSize).clamp(0.0, double.infinity);
     final fillW = (fraction * usable + thumbSize / 2).clamp(0.0, w);
@@ -335,6 +338,15 @@ class _HtmlRangeTrackPainter extends CustomPainter {
       RRect.fromRectAndRadius(Rect.fromLTWH(0, railTop, w, railH), rr),
       Paint()..color = trackColor,
     );
+    if (isNativeRail) {
+      canvas.drawRRect(
+        RRect.fromRectAndRadius(Rect.fromLTWH(0.25, railTop + 0.25, w - 0.5, railH - 0.5), rr),
+        Paint()
+          ..color = const Color(0x4D767676)
+          ..style = PaintingStyle.stroke
+          ..strokeWidth = 0.5,
+      );
+    }
     canvas.drawRRect(
       RRect.fromRectAndRadius(Rect.fromLTWH(0, railTop, fillW, railH), rr),
       Paint()..color = accentColor,
@@ -765,5 +777,70 @@ class HtmlRadio extends StatelessWidget {
       ),
     );
   }
+}
+
+/// Native calendar picker indicator (`::-webkit-calendar-picker-indicator`) for
+/// temporal HTML inputs (`<input type="date|datetime-local|month|week">`).
+class HtmlDatePickerIcon extends StatelessWidget {
+  const HtmlDatePickerIcon({
+    super.key,
+    this.color = const Color(0xFF1F1F1F),
+    this.size = 14,
+  });
+
+  final Color color;
+  final double size;
+
+  @override
+  Widget build(BuildContext context) {
+    return Padding(
+      padding: const EdgeInsets.only(right: 3),
+      child: SizedBox(
+        width: size,
+        height: size,
+        child: CustomPaint(painter: _HtmlDatePickerPainter(color: color)),
+      ),
+    );
+  }
+}
+
+class _HtmlDatePickerPainter extends CustomPainter {
+  const _HtmlDatePickerPainter({required this.color});
+
+  final Color color;
+
+  @override
+  void paint(Canvas canvas, Size size) {
+    final s = size.width / 14.0;
+    final tint = color.withValues(alpha: 0.54);
+    final stroke = Paint()
+      ..color = tint
+      ..style = PaintingStyle.stroke
+      ..strokeWidth = 1.25 * s;
+    final fill = Paint()..color = tint;
+    // Outer rounded calendar frame.
+    canvas.drawRRect(
+      RRect.fromRectAndRadius(
+        Rect.fromLTWH(1.1 * s, 2.6 * s, 11.8 * s, 10.6 * s),
+        Radius.circular(1.4 * s),
+      ),
+      stroke,
+    );
+    // Solid header bar.
+    canvas.drawRRect(
+      RRect.fromRectAndCorners(
+        Rect.fromLTWH(1.1 * s, 2.3 * s, 11.8 * s, 3.0 * s),
+        topLeft: Radius.circular(1.4 * s),
+        topRight: Radius.circular(1.4 * s),
+      ),
+      fill,
+    );
+    // Two top binder tabs.
+    canvas.drawRect(Rect.fromLTWH(3.2 * s, 0.7 * s, 1.5 * s, 2.0 * s), fill);
+    canvas.drawRect(Rect.fromLTWH(9.3 * s, 0.7 * s, 1.5 * s, 2.0 * s), fill);
+  }
+
+  @override
+  bool shouldRepaint(_HtmlDatePickerPainter oldDelegate) => oldDelegate.color != color;
 }
 ''';

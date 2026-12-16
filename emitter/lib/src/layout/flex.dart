@@ -3811,8 +3811,17 @@ extension _Flex on Emitter {
             final nextInline = idx >= 0 && idx + 1 < list.length && _inlineLike(list[idx + 1]);
             if (prevInline || nextInline) return true;
             // Standalone inline-flex in a block: `_text` emits `Align` (not
-            // `InlineFlow`) whenever the box's vertical frame + line height
-            // fills or exceeds the parent's line-height strut.
+            // `InlineFlow`) only when both ascent and descent cover the parent
+            // strut. A bottom-baseline atom or row inline-flex starting with a
+            // replaced svg/img drops into `InlineFlow` and needs its true CSS
+            // baseline (CSS Flexbox §8.5).
+            if (_baselineAtBottom(c)) return true;
+            if (_isFlexBox(c) &&
+                !(c['flex-direction'] ?? 'row').startsWith('column') &&
+                c['align-items'] != 'baseline') {
+              final first = _inFlow(c).whereType<Node>().firstOrNull;
+              if (first != null && (first.tag == 'svg' || first.tag == 'img')) return true;
+            }
             final pStrut = _lineHeightPx(p.text ?? _inheritedText(p));
             final cOwn = (_padding(c) + _border(c)).v + _lineHeightPx(c.text ?? _inheritedText(c));
             if (cOwn < pStrut - 0.5) return true;

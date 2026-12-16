@@ -1048,6 +1048,7 @@ class Emitter {
     final hasFormControlWidgets = allParts.any(
       (s) =>
           s.contains('HtmlCheckbox(') ||
+          s.contains('HtmlDatePickerIcon(') ||
           s.contains('HtmlRadio(') ||
           s.contains('HtmlTextInput(') ||
           s.contains('HtmlRangeInput(') ||
@@ -4550,7 +4551,7 @@ class Emitter {
           if (stepVal != 1) 'step': Lit(fmt(stepVal)),
           'accentColor': accent,
           if (trackBg != null && isNative && !isDefaultNativeBg) 'trackColor': trackBg,
-          if (isNative) 'thumbSize': const Lit('14'),
+          if (isNative) 'thumbSize': const Lit('16'),
           if (isNative || hasSolidCustomTrack) 'solidThumb': const Lit('true'),
           if (isNative || (!hasGradientBg && trackBg == null)) 'paintTrackAtRest': const Lit('true'),
           if (hasSolidCustomTrack) 'paintTrackOnDrag': const Lit('false'),
@@ -4700,7 +4701,12 @@ class Emitter {
     if (!area && !options.referenceOnly) {
       final ch = _bb(n, 'height', horizontal: false);
       final ctlLh = _lineHeightPx(t);
-      if ((ch == null || ch.isAuto) && (ctlLh - ctlLh.roundToDouble()).abs() >= 0.15) {
+      final alreadyLineBox = (text is Call && text.name == 'LineBox') ||
+          (text is Call &&
+              text.name == 'IntrinsicWidth' &&
+              text.named['child'] is Call &&
+              (text.named['child'] as Call).name == 'LineBox');
+      if (!alreadyLineBox && (ch == null || ch.isAuto) && (ctlLh - ctlLh.roundToDouble()).abs() >= 0.15) {
         final (a, d, _, _) = _fontBox(t);
         final half = ((ctlLh - a - d) / 2).floorToDouble();
         _usesCssBox = true;
@@ -4711,6 +4717,28 @@ class Emitter {
             'lineHeight': nx(double.parse(ctlLh.toStringAsFixed(4))),
             'ascent': nx(double.parse((a + half).toStringAsFixed(4))),
             'child': text,
+          },
+        );
+      }
+      // Blink renders a native calendar picker indicator on the trailing edge of
+      // date/month/week/datetime-local inputs even with `appearance: none`.
+      if (n.tag == 'input' && const {'date', 'month', 'week', 'datetime-local'}.contains(kind)) {
+        final iconColor = _color(t['color'] ?? n['color']);
+        final icon = Call('HtmlDatePickerIcon', named: {if (iconColor != null) 'color': iconColor});
+        final cw = _bb(n, 'width', horizontal: true);
+        final boundedW = (cw != null && !cw.isAuto) || _display(n) == 'block';
+        text = Call(
+          'Row',
+          named: {
+            if (!boundedW) 'mainAxisSize': const Lit('MainAxisSize.min'),
+            if (boundedW) 'mainAxisAlignment': const Lit('MainAxisAlignment.spaceBetween'),
+            'crossAxisAlignment': const Lit('CrossAxisAlignment.center'),
+            if (!boundedW) 'spacing': nx(8),
+            'children': ListX([
+              if (boundedW) Call('Flexible', named: {'child': text}) else text,
+              if (boundedW) Call('SizedBox', named: {'width': nx(4)}),
+              icon,
+            ]),
           },
         );
       }

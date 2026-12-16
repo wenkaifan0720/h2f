@@ -1,0 +1,302 @@
+import 'package:h2f/h2f.dart';
+import 'package:h2f/src/form_controls.dart';
+import 'package:h2f/src/html_request.dart';
+import 'package:test/test.dart';
+
+String _emit(
+  Map<String, Object?> root, {
+  List<Map<String, Object?>> fonts = const [],
+  bool webLinks = true,
+}) {
+  final page = Page.fromJson({
+    'viewport': {'width': 390, 'height': 844},
+    'fonts': fonts,
+    'root': root,
+  }, id: 'mae_tail_case');
+  final e = Emitter(page, Tokens(), options: Options(splitStyles: false, states: false, webLinks: webLinks));
+  e.lower();
+  return e.render();
+}
+
+void main() {
+  group('MAE tail visual-fidelity fixes', () {
+    test('isolates U+200B and U+2060 into letterSpacing: 0 spans under non-zero tracking', () {
+      final tracked = _emit({
+        'id': 'root',
+        'tag': 'div',
+        'style': {'display': 'flex', 'flex-direction': 'row', 'width': '200px'},
+        'children': [
+          {
+            'id': 'p1',
+            'tag': 'div',
+            'style': {
+              'display': 'block',
+              'font-size': '20px',
+              'line-height': '24px',
+              'letter-spacing': '-0.4px',
+            },
+            'text': {
+              'font-size': '20px',
+              'line-height': '24px',
+              'letter-spacing': '-0.4px',
+              'color': 'rgb(17, 24, 39)',
+            },
+            'children': [
+              {'text': '7:54 /mi'},
+            ],
+          },
+        ],
+      });
+      expect(tracked, contains('Text.rich('));
+      expect(tracked, contains(r"TextSpan(text: '\u200B'"));
+      expect(tracked, contains(r"TextSpan(text: '\u2060'"));
+      expect(tracked, contains('letterSpacing: 0'));
+      expect(tracked, contains('letterSpacing: -0.4'));
+
+      // Without letter-spacing, keeps a single plain Text without splitting spans.
+      final untracked = _emit({
+        'id': 'root',
+        'tag': 'div',
+        'style': {'display': 'flex', 'flex-direction': 'row', 'width': '200px'},
+        'children': [
+          {
+            'id': 'p1',
+            'tag': 'div',
+            'style': {'display': 'block', 'font-size': '20px', 'line-height': '24px'},
+            'text': {'font-size': '20px', 'line-height': '24px', 'color': 'rgb(17, 24, 39)'},
+            'children': [
+              {'text': '7:54 /mi'},
+            ],
+          },
+        ],
+      });
+      expect(untracked, isNot(contains('Text.rich(')));
+      expect(untracked, contains(r"Text('7:54 \u200B/${_wordJoiner}mi'"));
+    });
+
+    test('preserves wide tracking Transform.translate compensation after isolating break-control spans', () {
+      final code = _emit({
+        'id': 'root',
+        'tag': 'div',
+        'style': {'display': 'block', 'width': '260px'},
+        'children': [
+          {
+            'id': 'h1',
+            'tag': 'div',
+            'style': {'display': 'block', 'font-size': '14px', 'line-height': '20px', 'letter-spacing': '2px'},
+            'text': {
+              'font-size': '14px',
+              'line-height': '20px',
+              'letter-spacing': '2px',
+              'color': 'rgb(0, 0, 0)',
+            },
+            'children': [
+              {'text': 'Q1 /Q2'},
+            ],
+          },
+        ],
+      });
+      expect(code, contains('Text.rich('));
+      expect(code, contains('Transform.translate('));
+      expect(code, contains('Offset(-1, 0'));
+    });
+
+    test('floors inner Text height inside LineBox when Skia round-up pushes baseline past -0.5px', () {
+      const arial = [
+        {'family': 'Arial', 'file': '/System/Library/Fonts/Supplemental/Arial.ttf', 'weight': '400', 'style': 'normal'},
+      ];
+      // 15px Arial at 22.5px line-height: Skia rounds 22.5 -> 23 (+0.5 on ascent),
+      // pushing baseline >0.5px below Blink's ascent so LineBox would drop shift.
+      // Flooring inner height to 22/15 = 1.46667 lets LineBox align to exact ascent
+      // while keeping LineBox(lineHeight: 22.5).
+      final roundUp = _emit(
+        {
+          'id': 'root',
+          'tag': 'div',
+          'style': {'display': 'block', 'width': '320px'},
+          'children': [
+            {
+              'id': 'p1',
+              'tag': 'p',
+              'style': {'display': 'block', 'font-size': '15px', 'line-height': '22.5px'},
+              'text': {
+                'font-family': 'Arial',
+                'font-size': '15px',
+                'line-height': '22.5px',
+                'color': 'rgb(17, 24, 39)',
+              },
+              'children': [
+                {'text': 'Keep a steady wake time every morning so your circadian rhythm locks in cleanly.'},
+              ],
+            },
+          ],
+        },
+        fonts: arial,
+      );
+      expect(roundUp, contains('lineHeight: 22.5'));
+      expect(roundUp, contains('height: 1.4667'));
+
+      // 15px Arial at 22.4px line-height: Skia rounds DOWN (22.4 -> 22), so inner
+      // height stays exact 22.4/15 = 1.49333.
+      final roundDown = _emit(
+        {
+          'id': 'root',
+          'tag': 'div',
+          'style': {'display': 'block', 'width': '320px'},
+          'children': [
+            {
+              'id': 'p1',
+              'tag': 'p',
+              'style': {'display': 'block', 'font-size': '15px', 'line-height': '22.4px'},
+              'text': {
+                'font-family': 'Arial',
+                'font-size': '15px',
+                'line-height': '22.4px',
+                'color': 'rgb(17, 24, 39)',
+              },
+              'children': [
+                {'text': 'Keep a steady wake time every morning so your circadian rhythm locks in cleanly.'},
+              ],
+            },
+          ],
+        },
+        fonts: arial,
+      );
+      expect(roundDown, contains('lineHeight: 22.4'));
+      expect(roundDown, contains('height: 1.4933'));
+    });
+
+    test('native range input uses 16px solid thumb without white ring and 6px native rail', () {
+      final code = _emit({
+        'id': 'root',
+        'tag': 'div',
+        'style': {'display': 'block', 'width': '300px'},
+        'children': [
+          {
+            'id': 'r1',
+            'tag': 'input',
+            'attrs': {'type': 'range', 'min': '10', 'max': '500', 'value': '180'},
+            'control': {'kind': 'range', 'value': '180'},
+            'style': {
+              'display': 'inline-block',
+              'appearance': 'auto',
+              'background-color': 'rgb(255, 255, 255)',
+              'accent-color': 'rgb(79, 70, 229)',
+              'width': '160px',
+              'height': '16px',
+            },
+          },
+        ],
+      });
+      expect(code, contains('HtmlRangeInput('));
+      expect(code, contains('thumbSize: 16'));
+      expect(code, contains('solidThumb: true'));
+      expect(code, isNot(contains('trackColor:')));
+      for (final runtime in [formControlsSource, htmlRequestSource]) {
+        expect(runtime, contains('border: widget.solidThumb'));
+        expect(runtime, contains('boxShadow: widget.solidThumb'));
+        expect(runtime, contains('final railH = trackHeight ?? (h > 8.0 ? 6.0 : h);'));
+      }
+    });
+
+    test('date inputs emit HtmlDatePickerIcon in bounded and auto-width layouts without nested LineBox', () {
+      final bounded = _emit(
+        {
+          'id': 'root',
+          'tag': 'div',
+          'style': {'display': 'block', 'width': '300px'},
+          'children': [
+            {
+              'id': 'd1',
+              'tag': 'input',
+              'attrs': {'type': 'date', 'value': '2026-12-13'},
+              'control': {'kind': 'date', 'value': '2026-12-13'},
+              'style': {
+                'display': 'block',
+                'width': '100%',
+                'appearance': 'none',
+                'font-size': '16px',
+                'line-height': '22.4px',
+                'color': 'rgb(14, 26, 43)',
+              },
+              'text': {'font-size': '16px', 'line-height': '22.4px', 'color': 'rgb(14, 26, 43)'},
+            },
+          ],
+        },
+        webLinks: false,
+      );
+      expect(bounded, contains("import 'form_controls.dart';"));
+      expect(bounded, contains('HtmlDatePickerIcon('));
+      expect(bounded, contains('mainAxisAlignment: .spaceBetween'));
+      expect(bounded, contains("'12/13/2026'"));
+      expect('LineBox('.allMatches(bounded).length, equals(1));
+
+      final intrinsic = _emit({
+        'id': 'root',
+        'tag': 'div',
+        'style': {'display': 'block', 'width': '300px'},
+        'children': [
+          {
+            'id': 'd2',
+            'tag': 'input',
+            'attrs': {'type': 'date', 'value': '2026-12-20'},
+            'control': {'kind': 'date', 'value': '2026-12-20'},
+            'style': {
+              'display': 'inline-block',
+              'font-size': '14px',
+              'line-height': '20px',
+              'color': 'rgb(14, 26, 43)',
+            },
+            'text': {'font-size': '14px', 'line-height': '20px', 'color': 'rgb(14, 26, 43)'},
+          },
+        ],
+      });
+      expect(intrinsic, contains('HtmlDatePickerIcon('));
+      expect(intrinsic, contains('mainAxisSize: .min'));
+      expect(intrinsic, isNot(contains('spaceBetween')));
+    });
+
+    test('standalone inline-flex starting with SVG inside block keeps FlexLine for CSS Flexbox §8.5 baseline', () {
+      final code = _emit({
+        'id': 'root',
+        'tag': 'div',
+        'style': {'display': 'block', 'width': '320px', 'font-size': '16px', 'line-height': '24px'},
+        'text': {'font-size': '16px', 'line-height': '24px', 'color': 'rgb(0, 0, 0)'},
+        'children': [
+          {
+            'id': 'brand',
+            'tag': 'a',
+            'attrs': {'href': '#top'},
+            'style': {
+              'display': 'inline-flex',
+              'align-items': 'center',
+              'column-gap': '10px',
+              'font-size': '20px',
+              'line-height': '28px',
+            },
+            'text': {'font-size': '20px', 'line-height': '28px', 'color': 'rgb(0, 0, 0)'},
+            'children': [
+              {
+                'id': 'logo',
+                'tag': 'svg',
+                'style': {'display': 'block', 'width': '32px', 'height': '32px'},
+                'svg': '<svg width="32" height="32" viewBox="0 0 32 32"><circle cx="16" cy="16" r="16"/></svg>',
+              },
+              {
+                'id': 'name',
+                'tag': 'span',
+                'style': {'display': 'block', 'font-size': '20px', 'line-height': '28px'},
+                'text': {'font-size': '20px', 'line-height': '28px', 'color': 'rgb(0, 0, 0)'},
+                'children': [
+                  {'text': 'Acme'},
+                ],
+              },
+            ],
+          },
+        ],
+      });
+      expect(code, contains('InlineFlow('));
+      expect(code, contains('FlexLine('));
+    });
+  });
+}

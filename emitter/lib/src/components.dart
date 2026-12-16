@@ -530,6 +530,7 @@ class SharedComponents {
     final usesForms =
         !usesReq &&
         (codeOnly.contains('HtmlCheckbox(') ||
+            codeOnly.contains('HtmlDatePickerIcon(') ||
             codeOnly.contains('HtmlRadio(') ||
             codeOnly.contains('HtmlTextInput(') ||
             codeOnly.contains('HtmlRangeInput(') ||

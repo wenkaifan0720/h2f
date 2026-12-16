@@ -145,6 +145,7 @@ extension _LocalStatefulWidgets on Emitter {
     'FractionallySizedBox',
     'GestureDetector',
     'HtmlCheckbox',
+    'HtmlDatePickerIcon',
     'HtmlLink',
     'HtmlRadio',
     'HtmlRangeInput',
