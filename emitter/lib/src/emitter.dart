@@ -2529,8 +2529,13 @@ class Emitter {
   bool _variesProp(Node n, String prop) {
     final orig = (n.id == null ? null : _origin[n.id]) ?? n;
     bool hasIn(Node x) =>
-        x.states.values.any((d) => d.style.containsKey(prop)) ||
-        x.ranges.any((r) => r.style.containsKey(prop) || r.states.values.any((d) => d.style.containsKey(prop)));
+        x.states.values.any((d) => d.style.containsKey(prop) || (d.text?.containsKey(prop) ?? false)) ||
+        x.ranges.any(
+          (r) =>
+              r.style.containsKey(prop) ||
+              (r.text?.containsKey(prop) ?? false) ||
+              r.states.values.any((d) => d.style.containsKey(prop) || (d.text?.containsKey(prop) ?? false)),
+        );
     if (hasIn(n)) return true;
     for (Node? cur = orig; cur != null; cur = cur.parent) {
       if (hasIn(cur)) return true;
@@ -4414,6 +4419,53 @@ class Emitter {
     return m == null ? null : _color(m[0]);
   }
 
+  /// Whether [n] is rendered as a text-bearing control line (with an alphabetic
+  /// text baseline), independent of widget construction.
+  bool _hasTextControlLine(Node n) {
+    final c = n.control;
+    if (c == null) return false;
+    final kind = _controlKind(n);
+    if (n.tag == 'input' &&
+        kind == 'file' &&
+        !_isSrHiddenInput(n) &&
+        !((px(n['width']) ?? 99) <= 2 && (px(n['height']) ?? 99) <= 2)) {
+      return true;
+    }
+    return n.tag == 'textarea' || n.tag == 'select' || (n.tag == 'input' && _lineInputs.contains(kind));
+  }
+
+  /// Side-effect-free predicate mirroring `_controlLine(n) != null` without
+  /// constructing widgets or querying layout helpers (preventing recursion
+  /// cycles between `_controlLine`, `_widthFromAbove`, and `_leastZero`).
+  bool _hasControlLine(Node n) {
+    if (!options.referenceOnly &&
+        (n.tag == 'progress' || n.tag == 'meter') &&
+        n.kids.isEmpty &&
+        (n['background-image'] ?? 'none') == 'none') {
+      final isProgress = n.tag == 'progress';
+      final hasValAttr = n.attrs.containsKey('value') || (n.control != null && n.control!['value'] != null);
+      if (!isProgress || hasValAttr) return true;
+    }
+    final c = n.control;
+    if (c == null) return false;
+    final kind = _controlKind(n);
+    if (n.tag == 'input' &&
+        (kind == 'checkbox' || kind == 'radio') &&
+        !options.referenceOnly &&
+        (n['appearance'] ?? 'auto') != 'none' &&
+        !_isSrHiddenInput(n)) {
+      return true;
+    }
+    if (n.tag == 'input' &&
+        kind == 'range' &&
+        !options.referenceOnly &&
+        !_isDisabled(n) &&
+        !_isSrHiddenInput(n)) {
+      return true;
+    }
+    return _hasTextControlLine(n);
+  }
+
   /// What a control shows on its one line (a textarea, its lines): the
   /// value, a select's chosen option, or the placeholder in its
   /// `::placeholder` colour; null for a control that draws no text.
@@ -4575,7 +4627,14 @@ class Emitter {
       final selfCheckedInStates =
           n.id != null &&
           orig.states.keys.any((k) => k.contains('${n.id}:checked') || k.contains('${n.id}:not(:checked)'));
-      if (options.states && !options.keys && !isDisabled && n.id != null && !selfCheckedInStates) {
+      final inRadioGroup = isRadio &&
+          n.id != null &&
+          (() {
+            _toggles; // ensure _stateGroups is initialized
+            final prefix = '${_so(n.id!)}:';
+            return _stateGroups.values.any((slots) => slots.any((s) => s.startsWith(prefix)));
+          })();
+      if (options.states && !options.keys && (!isDisabled || inRadioGroup) && n.id != null && !selfCheckedInStates) {
         final flipKey = initChecked ? '${n.id}:not(:checked)' : '${n.id}:checked';
         final holder = _so(n.id!);
         _stateHolders.add(holder);
@@ -4621,8 +4680,12 @@ class Emitter {
           rawBg == 'white' ||
           rawBg == 'transparent' ||
           rawBg == 'rgba(0, 0, 0, 0)';
-      final hasBgVariant = _variesProp(n, 'background-color');
+      final hasRangeVariant =
+          _variesProp(n, 'appearance') ||
+          _variesProp(n, 'background-color') ||
+          _variesProp(n, 'background-image');
       final hasSolidCustomTrack = !isNative && !hasGradientBg && trackBg != null;
+      final showTrackColor = isNative && trackBg != null && !isDefaultNativeBg;
       return Call(
         'HtmlRangeInput',
         named: {
@@ -4631,14 +4694,17 @@ class Emitter {
           'initialValue': Lit(fmt(initVal)),
           if (stepVal != 1) 'step': Lit(fmt(stepVal)),
           'accentColor': accent,
-          if (isNative && (hasBgVariant || (trackBg != null && !isDefaultNativeBg)))
-            'trackColor': (trackBg != null && !isDefaultNativeBg)
-                ? trackBg
-                : Call('Color', pos: [const Lit('0xFFEFEFEF')]),
-          if (isNative) 'thumbSize': const Lit('16'),
-          if (isNative || hasSolidCustomTrack) 'solidThumb': const Lit('true'),
-          if (isNative || (!hasGradientBg && trackBg == null)) 'paintTrackAtRest': const Lit('true'),
-          if (hasSolidCustomTrack) 'paintTrackOnDrag': const Lit('false'),
+          if (hasRangeVariant || showTrackColor)
+            'trackColor': showTrackColor ? trackBg : Call('Color', pos: [const Lit('0xFFEFEFEF')]),
+          if (hasRangeVariant || isNative) 'thumbSize': isNative ? const Lit('16') : const Lit('18'),
+          if (hasRangeVariant || isNative || hasSolidCustomTrack)
+            'solidThumb': (isNative || hasSolidCustomTrack) ? const Lit('true') : const Lit('false'),
+          if (hasRangeVariant || isNative || (!hasGradientBg && trackBg == null))
+            'paintTrackAtRest': (isNative || (!hasGradientBg && trackBg == null))
+                ? const Lit('true')
+                : const Lit('false'),
+          if (hasRangeVariant || hasSolidCustomTrack)
+            'paintTrackOnDrag': hasSolidCustomTrack ? const Lit('false') : const Lit('true'),
         },
       );
     }
@@ -4814,9 +4880,23 @@ class Emitter {
                 pickerPart['visibility'] == 'hidden' ||
                 (double.tryParse(pickerPart['opacity'] ?? '') ?? 1.0) <= 0.01);
         final cw = _bb(n, 'width', horizontal: true);
-        final innerPxW = (cw != null && cw.isPx) ? cw.px - (_padding(n) + _border(n)).h : null;
+        final mw = _bb(n, 'max-width', horizontal: true);
+        final insetH = (_padding(n) + _border(n)).h;
         final ancRoomW = _ancestorRoomW(n, allowRootFloor: false, bandFloor: true);
-        final tooNarrow = (innerPxW != null && innerPxW < 24.0) || (innerPxW == null && ancRoomW != null && ancRoomW < 24.0);
+        final double? ownW = cw == null
+            ? null
+            : (cw.isPx
+                  ? cw.px
+                  : (cw.share != null && cw.px == 0 && !cw.viewport && ancRoomW != null ? ancRoomW * cw.share! : null));
+        final double? capW = mw == null || mw.keyword == 'none'
+            ? null
+            : (mw.isPx
+                  ? mw.px
+                  : (mw.share != null && mw.px == 0 && !mw.viewport && ancRoomW != null ? ancRoomW * mw.share! : null));
+        double? effOuterW = ownW;
+        if (capW != null) effOuterW = effOuterW == null ? capW : math.min(effOuterW, capW);
+        final double? innerCapW = effOuterW != null ? effOuterW - insetH : (ancRoomW != null ? ancRoomW - insetH : null);
+        final tooNarrow = innerCapW != null && innerCapW < 24.0;
         if (!hidePicker && !tooNarrow) {
           final iconColor = _color(pickerPart?['color']) ?? _color(t['color'] ?? n['color']);
           final hasColorVariant = _variesProp(n, 'color');
@@ -4828,17 +4908,11 @@ class Emitter {
           );
           final boundedW = _widthFromAbove(n, forLayout: true);
           text = Call(
-            'Row',
+            'HtmlDateField',
             named: {
-              if (!boundedW) 'mainAxisSize': const Lit('MainAxisSize.min'),
-              if (boundedW) 'mainAxisAlignment': const Lit('MainAxisAlignment.spaceBetween'),
-              'crossAxisAlignment': const Lit('CrossAxisAlignment.center'),
-              if (!boundedW) 'spacing': nx(8),
-              'children': ListX([
-                if (boundedW) Call('Flexible', named: {'child': text}) else text,
-                if (boundedW) Call('SizedBox', named: {'width': nx(4)}),
-                icon,
-              ]),
+              if (boundedW) 'expand': const Lit('true'),
+              'icon': icon,
+              'child': text,
             },
           );
         }
@@ -7260,6 +7334,17 @@ class Emitter {
           for (final part in slot.split('|')) {
             addOwnersInKey(part);
           }
+        }
+      }
+      // Preserve `StateOwner.id` on initially-checked inputs and initially-open
+      // disclosures so `pure_states` resolves their initial boolean value from
+      // `ownerInitialChecked` / `ownerInitialOpen` instead of a synthetic `_elN`.
+      for (final e in _elements) {
+        if (e.id == null) continue;
+        if (e.tag == 'input' && (e.control?['checked'] == true || e.attrs.containsKey('checked'))) {
+          externalRefs.add(_so(e.id!));
+        } else if ((e.tag == 'details' || e.tag == 'dialog') && e.attrs.containsKey('open')) {
+          externalRefs.add(_so(e.id!));
         }
       }
       final seenRef = Set<Ref>.identity();
@@ -9797,14 +9882,16 @@ class Emitter {
     for (final e in _elements) {
       final id = e.id;
       if (id == null) continue;
-      if (e.tag == 'input' && _isDisabled(e)) continue;
-      if (e.tag == 'input' && (e.attrs['type'] ?? '').toLowerCase() == 'radio') {
+      final isRadio = e.tag == 'input' && (e.attrs['type'] ?? '').toLowerCase() == 'radio';
+      if (isRadio) {
         final rname = e.attrs['name']?.trim();
         if (rname != null && rname.isNotEmpty) {
           final formId = _enclosingForm(e)?.id ?? '';
           allRadioGroups.putIfAbsent('$formId|$rname', () => []).add(e);
         }
       }
+      final disabledInput = e.tag == 'input' && _isDisabled(e);
+      if (disabledInput && !isRadio) continue;
       final s = _owned[id];
       if (s != null) {
         for (final t in s) {
@@ -9812,7 +9899,7 @@ class Emitter {
           checkKeyOf[id] = '$id:$t';
         }
       }
-      if (!checkKeyOf.containsKey(id) && isVisibleNativeCheck(e)) {
+      if (!disabledInput && !checkKeyOf.containsKey(id) && isVisibleNativeCheck(e)) {
         final initChecked = e.control?['checked'] == true || e.attrs.containsKey('checked');
         checkKeyOf[id] = initChecked ? '$id:not(:checked)' : '$id:checked';
       }
@@ -9820,6 +9907,7 @@ class Emitter {
     final radioGroupOf = <String, String>{};
     for (final members in allRadioGroups.values) {
       if (members.length < 2) continue;
+      if (!members.any((m) => !_isDisabled(m))) continue;
       if (!members.any((m) => m.id != null && checkKeyOf.containsKey(m.id))) continue;
       final slots = <String>[];
       for (final m in members) {
@@ -9836,7 +9924,17 @@ class Emitter {
       }
     }
     for (final entry in checkKeyOf.entries) {
-      add(entry.key, entry.value, group: radioGroupOf[entry.key], emitOnChanged: true);
+      final target = byId[entry.key];
+      if (target != null && _isDisabled(target)) continue;
+      final isRadio = target != null && target.tag == 'input' && (target.attrs['type'] ?? '').toLowerCase() == 'radio';
+      final group = radioGroupOf[entry.key];
+      add(
+        entry.key,
+        entry.value,
+        group: group,
+        action: (isRadio && group == null) ? 'open' : 'toggle',
+        emitOnChanged: true,
+      );
     }
     for (final e in _elements) {
       if (e.tag != 'label' || e.id == null) continue;
@@ -9858,8 +9956,15 @@ class Emitter {
         scan(e);
         if (found.length == 1) target = found.single;
       }
-      if (target != null && target.id != null && checkKeyOf.containsKey(target.id)) {
-        add(e.id!, checkKeyOf[target.id!]!, group: radioGroupOf[target.id!]);
+      if (target != null && target.id != null && !_isDisabled(target) && checkKeyOf.containsKey(target.id)) {
+        final isRadio = target.tag == 'input' && (target.attrs['type'] ?? '').toLowerCase() == 'radio';
+        final group = radioGroupOf[target.id!];
+        add(
+          e.id!,
+          checkKeyOf[target.id!]!,
+          group: group,
+          action: (isRadio && group == null) ? 'open' : 'toggle',
+        );
       }
     }
 
@@ -9903,6 +10008,11 @@ class Emitter {
     final pointer = s != null && s.any(const {'hover', 'active', 'focus', 'focus-visible', 'focus-within'}.contains);
     var w = out;
     if (toggles != null) {
+      final ariaLabel = (n.tag == 'button' || n.tag == 'summary') ? n.attrs['aria-label']?.trim() : null;
+      final hasBtnAriaLabel = ariaLabel != null && ariaLabel.isNotEmpty;
+      if (hasBtnAriaLabel) {
+        w = Call('ExcludeSemantics', named: {'child': w});
+      }
       for (final (i, t) in toggles.indexed) {
         w = Call(
           'StateToggle',
@@ -9916,15 +10026,12 @@ class Emitter {
           },
         );
       }
-      if (n.tag == 'button' || n.tag == 'summary') {
-        final ariaLabel = n.attrs['aria-label']?.trim();
-        if (ariaLabel != null && ariaLabel.isNotEmpty) {
-          w = Call(
-            'Semantics',
-            named: {'button': const Lit('true'), 'label': Lit(str(ariaLabel)), 'child': w},
-            ctorConst: false,
-          );
-        }
+      if (hasBtnAriaLabel) {
+        w = Call(
+          'Semantics',
+          named: {'button': const Lit('true'), 'label': Lit(str(ariaLabel)), 'child': w},
+          ctorConst: false,
+        );
       }
     }
     if (!pointer) return w;

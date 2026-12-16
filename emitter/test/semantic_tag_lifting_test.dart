@@ -302,6 +302,277 @@ void main() {
                 },
                 'children': [],
               },
+              // P0 #3: Range appearance flip on :focus (auto -> none AND none -> auto).
+              {
+                'id': 'rng_app_flip',
+                'tag': 'input',
+                'attrs': {'type': 'range', 'min': '0', 'max': '100', 'value': '40'},
+                'control': {'kind': 'range', 'value': '40', 'disabled': false},
+                'style': {
+                  'display': 'inline-block',
+                  'appearance': 'auto',
+                  'background-color': 'rgb(255, 255, 255)',
+                  'width': '120px',
+                  'height': '16px',
+                },
+                'states': {
+                  'rng_app_flip:focus': {
+                    'style': {'appearance': 'none', 'background-color': 'rgb(255, 0, 0)'},
+                  },
+                },
+                'children': [],
+              },
+              {
+                'id': 'rng_app_rev',
+                'tag': 'input',
+                'attrs': {'type': 'range', 'min': '0', 'max': '100', 'value': '60'},
+                'control': {'kind': 'range', 'value': '60', 'disabled': false},
+                'style': {
+                  'display': 'inline-block',
+                  'appearance': 'none',
+                  'background-color': 'rgb(255, 0, 0)',
+                  'width': '120px',
+                  'height': '16px',
+                },
+                'states': {
+                  'rng_app_rev:focus': {
+                    'style': {'appearance': 'auto', 'background-color': 'rgb(255, 255, 255)'},
+                  },
+                },
+                'children': [],
+              },
+              // P1 #6: Plain checked checkbox & lone checked/unchecked radios (NO external labels).
+              {
+                'id': 'cb_plain_checked',
+                'tag': 'input',
+                'attrs': {'type': 'checkbox', 'checked': '', 'aria-label': 'Plain checked'},
+                'control': {'kind': 'checkbox', 'checked': true, 'disabled': false},
+                'style': {'display': 'inline-block', 'width': '16px', 'height': '16px'},
+                'states': {
+                  'cb_plain_checked:focus-visible': {
+                    'style': {'outline-width': '2px', 'outline-style': 'solid', 'outline-color': 'rgb(0, 117, 255)'},
+                  },
+                },
+                'children': [],
+              },
+              {
+                'id': 'rad_lone_checked',
+                'tag': 'input',
+                'attrs': {'type': 'radio', 'checked': '', 'aria-label': 'Lone checked'},
+                'control': {'kind': 'radio', 'checked': true, 'disabled': false},
+                'style': {'display': 'inline-block', 'width': '16px', 'height': '16px'},
+                'states': {
+                  'rad_lone_checked:focus-visible': {
+                    'style': {'outline-width': '2px', 'outline-style': 'solid', 'outline-color': 'rgb(0, 117, 255)'},
+                  },
+                },
+                'children': [],
+              },
+              {
+                'id': 'rad_lone_unchecked',
+                'tag': 'input',
+                'attrs': {'type': 'radio', 'aria-label': 'Lone unchecked'},
+                'control': {'kind': 'radio', 'checked': false, 'disabled': false},
+                'style': {'display': 'inline-block', 'width': '16px', 'height': '16px'},
+                'children': [],
+              },
+              // P1 #7: Radio group with disabled checked member + enabled unchecked peer.
+              {
+                'id': 'rad_grp_dis',
+                'tag': 'input',
+                'attrs': {
+                  'id': 'rg_a',
+                  'type': 'radio',
+                  'name': 'plan',
+                  'checked': '',
+                  'disabled': '',
+                  'aria-label': 'Plan A disabled',
+                },
+                'control': {'kind': 'radio', 'checked': true, 'disabled': true},
+                'style': {'display': 'inline-block', 'width': '16px', 'height': '16px'},
+                'children': [],
+              },
+              {
+                'id': 'lbl_rad_dis',
+                'tag': 'label',
+                'attrs': {'for': 'rg_a'},
+                'style': {'display': 'inline-block', 'font-size': '14px', 'line-height': '20px'},
+                'text': {'font-size': '14px', 'line-height': '20px', 'color': 'rgb(0, 0, 0)'},
+                'children': [
+                  {'text': 'Disabled Plan A'},
+                ],
+              },
+              {
+                'id': 'rad_grp_en',
+                'tag': 'input',
+                'attrs': {'type': 'radio', 'name': 'plan', 'aria-label': 'Plan B enabled'},
+                'control': {'kind': 'radio', 'checked': false, 'disabled': false},
+                'style': {'display': 'inline-block', 'width': '16px', 'height': '16px'},
+                'children': [],
+              },
+              // P0 #1: Flex percentage <progress> and <meter> (must not Stack Overflow).
+              {
+                'id': 'flex_prog_row',
+                'tag': 'div',
+                'style': {'display': 'flex', 'width': '200px'},
+                'children': [
+                  {
+                    'id': 'flex_prog',
+                    'tag': 'progress',
+                    'attrs': {'value': '0.5', 'aria-label': 'Flex progress'},
+                    'style': {'display': 'block', 'flex-grow': '1', 'flex-basis': '0%', 'width': '100%', 'height': 'auto'},
+                    'children': [],
+                  },
+                ],
+              },
+              {
+                'id': 'flex_meter_row',
+                'tag': 'div',
+                'style': {'display': 'flex', 'width': '200px'},
+                'children': [
+                  {
+                    'id': 'flex_meter',
+                    'tag': 'meter',
+                    'attrs': {'value': '0.6', 'aria-label': 'Flex meter'},
+                    'style': {'display': 'block', 'flex-grow': '1', 'flex-basis': '0%', 'width': '100%', 'height': 'auto'},
+                    'children': [],
+                  },
+                ],
+              },
+              // P0 #2: Narrow 20% of 100px date, abspos max-width: 20px date, and max-width: 80px date with value.
+              {
+                'id': 'date_100_wrap',
+                'tag': 'div',
+                'style': {'display': 'block', 'width': '100px'},
+                'children': [
+                  {
+                    'id': 'date_pct20',
+                    'tag': 'input',
+                    'attrs': {'type': 'date', 'value': '2026-04-19', 'disabled': ''},
+                    'control': {'kind': 'date', 'value': '2026-04-19', 'disabled': true},
+                    'style': {'display': 'inline-block', 'width': '20%', 'font-size': '14px', 'line-height': '20px'},
+                    'text': {'font-size': '14px', 'line-height': '20px', 'color': 'rgb(0, 0, 0)'},
+                  },
+                ],
+              },
+              {
+                'id': 'date_abs_max20',
+                'tag': 'input',
+                'attrs': {'type': 'date', 'value': '2026-04-19'},
+                'control': {'kind': 'date', 'value': '2026-04-19', 'disabled': false},
+                'style': {
+                  'display': 'block',
+                  'position': 'absolute',
+                  'left': '0px',
+                  'top': '260px',
+                  'max-width': '20px',
+                  'font-size': '14px',
+                  'line-height': '20px',
+                },
+                'text': {'font-size': '14px', 'line-height': '20px', 'color': 'rgb(0, 0, 0)'},
+              },
+              {
+                'id': 'date_max80',
+                'tag': 'input',
+                'attrs': {'type': 'date', 'value': '2026-04-19'},
+                'control': {'kind': 'date', 'value': '2026-04-19', 'disabled': false},
+                'style': {'display': 'inline-block', 'max-width': '80px', 'font-size': '14px', 'line-height': '20px'},
+                'text': {'font-size': '14px', 'line-height': '20px', 'color': 'rgb(0, 0, 0)'},
+              },
+              // P1 #5: 300px row capped by max-width: 100px with two 45% + 20px gap -> 40px each.
+              {
+                'id': 'pct_capped_row',
+                'tag': 'div',
+                'style': {
+                  'display': 'flex',
+                  'width': '300px',
+                  'max-width': '100px',
+                  'height': '20px',
+                  'column-gap': '20px',
+                },
+                'children': [
+                  {
+                    'id': 'pct_cap_a',
+                    'tag': 'div',
+                    'attrs': {'aria-label': 'CapA'},
+                    'style': {'display': 'block', 'width': '45%', 'height': '20px', 'background-color': 'rgb(10, 10, 10)'},
+                    'text': {'font-size': '10px', 'line-height': '12px', 'color': 'rgb(255, 255, 255)'},
+                    'children': [{'text': 'CapA'}],
+                  },
+                  {
+                    'id': 'pct_cap_b',
+                    'tag': 'div',
+                    'style': {'display': 'block', 'width': '45%', 'height': '20px', 'background-color': 'rgb(20, 20, 20)'},
+                    'text': {'font-size': '10px', 'line-height': '12px', 'color': 'rgb(255, 255, 255)'},
+                    'children': [{'text': 'CapB'}],
+                  },
+                ],
+              },
+              // P1 #5: 200x40 row with two 50% cells where one has max-height: 10px -> 10px tall.
+              {
+                'id': 'pct_maxh_row',
+                'tag': 'div',
+                'style': {'display': 'flex', 'width': '200px', 'height': '40px', 'align-items': 'stretch'},
+                'children': [
+                  {
+                    'id': 'pct_maxh_a',
+                    'tag': 'div',
+                    'style': {
+                      'display': 'block',
+                      'width': '50%',
+                      'max-height': '10px',
+                      'background-color': 'rgb(10, 10, 10)',
+                    },
+                    'text': {'font-size': '8px', 'line-height': '10px', 'color': 'rgb(255, 255, 255)'},
+                    'children': [{'text': 'MaxH10'}],
+                  },
+                  {
+                    'id': 'pct_maxh_b',
+                    'tag': 'div',
+                    'style': {'display': 'block', 'width': '50%', 'background-color': 'rgb(20, 20, 20)'},
+                  },
+                ],
+              },
+              // P1 #8: Partial flex-grow (0.5) text child in 200px column -> 100px tall (not 200px).
+              {
+                'id': 'col_half_grow',
+                'tag': 'div',
+                'style': {'display': 'flex', 'flex-direction': 'column', 'width': '120px', 'height': '200px'},
+                'children': [
+                  {
+                    'id': 'half_grow_item',
+                    'tag': 'div',
+                    'style': {
+                      'display': 'block',
+                      'flex-grow': '0.5',
+                      'flex-shrink': '1',
+                      'flex-basis': '0%',
+                      'background-color': 'rgb(30, 64, 175)',
+                    },
+                    'text': {'font-size': '14px', 'line-height': '20px', 'color': 'rgb(255, 255, 255)'},
+                    'children': [{'text': 'HalfGrow'}],
+                  },
+                ],
+              },
+              // P2 #10: 10 pre-wrap lines at 20.125px line-height -> 201.25px total height.
+              {
+                'id': 'fine_pitch_box',
+                'tag': 'div',
+                'style': {
+                  'display': 'block',
+                  'white-space': 'pre-wrap',
+                  'font-size': '14px',
+                  'line-height': '20.125px',
+                  'background-color': 'rgb(250, 250, 250)',
+                },
+                'text': {
+                  'white-space': 'pre-wrap',
+                  'font-size': '14px',
+                  'line-height': '20.125px',
+                  'color': 'rgb(0, 0, 0)',
+                },
+                'children': [{'text': 'P1\nP2\nP3\nP4\nP5\nP6\nP7\nP8\nP9\nP10'}],
+              },
               // 2. P1 #12: Disabled checked checkbox + associated label (must stay checked & disabled).
               {
                 'id': 'cb_dis',
@@ -468,6 +739,28 @@ void main() {
                   {'text': 'Literal HtmlCheckbox(checked: false) and HtmlDatePickerIcon()'},
                 ],
               },
+              // P2 #9: Block comment in slotExpr must not trigger unused form_controls import.
+              {
+                'id': 'slot_comment',
+                'tag': 'div',
+                'slotExpr': '/* HtmlCheckbox(checked: true) */ const SizedBox.shrink()',
+                'style': {'display': 'block', 'width': '10px', 'height': '10px'},
+              },
+              // P0 #4: Single-child height: 100% column with slotLoop must compile & mount cleanly.
+              {
+                'id': 'loop_col',
+                'tag': 'div',
+                'style': {'display': 'flex', 'flex-direction': 'column', 'width': '100px', 'height': '80px'},
+                'children': [
+                  {
+                    'id': 'loop_kid',
+                    'tag': 'div',
+                    'slotLoop': {'var': 'i', 'count': '2'},
+                    'slotExpr': 'SizedBox(key: ValueKey(i), height: 20)',
+                    'style': {'display': 'block', 'height': '100%'},
+                  },
+                ],
+              },
             ],
           },
         }, id: 'literal_only');
@@ -485,11 +778,11 @@ void main() {
 
           final runtimeImport = webLinks ? 'html_request.dart' : 'form_controls.dart';
           File('${pkgDir.path}/test/live_semantics_test.dart').writeAsStringSync('''
-import 'dart:ui' show SemanticsAction;
+import 'dart:ui' show CheckedState, SemanticsAction;
 import 'package:flutter/widgets.dart';
 import 'package:flutter_test/flutter_test.dart';
 import 'package:sem_pkg/sem_pkg.dart';
-import 'package:sem_pkg/src/$runtimeImport' show HtmlCheckbox;
+import 'package:sem_pkg/src/$runtimeImport' show HtmlCheckbox, HtmlDateField, HtmlDatePickerIcon, HtmlRadio;
 
 void main() {
   testWidgets('adversarial semantic controls mount without exception and expose exact a11y + disabled behavior', (
@@ -557,6 +850,119 @@ void main() {
     await tester.pump();
     expect(tester.widget<HtmlCheckbox>(enFinder).checked, isTrue);
     expect(tester.widget<HtmlCheckbox>(enFinder).accentColor, equals(const Color(0xFF008000)));
+
+    // 6. P1 #6: Plain checked checkbox (no label) initializes checked with Semantics isChecked, then toggles.
+    final plainCbFinder = find.byWidgetPredicate((w) => w is HtmlCheckbox && w.label == 'Plain checked');
+    expect(plainCbFinder, findsOneWidget);
+    expect(tester.widget<HtmlCheckbox>(plainCbFinder).checked, isTrue);
+    expect(tester.getSemantics(find.bySemanticsLabel('Plain checked')).flagsCollection.isChecked, isNot(equals(CheckedState.none)));
+    expect(tester.getSemantics(find.bySemanticsLabel('Plain checked')).flagsCollection.isChecked, equals(CheckedState.isTrue));
+    await tester.tap(plainCbFinder);
+    await tester.pump();
+    expect(tester.widget<HtmlCheckbox>(plainCbFinder).checked, isFalse);
+    await tester.tap(plainCbFinder);
+    await tester.pump();
+    expect(tester.widget<HtmlCheckbox>(plainCbFinder).checked, isTrue);
+
+    // 7. P1 #6 & #7: Lone checked radio starts selected & stays selected on tap;
+    //    lone unchecked radio selects on first tap and CANNOT toggle off on second tap.
+    final loneCheckedFinder = find.byWidgetPredicate((w) => w is HtmlRadio && w.label == 'Lone checked');
+    expect(loneCheckedFinder, findsOneWidget);
+    expect(tester.widget<HtmlRadio>(loneCheckedFinder).selected, isTrue);
+    expect(tester.getSemantics(find.bySemanticsLabel('Lone checked')).flagsCollection.isChecked, equals(CheckedState.isTrue));
+    await tester.tap(loneCheckedFinder);
+    await tester.pump();
+    expect(tester.widget<HtmlRadio>(loneCheckedFinder).selected, isTrue);
+
+    final loneUncheckedFinder = find.byWidgetPredicate((w) => w is HtmlRadio && w.label == 'Lone unchecked');
+    expect(loneUncheckedFinder, findsOneWidget);
+    expect(tester.widget<HtmlRadio>(loneUncheckedFinder).selected, isFalse);
+    await tester.tap(loneUncheckedFinder);
+    await tester.pump();
+    expect(tester.widget<HtmlRadio>(loneUncheckedFinder).selected, isTrue);
+    await tester.tap(loneUncheckedFinder);
+    await tester.pump();
+    expect(tester.widget<HtmlRadio>(loneUncheckedFinder).selected, isTrue);
+
+    // 8. P1 #7: Radio group with disabled checked A + enabled unchecked B:
+    //    starts [true, false], disabled tap/label tap are no-ops, tapping B yields [false, true].
+    final radAFinder = find.byWidgetPredicate((w) => w is HtmlRadio && w.label == 'Plan A disabled');
+    final radBFinder = find.byWidgetPredicate((w) => w is HtmlRadio && w.label == 'Plan B enabled');
+    expect(radAFinder, findsOneWidget);
+    expect(radBFinder, findsOneWidget);
+    expect(tester.widget<HtmlRadio>(radAFinder).selected, isTrue);
+    expect(tester.widget<HtmlRadio>(radAFinder).enabled, isFalse);
+    expect(tester.widget<HtmlRadio>(radBFinder).selected, isFalse);
+    await tester.tap(radAFinder);
+    await tester.pump();
+    expect(tester.widget<HtmlRadio>(radAFinder).selected, isTrue);
+    expect(tester.widget<HtmlRadio>(radBFinder).selected, isFalse);
+    await tester.tap(find.text('Disabled Plan A'));
+    await tester.pump();
+    expect(tester.widget<HtmlRadio>(radAFinder).selected, isTrue);
+    expect(tester.widget<HtmlRadio>(radBFinder).selected, isFalse);
+    await tester.tap(radBFinder);
+    await tester.pump();
+    expect(tester.widget<HtmlRadio>(radAFinder).selected, isFalse);
+    expect(tester.widget<HtmlRadio>(radBFinder).selected, isTrue);
+    await tester.tap(radBFinder);
+    await tester.pump();
+    expect(tester.widget<HtmlRadio>(radAFinder).selected, isFalse);
+    expect(tester.widget<HtmlRadio>(radBFinder).selected, isTrue);
+
+    // 9. P0 #1: Flex percentage <progress> and <meter> mounted cleanly with finite size.
+    final flexProgSize = tester.getSize(find.bySemanticsLabel('Flex progress'));
+    expect(flexProgSize.width, closeTo(200, 0.5));
+    expect(flexProgSize.height, greaterThan(0));
+    final flexMeterSize = tester.getSize(find.bySemanticsLabel('Flex meter'));
+    expect(flexMeterSize.width, closeTo(200, 0.5));
+    expect(flexMeterSize.height, greaterThan(0));
+
+    // 9b. P1 #5: Capped 300px->100px gapped percentage row shrinks 45% cells to 40px each;
+    //     max-height: 10px stretched 50% cell measures 10px tall (not 40px).
+    final capABox = find.ancestor(of: find.text('CapA'), matching: find.byType(ColoredBox)).first;
+    expect(tester.getSize(capABox).width, closeTo(40, 0.5));
+    final capBBox = find.ancestor(of: find.text('CapB'), matching: find.byType(ColoredBox)).first;
+    expect(tester.getSize(capBBox).width, closeTo(40, 0.5));
+    final maxHBox = find.ancestor(of: find.text('MaxH10'), matching: find.byType(ColoredBox)).first;
+    expect(tester.getSize(maxHBox).height, closeTo(10, 0.5));
+
+    // 9c. P1 #8: Partial flex-grow (0.5) text item in 200px column measures 100px (not 200px).
+    final halfGrowBox = find.ancestor(of: find.text('HalfGrow'), matching: find.byType(ColoredBox)).first;
+    expect(tester.getSize(halfGrowBox).height, closeTo(100, 0.5));
+
+    // 9d. P2 #10: 10 pre-wrap lines at 20.125px pitch measure 201.25px (not 200px).
+    final finePitchBox = find.ancestor(of: find.textContaining('P1\\nP2'), matching: find.byType(ColoredBox)).first;
+    expect(tester.getSize(finePitchBox).height, closeTo(201.25, 0.5));
+
+    // 10. P0 #2: HtmlDateField never overflows even when dynamically squeezed to 15px or 0px.
+    await tester.pumpWidget(
+      const Directionality(
+        textDirection: TextDirection.ltr,
+        child: Column(
+          mainAxisSize: MainAxisSize.min,
+          children: [
+            SizedBox(
+              width: 15,
+              child: HtmlDateField(
+                expand: true,
+                icon: HtmlDatePickerIcon(),
+                child: Text('04/19/2026', softWrap: false),
+              ),
+            ),
+            SizedBox(
+              width: 80,
+              child: HtmlDateField(
+                icon: HtmlDatePickerIcon(),
+                child: Text('04/19/2026', softWrap: false),
+              ),
+            ),
+            LiteralOnly(),
+          ],
+        ),
+      ),
+    );
+    await tester.pump();
     expect(tester.takeException(), isNull);
     } finally {
       handle.dispose();

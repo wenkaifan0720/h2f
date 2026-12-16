@@ -481,7 +481,7 @@ const cssBoxNames = <String>{
 };
 
 final _dartStringsAndComments = RegExp(
-  r"//[^\n]*|r?'''[\s\S]*?'''|"
+  r"//[^\n]*|/\*[\s\S]*?\*/|r?'''[\s\S]*?'''|"
   'r?"""[\\s\\S]*?"""|'
   r"r'[^'\n]*'|"
   'r"[^"\\n]*"|'
@@ -502,7 +502,7 @@ bool usesCssBoxCode(String source) {
 }
 
 final _formControlCtorRx = RegExp(
-  r'(?<!\.)\b(?:HtmlCheckbox|HtmlDatePickerIcon|HtmlRadio|HtmlTextInput|HtmlRangeInput|HtmlSelect|HtmlSelectValue)\s*\(',
+  r'(?<!\.)\b(?:HtmlCheckbox|HtmlDateField|HtmlDatePickerIcon|HtmlRadio|HtmlTextInput|HtmlRangeInput|HtmlSelect|HtmlSelectValue)\s*\(',
 );
 
 /// Whether Dart [source] invokes any emitted form-control widget outside

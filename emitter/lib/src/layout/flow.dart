@@ -873,8 +873,9 @@ extension _Flow on Emitter {
         !_columnRtl(n) &&
         () {
           final kn = kids.single as Node;
+          if (kn.slotLoop != null) return false;
           final g = _num(kn['flex-grow']) ?? 0;
-          if (g <= 0 || noFreeSpaceGrow || _leastZero(kn, row: false)) return false;
+          if (g < 1.0 - 1e-4 || noFreeSpaceGrow || _leastZero(kn, row: false)) return false;
           final b = parseLen(kn['flex-basis']);
           if (b != null && !b.isAuto && !(b.keyword == null && b.px == 0 && (b.share ?? 0) == 0 && !b.viewport)) {
             return false;
@@ -918,7 +919,8 @@ extension _Flow on Emitter {
         !_columnRtl(n)) {
       final kn = kids.single as Node;
       final s = _Flex._bare(kn['align-self']);
-      if (_isFullHeightShare(kn) &&
+      if (kn.slotLoop == null &&
+          _isFullHeightShare(kn) &&
           (s == null || s == 'auto' || s == 'normal' || s == 'stretch') &&
           (_pxOf(kn, 'margin-top') == 0 && _pxOf(kn, 'margin-bottom') == 0) &&
           (kn['margin-top'] != 'auto' && kn['margin-bottom'] != 'auto') &&
@@ -958,7 +960,7 @@ extension _Flow on Emitter {
             if (k is! Node ||
                 k.slotLoop != null ||
                 k.kids.isNotEmpty ||
-                _controlLine(k) != null ||
+                _hasControlLine(k) ||
                 k.tag == 'svg' ||
                 k.tag == 'img' ||
                 (kb != null && !kb.isAuto) ||
@@ -1241,6 +1243,7 @@ extension _Flow on Emitter {
             _fixedColumnFits(n, kids, gap, skipGrowing: true);
         final okGrowMin = _leastZero(k, row: false) ||
             (!options.referenceOnly &&
+                k.slotLoop == null &&
                 (stretchedSingleGrow ||
                     _fixedColumnFits(n, kids, gap, skipGrowing: emptySpacer) ||
                     lastClippingOverflowGrow));
@@ -2189,7 +2192,7 @@ extension _Flow on Emitter {
             (options.referenceOnly || hasNegMargin || (_absAt[k] ?? const []).isNotEmpty))) {
       return 'a sticky or stacked item';
     }
-    if (options.referenceOnly && (_replacedTags.contains(k.tag) || _controlLine(k) != null)) {
+    if (options.referenceOnly && (_replacedTags.contains(k.tag) || _hasControlLine(k))) {
       return 'a replaced item or control';
     }
     final parentW =
@@ -2215,7 +2218,7 @@ extension _Flow on Emitter {
     if (!options.referenceOnly &&
         _replacedTags.contains(k.tag) &&
         k.tag != 'button' &&
-        _controlLine(k) == null &&
+        !_hasControlLine(k) &&
         !okPlainReplaced) {
       return 'a replaced item or control';
     }
@@ -2307,7 +2310,7 @@ extension _Flow on Emitter {
       if (d == 'grid' || d == 'inline-grid') return 'a grid item';
       if (!const {'block', 'flow-root', 'list-item', 'inline-block', 'table-cell'}.contains(d)) return 'in a $d';
     }
-    if (_replacedTags.contains(p.tag) || _controlLine(p) != null) return 'in a control';
+    if (_replacedTags.contains(p.tag) || _hasControlLine(p)) return 'in a control';
     if (!_blockInFlow(n)) return 'out of the flow';
     if (n['position'] == 'sticky') return 'sticky';
     if (_inClosedDetails(n)) return 'in closed details';
@@ -2456,8 +2459,8 @@ extension _Flow on Emitter {
           })();
       if (!singleColAutoGrid && !unstretchedRowFlexItem) return false;
     }
-    final okButtonParent = !options.referenceOnly && p.tag == 'button' && _controlLine(p) == null && (_bb(p, 'height', horizontal: false)?.isAuto ?? true);
-    if ((_replacedTags.contains(p.tag) && !okButtonParent) || _controlLine(p) != null) return false;
+    final okButtonParent = !options.referenceOnly && p.tag == 'button' && !_hasControlLine(p) && (_bb(p, 'height', horizontal: false)?.isAuto ?? true);
+    if ((_replacedTags.contains(p.tag) && !okButtonParent) || _hasControlLine(p)) return false;
     if (!_blockInFlow(n)) return false;
     if (options.referenceOnly && n['position'] == 'sticky') return false;
     return true;

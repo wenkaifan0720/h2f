@@ -226,8 +226,9 @@ void main() {
         webLinks: false,
       );
       expect(bounded, contains("import 'form_controls.dart';"));
+      expect(bounded, contains('HtmlDateField('));
+      expect(bounded, contains('expand: true'));
       expect(bounded, contains('HtmlDatePickerIcon('));
-      expect(bounded, contains('mainAxisAlignment: .spaceBetween'));
       expect(bounded, contains("'12/13/2026'"));
       expect('LineBox('.allMatches(bounded).length, equals(1));
 
@@ -251,9 +252,9 @@ void main() {
           },
         ],
       });
+      expect(intrinsic, contains('HtmlDateField('));
       expect(intrinsic, contains('HtmlDatePickerIcon('));
-      expect(intrinsic, contains('mainAxisSize: .min'));
-      expect(intrinsic, isNot(contains('spaceBetween')));
+      expect(intrinsic, isNot(contains('expand: true')));
     });
 
     test('standalone inline-flex starting with SVG inside block keeps FlexLine for CSS Flexbox §8.5 baseline', () {
@@ -348,6 +349,32 @@ void main() {
       });
       expect(preWrapCode, contains('LineBox('));
       expect(preWrapCode, contains('lineHeight: 20.5'));
+
+      // P2 #10: Sub-0.15px fractional line-height on hard-break pre-wrap lines (20.125px)
+      // still preserves exact CSS line pitch via LineBox so 10 lines match Chromium (181.125px).
+      final finePitchCode = _emit({
+        'id': 'root',
+        'tag': 'div',
+        'style': {'display': 'block', 'width': '240px', 'height': '250px'},
+        'children': [
+          {
+            'id': 'p2',
+            'tag': 'div',
+            'style': {'display': 'block', 'white-space': 'pre-wrap', 'font-size': '14px', 'line-height': '20.125px'},
+            'text': {
+              'white-space': 'pre-wrap',
+              'font-size': '14px',
+              'line-height': '20.125px',
+              'color': 'rgb(0, 0, 0)',
+            },
+            'children': [
+              {'text': 'L1\nL2\nL3\nL4\nL5\nL6\nL7\nL8\nL9\nL10'},
+            ],
+          },
+        ],
+      });
+      expect(finePitchCode, contains('LineBox('));
+      expect(finePitchCode, contains('lineHeight: 20.125'));
     });
 
     test('date input respects hidden picker indicator, unbounded abspos width, and narrow width guard', () {
@@ -395,9 +422,9 @@ void main() {
           },
         ],
       });
+      expect(absDate, contains('HtmlDateField('));
       expect(absDate, contains('HtmlDatePickerIcon('));
-      expect(absDate, contains('mainAxisSize: .min'));
-      expect(absDate, isNot(contains('spaceBetween')));
+      expect(absDate, isNot(contains('expand: true')));
 
       final narrowDate = _emit({
         'id': 'root',
@@ -415,6 +442,75 @@ void main() {
         ],
       });
       expect(narrowDate, isNot(contains('HtmlDatePickerIcon(')));
+
+      // P0 #2: 20% of 100px (20px) and abspos max-width: 20px omit picker icon;
+      // max-width: 80px with date value uses overflow-safe HtmlDateField.
+      final pctNarrowDate = _emit({
+        'id': 'root',
+        'tag': 'div',
+        'style': {'display': 'block', 'width': '200px'},
+        'children': [
+          {
+            'id': 'wrap100',
+            'tag': 'div',
+            'style': {'display': 'block', 'width': '100px'},
+            'children': [
+              {
+                'id': 'd_pct20',
+                'tag': 'input',
+                'attrs': {'type': 'date', 'value': '2026-04-19', 'disabled': ''},
+                'control': {'kind': 'date', 'value': '2026-04-19', 'disabled': true},
+                'style': {'display': 'inline-block', 'width': '20%', 'font-size': '14px', 'line-height': '20px'},
+                'text': {'font-size': '14px', 'line-height': '20px', 'color': 'rgb(0, 0, 0)'},
+              },
+            ],
+          },
+        ],
+      });
+      expect(pctNarrowDate, isNot(contains('HtmlDatePickerIcon(')));
+
+      final absMax20 = _emit({
+        'id': 'root',
+        'tag': 'div',
+        'style': {'display': 'block', 'position': 'relative', 'width': '200px', 'height': '60px'},
+        'children': [
+          {
+            'id': 'd_max20',
+            'tag': 'input',
+            'attrs': {'type': 'date', 'value': '2026-04-19'},
+            'control': {'kind': 'date', 'value': '2026-04-19'},
+            'style': {
+              'display': 'block',
+              'position': 'absolute',
+              'left': '0px',
+              'top': '0px',
+              'max-width': '20px',
+              'font-size': '14px',
+              'line-height': '20px',
+            },
+            'text': {'font-size': '14px', 'line-height': '20px', 'color': 'rgb(0, 0, 0)'},
+          },
+        ],
+      });
+      expect(absMax20, isNot(contains('HtmlDatePickerIcon(')));
+
+      final max80 = _emit({
+        'id': 'root',
+        'tag': 'div',
+        'style': {'display': 'block', 'width': '200px'},
+        'children': [
+          {
+            'id': 'd_max80',
+            'tag': 'input',
+            'attrs': {'type': 'date', 'value': '2026-04-19'},
+            'control': {'kind': 'date', 'value': '2026-04-19'},
+            'style': {'display': 'inline-block', 'max-width': '80px', 'font-size': '14px', 'line-height': '20px'},
+            'text': {'font-size': '14px', 'line-height': '20px', 'color': 'rgb(0, 0, 0)'},
+          },
+        ],
+      });
+      expect(max80, contains('HtmlDateField('));
+      expect(max80, contains('HtmlDatePickerIcon('));
     });
   });
 }

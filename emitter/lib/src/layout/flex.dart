@@ -838,7 +838,7 @@ extension _Flex on Emitter {
     if (_inClosedDetails(k) || _compressible(k) || k['position'] == 'sticky') return null;
     if (_isPositioned(k) && _z(k) != 0) return null;
     if (k['aspect-ratio'] != null && k['aspect-ratio'] != 'auto') return null;
-    if (_controlLine(k) != null || _formTags.contains(k.tag) || _embedTags.contains(k.tag)) return null;
+    if (_hasControlLine(k) || _formTags.contains(k.tag) || _embedTags.contains(k.tag)) return null;
     final overX = n['overflow-x'] ?? n['overflow'];
     final overY = n['overflow-y'] ?? n['overflow'];
     if (overX != null && !const {'visible', 'clip', 'hidden'}.contains(overX)) return null;
@@ -1300,17 +1300,42 @@ extension _Flex on Emitter {
       }
       final nw = _bb(n, 'width', horizontal: true);
       final hasFixedOwnW = nw != null && nw.isPx && !n.ranges.any((r) => r.style.containsKey('width'));
+      final nMaxW = parseLen(n['max-width']);
+      final hasOwnMaxW =
+          (nMaxW != null && nMaxW.keyword != 'none') || n.ranges.any((r) => r.style.containsKey('max-width'));
+      final parentMayShrink = n.parent != null &&
+          ((_isFlexBox(n.parent!) && !_columnFlex(n.parent!) && (_num(n['flex-shrink']) ?? 1) != 0) ||
+              const {'grid', 'inline-grid', 'table', 'inline-table', 'table-cell'}.contains(_display(n.parent!)));
+      final ancCap = _ancestorRoomW(n, allowRootFloor: false, bandFloor: true);
+      final safeFixedOwnW =
+          hasFixedOwnW && !hasOwnMaxW && !parentMayShrink && (ancCap == null || ancCap >= nw.px - 0.5);
       final nMinW = parseLen(n['min-width']);
-      final hasFixedMinW = nMinW != null && nMinW.isPx && !n.ranges.any((r) => r.style.containsKey('min-width'));
+      final hasFixedMinW =
+          nMinW != null && nMinW.isPx && !n.ranges.any((r) => r.style.containsKey('min-width'));
       final nInsetH = (_padding(n) + _border(n)).h;
-      final double? guaranteedMinW = hasFixedOwnW
-          ? nw.px - nInsetH
-          : (hasFixedMinW
-                ? nMinW.px - nInsetH
-                : (_widthFromAbove(n, forLayout: true)
-                      ? _ancestorRoomW(n, allowRootFloor: true, bandFloor: true)
-                      : null));
       final totalGap = gap * math.max(0, shareNodes.length - 1);
+      final double? guaranteedMinW = () {
+        if (safeFixedOwnW) return nw.px - nInsetH;
+        if (hasOwnMaxW || parentMayShrink) return null;
+        if (hasFixedMinW) return nMinW.px - nInsetH;
+        if (!_widthFromAbove(n, forLayout: true)) return null;
+        final isFullW = nw == null || nw.isAuto || _isFullWidthShare(n);
+        if (ancCap != null) {
+          final double? ownShare = isFullW
+              ? 1.0
+              : (nw.share != null &&
+                        nw.px == 0 &&
+                        !nw.viewport &&
+                        !n.ranges.any((r) => r.style.containsKey('width'))
+                    ? nw.share
+                    : null);
+          return ownShare == null ? null : ancCap * ownShare - nInsetH;
+        }
+        if (!isFullW) return null;
+        if (totalShare >= 1.0 - 1e-4 || totalGap / (1.0 - totalShare) > 32.0) return null;
+        final rootFloor = _ancestorRoomW(n, allowRootFloor: true, bandFloor: true);
+        return rootFloor == null ? null : rootFloor - nInsetH;
+      }();
       final gappedFits = gap > 0 &&
           totalShare <= 0.90 &&
           totalGap <= 24.0 &&
@@ -1321,8 +1346,23 @@ extension _Flex on Emitter {
         for (final kn in shareNodes)
           (_bb(kn, 'height', horizontal: false)?.isFixed ?? false),
       ];
+      final hasCrossLimit = shareNodes.any((kn) {
+        final mh = parseLen(kn['max-height']);
+        if (mh != null && mh.keyword != 'none') return true;
+        final minh = parseLen(kn['min-height']);
+        if (minh != null && !minh.isAuto && !minh.isZero) return true;
+        if (kn.ranges.any(
+          (r) =>
+              r.style.containsKey('max-height') ||
+              r.style.containsKey('min-height') ||
+              r.style.containsKey('height'),
+        )) {
+          return true;
+        }
+        return false;
+      });
       final stretchA = 'CrossAxisAlignment.stretch';
-      final mixedStretchH = align == stretchA && statedH.any((s) => s) && !statedH.every((s) => s);
+      final mixedStretchH = align == stretchA && (hasCrossLimit || (statedH.any((s) => s) && !statedH.every((s) => s)));
       if (okShares && !mixedStretchH && shareNodes.isNotEmpty && ((gap == 0 && totalShare <= 1.0 + 1e-4) || gappedFits)) {
         final high = _bb(n, 'height', horizontal: false);
         final hasOwnSizedH = inner.parent != Parent.flexLine && (high != null && high.isFixed);
@@ -1382,7 +1422,7 @@ extension _Flex on Emitter {
             return row;
           }
         } else if ((!rowStretch || inner.tightH || hasOwnSizedH) &&
-            (hasFixedOwnW || !_hasIntrinsicMeasuringAncestor(n))) {
+            (safeFixedOwnW || !_hasIntrinsicMeasuringAncestor(n))) {
           final rowKids = <X>[];
           _plainRowNodes.add(n);
           try {
@@ -1401,7 +1441,7 @@ extension _Flex on Emitter {
               if (!m.isZero) {
                 child = Call('Padding', named: {'padding': _insets(m, prop: 'margin', of: kn), 'child': child});
               }
-              final X segW = hasFixedOwnW
+              final X segW = safeFixedOwnW
                   ? nx(double.parse(((nw.px - nInsetH) * shares[i]).toStringAsFixed(4)))
                   : Lit('box.maxWidth * ${nx(shares[i]).render(true)}', k: false);
               rowKids.add(Call('SizedBox', named: {'width': segW, 'child': child}));
@@ -1419,7 +1459,7 @@ extension _Flex on Emitter {
               'children': ListX(rowKids),
             },
           );
-          return hasFixedOwnW ? row : Call('LayoutBuilder', named: {'builder': Fn('context, box', row)});
+          return safeFixedOwnW ? row : Call('LayoutBuilder', named: {'builder': Fn('context, box', row)});
         }
       }
     }
@@ -2924,7 +2964,7 @@ extension _Flex on Emitter {
       if (allowWidthShare && p == 'width' && l.keyword == null && l.share != null && l.px == 0 && !l.viewport) continue;
       if (!l.isFixed) return 'an item sized by a share or a keyword';
     }
-    if (_controlLine(k) != null || _formTags.contains(k.tag) || _embedTags.contains(k.tag)) {
+    if (_hasControlLine(k) || _formTags.contains(k.tag) || _embedTags.contains(k.tag)) {
       final w = _bb(k, 'width', horizontal: true), h = _bb(k, 'height', horizontal: false);
       if (w == null || !w.isFixed || h == null || !h.isFixed) return 'a control or embed of no stated size';
     }
@@ -3652,7 +3692,7 @@ extension _Flex on Emitter {
         (m == null || m.isAuto) &&
         k.kids.isEmpty &&
         !_Flow._replacedTags.contains(k.tag) &&
-        _controlLine(k) == null) {
+        !_hasControlLine(k)) {
       final f = _padding(k) + _border(k);
       if ((row ? f.h : f.v) == 0) return true;
     }
@@ -3670,7 +3710,7 @@ extension _Flex on Emitter {
         !_scrollsOn(k, 'y') &&
         (_bb(k, 'height', horizontal: false)?.isAuto ?? true);
     if ((_isScrollContainer(k) && !ellipsisScroll) || _pictureTags.contains(k.tag) || k.tag == 'hr') return false;
-    if (_controlLine(k) != null) return true;
+    if (_hasTextControlLine(k)) return true;
     for (final c in _inFlow(k)) {
       if (c is Run && c.text.trim().isNotEmpty) return true;
       if (c is Node && _hasRealTextBaseline(c)) return true;

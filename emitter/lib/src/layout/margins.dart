@@ -165,7 +165,7 @@ extension _Margins on Emitter {
   /// as its content, and one held at a ratio as tall as its width makes it.
   bool _collapsesThrough(Node k) {
     if (!_blockInFlow(k) || _bfc(k)) return false;
-    if (_Flow._replacedTags.contains(k.tag) || _controlLine(k) != null) return false;
+    if (_Flow._replacedTags.contains(k.tag) || _hasControlLine(k)) return false;
     if ((k['aspect-ratio'] ?? 'auto') != 'auto') return false;
     final h = parseLen(k['height']);
     if (h != null && h.keyword == null && !h.isZero) return false;

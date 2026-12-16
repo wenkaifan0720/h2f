@@ -746,8 +746,9 @@ extension _Text on Emitter {
         allowGapSpanOffGrid &&
         fluidFs == null &&
         !inFixedSingleLine &&
-        ((!hasGapSpan && lhFrac >= 0.25) ||
-            (lhFrac >= 0.15 && (estTextW > 320 || hasHardBreak || (wraps && lhFrac >= 0.19 && estTextW > 80))));
+        (hasHardBreak ||
+            (!hasGapSpan && lhFrac >= 0.25) ||
+            (lhFrac >= 0.15 && (estTextW > 320 || (wraps && lhFrac >= 0.19 && estTextW > 80))));
     final emitOffGrid = (options.referenceOnly && offGrid) || multiLineOffGrid;
     // When Skia rounds a fractional line-height UP (e.g. 22.5 -> 23, 20.7 -> 21,
     // 25.5 -> 26), Skia adds `round(lh) - lh` onto the ascent, pushing the

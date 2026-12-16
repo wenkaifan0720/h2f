@@ -718,5 +718,181 @@ void main() {
       expect(code, contains('FlexLine('));
       expect(code, isNot(contains('SizedBox(width: 30)')));
     });
+
+    test('single-child column fast exits preserve slotLoop on height:100% and growing text children', () {
+      final fullHeightLoop = _emit({
+        'id': 'root',
+        'tag': 'div',
+        'style': {'display': 'flex', 'flex-direction': 'column', 'width': '120px', 'height': '80px'},
+        'children': [
+          {
+            'id': 'item',
+            'tag': 'div',
+            'slotLoop': {'var': 'i', 'count': '2'},
+            'slotExpr': 'SizedBox(key: ValueKey(i))',
+            'style': {'display': 'block', 'height': '100%'},
+          },
+        ],
+      });
+      expect(fullHeightLoop, contains('for (var i = 0; i < 2; i++)'));
+      expect(fullHeightLoop, contains('ValueKey(i)'));
+
+      final growingLoop = _emit({
+        'id': 'root',
+        'tag': 'div',
+        'style': {'display': 'flex', 'flex-direction': 'column', 'width': '120px', 'height': '80px'},
+        'children': [
+          {
+            'id': 'item',
+            'tag': 'div',
+            'slotLoop': {'var': 'i', 'count': '2'},
+            'slotExpr': 'SizedBox(key: ValueKey(i))',
+            'style': {'display': 'block', 'flex-grow': '1', 'flex-basis': '0%'},
+            'text': {'font-size': '14px', 'line-height': '20px', 'color': 'rgb(0, 0, 0)'},
+            'children': [
+              {'text': 'Fallback'},
+            ],
+          },
+        ],
+      });
+      expect(growingLoop, contains('for (var i = 0; i < 2; i++)'));
+      expect(growingLoop, contains('ValueKey(i)'));
+    });
+
+    test('percentage rows retain FlexLine when capped, flex-shrunk, fluid-narrow, or cross-axis max-height constrained', () {
+      // 300px row capped by max-width: 100px with two 45% + 20px gap must NOT hardcode 135px cells.
+      final capped = _emit({
+        'id': 'root',
+        'tag': 'div',
+        'style': {'display': 'block', 'width': '360px'},
+        'children': [
+          {
+            'id': 'row',
+            'tag': 'div',
+            'style': {
+              'display': 'flex',
+              'width': '300px',
+              'max-width': '100px',
+              'height': '20px',
+              'column-gap': '20px',
+            },
+            'children': [
+              {'id': 'a', 'tag': 'div', 'style': {'display': 'block', 'width': '45%', 'height': '20px'}},
+              {'id': 'b', 'tag': 'div', 'style': {'display': 'block', 'width': '45%', 'height': '20px'}},
+            ],
+          },
+        ],
+      });
+      expect(capped, contains('FlexLine('));
+      expect(capped, isNot(contains('width: 135')));
+
+      // 300px row flex-shrunk inside 100px flex row must NOT hardcode 135px cells.
+      final flexShrunk = _emit({
+        'id': 'root',
+        'tag': 'div',
+        'style': {'display': 'block', 'width': '360px'},
+        'children': [
+          {
+            'id': 'outer',
+            'tag': 'div',
+            'style': {'display': 'flex', 'width': '100px'},
+            'children': [
+              {
+                'id': 'row',
+                'tag': 'div',
+                'style': {'display': 'flex', 'width': '300px', 'height': '20px', 'column-gap': '20px'},
+                'children': [
+                  {'id': 'a', 'tag': 'div', 'style': {'display': 'block', 'width': '45%', 'height': '20px'}},
+                  {'id': 'b', 'tag': 'div', 'style': {'display': 'block', 'width': '45%', 'height': '20px'}},
+                ],
+              },
+            ],
+          },
+        ],
+      });
+      expect(flexShrunk, contains('FlexLine('));
+      expect(flexShrunk, isNot(contains('width: 135')));
+
+      // Fluid 25% row with two 45% + 20px gap must retain FlexLine.
+      final fluid25 = _emit({
+        'id': 'root',
+        'tag': 'div',
+        'style': {'display': 'block'},
+        'children': [
+          {
+            'id': 'row',
+            'tag': 'div',
+            'style': {'display': 'flex', 'width': '25%', 'height': '20px', 'column-gap': '20px'},
+            'children': [
+              {'id': 'a', 'tag': 'div', 'style': {'display': 'block', 'width': '45%', 'height': '20px'}},
+              {'id': 'b', 'tag': 'div', 'style': {'display': 'block', 'width': '45%', 'height': '20px'}},
+            ],
+          },
+        ],
+      });
+      expect(fluid25, contains('FlexLine('));
+
+      // 200x40 row with two 50% children where one has max-height: 10px must retain FlexLine.
+      final maxHeightChild = _emit({
+        'id': 'root',
+        'tag': 'div',
+        'style': {'display': 'block', 'width': '300px'},
+        'children': [
+          {
+            'id': 'row',
+            'tag': 'div',
+            'style': {'display': 'flex', 'width': '200px', 'height': '40px', 'align-items': 'stretch'},
+            'children': [
+              {
+                'id': 'a',
+                'tag': 'div',
+                'style': {'display': 'block', 'width': '50%', 'max-height': '10px', 'background-color': 'rgb(10, 10, 10)'},
+              },
+              {
+                'id': 'b',
+                'tag': 'div',
+                'style': {'display': 'block', 'width': '50%', 'background-color': 'rgb(20, 20, 20)'},
+              },
+            ],
+          },
+        ],
+      });
+      expect(maxHeightChild, contains('FlexLine('));
+    });
+
+    test('partial flex-grow with content (default min-height: auto) retains FlexLine instead of OverflowBox exit', () {
+      final colPartialContent = _emit({
+        'id': 'root',
+        'tag': 'div',
+        'style': {'display': 'block', 'width': '200px'},
+        'children': [
+          {
+            'id': 'col',
+            'tag': 'div',
+            'style': {'display': 'flex', 'flex-direction': 'column', 'width': '120px', 'height': '200px'},
+            'children': [
+              {
+                'id': 'a',
+                'tag': 'div',
+                'style': {
+                  'display': 'block',
+                  'flex-grow': '0.5',
+                  'flex-shrink': '1',
+                  'flex-basis': '0%',
+                  'background-color': 'rgb(10, 10, 10)',
+                },
+                'text': {'font-size': '14px', 'line-height': '20px', 'color': 'rgb(255, 255, 255)'},
+                'children': [
+                  {'text': 'Half'},
+                ],
+              },
+            ],
+          },
+        ],
+      });
+      expect(colPartialContent, contains('FlexLine('));
+      expect(colPartialContent, contains('grow: 0.5'));
+      expect(colPartialContent, isNot(contains('maxHeight: double.infinity')));
+    });
   });
 }
