@@ -505,12 +505,40 @@ extension _RepeatLoops on Emitter {
           );
         case ListX l:
           final expandedItems = <String>[];
+          void emitForBody(X body, Map<String, String>? bodyEnv) {
+            final localMemo = identical(bodyEnv, envVal) ? activeMemo : Map<X, String>.identity();
+            if (body is ListX && body is! MapX) {
+              for (final part in body.items) {
+                expandedItems.add(
+                  eval(
+                    part,
+                    substVal: substVal,
+                    envVal: bodyEnv,
+                    owners: owners,
+                    renames: renames,
+                    localMemo: localMemo,
+                  ),
+                );
+              }
+            } else {
+              expandedItems.add(
+                eval(
+                  body,
+                  substVal: substVal,
+                  envVal: bodyEnv,
+                  owners: owners,
+                  renames: renames,
+                  localMemo: localMemo,
+                ),
+              );
+            }
+          }
+
           for (final item in l.items) {
             if (item is ForX) {
               if (item.count != null) {
-                final k = rec(item.body);
                 for (var i = 0; i < item.count!; i++) {
-                  expandedItems.add(k);
+                  emitForBody(item.body, envVal);
                 }
               } else {
                 List<X>? rows;
@@ -531,16 +559,7 @@ extension _RepeatLoops on Emitter {
                     } else {
                       nextEnv[item.binder] = rec(row);
                     }
-                    expandedItems.add(
-                      eval(
-                        item.body,
-                        substVal: substVal,
-                        envVal: nextEnv,
-                        owners: owners,
-                        renames: renames,
-                        localMemo: Map<X, String>.identity(),
-                      ),
-                    );
+                    emitForBody(item.body, nextEnv);
                   }
                 }
               }
@@ -1424,7 +1443,7 @@ extension _RepeatLoops on Emitter {
     final wCount = Emitter._widgets(first);
     if (len < 3 && !(len >= 2 && wCount >= 4)) return null;
 
-    const scalarTypes = {'String', 'Color', 'TextStyle', 'bool', 'double', 'int', 'Size'};
+    const scalarTypes = {'String', 'Color', 'TextStyle', 'bool', 'double', 'int', 'Size', 'IconData', 'EdgeInsets'};
     final subst = enclosingDef != null && enclosingDef.subst.isNotEmpty ? enclosingDef.subst : null;
     final owners = enclosingDef != null && enclosingDef.owners.isNotEmpty ? enclosingDef.owners : null;
     final differ = <int>[];
@@ -1439,6 +1458,10 @@ extension _RepeatLoops on Emitter {
       if (!touches(first, {l0.x: const Param('_')})) return null;
       differ.add(k);
     }
+    if (differ.length > _maxExtractedParams) return null;
+    // Never fold bare 1-widget leaves (e.g. standalone `Text`s with differing
+    // text + TextStyle) into bloated multi-column record loops.
+    if (differ.length >= 2 && _uiWidgetCount(first) < 2) return null;
 
     final original = items.sublist(start, j);
 

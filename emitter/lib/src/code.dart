@@ -863,12 +863,40 @@ class Call extends X {
   @override
   String render(bool inConst) => renderTyped(inConst, null);
 
+  static bool _hasActiveSubst(X x) {
+    final sub = X.subst;
+    if (sub == null || sub.isEmpty) return false;
+    bool hit(X n) {
+      if (sub.containsKey(n)) return true;
+      return switch (n) {
+        Tok t => hit(t.value),
+        Named nm => hit(nm.inner),
+        Ref r => hit(r.call ?? r.body),
+        Sel s => hit(s.flag) || hit(s.on) || hit(s.off),
+        Call c => c.pos.any(hit) || c.named.values.any(hit),
+        ListX l => l.items.any(hit),
+        RecordX r => r.fields.any((f) => hit(f.$2)),
+        Fn f => hit(f.body),
+        Then t => hit(t.target),
+        Pick p => p.runs.any((r) => hit(r.$2)),
+        Cond c => hit(c.item),
+        ForX f => (f.data != null && hit(f.data!)) || hit(f.body),
+        _ => false,
+      };
+    }
+
+    return hit(x);
+  }
+
   String renderTyped(bool inConst, String? expectedType) {
     if (X.subst?[this] case final p?) return p.render(inConst);
     if (name == paletteColorCall) {
       final cssVar = (pos[0] as Lit).code;
       final sv = ScreenVars.active;
-      if (sv != null && sv.themedColors.containsKey(cssVar)) {
+      if (sv != null &&
+          sv.themedColors.containsKey(cssVar) &&
+          !_hasActiveSubst(pos[1]) &&
+          !_hasActiveSubst(pos[2])) {
         return sv.referThemed(cssVar, inStyles: ScreenVars.inStylesFile);
       }
       final armType = _isNullExpr(pos[1]) || _isNullExpr(pos[2]) ? null : expectedType;

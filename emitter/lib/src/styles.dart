@@ -269,7 +269,7 @@ class SharedStyleSheet {
 /// Pure AST rewriter: leaves the emitter's lowered `_tree` and `_defs`
 /// untouched so whole-tree verification and repeated renders stay pure.
 class _StyleSheet {
-  _StyleSheet(this._emitter, {this.sharedStyles}) {
+  _StyleSheet(this._emitter, {this.sharedStyles, this.sharedOnly = false, this.recordScreenIds}) {
     _taken.addAll(_reservedStyleNames);
     // Reserve every name declared in tokens.dart so local declarations in
     // `<screen>_styles.dart` never shadow imported design tokens.
@@ -284,6 +284,12 @@ class _StyleSheet {
 
   final Emitter _emitter;
   final SharedStyleSheet? sharedStyles;
+
+  /// When true (rendering cross-screen components into `components.dart`),
+  /// never emit screen-local declarations: record into [sharedStyles] under
+  /// [recordScreenIds] before freeze, and rewrite only when promoted.
+  final bool sharedOnly;
+  final List<String>? recordScreenIds;
 
   final Set<String> _taken = {};
   final Map<String, String> _constByCode = {};
@@ -742,18 +748,26 @@ class _StyleSheet {
     if (expr.contains('$screenTokens.') ||
         expr.contains('$screenColors.') ||
         expr.contains('_Tokens.') ||
-        expr.contains('_Colors.')) {
+        expr.contains('_Colors.') ||
+        RegExp(r'\b_(?:svg|img)\d+\b').hasMatch(expr)) {
       return false;
     }
-    for (final local in [..._constByCode.values, ..._timingAliases.values, ..._svgAliases.values, ..._imgAliases.values]) {
+    for (final local in [
+      ..._constByCode.values,
+      ..._timingAliases.values,
+      for (final e in _svgAliases.entries)
+        if (!_sharedSvgLocalKeys.contains(e.key)) e.value,
+      ..._imgAliases.values,
+    ]) {
       if (RegExp('\\b${RegExp.escape(local)}\\b').hasMatch(expr)) return false;
     }
     return true;
   }
 
-  /// Hoists a pure constant expression [val] into `<screen>_styles.dart` and
-  /// returns its identifier (without `styles.` prefix).
-  String _hoistConst(
+  /// Hoists a pure constant expression [val] into `<screen>_styles.dart` (or
+  /// `shared_styles.dart` when [sharedOnly] is true) and returns its identifier
+  /// (without `styles.` prefix), or null when [sharedOnly] declines hoisting.
+  String? _hoistConst(
     String kind,
     String ctx,
     X val, {
@@ -782,12 +796,21 @@ class _StyleSheet {
     if (shared != null) {
       if (!shared.frozen) {
         if (_isShareableConstExpr(rendered)) {
-          shared.recordConst(_emitter.page.id, key, rendered, explicitType, _styleBaseName(kind, ctx, val), localTokens);
+          final screens = recordScreenIds ?? [_emitter.page.id];
+          final suggested = _styleBaseName(kind, ctx, val);
+          for (final sid in screens) {
+            shared.recordConst(sid, key, rendered, explicitType, suggested, localTokens);
+          }
         }
+        if (sharedOnly) return null;
       } else if (shared.promotedConst(key) case final sharedName?) {
         _usedSharedStyles.add(sharedName);
         return sharedName;
+      } else if (sharedOnly) {
+        return null;
       }
+    } else if (sharedOnly) {
+      return null;
     }
     usedTokens.addAll(localTokens);
     return _constByCode.putIfAbsent(key, () {
@@ -803,8 +826,10 @@ class _StyleSheet {
 
   /// Hoists a context-dependent style expression [val] into a top-level
   /// function `<returnType> <name>(BuildContext context[, String owner...])` in
-  /// `<screen>_styles.dart` and returns its identifier (without `styles.`).
-  String _hoistFn(
+  /// `<screen>_styles.dart` (or `shared_styles.dart` when [sharedOnly] is true)
+  /// and returns its identifier (without `styles.`), or null when [sharedOnly]
+  /// declines hoisting.
+  String? _hoistFn(
     String kind,
     String ctx,
     X val,
@@ -860,21 +885,30 @@ class _StyleSheet {
         if (!readsCssState &&
             _isShareableConstExpr(full) &&
             !_fnByKey.values.any((local) => RegExp('\\b${RegExp.escape(local)}\\b').hasMatch(full))) {
-          shared.recordFn(
-            _emitter.page.id,
-            key,
-            returnType,
-            sigParams,
-            locals,
-            body,
-            _styleBaseName(kind, ctx, val),
-            localTokens,
-          );
+          final screens = recordScreenIds ?? [_emitter.page.id];
+          final suggested = _styleBaseName(kind, ctx, val);
+          for (final sid in screens) {
+            shared.recordFn(
+              sid,
+              key,
+              returnType,
+              sigParams,
+              locals,
+              body,
+              suggested,
+              localTokens,
+            );
+          }
         }
+        if (sharedOnly) return null;
       } else if (shared.promotedFn(key) case final sharedName?) {
         _usedSharedStyles.add(sharedName);
         return sharedName;
+      } else if (sharedOnly) {
+        return null;
       }
+    } else if (sharedOnly) {
+      return null;
     }
     usedTokens.addAll(localTokens);
     return _fnByKey.putIfAbsent(key, () {
@@ -976,13 +1010,21 @@ class _StyleSheet {
         if (_svgAliases[l.code] case final name?) {
           if (_sharedSvgLocalKeys.contains(l.code)) {
             _usedSharedStyles.add(name);
+            return Lit(ref(name), k: true);
+          } else if (sharedOnly) {
+            if (_svgRawByLocal[l.code] case final rawSvg?) {
+              for (final sid in (recordScreenIds ?? [_emitter.page.id])) {
+                sharedStyles?.recordSvg(sid, rawSvg);
+              }
+            }
+            return l;
           } else {
             _usedSvgs.add(l.code);
             if (_svgRawByLocal[l.code] case final rawSvg?) {
               sharedStyles?.recordSvg(_emitter.page.id, rawSvg);
             }
+            return Lit(ref(name), k: true);
           }
-          return Lit(ref(name), k: true);
         }
         if (_imgAliases[l.code] case final name?) return Lit(ref(name), k: false);
         if (_timingAliases[l.code] case final name?) return Lit(ref(name), k: true);
@@ -1052,11 +1094,15 @@ class _StyleSheet {
         return TypedListX(l.elementType, [for (final item in l.items) rec(item)]);
       case ListX l:
         if (_fontFeaturePresetOf(l) case final presetKey?) {
-          sharedStyles?.recordFeaturePreset(_emitter.page.id, presetKey);
+          final screens = recordScreenIds ?? [_emitter.page.id];
+          for (final sid in screens) {
+            sharedStyles?.recordFeaturePreset(sid, presetKey);
+          }
           if (sharedStyles?.promotedFeaturePreset(presetKey) case final sharedName?) {
             _usedSharedStyles.add(sharedName);
             return Lit(insideStyles ? sharedName : 'styles.$sharedName', k: true);
           }
+          if (sharedOnly) return ListX([for (final item in l.items) rec(item)]);
           final name = _featurePresetNames.putIfAbsent(presetKey, () => _claim(presetKey));
           return Lit(insideStyles ? name : 'styles.$name', k: true);
         }
@@ -1108,7 +1154,7 @@ class _StyleSheet {
           inner,
           renames: renames,
         );
-        return Lit(insideStyles ? name : 'styles.$name', k: true);
+        if (name != null) return Lit(insideStyles ? name : 'styles.$name', k: true);
       }
     }
     return rewrite(val, ctx: ctx, subst: subst, owners: owners, renames: renames, insideStyles: insideStyles);
@@ -1147,7 +1193,7 @@ class _StyleSheet {
           insideStyles: true,
         );
         final name = _hoistConst(innerKind, ctx, inner, renames: renames);
-        return Lit(name, k: true);
+        if (name != null) return Lit(name, k: true);
       }
     }
 
@@ -1187,8 +1233,10 @@ class _StyleSheet {
         final inner = rewrite(p, ctx: callCtx, subst: subst, owners: owners, renames: renames, insideStyles: true);
         if (!inner.k && !_containsNull(inner)) {
           final name = _hoistFn('svg', callCtx, inner, 'String', renames: renames);
-          newPos.add(Lit('styles.$name(context)', k: false));
-          continue;
+          if (name != null) {
+            newPos.add(Lit('styles.$name(context)', k: false));
+            continue;
+          }
         }
       }
       newPos.add(rewrite(p, ctx: callCtx, subst: subst, owners: owners, renames: renames, insideStyles: insideStyles));
@@ -1203,7 +1251,9 @@ class _StyleSheet {
           slot = ('filter', 'ColorFilter', false);
         }
       }
-      if (slot == null && !insideStyles && c.name.startsWith('_')) {
+      if (slot == null &&
+          !insideStyles &&
+          (c.name.startsWith('_') || _emitter._isPromotedComponent(c.name))) {
         slot = _inferredValueSlot(e.value);
       }
       if (slot != null && !insideStyles) {
@@ -1239,8 +1289,10 @@ class _StyleSheet {
         );
         if (inner.k && !_isTrivialStyle(inner)) {
           final name = _hoistConst(slot.$1, callCtx, inner, renames: renames);
-          newNamed[e.key] = Lit(ref(name), k: true);
-          continue;
+          if (name != null) {
+            newNamed[e.key] = Lit(ref(name), k: true);
+            continue;
+          }
         }
       }
       newNamed[e.key] = rewrite(
@@ -1491,6 +1543,7 @@ class _StyleSheet {
       if (_isTrivialStyle(inner) || !inner.k) return null;
       final explicitType = kind == 'motion' ? '<String, Timing>' : null;
       final name = _hoistConst(kind, ctx, inner, explicitType: explicitType, renames: renames);
+      if (name == null) return null;
       return Lit('styles.$name', k: true);
     }
     // Dynamic style (`context.isDark`, `context.state`, `context.stateOf`, `Pick`, `context.keyframes`).
@@ -1502,6 +1555,7 @@ class _StyleSheet {
     if (_isTrivialStyle(inner)) return null;
     if (ownerParams.isEmpty && inner.k) {
       final name = _hoistConst(kind, ctx, inner, renames: renames);
+      if (name == null) return null;
       return Lit('styles.$name', k: true);
     }
     var type = returnType;
@@ -1510,6 +1564,7 @@ class _StyleSheet {
     }
     if (hasNull) type = '$type?';
     final name = _hoistFn(kind, ctx, inner, type, ownerParams: ownerParams, owners: owners, renames: renames);
+    if (name == null) return null;
     final callArgs = ['context', ...ownerParams].join(', ');
     return Lit('styles.$name($callArgs)', k: false);
   }

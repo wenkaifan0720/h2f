@@ -2,9 +2,12 @@
 /// (`components.dart`), emitted when `emitPages` lowers `>= 2` pages together.
 library;
 
-import 'defaults.dart' show usesCssBoxCode, usesFormControlCode;
+import 'code.dart' show str;
+import 'defaults.dart' show stripDartStringsAndComments, usesCssBoxCode;
 import 'layout_paths.dart';
 import 'names.dart';
+import 'placeholders.dart' show placeholderNames;
+import 'sdk_names.dart' show flutterSdkPublicNames;
 
 /// Top-level helper names reserved for `components.dart` when shared across pages.
 const sharedComponentHelperNames = {
@@ -14,6 +17,74 @@ const sharedComponentHelperNames = {
   'KeyframeDriver',
   'unfocus',
 };
+
+/// Whole-word detectors for generated h2f runtime widgets/helpers (applied to
+/// comment/string-stripped Dart code so CSS-derived component names like
+/// `PromoHtmlLink` or `CustomHtmlTextInput` never false-match).
+final routeScopeGoRx = RegExp(r'(?<![.\w])RouteScope\.go\s*\(');
+final htmlRequestRuntimeRx = RegExp(r'(?<![.\w])(?:HtmlLink\s*\(|HtmlAnchorTarget\s*\(|HtmlRequestScope\.)');
+final htmlSelectCallRx = RegExp(r'(?<![.\w])HtmlSelect\s*\(');
+final htmlFormControlCallRx = RegExp(
+  r'(?<![.\w])(?:HtmlTextInput|HtmlRangeInput|HtmlSelect|HtmlSelectValue|HtmlCheckbox|HtmlRadio|HtmlDatePickerIcon|HtmlDateField)\s*\(',
+);
+
+/// Returns true iff [src] contains an actual unescaped Dart string interpolation
+/// referencing `_wordJoiner` (`${_wordJoiner}` or `$_wordJoiner`) inside a
+/// non-raw string literal (ignoring comments, raw strings, and escaped `\$`).
+bool usesWordJoinerInterpolation(String src) {
+  final n = src.length;
+  var i = 0;
+  while (i < n) {
+    final c = src[i];
+    // Skip line comments.
+    if (c == '/' && i + 1 < n && src[i + 1] == '/') {
+      i += 2;
+      while (i < n && src[i] != '\n') {
+        i++;
+      }
+      continue;
+    }
+    // Skip block comments.
+    if (c == '/' && i + 1 < n && src[i + 1] == '*') {
+      i += 2;
+      while (i + 1 < n && !(src[i] == '*' && src[i + 1] == '/')) {
+        i++;
+      }
+      i += 2;
+      continue;
+    }
+    // Check raw vs non-raw string literal.
+    final isRaw = c == 'r' && i + 1 < n && (src[i + 1] == "'" || src[i + 1] == '"');
+    if (isRaw || c == "'" || c == '"') {
+      if (isRaw) i++;
+      final q = src[i];
+      final triple = i + 2 < n && src[i + 1] == q && src[i + 2] == q;
+      final delim = triple ? '$q$q$q' : q;
+      i += delim.length;
+      while (i < n) {
+        if (!isRaw && src[i] == '\\') {
+          i += 2;
+          continue;
+        }
+        if (src.startsWith(delim, i)) {
+          i += delim.length;
+          break;
+        }
+        if (!isRaw && src[i] == r'$') {
+          if (src.startsWith(r'${_wordJoiner}', i)) return true;
+          if (src.startsWith(r'$_wordJoiner', i)) {
+            final after = i + r'$_wordJoiner'.length;
+            if (after >= n || !RegExp(r'[A-Za-z0-9_]').hasMatch(src[after])) return true;
+          }
+        }
+        i++;
+      }
+      continue;
+    }
+    i++;
+  }
+  return false;
+}
 
 /// How a screen-local private widget maps to a promoted public widget in
 /// `components.dart`, including any screen-local style tear-off / const args
@@ -29,7 +100,7 @@ class PromotedComponentRef {
 /// and recurring interaction helpers across `>= 2` pages in a multi-page
 /// conversion and emits them once in `lib/src/components.dart`.
 class SharedComponents {
-  SharedComponents({required this.sharedStyleNames, this.tokenNames = const {}});
+  SharedComponents({required this.sharedStyleNames, this.tokenNames = const {}, this.webLinks = false});
 
   /// Identifiers exported by `shared_styles.dart` (safe to reference via `styles.<name>`).
   final Set<String> sharedStyleNames;
@@ -37,6 +108,14 @@ class SharedComponents {
   /// Identifiers declared in `tokens.dart` so `components.dart` imports `tokens.dart`
   /// whenever any promoted component references a token or breakpoint.
   final Set<String> tokenNames;
+
+  /// Whether the conversion runs in web-links mode (`html_request.dart` hosts
+  /// form controls and `HtmlSelect` popups instead of `form_controls.dart`).
+  final bool webLinks;
+
+  /// Package-wide runtime selection for form controls inside `components.dart`,
+  /// ensuring screens and promoted components always share the same runtime.
+  bool useRequestRuntimeForForms = false;
 
   bool frozen = false;
 
@@ -63,9 +142,86 @@ class SharedComponents {
   final Map<String, Map<String, PromotedComponentRef>> _screenMap = {};
 
   /// Promoted public widget declarations, ordered deterministically.
-  final List<({String name, String decl, bool usesNavigation, bool usesRequests})> _promoted = [];
+  final List<({String name, String decl})> _promoted = [];
   final Map<String, bool> _navByName = {};
   final Map<String, bool> _reqByName = {};
+  final Map<String, bool> _formsByName = {};
+  final Map<String, bool> _selectByName = {};
+
+  /// Private raw SVG constants owned directly by `components.dart` when
+  /// `splitStyles: false` and a cross-screen AST component has invariant SVGs.
+  final Map<String, String> _privateSvgs = {};
+
+  Set<String> get publicNames => _navByName.keys.toSet();
+  bool hasPublicComponent(String name) => _navByName.containsKey(name);
+  bool get anyComponentUsesRequests => _reqByName.values.any((v) => v);
+
+  static ({bool nav, bool req, bool forms, bool select}) _directRequirements(String decl) {
+    final codeOnly = stripDartStringsAndComments(decl);
+    final nav = routeScopeGoRx.hasMatch(codeOnly);
+    final req = htmlRequestRuntimeRx.hasMatch(codeOnly);
+    final select = htmlSelectCallRx.hasMatch(codeOnly);
+    final forms = select || htmlFormControlCallRx.hasMatch(codeOnly);
+    return (nav: nav, req: req, forms: forms, select: select);
+  }
+
+  /// Registers an already-rendered cross-screen AST component directly in `components.dart`.
+  void addPublicComponent(String pubName, String decl) {
+    if (_navByName.containsKey(pubName)) return;
+    final reqs = _directRequirements(decl);
+    _promoted.add((name: pubName, decl: decl));
+    _navByName[pubName] = reqs.nav;
+    _reqByName[pubName] = reqs.req;
+    _formsByName[pubName] = reqs.forms;
+    _selectByName[pubName] = reqs.select;
+  }
+
+  /// Propagates navigation, request, and form/popup runtime requirements
+  /// transitively across nested promoted components in `components.dart`.
+  void _computeTransitiveRequirements() {
+    if (_promoted.length <= 1) return;
+    final names = [for (final p in _promoted) p.name];
+    final refsByComp = <String, List<String>>{};
+    for (final p in _promoted) {
+      final code = stripDartStringsAndComments(p.decl);
+      refsByComp[p.name] = [
+        for (final other in names)
+          if (other != p.name && RegExp('\\b${RegExp.escape(other)}\\b').hasMatch(code)) other,
+      ];
+    }
+    var changed = true;
+    while (changed) {
+      changed = false;
+      for (final p in _promoted) {
+        final self = p.name;
+        for (final callee in refsByComp[self]!) {
+          if ((_navByName[callee] ?? false) && !(_navByName[self] ?? false)) {
+            _navByName[self] = true;
+            changed = true;
+          }
+          if ((_reqByName[callee] ?? false) && !(_reqByName[self] ?? false)) {
+            _reqByName[self] = true;
+            changed = true;
+          }
+          if ((_formsByName[callee] ?? false) && !(_formsByName[self] ?? false)) {
+            _formsByName[self] = true;
+            changed = true;
+          }
+          if ((_selectByName[callee] ?? false) && !(_selectByName[self] ?? false)) {
+            _selectByName[self] = true;
+            changed = true;
+          }
+        }
+      }
+    }
+  }
+
+  /// Registers a private SVG string constant inside `components.dart` (used when
+  /// `splitStyles: false`) and returns its identifier (`_compSvgN`).
+  String addPrivateSvg(String markup) =>
+      _privateSvgs.putIfAbsent(markup, () => '_compSvg${_privateSvgs.length}');
+
+  static String _rawLiteral(String s) => s.contains("'''") || s.endsWith("'") ? str(s) : "r'''$s'''";
 
   static final _classDeclRx = RegExp(
     r'^((?:///[^\n]*\n)*)class\s+(_[A-Za-z][A-Za-z0-9]*)\s+extends\s+(StatelessWidget|StatefulWidget)\b',
@@ -104,7 +260,6 @@ class SharedComponents {
     if (decl.contains('_state.') ||
         decl.contains('StateScope.of(') ||
         decl.contains('StateController') ||
-        decl.contains('_wordJoiner') ||
         decl.contains('_unfocus(') ||
         decl.contains('_Interact(') ||
         decl.contains('_FocusWithin(') ||
@@ -152,6 +307,8 @@ class SharedComponents {
     if (base.endsWith('ColorFilter')) return ('ColorFilter', 'colorFilter');
     if (base.endsWith('Duration')) return ('Duration', 'duration');
     if (base.endsWith('Curve')) return ('Curve', 'curve');
+    if (base.endsWith('Svg')) return ('String', 'svg');
+    if (base.endsWith('Strut')) return ('StrutStyle', 'strutStyle');
     return null;
   }
 
@@ -241,14 +398,67 @@ class SharedComponents {
     return constDepths.isNotEmpty;
   }
 
+  static int _ctorParamCount(String decl, String className) {
+    final cleaned = stripDartStringsAndComments(decl);
+    final m = RegExp('(?:const\\s+)?${RegExp.escape(className)}\\s*\\(([^)]*)\\)').firstMatch(cleaned);
+    if (m == null) return 0;
+    final raw = m[1]!.replaceAll('{', '').replaceAll('}', '').replaceAll('[', '').replaceAll(']', '');
+    var count = 0;
+    for (final part in raw.split(',')) {
+      final p = part.trim();
+      if (p.isEmpty) continue;
+      if (p.contains('super.key') || RegExp(r'\bkey\b').hasMatch(p)) continue;
+      count++;
+    }
+    return count;
+  }
+
+  /// Inherited `Widget`/`StatelessWidget`/`StatefulWidget`/`State`/`Object`
+  /// member names that a lifted parameter field must never collide with.
+  static const _reservedFieldMembers = {
+    'activate',
+    'build',
+    'canUpdate',
+    'child',
+    'children',
+    'context',
+    'createElement',
+    'createState',
+    'deactivate',
+    'debugDescribeChildren',
+    'debugFillProperties',
+    'didChangeDependencies',
+    'didUpdateWidget',
+    'dispose',
+    'hashCode',
+    'initState',
+    'key',
+    'mounted',
+    'noSuchMethod',
+    'reassemble',
+    'runtimeType',
+    'setState',
+    'styles',
+    'toDiagnosticsNode',
+    'toString',
+    'toStringDeep',
+    'toStringShallow',
+    'toStringShort',
+    'widget',
+  };
+
   /// Normalizes screen-local `styles.*` references in a `StatelessWidget` [decl]
-  /// into typed `__EXTRA_k__` slots (`<= 4` distinct slots) whose call-site
-  /// values are `const`-safe top-level style references or function tear-offs.
+  /// into typed `__EXTRA_k__` slots (`<= 4` distinct slots, `<= 5` total params)
+  /// whose call-site values are `const`-safe top-level style references or
+  /// function tear-offs.
   ({String decl, List<({String fieldType, String paramSeed, String callExpr})> slots})? _extractLocalStyleSlots(
     String decl,
+    String localName,
     Set<String> nullableStyleNames, {
     required bool isStateful,
   }) {
+    final existingParams = _ctorParamCount(decl, localName);
+    if (existingParams > 5) return null;
     final matches = _stylesRefRx.allMatches(decl).toList();
     final localMatches = <RegExpMatch>[];
     for (final m in matches) {
@@ -276,7 +486,7 @@ class SharedComponents {
       final key = '$ident|$hasCall';
       var idx = slotByKey[key];
       if (idx == null) {
-        if (slots.length >= 4) return null;
+        if (slots.length >= 4 || existingParams + slots.length >= 5) return null;
         idx = slots.length;
         slotByKey[key] = idx;
         slots.add((fieldType: fieldType, paramSeed: seed, callExpr: 'styles.$ident'));
@@ -321,39 +531,8 @@ class SharedComponents {
     return out;
   }
 
-  static String _stripStringsAndComments(String src) {
-    final buf = StringBuffer();
-    String? quote;
-    for (var i = 0; i < src.length; i++) {
-      final ch = src[i];
-      if (quote != null) {
-        if (ch == '\\' && i + 1 < src.length) {
-          i++;
-        } else if (ch == quote) {
-          quote = null;
-        }
-        buf.write(' ');
-        continue;
-      }
-      if (ch == '/' && i + 1 < src.length && src[i + 1] == '/') {
-        while (i < src.length && src[i] != '\n') {
-          i++;
-        }
-        buf.write('\n');
-        continue;
-      }
-      if (ch == "'" || ch == '"') {
-        quote = ch;
-        buf.write(' ');
-        continue;
-      }
-      buf.write(ch);
-    }
-    return buf.toString();
-  }
-
   static bool _hasOnlyOwnPrivateRefs(String decl, String localName, {required bool isStateful}) {
-    final code = _stripStringsAndComments(decl);
+    final code = stripDartStringsAndComments(decl);
     final allowedPrivate = <String>{localName, if (isStateful) '${localName}State'};
     for (final m in _privateClassRefRx.allMatches(code)) {
       if (!allowedPrivate.contains(m[1]!)) return false;
@@ -404,7 +583,7 @@ class SharedComponents {
           decl = rewriteCallSites(decl, promotedForScreen);
         }
         if (!_hasOnlyOwnPrivateRefs(decl, c.localName, isStateful: c.isStateful)) continue;
-        final extracted = _extractLocalStyleSlots(decl, c.nullableStyleNames, isStateful: c.isStateful);
+        final extracted = _extractLocalStyleSlots(decl, c.localName, c.nullableStyleNames, isStateful: c.isStateful);
         if (extracted == null) continue;
         final norm = _normalizeDecl(extracted.decl, c.localName, isStateful: c.isStateful);
         final slotTypes = [for (final s in extracted.slots) s.fieldType];
@@ -415,11 +594,16 @@ class SharedComponents {
           localName: c.localName,
           callExprs: [for (final s in extracted.slots) s.callExpr],
         ));
+        final rawSuggested = c.localName.substring(1);
+        final strippedSuggested = rawSuggested.replaceFirst(RegExp(r'\d+$'), '');
+        final suggested = strippedSuggested.isNotEmpty && RegExp(r'^[A-Z]').hasMatch(strippedSuggested)
+            ? strippedSuggested
+            : rawSuggested;
         keyInfo.putIfAbsent(
           key,
           () => (
             norm: norm,
-            suggestedName: c.localName.substring(1),
+            suggestedName: suggested,
             slotDefs: [for (final s in extracted.slots) (fieldType: s.fieldType, paramSeed: s.paramSeed)],
           ),
         );
@@ -430,7 +614,11 @@ class SharedComponents {
         if (screens.length < 2) continue;
         promotedAny = true;
         final info = keyInfo[key]!;
-        final pubName = names.claim(info.suggestedName, alternative: '${info.suggestedName}Widget');
+        final pubName = names.claim(
+          info.suggestedName,
+          alternative: '${info.suggestedName}Widget',
+          avoid: flutterSdkPublicNames,
+        );
         var pubDecl = info.norm
             .replaceAll('__COMP_STATE__', '_${pubName}State')
             .replaceAll('__COMP__', pubName);
@@ -438,7 +626,10 @@ class SharedComponents {
         // Claim collision-free parameter names for any lifted screen-local style slots.
         final paramNames = <String>[];
         if (info.slotDefs.isNotEmpty) {
-          final usedIdents = {for (final m in RegExp(r'\b([A-Za-z_]\w*)\b').allMatches(pubDecl)) m[1]!};
+          final usedIdents = {
+            ..._reservedFieldMembers,
+            for (final m in RegExp(r'\b([A-Za-z_]\w*)\b').allMatches(pubDecl)) m[1]!,
+          };
           for (var i = 0; i < info.slotDefs.length; i++) {
             final seed = info.slotDefs[i].paramSeed;
             var cand = seed;
@@ -477,12 +668,12 @@ class SharedComponents {
           pubDecl = pubDecl.replaceFirstMapped(ctorStmtRx, (m) => '${m[1]}\n\n$extraFields');
         }
 
-        final usesNav = pubDecl.contains('RouteScope.go(');
-        final usesReq =
-            pubDecl.contains('HtmlLink(') || pubDecl.contains('HtmlAnchorTarget(') || pubDecl.contains('HtmlRequestScope.');
-        _promoted.add((name: pubName, decl: pubDecl, usesNavigation: usesNav, usesRequests: usesReq));
-        _navByName[pubName] = usesNav;
-        _reqByName[pubName] = usesReq;
+        final reqs = _directRequirements(pubDecl);
+        _promoted.add((name: pubName, decl: pubDecl));
+        _navByName[pubName] = reqs.nav;
+        _reqByName[pubName] = reqs.req;
+        _formsByName[pubName] = reqs.forms;
+        _selectByName[pubName] = reqs.select;
         for (final site in sitesByKey[key]!) {
           final extraArgs = [
             for (var i = 0; i < paramNames.length; i++) (paramNames[i], site.callExprs[i]),
@@ -496,6 +687,7 @@ class SharedComponents {
           if (!(_screenMap[c.screenId]?.containsKey(c.localName) ?? false)) c,
       ];
     }
+    _computeTransitiveRequirements();
   }
 
   /// Map of `localPrivateClass -> PromotedComponentRef` promoted out of [screenId].
@@ -504,6 +696,10 @@ class SharedComponents {
   bool componentUsesNavigation(String pubName) => _navByName[pubName] ?? false;
 
   bool componentUsesRequests(String pubName) => _reqByName[pubName] ?? false;
+
+  bool componentUsesFormControls(String pubName) => _formsByName[pubName] ?? false;
+
+  bool componentUsesSelectPopup(String pubName) => _selectByName[pubName] ?? false;
 
   /// Renders `components.dart` (at [paths.components]), or null when nothing was shared.
   String? renderFile({SrcPaths paths = const SrcPaths(PackageLayout.flat)}) {
@@ -515,19 +711,33 @@ class SharedComponents {
       if (shareKeyframeDriver) _publicKeyframeDriverSource,
       if (shareUnfocus) '/// Dismisses the active focus node.\nvoid unfocus() => FocusManager.instance.primaryFocus?.unfocus();',
       for (final p in _promoted) p.decl,
+      for (final e in _privateSvgs.entries) "const ${e.value} = ${_rawLiteral(e.key)};",
     ];
+    if (bodyParts.any(usesWordJoinerInterpolation)) {
+      bodyParts.add(
+        "/// Keeps a slash and the next letter together at a line break.\nconst _wordJoiner = '\\u2060';",
+      );
+    }
     final joined = bodyParts.join('\n');
-    final codeOnly = joined.replaceAll(RegExp(r'//[^\n]*'), '');
-    final usesAsync = RegExp(r'\bTimer\(').hasMatch(codeOnly);
+    final codeOnly = stripDartStringsAndComments(joined);
+    final usesAsync = RegExp(r'(?<![.\w])Timer\s*\(').hasMatch(codeOnly);
     final usesMath = codeOnly.contains('math.min<double>(') || codeOnly.contains('math.max<double>(');
-    final usesUi = codeOnly.contains('ImageFilter.');
+    final usesUi = RegExp(r'(?<![.\w])ImageFilter\.').hasMatch(codeOnly);
     final usesCssBox = usesCssBoxCode(codeOnly);
-    final usesServices = codeOnly.contains('LogicalKeyboardKey.');
-    final usesSvg = codeOnly.contains('SvgPicture.');
-    final usesNav = codeOnly.contains('RouteScope.go(');
-    final usesReq =
-        codeOnly.contains('HtmlLink(') || codeOnly.contains('HtmlAnchorTarget(') || codeOnly.contains('HtmlRequestScope.');
-    final usesForms = !usesReq && usesFormControlCode(joined);
+    final materialSymbols = <String>[
+      if (RegExp(r'(?<![.\w])Checkbox\s*\(').hasMatch(codeOnly)) 'Checkbox',
+      if (RegExp(r'(?<![.\w])Icons\.').hasMatch(codeOnly)) 'Icons',
+      if (RegExp(r'(?<![.\w])LinearProgressIndicator\s*\(').hasMatch(codeOnly)) 'LinearProgressIndicator',
+      if (RegExp(r'(?<![.\w])Radio\s*\(').hasMatch(codeOnly)) 'Radio',
+    ];
+    final usesServices = RegExp(r'(?<![.\w])LogicalKeyboardKey\.').hasMatch(codeOnly);
+    final usesSvg = RegExp(r'(?<![.\w])SvgPicture\.').hasMatch(codeOnly);
+    final usesNav = routeScopeGoRx.hasMatch(codeOnly);
+    final hasFormWidgets = htmlFormControlCallRx.hasMatch(codeOnly);
+    final directReq = htmlRequestRuntimeRx.hasMatch(codeOnly);
+    final usesReq = directReq || (hasFormWidgets && (webLinks || useRequestRuntimeForForms));
+    final usesForms = hasFormWidgets && !usesReq;
+    final usesPlaceholders = placeholderNames.any((p) => RegExp('\\b${RegExp.escape(p)}\\b').hasMatch(codeOnly));
     final usesSharedStyles = codeOnly.contains('styles.');
     final usesTokens =
         RegExp(r'\b(?:AppTokens|AppColors)\.').hasMatch(codeOnly) ||
@@ -535,11 +745,12 @@ class SharedComponents {
         codeOnly.contains('pictures(') ||
         RegExp(r'\bcontext\.[wh]\b').hasMatch(codeOnly) ||
         RegExp(r'\.bp(?:<[^>]+>)?\(').hasMatch(codeOnly) ||
-        tokenNames.any((t) => RegExp('\\b${RegExp.escape(t)}\\b').hasMatch(codeOnly));
+        tokenNames.any((t) => RegExp('(?<![.\\w])${RegExp.escape(t)}\\b(?!\\s*:)').hasMatch(codeOnly));
     final relImports = <String>[
       if (usesForms) "import '${SrcPaths.relativeUri(paths.components, paths.formControls)}';",
       if (usesReq) "import '${SrcPaths.relativeUri(paths.components, paths.htmlRequest)}';",
       if (usesNav) "import '${SrcPaths.relativeUri(paths.components, paths.navigation)}';",
+      if (usesPlaceholders) "import '${SrcPaths.relativeUri(paths.components, paths.placeholders)}';",
       if (usesSharedStyles) "import '${SrcPaths.relativeUri(paths.components, paths.sharedStyles)}' as styles;",
       if (usesTokens) "import '${SrcPaths.relativeUri(paths.components, paths.tokens)}';",
     ]..sort();
@@ -551,6 +762,7 @@ class SharedComponents {
       if (usesUi) "import 'dart:ui' show ImageFilter;",
       if (usesAsync || usesMath || usesUi) '',
       if (usesCssBox) "import 'package:css_box/css_box.dart';",
+      if (materialSymbols.isNotEmpty) "import 'package:flutter/material.dart' show ${materialSymbols.join(', ')};",
       if (usesServices) "import 'package:flutter/services.dart' show LogicalKeyboardKey;",
       "import 'package:flutter/widgets.dart';",
       if (usesSvg) "import 'package:flutter_svg/flutter_svg.dart';",
