@@ -11,6 +11,8 @@ const htmlRequestNames = {
   'HtmlRequestScope',
   'HtmlLink',
   'HtmlAnchorTarget',
+  'HtmlCheckbox',
+  'HtmlRadio',
   'HtmlTextInput',
   'HtmlRangeInput',
   'HtmlSelect',
@@ -1076,5 +1078,86 @@ class _HtmlSelectChevronPainter extends CustomPainter {
 
   @override
   bool shouldRepaint(_HtmlSelectChevronPainter oldDelegate) => oldDelegate.color != color;
+}
+
+/// Semantic HTML checkbox (`<input type="checkbox">`).
+class HtmlCheckbox extends StatelessWidget {
+  const HtmlCheckbox({
+    super.key,
+    required this.checked,
+    this.accentColor = const Color(0xFF0075FF),
+  });
+
+  final bool checked;
+  final Color accentColor;
+
+  @override
+  Widget build(BuildContext context) {
+    return Semantics(
+      checked: checked,
+      child: DecoratedBox(
+        decoration: BoxDecoration(
+          color: checked ? accentColor : const Color(0xFFFFFFFF),
+          border: Border.fromBorderSide(
+            BorderSide(color: checked ? accentColor : const Color(0xFF767676)),
+          ),
+          borderRadius: const BorderRadius.all(Radius.circular(2.5)),
+        ),
+        child: checked
+            ? const Center(
+                child: Text(
+                  '✓',
+                  style: TextStyle(
+                    color: Color(0xFFFFFFFF),
+                    fontSize: 10,
+                    height: 1,
+                    fontWeight: FontWeight.w700,
+                  ),
+                ),
+              )
+            : const SizedBox.expand(),
+      ),
+    );
+  }
+}
+
+/// Semantic HTML radio button (`<input type="radio">`).
+class HtmlRadio extends StatelessWidget {
+  const HtmlRadio({
+    super.key,
+    required this.selected,
+    this.accentColor = const Color(0xFF0075FF),
+  });
+
+  final bool selected;
+  final Color accentColor;
+
+  @override
+  Widget build(BuildContext context) {
+    return Semantics(
+      inMutuallyExclusiveGroup: true,
+      checked: selected,
+      child: DecoratedBox(
+        decoration: BoxDecoration(
+          color: const Color(0xFFFFFFFF),
+          border: Border.fromBorderSide(
+            BorderSide(color: selected ? accentColor : const Color(0xFF767676)),
+          ),
+          shape: BoxShape.circle,
+        ),
+        child: selected
+            ? Center(
+                child: SizedBox(
+                  width: 6,
+                  height: 6,
+                  child: DecoratedBox(
+                    decoration: BoxDecoration(color: accentColor, shape: BoxShape.circle),
+                  ),
+                ),
+              )
+            : const SizedBox.expand(),
+      ),
+    );
+  }
 }
 ''';

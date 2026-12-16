@@ -691,6 +691,7 @@ class Sel extends Call {
     if (a == b) return a;
     if (a == 'true' && b == 'false') return f;
     if (a == 'false' && b == 'true') {
+      if (f.startsWith('!') && _simpleNegTarget.hasMatch(f.substring(1))) return f.substring(1);
       return _simpleNegTarget.hasMatch(f) || (f.startsWith('(') && f.endsWith(')')) ? '!$f' : '!($f)';
     }
     return '$f ? $a : $b';

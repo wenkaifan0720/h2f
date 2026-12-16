@@ -529,7 +529,9 @@ class SharedComponents {
         codeOnly.contains('HtmlLink(') || codeOnly.contains('HtmlAnchorTarget(') || codeOnly.contains('HtmlRequestScope.');
     final usesForms =
         !usesReq &&
-        (codeOnly.contains('HtmlTextInput(') ||
+        (codeOnly.contains('HtmlCheckbox(') ||
+            codeOnly.contains('HtmlRadio(') ||
+            codeOnly.contains('HtmlTextInput(') ||
             codeOnly.contains('HtmlRangeInput(') ||
             codeOnly.contains('HtmlSelect(') ||
             codeOnly.contains('HtmlSelectValue('));

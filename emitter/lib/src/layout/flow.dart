@@ -2453,11 +2453,15 @@ extension _Flow on Emitter {
             if (!m.isZero) child = _pad(m, child);
             final va = kn['vertical-align'] ?? 'baseline';
             final (pa, _, _, pxh) = _fontBox(parentT);
-            var align = 'PlaceholderAlignment.baseline';
+            var align = (_baselineAtBottom(kn) || kn.tag == 'img')
+                ? 'PlaceholderAlignment.aboveBaseline'
+                : 'PlaceholderAlignment.baseline';
             if (va == 'middle') {
+              align = 'PlaceholderAlignment.baseline';
               final halfX = double.parse(((pxh ?? (px(parentT['font-size']) ?? 16) / 2) / 2).toStringAsFixed(3));
               child = Call('MiddleBaseline', named: {'over': nx(halfX), 'child': child});
             } else if (va == 'text-top') {
+              align = 'PlaceholderAlignment.baseline';
               child = Call('TopBaseline', named: {'at': nx(pa), 'child': child});
             } else if (va == 'top') {
               align = 'PlaceholderAlignment.top';
@@ -2469,7 +2473,9 @@ extension _Flow on Emitter {
                 'WidgetSpan',
                 named: {
                   'alignment': Lit(align),
-                  'baseline': align == 'PlaceholderAlignment.baseline' ? const Lit('TextBaseline.alphabetic') : null,
+                  'baseline': (align == 'PlaceholderAlignment.baseline' || align == 'PlaceholderAlignment.aboveBaseline')
+                      ? const Lit('TextBaseline.alphabetic')
+                      : null,
                   'child': child,
                 },
               ),

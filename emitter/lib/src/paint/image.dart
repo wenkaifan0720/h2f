@@ -257,6 +257,8 @@ extension _Images on Emitter {
       markup = markup.replaceRange(openMatch.start, openMatch.end, cleanOpen);
     }
     final name = _svgs.putIfAbsent(markup, () => '_svg${_svgs.length}');
+    final hasAlt = !options.referenceOnly && img != null && img.attrs.containsKey('alt');
+    final altText = hasAlt ? img.attrs['alt']!.replaceAll(RegExp(r'\s+'), ' ').trim() : '';
     return Call(
       'SvgPicture.string',
       pos: [Lit(name)],
@@ -264,6 +266,8 @@ extension _Images on Emitter {
         'fit': fit == null ? null : Lit(fit),
         'alignment': alignment,
         'theme': currentColor == null ? null : Call('SvgTheme', named: {'currentColor': currentColor}),
+        if (hasAlt && altText.isNotEmpty) 'semanticsLabel': Lit(str(altText)),
+        if (hasAlt && altText.isEmpty) 'excludeFromSemantics': const Lit('true'),
       },
       ctorConst: false,
     );
@@ -542,12 +546,16 @@ extension _Images on Emitter {
     // object-position, 50% 50% unless stated (css-images-3 5.6).
     final at = splitSpaces(n['object-position'] ?? '50% 50%');
     final ax = _along(at.isNotEmpty ? at[0] : '50%') ?? 0, ay = _along(at.length > 1 ? at[1] : '50%') ?? 0;
+    final hasAlt = !options.referenceOnly && n.attrs.containsKey('alt');
+    final altText = hasAlt ? n.attrs['alt']!.replaceAll(RegExp(r'\s+'), ' ').trim() : '';
     return Call(
       'Image',
       named: {
         'image': Call('pictures', pos: [Lit(str(id))], ctorConst: false),
         'fit': Lit(fit),
         'alignment': _alignment(ax, ay, center: true),
+        if (hasAlt && altText.isNotEmpty) 'semanticLabel': Lit(str(altText)),
+        if (hasAlt && altText.isEmpty) 'excludeFromSemantics': const Lit('true'),
       },
       ctorConst: false,
     );

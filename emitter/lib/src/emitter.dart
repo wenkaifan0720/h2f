@@ -1047,6 +1047,8 @@ class Emitter {
     usesBp = combinedParts.any(bpRx.hasMatch);
     final hasFormControlWidgets = allParts.any(
       (s) =>
+          s.contains('HtmlCheckbox(') ||
+          s.contains('HtmlRadio(') ||
           s.contains('HtmlTextInput(') ||
           s.contains('HtmlRangeInput(') ||
           s.contains('HtmlSelect(') ||
@@ -2566,7 +2568,7 @@ class Emitter {
         } else {
           tapAction = Tap(n.id ?? '', _tapName(n));
         }
-        return Call(
+        X interactive = Call(
           'MouseRegion',
           named: {
             'cursor': const Lit('SystemMouseCursors.click'),
@@ -2579,6 +2581,14 @@ class Emitter {
           },
           ctorConst: false,
         );
+        if (labelArg != null) {
+          interactive = Call(
+            'Semantics',
+            named: {'link': const Lit('true'), 'label': labelArg, 'child': interactive},
+            ctorConst: false,
+          );
+        }
+        return interactive;
       }
       final target = n.attrs['target']?.trim();
       final referrerPolicy = n.attrs['referrerpolicy']?.trim();
@@ -2614,8 +2624,9 @@ class Emitter {
       if (form != null) {
         final action = (n.attrs['formaction'] ?? form.attrs['action'] ?? '').trim();
         if (!options.webLinks) {
+          X interactive;
           if (action.isNotEmpty && action != '#') {
-            return Call(
+            interactive = Call(
               'MouseRegion',
               named: {
                 'cursor': const Lit('SystemMouseCursors.click'),
@@ -2632,8 +2643,17 @@ class Emitter {
               },
               ctorConst: false,
             );
+          } else {
+            interactive = Call('GestureDetector', named: {'onTap': Tap(n.id ?? '', _tapName(n)), 'child': out}, ctorConst: false);
           }
-          return Call('GestureDetector', named: {'onTap': Tap(n.id ?? '', _tapName(n)), 'child': out}, ctorConst: false);
+          if (labelArg != null) {
+            interactive = Call(
+              'Semantics',
+              named: {'button': const Lit('true'), 'label': labelArg, 'child': interactive},
+              ctorConst: false,
+            );
+          }
+          return interactive;
         }
         final method = (n.attrs['formmethod'] ?? form.attrs['method'] ?? 'GET').trim().toUpperCase();
         final target = (n.attrs['formtarget'] ?? form.attrs['target'])?.trim();
@@ -2676,7 +2696,15 @@ class Emitter {
       _ => const {'button', 'link', 'tab', 'menuitem', 'option'}.contains(n.attrs['role']),
     };
     if (!taps) return out;
-    return Call('GestureDetector', named: {'onTap': Tap(n.id ?? '', _tapName(n)), 'child': out}, ctorConst: false);
+    X interactive = Call('GestureDetector', named: {'onTap': Tap(n.id ?? '', _tapName(n)), 'child': out}, ctorConst: false);
+    if (labelArg != null && (n.tag == 'button' || n.tag == 'summary' || n.tag == 'input')) {
+      interactive = Call(
+        'Semantics',
+        named: {'button': const Lit('true'), 'label': labelArg, 'child': interactive},
+        ctorConst: false,
+      );
+    }
+    return interactive;
   }
 
   /// The name of what a tap on [n] does where a widget takes it: an owner of
@@ -4354,6 +4382,85 @@ class Emitter {
   /// value, a select's chosen option, or the placeholder in its
   /// `::placeholder` colour; null for a control that draws no text.
   X? _controlLine(Node n) {
+    // HTML5 `<progress>` and `<meter>` (HTML §§4.10.13–14): render determinate
+    // value bars using stock Flutter `Align` + `FractionallySizedBox` + `ColoredBox`
+    // with Flutter `Semantics`, leaving indeterminate gradient-animated bars untouched.
+    if (!options.referenceOnly &&
+        (n.tag == 'progress' || n.tag == 'meter') &&
+        n.kids.isEmpty &&
+        (n['background-image'] ?? 'none') == 'none') {
+      final isProgress = n.tag == 'progress';
+      final hasValAttr = n.attrs.containsKey('value') || (n.control != null && n.control!['value'] != null);
+      if (isProgress && !hasValAttr) return null; // indeterminate `<progress>`
+      double? numAttr(String key) {
+        final ctrlVal = n.control?[key];
+        if (ctrlVal is num) return ctrlVal.toDouble();
+        return double.tryParse(n.attrs[key] ?? '');
+      }
+
+      final double frac;
+      final String? meterRegion;
+      if (isProgress) {
+        final rawMax = numAttr('max');
+        final maxVal = (rawMax != null && rawMax > 0) ? rawMax : 1.0;
+        final val = (numAttr('value') ?? 0.0).clamp(0.0, maxVal);
+        frac = val / maxVal;
+        meterRegion = null;
+      } else {
+        final minVal = numAttr('min') ?? 0.0;
+        final maxVal = math.max(minVal, numAttr('max') ?? math.max(minVal, 1.0));
+        final val = (numAttr('value') ?? 0.0).clamp(minVal, maxVal);
+        final low = (numAttr('low') ?? minVal).clamp(minVal, maxVal);
+        final high = math.max(low, (numAttr('high') ?? maxVal).clamp(minVal, maxVal));
+        final opt = (numAttr('optimum') ?? (minVal + maxVal) / 2).clamp(minVal, maxVal);
+        frac = maxVal > minVal ? (val - minVal) / (maxVal - minVal) : 0.0;
+        if (opt < low) {
+          meterRegion = val <= low ? 'optimum' : (val <= high ? 'suboptimum' : 'even-less-good');
+        } else if (high < opt) {
+          meterRegion = high <= val ? 'optimum' : (low <= val ? 'suboptimum' : 'even-less-good');
+        } else {
+          meterRegion = (low <= val && val <= high) ? 'optimum' : 'suboptimum';
+        }
+      }
+      final partStyle = n.parts?[isProgress ? 'progress-value' : 'meter-$meterRegion'];
+      final defaultBarHex = isProgress
+          ? '0xFF0075FF'
+          : switch (meterRegion) {
+              'suboptimum' => '0xFFF59E0B',
+              'even-less-good' => '0xFFEF4444',
+              _ => '0xFF4CAF50',
+            };
+      final barColor =
+          _color(partStyle?['background-color']) ??
+          _color(n['accent-color']) ??
+          (isProgress ? _color(n['color']) : null) ??
+          Call('Color', pos: [Lit(defaultBarHex)]);
+      final X bar = frac <= 0
+          ? Call('SizedBox.expand')
+          : Call(
+              'Align',
+              named: {
+                'alignment': const Lit('AlignmentDirectional.centerStart'),
+                'child': Call(
+                  'FractionallySizedBox',
+                  named: {
+                    'widthFactor': nx(double.parse(frac.toStringAsFixed(4))),
+                    'heightFactor': const Lit('1'),
+                    'child': Call('ColoredBox', named: {'color': barColor}),
+                  },
+                ),
+              },
+            );
+      return Call(
+        'Semantics',
+        named: {
+          'value': Lit(str('${(frac * 100).round()}%')),
+          'child': bar,
+        },
+        ctorConst: false,
+      );
+    }
+
     final c = n.control;
     if (c == null) return null;
     final kind = _controlKind(n);
@@ -4362,77 +4469,15 @@ class Emitter {
         !options.referenceOnly &&
         (n['appearance'] ?? 'auto') != 'none' &&
         !_isSrHiddenInput(n)) {
-      final accent = _color(n['accent-color']) ?? Call('Color', pos: [const Lit('0xFF0075FF')]);
+      final customAccent = _color(n['accent-color']);
+      final isDefaultAccent =
+          customAccent == null || customAccent.render(false) == 'const Color(0xFF0075FF)';
       final isRadio = kind == 'radio';
-      Call buildControl(bool checked) => Call(
-        'DecoratedBox',
+      Call buildControl(X stateExpr) => Call(
+        isRadio ? 'HtmlRadio' : 'HtmlCheckbox',
         named: {
-          'decoration': Call(
-            'BoxDecoration',
-            named: {
-              'color': checked && !isRadio ? accent : Call('Color', pos: [const Lit('0xFFFFFFFF')]),
-              'border': Call(
-                'Border.fromBorderSide',
-                pos: [
-                  Call(
-                    'BorderSide',
-                    named: {
-                      'color': checked ? accent : Call('Color', pos: [const Lit('0xFF767676')]),
-                      'width': const Lit('1'),
-                    },
-                  ),
-                ],
-              ),
-              if (isRadio)
-                'shape': const Lit('BoxShape.circle')
-              else
-                'borderRadius': Call('BorderRadius.all', pos: [Call('Radius.circular', pos: [const Lit('2.5')])]),
-            },
-          ),
-          'child': checked
-              ? (isRadio
-                    ? Call(
-                        'Center',
-                        named: {
-                          'child': Call(
-                            'SizedBox',
-                            named: {
-                              'width': const Lit('6'),
-                              'height': const Lit('6'),
-                              'child': Call(
-                                'DecoratedBox',
-                                named: {
-                                  'decoration': Call(
-                                    'BoxDecoration',
-                                    named: {'color': accent, 'shape': const Lit('BoxShape.circle')},
-                                  ),
-                                },
-                              ),
-                            },
-                          ),
-                        },
-                      )
-                    : Call(
-                        'Center',
-                        named: {
-                          'child': Call(
-                            'Text',
-                            pos: [const Lit("'✓'")],
-                            named: {
-                              'style': Call(
-                                'TextStyle',
-                                named: {
-                                  'color': Call('Color', pos: [const Lit('0xFFFFFFFF')]),
-                                  'fontSize': const Lit('10'),
-                                  'height': const Lit('1'),
-                                  'fontWeight': const Lit('FontWeight.w700'),
-                                },
-                              ),
-                            },
-                          ),
-                        },
-                      ))
-              : Call('SizedBox.expand'),
+          if (isRadio) 'selected': stateExpr else 'checked': stateExpr,
+          if (!isDefaultAccent) 'accentColor': customAccent,
         },
       );
 
@@ -4450,17 +4495,19 @@ class Emitter {
         final holder = _so(n.id!);
         _stateHolders.add(holder);
         _usesStates = true;
-        return Call(
-          'context.stateOf',
-          pos: [
-            Lit(str(holder)),
-            buildControl(initChecked),
-            MapX([_sk(flipKey)], [buildControl(!initChecked)]),
-          ],
-          ctorConst: false,
+        return buildControl(
+          Call(
+            'context.stateOf',
+            pos: [
+              Lit(str(holder)),
+              Lit('$initChecked'),
+              MapX([_sk(flipKey)], [Lit('${!initChecked}')]),
+            ],
+            ctorConst: false,
+          ),
         );
       }
-      return buildControl(isChecked);
+      return buildControl(Lit('$isChecked'));
     }
     if (n.tag == 'input' &&
         kind == 'range' &&
@@ -12905,8 +12952,10 @@ class Emitter {
           leaf(l, c, 'String', 'download', label: _linkLabel());
         } else if (c.startsWith("'") && (ctx == 'HtmlRequest.link.target' || ctx == 'HtmlRequest.form.target')) {
           leaf(l, c, 'String', 'target', label: _linkLabel());
-        } else if (c.startsWith("'") && ctx == 'HtmlLink.label') {
+        } else if (c.startsWith("'") && (ctx == 'HtmlLink.label' || ctx == 'Semantics.label')) {
           leaf(l, c, 'String', 'ariaLabel');
+        } else if (c.startsWith("'") && (ctx == 'Image.semanticLabel' || ctx == 'SvgPicture.string.semanticsLabel')) {
+          leaf(l, c, 'String', 'alt');
         } else if (options.sourceShapeOnly &&
             (ctx == 'Compressible.natural' || ctx == 'Compressible.naturalHeight') &&
             double.tryParse(c) != null) {
