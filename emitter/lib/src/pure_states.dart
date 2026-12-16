@@ -2141,11 +2141,10 @@ extension _PureStates on Emitter {
       final scoped = activeScopedSignals[d] ?? const <String>{};
       if (atoms.isEmpty && scoped.isEmpty) continue;
       final takenNames = <String>{
-        'context',
+        ...Emitter._reservedParams,
         'width',
         'height',
         'size',
-        'styles',
         'pictures',
         for (final p in d.params) p.$1,
         for (final s in d.localStates) ...s.fieldNames,

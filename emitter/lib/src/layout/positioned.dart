@@ -369,7 +369,15 @@ extension _Positioned on Emitter {
           return len(v ?? (f == 0 ? 0 : null)) ?? const Lit('null');
         }
         usesBox = true;
-        return Lit(_sharePlus(f, v ?? 0, s == 'left' || s == 'right' ? 'box.maxWidth' : 'box.maxHeight'), k: false);
+        return _sharePlusX(f, v ?? 0, s == 'left' || s == 'right' ? 'box.maxWidth' : 'box.maxHeight');
+      }
+
+      X? shareSizeX(Len? l, String? rawExpr, String of) {
+        if (rawExpr == null) return null;
+        if (l != null && l.keyword == null && l.share != null && rawExpr == _shareOf(l, of)) {
+          return _sharePlusX(l.share!, l.px, of);
+        }
+        return Lit(rawExpr, k: false);
       }
 
       final placed = Call(
@@ -384,11 +392,11 @@ extension _Positioned on Emitter {
           else if (boundedWidth != null)
             'width': boundedWidth
           else if (dynamicWidthExpr != null)
-            'width': Lit(dynamicWidthExpr, k: false),
+            'width': shareSizeX(w, dynamicWidthExpr, 'box.maxWidth'),
           if (boundedHeight != null)
             'height': boundedHeight
           else if (dynamicHeightExpr != null)
-            'height': Lit(dynamicHeightExpr, k: false),
+            'height': shareSizeX(h, dynamicHeightExpr, 'box.maxHeight'),
           if (ratioW != null &&
               !((l != null || shares.containsKey('left')) && (r != null || shares.containsKey('right'))))
             'width': ratioW,
@@ -456,6 +464,15 @@ extension _Positioned on Emitter {
     final head = f == 1 ? of : '${fmt(f)} * $of';
     final tail = px == 0 ? '' : (px < 0 ? ' - ${fmt(-px)}' : ' + ${fmt(px)}');
     return '$head$tail';
+  }
+
+  /// Structured [X] form of [_sharePlus] exposing non-trivial scale factors
+  /// (`0.92 * box.maxWidth`) as a parameterizable `double` leaf (`Then(Lit(f), ' * ...')`).
+  X _sharePlusX(double f, double px, String of) {
+    if (f == 0) return nx(px);
+    final tail = px == 0 ? '' : (px < 0 ? ' - ${fmt(-px)}' : ' + ${fmt(px)}');
+    if (f == 1) return Lit('$of$tail', k: false);
+    return Then(nx(f), ' * $of$tail');
   }
 
   /// Where a box with both insets on an axis `auto` sits along it: -1 at
