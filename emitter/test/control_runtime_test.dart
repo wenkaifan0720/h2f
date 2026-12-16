@@ -1,30 +1,16 @@
 import 'dart:io';
 
-import 'package:h2f/src/form_controls.dart';
-import 'package:h2f/src/html_request.dart';
+import 'package:h2f/h2f.dart';
 import 'package:test/test.dart';
 
 void main() {
   test('generated form and request runtimes in a mixed widget tree', () async {
     final project = Directory.systemTemp.createTempSync('h2f_forms_');
     addTearDown(() => project.deleteSync(recursive: true));
-    File('${project.path}/pubspec.yaml').writeAsStringSync('''
-name: mixed_controls
-environment:
-  sdk: ^3.13.0
-dependencies:
-  flutter:
-    sdk: flutter
-dev_dependencies:
-  flutter_test:
-    sdk: flutter
-''');
-    final dir = Directory('${project.path}/test')..createSync();
-    File('${dir.path}/form_controls.dart').writeAsStringSync(formControlsSource);
-    File('${dir.path}/html_request.dart').writeAsStringSync(htmlRequestSource);
-    File('${dir.path}/mixed_test.dart').writeAsStringSync(_widgetTest);
+    writeControlProject(project);
     for (final args in [
-      ['pub', 'get', '--offline'],
+      // Fresh CI runners may not have Flutter's pinned test dependencies cached.
+      ['pub', 'get', if (Platform.environment['GITHUB_ACTIONS'] != 'true') '--offline'],
       ['test', '--no-pub', '--reporter', 'expanded'],
     ]) {
       final proc = await Process.run(
@@ -37,11 +23,56 @@ dev_dependencies:
   }, timeout: const Timeout(Duration(minutes: 3)));
 }
 
+void writeControlProject(Directory project) {
+  File('${project.path}/pubspec.yaml').writeAsStringSync('''
+name: mixed_controls
+environment:
+  sdk: ^3.13.0
+dependencies:
+  flutter:
+    sdk: flutter
+dev_dependencies:
+  flutter_test:
+    sdk: flutter
+''');
+  final dir = Directory('${project.path}/test')..createSync();
+  // Use the actual runtime selected and configured by package emission.
+  for (final dark in [false, true]) {
+    for (final request in [false, true]) {
+      final page = Page.fromJson({
+        if (dark) 'darkTokens': {'--ink': 'white'},
+        'root': {
+          'id': 'root',
+          'tag': 'body',
+          'style': {'display': 'flex', 'flex-direction': 'column', 'width': '320px'},
+          'children': [
+            {
+              'id': 'mail',
+              'tag': 'input',
+              'style': {'display': 'block'},
+              'attrs': {'type': 'email'},
+              'control': {'kind': 'email'},
+            },
+          ],
+        },
+      }, id: 'sample');
+      final out = '${project.path}/build/$dark-$request';
+      final emitted = emitPagesDetailed([page], out, Options(webLinks: request));
+      final file = request ? 'html_request.dart' : 'form_controls.dart';
+      File(emitted.files.singleWhere((path) => path.endsWith('/$file')))
+          .copySync('${dir.path}/${dark ? '' : 'light_'}$file');
+    }
+  }
+  File('${dir.path}/mixed_test.dart').writeAsStringSync(_widgetTest);
+}
+
 const _widgetTest = r'''
 import 'package:flutter/material.dart';
 import 'package:flutter_test/flutter_test.dart';
 import 'form_controls.dart' as standalone;
 import 'html_request.dart';
+import 'light_form_controls.dart' as light;
+import 'light_html_request.dart' as lightRequest;
 
 void main() {
   for(final request in [false,true]) {
@@ -171,6 +202,71 @@ void main() {
       await tester.pumpAndSettle();
       expect(changed, 'end');
       expect(find.text('Last').hitTestable(), findsOneWidget);
+    });
+  }
+  for (final darkTheme in [false, true]) {
+    testWidgets('light-only bundle on a dark phone with dark app theme $darkTheme', (tester) async {
+      await tester.pumpWidget(MaterialApp(
+        theme: darkTheme ? ThemeData.dark() : ThemeData.light(),
+        home: const MediaQuery(
+          data: MediaQueryData(size: Size(800, 600), platformBrightness: Brightness.dark),
+          child: DefaultTextStyle(
+            style: TextStyle(fontSize: 16),
+            child: Column(children: [
+              SizedBox.square(dimension: 20, child: light.HtmlCheckbox(checked: false)),
+              SizedBox(width: 180, height: 20, child: lightRequest.HtmlRangeInput(initialValue: 20, paintTrackAtRest: true)),
+              SizedBox(width: 180, height: 40, child: lightRequest.HtmlSelect(
+                options: ['First', 'Next'], child: lightRequest.HtmlSelectValue(restChild: Text('First')),
+              )),
+              SizedBox(width: 180, height: 40, child: light.HtmlTextInput(restChild: Text('Edit'))),
+            ]),
+          ),
+        ),
+      ));
+      final checkbox = tester.widget<DecoratedBox>(find.descendant(
+        of: find.byType(light.HtmlCheckbox), matching: find.byType(DecoratedBox)));
+      expect((checkbox.decoration as BoxDecoration).color, darkTheme ? const Color(0xFF242831) : Colors.white);
+      final dynamic track = tester.widget<CustomPaint>(find.descendant(
+        of: find.byType(lightRequest.HtmlRangeInput), matching: find.byType(CustomPaint)).first).painter;
+      expect(track.trackColor, darkTheme ? const Color(0xFF4A5361) : const Color(0xFFEFEFEF));
+      await tester.tap(find.byType(lightRequest.HtmlSelect));
+      await tester.pumpAndSettle();
+      final popup = tester.widget<DecoratedBox>(find.ancestor(
+        of: find.text('Next'), matching: find.byType(DecoratedBox)).first);
+      expect((popup.decoration as BoxDecoration).color, darkTheme ? const Color(0xFF1F242D) : Colors.white);
+      await tester.tap(find.text('Next'));
+      await tester.pumpAndSettle();
+      await tester.tap(find.byType(light.HtmlTextInput));
+      await tester.pump();
+      expect(tester.widget<EditableText>(find.byType(EditableText)).cursorColor,
+          darkTheme ? const Color(0xFFF3F6FA) : const Color(0xFF1F1F1F));
+    });
+  }
+  for (final request in [false, true]) {
+    testWidgets('editing inherits text and caret ink and preserves field overrides (request $request)', (tester) async {
+      for (final override in [null, Colors.blue]) {
+        final style = TextStyle(color: override, fontWeight: FontWeight.bold);
+        final field = request
+            ? lightRequest.HtmlTextInput(restChild: const Text('Edit'), style: style)
+            : light.HtmlTextInput(restChild: const Text('Edit'), style: style);
+        await tester.pumpWidget(MaterialApp(home: MediaQuery(
+          data: const MediaQueryData(size: Size(800, 600), platformBrightness: Brightness.dark),
+          child: DefaultTextStyle(
+            style: const TextStyle(color: Colors.black, fontSize: 17),
+            child: Center(child: SizedBox(key: ValueKey(override), width: 180, height: 40, child: field)),
+          ),
+        )));
+        await tester.tap(find.text('Edit'));
+        await tester.pumpAndSettle();
+        await tester.enterText(find.byType(EditableText), 'Visible');
+        await tester.pump();
+        final edit = tester.widget<EditableText>(find.byType(EditableText));
+        expect(edit.controller.text, 'Visible');
+        expect(edit.style.color, override ?? Colors.black);
+        expect(edit.cursorColor, edit.style.color);
+        expect(edit.style.fontSize, 17);
+        expect(edit.style.fontWeight, FontWeight.bold);
+      }
     });
   }
 }

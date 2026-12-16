@@ -2973,7 +2973,8 @@ class Emitter {
   Call? _slot(Node n) {
     final a = {...n.attrs, ...n.hookAttrs};
     final rawColor = a['color'];
-    final resolved = rawColor != null && rawColor.contains('var(') ? n.attrs['color'] : rawColor;
+    final fromPage = rawColor != null && (rawColor.contains('var(') || rawColor.trim().toLowerCase() == 'currentcolor');
+    final resolved = fromPage ? n.attrs['color'] : rawColor;
     final currentColor = n.tag == 'icon' && resolved?.trim().toLowerCase() == 'currentcolor';
     final color = currentColor
         ? const Lit('DefaultTextStyle.of(context).style.color ?? const Color(0xFF000000)', k: false)
@@ -4481,6 +4482,11 @@ class Emitter {
   /// Whether the page's code reads the dark scheme (`context.isDark`,
   /// tokens.dart); known once [render] ran.
   bool usesDark = false;
+
+  /// A scheme can come from tokens or conditional CSS even if this screen
+  /// does not read the dark extension directly.
+  bool get hasDarkScheme =>
+      usesDark || page.darkTokens.isNotEmpty || page.stateIndex.keys.any((k) => k.startsWith('scheme:dark'));
 
   /// Whether the page's code uses `context.w` / `context.h` (tokens.dart).
   bool usesViewport = false;

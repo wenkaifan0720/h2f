@@ -65,9 +65,10 @@ void Function({bool defer})? _requestPopup(
 /// The two standalone output libraries use the same controls and popup fallback.
 const sharedControlsSource = r'''
 
+const _hasDarkStyles = true;
 bool _dark(BuildContext context) =>
     Theme.of(context).brightness == Brightness.dark ||
-    MediaQuery.platformBrightnessOf(context) == Brightness.dark;
+    (_hasDarkStyles && MediaQuery.platformBrightnessOf(context) == Brightness.dark);
 Color _ink(BuildContext context, Color? color) =>
     color ?? DefaultTextStyle.of(context).style.color ?? _foreground(context);
 Color _foreground(BuildContext context) => _dark(context) ? const Color(0xFFF3F6FA) : const Color(0xFF1F1F1F);
@@ -170,11 +171,12 @@ class _HtmlTextInputState extends State<HtmlTextInput> {
         ),
       );
     }
-    final cursor = widget.style.color ?? _foreground(context);
+    final style = DefaultTextStyle.of(context).style.merge(widget.style);
+    final cursor = style.color ?? _foreground(context);
     final field = EditableText(
       controller: _controller!,
       focusNode: _focusNode!,
-      style: widget.style,
+      style: style,
       cursorColor: cursor,
       backgroundCursorColor: const Color(0x33808080),
       selectionColor: const Color(0x443B82F6),

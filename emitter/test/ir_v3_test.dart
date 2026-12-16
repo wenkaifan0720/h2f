@@ -649,6 +649,101 @@ void main() {
     invalid(item: 'context');
     invalid(params: {'index': 2});
   });
+  test('SVG paint declarations are handled in markup and unrelated CSS still warns', () {
+    final p = page([
+      element(
+        'drawing',
+        'svg',
+        style: {
+          ...square,
+          'fill': 'red',
+          'stroke': 'blue',
+          'stroke-linecap': 'round',
+          'stroke-linejoin': 'round',
+          'stroke-width': '2px',
+          'background-blend-mode': 'screen',
+        },
+        extra: {
+          'svg': '<svg fill="red" stroke="blue" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M0 0L2 2"/></svg>',
+        },
+      ),
+    ]);
+    final m = emit([p]).$1.manifest;
+    final warnings = m.diagnostics.where((d) => d.category == 'unsupported_css');
+    expect(warnings.map((d) => d.property), ['background-blend-mode']);
+  });
+  test('hook icons use the reader-resolved CSS color in both schemes', () {
+    final p = page(
+      [
+        for (final (id, raw) in [('bell', 'currentColor'), ('star', 'var(--ink)')])
+          element(
+            id,
+            'span',
+            attrs: {'color': 'rgb(18, 52, 86)'},
+            style: square,
+            extra: {
+              'hook': {
+                'tag': 'icon',
+                'attrs': {'name': id, 'color': raw},
+              },
+              'states': {
+                dark: {
+                  'attrs': {'color': 'rgb(171, 205, 239)'},
+                },
+              },
+            },
+          ),
+      ],
+      extra: {
+        'stateIndex': {
+          dark: ['bell', 'star'],
+        },
+      },
+    );
+    final (e, code) = emit([p]);
+    expect(code, contains('0xFF123456'));
+    expect(code, contains('0xFFABCDEF'));
+    expect(File(e.files.first).readAsStringSync(), isNot(contains('DefaultTextStyle.of(context).style.color')));
+  });
+  test('form runtimes use the package scheme even when a separate screen alone declares dark styles', () {
+    for (final request in [false, true]) {
+      for (final metadata in <Json>[
+        {},
+        {
+          'darkTokens': {'--ink': 'white'},
+        },
+        {
+          'stateIndex': {
+            'scheme:dark': ['other'],
+          },
+        },
+      ]) {
+        final result = emit([
+          page([
+            element(
+              'mail',
+              'input',
+              attrs: {'type': 'email'},
+              extra: {
+                'control': {'kind': 'email'},
+              },
+            ),
+          ]),
+          page(
+            [element('other', 'div', style: square)],
+            id: 'second',
+            extra: metadata,
+          ),
+        ], Options(webLinks: request)).$1;
+        final file = result.files.singleWhere(
+          (s) => s.endsWith(request ? '/html_request.dart' : '/form_controls.dart'),
+        );
+        final hasDark = metadata.isNotEmpty;
+        expect(result.manifest.screens.any((screen) => screen.hasDarkScheme), hasDark);
+        expect(File(file).readAsStringSync(), contains('const _hasDarkStyles = $hasDark;'));
+      }
+    }
+  });
   test('currentColor icons read the ambient text color at build time', () {
     final (emitted, _) = emit([
       page([

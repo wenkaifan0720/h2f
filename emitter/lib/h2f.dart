@@ -385,14 +385,18 @@ Emitted emitPagesDetailed(List<Page> pages, String dir, Options options) {
   if (emitters.any((e) => e.usesStates) || sharedNeedsStates) {
     writeSrc(paths.cssStates, cssStatesSource);
   }
+  // Both control runtimes are shared by the package. Only follow device
+  // brightness if a screen can also switch to a dark color scheme.
+  final hasDarkStyles = emitters.any((e) => e.hasDarkScheme);
+  String controls(String source) => source.replaceFirst('_hasDarkStyles = true', '_hasDarkStyles = $hasDarkStyles');
   if (emitters.any((e) => e.usesRequests) || sharedNeedsReq) {
-    writeSrc(paths.htmlRequest, htmlRequestSource);
+    writeSrc(paths.htmlRequest, controls(htmlRequestSource));
   }
   if (emitters.any((e) => e.usesNavigation) || sharedNeedsNav) {
     writeSrc(paths.navigation, navigationSource);
   }
   if (emitters.any((e) => e.usesFormControls) || sharedNeedsForms) {
-    writeSrc(paths.formControls, formControlsSource);
+    writeSrc(paths.formControls, controls(formControlsSource));
   }
   final manifest = collectManifest(
     emitters,

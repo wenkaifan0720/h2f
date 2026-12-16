@@ -10,6 +10,9 @@ jobs:
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v4
+      - uses: subosito/flutter-action@v2
+        with:
+          flutter-version: '3.50.3'
       - uses: dart-lang/setup-dart@v1
         with:
           sdk: 3.13.0
@@ -24,6 +27,7 @@ jobs:
         run: >-
           dart test
           test/ir_v3_test.dart
+          test/control_runtime_test.dart
           test/plain_column_test.dart
           test/plain_grid_test.dart
           test/css_layout_fixes_test.dart

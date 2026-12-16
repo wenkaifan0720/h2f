@@ -110,3 +110,43 @@ test("control layout has physical longhands and distinguishes UA rules from auth
     expect(n.logicalStyle["padding-inline-end"]).toBe("4px");
   }
 });
+
+test("browser defaults alone create neither media ranges nor hover states", () => {
+  const div = read(`<style>
+    div:hover { display: block }
+    @media (min-width: 420px) { div { display: block } }
+    @media (prefers-color-scheme: dark) and (min-width: 420px) { div { display: block } }
+  </style><div>Example</div>`)("div");
+  expect(div.uaProperties).toContain("display");
+  expect(div.ranges).toEqual([]);
+  expect(div.states).toEqual({});
+});
+
+test("switching between equivalent physical and logical edges is a no-op", () => {
+  const div = read(`<style>
+    div { padding-left: 12px }
+    div:hover { padding-inline-start: 12px }
+    @media (min-width: 420px) { div { padding-inline-start: 12px } }
+    @media (prefers-color-scheme: dark) { div { padding-inline-start: 12px } }
+  </style><div>Example</div>`)("div");
+  expect(div.style["padding-left"]).toBe("12px");
+  expect(div.ranges).toEqual([]);
+  expect(div.states).toEqual({});
+});
+
+test("icons resolve currentColor against CSS in each scheme without treating it as a color token", () => {
+  const css = `<style>
+    main { color: #123456; --ink: currentColor }
+    @media (prefers-color-scheme: dark) { main { color: #abcdef } }
+  </style>`;
+  for (const color of ["currentColor", "var(--ink)", "var(--absent, currentColor)"]) {
+    const icon = read(`${css}<main><icon name="bell" color="${color}"></icon></main>`)("icon");
+    expect(icon.attrs.color).toBe("rgb(18, 52, 86)");
+    expect(icon.states["scheme:dark"].attrs.color).toBe("rgb(171, 205, 239)");
+    expect(icon.vars?.color).toBeUndefined();
+  }
+  const hook = read(`${css}<main><span style="color:#556677" data-h2f-hook="icon"
+    data-h2f-hook-attrs='{"color":"CurrentColor"}'></span></main>`)("span");
+  expect(hook.attrs.color).toBe("rgb(85, 102, 119)");
+  expect(hook.hook.attrs.color).toBe("CurrentColor");
+});

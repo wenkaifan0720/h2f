@@ -1021,8 +1021,10 @@ function readOnce(site: Site, opts: ReadOpts, x: OnceOpts = {}, cache?: PageCach
         const resolved = subst(raw, (key) => st.customs.get(key) ?? null);
         const source = varSource(raw, st.customs);
         if (resolved != null) attrs.color = resolved.trim();
-        if (source) out.vars = { ...vars, color: source };
+        if (source && !/^currentcolor$/i.test(attrs.color ?? "")) out.vars = { ...vars, color: source };
       }
+      const named = typeof raw === "string" && /var\(/i.test(raw) ? attrs.color : raw;
+      if (typeof named === "string" && /^currentcolor$/i.test(named.trim())) attrs.color = st.cs.resolved("color");
     }
     const cs = st.cs;
     if (tag === "svg") {
@@ -2249,7 +2251,7 @@ export function readPage(htmlPath: string, opts: ReadOpts): { page: any; message
         const fields = fieldDelta(node, other);
         Object.assign(entry, fields);
         if (entry.attrs?.src && other.natural) entry.natural = other.natural;
-        if (Object.keys(entry.style).length || entry.text || Object.keys(fields).length) node.ranges.push(entry);
+        if (Object.keys(entry.style).length || entry.text || changes(fields)) node.ranges.push(entry);
       }
       // a ::before/::after only this range brings: listed with base content none, the range entry sets the rest
       for (const [pid, other] of at) {
@@ -2296,6 +2298,8 @@ const styleMetadata = (source: Fields) => ({
   ...(source.uaProperties ? { uaProperties: source.uaProperties } : {}),
 });
 type Eff = { style?: Record<string, string>; text?: Record<string, string>; svg?: { svg: string; transition: Record<string, string> | null }; fields?: Fields };
+// A change in provenance alone should not introduce a breakpoint or a state.
+const changes = (entry: object) => Object.keys(entry).some((k) => k !== "logicalStyle" && k !== "uaProperties");
 function fieldDelta(base: Fields, next: Fields) {
   const out: Record<string, any> = {};
   for (const key of ["attrs", "vars", "parts", "logicalStyle"] as const) {
@@ -2427,7 +2431,7 @@ function pageStates(site: Site, opts: ReadOpts, base: Once, index: Map<string, a
       if (id.includes("::")) continue;
       const bn = index.get(id);
       if (!bn) continue;
-      if (!eff.has(id) && Object.keys(fieldDelta(bn, o)).length) eff.set(id, { fields: o });
+      if (!eff.has(id) && changes(fieldDelta(bn, o))) eff.set(id, { fields: o });
     }
     return eff;
   };
@@ -2442,7 +2446,7 @@ function pageStates(site: Site, opts: ReadOpts, base: Once, index: Map<string, a
       out.svg = e.svg.svg;
       for (const [k, v] of Object.entries(e.svg.transition ?? {})) if (node.style?.[k] !== v && out.style?.[k] === undefined) (out.style ??= {})[k] = v;
     }
-    return Object.keys(out).length ? out : null;
+    return changes(out) ? out : null;
   };
   // the emitter's layering for one element under a condition (FORMAT v2 composition), leaving out the condition's own key
   const layered = (id: string, cond: Cond) => {
@@ -2474,7 +2478,7 @@ function pageStates(site: Site, opts: ReadOpts, base: Once, index: Map<string, a
       const l = layered(id, cond);
       const styleSame = !e.style || sameMap(l.style, e.style);
       const textSame = !e.text || !l.text || sameMap(l.text, e.text);
-      if (styleSame && textSame && (!e.fields || !Object.keys(fieldDelta(l.fields, e.fields)).length)) continue;
+      if (styleSame && textSame && (!e.fields || !changes(fieldDelta(l.fields, e.fields)))) continue;
       const entry = entryOf(id, { ...e, style: e.style ?? l.style, text: e.text ?? l.text });
       if (entry) { put(cond, id, entry); n++; }
     }
@@ -2605,7 +2609,7 @@ function pageStates(site: Site, opts: ReadOpts, base: Once, index: Map<string, a
         }
         const dt = e.text ? (comp.text ? diffStateText0(comp.text, e.text) : e.text) : null;
         const entry = e.fields ? fieldDelta(comp.fields, e.fields) : {};
-        if (!Object.keys(ds).length && !dt && !Object.keys(entry).length) continue;
+        if (!Object.keys(ds).length && !dt && !changes(entry)) continue;
         let re = (node.ranges ?? []).find((x: any) => x.min === r.min && x.max === r.max);
         if (!re) {
           re = { min: r.min, max: r.max, style: {} };

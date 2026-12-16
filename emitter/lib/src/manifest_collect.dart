@@ -147,7 +147,8 @@ Iterable<EmissionDiagnostic> _diagnostics(Page page) sync* {
         final k = e.key, v = e.value;
         if (ua.contains(k) ||
             n.readProperties.contains(k) ||
-            (n.tag == 'svg' && const {'overflow', 'overflow-x', 'overflow-y'}.contains(k)) ||
+            (n.tag == 'svg' &&
+                (k == 'fill' || k.startsWith('stroke') || const {'overflow', 'overflow-x', 'overflow-y'}.contains(k))) ||
             warned.contains(k) ||
             k.startsWith('--') ||
             const {
@@ -613,8 +614,7 @@ EmittedManifest collectManifest(
     screens.add(
       ScreenMetadata(
         id: sid,
-        hasDarkScheme:
-            page.darkTokens.isNotEmpty || page.stateIndex.keys.any((k) => k.startsWith('scheme:dark')) || e.usesDark,
+        hasDarkScheme: e.hasDarkScheme,
         declaredIcons: seenIcons,
         declaredPictures: seenPictures,
         declaredGlyphs: seenGlyphs,
