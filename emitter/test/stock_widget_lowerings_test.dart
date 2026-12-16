@@ -858,6 +858,75 @@ void main() {
         ],
       });
       expect(maxHeightChild, contains('FlexLine('));
+
+      // Nested shrinking flex ancestor: 100x40 flex parent shrinks 300px block (min-width: 0)
+      // containing gapped 45%+45% row -> must retain FlexLine (not trust ancestor 300px width).
+      final nestedShrink300 = _emit({
+        'id': 'root',
+        'tag': 'div',
+        'style': {'display': 'block', 'width': '360px'},
+        'children': [
+          {
+            'id': 'outer',
+            'tag': 'div',
+            'style': {'display': 'flex', 'width': '100px', 'height': '40px'},
+            'children': [
+              {
+                'id': 'mid',
+                'tag': 'div',
+                'style': {'display': 'block', 'width': '300px', 'min-width': '0px'},
+                'children': [
+                  {
+                    'id': 'row',
+                    'tag': 'div',
+                    'style': {'display': 'flex', 'height': '20px', 'column-gap': '20px'},
+                    'children': [
+                      {'id': 'a', 'tag': 'div', 'style': {'display': 'block', 'width': '45%', 'height': '20px'}},
+                      {'id': 'b', 'tag': 'div', 'style': {'display': 'block', 'width': '45%', 'height': '20px'}},
+                    ],
+                  },
+                ],
+              },
+            ],
+          },
+        ],
+      });
+      expect(nestedShrink300, contains('FlexLine('));
+      expect(nestedShrink300, isNot(contains('LayoutBuilder(')));
+
+      // Nested shrinking flex ancestor: 100px flex parent shrinks 1000px block containing 25% gapped row.
+      final nestedShrink1000 = _emit({
+        'id': 'root',
+        'tag': 'div',
+        'style': {'display': 'block', 'width': '360px'},
+        'children': [
+          {
+            'id': 'outer',
+            'tag': 'div',
+            'style': {'display': 'flex', 'width': '100px', 'height': '40px'},
+            'children': [
+              {
+                'id': 'mid',
+                'tag': 'div',
+                'style': {'display': 'block', 'width': '1000px', 'min-width': '0px'},
+                'children': [
+                  {
+                    'id': 'row',
+                    'tag': 'div',
+                    'style': {'display': 'flex', 'width': '25%', 'height': '20px', 'column-gap': '20px'},
+                    'children': [
+                      {'id': 'a', 'tag': 'div', 'style': {'display': 'block', 'width': '45%', 'height': '20px'}},
+                      {'id': 'b', 'tag': 'div', 'style': {'display': 'block', 'width': '45%', 'height': '20px'}},
+                    ],
+                  },
+                ],
+              },
+            ],
+          },
+        ],
+      });
+      expect(nestedShrink1000, contains('FlexLine('));
+      expect(nestedShrink1000, isNot(contains('LayoutBuilder(')));
     });
 
     test('partial flex-grow with content (default min-height: auto) retains FlexLine instead of OverflowBox exit', () {

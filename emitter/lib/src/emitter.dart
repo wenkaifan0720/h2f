@@ -4630,9 +4630,21 @@ class Emitter {
       final inRadioGroup = isRadio &&
           n.id != null &&
           (() {
-            _toggles; // ensure _stateGroups is initialized
-            final prefix = '${_so(n.id!)}:';
-            return _stateGroups.values.any((slots) => slots.any((s) => s.startsWith(prefix)));
+            final rname = n.attrs['name']?.trim();
+            if (rname == null || rname.isEmpty) return false;
+            final formId = _enclosingForm(n)?.id ?? '';
+            var total = 0;
+            var enabledPeers = 0;
+            for (final e in _elements) {
+              if (e.tag == 'input' &&
+                  (e.attrs['type'] ?? '').toLowerCase() == 'radio' &&
+                  e.attrs['name']?.trim() == rname &&
+                  (_enclosingForm(e)?.id ?? '') == formId) {
+                total++;
+                if (!_isDisabled(e)) enabledPeers++;
+              }
+            }
+            return total >= 2 && enabledPeers >= 1;
           })();
       if (options.states && !options.keys && (!isDisabled || inRadioGroup) && n.id != null && !selfCheckedInStates) {
         final flipKey = initChecked ? '${n.id}:not(:checked)' : '${n.id}:checked';

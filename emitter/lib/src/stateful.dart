@@ -1278,6 +1278,7 @@ extension _LocalStatefulWidgets on Emitter {
 
       // Rewrite `targetDef.body` atomically.
       var rwFailed = false;
+      var rewrittenToggles = 0;
       final consumedHolders = <String>{};
       X rewriteGroup(X x, String? curOwner, Map<String, X> curMotion, bool outerHasClick) {
         if (rwFailed || targetDef.subst.containsKey(x)) return x;
@@ -1366,13 +1367,21 @@ extension _LocalStatefulWidgets on Emitter {
 
         X replaceGroupStates(X y, {bool insideAnimated = false}) {
           if (targetDef.subst.containsKey(y)) return y;
+          X descend(X sub) =>
+              insideAnimated ? replaceGroupStates(sub, insideAnimated: true) : rewriteGroup(sub, curOwner, curMotion, outerHasClick);
           switch (y) {
             case Ref r:
-              if (r.call != null) return r;
-              final nb = replaceGroupStates(r.body, insideAnimated: insideAnimated);
+              if (r.call != null) return insideAnimated ? r : rewriteGroup(r, curOwner, curMotion, outerHasClick);
+              final nb = descend(r.body);
               return identical(nb, r.body) ? r : _withBody(r, nb);
             case Call c when c.name == 'StateOwner':
-              return c;
+              return insideAnimated ? c : rewriteGroup(c, curOwner, curMotion, outerHasClick);
+            case Call c when c.name == 'StateToggle' && c.named['group'] is Lit && (c.named['group']! as Lit).code == str(gName):
+              if (insideAnimated) {
+                rwFailed = true;
+                return c;
+              }
+              return rewriteGroup(c, curOwner, curMotion, outerHasClick);
             case Call c when (c.name == 'context.state' || c.name == 'context.stateOf') &&
                 c.pos.length >= 2 &&
                 c.pos.last is MapX:
@@ -1387,22 +1396,22 @@ extension _LocalStatefulWidgets on Emitter {
                 final cls = classifyKey(map.keys[i], curOwner, holder);
                 if (cls == null) {
                   keepK.add(map.keys[i]);
-                  keepV.add(replaceGroupStates(map.items[i], insideAnimated: insideAnimated));
+                  keepV.add(descend(map.items[i]));
                 } else {
                   final t = timingForKey(c, map.keys[i], holder, curMotion);
                   if (t != null && !t.isInstant) anyGroupAnimated = true;
-                  peeled.add((condCodeForSlot(cls.index, cls.dark), replaceGroupStates(map.items[i], insideAnimated: insideAnimated)));
+                  peeled.add((condCodeForSlot(cls.index, cls.dark), descend(map.items[i])));
                 }
               }
               if (peeled.isEmpty) {
                 return Call(
                   c.name,
-                  pos: [for (final p in c.pos) replaceGroupStates(p, insideAnimated: insideAnimated)],
-                  named: {for (final e in c.named.entries) e.key: replaceGroupStates(e.value, insideAnimated: insideAnimated)},
+                  pos: [for (final p in c.pos) descend(p)],
+                  named: {for (final e in c.named.entries) e.key: descend(e.value)},
                   ctorConst: c.ctorConst,
                 )..why = c.why;
               }
-              var base = replaceGroupStates(c.pos[c.pos.length - 2], insideAnimated: insideAnimated);
+              var base = descend(c.pos[c.pos.length - 2]);
               if (keepK.isNotEmpty) {
                 final stripMotion = insideAnimated && anyGroupAnimated;
                 if (stripMotion && holder != null) consumedHolders.add(holder);
@@ -1421,7 +1430,7 @@ extension _LocalStatefulWidgets on Emitter {
                     }
                     if (mk.isNotEmpty) newNamed['motion'] = MapX(mk, mv);
                   } else {
-                    newNamed[e.key] = replaceGroupStates(e.value, insideAnimated: insideAnimated);
+                    newNamed[e.key] = descend(e.value);
                   }
                 }
                 base = Call(c.name, pos: [...lead, base, MapX(keepK, keepV)], named: newNamed, ctorConst: false);
@@ -1433,39 +1442,39 @@ extension _LocalStatefulWidgets on Emitter {
             case Sel s:
               return Sel(
                 s.attr,
-                replaceGroupStates(s.flag, insideAnimated: insideAnimated),
-                replaceGroupStates(s.on, insideAnimated: insideAnimated),
-                replaceGroupStates(s.off, insideAnimated: insideAnimated),
+                descend(s.flag),
+                descend(s.on),
+                descend(s.off),
                 renames: s.renames,
                 otherOn: s.otherOn,
               );
             case Call c:
               return Call(
                 c.name,
-                pos: [for (final p in c.pos) replaceGroupStates(p, insideAnimated: insideAnimated)],
-                named: {for (final e in c.named.entries) e.key: replaceGroupStates(e.value, insideAnimated: insideAnimated)},
+                pos: [for (final p in c.pos) descend(p)],
+                named: {for (final e in c.named.entries) e.key: descend(e.value)},
                 ctorConst: c.ctorConst,
               )
                 ..why = c.why
                 ..sourceNode = c.sourceNode;
             case MapX m:
-              return MapX(m.keys, [for (final i in m.items) replaceGroupStates(i, insideAnimated: insideAnimated)]);
+              return MapX(m.keys, [for (final i in m.items) descend(i)]);
             case TypedListX l:
-              return TypedListX(l.elementType, [for (final i in l.items) replaceGroupStates(i, insideAnimated: insideAnimated)]);
+              return TypedListX(l.elementType, [for (final i in l.items) descend(i)]);
             case ListX l:
-              return ListX([for (final i in l.items) replaceGroupStates(i, insideAnimated: insideAnimated)]);
+              return ListX([for (final i in l.items) descend(i)]);
             case Named nm:
-              return Named(nm.name, replaceGroupStates(nm.inner, insideAnimated: insideAnimated));
+              return Named(nm.name, descend(nm.inner));
             case Fn f:
-              return Fn(f.params, replaceGroupStates(f.body, insideAnimated: insideAnimated));
+              return Fn(f.params, descend(f.body));
             case Then t:
-              return Then(replaceGroupStates(t.target, insideAnimated: insideAnimated), t.suffix);
+              return Then(descend(t.target), t.suffix);
             case Pick p:
-              return Pick([for (final (w, v) in p.runs) (w, replaceGroupStates(v, insideAnimated: insideAnimated))], p.tokens);
+              return Pick([for (final (w, v) in p.runs) (w, descend(v))], p.tokens);
             case Cond c:
-              return Cond(c.test, replaceGroupStates(c.item, insideAnimated: insideAnimated));
+              return insideAnimated ? Cond(c.test, descend(c.item)) : rewriteGroup(c, curOwner, curMotion, outerHasClick);
             case RecordX r:
-              return RecordX([for (final (k, v) in r.fields) (k, replaceGroupStates(v, insideAnimated: insideAnimated))]);
+              return RecordX([for (final (k, v) in r.fields) (k, descend(v))]);
             default:
               return y;
           }
@@ -1510,7 +1519,12 @@ extension _LocalStatefulWidgets on Emitter {
           case Call c when c.name == 'StateToggle' && c.named['group'] is Lit && (c.named['group']! as Lit).code == str(gName):
             final togLit = c.named['toggle']! as Lit;
             final togRaw = togLit.code.substring(1, togLit.code.length - 1);
-            final cls = classifyKey(togRaw, curOwner, null)!;
+            final cls = classifyKey(togRaw, curOwner, null);
+            if (cls == null) {
+              rwFailed = true;
+              return c;
+            }
+            rewrittenToggles++;
             String? cbCall;
             if (c.named['onChanged'] case final Tap tap when targetDef.subst[tap] is Param) {
               final pName = (targetDef.subst[tap]! as Param).name;
@@ -1623,7 +1637,51 @@ extension _LocalStatefulWidgets on Emitter {
       }
 
       var rewritten = rewriteGroup(targetDef.body, null, const {}, false);
-      if (rwFailed) continue;
+      if (rwFailed || rewrittenToggles == 0) continue;
+      // Verify no `StateToggle` for this group remained unrewritten (preventing
+      // split reads/writes or an unmutated `prefer_final_fields` group index).
+      var hasLeftoverGroupToggle = false;
+      final seenVerify = Set<X>.identity();
+      void verifyNoGroupToggle(X y) {
+        if (hasLeftoverGroupToggle || !seenVerify.add(y)) return;
+        switch (y) {
+          case Ref r:
+            verifyNoGroupToggle(r.call ?? r.body);
+          case Sel s:
+            verifyNoGroupToggle(s.flag);
+            verifyNoGroupToggle(s.on);
+            verifyNoGroupToggle(s.off);
+          case Call c when c.name == 'StateToggle' && c.named['group'] is Lit && (c.named['group']! as Lit).code == str(gName):
+            hasLeftoverGroupToggle = true;
+          case Call c:
+            c.pos.forEach(verifyNoGroupToggle);
+            c.named.values.forEach(verifyNoGroupToggle);
+          case MapX m:
+            m.items.forEach(verifyNoGroupToggle);
+          case ListX l:
+            l.items.forEach(verifyNoGroupToggle);
+          case Named nm:
+            verifyNoGroupToggle(nm.inner);
+          case Fn f:
+            verifyNoGroupToggle(f.body);
+          case Then t:
+            verifyNoGroupToggle(t.target);
+          case Pick p:
+            for (final (_, v) in p.runs) {
+              verifyNoGroupToggle(v);
+            }
+          case Cond c:
+            verifyNoGroupToggle(c.item);
+          case RecordX r:
+            for (final (_, v) in r.fields) {
+              verifyNoGroupToggle(v);
+            }
+          default:
+        }
+      }
+
+      verifyNoGroupToggle(rewritten);
+      if (hasLeftoverGroupToggle) continue;
 
       // Commit lowered group!
       _stateGroups.remove(gName);

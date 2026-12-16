@@ -1,6 +1,7 @@
 import 'dart:io';
 
 import 'package:h2f/h2f.dart';
+import 'package:h2f/src/defaults.dart' show usesFormControlCode;
 import 'package:test/test.dart';
 
 final _flutter = Platform.environment['H2F_FLUTTER'] ?? 'flutter';
@@ -228,6 +229,18 @@ void main() {
         ],
       }, webLinks: false);
       expect(code, isNot(contains("import 'form_controls.dart';")));
+      expect(
+        usesFormControlCode('/* outer /* inner */ HtmlCheckbox(checked: true) */ const SizedBox.shrink()'),
+        isFalse,
+      );
+      expect(
+        usesFormControlCode("const Text('/* HtmlCheckbox(checked: true) */');"),
+        isFalse,
+      );
+      expect(
+        usesFormControlCode('/* outer /* inner */ */ HtmlCheckbox(checked: true)'),
+        isTrue,
+      );
     });
 
     test(
@@ -241,6 +254,10 @@ void main() {
             'cb_cond:hover': ['cb_cond'],
             'scheme:dark': ['cb_cond'],
             'rng_focus:focus': ['rng_focus'],
+            'rng_app_flip:focus': ['rng_app_flip'],
+            'rng_app_rev:focus': ['rng_app_rev'],
+            'date_focus_w:focus': ['date_focus_w'],
+            'date_focus_rev:focus': ['date_focus_rev'],
           },
           'root': {
             'id': 'root',
@@ -554,6 +571,85 @@ void main() {
                   },
                 ],
               },
+              // P0 (sign-off #1): Date input width toggled on :focus (auto->100px, 100px->auto) and media query
+              // must merge HtmlDateField.expand against non-nullable `false` default (never `null`).
+              {
+                'id': 'date_focus_w',
+                'tag': 'input',
+                'attrs': {'type': 'date', 'value': '2025-07-27'},
+                'control': {'kind': 'date', 'value': '2025-07-27', 'disabled': false},
+                'style': {'display': 'inline-block', 'font-size': '14px', 'line-height': '20px'},
+                'text': {'font-size': '14px', 'line-height': '20px', 'color': 'rgb(0, 0, 0)'},
+                'states': {
+                  'date_focus_w:focus': {
+                    'style': {'width': '100px'},
+                  },
+                },
+              },
+              {
+                'id': 'date_focus_rev',
+                'tag': 'input',
+                'attrs': {'type': 'date', 'value': '2025-07-27'},
+                'control': {'kind': 'date', 'value': '2025-07-27', 'disabled': false},
+                'style': {'display': 'inline-block', 'width': '100px', 'font-size': '14px', 'line-height': '20px'},
+                'text': {'font-size': '14px', 'line-height': '20px', 'color': 'rgb(0, 0, 0)'},
+                'states': {
+                  'date_focus_rev:focus': {
+                    'style': {'width': 'auto'},
+                  },
+                },
+              },
+              {
+                'id': 'date_media_w',
+                'tag': 'input',
+                'attrs': {'type': 'date', 'value': '2025-07-27'},
+                'control': {'kind': 'date', 'value': '2025-07-27', 'disabled': false},
+                'style': {'display': 'inline-block', 'font-size': '14px', 'line-height': '20px'},
+                'text': {'font-size': '14px', 'line-height': '20px', 'color': 'rgb(0, 0, 0)'},
+                'ranges': [
+                  {
+                    'min': 768,
+                    'style': {'width': '100px'},
+                  },
+                ],
+              },
+              // P1 (sign-off #3): 100x40 flex parent shrinking a 300px block (min-width: 0)
+              // containing a gapped 45%+45% row -> cells must shrink to 40px each via FlexLine.
+              {
+                'id': 'nested_shrink_outer',
+                'tag': 'div',
+                'style': {'display': 'flex', 'width': '100px', 'height': '40px'},
+                'children': [
+                  {
+                    'id': 'nested_shrink_mid',
+                    'tag': 'div',
+                    'style': {'display': 'block', 'width': '300px', 'min-width': '0px'},
+                    'children': [
+                      {
+                        'id': 'nested_shrink_row',
+                        'tag': 'div',
+                        'style': {'display': 'flex', 'height': '20px', 'column-gap': '20px'},
+                        'children': [
+                          {
+                            'id': 'ns_a',
+                            'tag': 'div',
+                            'style': {'display': 'block', 'width': '45%', 'height': '20px', 'background-color': 'rgb(10, 10, 10)'},
+                            'text': {'font-size': '10px', 'line-height': '12px', 'color': 'rgb(255, 255, 255)'},
+                            'children': [{'text': 'NsA'}],
+                          },
+                          {
+                            'id': 'ns_b',
+                            'tag': 'div',
+                            'style': {'display': 'block', 'width': '45%', 'height': '20px', 'background-color': 'rgb(20, 20, 20)'},
+                            'text': {'font-size': '10px', 'line-height': '12px', 'color': 'rgb(255, 255, 255)'},
+                            'children': [{'text': 'NsB'}],
+                          },
+                        ],
+                      },
+                    ],
+                  },
+                ],
+              },
               // P2 #10: 10 pre-wrap lines at 20.125px line-height -> 201.25px total height.
               {
                 'id': 'fine_pitch_box',
@@ -739,11 +835,17 @@ void main() {
                   {'text': 'Literal HtmlCheckbox(checked: false) and HtmlDatePickerIcon()'},
                 ],
               },
-              // P2 #9: Block comment in slotExpr must not trigger unused form_controls import.
+              // P2 #9: Ordinary and nested Dart block comments in slotExpr must not trigger unused form_controls import.
               {
                 'id': 'slot_comment',
                 'tag': 'div',
                 'slotExpr': '/* HtmlCheckbox(checked: true) */ const SizedBox.shrink()',
+                'style': {'display': 'block', 'width': '10px', 'height': '10px'},
+              },
+              {
+                'id': 'slot_nested_comment',
+                'tag': 'div',
+                'slotExpr': '/* outer /* inner */ HtmlCheckbox(checked: true) */ const SizedBox.shrink()',
                 'style': {'display': 'block', 'width': '10px', 'height': '10px'},
               },
               // P0 #4: Single-child height: 100% column with slotLoop must compile & mount cleanly.
@@ -765,12 +867,101 @@ void main() {
           },
         }, id: 'literal_only');
 
+        // P1 (sign-off #4): Radio group with layout-changing `input:checked + label { display: block }`
+        // and disabled checked A beside enabled B (exercises local group lowering in stateful.dart).
+        Page buildRadioLayoutGroupPage() => Page.fromJson({
+          'width': 390,
+          'height': 844,
+          'stateIndex': {
+            'ra:not(:checked)': ['la'],
+            'rb:checked': ['la', 'lb'],
+            'ra:focus-visible': ['ra'],
+            'rb:focus-visible': ['rb'],
+          },
+          'root': {
+            'id': 'root',
+            'tag': 'div',
+            'style': {'display': 'block', 'width': '320px'},
+            'children': [
+              {
+                'id': 'grp_wrap',
+                'tag': 'div',
+                'style': {'display': 'block'},
+                'children': [
+                  {
+                    'id': 'ra',
+                    'tag': 'input',
+                    'attrs': {
+                      'id': 'ra_dom',
+                      'type': 'radio',
+                      'name': 'mode',
+                      'checked': '',
+                      'disabled': '',
+                      'aria-label': 'LayoutDisA',
+                    },
+                    'control': {'kind': 'radio', 'checked': true, 'disabled': true},
+                    'style': {'display': 'inline-block', 'width': '16px', 'height': '16px'},
+                    'states': {
+                      'ra:focus-visible': {
+                        'style': {'outline-width': '2px', 'outline-style': 'solid', 'outline-color': 'rgb(0, 117, 255)'},
+                      },
+                    },
+                    'children': [],
+                  },
+                  {
+                    'id': 'la',
+                    'tag': 'label',
+                    'attrs': {'for': 'ra_dom'},
+                    'style': {'display': 'block', 'font-size': '14px', 'line-height': '20px'},
+                    'text': {'font-size': '14px', 'line-height': '20px', 'color': 'rgb(0, 0, 0)'},
+                    'states': {
+                      'ra:not(:checked)': {
+                        'style': {'display': 'inline'},
+                      },
+                      'rb:checked': {
+                        'style': {'display': 'inline'},
+                      },
+                    },
+                    'children': [{'text': 'Mode A'}],
+                  },
+                  {
+                    'id': 'rb',
+                    'tag': 'input',
+                    'attrs': {'id': 'rb_dom', 'type': 'radio', 'name': 'mode', 'aria-label': 'LayoutEnB'},
+                    'control': {'kind': 'radio', 'checked': false, 'disabled': false},
+                    'style': {'display': 'inline-block', 'width': '16px', 'height': '16px'},
+                    'states': {
+                      'rb:focus-visible': {
+                        'style': {'outline-width': '2px', 'outline-style': 'solid', 'outline-color': 'rgb(0, 117, 255)'},
+                      },
+                    },
+                    'children': [],
+                  },
+                  {
+                    'id': 'lb',
+                    'tag': 'label',
+                    'attrs': {'for': 'rb_dom'},
+                    'style': {'display': 'inline', 'font-size': '14px', 'line-height': '20px'},
+                    'text': {'font-size': '14px', 'line-height': '20px', 'color': 'rgb(0, 0, 0)'},
+                    'states': {
+                      'rb:checked': {
+                        'style': {'display': 'block'},
+                      },
+                    },
+                    'children': [{'text': 'Mode B'}],
+                  },
+                ],
+              },
+            ],
+          },
+        }, id: 'radio_layout_group');
+
         for (final webLinks in [false, true]) {
           final tmp = Directory.systemTemp.createTempSync('h2f_sem_live_${webLinks ? 'web' : 'app'}_');
           addTearDown(() => tmp.deleteSync(recursive: true));
           final pkgDir = Directory('${tmp.path}/pkg');
           writePackage(
-            [buildAdversarialPage(), buildLiteralOnlyPage()],
+            [buildAdversarialPage(), buildLiteralOnlyPage(), buildRadioLayoutGroupPage()],
             pkgDir.path,
             name: 'sem_pkg',
             options: Options(splitStyles: true, states: true, webLinks: webLinks),
@@ -935,7 +1126,14 @@ void main() {
     final finePitchBox = find.ancestor(of: find.textContaining('P1\\nP2'), matching: find.byType(ColoredBox)).first;
     expect(tester.getSize(finePitchBox).height, closeTo(201.25, 0.5));
 
-    // 10. P0 #2: HtmlDateField never overflows even when dynamically squeezed to 15px or 0px.
+    // 9e. P1 (sign-off #3): Nested 100x40 flex parent shrinking 300px block -> gapped 45% cells shrink to 40px each.
+    final nsABox = find.ancestor(of: find.text('NsA'), matching: find.byType(ColoredBox)).first;
+    final nsBBox = find.ancestor(of: find.text('NsB'), matching: find.byType(ColoredBox)).first;
+    expect(tester.getSize(nsABox).width, closeTo(40, 0.5));
+    expect(tester.getSize(nsBBox).width, closeTo(40, 0.5));
+
+    // 10. P0 #2 & P1 (sign-off #2): HtmlDateField never overflows at 15px, and clips TextOverflow.visible
+    //     strictly before the trailing picker icon at 80px.
     await tester.pumpWidget(
       const Directionality(
         textDirection: TextDirection.ltr,
@@ -947,14 +1145,15 @@ void main() {
               child: HtmlDateField(
                 expand: true,
                 icon: HtmlDatePickerIcon(),
-                child: Text('04/19/2026', softWrap: false),
+                child: Text('04/19/2026', softWrap: false, overflow: TextOverflow.visible),
               ),
             ),
             SizedBox(
               width: 80,
               child: HtmlDateField(
+                key: ValueKey('clip_date_80'),
                 icon: HtmlDatePickerIcon(),
-                child: Text('04/19/2026', softWrap: false),
+                child: Text('07/27/2025', softWrap: false, overflow: TextOverflow.visible),
               ),
             ),
             LiteralOnly(),
@@ -963,6 +1162,33 @@ void main() {
       ),
     );
     await tester.pump();
+    expect(tester.takeException(), isNull);
+    final clipDate = find.byKey(const ValueKey('clip_date_80'));
+    final clipBox = find.descendant(of: clipDate, matching: find.byType(ClipRect));
+    final iconBox = find.descendant(of: clipDate, matching: find.byType(HtmlDatePickerIcon));
+    expect(clipBox, findsOneWidget);
+    expect(iconBox, findsOneWidget);
+    expect(tester.getRect(clipBox).right, lessThanOrEqualTo(tester.getRect(iconBox).left));
+
+    // 11. P1 (sign-off #4): Radio group with layout-changing `input:checked + label { display: block }`
+    //     and disabled checked A + enabled B keeps reads & writes unified -> [false, true] on tap!
+    await tester.pumpWidget(
+      WidgetsApp(
+        color: const Color(0xFFFFFFFF),
+        debugShowCheckedModeBanner: false,
+        builder: (_, _) => const RadioLayoutGroup(),
+      ),
+    );
+    await tester.pump();
+    expect(tester.takeException(), isNull);
+    final lra = find.byWidgetPredicate((w) => w is HtmlRadio && w.label == 'LayoutDisA');
+    final lrb = find.byWidgetPredicate((w) => w is HtmlRadio && w.label == 'LayoutEnB');
+    expect(tester.widget<HtmlRadio>(lra).selected, isTrue);
+    expect(tester.widget<HtmlRadio>(lrb).selected, isFalse);
+    await tester.tap(lrb);
+    await tester.pump();
+    expect(tester.widget<HtmlRadio>(lra).selected, isFalse);
+    expect(tester.widget<HtmlRadio>(lrb).selected, isTrue);
     expect(tester.takeException(), isNull);
     } finally {
       handle.dispose();

@@ -1275,7 +1275,11 @@ class HtmlDateField extends StatelessWidget {
 
   @override
   Widget build(BuildContext context) {
-    return _HtmlDateLayout(expand: expand, icon: icon, child: child);
+    return _HtmlDateLayout(
+      expand: expand,
+      icon: icon,
+      child: ClipRect(child: child),
+    );
   }
 }
 

@@ -1303,12 +1303,34 @@ extension _Flex on Emitter {
       final nMaxW = parseLen(n['max-width']);
       final hasOwnMaxW =
           (nMaxW != null && nMaxW.keyword != 'none') || n.ranges.any((r) => r.style.containsKey('max-width'));
-      final parentMayShrink = n.parent != null &&
-          ((_isFlexBox(n.parent!) && !_columnFlex(n.parent!) && (_num(n['flex-shrink']) ?? 1) != 0) ||
-              const {'grid', 'inline-grid', 'table', 'inline-table', 'table-cell'}.contains(_display(n.parent!)));
+      final ancestorMayShrink = () {
+        for (Node? cur = n; cur != null; cur = cur.parent) {
+          if (cur['position'] == 'fixed') break;
+          final p = cur.parent;
+          if (p == null) break;
+          if (cur['position'] == 'absolute') {
+            final cw = _bb(cur, 'width', horizontal: true);
+            if (cw != null && cw.isPx && (cur['max-width'] ?? 'none') == 'none') break;
+            continue;
+          }
+          final pd = _display(p);
+          if ((_isFlexBox(p) && !_columnFlex(p) && (_num(cur['flex-shrink']) ?? 1) != 0) ||
+              const {'grid', 'inline-grid', 'table', 'inline-table', 'table-cell'}.contains(pd)) {
+            return true;
+          }
+          if (!identical(cur, n)) {
+            final cmw = parseLen(cur['max-width']);
+            if ((cmw != null && cmw.keyword != 'none') || cur.ranges.any((r) => r.style.containsKey('max-width'))) {
+              return true;
+            }
+            if (cur.ranges.any((r) => r.style.containsKey('width'))) return true;
+          }
+        }
+        return false;
+      }();
       final ancCap = _ancestorRoomW(n, allowRootFloor: false, bandFloor: true);
       final safeFixedOwnW =
-          hasFixedOwnW && !hasOwnMaxW && !parentMayShrink && (ancCap == null || ancCap >= nw.px - 0.5);
+          hasFixedOwnW && !hasOwnMaxW && !ancestorMayShrink && (ancCap == null || ancCap >= nw.px - 0.5);
       final nMinW = parseLen(n['min-width']);
       final hasFixedMinW =
           nMinW != null && nMinW.isPx && !n.ranges.any((r) => r.style.containsKey('min-width'));
@@ -1316,7 +1338,7 @@ extension _Flex on Emitter {
       final totalGap = gap * math.max(0, shareNodes.length - 1);
       final double? guaranteedMinW = () {
         if (safeFixedOwnW) return nw.px - nInsetH;
-        if (hasOwnMaxW || parentMayShrink) return null;
+        if (hasOwnMaxW || ancestorMayShrink) return null;
         if (hasFixedMinW) return nMinW.px - nInsetH;
         if (!_widthFromAbove(n, forLayout: true)) return null;
         final isFullW = nw == null || nw.isAuto || _isFullWidthShare(n);

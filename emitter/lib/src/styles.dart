@@ -232,9 +232,10 @@ class SharedStyleSheet {
         RegExp(r'\b(?:AppTokens|AppColors)\.').hasMatch(stripped) ||
         joined.contains('pictures(');
     final usesWidgets =
-        usesCssBox ||
         usesStates ||
-        usesTokens ||
+        usesDark ||
+        usesViewport ||
+        usesBp ||
         words.any(_StyleSheet._widgetTypeNames.contains);
 
     final relImports = <String>[
@@ -1973,7 +1974,6 @@ class _StyleSheet {
         usesAppVars;
     final importedSharedInBody = _usedSharedStyles.any((name) => RegExp('\\b${RegExp.escape(name)}\\b').hasMatch(joined));
     final usesWidgets =
-        usesCssBox ||
         usesStates ||
         usesDark ||
         usesPictures ||
