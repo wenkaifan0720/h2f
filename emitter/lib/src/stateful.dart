@@ -1010,7 +1010,14 @@ extension _LocalStatefulWidgets on Emitter {
             defName = '$baseName${Emitter._alphaSuffix(s)}';
           }
           pendingRootRef = bestRef;
-          resolvedDef = _Def(defName, const [], bestRef!.body, Map<X, X>.identity(), Set<X>.identity());
+          resolvedDef = _Def(
+            defName,
+            const [],
+            bestRef!.body,
+            Map<X, X>.identity(),
+            Set<X>.identity(),
+            sources: [if (_refNode[bestRef] case final node?) node],
+          );
         }
       }
       if (resolvedDef == null) continue;
@@ -6577,7 +6584,14 @@ extension _LocalStatefulWidgets on Emitter {
         for (var s = 1; takenNames.contains(defName) || tokens.isTaken(defName); s++) {
           defName = '$baseName${Emitter._alphaSuffix(s)}';
         }
-        final synthDef = _Def(defName, const [], bestRef!.body, Map<X, X>.identity(), Set<X>.identity());
+        final synthDef = _Def(
+          defName,
+          const [],
+          bestRef!.body,
+          Map<X, X>.identity(),
+          Set<X>.identity(),
+          sources: [if (_refNode[bestRef] case final node?) node],
+        );
         if (tryLowerDisclosure(
           parentDef: synthDef,
           subNames: {defName},

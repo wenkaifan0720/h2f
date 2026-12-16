@@ -978,8 +978,10 @@ extension _Text on Emitter {
     'text-shadow',
   };
 
-  static Lit _paragraphLiteral(String text) =>
-      Lit(str(text).replaceAll('/$_wordJoiner', _joinedSlashLiteral).replaceAll(_wordJoiner, r'\u2060'));
+  static Lit _paragraphLiteral(String text) => Lit(
+    str(text).replaceAll('/$_wordJoiner', _joinedSlashLiteral).replaceAll(_wordJoiner, r'\u2060'),
+    stringValue: text,
+  );
 
   bool _inTightHeightAncestor(Node n) {
     for (var p = n.parent; p != null; p = p.parent) {

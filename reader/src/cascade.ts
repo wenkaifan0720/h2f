@@ -297,7 +297,7 @@ function resolveVars(value: string, customs: Map<string, string>): string {
   return r === null ? "" : /^\s*$/.test(r) ? "" : r === value ? r : r.replace(/\s{2,}/g, " ").trim();
 }
 /** The custom property a value that is one var() takes its value from (the resolver's varSource). */
-function varSource(value: string, customs: Map<string, string>, depth = 0): string | null {
+export function varSource(value: string, customs: Map<string, string>, depth = 0): string | null {
   const v = value.trim();
   if (depth > 20 || !/^var\(/i.test(v) || v[v.length - 1] !== ")") return null;
   let d = 0, j = 3;
@@ -392,7 +392,7 @@ function uaValue(v: string): string | null {
 }
 
 export type WinnerOut = { style: Record<string, string>; vars: Record<string, string>; unresolved: string[]; cs: Style; readsNonInheritedParent?: boolean };
-type Best = { value: string; rank: number; order: number; origin: Origin; implicit: boolean; computed: boolean; src: string | null; unlisted?: boolean };
+type Best = { authoredName?: string; value: string; rank: number; order: number; origin: Origin; implicit: boolean; computed: boolean; src: string | null; unlisted?: boolean };
 
 /** (CSS Cascade 5) revert and revert-layer, as Blink's StyleCascade resolves them: the cascaded value of an earlier
  *  origin or layer stands in. revert from the author origin (presentational hints included) goes back to the browser's
@@ -552,7 +552,7 @@ export function winners(
           }
         }
       }
-      const entry: Best = { value: v0, rank, order: c.order, origin: c.origin, implicit: shorthand && !computed && !schemed && !invalidAtComputed, computed: computed || schemed, src: from, unlisted: !!c.unlisted };
+      const entry: Best = { authoredName: c.origin === "author" ? lh0 : lh, value: v0, rank, order: c.order, origin: c.origin, implicit: shorthand && !computed && !schemed && !invalidAtComputed, computed: computed || schemed, src: from, unlisted: !!c.unlisted };
       let st = stack.get(lh);
       if (!st) stack.set(lh, (st = []));
       st.push(entry);
@@ -573,7 +573,7 @@ export function winners(
       b = rollBack(stack.get(lh)!, b);
     }
     if (!b) continue;
-    wmap.set(lh, { value: lh === "font-family" ? familyAliases(b.value) : b.value, computed: b.computed });
+    wmap.set(lh, { value: lh === "font-family" ? familyAliases(b.value) : b.value, computed: b.computed, authored: b.origin === "author" });
   }
   const cs = new Style(ctx.parent, wmap, { root: ctx.root, isRoot: ctx.isRoot, pseudo: ctx.pseudo, tag: ctx.tag, menuSelect: ctx.menuSelect, note: ctx.note, flexParent: ctx.flexParent, markerOutside: ctx.markerOutside });
   const parentCs = ctx.parent;
@@ -594,8 +594,11 @@ export function winners(
     if (keyword || w.computed) v = cs.resolved(lh);
     else v = cs.absolutize(w.value, lh === "font-size" ? cs.parentFontSize() : cs.fontSize());
     // Chrome's computed value names BlinkMacSystemFont system-ui (cs.resolved has it); a value as written keeps it
-    style[lh] = v;
-    if (w.src && !keyword) vars[lh] = w.src;
+    // Cascade against the physical side, then keep the winning logical
+    // spelling for targets that use leading/trailing coordinates.
+    const key = w.authoredName && /^(padding|margin|border|inset)-(inline|block)-/.test(w.authoredName) ? w.authoredName : lh;
+    style[key] = v;
+    if (w.src && !keyword) vars[key] = w.src;
   }
   return { style, vars, unresolved, cs, readsNonInheritedParent };
 }

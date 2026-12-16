@@ -256,6 +256,9 @@ extension _Images on Emitter {
           .replaceAll(RegExp(r'\s+>'), '>');
       markup = markup.replaceRange(openMatch.start, openMatch.end, cleanOpen);
     }
+    if ((img ?? _useNode) case final source?) {
+      _assetsOf(source).glyphs[markup] = source.active.contains('scheme:dark');
+    }
     final name = _svgs.putIfAbsent(markup, () => '_svg${_svgs.length}');
     final hasAlt = !options.referenceOnly && img != null && img.attrs.containsKey('alt');
     final altText = hasAlt ? img.attrs['alt']!.replaceAll(RegExp(r'\s+'), ' ').trim() : '';
@@ -266,7 +269,7 @@ extension _Images on Emitter {
         'fit': fit == null ? null : Lit(fit),
         'alignment': alignment,
         'theme': currentColor == null ? null : Call('SvgTheme', named: {'currentColor': currentColor}),
-        if (hasAlt && altText.isNotEmpty) 'semanticsLabel': Lit(str(altText)),
+        if (hasAlt && altText.isNotEmpty) 'semanticsLabel': Lit.string(altText),
         if (hasAlt && altText.isEmpty) 'excludeFromSemantics': const Lit('true'),
       },
       ctorConst: false,
@@ -439,6 +442,7 @@ extension _Images on Emitter {
   /// The file of picture [id] in the page's pictures folder, whichever of
   /// the extensions the resolver writes it has; null where there is none.
   String? _pictureFile(String id) {
+    if (page.pictureResources[id]?.sourcePath case final path? when File(path).existsSync()) return path;
     final dir = page.picsDir;
     if (dir == null) return null;
     final key = '$dir/$id';
@@ -523,6 +527,7 @@ extension _Images on Emitter {
       return null;
     }
     final id = src.substring('picture:'.length);
+    _assetsOf(n).pictures.add(id);
     // An svg picture is drawn as the page's own svgs are (an Image draws
     // no svg).
     final path = _pictureFile(id);
@@ -533,7 +538,11 @@ extension _Images on Emitter {
         return _svgPicture(markup, img: n);
       }
     }
-    if ((n.natural ?? _pictureSize(id)) case (final w, final h)) _natural[n] = (w, h, h > 0 ? w / h : null);
+    if ((n.natural ?? _pictureSize(id)) case (final w, final h)) {
+      _natural[n] = (w, h, h > 0 ? w / h : null);
+    } else if (page.pictureResources[id]?.aspectRatio case final ratio? when ratio > 0) {
+      _natural[n] = (null, null, ratio);
+    }
     pictureIds.add(id);
     _usesPictures = true;
     final fit = switch (n['object-fit']) {
@@ -551,10 +560,10 @@ extension _Images on Emitter {
     return Call(
       'Image',
       named: {
-        'image': Call('pictures', pos: [Lit(str(id))], ctorConst: false),
+        'image': Call('pictures', pos: [_assetLiteral(n, id)], ctorConst: false),
         'fit': Lit(fit),
         'alignment': _alignment(ax, ay, center: true),
-        if (hasAlt && altText.isNotEmpty) 'semanticLabel': Lit(str(altText)),
+        if (hasAlt && altText.isNotEmpty) 'semanticLabel': Lit.string(altText),
         if (hasAlt && altText.isEmpty) 'excludeFromSemantics': const Lit('true'),
       },
       ctorConst: false,

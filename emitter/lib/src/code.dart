@@ -190,7 +190,10 @@ String typedIsOn(String test) => test.replaceAllMapped(RegExp(r"context\.isOn\('
 
 /// Code written as it is: a number, a string, a name.
 class Lit extends X {
-  const Lit(this.code, {bool k = true}) : _isConst = k;
+  const Lit(this.code, {bool k = true, this.stringValue}) : _isConst = k;
+  Lit.string(String value) : this(str(value), stringValue: value);
+  // Keep the underlying string for record schemas and asset references.
+  final String? stringValue;
   final String code;
   final bool _isConst;
   @override
@@ -1383,6 +1386,18 @@ class Tokens {
 
   final Map<String, Tok> _first = {};
   final Map<String, String> _names = {};
+
+  Iterable<(String, X?, bool)> get declarationValues sync* {
+    for (final e in _names.entries) {
+      yield (e.value, _first[e.key]?.value, true);
+    }
+    for (final name in _breakpoints.values) {
+      yield (name, null, true);
+    }
+    for (final (name, value) in _responsive.values) {
+      yield (name, value, false);
+    }
+  }
 
   /// Top-level identifiers already declared in `tokens.dart`.
   Iterable<String> get declaredNames => [

@@ -41,6 +41,7 @@ class SharedStyleSheet {
   _fnMeta = {};
   final Map<String, String> _promotedFns = {};
 
+  final manifestStyles = <String, (String, X)>{};
   final Set<String> usedTokens = {};
 
   bool get isEmpty =>
@@ -402,6 +403,7 @@ class _StyleSheet {
   final Set<String> nullableFnNames = {};
 
   /// Token names referenced inside `<screen>_styles.dart`.
+  final manifestStyles = <String, (String, X)>{};
   final Set<String> usedTokens = {};
 
   bool get isEmpty =>
@@ -799,6 +801,7 @@ class _StyleSheet {
           final screens = recordScreenIds ?? [_emitter.page.id];
           final suggested = _styleBaseName(kind, ctx, val);
           for (final sid in screens) {
+            shared.manifestStyles[key] = (kind, val);
             shared.recordConst(sid, key, rendered, explicitType, suggested, localTokens);
           }
         }
@@ -815,6 +818,7 @@ class _StyleSheet {
     usedTokens.addAll(localTokens);
     return _constByCode.putIfAbsent(key, () {
       final name = _claim(_styleBaseName(kind, ctx, val));
+      manifestStyles[name] = (kind, val);
       if (explicitType != null) {
         _constDecls.add('const $name = $explicitType$rendered;');
       } else {
@@ -888,6 +892,7 @@ class _StyleSheet {
           final screens = recordScreenIds ?? [_emitter.page.id];
           final suggested = _styleBaseName(kind, ctx, val);
           for (final sid in screens) {
+            shared.manifestStyles[key] = (kind, val);
             shared.recordFn(
               sid,
               key,
@@ -913,6 +918,7 @@ class _StyleSheet {
     usedTokens.addAll(localTokens);
     return _fnByKey.putIfAbsent(key, () {
       final name = _claim(_styleBaseName(kind, ctx, val));
+      manifestStyles[name] = (kind, val);
       if (returnType.endsWith('?')) nullableFnNames.add(name);
       if (RegExp(r'context\.(state|stateOf|isOn|keyframes)\b').hasMatch(raw)) {
         stateReadingFns.add(name);

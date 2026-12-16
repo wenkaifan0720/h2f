@@ -133,8 +133,8 @@ extension _Inline on Emitter {
         // (_Text._pictured).
         for (final (part, pictured) in _Text._emojiParts(shown)) {
           final call = pictured
-              ? Call('InlineText', pos: [Lit(str(part))], named: {'style': _spanStyle(_inEmojiFace(t), t, emoji)})
-              : Call('InlineText', pos: [Lit(str(part))]);
+              ? Call('InlineText', pos: [Lit.string(part)], named: {'style': _spanStyle(_inEmojiFace(t), t, emoji)})
+              : Call('InlineText', pos: [Lit.string(part)]);
           out.add(call);
           spaces.wrote(out, call, part);
         }

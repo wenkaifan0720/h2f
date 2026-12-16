@@ -277,11 +277,12 @@ function serImage(t: Tok): string {
     head.push([...sh, ...(pos.length ? ["at", ...pos] : []), ...space].join(" "));
   }
   // a stop with two positions is two stops of one colour, as Chrome computes it
+  const position = /conic-gradient$/.test(name) ? { zeroDeg: true } : { zeroPx: true };
   const stops = rest.flatMap((l) => {
     const ps = parts(l);
-    const c = ps.find((x) => isColorTok(x)), pos = ps.filter((x) => !isColorTok(x)).map((x) => serTok(x, { zeroPx: true }));
+    const c = ps.find((x) => isColorTok(x)), pos = ps.filter((x) => !isColorTok(x)).map((x) => serTok(x, position));
     if (c && pos.length === 2) return pos.map((p) => serColor(c) + " " + p);
-    return [ps.map((x) => (isColorTok(x) ? serColor(x) : serTok(x, { zeroPx: true }))).join(" ")];
+    return [ps.map((x) => (isColorTok(x) ? serColor(x) : serTok(x, position))).join(" ")];
   });
   return name + "(" + [head.filter(Boolean).join(" "), ...stops].filter((s) => s !== "").join(", ") + ")";
 }

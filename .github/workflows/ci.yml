@@ -23,6 +23,7 @@ jobs:
         working-directory: emitter
         run: >-
           dart test
+          test/ir_v3_test.dart
           test/plain_column_test.dart
           test/plain_grid_test.dart
           test/css_layout_fixes_test.dart
@@ -52,6 +53,7 @@ jobs:
         run: >-
           bun install --frozen-lockfile &&
           bun test
+          test/ir-v3.test.ts
           test/aspect_ratio.test.ts
           test/border-width.test.ts
           test/container.test.ts

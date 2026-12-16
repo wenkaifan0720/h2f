@@ -21,6 +21,8 @@ import 'defaults.dart';
 import 'fonts.dart';
 import 'layout_paths.dart';
 import 'names.dart';
+import 'manifest.dart';
+import 'target_capabilities.dart';
 import 'pipeline/checked_engine.dart';
 import 'raster.dart';
 import 'page.dart';
@@ -45,11 +47,14 @@ part 'shape/repeats.dart';
 part 'stateful.dart';
 part 'pure_states.dart';
 part 'styles.dart';
+part 'manifest_collect.dart';
 
 /// What the emitter was asked for.
 class Options {
   const Options({
     this.keys = false,
+    this.reservedNames = const {},
+    this.factorInteractiveComponents = false,
     this.names = true,
     this.statusBarHeight = 62,
     this.emojiFamily = 'Apple Color Emoji',
@@ -72,6 +77,8 @@ class Options {
   /// These options with [keyedFamilies] as given.
   Options withKeyedFamilies(Set<String> families) => Options(
     keys: keys,
+    reservedNames: reservedNames,
+    factorInteractiveComponents: factorInteractiveComponents,
     names: names,
     statusBarHeight: statusBarHeight,
     emojiFamily: emojiFamily,
@@ -94,6 +101,12 @@ class Options {
   /// Output directory structure under `lib/src/` (`flat` by default; `modular`
   /// groups theme, shared components, runtime helpers, and screens).
   final PackageLayout layout;
+
+  /// Additional host type and top-level declaration names to keep free.
+  final Set<String> reservedNames;
+
+  /// Opt into sharing interactive subtrees where the host can wire them.
+  final bool factorInteractiveComponents;
 
   /// The package the output is (`h2f convert`): the fonts it bundles are
   /// named in it (`TextStyle.package`), its pictures are its assets.
@@ -184,7 +197,12 @@ class Stats {
   /// changes kind between them (its alternatives written side by side).
   int bands = 1, bandForks = 0;
   final Map<String, int> gaps = {};
-  void gap(String what) => gaps[what] = (gaps[what] ?? 0) + 1;
+  String? Function()? _currentNode;
+  final _locations = <(String?, String)>{};
+  void gap(String what) {
+    gaps[what] = (gaps[what] ?? 0) + 1;
+    _locations.add((_currentNode?.call(), what));
+  }
 
   /// The css_box widgets the code calls, by name and the reason each is
   /// css_box rather than a built-in widget (M1).
@@ -366,11 +384,23 @@ class Emitter {
   final Tokens tokens;
   late final ScreenVars screenVars = _screenVarsGiven ?? _buildScreenVars();
   final Options options;
-  final stats = Stats();
+  late final stats = Stats().._currentNode = () => _useNode?.id;
   late final bool _hasFloats = _hasFloatsGiven ?? _elements.any((n) => (n['float'] ?? 'none') != 'none');
   final Map<Node, List<Node>> _absAt = {};
   final Map<Node, String> _displays = {};
   final Set<String> pictureIds = {};
+  final _crossSources = <String, _ComponentSources>{};
+  _StyleSheet? _emittedStyles;
+  final _declarationModules = <String, String>{};
+  final _screenHelpers = <String>{};
+  bool _importsCssBox = false, _importsMaterial = false, _hasControls = false;
+  void _dynamicLeaf(X x, String role) {
+    if (x is! Lit || x.stringValue == null) return;
+    final uses = _assetOrigins[x];
+    if (role == 'icon') uses?.dynamicIcons.add(x.stringValue!);
+    if (role == 'picture') uses?.dynamicPictures.add(x.stringValue!);
+  }
+
   final List<_DataDecl> _dataDecls = [];
   bool _usesCssBox = false, _usesPictures = false, _usesUi = false;
   bool usesRequests = false;
@@ -428,6 +458,9 @@ class Emitter {
   /// Lowers the page; tokens are counted here and named once all the pages
   /// sharing them are lowered.
   void lower() {
+    for (final n in page.elements) {
+      n.readProperties = {};
+    }
     final was = (mathViewportWidth, mathViewportHeight);
     mathViewportWidth = page.width;
     mathViewportHeight = page.height;
@@ -932,28 +965,34 @@ class Emitter {
       dataDecls = [for (final s in dataDecls) rewriteSharedHelpers(s)];
     }
 
+    final defNames = [for (final d in _defs) d.name];
+    final animNames = [for (final a in _animWidgetDefs) a.cls];
     var promotedComponents = const <String, PromotedComponentRef>{};
     if (sc != null) {
       final nullableStyles = sheet?.nullableFnNames ?? const <String>{};
       if (!sc.frozen) {
-        for (final d in defs) {
-          sc.recordDef(page.id, d, nullableStyleNames: nullableStyles);
+        for (final (i, d) in _defs.indexed) {
+          if (!options.factorInteractiveComponents && d.sources.any((n) => n.controlTags.isNotEmpty)) continue;
+          sc.recordDef(page.id, defs[i], nullableStyleNames: nullableStyles);
         }
         for (final d in animDefs) {
-          sc.recordDef(page.id, d, nullableStyleNames: nullableStyles);
+          if (options.factorInteractiveComponents || page.root.controlTags.isEmpty) {
+            sc.recordDef(page.id, d, nullableStyleNames: nullableStyles);
+          }
         }
       } else {
         promotedComponents = sc.promotedFor(page.id);
         if (promotedComponents.isNotEmpty) {
-          final classDeclRx = RegExp(r'class\s+(_[A-Za-z][A-Za-z0-9]*)\s+extends\b');
           defs = [
-            for (final d in defs)
-              if (!promotedComponents.containsKey(classDeclRx.firstMatch(d)?[1])) d,
+            for (final (i, d) in defs.indexed)
+              if (!promotedComponents.containsKey(defNames[i])) d,
           ];
           animDefs = [
-            for (final d in animDefs)
-              if (!promotedComponents.containsKey(classDeclRx.firstMatch(d)?[1])) d,
+            for (final (i, d) in animDefs.indexed)
+              if (!promotedComponents.containsKey(animNames[i])) d,
           ];
+          defNames.removeWhere(promotedComponents.containsKey);
+          animNames.removeWhere(promotedComponents.containsKey);
           String replacePromoted(String s) => SharedComponents.rewriteCallSites(s, promotedComponents);
 
           body = replacePromoted(body);
@@ -964,15 +1003,16 @@ class Emitter {
         }
       }
     }
+    final declaredNames = Map<String, String>.identity();
     // Prune any unreachable private widget / animation / data declarations left
     // orphaned by late pure-state, disclosure, or component rewrites so
     // `dart analyze` never emits `unused_element` warnings.
     {
-      final classDeclRx = RegExp(r'class\s+(_[A-Za-z][A-Za-z0-9_]*)\s+extends\b');
-      final dataDeclRx = RegExp(r'(?:const|final)\s+(_[A-Za-z][A-Za-z0-9_]*)\s*=');
-      final defEntries = [for (final d in defs) (classDeclRx.firstMatch(d)?[1], d)];
-      final animEntries = [for (final d in animDefs) (classDeclRx.firstMatch(d)?[1], d)];
-      final dataEntries = [for (final d in dataDecls) (dataDeclRx.firstMatch(d)?[1], d)];
+      // Pair declarations with their defining IR entries before pruning and
+      // partitioning. No name recovery from generated declarations is needed.
+      final defEntries = [for (final (i, d) in defs.indexed) (defNames[i], d)];
+      final animEntries = [for (final (i, d) in animDefs.indexed) (animNames[i], d)];
+      final dataEntries = [for (final (i, d) in dataDecls.indexed) (_dataDecls[i].name, d)];
       final reachable = <String>{};
       final queue = <String>[...sizeLocals, ...hoistedWithSize, body, ..._pureStateDecls];
       void scanSource(String src, List<(String?, String)> pool, Set<String> seen) {
@@ -989,15 +1029,32 @@ class Emitter {
       for (var i = 0; i < queue.length; i++) {
         scanSource(queue[i], allPool, reachable);
       }
-      defs = [for (final (name, code) in defEntries) if (name == null || reachable.contains(name)) code];
-      animDefs = [for (final (name, code) in animEntries) if (name == null || reachable.contains(name)) code];
-      dataDecls = [for (final (name, code) in dataEntries) if (name == null || reachable.contains(name)) code];
+      for (final (name, code) in allPool) {
+        if (reachable.contains(name)) declaredNames[code] = name;
+      }
+      defs = [
+        for (final (name, code) in defEntries)
+          if (reachable.contains(name)) code,
+      ];
+      animDefs = [
+        for (final (name, code) in animEntries)
+          if (reachable.contains(name)) code,
+      ];
+      dataDecls = [
+        for (final (name, code) in dataEntries)
+          if (reachable.contains(name)) code,
+      ];
     }
 
     final screenTokensUsed = Set<String>.from(tokens.used);
     final totalSplitItems = defs.length + animDefs.length + _pureStateDecls.length + dataDecls.length;
-    final estLines = [body, ...defs, ...animDefs, ..._pureStateDecls, ...dataDecls]
-        .fold<int>(0, (acc, s) => acc + _estDeclLines(s));
+    final estLines = [
+      body,
+      ...defs,
+      ...animDefs,
+      ..._pureStateDecls,
+      ...dataDecls,
+    ].fold<int>(0, (acc, s) => acc + _estDeclLines(s));
     final hasHelperParts =
         (_usesInteractHelper && !shareInteract) ||
         (_usesFocusWithinHelper && !shareFocusWithin) ||
@@ -1024,6 +1081,7 @@ class Emitter {
         (_motion.isNotEmpty || _anims.isNotEmpty || screenVars.hasUsed || allParts.any((s) => s.contains('styles.')));
     final stylesCode = hasStyles ? rawStylesCode : null;
     stylesSource = stylesCode;
+    _emittedStyles = hasStyles ? sheet : null;
     if (hasStyles && sheet != null) {
       tokens.used.addAll(sheet.usedTokens);
     }
@@ -1074,6 +1132,7 @@ class Emitter {
                 usedPublicNames.isNotEmpty));
     final hasPromotedForms = sc != null && usedPublicNames.any(sc.componentUsesFormControls);
     final hasPromotedSelect = sc != null && usedPublicNames.any(sc.componentUsesSelectPopup);
+    _hasControls = hasFormControlWidgets || hasPromotedForms;
     final needsRequestForForms = sc != null && sc.useRequestRuntimeForForms && hasPromotedForms;
     usesNavigation =
         routeScopeGoRx.hasMatch(screenCodeOnly) ||
@@ -1167,6 +1226,22 @@ class Emitter {
         ),
     ];
 
+    _screenHelpers
+      ..clear()
+      ..addAll([
+        if (animDefs.isNotEmpty && !shareKeyframeDriver) '_KeyframeDriver',
+        if (_usesInteractHelper && !shareInteract) '_Interact',
+        if (_usesFocusWithinHelper && !shareFocusWithin) '_FocusWithin',
+        if (_usesFocusStateHelper && !shareFocusState) '_FocusState',
+        if (useUnfocusHelper && !shareUnfocus) '_unfocus',
+        if (allParts.any(usesWordJoinerInterpolation)) '_wordJoiner',
+      ]);
+    for (final (i, name) in _screenHelpers.indexed) {
+      declaredNames[helperDecls[i]] = name;
+    }
+    _declarationModules
+      ..clear()
+      ..addEntries(declaredNames.values.map((name) => MapEntry(name, entryRelPath)));
     partFiles.clear();
     final partNames = <String>[];
     relativePath = entryRelPath;
@@ -1181,6 +1256,9 @@ class Emitter {
         helperDecls: helperDecls,
       );
       for (final MapEntry(key: partFile, value: decls) in builtParts.entries) {
+        for (final decl in decls) {
+          if (declaredNames[decl] case final name?) _declarationModules[name] = paths.screenPart(stem, partFile);
+        }
         partNames.add(partFile);
         partFiles[paths.screenPart(stem, partFile)] = [
           "part of '$fileName';",
@@ -1213,6 +1291,8 @@ class Emitter {
       if (RegExp(r'(?<![.\w])LinearProgressIndicator\s*\(').hasMatch(screenCodeOnly)) 'LinearProgressIndicator',
       if (RegExp(r'(?<![.\w])Radio\s*\(').hasMatch(screenCodeOnly)) 'Radio',
     ];
+    _importsCssBox = screenUsesCssBox;
+    _importsMaterial = screenMaterialSymbols.isNotEmpty;
     return [
       '// Generated by h2f from ${page.id}.',
       if (screenUsesAsync) "import 'dart:async' show Timer;",
@@ -1221,6 +1301,7 @@ class Emitter {
       if (screenUsesUi) "import 'dart:ui' show ImageFilter;",
       if (screenUsesAsync || usesMath || screenUsesUi || screenUsesBase64) '',
       if (screenUsesCssBox) "import 'package:css_box/css_box.dart';",
+      if (screenMaterialSymbols.isNotEmpty) '// ignore: deprecated_member_use',
       if (screenMaterialSymbols.isNotEmpty)
         "import 'package:flutter/material.dart' show ${screenMaterialSymbols.join(', ')};",
       if (screenUsesServices) "import 'package:flutter/services.dart' show LogicalKeyboardKey;",
@@ -1943,13 +2024,58 @@ class Emitter {
     return true;
   }
 
-  X _wrapSlotLoop(Node n, X item) => switch (n.slotLoop) {
-    final loop? => ForX.indexed(loop.varName, loop.countExpr, item),
-    null => item,
-  };
+  // Host bindings are data. Only this backend supplies Flutter call syntax.
+  static String _binding(String name, {bool identifier = false}) {
+    final valid = identifier ? RegExp(r'^[a-zA-Z_]\w*$') : RegExp(r'^[a-zA-Z_]\w*(?:\.\w+|\[\w+\])*$');
+    if (!valid.hasMatch(name)) throw FormatException('Invalid host reference', name);
+    return name;
+  }
+
+  X _wrapSlotLoop(Node n, X item) {
+    if (n.hostRepeat case final repeat?) {
+      final count = repeat.countExpr ?? '${_binding(repeat.collection)}.length';
+      return ForX.indexed(
+        _binding(repeat.itemVar, identifier: true),
+        RegExp(r'^\d+$').hasMatch(count) ? count : _binding(count),
+        item,
+      );
+    }
+    return n.slotLoop == null ? item : ForX.indexed(n.slotLoop!.varName, n.slotLoop!.countExpr, item);
+  }
+
+  X _hostWidget(HostSlot slot, HostRepeat? repeat) {
+    X param(Object? v) => switch (v) {
+      {'ref': final String ref} => Lit(_binding(ref), k: false),
+      String value => Lit.string(value),
+      bool() || num() || null => Lit('$v'),
+      List values => ListX(values.map(param).toList()),
+      _ => throw const FormatException('Invalid host parameter'),
+    };
+    final target = repeat?.templateRef ?? slot.role;
+    final owner = slot.owner == null ? '' : '${_binding(slot.owner!)}.';
+    final args = <String, X>{};
+    if (repeat != null) {
+      final index = _binding(repeat.itemVar, identifier: true);
+      args['index'] = Lit(index, k: false);
+      if (repeat.itemId case final id?) args['itemId'] = Lit(_binding(id), k: false);
+      if (repeat.selectionPredicate case final predicate?) {
+        final operands = predicate.split('==').map((s) => _binding(s.trim())).toList();
+        if (operands.length > 2) throw const FormatException('Invalid host selection');
+        args['selected'] = Lit(operands.join(' == '), k: false);
+      }
+      if (repeat.measuredBy case final ref?) args['key'] = Lit('${_binding(ref)}[$index]', k: false);
+    }
+    for (final e in slot.params.entries) {
+      args[_binding(e.key, identifier: true)] = param(e.value);
+    }
+    if (slot.actionId case final action?) args['onTap'] = Lit(_binding(action), k: false);
+    return Call('$owner${_binding(target)}', pos: [const Lit('context', k: false)], named: args, ctorConst: false);
+  }
 
   X _boxOf(Node n, Ctx ctx, {bool frame = false}) {
     stats.elements++;
+    if (n.hostSlot case final slot?) return _hostWidget(slot, n.hostRepeat);
+    if (n.hostRepeat?.templateRef case final role?) return _hostWidget(HostSlot(role: role), n.hostRepeat);
     if (n.slotExpr case final expr?) return Lit(expr, k: false);
     if (_srOnly(n)) {
       // Read out, not drawn: its text as a label on an empty box of its
@@ -2356,9 +2482,10 @@ class Emitter {
     X drawn = _sized(n, ctx, body, sizes, replaced: replaced, inset: pad + bor);
 
     drawn = _keywordWidth(n, ctx, drawn, sizes);
+    drawn = _outline(n, drawn);
 
-    final blend = _mixMode(n['mix-blend-mode']) ??
-        (n['isolation'] == 'isolate' && _containsBlend(n) ? 'srcOver' : null);
+    final blend =
+        _mixMode(n['mix-blend-mode']) ?? (n['isolation'] == 'isolate' && _containsBlend(n) ? 'srcOver' : null);
     final filter = _elementFilter(n['filter']);
     if (filter != null) {
       if (blend != null) {
@@ -2422,6 +2549,25 @@ class Emitter {
         n.attrs['id']!.isNotEmpty &&
         _fragmentTargets.contains(n.attrs['id'])) {
       wrapped = Call('HtmlAnchorTarget', named: {'id': Lit(str(n.attrs['id']!)), 'child': wrapped});
+    }
+    // Native label-bearing controls and _tapOf already set their semantics.
+    final ownsLabel = const {'button', 'summary', 'meter', 'progress'}.contains(n.tag) ||
+        (n.tag == 'a' && n.attrs.containsKey('href')) ||
+        (n.tag == 'input' &&
+            const {'button', 'submit', 'reset', 'image', 'checkbox', 'radio'}.contains(_controlKind(n)));
+    final label = ownsLabel ? null : n.accessibleName;
+    if (n.attrs['aria-hidden'] == 'true') {
+      wrapped = Call('ExcludeSemantics', named: {'child': wrapped});
+    } else if (n.accessibleDescription != null || (label?.isNotEmpty ?? false)) {
+      wrapped = Call(
+        'Semantics',
+        named: {
+          if (label?.isNotEmpty ?? false) 'label': Lit.string(label!),
+          if (n.accessibleDescription != null) 'hint': Lit.string(n.accessibleDescription!),
+          'child': wrapped,
+        },
+        ctorConst: false,
+      );
     }
     var result = _candidate(n, wrapped);
     // `position: sticky` (css-position-3 3.4): laid out in the flow, drawn
@@ -2573,8 +2719,8 @@ class Emitter {
   /// [out] with what activating [n] does: typed [HtmlLink] for `<a href>` and
   /// form submit controls (Decision 9), or [GestureDetector] for other controls.
   X _tapOf(Node n, X out) {
-    final ariaLabel = n.attrs['aria-label']?.trim();
-    final labelArg = ariaLabel != null && ariaLabel.isNotEmpty ? Lit(str(ariaLabel)) : null;
+    final ariaLabel = n.label?.trim();
+    final labelArg = ariaLabel != null && ariaLabel.isNotEmpty ? Lit.string(ariaLabel) : null;
 
     if (_isDisabled(n)) {
       final isBtn = n.tag == 'button' ||
@@ -2621,7 +2767,7 @@ class Emitter {
         if (hasRoute && toggleCall != null) {
           tapAction = Lit('() { ${toggleCall.render(false)}; RouteScope.go(context, ${str(href)}); }', k: false);
         } else if (hasRoute) {
-          tapAction = Fn('', Call('RouteScope.go', pos: [const Lit('context'), Lit(str(href))], ctorConst: false));
+          tapAction = Fn('', Call('RouteScope.go', pos: [const Lit('context'), Lit.string(href)], ctorConst: false));
         } else if (toggleCall != null) {
           tapAction = Fn('', toggleCall);
         } else {
@@ -2701,7 +2847,10 @@ class Emitter {
                   'GestureDetector',
                   named: {
                     'behavior': const Lit('HitTestBehavior.translucent'),
-                    'onTap': Fn('', Call('RouteScope.go', pos: [const Lit('context'), Lit(str(action))], ctorConst: false)),
+                    'onTap': Fn(
+                      '',
+                      Call('RouteScope.go', pos: [const Lit('context'), Lit.string(action)], ctorConst: false),
+                    ),
                     'child': visualChild,
                   },
                   ctorConst: false,
@@ -2743,11 +2892,24 @@ class Emitter {
     }
 
     if (n.tag == 'select' && !options.referenceOnly && !_isDisabled(n)) {
+      if (n.attrs.containsKey('multiple') || n.control?['multiple'] == true) {
+        stats.gap('multiple select uses single selection');
+      }
       if (_selectOptions(n) case (final opts, final initIdx)) {
         return Call(
           'HtmlSelect',
           named: {
-            'options': ListX([for (final o in opts) Lit(str(o))]),
+            'options': TypedListX('HtmlSelectOption', [
+              for (final o in opts)
+                Call(
+                  'HtmlSelectOption',
+                  named: {
+                    'label': Lit.string(o.label),
+                    if (o.value != o.label) 'value': Lit.string(o.value),
+                    if (o.disabled) 'disabled': const Lit('true'),
+                  },
+                ),
+            ]),
             if (initIdx != 0) 'initialIndex': Lit('$initIdx'),
             'child': out,
           },
@@ -2787,7 +2949,8 @@ class Emitter {
   /// The slot a placeholder's box holds (placeholders.dart).
   Call? _slot(Node n) {
     final a = {...n.attrs, ...n.hookAttrs};
-    final color = a['color'] == null ? null : _color(a['color']);
+    final rawColor = a['color'];
+    final color = _color(rawColor != null && rawColor.contains('var(') ? n.attrs['color'] : rawColor);
     switch (n.tag) {
       case 'tab-bar':
         usesTabBar = true;
@@ -2798,12 +2961,13 @@ class Emitter {
       case 'home-indicator':
         return Call('HomeIndicatorSlot', named: {'color': color});
       case 'icon':
+        _assetsOf(n).icons.add(a['name'] ?? '');
         final rawSize = a['size'];
         final iconSize = px(rawSize) ?? double.tryParse(rawSize ?? '') ?? 24;
         final iconWeight = double.tryParse(a['weight'] ?? '');
         return Call(
           'IconSlot',
-          pos: [Lit(str(a['name'] ?? ''))],
+          pos: [_assetLiteral(n, a['name'] ?? '')],
           named: {
             'size': nx(iconSize),
             'color': color,
@@ -3520,7 +3684,7 @@ class Emitter {
       final emoji = _Text._emoji.hasMatch(text);
       widget = Call(
         'Text',
-        pos: [Lit(str(text))],
+        pos: [Lit.string(text)],
         named: {
           'key': options.keys && mk.id != null ? Call('Key', pos: [Lit(str(mk.id!))]) : null,
           'softWrap': const Lit('false'),
@@ -4426,18 +4590,26 @@ class Emitter {
 
   String _controlKind(Node n) => '${n.control?['kind'] ?? n.attrs['type'] ?? n.tag}'.toLowerCase();
 
-  (List<String>, int)? _selectOptions(Node n) {
+  (List<({String label, String value, bool disabled})>, int)? _selectOptions(Node n) {
     final raw = n.control?['options'];
     if (raw is! List || raw.isEmpty) return null;
-    final opts = <String>[];
-    var initIdx = 0;
+    final opts = <({String label, String value, bool disabled})>[];
+    var initIdx = -1;
     for (final item in raw) {
+      if (item is String) {
+        opts.add((label: item, value: item, disabled: false));
+        continue;
+      }
       if (item is! Map) continue;
       final label = '${item['label'] ?? item['value'] ?? ''}'.trim();
       if (item['selected'] == true) initIdx = opts.length;
-      opts.add(label);
+      opts.add((label: label, value: '${item['value'] ?? label}', disabled: item['disabled'] == true));
     }
-    return opts.isEmpty ? null : (opts, initIdx);
+    if (initIdx < 0 && n.control?['value'] != null) {
+      initIdx = opts.indexWhere((o) => !o.disabled && o.value == n.control!['value']);
+    }
+    if (initIdx < 0) initIdx = opts.indexWhere((o) => !o.disabled);
+    return opts.isEmpty ? null : (opts, math.max(0, initIdx));
   }
 
   X? _firstGradientColor(String? bgImage) {
@@ -4499,14 +4671,14 @@ class Emitter {
   X? _controlLine(Node n) {
     // HTML5 `<progress>` and `<meter>` (HTML §§4.10.13–14): render determinate
     // value bars using stock Flutter `Align` + `FractionallySizedBox` + `ColoredBox`
-    // with Flutter `Semantics`, leaving indeterminate gradient-animated bars untouched.
+    // with Flutter semantics. Indeterminate progress has no numeric value.
     if (!options.referenceOnly &&
         (n.tag == 'progress' || n.tag == 'meter') &&
         n.kids.isEmpty &&
         (n['background-image'] ?? 'none') == 'none') {
       final isProgress = n.tag == 'progress';
       final hasValAttr = n.attrs.containsKey('value') || (n.control != null && n.control!['value'] != null);
-      if (isProgress && !hasValAttr) return null; // indeterminate `<progress>`
+      final indeterminate = isProgress && !hasValAttr;
       double? numAttr(String key) {
         final ctrlVal = n.control?[key];
         if (ctrlVal is num) return ctrlVal.toDouble();
@@ -4552,17 +4724,29 @@ class Emitter {
           (isProgress ? _color(n['color']) : null) ??
           Call('Color', pos: [Lit(defaultBarHex)]);
       final trackBgRaw = trackPart?['background-color'];
-      final trackBg = (trackBgRaw != null && (cssColor(trackBgRaw) ?? 0) != 0) ? _color(trackBgRaw) : null;
-      final trackRadiusPx = parseLen(trackPart?['border-top-left-radius'])?.px ?? 0.0;
+      final trackBg =
+          _color(trackBgRaw ?? n['background-color']) ??
+          (isProgress ? Call('Color', pos: [const Lit('0x33767676')]) : null);
+      final trackRadiusPx =
+          parseLen(trackPart?['border-top-left-radius'] ?? n['border-top-left-radius'])?.px ?? (isProgress ? 4.0 : 0.0);
       final cw = _bb(n, 'width', horizontal: true);
       final ch = _bb(n, 'height', horizontal: false);
-      final boundedW = (cw != null && cw.isPx) ||
+      final boundedW =
+          (cw != null && cw.isPx) ||
           (cw != null && cw.share != null && _display(n) == 'block' && _widthFromAbove(n, forLayout: true));
       final boundedH = ch != null && ch.isPx;
       final fs = px((n.text ?? _inheritedText(n))['font-size']) ?? 16.0;
       final defaultW = isProgress ? fs * 10 : fs * 5;
       final defaultH = fs;
-      X bar = frac <= 0
+      X bar = indeterminate
+          ? Call(
+              'LinearProgressIndicator',
+              named: {
+                'color': barColor,
+                'backgroundColor': Call('Color', pos: [const Lit('0x00000000')]),
+              },
+            )
+          : frac <= 0
           ? Call('SizedBox.shrink')
           : Call(
               'Align',
@@ -4580,8 +4764,13 @@ class Emitter {
             );
       if (trackBg != null) {
         if (trackRadiusPx > 0) {
-          final radX = Call('BorderRadius.all', pos: [Call('Radius.circular', pos: [nx(trackRadiusPx)])]);
-          if (frac > 0) {
+          final radX = Call(
+            'BorderRadius.all',
+            pos: [
+              Call('Radius.circular', pos: [nx(trackRadiusPx)]),
+            ],
+          );
+          if (frac > 0 || indeterminate) {
             bar = Call('ClipRRect', named: {'borderRadius': radX, 'child': bar});
           }
           bar = Call(
@@ -4605,13 +4794,13 @@ class Emitter {
           },
         );
       }
-      final ariaLabel = n.attrs['aria-label']?.trim();
-      final labelArg = ariaLabel != null && ariaLabel.isNotEmpty ? Lit(str(ariaLabel)) : null;
+      final ariaLabel = n.label?.trim();
+      final labelArg = ariaLabel != null && ariaLabel.isNotEmpty ? Lit.string(ariaLabel) : null;
       return Call(
         'Semantics',
         named: {
           if (labelArg != null) 'label': labelArg,
-          'value': Lit(str('${(frac * 100).round()}%')),
+          if (!indeterminate) 'value': Lit(str('${(frac * 100).round()}%')),
           'child': bar,
         },
         ctorConst: false,
@@ -4631,8 +4820,8 @@ class Emitter {
           customAccent == null || customAccent.render(false) == 'const Color(0xFF0075FF)';
       final hasAccentVariant = _variesProp(n, 'accent-color');
       final isDisabled = _isDisabled(n);
-      final ariaLabel = n.attrs['aria-label']?.trim();
-      final labelArg = ariaLabel != null && ariaLabel.isNotEmpty ? Lit(str(ariaLabel)) : null;
+      final ariaLabel = n.label?.trim();
+      final labelArg = ariaLabel != null && ariaLabel.isNotEmpty ? Lit.string(ariaLabel) : null;
       final isRadio = kind == 'radio';
       Call buildControl(X stateExpr) => Call(
         isRadio ? 'HtmlRadio' : 'HtmlCheckbox',
@@ -4682,7 +4871,7 @@ class Emitter {
           Call(
             'context.stateOf',
             pos: [
-              Lit(str(holder)),
+              Lit.string(holder),
               Lit('$initChecked'),
               MapX([_sk(flipKey)], [Lit('${!initChecked}')]),
             ],
@@ -4706,12 +4895,15 @@ class Emitter {
       final initVal = (rawVal ?? (minVal + maxVal) / 2).clamp(minVal, maxVal);
       final bgImg = n['background-image'];
       final accent =
-          _color(n['accent-color']) ?? _firstGradientColor(bgImg) ?? Call('Color', pos: [const Lit('0xFF0075FF')]);
+          _color(n.parts?['slider-thumb']?['background-color']) ??
+          _color(n['accent-color']) ??
+          _firstGradientColor(bgImg);
       final hasGradientBg = bgImg != null && bgImg != 'none';
       final trackBg = _color(n['background-color']);
       final isNative = (n['appearance'] ?? 'auto') != 'none';
       final rawBg = n['background-color']?.trim().toLowerCase();
-      final isDefaultNativeBg = rawBg == null ||
+      final isDefaultNativeBg =
+          rawBg == null ||
           rawBg == 'rgb(255, 255, 255)' ||
           rawBg == 'rgba(255, 255, 255, 1)' ||
           rawBg == '#ffffff' ||
@@ -4733,8 +4925,7 @@ class Emitter {
           'initialValue': Lit(fmt(initVal)),
           if (stepVal != 1) 'step': Lit(fmt(stepVal)),
           'accentColor': accent,
-          if (hasRangeVariant || showTrackColor)
-            'trackColor': showTrackColor ? trackBg : Call('Color', pos: [const Lit('0xFFEFEFEF')]),
+          'trackColor': _color(n.parts?['slider-track']?['background-color']) ?? (showTrackColor ? trackBg : null),
           if (hasRangeVariant || isNative) 'thumbSize': isNative ? const Lit('16') : const Lit('18'),
           if (hasRangeVariant || isNative || hasSolidCustomTrack)
             'solidThumb': (isNative || hasSolidCustomTrack) ? const Lit('true') : const Lit('false'),
@@ -4934,26 +5125,15 @@ class Emitter {
                   : (mw.share != null && mw.px == 0 && !mw.viewport && ancRoomW != null ? ancRoomW * mw.share! : null));
         double? effOuterW = ownW;
         if (capW != null) effOuterW = effOuterW == null ? capW : math.min(effOuterW, capW);
-        final double? innerCapW = effOuterW != null ? effOuterW - insetH : (ancRoomW != null ? ancRoomW - insetH : null);
+        final double? innerCapW = effOuterW != null
+            ? effOuterW - insetH
+            : (ancRoomW != null ? ancRoomW - insetH : null);
         final tooNarrow = innerCapW != null && innerCapW < 24.0;
         if (!hidePicker && !tooNarrow) {
-          final iconColor = _color(pickerPart?['color']) ?? _color(t['color'] ?? n['color']);
-          final hasColorVariant = _variesProp(n, 'color');
-          final icon = Call(
-            'HtmlDatePickerIcon',
-            named: {
-              if (iconColor != null || hasColorVariant) 'color': iconColor ?? Call('Color', pos: [const Lit('0xFF1F1F1F')]),
-            },
-          );
+          final iconColor = _color(pickerPart?['color']) ?? (c['nativeColor'] == true ? null : _color(n['color']));
+          final icon = Call('HtmlDatePickerIcon', named: {'color': iconColor});
           final boundedW = _widthFromAbove(n, forLayout: true);
-          text = Call(
-            'HtmlDateField',
-            named: {
-              if (boundedW) 'expand': const Lit('true'),
-              'icon': icon,
-              'child': text,
-            },
-          );
+          text = Call('HtmlDateField', named: {if (boundedW) 'expand': const Lit('true'), 'icon': icon, 'child': text});
         }
       }
       // Blink UA stylesheet (`input::-webkit-datetime-edit-fields-wrapper`):
@@ -5021,8 +5201,8 @@ class Emitter {
         'HtmlTextInput',
         named: {
           'restChild': text,
-          if (value.isNotEmpty) 'initialValue': Lit(str(value)),
-          if (placeholder.isNotEmpty) 'placeholder': Lit(str(placeholder)),
+          if (value.isNotEmpty) 'initialValue': Lit.string(value),
+          if (placeholder.isNotEmpty) 'placeholder': Lit.string(placeholder),
           'style': _textStyle(t, emoji: false, node: n),
           if (align != null) 'textAlign': Lit(align),
           if (kind == 'password') 'obscureText': const Lit('true'),
@@ -5449,6 +5629,8 @@ class Emitter {
             _BoxCache._mapsEqual(old.attrs, nextSelf.attrs) &&
             _BoxCache._mapsEqual(old.vars, nextSelf.vars) &&
             old.svg == nextSelf.svg &&
+            old.control == nextSelf.control &&
+            old.parts == nextSelf.parts &&
             _BoxCache._mapsEqual(old.placeholder?.style, nextSelf.placeholder?.style) &&
             _BoxCache._mapsEqual(old.placeholder?.text, nextSelf.placeholder?.text);
         if (same) continue;
@@ -5620,29 +5802,38 @@ class Emitter {
         final selfStillHidden = ref._display(old) == 'none' && (frameStyle['display'] ?? 'none') == 'none';
         if (parentHidden || selfStillHidden) return reuse.rootTree!;
       }
-      final nextSelf = Node(
-        id: old.id,
-        tag: old.tag,
-        name: old.name,
-        attrs: old.attrs,
-        style: {...old.style, ...frameStyle},
-        vars: old.vars,
-        text: old.text,
-        svg: old.svg,
-        parent: old.parent,
-        ranges: old.ranges,
-        states: old.states,
-        starting: old.starting,
-        control: old.control,
-        hookAttrs: old.hookAttrs,
-        natural: old.natural,
-        slotExpr: old.slotExpr,
-        slotLoop: old.slotLoop,
-      )
-        ..pseudo = old.pseudo
-        ..active = old.active
-        ..frame = frameStyle
-        ..placeholder = old.placeholder;
+      final nextSelf =
+          Node(
+              id: old.id,
+              tag: old.tag,
+              name: old.name,
+              attrs: old.attrs,
+              style: {...old.style, ...frameStyle},
+              vars: old.vars,
+              text: old.text,
+              svg: old.svg,
+              parent: old.parent,
+              ranges: old.ranges,
+              states: old.states,
+              starting: old.starting,
+              control: old.control,
+              hookAttrs: old.hookAttrs,
+              natural: old.natural,
+              slotExpr: old.slotExpr,
+              slotLoop: old.slotLoop,
+              hostSlot: old.hostSlot,
+              hostRepeat: old.hostRepeat,
+              hostHook: old.hostHook,
+              parts: old.parts,
+              originalTag: old.originalTag,
+              accessibleName: old.accessibleName,
+              accessibleDescription: old.accessibleDescription,
+              interactive: old.interactive,
+            )
+            ..pseudo = old.pseudo
+            ..active = old.active
+            ..frame = frameStyle
+            ..placeholder = old.placeholder;
       final match = reuse.localPatchTarget(old, nextSelf);
       if (match == null) return null;
       final target = match.target;
@@ -6164,7 +6355,7 @@ class Emitter {
       runs.last.$3.add(xs[i]);
     }
     for (final (holder, keys, values) in runs) {
-      out = Call('context.stateOf', pos: [Lit(str(holder)), out, MapX(keys, values)], ctorConst: false);
+      out = Call('context.stateOf', pos: [Lit.string(holder), out, MapX(keys, values)], ctorConst: false);
     }
     final tracks = <String, List<(X, _Group)>>{};
     for (var i = 1; i < xs.length; i++) {
@@ -10047,7 +10238,7 @@ class Emitter {
     final pointer = s != null && s.any(const {'hover', 'active', 'focus', 'focus-visible', 'focus-within'}.contains);
     var w = out;
     if (toggles != null) {
-      final ariaLabel = (n.tag == 'button' || n.tag == 'summary') ? n.attrs['aria-label']?.trim() : null;
+      final ariaLabel = (n.tag == 'button' || n.tag == 'summary') ? n.label?.trim() : null;
       final hasBtnAriaLabel = ariaLabel != null && ariaLabel.isNotEmpty;
       if (hasBtnAriaLabel) {
         w = Call('ExcludeSemantics', named: {'child': w});
@@ -10068,7 +10259,7 @@ class Emitter {
       if (hasBtnAriaLabel) {
         w = Call(
           'Semantics',
-          named: {'button': const Lit('true'), 'label': Lit(str(ariaLabel)), 'child': w},
+          named: {'button': const Lit('true'), 'label': Lit.string(ariaLabel), 'child': w},
           ctorConst: false,
         );
       }
@@ -12775,9 +12966,17 @@ class Emitter {
         silent,
         doc: doc,
         owners: owners,
+        sources: [
+          for (final r in g)
+            if (_refNode[r] case final node?) node,
+        ],
+        roles: {for (final i in differ) names[i]!: first[i].role},
       ),
     );
     for (final r in g) {
+      for (final i in differ) {
+        _dynamicLeaf(leavesOf[r]![i].x, first[i].role);
+      }
       r.call = Call(name, named: {for (final i in differ) names[i]!: leavesOf[r]![i].x});
     }
   }
@@ -16940,9 +17139,21 @@ class _FocusStateState extends State<_FocusState> {
 /// A private widget: its name, its parameters (name, type), the subtree
 /// its first use was and which of that subtree's leaves are parameters.
 class _Def {
-  _Def(this.name, this.params, this.body, this.subst, this.silent, {this.doc, Map<String, String> owners = const {}})
-    : owners = Map<String, String>.of(owners);
+  _Def(
+    this.name,
+    this.params,
+    this.body,
+    this.subst,
+    this.silent, {
+    this.doc,
+    this.sources = const [],
+    this.roles = const {},
+    Map<String, String> owners = const {},
+  }) : owners = Map<String, String>.of(owners);
   final String name;
+
+  final List<Node> sources;
+  final Map<String, String> roles;
 
   /// The owners of states its uses differ in, and their parameters.
   final Map<String, String> owners;

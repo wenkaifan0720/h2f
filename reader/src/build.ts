@@ -7,7 +7,7 @@ import { svgMarkup, svgTextRuns, type SvgCtx } from "./svg";
 import { coverageOf, fontInfo } from "./cmap.ts";
 import { fallbackClass, sysCoverage, systemFallback } from "./fallback.ts";
 import { authorSheets, inlineDecls, nonWs, uaSheets } from "./sheets.ts";
-import { candsFor, customProps, hintsOf, resolveVars, subst, physical, setRegistered, winners, type Cand, type ContainerCtx, type WinnerOut } from "./cascade.ts";
+import { candsFor, customProps, hintsOf, resolveVars, varSource, subst, physical, setRegistered, winners, type Cand, type ContainerCtx, type WinnerOut } from "./cascade.ts";
 import { containerQueriesMatch, estimateBox, type BoxEst } from "./container.ts";
 import { clearFontPending, fontPending } from "./registered.ts";
 import { compileList, disabledEl as isEffectivelyDisabled, menuSelect, selectSize, setForce, type Compiled, type Force } from "./selectors.ts";
@@ -35,7 +35,7 @@ const ATTRS = ["id", "src", "alt", "href", "role", "aria-label", "aria-current",
   "target", "download", "rel", "referrerpolicy", "action", "method", "enctype", "form", "formaction", "formmethod",
   "formtarget", "formenctype",
   "popover", "popovertarget", "popovertargetaction", "commandfor", "command", "closedby", "low", "high", "optimum",
-  "poster"];
+  "poster", "aria-labelledby", "aria-describedby", "aria-hidden", "lang", "dir", "tabindex"];
 const CONTROL_TAGS = new Set(["input", "textarea", "select", "button", "progress", "meter", "output", "video", "audio"]);
 const TEXTUAL_INPUT = new Set(["text", "search", "url", "tel", "email", "password", "number"]);
 const ICON_ATTRS = ["name", "size", "color", "weight"];
@@ -590,7 +590,7 @@ function readOnce(site: Site, opts: ReadOpts, x: OnceOpts = {}, cache?: PageCach
         const value = subst(c.value, (key) => customs.get(key) ?? null);
         return expand(c.name, value ?? "unset").map(([lh]) => physical(lh, wm, rtl));
       }));
-      const style = Object.fromEntries(Object.keys(w.style).sort().filter((k) => mine.has(k)).map((k) => [k, w.style[k]!]));
+      const style = Object.fromEntries(Object.keys(w.style).sort().filter((k) => mine.has(physical(k, wm, rtl))).map((k) => [k, w.style[k]!]));
       if (!Object.keys(style).length) continue;
       const part: any = { style };
       if (name === "file-selector-button") { const t = textOf(w.cs); part.text = Object.fromEntries(PART_TEXT.filter((k) => k in t).map((k) => [k, t[k]])); }
@@ -836,7 +836,7 @@ function readOnce(site: Site, opts: ReadOpts, x: OnceOpts = {}, cache?: PageCach
   const controlOf = (el: Element, tag: string): any => {
     const kind = tag === "input" ? (attr(el, "type") ?? "text").toLowerCase() : tag;
     const num = (a: string, d: number) => { const v = attr(el, a); const x = v === null ? NaN : parseFloat(v); return Number.isFinite(x) ? x : d; };
-    if (tag === "progress") { const max = num("max", 1); return { kind, value: attr(el, "value") === null ? null : Math.min(Math.max(num("value", 0), 0), max), max }; }
+    if (tag === "progress") { const raw = num("max", 1), max = raw > 0 ? raw : 1; return { kind, value: attr(el, "value") === null ? null : Math.min(Math.max(num("value", 0), 0), max), max }; }
     if (tag === "meter") { const min = num("min", 0), max = num("max", 1); const value = Math.min(Math.max(num("value", 0), min), max); return { kind, value, min, max, low: num("low", min), high: num("high", max), optimum: num("optimum", (min + max) / 2) }; }
     if (tag === "output") return { kind, value: textContent(el) };
     if (tag === "video" || tag === "audio") return { kind, controls: attr(el, "controls") !== null };
@@ -898,7 +898,7 @@ function readOnce(site: Site, opts: ReadOpts, x: OnceOpts = {}, cache?: PageCach
     const constrained = Math.max(parseFloat(minimum) || 0, Math.min(height, maximum === "none" ? Infinity : parseFloat(maximum)));
     return Number.isFinite(constrained) ? String(constrained) + "px" : null;
   };
-  type BaseSnap = { id: string; tag: string; attrs: Record<string, string>; style: Record<string, string>; text?: Record<string, string>; svg?: string; pseudo?: Record<string, { id: string; tag: string; style: Record<string, string>; text?: Record<string, string>; textAll?: Record<string, string> }>; childEls: Element[] };
+  type BaseSnap = { vars?: Record<string, string>; control?: any; parts?: any; id: string; tag: string; attrs: Record<string, string>; style: Record<string, string>; text?: Record<string, string>; svg?: string; pseudo?: Record<string, { id: string; tag: string; style: Record<string, string>; text?: Record<string, string>; textAll?: Record<string, string> }>; childEls: Element[] };
   const baseSnapByEl = new Map<Element, BaseSnap>();
   const baseProbeCache = new Map<Element, any>();
   const baseSvgTr = new Map<Element, Record<string, string> | null>();
@@ -912,7 +912,7 @@ function readOnce(site: Site, opts: ReadOpts, x: OnceOpts = {}, cache?: PageCach
     const o: any = {
       id: snap.id,
       tag: snap.tag,
-      attrs: snap.attrs,
+      attrs: snap.attrs, vars: snap.vars, parts: snap.parts, control: snap.control,
       style: snap.style,
       ...(snap.text !== undefined ? { text: snap.text } : {}),
       textAll: textOfState(st),
@@ -990,6 +990,14 @@ function readOnce(site: Site, opts: ReadOpts, x: OnceOpts = {}, cache?: PageCach
       }
     if (tag === "icon") for (const a of ICON_ATTRS) { const v = attr(el, a); if (v !== null) attrs[a] = v; }
     const out: any = { id, tag, name: attr(el, "layer-name"), attrs, style };
+    // Keep references and their labels together before hosts split regions.
+    const referencedText = (ids: string) => ids.trim().split(/\s+/).map((id) => {
+      const ref = getById(doc, id);
+      return ref ? attr(ref, "aria-label") || textContent(ref) : "";
+    }).join(" ").replace(/\s+/g, " ").trim();
+    if (attrs["aria-labelledby"]) out.accessibleName = referencedText(attrs["aria-labelledby"]);
+    if (attrs["aria-describedby"]) out.accessibleDescription = referencedText(attrs["aria-describedby"]);
+    if (Object.keys(el.attribs).some((a) => /^on(click|pointer|touch|mouse|key|input|change)/i.test(a))) out.interactive = true;
     if (tag === "select" && !menuSelect(el) && style.height === "auto" && st.cs.winners.get("height")?.computed) {
       const height = listHeight(el, st.cs);
       if (height !== null) out.style = { ...style, height };
@@ -1002,6 +1010,15 @@ function readOnce(site: Site, opts: ReadOpts, x: OnceOpts = {}, cache?: PageCach
       const raw = attr(el, "data-h2f-hook-attrs");
       if (raw) { try { ha = JSON.parse(raw); } catch { msgs.add(where(el), id + ": data-h2f-hook-attrs is not JSON"); } }
       out.hook = { tag: hookTag, attrs: ha && typeof ha === "object" && !Array.isArray(ha) ? ha : {} };
+    }
+    if (tag === "icon" || hookTag === "icon") {
+      const raw = out.hook?.attrs?.color ?? attrs.color;
+      if (typeof raw === "string" && /var\(/i.test(raw)) {
+        const resolved = subst(raw, (key) => st.customs.get(key) ?? null);
+        const source = varSource(raw, st.customs);
+        if (resolved != null) attrs.color = resolved.trim();
+        if (source) out.vars = { ...vars, color: source };
+      }
     }
     const cs = st.cs;
     if (tag === "svg") {
@@ -1057,7 +1074,12 @@ function readOnce(site: Site, opts: ReadOpts, x: OnceOpts = {}, cache?: PageCach
       const parts = partsOf(el, tag, itype);
       if (parts) out.parts = parts;
       if (Object.keys(pseudo).length) out.pseudo = pseudo;
-      if (isControl) out.control = controlOf(el, tag);
+      if (isControl) {
+        out.control = controlOf(el, tag);
+        if (tag === "input" && /^(date|datetime-local|month|week)$/.test(itype) && !cs.winners.get("color")?.authored) {
+          out.control.nativeColor = true;
+        }
+      }
       if (tag === "video" && !attr(el, "poster")) msgs.add(where(el), "video with no poster: its first frame is not drawn here");
       if (tag === "audio") delete attrs.src;
       if (tag === "canvas" || tag === "iframe" || tag === "embed" || tag === "object") msgs.add(where(el), tag + ": what it draws needs a browser (left out)");
@@ -1475,7 +1497,7 @@ function readOnce(site: Site, opts: ReadOpts, x: OnceOpts = {}, cache?: PageCach
   const motion = motionOf(tree);
   const isFrame = tree.style.width === opts.viewport.width + "px" && tree.style.height === opts.viewport.height + "px";
   const page = {
-    format: "h2f.page/2",
+    format: "h2f.page/3",
     source: htmlPath,
     sourceBytes: { html: nonWsBuf(buf), css: author.cssBytes, svg: svgBytes },
     viewport: { width: opts.viewport.width, height: opts.viewport.height },
@@ -2135,7 +2157,7 @@ function readOnce(site: Site, opts: ReadOpts, x: OnceOpts = {}, cache?: PageCach
         if (c.id) { const ce = elOf.get(c.id); if (ce) childEls.push(ce); }
       }
       baseSnapByEl.set(el, {
-        id: o.id, tag: o.tag, attrs: o.attrs, style: o.style,
+        id: o.id, tag: o.tag, attrs: o.attrs, style: o.style, vars: o.vars, parts: o.parts, control: o.control,
         ...(o.text !== undefined ? { text: o.text } : {}),
         ...(o.svg !== undefined ? { svg: o.svg } : {}),
         ...(pseudoSnap ? { pseudo: pseudoSnap } : {}),
@@ -2220,12 +2242,10 @@ export function readPage(htmlPath: string, opts: ReadOpts): { page: any; message
         const entry: any = { min: r.min, max: r.max, style: diffStyle(node.style ?? {}, other.style ?? {}) };
         const t = node.text ? diffText(node.text, other.textAll) : (other.text ?? null);
         if (t) entry.text = t;
-        if (node.tag === "svg" && typeof other.svg === "string" && other.svg !== node.svg) entry.svg = other.svg;
-        if (node.tag === "img" && typeof other.attrs?.src === "string" && other.attrs.src !== node.attrs?.src) {
-          entry.attrs = { src: other.attrs.src };
-          if (other.natural) entry.natural = other.natural;
-        }
-        if (Object.keys(entry.style).length || entry.text || entry.svg || entry.attrs) node.ranges.push(entry);
+        const fields = fieldDelta(node, other);
+        Object.assign(entry, fields);
+        if (entry.attrs?.src && other.natural) entry.natural = other.natural;
+        if (Object.keys(entry.style).length || entry.text || Object.keys(fields).length) node.ranges.push(entry);
       }
       // a ::before/::after only this range brings: listed with base content none, the range entry sets the rest
       for (const [pid, other] of at) {
@@ -2259,7 +2279,42 @@ export function readPage(htmlPath: string, opts: ReadOpts): { page: any; message
 // ------------------------------------------------------------------------------------------- (step 4) states
 type OwnerSpec = { id: string; states: string[] };
 type Cond = { key: string; owners: OwnerSpec[]; dark: boolean };
-type Eff = { style?: Record<string, string>; text?: Record<string, string>; svg?: { svg: string; transition: Record<string, string> | null }; attrs?: Record<string, string | null> };
+// Width, state and intersection patches use the same field semantics.
+// Attribute and token removals are null. Parts are patched by name and a
+// changed control stores its complete snapshot (including null values).
+type Fields = {
+  attrs?: Record<string, string>; vars?: Record<string, string>;
+  parts?: Record<string, any>; control?: Record<string, any>; svg?: string;
+};
+type Eff = { style?: Record<string, string>; text?: Record<string, string>; svg?: { svg: string; transition: Record<string, string> | null }; fields?: Fields };
+function fieldDelta(base: Fields, next: Fields) {
+  const out: Record<string, any> = {};
+  for (const key of ["attrs", "vars", "parts"] as const) {
+    const a = base[key] ?? {}, b = next[key] ?? {};
+    const d: Record<string, unknown> = {};
+    for (const k of Object.keys(b)) {
+      if (a[k] !== b[k] && (key !== "parts" || JSON.stringify(a[k]) !== JSON.stringify(b[k]))) d[k] = b[k];
+    }
+    for (const k of Object.keys(a)) if (!(k in b)) d[k] = null;
+    if (Object.keys(d).length) out[key] = d;
+  }
+  if (JSON.stringify(base.control) !== JSON.stringify(next.control)) out.control = next.control ?? {};
+  if (next.svg !== undefined && next.svg !== base.svg) out.svg = next.svg;
+  return out;
+}
+function overlayFields(dst: Fields, patch: any) {
+  for (const key of ["attrs", "vars", "parts"] as const) {
+    if (!patch[key]) continue;
+    const values = { ...dst[key] };
+    for (const [k, v] of Object.entries(patch[key])) {
+      if (v === null) delete values[k];
+      else values[k] = v;
+    }
+    dst[key] = values;
+  }
+  if (patch.svg !== undefined) dst.svg = patch.svg;
+  if (patch.control !== undefined) dst.control = patch.control;
+}
 const ownerKey = (o: OwnerSpec) => `${o.id}:${o.states.join(":")}`;
 const condKey = (owners: OwnerSpec[], dark: boolean) => [dark ? "scheme:dark" : null, ...owners.map(ownerKey)].filter(Boolean).join(" ");
 const OPEN_KINDS = /^(not\(:)?(open|modal|popover-open)\)?$/;
@@ -2306,12 +2361,6 @@ function pageStates(site: Site, opts: ReadOpts, base: Once, index: Map<string, a
     index.set(p.id, p);
     return p;
   };
-  const attrsDiff = (a: Record<string, string>, b: Record<string, string>) => {
-    const d: Record<string, string | null> = {};
-    for (const [k, v] of Object.entries(b)) if (a[k] !== v) d[k] = v;
-    for (const k of Object.keys(a)) if (!(k in b)) d[k] = null;
-    return d;
-  };
   // svgs and their stamped ancestors; the ids under an element that carry text (inherited text changes land on them)
   const svgUp = new Map<string, string[]>();
   for (const n of index.values()) if (n?.tag === "svg" && !String(n.id).includes("::")) svgUp.set(n.id, ancestors(n.id));
@@ -2330,7 +2379,7 @@ function pageStates(site: Site, opts: ReadOpts, base: Once, index: Map<string, a
     for (const id of p.built) {
       const o = p.out.get(id), bn = index.get(id);
       if (!o || !bn) continue;
-      eff.set(id, { style: o.style, text: bn.text ? (o.textAll ?? o.text) : undefined });
+      eff.set(id, { fields: o, style: o.style, text: bn.text ? (o.textAll ?? o.text) : undefined });
       for (const which of ["before", "after", "placeholder", "backdrop", "marker"]) {
         const cp = o.pseudo?.[which] ?? null;
         const pid = `${id}::${which}`;
@@ -2359,23 +2408,19 @@ function pageStates(site: Site, opts: ReadOpts, base: Once, index: Map<string, a
       const s = { svg: o.svg, transition: o.svgTr ?? null };
       const e = eff.get(sid);
       if (e) e.svg = s;
-      else eff.set(sid, { svg: s });
+      else eff.set(sid, { svg: s, fields: o });
     }
     if (opening) for (const [id, o] of p.out) {
       if (id.includes("::")) continue;
       const bn = index.get(id);
       if (!bn) continue;
-      const d = attrsDiff(bn.attrs ?? {}, o.attrs ?? {});
-      if (!Object.keys(d).length) continue;
-      const e = eff.get(id);
-      if (e) e.attrs = d;
-      else eff.set(id, { attrs: d });
+      if (!eff.has(id) && Object.keys(fieldDelta(bn, o)).length) eff.set(id, { fields: o });
     }
     return eff;
   };
   const entryOf = (id: string, e: Eff) => {
     const node = index.get(id);
-    const out: any = {};
+    const out: any = e.fields ? fieldDelta(node, e.fields) : {};
     if (e.style) { const d = diffStyle(node.style ?? {}, e.style); if (Object.keys(d).length) out.style = d; }
     if (e.text) { const d = node.text ? diffStateText(node.text, e.text) : e.text; if (d && Object.keys(d).length) out.text = d; }
     // (v2.2) an svg drawn otherwise: its whole markup, and the longest transition its inside carries as the svg's
@@ -2384,26 +2429,26 @@ function pageStates(site: Site, opts: ReadOpts, base: Once, index: Map<string, a
       out.svg = e.svg.svg;
       for (const [k, v] of Object.entries(e.svg.transition ?? {})) if (node.style?.[k] !== v && out.style?.[k] === undefined) (out.style ??= {})[k] = v;
     }
-    if (e.attrs && Object.keys(e.attrs).length) out.attrs = e.attrs;
-    return out.style || out.text || out.svg || out.attrs ? out : null;
+    return Object.keys(out).length ? out : null;
   };
   // the emitter's layering for one element under a condition (FORMAT v2 composition), leaving out the condition's own key
   const layered = (id: string, cond: Cond) => {
     const node = index.get(id);
     const st = node.states ?? {};
+    const fields: Fields = { attrs: node.attrs, control: node.control, parts: node.parts, vars: node.vars, svg: node.svg };
     const style: Record<string, string> = { ...(node.style ?? {}) };
     const text: Record<string, string> | undefined = node.text ? { ...node.text } : undefined;
-    const add = (k: string) => { const e = k === cond.key ? null : st[k]; if (!e) return; overlay(style, e.style); if (text) overlay(text, e.text); };
+    const add = (k: string) => { const e = k === cond.key ? null : st[k]; if (!e) return; overlayFields(fields, e); overlay(style, e.style); if (text) overlay(text, e.text); };
     if (cond.dark) add("scheme:dark");
-    if (!cond.owners.length) return { style, text };
+    if (!cond.owners.length) return { style, text, fields };
     const chain = condKey(cond.owners, false);
-    if (chain !== cond.key && st[chain]) { add(chain); return { style, text }; }
+    if (chain !== cond.key && st[chain]) { add(chain); return { style, text, fields }; }
     for (const o of cond.owners) {
       const k = ownerKey(o);
       if (o.states.length > 1 && k !== cond.key && st[k]) add(k);
       else for (const s of o.states) add(`${o.id}:${s}`);
     }
-    return { style, text };
+    return { style, text, fields };
   };
   let dark: Once | null = null;
   const combine = (cond: Cond, partKeys: string[]) => {
@@ -2416,8 +2461,8 @@ function pageStates(site: Site, opts: ReadOpts, base: Once, index: Map<string, a
       const l = layered(id, cond);
       const styleSame = !e.style || sameMap(l.style, e.style);
       const textSame = !e.text || !l.text || sameMap(l.text, e.text);
-      if (styleSame && textSame) continue;
-      const entry = entryOf(id, { style: e.style ?? l.style, text: e.text ?? l.text });
+      if (styleSame && textSame && (!e.fields || !Object.keys(fieldDelta(l.fields, e.fields)).length)) continue;
+      const entry = entryOf(id, { ...e, style: e.style ?? l.style, text: e.text ?? l.text });
       if (entry) { put(cond, id, entry); n++; }
     }
     return n;
@@ -2546,13 +2591,13 @@ function pageStates(site: Site, opts: ReadOpts, base: Once, index: Map<string, a
           else ds[k] = v;
         }
         const dt = e.text ? (comp.text ? diffStateText0(comp.text, e.text) : e.text) : null;
-        if (!Object.keys(ds).length && !dt) continue;
+        const entry = e.fields ? fieldDelta(comp.fields, e.fields) : {};
+        if (!Object.keys(ds).length && !dt && !Object.keys(entry).length) continue;
         let re = (node.ranges ?? []).find((x: any) => x.min === r.min && x.max === r.max);
         if (!re) {
           re = { min: r.min, max: r.max, style: {} };
           node.ranges = [...(node.ranges ?? []), re].sort((a: any, b: any) => a.min - b.min);
         }
-        const entry: any = {};
         if (Object.keys(ds).length) entry.style = ds;
         if (dt) entry.text = dt;
         re.states = { ...(re.states ?? {}), [cond.key]: entry };
@@ -2630,16 +2675,17 @@ function layerKeys(states: Record<string, unknown> | undefined, key: string): st
 /** An element's style and text at width w under a condition key, as the emitter layers them (compose.ts composeAt): the
  *  base, each range entry holding w, then the entries the key layers, each followed by the same key's entry in those
  *  ranges; last a range's entry for the key itself when the layering did not use it. */
-function composeAt(el: any, w: number, key: string): { style: Record<string, string>; text?: Record<string, string> } {
+function composeAt(el: any, w: number, key: string) {
+  const fields: Fields = { attrs: el.attrs, control: el.control, parts: el.parts, vars: el.vars, svg: el.svg };
   const style: Record<string, string> = { ...(el.style ?? {}) };
   let text: Record<string, string> | undefined = el.text ? { ...el.text } : undefined;
   const rs = (el.ranges ?? []).filter((r: any) => w >= r.min && (r.max === null || w <= r.max));
-  const add = (e: any) => { if (!e) return; overlay(style, e.style); if (e.text) { text = text ?? {}; overlay(text, e.text); } };
+  const add = (e: any) => { if (!e) return; overlayFields(fields, e); overlay(style, e.style); if (e.text) { text = text ?? {}; overlay(text, e.text); } };
   for (const r of rs) add(r);
   const keys = layerKeys(el.states, key);
   for (const k of keys) { add(el.states[k]); for (const r of rs) add(r.states?.[k]); }
   if (!keys.includes(key)) for (const r of rs) add(r.states?.[key]);
-  return { style, text };
+  return { style, text, fields };
 }
 /** A state's text: what differs (a property the state lacks is not unset). */
 function diffStateText(base: Record<string, string> | undefined, at: Record<string, string> | undefined): Record<string, string> | null {

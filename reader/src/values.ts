@@ -221,7 +221,7 @@ export function serColor(t: Tok): string {
 }
 
 // ------------------------------------------------------------------------------------------- serialisation
-export type SerOpts = { zeroPx?: boolean; keepCase?: boolean; noColor?: boolean };
+export type SerOpts = { zeroPx?: boolean; zeroDeg?: boolean; keepCase?: boolean; noColor?: boolean };
 const KEEP_CASE_FN = new Set(["var", "env", "attr", "counter", "counters", "local", "format"]);
 
 /** One token as Chrome writes it. */
@@ -233,6 +233,7 @@ export function serTok(t: Tok, o: SerOpts = {}): string {
     case "delim": return t.v;
     case "ident": return o.keepCase || (t as { keep?: boolean }).keep || t.v.startsWith("--") ? t.v : t.v.toLowerCase();
     case "num": {
+      if (t.unit === "" && o.zeroDeg && t.n === 0) return "0deg";
       if (t.unit === "" && o.zeroPx && t.n === 0) return "0px";
       return fmtNum(t.n) + (t.unit === "%" ? "%" : t.unit.toLowerCase());
     }
