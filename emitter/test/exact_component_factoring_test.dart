@@ -1922,6 +1922,112 @@ void main() {
 ''',
         );
       }
+
+      // Track 1 x Track 3 integration: promoted HtmlDateField cards + direct HtmlDateField
+      // must NOT emit an unused placeholders.dart import (from `icon:` named param) and must
+      // share ONE consistent runtime (`form_controls.dart` in app mode, `html_request.dart` in web mode).
+      for (final webLinks in [false, true]) {
+        Map<String, dynamic> dateCard(String id, String title) => _el(
+          'section',
+          id: id,
+          attrs: const {'class': 'date-card'},
+          style: const {
+            'display': 'flex',
+            'flex-direction': 'column',
+            'padding-top': '10px',
+            'padding-bottom': '10px',
+            'background-color': 'rgb(255, 255, 255)',
+            'row-gap': '6px',
+          },
+          kids: [
+            _el('span', id: '${id}_t', style: const {'display': 'block'}, text: const {'font-size': '14px', 'color': 'rgb(15, 23, 42)'}, kids: [title]),
+            {
+              'id': '${id}_d',
+              'tag': 'input',
+              'attrs': const {'type': 'date', 'value': '2026-01-15'},
+              'control': const {'kind': 'date', 'value': '2026-01-15', 'disabled': false},
+              'style': const {'display': 'block', 'width': '160px', 'height': '32px', 'font-size': '13px', 'line-height': '20px'},
+              'text': const {'font-size': '13px', 'line-height': '20px', 'color': 'rgb(15, 23, 42)'},
+            },
+            _el('span', id: '${id}_s', style: const {'display': 'block'}, text: const {'font-size': '12px', 'color': 'rgb(100, 116, 139)'}, kids: const ['Scheduled']),
+            _el('span', id: '${id}_z', style: const {'display': 'block'}, text: const {'font-size': '11px', 'color': 'rgb(148, 163, 184)'}, kids: const ['UTC']),
+          ],
+        );
+        Page makeDatePage(String id, int idx, {bool withDirect = false}) => Page.fromJson(
+          {
+            'viewport': {'width': 390, 'height': 844},
+            'fonts': const [],
+            'root': _el(
+              'body',
+              id: '${id}_root',
+              style: const {'display': 'flex', 'flex-direction': 'column', 'row-gap': '8px'},
+              text: const {'font-size': '16px', 'color': 'rgb(15, 23, 42)'},
+              kids: [
+                _el('span', id: '${id}_hdr1', style: const {'display': 'block'}, text: const {'font-size': '16px', 'color': 'rgb(15, 23, 42)'}, kids: ['Page $idx']),
+                _el('span', id: '${id}_hdr2', style: const {'display': 'block'}, text: const {'font-size': '16px', 'color': 'rgb(15, 23, 42)'}, kids: const ['Schedule']),
+                _el('span', id: '${id}_hdr3', style: const {'display': 'block'}, text: const {'font-size': '16px', 'color': 'rgb(15, 23, 42)'}, kids: const ['Overview']),
+                dateCard('${id}_c1', 'Start $idx'),
+                if (withDirect)
+                  {
+                    'id': '${id}_direct',
+                    'tag': 'input',
+                    'attrs': const {'type': 'date', 'value': '2026-02-14'},
+                    'control': const {'kind': 'date', 'value': '2026-02-14', 'disabled': false},
+                    'style': const {'display': 'block', 'width': '180px', 'height': '32px', 'font-size': '13px', 'line-height': '20px'},
+                    'text': const {'font-size': '13px', 'line-height': '20px', 'color': 'rgb(15, 23, 42)'},
+                  },
+              ],
+            ),
+          },
+          id: id,
+        );
+        final modeName = webLinks ? 'web' : 'app';
+        final dateDir = Directory.systemTemp.createTempSync('h2f_t1_t3_date_${modeName}_');
+        addTearDown(() => dateDir.deleteSync(recursive: true));
+        writePackage(
+          [makeDatePage('first', 1, withDirect: true), makeDatePage('second', 2)],
+          dateDir.path,
+          name: 'mixed_date_${modeName}_pkg',
+          options: Options(plain: true, sourceShapeOnly: true, states: false, splitStyles: true, foldRepeats: true, webLinks: webLinks),
+        );
+        final compSrc = File('${dateDir.path}/lib/src/components.dart').readAsStringSync();
+        expect(compSrc, contains('class DateCard extends StatelessWidget'));
+        expect(compSrc, contains('HtmlDateField('));
+        expect(compSrc, isNot(contains("placeholders.dart';")));
+        expect(File('${dateDir.path}/lib/src/placeholders.dart').existsSync(), isFalse);
+        if (webLinks) {
+          expect(compSrc, contains("html_request.dart';"));
+          expect(compSrc, isNot(contains("form_controls.dart';")));
+          expect(File('${dateDir.path}/lib/src/form_controls.dart').existsSync(), isFalse);
+        } else {
+          expect(compSrc, contains("form_controls.dart';"));
+          expect(File('${dateDir.path}/lib/src/html_request.dart').existsSync(), isFalse);
+        }
+        runPubAnalyzeAndTest(
+          dateDir,
+          'mixed_date_live_test.dart',
+          '''
+import 'package:flutter/widgets.dart';
+import 'package:flutter_test/flutter_test.dart';
+import 'package:mixed_date_${modeName}_pkg/mixed_date_${modeName}_pkg.dart';
+import 'package:mixed_date_${modeName}_pkg/src/${webLinks ? 'html_request.dart' : 'form_controls.dart'}';
+
+void main() {
+  testWidgets('direct and promoted HtmlDateField share one runtime and pass strict analysis', (tester) async {
+    await tester.pumpWidget(
+      const MediaQuery(
+        data: MediaQueryData(size: Size(390, 1200)),
+        child: Directionality(textDirection: TextDirection.ltr, child: SingleChildScrollView(child: First())),
+      ),
+    );
+    expect(find.byType(HtmlDateField), findsNWidgets(2));
+    expect(find.text('Start 1'), findsOneWidget);
+    expect(tester.takeException(), isNull);
+  });
+}
+''',
+        );
+      }
     });
   });
 }

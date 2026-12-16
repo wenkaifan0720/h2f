@@ -6,7 +6,6 @@ import 'code.dart' show str;
 import 'defaults.dart' show stripDartStringsAndComments, usesCssBoxCode;
 import 'layout_paths.dart';
 import 'names.dart';
-import 'placeholders.dart' show placeholderNames;
 import 'sdk_names.dart' show flutterSdkPublicNames;
 
 /// Top-level helper names reserved for `components.dart` when shared across pages.
@@ -737,7 +736,7 @@ class SharedComponents {
     final directReq = htmlRequestRuntimeRx.hasMatch(codeOnly);
     final usesReq = directReq || (hasFormWidgets && (webLinks || useRequestRuntimeForForms));
     final usesForms = hasFormWidgets && !usesReq;
-    final usesPlaceholders = placeholderNames.any((p) => RegExp('\\b${RegExp.escape(p)}\\b').hasMatch(codeOnly));
+    final usesPlaceholders = RegExp(r'(?<![.\w])(?:StatusBar|TabBar|HomeIndicator|Icon)Slot\s*\(').hasMatch(codeOnly);
     final usesSharedStyles = codeOnly.contains('styles.');
     final usesTokens =
         RegExp(r'\b(?:AppTokens|AppColors)\.').hasMatch(codeOnly) ||
