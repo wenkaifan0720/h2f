@@ -1511,15 +1511,19 @@ class Emitter {
   /// Padding, which a calc() cannot take under 0 (css-values-4 10.12).
   /// A side that reads the viewport through `clamp()` and the like is also
   /// Dart for where the widget is built.
+  final Set<Node> _hoistedHorizPadNodes = Set.identity();
+
   Edges _padding(Node n) {
+    final stripH = _hoistedHorizPadNodes.contains(n);
     final x = <String, String>{
       for (final s in const ['left', 'top', 'right', 'bottom'])
-        if (parseLen(n['padding-$s'])?.dart case final d?) s: d,
+        if ((!stripH || (s != 'left' && s != 'right')) && parseLen(n['padding-$s'])?.dart != null)
+          s: parseLen(n['padding-$s'])!.dart!,
     };
     return Edges(
-      math.max(0, _pxOf(n, 'padding-left')),
+      stripH ? 0 : math.max(0, _pxOf(n, 'padding-left')),
       math.max(0, _pxOf(n, 'padding-top')),
-      math.max(0, _pxOf(n, 'padding-right')),
+      stripH ? 0 : math.max(0, _pxOf(n, 'padding-right')),
       math.max(0, _pxOf(n, 'padding-bottom')),
       x: x.isEmpty ? null : x,
     );

@@ -710,7 +710,7 @@ extension _Text on Emitter {
     // Single-line text enclosed by a fixed-height box (buttons, tabs, nav bars,
     // badges, fixed-height rows) absorbs ±0.5px of Skia line-height rounding
     // with zero cumulative vertical drift on surrounding siblings.
-    final inFixedSingleLine = !mayWrapMultiLine && lhFrac < 0.48 && _inFixedHeightBox(n);
+    final inFixedSingleLine = !mayWrapMultiLine && lhFrac <= 0.51 && _inFixedHeightBox(n);
     final fluidLhRatio = (!options.referenceOnly && oneLine && !hasGapSpan && fluidFs != null && !inFixedSingleLine)
         ? _fluidNumberLineHeight(n, t)
         : null;
@@ -720,8 +720,8 @@ extension _Text on Emitter {
         allowGapSpanOffGrid &&
         fluidFs == null &&
         !inFixedSingleLine &&
-        ((!hasGapSpan && lhFrac >= 0.25) ||
-            (lhFrac >= 0.15 && (estTextW > 320 || hasExplicitNewline || (wraps && lhFrac >= 0.19 && estTextW > 80))));
+        ((!hasGapSpan && ((lhFrac >= 0.45 || (!wraps && lhFrac >= 0.35)) || (lhFrac >= 0.25 && mayWrapMultiLine))) ||
+            (lhFrac >= 0.15 && (hasExplicitNewline || (mayWrapMultiLine && (estTextW > 320 || lhFrac >= 0.19)))));
     final emitOffGrid = (options.referenceOnly && offGrid) || multiLineOffGrid;
     final wideWord = wraps && !breaks && !singleWideWord && plainOut.any((p) => _longestWord(p.$1, p.$2) > 120);
     // Inside a narrow `minmax(0, fr)` multi-column grid cell (or a flex-column
@@ -987,7 +987,19 @@ extension _Text on Emitter {
     final ws = t['white-space'] ?? n['white-space'] ?? 'normal';
     final wrapStyle = t['text-wrap-style'];
     if (ws != 'nowrap' && ws != 'pre' && t['text-wrap-mode'] != 'nowrap') {
-      if (wrapStyle == 'balance') return 'lines of inline boxes: balanced or pretty lines';
+      if (wrapStyle == 'balance') {
+        if (options.referenceOnly) return 'lines of inline boxes: balanced or pretty lines';
+        final raw = Emitter._textOf(n).trim();
+        final fs = px(t['font-size']) ?? 16.0;
+        final nBoxW = _bb(n, 'width', horizontal: true);
+        final ancW = (nBoxW != null && nBoxW.isPx)
+            ? nBoxW.px
+            : _ancestorRoomW(n, allowRootFloor: true, bandFloor: true);
+        final availW = math.max(90.0, (ancW ?? 320.0) - (_padding(n) + _border(n)).h);
+        if (raw.contains('\n') || raw.length * fs * 0.68 > availW * 0.65) {
+          return 'lines of inline boxes: balanced or pretty lines';
+        }
+      }
       if (wrapStyle == 'pretty' &&
           (options.referenceOnly || Emitter._textOf(n).trim().length > 16)) {
         return 'lines of inline boxes: balanced or pretty lines';

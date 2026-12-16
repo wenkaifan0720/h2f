@@ -323,7 +323,8 @@ extension _Sizing on Emitter {
           : resolvedShareH != null
           ? nx(resolvedShareH)
           : (replaced && hAuto && natH != null && !naturalBox ? nx(natH) : null);
-      if ((w?.share != null || (h?.share != null && resolvedShareH == null)) && ctx.parent != Parent.flexLine) {
+      if (((w?.share != null && !_plainExpandedNodes.contains(n)) || (h?.share != null && resolvedShareH == null)) &&
+          ctx.parent != Parent.flexLine) {
         stats.gap('% size outside flex');
       }
       // Inside a `ConstrainedBox(maxWidth: X)` or percentage `FractionalConstraints`
