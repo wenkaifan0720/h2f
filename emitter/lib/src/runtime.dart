@@ -299,13 +299,14 @@ class CssStates extends StatefulWidget {
       root.apply(changes);
       return true;
     }
+    final initOn = toggle.contains(':not(:');
     final next = switch (action) {
-      'open' => true,
-      'close' => false,
+      'open' => !initOn,
+      'close' => initOn,
       _ => !root.on(toggle),
     };
     root.set(toggle, next);
-    return toggle.contains(':not(:') ? !next : next;
+    return initOn ? !next : next;
   }
 
   /// Sets a single state atom (e.g. `focus` or `not(:placeholder-shown)`) on

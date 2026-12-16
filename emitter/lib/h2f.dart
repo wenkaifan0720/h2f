@@ -16,6 +16,7 @@ import 'src/navigation.dart';
 import 'src/page.dart';
 import 'src/placeholders.dart';
 import 'src/runtime.dart';
+import 'src/sdk_names.dart';
 
 export 'src/code.dart' show Tokens;
 export 'src/defaults.dart' show cssBoxNames;
@@ -60,8 +61,8 @@ Emitted emitPages(List<Page> pages, String dir, Options options) {
       if (e.value.values.any((files) => files.length > 1)) e.key,
   };
   if (clashing.isNotEmpty) options = options.withKeyedFamilies(clashing);
-  // Reserve the fixed package API and the types the generated libraries
-  // import before assigning page, component, extension and token names.
+  // Reserve the fixed package API and all Dart/Flutter/flutter_svg/css_box
+  // exported symbols before assigning page, component, extension and token names.
   final names = DartNames({
     'screens',
     'pictures',
@@ -74,154 +75,7 @@ Emitted emitPages(List<Page> pages, String dir, Options options) {
     if (pages.length >= 2) ...sharedComponentHelperNames,
     if (pages.length >= 2) 'AppTokens',
     if (pages.length >= 2) 'AppColors',
-    'Object',
-    'String',
-    'Map',
-    'List',
-    'Set',
-    'Duration',
-    'Timer',
-    'Key',
-    'ValueKey',
-    'Widget',
-    'BuildContext',
-    'StatelessWidget',
-    'StatefulWidget',
-    'State',
-    'InheritedWidget',
-    'ValueNotifier',
-    'Listenable',
-    'ListenableBuilder',
-    'ChangeNotifier',
-    'Focus',
-    'FocusNode',
-    'FocusManager',
-    'AnimationController',
-    'SingleTickerProviderStateMixin',
-    'TickerProviderStateMixin',
-    'AnimatedBuilder',
-    'Tween',
-    'TweenSequence',
-    'TweenSequenceItem',
-    'CurveTween',
-    'CurvedAnimation',
-    'Interval',
-    'MediaQuery',
-    'MediaQueryData',
-    'Brightness',
-    'Directionality',
-    'LayoutBuilder',
-    'Builder',
-    'Container',
-    'Center',
-    'Align',
-    'SizedBox',
-    'Spacer',
-    'Padding',
-    'Row',
-    'Column',
-    'Flex',
-    'Expanded',
-    'Flexible',
-    'Wrap',
-    'Stack',
-    'Positioned',
-    'Table',
-    'TableCell',
-    'TableRow',
-    'Image',
-    'AssetImage',
-    'MemoryImage',
-    'NetworkImage',
-    'ImageProvider',
-    'SvgPicture',
-    'SvgTheme',
-    'DecoratedBox',
-    'ColoredBox',
-    'ConstrainedBox',
-    'OverflowBox',
-    'AspectRatio',
-    'FractionallySizedBox',
-    'FittedBox',
-    'IntrinsicWidth',
-    'IntrinsicHeight',
-    'Opacity',
-    'Transform',
-    'FractionalTranslation',
-    'ClipRect',
-    'ClipRRect',
-    'ClipOval',
-    'ClipPath',
-    'BackdropFilter',
-    'ColorFiltered',
-    'ShaderMask',
-    'ImageFilter',
-    'SingleChildScrollView',
-    'ListView',
-    'GestureDetector',
-    'MouseRegion',
-    'Listener',
-    'TapRegion',
-    'TapRegionSurface',
-    'CallbackShortcuts',
-    'SingleActivator',
-    'LogicalKeyboardKey',
-    'DefaultTextStyle',
-    'RichText',
-    'Text',
-    'TextStyle',
-    'TextSpan',
-    'WidgetSpan',
-    'StrutStyle',
-    'Color',
-    'AnimatedContainer',
-    'AnimatedPadding',
-    'AnimatedOpacity',
-    'AnimatedScale',
-    'AnimatedDefaultTextStyle',
-    'AnimatedSlide',
-    'AnimatedRotation',
-    'AnimatedPositioned',
-    'TweenAnimationBuilder',
-    'BoxDecoration',
-    'BoxConstraints',
-    'BoxShadow',
-    'Shadow',
-    'Border',
-    'BorderSide',
-    'BorderRadius',
-    'Radius',
-    'EdgeInsets',
-    'Alignment',
-    'Offset',
-    'Size',
-    'Rect',
-    'Curve',
-    'Curves',
-    'Cubic',
-    'FontWeight',
-    'FontStyle',
-    'FontFeature',
-    'FontVariation',
-    'LinearGradient',
-    'RadialGradient',
-    'SweepGradient',
-    'ColorFilter',
-    'SystemMouseCursors',
-    'MouseCursor',
-    'TextDirection',
-    'TextAlign',
-    'TextOverflow',
-    'Axis',
-    'Clip',
-    'BoxFit',
-    'BlendMode',
-    'TileMode',
-    'MainAxisAlignment',
-    'CrossAxisAlignment',
-    'MainAxisSize',
-    'StackFit',
-    'HitTestBehavior',
+    ...flutterSdkPublicNames,
     for (final call in argDefaults.keys) call.split('.').first,
     ...cssBoxNames,
   });
@@ -257,10 +111,15 @@ Emitted emitPages(List<Page> pages, String dir, Options options) {
       e.screenVars.shared = sharedVars;
     }
   }
+  final crossFactorer =
+      (emitters.length >= 2 && !options.keys && !options.referenceOnly)
+          ? CrossScreenFactorer.factor(emitters, names, sharedVars)
+          : null;
   // Count what is used more than once, then name it.
   for (final e in emitters) {
     e.render();
   }
+  crossFactorer?.countTokens();
   tokens.frozen = true;
 
   // Multi-page cross-screen sharing: promote identical styles/SVGs to
@@ -277,11 +136,13 @@ Emitted emitPages(List<Page> pages, String dir, Options options) {
       for (final e in emitters) {
         e.render();
       }
+      crossFactorer?.recordSharedStyles(sharedStyles);
       sharedStyles.freeze();
     }
     sharedComponents = SharedComponents(
       sharedStyleNames: sharedStyles?.promotedNames ?? const {},
       tokenNames: {...tokens.declaredNames, ...tokens.colorRoles.values},
+      webLinks: options.webLinks,
     );
     var interactCount = 0, focusWithinCount = 0, focusStateCount = 0, keyframeDriverCount = 0, unfocusCount = 0;
     for (final e in emitters) {
@@ -297,6 +158,7 @@ Emitted emitPages(List<Page> pages, String dir, Options options) {
       ..shareFocusState = focusStateCount >= 2
       ..shareKeyframeDriver = keyframeDriverCount >= 1
       ..shareUnfocus = unfocusCount >= 2;
+    crossFactorer?.emitInto(sharedComponents, sharedStyles);
     for (final e in emitters) {
       e.sharedComponents = sharedComponents;
     }
@@ -304,6 +166,8 @@ Emitted emitPages(List<Page> pages, String dir, Options options) {
       e.render();
     }
     sharedComponents.freeze(names);
+    sharedComponents.useRequestRuntimeForForms =
+        options.webLinks || sharedComponents.anyComponentUsesRequests || emitters.any((e) => e.usesRequests);
   }
   sharedVars?.resetUsed();
 
@@ -481,7 +345,8 @@ Emitted emitPages(List<Page> pages, String dir, Options options) {
     );
     files.add(fontsPath);
   }
-  if (emitters.any((e) => e.usesPlaceholders)) {
+  final sharedNeedsPlaceholders = sharedJoined.contains("placeholders.dart';");
+  if (emitters.any((e) => e.usesPlaceholders) || sharedNeedsPlaceholders) {
     writeSrc(paths.placeholders, placeholdersSource);
   }
   final sharedNeedsStates = sharedJoined.contains("css_states.dart';");

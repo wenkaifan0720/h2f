@@ -153,6 +153,10 @@ extension _Positioned on Emitter {
     final dynamicHeightExpr = hShare
         ? clampAxisExpr(_shareOf(h, 'box.maxHeight'), 'height', false)
         : (hPercentExpr != null ? clampAxisExpr(hPercentExpr, 'height', false) : null);
+    final dynamicWConst = dynamicWidthExpr != null && double.tryParse(dynamicWidthExpr) != null;
+    final dynamicHConst = dynamicHeightExpr != null && double.tryParse(dynamicHeightExpr) != null;
+    final dynamicWUsesBox = dynamicWidthExpr != null && dynamicWidthExpr.contains('box.');
+    final dynamicHUsesBox = dynamicHeightExpr != null && dynamicHeightExpr.contains('box.');
     // `width: auto`, a share of the height and a stated ratio of the border
     // box: the width goes from the height (css-sizing-4 5.1), where the
     // insets do not give one. (A height in px the box works out itself.)
@@ -179,7 +183,7 @@ extension _Positioned on Emitter {
         (w != null && w.isFixed
             ? _lenX(w)
             : dynamicWidthExpr != null
-            ? Lit(dynamicWidthExpr, k: false)
+            ? Lit(dynamicWidthExpr, k: dynamicWConst)
             : null);
     if (l != null && r != null && marginWidth != null && (isAuto('left') || isAuto('right'))) {
       if (isAuto('left') && isAuto('right')) {
@@ -360,8 +364,8 @@ extension _Positioned on Emitter {
           centeredRight != null ||
           boundedWidth != null ||
           boundedHeight != null ||
-          hasDynamicW ||
-          hasDynamicH ||
+          dynamicWUsesBox ||
+          dynamicHUsesBox ||
           ratioW != null;
       X side(String s, double? v) {
         final f = shares[s];
@@ -369,7 +373,15 @@ extension _Positioned on Emitter {
           return len(v ?? (f == 0 ? 0 : null)) ?? const Lit('null');
         }
         usesBox = true;
-        return Lit(_sharePlus(f, v ?? 0, s == 'left' || s == 'right' ? 'box.maxWidth' : 'box.maxHeight'), k: false);
+        return _sharePlusX(f, v ?? 0, s == 'left' || s == 'right' ? 'box.maxWidth' : 'box.maxHeight');
+      }
+
+      X? shareSizeX(Len? l, String? rawExpr, String of, {required bool isConst}) {
+        if (rawExpr == null) return null;
+        if (l != null && l.keyword == null && l.share != null && rawExpr == _shareOf(l, of)) {
+          return _sharePlusX(l.share!, l.px, of);
+        }
+        return Lit(rawExpr, k: isConst);
       }
 
       final placed = Call(
@@ -384,11 +396,11 @@ extension _Positioned on Emitter {
           else if (boundedWidth != null)
             'width': boundedWidth
           else if (dynamicWidthExpr != null)
-            'width': Lit(dynamicWidthExpr, k: false),
+            'width': shareSizeX(w, dynamicWidthExpr, 'box.maxWidth', isConst: dynamicWConst),
           if (boundedHeight != null)
             'height': boundedHeight
           else if (dynamicHeightExpr != null)
-            'height': Lit(dynamicHeightExpr, k: false),
+            'height': shareSizeX(h, dynamicHeightExpr, 'box.maxHeight', isConst: dynamicHConst),
           if (ratioW != null &&
               !((l != null || shares.containsKey('left')) && (r != null || shares.containsKey('right'))))
             'width': ratioW,
@@ -456,6 +468,15 @@ extension _Positioned on Emitter {
     final head = f == 1 ? of : '${fmt(f)} * $of';
     final tail = px == 0 ? '' : (px < 0 ? ' - ${fmt(-px)}' : ' + ${fmt(px)}');
     return '$head$tail';
+  }
+
+  /// Structured [X] form of [_sharePlus] exposing non-trivial scale factors
+  /// (`0.92 * box.maxWidth`) as a parameterizable `double` leaf (`Then(Lit(f), ' * ...')`).
+  X _sharePlusX(double f, double px, String of) {
+    if (f == 0) return nx(px);
+    final tail = px == 0 ? '' : (px < 0 ? ' - ${fmt(-px)}' : ' + ${fmt(px)}');
+    if (f == 1) return Lit('$of$tail', k: false);
+    return Then(nx(f), ' * $of$tail');
   }
 
   /// Where a box with both insets on an axis `auto` sits along it: -1 at

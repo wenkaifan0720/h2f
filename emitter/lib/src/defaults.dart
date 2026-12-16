@@ -5,6 +5,19 @@ library;
 
 const Map<String, Map<String, String>> argDefaults = {
   'StateToggle': {'action': "'toggle'"},
+  'HtmlDateField': {'expand': 'false'},
+  'HtmlDatePickerIcon': {'size': '14'},
+  'HtmlCheckbox': {'enabled': 'true'},
+  'HtmlRadio': {'enabled': 'true'},
+  'HtmlRangeInput': {
+    'min': '0',
+    'max': '100',
+    'step': '1',
+    'thumbSize': '18',
+    'solidThumb': 'false',
+    'paintTrackAtRest': 'false',
+    'paintTrackOnDrag': 'true',
+  },
   'StateOwner': {
     'hover': 'false',
     'press': 'false',
@@ -480,18 +493,82 @@ const cssBoxNames = <String>{
   'Tracks',
 };
 
-final _dartStringsAndComments = RegExp(
-  r"//[^\n]*|r?'''[\s\S]*?'''|"
-  'r?"""[\\s\\S]*?"""|'
-  r"r'[^'\n]*'|"
-  'r"[^"\\n]*"|'
-  r"'(?:\\.|[^'\\])*'|"
-  '"(?:\\\\.|[^"\\\\])*"',
-);
 final _dartIdentifier = RegExp(r'(?<!\.)\b[A-Za-z_]\w*\b');
 
-/// Strips Dart comments and string literals from [source] for identifier scans.
-String stripDartStringsAndComments(String source) => source.replaceAll(_dartStringsAndComments, ' ');
+/// Strips Dart comments (including nested `/* ... */` block comments) and string
+/// literals from [source] for identifier scans.
+String stripDartStringsAndComments(String source) {
+  final out = StringBuffer();
+  final n = source.length;
+  var i = 0;
+  while (i < n) {
+    final c = source.codeUnitAt(i);
+    // Line comment: `// ... \n`
+    if (c == 0x2F /* / */ && i + 1 < n && source.codeUnitAt(i + 1) == 0x2F /* / */) {
+      i += 2;
+      while (i < n && source.codeUnitAt(i) != 0x0A /* \n */) {
+        i++;
+      }
+      out.write(' ');
+      continue;
+    }
+    // Nested block comment: `/* ... /* ... */ ... */`
+    if (c == 0x2F /* / */ && i + 1 < n && source.codeUnitAt(i + 1) == 0x2A /* * */) {
+      i += 2;
+      var depth = 1;
+      while (i < n && depth > 0) {
+        final cc = source.codeUnitAt(i);
+        if (cc == 0x2F /* / */ && i + 1 < n && source.codeUnitAt(i + 1) == 0x2A /* * */) {
+          depth++;
+          i += 2;
+        } else if (cc == 0x2A /* * */ && i + 1 < n && source.codeUnitAt(i + 1) == 0x2F /* / */) {
+          depth--;
+          i += 2;
+        } else {
+          i++;
+        }
+      }
+      out.write(' ');
+      continue;
+    }
+    // Raw or standard single/triple-quoted string literals.
+    final isRaw =
+        c == 0x72 /* r */ &&
+        i + 1 < n &&
+        (source.codeUnitAt(i + 1) == 0x27 /* ' */ || source.codeUnitAt(i + 1) == 0x22 /* " */);
+    if (isRaw || c == 0x27 /* ' */ || c == 0x22 /* " */) {
+      if (isRaw) i++;
+      final q = source.codeUnitAt(i);
+      final triple = i + 2 < n && source.codeUnitAt(i + 1) == q && source.codeUnitAt(i + 2) == q;
+      i += triple ? 3 : 1;
+      while (i < n) {
+        final sc = source.codeUnitAt(i);
+        if (!isRaw && sc == 0x5C /* \ */) {
+          i += i + 1 < n ? 2 : 1;
+          continue;
+        }
+        if (triple) {
+          if (sc == q && i + 2 < n && source.codeUnitAt(i + 1) == q && source.codeUnitAt(i + 2) == q) {
+            i += 3;
+            break;
+          }
+        } else {
+          if (sc == q) {
+            i++;
+            break;
+          }
+          if (sc == 0x0A /* \n */) break;
+        }
+        i++;
+      }
+      out.write(' ');
+      continue;
+    }
+    out.writeCharCode(c);
+    i++;
+  }
+  return out.toString();
+}
 
 /// Whether Dart [source] references any exported `css_box` symbol outside
 /// comments and string literals (preventing false-positive unused imports from
@@ -500,3 +577,11 @@ bool usesCssBoxCode(String source) {
   final stripped = stripDartStringsAndComments(source);
   return _dartIdentifier.allMatches(stripped).any((m) => cssBoxNames.contains(m[0]));
 }
+
+final _formControlCtorRx = RegExp(
+  r'(?<!\.)\b(?:HtmlCheckbox|HtmlDateField|HtmlDatePickerIcon|HtmlRadio|HtmlTextInput|HtmlRangeInput|HtmlSelect|HtmlSelectValue)\s*\(',
+);
+
+/// Whether Dart [source] invokes any emitted form-control widget outside
+/// comments and string literals.
+bool usesFormControlCode(String source) => _formControlCtorRx.hasMatch(stripDartStringsAndComments(source));

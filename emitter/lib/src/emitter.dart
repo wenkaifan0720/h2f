@@ -24,6 +24,7 @@ import 'names.dart';
 import 'pipeline/checked_engine.dart';
 import 'raster.dart';
 import 'page.dart';
+import 'sdk_names.dart' show flutterSdkPublicNames;
 
 part 'layout/grid.dart';
 part 'layout/margins.dart';
@@ -39,6 +40,7 @@ part 'paint/background.dart';
 part 'paint/box.dart';
 part 'paint/filter.dart';
 part 'paint/image.dart';
+part 'shape/anti_unify.dart';
 part 'shape/repeats.dart';
 part 'stateful.dart';
 part 'pure_states.dart';
@@ -381,6 +383,13 @@ class Emitter {
   SharedStyleSheet? sharedStyles;
   SharedComponents? sharedComponents;
 
+  /// Public component names promoted directly into this screen's AST by
+  /// [CrossScreenFactorer].
+  final Set<String> _promotedPublicNames = {};
+
+  bool _isPromotedComponent(String name) =>
+      _promotedPublicNames.contains(name) || (sharedComponents?.hasPublicComponent(name) ?? false);
+
   bool get usesInteractHelper => _usesInteractHelper;
   bool get usesFocusWithinHelper => _usesFocusWithinHelper;
   bool get usesFocusStateHelper => _usesFocusStateHelper;
@@ -489,6 +498,7 @@ class Emitter {
         _inlineTrivialSingleUseDefs();
         _fuseContainersFinal();
       }
+      _pruneDegenerateSelsAndDeadLocalStates();
       _countCssBox();
     } finally {
       mathViewportWidth = was.$1;
@@ -814,6 +824,57 @@ class Emitter {
         ..prepareAssets()
         ..prepareRepeatedPrimitives(_tree!, _defs);
     }
+    // Reset cached const-ness across the lowered AST before rendering so
+    // late mutations (pure-state lowering, repeat folding, responsive arms)
+    // never leave stale `_k = false` caches that trigger `prefer_const_*`.
+    void clearConstCaches(X? x) {
+      switch (x) {
+        case Call c:
+          c.resetConstCache();
+          c.pos.forEach(clearConstCaches);
+          c.named.values.forEach(clearConstCaches);
+        case ListX l:
+          l.resetConstCache();
+          l.items.forEach(clearConstCaches);
+        case Ref r:
+          if (r.call != null) {
+            clearConstCaches(r.call);
+          } else {
+            clearConstCaches(r.body);
+          }
+        case Named nm:
+          clearConstCaches(nm.inner);
+        case Fn f:
+          clearConstCaches(f.body);
+        case Then t:
+          clearConstCaches(t.target);
+        case Pick p:
+          for (final (_, v) in p.runs) {
+            clearConstCaches(v);
+          }
+        case Cond c:
+          clearConstCaches(c.item);
+        case ForX f:
+          if (f.data != null) clearConstCaches(f.data);
+          clearConstCaches(f.body);
+        case RecordX r:
+          for (final (_, v) in r.fields) {
+            clearConstCaches(v);
+          }
+        case Tok t:
+          clearConstCaches(t.value);
+        default:
+      }
+    }
+
+    clearConstCaches(_tree);
+    for (final d in _defs) {
+      clearConstCaches(d.body);
+    }
+    for (final ad in _animWidgetDefs) {
+      clearConstCaches(ad.builderBody);
+    }
+
     final base = _textBase;
     final baseStyle = (base != null && _textBaseDark != null) ? _dark(base, _textBaseDark!) : base;
     final (rootLocals, tree) = _renderWithHoistedLocals(
@@ -821,12 +882,13 @@ class Emitter {
       sheet: sheet,
       reserved: const {'context', 'width', 'height', 'size', 'styles', 'pictures', 'onRequest', 'onNavigate'},
     );
+    final treeChildLit = tree.startsWith('const ') ? Lit(tree.substring(6), k: true) : Lit(tree, k: false);
     // The page's text style, which each text is stated over.
     final text = baseStyle == null
         ? tree
         : (sheet == null
-              ? Call('DefaultTextStyle', named: {'style': baseStyle, 'child': Lit(tree, k: false)})
-              : sheet.rewrite(Call('DefaultTextStyle', named: {'style': baseStyle, 'child': Lit(tree, k: false)})))
+              ? Call('DefaultTextStyle', named: {'style': baseStyle, 'child': treeChildLit})
+              : sheet.rewrite(Call('DefaultTextStyle', named: {'style': baseStyle, 'child': treeChildLit})))
             .render(false);
     final scopeRead = _screenControllerClass != null && _screenScopeClass != null
         ? '$_screenScopeClass.of(context)'
@@ -902,6 +964,36 @@ class Emitter {
         }
       }
     }
+    // Prune any unreachable private widget / animation / data declarations left
+    // orphaned by late pure-state, disclosure, or component rewrites so
+    // `dart analyze` never emits `unused_element` warnings.
+    {
+      final classDeclRx = RegExp(r'class\s+(_[A-Za-z][A-Za-z0-9_]*)\s+extends\b');
+      final dataDeclRx = RegExp(r'(?:const|final)\s+(_[A-Za-z][A-Za-z0-9_]*)\s*=');
+      final defEntries = [for (final d in defs) (classDeclRx.firstMatch(d)?[1], d)];
+      final animEntries = [for (final d in animDefs) (classDeclRx.firstMatch(d)?[1], d)];
+      final dataEntries = [for (final d in dataDecls) (dataDeclRx.firstMatch(d)?[1], d)];
+      final reachable = <String>{};
+      final queue = <String>[...sizeLocals, ...hoistedWithSize, body, ..._pureStateDecls];
+      void scanSource(String src, List<(String?, String)> pool, Set<String> seen) {
+        for (final (name, code) in pool) {
+          if (name == null || seen.contains(name)) continue;
+          if (RegExp('\\b${RegExp.escape(name)}\\b').hasMatch(src)) {
+            seen.add(name);
+            queue.add(code);
+          }
+        }
+      }
+
+      final allPool = [...defEntries, ...animEntries, ...dataEntries];
+      for (var i = 0; i < queue.length; i++) {
+        scanSource(queue[i], allPool, reachable);
+      }
+      defs = [for (final (name, code) in defEntries) if (name == null || reachable.contains(name)) code];
+      animDefs = [for (final (name, code) in animEntries) if (name == null || reachable.contains(name)) code];
+      dataDecls = [for (final (name, code) in dataEntries) if (name == null || reachable.contains(name)) code];
+    }
+
     final screenTokensUsed = Set<String>.from(tokens.used);
     final totalSplitItems = defs.length + animDefs.length + _pureStateDecls.length + dataDecls.length;
     final estLines = [body, ...defs, ...animDefs, ..._pureStateDecls, ...dataDecls]
@@ -962,38 +1054,43 @@ class Emitter {
     usesViewport = combinedParts.any(viewportRx.hasMatch);
     final screenUsesBp = allParts.any(bpRx.hasMatch);
     usesBp = combinedParts.any(bpRx.hasMatch);
-    final hasFormControlWidgets = allParts.any(
-      (s) =>
-          s.contains('HtmlTextInput(') ||
-          s.contains('HtmlRangeInput(') ||
-          s.contains('HtmlSelect(') ||
-          s.contains('HtmlSelectValue('),
-    );
+    final screenCodeOnly = stripDartStringsAndComments(allParts.join('\n'));
+    final hasFormControlWidgets = htmlFormControlCallRx.hasMatch(screenCodeOnly);
+    final activePublicNames = <String>{
+      ..._promotedPublicNames,
+      for (final p in promotedComponents.values) p.pubName,
+    };
+    final usedPublicNames = [
+      for (final pubName in activePublicNames)
+        if (RegExp('(?<![.\\w])${RegExp.escape(pubName)}\\b').hasMatch(screenCodeOnly)) pubName,
+    ];
     final usesComponents =
         (sc != null &&
-            ((shareInteract && allParts.any((s) => s.contains('Interact('))) ||
-                (shareFocusWithin && allParts.any((s) => s.contains('FocusWithin('))) ||
-                (shareFocusState && allParts.any((s) => s.contains('FocusState('))) ||
-                (shareKeyframeDriver && allParts.any((s) => s.contains('KeyframeDriver('))) ||
-                (shareUnfocus && allParts.any((s) => s.contains('unfocus();'))) ||
-                promotedComponents.values.any(
-                  (p) => allParts.any((s) => RegExp('\\b${RegExp.escape(p.pubName)}\\b').hasMatch(s)),
-                )));
+            ((shareInteract && RegExp(r'(?<![.\w])Interact\s*\(').hasMatch(screenCodeOnly)) ||
+                (shareFocusWithin && RegExp(r'(?<![.\w])FocusWithin\s*\(').hasMatch(screenCodeOnly)) ||
+                (shareFocusState && RegExp(r'(?<![.\w])FocusState\s*\(').hasMatch(screenCodeOnly)) ||
+                (shareKeyframeDriver && RegExp(r'(?<![.\w])KeyframeDriver\s*\(').hasMatch(screenCodeOnly)) ||
+                (shareUnfocus && RegExp(r'(?<![.\w])unfocus\s*\(\s*\)\s*;').hasMatch(screenCodeOnly)) ||
+                usedPublicNames.isNotEmpty));
+    final hasPromotedForms = sc != null && usedPublicNames.any(sc.componentUsesFormControls);
+    final hasPromotedSelect = sc != null && usedPublicNames.any(sc.componentUsesSelectPopup);
+    final needsRequestForForms = sc != null && sc.useRequestRuntimeForForms && hasPromotedForms;
     usesNavigation =
-        allParts.any((s) => s.contains('RouteScope.go(')) ||
-        (sc != null && promotedComponents.values.any((p) => sc.componentUsesNavigation(p.pubName)));
+        routeScopeGoRx.hasMatch(screenCodeOnly) ||
+        (sc != null && usedPublicNames.any(sc.componentUsesNavigation));
     usesRequests =
         _usesTargetFragment ||
         (options.webLinks && hasFormControlWidgets) ||
-        allParts.any(
-          (s) => s.contains('HtmlLink(') || s.contains('HtmlAnchorTarget(') || s.contains('HtmlRequestScope.'),
-        ) ||
-        (sc != null && promotedComponents.values.any((p) => sc.componentUsesRequests(p.pubName)));
-    usesFormControls = !usesRequests && hasFormControlWidgets;
+        needsRequestForForms ||
+        htmlRequestRuntimeRx.hasMatch(screenCodeOnly) ||
+        (sc != null && usedPublicNames.any(sc.componentUsesRequests));
+    final wrapFormOverlay = !usesRequests && (htmlSelectCallRx.hasMatch(screenCodeOnly) || hasPromotedSelect);
+    usesFormControls = !usesRequests && (hasFormControlWidgets || wrapFormOverlay);
     // The states runtime where the code reads it: the dark scheme alone is
-    // MediaQuery's.
+    // MediaQuery's. Strip strings/comments so words like `'Steps'` never false-trigger.
     _statesNeeded =
-        _usesStates && (_motion.isNotEmpty || _anims.isNotEmpty || combinedParts.any(_statesUse.hasMatch));
+        (_usesStates && (_motion.isNotEmpty || _anims.isNotEmpty)) ||
+        combinedParts.any((s) => _statesUse.hasMatch(stripDartStringsAndComments(s)));
     final title = page.root.name ?? page.id;
     final usesMath = allParts.any((s) => s.contains('math.min<double>(') || s.contains('math.max<double>('));
     final screenUsesUi = allParts.any((s) => s.contains('ImageFilter.'));
@@ -1015,7 +1112,7 @@ class Emitter {
         : 'groups: const {${[for (final e in usedGroups.entries) '${str(e.key)}: [${e.value.map(str).join(', ')}]'].join(', ')}}, ';
     final navNeedsBuilder = usesNavigation &&
         !(_statesNeeded && bodyReadsState) &&
-        (body.contains('RouteScope.go(') || hoistedWithSize.any((s) => s.contains('RouteScope.go(')));
+        routeScopeGoRx.hasMatch(stripDartStringsAndComments(rootBodyText));
     final useBuilderBlock = _statesNeeded && bodyReadsState && hoistedWithSize.isNotEmpty;
     final locals = (useBuilderBlock || (navNeedsBuilder && hoistedWithSize.isNotEmpty))
         ? sizeLocals
@@ -1046,12 +1143,11 @@ class Emitter {
     if (usesRequests) {
       wrappedReturn = 'HtmlRequestScope(onRequest: $reqArg, child: $wrappedReturn)';
     }
-    if (usesFormControls && allParts.any((s) => s.contains('HtmlSelect('))) {
+    if (wrapFormOverlay) {
       wrappedReturn = 'FormOverlay(child: $wrappedReturn)';
     }
     final screenUsesPictures = allParts.any((s) => s.contains('pictures('));
     final screenUsesAsync =
-        _usesAsyncImport ||
         (animDefs.isNotEmpty && !shareKeyframeDriver) ||
         allParts.any((s) => RegExp(r'\bTimer\(').hasMatch(s));
     final screenUsesServices = _usesServicesImport || allParts.any((s) => s.contains('LogicalKeyboardKey.'));
@@ -1064,7 +1160,7 @@ class Emitter {
       if (_usesFocusWithinHelper && !shareFocusWithin) _focusWithinHelperSource,
       if (_usesFocusStateHelper && !shareFocusState) _focusStateHelperSource,
       if (useUnfocusHelper && !shareUnfocus) 'void _unfocus() => FocusManager.instance.primaryFocus?.unfocus();',
-      if (allParts.any((s) => s.contains(_Text._joinedSlashLiteral)))
+      if (allParts.any(usesWordJoinerInterpolation))
         "/// Keeps a slash and the next letter together at a line break.\nconst _wordJoiner = r'\\u2060';".replaceAll(
           r"r'\u2060'",
           r"'\u2060'",
@@ -1111,6 +1207,12 @@ class Emitter {
       if (hasStyles) "import '${SrcPaths.relativeUri(entryRelPath, stylesRelPath)}' as styles;",
       if (screenImportsTokens) imp(paths.tokens),
     ]..sort();
+    final screenMaterialSymbols = <String>[
+      if (RegExp(r'(?<![.\w])Checkbox\s*\(').hasMatch(screenCodeOnly)) 'Checkbox',
+      if (RegExp(r'(?<![.\w])Icons\.').hasMatch(screenCodeOnly)) 'Icons',
+      if (RegExp(r'(?<![.\w])LinearProgressIndicator\s*\(').hasMatch(screenCodeOnly)) 'LinearProgressIndicator',
+      if (RegExp(r'(?<![.\w])Radio\s*\(').hasMatch(screenCodeOnly)) 'Radio',
+    ];
     return [
       '// Generated by h2f from ${page.id}.',
       if (screenUsesAsync) "import 'dart:async' show Timer;",
@@ -1119,6 +1221,8 @@ class Emitter {
       if (screenUsesUi) "import 'dart:ui' show ImageFilter;",
       if (screenUsesAsync || usesMath || screenUsesUi || screenUsesBase64) '',
       if (screenUsesCssBox) "import 'package:css_box/css_box.dart';",
+      if (screenMaterialSymbols.isNotEmpty)
+        "import 'package:flutter/material.dart' show ${screenMaterialSymbols.join(', ')};",
       if (screenUsesServices) "import 'package:flutter/services.dart' show LogicalKeyboardKey;",
       "import 'package:flutter/widgets.dart';",
       if (screenUsesSvg) "import 'package:flutter_svg/flutter_svg.dart';",
@@ -1426,15 +1530,19 @@ class Emitter {
   /// Padding, which a calc() cannot take under 0 (css-values-4 10.12).
   /// A side that reads the viewport through `clamp()` and the like is also
   /// Dart for where the widget is built.
+  final Set<Node> _hoistedHorizPadNodes = Set.identity();
+
   Edges _padding(Node n) {
+    final stripH = _hoistedHorizPadNodes.contains(n);
     final x = <String, String>{
       for (final s in const ['left', 'top', 'right', 'bottom'])
-        if (parseLen(n['padding-$s'])?.dart case final d?) s: d,
+        if ((!stripH || (s != 'left' && s != 'right')) && parseLen(n['padding-$s'])?.dart != null)
+          s: parseLen(n['padding-$s'])!.dart!,
     };
     return Edges(
-      math.max(0, _pxOf(n, 'padding-left')),
+      stripH ? 0 : math.max(0, _pxOf(n, 'padding-left')),
       math.max(0, _pxOf(n, 'padding-top')),
-      math.max(0, _pxOf(n, 'padding-right')),
+      stripH ? 0 : math.max(0, _pxOf(n, 'padding-right')),
       math.max(0, _pxOf(n, 'padding-bottom')),
       x: x.isEmpty ? null : x,
     );
@@ -2443,15 +2551,51 @@ class Emitter {
     return fields;
   }
 
+  bool _isDisabled(Node n) => n.attrs.containsKey('disabled') || n.control?['disabled'] == true;
+
+  bool _variesProp(Node n, String prop) {
+    final orig = (n.id == null ? null : _origin[n.id]) ?? n;
+    bool hasIn(Node x) =>
+        x.states.values.any((d) => d.style.containsKey(prop) || (d.text?.containsKey(prop) ?? false)) ||
+        x.ranges.any(
+          (r) =>
+              r.style.containsKey(prop) ||
+              (r.text?.containsKey(prop) ?? false) ||
+              r.states.values.any((d) => d.style.containsKey(prop) || (d.text?.containsKey(prop) ?? false)),
+        );
+    if (hasIn(n)) return true;
+    for (Node? cur = orig; cur != null; cur = cur.parent) {
+      if (hasIn(cur)) return true;
+    }
+    return false;
+  }
+
   /// [out] with what activating [n] does: typed [HtmlLink] for `<a href>` and
   /// form submit controls (Decision 9), or [GestureDetector] for other controls.
   X _tapOf(Node n, X out) {
-    if (n.attrs.containsKey('disabled')) return out;
-    final s = n.id == null ? null : _owned[n.id];
-    if (s != null && s.any((t) => t == 'checked' || t == 'not(:checked)')) return out;
-
     final ariaLabel = n.attrs['aria-label']?.trim();
     final labelArg = ariaLabel != null && ariaLabel.isNotEmpty ? Lit(str(ariaLabel)) : null;
+
+    if (_isDisabled(n)) {
+      final isBtn = n.tag == 'button' ||
+          n.tag == 'summary' ||
+          (n.tag == 'input' && const {'button', 'submit', 'reset', 'image'}.contains(n.attrs['type']));
+      if (isBtn) {
+        return Call(
+          'Semantics',
+          named: {
+            'button': const Lit('true'),
+            'enabled': const Lit('false'),
+            if (labelArg != null) 'label': labelArg,
+            'child': labelArg != null ? Call('ExcludeSemantics', named: {'child': out}) : out,
+          },
+          ctorConst: false,
+        );
+      }
+      return out;
+    }
+    final s = n.id == null ? null : _owned[n.id];
+    if (s != null && s.any((t) => t == 'checked' || t == 'not(:checked)')) return out;
 
     if (n.tag == 'a' && n.attrs.containsKey('href')) {
       final href = (n.attrs['href'] ?? '').trim();
@@ -2483,19 +2627,28 @@ class Emitter {
         } else {
           tapAction = Tap(n.id ?? '', _tapName(n));
         }
-        return Call(
+        final visualChild = labelArg != null ? Call('ExcludeSemantics', named: {'child': out}) : out;
+        X interactive = Call(
           'MouseRegion',
           named: {
             'cursor': const Lit('SystemMouseCursors.click'),
             'opaque': const Lit('false'),
             'child': Call(
               'GestureDetector',
-              named: {'behavior': const Lit('HitTestBehavior.translucent'), 'onTap': tapAction, 'child': out},
+              named: {'behavior': const Lit('HitTestBehavior.translucent'), 'onTap': tapAction, 'child': visualChild},
               ctorConst: false,
             ),
           },
           ctorConst: false,
         );
+        if (labelArg != null) {
+          interactive = Call(
+            'Semantics',
+            named: {'link': const Lit('true'), 'label': labelArg, 'child': interactive},
+            ctorConst: false,
+          );
+        }
+        return interactive;
       }
       final target = n.attrs['target']?.trim();
       final referrerPolicy = n.attrs['referrerpolicy']?.trim();
@@ -2521,7 +2674,12 @@ class Emitter {
 
     // Non-link elements with real HTML5/ARIA toggle behavior are wrapped by
     // StateToggle in `_ownerOf`; do not place a dead GestureDetector inside.
-    if (n.id != null && options.states && (_toggles[n.id]?.isNotEmpty ?? false)) return out;
+    if (n.id != null && options.states && (_toggles[n.id]?.isNotEmpty ?? false)) {
+      if (labelArg != null && (n.tag == 'button' || n.tag == 'summary')) {
+        return Call('ExcludeSemantics', named: {'child': out});
+      }
+      return out;
+    }
 
     final isFormSubmit =
         (n.tag == 'input' && const {'submit', 'image'}.contains((n.attrs['type'] ?? '').toLowerCase())) ||
@@ -2531,8 +2689,10 @@ class Emitter {
       if (form != null) {
         final action = (n.attrs['formaction'] ?? form.attrs['action'] ?? '').trim();
         if (!options.webLinks) {
+          final visualChild = labelArg != null ? Call('ExcludeSemantics', named: {'child': out}) : out;
+          X interactive;
           if (action.isNotEmpty && action != '#') {
-            return Call(
+            interactive = Call(
               'MouseRegion',
               named: {
                 'cursor': const Lit('SystemMouseCursors.click'),
@@ -2542,15 +2702,24 @@ class Emitter {
                   named: {
                     'behavior': const Lit('HitTestBehavior.translucent'),
                     'onTap': Fn('', Call('RouteScope.go', pos: [const Lit('context'), Lit(str(action))], ctorConst: false)),
-                    'child': out,
+                    'child': visualChild,
                   },
                   ctorConst: false,
                 ),
               },
               ctorConst: false,
             );
+          } else {
+            interactive = Call('GestureDetector', named: {'onTap': Tap(n.id ?? '', _tapName(n)), 'child': visualChild}, ctorConst: false);
           }
-          return Call('GestureDetector', named: {'onTap': Tap(n.id ?? '', _tapName(n)), 'child': out}, ctorConst: false);
+          if (labelArg != null) {
+            interactive = Call(
+              'Semantics',
+              named: {'button': const Lit('true'), 'label': labelArg, 'child': interactive},
+              ctorConst: false,
+            );
+          }
+          return interactive;
         }
         final method = (n.attrs['formmethod'] ?? form.attrs['method'] ?? 'GET').trim().toUpperCase();
         final target = (n.attrs['formtarget'] ?? form.attrs['target'])?.trim();
@@ -2573,7 +2742,7 @@ class Emitter {
       }
     }
 
-    if (n.tag == 'select' && !options.referenceOnly && !n.attrs.containsKey('disabled')) {
+    if (n.tag == 'select' && !options.referenceOnly && !_isDisabled(n)) {
       if (_selectOptions(n) case (final opts, final initIdx)) {
         return Call(
           'HtmlSelect',
@@ -2593,7 +2762,17 @@ class Emitter {
       _ => const {'button', 'link', 'tab', 'menuitem', 'option'}.contains(n.attrs['role']),
     };
     if (!taps) return out;
-    return Call('GestureDetector', named: {'onTap': Tap(n.id ?? '', _tapName(n)), 'child': out}, ctorConst: false);
+    final hasBtnLabel = labelArg != null && (n.tag == 'button' || n.tag == 'summary' || n.tag == 'input');
+    final visualChild = hasBtnLabel ? Call('ExcludeSemantics', named: {'child': out}) : out;
+    X interactive = Call('GestureDetector', named: {'onTap': Tap(n.id ?? '', _tapName(n)), 'child': visualChild}, ctorConst: false);
+    if (hasBtnLabel) {
+      interactive = Call(
+        'Semantics',
+        named: {'button': const Lit('true'), 'label': labelArg, 'child': interactive},
+        ctorConst: false,
+      );
+    }
+    return interactive;
   }
 
   /// The name of what a tap on [n] does where a widget takes it: an owner of
@@ -4145,7 +4324,6 @@ class Emitter {
   bool _screenUsesScope = false;
   bool _usesTargetFragment = false;
   bool _usesServicesImport = false;
-  bool _usesAsyncImport = false;
   bool _usesTapRegionSurface = false;
   final List<String> _screenStateFields = [];
   final List<String> _screenStateDisposes = [];
@@ -4268,10 +4446,178 @@ class Emitter {
     return m == null ? null : _color(m[0]);
   }
 
+  /// Whether [n] is rendered as a text-bearing control line (with an alphabetic
+  /// text baseline), independent of widget construction.
+  bool _hasTextControlLine(Node n) {
+    final c = n.control;
+    if (c == null) return false;
+    final kind = _controlKind(n);
+    if (n.tag == 'input' &&
+        kind == 'file' &&
+        !_isSrHiddenInput(n) &&
+        !((px(n['width']) ?? 99) <= 2 && (px(n['height']) ?? 99) <= 2)) {
+      return true;
+    }
+    return n.tag == 'textarea' || n.tag == 'select' || (n.tag == 'input' && _lineInputs.contains(kind));
+  }
+
+  /// Side-effect-free predicate mirroring `_controlLine(n) != null` without
+  /// constructing widgets or querying layout helpers (preventing recursion
+  /// cycles between `_controlLine`, `_widthFromAbove`, and `_leastZero`).
+  bool _hasControlLine(Node n) {
+    if (!options.referenceOnly &&
+        (n.tag == 'progress' || n.tag == 'meter') &&
+        n.kids.isEmpty &&
+        (n['background-image'] ?? 'none') == 'none') {
+      final isProgress = n.tag == 'progress';
+      final hasValAttr = n.attrs.containsKey('value') || (n.control != null && n.control!['value'] != null);
+      if (!isProgress || hasValAttr) return true;
+    }
+    final c = n.control;
+    if (c == null) return false;
+    final kind = _controlKind(n);
+    if (n.tag == 'input' &&
+        (kind == 'checkbox' || kind == 'radio') &&
+        !options.referenceOnly &&
+        (n['appearance'] ?? 'auto') != 'none' &&
+        !_isSrHiddenInput(n)) {
+      return true;
+    }
+    if (n.tag == 'input' &&
+        kind == 'range' &&
+        !options.referenceOnly &&
+        !_isDisabled(n) &&
+        !_isSrHiddenInput(n)) {
+      return true;
+    }
+    return _hasTextControlLine(n);
+  }
+
   /// What a control shows on its one line (a textarea, its lines): the
   /// value, a select's chosen option, or the placeholder in its
   /// `::placeholder` colour; null for a control that draws no text.
   X? _controlLine(Node n) {
+    // HTML5 `<progress>` and `<meter>` (HTML §§4.10.13–14): render determinate
+    // value bars using stock Flutter `Align` + `FractionallySizedBox` + `ColoredBox`
+    // with Flutter `Semantics`, leaving indeterminate gradient-animated bars untouched.
+    if (!options.referenceOnly &&
+        (n.tag == 'progress' || n.tag == 'meter') &&
+        n.kids.isEmpty &&
+        (n['background-image'] ?? 'none') == 'none') {
+      final isProgress = n.tag == 'progress';
+      final hasValAttr = n.attrs.containsKey('value') || (n.control != null && n.control!['value'] != null);
+      if (isProgress && !hasValAttr) return null; // indeterminate `<progress>`
+      double? numAttr(String key) {
+        final ctrlVal = n.control?[key];
+        if (ctrlVal is num) return ctrlVal.toDouble();
+        return double.tryParse(n.attrs[key] ?? '');
+      }
+
+      final double frac;
+      final String? meterRegion;
+      if (isProgress) {
+        final rawMax = numAttr('max');
+        final maxVal = (rawMax != null && rawMax > 0) ? rawMax : 1.0;
+        final val = (numAttr('value') ?? 0.0).clamp(0.0, maxVal);
+        frac = val / maxVal;
+        meterRegion = null;
+      } else {
+        final minVal = numAttr('min') ?? 0.0;
+        final maxVal = math.max(minVal, numAttr('max') ?? math.max(minVal, 1.0));
+        final val = (numAttr('value') ?? 0.0).clamp(minVal, maxVal);
+        final low = (numAttr('low') ?? minVal).clamp(minVal, maxVal);
+        final high = math.max(low, (numAttr('high') ?? maxVal).clamp(minVal, maxVal));
+        final opt = (numAttr('optimum') ?? (minVal + maxVal) / 2).clamp(minVal, maxVal);
+        frac = maxVal > minVal ? (val - minVal) / (maxVal - minVal) : 0.0;
+        if (opt < low) {
+          meterRegion = val <= low ? 'optimum' : (val <= high ? 'suboptimum' : 'even-less-good');
+        } else if (high < opt) {
+          meterRegion = high <= val ? 'optimum' : (low <= val ? 'suboptimum' : 'even-less-good');
+        } else {
+          meterRegion = (low <= val && val <= high) ? 'optimum' : 'suboptimum';
+        }
+      }
+      final partStyle = n.parts?[isProgress ? 'progress-value' : 'meter-$meterRegion'];
+      final trackPart = n.parts?[isProgress ? 'progress-bar' : 'meter-bar'];
+      final defaultBarHex = isProgress
+          ? '0xFF0075FF'
+          : switch (meterRegion) {
+              'suboptimum' => '0xFFF59E0B',
+              'even-less-good' => '0xFFEF4444',
+              _ => '0xFF4CAF50',
+            };
+      final barColor =
+          _color(partStyle?['background-color']) ??
+          _color(n['accent-color']) ??
+          (isProgress ? _color(n['color']) : null) ??
+          Call('Color', pos: [Lit(defaultBarHex)]);
+      final trackBgRaw = trackPart?['background-color'];
+      final trackBg = (trackBgRaw != null && (cssColor(trackBgRaw) ?? 0) != 0) ? _color(trackBgRaw) : null;
+      final trackRadiusPx = parseLen(trackPart?['border-top-left-radius'])?.px ?? 0.0;
+      final cw = _bb(n, 'width', horizontal: true);
+      final ch = _bb(n, 'height', horizontal: false);
+      final boundedW = (cw != null && cw.isPx) ||
+          (cw != null && cw.share != null && _display(n) == 'block' && _widthFromAbove(n, forLayout: true));
+      final boundedH = ch != null && ch.isPx;
+      final fs = px((n.text ?? _inheritedText(n))['font-size']) ?? 16.0;
+      final defaultW = isProgress ? fs * 10 : fs * 5;
+      final defaultH = fs;
+      X bar = frac <= 0
+          ? Call('SizedBox.shrink')
+          : Call(
+              'Align',
+              named: {
+                'alignment': const Lit('AlignmentDirectional.centerStart'),
+                'child': Call(
+                  'FractionallySizedBox',
+                  named: {
+                    'widthFactor': nx(double.parse(frac.toStringAsFixed(4))),
+                    'heightFactor': const Lit('1'),
+                    'child': Call('ColoredBox', named: {'color': barColor}),
+                  },
+                ),
+              },
+            );
+      if (trackBg != null) {
+        if (trackRadiusPx > 0) {
+          final radX = Call('BorderRadius.all', pos: [Call('Radius.circular', pos: [nx(trackRadiusPx)])]);
+          if (frac > 0) {
+            bar = Call('ClipRRect', named: {'borderRadius': radX, 'child': bar});
+          }
+          bar = Call(
+            'DecoratedBox',
+            named: {
+              'decoration': Call('BoxDecoration', named: {'color': trackBg, 'borderRadius': radX}),
+              'child': bar,
+            },
+          );
+        } else {
+          bar = Call('ColoredBox', named: {'color': trackBg, 'child': bar});
+        }
+      }
+      if (!boundedW || !boundedH) {
+        bar = Call(
+          'SizedBox',
+          named: {
+            if (!boundedW) 'width': nx(defaultW),
+            if (!boundedH) 'height': nx(defaultH),
+            'child': bar,
+          },
+        );
+      }
+      final ariaLabel = n.attrs['aria-label']?.trim();
+      final labelArg = ariaLabel != null && ariaLabel.isNotEmpty ? Lit(str(ariaLabel)) : null;
+      return Call(
+        'Semantics',
+        named: {
+          if (labelArg != null) 'label': labelArg,
+          'value': Lit(str('${(frac * 100).round()}%')),
+          'child': bar,
+        },
+        ctorConst: false,
+      );
+    }
+
     final c = n.control;
     if (c == null) return null;
     final kind = _controlKind(n);
@@ -4280,77 +4626,22 @@ class Emitter {
         !options.referenceOnly &&
         (n['appearance'] ?? 'auto') != 'none' &&
         !_isSrHiddenInput(n)) {
-      final accent = _color(n['accent-color']) ?? Call('Color', pos: [const Lit('0xFF0075FF')]);
+      final customAccent = _color(n['accent-color']);
+      final isDefaultAccent =
+          customAccent == null || customAccent.render(false) == 'const Color(0xFF0075FF)';
+      final hasAccentVariant = _variesProp(n, 'accent-color');
+      final isDisabled = _isDisabled(n);
+      final ariaLabel = n.attrs['aria-label']?.trim();
+      final labelArg = ariaLabel != null && ariaLabel.isNotEmpty ? Lit(str(ariaLabel)) : null;
       final isRadio = kind == 'radio';
-      Call buildControl(bool checked) => Call(
-        'DecoratedBox',
+      Call buildControl(X stateExpr) => Call(
+        isRadio ? 'HtmlRadio' : 'HtmlCheckbox',
         named: {
-          'decoration': Call(
-            'BoxDecoration',
-            named: {
-              'color': checked && !isRadio ? accent : Call('Color', pos: [const Lit('0xFFFFFFFF')]),
-              'border': Call(
-                'Border.fromBorderSide',
-                pos: [
-                  Call(
-                    'BorderSide',
-                    named: {
-                      'color': checked ? accent : Call('Color', pos: [const Lit('0xFF767676')]),
-                      'width': const Lit('1'),
-                    },
-                  ),
-                ],
-              ),
-              if (isRadio)
-                'shape': const Lit('BoxShape.circle')
-              else
-                'borderRadius': Call('BorderRadius.all', pos: [Call('Radius.circular', pos: [const Lit('2.5')])]),
-            },
-          ),
-          'child': checked
-              ? (isRadio
-                    ? Call(
-                        'Center',
-                        named: {
-                          'child': Call(
-                            'SizedBox',
-                            named: {
-                              'width': const Lit('6'),
-                              'height': const Lit('6'),
-                              'child': Call(
-                                'DecoratedBox',
-                                named: {
-                                  'decoration': Call(
-                                    'BoxDecoration',
-                                    named: {'color': accent, 'shape': const Lit('BoxShape.circle')},
-                                  ),
-                                },
-                              ),
-                            },
-                          ),
-                        },
-                      )
-                    : Call(
-                        'Center',
-                        named: {
-                          'child': Call(
-                            'Text',
-                            pos: [const Lit("'✓'")],
-                            named: {
-                              'style': Call(
-                                'TextStyle',
-                                named: {
-                                  'color': Call('Color', pos: [const Lit('0xFFFFFFFF')]),
-                                  'fontSize': const Lit('10'),
-                                  'height': const Lit('1'),
-                                  'fontWeight': const Lit('FontWeight.w700'),
-                                },
-                              ),
-                            },
-                          ),
-                        },
-                      ))
-              : Call('SizedBox.expand'),
+          if (isRadio) 'selected': stateExpr else 'checked': stateExpr,
+          if (!isDefaultAccent || hasAccentVariant)
+            'accentColor': customAccent ?? Call('Color', pos: [const Lit('0xFF0075FF')]),
+          if (labelArg != null) 'label': labelArg,
+          if (isDisabled) 'enabled': const Lit('false'),
         },
       );
 
@@ -4363,27 +4654,48 @@ class Emitter {
       final selfCheckedInStates =
           n.id != null &&
           orig.states.keys.any((k) => k.contains('${n.id}:checked') || k.contains('${n.id}:not(:checked)'));
-      if (options.states && !options.keys && n.id != null && !selfCheckedInStates) {
+      final inRadioGroup = isRadio &&
+          n.id != null &&
+          (() {
+            final rname = n.attrs['name']?.trim();
+            if (rname == null || rname.isEmpty) return false;
+            final formId = _enclosingForm(n)?.id ?? '';
+            var total = 0;
+            var enabledPeers = 0;
+            for (final e in _elements) {
+              if (e.tag == 'input' &&
+                  (e.attrs['type'] ?? '').toLowerCase() == 'radio' &&
+                  e.attrs['name']?.trim() == rname &&
+                  (_enclosingForm(e)?.id ?? '') == formId) {
+                total++;
+                if (!_isDisabled(e)) enabledPeers++;
+              }
+            }
+            return total >= 2 && enabledPeers >= 1;
+          })();
+      if (options.states && !options.keys && (!isDisabled || inRadioGroup) && n.id != null && !selfCheckedInStates) {
         final flipKey = initChecked ? '${n.id}:not(:checked)' : '${n.id}:checked';
         final holder = _so(n.id!);
         _stateHolders.add(holder);
         _usesStates = true;
-        return Call(
-          'context.stateOf',
-          pos: [
-            Lit(str(holder)),
-            buildControl(initChecked),
-            MapX([_sk(flipKey)], [buildControl(!initChecked)]),
-          ],
-          ctorConst: false,
+        return buildControl(
+          Call(
+            'context.stateOf',
+            pos: [
+              Lit(str(holder)),
+              Lit('$initChecked'),
+              MapX([_sk(flipKey)], [Lit('${!initChecked}')]),
+            ],
+            ctorConst: false,
+          ),
         );
       }
-      return buildControl(isChecked);
+      return buildControl(Lit('$isChecked'));
     }
     if (n.tag == 'input' &&
         kind == 'range' &&
         !options.referenceOnly &&
-        !n.attrs.containsKey('disabled') &&
+        !_isDisabled(n) &&
         !_isSrHiddenInput(n)) {
       final minVal = double.tryParse(n.attrs['min'] ?? '') ?? 0.0;
       var maxVal = double.tryParse(n.attrs['max'] ?? '') ?? 100.0;
@@ -4407,7 +4719,12 @@ class Emitter {
           rawBg == 'white' ||
           rawBg == 'transparent' ||
           rawBg == 'rgba(0, 0, 0, 0)';
+      final hasRangeVariant =
+          _variesProp(n, 'appearance') ||
+          _variesProp(n, 'background-color') ||
+          _variesProp(n, 'background-image');
       final hasSolidCustomTrack = !isNative && !hasGradientBg && trackBg != null;
+      final showTrackColor = isNative && trackBg != null && !isDefaultNativeBg;
       return Call(
         'HtmlRangeInput',
         named: {
@@ -4416,13 +4733,18 @@ class Emitter {
           'initialValue': Lit(fmt(initVal)),
           if (stepVal != 1) 'step': Lit(fmt(stepVal)),
           'accentColor': accent,
-          if (trackBg != null && isNative && !isDefaultNativeBg) 'trackColor': trackBg,
-          if (isNative) 'thumbSize': const Lit('14'),
-          if (isNative || hasSolidCustomTrack) 'solidThumb': const Lit('true'),
-          if (isNative || (!hasGradientBg && trackBg == null)) 'paintTrackAtRest': const Lit('true'),
-          if (hasSolidCustomTrack) 'paintTrackOnDrag': const Lit('false'),
+          if (hasRangeVariant || showTrackColor)
+            'trackColor': showTrackColor ? trackBg : Call('Color', pos: [const Lit('0xFFEFEFEF')]),
+          if (hasRangeVariant || isNative) 'thumbSize': isNative ? const Lit('16') : const Lit('18'),
+          if (hasRangeVariant || isNative || hasSolidCustomTrack)
+            'solidThumb': (isNative || hasSolidCustomTrack) ? const Lit('true') : const Lit('false'),
+          if (hasRangeVariant || isNative || (!hasGradientBg && trackBg == null))
+            'paintTrackAtRest': (isNative || (!hasGradientBg && trackBg == null))
+                ? const Lit('true')
+                : const Lit('false'),
+          if (hasRangeVariant || hasSolidCustomTrack)
+            'paintTrackOnDrag': hasSolidCustomTrack ? const Lit('false') : const Lit('true'),
         },
-        ctorConst: false,
       );
     }
     if (n.tag == 'input' &&
@@ -4568,7 +4890,12 @@ class Emitter {
     if (!area && !options.referenceOnly) {
       final ch = _bb(n, 'height', horizontal: false);
       final ctlLh = _lineHeightPx(t);
-      if ((ch == null || ch.isAuto) && (ctlLh - ctlLh.roundToDouble()).abs() >= 0.15) {
+      final alreadyLineBox = (text is Call && text.name == 'LineBox') ||
+          (text is Call &&
+              text.name == 'IntrinsicWidth' &&
+              text.named['child'] is Call &&
+              (text.named['child'] as Call).name == 'LineBox');
+      if (!alreadyLineBox && (ch == null || ch.isAuto) && (ctlLh - ctlLh.roundToDouble()).abs() >= 0.15) {
         final (a, d, _, _) = _fontBox(t);
         final half = ((ctlLh - a - d) / 2).floorToDouble();
         _usesCssBox = true;
@@ -4581,6 +4908,53 @@ class Emitter {
             'child': text,
           },
         );
+      }
+      // Blink renders a native calendar picker indicator on the trailing edge of
+      // date/month/week/datetime-local inputs even with `appearance: none`,
+      // unless suppressed by `::-webkit-calendar-picker-indicator { display: none }`.
+      if (n.tag == 'input' && const {'date', 'month', 'week', 'datetime-local'}.contains(kind)) {
+        final pickerPart = n.parts?['calendar-picker-indicator'];
+        final hidePicker = pickerPart != null &&
+            (pickerPart['display'] == 'none' ||
+                pickerPart['visibility'] == 'hidden' ||
+                (double.tryParse(pickerPart['opacity'] ?? '') ?? 1.0) <= 0.01);
+        final cw = _bb(n, 'width', horizontal: true);
+        final mw = _bb(n, 'max-width', horizontal: true);
+        final insetH = (_padding(n) + _border(n)).h;
+        final ancRoomW = _ancestorRoomW(n, allowRootFloor: false, bandFloor: true);
+        final double? ownW = cw == null
+            ? null
+            : (cw.isPx
+                  ? cw.px
+                  : (cw.share != null && cw.px == 0 && !cw.viewport && ancRoomW != null ? ancRoomW * cw.share! : null));
+        final double? capW = mw == null || mw.keyword == 'none'
+            ? null
+            : (mw.isPx
+                  ? mw.px
+                  : (mw.share != null && mw.px == 0 && !mw.viewport && ancRoomW != null ? ancRoomW * mw.share! : null));
+        double? effOuterW = ownW;
+        if (capW != null) effOuterW = effOuterW == null ? capW : math.min(effOuterW, capW);
+        final double? innerCapW = effOuterW != null ? effOuterW - insetH : (ancRoomW != null ? ancRoomW - insetH : null);
+        final tooNarrow = innerCapW != null && innerCapW < 24.0;
+        if (!hidePicker && !tooNarrow) {
+          final iconColor = _color(pickerPart?['color']) ?? _color(t['color'] ?? n['color']);
+          final hasColorVariant = _variesProp(n, 'color');
+          final icon = Call(
+            'HtmlDatePickerIcon',
+            named: {
+              if (iconColor != null || hasColorVariant) 'color': iconColor ?? Call('Color', pos: [const Lit('0xFF1F1F1F')]),
+            },
+          );
+          final boundedW = _widthFromAbove(n, forLayout: true);
+          text = Call(
+            'HtmlDateField',
+            named: {
+              if (boundedW) 'expand': const Lit('true'),
+              'icon': icon,
+              'child': text,
+            },
+          );
+        }
       }
       // Blink UA stylesheet (`input::-webkit-datetime-edit-fields-wrapper`):
       // temporal picker inputs wrap their editable fields with `padding: 1px 0`
@@ -4599,7 +4973,7 @@ class Emitter {
     }
     final editable =
         !options.referenceOnly &&
-        !n.attrs.containsKey('disabled') &&
+        !_isDisabled(n) &&
         !n.attrs.containsKey('readonly') &&
         (area || (n.tag == 'input' && const {'text', 'email', 'password', 'search', 'tel', 'url', 'number'}.contains(kind)));
     if (editable) {
@@ -4656,7 +5030,6 @@ class Emitter {
           if (onFocusChanged != null) 'onFocusChanged': onFocusChanged,
           if (onEmptyChanged != null) 'onEmptyChanged': onEmptyChanged,
         },
-        ctorConst: false,
       );
     } else if (n.tag == 'select' &&
         !options.referenceOnly &&
@@ -4671,7 +5044,6 @@ class Emitter {
           'style': _textStyle(t, emoji: false, node: n),
           if (nativeSelect) 'showChevron': const Lit('true'),
         },
-        ctorConst: false,
       );
     }
     // HTML §15.5.3 (single-line text/button input controls): the inner line box
@@ -7001,6 +7373,17 @@ class Emitter {
           for (final part in slot.split('|')) {
             addOwnersInKey(part);
           }
+        }
+      }
+      // Preserve `StateOwner.id` on initially-checked inputs and initially-open
+      // disclosures so `pure_states` resolves their initial boolean value from
+      // `ownerInitialChecked` / `ownerInitialOpen` instead of a synthetic `_elN`.
+      for (final e in _elements) {
+        if (e.id == null) continue;
+        if (e.tag == 'input' && (e.control?['checked'] == true || e.attrs.containsKey('checked'))) {
+          externalRefs.add(_so(e.id!));
+        } else if ((e.tag == 'details' || e.tag == 'dialog') && e.attrs.containsKey('open')) {
+          externalRefs.add(_so(e.id!));
         }
       }
       final seenRef = Set<Ref>.identity();
@@ -9529,6 +9912,7 @@ class Emitter {
     bool isVisibleNativeCheck(Node e) =>
         !options.referenceOnly &&
         !options.keys &&
+        !_isDisabled(e) &&
         e.tag == 'input' &&
         const {'checkbox', 'radio'}.contains((e.attrs['type'] ?? '').toLowerCase()) &&
         (e['appearance'] ?? 'auto') != 'none' &&
@@ -9537,13 +9921,16 @@ class Emitter {
     for (final e in _elements) {
       final id = e.id;
       if (id == null) continue;
-      if (e.tag == 'input' && (e.attrs['type'] ?? '').toLowerCase() == 'radio') {
+      final isRadio = e.tag == 'input' && (e.attrs['type'] ?? '').toLowerCase() == 'radio';
+      if (isRadio) {
         final rname = e.attrs['name']?.trim();
         if (rname != null && rname.isNotEmpty) {
           final formId = _enclosingForm(e)?.id ?? '';
           allRadioGroups.putIfAbsent('$formId|$rname', () => []).add(e);
         }
       }
+      final disabledInput = e.tag == 'input' && _isDisabled(e);
+      if (disabledInput && !isRadio) continue;
       final s = _owned[id];
       if (s != null) {
         for (final t in s) {
@@ -9551,7 +9938,7 @@ class Emitter {
           checkKeyOf[id] = '$id:$t';
         }
       }
-      if (!checkKeyOf.containsKey(id) && isVisibleNativeCheck(e)) {
+      if (!disabledInput && !checkKeyOf.containsKey(id) && isVisibleNativeCheck(e)) {
         final initChecked = e.control?['checked'] == true || e.attrs.containsKey('checked');
         checkKeyOf[id] = initChecked ? '$id:not(:checked)' : '$id:checked';
       }
@@ -9559,6 +9946,7 @@ class Emitter {
     final radioGroupOf = <String, String>{};
     for (final members in allRadioGroups.values) {
       if (members.length < 2) continue;
+      if (!members.any((m) => !_isDisabled(m))) continue;
       if (!members.any((m) => m.id != null && checkKeyOf.containsKey(m.id))) continue;
       final slots = <String>[];
       for (final m in members) {
@@ -9575,7 +9963,17 @@ class Emitter {
       }
     }
     for (final entry in checkKeyOf.entries) {
-      add(entry.key, entry.value, group: radioGroupOf[entry.key], emitOnChanged: true);
+      final target = byId[entry.key];
+      if (target != null && _isDisabled(target)) continue;
+      final isRadio = target != null && target.tag == 'input' && (target.attrs['type'] ?? '').toLowerCase() == 'radio';
+      final group = radioGroupOf[entry.key];
+      add(
+        entry.key,
+        entry.value,
+        group: group,
+        action: (isRadio && group == null) ? 'open' : 'toggle',
+        emitOnChanged: true,
+      );
     }
     for (final e in _elements) {
       if (e.tag != 'label' || e.id == null) continue;
@@ -9597,8 +9995,15 @@ class Emitter {
         scan(e);
         if (found.length == 1) target = found.single;
       }
-      if (target != null && target.id != null && checkKeyOf.containsKey(target.id)) {
-        add(e.id!, checkKeyOf[target.id!]!, group: radioGroupOf[target.id!]);
+      if (target != null && target.id != null && !_isDisabled(target) && checkKeyOf.containsKey(target.id)) {
+        final isRadio = target.tag == 'input' && (target.attrs['type'] ?? '').toLowerCase() == 'radio';
+        final group = radioGroupOf[target.id!];
+        add(
+          e.id!,
+          checkKeyOf[target.id!]!,
+          group: group,
+          action: (isRadio && group == null) ? 'open' : 'toggle',
+        );
       }
     }
 
@@ -9642,6 +10047,11 @@ class Emitter {
     final pointer = s != null && s.any(const {'hover', 'active', 'focus', 'focus-visible', 'focus-within'}.contains);
     var w = out;
     if (toggles != null) {
+      final ariaLabel = (n.tag == 'button' || n.tag == 'summary') ? n.attrs['aria-label']?.trim() : null;
+      final hasBtnAriaLabel = ariaLabel != null && ariaLabel.isNotEmpty;
+      if (hasBtnAriaLabel) {
+        w = Call('ExcludeSemantics', named: {'child': w});
+      }
       for (final (i, t) in toggles.indexed) {
         w = Call(
           'StateToggle',
@@ -9653,6 +10063,13 @@ class Emitter {
               'onChanged': Tap(n.id!, '${_tapName(n)}Changed', args: 'checked', type: 'ValueChanged<bool>?'),
             'child': w,
           },
+        );
+      }
+      if (hasBtnAriaLabel) {
+        w = Call(
+          'Semantics',
+          named: {'button': const Lit('true'), 'label': Lit(str(ariaLabel)), 'child': w},
+          ctorConst: false,
         );
       }
     }
@@ -11152,7 +11569,7 @@ class Emitter {
       name = body.name;
       body = body.inner;
     }
-    final extractable = n != page.root && n.elementKids.isNotEmpty;
+    final extractable = n != page.root && n.elementKids.isNotEmpty && !_hasParentDataRoot(body);
     final named = n.name != null && n.name!.trim().isNotEmpty;
     if (!options.sourceShapeOnly) {
       if (_bandCaches != null) {
@@ -11234,10 +11651,12 @@ class Emitter {
     final n = _refNode[r];
     final cls = n?.attrs['class']?.trim().replaceAll(RegExp(r'\s+'), ' ');
     if (n != null && cls != null && cls.contains(' ')) {
-      // Group modifier-class variants (`pill ok` vs `pill warn`, `card active` vs `card`)
-      // under their shared base class (`span.pill`, `div.card`); `sigOf` still requires
-      // identical widget structure before unifying.
-      return '${n.tag}.${cls.split(' ').first}';
+      // Group modifier-class variants (`flex pill ok` vs `flex pill warn`,
+      // `card active` vs `card`) under their first non-utility semantic class
+      // (`span.pill`, `div.card`); `sigOf` still requires identical widget
+      // structure before unifying.
+      final semantic = cls.split(' ').firstWhere((c) => c.isNotEmpty && !_isUtility(c), orElse: () => '');
+      if (semantic.isNotEmpty) return '${n.tag}.$semantic';
     }
     return id;
   }
@@ -11246,7 +11665,17 @@ class Emitter {
     final n = _refNode[r];
     if (n == null) return null;
     final cls = n.attrs['class']?.trim().replaceAll(RegExp(r'\s+'), ' ');
-    if (cls != null && cls.isNotEmpty) return '${n.tag}.$cls';
+    if (cls != null && cls.isNotEmpty) {
+      final parts = cls.split(' ').where((c) => c.isNotEmpty).toList();
+      // Multi-token utility-only class lists (e.g. `flex flex-col p-4`) or
+      // single pure utility tokens (`flex`, `p-4`, `w-1/2`) are anonymous
+      // styling rather than semantic component identities. Keep single
+      // hyphenated semantic names like `shadow-card`.
+      final isUtilityOnly = parts.length > 1
+          ? parts.every(_isUtility)
+          : (_utilityWords.contains(parts.single) || RegExp(r'[:\[\]/!.%#()]|-\d').hasMatch(parts.single));
+      if (!isUtilityOnly) return '${n.tag}.$cls';
+    }
     final layer = n.name?.trim().replaceAll(RegExp(r'\s+'), ' ');
     if (layer != null && layer.isNotEmpty) return '${n.tag}|$layer';
     if (n.tag == 'div' && n.parent?.tag == 'dl') {
@@ -11538,13 +11967,11 @@ class Emitter {
 
     if (!options.sourceShapeOnly) _fit(_tree!);
     lap('fit');
-    final preMemo = options.sourceShapeOnly ? Map<X, String>.identity() : null;
-    final preDigest = options.sourceShapeOnly
-        ? {
-            for (final r in _refs)
-              if (r.extractable || r.forced) r: _wholeTreeKey(r.body, memo: preMemo),
-          }
-        : null;
+    final preMemo = Map<X, String>.identity();
+    final preDigest = {
+      for (final r in _refs)
+        if (r.extractable || r.forced) r: _wholeTreeKey(r.body, memo: preMemo),
+    };
     _uniteByAttribute();
     lap('unite');
     final groups = <String, List<Ref>>{};
@@ -11598,65 +12025,74 @@ class Emitter {
       return id != null && idNodes[id]!.length >= 2;
     }
 
-    // Elements the page names no kind of are one widget by their shape, its
-    // numbers, texts and colours left out (a slot each), where the page has
-    // more than one element of the shape and sharing it saves code. How many
-    // have the shape, and how big it is, no edit to a number or a text
-    // changes.
+    // Anonymous / utility-styled elements with no shared semantic class unify
+    // ONLY on exact lowered structural signature (`sigOf`), repeated >= 3
+    // times, and substantial (non-trivial multi-widget / multi-child subtree,
+    // never a 1-line leaf or ParentDataWidget root).
+    bool isSubstantialAnonymous(Ref r) {
+      if (_hasParentDataRoot(r.body)) return false;
+      final uiCount = _uiWidgetCount(r.body);
+      if (uiCount >= 4) return true;
+      return uiCount >= 3 && (_refNode[r]?.elementKids.length ?? 0) >= 2;
+    }
+
     final shapes = <String, Set<Node>>{};
     for (final r in _refs) {
       if ((r.extractable || r.forced) && !named(r)) {
-        (shapes['~${skeleton(sigOf[r]!)}'] ??= Set.identity()).add(_refNode[r]!);
+        if (_refNode[r] case final node?) {
+          (shapes['~${sigOf[r]!}'] ??= Set.identity()).add(node);
+        }
       }
     }
     final alone = <Ref>[];
     final bucket = <String, String>{};
+    final isNamedBucket = <String, bool>{};
     for (final r in _refs) {
       if (!r.extractable && !r.forced) continue;
+      if (_refNode[r] == null) continue;
       var id = _groupIdentity(r);
-      if (!named(r)) {
-        final shape = '~${skeleton(sigOf[r]!)}';
-        final count = shapes[shape]!.length;
-        if (options.sourceShapeOnly && !_hasSourceName(_refNode[r])) {
-          continue;
-        }
-        if (count < 2 || _widgets(r.body) * (count - 1) < 6) {
+      final isNamed = named(r);
+      if (!isNamed) {
+        final shape = '~${sigOf[r]!}';
+        final count = shapes[shape]?.length ?? 0;
+        final uiCount = _uiWidgetCount(r.body);
+        if (count < 3 || !isSubstantialAnonymous(r) || (count - 1) * uiCount < 6) {
           if (r.forced) alone.add(r);
           continue;
         }
         id = shape;
       }
-      // Instances drawn in other colours or text styles are other widgets:
-      // what one passes is its own content, never its look. Under sourceShapeOnly,
-      // identically structured source-named components unify and pass varying colors/styles.
-      final look = options.sourceShapeOnly
-          ? ''
-          : [
-              for (final l in leavesOf[r]!)
-                if (l.type == 'Color' || l.type == 'TextStyle') l.key,
-            ].join('|');
-      final k = '$id\n${sigOf[r]}\n$look';
+      final k = '$id\n${sigOf[r]}';
       groups.putIfAbsent(k, () => []).add(r);
       bucket[k] = id!;
+      isNamedBucket[k] = isNamed;
     }
-    // Under sourceShapeOnly, if a shape group mixes distinct looks across many
-    // responsive/state TextStyle leaves (e.g. `:nth-child(even)` italic across
-    // 6 widths = 12 TextStyle params), split by look so each subgroup extracts
-    // cleanly with zero style params instead of aborting on param bloat.
-    if (options.sourceShapeOnly) {
+    // When a shape group exceeds our parameter budget (`> 5` distinct non-Key
+    // varying leaves) or mixes many distinct TextStyle/Color variants, split by
+    // look (`Color|TextStyle`) so cohesive visual subgroups still extract cleanly
+    // with `<= 5` params instead of aborting on parameter bloat.
+    {
       final splitGroups = <String, List<Ref>>{};
       final splitBucket = <String, String>{};
+      final splitNamed = <String, bool>{};
       for (final MapEntry(key: k, value: g) in groups.entries) {
         if (g.length >= 2) {
           final first = leavesOf[g.first]!;
           var styleDiffs = 0;
+          final varyingSeries = <String>{};
           for (var i = 0; i < first.length; i++) {
-            if (first[i].type == 'TextStyle' &&
-                g.any((r) => leavesOf[r]!.length <= i || leavesOf[r]![i].key != first[i].key)) {
-              styleDiffs++;
+            final varies = g.any((r) => leavesOf[r]!.length <= i || leavesOf[r]![i].key != first[i].key);
+            if (!varies) continue;
+            if (first[i].type == 'TextStyle') styleDiffs++;
+            final isGuardKey = options.keys && first[i].role == 'id' && first[i].owner == null;
+            if (!isGuardKey && first[i].owner == null) {
+              varyingSeries.add('${first[i].type}::${[for (final r in g) leavesOf[r]![i].key].join('|||')}');
             }
           }
-          if (styleDiffs > 4) {
+          final forwardedEst = (options.states && _usesStates && !options.keys && !options.referenceOnly)
+              ? _estimatedForwardedStateParams(g.first.body, const {})
+              : 0;
+          if (styleDiffs > 3 || varyingSeries.length + forwardedEst > _maxExtractedParams) {
             final byLook = <String, List<Ref>>{};
             for (final r in g) {
               final lk = [
@@ -11667,9 +12103,14 @@ class Emitter {
             }
             if (byLook.length > 1) {
               for (final MapEntry(key: lk, value: sub) in byLook.entries) {
+                if (sub.length < 2) {
+                  if (sub.single.forced) alone.add(sub.single);
+                  continue;
+                }
                 final sk = '$k\n$lk';
                 splitGroups[sk] = sub;
                 splitBucket[sk] = bucket[k]!;
+                splitNamed[sk] = isNamedBucket[k]!;
               }
               continue;
             }
@@ -11677,6 +12118,7 @@ class Emitter {
         }
         splitGroups[k] = g;
         splitBucket[k] = bucket[k]!;
+        splitNamed[k] = isNamedBucket[k]!;
       }
       groups
         ..clear()
@@ -11684,6 +12126,9 @@ class Emitter {
       bucket
         ..clear()
         ..addAll(splitBucket);
+      isNamedBucket
+        ..clear()
+        ..addAll(splitNamed);
     }
     final taken = <String>{screenClass};
     // A name's classes are named in the order of their shapes, never of
@@ -11694,7 +12139,7 @@ class Emitter {
     for (final MapEntry(key: k, value: g) in groups.entries) {
       (byId[bucket[k]!] ??= []).add((k, g));
     }
-    final flatTasks = <(int, int, List<Ref>, List<Ref>?)>[];
+    final flatTasks = <(int, int, List<Ref>, List<Ref>?, bool)>[];
     final depthMemo = Expando<int>();
     int refDepth(X x) {
       if (depthMemo[x] case final d?) return d;
@@ -11738,59 +12183,52 @@ class Emitter {
         return o != 0 ? o : _naturalOrder(a.$1, b.$1);
       });
       for (final (k, g) in gs) {
-        if (options.sourceShapeOnly) {
-          flatTasks.add((refDepth(g.first.body), seq++, g, family[skeleton(k)]));
-        } else {
-          _share(g, leavesOf, namesOf, taken, instances: true, family: family[skeleton(k)]);
-        }
+        flatTasks.add((refDepth(g.first.body), seq++, g, family[skeleton(k)], isNamedBucket[k]!));
       }
     }
-    if (options.sourceShapeOnly) {
-      // Strict bottom-up extraction by Ref nesting depth guarantees inner
-      // widgets are always extracted before any enclosing outer widget while
-      // preserving deterministic intra-class tie-breaking.
-      flatTasks.sort((a, b) {
-        final c = a.$1.compareTo(b.$1);
-        return c != 0 ? c : a.$2.compareTo(b.$2);
-      });
-      for (final (_, _, g, fam) in flatTasks) {
-        _share(g, leavesOf, namesOf, taken, instances: true, family: fam);
-      }
+    // Strict bottom-up extraction by Ref nesting depth guarantees inner
+    // widgets are always extracted before any enclosing outer widget while
+    // preserving deterministic intra-class tie-breaking.
+    flatTasks.sort((a, b) {
+      final c = a.$1.compareTo(b.$1);
+      return c != 0 ? c : a.$2.compareTo(b.$2);
+    });
+    for (final (_, _, g, fam, isNamed) in flatTasks) {
+      _share(g, leavesOf, namesOf, taken, instances: true, family: fam, isNamedGroup: isNamed);
     }
     lap('shapes and share');
     // Never let a single-use `alone` widget hijack a subtree inside an already
     // extracted parameterized `_Def` (which would swallow its `subst`/`owners`).
     final protectedRefs = Set<Ref>.identity();
-    if (options.sourceShapeOnly) {
-      void markProtected(X x) {
-        if (x is Ref) {
-          if (!protectedRefs.add(x)) return;
-          if (x.call != null) {
-            markProtected(x.call!);
-            return;
-          }
-          markProtected(x.body);
+    void markProtected(X x) {
+      if (x is Ref) {
+        if (!protectedRefs.add(x)) return;
+        if (x.call != null) {
+          markProtected(x.call!);
           return;
         }
-        for (final k in _kids(x)) {
-          markProtected(k);
-        }
+        markProtected(x.body);
+        return;
       }
+      for (final k in _kids(x)) {
+        markProtected(k);
+      }
+    }
 
-      for (final d in _defs) {
-        if (d.params.isNotEmpty || d.owners.isNotEmpty) {
-          markProtected(d.body);
-        }
+    for (final d in _defs) {
+      if (d.params.isNotEmpty || d.owners.isNotEmpty) {
+        markProtected(d.body);
       }
     }
     for (final r in alone) {
-      if (options.sourceShapeOnly && (_widgets(r.body) < 6 || protectedRefs.contains(r))) continue;
+      if (protectedRefs.contains(r)) continue;
+      if (options.sourceShapeOnly && (r.paintBoundary || _widgets(r.body) < 6 || !_hasSourceName(_refNode[r]))) continue;
       _share([r], leavesOf, namesOf, taken);
     }
     lap('alone');
     _ownerBuilders();
     _retainUsedWidgets();
-    if (options.sourceShapeOnly && _defs.isNotEmpty) {
+    if (_defs.isNotEmpty) {
       // Post-extraction whole-tree safety net: verify every extracted widget
       // expands identically to its pre-extraction subtree after all `alone`
       // and `_ownerBuilders` edits; roll back any violating `_Def` to a fixpoint.
@@ -11801,7 +12239,7 @@ class Emitter {
         for (final r in _refs) {
           final call = r.call;
           if (call == null || !defMap.containsKey(call.name)) continue;
-          if (_wholeTreeKey(call, defs: defMap, memo: afterMemo) != preDigest![r]) {
+          if (_wholeTreeKey(call, defs: defMap, memo: afterMemo) != preDigest[r]) {
             badNames.add(call.name);
           }
         }
@@ -12106,7 +12544,7 @@ class Emitter {
     }
   }
 
-  /// HTML tags carrying semantic provenance (not anonymous `div`/`span` wrappers).
+  /// HTML tags carrying semantic provenance (not anonymous `div`/`span`/`body` wrappers).
   static const _sourceNamedTags = {
     'header', 'nav', 'main', 'footer', 'section', 'article', 'aside', 'form', 'dialog',
     'figure', 'figcaption', 'fieldset', 'details', 'summary', 'table', 'thead', 'tbody',
@@ -12114,8 +12552,8 @@ class Emitter {
     'pre', 'code', 'h1', 'h2', 'h3', 'h4', 'h5', 'h6',
   };
 
-  /// Whether [n] has genuine source provenance (authored class/id/layer-name/aria/semantic tag,
-  /// or an HTML5 `<dl> > <div>` definition group inside a named `<dl>`).
+  /// Whether [n] has genuine source provenance (used for single-use `alone`
+  /// forced landmarks under `sourceShapeOnly`).
   bool _hasSourceName(Node? n) =>
       n != null &&
       (_nameOf(n) != null ||
@@ -12124,9 +12562,10 @@ class Emitter {
 
   /// [g]'s uses as one widget: what differs between them its parameters.
   ///
-  /// The widget of elements the page has more than one of by a name
-  /// ([instances]) takes what each instance holds, its text, pictures and
-  /// ids, whether or not the instances happen to hold the same.
+  /// Enforces exact structural equivalence (matching inner extracted widget
+  /// calls, parameter reachability, Expansion Oracle verification), bounded
+  /// parameter counts (`<= _maxExtractedParams`), and non-trivial thresholds
+  /// for anonymous structural groups (`>= 3` uses, `_uiWidgetCount >= 3`).
   void _share(
     List<Ref> g,
     Map<Ref, List<_Leaf>> leavesOf,
@@ -12134,15 +12573,15 @@ class Emitter {
     Set<String> taken, {
     bool instances = false,
     List<Ref>? family,
+    bool isNamedGroup = true,
   }) {
+    if (_hasParentDataRoot(g.first.body)) return;
     // What names it, read from [family] where given: the instances of its
     // shape with the numbers left out, whichever of them an edit takes out.
     final named = family ?? g;
     final first = leavesOf[g.first]!;
-    // Under sourceShapeOnly, require genuine source provenance on every member
-    // and verify expansion integrity against inner extracted widgets before committing.
-    if (options.sourceShapeOnly) {
-      if (!g.every((r) => _hasSourceName(_refNode[r]))) return;
+    if (g.length > 1) {
+      // Every member must invoke the exact same inner extracted widgets in order.
       final baseCalls = _innerRefCalls(g.first.body);
       for (final r in g.skip(1)) {
         final otherCalls = _innerRefCalls(r.body);
@@ -12152,21 +12591,47 @@ class Emitter {
         }
       }
     }
-    // An instance class takes what any instance of its family holds apart,
-    // so one an edit takes out of it is a copy of it with the edit.
-    final over = instances ? named : g;
+    // Parameterize ONLY leaves that actually differ across `g` (never dead
+    // constant String/SVG params).
     final differ = [
       for (var i = 0; i < first.length; i++)
-        if (options.sourceShapeOnly
-            ? g.any((r) => leavesOf[r]!.length <= i || leavesOf[r]![i].key != first[i].key)
-            : ((instances && first[i].type == 'String') ||
-                  ((first[i].type != 'Color' && first[i].type != 'TextStyle') || !instances) &&
-                      over.any((r) => leavesOf[r]!.length <= i || leavesOf[r]![i].key != first[i].key)))
-          i,
+        if (g.any((r) => leavesOf[r]!.length <= i || leavesOf[r]![i].key != first[i].key)) i,
     ];
     String seriesOf(int i) =>
-        (instances && !options.sourceShapeOnly) ? '#$i' : [for (final r in g) leavesOf[r]![i].key].join('|||');
-    if (options.sourceShapeOnly) {
+        '${first[i].type}::${[for (final r in g) leavesOf[r]![i].key].join('|||')}';
+
+    // Cap extracted widget parameters at `_maxExtractedParams` (excluding
+    // synthetic `--keys` guard `Key` ids when `options.keys == true` and
+    // temporary internal `StateOwner` IDs that `_lowerLocalStatefulWidgets`
+    // eliminates into local `State` fields immediately after extraction, while
+    // budgeting for forwarded ambient/scoped state params like `hovered`).
+    final distinctContentSeries = {
+      for (final i in differ)
+        if (first[i].owner == null && !(options.keys && first[i].role == 'id')) seriesOf(i),
+    };
+    final distinctNonKeySeries = {
+      for (final i in differ)
+        if (!(options.keys && first[i].role == 'id' && first[i].owner == null)) seriesOf(i),
+    };
+    final forwardedStateParams = (options.states && _usesStates && !options.keys && !options.referenceOnly)
+        ? _estimatedForwardedStateParams(g.first.body, {for (final d in _defs) d.name: d})
+        : 0;
+    if (distinctContentSeries.length + forwardedStateParams > _maxExtractedParams ||
+        distinctNonKeySeries.length + forwardedStateParams > _maxExtractedParams + 3) {
+      return;
+    }
+
+    // Anonymous structural repeats require >= 3 uses, non-trivial multi-part
+    // structure, and a genuine net reduction after accounting for call-site args.
+    if (g.length > 1 && !isNamedGroup) {
+      final uiCount = _uiWidgetCount(g.first.body);
+      final substantial = uiCount >= 4 || (uiCount >= 3 && (_refNode[g.first]?.elementKids.length ?? 0) >= 2);
+      if (g.length < 3 || !substantial || (g.length - 1) * uiCount < 6 + distinctContentSeries.length) {
+        return;
+      }
+    }
+
+    if (differ.isNotEmpty) {
       final reachableSeries = <String>{
         for (final i in differ)
           if (first[i].owner != null || touches(g.first.body, {first[i].x: const Param('_')})) seriesOf(i),
@@ -12176,16 +12641,15 @@ class Emitter {
       }
     }
     final names = <int, String>{};
-    final used = <String>{};
+    final used = <String>{..._lexicalBinders(g.first.body)};
     // Leaves that are alike in every use are one parameter.
     final bySeries = <String, String>{};
-    // An instance's content is a parameter each, whatever another holds.
     final roles = <String, Set<String>>{};
     for (final i in differ) {
       roles.putIfAbsent(first[i].role, () => {}).add(seriesOf(i));
     }
     final pendingReserve = <String>[];
-    final namingUses = options.sourceShapeOnly ? g : named;
+    final namingUses = g;
     for (final i in differ) {
       final series = seriesOf(i);
       if (bySeries[series] case final p?) {
@@ -12195,59 +12659,56 @@ class Emitter {
       final role = first[i].role;
       String? p;
       // A role more than one takes: each named for where it is
-      // (`priceText`, `badgeColor`), a number the last resort.
+      // (`priceText`, `badgeColor`), alphabetic suffix as clean fallback.
       if (roles[role]!.length > 1 ||
-          (options.sourceShapeOnly &&
-              (_reservedParams.contains(role) || tokens.isTaken(role) || used.contains(role)))) {
+          _reservedParams.contains(role) ||
+          tokens.isTaken(role) ||
+          used.contains(role)) {
         for (final c in _paramNames([for (final r in namingUses) leavesOf[r]![i]], role)) {
           if (c.length <= 28 &&
               !used.contains(c) &&
               !_reservedParams.contains(c) &&
               !tokens.isTaken(c) &&
-              (!options.sourceShapeOnly || !RegExp(r'\d+$').hasMatch(c))) {
+              !RegExp(r'\d+$').hasMatch(c)) {
             p = c;
             break;
           }
         }
       }
       var name = p ?? role;
-      if (options.sourceShapeOnly) {
-        if (used.contains(name) || _reservedParams.contains(name) || tokens.isTaken(name)) {
-          final baseParam = name.replaceFirst(RegExp(r'\d+$'), '');
-          if (RegExp(r'^[a-z][A-Za-z0-9_]*$').hasMatch(baseParam)) {
-            for (var s = 1; s <= 52; s++) {
-              final cand = '$baseParam${_alphaSuffix(s)}';
-              if (!used.contains(cand) && !_reservedParams.contains(cand) && !tokens.isTaken(cand)) {
-                name = cand;
-                break;
-              }
+      if (used.contains(name) ||
+          _reservedParams.contains(name) ||
+          tokens.isTaken(name) ||
+          RegExp(r'\d+$').hasMatch(name)) {
+        final baseParam = name.replaceFirst(RegExp(r'\d+$'), '');
+        if (RegExp(r'^[a-z][A-Za-z0-9_]*$').hasMatch(baseParam)) {
+          for (var s = 1; s <= 52; s++) {
+            final cand = '$baseParam${_alphaSuffix(s)}';
+            if (!used.contains(cand) && !_reservedParams.contains(cand) && !tokens.isTaken(cand)) {
+              name = cand;
+              break;
             }
           }
         }
-        if (used.contains(name) ||
-            _reservedParams.contains(name) ||
-            tokens.isTaken(name) ||
-            RegExp(r'\d+$').hasMatch(name) ||
-            !RegExp(r'^[a-z][A-Za-z0-9_]*$').hasMatch(name)) {
-          return;
-        }
-      } else {
-        for (var j = 2; used.contains(name); j++) {
-          name = '$role$j';
-        }
+      }
+      if (used.contains(name) ||
+          _reservedParams.contains(name) ||
+          tokens.isTaken(name) ||
+          RegExp(r'\d+$').hasMatch(name) ||
+          !RegExp(r'^[a-z][A-Za-z0-9_]*$').hasMatch(name)) {
+        return;
       }
       used.add(name);
       pendingReserve.add(name);
       names[i] = name;
       bySeries[series] = name;
     }
-    final base = _baseName(namingUses);
+    final base = _baseName(namingUses).replaceFirst(RegExp(r'\d+$'), '');
+    if (base.length < 2 || !RegExp(r'^_[A-Z]').hasMatch(base)) return;
     var name = base;
     // A name a class of the page has taken: this one is named for what it
-    // holds as well (`_SeatRow`), a number the last resort. The first keeps
-    // the plain name, so a class split off by an edit renames no other.
+    // holds as well (`_SeatRow`), alphabetic suffix as clean fallback.
     if (taken.contains(base)) {
-      // What they hold, else where they are, else both: the first free.
       final held = _holds(namingUses, base), at = _within(namingUses, base);
       final made = options.sourceShapeOnly ? null : _madeOf(namingUses, base);
       for (final w in [
@@ -12257,34 +12718,27 @@ class Emitter {
         if (held != null && at != null) '$at$held',
         if (made != null && at != null) '$at$made',
       ]) {
-        final c = '_$w${base.substring(1)}';
-        if (c.length > 32) continue;
+        final c = '_$w${base.substring(1)}'.replaceFirst(RegExp(r'\d+$'), '');
+        if (c.length > 32 || c.length < 2) continue;
         name = c;
         if (!taken.contains(name)) break;
       }
     }
-    if (options.sourceShapeOnly) {
-      if (taken.contains(name) && !RegExp(r'\d+$').hasMatch(base)) {
-        for (var s = 1; s <= 52; s++) {
-          final cand = '$base${_alphaSuffix(s)}';
-          if (!taken.contains(cand)) {
-            name = cand;
-            break;
-          }
+    if (taken.contains(name)) {
+      for (var s = 1; s <= 52; s++) {
+        final cand = '$base${_alphaSuffix(s)}';
+        if (!taken.contains(cand)) {
+          name = cand;
+          break;
         }
       }
-      if (taken.contains(name) || RegExp(r'\d+$').hasMatch(name)) return;
-      if (!_verifyDefExpansion(g, leavesOf, differ, names)) {
-        if (Platform.environment.containsKey('H2F_DEBUG_ORACLE')) {
-          stderr.writeln('ORACLE DECLINED _share ${page.id}: $name (${g.length} uses)');
-        }
-        return;
+    }
+    if (taken.contains(name) || RegExp(r'\d+$').hasMatch(name)) return;
+    if (!_verifyDefExpansion(g, leavesOf, differ, names)) {
+      if (Platform.environment.containsKey('H2F_DEBUG_ORACLE')) {
+        stderr.writeln('ORACLE DECLINED _share ${page.id}: $name (${g.length} uses)');
       }
-    } else {
-      final unnumbered = name;
-      for (var j = 2; taken.contains(name); j++) {
-        name = '$unnumbered$j';
-      }
+      return;
     }
     // Commit reserved parameter names only after full validation succeeds.
     for (final p in pendingReserve) {
@@ -12730,9 +13184,15 @@ class Emitter {
 
   static const _boxRoles = {'block', 'frame', 'row', 'column', 'wrap', 'grid', 'group', 'text', 'spacer'};
 
-  /// Names a widget's parameter may not take.
+  /// Names a widget's parameter may not take (Dart keywords plus all inherited
+  /// `Object` / `Diagnosticable` / `DiagnosticableTree` / `Widget` / `State`
+  /// members and common h2f local names).
   static const _reservedParams = {
-    'key', 'child', 'children', 'context', 'build', 'widget', 'styles', 'hashCode', 'runtimeType', 'toString', //
+    'activate', 'build', 'canUpdate', 'child', 'children', 'context', 'createElement', 'createState',
+    'deactivate', 'debugDescribeChildren', 'debugFillProperties', 'didChangeDependencies', 'didUpdateWidget',
+    'dispose', 'hashCode', 'initState', 'key', 'mounted', 'noSuchMethod', 'reassemble', 'runtimeType',
+    'setState', 'styles', 'toDiagnosticsNode', 'toString', 'toStringDeep', 'toStringShallow', 'toStringShort',
+    'widget', //
     'abstract', 'as', 'assert', 'async', 'await', 'break', 'case', 'catch', 'class', 'const', 'continue',
     'covariant', 'default', 'deferred', 'do', 'dynamic', 'else', 'enum', 'export', 'extends', 'extension',
     'external', 'factory', 'false', 'final', 'finally', 'for', 'function', 'get', 'hide', 'if', 'implements',
@@ -12768,6 +13228,15 @@ class Emitter {
     'Positioned.bottom': 'bottom',
     'Positioned.width': 'width',
     'Positioned.height': 'height',
+    'Positioned.leftFraction': 'leftFraction',
+    'Positioned.topFraction': 'topFraction',
+    'Positioned.rightFraction': 'rightFraction',
+    'Positioned.bottomFraction': 'bottomFraction',
+    'Positioned.widthFraction': 'widthFraction',
+    'Positioned.heightFraction': 'heightFraction',
+    'IconSlot.size': 'size',
+    'SvgPicture.string.width': 'width',
+    'SvgPicture.string.height': 'height',
     'Opacity.opacity': 'opacity',
     'Transform.rotate.angle': 'angle',
     'FlexCell.mainSize': 'mainSize',
@@ -12813,6 +13282,10 @@ class Emitter {
           leaf(l, c, 'Color', 'color');
         } else if (c.startsWith("'") && (ctx == 'Text' || ctx == 'TextSpan.text' || ctx == 'InlineText')) {
           leaf(l, c, 'String', 'text');
+        } else if (c.startsWith("'") && ctx == 'IconSlot') {
+          leaf(l, c, 'String', 'icon');
+        } else if (CrossScreenFactorer._iconDataRx.hasMatch(c)) {
+          leaf(l, c, 'IconData', 'icon');
         } else if (_ownedSig(c, leaves) case final owned when owned != c) {
           sig.write(owned);
         } else if (c.startsWith("'") && (ctx == 'Key' || ctx == 'StateOwner.id')) {
@@ -12826,15 +13299,16 @@ class Emitter {
           leaf(l, c, 'String', 'download', label: _linkLabel());
         } else if (c.startsWith("'") && (ctx == 'HtmlRequest.link.target' || ctx == 'HtmlRequest.form.target')) {
           leaf(l, c, 'String', 'target', label: _linkLabel());
-        } else if (c.startsWith("'") && ctx == 'HtmlLink.label') {
+        } else if (c.startsWith("'") && (ctx == 'HtmlLink.label' || ctx == 'Semantics.label')) {
           leaf(l, c, 'String', 'ariaLabel');
-        } else if (options.sourceShapeOnly &&
-            (ctx == 'Compressible.natural' || ctx == 'Compressible.naturalHeight') &&
+        } else if (c.startsWith("'") && (ctx == 'Image.semanticLabel' || ctx == 'SvgPicture.string.semanticsLabel')) {
+          leaf(l, c, 'String', 'alt');
+        } else if ((ctx == 'Compressible.natural' || ctx == 'Compressible.naturalHeight') &&
             double.tryParse(c) != null) {
           leaf(l, c, 'double', ctx == 'Compressible.natural' ? 'naturalWidth' : 'naturalHeight');
-        } else if (options.sourceShapeOnly && double.tryParse(c) != null && _numericLeafRoleMap.containsKey(ctx)) {
+        } else if (double.tryParse(c) != null && _numericLeafRoleMap.containsKey(ctx)) {
           leaf(l, c, 'double', _numericLeafRoleMap[ctx]!);
-        } else if (options.sourceShapeOnly && c == 'EdgeInsets.zero' && _insetLeafCtx.contains(ctx)) {
+        } else if (c == 'EdgeInsets.zero' && _insetLeafCtx.contains(ctx)) {
           leaf(l, '‹0,0,0,0›', 'EdgeInsets', ctx.endsWith('.margin') ? 'margin' : 'padding');
         } else if (ctx == 'StateOwner.localToggle' && (c == 'true' || c == 'false')) {
           leaf(l, c, 'bool', 'initialChecked');
@@ -12848,8 +13322,7 @@ class Emitter {
           leaf(t, t.key, 'Color', 'color');
         } else if (t.kind == 't' && t.key.startsWith('TextStyle(')) {
           leaf(t, t.key, 'TextStyle', 'style');
-        } else if (options.sourceShapeOnly &&
-            t.kind == 'p' &&
+        } else if (t.kind == 'p' &&
             _insetLeafCtx.contains(ctx) &&
             t.value is Call &&
             _insetSides(t.value as Call) != null &&
@@ -12918,10 +13391,10 @@ class Emitter {
         }
         sig.write(')');
         if (pushed) _walkIn.removeLast();
-      case Call c when options.sourceShapeOnly && c.name == 'Size' && ctx == 'SnappedPicture.natural' && c.k:
+      case Call c when c.name == 'Size' && ctx == 'SnappedPicture.natural' && c.k:
         leaf(c, _exprKey(c), 'Size', 'naturalSize');
       case Call c when _insetSides(c) != null:
-        if (options.sourceShapeOnly && c.k && _insetLeafCtx.contains(ctx)) {
+        if (c.k && _insetLeafCtx.contains(ctx)) {
           leaf(c, '‹${_insetSides(c)!.join(',')}›', 'EdgeInsets', ctx.endsWith('.margin') ? 'margin' : 'padding');
         } else {
           // An inset by its sides, whichever constructor writes it: an edit
@@ -12974,24 +13447,21 @@ class Emitter {
           ..write(')');
         _walk(f.body, sig, leaves, ctx, names);
       case Then t:
-        _walk(t.target, sig, leaves, ctx, names);
+        final targetCtx =
+            (t.suffix.startsWith(' * box.maxWidth') || t.suffix.startsWith(' * box.maxHeight'))
+                ? '${ctx}Fraction'
+                : ctx;
+        _walk(t.target, sig, leaves, targetCtx, names);
         sig.write(_ownedSig(t.suffix, leaves));
       case Param p:
         sig.write(p.name);
       case Pick p:
-        // Under sourceShapeOnly, collect leaves across responsive runs so
-        // repeated responsive components unify cleanly (verified by the
-        // expansion oracle). Legacy mode keeps leaves baked into the shape.
+        // Collect leaves across responsive runs so repeated responsive
+        // components unify cleanly (verified by the expansion oracle).
         sig.write('P[');
         for (final (from, v) in p.runs) {
           sig.write('$from:');
-          if (options.sourceShapeOnly) {
-            _walk(v, sig, leaves, ctx, names);
-          } else {
-            final inner = <_Leaf>[];
-            _walk(v, sig, inner, ctx);
-            sig.write(inner.map((l) => l.key).join(';'));
-          }
+          _walk(v, sig, leaves, ctx, names);
           sig.write(',');
         }
         sig.write(']');
@@ -13236,7 +13706,7 @@ class Emitter {
                   owners: owners,
                 );
                 if (innerLocals.isNotEmpty) {
-                  final stmts = [for (final (k, rhs) in innerLocals) 'final $k = $rhs;'];
+                  final stmts = [for (final (k, rhs) in innerLocals) localDecl(k, rhs)];
                   named[e.key] = Lit('(${v.params}) { ${stmts.join(' ')} return $innerBody; }', k: false);
                   diff = true;
                   continue;
@@ -13513,7 +13983,8 @@ class Emitter {
           case Call c:
             final code = codeOf[c];
             if (code != null && nameByCode.containsKey(code)) {
-              return Param(nameByCode[code]!);
+              final localName = nameByCode[code]!;
+              return c.k && isWholeConstExpr(code) ? Lit(localName, k: true) : Param(localName);
             }
             var diff = false;
             final pos = [
@@ -13824,8 +14295,10 @@ class Emitter {
                 subst: activeSubst,
                 owners: owners,
               );
-        hoisted.add((localName, localNode.render(false)));
-        activeSubst[r] = Param(localName);
+        final localIsConst = localNode.k;
+        final localCode = localNode.render(false);
+        hoisted.add((localName, localCode));
+        activeSubst[r] = localIsConst && isWholeConstExpr(localCode) ? Lit(localName, k: true) : Param(localName);
       }
       final preparedRoot = hoistBuilderFns(mergeAdjacentPosBuilders(root, activeSubst), activeSubst);
       final bodyNode = sheet == null
@@ -15730,6 +16203,393 @@ class _FocusStateState extends State<_FocusState> {
     if (_tree != null) _tree = walk(_tree!, const {});
     for (final d in _defs) {
       d.body = walk(d.body, const {});
+    }
+  }
+
+  /// Collapses degenerate `Sel` nodes (`a == b` or constant flag) and 1-run
+  /// `Pick` nodes across the lowered AST, then trims any local `StatefulWidget`
+  /// state fields (and their write-only `Focus`/`MouseRegion`/`Listener`
+  /// wrappers) that are never read after lowering.
+  void _pruneDegenerateSelsAndDeadLocalStates() {
+    X pruneTree(X root, Map<X, X> subst, Set<X> silent, Map<String, String> owners) {
+      final prevSubst = X.subst, prevSilent = X.silent, prevOwners = X.owners;
+      X.subst = subst;
+      X.silent = silent;
+      X.owners = owners;
+      try {
+        X walk(X x) {
+          if (subst.containsKey(x)) return x;
+          switch (x) {
+            case Sel s:
+              final nf = walk(s.flag);
+              final non = walk(s.on);
+              final noff = walk(s.off);
+              if (s.renames.isEmpty) {
+                final fCode = nf.render(false);
+                if (fCode == 'true') return non;
+                if (fCode == 'false') return noff;
+                if (non.render(false) == noff.render(false)) return noff;
+              }
+              return identical(nf, s.flag) && identical(non, s.on) && identical(noff, s.off)
+                  ? s
+                  : Sel(s.attr, nf, non, noff, renames: s.renames, otherOn: s.otherOn);
+            case Pick p:
+              if (p.runs.length == 1) return walk(p.runs.single.$2);
+              var diff = false;
+              final runs = [
+                for (final (bp, v) in p.runs)
+                  () {
+                    final nv = walk(v);
+                    if (!identical(nv, v)) diff = true;
+                    return (bp, nv);
+                  }(),
+              ];
+              return diff ? Pick(runs, p.tokens) : p;
+            case Call c:
+              var diff = false;
+              final pos = [
+                for (final p in c.pos)
+                  () {
+                    final np = walk(p);
+                    if (!identical(np, p)) diff = true;
+                    return np;
+                  }(),
+              ];
+              final named = <String, X>{};
+              for (final e in c.named.entries) {
+                final nv = walk(e.value);
+                if (!identical(nv, e.value)) diff = true;
+                named[e.key] = nv;
+              }
+              return diff
+                  ? (Call(c.name, pos: pos, named: named, ctorConst: c.ctorConst)
+                      ..why = c.why
+                      ..sourceNode = c.sourceNode)
+                  : c;
+            case MapX m:
+              var diff = false;
+              final items = [
+                for (final i in m.items)
+                  () {
+                    final ni = walk(i);
+                    if (!identical(ni, i)) diff = true;
+                    return ni;
+                  }(),
+              ];
+              return diff ? MapX(m.keys, items) : m;
+            case TypedListX tl:
+              var diff = false;
+              final items = [
+                for (final i in tl.items)
+                  () {
+                    final ni = walk(i);
+                    if (!identical(ni, i)) diff = true;
+                    return ni;
+                  }(),
+              ];
+              return diff ? TypedListX(tl.elementType, items) : tl;
+            case ListX l:
+              var diff = false;
+              final items = [
+                for (final i in l.items)
+                  () {
+                    final ni = walk(i);
+                    if (!identical(ni, i)) diff = true;
+                    return ni;
+                  }(),
+              ];
+              return diff ? ListX(items) : l;
+            case Named nm:
+              final ni = walk(nm.inner);
+              return identical(ni, nm.inner) ? nm : Named(nm.name, ni);
+            case Fn f:
+              final nb = walk(f.body);
+              return identical(nb, f.body) ? f : Fn(f.params, nb);
+            case Then t:
+              final nt = walk(t.target);
+              return identical(nt, t.target) ? t : Then(nt, t.suffix);
+            case Cond c:
+              final ni = walk(c.item);
+              return identical(ni, c.item) ? c : Cond(c.test, ni);
+            case ForX f:
+              final nd = f.data == null ? null : walk(f.data!);
+              final nb = walk(f.body);
+              return identical(nd, f.data) && identical(nb, f.body) ? f : f.withParts(nd, nb);
+            case RecordX r:
+              var diff = false;
+              final fields = [
+                for (final (k, v) in r.fields)
+                  () {
+                    final nv = walk(v);
+                    if (!identical(nv, v)) diff = true;
+                    return (k, nv);
+                  }(),
+              ];
+              return diff ? RecordX(fields) : r;
+            case Ref r:
+              if (r.call == null) {
+                r.body = walk(r.body);
+              }
+              return r;
+            default:
+              return x;
+          }
+        }
+        return walk(root);
+      } finally {
+        X.subst = prevSubst;
+        X.silent = prevSilent;
+        X.owners = prevOwners;
+      }
+    }
+
+    if (_tree != null) _tree = pruneTree(_tree!, const {}, const {}, const {});
+    for (final d in _defs) {
+      d.body = pruneTree(d.body, d.subst, d.silent, d.owners);
+    }
+
+    // Trim unused local pointer/focus state fields and their dead wrappers.
+    for (final d in _defs) {
+      if (d.localStates.isEmpty) continue;
+      final slotList = d.localStates;
+      final allFocusFields = {
+        for (final s in slotList) ...[
+          if (s.focus) s.focusField,
+          if (s.focusVisible) s.focusVisibleField,
+          if (s.focusWithin) s.focusWithinField,
+        ],
+      };
+      final allHoverFields = {for (final s in slotList) if (s.hover) s.hoverField};
+      final allPressFields = {for (final s in slotList) if (s.press) s.pressField};
+
+      bool isPureWriteCallback(X? cb, Set<String> allowedFields) {
+        if (cb == null || allowedFields.isEmpty) return false;
+        final code = cb.render(false);
+        if (code.contains('.value =') || !code.contains('setState(')) return false;
+        return allowedFields.any((f) => RegExp('\\b${RegExp.escape(f)}\\s*=').hasMatch(code));
+      }
+
+      final readText = StringBuffer();
+      void collectReads(X x) {
+        if (d.subst.containsKey(x)) return;
+        switch (x) {
+          case Param p:
+            readText..write(' ')..write(p.name);
+          case Lit l:
+            readText..write(' ')..write(l.code);
+          case Tok t:
+            collectReads(t.value);
+          case Ref r:
+            collectReads(r.call ?? r.body);
+          case Call c:
+            final skipFocus = c.name == 'Focus' && isPureWriteCallback(c.named['onFocusChange'], allFocusFields);
+            final skipHover =
+                c.name == 'MouseRegion' &&
+                (isPureWriteCallback(c.named['onEnter'], allHoverFields) ||
+                    isPureWriteCallback(c.named['onExit'], allHoverFields));
+            final skipPress =
+                c.name == 'Listener' &&
+                (isPureWriteCallback(c.named['onPointerDown'], allPressFields) ||
+                    isPureWriteCallback(c.named['onPointerUp'], allPressFields) ||
+                    isPureWriteCallback(c.named['onPointerCancel'], allPressFields));
+            for (final p in c.pos) {
+              collectReads(p);
+            }
+            for (final e in c.named.entries) {
+              if (skipFocus && (e.key == 'onFocusChange' || e.key == 'focusNode')) continue;
+              if (skipHover && (e.key == 'onEnter' || e.key == 'onExit')) continue;
+              if (skipPress &&
+                  (e.key == 'onPointerDown' || e.key == 'onPointerUp' || e.key == 'onPointerCancel')) {
+                continue;
+              }
+              collectReads(e.value);
+            }
+          case ListX l:
+            l.items.forEach(collectReads);
+          case Named nm:
+            collectReads(nm.inner);
+          case Fn f:
+            collectReads(f.body);
+          case Then t:
+            readText..write(' ')..write(t.suffix);
+            collectReads(t.target);
+          case Pick p:
+            for (final (_, v) in p.runs) {
+              collectReads(v);
+            }
+          case Cond c:
+            readText..write(' ')..write(c.test);
+            collectReads(c.item);
+          case ForX f:
+            if (f.data != null) collectReads(f.data!);
+            collectReads(f.body);
+          case RecordX r:
+            for (final (_, v) in r.fields) {
+              collectReads(v);
+            }
+          default:
+        }
+      }
+
+      collectReads(d.body);
+      final readsStr = readText.toString();
+      bool isRead(String field) => RegExp('\\b${RegExp.escape(field)}\\b').hasMatch(readsStr);
+
+      final nextSlots = <_LocalStateSlot>[];
+      final changedSlots = <(_LocalStateSlot oldSlot, _LocalStateSlot newSlot)>[];
+      for (final s in slotList) {
+        final liveHover = s.hover && isRead(s.hoverField);
+        final livePress = s.press && isRead(s.pressField);
+        final liveFocus = s.focus && isRead(s.focusField);
+        final liveFocusVisible = s.focusVisible && isRead(s.focusVisibleField);
+        final liveFocusWithin = s.focusWithin && isRead(s.focusWithinField);
+        if (liveHover != s.hover ||
+            livePress != s.press ||
+            liveFocus != s.focus ||
+            liveFocusVisible != s.focusVisible ||
+            liveFocusWithin != s.focusWithin) {
+          final ns = _LocalStateSlot(
+            suffix: s.suffix,
+            hover: liveHover,
+            press: livePress,
+            focus: liveFocus,
+            focusVisible: liveFocusVisible,
+            focusWithin: liveFocusWithin,
+            toggleAtom: s.toggleAtom,
+            toggleAltAtom: s.toggleAltAtom,
+          );
+          changedSlots.add((s, ns));
+          if (ns.fieldNames.isNotEmpty) nextSlots.add(ns);
+        } else {
+          nextSlots.add(s);
+        }
+      }
+      if (changedSlots.isEmpty) continue;
+      // Guard against flipping a StatefulWidget to StatelessWidget if baked `widget.` refs exist.
+      final wouldBecomeStateless =
+          nextSlots.isEmpty && d.localGroups.isEmpty && d.localDisclosures.isEmpty;
+      if (wouldBecomeStateless && d.params.isNotEmpty && RegExp(r'\bwidget\.').hasMatch(readsStr)) {
+        continue;
+      }
+
+      X stripDeadWrappers(X x) {
+        if (d.subst.containsKey(x)) return x;
+        switch (x) {
+          case Sel s:
+            final nf = stripDeadWrappers(s.flag);
+            final non = stripDeadWrappers(s.on);
+            final noff = stripDeadWrappers(s.off);
+            return identical(nf, s.flag) && identical(non, s.on) && identical(noff, s.off)
+                ? s
+                : Sel(s.attr, nf, non, noff, renames: s.renames, otherOn: s.otherOn);
+          case Call c:
+            final pos = [for (final p in c.pos) stripDeadWrappers(p)];
+            final named = <String, X>{for (final e in c.named.entries) e.key: stripDeadWrappers(e.value)};
+            var cur = Call(c.name, pos: pos, named: named, ctorConst: c.ctorConst)
+              ..why = c.why
+              ..sourceNode = c.sourceNode;
+            if (cur.name == 'Focus' && cur.named['child'] != null) {
+              final cb = cur.named['onFocusChange'];
+              final cbCode = cb?.render(false) ?? '';
+              for (final (oldS, newS) in changedSlots) {
+                final oldFields = {
+                  if (oldS.focus) oldS.focusField,
+                  if (oldS.focusVisible) oldS.focusVisibleField,
+                  if (oldS.focusWithin) oldS.focusWithinField,
+                };
+                if (oldFields.isEmpty || !isPureWriteCallback(cb, oldFields)) continue;
+                final matchesThis = oldFields.any((f) => RegExp('\\b${RegExp.escape(f)}\\s*=').hasMatch(cbCode));
+                if (!matchesThis) continue;
+                if (!newS.needsFocusWidget) return cur.named['child']!;
+                final updates = <String>[
+                  if (newS.focus) '${newS.focusField} = ${newS.focusNodeField}.hasPrimaryFocus;',
+                  if (newS.focusVisible)
+                    '${newS.focusVisibleField} = ${newS.focusNodeField}.hasPrimaryFocus && FocusManager.instance.highlightMode == FocusHighlightMode.traditional;',
+                  if (newS.focusWithin) '${newS.focusWithinField} = hasFocus;',
+                ];
+                final focusCallback = updates.length == 1
+                    ? Fn(
+                        newS.focusWithin ? 'hasFocus' : '_',
+                        Call(
+                          'setState',
+                          pos: [Fn('', Lit(updates.single.substring(0, updates.single.length - 1), k: false))],
+                          ctorConst: false,
+                        ),
+                      )
+                    : Lit('(${newS.focusWithin ? 'hasFocus' : '_'}) => setState(() { ${updates.join(' ')} })', k: false);
+                return Call(
+                  'Focus',
+                  named: {
+                    if (newS.needsFocusNode) 'focusNode': Param(newS.focusNodeField),
+                    if (!newS.needsFocusNode) 'canRequestFocus': const Lit('false'),
+                    if (!newS.needsFocusNode) 'skipTraversal': const Lit('true'),
+                    'onFocusChange': focusCallback,
+                    'child': cur.named['child']!,
+                  },
+                  ctorConst: false,
+                );
+              }
+            }
+            if (cur.name == 'MouseRegion' && cur.named['child'] != null) {
+              for (final (oldS, newS) in changedSlots) {
+                if (!oldS.hover || newS.hover) continue;
+                final f = {oldS.hoverField};
+                if (!isPureWriteCallback(cur.named['onEnter'], f) && !isPureWriteCallback(cur.named['onExit'], f)) {
+                  continue;
+                }
+                final nextNamed = {...cur.named}
+                  ..remove('onEnter')
+                  ..remove('onExit');
+                if (nextNamed.keys.every((k) => k == 'child' || k == 'opaque')) {
+                  return nextNamed['child']!;
+                }
+                cur = Call('MouseRegion', named: nextNamed, ctorConst: cur.ctorConst);
+              }
+            }
+            if (cur.name == 'Listener' && cur.named['child'] != null) {
+              for (final (oldS, newS) in changedSlots) {
+                if (!oldS.press || newS.press) continue;
+                final f = {oldS.pressField};
+                if (isPureWriteCallback(cur.named['onPointerDown'], f) ||
+                    isPureWriteCallback(cur.named['onPointerUp'], f) ||
+                    isPureWriteCallback(cur.named['onPointerCancel'], f)) {
+                  return cur.named['child']!;
+                }
+              }
+            }
+            return cur;
+          case MapX m:
+            return MapX(m.keys, [for (final i in m.items) stripDeadWrappers(i)]);
+          case TypedListX tl:
+            return TypedListX(tl.elementType, [for (final i in tl.items) stripDeadWrappers(i)]);
+          case ListX l:
+            return ListX([for (final i in l.items) stripDeadWrappers(i)]);
+          case Named nm:
+            return Named(nm.name, stripDeadWrappers(nm.inner));
+          case Fn f:
+            return Fn(f.params, stripDeadWrappers(f.body));
+          case Then t:
+            return Then(stripDeadWrappers(t.target), t.suffix);
+          case Pick p:
+            return Pick([for (final (bp, v) in p.runs) (bp, stripDeadWrappers(v))], p.tokens);
+          case Cond c:
+            return Cond(c.test, stripDeadWrappers(c.item));
+          case ForX f:
+            return f.withParts(f.data == null ? null : stripDeadWrappers(f.data!), stripDeadWrappers(f.body));
+          case RecordX r:
+            return RecordX([for (final (k, v) in r.fields) (k, stripDeadWrappers(v))]);
+          case Ref r:
+            if (r.call == null) r.body = stripDeadWrappers(r.body);
+            return r;
+          default:
+            return x;
+        }
+      }
+
+      d.body = stripDeadWrappers(d.body);
+      d.localStates
+        ..clear()
+        ..addAll(nextSlots);
     }
   }
 

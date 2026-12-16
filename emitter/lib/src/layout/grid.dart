@@ -660,7 +660,16 @@ extension _Grid on Emitter {
     final flow = (n['grid-auto-flow'] ?? 'row').trim();
     final isColFlow = flow == 'column' && (n['grid-template-columns'] ?? 'none').trim() == 'none';
     if (!isColFlow && !flow.startsWith('row') && flow != 'dense') return null;
-    if ((_absAt[n] ?? const []).isNotEmpty) return null;
+    if ((_absAt[n] ?? const []).any(
+      (a) =>
+          options.referenceOnly ||
+          (a['grid-column-start'] ?? 'auto') != 'auto' ||
+          (a['grid-column-end'] ?? 'auto') != 'auto' ||
+          (a['grid-row-start'] ?? 'auto') != 'auto' ||
+          (a['grid-row-end'] ?? 'auto') != 'auto',
+    )) {
+      return null;
+    }
     if (_rtl(n) || _baselineAsked(n) || _childShares(n)) return null;
     final List<({String kind, double val, bool minZero})>? rawTracks;
     if (isColFlow) {

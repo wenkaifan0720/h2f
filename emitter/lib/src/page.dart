@@ -483,6 +483,7 @@ class Node extends Kid {
     this.states = const {},
     this.starting,
     this.control,
+    this.parts,
     this.placeholder,
     this.marker,
     this.markerPosition,
@@ -528,6 +529,17 @@ class Node extends Kid {
         : (hook == 'icon' && tag != 'svg'
               ? 'icon'
               : (hook == null && hasRealKids && (tagHooks.contains(tag) || tag == 'icon') ? 'span' : tag));
+    final rawParts = j['parts'] as Map?;
+    Map<String, Map<String, String>>? parsedParts;
+    if (rawParts != null && rawParts.isNotEmpty) {
+      parsedParts = {};
+      for (final e in rawParts.entries) {
+        if (e.value is Map && (e.value as Map)['style'] is Map) {
+          parsedParts['${e.key}'] = physical(strs((e.value as Map)['style']));
+        }
+      }
+      if (parsedParts.isEmpty) parsedParts = null;
+    }
     final n = Node(
       id: str(j['id']),
       // An icon the host drew as an svg is that svg; one it left as the
@@ -557,6 +569,7 @@ class Node extends Kid {
       states: _diffs(j['states']),
       starting: j['starting'] == null ? null : physical(strs((j['starting'] as Map)['style'])),
       control: (j['control'] as Map?)?.cast<String, Object?>(),
+      parts: parsedParts,
       natural: natSize(j['natural']),
       slotExpr: str(j['slotExpr']),
       slotLoop: parseSlotLoop(j['slotLoop']),
@@ -627,6 +640,9 @@ class Node extends Kid {
 
   /// FORMAT v2: what a form control holds (kind, value, checked, ...).
   final Map<String, Object?>? control;
+
+  /// FORMAT v2.5: author-styled control shadow parts (`progress-value`, `meter-optimum`, etc.).
+  final Map<String, Map<String, String>>? parts;
 
   /// FORMAT v2: an input's `::placeholder`: its style, text and words.
   Node? placeholder;
@@ -881,6 +897,7 @@ class Node extends Kid {
     states: states,
     starting: starting,
     control: control,
+    parts: parts,
     fileButton: fileButton,
     hookAttrs: hookAttrs,
     natural: natural ?? this.natural,

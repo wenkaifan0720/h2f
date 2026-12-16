@@ -524,6 +524,41 @@ extension _Text on Emitter {
         }
       }
     }
+    // Skia's SkParagraph applies non-zero letterSpacing to injected zero-width
+    // break-control characters (U+200B, U+2060), distorting line widths by
+    // `letterSpacing` per control char (e.g. negative tracking preventing exact
+    // wraps). Isolate those control chars into letterSpacing: 0 spans.
+    if (out.any(
+      (p) =>
+          p.$3 == null &&
+          p.$4 == null &&
+          (px(p.$2['letter-spacing']) ?? 0) != 0 &&
+          (p.$1.contains(_zwsp) || p.$1.contains(_wordJoiner)),
+    )) {
+      final splitOut = <(String, Map<String, String>, double?, X?)>[];
+      for (final p in out) {
+        final (s, style, gap, widget) = p;
+        if (gap != null ||
+            widget != null ||
+            (px(style['letter-spacing']) ?? 0) == 0 ||
+            (!s.contains(_zwsp) && !s.contains(_wordJoiner))) {
+          splitOut.add(p);
+          continue;
+        }
+        final zeroTrackStyle = Map<String, String>.of(style)..['letter-spacing'] = '0px';
+        if (styleNodes[style] case final sn?) styleNodes[zeroTrackStyle] = sn;
+        var last = 0;
+        for (final m in _breakControlChars.allMatches(s)) {
+          if (m.start > last) splitOut.add((s.substring(last, m.start), style, null, null));
+          splitOut.add((m[0]!, zeroTrackStyle, null, null));
+          last = m.end;
+        }
+        if (last < s.length) splitOut.add((s.substring(last), style, null, null));
+      }
+      out
+        ..clear()
+        ..addAll(splitOut);
+    }
     final plainOut = [for (final p in out) if (p.$3 == null && p.$4 == null) (p.$1, p.$2)];
     // A glyph the face has none of is drawn by the system's face for it;
     // Chrome falls back to Apple Color Emoji for emoji, and Flutter has to
@@ -649,15 +684,6 @@ extension _Text on Emitter {
         }
       }
     }
-    if (pictured == null && sameStyle) {
-      // A block containing only a strong or emphasis span uses the span's style.
-      named['style'] = firstStyle;
-      text = Call('Text', pos: [_Text._paragraphLiteral(plainOut.map((p) => p.$1).join())], named: named);
-    } else if (hasGapSpan) {
-      text = _richWithGaps(out, t, named, emoji, styleNodes, n);
-    } else {
-      text = _rich(pictured ?? plainOut, t, named, emoji, styleNodes, n);
-    }
     // Skia draws a line at whole pixels, a browser on a 1/64 grid: a
     // 24.65px line is 25 here. Where every run is set in one line height,
     // the lines are counted and given that height back.
@@ -682,7 +708,7 @@ extension _Text on Emitter {
     final offGrid = (lh - lh.roundToDouble()).abs() > 0.01 && oneLine;
     final totalPlainChars = plainOut.fold<int>(0, (acc, p) => acc + p.$1.length);
     final estTextW = totalPlainChars * (px(t['font-size']) ?? 16) * 0.55;
-    final hasExplicitNewline = !wraps && plainOut.any((p) => p.$1.contains('\n'));
+    final hasHardBreak = plainOut.any((p) => p.$1.contains('\n'));
     // In plain mode, Skia rounds fractional line-heights to whole pixels
     // (e.g. `12px * 1.2 = 14.4px` -> `14px`, `25.6px * 1.2 = 30.72px` -> `31px`,
     // `15px * 1.45 = 21.75px` -> `22px`, `29.75px` paragraphs, `22.75px` `<pre>`).
@@ -706,11 +732,11 @@ extension _Text on Emitter {
         ? nBoxW.px
         : _ancestorRoomW(n, allowRootFloor: true, bandFloor: true);
     final availLineW = math.max(90.0, (ancLineW ?? 320.0) - (_padding(n) + _border(n)).h);
-    final mayWrapMultiLine = hasExplicitNewline || (wraps && estTextW > availLineW * 0.78);
+    final mayWrapMultiLine = hasHardBreak || (wraps && estTextW > availLineW * 0.78);
     // Single-line text enclosed by a fixed-height box (buttons, tabs, nav bars,
     // badges, fixed-height rows) absorbs ±0.5px of Skia line-height rounding
     // with zero cumulative vertical drift on surrounding siblings.
-    final inFixedSingleLine = !mayWrapMultiLine && lhFrac < 0.48 && _inFixedHeightBox(n);
+    final inFixedSingleLine = !mayWrapMultiLine && lhFrac <= 0.51 && _inFixedHeightBox(n);
     final fluidLhRatio = (!options.referenceOnly && oneLine && !hasGapSpan && fluidFs != null && !inFixedSingleLine)
         ? _fluidNumberLineHeight(n, t)
         : null;
@@ -720,9 +746,74 @@ extension _Text on Emitter {
         allowGapSpanOffGrid &&
         fluidFs == null &&
         !inFixedSingleLine &&
-        ((!hasGapSpan && lhFrac >= 0.25) ||
-            (lhFrac >= 0.15 && (estTextW > 320 || hasExplicitNewline || (wraps && lhFrac >= 0.19 && estTextW > 80))));
+        (hasHardBreak ||
+            (!hasGapSpan && lhFrac >= 0.25) ||
+            (lhFrac >= 0.15 && (estTextW > 320 || (wraps && lhFrac >= 0.19 && estTextW > 80))));
     final emitOffGrid = (options.referenceOnly && offGrid) || multiLineOffGrid;
+    // When Skia rounds a fractional line-height UP (e.g. 22.5 -> 23, 20.7 -> 21,
+    // 25.5 -> 26), Skia adds `round(lh) - lh` onto the ascent, pushing the
+    // drawn baseline more than 0.5px below Blink's floored half-leading ascent.
+    // `RenderLineBox._box` ignores negative shifts past -0.5px, leaving every
+    // line ~1px too low. Passing `floor(lh)` to the inner `Text` brings Skia's
+    // baseline within [-0.49, +inf) so `LineBox` aligns every line to Blink's
+    // exact ascent and re-pitches each line to CSS `lh` with zero extra widgets.
+    double? floorLineBoxLh;
+    if (!options.referenceOnly &&
+        emitOffGrid &&
+        fluidLhRatio == null &&
+        pictured == null &&
+        !hasGapSpan &&
+        named['strutStyle'] == null) {
+      final face = _face(t);
+      final m = face == null ? null : fontMetrics(face.file);
+      final fs = px(t['font-size']) ?? 16.0;
+      final lhFloor = lh.floorToDouble();
+      final lhRound = lh.roundToDouble();
+      if (m != null &&
+          fs > 0 &&
+          lhFloor >= 12 &&
+          lhRound > lhFloor &&
+          lh > lhFloor + 0.01 &&
+          plainOut.every((p) => (_lineHeightPx(p.$2) - lh).abs() <= 0.01)) {
+        final blinkAscent = pa0 + ((lh - pa0 - pd0) / 2).floorToDouble();
+        final k = fs / m.upem;
+        final metricDiff = (m.ascent + m.descent) * k;
+        final skiaBase = (lh + metricDiff) / 2 + (lhRound - lh);
+        final floorBase = (lhFloor + metricDiff) / 2;
+        final explicitLines = plainOut.fold<int>(1, (acc, p) => acc + '\n'.allMatches(p.$1).length);
+        final estLines = math.max(explicitLines, (estTextW / math.max(60.0, availLineW * 0.65)).ceil());
+        if (blinkAscent - skiaBase < -0.49 && blinkAscent - floorBase >= -0.49 && estLines < lhFloor - 1) {
+          floorLineBoxLh = lhFloor;
+        }
+      }
+    }
+    if (pictured == null && sameStyle) {
+      // A block containing only a strong or emphasis span uses the span's style.
+      named['style'] = floorLineBoxLh == null
+          ? firstStyle
+          : _textStyle(
+              Map<String, String>.of(plainOut.first.$2)..['line-height'] = '${fmt(floorLineBoxLh)}px',
+              emoji: emoji,
+              node: styleNodes[plainOut.first.$2] ?? n,
+            );
+      text = Call('Text', pos: [_Text._paragraphLiteral(plainOut.map((p) => p.$1).join())], named: named);
+    } else if (hasGapSpan) {
+      text = _richWithGaps(out, t, named, emoji, styleNodes, n);
+    } else if (floorLineBoxLh != null) {
+      final effLhStr = '${fmt(floorLineBoxLh)}px';
+      final effT = Map<String, String>.of(t)..['line-height'] = effLhStr;
+      named['style'] = _textStyle(effT, emoji: emoji, node: n);
+      final effStyleNodes = <Map<String, String>, Node>{};
+      final effPlainOut = <(String, Map<String, String>)>[];
+      for (final (s, st) in plainOut) {
+        final nextSt = identical(st, t) ? effT : (Map<String, String>.of(st)..['line-height'] = effLhStr);
+        if (styleNodes[st] case final sn?) effStyleNodes[nextSt] = sn;
+        effPlainOut.add((s, nextSt));
+      }
+      text = _rich(effPlainOut, effT, named, emoji, effStyleNodes, n);
+    } else {
+      text = _rich(pictured ?? plainOut, t, named, emoji, styleNodes, n);
+    }
     final wideWord = wraps && !breaks && !singleWideWord && plainOut.any((p) => _longestWord(p.$1, p.$2) > 120);
     // Inside a narrow `minmax(0, fr)` multi-column grid cell (or a flex-column
     // item directly inside one, e.g. a 12-column bar chart's month label), CSS
@@ -829,11 +920,16 @@ extension _Text on Emitter {
         text = Call('IntrinsicWidth', named: {'child': text});
       }
     }
-    final trackingStyle = plainOut.isEmpty ? t : plainOut.first.$2;
+    final firstVisibleRun = plainOut.where((p) => !_isBreakControlOnly(p.$1)).firstOrNull;
+    final trackingStyle = firstVisibleRun?.$2 ?? (plainOut.isEmpty ? t : plainOut.first.$2);
     final tracking = px(trackingStyle['letter-spacing']) ?? 0;
     final dx = (tracking != 0 &&
             (options.referenceOnly || tracking.abs() >= 1.8) &&
-            plainOut.every((p) => (px(p.$2['letter-spacing']) ?? 0) == tracking && !_cursiveScript.hasMatch(p.$1)))
+            plainOut.every(
+              (p) =>
+                  _isBreakControlOnly(p.$1) ||
+                  ((px(p.$2['letter-spacing']) ?? 0) == tracking && !_cursiveScript.hasMatch(p.$1)),
+            ))
         ? -tracking / 2
         : 0.0;
     final dy = 0.0;
@@ -863,6 +959,8 @@ extension _Text on Emitter {
   static final _zwsp = String.fromCharCode(0x200B);
   static const _wordJoiner = '\u2060';
   static const _joinedSlashLiteral = r'/${_wordJoiner}';
+  static final _breakControlChars = RegExp(r'[\u200B\u2060]+');
+  static bool _isBreakControlOnly(String s) => s.isNotEmpty && s.codeUnits.every((c) => c == 0x200B || c == 0x2060);
   static final _slashBeforeLetter = RegExp(r'/(?=[A-Za-z])');
   static final _breakableHyphen = RegExp(r'(?<=[\p{L}\p{N}%])-(?=[\p{L}\p{N}])', unicode: true);
   static final _startsWithLetter = RegExp(r'^[A-Za-z]');
@@ -880,7 +978,8 @@ extension _Text on Emitter {
     'text-shadow',
   };
 
-  static Lit _paragraphLiteral(String text) => Lit(str(text).replaceAll('/$_wordJoiner', _joinedSlashLiteral));
+  static Lit _paragraphLiteral(String text) =>
+      Lit(str(text).replaceAll('/$_wordJoiner', _joinedSlashLiteral).replaceAll(_wordJoiner, r'\u2060'));
 
   bool _inTightHeightAncestor(Node n) {
     for (var p = n.parent; p != null; p = p.parent) {
@@ -987,7 +1086,19 @@ extension _Text on Emitter {
     final ws = t['white-space'] ?? n['white-space'] ?? 'normal';
     final wrapStyle = t['text-wrap-style'];
     if (ws != 'nowrap' && ws != 'pre' && t['text-wrap-mode'] != 'nowrap') {
-      if (wrapStyle == 'balance') return 'lines of inline boxes: balanced or pretty lines';
+      if (wrapStyle == 'balance') {
+        if (options.referenceOnly) return 'lines of inline boxes: balanced or pretty lines';
+        final raw = Emitter._textOf(n).trim();
+        final fs = px(t['font-size']) ?? 16.0;
+        final nBoxW = _bb(n, 'width', horizontal: true);
+        final ancW = (nBoxW != null && nBoxW.isPx)
+            ? nBoxW.px
+            : _ancestorRoomW(n, allowRootFloor: true, bandFloor: true);
+        final availW = math.max(90.0, (ancW ?? 320.0) - (_padding(n) + _border(n)).h);
+        if (raw.contains('\n') || raw.length * fs * 0.68 > availW * 0.65) {
+          return 'lines of inline boxes: balanced or pretty lines';
+        }
+      }
       if (wrapStyle == 'pretty' &&
           (options.referenceOnly || Emitter._textOf(n).trim().length > 16)) {
         return 'lines of inline boxes: balanced or pretty lines';

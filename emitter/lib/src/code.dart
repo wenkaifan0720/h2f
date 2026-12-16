@@ -300,12 +300,76 @@ final _stateScopeReadRx = RegExp(r'\b(_[A-Za-z0-9_]*StateScope\.of\(context\))\.
   );
 }
 
+/// Whether [expr] is a single `const ...` constructor/collection literal
+/// with no trailing member access, operator, or cascade.
+bool isWholeConstExpr(String expr) {
+  final s = expr.trim();
+  if (!s.startsWith('const ')) return false;
+  var i = 6;
+  while (i < s.length && s.codeUnitAt(i) == 32) {
+    i++;
+  }
+  if (i >= s.length) return false;
+  var angle = 0;
+  while (i < s.length) {
+    final ch = s.codeUnitAt(i);
+    if (ch == 60 /* < */) {
+      angle++;
+    } else if (ch == 62 /* > */) {
+      if (angle == 0) return false;
+      angle--;
+    } else if (angle == 0 && (ch == 40 /* ( */ || ch == 91 /* [ */ || ch == 123 /* { */)) {
+      break;
+    }
+    i++;
+  }
+  if (i >= s.length) return false;
+  final open = s.codeUnitAt(i);
+  final close = open == 40 ? 41 : (open == 91 ? 93 : 125);
+  var depth = 0;
+  var inStr = 0;
+  var rawStr = false;
+  var esc = false;
+  for (; i < s.length; i++) {
+    final ch = s.codeUnitAt(i);
+    if (inStr != 0) {
+      if (esc) {
+        esc = false;
+      } else if (!rawStr && ch == 92 /* \ */) {
+        esc = true;
+      } else if (ch == inStr) {
+        inStr = 0;
+        rawStr = false;
+      }
+      continue;
+    }
+    if (ch == 39 /* ' */ || ch == 34 /* " */) {
+      inStr = ch;
+      rawStr = i > 0 && s.codeUnitAt(i - 1) == 114 /* r */;
+      continue;
+    }
+    if (ch == open) {
+      depth++;
+    } else if (ch == close) {
+      depth--;
+      if (depth == 0) return i == s.length - 1;
+    }
+  }
+  return false;
+}
+
+String localDecl(String name, String expr) {
+  final trimmed = expr.trimLeft();
+  if (isWholeConstExpr(trimmed)) return 'const $name = ${trimmed.substring(6)};';
+  return 'final $name = $expr;';
+}
+
 (List<String>, String) _readSizeOnceCore(List<(String, String)> hoistedLocals, String body) {
   const w = viewportWidth, h = 'MediaQuery.sizeOf(context).height';
   final reads = w.split('.width').first;
   final allText = [for (final (n, e) in hoistedLocals) '$n = $e', body].join('\n');
   if (!allText.contains(reads)) {
-    return ([for (final (n, e) in hoistedLocals) 'final $n = $e;'], body);
+    return ([for (final (n, e) in hoistedLocals) localDecl(n, e)], body);
   }
   final hasH = allText.contains(h);
   final takenNames = {for (final (n, _) in hoistedLocals) n};
@@ -323,13 +387,13 @@ final _stateScopeReadRx = RegExp(r'\b(_[A-Za-z0-9_]*StateScope\.of\(context\))\.
     final wCount = allText.split(w).length - 1;
     if (wCount == 1) {
       return (
-        [for (final (n, e) in hoistedLocals) 'final $n = ${e.replaceAll(w, 'context.w')};'],
+        [for (final (n, e) in hoistedLocals) localDecl(n, e.replaceAll(w, 'context.w'))],
         body.replaceAll(w, 'context.w'),
       );
     }
     final name = free('width');
     return (
-      ['final $name = context.w;', for (final (n, e) in hoistedLocals) 'final $n = ${e.replaceAll(w, name)};'],
+      ['final $name = context.w;', for (final (n, e) in hoistedLocals) localDecl(n, e.replaceAll(w, name))],
       body.replaceAll(w, name),
     );
   }
@@ -337,19 +401,19 @@ final _stateScopeReadRx = RegExp(r'\b(_[A-Za-z0-9_]*StateScope\.of\(context\))\.
     final hCount = allText.split(h).length - 1;
     if (hCount == 1) {
       return (
-        [for (final (n, e) in hoistedLocals) 'final $n = ${e.replaceAll(h, 'context.h')};'],
+        [for (final (n, e) in hoistedLocals) localDecl(n, e.replaceAll(h, 'context.h'))],
         body.replaceAll(h, 'context.h'),
       );
     }
     final name = free('height');
     return (
-      ['final $name = context.h;', for (final (n, e) in hoistedLocals) 'final $n = ${e.replaceAll(h, name)};'],
+      ['final $name = context.h;', for (final (n, e) in hoistedLocals) localDecl(n, e.replaceAll(h, name))],
       body.replaceAll(h, name),
     );
   }
   final name = free('size');
   return (
-    ['final $name = $reads;', for (final (n, e) in hoistedLocals) 'final $n = ${e.replaceAll(reads, name)};'],
+    ['final $name = $reads;', for (final (n, e) in hoistedLocals) localDecl(n, e.replaceAll(reads, name))],
     body.replaceAll(reads, name),
   );
 }
@@ -369,7 +433,10 @@ class Pick extends X {
   static int? activeMaxWidth;
 
   @override
-  bool get k => false;
+  bool get k {
+    final active = _activeRuns();
+    return active.length == 1 && active.single.$3.k;
+  }
 
   List<(int, int?, X)> _activeRuns() {
     final loBound = activeMinWidth ?? 0;
@@ -624,6 +691,7 @@ class Sel extends Call {
     if (a == b) return a;
     if (a == 'true' && b == 'false') return f;
     if (a == 'false' && b == 'true') {
+      if (f.startsWith('!') && _simpleNegTarget.hasMatch(f.substring(1))) return f.substring(1);
       return _simpleNegTarget.hasMatch(f) || (f.startsWith('(') && f.endsWith(')')) ? '!$f' : '!($f)';
     }
     return '$f ? $a : $b';
@@ -741,7 +809,7 @@ const darkScheme = 'context.isDark';
 
 /// Constructors in Flutter that are never `const` (e.g. they assert on non-const
 /// methods like `constraints.debugAssertIsValid()` or perform runtime checks).
-const _neverConstCtors = {'ConstrainedBox', 'Container'};
+const _neverConstCtors = {'ConstrainedBox', 'Container', 'Semantics'};
 
 /// A constructor or function call.
 class Call extends X {
@@ -771,9 +839,11 @@ class Call extends X {
   /// Clears any cached const-ness result after tree transforms (e.g. repeat-loop folding).
   void resetConstCache() => _k = null;
 
-  // Not kept while a shared body is written: a parameter in it is not const.
+  // Not kept while a shared body or responsive Pick arm is written.
   @override
-  bool get k => X.subst == null ? (_k ??= _konst) : (!(X.subst!.containsKey(this)) && _konst);
+  bool get k => (X.subst == null && Pick.activeMinWidth == null && Pick.activeMaxWidth == null)
+      ? (_k ??= _konst)
+      : (!(X.subst?.containsKey(this) ?? false) && _konst);
   bool get _konst => ctorConst && pos.every((x) => x.k) && named.values.every((x) => x.k);
 
   /// Sets (or, with null, takes away) a named argument.
@@ -793,12 +863,40 @@ class Call extends X {
   @override
   String render(bool inConst) => renderTyped(inConst, null);
 
+  static bool _hasActiveSubst(X x) {
+    final sub = X.subst;
+    if (sub == null || sub.isEmpty) return false;
+    bool hit(X n) {
+      if (sub.containsKey(n)) return true;
+      return switch (n) {
+        Tok t => hit(t.value),
+        Named nm => hit(nm.inner),
+        Ref r => hit(r.call ?? r.body),
+        Sel s => hit(s.flag) || hit(s.on) || hit(s.off),
+        Call c => c.pos.any(hit) || c.named.values.any(hit),
+        ListX l => l.items.any(hit),
+        RecordX r => r.fields.any((f) => hit(f.$2)),
+        Fn f => hit(f.body),
+        Then t => hit(t.target),
+        Pick p => p.runs.any((r) => hit(r.$2)),
+        Cond c => hit(c.item),
+        ForX f => (f.data != null && hit(f.data!)) || hit(f.body),
+        _ => false,
+      };
+    }
+
+    return hit(x);
+  }
+
   String renderTyped(bool inConst, String? expectedType) {
     if (X.subst?[this] case final p?) return p.render(inConst);
     if (name == paletteColorCall) {
       final cssVar = (pos[0] as Lit).code;
       final sv = ScreenVars.active;
-      if (sv != null && sv.themedColors.containsKey(cssVar)) {
+      if (sv != null &&
+          sv.themedColors.containsKey(cssVar) &&
+          !_hasActiveSubst(pos[1]) &&
+          !_hasActiveSubst(pos[2])) {
         return sv.referThemed(cssVar, inStyles: ScreenVars.inStylesFile);
       }
       final armType = _isNullExpr(pos[1]) || _isNullExpr(pos[2]) ? null : expectedType;
@@ -814,8 +912,25 @@ class Call extends X {
       return _stateRead(this);
     }
     var callName = name;
-    if (expectedType != null && name.startsWith('$expectedType.')) {
-      final ctor = name.substring(expectedType.length + 1);
+    var skipWidthHeight = false;
+    if (name == 'SizedBox' &&
+        pos.isEmpty &&
+        named.containsKey('width') &&
+        named.containsKey('height') &&
+        named.keys.every((k) => k == 'width' || k == 'height' || k == 'child' || k == 'key')) {
+      final w = named['width']!, h = named['height']!;
+      if (w is Lit && h is Lit && !(X.subst?.containsKey(w) ?? false) && !(X.subst?.containsKey(h) ?? false)) {
+        if ((w.code == '0' || w.code == '0.0') && (h.code == '0' || h.code == '0.0')) {
+          callName = 'SizedBox.shrink';
+          skipWidthHeight = true;
+        } else if (w.code == 'double.infinity' && h.code == 'double.infinity') {
+          callName = 'SizedBox.expand';
+          skipWidthHeight = true;
+        }
+      }
+    }
+    if (expectedType != null && callName.startsWith('$expectedType.')) {
+      final ctor = callName.substring(expectedType.length + 1);
       if (_shortenableCtors[expectedType]?.contains(ctor) == true) {
         callName = '.$ctor';
       }
@@ -824,7 +939,7 @@ class Call extends X {
     final inner = inConst || c;
     // `child` and `children` go last (sort_child_properties_last).
     final keys = [
-      ...named.keys.where((n) => n != 'child' && n != 'children'),
+      ...named.keys.where((n) => n != 'child' && n != 'children' && (!skipWidthHeight || (n != 'width' && n != 'height'))),
       ...named.keys.where((n) => n == 'child' || n == 'children'),
     ];
     final args = [
@@ -975,7 +1090,9 @@ class ListX extends X {
   void resetConstCache() => _k = null;
 
   @override
-  bool get k => X.subst == null ? (_k ??= items.every((x) => x.k)) : (X.subst![this]?.k ?? items.every((x) => x.k));
+  bool get k => (X.subst == null && Pick.activeMinWidth == null && Pick.activeMaxWidth == null)
+      ? (_k ??= items.every((x) => x.k))
+      : (X.subst?[this]?.k ?? items.every((x) => x.k));
   @override
   String render(bool inConst) {
     // A list whose items a shared widget is given ([Emitter._share]).
