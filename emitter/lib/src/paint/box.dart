@@ -10,7 +10,8 @@ extension _BoxPaint on Emitter {
   /// An outline paints above the border without changing the box constraints.
   X _outline(Node n, X child) {
     final style = n['outline-style'];
-    if (style == null || style == 'none' || style == 'hidden') return child;
+    // A UA focus-visible ring delegates painting to the native control.
+    if (style == null || style == 'none' || style == 'hidden' || style == 'auto') return child;
     final width = switch (n['outline-width']) {
       'thin' => 1.0,
       'thick' => 5.0,
@@ -18,7 +19,7 @@ extension _BoxPaint on Emitter {
       final w => px(w) ?? 0.0,
     };
     if (width <= 0) return child;
-    if (style != 'solid' && style != 'auto') stats.gap('outline-style: $style as solid');
+    if (style != 'solid') stats.gap('outline-style: $style as solid');
     final edge = -(width + (px(n['outline-offset']) ?? 0));
     final radius = _radius(n, Edges(edge, edge, edge, edge)).$1;
     final color =

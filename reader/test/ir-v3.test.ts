@@ -32,7 +32,9 @@ test("resolved accessible references, direction and logical edges survive region
   expect(b.attrs).toMatchObject({dir:"rtl", lang:"ar", tabindex:"2", "aria-hidden":"false", "aria-labelledby":"first second", "aria-describedby":"desc"});
   expect(b.accessibleName).toBe("Add item");
   expect(b.accessibleDescription).toBe("To cart");
-  expect(b.style["padding-inline-start"]).toBe("18px");
+  expect(b.style["padding-right"]).toBe("18px");
+  expect(b.style["padding-inline-start"]).toBeUndefined();
+  expect(b.logicalStyle["padding-inline-start"]).toBe("18px");
 });
 
 test("icon attributes preserve role and theme", () => {
@@ -73,4 +75,38 @@ test("SVG outlined text paints stroke behind fill including nested spans", () =>
 test("picker defaults follow host theme only for native colors", () => {
   expect(read('<input type="date">')("input").control.nativeColor).toBe(true);
   expect(read('<input type="date" style="color: black">')("input").control.nativeColor).toBeUndefined();
+});
+
+test("logical and physical declarations produce identical host layout at every width", () => {
+  const body = (property: string) => read(`<style>
+    main { ${property}: 16px; }
+    @media (min-width: 400px) { main { ${property}: 22px; } }
+    @media (prefers-color-scheme: dark) { main { ${property}: 12px; } }
+  </style><main></main>`)("main");
+  const logical = body("padding-inline-start");
+  const physical = body("padding-left");
+  expect(logical.style).toEqual(physical.style);
+  expect(logical.logicalStyle).toEqual({"padding-inline-start": "16px"});
+  const wide = logical.ranges.find((r: any) => r.min === 400);
+  expect(wide.style["padding-left"]).toBe("22px");
+  expect(wide.logicalStyle["padding-inline-start"]).toBe("22px");
+  expect(logical.states["scheme:dark"].logicalStyle["padding-inline-start"]).toBe("12px");
+});
+
+test("direction auto respects Hebrew, English, and neutral content under RTL", () => {
+  for (const [text, side] of [["123 שלום", "right"], ["123 Hello", "left"], ["!", "right"]]) {
+    const p = read(`<main dir="rtl"><p dir="auto" style="padding-inline-start:12px">${text}</p></main>`)("p");
+    expect(p.style["padding-" + side]).toBe("12px");
+  }
+});
+
+test("control layout has physical longhands and distinguishes UA rules from author CSS", () => {
+  for (const type of ["checkbox", "radio", "email", "range", "textarea"]) {
+    const tag = type === "textarea" ? type : "input";
+    const n = read(`<${tag} type="${type}" style="margin-inline:8px;padding-inline:4px"></${tag}>`)(tag);
+    expect(n.style).toMatchObject({"margin-left":"8px","margin-right":"8px","padding-left":"4px","padding-right":"4px"});
+    expect(n.uaProperties).not.toContain("margin-left");
+    expect(n.uaProperties.length).toBeGreaterThan(0);
+    expect(n.logicalStyle["padding-inline-end"]).toBe("4px");
+  }
 });

@@ -556,6 +556,7 @@ class SlotLoop {
 }
 
 Map<String, String> _strings(Object? raw) => {for (final e in (raw as Map? ?? {}).entries) '${e.key}': '${e.value}'};
+Set<String>? _uaProperties(Object? raw) => raw is List ? raw.cast<String>().toSet() : null;
 Map<String, String?>? _changes(Object? raw) =>
     raw is! Map ? null : {for (final e in raw.entries) '${e.key}': e.value?.toString()};
 typedef PartDelta = Map<String, Map<String, String>?>;
@@ -645,6 +646,8 @@ class Node extends Kid {
     required this.name,
     required this.attrs,
     this.vars = const {},
+    this.logicalStyle = const {},
+    this.uaProperties = const {},
     required this.style,
     required this.text,
     required this.svg,
@@ -726,6 +729,8 @@ class Node extends Kid {
       name: str(j['name']),
       attrs: strs(j['attrs']),
       vars: strs(j['vars']),
+      logicalStyle: strs(j['logicalStyle']),
+      uaProperties: _uaProperties(j['uaProperties']) ?? const {},
       style: strs(j['style']),
       text: j['text'] == null ? null : strs(j['text']),
       svg: str(j['svg']),
@@ -744,6 +749,8 @@ class Node extends Kid {
             _changes(r['vars']),
             (r['control'] as Map?)?.cast<String, Object?>(),
             _partsOf(r['parts']),
+            _changes(r['logicalStyle']),
+            _uaProperties(r['uaProperties']),
           ),
       ],
       states: _diffs(j['states']),
@@ -816,6 +823,8 @@ class Node extends Kid {
     'attrs': attrs,
     'style': style,
     if (vars.isNotEmpty) 'vars': vars,
+    if (logicalStyle.isNotEmpty) 'logicalStyle': logicalStyle,
+    if (uaProperties.isNotEmpty) 'uaProperties': uaProperties.toList(),
     if (text != null) 'text': text,
     if (svg != null) 'svg': svg,
     if (hostHook != null) 'hostHook': hostHook!.toJson(),
@@ -852,6 +861,12 @@ class Node extends Kid {
   /// FORMAT `vars`: the custom property each longhand's winning
   /// declaration took its value from, by longhand.
   final Map<String, String> vars;
+
+  /// Logical spellings of winning author declarations. Layout uses [style].
+  final Map<String, String> logicalStyle;
+
+  /// Physical longhands supplied by the user agent, for diagnostic filtering.
+  final Set<String> uaProperties;
   final Map<String, String> style;
 
   /// The computed inherited text properties, on an element with a text child.
@@ -1126,11 +1141,15 @@ class Node extends Kid {
     Map<String, StyleDiff> extra = const {},
   ]) {
     var nextVars = _patch(vars, band?.vars);
+    var nextLogical = _patch(logicalStyle, band?.logicalStyle);
+    var nextUa = band?.uaProperties ?? uaProperties;
     var nextParts = band?.parts == null ? parts : _patch<Map<String, String>>(parts ?? {}, band?.parts);
     var nextControl = band?.control ?? control;
     void apply(StyleDiff? d) {
       if (d == null) return;
       nextVars = _patch(nextVars, d.vars);
+      nextLogical = _patch(nextLogical, d.logicalStyle);
+      nextUa = d.uaProperties ?? nextUa;
       if (d.parts != null) nextParts = _patch<Map<String, String>>(nextParts ?? {}, d.parts);
       nextControl = d.control ?? nextControl;
     }
@@ -1150,6 +1169,8 @@ class Node extends Kid {
         attrs: attrs ?? this.attrs,
         style: style,
         vars: nextVars,
+        logicalStyle: nextLogical,
+        uaProperties: nextUa,
         text: text,
         svg: markup ?? svg,
         parent: parent,
@@ -1175,7 +1196,8 @@ class Node extends Kid {
       ..markerPosition = markerPosition
       ..markerSymbol = markerSymbol
       .._projectedBand = _projectedBand
-      ..readProperties = readProperties;
+      ..readProperties = readProperties
+      ..unsupportedCss = unsupportedCss;
   }
 
   String? _contentIn(String key, [Map<String, StyleDiff> extra = const {}]) {
@@ -1457,16 +1479,57 @@ class Node extends Kid {
   // Share reads between projected copies. Bulk map copies made during
   // cascade and cache comparisons do not count as CSS consumption.
   Set<String> readProperties = {};
-  String get direction => style['direction'] ?? attrs['dir'] ?? parent?.direction ?? 'ltr';
-  String get writingMode => style['writing-mode'] ?? parent?.writingMode ?? 'horizontal-tb';
-  late final bool _hasLogical = style.keys.any(_logical.containsKey);
-  late final Map<String, String> _resolved = physical(style, direction: direction, writingMode: writingMode);
-  String? operator [](String property) {
-    if (_hasLogical) {
-      if (_resolved.containsKey(property)) readProperties.add(property);
-      return _resolved[property];
+  Set<(String, String)> unsupportedCss = {};
+  String get direction {
+    final dir = (style['direction'] ?? attrs['dir'])?.trim().toLowerCase();
+    if (dir == 'rtl' || dir == 'ltr') return dir!;
+    if (dir == 'auto') return _autoDirection() ?? parent?.direction ?? 'ltr';
+    return parent?.direction ?? 'ltr';
+  }
+
+  static final _strongLetter = RegExp(r'[\p{L}\u200e\u200f]', unicode: true);
+  static final _rtlLetter = RegExp(
+    r'[\u0590-\u08ff\u200f\ufb1d-\ufdff\ufe70-\ufeff\u{10800}-\u{10fff}\u{1e800}-\u{1efff}]',
+    unicode: true,
+  );
+
+  String? _autoDirection() {
+    String? first(String text) {
+      final strong = _strongLetter.firstMatch(text)?[0];
+      return strong == null
+          ? null
+          : _rtlLetter.hasMatch(strong)
+          ? 'rtl'
+          : 'ltr';
     }
-    final value = style[property];
+
+    if (tag == 'input') return first(attrs['value'] ?? control?['value']?.toString() ?? '');
+    for (final child in kids) {
+      if (child is Node &&
+          (child.attrs.containsKey('dir') || const {'bdi', 'script', 'style', 'textarea'}.contains(child.tag))) {
+        continue;
+      }
+      final dir = child is Run ? first(child.text) : (child as Node)._autoDirection();
+      if (dir != null) return dir;
+    }
+    return null;
+  }
+
+  String get writingMode => style['writing-mode'] ?? parent?.writingMode ?? 'horizontal-tb';
+
+  // Hand-written IR may contain logical names in style. Cache only their
+  // mapping, never values: layout resolves ch and injects control sizes later.
+  late final Map<String, String>? _sourceKeys = style.keys.any(_logical.containsKey)
+      ? physical({for (final k in style.keys) k: k}, direction: direction, writingMode: writingMode)
+      : null;
+
+  void setUsedSize(String property, String value) {
+    style[property] = value;
+    _sourceKeys?[property] = property;
+  }
+
+  String? operator [](String property) {
+    final value = style[_sourceKeys?[property] ?? property];
     if (value != null) readProperties.add(property);
     return value;
   }
@@ -1487,6 +1550,8 @@ class Band {
     this.vars,
     this.control,
     this.parts,
+    this.logicalStyle,
+    this.uaProperties,
   ]);
   final int min;
   final int? max;
@@ -1503,10 +1568,12 @@ class Band {
   final Map<String, String?>? attrs, vars;
   final Map<String, Object?>? control;
   final PartDelta? parts;
+  final Map<String, String?>? logicalStyle;
+  final Set<String>? uaProperties;
   Map<String, Object?> toJson() => {
     'min': min,
     'max': max,
-    ...StyleDiff(style, text, svg, attrs, null, vars, control, parts).toJson(),
+    ...StyleDiff(style, text, svg, attrs, null, vars, control, parts, logicalStyle, uaProperties).toJson(),
     if (states.isNotEmpty) 'states': _statesJson(states),
     if (natural case final size?) 'natural': [size.$1, size.$2],
   };
@@ -1518,7 +1585,18 @@ class Band {
 /// What a state key changes on an element (FORMAT v2): style declarations
 /// (`unset` taking one away) and inherited text properties.
 class StyleDiff {
-  const StyleDiff(this.style, this.text, [this.svg, this.attrs, this.content, this.vars, this.control, this.parts]);
+  const StyleDiff(
+    this.style,
+    this.text, [
+    this.svg,
+    this.attrs,
+    this.content,
+    this.vars,
+    this.control,
+    this.parts,
+    this.logicalStyle,
+    this.uaProperties,
+  ]);
   final Map<String, String> style;
   final Map<String, String>? text;
 
@@ -1534,6 +1612,8 @@ class StyleDiff {
   final Map<String, String?>? vars;
   final Map<String, Object?>? control;
   final PartDelta? parts;
+  final Map<String, String?>? logicalStyle;
+  final Set<String>? uaProperties;
   Map<String, Object?> toJson() => {
     'style': style,
     if (text != null) 'text': text,
@@ -1541,6 +1621,8 @@ class StyleDiff {
     if (attrs != null) 'attrs': attrs,
     if (content != null) 'content': content,
     if (vars != null) 'vars': vars,
+    if (logicalStyle != null) 'logicalStyle': logicalStyle,
+    if (uaProperties != null) 'uaProperties': uaProperties!.toList(),
     if (control != null) 'control': control,
     if (parts != null) 'parts': _partsJson(parts!),
   };
@@ -1576,6 +1658,8 @@ Map<String, StyleDiff> _diffs(Object? m) => {
       _changes(e.value['vars']),
       (e.value['control'] as Map?)?.cast<String, Object?>(),
       _partsOf(e.value['parts']),
+      _changes(e.value['logicalStyle']),
+      _uaProperties(e.value['uaProperties']),
     ),
 };
 

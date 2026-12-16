@@ -65,7 +65,11 @@ void Function({bool defer})? _requestPopup(
 /// The two standalone output libraries use the same controls and popup fallback.
 const sharedControlsSource = r'''
 
-bool _dark(BuildContext context) => Theme.of(context).brightness == Brightness.dark;
+bool _dark(BuildContext context) =>
+    Theme.of(context).brightness == Brightness.dark ||
+    MediaQuery.platformBrightnessOf(context) == Brightness.dark;
+Color _ink(BuildContext context, Color? color) =>
+    color ?? DefaultTextStyle.of(context).style.color ?? _foreground(context);
 Color _foreground(BuildContext context) => _dark(context) ? const Color(0xFFF3F6FA) : const Color(0xFF1F1F1F);
 Color _surface(BuildContext context) => _dark(context) ? const Color(0xFF242831) : const Color(0xFFFFFFFF);
 Color _border(BuildContext context) => _dark(context) ? const Color(0xFFA7B0BF) : const Color(0xFF767676);
@@ -411,6 +415,13 @@ class HtmlSelectOption {
   final String label;
   final String value;
   final bool disabled;
+
+  @override
+  bool operator ==(Object other) =>
+      other is HtmlSelectOption && label == other.label && value == other.value && disabled == other.disabled;
+
+  @override
+  int get hashCode => Object.hash(label, value, disabled);
 }
 
 /// Interactive select menu (`<select>`): preserves the exact rest appearance of
@@ -420,9 +431,9 @@ class HtmlSelect extends StatefulWidget {
     super.key,
     required List<Object> options,
     this.onChanged,
-    this.initialIndex = 0,
+    int? initialIndex,
     required this.child,
-  }) : _options = options;
+  }) : _options = options, _initialIndex = initialIndex;
 
   final List<Object> _options;
   final ValueChanged<String>? onChanged;
@@ -431,7 +442,12 @@ class HtmlSelect extends StatefulWidget {
   List<HtmlSelectOption> get options => _options is List<HtmlSelectOption>
       ? _options
       : [for (final o in _options) o is HtmlSelectOption ? o : HtmlSelectOption(label: o as String)];
-  final int initialIndex;
+  final int? _initialIndex;
+  int get initialIndex {
+    if (_initialIndex != null) return _initialIndex;
+    final first = options.indexWhere((o) => !o.disabled);
+    return first < 0 ? 0 : first;
+  }
   final Widget child;
 
   @override
@@ -446,10 +462,20 @@ class _HtmlSelectState extends State<HtmlSelect> {
 
   void Function({bool defer})? _hideRequest;
 
+  bool _sameOptions(HtmlSelect previous) {
+    if (identical(widget._options, previous._options)) return true;
+    final a = previous.options, b = widget.options;
+    if (a.length != b.length) return false;
+    for (var i = 0; i < a.length; i++) {
+      if (a[i] != b[i]) return false;
+    }
+    return true;
+  }
+
   @override
   void didUpdateWidget(HtmlSelect oldWidget) {
     super.didUpdateWidget(oldWidget);
-    if (oldWidget._options != widget._options || oldWidget.initialIndex != widget.initialIndex) {
+    if (!_sameOptions(oldWidget) || oldWidget.initialIndex != widget.initialIndex) {
       _close(defer: true);
       final options = widget.options;
       final previous = oldWidget.options;
@@ -593,7 +619,7 @@ class _HtmlSelectState extends State<HtmlSelect> {
         child: _HtmlSelectScope(
           selectedLabel: label,
           longestLabel: longest,
-          changed: _changed,
+          changed: _changed || (widget._initialIndex == null && _selectedIndex != 0),
           child: widget.child,
         ),
       ),
@@ -688,6 +714,8 @@ class HtmlSelectValue extends StatelessWidget {
   @override
   Widget build(BuildContext context) {
     final scope = context.dependOnInheritedWidgetOfExactType<_HtmlSelectScope>();
+    final ink = _ink(context, style.color);
+    final labelStyle = style.copyWith(color: ink);
     Widget label;
     if (scope == null) {
       label = restChild;
@@ -696,7 +724,7 @@ class HtmlSelectValue extends StatelessWidget {
           ? restChild
           : Text(
               scope.selectedLabel,
-              style: style,
+              style: labelStyle,
               softWrap: false,
               overflow: TextOverflow.ellipsis,
             );
@@ -722,8 +750,8 @@ class HtmlSelectValue extends StatelessWidget {
               ],
             );
     }
+    label = DefaultTextStyle.merge(style: TextStyle(color: ink), child: label);
     if (!showChevron) return label;
-    final chevronColor = style.color ?? _foreground(context);
     return Row(
       mainAxisSize: MainAxisSize.max,
       mainAxisAlignment: MainAxisAlignment.spaceBetween,
@@ -733,7 +761,7 @@ class HtmlSelectValue extends StatelessWidget {
         const SizedBox(width: 8),
         CustomPaint(
           size: const Size(10, 6),
-          painter: _HtmlSelectChevronPainter(chevronColor),
+          painter: _HtmlSelectChevronPainter(ink),
         ),
       ],
     );
@@ -880,7 +908,7 @@ class HtmlDatePickerIcon extends StatelessWidget {
       child: SizedBox(
         width: size,
         height: size,
-        child: CustomPaint(painter: _HtmlDatePickerPainter(color: color ?? _foreground(context))),
+        child: CustomPaint(painter: _HtmlDatePickerPainter(color: _ink(context, color))),
       ),
     );
   }
@@ -937,19 +965,20 @@ class HtmlDateField extends StatelessWidget {
     super.key,
     required this.child,
     required this.icon,
+    this.color,
     this.expand = false,
   });
 
   final Widget child;
   final Widget icon;
+  final Color? color;
   final bool expand;
 
   @override
   Widget build(BuildContext context) {
-    return _HtmlDateLayout(
-      expand: expand,
-      icon: icon,
-      child: ClipRect(child: DefaultTextStyle.merge(style: TextStyle(color: _foreground(context)), child: child)),
+    return DefaultTextStyle.merge(
+      style: TextStyle(color: _ink(context, color)),
+      child: _HtmlDateLayout(expand: expand, icon: icon, child: ClipRect(child: child)),
     );
   }
 }

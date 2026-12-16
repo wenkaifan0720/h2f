@@ -123,16 +123,31 @@ Iterable<EmissionDiagnostic> _diagnostics(Page page) sync* {
     // styles (flex alignment, minimum touch sizes, gaps) never reach layout.
     if (n.tag == 'option' || n.tag == 'optgroup') continue;
     final warned = <String>{};
-    for (final style in [
-      n.style,
-      for (final r in n.ranges) r.style,
-      for (final d in n.states.values) d.style,
+    for (final (property, value) in n.unsupportedCss) {
+      warned.add(property);
+      yield EmissionDiagnostic(
+        nodeId: n.id ?? 'node$i',
+        screenId: page.id,
+        category: 'unsupported_css',
+        property: property,
+        fallback: 'ignored',
+        severity: 'warning',
+        message: 'Unsupported CSS value $property: $value',
+      );
+    }
+    for (final (style, ua) in [
+      (n.style, n.uaProperties),
+      for (final r in n.ranges) (r.style, r.uaProperties ?? n.uaProperties),
+      for (final d in n.states.values) (d.style, d.uaProperties ?? n.uaProperties),
       for (final r in n.ranges)
-        for (final d in r.states.values) d.style,
+        for (final MapEntry(key: key, value: d) in r.states.entries)
+          (d.style, d.uaProperties ?? n.states[key]?.uaProperties ?? r.uaProperties ?? n.uaProperties),
     ]) {
       for (final e in physical(style, direction: n.direction, writingMode: n.writingMode).entries) {
         final k = e.key, v = e.value;
-        if (n.readProperties.contains(k) ||
+        if (ua.contains(k) ||
+            n.readProperties.contains(k) ||
+            (n.tag == 'svg' && const {'overflow', 'overflow-x', 'overflow-y'}.contains(k)) ||
             warned.contains(k) ||
             k.startsWith('--') ||
             const {
@@ -161,6 +176,10 @@ Iterable<EmissionDiagnostic> _diagnostics(Page page) sync* {
               'writing-mode',
               'box-sizing',
               'cursor',
+              'flex-shrink',
+              '-webkit-font-smoothing',
+              '-moz-osx-font-smoothing',
+              'will-change',
               'color-scheme',
               'pointer-events',
               'user-select',
@@ -221,7 +240,6 @@ Iterable<EmissionDiagnostic> _diagnostics(Page page) sync* {
             (k == 'border-image-repeat' && v == 'stretch') ||
             (k == 'opacity' && v == '1') ||
             (k == 'flex-grow' && v == '0') ||
-            (k == 'flex-shrink' && v == '1') ||
             (k == '-webkit-text-stroke' && v.startsWith('0px '))) {
           continue;
         }
@@ -248,6 +266,7 @@ EmittedManifest collectManifest(
   SharedComponents? components,
   ScreenVars? appVars, {
   required bool tokenUsesCssBox,
+  required bool usesResponsiveHelpers,
   required Set<String> modules,
   required Map<String, Set<String>> helpers,
 }) {
@@ -359,6 +378,9 @@ EmittedManifest collectManifest(
     final styleModule = sheet == null ? module : e.stylesRelativePath;
     vars(e.screenVars, styleModule);
     if (sheet != null) {
+      for (final name in sheet._featurePresetNames.values) {
+        declare(styleModule, name, 'helper', constant: true);
+      }
       for (final name in sheet._constByCode.values) {
         style(styleModule, name, sheet.manifestStyles[name], true);
       }
@@ -408,7 +430,7 @@ EmittedManifest collectManifest(
     for (final a in e._animWidgetDefs) {
       final public = promoted[a.cls]?.pubName;
       if (public != null) {
-        bindings.putIfAbsent(public, () => _ComponentSources([]));
+        bindings.putIfAbsent(public, () => _ComponentSources([])).nodes.addAll(a.sources);
       } else {
         final file = e._declarationModules[a.cls];
         if (file == null) continue;
@@ -645,9 +667,19 @@ EmittedManifest collectManifest(
     diagnostics: diagnostics,
     runtimeCapabilities: RuntimeCapabilities(
       usesCssBox: tokenUsesCssBox || components?.importsCssBox == true || emitters.any((e) => e._importsCssBox),
-      // h2f currently bundles local helpers, with no dependency on
-      // package:css_box/runtime.dart (a separate optional library).
-      usesCssBoxRuntime: false,
+      // Host adapters can replace bundled helpers with css_box/runtime.dart.
+      usesCssBoxRuntime:
+          usesResponsiveHelpers ||
+          nav ||
+          forms ||
+          emitters.any(
+            (e) =>
+                e.usesInteractHelper ||
+                e.usesKeyframeDriverHelper ||
+                e.usesFocusStateHelper ||
+                e.usesFocusWithinHelper ||
+                e.usesUnfocusHelper,
+          ),
       usesFormControls: forms,
       usesHtmlRequest: requests,
       usesNavigation: nav,

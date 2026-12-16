@@ -68,7 +68,7 @@ Every converted package includes `h2f_manifest.json` (screen classes, entry/styl
 
 The static reader writes `h2f.page/3`. The Dart decoder accepts majors 1, 2, and 3, legacy numeric `2`, and page fixtures without a header. Other explicit formats raise `FormatException`. Pass `PageResources` to `Page.fromJson` or supply a `resources` object in JSON to use resolved fonts and pictures without ambient font or picture discovery. Picture metadata can supply just `aspectRatio`.
 
-Logical edges stay in the style map until layout resolves inherited `direction` and `writing-mode`. Ranges, states, and range-specific states can change `attrs`, `vars`, `parts`, `control`, and `svg`. A null attribute, variable, or part removes that entry. A changed part replaces its earlier snapshot. Controls and SVGs are complete replacements.
+The reader emits physical edges in `style` for layout consumers and preserves their winning logical declarations in `logicalStyle`. The emitter also accepts hand-written logical edges in `style` and resolves them using inherited `direction` and `writing-mode`. Optional `uaProperties` lists browser defaults so diagnostics can distinguish them from authored CSS. Ranges, states, and range-specific states can change `attrs`, `vars`, `parts`, `control`, and `svg`. A null attribute, variable, or part removes that entry. A changed part replaces its earlier snapshot. Controls and SVGs are complete replacements.
 
 ```dart
 final result = emitPagesDetailed(pages, outputDirectory, const Options(
@@ -79,7 +79,7 @@ final manifestJson = jsonEncode(result.manifest);
 final decisions = checkTargetCapabilities(pages.first, TargetProfile.widgetkit);
 ```
 
-`emitPages` returns the same `Emitted` object shape. Its immutable `h2f.manifest/1` snapshot records icon and picture uses at `preFactor` and `postFactor`, glyphs, fonts, declarations, component parameters, repeat rows, runtime dependencies, screens, and diagnostics. The CLI package inventory in `h2f_manifest.json` retains its existing format. Cross-screen factoring skips controls by default. Set `factorInteractiveComponents: true` when the host can wire the shared controls.
+`emitPages` returns the same `Emitted` object shape. Its immutable `h2f.manifest/1` snapshot records icon and picture uses at `preFactor` and `postFactor`, glyphs, fonts, declarations, component parameters, repeat rows, runtime dependencies, screens, and diagnostics. The `usesCssBoxRuntime` flag covers responsive and theme extensions, interaction helpers, navigation, and form controls, including locally bundled implementations. The CLI package inventory in `h2f_manifest.json` retains its existing format. Cross-screen factoring skips controls by default. Set `factorInteractiveComponents: true` when the host can wire the shared controls.
 
 A `hostSlot` names the host builder and its arguments. A `hostRepeat` can provide a collection, index variable, selection expression, and measurement keys. The host supplies those identifiers in the generated screen's scope. This example calls `shell.tab(context, index: i, itemId: tabs[i].id, selected: selected == i, title: tabs[i].title, onTap: onSelect)` for each index. Legacy `slotExpr` and `slotLoop` remain supported.
 

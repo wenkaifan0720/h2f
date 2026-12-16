@@ -314,9 +314,13 @@ void main() {
     expect(main, contains("disabled: true"));
     expect(main, contains('initialIndex: 1'));
     expect(source, contains('class HtmlSelectOption'));
-    expect(result.manifest.diagnostics.any((d) => d.nodeId == 'plan' && d.property == 'multiple'), isTrue);
+    final multiple = result.manifest.diagnostics.where(
+      (d) => d.property == 'multiple' || d.message.contains('multiple select'),
+    );
+    expect(multiple.single.nodeId, 'plan');
+    expect(multiple.single.property, 'multiple');
     expect(result.manifest.runtimeCapabilities.usesFormControls, isTrue);
-    expect(result.manifest.runtimeCapabilities.usesCssBoxRuntime, isFalse);
+    expect(result.manifest.runtimeCapabilities.usesCssBoxRuntime, isTrue);
     expect(result.manifest.runtimeCapabilities.usesMaterial, isTrue);
     expect(
       result.manifest.declarations.any((d) => d.name == 'HtmlSelectOption' && d.module == 'form_controls.dart'),
@@ -417,6 +421,7 @@ void main() {
     expect(m.glyphs.first.hasFixedColors, isTrue);
     expect(m.fonts.map((f) => f.family), contains('Chart'));
     expect(m.screens.single.hasDarkScheme, isTrue);
+    expect(m.runtimeCapabilities.usesCssBoxRuntime, isTrue);
   });
   test('icon custom property is bound to dual-mode colors', () {
     final p = page(
@@ -516,6 +521,213 @@ void main() {
         status('legacy_slot'),
         profile == TargetProfile.flutter ? CapabilityStatus.supported : CapabilityStatus.rejected,
       );
+    }
+  });
+  test('physical edges and logical metadata round-trip across width and scheme projections', () {
+    final p = page([
+      element(
+        'card',
+        'div',
+        style: {'padding-left': '16px'},
+        extra: {
+          'logicalStyle': {'padding-inline-start': '16px'},
+          'uaProperties': ['display'],
+          'ranges': [
+            {
+              'min': 400,
+              'style': {'padding-left': '22px'},
+              'logicalStyle': {'padding-inline-start': '22px'},
+            },
+          ],
+          'states': {
+            dark: {
+              'style': {'padding-left': '12px'},
+              'logicalStyle': {'padding-inline-start': null},
+              'uaProperties': [],
+            },
+          },
+        },
+      ),
+    ]);
+    final n = Node.fromJson(p.root.toJson(), null).elementKids.single;
+    expect(n.logicalStyle['padding-inline-start'], n.style['padding-left']);
+    expect(n.uaProperties, {'display'});
+    expect(n.ranges.single.logicalStyle!['padding-inline-start'], '22px');
+    expect(n.states[dark]!.logicalStyle, {'padding-inline-start': null});
+    expect(p.atWidth(440).elements.last.logicalStyle['padding-inline-start'], '22px');
+    expect(p.inState(dark).elements.last.logicalStyle, isEmpty);
+    expect(p.inState(dark).elements.last.uaProperties, isEmpty);
+  });
+  test('auto direction under RTL follows the first strong character and inherits for neutral content', () {
+    for (final (label, side) in [('12 שלום', 'right'), ('12 Hello', 'left'), ('!', 'right')]) {
+      final p = page([
+        element(
+          'outer',
+          'div',
+          attrs: {'dir': 'rtl'},
+          kids: [
+            element(
+              'auto',
+              'div',
+              attrs: {'dir': 'auto'},
+              style: {'padding-inline-start': '7px'},
+              kids: [
+                {'text': label},
+              ],
+            ),
+          ],
+        ),
+      ]);
+      expect(p.elements.last['padding-$side'], '7px', reason: label);
+    }
+  });
+  test('logical sides in hand-written IR do not hide injected control dimensions', () {
+    final p = page([
+      for (final kind in ['checkbox', 'radio', 'email', 'textarea', 'range'])
+        element(
+          kind,
+          kind == 'textarea' ? kind : 'input',
+          attrs: {'type': kind},
+          extra: {
+            'control': {'kind': kind},
+          },
+          style: {'margin-inline-start': '5px', 'padding-inline-end': '2px', 'inline-size': 'auto'},
+        ),
+    ]);
+    p.root.style['align-items'] = 'flex-start';
+    for (final n in p.elements.skip(1)) {
+      expect(n['margin-left'], '5px');
+      expect(n['width'], 'auto');
+    }
+    emit([p]);
+    for (final n in p.elements.skip(1)) {
+      expect(n['width'], endsWith('px'), reason: n.id);
+      expect(n['width'], n.style['width'], reason: n.id);
+      if (n.id != 'email') expect(n['height'], endsWith('px'), reason: n.id);
+    }
+  });
+  test('auto focus outlines do not produce extra paint', () {
+    final (e, source) = emit([
+      page([
+        element(
+          'outline',
+          'div',
+          style: {...square, 'outline-width': '1px', 'outline-style': 'auto', 'outline-color': '#aabbcc'},
+        ),
+      ]),
+    ]);
+    expect(source, isNot(contains('0xFFAABBCC')));
+    expect(source, isNot(contains('Positioned.fill(')));
+    expect(e.manifest.runtimeCapabilities.usesCssBoxRuntime, isFalse);
+  });
+  test('host roles, parameters and loop bindings reject reserved and shadowed names', () {
+    void invalid({String role = 'buildRow', Json params = const {}, String item = 'i', String collection = 'rows'}) {
+      expect(
+        () => emit([
+          page([
+            element(
+              'rows',
+              'div',
+              extra: {
+                'hostSlot': {'role': role, 'params': params},
+                'hostRepeat': {'itemVar': item, 'collection': collection},
+              },
+            ),
+          ]),
+        ]),
+        throwsFormatException,
+        reason: '$role $params $item $collection',
+      );
+    }
+
+    for (final word in ['class', 'for', 'switch', 'in', 'return']) {
+      invalid(role: word);
+      invalid(params: {word: true});
+      invalid(item: word);
+      invalid(collection: 'model.$word');
+    }
+    invalid(item: 'context');
+    invalid(params: {'index': 2});
+  });
+  test('currentColor icons read the ambient text color at build time', () {
+    final (emitted, _) = emit([
+      page([
+        element('bell', 'icon', attrs: {'name': 'bell', 'color': 'currentColor'}, style: square),
+      ]),
+    ]);
+    final code = File(emitted.files.first).readAsStringSync();
+    expect(code, contains('Builder('));
+    expect(code, contains('DefaultTextStyle.of(context).style.color'));
+  });
+  test('text run reads, UA defaults and hints stay quiet while dropped clip shapes warn', () {
+    const text = {
+      'text-shadow': '1px 1px 2px red',
+      'font-variant-numeric': 'tabular-nums',
+      'font-feature-settings': '"liga" 0',
+      'font-variation-settings': '"wght" 500',
+    };
+    const shapes = ['circle(50%)', 'ellipse(50% 30%)', 'path("M0 0L10 10Z")'];
+    final p = page([
+      element(
+        'copy',
+        'div',
+        style: {
+          ...text,
+          'flex-shrink': '0',
+          'will-change': 'opacity',
+          '-webkit-font-smoothing': 'antialiased',
+          '-moz-osx-font-smoothing': 'grayscale',
+          'ua-hint': 'on',
+        },
+        extra: {
+          'text': text,
+          'uaProperties': ['ua-hint'],
+        },
+        kids: [
+          {'text': 'Hello'},
+        ],
+      ),
+      element('chart', 'svg', style: {...square, 'overflow': 'hidden'}, extra: {'svg': '<svg/>'}),
+      element(
+        'browser',
+        'div',
+        style: {...square, 'clip-path': 'circle(25%)'},
+        extra: {
+          'uaProperties': ['clip-path'],
+        },
+      ),
+      for (final shape in shapes)
+        element(shape, 'div', style: {...square, 'clip-path': shape, 'background-color': 'red'}),
+    ]);
+    final m = emit([p]).$1.manifest;
+    final warnings = m.diagnostics.where((d) => d.category == 'unsupported_css');
+    expect(warnings.map((d) => d.property), everyElement('clip-path'));
+    expect(warnings.map((d) => d.nodeId), unorderedEquals(shapes));
+    for (final w in warnings) {
+      expect(w.message, contains(w.nodeId));
+      expect(w.fallback, 'ignored');
+    }
+  });
+  test('screen-local font feature constants appear in the declaring styles module', () {
+    final p = page([
+      for (final tabular in [false, true])
+        element(
+          'copy$tabular',
+          'div',
+          extra: {
+            'text': {'letter-spacing': '1px', if (tabular) 'font-variant-numeric': 'tabular-nums'},
+          },
+          kids: [
+            {'text': 'Hello'},
+          ],
+        ),
+    ]);
+    final (e, code) = emit([p], const Options(splitStyles: true));
+    for (final name in ['noLigatures', 'tabularNoLigatures']) {
+      expect(code, contains('const $name ='));
+      final d = e.manifest.declarations.singleWhere((d) => d.name == name);
+      expect(d.module, endsWith('_styles.dart'));
+      expect(d.isConst, isTrue);
     }
   });
 }

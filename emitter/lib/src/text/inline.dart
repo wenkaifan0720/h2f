@@ -1120,6 +1120,21 @@ extension _Inline on Emitter {
   }
 
   Call _styleCall(Map<String, String> t, bool emoji, {Node? node}) {
+    // These values arrive on the computed text run, bypassing Node.[].
+    // Attribute consumption to the closest element that supplied the value.
+    for (final property in const [
+      'text-shadow', 'font-variant-numeric', 'font-variant-ligatures', 'font-variant-caps',
+      'font-feature-settings', 'font-variation-settings', 'font-optical-sizing',
+    ]) {
+      final value = t[property];
+      if (value == null || value == 'normal' || value == 'none' || value == 'auto') continue;
+      for (Node? source = node ?? _useNode; source != null; source = source.parent) {
+        if (source.style.containsKey(property)) {
+          source.readProperties.add(property);
+          break;
+        }
+      }
+    }
     final cssFamily = _family(t['font-family']);
     final size = px(t['font-size']) ?? 16;
     final fluidFs = _fluidFontSize(node, t);

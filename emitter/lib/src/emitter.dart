@@ -460,6 +460,7 @@ class Emitter {
   void lower() {
     for (final n in page.elements) {
       n.readProperties = {};
+      n.unsupportedCss = {};
     }
     final was = (mathViewportWidth, mathViewportHeight);
     mathViewportWidth = page.width;
@@ -975,10 +976,9 @@ class Emitter {
           if (!options.factorInteractiveComponents && d.sources.any((n) => n.controlTags.isNotEmpty)) continue;
           sc.recordDef(page.id, defs[i], nullableStyleNames: nullableStyles);
         }
-        for (final d in animDefs) {
-          if (options.factorInteractiveComponents || page.root.controlTags.isEmpty) {
-            sc.recordDef(page.id, d, nullableStyleNames: nullableStyles);
-          }
+        for (final (i, d) in _animWidgetDefs.indexed) {
+          if (!options.factorInteractiveComponents && d.sources.any((n) => n.controlTags.isNotEmpty)) continue;
+          sc.recordDef(page.id, animDefs[i], nullableStyleNames: nullableStyles);
         }
       } else {
         promotedComponents = sc.promotedFor(page.id);
@@ -2025,17 +2025,34 @@ class Emitter {
   }
 
   // Host bindings are data. Only this backend supplies Flutter call syntax.
+  static const _hostKeywords = {
+    'assert', 'await', 'break', 'case', 'catch', 'class', 'const', 'continue', 'default', 'do', 'else', 'enum',
+    'extends', 'false', 'final', 'finally', 'for', 'if', 'in', 'is', 'new', 'null', 'rethrow', 'return', 'super',
+    'switch', 'this', 'throw', 'true', 'try', 'var', 'void', 'while', 'with', 'yield',
+  };
   static String _binding(String name, {bool identifier = false}) {
-    final valid = identifier ? RegExp(r'^[a-zA-Z_]\w*$') : RegExp(r'^[a-zA-Z_]\w*(?:\.\w+|\[\w+\])*$');
-    if (!valid.hasMatch(name)) throw FormatException('Invalid host reference', name);
+    final valid = identifier
+        ? RegExp(r'^[a-zA-Z_]\w*$')
+        : RegExp(r'^[a-zA-Z_]\w*(?:\.[a-zA-Z_]\w*|\[(?:[a-zA-Z_]\w*|\d+)\])*$');
+    if (!valid.hasMatch(name) ||
+        RegExp(r'[a-zA-Z_]\w*').allMatches(name).any((m) => _hostKeywords.contains(m[0]))) {
+      throw FormatException('Invalid host reference', name);
+    }
     return name;
+  }
+
+  static String _loopIndex(HostRepeat repeat) {
+    final index = _binding(repeat.itemVar, identifier: true);
+    if (index == 'context' || index == '_') throw FormatException('Invalid host loop variable', index);
+    return index;
   }
 
   X _wrapSlotLoop(Node n, X item) {
     if (n.hostRepeat case final repeat?) {
-      final count = repeat.countExpr ?? '${_binding(repeat.collection)}.length';
+      final collection = _binding(repeat.collection);
+      final count = repeat.countExpr ?? '$collection.length';
       return ForX.indexed(
-        _binding(repeat.itemVar, identifier: true),
+        _loopIndex(repeat),
         RegExp(r'^\d+$').hasMatch(count) ? count : _binding(count),
         item,
       );
@@ -2055,7 +2072,7 @@ class Emitter {
     final owner = slot.owner == null ? '' : '${_binding(slot.owner!)}.';
     final args = <String, X>{};
     if (repeat != null) {
-      final index = _binding(repeat.itemVar, identifier: true);
+      final index = _loopIndex(repeat);
       args['index'] = Lit(index, k: false);
       if (repeat.itemId case final id?) args['itemId'] = Lit(_binding(id), k: false);
       if (repeat.selectionPredicate case final predicate?) {
@@ -2066,7 +2083,11 @@ class Emitter {
       if (repeat.measuredBy case final ref?) args['key'] = Lit('${_binding(ref)}[$index]', k: false);
     }
     for (final e in slot.params.entries) {
-      args[_binding(e.key, identifier: true)] = param(e.value);
+      final name = _binding(e.key, identifier: true);
+      if (args.containsKey(name) || (name == 'onTap' && slot.actionId != null)) {
+        throw FormatException('Duplicate host parameter', name);
+      }
+      args[name] = param(e.value);
     }
     if (slot.actionId case final action?) args['onTap'] = Lit(_binding(action), k: false);
     return Call('$owner${_binding(target)}', pos: [const Lit('context', k: false)], named: args, ctorConst: false);
@@ -2497,10 +2518,15 @@ class Emitter {
       }
     }
 
-    if (_polygonClip(n['clip-path']) case final clipper?) {
+    final clipPath = n['clip-path'];
+    if (_polygonClip(clipPath) case final clipper?) {
       drawn = Call('ClipPath', named: {'clipper': clipper, 'child': drawn});
-    } else if (_insetClip(n['clip-path'], drawn) case final clipped?) {
+    } else if (_insetClip(clipPath, drawn) case final clipped?) {
       drawn = clipped;
+    } else if (clipPath != null &&
+        !n.uaProperties.contains('clip-path') &&
+        !const {'none', 'initial', 'unset', 'inherit', ''}.contains(clipPath)) {
+      n.unsupportedCss.add(('clip-path', clipPath));
     }
     if (mask != null && !maskInBackdrop) drawn = _masked(mask, drawn, inBackdrop: blend != null);
 
@@ -2892,9 +2918,6 @@ class Emitter {
     }
 
     if (n.tag == 'select' && !options.referenceOnly && !_isDisabled(n)) {
-      if (n.attrs.containsKey('multiple') || n.control?['multiple'] == true) {
-        stats.gap('multiple select uses single selection');
-      }
       if (_selectOptions(n) case (final opts, final initIdx)) {
         return Call(
           'HtmlSelect',
@@ -2910,7 +2933,7 @@ class Emitter {
                   },
                 ),
             ]),
-            if (initIdx != 0) 'initialIndex': Lit('$initIdx'),
+            if (initIdx != 0 || opts.first.disabled) 'initialIndex': Lit('$initIdx'),
             'child': out,
           },
           ctorConst: false,
@@ -2950,7 +2973,11 @@ class Emitter {
   Call? _slot(Node n) {
     final a = {...n.attrs, ...n.hookAttrs};
     final rawColor = a['color'];
-    final color = _color(rawColor != null && rawColor.contains('var(') ? n.attrs['color'] : rawColor);
+    final resolved = rawColor != null && rawColor.contains('var(') ? n.attrs['color'] : rawColor;
+    final currentColor = n.tag == 'icon' && resolved?.trim().toLowerCase() == 'currentcolor';
+    final color = currentColor
+        ? const Lit('DefaultTextStyle.of(context).style.color ?? const Color(0xFF000000)', k: false)
+        : _color(resolved);
     switch (n.tag) {
       case 'tab-bar':
         usesTabBar = true;
@@ -2965,7 +2992,7 @@ class Emitter {
         final rawSize = a['size'];
         final iconSize = px(rawSize) ?? double.tryParse(rawSize ?? '') ?? 24;
         final iconWeight = double.tryParse(a['weight'] ?? '');
-        return Call(
+        final icon = Call(
           'IconSlot',
           pos: [_assetLiteral(n, a['name'] ?? '')],
           named: {
@@ -2974,6 +3001,8 @@ class Emitter {
             'weight': iconWeight == null || iconWeight == 2 ? null : nx(iconWeight),
           },
         );
+        // Read below any DefaultTextStyle emitted in the same build method.
+        return currentColor ? Call('Builder', named: {'builder': Fn('context', icon)}) : icon;
     }
     return null;
   }
@@ -5270,7 +5299,7 @@ class Emitter {
     final pad = _padding(n), bor = _border(n);
     final border = n['box-sizing'] == 'border-box';
     void set(String p, double content, double extra) {
-      if (auto(p)) n.style[p] = '${fmt(content + (border ? extra : 0))}px';
+      if (auto(p)) n.setUsedSize(p, '${fmt(content + (border ? extra : 0))}px');
     }
 
     final dx = pad.l + pad.r + bor.l + bor.r, dy = pad.t + pad.b + bor.t + bor.b;
@@ -5394,6 +5423,7 @@ class Emitter {
       }
       _animSpecs['anim:$id'] = _AnimSpec(
         animKey: 'anim:$id',
+        source: e,
         ownerName: _so(id),
         ms: ms,
         delay: delay,
@@ -5810,6 +5840,8 @@ class Emitter {
               attrs: old.attrs,
               style: {...old.style, ...frameStyle},
               vars: old.vars,
+              logicalStyle: old.logicalStyle,
+              uaProperties: old.uaProperties,
               text: old.text,
               svg: old.svg,
               parent: old.parent,

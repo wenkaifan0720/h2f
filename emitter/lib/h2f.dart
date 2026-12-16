@@ -402,6 +402,7 @@ Emitted emitPagesDetailed(List<Page> pages, String dir, Options options) {
     sharedComponents,
     sharedVars,
     tokenUsesCssBox: cssBox,
+    usesResponsiveHelpers: needsDark || needsViewport || needsBp,
     modules: modules,
     helpers: {
       paths.tokens: {

@@ -7,7 +7,7 @@ import { fmt, INHERITED, Style, type Winner } from "./computed.ts";
 import { LAYER_NONE, type Decl, type Rule, type Sheets } from "./sheets.ts";
 import { containerQueriesMatch, type QueryContainer } from "./container.ts";
 import { attrValue, nameOf, type Compiled } from "./selectors.ts";
-import { type Element, attr, ownLang, tagOf } from "./parse.ts";
+import { type Element, attr, isElement, isText, ownLang, tagOf } from "./parse.ts";
 import { adapter } from "parse5-htmlparser2-tree-adapter";
 
 export type Origin = "ua" | "attr" | "author";
@@ -391,7 +391,7 @@ function uaValue(v: string): string | null {
   return s;
 }
 
-export type WinnerOut = { style: Record<string, string>; vars: Record<string, string>; unresolved: string[]; cs: Style; readsNonInheritedParent?: boolean };
+export type WinnerOut = { style: Record<string, string>; logicalStyle?: Record<string, string>; uaProperties?: string[]; vars: Record<string, string>; unresolved: string[]; cs: Style; readsNonInheritedParent?: boolean };
 type Best = { authoredName?: string; value: string; rank: number; order: number; origin: Origin; implicit: boolean; computed: boolean; src: string | null; unlisted?: boolean };
 
 /** (CSS Cascade 5) revert and revert-layer, as Blink's StyleCascade resolves them: the cascaded value of an earlier
@@ -579,6 +579,8 @@ export function winners(
   const parentCs = ctx.parent;
   const style: Record<string, string> = {};
   const vars: Record<string, string> = {};
+  const logicalStyle: Record<string, string> = {};
+  const uaProperties: string[] = [];
   let readsNonInheritedParent = allDecls.length > 0;
   const sorted = [...best.entries()].sort((a, b) => a[1].order - b[1].order);
   for (const [lh, w] of sorted) {
@@ -593,14 +595,18 @@ export function winners(
     let v: string;
     if (keyword || w.computed) v = cs.resolved(lh);
     else v = cs.absolutize(w.value, lh === "font-size" ? cs.parentFontSize() : cs.fontSize());
-    // Chrome's computed value names BlinkMacSystemFont system-ui (cs.resolved has it); a value as written keeps it
-    // Cascade against the physical side, then keep the winning logical
-    // spelling for targets that use leading/trailing coordinates.
-    const key = w.authoredName && /^(padding|margin|border|inset)-(inline|block)-/.test(w.authoredName) ? w.authoredName : lh;
-    style[key] = v;
-    if (w.src && !keyword) vars[key] = w.src;
+    // Physical longhands are the layout contract, including for host adapters.
+    // Retain the winning logical spelling separately for directional targets.
+    style[lh] = v;
+    if (w.src && !keyword) vars[lh] = w.src;
+    if (w.authoredName && w.authoredName !== lh) logicalStyle[w.authoredName] = v;
+    if (w.origin === "ua") uaProperties.push(lh);
   }
-  return { style, vars, unresolved, cs, readsNonInheritedParent };
+  return {
+    style, vars, unresolved, cs, readsNonInheritedParent,
+    ...(Object.keys(logicalStyle).length ? { logicalStyle } : {}),
+    ...(uaProperties.length ? { uaProperties: uaProperties.sort() } : {}),
+  };
 }
 
 /** Chrome computes the family name BlinkMacSystemFont as the string "system-ui" (not the generic). */
@@ -635,6 +641,23 @@ const dimension = (v: string): string | null => {
   if (!m) return null;
   return m[2] === "%" ? m[1] + "%" : m[1] + "px";
 };
+// Resolve dir=auto from the first strong character. Nested direction
+// isolates and non-rendered script/style content do not determine the outer direction.
+function autoDirection(el: Element): string | null {
+  const first = (text: string) => {
+    const strong = /[\p{L}\u200e\u200f]/u.exec(text)?.[0];
+    if (!strong) return null;
+    return /[\u0590-\u08ff\u200f\ufb1d-\ufdff\ufe70-\ufeff\u{10800}-\u{10fff}\u{1e800}-\u{1efff}]/u.test(strong) ? "rtl" : "ltr";
+  };
+  if (tagOf(el) === "input") return first(attr(el, "value") ?? "");
+  for (const child of el.children) {
+    if (isElement(child) && (attr(child, "dir") !== null || /^(bdi|script|style|textarea)$/.test(tagOf(child)))) continue;
+    const dir = isText(child) ? first(child.data) : isElement(child) ? autoDirection(child) : null;
+    if (dir) return dir;
+  }
+  return null;
+}
+
 /** The style an element's attributes give (Chrome's attributesStyle), as declarations. */
 export function hintsOf(el: Element, at: string): Decl[] {
   const t = tagOf(el);
@@ -674,6 +697,10 @@ export function hintsOf(el: Element, at: string): Decl[] {
   if (lang !== null) add("-webkit-locale", JSON.stringify(lang));
   const dir = attr(el, "dir");
   if (dir !== null && /^(ltr|rtl)$/i.test(dir.trim())) add("direction", dir.trim().toLowerCase());
+  if (dir?.trim().toLowerCase() === "auto") {
+    const resolved = autoDirection(el);
+    if (resolved) add("direction", resolved);
+  }
   if (t === "font") {
     const c = attr(el, "color"); if (c) add("color", c);
     const f = attr(el, "face"); if (f) add("font-family", f);

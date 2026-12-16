@@ -78,13 +78,13 @@ void main() {
     });
   }
   testWidgets('legacy standalone options and dark default colors', (tester) async {
-    await tester.pumpWidget(MaterialApp(theme:ThemeData.dark(),home:Column(children:[
+    await tester.pumpWidget(MaterialApp(theme:ThemeData.dark(),home:DefaultTextStyle(style:const TextStyle(),child:Column(children:[
       const SizedBox(width:140,height:40,child:standalone.HtmlSelect(options:['Old','New'],child:standalone.HtmlSelectValue(restChild:Text('Old')))),
       const SizedBox.square(dimension:20, child:HtmlCheckbox(checked:false)),
       const SizedBox.square(dimension:20, child:HtmlRadio(selected:false)),
       const SizedBox(width:180,height:20,child:HtmlRangeInput(initialValue:20,paintTrackAtRest:true)),
       const HtmlDateField(icon:HtmlDatePickerIcon(),child:Text('Today')),
-    ])));
+    ]))));
     for(final type in [HtmlCheckbox,HtmlRadio]) {
       final box = tester.widget<DecoratedBox>(find.descendant(of:find.byType(type),matching:find.byType(DecoratedBox)));
       expect((box.decoration as BoxDecoration).color!.computeLuminance(),lessThan(0.3));
@@ -98,5 +98,80 @@ void main() {
     await tester.pumpAndSettle();
     expect(find.text('New').hitTestable(),findsOneWidget);
   });
+  for (final (themeDark, platformDark, inherited, override) in [
+    (false, false, Colors.white, null),
+    (false, false, Colors.white, Colors.green),
+    (false, true, null, null),
+    (true, false, null, null),
+  ]) {
+    testWidgets('date and select ink - theme $themeDark, platform $platformDark, inherited $inherited, override $override', (tester) async {
+      await tester.pumpWidget(MaterialApp(
+        theme: themeDark ? ThemeData.dark() : ThemeData.light(),
+        home: MediaQuery(
+          data: MediaQueryData(size: const Size(800,600), platformBrightness: platformDark ? Brightness.dark : Brightness.light),
+          child: DefaultTextStyle(
+            style: TextStyle(color: inherited),
+            child: Column(children: [
+              HtmlDateField(color: override, icon: const HtmlDatePickerIcon(), child: const Text('Today')),
+              SizedBox(width: 180, height: 40, child: HtmlSelect(
+                options: const ['Choice','Another'],
+                child: HtmlSelectValue(style: TextStyle(color: override), showChevron: true, restChild: const Text('Choice')),
+              )),
+              const SizedBox.square(dimension:20, child:HtmlCheckbox(checked:false)),
+            ]),
+          ),
+        ),
+      ));
+      final expected = override ?? inherited ?? const Color(0xFFF3F6FA);
+      for (final label in ['Today','Choice']) {
+        expect(DefaultTextStyle.of(tester.element(find.text(label))).style.color, expected);
+      }
+      for (final type in [HtmlDatePickerIcon,HtmlSelectValue]) {
+        final dynamic painter = tester.widget<CustomPaint>(
+          find.descendant(of: find.byType(type), matching: find.byType(CustomPaint)).first,
+        ).painter;
+        expect(painter.color, expected);
+      }
+      if (themeDark || platformDark) {
+        final box = tester.widget<DecoratedBox>(find.descendant(of:find.byType(HtmlCheckbox),matching:find.byType(DecoratedBox)));
+        expect((box.decoration as BoxDecoration).color!.computeLuminance(), lessThan(.3));
+        await tester.tap(find.byType(HtmlSelect));
+        await tester.pumpAndSettle();
+        expect(find.byWidgetPredicate((w) => w is DecoratedBox && w.decoration is BoxDecoration &&
+          (w.decoration as BoxDecoration).color == const Color(0xFF1F242D)), findsOneWidget);
+      }
+    });
+  }
+  for (final request in [false, true]) {
+    testWidgets('implicit first enabled option and stable popup on rebuild (request $request)', (tester) async {
+      String? changed;
+      Widget build() {
+        final select = SizedBox(width: 180, height: 40, child: HtmlSelect(
+          options: [
+            HtmlSelectOption(label: 'Locked', disabled: true),
+            HtmlSelectOption(label: 'First'),
+            HtmlSelectOption(label: 'Last', value: 'end'),
+          ],
+          onChanged: (v) => changed = v,
+          child: const HtmlSelectValue(restChild: Text('Locked')),
+        ));
+        final page = Align(alignment: Alignment.topLeft, child: select);
+        return MaterialApp(home: Scaffold(body: request
+            ? HtmlRequestScope(child: page)
+            : standalone.FormOverlay(child: page)));
+      }
+      await tester.pumpWidget(build());
+      expect(find.text('First').hitTestable(), findsOneWidget);
+      await tester.tap(find.byType(HtmlSelect));
+      await tester.pumpAndSettle();
+      expect(find.text('Last'), findsOneWidget);
+      await tester.pumpWidget(build());
+      await tester.pumpAndSettle();
+      await tester.tap(find.text('Last'));
+      await tester.pumpAndSettle();
+      expect(changed, 'end');
+      expect(find.text('Last').hitTestable(), findsOneWidget);
+    });
+  }
 }
 ''';

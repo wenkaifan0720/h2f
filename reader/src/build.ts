@@ -590,7 +590,7 @@ function readOnce(site: Site, opts: ReadOpts, x: OnceOpts = {}, cache?: PageCach
         const value = subst(c.value, (key) => customs.get(key) ?? null);
         return expand(c.name, value ?? "unset").map(([lh]) => physical(lh, wm, rtl));
       }));
-      const style = Object.fromEntries(Object.keys(w.style).sort().filter((k) => mine.has(physical(k, wm, rtl))).map((k) => [k, w.style[k]!]));
+      const style = Object.fromEntries(Object.keys(w.style).sort().filter((k) => mine.has(k)).map((k) => [k, w.style[k]!]));
       if (!Object.keys(style).length) continue;
       const part: any = { style };
       if (name === "file-selector-button") { const t = textOf(w.cs); part.text = Object.fromEntries(PART_TEXT.filter((k) => k in t).map((k) => [k, t[k]])); }
@@ -824,7 +824,7 @@ function readOnce(site: Site, opts: ReadOpts, x: OnceOpts = {}, cache?: PageCach
     const type = cs.get("list-style-type"), image = cs.get("list-style-image");
     if (type === "none" && image === "none") return null;
     const p = pseudoOf(el, "marker")!;
-    const o: any = { id: id + "::marker", tag: "::marker", name: null, attrs: {}, style: p.style, ...(Object.keys(p.vars).length ? { vars: p.vars } : {}), position: cs.get("list-style-position") === "inside" ? "inside" : "outside", children: [], states: {}, ranges: [] };
+    const o: any = { id: id + "::marker", tag: "::marker", name: null, attrs: {}, style: p.style, ...styleMetadata(p), ...(Object.keys(p.vars).length ? { vars: p.vars } : {}), position: cs.get("list-style-position") === "inside" ? "inside" : "outside", children: [], states: {}, ranges: [] };
     if (image !== "none") { const m = /url\(\s*["']?([^"')]+)["']?\s*\)/.exec(image); if (m) o.attrs.src = unPic(m[1]!); }
     else if (/^(disc|circle|square|disclosure-open|disclosure-closed)$/.test(type)) o.symbol = type;
     else o.children = [{ text: counterText(el, type) }];
@@ -898,7 +898,11 @@ function readOnce(site: Site, opts: ReadOpts, x: OnceOpts = {}, cache?: PageCach
     const constrained = Math.max(parseFloat(minimum) || 0, Math.min(height, maximum === "none" ? Infinity : parseFloat(maximum)));
     return Number.isFinite(constrained) ? String(constrained) + "px" : null;
   };
-  type BaseSnap = { vars?: Record<string, string>; control?: any; parts?: any; id: string; tag: string; attrs: Record<string, string>; style: Record<string, string>; text?: Record<string, string>; svg?: string; pseudo?: Record<string, { id: string; tag: string; style: Record<string, string>; text?: Record<string, string>; textAll?: Record<string, string> }>; childEls: Element[] };
+  type BaseSnap = Fields & {
+    id: string; tag: string; attrs: Record<string, string>; style: Record<string, string>; text?: Record<string, string>;
+    pseudo?: Record<string, Fields & { id: string; tag: string; style: Record<string, string>; text?: Record<string, string>; textAll?: Record<string, string> }>;
+    childEls: Element[];
+  };
   const baseSnapByEl = new Map<Element, BaseSnap>();
   const baseProbeCache = new Map<Element, any>();
   const baseSvgTr = new Map<Element, Record<string, string> | null>();
@@ -912,7 +916,7 @@ function readOnce(site: Site, opts: ReadOpts, x: OnceOpts = {}, cache?: PageCach
     const o: any = {
       id: snap.id,
       tag: snap.tag,
-      attrs: snap.attrs, vars: snap.vars, parts: snap.parts, control: snap.control,
+      attrs: snap.attrs, ...styleMetadata(snap), vars: snap.vars, parts: snap.parts, control: snap.control,
       style: snap.style,
       ...(snap.text !== undefined ? { text: snap.text } : {}),
       textAll: textOfState(st),
@@ -928,7 +932,7 @@ function readOnce(site: Site, opts: ReadOpts, x: OnceOpts = {}, cache?: PageCach
       for (const [which, p] of Object.entries(snap.pseudo)) {
         const pw = basePseudoMemo?.get(el)?.get(which);
         const textAll = p.textAll ?? (pw ? textOf(pw.cs) : p.text);
-        pseudo[which] = { id: p.id, tag: p.tag, style: p.style, ...(p.text !== undefined ? { text: p.text } : {}), ...(textAll !== undefined ? { textAll } : {}) };
+        pseudo[which] = { id: p.id, tag: p.tag, style: p.style, ...styleMetadata(p), ...(p.text !== undefined ? { text: p.text } : {}), ...(textAll !== undefined ? { textAll } : {}) };
       }
       o.pseudo = pseudo;
     }
@@ -989,7 +993,7 @@ function readOnce(site: Site, opts: ReadOpts, x: OnceOpts = {}, cache?: PageCach
         if (!natural) msgs.add(where(el), id + ": picture not in the picture store: " + attrs[picAttr]!.slice(0, 120));
       }
     if (tag === "icon") for (const a of ICON_ATTRS) { const v = attr(el, a); if (v !== null) attrs[a] = v; }
-    const out: any = { id, tag, name: attr(el, "layer-name"), attrs, style };
+    const out: any = { id, tag, name: attr(el, "layer-name"), attrs, style, ...styleMetadata(st.w) };
     // Keep references and their labels together before hosts split regions.
     const referencedText = (ids: string) => ids.trim().split(/\s+/).map((id) => {
       const ref = getById(doc, id);
@@ -1058,7 +1062,7 @@ function readOnce(site: Site, opts: ReadOpts, x: OnceOpts = {}, cache?: PageCach
         if (!p) continue;
         const content = pseudoText(p.cs, el, which);
         if (!content || p.cs.get("display") === "none") continue;
-        const o: any = { id: id + "::" + which, tag: "::" + which, name: null, attrs: {}, style: p.style, ...(Object.keys(p.vars).length ? { vars: p.vars } : {}), children: content.text ? [{ text: content.text }] : [], states: {}, ranges: [] };
+        const o: any = { id: id + "::" + which, tag: "::" + which, name: null, attrs: {}, style: p.style, ...styleMetadata(p), ...(Object.keys(p.vars).length ? { vars: p.vars } : {}), children: content.text ? [{ text: content.text }] : [], states: {}, ranges: [] };
         if (content.text.trim()) o.text = textOf(p.cs);
         if (x.allText || probing) o.textAll = textOf(p.cs);
         pseudo[which] = o;
@@ -1066,7 +1070,7 @@ function readOnce(site: Site, opts: ReadOpts, x: OnceOpts = {}, cache?: PageCach
       const itype = (attr(el, "type") ?? "text").toLowerCase();
       if ((tag === "textarea" || (tag === "input" && TEXTUAL_INPUT.has(itype))) && (attr(el, "placeholder") ?? "") !== "") {
         const p = pseudoOf(el, "placeholder")!;
-        pseudo.placeholder = { id: id + "::placeholder", tag: "::placeholder", name: null, attrs: {}, style: p.style, ...(Object.keys(p.vars).length ? { vars: p.vars } : {}), text: textOf(p.cs), children: [{ text: attr(el, "placeholder") }], states: {}, ranges: [] };
+        pseudo.placeholder = { id: id + "::placeholder", tag: "::placeholder", name: null, attrs: {}, style: p.style, ...styleMetadata(p), ...(Object.keys(p.vars).length ? { vars: p.vars } : {}), text: textOf(p.cs), children: [{ text: attr(el, "placeholder") }], states: {}, ranges: [] };
         if (x.allText || probing) pseudo.placeholder.textAll = pseudo.placeholder.text;
       }
       const marker = markerOf(el, id, cs);
@@ -2149,7 +2153,7 @@ function readOnce(site: Site, opts: ReadOpts, x: OnceOpts = {}, cache?: PageCach
       if (o.pseudo) {
         pseudoSnap = {};
         for (const [w, p] of Object.entries(o.pseudo) as [string, any][]) {
-          pseudoSnap[w] = { id: p.id, tag: p.tag, style: p.style, ...(p.text !== undefined ? { text: p.text } : {}), ...(p.textAll !== undefined ? { textAll: p.textAll } : {}) };
+          pseudoSnap[w] = { id: p.id, tag: p.tag, style: p.style, ...styleMetadata(p), ...(p.text !== undefined ? { text: p.text } : {}), ...(p.textAll !== undefined ? { textAll: p.textAll } : {}) };
         }
       }
       const childEls: Element[] = [];
@@ -2157,7 +2161,7 @@ function readOnce(site: Site, opts: ReadOpts, x: OnceOpts = {}, cache?: PageCach
         if (c.id) { const ce = elOf.get(c.id); if (ce) childEls.push(ce); }
       }
       baseSnapByEl.set(el, {
-        id: o.id, tag: o.tag, attrs: o.attrs, style: o.style, vars: o.vars, parts: o.parts, control: o.control,
+        id: o.id, tag: o.tag, attrs: o.attrs, style: o.style, ...styleMetadata(o), vars: o.vars, parts: o.parts, control: o.control,
         ...(o.text !== undefined ? { text: o.text } : {}),
         ...(o.svg !== undefined ? { svg: o.svg } : {}),
         ...(pseudoSnap ? { pseudo: pseudoSnap } : {}),
@@ -2283,13 +2287,18 @@ type Cond = { key: string; owners: OwnerSpec[]; dark: boolean };
 // Attribute and token removals are null. Parts are patched by name and a
 // changed control stores its complete snapshot (including null values).
 type Fields = {
+  logicalStyle?: Record<string, string>; uaProperties?: string[];
   attrs?: Record<string, string>; vars?: Record<string, string>;
   parts?: Record<string, any>; control?: Record<string, any>; svg?: string;
 };
+const styleMetadata = (source: Fields) => ({
+  ...(source.logicalStyle ? { logicalStyle: source.logicalStyle } : {}),
+  ...(source.uaProperties ? { uaProperties: source.uaProperties } : {}),
+});
 type Eff = { style?: Record<string, string>; text?: Record<string, string>; svg?: { svg: string; transition: Record<string, string> | null }; fields?: Fields };
 function fieldDelta(base: Fields, next: Fields) {
   const out: Record<string, any> = {};
-  for (const key of ["attrs", "vars", "parts"] as const) {
+  for (const key of ["attrs", "vars", "parts", "logicalStyle"] as const) {
     const a = base[key] ?? {}, b = next[key] ?? {};
     const d: Record<string, unknown> = {};
     for (const k of Object.keys(b)) {
@@ -2298,12 +2307,15 @@ function fieldDelta(base: Fields, next: Fields) {
     for (const k of Object.keys(a)) if (!(k in b)) d[k] = null;
     if (Object.keys(d).length) out[key] = d;
   }
+  if (base.uaProperties !== next.uaProperties && JSON.stringify(base.uaProperties) !== JSON.stringify(next.uaProperties)) {
+    out.uaProperties = next.uaProperties ?? [];
+  }
   if (JSON.stringify(base.control) !== JSON.stringify(next.control)) out.control = next.control ?? {};
   if (next.svg !== undefined && next.svg !== base.svg) out.svg = next.svg;
   return out;
 }
 function overlayFields(dst: Fields, patch: any) {
-  for (const key of ["attrs", "vars", "parts"] as const) {
+  for (const key of ["attrs", "vars", "parts", "logicalStyle"] as const) {
     if (!patch[key]) continue;
     const values = { ...dst[key] };
     for (const [k, v] of Object.entries(patch[key])) {
@@ -2312,6 +2324,7 @@ function overlayFields(dst: Fields, patch: any) {
     }
     dst[key] = values;
   }
+  if (patch.uaProperties !== undefined) dst.uaProperties = patch.uaProperties;
   if (patch.svg !== undefined) dst.svg = patch.svg;
   if (patch.control !== undefined) dst.control = patch.control;
 }
@@ -2435,7 +2448,7 @@ function pageStates(site: Site, opts: ReadOpts, base: Once, index: Map<string, a
   const layered = (id: string, cond: Cond) => {
     const node = index.get(id);
     const st = node.states ?? {};
-    const fields: Fields = { attrs: node.attrs, control: node.control, parts: node.parts, vars: node.vars, svg: node.svg };
+    const fields: Fields = { logicalStyle: node.logicalStyle, uaProperties: node.uaProperties, attrs: node.attrs, control: node.control, parts: node.parts, vars: node.vars, svg: node.svg };
     const style: Record<string, string> = { ...(node.style ?? {}) };
     const text: Record<string, string> | undefined = node.text ? { ...node.text } : undefined;
     const add = (k: string) => { const e = k === cond.key ? null : st[k]; if (!e) return; overlayFields(fields, e); overlay(style, e.style); if (text) overlay(text, e.text); };
@@ -2676,7 +2689,7 @@ function layerKeys(states: Record<string, unknown> | undefined, key: string): st
  *  base, each range entry holding w, then the entries the key layers, each followed by the same key's entry in those
  *  ranges; last a range's entry for the key itself when the layering did not use it. */
 function composeAt(el: any, w: number, key: string) {
-  const fields: Fields = { attrs: el.attrs, control: el.control, parts: el.parts, vars: el.vars, svg: el.svg };
+  const fields: Fields = { logicalStyle: el.logicalStyle, uaProperties: el.uaProperties, attrs: el.attrs, control: el.control, parts: el.parts, vars: el.vars, svg: el.svg };
   const style: Record<string, string> = { ...(el.style ?? {}) };
   let text: Record<string, string> | undefined = el.text ? { ...el.text } : undefined;
   const rs = (el.ranges ?? []).filter((r: any) => w >= r.min && (r.max === null || w <= r.max));
