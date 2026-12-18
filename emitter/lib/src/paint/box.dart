@@ -221,8 +221,8 @@ extension _BoxPaint on Emitter {
         return v != null && v >= 100;
       }
       final l = parseLen(raw);
-      if (l == null || l.keyword != null || l.share != null) return false;
-      return l.vh >= 100 && l.px >= 0;
+      if (l == null || l.keyword != null || l.share != null || l.dart != null) return false;
+      return l.vh >= 1.0 && l.vw >= 0 && l.px >= 0;
     }
 
     List<String> all(Node n, String k, String initial) =>
@@ -296,14 +296,51 @@ extension _BoxPaint on Emitter {
     // sets `background-attachment: fixed` on every image layer AND is proven to
     // cover the full viewport with no intervening opaque `body` paint, lift its
     // fixed background onto the viewport canvas behind `SingleChildScrollView`.
+    bool autoOrUnset(String k, Node n) {
+      final v = n[k];
+      return v == null || v == 'auto';
+    }
+
+    bool noneOrUnset(String k, Node n) {
+      final v = n[k];
+      return v == null || v == 'none';
+    }
+
+    bool unconstrainedAncestor(Node n) =>
+        const {'block', 'flow-root'}.contains(_display(n)) &&
+        autoOrUnset('width', n) &&
+        autoOrUnset('height', n) &&
+        noneOrUnset('max-width', n) &&
+        noneOrUnset('max-height', n) &&
+        !_changes(n, 'display') &&
+        !_changes(n, 'width') &&
+        !_changes(n, 'height') &&
+        !_changes(n, 'max-width') &&
+        !_changes(n, 'max-height') &&
+        !_changes(n, 'margin-top') &&
+        !_changes(n, 'margin-right') &&
+        !_changes(n, 'margin-bottom') &&
+        !_changes(n, 'margin-left') &&
+        !_changes(n, 'padding-top') &&
+        !_changes(n, 'padding-right') &&
+        !_changes(n, 'padding-bottom') &&
+        !_changes(n, 'padding-left') &&
+        unstyledBox(n, checkPadding: true);
+
     if (root.tag != 'html') return;
-    if (!['width', 'height'].every((k) => none(k, root)) || !unstyledBox(root, checkPadding: true)) return;
+    if (!unconstrainedAncestor(root)) return;
     final body = root.elementKids.where((k) => k.tag == 'body').firstOrNull;
-    if (body == null || !['width', 'height'].every((k) => none(k, body)) || !unstyledBox(body, checkPadding: true)) {
+    if (body == null || !unconstrainedAncestor(body)) return;
+    if (_hasLayers(root) ||
+        _changes(root, 'background-image') ||
+        _hasLayers(body) ||
+        _changes(body, 'background-image') ||
+        _changes(root, 'background-color') ||
+        _changes(body, 'background-color')) {
       return;
     }
     final baseColorSrc = _canvasSource(layers: false);
-    final bodyPaintsBg = (cssColor(body['background-color']) ?? 0) >>> 24 != 0 || _changes(body, 'background-color');
+    final bodyPaintsBg = (cssColor(body['background-color']) ?? 0) >>> 24 != 0;
     if (bodyPaintsBg && !identical(body, baseColorSrc)) return;
     if (baseColorSrc != null && !canSuppressBgOnCanvas(baseColorSrc)) return;
     final inFlow = <Node>[];
@@ -317,7 +354,7 @@ extension _BoxPaint on Emitter {
     if (!const {'block', 'flow-root', 'flex', 'grid'}.contains(_display(shell))) return;
     final sw = shell['width'];
     if (sw != null && sw != 'auto' && sw != '100%' && sw != '100vw') return;
-    if ((shell['max-width'] ?? 'none') != 'none' || (shell['max-height'] ?? 'none') != 'none') return;
+    if (!noneOrUnset('max-width', shell) || !noneOrUnset('max-height', shell)) return;
     final sh = shell['height'];
     if (sh != null && sh != 'auto' && !fillsViewportHeight(sh)) return;
     if (!fillsViewportHeight(shell['min-height']) && !fillsViewportHeight(sh)) return;
@@ -332,10 +369,16 @@ extension _BoxPaint on Emitter {
       hasVisibleLayer = true;
     }
     if (!hasVisibleLayer) return;
-    if (_changes(shell, 'background-attachment') ||
+    if (_changes(shell, 'display') ||
+        _changes(shell, 'background-attachment') ||
         _changes(shell, 'background-clip') ||
         _changes(shell, 'border-top-left-radius') ||
-        _changes(shell, 'transform')) {
+        _changes(shell, 'transform') ||
+        _changes(shell, 'width') ||
+        _changes(shell, 'max-width') ||
+        _changes(shell, 'height') ||
+        _changes(shell, 'min-height') ||
+        _changes(shell, 'max-height')) {
       return;
     }
     _canvasLayers[this] = shell;

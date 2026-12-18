@@ -620,10 +620,123 @@ void main() {
         },
       ],
     }, id: 'hover_fixed_shell', stateIndex: {'e2:hover': ['e2']}, sourceShapeOnly: true);
-    expect(hoverCode, contains('0xFF0A141E'));
-    // When e2:hover changes background-image to none, the outer canvas gradient must NOT stay unconditional.
-    expect(hoverCode, contains('LinearGradient('));
-    expect(hoverCode, contains('MouseRegion('));
+    final hScroll = hoverCode.indexOf('SingleChildScrollView(');
+    final canvasPart = hoverCode.substring(0, hScroll);
+    expect(canvasPart, contains('ListenableBuilder('));
+    // When e2:hover changes background-image to none, the outer canvas gradient must be removed under hover.
+    expect(
+      canvasPart,
+      contains('_divHovered.value ? const BoxDecoration() : const BoxDecoration(gradient: LinearGradient('),
+    );
+    expect(hoverCode.substring(hScroll), contains('0xFF0A141E'));
+    expect(hoverCode.substring(hScroll), contains('MouseRegion('));
+
+    // (e) html solid bg + body background-image layer + 100vh fixed shell must NOT lift shell behind body's layer.
+    final bodyLayerCode = _emitCode({
+      'id': 'e0',
+      'tag': 'html',
+      'style': {'display': 'block', 'background-color': 'rgb(255, 255, 255)'},
+      'children': [
+        {
+          'id': 'e1',
+          'tag': 'body',
+          'style': {
+            'display': 'block',
+            'margin-top': '0px',
+            'margin-right': '0px',
+            'margin-bottom': '0px',
+            'margin-left': '0px',
+            'background-image': 'linear-gradient(180deg, rgb(0, 0, 0), rgb(0, 0, 0))',
+          },
+          'children': [
+            {
+              'id': 'e2',
+              'tag': 'div',
+              'style': {
+                'display': 'block',
+                'min-height': '100vh',
+                'background-image': 'linear-gradient(180deg, rgb(255, 0, 0), rgb(0, 0, 255))',
+                'background-attachment': 'fixed',
+              },
+              'children': [
+                {'text': 'Body layer'},
+              ],
+            },
+          ],
+        },
+      ],
+    }, id: 'html_bg_body_layer_shell');
+    final blScroll = bodyLayerCode.indexOf('SingleChildScrollView(');
+    expect(bodyLayerCode.substring(0, blScroll), isNot(contains('LinearGradient(')));
+    expect(bodyLayerCode.substring(blScroll), contains('cff0000'));
+    expect(bodyLayerCode.substring(blScroll), contains('c000000'));
+
+    // (f) Constrained body max-width must NOT lift auto-width fixed shell onto the full viewport canvas.
+    final bodyMaxWidthCode = _emitCode({
+      'id': 'e0',
+      'tag': 'html',
+      'style': {'display': 'block'},
+      'children': [
+        {
+          'id': 'e1',
+          'tag': 'body',
+          'style': {
+            'display': 'block',
+            'margin-top': '0px',
+            'margin-right': '0px',
+            'margin-bottom': '0px',
+            'margin-left': '0px',
+            'max-width': '320px',
+          },
+          'children': [
+            {
+              'id': 'e2',
+              'tag': 'div',
+              'style': {
+                'display': 'block',
+                'min-height': '100vh',
+                'background-image': 'linear-gradient(180deg, rgb(20, 25, 69), rgb(56, 117, 136))',
+                'background-attachment': 'fixed',
+              },
+              'children': [
+                {'text': 'Narrow body'},
+              ],
+            },
+          ],
+        },
+      ],
+    }, id: 'body_max_width_shell', width: 900, height: 600);
+    expect(bodyMaxWidthCode.indexOf('LinearGradient('), greaterThan(bodyMaxWidthCode.indexOf('SingleChildScrollView(')));
+
+    // (g) calc(100vh + 1px) fills the viewport height (Len.vh is fractional, 1.0 == 100vh) and lifts onto canvas.
+    final calcVhCode = _emitCode({
+      'id': 'e0',
+      'tag': 'html',
+      'style': {'display': 'block'},
+      'children': [
+        {
+          'id': 'e1',
+          'tag': 'body',
+          'style': {'display': 'block', 'margin-top': '0px', 'margin-right': '0px', 'margin-bottom': '0px', 'margin-left': '0px'},
+          'children': [
+            {
+              'id': 'e2',
+              'tag': 'div',
+              'style': {
+                'display': 'block',
+                'min-height': 'calc(100vh + 1px)',
+                'background-image': 'linear-gradient(180deg, rgb(20, 25, 69), rgb(56, 117, 136))',
+                'background-attachment': 'fixed',
+              },
+              'children': [
+                {'text': 'Calc vh shell'},
+              ],
+            },
+          ],
+        },
+      ],
+    }, id: 'calc_100vh_shell');
+    expect(calcVhCode.indexOf('LinearGradient('), lessThan(calcVhCode.indexOf('SingleChildScrollView(')));
   });
 
   test('P2 #6 & #7: nested SVG inside defs stays balanced, applies transform before translate, clips viewport, and preserves stroke-dasharray="none" under dashed <g>', () {
