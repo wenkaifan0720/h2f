@@ -394,48 +394,29 @@ List<Face> _withSystemFaces(List<Face> fonts, Object? root) {
 
   walk(root);
   final out = [...fonts];
-  const chromeSystemUi = {'system-ui', 'blinkmacsystemfont'};
+  const chromeQuotedSystemUi = {'system-ui', 'blinkmacsystemfont'};
   for (final list in lists) {
-    final names = [for (final s in list.split(',')) s.trim().replaceAll('"', '').replaceAll("'", '')];
-    var resolved = false;
-    for (final name in names) {
+    for (final (:name, :quoted) in parseFontFamilyList(list)) {
       final lo = name.toLowerCase();
-      if (have.contains(lo)) {
-        resolved = true;
-        break;
-      }
-      final alias = genericFontAliases[lo];
-      if (alias != null && have.contains(alias.toLowerCase())) {
-        resolved = true;
-        break;
-      }
-      if (chromeSystemUi.contains(lo)) {
-        final faces = systemFaces[lo];
-        if (faces != null && File('$systemFontsDir/${faces.first.$1}').existsSync()) {
-          final canonical = alias ?? name;
-          have.add(lo);
-          have.add(canonical.toLowerCase());
-          for (final (file, weight, style) in faces) {
-            if (File('$systemFontsDir/$file').existsSync()) {
-              out.add(Face.system(canonical, '$systemFontsDir/$file', weight, style));
-            }
+      // CSS Fonts 4 §5.2: unquoted generic keywords (other than BlinkMacSystemFont)
+      // never match author @font-face declarations.
+      final isGeneric = !quoted && genericFontAliases.containsKey(lo) && lo != 'blinkmacsystemfont';
+      if (!isGeneric && have.contains(lo)) break;
+      final allowAlias = !quoted || chromeQuotedSystemUi.contains(lo);
+      final alias = allowAlias ? genericFontAliases[lo] : null;
+      if (alias != null && have.contains(alias.toLowerCase())) break;
+      final allowSystem = allowAlias || !genericFontAliases.containsKey(lo);
+      final faces = allowSystem ? systemFaces[lo] : null;
+      if (faces != null && File('$systemFontsDir/${faces.first.$1}').existsSync()) {
+        final canonical = alias ?? name;
+        have.add(canonical.toLowerCase());
+        for (final (file, weight, style) in faces) {
+          if (File('$systemFontsDir/$file').existsSync()) {
+            out.add(Face.system(canonical, '$systemFontsDir/$file', weight, style));
           }
-          resolved = true;
-          break;
         }
+        break;
       }
-    }
-    if (resolved) continue;
-    for (final name in names) {
-      final faces = systemFaces[name.toLowerCase()];
-      if (faces == null || !File('$systemFontsDir/${faces.first.$1}').existsSync()) continue;
-      have.add(name.toLowerCase());
-      for (final (file, weight, style) in faces) {
-        if (File('$systemFontsDir/$file').existsSync()) {
-          out.add(Face.system(name, '$systemFontsDir/$file', weight, style));
-        }
-      }
-      break;
     }
   }
   return out;

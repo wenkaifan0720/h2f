@@ -4,6 +4,7 @@ import 'dart:typed_data';
 
 import 'package:h2f/h2f.dart';
 import 'package:h2f/src/css/length.dart';
+import 'package:h2f/src/fonts.dart';
 import 'package:test/test.dart';
 
 void main() {
@@ -663,6 +664,374 @@ export default function Home(_p: SettingsProps) { return <Tile />; }
       expect(dart, isNot(contains("fontFamily: 'Inter'")));
       expect(dart, isNot(contains("fontFamily: '-apple-system'")));
       expect(dart, isNot(contains("fontFamily: 'system-ui'")));
+    } finally {
+      tmp.deleteSync(recursive: true);
+    }
+  });
+
+  test('system-ui on one element does not contaminate sibling -apple-system or ui-sans-serif lists', () {
+    final tmp = Directory.systemTemp.createTempSync('h2f_sysui_iso_');
+    try {
+      final sfFile = File('${tmp.path}/MockSF.ttf')..writeAsBytesSync(List.filled(64, 1));
+      final arialFile = File('${tmp.path}/MockArial.ttf')..writeAsBytesSync(List.filled(64, 2));
+      final page = Page.fromJson({
+        'viewport': {'width': 390, 'height': 844},
+        'fonts': [
+          {'family': '.SF NS', 'file': sfFile.path, 'weight': '400', 'style': 'normal'},
+          {'family': 'Arial', 'file': arialFile.path, 'weight': '400', 'style': 'normal'},
+        ],
+        'root': {
+          'id': 'e0',
+          'tag': 'div',
+          'attrs': <String, String>{},
+          'style': {'display': 'block'},
+          'children': [
+            {
+              'id': 'sys_el',
+              'tag': 'p',
+              'attrs': <String, String>{},
+              'style': {'display': 'block'},
+              'text': {'font-family': 'system-ui, Arial', 'font-size': '16px', 'font-weight': '400'},
+              'children': [
+                {'text': 'SystemUiText'},
+              ],
+            },
+            {
+              'id': 'apple_el',
+              'tag': 'p',
+              'attrs': <String, String>{},
+              'style': {'display': 'block'},
+              'text': {'font-family': '-apple-system, Arial', 'font-size': '18px', 'font-weight': '400'},
+              'children': [
+                {'text': 'AppleFallbackText'},
+              ],
+            },
+            {
+              'id': 'uisans_el',
+              'tag': 'p',
+              'attrs': <String, String>{},
+              'style': {'display': 'block'},
+              'text': {'font-family': 'ui-sans-serif, Arial', 'font-size': '20px', 'font-weight': '400'},
+              'children': [
+                {'text': 'UiSansFallbackText'},
+              ],
+            },
+          ],
+        },
+      }, id: 'sysui_iso');
+
+      final dart = (Emitter(page, Tokens(), options: const Options(plain: true, keys: false))..lower()).render();
+      // `system-ui` resolves to `.SF NS`, while `-apple-system, Arial` and
+      // `ui-sans-serif, Arial` skip those non-Chrome keywords and keep `Arial`.
+      expect(dart, contains("fontFamily: '.SF NS'"));
+      expect(dart, contains("fontFamily: 'Arial'"));
+      expect(RegExp(r"fontFamily:\s*'Arial'").allMatches(dart).length, greaterThanOrEqualTo(1));
+      // Ensure AppleFallbackText and UiSansFallbackText are styled with Arial, not .SF NS.
+      final appleIdx = dart.indexOf('AppleFallbackText');
+      final uiSansIdx = dart.indexOf('UiSansFallbackText');
+      expect(appleIdx, greaterThan(-1));
+      expect(uiSansIdx, greaterThan(-1));
+      // Neither 18px nor 20px token should use .SF NS.
+      expect(dart, isNot(contains("fontFamily: '.SF NS', fontSize: 18")));
+      expect(dart, isNot(contains("fontFamily: '.SF NS', fontSize: 20")));
+    } finally {
+      tmp.deleteSync(recursive: true);
+    }
+  });
+
+  test('quoted "system-ui" honors author @font-face while unquoted system-ui stays generic', () {
+    final tmp = Directory.systemTemp.createTempSync('h2f_quoted_sysui_');
+    try {
+      final authorFile = File('${tmp.path}/AuthorSystemUi.ttf')..writeAsBytesSync(List.filled(64, 3));
+      final sfFile = File('${tmp.path}/MockSF.ttf')..writeAsBytesSync(List.filled(64, 4));
+      final page = Page.fromJson({
+        'viewport': {'width': 390, 'height': 844},
+        'fonts': [
+          {'family': 'system-ui', 'file': authorFile.path, 'weight': '400', 'style': 'normal'},
+          {'family': '.SF NS', 'file': sfFile.path, 'weight': '400', 'style': 'normal'},
+        ],
+        'root': {
+          'id': 'e0',
+          'tag': 'div',
+          'attrs': <String, String>{},
+          'style': {'display': 'block'},
+          'children': [
+            {
+              'id': 'quoted_el',
+              'tag': 'p',
+              'attrs': <String, String>{},
+              'style': {'display': 'block'},
+              'text': {'font-family': '"system-ui", Arial', 'font-size': '16px', 'font-weight': '400'},
+              'children': [
+                {'text': 'AuthorFace'},
+              ],
+            },
+            {
+              'id': 'generic_el',
+              'tag': 'p',
+              'attrs': <String, String>{},
+              'style': {'display': 'block'},
+              'text': {'font-family': 'system-ui, Arial', 'font-size': '18px', 'font-weight': '400'},
+              'children': [
+                {'text': 'GenericFace'},
+              ],
+            },
+          ],
+        },
+      }, id: 'quoted_sysui');
+
+      final dart = (Emitter(page, Tokens(), options: const Options(plain: true, keys: false))..lower()).render();
+      expect(dart, contains("fontFamily: 'system-ui'"));
+      expect(dart, contains("fontFamily: '.SF NS'"));
+    } finally {
+      tmp.deleteSync(recursive: true);
+    }
+  });
+
+  test('unbundled macOS SFNS.ttf applies AAT trak only in referenceOnly mode, not production', () {
+    if (!File('/System/Library/Fonts/SFNS.ttf').existsSync()) return;
+    final page = Page.fromJson({
+      'viewport': {'width': 390, 'height': 844},
+      'root': {
+        'id': 'e0',
+        'tag': 'p',
+        'attrs': <String, String>{},
+        'style': {'display': 'block'},
+        'text': {'font-family': 'system-ui, sans-serif', 'font-size': '15px', 'font-weight': '400'},
+        'children': [
+          {'text': 'System UI text'},
+        ],
+      },
+    }, id: 'sfns_prod_vs_ref');
+
+    final prod = (Emitter(page, Tokens(), options: const Options(referenceOnly: false))..lower()).render();
+    final ref = (Emitter(page, Tokens(), options: const Options(referenceOnly: true))..lower()).render();
+    expect(prod, isNot(contains('letterSpacing:')));
+    expect(ref, contains('letterSpacing: -0.2344'));
+  });
+
+  test('earlier installed system family is not skipped when a later fallback is already loaded', () {
+    if (!File('/System/Library/Fonts/Helvetica.ttc').existsSync()) return;
+    final tmp = Directory.systemTemp.createTempSync('h2f_sys_order_');
+    try {
+      final arialFile = File('${tmp.path}/Arial.ttf')..writeAsBytesSync(List.filled(64, 5));
+      final page = Page.fromJson({
+        'viewport': {'width': 390, 'height': 844},
+        'fonts': [
+          {'family': 'Arial', 'file': arialFile.path, 'weight': '400', 'style': 'normal'},
+        ],
+        'root': {
+          'id': 'e0',
+          'tag': 'p',
+          'attrs': <String, String>{},
+          'style': {'display': 'block'},
+          'text': {'font-family': 'Helvetica, Arial', 'font-size': '16px', 'font-weight': '700'},
+          'children': [
+            {'text': 'Bold Helvetica'},
+          ],
+        },
+      }, id: 'sys_order');
+
+      expect(page.fonts.any((f) => f.loadFamily == 'Helvetica'), isTrue);
+      final dart = (Emitter(page, Tokens())..lower()).render();
+      expect(dart, contains("fontFamily: 'Helvetica'"));
+    } finally {
+      tmp.deleteSync(recursive: true);
+    }
+  });
+
+  test('fluid clamp() font-size does not freeze base-size AAT trak offset', () {
+    Uint8List makeTrackedFont() {
+      const headOff = 44, headLen = 54, trakOff = 100, trakLen = 40;
+      final b = ByteData(trakOff + trakLen);
+      b.setUint32(0, 0x00010000);
+      b.setUint16(4, 2);
+      b.setUint32(12, 0x68656164);
+      b.setUint32(20, headOff);
+      b.setUint32(24, headLen);
+      b.setUint32(28, 0x7472616B);
+      b.setUint32(36, trakOff);
+      b.setUint32(40, trakLen);
+      b.setUint16(headOff + 18, 2048);
+      b.setUint32(trakOff, 0x00010000);
+      b.setUint16(trakOff + 6, 12);
+      b.setUint16(trakOff + 12, 1);
+      b.setUint16(trakOff + 14, 2);
+      b.setUint32(trakOff + 16, 28);
+      b.setInt32(trakOff + 20, 0);
+      b.setUint16(trakOff + 26, 36);
+      b.setInt32(trakOff + 28, 15 * 65536);
+      b.setInt32(trakOff + 32, 32 * 65536);
+      b.setInt16(trakOff + 36, -32);
+      b.setInt16(trakOff + 38, 26);
+      return b.buffer.asUint8List();
+    }
+
+    final tmp = Directory.systemTemp.createTempSync('h2f_fluid_trak_');
+    try {
+      final fontFile = File('${tmp.path}/fluid_tracked.ttf')..writeAsBytesSync(makeTrackedFont());
+      final page = Page.fromJson({
+        'viewport': {'width': 390, 'height': 844},
+        'fonts': [
+          {'family': 'TrackedFont', 'file': fontFile.path, 'weight': '400', 'style': 'normal'},
+        ],
+        'root': {
+          'id': 'e0',
+          'tag': 'div',
+          'attrs': <String, String>{},
+          'style': {'display': 'block'},
+          'children': [
+            {
+              'id': 'body',
+              'tag': 'p',
+              'attrs': <String, String>{},
+              'style': {'display': 'block'},
+              'text': {'font-family': 'TrackedFont', 'font-size': '15px', 'font-weight': '400'},
+              'children': [
+                {'text': 'Body'},
+              ],
+            },
+            {
+              'id': 'fluid_plain',
+              'tag': 'h2',
+              'attrs': <String, String>{},
+              'style': {'display': 'block', 'font-size': 'clamp(15px, 4vw, 32px)'},
+              'text': {'font-family': 'TrackedFont', 'font-size': '15.6px', 'font-weight': '600'},
+              'children': [
+                {'text': 'Fluid Plain'},
+              ],
+            },
+            {
+              'id': 'fluid_ls',
+              'tag': 'h1',
+              'attrs': <String, String>{},
+              'style': {'display': 'block', 'font-size': 'clamp(15px, 4vw, 32px)'},
+              'text': {
+                'font-family': 'TrackedFont',
+                'font-size': '15.6px',
+                'font-weight': '600',
+                'letter-spacing': '-0.312px',
+              },
+              'ranges': [
+                {
+                  'min': 800,
+                  'text': {
+                    'font-family': 'TrackedFont',
+                    'font-size': '32px',
+                    'font-weight': '600',
+                    'letter-spacing': '-0.64px',
+                  },
+                },
+              ],
+              'children': [
+                {'text': 'Fluid Ratio'},
+              ],
+            },
+          ],
+        },
+      }, id: 'fluid_trak');
+
+      final dart = (Emitter(page, Tokens())..lower()).render();
+      // Fixed body keeps its exact 15px tracking (-0.2344).
+      expect(dart, contains('letterSpacing: -0.2344'));
+      // Fluid plain resets tracking to 0 instead of inheriting or freezing -0.2282.
+      expect(dart, contains("Text('Fluid Plain', style: TextStyle(fontSize: (width * 0.04).clamp(15, 32).toDouble(), letterSpacing: 0"));
+      // Fluid em letter-spacing keeps pure ratio without freezing base-size trak scalar.
+      expect(dart, contains('letterSpacing: ((width * 0.04).clamp(15, 32).toDouble() * -0.02)'));
+      expect(dart, isNot(contains('- 0.2282')));
+    } finally {
+      tmp.deleteSync(recursive: true);
+    }
+  });
+
+  test('fontTracking validates bounds, upem range, track 0.0 interpolation, unsorted stops, and missing files', () {
+    final tmp = Directory.systemTemp.createTempSync('h2f_trak_hardening_');
+    try {
+      // 1. Missing file must return 0 and not permanently poison the cache once created.
+      final latePath = '${tmp.path}/late.ttf';
+      expect(fontTracking(latePath, 16), 0.0);
+
+      Uint8List makeTable({
+        int upem = 2048,
+        int? overrideTrakLen,
+        List<(double, List<int>)> tracks = const [(0.0, [-32, 26])],
+        List<double> sizes = const [15.0, 32.0],
+      }) {
+        const headOff = 44, headLen = 54, trakOff = 100;
+        final nTracks = tracks.length;
+        final nSizes = sizes.length;
+        final sizeTableOff = 12 + 8 + nTracks * 8;
+        final valuesStart = sizeTableOff + nSizes * 4;
+        final naturalTrakLen = valuesStart + nTracks * nSizes * 2;
+        final b = ByteData(trakOff + naturalTrakLen);
+        b.setUint32(0, 0x00010000);
+        b.setUint16(4, 2);
+        b.setUint32(12, 0x68656164);
+        b.setUint32(20, headOff);
+        b.setUint32(24, headLen);
+        b.setUint32(28, 0x7472616B);
+        b.setUint32(36, trakOff);
+        b.setUint32(40, overrideTrakLen ?? naturalTrakLen);
+        b.setUint16(headOff + 18, upem);
+        b.setUint32(trakOff, 0x00010000);
+        b.setUint16(trakOff + 6, 12);
+        b.setUint16(trakOff + 12, nTracks);
+        b.setUint16(trakOff + 14, nSizes);
+        b.setUint32(trakOff + 16, sizeTableOff);
+        for (var t = 0; t < nTracks; t++) {
+          final valOff = valuesStart + t * nSizes * 2;
+          b.setInt32(trakOff + 20 + t * 8, (tracks[t].$1 * 65536).round());
+          b.setUint16(trakOff + 20 + t * 8 + 6, valOff);
+          for (var s = 0; s < nSizes; s++) {
+            b.setInt16(trakOff + valOff + s * 2, tracks[t].$2[s]);
+          }
+        }
+        for (var s = 0; s < nSizes; s++) {
+          b.setInt32(trakOff + sizeTableOff + s * 4, (sizes[s] * 65536).round());
+        }
+        return b.buffer.asUint8List();
+      }
+
+      // Now create late.ttf and confirm it loads cleanly instead of staying cached as null.
+      File(latePath).writeAsBytesSync(makeTable());
+      expect(fontTracking(latePath, 15), closeTo(-32 * 15 / 2048, 1e-6));
+
+      // 2. Corrupt upem = 1 (< 16) rejected.
+      final badUpem = File('${tmp.path}/bad_upem.ttf')..writeAsBytesSync(makeTable(upem: 1));
+      expect(fontTracking(badUpem.path, 15), 0.0);
+
+      // 3. Declared trakLen shorter than size/value tables rejected.
+      final badLen = File('${tmp.path}/bad_len.ttf')..writeAsBytesSync(makeTable(overrideTrakLen: 24));
+      expect(fontTracking(badLen.path, 15), 0.0);
+
+      // 4. Truncated binary file rejected cleanly.
+      final trunc = File('${tmp.path}/trunc.ttf')..writeAsBytesSync(makeTable().sublist(0, 118));
+      expect(fontTracking(trunc.path, 15), 0.0);
+
+      // 5. No exact track 0.0: linearly interpolates between straddling -1.0 and +1.0 tracks.
+      final interp = File('${tmp.path}/interp.ttf')
+        ..writeAsBytesSync(
+          makeTable(
+            tracks: [
+              (-1.0, [-60, 0]),
+              (1.0, [20, 40]),
+            ],
+            sizes: [16.0, 32.0],
+          ),
+        );
+      // Midpoint at 16px: (-60 + 20) / 2 = -20 FUnits -> -20 * 16 / 2048.
+      expect(fontTracking(interp.path, 16), closeTo(-20 * 16 / 2048, 1e-6));
+
+      // 6. Unsorted size stops are sorted before interpolation.
+      final unsorted = File('${tmp.path}/unsorted.ttf')
+        ..writeAsBytesSync(
+          makeTable(
+            tracks: [(0.0, [26, -32])],
+            sizes: [32.0, 15.0],
+          ),
+        );
+      expect(fontTracking(unsorted.path, 15), closeTo(-32 * 15 / 2048, 1e-6));
+      expect(fontTracking(unsorted.path, 32), closeTo(26 * 32 / 2048, 1e-6));
     } finally {
       tmp.deleteSync(recursive: true);
     }

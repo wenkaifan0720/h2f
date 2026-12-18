@@ -106,6 +106,28 @@ test("BlinkMacSystemFont resolves to system-ui ahead of later fallback families"
   expect(fonts('<p style="font-family: system-ui, Arial">abc</p>')).toBe("");
 });
 
+test("quoted system-ui and BlinkMacSystemFont honor author @font-face while unquoted system-ui stays generic", () => {
+  const dir = mkdtempSync(join(tmpdir(), "h2f-sysui-ff-"));
+  try {
+    const face = "/System/Library/Fonts/Supplemental/Courier New.ttf";
+    const css = `<style>@font-face { font-family: "system-ui"; src: url("file://${face}"); }</style>`;
+    const run = (ff: string) => {
+      writeFileSync(
+        join(dir, "page.html"),
+        `<!doctype html><html><head><meta charset=utf-8>${css}</head><body><p style='font-family: ${ff}'>abc</p></body></html>`,
+      );
+      return (readPage(join(dir, "page.html"), { viewport: { width: 390, height: 844 }, states: false, ranges: false }) as any)
+        .page.fonts.map((f: any) => f.family);
+    };
+    expect(run('"system-ui", Arial')).toContain("system-ui");
+    expect(run("BlinkMacSystemFont, Arial")).toContain("system-ui");
+    // Unquoted `system-ui` is a CSS generic keyword and must not load @font-face "system-ui".
+    expect(run("system-ui, Arial")).toEqual([]);
+  } finally {
+    rmSync(dir, { recursive: true, force: true });
+  }
+});
+
 test("the initial family and generic fallback use the inherited CJK language", () => {
   // Secondary TTC faces need the extracted file before the reader can include them. Its diagnostic still names the face.
   const readFace = (body: string) => {

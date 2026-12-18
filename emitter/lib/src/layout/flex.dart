@@ -2765,7 +2765,8 @@ extension _Flex on Emitter {
     };
     final fs = px(st['font-size']) ?? 14;
     final ls =
-        st['letter-spacing'] == null || st['letter-spacing'] == 'normal' ? 0.0 : (px(st['letter-spacing']) ?? 0.0);
+        (st['letter-spacing'] == null || st['letter-spacing'] == 'normal' ? 0.0 : (px(st['letter-spacing']) ?? 0.0)) +
+        _trak(st, fs);
     final face = _face(st);
     final bundled = face != null && !face.file.startsWith(systemFontsDir);
     final weight = parseFontWeight(st['font-weight'] ?? '400');
@@ -3587,7 +3588,7 @@ extension _Flex on Emitter {
       if (txt.isEmpty) return (_padding(n) + _border(n)).h;
       final face = _face(t);
       final size = px(t['font-size']) ?? 14;
-      final spacing = px(t['letter-spacing']) ?? 0;
+      final spacing = (px(t['letter-spacing']) ?? 0) + _trak(t, size);
       var total = 0.0;
       for (final cp in txt.runes) {
         final adv = face == null ? null : glyphAdvance(face.file, cp);

@@ -47,7 +47,7 @@ FontMetrics? fontMetrics(String path) =>
 
 final _metrics = <String, FontMetrics?>{};
 
-typedef _TrackTable = ({int upem, List<double> sizes, List<int> values});
+typedef _TrackTable = ({int upem, List<double> sizes, List<double> values});
 
 final _tracking = <String, _TrackTable?>{};
 
@@ -57,14 +57,22 @@ final _tracking = <String, _TrackTable?>{};
 /// automatically (notably on `.SF NS`), whereas Skia/HarfBuzz in Flutter skips
 /// AAT tracking because it shapes without a point-size (`ptem = 0`).
 double fontTracking(String path, double size) {
-  final t = _tracking.containsKey(path) ? _tracking[path] : (_tracking[path] = _readTracking(path));
-  if (t == null || t.sizes.isEmpty || size <= 0) return 0;
+  if (size <= 0 || !size.isFinite) return 0;
+  final _TrackTable? t;
+  if (_tracking.containsKey(path)) {
+    t = _tracking[path];
+  } else {
+    final file = File(path);
+    if (!file.existsSync()) return 0;
+    t = _tracking[path] = _readTracking(file);
+  }
+  if (t == null || t.sizes.isEmpty) return 0;
   final sizes = t.sizes, values = t.values;
   final double units;
   if (size <= sizes.first) {
-    units = values.first.toDouble();
+    units = values.first;
   } else if (size >= sizes.last) {
-    units = values.last.toDouble();
+    units = values.last;
   } else {
     var i = 0;
     while (i + 1 < sizes.length - 1 && sizes[i + 1] < size) {
@@ -77,44 +85,100 @@ double fontTracking(String path, double size) {
   return units == 0 ? 0 : units * size / t.upem;
 }
 
-_TrackTable? _readTracking(String path) {
+_TrackTable? _readTracking(File file) {
   try {
-    final b = ByteData.sublistView(File(path).readAsBytesSync());
+    final b = ByteData.sublistView(file.readAsBytesSync());
+    final len = b.lengthInBytes;
+    if (len < 12) return null;
     var base = 0;
-    if (b.getUint32(0) == 0x74746366) base = b.getUint32(12); // 'ttcf'
+    if (b.getUint32(0) == 0x74746366) {
+      // 'ttcf' TrueType collection: read the first face offset.
+      if (len < 16 || b.getUint32(8) == 0) return null;
+      base = b.getUint32(12);
+    }
+    if (base > len - 12) return null;
     final tables = b.getUint16(base + 4);
-    int? head, trak;
+    if (base + 12 + tables * 16 > len) return null;
+    int? head, headLen, trak, trakLen;
     for (var i = 0; i < tables; i++) {
       final rec = base + 12 + 16 * i;
       switch (b.getUint32(rec)) {
         case 0x68656164: // 'head'
           head = b.getUint32(rec + 8);
+          headLen = b.getUint32(rec + 12);
         case 0x7472616B: // 'trak'
           trak = b.getUint32(rec + 8);
+          trakLen = b.getUint32(rec + 12);
       }
     }
-    if (head == null || trak == null) return null;
+    if (head == null || headLen == null || trak == null || trakLen == null) return null;
+    if (headLen < 20 || head > len - headLen) return null;
+    if (trakLen < 12 || trak > len - trakLen) return null;
+    // OpenType spec: head.unitsPerEm must be in [16, 16384].
     final upem = b.getUint16(head + 18);
-    if (upem <= 0) return null;
+    if (upem < 16 || upem > 16384) return null;
     if (b.getUint32(trak) != 0x00010000 || b.getUint16(trak + 4) != 0) return null;
     final horizOffset = b.getUint16(trak + 6);
-    if (horizOffset == 0) return null;
+    if (horizOffset < 12 || horizOffset > trakLen - 8) return null;
     final h = trak + horizOffset;
     final nTracks = b.getUint16(h);
     final nSizes = b.getUint16(h + 2);
     final sizeTableOffset = b.getUint32(h + 4);
     if (nTracks == 0 || nSizes == 0) return null;
-    int? valueOffset;
+    if (horizOffset + 8 + nTracks * 8 > trakLen) return null;
+    if (sizeTableOffset < 12 || sizeTableOffset > trakLen - nSizes * 4) return null;
+
+    int? exactOff;
+    int? negTrack, negOff, posTrack, posOff;
     for (var i = 0; i < nTracks; i++) {
       final entry = h + 8 + i * 8;
-      if (b.getInt32(entry) == 0) {
-        valueOffset = b.getUint16(entry + 6);
+      final track = b.getInt32(entry);
+      final off = b.getUint16(entry + 6);
+      if (track == 0) {
+        exactOff = off;
+        break;
+      } else if (track < 0 && (negTrack == null || track > negTrack)) {
+        negTrack = track;
+        negOff = off;
+      } else if (track > 0 && (posTrack == null || track < posTrack)) {
+        posTrack = track;
+        posOff = off;
+      }
+    }
+
+    List<double>? values;
+    if (exactOff != null) {
+      if (exactOff < 12 || exactOff > trakLen - nSizes * 2) return null;
+      values = [for (var i = 0; i < nSizes; i++) b.getInt16(trak + exactOff + i * 2).toDouble()];
+    } else if (negTrack != null && negOff != null && posTrack != null && posOff != null) {
+      if (negOff < 12 || negOff > trakLen - nSizes * 2) return null;
+      if (posOff < 12 || posOff > trakLen - nSizes * 2) return null;
+      final frac = -negTrack / (posTrack - negTrack);
+      values = [
+        for (var i = 0; i < nSizes; i++)
+          b.getInt16(trak + negOff + i * 2) +
+              frac * (b.getInt16(trak + posOff + i * 2) - b.getInt16(trak + negOff + i * 2)),
+      ];
+    } else {
+      return null;
+    }
+
+    final sizes = [for (var i = 0; i < nSizes; i++) b.getInt32(trak + sizeTableOffset + i * 4) / 65536.0];
+    var sorted = true;
+    for (var i = 1; i < nSizes; i++) {
+      if (sizes[i] < sizes[i - 1]) {
+        sorted = false;
         break;
       }
     }
-    if (valueOffset == null) return null;
-    final sizes = [for (var i = 0; i < nSizes; i++) b.getInt32(trak + sizeTableOffset + i * 4) / 65536.0];
-    final values = [for (var i = 0; i < nSizes; i++) b.getInt16(trak + valueOffset + i * 2)];
+    if (!sorted) {
+      final order = [for (var i = 0; i < nSizes; i++) i]..sort((a, b) => sizes[a].compareTo(sizes[b]));
+      return (
+        upem: upem,
+        sizes: [for (final i in order) sizes[i]],
+        values: [for (final i in order) values[i]],
+      );
+    }
     return (upem: upem, sizes: sizes, values: values);
   } on Object {
     return null;
@@ -268,33 +332,56 @@ const systemFaces = <String, List<(String, String, String)>>{
   'helvetica': _helvetica,
   'sans-serif': _helvetica,
   'system-ui': _sfns,
-  '-apple-system': _sfns,
   'blinkmacsystemfont': _sfns,
-  'ui-sans-serif': _sfns,
   'times': _times,
   'serif': _times,
-  'ui-serif': _times,
   'menlo': _menlo,
   'monaco': [('Monaco.ttf', '400', 'normal')],
   'courier': _courier,
-  'ui-monospace': _courier,
 };
 
 /// CSS generic and platform font-family keywords mapped to the macOS family
 /// name Chrome resolves them to (matching `reader/src/build.ts`).
+/// Note: Chrome on macOS does NOT resolve `-apple-system`, `ui-sans-serif`,
+/// `ui-serif`, or `ui-monospace` — it skips them to the next fallback family.
 const genericFontAliases = <String, String>{
-  '-apple-system': '.SF NS',
   'blinkmacsystemfont': '.SF NS',
   'system-ui': '.SF NS',
-  'ui-sans-serif': '.SF NS',
   'sans-serif': 'Helvetica',
   'serif': 'Times',
-  'ui-serif': 'Times',
   'monospace': 'Courier',
-  'ui-monospace': 'Courier',
   'cursive': 'Apple Chancery',
   'fantasy': 'Papyrus',
 };
+
+/// Splits a CSS `font-family` list on top-level commas (outside quotes) and
+/// returns each entry's unquoted name alongside whether it was quoted.
+List<({String name, bool quoted})> parseFontFamilyList(String list) {
+  final out = <({String name, bool quoted})>[];
+  var start = 0;
+  String? quote;
+  for (var i = 0; i <= list.length; i++) {
+    final ch = i < list.length ? list[i] : ',';
+    if (quote != null) {
+      if (ch == quote) quote = null;
+      continue;
+    }
+    if (ch == '"' || ch == "'") {
+      quote = ch;
+      continue;
+    }
+    if (ch == ',') {
+      final raw = list.substring(start, i).trim();
+      start = i + 1;
+      if (raw.isEmpty) continue;
+      final quoted =
+          raw.length >= 2 && ((raw.startsWith('"') && raw.endsWith('"')) || (raw.startsWith("'") && raw.endsWith("'")));
+      final name = quoted ? raw.substring(1, raw.length - 1) : raw;
+      if (name.isNotEmpty) out.add((name: name, quoted: quoted));
+    }
+  }
+  return out;
+}
 
 const _sfns = [
   ('SFNS.ttf', '1 1000', 'normal'),

@@ -545,23 +545,32 @@ extension _Inline on Emitter {
   }
 
   String _family(String? v) {
-    final names = (v ?? '').split(',').map((s) => s.trim().replaceAll('"', '').replaceAll("'", '')).toList();
+    final parsed = parseFontFamilyList(v ?? '');
     final have = page.fonts.map((f) => f.family).toSet();
     final byLower = {for (final f in have) f.toLowerCase(): f};
-    for (final f in names) {
-      if (have.contains(f)) return f;
-      final lo = f.toLowerCase();
-      if (byLower[lo] case final matched?) return matched;
-      if (genericFontAliases[lo] case final alias?) {
-        if (have.contains(alias)) return alias;
-        if (byLower[alias.toLowerCase()] case final matched?) return matched;
+    const chromeQuotedSystemUi = {'system-ui', 'blinkmacsystemfont'};
+    for (final (:name, :quoted) in parsed) {
+      final lo = name.toLowerCase();
+      // CSS Fonts 4 §5.2: unquoted generic keywords (other than BlinkMacSystemFont)
+      // never match author @font-face declarations.
+      final isGeneric = !quoted && genericFontAliases.containsKey(lo) && lo != 'blinkmacsystemfont';
+      if (!isGeneric) {
+        if (have.contains(name)) return name;
+        if (byLower[lo] case final matched?) return matched;
+      }
+      final allowAlias = !quoted || chromeQuotedSystemUi.contains(lo);
+      if (allowAlias) {
+        if (genericFontAliases[lo] case final alias?) {
+          if (have.contains(alias)) return alias;
+          if (byLower[alias.toLowerCase()] case final matched?) return matched;
+        }
       }
     }
     // CSS Fonts 4 §5.2 step 5: when none of the listed families (nor any
     // generic fallback) exists in the page's loaded/system faces, Chrome on
     // macOS falls back to its standard default font (`Times`).
     if (byLower['times'] case final fallback?) return fallback;
-    return names.firstWhere((s) => s.isNotEmpty, orElse: () => have.isEmpty ? 'sans-serif' : have.first);
+    return parsed.isNotEmpty ? parsed.first.name : (have.isEmpty ? 'sans-serif' : have.first);
   }
 
   /// The weight of the face CSS font matching picks (css-fonts-4 5.2).
@@ -1090,10 +1099,14 @@ extension _Inline on Emitter {
 
   double _trak(Map<String, String> t, double size) {
     if (t['_no-trak'] == '1') return 0.0;
-    return switch (_face(t)) {
-      final face? => fontTracking(face.file, size),
-      null => 0.0,
-    };
+    final face = _face(t);
+    if (face == null) return 0.0;
+    // Unbundled macOS system fonts (e.g. /System/Library/Fonts/SFNS.ttf) are not
+    // shipped in production packages (`package.dart`); baking macOS-only AAT
+    // tracking into cross-platform production TextStyles would distort fallback
+    // fonts (Roboto, Segoe UI, CanvasKit) on non-macOS targets.
+    if (!options.referenceOnly && face.file.startsWith(systemFontsDir)) return 0.0;
+    return fontTracking(face.file, size);
   }
 
   /// When [fontSize] is fluid (`clamp(..., vw, ...)`) and `letter-spacing` was
@@ -1187,7 +1200,10 @@ extension _Inline on Emitter {
     }
     final lsRaw = t['letter-spacing'];
     final ls = lsRaw == null || lsRaw == 'normal' ? null : px(lsRaw);
-    final trak = _trak(t, size);
+    // AAT `trak` is a non-linear function of font size (e.g. negative at 15px,
+    // positive at 32px in `.SF NS`), so do not freeze a single base-size scalar
+    // onto a fluid `clamp()` font size expression.
+    final trak = fluidFsX != null ? 0.0 : _trak(t, size);
     final totalLs = (ls ?? 0.0) + trak;
     final fluidLsRatio = (fluidFsX != null && ls != null && ls != 0) ? _fluidLetterSpacingRatio(node, size, ls) : null;
     final variant = [
@@ -1232,12 +1248,7 @@ extension _Inline on Emitter {
         'fontWeight': step == 400 ? null : Lit('FontWeight.w$step'),
         'fontStyle': italic ? const Lit('FontStyle.italic') : null,
         'letterSpacing': (fluidLsRatio != null && fluidFsX != null)
-            ? (trak.abs() < 1e-4
-                  ? Lit('(${fluidFsX.render(false)} * ${fmt(fluidLsRatio)})', k: false)
-                  : Lit(
-                      '(${fluidFsX.render(false)} * ${fmt(fluidLsRatio)} ${trak >= 0 ? '+' : '-'} ${fmt(trak.abs())})',
-                      k: false,
-                    ))
+            ? Lit('(${fluidFsX.render(false)} * ${fmt(fluidLsRatio)})', k: false)
             : (totalLs.abs() < 1e-4 ? null : nx(double.parse(totalLs.toStringAsFixed(4)))),
         'decoration': dec.line,
         'decorationColor': dec.color,

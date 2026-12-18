@@ -1669,7 +1669,7 @@ extension _Text on Emitter {
   double _longestWord(String s, Map<String, String> t, {bool ignoreBreakAnywhere = false}) {
     final face = _face(t);
     final size = px(t['font-size']) ?? 16;
-    final spacing = px(t['letter-spacing']) ?? 0;
+    final spacing = (px(t['letter-spacing']) ?? 0) + _trak(t, size);
     // CSS Text 3 §5.2: `word-break: break-all` and `overflow-wrap: anywhere`
     // allow soft wrap opportunities between typographic characters, so the
     // min-content inline size is the widest single character, not the word.

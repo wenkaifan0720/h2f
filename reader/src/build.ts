@@ -1173,12 +1173,14 @@ function readOnce(site: Site, opts: ReadOpts, x: OnceOpts = {}, cache?: PageCach
     const style = cs.get("font-style"), wt = parseFloat(cs.get("font-weight")) || 400;
     type Fam = { kind: "author"; face: (typeof author.fonts)[0] } | { kind: "sys"; face: any } | { kind: "unknown"; name: string };
     const fams: Fam[] = [];
-    for (const { name: fam, unknown } of fontFamilies(cs)) {
+    for (const { name: fam, unknown, generic } of fontFamilies(cs)) {
+      if (!generic) {
+        const faces = facesOf.get(fam);
+        // a web face whose file is not there fails to load in Chrome: it draws nothing, and the next family draws (with
+        // none left, the default face); it is kept for the fonts message (probed, Chrome 156)
+        if (faces) { const best = authorFace(faces, cs); if (best && !failedFace(best)) fams.push({ kind: "author", face: best }); else if (best) picked.add(best); continue; }
+      }
       if (unknown) { fams.push({ kind: "unknown", name: fam }); continue; }
-      const faces = facesOf.get(fam);
-      // a web face whose file is not there fails to load in Chrome: it draws nothing, and the next family draws (with
-      // none left, the default face); it is kept for the fonts message (probed, Chrome 156)
-      if (faces) { const best = authorFace(faces, cs); if (best && !failedFace(best)) fams.push({ kind: "author", face: best }); else if (best) picked.add(best); continue; }
       const sys = sysFamily(fam);
       const f = sys ? nearestFace(sys, style, wt) : null;
       if (f) fams.push({ kind: "sys", face: f });
@@ -2863,15 +2865,24 @@ function fontFamilies(cs: Style) {
   }
   return topLevelItems(family).map((raw) => {
     const lower = raw.toLowerCase();
-    const name = lower.replace(/^["']|["']$/g, "");
-    if (lower === "serif") return { name: locale.serif, unknown: false };
-    if (lower === "sans-serif" && locale !== LATIN_FACES) return { name: locale.standard, unknown: false };
-    if (lower === "monospace") return { name: locale.mono, unknown: false };
+    const quoted = (lower.startsWith('"') && lower.endsWith('"')) || (lower.startsWith("'") && lower.endsWith("'"));
+    const name = quoted ? lower.slice(1, -1) : lower;
+    if (lower === "serif") return { name: locale.serif, unknown: false, generic: true };
+    if (lower === "sans-serif" && locale !== LATIN_FACES) return { name: locale.standard, unknown: false, generic: true };
+    if (lower === "monospace") return { name: locale.mono, unknown: false, generic: true };
     // cascade.ts rewrites unquoted BlinkMacSystemFont to '"system-ui"' to match
-    // Chrome's getComputedStyle() string; still treat it as the macOS system-ui face.
-    if (lower === '"system-ui"') return { name: "system-ui", unknown: true };
+    // Chrome's getComputedStyle() string. In Chrome on macOS, quoted "system-ui"
+    // and BlinkMacSystemFont match an author @font-face first (generic: false),
+    // then fall back to .SF NS (UI_FACE) when no author face is declared.
+    if (quoted && (name === "system-ui" || name === "blinkmacsystemfont")) {
+      return { name, unknown: true, generic: false };
+    }
     const mapped = Object.hasOwn(GENERIC_FACE, lower) ? GENERIC_FACE[lower] : undefined;
-    return { name: mapped ?? name, unknown: mapped === null };
+    return {
+      name: mapped ?? name,
+      unknown: mapped === null,
+      generic: !quoted && mapped !== undefined && lower !== "blinkmacsystemfont",
+    };
   });
 }
 function wantWeightDist(wt: number, lo: number, hi: number): number {
