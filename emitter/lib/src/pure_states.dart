@@ -1001,21 +1001,27 @@ extension _PureStates on Emitter {
               return memo[s] = res;
             case Call c:
               var changed = false;
+              const frameworkContextCalls = <String>{
+                'context.stateOf',
+                'context.state',
+                'context.isOn',
+                'context.keyframes',
+                'context.bp',
+              };
               final isHostCall =
                   c.pos.length == 1 &&
                   c.pos[0] is Lit &&
                   (c.pos[0] as Lit).code == 'context' &&
-                  !c.name.startsWith('context.') &&
-                  !c.name.startsWith('styles.') &&
-                  !c.name.startsWith('tokens.');
+                  !frameworkContextCalls.contains(c.name) &&
+                  (c.name.contains('[') || (!c.name.startsWith('styles.') && !c.name.startsWith('tokens.')));
               var nextName = c.name;
               if (isHostCall && (c.name.contains('[') || c.name.contains('.'))) {
-                final lastDot = c.name.lastIndexOf('.');
-                if (lastDot > 0) {
-                  final prefix = c.name.substring(0, lastDot);
-                  nextName = '${renameCode(prefix, oldId, newId, isIndexed: isIndexed)}${c.name.substring(lastDot)}';
-                } else {
-                  nextName = renameCode(c.name, oldId, newId, isIndexed: isIndexed);
+                nextName = c.name.replaceAllMapped(
+                  RegExp(r'\[\s*([a-zA-Z_]\w*)\s*\]'),
+                  (m) => m[1] == oldId ? '[$newId]' : m[0]!,
+                );
+                if (!isIndexed && nextName.startsWith('$oldId.')) {
+                  nextName = '$newId${nextName.substring(oldId.length)}';
                 }
                 if (nextName != c.name) changed = true;
               }
@@ -1038,7 +1044,14 @@ extension _PureStates on Emitter {
               ];
               final named = <String, X>{};
               for (final e in c.named.entries) {
-                final nv = visit(e.value);
+                final X nv;
+                if (c.name == 'StateOwner' && e.key == 'builder' && e.value is Fn) {
+                  final fn = e.value as Fn;
+                  final nb = visit(fn.body);
+                  nv = identical(nb, fn.body) ? fn : Fn(fn.params, nb);
+                } else {
+                  nv = visit(e.value);
+                }
                 if (!identical(nv, e.value)) changed = true;
                 named[e.key] = nv;
               }

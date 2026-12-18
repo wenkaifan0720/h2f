@@ -5488,5 +5488,162 @@ void main() {
         }
       },
     );
+
+    test(
+      'Audit #13 P2 live Flutter test: nested hostSlot bracket indices rename across catalog.builders[i] and context.builders[i].tile',
+      () {
+        Map<String, dynamic> makeNestedHostBody({
+          required String owner,
+          required String role,
+          bool legacyContextInner = false,
+        }) {
+          final innerVar = legacyContextInner ? 'context' : 'i';
+          final slot = <String, dynamic>{
+            'id': 'slot',
+            'tag': 'div',
+            'style': const {'display': 'block'},
+            'hostSlot': {
+              'owner': owner,
+              'role': role,
+              'params': {'x': {'ref': innerVar}},
+            },
+          };
+          final tile = <String, dynamic>{
+            'id': 'tile',
+            'tag': 'div',
+            if (legacyContextInner)
+              'slotLoop': const {'var': 'context', 'count': '3'}
+            else
+              'hostRepeat': const {'collection': 'tiles', 'countExpr': '3'},
+            'style': const {'display': 'block', 'width': '100px', 'height': '24px', 'background-color': 'rgb(1, 2, 3)'},
+            'states': const {
+              'tile:hover': {
+                'style': {'width': '120px', 'background-color': 'rgb(10, 11, 12)'},
+              },
+            },
+            'children': [slot],
+          };
+          final row = <String, dynamic>{
+            'id': 'row',
+            'tag': 'div',
+            'hostRepeat': const {'collection': 'rows', 'countExpr': '2'},
+            'style': const {'display': 'flex', 'column-gap': '1%'},
+            'children': [tile],
+          };
+          return _el(
+            'body',
+            id: 'root',
+            style: const {'display': 'block', 'width': '700px'},
+            kids: [
+              _el(
+                'div',
+                id: 'stack',
+                style: const {'display': 'flex', 'flex-direction': 'column', 'row-gap': '4px'},
+                kids: [row],
+              ),
+            ],
+          );
+        }
+
+        final tmp = Directory.systemTemp.createTempSync('h2f_wave3_audit13_');
+        try {
+          writePackage(
+            [
+              _makePage(
+                makeNestedHostBody(owner: 'builders[i]', role: 'tile'),
+                id: 'control_host',
+                stateIndex: const {'tile:hover': ['tile']},
+              ),
+              _makePage(
+                makeNestedHostBody(owner: 'catalog', role: 'builders[i]'),
+                id: 'indexed_role_host',
+                stateIndex: const {'tile:hover': ['tile']},
+              ),
+              _makePage(
+                makeNestedHostBody(owner: 'context.builders[i]', role: 'tile'),
+                id: 'context_ext_host',
+                stateIndex: const {'tile:hover': ['tile']},
+              ),
+              _makePage(
+                makeNestedHostBody(owner: 'context.builders[context]', role: 'tile', legacyContextInner: true),
+                id: 'context_var_ext_host',
+                stateIndex: const {'tile:hover': ['tile']},
+              ),
+            ],
+            tmp.path,
+            name: 'h2f_wave3_audit13',
+            options: const Options(plain: true, states: true, foldRepeats: true, splitStyles: true),
+          );
+
+          final stubs = '''
+
+class _Tile {
+  const _Tile(this.id);
+  final int id;
+  Widget tile(BuildContext context, {required int x}) => Text('\$id/\$x');
+  Widget call(BuildContext context, {required int x}) => tile(context, x: x);
+}
+
+const builders = [_Tile(0), _Tile(1), _Tile(2)];
+const catalog = (builders: builders,);
+''';
+          for (final file in ['control_host', 'indexed_role_host', 'context_ext_host', 'context_var_ext_host']) {
+            final f = File('${tmp.path}/lib/src/$file.dart');
+            final src = f.readAsStringSync();
+            if (file == 'control_host') expect(src, contains('builders[i2].tile(context,'));
+            if (file == 'indexed_role_host') expect(src, contains('catalog.builders[i2](context,'));
+            if (file == 'context_ext_host') expect(src, contains('context.builders[i2].tile(context,'));
+            if (file == 'context_var_ext_host') expect(src, contains('context.builders[context2].tile(context,'));
+            final ext = file.startsWith('context_')
+                ? '\nextension _Host on BuildContext { List<_Tile> get builders => catalog.builders; }\n'
+                : '';
+            f.writeAsStringSync('$src$stubs$ext');
+          }
+          final barrel = File('${tmp.path}/lib/h2f_wave3_audit13.dart');
+          barrel.writeAsStringSync(
+            barrel.readAsStringSync().replaceAllMapped(
+              RegExp(r"export 'src/(control_host|indexed_role_host|context_ext_host|context_var_ext_host)\.dart';"),
+              (m) => "export 'src/${m[1]}.dart' hide builders, catalog;",
+            ),
+          );
+
+          final pubGet = Process.runSync('flutter', ['pub', 'get'], workingDirectory: tmp.path);
+          expect(pubGet.exitCode, 0, reason: 'flutter pub get failed:\n${pubGet.stdout}\n${pubGet.stderr}');
+
+          final analyzeRes = Process.runSync(
+            'flutter',
+            ['analyze', '--fatal-infos', '--fatal-warnings'],
+            workingDirectory: tmp.path,
+          );
+          expect(analyzeRes.exitCode, 0, reason: 'flutter analyze failed:\n${analyzeRes.stdout}\n${analyzeRes.stderr}');
+
+          final testDir = Directory('${tmp.path}/test')..createSync(recursive: true);
+          File('${testDir.path}/audit13_runtime_test.dart').writeAsStringSync('''
+import 'package:flutter/material.dart';
+import 'package:flutter_test/flutter_test.dart';
+import 'package:h2f_wave3_audit13/h2f_wave3_audit13.dart';
+
+void main() {
+  for (final (name, page) in screens) {
+    testWidgets('Audit #13 \$name selects inner builder index in every row', (tester) async {
+      await tester.pumpWidget(MaterialApp(home: Scaffold(body: page)));
+      await tester.pumpAndSettle();
+      expect(
+        tester.widgetList<Text>(find.byType(Text)).map((t) => t.data).toList(),
+        ['0/0', '1/1', '2/2', '0/0', '1/1', '2/2'],
+      );
+      expect(tester.takeException(), isNull);
+    });
+  }
+}
+''');
+
+          final testRes = Process.runSync('flutter', ['test', 'test/audit13_runtime_test.dart'], workingDirectory: tmp.path);
+          expect(testRes.exitCode, 0, reason: 'flutter test failed:\n${testRes.stdout}\n${testRes.stderr}');
+        } finally {
+          if (tmp.existsSync()) tmp.deleteSync(recursive: true);
+        }
+      },
+    );
   });
 }
