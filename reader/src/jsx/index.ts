@@ -17,4 +17,5 @@ export {
   type ComponentDeclInfo,
   type JsxValidationCode,
   type ValidatedModule,
+  type ValidateJsxOpts,
 } from "./validate.ts";

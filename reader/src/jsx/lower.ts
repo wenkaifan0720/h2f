@@ -58,6 +58,7 @@ export type JsxLimits = {
   maxNodes?: number;
   maxStringBytes?: number;
   maxArrayItems?: number;
+  maxTypeVisits?: number;
 };
 
 export type JsxLowerOpts = {
@@ -267,6 +268,7 @@ class Budget {
   readonly maxNodes: number;
   readonly maxStringBytes: number;
   readonly maxArrayItems: number;
+  readonly maxTypeVisits?: number;
 
   steps = 0;
   importBytes = 0;
@@ -282,6 +284,7 @@ class Budget {
     this.maxNodes = limits?.maxNodes ?? DEFAULT_MAX_NODES;
     this.maxStringBytes = limits?.maxStringBytes ?? DEFAULT_MAX_STRING_BYTES;
     this.maxArrayItems = limits?.maxArrayItems ?? DEFAULT_MAX_ARRAY_ITEMS;
+    this.maxTypeVisits = limits?.maxTypeVisits;
   }
 
   step(file: string, node?: any): void {
@@ -379,7 +382,10 @@ class Evaluator {
     if (!alreadyCharged) {
       this.budget.chargeImport(Buffer.byteLength(source, "utf8"), filePath);
     }
-    const validated = parseAndValidateJsx(source, filePath);
+    const validated = parseAndValidateJsx(source, filePath, {
+      maxTypeVisits: this.budget.maxTypeVisits,
+      maxTypeDepth: this.budget.maxDepth,
+    });
     this.loading.add(filePath);
     try {
       const env = new Scope(null);

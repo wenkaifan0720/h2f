@@ -55,6 +55,11 @@ export type ValidatedImport =
       named: { imported: string; local: string }[];
     };
 
+export type ValidateJsxOpts = {
+  maxTypeVisits?: number;
+  maxTypeDepth?: number;
+};
+
 export type ValidatedModule = {
   filePath: string;
   ast: ParseResult<any>;
@@ -73,6 +78,8 @@ export type ValidatedModule = {
     reactAliases: string[];
   };
   components: ComponentDeclInfo[];
+  /** Number of type-graph nodes visited during memoized TypeScript prop classification. */
+  typeVisits: number;
 };
 
 const FORBIDDEN_GLOBALS = new Set([
@@ -213,88 +220,234 @@ function typeRefRightmostName(typeName: any): string {
   return "";
 }
 
-function isFunctionTypeAnnotation(
-  tsNode: any,
-  typeAliases: Map<string, any>,
-  visited = new Set<string>(),
-): boolean {
-  if (!tsNode) return false;
-  switch (tsNode.type) {
-    case "TSFunctionType":
-      return true;
-    case "TSTypeReference": {
-      const rightName = typeRefRightmostName(tsNode.typeName);
-      if (rightName === "VoidCallback" || rightName === "Function" || /EventHandler$/.test(rightName)) {
-        return true;
-      }
-      if (tsNode.typeName?.type === "Identifier" && typeAliases.has(rightName) && !visited.has(rightName)) {
-        const nextVisited = new Set(visited);
-        nextVisited.add(rightName);
-        return isFunctionTypeAnnotation(typeAliases.get(rightName), typeAliases, nextVisited);
-      }
-      return false;
-    }
-    case "TSUnionType":
-      return (tsNode.types ?? []).some((t: any) => isFunctionTypeAnnotation(t, typeAliases, visited));
-    case "TSParenthesizedType":
-      return isFunctionTypeAnnotation(tsNode.typeAnnotation, typeAliases, visited);
-    default:
-      return false;
-  }
-}
+const DEFAULT_MAX_TYPE_VISITS = 4096;
+const DEFAULT_MAX_TYPE_DEPTH = 64;
+
+type TypeKind = "function" | "any" | "scalar" | "unknown";
 
 type TypePropClassification = {
   callbacks: Set<string>;
   nonCallbacks: Set<string>;
 };
 
-function isCallbackOrAnyType(
-  key: string,
-  tsNode: any,
-  typeAliases: Map<string, any>,
-  visited = new Set<string>(),
-): "callback" | "non-callback" | "unknown" {
-  if (!tsNode) return "unknown";
-  if (isFunctionTypeAnnotation(tsNode, typeAliases, visited)) return "callback";
-  if (tsNode.type === "TSAnyKeyword" || tsNode.type === "TSUnknownKeyword") {
-    return EVENT_PROP_RX.test(key) ? "callback" : "non-callback";
-  }
-  if (tsNode.type === "TSParenthesizedType") {
-    return isCallbackOrAnyType(key, tsNode.typeAnnotation, typeAliases, visited);
-  }
-  if (SCALAR_NON_CALLBACK_TYPES.has(tsNode.type)) {
-    return "non-callback";
-  }
-  if (tsNode.type === "TSTypeReference") {
-    const rightName = typeRefRightmostName(tsNode.typeName);
-    if (KNOWN_NON_CALLBACK_TYPE_REFS.has(rightName)) return "non-callback";
-    if (tsNode.typeName?.type === "Identifier" && typeAliases.has(rightName)) {
-      if (visited.has(rightName)) return "unknown";
-      const nextVisited = new Set(visited);
-      nextVisited.add(rightName);
-      return isCallbackOrAnyType(key, typeAliases.get(rightName), typeAliases, nextVisited);
+/** O(V + E) memoized TypeScript type-alias and prop-summary resolver.
+ *  Uses a single mutable in-progress Set for cycle detection (zero Set copies)
+ *  and memoizes completed alias kinds and prop summaries per module while
+ *  enforcing hard recursion-depth and total-visit budgets. */
+class TypeResolver {
+  readonly typeAliases = new Map<string, any>();
+  readonly interfaces = new Map<string, any[]>();
+  private readonly kindMemo = new Map<string, TypeKind>();
+  private readonly kindVisiting = new Set<string>();
+  private readonly propsMemo = new Map<string, TypePropClassification>();
+  private readonly propsVisiting = new Set<string>();
+  readonly maxVisits: number;
+  readonly maxDepth: number;
+  visits = 0;
+
+  constructor(
+    ast: any,
+    private readonly filePath: string,
+    opts?: ValidateJsxOpts,
+  ) {
+    this.maxVisits = opts?.maxTypeVisits ?? DEFAULT_MAX_TYPE_VISITS;
+    this.maxDepth = opts?.maxTypeDepth ?? DEFAULT_MAX_TYPE_DEPTH;
+    for (const stmt of ast.program.body ?? []) {
+      const decl = stmt.type === "ExportNamedDeclaration" ? stmt.declaration : stmt;
+      if (!decl || !decl.id?.name) continue;
+      if (decl.type === "TSTypeAliasDeclaration") {
+        this.typeAliases.set(decl.id.name, decl.typeAnnotation);
+      } else if (decl.type === "TSInterfaceDeclaration") {
+        const existing = this.interfaces.get(decl.id.name);
+        const body = decl.body?.body ?? [];
+        if (existing) existing.push(...body);
+        else this.interfaces.set(decl.id.name, [...body]);
+      }
     }
-    // Preserve unrecognized/imported type references as unknown so the `onX`
-    // naming fallback continues to work for external handler aliases.
+  }
+
+  private tick(node?: any): void {
+    if (++this.visits > this.maxVisits) {
+      const { line, column } = locOf(node);
+      throw new Error(`${this.filePath}:${line}:${column}: Pure UI-JSX type validation exceeded work limit (${this.maxVisits})`);
+    }
+  }
+
+  private checkDepth(depth: number, node?: any): void {
+    if (depth > this.maxDepth) {
+      const { line, column } = locOf(node);
+      throw new Error(`${this.filePath}:${line}:${column}: Pure UI-JSX type nesting exceeded depth limit (${this.maxDepth})`);
+    }
+  }
+
+  /** Classifies a TypeScript type node into a key-independent kind so each
+   *  named alias is resolved at most once across any union/DAG graph. */
+  classifyTypeKind(tsNode: any, depth = 0): { kind: TypeKind; cyclic: boolean } {
+    this.tick(tsNode);
+    this.checkDepth(depth, tsNode);
+    if (!tsNode) return { kind: "unknown", cyclic: false };
+
+    switch (tsNode.type) {
+      case "TSFunctionType":
+        return { kind: "function", cyclic: false };
+      case "TSAnyKeyword":
+      case "TSUnknownKeyword":
+        return { kind: "any", cyclic: false };
+      case "TSParenthesizedType":
+        return this.classifyTypeKind(tsNode.typeAnnotation, depth + 1);
+      case "TSTypeReference": {
+        const rightName = typeRefRightmostName(tsNode.typeName);
+        if (rightName === "VoidCallback" || rightName === "Function" || /EventHandler$/.test(rightName)) {
+          return { kind: "function", cyclic: false };
+        }
+        if (KNOWN_NON_CALLBACK_TYPE_REFS.has(rightName)) {
+          return { kind: "scalar", cyclic: false };
+        }
+        if (tsNode.typeName?.type === "Identifier" && this.typeAliases.has(rightName)) {
+          const cached = this.kindMemo.get(rightName);
+          if (cached !== undefined) return { kind: cached, cyclic: false };
+          if (this.kindVisiting.has(rightName)) return { kind: "unknown", cyclic: true };
+          this.kindVisiting.add(rightName);
+          let res: { kind: TypeKind; cyclic: boolean };
+          try {
+            res = this.classifyTypeKind(this.typeAliases.get(rightName), depth + 1);
+          } finally {
+            this.kindVisiting.delete(rightName);
+          }
+          if (!res.cyclic || res.kind === "function") {
+            this.kindMemo.set(rightName, res.kind);
+          }
+          return res;
+        }
+        if (tsNode.typeName?.type === "Identifier" && this.interfaces.has(rightName)) {
+          return { kind: "scalar", cyclic: false };
+        }
+        // Unrecognized/imported type references remain unknown so `onX` fallback applies.
+        return { kind: "unknown", cyclic: false };
+      }
+      case "TSUnionType": {
+        const types: any[] = tsNode.types ?? [];
+        let sawNonNullish = false;
+        let sawAny = false;
+        let sawUnknown = false;
+        let sawCyclic = false;
+        for (const arm of types) {
+          if (arm.type === "TSUndefinedKeyword" || arm.type === "TSNullKeyword" || arm.type === "TSVoidKeyword") {
+            continue;
+          }
+          sawNonNullish = true;
+          const r = this.classifyTypeKind(arm, depth + 1);
+          if (r.kind === "function") return { kind: "function", cyclic: false };
+          if (r.kind === "any") sawAny = true;
+          else if (r.kind === "unknown") sawUnknown = true;
+          if (r.cyclic) sawCyclic = true;
+        }
+        if (!sawNonNullish) return { kind: "unknown", cyclic: sawCyclic };
+        if (sawAny) return { kind: "any", cyclic: sawCyclic };
+        if (sawUnknown) return { kind: "unknown", cyclic: sawCyclic };
+        return { kind: "scalar", cyclic: sawCyclic };
+      }
+      default:
+        if (SCALAR_NON_CALLBACK_TYPES.has(tsNode.type)) {
+          return { kind: "scalar", cyclic: false };
+        }
+        return { kind: "unknown", cyclic: false };
+    }
+  }
+
+  classifyProp(key: string, tsNode: any, depth = 0): "callback" | "non-callback" | "unknown" {
+    if (!tsNode) return "unknown";
+    const { kind } = this.classifyTypeKind(tsNode, depth);
+    if (kind === "function") return "callback";
+    if (kind === "any") return EVENT_PROP_RX.test(key) ? "callback" : "non-callback";
+    if (kind === "scalar") return "non-callback";
     return "unknown";
   }
-  if (tsNode.type === "TSUnionType") {
-    const types: any[] = tsNode.types ?? [];
-    let sawNonNullish = false;
-    let sawUnknown = false;
-    for (const arm of types) {
-      if (arm.type === "TSUndefinedKeyword" || arm.type === "TSNullKeyword" || arm.type === "TSVoidKeyword") {
-        continue;
+
+  private collectMembers(members: any[], out: TypePropClassification, depth: number, propNames?: Set<string>): void {
+    for (const m of members) {
+      if (m.type !== "TSPropertySignature") continue;
+      const key = m.key?.type === "Identifier" ? m.key.name : m.key?.type === "StringLiteral" ? m.key.value : null;
+      if (!key) continue;
+      propNames?.add(key);
+      const cls = this.classifyProp(key, m.typeAnnotation?.typeAnnotation, depth + 1);
+      if (cls === "callback" || (cls === "unknown" && EVENT_PROP_RX.test(key))) {
+        out.callbacks.add(key);
+        out.nonCallbacks.delete(key);
+      } else if (cls === "non-callback") {
+        out.nonCallbacks.add(key);
+        out.callbacks.delete(key);
       }
-      sawNonNullish = true;
-      const cls = isCallbackOrAnyType(key, arm, typeAliases, visited);
-      if (cls === "callback") return "callback";
-      if (cls === "unknown") sawUnknown = true;
     }
-    if (!sawNonNullish || sawUnknown) return "unknown";
-    return "non-callback";
   }
-  return "unknown";
+
+  private mergeSummary(src: TypePropClassification, dst: TypePropClassification): void {
+    for (const k of src.callbacks) {
+      dst.callbacks.add(k);
+      dst.nonCallbacks.delete(k);
+    }
+    for (const k of src.nonCallbacks) {
+      dst.nonCallbacks.add(k);
+      dst.callbacks.delete(k);
+    }
+  }
+
+  private resolveNamedProps(name: string, depth: number): { summary: TypePropClassification; cyclic: boolean } {
+    this.tick();
+    this.checkDepth(depth);
+    const cached = this.propsMemo.get(name);
+    if (cached) return { summary: cached, cyclic: false };
+    if (this.propsVisiting.has(name)) {
+      return { summary: { callbacks: new Set(), nonCallbacks: new Set() }, cyclic: true };
+    }
+    this.propsVisiting.add(name);
+    const out: TypePropClassification = { callbacks: new Set(), nonCallbacks: new Set() };
+    let cyclic = false;
+    try {
+      const ifaceMembers = this.interfaces.get(name);
+      if (ifaceMembers) {
+        this.collectMembers(ifaceMembers, out, depth + 1);
+      }
+      if (this.typeAliases.has(name)) {
+        cyclic = this.inspectPropsNode(this.typeAliases.get(name), out, depth + 1);
+      }
+    } finally {
+      this.propsVisiting.delete(name);
+    }
+    if (!cyclic) {
+      this.propsMemo.set(name, out);
+    }
+    return { summary: out, cyclic };
+  }
+
+  inspectPropsNode(t: any, out: TypePropClassification, depth = 0, propNames?: Set<string>): boolean {
+    this.tick(t);
+    this.checkDepth(depth, t);
+    if (!t) return false;
+    if (t.type === "TSParenthesizedType") {
+      return this.inspectPropsNode(t.typeAnnotation, out, depth + 1, propNames);
+    }
+    if (t.type === "TSTypeLiteral") {
+      this.collectMembers(t.members ?? [], out, depth + 1, propNames);
+      return false;
+    }
+    if (t.type === "TSIntersectionType") {
+      let cyclic = false;
+      for (const part of t.types ?? []) {
+        if (this.inspectPropsNode(part, out, depth + 1, propNames)) cyclic = true;
+      }
+      return cyclic;
+    }
+    if (t.type === "TSTypeReference" && t.typeName?.type === "Identifier") {
+      const name: string = t.typeName.name;
+      if (this.interfaces.has(name) || this.typeAliases.has(name)) {
+        const res = this.resolveNamedProps(name, depth + 1);
+        this.mergeSummary(res.summary, out);
+        return res.cyclic;
+      }
+    }
+    return false;
+  }
 }
 
 function hasNonFunctionDefault(patValue: any): boolean {
@@ -317,126 +470,30 @@ function hasNonFunctionDefault(patValue: any): boolean {
   return true;
 }
 
-function collectTypeCallbackProps(ast: any): {
-  byTypeName: Map<string, TypePropClassification>;
-  typeAliases: Map<string, any>;
-} {
-  const typeAliases = new Map<string, any>();
-  for (const stmt of ast.program.body) {
-    const decl = stmt.type === "ExportNamedDeclaration" ? stmt.declaration : stmt;
-    if (decl?.type === "TSTypeAliasDeclaration" && decl.id?.name) {
-      typeAliases.set(decl.id.name, decl.typeAnnotation);
-    }
-  }
-
-  const byTypeName = new Map<string, TypePropClassification>();
-  const getOrCreate = (name: string): TypePropClassification => {
-    let entry = byTypeName.get(name);
-    if (!entry) {
-      entry = { callbacks: new Set(), nonCallbacks: new Set() };
-      byTypeName.set(name, entry);
-    }
-    return entry;
-  };
-  const collectMembers = (members: any[], out: TypePropClassification) => {
-    for (const m of members) {
-      if (m.type !== "TSPropertySignature") continue;
-      const key = m.key?.type === "Identifier" ? m.key.name : m.key?.type === "StringLiteral" ? m.key.value : null;
-      if (!key) continue;
-      const cls = isCallbackOrAnyType(key, m.typeAnnotation?.typeAnnotation, typeAliases);
-      if (cls === "callback" || (cls === "unknown" && EVENT_PROP_RX.test(key))) {
-        out.callbacks.add(key);
-        out.nonCallbacks.delete(key);
-      } else if (cls === "non-callback") {
-        out.nonCallbacks.add(key);
-        out.callbacks.delete(key);
-      }
-    }
-  };
-  const inspectType = (t: any, out: TypePropClassification, visited = new Set<string>()) => {
-    if (!t) return;
-    if (t.type === "TSTypeLiteral") collectMembers(t.members ?? [], out);
-    else if (t.type === "TSIntersectionType") for (const part of t.types ?? []) inspectType(part, out, visited);
-    else if (t.type === "TSTypeReference" && t.typeName?.type === "Identifier") {
-      const name = t.typeName.name;
-      const known = byTypeName.get(name);
-      if (known) {
-        for (const k of known.callbacks) out.callbacks.add(k);
-        for (const k of known.nonCallbacks) out.nonCallbacks.add(k);
-      } else if (typeAliases.has(name) && !visited.has(name)) {
-        const nextVisited = new Set(visited);
-        nextVisited.add(name);
-        inspectType(typeAliases.get(name), out, nextVisited);
-      }
-    }
-  };
-  for (const stmt of ast.program.body) {
-    const decl = stmt.type === "ExportNamedDeclaration" ? stmt.declaration : stmt;
-    if (!decl) continue;
-    if (decl.type === "TSInterfaceDeclaration" && decl.id?.name) {
-      collectMembers(decl.body?.body ?? [], getOrCreate(decl.id.name));
-    } else if (decl.type === "TSTypeAliasDeclaration" && decl.id?.name) {
-      inspectType(decl.typeAnnotation, getOrCreate(decl.id.name));
-    }
-  }
-  return { byTypeName, typeAliases };
-}
-
-function extractParamMetadata(
-  param: any,
-  typeInfo: { byTypeName: Map<string, TypePropClassification>; typeAliases: Map<string, any> },
-): { propNames: string[]; callbackProps: string[] } {
-  const { byTypeName: typeCallbacks, typeAliases } = typeInfo;
+function extractParamMetadata(param: any, typeResolver: TypeResolver): { propNames: string[]; callbackProps: string[] } {
   const propNames = new Set<string>();
-  const callbackProps = new Set<string>();
-  const nonCallbacks = new Set<string>();
-  const inspectAnnotation = (ann: any) => {
-    const t = ann?.typeAnnotation;
-    if (!t) return;
-    if (t.type === "TSTypeReference" && t.typeName?.type === "Identifier") {
-      const info = typeCallbacks.get(t.typeName.name);
-      if (info) {
-        for (const cb of info.callbacks) callbackProps.add(cb);
-        for (const nc of info.nonCallbacks) nonCallbacks.add(nc);
-      }
-    } else if (t.type === "TSTypeLiteral") {
-      for (const m of t.members ?? []) {
-        if (m.type !== "TSPropertySignature") continue;
-        const k = m.key?.type === "Identifier" ? m.key.name : null;
-        if (!k) continue;
-        propNames.add(k);
-        const cls = isCallbackOrAnyType(k, m.typeAnnotation?.typeAnnotation, typeAliases);
-        if (cls === "callback" || (cls === "unknown" && EVENT_PROP_RX.test(k))) {
-          callbackProps.add(k);
-          nonCallbacks.delete(k);
-        } else if (cls === "non-callback") {
-          nonCallbacks.add(k);
-          callbackProps.delete(k);
-        }
-      }
-    } else if (t.type === "TSIntersectionType") {
-      for (const part of t.types ?? []) inspectAnnotation({ typeAnnotation: part });
-    }
-  };
+  const summary: TypePropClassification = { callbacks: new Set(), nonCallbacks: new Set() };
 
   if (!param) return { propNames: [], callbackProps: [] };
   const target = param.type === "AssignmentPattern" ? param.left : param;
-  inspectAnnotation(target.typeAnnotation);
+  if (target.typeAnnotation?.typeAnnotation) {
+    typeResolver.inspectPropsNode(target.typeAnnotation.typeAnnotation, summary, 0, propNames);
+  }
   if (target.type === "ObjectPattern") {
     for (const p of target.properties ?? []) {
       if (p.type === "ObjectProperty" && p.key?.type === "Identifier") {
         const k: string = p.key.name;
         propNames.add(k);
         if (hasNonFunctionDefault(p.value)) {
-          nonCallbacks.add(k);
-          callbackProps.delete(k);
-        } else if (!nonCallbacks.has(k) && EVENT_PROP_RX.test(k)) {
-          callbackProps.add(k);
+          summary.nonCallbacks.add(k);
+          summary.callbacks.delete(k);
+        } else if (!summary.nonCallbacks.has(k) && EVENT_PROP_RX.test(k)) {
+          summary.callbacks.add(k);
         }
       }
     }
   }
-  return { propNames: [...propNames], callbackProps: [...callbackProps] };
+  return { propNames: [...propNames], callbackProps: [...summary.callbacks] };
 }
 
 function validatePattern(file: string, pat: any, validateExprFn: (node: any) => void): void {
@@ -476,7 +533,7 @@ function validatePattern(file: string, pat: any, validateExprFn: (node: any) => 
   }
 }
 
-export function parseAndValidateJsx(source: string, filePath: string): ValidatedModule {
+export function parseAndValidateJsx(source: string, filePath: string, opts?: ValidateJsxOpts): ValidatedModule {
   let ast: ParseResult<any>;
   try {
     ast = parse(source, {
@@ -495,7 +552,7 @@ export function parseAndValidateJsx(source: string, filePath: string): Validated
   const moduleImports: ValidatedModule["moduleImports"] = [];
   const reactBindings: ValidatedModule["reactBindings"] = { fragmentAliases: [], reactAliases: [] };
   const components: ComponentDeclInfo[] = [];
-  const typeCallbacks = collectTypeCallbackProps(ast);
+  const typeResolver = new TypeResolver(ast, filePath, opts);
 
   const validatePureBody = (body: any, inCallbackSlot = false): void => {
     if (!body) return;
@@ -748,7 +805,7 @@ export function parseAndValidateJsx(source: string, filePath: string): Validated
   };
 
   const registerComponent = (name: string, fnNode: any, exported: boolean, isDefault: boolean) => {
-    const meta = extractParamMetadata(fnNode.params?.[0], typeCallbacks);
+    const meta = extractParamMetadata(fnNode.params?.[0], typeResolver);
     components.push({
       name,
       exported,
@@ -766,7 +823,17 @@ export function parseAndValidateJsx(source: string, filePath: string): Validated
     (nonEmpty[0].expression.type === "JSXElement" || nonEmpty[0].expression.type === "JSXFragment")
   ) {
     validateExpr(nonEmpty[0].expression, false);
-    return { filePath, ast, isBareJsx: true, imports, cssImports, moduleImports, reactBindings, components };
+    return {
+      filePath,
+      ast,
+      isBareJsx: true,
+      imports,
+      cssImports,
+      moduleImports,
+      reactBindings,
+      components,
+      typeVisits: typeResolver.visits,
+    };
   }
 
   for (const stmt of body) {
@@ -933,7 +1000,17 @@ export function parseAndValidateJsx(source: string, filePath: string): Validated
     }
   }
 
-  return { filePath, ast, isBareJsx: false, imports, cssImports, moduleImports, reactBindings, components };
+  return {
+    filePath,
+    ast,
+    isBareJsx: false,
+    imports,
+    cssImports,
+    moduleImports,
+    reactBindings,
+    components,
+    typeVisits: typeResolver.visits,
+  };
 }
 
 /** Extracts runtime relative module specifiers (imports and re-exports) from any

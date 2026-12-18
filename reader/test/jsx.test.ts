@@ -1019,5 +1019,34 @@ describe("Pure UI-JSX security, budgets, CSS cascade, and semantics regressions"
     expect(find(hPage.root, (n) => n?.attrs?.id === "h3").callback).toBe("onExternal");
     expect(find(hPage.root, (n) => n?.attrs?.id === "h4").callback).toBe("onCyclic");
     expect(find(hPage.root, (n) => n?.attrs?.id === "h5").children[0].text).toBe("Hello");
+
+    // Sign-off type-graph memoization: depth-20 union DAG and depth-20 forward intersection DAG stay O(N), never 2^N.
+    const unionDecls = Array.from({ length: 20 }, (_, i) => `type U${i} = U${i + 1} | U${i + 1};`).join("\n");
+    const unionSrc = `${unionDecls}\ntype U20 = string;\nexport default function App({ onTitle }: { onTitle?: U0 }) { return <div>{onTitle}</div>; }`;
+    const unionVal = parseAndValidateJsx(unionSrc, "/tmp/union_dag.tsx");
+    expect(unionVal.typeVisits).toBeLessThan(150);
+    expect(unionVal.components[0]?.callbackProps).toEqual([]);
+    const fnUnionDecls = Array.from({ length: 20 }, (_, i) => `type F${i} = F${i + 1} | F${i + 1};`).join("\n");
+    const fnUnionVal = parseAndValidateJsx(
+      `${fnUnionDecls}\ntype F20 = () => void;\nexport default function App({ onAction }: { onAction?: F0 }) { return <div onClick={onAction} />; }`,
+      "/tmp/fn_union_dag.tsx",
+    );
+    expect(fnUnionVal.typeVisits).toBeLessThan(150);
+    expect(fnUnionVal.components[0]?.callbackProps).toEqual(["onAction"]);
+    expect(() => parseAndValidateJsx(unionSrc, "/tmp/union_dag.tsx", { maxTypeVisits: 10 })).toThrow(
+      /type validation exceeded work limit/,
+    );
+    expect(() => parseAndValidateJsx(unionSrc, "/tmp/union_dag.tsx", { maxTypeDepth: 8 })).toThrow(
+      /type nesting exceeded depth limit/,
+    );
+
+    const interDecls = Array.from({ length: 20 }, (_, i) => `type I${i} = I${i + 1} & I${i + 1};`).join("\n");
+    const interSrc = `${interDecls}\ntype I20 = { onTap?: () => void; onLabel?: string };\nexport default function App({ onTap, onLabel = "Hi" }: I0) { return <div onClick={onTap}>{onLabel}</div>; }`;
+    const interVal = parseAndValidateJsx(interSrc, "/tmp/inter_dag.tsx");
+    expect(interVal.typeVisits).toBeLessThan(150);
+    expect(interVal.components[0]?.callbackProps).toEqual(["onTap"]);
+    expect(() => parseAndValidateJsx(interSrc, "/tmp/inter_dag.tsx", { maxTypeVisits: 10 })).toThrow(
+      /type validation exceeded work limit/,
+    );
   });
 });
