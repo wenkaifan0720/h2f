@@ -1546,7 +1546,6 @@ void main() {
           for (var idx = 0; idx < 3; idx++) {
             final k = idx == 0 ? 'rinp1_0:not(:checked)' : 'rinp1_$idx:checked';
             stateIndex[k] = ['rlbl1_$idx'];
-            openers[k] = ['rlbl1_$idx'];
           }
           widgetChild = _el(
             'div',
@@ -1653,6 +1652,16 @@ void main() {
 
             expect(allSrc, contains('class _PopCollisionScreenState extends State<PopCollisionScreen>'));
             expect(allSrc, contains('abstract final class _Tokens'));
+            expect(
+              allSrc,
+              contains('class _${compName}Alt extends StatefulWidget'),
+              reason: 'Late synthesized widget must avoid _$compName and remain StatefulWidget (radio=$radio)',
+            );
+            expect(
+              allSrc,
+              contains(radio ? 'var _selected = 0;' : 'var _open = false;'),
+              reason: 'Fixture must genuinely trigger late ${radio ? 'radio-group' : 'disclosure'} synthesis',
+            );
             final classNames = RegExp(r'^(?:abstract\s+|final\s+)*class\s+([A-Za-z_][A-Za-z0-9_]*)\b', multiLine: true)
                 .allMatches(allSrc)
                 .map((m) => m.group(1)!)

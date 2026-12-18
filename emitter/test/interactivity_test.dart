@@ -1315,7 +1315,6 @@ void main() {
         for (var idx = 0; idx < 3; idx++) {
           final k = idx == 0 ? 'rinp1_0:not(:checked)' : 'rinp1_$idx:checked';
           stateIndex[k] = ['rlbl1_$idx'];
-          openers[k] = ['rlbl1_$idx'];
         }
         child = {
           'id': 'rrow1',
@@ -1430,6 +1429,13 @@ void main() {
       name: 'pkg',
       options: const Options(plain: true, states: true, sourceShapeOnly: true, splitStyles: false, foldRepeats: true),
     );
+
+    final lateRadTokSrc = File('${pkgDir.path}/lib/src/late_rad_tok.dart').readAsStringSync();
+    expect(lateRadTokSrc, contains('class _TokensAlt extends StatefulWidget'));
+    expect(lateRadTokSrc, contains('var _selected = 0;'));
+    final lateRadStateSrc = File('${pkgDir.path}/lib/src/late_rad_state.dart').readAsStringSync();
+    expect(lateRadStateSrc, contains('class _LateRadStateStateAlt extends StatefulWidget'));
+    expect(lateRadStateSrc, contains('var _selected = 0;'));
 
     File('${pkgDir.path}/test/mixed_pop_test.dart').writeAsStringSync('''
 import 'package:flutter/services.dart' show LogicalKeyboardKey;
