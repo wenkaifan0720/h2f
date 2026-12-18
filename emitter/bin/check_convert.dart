@@ -522,7 +522,7 @@ environment:
 dependencies:
   flutter:
     sdk: flutter
-  css_box: ^0.1.5
+  css_box: ^0.1.7
   flutter_svg: ^2.2.0
 dev_dependencies:
   flutter_test:

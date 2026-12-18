@@ -488,7 +488,7 @@ class Stage8Printer {
     // pubspec.yaml (with path dependency to css_box when supplied, else pub.dev).
     final cssBoxDep = cssBoxPath != null
         ? '  css_box:\n    path: $cssBoxPath\n'
-        : '  css_box: ^0.1.6\n';
+        : '  css_box: ^0.1.7\n';
     files['pubspec.yaml'] = '''name: $packageName
 publish_to: none
 environment:
