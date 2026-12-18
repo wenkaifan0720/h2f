@@ -3809,5 +3809,473 @@ void main() {
         if (tmp.existsSync()) tmp.deleteSync(recursive: true);
       }
     });
+
+    test('Audit #9 P1s & P2s live Flutter test: mutually reordering loops, descendant focus-within transfer, local press unmount/multi-touch, local hover multi-mouse, and reserved hostRepeat binders', () {
+      Map<String, dynamic> bothLoopsBody(String bHoverOrder) => _el(
+        'body',
+        id: 'b',
+        style: const {'display': 'block', 'margin-top': '0px', 'margin-bottom': '0px', 'margin-left': '0px', 'margin-right': '0px'},
+        kids: [
+          _el(
+            'div',
+            id: 'row',
+            style: const {'display': 'flex', 'flex-direction': 'row', 'column-gap': '1%'},
+            kids: [
+              {
+                'id': 'loop_a',
+                'tag': 'div',
+                'slotLoop': const {'var': 'i', 'count': '3'},
+                'style': const {'display': 'block', 'width': '100px', 'height': '20px', 'order': '0', 'background-color': 'rgb(1, 2, 3)'},
+                'ranges': const [
+                  {'min': 0, 'max': 599, 'style': {'order': '1'}},
+                  {'min': 600, 'max': null, 'style': {'order': '0'}},
+                ],
+                'states': const {
+                  'loop_a:hover': {
+                    'style': {'order': '1', 'background-color': 'rgb(10, 11, 12)'},
+                  },
+                },
+                'children': const [
+                  {'text': 'ATile'},
+                ],
+              },
+              {
+                'id': 'loop_b',
+                'tag': 'div',
+                'slotLoop': const {'var': 'j', 'count': '3'},
+                'style': const {'display': 'block', 'width': '100px', 'height': '20px', 'order': '0', 'background-color': 'rgb(17, 18, 19)'},
+                'states': {
+                  'loop_b:hover': {
+                    'style': {'order': bHoverOrder, 'width': '90px', 'background-color': 'rgb(26, 27, 28)'},
+                  },
+                },
+                'children': const [
+                  {'text': 'BTile'},
+                ],
+              },
+            ],
+          ),
+        ],
+      );
+
+      final bothBody = bothLoopsBody('2');
+      final mutualBody = bothLoopsBody('-1');
+
+      // Screen 3: Audit #9 P1 #2 — card:focus-within sets order: 1 + width + color, with child MixBtn and sibling S.
+      final mixedFocusOrderBody = _el(
+        'body',
+        id: 'b',
+        style: const {'display': 'block', 'margin-top': '0px', 'margin-bottom': '0px', 'margin-left': '0px', 'margin-right': '0px'},
+        kids: [
+          _el(
+            'div',
+            id: 'row',
+            style: const {'display': 'flex', 'flex-direction': 'row', 'column-gap': '1%'},
+            kids: [
+              {
+                'id': 'card',
+                'tag': 'div',
+                'slotLoop': const {'var': 'i', 'count': '2'},
+                'style': const {'display': 'block', 'width': '100px', 'height': '30px', 'order': '0', 'background-color': 'rgb(1, 2, 3)'},
+                'states': const {
+                  'card:focus-within': {
+                    'style': {'order': '1', 'width': '120px', 'background-color': 'rgb(10, 11, 12)'},
+                  },
+                },
+                'children': [
+                  {
+                    'id': 'btn',
+                    'tag': 'button',
+                    'style': const {'display': 'block', 'width': '80px', 'height': '20px', 'background-color': 'rgb(20, 21, 22)'},
+                    'states': const {
+                      'btn:focus': {
+                        'style': {'background-color': 'rgb(30, 31, 32)'},
+                      },
+                      'btn:focus-visible': {
+                        'style': {'width': '90px'},
+                      },
+                    },
+                    'children': const [
+                      {'text': 'MixBtn'},
+                    ],
+                  },
+                ],
+              },
+              _el('div', id: 's', style: const {'display': 'block', 'width': '20px', 'height': '20px', 'order': '0'}, kids: ['S']),
+            ],
+          ),
+        ],
+      );
+
+      // Screen 4: Audit #9 P1 #3 & P2 #1a — color-only local active loop (no order change).
+      final activeLocalBody = _el(
+        'body',
+        id: 'b',
+        style: const {'display': 'block', 'margin-top': '0px', 'margin-bottom': '0px', 'margin-left': '0px', 'margin-right': '0px'},
+        kids: [
+          _el(
+            'div',
+            id: 'row',
+            style: const {'display': 'flex', 'flex-direction': 'row', 'column-gap': '1%'},
+            kids: [
+              {
+                'id': 'tile',
+                'tag': 'div',
+                'slotLoop': const {'var': 'i', 'count': '3'},
+                'style': const {'display': 'block', 'width': '100px', 'height': '20px', 'order': '0', 'background-color': 'rgb(1, 2, 3)'},
+                'states': const {
+                  'tile:active': {
+                    'style': {'background-color': 'rgb(10, 11, 12)'},
+                  },
+                },
+                'children': const [
+                  {'text': 'PressTile'},
+                ],
+              },
+              _el('div', id: 's', style: const {'display': 'block', 'width': '20px', 'height': '20px', 'order': '0'}, kids: ['S']),
+            ],
+          ),
+        ],
+      );
+
+      // Screen 5: Audit #9 P2 #1b — color-only local hover loop (no ranges, no order change).
+      final hoverLocalBody = _el(
+        'body',
+        id: 'b',
+        style: const {'display': 'block', 'margin-top': '0px', 'margin-bottom': '0px', 'margin-left': '0px', 'margin-right': '0px'},
+        kids: [
+          _el(
+            'div',
+            id: 'row',
+            style: const {'display': 'flex', 'flex-direction': 'row', 'column-gap': '1%'},
+            kids: [
+              {
+                'id': 'tile',
+                'tag': 'div',
+                'slotLoop': const {'var': 'i', 'count': '3'},
+                'style': const {'display': 'block', 'width': '100px', 'height': '20px', 'order': '0', 'background-color': 'rgb(1, 2, 3)'},
+                'states': const {
+                  'tile:hover': {
+                    'style': {'background-color': 'rgb(10, 11, 12)'},
+                  },
+                },
+                'children': const [
+                  {'text': 'HoverTile'},
+                ],
+              },
+              _el('div', id: 's', style: const {'display': 'block', 'width': '20px', 'height': '20px', 'order': '0'}, kids: ['S']),
+            ],
+          ),
+        ],
+      );
+
+      // Screens 6 & 7: Audit #9 P2 #2 — hostRepeat itemVar colliding with Dart type `int` or generated notifier `_div2Hovered`.
+      Map<String, dynamic> hostBinderBody(String itemVar) => _el(
+        'body',
+        id: 'b',
+        style: const {'display': 'block', 'margin-top': '0px', 'margin-bottom': '0px', 'margin-left': '0px', 'margin-right': '0px'},
+        kids: [
+          _el(
+            'div',
+            id: 'row',
+            style: const {'display': 'flex', 'flex-direction': 'row', 'column-gap': '1%'},
+            kids: [
+              {
+                'id': 'tile',
+                'tag': 'div',
+                'hostRepeat': {'collection': 'items', 'itemVar': itemVar, 'countExpr': '3'},
+                'style': const {'display': 'block', 'width': '100px', 'height': '20px', 'order': '0', 'background-color': 'rgb(1, 2, 3)'},
+                'ranges': const [
+                  {'min': 0, 'max': 599, 'style': {'order': '1'}},
+                  {'min': 600, 'max': null, 'style': {'order': '0'}},
+                ],
+                'states': const {
+                  'tile:hover': {
+                    'style': {'order': '1', 'background-color': 'rgb(10, 11, 12)'},
+                  },
+                },
+                'children': const [
+                  {'text': 'BinderTile'},
+                ],
+              },
+              _el('div', id: 's', style: const {'display': 'block', 'width': '20px', 'height': '20px', 'order': '0'}, kids: ['S']),
+            ],
+          ),
+        ],
+      );
+
+      // Codegen assertions for P1 #1: Both & Mutual keep BOTH A and B as per-iteration ValueNotifier<Set<int>>.
+      for (final (name, body) in [('both_check', bothBody), ('mutual_check', mutualBody)]) {
+        final code = _emit(
+          _makePage(
+            body,
+            id: name,
+            stateIndex: const {
+              'loop_a:hover': ['loop_a'],
+              'loop_b:hover': ['loop_b'],
+            },
+          ),
+        );
+        expect(_occurrences(code, 'ValueNotifier<Set<int>>(<int>{})'), 2, reason: '$name must isolate both loops');
+        expect(code, isNot(contains('ValueNotifier<bool>')), reason: '$name must not collapse either loop to shared bool');
+      }
+
+      final tmp = Directory.systemTemp.createTempSync('h2f_wave3_audit9_');
+      try {
+        writePackage(
+          [
+            _makePage(
+              bothBody,
+              id: 'both_loops',
+              stateIndex: const {
+                'loop_a:hover': ['loop_a'],
+                'loop_b:hover': ['loop_b'],
+              },
+            ),
+            _makePage(
+              mutualBody,
+              id: 'mutual_loops',
+              stateIndex: const {
+                'loop_a:hover': ['loop_a'],
+                'loop_b:hover': ['loop_b'],
+              },
+            ),
+            _makePage(
+              mixedFocusOrderBody,
+              id: 'mixed_focus_order',
+              stateIndex: const {
+                'card:focus-within': ['card'],
+                'btn:focus': ['btn'],
+                'btn:focus-visible': ['btn'],
+              },
+            ),
+            _makePage(
+              activeLocalBody,
+              id: 'active_local',
+              stateIndex: const {'tile:active': ['tile']},
+            ),
+            _makePage(
+              hoverLocalBody,
+              id: 'hover_local',
+              stateIndex: const {'tile:hover': ['tile']},
+            ),
+            _makePage(
+              hostBinderBody('int'),
+              id: 'binder_int',
+              stateIndex: const {'tile:hover': ['tile']},
+            ),
+            _makePage(
+              hostBinderBody('_div2Hovered'),
+              id: 'binder_field',
+              stateIndex: const {'tile:hover': ['tile']},
+            ),
+          ],
+          tmp.path,
+          name: 'h2f_wave3_audit9',
+          options: const Options(plain: true, states: true, foldRepeats: true, splitStyles: true),
+        );
+
+        final pubGet = Process.runSync('flutter', ['pub', 'get'], workingDirectory: tmp.path);
+        expect(pubGet.exitCode, 0, reason: 'flutter pub get failed:\n${pubGet.stdout}\n${pubGet.stderr}');
+
+        final analyzeRes = Process.runSync(
+          'flutter',
+          ['analyze', '--fatal-infos', '--fatal-warnings'],
+          workingDirectory: tmp.path,
+        );
+        expect(analyzeRes.exitCode, 0, reason: 'flutter analyze failed:\n${analyzeRes.stdout}\n${analyzeRes.stderr}');
+
+        final testDir = Directory('${tmp.path}/test')..createSync(recursive: true);
+        File('${testDir.path}/audit9_runtime_test.dart').writeAsStringSync('''
+import 'dart:ui';
+import 'package:flutter/gestures.dart';
+import 'package:flutter/material.dart';
+import 'package:flutter_test/flutter_test.dart';
+import 'package:h2f_wave3_audit9/h2f_wave3_audit9.dart';
+
+void main() {
+  for (final (label, widget, bMovesAfterA) in [
+    ('Both (B hover order 2)', const BothLoops(), true),
+    ('Mutual (B hover order -1)', const MutualLoops(), false),
+  ]) {
+    for (final width in [580.0, 800.0]) {
+      testWidgets('Audit #9 P1 #1 \$label isolates both A and B hover independently at \${width.toInt()}px', (tester) async {
+        tester.view.physicalSize = Size(width, 400);
+        tester.view.devicePixelRatio = 1.0;
+        addTearDown(tester.view.reset);
+
+        await tester.pumpWidget(MaterialApp(home: Scaffold(body: SizedBox(width: width, child: widget))));
+        await tester.pump();
+
+        Finder aBox(int idx) => find.ancestor(of: find.text('ATile').at(idx), matching: find.byType(ColoredBox)).first;
+        Finder bBox(int idx) => find.ancestor(of: find.text('BTile').at(idx), matching: find.byType(ColoredBox)).first;
+
+        final mouse = await tester.createGesture(kind: PointerDeviceKind.mouse);
+        await mouse.addPointer(location: const Offset(500, 300));
+        addTearDown(mouse.removePointer);
+
+        // Hover A[0] -> ONLY 1 A tile highlights (not all 3!).
+        await mouse.moveTo(tester.getCenter(aBox(0)));
+        await tester.pumpAndSettle();
+        final aHi = [for (var k = 0; k < 3; k++) if (tester.widget<ColoredBox>(aBox(k)).color == const Color(0xFF0A0B0C)) k];
+        expect(aHi.length, 1);
+
+        // Move away -> 0 A tiles highlighted.
+        await mouse.moveTo(const Offset(500, 300));
+        await tester.pumpAndSettle();
+        expect([for (var k = 0; k < 3; k++) if (tester.widget<ColoredBox>(aBox(k)).color == const Color(0xFF0A0B0C)) k], isEmpty);
+
+        // Hover B[0] -> ONLY 1 B tile highlights and moves to its hover order bucket!
+        await mouse.moveTo(tester.getCenter(bBox(0)));
+        await tester.pumpAndSettle();
+        final bHi = [for (var k = 0; k < 3; k++) if (tester.widget<ColoredBox>(bBox(k)).color == const Color(0xFF1A1B1C)) k];
+        expect(bHi.length, 1);
+        final aLefts = [for (var k = 0; k < 3; k++) tester.getTopLeft(aBox(k)).dx];
+        final hoveredBLeft = tester.getTopLeft(bBox(bHi.single)).dx;
+        if (bMovesAfterA) {
+          expect(hoveredBLeft, greaterThan(aLefts.reduce((a, b) => a > b ? a : b)));
+        } else {
+          expect(hoveredBLeft, lessThan(aLefts.reduce((a, b) => a < b ? a : b)));
+        }
+
+        // Move away -> 0 B tiles highlighted.
+        await mouse.moveTo(const Offset(500, 300));
+        await tester.pumpAndSettle();
+        expect([for (var k = 0; k < 3; k++) if (tester.widget<ColoredBox>(bBox(k)).color == const Color(0xFF1A1B1C)) k], isEmpty);
+        expect(tester.takeException(), isNull);
+      });
+    }
+  }
+
+  for (final idx in [0, 1]) {
+    testWidgets('Audit #9 P1 #2 card focus-within order:1 keeps child MixBtn \$idx focused after S and blurs cleanly', (tester) async {
+      FocusManager.instance.highlightStrategy = FocusHighlightStrategy.alwaysTraditional;
+      addTearDown(() => FocusManager.instance.highlightStrategy = FocusHighlightStrategy.automatic);
+      tester.view.physicalSize = const Size(700, 400);
+      tester.view.devicePixelRatio = 1.0;
+      addTearDown(tester.view.reset);
+
+      await tester.pumpWidget(
+        const MaterialApp(
+          home: Scaffold(
+            body: FocusScope(autofocus: true, child: MixedFocusOrder()),
+          ),
+        ),
+      );
+      await tester.pumpAndSettle();
+
+      FocusNode node(int i) => Focus.of(tester.element(find.text('MixBtn').at(i)));
+      node(idx).requestFocus();
+      await tester.pumpAndSettle();
+
+      final sX = tester.getTopLeft(find.text('S')).dx;
+      final after = [for (var i = 0; i < 2; i++) if (tester.getTopLeft(find.text('MixBtn').at(i)).dx > sX) i];
+      final focused = [for (var i = 0; i < 2; i++) if (node(i).hasPrimaryFocus) i];
+      expect(after, [1]);
+      expect(focused, [1]);
+
+      // Switch focus to the other card's button (now visual index 0) -> moves after S with primary focus!
+      node(0).requestFocus();
+      await tester.pumpAndSettle();
+      final sX2 = tester.getTopLeft(find.text('S')).dx;
+      expect([for (var i = 0; i < 2; i++) if (tester.getTopLeft(find.text('MixBtn').at(i)).dx > sX2) i], [1]);
+      expect([for (var i = 0; i < 2; i++) if (node(i).hasPrimaryFocus) i], [1]);
+
+      // Blur -> both cards return left of S with 0 focused.
+      node(1).unfocus();
+      await tester.pumpAndSettle();
+      final sReset = tester.getTopLeft(find.text('S')).dx;
+      expect([for (var i = 0; i < 2; i++) if (tester.getTopLeft(find.text('MixBtn').at(i)).dx > sReset) i], isEmpty);
+      expect([for (var i = 0; i < 2; i++) if (node(i).hasPrimaryFocus) i], isEmpty);
+      expect(tester.takeException(), isNull);
+    });
+  }
+
+  for (final cancel in [false, true]) {
+    testWidgets('Audit #9 P1 #3 ActiveLocal press release after unmount (cancel=\$cancel) never writes disposed notifier', (tester) async {
+      await tester.pumpWidget(const MaterialApp(home: Scaffold(body: ActiveLocal())));
+      await tester.pumpAndSettle();
+
+      final tile = find.ancestor(of: find.text('PressTile').at(0), matching: find.byType(ColoredBox)).first;
+      final g1 = await tester.startGesture(tester.getCenter(tile));
+      await tester.pumpAndSettle();
+      expect(tester.widget<ColoredBox>(tile).color, const Color(0xFF0A0B0C));
+
+      await tester.pumpWidget(const SizedBox());
+      await tester.pumpAndSettle();
+      if (cancel) {
+        await g1.cancel();
+      } else {
+        await g1.up();
+      }
+      await tester.pumpAndSettle();
+      expect(tester.takeException(), isNull);
+    });
+  }
+
+  testWidgets('Audit #9 P2 #1a ActiveLocal two fingers on same tile keep active until last release', (tester) async {
+    await tester.pumpWidget(const MaterialApp(home: Scaffold(body: ActiveLocal())));
+    await tester.pumpAndSettle();
+
+    final tile = find.ancestor(of: find.text('PressTile').at(0), matching: find.byType(ColoredBox)).first;
+    final pt = tester.getCenter(tile);
+    final g1 = await tester.startGesture(pt);
+    await tester.pumpAndSettle();
+    expect(tester.widget<ColoredBox>(tile).color, const Color(0xFF0A0B0C));
+
+    final g2 = await tester.startGesture(pt);
+    await tester.pumpAndSettle();
+    await g2.up();
+    await tester.pumpAndSettle();
+    expect(tester.widget<ColoredBox>(tile).color, const Color(0xFF0A0B0C));
+
+    await g1.up();
+    await tester.pumpAndSettle();
+    expect(tester.widget<ColoredBox>(tile).color, const Color(0xFF010203));
+    expect(tester.takeException(), isNull);
+  });
+
+  testWidgets('Audit #9 P2 #1b HoverLocal two hover devices keep hovered until last device exits', (tester) async {
+    tester.view.physicalSize = const Size(500, 400);
+    tester.view.devicePixelRatio = 1.0;
+    addTearDown(tester.view.reset);
+
+    await tester.pumpWidget(const MaterialApp(home: Scaffold(body: HoverLocal())));
+    await tester.pumpAndSettle();
+
+    final mid = find.ancestor(of: find.text('HoverTile').at(1), matching: find.byType(ColoredBox)).first;
+    final center = tester.getCenter(mid);
+    const outside = Offset(400, 300);
+
+    for (final device in [101, 102]) {
+      await tester.sendEventToBinding(PointerAddedEvent(device: device, kind: PointerDeviceKind.mouse, position: outside));
+      await tester.sendEventToBinding(PointerHoverEvent(device: device, kind: PointerDeviceKind.mouse, position: center));
+      await tester.pumpAndSettle();
+      expect(tester.widget<ColoredBox>(mid).color, const Color(0xFF0A0B0C));
+    }
+
+    await tester.sendEventToBinding(const PointerHoverEvent(device: 101, kind: PointerDeviceKind.mouse, position: outside));
+    await tester.pumpAndSettle();
+    expect(tester.widget<ColoredBox>(mid).color, const Color(0xFF0A0B0C));
+
+    await tester.sendEventToBinding(const PointerHoverEvent(device: 102, kind: PointerDeviceKind.mouse, position: outside));
+    await tester.pumpAndSettle();
+    expect(tester.widget<ColoredBox>(mid).color, const Color(0xFF010203));
+
+    for (final device in [101, 102]) {
+      await tester.sendEventToBinding(PointerRemovedEvent(device: device, kind: PointerDeviceKind.mouse));
+    }
+    await tester.pumpAndSettle();
+    expect(tester.takeException(), isNull);
+  });
+}
+''');
+
+        final testRes = Process.runSync('flutter', ['test', 'test/audit9_runtime_test.dart'], workingDirectory: tmp.path);
+        expect(testRes.exitCode, 0, reason: 'flutter test failed:\n${testRes.stdout}\n${testRes.stderr}');
+      } finally {
+        if (tmp.existsSync()) tmp.deleteSync(recursive: true);
+      }
+    });
   });
 }

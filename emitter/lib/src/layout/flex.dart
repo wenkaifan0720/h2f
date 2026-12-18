@@ -78,10 +78,12 @@ extension _Flex on Emitter {
       _ => _justify(mainAlign),
     };
     final align = _align(n['align-items']);
-    final kids = [
-      for (final k in _inFlow(n))
-        if (k is Node || (k as Run).text.trim().isNotEmpty) k,
+    final orderedKids = [
+      for (final e in _inFlowOrdered(n))
+        if (e.$1 is Node || (e.$1 as Run).text.trim().isNotEmpty) e,
     ];
+    final kids = [for (final e in orderedKids) e.$1];
+    final flexOrder = _hasStatefulFlexOrder(n) ? [for (final e in orderedKids) (e.$2, e.$3)] : null;
     if (!options.referenceOnly && kids.isEmpty) {
       stats.plainFlex++;
       return Call('SizedBox.shrink');
@@ -280,7 +282,7 @@ extension _Flex on Emitter {
                 }),
           'textDirection': _rtl(n) ? const Lit('TextDirection.rtl') : null,
           'liftScope': lifts.isEmpty ? null : const Lit('true'),
-          'children': ListX(cells),
+          'children': ListX(cells, flexOrder: flexOrder),
         },
       ),
       why,
@@ -1034,7 +1036,15 @@ extension _Flex on Emitter {
         'mainAxisAlignment': justify == 'MainAxisAlignment.start' ? null : Lit(justify),
         'crossAxisAlignment': cross == 'CrossAxisAlignment.center' ? null : Lit(cross),
         'spacing': gap == 0 ? null : nx(gap),
-        'children': ListX([for (final k in kids) _box(k as Node, Ctx(row ? Parent.row : Parent.column))]),
+        'children': ListX(
+          [for (final k in kids) _box(k as Node, Ctx(row ? Parent.row : Parent.column))],
+          flexOrder: _hasStatefulFlexOrder(n)
+              ? [
+                  for (final e in _inFlowOrdered(n))
+                    if (e.$1 is Node || (e.$1 as Run).text.trim().isNotEmpty) (e.$2, e.$3),
+                ]
+              : null,
+        ),
       },
     );
   }
@@ -1138,7 +1148,18 @@ extension _Flex on Emitter {
         'crossAxisAlignment': wrapCross == 'WrapCrossAlignment.start' ? null : Lit(wrapCross),
         'spacing': gapX ?? (gap == 0 ? null : nx(gap)),
         'runSpacing': runGapX ?? (runGap == 0 ? null : nx(runGap)),
-        'children': ListX(children),
+        'children': ListX(
+          children,
+          flexOrder: _hasStatefulFlexOrder(n)
+              ? () {
+                  final ord = [
+                    for (final e in _inFlowOrdered(n))
+                      if (e.$1 is Node || (e.$1 as Run).text.trim().isNotEmpty) (e.$2, e.$3),
+                  ];
+                  return ord.length == children.length ? ord : null;
+                }()
+              : null,
+        ),
       },
     );
   }
@@ -2478,7 +2499,18 @@ extension _Flex on Emitter {
         'crossAxisAlignment': rowAlign == 'CrossAxisAlignment.center' ? null : Lit(rowAlign),
         'textBaseline': rowAlign == 'CrossAxisAlignment.baseline' ? const Lit('TextBaseline.alphabetic') : null,
         'spacing': explicitGap ? null : (gapX ?? (gap == 0 ? null : nx(gap))),
-        'children': ListX(children),
+        'children': ListX(
+          children,
+          flexOrder: _hasStatefulFlexOrder(n)
+              ? () {
+                  final ord = [
+                    for (final e in _inFlowOrdered(n))
+                      if (e.$1 is Node || (e.$1 as Run).text.trim().isNotEmpty) (e.$2, e.$3),
+                  ];
+                  return ord.length == children.length ? ord : null;
+                }()
+              : null,
+        ),
       },
     );
     // Stretched items need the line's depth: as deep as its deepest item.

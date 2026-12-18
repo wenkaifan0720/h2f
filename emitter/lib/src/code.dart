@@ -1097,8 +1097,13 @@ String? _namedArgType(String callee, String arg) => switch ((callee, arg)) {
 
 /// A list literal.
 class ListX extends X {
-  ListX(this.items);
+  ListX(this.items, {this.flexOrder});
   final List<X> items;
+
+  /// Optional per-item `(cssOrder, docIndex)` metadata attached to flex/grid
+  /// children lists whose items reorder across interactive states so `_mergeList`
+  /// can merge per-order buckets without cross-loop state contamination.
+  final List<(int, int)>? flexOrder;
   bool? _k;
 
   /// Clears any cached const-ness result after in-place item folding.

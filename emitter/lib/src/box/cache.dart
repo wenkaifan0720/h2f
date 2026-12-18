@@ -702,7 +702,7 @@ X _mapChildren(X x, X Function(X) visit) {
           ? l
           : l is MapX
           ? MapX(l.keys, items)
-          : ListX(items);
+          : ListX(items, flexOrder: l.flexOrder);
     case Named n:
       final body = child(n.inner);
       return changed ? Named(n.name, body) : n;

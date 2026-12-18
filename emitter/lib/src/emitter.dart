@@ -10242,7 +10242,7 @@ class Emitter {
         case MapX m:
           out = MapX(m.keys, [for (final i in m.items) walk(i, lo, hi, dark)]);
         case ListX l:
-          out = ListX([for (final i in l.items) walk(i, lo, hi, dark)]);
+          out = ListX([for (final i in l.items) walk(i, lo, hi, dark)], flexOrder: l.flexOrder);
         case Named nm:
           out = Named(nm.name, walk(nm.inner, lo, hi, dark));
         case Fn f:
@@ -12158,6 +12158,82 @@ class Emitter {
       return '$fp#$kind#$n';
     }
 
+    // When every input list carries CSS `(order, docIndex)` metadata from a
+    // flex/grid container whose children reorder across states, merge directly
+    // by `(order, docIndex, baseKey)` buckets sorted in `(order ASC, doc ASC)`.
+    // Every item's condition then depends only on its own state/width, even
+    // when two or more adjacent loops independently reorder across each other.
+    if (ls.every((l) => l.flexOrder != null && l.flexOrder!.length == l.items.length)) {
+      final keyMeta = <String, (int, int, int)>{};
+      List<(String, X)> ordKeyList(ListX l, {bool record = false}) {
+        final seen = <String, int>{};
+        final occs = <String, int>{};
+        final fo = l.flexOrder!;
+        return [
+          for (var j = 0; j < l.items.length; j++)
+            () {
+              final x = l.items[j];
+              final (ord, doc) = fo[j];
+              final bk = baseItemKey(x, seen);
+              final raw = '$bk@ord:$ord:$doc';
+              final occ = occs[raw] = (occs[raw] ?? 0) + 1;
+              final key = occ == 1 ? raw : '$raw#$occ';
+              if (record) keyMeta[key] = (ord, doc, occ);
+              return (key, x);
+            }(),
+        ];
+      }
+
+      final holders = <String, Set<String>>{};
+      for (final l in ls) {
+        for (final (key, x) in ordKeyList(l)) {
+          for (final id in _outerIds(x)) {
+            (holders[id] ??= {}).add(key);
+          }
+        }
+      }
+      final across = {
+        for (final MapEntry(:key, :value) in holders.entries)
+          if (value.length > 1) key,
+      };
+      if (across.isNotEmpty) ls = _hoist(ls, only: across).cast<ListX>();
+      final ordKeyed = [for (final l in ls) ordKeyList(l, record: true)];
+      final ordByKey = [
+        for (final list in ordKeyed) {for (final e in list.reversed) e.$1: e.$2},
+      ];
+      final sortedKeys = keyMeta.keys.toList()
+        ..sort((a, b) {
+          final ma = keyMeta[a]!;
+          final mb = keyMeta[b]!;
+          final c1 = ma.$1.compareTo(mb.$1);
+          if (c1 != 0) return c1;
+          final c2 = ma.$2.compareTo(mb.$2);
+          if (c2 != 0) return c2;
+          final c3 = ma.$3.compareTo(mb.$3);
+          return c3 != 0 ? c3 : a.compareTo(b);
+        });
+      final outItems = <X>[];
+      final outOrders = <(int, int)>[];
+      for (final k in sortedKeys) {
+        final vals = [for (final m in ordByKey) m[k]];
+        final merged = _merge(vals);
+        final on = [for (final v in vals) v != null];
+        if (on.every((v) => v)) {
+          outItems.add(merged);
+        } else {
+          final outer = _variants != null ? _variantTest(on) : _test(on);
+          if (merged case final Cond inner) {
+            outItems.add(Cond(_andBool(outer, inner.test), inner.item));
+          } else {
+            outItems.add(Cond(outer, merged));
+          }
+        }
+        final m = keyMeta[k]!;
+        outOrders.add((m.$1, m.$2));
+      }
+      return ListX(outItems, flexOrder: outOrders);
+    }
+
     // When a single list contains multiple conditional/split copies of the same
     // base key (e.g. a responsive-order `Cond(ForX)` split before and after a
     // stationary sibling), disambiguate that key across all lists by its
@@ -12632,6 +12708,12 @@ class Emitter {
         return true;
       case (ListX x, ListX y):
         if ((x is MapX ? x.keys.join('|') : null) != (y is MapX ? y.keys.join('|') : null)) return false;
+        if (x.flexOrder?.length != y.flexOrder?.length) return false;
+        if (x.flexOrder != null) {
+          for (var i = 0; i < x.flexOrder!.length; i++) {
+            if (x.flexOrder![i] != y.flexOrder![i]) return false;
+          }
+        }
         if (x.items.length != y.items.length) return false;
         for (var i = 0; i < x.items.length; i++) {
           if (!_same(x.items[i], y.items[i])) return false;
@@ -12710,7 +12792,8 @@ class Emitter {
       Tok t => 'T${s(t.key)}',
       MapX m when exact => 'M${m.keys.map(s).join()}:${ids(m.items)}',
       MapX m => 'M${s(m.keys.join('|'))}${ids(m.items)}',
-      ListX l => 'A${ids(l.items)}',
+      ListX l =>
+        'A${l.flexOrder == null ? '' : '#${l.flexOrder!.map((o) => '${o.$1}:${o.$2}').join(',')}'}${ids(l.items)}',
       Call c =>
         'C${s(c.name)}${c.ctorConst ? 1 : 0}(${ids(c.pos)})'
             '${(exact ? c.named.keys : ([...c.named.keys]..sort())).map((k) => '${s(k)}=${switch (c.named[k]) {

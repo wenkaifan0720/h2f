@@ -68,6 +68,68 @@ extension _Flow on Emitter {
     });
   }
 
+  /// Like [_inFlow], returning each visible item paired with its `(cssOrder, docIndex)`
+  /// where `docIndex` counts all non-abs/non-sr elements before `display: none` filtering
+  /// so document positions stay invariant when siblings toggle `display: none`.
+  List<(Kid, int, int)> _inFlowOrdered(Node n) {
+    final entries = <(Kid, int, int)>[];
+    var doc = 0;
+    void collect(Node parent) {
+      for (final k in parent.kids) {
+        if (k is Run) {
+          entries.add((k, 0, doc++));
+        } else if (k is Node && !_isAbs(k) && !_isSrHiddenInput(k)) {
+          if (identical(k, _hoistedLegend)) continue;
+          final d = _display(k);
+          if (d == 'contents') {
+            collect(k);
+          } else {
+            final idx = doc++;
+            if (d == 'none') continue;
+            entries.add((k, int.tryParse(k['order'] ?? '') ?? 0, idx));
+          }
+        }
+      }
+    }
+
+    collect(n);
+    if (!const {'flex', 'inline-flex', 'grid', 'inline-grid'}.contains(_display(n)) ||
+        entries.every((e) => e.$2 == 0)) {
+      return entries;
+    }
+    return entries..sort((a, b) {
+      final o = a.$2.compareTo(b.$2);
+      return o != 0 ? o : a.$3.compareTo(b.$3);
+    });
+  }
+
+  /// Whether any direct/flattened child of [n] has a stateful CSS `order` change.
+  bool _hasStatefulFlexOrder(Node n) {
+    if (_stateReorderIds.isEmpty) return false;
+    bool check(Node parent) {
+      for (final k in parent.kids) {
+        if (k is! Node || _isAbs(k) || _isSrHiddenInput(k)) continue;
+        if (identical(k, _hoistedLegend)) continue;
+        if (k.id != null && _stateReorderIds.contains(k.id)) return true;
+        if (_display(k) == 'contents' && check(k)) return true;
+      }
+      return false;
+    }
+
+    return check(n);
+  }
+
+  /// Returns per-child `(cssOrder, docIndex)` pairs for [n] when any direct/flattened
+  /// child has stateful `order` changes and the lowered list length matches [count].
+  List<(int, int)>? _flexOrderFor(Node n, int count) {
+    if (!_hasStatefulFlexOrder(n)) return null;
+    final ord = [
+      for (final e in _inFlowOrdered(n))
+        if (e.$1 is Node || (e.$1 as Run).text.trim().isNotEmpty) (e.$2, e.$3),
+    ];
+    return ord.length == count ? ord : null;
+  }
+
   /// An atomic inline: one unbreakable box on a line (CSS 2.1 9.2.2).
   bool _atomic(Node k) {
     final d = _display(k);
@@ -1008,16 +1070,19 @@ extension _Flow on Emitter {
                   'crossAxisAlignment': const Lit('CrossAxisAlignment.stretch'),
                   'verticalDirection': reverse ? const Lit('VerticalDirection.up') : null,
                   'spacing': gapX ?? (gap == 0 ? null : nx(gap)),
-                  'children': ListX([
-                    for (final (kn, _) in shrinkPairs)
-                      Call(
-                        'Expanded',
-                        named: {
-                          'flex': flexMap[kn] == 1 ? null : Lit('${flexMap[kn]}'),
-                          'child': _box(kn, const Ctx(Parent.column, tightH: true), frame: true),
-                        },
-                      ),
-                  ]),
+                  'children': ListX(
+                    [
+                      for (final (kn, _) in shrinkPairs)
+                        Call(
+                          'Expanded',
+                          named: {
+                            'flex': flexMap[kn] == 1 ? null : Lit('${flexMap[kn]}'),
+                            'child': _box(kn, const Ctx(Parent.column, tightH: true), frame: true),
+                          },
+                        ),
+                    ],
+                    flexOrder: _flexOrderFor(n, shrinkPairs.length),
+                  ),
                 },
               );
             }
@@ -1499,7 +1564,7 @@ extension _Flow on Emitter {
         'crossAxisAlignment': Lit(promoteColStretch ? 'CrossAxisAlignment.stretch' : align),
         'verticalDirection': reverse ? const Lit('VerticalDirection.up') : null,
         'spacing': explicitGap ? null : (gapX ?? (gap == 0 ? null : nx(gap))),
-        'children': ListX(children),
+        'children': ListX(children, flexOrder: _flexOrderFor(n, children.length)),
       },
     );
     if (canOverflowCol || canOverflowUnstretchedRow) {
