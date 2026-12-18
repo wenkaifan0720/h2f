@@ -671,6 +671,534 @@ extension _PureStates on Emitter {
       for (final d in _defs) d: freeScoped[d]!.intersection(suppliedScoped[d]!),
     };
 
+    // 5b. Disambiguate shadowed nested loop binders (e.g. nested `hostRepeat`
+    //     loops with omitted `itemVar` both defaulting to `i`, or nested
+    //     `ForX.repeat`) via capture-avoiding alpha-renaming so every enclosing
+    //     loop index remains uniquely addressable inside inner loops.
+    {
+      final staticReserved = <String>{
+        ...Emitter._reservedParams,
+        'context',
+        'widget',
+        'key',
+        'child',
+        'value',
+        'state',
+        'setState',
+        'build',
+        '_',
+      };
+      void collectAllIds(X root, Map<X, X> defSubst) {
+        final seenI = Set<X>.identity();
+        final idRx = RegExp(r'\b[A-Za-z_][A-Za-z0-9_]*\b');
+        void scanCode(String s) {
+          for (final m in idRx.allMatches(s)) {
+            staticReserved.add(m[0]!);
+          }
+        }
+
+        void walk(X x) {
+          if (defSubst.containsKey(x)) return;
+          if (!seenI.add(x)) return;
+          switch (x) {
+            case Ref r:
+              walk(r.call ?? r.body);
+            case Sel s:
+              walk(s.flag);
+              walk(s.on);
+              walk(s.off);
+            case Call c:
+              c.pos.forEach(walk);
+              c.named.values.forEach(walk);
+            case MapX m:
+              m.items.forEach(walk);
+            case ListX l:
+              l.items.forEach(walk);
+            case Named nm:
+              walk(nm.inner);
+            case Fn f:
+              scanCode(f.params);
+              walk(f.body);
+            case Then t:
+              walk(t.target);
+              scanCode(t.suffix);
+            case Pick p:
+              for (final (_, v) in p.runs) {
+                walk(v);
+              }
+            case Cond c:
+              scanCode(c.test);
+              walk(c.item);
+            case ForX f:
+              final b = f.countExpr != null ? f.binder : (f.count != null ? 'i' : f.binder);
+              if (b.isNotEmpty) staticReserved.add(b);
+              if (f.countExpr != null) scanCode(f.countExpr!);
+              if (f.data != null) walk(f.data!);
+              walk(f.body);
+            case RecordX r:
+              for (final (_, v) in r.fields) {
+                walk(v);
+              }
+            case Lit l:
+              scanCode(l.code);
+            case Param p:
+              scanCode(p.name);
+            case Tap _ || Tok _:
+          }
+        }
+
+        walk(root);
+      }
+
+      if (_tree != null) collectAllIds(_tree!, const {});
+      for (final d in _defs) {
+        for (final p in d.params) {
+          staticReserved.add(p.$1);
+        }
+        collectAllIds(d.body, d.subst);
+      }
+
+      bool isIdentStart(int c) =>
+          (c >= 65 && c <= 90) || (c >= 97 && c <= 122) || c == 95 || c == 36;
+      bool isIdentPart(int c) => isIdentStart(c) || (c >= 48 && c <= 57);
+
+      String renameCode(String code, String oldId, String newId) {
+        if (!code.contains(oldId)) return code;
+        final out = StringBuffer();
+        var i = 0;
+        final n = code.length;
+        int prevNonSpaceIdx(int pos) {
+          var p = pos - 1;
+          while (p >= 0 && (code.codeUnitAt(p) == 32 || code.codeUnitAt(p) == 9 || code.codeUnitAt(p) == 10 || code.codeUnitAt(p) == 13)) {
+            p--;
+          }
+          return p;
+        }
+
+        int nextNonSpaceIdx(int pos) {
+          var p = pos;
+          while (p < n && (code.codeUnitAt(p) == 32 || code.codeUnitAt(p) == 9 || code.codeUnitAt(p) == 10 || code.codeUnitAt(p) == 13)) {
+            p++;
+          }
+          return p;
+        }
+
+        while (i < n) {
+          final ch = code.codeUnitAt(i);
+          // Raw string literal: r'...' / r"..." / r'''...''' / r"""..."""
+          if (ch == 114 &&
+              i + 1 < n &&
+              (code.codeUnitAt(i + 1) == 39 || code.codeUnitAt(i + 1) == 34) &&
+              (i == 0 || !isIdentPart(code.codeUnitAt(i - 1)))) {
+            final q = code.codeUnitAt(i + 1);
+            final triple = i + 3 < n && code.codeUnitAt(i + 2) == q && code.codeUnitAt(i + 3) == q;
+            final delim = triple ? String.fromCharCodes([q, q, q]) : String.fromCharCode(q);
+            final end = code.indexOf(delim, i + 1 + delim.length);
+            if (end < 0) {
+              out.write(code.substring(i));
+              break;
+            }
+            out.write(code.substring(i, end + delim.length));
+            i = end + delim.length;
+            continue;
+          }
+          // Normal string literal with interpolation support.
+          if (ch == 39 || ch == 34) {
+            final q = ch;
+            final triple = i + 2 < n && code.codeUnitAt(i + 1) == q && code.codeUnitAt(i + 2) == q;
+            final delimLen = triple ? 3 : 1;
+            out.write(code.substring(i, i + delimLen));
+            i += delimLen;
+            while (i < n) {
+              final c = code.codeUnitAt(i);
+              if (c == 92 && i + 1 < n) {
+                out.write(code.substring(i, i + 2));
+                i += 2;
+                continue;
+              }
+              if (c == 36) {
+                if (i + 1 < n && code.codeUnitAt(i + 1) == 123) {
+                  // `${...}` interpolation
+                  var depth = 1;
+                  var j = i + 2;
+                  while (j < n && depth > 0) {
+                    final cj = code.codeUnitAt(j);
+                    if (cj == 123) depth++;
+                    if (cj == 125) depth--;
+                    j++;
+                  }
+                  final inner = code.substring(i + 2, j - (depth == 0 ? 1 : 0));
+                  out.write(r'${');
+                  out.write(renameCode(inner, oldId, newId));
+                  if (depth == 0) out.write('}');
+                  i = j;
+                  continue;
+                }
+                if (i + 1 < n && isIdentStart(code.codeUnitAt(i + 1))) {
+                  var j = i + 2;
+                  while (j < n && isIdentPart(code.codeUnitAt(j))) {
+                    j++;
+                  }
+                  final ident = code.substring(i + 1, j);
+                  out.write(r'$');
+                  out.write(ident == oldId ? newId : ident);
+                  i = j;
+                  continue;
+                }
+              }
+              if (triple) {
+                if (i + 2 < n && code.codeUnitAt(i) == q && code.codeUnitAt(i + 1) == q && code.codeUnitAt(i + 2) == q) {
+                  out.write(code.substring(i, i + 3));
+                  i += 3;
+                  break;
+                }
+              } else if (c == q) {
+                out.writeCharCode(q);
+                i++;
+                break;
+              }
+              out.writeCharCode(c);
+              i++;
+            }
+            continue;
+          }
+          if (isIdentStart(ch)) {
+            var j = i + 1;
+            while (j < n && isIdentPart(code.codeUnitAt(j))) {
+              j++;
+            }
+            final ident = code.substring(i, j);
+            if (ident == oldId) {
+              final prev = prevNonSpaceIdx(i);
+              final next = nextNonSpaceIdx(j);
+              final isProp = i > 0 && code.codeUnitAt(i - 1) == 46;
+              final isLabel =
+                  next < n &&
+                  code.codeUnitAt(next) == 58 &&
+                  (prev >= 0 &&
+                      (code.codeUnitAt(prev) == 40 ||
+                          code.codeUnitAt(prev) == 123 ||
+                          code.codeUnitAt(prev) == 44));
+              out.write(!isProp && !isLabel ? newId : ident);
+            } else {
+              out.write(ident);
+            }
+            i = j;
+            continue;
+          }
+          out.writeCharCode(ch);
+          i++;
+        }
+        return out.toString();
+      }
+
+      X renameFreeInSubtree(X root, String oldId, String newId, Map<X, X> defSubst) {
+        final memo = Map<X, X>.identity();
+        X visit(X x) {
+          if (defSubst.containsKey(x)) return x;
+          if (memo[x] case final prev?) return prev;
+          switch (x) {
+            case Ref r:
+              if (r.call != null) {
+                final nc = visit(r.call!);
+                if (identical(nc, r.call)) return memo[r] = r;
+                return memo[r] = nc;
+              }
+              final nb = visit(r.body);
+              if (identical(nb, r.body)) return memo[r] = r;
+              return memo[r] = Ref(
+                nb,
+                hint: r.hint,
+                forced: r.forced,
+                name: r.name,
+                id: r.id,
+                extractable: r.extractable,
+                pinned: r.pinned,
+                paintBoundary: r.paintBoundary,
+              );
+            case Sel s:
+              final nf = visit(s.flag);
+              final non = visit(s.on);
+              final noff = visit(s.off);
+              final res = identical(nf, s.flag) && identical(non, s.on) && identical(noff, s.off)
+                  ? s
+                  : Sel(s.attr, nf, non, noff, renames: s.renames, otherOn: s.otherOn);
+              return memo[s] = res;
+            case Call c:
+              var changed = false;
+              final pos = [
+                for (final p in c.pos)
+                  () {
+                    final np = visit(p);
+                    if (!identical(np, p)) changed = true;
+                    return np;
+                  }(),
+              ];
+              final named = <String, X>{};
+              for (final e in c.named.entries) {
+                final nv = visit(e.value);
+                if (!identical(nv, e.value)) changed = true;
+                named[e.key] = nv;
+              }
+              return memo[c] = changed
+                  ? (Call(c.name, pos: pos, named: named, ctorConst: c.ctorConst)
+                      ..why = c.why
+                      ..sourceNode = c.sourceNode)
+                  : c;
+            case MapX m:
+              var changed = false;
+              final items = [
+                for (final it in m.items)
+                  () {
+                    final ni = visit(it);
+                    if (!identical(ni, it)) changed = true;
+                    return ni;
+                  }(),
+              ];
+              return memo[m] = changed ? MapX(m.keys, items) : m;
+            case TypedListX l:
+              var changed = false;
+              final items = [
+                for (final it in l.items)
+                  () {
+                    final ni = visit(it);
+                    if (!identical(ni, it)) changed = true;
+                    return ni;
+                  }(),
+              ];
+              return memo[l] = changed ? TypedListX(l.elementType, items) : l;
+            case ListX l:
+              var changed = false;
+              final items = [
+                for (final it in l.items)
+                  () {
+                    final ni = visit(it);
+                    if (!identical(ni, it)) changed = true;
+                    return ni;
+                  }(),
+              ];
+              return memo[l] = changed ? ListX(items) : l;
+            case Named nm:
+              final ni = visit(nm.inner);
+              return memo[nm] = identical(ni, nm.inner) ? nm : Named(nm.name, ni);
+            case Fn f:
+              final pNames = f.params
+                  .split(',')
+                  .map((p) => p.trim().split(' ').last.trim())
+                  .where((p) => p.isNotEmpty)
+                  .toSet();
+              if (pNames.contains(oldId)) return memo[f] = f;
+              final nb = visit(f.body);
+              return memo[f] = identical(nb, f.body) ? f : Fn(f.params, nb);
+            case Then t:
+              final nt = visit(t.target);
+              final ns = renameCode(t.suffix, oldId, newId);
+              return memo[t] = identical(nt, t.target) && ns == t.suffix ? t : Then(nt, ns);
+            case Pick p:
+              var changed = false;
+              final runs = [
+                for (final (bp, v) in p.runs)
+                  () {
+                    final nv = visit(v);
+                    if (!identical(nv, v)) changed = true;
+                    return (bp, nv);
+                  }(),
+              ];
+              return memo[p] = changed ? Pick(runs, p.tokens) : p;
+            case Cond c:
+              final nt = renameCode(c.test, oldId, newId);
+              final ni = visit(c.item);
+              return memo[c] = nt == c.test && identical(ni, c.item) ? c : Cond(nt, ni);
+            case ForX f:
+              final nd = f.data == null ? null : visit(f.data!);
+              final nextCount = f.countExpr == null ? null : renameCode(f.countExpr!, oldId, newId);
+              final curB = f.countExpr != null ? f.binder : (f.count != null ? 'i' : f.binder);
+              final nb = curB == oldId ? f.body : visit(f.body);
+              if (identical(nd, f.data) && nextCount == f.countExpr && identical(nb, f.body)) {
+                return memo[f] = f;
+              }
+              return memo[f] = f.countExpr != null
+                  ? ForX.indexed(f.binder, nextCount!, nb)
+                  : f.count != null
+                  ? ForX.repeat(f.count, nb)
+                  : ForX(f.binder, nd, nb);
+            case RecordX r:
+              var changed = false;
+              final fields = [
+                for (final (k, v) in r.fields)
+                  () {
+                    final nv = visit(v);
+                    if (!identical(nv, v)) changed = true;
+                    return (k, nv);
+                  }(),
+              ];
+              return memo[r] = changed ? RecordX(fields) : r;
+            case Lit l:
+              if (l.k) return l;
+              final nc = renameCode(l.code, oldId, newId);
+              return nc == l.code ? l : Lit(nc, k: false);
+            case Param p:
+              final nn = renameCode(p.name, oldId, newId);
+              return nn == p.name ? p : Param(nn);
+            case Tap _ || Tok _:
+              return x;
+          }
+        }
+
+        return visit(root);
+      }
+
+      X disambiguateLoops(X root, Map<X, X> defSubst) {
+        X visit(X x, Set<String> active) {
+          if (defSubst.containsKey(x)) return x;
+          switch (x) {
+            case Ref r:
+              if (r.call != null) {
+                final nc = visit(r.call!, active);
+                return identical(nc, r.call) ? r : nc;
+              }
+              final nb = visit(r.body, active);
+              if (identical(nb, r.body)) return r;
+              return Ref(
+                nb,
+                hint: r.hint,
+                forced: r.forced,
+                name: r.name,
+                id: r.id,
+                extractable: r.extractable,
+                pinned: r.pinned,
+                paintBoundary: r.paintBoundary,
+              );
+            case Sel s:
+              final nf = visit(s.flag, active);
+              final non = visit(s.on, active);
+              final noff = visit(s.off, active);
+              return identical(nf, s.flag) && identical(non, s.on) && identical(noff, s.off)
+                  ? s
+                  : Sel(s.attr, nf, non, noff, renames: s.renames, otherOn: s.otherOn);
+            case Call c:
+              var changed = false;
+              final pos = [
+                for (final p in c.pos)
+                  () {
+                    final np = visit(p, active);
+                    if (!identical(np, p)) changed = true;
+                    return np;
+                  }(),
+              ];
+              final named = <String, X>{};
+              for (final e in c.named.entries) {
+                final nv = visit(e.value, active);
+                if (!identical(nv, e.value)) changed = true;
+                named[e.key] = nv;
+              }
+              return changed
+                  ? (Call(c.name, pos: pos, named: named, ctorConst: c.ctorConst)
+                      ..why = c.why
+                      ..sourceNode = c.sourceNode)
+                  : c;
+            case MapX m:
+              var changed = false;
+              final items = [
+                for (final it in m.items)
+                  () {
+                    final ni = visit(it, active);
+                    if (!identical(ni, it)) changed = true;
+                    return ni;
+                  }(),
+              ];
+              return changed ? MapX(m.keys, items) : m;
+            case TypedListX l:
+              var changed = false;
+              final items = [
+                for (final it in l.items)
+                  () {
+                    final ni = visit(it, active);
+                    if (!identical(ni, it)) changed = true;
+                    return ni;
+                  }(),
+              ];
+              return changed ? TypedListX(l.elementType, items) : l;
+            case ListX l:
+              var changed = false;
+              final items = [
+                for (final it in l.items)
+                  () {
+                    final ni = visit(it, active);
+                    if (!identical(ni, it)) changed = true;
+                    return ni;
+                  }(),
+              ];
+              return changed ? ListX(items) : l;
+            case Named nm:
+              final ni = visit(nm.inner, active);
+              return identical(ni, nm.inner) ? nm : Named(nm.name, ni);
+            case Fn f:
+              final nb = visit(f.body, active);
+              return identical(nb, f.body) ? f : Fn(f.params, nb);
+            case Then t:
+              final nt = visit(t.target, active);
+              return identical(nt, t.target) ? t : Then(nt, t.suffix);
+            case Pick p:
+              var changed = false;
+              final runs = [
+                for (final (bp, v) in p.runs)
+                  () {
+                    final nv = visit(v, active);
+                    if (!identical(nv, v)) changed = true;
+                    return (bp, nv);
+                  }(),
+              ];
+              return changed ? Pick(runs, p.tokens) : p;
+            case Cond c:
+              final ni = visit(c.item, active);
+              return identical(ni, c.item) ? c : Cond(c.test, ni);
+            case ForX f:
+              final nd = f.data == null ? null : visit(f.data!, active);
+              final curB = f.countExpr != null ? f.binder : (f.count != null ? 'i' : f.binder);
+              if (curB.isNotEmpty && active.contains(curB)) {
+                var suffix = 2;
+                var newB = '$curB$suffix';
+                while (active.contains(newB) || staticReserved.contains(newB)) {
+                  suffix++;
+                  newB = '$curB$suffix';
+                }
+                final renamed = renameFreeInSubtree(f.body, curB, newB, defSubst);
+                final nb = visit(renamed, {...active, newB});
+                return f.countExpr != null
+                    ? ForX.indexed(newB, f.countExpr!, nb)
+                    : f.count != null
+                    ? ForX.indexed(newB, '${f.count}', nb)
+                    : ForX(newB, nd, nb);
+              }
+              final nextActive = curB.isEmpty ? active : {...active, curB};
+              final nb = visit(f.body, nextActive);
+              return identical(nd, f.data) && identical(nb, f.body) ? f : f.withParts(nd, nb);
+            case RecordX r:
+              var changed = false;
+              final fields = [
+                for (final (k, v) in r.fields)
+                  () {
+                    final nv = visit(v, active);
+                    if (!identical(nv, v)) changed = true;
+                    return (k, nv);
+                  }(),
+              ];
+              return changed ? RecordX(fields) : r;
+            case Lit _ || Param _ || Tap _ || Tok _:
+              return x;
+          }
+        }
+
+        return visit(root, const {});
+      }
+
+      if (_tree != null) _tree = disambiguateLoops(_tree!, const {});
+      for (final d in _defs) {
+        d.body = disambiguateLoops(d.body, d.subst);
+      }
+    }
+
     // 5c. Push any `Cond` whose test reads a loop-owned state (e.g. `tile:hover`
     //     setting `order: -1` on a `slotLoop` child) inside the enclosing `ForX`
     //     so each iteration evaluates the guard against its own loop index path.
@@ -973,8 +1501,10 @@ extension _PureStates on Emitter {
     final loopOwnerCalls = Set<Call>.identity();
     final ownerTouchCalls = <String, Set<Call?>>{};
     final ownerLoops = <String, Set<ForX?>>{};
-    final ownerLoopPaths = <String, Map<String, List<({String binder, bool isInt})>>>{};
-    final ownerUnkeyableLoopPath = <String>{};
+    final ownerWriteLoopPaths = <String, Map<String, List<({String binder, bool isInt})>>>{};
+    final ownerReadLoopPaths = <String, Map<String, List<({String binder, bool isInt})>>>{};
+    final ownerUnkeyableWritePath = <String>{};
+    final ownerUnkeyableReadPath = <String>{};
     final loopBinders = <String>{};
     final activeLoopStack = <ForX>[];
     final activeOwnerCallStack = <(Call, String)>[];
@@ -1037,11 +1567,11 @@ extension _PureStates on Emitter {
 
     bool isTargetAtom(String atom) => atom == 'target' || atom == 'target-within';
 
-    void recordOwnerScope(String owner) {
+    void recordOwnerScope(String owner, {required bool isWrite}) {
       final curLoop = activeLoopStack.isEmpty ? null : activeLoopStack.last;
       ownerLoops.putIfAbsent(owner, () => Set<ForX?>.identity()).add(curLoop);
       if (activeLoopStack.isEmpty) {
-        ownerUnkeyableLoopPath.add(owner);
+        (isWrite ? ownerUnkeyableWritePath : ownerUnkeyableReadPath).add(owner);
       } else {
         final path = <({String binder, bool isInt})>[];
         final seenBinders = <String>{};
@@ -1056,10 +1586,11 @@ extension _PureStates on Emitter {
           path.add((binder: b, isInt: isInt));
         }
         if (!ok) {
-          ownerUnkeyableLoopPath.add(owner);
+          (isWrite ? ownerUnkeyableWritePath : ownerUnkeyableReadPath).add(owner);
         } else {
           final sig = [for (final p in path) '${p.binder}:${p.isInt ? 'i' : 'o'}'].join('|');
-          ownerLoopPaths.putIfAbsent(owner, () => <String, List<({String binder, bool isInt})>>{})[sig] = path;
+          final target = isWrite ? ownerWriteLoopPaths : ownerReadLoopPaths;
+          target.putIfAbsent(owner, () => <String, List<({String binder, bool isInt})>>{})[sig] = path;
         }
       }
       Call? matchingCall;
@@ -1085,7 +1616,7 @@ extension _PureStates on Emitter {
       if (isPause) animPauseOwners.add(owner);
       ownerDefs.putIfAbsent(owner, () => <_Def?>{}).add(curDef);
       if (inLoop) ownerInLoop.add(owner);
-      recordOwnerScope(owner);
+      recordOwnerScope(owner, isWrite: false);
       for (final atom in cssStateAtoms(rawAtom)) {
         if (isTargetAtom(atom)) {
           _usesTargetFragment = true;
@@ -1166,7 +1697,7 @@ extension _PureStates on Emitter {
           ownerInLoop.add(owner);
           ownerWrittenInLoop.add(owner);
         }
-        recordOwnerScope(owner);
+        recordOwnerScope(owner, isWrite: true);
         writtenBoolKeys.add((owner, atom));
         if (curDef != null && defOwners.containsKey(owner)) {
           defOwnerWrittenAtoms.putIfAbsent((curDef, owner), () => <String>{}).add(atom);
@@ -2387,26 +2918,57 @@ extension _PureStates on Emitter {
           continue;
         }
       }
-      final paths = ownerLoopPaths[owner];
-      if (!isPop && !ownerUnkeyableLoopPath.contains(owner) && paths != null && paths.length == 1) {
-        final path = paths.values.single;
-        final keyType = path.length == 1
-            ? (path.single.isInt ? 'int' : 'Object?')
-            : '(${[for (final p in path) p.isInt ? 'int' : 'Object?'].join(', ')})';
-        final keyExpr = path.length == 1
-            ? path.single.binder
-            : '(${[for (final p in path) p.binder].join(', ')})';
-        final tmpVar = freshLoopTmp([for (final p in path) p.binder]);
-        final field = usedFieldNames.claim('${cleanOwnerPrefix(owner)}${atomSuffix(baseAtom)}');
-        boolSetSlots[key] = (
-          fieldName: field,
-          keyType: keyType,
-          keyExpr: keyExpr,
-          tmpVar: tmpVar,
-          initialBool: initVal,
-          ownerName: owner,
-        );
-        readBoolKeys.remove(key);
+      final writePaths = ownerWriteLoopPaths[owner];
+      final readPaths = ownerReadLoopPaths[owner];
+      if (!isPop &&
+          !ownerUnkeyableWritePath.contains(owner) &&
+          !ownerUnkeyableReadPath.contains(owner) &&
+          writePaths != null &&
+          writePaths.length == 1) {
+        final wPath = writePaths.values.single;
+        final wBinders = {for (final p in wPath) p.binder};
+        var readsValid = true;
+        final avoidTmp = <String>{...wBinders};
+        for (final rPath in readPaths?.values ?? const <List<({String binder, bool isInt})>>[]) {
+          if (rPath.length < wPath.length) {
+            readsValid = false;
+            break;
+          }
+          for (var i = 0; i < wPath.length; i++) {
+            if (rPath[i].binder != wPath[i].binder || rPath[i].isInt != wPath[i].isInt) {
+              readsValid = false;
+              break;
+            }
+          }
+          if (!readsValid) break;
+          for (var i = wPath.length; i < rPath.length; i++) {
+            if (wBinders.contains(rPath[i].binder)) {
+              readsValid = false;
+              break;
+            }
+            avoidTmp.add(rPath[i].binder);
+          }
+          if (!readsValid) break;
+        }
+        if (readsValid) {
+          final keyType = wPath.length == 1
+              ? (wPath.single.isInt ? 'int' : 'Object?')
+              : '(${[for (final p in wPath) p.isInt ? 'int' : 'Object?'].join(', ')})';
+          final keyExpr = wPath.length == 1
+              ? wPath.single.binder
+              : '(${[for (final p in wPath) p.binder].join(', ')})';
+          final tmpVar = freshLoopTmp(avoidTmp);
+          final field = usedFieldNames.claim('${cleanOwnerPrefix(owner)}${atomSuffix(baseAtom)}');
+          boolSetSlots[key] = (
+            fieldName: field,
+            keyType: keyType,
+            keyExpr: keyExpr,
+            tmpVar: tmpVar,
+            initialBool: initVal,
+            ownerName: owner,
+          );
+          readBoolKeys.remove(key);
+        }
       }
     }
 

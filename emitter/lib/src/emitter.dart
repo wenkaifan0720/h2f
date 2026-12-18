@@ -11050,7 +11050,18 @@ class Emitter {
     final prevStrip = _revealStripKey;
     if (_variants != null && given[0] == null && firstIdx > 0 && !_variants!.groups[firstIdx - 1].anim) {
       final k = _variants!.groups[firstIdx - 1].key;
-      if (!k.contains(' ') && k != 'scheme:dark') _revealStripKey = k;
+      if (!k.contains(' ') && k != 'scheme:dark') {
+        var guaranteed = true;
+        for (var i = firstIdx + 1; i < given.length; i++) {
+          final gi = _variants!.groups[i - 1];
+          if (gi.anim || given[i] == null) continue;
+          if (!gi.atoms.contains(k)) {
+            guaranteed = false;
+            break;
+          }
+        }
+        if (guaranteed) _revealStripKey = k;
+      }
     }
     try {
       return _mergeValuesBody(given, first);
@@ -12200,6 +12211,58 @@ class Emitter {
     var activeByKey = byKey;
     var activeBaseKeys = baseKeys;
     if (hasOrderConflict) {
+      bool isForItem(X? x) {
+        var cur = x;
+        while (cur is Cond) {
+          cur = cur.item;
+        }
+        return cur is ForX;
+      }
+
+      Set<String> deepOwnerIds(X? root) {
+        if (root == null) return const {};
+        final ids = <String>{};
+        final seen = Set<X>.identity();
+        void collect(X x) {
+          if (!seen.add(x)) return;
+          switch (x) {
+            case Ref r:
+              if (r.id.isNotEmpty) ids.add(r.id);
+              collect(r.body);
+            case Call c:
+              if (c.name == 'StateOwner') {
+                final idLit = c.named['id'];
+                if (idLit is Lit && idLit.code.length >= 2 && idLit.code.startsWith("'")) {
+                  ids.add(idLit.code.substring(1, idLit.code.length - 1));
+                }
+              }
+              c.pos.forEach(collect);
+              c.named.values.forEach(collect);
+            case ListX l:
+              l.items.forEach(collect);
+            case Named nm:
+              collect(nm.inner);
+            case Fn f:
+              collect(f.body);
+            case Then t:
+              collect(t.target);
+            case Pick p:
+              for (final (_, v) in p.runs) {
+                collect(v);
+              }
+            case Cond c:
+              collect(c.item);
+            case ForX f:
+              if (f.data != null) collect(f.data!);
+              collect(f.body);
+            default:
+          }
+        }
+
+        collect(root);
+        return ids;
+      }
+
       // Per-variant LCS against `baseKeys`: keep items in each variant's LCS
       // under their original key and re-key only the items that actually moved
       // out of base order in that variant by their preceding LCS anchor (e.g.
@@ -12221,24 +12284,59 @@ class Emitter {
           rekeyed.add(list);
           continue;
         }
-        final n = ks.length, m = bs.length;
+        // When a variant moves a `ForX` loop that owns one of the variant's
+        // state owners (e.g. `tile:hover` setting `order: +1` on `[ForX(tile), S]`),
+        // force the owning `ForX` loop to be split rather than the static sibling
+        // so per-iteration guards can move individual loop items independently.
+        final forceMove = <String>{};
+        final preferMove = <String>{};
+        if (_variants != null && i > 0) {
+          final g = _variants!.groups[i - 1];
+          final varOwners = <String>{
+            for (final a in g.atoms)
+              if (a != 'scheme:dark' && a.contains(':')) a.substring(0, a.indexOf(':')),
+          };
+          if (varOwners.isNotEmpty) {
+            final ksPos = {for (var idx = 0; idx < ks.length; idx++) ks[idx]: idx};
+            final bsPos = {for (var idx = 0; idx < bs.length; idx++) bs[idx]: idx};
+            for (final k in ks) {
+              final item = byKey[i][k] ?? byKey[_baseIndex][k];
+              if (!deepOwnerIds(item).any(varOwners.contains)) continue;
+              preferMove.add(k);
+              if (!isForItem(item)) continue;
+              final kp = ksPos[k]!;
+              final bp = bsPos[k]!;
+              final inverted = ks.any((other) => other != k && (bp < bsPos[other]!) != (kp < ksPos[other]!));
+              if (inverted) forceMove.add(k);
+            }
+          }
+        }
+        final ksLcs = forceMove.isEmpty ? ks : [for (final k in ks) if (!forceMove.contains(k)) k];
+        final bsLcs = forceMove.isEmpty ? bs : [for (final k in bs) if (!forceMove.contains(k)) k];
+        final n = ksLcs.length, m = bsLcs.length;
         final dp = List.generate(n + 1, (_) => List<int>.filled(m + 1, 0));
         for (var a = n - 1; a >= 0; a--) {
           for (var b = m - 1; b >= 0; b--) {
-            dp[a][b] = ks[a] == bs[b] ? dp[a + 1][b + 1] + 1 : math.max(dp[a + 1][b], dp[a][b + 1]);
+            dp[a][b] = ksLcs[a] == bsLcs[b] ? dp[a + 1][b + 1] + 1 : math.max(dp[a + 1][b], dp[a][b + 1]);
           }
         }
         final inLcs = <String>{};
         var a = 0, b = 0;
         while (a < n && b < m) {
-          if (ks[a] == bs[b]) {
-            inLcs.add(ks[a]);
+          if (ksLcs[a] == bsLcs[b]) {
+            inLcs.add(ksLcs[a]);
             a++;
             b++;
-          } else if (dp[a + 1][b] >= dp[a][b + 1]) {
+          } else if (dp[a + 1][b] > dp[a][b + 1]) {
             a++;
+          } else if (dp[a][b + 1] > dp[a + 1][b]) {
+            b++;
+          } else if (preferMove.contains(ksLcs[a]) && !preferMove.contains(bsLcs[b])) {
+            a++;
+          } else if (preferMove.contains(bsLcs[b]) && !preferMove.contains(ksLcs[a])) {
+            b++;
           } else {
-            b++;
+            a++;
           }
         }
         var anchor = '^';
