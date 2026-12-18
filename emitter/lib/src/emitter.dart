@@ -505,6 +505,29 @@ class Emitter {
   /// in-page `#fragment` tracking even when `options.webLinks` is false.
   late final bool _hasTargetPseudo = page.stateIndex.keys.any((k) => k.contains(':target'));
 
+  /// Element ids whose interactive states change `order` or `z-index`.
+  late final Set<String> _stateReorderIds = {
+    for (final n in page.elements)
+      if (n.id != null &&
+          (n.states.values.any((d) => d.style.containsKey('order') || d.style.containsKey('z-index')) ||
+              n.ranges.any(
+                (r) => r.states.values.any((d) => d.style.containsKey('order') || d.style.containsKey('z-index')),
+              )))
+        n.id!,
+  };
+
+  /// Element ids whose responsive `ranges` change `order` or `z-index` from base.
+  late final Set<String> _rangeReorderIds = {
+    for (final n in page.elements)
+      if (n.id != null &&
+          n.ranges.any(
+            (r) =>
+                (r.style['order'] != null && r.style['order'] != (n.style['order'] ?? '0')) ||
+                (r.style['z-index'] != null && r.style['z-index'] != (n.style['z-index'] ?? 'auto')),
+          ))
+        n.id!,
+  };
+
   /// Lowers the page; tokens are counted here and named once all the pages
   /// sharing them are lowered.
   void lower() {
@@ -12312,24 +12335,35 @@ class Emitter {
               if (!isForItem(item)) continue;
               final kp = ksPos[k]!;
               final bp = bsPos[k]!;
-              final inverted = ks.any((other) => other != k && (bp < bsPos[other]!) != (kp < ksPos[other]!));
+              final inverted = ks.any(
+                (other) => other != k && !forceMove.contains(other) && (bp < bsPos[other]!) != (kp < ksPos[other]!),
+              );
               if (inverted) forceMove.add(k);
             }
           }
         } else if (_variants == null) {
-          final statefulOwners = <String>{
-            for (final sk in page.stateIndex.keys)
-              for (final part in sk.split(' '))
-                if (part != 'scheme:dark' && part.contains(':')) part.substring(0, part.indexOf(':')),
-          };
+          // Prioritize loops whose states or ranges actually change `order`/`z-index`
+          // and never force-move both sides of an inversion pair so a stationary
+          // anchor loop (e.g. adjacent stateful loop B) stays unguarded.
+          final cands = <(int, String)>[];
           for (final k in ks) {
             final item = byKey[i][k] ?? byKey[_baseIndex][k];
             if (!isForItem(item)) continue;
             preferMove.add(k);
-            if (statefulOwners.isEmpty || !deepOwnerIds(item).any(statefulOwners.contains)) continue;
+            final ids = deepOwnerIds(item);
+            if (ids.any(_stateReorderIds.contains)) {
+              cands.add((2, k));
+            } else if (ids.any(_rangeReorderIds.contains)) {
+              cands.add((1, k));
+            }
+          }
+          cands.sort((a, b) => b.$1.compareTo(a.$1));
+          for (final (_, k) in cands) {
             final kp = ksPos[k]!;
             final bp = bsPos[k]!;
-            final inverted = ks.any((other) => other != k && (bp < bsPos[other]!) != (kp < ksPos[other]!));
+            final inverted = ks.any(
+              (other) => other != k && !forceMove.contains(other) && (bp < bsPos[other]!) != (kp < ksPos[other]!),
+            );
             if (inverted) forceMove.add(k);
           }
         }
