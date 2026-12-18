@@ -257,7 +257,8 @@ extension _Sizing on Emitter {
     // from what FlexCell says; a replaced box always keeps its own size.
     if (ctx.parent != Parent.flexLine || replaced || ratioWidth) {
       final minW = _bb(n, 'min-width', horizontal: true), maxW = _bb(n, 'max-width', horizontal: true);
-      final minH = _bb(n, 'min-height', horizontal: false), maxH = _bb(n, 'max-height', horizontal: false);
+      final minH = _hoistedTableCellHeight.contains(n) ? null : _bb(n, 'min-height', horizontal: false);
+      final maxH = _bb(n, 'max-height', horizontal: false);
       X? floor(Len? l) => l != null && l.isFixed && (l.px > 0 || l.viewport) ? _lenX(l) : null;
       X? ceil(Len? l) => l != null && l.isFixed ? _lenX(l) : null;
       final cons = <String, X?>{

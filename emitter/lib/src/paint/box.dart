@@ -4,6 +4,11 @@ part of '../emitter.dart';
 /// ([_BoxPaint.claimCanvas]).
 final _canvasLayers = Expando<Node>('canvas layers');
 
+/// Per emitter, the canvas-source element (`html`/`body`) whose solid
+/// `background-color` is suppressed on its in-scroll box because [paintCanvas]
+/// already paints it behind a lifted `background-attachment: fixed` wrapper.
+final _canvasSuppressedColor = Expando<Node>('canvas suppressed color');
+
 /// A box's own paint (css-backgrounds-3): its background colour, borders
 /// and corners, shadows, and the clip inside its border.
 extension _BoxPaint on Emitter {
@@ -176,51 +181,210 @@ extension _BoxPaint on Emitter {
   // Called from emitter.dart once E applies the call site
   // (c3/patches/canvas-layers.emitter.patch); the ignore goes with it.
   void claimCanvas() {
-    final from = _canvasSource();
-    if (from == null || !_hasLayers(from)) return;
-    // The layers are sized and placed in the root's box (2.11.2: "as if
-    // painted for that element alone"), here the window: so only where
-    // the root's box is the window's width and the page's height -- no
-    // margin, no stated size, in the flow. A root 100x50 at
-    // `background-size: 100%` is a 100x50 picture, not one the window wide
-    // (background-size-percentage-root); there the layers stay the box's.
     final root = page.root;
-    bool none(String k) {
-      final v = root[k];
+    bool none(String k, Node n) {
+      final v = n[k];
       return v == null || v == 'auto' || v == '0px' || v == '0';
     }
 
-    if (!['margin-top', 'margin-right', 'margin-bottom', 'margin-left', 'width', 'height'].every(none)) return;
-    if (root['position'] == 'fixed' || root['position'] == 'absolute') return;
-    // And the root's box is as tall as the page, which may be taller than
-    // the window: only tiles of a size of their own, placed from the box's
-    // corner, are the same laid in the window. A gradient the size of the
-    // box (`linear-gradient(135deg, ...)` down a page four windows tall)
-    // stays in the element's box.
-    List<String> all(String k, String initial) =>
-        splitCommas(from[k] ?? initial).map((s) => s.trim()).toList();
-    final images = all('background-image', 'none'), sizes = all('background-size', 'auto');
-    final xs = all('background-position-x', '0%'), ys = all('background-position-y', '0%');
-    bool length(String t) {
-      final l = parseLen(t);
-      return l != null && l.keyword == null && l.share == null && !l.viewport;
+    bool canSuppressBgOnCanvas(Node n) {
+      if (!_border(n).isZero) return false;
+      if (_radius(n).$1 != null) return false;
+      if (_shadowList(n, inset: false).isNotEmpty || _shadowList(n, inset: true).isNotEmpty) return false;
+      if ((n['transform'] ?? 'none') != 'none' || (n['scale'] ?? 'none') != 'none' ||
+          (n['rotate'] ?? 'none') != 'none' || (n['translate'] ?? 'none') != 'none') {
+        return false;
+      }
+      if ((n['filter'] ?? 'none') != 'none' || (n['backdrop-filter'] ?? 'none') != 'none') return false;
+      if ((n['clip-path'] ?? 'none') != 'none' || (n['mask-image'] ?? 'none') != 'none') return false;
+      if ((_num(n['opacity']) ?? 1) < 1) return false;
+      if (_clips(n)) return false;
+      if (n['position'] == 'fixed' || n['position'] == 'absolute') return false;
+      return true;
     }
 
-    bool fromCorner(String p) => splitSpaces(p).every((t) {
-      if (t == 'left' || t == 'top') return true;
-      final l = parseLen(t);
-      return l != null && l.keyword == null && (l.share ?? 0) == 0;
-    });
-    for (var i = 0; i < images.length; i++) {
-      if (images[i] == 'none') continue;
-      final s = splitSpaces(sizes[i % sizes.length]);
-      final picture = images[i].startsWith('url(');
-      final sized = picture
-          ? s.every((t) => t == 'auto' || length(t))
-          : s.length == 2 && s.every(length);
-      if (!sized || !fromCorner(xs[i % xs.length]) || !fromCorner(ys[i % ys.length])) return;
+    bool unstyledBox(Node n, {bool checkPadding = false}) {
+      if (!['margin-top', 'margin-right', 'margin-bottom', 'margin-left'].every((k) => none(k, n))) return false;
+      if (checkPadding &&
+          !['padding-top', 'padding-right', 'padding-bottom', 'padding-left'].every((k) => none(k, n))) {
+        return false;
+      }
+      return canSuppressBgOnCanvas(n);
     }
-    _canvasLayers[this] = from;
+
+    bool fillsViewportHeight(String? raw) {
+      if (raw == null) return false;
+      final t = raw.trim().toLowerCase();
+      final vhRx = RegExp(r'^([+-]?(?:\d+\.?\d*|\.\d+))(?:vh|dvh|svh|lvh)$');
+      if (vhRx.firstMatch(t) case final m?) {
+        final v = double.tryParse(m[1]!);
+        return v != null && v >= 100;
+      }
+      final l = parseLen(raw);
+      if (l == null || l.keyword != null || l.share != null || l.dart != null) return false;
+      return l.vh >= 1.0 && l.vw >= 0 && l.px >= 0;
+    }
+
+    List<String> all(Node n, String k, String initial) =>
+        splitCommas(n[k] ?? initial).map((s) => s.trim()).toList();
+
+    final from = _canvasSource();
+    if (from != null && _hasLayers(from)) {
+      // The layers are sized and placed in the root's box (2.11.2: "as if
+      // painted for that element alone"), here the window: so only where
+      // the root's box is the window's width and the page's height -- no
+      // margin, no stated size, in the flow. A root 100x50 at
+      // `background-size: 100%` is a 100x50 picture, not one the window wide
+      // (background-size-percentage-root); there the layers stay the box's.
+      if (!['margin-top', 'margin-right', 'margin-bottom', 'margin-left', 'width', 'height'].every((k) => none(k, root))) {
+        return;
+      }
+      if (root['position'] == 'fixed' || root['position'] == 'absolute') return;
+      // And the root's box is as tall as the page, which may be taller than
+      // the window: only tiles of a size of their own, placed from the box's
+      // corner, OR `background-attachment: fixed` layers (css-backgrounds-3
+      // §3.5: fixed to the viewport regardless of gradient/percentage size)
+      // are painted on the viewport canvas.
+      final images = all(from, 'background-image', 'none'), sizes = all(from, 'background-size', 'auto');
+      final xs = all(from, 'background-position-x', '0%'), ys = all(from, 'background-position-y', '0%');
+      final atts = all(from, 'background-attachment', 'scroll');
+      final clips = all(from, 'background-clip', 'border-box');
+      bool length(String t) {
+        final l = parseLen(t);
+        return l != null && l.keyword == null && l.share == null && !l.viewport;
+      }
+
+      bool fromCorner(String p) => splitSpaces(p).every((t) {
+        if (t == 'left' || t == 'top') return true;
+        final l = parseLen(t);
+        return l != null && l.keyword == null && (l.share ?? 0) == 0;
+      });
+      var anyFixed = false;
+      for (var i = 0; i < images.length; i++) {
+        if (images[i] == 'none') continue;
+        if (clips[i % clips.length] == 'text') return;
+        if (atts[i % atts.length] == 'fixed') {
+          anyFixed = true;
+          continue;
+        }
+        final s = splitSpaces(sizes[i % sizes.length]);
+        final picture = images[i].startsWith('url(');
+        final sized = picture
+            ? s.every((t) => t == 'auto' || length(t))
+            : s.length == 2 && s.every(length);
+        if (!sized || !fromCorner(xs[i % xs.length]) || !fromCorner(ys[i % ys.length])) return;
+      }
+      if (anyFixed) {
+        // CSS Backgrounds 3 §2.11.2: when propagating `from`'s fixed layers to
+        // the viewport canvas, its own background-color must move with them (so
+        // an opaque in-scroll `body` fill never paints over the canvas layers,
+        // even when `body` keeps its UA 8px margin). If `from` has borders,
+        // radius, shadows, or clip that prevent suppressing its own box color,
+        // decline the lift.
+        if (!canSuppressBgOnCanvas(from)) return;
+        _canvasLayers[this] = from;
+        _canvasSuppressedColor[this] = from;
+        return;
+      }
+      _canvasLayers[this] = from;
+      return;
+    }
+
+    // CSS Backgrounds 3 §3.5: when `html` and `body` have no background-image
+    // layers of their own, and `body`'s single full-bleed root wrapper element
+    // (common in React/JSX apps, e.g. `<div className="weather min-h-screen">`)
+    // sets `background-attachment: fixed` on every image layer AND is proven to
+    // cover the full viewport with no intervening opaque `body` paint, lift its
+    // fixed background onto the viewport canvas behind `SingleChildScrollView`.
+    bool autoOrUnset(String k, Node n) {
+      final v = n[k];
+      return v == null || v == 'auto';
+    }
+
+    bool noneOrUnset(String k, Node n) {
+      final v = n[k];
+      return v == null || v == 'none';
+    }
+
+    bool unconstrainedAncestor(Node n) =>
+        const {'block', 'flow-root'}.contains(_display(n)) &&
+        autoOrUnset('width', n) &&
+        autoOrUnset('height', n) &&
+        noneOrUnset('max-width', n) &&
+        noneOrUnset('max-height', n) &&
+        !_changes(n, 'display') &&
+        !_changes(n, 'width') &&
+        !_changes(n, 'height') &&
+        !_changes(n, 'max-width') &&
+        !_changes(n, 'max-height') &&
+        !_changes(n, 'margin-top') &&
+        !_changes(n, 'margin-right') &&
+        !_changes(n, 'margin-bottom') &&
+        !_changes(n, 'margin-left') &&
+        !_changes(n, 'padding-top') &&
+        !_changes(n, 'padding-right') &&
+        !_changes(n, 'padding-bottom') &&
+        !_changes(n, 'padding-left') &&
+        unstyledBox(n, checkPadding: true);
+
+    if (root.tag != 'html') return;
+    if (!unconstrainedAncestor(root)) return;
+    final body = root.elementKids.where((k) => k.tag == 'body').firstOrNull;
+    if (body == null || !unconstrainedAncestor(body)) return;
+    if (_hasLayers(root) ||
+        _changes(root, 'background-image') ||
+        _hasLayers(body) ||
+        _changes(body, 'background-image') ||
+        _changes(root, 'background-color') ||
+        _changes(body, 'background-color')) {
+      return;
+    }
+    final baseColorSrc = _canvasSource(layers: false);
+    final bodyPaintsBg = (cssColor(body['background-color']) ?? 0) >>> 24 != 0;
+    if (bodyPaintsBg && !identical(body, baseColorSrc)) return;
+    if (baseColorSrc != null && !canSuppressBgOnCanvas(baseColorSrc)) return;
+    final inFlow = <Node>[];
+    for (final k in body.kids) {
+      if (k is Run && k.text.trim().isNotEmpty) return;
+      if (k is Node && _display(k) != 'none' && !_isAbs(k)) inFlow.add(k);
+    }
+    if (inFlow.length != 1) return;
+    final shell = inFlow.single;
+    if (!_hasLayers(shell) || !unstyledBox(shell)) return;
+    if (!const {'block', 'flow-root', 'flex', 'grid'}.contains(_display(shell))) return;
+    final sw = shell['width'];
+    if (sw != null && sw != 'auto' && sw != '100%' && sw != '100vw') return;
+    if (!noneOrUnset('max-width', shell) || !noneOrUnset('max-height', shell)) return;
+    final sh = shell['height'];
+    if (sh != null && sh != 'auto' && !fillsViewportHeight(sh)) return;
+    if (!fillsViewportHeight(shell['min-height']) && !fillsViewportHeight(sh)) return;
+    final imgs = all(shell, 'background-image', 'none');
+    final atts = all(shell, 'background-attachment', 'scroll');
+    final clips = all(shell, 'background-clip', 'border-box');
+    var hasVisibleLayer = false;
+    for (var i = 0; i < imgs.length; i++) {
+      if (imgs[i] == 'none') continue;
+      if (clips[i % clips.length] == 'text') return;
+      if (atts[i % atts.length] != 'fixed') return;
+      hasVisibleLayer = true;
+    }
+    if (!hasVisibleLayer) return;
+    if (_changes(shell, 'display') ||
+        _changes(shell, 'background-attachment') ||
+        _changes(shell, 'background-clip') ||
+        _changes(shell, 'border-top-left-radius') ||
+        _changes(shell, 'transform') ||
+        _changes(shell, 'width') ||
+        _changes(shell, 'max-width') ||
+        _changes(shell, 'height') ||
+        _changes(shell, 'min-height') ||
+        _changes(shell, 'max-height')) {
+      return;
+    }
+    _canvasLayers[this] = shell;
+    if (baseColorSrc != null) {
+      _canvasSuppressedColor[this] = baseColorSrc;
+    }
   }
 
   /// The canvas (css-backgrounds-3 2.11.2) round [tree]: the root's
@@ -230,7 +394,17 @@ extension _BoxPaint on Emitter {
   /// window (the root's box, at a page as tall as the window or taller).
   X paintCanvas(X tree) {
     if (_canvasLayers[this] case final from?) {
-      return _decorated(from, _decorations(from, Edges.zero, shadows: false, canvas: true), tree) ?? tree;
+      var out = _decorated(from, _decorations(from, Edges.zero, shadows: false, canvas: true), tree) ?? tree;
+      if (from.tag != 'html' && from.tag != 'body') {
+        final base = _canvasSource(layers: false);
+        if (base != null && !identical(base, from)) {
+          out = Call(
+            'ColoredBox',
+            named: {'color': _color(base['background-color']) ?? Lit('Color(0x00000000)'), 'child': out},
+          );
+        }
+      }
+      return out;
     }
     // The colour alone: the element's that paints one.
     final from = _canvasSource(layers: false);
@@ -329,8 +503,12 @@ extension _BoxPaint on Emitter {
     final (radius, rounded) = _radius(n);
     final border = canvas ? null : _asProp('border', () => _borderX(n, bor, rounded));
     final outer = shadows ? _asProp('shadow', () => _shadowList(n, inset: false)) : const <X>[];
-    final bg = _asProp('background', () => _color(n['background-color']));
-    final argb = cssColor(n['background-color']) ?? 0;
+    final suppressBg =
+        !canvas &&
+        (identical(_canvasSuppressedColor[this], n) ||
+            (identical(_canvasLayers[this], n) && n.tag != 'html' && n.tag != 'body'));
+    final bg = suppressBg ? null : _asProp('background', () => _color(n['background-color']));
+    final argb = suppressBg ? 0 : (cssColor(n['background-color']) ?? 0);
     final transparent = bg == null || argb == 0;
     // The layers the canvas paints ([claimCanvas]) are not the box's too.
     final layers = canvas || !identical(_canvasLayers[this], n) ? _backgroundLayers(n) : const <(String, X)>[];

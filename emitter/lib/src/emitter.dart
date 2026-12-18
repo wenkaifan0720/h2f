@@ -348,7 +348,8 @@ class Emitter {
     _cascadePlan = ref._cascadePlan;
     _dirtyBoxes = dirtyBoxes;
     if (ref._collapsedCells.isNotEmpty) _collapsedCells.addAll(ref._collapsedCells);
-    if (_canvasLayers[ref] case final c?) _canvasLayers[this] = c;
+    if (_canvasLayers[ref] case final c?) _canvasLayers[this] = oldToNew[c] ?? c;
+    if (_canvasSuppressedColor[ref] case final s?) _canvasSuppressedColor[this] = oldToNew[s] ?? s;
     if (_paintsOf[ref] case final p?) _paintsOf[this] = p;
     if (_quietOf[ref] case final q?) _quietOf[this] = q;
     if (_transformsOf[ref] case final t?) _transformsOf[this] = t;
@@ -1612,6 +1613,7 @@ class Emitter {
   /// A side that reads the viewport through `clamp()` and the like is also
   /// Dart for where the widget is built.
   final Set<Node> _hoistedHorizPadNodes = Set.identity();
+  final Set<Node> _hoistedTableCellHeight = Set.identity();
 
   Edges _padding(Node n) {
     final stripH = _hoistedHorizPadNodes.contains(n);
@@ -2116,7 +2118,8 @@ class Emitter {
     final tag = n.tag;
     final pad = _padding(n), bor = _border(n);
     final w = frame ? null : _bb(n, 'width', horizontal: true);
-    final h = frame ? null : (_bb(n, 'height', horizontal: false) ?? _svgHeightAttr(n));
+    final hoistedCellH = _hoistedTableCellHeight.contains(n);
+    final h = frame || hoistedCellH ? null : (_bb(n, 'height', horizontal: false) ?? _svgHeightAttr(n));
     final tightW =
         ctx.tightW ||
         (w?.isPx ?? false) ||
@@ -3821,14 +3824,60 @@ class Emitter {
     ];
     // Slots a cell spanning rows from above holds, by row.
     final held = <int, Set<int>>{};
-    X? band(Node b) {
+    X? band(Node b, {bool over = false}) {
       final bg = b['background-color'];
-      if (bg == null || bg == 'transparent' || bg == 'rgba(0, 0, 0, 0)') return null;
-      return Call('ColoredBox', named: {'color': _color(bg)});
+      final fill = (!over && bg != null && bg != 'transparent' && bg != 'rgba(0, 0, 0, 0)')
+          ? Call('ColoredBox', named: {'color': _color(bg)})
+          : null;
+      final abs = [
+        for (final a in _absAt[b] ?? const <Node>[])
+          if (!_placedByParent(a) && a['position'] != 'fixed' && (over ? _z(a) > 0 : _z(a) <= 0)) a,
+      ];
+      if (abs.isEmpty) return fill;
+      final sorted = [...abs]
+        ..sort((a, b) {
+          final z = _z(a).compareTo(_z(b));
+          return z != 0 ? z : _orderOf(a).compareTo(_orderOf(b));
+        });
+      return Call(
+        'Stack',
+        named: {
+          'clipBehavior': const Lit('Clip.none'),
+          'fit': const Lit('StackFit.expand'),
+          'children': ListX([
+            fill ?? Call('SizedBox.expand'),
+            for (final a in sorted) _positioned(a, b),
+          ]),
+        },
+      );
     }
 
     void addRow(Node tr) {
       final h = _bb(tr, 'height', horizontal: false);
+      double? rowFloor = h != null && h.isPx && h.px > 0 ? h.px : null;
+      // CSS 2.1 §17.5.3: a single-row table cell's stated px `height` /
+      // `min-height` acts as a minimum height floor on the row while its
+      // content still vertically aligns (`top`/`middle`/`bottom`/`baseline`)
+      // inside the final row height via `TableShift`. Hoist the floor onto
+      // `TableBand.height` so `TableSlot` measures the cell's natural content
+      // height instead of clamping `shift` to 0.
+      final hoistedCells = <Node>[];
+      for (final td in tr.kids) {
+        if (td is! Node || _display(td) == 'none') continue;
+        final rowSpan = math.max(1, int.tryParse(td.attrs['rowspan'] ?? '') ?? 1);
+        if (rowSpan != 1) continue;
+        if ((td['max-height'] ?? 'none') != 'none') continue;
+        final ch = _bb(td, 'height', horizontal: false);
+        final cmin = _bb(td, 'min-height', horizontal: false);
+        final okH = ch == null || ch.isPx;
+        final okMin = cmin == null || cmin.isPx;
+        if (!okH || !okMin) continue;
+        final floorPx = math.max(ch?.px ?? 0.0, cmin?.px ?? 0.0);
+        if (floorPx > 0) {
+          rowFloor = rowFloor == null ? floorPx : math.max(rowFloor, floorPx);
+          hoistedCells.add(td);
+        }
+      }
       kids.add(
         Call(
           'TableBand',
@@ -3836,49 +3885,66 @@ class Emitter {
             'key': _key(tr),
             'row': row == 0 ? null : Lit('$row'),
             'rows': const Lit('1'),
-            'height': h != null && h.isPx && h.px > 0 ? nx(h.px) : null,
+            'height': rowFloor != null ? nx(rowFloor) : null,
             'child': band(tr),
           },
         ),
       );
       var col = 0;
-      for (final td in tr.kids) {
-        if (td is! Node || _display(td) == 'none') continue;
-        while (held[row]?.contains(col) ?? false) {
-          col++;
-        }
-        final colSpan = math.max(1, int.tryParse(td.attrs['colspan'] ?? '') ?? 1);
-        final rowSpan = math.max(1, int.tryParse(td.attrs['rowspan'] ?? '') ?? 1);
-        for (var r = 1; r < rowSpan; r++) {
-          for (var c = 0; c < colSpan; c++) {
-            held.putIfAbsent(row + r, () => {}).add(col + c);
+      _hoistedTableCellHeight.addAll(hoistedCells);
+      try {
+        for (final td in tr.kids) {
+          if (td is! Node || _display(td) == 'none') continue;
+          while (held[row]?.contains(col) ?? false) {
+            col++;
           }
+          final colSpan = math.max(1, int.tryParse(td.attrs['colspan'] ?? '') ?? 1);
+          final rowSpan = math.max(1, int.tryParse(td.attrs['rowspan'] ?? '') ?? 1);
+          for (var r = 1; r < rowSpan; r++) {
+            for (var c = 0; c < colSpan; c++) {
+              held.putIfAbsent(row + r, () => {}).add(col + c);
+            }
+          }
+          final w = _bb(td, 'width', horizontal: true);
+          final align = switch (td['vertical-align'] ?? 'middle') {
+            'top' => 'TableAlign.top',
+            'middle' => 'TableAlign.middle',
+            'bottom' => 'TableAlign.bottom',
+            _ => null,
+          };
+          kids.add(
+            Call(
+              'TableSlot',
+              named: {
+                'row': Lit('$row'),
+                'column': Lit('$col'),
+                'rowSpan': rowSpan == 1 ? null : Lit('$rowSpan'),
+                'colSpan': colSpan == 1 ? null : Lit('$colSpan'),
+                'align': align == null ? null : Lit(align),
+                'width': w != null && w.isPx && w.px > 0
+                    ? nx(w.px + (_borderBox(td) ? 0 : (_padding(td) + _border(td)).h))
+                    : null,
+                'widthFactor': w != null && w.share != null && w.px == 0 ? nx(w.share!) : null,
+                'child': _box(td, const Ctx(Parent.root)),
+              },
+            ),
+          );
+          col += colSpan;
         }
-        final w = _bb(td, 'width', horizontal: true);
-        final align = switch (td['vertical-align'] ?? 'middle') {
-          'top' => 'TableAlign.top',
-          'middle' => 'TableAlign.middle',
-          'bottom' => 'TableAlign.bottom',
-          _ => null,
-        };
+      } finally {
+        _hoistedTableCellHeight.removeAll(hoistedCells);
+      }
+      if (band(tr, over: true) case final overlay?) {
         kids.add(
           Call(
-            'TableSlot',
+            'TableBand',
             named: {
-              'row': Lit('$row'),
-              'column': Lit('$col'),
-              'rowSpan': rowSpan == 1 ? null : Lit('$rowSpan'),
-              'colSpan': colSpan == 1 ? null : Lit('$colSpan'),
-              'align': align == null ? null : Lit(align),
-              'width': w != null && w.isPx && w.px > 0
-                  ? nx(w.px + (_borderBox(td) ? 0 : (_padding(td) + _border(td)).h))
-                  : null,
-              'widthFactor': w != null && w.share != null && w.px == 0 ? nx(w.share!) : null,
-              'child': _box(td, const Ctx(Parent.root)),
+              'row': row == 0 ? null : Lit('$row'),
+              'rows': const Lit('1'),
+              'child': overlay,
             },
           ),
         );
-        col += colSpan;
       }
       row++;
     }
@@ -3997,6 +4063,18 @@ class Emitter {
               },
             ),
           );
+          if (band(g, over: true) case final overlay?) {
+            kids.add(
+              Call(
+                'TableBand',
+                named: {
+                  'row': start == 0 ? null : Lit('$start'),
+                  'rows': Lit('${row - start}'),
+                  'child': overlay,
+                },
+              ),
+            );
+          }
         default:
           stats.gap('${_display(g)} in a table');
       }
@@ -4057,6 +4135,7 @@ class Emitter {
 
     bool collectRow(Node tr, String? groupBg) {
       if (_drawsBorder(tr.style)) return false;
+      if ((_absAt[tr] ?? const []).any((a) => !_placedByParent(a) && a['position'] != 'fixed')) return false;
       final h = _bb(tr, 'height', horizontal: false);
       if (h != null && !h.isAuto) return false;
       final cells = <Node>[];
@@ -4095,6 +4174,7 @@ class Emitter {
           ((g['caption-side'] ?? 'top') == 'bottom' ? below : above).add((node: g, abs: false));
         case 'table-header-group' || 'table-row-group' || 'table-footer-group':
           if (_drawsBorder(g.style)) return null;
+          if ((_absAt[g] ?? const []).any((a) => !_placedByParent(a) && a['position'] != 'fixed')) return null;
           final gBg = bgOf(g);
           for (final tr in g.kids) {
             if (tr is Node && _display(tr) != 'none') {
@@ -10633,6 +10713,18 @@ class Emitter {
       return runs.length == 1 ? runs.single.$2 : Pick(runs, tokens);
     }
     switch (base) {
+      // Always handle `Cond` (list-level `if (cond) item`) BEFORE peeling
+      // non-extractable `Ref`s so a `Cond` is never wrapped inside `Ref.body`
+      // and later hoisted into a non-list named argument (e.g. `FlexCell(child: ...)`).
+      case Cond b when xs.every((x) => x is Cond && x.test == b.test):
+        final inner = _merge([for (final x in xs) (x as Cond).item]);
+        if (inner case final Cond c) {
+          final combined = _andBool(b.test, c.test);
+          return combined == 'true' ? c.item : Cond(combined, c.item);
+        }
+        return Cond(b.test, inner);
+      case _ when xs.any((x) => x is Cond):
+        return _mergeCond(given, xs);
       case Ref b when b.id.isNotEmpty && xs.every((x) => x is Ref && x.id == b.id):
         final rs = xs.cast<Ref>();
         final owner = _mergeOwner;
@@ -10720,12 +10812,6 @@ class Emitter {
         return Fn(b.params, _merge([for (final x in xs) (x as Fn).body]));
       case Then b when xs.every((x) => x is Then && x.suffix == b.suffix):
         return Then(_merge([for (final x in xs) (x as Then).target]), b.suffix);
-      // An item a band shows (`if` in its list) that a state changes: the
-      // change inside the `if`.
-      case Cond b when xs.every((x) => x is Cond && x.test == b.test):
-        return Cond(b.test, _merge([for (final x in xs) (x as Cond).item]));
-      case _ when xs.any((x) => x is Cond):
-        return _mergeCond(given, xs);
       default:
         // Unify SnappedBackground / DecoratedBox / ColoredBox across states and
         // bands so changing ancestor transforms or hover paints merges decoration
@@ -10817,6 +10903,14 @@ class Emitter {
         given[i] == null ? null : (xs[i] is Cond ? (xs[i] as Cond).item : xs[i]),
     ]);
     String testAt(int i) => xs[i] is Cond ? (xs[i] as Cond).test : 'true';
+    X wrapCond(String expr, X item) {
+      if (item case final Cond c) {
+        final combined = _andBool(expr, c.test);
+        return combined == 'true' ? c.item : Cond(combined, c.item);
+      }
+      return expr == 'true' ? item : Cond(expr, item);
+    }
+
     final variants = _variants;
     if (variants == null) {
       var expr = 'false';
@@ -10826,7 +10920,7 @@ class Emitter {
         final mask = List<bool>.filled(xs.length, false)..[i] = true;
         expr = _orBool(expr, _andBool(_test(mask), t));
       }
-      return expr == 'true' ? inner : Cond(expr, inner);
+      return wrapCond(expr, inner);
     }
 
     final baseTest = testAt(0);
@@ -10864,7 +10958,7 @@ class Emitter {
       final cond = k == 'scheme:dark' ? 'context.isDark' : 'context.isOn(${str(_sk(k))})';
       expr = _boolIf(cond, t, expr);
     }
-    return expr == 'true' ? inner : Cond(expr, inner);
+    return wrapCond(expr, inner);
   }
 
   /// Unifies isomorphic Flutter layout/clip widget pairs across bands/states so

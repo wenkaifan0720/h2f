@@ -1914,7 +1914,30 @@ function collectRawTextChildren(nodes: VNode[], budget: Budget, file: string): s
   return out;
 }
 
-function serializeVNode(node: VNode, inSvg: boolean, budget: Budget, file: string): string {
+function extractControlValue(rawAttrs: [string, unknown][]): unknown {
+  let hasValue = false;
+  let valueVal: unknown = undefined;
+  let hasDefault = false;
+  let defaultVal: unknown = undefined;
+  for (const [k, v] of rawAttrs) {
+    if (k === "value" && v !== null && v !== undefined) {
+      hasValue = true;
+      valueVal = v;
+    } else if (k === "defaultValue" && v !== null && v !== undefined) {
+      hasDefault = true;
+      defaultVal = v;
+    }
+  }
+  return hasValue ? valueVal : hasDefault ? defaultVal : undefined;
+}
+
+function serializeVNode(
+  node: VNode,
+  inSvg: boolean,
+  budget: Budget,
+  file: string,
+  selectedValues?: Set<string>,
+): string {
   const charge = !(isVElement(node) && node.isSynthetic);
   if (charge) budget.chargeNodes(1, file);
   if (node[VNODE] === "text") {
@@ -1924,7 +1947,7 @@ function serializeVNode(node: VNode, inSvg: boolean, budget: Budget, file: strin
   }
   if (node[VNODE] === "fragment") {
     let out = "";
-    for (const c of node.children) out += serializeVNode(c, inSvg, budget, file);
+    for (const c of node.children) out += serializeVNode(c, inSvg, budget, file, selectedValues);
     return out;
   }
   const tagLower = node.tag.toLowerCase();
@@ -1934,8 +1957,47 @@ function serializeVNode(node: VNode, inSvg: boolean, budget: Budget, file: strin
   const selfInSvg = inSvg || tagLower === "svg";
   const childrenInSvg = tagLower === "foreignobject" ? false : selfInSvg;
 
+  // React JSX form-control semantics:
+  // - `<textarea value/defaultValue>` sets inner text content (never a `value` HTML attribute).
+  // - `<select value/defaultValue>` sets `selected` on matching descendant `<option>` elements
+  //   (never a `value` HTML attribute on `<select>`).
+  let textareaText: string | undefined = undefined;
+  let childSelectedValues: Set<string> | undefined =
+    !selfInSvg && (tagLower === "optgroup" || tagLower === "option") ? selectedValues : undefined;
+  if (!selfInSvg && tagLower === "textarea") {
+    const cv = extractControlValue(node.rawAttrs);
+    if (typeof cv === "string" || typeof cv === "number") textareaText = String(cv);
+  } else if (!selfInSvg && tagLower === "select") {
+    const cv = extractControlValue(node.rawAttrs);
+    if (typeof cv === "string" || typeof cv === "number") {
+      childSelectedValues = new Set([String(cv)]);
+    } else if (Array.isArray(cv)) {
+      const set = new Set<string>();
+      for (const item of cv) {
+        budget.step(file);
+        if (typeof item === "string" || typeof item === "number") set.add(String(item));
+      }
+      childSelectedValues = set;
+    }
+  }
+
+  let attrs = finalizeElementAttrs(node, selfInSvg);
+  if (!selfInSvg && (tagLower === "textarea" || tagLower === "select")) {
+    attrs = attrs.filter(([k]) => k !== "value");
+  }
+  if (!selfInSvg && tagLower === "option" && selectedValues !== undefined) {
+    const explicitVal = attrs.find(([k]) => k === "value")?.[1];
+    const optVal =
+      typeof explicitVal === "string"
+        ? explicitVal
+        : collectRawTextChildren(node.children, budget, file).replace(/\s+/g, " ").trim();
+    const isSelected = selectedValues.has(optVal);
+    attrs = attrs.filter(([k]) => k !== "selected");
+    if (isSelected) attrs.push(["selected", true]);
+  }
+
   let out = `<${node.tag}`;
-  for (const [k, v] of finalizeElementAttrs(node, selfInSvg)) {
+  for (const [k, v] of attrs) {
     if (!VALID_HTML_ATTR_RX.test(k)) continue;
     if (v === true) out += ` ${k}`;
     else out += ` ${k}="${escapeHtmlAttr(v)}"`;
@@ -1963,8 +2025,17 @@ function serializeVNode(node: VNode, inSvg: boolean, budget: Budget, file: strin
     return out + tail;
   }
 
-  for (const c of node.children) {
-    out += serializeVNode(c, childrenInSvg, budget, file);
+  if (!selfInSvg && tagLower === "textarea" && node.children.length === 0 && textareaText !== undefined) {
+    // HTML5 §13.2.6.4.7 strips a single leading newline immediately after `<textarea>`,
+    // so duplicate an initial LF/CR so Chrome and parse5 preserve the exact leading newline.
+    const rawTextarea = textareaText.startsWith("\n") || textareaText.startsWith("\r") ? `\n${textareaText}` : textareaText;
+    const escaped = escapeHtmlText(rawTextarea);
+    if (charge) budget.chargeString(escaped.length, file);
+    out += escaped;
+  } else {
+    for (const c of node.children) {
+      out += serializeVNode(c, childrenInSvg, budget, file, childSelectedValues);
+    }
   }
   const closeTag = `</${node.tag}>`;
   if (charge) budget.chargeString(closeTag.length, file);
