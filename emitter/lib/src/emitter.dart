@@ -7239,6 +7239,9 @@ class Emitter {
               recordOwnerKey(m[1]!, curOwner, curOwnerName);
             }
             scanMerge(c.item, curOwner, curOwnerName);
+          case ForX f:
+            if (f.data != null) scanMerge(f.data!, curOwner, curOwnerName);
+            scanMerge(f.body, curOwner, curOwnerName);
           default:
         }
       }
@@ -7434,6 +7437,8 @@ class Emitter {
                 (m) => "context.isOn('${remapMergedKey(m[1]!)}')",
               );
               return Cond(nextTest, rewriteMerged(c.item));
+            case ForX f:
+              return f.withParts(f.data == null ? null : rewriteMerged(f.data!), rewriteMerged(f.body));
             default:
               return x;
           }
@@ -7618,6 +7623,8 @@ class Emitter {
                   (m) => "context.isOn('${_motionKey(owner, m[1]!)}')",
                 );
           return Cond(test, walk(c.item, owner));
+        case ForX f:
+          return f.withParts(f.data == null ? null : walk(f.data!, owner), walk(f.body, owner));
         default:
           return x;
       }
@@ -7697,6 +7704,9 @@ class Emitter {
             }
           case Cond c:
             scanMotion(c.item, owner);
+          case ForX f:
+            if (f.data != null) scanMotion(f.data!, owner);
+            scanMotion(f.body, owner);
           default:
         }
       }
@@ -7796,6 +7806,9 @@ class Emitter {
             }
           case Cond c:
             scanLive(c.item);
+          case ForX f:
+            if (f.data != null) scanLive(f.data!);
+            scanLive(f.body);
           default:
         }
       }
@@ -7882,6 +7895,8 @@ class Emitter {
             return Pick([for (final (s, v) in p.runs) (s, pruneUnmounted(v))], p.tokens);
           case Cond c:
             return Cond(c.test, pruneUnmounted(c.item));
+          case ForX f:
+            return f.withParts(f.data == null ? null : pruneUnmounted(f.data!), pruneUnmounted(f.body));
           default:
             return x;
         }
@@ -7984,6 +7999,9 @@ class Emitter {
           case Cond c:
             addOwnersInCode(c.test);
             scanRefs(c.item);
+          case ForX f:
+            if (f.data != null) scanRefs(f.data!);
+            scanRefs(f.body);
           default:
         }
       }
@@ -8026,6 +8044,9 @@ class Emitter {
             }
           case Cond c:
             dropLocalIds(c.item);
+          case ForX f:
+            if (f.data != null) dropLocalIds(f.data!);
+            dropLocalIds(f.body);
           default:
         }
       }
@@ -8158,6 +8179,11 @@ class Emitter {
             );
           case Cond c:
             return Cond(c.test, pruneOwnScope(c.item, producible, activeToggle: activeToggle));
+          case ForX f:
+            return f.withParts(
+              f.data == null ? null : pruneOwnScope(f.data!, producible, activeToggle: activeToggle),
+              pruneOwnScope(f.body, producible, activeToggle: activeToggle),
+            );
           default:
             return x;
         }
@@ -8223,6 +8249,9 @@ class Emitter {
                 }
               }
               go(c.item);
+            case ForX f:
+              if (f.data != null) go(f.data!);
+              go(f.body);
             default:
           }
         }
@@ -8281,6 +8310,9 @@ class Emitter {
               }
             case Cond c:
               go(c.item);
+            case ForX f:
+              if (f.data != null) go(f.data!);
+              go(f.body);
             default:
           }
         }
@@ -8387,6 +8419,8 @@ class Emitter {
             return Pick([for (final (s, v) in p.runs) (s, cleanLocalOwners(v))], p.tokens);
           case Cond c:
             return Cond(c.test, cleanLocalOwners(c.item));
+          case ForX f:
+            return f.withParts(f.data == null ? null : cleanLocalOwners(f.data!), cleanLocalOwners(f.body));
           default:
             return x;
         }
@@ -8626,6 +8660,9 @@ class Emitter {
                 recordKeyRefs(m[1]!, stack, isRead: true);
               }
               scanSubtreeOwners(c.item, stack);
+            case ForX f:
+              if (f.data != null) scanSubtreeOwners(f.data!, stack);
+              scanSubtreeOwners(f.body, stack);
             default:
           }
         }
@@ -8933,6 +8970,11 @@ class Emitter {
                       )
                     : c.test;
                 return Cond(nextTest, rewriteSubtree(c.item, toggleOwner, groupSlotByOwner));
+              case ForX f:
+                return f.withParts(
+                  f.data == null ? null : rewriteSubtree(f.data!, toggleOwner, groupSlotByOwner),
+                  rewriteSubtree(f.body, toggleOwner, groupSlotByOwner),
+                );
               default:
                 return x;
             }
@@ -8983,6 +9025,9 @@ class Emitter {
               }
             case Cond c:
               markExtractable(c.item);
+            case ForX f:
+              if (f.data != null) markExtractable(f.data!);
+              markExtractable(f.body);
             default:
           }
         }
@@ -9032,6 +9077,9 @@ class Emitter {
           }
         case Cond c:
           walk(c.item, inside);
+        case ForX f:
+          if (f.data != null) walk(f.data!, inside);
+          walk(f.body, inside);
         default:
       }
     }
@@ -10185,6 +10233,8 @@ class Emitter {
           final narrowed = _narrowWidth(c.test, lo, hi);
           final nextDark = _narrowDark(c.test) ?? dark;
           out = Cond(c.test, walk(c.item, narrowed?.$1 ?? lo, narrowed?.$2 ?? hi, nextDark));
+        case ForX f:
+          out = f.withParts(f.data == null ? null : walk(f.data!, lo, hi, dark), walk(f.body, lo, hi, dark));
         default:
           out = x;
       }
@@ -10785,6 +10835,9 @@ class Emitter {
           stats.gaps
             ..clear()
             ..addAll(v.stats.gaps);
+          stats._locations
+            ..clear()
+            ..addAll(v.stats._locations);
           stats.cssBox
             ..clear()
             ..addAll(v.stats.cssBox);
@@ -12035,7 +12088,7 @@ class Emitter {
       return 'for:${cur.binder}:${cur.count ?? ''}:${cur.countExpr ?? ''}:$dataKey:';
     }
 
-    String itemKey(X x, Map<String, int> seen) {
+    String baseItemKey(X x, Map<String, int> seen) {
       final fp = forPrefix(x);
       final id = _idOf(x);
       if (id != null) return '$fp$id';
@@ -12044,14 +12097,42 @@ class Emitter {
       return '$fp#$kind#$n';
     }
 
+    // When a single list contains multiple conditional/split copies of the same
+    // base key (e.g. a responsive-order `Cond(ForX)` split at `<600` and `>=600`
+    // in a state variant), disambiguate that key across all lists by its `Cond`
+    // test / occurrence index so `byKey` preserves every position.
+    final dupBaseKeys = <String>{};
+    for (final l in ls) {
+      final seen = <String, int>{};
+      final counts = <String, int>{};
+      for (final x in l.items) {
+        final bk = baseItemKey(x, seen);
+        final c = (counts[bk] = (counts[bk] ?? 0) + 1);
+        if (c > 1) dupBaseKeys.add(bk);
+      }
+    }
+
+    List<(String, X)> keyList(ListX l) {
+      final seen = <String, int>{};
+      final dupSeen = <String, int>{};
+      return [
+        for (final x in l.items)
+          () {
+            final bk = baseItemKey(x, seen);
+            if (!dupBaseKeys.contains(bk)) return (bk, x);
+            final tagged = x is Cond ? '$bk@${x.test}' : bk;
+            final occ = dupSeen[tagged] = (dupSeen[tagged] ?? 0) + 1;
+            return (occ == 1 ? tagged : '$tagged#$occ', x);
+          }(),
+      ];
+    }
+
     // An element that different items hold over different bands (a toast
     // positioned by its insets under 640 and by a share of the width from
     // there) is one widget, shared by the items.
     final holders = <String, Set<String>>{};
     for (final l in ls) {
-      final seen = <String, int>{};
-      for (final x in l.items) {
-        final key = itemKey(x, seen);
+      for (final (key, x) in keyList(l)) {
         for (final id in _outerIds(x)) {
           (holders[id] ??= {}).add(key);
         }
@@ -12062,15 +12143,7 @@ class Emitter {
         if (value.length > 1) key,
     };
     if (across.isNotEmpty) ls = _hoist(ls, only: across).cast<ListX>();
-    final keyed = [
-      for (final l in ls)
-        () {
-          final seen = <String, int>{};
-          return [
-            for (final x in l.items) (itemKey(x, seen), x),
-          ];
-        }(),
-    ];
+    final keyed = [for (final l in ls) keyList(l)];
     // Preserve the first occurrence when a list repeats an element id.
     final byKey = [
       for (final list in keyed) {for (final e in list.reversed) e.$1: e.$2},
@@ -12540,6 +12613,7 @@ class Emitter {
     Fn f => _widgets(f.body),
     Pick p => p.runs.fold<int>(0, (s, r) => s + _widgets(r.$2)),
     Cond c => _widgets(c.item),
+    ForX f => _widgets(f.body),
     _ => 0,
   };
 
@@ -12881,6 +12955,8 @@ class Emitter {
         return best;
       case Cond c:
         return _deep(c.item);
+      case ForX f:
+        return _deep(f.body);
       case Named nm:
         return _deep(nm.inner);
       case Fn f:
@@ -14421,6 +14497,7 @@ class Emitter {
       Then t => reads(t.target),
       Pick p => p.runs.any((r) => reads(r.$2)),
       Cond c => c.test.contains("context.isOn(':") || reads(c.item),
+      ForX f => (f.data != null && reads(f.data!)) || reads(f.body),
       _ => false,
     };
     final seen = Set<X>.identity();
@@ -14451,6 +14528,9 @@ class Emitter {
           }
         case Cond c:
           visit(c.item);
+        case ForX f:
+          if (f.data != null) visit(f.data!);
+          visit(f.body);
         default:
       }
     }
@@ -17864,6 +17944,10 @@ class _FocusStateState extends State<_FocusState> {
         case Cond c:
           final ni = walk(c.item, activeListenables);
           return identical(ni, c.item) ? c : Cond(c.test, ni);
+        case ForX f:
+          final nd = f.data == null ? null : walk(f.data!, activeListenables);
+          final nb = walk(f.body, activeListenables);
+          return identical(nd, f.data) && identical(nb, f.body) ? f : f.withParts(nd, nb);
         case Ref r:
           if (r.call == null) {
             r.body = walk(r.body, activeListenables);

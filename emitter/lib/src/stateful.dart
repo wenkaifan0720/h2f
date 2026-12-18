@@ -1275,6 +1275,9 @@ extension _LocalStatefulWidgets on Emitter {
               }
             }
             validate(c.item, curOwner, curMotion);
+          case ForX f:
+            if (f.data != null) validate(f.data!, curOwner, curMotion);
+            validate(f.body, curOwner, curMotion);
           case RecordX r:
             for (final (_, v) in r.fields) {
               validate(v, curOwner, curMotion);
@@ -1363,6 +1366,9 @@ extension _LocalStatefulWidgets on Emitter {
                 }
               case Cond c:
                 walk(c.item);
+              case ForX f:
+                if (f.data != null) walk(f.data!);
+                walk(f.body);
               case RecordX r:
                 for (final (_, v) in r.fields) {
                   walk(v);
@@ -1483,6 +1489,8 @@ extension _LocalStatefulWidgets on Emitter {
               return Pick([for (final (w, v) in p.runs) (w, descend(v))], p.tokens);
             case Cond c:
               return insideAnimated ? Cond(c.test, descend(c.item)) : rewriteGroup(c, curOwner, curMotion, outerHasClick);
+            case ForX f:
+              return f.withParts(f.data == null ? null : descend(f.data!), descend(f.body));
             case RecordX r:
               return RecordX([for (final (k, v) in r.fields) (k, descend(v))]);
             default:
@@ -1639,6 +1647,11 @@ extension _LocalStatefulWidgets on Emitter {
               },
             );
             return Cond(nextTest, rewriteGroup(c.item, curOwner, curMotion, outerHasClick));
+          case ForX f:
+            return f.withParts(
+              f.data == null ? null : rewriteGroup(f.data!, curOwner, curMotion, outerHasClick),
+              rewriteGroup(f.body, curOwner, curMotion, outerHasClick),
+            );
           case RecordX r:
             return RecordX([for (final (k, v) in r.fields) (k, rewriteGroup(v, curOwner, curMotion, outerHasClick))]);
           default:
@@ -1682,6 +1695,9 @@ extension _LocalStatefulWidgets on Emitter {
             }
           case Cond c:
             verifyNoGroupToggle(c.item);
+          case ForX f:
+            if (f.data != null) verifyNoGroupToggle(f.data!);
+            verifyNoGroupToggle(f.body);
           case RecordX r:
             for (final (_, v) in r.fields) {
               verifyNoGroupToggle(v);
@@ -1762,6 +1778,9 @@ extension _LocalStatefulWidgets on Emitter {
               }
             }
             scanStillRef(c.item);
+          case ForX f:
+            if (f.data != null) scanStillRef(f.data!);
+            scanStillRef(f.body);
           case RecordX r:
             for (final (_, v) in r.fields) {
               scanStillRef(v);
@@ -1817,6 +1836,9 @@ extension _LocalStatefulWidgets on Emitter {
                 found = true;
               }
               go(c.item);
+            case ForX f:
+              if (f.data != null) go(f.data!);
+              go(f.body);
             case RecordX r:
               for (final (_, v) in r.fields) {
                 go(v);
@@ -1909,6 +1931,8 @@ extension _LocalStatefulWidgets on Emitter {
             return Pick([for (final (w, v) in p.runs) (w, cleanupGroupOwners(v))], p.tokens);
           case Cond c:
             return Cond(c.test, cleanupGroupOwners(c.item));
+          case ForX f:
+            return f.withParts(f.data == null ? null : cleanupGroupOwners(f.data!), cleanupGroupOwners(f.body));
           case RecordX r:
             return RecordX([for (final (k, v) in r.fields) (k, cleanupGroupOwners(v))]);
           default:
@@ -3179,6 +3203,11 @@ extension _LocalStatefulWidgets on Emitter {
         return Pick([for (final (w, v) in p.runs) (w, _replaceScopeStates(v, d, condExprForKey))], p.tokens);
       case Cond c:
         return Cond(c.test, _replaceScopeStates(c.item, d, condExprForKey));
+      case ForX f:
+        return f.withParts(
+          f.data == null ? null : _replaceScopeStates(f.data!, d, condExprForKey),
+          _replaceScopeStates(f.body, d, condExprForKey),
+        );
       case RecordX r:
         return RecordX([for (final (k, v) in r.fields) (k, _replaceScopeStates(v, d, condExprForKey))]);
       default:
@@ -3254,6 +3283,9 @@ extension _LocalStatefulWidgets on Emitter {
             }
           case Cond c:
             walk(c.item);
+          case ForX f:
+            if (f.data != null) walk(f.data!);
+            walk(f.body);
           case RecordX r:
             for (final (_, v) in r.fields) {
               walk(v);
@@ -4390,6 +4422,9 @@ extension _LocalStatefulWidgets on Emitter {
                       }
                     case Cond c:
                       findSkip(c.item);
+                    case ForX f:
+                      if (f.data != null) findSkip(f.data!);
+                      findSkip(f.body);
                     default:
                   }
                 }
@@ -5322,6 +5357,9 @@ extension _LocalStatefulWidgets on Emitter {
                   }
                 case Cond c:
                   walk(c.item, r2, idx, sc);
+                case ForX f:
+                  if (f.data != null) walk(f.data!, r2, idx, sc);
+                  walk(f.body, r2, idx, sc);
                 case RecordX r:
                   for (final (_, v) in r.fields) {
                     walk(v, r2, idx, sc);
@@ -5545,6 +5583,11 @@ extension _LocalStatefulWidgets on Emitter {
                 return Pick([for (final (w, v) in p.runs) (w, replaceDisInExpr(v, ren, activeIdx, curScoped, outerAnimates: outerAnimates))], p.tokens);
               case Cond c:
                 return Cond(c.test, replaceDisInExpr(c.item, ren, activeIdx, curScoped, outerAnimates: outerAnimates));
+              case ForX f:
+                return f.withParts(
+                  f.data == null ? null : replaceDisInExpr(f.data!, ren, activeIdx, curScoped, outerAnimates: outerAnimates),
+                  replaceDisInExpr(f.body, ren, activeIdx, curScoped, outerAnimates: outerAnimates),
+                );
               case RecordX r:
                 return RecordX([for (final (k, v) in r.fields) (k, replaceDisInExpr(v, ren, activeIdx, curScoped, outerAnimates: outerAnimates))]);
               default:

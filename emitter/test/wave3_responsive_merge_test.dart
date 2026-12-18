@@ -870,7 +870,7 @@ void main() {
               _el(
                 'p',
                 id: 'dual_p',
-                style: const {'display': 'block', 'flex-grow': '1', 'flex-shrink': '1', 'flex-basis': '0%'},
+                style: const {'display': 'block', 'flex-grow': '1', 'flex-shrink': '1', 'flex-basis': '0%', 'min-width': '0px'},
                 text: const {'font-size': '14px', 'color': 'rgb(15, 23, 42)', 'overflow-wrap': 'break-word', 'line-height': 'normal'},
                 ranges: const [
                   {'min': 0, 'max': 599, 'text': {'overflow-wrap': 'break-word', 'line-height': '21.5px'}},
@@ -976,6 +976,7 @@ void main() {
           ..createSync(recursive: true)
           ..writeAsStringSync('''
 import 'dart:ui' show PointerDeviceKind;
+import 'package:css_box/css_box.dart';
 import 'package:flutter/widgets.dart';
 import 'package:flutter_test/flutter_test.dart';
 import 'package:h2f_wave3_live/h2f_wave3_live.dart';
@@ -986,11 +987,16 @@ void main() {
       tester.view.devicePixelRatio = 1.0;
       tester.view.physicalSize = Size(w, 900);
       addTearDown(tester.view.reset);
+      FocusManager.instance.highlightStrategy = FocusHighlightStrategy.alwaysTraditional;
+      addTearDown(() => FocusManager.instance.highlightStrategy = FocusHighlightStrategy.automatic);
 
       await tester.pumpWidget(
         const Directionality(
           textDirection: TextDirection.ltr,
-          child: Wave3Live(),
+          child: FocusScope(
+            autofocus: true,
+            child: Wave3Live(),
+          ),
         ),
       );
       await tester.pump();
@@ -1021,21 +1027,30 @@ void main() {
       );
       expect(gradContainer.clipBehavior, w < 600 ? Clip.hardEdge : Clip.none);
 
-      // Verify P1 #2 simultaneous hover + keyboard focus-visible on dual_p
-      // never violates LineBox assert(!anywhere || !keepWords).
-      FocusManager.instance.highlightStrategy = FocusHighlightStrategy.alwaysTraditional;
-      addTearDown(() => FocusManager.instance.highlightStrategy = FocusHighlightStrategy.automatic);
+      // Verify P1 #2 hover alone AND simultaneous hover + keyboard focus-visible
+      // on dual_p both transition LineBox cleanly without violating
+      // assert(!anywhere || !keepWords).
       final dualFinder = find.text('supercalifragilistic_dual_live_token');
       expect(dualFinder, findsOneWidget);
-      final focusFinder = find.ancestor(of: dualFinder, matching: find.byType(Focus));
-      expect(focusFinder, findsAtLeastNWidgets(1));
-      final focusWidget = tester.widget<Focus>(focusFinder.first);
-      focusWidget.focusNode?.requestFocus();
+      LineBox dualLineBox() => tester.widget<LineBox>(
+        find.ancestor(of: dualFinder, matching: find.byType(LineBox)).first,
+      );
+      expect(dualLineBox().keepWords, isFalse);
+      expect(dualLineBox().anywhere, isFalse);
       final gesture = await tester.createGesture(kind: PointerDeviceKind.mouse);
       await gesture.addPointer(location: Offset.zero);
       addTearDown(gesture.removePointer);
       await gesture.moveTo(tester.getCenter(dualFinder));
       await tester.pump();
+      expect(dualLineBox().keepWords, isTrue);
+      expect(dualLineBox().anywhere, isFalse);
+      expect(dualLineBox().lineHeight, closeTo(22.5, 0.01));
+      final dualFocusNode = Focus.of(tester.element(dualFinder));
+      dualFocusNode.requestFocus();
+      await tester.pumpAndSettle();
+      expect(dualFocusNode.hasPrimaryFocus, isTrue);
+      expect(dualLineBox().keepWords, isFalse);
+      expect(dualLineBox().anywhere, isTrue);
       expect(tester.takeException(), isNull);
     });
   }
@@ -1044,6 +1059,144 @@ void main() {
 
         final testRes = Process.runSync('flutter', ['test', 'test/wave3_runtime_test.dart'], workingDirectory: tmp.path);
         expect(testRes.exitCode, 0, reason: 'flutter test failed:\n${testRes.stdout}\n${testRes.stderr}');
+      } finally {
+        if (tmp.existsSync()) tmp.deleteSync(recursive: true);
+      }
+    });
+
+    test('Audit #2 P1 #1: state merge preserves both responsive-order Cond(ForX) positions for revealed slotLoop', () {
+      final body = _el(
+        'body',
+        id: 'b',
+        style: const {'display': 'block', 'margin-top': '0px', 'margin-bottom': '0px', 'margin-left': '0px', 'margin-right': '0px'},
+        kids: [
+          _el(
+            'div',
+            id: 'row',
+            style: const {'display': 'flex', 'flex-direction': 'row', 'column-gap': '1%'},
+            kids: [
+              _el('div', id: 'a', style: const {'display': 'block', 'width': '50px', 'height': '20px', 'order': '1'}, kids: ['A']),
+              _el('div', id: 'bb', style: const {'display': 'block', 'width': '50px', 'height': '20px', 'order': '1'}, kids: ['B']),
+              {
+                'id': 'c',
+                'tag': 'div',
+                'slotLoop': const {'var': 'i', 'count': '3'},
+                'style': const {'display': 'none', 'width': '60px', 'height': '20px', 'order': '2'},
+                'ranges': const [
+                  {'min': 0, 'max': 599, 'style': {'order': '0'}},
+                  {'min': 600, 'max': null, 'style': {'order': '2'}},
+                ],
+                'states': const {
+                  'row:hover': {
+                    'style': {'display': 'block'},
+                  },
+                },
+                'children': const [
+                  {'text': 'C'},
+                ],
+              },
+            ],
+          ),
+        ],
+      );
+
+      final page = _makePage(
+        body,
+        id: 'cond_forx_dup',
+        stateIndex: const {'row:hover': ['c']},
+      );
+      final code = _emit(page);
+      expect(_occurrences(code, 'for (var i = 0; i < 3; i++)'), 2, reason: 'Both <600 and >=600 hover positions must survive state merge');
+      expect(code, contains('width < 600'));
+      expect(code, contains('width >= 600'));
+    });
+
+    test('Audit #2 P1 #2: merged ForX preserves hover state reads through _scopeStates and stateful promotion', () {
+      final body = _el(
+        'body',
+        id: 'b',
+        style: const {'display': 'block', 'margin-top': '0px', 'margin-bottom': '0px', 'margin-left': '0px', 'margin-right': '0px'},
+        kids: [
+          _el(
+            'div',
+            id: 'row',
+            style: const {'display': 'flex', 'flex-direction': 'row', 'flex-wrap': 'nowrap', 'column-gap': '8px'},
+            ranges: const [
+              {'min': 0, 'max': 599, 'style': {'flex-wrap': 'wrap', 'row-gap': '6px'}},
+              {'min': 600, 'max': null, 'style': {'flex-wrap': 'nowrap', 'row-gap': '0px'}},
+            ],
+            kids: [
+              {
+                'id': 'tile',
+                'tag': 'div',
+                'slotLoop': const {'var': 'i', 'count': '3'},
+                'style': const {'display': 'block', 'width': '90px', 'height': '20px', 'background-color': 'rgb(1, 2, 3)'},
+                'ranges': const [
+                  {'min': 0, 'max': 599, 'style': {'width': '60px'}},
+                  {'min': 600, 'max': null, 'style': {'width': '90px'}},
+                ],
+                'states': const {
+                  'row:hover': {
+                    'style': {'background-color': 'rgb(10, 11, 12)'},
+                  },
+                },
+                'children': const [
+                  {'text': 'Hover Tile'},
+                ],
+              },
+            ],
+          ),
+        ],
+      );
+
+      final page = _makePage(
+        body,
+        id: 'forx_hover_read',
+        stateIndex: const {'row:hover': ['tile']},
+      );
+      final code = _emit(page);
+      expect(code, contains('MouseRegion('), reason: 'StateOwner hover listener must not be pruned when read inside merged ForX');
+      expect(code, contains('0xFF010203'));
+      expect(code, contains('0xFF0A0B0C'));
+      expect(code, contains('for (var i = 0; i < 3; i++)'));
+    });
+
+    test('Audit #2 P2 #2: re-lowering base band refreshes stats._locations for manifest emitter_gap diagnostics', () {
+      final body = _el(
+        'body',
+        id: 'b',
+        style: const {'display': 'block', 'margin-top': '0px', 'margin-bottom': '0px', 'margin-left': '0px', 'margin-right': '0px'},
+        kids: [
+          _el(
+            'div',
+            id: 'fit_grid',
+            style: const {
+              'display': 'grid',
+              'grid-template-columns': '1fr',
+              'grid-auto-columns': 'fit-content(calc(20% + 2px))',
+            },
+            ranges: const [
+              {'min': 0, 'max': 599, 'style': {'grid-template-columns': '50px 1fr', 'grid-template-rows': '75px'}},
+              {'min': 600, 'max': null, 'style': {'grid-template-columns': '1fr', 'grid-template-rows': 'auto'}},
+            ],
+            kids: [
+              _el('div', id: 'fg1', style: const {'display': 'block'}, kids: ['One']),
+              _el('div', id: 'fg2', style: const {'display': 'block'}, kids: ['Two']),
+            ],
+          ),
+        ],
+      );
+
+      final tmp = Directory.systemTemp.createTempSync('h2f_wave3_diag_');
+      try {
+        final emitted = emitPagesDetailed(
+          [_makePage(body, id: 'fit_grid_diag')],
+          tmp.path,
+          const Options(plain: true, states: false, foldRepeats: true),
+        );
+        final gapDiags = emitted.manifest.diagnostics.where((d) => d.category == 'emitter_gap').toList();
+        expect(gapDiags, isNotEmpty, reason: 'Re-lowered base band must preserve stats._locations for manifest diagnostics');
+        expect(gapDiags.any((d) => d.message.contains('fit-content')), isTrue);
       } finally {
         if (tmp.existsSync()) tmp.deleteSync(recursive: true);
       }
