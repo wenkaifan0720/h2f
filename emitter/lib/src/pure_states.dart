@@ -71,7 +71,6 @@ class _PureStateSlot {
     required this.initialBool,
     this.toggleOff = false,
     this.isAutoPopover = false,
-    this.popoverGroupConst,
     this.ownerName,
   });
 
@@ -81,7 +80,6 @@ class _PureStateSlot {
   final bool initialBool;
   final bool toggleOff;
   final bool isAutoPopover;
-  final String? popoverGroupConst;
   final String? ownerName;
 }
 
@@ -1740,7 +1738,6 @@ extension _PureStates on Emitter {
     final usedFieldNames = DartNames({'dispose', 'flag', 'of', 'controller', 'child'});
     final groupSlots = <String, _PureStateSlot>{};
     final boolSlots = <(String, String), _PureStateSlot>{};
-    final popoverConstByOwner = <String, String>{};
     final localToggleBinding = Map<Call, ({bool isLocal, String field})>.identity();
     final localGroupBinding = Map<Call, ({bool isLocal, String field})>.identity();
 
@@ -1832,22 +1829,10 @@ extension _PureStates on Emitter {
       );
     }
 
-    final usedPopoverConsts = _libraryReservedNames();
     for (final key in readBoolKeys) {
       if (!writtenBoolKeys.contains(key)) continue;
       final (owner, baseAtom) = key;
       final isPop = baseAtom == 'popover-open' && autoPopoverOwners.contains(owner);
-      String? popConst;
-      if (isPop) {
-        popConst = popoverConstByOwner.putIfAbsent(owner, () {
-          final base = '_${cleanOwnerPrefix(owner)}PopoverGroup';
-          if (usedPopoverConsts.add(base)) return base;
-          for (var s = 1;; s++) {
-            final cand = '$base${Emitter._alphaSuffix(s)}';
-            if (usedPopoverConsts.add(cand)) return cand;
-          }
-        });
-      }
       final initVal = switch (baseAtom) {
         'checked' => ownerInitialChecked[owner] ?? false,
         'open' => ownerInitialOpen[owner] ?? false,
@@ -1862,7 +1847,6 @@ extension _PureStates on Emitter {
         initialInt: 0,
         initialBool: initVal,
         isAutoPopover: isPop,
-        popoverGroupConst: popConst,
         ownerName: owner,
       );
     }
@@ -1871,6 +1855,7 @@ extension _PureStates on Emitter {
     //     parameters with strongly-typed `ValueNotifier<bool>` parameters backed
     //     by named controller slots (zero stringly-typed `_flags` map lookups).
     final typedNotifierParam = <(_Def, String, String), String>{};
+    final typedAutoPopoverParams = <(_Def, String)>{};
     final typedParamByDefParam = <(_Def, String, String), String>{};
     final pendingNotifierCallRewrites = <(Call, _Def?, String, String, String, String?)>[];
     String notifierParamBase(String atom) => switch (atom) {
@@ -1887,9 +1872,6 @@ extension _PureStates on Emitter {
     };
     _PureStateSlot ensureBoolSlot(String owner, String baseAtom) => boolSlots.putIfAbsent((owner, baseAtom), () {
       final isPop = baseAtom == 'popover-open' && autoPopoverOwners.contains(owner);
-      final popConst = isPop
-          ? popoverConstByOwner.putIfAbsent(owner, () => '_${cleanOwnerPrefix(owner)}PopoverGroup')
-          : null;
       final initVal = switch (baseAtom) {
         'checked' => ownerInitialChecked[owner] ?? false,
         'open' => ownerInitialOpen[owner] ?? false,
@@ -1904,7 +1886,6 @@ extension _PureStates on Emitter {
         initialInt: 0,
         initialBool: initVal,
         isAutoPopover: isPop,
-        popoverGroupConst: popConst,
         ownerName: owner,
       );
     });
@@ -2093,6 +2074,15 @@ extension _PureStates on Emitter {
               return cand;
             }();
             touchedDefParams.add((u, uParam));
+            final concretePopOwners = [
+              for (final cs in callSites)
+                if (cs.$5 != null) cs.$5!,
+            ];
+            final isTypedAutoPop =
+                atom == 'popover-open' &&
+                concretePopOwners.isNotEmpty &&
+                concretePopOwners.every(autoPopoverOwners.contains);
+            if (isTypedAutoPop) typedAutoPopoverParams.add((u, nParam));
             for (final oe in u.owners.entries) {
               if (oe.value == uParam) {
                 typedNotifierParam[(u, oe.key, atom)] = nParam;
@@ -2376,7 +2366,7 @@ extension _PureStates on Emitter {
     }
 
     // Build condition expression & collect notifier expressions for one CSS key.
-    ({String expr, Set<String> notifiers, String? autoPopoverOwner}) evalKey(
+    ({String expr, Set<String> notifiers, String? autoPopoverNotifier}) evalKey(
       String key,
       String? curOwner, {
       required _Def? curDef,
@@ -2388,7 +2378,7 @@ extension _PureStates on Emitter {
     }) {
       final parts = <String>[];
       final deps = <String>{};
-      String? autoPop;
+      String? autoPopNf;
       for (final rawPart in key.split(' ')) {
         if (rawPart.isEmpty) continue;
         if (rawPart == 'scheme:dark') {
@@ -2396,7 +2386,7 @@ extension _PureStates on Emitter {
           continue;
         }
         if (rawPart.startsWith('~toggle:')) {
-          if (curToggle == null) return (expr: 'false', notifiers: const {}, autoPopoverOwner: null);
+          if (curToggle == null) return (expr: 'false', notifiers: const {}, autoPopoverNotifier: null);
           if (curToggle.dep case final d?) deps.add(d);
           final rest = rawPart.substring('~toggle:'.length);
           final isNeg = rest.startsWith('not(:') && rest.endsWith(')');
@@ -2404,13 +2394,13 @@ extension _PureStates on Emitter {
           continue;
         }
         if (rawPart.startsWith('~group:')) {
-          if (curGroup == null) return (expr: 'false', notifiers: const {}, autoPopoverOwner: null);
+          if (curGroup == null) return (expr: 'false', notifiers: const {}, autoPopoverNotifier: null);
           if (curGroup.dep case final d?) deps.add(d);
           final rest = rawPart.substring('~group:'.length);
           final isNeg = rest.startsWith('not(:') && rest.endsWith(')');
           final idxStr = isNeg ? rest.substring(5, rest.length - 1) : rest;
           final idx = int.tryParse(idxStr);
-          if (idx == null) return (expr: 'false', notifiers: const {}, autoPopoverOwner: null);
+          if (idx == null) return (expr: 'false', notifiers: const {}, autoPopoverNotifier: null);
           parts.add(isNeg ? '${curGroup.readExpr} != $idx' : '${curGroup.readExpr} == $idx');
           continue;
         }
@@ -2435,7 +2425,7 @@ extension _PureStates on Emitter {
                 if (allMatched) continue;
               }
             }
-            return (expr: 'false', notifiers: const {}, autoPopoverOwner: null);
+            return (expr: 'false', notifiers: const {}, autoPopoverNotifier: null);
           }
           owner = curOwner;
           rawAtom = rawPart.substring(1);
@@ -2449,7 +2439,7 @@ extension _PureStates on Emitter {
           if (atom == 'target') {
             _usesTargetFragment = true;
             final domId = targetDomIdByOwner[owner];
-            if (domId == null) return (expr: 'false', notifiers: const {}, autoPopoverOwner: null);
+            if (domId == null) return (expr: 'false', notifiers: const {}, autoPopoverNotifier: null);
             parts.add('HtmlRequestScope.fragmentOf(context) == ${str(domId)}');
             continue;
           }
@@ -2457,7 +2447,7 @@ extension _PureStates on Emitter {
             _usesTargetFragment = true;
             final ids = targetWithinDomIdsByOwner[owner];
             if (ids == null || ids.isEmpty) {
-              return (expr: 'false', notifiers: const {}, autoPopoverOwner: null);
+              return (expr: 'false', notifiers: const {}, autoPopoverNotifier: null);
             } else if (ids.length == 1) {
               parts.add('HtmlRequestScope.fragmentOf(context) == ${str(ids.single)}');
             } else {
@@ -2476,6 +2466,9 @@ extension _PureStates on Emitter {
             if (typedNotifierParam[(curDef, owner, base)] case final np?) {
               final nf = defIsStateful ? 'widget.$np' : np;
               deps.add(nf);
+              if (base == 'popover-open' && typedAutoPopoverParams.contains((curDef, np)) && !isNeg) {
+                autoPopNf = nf;
+              }
               parts.add(isNeg ? '!$nf.value' : '$nf.value');
               continue;
             }
@@ -2502,11 +2495,12 @@ extension _PureStates on Emitter {
                 parts.add('true');
                 continue;
               }
-              return (expr: 'false', notifiers: const {}, autoPopoverOwner: null);
+              return (expr: 'false', notifiers: const {}, autoPopoverNotifier: null);
             }
             final refParam = defIsStateful ? 'widget.$paramName' : paramName;
             final nf = dynamicFlagExpr(refParam, base, inDef: inDef);
             deps.add(nf);
+            if (base == 'popover-open' && autoPopoverOwners.contains(owner) && !isNeg) autoPopNf = nf;
             parts.add(isNeg ? '!$nf.value' : '$nf.value');
             continue;
           }
@@ -2514,14 +2508,14 @@ extension _PureStates on Emitter {
           if (bSlot != null) {
             final nf = notifierExpr(bSlot.fieldName, inDef: inDef);
             deps.add(nf);
-            if (bSlot.isAutoPopover && !isNeg) autoPop = owner;
+            if (bSlot.isAutoPopover && !isNeg) autoPopNf = nf;
             parts.add(isNeg ? '!$nf.value' : '$nf.value');
             continue;
           }
-          return (expr: 'false', notifiers: const {}, autoPopoverOwner: null);
+          return (expr: 'false', notifiers: const {}, autoPopoverNotifier: null);
         }
       }
-      if (parts.isEmpty) return (expr: 'false', notifiers: const {}, autoPopoverOwner: null);
+      if (parts.isEmpty) return (expr: 'false', notifiers: const {}, autoPopoverNotifier: null);
       // Algebraically prune redundant conjuncts: `x == N && x != M` (N != M) -> `x == N`.
       if (parts.length > 1) {
         final eqs = <(String, int)>[];
@@ -2543,11 +2537,11 @@ extension _PureStates on Emitter {
         }
       }
       final expr = parts.length == 1 ? parts.single : '(${parts.join(' && ')})';
-      return (expr: expr, notifiers: deps, autoPopoverOwner: autoPop);
+      return (expr: expr, notifiers: deps, autoPopoverNotifier: autoPopNf);
     }
 
     // Build mutation Dart statement for activating/toggling a key.
-    ({String stmt, String? popoverGroupConst, String? closeStmt}) mutationFor(
+    ({String stmt, String? popoverGroupExpr, String? closeStmt}) mutationFor(
       String rawKey,
       String? curOwner, {
       String? groupName,
@@ -2560,16 +2554,16 @@ extension _PureStates on Emitter {
       ({String readExpr, String Function(String) selectStmt, String? dep, String? forwardCb})? curGroup,
     }) {
       if (rawKey.startsWith('~toggle:')) {
-        if (curToggle == null) return (stmt: '', popoverGroupConst: null, closeStmt: null);
-        return (stmt: curToggle.toggleStmt, popoverGroupConst: null, closeStmt: null);
+        if (curToggle == null) return (stmt: '', popoverGroupExpr: null, closeStmt: null);
+        return (stmt: curToggle.toggleStmt, popoverGroupExpr: null, closeStmt: null);
       }
       if (rawKey.startsWith('~group:')) {
-        if (curGroup == null) return (stmt: '', popoverGroupConst: null, closeStmt: null);
+        if (curGroup == null) return (stmt: '', popoverGroupExpr: null, closeStmt: null);
         final rest = rawKey.substring('~group:'.length);
         final idxStr = rest.startsWith('not(:') && rest.endsWith(')') ? rest.substring(5, rest.length - 1) : rest;
         final idx = int.tryParse(idxStr);
-        if (idx == null) return (stmt: '', popoverGroupConst: null, closeStmt: null);
-        return (stmt: curGroup.selectStmt('$idx'), popoverGroupConst: null, closeStmt: null);
+        if (idx == null) return (stmt: '', popoverGroupExpr: null, closeStmt: null);
+        return (stmt: curGroup.selectStmt('$idx'), popoverGroupExpr: null, closeStmt: null);
       }
       String owner;
       String rawAtom;
@@ -2580,11 +2574,11 @@ extension _PureStates on Emitter {
         owner = name;
         rawAtom = rawKey.substring(name.length + 1);
       } else {
-        return (stmt: '', popoverGroupConst: null, closeStmt: null);
+        return (stmt: '', popoverGroupExpr: null, closeStmt: null);
       }
       final atom = cssStateAtoms(rawAtom).firstOrNull ?? rawAtom;
       final base = stripNot(atom);
-      if (isTargetAtom(atom)) return (stmt: '', popoverGroupConst: null, closeStmt: null);
+      if (isTargetAtom(atom)) return (stmt: '', popoverGroupExpr: null, closeStmt: null);
 
       if (curDef != null) {
         if (localDefField[(curDef, owner, base)] case final lf?) {
@@ -2593,7 +2587,7 @@ extension _PureStates on Emitter {
             'close' => 'setState(() => $lf = false);',
             _ => 'setState(() => $lf = !$lf);',
           };
-          return (stmt: stmt, popoverGroupConst: null, closeStmt: 'setState(() => $lf = false);');
+          return (stmt: stmt, popoverGroupExpr: null, closeStmt: 'setState(() => $lf = false);');
         }
         if (typedNotifierParam[(curDef, owner, base)] case final np?) {
           final nf = defIsStateful ? 'widget.$np' : np;
@@ -2602,7 +2596,8 @@ extension _PureStates on Emitter {
             'close' => '$nf.value = false;',
             _ => '$nf.value = !$nf.value;',
           };
-          return (stmt: stmt, popoverGroupConst: null, closeStmt: '$nf.value = false;');
+          final isAutoPop = base == 'popover-open' && typedAutoPopoverParams.contains((curDef, np));
+          return (stmt: stmt, popoverGroupExpr: isAutoPop ? nf : null, closeStmt: '$nf.value = false;');
         }
       }
 
@@ -2624,7 +2619,7 @@ extension _PureStates on Emitter {
                 ? 'final next = $idxExpr; $nf.value = $nf.value == next ? -1 : next;'
                 : '$nf.value = $idxExpr;',
           };
-          return (stmt: stmt, popoverGroupConst: null, closeStmt: '$nf.value = -1;');
+          return (stmt: stmt, popoverGroupExpr: null, closeStmt: '$nf.value = -1;');
         }
         final stmt = switch (action) {
           'close' => '$nf.value = -1;',
@@ -2633,7 +2628,7 @@ extension _PureStates on Emitter {
               ? '$nf.value = $nf.value == ${gHit.index} ? -1 : ${gHit.index};'
               : '$nf.value = ${gHit.index};',
         };
-        return (stmt: stmt, popoverGroupConst: null, closeStmt: '$nf.value = -1;');
+        return (stmt: stmt, popoverGroupExpr: null, closeStmt: '$nf.value = -1;');
       }
 
       if (defOwners[owner] case final paramName?) {
@@ -2644,7 +2639,8 @@ extension _PureStates on Emitter {
           'close' => '$nf.value = false;',
           _ => '$nf.value = !$nf.value;',
         };
-        return (stmt: stmt, popoverGroupConst: null, closeStmt: '$nf.value = false;');
+        final isAutoPop = base == 'popover-open' && autoPopoverOwners.contains(owner);
+        return (stmt: stmt, popoverGroupExpr: isAutoPop ? nf : null, closeStmt: '$nf.value = false;');
       }
 
       final bSlot = boolSlots[(owner, base)];
@@ -2657,11 +2653,11 @@ extension _PureStates on Emitter {
         };
         return (
           stmt: stmt,
-          popoverGroupConst: bSlot.popoverGroupConst,
+          popoverGroupExpr: bSlot.isAutoPopover ? nf : null,
           closeStmt: '$nf.value = false;',
         );
       }
-      return (stmt: '', popoverGroupConst: null, closeStmt: null);
+      return (stmt: '', popoverGroupExpr: null, closeStmt: null);
     }
 
     // Wrap a widget expression in `ListenableBuilder` for a set of notifier expressions.
@@ -3147,11 +3143,12 @@ extension _PureStates on Emitter {
               },
               ctorConst: false,
             );
-            if (mut.popoverGroupConst != null) {
+            if (mut.popoverGroupExpr case final popGroup?) {
+              _usesTapRegionSurface = true;
               out = Call(
                 'TapRegion',
                 named: {
-                  'groupId': Lit(mut.popoverGroupConst!),
+                  'groupId': Lit(popGroup, k: false),
                   'child': out,
                 },
                 ctorConst: false,
@@ -3195,15 +3192,14 @@ extension _PureStates on Emitter {
                 continue;
               }
               var arm = itemRes.node;
-              if (cond.autoPopoverOwner case final popOwner? when popoverConstByOwner[popOwner] != null) {
-                final bSlot = boolSlots[(popOwner, 'popover-open')];
-                if (bSlot != null && arm is Call && _isWrapSafeWidget(arm, defNames)) {
-                  final nf = notifierExpr(bSlot.fieldName, inDef: inDef);
+              if (cond.autoPopoverNotifier case final nf?) {
+                if (arm is Call && _isWrapSafeWidget(arm, defNames)) {
+                  _usesTapRegionSurface = true;
                   _usesServicesImport = true;
                   arm = Call(
                     'TapRegion',
                     named: {
-                      'groupId': Lit(popoverConstByOwner[popOwner]!),
+                      'groupId': Lit(nf, k: false),
                       'onTapOutside': Fn('_', Lit('$nf.value = false', k: false)),
                       'child': Call(
                         'CallbackShortcuts',
@@ -3451,7 +3447,7 @@ extension _PureStates on Emitter {
 
           case Cond c:
             final deps = <String>{};
-            String? popOwner;
+            String? popNotifier;
             String negateExpr(String expr) {
               final e = expr.trim();
               if (e == 'false') return 'true';
@@ -3479,7 +3475,7 @@ extension _PureStates on Emitter {
                 curGroup: curGroup,
               );
               deps.addAll(res.notifiers);
-              if (!negated) popOwner ??= res.autoPopoverOwner;
+              if (!negated) popNotifier ??= res.autoPopoverNotifier;
               return negated ? negateExpr(res.expr) : res.expr;
             });
             String stripParens(String s) {
@@ -3577,67 +3573,64 @@ extension _PureStates on Emitter {
             final itemRes = walk(c.item, curOwner, ownerMotion);
             var item = itemRes.node;
             deps.addAll(itemRes.deps);
-            if (popOwner != null && popoverConstByOwner[popOwner] != null) {
-              final bSlot = boolSlots[(popOwner, 'popover-open')];
-              if (bSlot != null && !c.test.trimLeft().startsWith('!')) {
-                final nf = notifierExpr(bSlot.fieldName, inDef: inDef);
-                _usesServicesImport = true;
-                // Wrap popover content (inside Positioned/FixedLayer/Cond if needed) in TapRegion + Escape shortcut.
-                X wrapPop(X target) {
-                  if (target is Cond) {
-                    return Cond(target.test, wrapPop(target.item));
-                  }
-                  if (target is Pick) {
-                    return Pick([for (final (bp, v) in target.runs) (bp, wrapPop(v))], target.tokens);
-                  }
-                  if (target is Call &&
-                      (target.name == 'Positioned' || target.name == 'Positioned.fill' || target.name == 'FixedLayer') &&
-                      target.named['child'] != null) {
-                    return Call(
-                      target.name,
-                      pos: target.pos,
-                      named: {...target.named, 'child': wrapPop(target.named['child']!)},
-                      ctorConst: false,
-                    )..why = target.why;
-                  }
-                  if (target is Call && target.name == 'Stack' && target.named['children'] is ListX) {
-                    final kids = (target.named['children']! as ListX).items;
-                    final hasUnconditional = kids.any((k) => k is! Cond);
-                    return Call(
-                      'Stack',
-                      pos: target.pos,
-                      named: {
-                        ...target.named,
-                        'children': ListX([
-                          for (final k in kids) (hasUnconditional && k is Cond) ? k : wrapPop(k),
-                        ]),
-                      },
-                      ctorConst: false,
-                    )..why = target.why;
-                  }
+            if (popNotifier case final nf? when !c.test.trimLeft().startsWith('!')) {
+              _usesTapRegionSurface = true;
+              _usesServicesImport = true;
+              // Wrap popover content (inside Positioned/FixedLayer/Cond if needed) in TapRegion + Escape shortcut.
+              X wrapPop(X target) {
+                if (target is Cond) {
+                  return Cond(target.test, wrapPop(target.item));
+                }
+                if (target is Pick) {
+                  return Pick([for (final (bp, v) in target.runs) (bp, wrapPop(v))], target.tokens);
+                }
+                if (target is Call &&
+                    (target.name == 'Positioned' || target.name == 'Positioned.fill' || target.name == 'FixedLayer') &&
+                    target.named['child'] != null) {
                   return Call(
-                    'TapRegion',
+                    target.name,
+                    pos: target.pos,
+                    named: {...target.named, 'child': wrapPop(target.named['child']!)},
+                    ctorConst: false,
+                  )..why = target.why;
+                }
+                if (target is Call && target.name == 'Stack' && target.named['children'] is ListX) {
+                  final kids = (target.named['children']! as ListX).items;
+                  final hasUnconditional = kids.any((k) => k is! Cond);
+                  return Call(
+                    'Stack',
+                    pos: target.pos,
                     named: {
-                      'groupId': Lit(popoverConstByOwner[popOwner]!),
-                      'onTapOutside': Fn('_', Lit('$nf.value = false', k: false)),
-                      'child': Call(
-                        'CallbackShortcuts',
-                        named: {
-                          'bindings': Lit(
-                            '<ShortcutActivator, VoidCallback>{const SingleActivator(LogicalKeyboardKey.escape): () => $nf.value = false}',
-                            k: false,
-                          ),
-                          'child': Call('Focus', named: {'autofocus': const Lit('true'), 'child': target}, ctorConst: false),
-                        },
-                        ctorConst: false,
-                      ),
+                      ...target.named,
+                      'children': ListX([
+                        for (final k in kids) (hasUnconditional && k is Cond) ? k : wrapPop(k),
+                      ]),
                     },
                     ctorConst: false,
-                  );
+                  )..why = target.why;
                 }
-
-                item = wrapPop(item);
+                return Call(
+                  'TapRegion',
+                  named: {
+                    'groupId': Lit(nf, k: false),
+                    'onTapOutside': Fn('_', Lit('$nf.value = false', k: false)),
+                    'child': Call(
+                      'CallbackShortcuts',
+                      named: {
+                        'bindings': Lit(
+                          '<ShortcutActivator, VoidCallback>{const SingleActivator(LogicalKeyboardKey.escape): () => $nf.value = false}',
+                          k: false,
+                        ),
+                        'child': Call('Focus', named: {'autofocus': const Lit('true'), 'child': target}, ctorConst: false),
+                      },
+                      ctorConst: false,
+                    ),
+                  },
+                  ctorConst: false,
+                );
               }
+
+              item = wrapPop(item);
             }
             return (node: Cond(newTest, item), deps: deps, timing: null);
 
@@ -3988,12 +3981,7 @@ extension _PureStates on Emitter {
       wrapListenable: wrapListenable,
     );
 
-    // 9. Emit popover TapRegion group tokens and typed controller / scope classes.
-    if (popoverConstByOwner.isNotEmpty) _usesTapRegionSurface = true;
-    for (final popConst in popoverConstByOwner.values) {
-      _pureStateDecls.add('const $popConst = Object();');
-    }
-
+    // 9. Emit typed controller / scope classes.
     if (hasAnySlots) {
       if (needsScope) {
         _screenControllerClass = controllerClass;
@@ -4690,8 +4678,7 @@ extension _PureStates on Emitter {
     final specBySk = <String, _AnimSpec>{
       for (final e in _animSpecs.entries) _sk(e.key): e.value,
     };
-    final existingClassNames = <String>{screenClass, for (final d in _defs) d.name};
-    final animClassNames = DartNames(existingClassNames);
+    final animClassNames = DartNames(_libraryReservedNames());
     final reusableBuilderAnims = <String, _AnimWidgetDef>{};
     final defNames = {for (final d in _defs) d.name};
     var kfParamSeq = 0;
@@ -5072,7 +5059,7 @@ extension _PureStates on Emitter {
         cls = animClassNames.claim(classBase);
         final def = _AnimWidgetDef(
           cls: cls,
-          stateCls: '${cls}State',
+          stateCls: animClassNames.claim('${cls}State'),
           spec: spec,
           hasDynamicPause: hasDynamicPause,
           hasChild: !useBuilder && liftedChild != null,

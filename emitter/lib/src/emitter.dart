@@ -409,7 +409,7 @@ class Emitter {
 
   /// All top-level private and public identifiers reserved or already claimed
   /// within this screen library (`part` files share one library scope).
-  Set<String> _libraryReservedNames() => <String>{
+  Set<String> _libraryReservedNames({_Def? excludeStateOf}) => <String>{
     ...options.reservedNames,
     screenClass,
     '_${screenClass}State',
@@ -417,18 +417,31 @@ class Emitter {
     '_${screenClass}StateScope',
     if (_screenControllerClass != null) _screenControllerClass!,
     if (_screenScopeClass != null) _screenScopeClass!,
+    '_Tokens',
+    '_Colors',
+    'AppTokens',
+    'AppColors',
+    '${screenClass}Tokens',
+    '${screenClass}Colors',
     screenVars.tokensClass,
     screenVars.colorsClass,
     '_wordJoiner',
     '_unfocus',
     '_KeyframeDriver',
+    '_KeyframeDriverState',
     '_Interact',
+    '_InteractState',
     '_FocusWithin',
+    '_FocusWithinState',
     '_FocusState',
+    '_FocusStateState',
     '_motion',
     '_animations',
-    for (final d in _defs) d.name,
-    for (final a in _animWidgetDefs) a.cls,
+    for (final d in _defs) ...[
+      d.name,
+      if (d.isStateful && !identical(d, excludeStateOf)) '${d.name}State',
+    ],
+    for (final a in _animWidgetDefs) ...[a.cls, a.stateCls],
     for (final dd in _dataDecls) dd.name,
     for (final (nm, _) in _toneDecls) nm,
     for (final decl in _pureStateDecls)
@@ -992,7 +1005,8 @@ class Emitter {
     final (sizeLocals, bodyWithSize, hoistedWithSizeRaw) = _readSizeOnceSplit(normRootLocals, normText);
     var body = bodyWithSize;
     var hoistedWithSize = hoistedWithSizeRaw;
-    var defs = [for (final d in _defs) _renderDef(d, sheet: sheet)];
+    final claimedDefStateClasses = <String>{};
+    var defs = [for (final d in _defs) _renderDef(d, sheet: sheet, claimedStateClasses: claimedDefStateClasses)];
     var animDefs = [for (final ad in _animWidgetDefs) _renderAnimWidgetDef(ad, sheet: sheet)];
     var dataDecls = [
       for (final (nm, rec) in _toneDecls) _renderToneDecl(nm, rec, sheet: sheet),
@@ -12628,7 +12642,7 @@ class Emitter {
         ..clear()
         ..addAll(splitNamed);
     }
-    final taken = <String>{screenClass};
+    final taken = _libraryReservedNames();
     // A name's classes are named in the order of their shapes, never of
     // their elements, the first plainly and the others apart
     // (`_StepsSeparator`): an element an edit takes out of a class leaves
@@ -17706,7 +17720,7 @@ class _FocusStateState extends State<_FocusState> {
     }
   }
 
-  String _renderDef(_Def d, {_StyleSheet? sheet}) {
+  String _renderDef(_Def d, {_StyleSheet? sheet, Set<String>? claimedStateClasses}) {
     final stateful = d.isStateful;
     final renderSubst = stateful
         ? (Map<X, X>.identity()
@@ -17766,9 +17780,18 @@ class _FocusStateState extends State<_FocusState> {
         '}',
       ].join('\n');
     }
-    final existingNames = {screenClass, for (final other in _defs) other.name};
+    final existingNames = {
+      ..._libraryReservedNames(excludeStateOf: d),
+      ...?claimedStateClasses,
+    };
     var stateClass = '${d.name}State';
-    if (existingNames.contains(stateClass)) stateClass = '${d.name}WidgetState';
+    if (existingNames.contains(stateClass)) {
+      stateClass = '${d.name}WidgetState';
+      for (var n = 2; existingNames.contains(stateClass); n++) {
+        stateClass = '${d.name}WidgetState$n';
+      }
+    }
+    claimedStateClasses?.add(stateClass);
     final focusNodes = [for (final s in d.localStates) if (s.needsFocusNode) s.focusNodeField];
     return [
       if (doc != null) '/// ${doc.endsWith('.') ? doc : '$doc.'}',
