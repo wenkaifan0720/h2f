@@ -2,6 +2,7 @@
 // Embeds Tailwind's built-in theme, preflight, and utilities sheets via text
 // imports so `bun build --compile` produces a self-contained `h2f-reader`.
 
+import postcss from "postcss";
 import { __unstable__loadDesignSystem } from "tailwindcss";
 import themeCss from "tailwindcss/theme.css" with { type: "text" };
 import preflightCss from "tailwindcss/preflight.css" with { type: "text" };
@@ -22,11 +23,17 @@ let cachedPreflightLayer = "";
 let initPromise: Promise<DesignSystem> | null = null;
 
 /** Drops standalone Firefox/WebKit vendor form-control quirk rules from
- *  Tailwind's preflight that h2f's static reader intentionally skips, avoiding
- *  spurious stderr warnings on every Tailwind JSX page. */
+ *  Tailwind's preflight via PostCSS AST so h2f's static reader emits no
+ *  spurious vendor-selector warnings while keeping all standard preflight
+ *  resets (`box-sizing: border-box`, `margin: 0`, `padding: 0`, etc.) intact. */
 function cleanPreflightCss(css: string): string {
-  const stripped = css.replace(/(?:\/\*[\s\S]*?\*\/\s*)?[^{}]*(?::-moz-|::-webkit-)[^{}]*\{[^}]*\}/g, "");
-  return `@layer base {\n${stripped}\n}`;
+  const root = postcss.parse(css);
+  root.walkRules((rule) => {
+    if (/(?::-moz-|::-webkit-)/.test(rule.selector)) {
+      rule.remove();
+    }
+  });
+  return `@layer base {\n${root.toString()}\n}`;
 }
 
 function buildThemeLayer(ds: DesignSystem): string {

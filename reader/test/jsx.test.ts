@@ -128,6 +128,8 @@ describe("Pure UI-JSX style & Paper snippet lowering", () => {
 
     const hero = find(page.root, (n) => n?.attrs?.id === "hero");
     expect(hero).toBeDefined();
+    expect(hero.style["box-sizing"]).toBe("border-box");
+    expect(hero.style["margin-top"]).toBe("0px");
     expect(hero.style.display).toBe("flex");
     expect(hero.style["flex-direction"]).toBe("column");
     expect(hero.style["padding-top"]).toBe("20px");
