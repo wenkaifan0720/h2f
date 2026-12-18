@@ -12161,10 +12161,86 @@ class Emitter {
     // When every input list carries CSS `(order, docIndex)` metadata from a
     // flex/grid container whose children reorder across states, merge directly
     // by `(order, docIndex, baseKey)` buckets sorted in `(order ASC, doc ASC)`.
-    // Every item's condition then depends only on its own state/width, even
-    // when two or more adjacent loops independently reorder across each other.
+    // For each source item appearing across multiple `order` buckets under
+    // `_variants`, compute a single mutually exclusive cascade over its order
+    // profiles so independent states (e.g. `:active` + `:focus`) never render
+    // duplicate copies of one item, while keeping distinct items independent.
     if (ls.every((l) => l.flexOrder != null && l.flexOrder!.length == l.items.length)) {
-      final keyMeta = <String, (int, int, int)>{};
+      const keyableWidgets = <String>{
+        'FlexCell',
+        'TrackCell',
+        'Expanded',
+        'Flexible',
+        'Positioned',
+        'Align',
+        'Center',
+        'Container',
+        'ColoredBox',
+        'DecoratedBox',
+        'Padding',
+        'SizedBox',
+        'ConstrainedBox',
+        'FractionallySizedBox',
+        'IntrinsicWidth',
+        'IntrinsicHeight',
+        'Opacity',
+        'Transform',
+        'ClipRect',
+        'ClipRRect',
+        'ClipPath',
+        'ClipOval',
+        'Focus',
+        'Listener',
+        'MouseRegion',
+        'GestureDetector',
+        'Semantics',
+        'DefaultTextStyle',
+        'Text',
+        'RichText',
+        'Row',
+        'Column',
+        'Flex',
+        'Wrap',
+        'Stack',
+        'FlexLine',
+        'Tracks',
+        'StickyBlock',
+        'LineBox',
+        'KeyedSubtree',
+      };
+
+      X attachKeyToWidget(X w, Call keyExpr) {
+        if (w is Call && keyableWidgets.contains(w.name)) {
+          if (w.named.containsKey('key')) return w;
+          return Call(
+            w.name,
+            pos: w.pos,
+            named: {'key': keyExpr, ...w.named},
+            ctorConst: w.ctorConst,
+          )
+            ..why = w.why
+            ..sourceNode = w.sourceNode;
+        }
+        if (w is Call && w.named.containsKey('key')) return w;
+        if (_isParentDataWidget(w)) return w;
+        return Call('KeyedSubtree', named: {'key': keyExpr, 'child': w}, ctorConst: true);
+      }
+
+      X attachSiblingKey(X x, int doc) {
+        if (x case final Cond c) {
+          return Cond(c.test, attachSiblingKey(c.item, doc));
+        }
+        if (x case final ForX f) {
+          if (f.countExpr == null && f.count == null) return f;
+          final binder = f.countExpr != null ? f.binder : 'i';
+          final keyExpr = Call('ValueKey', pos: [Lit("('k$doc', $binder)", k: false)], ctorConst: true);
+          return f.withParts(f.data, attachKeyToWidget(f.body, keyExpr));
+        }
+        final keyExpr = Call('ValueKey', pos: [Lit("'k$doc'")], ctorConst: true);
+        return attachKeyToWidget(x, keyExpr);
+      }
+
+      final keyMeta = <String, (int, int, int, String)>{};
       List<(String, X)> ordKeyList(ListX l, {bool record = false}) {
         final seen = <String, int>{};
         final occs = <String, int>{};
@@ -12178,7 +12254,7 @@ class Emitter {
               final raw = '$bk@ord:$ord:$doc';
               final occ = occs[raw] = (occs[raw] ?? 0) + 1;
               final key = occ == 1 ? raw : '$raw#$occ';
-              if (record) keyMeta[key] = (ord, doc, occ);
+              if (record) keyMeta[key] = (ord, doc, occ, bk);
               return (key, x);
             }(),
         ];
@@ -12212,11 +12288,117 @@ class Emitter {
           final c3 = ma.$3.compareTo(mb.$3);
           return c3 != 0 ? c3 : a.compareTo(b);
         });
+
+      final bucketsByItem = <String, List<String>>{};
+      for (final k in sortedKeys) {
+        final m = keyMeta[k]!;
+        (bucketsByItem['${m.$4}@${m.$2}'] ??= <String>[]).add(k);
+      }
+      final anyReorderingItem = bucketsByItem.values.any((b) => b.length > 1);
+      final bucketGuard = <String, String>{};
+      final hoverReorderedItems = <String>{};
+
+      if (_variants != null) {
+        final v = _variants!;
+        bool sameProfile(List<String> a, List<String> b) {
+          if (a.length != b.length) return false;
+          for (var i = 0; i < a.length; i++) {
+            if (a[i] != b[i]) return false;
+          }
+          return true;
+        }
+
+        for (final entry in bucketsByItem.entries) {
+          final itemId = entry.key;
+          final buckets = entry.value;
+          if (buckets.length <= 1) continue;
+          final profiles = <List<String>>[
+            for (var i = 0; i < ls.length; i++)
+              [
+                for (final bk in buckets)
+                  switch (ordByKey[i][bk]) {
+                    null => 'false',
+                    final Cond c => c.test,
+                    _ => 'true',
+                  },
+              ],
+          ];
+          final baseProf = profiles[0];
+          List<String>? darkProf;
+          final emitted = <(Set<String>, List<String>)>[];
+          final overrides = <(String, List<String>)>[];
+          for (var i = 1; i < profiles.length; i++) {
+            final g = v.groups[i - 1];
+            if (g.anim) continue;
+            final p = profiles[i];
+            if (g.key == 'scheme:dark') {
+              if (!sameProfile(p, baseProf)) darkProf = p;
+              continue;
+            }
+            final atoms = g.atoms;
+            var effective = g.isDark && darkProf != null ? darkProf : baseProf;
+            for (final (subAtoms, subProf) in emitted) {
+              if (subAtoms.length <= atoms.length && subAtoms.every(atoms.contains)) {
+                effective = subProf;
+              }
+            }
+            if (sameProfile(p, effective)) continue;
+            emitted.add((atoms, p));
+            if (atoms.any((a) => a.endsWith(':hover'))) {
+              hoverReorderedItems.add(itemId);
+            }
+            var effKey = g.key;
+            if (_revealStripKey != null && effKey.startsWith('$_revealStripKey ')) {
+              effKey = effKey.substring(_revealStripKey!.length + 1);
+            }
+            overrides.add((effKey, p));
+          }
+          for (var b = 0; b < buckets.length; b++) {
+            var expr = baseProf[b];
+            if (darkProf != null && darkProf[b] != baseProf[b]) {
+              expr = _boolIf('context.isDark', darkProf[b], expr);
+            }
+            for (final (k, p) in overrides) {
+              final cond = k == 'scheme:dark' ? 'context.isDark' : 'context.isOn(${str(_sk(k))})';
+              expr = _boolIf(cond, p[b], expr);
+            }
+            bucketGuard[buckets[b]] = expr;
+          }
+        }
+      }
+
       final outItems = <X>[];
       final outOrders = <(int, int)>[];
+      final keyListItems = _variants != null && anyReorderingItem && hoverReorderedItems.isEmpty;
       for (final k in sortedKeys) {
-        final vals = [for (final m in ordByKey) m[k]];
-        final merged = _merge(vals);
+        final m = keyMeta[k]!;
+        final shouldKey = keyListItems;
+        if (bucketGuard.containsKey(k)) {
+          final guard = bucketGuard[k]!;
+          if (guard == 'false') continue;
+          final innerVals = [
+            for (final byK in ordByKey)
+              switch (byK[k]) {
+                null => null,
+                final Cond c => c.item,
+                final x => x,
+              },
+          ];
+          var merged = _merge(innerVals);
+          if (shouldKey) merged = attachSiblingKey(merged, m.$2);
+          if (guard == 'true') {
+            outItems.add(merged);
+          } else if (merged case final Cond inner) {
+            outItems.add(Cond(_andBool(guard, inner.test), inner.item));
+          } else {
+            outItems.add(Cond(guard, merged));
+          }
+          outOrders.add((m.$1, m.$2));
+          continue;
+        }
+        final vals = [for (final byK in ordByKey) byK[k]];
+        var merged = _merge(vals);
+        if (shouldKey) merged = attachSiblingKey(merged, m.$2);
         final on = [for (final v in vals) v != null];
         if (on.every((v) => v)) {
           outItems.add(merged);
@@ -12228,7 +12410,6 @@ class Emitter {
             outItems.add(Cond(outer, merged));
           }
         }
-        final m = keyMeta[k]!;
         outOrders.add((m.$1, m.$2));
       }
       return ListX(outItems, flexOrder: outOrders);
@@ -16470,19 +16651,60 @@ class _Interact extends StatefulWidget {
 class _InteractState extends State<_Interact> {
   var _hovered = false;
   var _pressed = false;
+  final _devices = <int>{};
+  final _pointers = <int>{};
+  var _disposed = false;
+
+  void _releasePointer(int pointer) {
+    if (!_pointers.remove(pointer) || _disposed || !mounted) {
+      return;
+    }
+    if (_pointers.isEmpty) {
+      setState(() => _pressed = false);
+    }
+  }
+
+  @override
+  void dispose() {
+    _disposed = true;
+    _devices.clear();
+    _pointers.clear();
+    super.dispose();
+  }
 
   @override
   Widget build(BuildContext context) {
     return MouseRegion(
       cursor: widget.cursor,
       opaque: false,
-      onEnter: (_) => setState(() => _hovered = true),
-      onExit: (_) => setState(() => _hovered = false),
+      onEnter: (event) {
+        if (_disposed || !mounted) {
+          return;
+        }
+        if (_devices.add(event.device) && _devices.length == 1) {
+          setState(() => _hovered = true);
+        }
+      },
+      onExit: (event) {
+        if (!_devices.remove(event.device) || _disposed || !mounted) {
+          return;
+        }
+        if (_devices.isEmpty) {
+          setState(() => _hovered = false);
+        }
+      },
       child: Listener(
         behavior: .translucent,
-        onPointerDown: (_) => setState(() => _pressed = true),
-        onPointerUp: (_) => setState(() => _pressed = false),
-        onPointerCancel: (_) => setState(() => _pressed = false),
+        onPointerDown: (event) {
+          if (_disposed || !mounted) {
+            return;
+          }
+          if (_pointers.add(event.pointer) && _pointers.length == 1) {
+            setState(() => _pressed = true);
+          }
+        },
+        onPointerUp: (event) => _releasePointer(event.pointer),
+        onPointerCancel: (event) => _releasePointer(event.pointer),
         child: widget.builder(context, _hovered, _pressed),
       ),
     );
@@ -16548,6 +16770,12 @@ class _FocusStateState extends State<_FocusState> {
     final setterRx = RegExp(
       r'^\(_\)\s*=>\s*setState\(\(\)\s*=>\s*(_(?:hovered|pressed)(?:[A-Z][a-z]*|\d+)?)\s*=\s*(true|false)\)$',
     );
+    final trackedEnterRx = RegExp(
+      r'^\(event\)\s*\{\s*if\s*\(mounted\s*&&\s*(_(?:hoverDevices|pressPointers)(?:[A-Z][a-z]*|\d+)?)\.add\(event\.(?:device|pointer)\)\s*&&\s*\1\.length\s*==\s*1\)\s*\{\s*setState\(\(\)\s*=>\s*(_(?:hovered|pressed)(?:[A-Z][a-z]*|\d+)?)\s*=\s*true\);\s*\}\s*\}$',
+    );
+    final trackedExitRx = RegExp(
+      r'^\(event\)\s*\{\s*if\s*\((_(?:hoverDevices|pressPointers)(?:[A-Z][a-z]*|\d+)?)\.remove\(event\.(?:device|pointer)\)\s*&&\s*\1\.isEmpty\s*&&\s*mounted\)\s*\{\s*setState\(\(\)\s*=>\s*(_(?:hovered|pressed)(?:[A-Z][a-z]*|\d+)?)\s*=\s*false\);\s*\}\s*\}$',
+    );
     final fwSetterRx = RegExp(
       r'^\(hasFocus\)\s*(?:=>\s*setState\(\(\)\s*=>\s*(_focusWithin(?:[A-Z][a-z]*|\d+)?)\s*=\s*hasFocus\)|\{\s*setState\(\(\)\s*=>\s*(_focusWithin(?:[A-Z][a-z]*|\d+)?)\s*=\s*hasFocus;\s*\})$',
     );
@@ -16578,11 +16806,16 @@ class _FocusStateState extends State<_FocusState> {
 
     String? exactSetterField(X? fn, Set<String> pool, bool expected) {
       if (fn == null) return null;
-      final m = setterRx.firstMatch(fn.render(false).trim());
-      if (m == null) return null;
-      final field = m[1]!;
-      if ((m[2] == 'true') != expected || !pool.contains(field)) return null;
-      return field;
+      final code = fn.render(false).replaceAll(RegExp(r'\s+'), ' ').trim();
+      if (setterRx.firstMatch(code) case final m?) {
+        final field = m[1]!;
+        if ((m[2] == 'true') == expected && pool.contains(field)) return field;
+      }
+      if ((expected ? trackedEnterRx : trackedExitRx).firstMatch(code) case final m?) {
+        final field = m[2]!;
+        if (pool.contains(field)) return field;
+      }
+      return null;
     }
 
     String? exactFocusWithinField(X? fn, Set<String> pool) {
@@ -17087,7 +17320,14 @@ class _FocusStateState extends State<_FocusState> {
 
       var next = rewrite(d.body);
       if (matchedFields.length != allFields.length) continue;
+      final trackedFields = {
+        for (final s in d.localStates) ...[
+          if (s.hover) s.hoverDevicesField,
+          if (s.press) s.pressPointersField,
+        ],
+      };
       if (allFields.any((f) => mentionsField(next, RegExp('\\b${RegExp.escape(f)}\\b')))) continue;
+      if (trackedFields.any((f) => mentionsField(next, RegExp('\\b${RegExp.escape(f)}\\b')))) continue;
       if (d.params.isNotEmpty) {
         final stripWidget = [
           for (final p in d.params) (RegExp('\\bwidget\\.${RegExp.escape(p.$1)}\\b'), p.$1),
@@ -18688,6 +18928,12 @@ class _FocusStateState extends State<_FocusState> {
     }
     claimedStateClasses?.add(stateClass);
     final focusNodes = [for (final s in d.localStates) if (s.needsFocusNode) s.focusNodeField];
+    final trackedSets = [
+      for (final s in d.localStates) ...[
+        if (s.hover) s.hoverDevicesField,
+        if (s.press) s.pressPointersField,
+      ],
+    ];
     return [
       if (doc != null) '/// ${doc.endsWith('.') ? doc : '$doc.'}',
       'class ${d.name} extends StatefulWidget {',
@@ -18705,17 +18951,20 @@ class _FocusStateState extends State<_FocusState> {
         dis.isLate ? '  late var ${dis.fieldName} = ${dis.initialExpr};' : '  var ${dis.fieldName} = ${dis.initialExpr};',
       for (final s in d.localStates) ...[
         if (s.hover) '  var ${s.hoverField} = false;',
+        if (s.hover) '  final ${s.hoverDevicesField} = <int>{};',
         if (s.press) '  var ${s.pressField} = false;',
+        if (s.press) '  final ${s.pressPointersField} = <int>{};',
         if (s.focus) '  var ${s.focusField} = false;',
         if (s.focusVisible) '  var ${s.focusVisibleField} = false;',
         if (s.focusWithin) '  var ${s.focusWithinField} = false;',
         if (s.toggleAtom != null) '  var ${s.toggleField} = false;',
         if (s.needsFocusNode) '  late final ${s.focusNodeField} = FocusNode();',
       ],
-      if (focusNodes.isNotEmpty) ...[
+      if (focusNodes.isNotEmpty || trackedSets.isNotEmpty) ...[
         '',
         '  @override',
         '  void dispose() {',
+        for (final ts in trackedSets) '    $ts.clear();',
         for (final fn in focusNodes) '    $fn.dispose();',
         '    super.dispose();',
         '  }',

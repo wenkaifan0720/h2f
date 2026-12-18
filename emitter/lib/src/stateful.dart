@@ -20,7 +20,9 @@ class _LocalStateSlot {
   final String? toggleAltAtom;
 
   String get hoverField => '_hovered$suffix';
+  String get hoverDevicesField => '_hoverDevices$suffix';
   String get pressField => '_pressed$suffix';
+  String get pressPointersField => '_pressPointers$suffix';
   String get focusField => '_focused$suffix';
   String get focusVisibleField => '_focusVisible$suffix';
   String get focusWithinField => '_focusWithin$suffix';
@@ -44,7 +46,9 @@ class _LocalStateSlot {
 
   List<String> get fieldNames => [
     if (hover) hoverField,
+    if (hover) hoverDevicesField,
     if (press) pressField,
+    if (press) pressPointersField,
     if (focus) focusField,
     if (focusVisible) focusVisibleField,
     if (focusWithin) focusWithinField,
@@ -3060,21 +3064,23 @@ extension _LocalStatefulWidgets on Emitter {
 
     var out = rewrittenInner;
     if (liveSlot.press) {
+      final pf = liveSlot.pressField;
+      final pp = liveSlot.pressPointersField;
       out = Call(
         'Listener',
         named: {
           'behavior': const Lit('HitTestBehavior.translucent'),
-          'onPointerDown': Fn(
-            '_',
-            Call('setState', pos: [Fn('', Lit('${liveSlot.pressField} = true', k: false))], ctorConst: false),
+          'onPointerDown': Lit(
+            '(event) { if (mounted && $pp.add(event.pointer) && $pp.length == 1) { setState(() => $pf = true); } }',
+            k: false,
           ),
-          'onPointerUp': Fn(
-            '_',
-            Call('setState', pos: [Fn('', Lit('${liveSlot.pressField} = false', k: false))], ctorConst: false),
+          'onPointerUp': Lit(
+            '(event) { if ($pp.remove(event.pointer) && $pp.isEmpty && mounted) { setState(() => $pf = false); } }',
+            k: false,
           ),
-          'onPointerCancel': Fn(
-            '_',
-            Call('setState', pos: [Fn('', Lit('${liveSlot.pressField} = false', k: false))], ctorConst: false),
+          'onPointerCancel': Lit(
+            '(event) { if ($pp.remove(event.pointer) && $pp.isEmpty && mounted) { setState(() => $pf = false); } }',
+            k: false,
           ),
           'child': out,
         },
@@ -3083,19 +3089,21 @@ extension _LocalStatefulWidgets on Emitter {
     }
 
     if (liveSlot.hover || loweredCursor != null) {
+      final hf = liveSlot.hoverField;
+      final hd = liveSlot.hoverDevicesField;
       out = Call(
         'MouseRegion',
         named: {
           if (loweredCursor != null) 'cursor': loweredCursor,
           if (liveSlot.hover)
-            'onEnter': Fn(
-              '_',
-              Call('setState', pos: [Fn('', Lit('${liveSlot.hoverField} = true', k: false))], ctorConst: false),
+            'onEnter': Lit(
+              '(event) { if (mounted && $hd.add(event.device) && $hd.length == 1) { setState(() => $hf = true); } }',
+              k: false,
             ),
           if (liveSlot.hover)
-            'onExit': Fn(
-              '_',
-              Call('setState', pos: [Fn('', Lit('${liveSlot.hoverField} = false', k: false))], ctorConst: false),
+            'onExit': Lit(
+              '(event) { if ($hd.remove(event.device) && $hd.isEmpty && mounted) { setState(() => $hf = false); } }',
+              k: false,
             ),
           'opaque': const Lit('false'),
           'child': out,

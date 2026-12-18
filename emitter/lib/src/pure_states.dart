@@ -4462,16 +4462,34 @@ extension _PureStates on Emitter {
               }
             }
 
+            String freshCbParam(String base) {
+              final blocked = <String>{
+                ...loopBinders,
+                for (final ln in activeLoopNotifiers.values) ln.varName,
+                if (curDef != null) ...[
+                  for (final p in curDef.params) p.$1,
+                  for (final s in curDef.localStates) ...s.fieldNames,
+                  for (final g in curDef.localGroups) g.fieldName,
+                  for (final dis in curDef.localDisclosures) dis.fieldName,
+                ],
+              };
+              if (!blocked.contains(base)) return base;
+              var n = 2;
+              while (blocked.contains('$base$n')) {
+                n++;
+              }
+              return '$base$n';
+            }
+
             if (c.named['press'] != null) {
               final localPress = curDef == null ? null : localDefField[(curDef, owner, 'active')];
               if (localPress != null) {
+                emittedLocalPress = true;
+                final p = freshCbParam('isPressed');
                 out = Call(
-                  'Listener',
+                  localPressClass,
                   named: {
-                    'behavior': const Lit('HitTestBehavior.translucent'),
-                    'onPointerDown': Fn('_', Lit('setState(() => $localPress = true)', k: false)),
-                    'onPointerUp': Fn('_', Lit('setState(() => $localPress = false)', k: false)),
-                    'onPointerCancel': Fn('_', Lit('setState(() => $localPress = false)', k: false)),
+                    'onChanged': Lit('($p) { if (mounted) { setState(() => $localPress = $p); } }', k: false),
                     'child': out,
                   },
                   ctorConst: false,
@@ -4490,13 +4508,12 @@ extension _PureStates on Emitter {
                     ctorConst: false,
                   );
                 } else {
+                  emittedLocalPress = true;
+                  final p = freshCbParam('isPressed');
                   out = Call(
-                    'Listener',
+                    localPressClass,
                     named: {
-                      'behavior': const Lit('HitTestBehavior.translucent'),
-                      'onPointerDown': Fn('_', Lit(setBoolSetExpr(nf, bs.keyExpr, bs.tmpVar, 'true', bs.initialBool), k: false)),
-                      'onPointerUp': Fn('_', Lit(setBoolSetExpr(nf, bs.keyExpr, bs.tmpVar, 'false', bs.initialBool), k: false)),
-                      'onPointerCancel': Fn('_', Lit(setBoolSetExpr(nf, bs.keyExpr, bs.tmpVar, 'false', bs.initialBool), k: false)),
+                      'onChanged': Fn(p, Lit(setBoolSetExpr(nf, bs.keyExpr, bs.tmpVar, p, bs.initialBool), k: false)),
                       'child': out,
                     },
                     ctorConst: false,
@@ -4504,9 +4521,13 @@ extension _PureStates on Emitter {
                 }
               } else if (activeLoopNotifiers[(owner, 'active')] case final ln?) {
                 emittedLocalPress = true;
+                final p = freshCbParam('isPressed');
                 out = Call(
                   localPressClass,
-                  named: {'notifier': Lit(ln.varName, k: false), 'child': out},
+                  named: {
+                    'onChanged': Fn(p, Lit('${ln.varName}.value = $p', k: false)),
+                    'child': out,
+                  },
                   ctorConst: false,
                 );
               } else {
@@ -4521,13 +4542,12 @@ extension _PureStates on Emitter {
                   nf = notifierExpr(b.fieldName, inDef: inDef);
                 }
                 if (nf != null) {
+                  emittedLocalPress = true;
+                  final p = freshCbParam('isPressed');
                   out = Call(
-                    'Listener',
+                    localPressClass,
                     named: {
-                      'behavior': const Lit('HitTestBehavior.translucent'),
-                      'onPointerDown': Fn('_', Lit('$nf.value = true', k: false)),
-                      'onPointerUp': Fn('_', Lit('$nf.value = false', k: false)),
-                      'onPointerCancel': Fn('_', Lit('$nf.value = false', k: false)),
+                      'onChanged': Fn(p, Lit('$nf.value = $p', k: false)),
                       'child': out,
                     },
                     ctorConst: false,
@@ -4541,13 +4561,14 @@ extension _PureStates on Emitter {
             if (hasHover || cursor != null) {
               final localHover = hasHover && curDef != null ? localDefField[(curDef, owner, 'hover')] : null;
               if (localHover != null) {
+                emittedLocalHover = true;
+                if (cursor != null) emittedLocalHoverCursor = true;
+                final p = freshCbParam('isHovered');
                 out = Call(
-                  'MouseRegion',
+                  localHoverClass,
                   named: {
+                    'onChanged': Lit('($p) { if (mounted) { setState(() => $localHover = $p); } }', k: false),
                     if (cursor != null) 'cursor': cursor,
-                    'opaque': const Lit('false'),
-                    'onEnter': Fn('_', Lit('setState(() => $localHover = true)', k: false)),
-                    'onExit': Fn('_', Lit('setState(() => $localHover = false)', k: false)),
                     'child': out,
                   },
                   ctorConst: false,
@@ -4569,13 +4590,14 @@ extension _PureStates on Emitter {
                     ctorConst: false,
                   );
                 } else {
+                  emittedLocalHover = true;
+                  if (cursor != null) emittedLocalHoverCursor = true;
+                  final p = freshCbParam('isHovered');
                   out = Call(
-                    'MouseRegion',
+                    localHoverClass,
                     named: {
+                      'onChanged': Fn(p, Lit(setBoolSetExpr(nf, bs.keyExpr, bs.tmpVar, p, bs.initialBool), k: false)),
                       if (cursor != null) 'cursor': cursor,
-                      'opaque': const Lit('false'),
-                      'onEnter': Fn('_', Lit(setBoolSetExpr(nf, bs.keyExpr, bs.tmpVar, 'true', bs.initialBool), k: false)),
-                      'onExit': Fn('_', Lit(setBoolSetExpr(nf, bs.keyExpr, bs.tmpVar, 'false', bs.initialBool), k: false)),
                       'child': out,
                     },
                     ctorConst: false,
@@ -4585,10 +4607,11 @@ extension _PureStates on Emitter {
                 final ln = activeLoopNotifiers[(owner, 'hover')]!;
                 emittedLocalHover = true;
                 if (cursor != null) emittedLocalHoverCursor = true;
+                final p = freshCbParam('isHovered');
                 out = Call(
                   localHoverClass,
                   named: {
-                    'notifier': Lit(ln.varName, k: false),
+                    'onChanged': Fn(p, Lit('${ln.varName}.value = $p', k: false)),
                     if (cursor != null) 'cursor': cursor,
                     'child': out,
                   },
@@ -4607,14 +4630,25 @@ extension _PureStates on Emitter {
                     nf = notifierExpr(b.fieldName, inDef: inDef);
                   }
                 }
-                if (nf != null || cursor != null) {
+                if (nf != null) {
+                  emittedLocalHover = true;
+                  if (cursor != null) emittedLocalHoverCursor = true;
+                  final p = freshCbParam('isHovered');
+                  out = Call(
+                    localHoverClass,
+                    named: {
+                      'onChanged': Fn(p, Lit('$nf.value = $p', k: false)),
+                      if (cursor != null) 'cursor': cursor,
+                      'child': out,
+                    },
+                    ctorConst: false,
+                  );
+                } else if (cursor != null) {
                   out = Call(
                     'MouseRegion',
                     named: {
-                      if (cursor != null) 'cursor': cursor,
+                      'cursor': cursor,
                       'opaque': const Lit('false'),
-                      if (nf != null) 'onEnter': Fn('_', Lit('$nf.value = true', k: false)),
-                      if (nf != null) 'onExit': Fn('_', Lit('$nf.value = false', k: false)),
                       'child': out,
                     },
                     ctorConst: false,
@@ -5990,7 +6024,7 @@ extension _PureStates on Emitter {
           '  final Widget child;',
           '',
           '  static final _active = Expando<Map<Object?, Set<Object>>>();',
-          '  static final _mounted = Expando<Map<Object?, Set<void Function(int)>>>();',
+          '  static final _mounted = Expando<Map<Object?, Set<bool Function(int)>>>();',
           '  static final _disposed = Expando<bool>();',
           '',
           '  static void cancel(ValueNotifier<Object?> notifier) {',
@@ -6045,18 +6079,21 @@ extension _PureStates on Emitter {
           '    }',
           '  }',
           '',
-          '  void _claimFocus(int targetIdx) {',
+          '  bool _claimFocus(int targetIdx) {',
           '    if (!mounted) {',
-          '      return;',
+          '      return false;',
           '    }',
           '    if (targetIdx == -1) {',
-          '      if (_node.canRequestFocus && !_node.hasPrimaryFocus) {',
+          '      if (!_node.canRequestFocus) {',
+          '        return false;',
+          '      }',
+          '      if (!_node.hasPrimaryFocus) {',
           '        _node.requestFocus();',
           '      }',
-          '      return;',
+          '      return true;',
           '    }',
           '    if (targetIdx < 0) {',
-          '      return;',
+          '      return false;',
           '    }',
           '    var idx = 0;',
           '    for (final d in _node.descendants) {',
@@ -6065,11 +6102,12 @@ extension _PureStates on Emitter {
           '          if (!d.hasPrimaryFocus) {',
           '            d.requestFocus();',
           '          }',
-          '          return;',
+          '          return true;',
           '        }',
           '        idx++;',
           '      }',
           '    }',
+          '    return false;',
           '  }',
           '',
           '  void _unregisterMount() {',
@@ -6093,8 +6131,8 @@ extension _PureStates on Emitter {
           '    _isRegistered = true;',
           '    _mountedPrimary = primary;',
           '    _mountedValue = widget.value;',
-          '    final map = $setFocusClass._mounted[primary] ??= <Object?, Set<void Function(int)>>{};',
-          '    (map[widget.value] ??= <void Function(int)>{}).add(_claimFocus);',
+          '    final map = $setFocusClass._mounted[primary] ??= <Object?, Set<bool Function(int)>>{};',
+          '    (map[widget.value] ??= <bool Function(int)>{}).add(_claimFocus);',
           '  }',
           '',
           '  @override',
@@ -6181,8 +6219,16 @@ extension _PureStates on Emitter {
           '        return;',
           '      }',
           '      final targets = primary == null ? null : $setFocusClass._mounted[primary]?[key];',
-          '      if (targetIdx >= -1 && targets != null && targets.isNotEmpty) {',
-          '        targets.first(targetIdx);',
+          '      var claimed = false;',
+          '      if (targetIdx >= -1 && targets != null) {',
+          '        for (final claim in targets.toList()) {',
+          '          if (claim(targetIdx)) {',
+          '            claimed = true;',
+          '            break;',
+          '          }',
+          '        }',
+          '      }',
+          '      if (claimed) {',
           if (emittedSetFocusVisibleAtom) ...[
             '        if (fv != null && FocusManager.instance.highlightMode != FocusHighlightMode.traditional) {',
             '          _removeKey(fv, key);',
@@ -6274,7 +6320,7 @@ extension _PureStates on Emitter {
 
     if (emittedLocalHover) {
       final hoverParams = [
-        'required this.notifier',
+        'required this.onChanged',
         if (emittedLocalHoverCursor) 'this.cursor = MouseCursor.defer',
         'required this.child',
       ].join(', ');
@@ -6283,7 +6329,7 @@ extension _PureStates on Emitter {
           'class $localHoverClass extends StatefulWidget {',
           '  const $localHoverClass({$hoverParams});',
           '',
-          '  final ValueNotifier<bool> notifier;',
+          '  final void Function(bool) onChanged;',
           if (emittedLocalHoverCursor) '  final MouseCursor cursor;',
           '  final Widget child;',
           '',
@@ -6308,20 +6354,21 @@ extension _PureStates on Emitter {
           if (emittedLocalHoverCursor) '      cursor: widget.cursor,',
           '      opaque: false,',
           '      onEnter: (event) {',
-          '        if (_disposed) {',
+          '        if (_disposed || !mounted) {',
           '          return;',
           '        }',
+          '        final wasEmpty = _devices.isEmpty;',
           '        _devices.add(event.device);',
-          '        if (!widget.notifier.value) {',
-          '          widget.notifier.value = true;',
+          '        if (wasEmpty) {',
+          '          widget.onChanged(true);',
           '        }',
           '      },',
           '      onExit: (event) {',
-          '        if (!_devices.remove(event.device) || _disposed) {',
+          '        if (!_devices.remove(event.device) || _disposed || !mounted) {',
           '          return;',
           '        }',
-          '        if (_devices.isEmpty && widget.notifier.value) {',
-          '          widget.notifier.value = false;',
+          '        if (_devices.isEmpty) {',
+          '          widget.onChanged(false);',
           '        }',
           '      },',
           '      child: widget.child,',
@@ -6336,9 +6383,9 @@ extension _PureStates on Emitter {
       _pureStateDecls.add(
         [
           'class $localPressClass extends StatefulWidget {',
-          '  const $localPressClass({required this.notifier, required this.child});',
+          '  const $localPressClass({required this.onChanged, required this.child});',
           '',
-          '  final ValueNotifier<bool> notifier;',
+          '  final void Function(bool) onChanged;',
           '  final Widget child;',
           '',
           '  @override',
@@ -6350,11 +6397,11 @@ extension _PureStates on Emitter {
           '  var _disposed = false;',
           '',
           '  void _release(int pointer) {',
-          '    if (!_pointers.remove(pointer) || _disposed) {',
+          '    if (!_pointers.remove(pointer) || _disposed || !mounted) {',
           '      return;',
           '    }',
-          '    if (_pointers.isEmpty && widget.notifier.value) {',
-          '      widget.notifier.value = false;',
+          '    if (_pointers.isEmpty) {',
+          '      widget.onChanged(false);',
           '    }',
           '  }',
           '',
@@ -6370,12 +6417,13 @@ extension _PureStates on Emitter {
           '    return Listener(',
           '      behavior: HitTestBehavior.translucent,',
           '      onPointerDown: (event) {',
-          '        if (_disposed) {',
+          '        if (_disposed || !mounted) {',
           '          return;',
           '        }',
+          '        final wasEmpty = _pointers.isEmpty;',
           '        _pointers.add(event.pointer);',
-          '        if (!widget.notifier.value) {',
-          '          widget.notifier.value = true;',
+          '        if (wasEmpty) {',
+          '          widget.onChanged(true);',
           '        }',
           '      },',
           '      onPointerUp: (event) => _release(event.pointer),',
