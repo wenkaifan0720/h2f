@@ -706,6 +706,8 @@ void main() {
         },
       ],
     }, id: 'body_max_width_shell', width: 900, height: 600);
+    expect(bodyMaxWidthCode.indexOf('LinearGradient('), greaterThanOrEqualTo(0));
+    expect(bodyMaxWidthCode.indexOf('SingleChildScrollView('), greaterThanOrEqualTo(0));
     expect(bodyMaxWidthCode.indexOf('LinearGradient('), greaterThan(bodyMaxWidthCode.indexOf('SingleChildScrollView(')));
 
     // (g) calc(100vh + 1px) fills the viewport height (Len.vh is fractional, 1.0 == 100vh) and lifts onto canvas.
@@ -736,6 +738,8 @@ void main() {
         },
       ],
     }, id: 'calc_100vh_shell');
+    expect(calcVhCode.indexOf('LinearGradient('), greaterThanOrEqualTo(0));
+    expect(calcVhCode.indexOf('SingleChildScrollView('), greaterThanOrEqualTo(0));
     expect(calcVhCode.indexOf('LinearGradient('), lessThan(calcVhCode.indexOf('SingleChildScrollView(')));
   });
 

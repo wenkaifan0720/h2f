@@ -46,12 +46,16 @@ Page _makePage(
   int width = 1280,
   int height = 900,
   Map<String, List<String>>? stateIndex,
+  Map<String, List<String>>? openers,
+  Map<String, List<String>>? closers,
   List<Map<String, dynamic>>? extraViews,
 }) => Page.fromJson(
   {
     'viewport': {'width': width, 'height': height},
     'fonts': const [],
     if (stateIndex != null) 'stateIndex': stateIndex,
+    if (openers != null) 'openers': openers,
+    if (closers != null) 'closers': closers,
     'root': root,
     if (extraViews != null)
       'views': [
@@ -71,10 +75,21 @@ String _emitSingle(
   int width = 1280,
   int height = 900,
   Map<String, List<String>>? stateIndex,
+  Map<String, List<String>>? openers,
+  Map<String, List<String>>? closers,
   List<Map<String, dynamic>>? extraViews,
   Options options = const Options(plain: true, sourceShapeOnly: true, states: true, foldRepeats: true),
 }) {
-  final page = _makePage(root, id: id, width: width, height: height, stateIndex: stateIndex, extraViews: extraViews);
+  final page = _makePage(
+    root,
+    id: id,
+    width: width,
+    height: height,
+    stateIndex: stateIndex,
+    openers: openers,
+    closers: closers,
+    extraViews: extraViews,
+  );
   final tokens = Tokens();
   final em = Emitter(page, tokens, options: options);
   em.lower();
@@ -479,7 +494,7 @@ void main() {
                       states: liveHover
                           ? {
                               's_$i:hover': {
-                                'style': {'background-color': 'rgb(30, 41, 59)'},
+                                'style': {'background-color': 'rgb(51, 65, 85)'},
                               },
                             }
                           : null,
@@ -523,8 +538,22 @@ void main() {
       );
       expect(liveHoverCode, contains('TableBox('));
       expect(liveHoverCode, anyOf(contains('StateOwner('), contains('MouseRegion('), contains('ListenableBuilder(')));
-      // Live-hover cells keep their own stateful widget / listener (never stripped by post-state folding).
-      expect(liveHoverCode, contains('Color(0xFF1E293B)'));
+      // Live-hover cells keep their own distinct hover color (`rgb(51, 65, 85)` -> `0xFF334155`,
+      // distinct from border color `0xFF1E293B`) and interactive stateful widget on the folded rows.
+      expect(liveHoverCode, contains('Color(0xFF334155)'));
+      expect(liveHoverCode, contains('extends StatefulWidget'));
+      final loopIdx = liveHoverCode.indexOf('for (final ');
+      if (loopIdx >= 0) {
+        // When TableBox rows fold around stateful hover cells, the folded row slot inside the loop
+        // body itself (not a later class/constructor declaration) must invoke the stateful cell widget.
+        final statefulMatch = RegExp(r'class (_[A-Za-z0-9_]+) extends StatefulWidget').firstMatch(liveHoverCode);
+        expect(statefulMatch, isNotNull);
+        final nextClassIdx = liveHoverCode.indexOf('\nclass ', loopIdx);
+        final loopSlice = nextClassIdx > loopIdx
+            ? liveHoverCode.substring(loopIdx, nextClassIdx)
+            : liveHoverCode.substring(loopIdx);
+        expect(loopSlice, contains('${statefulMatch!.group(1)}('));
+      }
 
       // Also verify `plain: false` CSS-box TableBox path folds stride-k rows with clamped percentage bars.
       final cssBoxCode = _emitSingle(
@@ -1068,6 +1097,587 @@ void main() {
         expect(code, contains('Parent task'));
         expect(code, contains('Child task'));
         expect(code, contains('Done'));
+      }
+    });
+
+    test('recursive same-class elements with opposite aria-expanded never cycle in _uniteByAttribute', () {
+      // Pre-existing P1 repro: nested `class="card"` elements with opposite `aria-expanded`
+      // values must never produce a cyclic Ref graph or overflow `_walk` in either plain mode.
+      Map<String, dynamic> ariaCard(String id, String expanded, String heading, List<dynamic> bodyKids) => _el(
+        'div',
+        id: id,
+        attrs: {'class': 'card', 'aria-expanded': expanded},
+        component: const {'name': 'TreeCard', 'props': {}},
+        style: const {
+          'display': 'flex',
+          'flex-direction': 'column',
+          'row-gap': '8px',
+          'padding-top': '12px',
+          'padding-bottom': '12px',
+          'padding-left': '14px',
+          'padding-right': '14px',
+          'background-color': 'rgb(255, 255, 255)',
+          'border-top-width': '1px',
+          'border-top-style': 'solid',
+          'border-top-color': 'rgb(226, 232, 240)',
+          'border-top-left-radius': '8px',
+          'border-top-right-radius': '8px',
+          'border-bottom-right-radius': '8px',
+          'border-bottom-left-radius': '8px',
+        },
+        kids: [
+          _el('span', id: '${id}_hdr', style: const {'display': 'inline'}, text: const {'font-size': '14px', 'font-weight': '600', 'color': 'rgb(15, 23, 42)'}, kids: [heading]),
+          ...bodyKids,
+        ],
+      );
+
+      final root = _el(
+        'div',
+        id: 'aria_tree_root',
+        style: const {'display': 'flex', 'flex-direction': 'column', 'row-gap': '12px', 'width': '480px'},
+        kids: [
+          ariaCard('ac_outer', 'true', 'Parent node', [
+            ariaCard('ac_inner', 'false', 'Child node', [
+              _el('span', id: 'ac_done', style: const {'display': 'inline'}, text: const {'font-size': '12px', 'color': 'rgb(22, 163, 74)'}, kids: ['Done']),
+            ]),
+          ]),
+        ],
+      );
+
+      for (final plain in [true, false]) {
+        final code = _emitSingle(
+          root,
+          id: 'aria_tree_screen',
+          options: Options(plain: plain, sourceShapeOnly: true, states: false, foldRepeats: true),
+        );
+        expect(code, contains('Parent node'));
+        expect(code, contains('Child node'));
+        expect(code, contains('Done'));
+      }
+    });
+
+    test('pure_states auto-popovers use distinct ValueNotifier TapRegion groupIds without const Object() tokens', () {
+      // Two auto-popovers sharing cleaned prefix (`menu`) plus a repeat named `menuPopoverGroup`
+      // must use their own runtime ValueNotifier<bool> as TapRegion.groupId (never canonicalized
+      // `const Object()` tokens) and emit zero duplicate top-level declarations.
+      final root = _el(
+        'div',
+        id: 'pop_root',
+        style: const {'display': 'flex', 'flex-direction': 'column', 'row-gap': '10px', 'width': '420px'},
+        kids: [
+          _el(
+            'section',
+            id: 'pop_list',
+            component: const {'repeat': 'menuPopoverGroup'},
+            style: const {'display': 'flex', 'flex-direction': 'column', 'row-gap': '6px'},
+            kids: [
+              for (var i = 0; i < 3; i++)
+                _el(
+                  'div',
+                  id: 'pop_row_$i',
+                  component: const {'name': 'ActionRow', 'props': {}},
+                  style: const {'display': 'flex', 'flex-direction': 'row', 'column-gap': '8px', 'padding-top': '6px', 'padding-bottom': '6px', 'background-color': 'rgb(255, 255, 255)'},
+                  kids: [
+                    _el('span', id: 'pr_a_$i', style: const {'display': 'inline'}, text: const {'font-size': '13px', 'color': 'rgb(15, 23, 42)'}, kids: ['Item $i']),
+                    _el('span', id: 'pr_b_$i', style: const {'display': 'inline'}, text: const {'font-size': '12px', 'color': 'rgb(100, 116, 139)'}, kids: ['Desc $i']),
+                  ],
+                ),
+            ],
+          ),
+          _el('button', id: 'btn_a', attrs: const {'popovertarget': 'menu_a'}, style: const {'display': 'block'}, kids: ['Open A']),
+          _el(
+            'div',
+            id: 'menu_a',
+            attrs: const {'id': 'menu', 'popover': 'auto'},
+            style: const {'display': 'none', 'background-color': 'rgb(255, 255, 255)'},
+            states: const {
+              'menu_a:popover-open': {'style': {'display': 'block'}},
+            },
+            kids: ['Menu A'],
+          ),
+          _el('button', id: 'btn_b', attrs: const {'popovertarget': 'menu_b'}, style: const {'display': 'block'}, kids: ['Open B']),
+          _el(
+            'div',
+            id: 'menu_b',
+            attrs: const {'id': 'menu', 'popover': 'auto'},
+            style: const {'display': 'none', 'background-color': 'rgb(255, 255, 255)'},
+            states: const {
+              'menu_b:popover-open': {'style': {'display': 'block'}},
+            },
+            kids: ['Menu B'],
+          ),
+        ],
+      );
+
+      final code = _emitSingle(
+        root,
+        id: 'pop_collision_screen',
+        stateIndex: const {
+          'menu_a:popover-open': ['menu_a'],
+          'menu_b:popover-open': ['menu_b'],
+        },
+        openers: const {
+          'menu_a:popover-open': ['btn_a'],
+          'menu_b:popover-open': ['btn_b'],
+        },
+        closers: const {
+          'menu_a:popover-open': ['btn_a'],
+          'menu_b:popover-open': ['btn_b'],
+        },
+      );
+      expect(code, contains('const _menuPopoverGroup ='));
+      expect(code, isNot(contains('= Object();')));
+      expect(code, contains('TapRegionSurface('));
+      expect(code, contains('CallbackShortcuts('));
+      final groupIds = RegExp(r'TapRegion\(\s*groupId:\s*([^,\n]+)')
+          .allMatches(code)
+          .map((m) => m.group(1)!.trim())
+          .toList();
+      expect(groupIds.length, 4, reason: 'Expected 2 trigger + 2 panel TapRegions, got: $groupIds');
+      final distinctGroups = groupIds.toSet();
+      expect(distinctGroups.length, 2, reason: 'Two sibling popovers must have distinct runtime groupIds: $groupIds');
+      for (final g in distinctGroups) {
+        expect(groupIds.where((x) => x == g).length, 2, reason: 'Each popover trigger & panel must share groupId $g');
+      }
+      final topConsts = RegExp(r'^const (_[A-Za-z0-9_]+)\s*=', multiLine: true)
+          .allMatches(code)
+          .map((m) => m.group(1)!)
+          .toList();
+      expect(topConsts.toSet().length, topConsts.length, reason: 'Duplicate top-level consts: $topConsts');
+    });
+
+    test('extracted popover widget emits TapRegion + Escape on typed ValueNotifier param without const collisions', () {
+      Map<String, dynamic> menuHolder(String idPrefix, String popId, String btnLabel, String panelLabel) => _el(
+        'section',
+        id: '${idPrefix}_holder',
+        component: const {'name': 'MenuHolder', 'props': {}},
+        style: const {
+          'display': 'flex',
+          'flex-direction': 'column',
+          'row-gap': '6px',
+          'padding-top': '10px',
+          'padding-bottom': '10px',
+          'padding-left': '12px',
+          'padding-right': '12px',
+          'background-color': 'rgb(248, 250, 252)',
+        },
+        kids: [
+          _el(
+            'button',
+            id: '${idPrefix}_btn',
+            attrs: {'popovertarget': popId},
+            style: const {
+              'display': 'block',
+              'padding-top': '6px',
+              'padding-bottom': '6px',
+              'background-color': 'rgb(255, 255, 255)',
+            },
+            text: const {'font-size': '13px', 'color': 'rgb(15, 23, 42)'},
+            kids: [btnLabel],
+          ),
+          _el(
+            'div',
+            id: popId,
+            attrs: {'id': popId, 'popover': 'auto'},
+            style: const {
+              'display': 'none',
+              'padding-top': '8px',
+              'padding-bottom': '8px',
+              'background-color': 'rgb(255, 255, 255)',
+            },
+            text: const {'font-size': '13px', 'color': 'rgb(30, 41, 59)'},
+            states: {
+              '$popId:popover-open': {'style': {'display': 'block'}},
+            },
+            kids: [panelLabel],
+          ),
+        ],
+      );
+
+      final root = _el(
+        'div',
+        id: 'mh_root',
+        style: const {'display': 'flex', 'flex-direction': 'column', 'row-gap': '12px', 'width': '420px'},
+        kids: [
+          _el(
+            'section',
+            id: 'mh_list',
+            component: const {'repeat': 'menuPopoverGroup'},
+            style: const {'display': 'flex', 'flex-direction': 'column', 'row-gap': '6px'},
+            kids: [
+              for (var i = 0; i < 3; i++)
+                _el(
+                  'div',
+                  id: 'mh_row_$i',
+                  component: const {'name': 'ActionRow', 'props': {}},
+                  style: const {'display': 'flex', 'flex-direction': 'row', 'column-gap': '8px', 'padding-top': '6px', 'padding-bottom': '6px', 'background-color': 'rgb(255, 255, 255)'},
+                  kids: [
+                    _el('span', id: 'mhr_a_$i', style: const {'display': 'inline'}, text: const {'font-size': '13px', 'color': 'rgb(15, 23, 42)'}, kids: ['Row $i']),
+                    _el('span', id: 'mhr_b_$i', style: const {'display': 'inline'}, text: const {'font-size': '12px', 'color': 'rgb(100, 116, 139)'}, kids: ['Meta $i']),
+                  ],
+                ),
+            ],
+          ),
+          menuHolder('m1', 'menu', 'Open Menu', 'Menu Panel'),
+          menuHolder('m2', 'tools', 'Open Tools', 'Tools Panel'),
+        ],
+      );
+
+      final code = _emitSingle(
+        root,
+        id: 'menu_holder_screen',
+        stateIndex: const {
+          'menu:popover-open': ['menu'],
+          'tools:popover-open': ['tools'],
+        },
+        openers: const {
+          'menu:popover-open': ['m1_btn'],
+          'tools:popover-open': ['m2_btn'],
+        },
+        closers: const {
+          'menu:popover-open': ['m1_btn'],
+          'tools:popover-open': ['m2_btn'],
+        },
+      );
+      expect(code, contains('const _menuPopoverGroup ='));
+      expect(code, isNot(contains('= Object();')));
+      expect(code, contains('TapRegionSurface('));
+      expect(code, contains('class _MenuHolder extends StatelessWidget'));
+      final holderStart = code.indexOf('class _MenuHolder ');
+      final holderNext = code.indexOf('\nclass ', holderStart + 1);
+      final holderCode = holderNext > holderStart ? code.substring(holderStart, holderNext) : code.substring(holderStart);
+      expect(holderCode, contains('ValueNotifier<bool>'));
+      expect(holderCode, contains('CallbackShortcuts('));
+      final holderGroups = RegExp(r'TapRegion\(\s*groupId:\s*([^,\n]+)')
+          .allMatches(holderCode)
+          .map((m) => m.group(1)!.trim())
+          .toList();
+      expect(holderGroups.length, 2, reason: 'Extracted _MenuHolder must wrap both trigger and panel in TapRegion: $holderCode');
+      expect(holderGroups.toSet().length, 1, reason: 'Trigger and panel inside _MenuHolder must share the typed notifier param: $holderGroups');
+      final passedNotifiers = RegExp(r'_MenuHolder\([^)]*?open:\s*([A-Za-z0-9_.]+)')
+          .allMatches(code)
+          .map((m) => m.group(1)!)
+          .toSet();
+      expect(passedNotifiers.length, 2, reason: 'Two _MenuHolder instances must receive two distinct state notifiers: $passedNotifiers');
+      final topConsts = RegExp(r'^const (_[A-Za-z0-9_]+)\s*=', multiLine: true)
+          .allMatches(code)
+          .map((m) => m.group(1)!)
+          .toList();
+      expect(topConsts.toSet().length, topConsts.length, reason: 'Duplicate top-level consts: $topConsts');
+    });
+
+    test('widget allocator avoids screen State, _Tokens, and stateful _Def State class collisions', () {
+      Map<String, dynamic> namedBox(String compName, String id, String title, String subtitle, {bool bindVar = false, bool hover = false}) => {
+        ..._el(
+          'div',
+          id: id,
+          component: {'name': compName, 'props': const <String, Object?>{}},
+          style: {
+            'display': 'flex',
+            'flex-direction': 'column',
+            'row-gap': '6px',
+            'padding-top': '10px',
+            'padding-bottom': '10px',
+            'padding-left': '12px',
+            'padding-right': '12px',
+            'background-color': bindVar ? 'rgb(59, 130, 246)' : 'rgb(255, 255, 255)',
+          },
+          states: hover
+              ? {
+                  '$id:hover': {'style': {'background-color': 'rgb(241, 245, 249)'}},
+                }
+              : null,
+          kids: [
+            _el('span', id: '${id}_a', style: const {'display': 'inline'}, text: const {'font-size': '14px', 'color': 'rgb(15, 23, 42)'}, kids: [title]),
+            _el('span', id: '${id}_b', style: const {'display': 'inline'}, text: const {'font-size': '12px', 'color': 'rgb(100, 116, 139)'}, kids: [subtitle]),
+          ],
+        ),
+        if (bindVar) 'vars': const {'background-color': '--brand'},
+      };
+
+      final page = Page.fromJson(
+        {
+          'viewport': {'width': 1280, 'height': 900},
+          'fonts': const [],
+          'tokens': {'--brand': '#3B82F6'},
+          'stateIndex': {
+            'pop_x:popover-open': ['pop_x'],
+            'c_0:hover': ['c_0'],
+            'c_1:hover': ['c_1'],
+          },
+          'openers': {
+            'pop_x:popover-open': ['pop_btn'],
+          },
+          'closers': {
+            'pop_x:popover-open': ['pop_btn'],
+          },
+          'root': _el(
+            'div',
+            id: 'col_root',
+            style: const {'display': 'flex', 'flex-direction': 'column', 'row-gap': '10px', 'width': '480px'},
+            kids: [
+              // Component whose name collides with `_PopCollisionScreenState`.
+              namedBox('PopCollisionScreenState', 's_0', 'State A', 'Sub A'),
+              namedBox('PopCollisionScreenState', 's_1', 'State B', 'Sub B'),
+              // Component whose name collides with inline `abstract final class _Tokens`.
+              namedBox('Tokens', 't_0', 'Token A', 'Sub A', bindVar: true),
+              namedBox('Tokens', 't_1', 'Token B', 'Sub B', bindVar: true),
+              // Stateful `Card` alongside sibling component named `CardState`.
+              namedBox('Card', 'c_0', 'Card A', 'Hover A', hover: true),
+              namedBox('Card', 'c_1', 'Card B', 'Hover B', hover: true),
+              namedBox('CardState', 'cs_0', 'CardState A', 'Sub A'),
+              namedBox('CardState', 'cs_1', 'CardState B', 'Sub B'),
+              // Screen-level state so `PopCollisionScreen` itself emits `_PopCollisionScreenState`.
+              _el('button', id: 'pop_btn', attrs: const {'popovertarget': 'pop_x'}, style: const {'display': 'block'}, kids: ['Toggle']),
+              _el(
+                'div',
+                id: 'pop_x',
+                attrs: const {'id': 'pop_x', 'popover': 'auto'},
+                style: const {'display': 'none', 'background-color': 'rgb(255, 255, 255)'},
+                states: const {
+                  'pop_x:popover-open': {'style': {'display': 'block'}},
+                },
+                kids: ['Popup'],
+              ),
+            ],
+          ),
+        },
+        id: 'pop_collision_screen',
+      );
+
+      final tmp = Directory.systemTemp.createTempSync('h2f_name_collision_');
+      try {
+        final detailed = emitPagesDetailed(
+          [page],
+          tmp.path,
+          const Options(plain: true, sourceShapeOnly: true, states: true, splitStyles: false, foldRepeats: true),
+        );
+        final allSrc = Directory(tmp.path)
+            .listSync(recursive: true)
+            .whereType<File>()
+            .where((f) => f.path.endsWith('.dart') && f.path.contains('pop_collision_screen'))
+            .map((f) => f.readAsStringSync())
+            .join('\n');
+
+        expect(allSrc, contains('class _PopCollisionScreenState extends State<PopCollisionScreen>'));
+        expect(allSrc, contains('abstract final class _Tokens'));
+        expect(allSrc, contains('class _Card extends StatefulWidget'));
+        expect(allSrc, contains('class _CardWidgetState extends State<_Card>'));
+        final classNames = RegExp(r'^(?:abstract\s+|final\s+)*class\s+([A-Za-z_][A-Za-z0-9_]*)\b', multiLine: true)
+            .allMatches(allSrc)
+            .map((m) => m.group(1)!)
+            .toList();
+        expect(classNames.toSet().length, classNames.length, reason: 'Duplicate class declarations: $classNames');
+
+        final manifest = detailed.manifest;
+        final tokenDecls = manifest.declarations.where((d) => d.name == '_Tokens').toList();
+        expect(tokenDecls.length, 1);
+        expect(tokenDecls.single.kind, 'helper');
+        expect(tokenDecls.single.usesContext, isFalse, reason: '_Tokens manifest entry must stay the token class, not be overwritten by a widget');
+        expect(
+          manifest.declarations.any((d) => d.kind == 'helper' && d.usesContext && d.name.startsWith('_Tokens') && d.name != '_Tokens'),
+          isTrue,
+          reason: 'Renamed Tokens component widget must be recorded separately in manifest',
+        );
+        expect(
+          manifest.declarations.any(
+            (d) => d.kind == 'helper' && d.usesContext && d.name.startsWith('_PopCollisionScreenState') && d.name != '_PopCollisionScreenState',
+          ),
+          isTrue,
+          reason: 'Renamed PopCollisionScreenState component widget must avoid screen State name',
+        );
+      } finally {
+        if (tmp.existsSync()) tmp.deleteSync(recursive: true);
+      }
+    });
+
+    test('late stateful disclosure and radio synthesis reserve _Tokens and screen State names', () {
+      Page makeLateCollisionPage({required String compName, required bool radio}) {
+        final stateIndex = <String, List<String>>{
+          'pop_x:popover-open': ['pop_x'],
+        };
+        final openers = <String, List<String>>{
+          'pop_x:popover-open': ['pop_btn'],
+        };
+        final closers = <String, List<String>>{
+          'pop_x:popover-open': ['pop_btn'],
+        };
+        Map<String, dynamic> widgetChild;
+        if (!radio) {
+          stateIndex['faq:open'] = ['faq', 'faq_ans'];
+          openers['faq:open'] = ['faq_sum'];
+          closers['faq:open'] = ['faq_sum'];
+          widgetChild = _el(
+            'details',
+            id: 'faq',
+            component: {'name': compName, 'props': const <String, Object?>{}},
+            style: const {
+              'display': 'flex',
+              'flex-direction': 'column',
+              'row-gap': '6px',
+              'padding-top': '8px',
+              'padding-bottom': '8px',
+              'background-color': 'rgb(255, 255, 255)',
+            },
+            states: const {
+              'faq:open': {'attrs': {'open': ''}},
+            },
+            kids: [
+              _el(
+                'summary',
+                id: 'faq_sum',
+                style: const {'display': 'block'},
+                text: const {'font-size': '14px', 'color': 'rgb(15, 23, 42)'},
+                kids: const ['Question'],
+              ),
+              _el(
+                'p',
+                id: 'faq_ans',
+                style: const {'display': 'none'},
+                text: const {'font-size': '13px', 'color': 'rgb(71, 85, 105)'},
+                states: const {
+                  'faq:open': {'style': {'display': 'block'}},
+                },
+                kids: const ['Answer'],
+              ),
+            ],
+          );
+        } else {
+          for (var idx = 0; idx < 3; idx++) {
+            final k = idx == 0 ? 'rinp1_0:not(:checked)' : 'rinp1_$idx:checked';
+            stateIndex[k] = ['rlbl1_$idx'];
+          }
+          widgetChild = _el(
+            'div',
+            id: 'rrow1',
+            component: {'name': compName, 'props': const <String, Object?>{}},
+            style: const {'display': 'flex', 'flex-direction': 'row', 'column-gap': '8px'},
+            kids: [
+              for (final (idx, lbl) in [(0, 'S'), (1, 'M'), (2, 'L')])
+                _el(
+                  'label',
+                  id: 'rlbl1_$idx',
+                  style: {
+                    'display': 'block',
+                    'padding-top': '4px',
+                    'padding-bottom': '4px',
+                    'padding-left': '8px',
+                    'padding-right': '8px',
+                    'background-color': idx == 0 ? 'rgb(20, 22, 28)' : 'rgb(238, 240, 244)',
+                  },
+                  text: {'font-size': '13px', 'color': idx == 0 ? 'rgb(255, 255, 255)' : 'rgb(20, 22, 28)'},
+                  states: idx == 0
+                      ? const {
+                          'rinp1_0:not(:checked)': {
+                            'style': {'background-color': 'rgb(238, 240, 244)'},
+                            'text': {'color': 'rgb(20, 22, 28)'},
+                          },
+                        }
+                      : {
+                          'rinp1_$idx:checked': const {
+                            'style': {'background-color': 'rgb(20, 22, 28)'},
+                            'text': {'color': 'rgb(255, 255, 255)'},
+                          },
+                        },
+                  kids: [
+                    _el(
+                      'input',
+                      id: 'rinp1_$idx',
+                      attrs: {'type': 'radio', 'name': 'sz1', if (idx == 0) 'checked': ''},
+                      style: const {'display': 'none'},
+                    ),
+                    lbl,
+                  ],
+                ),
+            ],
+          );
+        }
+
+        return Page.fromJson(
+          {
+            'viewport': {'width': 480, 'height': 640},
+            'fonts': const [],
+            'tokens': {'--brand': '#3B82F6'},
+            'stateIndex': stateIndex,
+            'openers': openers,
+            'closers': closers,
+            'root': {
+              ..._el(
+                'div',
+                id: 'late_root',
+                style: const {
+                  'display': 'flex',
+                  'flex-direction': 'column',
+                  'row-gap': '8px',
+                  'width': '480px',
+                  'background-color': 'rgb(59, 130, 246)',
+                },
+                kids: [
+                  widgetChild,
+                  _el('button', id: 'pop_btn', attrs: const {'popovertarget': 'pop_x'}, style: const {'display': 'block'}, kids: const ['Toggle']),
+                  _el(
+                    'div',
+                    id: 'pop_x',
+                    attrs: const {'id': 'pop_x', 'popover': 'auto'},
+                    style: const {'display': 'none', 'background-color': 'rgb(255, 255, 255)'},
+                    states: const {
+                      'pop_x:popover-open': {'style': {'display': 'block'}},
+                    },
+                    kids: const ['Popup'],
+                  ),
+                ],
+              ),
+              'vars': const {'background-color': '--brand'},
+            },
+          },
+          id: 'pop_collision_screen',
+        );
+      }
+
+      for (final radio in [false, true]) {
+        for (final compName in ['Tokens', 'PopCollisionScreenState']) {
+          final tmp = Directory.systemTemp.createTempSync('h2f_late_col_');
+          try {
+            final detailed = emitPagesDetailed(
+              [makeLateCollisionPage(compName: compName, radio: radio)],
+              tmp.path,
+              const Options(plain: true, sourceShapeOnly: true, states: true, splitStyles: false, foldRepeats: true),
+            );
+            final allSrc = Directory(tmp.path)
+                .listSync(recursive: true)
+                .whereType<File>()
+                .where((f) => f.path.endsWith('.dart') && f.path.contains('pop_collision_screen'))
+                .map((f) => f.readAsStringSync())
+                .join('\n');
+
+            expect(allSrc, contains('class _PopCollisionScreenState extends State<PopCollisionScreen>'));
+            expect(allSrc, contains('abstract final class _Tokens'));
+            expect(
+              allSrc,
+              contains('class _${compName}Alt extends StatefulWidget'),
+              reason: 'Late synthesized widget must avoid _$compName and remain StatefulWidget (radio=$radio)',
+            );
+            expect(
+              allSrc,
+              contains(radio ? 'var _selected = 0;' : 'var _open = false;'),
+              reason: 'Fixture must genuinely trigger late ${radio ? 'radio-group' : 'disclosure'} synthesis',
+            );
+            final classNames = RegExp(r'^(?:abstract\s+|final\s+)*class\s+([A-Za-z_][A-Za-z0-9_]*)\b', multiLine: true)
+                .allMatches(allSrc)
+                .map((m) => m.group(1)!)
+                .toList();
+            expect(
+              classNames.toSet().length,
+              classNames.length,
+              reason: 'Duplicate class declarations for radio=$radio compName=$compName: $classNames',
+            );
+            final tokenDecls = detailed.manifest.declarations.where((d) => d.name == '_Tokens').toList();
+            expect(tokenDecls.length, 1);
+            expect(tokenDecls.single.usesContext, isFalse, reason: '_Tokens metadata overwritten for radio=$radio compName=$compName');
+          } finally {
+            if (tmp.existsSync()) tmp.deleteSync(recursive: true);
+          }
+        }
       }
     });
 
