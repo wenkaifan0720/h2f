@@ -1020,7 +1020,8 @@ extension _PureStates on Emitter {
                   RegExp(r'\[\s*([a-zA-Z_]\w*)\s*\]'),
                   (m) => m[1] == oldId ? '[$newId]' : m[0]!,
                 );
-                if (!isIndexed && nextName.startsWith('$oldId.')) {
+                if (oldId != 'context' &&
+                    (nextName.startsWith('$oldId.') || nextName.startsWith('$oldId['))) {
                   nextName = '$newId${nextName.substring(oldId.length)}';
                 }
                 if (nextName != c.name) changed = true;
@@ -1340,7 +1341,13 @@ extension _PureStates on Emitter {
                   curB.isNotEmpty && (active.contains(curB) || (curB != '_' && curB.startsWith('_')));
               if (mustRename) {
                 final stripped = curB.startsWith('_') ? curB.replaceFirst(RegExp(r'^_+'), '') : curB;
-                final rawBase = stripped.isEmpty ? 'idx' : stripped;
+                final firstCode = stripped.isEmpty ? 0 : stripped.codeUnitAt(0);
+                final isAsciiLetter = (firstCode >= 65 && firstCode <= 90) || (firstCode >= 97 && firstCode <= 122);
+                final rawBase = stripped.isEmpty
+                    ? 'idx'
+                    : isAsciiLetter
+                    ? stripped
+                    : 'idx$stripped';
                 final baseB = rawBase.codeUnitAt(0) >= 65 && rawBase.codeUnitAt(0) <= 90
                     ? '${rawBase[0].toLowerCase()}${rawBase.substring(1)}'
                     : rawBase;

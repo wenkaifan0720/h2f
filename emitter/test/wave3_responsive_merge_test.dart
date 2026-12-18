@@ -5645,5 +5645,176 @@ void main() {
         }
       },
     );
+
+    test(
+      'Audit #14 P2 live Flutter test: indexed int-extension receiver (i.tile, i.builders[i].tile) and digit-stemmed itemVar (_1)',
+      () {
+        Map<String, dynamic> makeBody({
+          required String innerVar,
+          String? owner,
+          required String role,
+        }) {
+          final slot = <String, dynamic>{
+            'id': 'slot',
+            'tag': 'div',
+            'style': const {'display': 'block'},
+            'hostSlot': {
+              if (owner != null) 'owner': owner,
+              'role': role,
+              'params': {'x': {'ref': innerVar}},
+            },
+          };
+          final tile = <String, dynamic>{
+            'id': 'tile',
+            'tag': 'div',
+            'hostRepeat': {'collection': 'tiles', 'itemVar': innerVar, 'countExpr': '3'},
+            'style': const {'display': 'block', 'width': '100px', 'height': '24px', 'background-color': 'rgb(1, 2, 3)'},
+            'states': const {
+              'tile:hover': {
+                'style': {'width': '120px', 'background-color': 'rgb(10, 11, 12)'},
+              },
+            },
+            'children': [slot],
+          };
+          final row = <String, dynamic>{
+            'id': 'row',
+            'tag': 'div',
+            'hostRepeat': const {'collection': 'rows', 'countExpr': '2'},
+            'style': const {'display': 'flex', 'column-gap': '1%'},
+            'children': [tile],
+          };
+          return _el(
+            'body',
+            id: 'root',
+            style: const {'display': 'block', 'width': '700px'},
+            kids: [
+              _el(
+                'div',
+                id: 'stack',
+                style: const {'display': 'flex', 'flex-direction': 'column', 'row-gap': '4px'},
+                kids: [row],
+              ),
+            ],
+          );
+        }
+
+        final tmp = Directory.systemTemp.createTempSync('h2f_wave3_audit14_');
+        try {
+          writePackage(
+            [
+              _makePage(
+                makeBody(innerVar: 'i', owner: 'i', role: 'tile'),
+                id: 'int_receiver',
+                stateIndex: const {'tile:hover': ['tile']},
+              ),
+              _makePage(
+                makeBody(innerVar: 'i', owner: 'i.builders[i]', role: 'tile'),
+                id: 'int_receiver_indexed',
+                stateIndex: const {'tile:hover': ['tile']},
+              ),
+              _makePage(
+                makeBody(innerVar: '_1', owner: null, role: 'tile'),
+                id: 'numeric_binder',
+                stateIndex: const {'tile:hover': ['tile']},
+              ),
+            ],
+            tmp.path,
+            name: 'h2f_wave3_audit14',
+            options: const Options(plain: true, states: true, foldRepeats: true, splitStyles: true),
+          );
+
+          final recFile = File('${tmp.path}/lib/src/int_receiver.dart');
+          expect(recFile.readAsStringSync(), contains('i2.tile(context, x: i2)'));
+          recFile.writeAsStringSync('''${recFile.readAsStringSync()}
+
+extension _IntTile on int {
+  Widget tile(BuildContext context, {required int x}) => Text('\$this/\$x');
+}
+''');
+
+          final recIdxFile = File('${tmp.path}/lib/src/int_receiver_indexed.dart');
+          expect(recIdxFile.readAsStringSync(), contains('i2.builders[i2].tile(context, x: i2)'));
+          recIdxFile.writeAsStringSync('''${recIdxFile.readAsStringSync()}
+
+class _Tile {
+  const _Tile(this.owner, this.slot);
+  final int owner;
+  final int slot;
+  Widget tile(BuildContext context, {required int x}) => Text('\$owner:\$slot/\$x');
+}
+
+extension _IntBuilders on int {
+  List<_Tile> get builders => [_Tile(this, 0), _Tile(this, 1), _Tile(this, 2)];
+}
+''');
+
+          final numFile = File('${tmp.path}/lib/src/numeric_binder.dart');
+          expect(numFile.readAsStringSync(), contains('for (var idx12 = 0; idx12 < 3; idx12++)'));
+          expect(numFile.readAsStringSync(), contains('tile(context, x: idx12)'));
+          numFile.writeAsStringSync('''${numFile.readAsStringSync()}
+
+Widget tile(BuildContext context, {required int x}) => Text('\$x/\$x');
+''');
+          final barrel = File('${tmp.path}/lib/h2f_wave3_audit14.dart');
+          barrel.writeAsStringSync(
+            barrel.readAsStringSync().replaceFirst(
+              "export 'src/numeric_binder.dart';",
+              "export 'src/numeric_binder.dart' hide tile;",
+            ),
+          );
+
+          final pubGet = Process.runSync('flutter', ['pub', 'get'], workingDirectory: tmp.path);
+          expect(pubGet.exitCode, 0, reason: 'flutter pub get failed:\n${pubGet.stdout}\n${pubGet.stderr}');
+
+          final analyzeRes = Process.runSync(
+            'flutter',
+            ['analyze', '--fatal-infos', '--fatal-warnings'],
+            workingDirectory: tmp.path,
+          );
+          expect(analyzeRes.exitCode, 0, reason: 'flutter analyze failed:\n${analyzeRes.stdout}\n${analyzeRes.stderr}');
+
+          final testDir = Directory('${tmp.path}/test')..createSync(recursive: true);
+          File('${testDir.path}/audit14_runtime_test.dart').writeAsStringSync('''
+import 'package:flutter/material.dart';
+import 'package:flutter_test/flutter_test.dart';
+import 'package:h2f_wave3_audit14/h2f_wave3_audit14.dart';
+
+void main() {
+  testWidgets('Audit #14 int_receiver calls inner i2.tile', (tester) async {
+    await tester.pumpWidget(const MaterialApp(home: Scaffold(body: IntReceiver())));
+    await tester.pumpAndSettle();
+    expect(
+      tester.widgetList<Text>(find.byType(Text)).map((t) => t.data).toList(),
+      ['0/0', '1/1', '2/2', '0/0', '1/1', '2/2'],
+    );
+  });
+
+  testWidgets('Audit #14 int_receiver_indexed calls inner i2.builders[i2].tile', (tester) async {
+    await tester.pumpWidget(const MaterialApp(home: Scaffold(body: IntReceiverIndexed())));
+    await tester.pumpAndSettle();
+    expect(
+      tester.widgetList<Text>(find.byType(Text)).map((t) => t.data).toList(),
+      ['0:0/0', '1:1/1', '2:2/2', '0:0/0', '1:1/1', '2:2/2'],
+    );
+  });
+
+  testWidgets('Audit #14 numeric_binder (_1) produces valid Dart and renders all 6 cells', (tester) async {
+    await tester.pumpWidget(const MaterialApp(home: Scaffold(body: NumericBinder())));
+    await tester.pumpAndSettle();
+    expect(
+      tester.widgetList<Text>(find.byType(Text)).map((t) => t.data).toList(),
+      ['0/0', '1/1', '2/2', '0/0', '1/1', '2/2'],
+    );
+  });
+}
+''');
+
+          final testRes = Process.runSync('flutter', ['test', 'test/audit14_runtime_test.dart'], workingDirectory: tmp.path);
+          expect(testRes.exitCode, 0, reason: 'flutter test failed:\n${testRes.stdout}\n${testRes.stderr}');
+        } finally {
+          if (tmp.existsSync()) tmp.deleteSync(recursive: true);
+        }
+      },
+    );
   });
 }
