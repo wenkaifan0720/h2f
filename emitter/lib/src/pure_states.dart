@@ -2665,6 +2665,12 @@ extension _PureStates on Emitter {
     var emittedLocalNotifier = false;
     var emittedSetHover = false;
     var emittedSetHoverCursor = false;
+    var emittedSetPress = false;
+    var emittedSetFocus = false;
+    var emittedSetFocusAtom = false;
+    var emittedSetFocusVisibleAtom = false;
+    var emittedSetFocusWithinAtom = false;
+    var emittedSetFocusWithinOnly = false;
 
     for (final e in scopedToggleCalls.entries) {
       final c = e.key;
@@ -3384,6 +3390,8 @@ extension _PureStates on Emitter {
     });
     final localNotifierClass = helperNames.claim('_LocalNotifier');
     final setHoverClass = helperNames.claim('_SetHoverRegion');
+    final setPressClass = helperNames.claim('_SetPressRegion');
+    final setFocusClass = helperNames.claim('_SetFocusRegion');
     final defNames = {for (final d in _defs) d.name};
 
     String setBoolSetExpr(String nf, String keyExpr, String tmpVar, String rhs, bool initialBool) {
@@ -4292,34 +4300,88 @@ extension _PureStates on Emitter {
                 }
               }
 
-              if (hasFocus) {
-                addFocusSet('focus', focusParam);
-                addFocusSet(
-                  'focus-visible',
-                  '$focusParam && FocusManager.instance.highlightMode == FocusHighlightMode.traditional',
-                );
-              }
-              if (hasWithin) {
-                addFocusSet('focus-within', focusParam);
-              }
-              if (localStmts.isNotEmpty || notifStmts.isNotEmpty) {
-                final allStmts = [
-                  if (localStmts.isNotEmpty)
-                    localStmts.length == 1
-                        ? 'setState(() => ${localStmts.single.substring(0, localStmts.single.length - 1)});'
-                        : 'setState(() { ${localStmts.join(' ')} });',
-                  ...notifStmts,
-                ];
+              final focusBs = hasFocus ? boolSetSlots[(owner, 'focus')] : null;
+              final focusVisBs = hasFocus ? boolSetSlots[(owner, 'focus-visible')] : null;
+              final focusWithinBs = hasWithin ? boolSetSlots[(owner, 'focus-within')] : null;
+              final setFocusSlots = [
+                if (focusBs != null) focusBs,
+                if (focusVisBs != null) focusVisBs,
+                if (focusWithinBs != null) focusWithinBs,
+              ];
+              final pureSetFocus =
+                  setFocusSlots.isNotEmpty &&
+                  setFocusSlots.every(
+                    (s) =>
+                        !s.initialBool &&
+                        s.keyType == setFocusSlots.first.keyType &&
+                        s.keyExpr == setFocusSlots.first.keyExpr,
+                  ) &&
+                  [
+                    if (hasFocus) 'focus',
+                    if (hasFocus) 'focus-visible',
+                    if (hasWithin) 'focus-within',
+                  ].every((atom) {
+                    if (boolSetSlots.containsKey((owner, atom))) return true;
+                    if (activeLoopNotifiers.containsKey((owner, atom))) return false;
+                    if (curDef != null &&
+                        (localDefField.containsKey((curDef, owner, atom)) ||
+                            typedNotifierParam.containsKey((curDef, owner, atom)))) {
+                      return false;
+                    }
+                    if (defOwners.containsKey(owner) && dynamicOwners.contains('$owner:$atom')) return false;
+                    if (boolSlots.containsKey((owner, atom))) return false;
+                    return true;
+                  });
+              if (pureSetFocus) {
+                emittedSetFocus = true;
+                if (focusBs != null) emittedSetFocusAtom = true;
+                if (focusVisBs != null) emittedSetFocusVisibleAtom = true;
+                if (focusWithinBs != null) emittedSetFocusWithinAtom = true;
+                if (hasWithin && !hasFocus) emittedSetFocusWithinOnly = true;
+                final refSlot = setFocusSlots.first;
                 out = Call(
-                  'Focus',
+                  '$setFocusClass<${refSlot.keyType}>',
                   named: {
-                    if (hasWithin && !hasFocus) 'canRequestFocus': const Lit('false'),
-                    if (hasWithin && !hasFocus) 'skipTraversal': const Lit('true'),
-                    'onFocusChange': Lit('($focusParam) { ${allStmts.join(' ')} }', k: false),
+                    'value': Lit(refSlot.keyExpr, k: false),
+                    if (focusBs != null) 'focus': Lit(notifierExpr(focusBs.fieldName, inDef: inDef), k: false),
+                    if (focusVisBs != null)
+                      'focusVisible': Lit(notifierExpr(focusVisBs.fieldName, inDef: inDef), k: false),
+                    if (focusWithinBs != null)
+                      'focusWithin': Lit(notifierExpr(focusWithinBs.fieldName, inDef: inDef), k: false),
                     'child': out,
                   },
                   ctorConst: false,
                 );
+              } else {
+                if (hasFocus) {
+                  addFocusSet('focus', focusParam);
+                  addFocusSet(
+                    'focus-visible',
+                    '$focusParam && FocusManager.instance.highlightMode == FocusHighlightMode.traditional',
+                  );
+                }
+                if (hasWithin) {
+                  addFocusSet('focus-within', focusParam);
+                }
+                if (localStmts.isNotEmpty || notifStmts.isNotEmpty) {
+                  final allStmts = [
+                    if (localStmts.isNotEmpty)
+                      localStmts.length == 1
+                          ? 'setState(() => ${localStmts.single.substring(0, localStmts.single.length - 1)});'
+                          : 'setState(() { ${localStmts.join(' ')} });',
+                    ...notifStmts,
+                  ];
+                  out = Call(
+                    'Focus',
+                    named: {
+                      if (hasWithin && !hasFocus) 'canRequestFocus': const Lit('false'),
+                      if (hasWithin && !hasFocus) 'skipTraversal': const Lit('true'),
+                      'onFocusChange': Lit('($focusParam) { ${allStmts.join(' ')} }', k: false),
+                      'child': out,
+                    },
+                    ctorConst: false,
+                  );
+                }
               }
             }
 
@@ -4339,17 +4401,30 @@ extension _PureStates on Emitter {
                 );
               } else if (boolSetSlots[(owner, 'active')] case final bs?) {
                 final nf = notifierExpr(bs.fieldName, inDef: inDef);
-                out = Call(
-                  'Listener',
-                  named: {
-                    'behavior': const Lit('HitTestBehavior.translucent'),
-                    'onPointerDown': Fn('_', Lit(setBoolSetExpr(nf, bs.keyExpr, bs.tmpVar, 'true', bs.initialBool), k: false)),
-                    'onPointerUp': Fn('_', Lit(setBoolSetExpr(nf, bs.keyExpr, bs.tmpVar, 'false', bs.initialBool), k: false)),
-                    'onPointerCancel': Fn('_', Lit(setBoolSetExpr(nf, bs.keyExpr, bs.tmpVar, 'false', bs.initialBool), k: false)),
-                    'child': out,
-                  },
-                  ctorConst: false,
-                );
+                if (!bs.initialBool) {
+                  emittedSetPress = true;
+                  out = Call(
+                    '$setPressClass<${bs.keyType}>',
+                    named: {
+                      'notifier': Lit(nf, k: false),
+                      'value': Lit(bs.keyExpr, k: false),
+                      'child': out,
+                    },
+                    ctorConst: false,
+                  );
+                } else {
+                  out = Call(
+                    'Listener',
+                    named: {
+                      'behavior': const Lit('HitTestBehavior.translucent'),
+                      'onPointerDown': Fn('_', Lit(setBoolSetExpr(nf, bs.keyExpr, bs.tmpVar, 'true', bs.initialBool), k: false)),
+                      'onPointerUp': Fn('_', Lit(setBoolSetExpr(nf, bs.keyExpr, bs.tmpVar, 'false', bs.initialBool), k: false)),
+                      'onPointerCancel': Fn('_', Lit(setBoolSetExpr(nf, bs.keyExpr, bs.tmpVar, 'false', bs.initialBool), k: false)),
+                      'child': out,
+                    },
+                    ctorConst: false,
+                  );
+                }
               } else {
                 String? nf;
                 if (activeLoopNotifiers[(owner, 'active')] case final ln?) {
@@ -5448,6 +5523,10 @@ extension _PureStates on Emitter {
           for (final s in boolSlots.values) '    ${s.fieldName}.dispose();',
           for (final e in boolSetSlots.entries) ...[
             if (emittedSetHover && e.key.$2 == 'hover') '    $setHoverClass.cancel(${e.value.fieldName});',
+            if (emittedSetPress && e.key.$2 == 'active') '    $setPressClass.cancel(${e.value.fieldName});',
+            if (emittedSetFocus &&
+                (e.key.$2 == 'focus' || e.key.$2 == 'focus-visible' || e.key.$2 == 'focus-within'))
+              '    $setFocusClass.cancel(${e.value.fieldName});',
             '    ${e.value.fieldName}.dispose();',
           ],
           if (hasDynamicFlags) ...[
@@ -5523,6 +5602,13 @@ extension _PureStates on Emitter {
           if (emittedSetHover && e.key.$2 == 'hover') {
             _screenStateDisposes.add('$setHoverClass.cancel(_${s.fieldName});');
           }
+          if (emittedSetPress && e.key.$2 == 'active') {
+            _screenStateDisposes.add('$setPressClass.cancel(_${s.fieldName});');
+          }
+          if (emittedSetFocus &&
+              (e.key.$2 == 'focus' || e.key.$2 == 'focus-visible' || e.key.$2 == 'focus-within')) {
+            _screenStateDisposes.add('$setFocusClass.cancel(_${s.fieldName});');
+          }
           _screenStateDisposes.add('_${s.fieldName}.dispose();');
         }
       }
@@ -5564,10 +5650,13 @@ extension _PureStates on Emitter {
           '',
           'class ${setHoverClass}State<T> extends State<$setHoverClass<T>> {',
           '  var _entered = false;',
+          '  late ValueNotifier<Set<T>> _enteredNotifier;',
           '  late T _enteredValue;',
           '',
           '  void _removeKey(ValueNotifier<Set<T>> notifier, T key) {',
-          '    if ($setHoverClass._disposed[notifier] == true) return;',
+          '    if ($setHoverClass._disposed[notifier] == true) {',
+          '      return;',
+          '    }',
           '    final cur = notifier.value;',
           '    if (cur.contains(key)) {',
           '      notifier.value = {for (final k in cur) if (k != key) k};',
@@ -5578,8 +5667,8 @@ extension _PureStates on Emitter {
           '  void dispose() {',
           '    if (_entered) {',
           '      _entered = false;',
+          '      final notifier = _enteredNotifier;',
           '      final key = _enteredValue;',
-          '      final notifier = widget.notifier;',
           '      $setHoverClass._active[notifier]?[key]?.remove(this);',
           '      if ($setHoverClass._disposed[notifier] != true) {',
           '        final routes = $setHoverClass._pending[notifier] ??= <void Function(PointerEvent)>{};',
@@ -5588,7 +5677,9 @@ extension _PureStates on Emitter {
           '          WidgetsBinding.instance.pointerRouter.removeGlobalRoute(route);',
           '          routes.remove(route);',
           '          Future<void>.microtask(() {',
-          '            if ($setHoverClass._disposed[notifier] == true) return;',
+          '            if ($setHoverClass._disposed[notifier] == true) {',
+          '              return;',
+          '            }',
           '            if ($setHoverClass._active[notifier]?[key]?.isEmpty ?? true) {',
           '              _removeKey(notifier, key);',
           '            }',
@@ -5607,11 +5698,17 @@ extension _PureStates on Emitter {
           if (emittedSetHoverCursor) '      cursor: widget.cursor,',
           '      opaque: false,',
           '      onEnter: (_) {',
-          '        final notifier = widget.notifier;',
           '        if (_entered) {',
-          '          $setHoverClass._active[notifier]?[_enteredValue]?.remove(this);',
+          '          final prevNotifier = _enteredNotifier;',
+          '          final prevKey = _enteredValue;',
+          '          $setHoverClass._active[prevNotifier]?[prevKey]?.remove(this);',
+          '          if ($setHoverClass._active[prevNotifier]?[prevKey]?.isEmpty ?? true) {',
+          '            _removeKey(prevNotifier, prevKey);',
+          '          }',
           '        }',
+          '        final notifier = widget.notifier;',
           '        _entered = true;',
+          '        _enteredNotifier = notifier;',
           '        _enteredValue = widget.value;',
           '        final map = $setHoverClass._active[notifier] ??= <Object?, Set<Object>>{};',
           '        (map[widget.value] ??= <Object>{}).add(this);',
@@ -5621,17 +5718,281 @@ extension _PureStates on Emitter {
           '        }',
           '      },',
           '      onExit: (_) {',
-          '        final notifier = widget.notifier;',
-          '        if (_entered) {',
-          '          _entered = false;',
-          '          final key = _enteredValue;',
-          '          $setHoverClass._active[notifier]?[key]?.remove(this);',
-          '          if ($setHoverClass._active[notifier]?[key]?.isEmpty ?? true) {',
-          '            _removeKey(notifier, key);',
-          '          }',
+          '        if (!_entered) {',
+          '          return;',
           '        }',
-          '        if ($setHoverClass._active[notifier]?[widget.value]?.isEmpty ?? true) {',
-          '          _removeKey(notifier, widget.value);',
+          '        _entered = false;',
+          '        final notifier = _enteredNotifier;',
+          '        final key = _enteredValue;',
+          '        $setHoverClass._active[notifier]?[key]?.remove(this);',
+          '        if ($setHoverClass._active[notifier]?[key]?.isEmpty ?? true) {',
+          '          _removeKey(notifier, key);',
+          '        }',
+          '      },',
+          '      child: widget.child,',
+          '    );',
+          '  }',
+          '}',
+        ].join('\n'),
+      );
+    }
+
+    if (emittedSetPress) {
+      _pureStateDecls.add(
+        [
+          'class $setPressClass<T> extends StatefulWidget {',
+          '  const $setPressClass({required this.notifier, required this.value, required this.child});',
+          '',
+          '  final ValueNotifier<Set<T>> notifier;',
+          '  final T value;',
+          '  final Widget child;',
+          '',
+          '  static final _active = Expando<Map<Object?, Set<Object>>>();',
+          '  static final _pending = Expando<Set<void Function(PointerEvent)>>();',
+          '  static final _disposed = Expando<bool>();',
+          '',
+          '  static void cancel(ValueNotifier<Object?> notifier) {',
+          '    _disposed[notifier] = true;',
+          '    final routes = _pending[notifier];',
+          '    if (routes != null) {',
+          '      for (final r in routes.toList()) {',
+          '        WidgetsBinding.instance.pointerRouter.removeGlobalRoute(r);',
+          '      }',
+          '      routes.clear();',
+          '    }',
+          '    _active[notifier]?.clear();',
+          '  }',
+          '',
+          '  @override',
+          '  State<$setPressClass<T>> createState() => ${setPressClass}State<T>();',
+          '}',
+          '',
+          'class ${setPressClass}State<T> extends State<$setPressClass<T>> {',
+          '  var _pressed = false;',
+          '  var _pointer = -1;',
+          '  late ValueNotifier<Set<T>> _pressedNotifier;',
+          '  late T _pressedValue;',
+          '',
+          '  void _removeKey(ValueNotifier<Set<T>> notifier, T key) {',
+          '    if ($setPressClass._disposed[notifier] == true) {',
+          '      return;',
+          '    }',
+          '    final cur = notifier.value;',
+          '    if (cur.contains(key)) {',
+          '      notifier.value = {for (final k in cur) if (k != key) k};',
+          '    }',
+          '  }',
+          '',
+          '  void _release() {',
+          '    if (!_pressed) {',
+          '      return;',
+          '    }',
+          '    _pressed = false;',
+          '    _pointer = -1;',
+          '    final notifier = _pressedNotifier;',
+          '    final key = _pressedValue;',
+          '    $setPressClass._active[notifier]?[key]?.remove(this);',
+          '    if ($setPressClass._active[notifier]?[key]?.isEmpty ?? true) {',
+          '      _removeKey(notifier, key);',
+          '    }',
+          '  }',
+          '',
+          '  @override',
+          '  void dispose() {',
+          '    if (_pressed) {',
+          '      _pressed = false;',
+          '      final pointer = _pointer;',
+          '      _pointer = -1;',
+          '      final notifier = _pressedNotifier;',
+          '      final key = _pressedValue;',
+          '      $setPressClass._active[notifier]?[key]?.remove(this);',
+          '      if ($setPressClass._disposed[notifier] != true) {',
+          '        final routes = $setPressClass._pending[notifier] ??= <void Function(PointerEvent)>{};',
+          '        late final void Function(PointerEvent) route;',
+          '        route = (event) {',
+          '          if (event.pointer != pointer || event.down) {',
+          '            return;',
+          '          }',
+          '          WidgetsBinding.instance.pointerRouter.removeGlobalRoute(route);',
+          '          routes.remove(route);',
+          '          Future<void>.microtask(() {',
+          '            if ($setPressClass._disposed[notifier] == true) {',
+          '              return;',
+          '            }',
+          '            if ($setPressClass._active[notifier]?[key]?.isEmpty ?? true) {',
+          '              _removeKey(notifier, key);',
+          '            }',
+          '          });',
+          '        };',
+          '        routes.add(route);',
+          '        WidgetsBinding.instance.pointerRouter.addGlobalRoute(route);',
+          '      }',
+          '    }',
+          '    super.dispose();',
+          '  }',
+          '',
+          '  @override',
+          '  Widget build(BuildContext context) {',
+          '    return Listener(',
+          '      behavior: HitTestBehavior.translucent,',
+          '      onPointerDown: (event) {',
+          '        if (_pressed) {',
+          '          _release();',
+          '        }',
+          '        final notifier = widget.notifier;',
+          '        _pressed = true;',
+          '        _pointer = event.pointer;',
+          '        _pressedNotifier = notifier;',
+          '        _pressedValue = widget.value;',
+          '        final map = $setPressClass._active[notifier] ??= <Object?, Set<Object>>{};',
+          '        (map[widget.value] ??= <Object>{}).add(this);',
+          '        final cur = notifier.value;',
+          '        if (!cur.contains(widget.value)) {',
+          '          notifier.value = {...cur, widget.value};',
+          '        }',
+          '      },',
+          '      onPointerUp: (event) {',
+          '        if (_pressed && event.pointer == _pointer) {',
+          '          _release();',
+          '        }',
+          '      },',
+          '      onPointerCancel: (event) {',
+          '        if (_pressed && event.pointer == _pointer) {',
+          '          _release();',
+          '        }',
+          '      },',
+          '      child: widget.child,',
+          '    );',
+          '  }',
+          '}',
+        ].join('\n'),
+      );
+    }
+
+    if (emittedSetFocus) {
+      final focusParams = [
+        'required this.value',
+        if (emittedSetFocusAtom) 'this.focus',
+        if (emittedSetFocusVisibleAtom) 'this.focusVisible',
+        if (emittedSetFocusWithinAtom) 'this.focusWithin',
+        'required this.child',
+      ].join(', ');
+      final withinOnlyExpr = [
+        if (emittedSetFocusAtom) 'widget.focus == null',
+        if (emittedSetFocusVisibleAtom) 'widget.focusVisible == null',
+      ].join(' && ');
+      _pureStateDecls.add(
+        [
+          'class $setFocusClass<T> extends StatefulWidget {',
+          '  const $setFocusClass({$focusParams});',
+          '',
+          '  final T value;',
+          if (emittedSetFocusAtom) '  final ValueNotifier<Set<T>>? focus;',
+          if (emittedSetFocusVisibleAtom) '  final ValueNotifier<Set<T>>? focusVisible;',
+          if (emittedSetFocusWithinAtom) '  final ValueNotifier<Set<T>>? focusWithin;',
+          '  final Widget child;',
+          '',
+          '  static final _active = Expando<Map<Object?, Set<Object>>>();',
+          '  static final _disposed = Expando<bool>();',
+          '',
+          '  static void cancel(ValueNotifier<Object?> notifier) {',
+          '    _disposed[notifier] = true;',
+          '    _active[notifier]?.clear();',
+          '  }',
+          '',
+          '  @override',
+          '  State<$setFocusClass<T>> createState() => ${setFocusClass}State<T>();',
+          '}',
+          '',
+          'class ${setFocusClass}State<T> extends State<$setFocusClass<T>> {',
+          '  var _focused = false;',
+          '  late T _focusedValue;',
+          if (emittedSetFocusAtom) '  ValueNotifier<Set<T>>? _focusNotifier;',
+          if (emittedSetFocusVisibleAtom) '  ValueNotifier<Set<T>>? _focusVisibleNotifier;',
+          if (emittedSetFocusWithinAtom) '  ValueNotifier<Set<T>>? _focusWithinNotifier;',
+          '',
+          '  void _addKey(ValueNotifier<Set<T>>? notifier, T key) {',
+          '    if (notifier == null || $setFocusClass._disposed[notifier] == true) {',
+          '      return;',
+          '    }',
+          '    final map = $setFocusClass._active[notifier] ??= <Object?, Set<Object>>{};',
+          '    (map[key] ??= <Object>{}).add(this);',
+          '    final cur = notifier.value;',
+          '    if (!cur.contains(key)) {',
+          '      notifier.value = {...cur, key};',
+          '    }',
+          '  }',
+          '',
+          '  void _removeKey(ValueNotifier<Set<T>>? notifier, T key) {',
+          '    if (notifier == null || $setFocusClass._disposed[notifier] == true) {',
+          '      return;',
+          '    }',
+          '    if ($setFocusClass._active[notifier]?[key]?.isEmpty ?? true) {',
+          '      final cur = notifier.value;',
+          '      if (cur.contains(key)) {',
+          '        notifier.value = {for (final k in cur) if (k != key) k};',
+          '      }',
+          '    }',
+          '  }',
+          '',
+          '  void _clearFocused({bool defer = false}) {',
+          '    if (!_focused) {',
+          '      return;',
+          '    }',
+          '    _focused = false;',
+          '    final key = _focusedValue;',
+          if (emittedSetFocusAtom) '    final f = _focusNotifier;',
+          if (emittedSetFocusAtom) '    _focusNotifier = null;',
+          if (emittedSetFocusAtom) '    if (f != null) { $setFocusClass._active[f]?[key]?.remove(this); }',
+          if (emittedSetFocusVisibleAtom) '    final fv = _focusVisibleNotifier;',
+          if (emittedSetFocusVisibleAtom) '    _focusVisibleNotifier = null;',
+          if (emittedSetFocusVisibleAtom) '    if (fv != null) { $setFocusClass._active[fv]?[key]?.remove(this); }',
+          if (emittedSetFocusWithinAtom) '    final fw = _focusWithinNotifier;',
+          if (emittedSetFocusWithinAtom) '    _focusWithinNotifier = null;',
+          if (emittedSetFocusWithinAtom) '    if (fw != null) { $setFocusClass._active[fw]?[key]?.remove(this); }',
+          '    void run() {',
+          if (emittedSetFocusAtom) '      _removeKey(f, key);',
+          if (emittedSetFocusVisibleAtom) '      _removeKey(fv, key);',
+          if (emittedSetFocusWithinAtom) '      _removeKey(fw, key);',
+          '    }',
+          '    if (defer) {',
+          '      Future<void>.microtask(run);',
+          '    } else {',
+          '      run();',
+          '    }',
+          '  }',
+          '',
+          '  @override',
+          '  void dispose() {',
+          '    _clearFocused(defer: true);',
+          '    super.dispose();',
+          '  }',
+          '',
+          '  @override',
+          '  Widget build(BuildContext context) {',
+          if (emittedSetFocusWithinOnly && withinOnlyExpr.isNotEmpty) '    final withinOnly = $withinOnlyExpr;',
+          '    return Focus(',
+          if (emittedSetFocusWithinOnly)
+            withinOnlyExpr.isEmpty ? '      canRequestFocus: false,' : '      canRequestFocus: !withinOnly,',
+          if (emittedSetFocusWithinOnly)
+            withinOnlyExpr.isEmpty ? '      skipTraversal: true,' : '      skipTraversal: withinOnly,',
+          '      onFocusChange: (isFocused) {',
+          '        if (isFocused) {',
+          '          _clearFocused();',
+          '          _focused = true;',
+          '          _focusedValue = widget.value;',
+          if (emittedSetFocusAtom) '          _focusNotifier = widget.focus;',
+          if (emittedSetFocusAtom) '          _addKey(widget.focus, widget.value);',
+          if (emittedSetFocusVisibleAtom) ...[
+            '          if (FocusManager.instance.highlightMode == FocusHighlightMode.traditional) {',
+            '            _focusVisibleNotifier = widget.focusVisible;',
+            '            _addKey(widget.focusVisible, widget.value);',
+            '          }',
+          ],
+          if (emittedSetFocusWithinAtom) '          _focusWithinNotifier = widget.focusWithin;',
+          if (emittedSetFocusWithinAtom) '          _addKey(widget.focusWithin, widget.value);',
+          '        } else {',
+          '          _clearFocused();',
           '        }',
           '      },',
           '      child: widget.child,',

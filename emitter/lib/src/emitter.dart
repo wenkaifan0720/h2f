@@ -12136,9 +12136,10 @@ class Emitter {
     }
 
     // When a single list contains multiple conditional/split copies of the same
-    // base key (e.g. a responsive-order `Cond(ForX)` split at `<600` and `>=600`
-    // in a state variant), disambiguate that key across all lists by its `Cond`
-    // test / occurrence index so `byKey` preserves every position.
+    // base key (e.g. a responsive-order `Cond(ForX)` split before and after a
+    // stationary sibling), disambiguate that key across all lists by its
+    // preceding non-duplicate anchor so same-position items merge instead of
+    // splitting an unchanged band into separate loops.
     final dupBaseKeys = <String>{};
     for (final l in ls) {
       final seen = <String, int>{};
@@ -12153,12 +12154,16 @@ class Emitter {
     List<(String, X)> keyList(ListX l) {
       final seen = <String, int>{};
       final dupSeen = <String, int>{};
+      var anchor = '^';
       return [
         for (final x in l.items)
           () {
             final bk = baseItemKey(x, seen);
-            if (!dupBaseKeys.contains(bk)) return (bk, x);
-            final tagged = x is Cond ? '$bk@${x.test}' : bk;
+            if (!dupBaseKeys.contains(bk)) {
+              anchor = bk;
+              return (bk, x);
+            }
+            final tagged = '$bk@$anchor';
             final occ = dupSeen[tagged] = (dupSeen[tagged] ?? 0) + 1;
             return (occ == 1 ? tagged : '$tagged#$occ', x);
           }(),

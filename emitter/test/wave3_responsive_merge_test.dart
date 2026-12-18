@@ -1262,7 +1262,7 @@ void main() {
         },
       );
       final code = _emit(page);
-      expect(_occurrences(code, 'for (var i = 0; i < 3; i++)'), 3);
+      expect(_occurrences(code, 'for (var i = 0; i < 3; i++)'), 2);
       expect(code, contains('width < 600'));
       expect(code, contains('width >= 600'));
       // Hover-only split positions must exclude simultaneous hover+focus-visible.
@@ -2821,6 +2821,430 @@ void main() {
 ''');
 
         final testRes = Process.runSync('flutter', ['test', 'test/audit6_runtime_test.dart'], workingDirectory: tmp.path);
+        expect(testRes.exitCode, 0, reason: 'flutter test failed:\n${testRes.stdout}\n${testRes.stderr}');
+      } finally {
+        if (tmp.existsSync()) tmp.deleteSync(recursive: true);
+      }
+    });
+
+    test('Audit #7 P1s & P2 live Flutter test: cross-loop hover reuse, press/focus reorder lifecycle, and 500px equal-order preservation', () {
+      // Screen 1: Audit #7 P1 #1 — adjacent 3-item 100px slotLoops A and B in 800px 1%-gap row;
+      // A:hover sets order: 1 + highlight, B:hover sets width: 90px + highlight.
+      final adjacentLoopsBody = _el(
+        'body',
+        id: 'b',
+        style: const {'display': 'block', 'margin-top': '0px', 'margin-bottom': '0px', 'margin-left': '0px', 'margin-right': '0px'},
+        kids: [
+          _el(
+            'div',
+            id: 'row',
+            style: const {'display': 'flex', 'flex-direction': 'row', 'column-gap': '1%'},
+            kids: [
+              {
+                'id': 'loop_a',
+                'tag': 'div',
+                'slotLoop': const {'var': 'i', 'count': '3'},
+                'style': const {'display': 'block', 'width': '100px', 'height': '20px', 'order': '0', 'background-color': 'rgb(1, 2, 3)'},
+                'states': const {
+                  'loop_a:hover': {
+                    'style': {'order': '1', 'background-color': 'rgb(10, 11, 12)'},
+                  },
+                },
+                'children': const [
+                  {'text': 'ATile'},
+                ],
+              },
+              {
+                'id': 'loop_b',
+                'tag': 'div',
+                'slotLoop': const {'var': 'j', 'count': '3'},
+                'style': const {'display': 'block', 'width': '100px', 'height': '20px', 'order': '0', 'background-color': 'rgb(17, 18, 19)'},
+                'states': const {
+                  'loop_b:hover': {
+                    'style': {'width': '90px', 'background-color': 'rgb(26, 27, 28)'},
+                  },
+                },
+                'children': const [
+                  {'text': 'BTile'},
+                ],
+              },
+            ],
+          ),
+        ],
+      );
+
+      // Screen 2: Audit #7 P1 #2 — [three 100px loop tiles, S] with tile:active setting order: 1 + highlight.
+      final activeOrderBody = _el(
+        'body',
+        id: 'b',
+        style: const {'display': 'block', 'margin-top': '0px', 'margin-bottom': '0px', 'margin-left': '0px', 'margin-right': '0px'},
+        kids: [
+          _el(
+            'div',
+            id: 'row',
+            style: const {'display': 'flex', 'flex-direction': 'row', 'column-gap': '1%'},
+            kids: [
+              {
+                'id': 'tile',
+                'tag': 'div',
+                'slotLoop': const {'var': 'i', 'count': '3'},
+                'style': const {'display': 'block', 'width': '100px', 'height': '20px', 'order': '0', 'background-color': 'rgb(1, 2, 3)'},
+                'states': const {
+                  'tile:active': {
+                    'style': {'order': '1', 'background-color': 'rgb(10, 11, 12)'},
+                  },
+                },
+                'children': const [
+                  {'text': 'PressTile'},
+                ],
+              },
+              _el('div', id: 's', style: const {'display': 'block', 'width': '20px', 'height': '20px', 'order': '0'}, kids: ['S']),
+            ],
+          ),
+        ],
+      );
+
+      // Screen 3: Proactive _SetFocusRegion — [three 100px loop tiles, S] with tile:focus-visible setting order: 1 + highlight.
+      final focusOrderBody = _el(
+        'body',
+        id: 'b',
+        style: const {'display': 'block', 'margin-top': '0px', 'margin-bottom': '0px', 'margin-left': '0px', 'margin-right': '0px'},
+        kids: [
+          _el(
+            'div',
+            id: 'row',
+            style: const {'display': 'flex', 'flex-direction': 'row', 'column-gap': '1%'},
+            kids: [
+              {
+                'id': 'tile',
+                'tag': 'div',
+                'slotLoop': const {'var': 'i', 'count': '3'},
+                'style': const {'display': 'block', 'width': '100px', 'height': '20px', 'order': '0', 'background-color': 'rgb(1, 2, 3)'},
+                'states': const {
+                  'tile:focus-visible': {
+                    'style': {'order': '1', 'background-color': 'rgb(10, 11, 12)'},
+                  },
+                },
+                'children': const [
+                  {'text': 'FocusOrderTile'},
+                ],
+              },
+              _el('div', id: 's', style: const {'display': 'block', 'width': '20px', 'height': '20px', 'order': '0'}, kids: ['S']),
+            ],
+          ),
+        ],
+      );
+
+      // Screen 4: Audit #7 P2 — responsiveHoverOrderBody (order: 1 below 600, order: 0 above 600; tile:hover order: 1).
+      final responsiveHoverOrderBody = _el(
+        'body',
+        id: 'b',
+        style: const {'display': 'block', 'margin-top': '0px', 'margin-bottom': '0px', 'margin-left': '0px', 'margin-right': '0px'},
+        kids: [
+          _el(
+            'div',
+            id: 'row',
+            style: const {'display': 'flex', 'flex-direction': 'row', 'column-gap': '1%'},
+            kids: [
+              {
+                'id': 'tile',
+                'tag': 'div',
+                'slotLoop': const {'var': 'i', 'count': '3'},
+                'style': const {'display': 'block', 'width': '100px', 'height': '20px', 'order': '0', 'background-color': 'rgb(1, 2, 3)'},
+                'ranges': const [
+                  {'min': 0, 'max': 599, 'style': {'order': '1'}},
+                  {'min': 600, 'max': null, 'style': {'order': '0'}},
+                ],
+                'states': const {
+                  'tile:hover': {
+                    'style': {'order': '1', 'background-color': 'rgb(10, 11, 12)'},
+                  },
+                },
+                'children': const [
+                  {'text': 'RespOrderTile'},
+                ],
+              },
+              _el('div', id: 's', style: const {'display': 'block', 'width': '20px', 'height': '20px', 'order': '0'}, kids: ['S']),
+            ],
+          ),
+        ],
+      );
+
+      // Codegen check for Audit #7 P2: post-S loops merge into ONE loop (2 loops total, not 3).
+      final respOrderCode = _emit(
+        _makePage(responsiveHoverOrderBody, id: 'resp_order_500_check', stateIndex: const {'tile:hover': ['tile']}),
+      );
+      expect(_occurrences(respOrderCode, 'for (var i = 0; i < 3; i++)'), 2);
+
+      // Codegen check for Audit #7 P1 #2: _SetPressRegion and _SetFocusRegion emitted for boolSetSlots.
+      final pressCode = _emit(
+        _makePage(activeOrderBody, id: 'press_order_check', stateIndex: const {'tile:active': ['tile']}),
+      );
+      expect(pressCode, contains('_SetPressRegion<int>'));
+      final focusCode = _emit(
+        _makePage(focusOrderBody, id: 'focus_order_check', stateIndex: const {'tile:focus-visible': ['tile']}),
+      );
+      expect(focusCode, contains('_SetFocusRegion<int>'));
+
+      final tmp = Directory.systemTemp.createTempSync('h2f_wave3_audit7_');
+      try {
+        writePackage(
+          [
+            _makePage(
+              adjacentLoopsBody,
+              id: 'adjacent_loops_hover',
+              stateIndex: const {
+                'loop_a:hover': ['loop_a'],
+                'loop_b:hover': ['loop_b'],
+              },
+            ),
+            _makePage(
+              activeOrderBody,
+              id: 'active_order_loop',
+              stateIndex: const {'tile:active': ['tile']},
+            ),
+            _makePage(
+              focusOrderBody,
+              id: 'focus_order_loop',
+              stateIndex: const {'tile:focus-visible': ['tile']},
+            ),
+            _makePage(
+              responsiveHoverOrderBody,
+              id: 'resp_order_500',
+              stateIndex: const {'tile:hover': ['tile']},
+            ),
+          ],
+          tmp.path,
+          name: 'h2f_wave3_audit7',
+          options: const Options(plain: true, states: true, foldRepeats: true, splitStyles: true),
+        );
+
+        final pubGet = Process.runSync('flutter', ['pub', 'get'], workingDirectory: tmp.path);
+        expect(pubGet.exitCode, 0, reason: 'flutter pub get failed:\n${pubGet.stdout}\n${pubGet.stderr}');
+
+        final analyzeRes = Process.runSync(
+          'flutter',
+          ['analyze', '--fatal-infos', '--fatal-warnings'],
+          workingDirectory: tmp.path,
+        );
+        expect(analyzeRes.exitCode, 0, reason: 'flutter analyze failed:\n${analyzeRes.stdout}\n${analyzeRes.stderr}');
+
+        final testDir = Directory('${tmp.path}/test')..createSync(recursive: true);
+        File('${testDir.path}/audit7_runtime_test.dart').writeAsStringSync('''
+import 'dart:ui';
+import 'package:flutter/material.dart';
+import 'package:flutter_test/flutter_test.dart';
+import 'package:h2f_wave3_audit7/h2f_wave3_audit7.dart';
+
+void main() {
+  testWidgets('Audit #7 P1 #1 adjacent loops A and B clear A hover cleanly when B reuses A State', (tester) async {
+    tester.view.physicalSize = const Size(800, 400);
+    tester.view.devicePixelRatio = 1.0;
+    addTearDown(tester.view.reset);
+
+    await tester.pumpWidget(const MaterialApp(home: Scaffold(body: SizedBox(width: 800, child: AdjacentLoopsHover()))));
+    await tester.pump();
+
+    void expectSnap(int expAHi, int expAAfterB, List<double> expBWidths, List<Color> expBColors) {
+      final bLefts = <double>[];
+      final bWidths = <double>[];
+      final bColors = <Color>[];
+      for (var k = 0; k < 3; k++) {
+        final f = find.text('BTile').at(k);
+        final cbFinder = find.ancestor(of: f, matching: find.byType(ColoredBox)).first;
+        bLefts.add(tester.getTopLeft(cbFinder).dx);
+        bWidths.add(tester.getSize(cbFinder).width);
+        bColors.add(tester.widget<ColoredBox>(cbFinder).color);
+      }
+      final maxBLeft = bLefts.reduce((a, b) => a > b ? a : b);
+      var aHi = 0;
+      var aAfterB = 0;
+      for (var k = 0; k < 3; k++) {
+        final f = find.text('ATile').at(k);
+        final cbFinder = find.ancestor(of: f, matching: find.byType(ColoredBox)).first;
+        if (tester.widget<ColoredBox>(cbFinder).color == const Color(0xFF0A0B0C)) aHi++;
+        if (tester.getTopLeft(cbFinder).dx > maxBLeft) aAfterB++;
+      }
+      expect(aHi, expAHi);
+      expect(aAfterB, expAAfterB);
+      expect(bWidths, expBWidths);
+      expect(bColors, expBColors);
+    }
+
+    expectSnap(0, 0, const [100.0, 100.0, 100.0], const [Color(0xFF111213), Color(0xFF111213), Color(0xFF111213)]);
+
+    final gesture = await tester.createGesture(kind: PointerDeviceKind.mouse);
+    await gesture.addPointer(location: Offset.zero);
+    addTearDown(gesture.removePointer);
+
+    // Hover A[2] -> A[2] moves after B and B[0] reuses A[2]'s unkeyed _SetHoverRegionState.
+    final a2Rect = tester.getRect(find.ancestor(of: find.text('ATile').at(2), matching: find.byType(ColoredBox)).first);
+    await gesture.moveTo(a2Rect.center);
+    await tester.pumpAndSettle();
+    expectSnap(1, 1, const [100.0, 100.0, 100.0], const [Color(0xFF111213), Color(0xFF111213), Color(0xFF111213)]);
+
+    // Move away to (450, 300) -> MUST clear A's notifier, not B's!
+    await gesture.moveTo(const Offset(450, 300));
+    await tester.pumpAndSettle();
+    expectSnap(0, 0, const [100.0, 100.0, 100.0], const [Color(0xFF111213), Color(0xFF111213), Color(0xFF111213)]);
+
+    // Hover B[0] -> only B[0] shrinks to 90px and highlights, then clears cleanly on exit.
+    final b0Rect = tester.getRect(find.ancestor(of: find.text('BTile').at(0), matching: find.byType(ColoredBox)).first);
+    await gesture.moveTo(b0Rect.center);
+    await tester.pumpAndSettle();
+    expectSnap(0, 0, const [90.0, 100.0, 100.0], const [Color(0xFF1A1B1C), Color(0xFF111213), Color(0xFF111213)]);
+    await gesture.moveTo(const Offset(450, 300));
+    await tester.pumpAndSettle();
+    expectSnap(0, 0, const [100.0, 100.0, 100.0], const [Color(0xFF111213), Color(0xFF111213), Color(0xFF111213)]);
+    expect(tester.takeException(), isNull);
+  });
+
+  testWidgets('Audit #7 P1 #2 tile:active press reorder clears on release for both reused and disposed slots', (tester) async {
+    tester.view.physicalSize = const Size(700, 400);
+    tester.view.devicePixelRatio = 1.0;
+    addTearDown(tester.view.reset);
+
+    await tester.pumpWidget(const MaterialApp(home: Scaffold(body: ActiveOrderLoop())));
+    await tester.pump();
+
+    (int, int) stats() {
+      final sX = tester.getTopLeft(find.text('S')).dx;
+      var hi = 0;
+      var afterS = 0;
+      for (var k = 0; k < 3; k++) {
+        final f = find.text('PressTile').at(k);
+        final cb = tester.widget<ColoredBox>(find.ancestor(of: f, matching: find.byType(ColoredBox)).first);
+        if (cb.color == const Color(0xFF0A0B0C)) hi++;
+        if (tester.getTopLeft(f).dx > sX) afterS++;
+      }
+      return (hi, afterS);
+    }
+
+    expect(stats(), const (0, 0));
+
+    // Case A (reused slot): press tile 0, settle, release, settle -> 0 pressed, 0 after S.
+    final tile0Rect = tester.getRect(find.ancestor(of: find.text('PressTile').at(0), matching: find.byType(ColoredBox)).first);
+    final g1 = await tester.startGesture(tile0Rect.center);
+    await tester.pumpAndSettle();
+    expect(stats(), const (1, 1));
+    await g1.up();
+    await tester.pumpAndSettle();
+    expect(stats(), const (0, 0));
+
+    // Case B (disposed slot): press tile 2 near left edge, hover another mouse while held -> stays pressed, release -> clears cleanly.
+    final tile2Rect = tester.getRect(find.ancestor(of: find.text('PressTile').at(2), matching: find.byType(ColoredBox)).first);
+    final g2 = await tester.startGesture(Offset(tile2Rect.left + 6, tile2Rect.center.dy));
+    await tester.pumpAndSettle();
+    expect(stats(), const (1, 1));
+
+    final mouse = await tester.createGesture(kind: PointerDeviceKind.mouse);
+    await mouse.addPointer(location: const Offset(500, 300));
+    addTearDown(mouse.removePointer);
+    await mouse.moveTo(const Offset(550, 320));
+    await tester.pumpAndSettle();
+    expect(stats(), const (1, 1), reason: 'Unrelated pointer hover must not cancel held press');
+
+    await g2.up();
+    await tester.pumpAndSettle();
+    expect(stats(), const (0, 0));
+    expect(tester.takeException(), isNull);
+  });
+
+  testWidgets('Audit #7 proactive _SetFocusRegion clears tile:focus-visible reorder cleanly on blur', (tester) async {
+    FocusManager.instance.highlightStrategy = FocusHighlightStrategy.alwaysTraditional;
+    addTearDown(() => FocusManager.instance.highlightStrategy = FocusHighlightStrategy.automatic);
+    tester.view.physicalSize = const Size(700, 400);
+    tester.view.devicePixelRatio = 1.0;
+    addTearDown(tester.view.reset);
+
+    await tester.pumpWidget(
+      const MaterialApp(
+        home: Scaffold(
+          body: FocusScope(autofocus: true, child: FocusOrderLoop()),
+        ),
+      ),
+    );
+    await tester.pump();
+
+    (int, int) stats() {
+      final sX = tester.getTopLeft(find.text('S')).dx;
+      var hi = 0;
+      var afterS = 0;
+      for (var k = 0; k < 3; k++) {
+        final f = find.text('FocusOrderTile').at(k);
+        final cb = tester.widget<ColoredBox>(find.ancestor(of: f, matching: find.byType(ColoredBox)).first);
+        if (cb.color == const Color(0xFF0A0B0C)) hi++;
+        if (tester.getTopLeft(f).dx > sX) afterS++;
+      }
+      return (hi, afterS);
+    }
+
+    expect(stats(), const (0, 0));
+
+    // Focus tile 0 -> reorders after S (slot 0 reused by tile 1).
+    Focus.of(tester.element(find.text('FocusOrderTile').at(0))).requestFocus();
+    await tester.pumpAndSettle();
+    expect(stats(), const (1, 1));
+
+    // Unfocus -> must clear tile 0 cleanly despite slot reuse!
+    FocusManager.instance.primaryFocus?.unfocus();
+    await tester.pumpAndSettle();
+    expect(stats(), const (0, 0));
+    expect(tester.takeException(), isNull);
+  });
+
+  testWidgets('Audit #7 P2 500px equal-order hover keeps hovered tile 2 in rightmost position instead of jumping to position 0', (tester) async {
+    tester.view.physicalSize = const Size(500, 400);
+    tester.view.devicePixelRatio = 1.0;
+    addTearDown(tester.view.reset);
+
+    await tester.pumpWidget(const MaterialApp(home: Scaffold(body: RespOrder500())));
+    await tester.pump();
+
+    List<(double dx, Color color, Rect rect)> sortedTiles() {
+      final out = <(double, Color, Rect)>[];
+      for (var k = 0; k < 3; k++) {
+        final f = find.text('RespOrderTile').at(k);
+        final cbFinder = find.ancestor(of: f, matching: find.byType(ColoredBox)).first;
+        final rect = tester.getRect(cbFinder);
+        out.add((rect.left, tester.widget<ColoredBox>(cbFinder).color, rect));
+      }
+      out.sort((a, b) => a.\$1.compareTo(b.\$1));
+      return out;
+    }
+
+    final sX = tester.getTopLeft(find.text('S')).dx;
+    final initial = sortedTiles();
+    expect(initial.every((t) => t.\$1 > sX), isTrue);
+    expect([for (final t in initial) t.\$2], const [Color(0xFF010203), Color(0xFF010203), Color(0xFF010203)]);
+
+    final gesture = await tester.createGesture(kind: PointerDeviceKind.mouse);
+    await gesture.addPointer(location: Offset.zero);
+    addTearDown(gesture.removePointer);
+
+    // Hover the 3rd (rightmost) tile at 500px -> MUST stay at position 2 (rightmost), NOT jump to position 0!
+    await gesture.moveTo(initial[2].\$3.center);
+    await tester.pumpAndSettle();
+    final afterTile2 = sortedTiles();
+    expect(tester.getTopLeft(find.text('S')).dx, sX);
+    expect([for (final t in afterTile2) t.\$2], const [Color(0xFF010203), Color(0xFF010203), Color(0xFF0A0B0C)]);
+
+    // Hover the middle (2nd) tile -> stays at position 1!
+    await gesture.moveTo(initial[1].\$3.center);
+    await tester.pumpAndSettle();
+    final afterTile1 = sortedTiles();
+    expect([for (final t in afterTile1) t.\$2], const [Color(0xFF010203), Color(0xFF0A0B0C), Color(0xFF010203)]);
+
+    // Move away -> all rest color.
+    await gesture.moveTo(const Offset(450, 350));
+    await tester.pumpAndSettle();
+    expect([for (final t in sortedTiles()) t.\$2], const [Color(0xFF010203), Color(0xFF010203), Color(0xFF010203)]);
+    expect(tester.takeException(), isNull);
+  });
+}
+''');
+
+        final testRes = Process.runSync('flutter', ['test', 'test/audit7_runtime_test.dart'], workingDirectory: tmp.path);
         expect(testRes.exitCode, 0, reason: 'flutter test failed:\n${testRes.stdout}\n${testRes.stderr}');
       } finally {
         if (tmp.existsSync()) tmp.deleteSync(recursive: true);
