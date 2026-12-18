@@ -322,7 +322,7 @@ export class Style {
     const one = parts(toks);
     if (one.length === 1) {
       const n = this.evalLen(one[0]!, emBase, pctBase);
-      if (n !== null) return fmt(n) + "px";
+      if (n !== null && Number.isFinite(n)) return fmt(n) + "px";
     }
     return this.absolutize(v, emBase);
   }
@@ -366,11 +366,22 @@ export class Style {
     // terms joined by + and -, each a product of factors joined by * and /
     let total = 0, sign = 1, i = 0;
     const factor = (): number | null => {
+      let unary = 1;
+      while (i < ts.length && ts[i]!.t === "delim" && ((ts[i] as any).v === "+" || (ts[i] as any).v === "-")) {
+        if ((ts[i] as any).v === "-") unary = -unary;
+        i++;
+      }
       const x = ts[i++];
       if (!x) return null;
-      if (x.t === "num" && x.unit === "") return x.n;
-      if (x.t === "fn" && x.name === "") return this.evalExpr(parts(x.args), emBase, pctBase);
-      return this.evalLen(x, emBase, pctBase);
+      if (x.t === "num" && x.unit === "") return unary * x.n;
+      const mc = evalMathConst(x);
+      if (mc !== null) return unary * mc;
+      if (x.t === "fn" && x.name === "") {
+        const inner = this.evalExpr(parts(x.args), emBase, pctBase);
+        return inner === null ? null : unary * inner;
+      }
+      const len = this.evalLen(x, emBase, pctBase);
+      return len === null ? null : unary * len;
     };
     while (i < ts.length) {
       let p = factor();
@@ -407,6 +418,8 @@ export class Style {
       if (vu) { const w = VIEWPORT.width / 100, h = VIEWPORT.height / 100; const k = vu[2]; return { v: t.n * (k === "vw" || k === "vi" ? w : k === "vh" || k === "vb" ? h : k === "vmin" ? Math.min(w, h) : Math.max(w, h)), dim: 1 }; }
       return null;
     }
+    const mc = evalMathConst(t);
+    if (mc !== null) return { v: mc, dim: 0 };
     if (t.t === "fn" && /^(calc|min|max|clamp)$/i.test(t.name)) return this.evalDimCalc(t, emBase, pctBase);
     if (t.t === "fn" && t.name.toLowerCase() === "env") {
       const args = splitComma(t.args);
@@ -434,10 +447,19 @@ export class Style {
   private evalDimExpr(ts: Tok[], emBase: number, pctBase?: number): { v: number; dim: 0 | 1 } | null {
     let total = 0, totalDim: 0 | 1 | null = null, sign = 1, i = 0;
     const factor = (): { v: number; dim: 0 | 1 } | null => {
+      let unary = 1;
+      while (i < ts.length && ts[i]!.t === "delim" && ((ts[i] as any).v === "+" || (ts[i] as any).v === "-")) {
+        if ((ts[i] as any).v === "-") unary = -unary;
+        i++;
+      }
       const x = ts[i++];
       if (!x) return null;
-      if (x.t === "fn" && x.name === "") return this.evalDimExpr(parts(x.args), emBase, pctBase);
-      return this.evalDimToken(x, emBase, pctBase);
+      if (x.t === "fn" && x.name === "") {
+        const inner = this.evalDimExpr(parts(x.args), emBase, pctBase);
+        return inner === null ? null : { v: unary * inner.v, dim: inner.dim };
+      }
+      const tok = this.evalDimToken(x, emBase, pctBase);
+      return tok === null ? null : { v: unary * tok.v, dim: tok.dim };
     };
     while (i < ts.length) {
       let p = factor();
@@ -533,7 +555,7 @@ export class Style {
         const toks = parts(tokenize(v));
         if (toks.length === 1 && toks[0]!.t === "fn" && /^(calc|min|max|clamp)$/i.test(toks[0]!.name)) {
           const res = this.evalDimCalc(toks[0]!, fs(), fs());
-          if (res !== null) {
+          if (res !== null && Number.isFinite(res.v)) {
             const clamped = Math.max(0, res.v);
             return res.dim === 0 ? String(clamped) : fmt(clamped) + "px";
           }
@@ -586,7 +608,7 @@ export class Style {
     const toks = parts(tokenize(v));
     if (toks.length === 1) {
       const n = this.evalLen(toks[0]!, p, p);
-      if (n !== null) return n;
+      if (n !== null && Number.isFinite(n)) return n;
     }
     this.opts.note("font-size not computed here: " + v + " (the parent's size used)");
     return p;
@@ -606,6 +628,17 @@ export class Style {
       while (lens.length < (/box/.test(v) ? 4 : 3)) lens.push("0px");
       return [color, ...lens, inset ? "inset" : ""].filter(Boolean).join(" ");
     }).join(", ");
+  }
+}
+
+function evalMathConst(t: Tok): number | null {
+  if (t.t !== "ident") return null;
+  switch (t.v.toLowerCase()) {
+    case "infinity": return Infinity;
+    case "-infinity": return -Infinity;
+    case "pi": return Math.PI;
+    case "e": return Math.E;
+    default: return null;
   }
 }
 

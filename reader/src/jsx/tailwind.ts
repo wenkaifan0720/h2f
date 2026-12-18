@@ -44,14 +44,20 @@ function makeLoader(themeSource: string) {
   };
 }
 
-/** Strips Firefox/WebKit vendor form-control quirk selectors from compiled
- *  Tailwind preflight via PostCSS AST so h2f's static reader emits no spurious
- *  vendor-selector warnings while preserving every standard preflight reset
- *  and compiled theme font stack. */
-function stripVendorSelectors(atRule: postcss.AtRule): string {
+/** Strips Firefox/WebKit vendor form-control quirk selectors and vendor-prefixed
+ *  preflight fallback declarations (`-webkit-text-decoration`, `-webkit-text-size-adjust`,
+ *  `-webkit-tap-highlight-color`) from compiled Tailwind preflight via PostCSS AST
+ *  so h2f's static reader emits no spurious vendor warnings while preserving every
+ *  standard preflight reset and compiled theme font stack. */
+function stripVendorPreflight(atRule: postcss.AtRule): string {
+  atRule.walkDecls((decl) => {
+    if (/^-(?:webkit|moz|ms)-/i.test(decl.prop)) {
+      decl.remove();
+    }
+  });
   atRule.walkRules((rule) => {
     const kept = rule.selectors.filter((sel) => !/(?::-moz-|::-webkit-)/.test(sel));
-    if (kept.length === 0) {
+    if (kept.length === 0 || rule.nodes.length === 0) {
       rule.remove();
     } else if (kept.length !== rule.selectors.length) {
       rule.selectors = kept;
@@ -80,7 +86,7 @@ async function loadDesignSystem(): Promise<DesignSystem> {
     if (node.name === "layer" && node.params.trim() === "theme") {
       themeLayer = node.toString();
     } else if (node.name === "layer" && node.params.trim() === "base") {
-      baseLayer = stripVendorSelectors(node);
+      baseLayer = stripVendorPreflight(node);
     } else if (node.name === "keyframes") {
       const name = node.params.trim();
       if (name) keyframes.set(name, node.toString());

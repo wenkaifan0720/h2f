@@ -1049,4 +1049,53 @@ describe("Pure UI-JSX security, budgets, CSS cascade, and semantics regressions"
       /type validation exceeded work limit/,
     );
   });
+
+  test("Tailwind v4 rounded-full, CSS Values 4 math constants, clean preflight on <a>, and viewport meta", async () => {
+    const dir = mkdtempSync(join(tmpdir(), "h2f-jsx-tw4-polish-"));
+    try {
+      const entry = join(dir, "PillLink.tsx");
+      writeFileSync(
+        entry,
+        `
+        export default function PillLink() {
+          return (
+            <div className="flex items-center gap-3 p-4">
+              <div id="avatar" className="w-10 h-10 rounded-full bg-indigo-500">JD</div>
+              <a id="link" href="#details" className="rounded-full px-4 py-2 underline text-sm">Details</a>
+              <div id="clamped" style={{ fontSize: "min(calc(infinity * 1px), 24px)", letterSpacing: "calc(pi * 1px)" }}>X</div>
+              <div id="unbounded" style={{ lineHeight: "calc(infinity * 1px)" }}>Y</div>
+            </div>
+          );
+        }
+        `,
+      );
+      const lowered = lowerJsxFile(entry, { siteRoot: dir });
+      expect(lowered.html).toContain('<meta name="viewport" content="width=device-width, initial-scale=1">');
+
+      const { page, messages } = await readPageAsync(entry, {
+        viewport: { width: 390, height: 844 },
+        siteRoot: dir,
+      });
+      const findById = (n: any, id: string): any =>
+        n?.attrs?.id === id ? n : (n?.children ?? []).map((c: any) => findById(c, id)).find(Boolean);
+
+      // Tailwind v4 rounded-full compiles to calc(infinity * 1px) and stays valid without emitting Infinitypx.
+      const avatar = findById(page.root, "avatar");
+      expect(avatar.style["border-top-left-radius"]).toBe("calc(infinity * 1px)");
+      expect(avatar.style["border-bottom-right-radius"]).toBe("calc(infinity * 1px)");
+
+      // Bounded CSS Values 4 math expressions with infinity/pi compute cleanly; unbounded ones never emit Infinitypx.
+      const clamped = findById(page.root, "clamped");
+      expect(clamped.text["font-size"]).toBe("24px");
+      expect(clamped.text["letter-spacing"]).toBe("3.1416px");
+      const unbounded = findById(page.root, "unbounded");
+      expect(unbounded.text["line-height"]).not.toContain("Infinity");
+
+      // Preflight strips vendor declarations (-webkit-text-decoration) so <a> emits zero vendor-declaration warnings.
+      const vendorWarnings = messages.list.filter((m: any) => String(m.what ?? m).includes("-webkit-text-decoration"));
+      expect(vendorWarnings).toEqual([]);
+    } finally {
+      rmSync(dir, { recursive: true, force: true });
+    }
+  });
 });

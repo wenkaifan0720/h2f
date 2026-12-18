@@ -130,7 +130,17 @@ Len? parseLen(String? v) {
   return res;
 }
 
-Len? _parseLenUncached(String v) {
+/// Parses a `border-*-radius` length component, clamping CSS Values 4 infinite
+/// lengths (such as Tailwind v4's `rounded-full` -> `calc(infinity * 1px)`) to
+/// the emitter's pill sentinel (`9999px`) for `+infinity` and `0px` for
+/// `-infinity` (CSS Backgrounds 3 corner radii are non-negative).
+Len? parseRadiusLen(String? v) {
+  final direct = parseLen(v);
+  if (direct != null || v == null || !v.toLowerCase().contains('infinity')) return direct;
+  return _parseLenUncached(v, infinitePx: 9999.0);
+}
+
+Len? _parseLenUncached(String v, {double? infinitePx}) {
   final s = _expandEnv(v.trim().toLowerCase());
   if (s.isEmpty) return null;
   if (s == 'auto' ||
@@ -170,6 +180,8 @@ Len? _parseLenUncached(String v) {
     final e = p.factor();
     if (e != null && p.done && !e.number) {
       final v = e.at(mathViewportWidth, mathViewportHeight);
+      if (v.isNaN) return null;
+      if (v.isInfinite) return infinitePx == null ? null : Len(v > 0 ? infinitePx : 0);
       return e.viewport ? Len.expr(v, e.dart()) : Len(v);
     }
     // Linear percentage calc() with * / and nested parens, e.g. calc(0.465 * (100% - 28px)).
@@ -177,7 +189,7 @@ Len? _parseLenUncached(String v) {
       final lp = _MathParser(s, percentages: true);
       final le = lp.factor();
       if (le != null && lp.done && !le.number) {
-        if (_tryLinearLen(le) case final lin?) return lin;
+        if (_tryLinearLen(le, infinitePx: infinitePx) case final lin?) return lin;
       }
     }
   }
@@ -188,7 +200,7 @@ Len? _parseLenUncached(String v) {
 /// plus `%`-free `min()`/`max()`/`clamp()` viewport subexpressions) containing
 /// `%`, `px`, `vw`, `vh` into an exact [Len]. Returns null for non-linear `%`
 /// comparisons (`min(80%, 300px)`).
-Len? _tryLinearLen(_M e) {
+Len? _tryLinearLen(_M e, {double? infinitePx}) {
   String fixedDart(({double px, double vw, double vh, String? dart}) t) {
     if (t.dart != null) return t.dart!;
     final parts = <String>[
@@ -314,6 +326,9 @@ Len? _tryLinearLen(_M e) {
 
   final r = eval(e);
   if (r == null || r.isNum) return null;
+  if (r.px.isNaN || r.share.isNaN || r.vw.isNaN || r.vh.isNaN) return null;
+  if (r.px.isInfinite) return infinitePx == null ? null : Len(r.px > 0 ? infinitePx : 0);
+  if (!r.share.isFinite || !r.vw.isFinite || !r.vh.isFinite) return null;
   if (r.dart != null) return Len.expr(r.px, r.dart, r.hasShare ? r.share : null);
   return Len(r.px, r.hasShare ? r.share : null, r.vw, r.vh);
 }
@@ -400,6 +415,8 @@ class _M {
   }
 
   static String _n(double v) {
+    if (v == double.infinity) return 'double.infinity';
+    if (v == double.negativeInfinity) return 'double.negativeInfinity';
     final r = (v * 10000).roundToDouble() / 10000;
     return r == r.roundToDouble() ? r.toInt().toString() : r.toString();
   }
@@ -478,6 +495,17 @@ class _MathParser {
     if (_at('(')) {
       final e = expr();
       return e != null && _at(')') ? e : null;
+    }
+    final c = RegExp(r'([+-]?)(infinity|pi|e)(?![a-z0-9_%\-])').matchAsPrefix(s, i);
+    if (c != null) {
+      i = c.end;
+      final sign = c[1] == '-' ? -1.0 : 1.0;
+      final base = switch (c[2]) {
+        'infinity' => double.infinity,
+        'pi' => math.pi,
+        _ => math.e,
+      };
+      return _M.num(sign * base, '');
     }
     final n = RegExp(
       r'([+-]?(?:\d+\.?\d*|\.\d+)(?:e[-+]?\d+)?)(px|[sld]?vw|[sld]?vh|[sld]?vmin|[sld]?vmax|%)?',

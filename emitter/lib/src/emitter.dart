@@ -4768,7 +4768,8 @@ class Emitter {
           _color(trackBgRaw ?? n['background-color']) ??
           (isProgress ? Call('Color', pos: [const Lit('0x33767676')]) : null);
       final trackRadiusPx =
-          parseLen(trackPart?['border-top-left-radius'] ?? n['border-top-left-radius'])?.px ?? (isProgress ? 4.0 : 0.0);
+          parseRadiusLen(trackPart?['border-top-left-radius'] ?? n['border-top-left-radius'])?.px ??
+          (isProgress ? 4.0 : 0.0);
       final cw = _bb(n, 'width', horizontal: true);
       final ch = _bb(n, 'height', horizontal: false);
       final boundedW =
@@ -11970,7 +11971,7 @@ class Emitter {
         ((parseLen(n['border-top-width'])?.px ?? 0) > 0 && (n['border-top-style'] ?? 'none') != 'none') ||
         (n['box-shadow'] ?? 'none') != 'none';
     final picture = (n['background-image'] ?? '').contains('url(');
-    final r = parseLen(n['border-top-left-radius']);
+    final r = parseRadiusLen(n['border-top-left-radius']);
     final w = parseLen(n['width']), h = parseLen(n['height']);
     final hPx = h != null && h.isPx ? h.px : null, wPx = w != null && w.isPx ? w.px : null;
     final half = r != null && ((r.share ?? 0) >= 0.5 || (r.isPx && (r.px >= 999 || (hPx != null && r.px * 2 >= hPx))));
@@ -14899,6 +14900,9 @@ class _FocusStateState extends State<_FocusState> {
         for (final (rx, to) in replacements) {
           out = out.replaceAll(rx, to);
         }
+        if (out != s && out.contains(r'${')) {
+          out = _simplifyInterpolationBraces(out);
+        }
         return out;
       }
 
@@ -17284,4 +17288,69 @@ class _Leaf {
   /// The owner of states this leaf is ([Emitter._ownedSig]): the strings
   /// that name it are the parameter.
   final String? owner;
+}
+
+final _simpleInterpIdentRx = RegExp(r'^([A-Za-z_][A-Za-z0-9_]*)\}');
+final _identContinueRx = RegExp(r'^[A-Za-z0-9_]');
+
+/// Drops redundant `${ident}` interpolation braces inside non-raw Dart string
+/// literals when a property-access identifier (e.g. `item.id`) has been renamed
+/// to a flat identifier (`id`) not followed by an identifier character.
+String _simplifyInterpolationBraces(String src) {
+  final out = StringBuffer();
+  var i = 0;
+  int? quote;
+  var raw = false;
+  while (i < src.length) {
+    final c = src.codeUnitAt(i);
+    if (quote == null) {
+      if ((c == 0x72 /* r */ ) && i + 1 < src.length) {
+        final next = src.codeUnitAt(i + 1);
+        if (next == 0x27 /* ' */ || next == 0x22 /* " */ ) {
+          out.writeCharCode(c);
+          out.writeCharCode(next);
+          quote = next;
+          raw = true;
+          i += 2;
+          continue;
+        }
+      }
+      if (c == 0x27 /* ' */ || c == 0x22 /* " */ ) {
+        quote = c;
+        raw = false;
+      }
+      out.writeCharCode(c);
+      i++;
+      continue;
+    }
+    if (!raw && c == 0x5C /* \ */ && i + 1 < src.length) {
+      out.writeCharCode(c);
+      out.writeCharCode(src.codeUnitAt(i + 1));
+      i += 2;
+      continue;
+    }
+    if (c == quote) {
+      quote = null;
+      raw = false;
+      out.writeCharCode(c);
+      i++;
+      continue;
+    }
+    if (!raw && c == 0x24 /* $ */ && i + 2 < src.length && src.codeUnitAt(i + 1) == 0x7B /* { */ ) {
+      final m = _simpleInterpIdentRx.firstMatch(src.substring(i + 2));
+      if (m != null) {
+        final afterIdx = i + 2 + m.end;
+        final followedByIdent =
+            afterIdx < src.length && _identContinueRx.hasMatch(src.substring(afterIdx, afterIdx + 1));
+        if (!followedByIdent) {
+          out.write('\$${m[1]}');
+          i = afterIdx;
+          continue;
+        }
+      }
+    }
+    out.writeCharCode(c);
+    i++;
+  }
+  return out.toString();
 }
