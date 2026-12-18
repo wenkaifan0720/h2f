@@ -47,6 +47,80 @@ FontMetrics? fontMetrics(String path) =>
 
 final _metrics = <String, FontMetrics?>{};
 
+typedef _TrackTable = ({int upem, List<double> sizes, List<int> values});
+
+final _tracking = <String, _TrackTable?>{};
+
+/// Additional horizontal tracking in CSS pixels from a font's AAT `trak`
+/// table (track `0.0`, linearly interpolated between size stops), or `0` where
+/// the font has no `trak` table. CoreText (Chrome on macOS) applies `trak`
+/// automatically (notably on `.SF NS`), whereas Skia/HarfBuzz in Flutter skips
+/// AAT tracking because it shapes without a point-size (`ptem = 0`).
+double fontTracking(String path, double size) {
+  final t = _tracking.containsKey(path) ? _tracking[path] : (_tracking[path] = _readTracking(path));
+  if (t == null || t.sizes.isEmpty || size <= 0) return 0;
+  final sizes = t.sizes, values = t.values;
+  final double units;
+  if (size <= sizes.first) {
+    units = values.first.toDouble();
+  } else if (size >= sizes.last) {
+    units = values.last.toDouble();
+  } else {
+    var i = 0;
+    while (i + 1 < sizes.length - 1 && sizes[i + 1] < size) {
+      i++;
+    }
+    final lo = sizes[i], hi = sizes[i + 1];
+    final frac = hi > lo ? (size - lo) / (hi - lo) : 0.0;
+    units = values[i] + frac * (values[i + 1] - values[i]);
+  }
+  return units == 0 ? 0 : units * size / t.upem;
+}
+
+_TrackTable? _readTracking(String path) {
+  try {
+    final b = ByteData.sublistView(File(path).readAsBytesSync());
+    var base = 0;
+    if (b.getUint32(0) == 0x74746366) base = b.getUint32(12); // 'ttcf'
+    final tables = b.getUint16(base + 4);
+    int? head, trak;
+    for (var i = 0; i < tables; i++) {
+      final rec = base + 12 + 16 * i;
+      switch (b.getUint32(rec)) {
+        case 0x68656164: // 'head'
+          head = b.getUint32(rec + 8);
+        case 0x7472616B: // 'trak'
+          trak = b.getUint32(rec + 8);
+      }
+    }
+    if (head == null || trak == null) return null;
+    final upem = b.getUint16(head + 18);
+    if (upem <= 0) return null;
+    if (b.getUint32(trak) != 0x00010000 || b.getUint16(trak + 4) != 0) return null;
+    final horizOffset = b.getUint16(trak + 6);
+    if (horizOffset == 0) return null;
+    final h = trak + horizOffset;
+    final nTracks = b.getUint16(h);
+    final nSizes = b.getUint16(h + 2);
+    final sizeTableOffset = b.getUint32(h + 4);
+    if (nTracks == 0 || nSizes == 0) return null;
+    int? valueOffset;
+    for (var i = 0; i < nTracks; i++) {
+      final entry = h + 8 + i * 8;
+      if (b.getInt32(entry) == 0) {
+        valueOffset = b.getUint16(entry + 6);
+        break;
+      }
+    }
+    if (valueOffset == null) return null;
+    final sizes = [for (var i = 0; i < nSizes; i++) b.getInt32(trak + sizeTableOffset + i * 4) / 65536.0];
+    final values = [for (var i = 0; i < nSizes; i++) b.getInt16(trak + valueOffset + i * 2)];
+    return (upem: upem, sizes: sizes, values: values);
+  } on Object {
+    return null;
+  }
+}
+
 FontMetrics? _readMetrics(String path) {
   try {
     final b = ByteData.sublistView(File(path).readAsBytesSync());

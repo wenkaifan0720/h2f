@@ -98,6 +98,14 @@ test("unavailable UI families fall through to the next installed family", () => 
   }
 });
 
+test("BlinkMacSystemFont resolves to system-ui ahead of later fallback families", () => {
+  expect(fonts('<p style="font-family: -apple-system, BlinkMacSystemFont, Arial">abc</p>')).toBe("");
+  expect(fonts('<p style="font-family: -apple-system, BlinkMacSystemFont, Arial">👋</p>')).toBe(
+    "Apple Color Emoji 1 1000",
+  );
+  expect(fonts('<p style="font-family: system-ui, Arial">abc</p>')).toBe("");
+});
+
 test("the initial family and generic fallback use the inherited CJK language", () => {
   // Secondary TTC faces need the extracted file before the reader can include them. Its diagnostic still names the face.
   const readFace = (body: string) => {
