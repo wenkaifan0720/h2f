@@ -763,11 +763,59 @@ extension _PureStates on Emitter {
           (c >= 65 && c <= 90) || (c >= 97 && c <= 122) || c == 95 || c == 36;
       bool isIdentPart(int c) => isIdentStart(c) || (c >= 48 && c <= 57);
 
-      String renameCode(String code, String oldId, String newId) {
+      const contextExtensionMembers = <String>{
+        'stateOf',
+        'state',
+        'isOn',
+        'isDark',
+        'bp',
+        'width',
+        'keyframes',
+      };
+      const intMembers = <String>{
+        'abs',
+        'bitLength',
+        'ceil',
+        'ceilToDouble',
+        'clamp',
+        'compareTo',
+        'floor',
+        'floorToDouble',
+        'gcd',
+        'hashCode',
+        'isEven',
+        'isFinite',
+        'isInfinite',
+        'isNaN',
+        'isNegative',
+        'isOdd',
+        'modInverse',
+        'modPow',
+        'remainder',
+        'round',
+        'roundToDouble',
+        'runtimeType',
+        'sign',
+        'toDouble',
+        'toInt',
+        'toRadixString',
+        'toSigned',
+        'toString',
+        'toStringAsExponential',
+        'toStringAsFixed',
+        'toStringAsPrecision',
+        'toUnsigned',
+        'truncate',
+        'truncateToDouble',
+      };
+      final contextOfRx = RegExp(r'\.(?:of|sizeOf|maybeOf)\s*$');
+
+      String renameCode(String code, String oldId, String newId, {required bool isIndexed}) {
         if (!code.contains(oldId)) return code;
         final out = StringBuffer();
         var i = 0;
         final n = code.length;
+        final isUppercaseOld = oldId.isNotEmpty && oldId.codeUnitAt(0) >= 65 && oldId.codeUnitAt(0) <= 90;
         int prevNonSpaceIdx(int pos) {
           var p = pos - 1;
           while (p >= 0 && (code.codeUnitAt(p) == 32 || code.codeUnitAt(p) == 9 || code.codeUnitAt(p) == 10 || code.codeUnitAt(p) == 13)) {
@@ -782,6 +830,19 @@ extension _PureStates on Emitter {
             p++;
           }
           return p;
+        }
+
+        String? dottedMemberAfter(int dotIdx) {
+          var k = dotIdx + 1;
+          while (k < n && (code.codeUnitAt(k) == 32 || code.codeUnitAt(k) == 9 || code.codeUnitAt(k) == 10 || code.codeUnitAt(k) == 13)) {
+            k++;
+          }
+          if (k >= n || !isIdentStart(code.codeUnitAt(k))) return null;
+          var end = k + 1;
+          while (end < n && isIdentPart(code.codeUnitAt(end))) {
+            end++;
+          }
+          return code.substring(k, end);
         }
 
         while (i < n) {
@@ -830,7 +891,7 @@ extension _PureStates on Emitter {
                   }
                   final inner = code.substring(i + 2, j - (depth == 0 ? 1 : 0));
                   out.write(r'${');
-                  out.write(renameCode(inner, oldId, newId));
+                  out.write(renameCode(inner, oldId, newId, isIndexed: isIndexed));
                   if (depth == 0) out.write('}');
                   i = j;
                   continue;
@@ -880,7 +941,21 @@ extension _PureStates on Emitter {
                       (code.codeUnitAt(prev) == 40 ||
                           code.codeUnitAt(prev) == 123 ||
                           code.codeUnitAt(prev) == 44));
-              out.write(!isProp && !isLabel ? newId : ident);
+              final isCallTarget = next < n && code.codeUnitAt(next) == 40;
+              final dotMember = next < n && code.codeUnitAt(next) == 46 ? dottedMemberAfter(next) : null;
+              final isContextExt = oldId == 'context' && dotMember != null && contextExtensionMembers.contains(dotMember);
+              final isContextOfArg =
+                  oldId == 'context' &&
+                  prev >= 0 &&
+                  code.codeUnitAt(prev) == 40 &&
+                  contextOfRx.hasMatch(code.substring(0, prev));
+              final isTypeStaticAccess =
+                  isIndexed && isUppercaseOld && dotMember != null && !intMembers.contains(dotMember);
+              out.write(
+                !isProp && !isLabel && !isCallTarget && !isContextExt && !isContextOfArg && !isTypeStaticAccess
+                    ? newId
+                    : ident,
+              );
             } else {
               out.write(ident);
             }
@@ -893,7 +968,7 @@ extension _PureStates on Emitter {
         return out.toString();
       }
 
-      X renameFreeInSubtree(X root, String oldId, String newId, Map<X, X> defSubst) {
+      X renameFreeInSubtree(X root, String oldId, String newId, Map<X, X> defSubst, {required bool isIndexed}) {
         final memo = Map<X, X>.identity();
         X visit(X x) {
           if (defSubst.containsKey(x)) return x;
@@ -918,20 +993,44 @@ extension _PureStates on Emitter {
                 paintBoundary: r.paintBoundary,
               );
             case Sel s:
-              final nf = visit(s.flag);
               final non = visit(s.on);
               final noff = visit(s.off);
-              final res = identical(nf, s.flag) && identical(non, s.on) && identical(noff, s.off)
+              final res = identical(non, s.on) && identical(noff, s.off)
                   ? s
-                  : Sel(s.attr, nf, non, noff, renames: s.renames, otherOn: s.otherOn);
+                  : Sel(s.attr, s.flag, non, noff, renames: s.renames, otherOn: s.otherOn);
               return memo[s] = res;
             case Call c:
               var changed = false;
-              final nextName = renameCode(c.name, oldId, newId);
-              if (nextName != c.name) changed = true;
+              final isHostCall =
+                  c.pos.length == 1 &&
+                  c.pos[0] is Lit &&
+                  (c.pos[0] as Lit).code == 'context' &&
+                  !c.name.startsWith('context.') &&
+                  !c.name.startsWith('styles.') &&
+                  !c.name.startsWith('tokens.');
+              var nextName = c.name;
+              if (isHostCall && (c.name.contains('[') || c.name.contains('.'))) {
+                final lastDot = c.name.lastIndexOf('.');
+                if (lastDot > 0) {
+                  final prefix = c.name.substring(0, lastDot);
+                  nextName = '${renameCode(prefix, oldId, newId, isIndexed: isIndexed)}${c.name.substring(lastDot)}';
+                } else {
+                  nextName = renameCode(c.name, oldId, newId, isIndexed: isIndexed);
+                }
+                if (nextName != c.name) changed = true;
+              }
+              final skipContextPos =
+                  isHostCall ||
+                  (oldId == 'context' &&
+                      (c.name.endsWith('.of') ||
+                          c.name.endsWith('.sizeOf') ||
+                          c.name.endsWith('.maybeOf') ||
+                          c.name.startsWith('styles.') ||
+                          c.name.startsWith('tokens.')));
               final pos = [
                 for (final p in c.pos)
                   () {
+                    if (skipContextPos && p is Lit && p.code == 'context') return p;
                     final np = visit(p);
                     if (!identical(np, p)) changed = true;
                     return np;
@@ -995,7 +1094,9 @@ extension _PureStates on Emitter {
               return memo[f] = identical(nb, f.body) ? f : Fn(f.params, nb);
             case Then t:
               final nt = visit(t.target);
-              final ns = renameCode(t.suffix, oldId, newId);
+              final ns = isIndexed && (oldId == 'width' || oldId == 'context')
+                  ? t.suffix
+                  : renameCode(t.suffix, oldId, newId, isIndexed: isIndexed);
               return memo[t] = identical(nt, t.target) && ns == t.suffix ? t : Then(nt, ns);
             case Pick p:
               var changed = false;
@@ -1009,12 +1110,11 @@ extension _PureStates on Emitter {
               ];
               return memo[p] = changed ? Pick(runs, p.tokens) : p;
             case Cond c:
-              final nt = renameCode(c.test, oldId, newId);
               final ni = visit(c.item);
-              return memo[c] = nt == c.test && identical(ni, c.item) ? c : Cond(nt, ni);
+              return memo[c] = identical(ni, c.item) ? c : Cond(c.test, ni);
             case ForX f:
               final nd = f.data == null ? null : visit(f.data!);
-              final nextCount = f.countExpr == null ? null : renameCode(f.countExpr!, oldId, newId);
+              final nextCount = f.countExpr == null ? null : renameCode(f.countExpr!, oldId, newId, isIndexed: isIndexed);
               final curB = f.countExpr != null ? f.binder : (f.count != null ? 'i' : f.binder);
               final nb = curB == oldId ? f.body : visit(f.body);
               if (identical(nd, f.data) && nextCount == f.countExpr && identical(nb, f.body)) {
@@ -1038,10 +1138,14 @@ extension _PureStates on Emitter {
               return memo[r] = changed ? RecordX(fields) : r;
             case Lit l:
               if (l.k) return l;
-              final nc = renameCode(l.code, oldId, newId);
+              final nc = renameCode(l.code, oldId, newId, isIndexed: isIndexed);
               return nc == l.code ? l : Lit(nc, k: false);
             case Param p:
-              final nn = renameCode(p.name, oldId, newId);
+              if (isIndexed) return p;
+              if (p.name.startsWith('context.') || p.name.startsWith('styles.') || p.name.startsWith('tokens.')) {
+                return p;
+              }
+              final nn = renameCode(p.name, oldId, newId, isIndexed: false);
               return nn == p.name ? p : Param(nn);
             case Tap _ || Tok _:
               return x;
@@ -1223,14 +1327,23 @@ extension _PureStates on Emitter {
                   curB.isNotEmpty && (active.contains(curB) || (curB != '_' && curB.startsWith('_')));
               if (mustRename) {
                 final stripped = curB.startsWith('_') ? curB.replaceFirst(RegExp(r'^_+'), '') : curB;
-                final baseB = stripped.isEmpty ? 'idx' : stripped;
+                final rawBase = stripped.isEmpty ? 'idx' : stripped;
+                final baseB = rawBase.codeUnitAt(0) >= 65 && rawBase.codeUnitAt(0) <= 90
+                    ? '${rawBase[0].toLowerCase()}${rawBase.substring(1)}'
+                    : rawBase;
                 var suffix = 2;
                 var newB = '$baseB$suffix';
                 while (active.contains(newB) || staticReserved.contains(newB)) {
                   suffix++;
                   newB = '$baseB$suffix';
                 }
-                final renamed = renameFreeInSubtree(f.body, curB, newB, defSubst);
+                final renamed = renameFreeInSubtree(
+                  f.body,
+                  curB,
+                  newB,
+                  defSubst,
+                  isIndexed: f.countExpr != null || f.count != null,
+                );
                 final nb = visit(renamed, {...active, newB});
                 return f.countExpr != null
                     ? ForX.indexed(newB, f.countExpr!, nb)

@@ -5321,5 +5321,172 @@ void main() {
         }
       },
     );
+
+    test(
+      'Audit #12 P2 live Flutter test: reserved loop binders (context, ValueKey, Container, width) rename only bound refs and preserve generated calls',
+      () {
+        Map<String, dynamic> makeLoopPage({
+          required bool legacy,
+          required String binder,
+        }) {
+          final key = legacy ? 'tile:hover' : 'tile:active';
+          final tile = <String, dynamic>{
+            'id': 'tile',
+            'tag': 'div',
+            if (legacy)
+              'slotLoop': {'var': binder, 'count': '3'}
+            else
+              'hostRepeat': {'collection': 'items', 'itemVar': binder, 'countExpr': '3'},
+            'style': const {'display': 'block', 'width': '100px', 'height': '24px', 'background-color': 'rgb(1, 2, 3)'},
+            'states': {
+              key: {
+                'style': {
+                  if (legacy) 'width': '120px' else 'order': '1',
+                  'background-color': 'rgb(10, 11, 12)',
+                },
+              },
+            },
+            'children': const [
+              {'text': 'Tile'},
+            ],
+          };
+          return _el(
+            'body',
+            id: 'root',
+            style: const {'display': 'block', 'width': '700px'},
+            kids: [
+              _el(
+                'div',
+                id: 'row',
+                style: const {'display': 'flex', 'flex-direction': 'row', 'column-gap': '1%'},
+                kids: [
+                  tile,
+                  _el('div', id: 'sep', style: const {'display': 'block', 'width': '50px', 'height': '24px'}, kids: ['Sep']),
+                ],
+              ),
+            ],
+          );
+        }
+
+        final tmp = Directory.systemTemp.createTempSync('h2f_wave3_audit12_');
+        try {
+          writePackage(
+            [
+              _makePage(
+                makeLoopPage(legacy: true, binder: 'context'),
+                id: 'legacy_context_var',
+                stateIndex: const {'tile:hover': ['tile']},
+              ),
+              _makePage(
+                makeLoopPage(legacy: false, binder: 'ValueKey'),
+                id: 'host_value_key_var',
+                stateIndex: const {'tile:active': ['tile']},
+              ),
+              _makePage(
+                makeLoopPage(legacy: false, binder: 'Container'),
+                id: 'host_container_var',
+                stateIndex: const {'tile:active': ['tile']},
+              ),
+              _makePage(
+                makeLoopPage(legacy: true, binder: 'width'),
+                id: 'legacy_width_var',
+                stateIndex: const {'tile:hover': ['tile']},
+              ),
+            ],
+            tmp.path,
+            name: 'h2f_wave3_audit12',
+            options: const Options(plain: true, states: true, foldRepeats: true, splitStyles: true),
+          );
+
+          final legacySrc = File('${tmp.path}/lib/src/legacy_context_var.dart').readAsStringSync();
+          final hostSrc = File('${tmp.path}/lib/src/host_value_key_var.dart').readAsStringSync();
+          expect(legacySrc, isNot(contains('context2.stateOf')));
+          expect(hostSrc, isNot(contains('ValueKey2(')));
+          expect(hostSrc, contains('ValueKey('));
+
+          final pubGet = Process.runSync('flutter', ['pub', 'get'], workingDirectory: tmp.path);
+          expect(pubGet.exitCode, 0, reason: 'flutter pub get failed:\n${pubGet.stdout}\n${pubGet.stderr}');
+
+          final analyzeRes = Process.runSync(
+            'flutter',
+            ['analyze', '--fatal-infos', '--fatal-warnings'],
+            workingDirectory: tmp.path,
+          );
+          expect(analyzeRes.exitCode, 0, reason: 'flutter analyze failed:\n${analyzeRes.stdout}\n${analyzeRes.stderr}');
+
+          final testDir = Directory('${tmp.path}/test')..createSync(recursive: true);
+          File('${testDir.path}/audit12_runtime_test.dart').writeAsStringSync('''
+import 'dart:ui';
+import 'package:flutter/material.dart';
+import 'package:flutter_test/flutter_test.dart';
+import 'package:h2f_wave3_audit12/h2f_wave3_audit12.dart';
+
+void main() {
+  for (final (name, page) in screens) {
+    testWidgets('Audit #12 mounts \$name with 3 tiles', (tester) async {
+      tester.view.physicalSize = const Size(700, 400);
+      tester.view.devicePixelRatio = 1.0;
+      addTearDown(tester.view.reset);
+
+      await tester.pumpWidget(MaterialApp(home: Scaffold(body: page)));
+      await tester.pumpAndSettle();
+      expect(find.text('Tile'), findsNWidgets(3));
+      expect(tester.takeException(), isNull);
+    });
+  }
+
+  testWidgets('Audit #12 legacy context var hover expands only hovered tile width', (tester) async {
+    tester.view.physicalSize = const Size(700, 400);
+    tester.view.devicePixelRatio = 1.0;
+    addTearDown(tester.view.reset);
+
+    await tester.pumpWidget(const MaterialApp(home: Scaffold(body: LegacyContextVar())));
+    await tester.pumpAndSettle();
+
+    final mouse = await tester.createGesture(kind: PointerDeviceKind.mouse);
+    await mouse.addPointer(location: const Offset(600, 300));
+    addTearDown(mouse.removePointer);
+
+    final tile0 = find.ancestor(of: find.text('Tile').at(0), matching: find.byType(ColoredBox)).first;
+    final tile1 = find.ancestor(of: find.text('Tile').at(1), matching: find.byType(ColoredBox)).first;
+    expect(tester.getSize(tile0).width, 100.0);
+    expect(tester.getSize(tile1).width, 100.0);
+
+    await mouse.moveTo(tester.getCenter(tile0));
+    await tester.pumpAndSettle();
+    expect(tester.getSize(tile0).width, 120.0);
+    expect(tester.getSize(tile1).width, 100.0);
+  });
+
+  testWidgets('Audit #12 host ValueKey var active reorders pressed tile past Sep and returns on release', (tester) async {
+    tester.view.physicalSize = const Size(700, 400);
+    tester.view.devicePixelRatio = 1.0;
+    addTearDown(tester.view.reset);
+
+    await tester.pumpWidget(const MaterialApp(home: Scaffold(body: HostValueKeyVar())));
+    await tester.pumpAndSettle();
+
+    final sepX = tester.getTopLeft(find.text('Sep')).dx;
+    expect(tester.getTopLeft(find.text('Tile').at(0)).dx, lessThan(sepX));
+
+    final g = await tester.startGesture(tester.getCenter(find.text('Tile').at(0)));
+    await tester.pumpAndSettle();
+    expect(find.text('Tile'), findsNWidgets(3));
+    expect(tester.getTopLeft(find.text('Tile').at(2)).dx, greaterThan(tester.getTopLeft(find.text('Sep')).dx));
+
+    await g.up();
+    await tester.pumpAndSettle();
+    expect(tester.getTopLeft(find.text('Tile').at(2)).dx, lessThan(tester.getTopLeft(find.text('Sep')).dx));
+  });
+}
+''');
+
+          final testRes = Process.runSync('flutter', ['test', 'test/audit12_runtime_test.dart'], workingDirectory: tmp.path);
+          expect(testRes.exitCode, 0, reason: 'flutter test failed:\n${testRes.stdout}\n${testRes.stderr}');
+        } finally {
+          if (tmp.existsSync()) tmp.deleteSync(recursive: true);
+        }
+      },
+    );
   });
 }
