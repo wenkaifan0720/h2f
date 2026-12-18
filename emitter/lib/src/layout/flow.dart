@@ -68,25 +68,52 @@ extension _Flow on Emitter {
     });
   }
 
+  int _domOrderOf(Kid k) {
+    var map = _domOrder;
+    if (map == null) {
+      map = Map<Kid, int>.identity();
+      var next = 0;
+      void walk(Node node) {
+        map![node] = next++;
+        for (final c in node.kids) {
+          if (c is Node) {
+            walk(c);
+          } else {
+            map[c] = next++;
+          }
+        }
+      }
+
+      walk(page.root);
+      _domOrder = map;
+    }
+    return map[k] ?? -1;
+  }
+
   /// Like [_inFlow], returning each visible item paired with its `(cssOrder, docIndex)`
-  /// where `docIndex` counts all non-abs/non-sr elements before `display: none` filtering
-  /// so document positions stay invariant when siblings toggle `display: none`.
+  /// where `docIndex` is the variant-invariant DOM pre-order index in [page.root]
+  /// so document positions stay invariant when siblings toggle `display: none` or
+  /// `display: contents`.
   List<(Kid, int, int)> _inFlowOrdered(Node n) {
     final entries = <(Kid, int, int)>[];
-    var doc = 0;
+    var fallback = 1000000;
+    int docOf(Kid k) {
+      final d = _domOrderOf(k);
+      return d >= 0 ? d : fallback++;
+    }
+
     void collect(Node parent) {
       for (final k in parent.kids) {
         if (k is Run) {
-          entries.add((k, 0, doc++));
+          entries.add((k, 0, docOf(k)));
         } else if (k is Node && !_isAbs(k) && !_isSrHiddenInput(k)) {
           if (identical(k, _hoistedLegend)) continue;
           final d = _display(k);
           if (d == 'contents') {
             collect(k);
           } else {
-            final idx = doc++;
             if (d == 'none') continue;
-            entries.add((k, int.tryParse(k['order'] ?? '') ?? 0, idx));
+            entries.add((k, int.tryParse(k['order'] ?? '') ?? 0, docOf(k)));
           }
         }
       }

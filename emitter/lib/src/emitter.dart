@@ -505,6 +505,9 @@ class Emitter {
   /// in-page `#fragment` tracking even when `options.webLinks` is false.
   late final bool _hasTargetPseudo = page.stateIndex.keys.any((k) => k.contains(':target'));
 
+  /// Variant-invariant DOM pre-order index for every [Kid] in [page.root].
+  Map<Kid, int>? _domOrder;
+
   /// Element ids whose interactive states change `order` or `z-index`.
   late final Set<String> _stateReorderIds = {
     for (final n in page.elements)
@@ -12240,7 +12243,7 @@ class Emitter {
         return attachKeyToWidget(x, keyExpr);
       }
 
-      final keyMeta = <String, (int, int, int, String)>{};
+      final keyMeta = <String, (int, int, int, String, bool)>{};
       List<(String, X)> ordKeyList(ListX l, {bool record = false}) {
         final seen = <String, int>{};
         final occs = <String, int>{};
@@ -12250,11 +12253,12 @@ class Emitter {
             () {
               final x = l.items[j];
               final (ord, doc) = fo[j];
+              final hasId = _idOf(x) != null;
               final bk = baseItemKey(x, seen);
               final raw = '$bk@ord:$ord:$doc';
               final occ = occs[raw] = (occs[raw] ?? 0) + 1;
               final key = occ == 1 ? raw : '$raw#$occ';
-              if (record) keyMeta[key] = (ord, doc, occ, bk);
+              if (record) keyMeta[key] = (ord, doc, occ, bk, hasId);
               return (key, x);
             }(),
         ];
@@ -12290,9 +12294,15 @@ class Emitter {
         });
 
       final bucketsByItem = <String, List<String>>{};
+      final itemOfKey = <String, String>{};
+      final itemKeySlot = <String, int>{};
       for (final k in sortedKeys) {
         final m = keyMeta[k]!;
-        (bucketsByItem['${m.$4}@${m.$2}'] ??= <String>[]).add(k);
+        final occSuffix = m.$3 == 1 ? '' : '#${m.$3}';
+        final itemId = m.$5 ? '${m.$4}$occSuffix' : '${m.$4}@${m.$2}$occSuffix';
+        itemOfKey[k] = itemId;
+        itemKeySlot.putIfAbsent(itemId, () => itemKeySlot.length);
+        (bucketsByItem[itemId] ??= <String>[]).add(k);
       }
       final anyReorderingItem = bucketsByItem.values.any((b) => b.length > 1);
       final bucketGuard = <String, String>{};
@@ -12369,10 +12379,15 @@ class Emitter {
 
       final outItems = <X>[];
       final outOrders = <(int, int)>[];
-      final keyListItems = _variants != null && anyReorderingItem && hoverReorderedItems.isEmpty;
       for (final k in sortedKeys) {
         final m = keyMeta[k]!;
-        final shouldKey = keyListItems;
+        final itemId = itemOfKey[k]!;
+        final keySlot = itemKeySlot[itemId]!;
+        final shouldKey =
+            _variants != null &&
+            anyReorderingItem &&
+            !hoverReorderedItems.contains(itemId) &&
+            (hoverReorderedItems.isEmpty || bucketsByItem[itemId]!.length > 1);
         if (bucketGuard.containsKey(k)) {
           final guard = bucketGuard[k]!;
           if (guard == 'false') continue;
@@ -12385,7 +12400,7 @@ class Emitter {
               },
           ];
           var merged = _merge(innerVals);
-          if (shouldKey) merged = attachSiblingKey(merged, m.$2);
+          if (shouldKey) merged = attachSiblingKey(merged, keySlot);
           if (guard == 'true') {
             outItems.add(merged);
           } else if (merged case final Cond inner) {
@@ -12398,7 +12413,7 @@ class Emitter {
         }
         final vals = [for (final byK in ordByKey) byK[k]];
         var merged = _merge(vals);
-        if (shouldKey) merged = attachSiblingKey(merged, m.$2);
+        if (shouldKey) merged = attachSiblingKey(merged, keySlot);
         final on = [for (final v in vals) v != null];
         if (on.every((v) => v)) {
           outItems.add(merged);
@@ -17022,7 +17037,11 @@ class _FocusStateState extends State<_FocusState> {
       }
     }
 
-    final reserved = <String>{for (final d in _defs) d.name, screenClass};
+    final reserved = <String>{
+      for (final d in _defs) ...[d.name, if (d.isStateful) '${d.name}State'],
+      screenClass,
+      '_${screenClass}State',
+    };
     final canInteract = !reserved.contains('_Interact') && !reserved.contains('_InteractState');
     final canFocusWithin = !reserved.contains('_FocusWithin') && !reserved.contains('_FocusWithinState');
     final canFocusState = !reserved.contains('_FocusState') && !reserved.contains('_FocusStateState');

@@ -4718,7 +4718,11 @@ void main() {
       final cardRect = tester.getRect(
         find.ancestor(
           of: find.text('HeldBtn').at(idx),
-          matching: find.byWidgetPredicate((w) => w is Container && w.color == const Color(0xFF010203)),
+          matching: find.byWidgetPredicate(
+            (w) =>
+                (w is Container && w.color == const Color(0xFF010203)) ||
+                (w is ColoredBox && w.color == const Color(0xFF010203)),
+          ),
         ).first,
       );
       final g = await tester.startGesture(Offset(cardRect.left + 95, cardRect.top + 25));
@@ -4846,5 +4850,476 @@ void main() {
         if (tmp.existsSync()) tmp.deleteSync(recursive: true);
       }
     });
+
+    test(
+      'Audit #11 P1s & P2 live Flutter test: display:contents key/guard stability, press/hover release across unkeyed/gone/layout flips, held focus beside hover sibling, and helper State name collision',
+      () {
+        // 1. P1 #1: .wrap:focus-within .pre { display: contents } + .tile:active { order: 1 }
+        final comboPre = _el(
+          'div',
+          id: 'pre',
+          style: const {'display': 'block'},
+          states: const {
+            'wrap:focus-within': {
+              'style': {'display': 'contents'},
+            },
+          },
+          kids: [
+            _el('div', id: 'a', style: const {'display': 'block'}, kids: ['A']),
+            _el('div', id: 'b', style: const {'display': 'block'}, kids: ['B']),
+          ],
+        );
+        final comboBody = _el(
+          'body',
+          id: 'root',
+          style: const {'display': 'block', 'width': '700px'},
+          kids: [
+            _el(
+              'div',
+              id: 'wrap',
+              style: const {'display': 'block'},
+              kids: [
+                _el(
+                  'button',
+                  id: 'anchor',
+                  style: const {'display': 'block', 'width': '100px', 'height': '24px', 'background-color': 'rgb(10, 20, 30)'},
+                  states: const {
+                    'anchor:focus': {
+                      'style': {'background-color': 'rgb(0, 51, 102)'},
+                    },
+                  },
+                  kids: ['Anchor'],
+                ),
+                _el(
+                  'div',
+                  id: 'row',
+                  style: const {'display': 'flex', 'flex-direction': 'row', 'column-gap': '1%'},
+                  kids: [
+                    comboPre,
+                    _el(
+                      'button',
+                      id: 'tile',
+                      style: const {'display': 'block', 'width': '100px', 'height': '30px', 'background-color': 'rgb(1, 2, 3)'},
+                      states: const {
+                        'tile:active': {
+                          'style': {'order': '1', 'background-color': 'rgb(10, 11, 12)'},
+                        },
+                      },
+                      kids: ['PressTile'],
+                    ),
+                    _el('div', id: 'sep', style: const {'display': 'block'}, kids: ['S']),
+                  ],
+                ),
+              ],
+            ),
+          ],
+        );
+
+        // 2. P1 #2a: mix (press order + sibling hover order), mixhot (same button active + hover order),
+        //    gone (press hides button), stretch (press flips row to column).
+        Map<String, dynamic> makePressLifecycleBody({
+          required Map<String, dynamic> tileStates,
+          Map<String, dynamic> rowStates = const {},
+          Map<String, dynamic> extraStates = const {},
+        }) => _el(
+          'body',
+          id: 'root',
+          style: const {'display': 'block', 'width': '700px'},
+          kids: [
+            _el(
+              'div',
+              id: 'row',
+              style: const {'display': 'flex', 'flex-direction': 'row', 'column-gap': '1%'},
+              states: rowStates,
+              kids: [
+                _el(
+                  'div',
+                  id: 'pre',
+                  style: const {'display': 'block'},
+                  kids: [
+                    _el('div', id: 'a', style: const {'display': 'block'}, kids: ['A']),
+                    _el('div', id: 'b', style: const {'display': 'block'}, kids: ['B']),
+                  ],
+                ),
+                _el(
+                  'button',
+                  id: 'tile',
+                  style: const {'display': 'block', 'width': '100px', 'height': '30px', 'background-color': 'rgb(1, 2, 3)'},
+                  states: tileStates,
+                  kids: ['PressTile'],
+                ),
+                _el('div', id: 'sep', style: const {'display': 'block'}, kids: ['S']),
+                _el(
+                  'div',
+                  id: 'extra',
+                  style: const {'display': 'block', 'width': '40px', 'height': '30px'},
+                  states: extraStates,
+                  kids: ['H'],
+                ),
+              ],
+            ),
+          ],
+        );
+
+        final mixBody = makePressLifecycleBody(
+          tileStates: const {
+            'tile:active': {
+              'style': {'order': '1', 'background-color': 'rgb(10, 11, 12)'},
+            },
+          },
+          extraStates: const {
+            'extra:hover': {
+              'style': {'order': '-1'},
+            },
+          },
+        );
+        final mixHotBody = makePressLifecycleBody(
+          tileStates: const {
+            'tile:active': {
+              'style': {'order': '1', 'background-color': 'rgb(10, 11, 12)'},
+            },
+            'tile:hover': {
+              'style': {'order': '-1'},
+            },
+          },
+        );
+        final goneBody = makePressLifecycleBody(
+          tileStates: const {
+            'tile:active': {
+              'style': {'order': '1', 'display': 'none'},
+            },
+          },
+        );
+        final stretchBody = makePressLifecycleBody(
+          tileStates: const {
+            'tile:active': {
+              'style': {'order': '1', 'background-color': 'rgb(10, 11, 12)'},
+            },
+          },
+          rowStates: const {
+            'row:active': {
+              'style': {'flex-direction': 'column'},
+            },
+          },
+        );
+
+        // 3. P1 #2b: HeldCard + hover-reordering sibling H preserves primary focus on press reorder.
+        final heldWithHoverBody = _el(
+          'body',
+          id: 'root',
+          style: const {'display': 'block', 'width': '700px'},
+          kids: [
+            _el(
+              'div',
+              id: 'row',
+              style: const {'display': 'flex', 'flex-direction': 'row', 'column-gap': '1%'},
+              kids: [
+                {
+                  'id': 'card',
+                  'tag': 'div',
+                  'slotLoop': const {'var': 'i', 'count': '2'},
+                  'style': const {
+                    'display': 'flex',
+                    'flex-direction': 'column',
+                    'width': '120px',
+                    'height': '60px',
+                    'background-color': 'rgb(1, 2, 3)',
+                  },
+                  'states': const {
+                    'card:active': {
+                      'style': {'order': '1', 'background-color': 'rgb(10, 11, 12)'},
+                    },
+                  },
+                  'children': [
+                    _el(
+                      'button',
+                      id: 'btn',
+                      style: const {
+                        'display': 'block',
+                        'width': '80px',
+                        'height': '24px',
+                        'background-color': 'rgb(20, 21, 22)',
+                      },
+                      states: const {
+                        'btn:focus': {
+                          'style': {'background-color': 'rgb(30, 31, 32)'},
+                        },
+                        'btn:focus-visible': {
+                          'style': {
+                            'border-top-width': '2px',
+                            'border-top-style': 'solid',
+                            'border-top-color': 'rgb(0, 100, 255)',
+                          },
+                        },
+                      },
+                      kids: ['HeldBtn'],
+                    ),
+                  ],
+                },
+                _el('div', id: 'sep', style: const {'display': 'block', 'width': '20px', 'height': '60px'}, kids: ['S']),
+                _el(
+                  'div',
+                  id: 'extra',
+                  style: const {'display': 'block', 'width': '40px', 'height': '30px'},
+                  states: const {
+                    'extra:hover': {
+                      'style': {'order': '-1'},
+                    },
+                  },
+                  kids: ['H'],
+                ),
+              ],
+            ),
+          ],
+        );
+
+        final tmp = Directory.systemTemp.createTempSync('h2f_wave3_audit11_');
+        try {
+          writePackage(
+            [
+              _makePage(
+                comboBody,
+                id: 'combo_contents',
+                stateIndex: const {
+                  'anchor:focus': ['anchor'],
+                  'wrap:focus-within': ['pre'],
+                  'tile:active': ['tile'],
+                },
+              ),
+              _makePage(
+                mixBody,
+                id: 'local_press_region',
+                stateIndex: const {
+                  'tile:active': ['tile'],
+                  'extra:hover': ['extra'],
+                },
+              ),
+              _makePage(
+                mixBody,
+                id: 'local_hover_region',
+                stateIndex: const {
+                  'tile:active': ['tile'],
+                  'extra:hover': ['extra'],
+                },
+              ),
+              _makePage(
+                mixHotBody,
+                id: 'mix_hot',
+                stateIndex: const {
+                  'tile:active': ['tile'],
+                  'tile:hover': ['tile'],
+                },
+              ),
+              _makePage(
+                goneBody,
+                id: 'gone_press',
+                stateIndex: const {'tile:active': ['tile']},
+              ),
+              _makePage(
+                stretchBody,
+                id: 'stretch_press',
+                stateIndex: const {
+                  'tile:active': ['tile'],
+                  'row:active': ['row'],
+                },
+              ),
+              _makePage(
+                heldWithHoverBody,
+                id: 'held_with_hover',
+                stateIndex: const {
+                  'card:active': ['card'],
+                  'btn:focus': ['btn'],
+                  'btn:focus-visible': ['btn'],
+                  'extra:hover': ['extra'],
+                },
+              ),
+            ],
+            tmp.path,
+            name: 'h2f_wave3_audit11',
+            options: const Options(plain: true, states: true, foldRepeats: true, splitStyles: true),
+          );
+
+          final pubGet = Process.runSync('flutter', ['pub', 'get'], workingDirectory: tmp.path);
+          expect(pubGet.exitCode, 0, reason: 'flutter pub get failed:\n${pubGet.stdout}\n${pubGet.stderr}');
+
+          final analyzeRes = Process.runSync(
+            'flutter',
+            ['analyze', '--fatal-infos', '--fatal-warnings'],
+            workingDirectory: tmp.path,
+          );
+          expect(analyzeRes.exitCode, 0, reason: 'flutter analyze failed:\n${analyzeRes.stdout}\n${analyzeRes.stderr}');
+
+          final testDir = Directory('${tmp.path}/test')..createSync(recursive: true);
+          File('${testDir.path}/audit11_runtime_test.dart').writeAsStringSync('''
+import 'dart:ui';
+import 'package:flutter/material.dart';
+import 'package:flutter_test/flutter_test.dart';
+import 'package:h2f_wave3_audit11/h2f_wave3_audit11.dart';
+
+void main() {
+  testWidgets('Audit #11 P1 #1 focus-within display:contents + press order never duplicates keys or tiles', (tester) async {
+    tester.view.physicalSize = const Size(700, 400);
+    tester.view.devicePixelRatio = 1.0;
+    addTearDown(tester.view.reset);
+
+    await tester.pumpWidget(
+      const MaterialApp(
+        home: Scaffold(
+          body: FocusScope(autofocus: true, child: ComboContents()),
+        ),
+      ),
+    );
+    await tester.pumpAndSettle();
+
+    final anchor = find.text('Anchor');
+    final tile = find.text('PressTile');
+    Focus.of(tester.element(anchor)).requestFocus();
+    await tester.pumpAndSettle();
+    expect(Focus.of(tester.element(anchor)).hasPrimaryFocus, isTrue);
+    expect(tile, findsOneWidget);
+
+    final g = await tester.startGesture(tester.getCenter(tile));
+    await tester.pump();
+    expect(tester.takeException(), isNull);
+    expect(tile, findsOneWidget);
+    expect(tester.getTopLeft(tile).dx, greaterThan(tester.getTopLeft(find.text('S')).dx));
+
+    await g.up();
+    await tester.pumpAndSettle();
+    expect(tile, findsOneWidget);
+    expect(tester.getTopLeft(tile).dx, lessThan(tester.getTopLeft(find.text('S')).dx));
+  });
+
+  final lifecycleScreens = <(String, Widget)>[
+    ('mix', const LocalPressRegion()),
+    ('mixhot', const MixHot()),
+    ('gone', const GonePress()),
+    ('stretch', const StretchPress()),
+  ];
+  for (final (name, page) in lifecycleScreens) {
+    for (final cancel in [false, true]) {
+      testWidgets('Audit #11 P1 #2a \$name press release (cancel=\$cancel) resets press state and cleans routes on unmount', (tester) async {
+        tester.view.physicalSize = const Size(700, 400);
+        tester.view.devicePixelRatio = 1.0;
+        addTearDown(tester.view.reset);
+
+        await tester.pumpWidget(MaterialApp(home: Scaffold(body: page)));
+        await tester.pumpAndSettle();
+
+        final router = WidgetsBinding.instance.pointerRouter;
+        final routesBefore = router.debugGlobalRouteCount;
+        final tile = find.text('PressTile');
+        final restX = tester.getTopLeft(tile).dx;
+
+        final g = await tester.startGesture(tester.getCenter(tile));
+        await tester.pumpAndSettle();
+        if (cancel) {
+          await g.cancel();
+        } else {
+          await g.up();
+        }
+        await tester.pumpAndSettle();
+        expect(tile, findsOneWidget);
+        expect(tester.getTopLeft(tile).dx, restX, reason: '\$name cancel=\$cancel stuck after release');
+        expect(router.debugGlobalRouteCount, routesBefore);
+
+        // Press then unmount entire screen -> global routes cleaned & late up/cancel does not throw.
+        final g2 = await tester.startGesture(tester.getCenter(tile));
+        await tester.pumpAndSettle();
+        await tester.pumpWidget(const SizedBox());
+        await tester.pumpAndSettle();
+        expect(router.debugGlobalRouteCount, routesBefore);
+        if (cancel) {
+          await g2.cancel();
+        } else {
+          await g2.up();
+        }
+        await tester.pumpAndSettle();
+        expect(tester.takeException(), isNull);
+      });
+    }
+  }
+
+  testWidgets('Audit #11 P1 #2a sibling hover-reorder returns to rest when mouse moves away', (tester) async {
+    tester.view.physicalSize = const Size(700, 400);
+    tester.view.devicePixelRatio = 1.0;
+    addTearDown(tester.view.reset);
+
+    await tester.pumpWidget(const MaterialApp(home: Scaffold(body: LocalHoverRegion())));
+    await tester.pumpAndSettle();
+
+    final h = find.text('H');
+    final restX = tester.getTopLeft(h).dx;
+    final mouse = await tester.createGesture(kind: PointerDeviceKind.mouse);
+    await mouse.addPointer(location: const Offset(600, 300));
+    addTearDown(mouse.removePointer);
+
+    await mouse.moveTo(tester.getCenter(h));
+    await tester.pumpAndSettle();
+    expect(tester.getTopLeft(h).dx, lessThan(restX));
+
+    await mouse.moveTo(const Offset(600, 300));
+    await tester.pumpAndSettle();
+    expect(tester.getTopLeft(h).dx, restX);
+    expect(tester.takeException(), isNull);
+  });
+
+  for (final idx in [0, 1]) {
+    testWidgets('Audit #11 P1 #2b HeldWithHover card \$idx keeps child primary focus beside hover-reordering sibling H', (tester) async {
+      FocusManager.instance.highlightStrategy = FocusHighlightStrategy.alwaysTraditional;
+      addTearDown(() => FocusManager.instance.highlightStrategy = FocusHighlightStrategy.automatic);
+      tester.view.physicalSize = const Size(700, 400);
+      tester.view.devicePixelRatio = 1.0;
+      addTearDown(tester.view.reset);
+
+      await tester.pumpWidget(
+        const MaterialApp(
+          home: Scaffold(
+            body: FocusScope(autofocus: true, child: HeldWithHover()),
+          ),
+        ),
+      );
+      await tester.pumpAndSettle();
+
+      FocusNode btnNode(int i) => Focus.of(tester.element(find.text('HeldBtn').at(i)));
+      btnNode(idx).requestFocus();
+      await tester.pumpAndSettle();
+      expect([for (var i = 0; i < 2; i++) if (btnNode(i).hasPrimaryFocus) i], [idx]);
+
+      final cardRect = tester.getRect(
+        find.ancestor(
+          of: find.text('HeldBtn').at(idx),
+          matching: find.byWidgetPredicate(
+            (w) =>
+                (w is Container && w.color == const Color(0xFF010203)) ||
+                (w is ColoredBox && w.color == const Color(0xFF010203)),
+          ),
+        ).first,
+      );
+      final g = await tester.startGesture(Offset(cardRect.left + 95, cardRect.top + 25));
+      await tester.pumpAndSettle();
+
+      final sX = tester.getTopLeft(find.text('S')).dx;
+      final after = [for (var i = 0; i < 2; i++) if (tester.getTopLeft(find.text('HeldBtn').at(i)).dx > sX) i];
+      final focused = [for (var i = 0; i < 2; i++) if (btnNode(i).hasPrimaryFocus) i];
+      expect(after, [1]);
+      expect(focused, [1], reason: 'HeldBtn on pressed card moved past S beside hover sibling H must keep primary focus');
+
+      await g.up();
+      await tester.pumpAndSettle();
+      expect([for (var i = 0; i < 2; i++) if (btnNode(i).hasPrimaryFocus) i], [idx]);
+      expect(tester.takeException(), isNull);
+    });
+  }
+}
+''');
+
+          final testRes = Process.runSync('flutter', ['test', 'test/audit11_runtime_test.dart'], workingDirectory: tmp.path);
+          expect(testRes.exitCode, 0, reason: 'flutter test failed:\n${testRes.stdout}\n${testRes.stderr}');
+        } finally {
+          if (tmp.existsSync()) tmp.deleteSync(recursive: true);
+        }
+      },
+    );
   });
 }

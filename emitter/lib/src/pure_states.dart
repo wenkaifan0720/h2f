@@ -2736,7 +2736,9 @@ extension _PureStates on Emitter {
     var emittedLocalNotifier = false;
     var emittedLocalHover = false;
     var emittedLocalHoverCursor = false;
+    var emittedLocalHoverNotifier = false;
     var emittedLocalPress = false;
+    var emittedLocalPressNotifier = false;
     var emittedSetHover = false;
     var emittedSetHoverCursor = false;
     var emittedSetPress = false;
@@ -3463,12 +3465,28 @@ extension _PureStates on Emitter {
       scopeClass,
       ...loopBinders,
     });
-    final localNotifierClass = helperNames.claim('_LocalNotifier');
-    final localHoverClass = helperNames.claim('_LocalHoverRegion');
-    final localPressClass = helperNames.claim('_LocalPressRegion');
-    final setHoverClass = helperNames.claim('_SetHoverRegion');
-    final setPressClass = helperNames.claim('_SetPressRegion');
-    final setFocusClass = helperNames.claim('_SetFocusRegion');
+    String claimStatefulHelper(String base) {
+      if (!helperNames.contains(base) && !helperNames.contains('${base}State')) {
+        helperNames.claim(base);
+        helperNames.claim('${base}State');
+        return base;
+      }
+      for (var n = 2; ; n++) {
+        final cand = '$base$n';
+        if (!helperNames.contains(cand) && !helperNames.contains('${cand}State')) {
+          helperNames.claim(cand);
+          helperNames.claim('${cand}State');
+          return cand;
+        }
+      }
+    }
+
+    final localNotifierClass = claimStatefulHelper('_LocalNotifier');
+    final localHoverClass = claimStatefulHelper('_LocalHoverRegion');
+    final localPressClass = claimStatefulHelper('_LocalPressRegion');
+    final setHoverClass = claimStatefulHelper('_SetHoverRegion');
+    final setPressClass = claimStatefulHelper('_SetPressRegion');
+    final setFocusClass = claimStatefulHelper('_SetFocusRegion');
     final defNames = {for (final d in _defs) d.name};
 
     String setBoolSetExpr(String nf, String keyExpr, String tmpVar, String rhs, bool initialBool) {
@@ -4509,10 +4527,12 @@ extension _PureStates on Emitter {
                   );
                 } else {
                   emittedLocalPress = true;
+                  emittedLocalPressNotifier = true;
                   final p = freshCbParam('isPressed');
                   out = Call(
                     localPressClass,
                     named: {
+                      'notifier': Lit(nf, k: false),
                       'onChanged': Fn(p, Lit(setBoolSetExpr(nf, bs.keyExpr, bs.tmpVar, p, bs.initialBool), k: false)),
                       'child': out,
                     },
@@ -4521,10 +4541,12 @@ extension _PureStates on Emitter {
                 }
               } else if (activeLoopNotifiers[(owner, 'active')] case final ln?) {
                 emittedLocalPress = true;
+                emittedLocalPressNotifier = true;
                 final p = freshCbParam('isPressed');
                 out = Call(
                   localPressClass,
                   named: {
+                    'notifier': Lit(ln.varName, k: false),
                     'onChanged': Fn(p, Lit('${ln.varName}.value = $p', k: false)),
                     'child': out,
                   },
@@ -4543,10 +4565,12 @@ extension _PureStates on Emitter {
                 }
                 if (nf != null) {
                   emittedLocalPress = true;
+                  emittedLocalPressNotifier = true;
                   final p = freshCbParam('isPressed');
                   out = Call(
                     localPressClass,
                     named: {
+                      'notifier': Lit(nf, k: false),
                       'onChanged': Fn(p, Lit('$nf.value = $p', k: false)),
                       'child': out,
                     },
@@ -4591,11 +4615,13 @@ extension _PureStates on Emitter {
                   );
                 } else {
                   emittedLocalHover = true;
+                  emittedLocalHoverNotifier = true;
                   if (cursor != null) emittedLocalHoverCursor = true;
                   final p = freshCbParam('isHovered');
                   out = Call(
                     localHoverClass,
                     named: {
+                      'notifier': Lit(nf, k: false),
                       'onChanged': Fn(p, Lit(setBoolSetExpr(nf, bs.keyExpr, bs.tmpVar, p, bs.initialBool), k: false)),
                       if (cursor != null) 'cursor': cursor,
                       'child': out,
@@ -4606,11 +4632,13 @@ extension _PureStates on Emitter {
               } else if (hasHover && activeLoopNotifiers[(owner, 'hover')] != null) {
                 final ln = activeLoopNotifiers[(owner, 'hover')]!;
                 emittedLocalHover = true;
+                emittedLocalHoverNotifier = true;
                 if (cursor != null) emittedLocalHoverCursor = true;
                 final p = freshCbParam('isHovered');
                 out = Call(
                   localHoverClass,
                   named: {
+                    'notifier': Lit(ln.varName, k: false),
                     'onChanged': Fn(p, Lit('${ln.varName}.value = $p', k: false)),
                     if (cursor != null) 'cursor': cursor,
                     'child': out,
@@ -4632,11 +4660,13 @@ extension _PureStates on Emitter {
                 }
                 if (nf != null) {
                   emittedLocalHover = true;
+                  emittedLocalHoverNotifier = true;
                   if (cursor != null) emittedLocalHoverCursor = true;
                   final p = freshCbParam('isHovered');
                   out = Call(
                     localHoverClass,
                     named: {
+                      'notifier': Lit(nf, k: false),
                       'onChanged': Fn(p, Lit('$nf.value = $p', k: false)),
                       if (cursor != null) 'cursor': cursor,
                       'child': out,
@@ -5647,10 +5677,18 @@ extension _PureStates on Emitter {
         ];
         final ctrlDispose = <String>[
           for (final s in groupSlots.values) '    ${s.fieldName}.dispose();',
-          for (final s in boolSlots.values) '    ${s.fieldName}.dispose();',
+          for (final e in boolSlots.entries) ...[
+            if (emittedLocalHoverNotifier && e.key.$2 == 'hover') '    $localHoverClass.cancel(${e.value.fieldName});',
+            if (emittedLocalPressNotifier && e.key.$2 == 'active') '    $localPressClass.cancel(${e.value.fieldName});',
+            '    ${e.value.fieldName}.dispose();',
+          ],
           for (final e in boolSetSlots.entries) ...[
             if (emittedSetHover && e.key.$2 == 'hover') '    $setHoverClass.cancel(${e.value.fieldName});',
+            if (emittedLocalHoverNotifier && e.key.$2 == 'hover' && e.value.initialBool)
+              '    $localHoverClass.cancel(${e.value.fieldName});',
             if (emittedSetPress && e.key.$2 == 'active') '    $setPressClass.cancel(${e.value.fieldName});',
+            if (emittedLocalPressNotifier && e.key.$2 == 'active' && e.value.initialBool)
+              '    $localPressClass.cancel(${e.value.fieldName});',
             if (emittedSetFocus &&
                 (e.key.$2 == 'focus' || e.key.$2 == 'focus-visible' || e.key.$2 == 'focus-within'))
               '    $setFocusClass.cancel(${e.value.fieldName});',
@@ -5658,6 +5696,8 @@ extension _PureStates on Emitter {
           ],
           if (hasDynamicFlags) ...[
             '    for (final n in _flags.values) {',
+            if (emittedLocalHoverNotifier) '      $localHoverClass.cancel(n);',
+            if (emittedLocalPressNotifier) '      $localPressClass.cancel(n);',
             '      n.dispose();',
             '    }',
           ],
@@ -5719,8 +5759,15 @@ extension _PureStates on Emitter {
           _screenStateFields.add('final _${s.fieldName} = ValueNotifier<int>(${s.initialInt});');
           _screenStateDisposes.add('_${s.fieldName}.dispose();');
         }
-        for (final s in boolSlots.values) {
+        for (final e in boolSlots.entries) {
+          final s = e.value;
           _screenStateFields.add('final _${s.fieldName} = ValueNotifier<bool>(${s.initialBool});');
+          if (emittedLocalHoverNotifier && e.key.$2 == 'hover') {
+            _screenStateDisposes.add('$localHoverClass.cancel(_${s.fieldName});');
+          }
+          if (emittedLocalPressNotifier && e.key.$2 == 'active') {
+            _screenStateDisposes.add('$localPressClass.cancel(_${s.fieldName});');
+          }
           _screenStateDisposes.add('_${s.fieldName}.dispose();');
         }
         for (final e in boolSetSlots.entries) {
@@ -5729,8 +5776,14 @@ extension _PureStates on Emitter {
           if (emittedSetHover && e.key.$2 == 'hover') {
             _screenStateDisposes.add('$setHoverClass.cancel(_${s.fieldName});');
           }
+          if (emittedLocalHoverNotifier && e.key.$2 == 'hover' && s.initialBool) {
+            _screenStateDisposes.add('$localHoverClass.cancel(_${s.fieldName});');
+          }
           if (emittedSetPress && e.key.$2 == 'active') {
             _screenStateDisposes.add('$setPressClass.cancel(_${s.fieldName});');
+          }
+          if (emittedLocalPressNotifier && e.key.$2 == 'active' && s.initialBool) {
+            _screenStateDisposes.add('$localPressClass.cancel(_${s.fieldName});');
           }
           if (emittedSetFocus &&
               (e.key.$2 == 'focus' || e.key.$2 == 'focus-visible' || e.key.$2 == 'focus-within')) {
@@ -6320,120 +6373,406 @@ extension _PureStates on Emitter {
 
     if (emittedLocalHover) {
       final hoverParams = [
+        if (emittedLocalHoverNotifier) 'this.notifier',
         'required this.onChanged',
         if (emittedLocalHoverCursor) 'this.cursor = MouseCursor.defer',
         'required this.child',
       ].join(', ');
-      _pureStateDecls.add(
-        [
-          'class $localHoverClass extends StatefulWidget {',
-          '  const $localHoverClass({$hoverParams});',
-          '',
-          '  final void Function(bool) onChanged;',
-          if (emittedLocalHoverCursor) '  final MouseCursor cursor;',
-          '  final Widget child;',
-          '',
-          '  @override',
-          '  State<$localHoverClass> createState() => ${localHoverClass}State();',
-          '}',
-          '',
-          'class ${localHoverClass}State extends State<$localHoverClass> {',
-          '  final _devices = <int>{};',
-          '  var _disposed = false;',
-          '',
-          '  @override',
-          '  void dispose() {',
-          '    _disposed = true;',
-          '    _devices.clear();',
-          '    super.dispose();',
-          '  }',
-          '',
-          '  @override',
-          '  Widget build(BuildContext context) {',
-          '    return MouseRegion(',
-          if (emittedLocalHoverCursor) '      cursor: widget.cursor,',
-          '      opaque: false,',
-          '      onEnter: (event) {',
-          '        if (_disposed || !mounted) {',
-          '          return;',
-          '        }',
-          '        final wasEmpty = _devices.isEmpty;',
-          '        _devices.add(event.device);',
-          '        if (wasEmpty) {',
-          '          widget.onChanged(true);',
-          '        }',
-          '      },',
-          '      onExit: (event) {',
-          '        if (!_devices.remove(event.device) || _disposed || !mounted) {',
-          '          return;',
-          '        }',
-          '        if (_devices.isEmpty) {',
-          '          widget.onChanged(false);',
-          '        }',
-          '      },',
-          '      child: widget.child,',
-          '    );',
-          '  }',
-          '}',
-        ].join('\n'),
-      );
+      if (emittedLocalHoverNotifier) {
+        _pureStateDecls.add(
+          [
+            'class $localHoverClass extends StatefulWidget {',
+            '  const $localHoverClass({$hoverParams});',
+            '',
+            '  final ValueNotifier<Object?>? notifier;',
+            '  final void Function(bool) onChanged;',
+            if (emittedLocalHoverCursor) '  final MouseCursor cursor;',
+            '  final Widget child;',
+            '',
+            '  static final _active = Expando<Set<Object>>();',
+            '  static final _pending = Expando<Set<void Function(PointerEvent)>>();',
+            '  static final _disposed = Expando<bool>();',
+            '',
+            '  static void cancel(ValueNotifier<Object?> notifier) {',
+            '    _disposed[notifier] = true;',
+            '    final routes = _pending[notifier];',
+            '    if (routes != null) {',
+            '      for (final r in routes.toList()) {',
+            '        WidgetsBinding.instance.pointerRouter.removeGlobalRoute(r);',
+            '      }',
+            '      routes.clear();',
+            '    }',
+            '    _active[notifier]?.clear();',
+            '  }',
+            '',
+            '  @override',
+            '  State<$localHoverClass> createState() => ${localHoverClass}State();',
+            '}',
+            '',
+            'class ${localHoverClass}State extends State<$localHoverClass> {',
+            '  final _devices = <int, (ValueNotifier<Object?>?, void Function(bool))>{};',
+            '  var _stateDisposed = false;',
+            '',
+            '  void _releaseDevice(int device) {',
+            '    final prev = _devices.remove(device);',
+            '    if (prev == null) {',
+            '      return;',
+            '    }',
+            '    final (notifier, onChanged) = prev;',
+            '    if (notifier != null) {',
+            '      if ($localHoverClass._disposed[notifier] == true) {',
+            '        return;',
+            '      }',
+            '      final active = $localHoverClass._active[notifier];',
+            '      active?.remove((this, device));',
+            '      if (active == null || active.isEmpty) {',
+            '        onChanged(false);',
+            '      }',
+            '      return;',
+            '    }',
+            '    if (_stateDisposed || !mounted) {',
+            '      return;',
+            '    }',
+            '    if (_devices.isEmpty) {',
+            '      onChanged(false);',
+            '    }',
+            '  }',
+            '',
+            '  @override',
+            '  void dispose() {',
+            '    _stateDisposed = true;',
+            '    final entries = _devices.entries.toList();',
+            '    _devices.clear();',
+            '    for (final entry in entries) {',
+            '      final device = entry.key;',
+            '      final (notifier, onChanged) = entry.value;',
+            '      if (notifier == null) {',
+            '        continue;',
+            '      }',
+            '      final token = (this, device);',
+            '      if ($localHoverClass._disposed[notifier] == true) {',
+            '        $localHoverClass._active[notifier]?.remove(token);',
+            '        continue;',
+            '      }',
+            '      final routes = $localHoverClass._pending[notifier] ??= <void Function(PointerEvent)>{};',
+            '      late final void Function(PointerEvent) route;',
+            '      route = (event) {',
+            '        if (event.device != device) {',
+            '          return;',
+            '        }',
+            '        WidgetsBinding.instance.pointerRouter.removeGlobalRoute(route);',
+            '        routes.remove(route);',
+            '        Future<void>.microtask(() {',
+            '          if ($localHoverClass._disposed[notifier] == true) {',
+            '            return;',
+            '          }',
+            '          final active = $localHoverClass._active[notifier];',
+            '          active?.remove(token);',
+            '          if (active == null || active.isEmpty) {',
+            '            onChanged(false);',
+            '          }',
+            '        });',
+            '      };',
+            '      routes.add(route);',
+            '      WidgetsBinding.instance.pointerRouter.addGlobalRoute(route);',
+            '    }',
+            '    super.dispose();',
+            '  }',
+            '',
+            '  @override',
+            '  Widget build(BuildContext context) {',
+            '    return MouseRegion(',
+            if (emittedLocalHoverCursor) '      cursor: widget.cursor,',
+            '      opaque: false,',
+            '      onEnter: (event) {',
+            '        if (_stateDisposed || !mounted) {',
+            '          return;',
+            '        }',
+            '        final device = event.device;',
+            '        if (_devices.containsKey(device)) {',
+            '          _releaseDevice(device);',
+            '        }',
+            '        final notifier = widget.notifier;',
+            '        if (notifier != null) {',
+            '          if ($localHoverClass._disposed[notifier] == true) {',
+            '            return;',
+            '          }',
+            '          final active = $localHoverClass._active[notifier] ??= <Object>{};',
+            '          final wasEmpty = active.isEmpty;',
+            '          active.add((this, device));',
+            '          _devices[device] = (notifier, widget.onChanged);',
+            '          if (wasEmpty) {',
+            '            widget.onChanged(true);',
+            '          }',
+            '          return;',
+            '        }',
+            '        final wasEmpty = _devices.isEmpty;',
+            '        _devices[device] = (null, widget.onChanged);',
+            '        if (wasEmpty) {',
+            '          widget.onChanged(true);',
+            '        }',
+            '      },',
+            '      onExit: (event) => _releaseDevice(event.device),',
+            '      child: widget.child,',
+            '    );',
+            '  }',
+            '}',
+          ].join('\n'),
+        );
+      } else {
+        _pureStateDecls.add(
+          [
+            'class $localHoverClass extends StatefulWidget {',
+            '  const $localHoverClass({$hoverParams});',
+            '',
+            '  final void Function(bool) onChanged;',
+            if (emittedLocalHoverCursor) '  final MouseCursor cursor;',
+            '  final Widget child;',
+            '',
+            '  @override',
+            '  State<$localHoverClass> createState() => ${localHoverClass}State();',
+            '}',
+            '',
+            'class ${localHoverClass}State extends State<$localHoverClass> {',
+            '  final _devices = <int>{};',
+            '  var _disposed = false;',
+            '',
+            '  @override',
+            '  void dispose() {',
+            '    _disposed = true;',
+            '    _devices.clear();',
+            '    super.dispose();',
+            '  }',
+            '',
+            '  @override',
+            '  Widget build(BuildContext context) {',
+            '    return MouseRegion(',
+            if (emittedLocalHoverCursor) '      cursor: widget.cursor,',
+            '      opaque: false,',
+            '      onEnter: (event) {',
+            '        if (_disposed || !mounted) {',
+            '          return;',
+            '        }',
+            '        final wasEmpty = _devices.isEmpty;',
+            '        _devices.add(event.device);',
+            '        if (wasEmpty) {',
+            '          widget.onChanged(true);',
+            '        }',
+            '      },',
+            '      onExit: (event) {',
+            '        if (!_devices.remove(event.device) || _disposed || !mounted) {',
+            '          return;',
+            '        }',
+            '        if (_devices.isEmpty) {',
+            '          widget.onChanged(false);',
+            '        }',
+            '      },',
+            '      child: widget.child,',
+            '    );',
+            '  }',
+            '}',
+          ].join('\n'),
+        );
+      }
     }
 
     if (emittedLocalPress) {
-      _pureStateDecls.add(
-        [
-          'class $localPressClass extends StatefulWidget {',
-          '  const $localPressClass({required this.onChanged, required this.child});',
-          '',
-          '  final void Function(bool) onChanged;',
-          '  final Widget child;',
-          '',
-          '  @override',
-          '  State<$localPressClass> createState() => ${localPressClass}State();',
-          '}',
-          '',
-          'class ${localPressClass}State extends State<$localPressClass> {',
-          '  final _pointers = <int>{};',
-          '  var _disposed = false;',
-          '',
-          '  void _release(int pointer) {',
-          '    if (!_pointers.remove(pointer) || _disposed || !mounted) {',
-          '      return;',
-          '    }',
-          '    if (_pointers.isEmpty) {',
-          '      widget.onChanged(false);',
-          '    }',
-          '  }',
-          '',
-          '  @override',
-          '  void dispose() {',
-          '    _disposed = true;',
-          '    _pointers.clear();',
-          '    super.dispose();',
-          '  }',
-          '',
-          '  @override',
-          '  Widget build(BuildContext context) {',
-          '    return Listener(',
-          '      behavior: HitTestBehavior.translucent,',
-          '      onPointerDown: (event) {',
-          '        if (_disposed || !mounted) {',
-          '          return;',
-          '        }',
-          '        final wasEmpty = _pointers.isEmpty;',
-          '        _pointers.add(event.pointer);',
-          '        if (wasEmpty) {',
-          '          widget.onChanged(true);',
-          '        }',
-          '      },',
-          '      onPointerUp: (event) => _release(event.pointer),',
-          '      onPointerCancel: (event) => _release(event.pointer),',
-          '      child: widget.child,',
-          '    );',
-          '  }',
-          '}',
-        ].join('\n'),
-      );
+      if (emittedLocalPressNotifier) {
+        _pureStateDecls.add(
+          [
+            'class $localPressClass extends StatefulWidget {',
+            '  const $localPressClass({this.notifier, required this.onChanged, required this.child});',
+            '',
+            '  final ValueNotifier<Object?>? notifier;',
+            '  final void Function(bool) onChanged;',
+            '  final Widget child;',
+            '',
+            '  static final _active = Expando<Set<Object>>();',
+            '  static final _pending = Expando<Set<void Function(PointerEvent)>>();',
+            '  static final _disposed = Expando<bool>();',
+            '',
+            '  static void cancel(ValueNotifier<Object?> notifier) {',
+            '    _disposed[notifier] = true;',
+            '    final routes = _pending[notifier];',
+            '    if (routes != null) {',
+            '      for (final r in routes.toList()) {',
+            '        WidgetsBinding.instance.pointerRouter.removeGlobalRoute(r);',
+            '      }',
+            '      routes.clear();',
+            '    }',
+            '    _active[notifier]?.clear();',
+            '  }',
+            '',
+            '  @override',
+            '  State<$localPressClass> createState() => ${localPressClass}State();',
+            '}',
+            '',
+            'class ${localPressClass}State extends State<$localPressClass> {',
+            '  final _pointers = <int, (ValueNotifier<Object?>?, void Function(bool))>{};',
+            '  var _stateDisposed = false;',
+            '',
+            '  void _release(int pointer) {',
+            '    final prev = _pointers.remove(pointer);',
+            '    if (prev == null) {',
+            '      return;',
+            '    }',
+            '    final (notifier, onChanged) = prev;',
+            '    if (notifier != null) {',
+            '      if ($localPressClass._disposed[notifier] == true) {',
+            '        return;',
+            '      }',
+            '      final active = $localPressClass._active[notifier];',
+            '      active?.remove((this, pointer));',
+            '      if (active == null || active.isEmpty) {',
+            '        onChanged(false);',
+            '      }',
+            '      return;',
+            '    }',
+            '    if (_stateDisposed || !mounted) {',
+            '      return;',
+            '    }',
+            '    if (_pointers.isEmpty) {',
+            '      onChanged(false);',
+            '    }',
+            '  }',
+            '',
+            '  @override',
+            '  void dispose() {',
+            '    _stateDisposed = true;',
+            '    final entries = _pointers.entries.toList();',
+            '    _pointers.clear();',
+            '    for (final entry in entries) {',
+            '      final pointer = entry.key;',
+            '      final (notifier, onChanged) = entry.value;',
+            '      if (notifier == null) {',
+            '        continue;',
+            '      }',
+            '      final token = (this, pointer);',
+            '      if ($localPressClass._disposed[notifier] == true) {',
+            '        $localPressClass._active[notifier]?.remove(token);',
+            '        continue;',
+            '      }',
+            '      final routes = $localPressClass._pending[notifier] ??= <void Function(PointerEvent)>{};',
+            '      late final void Function(PointerEvent) route;',
+            '      route = (event) {',
+            '        if (event.pointer != pointer || event.down) {',
+            '          return;',
+            '        }',
+            '        WidgetsBinding.instance.pointerRouter.removeGlobalRoute(route);',
+            '        routes.remove(route);',
+            '        Future<void>.microtask(() {',
+            '          if ($localPressClass._disposed[notifier] == true) {',
+            '            return;',
+            '          }',
+            '          final active = $localPressClass._active[notifier];',
+            '          active?.remove(token);',
+            '          if (active == null || active.isEmpty) {',
+            '            onChanged(false);',
+            '          }',
+            '        });',
+            '      };',
+            '      routes.add(route);',
+            '      WidgetsBinding.instance.pointerRouter.addGlobalRoute(route);',
+            '    }',
+            '    super.dispose();',
+            '  }',
+            '',
+            '  @override',
+            '  Widget build(BuildContext context) {',
+            '    return Listener(',
+            '      behavior: HitTestBehavior.translucent,',
+            '      onPointerDown: (event) {',
+            '        if (_stateDisposed || !mounted) {',
+            '          return;',
+            '        }',
+            '        final pointer = event.pointer;',
+            '        if (_pointers.containsKey(pointer)) {',
+            '          _release(pointer);',
+            '        }',
+            '        final notifier = widget.notifier;',
+            '        if (notifier != null) {',
+            '          if ($localPressClass._disposed[notifier] == true) {',
+            '            return;',
+            '          }',
+            '          final active = $localPressClass._active[notifier] ??= <Object>{};',
+            '          final wasEmpty = active.isEmpty;',
+            '          active.add((this, pointer));',
+            '          _pointers[pointer] = (notifier, widget.onChanged);',
+            '          if (wasEmpty) {',
+            '            widget.onChanged(true);',
+            '          }',
+            '          return;',
+            '        }',
+            '        final wasEmpty = _pointers.isEmpty;',
+            '        _pointers[pointer] = (null, widget.onChanged);',
+            '        if (wasEmpty) {',
+            '          widget.onChanged(true);',
+            '        }',
+            '      },',
+            '      onPointerUp: (event) => _release(event.pointer),',
+            '      onPointerCancel: (event) => _release(event.pointer),',
+            '      child: widget.child,',
+            '    );',
+            '  }',
+            '}',
+          ].join('\n'),
+        );
+      } else {
+        _pureStateDecls.add(
+          [
+            'class $localPressClass extends StatefulWidget {',
+            '  const $localPressClass({required this.onChanged, required this.child});',
+            '',
+            '  final void Function(bool) onChanged;',
+            '  final Widget child;',
+            '',
+            '  @override',
+            '  State<$localPressClass> createState() => ${localPressClass}State();',
+            '}',
+            '',
+            'class ${localPressClass}State extends State<$localPressClass> {',
+            '  final _pointers = <int>{};',
+            '  var _disposed = false;',
+            '',
+            '  void _release(int pointer) {',
+            '    if (!_pointers.remove(pointer) || _disposed || !mounted) {',
+            '      return;',
+            '    }',
+            '    if (_pointers.isEmpty) {',
+            '      widget.onChanged(false);',
+            '    }',
+            '  }',
+            '',
+            '  @override',
+            '  void dispose() {',
+            '    _disposed = true;',
+            '    _pointers.clear();',
+            '    super.dispose();',
+            '  }',
+            '',
+            '  @override',
+            '  Widget build(BuildContext context) {',
+            '    return Listener(',
+            '      behavior: HitTestBehavior.translucent,',
+            '      onPointerDown: (event) {',
+            '        if (_disposed || !mounted) {',
+            '          return;',
+            '        }',
+            '        final wasEmpty = _pointers.isEmpty;',
+            '        _pointers.add(event.pointer);',
+            '        if (wasEmpty) {',
+            '          widget.onChanged(true);',
+            '        }',
+            '      },',
+            '      onPointerUp: (event) => _release(event.pointer),',
+            '      onPointerCancel: (event) => _release(event.pointer),',
+            '      child: widget.child,',
+            '    );',
+            '  }',
+            '}',
+          ].join('\n'),
+        );
+      }
     }
 
     if (emittedLocalNotifier) {
@@ -6454,6 +6793,8 @@ extension _PureStates on Emitter {
           '',
           '  @override',
           '  void dispose() {',
+          if (emittedLocalHoverNotifier) '    $localHoverClass.cancel(_notifier);',
+          if (emittedLocalPressNotifier) '    $localPressClass.cancel(_notifier);',
           '    _notifier.dispose();',
           '    super.dispose();',
           '  }',
