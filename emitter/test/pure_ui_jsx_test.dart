@@ -2,6 +2,7 @@ import 'dart:convert';
 import 'dart:io';
 
 import 'package:h2f/h2f.dart';
+import 'package:h2f/src/css/length.dart';
 import 'package:test/test.dart';
 
 void main() {
@@ -447,4 +448,76 @@ export default function Home(_p: SettingsProps) { return <Tile />; }
       if (tmp.existsSync()) tmp.deleteSync(recursive: true);
     }
   }, timeout: const Timeout(Duration(seconds: 90)));
+
+  test('CSS Values 4 calc(infinity * 1px) lowers Tailwind v4 rounded-full into 9999 pill radii safely', () {
+    // Generic parseLen rejects unbounded infinite lengths so width/padding never emit Infinity or bogus 9999px.
+    expect(parseLen('calc(infinity * 1px)'), isNull);
+    expect(parseLen('calc(-infinity * 1px)'), isNull);
+    expect(parseLen('calc(0 * infinity * 1px)'), isNull);
+    // Bounded math expressions using infinity / pi still resolve cleanly everywhere.
+    expect(parseLen('min(calc(infinity * 1px), 24px)')?.px, closeTo(24.0, 1e-6));
+    expect(parseLen('clamp(8px, calc(infinity * 1px), 20px)')?.px, closeTo(20.0, 1e-6));
+    expect(parseLen('calc(pi * 10px)')?.px, closeTo(31.415926, 1e-4));
+
+    // parseRadiusLen maps +infinity to the 9999px pill sentinel and clamps -infinity to 0px.
+    expect(parseRadiusLen('calc(infinity * 1px)')?.px, 9999.0);
+    expect(parseRadiusLen('calc(infinity * 16px)')?.px, 9999.0);
+    expect(parseRadiusLen('calc(-infinity * 1px)')?.px, 0.0);
+    expect(parseRadiusLen('calc(0 * infinity * 1px)'), isNull);
+
+    // End-to-end emission of a Tailwind v4 rounded-full avatar & pill button emits BorderRadius(9999).
+    final page = Page.fromJson({
+      'viewport': {'width': 390, 'height': 844},
+      'root': {
+        'id': 'e0',
+        'tag': 'div',
+        'attrs': <String, String>{},
+        'style': {'display': 'flex', 'column-gap': '12px'},
+        'children': [
+          {
+            'id': 'e1',
+            'tag': 'div',
+            'attrs': <String, String>{},
+            'style': {
+              'display': 'flex',
+              'width': '40px',
+              'height': '40px',
+              'background-color': 'rgb(99, 102, 241)',
+              'border-top-left-radius': 'calc(infinity * 1px)',
+              'border-top-right-radius': 'calc(infinity * 1px)',
+              'border-bottom-right-radius': 'calc(infinity * 1px)',
+              'border-bottom-left-radius': 'calc(infinity * 1px)',
+            },
+            'children': [
+              {'text': 'JD'},
+            ],
+          },
+          {
+            'id': 'e2',
+            'tag': 'button',
+            'attrs': <String, String>{},
+            'style': {
+              'display': 'inline-flex',
+              'padding-top': '8px',
+              'padding-bottom': '8px',
+              'padding-left': '16px',
+              'padding-right': '16px',
+              'background-color': 'rgb(184, 74, 39)',
+              'border-top-left-radius': 'calc(infinity * 1px)',
+              'border-top-right-radius': 'calc(infinity * 1px)',
+              'border-bottom-right-radius': 'calc(infinity * 1px)',
+              'border-bottom-left-radius': 'calc(infinity * 1px)',
+            },
+            'children': [
+              {'text': 'Reserve'},
+            ],
+          },
+        ],
+      },
+    }, id: 'rounded_full_page');
+
+    final dart = (Emitter(page, Tokens())..lower()).render();
+    expect(dart, contains('.all(.circular(9999))'));
+    expect(dart, isNot(contains('Infinity')));
+  });
 }

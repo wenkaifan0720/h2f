@@ -2081,7 +2081,10 @@ function buildHtmlDocument(
     return `<!doctype html>\n${serializeVNode(updatedHtml, false, budget, entryFilePath)}\n`;
   }
 
-  const headHtml = headNodes.map((n) => serializeVNode(n, false, budget, entryFilePath)).join("\n");
+  const headHtml = [
+    '<meta name="viewport" content="width=device-width, initial-scale=1">',
+    ...headNodes.map((n) => serializeVNode(n, false, budget, entryFilePath)),
+  ].join("\n");
   const bodyHtml = nodes.map((n) => serializeVNode(n, false, budget, entryFilePath)).join("\n");
   return `<!doctype html>\n<html>\n<head>\n${headHtml}\n</head>\n<body>\n${bodyHtml}\n</body>\n</html>\n`;
 }

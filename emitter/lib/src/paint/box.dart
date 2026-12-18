@@ -68,7 +68,7 @@ extension _BoxPaint on Emitter {
     final v = n['border-$c-radius'];
     if (v == null) return null;
     final parts = splitSpaces(v);
-    final a = parseLen(parts[0]), b = parts.length > 1 ? parseLen(parts[1]) : a;
+    final a = parseRadiusLen(parts[0]), b = parts.length > 1 ? parseRadiusLen(parts[1]) : a;
     if (a == null || b == null || a.keyword != null || b.keyword != null) return null;
     double? resolve(Len l, bool horizontal) {
       if (l.isPx) return l.px;
@@ -696,7 +696,7 @@ extension _BoxPaint on Emitter {
       final raw = s['border-$corner-radius'];
       if (raw == null) continue;
       for (final part in splitSpaces(raw.trim())) {
-        final l = parseLen(part);
+        final l = parseRadiusLen(part);
         if (l != null && (l.px > 0 || (l.share ?? 0) > 0)) return true;
       }
     }
@@ -732,7 +732,7 @@ extension _BoxPaint on Emitter {
       final parts = splitSpaces(raw.trim());
       if (parts.isEmpty) return false;
       for (final part in parts) {
-        final l = parseLen(part);
+        final l = parseRadiusLen(part);
         if (l == null) return false;
         final isHugePx = l.isPx && l.px >= 999;
         final isHalfPct = isFixedSquare && l.share != null && l.share! >= 0.5 && l.px == 0;
