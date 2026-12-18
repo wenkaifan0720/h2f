@@ -12286,10 +12286,13 @@ class Emitter {
         }
         // When a variant moves a `ForX` loop that owns one of the variant's
         // state owners (e.g. `tile:hover` setting `order: +1` on `[ForX(tile), S]`),
-        // force the owning `ForX` loop to be split rather than the static sibling
-        // so per-iteration guards can move individual loop items independently.
+        // or when responsive bands reorder a stateful `ForX` loop, force the
+        // owning `ForX` loop to be split rather than the static sibling so
+        // per-iteration guards stay inside `ForX` and move items independently.
         final forceMove = <String>{};
         final preferMove = <String>{};
+        final ksPos = {for (var idx = 0; idx < ks.length; idx++) ks[idx]: idx};
+        final bsPos = {for (var idx = 0; idx < bs.length; idx++) bs[idx]: idx};
         if (_variants != null && i > 0) {
           final g = _variants!.groups[i - 1];
           final varOwners = <String>{
@@ -12297,8 +12300,6 @@ class Emitter {
               if (a != 'scheme:dark' && a.contains(':')) a.substring(0, a.indexOf(':')),
           };
           if (varOwners.isNotEmpty) {
-            final ksPos = {for (var idx = 0; idx < ks.length; idx++) ks[idx]: idx};
-            final bsPos = {for (var idx = 0; idx < bs.length; idx++) bs[idx]: idx};
             for (final k in ks) {
               final item = byKey[i][k] ?? byKey[_baseIndex][k];
               if (!deepOwnerIds(item).any(varOwners.contains)) continue;
@@ -12309,6 +12310,22 @@ class Emitter {
               final inverted = ks.any((other) => other != k && (bp < bsPos[other]!) != (kp < ksPos[other]!));
               if (inverted) forceMove.add(k);
             }
+          }
+        } else if (_variants == null) {
+          final statefulOwners = <String>{
+            for (final sk in page.stateIndex.keys)
+              for (final part in sk.split(' '))
+                if (part != 'scheme:dark' && part.contains(':')) part.substring(0, part.indexOf(':')),
+          };
+          for (final k in ks) {
+            final item = byKey[i][k] ?? byKey[_baseIndex][k];
+            if (!isForItem(item)) continue;
+            preferMove.add(k);
+            if (statefulOwners.isEmpty || !deepOwnerIds(item).any(statefulOwners.contains)) continue;
+            final kp = ksPos[k]!;
+            final bp = bsPos[k]!;
+            final inverted = ks.any((other) => other != k && (bp < bsPos[other]!) != (kp < ksPos[other]!));
+            if (inverted) forceMove.add(k);
           }
         }
         final ksLcs = forceMove.isEmpty ? ks : [for (final k in ks) if (!forceMove.contains(k)) k];

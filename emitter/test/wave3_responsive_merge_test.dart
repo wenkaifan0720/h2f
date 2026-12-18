@@ -2550,5 +2550,281 @@ void main() {
         if (tmp.existsSync()) tmp.deleteSync(recursive: true);
       }
     });
+
+    test('Audit #6 P1s & P2 live Flutter test: responsive+hover order split, hover-reorder exit lifecycle, and indexed hostSlot receiver rename', () {
+      // Screen 1: Audit #6 P1 #1 — hoverOrderPlusOneBody + responsive tile order (1 below 600, 0 above).
+      final responsiveHoverOrderBody = _el(
+        'body',
+        id: 'b',
+        style: const {'display': 'block', 'margin-top': '0px', 'margin-bottom': '0px', 'margin-left': '0px', 'margin-right': '0px'},
+        kids: [
+          _el(
+            'div',
+            id: 'row',
+            style: const {'display': 'flex', 'flex-direction': 'row', 'column-gap': '1%'},
+            kids: [
+              {
+                'id': 'tile',
+                'tag': 'div',
+                'slotLoop': const {'var': 'i', 'count': '3'},
+                'style': const {'display': 'block', 'width': '100px', 'height': '20px', 'order': '0', 'background-color': 'rgb(1, 2, 3)'},
+                'ranges': const [
+                  {'min': 0, 'max': 599, 'style': {'order': '1'}},
+                  {'min': 600, 'max': null, 'style': {'order': '0'}},
+                ],
+                'states': const {
+                  'tile:hover': {
+                    'style': {'order': '1', 'background-color': 'rgb(10, 11, 12)'},
+                  },
+                },
+                'children': const [
+                  {'text': 'RespTile'},
+                ],
+              },
+              _el('div', id: 's', style: const {'display': 'block', 'width': '20px', 'height': '20px', 'order': '0'}, kids: ['S']),
+            ],
+          ),
+        ],
+      );
+
+      // Screen 2: Audit #6 P1 #2 — original hoverOrderPlusOneBody for hover tile 0 right-edge + exit to (555, 333).
+      final hoverExitBody = _el(
+        'body',
+        id: 'b',
+        style: const {'display': 'block', 'margin-top': '0px', 'margin-bottom': '0px', 'margin-left': '0px', 'margin-right': '0px'},
+        kids: [
+          _el(
+            'div',
+            id: 'row',
+            style: const {'display': 'flex', 'flex-direction': 'row', 'column-gap': '1%'},
+            kids: [
+              {
+                'id': 'tile',
+                'tag': 'div',
+                'slotLoop': const {'var': 'i', 'count': '3'},
+                'style': const {'display': 'block', 'width': '100px', 'height': '20px', 'order': '0', 'background-color': 'rgb(1, 2, 3)'},
+                'states': const {
+                  'tile:hover': {
+                    'style': {'order': '1', 'background-color': 'rgb(10, 11, 12)'},
+                  },
+                },
+                'children': const [
+                  {'text': 'ExitTile'},
+                ],
+              },
+              _el('div', id: 's', style: const {'display': 'block', 'width': '20px', 'height': '20px', 'order': '0'}, kids: ['S']),
+            ],
+          ),
+        ],
+      );
+
+      // Case 3: Audit #6 P2 — nested hostRepeat with omitted itemVar and indexed hostSlot receiver `builders[i].tile(context, x: i)`.
+      final indexedReceiverBody = _el(
+        'body',
+        id: 'b',
+        style: const {'display': 'block', 'margin-top': '0px', 'margin-bottom': '0px', 'margin-left': '0px', 'margin-right': '0px'},
+        kids: [
+          _el(
+            'div',
+            id: 'stack',
+            style: const {'display': 'flex', 'flex-direction': 'column', 'row-gap': '4px'},
+            kids: [
+              {
+                'id': 'row',
+                'tag': 'div',
+                'hostRepeat': const {'collection': 'rows', 'countExpr': '2'},
+                'style': const {'display': 'flex', 'flex-direction': 'row', 'column-gap': '1%'},
+                'children': [
+                  {
+                    'id': 'tile',
+                    'tag': 'div',
+                    'hostRepeat': const {'collection': 'tiles', 'countExpr': '3'},
+                    'style': const {'display': 'block', 'width': '60px', 'height': '20px', 'background-color': 'rgb(1, 2, 3)'},
+                    'states': const {
+                      'tile:hover': {
+                        'style': {'width': '90px', 'background-color': 'rgb(10, 11, 12)'},
+                      },
+                    },
+                    'children': [
+                      {
+                        'id': 'slot',
+                        'tag': 'div',
+                        'hostSlot': const {
+                          'owner': 'builders[i]',
+                          'role': 'tile',
+                          'params': {
+                            'x': {'ref': 'i'},
+                          },
+                        },
+                        'style': const {'display': 'block'},
+                      },
+                    ],
+                  },
+                ],
+              },
+            ],
+          ),
+        ],
+      );
+
+      final respOrderCode = _emit(
+        _makePage(responsiveHoverOrderBody, id: 'resp_order_check', stateIndex: const {'tile:hover': ['tile']}),
+      );
+      expect(respOrderCode, contains('ValueNotifier<Set<int>>(<int>{})'));
+      expect(respOrderCode, contains('for (var i = 0; i < 3; i++) if ('));
+
+      final receiverCode = _emit(
+        _makePage(indexedReceiverBody, id: 'receiver_check', stateIndex: const {'tile:hover': ['tile']}),
+      );
+      expect(receiverCode, contains('for (var i2 = 0; i2 < 3; i2++)'));
+      expect(receiverCode, contains('builders[i2].tile('));
+      expect(receiverCode, contains('x: i2'));
+      expect(receiverCode, isNot(contains('builders[i].tile(')));
+
+      final tmp = Directory.systemTemp.createTempSync('h2f_wave3_audit6_');
+      try {
+        writePackage(
+          [
+            _makePage(
+              responsiveHoverOrderBody,
+              id: 'resp_hover_order',
+              stateIndex: const {'tile:hover': ['tile']},
+            ),
+            _makePage(
+              hoverExitBody,
+              id: 'hover_order_exit',
+              stateIndex: const {'tile:hover': ['tile']},
+            ),
+          ],
+          tmp.path,
+          name: 'h2f_wave3_audit6',
+          options: const Options(plain: true, states: true, foldRepeats: true, splitStyles: true),
+        );
+
+        final pubGet = Process.runSync('flutter', ['pub', 'get'], workingDirectory: tmp.path);
+        expect(pubGet.exitCode, 0, reason: 'flutter pub get failed:\n${pubGet.stdout}\n${pubGet.stderr}');
+
+        final analyzeRes = Process.runSync(
+          'flutter',
+          ['analyze', '--fatal-infos', '--fatal-warnings'],
+          workingDirectory: tmp.path,
+        );
+        expect(analyzeRes.exitCode, 0, reason: 'flutter analyze failed:\n${analyzeRes.stdout}\n${analyzeRes.stderr}');
+
+        final testDir = Directory('${tmp.path}/test')..createSync(recursive: true);
+        File('${testDir.path}/audit6_runtime_test.dart').writeAsStringSync('''
+import 'dart:ui';
+import 'package:flutter/material.dart';
+import 'package:flutter_test/flutter_test.dart';
+import 'package:h2f_wave3_audit6/h2f_wave3_audit6.dart';
+
+void main() {
+  testWidgets('Audit #6 P1 #1 responsive+hover order moves and highlights only 1 tile at 700px and clears cleanly on exit', (tester) async {
+    tester.view.physicalSize = const Size(700, 400);
+    tester.view.devicePixelRatio = 1.0;
+    addTearDown(tester.view.reset);
+
+    await tester.pumpWidget(const MaterialApp(home: Scaffold(body: RespHoverOrder())));
+    await tester.pump();
+    expect(find.text('RespTile'), findsNWidgets(3));
+
+    final gesture = await tester.createGesture(kind: PointerDeviceKind.mouse);
+    await gesture.addPointer(location: Offset.zero);
+    addTearDown(gesture.removePointer);
+
+    // Hover tile 2 near right edge at 700px -> only 1 tile highlights and moves after S.
+    final tile2Rect = tester.getRect(find.ancestor(of: find.text('RespTile').at(2), matching: find.byType(ColoredBox)).first);
+    await gesture.moveTo(Offset(tile2Rect.right - 20, tile2Rect.center.dy));
+    await tester.pumpAndSettle();
+
+    final sAfter = tester.getTopLeft(find.text('S')).dx;
+    var highlighted = 0;
+    var afterS = 0;
+    for (var k = 0; k < 3; k++) {
+      final f = find.text('RespTile').at(k);
+      final cb = tester.widget<ColoredBox>(find.ancestor(of: f, matching: find.byType(ColoredBox)).first);
+      if (cb.color == const Color(0xFF0A0B0C)) highlighted++;
+      if (tester.getTopLeft(f).dx > sAfter) afterS++;
+    }
+    expect(highlighted, 1);
+    expect(afterS, 1);
+
+    // Move away -> 0 tiles highlighted and 0 after S.
+    await gesture.moveTo(const Offset(555, 333));
+    await tester.pumpAndSettle();
+    final sReset = tester.getTopLeft(find.text('S')).dx;
+    for (var k = 0; k < 3; k++) {
+      final f = find.text('RespTile').at(k);
+      final cb = tester.widget<ColoredBox>(find.ancestor(of: f, matching: find.byType(ColoredBox)).first);
+      expect(cb.color, const Color(0xFF010203));
+      expect(tester.getTopLeft(f).dx, lessThan(sReset));
+    }
+    expect(tester.takeException(), isNull);
+  });
+
+  testWidgets('Audit #6 P1 #2 hover tile 0 right edge and tile 2 left edge settle without oscillation and clear on exit to (555, 333)', (tester) async {
+    tester.view.physicalSize = const Size(700, 400);
+    tester.view.devicePixelRatio = 1.0;
+    addTearDown(tester.view.reset);
+
+    await tester.pumpWidget(const MaterialApp(home: Scaffold(body: HoverOrderExit())));
+    await tester.pump();
+
+    (int, int) stats() {
+      final sX = tester.getTopLeft(find.text('S')).dx;
+      var hi = 0;
+      var afterS = 0;
+      for (var k = 0; k < 3; k++) {
+        final f = find.text('ExitTile').at(k);
+        final cb = tester.widget<ColoredBox>(find.ancestor(of: f, matching: find.byType(ColoredBox)).first);
+        if (cb.color == const Color(0xFF0A0B0C)) hi++;
+        if (tester.getTopLeft(f).dx > sX) afterS++;
+      }
+      return (hi, afterS);
+    }
+
+    final gesture = await tester.createGesture(kind: PointerDeviceKind.mouse);
+    await gesture.addPointer(location: Offset.zero);
+    addTearDown(gesture.removePointer);
+
+    // Case A (exact Astra repro): hover tile 0 near right edge -> settle -> move to (555, 333) -> settle.
+    final tile0Rect = tester.getRect(find.ancestor(of: find.text('ExitTile').at(0), matching: find.byType(ColoredBox)).first);
+    await gesture.moveTo(Offset(tile0Rect.right - 10, tile0Rect.center.dy));
+    await tester.pumpAndSettle();
+    expect(stats(), const (1, 1));
+
+    await gesture.moveTo(const Offset(555, 333));
+    await tester.pumpAndSettle();
+    expect(stats(), const (0, 0));
+
+    // Case B (disposed-slot edge case): hover tile 2 near left edge (S slides under cursor) -> settle -> move to (555, 333) -> settle.
+    final tile2Rect = tester.getRect(find.ancestor(of: find.text('ExitTile').at(2), matching: find.byType(ColoredBox)).first);
+    await gesture.moveTo(Offset(tile2Rect.left + 6, tile2Rect.center.dy));
+    await tester.pumpAndSettle();
+    expect(stats(), const (1, 1));
+
+    await gesture.moveTo(const Offset(555, 333));
+    await tester.pumpAndSettle();
+    expect(stats(), const (0, 0));
+
+    // Case C (screen unmount while pending pointer route active): hover tile 2 left edge, unmount screen, then move mouse.
+    final tile2RectAgain = tester.getRect(find.ancestor(of: find.text('ExitTile').at(2), matching: find.byType(ColoredBox)).first);
+    await gesture.moveTo(Offset(tile2RectAgain.left + 6, tile2RectAgain.center.dy));
+    await tester.pumpAndSettle();
+    await tester.pumpWidget(const MaterialApp(home: Scaffold(body: SizedBox.shrink())));
+    await tester.pumpAndSettle();
+    await gesture.moveTo(const Offset(555, 333));
+    await tester.pumpAndSettle();
+    expect(tester.takeException(), isNull);
+  });
+}
+''');
+
+        final testRes = Process.runSync('flutter', ['test', 'test/audit6_runtime_test.dart'], workingDirectory: tmp.path);
+        expect(testRes.exitCode, 0, reason: 'flutter test failed:\n${testRes.stdout}\n${testRes.stderr}');
+      } finally {
+        if (tmp.existsSync()) tmp.deleteSync(recursive: true);
+      }
+    });
   });
 }

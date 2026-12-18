@@ -708,6 +708,7 @@ extension _PureStates on Emitter {
               walk(s.on);
               walk(s.off);
             case Call c:
+              scanCode(c.name);
               c.pos.forEach(walk);
               c.named.values.forEach(walk);
             case MapX m:
@@ -926,6 +927,8 @@ extension _PureStates on Emitter {
               return memo[s] = res;
             case Call c:
               var changed = false;
+              final nextName = renameCode(c.name, oldId, newId);
+              if (nextName != c.name) changed = true;
               final pos = [
                 for (final p in c.pos)
                   () {
@@ -941,7 +944,7 @@ extension _PureStates on Emitter {
                 named[e.key] = nv;
               }
               return memo[c] = changed
-                  ? (Call(c.name, pos: pos, named: named, ctorConst: c.ctorConst)
+                  ? (Call(nextName, pos: pos, named: named, ctorConst: c.ctorConst)
                       ..why = c.why
                       ..sourceNode = c.sourceNode)
                   : c;
@@ -2660,6 +2663,8 @@ extension _PureStates on Emitter {
         Map<Call, ({bool isLocal, bool isLoopLocal, String field, X initArg})>.identity();
     final localGroupBinding = Map<Call, ({bool isLocal, bool isLoopLocal, String field, int initInt})>.identity();
     var emittedLocalNotifier = false;
+    var emittedSetHover = false;
+    var emittedSetHoverCursor = false;
 
     for (final e in scopedToggleCalls.entries) {
       final c = e.key;
@@ -3372,11 +3377,13 @@ extension _PureStates on Emitter {
               slotUsageInDefs.any(activeSlotKeys.contains));
     final controllerClass = '_${screenClass}StateController';
     final scopeClass = '_${screenClass}StateScope';
-    final localNotifierClass = DartNames({
+    final helperNames = DartNames({
       ..._libraryReservedNames(),
       controllerClass,
       scopeClass,
-    }).claim('_LocalNotifier');
+    });
+    final localNotifierClass = helperNames.claim('_LocalNotifier');
+    final setHoverClass = helperNames.claim('_SetHoverRegion');
     final defNames = {for (final d in _defs) d.name};
 
     String setBoolSetExpr(String nf, String keyExpr, String tmpVar, String rhs, bool initialBool) {
@@ -4391,17 +4398,32 @@ extension _PureStates on Emitter {
               } else if (hasHover && boolSetSlots[(owner, 'hover')] != null) {
                 final bs = boolSetSlots[(owner, 'hover')]!;
                 final nf = notifierExpr(bs.fieldName, inDef: inDef);
-                out = Call(
-                  'MouseRegion',
-                  named: {
-                    if (cursor != null) 'cursor': cursor,
-                    'opaque': const Lit('false'),
-                    'onEnter': Fn('_', Lit(setBoolSetExpr(nf, bs.keyExpr, bs.tmpVar, 'true', bs.initialBool), k: false)),
-                    'onExit': Fn('_', Lit(setBoolSetExpr(nf, bs.keyExpr, bs.tmpVar, 'false', bs.initialBool), k: false)),
-                    'child': out,
-                  },
-                  ctorConst: false,
-                );
+                if (!bs.initialBool) {
+                  emittedSetHover = true;
+                  if (cursor != null) emittedSetHoverCursor = true;
+                  out = Call(
+                    '$setHoverClass<${bs.keyType}>',
+                    named: {
+                      'notifier': Lit(nf, k: false),
+                      'value': Lit(bs.keyExpr, k: false),
+                      if (cursor != null) 'cursor': cursor,
+                      'child': out,
+                    },
+                    ctorConst: false,
+                  );
+                } else {
+                  out = Call(
+                    'MouseRegion',
+                    named: {
+                      if (cursor != null) 'cursor': cursor,
+                      'opaque': const Lit('false'),
+                      'onEnter': Fn('_', Lit(setBoolSetExpr(nf, bs.keyExpr, bs.tmpVar, 'true', bs.initialBool), k: false)),
+                      'onExit': Fn('_', Lit(setBoolSetExpr(nf, bs.keyExpr, bs.tmpVar, 'false', bs.initialBool), k: false)),
+                      'child': out,
+                    },
+                    ctorConst: false,
+                  );
+                }
               } else {
                 String? nf;
                 if (hasHover) {
@@ -5424,7 +5446,10 @@ extension _PureStates on Emitter {
         final ctrlDispose = <String>[
           for (final s in groupSlots.values) '    ${s.fieldName}.dispose();',
           for (final s in boolSlots.values) '    ${s.fieldName}.dispose();',
-          for (final s in boolSetSlots.values) '    ${s.fieldName}.dispose();',
+          for (final e in boolSetSlots.entries) ...[
+            if (emittedSetHover && e.key.$2 == 'hover') '    $setHoverClass.cancel(${e.value.fieldName});',
+            '    ${e.value.fieldName}.dispose();',
+          ],
           if (hasDynamicFlags) ...[
             '    for (final n in _flags.values) {',
             '      n.dispose();',
@@ -5492,11 +5517,129 @@ extension _PureStates on Emitter {
           _screenStateFields.add('final _${s.fieldName} = ValueNotifier<bool>(${s.initialBool});');
           _screenStateDisposes.add('_${s.fieldName}.dispose();');
         }
-        for (final s in boolSetSlots.values) {
+        for (final e in boolSetSlots.entries) {
+          final s = e.value;
           _screenStateFields.add('final _${s.fieldName} = ValueNotifier<Set<${s.keyType}>>(<${s.keyType}>{});');
+          if (emittedSetHover && e.key.$2 == 'hover') {
+            _screenStateDisposes.add('$setHoverClass.cancel(_${s.fieldName});');
+          }
           _screenStateDisposes.add('_${s.fieldName}.dispose();');
         }
       }
+    }
+
+    if (emittedSetHover) {
+      _pureStateDecls.add(
+        [
+          'class $setHoverClass<T> extends StatefulWidget {',
+          if (emittedSetHoverCursor)
+            '  const $setHoverClass({required this.notifier, required this.value, this.cursor = MouseCursor.defer, required this.child});'
+          else
+            '  const $setHoverClass({required this.notifier, required this.value, required this.child});',
+          '',
+          '  final ValueNotifier<Set<T>> notifier;',
+          '  final T value;',
+          if (emittedSetHoverCursor) '  final MouseCursor cursor;',
+          '  final Widget child;',
+          '',
+          '  static final _active = Expando<Map<Object?, Set<Object>>>();',
+          '  static final _pending = Expando<Set<void Function(PointerEvent)>>();',
+          '  static final _disposed = Expando<bool>();',
+          '',
+          '  static void cancel(ValueNotifier<Object?> notifier) {',
+          '    _disposed[notifier] = true;',
+          '    final routes = _pending[notifier];',
+          '    if (routes != null) {',
+          '      for (final r in routes.toList()) {',
+          '        WidgetsBinding.instance.pointerRouter.removeGlobalRoute(r);',
+          '      }',
+          '      routes.clear();',
+          '    }',
+          '    _active[notifier]?.clear();',
+          '  }',
+          '',
+          '  @override',
+          '  State<$setHoverClass<T>> createState() => ${setHoverClass}State<T>();',
+          '}',
+          '',
+          'class ${setHoverClass}State<T> extends State<$setHoverClass<T>> {',
+          '  var _entered = false;',
+          '  late T _enteredValue;',
+          '',
+          '  void _removeKey(ValueNotifier<Set<T>> notifier, T key) {',
+          '    if ($setHoverClass._disposed[notifier] == true) return;',
+          '    final cur = notifier.value;',
+          '    if (cur.contains(key)) {',
+          '      notifier.value = {for (final k in cur) if (k != key) k};',
+          '    }',
+          '  }',
+          '',
+          '  @override',
+          '  void dispose() {',
+          '    if (_entered) {',
+          '      _entered = false;',
+          '      final key = _enteredValue;',
+          '      final notifier = widget.notifier;',
+          '      $setHoverClass._active[notifier]?[key]?.remove(this);',
+          '      if ($setHoverClass._disposed[notifier] != true) {',
+          '        final routes = $setHoverClass._pending[notifier] ??= <void Function(PointerEvent)>{};',
+          '        late final void Function(PointerEvent) route;',
+          '        route = (_) {',
+          '          WidgetsBinding.instance.pointerRouter.removeGlobalRoute(route);',
+          '          routes.remove(route);',
+          '          Future<void>.microtask(() {',
+          '            if ($setHoverClass._disposed[notifier] == true) return;',
+          '            if ($setHoverClass._active[notifier]?[key]?.isEmpty ?? true) {',
+          '              _removeKey(notifier, key);',
+          '            }',
+          '          });',
+          '        };',
+          '        routes.add(route);',
+          '        WidgetsBinding.instance.pointerRouter.addGlobalRoute(route);',
+          '      }',
+          '    }',
+          '    super.dispose();',
+          '  }',
+          '',
+          '  @override',
+          '  Widget build(BuildContext context) {',
+          '    return MouseRegion(',
+          if (emittedSetHoverCursor) '      cursor: widget.cursor,',
+          '      opaque: false,',
+          '      onEnter: (_) {',
+          '        final notifier = widget.notifier;',
+          '        if (_entered) {',
+          '          $setHoverClass._active[notifier]?[_enteredValue]?.remove(this);',
+          '        }',
+          '        _entered = true;',
+          '        _enteredValue = widget.value;',
+          '        final map = $setHoverClass._active[notifier] ??= <Object?, Set<Object>>{};',
+          '        (map[widget.value] ??= <Object>{}).add(this);',
+          '        final cur = notifier.value;',
+          '        if (!cur.contains(widget.value)) {',
+          '          notifier.value = {...cur, widget.value};',
+          '        }',
+          '      },',
+          '      onExit: (_) {',
+          '        final notifier = widget.notifier;',
+          '        if (_entered) {',
+          '          _entered = false;',
+          '          final key = _enteredValue;',
+          '          $setHoverClass._active[notifier]?[key]?.remove(this);',
+          '          if ($setHoverClass._active[notifier]?[key]?.isEmpty ?? true) {',
+          '            _removeKey(notifier, key);',
+          '          }',
+          '        }',
+          '        if ($setHoverClass._active[notifier]?[widget.value]?.isEmpty ?? true) {',
+          '          _removeKey(notifier, widget.value);',
+          '        }',
+          '      },',
+          '      child: widget.child,',
+          '    );',
+          '  }',
+          '}',
+        ].join('\n'),
+      );
     }
 
     if (emittedLocalNotifier) {
