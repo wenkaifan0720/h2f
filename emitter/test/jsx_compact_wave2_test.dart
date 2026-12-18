@@ -169,6 +169,93 @@ void main() {
         if (tmp.existsSync()) tmp.deleteSync(recursive: true);
       }
     });
+
+    test('preserves CRLF bytes in shared SVG chunks even with varying triple-apostrophe values', () async {
+      // Dart raw multiline strings (`r'''...'''`) strip `\r` from `\r\n`. Shared
+      // chunks containing CRLF must emit escaped string literals so runtime SVG
+      // bytes match identically.
+      String makeCrlfSvg(String gradId, String accent) =>
+          '<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 240 160" width="240" height="160">'
+          '<defs><linearGradient id="$gradId" x1="0%" y1="0%" x2="100%" y2="100%">'
+          '<stop offset="0%" stop-color="$accent"/><stop offset="100%" stop-color="#0F172A"/>'
+          '</linearGradient></defs>'
+          '<g fill="url(#$gradId)">'
+          '<path d="M12 110 C42 60, 128 32, 224 94 L218 136 C152 146, 62 144, 12 110 Z"/>'
+          '<text x="12" y="24">Line 1\r\nLine 2\r\nLine 3</text>'
+          '</g></svg>';
+
+      final svgA = makeCrlfSvg("crlf'''Grad0", '#3B82F6');
+      final svgB = makeCrlfSvg("crlf'''Grad1", '#EF4444');
+      final svgC = makeCrlfSvg("crlf'''Grad2", '#10B981');
+
+      final root = _el(
+        'div',
+        id: 'crlf_root',
+        style: const {'display': 'flex', 'flex-direction': 'row', 'column-gap': '12px', 'width': '800px'},
+        kids: [
+          for (final (i, s) in [svgA, svgB, svgC].indexed)
+            _el(
+              'svg',
+              id: 'crlf_svg_$i',
+              style: const {'display': 'block', 'width': '120px', 'height': '80px'},
+              svg: s,
+            ),
+        ],
+      );
+
+      final tmp = Directory.systemTemp.createTempSync('h2f_svg_crlf_');
+      try {
+        final emitted = emitPages(
+          [_makePage(root, id: 'svg_crlf')],
+          tmp.path,
+          const Options(plain: true, sourceShapeOnly: true, states: false),
+        );
+        final dartCode = File(emitted.files.firstWhere((p) => p.endsWith('svg_crlf.dart'))).readAsStringSync();
+        expect(dartCode, contains('const _svgChunk'));
+        // Shared chunks with CRLF must use escaped single-quoted strings with `\r\n`, not `r'''`.
+        final chunkLines = [
+          for (final l in dartCode.split('\n'))
+            if (l.startsWith('const _svgChunk')) l,
+        ];
+        expect(chunkLines, isNotEmpty);
+        for (final cl in chunkLines) {
+          if (cl.contains(r'\r\n')) expect(cl, isNot(contains("r'''")));
+        }
+
+        final svgDecls = StringBuffer();
+        for (final line in dartCode.split('\n')) {
+          if (line.startsWith('const _svgChunk') || line.startsWith('const _svg')) {
+            svgDecls.writeln(line);
+          }
+        }
+        final probeNames = RegExp(r'^const (_svg\d+)\s*=', multiLine: true)
+            .allMatches(svgDecls.toString())
+            .map((m) => m.group(1)!)
+            .toList();
+        expect(probeNames.length, 3);
+
+        final harness = File('${tmp.path}/check_crlf.dart')
+          ..writeAsStringSync('''
+import 'dart:convert';
+${svgDecls.toString()}
+const allSvgs = <String>[${probeNames.join(', ')}];
+void main() {
+  print(jsonEncode(allSvgs));
+}
+''');
+        final res = await Process.run(Platform.resolvedExecutable, ['run', harness.path]);
+        expect(res.exitCode, 0, reason: 'Failed to run CRLF SVG harness:\n${res.stderr}');
+        final outJson = res.stdout.toString().trim();
+        expect(outJson, contains(r'\r\n'));
+        // Each of the 3 SVGs contains 2 CRLFs inside `<text>`, so 6 CRLFs survive intact.
+        expect(outJson.split(r'\r\n').length - 1, 6);
+        expect(outJson, contains("crlf'''Grad0"));
+        expect(outJson, contains("crlf'''Grad1"));
+        expect(outJson, contains("crlf'''Grad2"));
+      } finally {
+        if (tmp.existsSync()) tmp.deleteSync(recursive: true);
+      }
+    });
   });
 
   group('Pass 2 & 3: Leaf coalescing, top-down TableRow & post-state TableBox folding', () {
@@ -241,13 +328,13 @@ void main() {
       expect(RegExp(r"'Meta 0'").allMatches(code).length, 1);
     });
 
-    test('folds TableBox stride-k rows post-state after pruning dead tr:hover states', () {
+    test('folds TableRow lists top-down after pruning dead tr:hover states', () {
       final rows = [
-        ('94,210.50', '0.412', '38,814', '92%'),
-        ('94,209.00', '1.250', '117,761', '74%'),
-        ('94,207.50', '0.880', '82,902', '58%'),
-        ('94,206.00', '2.100', '197,832', '41%'),
-        ('94,204.50', '0.505', '47,573', '25%'),
+        ('94,210.50', '0.412', '38,814'),
+        ('94,209.00', '1.250', '117,761'),
+        ('94,207.50', '0.880', '82,902'),
+        ('94,206.00', '2.100', '197,832'),
+        ('94,204.50', '0.505', '47,573'),
       ];
       final root = _el(
         'table',
@@ -309,9 +396,148 @@ void main() {
         id: 'orderbook',
         stateIndex: {for (var i = 0; i < rows.length; i++) 'tr_$i:hover': ['tr_$i']},
       );
-      // All 5 rows should fold into a single loop instead of 5 unrolled TableRow/TableSlot blocks.
+      // All 5 rows should fold into a single loop instead of 5 unrolled TableRow blocks.
       expect(code, contains('for (final '));
-      expect(RegExp(r'TableRow\(|TableBand\(').allMatches(code).length, lessThanOrEqualTo(2));
+      expect(RegExp(r'TableRow\(').allMatches(code).length, lessThanOrEqualTo(2));
+    });
+
+    test('folds TableBox stride-k rows with clamped percentage bars post-state (plain & css_box) and preserves live hover', () {
+      final rows = [
+        ('94,210.50', '0.412', '38,814', '92%'),
+        ('94,209.00', '1.250', '117,761', '74%'),
+        ('94,207.50', '0.880', '82,902', '58%'),
+        ('94,206.00', '2.100', '197,832', '41%'),
+        ('94,204.50', '0.505', '47,573', '25%'),
+      ];
+      Map<String, dynamic> buildOrderTable({required bool liveHover}) => _el(
+        'table',
+        id: 'book',
+        style: const {
+          'display': 'table',
+          'width': '480px',
+          'border-collapse': 'collapse',
+          'background-color': 'rgb(15, 23, 42)',
+        },
+        kids: [
+          _el(
+            'tbody',
+            id: 'tb',
+            style: const {'display': 'table-row-group'},
+            kids: [
+              for (final (i, r) in rows.indexed)
+                _el(
+                  'tr',
+                  id: 'tr_$i',
+                  style: const {
+                    'display': 'table-row',
+                    'position': 'relative',
+                    'background-color': 'rgb(15, 23, 42)',
+                    'border-bottom-width': '1px',
+                    'border-bottom-style': 'solid',
+                    'border-bottom-color': 'rgb(30, 41, 59)',
+                  },
+                  states: {
+                    'tr_$i:hover': {
+                      'style': {
+                        'background-color': liveHover ? 'rgb(30, 41, 59)' : 'rgb(15, 23, 42)',
+                      },
+                    },
+                  },
+                  kids: [
+                    _el(
+                      'td',
+                      id: 'p_$i',
+                      style: const {'display': 'table-cell', 'position': 'relative', 'padding-top': '4px', 'padding-bottom': '4px'},
+                      kids: [
+                        _el(
+                          'div',
+                          id: 'bar_$i',
+                          style: {
+                            'display': 'block',
+                            'position': 'absolute',
+                            'top': '0px',
+                            'bottom': '0px',
+                            'right': '0px',
+                            'width': r.$4,
+                            'min-width': '4px',
+                            'max-width': '100%',
+                            'background-color': 'rgba(34, 197, 94, 0.14)',
+                          },
+                        ),
+                        _el('span', id: 'pt_$i', style: const {'display': 'inline'}, text: const {'font-size': '12px', 'color': 'rgb(34, 197, 94)'}, kids: [r.$1]),
+                      ],
+                    ),
+                    _el(
+                      'td',
+                      id: 's_$i',
+                      style: const {
+                        'display': 'table-cell',
+                        'padding-top': '4px',
+                        'padding-bottom': '4px',
+                        'background-color': 'rgb(15, 23, 42)',
+                      },
+                      states: liveHover
+                          ? {
+                              's_$i:hover': {
+                                'style': {'background-color': 'rgb(30, 41, 59)'},
+                              },
+                            }
+                          : null,
+                      text: const {'font-size': '12px', 'color': 'rgb(226, 232, 240)'},
+                      kids: [r.$2],
+                    ),
+                    _el(
+                      'td',
+                      id: 't_$i',
+                      style: const {'display': 'table-cell', 'padding-top': '4px', 'padding-bottom': '4px'},
+                      text: const {'font-size': '12px', 'color': 'rgb(148, 163, 184)'},
+                      kids: [r.$3],
+                    ),
+                  ],
+                ),
+            ],
+          ),
+        ],
+      );
+
+      final deadHoverCode = _emitSingle(
+        buildOrderTable(liveHover: false),
+        id: 'orderbook_tablebox',
+        stateIndex: {for (var i = 0; i < rows.length; i++) 'tr_$i:hover': ['tr_$i']},
+        options: const Options(plain: true, sourceShapeOnly: true, states: true, foldRepeats: true),
+      );
+      // Bordered collapsed table emits `TableBox` with `TableBand` + `TableSlot` spread-folded post-state:
+      // 1 tbody band (`rows: 5`) + row 0 (omits default `row: 0`) + 1 folded loop band (rows 1..4) = 3.
+      expect(deadHoverCode, contains('TableBox('));
+      expect(deadHoverCode, contains('for (final '));
+      expect(deadHoverCode, contains('...['));
+      expect(deadHoverCode, contains('.clamp('));
+      expect(RegExp(r'TableBand\(').allMatches(deadHoverCode).length, 3);
+
+      // Live hover state MUST NOT be collapsed into a stateless loop without per-row state identity.
+      final liveHoverCode = _emitSingle(
+        buildOrderTable(liveHover: true),
+        id: 'orderbook_live',
+        stateIndex: {for (var i = 0; i < rows.length; i++) 's_$i:hover': ['s_$i']},
+        options: const Options(plain: true, sourceShapeOnly: true, states: true, foldRepeats: true),
+      );
+      expect(liveHoverCode, contains('TableBox('));
+      expect(liveHoverCode, anyOf(contains('StateOwner('), contains('MouseRegion('), contains('ListenableBuilder(')));
+      // Live-hover cells keep their own stateful widget / listener (never stripped by post-state folding).
+      expect(liveHoverCode, contains('Color(0xFF1E293B)'));
+
+      // Also verify `plain: false` CSS-box TableBox path folds stride-k rows with clamped percentage bars.
+      final cssBoxCode = _emitSingle(
+        buildOrderTable(liveHover: false),
+        id: 'orderbook_cssbox',
+        stateIndex: {for (var i = 0; i < rows.length; i++) 'tr_$i:hover': ['tr_$i']},
+        options: const Options(plain: false, sourceShapeOnly: true, states: true, foldRepeats: true),
+      );
+      expect(cssBoxCode, contains('TableBox('));
+      expect(cssBoxCode, contains('for (final '));
+      expect(cssBoxCode, contains('...['));
+      expect(cssBoxCode, contains('.clamp('));
+      expect(RegExp(r'TableBand\(').allMatches(cssBoxCode).length, 3);
     });
   });
 
@@ -789,6 +1015,322 @@ void main() {
       } finally {
         if (tmp.existsSync()) tmp.deleteSync(recursive: true);
       }
+    });
+
+    test('recursive nested JSX component with same name never creates a cyclic Sel or overflows _walk', () {
+      // Exact trigger: flex-column TreeCard(header span, TreeCard(header span, "Done"))
+      Map<String, dynamic> treeCard(String id, String heading, List<dynamic> bodyKids) => _el(
+        'div',
+        id: id,
+        component: const {'name': 'TreeCard', 'props': {}},
+        style: const {
+          'display': 'flex',
+          'flex-direction': 'column',
+          'row-gap': '8px',
+          'padding-top': '12px',
+          'padding-bottom': '12px',
+          'padding-left': '14px',
+          'padding-right': '14px',
+          'background-color': 'rgb(255, 255, 255)',
+          'border-top-width': '1px',
+          'border-top-style': 'solid',
+          'border-top-color': 'rgb(226, 232, 240)',
+          'border-top-left-radius': '8px',
+          'border-top-right-radius': '8px',
+          'border-bottom-right-radius': '8px',
+          'border-bottom-left-radius': '8px',
+        },
+        kids: [
+          _el('span', id: '${id}_hdr', style: const {'display': 'inline'}, text: const {'font-size': '14px', 'font-weight': '600', 'color': 'rgb(15, 23, 42)'}, kids: [heading]),
+          ...bodyKids,
+        ],
+      );
+
+      final root = _el(
+        'div',
+        id: 'tree_root',
+        style: const {'display': 'flex', 'flex-direction': 'column', 'row-gap': '12px', 'width': '480px'},
+        kids: [
+          treeCard('tc_outer', 'Parent task', [
+            treeCard('tc_inner', 'Child task', [
+              _el('span', id: 'tc_done', style: const {'display': 'inline'}, text: const {'font-size': '12px', 'color': 'rgb(22, 163, 74)'}, kids: ['Done']),
+            ]),
+          ]),
+        ],
+      );
+
+      for (final plain in [true, false]) {
+        final code = _emitSingle(
+          root,
+          id: 'tree_screen',
+          options: Options(plain: plain, sourceShapeOnly: true, states: false, foldRepeats: true),
+        );
+        expect(code, contains('Parent task'));
+        expect(code, contains('Child task'));
+        expect(code, contains('Done'));
+      }
+    });
+
+    test('library name allocator prevents duplicate _wordJoiner and _svgChunk private constants', () {
+      // 1. Repeat named `wordJoiner` alongside `req/s` text that emits `const _wordJoiner`.
+      final wjRoot = _el(
+        'div',
+        id: 'wj_root',
+        component: const {'repeat': 'wordJoiner'},
+        style: const {'display': 'flex', 'flex-direction': 'column', 'row-gap': '8px', 'width': '400px'},
+        kids: [
+          for (var i = 0; i < 4; i++)
+            _el(
+              'div',
+              id: 'wj_tile_$i',
+              component: const {'name': 'MetricTile', 'props': {}},
+              style: const {
+                'display': 'flex',
+                'flex-direction': 'row',
+                'justify-content': 'space-between',
+                'padding-top': '10px',
+                'padding-bottom': '10px',
+                'padding-left': '12px',
+                'padding-right': '12px',
+                'background-color': 'rgb(255, 255, 255)',
+              },
+              kids: [
+                _el('span', id: 'wj_k_$i', style: const {'display': 'inline'}, text: const {'font-size': '13px', 'color': 'rgb(15, 23, 42)'}, kids: ['Rate $i']),
+                _el('span', id: 'wj_v_$i', style: const {'display': 'inline'}, text: const {'font-size': '13px', 'color': 'rgb(59, 130, 246)'}, kids: ['${100 + i} req/s']),
+              ],
+            ),
+        ],
+      );
+      final wjCode = _emitSingle(wjRoot, id: 'wj_screen');
+      expect(RegExp(r'^const _wordJoiner\s*=', multiLine: true).allMatches(wjCode).length, lessThanOrEqualTo(1));
+
+      // 2. Repeat named `svgChunk` alongside inline factored SVGs that emit `const _svgChunk*`.
+      String makeInlineSvg(String gradId, String accent) =>
+          '<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 240 160" width="240" height="160">'
+          '<defs><linearGradient id="$gradId" x1="0%" y1="0%" x2="100%" y2="100%">'
+          '<stop offset="0%" stop-color="$accent"/><stop offset="100%" stop-color="#0F172A"/>'
+          '</linearGradient></defs>'
+          '<g fill="url(#$gradId)">'
+          '<path d="M12 110 C42 60, 128 32, 224 94 L218 136 C152 146, 62 144, 12 110 Z"/>'
+          '</g></svg>';
+
+      final scRoot = _el(
+        'div',
+        id: 'sc_root',
+        style: const {'display': 'flex', 'flex-direction': 'column', 'row-gap': '10px', 'width': '480px'},
+        kids: [
+          _el(
+            'div',
+            id: 'sc_svgs',
+            style: const {'display': 'flex', 'flex-direction': 'row', 'column-gap': '8px'},
+            kids: [
+              _el('svg', id: 'sc_s0', style: const {'display': 'block', 'width': '80px', 'height': '60px'}, svg: makeInlineSvg('g0', '#3B82F6')),
+              _el('svg', id: 'sc_s1', style: const {'display': 'block', 'width': '80px', 'height': '60px'}, svg: makeInlineSvg('g1', '#EF4444')),
+              _el('svg', id: 'sc_s2', style: const {'display': 'block', 'width': '80px', 'height': '60px'}, svg: makeInlineSvg('g2', '#10B981')),
+            ],
+          ),
+          _el(
+            'section',
+            id: 'sc_list',
+            component: const {'repeat': 'svgChunk'},
+            style: const {'display': 'flex', 'flex-direction': 'column', 'row-gap': '8px'},
+            kids: [
+              for (var i = 0; i < 4; i++)
+                _el(
+                  'article',
+                  id: 'sc_card_$i',
+                  component: const {'name': 'IssueCard', 'props': {}},
+                  style: const {
+                    'display': 'flex',
+                    'flex-direction': 'row',
+                    'justify-content': 'space-between',
+                    'padding-top': '10px',
+                    'padding-bottom': '10px',
+                    'padding-left': '12px',
+                    'padding-right': '12px',
+                    'background-color': 'rgb(255, 255, 255)',
+                  },
+                  kids: [
+                    _el('span', id: 'sc_a_$i', style: const {'display': 'inline'}, text: const {'font-size': '13px', 'color': 'rgb(15, 23, 42)'}, kids: ['ENG-$i']),
+                    _el('span', id: 'sc_b_$i', style: const {'display': 'inline'}, text: const {'font-size': '13px', 'color': 'rgb(71, 85, 105)'}, kids: ['Title $i']),
+                  ],
+                ),
+            ],
+          ),
+        ],
+      );
+      final scCode = _emitSingle(scRoot, id: 'sc_screen');
+      expect(RegExp(r'^const _svgChunk\s*=', multiLine: true).allMatches(scCode).length, 1);
+      // Both the repeat data list and the SVG chunks must have unique top-level names.
+      final topConsts = RegExp(r'^const (_[A-Za-z0-9_]+)\s*=', multiLine: true)
+          .allMatches(scCode)
+          .map((m) => m.group(1)!)
+          .toList();
+      expect(topConsts.toSet().length, topConsts.length, reason: 'Duplicate top-level consts: $topConsts');
+    });
+
+    test('manifest preserves bundled RecordX column schemas and resolves hoisted tone metadata', () {
+      const palettes = [
+        ('rgb(220, 252, 231)', 'rgb(22, 163, 74)', 'rgb(21, 128, 61)'),
+        ('rgb(219, 234, 254)', 'rgb(37, 99, 235)', 'rgb(29, 78, 216)'),
+      ];
+      final root = _el(
+        'div',
+        id: 'm_root',
+        style: const {'display': 'flex', 'flex-direction': 'column', 'row-gap': '16px', 'width': '600px'},
+        kids: [
+          // 1. 7-field bundled IssueCard repeat (`_issues`)
+          _el(
+            'section',
+            id: 'm_issues',
+            component: const {'repeat': 'issues'},
+            style: const {'display': 'flex', 'flex-direction': 'column', 'row-gap': '10px'},
+            kids: [
+              for (var i = 0; i < 5; i++)
+                _el(
+                  'article',
+                  id: 'mi_$i',
+                  component: const {'name': 'IssueCard', 'props': {}},
+                  style: const {
+                    'display': 'flex',
+                    'flex-direction': 'column',
+                    'row-gap': '6px',
+                    'padding-top': '10px',
+                    'padding-bottom': '10px',
+                    'padding-left': '12px',
+                    'padding-right': '12px',
+                    'background-color': 'rgb(255, 255, 255)',
+                    'border-top-width': '1px',
+                    'border-top-style': 'solid',
+                    'border-top-color': 'rgb(226, 232, 240)',
+                  },
+                  kids: [
+                    _el('span', id: 'mk_$i', style: const {'display': 'inline'}, text: const {'font-size': '11px', 'color': 'rgb(100, 116, 139)'}, kids: ['ENG-${100 + i}']),
+                    _el('span', id: 'mp_$i', style: const {'display': 'inline'}, text: const {'font-size': '11px', 'color': 'rgb(239, 68, 68)'}, kids: ['P$i']),
+                    _el('h3', id: 'mt_$i', style: const {'display': 'block'}, text: const {'font-size': '15px', 'font-weight': '600', 'color': 'rgb(15, 23, 42)'}, kids: ['Task $i']),
+                    _el('p', id: 'md_$i', style: const {'display': 'block'}, text: const {'font-size': '13px', 'color': 'rgb(71, 85, 105)'}, kids: ['Summary $i']),
+                    _el('span', id: 'mo_$i', style: const {'display': 'inline'}, text: const {'font-size': '12px', 'color': 'rgb(51, 65, 85)'}, kids: ['Owner $i']),
+                    _el('span', id: 'mc_$i', style: const {'display': 'inline'}, text: const {'font-size': '12px', 'color': 'rgb(59, 130, 246)'}, kids: ['Core-$i']),
+                    _el('span', id: 'me_$i', style: const {'display': 'inline'}, text: const {'font-size': '12px', 'color': 'rgb(100, 116, 139)'}, kids: ['${i + 1}d']),
+                  ],
+                ),
+            ],
+          ),
+          // 2. Tone-hoisted RetentionCell repeat (`_cohorts`)
+          _el(
+            'section',
+            id: 'm_cohorts',
+            component: const {'repeat': 'cohorts'},
+            style: const {'display': 'flex', 'flex-direction': 'row', 'flex-wrap': 'wrap', 'column-gap': '6px', 'row-gap': '6px'},
+            kids: [
+              for (var i = 0; i < 6; i++)
+                _el(
+                  'div',
+                  id: 'mc_cell_$i',
+                  component: const {'name': 'RetentionCell', 'props': {}},
+                  style: {
+                    'display': 'flex',
+                    'flex-direction': 'column',
+                    'padding-top': '6px',
+                    'padding-bottom': '6px',
+                    'padding-left': '10px',
+                    'padding-right': '10px',
+                    'background-color': palettes[i % 2].$1,
+                    'border-top-width': '1px',
+                    'border-top-style': 'solid',
+                    'border-top-color': palettes[i % 2].$2,
+                  },
+                  kids: [
+                    _el('span', id: 'mc_p_$i', style: const {'display': 'inline'}, text: {'font-size': '13px', 'font-weight': '600', 'color': palettes[i % 2].$3}, kids: ['${90 - i * 5}%']),
+                    _el('span', id: 'mc_w_$i', style: const {'display': 'inline'}, text: {'font-size': '10px', 'color': palettes[i % 2].$2}, kids: ['W$i']),
+                  ],
+                ),
+            ],
+          ),
+        ],
+      );
+
+      final tmp = Directory.systemTemp.createTempSync('h2f_manifest_w2_');
+      try {
+        final emitted = emitPagesDetailed(
+          [_makePage(root, id: 'manifest_screen')],
+          tmp.path,
+          const Options(plain: true, sourceShapeOnly: true, states: false, foldRepeats: true),
+        );
+        final manifest = emitted.manifest;
+        final issuesTable = manifest.repeatTables.firstWhere((t) => t.name == '_issues');
+        expect(issuesTable.params.length, 7, reason: 'Bundled IssueCard table must retain all 7 column schemas');
+        expect(issuesTable.rows.length, 5);
+
+        final cohortsTable = manifest.repeatTables.firstWhere((t) => t.name == '_cohorts');
+        final toneParam = cohortsTable.params.firstWhere((p) => p.name == 'tone');
+        expect(toneParam.semanticRole, 'color');
+        final firstToneRow = cohortsTable.rows.first['tone'];
+        expect(firstToneRow, isA<Map<String, Object?>>(), reason: 'Tone cell must resolve to structured map, not raw identifier string');
+
+        final allDecls = manifest.declarations;
+        final cohortsDecl = allDecls.firstWhere((d) => d.name == '_cohorts');
+        expect(cohortsDecl.hasColor, isTrue);
+        final toneDecl = allDecls.firstWhere((d) => d.name == '_retentionCellTone');
+        expect(toneDecl.isConst, isTrue);
+        expect(toneDecl.hasColor, isTrue);
+      } finally {
+        if (tmp.existsSync()) tmp.deleteSync(recursive: true);
+      }
+    });
+
+    test('_uniteByComponent hasListSel rejects unequal children lists inside nested Ref children', () {
+      // Exact trigger: FeedCard with 5 common spans then a nested flex section with optional footer.
+      Map<String, dynamic> feedCard(int i, {required bool withFooter}) => _el(
+        'article',
+        id: 'nf_$i',
+        component: const {'name': 'FeedCard', 'props': {}},
+        style: const {
+          'display': 'flex',
+          'flex-direction': 'column',
+          'row-gap': '6px',
+          'padding-top': '12px',
+          'padding-bottom': '12px',
+          'padding-left': '14px',
+          'padding-right': '14px',
+          'background-color': 'rgb(255, 255, 255)',
+          'border-top-width': '1px',
+          'border-top-style': 'solid',
+          'border-top-color': 'rgb(226, 232, 240)',
+        },
+        kids: [
+          for (var s = 0; s < 5; s++)
+            _el('span', id: 'nfs_${i}_$s', style: const {'display': 'inline'}, text: const {'font-size': '12px', 'color': 'rgb(15, 23, 42)'}, kids: ['Fixed label $s']),
+          _el(
+            'section',
+            id: 'nf_sec_$i',
+            style: const {'display': 'flex', 'flex-direction': 'column', 'row-gap': '4px', 'padding-top': '8px'},
+            kids: [
+              _el('h4', id: 'nfh_$i', style: const {'display': 'block'}, text: const {'font-size': '14px', 'color': 'rgb(15, 23, 42)'}, kids: ['Card $i']),
+              if (withFooter)
+                _el('span', id: 'nff_$i', style: const {'display': 'inline'}, text: const {'font-size': '11px', 'color': 'rgb(100, 116, 139)'}, kids: ['Footer $i']),
+            ],
+          ),
+        ],
+      );
+
+      final root = _el(
+        'div',
+        id: 'nf_root',
+        style: const {'display': 'flex', 'flex-direction': 'column', 'row-gap': '10px', 'width': '420px'},
+        kids: [
+          feedCard(0, withFooter: true),
+          feedCard(1, withFooter: true),
+          feedCard(2, withFooter: false),
+          feedCard(3, withFooter: false),
+        ],
+      );
+
+      final code = _emitSingle(root, id: 'nested_feed_screen');
+      expect(code, isNot(contains('children: (detailed ?')));
+      expect(code, isNot(contains('children: (data.detailed ?')));
+      expect(code, isNot(contains('children: (alt ?')));
+      expect(code, isNot(contains('children: (data.alt ?')));
     });
   });
 }

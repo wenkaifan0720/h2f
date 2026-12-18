@@ -1054,15 +1054,7 @@ extension _RepeatLoops on Emitter {
   void _foldRepeats({bool postState = false}) {
     final byName = {for (final d in _defs) d.name: d};
     final expandedMemo = Expando<int>();
-    final takenData = <String>{
-      ...options.reservedNames,
-      screenClass,
-      for (final d in _defs) d.name,
-      for (final dd in _dataDecls) dd.name,
-      for (final (nm, _) in _toneDecls) nm,
-      ..._svgs.values,
-      ..._images.values,
-    };
+    final takenData = _libraryReservedNames();
 
     final dataByContent = <String, String>{
       for (final dd in _dataDecls) '${dd.elementType}\u001E${dd.items.map(_exprKey).join('\u001F')}': dd.name,
@@ -1106,11 +1098,14 @@ extension _RepeatLoops on Emitter {
       }
       if (name == null) return null;
       takenData.add(name);
-      _dataDecls.add(
-        _DataDecl(name, elemType, rows, [
-          for (final (key, type) in columns) (key, type, def.roles[key] ?? key),
-        ], def.sources),
-      );
+      final colSchemas =
+          columns.length == 1 &&
+              rows.isNotEmpty &&
+              rows.first is RecordX &&
+              def.recordFields[columns.single.$1] != null
+          ? def.recordFields[columns.single.$1]!
+          : [for (final (key, type) in columns) (key, type, def.roles[key] ?? key)];
+      _dataDecls.add(_DataDecl(name, elemType, rows, colSchemas, def.sources));
       dataByContent[contentKey] = name;
       return name;
     }

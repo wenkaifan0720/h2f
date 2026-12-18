@@ -619,7 +619,8 @@ List<int> _percentDecoded(String s) {
 }
 
 /// A Dart string literal of [s]: raw and multi-line where it can be.
-String _raw(String s) => s.contains("'''") || s.endsWith("'") ? str(s) : "r'''$s'''";
+String _raw(String s) =>
+    s.contains("'''") || s.endsWith("'") || s.contains('\r') || s.startsWith('\n') ? str(s) : "r'''$s'''";
 
 /// A line segment has no interior to fill (SVG 2 §13.4). flutter_svg's
 /// path renderer can draw its fill as a hairline under a translucent stroke.

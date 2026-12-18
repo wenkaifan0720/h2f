@@ -404,6 +404,31 @@ class Emitter {
 
   final List<_DataDecl> _dataDecls = [];
   final List<(String name, RecordX value)> _toneDecls = [];
+
+  /// All top-level private and public identifiers reserved or already claimed
+  /// within this screen library (`part` files share one library scope).
+  Set<String> _libraryReservedNames() => <String>{
+    ...options.reservedNames,
+    screenClass,
+    '_${screenClass}State',
+    if (_screenControllerClass != null) _screenControllerClass!,
+    if (_screenScopeClass != null) _screenScopeClass!,
+    '_wordJoiner',
+    '_unfocus',
+    '_KeyframeDriver',
+    '_Interact',
+    '_FocusWithin',
+    '_FocusState',
+    '_motion',
+    '_animations',
+    for (final d in _defs) d.name,
+    for (final a in _animWidgetDefs) a.cls,
+    for (final dd in _dataDecls) dd.name,
+    for (final (nm, _) in _toneDecls) nm,
+    ..._svgs.values,
+    ..._images.values,
+    ..._timingNames.values,
+  };
   bool _usesCssBox = false, _usesPictures = false, _usesUi = false;
   bool usesRequests = false;
   bool usesNavigation = false;
@@ -536,7 +561,28 @@ class Emitter {
         _fuseContainersFinal();
       }
       _pruneDegenerateSelsAndDeadLocalStates();
-      if (options.foldRepeats) _phase('repeats post-state', () => _foldRepeats(postState: true));
+      if (options.foldRepeats) {
+        final prePostState = verifyWhole
+            ? _wholeTreeKey(
+                _tree!,
+                defs: {for (final d in _defs) d.name: d},
+                dataDecls: {for (final dd in _dataDecls) dd.name: dd.items},
+                toneDecls: {for (final (nm, rec) in _toneDecls) nm: rec},
+              )
+            : null;
+        _phase('repeats post-state', () => _foldRepeats(postState: true));
+        if (verifyWhole) {
+          final afterPostState = _wholeTreeKey(
+            _tree!,
+            defs: {for (final d in _defs) d.name: d},
+            dataDecls: {for (final dd in _dataDecls) dd.name: dd.items},
+            toneDecls: {for (final (nm, rec) in _toneDecls) nm: rec},
+          );
+          if (prePostState != afterPostState) {
+            stderr.writeln('WHOLE_TREE_MISMATCH [REPEATS_POST_STATE] ${page.id} (keys=${options.keys})');
+          }
+        }
+      }
       _countCssBox();
     } finally {
       mathViewportWidth = was.$1;
@@ -1380,7 +1426,7 @@ class Emitter {
             for (final e in _svgs.entries)
               if (allParts.any((s) => s.contains(e.value))) (e.value, e.key),
           ],
-          {...options.reservedNames, screenClass, for (final d in _defs) d.name, ..._svgs.values, ..._images.values},
+          _libraryReservedNames(),
         )) ...['', d],
         for (final e in _images.entries) ...['', "final ${e.value} = base64Decode('${e.key}');"],
         if (_motion.isNotEmpty) ...[
@@ -12896,15 +12942,60 @@ class Emitter {
       return out;
     }
 
-    bool hasListSel(X root) {
+    bool hasListSel(X root, Set<X> seen) {
+      if (!seen.add(root)) return false;
+      if (root is Ref) return hasListSel(root.body, seen);
       if (root is Sel) {
         if (root.on is ListX || root.off is ListX) return true;
-        return hasListSel(root.on) || hasListSel(root.off);
+        return hasListSel(root.on, seen) || hasListSel(root.off, seen);
       }
       for (final k in _kids(root)) {
-        if (hasListSel(k)) return true;
+        if (hasListSel(k, seen)) return true;
       }
       return false;
+    }
+
+    bool hasCycle(X root, Set<Ref> visiting, Set<Ref> visited) {
+      if (root is Ref) {
+        if (visiting.contains(root)) return true;
+        if (!visited.add(root)) return false;
+        visiting.add(root);
+        final cyclic = hasCycle(root.body, visiting, visited);
+        visiting.remove(root);
+        return cyclic;
+      }
+      if (root is Sel) {
+        return hasCycle(root.on, visiting, visited) || hasCycle(root.off, visiting, visited);
+      }
+      for (final k in _kids(root)) {
+        if (hasCycle(k, visiting, visited)) return true;
+      }
+      return false;
+    }
+
+    Set<Ref> descendantsOf(Ref start, Map<Ref, Set<Ref>> cache) {
+      if (cache[start] case final hit?) return hit;
+      final out = Set<Ref>.identity();
+      final seen = Set<X>.identity();
+      void walk(X x) {
+        if (!seen.add(x)) return;
+        if (x is Ref) {
+          if (!identical(x, start)) out.add(x);
+          walk(x.body);
+          return;
+        }
+        if (x is Sel) {
+          walk(x.on);
+          walk(x.off);
+          return;
+        }
+        for (final k in _kids(x)) {
+          walk(k);
+        }
+      }
+
+      walk(start.body);
+      return cache[start] = out;
     }
 
     bool mergeWithinBudget(List<Ref> merged, Map<Ref, X> bodies) {
@@ -12917,6 +13008,15 @@ class Emitter {
       var uiCount = 0;
       var forwardedEst = 0;
       try {
+        final visited = Set<Ref>.identity();
+        final visiting = Set<Ref>.identity();
+        for (final r in merged) {
+          if (hasCycle(r, visiting, visited)) return false;
+        }
+        final selSeen = Set<X>.identity();
+        for (final r in merged) {
+          if (hasListSel(r, selSeen)) return false;
+        }
         for (final r in merged) {
           final sig = StringBuffer();
           final leaves = <_Leaf>[];
@@ -12987,6 +13087,7 @@ class Emitter {
       };
       for (var round = 0; round < 3; round++) {
         _ownerOrder.clear();
+        final descCache = Map<Ref, Set<Ref>>.identity();
         final shapes = <String, List<Ref>>{};
         for (final r in rs) {
           shapes.putIfAbsent(_shapeOf(r.body, '', {}), () => []).add(r);
@@ -13001,6 +13102,18 @@ class Emitter {
           for (var j = i + 1; j < shapeList.length; j++) {
             final b = shapeList[j];
             if (selAttrsOf(b.first.body).length >= 2) continue;
+            // Never unify an ancestor component instance with a nested instance
+            // of the same component (e.g. recursive TreeCard inside TreeCard),
+            // which would otherwise introduce a cyclic Ref graph.
+            final nestedOverlap = a.any(
+              (ra) => b.any(
+                (rb) =>
+                    identical(ra, rb) ||
+                    descendantsOf(ra, descCache).contains(rb) ||
+                    descendantsOf(rb, descCache).contains(ra),
+              ),
+            );
+            if (nestedOverlap) continue;
             final sizeB = _expanded(b.first.body, sizes);
             if (sizeA + sizeB > 20000) continue;
 
@@ -13046,14 +13159,19 @@ class Emitter {
             final trial = Map<Ref, X>.identity(), memo = <(X, String), String>{};
             var cost = 0;
             final whole = _unite(on.first.body, off.first.body, true, propName, '', trial, memo, (n) => cost += n, sizes, {});
-            if (whole is Sel || hasListSel(whole) || cost * 2 > sizeA + sizeB) continue;
-            final candBodies = Map<Ref, X>.identity();
+            if (whole is Sel || cost * 2 > sizeA + sizeB) continue;
+            final onBodies = Map<Ref, X>.identity();
             for (final r in on) {
-              candBodies[r] = _unite(r.body, off.first.body, true, propName, '', candBodies, memo, (_) {}, sizes, {});
+              onBodies[r] = _unite(r.body, off.first.body, true, propName, '', onBodies, memo, (_) {}, sizes, {});
             }
+            final offBodies = Map<Ref, X>.identity();
             for (final r in off) {
-              candBodies[r] = _unite(r.body, on.first.body, false, propName, '', candBodies, memo, (_) {}, sizes, {});
+              offBodies[r] = _unite(r.body, on.first.body, false, propName, '', offBodies, memo, (_) {}, sizes, {});
             }
+            if (onBodies.keys.any(offBodies.containsKey)) continue;
+            final candBodies = Map<Ref, X>.identity()
+              ..addAll(onBodies)
+              ..addAll(offBodies);
             if (!mergeWithinBudget([...on, ...off], candBodies)) continue;
             final ratio = cost / (sizeA + sizeB);
             final better =
@@ -13532,10 +13650,10 @@ class Emitter {
 
     // Hoist unique style-tone records when `toneParam != null`.
     String? toneRecordType;
+    final toneFields = <(String, String, int)>[];
     final toneConstByRef = Map<Ref, Lit>.identity();
     final styleSeriesKeys = toneParam == null ? const <String>{} : styleSeriesSet;
     if (toneParam != null) {
-      final toneFields = <(String, String, int)>[];
       final seenToneF = <String>{};
       for (final i in styleRepIndices) {
         final fn = names[i]!;
@@ -13546,12 +13664,7 @@ class Emitter {
       final toneBase = '_${rawStem[0].toLowerCase()}${rawStem.substring(1)}Tone';
       final usedToneNames = <String>{
         ...taken,
-        ...options.reservedNames,
-        screenClass,
-        for (final (nm, _) in _toneDecls) nm,
-        for (final dd in _dataDecls) dd.name,
-        ..._svgs.values,
-        ..._images.values,
+        ..._libraryReservedNames(),
       };
       String claimToneName() {
         if (!usedToneNames.contains(toneBase) && !tokens.isTaken(toneBase)) {
@@ -13627,6 +13740,16 @@ class Emitter {
             bundleParam: bundleParam,
             for (final i in nonContentIndices) names[i]!: first[i].role,
           },
+          recordFields: {
+            bundleParam: [
+              for (final f in contentFields) (f.$1, f.$2, first[f.$3].role),
+              if (toneParam != null) (toneParam, toneRecordType!, toneParam),
+            ],
+            if (toneParam != null)
+              toneParam: [
+                for (final f in toneFields) (f.$1, f.$2, first[f.$3].role),
+              ],
+          },
         ),
       );
       for (final r in g) {
@@ -13678,6 +13801,11 @@ class Emitter {
           roles: {
             for (final i in directIndices) names[i]!: first[i].role,
             toneParam: toneParam,
+          },
+          recordFields: {
+            toneParam: [
+              for (final f in toneFields) (f.$1, f.$2, first[f.$3].role),
+            ],
           },
         ),
       );
@@ -17909,12 +18037,14 @@ class _Def {
     this.doc,
     this.sources = const [],
     this.roles = const {},
+    this.recordFields = const {},
     Map<String, String> owners = const {},
   }) : owners = Map<String, String>.of(owners);
   final String name;
 
   final List<Node> sources;
   final Map<String, String> roles;
+  final Map<String, List<(String, String, String)>> recordFields;
 
   /// The owners of states its uses differ in, and their parameters.
   final Map<String, String> owners;
