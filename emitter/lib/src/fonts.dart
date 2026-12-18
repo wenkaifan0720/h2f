@@ -163,6 +163,7 @@ _TrackTable? _readTracking(File file) {
       values = [for (var i = 0; i < nSizes; i++) b.getInt16(trak + exactOff + i * 2).toDouble()];
     } else if (negTrack != null && negOff != null && posTrack != null && posOff != null) {
       if (!validValues(negOff) || !validValues(posOff)) return null;
+      if (negOff != posOff && overlaps(negOff, negOff + nSizes * 2, posOff, posOff + nSizes * 2)) return null;
       final frac = -negTrack / (posTrack - negTrack);
       values = [
         for (var i = 0; i < nSizes; i++)

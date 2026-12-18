@@ -877,6 +877,90 @@ export default function Home(_p: SettingsProps) { return <Tile />; }
       final snippet = dart2.substring(idxSys, (idxSys + 120).clamp(0, dart2.length));
       expect(snippet, contains('fontFamily:'));
       expect(snippet, isNot(contains("package: 'demo'")));
+
+      // Case 3: emitPages + familyPerPage keep system Helvetica and .SF NS canonical
+      // even when author @font-face rules share those names with different files.
+      final authorHelvA = File('${tmp.path}/AuthorHelvA.ttf')..writeAsBytesSync(List.filled(64, 21));
+      final authorHelvB = File('${tmp.path}/AuthorHelvB.ttf')..writeAsBytesSync(List.filled(64, 22));
+      final pageA = Page.fromJson({
+        'viewport': {'width': 390, 'height': 844},
+        'fonts': [
+          {'family': 'Helvetica', 'file': authorHelvA.path, 'weight': '400', 'style': 'normal'},
+          {'family': 'Helvetica', 'file': '/System/Library/Fonts/Helvetica.ttc', 'weight': '400', 'style': 'normal'},
+          {'family': '.SF NS', 'file': authorSf.path, 'weight': '400', 'style': 'normal'},
+          {'family': '.SF NS', 'file': '/System/Library/Fonts/SFNS.ttf', 'weight': '400', 'style': 'normal'},
+        ],
+        'root': {
+          'id': 'e0',
+          'tag': 'div',
+          'attrs': <String, String>{},
+          'style': {'display': 'block'},
+          'children': [
+            {
+              'id': 'a1',
+              'tag': 'p',
+              'attrs': <String, String>{},
+              'style': {'display': 'block'},
+              'text': {'font-family': '"Helvetica"', 'font-size': '16px', 'font-weight': '400'},
+              'children': [
+                {'text': 'AuthorHelv'},
+              ],
+            },
+            {
+              'id': 'a2',
+              'tag': 'p',
+              'attrs': <String, String>{},
+              'style': {'display': 'block'},
+              'text': {'font-family': 'sans-serif', 'font-size': '16px', 'font-weight': '400'},
+              'children': [
+                {'text': 'SystemSans'},
+              ],
+            },
+            {
+              'id': 'a3',
+              'tag': 'p',
+              'attrs': <String, String>{},
+              'style': {'display': 'block'},
+              'text': {'font-family': 'system-ui', 'font-size': '16px', 'font-weight': '400'},
+              'children': [
+                {'text': 'SystemUi'},
+              ],
+            },
+          ],
+        },
+      }, id: 'page_a');
+      final pageB = Page.fromJson({
+        'viewport': {'width': 390, 'height': 844},
+        'fonts': [
+          {'family': 'Helvetica', 'file': authorHelvB.path, 'weight': '400', 'style': 'normal'},
+        ],
+        'root': {
+          'id': 'e0',
+          'tag': 'p',
+          'attrs': <String, String>{},
+          'style': {'display': 'block'},
+          'text': {'font-family': '"Helvetica"', 'font-size': '16px', 'font-weight': '400'},
+          'children': [
+            {'text': 'OtherHelv'},
+          ],
+        },
+      }, id: 'page_b');
+
+      // familyKey keeps system faces canonical and excludes system files from author keys.
+      expect(pageA.familyKey(pageA.fonts[1]), 'Helvetica');
+      expect(pageA.familyKey(pageA.fonts[3]), '.SF NS');
+      expect(pageA.familyKey(pageA.fonts[0]), startsWith('Helvetica#'));
+      expect(pageA.familyKey(pageA.fonts[2]), startsWith('.SF NS#'));
+
+      final outDir = Directory('${tmp.path}/emitted_multi')..createSync();
+      emitPages([pageA, pageB], outDir.path, const Options(plain: true, keys: false, package: 'demo'));
+      final pageADart = File('${outDir.path}/page_a.dart').readAsStringSync();
+      // Author Helvetica gets keyed hash + package: 'demo'; system sans-serif stays canonical 'Helvetica' without hash.
+      expect(pageADart, contains("fontFamily: '${pageA.familyKey(pageA.fonts[0])}', package: 'demo'"));
+      expect(pageADart, contains("Text('SystemSans', style: TextStyle(fontFamily: 'Helvetica'"));
+      expect(pageADart, contains("Text('SystemUi', style: TextStyle(fontFamily: '.SF NS'"));
+      expect(pageADart, isNot(contains("Text('SystemSans', style: TextStyle(fontFamily: 'Helvetica#")));
+      expect(pageADart, isNot(contains("Text('SystemUi', style: TextStyle(fontFamily: '.SF NS#")));
     } finally {
       tmp.deleteSync(recursive: true);
     }
@@ -1162,6 +1246,20 @@ export default function Home(_p: SettingsProps) { return <Tile />; }
       ob.setUint16(100 + 20 + 6, 28);
       final overlap = File('${tmp.path}/overlap.ttf')..writeAsBytesSync(overlapBytes);
       expect(fontTracking(overlap.path, 15), 0.0);
+
+      // 8. Partially overlapping interpolated track value arrays ([44,48) vs [46,50)) rejected cleanly.
+      final interpOverlapBytes = makeTable(
+        tracks: [
+          (-1.0, [-60, 0]),
+          (1.0, [20, 40]),
+        ],
+        sizes: [16.0, 32.0],
+      );
+      final iob = ByteData.sublistView(interpOverlapBytes);
+      // Track 0 valueOffset is 44; set Track 1 valueOffset to 46 so [44,48) and [46,50) overlap.
+      iob.setUint16(100 + 28 + 6, 46);
+      final interpOverlap = File('${tmp.path}/interp_overlap.ttf')..writeAsBytesSync(interpOverlapBytes);
+      expect(fontTracking(interpOverlap.path, 16), 0.0);
     } finally {
       tmp.deleteSync(recursive: true);
     }

@@ -271,21 +271,21 @@ class Page {
     return out;
   }
 
-  /// Whether [face]'s family is the system's: its first face is a file of
-  /// macOS's own. The platform's font manager has every weight and style of
-  /// such a family under its own name ([Face.loadFamily]), which [familyKey]
-  /// keeps; an app bundles none of it (package.dart) and the guard loads none
-  /// of it.
-  bool isSystemFamily(Face face) => fonts.firstWhere((f) => f.loadFamily == face.loadFamily, orElse: () => face).system;
+  /// Whether [face] is a system face of macOS's own. The platform's font
+  /// manager has every weight and style of such a family under its canonical
+  /// name ([Face.loadFamily]), which [familyKey] keeps; an app bundles none of
+  /// it (`package.dart`) and the guard loads none of it.
+  bool isSystemFamily(Face face) => face.system;
 
-  /// [face]'s family marked with the files the page gives that family, so a
-  /// test process that loads many pages' faces keeps two pages' same-named
-  /// families of different files apart ([Options.familyPerPage]).
+  /// [face]'s family marked with the author files the page gives that family,
+  /// so a test process that loads many pages' faces keeps two pages' same-named
+  /// author families apart ([Options.familyPerPage]) while keeping system faces
+  /// canonical.
   String familyKey(Face face) {
-    if (isSystemFamily(face)) return face.loadFamily;
+    if (face.system) return face.loadFamily;
     final files = [
       for (final f in fonts)
-        if (f.loadFamily == face.loadFamily) '${f.fileIdentity}|${f.weight}|${f.style}|${f.stretch}',
+        if (!f.system && f.loadFamily == face.loadFamily) '${f.fileIdentity}|${f.weight}|${f.style}|${f.stretch}',
     ]..sort();
     var h = 0x811c9dc5; // FNV-1a, stable from run to run.
     for (final c in files.join('|').codeUnits) {

@@ -814,8 +814,9 @@ extension _Inline on Emitter {
   /// files where pages emitted together give it different ones
   /// ([Options.keyedFamilies]) or the guard loads every page's faces at once
   /// ([Options.familyPerPage]).
-  String _loadFamily(Face face) =>
-      options.familyPerPage || options.keyedFamilies.contains(face.loadFamily) ? page.familyKey(face) : face.loadFamily;
+  String _loadFamily(Face face) => !face.system && (options.familyPerPage || options.keyedFamilies.contains(face.loadFamily))
+      ? page.familyKey(face)
+      : face.loadFamily;
 
   /// CSS lists the frontmost shadow first. Flutter draws the list in order.
   X? _textShadows(Map<String, String> t) {
