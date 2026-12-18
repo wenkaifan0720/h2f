@@ -268,7 +268,7 @@ extension _Flow on Emitter {
         final minH = parseLen(n['min-height']);
         final autoH = !tightH && (h == null || h.isAuto) && (minH == null || minH.isAuto || minH.isZero);
         if (autoH) {
-          if (n.id != null) _emittedPlainFlexIds.add(n.id!);
+          if (n.id != null) _notePlainFlex(n.id!);
           return inline;
         }
         final t = n.text ?? _inheritedText(n);
@@ -280,7 +280,7 @@ extension _Flow on Emitter {
             'right' || 'end' || '-webkit-right' => isCenter ? 'Alignment.centerRight' : 'Alignment.bottomRight',
             _ => isCenter ? 'Alignment.centerLeft' : 'Alignment.bottomLeft',
           };
-          if (n.id != null) _emittedPlainFlexIds.add(n.id!);
+          if (n.id != null) _notePlainFlex(n.id!);
           return Call(
             'Align',
             named: {
@@ -293,7 +293,7 @@ extension _Flow on Emitter {
         }
       }
       _usesCssBox = true;
-      if (n.id != null) _emittedFlexLineIds.add(n.id!);
+      if (n.id != null) _noteFlexLine(n.id!);
       return Call(
         'FlexLine',
         named: {
@@ -309,14 +309,14 @@ extension _Flow on Emitter {
     final forcedFlowFlex = n.id != null && _forceFlexLineIds.contains(n.id);
     if ((!options.referenceOnly || _allowChecked(n, 'flow', 'C-COL', 'FlexLine', 'Column')) && !forcedFlowFlex) {
       if (_plainFlow(n, kids, tightW: tightW, tightH: tightH, blockAlign: blockAlign) case final column?) {
-        if (n.id != null) _emittedPlainFlexIds.add(n.id!);
+        if (n.id != null) _notePlainFlex(n.id!);
         return column;
       }
     }
     // Block children, each a cell of a column that stretches them: block
     // flow without margin collapsing.
     _usesCssBox = true;
-    if (n.id != null) _emittedFlexLineIds.add(n.id!);
+    if (n.id != null) _noteFlexLine(n.id!);
     final cells = <X>[];
     var run = <Kid>[];
 

@@ -472,6 +472,79 @@ void main() {
     expect(code, contains("Text('Discover Rooms')"));
     expect(code, contains("Row(mainAxisAlignment: .spaceBetween"));
     expect(code, contains("Text('Portfolio Overview'"));
+
+    // At 220px (172px net inner room < ~239px unbundled 1.0*fontSize Ahem-safe
+    // width for 'Discover Rooms'), the >=960 band genuinely requires FlexLine;
+    // band-consistent lowering unifies both bands into one FlexLine instead of
+    // duplicating the row across breakpoints.
+    final narrowPage = Page.fromJson({
+      'viewport': {'width': 1280, 'height': 800},
+      'root': {
+        'id': 'shell',
+        'tag': 'div',
+        'style': {
+          'display': 'grid',
+          'grid-template-columns': '220px minmax(0, 1fr)',
+          'column-gap': '0px',
+        },
+        'ranges': [
+          {
+            'min': 0,
+            'max': 959,
+            'style': {'grid-template-columns': 'minmax(0, 1fr)'},
+          },
+        ],
+        'children': [
+          {
+            'id': 'side',
+            'tag': 'aside',
+            'style': {'display': 'block', 'padding-left': '12px', 'padding-right': '12px'},
+            'children': [
+              {
+                'id': 'navLink',
+                'tag': 'a',
+                'style': {
+                  'display': 'flex',
+                  'flex-direction': 'row',
+                  'align-items': 'center',
+                  'column-gap': '10px',
+                  'padding-left': '10px',
+                  'padding-right': '10px',
+                },
+                'children': [
+                  {
+                    'id': 'dot',
+                    'tag': 'span',
+                    'style': {'display': 'block', 'width': '16px', 'height': '16px', 'flex-shrink': '0'},
+                  },
+                  {
+                    'id': 'label',
+                    'tag': 'span',
+                    'style': {'display': 'block'},
+                    'text': {'font-size': '13px', 'color': 'rgb(20, 20, 20)'},
+                    'children': [
+                      {'text': 'Discover Rooms'},
+                    ],
+                  },
+                  {
+                    'id': 'count',
+                    'tag': 'span',
+                    'style': {'display': 'block', 'margin-left': 'auto'},
+                    'text': {'font-size': '12px', 'color': 'rgb(100, 100, 100)'},
+                    'children': [
+                      {'text': '5'},
+                    ],
+                  },
+                ],
+              },
+            ],
+          },
+        ],
+      },
+    }, id: 'mixed_grid_flex_220');
+    final narrowCode = (Emitter(narrowPage, Tokens(), options: const Options(plain: true))..lower()).render();
+    expect(narrowCode, contains('AutoEdges(left: true)'));
+    expect("Text('Discover Rooms')".allMatches(narrowCode).length, 1);
   });
 
   test('plain mode skips sub-pixel text Transform.translate and redundant IntrinsicWidth on fixed-width nowrap', () {

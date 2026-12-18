@@ -22,12 +22,11 @@ extension _Grid on Emitter {
               (condKids ? null : _gridCell(n)) ??
               (!options.referenceOnly && !condKids ? _gridRows(n) : null)
           case final plain?) {
-        if (n.id != null) _emittedPlainGridIds.add(n.id!);
+        if (n.id != null) _notePlainGrid(n.id!);
         return plain;
       }
     }
     _usesCssBox = true;
-    if (n.id != null) _emittedTracksIds.add(n.id!);
     final areas = _areas(n['grid-template-areas']);
     // The absolutely positioned boxes this grid is the containing block of
     // are its items too, out of the flow (css-grid-1 9.1): their containing
@@ -81,6 +80,7 @@ extension _Grid on Emitter {
     if (!options.referenceOnly && children.isEmpty && !_hasConditionalChildren(n)) {
       return Call('SizedBox.shrink');
     }
+    if (n.id != null) _noteTracks(n.id!);
     final tracks = Call(
       'Tracks',
       named: {

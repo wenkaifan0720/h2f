@@ -682,6 +682,26 @@ class Emitter {
   final Set<String> _emittedTracksIds = {};
   final Set<String> _emittedPlainGridIds = {};
 
+  void _noteFlexLine(String id) {
+    _emittedFlexLineIds.add(id);
+    _recordBoxes?.flexLineLog.add(id);
+  }
+
+  void _notePlainFlex(String id) {
+    _emittedPlainFlexIds.add(id);
+    _recordBoxes?.plainFlexLog.add(id);
+  }
+
+  void _noteTracks(String id) {
+    _emittedTracksIds.add(id);
+    _recordBoxes?.tracksLog.add(id);
+  }
+
+  void _notePlainGrid(String id) {
+    _emittedPlainGridIds.add(id);
+    _recordBoxes?.plainGridLog.add(id);
+  }
+
   void _lowerTreeAt() {
     for (final e in _elements) {
       if (e.id == null || _display(e) != 'table-cell') continue;
@@ -5820,8 +5840,9 @@ class Emitter {
       _BoxCache? reuse,
       Map<String, Node> bandBaseById,
       Set<String> effHints,
-      X? expectedTextBase,
-    ) {
+      X? expectedTextBase, {
+      ({Set<String> flexLine, Set<String> plainFlex, Set<String> tracks, Set<String> plainGrid})? kinds,
+    }) {
       if (!tokens.sourceOnly || reuse == null || reuse.rootTree == null || !reuse.indexed || reuse.reference._hasFloats) {
         return null;
       }
@@ -5871,7 +5892,15 @@ class Emitter {
         patchTargets[id] = match.target;
         if (match.dirtyDescendants) dirtyDescIds.add(id);
       }
-      if (changedIds.isEmpty) return reuse.rootTree!;
+      if (changedIds.isEmpty) {
+        if (kinds != null) {
+          kinds.flexLine.addAll(ref._emittedFlexLineIds);
+          kinds.plainFlex.addAll(ref._emittedPlainFlexIds);
+          kinds.tracks.addAll(ref._emittedTracksIds);
+          kinds.plainGrid.addAll(ref._emittedPlainGridIds);
+        }
+        return reuse.rootTree!;
+      }
 
       // Resolve each changed node to its enclosing lowered `_box` host:
       // pseudo-elements (`::before`/`::after`), inline text spans, and flex
@@ -5939,6 +5968,11 @@ class Emitter {
       }
 
       final replacements = Map<X, X>.identity();
+      final patchedAllIds = <String>{};
+      final patchFlexLine = <String>{};
+      final patchPlainFlex = <String>{};
+      final patchTracks = <String>{};
+      final patchPlainGrid = <String>{};
       final wasVp = (mathViewportWidth, mathViewportHeight);
       mathViewportWidth = ref.page.width;
       mathViewportHeight = ref.page.height;
@@ -5988,10 +6022,35 @@ class Emitter {
           usesTabBar |= patcher.usesTabBar;
           _usesUi |= patcher._usesUi;
           pictureIds.addAll(patcher.pictureIds);
+          if (kinds != null) {
+            patchedAllIds.addAll(patchedById.keys);
+            patchFlexLine.addAll(patcher._emittedFlexLineIds);
+            patchPlainFlex.addAll(patcher._emittedPlainFlexIds);
+            patchTracks.addAll(patcher._emittedTracksIds);
+            patchPlainGrid.addAll(patcher._emittedPlainGridIds);
+          }
         }
       } finally {
         mathViewportWidth = wasVp.$1;
         mathViewportHeight = wasVp.$2;
+      }
+      if (kinds != null) {
+        for (final id in ref._emittedFlexLineIds) {
+          if (!patchedAllIds.contains(id)) kinds.flexLine.add(id);
+        }
+        for (final id in ref._emittedPlainFlexIds) {
+          if (!patchedAllIds.contains(id)) kinds.plainFlex.add(id);
+        }
+        for (final id in ref._emittedTracksIds) {
+          if (!patchedAllIds.contains(id)) kinds.tracks.add(id);
+        }
+        for (final id in ref._emittedPlainGridIds) {
+          if (!patchedAllIds.contains(id)) kinds.plainGrid.add(id);
+        }
+        kinds.flexLine.addAll(patchFlexLine);
+        kinds.plainFlex.addAll(patchPlainFlex);
+        kinds.tracks.addAll(patchTracks);
+        kinds.plainGrid.addAll(patchPlainGrid);
       }
       return reuse.patchTree(replacements);
     }
@@ -5999,8 +6058,9 @@ class Emitter {
     X? tryPatchFrameBand(
       String targetId,
       Map<String, String> frameStyle,
-      _BoxCache? reuse,
-    ) {
+      _BoxCache? reuse, {
+      ({Set<String> flexLine, Set<String> plainFlex, Set<String> tracks, Set<String> plainGrid})? kinds,
+    }) {
       if (!tokens.sourceOnly || reuse == null || reuse.rootTree == null || !reuse.indexed || reuse.reference._hasFloats) {
         return null;
       }
@@ -6013,7 +6073,15 @@ class Emitter {
           (frameStyle['float'] == null || frameStyle['float'] == old['float'])) {
         final parentHidden = old.parent != null && ref._hidden(old.parent!);
         final selfStillHidden = ref._display(old) == 'none' && (frameStyle['display'] ?? 'none') == 'none';
-        if (parentHidden || selfStillHidden) return reuse.rootTree!;
+        if (parentHidden || selfStillHidden) {
+          if (kinds != null) {
+            kinds.flexLine.addAll(ref._emittedFlexLineIds);
+            kinds.plainFlex.addAll(ref._emittedPlainFlexIds);
+            kinds.tracks.addAll(ref._emittedTracksIds);
+            kinds.plainGrid.addAll(ref._emittedPlainGridIds);
+          }
+          return reuse.rootTree!;
+        }
       }
       final nextSelf =
           Node(
@@ -6141,6 +6209,24 @@ class Emitter {
       usesTabBar |= patcher.usesTabBar;
       _usesUi |= patcher._usesUi;
       pictureIds.addAll(patcher.pictureIds);
+      if (kinds != null) {
+        for (final id in ref._emittedFlexLineIds) {
+          if (!patchedById.containsKey(id)) kinds.flexLine.add(id);
+        }
+        for (final id in ref._emittedPlainFlexIds) {
+          if (!patchedById.containsKey(id)) kinds.plainFlex.add(id);
+        }
+        for (final id in ref._emittedTracksIds) {
+          if (!patchedById.containsKey(id)) kinds.tracks.add(id);
+        }
+        for (final id in ref._emittedPlainGridIds) {
+          if (!patchedById.containsKey(id)) kinds.plainGrid.add(id);
+        }
+        kinds.flexLine.addAll(patcher._emittedFlexLineIds);
+        kinds.plainFlex.addAll(patcher._emittedPlainFlexIds);
+        kinds.tracks.addAll(patcher._emittedTracksIds);
+        kinds.plainGrid.addAll(patcher._emittedPlainGridIds);
+      }
       return reuse.patchTree(replacements);
     }
 
@@ -6150,8 +6236,9 @@ class Emitter {
       _BoxCache? previous,
       Set<String>? effHints,
       Call? expectedTextBase,
-      bool hasSvgDefChange,
-    ) {
+      bool hasSvgDefChange, {
+      ({Set<String> flexLine, Set<String> plainFlex, Set<String> tracks, Set<String> plainGrid})? kinds,
+    }) {
       final v = Emitter(
         bp,
         tokens,
@@ -6180,6 +6267,12 @@ class Emitter {
       _usesUi |= v._usesUi;
       _usesStates |= v._usesStates;
       pictureIds.addAll(v.pictureIds);
+      if (kinds != null) {
+        kinds.flexLine.addAll(v._emittedFlexLineIds);
+        kinds.plainFlex.addAll(v._emittedPlainFlexIds);
+        kinds.tracks.addAll(v._emittedTracksIds);
+        kinds.plainGrid.addAll(v._emittedPlainGridIds);
+      }
       return v._tree!;
     }
 
@@ -6372,7 +6465,18 @@ class Emitter {
         X? patchedMerged;
         if (!hasSvgDefChange && cache != null) {
           final baseBoxCache = cache.bands[refBase.width];
-          final basePatched = tryPatchBand(k, -1, baseBoxCache, baseBandById[-1]!, effHints, expectedTextBase);
+          final kinds = bands.length > 1 && !options.referenceOnly
+              ? (flexLine: <String>{}, plainFlex: <String>{}, tracks: <String>{}, plainGrid: <String>{})
+              : null;
+          final basePatched = tryPatchBand(
+            k,
+            -1,
+            baseBoxCache,
+            baseBandById[-1]!,
+            effHints,
+            expectedTextBase,
+            kinds: kinds,
+          );
           if (bands.length <= 1) {
             patchedMerged = basePatched;
           } else {
@@ -6393,13 +6497,22 @@ class Emitter {
                       effHints,
                       expectedTextBase,
                       hasSvgDefChange,
+                      kinds: kinds,
                     );
                 if (allUnchanged && !identical(bt, baseBoxCache?.rootTree)) allUnchanged = false;
                 bandTrees.add(bt);
                 continue;
               }
               final bCache = cache.bands[from.toDouble()];
-              final bp = tryPatchBand(k, from, bCache, baseBandById[from]!, effHints, expectedTextBase);
+              final bp = tryPatchBand(
+                k,
+                from,
+                bCache,
+                baseBandById[from]!,
+                effHints,
+                expectedTextBase,
+                kinds: kinds,
+              );
               final bt =
                   bp ??
                   lowerSingleBandFallback(
@@ -6409,13 +6522,18 @@ class Emitter {
                     effHints,
                     expectedTextBase,
                     hasSvgDefChange,
+                    kinds: kinds,
                   );
               if (allUnchanged && !identical(bt, bCache?.rootTree)) allUnchanged = false;
               bandTrees.add(bt);
             }
+            final hasContainerConflict =
+                kinds != null &&
+                (kinds.flexLine.intersection(kinds.plainFlex).isNotEmpty ||
+                    kinds.tracks.intersection(kinds.plainGrid).isNotEmpty);
             if (allUnchanged) {
               patchedMerged = refMergedTree;
-            } else {
+            } else if (!hasContainerConflict) {
               final prevCaches = _bandCaches;
               final prevRecord = _recordBoxes;
               final prevBandStarts = _bandStarts;
@@ -6459,7 +6577,10 @@ class Emitter {
           if (_bandCaches != null) {
             final baseBandIdx = bands.lastIndexWhere((b) => b <= page.width);
             final baseBoxCache = _bandCaches!.bands[page.width];
-            final basePatched = tryPatchFrameBand(id, style, baseBoxCache);
+            final frameKinds = bands.length > 1 && !options.referenceOnly
+                ? (flexLine: <String>{}, plainFlex: <String>{}, tracks: <String>{}, plainGrid: <String>{})
+                : null;
+            final basePatched = tryPatchFrameBand(id, style, baseBoxCache, kinds: frameKinds);
             if (bands.length <= 1) {
               patchedFrame = basePatched;
             } else if (basePatched != null) {
@@ -6472,7 +6593,7 @@ class Emitter {
                   continue;
                 }
                 final bCache = _bandCaches!.bands[from.toDouble()];
-                final bp = tryPatchFrameBand(id, style, bCache);
+                final bp = tryPatchFrameBand(id, style, bCache, kinds: frameKinds);
                 if (bp == null) {
                   ok = false;
                   break;
@@ -6480,10 +6601,14 @@ class Emitter {
                 if (allUnchanged && !identical(bp, bCache?.rootTree)) allUnchanged = false;
                 bandTrees.add(bp);
               }
+              final hasContainerConflict =
+                  frameKinds != null &&
+                  (frameKinds.flexLine.intersection(frameKinds.plainFlex).isNotEmpty ||
+                      frameKinds.tracks.intersection(frameKinds.plainGrid).isNotEmpty);
               if (ok) {
                 if (allUnchanged) {
                   patchedFrame = trees.first;
-                } else {
+                } else if (!hasContainerConflict) {
                   final prevRecord = _recordBoxes;
                   final prevBandStarts = _bandStarts;
                   final prevBaseBand = _baseBand;
@@ -9278,7 +9403,8 @@ class Emitter {
                 _same(_staticBoxDecorationRadius(dec)!, inner.named['borderRadius']!);
             final matchRect = inner.name == 'ClipRect' && _isPlainRectDecoration(dec);
             if (matchRRect || matchRect) {
-              final clip = matchRRect ? const Lit('Clip.antiAlias') : const Lit('Clip.hardEdge');
+              final clip =
+                  inner.named['clipBehavior'] ?? (matchRRect ? const Lit('Clip.antiAlias') : const Lit('Clip.hardEdge'));
               final clipped = peel(inner.named['child']);
               if (clipped is Call && _plainPadding(clipped) != null) {
                 final pad = _plainPadding(clipped)!;
@@ -9713,7 +9839,8 @@ class Emitter {
             _same(_staticBoxDecorationRadius(dec)!, inner.named['borderRadius']!);
         final matchRect = inner.name == 'ClipRect' && _isPlainRectDecoration(dec);
         if (matchRRect || matchRect) {
-          final clip = matchRRect ? const Lit('Clip.antiAlias') : const Lit('Clip.hardEdge');
+          final clip =
+              inner.named['clipBehavior'] ?? (matchRRect ? const Lit('Clip.antiAlias') : const Lit('Clip.hardEdge'));
           return Call(
             'Container',
             named: {
@@ -10645,6 +10772,22 @@ class Emitter {
           final v = lowerBand(_baseBand, fresh: true, recordBox: recorded[_baseBand]);
           bandEmitters[_baseBand] = v;
           trees[_baseBand] = v._tree!;
+          stats
+            ..elements = v.stats.elements
+            ..flexLines = v.stats.flexLines
+            ..plainFlex = v.stats.plainFlex
+            ..plainFlows = v.stats.plainFlows
+            ..texts = v.stats.texts
+            ..placeholders = v.stats.placeholders
+            ..positioned = v.stats.positioned
+            ..inlineFlows = v.stats.inlineFlows
+            ..grids = v.stats.grids;
+          stats.gaps
+            ..clear()
+            ..addAll(v.stats.gaps);
+          stats.cssBox
+            ..clear()
+            ..addAll(v.stats.cssBox);
         }
         for (var i = 0; i < bands.length; i++) {
           if (i == _baseBand) continue;
@@ -10701,6 +10844,9 @@ class Emitter {
           }
         case Cond c:
           collect(c.item);
+        case ForX f:
+          if (f.data != null) collect(f.data!);
+          collect(f.body);
         default:
       }
     }
@@ -10969,7 +11115,8 @@ class Emitter {
                         x.pos.last is MapX &&
                         (b.name == 'context.state' || (b.pos.length >= 2 && _same(b.pos.first, x.pos.first))) &&
                         _sameStrings((b.pos.last as MapX).keys, (x.pos.last as MapX).keys))),
-          ):
+          ) &&
+          (b.name != 'LineBox' || _canMergeLineBoxes(xs.cast<Call>())):
         final calls = xs.cast<Call>();
         final args = [for (final c in calls) c.named];
         final keys = <String>[];
@@ -11001,6 +11148,8 @@ class Emitter {
         return _mergeList(xs.cast<ListX>());
       case Fn b when xs.every((x) => x is Fn && x.params == b.params):
         return Fn(b.params, _merge([for (final x in xs) (x as Fn).body]));
+      case ForX b when xs.every((x) => x is ForX && _sameForHeader(x, b)):
+        return b.withParts(b.data, _merge([for (final x in xs) (x as ForX).body]));
       case Then b when xs.every((x) => x is Then && x.suffix == b.suffix):
         return Then(_merge([for (final x in xs) (x as Then).target]), b.suffix);
       default:
@@ -11203,6 +11352,50 @@ class Emitter {
       }
     }
     return null;
+  }
+
+  bool _sameForHeader(ForX a, ForX b) =>
+      a.binder == b.binder && a.count == b.count && a.countExpr == b.countExpr && _same(a.data, b.data);
+
+  /// Whether merging [calls] of `LineBox` field-by-field preserves `LineBox`'s
+  /// constructor invariants (`!anywhere || !keepWords` and
+  /// `lineHeight == null || height == null`) even when independent state
+  /// variants are active simultaneously.
+  bool _canMergeLineBoxes(List<Call> calls) {
+    if (_variants == null) return true;
+    final base = calls[_baseIndex];
+    final sameKwAw = calls.every(
+      (c) => _same(c.named['keepWords'], base.named['keepWords']) && _same(c.named['anywhere'], base.named['anywhere']),
+    );
+    if (!sameKwAw) {
+      var hasAnywhere = false;
+      var hasKeepWords = false;
+      for (final c in calls) {
+        final aw = c.named['anywhere'];
+        if (aw != null && (aw is! Lit || aw.code != 'false')) hasAnywhere = true;
+        final kw = c.named['keepWords'];
+        if (kw == null || kw is! Lit || kw.code != 'false') hasKeepWords = true;
+      }
+      if (hasAnywhere && hasKeepWords) return false;
+    }
+    final sameLh = calls.every(
+      (c) => _same(c.named['lineHeight'], base.named['lineHeight']) && _same(c.named['height'], base.named['height']),
+    );
+    if (!sameLh) {
+      var hasLineH = false;
+      var hasRatioH = false;
+      for (final c in calls) {
+        if (c.named['lineHeight'] != null) hasLineH = true;
+        if (c.named['height'] != null) hasRatioH = true;
+      }
+      if (hasLineH && hasRatioH) return false;
+    }
+    return true;
+  }
+
+  static bool _isUnconditionalClip(Call w) {
+    final cb = w.named['clipBehavior'];
+    return cb == null || (cb is Lit && cb.code != 'Clip.none' && cb.code != '.none');
   }
 
   static bool _sameStrings(List<String> a, List<String> b) {
@@ -11748,6 +11941,8 @@ class Emitter {
           res = out;
         case Cond c:
           res = scanRefs(c.item);
+        case ForX f:
+          res = [if (f.data != null) ...scanRefs(f.data!), ...scanRefs(f.body)];
         default:
           res = const [];
       }
@@ -11814,6 +12009,7 @@ class Emitter {
     Then t => _outerIds(t.target),
     Pick p => {...p.runs.expand((r) => _outerIds(r.$2))},
     Cond c => _outerIds(c.item),
+    ForX f => {if (f.data != null) ..._outerIds(f.data!), ..._outerIds(f.body)},
     _ => const {},
   };
 
@@ -11822,12 +12018,32 @@ class Emitter {
     Call c => c.pos.any(_holdsElement) || c.named.values.any(_holdsElement),
     ListX l => l.items.any(_holdsElement),
     Named nm => _holdsElement(nm.inner),
+    ForX f => (f.data != null && _holdsElement(f.data!)) || _holdsElement(f.body),
     _ => false,
   };
 
   /// A list's items matched across the bands by element id (else by kind
   /// and place), each merged; one missing over some bands is an \`if\`.
   X _mergeList(List<ListX> ls) {
+    String forPrefix(X x) {
+      var cur = x;
+      while (cur is Cond) {
+        cur = cur.item;
+      }
+      if (cur is! ForX) return '';
+      final dataKey = cur.data == null ? '' : (_sameIds != null ? '${_sameId(cur.data!)}' : cur.data!.render(false));
+      return 'for:${cur.binder}:${cur.count ?? ''}:${cur.countExpr ?? ''}:$dataKey:';
+    }
+
+    String itemKey(X x, Map<String, int> seen) {
+      final fp = forPrefix(x);
+      final id = _idOf(x);
+      if (id != null) return '$fp$id';
+      final kind = x is Call ? x.name : x.runtimeType.toString();
+      final n = seen['$fp#$kind'] = (seen['$fp#$kind'] ?? 0) + 1;
+      return '$fp#$kind#$n';
+    }
+
     // An element that different items hold over different bands (a toast
     // positioned by its insets under 640 and by a share of the width from
     // there) is one widget, shared by the items.
@@ -11835,13 +12051,7 @@ class Emitter {
     for (final l in ls) {
       final seen = <String, int>{};
       for (final x in l.items) {
-        final key =
-            _idOf(x) ??
-            () {
-              final kind = x is Call ? x.name : x.runtimeType.toString();
-              final n = seen[kind] = (seen[kind] ?? 0) + 1;
-              return '#$kind#$n';
-            }();
+        final key = itemKey(x, seen);
         for (final id in _outerIds(x)) {
           (holders[id] ??= {}).add(key);
         }
@@ -11857,16 +12067,7 @@ class Emitter {
         () {
           final seen = <String, int>{};
           return [
-            for (final x in l.items)
-              (
-                _idOf(x) ??
-                    () {
-                      final kind = x is Call ? x.name : x.runtimeType.toString();
-                      final n = seen[kind] = (seen[kind] ?? 0) + 1;
-                      return '#$kind#$n';
-                    }(),
-                x,
-              ),
+            for (final x in l.items) (itemKey(x, seen), x),
           ];
         }(),
     ];
@@ -12039,7 +12240,7 @@ class Emitter {
         for (var i = 1; i < hs.length; i++) {
           if (!_same(hs[i], runs.last.$2)) runs.add((_bandStarts[i], hs[i]));
         }
-        return Pick(runs, tokens);
+        return runs.length == 1 ? runs.single.$2 : Pick(runs, tokens);
       }
     }
     final order = [...activeBaseKeys];
@@ -12050,6 +12251,35 @@ class Emitter {
         if (!order.contains(k)) order.insert(prev == null ? 0 : order.indexOf(prev) + 1, k);
         prev = k;
       }
+    }
+    // Validate that every input list's unique key sequence is an exact
+    // subsequence of `order` (including keys absent at `_baseIndex` that
+    // invert order between non-base bands/variants).
+    final posOfOrder = {for (var i = 0; i < order.length; i++) order[i]: i};
+    var orderValid = true;
+    for (final list in activeKeyed) {
+      var last = -1;
+      final seen = <String>{};
+      for (final (k, _) in list) {
+        if (!seen.add(k)) continue;
+        final p = posOfOrder[k];
+        if (p == null || p < last) {
+          orderValid = false;
+          break;
+        }
+        last = p;
+      }
+      if (!orderValid) break;
+    }
+    if (!orderValid) {
+      final hs = _hoist(ls);
+      if (_variants != null) return _variantLeaf(hs);
+      stats.bandForks++;
+      final runs = <(int, X)>[(_bandStarts.first, hs.first)];
+      for (var i = 1; i < hs.length; i++) {
+        if (!_same(hs[i], runs.last.$2)) runs.add((_bandStarts[i], hs[i]));
+      }
+      return runs.length == 1 ? runs.single.$2 : Pick(runs, tokens);
     }
     final items = <X>[];
     for (final k in order) {
@@ -12074,6 +12304,7 @@ class Emitter {
     Ref r when r.id.isNotEmpty => r.id,
     Named nm => _idOf(nm.inner),
     Cond c => _idOf(c.item),
+    ForX f => _idOf(f.body),
     Call c when c.named['child'] != null => _idOf(c.named['child']!),
     Call c when c.name == 'LayoutBuilder' && c.named['builder'] is Fn => _idOf((c.named['builder'] as Fn).body),
     Call c when c.name == 'Stack' && c.named['children'] is ListX && (c.named['children'] as ListX).items.length == 1 =>
@@ -12164,6 +12395,8 @@ class Emitter {
         return x.name == y.name;
       case (Cond x, Cond y):
         return x.test == y.test && _same(x.item, y.item);
+      case (ForX x, ForX y):
+        return _sameForHeader(x, y) && _same(x.body, y.body);
       case (Pick x, Pick y):
         if (x.runs.length != y.runs.length) return false;
         for (var i = 0; i < x.runs.length; i++) {
@@ -17458,10 +17691,10 @@ class _FocusStateState extends State<_FocusState> {
                   peeled.named['key'] == null &&
                   peeled.named['clipper'] == null &&
                   (peeled.name == 'ClipRect' || peeled.name == 'ClipRRect')) {
-                if (cur.name == 'ClipRect' && cur.named['key'] == null) {
+                if (cur.name == 'ClipRect' && cur.named['key'] == null && _isUnconditionalClip(peeled)) {
                   return peeled;
                 }
-                if (peeled.name == 'ClipRect' && peeled.named['child'] != null) {
+                if (peeled.name == 'ClipRect' && peeled.named['child'] != null && _isUnconditionalClip(cur)) {
                   cur = Call(
                     cur.name,
                     named: {...cur.named, 'child': peeled.named['child']!},
@@ -17512,7 +17745,8 @@ class _FocusStateState extends State<_FocusState> {
                   }
                   if (innerClip is Call &&
                       (innerClip.name == 'ClipRect' || innerClip.name == 'ClipRRect') &&
-                      innerClip.named['clipper'] == null) {
+                      innerClip.named['clipper'] == null &&
+                      _isUnconditionalClip(innerClip)) {
                     return box2;
                   }
                 }
@@ -17556,7 +17790,8 @@ class _FocusStateState extends State<_FocusState> {
                             (innerClip.name == 'ClipRect' || innerClip.name == 'ClipRRect') &&
                             innerClip.pos.isEmpty &&
                             innerClip.named['key'] == null &&
-                            innerClip.named['clipper'] == null)
+                            innerClip.named['clipper'] == null &&
+                            _isUnconditionalClip(innerClip))
                         ? innerClip
                         : Call('ClipRect', named: {...peeled.named, 'child': innerBox.named['child']!}, ctorConst: peeled.ctorConst);
                     cur = Call('ColoredBox', named: {'color': cur.named['color']!, 'child': nextChild}, ctorConst: cur.ctorConst)

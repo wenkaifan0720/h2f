@@ -123,8 +123,16 @@ void main() {
         ],
       );
 
-      final code = _emit(_makePage(body, id: 'flex_consensus'));
+      final page = _makePage(body, id: 'flex_consensus');
+      final tokens = Tokens();
+      final em = Emitter(page, tokens, options: const Options(plain: true, states: true, foldRepeats: true));
+      em.lower();
+      em.render();
+      tokens.frozen = true;
+      final code = em.render();
       expect(_occurrences(code, 'FlexLine('), 1, reason: 'Toolbar should unify into a single FlexLine across bands');
+      expect(em.stats.flexLines, greaterThanOrEqualTo(1), reason: 'Re-lowered base band must refresh stats.flexLines');
+      expect(em.stats.plainFlex, 0, reason: 'Re-lowered base band must not report stale stats.plainFlex');
       expect(_occurrences(code, 'Toolbar Alpha'), 1, reason: 'FlexLine children must not be duplicated across bands');
       expect(_occurrences(code, 'Toolbar Beta'), 1);
       expect(_occurrences(code, 'Toolbar Gamma'), 1);
@@ -518,7 +526,281 @@ void main() {
       expect(code, contains('spacing: ('));
     });
 
-    test('live Flutter analyze + widget test at 390, 700, and 1024 widths', () {
+    test('P1 #1: responsive slotLoop children merge under one for-loop without invalid ternary for-elements', () {
+      // Exact Astra repro: Wrap | Row | Row at 0/600/960 with slotLoop count 3
+      // and responsive widths 34/38/48, plus a 2-band forced FlexLine slotLoop.
+      final body = _el(
+        'body',
+        id: 'b',
+        style: const {'display': 'block', 'margin-top': '0px', 'margin-bottom': '0px', 'margin-left': '0px', 'margin-right': '0px'},
+        kids: [
+          _el(
+            'div',
+            id: 'loop_wrap_row',
+            style: const {
+              'display': 'flex',
+              'flex-direction': 'row',
+              'flex-wrap': 'nowrap',
+              'column-gap': '8px',
+            },
+            ranges: const [
+              {'min': 0, 'max': 599, 'style': {'flex-wrap': 'wrap', 'row-gap': '6px', 'column-gap': '6px'}},
+              {'min': 600, 'max': 959, 'style': {'flex-wrap': 'nowrap', 'row-gap': '0px', 'column-gap': '8px'}},
+              {'min': 960, 'max': null, 'style': {'flex-wrap': 'nowrap', 'row-gap': '0px', 'column-gap': '12px'}},
+            ],
+            kids: [
+              {
+                'id': 'loop_tile',
+                'tag': 'div',
+                'slotLoop': const {'var': 'i', 'count': '3'},
+                'style': const {'display': 'block', 'width': '48px', 'height': '20px', 'background-color': 'rgb(59, 130, 246)'},
+                'ranges': const [
+                  {'min': 0, 'max': 599, 'style': {'width': '34px'}},
+                  {'min': 600, 'max': 959, 'style': {'width': '38px'}},
+                  {'min': 960, 'max': null, 'style': {'width': '48px'}},
+                ],
+              },
+            ],
+          ),
+          _el(
+            'div',
+            id: 'loop_flexline',
+            style: const {
+              'display': 'flex',
+              'flex-direction': 'row',
+              'flex-wrap': 'nowrap',
+              'column-gap': '8px',
+            },
+            ranges: const [
+              {'min': 0, 'max': 599, 'style': {'flex-wrap': 'wrap', 'row-gap': '6px'}},
+              {'min': 600, 'max': null, 'style': {'flex-wrap': 'nowrap', 'row-gap': '0px'}},
+            ],
+            kids: [
+              {
+                'id': 'loop_fl_item',
+                'tag': 'div',
+                'slotLoop': const {'var': 'j', 'count': '3'},
+                'style': const {'display': 'block', 'flex-grow': '1', 'flex-basis': '0%', 'height': '18px', 'width': '48px'},
+                'ranges': const [
+                  {'min': 0, 'max': 599, 'style': {'width': '34px'}},
+                  {'min': 600, 'max': null, 'style': {'width': '48px'}},
+                ],
+              },
+            ],
+          ),
+        ],
+      );
+
+      final code = _emit(_makePage(body, id: 'slot_loop_merge'));
+      expect(code, contains('for (var i = 0; i < 3; i++)'));
+      expect(code, contains('for (var j = 0; j < 3; j++)'));
+      expect(RegExp(r'\?\s*for\s*\(').hasMatch(code), isFalse, reason: 'Must never emit invalid ternary around collection-for');
+      expect(RegExp(r':\s*for\s*\(').hasMatch(code), isFalse, reason: 'Must never emit invalid ternary around collection-for');
+    });
+
+    test('P1 #2: LineBox state-variant merge never combines independent keepWords and anywhere flags', () {
+      // Exact Astra repro: 220px flex paragraph with break-word + 21.5px below 600,
+      // normal above, :hover normal wrapping at 22.5px, and :focus-visible anywhere.
+      final body = _el(
+        'body',
+        id: 'b',
+        style: const {'display': 'block', 'margin-top': '0px', 'margin-bottom': '0px', 'margin-left': '0px', 'margin-right': '0px'},
+        kids: [
+          _el(
+            'div',
+            id: 'p_host',
+            style: const {'display': 'flex', 'flex-direction': 'row', 'width': '220px'},
+            kids: [
+              _el(
+                'p',
+                id: 'p_dual',
+                style: const {'display': 'block', 'flex-grow': '1', 'flex-shrink': '1', 'flex-basis': '0%'},
+                text: const {'font-size': '14px', 'color': 'rgb(15, 23, 42)', 'overflow-wrap': 'break-word', 'line-height': 'normal'},
+                ranges: const [
+                  {'min': 0, 'max': 599, 'text': {'overflow-wrap': 'break-word', 'line-height': '21.5px'}},
+                  {'min': 600, 'max': null, 'text': {'overflow-wrap': 'break-word', 'line-height': 'normal'}},
+                ],
+                states: const {
+                  'p_dual:hover': {
+                    'text': {'overflow-wrap': 'normal', 'line-height': '22.5px'},
+                  },
+                  'p_dual:focus-visible': {
+                    'text': {'overflow-wrap': 'anywhere', 'line-height': 'normal'},
+                  },
+                },
+                kids: ['supercalifragilistic_hover_focus_token'],
+              ),
+            ],
+          ),
+        ],
+      );
+
+      final page = _makePage(
+        body,
+        id: 'linebox_dual_state',
+        stateIndex: const {
+          'p_dual:hover': ['p_dual'],
+          'p_dual:focus-visible': ['p_dual'],
+        },
+      );
+      final code = _emit(page);
+      // Must never emit a single LineBox that takes both dynamic keepWords and
+      // dynamic anywhere from independent states.
+      expect(
+        RegExp(r'LineBox\([^)]*keepWords:[^,)]*Hover[^)]*anywhere:[^,)]*Focus', dotAll: true).hasMatch(code),
+        isFalse,
+      );
+      expect(
+        RegExp(r'LineBox\([^)]*keepWords:[^,)]*hover[^)]*anywhere:[^,)]*focus', dotAll: true).hasMatch(code),
+        isFalse,
+      );
+    });
+
+    test('P1 #3: gradient Container fusion preserves responsive ClipRect clipBehavior instead of hardcoding hardEdge', () {
+      final body = _el(
+        'body',
+        id: 'b',
+        style: const {'display': 'block', 'margin-top': '0px', 'margin-bottom': '0px', 'margin-left': '0px', 'margin-right': '0px'},
+        kids: [
+          _el(
+            'div',
+            id: 'grad_card',
+            style: const {
+              'display': 'block',
+              'width': '120px',
+              'height': '30px',
+              'background-image': 'linear-gradient(90deg, rgb(37, 99, 235), rgb(16, 185, 129))',
+              'overflow-x': 'visible',
+              'overflow-y': 'visible',
+            },
+            ranges: const [
+              {'min': 0, 'max': 599, 'style': {'overflow-x': 'hidden', 'overflow-y': 'hidden'}},
+              {'min': 600, 'max': null, 'style': {'overflow-x': 'visible', 'overflow-y': 'visible'}},
+            ],
+            kids: [
+              _el(
+                'div',
+                id: 'big_child',
+                style: const {'display': 'block', 'width': '210px', 'height': '60px', 'background-color': 'rgb(245, 158, 11)'},
+              ),
+            ],
+          ),
+        ],
+      );
+
+      final code = _emit(_makePage(body, id: 'grad_clip'));
+      expect(code, contains('clipBehavior: ('));
+      expect(code, contains('.none'));
+      expect(code, contains('.hardEdge'));
+      expect(code, isNot(contains('clipBehavior: .hardEdge,')));
+    });
+
+    test('P1 #4: _mergeList validates order for keys absent at base band (50px 1fr | 1fr 80px | 1fr and hidden-at-base flex order)', () {
+      final body = _el(
+        'body',
+        id: 'b',
+        style: const {'display': 'block', 'margin-top': '0px', 'margin-bottom': '0px', 'margin-left': '0px', 'margin-right': '0px'},
+        kids: [
+          _el(
+            'div',
+            id: 'grid_order',
+            style: const {'display': 'grid', 'grid-template-columns': '1fr', 'grid-template-rows': 'auto'},
+            ranges: const [
+              {'min': 0, 'max': 599, 'style': {'grid-template-columns': '50px 1fr', 'grid-template-rows': '75px'}},
+              {'min': 600, 'max': 959, 'style': {'grid-template-columns': '1fr 80px', 'grid-template-rows': '75px'}},
+              {'min': 960, 'max': null, 'style': {'grid-template-columns': '1fr', 'grid-template-rows': 'auto'}},
+            ],
+            kids: [
+              _el('div', id: 'cell_a', style: const {'display': 'block'}, kids: ['Cell A']),
+              _el('div', id: 'cell_b', style: const {'display': 'block'}, kids: ['Cell B']),
+            ],
+          ),
+          _el(
+            'div',
+            id: 'flex_order',
+            style: const {'display': 'flex', 'flex-direction': 'row'},
+            kids: [
+              _el(
+                'div',
+                id: 'fa',
+                style: const {'display': 'none', 'order': '0'},
+                ranges: const [
+                  {'min': 0, 'max': 599, 'style': {'display': 'block', 'order': '0'}},
+                  {'min': 600, 'max': 959, 'style': {'display': 'block', 'order': '2'}},
+                  {'min': 960, 'max': null, 'style': {'display': 'none', 'order': '0'}},
+                ],
+                kids: ['Flex HiddenAtBase'],
+              ),
+              _el('div', id: 'fb', style: const {'display': 'block', 'order': '1'}, kids: ['Flex Anchor']),
+            ],
+          ),
+        ],
+      );
+
+      final code = _emit(_makePage(body, id: 'order_absent_base'));
+      // Middle band (600..959) MUST have TrackSize.flex(1) before TrackSize.fixed(80), NOT fixed first!
+      expect(code, matches(RegExp(r'\[TrackSize\.flex\(1\),\s*TrackSize\.fixed\(80\),?\s*\]')));
+      expect(code, matches(RegExp(r'\[TrackSize\.fixed\(50\),\s*TrackSize\.flex\(1\),?\s*\]')));
+      // Hidden-at-base flex child must not lose its order inversion between <600 and 600..959.
+      expect(code, contains('Flex HiddenAtBase'));
+      expect(code, contains('Flex Anchor'));
+      expect(code, contains('[flexcellAlt, flexcell'));
+    });
+
+    test('P2 #2: state-only layout change across bands triggers consensus instead of stale patched fork', () {
+      final body = _el(
+        'body',
+        id: 'b',
+        style: const {'display': 'block', 'margin-top': '0px', 'margin-bottom': '0px', 'margin-left': '0px', 'margin-right': '0px'},
+        kids: [
+          _el(
+            'div',
+            id: 'state_bar',
+            style: const {
+              'display': 'flex',
+              'flex-direction': 'row',
+              'flex-wrap': 'nowrap',
+              'column-gap': '12px',
+            },
+            ranges: const [
+              {
+                'min': 0,
+                'max': 767,
+                'style': {'flex-wrap': 'nowrap', 'column-gap': '8px'},
+                'states': {
+                  'state_bar:hover': {
+                    'style': {'flex-wrap': 'wrap', 'row-gap': '6px'},
+                  },
+                },
+              },
+              {
+                'min': 768,
+                'max': null,
+                'style': {'flex-wrap': 'nowrap', 'column-gap': '12px'},
+              },
+            ],
+            kids: [
+              _el('div', id: 'sb1', style: const {'display': 'block', 'flex-grow': '1', 'flex-basis': '0%'}, kids: ['State Alpha']),
+              _el('div', id: 'sb2', style: const {'display': 'block'}, kids: ['State Beta']),
+            ],
+          ),
+        ],
+      );
+
+      final page = _makePage(
+        body,
+        id: 'state_consensus',
+        stateIndex: const {'state_bar:hover': ['state_bar']},
+      );
+      final code = _emit(page);
+      expect(code, contains('FlexLine('));
+      // Patched-band consensus must unify :hover across <768 and >=768 into a
+      // single FlexLine rather than emitting a separate Row/FlexLine width fork.
+      expect(_occurrences(code, 'FlexLine('), 1);
+      expect(_occurrences(code, 'State Alpha'), lessThanOrEqualTo(2));
+    });
+
+    test('live Flutter analyze + widget test at 400, 700, and 1024 widths (focus, hover, clip, and grid geometry)', () {
       final body = _el(
         'body',
         id: 'b',
@@ -544,71 +826,96 @@ void main() {
               _el('div', id: 'b2', style: const {'display': 'block'}, kids: ['Item B']),
             ],
           ),
-          // 2. Tracks consensus
+          // 2. Tracks consensus + P1 #4 non-base track order inversion (50px 1fr | 1fr 80px | 1fr)
           _el(
             'div',
-            id: 'grid',
-            style: const {'display': 'grid', 'grid-template-columns': '1fr 1fr', 'column-gap': '12px', 'row-gap': '12px'},
+            id: 'grid_ord',
+            style: const {'display': 'grid', 'grid-template-columns': '1fr', 'grid-template-rows': 'auto'},
             ranges: const [
-              {'min': 0, 'max': 767, 'style': {'grid-template-columns': '1fr'}},
-              {'min': 768, 'max': null, 'style': {'grid-template-columns': '1fr 1fr'}},
+              {'min': 0, 'max': 599, 'style': {'grid-template-columns': '50px 1fr', 'grid-template-rows': '75px'}},
+              {'min': 600, 'max': 959, 'style': {'grid-template-columns': '1fr 80px', 'grid-template-rows': '75px'}},
+              {'min': 960, 'max': null, 'style': {'grid-template-columns': '1fr', 'grid-template-rows': 'auto'}},
             ],
             kids: [
-              _el(
-                'div',
-                id: 'gc1',
-                style: const {'display': 'block', 'grid-column-start': 'span 2'},
-                ranges: const [
-                  {'min': 0, 'max': 767, 'style': {'grid-column-start': 'auto'}},
-                  {'min': 768, 'max': null, 'style': {'grid-column-start': 'span 2'}},
-                ],
-                kids: ['Grid Wide'],
-              ),
-              _el('div', id: 'gc2', style: const {'display': 'block'}, kids: ['Grid Small']),
+              _el('div', id: 'gc1', style: const {'display': 'block'}, kids: ['Grid Cell One']),
+              _el('div', id: 'gc2', style: const {'display': 'block'}, kids: ['Grid Cell Two']),
             ],
           ),
-          // 3. LineBox keepWords + anywhere + ClipRect neutral wrappers
+          // 3. P1 #3 gradient card with responsive ClipRect -> Container fusion
           _el(
             'div',
-            id: 'card',
-            style: const {'display': 'block', 'overflow-x': 'visible', 'overflow-y': 'visible'},
+            id: 'grad_card',
+            style: const {
+              'display': 'block',
+              'width': '120px',
+              'height': '30px',
+              'background-image': 'linear-gradient(90deg, rgb(37, 99, 235), rgb(16, 185, 129))',
+              'overflow-x': 'visible',
+              'overflow-y': 'visible',
+            },
             ranges: const [
-              {'min': 0, 'max': 767, 'style': {'overflow-x': 'hidden', 'overflow-y': 'hidden'}},
-              {'min': 768, 'max': null, 'style': {'overflow-x': 'visible', 'overflow-y': 'visible'}},
+              {'min': 0, 'max': 599, 'style': {'overflow-x': 'hidden', 'overflow-y': 'hidden'}},
+              {'min': 600, 'max': null, 'style': {'overflow-x': 'visible', 'overflow-y': 'visible'}},
             ],
+            kids: [
+              _el('div', id: 'grad_child', style: const {'display': 'block', 'width': '210px', 'height': '60px'}, kids: ['Grad Child']),
+            ],
+          ),
+          // 4. P1 #2 LineBox hover + focus-visible dual state (must never trigger assert(!anywhere || !keepWords))
+          _el(
+            'div',
+            id: 'dual_row',
+            style: const {'display': 'flex', 'flex-direction': 'row', 'width': '220px'},
             kids: [
               _el(
                 'p',
-                id: 'lb1',
-                style: const {'display': 'block', 'width': '220px'},
+                id: 'dual_p',
+                style: const {'display': 'block', 'flex-grow': '1', 'flex-shrink': '1', 'flex-basis': '0%'},
                 text: const {'font-size': '14px', 'color': 'rgb(15, 23, 42)', 'overflow-wrap': 'break-word', 'line-height': 'normal'},
                 ranges: const [
-                  {'min': 0, 'max': 767, 'text': {'overflow-wrap': 'normal', 'line-height': '21.5px'}},
-                  {'min': 768, 'max': null, 'text': {'overflow-wrap': 'break-word', 'line-height': 'normal'}},
+                  {'min': 0, 'max': 599, 'text': {'overflow-wrap': 'break-word', 'line-height': '21.5px'}},
+                  {'min': 600, 'max': null, 'text': {'overflow-wrap': 'break-word', 'line-height': 'normal'}},
                 ],
-                kids: ['LineBox keepWords copy'],
-              ),
-              _el(
-                'div',
-                id: 'lb2_row',
-                style: const {'display': 'flex', 'flex-direction': 'row', 'width': '220px'},
-                kids: [
-                  _el(
-                    'p',
-                    id: 'lb2',
-                    style: const {'display': 'block', 'flex-grow': '1', 'flex-shrink': '1', 'flex-basis': '0%'},
-                    text: const {'font-size': '14px', 'color': 'rgb(15, 23, 42)', 'overflow-wrap': 'break-word', 'line-height': 'normal'},
-                    ranges: const [
-                      {'min': 0, 'max': 767, 'text': {'overflow-wrap': 'anywhere'}},
-                      {'min': 768, 'max': null, 'text': {'overflow-wrap': 'break-word'}},
-                    ],
-                    kids: ['supercalifragilistic_anywhere_live_token'],
-                  ),
-                ],
+                states: const {
+                  'dual_p:hover': {
+                    'text': {'overflow-wrap': 'normal', 'line-height': '22.5px'},
+                  },
+                  'dual_p:focus-visible': {
+                    'text': {'overflow-wrap': 'anywhere', 'line-height': 'normal'},
+                  },
+                },
+                kids: ['supercalifragilistic_dual_live_token'],
               ),
             ],
           ),
-          // 4. 3-band partial merge with :focus-visible StateOwner
+          // 5. P1 #1 responsive slotLoop inside Wrap | Row | Row
+          _el(
+            'div',
+            id: 'slot_box',
+            style: const {'display': 'flex', 'flex-direction': 'row', 'flex-wrap': 'nowrap', 'column-gap': '8px'},
+            ranges: const [
+              {'min': 0, 'max': 599, 'style': {'flex-wrap': 'wrap', 'row-gap': '6px', 'column-gap': '6px'}},
+              {'min': 600, 'max': 959, 'style': {'flex-wrap': 'nowrap', 'row-gap': '0px', 'column-gap': '8px'}},
+              {'min': 960, 'max': null, 'style': {'flex-wrap': 'nowrap', 'row-gap': '0px', 'column-gap': '12px'}},
+            ],
+            kids: [
+              {
+                'id': 'slot_tile',
+                'tag': 'div',
+                'slotLoop': const {'var': 'i', 'count': '3'},
+                'style': const {'display': 'block', 'width': '48px', 'height': '20px', 'background-color': 'rgb(59, 130, 246)'},
+                'ranges': const [
+                  {'min': 0, 'max': 599, 'style': {'width': '34px'}},
+                  {'min': 600, 'max': 959, 'style': {'width': '38px'}},
+                  {'min': 960, 'max': null, 'style': {'width': '48px'}},
+                ],
+                'children': const [
+                  {'text': 'Tile'},
+                ],
+              },
+            ],
+          ),
+          // 6. 3-band partial merge with :focus-visible StateOwner
           _el(
             'div',
             id: 'tri',
@@ -642,7 +949,11 @@ void main() {
         final page = _makePage(
           body,
           id: 'wave3_live',
-          stateIndex: const {'tri_btn:focus-visible': ['tri_btn']},
+          stateIndex: const {
+            'dual_p:hover': ['dual_p'],
+            'dual_p:focus-visible': ['dual_p'],
+            'tri_btn:focus-visible': ['tri_btn'],
+          },
         );
         writePackage(
           [page],
@@ -664,15 +975,16 @@ void main() {
         File('${tmp.path}/test/wave3_runtime_test.dart')
           ..createSync(recursive: true)
           ..writeAsStringSync('''
+import 'dart:ui' show PointerDeviceKind;
 import 'package:flutter/widgets.dart';
 import 'package:flutter_test/flutter_test.dart';
 import 'package:h2f_wave3_live/h2f_wave3_live.dart';
 
 void main() {
-  for (final w in const [390.0, 700.0, 1024.0]) {
-    testWidgets('renders cleanly at width \$w', (tester) async {
+  for (final w in const [400.0, 700.0, 1024.0]) {
+    testWidgets('renders, exercises hover+focus, clip, and grid geometry at width \$w', (tester) async {
       tester.view.devicePixelRatio = 1.0;
-      tester.view.physicalSize = Size(w, 800);
+      tester.view.physicalSize = Size(w, 900);
       addTearDown(tester.view.reset);
 
       await tester.pumpWidget(
@@ -684,21 +996,51 @@ void main() {
       await tester.pump();
       expect(tester.takeException(), isNull);
       expect(find.text('Item A'), findsOneWidget);
-      expect(find.text('Grid Wide'), findsOneWidget);
-      expect(find.text('LineBox keepWords copy'), findsOneWidget);
-      expect(find.text('supercalifragilistic_anywhere_live_token'), findsOneWidget);
+      expect(find.text('Tile'), findsNWidgets(3));
       expect(find.text('Submit'), findsOneWidget);
+
+      // Verify P1 #4 grid track geometry:
+      // 400px -> [50, 350], 700px -> [620, 80], 1024px -> stacked [1024, 1024].
+      final r1 = tester.getRect(find.text('Grid Cell One'));
+      final r2 = tester.getRect(find.text('Grid Cell Two'));
+      if (w == 400.0) {
+        expect(r1.left, closeTo(0, 0.5));
+        expect(r2.left, closeTo(50, 0.5));
+      } else if (w == 700.0) {
+        expect(r1.left, closeTo(0, 0.5));
+        expect(r2.left, closeTo(620, 0.5));
+      } else {
+        expect(r1.left, closeTo(0, 0.5));
+        expect(r2.left, closeTo(0, 0.5));
+        expect(r2.top, greaterThan(r1.top));
+      }
+
+      // Verify P1 #3 responsive gradient Container clipBehavior.
+      final gradContainer = tester.widget<Container>(
+        find.ancestor(of: find.text('Grad Child'), matching: find.byType(Container)).first,
+      );
+      expect(gradContainer.clipBehavior, w < 600 ? Clip.hardEdge : Clip.none);
+
+      // Verify P1 #2 simultaneous hover + keyboard focus-visible on dual_p
+      // never violates LineBox assert(!anywhere || !keepWords).
+      FocusManager.instance.highlightStrategy = FocusHighlightStrategy.alwaysTraditional;
+      addTearDown(() => FocusManager.instance.highlightStrategy = FocusHighlightStrategy.automatic);
+      final dualFinder = find.text('supercalifragilistic_dual_live_token');
+      expect(dualFinder, findsOneWidget);
+      final focusFinder = find.ancestor(of: dualFinder, matching: find.byType(Focus));
+      expect(focusFinder, findsAtLeastNWidgets(1));
+      final focusWidget = tester.widget<Focus>(focusFinder.first);
+      focusWidget.focusNode?.requestFocus();
+      final gesture = await tester.createGesture(kind: PointerDeviceKind.mouse);
+      await gesture.addPointer(location: Offset.zero);
+      addTearDown(gesture.removePointer);
+      await gesture.moveTo(tester.getCenter(dualFinder));
+      await tester.pump();
+      expect(tester.takeException(), isNull);
     });
   }
 }
 ''');
-
-        // Match package name written in pubspec.yaml.
-        final pubName = RegExp(r'^name:\s*(\S+)', multiLine: true)
-            .firstMatch(File('${tmp.path}/pubspec.yaml').readAsStringSync())!
-            .group(1)!;
-        final testFile = File('${tmp.path}/test/wave3_runtime_test.dart');
-        testFile.writeAsStringSync(testFile.readAsStringSync().replaceAll('h2f_wave3_live', pubName));
 
         final testRes = Process.runSync('flutter', ['test', 'test/wave3_runtime_test.dart'], workingDirectory: tmp.path);
         expect(testRes.exitCode, 0, reason: 'flutter test failed:\n${testRes.stdout}\n${testRes.stderr}');

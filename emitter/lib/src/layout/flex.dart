@@ -128,7 +128,7 @@ extension _Flex on Emitter {
     }
     if (allowFlex && row && !reverse) {
       if (_flexText(n, kids, inner, justify: justify, align: align) case final text?) {
-        if (n.id != null) _emittedPlainFlexIds.add(n.id!);
+        if (n.id != null) _notePlainFlex(n.id!);
         return text;
       }
     }
@@ -144,7 +144,7 @@ extension _Flex on Emitter {
           ? null
           : _plain(n, kids, row: row, reverse: reverse, wrap: wrap, gap: gap, justify: justify, align: align);
       if (plain != null) {
-        if (n.id != null) _emittedPlainFlexIds.add(n.id!);
+        if (n.id != null) _notePlainFlex(n.id!);
         return plain;
       }
       if (reverse) {
@@ -167,7 +167,7 @@ extension _Flex on Emitter {
             justify: justify,
             align: align,
           ) case final w?) {
-            if (n.id != null) _emittedPlainFlexIds.add(n.id!);
+            if (n.id != null) _notePlainFlex(n.id!);
             return w;
           }
         }
@@ -184,7 +184,7 @@ extension _Flex on Emitter {
             justify: justify,
             align: align,
           ) case final r?) {
-            if (n.id != null) _emittedPlainFlexIds.add(n.id!);
+            if (n.id != null) _notePlainFlex(n.id!);
             return r;
           }
         }
@@ -203,7 +203,7 @@ extension _Flex on Emitter {
           boundedH: inner.boundedH,
           reverse: reverse,
         ) case final column?) {
-          if (n.id != null) _emittedPlainFlexIds.add(n.id!);
+          if (n.id != null) _notePlainFlex(n.id!);
           return column;
         }
       } else if (!row && !reverse && wrap == 'nowrap') {
@@ -212,14 +212,14 @@ extension _Flex on Emitter {
       if (allowFlex && !hasSlotLoop && !options.referenceOnly && !reverse && wrap == 'nowrap' && kids.length == 1 && kids.single is Node) {
         if (_singleFlexChild(n, kids.single as Node, inner, row: row, justify: justify, align: align)
             case final single?) {
-          if (n.id != null) _emittedPlainFlexIds.add(n.id!);
+          if (n.id != null) _notePlainFlex(n.id!);
           return single;
         }
       }
     }
     stats.flexLines++;
     _usesCssBox = true;
-    if (n.id != null) _emittedFlexLineIds.add(n.id!);
+    if (n.id != null) _noteFlexLine(n.id!);
     final cells = <X>[
       for (final k in kids)
         if (k is Run)
