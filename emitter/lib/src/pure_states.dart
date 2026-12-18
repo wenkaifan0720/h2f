@@ -3474,71 +3474,92 @@ extension _PureStates on Emitter {
               if (!negated) popOwner ??= res.autoPopoverOwner;
               return negated ? negateExpr(res.expr) : res.expr;
             });
-            String simplifyTest(String t) {
-              final trimmed = t.trim();
-              if (trimmed.contains(' || ')) return trimmed;
-              // Split top-level `&&` conjunctions so any `false` collapses the whole test.
+            String stripParens(String s) {
+              var r = s.trim();
+              while (r.startsWith('(') && r.endsWith(')')) {
+                var d = 0;
+                var ok = true;
+                for (var i = 0; i < r.length - 1; i++) {
+                  if (r[i] == '(') d++;
+                  if (r[i] == ')') d--;
+                  if (d == 0) {
+                    ok = false;
+                    break;
+                  }
+                }
+                if (!ok) break;
+                r = r.substring(1, r.length - 1).trim();
+              }
+              return r;
+            }
+
+            List<String> splitTopLevel(String s, String op) {
               final parts = <String>[];
               var depth = 0, start = 0;
-              for (var i = 0; i < trimmed.length; i++) {
-                final ch = trimmed[i];
+              for (var i = 0; i < s.length; i++) {
+                final ch = s[i];
                 if (ch == '(') {
                   depth++;
                 } else if (ch == ')') {
                   depth--;
-                } else if (depth == 0 && trimmed.startsWith(' && ', i)) {
-                  parts.add(trimmed.substring(start, i).trim());
-                  i += 3;
+                } else if (depth == 0 && s.startsWith(op, i)) {
+                  parts.add(s.substring(start, i).trim());
+                  i += op.length - 1;
                   start = i + 1;
                 }
               }
-              parts.add(trimmed.substring(start).trim());
-              if (parts.contains('false')) return 'false';
-              final kept = <String>[];
-              for (final p in parts) {
-                if (p.isEmpty || p == 'true') continue;
-                if (!kept.contains(p)) kept.add(p);
-              }
-              if (kept.length > 1) {
-                String stripParens(String s) {
-                  var r = s.trim();
-                  while (r.startsWith('(') && r.endsWith(')')) {
-                    var d = 0;
-                    var ok = true;
-                    for (var i = 0; i < r.length - 1; i++) {
-                      if (r[i] == '(') d++;
-                      if (r[i] == ')') d--;
-                      if (d == 0) {
-                        ok = false;
-                        break;
-                      }
-                    }
-                    if (!ok) break;
-                    r = r.substring(1, r.length - 1).trim();
-                  }
-                  return r;
-                }
+              parts.add(s.substring(start).trim());
+              return parts;
+            }
 
-                final eqs = <(String, int)>[];
-                final eqRx = RegExp(r'^(.+?)\s*==\s*(-?\d+)$');
-                final neRx = RegExp(r'^(.+?)\s*!=\s*(-?\d+)$');
-                for (final p in kept) {
-                  if (eqRx.firstMatch(stripParens(p)) case final m?) {
-                    eqs.add((m[1]!.trim(), int.parse(m[2]!)));
+            String simplifyTest(String t) {
+              final trimmed = stripParens(t);
+              final orParts = splitTopLevel(trimmed, ' || ');
+              if (orParts.length > 1) {
+                final keptOr = <String>[];
+                for (final rawPart in orParts) {
+                  final p = simplifyTest(rawPart);
+                  if (p == 'true') return 'true';
+                  if (p.isEmpty || p == 'false') continue;
+                  if (!keptOr.contains(p)) keptOr.add(p);
+                }
+                if (keptOr.isEmpty) return 'false';
+                return keptOr.join(' || ');
+              }
+              // Split top-level `&&` conjunctions so any `false` collapses the whole test.
+              final parts = splitTopLevel(trimmed, ' && ');
+              if (parts.length > 1) {
+                final kept = <String>[];
+                for (final rawPart in parts) {
+                  final p = simplifyTest(rawPart);
+                  if (p == 'false') return 'false';
+                  if (p.isEmpty || p == 'true') continue;
+                  final wrapped = splitTopLevel(p, ' || ').length > 1 ? '($p)' : p;
+                  if (!kept.contains(wrapped)) kept.add(wrapped);
+                }
+                if (kept.length > 1) {
+                  final eqs = <(String, int)>[];
+                  final eqRx = RegExp(r'^(.+?)\s*==\s*(-?\d+)$');
+                  final neRx = RegExp(r'^(.+?)\s*!=\s*(-?\d+)$');
+                  for (final p in kept) {
+                    if (eqRx.firstMatch(stripParens(p)) case final m?) {
+                      eqs.add((m[1]!.trim(), int.parse(m[2]!)));
+                    }
+                  }
+                  if (eqs.isNotEmpty) {
+                    kept.removeWhere((p) {
+                      if (neRx.firstMatch(stripParens(p)) case final m?) {
+                        final lhs = m[1]!.trim(), val = int.parse(m[2]!);
+                        return eqs.any((e) => e.$1 == lhs && e.$2 != val);
+                      }
+                      return false;
+                    });
                   }
                 }
-                if (eqs.isNotEmpty) {
-                  kept.removeWhere((p) {
-                    if (neRx.firstMatch(stripParens(p)) case final m?) {
-                      final lhs = m[1]!.trim(), val = int.parse(m[2]!);
-                      return eqs.any((e) => e.$1 == lhs && e.$2 != val);
-                    }
-                    return false;
-                  });
-                }
+                if (kept.isEmpty) return 'true';
+                return kept.join(' && ');
               }
-              if (kept.isEmpty) return 'true';
-              return kept.join(' && ');
+              return trimmed;
             }
 
             final newTest = simplifyTest(replaced);

@@ -1098,4 +1098,41 @@ describe("Pure UI-JSX security, budgets, CSS cascade, and semantics regressions"
       rmSync(dir, { recursive: true, force: true });
     }
   });
+
+  test("React form controls: textarea defaultValue/value becomes inner text and select defaultValue/value marks option selected", () => {
+    const src = `
+      export default function FormDemo() {
+        return (
+          <form>
+            <textarea id="bio" defaultValue="Product designer at Alpine." placeholder="Bio..." />
+            <textarea id="ctrl" value="Controlled wins" defaultValue="Ignored" />
+            <textarea id="explicit" defaultValue="Ignored">Child text wins</textarea>
+            <select id="tz" defaultValue="pst">
+              <option value="est" selected>Eastern</option>
+              <optgroup label="West">
+                <option value="pst">Pacific</option>
+              </optgroup>
+            </select>
+            <select id="tags" multiple value={["alpha", "Gamma"]}>
+              <option value="alpha">Alpha</option>
+              <option value="beta">Beta</option>
+              <option>Gamma</option>
+            </select>
+          </form>
+        );
+      }
+    `;
+    const lowered = lowerJsxSource(src, "/tmp/FormDemo.tsx");
+    expect(lowered.html).toContain('<textarea id="bio" placeholder="Bio...">Product designer at Alpine.</textarea>');
+    expect(lowered.html).not.toContain('id="bio" value=');
+    expect(lowered.html).toContain('<textarea id="ctrl">Controlled wins</textarea>');
+    expect(lowered.html).toContain('<textarea id="explicit">Child text wins</textarea>');
+    expect(lowered.html).toContain('<select id="tz">');
+    expect(lowered.html).not.toContain('<select id="tz" value=');
+    expect(lowered.html).toContain('<option value="est">Eastern</option>');
+    expect(lowered.html).toContain('<option value="pst" selected>Pacific</option>');
+    expect(lowered.html).toContain('<option value="alpha" selected>Alpha</option>');
+    expect(lowered.html).toContain('<option value="beta">Beta</option>');
+    expect(lowered.html).toContain('<option selected>Gamma</option>');
+  });
 });

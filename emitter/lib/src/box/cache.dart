@@ -590,6 +590,11 @@ class _BoxCache {
         if (current._byId[id] case final n?) changed(n);
       }
     }
+    if (_canvasSuppressedColor[reference]?.id != _canvasSuppressedColor[current]?.id) {
+      for (final id in [_canvasSuppressedColor[reference]?.id, _canvasSuppressedColor[current]?.id]) {
+        if (current._byId[id] case final n?) changed(n);
+      }
+    }
     void descend(Node n) {
       if (n.id case final id?) dirty.add(id);
       for (final c in n.elementKids) {

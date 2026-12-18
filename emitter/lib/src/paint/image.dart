@@ -107,7 +107,7 @@ extension _Images on Emitter {
     (RegExp(r'\bstroke-linecap\s*=', caseSensitive: false), RegExp(r'''\s+stroke-linecap\s*=\s*(?:"butt"|'butt')''', caseSensitive: false)),
     (RegExp(r'\bstroke-linejoin\s*=', caseSensitive: false), RegExp(r'''\s+stroke-linejoin\s*=\s*(?:"miter"|'miter')''', caseSensitive: false)),
     (RegExp(r'\bstroke-miterlimit\s*=', caseSensitive: false), RegExp(r'''\s+stroke-miterlimit\s*=\s*(?:"4"|'4')''', caseSensitive: false)),
-    (RegExp(r'\bstroke-dasharray\s*=', caseSensitive: false), RegExp(r'''\s+stroke-dasharray\s*=\s*(?:"none"|'none')''', caseSensitive: false)),
+    (RegExp(r'\bstroke-dasharray\s*=', caseSensitive: false), RegExp(r'''\s+stroke-dasharray\s*=\s*(?:"(?:none|0(?:px)?)"|'(?:none|0(?:px)?)')''', caseSensitive: false)),
     (RegExp(r'\bstroke-opacity\s*=', caseSensitive: false), RegExp(r'''\s+stroke-opacity\s*=\s*(?:"1(?:\.0+)?"|'1(?:\.0+)?')''', caseSensitive: false)),
     (RegExp(r'\bfill-opacity\s*=', caseSensitive: false), RegExp(r'''\s+fill-opacity\s*=\s*(?:"1(?:\.0+)?"|'1(?:\.0+)?')''', caseSensitive: false)),
     (RegExp(r'\bfill-rule\s*=', caseSensitive: false), RegExp(r'''\s+fill-rule\s*=\s*(?:"nonzero"|'nonzero')''', caseSensitive: false)),
@@ -185,7 +185,20 @@ extension _Images on Emitter {
       return null;
     }
     markup = _svgFontFamilies(_unfilledLines(_dashedCircles(_svgRgbaToOpacity(markup))));
+    // Strip degenerate `stroke-dasharray="0"` (solid stroke in SVG 2, which
+    // vector_graphics_compiler can treat as empty/broken).
+    markup = markup.replaceAll(RegExp(r'''\s+stroke-dasharray\s*=\s*(?:"0(?:px)?"|'0(?:px)?')''', caseSensitive: false), '');
     if (!options.referenceOnly) markup = _minifySvg(markup);
+    // Flatten nested `<svg>` elements and resolve percentage geometry lengths
+    // against the SVG viewport (statically when viewBox/px dims are known, or
+    // via a `LayoutBuilder` when the root `<svg>` has no `viewBox` and uses
+    // percentage coordinates / nested `<svg>` containers). `flutter_svg`'s
+    // `vector_graphics_compiler` drops nested `<svg>` and collapses `%` coords
+    // on viewBox-less SVGs.
+    if (_flattenResponsiveSvg(markup, currentColor: currentColor, img: img) case final resolved?) {
+      if (resolved.widget != null) return resolved.widget;
+      markup = resolved.staticMarkup!;
+    }
     final openMatch = RegExp(r'<svg\b[^>]*>').firstMatch(markup);
     final open = openMatch?[0] ?? '';
     final hasBox = RegExp(r'\sviewBox\s*=').hasMatch(open);
@@ -1383,5 +1396,355 @@ class _SvgPathSampler {
     final y = y0 + (y1 - y0) * t;
     final deg = math.atan2(y1 - y0, x1 - x0) * 180.0 / math.pi;
     return (x, y, deg);
+  }
+}
+
+class _SvgAffine {
+  const _SvgAffine(this.cw, this.ch, this.c);
+  final double cw;
+  final double ch;
+  final double c;
+
+  bool get isStatic => cw == 0 && ch == 0;
+  _SvgAffine scale(double factor) => _SvgAffine(cw * factor, ch * factor, c * factor);
+
+  static String _fmtNum(double v) {
+    if (v.abs() < 1e-9) return '0';
+    final r = v.roundToDouble();
+    if ((v - r).abs() < 1e-6) return r.toInt().toString();
+    return v.toStringAsFixed(6).replaceFirst(RegExp(r'0+$'), '').replaceFirst(RegExp(r'\.$'), '');
+  }
+
+  /// Renders as plain number (for static SVG) or `${...}` interpolation fragment
+  /// (for dynamic `LayoutBuilder` SVG strings).
+  String toSvgValue() {
+    if (isStatic) return _fmtNum(c);
+    final terms = <String>[];
+    if (cw != 0) {
+      terms.add(cw == 1 ? 'w' : (cw == -1 ? '-w' : 'w * ${_fmtNum(cw)}'));
+    }
+    if (ch != 0) {
+      terms.add(ch == 1 ? 'h' : (ch == -1 ? '-h' : 'h * ${_fmtNum(ch)}'));
+    }
+    if (c != 0) {
+      terms.add(_fmtNum(c));
+    }
+    final expr = terms.isEmpty ? '0' : terms.join(' + ').replaceAll(' + -', ' - ');
+    final wrapped = terms.length > 1 || expr.contains('*') ? '($expr)' : expr;
+    return '\${$wrapped.toStringAsFixed(2)}';
+  }
+}
+
+extension _ResponsiveSvg on Emitter {
+  static final _svgTagTokenRx = RegExp(r'''<(?:/?[a-zA-Z][\w:.-]*(?:[^>"']|"[^"]*"|'[^']*')*/?)>''');
+  static final _svgAttrRx = RegExp(r'''(\s+)([\w:.-]+)(\s*=\s*)(["'])([^"']*)\4''');
+  static const _paintServerTags = {
+    'defs',
+    'lineargradient',
+    'radialgradient',
+    'pattern',
+    'mask',
+    'clippath',
+    'filter',
+    'symbol',
+  };
+  static const _geomShapeTags = {'rect', 'line', 'circle', 'ellipse', 'text', 'tspan', 'image', 'use'};
+  static const _horizAttrs = {'x', 'x1', 'x2', 'cx', 'width', 'dx', 'rx'};
+  static const _vertAttrs = {'y', 'y1', 'y2', 'cy', 'height', 'dy', 'ry'};
+
+  static _SvgAffine? _parseSvgAffine(String raw, _SvgAffine base) {
+    final s = raw.trim();
+    if (s.endsWith('%')) {
+      final p = double.tryParse(s.substring(0, s.length - 1).trim());
+      if (p == null || !p.isFinite) return null;
+      return base.scale(p / 100.0);
+    }
+    final clean = s.endsWith('px') ? s.substring(0, s.length - 2).trim() : s;
+    final n = double.tryParse(clean);
+    if (n == null || !n.isFinite) return null;
+    return _SvgAffine(0, 0, n);
+  }
+
+  static String _escapeDartTemplateLiteral(String s) => s
+      .replaceAll(r'\', r'\\')
+      .replaceAll("'", r"\'")
+      .replaceAll(r'$', r'\$')
+      .replaceAll('\r', r'\r')
+      .replaceAll('\n', r'\n');
+
+  ({String? staticMarkup, X? widget})? _flattenResponsiveSvg(
+    String markup, {
+    X? currentColor,
+    Node? img,
+  }) {
+    final openMatch = RegExp(r'<svg\b[^>]*>', caseSensitive: false).firstMatch(markup);
+    if (openMatch == null) return null;
+    final rootOpen = openMatch[0]!;
+    final hasNestedSvg = RegExp(r'<svg\b', caseSensitive: false).allMatches(markup).length > 1;
+    final hasViewBox = RegExp(r'\sviewBox\s*=', caseSensitive: false).hasMatch(rootOpen);
+    final hasGeomPct = RegExp(
+      r'''<(?:rect|line|circle|ellipse|text|tspan|image|use|svg)\b[^>]*\s(?:x|y|x1|y1|x2|y2|cx|cy|width|height|dx|dy|rx|ry)\s*=\s*["'][^"']*%["']''',
+      caseSensitive: false,
+    ).hasMatch(markup);
+    if (!hasNestedSvg && !(hasGeomPct && !hasViewBox)) return null;
+
+    // Determine root viewport (static if viewBox or numeric width+height, else dynamic (w, h)).
+    late final _SvgAffine rootW;
+    late final _SvgAffine rootH;
+    var needsDynamicRoot = false;
+    final vbMatch = RegExp(r'''\sviewBox\s*=\s*["']([^"']*)["']''', caseSensitive: false).firstMatch(rootOpen);
+    if (vbMatch != null) {
+      final nums = vbMatch[1]!.trim().split(RegExp(r'[\s,]+')).map(double.tryParse).toList();
+      if (nums.length != 4 || nums[2] == null || nums[3] == null || nums[2]! <= 0 || nums[3]! <= 0) return null;
+      rootW = _SvgAffine(0, 0, nums[2]!);
+      rootH = _SvgAffine(0, 0, nums[3]!);
+    } else {
+      final dims = _svgDims(markup);
+      if (dims.$1 != null && dims.$2 != null && dims.$1! > 0 && dims.$2! > 0) {
+        rootW = _SvgAffine(0, 0, dims.$1!);
+        rootH = _SvgAffine(0, 0, dims.$2!);
+      } else {
+        rootW = const _SvgAffine(1, 0, 0);
+        rootH = const _SvgAffine(0, 1, 0);
+        needsDynamicRoot = true;
+      }
+    }
+
+    // Track viewport stack across nested `<svg>` elements and skip paint servers.
+    final vpStack = <(_SvgAffine, _SvgAffine)>[];
+    final paintServerStack = <String>[];
+    final pieces = <({bool isExpr, String text})>[];
+    var usesDynamic = needsDynamicRoot;
+
+    void addLit(String s) {
+      if (s.isNotEmpty) pieces.add((isExpr: false, text: s));
+    }
+
+    void addVal(_SvgAffine v) {
+      if (v.isStatic) {
+        addLit(v.toSvgValue());
+      } else {
+        usesDynamic = true;
+        pieces.add((isExpr: true, text: v.toSvgValue()));
+      }
+    }
+
+    void emitAttr(String ws, String name, String eq, String q, String val, {bool resolveGeom = false}) {
+      if (!resolveGeom || !val.contains('%') || paintServerStack.isNotEmpty || vpStack.isEmpty) {
+        addLit('$ws$name$eq$q$val$q');
+        return;
+      }
+      final lower = name.toLowerCase();
+      final base = _horizAttrs.contains(lower)
+          ? vpStack.last.$1
+          : _vertAttrs.contains(lower)
+              ? vpStack.last.$2
+              : null;
+      if (base == null) {
+        addLit('$ws$name$eq$q$val$q');
+        return;
+      }
+      final parsed = _parseSvgAffine(val, base);
+      if (parsed == null) {
+        addLit('$ws$name$eq$q$val$q');
+        return;
+      }
+      addLit('$ws$name$eq$q');
+      addVal(parsed);
+      addLit(q);
+    }
+
+    var cursor = 0;
+    var sawRoot = false;
+    for (final m in _svgTagTokenRx.allMatches(markup)) {
+      if (m.start > cursor) addLit(markup.substring(cursor, m.start));
+      cursor = m.end;
+      final token = m[0]!;
+      final isClosing = token.startsWith('</');
+      final isSelfClosing = !isClosing && token.endsWith('/>');
+      final nameMatch = RegExp(r'^</?([a-zA-Z][\w:.-]*)').firstMatch(token);
+      if (nameMatch == null) {
+        addLit(token);
+        continue;
+      }
+      final tagName = nameMatch[1]!;
+      final tagLower = tagName.toLowerCase();
+
+      if (isClosing) {
+        if (paintServerStack.isNotEmpty && paintServerStack.last == tagLower) {
+          paintServerStack.removeLast();
+        }
+        if (tagLower == 'svg') {
+          if (vpStack.length > 1) {
+            vpStack.removeLast();
+            addLit('</g>');
+          } else {
+            if (vpStack.isNotEmpty) vpStack.removeLast();
+            addLit(token);
+          }
+        } else {
+          addLit(token);
+        }
+        continue;
+      }
+
+      if (_paintServerTags.contains(tagLower) && !isSelfClosing) {
+        paintServerStack.add(tagLower);
+      }
+
+      final attrPart = token.substring(nameMatch.end, token.length - (isSelfClosing ? 2 : 1));
+      if (tagLower == 'svg' && !sawRoot) {
+        sawRoot = true;
+        if (!isSelfClosing) vpStack.add((rootW, rootH));
+        addLit('<$tagName');
+        for (final am in _svgAttrRx.allMatches(attrPart)) {
+          final an = am[2]!.toLowerCase();
+          if (!hasViewBox && (an == 'width' || an == 'height')) continue;
+          addLit(am[0]!);
+        }
+        if (!hasViewBox) {
+          addLit(' width="');
+          addVal(rootW);
+          addLit('" height="');
+          addVal(rootH);
+          addLit('" viewBox="0 0 ');
+          addVal(rootW);
+          addLit(' ');
+          addVal(rootH);
+          addLit('"');
+        }
+        addLit(isSelfClosing ? '/>' : '>');
+        continue;
+      }
+
+      if (tagLower == 'svg' && sawRoot && paintServerStack.isEmpty && vpStack.isNotEmpty) {
+        // Nested `<svg>` container -> flatten into `<g transform="translate(x y)">`
+        // with child viewport pushed onto `vpStack`.
+        final parentVp = vpStack.last;
+        var nx = const _SvgAffine(0, 0, 0);
+        var ny = const _SvgAffine(0, 0, 0);
+        var nw = parentVp.$1;
+        var nh = parentVp.$2;
+        String? existingTransform;
+        final keptAttrs = <RegExpMatch>[];
+        var nestedHasVb = false;
+        for (final am in _svgAttrRx.allMatches(attrPart)) {
+          final an = am[2]!.toLowerCase();
+          final av = am[5]!;
+          if (an == 'viewbox') {
+            nestedHasVb = true;
+          } else if (an == 'x') {
+            nx = _parseSvgAffine(av, parentVp.$1) ?? nx;
+          } else if (an == 'y') {
+            ny = _parseSvgAffine(av, parentVp.$2) ?? ny;
+          } else if (an == 'width') {
+            nw = _parseSvgAffine(av, parentVp.$1) ?? nw;
+          } else if (an == 'height') {
+            nh = _parseSvgAffine(av, parentVp.$2) ?? nh;
+          } else if (an == 'transform') {
+            existingTransform = av;
+          } else if (an != 'xmlns' && an != 'preserveaspectratio') {
+            keptAttrs.add(am);
+          }
+        }
+        if (nestedHasVb) return null; // Bail cleanly if nested `<svg>` has its own viewBox scaling.
+        if (!isSelfClosing) vpStack.add((nw, nh));
+        addLit('<g');
+        final hasShift = !(nx.isStatic && nx.c == 0 && ny.isStatic && ny.c == 0);
+        if (hasShift || existingTransform != null) {
+          addLit(' transform="');
+          if (hasShift) {
+            addLit('translate(');
+            addVal(nx);
+            addLit(' ');
+            addVal(ny);
+            addLit(')');
+            if (existingTransform != null) addLit(' ');
+          }
+          if (existingTransform != null) addLit(existingTransform);
+          addLit('"');
+        }
+        for (final am in keptAttrs) {
+          addLit(am[0]!);
+        }
+        addLit(isSelfClosing ? '/>' : '>');
+        continue;
+      }
+
+      if (_geomShapeTags.contains(tagLower) && paintServerStack.isEmpty && vpStack.isNotEmpty) {
+        addLit('<$tagName');
+        var attrPos = 0;
+        for (final am in _svgAttrRx.allMatches(attrPart)) {
+          if (am.start > attrPos) addLit(attrPart.substring(attrPos, am.start));
+          attrPos = am.end;
+          emitAttr(am[1]!, am[2]!, am[3]!, am[4]!, am[5]!, resolveGeom: true);
+        }
+        if (attrPos < attrPart.length) addLit(attrPart.substring(attrPos));
+        addLit(isSelfClosing ? '/>' : '>');
+        continue;
+      }
+
+      addLit(token);
+    }
+    if (cursor < markup.length) addLit(markup.substring(cursor));
+
+    if (!usesDynamic) {
+      final flat = pieces.map((p) => p.text).join();
+      return (staticMarkup: flat, widget: null);
+    }
+
+    if ((img ?? _useNode) case final source?) {
+      _assetsOf(source).glyphs[markup] = source.active.contains('scheme:dark');
+    }
+
+    final dartTpl = StringBuffer("'");
+    for (final p in pieces) {
+      if (p.isExpr) {
+        dartTpl.write(p.text);
+      } else {
+        dartTpl.write(_escapeDartTemplateLiteral(p.text));
+      }
+    }
+    dartTpl.write("'");
+
+    final hasAlt = !options.referenceOnly && img != null && img.attrs.containsKey('alt');
+    final altText = hasAlt ? img.attrs['alt']!.replaceAll(RegExp(r'\s+'), ' ').trim() : '';
+    final svgCall = Call(
+      'SvgPicture.string',
+      pos: [Lit(dartTpl.toString(), k: false)],
+      named: {
+        'width': const Lit('w', k: false),
+        'height': const Lit('h', k: false),
+        'fit': const Lit('BoxFit.fill'),
+        'theme': currentColor == null ? null : Call('SvgTheme', named: {'currentColor': currentColor}),
+        if (hasAlt && altText.isNotEmpty) 'semanticsLabel': Lit.string(altText),
+        if (hasAlt && altText.isEmpty) 'excludeFromSemantics': const Lit('true'),
+      },
+      ctorConst: false,
+    );
+    final iife = Lit(
+      '((double w, double h) => ${svgCall.render(false)})('
+      'box.maxWidth.isFinite && box.maxWidth > 0 ? box.maxWidth : 300.0, '
+      'box.maxHeight.isFinite && box.maxHeight > 0 ? box.maxHeight : 150.0)',
+      k: false,
+    );
+    final lb = Call('LayoutBuilder', named: {'builder': Fn('context, box', iife)}, ctorConst: false);
+    // Keep `LayoutBuilder` inside a `Positioned.fill` slot of a `Stack` so
+    // ancestor `Tracks`/`FlexLine`/`IntrinsicWidth` dry-layout and intrinsic
+    // probes measure the non-positioned placeholder cleanly without hitting
+    // Flutter's `LayoutBuilder` intrinsic-dimension assertion.
+    return (
+      staticMarkup: null,
+      widget: Call(
+        'Stack',
+        named: {
+          'children': ListX([
+            Call('SizedBox.shrink'),
+            Call('Positioned.fill', named: {'child': lb}, ctorConst: false),
+          ]),
+        },
+        ctorConst: false,
+      ),
+    );
   }
 }

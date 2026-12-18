@@ -3776,19 +3776,38 @@ extension _Flex on Emitter {
   /// `Column` told to take no more than its children, and a box not known to
   /// be as tall as its content held to it by an [IntrinsicHeight].
   X _contentHigh(X kid) {
-    bool walk(X? x) => switch (x) {
+    bool isFiniteWidth(X? w) => w != null && !(w is Lit && w.code == 'double.infinity');
+    bool hasFiniteMaxWidth(Call c) {
+      final cons = c.named['constraints'];
+      if (cons is! Call || cons.name != 'BoxConstraints') return false;
+      return isFiniteWidth(cons.named['maxWidth']);
+    }
+
+    bool walk(X? x, {bool boundedW = false}) => switch (x) {
       null => true,
-      Ref r => walk(r.body),
+      Ref r => walk(r.body, boundedW: boundedW),
       Call c when c.name == 'Column' => () {
         c.setNamed('mainAxisSize', const Lit('MainAxisSize.min'));
         return true;
       }(),
-      Call c when c.name == 'SizedBox' => c.named['height'] != null || walk(c.named['child']),
+      // `AspectRatio` under a bounded finite width computes its exact height
+      // `width / aspectRatio` natively without `IntrinsicHeight`. Wrapping
+      // `SizedBox(width: W, child: AspectRatio(...))` in `IntrinsicHeight`
+      // breaks sizing because Flutter's `RenderConstrainedBox.computeMaxIntrinsicHeight`
+      // forwards `double.infinity` width without clamping to `W`, causing
+      // `AspectRatio` to collapse to its child's natural SVG viewBox height.
+      Call c when c.name == 'AspectRatio' => boundedW,
+      Call c when c.name == 'SizedBox' =>
+        c.named['height'] != null || walk(c.named['child'], boundedW: boundedW || isFiniteWidth(c.named['width'])),
       Call c when !options.referenceOnly && c.name == 'Container' =>
-        c.named['height'] != null || (c.named['alignment'] == null && walk(c.named['child'])),
+        c.named['height'] != null ||
+            (c.named['alignment'] == null &&
+                walk(c.named['child'], boundedW: boundedW || isFiniteWidth(c.named['width']))),
+      Call c when c.name == 'ConstrainedBox' =>
+        walk(c.named['child'], boundedW: boundedW || hasFiniteMaxWidth(c)),
       Call c when !options.referenceOnly && c.name == 'Align' =>
-        c.named['heightFactor'] != null && walk(c.named['child']),
-      Call c when _heightThrough.contains(c.name) => walk(c.named['child']),
+        c.named['heightFactor'] != null && walk(c.named['child'], boundedW: boundedW),
+      Call c when _heightThrough.contains(c.name) => walk(c.named['child'], boundedW: boundedW),
       Call c => _contentTallWidgets.contains(c.name),
       _ => false,
     };
