@@ -1201,5 +1201,572 @@ void main() {
         if (tmp.existsSync()) tmp.deleteSync(recursive: true);
       }
     });
+
+    test('Audit #3 P1 #1: _variantTest negates compound hover+focus on hover-only split Cond(ForX)', () {
+      final body = _el(
+        'body',
+        id: 'b',
+        style: const {'display': 'block', 'margin-top': '0px', 'margin-bottom': '0px', 'margin-left': '0px', 'margin-right': '0px'},
+        kids: [
+          _el(
+            'div',
+            id: 'row',
+            style: const {'display': 'flex', 'flex-direction': 'row', 'column-gap': '1%'},
+            kids: [
+              _el('div', id: 'a', style: const {'display': 'block', 'width': '50px', 'height': '20px', 'order': '1'}, kids: ['A']),
+              _el('div', id: 'bb', style: const {'display': 'block', 'width': '50px', 'height': '20px', 'order': '1'}, kids: ['B']),
+              {
+                'id': 'c',
+                'tag': 'div',
+                'slotLoop': const {'var': 'i', 'count': '3'},
+                'style': const {'display': 'none', 'width': '60px', 'height': '20px', 'order': '2'},
+                'ranges': const [
+                  {'min': 0, 'max': 599, 'style': {'order': '0'}},
+                  {'min': 600, 'max': null, 'style': {'order': '2'}},
+                ],
+                'states': const {
+                  'row:hover': {
+                    'style': {'display': 'block'},
+                  },
+                  'row:focus-visible': {
+                    'style': {'display': 'block', 'order': '2'},
+                    'ranges': [
+                      {'min': 0, 'max': 599, 'style': {'display': 'block', 'order': '2'}},
+                      {'min': 600, 'max': null, 'style': {'display': 'block', 'order': '2'}},
+                    ],
+                  },
+                  'row:hover row:focus-visible': {
+                    'style': {'display': 'block', 'order': '2'},
+                    'ranges': [
+                      {'min': 0, 'max': 599, 'style': {'display': 'block', 'order': '2'}},
+                      {'min': 600, 'max': null, 'style': {'display': 'block', 'order': '2'}},
+                    ],
+                  },
+                },
+                'children': const [
+                  {'text': 'C'},
+                ],
+              },
+            ],
+          ),
+        ],
+      );
+
+      final page = _makePage(
+        body,
+        id: 'compound_cond_forx',
+        stateIndex: const {
+          'row:hover': ['c'],
+          'row:focus-visible': ['c'],
+          'row:hover row:focus-visible': ['c'],
+        },
+      );
+      final code = _emit(page);
+      expect(_occurrences(code, 'for (var i = 0; i < 3; i++)'), 3);
+      expect(code, contains('width < 600'));
+      expect(code, contains('width >= 600'));
+      // Hover-only split positions must exclude simultaneous hover+focus-visible.
+      expect(code, contains('!('), reason: 'Hover-only split loops must guard against compound hover+focus-visible');
+    });
+
+    test('Audit #3 P1 #2: loop-owned tile:hover isolates per iteration in slotLoop, hostRepeat, and FlexCell width', () {
+      // 1. slotLoop tile:hover inside unified 1%-gap wrapping FlexLine.
+      final slotLoopBody = _el(
+        'body',
+        id: 'b',
+        style: const {'display': 'block', 'margin-top': '0px', 'margin-bottom': '0px', 'margin-left': '0px', 'margin-right': '0px'},
+        kids: [
+          _el(
+            'div',
+            id: 'row',
+            style: const {'display': 'flex', 'flex-direction': 'row', 'flex-wrap': 'nowrap', 'column-gap': '1%'},
+            ranges: const [
+              {'min': 0, 'max': 599, 'style': {'flex-wrap': 'wrap', 'row-gap': '6px'}},
+              {'min': 600, 'max': null, 'style': {'flex-wrap': 'nowrap', 'row-gap': '0px'}},
+            ],
+            kids: [
+              {
+                'id': 'tile',
+                'tag': 'div',
+                'slotLoop': const {'var': 'i', 'count': '3'},
+                'style': const {'display': 'block', 'width': '90px', 'height': '20px', 'background-color': 'rgb(1, 2, 3)'},
+                'ranges': const [
+                  {'min': 0, 'max': 599, 'style': {'width': '60px'}},
+                  {'min': 600, 'max': null, 'style': {'width': '90px'}},
+                ],
+                'states': const {
+                  'tile:hover': {
+                    'style': {'background-color': 'rgb(10, 11, 12)'},
+                  },
+                },
+                'children': const [
+                  {'text': 'Tile'},
+                ],
+              },
+            ],
+          ),
+        ],
+      );
+      final slotCode = _emit(
+        _makePage(
+          slotLoopBody,
+          id: 'tile_hover_slot_loop',
+          stateIndex: const {'tile:hover': ['tile']},
+        ),
+      );
+      expect(slotCode, contains('_LocalNotifier<bool>('), reason: 'Loop-owned tile:hover must isolate state per iteration');
+      expect(slotCode, isNot(contains('_el1Hovered')), reason: 'Must not allocate a single shared screen-level ValueNotifier');
+      expect(slotCode, contains('FlexLine('));
+      expect(slotCode, contains('for (var i = 0; i < 3; i++)'));
+
+      // 2. hostRepeat tile:hover.
+      final hostRepeatBody = _el(
+        'body',
+        id: 'b',
+        style: const {'display': 'block', 'margin-top': '0px', 'margin-bottom': '0px', 'margin-left': '0px', 'margin-right': '0px'},
+        kids: [
+          _el(
+            'div',
+            id: 'row',
+            style: const {'display': 'flex', 'flex-direction': 'row', 'column-gap': '1%'},
+            kids: [
+              {
+                'id': 'tile',
+                'tag': 'div',
+                'hostRepeat': const {'collection': 'items', 'itemVar': 'i', 'countExpr': '3'},
+                'style': const {'display': 'block', 'width': '60px', 'height': '20px', 'background-color': 'rgb(1, 2, 3)'},
+                'states': const {
+                  'tile:hover': {
+                    'style': {'background-color': 'rgb(10, 11, 12)'},
+                  },
+                },
+                'children': const [
+                  {'text': 'HostTile'},
+                ],
+              },
+            ],
+          ),
+        ],
+      );
+      final hostCode = _emit(
+        _makePage(
+          hostRepeatBody,
+          id: 'tile_hover_host_repeat',
+          stateIndex: const {'tile:hover': ['tile']},
+        ),
+      );
+      expect(hostCode, contains('_LocalNotifier<bool>('), reason: 'hostRepeat tile:hover must also isolate state per iteration');
+      expect(hostCode, isNot(contains('_el1Hovered')));
+
+      // 3. FlexCell-read tile:hover (width changes on hover inside 1%-gap FlexLine -> ValueNotifier<Set<int>>).
+      final flexCellHoverBody = _el(
+        'body',
+        id: 'b',
+        style: const {'display': 'block', 'margin-top': '0px', 'margin-bottom': '0px', 'margin-left': '0px', 'margin-right': '0px'},
+        kids: [
+          _el(
+            'div',
+            id: 'row',
+            style: const {'display': 'flex', 'flex-direction': 'row', 'column-gap': '1%'},
+            kids: [
+              {
+                'id': 'tile',
+                'tag': 'div',
+                'slotLoop': const {'var': 'i', 'count': '3'},
+                'style': const {'display': 'block', 'width': '60px', 'height': '20px', 'background-color': 'rgb(1, 2, 3)'},
+                'states': const {
+                  'tile:hover': {
+                    'style': {'width': '90px', 'background-color': 'rgb(10, 11, 12)'},
+                  },
+                },
+                'children': const [
+                  {'text': 'GrowTile'},
+                ],
+              },
+            ],
+          ),
+        ],
+      );
+      final flexCellCode = _emit(
+        _makePage(
+          flexCellHoverBody,
+          id: 'tile_hover_flexcell_width',
+          stateIndex: const {'tile:hover': ['tile']},
+        ),
+      );
+      expect(flexCellCode, contains('ValueNotifier<Set<int>>(<int>{})'));
+      expect(flexCellCode, contains('.value.contains(i)'));
+    });
+
+    test('Audit #3 P1 #1 & #2 live Flutter test: compound hover+focus loop count & per-iteration tile:hover isolation', () {
+      // Screen 1: Audit #3 P1 #1 repro (hover split <600/>=600 + focus-visible + hover+focus-visible).
+      final compoundBody = _el(
+        'body',
+        id: 'b',
+        style: const {'display': 'block', 'margin-top': '0px', 'margin-bottom': '0px', 'margin-left': '0px', 'margin-right': '0px'},
+        kids: [
+          _el(
+            'div',
+            id: 'row',
+            style: const {'display': 'flex', 'flex-direction': 'row', 'column-gap': '1%'},
+            kids: [
+              _el('div', id: 'a', style: const {'display': 'block', 'width': '50px', 'height': '20px', 'order': '1'}, kids: ['A']),
+              _el('div', id: 'bb', style: const {'display': 'block', 'width': '50px', 'height': '20px', 'order': '1'}, kids: ['B']),
+              {
+                'id': 'c',
+                'tag': 'div',
+                'slotLoop': const {'var': 'i', 'count': '3'},
+                'style': const {'display': 'none', 'width': '60px', 'height': '20px', 'order': '2'},
+                'ranges': const [
+                  {'min': 0, 'max': 599, 'style': {'order': '0'}},
+                  {'min': 600, 'max': null, 'style': {'order': '2'}},
+                ],
+                'states': const {
+                  'row:hover': {
+                    'style': {'display': 'block'},
+                  },
+                  'row:focus-visible': {
+                    'style': {'display': 'block', 'order': '2'},
+                    'ranges': [
+                      {'min': 0, 'max': 599, 'style': {'display': 'block', 'order': '2'}},
+                      {'min': 600, 'max': null, 'style': {'display': 'block', 'order': '2'}},
+                    ],
+                  },
+                  'row:hover row:focus-visible': {
+                    'style': {'display': 'block', 'order': '2'},
+                    'ranges': [
+                      {'min': 0, 'max': 599, 'style': {'display': 'block', 'order': '2'}},
+                      {'min': 600, 'max': null, 'style': {'display': 'block', 'order': '2'}},
+                    ],
+                  },
+                },
+                'children': const [
+                  {'text': 'C'},
+                ],
+              },
+            ],
+          ),
+        ],
+      );
+
+      // Screen 2: Audit #3 P1 #2 repro (tile:hover inside 1%-gap unified FlexLine slotLoop).
+      final isolatedBody = _el(
+        'body',
+        id: 'b',
+        style: const {'display': 'block', 'margin-top': '0px', 'margin-bottom': '0px', 'margin-left': '0px', 'margin-right': '0px'},
+        kids: [
+          _el(
+            'div',
+            id: 'row',
+            style: const {'display': 'flex', 'flex-direction': 'row', 'flex-wrap': 'nowrap', 'column-gap': '1%'},
+            ranges: const [
+              {'min': 0, 'max': 599, 'style': {'flex-wrap': 'wrap', 'row-gap': '6px'}},
+              {'min': 600, 'max': null, 'style': {'flex-wrap': 'nowrap', 'row-gap': '0px'}},
+            ],
+            kids: [
+              {
+                'id': 'tile',
+                'tag': 'div',
+                'slotLoop': const {'var': 'i', 'count': '3'},
+                'style': const {'display': 'block', 'width': '90px', 'height': '20px', 'background-color': 'rgb(1, 2, 3)'},
+                'ranges': const [
+                  {'min': 0, 'max': 599, 'style': {'width': '60px'}},
+                  {'min': 600, 'max': null, 'style': {'width': '90px'}},
+                ],
+                'states': const {
+                  'tile:hover': {
+                    'style': {'background-color': 'rgb(10, 11, 12)'},
+                  },
+                },
+                'children': const [
+                  {'text': 'IsoTile'},
+                ],
+              },
+            ],
+          ),
+        ],
+      );
+
+      // Screen 3: Combined ancestor row:hover (shared across all 3 tiles) + per-tile tile:hover (isolated).
+      final combinedBody = _el(
+        'body',
+        id: 'b',
+        style: const {'display': 'block', 'margin-top': '0px', 'margin-bottom': '0px', 'margin-left': '0px', 'margin-right': '0px'},
+        kids: [
+          _el(
+            'div',
+            id: 'row',
+            style: const {'display': 'flex', 'flex-direction': 'row', 'column-gap': '1%'},
+            kids: [
+              {
+                'id': 'tile',
+                'tag': 'div',
+                'slotLoop': const {'var': 'i', 'count': '3'},
+                'style': const {
+                  'display': 'block',
+                  'width': '80px',
+                  'height': '24px',
+                  'background-color': 'rgb(1, 2, 3)',
+                  'border-top-width': '2px',
+                  'border-top-style': 'solid',
+                  'border-top-color': 'rgb(20, 21, 22)',
+                },
+                'states': const {
+                  'row:hover': {
+                    'style': {'background-color': 'rgb(10, 11, 12)'},
+                  },
+                  'tile:hover': {
+                    'style': {'border-top-color': 'rgb(30, 31, 32)'},
+                  },
+                  'row:hover tile:hover': {
+                    'style': {'background-color': 'rgb(10, 11, 12)', 'border-top-color': 'rgb(30, 31, 32)'},
+                  },
+                },
+                'children': const [
+                  {'text': 'ComboTile'},
+                ],
+              },
+            ],
+          ),
+        ],
+      );
+
+      // Screen 4: FlexCell-read tile:hover changing width per iteration via ValueNotifier<Set<int>>.
+      final widthBody = _el(
+        'body',
+        id: 'b',
+        style: const {'display': 'block', 'margin-top': '0px', 'margin-bottom': '0px', 'margin-left': '0px', 'margin-right': '0px'},
+        kids: [
+          _el(
+            'div',
+            id: 'row',
+            style: const {'display': 'flex', 'flex-direction': 'row', 'column-gap': '1%'},
+            kids: [
+              {
+                'id': 'tile',
+                'tag': 'div',
+                'slotLoop': const {'var': 'i', 'count': '3'},
+                'style': const {'display': 'block', 'width': '60px', 'height': '20px', 'background-color': 'rgb(1, 2, 3)'},
+                'states': const {
+                  'tile:hover': {
+                    'style': {'width': '90px', 'background-color': 'rgb(10, 11, 12)'},
+                  },
+                },
+                'children': const [
+                  {'text': 'GrowTile'},
+                ],
+              },
+            ],
+          ),
+        ],
+      );
+
+      final tmp = Directory.systemTemp.createTempSync('h2f_wave3_audit3_');
+      try {
+        writePackage(
+          [
+            _makePage(
+              compoundBody,
+              id: 'compound_loop',
+              stateIndex: const {
+                'row:hover': ['c'],
+                'row:focus-visible': ['c'],
+                'row:hover row:focus-visible': ['c'],
+              },
+            ),
+            _makePage(
+              isolatedBody,
+              id: 'isolated_loop',
+              stateIndex: const {'tile:hover': ['tile']},
+            ),
+            _makePage(
+              combinedBody,
+              id: 'combined_loop',
+              stateIndex: const {
+                'row:hover': ['tile'],
+                'tile:hover': ['tile'],
+                'row:hover tile:hover': ['tile'],
+              },
+            ),
+            _makePage(
+              widthBody,
+              id: 'width_loop',
+              stateIndex: const {'tile:hover': ['tile']},
+            ),
+          ],
+          tmp.path,
+          name: 'h2f_wave3_audit3',
+          options: const Options(plain: true, states: true, foldRepeats: true, splitStyles: true),
+        );
+
+        final pubGet = Process.runSync('flutter', ['pub', 'get'], workingDirectory: tmp.path);
+        expect(pubGet.exitCode, 0, reason: 'flutter pub get failed:\n${pubGet.stdout}\n${pubGet.stderr}');
+
+        final analyzeRes = Process.runSync(
+          'flutter',
+          ['analyze', '--fatal-infos', '--fatal-warnings'],
+          workingDirectory: tmp.path,
+        );
+        expect(analyzeRes.exitCode, 0, reason: 'flutter analyze failed:\n${analyzeRes.stdout}\n${analyzeRes.stderr}');
+
+        final testDir = Directory('${tmp.path}/test')..createSync(recursive: true);
+        File('${testDir.path}/audit3_runtime_test.dart').writeAsStringSync('''
+import 'dart:ui';
+import 'package:flutter/material.dart';
+import 'package:flutter_test/flutter_test.dart';
+import 'package:h2f_wave3_audit3/h2f_wave3_audit3.dart';
+
+void main() {
+  for (final width in [400.0, 700.0]) {
+    testWidgets('P1 #1 compound hover+focus renders exactly 3 Cs at \${width.toInt()}px', (tester) async {
+      FocusManager.instance.highlightStrategy = FocusHighlightStrategy.alwaysTraditional;
+      addTearDown(() => FocusManager.instance.highlightStrategy = FocusHighlightStrategy.automatic);
+      tester.view.physicalSize = Size(width, 400);
+      tester.view.devicePixelRatio = 1.0;
+      addTearDown(tester.view.reset);
+
+      await tester.pumpWidget(
+        const MaterialApp(
+          home: Scaffold(
+            body: FocusScope(autofocus: true, child: CompoundLoop()),
+          ),
+        ),
+      );
+      await tester.pump();
+      expect(find.text('C'), findsNothing);
+
+      // Hover only: 3 Cs (left of A at 400px, right of B at 700px).
+      final gesture = await tester.createGesture(kind: PointerDeviceKind.mouse);
+      await gesture.addPointer(location: Offset.zero);
+      addTearDown(gesture.removePointer);
+      await gesture.moveTo(tester.getCenter(find.text('A')));
+      await tester.pump();
+      expect(find.text('C'), findsNWidgets(3));
+      final cDxHover = tester.getTopLeft(find.text('C').first).dx;
+      final aDxHover = tester.getTopLeft(find.text('A')).dx;
+      if (width < 600) {
+        expect(cDxHover, lessThan(aDxHover));
+      } else {
+        expect(cDxHover, greaterThan(aDxHover));
+      }
+
+      // Simultaneous hover + focus-visible: MUST still be 3 Cs (never 6!) and right of B.
+      final rowFocus = Focus.of(tester.element(find.text('A')));
+      rowFocus.requestFocus();
+      await tester.pumpAndSettle();
+      expect(rowFocus.hasPrimaryFocus, isTrue);
+      expect(find.text('C'), findsNWidgets(3));
+      final cDxBoth = tester.getTopLeft(find.text('C').first).dx;
+      final bDxBoth = tester.getTopLeft(find.text('B')).dx;
+      expect(cDxBoth, greaterThan(bDxBoth));
+
+      // Focus only (unhover): still 3 Cs right of B.
+      await gesture.moveTo(const Offset(390, 390));
+      await tester.pump();
+      expect(find.text('C'), findsNWidgets(3));
+      expect(tester.getTopLeft(find.text('C').first).dx, greaterThan(tester.getTopLeft(find.text('B')).dx));
+      expect(tester.takeException(), isNull);
+    });
+
+    testWidgets('P1 #2 tile:hover isolates per iteration at \${width.toInt()}px', (tester) async {
+      tester.view.physicalSize = Size(width, 400);
+      tester.view.devicePixelRatio = 1.0;
+      addTearDown(tester.view.reset);
+
+      await tester.pumpWidget(const MaterialApp(home: Scaffold(body: IsolatedLoop())));
+      await tester.pump();
+
+      Color bgOf(int idx) {
+        final f = find.text('IsoTile').at(idx);
+        final cb = tester.widget<ColoredBox>(find.ancestor(of: f, matching: find.byType(ColoredBox)).first);
+        return cb.color;
+      }
+
+      expect(find.text('IsoTile'), findsNWidgets(3));
+      expect([bgOf(0), bgOf(1), bgOf(2)], const [Color(0xFF010203), Color(0xFF010203), Color(0xFF010203)]);
+
+      final gesture = await tester.createGesture(kind: PointerDeviceKind.mouse);
+      await gesture.addPointer(location: Offset.zero);
+      addTearDown(gesture.removePointer);
+
+      // Hover tile 0 only -> only tile 0 turns 0xFF0A0B0C.
+      await gesture.moveTo(tester.getCenter(find.text('IsoTile').at(0)));
+      await tester.pump();
+      expect([bgOf(0), bgOf(1), bgOf(2)], const [Color(0xFF0A0B0C), Color(0xFF010203), Color(0xFF010203)]);
+
+      // Move hover to tile 2 -> tile 0 resets, only tile 2 turns 0xFF0A0B0C.
+      await gesture.moveTo(tester.getCenter(find.text('IsoTile').at(2)));
+      await tester.pump();
+      expect([bgOf(0), bgOf(1), bgOf(2)], const [Color(0xFF010203), Color(0xFF010203), Color(0xFF0A0B0C)]);
+      expect(tester.takeException(), isNull);
+    });
+  }
+
+  testWidgets('P1 #2 ancestor row:hover stays shared while tile:hover stays isolated per iteration', (tester) async {
+    tester.view.physicalSize = const Size(700, 400);
+    tester.view.devicePixelRatio = 1.0;
+    addTearDown(tester.view.reset);
+
+    await tester.pumpWidget(const MaterialApp(home: Scaffold(body: CombinedLoop())));
+    await tester.pump();
+
+    (Color, Color) colorsOf(int idx) {
+      final f = find.text('ComboTile').at(idx);
+      final dec = tester.widget<DecoratedBox>(find.ancestor(of: f, matching: find.byType(DecoratedBox)).first);
+      final bd = dec.decoration as BoxDecoration;
+      return (bd.color!, (bd.border! as Border).top.color);
+    }
+
+    expect(colorsOf(0), const (Color(0xFF010203), Color(0xFF141516)));
+    expect(colorsOf(1), const (Color(0xFF010203), Color(0xFF141516)));
+    expect(colorsOf(2), const (Color(0xFF010203), Color(0xFF141516)));
+
+    final gesture = await tester.createGesture(kind: PointerDeviceKind.mouse);
+    await gesture.addPointer(location: Offset.zero);
+    addTearDown(gesture.removePointer);
+
+    // Hover tile 0: row:hover updates ALL 3 backgrounds, tile:hover updates ONLY tile 0 border!
+    await gesture.moveTo(tester.getCenter(find.text('ComboTile').at(0)));
+    await tester.pump();
+    expect(colorsOf(0), const (Color(0xFF0A0B0C), Color(0xFF1E1F20)));
+    expect(colorsOf(1), const (Color(0xFF0A0B0C), Color(0xFF141516)));
+    expect(colorsOf(2), const (Color(0xFF0A0B0C), Color(0xFF141516)));
+    expect(tester.takeException(), isNull);
+  });
+
+  testWidgets('P1 #2 FlexCell-read tile:hover width isolates per iteration via Set<int>', (tester) async {
+    tester.view.physicalSize = const Size(700, 400);
+    tester.view.devicePixelRatio = 1.0;
+    addTearDown(tester.view.reset);
+
+    await tester.pumpWidget(const MaterialApp(home: Scaffold(body: WidthLoop())));
+    await tester.pump();
+
+    double widthOf(int idx) {
+      final f = find.text('GrowTile').at(idx);
+      final cb = find.ancestor(of: f, matching: find.byType(ColoredBox)).first;
+      return tester.getSize(cb).width;
+    }
+
+    expect([widthOf(0), widthOf(1), widthOf(2)], [60.0, 60.0, 60.0]);
+
+    final gesture = await tester.createGesture(kind: PointerDeviceKind.mouse);
+    await gesture.addPointer(location: Offset.zero);
+    addTearDown(gesture.removePointer);
+
+    await gesture.moveTo(tester.getCenter(find.text('GrowTile').at(1)));
+    await tester.pump();
+    expect([widthOf(0), widthOf(1), widthOf(2)], [60.0, 90.0, 60.0]);
+    expect(tester.takeException(), isNull);
+  });
+}
+''');
+
+        final testRes = Process.runSync('flutter', ['test', 'test/audit3_runtime_test.dart'], workingDirectory: tmp.path);
+        expect(testRes.exitCode, 0, reason: 'flutter test failed:\n${testRes.stdout}\n${testRes.stderr}');
+      } finally {
+        if (tmp.existsSync()) tmp.deleteSync(recursive: true);
+      }
+    });
   });
 }

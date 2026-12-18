@@ -6872,32 +6872,47 @@ class Emitter {
     return inside.length == 1 ? inside.single : _mergeOwner;
   }
 
-  /// The test an item of a list is there under: true where the base has it
-  /// unless a key that takes it away is on, else a key that brings it.
+  /// The test an item of a list is there under, folding specificity-ordered
+  /// variant overrides so compound states (e.g. hover+focus) override subset
+  /// states accurately even when they restore the base presence value.
   String _variantTest(List<bool> on) {
     final v = _variants!;
-    final off = <String>{}, bring = <String>{};
+    final baseTest = on[0] ? 'true' : 'false';
+    String? darkTest;
+    final emitted = <(Set<String>, String)>[];
+    final overrides = <(String, String)>[];
     for (var i = 1; i < on.length; i++) {
       final g = v.groups[i - 1];
-      if (g.anim || on[i] == on[0]) continue;
-      (on[i] ? bring : off).add(g.key);
+      if (g.anim) continue;
+      final t = on[i] ? 'true' : 'false';
+      if (g.key == 'scheme:dark') {
+        if (t != baseTest) darkTest = t;
+        continue;
+      }
+      final atoms = g.atoms;
+      var effective = g.isDark && darkTest != null ? darkTest : baseTest;
+      for (final (subAtoms, subT) in emitted) {
+        if (subAtoms.length <= atoms.length && subAtoms.every(atoms.contains)) {
+          effective = subT;
+        }
+      }
+      if (effective == t) continue;
+      emitted.add((atoms, t));
+      var effKey = g.key;
+      if (_revealStripKey != null && effKey.startsWith('$_revealStripKey ')) {
+        effKey = effKey.substring(_revealStripKey!.length + 1);
+      }
+      overrides.add((effKey, t));
     }
-    Set<String> simplify(Set<String> keys) {
-      if (keys.length <= 1) return keys;
-      final parts = {for (final k in keys) k: k.split(' ').toSet()};
-      return {
-        for (final k in keys)
-          if (!keys.any((other) => other != k && parts[other]!.length < parts[k]!.length && parts[other]!.every(parts[k]!.contains)))
-            k,
-      };
+    var expr = baseTest;
+    if (darkTest != null && darkTest != baseTest) {
+      expr = _boolIf('context.isDark', darkTest, expr);
     }
-
-    if (on[0]) {
-      final s = simplify(off);
-      return s.isEmpty ? 'true' : s.map((k) => '!context.isOn(${str(_sk(k))})').join(' && ');
+    for (final (k, t) in overrides) {
+      final cond = k == 'scheme:dark' ? 'context.isDark' : 'context.isOn(${str(_sk(k))})';
+      expr = _boolIf(cond, t, expr);
     }
-    final s = simplify(bring);
-    return s.isEmpty ? 'false' : s.map((k) => 'context.isOn(${str(_sk(k))})').join(' || ');
+    return expr;
   }
 
   /// Each element's transitions under each key: the destination style's
