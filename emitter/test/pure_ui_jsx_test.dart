@@ -670,85 +670,75 @@ export default function Home(_p: SettingsProps) { return <Tile />; }
   });
 
   test('system-ui on one element does not contaminate sibling -apple-system or ui-sans-serif lists', () {
-    final tmp = Directory.systemTemp.createTempSync('h2f_sysui_iso_');
-    try {
-      final sfFile = File('${tmp.path}/MockSF.ttf')..writeAsBytesSync(List.filled(64, 1));
-      final arialFile = File('${tmp.path}/MockArial.ttf')..writeAsBytesSync(List.filled(64, 2));
-      final page = Page.fromJson({
-        'viewport': {'width': 390, 'height': 844},
-        'fonts': [
-          {'family': '.SF NS', 'file': sfFile.path, 'weight': '400', 'style': 'normal'},
-          {'family': 'Arial', 'file': arialFile.path, 'weight': '400', 'style': 'normal'},
+    final page = Page.fromJson({
+      'viewport': {'width': 390, 'height': 844},
+      'fonts': [
+        {'family': '.SF NS', 'file': '/System/Library/Fonts/SFNS.ttf', 'weight': '400', 'style': 'normal'},
+        {'family': 'Arial', 'file': '/System/Library/Fonts/Supplemental/Arial.ttf', 'weight': '400', 'style': 'normal'},
+      ],
+      'root': {
+        'id': 'e0',
+        'tag': 'div',
+        'attrs': <String, String>{},
+        'style': {'display': 'block'},
+        'children': [
+          {
+            'id': 'sys_el',
+            'tag': 'p',
+            'attrs': <String, String>{},
+            'style': {'display': 'block'},
+            'text': {'font-family': 'system-ui, Arial', 'font-size': '16px', 'font-weight': '400'},
+            'children': [
+              {'text': 'SystemUiText'},
+            ],
+          },
+          {
+            'id': 'apple_el',
+            'tag': 'p',
+            'attrs': <String, String>{},
+            'style': {'display': 'block'},
+            'text': {'font-family': '-apple-system, Arial', 'font-size': '18px', 'font-weight': '400'},
+            'children': [
+              {'text': 'AppleFallbackText'},
+            ],
+          },
+          {
+            'id': 'uisans_el',
+            'tag': 'p',
+            'attrs': <String, String>{},
+            'style': {'display': 'block'},
+            'text': {'font-family': 'ui-sans-serif, Arial', 'font-size': '20px', 'font-weight': '400'},
+            'children': [
+              {'text': 'UiSansFallbackText'},
+            ],
+          },
         ],
-        'root': {
-          'id': 'e0',
-          'tag': 'div',
-          'attrs': <String, String>{},
-          'style': {'display': 'block'},
-          'children': [
-            {
-              'id': 'sys_el',
-              'tag': 'p',
-              'attrs': <String, String>{},
-              'style': {'display': 'block'},
-              'text': {'font-family': 'system-ui, Arial', 'font-size': '16px', 'font-weight': '400'},
-              'children': [
-                {'text': 'SystemUiText'},
-              ],
-            },
-            {
-              'id': 'apple_el',
-              'tag': 'p',
-              'attrs': <String, String>{},
-              'style': {'display': 'block'},
-              'text': {'font-family': '-apple-system, Arial', 'font-size': '18px', 'font-weight': '400'},
-              'children': [
-                {'text': 'AppleFallbackText'},
-              ],
-            },
-            {
-              'id': 'uisans_el',
-              'tag': 'p',
-              'attrs': <String, String>{},
-              'style': {'display': 'block'},
-              'text': {'font-family': 'ui-sans-serif, Arial', 'font-size': '20px', 'font-weight': '400'},
-              'children': [
-                {'text': 'UiSansFallbackText'},
-              ],
-            },
-          ],
-        },
-      }, id: 'sysui_iso');
+      },
+    }, id: 'sysui_iso');
 
-      final dart = (Emitter(page, Tokens(), options: const Options(plain: true, keys: false))..lower()).render();
-      // `system-ui` resolves to `.SF NS`, while `-apple-system, Arial` and
-      // `ui-sans-serif, Arial` skip those non-Chrome keywords and keep `Arial`.
-      expect(dart, contains("fontFamily: '.SF NS'"));
-      expect(dart, contains("fontFamily: 'Arial'"));
-      expect(RegExp(r"fontFamily:\s*'Arial'").allMatches(dart).length, greaterThanOrEqualTo(1));
-      // Ensure AppleFallbackText and UiSansFallbackText are styled with Arial, not .SF NS.
-      final appleIdx = dart.indexOf('AppleFallbackText');
-      final uiSansIdx = dart.indexOf('UiSansFallbackText');
-      expect(appleIdx, greaterThan(-1));
-      expect(uiSansIdx, greaterThan(-1));
-      // Neither 18px nor 20px token should use .SF NS.
-      expect(dart, isNot(contains("fontFamily: '.SF NS', fontSize: 18")));
-      expect(dart, isNot(contains("fontFamily: '.SF NS', fontSize: 20")));
-    } finally {
-      tmp.deleteSync(recursive: true);
-    }
+    final dart = (Emitter(page, Tokens(), options: const Options(plain: true, keys: false))..lower()).render();
+    // `system-ui` resolves to `.SF NS`, while `-apple-system, Arial` and
+    // `ui-sans-serif, Arial` skip those non-Chrome keywords and keep `Arial`.
+    expect(dart, contains("fontFamily: '.SF NS'"));
+    expect(dart, contains("fontFamily: 'Arial'"));
+    expect(RegExp(r"fontFamily:\s*'Arial'").allMatches(dart).length, greaterThanOrEqualTo(1));
+    final appleIdx = dart.indexOf('AppleFallbackText');
+    final uiSansIdx = dart.indexOf('UiSansFallbackText');
+    expect(appleIdx, greaterThan(-1));
+    expect(uiSansIdx, greaterThan(-1));
+    expect(dart, isNot(contains("fontFamily: '.SF NS', fontSize: 18")));
+    expect(dart, isNot(contains("fontFamily: '.SF NS', fontSize: 20")));
   });
 
   test('quoted "system-ui" honors author @font-face while unquoted system-ui stays generic', () {
     final tmp = Directory.systemTemp.createTempSync('h2f_quoted_sysui_');
     try {
       final authorFile = File('${tmp.path}/AuthorSystemUi.ttf')..writeAsBytesSync(List.filled(64, 3));
-      final sfFile = File('${tmp.path}/MockSF.ttf')..writeAsBytesSync(List.filled(64, 4));
       final page = Page.fromJson({
         'viewport': {'width': 390, 'height': 844},
         'fonts': [
           {'family': 'system-ui', 'file': authorFile.path, 'weight': '400', 'style': 'normal'},
-          {'family': '.SF NS', 'file': sfFile.path, 'weight': '400', 'style': 'normal'},
+          {'family': '.SF NS', 'file': '/System/Library/Fonts/SFNS.ttf', 'weight': '400', 'style': 'normal'},
         ],
         'root': {
           'id': 'e0',
@@ -786,6 +776,138 @@ export default function Home(_p: SettingsProps) { return <Tile />; }
     } finally {
       tmp.deleteSync(recursive: true);
     }
+  });
+
+  test('generic system-ui and sans-serif never get hijacked by bundled author faces or inherit package', () {
+    final tmp = Directory.systemTemp.createTempSync('h2f_generic_iso_');
+    try {
+      final authorSysUi = File('${tmp.path}/AuthorSystemUi.ttf')..writeAsBytesSync(List.filled(64, 11));
+      final authorSf = File('${tmp.path}/AuthorSF.ttf')..writeAsBytesSync(List.filled(64, 12));
+
+      // Case 1: resources: {} with only a bundled author "system-ui" face.
+      final page1 = Page.fromJson({
+        'viewport': {'width': 390, 'height': 844},
+        'resources': <String, dynamic>{},
+        'fonts': [
+          {'family': 'system-ui', 'file': authorSysUi.path, 'weight': '400', 'style': 'normal'},
+        ],
+        'root': {
+          'id': 'e0',
+          'tag': 'div',
+          'attrs': <String, String>{},
+          'style': {'display': 'block'},
+          'children': [
+            {
+              'id': 'a',
+              'tag': 'p',
+              'attrs': <String, String>{},
+              'style': {'display': 'block'},
+              'text': {'font-family': '"system-ui", Arial', 'font-size': '16px', 'font-weight': '400'},
+              'children': [
+                {'text': 'QuotedAuthor'},
+              ],
+            },
+            {
+              'id': 'b',
+              'tag': 'p',
+              'attrs': <String, String>{},
+              'style': {'display': 'block'},
+              'text': {'font-family': 'system-ui, Arial', 'font-size': '16px', 'font-weight': '400'},
+              'children': [
+                {'text': 'UnquotedGeneric'},
+              ],
+            },
+          ],
+        },
+      }, id: 'generic_no_sys');
+
+      final dart1 =
+          (Emitter(page1, Tokens(), options: const Options(plain: true, keys: false, package: 'demo'))..lower())
+              .render();
+      // QuotedAuthor uses bundled author `system-ui` (package: 'demo'),
+      // while UnquotedGeneric must NOT reselect `system-ui` or inherit `package: 'demo'`.
+      expect(dart1, contains("fontFamily: 'system-ui', package: 'demo'"));
+      expect(dart1, contains("Text('UnquotedGeneric', style: TextStyle(fontFamily: '.SF NS')"));
+      expect(dart1, isNot(contains("Text('UnquotedGeneric', style: TextStyle(fontFamily: 'system-ui'")));
+
+      // Case 2: author @font-face literally named `.SF NS` must NOT capture unquoted `system-ui`.
+      final page2 = Page.fromJson({
+        'viewport': {'width': 390, 'height': 844},
+        'fonts': [
+          {'family': '.SF NS', 'file': authorSf.path, 'weight': '400', 'style': 'normal'},
+        ],
+        'root': {
+          'id': 'e0',
+          'tag': 'div',
+          'attrs': <String, String>{},
+          'style': {'display': 'block'},
+          'children': [
+            {
+              'id': 'a',
+              'tag': 'p',
+              'attrs': <String, String>{},
+              'style': {'display': 'block'},
+              'text': {'font-family': '".SF NS"', 'font-size': '16px', 'font-weight': '400'},
+              'children': [
+                {'text': 'AuthorNamedSF'},
+              ],
+            },
+            {
+              'id': 'b',
+              'tag': 'p',
+              'attrs': <String, String>{},
+              'style': {'display': 'block'},
+              'text': {'font-family': 'system-ui, Arial', 'font-size': '16px', 'font-weight': '400'},
+              'children': [
+                {'text': 'SystemGenericSF'},
+              ],
+            },
+          ],
+        },
+      }, id: 'author_named_sf');
+
+      final dart2 =
+          (Emitter(page2, Tokens(), options: const Options(plain: true, keys: false, package: 'demo'))..lower())
+              .render();
+      expect(dart2, contains("fontFamily: '.SF NS', package: 'demo'"));
+      // SystemGenericSF must explicitly override fontFamily without package: 'demo'.
+      expect(dart2, isNot(contains("Text('SystemGenericSF')")));
+      final idxSys = dart2.indexOf("Text('SystemGenericSF'");
+      expect(idxSys, greaterThan(-1));
+      final snippet = dart2.substring(idxSys, (idxSys + 120).clamp(0, dart2.length));
+      expect(snippet, contains('fontFamily:'));
+      expect(snippet, isNot(contains("package: 'demo'")));
+    } finally {
+      tmp.deleteSync(recursive: true);
+    }
+  });
+
+  test('SVG-only system-ui font-family discovers system .SF NS without HTML siblings', () {
+    if (!File('/System/Library/Fonts/SFNS.ttf').existsSync()) return;
+    final page = Page.fromJson({
+      'viewport': {'width': 390, 'height': 844},
+      'root': {
+        'id': 'e0',
+        'tag': 'div',
+        'attrs': <String, String>{},
+        'style': {'display': 'block'},
+        'children': [
+          {
+            'id': 's1',
+            'tag': 'svg',
+            'attrs': {'width': '120', 'height': '30'},
+            'style': {'display': 'block', 'width': '120px', 'height': '30px'},
+            'svg': '<svg xmlns="http://www.w3.org/2000/svg" width="120" height="30">'
+                '<text x="0" y="20" font-family="system-ui, Arial" font-size="16">Hello</text></svg>',
+            'children': const <Object>[],
+          },
+        ],
+      },
+    }, id: 'svg_only_sysui');
+
+    expect(page.fonts.any((f) => f.loadFamily == '.SF NS' && f.system), isTrue);
+    final dart = (Emitter(page, Tokens())..lower()).render();
+    expect(dart, contains('font-family=".SF NS"'));
   });
 
   test('unbundled macOS SFNS.ttf applies AAT trak only in referenceOnly mode, not production', () {
@@ -1032,6 +1154,14 @@ export default function Home(_p: SettingsProps) { return <Tile />; }
         );
       expect(fontTracking(unsorted.path, 15), closeTo(-32 * 15 / 2048, 1e-6));
       expect(fontTracking(unsorted.path, 32), closeTo(26 * 32 / 2048, 1e-6));
+
+      // 7. Overlapping valueOffset and sizeTableOffset rejected cleanly.
+      final overlapBytes = makeTable();
+      final ob = ByteData.sublistView(overlapBytes);
+      // Point track 0 valueOffset directly onto sizeTableOffset (28).
+      ob.setUint16(100 + 20 + 6, 28);
+      final overlap = File('${tmp.path}/overlap.ttf')..writeAsBytesSync(overlapBytes);
+      expect(fontTracking(overlap.path, 15), 0.0);
     } finally {
       tmp.deleteSync(recursive: true);
     }

@@ -375,14 +375,27 @@ final Map<String, String> _logical = {
 /// words in, for the metrics here and for the guard to load. Without system
 /// faces, `monospace` code and `Arial` text fall back to Flutter's test font
 /// (a 1em square per glyph).
+final _svgFontFamilyTag = RegExp(r'''<(?:text|tspan|g|svg)\b(?:[^>"']|"[^"]*"|'[^']*')*>''');
+final _svgFontFamilyAttr = RegExp(r'''\bfont-family\s*=\s*(["'])(.*?)\1''', dotAll: true);
+
 List<Face> _withSystemFaces(List<Face> fonts, Object? root) {
-  final have = {for (final f in fonts) f.family.toLowerCase()};
+  final haveAuthor = {for (final f in fonts) if (!f.system) f.family.toLowerCase()};
+  final haveSystem = {for (final f in fonts) if (f.system) f.family.toLowerCase()};
   final lists = <String>{};
   void walk(Object? v) {
     if (v is Map) {
       for (final e in v.entries) {
         if (e.key == 'font-family' && e.value is String) {
           lists.add(e.value as String);
+        } else if (e.key == 'svg' && e.value is String) {
+          final svg = e.value as String;
+          if (svg.contains('font-family') && svg.contains('<text')) {
+            for (final tag in _svgFontFamilyTag.allMatches(svg)) {
+              for (final attr in _svgFontFamilyAttr.allMatches(tag[0]!)) {
+                lists.add(attr[2]!.replaceAll('&quot;', '"').replaceAll('&apos;', "'").replaceAll('&amp;', '&'));
+              }
+            }
+          }
         } else {
           walk(e.value);
         }
@@ -401,15 +414,17 @@ List<Face> _withSystemFaces(List<Face> fonts, Object? root) {
       // CSS Fonts 4 §5.2: unquoted generic keywords (other than BlinkMacSystemFont)
       // never match author @font-face declarations.
       final isGeneric = !quoted && genericFontAliases.containsKey(lo) && lo != 'blinkmacsystemfont';
-      if (!isGeneric && have.contains(lo)) break;
+      if (!isGeneric && (haveAuthor.contains(lo) || haveSystem.contains(lo))) break;
       final allowAlias = !quoted || chromeQuotedSystemUi.contains(lo);
       final alias = allowAlias ? genericFontAliases[lo] : null;
-      if (alias != null && have.contains(alias.toLowerCase())) break;
+      // Generic aliases resolve strictly to macOS system faces, never to an
+      // author @font-face that happens to be named `.SF NS` or `Helvetica`.
+      if (alias != null && haveSystem.contains(alias.toLowerCase())) break;
       final allowSystem = allowAlias || !genericFontAliases.containsKey(lo);
       final faces = allowSystem ? systemFaces[lo] : null;
       if (faces != null && File('$systemFontsDir/${faces.first.$1}').existsSync()) {
         final canonical = alias ?? name;
-        have.add(canonical.toLowerCase());
+        haveSystem.add(canonical.toLowerCase());
         for (final (file, weight, style) in faces) {
           if (File('$systemFontsDir/$file').existsSync()) {
             out.add(Face.system(canonical, '$systemFontsDir/$file', weight, style));

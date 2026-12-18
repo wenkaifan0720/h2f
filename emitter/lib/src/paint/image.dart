@@ -370,10 +370,11 @@ extension _Images on Emitter {
       (tag) => tag[0]!.replaceAllMapped(RegExp(r'''(\s+[\w:.-]+)\s*=\s*(["'])(.*?)\2''', dotAll: true), (attr) {
         if (attr[1]!.trim() != 'font-family') return attr[0]!;
         final names = attr[3]!.replaceAll('&quot;', '"').replaceAll('&apos;', "'").replaceAll('&amp;', '&');
-        final faces = _stretched(_family(names), 100);
+        final res = _resolveFamily(names);
+        final faces = _stretched(res.family, 100, systemOnly: res.systemOnly);
         if (faces.isEmpty) return attr[0]!;
         final loaded = _loadFamily(faces.first);
-        final bundled = options.package != null && !faces.first.file.startsWith(systemFontsDir);
+        final bundled = options.package != null && !faces.first.system;
         final resolved = bundled ? 'packages/${options.package}/$loaded' : loaded;
         return '${attr[1]}="${const HtmlEscape(HtmlEscapeMode.attribute).convert(resolved)}"';
       }),

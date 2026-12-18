@@ -125,8 +125,12 @@ _TrackTable? _readTracking(File file) {
     final nSizes = b.getUint16(h + 2);
     final sizeTableOffset = b.getUint32(h + 4);
     if (nTracks == 0 || nSizes == 0) return null;
-    if (horizOffset + 8 + nTracks * 8 > trakLen) return null;
+    final trackDataEnd = horizOffset + 8 + nTracks * 8;
+    if (trackDataEnd > trakLen) return null;
     if (sizeTableOffset < 12 || sizeTableOffset > trakLen - nSizes * 4) return null;
+    bool overlaps(int a0, int a1, int b0, int b1) => a0 < b1 && b0 < a1;
+    final sizeTableEnd = sizeTableOffset + nSizes * 4;
+    if (overlaps(sizeTableOffset, sizeTableEnd, horizOffset, trackDataEnd)) return null;
 
     int? exactOff;
     int? negTrack, negOff, posTrack, posOff;
@@ -146,13 +150,19 @@ _TrackTable? _readTracking(File file) {
       }
     }
 
+    final tLen = trakLen;
+    bool validValues(int off) {
+      if (off < 12 || off > tLen - nSizes * 2) return false;
+      final end = off + nSizes * 2;
+      return !overlaps(off, end, horizOffset, trackDataEnd) && !overlaps(off, end, sizeTableOffset, sizeTableEnd);
+    }
+
     List<double>? values;
     if (exactOff != null) {
-      if (exactOff < 12 || exactOff > trakLen - nSizes * 2) return null;
+      if (!validValues(exactOff)) return null;
       values = [for (var i = 0; i < nSizes; i++) b.getInt16(trak + exactOff + i * 2).toDouble()];
     } else if (negTrack != null && negOff != null && posTrack != null && posOff != null) {
-      if (negOff < 12 || negOff > trakLen - nSizes * 2) return null;
-      if (posOff < 12 || posOff > trakLen - nSizes * 2) return null;
+      if (!validValues(negOff) || !validValues(posOff)) return null;
       final frac = -negTrack / (posTrack - negTrack);
       values = [
         for (var i = 0; i < nSizes; i++)

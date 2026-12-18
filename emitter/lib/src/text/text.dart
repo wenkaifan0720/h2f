@@ -510,7 +510,7 @@ extension _Text on Emitter {
         if (s.isEmpty) continue;
         for (final tok in s.split(RegExp(r'[\s\u200B]+'))) {
           if (tok.isEmpty) continue;
-          final w = _longestWord(tok, style, ignoreBreakAnywhere: true);
+          final w = _longestWord(tok, style, ignoreBreakAnywhere: true, node: styleNodes[style] ?? n);
           if (_breakableHyphen.hasMatch(tok)) {
             if (w > maxHyphenW) maxHyphenW = w;
           } else {
@@ -533,7 +533,9 @@ extension _Text on Emitter {
     // `letterSpacing` per control char (e.g. negative tracking preventing exact
     // wraps). Isolate those control chars into letterSpacing: 0 spans.
     bool hasEffectiveTracking(Map<String, String> style) =>
-        ((px(style['letter-spacing']) ?? 0) + _trak(style, px(style['font-size']) ?? 16)).abs() >= 1e-4;
+        ((px(style['letter-spacing']) ?? 0) + _trak(style, px(style['font-size']) ?? 16, node: styleNodes[style] ?? n))
+            .abs() >=
+        1e-4;
     if (out.any(
       (p) =>
           p.$3 == null &&
@@ -591,7 +593,7 @@ extension _Text on Emitter {
         () {
           final allText = plainOut.map((p) => p.$1).join();
           return !_breakOpportunity.hasMatch(allText) &&
-              plainOut.any((p) => _longestWord(p.$1, p.$2) > 100);
+              plainOut.any((p) => _longestWord(p.$1, p.$2, node: styleNodes[p.$2] ?? n) > 100);
         }();
     final named = <String, X?>{
       'style': base,
@@ -822,7 +824,8 @@ extension _Text on Emitter {
     } else {
       text = _rich(pictured ?? plainOut, t, named, emoji, styleNodes, n);
     }
-    final wideWord = wraps && !breaks && !singleWideWord && plainOut.any((p) => _longestWord(p.$1, p.$2) > 120);
+    final wideWord =
+        wraps && !breaks && !singleWideWord && plainOut.any((p) => _longestWord(p.$1, p.$2, node: styleNodes[p.$2] ?? n) > 120);
     // Inside a narrow `minmax(0, fr)` multi-column grid cell (or a flex-column
     // item directly inside one, e.g. a 12-column bar chart's month label), CSS
     // `overflow-wrap: normal` keeps each word on a single line (overflowing
@@ -835,7 +838,10 @@ extension _Text on Emitter {
         !hasGapSpan &&
         plainOut.isNotEmpty &&
         (() {
-          final lw = plainOut.fold<double>(0, (m, p) => math.max(m, _longestWord(p.$1, p.$2)));
+          final lw = plainOut.fold<double>(
+            0,
+            (m, p) => math.max(m, _longestWord(p.$1, p.$2, node: styleNodes[p.$2] ?? n)),
+          );
           final p0 = _boxParent(n);
           if (p0 == null) return false;
           final d0 = _display(p0);
@@ -876,7 +882,8 @@ extension _Text on Emitter {
     // mode, native Text already breaks overlong words within assigned bounds,
     // so LineBox is only needed when an auto-sized ancestor could squeeze a
     // genuinely long unbroken word below its word width.
-    final hasLongWord = plainOut.any((p) => _longestWord(p.$1, p.$2, ignoreBreakAnywhere: true) > 80);
+    final hasLongWord =
+        plainOut.any((p) => _longestWord(p.$1, p.$2, ignoreBreakAnywhere: true, node: styleNodes[p.$2] ?? n) > 80);
     final isAnonRowFlexRun = kids.length == 1 &&
         kids.single is Run &&
         _isFlexBox(n) &&
@@ -1666,10 +1673,10 @@ extension _Text on Emitter {
 
   /// The advance of the widest word of [s] set in [t], in px, from the
   /// face's own advances (no kerning).
-  double _longestWord(String s, Map<String, String> t, {bool ignoreBreakAnywhere = false}) {
+  double _longestWord(String s, Map<String, String> t, {bool ignoreBreakAnywhere = false, Node? node}) {
     final face = _face(t);
     final size = px(t['font-size']) ?? 16;
-    final spacing = (px(t['letter-spacing']) ?? 0) + _trak(t, size);
+    final spacing = (px(t['letter-spacing']) ?? 0) + _trak(t, size, node: node);
     // CSS Text 3 §5.2: `word-break: break-all` and `overflow-wrap: anywhere`
     // allow soft wrap opportunities between typographic characters, so the
     // min-content inline size is the widest single character, not the word.
