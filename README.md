@@ -43,8 +43,9 @@ dart run bin/h2f.dart convert page.html theme.css overrides.css -o /path/to/out_
 ### Supported Inputs
 
 - **HTML files** (`.html` / `.htm`), including HTML fragments, `<base href>`, relative & root-relative (`/styles.css`, `../assets/hero.jpg`), `<link media>` / `@import` / `<style media>`, CSS custom properties (`--*`), `@layer`, `@property`, CSS nesting, and external `<svg><use href="sprite.svg#id">`.
-- **Standalone CSS files** (`.css`), applied in order alongside HTML inputs.
-- **Project directories**, discovering HTML pages recursively while skipping `.git`, `node_modules`, `build`/`dist` (unless explicitly passed as the input directory), symlink cycles, and the output directory.
+- **Pure UI-JSX / TSX files** (`.jsx` / `.tsx`), including bare Paper `get_jsx` snippets and multi-file declarative component screens with confined relative imports, `.map()` loops, pure conditionals, inline `style={{...}}`, SVG props, and in-process **Tailwind CSS v4** compilation — statically validated to forbid React hooks, state, side effects, and arbitrary JS logic.
+- **Standalone CSS files** (`.css`), applied in order alongside HTML/JSX inputs.
+- **Project directories**, discovering HTML and Pure UI-JSX screens recursively (automatically skipping imported helper component modules) while skipping `.git`, `node_modules`, `build`/`dist` (unless explicitly passed as the input directory), symlink cycles, and the output directory.
 - **Pre-resolved `page.json`** files or folders.
 
 ### Key CLI Options
@@ -59,6 +60,7 @@ dart run bin/h2f.dart convert page.html theme.css overrides.css -o /path/to/out_
 | `--fonts-dir <dir>` | Local font cache directory |
 | `--layout flat\|modular` | Output structure under `lib/src/` (`flat` default; `modular` groups `theme/`, `components/`, `screens/`, `runtime/`) |
 | `--no-states` | Skip interactive CSS states (`:hover`, `:checked`, `:focus-visible`, etc.) |
+| `--no-tailwind` | Disable in-process Tailwind CSS compilation for `.jsx`/`.tsx` inputs |
 | `--no-web-links` | Emit lightweight `RouteScope` callbacks instead of external `HtmlRequest` wrappers |
 | `--platforms <list>` | Generate preview app platforms via `flutter create` (e.g. `web,macos`) |
 

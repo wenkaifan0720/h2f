@@ -98,9 +98,12 @@ const _alwaysSkipDirs = {
 const _buildSkipDirs = {'dist', 'build', 'out', 'target'};
 
 final _htmlExt = RegExp(r'\.html?$', caseSensitive: false);
+final _jsxExt = RegExp(r'\.(?:jsx|tsx)$', caseSensitive: false);
+final _pageExt = RegExp(r'\.(?:html?|jsx|tsx)$', caseSensitive: false);
 final _cssExt = RegExp(r'\.css$', caseSensitive: false);
 final _jsonExt = RegExp(r'\.json$', caseSensitive: false);
 final _viewportRx = RegExp(r'^(\d+)x(\d+)$');
+final _relImportRx = RegExp(r'''(?:import|export)\s+[^'"]*?from\s+['"](\.\.?/[^'"]+)['"]''');
 
 class _InputJob {
   _InputJob.json(this.path)
@@ -155,6 +158,7 @@ Future<void> main(List<String> args) async {
       fontsDir,
       harness;
   var states = true,
+      tailwind = true,
       referenceOnly = false,
       fillFrame = true,
       sourceShapeOnly = true,
@@ -226,6 +230,8 @@ Future<void> main(List<String> args) async {
         }
       case '--no-states':
         states = false;
+      case '--no-tailwind':
+        tailwind = false;
       case '--no-web-links':
         webLinks = false;
       // Advanced & legacy/compatibility aliases (accepted silently; omitted from public --help).
@@ -398,6 +404,7 @@ Future<void> main(List<String> args) async {
       viewport: viewport,
       widths: widths,
       states: states,
+      tailwind: tailwind,
       fontsDir: fontsDir,
       tmp: tmp,
     );
@@ -531,15 +538,15 @@ bool _isInsideDir(String child, String dir) {
           if (eType == FileSystemEntityType.directory) {
             if (_alwaysSkipDirs.contains(base) || _buildSkipDirs.contains(base)) continue;
             subDirs.add(Directory(e.path));
-          } else if (eType == FileSystemEntityType.file && _htmlExt.hasMatch(base)) {
+          } else if (eType == FileSystemEntityType.file && (_htmlExt.hasMatch(base) || _jsxExt.hasMatch(base))) {
             htmlHere.add(File(e.path));
           }
         }
         htmlHere.sort((a, b) {
           final na = a.uri.pathSegments.last.toLowerCase();
           final nb = b.uri.pathSegments.last.toLowerCase();
-          final ia = na == 'index.html' || na == 'index.htm';
-          final ib = nb == 'index.html' || nb == 'index.htm';
+          final ia = na == 'index.html' || na == 'index.htm' || na == 'index.tsx' || na == 'index.jsx';
+          final ib = nb == 'index.html' || nb == 'index.htm' || nb == 'index.tsx' || nb == 'index.jsx';
           if (ia != ib) return ia ? -1 : 1;
           return na.compareTo(nb);
         });
@@ -555,11 +562,33 @@ bool _isInsideDir(String child, String dir) {
       }
 
       scan(Directory(dirReal), isRoot: true);
-      if (found.isEmpty) {
-        stderr.writeln('$input: no page.json or .html files found');
+      // When scanning a directory containing Pure UI-JSX files, skip helper component
+      // modules that are imported by another `.jsx`/`.tsx` file in the same directory.
+      final importedHelpers = <String>{};
+      final jsxFound = [for (final rf in found) if (_jsxExt.hasMatch(rf)) rf];
+      if (jsxFound.length > 1) {
+        final jsxSet = jsxFound.toSet();
+        for (final rf in jsxFound) {
+          final src = File(rf).readAsStringSync();
+          final parent = File(rf).parent.path;
+          for (final m in _relImportRx.allMatches(src)) {
+            final spec = m.group(1)!;
+            for (final ext in const ['', '.tsx', '.jsx', '/index.tsx', '/index.jsx']) {
+              final cand = _canonicalPath('$parent${Platform.pathSeparator}$spec$ext');
+              if (cand != rf && jsxSet.contains(cand)) {
+                importedHelpers.add(cand);
+                break;
+              }
+            }
+          }
+        }
+      }
+      final filtered = [for (final rf in found) if (!importedHelpers.contains(rf)) rf];
+      if (filtered.isEmpty) {
+        stderr.writeln('$input: no page.json, .html, or .jsx/.tsx files found');
         return null;
       }
-      for (final rf in found) {
+      for (final rf in filtered) {
         if (seenJobs.add(rf)) jobs.add(_InputJob.html(rf, rootDir: dirReal, explicitDirRoot: true));
       }
       continue;
@@ -570,10 +599,10 @@ bool _isInsideDir(String child, String dir) {
       if (seenJobs.add(realFile)) jobs.add(_InputJob.json(realFile));
     } else if (_cssExt.hasMatch(realFile)) {
       if (seenCss.add(realFile)) extraCss.add(realFile);
-    } else if (_htmlExt.hasMatch(realFile)) {
+    } else if (_htmlExt.hasMatch(realFile) || _jsxExt.hasMatch(realFile)) {
       if (seenJobs.add(realFile)) jobs.add(_InputJob.html(realFile));
     } else {
-      stderr.writeln('$input: expected an .html/.htm file, .css file, page.json, or directory');
+      stderr.writeln('$input: expected an .html/.htm, .jsx/.tsx, .css, page.json, or directory');
       return null;
     }
   }
@@ -651,7 +680,7 @@ void _assignHtmlIds(List<_InputJob> htmlJobs) {
   for (final j in htmlJobs) {
     final segs = _relSegments(j.path, j.rootDir ?? j.siteRoot);
     final file = segs.isNotEmpty ? segs.last : 'page.html';
-    stems.add(file.replaceAll(_htmlExt, ''));
+    stems.add(file.replaceAll(_pageExt, ''));
     final dirs = segs.length > 1 ? segs.sublist(0, segs.length - 1) : const <String>[];
     dirSegs.add(dirs);
   }
@@ -718,6 +747,7 @@ Future<int> _resolveHtmlJobs(
   required String? viewport,
   required String? widths,
   required bool states,
+  required bool tailwind,
   required String? fontsDir,
   required Directory tmp,
 }) async {
@@ -745,6 +775,7 @@ Future<int> _resolveHtmlJobs(
     if (viewport != null) ...['--viewport', viewport],
     if (widths != null) ...['--widths', widths],
     if (!states) '--no-states',
+    if (!tailwind) '--no-tailwind',
     if (fontsDir != null) ...['--fonts-dir', fontsDir],
     for (final css in extraCss) ...['--extra-css', css],
   ]);
@@ -779,12 +810,13 @@ List<String> _command(String reader) {
 }
 
 const _usage = '''
-Usage: h2f convert <html | css | page.json | dir>... -o <dir> [options]
+Usage: h2f convert <html | jsx | tsx | css | page.json | dir>... -o <dir> [options]
 
 Inputs:
   <file.html>     HTML page (multiple files and nested folders supported)
-  <file.css>      Standalone stylesheet applied in order to HTML inputs
-  <dir>           Directory of HTML pages (or a folder containing page.json)
+  <file.jsx|tsx>  Pure UI-JSX/TSX screen or Paper snippet (zero-logic subset + Tailwind v4)
+  <file.css>      Standalone stylesheet applied in order to HTML/JSX inputs
+  <dir>           Directory of HTML or Pure UI-JSX pages (or a folder containing page.json)
   <page.json>     Pre-resolved page.json
 
 Options:
@@ -795,6 +827,7 @@ Options:
       --site-root <dir>   Project root for resolving /... and ../ asset URLs
       --fonts-dir <dir>   Local font cache directory
       --no-states         Skip interactive CSS states (:hover, :checked, etc.)
+      --no-tailwind       Disable in-process Tailwind CSS compilation for JSX/TSX inputs
       --no-web-links      Disable external URL launcher links
       --layout <mode>     Output layout: flat (default) or modular (theme/components/screens/runtime)
       --platforms <list>  Generate preview app platforms via flutter create (e.g. web,macos)

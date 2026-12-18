@@ -2941,11 +2941,13 @@ class Emitter {
       }
     }
 
-    final taps = switch (n.tag) {
-      'button' || 'summary' => true,
-      'input' => const {'button', 'submit', 'reset', 'image'}.contains(n.attrs['type']),
-      _ => const {'button', 'link', 'tab', 'menuitem', 'option'}.contains(n.attrs['role']),
-    };
+    final taps =
+        (n.callback != null && n.callback!.isNotEmpty) ||
+        switch (n.tag) {
+          'button' || 'summary' => true,
+          'input' => const {'button', 'submit', 'reset', 'image'}.contains(n.attrs['type']),
+          _ => const {'button', 'link', 'tab', 'menuitem', 'option'}.contains(n.attrs['role']),
+        };
     if (!taps) return out;
     final hasBtnLabel = labelArg != null && (n.tag == 'button' || n.tag == 'summary' || n.tag == 'input');
     final visualChild = hasBtnLabel ? Call('ExcludeSemantics', named: {'child': out}) : out;
@@ -2960,10 +2962,13 @@ class Emitter {
     return interactive;
   }
 
-  /// The name of what a tap on [n] does where a widget takes it: an owner of
-  /// states as its id is (`buyId`, `onBuy`), else for what the page calls
-  /// it, else `onTap`.
+  /// The name of what a tap on [n] does where a widget takes it: an explicit
+  /// component callback (`onTap`, `onSelect`), an owner of states as its id is
+  /// (`buyId`, `onBuy`), else for what the page calls it, else `onTap`.
   String _tapName(Node n) {
+    if (n.callback case final cb? when RegExp(r'^[a-zA-Z_][a-zA-Z0-9_]*$').hasMatch(cb)) {
+      return cb.startsWith('on') && cb.length > 2 ? cb : 'on${_cap(cb)}';
+    }
     final owner = n.id == null || options.keys || !_ownerSet.contains(_so(n.id!)) ? null : _so(n.id!);
     final name = owner?.replaceFirst(RegExp(r'\d+$'), '') ?? _stableName(n);
     return 'on${_cap(name ?? 'tap')}';
@@ -13174,10 +13179,10 @@ class Emitter {
     return w.length > 24 ? null : w;
   }
 
-  /// What the page's author calls an element: its class or id, else its
-  /// layer-name. Not its label, heading or text, which an edit to the
-  /// words would change.
-  String? _stableName(Node n) => _structName(n) ?? _words(n.name);
+  /// What the page's author calls an element: an explicit component name
+  /// (JSX/design-tool provenance), else its class or id, else its layer-name.
+  /// Not its label, heading or text, which an edit to the words would change.
+  String? _stableName(Node n) => _words(n.component?.name) ?? _structName(n) ?? _words(n.name);
 
   /// An element's first class that says what it is, else its id.
   String? _structName(Node n) {

@@ -1,0 +1,671 @@
+// Pure UI-JSX AST parser and static zero-logic validator.
+// Enforces a strict declarative subset before any evaluation occurs:
+// - Allows typed prop schemas, pure component functions, const data,
+//   .map()/.filter() loops, pure conditionals, JSX/SVG elements, and callback slots.
+// - Rejects React hooks, state, effects, network/DOM APIs, mutations, loops,
+//   classes, async/await, and arbitrary third-party packages.
+
+import { parse, type ParseResult } from "@babel/parser";
+
+export type JsxValidationCode =
+  | "SYNTAX_ERROR"
+  | "FORBIDDEN_HOOK"
+  | "FORBIDDEN_IMPORT"
+  | "FORBIDDEN_GLOBAL"
+  | "FORBIDDEN_MUTATION"
+  | "FORBIDDEN_STATEMENT"
+  | "FORBIDDEN_EXPRESSION"
+  | "FORBIDDEN_ASYNC"
+  | "FORBIDDEN_PROTOTYPE_ACCESS"
+  | "FORBIDDEN_CALL";
+
+export class JsxValidationError extends Error {
+  readonly file: string;
+  readonly line: number;
+  readonly column: number;
+  readonly code: JsxValidationCode;
+
+  constructor(code: JsxValidationCode, message: string, file: string, line = 1, column = 1) {
+    super(`${file}:${line}:${column}: [${code}] ${message}`);
+    this.name = "JsxValidationError";
+    this.code = code;
+    this.file = file;
+    this.line = line;
+    this.column = column;
+  }
+}
+
+export type ComponentDeclInfo = {
+  name: string;
+  exported: boolean;
+  isDefault: boolean;
+  callbackProps: string[];
+  propNames: string[];
+};
+
+export type ValidatedModule = {
+  filePath: string;
+  ast: ParseResult<any>;
+  isBareJsx: boolean;
+  cssImports: string[];
+  moduleImports: {
+    source: string;
+    defaultName?: string;
+    namespaceName?: string;
+    named: { imported: string; local: string }[];
+  }[];
+  components: ComponentDeclInfo[];
+};
+
+const FORBIDDEN_GLOBALS = new Set([
+  "window",
+  "document",
+  "globalThis",
+  "self",
+  "fetch",
+  "XMLHttpRequest",
+  "WebSocket",
+  "EventSource",
+  "localStorage",
+  "sessionStorage",
+  "indexedDB",
+  "navigator",
+  "location",
+  "history",
+  "process",
+  "Bun",
+  "Deno",
+  "require",
+  "module",
+  "exports",
+  "eval",
+  "Function",
+  "setTimeout",
+  "setInterval",
+  "clearTimeout",
+  "clearInterval",
+  "requestAnimationFrame",
+  "queueMicrotask",
+  "console",
+  "alert",
+  "confirm",
+  "prompt",
+  "Reflect",
+  "Proxy",
+  "SharedArrayBuffer",
+  "Atomics",
+  "Worker",
+]);
+
+const FORBIDDEN_MEMBERS = new Set(["__proto__", "prototype", "constructor"]);
+
+export const ALLOWED_PURE_METHODS = new Set([
+  "map",
+  "filter",
+  "flatMap",
+  "slice",
+  "join",
+  "includes",
+  "concat",
+  "find",
+  "some",
+  "every",
+  "indexOf",
+  "at",
+  "trim",
+  "toUpperCase",
+  "toLowerCase",
+  "startsWith",
+  "endsWith",
+  "split",
+  "replace",
+  "replaceAll",
+  "padStart",
+  "padEnd",
+  "repeat",
+  "toFixed",
+  "toString",
+]);
+
+export const ALLOWED_GLOBAL_FUNCTIONS = new Set(["Boolean", "String", "Number", "parseInt", "parseFloat"]);
+
+export const ALLOWED_NAMESPACE_METHODS: Record<string, Set<string>> = {
+  Math: new Set(["min", "max", "round", "floor", "ceil", "abs", "trunc"]),
+  Object: new Set(["keys", "values", "entries"]),
+  Array: new Set(["isArray"]),
+};
+
+const HOOK_RX = /^use[A-Z]/;
+const EVENT_PROP_RX = /^on[A-Z]/;
+
+function locOf(node: any): { line: number; column: number } {
+  const start = node?.loc?.start;
+  return { line: start?.line ?? 1, column: (start?.column ?? 0) + 1 };
+}
+
+function fail(file: string, node: any, code: JsxValidationCode, message: string): never {
+  const { line, column } = locOf(node);
+  throw new JsxValidationError(code, message, file, line, column);
+}
+
+function isRelativeImport(src: string): boolean {
+  return src.startsWith("./") || src.startsWith("../");
+}
+
+function isCssImport(src: string): boolean {
+  return /\.css$/i.test(src);
+}
+
+function isFunctionTypeAnnotation(tsNode: any): boolean {
+  if (!tsNode) return false;
+  switch (tsNode.type) {
+    case "TSFunctionType":
+      return true;
+    case "TSTypeReference": {
+      const name = tsNode.typeName?.type === "Identifier" ? tsNode.typeName.name : "";
+      return name === "VoidCallback" || name === "MouseEventHandler" || name === "FormEventHandler";
+    }
+    case "TSUnionType":
+      return (tsNode.types ?? []).some((t: any) => isFunctionTypeAnnotation(t));
+    case "TSParenthesizedType":
+      return isFunctionTypeAnnotation(tsNode.typeAnnotation);
+    default:
+      return false;
+  }
+}
+
+function collectTypeCallbackProps(ast: any): Map<string, Set<string>> {
+  const byTypeName = new Map<string, Set<string>>();
+  const collectMembers = (members: any[], out: Set<string>) => {
+    for (const m of members) {
+      if (m.type !== "TSPropertySignature") continue;
+      const key = m.key?.type === "Identifier" ? m.key.name : m.key?.type === "StringLiteral" ? m.key.value : null;
+      if (!key) continue;
+      if (EVENT_PROP_RX.test(key) || isFunctionTypeAnnotation(m.typeAnnotation?.typeAnnotation)) {
+        out.add(key);
+      }
+    }
+  };
+  const inspectType = (t: any, out: Set<string>) => {
+    if (!t) return;
+    if (t.type === "TSTypeLiteral") collectMembers(t.members ?? [], out);
+    else if (t.type === "TSIntersectionType") for (const part of t.types ?? []) inspectType(part, out);
+    else if (t.type === "TSTypeReference" && t.typeName?.type === "Identifier") {
+      const known = byTypeName.get(t.typeName.name);
+      if (known) for (const k of known) out.add(k);
+    }
+  };
+  for (const stmt of ast.program.body) {
+    const decl = stmt.type === "ExportNamedDeclaration" ? stmt.declaration : stmt;
+    if (!decl) continue;
+    if (decl.type === "TSInterfaceDeclaration" && decl.id?.name) {
+      const out = byTypeName.get(decl.id.name) ?? new Set<string>();
+      collectMembers(decl.body?.body ?? [], out);
+      byTypeName.set(decl.id.name, out);
+    } else if (decl.type === "TSTypeAliasDeclaration" && decl.id?.name) {
+      const out = byTypeName.get(decl.id.name) ?? new Set<string>();
+      inspectType(decl.typeAnnotation, out);
+      byTypeName.set(decl.id.name, out);
+    }
+  }
+  return byTypeName;
+}
+
+function extractParamMetadata(param: any, typeCallbacks: Map<string, Set<string>>): { propNames: string[]; callbackProps: string[] } {
+  const propNames = new Set<string>();
+  const callbackProps = new Set<string>();
+  const inspectAnnotation = (ann: any) => {
+    const t = ann?.typeAnnotation;
+    if (!t) return;
+    if (t.type === "TSTypeReference" && t.typeName?.type === "Identifier") {
+      const cbs = typeCallbacks.get(t.typeName.name);
+      if (cbs) for (const cb of cbs) callbackProps.add(cb);
+    } else if (t.type === "TSTypeLiteral") {
+      for (const m of t.members ?? []) {
+        if (m.type !== "TSPropertySignature") continue;
+        const k = m.key?.type === "Identifier" ? m.key.name : null;
+        if (!k) continue;
+        propNames.add(k);
+        if (EVENT_PROP_RX.test(k) || isFunctionTypeAnnotation(m.typeAnnotation?.typeAnnotation)) {
+          callbackProps.add(k);
+        }
+      }
+    } else if (t.type === "TSIntersectionType") {
+      for (const part of t.types ?? []) inspectAnnotation({ typeAnnotation: part });
+    }
+  };
+
+  if (!param) return { propNames: [], callbackProps: [] };
+  const target = param.type === "AssignmentPattern" ? param.left : param;
+  inspectAnnotation(target.typeAnnotation);
+  if (target.type === "ObjectPattern") {
+    for (const p of target.properties ?? []) {
+      if (p.type === "ObjectProperty" && p.key?.type === "Identifier") {
+        propNames.add(p.key.name);
+        if (EVENT_PROP_RX.test(p.key.name)) callbackProps.add(p.key.name);
+      }
+    }
+  }
+  return { propNames: [...propNames], callbackProps: [...callbackProps] };
+}
+
+function validatePattern(file: string, pat: any, validateExprFn: (node: any) => void): void {
+  if (!pat) return;
+  switch (pat.type) {
+    case "Identifier":
+      if (FORBIDDEN_GLOBALS.has(pat.name)) {
+        fail(file, pat, "FORBIDDEN_GLOBAL", `cannot shadow forbidden global "${pat.name}"`);
+      }
+      return;
+    case "AssignmentPattern":
+      validatePattern(file, pat.left, validateExprFn);
+      validateExprFn(pat.right);
+      return;
+    case "ObjectPattern":
+      for (const prop of pat.properties ?? []) {
+        if (prop.type === "RestElement") {
+          validatePattern(file, prop.argument, validateExprFn);
+        } else if (prop.type === "ObjectProperty") {
+          if (prop.computed) validateExprFn(prop.key);
+          validatePattern(file, prop.value, validateExprFn);
+        }
+      }
+      return;
+    case "ArrayPattern":
+      for (const elem of pat.elements ?? []) {
+        if (!elem) continue;
+        if (elem.type === "RestElement") validatePattern(file, elem.argument, validateExprFn);
+        else validatePattern(file, elem, validateExprFn);
+      }
+      return;
+    case "RestElement":
+      validatePattern(file, pat.argument, validateExprFn);
+      return;
+    default:
+      fail(file, pat, "FORBIDDEN_EXPRESSION", `unsupported binding pattern "${pat.type}" in Pure UI-JSX`);
+  }
+}
+
+export function parseAndValidateJsx(source: string, filePath: string): ValidatedModule {
+  let ast: ParseResult<any>;
+  try {
+    ast = parse(source, {
+      sourceType: "module",
+      plugins: ["jsx", "typescript"],
+      errorRecovery: false,
+    });
+  } catch (err: any) {
+    const line = err?.loc?.line ?? 1;
+    const column = (err?.loc?.column ?? 0) + 1;
+    throw new JsxValidationError("SYNTAX_ERROR", err?.message ?? String(err), filePath, line, column);
+  }
+
+  const cssImports: string[] = [];
+  const moduleImports: ValidatedModule["moduleImports"] = [];
+  const components: ComponentDeclInfo[] = [];
+  const typeCallbacks = collectTypeCallbackProps(ast);
+
+  const validatePureBody = (body: any, inCallbackSlot = false): void => {
+    if (!body) return;
+    if (body.type !== "BlockStatement") {
+      validateExpr(body, inCallbackSlot);
+      return;
+    }
+    for (const stmt of body.body ?? []) {
+      validateBlockStmt(stmt, inCallbackSlot);
+    }
+  };
+
+  const validateBlockStmt = (stmt: any, inCallbackSlot: boolean): void => {
+    switch (stmt.type) {
+      case "EmptyStatement":
+        return;
+      case "VariableDeclaration":
+        if (stmt.kind !== "const") {
+          fail(filePath, stmt, "FORBIDDEN_MUTATION", `Pure UI-JSX allows only "const" bindings (found "${stmt.kind}")`);
+        }
+        for (const d of stmt.declarations ?? []) {
+          if (!d.init) fail(filePath, d, "FORBIDDEN_MUTATION", `"const" binding requires an initializer`);
+          validatePattern(filePath, d.id, (e) => validateExpr(e, inCallbackSlot));
+          validateExpr(d.init, inCallbackSlot);
+        }
+        return;
+      case "ReturnStatement":
+        if (stmt.argument) validateExpr(stmt.argument, inCallbackSlot);
+        return;
+      case "IfStatement":
+        validateExpr(stmt.test, inCallbackSlot);
+        if (stmt.consequent.type === "BlockStatement") validatePureBody(stmt.consequent, inCallbackSlot);
+        else validateBlockStmt(stmt.consequent, inCallbackSlot);
+        if (stmt.alternate) {
+          if (stmt.alternate.type === "BlockStatement") validatePureBody(stmt.alternate, inCallbackSlot);
+          else validateBlockStmt(stmt.alternate, inCallbackSlot);
+        }
+        return;
+      case "ExpressionStatement":
+        // Inside an event callback stub like `onClick={() => onSelect?.(id)}`, allow a single callback invocation.
+        if (inCallbackSlot) {
+          validateExpr(stmt.expression, true);
+          return;
+        }
+        fail(filePath, stmt, "FORBIDDEN_STATEMENT", `side-effect expression statement is not allowed in Pure UI-JSX`);
+      default:
+        fail(filePath, stmt, "FORBIDDEN_STATEMENT", `statement "${stmt.type}" is not allowed in Pure UI-JSX (zero-logic subset)`);
+    }
+  };
+
+  const validateFunctionNode = (fn: any, inCallbackSlot = false): void => {
+    if (fn.async) fail(filePath, fn, "FORBIDDEN_ASYNC", `async functions are not allowed in Pure UI-JSX`);
+    if (fn.generator) fail(filePath, fn, "FORBIDDEN_ASYNC", `generator functions are not allowed in Pure UI-JSX`);
+    for (const p of fn.params ?? []) validatePattern(filePath, p, (e) => validateExpr(e, inCallbackSlot));
+    validatePureBody(fn.body, inCallbackSlot);
+  };
+
+  const validateExpr = (expr: any, inCallbackSlot = false): void => {
+    if (!expr) return;
+    switch (expr.type) {
+      case "StringLiteral":
+      case "NumericLiteral":
+      case "BooleanLiteral":
+      case "NullLiteral":
+      case "JSXText":
+      case "JSXEmptyExpression":
+        return;
+      case "Identifier":
+        if (FORBIDDEN_GLOBALS.has(expr.name)) {
+          fail(filePath, expr, "FORBIDDEN_GLOBAL", `access to "${expr.name}" is forbidden in Pure UI-JSX`);
+        }
+        if (HOOK_RX.test(expr.name)) {
+          fail(filePath, expr, "FORBIDDEN_HOOK", `React hook "${expr.name}" is not allowed in Pure UI-JSX`);
+        }
+        return;
+      case "TemplateLiteral":
+        for (const e of expr.expressions ?? []) validateExpr(e, inCallbackSlot);
+        return;
+      case "ArrayExpression":
+        for (const el of expr.elements ?? []) {
+          if (!el) continue;
+          if (el.type === "SpreadElement") validateExpr(el.argument, inCallbackSlot);
+          else validateExpr(el, inCallbackSlot);
+        }
+        return;
+      case "ObjectExpression":
+        for (const prop of expr.properties ?? []) {
+          if (prop.type === "SpreadElement") {
+            validateExpr(prop.argument, inCallbackSlot);
+          } else if (prop.type === "ObjectProperty") {
+            if (prop.computed) validateExpr(prop.key, inCallbackSlot);
+            else if (prop.key?.type === "Identifier" && FORBIDDEN_MEMBERS.has(prop.key.name)) {
+              fail(filePath, prop.key, "FORBIDDEN_PROTOTYPE_ACCESS", `property "${prop.key.name}" is forbidden in Pure UI-JSX`);
+            }
+            validateExpr(prop.value, inCallbackSlot);
+          } else {
+            fail(filePath, prop, "FORBIDDEN_EXPRESSION", `object method/accessor "${prop.type}" is not allowed in Pure UI-JSX`);
+          }
+        }
+        return;
+      case "MemberExpression":
+      case "OptionalMemberExpression":
+        validateExpr(expr.object, inCallbackSlot);
+        if (expr.computed) {
+          validateExpr(expr.property, inCallbackSlot);
+        } else if (expr.property?.type === "Identifier" && FORBIDDEN_MEMBERS.has(expr.property.name)) {
+          fail(filePath, expr.property, "FORBIDDEN_PROTOTYPE_ACCESS", `accessing ".${expr.property.name}" is forbidden in Pure UI-JSX`);
+        }
+        return;
+      case "UnaryExpression":
+        if (expr.operator === "delete") {
+          fail(filePath, expr, "FORBIDDEN_MUTATION", `"delete" operator is not allowed in Pure UI-JSX`);
+        }
+        validateExpr(expr.argument, inCallbackSlot);
+        return;
+      case "BinaryExpression":
+      case "LogicalExpression":
+        validateExpr(expr.left, inCallbackSlot);
+        validateExpr(expr.right, inCallbackSlot);
+        return;
+      case "ConditionalExpression":
+        validateExpr(expr.test, inCallbackSlot);
+        validateExpr(expr.consequent, inCallbackSlot);
+        validateExpr(expr.alternate, inCallbackSlot);
+        return;
+      case "ArrowFunctionExpression":
+        validateFunctionNode(expr, inCallbackSlot);
+        return;
+      case "CallExpression":
+      case "OptionalCallExpression": {
+        const callee = expr.callee;
+        if (callee.type === "Import") {
+          fail(filePath, expr, "FORBIDDEN_IMPORT", `dynamic import() is not allowed in Pure UI-JSX`);
+        }
+        if (callee.type === "Identifier") {
+          if (HOOK_RX.test(callee.name)) {
+            fail(filePath, callee, "FORBIDDEN_HOOK", `React hook "${callee.name}()" is not allowed in Pure UI-JSX`);
+          }
+          if (FORBIDDEN_GLOBALS.has(callee.name)) {
+            fail(filePath, callee, "FORBIDDEN_GLOBAL", `calling "${callee.name}()" is forbidden in Pure UI-JSX`);
+          }
+        } else if (callee.type === "MemberExpression" || callee.type === "OptionalMemberExpression") {
+          if (callee.object?.type === "Identifier" && FORBIDDEN_GLOBALS.has(callee.object.name)) {
+            fail(filePath, callee, "FORBIDDEN_GLOBAL", `calling "${callee.object.name}.*()" is forbidden in Pure UI-JSX`);
+          }
+          if (!callee.computed && callee.property?.type === "Identifier") {
+            const method = callee.property.name;
+            if (HOOK_RX.test(method)) {
+              fail(filePath, callee.property, "FORBIDDEN_HOOK", `React hook "${method}()" is not allowed in Pure UI-JSX`);
+            }
+            const ns = callee.object?.type === "Identifier" ? ALLOWED_NAMESPACE_METHODS[callee.object.name] : undefined;
+            if (ns) {
+              if (!ns.has(method)) {
+                fail(filePath, callee.property, "FORBIDDEN_CALL", `method "${callee.object.name}.${method}()" is not in the Pure UI-JSX allowlist`);
+              }
+            } else if (!ALLOWED_PURE_METHODS.has(method) && !inCallbackSlot) {
+              // Allow calling a member on a namespace import (e.g. Components.Card) only if PascalCase or pure method
+              if (!/^[A-Z]/.test(method)) {
+                fail(filePath, callee.property, "FORBIDDEN_CALL", `method ".${method}()" is not in the Pure UI-JSX allowlist`);
+              }
+            }
+          }
+          validateExpr(callee.object, inCallbackSlot);
+          if (callee.computed) validateExpr(callee.property, inCallbackSlot);
+        } else {
+          validateExpr(callee, inCallbackSlot);
+        }
+        for (const arg of expr.arguments ?? []) {
+          if (arg.type === "SpreadElement") validateExpr(arg.argument, inCallbackSlot);
+          else validateExpr(arg, inCallbackSlot);
+        }
+        return;
+      }
+      case "JSXElement": {
+        for (const attr of expr.openingElement?.attributes ?? []) {
+          if (attr.type === "JSXSpreadAttribute") {
+            validateExpr(attr.argument, false);
+          } else if (attr.type === "JSXAttribute") {
+            const attrName =
+              attr.name?.type === "JSXIdentifier"
+                ? attr.name.name
+                : attr.name?.type === "JSXNamespacedName"
+                  ? `${attr.name.namespace.name}:${attr.name.name.name}`
+                  : "";
+            if (attrName === "dangerouslySetInnerHTML") {
+              fail(filePath, attr, "FORBIDDEN_EXPRESSION", `"dangerouslySetInnerHTML" is not allowed in Pure UI-JSX`);
+            }
+            const isEventProp = EVENT_PROP_RX.test(attrName);
+            if (attr.value?.type === "JSXExpressionContainer") {
+              validateExpr(attr.value.expression, isEventProp);
+            }
+          }
+        }
+        for (const child of expr.children ?? []) {
+          if (child.type === "JSXExpressionContainer") validateExpr(child.expression, false);
+          else if (child.type === "JSXSpreadChild") validateExpr(child.expression, false);
+          else if (child.type === "JSXElement" || child.type === "JSXFragment") validateExpr(child, false);
+        }
+        return;
+      }
+      case "JSXFragment":
+        for (const child of expr.children ?? []) {
+          if (child.type === "JSXExpressionContainer") validateExpr(child.expression, false);
+          else if (child.type === "JSXSpreadChild") validateExpr(child.expression, false);
+          else if (child.type === "JSXElement" || child.type === "JSXFragment") validateExpr(child, false);
+        }
+        return;
+      case "TSAsExpression":
+      case "TSSatisfiesExpression":
+      case "TSNonNullExpression":
+      case "TSTypeAssertion":
+      case "ParenthesizedExpression":
+        validateExpr(expr.expression, inCallbackSlot);
+        return;
+      case "AssignmentExpression":
+      case "UpdateExpression":
+        fail(filePath, expr, "FORBIDDEN_MUTATION", `mutation ("${expr.operator}") is not allowed in Pure UI-JSX`);
+      case "AwaitExpression":
+      case "YieldExpression":
+        fail(filePath, expr, "FORBIDDEN_ASYNC", `"${expr.type}" is not allowed in Pure UI-JSX`);
+      default:
+        fail(filePath, expr, "FORBIDDEN_EXPRESSION", `expression "${expr.type}" is not allowed in Pure UI-JSX`);
+    }
+  };
+
+  const registerComponent = (name: string, fnNode: any, exported: boolean, isDefault: boolean) => {
+    const meta = extractParamMetadata(fnNode.params?.[0], typeCallbacks);
+    components.push({
+      name,
+      exported,
+      isDefault,
+      callbackProps: meta.callbackProps,
+      propNames: meta.propNames,
+    });
+  };
+
+  const body = ast.program.body ?? [];
+  const nonEmpty = body.filter((s: any) => s.type !== "EmptyStatement");
+  if (
+    nonEmpty.length === 1 &&
+    nonEmpty[0].type === "ExpressionStatement" &&
+    (nonEmpty[0].expression.type === "JSXElement" || nonEmpty[0].expression.type === "JSXFragment")
+  ) {
+    validateExpr(nonEmpty[0].expression, false);
+    return { filePath, ast, isBareJsx: true, cssImports, moduleImports, components };
+  }
+
+  for (const stmt of body) {
+    switch (stmt.type) {
+      case "EmptyStatement":
+      case "TSTypeAliasDeclaration":
+      case "TSInterfaceDeclaration":
+        break;
+      case "ImportDeclaration": {
+        if (stmt.importKind === "type") break;
+        const src: string = stmt.source?.value ?? "";
+        if (src === "react" || src === "react/jsx-runtime") {
+          for (const spec of stmt.specifiers ?? []) {
+            if (spec.importKind === "type") continue;
+            if (spec.type === "ImportDefaultSpecifier" || spec.type === "ImportNamespaceSpecifier") continue;
+            if (spec.type === "ImportSpecifier") {
+              const imported = spec.imported?.name ?? spec.imported?.value ?? "";
+              if (imported === "Fragment") continue;
+              if (HOOK_RX.test(imported)) {
+                fail(filePath, spec, "FORBIDDEN_HOOK", `React hook "${imported}" cannot be imported in Pure UI-JSX`);
+              }
+              fail(filePath, spec, "FORBIDDEN_IMPORT", `React runtime export "${imported}" is not allowed in Pure UI-JSX`);
+            }
+          }
+          break;
+        }
+        if (!isRelativeImport(src)) {
+          fail(filePath, stmt.source, "FORBIDDEN_IMPORT", `external package import "${src}" is not allowed in Pure UI-JSX (only local relative modules and CSS files are permitted)`);
+        }
+        if (isCssImport(src)) {
+          cssImports.push(src);
+          break;
+        }
+        const entry: ValidatedModule["moduleImports"][number] = { source: src, named: [] };
+        for (const spec of stmt.specifiers ?? []) {
+          if (spec.importKind === "type") continue;
+          if (spec.type === "ImportDefaultSpecifier") entry.defaultName = spec.local.name;
+          else if (spec.type === "ImportNamespaceSpecifier") entry.namespaceName = spec.local.name;
+          else if (spec.type === "ImportSpecifier") {
+            entry.named.push({ imported: spec.imported?.name ?? spec.imported?.value ?? "", local: spec.local.name });
+          }
+        }
+        moduleImports.push(entry);
+        break;
+      }
+      case "VariableDeclaration":
+        if (stmt.kind !== "const") {
+          fail(filePath, stmt, "FORBIDDEN_MUTATION", `Pure UI-JSX allows only "const" declarations (found "${stmt.kind}")`);
+        }
+        for (const d of stmt.declarations ?? []) {
+          if (!d.init) fail(filePath, d, "FORBIDDEN_MUTATION", `"const" declaration requires an initializer`);
+          validatePattern(filePath, d.id, (e) => validateExpr(e, false));
+          validateExpr(d.init, false);
+          if (d.id?.type === "Identifier" && /^[A-Z]/.test(d.id.name) && d.init?.type === "ArrowFunctionExpression") {
+            registerComponent(d.id.name, d.init, false, false);
+          }
+        }
+        break;
+      case "FunctionDeclaration":
+        validateFunctionNode(stmt, false);
+        if (stmt.id?.name && /^[A-Z]/.test(stmt.id.name)) {
+          registerComponent(stmt.id.name, stmt, false, false);
+        }
+        break;
+      case "ExportNamedDeclaration": {
+        if (stmt.exportKind === "type") break;
+        if (stmt.source) {
+          const src: string = stmt.source.value ?? "";
+          if (!isRelativeImport(src)) {
+            fail(filePath, stmt.source, "FORBIDDEN_IMPORT", `re-exporting from external package "${src}" is not allowed in Pure UI-JSX`);
+          }
+          break;
+        }
+        const decl = stmt.declaration;
+        if (!decl) break;
+        if (decl.type === "TSTypeAliasDeclaration" || decl.type === "TSInterfaceDeclaration") break;
+        if (decl.type === "FunctionDeclaration") {
+          validateFunctionNode(decl, false);
+          if (decl.id?.name && /^[A-Z]/.test(decl.id.name)) {
+            registerComponent(decl.id.name, decl, true, false);
+          }
+        } else if (decl.type === "VariableDeclaration") {
+          if (decl.kind !== "const") {
+            fail(filePath, decl, "FORBIDDEN_MUTATION", `Pure UI-JSX allows only "const" declarations`);
+          }
+          for (const d of decl.declarations ?? []) {
+            if (!d.init) fail(filePath, d, "FORBIDDEN_MUTATION", `"const" declaration requires an initializer`);
+            validatePattern(filePath, d.id, (e) => validateExpr(e, false));
+            validateExpr(d.init, false);
+            if (d.id?.type === "Identifier" && /^[A-Z]/.test(d.id.name) && d.init?.type === "ArrowFunctionExpression") {
+              registerComponent(d.id.name, d.init, true, false);
+            }
+          }
+        } else {
+          fail(filePath, decl, "FORBIDDEN_STATEMENT", `exported declaration "${decl.type}" is not allowed in Pure UI-JSX`);
+        }
+        break;
+      }
+      case "ExportDefaultDeclaration": {
+        const decl = stmt.declaration;
+        if (decl.type === "FunctionDeclaration") {
+          validateFunctionNode(decl, false);
+          registerComponent(decl.id?.name || "DefaultScreen", decl, true, true);
+        } else if (decl.type === "ArrowFunctionExpression") {
+          validateFunctionNode(decl, false);
+          registerComponent("DefaultScreen", decl, true, true);
+        } else if (decl.type === "Identifier" || decl.type === "JSXElement" || decl.type === "JSXFragment") {
+          validateExpr(decl, false);
+        } else {
+          fail(filePath, decl, "FORBIDDEN_STATEMENT", `default export "${decl.type}" is not allowed in Pure UI-JSX`);
+        }
+        break;
+      }
+      default:
+        fail(filePath, stmt, "FORBIDDEN_STATEMENT", `top-level statement "${stmt.type}" is not allowed in Pure UI-JSX`);
+    }
+  }
+
+  return { filePath, ast, isBareJsx: false, cssImports, moduleImports, components };
+}

@@ -1040,7 +1040,10 @@ class CrossScreenFactorer {
             paletteKeys: paletteKeys,
           );
           if (!ok) return;
-          final rawHint = r.hint.replaceFirst(RegExp(r'^_+'), '').replaceFirst(RegExp(r'\d+$'), '');
+          final explicitComp = e._refNode[r]?.component?.name;
+          final rawHint = (explicitComp != null && RegExp(r'^[A-Z][A-Za-z0-9_]*$').hasMatch(explicitComp))
+              ? explicitComp
+              : r.hint.replaceFirst(RegExp(r'^_+'), '').replaceFirst(RegExp(r'\d+$'), '');
           final hint = rawHint.isNotEmpty && RegExp(r'^[A-Z]').hasMatch(rawHint) ? rawHint : 'Section';
           final layerDoc = r.name?.replaceAll(RegExp(r'\s+'), ' ').trim();
           out.add(

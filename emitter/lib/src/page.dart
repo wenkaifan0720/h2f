@@ -638,6 +638,36 @@ class HostRepeat {
   };
 }
 
+/// Explicit component provenance metadata stamped by structured UI frontends
+/// (such as Pure UI-JSX, Paper, Figma, or Pencil importers).
+class ComponentMeta {
+  const ComponentMeta({
+    this.name,
+    this.props = const {},
+    this.callbacks = const [],
+    this.repeat,
+  });
+
+  final String? name;
+  final Map<String, Object?> props;
+  final List<String> callbacks;
+  final String? repeat;
+
+  factory ComponentMeta.fromJson(Map j) => ComponentMeta(
+    name: j['name'] as String?,
+    props: Map<String, Object?>.from(j['props'] as Map? ?? const {}),
+    callbacks: [for (final c in (j['callbacks'] as List? ?? const [])) '$c'],
+    repeat: j['repeat'] as String?,
+  );
+
+  Map<String, Object?> toJson() => {
+    if (name != null) 'name': name,
+    if (props.isNotEmpty) 'props': props,
+    if (callbacks.isNotEmpty) 'callbacks': callbacks,
+    if (repeat != null) 'repeat': repeat,
+  };
+}
+
 /// One element.
 class Node extends Kid {
   Node({
@@ -669,6 +699,8 @@ class Node extends Kid {
     this.hostSlot,
     this.hostRepeat,
     this.hostHook,
+    this.component,
+    this.callback,
     this.accessibleName,
     this.accessibleDescription,
     this.interactive = false,
@@ -723,6 +755,8 @@ class Node extends Kid {
       hostHook: hostHook,
       hostSlot: j['hostSlot'] is Map ? HostSlot.fromJson(j['hostSlot'] as Map) : null,
       hostRepeat: j['hostRepeat'] is Map ? HostRepeat.fromJson(j['hostRepeat'] as Map) : null,
+      component: j['component'] is Map ? ComponentMeta.fromJson(j['component'] as Map) : null,
+      callback: str(j['callback']),
       interactive: j['interactive'] == true,
       accessibleName: str(j['accessibleName']),
       accessibleDescription: str(j['accessibleDescription']),
@@ -801,11 +835,14 @@ class Node extends Kid {
   final HostHook? hostHook;
   final HostSlot? hostSlot;
   final HostRepeat? hostRepeat;
+  final ComponentMeta? component;
+  final String? callback;
   final String? accessibleName, accessibleDescription;
   String? get label => (accessibleName?.isNotEmpty ?? false) ? accessibleName : attrs['aria-label'];
   final bool interactive;
   bool get isControl =>
       interactive ||
+      callback != null ||
       hostSlot?.actionId != null ||
       const {'button', 'input', 'textarea', 'select', 'summary'}.contains(tag) ||
       (tag == 'a' && attrs.containsKey('href')) ||
@@ -830,6 +867,8 @@ class Node extends Kid {
     if (hostHook != null) 'hostHook': hostHook!.toJson(),
     if (hostSlot != null) 'hostSlot': hostSlot!.toJson(),
     if (hostRepeat != null) 'hostRepeat': hostRepeat!.toJson(),
+    if (component != null) 'component': component!.toJson(),
+    if (callback != null) 'callback': callback,
     if (slotExpr != null) 'slotExpr': slotExpr,
     if (slotLoop != null) 'slotLoop': {'var': slotLoop!.varName, 'count': slotLoop!.countExpr},
     if (control != null) 'control': control,
@@ -1183,6 +1222,8 @@ class Node extends Kid {
         hostHook: hostHook,
         hostSlot: hostSlot,
         hostRepeat: hostRepeat,
+        component: component,
+        callback: callback,
         accessibleName: accessibleName,
         accessibleDescription: accessibleDescription,
         interactive: interactive,
