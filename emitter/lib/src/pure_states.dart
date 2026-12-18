@@ -763,49 +763,12 @@ extension _PureStates on Emitter {
           (c >= 65 && c <= 90) || (c >= 97 && c <= 122) || c == 95 || c == 36;
       bool isIdentPart(int c) => isIdentStart(c) || (c >= 48 && c <= 57);
 
-      const intMembers = <String>{
-        'abs',
-        'bitLength',
-        'ceil',
-        'ceilToDouble',
-        'clamp',
-        'compareTo',
-        'floor',
-        'floorToDouble',
-        'gcd',
-        'hashCode',
-        'isEven',
-        'isFinite',
-        'isInfinite',
-        'isNaN',
-        'isNegative',
-        'isOdd',
-        'modInverse',
-        'modPow',
-        'remainder',
-        'round',
-        'roundToDouble',
-        'runtimeType',
-        'sign',
-        'toDouble',
-        'toInt',
-        'toRadixString',
-        'toSigned',
-        'toString',
-        'toStringAsExponential',
-        'toStringAsFixed',
-        'toStringAsPrecision',
-        'toUnsigned',
-        'truncate',
-        'truncateToDouble',
-      };
-      final contextOfRx = RegExp(r'\.(?:of|sizeOf|maybeOf)\s*$');
-
       String renameCode(String code, String oldId, String newId) {
         if (!code.contains(oldId)) return code;
         final out = StringBuffer();
         var i = 0;
         final n = code.length;
+        final delims = <int>[];
         int prevNonSpaceIdx(int pos) {
           var p = pos - 1;
           while (p >= 0 && (code.codeUnitAt(p) == 32 || code.codeUnitAt(p) == 9 || code.codeUnitAt(p) == 10 || code.codeUnitAt(p) == 13)) {
@@ -822,21 +785,26 @@ extension _PureStates on Emitter {
           return p;
         }
 
-        String? dottedMemberAfter(int dotIdx) {
-          var k = dotIdx + 1;
-          while (k < n && (code.codeUnitAt(k) == 32 || code.codeUnitAt(k) == 9 || code.codeUnitAt(k) == 10 || code.codeUnitAt(k) == 13)) {
-            k++;
-          }
-          if (k >= n || !isIdentStart(code.codeUnitAt(k))) return null;
-          var end = k + 1;
-          while (end < n && isIdentPart(code.codeUnitAt(end))) {
-            end++;
-          }
-          return code.substring(k, end);
-        }
-
         while (i < n) {
           final ch = code.codeUnitAt(i);
+          // Line comment `// ...` or block comment `/* ... */`.
+          if (ch == 47 && i + 1 < n) {
+            final nextCh = code.codeUnitAt(i + 1);
+            if (nextCh == 47) {
+              final nl = code.indexOf('\n', i + 2);
+              final end = nl < 0 ? n : nl + 1;
+              out.write(code.substring(i, end));
+              i = end;
+              continue;
+            }
+            if (nextCh == 42) {
+              final close = code.indexOf('*/', i + 2);
+              final end = close < 0 ? n : close + 2;
+              out.write(code.substring(i, end));
+              i = end;
+              continue;
+            }
+          }
           // Raw string literal: r'...' / r"..." / r'''...''' / r"""..."""
           if (ch == 114 &&
               i + 1 < n &&
@@ -914,6 +882,18 @@ extension _PureStates on Emitter {
             }
             continue;
           }
+          if (ch == 40 || ch == 91 || ch == 123) {
+            delims.add(ch);
+            out.writeCharCode(ch);
+            i++;
+            continue;
+          }
+          if (ch == 41 || ch == 93 || ch == 125) {
+            if (delims.isNotEmpty) delims.removeLast();
+            out.writeCharCode(ch);
+            i++;
+            continue;
+          }
           if (isIdentStart(ch)) {
             var j = i + 1;
             while (j < n && isIdentPart(code.codeUnitAt(j))) {
@@ -923,27 +903,16 @@ extension _PureStates on Emitter {
             if (ident == oldId) {
               final prev = prevNonSpaceIdx(i);
               final next = nextNonSpaceIdx(j);
-              final isProp = i > 0 && code.codeUnitAt(i - 1) == 46;
+              final isProp = prev >= 0 && code.codeUnitAt(prev) == 46;
+              final isSymbol = prev >= 0 && code.codeUnitAt(prev) == 35;
               final isLabel =
                   next < n &&
                   code.codeUnitAt(next) == 58 &&
-                  (prev >= 0 &&
-                      (code.codeUnitAt(prev) == 40 ||
-                          code.codeUnitAt(prev) == 123 ||
-                          code.codeUnitAt(prev) == 44));
-              final isCallTarget = next < n && code.codeUnitAt(next) == 40;
-              final dotMember = next < n && code.codeUnitAt(next) == 46 ? dottedMemberAfter(next) : null;
-              final isContextMember = oldId == 'context' && dotMember != null && !intMembers.contains(dotMember);
-              final isContextOfArg =
-                  oldId == 'context' &&
+                  delims.isNotEmpty &&
+                  delims.last == 40 &&
                   prev >= 0 &&
-                  code.codeUnitAt(prev) == 40 &&
-                  contextOfRx.hasMatch(code.substring(0, prev));
-              out.write(
-                !isProp && !isLabel && !isCallTarget && !isContextMember && !isContextOfArg
-                    ? newId
-                    : ident,
-              );
+                  (code.codeUnitAt(prev) == 40 || code.codeUnitAt(prev) == 44);
+              out.write(!isProp && !isSymbol && !isLabel ? newId : ident);
             } else {
               out.write(ident);
             }

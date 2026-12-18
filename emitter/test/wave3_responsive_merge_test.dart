@@ -5975,5 +5975,180 @@ void main() {
         }
       },
     );
+
+    test(
+      'Audit #16 P2 live Flutter test: slotExpr context getter, map literal keys, callable index, and named args/records',
+      () {
+        Map<String, dynamic> makeSingleLoop(String binder, String expr) {
+          final slot = <String, dynamic>{'id': 'slot', 'tag': 'div', 'style': const {'display': 'block'}, 'slotExpr': expr};
+          final tile = <String, dynamic>{
+            'id': 'tile',
+            'tag': 'div',
+            'slotLoop': {'var': binder, 'count': '3'},
+            'style': const {'display': 'block', 'width': '100px', 'height': '24px', 'background-color': 'rgb(1, 2, 3)'},
+            'children': [slot],
+          };
+          return _el(
+            'body',
+            id: 'root',
+            style: const {'display': 'block', 'width': '700px'},
+            kids: [
+              _el(
+                'div',
+                id: 'row',
+                style: const {'display': 'flex', 'column-gap': '1%'},
+                kids: [
+                  tile,
+                  _el(
+                    'div',
+                    id: 'sep',
+                    style: const {'display': 'block', 'width': '50px', 'height': '24px'},
+                    states: const {
+                      'sep:hover': {
+                        'style': {'width': '120px', 'background-color': 'rgb(10, 11, 12)'},
+                      },
+                    },
+                    kids: ['Sep'],
+                  ),
+                ],
+              ),
+            ],
+          );
+        }
+
+        final nestedMapBody = _el(
+          'body',
+          id: 'root',
+          style: const {'display': 'block', 'width': '700px'},
+          kids: [
+            _el(
+              'div',
+              id: 'stack',
+              style: const {'display': 'flex', 'flex-direction': 'column', 'row-gap': '4px'},
+              kids: [
+                {
+                  'id': 'row',
+                  'tag': 'div',
+                  'hostRepeat': const {'collection': 'rows', 'countExpr': '2'},
+                  'style': const {'display': 'flex', 'column-gap': '1%'},
+                  'children': [
+                    {
+                      'id': 'tile',
+                      'tag': 'div',
+                      'hostRepeat': const {'collection': 'tiles', 'itemVar': 'i', 'countExpr': '3'},
+                      'style': const {'display': 'block', 'width': '100px', 'height': '24px', 'background-color': 'rgb(1, 2, 3)'},
+                      'states': const {
+                        'tile:hover': {
+                          'style': {'width': '120px', 'background-color': 'rgb(10, 11, 12)'},
+                        },
+                      },
+                      'children': [
+                        {
+                          'id': 'slot',
+                          'tag': 'div',
+                          'style': const {'display': 'block'},
+                          'slotExpr': "Text({i: i.toString()}[i] ?? 'missing')",
+                        },
+                      ],
+                    },
+                  ],
+                },
+              ],
+            ),
+          ],
+        );
+
+        final tmp = Directory.systemTemp.createTempSync('h2f_wave3_audit16_');
+        try {
+          writePackage(
+            [
+              _makePage(
+                makeSingleLoop('context', 'Text(context.indexValue.toString())'),
+                id: 'ctx_getter',
+                stateIndex: const {'sep:hover': ['sep']},
+              ),
+              _makePage(
+                makeSingleLoop('width', 'Text({width: width.toString()}[width]!)'),
+                id: 'map_key_width',
+                stateIndex: const {'sep:hover': ['sep']},
+              ),
+              _makePage(
+                makeSingleLoop('styles', 'styles()'),
+                id: 'callable_styles',
+                stateIndex: const {'sep:hover': ['sep']},
+              ),
+              _makePage(
+                makeSingleLoop('width', "Text((width: width).width.toString())"),
+                id: 'record_label_width',
+                stateIndex: const {'sep:hover': ['sep']},
+              ),
+              _makePage(
+                nestedMapBody,
+                id: 'nested_map_key',
+                stateIndex: const {'tile:hover': ['tile']},
+              ),
+            ],
+            tmp.path,
+            name: 'h2f_wave3_audit16',
+            options: const Options(plain: true, states: true, foldRepeats: true, splitStyles: true),
+          );
+
+          final ctxFile = File('${tmp.path}/lib/src/ctx_getter.dart');
+          expect(ctxFile.readAsStringSync(), contains('Text(context2.indexValue.toString())'));
+          ctxFile.writeAsStringSync('${ctxFile.readAsStringSync()}\nextension _Label on int { int get indexValue => this; }\n');
+
+          final mapFile = File('${tmp.path}/lib/src/map_key_width.dart');
+          expect(mapFile.readAsStringSync(), contains('Text({width2: width2.toString()}[width2]!)'));
+
+          final callFile = File('${tmp.path}/lib/src/callable_styles.dart');
+          expect(callFile.readAsStringSync(), contains('styles2()'));
+          callFile.writeAsStringSync('${callFile.readAsStringSync()}\nextension _Call on int { Widget call() => Text(toString()); }\n');
+
+          final recFile = File('${tmp.path}/lib/src/record_label_width.dart');
+          expect(recFile.readAsStringSync(), contains('Text((width: width2).width.toString())'));
+
+          final nestedFile = File('${tmp.path}/lib/src/nested_map_key.dart');
+          expect(nestedFile.readAsStringSync(), contains("Text({i2: i2.toString()}[i2] ?? 'missing')"));
+
+          final pubGet = Process.runSync('flutter', ['pub', 'get'], workingDirectory: tmp.path);
+          expect(pubGet.exitCode, 0, reason: 'flutter pub get failed:\n${pubGet.stdout}\n${pubGet.stderr}');
+
+          final analyzeRes = Process.runSync(
+            'flutter',
+            ['analyze', '--fatal-infos', '--fatal-warnings'],
+            workingDirectory: tmp.path,
+          );
+          expect(analyzeRes.exitCode, 0, reason: 'flutter analyze failed:\n${analyzeRes.stdout}\n${analyzeRes.stderr}');
+
+          final testDir = Directory('${tmp.path}/test')..createSync(recursive: true);
+          File('${testDir.path}/audit16_runtime_test.dart').writeAsStringSync('''
+import 'package:flutter/material.dart';
+import 'package:flutter_test/flutter_test.dart';
+import 'package:h2f_wave3_audit16/h2f_wave3_audit16.dart';
+
+void main() {
+  for (final (name, page) in screens.take(4)) {
+    testWidgets('Audit #16 \$name renders expected tiles', (tester) async {
+      await tester.pumpWidget(MaterialApp(home: Scaffold(body: page)));
+      await tester.pumpAndSettle();
+      expect(tester.widgetList<Text>(find.byType(Text)).map((t) => t.data).toList(), ['0', '1', '2', 'Sep']);
+    });
+  }
+
+  testWidgets('Audit #16 nested_map_key uses inner i2 as map key', (tester) async {
+    await tester.pumpWidget(const MaterialApp(home: Scaffold(body: NestedMapKey())));
+    await tester.pumpAndSettle();
+    expect(tester.widgetList<Text>(find.byType(Text)).map((t) => t.data).toList(), ['0', '1', '2', '0', '1', '2']);
+  });
+}
+''');
+
+          final testRes = Process.runSync('flutter', ['test', 'test/audit16_runtime_test.dart'], workingDirectory: tmp.path);
+          expect(testRes.exitCode, 0, reason: 'flutter test failed:\n${testRes.stdout}\n${testRes.stderr}');
+        } finally {
+          if (tmp.existsSync()) tmp.deleteSync(recursive: true);
+        }
+      },
+    );
   });
 }
