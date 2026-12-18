@@ -1832,13 +1832,21 @@ extension _PureStates on Emitter {
       );
     }
 
+    final usedPopoverConsts = _libraryReservedNames();
     for (final key in readBoolKeys) {
       if (!writtenBoolKeys.contains(key)) continue;
       final (owner, baseAtom) = key;
       final isPop = baseAtom == 'popover-open' && autoPopoverOwners.contains(owner);
       String? popConst;
       if (isPop) {
-        popConst = popoverConstByOwner.putIfAbsent(owner, () => '_${cleanOwnerPrefix(owner)}PopoverGroup');
+        popConst = popoverConstByOwner.putIfAbsent(owner, () {
+          final base = '_${cleanOwnerPrefix(owner)}PopoverGroup';
+          if (usedPopoverConsts.add(base)) return base;
+          for (var s = 1;; s++) {
+            final cand = '$base${Emitter._alphaSuffix(s)}';
+            if (usedPopoverConsts.add(cand)) return cand;
+          }
+        });
       }
       final initVal = switch (baseAtom) {
         'checked' => ownerInitialChecked[owner] ?? false,

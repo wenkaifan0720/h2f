@@ -405,14 +405,20 @@ class Emitter {
   final List<_DataDecl> _dataDecls = [];
   final List<(String name, RecordX value)> _toneDecls = [];
 
+  static final _pureDeclNameRx = RegExp(r'^(?:const|class)\s+([A-Za-z_][A-Za-z0-9_]*)\b', multiLine: true);
+
   /// All top-level private and public identifiers reserved or already claimed
   /// within this screen library (`part` files share one library scope).
   Set<String> _libraryReservedNames() => <String>{
     ...options.reservedNames,
     screenClass,
     '_${screenClass}State',
+    '_${screenClass}StateController',
+    '_${screenClass}StateScope',
     if (_screenControllerClass != null) _screenControllerClass!,
     if (_screenScopeClass != null) _screenScopeClass!,
+    screenVars.tokensClass,
+    screenVars.colorsClass,
     '_wordJoiner',
     '_unfocus',
     '_KeyframeDriver',
@@ -425,6 +431,8 @@ class Emitter {
     for (final a in _animWidgetDefs) a.cls,
     for (final dd in _dataDecls) dd.name,
     for (final (nm, _) in _toneDecls) nm,
+    for (final decl in _pureStateDecls)
+      for (final m in _pureDeclNameRx.allMatches(decl)) m.group(1)!,
     ..._svgs.values,
     ..._images.values,
     ..._timingNames.values,
@@ -12828,6 +12836,58 @@ class Emitter {
     'treeitem': 'expanded',
   };
 
+  static bool _hasRefCycle(X root, Set<Ref> visiting, Set<Ref> visited) {
+    if (root is Ref) {
+      if (visiting.contains(root)) return true;
+      if (!visited.add(root)) return false;
+      visiting.add(root);
+      final cyclic = _hasRefCycle(root.body, visiting, visited);
+      visiting.remove(root);
+      return cyclic;
+    }
+    if (root is Sel) {
+      return _hasRefCycle(root.on, visiting, visited) || _hasRefCycle(root.off, visiting, visited);
+    }
+    for (final k in _kids(root)) {
+      if (_hasRefCycle(k, visiting, visited)) return true;
+    }
+    return false;
+  }
+
+  static Set<Ref> _descendantsOfRef(Ref start, Map<Ref, Set<Ref>> cache) {
+    if (cache[start] case final hit?) return hit;
+    final out = Set<Ref>.identity();
+    final seen = Set<X>.identity();
+    void walk(X x) {
+      if (!seen.add(x)) return;
+      if (x is Ref) {
+        if (!identical(x, start)) out.add(x);
+        walk(x.body);
+        return;
+      }
+      if (x is Sel) {
+        walk(x.on);
+        walk(x.off);
+        return;
+      }
+      for (final k in _kids(x)) {
+        walk(k);
+      }
+    }
+
+    walk(start.body);
+    return cache[start] = out;
+  }
+
+  static bool _groupsNest(List<Ref> a, List<Ref> b, Map<Ref, Set<Ref>> descCache) => a.any(
+    (ra) => b.any(
+      (rb) =>
+          identical(ra, rb) ||
+          _descendantsOfRef(ra, descCache).contains(rb) ||
+          _descendantsOfRef(rb, descCache).contains(ra),
+    ),
+  );
+
   /// The uses of one CSS class (one tag and class attribute) that come in
   /// two shapes, as a tab that is selected and tabs that are not: each made
   /// the one shape, `(selected ? this : that)` where the two differ, the
@@ -12860,12 +12920,14 @@ class Emitter {
     final sizes = Expando<int>();
     for (final rs in byClass.values) {
       if (rs.length < 2) continue;
+      final descCache = Map<Ref, Set<Ref>>.identity();
       final shapes = <String, List<Ref>>{};
       for (final r in rs) {
         shapes.putIfAbsent(_shapeOf(r.body, '', {}), () => []).add(r);
       }
       if (shapes.length != 2) continue;
       final [a, b] = shapes.values.toList();
+      if (_groupsNest(a, b, descCache)) continue;
       if (_expanded(a.first.body, sizes) + _expanded(b.first.body, sizes) > 20000) continue;
       final (attr, aOn) = _stateBetween(a, b) ?? (null, false);
       if (attr == null) continue;
@@ -12876,15 +12938,29 @@ class Emitter {
       var cost = 0;
       final whole = _unite(on.first.body, off.first.body, true, attr, '', trial, memo, (n) => cost += n, sizes, {});
       if (whole is Sel || cost * 2 > _expanded(on.first.body, sizes) + _expanded(off.first.body, sizes)) continue;
-      final bodies = Map<Ref, X>.identity();
+      final onBodies = Map<Ref, X>.identity();
       for (final r in on) {
-        bodies[r] = _unite(r.body, off.first.body, true, attr, '', bodies, memo, (_) {}, sizes, {});
+        onBodies[r] = _unite(r.body, off.first.body, true, attr, '', onBodies, memo, (_) {}, sizes, {});
       }
+      final offBodies = Map<Ref, X>.identity();
       for (final r in off) {
-        bodies[r] = _unite(r.body, on.first.body, false, attr, '', bodies, memo, (_) {}, sizes, {});
+        offBodies[r] = _unite(r.body, on.first.body, false, attr, '', offBodies, memo, (_) {}, sizes, {});
       }
+      if (onBodies.keys.any(offBodies.containsKey)) continue;
+      final bodies = Map<Ref, X>.identity()
+        ..addAll(onBodies)
+        ..addAll(offBodies);
+      final prev = <Ref, X>{for (final r in bodies.keys) r: r.body};
       for (final MapEntry(key: r, value: body) in bodies.entries) {
         r.body = body;
+      }
+      final visited = Set<Ref>.identity();
+      final visiting = Set<Ref>.identity();
+      final cyclic = [...on, ...off].any((r) => _hasRefCycle(r, visiting, visited));
+      if (cyclic) {
+        for (final MapEntry(key: r, value: body) in prev.entries) {
+          r.body = body;
+        }
       }
     }
     _ownerOrder.clear();
@@ -12955,49 +13031,6 @@ class Emitter {
       return false;
     }
 
-    bool hasCycle(X root, Set<Ref> visiting, Set<Ref> visited) {
-      if (root is Ref) {
-        if (visiting.contains(root)) return true;
-        if (!visited.add(root)) return false;
-        visiting.add(root);
-        final cyclic = hasCycle(root.body, visiting, visited);
-        visiting.remove(root);
-        return cyclic;
-      }
-      if (root is Sel) {
-        return hasCycle(root.on, visiting, visited) || hasCycle(root.off, visiting, visited);
-      }
-      for (final k in _kids(root)) {
-        if (hasCycle(k, visiting, visited)) return true;
-      }
-      return false;
-    }
-
-    Set<Ref> descendantsOf(Ref start, Map<Ref, Set<Ref>> cache) {
-      if (cache[start] case final hit?) return hit;
-      final out = Set<Ref>.identity();
-      final seen = Set<X>.identity();
-      void walk(X x) {
-        if (!seen.add(x)) return;
-        if (x is Ref) {
-          if (!identical(x, start)) out.add(x);
-          walk(x.body);
-          return;
-        }
-        if (x is Sel) {
-          walk(x.on);
-          walk(x.off);
-          return;
-        }
-        for (final k in _kids(x)) {
-          walk(k);
-        }
-      }
-
-      walk(start.body);
-      return cache[start] = out;
-    }
-
     bool mergeWithinBudget(List<Ref> merged, Map<Ref, X> bodies) {
       final prev = <Ref, X>{for (final r in bodies.keys) r: r.body};
       for (final MapEntry(key: r, value: body) in bodies.entries) {
@@ -13011,7 +13044,7 @@ class Emitter {
         final visited = Set<Ref>.identity();
         final visiting = Set<Ref>.identity();
         for (final r in merged) {
-          if (hasCycle(r, visiting, visited)) return false;
+          if (_hasRefCycle(r, visiting, visited)) return false;
         }
         final selSeen = Set<X>.identity();
         for (final r in merged) {
@@ -13105,15 +13138,7 @@ class Emitter {
             // Never unify an ancestor component instance with a nested instance
             // of the same component (e.g. recursive TreeCard inside TreeCard),
             // which would otherwise introduce a cyclic Ref graph.
-            final nestedOverlap = a.any(
-              (ra) => b.any(
-                (rb) =>
-                    identical(ra, rb) ||
-                    descendantsOf(ra, descCache).contains(rb) ||
-                    descendantsOf(rb, descCache).contains(ra),
-              ),
-            );
-            if (nestedOverlap) continue;
+            if (_groupsNest(a, b, descCache)) continue;
             final sizeB = _expanded(b.first.body, sizes);
             if (sizeA + sizeB > 20000) continue;
 
