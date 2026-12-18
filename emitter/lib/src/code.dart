@@ -190,12 +190,13 @@ String typedIsOn(String test) => test.replaceAllMapped(RegExp(r"context\.isOn\('
 
 /// Code written as it is: a number, a string, a name.
 class Lit extends X {
-  const Lit(this.code, {bool k = true, this.stringValue}) : _isConst = k;
+  const Lit(this.code, {bool k = true, this.stringValue, this.hostExpr = false}) : _isConst = k;
   Lit.string(String value) : this(str(value), stringValue: value);
   // Keep the underlying string for record schemas and asset references.
   final String? stringValue;
   final String code;
   final bool _isConst;
+  final bool hostExpr;
   @override
   bool get k => _isConst && !(X.subst?.containsKey(this) ?? false) && !owned(code).$2;
   @override
@@ -825,7 +826,7 @@ const _neverConstCtors = {'ConstrainedBox', 'Container', 'Semantics'};
 
 /// A constructor or function call.
 class Call extends X {
-  Call(this.name, {List<X>? pos, Map<String, X?>? named, bool ctorConst = true})
+  Call(this.name, {List<X>? pos, Map<String, X?>? named, bool ctorConst = true, this.hostCall = false})
     : ctorConst = ctorConst && !_neverConstCtors.contains(name),
       pos = pos ?? const [],
       named = {
@@ -837,6 +838,7 @@ class Call extends X {
   final List<X> pos;
   final Map<String, X> named;
   final bool ctorConst;
+  final bool hostCall;
 
   /// Why this css_box widget is one rather than a built-in widget, for the
   /// emit stats (M1); kept by every copy of the call.

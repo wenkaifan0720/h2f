@@ -5816,5 +5816,164 @@ void main() {
         }
       },
     );
+
+    test(
+      'Audit #15 P2 live Flutter test: lowering-time hostCall/hostExpr tags rename styles/tokens receivers and ValueKey.indexValue arguments cleanly',
+      () {
+        Map<String, dynamic> makeHostBody({
+          required String binder,
+          String? owner,
+          required String xRef,
+        }) {
+          final slot = <String, dynamic>{
+            'id': 'slot',
+            'tag': 'div',
+            'style': const {'display': 'block'},
+            'hostSlot': {
+              if (owner != null) 'owner': owner,
+              'role': 'tile',
+              'params': {'x': {'ref': xRef}},
+            },
+          };
+          final tile = <String, dynamic>{
+            'id': 'tile',
+            'tag': 'div',
+            'hostRepeat': {'collection': 'tiles', 'itemVar': binder, 'countExpr': '3'},
+            'style': const {'display': 'block', 'width': '100px', 'height': '24px', 'background-color': 'rgb(1, 2, 3)'},
+            'states': const {
+              'tile:hover': {
+                'style': {'width': '120px', 'background-color': 'rgb(10, 11, 12)'},
+              },
+            },
+            'children': [slot],
+          };
+          final row = <String, dynamic>{
+            'id': 'row',
+            'tag': 'div',
+            'hostRepeat': const {'collection': 'rows', 'countExpr': '2'},
+            'style': const {'display': 'flex', 'column-gap': '1%'},
+            'children': [tile],
+          };
+          return _el(
+            'body',
+            id: 'root',
+            style: const {'display': 'block', 'width': '700px'},
+            kids: [
+              _el(
+                'div',
+                id: 'stack',
+                style: const {'display': 'flex', 'flex-direction': 'column', 'row-gap': '4px'},
+                kids: [row],
+              ),
+            ],
+          );
+        }
+
+        final tmp = Directory.systemTemp.createTempSync('h2f_wave3_audit15_');
+        try {
+          writePackage(
+            [
+              _makePage(
+                makeHostBody(binder: 'styles', owner: 'styles', xRef: 'styles'),
+                id: 'style_receiver',
+                stateIndex: const {'tile:hover': ['tile']},
+              ),
+              _makePage(
+                makeHostBody(binder: 'tokens', owner: 'tokens', xRef: 'tokens'),
+                id: 'token_receiver',
+                stateIndex: const {'tile:hover': ['tile']},
+              ),
+              _makePage(
+                makeHostBody(binder: 'ValueKey', owner: 'ValueKey', xRef: 'ValueKey.indexValue'),
+                id: 'value_key_field',
+                stateIndex: const {'tile:hover': ['tile']},
+              ),
+              _makePage(
+                makeHostBody(binder: 'i', owner: 'i[i]', xRef: 'i'),
+                id: 'direct_index',
+                stateIndex: const {'tile:hover': ['tile']},
+              ),
+            ],
+            tmp.path,
+            name: 'h2f_wave3_audit15',
+            options: const Options(plain: true, states: true, foldRepeats: true, splitStyles: true),
+          );
+
+          final styleFile = File('${tmp.path}/lib/src/style_receiver.dart');
+          expect(styleFile.readAsStringSync(), contains('styles2.tile(context, x: styles2)'));
+          styleFile.writeAsStringSync('''${styleFile.readAsStringSync()}
+
+extension _StyleIntTile on int {
+  Widget tile(BuildContext context, {required int x}) => Text('\$this/\$x');
+}
+''');
+
+          final tokenFile = File('${tmp.path}/lib/src/token_receiver.dart');
+          expect(tokenFile.readAsStringSync(), contains('tokens2.tile(context, x: tokens2)'));
+          tokenFile.writeAsStringSync('''${tokenFile.readAsStringSync()}
+
+extension _TokenIntTile on int {
+  Widget tile(BuildContext context, {required int x}) => Text('\$this/\$x');
+}
+''');
+
+          final vkFile = File('${tmp.path}/lib/src/value_key_field.dart');
+          expect(vkFile.readAsStringSync(), contains('valueKey2.tile(context, x: valueKey2.indexValue)'));
+          vkFile.writeAsStringSync('''${vkFile.readAsStringSync()}
+
+extension _VkVal on int {
+  int get indexValue => this;
+  Widget tile(BuildContext context, {required int x}) => Text('\$this/\$x');
+}
+''');
+
+          final directFile = File('${tmp.path}/lib/src/direct_index.dart');
+          expect(directFile.readAsStringSync(), contains('i2[i2].tile(context, x: i2)'));
+          directFile.writeAsStringSync('''${directFile.readAsStringSync()}
+
+extension _DirectInt on int {
+  int operator [](int idx) => idx;
+  Widget tile(BuildContext context, {required int x}) => Text('\$this/\$x');
+}
+''');
+
+          final pubGet = Process.runSync('flutter', ['pub', 'get'], workingDirectory: tmp.path);
+          expect(pubGet.exitCode, 0, reason: 'flutter pub get failed:\n${pubGet.stdout}\n${pubGet.stderr}');
+
+          final analyzeRes = Process.runSync(
+            'flutter',
+            ['analyze', '--fatal-infos', '--fatal-warnings'],
+            workingDirectory: tmp.path,
+          );
+          expect(analyzeRes.exitCode, 0, reason: 'flutter analyze failed:\n${analyzeRes.stdout}\n${analyzeRes.stderr}');
+
+          final testDir = Directory('${tmp.path}/test')..createSync(recursive: true);
+          File('${testDir.path}/audit15_runtime_test.dart').writeAsStringSync('''
+import 'package:flutter/material.dart';
+import 'package:flutter_test/flutter_test.dart';
+import 'package:h2f_wave3_audit15/h2f_wave3_audit15.dart';
+
+void main() {
+  for (final (name, page) in screens) {
+    testWidgets('Audit #15 \$name renders expected cells', (tester) async {
+      await tester.pumpWidget(MaterialApp(home: Scaffold(body: page)));
+      await tester.pumpAndSettle();
+      expect(
+        tester.widgetList<Text>(find.byType(Text)).map((t) => t.data).toList(),
+        ['0/0', '1/1', '2/2', '0/0', '1/1', '2/2'],
+      );
+      expect(tester.takeException(), isNull);
+    });
+  }
+}
+''');
+
+          final testRes = Process.runSync('flutter', ['test', 'test/audit15_runtime_test.dart'], workingDirectory: tmp.path);
+          expect(testRes.exitCode, 0, reason: 'flutter test failed:\n${testRes.stdout}\n${testRes.stderr}');
+        } finally {
+          if (tmp.existsSync()) tmp.deleteSync(recursive: true);
+        }
+      },
+    );
   });
 }

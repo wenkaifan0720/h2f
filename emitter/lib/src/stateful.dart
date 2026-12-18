@@ -1429,6 +1429,7 @@ extension _LocalStatefulWidgets on Emitter {
                   pos: [for (final p in c.pos) descend(p)],
                   named: {for (final e in c.named.entries) e.key: descend(e.value)},
                   ctorConst: c.ctorConst,
+                  hostCall: c.hostCall,
                 )..why = c.why;
               }
               var base = descend(c.pos[c.pos.length - 2]);
@@ -1474,6 +1475,7 @@ extension _LocalStatefulWidgets on Emitter {
                 pos: [for (final p in c.pos) descend(p)],
                 named: {for (final e in c.named.entries) e.key: descend(e.value)},
                 ctorConst: c.ctorConst,
+                hostCall: c.hostCall,
               )
                 ..why = c.why
                 ..sourceNode = c.sourceNode;
@@ -1590,6 +1592,7 @@ extension _LocalStatefulWidgets on Emitter {
                 pos: [for (final p in c.pos) rewriteGroup(p, curOwner, curMotion, outerHasClick)],
                 named: {for (final e in c.named.entries) e.key: rewriteGroup(e.value, curOwner, curMotion, outerHasClick)},
                 ctorConst: c.ctorConst,
+                hostCall: c.hostCall,
               )..why = c.why;
             }
             for (final k in map.keys) {
@@ -1625,6 +1628,7 @@ extension _LocalStatefulWidgets on Emitter {
               pos: [for (final p in c.pos) rewriteGroup(p, curOwner, curMotion, outerHasClick)],
               named: {for (final e in c.named.entries) e.key: rewriteGroup(e.value, curOwner, curMotion, outerHasClick)},
               ctorConst: c.ctorConst,
+              hostCall: c.hostCall,
             )
               ..why = c.why
               ..sourceNode = c.sourceNode;
@@ -1916,6 +1920,7 @@ extension _LocalStatefulWidgets on Emitter {
               pos: [for (final p in c.pos) cleanupGroupOwners(p)],
               named: {for (final e in c.named.entries) e.key: cleanupGroupOwners(e.value)},
               ctorConst: c.ctorConst,
+              hostCall: c.hostCall,
             )
               ..why = c.why
               ..sourceNode = c.sourceNode;
@@ -2770,7 +2775,7 @@ extension _LocalStatefulWidgets on Emitter {
             named[e.key] = nv;
           }
           if (!diff) return c;
-          final rebuilt = Call(c.name, pos: pos, named: named, ctorConst: c.ctorConst)
+          final rebuilt = Call(c.name, pos: pos, named: named, ctorConst: c.ctorConst, hostCall: c.hostCall)
             ..why = c.why
             ..sourceNode = c.sourceNode;
           loweredByIdentity[c] = rebuilt;
@@ -3192,6 +3197,7 @@ extension _LocalStatefulWidgets on Emitter {
           pos: [for (final p in c.pos) _replaceScopeStates(p, d, condExprForKey)],
           named: {for (final e in c.named.entries) e.key: _replaceScopeStates(e.value, d, condExprForKey)},
           ctorConst: c.ctorConst,
+          hostCall: c.hostCall,
         )
           ..why = c.why
           ..sourceNode = c.sourceNode;
@@ -3372,6 +3378,7 @@ extension _LocalStatefulWidgets on Emitter {
             pos: [for (final p in c.pos) rewriteBody(p)],
             named: {for (final e in c.named.entries) e.key: rewriteBody(e.value)},
             ctorConst: c.ctorConst,
+            hostCall: c.hostCall,
           )
             ..why = c.why
             ..sourceNode = c.sourceNode;
@@ -3432,6 +3439,7 @@ extension _LocalStatefulWidgets on Emitter {
             pos: [for (final p in c.pos) rewriteBody(p)],
             named: named,
             ctorConst: c.ctorConst,
+            hostCall: c.hostCall,
           )
             ..why = c.why
             ..sourceNode = c.sourceNode;
@@ -5562,6 +5570,7 @@ extension _LocalStatefulWidgets on Emitter {
                       e.key: replaceDisInExpr(e.value, ren, activeIdx, curScoped, outerAnimates: outerAnimates),
                   },
                   ctorConst: c.ctorConst,
+                  hostCall: c.hostCall,
                 )..why = c.why;
               case Call c:
                 return Call(
@@ -5572,6 +5581,7 @@ extension _LocalStatefulWidgets on Emitter {
                       e.key: replaceDisInExpr(e.value, ren, activeIdx, curScoped, outerAnimates: outerAnimates),
                   },
                   ctorConst: c.ctorConst,
+                  hostCall: c.hostCall,
                 )
                   ..why = c.why
                   ..sourceNode = c.sourceNode;
@@ -5695,6 +5705,7 @@ extension _LocalStatefulWidgets on Emitter {
                   c.name,
                   named: {for (final e in c.named.entries) e.key: walkBody(e.value, ren, activeIdx, curScoped, hasClick)},
                   ctorConst: c.ctorConst,
+                  hostCall: c.hostCall,
                 )..why = c.why;
               case Call c when (c.name == 'context.state' || c.name == 'context.stateOf') && c.pos.length >= 2 && disOwner != null:
                 final info = inspectExprTiming(c, ren, activeIdx, curScoped);
@@ -5754,6 +5765,7 @@ extension _LocalStatefulWidgets on Emitter {
                     ...extraNamed,
                   },
                   ctorConst: extraNamed.isEmpty ? c.ctorConst : false,
+                  hostCall: c.hostCall,
                 )
                   ..why = c.why
                   ..sourceNode = c.sourceNode;
@@ -5918,6 +5930,7 @@ extension _LocalStatefulWidgets on Emitter {
                   pos: [for (final p in c.pos) dropId(p)],
                   named: {for (final e in c.named.entries) e.key: dropId(e.value)},
                   ctorConst: c.ctorConst,
+                  hostCall: c.hostCall,
                 )
                   ..why = c.why
                   ..sourceNode = c.sourceNode;
@@ -6222,6 +6235,7 @@ extension _LocalStatefulWidgets on Emitter {
                 pos: [for (final p in c.pos) stripCalls(p, curLoop, inlineDrop)],
                 named: nextNamed,
                 ctorConst: c.ctorConst,
+                hostCall: c.hostCall,
               )
                 ..why = c.why
                 ..sourceNode = c.sourceNode;
@@ -6231,6 +6245,7 @@ extension _LocalStatefulWidgets on Emitter {
                 pos: [for (final p in c.pos) stripCalls(p, curLoop, inlineDrop)],
                 named: {for (final e in c.named.entries) e.key: stripCalls(e.value, curLoop, inlineDrop)},
                 ctorConst: c.ctorConst,
+                hostCall: c.hostCall,
               )
                 ..why = c.why
                 ..sourceNode = c.sourceNode;

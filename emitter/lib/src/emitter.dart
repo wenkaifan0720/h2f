@@ -2201,7 +2201,7 @@ class Emitter {
 
   X _hostWidget(HostSlot slot, HostRepeat? repeat) {
     X param(Object? v) => switch (v) {
-      {'ref': final String ref} => Lit(_binding(ref), k: false),
+      {'ref': final String ref} => Lit(_binding(ref), k: false, hostExpr: true),
       String value => Lit.string(value),
       bool() || num() || null => Lit('$v'),
       List values => ListX(values.map(param).toList()),
@@ -2212,14 +2212,14 @@ class Emitter {
     final args = <String, X>{};
     if (repeat != null) {
       final index = _loopIndex(repeat);
-      args['index'] = Lit(index, k: false);
-      if (repeat.itemId case final id?) args['itemId'] = Lit(_binding(id), k: false);
+      args['index'] = Lit(index, k: false, hostExpr: true);
+      if (repeat.itemId case final id?) args['itemId'] = Lit(_binding(id), k: false, hostExpr: true);
       if (repeat.selectionPredicate case final predicate?) {
         final operands = predicate.split('==').map((s) => _binding(s.trim())).toList();
         if (operands.length > 2) throw const FormatException('Invalid host selection');
-        args['selected'] = Lit(operands.join(' == '), k: false);
+        args['selected'] = Lit(operands.join(' == '), k: false, hostExpr: true);
       }
-      if (repeat.measuredBy case final ref?) args['key'] = Lit('${_binding(ref)}[$index]', k: false);
+      if (repeat.measuredBy case final ref?) args['key'] = Lit('${_binding(ref)}[$index]', k: false, hostExpr: true);
     }
     for (final e in slot.params.entries) {
       final name = _binding(e.key, identifier: true);
@@ -2228,15 +2228,21 @@ class Emitter {
       }
       args[name] = param(e.value);
     }
-    if (slot.actionId case final action?) args['onTap'] = Lit(_binding(action), k: false);
-    return Call('$owner${_binding(target)}', pos: [const Lit('context', k: false)], named: args, ctorConst: false);
+    if (slot.actionId case final action?) args['onTap'] = Lit(_binding(action), k: false, hostExpr: true);
+    return Call(
+      '$owner${_binding(target)}',
+      pos: [const Lit('context', k: false)],
+      named: args,
+      ctorConst: false,
+      hostCall: true,
+    );
   }
 
   X _boxOf(Node n, Ctx ctx, {bool frame = false}) {
     stats.elements++;
     if (n.hostSlot case final slot?) return _hostWidget(slot, n.hostRepeat);
     if (n.hostRepeat?.templateRef case final role?) return _hostWidget(HostSlot(role: role), n.hostRepeat);
-    if (n.slotExpr case final expr?) return Lit(expr, k: false);
+    if (n.slotExpr case final expr?) return Lit(expr, k: false, hostExpr: true);
     if (_srOnly(n)) {
       // Read out, not drawn: its text as a label on an empty box of its
       // size, where it is.
@@ -7434,6 +7440,7 @@ class Emitter {
                 pos: [for (final p in c.pos) rewriteMerged(p)],
                 named: {for (final e in c.named.entries) e.key: rewriteMerged(e.value)},
                 ctorConst: c.ctorConst,
+                hostCall: c.hostCall,
               )..why = c.why;
             case Call c when (c.name == 'context.state' || c.name == 'context.stateOf') &&
                 c.pos.length >= 2 &&
@@ -7459,6 +7466,7 @@ class Emitter {
                 pos: [for (final p in c.pos) rewriteMerged(p)],
                 named: {for (final e in c.named.entries) e.key: rewriteMerged(e.value)},
                 ctorConst: c.ctorConst,
+                hostCall: c.hostCall,
               )..why = c.why;
             case MapX m:
               return MapX(m.keys, [for (final i in m.items) rewriteMerged(i)]);
@@ -7576,6 +7584,7 @@ class Emitter {
             pos: [for (final p in c.pos) walk(p, owner)],
             named: {for (final e in c.named.entries) e.key: walk(e.value, owner)},
             ctorConst: c.ctorConst,
+            hostCall: c.hostCall,
           )..why = c.why;
         case Call c when c.name == 'context.stateOf' && owner != null && c.pos.length == 3 && c.pos[0] is Lit:
           final holderCode = (c.pos[0] as Lit).code;
@@ -7636,6 +7645,7 @@ class Emitter {
             pos: [for (final p in c.pos) walk(p, owner)],
             named: {for (final e in c.named.entries) e.key: walk(e.value, owner)},
             ctorConst: c.ctorConst,
+            hostCall: c.hostCall,
           )..why = c.why;
         case Call c:
           return Call(
@@ -7643,6 +7653,7 @@ class Emitter {
             pos: [for (final p in c.pos) walk(p, owner)],
             named: {for (final e in c.named.entries) e.key: walk(e.value, owner)},
             ctorConst: c.ctorConst,
+            hostCall: c.hostCall,
           )..why = c.why;
         case MapX m:
           return MapX(m.keys, [for (final i in m.items) walk(i, owner)]);
@@ -7921,6 +7932,7 @@ class Emitter {
               pos: [for (final p in c.pos) pruneUnmounted(p)],
               named: {for (final e in c.named.entries) e.key: pruneUnmounted(e.value)},
               ctorConst: c.ctorConst,
+              hostCall: c.hostCall,
             )..why = c.why;
           case MapX m:
             return MapX(m.keys, [for (final i in m.items) pruneUnmounted(i)]);
@@ -8191,6 +8203,7 @@ class Emitter {
                   e.key: pruneOwnScope(e.value, producible, activeToggle: activeToggle),
               },
               ctorConst: c.ctorConst,
+              hostCall: c.hostCall,
             )..why = c.why;
             if (rebuilt.name == 'MouseRegion' &&
                 rebuilt.pos.isEmpty &&
@@ -8445,6 +8458,7 @@ class Emitter {
               pos: [for (final p in c.pos) cleanLocalOwners(p)],
               named: {for (final e in c.named.entries) e.key: cleanLocalOwners(e.value)},
               ctorConst: c.ctorConst,
+              hostCall: c.hostCall,
             )..why = c.why;
           case MapX m:
             return MapX(m.keys, [for (final i in m.items) cleanLocalOwners(i)]);
@@ -8987,6 +9001,7 @@ class Emitter {
                   pos: [for (final p in c.pos) rewriteSubtree(p, toggleOwner, groupSlotByOwner)],
                   named: {for (final e in c.named.entries) e.key: rewriteSubtree(e.value, toggleOwner, groupSlotByOwner)},
                   ctorConst: c.ctorConst,
+                  hostCall: c.hostCall,
                 )..why = c.why;
               case MapX m:
                 return MapX(m.keys, [for (final i in m.items) rewriteSubtree(i, toggleOwner, groupSlotByOwner)]);
@@ -10229,6 +10244,7 @@ class Emitter {
             pos: [for (final p in c.pos) walk(p, lo, hi, dark)],
             named: named,
             ctorConst: c.ctorConst,
+            hostCall: c.hostCall,
           )..why = c.why;
           final pruned = _pruneIdentity(rebuilt);
           if (pruned is Call) {
@@ -11255,6 +11271,7 @@ class Emitter {
           ],
           named: named,
           ctorConst: b.ctorConst,
+          hostCall: b.hostCall || calls.any((c) => c.hostCall),
         )..why = b.why ?? calls.map((c) => c.why).nonNulls.firstOrNull;
       case MapX b when xs.every((x) => x is MapX && _sameStrings(x.keys, b.keys)):
         final maps = xs.cast<MapX>();
@@ -12236,7 +12253,7 @@ class Emitter {
         if (x case final ForX f) {
           if (f.countExpr == null && f.count == null) return f;
           final binder = f.countExpr != null ? f.binder : 'i';
-          final keyExpr = Call('ValueKey', pos: [Lit("('k$doc', $binder)", k: false)], ctorConst: true);
+          final keyExpr = Call('ValueKey', pos: [Lit("('k$doc', $binder)", k: false, hostExpr: true)], ctorConst: true);
           return f.withParts(f.data, attachKeyToWidget(f.body, keyExpr));
         }
         final keyExpr = Call('ValueKey', pos: [Lit("'k$doc'")], ctorConst: true);
@@ -12889,11 +12906,16 @@ class Emitter {
     if (_sameIds != null) return _sameId(a) == _sameId(b);
     switch ((a, b)) {
       case (Lit x, Lit y):
-        return x.code == y.code && x.k == y.k;
+        return x.code == y.code && x.k == y.k && x.hostExpr == y.hostExpr;
       case (Tok x, Tok y):
         return x.key == y.key;
       case (Call x, Call y):
-        if (x.name != y.name || x.ctorConst != y.ctorConst || x.pos.length != y.pos.length) return false;
+        if (x.name != y.name ||
+            x.ctorConst != y.ctorConst ||
+            x.hostCall != y.hostCall ||
+            x.pos.length != y.pos.length) {
+          return false;
+        }
         for (var i = 0; i < x.pos.length; i++) {
           if (!_same(x.pos[i], y.pos[i])) return false;
         }
@@ -12983,7 +13005,7 @@ class Emitter {
     String ids(Iterable<X> xs) => xs.map(id).join(',');
     String refFlags(Ref r) => exact ? '${s(r.hint)}:${r.forced}:${r.extractable}:${r.pinned}:' : '';
     return switch (x) {
-      Lit l => 'L${l.k ? 1 : 0}${s(l.code)}',
+      Lit l => 'L${l.k ? 1 : 0}${l.hostExpr ? 1 : 0}${s(l.code)}',
       Tok t when exact => 'T${s(t.kind)}${s(t.use)}${id(t.value)}',
       Tok t => 'T${s(t.key)}',
       MapX m when exact => 'M${m.keys.map(s).join()}:${ids(m.items)}',
@@ -12991,7 +13013,7 @@ class Emitter {
       ListX l =>
         'A${l.flexOrder == null ? '' : '#${l.flexOrder!.map((o) => '${o.$1}:${o.$2}').join(',')}'}${ids(l.items)}',
       Call c =>
-        'C${s(c.name)}${c.ctorConst ? 1 : 0}(${ids(c.pos)})'
+        'C${s(c.name)}${c.ctorConst ? 1 : 0}${c.hostCall ? 1 : 0}(${ids(c.pos)})'
             '${(exact ? c.named.keys : ([...c.named.keys]..sort())).map((k) => '${s(k)}=${switch (c.named[k]) {
               final v? => id(v),
               null => -1,

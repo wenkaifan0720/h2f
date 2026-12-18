@@ -763,15 +763,6 @@ extension _PureStates on Emitter {
           (c >= 65 && c <= 90) || (c >= 97 && c <= 122) || c == 95 || c == 36;
       bool isIdentPart(int c) => isIdentStart(c) || (c >= 48 && c <= 57);
 
-      const contextExtensionMembers = <String>{
-        'stateOf',
-        'state',
-        'isOn',
-        'isDark',
-        'bp',
-        'width',
-        'keyframes',
-      };
       const intMembers = <String>{
         'abs',
         'bitLength',
@@ -810,12 +801,11 @@ extension _PureStates on Emitter {
       };
       final contextOfRx = RegExp(r'\.(?:of|sizeOf|maybeOf)\s*$');
 
-      String renameCode(String code, String oldId, String newId, {required bool isIndexed}) {
+      String renameCode(String code, String oldId, String newId) {
         if (!code.contains(oldId)) return code;
         final out = StringBuffer();
         var i = 0;
         final n = code.length;
-        final isUppercaseOld = oldId.isNotEmpty && oldId.codeUnitAt(0) >= 65 && oldId.codeUnitAt(0) <= 90;
         int prevNonSpaceIdx(int pos) {
           var p = pos - 1;
           while (p >= 0 && (code.codeUnitAt(p) == 32 || code.codeUnitAt(p) == 9 || code.codeUnitAt(p) == 10 || code.codeUnitAt(p) == 13)) {
@@ -891,7 +881,7 @@ extension _PureStates on Emitter {
                   }
                   final inner = code.substring(i + 2, j - (depth == 0 ? 1 : 0));
                   out.write(r'${');
-                  out.write(renameCode(inner, oldId, newId, isIndexed: isIndexed));
+                  out.write(renameCode(inner, oldId, newId));
                   if (depth == 0) out.write('}');
                   i = j;
                   continue;
@@ -943,16 +933,14 @@ extension _PureStates on Emitter {
                           code.codeUnitAt(prev) == 44));
               final isCallTarget = next < n && code.codeUnitAt(next) == 40;
               final dotMember = next < n && code.codeUnitAt(next) == 46 ? dottedMemberAfter(next) : null;
-              final isContextExt = oldId == 'context' && dotMember != null && contextExtensionMembers.contains(dotMember);
+              final isContextMember = oldId == 'context' && dotMember != null && !intMembers.contains(dotMember);
               final isContextOfArg =
                   oldId == 'context' &&
                   prev >= 0 &&
                   code.codeUnitAt(prev) == 40 &&
                   contextOfRx.hasMatch(code.substring(0, prev));
-              final isTypeStaticAccess =
-                  isIndexed && isUppercaseOld && dotMember != null && !intMembers.contains(dotMember);
               out.write(
-                !isProp && !isLabel && !isCallTarget && !isContextExt && !isContextOfArg && !isTypeStaticAccess
+                !isProp && !isLabel && !isCallTarget && !isContextMember && !isContextOfArg
                     ? newId
                     : ident,
               );
@@ -1001,43 +989,22 @@ extension _PureStates on Emitter {
               return memo[s] = res;
             case Call c:
               var changed = false;
-              const frameworkContextCalls = <String>{
-                'context.stateOf',
-                'context.state',
-                'context.isOn',
-                'context.keyframes',
-                'context.bp',
-              };
-              final isHostCall =
-                  c.pos.length == 1 &&
-                  c.pos[0] is Lit &&
-                  (c.pos[0] as Lit).code == 'context' &&
-                  !frameworkContextCalls.contains(c.name) &&
-                  (c.name.contains('[') || (!c.name.startsWith('styles.') && !c.name.startsWith('tokens.')));
               var nextName = c.name;
-              if (isHostCall && (c.name.contains('[') || c.name.contains('.'))) {
+              if (c.hostCall) {
                 nextName = c.name.replaceAllMapped(
                   RegExp(r'\[\s*([a-zA-Z_]\w*)\s*\]'),
                   (m) => m[1] == oldId ? '[$newId]' : m[0]!,
                 );
                 if (oldId != 'context' &&
-                    (nextName.startsWith('$oldId.') || nextName.startsWith('$oldId['))) {
+                    (nextName == oldId || nextName.startsWith('$oldId.') || nextName.startsWith('$oldId['))) {
                   nextName = '$newId${nextName.substring(oldId.length)}';
                 }
                 if (nextName != c.name) changed = true;
               }
-              final skipContextPos =
-                  isHostCall ||
-                  (oldId == 'context' &&
-                      (c.name.endsWith('.of') ||
-                          c.name.endsWith('.sizeOf') ||
-                          c.name.endsWith('.maybeOf') ||
-                          c.name.startsWith('styles.') ||
-                          c.name.startsWith('tokens.')));
               final pos = [
                 for (final p in c.pos)
                   () {
-                    if (skipContextPos && p is Lit && p.code == 'context') return p;
+                    if (c.hostCall && p is Lit && !p.hostExpr) return p;
                     final np = visit(p);
                     if (!identical(np, p)) changed = true;
                     return np;
@@ -1057,7 +1024,7 @@ extension _PureStates on Emitter {
                 named[e.key] = nv;
               }
               return memo[c] = changed
-                  ? (Call(nextName, pos: pos, named: named, ctorConst: c.ctorConst)
+                  ? (Call(nextName, pos: pos, named: named, ctorConst: c.ctorConst, hostCall: c.hostCall)
                       ..why = c.why
                       ..sourceNode = c.sourceNode)
                   : c;
@@ -1108,9 +1075,7 @@ extension _PureStates on Emitter {
               return memo[f] = identical(nb, f.body) ? f : Fn(f.params, nb);
             case Then t:
               final nt = visit(t.target);
-              final ns = isIndexed && (oldId == 'width' || oldId == 'context')
-                  ? t.suffix
-                  : renameCode(t.suffix, oldId, newId, isIndexed: isIndexed);
+              final ns = isIndexed ? t.suffix : renameCode(t.suffix, oldId, newId);
               return memo[t] = identical(nt, t.target) && ns == t.suffix ? t : Then(nt, ns);
             case Pick p:
               var changed = false;
@@ -1128,7 +1093,7 @@ extension _PureStates on Emitter {
               return memo[c] = identical(ni, c.item) ? c : Cond(c.test, ni);
             case ForX f:
               final nd = f.data == null ? null : visit(f.data!);
-              final nextCount = f.countExpr == null ? null : renameCode(f.countExpr!, oldId, newId, isIndexed: isIndexed);
+              final nextCount = f.countExpr == null ? null : renameCode(f.countExpr!, oldId, newId);
               final curB = f.countExpr != null ? f.binder : (f.count != null ? 'i' : f.binder);
               final nb = curB == oldId ? f.body : visit(f.body);
               if (identical(nd, f.data) && nextCount == f.countExpr && identical(nb, f.body)) {
@@ -1151,15 +1116,15 @@ extension _PureStates on Emitter {
               ];
               return memo[r] = changed ? RecordX(fields) : r;
             case Lit l:
-              if (l.k) return l;
-              final nc = renameCode(l.code, oldId, newId, isIndexed: isIndexed);
-              return nc == l.code ? l : Lit(nc, k: false);
+              if (l.k || (isIndexed && !l.hostExpr)) return l;
+              final nc = renameCode(l.code, oldId, newId);
+              return nc == l.code ? l : Lit(nc, k: false, hostExpr: l.hostExpr);
             case Param p:
               if (isIndexed) return p;
               if (p.name.startsWith('context.') || p.name.startsWith('styles.') || p.name.startsWith('tokens.')) {
                 return p;
               }
-              final nn = renameCode(p.name, oldId, newId, isIndexed: false);
+              final nn = renameCode(p.name, oldId, newId);
               return nn == p.name ? p : Param(nn);
             case Tap _ || Tok _:
               return x;
@@ -1274,7 +1239,7 @@ extension _PureStates on Emitter {
                 named[e.key] = nv;
               }
               return changed
-                  ? (Call(c.name, pos: pos, named: named, ctorConst: c.ctorConst)
+                  ? (Call(c.name, pos: pos, named: named, ctorConst: c.ctorConst, hostCall: c.hostCall)
                       ..why = c.why
                       ..sourceNode = c.sourceNode)
                   : c;

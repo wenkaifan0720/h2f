@@ -1319,7 +1319,7 @@ class _StyleSheet {
       );
     }
 
-    return Call(c.name, pos: newPos, named: newNamed, ctorConst: c.ctorConst)
+    return Call(c.name, pos: newPos, named: newNamed, ctorConst: c.ctorConst, hostCall: c.hostCall)
       ..why = c.why
       ..sourceNode = c.sourceNode;
   }

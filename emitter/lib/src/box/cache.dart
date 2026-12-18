@@ -695,7 +695,11 @@ X _mapChildren(X x, X Function(X) visit) {
     case Call c:
       final pos = c.pos.map(child).toList();
       final named = c.named.map((k, v) => MapEntry(k, child(v)));
-      return changed ? (Call(c.name, pos: pos, named: named, ctorConst: c.ctorConst)..why = c.why..sourceNode = c.sourceNode) : c;
+      return changed
+          ? (Call(c.name, pos: pos, named: named, ctorConst: c.ctorConst, hostCall: c.hostCall)
+              ..why = c.why
+              ..sourceNode = c.sourceNode)
+          : c;
     case ListX l:
       final items = l.items.map(child).toList();
       return !changed
