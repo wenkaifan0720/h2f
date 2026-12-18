@@ -1088,6 +1088,14 @@ extension _Inline on Emitter {
     return null;
   }
 
+  double _trak(Map<String, String> t, double size) {
+    if (t['_no-trak'] == '1') return 0.0;
+    return switch (_face(t)) {
+      final face? => fontTracking(face.file, size),
+      null => 0.0,
+    };
+  }
+
   /// When [fontSize] is fluid (`clamp(..., vw, ...)`) and `letter-spacing` was
   /// written in `em` (which the reader resolves to px per band), detect the
   /// constant `letter-spacing / font-size` ratio across [node]'s responsive
@@ -1179,6 +1187,8 @@ extension _Inline on Emitter {
     }
     final lsRaw = t['letter-spacing'];
     final ls = lsRaw == null || lsRaw == 'normal' ? null : px(lsRaw);
+    final trak = _trak(t, size);
+    final totalLs = (ls ?? 0.0) + trak;
     final fluidLsRatio = (fluidFsX != null && ls != null && ls != 0) ? _fluidLetterSpacingRatio(node, size, ls) : null;
     final variant = [
       t['font-variant-numeric'],
@@ -1221,11 +1231,14 @@ extension _Inline on Emitter {
         'fontSize': fluidFsX ?? nx(size),
         'fontWeight': step == 400 ? null : Lit('FontWeight.w$step'),
         'fontStyle': italic ? const Lit('FontStyle.italic') : null,
-        'letterSpacing': ls == null || ls == 0
-            ? null
-            : (fluidLsRatio != null && fluidFsX != null
+        'letterSpacing': (fluidLsRatio != null && fluidFsX != null)
+            ? (trak.abs() < 1e-4
                   ? Lit('(${fluidFsX.render(false)} * ${fmt(fluidLsRatio)})', k: false)
-                  : nx(ls)),
+                  : Lit(
+                      '(${fluidFsX.render(false)} * ${fmt(fluidLsRatio)} ${trak >= 0 ? '+' : '-'} ${fmt(trak.abs())})',
+                      k: false,
+                    ))
+            : (totalLs.abs() < 1e-4 ? null : nx(double.parse(totalLs.toStringAsFixed(4)))),
         'decoration': dec.line,
         'decorationColor': dec.color,
         'decorationStyle': dec.style,

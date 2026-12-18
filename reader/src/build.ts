@@ -2867,6 +2867,9 @@ function fontFamilies(cs: Style) {
     if (lower === "serif") return { name: locale.serif, unknown: false };
     if (lower === "sans-serif" && locale !== LATIN_FACES) return { name: locale.standard, unknown: false };
     if (lower === "monospace") return { name: locale.mono, unknown: false };
+    // cascade.ts rewrites unquoted BlinkMacSystemFont to '"system-ui"' to match
+    // Chrome's getComputedStyle() string; still treat it as the macOS system-ui face.
+    if (lower === '"system-ui"') return { name: "system-ui", unknown: true };
     const mapped = Object.hasOwn(GENERIC_FACE, lower) ? GENERIC_FACE[lower] : undefined;
     return { name: mapped ?? name, unknown: mapped === null };
   });

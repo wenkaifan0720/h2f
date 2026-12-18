@@ -1,5 +1,6 @@
 import 'dart:convert';
 import 'dart:io';
+import 'dart:typed_data';
 
 import 'package:h2f/h2f.dart';
 import 'package:h2f/src/css/length.dart';
@@ -519,5 +520,151 @@ export default function Home(_p: SettingsProps) { return <Tile />; }
     final dart = (Emitter(page, Tokens())..lower()).render();
     expect(dart, contains('.all(.circular(9999))'));
     expect(dart, isNot(contains('Infinity')));
+  });
+
+  test('AAT trak table applies CoreText tracking additively to letterSpacing without disabling ligatures', () {
+    // Minimal valid SFNT binary with `head` (upem = 2048) and AAT `trak`
+    // (track 0.0: 15pt -> -32 FUnits, 32pt -> +26 FUnits, matching SFNS.ttf).
+    Uint8List makeTrackedFont() {
+      const headOff = 12 + 2 * 16; // 44
+      const headLen = 54;
+      const trakOff = 100;
+      const trakLen = 40;
+      final b = ByteData(trakOff + trakLen);
+      b.setUint32(0, 0x00010000);
+      b.setUint16(4, 2); // 2 tables: head, trak
+      b.setUint32(12, 0x68656164); // 'head'
+      b.setUint32(20, headOff);
+      b.setUint32(24, headLen);
+      b.setUint32(28, 0x7472616B); // 'trak'
+      b.setUint32(36, trakOff);
+      b.setUint32(40, trakLen);
+      b.setUint16(headOff + 18, 2048); // head.unitsPerEm
+      b.setUint32(trakOff, 0x00010000); // version 1.0
+      b.setUint16(trakOff + 4, 0); // format 0
+      b.setUint16(trakOff + 6, 12); // horizOffset
+      b.setUint16(trakOff + 12, 1); // nTracks
+      b.setUint16(trakOff + 14, 2); // nSizes
+      b.setUint32(trakOff + 16, 28); // sizeTableOffset
+      b.setInt32(trakOff + 20, 0); // track 0.0
+      b.setUint16(trakOff + 26, 36); // valueOffset
+      b.setInt32(trakOff + 28, 15 * 65536);
+      b.setInt32(trakOff + 32, 32 * 65536);
+      b.setInt16(trakOff + 36, -32);
+      b.setInt16(trakOff + 38, 26);
+      return b.buffer.asUint8List();
+    }
+
+    final tmp = Directory.systemTemp.createTempSync('h2f_aat_trak_');
+    try {
+      final fontFile = File('${tmp.path}/tracked_mock.ttf')..writeAsBytesSync(makeTrackedFont());
+      final page = Page.fromJson({
+        'viewport': {'width': 390, 'height': 844},
+        'fonts': [
+          {'family': '.SF NS', 'file': fontFile.path, 'weight': '400', 'style': 'normal'},
+        ],
+        'root': {
+          'id': 'e0',
+          'tag': 'div',
+          'attrs': <String, String>{},
+          'style': {'display': 'block'},
+          'children': [
+            {
+              'id': 'body_copy',
+              'tag': 'p',
+              'attrs': <String, String>{},
+              'style': {'display': 'block'},
+              'text': {'font-family': '".SF NS"', 'font-size': '15px', 'font-weight': '400'},
+              'children': [
+                {'text': 'Body copy'},
+              ],
+            },
+            {
+              'id': 'hero_num',
+              'tag': 'h1',
+              'attrs': <String, String>{},
+              'style': {'display': 'block'},
+              'text': {
+                'font-family': '".SF NS"',
+                'font-size': '32px',
+                'font-weight': '600',
+                'letter-spacing': '-1.6px',
+              },
+              'children': [
+                {'text': r'$12,846,291.40'},
+              ],
+            },
+          ],
+        },
+      }, id: 'aat_trak');
+
+      final dart = (Emitter(page, Tokens())..lower()).render();
+      // 15px: -32 / 2048 * 15 = -0.2344px, without disabling ligatures.
+      expect(dart, contains('letterSpacing: -0.2344'));
+      // 32px: -1.6 + (26 / 2048 * 32 = +0.40625) = -1.1938px.
+      expect(dart, contains('letterSpacing: -1.1938'));
+      expect(dart, isNot(contains("FontFeature('liga', 0),],), child: SingleChildScrollView")));
+    } finally {
+      tmp.deleteSync(recursive: true);
+    }
+  });
+
+  test('BlinkMacSystemFont and system-ui load .SF NS ahead of later bundled fallback families on macOS', () {
+    if (!File('/System/Library/Fonts/SFNS.ttf').existsSync()) return;
+    final tmp = Directory.systemTemp.createTempSync('h2f_sysui_prio_');
+    try {
+      final fallbackFile = File('${tmp.path}/Fallback.ttf')..writeAsBytesSync(List.filled(64, 7));
+      final page = Page.fromJson({
+        'viewport': {'width': 390, 'height': 844},
+        'fonts': [
+          {'family': 'Helvetica Neue', 'file': fallbackFile.path, 'weight': '400', 'style': 'normal'},
+        ],
+        'root': {
+          'id': 'e0',
+          'tag': 'div',
+          'attrs': <String, String>{},
+          'style': {'display': 'block'},
+          'children': [
+            {
+              'id': 'e1',
+              'tag': 'p',
+              'attrs': <String, String>{},
+              'style': {'display': 'block'},
+              'text': {
+                'font-family': '-apple-system, BlinkMacSystemFont, "Helvetica Neue", sans-serif',
+                'font-size': '16px',
+                'font-weight': '500',
+              },
+              'children': [
+                {'text': 'Treasury'},
+              ],
+            },
+            {
+              'id': 'e2',
+              'tag': 'p',
+              'attrs': <String, String>{},
+              'style': {'display': 'block'},
+              'text': {
+                'font-family': 'Inter, system-ui, sans-serif',
+                'font-size': '13px',
+                'font-weight': '600',
+              },
+              'children': [
+                {'text': 'Pulse'},
+              ],
+            },
+          ],
+        },
+      }, id: 'sysui_prio');
+
+      expect(page.fonts.any((f) => f.loadFamily == '.SF NS'), isTrue);
+      final dart = (Emitter(page, Tokens())..lower()).render();
+      expect(dart, contains("fontFamily: '.SF NS'"));
+      expect(dart, isNot(contains("fontFamily: 'Inter'")));
+      expect(dart, isNot(contains("fontFamily: '-apple-system'")));
+      expect(dart, isNot(contains("fontFamily: 'system-ui'")));
+    } finally {
+      tmp.deleteSync(recursive: true);
+    }
   });
 }

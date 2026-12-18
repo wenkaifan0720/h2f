@@ -532,11 +532,13 @@ extension _Text on Emitter {
     // break-control characters (U+200B, U+2060), distorting line widths by
     // `letterSpacing` per control char (e.g. negative tracking preventing exact
     // wraps). Isolate those control chars into letterSpacing: 0 spans.
+    bool hasEffectiveTracking(Map<String, String> style) =>
+        ((px(style['letter-spacing']) ?? 0) + _trak(style, px(style['font-size']) ?? 16)).abs() >= 1e-4;
     if (out.any(
       (p) =>
           p.$3 == null &&
           p.$4 == null &&
-          (px(p.$2['letter-spacing']) ?? 0) != 0 &&
+          hasEffectiveTracking(p.$2) &&
           (p.$1.contains(_zwsp) || p.$1.contains(_wordJoiner)),
     )) {
       final splitOut = <(String, Map<String, String>, double?, X?)>[];
@@ -544,12 +546,14 @@ extension _Text on Emitter {
         final (s, style, gap, widget) = p;
         if (gap != null ||
             widget != null ||
-            (px(style['letter-spacing']) ?? 0) == 0 ||
+            !hasEffectiveTracking(style) ||
             (!s.contains(_zwsp) && !s.contains(_wordJoiner))) {
           splitOut.add(p);
           continue;
         }
-        final zeroTrackStyle = Map<String, String>.of(style)..['letter-spacing'] = '0px';
+        final zeroTrackStyle = Map<String, String>.of(style)
+          ..['letter-spacing'] = '0px'
+          ..['_no-trak'] = '1';
         if (styleNodes[style] case final sn?) styleNodes[zeroTrackStyle] = sn;
         var last = 0;
         for (final m in _breakControlChars.allMatches(s)) {
