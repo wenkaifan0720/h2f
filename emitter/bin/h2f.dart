@@ -574,9 +574,10 @@ Future<({List<_InputJob> jobs, List<String> extraCss})?> _discoverInputs(
           if (eType == FileSystemEntityType.directory) {
             if (_alwaysSkipDirs.contains(base) || _buildSkipDirs.contains(base)) continue;
             final subReal = _canonicalPath(e.path);
+            // Skip symlinked directories escaping the scanned directory or site root
+            // without walking into them or reading outside files.
             if (!_isInsideDir(subReal, dirReal) || !_isInsideDir(subReal, confineRoot)) {
-              confinementError = '${e.path}: resolves outside $confineRoot';
-              return;
+              continue;
             }
             subDirs.add(Directory(subReal));
           } else if (eType == FileSystemEntityType.file &&
@@ -588,6 +589,10 @@ Future<({List<_InputJob> jobs, List<String> extraCss})?> _discoverInputs(
               confinementError = '${e.path}: resolves outside $confineRoot';
               return;
             }
+            // Enforce extension filtering against the canonical target too so an
+            // in-root symlink like `fallback.html -> client.tsx` is skipped under --html-only.
+            if (htmlOnly && !_htmlExt.hasMatch(fileReal)) continue;
+            if (!htmlOnly && !_htmlExt.hasMatch(fileReal) && !_jsxExt.hasMatch(fileReal)) continue;
             htmlHere.add(File(fileReal));
           }
         }

@@ -46,6 +46,7 @@ export type ComponentDeclInfo = {
 
 export type ValidatedImport =
   | { kind: "css"; source: string }
+  | { kind: "reexport"; source: string }
   | {
       kind: "module";
       source: string;
@@ -498,6 +499,9 @@ export function parseAndValidateJsx(source: string, filePath: string): Validated
       }
       case "JSXElement": {
         const openingName = expr.openingElement?.name;
+        const isIntrinsic =
+          (openingName?.type === "JSXIdentifier" && !/^[A-Z]/.test(openingName.name)) ||
+          openingName?.type === "JSXNamespacedName";
         if (openingName?.type === "JSXIdentifier" && !/^[A-Z]/.test(openingName.name)) {
           if (FORBIDDEN_INTRINSIC_TAGS.has(openingName.name.toLowerCase())) {
             fail(filePath, openingName, "FORBIDDEN_EXPRESSION", `active HTML element <${openingName.name}> is not allowed in Pure UI-JSX`);
@@ -517,11 +521,11 @@ export function parseAndValidateJsx(source: string, filePath: string): Validated
               fail(filePath, attr, "FORBIDDEN_EXPRESSION", `"dangerouslySetInnerHTML" is not allowed in Pure UI-JSX`);
             }
             const isEventProp = EVENT_PROP_RX.test(attrName);
-            if (!isEventProp && /^on[a-z]/i.test(attrName)) {
+            if (isIntrinsic && !isEventProp && /^on[a-z]/i.test(attrName)) {
               fail(filePath, attr, "FORBIDDEN_EXPRESSION", `raw HTML event attribute "${attrName}" is not allowed in Pure UI-JSX`);
             }
             if (!attr.value || attr.value.type === "StringLiteral") {
-              if (isEventProp && attr.value?.type === "StringLiteral") {
+              if (isIntrinsic && isEventProp && attr.value?.type === "StringLiteral") {
                 fail(filePath, attr, "FORBIDDEN_EXPRESSION", `event prop "${attrName}" cannot be a raw string in Pure UI-JSX`);
               }
             } else if (attr.value.type === "JSXExpressionContainer") {
@@ -677,6 +681,9 @@ export function parseAndValidateJsx(source: string, filePath: string): Validated
           if (!isRelativeImport(src)) {
             fail(filePath, stmt.source, "FORBIDDEN_IMPORT", `re-exporting from external package "${src}" is not allowed in Pure UI-JSX`);
           }
+          if (!isCssImport(src)) {
+            imports.push({ kind: "reexport", source: src });
+          }
           break;
         }
         const decl = stmt.declaration;
@@ -728,6 +735,9 @@ export function parseAndValidateJsx(source: string, filePath: string): Validated
         const src: string = stmt.source?.value ?? "";
         if (!isRelativeImport(src)) {
           fail(filePath, stmt.source, "FORBIDDEN_IMPORT", `re-exporting from external package "${src}" is not allowed in Pure UI-JSX`);
+        }
+        if (!isCssImport(src)) {
+          imports.push({ kind: "reexport", source: src });
         }
         break;
       }

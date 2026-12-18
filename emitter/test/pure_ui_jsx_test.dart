@@ -254,6 +254,7 @@ export default function TypeAndTap({ onGo }: { onGo?: () => void }) {
       <span className="text-lg">Large line</span>
       <span className="text-2xl">Hero line</span>
       <p className="text-base">Before <span onClick={onGo}>Click</span> after</p>
+      <div className="text-base"><span onClick={onGo}>SoleClick</span></div>
       <Wrap><b>Forwarded</b></Wrap>
       <div aria-hidden={true}>Decorative</div>
     </div>
@@ -309,6 +310,16 @@ void main() {
     expect(paraFinder, findsOneWidget);
     final paraRect = tester.getRect(paraFinder);
     expect(clickRect.width, lessThan(paraRect.width));
+
+    // Sole clickable span inside a full-width 390px div must ALSO stay content-sized,
+    // NOT stretching its GestureDetector across the full 390px block width.
+    final soleFinder = find.text('SoleClick');
+    expect(soleFinder, findsOneWidget);
+    final soleGd = find.ancestor(of: soleFinder, matching: find.byType(GestureDetector));
+    expect(soleGd, findsOneWidget);
+    final soleRect = tester.getRect(soleGd);
+    expect(soleRect.width, lessThan(180.0), reason: 'sole clickable span detector stretched to \${soleRect.width}px');
+    expect(soleRect.contains(Offset(340, soleRect.center.dy)), isFalse);
 
     // Forwarded children render visibly (non-zero height) and ExcludeSemantics wraps aria-hidden.
     expect(find.text('Forwarded'), findsOneWidget);
@@ -395,12 +406,17 @@ export default function Home(_p: SettingsProps) { return <Tile />; }
       expect(cycRes.exitCode, isNot(0));
       expect(cycRes.stderr.toString(), contains('circular JSX module import'));
 
-      // 4) P2.5: mixed HTML + stateful React directory fails by default, succeeds with --html-only.
+      // 4) P2.5: mixed HTML + stateful React directory (plus in-root fallback.html -> app.tsx symlink
+      //    and unrelated external assets symlink) fails by default, succeeds with --html-only.
       final mixDir = Directory('${tmp.path}/mix_site')..createSync();
+      final outsideAssets = Directory('${tmp.path}/outside_assets')..createSync();
+      File('${outsideAssets.path}/logo.txt').writeAsStringSync('outside');
       File('${mixDir.path}/index.html').writeAsStringSync('<!doctype html><html><body><div>Static</div></body></html>');
       File('${mixDir.path}/app.tsx').writeAsStringSync(
         'import { useState } from "react"; export default function App() { const [n] = useState(0); return <div>{n}</div>; }',
       );
+      Link('${mixDir.path}/fallback.html').createSync('${mixDir.path}/app.tsx');
+      Link('${mixDir.path}/assets').createSync(outsideAssets.path);
       final mixFail = await Process.run(
         Platform.resolvedExecutable,
         ['run', 'bin/h2f.dart', 'convert', mixDir.path, '-o', '${tmp.path}/out_mix_fail'],

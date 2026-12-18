@@ -675,4 +675,178 @@ describe("Pure UI-JSX security, budgets, CSS cascade, and semantics regressions"
     expect(hdr.text.color).toBe("rgb(0, 0, 255)");
     expect(hdr.style["background-color"]).toBe("rgb(0, 128, 0)");
   });
+
+  test("re-audit P0.2: meters discarded null-leaf DAGs, array-to-string coercion, and replaceAll substitution tokens", () => {
+    // Discarded null-leaf DAG (4,096 leaves) must trip budget before traversing all leaves.
+    expect(() =>
+      lowerJsxSource(
+        `
+        const a0 = [null];
+        const a1 = [a0, a0]; const a2 = [a1, a1]; const a3 = [a2, a2]; const a4 = [a3, a3];
+        const a5 = [a4, a4]; const a6 = [a5, a5]; const a7 = [a6, a6]; const a8 = [a7, a7];
+        const a9 = [a8, a8]; const a10 = [a9, a9]; const a11 = [a10, a10]; const a12 = [a11, a11];
+        export default () => <div>{a12}</div>;
+        `,
+        "/tmp/null_dag.tsx",
+        { tailwind: false, limits: { maxSteps: 64, maxArrayItems: 32, maxNodes: 10 } },
+      ),
+    ).toThrow(/virtual node budget exceeded/);
+
+    // Array-to-string doubling via `+`, template literal, and `String()` must fail under 256-char budget.
+    for (const expr of ["(a8 + a8).length", "`${a8}${a8}`.length", "String(a8).length", "[a8, a8].join(',').length"]) {
+      expect(() =>
+        lowerJsxSource(
+          `
+          const a0 = ["x"];
+          const a1 = [a0, a0]; const a2 = [a1, a1]; const a3 = [a2, a2]; const a4 = [a3, a3];
+          const a5 = [a4, a4]; const a6 = [a5, a5]; const a7 = [a6, a6]; const a8 = [a7, a7];
+          export default () => <div>{${expr}}</div>;
+          `,
+          "/tmp/arr_str.tsx",
+          { tailwind: false, limits: { maxStringBytes: 256 } },
+        ),
+      ).toThrow(/string\/HTML output budget exceeded/);
+    }
+
+    // replaceAll("$'") quadratic substitution expansion must trip budget before allocating 2,016 chars.
+    expect(() =>
+      lowerJsxSource(
+        `export default () => <div>{"x".padEnd(64, "x").replaceAll("x", "$'")}</div>;`,
+        "/tmp/repl_bomb.tsx",
+        { tailwind: false, limits: { maxStringBytes: 256 } },
+      ),
+    ).toThrow(/string\/HTML output budget exceeded/);
+
+    // Standard `$&` substitution works in both replace and replaceAll.
+    const repRes = lowerJsxSource(
+      `export default () => <div id="r">{"abc".replace("b", "[$&]")}|{"aba".replaceAll("a", "($&)")}</div>;`,
+      "/tmp/repl_ok.tsx",
+      { tailwind: false },
+    );
+    expect(repRes.html).toContain("a[b]c|(a)b(a)");
+  });
+
+  test("re-audit P1.1 + P1.2 + P1.3 + P1.5 + P1.6 + P1.7 + P2.2 + P2.4: discovery caps, on* component props, re-export CSS order, callback slots, reserved metadata, forward exports, Fragment alias, and in-root symlink CSS base", async () => {
+    // P1.1: discoverJsxRoots enforces import depth and import bytes caps regardless of file ordering.
+    const deepDir = scratch("jsx-deep-disc-");
+    const chainFiles: string[] = [];
+    for (let i = 0; i <= 34; i++) {
+      const f = join(deepDir, `m${String(i).padStart(2, "0")}.tsx`);
+      chainFiles.push(f);
+      if (i < 34) {
+        put(f, `import { M } from "./m${String(i + 1).padStart(2, "0")}"; export const M = () => <M />;`);
+      } else {
+        put(f, `export const M = () => <span>end</span>;`);
+      }
+    }
+    expect(() => discoverJsxRoots(chainFiles, deepDir)).toThrow(/import depth exceeded/);
+    expect(() => discoverJsxRoots([...chainFiles].reverse(), deepDir)).toThrow(/import depth exceeded/);
+
+    const bigDir = scratch("jsx-big-disc-");
+    put(join(bigDir, "big.tsx"), `export default () => <div>${"a".repeat(200)}</div>;`);
+    expect(() => discoverJsxRoots([join(bigDir, "big.tsx")], bigDir, { maxImportBytes: 100 })).toThrow(
+      /imported source size exceeded/,
+    );
+
+    // P1.2: valid component props starting with `on` (`online`, `one`, `onlyBig`, `onLabel`).
+    const compPropsRes = lowerJsxSource(
+      `
+      const Badge = ({ online, one, onlyBig, onLabel }: any) => (
+        <span data-online={online} data-one={one} data-big={onlyBig}>{onLabel}</span>
+      );
+      export default () => <Badge online={true} one="1" onlyBig onLabel="Active" />;
+      `,
+      "/tmp/comp_props.tsx",
+      { tailwind: false },
+    );
+    expect(compPropsRes.html).toContain('data-online="true"');
+    expect(compPropsRes.html).toContain('data-one="1"');
+    expect(compPropsRes.html).toContain('data-big="true"');
+    expect(compPropsRes.html).toContain(">Active<");
+
+    // P1.3: re-exports (`export { Row } from "./Row"` and `export * from "./Row"`) preserve DFS CSS cascade order.
+    const reexpDir = scratch("jsx-reexp-css-");
+    put(join(reexpDir, "row.css"), `.box { color: rgb(0, 0, 255); padding-left: 3px; }`);
+    put(join(reexpDir, "later.css"), `.box { color: rgb(255, 0, 0); padding-left: 6px; }`);
+    put(join(reexpDir, "Row.tsx"), `import "./row.css"; export const Row = () => <div id="b" className="box">Row</div>;`);
+    put(join(reexpDir, "BarrelNamed.tsx"), `export { Row } from "./Row"; import "./later.css";`);
+    put(join(reexpDir, "BarrelStar.tsx"), `export * from "./Row"; import "./later.css";`);
+    for (const barrel of ["BarrelNamed.tsx", "BarrelStar.tsx"]) {
+      const { page } = await readPageAsync(join(reexpDir, barrel), {
+        viewport: { width: 390, height: 844 },
+        siteRoot: reexpDir,
+        tailwind: false,
+      });
+      const b = find(page.root, (n) => n?.attrs?.id === "b");
+      expect(b.text.color, barrel).toBe("rgb(255, 0, 0)");
+      expect(b.style["padding-left"], barrel).toBe("6px");
+    }
+
+    // P1.5 + P1.6: destructured alias callback, untyped props.onSelect, spread bare onGo, and reserved data-h2f-* protection.
+    const cbDir = scratch("jsx-cb-slots-");
+    const aliasFile = join(cbDir, "TypedAlias.tsx");
+    put(
+      aliasFile,
+      `
+      export default function TypedAlias({ onSelect: choose }: { onSelect?: () => void }) {
+        return <div id="a" onClick={choose}>Choose</div>;
+      }
+      `,
+    );
+    const { page: aliasPage } = await readPageAsync(aliasFile, { viewport: { width: 390, height: 844 }, siteRoot: cbDir, tailwind: false });
+    expect(find(aliasPage.root, (n) => n?.attrs?.id === "a").callback).toBe("onSelect");
+
+    const untypedFile = join(cbDir, "Untyped.tsx");
+    put(
+      untypedFile,
+      `
+      export default function Untyped(props: any) {
+        return (
+          <div>
+            <div id="u" onClick={props.onSelect}>Untyped</div>
+            <div id="s" {...{ onClick: onGo }}>SpreadBare</div>
+            <div id="spoof-null" {...{ "data-h2f-callback": "declared" }} onClick={null as any}>NoTap</div>
+            <div id="spoof-override" data-h2f-callback="spoofed" onClick={onGo}>RealTap</div>
+          </div>
+        );
+      }
+      `,
+    );
+    const { page: untypedPage } = await readPageAsync(untypedFile, { viewport: { width: 390, height: 844 }, siteRoot: cbDir, tailwind: false });
+    expect(find(untypedPage.root, (n) => n?.attrs?.id === "u").callback).toBe("onSelect");
+    expect(find(untypedPage.root, (n) => n?.attrs?.id === "s").callback).toBe("onGo");
+    expect(find(untypedPage.root, (n) => n?.attrs?.id === "spoof-null").callback).toBeUndefined();
+    expect(find(untypedPage.root, (n) => n?.attrs?.id === "spoof-override").callback).toBe("onGo");
+
+    // P1.7: export specifier before declaration + undeclared export error.
+    const fwdFile = join(cbDir, "ForwardExport.tsx");
+    put(fwdFile, `export { Card as default }; const Card = () => <div id="ok">OK</div>;`);
+    const { page: fwdPage } = await readPageAsync(fwdFile, { viewport: { width: 390, height: 844 }, siteRoot: cbDir, tailwind: false });
+    expect(find(fwdPage.root, (n) => n?.attrs?.id === "ok").children[0].text).toBe("OK");
+    expect(() => lowerJsxSource(`export { Missing as default };`, "/tmp/missing_exp.tsx", { tailwind: false })).toThrow(
+      /not defined|undeclared binding/,
+    );
+    expect(() =>
+      lowerJsxSource(`type OnlyType = string; export { OnlyType as default };`, "/tmp/type_exp.tsx", { tailwind: false }),
+    ).toThrow(/undeclared binding "OnlyType"/);
+
+    // P2.2: aliased Fragment (`import { Fragment as F } from "react"`) must NOT stamp component name `F`.
+    const fragFile = join(cbDir, "FragAlias.tsx");
+    put(fragFile, `import { Fragment as F } from "react"; export default () => <F><span id="fc">hi</span></F>;`);
+    const { page: fragPage } = await readPageAsync(fragFile, { viewport: { width: 390, height: 844 }, siteRoot: cbDir, tailwind: false });
+    expect(find(fragPage.root, (n) => n?.attrs?.id === "fc").component).toBeUndefined();
+
+    // P2.4: in-root symlink Entry.tsx -> nested/View.tsx loads nested/blue.css with zero missing-sheet warnings.
+    const symSite = scratch("jsx-inroot-sym-");
+    put(join(symSite, "nested/blue.css"), `#v { color: rgb(0, 0, 255); }`);
+    put(join(symSite, "nested/View.tsx"), `import "./blue.css"; export default () => <div id="v">Blue</div>;`);
+    symlinkSync(join(symSite, "nested/View.tsx"), join(symSite, "Entry.tsx"));
+    const { page: symPage, messages: symMsgs } = await readPageAsync(join(symSite, "Entry.tsx"), {
+      viewport: { width: 390, height: 844 },
+      siteRoot: symSite,
+      tailwind: false,
+    });
+    expect(find(symPage.root, (n) => n?.attrs?.id === "v").text.color).toBe("rgb(0, 0, 255)");
+    expect(symMsgs.list.some((m) => String(m.what).includes("blue.css"))).toBe(false);
+  });
 });

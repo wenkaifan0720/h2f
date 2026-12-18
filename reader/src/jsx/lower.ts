@@ -41,6 +41,13 @@ const DEFAULT_MAX_ARRAY_ITEMS = 50_000;
 const EVENT_PROP_RX = /^on[A-Z]/;
 const ACTIVATION_EVENTS = new Set(["onClick", "onPress", "onTap"]);
 const FORBIDDEN_KEYS = new Set(["__proto__", "prototype", "constructor"]);
+const RESERVED_H2F_ATTRS = new Set([
+  "data-h2f-callback",
+  "data-h2f-component",
+  "data-h2f-props",
+  "data-h2f-callbacks",
+  "data-h2f-repeat",
+]);
 export const MODULE_EXTS = ["", ".tsx", ".jsx", ".ts", ".js", "/index.tsx", "/index.jsx", "/index.ts", "/index.js"];
 
 export type JsxLimits = {
@@ -99,6 +106,7 @@ type PureFn = {
   env: Scope;
   callbackProps: readonly string[];
   isComponent: boolean;
+  isFragment?: boolean;
 };
 
 type BuiltinFn = {
@@ -382,6 +390,7 @@ class Evaluator {
         env: new Scope(null),
         callbackProps: [],
         isComponent: false,
+        isFragment: true,
       };
       const reactObj = { Fragment: fragmentSentinel };
       env.set("Fragment", fragmentSentinel);
@@ -393,8 +402,8 @@ class Evaluator {
         env.set(alias, reactObj);
       }
 
-      // Traverse CSS and module imports in exact source order (depth-first) so
-      // imported component stylesheets precede later entry stylesheets in cascade.
+      // Traverse CSS imports, module imports, and runtime re-exports in exact
+      // source order (depth-first) so transitive stylesheets follow ESM cascade order.
       for (const imp of validated.imports) {
         if (imp.kind === "css") {
           const cssPath = resolveConfinedCss(filePath, imp.source, this.rootReal);
@@ -406,6 +415,7 @@ class Evaluator {
         }
         const target = resolveConfinedModule(filePath, imp.source, this.rootReal);
         const mod = this.loadFile(target);
+        if (imp.kind === "reexport") continue;
         if (imp.defaultName) {
           if (!mod.hasDefault) throw new Error(`${filePath}: "${imp.source}" has no default export`);
           env.set(imp.defaultName, mod.defaultExport);
@@ -462,7 +472,10 @@ class Evaluator {
         }
       }
 
-      // Pass 2: evaluate top-level declarations and exports in order.
+      // Pass 2: evaluate top-level declarations and exports in order, deferring
+      // local export specifiers (`export { Card as default }`) until after all
+      // top-level bindings are initialized.
+      const pendingLocalExports: { local: string; exported: string; line: number }[] = [];
       for (const stmt of validated.ast.program.body) {
         switch (stmt.type) {
           case "VariableDeclaration":
@@ -522,13 +535,7 @@ class Evaluator {
               if (spec.type === "ExportSpecifier") {
                 const local = spec.local?.name ?? "";
                 const exported = spec.exported?.name ?? spec.exported?.value ?? "";
-                const val = env.get(local);
-                if (exported === "default") {
-                  defaultExport = val;
-                  hasDefault = true;
-                } else {
-                  named.set(exported, val);
-                }
+                pendingLocalExports.push({ local, exported, line: spec.loc?.start?.line ?? 1 });
               }
             }
             break;
@@ -575,6 +582,20 @@ class Evaluator {
             }
             break;
           }
+        }
+      }
+
+      // Pass 3: resolve deferred local export specifiers once all bindings exist.
+      for (const exp of pendingLocalExports) {
+        if (!env.has(exp.local)) {
+          throw new Error(`${filePath}:${exp.line}: cannot export undeclared binding "${exp.local}"`);
+        }
+        const val = env.get(exp.local);
+        if (exp.exported === "default") {
+          defaultExport = val;
+          hasDefault = true;
+        } else {
+          named.set(exp.exported, val);
         }
       }
 
@@ -633,7 +654,7 @@ class Evaluator {
             this.bindPattern(prop.argument, rest, env, file, boundOut);
           } else if (prop.type === "ObjectProperty") {
             const key = prop.computed
-              ? String(this.evalExpr(prop.key, env, file))
+              ? this.toBoundedString(this.evalExpr(prop.key, env, file), file)
               : prop.key.type === "Identifier"
                 ? prop.key.name
                 : String(prop.key.value);
@@ -693,21 +714,179 @@ class Evaluator {
     return undefined;
   }
 
+  /** Converts any evaluator value to string while strictly metering array
+   *  flattening and total allocated characters BEFORE allocation, so nested
+   *  array-reference DAGs (`a8 + a8`, `String(a8)`, `` `${a8}` ``) can never
+   *  bypass string/step budgets via native `Array.prototype.toString()`. */
+  private toBoundedString(val: unknown, file: string, emptyNullish = false): string {
+    if (val === null) return emptyNullish ? "" : "null";
+    if (val === undefined) return emptyNullish ? "" : "undefined";
+    if (typeof val === "string") return val;
+    if (typeof val === "number" || typeof val === "boolean") return String(val);
+    if (!Array.isArray(val)) return "[object Object]";
+    const parts: string[] = [];
+    const work: ({ kind: "val"; v: unknown } | { kind: "sep" })[] = [];
+    for (let i = val.length - 1; i >= 0; i--) {
+      work.push({ kind: "val", v: val[i] });
+      if (i > 0) work.push({ kind: "sep" });
+    }
+    while (work.length > 0) {
+      this.budget.step(file);
+      const item = work.pop()!;
+      if (item.kind === "sep") {
+        this.budget.chargeString(1, file);
+        parts.push(",");
+        continue;
+      }
+      const v = item.v;
+      if (v === null || v === undefined) continue;
+      if (Array.isArray(v)) {
+        for (let i = v.length - 1; i >= 0; i--) {
+          work.push({ kind: "val", v: v[i] });
+          if (i > 0) work.push({ kind: "sep" });
+        }
+        continue;
+      }
+      const piece = typeof v === "string" ? v : typeof v === "number" || typeof v === "boolean" ? String(v) : "[object Object]";
+      this.budget.chargeString(piece.length, file);
+      parts.push(piece);
+    }
+    return parts.join("");
+  }
+
+  private toBoundedNumber(val: unknown, file: string): number {
+    if (typeof val === "number") return val;
+    if (val === null || val === false) return 0;
+    if (val === true) return 1;
+    if (val === undefined) return NaN;
+    if (typeof val === "string") return Number(val);
+    if (Array.isArray(val)) return Number(this.toBoundedString(val, file));
+    return NaN;
+  }
+
+  /** Standard ECMAScript GetSubstitution (`$$`, `$&`, `` $` ``, `$'`) with
+   *  strict per-chunk string and step metering BEFORE allocation. */
+  private expandSubstitution(repl: string, target: string, match: string, matchIdx: number, file: string): string {
+    if (!repl.includes("$")) {
+      this.budget.chargeString(repl.length, file);
+      return repl;
+    }
+    let out = "";
+    for (let i = 0; i < repl.length; i++) {
+      const ch = repl[i]!;
+      if (ch === "$" && i + 1 < repl.length) {
+        const next = repl[i + 1]!;
+        if (next === "$") {
+          this.budget.chargeString(1, file);
+          out += "$";
+          i++;
+          continue;
+        }
+        if (next === "&") {
+          this.budget.chargeString(match.length, file);
+          out += match;
+          i++;
+          continue;
+        }
+        if (next === "`") {
+          this.budget.chargeString(matchIdx, file);
+          out += target.slice(0, matchIdx);
+          i++;
+          continue;
+        }
+        if (next === "'") {
+          const tailStart = matchIdx + match.length;
+          const tailLen = target.length - tailStart;
+          this.budget.chargeString(tailLen, file);
+          out += target.slice(tailStart);
+          i++;
+          continue;
+        }
+      }
+      this.budget.chargeString(1, file);
+      out += ch;
+    }
+    return out;
+  }
+
+  private applyStringReplacement(
+    target: string,
+    search: string,
+    replArg: unknown,
+    all: boolean,
+    file: string,
+    exprNode: any,
+  ): string {
+    const isCallableRepl = isPureFn(replArg) || isBuiltinFn(replArg);
+    const literalRepl = isCallableRepl ? "" : this.toBoundedString(replArg ?? "", file);
+    const computePiece = (idx: number): string => {
+      if (isCallableRepl) {
+        const raw = this.invokeCallable(replArg, [search, idx, target], file, all ? "replaceAll" : "replace");
+        const s = raw === null || raw === undefined ? "" : this.toBoundedString(raw, file);
+        this.budget.chargeString(s.length, file);
+        return s;
+      }
+      return this.expandSubstitution(literalRepl, target, search, idx, file);
+    };
+
+    if (!all) {
+      const idx = target.indexOf(search);
+      if (idx < 0) return target;
+      const prefix = target.slice(0, idx);
+      const rep = computePiece(idx);
+      const suffix = target.slice(idx + search.length);
+      this.budget.chargeString(prefix.length + suffix.length, file);
+      return prefix + rep + suffix;
+    }
+
+    if (search === "") {
+      let out = "";
+      for (let i = 0; i <= target.length; i++) {
+        this.budget.step(file, exprNode);
+        out += computePiece(i);
+        if (i < target.length) {
+          this.budget.chargeString(1, file);
+          out += target[i]!;
+        }
+      }
+      return out;
+    }
+
+    let out = "";
+    let pos = 0;
+    while (true) {
+      const found = target.indexOf(search, pos);
+      if (found < 0) {
+        const tailLen = target.length - pos;
+        this.budget.chargeString(tailLen, file);
+        out += target.slice(pos);
+        break;
+      }
+      this.budget.step(file, exprNode);
+      const prefixLen = found - pos;
+      this.budget.chargeString(prefixLen, file);
+      out += target.slice(pos, found);
+      out += computePiece(found);
+      pos = found + search.length;
+    }
+    return out;
+  }
+
   private invokeBuiltin(name: string, args: unknown[], file: string): unknown {
     switch (name) {
       case "Boolean":
         return Boolean(args[0]);
       case "String": {
-        const s = args[0] === undefined ? "" : String(args[0]);
+        const s = args[0] === undefined ? "" : this.toBoundedString(args[0], file);
         this.budget.chargeString(s.length, file);
         return s;
       }
       case "Number":
-        return Number(args[0]);
+        return this.toBoundedNumber(args[0], file);
       case "parseInt":
-        return parseInt(String(args[0] ?? ""), args[1] as any);
+        return parseInt(this.toBoundedString(args[0] ?? "", file), args[1] === undefined ? undefined : this.toBoundedNumber(args[1], file));
       case "parseFloat":
-        return parseFloat(String(args[0] ?? ""));
+        return parseFloat(this.toBoundedString(args[0] ?? "", file));
       default:
         return undefined;
     }
@@ -733,49 +912,36 @@ class Evaluator {
     try {
       const localEnv = new Scope(fn.env);
       const params: any[] = fn.node.params ?? [];
-      for (let i = 0; i < params.length; i++) {
-        this.bindPattern(params[i], args[i], localEnv, file);
-      }
-      // Inside a component, ensure declared callback props that were not explicitly
-      // passed (or passed as undefined) resolve to CallbackSlot sentinels so
-      // `onClick={onTap}` records exact callback metadata. Never override an
-      // explicit `null` or `false` passed by the caller, and preserve any
-      // CallbackSlot already passed from a parent component.
+      const effectiveArgs = [...args];
+
+      // Seed declared callback props onto the component props object BEFORE
+      // parameter destructuring so destructuring aliases (`{ onSelect: choose }`),
+      // default patterns, and `props.onSelect` all receive the CallbackSlot
+      // uniformly while still respecting explicit `null` / `false` overrides.
       if (fn.isComponent) {
-        const propsArg = (args[0] && typeof args[0] === "object" ? args[0] : {}) as Record<string, unknown>;
+        const rawPropsArg = (args[0] && typeof args[0] === "object" ? args[0] : {}) as Record<string, unknown>;
+        const seeded: Record<string, unknown> = Object.create(null);
+        for (const [k, v] of Object.entries(rawPropsArg)) {
+          if (!FORBIDDEN_KEYS.has(k)) seeded[k] = v;
+        }
         for (const cbName of fn.callbackProps) {
-          const hasProp = Object.prototype.hasOwnProperty.call(propsArg, cbName);
-          const rawPassed = hasProp ? propsArg[cbName] : undefined;
+          const hasProp = Object.prototype.hasOwnProperty.call(rawPropsArg, cbName);
+          const rawPassed = hasProp ? rawPropsArg[cbName] : undefined;
           if (hasProp && (rawPassed === null || rawPassed === false)) continue;
-          const existing = localEnv.get(cbName);
-          if (isCallbackSlot(existing)) continue;
-          if (existing === undefined) {
-            localEnv.set(cbName, { [CALLBACK_SLOT]: true, propName: cbName } satisfies CallbackSlot);
-          } else if (isPureFn(existing)) {
-            const derived = this.extractCallbackName(existing.node, existing.env) ?? cbName;
-            localEnv.set(cbName, { [CALLBACK_SLOT]: true, propName: derived } satisfies CallbackSlot);
+          if (isCallbackSlot(seeded[cbName])) continue;
+          if (seeded[cbName] === undefined) {
+            seeded[cbName] = { [CALLBACK_SLOT]: true, propName: cbName } satisfies CallbackSlot;
+          } else if (isPureFn(seeded[cbName])) {
+            const fnVal = seeded[cbName] as PureFn;
+            const derived = this.extractCallbackName(fnVal.node, fnVal.env) ?? cbName;
+            seeded[cbName] = { [CALLBACK_SLOT]: true, propName: derived } satisfies CallbackSlot;
           }
         }
-        // Also ensure `props.onTap` resolves to CallbackSlot when the component accepts `props` as an identifier.
-        if (params[0]?.type === "Identifier" || (params[0]?.type === "AssignmentPattern" && params[0].left?.type === "Identifier")) {
-          const pIdent = params[0].type === "Identifier" ? params[0].name : params[0].left.name;
-          const bound = localEnv.get(pIdent);
-          const obj: Record<string, unknown> = Object.create(null);
-          if (bound && typeof bound === "object") Object.assign(obj, bound);
-          for (const cbName of fn.callbackProps) {
-            const hasProp = Object.prototype.hasOwnProperty.call(propsArg, cbName);
-            const rawPassed = hasProp ? propsArg[cbName] : undefined;
-            if (hasProp && (rawPassed === null || rawPassed === false)) continue;
-            if (isCallbackSlot(obj[cbName])) continue;
-            if (obj[cbName] === undefined) {
-              obj[cbName] = { [CALLBACK_SLOT]: true, propName: cbName } satisfies CallbackSlot;
-            } else if (isPureFn(obj[cbName])) {
-              const derived = this.extractCallbackName((obj[cbName] as PureFn).node, (obj[cbName] as PureFn).env) ?? cbName;
-              obj[cbName] = { [CALLBACK_SLOT]: true, propName: derived } satisfies CallbackSlot;
-            }
-          }
-          localEnv.set(pIdent, obj);
-        }
+        effectiveArgs[0] = seeded;
+      }
+
+      for (let i = 0; i < params.length; i++) {
+        this.bindPattern(params[i], effectiveArgs[i], localEnv, file);
       }
       const prevCallbacks = this.currentComponentCallbacks;
       if (activeCallbacks) this.currentComponentCallbacks = activeCallbacks;
@@ -872,7 +1038,7 @@ class Evaluator {
           out += q;
           if (i < exprs.length) {
             const v = this.evalExpr(exprs[i], env, file);
-            const s = v === null || v === undefined ? "" : String(v);
+            const s = this.toBoundedString(v, file, /* emptyNullish */ true);
             this.budget.chargeString(s.length, file);
             out += s;
           }
@@ -910,12 +1076,14 @@ class Evaluator {
             }
           } else if (prop.type === "ObjectProperty") {
             const key = prop.computed
-              ? String(this.evalExpr(prop.key, env, file))
+              ? this.toBoundedString(this.evalExpr(prop.key, env, file), file)
               : prop.key.type === "Identifier"
                 ? prop.key.name
                 : String(prop.key.value);
             if (!FORBIDDEN_KEYS.has(key)) {
-              obj[key] = this.evalExpr(prop.value, env, file);
+              obj[key] = !prop.computed && EVENT_PROP_RX.test(key)
+                ? this.evalEventPropExpr(prop.value, env, file)
+                : this.evalExpr(prop.value, env, file);
             }
           }
         }
@@ -926,7 +1094,7 @@ class Evaluator {
         const obj = this.evalExpr(expr.object, env, file);
         if (obj === null || obj === undefined) return undefined;
         const key = expr.computed
-          ? String(this.evalExpr(expr.property, env, file))
+          ? this.toBoundedString(this.evalExpr(expr.property, env, file), file)
           : expr.property.name;
         if (FORBIDDEN_KEYS.has(key)) return undefined;
         if (Array.isArray(obj) || typeof obj === "string") {
@@ -944,8 +1112,8 @@ class Evaluator {
         const v = this.evalExpr(expr.argument, env, file);
         switch (expr.operator) {
           case "!": return !v;
-          case "+": return +(v as any);
-          case "-": return -(v as any);
+          case "+": return this.toBoundedNumber(v, file);
+          case "-": return -this.toBoundedNumber(v, file);
           case "typeof": return typeof v;
           case "void": return undefined;
           default: return undefined;
@@ -956,28 +1124,30 @@ class Evaluator {
         const r = this.evalExpr(expr.right, env, file) as any;
         switch (expr.operator) {
           case "+": {
-            if (typeof l === "string" || typeof r === "string") {
-              const ls = String(l);
-              const rs = String(r);
+            const lObj = l !== null && typeof l === "object";
+            const rObj = r !== null && typeof r === "object";
+            if (typeof l === "string" || typeof r === "string" || lObj || rObj) {
+              const ls = this.toBoundedString(l, file);
+              const rs = this.toBoundedString(r, file);
               this.budget.chargeString(ls.length + rs.length, file);
               return ls + rs;
             }
             return l + r;
           }
-          case "-": return l - r;
-          case "*": return l * r;
-          case "/": return l / r;
-          case "%": return l % r;
-          case "**": return l ** r;
+          case "-": return this.toBoundedNumber(l, file) - this.toBoundedNumber(r, file);
+          case "*": return this.toBoundedNumber(l, file) * this.toBoundedNumber(r, file);
+          case "/": return this.toBoundedNumber(l, file) / this.toBoundedNumber(r, file);
+          case "%": return this.toBoundedNumber(l, file) % this.toBoundedNumber(r, file);
+          case "**": return this.toBoundedNumber(l, file) ** this.toBoundedNumber(r, file);
           case "===": return l === r;
           case "!==": return l !== r;
-          case "==": return l == r;
-          case "!=": return l != r;
-          case "<": return l < r;
-          case "<=": return l <= r;
-          case ">": return l > r;
-          case ">=": return l >= r;
-          case "in": return l != null && r != null && typeof r === "object" && Object.prototype.hasOwnProperty.call(r, String(l));
+          case "==": return (l !== null && typeof l === "object") || (r !== null && typeof r === "object") ? l === r : l == r;
+          case "!=": return (l !== null && typeof l === "object") || (r !== null && typeof r === "object") ? l !== r : l != r;
+          case "<": return typeof l === "string" && typeof r === "string" ? l < r : this.toBoundedNumber(l, file) < this.toBoundedNumber(r, file);
+          case "<=": return typeof l === "string" && typeof r === "string" ? l <= r : this.toBoundedNumber(l, file) <= this.toBoundedNumber(r, file);
+          case ">": return typeof l === "string" && typeof r === "string" ? l > r : this.toBoundedNumber(l, file) > this.toBoundedNumber(r, file);
+          case ">=": return typeof l === "string" && typeof r === "string" ? l >= r : this.toBoundedNumber(l, file) >= this.toBoundedNumber(r, file);
+          case "in": return l != null && r != null && typeof r === "object" && Object.prototype.hasOwnProperty.call(r, this.toBoundedString(l, file));
           default: return undefined;
         }
       }
@@ -1054,7 +1224,7 @@ class Evaluator {
         const allowed = ALLOWED_NAMESPACE_METHODS[nsName]!;
         if (!allowed.has(method)) return undefined;
         const args = evalArgs();
-        if (nsName === "Math") return (Math as any)[method](...args);
+        if (nsName === "Math") return (Math as any)[method](...args.map((a) => this.toBoundedNumber(a, file)));
         if (nsName === "Object") {
           const target = args[0];
           if (!target || typeof target !== "object" || isVNode(target) || isPureFn(target) || isCallbackSlot(target) || isBuiltinFn(target)) return [];
@@ -1114,26 +1284,28 @@ class Evaluator {
           case "every":
             return target.every((item, idx) => Boolean(this.invokeCallable(args[0], [item, idx, target], file, "every")));
           case "slice": {
-            const res = target.slice(args[0] as any, args[1] as any);
+            const start = args[0] === undefined ? undefined : this.toBoundedNumber(args[0], file);
+            const end = args[1] === undefined ? undefined : this.toBoundedNumber(args[1], file);
+            const res = target.slice(start, end);
             this.budget.chargeArray(res.length, file);
             return res;
           }
           case "join": {
-            const sepStr = args[0] === undefined ? "," : String(args[0]);
-            let totalLen = Math.max(0, target.length - 1) * sepStr.length;
+            const sepStr = args[0] === undefined ? "," : this.toBoundedString(args[0], file);
+            if (target.length > 1 && sepStr.length > 0) {
+              this.budget.chargeString((target.length - 1) * sepStr.length, file);
+            }
             const parts: string[] = [];
             for (const item of target) {
-              const s = item === null || item === undefined ? "" : String(item);
-              totalLen += s.length;
+              const s = this.toBoundedString(item, file, /* emptyNullish */ true);
               this.budget.chargeString(s.length, file);
               parts.push(s);
             }
-            this.budget.chargeString(totalLen, file);
             return parts.join(sepStr);
           }
           case "includes": return target.includes(args[0]);
           case "indexOf": return target.indexOf(args[0]);
-          case "at": return target.at(args[0] as any);
+          case "at": return target.at(args[0] === undefined ? 0 : this.toBoundedNumber(args[0], file));
           case "concat": {
             let addCount = target.length;
             for (const a of args) addCount += Array.isArray(a) ? a.length : 1;
@@ -1154,18 +1326,20 @@ class Evaluator {
             this.budget.chargeString(target.length, file);
             return target.toLowerCase();
           }
-          case "startsWith": return target.startsWith(String(args[0] ?? ""));
-          case "endsWith": return target.endsWith(String(args[0] ?? ""));
-          case "includes": return target.includes(String(args[0] ?? ""));
-          case "indexOf": return target.indexOf(String(args[0] ?? ""));
+          case "startsWith": return target.startsWith(this.toBoundedString(args[0] ?? "", file));
+          case "endsWith": return target.endsWith(this.toBoundedString(args[0] ?? "", file));
+          case "includes": return target.includes(this.toBoundedString(args[0] ?? "", file));
+          case "indexOf": return target.indexOf(this.toBoundedString(args[0] ?? "", file));
           case "slice": {
-            const res = target.slice(args[0] as any, args[1] as any);
+            const start = args[0] === undefined ? undefined : this.toBoundedNumber(args[0], file);
+            const end = args[1] === undefined ? undefined : this.toBoundedNumber(args[1], file);
+            const res = target.slice(start, end);
             this.budget.chargeString(res.length, file);
             return res;
           }
           case "split": {
-            const sepStr = args[0] === undefined ? undefined : String(args[0]);
-            const limit = args[1] === undefined ? undefined : Number(args[1]);
+            const sepStr = args[0] === undefined ? undefined : this.toBoundedString(args[0], file);
+            const limit = args[1] === undefined ? undefined : this.toBoundedNumber(args[1], file);
             const res = sepStr === undefined ? [target] : target.split(sepStr, limit);
             this.budget.chargeArray(res.length, file);
             this.budget.chargeString(target.length, file);
@@ -1173,84 +1347,20 @@ class Evaluator {
           }
           case "replace":
           case "replaceAll": {
-            const search = String(args[0] ?? "");
-            const replArg = args[1];
-            const isCallableRepl = isPureFn(replArg) || isBuiltinFn(replArg);
-            if (!isCallableRepl) {
-              const repl = String(replArg ?? "");
-              if (method === "replace") {
-                const idx = target.indexOf(search);
-                if (idx < 0) return target;
-                const estLen = target.length - search.length + repl.length;
-                this.budget.chargeString(estLen, file);
-                return target.slice(0, idx) + repl + target.slice(idx + search.length);
-              }
-              if (search === "") {
-                const estLen = target.length + (target.length + 1) * repl.length;
-                this.budget.chargeString(estLen, file);
-                return target.replaceAll("", repl);
-              }
-              let count = 0;
-              let pos = 0;
-              while (true) {
-                const found = target.indexOf(search, pos);
-                if (found < 0) break;
-                count++;
-                pos = found + search.length;
-              }
-              const estLen = target.length + count * (repl.length - search.length);
-              this.budget.chargeString(Math.max(target.length, estLen), file);
-              return target.replaceAll(search, repl);
-            }
-            // Callable replacer: execute safely with step and string budgets.
-            if (method === "replace") {
-              const idx = target.indexOf(search);
-              if (idx < 0) return target;
-              const repVal = String(this.invokeCallable(replArg, [search, idx, target], file, "replace") ?? "");
-              const outLen = target.length - search.length + repVal.length;
-              this.budget.chargeString(outLen, file);
-              return target.slice(0, idx) + repVal + target.slice(idx + search.length);
-            }
-            if (search === "") {
-              let out = "";
-              for (let i = 0; i <= target.length; i++) {
-                this.budget.step(file, expr);
-                const repVal = String(this.invokeCallable(replArg, ["", i, target], file, "replaceAll") ?? "");
-                this.budget.chargeString(repVal.length + (i < target.length ? 1 : 0), file);
-                out += repVal + (i < target.length ? target[i]! : "");
-              }
-              return out;
-            }
-            let out = "";
-            let pos = 0;
-            while (true) {
-              const found = target.indexOf(search, pos);
-              if (found < 0) {
-                const tail = target.slice(pos);
-                this.budget.chargeString(tail.length, file);
-                out += tail;
-                break;
-              }
-              this.budget.step(file, expr);
-              const prefix = target.slice(pos, found);
-              const repVal = String(this.invokeCallable(replArg, [search, found, target], file, "replaceAll") ?? "");
-              this.budget.chargeString(prefix.length + repVal.length, file);
-              out += prefix + repVal;
-              pos = found + search.length;
-            }
-            return out;
+            const search = this.toBoundedString(args[0] ?? "", file);
+            return this.applyStringReplacement(target, search, args[1], method === "replaceAll", file, expr);
           }
           case "padStart":
           case "padEnd": {
-            const rawLen = Number(args[0] ?? 0);
+            const rawLen = this.toBoundedNumber(args[0] ?? 0, file);
             const targetLen = Number.isFinite(rawLen) && rawLen > 0 ? Math.floor(rawLen) : 0;
             const finalLen = Math.max(target.length, targetLen);
             this.budget.chargeString(finalLen, file);
-            const fill = args[1] === undefined ? undefined : String(args[1]);
+            const fill = args[1] === undefined ? undefined : this.toBoundedString(args[1], file);
             return method === "padStart" ? target.padStart(targetLen, fill) : target.padEnd(targetLen, fill);
           }
           case "repeat": {
-            const rawCount = Number(args[0] ?? 0);
+            const rawCount = this.toBoundedNumber(args[0] ?? 0, file);
             const count = Number.isFinite(rawCount) && rawCount > 0 ? Math.floor(rawCount) : 0;
             this.budget.chargeString(target.length * count, file);
             return target.repeat(count);
@@ -1260,8 +1370,8 @@ class Evaluator {
         }
       }
       if (typeof target === "number") {
-        if (method === "toFixed") return target.toFixed(args[0] === undefined ? undefined : Number(args[0]));
-        if (method === "toString") return target.toString(args[0] === undefined ? undefined : Number(args[0]));
+        if (method === "toFixed") return target.toFixed(args[0] === undefined ? undefined : this.toBoundedNumber(args[0], file));
+        if (method === "toString") return target.toString(args[0] === undefined ? undefined : this.toBoundedNumber(args[0], file));
       }
       return undefined;
     }
@@ -1312,11 +1422,11 @@ class Evaluator {
   }
 
   /** Evaluates a JSX event prop expression while preserving explicit nulls,
-   *  callback slots, pure arrow functions, and bare undeclared `onX` identifiers
-   *  (e.g. Paper snippets like `<span onClick={onGo}>`). */
+   *  callback slots, pure arrow functions, untyped `props.onSelect` references,
+   *  and bare undeclared `onX` identifiers (e.g. Paper snippets `<span onClick={onGo}>`). */
   private evalEventPropExpr(expr: any, env: Scope, file: string): unknown {
     if (!expr || expr.type === "JSXEmptyExpression") return undefined;
-    // Unwrap TS casts/parens to check bare undeclared event identifiers.
+    // Unwrap TS casts/parens to inspect bare event identifiers or member slots.
     let inner = expr;
     while (
       inner &&
@@ -1330,6 +1440,22 @@ class Evaluator {
     }
     if (inner?.type === "Identifier" && inner.name !== "undefined" && !env.has(inner.name) && EVENT_PROP_RX.test(inner.name)) {
       return { [CALLBACK_SLOT]: true, propName: inner.name } satisfies CallbackSlot;
+    }
+    if (
+      (inner?.type === "MemberExpression" || inner?.type === "OptionalMemberExpression") &&
+      !inner.computed &&
+      inner.property?.type === "Identifier" &&
+      EVENT_PROP_RX.test(inner.property.name)
+    ) {
+      const propName: string = inner.property.name;
+      const obj = this.evalExpr(inner.object, env, file);
+      if (obj && typeof obj === "object") {
+        if (Object.prototype.hasOwnProperty.call(obj, propName)) {
+          return (obj as Record<string, unknown>)[propName];
+        }
+        return { [CALLBACK_SLOT]: true, propName } satisfies CallbackSlot;
+      }
+      return undefined;
     }
     return this.evalExpr(expr, env, file);
   }
@@ -1362,6 +1488,10 @@ class Evaluator {
         if (EVENT_PROP_RX.test(name)) {
           if (attr.value?.type === "JSXExpressionContainer") {
             rawProps[name] = this.evalEventPropExpr(attr.value.expression, env, file);
+          } else if (tag.kind === "component" && attr.value?.type === "StringLiteral") {
+            rawProps[name] = attr.value.value;
+          } else if (tag.kind === "component" && !attr.value) {
+            rawProps[name] = true;
           } else {
             rawProps[name] = null;
           }
@@ -1402,13 +1532,11 @@ class Evaluator {
       for (const [k, v] of Object.entries(rawProps)) {
         if (k === "key" || k === "ref") continue;
         if (EVENT_PROP_RX.test(k)) {
-          if (v === null || v === undefined || v === false) {
-            componentProps[k] = v;
-          } else if (isCallbackSlot(v)) {
-            componentProps[k] = v;
-          } else if (isPureFn(v)) {
+          if (isPureFn(v)) {
             const derived = this.extractCallbackName(v.node, v.env) ?? k;
             componentProps[k] = { [CALLBACK_SLOT]: true, propName: derived } satisfies CallbackSlot;
+          } else {
+            componentProps[k] = v;
           }
           continue;
         }
@@ -1425,7 +1553,7 @@ class Evaluator {
       if (nodes.length === 0) return null;
 
       // Stamp explicit component provenance onto cloned root element(s) atomically.
-      if (tag.name !== "Fragment") {
+      if (!tag.fn.isFragment) {
         const scalarProps: Record<string, string | number | boolean> = {};
         let propCount = 0;
         for (const [k, v] of Object.entries(componentProps)) {
@@ -1552,26 +1680,31 @@ class Evaluator {
   }
 
   normalizeChildren(val: unknown, file: string): VNode[] {
-    if (val === null || val === undefined || typeof val === "boolean") return [];
-    if (typeof val === "string" || typeof val === "number") {
-      const s = String(val);
+    const out: VNode[] = [];
+    const stack: unknown[] = [val];
+    while (stack.length > 0) {
+      const cur = stack.pop();
+      // Charge every visited edge/leaf BEFORE descent — including discarded
+      // null/undefined/boolean leaves — so nested reference DAGs fail fast.
       this.budget.chargeNodes(1, file);
-      this.budget.chargeString(s.length, file);
-      return [{ [VNODE]: "text", value: s }];
-    }
-    if (Array.isArray(val)) {
-      const out: VNode[] = [];
-      for (const item of val) {
-        const sub = this.normalizeChildren(item, file);
-        out.push(...sub);
+      if (cur === null || cur === undefined || typeof cur === "boolean") continue;
+      if (typeof cur === "string" || typeof cur === "number") {
+        const s = String(cur);
+        this.budget.chargeString(s.length, file);
+        out.push({ [VNODE]: "text", value: s });
+        continue;
       }
-      return out;
+      if (Array.isArray(cur)) {
+        for (let i = cur.length - 1; i >= 0; i--) {
+          stack.push(cur[i]);
+        }
+        continue;
+      }
+      if (isVNode(cur)) {
+        out.push(cur);
+      }
     }
-    if (isVNode(val)) {
-      this.budget.chargeNodes(1, file);
-      return [val];
-    }
-    return [];
+    return out;
   }
 }
 
@@ -1592,7 +1725,7 @@ function finalizeElementAttrs(node: VElement, inSvg: boolean): [string, string |
       continue;
     }
     const htmlAttr = jsxAttrToHtml(k, selfInSvg);
-    if (!htmlAttr) continue;
+    if (!htmlAttr || RESERVED_H2F_ATTRS.has(htmlAttr)) continue;
     if (typeof v === "boolean") {
       if (!selfInSvg && HTML_BOOLEAN_ATTRS.has(htmlAttr)) {
         if (v) resolved.set(htmlAttr, true);
@@ -1838,7 +1971,10 @@ export function lowerJsxFile(filePath: string, opts: JsxLowerOpts = {}): JsxLowe
   const siteRoot = opts.siteRoot ?? dirname(abs);
   const ev = new Evaluator(siteRoot, opts.limits);
   const mod = ev.loadFile(abs);
-  return finalizeLowered(ev, mod, mod.validated.filePath, opts);
+  // Use the requested entry path (`abs`) as the HTML document URL base so
+  // in-root symlinks (`Entry.tsx -> nested/View.tsx`) emit stylesheet links
+  // matching `Site.pageUrl`'s directory.
+  return finalizeLowered(ev, mod, abs, opts);
 }
 
 export type JsxRootDiscoveryResult = {
@@ -1848,9 +1984,11 @@ export type JsxRootDiscoveryResult = {
 
 /** Computes root screen files vs imported helper modules for a directory of
  *  Pure UI-JSX files using Babel's real runtime import/re-export graph,
- *  traversing `.ts`/`.js` barrels and diagnosing dependency cycles. */
-export function discoverJsxRoots(jsxFiles: string[], siteRoot: string): JsxRootDiscoveryResult {
+ *  traversing `.ts`/`.js` barrels and diagnosing dependency cycles while
+ *  enforcing the same import depth, byte, and step budgets as lowering. */
+export function discoverJsxRoots(jsxFiles: string[], siteRoot: string, limits?: JsxLimits): JsxRootDiscoveryResult {
   const rootReal = canonicalRootDir(siteRoot);
+  const budget = new Budget(limits);
   const canonicalFiles: string[] = [];
   const jsxSet = new Set<string>();
   for (const f of jsxFiles) {
@@ -1870,10 +2008,13 @@ export function discoverJsxRoots(jsxFiles: string[], siteRoot: string): JsxRootD
   const loadEdges = (file: string): string[] => {
     const cached = adj.get(file);
     if (cached) return cached;
+    const size = statSync(file).size;
+    budget.chargeImport(size, file);
     const source = readFileSync(file, "utf8");
     const specs = extractRuntimeRelativeImports(source, file);
     const targets: string[] = [];
     for (const spec of specs) {
+      budget.step(file);
       let target: string | null = null;
       const baseDir = dirname(file);
       for (const ext of MODULE_EXTS) {
@@ -1897,12 +2038,14 @@ export function discoverJsxRoots(jsxFiles: string[], siteRoot: string): JsxRootD
     return targets;
   };
 
-  // Traverse transitive runtime imports (including through .ts/.js barrels)
-  // and detect cycles across the full graph.
+  // Traverse transitive runtime imports (including through .ts/.js barrels),
+  // detect cycles, and enforce `maxImportDepth` independent of file order.
   const color = new Map<string, 0 | 1 | 2>(); // 0=unvisited, 1=visiting, 2=done
+  const maxSubtreeDepth = new Map<string, number>();
   const stack: string[] = [];
 
-  const dfs = (node: string, markImported: boolean): void => {
+  const dfs = (node: string, markImported: boolean, depth: number): number => {
+    budget.step(node);
     if (markImported && jsxSet.has(node)) {
       importedHelpers.add(node);
     }
@@ -1912,24 +2055,34 @@ export function discoverJsxRoots(jsxFiles: string[], siteRoot: string): JsxRootD
       const cycle = [...stack.slice(start), node].join(" -> ");
       throw new Error(`circular JSX module import detected: ${cycle}`);
     }
-    if (c === 2) return;
+    if (depth >= budget.maxImportDepth) {
+      throw new Error(`${node}: Pure UI-JSX import depth exceeded limit (${budget.maxImportDepth})`);
+    }
+    if (c === 2) {
+      const sub = maxSubtreeDepth.get(node) ?? 0;
+      if (depth + sub >= budget.maxImportDepth) {
+        throw new Error(`${node}: Pure UI-JSX import depth exceeded limit (${budget.maxImportDepth})`);
+      }
+      return sub;
+    }
     color.set(node, 1);
     stack.push(node);
+    let deepest = 0;
     for (const next of loadEdges(node)) {
-      dfs(next, true);
+      const childDepth = 1 + dfs(next, true, depth + 1);
+      if (childDepth > deepest) deepest = childDepth;
     }
     stack.pop();
     color.set(node, 2);
+    maxSubtreeDepth.set(node, deepest);
+    return deepest;
   };
 
   for (const f of canonicalFiles) {
     // Run DFS from each candidate; mark direct & transitive targets as helpers.
     const c = color.get(f) ?? 0;
     if (c === 0) {
-      dfs(f, false);
-    } else {
-      // Already visited as a dependency of an earlier file; ensure all of its
-      // own outgoing dependencies are also marked (already done when it ran).
+      dfs(f, false, 0);
     }
   }
 

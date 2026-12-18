@@ -63,10 +63,9 @@ extension _Text on Emitter {
     // states, has focus/hover states, or is a link); plain spans already go
     // directly through `_buildPlainText`.
     final isLink = k.tag == 'a' && k.attrs.containsKey('href');
-    final isCallback = k.callback != null && k.callback!.isNotEmpty;
     final isOwned = k.id != null && options.states && (_owned.containsKey(k.id) || (_toggles[k.id]?.isNotEmpty ?? false));
     final hasStates = k.states.isNotEmpty || k.ranges.any((b) => b.states.isNotEmpty);
-    if (!isLink && !isCallback && !isOwned && !hasStates) return null;
+    if (!isLink && !isOwned && !hasStates) return null;
     if (k.starting != null || k.frame != null) return null;
     if ((k['vertical-align'] ?? 'baseline') != 'baseline' || (k['position'] ?? 'static') != 'static') return null;
     for (final side in const ['top', 'right', 'bottom', 'left']) {
