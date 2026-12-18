@@ -3,7 +3,7 @@
 // imports so `bun build --compile` produces a self-contained `h2f-reader`.
 
 import postcss from "postcss";
-import { __unstable__loadDesignSystem } from "tailwindcss";
+import { __unstable__loadDesignSystem, compile } from "tailwindcss";
 import themeCss from "tailwindcss/theme.css" with { type: "text" };
 import preflightCss from "tailwindcss/preflight.css" with { type: "text" };
 import utilitiesCss from "tailwindcss/utilities.css" with { type: "text" };
@@ -15,58 +15,81 @@ const INDEX_CSS = [
   '@import "./utilities.css" layer(utilities);',
 ].join("\n");
 
+const STATIC_THEME_CSS = themeCss.replace("@theme default {", "@theme default static {");
+const BUILTIN_ANIMATE_UTILITIES = ["animate-spin", "animate-ping", "animate-pulse", "animate-bounce"];
+
 type DesignSystem = Awaited<ReturnType<typeof __unstable__loadDesignSystem>>;
 
 let cachedDesignSystem: DesignSystem | null = null;
 let cachedThemeLayer = "";
 let cachedPreflightLayer = "";
+let cachedKeyframes = new Map<string, string>();
 let initPromise: Promise<DesignSystem> | null = null;
 
-/** Drops standalone Firefox/WebKit vendor form-control quirk rules from
- *  Tailwind's preflight via PostCSS AST so h2f's static reader emits no
- *  spurious vendor-selector warnings while keeping all standard preflight
- *  resets (`box-sizing: border-box`, `margin: 0`, `padding: 0`, etc.) intact. */
-function cleanPreflightCss(css: string): string {
-  const root = postcss.parse(css);
-  root.walkRules((rule) => {
-    if (/(?::-moz-|::-webkit-)/.test(rule.selector)) {
-      rule.remove();
+function makeLoader(themeSource: string) {
+  return async (id: string) => {
+    if (id === "tailwindcss" || id === "tailwindcss/index.css") {
+      return { path: "tailwindcss/index.css", base: "/", content: INDEX_CSS };
     }
-  });
-  return `@layer base {\n${root.toString()}\n}`;
+    if (id === "./theme.css" || id === "tailwindcss/theme.css") {
+      return { path: "tailwindcss/theme.css", base: "/", content: themeSource };
+    }
+    if (id === "./preflight.css" || id === "tailwindcss/preflight.css") {
+      return { path: "tailwindcss/preflight.css", base: "/", content: preflightCss };
+    }
+    if (id === "./utilities.css" || id === "tailwindcss/utilities.css") {
+      return { path: "tailwindcss/utilities.css", base: "/", content: utilitiesCss };
+    }
+    throw new Error(`unsupported Tailwind stylesheet import: ${id}`);
+  };
 }
 
-function buildThemeLayer(ds: DesignSystem): string {
-  const decls: string[] = [];
-  for (const [key, entry] of ds.theme.entries()) {
-    const val = (entry as any)?.value;
-    if (typeof val === "string" && key.startsWith("--")) {
-      decls.push(`  ${key}: ${val};`);
+/** Strips Firefox/WebKit vendor form-control quirk selectors from compiled
+ *  Tailwind preflight via PostCSS AST so h2f's static reader emits no spurious
+ *  vendor-selector warnings while preserving every standard preflight reset
+ *  and compiled theme font stack. */
+function stripVendorSelectors(atRule: postcss.AtRule): string {
+  atRule.walkRules((rule) => {
+    const kept = rule.selectors.filter((sel) => !/(?::-moz-|::-webkit-)/.test(sel));
+    if (kept.length === 0) {
+      rule.remove();
+    } else if (kept.length !== rule.selectors.length) {
+      rule.selectors = kept;
     }
-  }
-  return `@layer theme {\n  :root, :host {\n${decls.join("\n")}\n  }\n}`;
+  });
+  return atRule.toString();
 }
 
 async function loadDesignSystem(): Promise<DesignSystem> {
-  const ds = await __unstable__loadDesignSystem('@import "tailwindcss";', {
-    loadStylesheet: async (id: string) => {
-      if (id === "tailwindcss" || id === "tailwindcss/index.css") {
-        return { path: "tailwindcss/index.css", base: "/", content: INDEX_CSS };
-      }
-      if (id === "./theme.css" || id === "tailwindcss/theme.css") {
-        return { path: "tailwindcss/theme.css", base: "/", content: themeCss };
-      }
-      if (id === "./preflight.css" || id === "tailwindcss/preflight.css") {
-        return { path: "tailwindcss/preflight.css", base: "/", content: preflightCss };
-      }
-      if (id === "./utilities.css" || id === "tailwindcss/utilities.css") {
-        return { path: "tailwindcss/utilities.css", base: "/", content: utilitiesCss };
-      }
-      throw new Error(`unsupported Tailwind stylesheet import: ${id}`);
-    },
-  });
-  cachedThemeLayer = buildThemeLayer(ds);
-  cachedPreflightLayer = cleanPreflightCss(preflightCss);
+  const [compiled, ds] = await Promise.all([
+    compile(INDEX_CSS, { loadStylesheet: makeLoader(STATIC_THEME_CSS) }),
+    __unstable__loadDesignSystem('@import "tailwindcss";', { loadStylesheet: makeLoader(themeCss) }),
+  ]);
+
+  // Compile theme, preflight, and built-in keyframes through Tailwind's own
+  // compiler once so `--theme(...)` expressions and `@keyframes` are fully resolved.
+  const fullCompiled = compiled.build(BUILTIN_ANIMATE_UTILITIES);
+  const root = postcss.parse(fullCompiled);
+
+  let themeLayer = "";
+  let baseLayer = "";
+  const keyframes = new Map<string, string>();
+
+  for (const node of root.nodes) {
+    if (node.type !== "atrule") continue;
+    if (node.name === "layer" && node.params.trim() === "theme") {
+      themeLayer = node.toString();
+    } else if (node.name === "layer" && node.params.trim() === "base") {
+      baseLayer = stripVendorSelectors(node);
+    } else if (node.name === "keyframes") {
+      const name = node.params.trim();
+      if (name) keyframes.set(name, node.toString());
+    }
+  }
+
+  cachedThemeLayer = themeLayer;
+  cachedPreflightLayer = baseLayer;
+  cachedKeyframes = keyframes;
   cachedDesignSystem = ds;
   return ds;
 }
@@ -85,11 +108,18 @@ export function isTailwindReady(): boolean {
 
 /** Compiles only the Tailwind utility classes actually present in [candidates].
  *  Stateless across calls; returns "" when no Tailwind utility matched (so pure
- *  custom-CSS / inline-style JSX files are not altered by Tailwind preflight). */
+ *  custom-CSS / inline-style JSX files are not altered by Tailwind preflight).
+ *  Throws an actionable error if called synchronously on a cold process with
+ *  non-empty candidates before `prepareTailwind()` / `readPageAsync()`. */
 export function compileTailwindClasses(candidates: Iterable<string>): string {
-  if (!cachedDesignSystem) return "";
   const unique = [...new Set(candidates)].filter(Boolean);
   if (unique.length === 0) return "";
+  if (!cachedDesignSystem) {
+    throw new Error(
+      "Tailwind CSS compiler is not initialized for synchronous readPage() on JSX/TSX inputs; " +
+        "call `await prepareTailwind()` first, use `readPageAsync()`, or pass `{ tailwind: false }`.",
+    );
+  }
 
   // Order candidates by Tailwind's canonical specificity/cascade order.
   const ordered = cachedDesignSystem
@@ -105,19 +135,33 @@ export function compileTailwindClasses(candidates: Iterable<string>): string {
   const rawRules = cachedDesignSystem.candidatesToCss(ordered).filter((r): r is string => r !== null);
   if (rawRules.length === 0) return "";
 
-  // Hoist `@property` rules to top level (CSS requires `@property` outside `@layer` blocks)
-  // and deduplicate them across utilities.
+  // Hoist `@property` rules to top level (CSS requires `@property` outside `@layer` blocks),
+  // deduplicate them across utilities, and collect any referenced built-in `@keyframes`.
   const properties = new Map<string, string>();
+  const usedKeyframes = new Map<string, string>();
   const utilityRules: string[] = [];
-  const propRx = /@property\s+(--[\w-]+)\s*\{[^}]*\}/g;
 
-  for (const rule of rawRules) {
-    const stripped = rule
-      .replace(propRx, (match, name: string) => {
-        if (!properties.has(name)) properties.set(name, match.trim());
-        return "";
-      })
-      .trim();
+  const trackKeyframes = (declValue: string) => {
+    for (const [kfName, kfCss] of cachedKeyframes) {
+      if (usedKeyframes.has(kfName)) continue;
+      const rx = new RegExp(`(?:--animate-${kfName}\\b|\\b${kfName}\\b)`);
+      if (rx.test(declValue)) usedKeyframes.set(kfName, kfCss);
+    }
+  };
+
+  for (const rawRule of rawRules) {
+    const ast = postcss.parse(rawRule);
+    ast.walkAtRules("property", (atRule) => {
+      const name = atRule.params.trim();
+      if (name && !properties.has(name)) properties.set(name, atRule.toString().trim());
+      atRule.remove();
+    });
+    ast.walkDecls((decl) => {
+      if (decl.prop === "animation" || decl.prop === "animation-name") {
+        trackKeyframes(decl.value);
+      }
+    });
+    const stripped = ast.toString().trim();
     if (stripped) utilityRules.push(stripped);
   }
 
@@ -126,6 +170,9 @@ export function compileTailwindClasses(candidates: Iterable<string>): string {
     cachedThemeLayer,
     cachedPreflightLayer,
     `@layer utilities {\n${utilityRules.join("\n")}\n}`,
+    ...[...usedKeyframes.values()],
     ...[...properties.values()],
-  ].join("\n");
+  ]
+    .filter(Boolean)
+    .join("\n");
 }

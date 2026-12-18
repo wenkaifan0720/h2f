@@ -110,7 +110,7 @@ export function AccountRow({ title, subtitle, amount, onSelect }: AccountRowProp
         <span className="text-base font-semibold text-white">{title}</span>
         <span className="text-xs text-zinc-400">{subtitle}</span>
       </div>
-      <span className="text-base font-semibold text-white">{amount}</span>
+      <span className="text-base font-semibold text-white whitespace-nowrap">{amount}</span>
     </div>
   );
 }
@@ -236,6 +236,186 @@ export default function ActivityScreen() {
         workingDirectory: outDir.path,
       );
       expect(analyze.exitCode, 0, reason: 'flutter analyze failed:\n${analyze.stdout}\n${analyze.stderr}');
+    } finally {
+      if (tmp.existsSync()) tmp.deleteSync(recursive: true);
+    }
+  }, timeout: const Timeout(Duration(seconds: 90)));
+
+  test('P0.3 + P1.8 + P1.11 + P1.12: generated Flutter layout measures real Tailwind line heights, clickable inline span, forwarded children, and ExcludeSemantics', () async {
+    final tmp = Directory.systemTemp.createTempSync('h2f_jsx_layout_');
+    try {
+      final srcFile = File('${tmp.path}/TypeAndTap.tsx')..writeAsStringSync('''
+const Wrap = (props: any) => <div {...props} />;
+
+export default function TypeAndTap({ onGo }: { onGo?: () => void }) {
+  return (
+    <div className="flex flex-col gap-2 p-4 bg-white text-black">
+      <span className="text-sm">Small line</span>
+      <span className="text-lg">Large line</span>
+      <span className="text-2xl">Hero line</span>
+      <p className="text-base">Before <span onClick={onGo}>Click</span> after</p>
+      <Wrap><b>Forwarded</b></Wrap>
+      <div aria-hidden={true}>Decorative</div>
+    </div>
+  );
+}
+''');
+      final outDir = Directory('${tmp.path}/out');
+      final res = await Process.run(
+        Platform.resolvedExecutable,
+        ['run', 'bin/h2f.dart', 'convert', srcFile.path, '--name', 'tw_layout_pkg', '-o', outDir.path],
+        workingDirectory: Directory.current.path,
+      );
+      expect(res.exitCode, 0, reason: 'stdout:\n${res.stdout}\nstderr:\n${res.stderr}');
+
+      final screenDart = File('${outDir.path}/lib/src/typeandtap.dart').readAsStringSync();
+      expect(screenDart, contains('ExcludeSemantics('));
+      expect(screenDart, contains('GestureDetector('));
+      expect(screenDart, contains('Forwarded'));
+
+      final manifest = jsonDecode(File('${outDir.path}/h2f_manifest.json').readAsStringSync()) as Map<String, dynamic>;
+      final screenClass = ((manifest['screens'] as List).single as Map)['className'] as String;
+
+      // Write a real Flutter widget test measuring rendered line heights and tap scope.
+      File('${outDir.path}/test/layout_metrics_test.dart').writeAsStringSync('''
+import 'package:flutter/widgets.dart';
+import 'package:flutter_test/flutter_test.dart';
+import 'package:tw_layout_pkg/tw_layout_pkg.dart';
+
+void main() {
+  testWidgets('Tailwind text-* line heights, clickable span, forwarded child, and ExcludeSemantics', (tester) async {
+    await tester.binding.setSurfaceSize(const Size(390, 844));
+    await tester.pumpWidget(const Directionality(
+      textDirection: TextDirection.ltr,
+      child: $screenClass(),
+    ));
+    await tester.pumpAndSettle();
+
+    final smH = tester.getSize(find.text('Small line')).height;
+    final lgH = tester.getSize(find.text('Large line')).height;
+    final xl2H = tester.getSize(find.text('Hero line')).height;
+
+    expect(smH, closeTo(20.0, 1.5), reason: 'text-sm height was \$smH');
+    expect(lgH, closeTo(28.0, 1.5), reason: 'text-lg height was \$lgH');
+    expect(xl2H, closeTo(32.0, 1.5), reason: 'text-2xl height was \$xl2H');
+
+    // Clickable inline span renders with its own GestureDetector scoped to "Click", not the whole paragraph.
+    final clickFinder = find.text('Click');
+    expect(clickFinder, findsOneWidget);
+    final clickGd = find.ancestor(of: clickFinder, matching: find.byType(GestureDetector));
+    expect(clickGd, findsOneWidget);
+    final clickRect = tester.getRect(clickGd);
+    final paraFinder = find.byWidgetPredicate((w) => w is Text && (w.textSpan?.toPlainText().contains('Before') ?? false));
+    expect(paraFinder, findsOneWidget);
+    final paraRect = tester.getRect(paraFinder);
+    expect(clickRect.width, lessThan(paraRect.width));
+
+    // Forwarded children render visibly (non-zero height) and ExcludeSemantics wraps aria-hidden.
+    expect(find.text('Forwarded'), findsOneWidget);
+    expect(tester.getSize(find.text('Forwarded')).height, greaterThan(10));
+    expect(
+      find.ancestor(of: find.text('Decorative'), matching: find.byType(ExcludeSemantics)),
+      findsOneWidget,
+    );
+  });
+}
+''');
+
+      var pubGet = await Process.run('flutter', ['pub', 'get', '--offline'], workingDirectory: outDir.path);
+      if (pubGet.exitCode != 0) {
+        pubGet = await Process.run('flutter', ['pub', 'get'], workingDirectory: outDir.path);
+      }
+      expect(pubGet.exitCode, 0, reason: 'flutter pub get failed:\n${pubGet.stdout}\n${pubGet.stderr}');
+
+      final ftest = await Process.run(
+        'flutter',
+        ['test', '--no-pub', 'test/layout_metrics_test.dart'],
+        workingDirectory: outDir.path,
+      );
+      expect(ftest.exitCode, 0, reason: 'flutter test failed:\n${ftest.stdout}\n${ftest.stderr}');
+    } finally {
+      if (tmp.existsSync()) tmp.deleteSync(recursive: true);
+    }
+  }, timeout: const Timeout(Duration(seconds: 90)));
+
+  test('P0.1 + P1.13 + P2.5: directory discovery enforces symlink confinement, Babel barrel/cycle graph, and --html-only', () async {
+    final tmp = Directory.systemTemp.createTempSync('h2f_jsx_cli_disc_');
+    try {
+      // 1) P0.1: symlinked non-UTF-8 file outside scanned directory fails confinement before reading.
+      final outsideBin = File('${tmp.path}/outside.tsx')..writeAsBytesSync([0xFF, 0xFE, 0x00, 0x80]);
+      final symDir = Directory('${tmp.path}/sym_site')..createSync();
+      File('${symDir.path}/Home.tsx').writeAsStringSync('export default () => <div>Home</div>;');
+      Link('${symDir.path}/BadLink.tsx').createSync(outsideBin.path);
+      final symRes = await Process.run(
+        Platform.resolvedExecutable,
+        ['run', 'bin/h2f.dart', 'convert', symDir.path, '-o', '${tmp.path}/out_sym'],
+        workingDirectory: Directory.current.path,
+      );
+      expect(symRes.exitCode, isNot(0));
+      expect(symRes.stderr.toString(), contains('resolves outside'));
+      expect(symRes.stderr.toString(), isNot(contains('FormatException')));
+
+      // 2) P1.13: comments & import type keep Settings, barrel skips Tile, side-effect skips data helper.
+      final graphDir = Directory('${tmp.path}/graph_site')..createSync();
+      Directory('${graphDir.path}/components').createSync();
+      File('${graphDir.path}/components/Tile.tsx').writeAsStringSync('export const Tile = () => <div>Tile</div>;');
+      File('${graphDir.path}/components/index.ts').writeAsStringSync('export { Tile } from "./Tile";');
+      File('${graphDir.path}/data.tsx').writeAsStringSync('export const VAL = 1;');
+      File('${graphDir.path}/Settings.tsx').writeAsStringSync(
+        'export type SettingsProps = { a?: string }; export default function Settings() { return <div>Settings</div>; }',
+      );
+      File('${graphDir.path}/Home.tsx').writeAsStringSync('''
+// import Settings from "./Settings";
+import type { SettingsProps } from "./Settings";
+import { Tile } from"./components";
+import "./data";
+export default function Home(_p: SettingsProps) { return <Tile />; }
+''');
+      final graphOut = '${tmp.path}/out_graph';
+      final graphRes = await Process.run(
+        Platform.resolvedExecutable,
+        ['run', 'bin/h2f.dart', 'convert', graphDir.path, '--name', 'graph_pkg', '-o', graphOut],
+        workingDirectory: Directory.current.path,
+      );
+      expect(graphRes.exitCode, 0, reason: 'stdout:\n${graphRes.stdout}\nstderr:\n${graphRes.stderr}');
+      final graphManifest = jsonDecode(File('$graphOut/h2f_manifest.json').readAsStringSync()) as Map<String, dynamic>;
+      final graphIds = [for (final s in graphManifest['screens'] as List) (s as Map)['id'] as String]..sort();
+      expect(graphIds, ['Home', 'Settings']);
+
+      // 3) P1.13: cyclic JSX modules beside an HTML file fail with a cycle error instead of disappearing.
+      final cycDir = Directory('${tmp.path}/cyc_site')..createSync();
+      File('${cycDir.path}/index.html').writeAsStringSync('<!doctype html><html><body><div>Hi</div></body></html>');
+      File('${cycDir.path}/A.tsx').writeAsStringSync('import { B } from "./B"; export const A = () => <B />;');
+      File('${cycDir.path}/B.tsx').writeAsStringSync('import { A } from "./A"; export const B = () => <A />;');
+      final cycRes = await Process.run(
+        Platform.resolvedExecutable,
+        ['run', 'bin/h2f.dart', 'convert', cycDir.path, '-o', '${tmp.path}/out_cyc'],
+        workingDirectory: Directory.current.path,
+      );
+      expect(cycRes.exitCode, isNot(0));
+      expect(cycRes.stderr.toString(), contains('circular JSX module import'));
+
+      // 4) P2.5: mixed HTML + stateful React directory fails by default, succeeds with --html-only.
+      final mixDir = Directory('${tmp.path}/mix_site')..createSync();
+      File('${mixDir.path}/index.html').writeAsStringSync('<!doctype html><html><body><div>Static</div></body></html>');
+      File('${mixDir.path}/app.tsx').writeAsStringSync(
+        'import { useState } from "react"; export default function App() { const [n] = useState(0); return <div>{n}</div>; }',
+      );
+      final mixFail = await Process.run(
+        Platform.resolvedExecutable,
+        ['run', 'bin/h2f.dart', 'convert', mixDir.path, '-o', '${tmp.path}/out_mix_fail'],
+        workingDirectory: Directory.current.path,
+      );
+      expect(mixFail.exitCode, isNot(0));
+      final mixOut = '${tmp.path}/out_mix_ok';
+      final mixOk = await Process.run(
+        Platform.resolvedExecutable,
+        ['run', 'bin/h2f.dart', 'convert', mixDir.path, '--html-only', '--name', 'mix_pkg', '-o', mixOut],
+        workingDirectory: Directory.current.path,
+      );
+      expect(mixOk.exitCode, 0, reason: 'stdout:\n${mixOk.stdout}\nstderr:\n${mixOk.stderr}');
+      final mixManifest = jsonDecode(File('$mixOut/h2f_manifest.json').readAsStringSync()) as Map<String, dynamic>;
+      expect((mixManifest['screens'] as List).length, 1);
     } finally {
       if (tmp.existsSync()) tmp.deleteSync(recursive: true);
     }

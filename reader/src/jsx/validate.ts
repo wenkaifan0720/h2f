@@ -6,6 +6,7 @@
 //   classes, async/await, and arbitrary third-party packages.
 
 import { parse, type ParseResult } from "@babel/parser";
+import { FORBIDDEN_INTRINSIC_TAGS } from "./style.ts";
 
 export type JsxValidationCode =
   | "SYNTAX_ERROR"
@@ -43,10 +44,22 @@ export type ComponentDeclInfo = {
   propNames: string[];
 };
 
+export type ValidatedImport =
+  | { kind: "css"; source: string }
+  | {
+      kind: "module";
+      source: string;
+      defaultName?: string;
+      namespaceName?: string;
+      named: { imported: string; local: string }[];
+    };
+
 export type ValidatedModule = {
   filePath: string;
   ast: ParseResult<any>;
   isBareJsx: boolean;
+  /** Source-ordered runtime CSS and relative module imports. */
+  imports: ValidatedImport[];
   cssImports: string[];
   moduleImports: {
     source: string;
@@ -54,6 +67,10 @@ export type ValidatedModule = {
     namespaceName?: string;
     named: { imported: string; local: string }[];
   }[];
+  reactBindings: {
+    fragmentAliases: string[];
+    reactAliases: string[];
+  };
   components: ComponentDeclInfo[];
 };
 
@@ -300,8 +317,10 @@ export function parseAndValidateJsx(source: string, filePath: string): Validated
     throw new JsxValidationError("SYNTAX_ERROR", err?.message ?? String(err), filePath, line, column);
   }
 
+  const imports: ValidatedImport[] = [];
   const cssImports: string[] = [];
   const moduleImports: ValidatedModule["moduleImports"] = [];
+  const reactBindings: ValidatedModule["reactBindings"] = { fragmentAliases: [], reactAliases: [] };
   const components: ComponentDeclInfo[] = [];
   const typeCallbacks = collectTypeCallbackProps(ast);
 
@@ -478,6 +497,12 @@ export function parseAndValidateJsx(source: string, filePath: string): Validated
         return;
       }
       case "JSXElement": {
+        const openingName = expr.openingElement?.name;
+        if (openingName?.type === "JSXIdentifier" && !/^[A-Z]/.test(openingName.name)) {
+          if (FORBIDDEN_INTRINSIC_TAGS.has(openingName.name.toLowerCase())) {
+            fail(filePath, openingName, "FORBIDDEN_EXPRESSION", `active HTML element <${openingName.name}> is not allowed in Pure UI-JSX`);
+          }
+        }
         for (const attr of expr.openingElement?.attributes ?? []) {
           if (attr.type === "JSXSpreadAttribute") {
             validateExpr(attr.argument, false);
@@ -492,23 +517,40 @@ export function parseAndValidateJsx(source: string, filePath: string): Validated
               fail(filePath, attr, "FORBIDDEN_EXPRESSION", `"dangerouslySetInnerHTML" is not allowed in Pure UI-JSX`);
             }
             const isEventProp = EVENT_PROP_RX.test(attrName);
-            if (attr.value?.type === "JSXExpressionContainer") {
-              validateExpr(attr.value.expression, isEventProp);
+            if (!isEventProp && /^on[a-z]/i.test(attrName)) {
+              fail(filePath, attr, "FORBIDDEN_EXPRESSION", `raw HTML event attribute "${attrName}" is not allowed in Pure UI-JSX`);
             }
+            if (!attr.value || attr.value.type === "StringLiteral") {
+              if (isEventProp && attr.value?.type === "StringLiteral") {
+                fail(filePath, attr, "FORBIDDEN_EXPRESSION", `event prop "${attrName}" cannot be a raw string in Pure UI-JSX`);
+              }
+            } else if (attr.value.type === "JSXExpressionContainer") {
+              validateExpr(attr.value.expression, isEventProp);
+            } else if (attr.value.type === "JSXElement" || attr.value.type === "JSXFragment") {
+              validateExpr(attr.value, false);
+            } else {
+              fail(filePath, attr.value, "FORBIDDEN_EXPRESSION", `unsupported JSX attribute value "${attr.value.type}" in Pure UI-JSX`);
+            }
+          } else {
+            fail(filePath, attr, "FORBIDDEN_EXPRESSION", `unsupported JSX attribute node "${attr.type}" in Pure UI-JSX`);
           }
         }
         for (const child of expr.children ?? []) {
-          if (child.type === "JSXExpressionContainer") validateExpr(child.expression, false);
+          if (child.type === "JSXText") continue;
+          else if (child.type === "JSXExpressionContainer") validateExpr(child.expression, false);
           else if (child.type === "JSXSpreadChild") validateExpr(child.expression, false);
           else if (child.type === "JSXElement" || child.type === "JSXFragment") validateExpr(child, false);
+          else fail(filePath, child, "FORBIDDEN_EXPRESSION", `unsupported JSX child node "${child.type}" in Pure UI-JSX`);
         }
         return;
       }
       case "JSXFragment":
         for (const child of expr.children ?? []) {
-          if (child.type === "JSXExpressionContainer") validateExpr(child.expression, false);
+          if (child.type === "JSXText") continue;
+          else if (child.type === "JSXExpressionContainer") validateExpr(child.expression, false);
           else if (child.type === "JSXSpreadChild") validateExpr(child.expression, false);
           else if (child.type === "JSXElement" || child.type === "JSXFragment") validateExpr(child, false);
+          else fail(filePath, child, "FORBIDDEN_EXPRESSION", `unsupported JSX child node "${child.type}" in Pure UI-JSX`);
         }
         return;
       case "TSAsExpression":
@@ -548,7 +590,7 @@ export function parseAndValidateJsx(source: string, filePath: string): Validated
     (nonEmpty[0].expression.type === "JSXElement" || nonEmpty[0].expression.type === "JSXFragment")
   ) {
     validateExpr(nonEmpty[0].expression, false);
-    return { filePath, ast, isBareJsx: true, cssImports, moduleImports, components };
+    return { filePath, ast, isBareJsx: true, imports, cssImports, moduleImports, reactBindings, components };
   }
 
   for (const stmt of body) {
@@ -560,13 +602,24 @@ export function parseAndValidateJsx(source: string, filePath: string): Validated
       case "ImportDeclaration": {
         if (stmt.importKind === "type") break;
         const src: string = stmt.source?.value ?? "";
+        const rawSpecs: any[] = stmt.specifiers ?? [];
+        // Skip imports where every specifier is type-only (`import { type Foo } from "./bar"`).
+        if (rawSpecs.length > 0 && rawSpecs.every((s) => s.importKind === "type")) {
+          break;
+        }
         if (src === "react" || src === "react/jsx-runtime") {
-          for (const spec of stmt.specifiers ?? []) {
+          for (const spec of rawSpecs) {
             if (spec.importKind === "type") continue;
-            if (spec.type === "ImportDefaultSpecifier" || spec.type === "ImportNamespaceSpecifier") continue;
+            if (spec.type === "ImportDefaultSpecifier" || spec.type === "ImportNamespaceSpecifier") {
+              if (spec.local?.name) reactBindings.reactAliases.push(spec.local.name);
+              continue;
+            }
             if (spec.type === "ImportSpecifier") {
               const imported = spec.imported?.name ?? spec.imported?.value ?? "";
-              if (imported === "Fragment") continue;
+              if (imported === "Fragment") {
+                if (spec.local?.name) reactBindings.fragmentAliases.push(spec.local.name);
+                continue;
+              }
               if (HOOK_RX.test(imported)) {
                 fail(filePath, spec, "FORBIDDEN_HOOK", `React hook "${imported}" cannot be imported in Pure UI-JSX`);
               }
@@ -580,10 +633,11 @@ export function parseAndValidateJsx(source: string, filePath: string): Validated
         }
         if (isCssImport(src)) {
           cssImports.push(src);
+          imports.push({ kind: "css", source: src });
           break;
         }
         const entry: ValidatedModule["moduleImports"][number] = { source: src, named: [] };
-        for (const spec of stmt.specifiers ?? []) {
+        for (const spec of rawSpecs) {
           if (spec.importKind === "type") continue;
           if (spec.type === "ImportDefaultSpecifier") entry.defaultName = spec.local.name;
           else if (spec.type === "ImportNamespaceSpecifier") entry.namespaceName = spec.local.name;
@@ -592,6 +646,7 @@ export function parseAndValidateJsx(source: string, filePath: string): Validated
           }
         }
         moduleImports.push(entry);
+        imports.push({ kind: "module", ...entry });
         break;
       }
       case "VariableDeclaration":
@@ -615,7 +670,9 @@ export function parseAndValidateJsx(source: string, filePath: string): Validated
         break;
       case "ExportNamedDeclaration": {
         if (stmt.exportKind === "type") break;
+        const specs: any[] = stmt.specifiers ?? [];
         if (stmt.source) {
+          if (specs.length > 0 && specs.every((s) => s.exportKind === "type")) break;
           const src: string = stmt.source.value ?? "";
           if (!isRelativeImport(src)) {
             fail(filePath, stmt.source, "FORBIDDEN_IMPORT", `re-exporting from external package "${src}" is not allowed in Pure UI-JSX`);
@@ -623,7 +680,26 @@ export function parseAndValidateJsx(source: string, filePath: string): Validated
           break;
         }
         const decl = stmt.declaration;
-        if (!decl) break;
+        if (!decl) {
+          for (const spec of specs) {
+            if (spec.exportKind === "type" || spec.type !== "ExportSpecifier") continue;
+            const localName: string = spec.local?.name ?? "";
+            const exportedName: string = spec.exported?.name ?? spec.exported?.value ?? "";
+            if (FORBIDDEN_GLOBALS.has(localName)) {
+              fail(filePath, spec, "FORBIDDEN_GLOBAL", `cannot export forbidden global "${localName}"`);
+            }
+            if (HOOK_RX.test(localName)) {
+              fail(filePath, spec, "FORBIDDEN_HOOK", `React hook "${localName}" cannot be exported in Pure UI-JSX`);
+            }
+            for (const c of components) {
+              if (c.name === localName) {
+                c.exported = true;
+                if (exportedName === "default") c.isDefault = true;
+              }
+            }
+          }
+          break;
+        }
         if (decl.type === "TSTypeAliasDeclaration" || decl.type === "TSInterfaceDeclaration") break;
         if (decl.type === "FunctionDeclaration") {
           validateFunctionNode(decl, false);
@@ -647,6 +723,14 @@ export function parseAndValidateJsx(source: string, filePath: string): Validated
         }
         break;
       }
+      case "ExportAllDeclaration": {
+        if (stmt.exportKind === "type") break;
+        const src: string = stmt.source?.value ?? "";
+        if (!isRelativeImport(src)) {
+          fail(filePath, stmt.source, "FORBIDDEN_IMPORT", `re-exporting from external package "${src}" is not allowed in Pure UI-JSX`);
+        }
+        break;
+      }
       case "ExportDefaultDeclaration": {
         const decl = stmt.declaration;
         if (decl.type === "FunctionDeclaration") {
@@ -667,5 +751,44 @@ export function parseAndValidateJsx(source: string, filePath: string): Validated
     }
   }
 
-  return { filePath, ast, isBareJsx: false, cssImports, moduleImports, components };
+  return { filePath, ast, isBareJsx: false, imports, cssImports, moduleImports, reactBindings, components };
+}
+
+/** Extracts runtime relative module specifiers (imports and re-exports) from any
+ *  JS/TS/JSX/TSX module using Babel's real parser so comments, strings, and
+ *  type-only imports/exports are never misclassified as runtime dependencies. */
+export function extractRuntimeRelativeImports(source: string, filePath: string): string[] {
+  let ast: ParseResult<any>;
+  try {
+    ast = parse(source, {
+      sourceType: "module",
+      plugins: ["jsx", "typescript"],
+      errorRecovery: false,
+    });
+  } catch (err: any) {
+    const line = err?.loc?.line ?? 1;
+    const column = (err?.loc?.column ?? 0) + 1;
+    throw new JsxValidationError("SYNTAX_ERROR", err?.message ?? String(err), filePath, line, column);
+  }
+  const deps: string[] = [];
+  for (const stmt of ast.program.body ?? []) {
+    if (stmt.type === "ImportDeclaration") {
+      if (stmt.importKind === "type") continue;
+      const specs: any[] = stmt.specifiers ?? [];
+      if (specs.length > 0 && specs.every((s) => s.importKind === "type")) continue;
+      const src: string = stmt.source?.value ?? "";
+      if (isRelativeImport(src) && !isCssImport(src)) deps.push(src);
+    } else if (stmt.type === "ExportNamedDeclaration" && stmt.source) {
+      if (stmt.exportKind === "type") continue;
+      const specs: any[] = stmt.specifiers ?? [];
+      if (specs.length > 0 && specs.every((s) => s.exportKind === "type")) continue;
+      const src: string = stmt.source.value ?? "";
+      if (isRelativeImport(src) && !isCssImport(src)) deps.push(src);
+    } else if (stmt.type === "ExportAllDeclaration" && stmt.source) {
+      if (stmt.exportKind === "type") continue;
+      const src: string = stmt.source.value ?? "";
+      if (isRelativeImport(src) && !isCssImport(src)) deps.push(src);
+    }
+  }
+  return deps;
 }

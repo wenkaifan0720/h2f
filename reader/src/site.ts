@@ -52,6 +52,16 @@ export class Site {
   constructor(readonly root: string, readonly htmlPath: string, readonly fontsDir: string | null, picsDir: string | null, readonly standIns: string | null = null, extraRoots: string[] = []) {
     const rel = relative(root, htmlPath);
     if (rel.startsWith("..")) throw new Error(htmlPath + " is not under the site root " + root);
+    const realRoot = realDir(root);
+    if (realRoot && existsSync(htmlPath)) {
+      let realHtml: string;
+      try { realHtml = realpathSync(htmlPath); } catch {
+        throw new Error(htmlPath + " cannot be resolved under the site root " + root);
+      }
+      if (!statSync(realHtml).isFile() || !insideRoot(realHtml, realRoot)) {
+        throw new Error(htmlPath + " is not under the site root " + root);
+      }
+    }
     this.pageUrl = new URL("/" + rel.split(sep).map(encodeURIComponent).join("/"), ORIGIN).href;
     this.baseUrl = this.pageUrl;
     // picture:<id> references: the site's pics folder (where reader-compare stages them), then --pics

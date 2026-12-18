@@ -103,7 +103,6 @@ final _pageExt = RegExp(r'\.(?:html?|jsx|tsx)$', caseSensitive: false);
 final _cssExt = RegExp(r'\.css$', caseSensitive: false);
 final _jsonExt = RegExp(r'\.json$', caseSensitive: false);
 final _viewportRx = RegExp(r'^(\d+)x(\d+)$');
-final _relImportRx = RegExp(r'''(?:import|export)\s+[^'"]*?from\s+['"](\.\.?/[^'"]+)['"]''');
 
 class _InputJob {
   _InputJob.json(this.path)
@@ -159,6 +158,7 @@ Future<void> main(List<String> args) async {
       harness;
   var states = true,
       tailwind = true,
+      htmlOnly = false,
       referenceOnly = false,
       fillFrame = true,
       sourceShapeOnly = true,
@@ -232,6 +232,8 @@ Future<void> main(List<String> args) async {
         states = false;
       case '--no-tailwind':
         tailwind = false;
+      case '--html-only':
+        htmlOnly = true;
       case '--no-web-links':
         webLinks = false;
       // Advanced & legacy/compatibility aliases (accepted silently; omitted from public --help).
@@ -367,7 +369,14 @@ Future<void> main(List<String> args) async {
     return;
   }
 
-  final discovered = _discoverInputs(rawInputs, out);
+  reader = _resolveReaderBinary(reader);
+  final discovered = await _discoverInputs(
+    rawInputs,
+    out,
+    siteRoot: siteRoot,
+    htmlOnly: htmlOnly,
+    reader: reader,
+  );
   if (discovered == null) {
     exitCode = 64;
     return;
@@ -396,7 +405,6 @@ Future<void> main(List<String> args) async {
   final watch = Stopwatch()..start();
   final tmp = Directory.systemTemp.createTempSync('h2f_convert_');
   try {
-    reader = _resolveReaderBinary(reader);
     final readerExit = await _resolveHtmlJobs(
       htmlJobs,
       extraCss: extraCss,
@@ -495,12 +503,19 @@ bool _isInsideDir(String child, String dir) {
   return child == cleanDir || child.startsWith('$cleanDir$sep');
 }
 
-({List<_InputJob> jobs, List<String> extraCss})? _discoverInputs(List<String> rawInputs, String outDir) {
+Future<({List<_InputJob> jobs, List<String> extraCss})?> _discoverInputs(
+  List<String> rawInputs,
+  String outDir, {
+  String? siteRoot,
+  bool htmlOnly = false,
+  String? reader,
+}) async {
   final jobs = <_InputJob>[];
   final extraCss = <String>[];
   final seenJobs = <String>{};
   final seenCss = <String>{};
   final outReal = _canonicalPath(outDir);
+  final explicitRootReal = siteRoot != null ? _canonicalPath(siteRoot) : null;
 
   for (final input in rawInputs) {
     final type = FileSystemEntity.typeSync(input, followLinks: true);
@@ -510,22 +525,43 @@ bool _isInsideDir(String child, String dir) {
     }
     if (type == FileSystemEntityType.directory) {
       final dirReal = _canonicalPath(input);
+      if (FileSystemEntity.typeSync(dirReal, followLinks: false) != FileSystemEntityType.directory) {
+        stderr.writeln('$input: not a directory');
+        return null;
+      }
+      final confineRoot = explicitRootReal ?? dirReal;
+      if (!_isInsideDir(dirReal, confineRoot)) {
+        stderr.writeln('$input: outside --site-root $confineRoot');
+        return null;
+      }
       // Preserve JSON-folder precedence: a folder holding page.json is a single pre-resolved page.
       final jsonFile = File('$dirReal${Platform.pathSeparator}page.json');
       if (jsonFile.existsSync()) {
         final realJson = _canonicalPath(jsonFile.path);
+        if (FileSystemEntity.typeSync(realJson, followLinks: false) != FileSystemEntityType.file ||
+            !_isInsideDir(realJson, confineRoot)) {
+          stderr.writeln('${jsonFile.path}: resolves outside $confineRoot');
+          return null;
+        }
         if (seenJobs.add(realJson)) jobs.add(_InputJob.json(realJson));
         continue;
       }
       final found = <String>[];
       final visited = <String>{};
+      String? confinementError;
       void scan(Directory dir, {required bool isRoot}) {
+        if (confinementError != null) return;
         final real = _canonicalPath(dir.path);
+        if (FileSystemEntity.typeSync(real, followLinks: false) != FileSystemEntityType.directory) return;
+        if (!isRoot && (!_isInsideDir(real, dirReal) || !_isInsideDir(real, confineRoot))) {
+          confinementError = '${dir.path}: resolves outside $confineRoot';
+          return;
+        }
         if (!visited.add(real)) return;
         if (!isRoot && _isInsideDir(real, outReal)) return;
         List<FileSystemEntity> entries;
         try {
-          entries = dir.listSync(followLinks: true);
+          entries = dir.listSync(followLinks: false);
         } on FileSystemException {
           return;
         }
@@ -537,9 +573,22 @@ bool _isInsideDir(String child, String dir) {
           final eType = FileSystemEntity.typeSync(e.path, followLinks: true);
           if (eType == FileSystemEntityType.directory) {
             if (_alwaysSkipDirs.contains(base) || _buildSkipDirs.contains(base)) continue;
-            subDirs.add(Directory(e.path));
-          } else if (eType == FileSystemEntityType.file && (_htmlExt.hasMatch(base) || _jsxExt.hasMatch(base))) {
-            htmlHere.add(File(e.path));
+            final subReal = _canonicalPath(e.path);
+            if (!_isInsideDir(subReal, dirReal) || !_isInsideDir(subReal, confineRoot)) {
+              confinementError = '${e.path}: resolves outside $confineRoot';
+              return;
+            }
+            subDirs.add(Directory(subReal));
+          } else if (eType == FileSystemEntityType.file &&
+              (_htmlExt.hasMatch(base) || (!htmlOnly && _jsxExt.hasMatch(base)))) {
+            final fileReal = _canonicalPath(e.path);
+            if (FileSystemEntity.typeSync(fileReal, followLinks: false) != FileSystemEntityType.file ||
+                !_isInsideDir(fileReal, dirReal) ||
+                !_isInsideDir(fileReal, confineRoot)) {
+              confinementError = '${e.path}: resolves outside $confineRoot';
+              return;
+            }
+            htmlHere.add(File(fileReal));
           }
         }
         htmlHere.sort((a, b) {
@@ -552,40 +601,58 @@ bool _isInsideDir(String child, String dir) {
         });
         subDirs.sort((a, b) => a.path.toLowerCase().compareTo(b.path.toLowerCase()));
         for (final f in htmlHere) {
-          final rf = _canonicalPath(f.path);
+          final rf = f.path;
           if (_isInsideDir(rf, outReal)) continue;
           found.add(rf);
         }
         for (final d in subDirs) {
           scan(d, isRoot: false);
+          if (confinementError != null) return;
         }
       }
 
       scan(Directory(dirReal), isRoot: true);
-      // When scanning a directory containing Pure UI-JSX files, skip helper component
-      // modules that are imported by another `.jsx`/`.tsx` file in the same directory.
+      if (confinementError != null) {
+        stderr.writeln(confinementError);
+        return null;
+      }
+      // When scanning a directory containing Pure UI-JSX files, delegate to the
+      // reader's Babel runtime import/re-export graph to skip imported helper
+      // modules (including through `.ts`/`.js` barrels) and diagnose cycles.
       final importedHelpers = <String>{};
       final jsxFound = [for (final rf in found) if (_jsxExt.hasMatch(rf)) rf];
-      if (jsxFound.length > 1) {
-        final jsxSet = jsxFound.toSet();
-        for (final rf in jsxFound) {
-          final src = File(rf).readAsStringSync();
-          final parent = File(rf).parent.path;
-          for (final m in _relImportRx.allMatches(src)) {
-            final spec = m.group(1)!;
-            for (final ext in const ['', '.tsx', '.jsx', '/index.tsx', '/index.jsx']) {
-              final cand = _canonicalPath('$parent${Platform.pathSeparator}$spec$ext');
-              if (cand != rf && jsxSet.contains(cand)) {
-                importedHelpers.add(cand);
-                break;
-              }
-            }
+      if (jsxFound.isNotEmpty) {
+        if (reader == null) {
+          stderr.writeln(
+            '${jsxFound.first}: HTML/CSS reader not found (place h2f-reader beside h2f or on PATH, run `bun install` in h2f/reader, or set H2F_READER)',
+          );
+          return null;
+        }
+        final command = _command(reader);
+        final r = await Process.run(command.first, [
+          ...command.skip(1),
+          '--jsx-roots',
+          '--site-root',
+          confineRoot,
+          ...jsxFound,
+        ]);
+        if (r.exitCode != 0) {
+          stderr.write(r.stderr);
+          return null;
+        }
+        try {
+          final parsed = jsonDecode(r.stdout as String) as Map<String, dynamic>;
+          for (final h in (parsed['helpers'] as List<dynamic>? ?? const [])) {
+            importedHelpers.add(_canonicalPath(h as String));
           }
+        } catch (e) {
+          stderr.writeln('$input: failed to parse JSX root discovery output: $e');
+          return null;
         }
       }
       final filtered = [for (final rf in found) if (!importedHelpers.contains(rf)) rf];
       if (filtered.isEmpty) {
-        stderr.writeln('$input: no page.json, .html, or .jsx/.tsx files found');
+        stderr.writeln('$input: no page.json, .html${htmlOnly ? '' : ', or .jsx/.tsx'} files found');
         return null;
       }
       for (final rf in filtered) {
@@ -595,6 +662,16 @@ bool _isInsideDir(String child, String dir) {
     }
 
     final realFile = _canonicalPath(input);
+    if (FileSystemEntity.typeSync(realFile, followLinks: false) != FileSystemEntityType.file) {
+      stderr.writeln('$input: not a regular file');
+      return null;
+    }
+    if (explicitRootReal != null &&
+        (_htmlExt.hasMatch(realFile) || _jsxExt.hasMatch(realFile)) &&
+        !_isInsideDir(realFile, explicitRootReal)) {
+      stderr.writeln('$realFile: outside --site-root $explicitRootReal');
+      return null;
+    }
     if (_jsonExt.hasMatch(realFile)) {
       if (seenJobs.add(realFile)) jobs.add(_InputJob.json(realFile));
     } else if (_cssExt.hasMatch(realFile)) {
@@ -828,6 +905,7 @@ Options:
       --fonts-dir <dir>   Local font cache directory
       --no-states         Skip interactive CSS states (:hover, :checked, etc.)
       --no-tailwind       Disable in-process Tailwind CSS compilation for JSX/TSX inputs
+      --html-only         Scan directories for .html/.htm files only (skip .jsx/.tsx)
       --no-web-links      Disable external URL launcher links
       --layout <mode>     Output layout: flat (default) or modular (theme/components/screens/runtime)
       --platforms <list>  Generate preview app platforms via flutter create (e.g. web,macos)

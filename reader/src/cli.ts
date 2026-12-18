@@ -19,7 +19,7 @@
 import { mkdirSync, readFileSync, writeFileSync } from "node:fs";
 import { basename, join, resolve } from "node:path";
 import { readPage } from "./build.ts";
-import { isJsxPath, prepareTailwind } from "./jsx/index.ts";
+import { discoverJsxRoots, isJsxPath, prepareTailwind } from "./jsx/index.ts";
 
 const args = process.argv.slice(2);
 const jobs: { id: string | null; html: string; siteRoot?: string }[] = [];
@@ -28,6 +28,7 @@ let widths: number[] | undefined, ranges = true;
 let scheme: "light" | undefined;
 let states = true;
 let tailwind = true;
+let jsxRoots = false;
 let out = "", vw = 390, vh = 844, board: string | undefined, siteRoot: string | undefined, fontsDir: string | undefined, picsDir: string | undefined, standIns: string | undefined;
 
 const USAGE = "usage: cli.ts <page.html|page.jsx|page.tsx>... | --pages <list> -o <dir> [--viewport WxH] [--board id] [--site-root dir] [--fonts-dir dir] [--pics dir] [--stand-ins dir] [--extra-css file.css] [--widths W,W,...] [--no-ranges] [--no-scheme] [--no-states] [--no-tailwind]";
@@ -66,6 +67,7 @@ for (let i = 0; i < args.length; i++) {
   else if (a === "--no-scheme") scheme = "light";
   else if (a === "--no-states") states = false;
   else if (a === "--no-tailwind") tailwind = false;
+  else if (a === "--jsx-roots") jsxRoots = true;
   else if (a === "--site-root") siteRoot = resolve(needVal(a, ++i));
   else if (a === "--fonts-dir") fontsDir = resolve(needVal(a, ++i));
   else if (a === "--pics") picsDir = resolve(needVal(a, ++i));
@@ -92,6 +94,20 @@ for (let i = 0; i < args.length; i++) {
     process.exit(2);
   } else {
     jobs.push({ id: null, html: resolve(a) });
+  }
+}
+if (jsxRoots) {
+  if (!siteRoot || !jobs.length) {
+    console.error("--jsx-roots requires --site-root <dir> and at least one .jsx/.tsx file");
+    process.exit(2);
+  }
+  try {
+    const res = discoverJsxRoots(jobs.map((j) => j.html), siteRoot);
+    console.log(JSON.stringify(res));
+    process.exit(0);
+  } catch (e) {
+    console.error((e as Error).message ?? String(e));
+    process.exit(1);
   }
 }
 if (!jobs.length || !out) { console.error(USAGE); process.exit(2); }

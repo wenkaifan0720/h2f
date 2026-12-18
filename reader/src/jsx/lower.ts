@@ -4,29 +4,60 @@
 // classes, and stamps explicit component/prop/callback provenance attributes for h2f.
 
 import { existsSync, readFileSync, realpathSync, statSync } from "node:fs";
-import { dirname, join, relative, resolve, sep } from "node:path";
+import { dirname, relative, resolve, sep } from "node:path";
 import {
   ALLOWED_GLOBAL_FUNCTIONS,
   ALLOWED_NAMESPACE_METHODS,
   ALLOWED_PURE_METHODS,
+  extractRuntimeRelativeImports,
   JsxValidationError,
   parseAndValidateJsx,
   type ComponentDeclInfo,
   type ValidatedModule,
 } from "./validate.ts";
-import { escapeHtmlAttr, escapeHtmlText, jsxAttrToHtml, styleObjectToCss, VOID_HTML_TAGS } from "./style.ts";
+import {
+  ENUMERATED_BOOLEAN_ATTRS,
+  escapeHtmlAttr,
+  escapeHtmlText,
+  FORBIDDEN_INTRINSIC_TAGS,
+  HTML_BOOLEAN_ATTRS,
+  jsxAttrToHtml,
+  serializeRawStyleText,
+  styleObjectToCss,
+  VALID_HTML_ATTR_RX,
+  VALID_TAG_RX,
+  VOID_HTML_TAGS,
+} from "./style.ts";
 import { compileTailwindClasses } from "./tailwind.ts";
 
-const MAX_STEPS = 100_000;
-const MAX_DEPTH = 64;
+const DEFAULT_MAX_STEPS = 100_000;
+const DEFAULT_MAX_DEPTH = 64;
+const DEFAULT_MAX_IMPORT_DEPTH = 32;
+const DEFAULT_MAX_IMPORT_BYTES = 2 * 1024 * 1024;
+const DEFAULT_MAX_NODES = 50_000;
+const DEFAULT_MAX_STRING_BYTES = 2 * 1024 * 1024;
+const DEFAULT_MAX_ARRAY_ITEMS = 50_000;
+
 const EVENT_PROP_RX = /^on[A-Z]/;
+const ACTIVATION_EVENTS = new Set(["onClick", "onPress", "onTap"]);
 const FORBIDDEN_KEYS = new Set(["__proto__", "prototype", "constructor"]);
-const MODULE_EXTS = ["", ".tsx", ".jsx", ".ts", ".js", "/index.tsx", "/index.jsx", "/index.ts", "/index.js"];
+export const MODULE_EXTS = ["", ".tsx", ".jsx", ".ts", ".js", "/index.tsx", "/index.jsx", "/index.ts", "/index.js"];
+
+export type JsxLimits = {
+  maxSteps?: number;
+  maxDepth?: number;
+  maxImportDepth?: number;
+  maxImportBytes?: number;
+  maxNodes?: number;
+  maxStringBytes?: number;
+  maxArrayItems?: number;
+};
 
 export type JsxLowerOpts = {
   siteRoot?: string;
   componentName?: string;
   tailwind?: boolean;
+  limits?: JsxLimits;
 };
 
 export type JsxLowerResult = {
@@ -37,8 +68,32 @@ export type JsxLowerResult = {
   warnings: string[];
 };
 
+// Private identity brands so untrusted input data can never forge evaluator
+// values (VNodes, functions, callback slots, or builtins).
+const PURE_FN = Symbol("PureFn");
+const CALLBACK_SLOT = Symbol("CallbackSlot");
+const VNODE = Symbol("VNode");
+const BUILTIN_FN = Symbol("BuiltinFn");
+const RETURN_SIGNAL = Symbol("ReturnSignal");
+
+class Scope {
+  readonly bindings = new Map<string, unknown>();
+  constructor(readonly parent: Scope | null = null) {}
+  get(key: string): unknown {
+    if (this.bindings.has(key)) return this.bindings.get(key);
+    return this.parent?.get(key);
+  }
+  has(key: string): boolean {
+    if (this.bindings.has(key)) return true;
+    return this.parent?.has(key) ?? false;
+  }
+  set(key: string, val: unknown): void {
+    this.bindings.set(key, val);
+  }
+}
+
 type PureFn = {
-  readonly __pureFn: true;
+  readonly [PURE_FN]: true;
   name: string;
   node: any;
   env: Scope;
@@ -46,46 +101,61 @@ type PureFn = {
   isComponent: boolean;
 };
 
+type BuiltinFn = {
+  readonly [BUILTIN_FN]: string;
+};
+
 type CallbackSlot = {
-  readonly __callbackSlot: true;
+  readonly [CALLBACK_SLOT]: true;
   propName: string;
 };
 
 type VElement = {
-  readonly __vnode: "element";
+  readonly [VNODE]: "element";
   tag: string;
-  inSvg: boolean;
-  attrs: Record<string, string | boolean>;
+  /** Raw JSX prop pairs preserved until final parent-derived HTML/SVG serialization. */
+  rawAttrs: [string, unknown][];
+  /** Pre-resolved HTML metadata attributes (layer-name, data-h2f-*, etc.). */
+  metaAttrs: Record<string, string>;
+  /** Raw text mode (used for `<style>` injected by buildHtmlDocument). */
+  rawText?: string;
+  /** True for synthetic document wrapper/head tags injected by h2f (excluded from user output budget). */
+  isSynthetic?: boolean;
   children: VNode[];
 };
 
 type VText = {
-  readonly __vnode: "text";
+  readonly [VNODE]: "text";
   value: string;
 };
 
 type VFragment = {
-  readonly __vnode: "fragment";
+  readonly [VNODE]: "fragment";
   children: VNode[];
 };
 
 type VNode = VElement | VText | VFragment;
 
-type Scope = Map<string, unknown>;
-
-const RETURN_SIGNAL = Symbol("return");
-type ReturnSignal = { [RETURN_SIGNAL]: true; value: unknown };
+type ReturnSignal = { readonly [RETURN_SIGNAL]: true; value: unknown };
 
 function isPureFn(v: unknown): v is PureFn {
-  return typeof v === "object" && v !== null && (v as any).__pureFn === true;
+  return typeof v === "object" && v !== null && (v as any)[PURE_FN] === true;
+}
+
+function isBuiltinFn(v: unknown): v is BuiltinFn {
+  return typeof v === "object" && v !== null && typeof (v as any)[BUILTIN_FN] === "string";
 }
 
 function isCallbackSlot(v: unknown): v is CallbackSlot {
-  return typeof v === "object" && v !== null && (v as any).__callbackSlot === true;
+  return typeof v === "object" && v !== null && (v as any)[CALLBACK_SLOT] === true;
 }
 
 function isVNode(v: unknown): v is VNode {
-  return typeof v === "object" && v !== null && typeof (v as any).__vnode === "string";
+  return typeof v === "object" && v !== null && typeof (v as any)[VNODE] === "string";
+}
+
+function isVElement(v: unknown): v is VElement {
+  return typeof v === "object" && v !== null && (v as any)[VNODE] === "element";
 }
 
 function isReturnSignal(v: unknown): v is ReturnSignal {
@@ -120,15 +190,29 @@ function cleanJsxText(raw: string): string {
   return out;
 }
 
-function safeCanonicalInside(target: string, rootReal: string): string | null {
+function insideRoot(realPath: string, rootReal: string): boolean {
+  const cleanRoot = rootReal.endsWith(sep) && rootReal.length > 1 ? rootReal.slice(0, -1) : rootReal;
+  return realPath === cleanRoot || realPath.startsWith(cleanRoot + sep);
+}
+
+function safeCanonicalFileInside(target: string, rootReal: string): string | null {
   try {
     const real = realpathSync(target);
-    const cleanRoot = rootReal.endsWith(sep) && rootReal.length > 1 ? rootReal.slice(0, -1) : rootReal;
-    if (real === cleanRoot || real.startsWith(cleanRoot + sep)) return real;
-    return null;
+    if (!statSync(real).isFile()) return null;
+    return insideRoot(real, rootReal) ? real : null;
   } catch {
     return null;
   }
+}
+
+function canonicalRootDir(siteRoot: string): string {
+  const abs = resolve(siteRoot);
+  if (!existsSync(abs)) return abs;
+  const real = realpathSync(abs);
+  if (!statSync(real).isDirectory()) {
+    throw new Error(`site root "${siteRoot}" is not a directory`);
+  }
+  return real;
 }
 
 function resolveConfinedModule(fromFile: string, specifier: string, rootReal: string): string {
@@ -141,7 +225,7 @@ function resolveConfinedModule(fromFile: string, specifier: string, rootReal: st
     } catch {
       continue;
     }
-    const real = safeCanonicalInside(candidate, rootReal);
+    const real = safeCanonicalFileInside(candidate, rootReal);
     if (!real) {
       throw new JsxValidationError("FORBIDDEN_IMPORT", `import "${specifier}" escapes site root`, fromFile);
     }
@@ -155,11 +239,76 @@ function resolveConfinedCss(fromFile: string, specifier: string, rootReal: strin
   if (!existsSync(candidate)) {
     throw new Error(`${fromFile}: cannot resolve CSS import "${specifier}"`);
   }
-  const real = safeCanonicalInside(candidate, rootReal);
+  const real = safeCanonicalFileInside(candidate, rootReal);
   if (!real) {
     throw new JsxValidationError("FORBIDDEN_IMPORT", `CSS import "${specifier}" escapes site root`, fromFile);
   }
   return real;
+}
+
+class Budget {
+  readonly maxSteps: number;
+  readonly maxDepth: number;
+  readonly maxImportDepth: number;
+  readonly maxImportBytes: number;
+  readonly maxNodes: number;
+  readonly maxStringBytes: number;
+  readonly maxArrayItems: number;
+
+  steps = 0;
+  importBytes = 0;
+  nodes = 0;
+  stringBytes = 0;
+  arrayItems = 0;
+
+  constructor(limits?: JsxLimits) {
+    this.maxSteps = limits?.maxSteps ?? DEFAULT_MAX_STEPS;
+    this.maxDepth = limits?.maxDepth ?? DEFAULT_MAX_DEPTH;
+    this.maxImportDepth = limits?.maxImportDepth ?? DEFAULT_MAX_IMPORT_DEPTH;
+    this.maxImportBytes = limits?.maxImportBytes ?? DEFAULT_MAX_IMPORT_BYTES;
+    this.maxNodes = limits?.maxNodes ?? DEFAULT_MAX_NODES;
+    this.maxStringBytes = limits?.maxStringBytes ?? DEFAULT_MAX_STRING_BYTES;
+    this.maxArrayItems = limits?.maxArrayItems ?? DEFAULT_MAX_ARRAY_ITEMS;
+  }
+
+  step(file: string, node?: any): void {
+    if (++this.steps > this.maxSteps) {
+      const line = node?.loc?.start?.line ?? 1;
+      throw new Error(`${file}:${line}: Pure UI-JSX evaluation exceeded step limit (${this.maxSteps})`);
+    }
+  }
+
+  chargeImport(bytes: number, file: string): void {
+    if (bytes < 0) return;
+    this.importBytes += bytes;
+    if (this.importBytes > this.maxImportBytes) {
+      throw new Error(`${file}: Pure UI-JSX total imported source size exceeded limit (${this.maxImportBytes} bytes)`);
+    }
+  }
+
+  chargeNodes(count: number, file: string): void {
+    if (count <= 0) return;
+    this.nodes += count;
+    if (this.nodes > this.maxNodes) {
+      throw new Error(`${file}: Pure UI-JSX virtual node budget exceeded (${this.maxNodes})`);
+    }
+  }
+
+  chargeString(len: number, file: string): void {
+    if (len <= 0) return;
+    if (!Number.isFinite(len) || len > this.maxStringBytes || this.stringBytes + len > this.maxStringBytes) {
+      throw new Error(`${file}: Pure UI-JSX string/HTML output budget exceeded (${this.maxStringBytes} chars)`);
+    }
+    this.stringBytes += len;
+  }
+
+  chargeArray(count: number, file: string): void {
+    if (count <= 0) return;
+    if (!Number.isFinite(count) || count > this.maxArrayItems || this.arrayItems + count > this.maxArrayItems) {
+      throw new Error(`${file}: Pure UI-JSX array item budget exceeded (${this.maxArrayItems})`);
+    }
+    this.arrayItems += count;
+  }
 }
 
 type ModuleExports = {
@@ -170,66 +319,91 @@ type ModuleExports = {
 };
 
 class Evaluator {
-  private steps = 0;
+  readonly budget: Budget;
   private depth = 0;
+  private importDepth = 0;
   private readonly loaded = new Map<string, ModuleExports>();
   private readonly loading = new Set<string>();
   readonly cssFiles: string[] = [];
   private readonly cssSeen = new Set<string>();
   readonly warnings: string[] = [];
-  private readonly rootReal: string;
+  readonly rootReal: string;
 
-  constructor(siteRoot: string) {
-    this.rootReal = existsSync(siteRoot) ? realpathSync(siteRoot) : resolve(siteRoot);
-  }
-
-  private tick(file: string, node?: any): void {
-    if (++this.steps > MAX_STEPS) {
-      const line = node?.loc?.start?.line ?? 1;
-      throw new Error(`${file}:${line}: Pure UI-JSX evaluation exceeded step limit (${MAX_STEPS})`);
-    }
+  constructor(siteRoot: string, limits?: JsxLimits) {
+    this.rootReal = canonicalRootDir(siteRoot);
+    this.budget = new Budget(limits);
   }
 
   loadFile(filePath: string): ModuleExports {
-    const real = safeCanonicalInside(filePath, this.rootReal) ?? resolve(filePath);
+    const abs = resolve(filePath);
+    if (!existsSync(abs)) {
+      throw new Error(`${abs}: file not found`);
+    }
+    const real = safeCanonicalFileInside(abs, this.rootReal);
+    if (!real) {
+      throw new JsxValidationError("FORBIDDEN_IMPORT", `file "${filePath}" resolves outside site root`, filePath);
+    }
     const cached = this.loaded.get(real);
     if (cached) return cached;
     if (this.loading.has(real)) {
       throw new Error(`${real}: circular module import detected`);
     }
+    if (this.importDepth >= this.budget.maxImportDepth) {
+      throw new Error(`${real}: Pure UI-JSX import depth exceeded limit (${this.budget.maxImportDepth})`);
+    }
+    const size = statSync(real).size;
+    this.budget.chargeImport(size, real);
     const source = readFileSync(real, "utf8");
-    return this.loadSource(source, real);
+    this.importDepth++;
+    try {
+      return this.loadSource(source, real, /* alreadyCharged */ true);
+    } finally {
+      this.importDepth--;
+    }
   }
 
-  loadSource(source: string, filePath: string): ModuleExports {
+  loadSource(source: string, filePath: string, alreadyCharged = false): ModuleExports {
+    if (!alreadyCharged) {
+      this.budget.chargeImport(Buffer.byteLength(source, "utf8"), filePath);
+    }
     const validated = parseAndValidateJsx(source, filePath);
     this.loading.add(filePath);
     try {
-      const env: Scope = new Map();
+      const env = new Scope(null);
       const named = new Map<string, unknown>();
       let defaultExport: unknown = undefined;
       let hasDefault = false;
 
-      // Built-in Fragment sentinel (for React.Fragment / Fragment)
+      // Built-in Fragment sentinel (for React.Fragment / Fragment and any alias).
       const fragmentSentinel: PureFn = {
-        __pureFn: true,
+        [PURE_FN]: true,
         name: "Fragment",
         node: null,
-        env: new Map(),
+        env: new Scope(null),
         callbackProps: [],
         isComponent: false,
       };
+      const reactObj = { Fragment: fragmentSentinel };
       env.set("Fragment", fragmentSentinel);
-      env.set("React", { Fragment: fragmentSentinel });
-
-      // Record CSS imports in declaration order.
-      for (const cssSpec of validated.cssImports) {
-        const cssPath = resolveConfinedCss(filePath, cssSpec, this.rootReal);
-        if (this.cssSeen.add(cssPath)) this.cssFiles.push(cssPath);
+      env.set("React", reactObj);
+      for (const alias of validated.reactBindings.fragmentAliases) {
+        env.set(alias, fragmentSentinel);
+      }
+      for (const alias of validated.reactBindings.reactAliases) {
+        env.set(alias, reactObj);
       }
 
-      // Load local relative module imports.
-      for (const imp of validated.moduleImports) {
+      // Traverse CSS and module imports in exact source order (depth-first) so
+      // imported component stylesheets precede later entry stylesheets in cascade.
+      for (const imp of validated.imports) {
+        if (imp.kind === "css") {
+          const cssPath = resolveConfinedCss(filePath, imp.source, this.rootReal);
+          if (!this.cssSeen.has(cssPath)) {
+            this.cssSeen.add(cssPath);
+            this.cssFiles.push(cssPath);
+          }
+          continue;
+        }
         const target = resolveConfinedModule(filePath, imp.source, this.rootReal);
         const mod = this.loadFile(target);
         if (imp.defaultName) {
@@ -243,6 +417,11 @@ class Evaluator {
           env.set(imp.namespaceName, ns);
         }
         for (const s of imp.named) {
+          if (s.imported === "default") {
+            if (!mod.hasDefault) throw new Error(`${filePath}: "${imp.source}" has no default export`);
+            env.set(s.local, mod.defaultExport);
+            continue;
+          }
           if (!mod.named.has(s.imported)) {
             throw new Error(`${filePath}: "${imp.source}" does not export "${s.imported}"`);
           }
@@ -272,7 +451,7 @@ class Evaluator {
           const name = decl.id.name;
           const meta = compMetaByName.get(name);
           const fn: PureFn = {
-            __pureFn: true,
+            [PURE_FN]: true,
             name,
             node: decl,
             env,
@@ -292,14 +471,39 @@ class Evaluator {
           case "ExportNamedDeclaration": {
             if (stmt.exportKind === "type") break;
             if (stmt.source) {
+              const specs: any[] = stmt.specifiers ?? [];
+              if (specs.length > 0 && specs.every((s) => s.exportKind === "type")) break;
               const target = resolveConfinedModule(filePath, stmt.source.value, this.rootReal);
               const mod = this.loadFile(target);
-              for (const spec of stmt.specifiers ?? []) {
-                if (spec.type === "ExportSpecifier") {
-                  const local = spec.local?.name ?? "";
+              for (const spec of specs) {
+                if (spec.exportKind === "type") continue;
+                if (spec.type === "ExportNamespaceSpecifier") {
                   const exported = spec.exported?.name ?? spec.exported?.value ?? "";
-                  if (local === "default" && mod.hasDefault) named.set(exported, mod.defaultExport);
-                  else if (mod.named.has(local)) named.set(exported, mod.named.get(local));
+                  const ns: Record<string, unknown> = Object.create(null);
+                  for (const [k, v] of mod.named) ns[k] = v;
+                  if (mod.hasDefault) ns.default = mod.defaultExport;
+                  named.set(exported, ns);
+                } else if (spec.type === "ExportSpecifier") {
+                  const local = spec.local?.name ?? spec.local?.value ?? "";
+                  const exported = spec.exported?.name ?? spec.exported?.value ?? "";
+                  let resolvedVal: unknown;
+                  let found = false;
+                  if (local === "default" && mod.hasDefault) {
+                    resolvedVal = mod.defaultExport;
+                    found = true;
+                  } else if (mod.named.has(local)) {
+                    resolvedVal = mod.named.get(local);
+                    found = true;
+                  }
+                  if (!found) {
+                    throw new Error(`${filePath}: "${stmt.source.value}" does not export "${local}"`);
+                  }
+                  if (exported === "default") {
+                    defaultExport = resolvedVal;
+                    hasDefault = true;
+                  } else {
+                    named.set(exported, resolvedVal);
+                  }
                 }
               }
               break;
@@ -314,11 +518,27 @@ class Evaluator {
               }
             }
             for (const spec of stmt.specifiers ?? []) {
+              if (spec.exportKind === "type") continue;
               if (spec.type === "ExportSpecifier") {
                 const local = spec.local?.name ?? "";
                 const exported = spec.exported?.name ?? spec.exported?.value ?? "";
-                named.set(exported, env.get(local));
+                const val = env.get(local);
+                if (exported === "default") {
+                  defaultExport = val;
+                  hasDefault = true;
+                } else {
+                  named.set(exported, val);
+                }
               }
+            }
+            break;
+          }
+          case "ExportAllDeclaration": {
+            if (stmt.exportKind === "type") break;
+            const target = resolveConfinedModule(filePath, stmt.source.value, this.rootReal);
+            const mod = this.loadFile(target);
+            for (const [k, v] of mod.named) {
+              if (k !== "default") named.set(k, v);
             }
             break;
           }
@@ -332,7 +552,7 @@ class Evaluator {
               } else {
                 const meta = compMetaByName.get(name);
                 defaultExport = {
-                  __pureFn: true,
+                  [PURE_FN]: true,
                   name,
                   node: decl,
                   env,
@@ -343,7 +563,7 @@ class Evaluator {
             } else if (decl.type === "ArrowFunctionExpression") {
               const meta = compMetaByName.get("DefaultScreen");
               defaultExport = {
-                __pureFn: true,
+                [PURE_FN]: true,
                 name: "DefaultScreen",
                 node: decl,
                 env,
@@ -431,7 +651,9 @@ class Evaluator {
           const elem = pat.elements[i];
           if (!elem) continue;
           if (elem.type === "RestElement") {
-            this.bindPattern(elem.argument, arr.slice(i), env, file, boundOut);
+            const sliced = arr.slice(i);
+            this.budget.chargeArray(sliced.length, file);
+            this.bindPattern(elem.argument, sliced, env, file, boundOut);
           } else {
             this.bindPattern(elem, arr[i], env, file, boundOut);
           }
@@ -443,7 +665,7 @@ class Evaluator {
 
   private evalBlock(stmts: any[], env: Scope, file: string): unknown {
     for (const stmt of stmts) {
-      this.tick(file, stmt);
+      this.budget.step(file, stmt);
       switch (stmt.type) {
         case "EmptyStatement":
           continue;
@@ -461,8 +683,8 @@ class Evaluator {
           if (!branch) break;
           const res =
             branch.type === "BlockStatement"
-              ? this.evalBlock(branch.body, new Map(env), file)
-              : this.evalBlock([branch], new Map(env), file);
+              ? this.evalBlock(branch.body, new Scope(env), file)
+              : this.evalBlock([branch], new Scope(env), file);
           if (isReturnSignal(res)) return res;
           break;
         }
@@ -471,43 +693,85 @@ class Evaluator {
     return undefined;
   }
 
-  private callPureFn(fn: PureFn, args: unknown[], file: string, activeCallbacks?: Set<string>): unknown {
+  private invokeBuiltin(name: string, args: unknown[], file: string): unknown {
+    switch (name) {
+      case "Boolean":
+        return Boolean(args[0]);
+      case "String": {
+        const s = args[0] === undefined ? "" : String(args[0]);
+        this.budget.chargeString(s.length, file);
+        return s;
+      }
+      case "Number":
+        return Number(args[0]);
+      case "parseInt":
+        return parseInt(String(args[0] ?? ""), args[1] as any);
+      case "parseFloat":
+        return parseFloat(String(args[0] ?? ""));
+      default:
+        return undefined;
+    }
+  }
+
+  private invokeCallable(fn: unknown, args: unknown[], file: string, methodHint?: string): unknown {
+    if (isPureFn(fn)) return this.callPureFn(fn, args, file);
+    if (isBuiltinFn(fn)) return this.invokeBuiltin(fn[BUILTIN_FN], args, file);
+    throw new Error(`${file}: ${methodHint ? `.${methodHint}() ` : ""}callback must be a pure function or allowed builtin`);
+  }
+
+  callPureFn(fn: PureFn, args: unknown[], file: string, activeCallbacks?: Set<string>): unknown {
     if (!fn.node) {
       // Built-in Fragment
       const props = (args[0] ?? {}) as Record<string, unknown>;
-      return { __vnode: "fragment", children: this.normalizeChildren(props.children) } satisfies VFragment;
+      const children = this.normalizeChildren(props.children, file);
+      this.budget.chargeNodes(1, file);
+      return { [VNODE]: "fragment", children } satisfies VFragment;
     }
-    if (++this.depth > MAX_DEPTH) {
-      throw new Error(`${file}: component recursion depth exceeded (${MAX_DEPTH}) in "${fn.name || "anonymous"}"`);
+    if (++this.depth > this.budget.maxDepth) {
+      throw new Error(`${file}: component recursion depth exceeded (${this.budget.maxDepth}) in "${fn.name || "anonymous"}"`);
     }
     try {
-      const localEnv: Scope = new Map(fn.env);
+      const localEnv = new Scope(fn.env);
       const params: any[] = fn.node.params ?? [];
       for (let i = 0; i < params.length; i++) {
         this.bindPattern(params[i], args[i], localEnv, file);
       }
-      // Inside a component, ensure declared callback props resolve to CallbackSlot sentinels
-      // so `onClick={onTap}` can record exact callback metadata even when no runtime handler is passed.
+      // Inside a component, ensure declared callback props that were not explicitly
+      // passed (or passed as undefined) resolve to CallbackSlot sentinels so
+      // `onClick={onTap}` records exact callback metadata. Never override an
+      // explicit `null` or `false` passed by the caller, and preserve any
+      // CallbackSlot already passed from a parent component.
       if (fn.isComponent) {
         const propsArg = (args[0] && typeof args[0] === "object" ? args[0] : {}) as Record<string, unknown>;
         for (const cbName of fn.callbackProps) {
+          const hasProp = Object.prototype.hasOwnProperty.call(propsArg, cbName);
+          const rawPassed = hasProp ? propsArg[cbName] : undefined;
+          if (hasProp && (rawPassed === null || rawPassed === false)) continue;
           const existing = localEnv.get(cbName);
-          if (existing === undefined || isPureFn(existing) || isCallbackSlot(existing)) {
-            localEnv.set(cbName, { __callbackSlot: true, propName: cbName } satisfies CallbackSlot);
+          if (isCallbackSlot(existing)) continue;
+          if (existing === undefined) {
+            localEnv.set(cbName, { [CALLBACK_SLOT]: true, propName: cbName } satisfies CallbackSlot);
+          } else if (isPureFn(existing)) {
+            const derived = this.extractCallbackName(existing.node, existing.env) ?? cbName;
+            localEnv.set(cbName, { [CALLBACK_SLOT]: true, propName: derived } satisfies CallbackSlot);
           }
         }
-        // Also wrap any passed `onX` prop in props object if component uses `props.onTap`.
+        // Also ensure `props.onTap` resolves to CallbackSlot when the component accepts `props` as an identifier.
         if (params[0]?.type === "Identifier" || (params[0]?.type === "AssignmentPattern" && params[0].left?.type === "Identifier")) {
           const pIdent = params[0].type === "Identifier" ? params[0].name : params[0].left.name;
           const bound = localEnv.get(pIdent);
           const obj: Record<string, unknown> = Object.create(null);
           if (bound && typeof bound === "object") Object.assign(obj, bound);
           for (const cbName of fn.callbackProps) {
-            obj[cbName] = { __callbackSlot: true, propName: cbName } satisfies CallbackSlot;
-          }
-          for (const k of Object.keys(propsArg)) {
-            if (EVENT_PROP_RX.test(k) && !FORBIDDEN_KEYS.has(k)) {
-              obj[k] = { __callbackSlot: true, propName: k } satisfies CallbackSlot;
+            const hasProp = Object.prototype.hasOwnProperty.call(propsArg, cbName);
+            const rawPassed = hasProp ? propsArg[cbName] : undefined;
+            if (hasProp && (rawPassed === null || rawPassed === false)) continue;
+            if (isCallbackSlot(obj[cbName])) continue;
+            if (obj[cbName] === undefined) {
+              obj[cbName] = { [CALLBACK_SLOT]: true, propName: cbName } satisfies CallbackSlot;
+            } else if (isPureFn(obj[cbName])) {
+              const derived = this.extractCallbackName((obj[cbName] as PureFn).node, (obj[cbName] as PureFn).env) ?? cbName;
+              obj[cbName] = { [CALLBACK_SLOT]: true, propName: derived } satisfies CallbackSlot;
             }
           }
           localEnv.set(pIdent, obj);
@@ -579,8 +843,8 @@ class Evaluator {
     }
   }
 
-  private evalExpr(expr: any, env: Scope, file: string, inSvg = false): unknown {
-    this.tick(file, expr);
+  private evalExpr(expr: any, env: Scope, file: string): unknown {
+    this.budget.step(file, expr);
     if (!expr) return undefined;
     switch (expr.type) {
       case "StringLiteral":
@@ -594,8 +858,8 @@ class Evaluator {
       case "Identifier":
         if (expr.name === "undefined") return undefined;
         if (env.has(expr.name)) return env.get(expr.name);
-        if (ALLOWED_GLOBAL_FUNCTIONS.has(expr.name) || expr.name in ALLOWED_NAMESPACE_METHODS) {
-          return { __builtin: expr.name };
+        if (ALLOWED_GLOBAL_FUNCTIONS.has(expr.name)) {
+          return { [BUILTIN_FN]: expr.name } satisfies BuiltinFn;
         }
         return undefined;
       case "TemplateLiteral": {
@@ -603,10 +867,14 @@ class Evaluator {
         const quasis: any[] = expr.quasis ?? [];
         const exprs: any[] = expr.expressions ?? [];
         for (let i = 0; i < quasis.length; i++) {
-          out += quasis[i].value?.cooked ?? quasis[i].value?.raw ?? "";
+          const q = quasis[i].value?.cooked ?? quasis[i].value?.raw ?? "";
+          this.budget.chargeString(q.length, file);
+          out += q;
           if (i < exprs.length) {
-            const v = this.evalExpr(exprs[i], env, file, inSvg);
-            out += v === null || v === undefined ? "" : String(v);
+            const v = this.evalExpr(exprs[i], env, file);
+            const s = v === null || v === undefined ? "" : String(v);
+            this.budget.chargeString(s.length, file);
+            out += s;
           }
         }
         return out;
@@ -615,12 +883,17 @@ class Evaluator {
         const out: unknown[] = [];
         for (const el of expr.elements ?? []) {
           if (!el) {
+            this.budget.chargeArray(1, file);
             out.push(undefined);
           } else if (el.type === "SpreadElement") {
-            const iter = this.evalExpr(el.argument, env, file, inSvg);
-            if (Array.isArray(iter)) out.push(...iter);
+            const iter = this.evalExpr(el.argument, env, file);
+            if (Array.isArray(iter)) {
+              this.budget.chargeArray(iter.length, file);
+              out.push(...iter);
+            }
           } else {
-            out.push(this.evalExpr(el, env, file, inSvg));
+            this.budget.chargeArray(1, file);
+            out.push(this.evalExpr(el, env, file));
           }
         }
         return out;
@@ -629,20 +902,20 @@ class Evaluator {
         const obj: Record<string, unknown> = Object.create(null);
         for (const prop of expr.properties ?? []) {
           if (prop.type === "SpreadElement") {
-            const src = this.evalExpr(prop.argument, env, file, inSvg);
-            if (src && typeof src === "object") {
+            const src = this.evalExpr(prop.argument, env, file);
+            if (src && typeof src === "object" && !isVNode(src) && !isPureFn(src) && !isCallbackSlot(src) && !isBuiltinFn(src)) {
               for (const [k, v] of Object.entries(src)) {
                 if (!FORBIDDEN_KEYS.has(k)) obj[k] = v;
               }
             }
           } else if (prop.type === "ObjectProperty") {
             const key = prop.computed
-              ? String(this.evalExpr(prop.key, env, file, inSvg))
+              ? String(this.evalExpr(prop.key, env, file))
               : prop.key.type === "Identifier"
                 ? prop.key.name
                 : String(prop.key.value);
             if (!FORBIDDEN_KEYS.has(key)) {
-              obj[key] = this.evalExpr(prop.value, env, file, inSvg);
+              obj[key] = this.evalExpr(prop.value, env, file);
             }
           }
         }
@@ -650,13 +923,10 @@ class Evaluator {
       }
       case "MemberExpression":
       case "OptionalMemberExpression": {
-        const obj = this.evalExpr(expr.object, env, file, inSvg);
-        if (obj === null || obj === undefined) {
-          if (expr.optional || expr.type === "OptionalMemberExpression") return undefined;
-          return undefined;
-        }
+        const obj = this.evalExpr(expr.object, env, file);
+        if (obj === null || obj === undefined) return undefined;
         const key = expr.computed
-          ? String(this.evalExpr(expr.property, env, file, inSvg))
+          ? String(this.evalExpr(expr.property, env, file))
           : expr.property.name;
         if (FORBIDDEN_KEYS.has(key)) return undefined;
         if (Array.isArray(obj) || typeof obj === "string") {
@@ -671,7 +941,7 @@ class Evaluator {
         return undefined;
       }
       case "UnaryExpression": {
-        const v = this.evalExpr(expr.argument, env, file, inSvg);
+        const v = this.evalExpr(expr.argument, env, file);
         switch (expr.operator) {
           case "!": return !v;
           case "+": return +(v as any);
@@ -682,10 +952,18 @@ class Evaluator {
         }
       }
       case "BinaryExpression": {
-        const l = this.evalExpr(expr.left, env, file, inSvg) as any;
-        const r = this.evalExpr(expr.right, env, file, inSvg) as any;
+        const l = this.evalExpr(expr.left, env, file) as any;
+        const r = this.evalExpr(expr.right, env, file) as any;
         switch (expr.operator) {
-          case "+": return l + r;
+          case "+": {
+            if (typeof l === "string" || typeof r === "string") {
+              const ls = String(l);
+              const rs = String(r);
+              this.budget.chargeString(ls.length + rs.length, file);
+              return ls + rs;
+            }
+            return l + r;
+          }
           case "-": return l - r;
           case "*": return l * r;
           case "/": return l / r;
@@ -704,57 +982,64 @@ class Evaluator {
         }
       }
       case "LogicalExpression": {
-        const l = this.evalExpr(expr.left, env, file, inSvg);
-        if (expr.operator === "&&") return l ? this.evalExpr(expr.right, env, file, inSvg) : l;
-        if (expr.operator === "||") return l ? l : this.evalExpr(expr.right, env, file, inSvg);
-        if (expr.operator === "??") return l !== null && l !== undefined ? l : this.evalExpr(expr.right, env, file, inSvg);
+        const l = this.evalExpr(expr.left, env, file);
+        if (expr.operator === "&&") return l ? this.evalExpr(expr.right, env, file) : l;
+        if (expr.operator === "||") return l ? l : this.evalExpr(expr.right, env, file);
+        if (expr.operator === "??") return l !== null && l !== undefined ? l : this.evalExpr(expr.right, env, file);
         return undefined;
       }
       case "ConditionalExpression": {
-        const cond = this.evalExpr(expr.test, env, file, inSvg);
+        const cond = this.evalExpr(expr.test, env, file);
         return cond
-          ? this.evalExpr(expr.consequent, env, file, inSvg)
-          : this.evalExpr(expr.alternate, env, file, inSvg);
+          ? this.evalExpr(expr.consequent, env, file)
+          : this.evalExpr(expr.alternate, env, file);
       }
       case "ArrowFunctionExpression":
+        // Capture live lexical Scope reference so top-level declarations defined
+        // later in the module remain visible when the component is invoked.
         return {
-          __pureFn: true,
+          [PURE_FN]: true,
           name: "",
           node: expr,
-          env: new Map(env),
+          env,
           callbackProps: [],
           isComponent: false,
         } satisfies PureFn;
       case "CallExpression":
       case "OptionalCallExpression":
-        return this.evalCall(expr, env, file, inSvg);
+        return this.evalCall(expr, env, file);
       case "JSXElement":
-        return this.evalJsxElement(expr, env, file, inSvg);
+        return this.evalJsxElement(expr, env, file);
       case "JSXFragment": {
-        const children = this.evalJsxChildren(expr.children ?? [], env, file, inSvg);
-        return { __vnode: "fragment", children } satisfies VFragment;
+        const { nodes } = this.evalJsxChildren(expr.children ?? [], env, file);
+        const normalized = this.normalizeChildren(nodes, file);
+        this.budget.chargeNodes(1, file);
+        return { [VNODE]: "fragment", children: normalized } satisfies VFragment;
       }
       case "TSAsExpression":
       case "TSSatisfiesExpression":
       case "TSNonNullExpression":
       case "TSTypeAssertion":
       case "ParenthesizedExpression":
-        return this.evalExpr(expr.expression, env, file, inSvg);
+        return this.evalExpr(expr.expression, env, file);
       default:
         return undefined;
     }
   }
 
-  private evalCall(expr: any, env: Scope, file: string, inSvg: boolean): unknown {
+  private evalCall(expr: any, env: Scope, file: string): unknown {
     const callee = expr.callee;
     const evalArgs = () => {
       const out: unknown[] = [];
       for (const a of expr.arguments ?? []) {
         if (a.type === "SpreadElement") {
-          const v = this.evalExpr(a.argument, env, file, inSvg);
-          if (Array.isArray(v)) out.push(...v);
+          const v = this.evalExpr(a.argument, env, file);
+          if (Array.isArray(v)) {
+            this.budget.chargeArray(v.length, file);
+            out.push(...v);
+          }
         } else {
-          out.push(this.evalExpr(a, env, file, inSvg));
+          out.push(this.evalExpr(a, env, file));
         }
       }
       return out;
@@ -764,7 +1049,7 @@ class Evaluator {
       const method = !callee.computed && callee.property?.type === "Identifier" ? callee.property.name : null;
       if (!method) return undefined;
       // Built-in namespace calls: Math.*, Object.*, Array.isArray
-      if (callee.object?.type === "Identifier" && callee.object.name in ALLOWED_NAMESPACE_METHODS) {
+      if (callee.object?.type === "Identifier" && callee.object.name in ALLOWED_NAMESPACE_METHODS && !env.has(callee.object.name)) {
         const nsName = callee.object.name;
         const allowed = ALLOWED_NAMESPACE_METHODS[nsName]!;
         if (!allowed.has(method)) return undefined;
@@ -772,14 +1057,16 @@ class Evaluator {
         if (nsName === "Math") return (Math as any)[method](...args);
         if (nsName === "Object") {
           const target = args[0];
-          if (!target || typeof target !== "object") return [];
-          return (Object as any)[method](target);
+          if (!target || typeof target !== "object" || isVNode(target) || isPureFn(target) || isCallbackSlot(target) || isBuiltinFn(target)) return [];
+          const res = (Object as any)[method](target) as unknown[];
+          this.budget.chargeArray(res.length, file);
+          return res;
         }
         if (nsName === "Array" && method === "isArray") return Array.isArray(args[0]);
         return undefined;
       }
 
-      const target = this.evalExpr(callee.object, env, file, inSvg);
+      const target = this.evalExpr(callee.object, env, file);
       if (target === null || target === undefined) return undefined;
       // Calling a namespaced component function (e.g. Components.Card(props))
       if (typeof target === "object" && !Array.isArray(target) && Object.prototype.hasOwnProperty.call(target, method)) {
@@ -791,40 +1078,183 @@ class Evaluator {
       const args = evalArgs();
 
       if (Array.isArray(target)) {
-        const invokeCb = (cb: unknown, item: unknown, idx: number) =>
-          isPureFn(cb) ? this.callPureFn(cb, [item, idx, target], file) : undefined;
         switch (method) {
-          case "map": return target.map((item, idx) => invokeCb(args[0], item, idx));
-          case "filter": return target.filter((item, idx) => Boolean(invokeCb(args[0], item, idx)));
-          case "flatMap": return target.flatMap((item, idx) => invokeCb(args[0], item, idx));
-          case "find": return target.find((item, idx) => Boolean(invokeCb(args[0], item, idx)));
-          case "some": return target.some((item, idx) => Boolean(invokeCb(args[0], item, idx)));
-          case "every": return target.every((item, idx) => Boolean(invokeCb(args[0], item, idx)));
-          case "slice": return target.slice(args[0] as any, args[1] as any);
-          case "join": return target.join(args[0] as any);
+          case "map": {
+            this.budget.chargeArray(target.length, file);
+            return target.map((item, idx) => this.invokeCallable(args[0], [item, idx, target], file, "map"));
+          }
+          case "filter": {
+            const out: unknown[] = [];
+            for (let idx = 0; idx < target.length; idx++) {
+              if (Boolean(this.invokeCallable(args[0], [target[idx], idx, target], file, "filter"))) {
+                this.budget.chargeArray(1, file);
+                out.push(target[idx]);
+              }
+            }
+            return out;
+          }
+          case "flatMap": {
+            const out: unknown[] = [];
+            for (let idx = 0; idx < target.length; idx++) {
+              const r = this.invokeCallable(args[0], [target[idx], idx, target], file, "flatMap");
+              if (Array.isArray(r)) {
+                this.budget.chargeArray(r.length, file);
+                out.push(...r);
+              } else {
+                this.budget.chargeArray(1, file);
+                out.push(r);
+              }
+            }
+            return out;
+          }
+          case "find":
+            return target.find((item, idx) => Boolean(this.invokeCallable(args[0], [item, idx, target], file, "find")));
+          case "some":
+            return target.some((item, idx) => Boolean(this.invokeCallable(args[0], [item, idx, target], file, "some")));
+          case "every":
+            return target.every((item, idx) => Boolean(this.invokeCallable(args[0], [item, idx, target], file, "every")));
+          case "slice": {
+            const res = target.slice(args[0] as any, args[1] as any);
+            this.budget.chargeArray(res.length, file);
+            return res;
+          }
+          case "join": {
+            const sepStr = args[0] === undefined ? "," : String(args[0]);
+            let totalLen = Math.max(0, target.length - 1) * sepStr.length;
+            const parts: string[] = [];
+            for (const item of target) {
+              const s = item === null || item === undefined ? "" : String(item);
+              totalLen += s.length;
+              this.budget.chargeString(s.length, file);
+              parts.push(s);
+            }
+            this.budget.chargeString(totalLen, file);
+            return parts.join(sepStr);
+          }
           case "includes": return target.includes(args[0]);
           case "indexOf": return target.indexOf(args[0]);
           case "at": return target.at(args[0] as any);
-          case "concat": return target.concat(...args);
+          case "concat": {
+            let addCount = target.length;
+            for (const a of args) addCount += Array.isArray(a) ? a.length : 1;
+            this.budget.chargeArray(addCount, file);
+            return target.concat(...args);
+          }
           default: return undefined;
         }
       }
       if (typeof target === "string") {
         switch (method) {
           case "trim": return target.trim();
-          case "toUpperCase": return target.toUpperCase();
-          case "toLowerCase": return target.toLowerCase();
+          case "toUpperCase": {
+            this.budget.chargeString(target.length, file);
+            return target.toUpperCase();
+          }
+          case "toLowerCase": {
+            this.budget.chargeString(target.length, file);
+            return target.toLowerCase();
+          }
           case "startsWith": return target.startsWith(String(args[0] ?? ""));
           case "endsWith": return target.endsWith(String(args[0] ?? ""));
           case "includes": return target.includes(String(args[0] ?? ""));
           case "indexOf": return target.indexOf(String(args[0] ?? ""));
-          case "slice": return target.slice(args[0] as any, args[1] as any);
-          case "split": return target.split(String(args[0] ?? ""));
-          case "replace": return target.replace(String(args[0] ?? ""), String(args[1] ?? ""));
-          case "replaceAll": return target.replaceAll(String(args[0] ?? ""), String(args[1] ?? ""));
-          case "padStart": return target.padStart(Number(args[0] ?? 0), args[1] === undefined ? undefined : String(args[1]));
-          case "padEnd": return target.padEnd(Number(args[0] ?? 0), args[1] === undefined ? undefined : String(args[1]));
-          case "repeat": return target.repeat(Math.max(0, Math.min(256, Number(args[0] ?? 0))));
+          case "slice": {
+            const res = target.slice(args[0] as any, args[1] as any);
+            this.budget.chargeString(res.length, file);
+            return res;
+          }
+          case "split": {
+            const sepStr = args[0] === undefined ? undefined : String(args[0]);
+            const limit = args[1] === undefined ? undefined : Number(args[1]);
+            const res = sepStr === undefined ? [target] : target.split(sepStr, limit);
+            this.budget.chargeArray(res.length, file);
+            this.budget.chargeString(target.length, file);
+            return res;
+          }
+          case "replace":
+          case "replaceAll": {
+            const search = String(args[0] ?? "");
+            const replArg = args[1];
+            const isCallableRepl = isPureFn(replArg) || isBuiltinFn(replArg);
+            if (!isCallableRepl) {
+              const repl = String(replArg ?? "");
+              if (method === "replace") {
+                const idx = target.indexOf(search);
+                if (idx < 0) return target;
+                const estLen = target.length - search.length + repl.length;
+                this.budget.chargeString(estLen, file);
+                return target.slice(0, idx) + repl + target.slice(idx + search.length);
+              }
+              if (search === "") {
+                const estLen = target.length + (target.length + 1) * repl.length;
+                this.budget.chargeString(estLen, file);
+                return target.replaceAll("", repl);
+              }
+              let count = 0;
+              let pos = 0;
+              while (true) {
+                const found = target.indexOf(search, pos);
+                if (found < 0) break;
+                count++;
+                pos = found + search.length;
+              }
+              const estLen = target.length + count * (repl.length - search.length);
+              this.budget.chargeString(Math.max(target.length, estLen), file);
+              return target.replaceAll(search, repl);
+            }
+            // Callable replacer: execute safely with step and string budgets.
+            if (method === "replace") {
+              const idx = target.indexOf(search);
+              if (idx < 0) return target;
+              const repVal = String(this.invokeCallable(replArg, [search, idx, target], file, "replace") ?? "");
+              const outLen = target.length - search.length + repVal.length;
+              this.budget.chargeString(outLen, file);
+              return target.slice(0, idx) + repVal + target.slice(idx + search.length);
+            }
+            if (search === "") {
+              let out = "";
+              for (let i = 0; i <= target.length; i++) {
+                this.budget.step(file, expr);
+                const repVal = String(this.invokeCallable(replArg, ["", i, target], file, "replaceAll") ?? "");
+                this.budget.chargeString(repVal.length + (i < target.length ? 1 : 0), file);
+                out += repVal + (i < target.length ? target[i]! : "");
+              }
+              return out;
+            }
+            let out = "";
+            let pos = 0;
+            while (true) {
+              const found = target.indexOf(search, pos);
+              if (found < 0) {
+                const tail = target.slice(pos);
+                this.budget.chargeString(tail.length, file);
+                out += tail;
+                break;
+              }
+              this.budget.step(file, expr);
+              const prefix = target.slice(pos, found);
+              const repVal = String(this.invokeCallable(replArg, [search, found, target], file, "replaceAll") ?? "");
+              this.budget.chargeString(prefix.length + repVal.length, file);
+              out += prefix + repVal;
+              pos = found + search.length;
+            }
+            return out;
+          }
+          case "padStart":
+          case "padEnd": {
+            const rawLen = Number(args[0] ?? 0);
+            const targetLen = Number.isFinite(rawLen) && rawLen > 0 ? Math.floor(rawLen) : 0;
+            const finalLen = Math.max(target.length, targetLen);
+            this.budget.chargeString(finalLen, file);
+            const fill = args[1] === undefined ? undefined : String(args[1]);
+            return method === "padStart" ? target.padStart(targetLen, fill) : target.padEnd(targetLen, fill);
+          }
+          case "repeat": {
+            const rawCount = Number(args[0] ?? 0);
+            const count = Number.isFinite(rawCount) && rawCount > 0 ? Math.floor(rawCount) : 0;
+            this.budget.chargeString(target.length * count, file);
+            return target.repeat(count);
+          }
           case "toString": return target;
           default: return undefined;
         }
@@ -836,19 +1266,12 @@ class Evaluator {
       return undefined;
     }
 
-    if (callee.type === "Identifier" && ALLOWED_GLOBAL_FUNCTIONS.has(callee.name)) {
-      const args = evalArgs();
-      switch (callee.name) {
-        case "Boolean": return Boolean(args[0]);
-        case "String": return String(args[0] ?? "");
-        case "Number": return Number(args[0]);
-        case "parseInt": return parseInt(String(args[0] ?? ""), args[1] as any);
-        case "parseFloat": return parseFloat(String(args[0] ?? ""));
-      }
+    if (callee.type === "Identifier" && ALLOWED_GLOBAL_FUNCTIONS.has(callee.name) && !env.has(callee.name)) {
+      return this.invokeBuiltin(callee.name, evalArgs(), file);
     }
 
-    const fn = this.evalExpr(callee, env, file, inSvg);
-    if (isPureFn(fn)) return this.callPureFn(fn, evalArgs(), file);
+    const fn = this.evalExpr(callee, env, file);
+    if (isPureFn(fn) || isBuiltinFn(fn)) return this.invokeCallable(fn, evalArgs(), file);
     return undefined;
   }
 
@@ -888,18 +1311,45 @@ class Evaluator {
     throw new Error(`unsupported JSX tag node "${nameNode.type}"`);
   }
 
-  private evalJsxElement(el: any, env: Scope, file: string, inSvg: boolean): VNode | null {
-    const tag = this.resolveJsxTagName(el.openingElement.name, env);
-    const nextInSvg = inSvg || (tag.kind === "intrinsic" && tag.tag === "svg");
+  /** Evaluates a JSX event prop expression while preserving explicit nulls,
+   *  callback slots, pure arrow functions, and bare undeclared `onX` identifiers
+   *  (e.g. Paper snippets like `<span onClick={onGo}>`). */
+  private evalEventPropExpr(expr: any, env: Scope, file: string): unknown {
+    if (!expr || expr.type === "JSXEmptyExpression") return undefined;
+    // Unwrap TS casts/parens to check bare undeclared event identifiers.
+    let inner = expr;
+    while (
+      inner &&
+      (inner.type === "TSAsExpression" ||
+        inner.type === "TSSatisfiesExpression" ||
+        inner.type === "TSNonNullExpression" ||
+        inner.type === "TSTypeAssertion" ||
+        inner.type === "ParenthesizedExpression")
+    ) {
+      inner = inner.expression;
+    }
+    if (inner?.type === "Identifier" && inner.name !== "undefined" && !env.has(inner.name) && EVENT_PROP_RX.test(inner.name)) {
+      return { [CALLBACK_SLOT]: true, propName: inner.name } satisfies CallbackSlot;
+    }
+    return this.evalExpr(expr, env, file);
+  }
 
-    // Collect props / attributes.
+  private resolveCallbackValue(val: unknown): string | null {
+    if (isCallbackSlot(val)) return val.propName;
+    if (isPureFn(val)) return this.extractCallbackName(val.node, val.env) ?? "onTap";
+    return null;
+  }
+
+  private evalJsxElement(el: any, env: Scope, file: string): VNode | null {
+    const tag = this.resolveJsxTagName(el.openingElement.name, env);
+
+    // Merge explicit and spread props in exact JSX source order.
     const rawProps: Record<string, unknown> = Object.create(null);
-    let callbackOnEl: string | null = null;
 
     for (const attr of el.openingElement.attributes ?? []) {
       if (attr.type === "JSXSpreadAttribute") {
-        const spread = this.evalExpr(attr.argument, env, file, nextInSvg);
-        if (spread && typeof spread === "object") {
+        const spread = this.evalExpr(attr.argument, env, file);
+        if (spread && typeof spread === "object" && !isVNode(spread) && !isPureFn(spread) && !isCallbackSlot(spread) && !isBuiltinFn(spread)) {
           for (const [k, v] of Object.entries(spread)) {
             if (!FORBIDDEN_KEYS.has(k)) rawProps[k] = v;
           }
@@ -910,23 +1360,10 @@ class Evaluator {
             ? attr.name.name
             : `${attr.name.namespace.name}:${attr.name.name.name}`;
         if (EVENT_PROP_RX.test(name)) {
-          if (tag.kind === "intrinsic") {
-            const cbName =
-              attr.value?.type === "JSXExpressionContainer"
-                ? this.extractCallbackName(attr.value.expression, env)
-                : null;
-            if (cbName) {
-              callbackOnEl = cbName;
-              this.currentComponentCallbacks?.add(cbName);
-            } else {
-              callbackOnEl = name === "onClick" || name === "onPress" ? "onTap" : name;
-            }
+          if (attr.value?.type === "JSXExpressionContainer") {
+            rawProps[name] = this.evalEventPropExpr(attr.value.expression, env, file);
           } else {
-            const cbName =
-              attr.value?.type === "JSXExpressionContainer"
-                ? this.extractCallbackName(attr.value.expression, env)
-                : null;
-            rawProps[name] = { __callbackSlot: true, propName: cbName ?? name } satisfies CallbackSlot;
+            rawProps[name] = null;
           }
           continue;
         }
@@ -935,9 +1372,9 @@ class Evaluator {
         } else if (attr.value.type === "StringLiteral") {
           rawProps[name] = attr.value.value;
         } else if (attr.value.type === "JSXExpressionContainer") {
-          rawProps[name] = this.evalExpr(attr.value.expression, env, file, nextInSvg);
+          rawProps[name] = this.evalExpr(attr.value.expression, env, file);
         } else if (attr.value.type === "JSXElement" || attr.value.type === "JSXFragment") {
-          rawProps[name] = this.evalExpr(attr.value, env, file, nextInSvg);
+          rawProps[name] = this.evalExpr(attr.value, env, file);
         }
       }
     }
@@ -957,138 +1394,316 @@ class Evaluator {
       }
     }
 
-    const children = this.evalJsxChildren(el.children ?? [], env, file, nextInSvg);
+    const { nodes: bodyValues, hasBodyChildren } = this.evalJsxChildren(el.children ?? [], env, file);
 
     if (tag.kind === "component") {
-      if (children.length > 0 && rawProps.children === undefined) {
-        rawProps.children = children.length === 1 ? children[0] : children;
+      // Strip reserved React keys (`key`, `ref`) before binding component props.
+      const componentProps: Record<string, unknown> = Object.create(null);
+      for (const [k, v] of Object.entries(rawProps)) {
+        if (k === "key" || k === "ref") continue;
+        if (EVENT_PROP_RX.test(k)) {
+          if (v === null || v === undefined || v === false) {
+            componentProps[k] = v;
+          } else if (isCallbackSlot(v)) {
+            componentProps[k] = v;
+          } else if (isPureFn(v)) {
+            const derived = this.extractCallbackName(v.node, v.env) ?? k;
+            componentProps[k] = { [CALLBACK_SLOT]: true, propName: derived } satisfies CallbackSlot;
+          }
+          continue;
+        }
+        componentProps[k] = v;
       }
+      // JSX body children always take precedence over an explicit `children` prop.
+      if (hasBodyChildren) {
+        componentProps.children = bodyValues.length === 1 ? bodyValues[0] : bodyValues;
+      }
+
       const wiredCallbacks = new Set<string>();
-      const rendered = this.callPureFn(tag.fn, [rawProps], file, wiredCallbacks);
-      const nodes = this.normalizeChildren(rendered);
+      const rendered = this.callPureFn(tag.fn, [componentProps], file, wiredCallbacks);
+      const nodes = this.normalizeChildren(rendered, file);
       if (nodes.length === 0) return null;
 
-      // Stamp explicit component provenance onto the root rendered element(s).
+      // Stamp explicit component provenance onto cloned root element(s) atomically.
       if (tag.name !== "Fragment") {
         const scalarProps: Record<string, string | number | boolean> = {};
         let propCount = 0;
-        for (const [k, v] of Object.entries(rawProps)) {
-          if (k === "children" || k === "key" || k === "ref" || EVENT_PROP_RX.test(k)) continue;
+        for (const [k, v] of Object.entries(componentProps)) {
+          if (k === "children" || EVENT_PROP_RX.test(k)) continue;
           if (typeof v === "string" || typeof v === "number" || typeof v === "boolean") {
             if (propCount++ < 12) scalarProps[k] = v;
           }
         }
         const cbList = [...new Set([...wiredCallbacks, ...tag.fn.callbackProps])].sort();
-        const stampRoot = (node: VNode): void => {
-          if (node.__vnode === "element") {
-            if (!node.attrs["layer-name"]) node.attrs["layer-name"] = tag.name;
-            if (!node.attrs["data-h2f-component"]) node.attrs["data-h2f-component"] = tag.name;
-            if (Object.keys(scalarProps).length > 0 && !node.attrs["data-h2f-props"]) {
-              const serialized = JSON.stringify(scalarProps);
-              if (serialized.length <= 512) node.attrs["data-h2f-props"] = serialized;
-            }
-            if (cbList.length > 0 && !node.attrs["data-h2f-callbacks"]) {
-              node.attrs["data-h2f-callbacks"] = cbList.join(",");
-            }
-          } else if (node.__vnode === "fragment") {
-            for (const c of node.children) stampRoot(c);
-          }
-        };
-        for (const n of nodes) stampRoot(n);
+        const stamped = nodes.map((n) => this.stampComponentProvenance(n, tag.name, scalarProps, cbList, file));
+        if (stamped.length === 1) return stamped[0]!;
+        this.budget.chargeNodes(1, file);
+        return { [VNODE]: "fragment", children: stamped };
       }
 
       if (nodes.length === 1) return nodes[0]!;
-      return { __vnode: "fragment", children: nodes };
+      this.budget.chargeNodes(1, file);
+      return { [VNODE]: "fragment", children: nodes };
     }
 
     // Intrinsic HTML / SVG element.
-    const attrs: Record<string, string | boolean> = Object.create(null);
+    const tagLower = tag.tag.toLowerCase();
+    if (!VALID_TAG_RX.test(tag.tag) || FORBIDDEN_INTRINSIC_TAGS.has(tagLower)) {
+      throw new JsxValidationError("FORBIDDEN_EXPRESSION", `active or invalid HTML element <${tag.tag}> is not allowed in Pure UI-JSX`, file);
+    }
+
+    // Determine activation callback (only activation events, never hover/focus/null/strings).
+    let callbackOnEl: string | null = null;
+    const rawAttrs: [string, unknown][] = [];
     for (const [k, v] of Object.entries(rawProps)) {
-      if (v === null || v === undefined || v === false) continue;
-      if (k === "style") {
-        if (typeof v === "string") {
-          if (v.trim()) attrs.style = v.trim();
-        } else if (typeof v === "object") {
-          const css = styleObjectToCss(v as Record<string, unknown>);
-          if (css) attrs.style = css;
+      if (k === "key" || k === "ref" || k === "children" || k === "dangerouslySetInnerHTML") continue;
+      if (EVENT_PROP_RX.test(k)) {
+        if (ACTIVATION_EVENTS.has(k)) {
+          const cb = this.resolveCallbackValue(v);
+          if (cb) {
+            callbackOnEl = cb;
+            this.currentComponentCallbacks?.add(cb);
+          } else if (v === null || v === undefined || v === false) {
+            callbackOnEl = null;
+          }
         }
         continue;
       }
-      const htmlAttr = jsxAttrToHtml(k, nextInSvg);
-      if (!htmlAttr) continue;
-      if (v === true) attrs[htmlAttr] = true;
-      else if (typeof v === "string" || typeof v === "number") attrs[htmlAttr] = String(v);
+      if (/^on[a-z]/i.test(k)) continue;
+      rawAttrs.push([k, v]);
     }
-    if (callbackOnEl) attrs["data-h2f-callback"] = callbackOnEl;
-    if (repeatName) attrs["data-h2f-repeat"] = repeatName;
 
-    return { __vnode: "element", tag: tag.tag, inSvg: nextInSvg, attrs, children };
+    const metaAttrs: Record<string, string> = Object.create(null);
+    if (callbackOnEl) metaAttrs["data-h2f-callback"] = callbackOnEl;
+    if (repeatName) metaAttrs["data-h2f-repeat"] = repeatName;
+
+    // JSX body children take precedence; otherwise honor forwarded `props.children`.
+    const finalChildren = hasBodyChildren
+      ? this.normalizeChildren(bodyValues, file)
+      : rawProps.children !== undefined
+        ? this.normalizeChildren(rawProps.children, file)
+        : [];
+
+    this.budget.chargeNodes(1, file);
+    return { [VNODE]: "element", tag: tag.tag, rawAttrs, metaAttrs, children: finalChildren };
   }
 
-  private evalJsxChildren(rawChildren: any[], env: Scope, file: string, inSvg: boolean): VNode[] {
-    const out: VNode[] = [];
+  /** Clones root VNode(s) before stamping component provenance atomically so
+   *  shared VNodes are never mutated in place and outer component props never
+   *  mix into an inner component's identity. */
+  stampComponentProvenance(
+    node: VNode,
+    componentName: string,
+    scalarProps: Record<string, string | number | boolean>,
+    cbList: string[],
+    file: string,
+  ): VNode {
+    this.budget.chargeNodes(1, file);
+    if (node[VNODE] === "element") {
+      // Never stamp component provenance onto a full-document `<html>` root, and
+      // if an inner component already claimed this root element, leave its
+      // identity, props, and callbacks intact as a single unit.
+      if (node.tag.toLowerCase() === "html" || node.metaAttrs["data-h2f-component"]) return node;
+      const metaAttrs: Record<string, string> = Object.assign(Object.create(null), node.metaAttrs);
+      const hasAuthorLayerName = node.rawAttrs.some(([k, v]) => k.toLowerCase() === "layer-name" && v != null && v !== false);
+      if (!hasAuthorLayerName && !metaAttrs["layer-name"]) metaAttrs["layer-name"] = componentName;
+      metaAttrs["data-h2f-component"] = componentName;
+      if (Object.keys(scalarProps).length > 0) {
+        const serialized = JSON.stringify(scalarProps);
+        if (serialized.length <= 512) metaAttrs["data-h2f-props"] = serialized;
+      }
+      if (cbList.length > 0) {
+        metaAttrs["data-h2f-callbacks"] = cbList.join(",");
+      }
+      return { ...node, metaAttrs };
+    }
+    if (node[VNODE] === "fragment") {
+      return {
+        [VNODE]: "fragment",
+        children: node.children.map((c) => this.stampComponentProvenance(c, componentName, scalarProps, cbList, file)),
+      };
+    }
+    return node;
+  }
+
+  private evalJsxChildren(rawChildren: any[], env: Scope, file: string): { nodes: unknown[]; hasBodyChildren: boolean } {
+    const out: unknown[] = [];
+    let hasBodyChildren = false;
     for (const child of rawChildren) {
       if (child.type === "JSXText") {
         const cleaned = cleanJsxText(child.value);
-        if (cleaned !== "") out.push({ __vnode: "text", value: cleaned });
+        if (cleaned !== "") {
+          hasBodyChildren = true;
+          out.push(cleaned);
+        }
       } else if (child.type === "JSXExpressionContainer") {
         if (child.expression.type === "JSXEmptyExpression") continue;
-        const val = this.evalExpr(child.expression, env, file, inSvg);
-        out.push(...this.normalizeChildren(val));
+        hasBodyChildren = true;
+        out.push(this.evalExpr(child.expression, env, file));
+      } else if (child.type === "JSXSpreadChild") {
+        hasBodyChildren = true;
+        out.push(this.evalExpr(child.expression, env, file));
       } else if (child.type === "JSXElement" || child.type === "JSXFragment") {
-        const val = this.evalExpr(child, env, file, inSvg);
-        out.push(...this.normalizeChildren(val));
+        hasBodyChildren = true;
+        out.push(this.evalExpr(child, env, file));
       }
     }
-    return out;
+    return { nodes: out, hasBodyChildren };
   }
 
-  private normalizeChildren(val: unknown): VNode[] {
+  normalizeChildren(val: unknown, file: string): VNode[] {
     if (val === null || val === undefined || typeof val === "boolean") return [];
     if (typeof val === "string" || typeof val === "number") {
-      return [{ __vnode: "text", value: String(val) }];
+      const s = String(val);
+      this.budget.chargeNodes(1, file);
+      this.budget.chargeString(s.length, file);
+      return [{ [VNODE]: "text", value: s }];
     }
     if (Array.isArray(val)) {
       const out: VNode[] = [];
-      for (const item of val) out.push(...this.normalizeChildren(item));
+      for (const item of val) {
+        const sub = this.normalizeChildren(item, file);
+        out.push(...sub);
+      }
       return out;
     }
-    if (isVNode(val)) return [val];
+    if (isVNode(val)) {
+      this.budget.chargeNodes(1, file);
+      return [val];
+    }
     return [];
   }
 }
 
-function collectClasses(node: VNode, out: Set<string>): void {
-  if (node.__vnode === "element") {
-    const cls = node.attrs.class;
-    if (typeof cls === "string") {
-      for (const token of cls.split(/\s+/)) {
+function finalizeElementAttrs(node: VElement, inSvg: boolean): [string, string | true][] {
+  const selfInSvg = inSvg || node.tag.toLowerCase() === "svg";
+  const resolved = new Map<string, string | true>();
+
+  for (const [k, v] of node.rawAttrs) {
+    if (v === null || v === undefined) continue;
+    if (k === "style") {
+      if (typeof v === "string") {
+        const trimmed = v.trim();
+        if (trimmed) resolved.set("style", trimmed);
+      } else if (typeof v === "object" && !isVNode(v) && !isPureFn(v) && !isCallbackSlot(v) && !isBuiltinFn(v)) {
+        const css = styleObjectToCss(v as Record<string, unknown>);
+        if (css) resolved.set("style", css);
+      }
+      continue;
+    }
+    const htmlAttr = jsxAttrToHtml(k, selfInSvg);
+    if (!htmlAttr) continue;
+    if (typeof v === "boolean") {
+      if (!selfInSvg && HTML_BOOLEAN_ATTRS.has(htmlAttr)) {
+        if (v) resolved.set(htmlAttr, true);
+        else resolved.delete(htmlAttr);
+      } else if (htmlAttr.startsWith("aria-") || htmlAttr.startsWith("data-") || ENUMERATED_BOOLEAN_ATTRS.has(htmlAttr)) {
+        resolved.set(htmlAttr, v ? "true" : "false");
+      } else if (v) {
+        resolved.set(htmlAttr, true);
+      } else {
+        resolved.delete(htmlAttr);
+      }
+    } else if (typeof v === "string" || typeof v === "number") {
+      resolved.set(htmlAttr, String(v));
+    }
+  }
+
+  for (const [mk, mv] of Object.entries(node.metaAttrs)) {
+    if (!VALID_HTML_ATTR_RX.test(mk)) continue;
+    if (!resolved.has(mk)) resolved.set(mk, mv);
+  }
+
+  return [...resolved.entries()];
+}
+
+function collectClasses(node: VNode, out: Set<string>, budget: Budget, file: string): void {
+  budget.chargeNodes(1, file);
+  if (node[VNODE] === "element") {
+    let clsVal: unknown = undefined;
+    for (const [k, v] of node.rawAttrs) {
+      if (k === "className" || k === "class") clsVal = v;
+    }
+    if (typeof clsVal === "string") {
+      for (const token of clsVal.split(/\s+/)) {
         if (token) out.add(token);
       }
     }
-    for (const c of node.children) collectClasses(c, out);
-  } else if (node.__vnode === "fragment") {
-    for (const c of node.children) collectClasses(c, out);
+    for (const c of node.children) collectClasses(c, out, budget, file);
+  } else if (node[VNODE] === "fragment") {
+    for (const c of node.children) collectClasses(c, out, budget, file);
   }
 }
 
-function serializeVNode(node: VNode): string {
-  if (node.__vnode === "text") return escapeHtmlText(node.value);
-  if (node.__vnode === "fragment") return node.children.map(serializeVNode).join("");
+function collectRawTextChildren(nodes: VNode[], budget: Budget, file: string): string {
+  let out = "";
+  for (const n of nodes) {
+    budget.chargeNodes(1, file);
+    if (n[VNODE] === "text") {
+      budget.chargeString(n.value.length, file);
+      out += n.value;
+    } else if (n[VNODE] === "fragment") {
+      out += collectRawTextChildren(n.children, budget, file);
+    }
+  }
+  return out;
+}
+
+function serializeVNode(node: VNode, inSvg: boolean, budget: Budget, file: string): string {
+  const charge = !(isVElement(node) && node.isSynthetic);
+  if (charge) budget.chargeNodes(1, file);
+  if (node[VNODE] === "text") {
+    const escaped = escapeHtmlText(node.value);
+    budget.chargeString(escaped.length, file);
+    return escaped;
+  }
+  if (node[VNODE] === "fragment") {
+    let out = "";
+    for (const c of node.children) out += serializeVNode(c, inSvg, budget, file);
+    return out;
+  }
+  const tagLower = node.tag.toLowerCase();
+  if (!VALID_TAG_RX.test(node.tag) || FORBIDDEN_INTRINSIC_TAGS.has(tagLower)) {
+    throw new JsxValidationError("FORBIDDEN_EXPRESSION", `active or invalid HTML element <${node.tag}> is not allowed in Pure UI-JSX`, file);
+  }
+  const selfInSvg = inSvg || tagLower === "svg";
+  const childrenInSvg = tagLower === "foreignobject" ? false : selfInSvg;
+
   let out = `<${node.tag}`;
-  for (const [k, v] of Object.entries(node.attrs)) {
+  for (const [k, v] of finalizeElementAttrs(node, selfInSvg)) {
+    if (!VALID_HTML_ATTR_RX.test(k)) continue;
     if (v === true) out += ` ${k}`;
     else out += ` ${k}="${escapeHtmlAttr(v)}"`;
   }
-  if (!node.inSvg && VOID_HTML_TAGS.has(node.tag.toLowerCase())) {
-    return `${out}>`;
+  if (!selfInSvg && VOID_HTML_TAGS.has(tagLower)) {
+    const piece = `${out}>`;
+    if (charge) budget.chargeString(piece.length, file);
+    return piece;
   }
-  if (node.inSvg && node.children.length === 0) {
-    return `${out} />`;
+  if (selfInSvg && node.children.length === 0 && node.rawText === undefined) {
+    const piece = `${out} />`;
+    if (charge) budget.chargeString(piece.length, file);
+    return piece;
   }
   out += ">";
-  for (const c of node.children) out += serializeVNode(c);
-  out += `</${node.tag}>`;
+  if (charge) budget.chargeString(out.length, file);
+
+  // Raw CSS text for HTML `<style>` elements: preserve CSS combinators (`>`, `&`)
+  // while neutralizing any case-insensitive `</style` HTML5 RAWTEXT terminator.
+  if (!selfInSvg && tagLower === "style") {
+    const rawCss = node.rawText !== undefined ? node.rawText : collectRawTextChildren(node.children, budget, file);
+    const safeCss = serializeRawStyleText(rawCss);
+    const tail = `${safeCss}</${node.tag}>`;
+    if (charge) budget.chargeString(tail.length, file);
+    return out + tail;
+  }
+
+  for (const c of node.children) {
+    out += serializeVNode(c, childrenInSvg, budget, file);
+  }
+  const closeTag = `</${node.tag}>`;
+  if (charge) budget.chargeString(closeTag.length, file);
+  out += closeTag;
   return out;
 }
 
@@ -1101,21 +1716,49 @@ function selectEntry(mod: ModuleExports, componentName?: string): unknown {
     throw new Error(`${mod.validated.filePath}: component "${componentName}" not found`);
   }
   if (mod.hasDefault) return mod.defaultExport;
+
+  // Prefer exported PascalCase / component functions from evaluated module exports
+  // (covers inline `export const Card = ...`, `export { Card }`, and re-exports).
+  let lastComp: unknown = undefined;
+  let hasComp = false;
+  for (const [exportName, val] of mod.named) {
+    if (isPureFn(val) && (val.isComponent || /^[A-Z]/.test(exportName))) {
+      lastComp = val;
+      hasComp = true;
+    }
+  }
+  if (hasComp) return lastComp;
+
   const exportedComps = mod.validated.components.filter((c) => c.exported);
-  if (exportedComps.length > 0) {
+  if (exportedComps.length > 0 && mod.named.has(exportedComps.at(-1)!.name)) {
     return mod.named.get(exportedComps.at(-1)!.name);
   }
   throw new Error(`${mod.validated.filePath}: no default export, exported component, or bare JSX root found`);
 }
 
 function renderEntryToVNodes(ev: Evaluator, mod: ModuleExports, opts: JsxLowerOpts): VNode[] {
+  const file = mod.validated.filePath;
   const entry = selectEntry(mod, opts.componentName);
   if (isPureFn(entry)) {
-    // Render entry component with default props.
-    const rendered = (ev as any).callPureFn(entry, [Object.create(null)], mod.validated.filePath);
-    return (ev as any).normalizeChildren(rendered);
+    // Entry components define the screen itself (named from the file/page id),
+    // so we intentionally leave the screen root unstamped rather than prefixing
+    // nested component names with the screen name.
+    const rendered = ev.callPureFn(entry, [Object.create(null)], file);
+    return ev.normalizeChildren(rendered, file);
   }
-  return (ev as any).normalizeChildren(entry);
+  return ev.normalizeChildren(entry, file);
+}
+
+function makeSyntheticEl(tag: string, rawAttrs: [string, unknown][], rawText?: string, children: VNode[] = []): VElement {
+  return {
+    [VNODE]: "element",
+    tag,
+    rawAttrs,
+    metaAttrs: Object.create(null),
+    rawText,
+    isSynthetic: true,
+    children,
+  };
 }
 
 function buildHtmlDocument(
@@ -1123,43 +1766,56 @@ function buildHtmlDocument(
   entryFilePath: string,
   cssFiles: string[],
   tailwindCss: string,
+  budget: Budget,
 ): string {
   const rawEntryDir = dirname(entryFilePath);
   const entryDir = existsSync(rawEntryDir) ? realpathSync(rawEntryDir) : rawEntryDir;
-  const headParts: string[] = ['<meta charset="utf-8">'];
+
+  const headNodes: VElement[] = [makeSyntheticEl("meta", [["charset", "utf-8"]])];
   if (tailwindCss) {
-    headParts.push(`<style data-h2f-tailwind="1">\n${tailwindCss}\n</style>`);
+    headNodes.push(makeSyntheticEl("style", [["data-h2f-tailwind", "1"]], `\n${tailwindCss}\n`));
   } else {
-    headParts.push(`<style data-h2f-jsx-reset="1">html, body { margin: 0; padding: 0; }</style>`);
+    headNodes.push(makeSyntheticEl("style", [["data-h2f-jsx-reset", "1"]], "html, body { margin: 0; padding: 0; }"));
   }
   for (const cssFile of cssFiles) {
-    const rel = relative(entryDir, cssFile).split(sep).join("/");
-    headParts.push(`<link rel="stylesheet" href="${escapeHtmlAttr(rel)}">`);
+    // URL-encode each path segment (handles `#`, `%`, spaces, etc. in filenames).
+    const relHref = relative(entryDir, cssFile)
+      .split(sep)
+      .map((seg) => encodeURIComponent(seg))
+      .join("/");
+    headNodes.push(makeSyntheticEl("link", [["rel", "stylesheet"], ["href", relHref]]));
   }
 
-  // If the JSX already rendered an <html> root, inject stylesheets inside its <head>.
-  if (nodes.length === 1 && nodes[0]!.__vnode === "element" && nodes[0]!.tag.toLowerCase() === "html") {
-    const htmlStr = serializeVNode(nodes[0]!);
-    const headTags = headParts.join("\n");
-    if (/<head[^>]*>/i.test(htmlStr)) {
-      return `<!doctype html>\n${htmlStr.replace(/<head([^>]*)>/i, `<head$1>\n${headTags}\n`)}`;
+  // If the JSX already rendered an <html> root, inject stylesheets structurally
+  // into its direct <head> VElement (or prepend a new <head>), avoiding any regex
+  // mismatch against `<header>` or text content.
+  if (nodes.length === 1 && isVElement(nodes[0]) && nodes[0].tag.toLowerCase() === "html") {
+    const htmlRoot = nodes[0];
+    const headIdx = htmlRoot.children.findIndex((c) => isVElement(c) && c.tag.toLowerCase() === "head");
+    let nextChildren: VNode[];
+    if (headIdx >= 0) {
+      const existingHead = htmlRoot.children[headIdx] as VElement;
+      const updatedHead: VElement = { ...existingHead, children: [...headNodes, ...existingHead.children] };
+      nextChildren = [...htmlRoot.children.slice(0, headIdx), updatedHead, ...htmlRoot.children.slice(headIdx + 1)];
+    } else {
+      const newHead = makeSyntheticEl("head", [], undefined, headNodes);
+      nextChildren = [newHead, ...htmlRoot.children];
     }
-    return `<!doctype html>\n${htmlStr.replace(/<html([^>]*)>/i, `<html$1>\n<head>\n${headTags}\n</head>\n`)}`;
+    const updatedHtml: VElement = { ...htmlRoot, children: nextChildren };
+    return `<!doctype html>\n${serializeVNode(updatedHtml, false, budget, entryFilePath)}\n`;
   }
 
-  const bodyHtml = nodes.map(serializeVNode).join("\n");
-  return `<!doctype html>\n<html>\n<head>\n${headParts.join("\n")}\n</head>\n<body>\n${bodyHtml}\n</body>\n</html>\n`;
+  const headHtml = headNodes.map((n) => serializeVNode(n, false, budget, entryFilePath)).join("\n");
+  const bodyHtml = nodes.map((n) => serializeVNode(n, false, budget, entryFilePath)).join("\n");
+  return `<!doctype html>\n<html>\n<head>\n${headHtml}\n</head>\n<body>\n${bodyHtml}\n</body>\n</html>\n`;
 }
 
-export function lowerJsxSource(source: string, filePath: string, opts: JsxLowerOpts = {}): JsxLowerResult {
-  const siteRoot = opts.siteRoot ?? dirname(resolve(filePath));
-  const ev = new Evaluator(siteRoot);
-  const mod = ev.loadSource(source, resolve(filePath));
+function finalizeLowered(ev: Evaluator, mod: ModuleExports, entryPath: string, opts: JsxLowerOpts): JsxLowerResult {
   const nodes = renderEntryToVNodes(ev, mod, opts);
   const classes = new Set<string>();
-  for (const n of nodes) collectClasses(n, classes);
+  for (const n of nodes) collectClasses(n, classes, ev.budget, entryPath);
   const tailwindCss = opts.tailwind === false ? "" : compileTailwindClasses(classes);
-  const html = buildHtmlDocument(nodes, resolve(filePath), ev.cssFiles, tailwindCss);
+  const html = buildHtmlDocument(nodes, entryPath, ev.cssFiles, tailwindCss, ev.budget);
   return {
     html,
     cssFiles: ev.cssFiles,
@@ -1169,7 +1825,115 @@ export function lowerJsxSource(source: string, filePath: string, opts: JsxLowerO
   };
 }
 
+export function lowerJsxSource(source: string, filePath: string, opts: JsxLowerOpts = {}): JsxLowerResult {
+  const abs = resolve(filePath);
+  const siteRoot = opts.siteRoot ?? dirname(abs);
+  const ev = new Evaluator(siteRoot, opts.limits);
+  const mod = ev.loadSource(source, abs);
+  return finalizeLowered(ev, mod, abs, opts);
+}
+
 export function lowerJsxFile(filePath: string, opts: JsxLowerOpts = {}): JsxLowerResult {
   const abs = resolve(filePath);
-  return lowerJsxSource(readFileSync(abs, "utf8"), abs, opts);
+  const siteRoot = opts.siteRoot ?? dirname(abs);
+  const ev = new Evaluator(siteRoot, opts.limits);
+  const mod = ev.loadFile(abs);
+  return finalizeLowered(ev, mod, mod.validated.filePath, opts);
+}
+
+export type JsxRootDiscoveryResult = {
+  roots: string[];
+  helpers: string[];
+};
+
+/** Computes root screen files vs imported helper modules for a directory of
+ *  Pure UI-JSX files using Babel's real runtime import/re-export graph,
+ *  traversing `.ts`/`.js` barrels and diagnosing dependency cycles. */
+export function discoverJsxRoots(jsxFiles: string[], siteRoot: string): JsxRootDiscoveryResult {
+  const rootReal = canonicalRootDir(siteRoot);
+  const canonicalFiles: string[] = [];
+  const jsxSet = new Set<string>();
+  for (const f of jsxFiles) {
+    const real = safeCanonicalFileInside(f, rootReal);
+    if (!real) {
+      throw new JsxValidationError("FORBIDDEN_IMPORT", `file "${f}" resolves outside site root`, f);
+    }
+    if (!jsxSet.has(real)) {
+      jsxSet.add(real);
+      canonicalFiles.push(real);
+    }
+  }
+
+  const adj = new Map<string, string[]>();
+  const importedHelpers = new Set<string>();
+
+  const loadEdges = (file: string): string[] => {
+    const cached = adj.get(file);
+    if (cached) return cached;
+    const source = readFileSync(file, "utf8");
+    const specs = extractRuntimeRelativeImports(source, file);
+    const targets: string[] = [];
+    for (const spec of specs) {
+      let target: string | null = null;
+      const baseDir = dirname(file);
+      for (const ext of MODULE_EXTS) {
+        const candidate = resolve(baseDir, spec + ext);
+        if (!existsSync(candidate)) continue;
+        try {
+          if (!statSync(candidate).isFile()) continue;
+        } catch {
+          continue;
+        }
+        const real = safeCanonicalFileInside(candidate, rootReal);
+        if (!real) {
+          throw new JsxValidationError("FORBIDDEN_IMPORT", `import "${spec}" escapes site root`, file);
+        }
+        target = real;
+        break;
+      }
+      if (target) targets.push(target);
+    }
+    adj.set(file, targets);
+    return targets;
+  };
+
+  // Traverse transitive runtime imports (including through .ts/.js barrels)
+  // and detect cycles across the full graph.
+  const color = new Map<string, 0 | 1 | 2>(); // 0=unvisited, 1=visiting, 2=done
+  const stack: string[] = [];
+
+  const dfs = (node: string, markImported: boolean): void => {
+    if (markImported && jsxSet.has(node)) {
+      importedHelpers.add(node);
+    }
+    const c = color.get(node) ?? 0;
+    if (c === 1) {
+      const start = stack.indexOf(node);
+      const cycle = [...stack.slice(start), node].join(" -> ");
+      throw new Error(`circular JSX module import detected: ${cycle}`);
+    }
+    if (c === 2) return;
+    color.set(node, 1);
+    stack.push(node);
+    for (const next of loadEdges(node)) {
+      dfs(next, true);
+    }
+    stack.pop();
+    color.set(node, 2);
+  };
+
+  for (const f of canonicalFiles) {
+    // Run DFS from each candidate; mark direct & transitive targets as helpers.
+    const c = color.get(f) ?? 0;
+    if (c === 0) {
+      dfs(f, false);
+    } else {
+      // Already visited as a dependency of an earlier file; ensure all of its
+      // own outgoing dependencies are also marked (already done when it ran).
+    }
+  }
+
+  const roots = canonicalFiles.filter((f) => !importedHelpers.has(f));
+  const helpers = canonicalFiles.filter((f) => importedHelpers.has(f));
+  return { roots, helpers };
 }

@@ -392,6 +392,79 @@ export class Style {
     return total;
   }
 
+  /** Dimension-aware calc/min/max/clamp evaluator (CSS Values 4): tracks whether
+   *  the expression produces a dimensionless <number> (dim 0, e.g. Tailwind v4's
+   *  `calc(1.75 / 1.125)` line-height ratios) or a <length> in px (dim 1). */
+  private evalDimToken(t: Tok, emBase: number, pctBase?: number): { v: number; dim: 0 | 1 } | null {
+    if (t.t === "num") {
+      const u = t.unit.toLowerCase();
+      if (u === "") return { v: t.n, dim: 0 };
+      if (u in ABS_UNIT) return { v: t.n * ABS_UNIT[u]!, dim: 1 };
+      if (u === "em") return { v: t.n * emBase, dim: 1 };
+      if (u === "rem") return { v: t.n * this.rootFontSize(), dim: 1 };
+      if (u === "%" && pctBase !== undefined) return { v: (t.n / 100) * pctBase, dim: 1 };
+      const vu = /^(s|l|d)?(vw|vh|vi|vb|vmin|vmax)$/.exec(u);
+      if (vu) { const w = VIEWPORT.width / 100, h = VIEWPORT.height / 100; const k = vu[2]; return { v: t.n * (k === "vw" || k === "vi" ? w : k === "vh" || k === "vb" ? h : k === "vmin" ? Math.min(w, h) : Math.max(w, h)), dim: 1 }; }
+      return null;
+    }
+    if (t.t === "fn" && /^(calc|min|max|clamp)$/i.test(t.name)) return this.evalDimCalc(t, emBase, pctBase);
+    if (t.t === "fn" && t.name.toLowerCase() === "env") {
+      const args = splitComma(t.args);
+      if (args.length < 2) return { v: 0, dim: 1 };
+      return this.evalDimExpr(parts(args[1]!), emBase, pctBase);
+    }
+    return null;
+  }
+  private evalDimCalc(t: Tok & { t: "fn" }, emBase: number, pctBase?: number): { v: number; dim: 0 | 1 } | null {
+    const name = t.name.toLowerCase();
+    if (name !== "calc") {
+      const args = splitComma(t.args).map((a) => this.evalDimExpr(parts(a), emBase, pctBase));
+      if (args.length === 0 || args.some((a) => a === null)) return null;
+      const items = args as { v: number; dim: 0 | 1 }[];
+      const dim = items[0]!.dim;
+      if (items.some((a) => a.dim !== dim)) return null;
+      const ns = items.map((a) => a.v);
+      if (name === "min") return { v: Math.min(...ns), dim };
+      if (name === "max") return { v: Math.max(...ns), dim };
+      if (name === "clamp" && ns.length === 3) return { v: Math.max(ns[0]!, Math.min(ns[1]!, ns[2]!)), dim };
+      return null;
+    }
+    return this.evalDimExpr(parts(t.args), emBase, pctBase);
+  }
+  private evalDimExpr(ts: Tok[], emBase: number, pctBase?: number): { v: number; dim: 0 | 1 } | null {
+    let total = 0, totalDim: 0 | 1 | null = null, sign = 1, i = 0;
+    const factor = (): { v: number; dim: 0 | 1 } | null => {
+      const x = ts[i++];
+      if (!x) return null;
+      if (x.t === "fn" && x.name === "") return this.evalDimExpr(parts(x.args), emBase, pctBase);
+      return this.evalDimToken(x, emBase, pctBase);
+    };
+    while (i < ts.length) {
+      let p = factor();
+      if (p === null) return null;
+      while ((i < ts.length && ts[i]!.t === "delim" && (ts[i] as any).v === "*") || (i < ts.length && ts[i]!.t === "slash")) {
+        const op = ts[i]!.t === "slash" ? "/" : "*";
+        i++;
+        const q = factor();
+        if (q === null) return null;
+        const nextDim = op === "*" ? p.dim + q.dim : p.dim - q.dim;
+        if (nextDim !== 0 && nextDim !== 1) return null;
+        if (op === "/" && q.v === 0) return null;
+        p = { v: op === "*" ? p.v * q.v : p.v / q.v, dim: nextDim };
+      }
+      if (totalDim === null) totalDim = p.dim;
+      else if (totalDim !== p.dim) return null;
+      total += sign * p.v;
+      if (i >= ts.length) break;
+      const op = ts[i]!;
+      if (op.t === "delim" && (op.v === "+" || op.v === "-")) { sign = op.v === "-" ? -1 : 1; i++; }
+      else if (op.t === "num" && op.n < 0) { sign = 1; }
+      else return null;
+    }
+    if (totalDim === null) return null;
+    return { v: total, dim: totalDim };
+  }
+
   /** em, rem and absolute units in px, the rest as written (the resolver's absolutize). */
   absolutize(value: string, emBase: number): string {
     if (!/\d(?:r?em|in|cm|mm|q|pt|pc|r?ex|r?ch|r?cap|r?ic|r?lh)\b/i.test(value)) return value;
@@ -457,7 +530,15 @@ export class Style {
         if (k === "normal") return "normal";
         if (/^-?[\d.]+(e[+-]?\d+)?$/i.test(k)) return fmtNum(parseFloat(k));
         if (/%$/.test(k)) return fmt((parseFloat(k) / 100) * fs()) + "px";
-        return this.lengthPx(v, fs());
+        const toks = parts(tokenize(v));
+        if (toks.length === 1 && toks[0]!.t === "fn" && /^(calc|min|max|clamp)$/i.test(toks[0]!.name)) {
+          const res = this.evalDimCalc(toks[0]!, fs(), fs());
+          if (res !== null) {
+            const clamped = Math.max(0, res.v);
+            return res.dim === 0 ? String(clamped) : fmt(clamped) + "px";
+          }
+        }
+        return this.lengthPx(v, fs(), fs());
       }
       case "letter-spacing": return v.toLowerCase() === "normal" ? "normal" : this.lengthPx(v, fs());
       case "word-spacing": return v.toLowerCase() === "normal" ? "0px" : this.lengthPx(v, fs());

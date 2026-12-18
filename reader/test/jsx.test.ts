@@ -2,8 +2,9 @@ import { afterAll, beforeAll, describe, expect, test } from "bun:test";
 import { mkdirSync, mkdtempSync, rmSync, symlinkSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { dirname, join } from "node:path";
-import { readPageAsync } from "../src/build.ts";
+import { readPage, readPageAsync } from "../src/build.ts";
 import {
+  discoverJsxRoots,
   JsxValidationError,
   lowerJsxFile,
   lowerJsxSource,
@@ -242,5 +243,436 @@ describe("Pure UI-JSX style & Paper snippet lowering", () => {
     expect(res.tailwindUsed).toBe(false);
     expect(res.html).not.toContain('data-h2f-tailwind="1"');
     expect(res.html).toContain('style="padding: 12px"');
+  });
+});
+
+describe("Pure UI-JSX security, budgets, CSS cascade, and semantics regressions", () => {
+  const find = (n: any, pred: (x: any) => boolean): any =>
+    pred(n) ? n : (n?.children ?? []).map((c: any) => find(c, pred)).find(Boolean);
+
+  test("P0.1: blocks symlinked entry files escaping siteRoot in lowerJsxFile and readPage", async () => {
+    const outer = scratch("jsx-entry-escape-");
+    const site = join(outer, "site");
+    mkdirSync(site, { recursive: true });
+    put(join(outer, "secret.tsx"), `export default function Secret() { return <div>SECRET_MARKER</div>; }`);
+    symlinkSync(join(outer, "secret.tsx"), join(site, "Second.tsx"));
+
+    expect(() => lowerJsxFile(join(site, "Second.tsx"), { siteRoot: site })).toThrow(/outside site root/);
+    expect(() => readPage(join(site, "Second.tsx"), { viewport: { width: 390, height: 844 }, siteRoot: site })).toThrow(
+      /site root/,
+    );
+    await expect(
+      readPageAsync(join(site, "Second.tsx"), { viewport: { width: 390, height: 844 }, siteRoot: site }),
+    ).rejects.toThrow(/site root/);
+  });
+
+  test("P0.2: enforces configurable string, node, import-depth, and import-byte budgets before allocation", () => {
+    // Padding blowup
+    expect(() =>
+      lowerJsxSource(
+        `export default function A() { return <div>{"x".padStart(5000, "a")}</div>; }`,
+        "/tmp/pad.tsx",
+        { tailwind: false, limits: { maxStringBytes: 1024 } },
+      ),
+    ).toThrow(/string\/HTML output budget exceeded/);
+
+    // Shared-fragment DAG exponential blowup
+    expect(() =>
+      lowerJsxSource(
+        `
+        const f0 = <span>x</span>;
+        const f1 = <>{f0}{f0}{f0}{f0}</>;
+        const f2 = <>{f1}{f1}{f1}{f1}</>;
+        const f3 = <>{f2}{f2}{f2}{f2}</>;
+        const f4 = <>{f3}{f3}{f3}{f3}</>;
+        export default function A() { return <div>{f4}</div>; }
+        `,
+        "/tmp/dag.tsx",
+        { tailwind: false, limits: { maxNodes: 64 } },
+      ),
+    ).toThrow(/virtual node budget exceeded/);
+
+    // Import depth & import bytes caps
+    const dir = scratch("jsx-import-limits-");
+    put(join(dir, "c.tsx"), `export const C = () => <span>leaf</span>;`);
+    put(join(dir, "b.tsx"), `import { C } from "./c"; export const B = () => <C />;`);
+    put(join(dir, "a.tsx"), `import { B } from "./b"; export default function A() { return <B />; }`);
+    expect(() => lowerJsxFile(join(dir, "a.tsx"), { siteRoot: dir, tailwind: false, limits: { maxImportDepth: 1 } })).toThrow(
+      /import depth exceeded/,
+    );
+    expect(() => lowerJsxFile(join(dir, "a.tsx"), { siteRoot: dir, tailwind: false, limits: { maxImportBytes: 80 } })).toThrow(
+      /imported source size exceeded/,
+    );
+  });
+
+  test("P0.3 + P1.4: resolves Tailwind text-* calc() ratios to exact px line heights, compiled theme fonts, and used keyframes", async () => {
+    const dir = scratch("jsx-tw-type-");
+    const file = join(dir, "type.tsx");
+    put(
+      file,
+      `
+      export default function TypeScreen() {
+        return (
+          <div id="wrap" className="flex flex-col p-4">
+            <span id="sm" className="text-sm">Small</span>
+            <span id="lg" className="text-lg">Large</span>
+            <span id="xl2" className="text-2xl">Hero</span>
+            <span id="lead6" className="text-base leading-6">Fixed</span>
+            <code id="code">mono</code>
+            <div id="spin" className="animate-spin">Spin</div>
+          </div>
+        );
+      }
+      `,
+    );
+    const { page } = await readPageAsync(file, { viewport: { width: 390, height: 844 }, siteRoot: dir });
+    const sm = find(page.root, (n) => n?.attrs?.id === "sm");
+    const lg = find(page.root, (n) => n?.attrs?.id === "lg");
+    const xl2 = find(page.root, (n) => n?.attrs?.id === "xl2");
+    const lead6 = find(page.root, (n) => n?.attrs?.id === "lead6");
+    const code = find(page.root, (n) => n?.attrs?.id === "code");
+
+    expect(sm.text["font-size"]).toBe("14px");
+    expect(parseFloat(sm.text["line-height"])).toBeCloseTo(20, 3);
+    expect(lg.text["font-size"]).toBe("18px");
+    expect(parseFloat(lg.text["line-height"])).toBeCloseTo(28, 3);
+    expect(xl2.text["font-size"]).toBe("24px");
+    expect(parseFloat(xl2.text["line-height"])).toBeCloseTo(32, 3);
+    expect(lead6.text["line-height"]).toBe("24px");
+
+    // Compiled theme font stacks (no raw --theme(...)) and monospace on <code>.
+    expect(sm.text["font-family"]).not.toContain("--theme");
+    expect(sm.text["font-family"].toLowerCase()).toContain("sans-serif");
+    expect(code.text["font-family"].toLowerCase()).toContain("monospace");
+
+    // Keyframes retained for used animate-spin only.
+    expect(page.keyframes?.spin).toBeDefined();
+    expect(page.keyframes?.bounce).toBeUndefined();
+  });
+
+  test("P1.1 + P1.2: validates unbraced JSX prop values, rejects forged objects, unsafe attrs, and active tags", async () => {
+    expect(() =>
+      parseAndValidateJsx(
+        `const Box = ({ child }: any) => <div>{child}</div>; export default () => <Box child=<span>{useTitle()}</span> />;`,
+        "test/unbraced_hook.tsx",
+      ),
+    ).toThrow(JsxValidationError);
+
+    expect(() =>
+      parseAndValidateJsx(
+        `const Box = ({ child }: any) => <div>{child}</div>; export default () => <Box child=<><span>{window.title}</span></> />;`,
+        "test/unbraced_window.tsx",
+      ),
+    ).toThrow(JsxValidationError);
+
+    expect(() =>
+      parseAndValidateJsx(`export default () => <script>alert(1)</script>;`, "test/script.tsx"),
+    ).toThrow(JsxValidationError);
+
+    expect(() =>
+      parseAndValidateJsx(`export default () => <div onclick="alert(1)" />;`, "test/onclick.tsx"),
+    ).toThrow(JsxValidationError);
+
+    const dir = scratch("jsx-forged-");
+    const file = join(dir, "forged.tsx");
+    put(
+      file,
+      `
+      const fakeVNode = { __vnode: "element", tag: "em", attrs: {}, children: [{ __vnode: "text", value: "forged" }] };
+      const fakeCb = { __callbackSlot: true, propName: "onEvil" };
+      const badSpread = { "aria-label id": "ok", onClick: "alert(1)", onclick: "alert(2)" };
+      export default function App() {
+        return (
+          <div id="host" onClick={fakeCb as any} {...(badSpread as any)}>
+            {fakeVNode as any}
+          </div>
+        );
+      }
+      `,
+    );
+    const { page } = await readPageAsync(file, { viewport: { width: 390, height: 844 }, siteRoot: dir });
+    const host = find(page.root, (n) => n?.attrs?.id === "host");
+    expect(find(page.root, (n) => n?.tag === "em")).toBeUndefined();
+    expect(host.callback).toBeUndefined();
+    expect(host.attrs.id).toBe("host");
+    expect(host.attrs.onclick).toBeUndefined();
+  });
+
+  test("P1.3: serializes raw CSS inside <style> without breaking combinators or allowing </style> breakout", async () => {
+    const dir = scratch("jsx-style-boundary-");
+    const file = join(dir, "styles.tsx");
+    put(
+      file,
+      `
+      export default function App() {
+        return (
+          <div className="wrap before:content-['</style>']">
+            <style>{".wrap > .item { color: rgb(255, 0, 0); }"}</style>
+            <span id="item" className="item">Red</span>
+          </div>
+        );
+      }
+      `,
+    );
+    const { page, messages } = await readPageAsync(file, { viewport: { width: 390, height: 844 }, siteRoot: dir });
+    const item = find(page.root, (n) => n?.attrs?.id === "item");
+    expect(item.text.color).toBe("rgb(255, 0, 0)");
+    expect(messages.list.some((m) => String(m.what).includes("unclosed"))).toBe(false);
+  });
+
+  test("P1.5: cold-start sync readPage throws actionable error while readPageAsync succeeds in fresh process", () => {
+    const dir = scratch("jsx-cold-");
+    const file = join(dir, "cold.tsx");
+    put(file, `export default () => <div id="box" className="flex p-4">Hi</div>;`);
+
+    const readerDir = join(dirname(import.meta.path), "..");
+    const syncRun = Bun.spawnSync(
+      [
+        "bun",
+        "-e",
+        `import { readPage } from "./src/build.ts"; readPage(${JSON.stringify(file)}, { viewport: { width: 390, height: 844 } });`,
+      ],
+      { cwd: readerDir, stdout: "pipe", stderr: "pipe" },
+    );
+    expect(syncRun.exitCode).not.toBe(0);
+    expect(syncRun.stderr.toString()).toContain("prepareTailwind");
+
+    const asyncRun = Bun.spawnSync(
+      [
+        "bun",
+        "-e",
+        `import { readPageAsync } from "./src/build.ts"; const { page } = await readPageAsync(${JSON.stringify(file)}, { viewport: { width: 390, height: 844 } }); const find = (n: any): any => n?.attrs?.id === "box" ? n : (n?.children ?? []).map(find).find(Boolean); const b = find(page.root); console.log(JSON.stringify({ display: b.style.display, pad: b.style["padding-left"] }));`,
+      ],
+      { cwd: readerDir, stdout: "pipe", stderr: "pipe" },
+    );
+    expect(asyncRun.exitCode, asyncRun.stderr.toString()).toBe(0);
+    const parsed = JSON.parse(asyncRun.stdout.toString().trim());
+    expect(parsed.display).toBe("flex");
+    expect(parsed.pad).toBe("calc(16px)");
+  });
+
+  test("P1.6: preserves DFS source order of CSS imports and deduplicates shared sheets", async () => {
+    const dir = scratch("jsx-css-order-");
+    put(join(dir, "row.css"), `.target { color: rgb(0, 0, 255); padding-left: 3px; }`);
+    put(join(dir, "later.css"), `.target { color: rgb(255, 0, 0); padding-left: 6px; }`);
+    put(join(dir, "Row.tsx"), `import "./row.css"; export const Row = () => <div id="t" className="target p-4">Hi</div>;`);
+    put(join(dir, "Other.tsx"), `import "./row.css"; export const Other = () => <span />;`);
+    const entry = join(dir, "App.tsx");
+    put(
+      entry,
+      `
+      import { Row } from "./Row";
+      import { Other } from "./Other";
+      import "./later.css";
+      export default function App() { return <div><Row /><Other /></div>; }
+      `,
+    );
+    const lowered = lowerJsxFile(entry, { siteRoot: dir });
+    expect(lowered.cssFiles).toEqual([
+      expect.stringMatching(/row\.css$/),
+      expect.stringMatching(/later\.css$/),
+    ]);
+    const { page } = await readPageAsync(entry, { viewport: { width: 390, height: 844 }, siteRoot: dir });
+    const t = find(page.root, (n) => n?.attrs?.id === "t");
+    expect(t.text.color).toBe("rgb(255, 0, 0)");
+    expect(t.style["padding-left"]).toBe("6px");
+  });
+
+  test("P1.7 + P1.8 + P1.9 + P1.10 + P1.11 + P1.12: lexical arrows, forwarded children, builtin callbacks, SVG context, booleans, and events", async () => {
+    const dir = scratch("jsx-semantics-");
+    const file = join(dir, "semantics.tsx");
+    put(
+      file,
+      `
+      const LaterArrow = () => <span id="later">{LATER_TITLE}</span>;
+      const LATER_TITLE = "from-later";
+
+      const Wrap = (props: any) => <div id="wrap" data-has-key={props.key !== undefined ? "yes" : "no"} {...props} />;
+      const ChildPrec = ({ children }: any) => <div id="prec">{children}</div>;
+      const SvgPath = () => <path strokeWidth={2} fillRule="evenodd" d="M0 0h10" />;
+
+      export default function App({ onOpen, onHover }: { onOpen?: () => void; onHover?: () => void }) {
+        const nums = [0, 1, 2].filter(Boolean).map(String).join("|");
+        const rep = "hello".replace("h", (m: string) => m.toUpperCase());
+        const spreadClick = { onClick: () => onOpen?.() };
+        return (
+          <div>
+            <style>{'[aria-selected="false"][data-open="false"][aria-hidden="true"] { color: rgb(12, 34, 56); }'}</style>
+            <LaterArrow />
+            <Wrap key="k1"><b id="inner-b">test</b></Wrap>
+            <ChildPrec children="X">Y</ChildPrec>
+            <span id="builtins">{nums}:{rep}</span>
+            <svg id="svg-comp" viewBox="0 0 24 24">
+              <SvgPath />
+              {[1].map((i) => <path key={i} strokeWidth={3} fillRule="nonzero" d="M1 1h2" />)}
+            </svg>
+            <div id="bools" aria-hidden={true} aria-selected={false} data-open={false}>AttrMatch</div>
+            <button id="btn-dis" disabled={true}>Off</button>
+            <button id="btn-en" disabled={false}>On</button>
+            <div id="ev-hover" onMouseEnter={onHover}>Hover only</div>
+            <div id="ev-null" onClick={null as any}>Null click</div>
+            <div id="ev-both" onClick={onOpen} onMouseEnter={onHover}>Click wins</div>
+            <div id="ev-spread" {...spreadClick}>Spread click</div>
+            <div id="ev-cleared" {...spreadClick} onClick={null as any}>Cleared click</div>
+          </div>
+        );
+      }
+      `,
+    );
+    const lowered = lowerJsxFile(file, { siteRoot: dir });
+    expect(lowered.html).toContain('data-has-key="no"');
+    expect(lowered.html).toContain('aria-hidden="true"');
+    expect(lowered.html).toContain('aria-selected="false"');
+    expect(lowered.html).toContain('data-open="false"');
+
+    const { page } = await readPageAsync(file, { viewport: { width: 390, height: 844 }, siteRoot: dir });
+
+    expect(find(page.root, (n) => n?.attrs?.id === "later").children[0].text).toBe("from-later");
+    const wrap = find(page.root, (n) => n?.attrs?.id === "wrap");
+    expect(find(wrap, (n) => n?.attrs?.id === "inner-b").children[0].text).toBe("test");
+    expect(find(page.root, (n) => n?.attrs?.id === "prec").children[0].text).toBe("Y");
+    expect(find(page.root, (n) => n?.attrs?.id === "builtins").children[0].text).toBe("1|2:Hello");
+
+    const svg = find(page.root, (n) => n?.attrs?.id === "svg-comp");
+    expect(svg.svg).toContain('stroke-width="2"');
+    expect(svg.svg).toContain('fill-rule="evenodd"');
+    expect(svg.svg).toContain('stroke-width="3"');
+    expect(svg.svg).toContain('fill-rule="nonzero"');
+
+    const bools = find(page.root, (n) => n?.attrs?.id === "bools");
+    expect(bools.attrs["aria-hidden"]).toBe("true");
+    expect(bools.attrs["aria-selected"]).toBe("false");
+    expect(bools.text.color).toBe("rgb(12, 34, 56)");
+    expect(find(page.root, (n) => n?.attrs?.id === "btn-dis").attrs.disabled).toBe("");
+    expect(find(page.root, (n) => n?.attrs?.id === "btn-en").attrs.disabled).toBeUndefined();
+
+    expect(find(page.root, (n) => n?.attrs?.id === "ev-hover").callback).toBeUndefined();
+    expect(find(page.root, (n) => n?.attrs?.id === "ev-null").callback).toBeUndefined();
+    expect(find(page.root, (n) => n?.attrs?.id === "ev-both").callback).toBe("onOpen");
+    expect(find(page.root, (n) => n?.attrs?.id === "ev-spread").callback).toBe("onOpen");
+    expect(find(page.root, (n) => n?.attrs?.id === "ev-cleared").callback).toBeUndefined();
+  });
+
+  test("P1.13: discoverJsxRoots uses Babel runtime import graph, traverses barrels, ignores comments/types, and detects cycles", () => {
+    const dir = scratch("jsx-discover-");
+    put(join(dir, "components/Tile.tsx"), `export const Tile = () => <div>tile</div>;`);
+    put(join(dir, "components/index.ts"), `export { Tile } from "./Tile";`);
+    put(join(dir, "data.tsx"), `export const DATA = [1, 2];`);
+    put(join(dir, "Settings.tsx"), `export type SettingsProps = { title?: string }; export default function Settings() { return <div>Settings</div>; }`);
+    put(
+      join(dir, "Home.tsx"),
+      `
+      // import Settings from "./Settings";
+      import type { SettingsProps } from "./Settings";
+      import { Tile } from"./components";
+      import "./data";
+      export default function Home(_p: SettingsProps) { return <Tile />; }
+      `,
+    );
+    const res = discoverJsxRoots(
+      [
+        join(dir, "Home.tsx"),
+        join(dir, "Settings.tsx"),
+        join(dir, "components/Tile.tsx"),
+        join(dir, "data.tsx"),
+      ],
+      dir,
+    );
+    expect(res.roots.map((p) => p.split("/").pop()).sort()).toEqual(["Home.tsx", "Settings.tsx"]);
+    expect(res.helpers.map((p) => p.split("/").pop()).sort()).toEqual(["Tile.tsx", "data.tsx"]);
+
+    const cyc = scratch("jsx-cycle-");
+    put(join(cyc, "A.tsx"), `import { B } from "./B"; export const A = () => <B />;`);
+    put(join(cyc, "B.tsx"), `import { A } from "./A"; export const B = () => <A />;`);
+    expect(() => discoverJsxRoots([join(cyc, "A.tsx"), join(cyc, "B.tsx")], cyc)).toThrow(/circular JSX module import/);
+  });
+
+  test("P2.1 + P2.2 + P2.3 + P2.4: provenance cloning, export/fragment aliases, safe styles, full-doc <header>, and URL-encoded CSS", async () => {
+    // P2.3: vendor unitless + single-declaration CSS validation
+    const css = styleObjectToCss({
+      WebkitFlexGrow: 2,
+      MsFlex: 1,
+      color: "red; opacity: 0.1",
+      backgroundImage: "url(data:image/svg+xml;base64,abc)",
+    });
+    expect(css).toContain("-webkit-flex-grow: 2");
+    expect(css).toContain("-ms-flex: 1");
+    expect(css).not.toContain("opacity");
+    expect(css).toContain("url(data:image/svg+xml;base64,abc)");
+
+    // P2.1: cloned provenance & non-mixing nested component provenance
+    const dir = scratch("jsx-p2-");
+    const provFile = join(dir, "prov.tsx");
+    put(
+      provFile,
+      `
+      const SHARED = <span className="tag">x</span>;
+      const Badge = ({ label }: { label: string }) => SHARED;
+      const Small = () => <div id="nested">small</div>;
+      const Big = ({ size }: { size: string }) => <Small />;
+      export default function App() {
+        return (
+          <div>
+            <Badge label="A" />
+            <Badge label="B" />
+            <Big size="xl" />
+          </div>
+        );
+      }
+      `,
+    );
+    const { page: provPage } = await readPageAsync(provFile, { viewport: { width: 390, height: 844 }, siteRoot: dir });
+    const collect = (n: any, out: any[] = []): any[] => {
+      if (n && typeof n === "object" && n.tag) {
+        out.push(n);
+        for (const c of n.children ?? []) collect(c, out);
+      }
+      return out;
+    };
+    const badges = collect(provPage.root).filter((n) => n.component?.name === "Badge");
+    expect(badges).toHaveLength(2);
+    expect(badges[0].component.props.label).toBe("A");
+    expect(badges[1].component.props.label).toBe("B");
+    const nested = find(provPage.root, (n) => n?.attrs?.id === "nested");
+    expect(nested.component?.name).toBe("Small");
+    expect(nested.component?.props).toBeUndefined();
+
+    // P2.2: export aliases, re-export as default, Fragment alias, type-only specifier import
+    put(join(dir, "Tile.tsx"), `import { Fragment as F } from "react"; const Tile = () => <F><span id="t">ok</span></F>; export { Tile };`);
+    put(join(dir, "Reexport.tsx"), `import { type NonExistent } from "./Tile"; export { Tile as default } from "./Tile";`);
+    const { page: aliasPage } = await readPageAsync(join(dir, "Tile.tsx"), { viewport: { width: 390, height: 844 }, siteRoot: dir });
+    expect(find(aliasPage.root, (n) => n?.attrs?.id === "t").children[0].text).toBe("ok");
+    const { page: reexpPage } = await readPageAsync(join(dir, "Reexport.tsx"), { viewport: { width: 390, height: 844 }, siteRoot: dir });
+    expect(find(reexpPage.root, (n) => n?.attrs?.id === "t").children[0].text).toBe("ok");
+
+    // P2.4: full-document <header> (no <head>) + URL-encoded CSS filenames (`blue#1.css`, `blue%20.css`)
+    put(join(dir, "blue#1.css"), `#h { color: rgb(0, 0, 255); }`);
+    put(join(dir, "blue%20.css"), `#h { background-color: rgb(0, 128, 0); }`);
+    const docFile = join(dir, "Doc.tsx");
+    put(
+      docFile,
+      `
+      import "./blue#1.css";
+      import "./blue%20.css";
+      export default function Doc() {
+        return (
+          <html>
+            <body>
+              <header id="h">Header</header>
+            </body>
+          </html>
+        );
+      }
+      `,
+    );
+    const loweredDoc = lowerJsxFile(docFile, { siteRoot: dir, tailwind: false });
+    expect(loweredDoc.html).toContain('href="blue%231.css"');
+    expect(loweredDoc.html).toContain('href="blue%2520.css"');
+    expect(loweredDoc.html).toContain("<head>");
+    expect(loweredDoc.html).not.toMatch(/<header[^>]*>\s*<meta/);
+    const { page: docPage } = await readPageAsync(docFile, { viewport: { width: 390, height: 844 }, siteRoot: dir, tailwind: false });
+    const hdr = find(docPage.root, (n) => n?.attrs?.id === "h");
+    expect(hdr.text.color).toBe("rgb(0, 0, 255)");
+    expect(hdr.style["background-color"]).toBe("rgb(0, 128, 0)");
   });
 });
