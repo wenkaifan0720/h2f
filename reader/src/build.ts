@@ -25,6 +25,7 @@ import { basename, dirname, resolve } from "node:path";
 import { createHash } from "node:crypto";
 import SYSFONTS from "./sysfonts.json" with { type: "json" };
 import { type AnyNode, type Document, type Element, attr, documentElement, elementChildren, getById, isElement, isText, locOf, parentElement, parseHtml, parseXhtml, isXhtmlPath, tagOf, textContent } from "./parse.ts";
+import { isJsxPath, lowerJsxFile, prepareTailwind } from "./jsx/index.ts";
 
 const SKIP_TAGS = new Set(["script", "style", "noscript", "template", "meta", "link", "title", "head", "base"]);
 const FALLBACK_HOSTS = new Set(["video", "audio", "canvas", "iframe", "meter", "progress"]);
@@ -63,7 +64,11 @@ export type ReadOpts = { viewport: { width: number; height: number }; boardId?: 
   /** (step 4) states: false leaves the states out (--no-states) */
   states?: boolean;
   /** Ordered standalone CSS files appended after document stylesheets (each resolved with its own URL). */
-  extraCss?: string[] };
+  extraCss?: string[];
+  /** For `.jsx`/`.tsx` inputs: compile Tailwind CSS v4 utilities in-process (default true). */
+  tailwind?: boolean;
+  /** For `.jsx`/`.tsx` inputs: optional exported component name to render instead of the default export. */
+  componentName?: string };
 /** One reading at one width. allText: every node's computed text as textAll (a range pass diffs it); keepWs: whitespace
  *  runs another range keeps (parent id/child index); svgText: an svg's computed text as textAll too (a state entry
  *  compares an svg's currentColor text; a plain range entry does not). */
@@ -114,10 +119,22 @@ function mapsDiffer(a: Map<string, string> | undefined, b: Map<string, string> |
   return false;
 }
 
-function buildPageCache(htmlPath: string, boardId?: string): PageCache {
-  const buf = readFileSync(htmlPath);
-  const html = buf.toString("utf8");
-  const doc = isXhtmlPath(htmlPath) ? parseXhtml(html) : parseHtml(html);
+function buildPageCache(htmlPath: string, boardId?: string, siteRoot?: string, jsxOpts?: { tailwind?: boolean; componentName?: string }): PageCache {
+  let buf: Buffer;
+  let html: string;
+  if (isJsxPath(htmlPath)) {
+    const lowered = lowerJsxFile(htmlPath, {
+      siteRoot: siteRoot ?? dirname(htmlPath),
+      tailwind: jsxOpts?.tailwind,
+      componentName: jsxOpts?.componentName,
+    });
+    html = lowered.html;
+    buf = Buffer.from(html, "utf8");
+  } else {
+    buf = readFileSync(htmlPath);
+    html = buf.toString("utf8");
+  }
+  const doc = !isJsxPath(htmlPath) && isXhtmlPath(htmlPath) ? parseXhtml(html) : parseHtml(html);
   const docEl = documentElement(doc);
   if (!docEl) throw new Error("no html element");
   const board = getById(doc, boardId ?? "h2f-board");
@@ -1015,6 +1032,30 @@ function readOnce(site: Site, opts: ReadOpts, x: OnceOpts = {}, cache?: PageCach
       if (raw) { try { ha = JSON.parse(raw); } catch { msgs.add(where(el), id + ": data-h2f-hook-attrs is not JSON"); } }
       out.hook = { tag: hookTag, attrs: ha && typeof ha === "object" && !Array.isArray(ha) ? ha : {} };
     }
+    const compName = attr(el, "data-h2f-component");
+    const repeatName = attr(el, "data-h2f-repeat");
+    if (compName || repeatName) {
+      const comp: Record<string, unknown> = {};
+      if (compName) comp.name = compName;
+      const rawProps = attr(el, "data-h2f-props");
+      if (rawProps) {
+        try {
+          const parsed = JSON.parse(rawProps);
+          if (parsed && typeof parsed === "object" && !Array.isArray(parsed)) comp.props = parsed;
+        } catch {
+          msgs.add(where(el), id + ": data-h2f-props is not JSON");
+        }
+      }
+      const rawCbs = attr(el, "data-h2f-callbacks");
+      if (rawCbs) {
+        const list = rawCbs.split(",").map((s) => s.trim()).filter(Boolean);
+        if (list.length) comp.callbacks = list;
+      }
+      if (repeatName) comp.repeat = repeatName;
+      out.component = comp;
+    }
+    const callbackAttr = attr(el, "data-h2f-callback");
+    if (callbackAttr && callbackAttr.trim()) out.callback = callbackAttr.trim();
     if (tag === "icon" || hookTag === "icon") {
       const raw = out.hook?.attrs?.color ?? attrs.color;
       if (typeof raw === "string" && /var\(/i.test(raw)) {
@@ -2212,8 +2253,9 @@ function containerWidthBounds(site: Site, opts: ReadOpts, media: string[], cache
  *  the states and the dark scheme, at the base width and in each range (pageStates). */
 export function readPage(htmlPath: string, opts: ReadOpts): { page: any; messages: Messages } {
   const extraDirs = (opts.extraCss ?? []).map((p) => dirname(resolve(p)));
-  const site = new Site(opts.siteRoot ?? dirname(htmlPath), htmlPath, opts.fontsDir ?? null, opts.picsDir ?? null, opts.standIns ?? null, extraDirs);
-  const cache = buildPageCache(htmlPath, opts.boardId);
+  const resolvedSiteRoot = opts.siteRoot ?? dirname(htmlPath);
+  const site = new Site(resolvedSiteRoot, htmlPath, opts.fontsDir ?? null, opts.picsDir ?? null, opts.standIns ?? null, extraDirs);
+  const cache = buildPageCache(htmlPath, opts.boardId, resolvedSiteRoot, { tailwind: opts.tailwind, componentName: opts.componentName });
   site.setBaseHref(cache.baseHref);
   const base0 = readOnce(site, opts, {}, cache);
   const extraContainerBounds = opts.ranges !== false && base0.hasContainer ? containerWidthBounds(site, opts, base0.media, cache) : [];
@@ -2318,6 +2360,7 @@ function fieldDelta(base: Fields, next: Fields) {
   if (next.svg !== undefined && next.svg !== base.svg) out.svg = next.svg;
   return out;
 }
+
 function overlayFields(dst: Fields, patch: any) {
   for (const key of ["attrs", "vars", "parts", "logicalStyle"] as const) {
     if (!patch[key]) continue;
@@ -2689,6 +2732,7 @@ function layerKeys(states: Record<string, unknown> | undefined, key: string): st
   }
   return out;
 }
+
 /** An element's style and text at width w under a condition key, as the emitter layers them (compose.ts composeAt): the
  *  base, each range entry holding w, then the entries the key layers, each followed by the same key's entry in those
  *  ranges; last a range's entry for the key itself when the layering did not use it. */
@@ -2860,4 +2904,12 @@ function svgSpans(html: string): string[] {
     else if (depth > 0 && --depth === 0) out.push(html.slice(start, m.index + m[0].length));
   }
   return out;
+}
+
+/** Async wrapper around [readPage] that pre-warms Tailwind v4 automatically for `.jsx`/`.tsx` inputs. */
+export async function readPageAsync(htmlPath: string, opts: ReadOpts): Promise<{ page: any; messages: Messages }> {
+  if (isJsxPath(htmlPath) && opts.tailwind !== false) {
+    await prepareTailwind();
+  }
+  return readPage(htmlPath, opts);
 }

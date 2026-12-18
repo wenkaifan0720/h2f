@@ -7,6 +7,7 @@
     "test": "bun test"
   },
   "dependencies": {
+    "@babel/parser": "^8.1.8",
     "css-select": "^7.0.0",
     "css-what": "^8.0.0",
     "domhandler": "^6.0.1",
@@ -14,6 +15,7 @@
     "entities": "^9.0.0",
     "parse5": "^8.1.1",
     "parse5-htmlparser2-tree-adapter": "^8.0.2",
-    "postcss": "^8.5.34"
+    "postcss": "^8.5.34",
+    "tailwindcss": "^4.3.5"
   }
 }

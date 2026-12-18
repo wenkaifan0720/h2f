@@ -37,6 +37,7 @@ export 'src/page.dart'
         HostSlot,
         HostRepeat,
         HostHook,
+        ComponentMeta,
         PageResources,
         PictureResource,
         SlotLoop;

@@ -59,6 +59,10 @@ extension _Text on Emitter {
       return null;
     }
     if (k.attrs['for'] != null || (k.attrs['id'] != null && _fragmentTargets.contains(k.attrs['id']))) return null;
+    // Keep inline callback spans on a content-sized inline interaction path
+    // (`WidgetSpan` / `InlineAtom`) even when they also carry `:hover` states,
+    // so their hit region never stretches across the full containing block.
+    if (k.callback != null && k.callback!.isNotEmpty) return null;
     // Only take this path when `_spanOnly` would reject `k` (i.e. `k` owns
     // states, has focus/hover states, or is a link); plain spans already go
     // directly through `_buildPlainText`.
@@ -1149,6 +1153,7 @@ extension _Text on Emitter {
       return false;
     }
     if ((options.referenceOnly && k.attrs['href'] != null) ||
+        (k.callback != null && k.callback!.isNotEmpty) ||
         k.attrs['for'] != null ||
         (k.attrs['id'] != null && _fragmentTargets.contains(k.attrs['id']))) {
       return false;
@@ -1287,8 +1292,10 @@ extension _Text on Emitter {
     }
     if (k.starting != null || k.frame != null || (k['position'] ?? 'static') != 'static') return false;
     final isShortLink = k.tag == 'a' && k.attrs['href'] != null;
+    final isShortCallback = k.callback != null && k.callback!.isNotEmpty;
+    final isShortInteractive = isShortLink || isShortCallback;
     if (!isShortLink && k.attrs['href'] != null) return false;
-    if (isShortLink) {
+    if (isShortInteractive) {
       if (page.stateIndex[k.id]?.any((other) => other != k.id) ?? false) return false;
       bool badLinkStates(Map<String, StyleDiff> states) {
         for (final entry in states.entries) {
@@ -1334,12 +1341,12 @@ extension _Text on Emitter {
     }
     if (contentNode.kids.isEmpty || contentNode.kids.any((c) => c is! Run)) return false;
     final txt = [for (final c in contentNode.kids) (c as Run).text].join().trim();
-    if (txt.isEmpty || txt.length > (isShortLink ? 20 : 28) || _emojiPresentation.hasMatch(txt)) return false;
-    if (isShortLink && txt.contains(' ') && txt.length > 14) return false;
+    if (txt.isEmpty || txt.length > (isShortInteractive ? 20 : 28) || _emojiPresentation.hasMatch(txt)) return false;
+    if (isShortInteractive && txt.contains(' ') && txt.length > 14) return false;
     final va = contentNode['vertical-align'] ?? k['vertical-align'] ?? 'baseline';
-    final isSup = !isShortLink && (k.tag == 'sup' || va == 'super') && txt.length <= 8;
+    final isSup = !isShortInteractive && (k.tag == 'sup' || va == 'super') && txt.length <= 8;
     if (va != 'baseline' && !isSup) return false;
-    if (!isShortLink && !isSup && !const {'code', 'kbd', 'samp', 'mark', 'span'}.contains(k.tag)) return false;
+    if (!isShortInteractive && !isSup && !const {'code', 'kbd', 'samp', 'mark', 'span'}.contains(k.tag)) return false;
     for (final node in [k, if (!identical(contentNode, k)) contentNode]) {
       final origNode = (node.id != null ? _origin[node.id] : null) ?? node;
       for (final (p, none) in const [
@@ -1360,7 +1367,7 @@ extension _Text on Emitter {
     final bg = contentNode['background-color'];
     final hasBg = bg != null && bg != 'transparent' && !RegExp(r'[,/]\s*0\)$').hasMatch(bg);
     final hasBox = !pad.isZero || !bor.isZero || hasBg;
-    if (!isSup && !isShortLink && !hasBox) return false;
+    if (!isSup && !isShortInteractive && !hasBox) return false;
     // CSS Inline Layout §2.1: vertical padding and border on `display: inline`
     // paint visually outside the inline box without expanding the line box.
     // A native WidgetSpan expands the line box to its full padded height, so
@@ -1435,7 +1442,7 @@ extension _Text on Emitter {
         ctorConst: false,
       );
     }
-    if (isShortLink) {
+    if (isShortLink || (k.callback != null && k.callback!.isNotEmpty)) {
       chip = _tapOf(k, chip);
       chip = _ownerOf(k, chip);
     }

@@ -173,7 +173,8 @@ extension _Inline on Emitter {
           options.states &&
           kn.id != null &&
           (_toggles[kn.id]?.isNotEmpty ?? false);
-      if (_atomic(kn) || inlineToggle) {
+      final inlineCallback = kn.callback != null && kn.callback!.isNotEmpty;
+      if (_atomic(kn) || inlineToggle || inlineCallback) {
         // CSS Text 3 §5.1 / UAX #14: soft wrap opportunity between text and an
         // atomic inline (`inline-block`, `inline-flex`, `button`, `img`, `svg`).
         // Adjacent atoms already get break opportunities from `InlineFlow`'s
