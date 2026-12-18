@@ -1768,5 +1768,387 @@ void main() {
         if (tmp.existsSync()) tmp.deleteSync(recursive: true);
       }
     });
+
+    test('Audit #4 P1s & P2 live Flutter test: base-equal compound hide, nested loop path Set<(int,int)>, hover order -1 inside loop, and hasFocus binder', () {
+      // Screen 1: Audit #4 P1 #1 — hidden slotLoop tiles ordered -1 (<600) / 1 (>=600),
+      // shown individually by row:hover or row:focus-visible, explicitly hidden by row:hover row:focus-visible.
+      final compoundHideBody = _el(
+        'body',
+        id: 'b',
+        style: const {'display': 'block', 'margin-top': '0px', 'margin-bottom': '0px', 'margin-left': '0px', 'margin-right': '0px'},
+        kids: [
+          _el(
+            'div',
+            id: 'row',
+            style: const {'display': 'flex', 'flex-direction': 'row', 'column-gap': '1%'},
+            kids: [
+              _el('div', id: 'a', style: const {'display': 'block', 'width': '50px', 'height': '20px', 'order': '0'}, kids: ['Anchor']),
+              {
+                'id': 'tile',
+                'tag': 'div',
+                'slotLoop': const {'var': 'i', 'count': '3'},
+                'style': const {'display': 'none', 'width': '60px', 'height': '20px', 'order': '1'},
+                'ranges': const [
+                  {'min': 0, 'max': 599, 'style': {'order': '-1'}},
+                  {'min': 600, 'max': null, 'style': {'order': '1'}},
+                ],
+                'states': const {
+                  'row:hover': {
+                    'style': {'display': 'block'},
+                  },
+                  'row:focus-visible': {
+                    'style': {'display': 'block'},
+                  },
+                  'row:hover row:focus-visible': {
+                    'style': {'display': 'none'},
+                  },
+                },
+                'children': const [
+                  {'text': 'HiddenC'},
+                ],
+              },
+            ],
+          ),
+        ],
+      );
+
+      // Screen 2: Audit #4 P1 #2 — two repeated flex rows each containing 3 tiles
+      // with tile:hover changing width 60 -> 90 and background color.
+      final nestedLoopBody = _el(
+        'body',
+        id: 'b',
+        style: const {'display': 'block', 'margin-top': '0px', 'margin-bottom': '0px', 'margin-left': '0px', 'margin-right': '0px'},
+        kids: [
+          _el(
+            'div',
+            id: 'stack',
+            style: const {'display': 'flex', 'flex-direction': 'column', 'row-gap': '4px'},
+            kids: [
+              {
+                'id': 'row',
+                'tag': 'div',
+                'slotLoop': const {'var': 'r', 'count': '2'},
+                'style': const {'display': 'flex', 'flex-direction': 'row', 'column-gap': '1%'},
+                'children': [
+                  {
+                    'id': 'tile',
+                    'tag': 'div',
+                    'slotLoop': const {'var': 'i', 'count': '3'},
+                    'style': const {'display': 'block', 'width': '60px', 'height': '20px', 'background-color': 'rgb(1, 2, 3)'},
+                    'states': const {
+                      'tile:hover': {
+                        'style': {'width': '90px', 'background-color': 'rgb(10, 11, 12)'},
+                      },
+                    },
+                    'children': const [
+                      {'text': 'NestedTile'},
+                    ],
+                  },
+                ],
+              },
+            ],
+          ),
+        ],
+      );
+
+      // Screen 3: Audit #4 P1 #3 — static sibling + slotLoop where tile:hover sets order: -1 + color.
+      final hoverOrderBody = _el(
+        'body',
+        id: 'b',
+        style: const {'display': 'block', 'margin-top': '0px', 'margin-bottom': '0px', 'margin-left': '0px', 'margin-right': '0px'},
+        kids: [
+          _el(
+            'div',
+            id: 'row',
+            style: const {'display': 'flex', 'flex-direction': 'row', 'column-gap': '1%'},
+            kids: [
+              _el('div', id: 'a', style: const {'display': 'block', 'width': '20px', 'height': '20px', 'order': '0'}, kids: ['S']),
+              {
+                'id': 'tile',
+                'tag': 'div',
+                'slotLoop': const {'var': 'i', 'count': '3'},
+                'style': const {'display': 'block', 'width': '100px', 'height': '20px', 'order': '0', 'background-color': 'rgb(1, 2, 3)'},
+                'states': const {
+                  'tile:hover': {
+                    'style': {'order': '-1', 'background-color': 'rgb(10, 11, 12)'},
+                  },
+                },
+                'children': const [
+                  {'text': 'OrderTile'},
+                ],
+              },
+            ],
+          ),
+        ],
+      );
+
+      // Screen 4: Audit #4 P2 — slotLoop var literally named `hasFocus` with tile:focus-visible changing FlexCell width.
+      final hasFocusBinderBody = _el(
+        'body',
+        id: 'b',
+        style: const {'display': 'block', 'margin-top': '0px', 'margin-bottom': '0px', 'margin-left': '0px', 'margin-right': '0px'},
+        kids: [
+          _el(
+            'div',
+            id: 'row',
+            style: const {'display': 'flex', 'flex-direction': 'row', 'column-gap': '1%'},
+            kids: [
+              {
+                'id': 'tile',
+                'tag': 'div',
+                'slotLoop': const {'var': 'hasFocus', 'count': '3'},
+                'style': const {'display': 'block', 'width': '60px', 'height': '20px', 'background-color': 'rgb(1, 2, 3)'},
+                'states': const {
+                  'tile:focus-visible': {
+                    'style': {'width': '90px', 'background-color': 'rgb(10, 11, 12)'},
+                  },
+                },
+                'children': const [
+                  {'text': 'FocusTile'},
+                ],
+              },
+            ],
+          ),
+        ],
+      );
+
+      // Quick codegen assertions before pumping live Flutter tests.
+      final nestedCode = _emit(
+        _makePage(nestedLoopBody, id: 'nested_check', stateIndex: const {'tile:hover': ['tile']}),
+      );
+      expect(nestedCode, contains('ValueNotifier<Set<(int, int)>>(<(int, int)>{})'));
+      expect(nestedCode, contains('.value.contains((r, i))'));
+
+      final orderCode = _emit(
+        _makePage(hoverOrderBody, id: 'order_check', stateIndex: const {'tile:hover': ['tile']}),
+      );
+      expect(orderCode, contains('ValueNotifier<Set<int>>(<int>{})'));
+      expect(orderCode, contains('for (var i = 0; i < 3; i++) if ('));
+
+      final tmp = Directory.systemTemp.createTempSync('h2f_wave3_audit4_');
+      try {
+        writePackage(
+          [
+            _makePage(
+              compoundHideBody,
+              id: 'compound_hide',
+              stateIndex: const {
+                'row:hover': ['tile'],
+                'row:focus-visible': ['tile'],
+                'row:hover row:focus-visible': ['tile'],
+              },
+            ),
+            _makePage(
+              nestedLoopBody,
+              id: 'nested_loop_width',
+              stateIndex: const {'tile:hover': ['tile']},
+            ),
+            _makePage(
+              hoverOrderBody,
+              id: 'hover_order_loop',
+              stateIndex: const {'tile:hover': ['tile']},
+            ),
+            _makePage(
+              hasFocusBinderBody,
+              id: 'has_focus_binder',
+              stateIndex: const {'tile:focus-visible': ['tile']},
+            ),
+          ],
+          tmp.path,
+          name: 'h2f_wave3_audit4',
+          options: const Options(plain: true, states: true, foldRepeats: true, splitStyles: true),
+        );
+
+        final pubGet = Process.runSync('flutter', ['pub', 'get'], workingDirectory: tmp.path);
+        expect(pubGet.exitCode, 0, reason: 'flutter pub get failed:\n${pubGet.stdout}\n${pubGet.stderr}');
+
+        final analyzeRes = Process.runSync(
+          'flutter',
+          ['analyze', '--fatal-infos', '--fatal-warnings'],
+          workingDirectory: tmp.path,
+        );
+        expect(analyzeRes.exitCode, 0, reason: 'flutter analyze failed:\n${analyzeRes.stdout}\n${analyzeRes.stderr}');
+
+        final testDir = Directory('${tmp.path}/test')..createSync(recursive: true);
+        File('${testDir.path}/audit4_runtime_test.dart').writeAsStringSync('''
+import 'dart:ui';
+import 'package:flutter/material.dart';
+import 'package:flutter_test/flutter_test.dart';
+import 'package:h2f_wave3_audit4/h2f_wave3_audit4.dart';
+
+void main() {
+  for (final width in [400.0, 700.0]) {
+    testWidgets('Audit #4 P1 #1 base-equal compound hover+focus hides all 3 tiles at \${width.toInt()}px', (tester) async {
+      FocusManager.instance.highlightStrategy = FocusHighlightStrategy.alwaysTraditional;
+      addTearDown(() => FocusManager.instance.highlightStrategy = FocusHighlightStrategy.automatic);
+      tester.view.physicalSize = Size(width, 400);
+      tester.view.devicePixelRatio = 1.0;
+      addTearDown(tester.view.reset);
+
+      await tester.pumpWidget(
+        const MaterialApp(
+          home: Scaffold(
+            body: FocusScope(autofocus: true, child: CompoundHide()),
+          ),
+        ),
+      );
+      await tester.pump();
+      expect(find.text('HiddenC'), findsNothing);
+
+      final gesture = await tester.createGesture(kind: PointerDeviceKind.mouse);
+      await gesture.addPointer(location: Offset.zero);
+      addTearDown(gesture.removePointer);
+
+      // Hover only -> 3 tiles (left of Anchor at 400px, right at 700px).
+      await gesture.moveTo(tester.getCenter(find.text('Anchor')));
+      await tester.pump();
+      expect(find.text('HiddenC'), findsNWidgets(3));
+      if (width < 600) {
+        expect(tester.getTopLeft(find.text('HiddenC').first).dx, lessThan(tester.getTopLeft(find.text('Anchor')).dx));
+      } else {
+        expect(tester.getTopLeft(find.text('HiddenC').first).dx, greaterThan(tester.getTopLeft(find.text('Anchor')).dx));
+      }
+
+      // Hover + focus-visible -> explicitly hidden (0 tiles!).
+      final rowFocus = Focus.of(tester.element(find.text('Anchor')));
+      rowFocus.requestFocus();
+      await tester.pumpAndSettle();
+      expect(rowFocus.hasPrimaryFocus, isTrue);
+      expect(find.text('HiddenC'), findsNothing);
+
+      // Focus only (move mouse away) -> 3 tiles appear again.
+      await gesture.moveTo(const Offset(390, 390));
+      await tester.pump();
+      expect(find.text('HiddenC'), findsNWidgets(3));
+      expect(tester.takeException(), isNull);
+    });
+  }
+
+  testWidgets('Audit #4 P1 #2 nested 2x3 flex rows isolate tile:hover width+color per (r, i)', (tester) async {
+    tester.view.physicalSize = const Size(700, 400);
+    tester.view.devicePixelRatio = 1.0;
+    addTearDown(tester.view.reset);
+
+    await tester.pumpWidget(const MaterialApp(home: Scaffold(body: NestedLoopWidth())));
+    await tester.pump();
+    expect(find.text('NestedTile'), findsNWidgets(6));
+
+    (double, Color) tileState(int idx) {
+      final f = find.text('NestedTile').at(idx);
+      final cbFinder = find.ancestor(of: f, matching: find.byType(ColoredBox)).first;
+      return (tester.getSize(cbFinder).width, tester.widget<ColoredBox>(cbFinder).color);
+    }
+
+    for (var k = 0; k < 6; k++) {
+      expect(tileState(k), const (60.0, Color(0xFF010203)));
+    }
+
+    final gesture = await tester.createGesture(kind: PointerDeviceKind.mouse);
+    await gesture.addPointer(location: Offset.zero);
+    addTearDown(gesture.removePointer);
+
+    // Hover row 0, tile 1 -> ONLY index 1 highlights & widens to 90px.
+    await gesture.moveTo(tester.getCenter(find.text('NestedTile').at(1)));
+    await tester.pump();
+    for (var k = 0; k < 6; k++) {
+      expect(tileState(k), k == 1 ? const (90.0, Color(0xFF0A0B0C)) : const (60.0, Color(0xFF010203)));
+    }
+
+    // Move hover to row 1, tile 2 (index 5) -> ONLY index 5 highlights & widens.
+    await gesture.moveTo(tester.getCenter(find.text('NestedTile').at(5)));
+    await tester.pump();
+    for (var k = 0; k < 6; k++) {
+      expect(tileState(k), k == 5 ? const (90.0, Color(0xFF0A0B0C)) : const (60.0, Color(0xFF010203)));
+    }
+    expect(tester.takeException(), isNull);
+  });
+
+  testWidgets('Audit #4 P1 #3 hover order -1 moves and highlights ONLY hovered loop tile', (tester) async {
+    tester.view.physicalSize = const Size(700, 400);
+    tester.view.devicePixelRatio = 1.0;
+    addTearDown(tester.view.reset);
+
+    await tester.pumpWidget(const MaterialApp(home: Scaffold(body: HoverOrderLoop())));
+    await tester.pump();
+    expect(find.text('OrderTile'), findsNWidgets(3));
+
+    final sBefore = tester.getTopLeft(find.text('S')).dx;
+    for (var k = 0; k < 3; k++) {
+      final f = find.text('OrderTile').at(k);
+      expect(tester.getTopLeft(f).dx, greaterThan(sBefore));
+      final cb = tester.widget<ColoredBox>(find.ancestor(of: f, matching: find.byType(ColoredBox)).first);
+      expect(cb.color, const Color(0xFF010203));
+    }
+
+    final gesture = await tester.createGesture(kind: PointerDeviceKind.mouse);
+    await gesture.addPointer(location: Offset.zero);
+    addTearDown(gesture.removePointer);
+
+    // Hover tile 0 at x=60 (stays inside tile 0 both before [20..120] and after [0..100] order:-1 move).
+    final tile0TopLeft = tester.getTopLeft(find.text('OrderTile').at(0));
+    await gesture.moveTo(Offset(tile0TopLeft.dx + 30, tile0TopLeft.dy + 10));
+    await tester.pumpAndSettle();
+
+    final sAfter = tester.getTopLeft(find.text('S')).dx;
+    var highlighted = 0;
+    var beforeS = 0;
+    for (var k = 0; k < 3; k++) {
+      final f = find.text('OrderTile').at(k);
+      final cb = tester.widget<ColoredBox>(find.ancestor(of: f, matching: find.byType(ColoredBox)).first);
+      if (cb.color == const Color(0xFF0A0B0C)) highlighted++;
+      if (tester.getTopLeft(f).dx < sAfter) beforeS++;
+    }
+    expect(highlighted, 1, reason: 'Only the 1 hovered tile must highlight, not all 3');
+    expect(beforeS, 1, reason: 'Only the 1 hovered tile must move before static sibling S');
+    expect(tester.takeException(), isNull);
+  });
+
+  testWidgets('Audit #4 P2 slotLoop binder named hasFocus works with tile:focus-visible FlexCell width', (tester) async {
+    FocusManager.instance.highlightStrategy = FocusHighlightStrategy.alwaysTraditional;
+    addTearDown(() => FocusManager.instance.highlightStrategy = FocusHighlightStrategy.automatic);
+    tester.view.physicalSize = const Size(700, 400);
+    tester.view.devicePixelRatio = 1.0;
+    addTearDown(tester.view.reset);
+
+    await tester.pumpWidget(
+      const MaterialApp(
+        home: Scaffold(
+          body: FocusScope(autofocus: true, child: HasFocusBinder()),
+        ),
+      ),
+    );
+    await tester.pump();
+
+    (double, Color) tileState(int idx) {
+      final f = find.text('FocusTile').at(idx);
+      final cbFinder = find.ancestor(of: f, matching: find.byType(ColoredBox)).first;
+      return (tester.getSize(cbFinder).width, tester.widget<ColoredBox>(cbFinder).color);
+    }
+
+    expect([tileState(0), tileState(1), tileState(2)], const [
+      (60.0, Color(0xFF010203)),
+      (60.0, Color(0xFF010203)),
+      (60.0, Color(0xFF010203)),
+    ]);
+
+    Focus.of(tester.element(find.text('FocusTile').at(1))).requestFocus();
+    await tester.pumpAndSettle();
+
+    expect([tileState(0), tileState(1), tileState(2)], const [
+      (60.0, Color(0xFF010203)),
+      (90.0, Color(0xFF0A0B0C)),
+      (60.0, Color(0xFF010203)),
+    ]);
+    expect(tester.takeException(), isNull);
+  });
+}
+''');
+
+        final testRes = Process.runSync('flutter', ['test', 'test/audit4_runtime_test.dart'], workingDirectory: tmp.path);
+        expect(testRes.exitCode, 0, reason: 'flutter test failed:\n${testRes.stdout}\n${testRes.stderr}');
+      } finally {
+        if (tmp.existsSync()) tmp.deleteSync(recursive: true);
+      }
+    });
   });
 }

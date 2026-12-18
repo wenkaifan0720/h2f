@@ -671,6 +671,289 @@ extension _PureStates on Emitter {
       for (final d in _defs) d: freeScoped[d]!.intersection(suppliedScoped[d]!),
     };
 
+    // 5c. Push any `Cond` whose test reads a loop-owned state (e.g. `tile:hover`
+    //     setting `order: -1` on a `slotLoop` child) inside the enclosing `ForX`
+    //     so each iteration evaluates the guard against its own loop index path.
+    {
+      final forXWritesOwners = Map<ForX, Set<String>>.identity();
+      final allLoopWrittenOwners = <String>{};
+      void collectForXWrites(X root, Map<X, X> defSubst) {
+        final seenC = Map<X, Set<ForX?>>.identity();
+        final stack = <ForX>[];
+        void recordWriteOwner(String owner) {
+          if (owner.isEmpty || owner == 'scheme' || owner.startsWith('~') || stack.isEmpty) return;
+          allLoopWrittenOwners.add(owner);
+          for (final fx in stack) {
+            (forXWritesOwners[fx] ??= <String>{}).add(owner);
+          }
+        }
+
+        void walk(X x) {
+          if (defSubst.containsKey(x)) return;
+          final key = stack.isEmpty ? null : stack.last;
+          if (!(seenC[x] ??= Set<ForX?>.identity()).add(key)) return;
+          switch (x) {
+            case Ref r:
+              walk(r.call ?? r.body);
+            case Sel s:
+              walk(s.flag);
+              walk(s.on);
+              walk(s.off);
+            case Call c when c.name == 'StateOwner':
+              if (c.named['id'] case final Lit idLit when idLit.code.length >= 2 && idLit.code.startsWith("'")) {
+                recordWriteOwner(idLit.code.substring(1, idLit.code.length - 1));
+              }
+              for (final v in c.named.values) {
+                walk(v);
+              }
+            case Call c when c.name == 'StateToggle':
+              if (c.named['toggle'] case final Lit tLit when tLit.code.length >= 2 && tLit.code.startsWith("'")) {
+                final raw = tLit.code.substring(1, tLit.code.length - 1);
+                if (ownerOf(raw) case (final name, final at) when at == 0) {
+                  recordWriteOwner(name);
+                }
+              }
+              for (final v in c.named.values) {
+                walk(v);
+              }
+            case Call c when c.name == 'CssStates.activate' && c.pos.length >= 2 && c.pos[1] is Lit:
+              final lit = (c.pos[1] as Lit).code;
+              if (lit.length >= 2 && lit.startsWith("'")) {
+                final raw = lit.substring(1, lit.length - 1);
+                if (!raw.endsWith(':target')) {
+                  if (ownerOf(raw) case (final name, final at) when at == 0) {
+                    recordWriteOwner(name);
+                  }
+                }
+              }
+            case Call c when c.name == 'CssStates.setOwnerState' && c.pos.length >= 3 && c.pos[1] is Lit:
+              final oLit = (c.pos[1] as Lit).code;
+              if (oLit.length >= 2 && oLit.startsWith("'")) {
+                recordWriteOwner(oLit.substring(1, oLit.length - 1));
+              }
+            case Call c:
+              c.pos.forEach(walk);
+              c.named.values.forEach(walk);
+            case MapX m:
+              m.items.forEach(walk);
+            case ListX l:
+              l.items.forEach(walk);
+            case Named nm:
+              walk(nm.inner);
+            case Fn f:
+              walk(f.body);
+            case Then t:
+              walk(t.target);
+            case Pick p:
+              for (final (_, v) in p.runs) {
+                walk(v);
+              }
+            case Cond c:
+              walk(c.item);
+            case ForX f:
+              if (f.data != null) walk(f.data!);
+              stack.add(f);
+              try {
+                walk(f.body);
+              } finally {
+                stack.removeLast();
+              }
+            case RecordX r:
+              for (final (_, v) in r.fields) {
+                walk(v);
+              }
+            case Lit _ || Param _ || Tap _ || Tok _:
+          }
+        }
+
+        walk(root);
+      }
+
+      if (_tree != null) collectForXWrites(_tree!, const {});
+      for (final d in _defs) {
+        collectForXWrites(d.body, d.subst);
+      }
+
+      if (allLoopWrittenOwners.isNotEmpty) {
+        Set<String> condTestOwners(String test) {
+          final out = <String>{};
+          for (final m in RegExp(r"context\.isOn\('([^']*)'\)").allMatches(test)) {
+            for (final part in m[1]!.split(' ')) {
+              if (part.isEmpty || part == 'scheme:dark' || part.startsWith(':')) continue;
+              if (ownerOf(part) case (final name, final at) when at == 0) out.add(name);
+            }
+          }
+          return out;
+        }
+
+        ForX pushCondIntoForX(String test, Set<String> testOwners, ForX fx) {
+          final owners = forXWritesOwners[fx];
+          X nextBody;
+          if (fx.body case final ForX innerFx
+              when (forXWritesOwners[innerFx] ?? const <String>{}).any(testOwners.contains)) {
+            nextBody = pushCondIntoForX(test, testOwners, innerFx);
+          } else if (fx.body case final Cond innerC) {
+            nextBody = Cond(Emitter._andBool(test, innerC.test), innerC.item);
+          } else if (fx.body case final ListX innerL) {
+            nextBody = ListX([
+              for (final it in innerL.items)
+                it is Cond ? Cond(Emitter._andBool(test, it.test), it.item) : Cond(test, it),
+            ]);
+          } else {
+            nextBody = Cond(test, fx.body);
+          }
+          final rebuilt = fx.withParts(fx.data, nextBody);
+          if (owners != null) forXWritesOwners[rebuilt] = owners;
+          return rebuilt;
+        }
+
+        X rewriteConds(X root, Map<X, X> defSubst) {
+          final memo = Map<X, X>.identity();
+          X visit(X x) {
+            if (defSubst.containsKey(x)) return x;
+            if (memo[x] case final prev?) return prev;
+            switch (x) {
+              case Ref r:
+                memo[r] = r;
+                if (r.call != null) {
+                  final nc = visit(r.call!);
+                  if (!identical(nc, r.call)) r.call = nc as Call;
+                } else {
+                  final nb = visit(r.body);
+                  if (!identical(nb, r.body)) r.body = nb;
+                }
+                return r;
+              case Sel s:
+                final nf = visit(s.flag);
+                final non = visit(s.on);
+                final noff = visit(s.off);
+                final res = identical(nf, s.flag) && identical(non, s.on) && identical(noff, s.off)
+                    ? s
+                    : Sel(s.attr, nf, non, noff, renames: s.renames, otherOn: s.otherOn);
+                return memo[s] = res;
+              case Call c:
+                var changed = false;
+                final pos = [
+                  for (final p in c.pos)
+                    () {
+                      final np = visit(p);
+                      if (!identical(np, p)) changed = true;
+                      return np;
+                    }(),
+                ];
+                final named = <String, X>{};
+                for (final e in c.named.entries) {
+                  final nv = visit(e.value);
+                  if (!identical(nv, e.value)) changed = true;
+                  named[e.key] = nv;
+                }
+                final res = changed
+                    ? (Call(c.name, pos: pos, named: named, ctorConst: c.ctorConst)
+                        ..why = c.why
+                        ..sourceNode = c.sourceNode)
+                    : c;
+                return memo[c] = res;
+              case MapX m:
+                var changed = false;
+                final items = [
+                  for (final i in m.items)
+                    () {
+                      final ni = visit(i);
+                      if (!identical(ni, i)) changed = true;
+                      return ni;
+                    }(),
+                ];
+                return memo[m] = changed ? MapX(m.keys, items) : m;
+              case TypedListX l:
+                var changed = false;
+                final items = [
+                  for (final i in l.items)
+                    () {
+                      final ni = visit(i);
+                      if (!identical(ni, i)) changed = true;
+                      return ni;
+                    }(),
+                ];
+                return memo[l] = changed ? TypedListX(l.elementType, items) : l;
+              case ListX l:
+                var changed = false;
+                final items = [
+                  for (final i in l.items)
+                    () {
+                      final ni = visit(i);
+                      if (!identical(ni, i)) changed = true;
+                      return ni;
+                    }(),
+                ];
+                return memo[l] = changed ? ListX(items) : l;
+              case Named nm:
+                final ni = visit(nm.inner);
+                return memo[nm] = identical(ni, nm.inner) ? nm : Named(nm.name, ni);
+              case Fn f:
+                final nb = visit(f.body);
+                return memo[f] = identical(nb, f.body) ? f : Fn(f.params, nb);
+              case Then t:
+                final nt = visit(t.target);
+                return memo[t] = identical(nt, t.target) ? t : Then(nt, t.suffix);
+              case Pick p:
+                var changed = false;
+                final runs = [
+                  for (final (bp, v) in p.runs)
+                    () {
+                      final nv = visit(v);
+                      if (!identical(nv, v)) changed = true;
+                      return (bp, nv);
+                    }(),
+                ];
+                return memo[p] = changed ? Pick(runs, p.tokens) : p;
+              case Cond c:
+                final nextItem = visit(c.item);
+                final tOwners = condTestOwners(c.test);
+                if (tOwners.any(allLoopWrittenOwners.contains)) {
+                  if (nextItem is ForX && (forXWritesOwners[nextItem] ?? const <String>{}).any(tOwners.contains)) {
+                    return memo[c] = pushCondIntoForX(c.test, tOwners, nextItem);
+                  }
+                  if (nextItem is Cond &&
+                      nextItem.item is ForX &&
+                      (forXWritesOwners[nextItem.item as ForX] ?? const <String>{}).any(tOwners.contains)) {
+                    final combined = Emitter._andBool(c.test, nextItem.test);
+                    return memo[c] = pushCondIntoForX(combined, tOwners, nextItem.item as ForX);
+                  }
+                }
+                return memo[c] = identical(nextItem, c.item) ? c : Cond(c.test, nextItem);
+              case ForX f:
+                final nd = f.data == null ? null : visit(f.data!);
+                final nb = visit(f.body);
+                if (identical(nd, f.data) && identical(nb, f.body)) return memo[f] = f;
+                final rebuilt = f.withParts(nd, nb);
+                if (forXWritesOwners[f] case final owners?) forXWritesOwners[rebuilt] = owners;
+                return memo[f] = rebuilt;
+              case RecordX r:
+                var changed = false;
+                final fields = [
+                  for (final (k, v) in r.fields)
+                    () {
+                      final nv = visit(v);
+                      if (!identical(nv, v)) changed = true;
+                      return (k, nv);
+                    }(),
+                ];
+                return memo[r] = changed ? RecordX(fields) : r;
+              case Lit _ || Param _ || Tap _ || Tok _:
+                return x;
+            }
+          }
+
+          return visit(root);
+        }
+
+        if (_tree != null) _tree = rewriteConds(_tree!, const {});
+        for (final d in _defs) {
+          d.body = rewriteConds(d.body, d.subst);
+        }
+      }
+    }
+
     // 6. Normalize anonymous `StateOwner`s (assign synthetic names) and collect
     //    EVERY remaining state read/mutation across `_tree` and `_defs`.
     var anonCounter = 0;
@@ -690,7 +973,8 @@ extension _PureStates on Emitter {
     final loopOwnerCalls = Set<Call>.identity();
     final ownerTouchCalls = <String, Set<Call?>>{};
     final ownerLoops = <String, Set<ForX?>>{};
-    final ownerLoopDepths = <String, Set<int>>{};
+    final ownerLoopPaths = <String, Map<String, List<({String binder, bool isInt})>>>{};
+    final ownerUnkeyableLoopPath = <String>{};
     final loopBinders = <String>{};
     final activeLoopStack = <ForX>[];
     final activeOwnerCallStack = <(Call, String)>[];
@@ -756,7 +1040,28 @@ extension _PureStates on Emitter {
     void recordOwnerScope(String owner) {
       final curLoop = activeLoopStack.isEmpty ? null : activeLoopStack.last;
       ownerLoops.putIfAbsent(owner, () => Set<ForX?>.identity()).add(curLoop);
-      ownerLoopDepths.putIfAbsent(owner, () => <int>{}).add(activeLoopStack.length);
+      if (activeLoopStack.isEmpty) {
+        ownerUnkeyableLoopPath.add(owner);
+      } else {
+        final path = <({String binder, bool isInt})>[];
+        final seenBinders = <String>{};
+        var ok = true;
+        for (final fx in activeLoopStack) {
+          final isInt = fx.countExpr != null || fx.count != null;
+          final b = fx.countExpr != null ? fx.binder : (fx.count != null ? 'i' : fx.binder);
+          if (b.isEmpty || !seenBinders.add(b)) {
+            ok = false;
+            break;
+          }
+          path.add((binder: b, isInt: isInt));
+        }
+        if (!ok) {
+          ownerUnkeyableLoopPath.add(owner);
+        } else {
+          final sig = [for (final p in path) '${p.binder}:${p.isInt ? 'i' : 'o'}'].join('|');
+          ownerLoopPaths.putIfAbsent(owner, () => <String, List<({String binder, bool isInt})>>{})[sig] = path;
+        }
+      }
       Call? matchingCall;
       for (var i = activeOwnerCallStack.length - 1; i >= 0; i--) {
         if (activeOwnerCallStack[i].$2 == owner) {
@@ -1804,7 +2109,18 @@ extension _PureStates on Emitter {
     final groupSlots = <String, _PureStateSlot>{};
     final boolSlots = <(String, String), _PureStateSlot>{};
     final boolSetSlots =
-        <(String, String), ({String fieldName, String idxVar, bool initialBool, String ownerName})>{};
+        <(String, String), ({String fieldName, String keyType, String keyExpr, String tmpVar, bool initialBool, String ownerName})>{};
+    String freshLoopTmp(Iterable<String> avoid) {
+      final blocked = {...avoid, ...loopBinders};
+      for (final c in const ['k', 'j', 'm', 'n', 'idx']) {
+        if (!blocked.contains(c)) return c;
+      }
+      var s = 2;
+      while (blocked.contains('idx$s')) {
+        s++;
+      }
+      return 'idx$s';
+    }
     final loopCallNotifiers =
         Map<Call, List<({String owner, String atom, String varName, bool initialBool, bool isAutoPopover})>>.identity();
     final loopWrapNotifiers =
@@ -2071,23 +2387,26 @@ extension _PureStates on Emitter {
           continue;
         }
       }
-      final depths = ownerLoopDepths[owner];
-      if (!isPop &&
-          depths != null &&
-          depths.length == 1 &&
-          depths.single == 1 &&
-          loops.every((fx) => fx != null && (fx.countExpr != null || fx.count != null))) {
-        final idxVars = {for (final fx in loops) fx!.countExpr != null ? fx.binder : 'i'};
-        if (idxVars.length == 1 && idxVars.single.isNotEmpty) {
-          final field = usedFieldNames.claim('${cleanOwnerPrefix(owner)}${atomSuffix(baseAtom)}');
-          boolSetSlots[key] = (
-            fieldName: field,
-            idxVar: idxVars.single,
-            initialBool: initVal,
-            ownerName: owner,
-          );
-          readBoolKeys.remove(key);
-        }
+      final paths = ownerLoopPaths[owner];
+      if (!isPop && !ownerUnkeyableLoopPath.contains(owner) && paths != null && paths.length == 1) {
+        final path = paths.values.single;
+        final keyType = path.length == 1
+            ? (path.single.isInt ? 'int' : 'Object?')
+            : '(${[for (final p in path) p.isInt ? 'int' : 'Object?'].join(', ')})';
+        final keyExpr = path.length == 1
+            ? path.single.binder
+            : '(${[for (final p in path) p.binder].join(', ')})';
+        final tmpVar = freshLoopTmp([for (final p in path) p.binder]);
+        final field = usedFieldNames.claim('${cleanOwnerPrefix(owner)}${atomSuffix(baseAtom)}');
+        boolSetSlots[key] = (
+          fieldName: field,
+          keyType: keyType,
+          keyExpr: keyExpr,
+          tmpVar: tmpVar,
+          initialBool: initVal,
+          ownerName: owner,
+        );
+        readBoolKeys.remove(key);
       }
     }
 
@@ -2498,10 +2817,9 @@ extension _PureStates on Emitter {
     }).claim('_LocalNotifier');
     final defNames = {for (final d in _defs) d.name};
 
-    String setBoolSetExpr(String nf, String idxVar, String rhs, bool initialBool) {
-      final tmp = idxVar == 'k' ? 'j' : 'k';
-      final addExpr = '{...$nf.value, $idxVar}';
-      final remExpr = '{for (final $tmp in $nf.value) if ($tmp != $idxVar) $tmp}';
+    String setBoolSetExpr(String nf, String keyExpr, String tmpVar, String rhs, bool initialBool) {
+      final addExpr = '{...$nf.value, $keyExpr}';
+      final remExpr = '{for (final $tmpVar in $nf.value) if ($tmpVar != $keyExpr) $tmpVar}';
       if (rhs == 'true') return initialBool ? '$nf.value = $remExpr' : '$nf.value = $addExpr';
       if (rhs == 'false') return initialBool ? '$nf.value = $addExpr' : '$nf.value = $remExpr';
       return initialBool
@@ -2816,7 +3134,7 @@ extension _PureStates on Emitter {
           if (boolSetSlots[(owner, base)] case final bs?) {
             final nf = notifierExpr(bs.fieldName, inDef: inDef);
             deps.add(nf);
-            final rawHas = '$nf.value.contains(${bs.idxVar})';
+            final rawHas = '$nf.value.contains(${bs.keyExpr})';
             final wantNeg = bs.initialBool ? !isNeg : isNeg;
             parts.add(wantNeg ? '!$rawHas' : rawHas);
             continue;
@@ -2983,18 +3301,17 @@ extension _PureStates on Emitter {
       }
       if (boolSetSlots[(owner, base)] case final bs?) {
         final nf = notifierExpr(bs.fieldName, inDef: inDef);
-        final tmp = bs.idxVar == 'k' ? 'j' : 'k';
-        final addExpr = '{...$nf.value, ${bs.idxVar}}';
-        final remExpr = '{for (final $tmp in $nf.value) if ($tmp != ${bs.idxVar}) $tmp}';
+        final addExpr = '{...$nf.value, ${bs.keyExpr}}';
+        final remExpr = '{for (final ${bs.tmpVar} in $nf.value) if (${bs.tmpVar} != ${bs.keyExpr}) ${bs.tmpVar}}';
         final stmt = switch (action) {
-          'open' => '${setBoolSetExpr(nf, bs.idxVar, 'true', bs.initialBool)};',
-          'close' => '${setBoolSetExpr(nf, bs.idxVar, 'false', bs.initialBool)};',
-          _ => '$nf.value = $nf.value.contains(${bs.idxVar}) ? $remExpr : $addExpr;',
+          'open' => '${setBoolSetExpr(nf, bs.keyExpr, bs.tmpVar, 'true', bs.initialBool)};',
+          'close' => '${setBoolSetExpr(nf, bs.keyExpr, bs.tmpVar, 'false', bs.initialBool)};',
+          _ => '$nf.value = $nf.value.contains(${bs.keyExpr}) ? $remExpr : $addExpr;',
         };
         return (
           stmt: stmt,
           popoverGroupExpr: null,
-          closeStmt: '${setBoolSetExpr(nf, bs.idxVar, 'false', bs.initialBool)};',
+          closeStmt: '${setBoolSetExpr(nf, bs.keyExpr, bs.tmpVar, 'false', bs.initialBool)};',
         );
       }
       return (stmt: '', popoverGroupExpr: null, closeStmt: null);
@@ -3214,7 +3531,7 @@ extension _PureStates on Emitter {
             if (boolSetSlots[(owner, base)] case final bs?) {
               final nf = notifierExpr(bs.fieldName, inDef: inDef);
               return (
-                node: Lit(setBoolSetExpr(nf, bs.idxVar, rhs, bs.initialBool), k: false),
+                node: Lit(setBoolSetExpr(nf, bs.keyExpr, bs.tmpVar, rhs, bs.initialBool), k: false),
                 deps: const {},
                 timing: null,
               );
@@ -3379,19 +3696,42 @@ extension _PureStates on Emitter {
                 }
                 if (boolSetSlots[(owner, atom)] case final bs?) {
                   final nf = notifierExpr(bs.fieldName, inDef: inDef);
-                  notifStmts.add('${setBoolSetExpr(nf, bs.idxVar, rhs, bs.initialBool)};');
+                  notifStmts.add('${setBoolSetExpr(nf, bs.keyExpr, bs.tmpVar, rhs, bs.initialBool)};');
+                }
+              }
+
+              final blockedFocusNames = <String>{
+                ...loopBinders,
+                for (final ln in activeLoopNotifiers.values) ln.varName,
+                if (curDef != null) ...[
+                  for (final p in curDef.params) p.$1,
+                  for (final s in curDef.localStates) ...s.fieldNames,
+                  for (final g in curDef.localGroups) g.fieldName,
+                  for (final dis in curDef.localDisclosures) dis.fieldName,
+                ],
+              };
+              var focusParam = 'hasFocus';
+              if (blockedFocusNames.contains(focusParam)) {
+                var n = 1;
+                while (true) {
+                  final cand = n == 1 ? 'isFocused' : 'isFocused$n';
+                  if (!blockedFocusNames.contains(cand)) {
+                    focusParam = cand;
+                    break;
+                  }
+                  n++;
                 }
               }
 
               if (hasFocus) {
-                addFocusSet('focus', 'hasFocus');
+                addFocusSet('focus', focusParam);
                 addFocusSet(
                   'focus-visible',
-                  'hasFocus && FocusManager.instance.highlightMode == FocusHighlightMode.traditional',
+                  '$focusParam && FocusManager.instance.highlightMode == FocusHighlightMode.traditional',
                 );
               }
               if (hasWithin) {
-                addFocusSet('focus-within', 'hasFocus');
+                addFocusSet('focus-within', focusParam);
               }
               if (localStmts.isNotEmpty || notifStmts.isNotEmpty) {
                 final allStmts = [
@@ -3406,7 +3746,7 @@ extension _PureStates on Emitter {
                   named: {
                     if (hasWithin && !hasFocus) 'canRequestFocus': const Lit('false'),
                     if (hasWithin && !hasFocus) 'skipTraversal': const Lit('true'),
-                    'onFocusChange': Lit('(hasFocus) { ${allStmts.join(' ')} }', k: false),
+                    'onFocusChange': Lit('($focusParam) { ${allStmts.join(' ')} }', k: false),
                     'child': out,
                   },
                   ctorConst: false,
@@ -3434,9 +3774,9 @@ extension _PureStates on Emitter {
                   'Listener',
                   named: {
                     'behavior': const Lit('HitTestBehavior.translucent'),
-                    'onPointerDown': Fn('_', Lit(setBoolSetExpr(nf, bs.idxVar, 'true', bs.initialBool), k: false)),
-                    'onPointerUp': Fn('_', Lit(setBoolSetExpr(nf, bs.idxVar, 'false', bs.initialBool), k: false)),
-                    'onPointerCancel': Fn('_', Lit(setBoolSetExpr(nf, bs.idxVar, 'false', bs.initialBool), k: false)),
+                    'onPointerDown': Fn('_', Lit(setBoolSetExpr(nf, bs.keyExpr, bs.tmpVar, 'true', bs.initialBool), k: false)),
+                    'onPointerUp': Fn('_', Lit(setBoolSetExpr(nf, bs.keyExpr, bs.tmpVar, 'false', bs.initialBool), k: false)),
+                    'onPointerCancel': Fn('_', Lit(setBoolSetExpr(nf, bs.keyExpr, bs.tmpVar, 'false', bs.initialBool), k: false)),
                     'child': out,
                   },
                   ctorConst: false,
@@ -3494,8 +3834,8 @@ extension _PureStates on Emitter {
                   named: {
                     if (cursor != null) 'cursor': cursor,
                     'opaque': const Lit('false'),
-                    'onEnter': Fn('_', Lit(setBoolSetExpr(nf, bs.idxVar, 'true', bs.initialBool), k: false)),
-                    'onExit': Fn('_', Lit(setBoolSetExpr(nf, bs.idxVar, 'false', bs.initialBool), k: false)),
+                    'onEnter': Fn('_', Lit(setBoolSetExpr(nf, bs.keyExpr, bs.tmpVar, 'true', bs.initialBool), k: false)),
+                    'onExit': Fn('_', Lit(setBoolSetExpr(nf, bs.keyExpr, bs.tmpVar, 'false', bs.initialBool), k: false)),
                     'child': out,
                   },
                   ctorConst: false,
@@ -4134,9 +4474,15 @@ extension _PureStates on Emitter {
             final dataRes = f.data == null ? null : walk(f.data!, curOwner, ownerMotion);
             if (dataRes != null) deps.addAll(dataRes.deps);
             final bodyRes = walk(f.body, curOwner, ownerMotion);
+            var bodyNode = bodyRes.node;
+            if (bodyNode case final Cond cc when cc.test == 'true') {
+              bodyNode = cc.item;
+            } else if (bodyNode case final Cond cc when cc.test == 'false') {
+              return (node: Cond('false', f), deps: const {}, timing: null);
+            }
             deps.addAll(bodyRes.deps);
             return (
-              node: f.withParts(dataRes?.node, bodyRes.node),
+              node: f.withParts(dataRes?.node, bodyNode),
               deps: deps,
               timing: null,
             );
@@ -4509,7 +4855,8 @@ extension _PureStates on Emitter {
             '  static const _initialTrueFlags = <String>{${initialTrueFlags.map(str).join(', ')}};',
           for (final s in groupSlots.values) '  final ${s.fieldName} = ValueNotifier<int>(${s.initialInt});',
           for (final s in boolSlots.values) '  final ${s.fieldName} = ValueNotifier<bool>(${s.initialBool});',
-          for (final s in boolSetSlots.values) '  final ${s.fieldName} = ValueNotifier<Set<int>>(<int>{});',
+          for (final s in boolSetSlots.values)
+            '  final ${s.fieldName} = ValueNotifier<Set<${s.keyType}>>(<${s.keyType}>{});',
           if (hasDynamicFlags) '  final Map<String, ValueNotifier<bool>> _flags = <String, ValueNotifier<bool>>{};',
         ];
         final ctrlDispose = <String>[
@@ -4584,7 +4931,7 @@ extension _PureStates on Emitter {
           _screenStateDisposes.add('_${s.fieldName}.dispose();');
         }
         for (final s in boolSetSlots.values) {
-          _screenStateFields.add('final _${s.fieldName} = ValueNotifier<Set<int>>(<int>{});');
+          _screenStateFields.add('final _${s.fieldName} = ValueNotifier<Set<${s.keyType}>>(<${s.keyType}>{});');
           _screenStateDisposes.add('_${s.fieldName}.dispose();');
         }
       }

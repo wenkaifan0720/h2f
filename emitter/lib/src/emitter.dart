@@ -10968,17 +10968,19 @@ class Emitter {
       }
       final darkBase = darkIdx > 0 ? given[darkIdx] : null;
       final keep = List<bool>.filled(given.length, true);
-      final activeNonDark = <String>{};
+      final activeNonDarkSets = <Set<String>>[];
       var pruned = false;
       for (var i = 1; i < given.length; i++) {
         final g = variants.groups[i - 1];
-        if (g.anim) continue;
-        if (g.isDark) continue;
-        if (given[i] == null || _sameInput(given[i], given.first!)) {
+        if (g.anim || g.isDark) continue;
+        final hasActiveSubset = activeNonDarkSets.any(
+          (s) => s.length < g.atoms.length && s.every(g.atoms.contains),
+        );
+        if (!hasActiveSubset && (given[i] == null || _sameInput(given[i], given.first!))) {
           keep[i] = false;
           pruned = true;
         } else {
-          activeNonDark.addAll(g.atoms);
+          activeNonDarkSets.add(g.atoms);
         }
       }
       if (darkBase != null) {
@@ -10986,13 +10988,23 @@ class Emitter {
           keep[darkIdx] = false;
           pruned = true;
         }
+        final activeDarkSets = <Set<String>>[];
         for (var i = 1; i < given.length; i++) {
           if (i == darkIdx) continue;
           final g = variants.groups[i - 1];
           if (g.anim || !g.isDark) continue;
-          if ((given[i] == null || _sameInput(given[i], darkBase)) && !g.nonDarkAtoms.any(activeNonDark.contains)) {
+          final hasActiveSubset =
+              activeNonDarkSets.any(
+                (s) => s.length <= g.nonDarkAtoms.length && s.every(g.nonDarkAtoms.contains),
+              ) ||
+              activeDarkSets.any(
+                (s) => s.length < g.nonDarkAtoms.length && s.every(g.nonDarkAtoms.contains),
+              );
+          if (!hasActiveSubset && (given[i] == null || _sameInput(given[i], darkBase))) {
             keep[i] = false;
             pruned = true;
+          } else {
+            activeDarkSets.add(g.nonDarkAtoms);
           }
         }
       }
