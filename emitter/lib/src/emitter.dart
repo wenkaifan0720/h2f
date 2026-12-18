@@ -6994,7 +6994,11 @@ class Emitter {
                 blockKey(raw);
               } else if (ownerOf(raw) case (final name, final at) when at == 0 && name != 'scheme') {
                 final atom = raw.substring(name.length + 1);
-                toggleAtoms.putIfAbsent(name, () => {}).add(atom);
+                if (atom == 'popover-open' || atom == 'not(:popover-open)') {
+                  blocked.add(name);
+                } else {
+                  toggleAtoms.putIfAbsent(name, () => {}).add(atom);
+                }
                 recordOwnerKey(raw, curOwner, curOwnerName);
               }
             }
@@ -7095,6 +7099,11 @@ class Emitter {
       }
 
       scanMerge(_tree!, null, null);
+      for (final el in _elements) {
+        if (el.id != null && el.attrs.containsKey('popover')) {
+          blocked.add(_so(el.id!));
+        }
+      }
       for (final spec in _animSpecs.values) {
         blocked.add(spec.ownerName);
         for (final k in [...spec.pauseKeys, ...spec.resumeKeys]) {
@@ -12942,6 +12951,7 @@ class Emitter {
       if (shapes.length != 2) continue;
       final [a, b] = shapes.values.toList();
       if (_groupsNest(a, b, descCache)) continue;
+      if (!_samePopoverModeShape(a.first.body, b.first.body)) continue;
       if (_expanded(a.first.body, sizes) + _expanded(b.first.body, sizes) > 20000) continue;
       final (attr, aOn) = _stateBetween(a, b) ?? (null, false);
       if (attr == null) continue;
@@ -13153,6 +13163,7 @@ class Emitter {
             // of the same component (e.g. recursive TreeCard inside TreeCard),
             // which would otherwise introduce a cyclic Ref graph.
             if (_groupsNest(a, b, descCache)) continue;
+            if (!_samePopoverModeShape(a.first.body, b.first.body)) continue;
             final sizeB = _expanded(b.first.body, sizes);
             if (sizeA + sizeB > 20000) continue;
 
@@ -14169,26 +14180,54 @@ class Emitter {
 
   bool _isStateOwner(String name) => _ownerSet.contains(name) || _stateHolders.contains(name);
 
+  /// State-owner names of elements with auto light-dismiss `popover`
+  /// (`popover=""`, `popover="auto"`, `popover="hint"`, i.e. anything other than
+  /// `popover="manual"`).
+  late final Set<String> _autoPopoverOwners = {
+    for (final e in _elements)
+      if (e.id != null && e.attrs.containsKey('popover'))
+        if ((e.attrs['popover'] ?? '').trim().toLowerCase() != 'manual') _so(e.id!),
+  };
+
+  /// Whether two shapes have identical auto-vs-manual popover ownership across
+  /// their state-owner slots (so `_uniteByAttribute`/`_uniteByComponent` never
+  /// merge an auto-dismiss popover with a manual popover).
+  bool _samePopoverModeShape(X a, X b) {
+    final oa = _ownerOrder[(a, '')] ?? const <String>[];
+    final ob = _ownerOrder[(b, '')] ?? const <String>[];
+    final aHasAuto = oa.any(_autoPopoverOwners.contains);
+    final bHasAuto = ob.any(_autoPopoverOwners.contains);
+    if (!aHasAuto && !bHasAuto) return true;
+    if (oa.length != ob.length) return false;
+    for (var i = 0; i < oa.length; i++) {
+      if (_autoPopoverOwners.contains(oa[i]) != _autoPopoverOwners.contains(ob[i])) return false;
+    }
+    return true;
+  }
+
   /// [code] with each owner of states its strings name as its slot in the
   /// use [_walk] reads, a leaf of [leaves] where the use names it first.
   String _ownedSig(String code, List<_Leaf> leaves) {
     final slots = _slots;
     if (slots == null || !code.contains("'")) return code;
-    String slot(String name) =>
-        '⟨${slots.putIfAbsent(name, () {
-          leaves.add(
-            _Leaf(
-              Lit(str(name)),
-              'owner:$name',
-              'String',
-              _ownerParam(name),
-              owner: name,
-              at: _leafAt(),
-              label: _linkLabel(),
-            ),
-          );
-          return slots.length;
-        })}⟩';
+    String slot(String name) {
+      final idx = slots.putIfAbsent(name, () {
+        leaves.add(
+          _Leaf(
+            Lit(str(name)),
+            'owner:$name',
+            'String',
+            _ownerParam(name),
+            owner: name,
+            at: _leafAt(),
+            label: _linkLabel(),
+          ),
+        );
+        return slots.length;
+      });
+      final popTag = _autoPopoverOwners.contains(name) ? '!auto' : '';
+      return '⟨$idx$popTag⟩';
+    }
     final renames = _renames ?? const {};
     return code.replaceAllMapped(RegExp(r"'([^'\\$]*)'"), (m) {
       final body = m[1]!;

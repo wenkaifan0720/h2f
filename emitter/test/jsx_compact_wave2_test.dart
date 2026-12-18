@@ -1491,6 +1491,187 @@ void main() {
       }
     });
 
+    test('late stateful disclosure and radio synthesis reserve _Tokens and screen State names', () {
+      Page makeLateCollisionPage({required String compName, required bool radio}) {
+        final stateIndex = <String, List<String>>{
+          'pop_x:popover-open': ['pop_x'],
+        };
+        final openers = <String, List<String>>{
+          'pop_x:popover-open': ['pop_btn'],
+        };
+        final closers = <String, List<String>>{
+          'pop_x:popover-open': ['pop_btn'],
+        };
+        Map<String, dynamic> widgetChild;
+        if (!radio) {
+          stateIndex['faq:open'] = ['faq', 'faq_ans'];
+          openers['faq:open'] = ['faq_sum'];
+          closers['faq:open'] = ['faq_sum'];
+          widgetChild = _el(
+            'details',
+            id: 'faq',
+            component: {'name': compName, 'props': const <String, Object?>{}},
+            style: const {
+              'display': 'flex',
+              'flex-direction': 'column',
+              'row-gap': '6px',
+              'padding-top': '8px',
+              'padding-bottom': '8px',
+              'background-color': 'rgb(255, 255, 255)',
+            },
+            states: const {
+              'faq:open': {'attrs': {'open': ''}},
+            },
+            kids: [
+              _el(
+                'summary',
+                id: 'faq_sum',
+                style: const {'display': 'block'},
+                text: const {'font-size': '14px', 'color': 'rgb(15, 23, 42)'},
+                kids: const ['Question'],
+              ),
+              _el(
+                'p',
+                id: 'faq_ans',
+                style: const {'display': 'none'},
+                text: const {'font-size': '13px', 'color': 'rgb(71, 85, 105)'},
+                states: const {
+                  'faq:open': {'style': {'display': 'block'}},
+                },
+                kids: const ['Answer'],
+              ),
+            ],
+          );
+        } else {
+          for (var idx = 0; idx < 3; idx++) {
+            final k = idx == 0 ? 'rinp1_0:not(:checked)' : 'rinp1_$idx:checked';
+            stateIndex[k] = ['rlbl1_$idx'];
+            openers[k] = ['rlbl1_$idx'];
+          }
+          widgetChild = _el(
+            'div',
+            id: 'rrow1',
+            component: {'name': compName, 'props': const <String, Object?>{}},
+            style: const {'display': 'flex', 'flex-direction': 'row', 'column-gap': '8px'},
+            kids: [
+              for (final (idx, lbl) in [(0, 'S'), (1, 'M'), (2, 'L')])
+                _el(
+                  'label',
+                  id: 'rlbl1_$idx',
+                  style: {
+                    'display': 'block',
+                    'padding-top': '4px',
+                    'padding-bottom': '4px',
+                    'padding-left': '8px',
+                    'padding-right': '8px',
+                    'background-color': idx == 0 ? 'rgb(20, 22, 28)' : 'rgb(238, 240, 244)',
+                  },
+                  text: {'font-size': '13px', 'color': idx == 0 ? 'rgb(255, 255, 255)' : 'rgb(20, 22, 28)'},
+                  states: idx == 0
+                      ? const {
+                          'rinp1_0:not(:checked)': {
+                            'style': {'background-color': 'rgb(238, 240, 244)'},
+                            'text': {'color': 'rgb(20, 22, 28)'},
+                          },
+                        }
+                      : {
+                          'rinp1_$idx:checked': const {
+                            'style': {'background-color': 'rgb(20, 22, 28)'},
+                            'text': {'color': 'rgb(255, 255, 255)'},
+                          },
+                        },
+                  kids: [
+                    _el(
+                      'input',
+                      id: 'rinp1_$idx',
+                      attrs: {'type': 'radio', 'name': 'sz1', if (idx == 0) 'checked': ''},
+                      style: const {'display': 'none'},
+                    ),
+                    lbl,
+                  ],
+                ),
+            ],
+          );
+        }
+
+        return Page.fromJson(
+          {
+            'viewport': {'width': 480, 'height': 640},
+            'fonts': const [],
+            'tokens': {'--brand': '#3B82F6'},
+            'stateIndex': stateIndex,
+            'openers': openers,
+            'closers': closers,
+            'root': {
+              ..._el(
+                'div',
+                id: 'late_root',
+                style: const {
+                  'display': 'flex',
+                  'flex-direction': 'column',
+                  'row-gap': '8px',
+                  'width': '480px',
+                  'background-color': 'rgb(59, 130, 246)',
+                },
+                kids: [
+                  widgetChild,
+                  _el('button', id: 'pop_btn', attrs: const {'popovertarget': 'pop_x'}, style: const {'display': 'block'}, kids: const ['Toggle']),
+                  _el(
+                    'div',
+                    id: 'pop_x',
+                    attrs: const {'id': 'pop_x', 'popover': 'auto'},
+                    style: const {'display': 'none', 'background-color': 'rgb(255, 255, 255)'},
+                    states: const {
+                      'pop_x:popover-open': {'style': {'display': 'block'}},
+                    },
+                    kids: const ['Popup'],
+                  ),
+                ],
+              ),
+              'vars': const {'background-color': '--brand'},
+            },
+          },
+          id: 'pop_collision_screen',
+        );
+      }
+
+      for (final radio in [false, true]) {
+        for (final compName in ['Tokens', 'PopCollisionScreenState']) {
+          final tmp = Directory.systemTemp.createTempSync('h2f_late_col_');
+          try {
+            final detailed = emitPagesDetailed(
+              [makeLateCollisionPage(compName: compName, radio: radio)],
+              tmp.path,
+              const Options(plain: true, sourceShapeOnly: true, states: true, splitStyles: false, foldRepeats: true),
+            );
+            final allSrc = Directory(tmp.path)
+                .listSync(recursive: true)
+                .whereType<File>()
+                .where((f) => f.path.endsWith('.dart') && f.path.contains('pop_collision_screen'))
+                .map((f) => f.readAsStringSync())
+                .join('\n');
+
+            expect(allSrc, contains('class _PopCollisionScreenState extends State<PopCollisionScreen>'));
+            expect(allSrc, contains('abstract final class _Tokens'));
+            final classNames = RegExp(r'^(?:abstract\s+|final\s+)*class\s+([A-Za-z_][A-Za-z0-9_]*)\b', multiLine: true)
+                .allMatches(allSrc)
+                .map((m) => m.group(1)!)
+                .toList();
+            expect(
+              classNames.toSet().length,
+              classNames.length,
+              reason: 'Duplicate class declarations for radio=$radio compName=$compName: $classNames',
+            );
+            final tokenDecls = detailed.manifest.declarations.where((d) => d.name == '_Tokens').toList();
+            expect(tokenDecls.length, 1);
+            expect(tokenDecls.single.usesContext, isFalse, reason: '_Tokens metadata overwritten for radio=$radio compName=$compName');
+          } finally {
+            if (tmp.existsSync()) tmp.deleteSync(recursive: true);
+          }
+        }
+      }
+    });
+
     test('library name allocator prevents duplicate _wordJoiner and _svgChunk private constants', () {
       // 1. Repeat named `wordJoiner` alongside `req/s` text that emits `const _wordJoiner`.
       final wjRoot = _el(

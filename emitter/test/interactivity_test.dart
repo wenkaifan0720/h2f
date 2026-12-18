@@ -1156,4 +1156,425 @@ void main() {
     final testRun = Process.runSync(_flutter, ['test', 'test/pop_live_test.dart'], workingDirectory: pkgDir.path);
     expect(testRun.exitCode, 0, reason: 'flutter test failed:\n${testRun.stdout}\n${testRun.stderr}');
   }, timeout: const Timeout(Duration(seconds: 120)));
+
+  test('Mixed auto/manual popovers, hover+popover holders, and late synthesized collisions pass live Flutter tests', () {
+    Page makeMenuPage(String id, List<String> modes, {bool withHover = false}) {
+      final stateIndex = <String, List<String>>{};
+      final openers = <String, List<String>>{};
+      final closers = <String, List<String>>{};
+      final holders = <Map<String, Object?>>[];
+      for (var i = 0; i < modes.length; i++) {
+        final n = i + 1;
+        final holderId = 'm${n}_holder';
+        final btnId = 'm${n}_btn';
+        final popId = 'menu$n';
+        stateIndex['$popId:popover-open'] = [popId];
+        openers['$popId:popover-open'] = [btnId];
+        closers['$popId:popover-open'] = [btnId];
+        if (withHover) stateIndex['$holderId:hover'] = [holderId];
+        holders.add({
+          'id': holderId,
+          'tag': 'section',
+          'component': {'name': 'MenuHolder', 'props': const <String, Object?>{}},
+          'style': {
+            'display': 'flex',
+            'flex-direction': 'column',
+            'row-gap': '6px',
+            'padding-top': '8px',
+            'padding-bottom': '8px',
+            'padding-left': '12px',
+            'padding-right': '12px',
+            'background-color': 'rgb(248, 250, 252)',
+          },
+          if (withHover)
+            'states': {
+              '$holderId:hover': {
+                'style': {'background-color': 'rgb(30, 41, 59)'},
+              },
+            },
+          'children': [
+            {
+              'id': btnId,
+              'tag': 'button',
+              'attrs': {'popovertarget': popId},
+              'style': {
+                'display': 'block',
+                'padding-top': '6px',
+                'padding-bottom': '6px',
+                'padding-left': '10px',
+                'padding-right': '10px',
+                'background-color': 'rgb(255, 255, 255)',
+              },
+              'text': {'font-size': '14px', 'color': 'rgb(15, 23, 42)'},
+              'children': [
+                {'text': 'Open $n'},
+              ],
+            },
+            {
+              'id': popId,
+              'tag': 'div',
+              'attrs': {'id': popId, 'popover': modes[i]},
+              'style': {
+                'display': 'none',
+                'padding-top': '6px',
+                'padding-bottom': '6px',
+                'padding-left': '10px',
+                'padding-right': '10px',
+                'background-color': 'rgb(255, 255, 255)',
+              },
+              'text': {'font-size': '14px', 'color': 'rgb(30, 41, 59)'},
+              'states': {
+                '$popId:popover-open': {
+                  'style': {'display': 'block'},
+                },
+              },
+              'children': [
+                {'text': 'Panel $n'},
+              ],
+            },
+          ],
+        });
+      }
+      return Page.fromJson({
+        'viewport': {'width': 480, 'height': 640},
+        'fonts': const [],
+        'stateIndex': stateIndex,
+        'openers': openers,
+        'closers': closers,
+        'root': {
+          'id': '${id}_root',
+          'tag': 'div',
+          'style': {
+            'display': 'flex',
+            'flex-direction': 'column',
+            'row-gap': '10px',
+            'width': '480px',
+            'height': '640px',
+            'padding-top': '32px',
+            'padding-left': '16px',
+            'padding-right': '16px',
+            'background-color': 'rgb(255, 255, 255)',
+          },
+          'children': holders,
+        },
+      }, id: id);
+    }
+
+    Page makeLateSynthPage(String pageId, String compName, {required bool radio}) {
+      final stateIndex = <String, List<String>>{
+        'pop_x:popover-open': ['pop_x'],
+      };
+      final openers = <String, List<String>>{
+        'pop_x:popover-open': ['pop_btn'],
+      };
+      final closers = <String, List<String>>{
+        'pop_x:popover-open': ['pop_btn'],
+      };
+      Map<String, Object?> child;
+      if (!radio) {
+        stateIndex['faq:open'] = ['faq', 'faq_ans'];
+        openers['faq:open'] = ['faq_sum'];
+        closers['faq:open'] = ['faq_sum'];
+        child = {
+          'id': 'faq',
+          'tag': 'details',
+          'component': {'name': compName, 'props': const <String, Object?>{}},
+          'style': {'display': 'flex', 'flex-direction': 'column', 'row-gap': '6px', 'background-color': 'rgb(255, 255, 255)'},
+          'states': {
+            'faq:open': {
+              'attrs': {'open': ''},
+            },
+          },
+          'children': [
+            {
+              'id': 'faq_sum',
+              'tag': 'summary',
+              'style': {'display': 'block'},
+              'text': {'font-size': '14px', 'color': 'rgb(15, 23, 42)'},
+              'children': [
+                {'text': 'Question'},
+              ],
+            },
+            {
+              'id': 'faq_ans',
+              'tag': 'p',
+              'style': {'display': 'none'},
+              'text': {'font-size': '13px', 'color': 'rgb(71, 85, 105)'},
+              'states': {
+                'faq:open': {
+                  'style': {'display': 'block'},
+                },
+              },
+              'children': [
+                {'text': 'Answer'},
+              ],
+            },
+          ],
+        };
+      } else {
+        for (var idx = 0; idx < 3; idx++) {
+          final k = idx == 0 ? 'rinp1_0:not(:checked)' : 'rinp1_$idx:checked';
+          stateIndex[k] = ['rlbl1_$idx'];
+          openers[k] = ['rlbl1_$idx'];
+        }
+        child = {
+          'id': 'rrow1',
+          'tag': 'div',
+          'component': {'name': compName, 'props': const <String, Object?>{}},
+          'style': {'display': 'flex', 'flex-direction': 'row', 'column-gap': '8px'},
+          'children': [
+            for (final (idx, lbl) in [(0, 'S'), (1, 'M'), (2, 'L')])
+              {
+                'id': 'rlbl1_$idx',
+                'tag': 'label',
+                'style': {
+                  'display': 'block',
+                  'padding-top': '4px',
+                  'padding-bottom': '4px',
+                  'padding-left': '8px',
+                  'padding-right': '8px',
+                  'background-color': idx == 0 ? 'rgb(20, 22, 28)' : 'rgb(238, 240, 244)',
+                },
+                'text': {'font-size': '13px', 'color': idx == 0 ? 'rgb(255, 255, 255)' : 'rgb(20, 22, 28)'},
+                'states': idx == 0
+                    ? {
+                        'rinp1_0:not(:checked)': {
+                          'style': {'background-color': 'rgb(238, 240, 244)'},
+                          'text': {'color': 'rgb(20, 22, 28)'},
+                        },
+                      }
+                    : {
+                        'rinp1_$idx:checked': {
+                          'style': {'background-color': 'rgb(20, 22, 28)'},
+                          'text': {'color': 'rgb(255, 255, 255)'},
+                        },
+                      },
+                'children': [
+                  {
+                    'id': 'rinp1_$idx',
+                    'tag': 'input',
+                    'attrs': {'type': 'radio', 'name': 'sz1', if (idx == 0) 'checked': ''},
+                    'style': {'display': 'none'},
+                    'children': const <Object>[],
+                  },
+                  {'text': lbl},
+                ],
+              },
+          ],
+        };
+      }
+      return Page.fromJson({
+        'viewport': {'width': 480, 'height': 640},
+        'fonts': const [],
+        'tokens': {'--brand': '#3B82F6'},
+        'stateIndex': stateIndex,
+        'openers': openers,
+        'closers': closers,
+        'root': {
+          'id': '${pageId}_root',
+          'tag': 'div',
+          'style': {
+            'display': 'flex',
+            'flex-direction': 'column',
+            'row-gap': '8px',
+            'width': '480px',
+            'background-color': 'rgb(59, 130, 246)',
+          },
+          'vars': {'background-color': '--brand'},
+          'children': [
+            child,
+            {
+              'id': 'pop_btn',
+              'tag': 'button',
+              'attrs': {'popovertarget': 'pop_x'},
+              'style': {'display': 'block'},
+              'children': [
+                {'text': 'Toggle'},
+              ],
+            },
+            {
+              'id': 'pop_x',
+              'tag': 'div',
+              'attrs': {'id': 'pop_x', 'popover': 'auto'},
+              'style': {'display': 'none', 'background-color': 'rgb(255, 255, 255)'},
+              'states': {
+                'pop_x:popover-open': {
+                  'style': {'display': 'block'},
+                },
+              },
+              'children': [
+                {'text': 'Popup'},
+              ],
+            },
+          ],
+        },
+      }, id: pageId);
+    }
+
+    final tmp = Directory.systemTemp.createTempSync('h2f_mixed_pop_');
+    addTearDown(() => tmp.deleteSync(recursive: true));
+    final pkgDir = Directory('${tmp.path}/pkg');
+    writePackage(
+      [
+        makeMenuPage('mixed_aaam', const ['auto', 'auto', 'auto', 'manual']),
+        makeMenuPage('mixed_maaa', const ['manual', 'auto', 'auto', 'auto']),
+        makeMenuPage('mixed_am', const ['auto', 'manual']),
+        makeMenuPage('mixed_amam', const ['auto', 'manual', 'auto', 'manual']),
+        makeMenuPage('hover_auto_pop', const ['auto', 'auto'], withHover: true),
+        makeLateSynthPage('late_dis_tok', 'Tokens', radio: false),
+        makeLateSynthPage('late_dis_state', 'LateDisStateState', radio: false),
+        makeLateSynthPage('late_rad_tok', 'Tokens', radio: true),
+        makeLateSynthPage('late_rad_state', 'LateRadStateState', radio: true),
+      ],
+      pkgDir.path,
+      name: 'pkg',
+      options: const Options(plain: true, states: true, sourceShapeOnly: true, splitStyles: false, foldRepeats: true),
+    );
+
+    File('${pkgDir.path}/test/mixed_pop_test.dart').writeAsStringSync('''
+import 'package:flutter/services.dart' show LogicalKeyboardKey;
+import 'package:flutter/widgets.dart';
+import 'package:flutter_test/flutter_test.dart';
+import 'package:pkg/pkg.dart';
+
+Future<void> _pumpScreen(WidgetTester tester, Widget screen) async {
+  tester.view.physicalSize = const Size(480, 640);
+  tester.view.devicePixelRatio = 1;
+  addTearDown(tester.view.reset);
+  await tester.pumpWidget(
+    WidgetsApp(
+      color: const Color(0xFFFFFFFF),
+      debugShowCheckedModeBanner: false,
+      builder: (_, _) => screen,
+    ),
+  );
+  await tester.pumpAndSettle();
+  expect(tester.takeException(), isNull);
+}
+
+void main() {
+  testWidgets('[auto, auto, auto, manual] dismisses auto Panel 1 and preserves manual Panel 4', (tester) async {
+    await _pumpScreen(tester, const MixedAaam());
+    await tester.tap(find.text('Open 1'));
+    await tester.pumpAndSettle();
+    expect(find.text('Panel 1'), findsOneWidget);
+    await tester.tapAt(const Offset(5, 5));
+    await tester.pumpAndSettle();
+    expect(find.text('Panel 1'), findsNothing);
+
+    await tester.tap(find.text('Open 4'));
+    await tester.pumpAndSettle();
+    expect(find.text('Panel 4'), findsOneWidget);
+    await tester.tapAt(const Offset(5, 5));
+    await tester.pumpAndSettle();
+    expect(find.text('Panel 4'), findsOneWidget);
+    await tester.sendKeyEvent(LogicalKeyboardKey.escape);
+    await tester.pumpAndSettle();
+    expect(find.text('Panel 4'), findsOneWidget);
+  });
+
+  testWidgets('[manual, auto, auto, auto] preserves manual Panel 1 and dismisses auto Panel 2', (tester) async {
+    await _pumpScreen(tester, const MixedMaaa());
+    await tester.tap(find.text('Open 1'));
+    await tester.pumpAndSettle();
+    expect(find.text('Panel 1'), findsOneWidget);
+    await tester.tapAt(const Offset(5, 5));
+    await tester.pumpAndSettle();
+    expect(find.text('Panel 1'), findsOneWidget);
+
+    await tester.tap(find.text('Open 2'));
+    await tester.pumpAndSettle();
+    expect(find.text('Panel 2'), findsOneWidget);
+    await tester.tapAt(const Offset(5, 5));
+    await tester.pumpAndSettle();
+    expect(find.text('Panel 2'), findsNothing);
+    expect(find.text('Panel 1'), findsOneWidget);
+  });
+
+  testWidgets('[auto, manual] dismisses auto Panel 1 and preserves manual Panel 2', (tester) async {
+    await _pumpScreen(tester, const MixedAm());
+    await tester.tap(find.text('Open 1'));
+    await tester.pumpAndSettle();
+    expect(find.text('Panel 1'), findsOneWidget);
+    await tester.tapAt(const Offset(5, 5));
+    await tester.pumpAndSettle();
+    expect(find.text('Panel 1'), findsNothing);
+
+    await tester.tap(find.text('Open 2'));
+    await tester.pumpAndSettle();
+    expect(find.text('Panel 2'), findsOneWidget);
+    await tester.tapAt(const Offset(5, 5));
+    await tester.pumpAndSettle();
+    expect(find.text('Panel 2'), findsOneWidget);
+  });
+
+  testWidgets('[auto, manual, auto, manual] cross-dismisses auto panels while preserving manual panels', (tester) async {
+    await _pumpScreen(tester, const MixedAmam());
+    await tester.tap(find.text('Open 1'));
+    await tester.pumpAndSettle();
+    expect(find.text('Panel 1'), findsOneWidget);
+    await tester.tap(find.text('Open 3'));
+    await tester.pumpAndSettle();
+    expect(find.text('Panel 1'), findsNothing);
+    expect(find.text('Panel 3'), findsOneWidget);
+    await tester.tapAt(const Offset(5, 5));
+    await tester.pumpAndSettle();
+    expect(find.text('Panel 3'), findsNothing);
+
+    await tester.tap(find.text('Open 2'));
+    await tester.pumpAndSettle();
+    expect(find.text('Panel 2'), findsOneWidget);
+    await tester.tapAt(const Offset(5, 5));
+    await tester.pumpAndSettle();
+    expect(find.text('Panel 2'), findsOneWidget);
+  });
+
+  testWidgets('auto popovers inside :hover sections retain cross-dismiss, outside-tap, and Escape dismiss', (tester) async {
+    await _pumpScreen(tester, const HoverAutoPop());
+    await tester.tap(find.text('Open 1'));
+    await tester.pumpAndSettle();
+    expect(find.text('Panel 1'), findsOneWidget);
+
+    await tester.tap(find.text('Open 2'));
+    await tester.pumpAndSettle();
+    expect(find.text('Panel 1'), findsNothing);
+    expect(find.text('Panel 2'), findsOneWidget);
+
+    await tester.tapAt(const Offset(5, 5));
+    await tester.pumpAndSettle();
+    expect(find.text('Panel 2'), findsNothing);
+
+    await tester.tap(find.text('Open 1'));
+    await tester.pumpAndSettle();
+    expect(find.text('Panel 1'), findsOneWidget);
+    await tester.sendKeyEvent(LogicalKeyboardKey.escape);
+    await tester.pumpAndSettle();
+    expect(find.text('Panel 1'), findsNothing);
+  });
+
+  testWidgets('late disclosure and radio collision screens pump and toggle cleanly', (tester) async {
+    await _pumpScreen(tester, const LateDisTok());
+    expect(find.text('Answer'), findsNothing);
+    await tester.tap(find.text('Question'));
+    await tester.pumpAndSettle();
+    expect(find.text('Answer'), findsOneWidget);
+
+    await _pumpScreen(tester, const LateDisState());
+    await _pumpScreen(tester, const LateRadTok());
+    await _pumpScreen(tester, const LateRadState());
+  });
+}
+''');
+
+    final pubGet = Process.runSync(_flutter, ['pub', 'get', '--offline'], workingDirectory: pkgDir.path);
+    expect(pubGet.exitCode, 0, reason: 'flutter pub get failed:\n${pubGet.stdout}\n${pubGet.stderr}');
+    final analyze = Process.runSync(
+      _flutter,
+      ['analyze', '--no-pub', '--fatal-infos', '--fatal-warnings'],
+      workingDirectory: pkgDir.path,
+    );
+    expect(analyze.exitCode, 0, reason: 'flutter analyze failed:\n${analyze.stdout}\n${analyze.stderr}');
+    final testRun = Process.runSync(_flutter, ['test', 'test/mixed_pop_test.dart'], workingDirectory: pkgDir.path);
+    expect(testRun.exitCode, 0, reason: 'flutter test failed:\n${testRun.stdout}\n${testRun.stderr}');
+  }, timeout: const Timeout(Duration(seconds: 120)));
 }

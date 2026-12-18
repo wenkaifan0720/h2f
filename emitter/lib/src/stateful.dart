@@ -261,7 +261,10 @@ extension _LocalStatefulWidgets on Emitter {
     final raw = code.substring(1, code.length - 1);
     if (raw.contains(' ')) return null;
     final atoms = cssStateAtoms(raw.substring(1));
-    return atoms.length == 1 ? atoms.single : null;
+    if (atoms.length != 1) return null;
+    final atom = atoms.single;
+    if (atom == 'popover-open' || atom == 'not(:popover-open)') return null;
+    return atom;
   }
 
   /// Inspects a `StateToggle` call: distinguishes external toggles (untouched)
@@ -1004,7 +1007,7 @@ extension _LocalStatefulWidgets on Emitter {
               ? 'Group'
               : [for (final w in words) w[0].toUpperCase() + w.substring(1)].join().replaceFirst(RegExp(r'\d+$'), '');
           final baseName = '_${pascal.isEmpty ? 'Group' : pascal}';
-          final takenNames = {for (final d in _defs) d.name};
+          final takenNames = _libraryReservedNames();
           var defName = baseName;
           for (var s = 1; takenNames.contains(defName) || tokens.isTaken(defName); s++) {
             defName = '$baseName${Emitter._alphaSuffix(s)}';
@@ -6584,7 +6587,7 @@ extension _LocalStatefulWidgets on Emitter {
             ? 'Disclosure'
             : [for (final w in words) w[0].toUpperCase() + w.substring(1)].join().replaceFirst(RegExp(r'\d+$'), '');
         final baseName = '_${pascal.isEmpty ? 'Disclosure' : pascal}';
-        final takenNames = {for (final d in _defs) d.name};
+        final takenNames = _libraryReservedNames();
         var defName = baseName;
         for (var s = 1; takenNames.contains(defName) || tokens.isTaken(defName); s++) {
           defName = '$baseName${Emitter._alphaSuffix(s)}';

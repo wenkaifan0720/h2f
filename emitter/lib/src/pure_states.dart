@@ -358,7 +358,7 @@ extension _PureStates on Emitter {
     // 1. Build element metadata maps for `:target`, `:target-within`, and `popover`.
     final targetDomIdByOwner = <String, String>{};
     final targetWithinDomIdsByOwner = <String, Set<String>>{};
-    final autoPopoverOwners = <String>{};
+    final autoPopoverOwners = _autoPopoverOwners;
     final ownerInitialChecked = <String, bool>{};
     final ownerInitialOpen = <String, bool>{};
     final ownerInitialPopover = <String, bool>{};
@@ -374,10 +374,6 @@ extension _PureStates on Emitter {
             targetWithinDomIdsByOwner.putIfAbsent(_so(p.id!), () => <String>{}).add(domId);
           }
         }
-      }
-      if (e.attrs.containsKey('popover')) {
-        final mode = (e.attrs['popover'] ?? '').trim().toLowerCase();
-        if (mode != 'manual') autoPopoverOwners.add(owner);
       }
       if (e.tag == 'input') {
         ownerInitialChecked[owner] = e.control?['checked'] == true || e.attrs.containsKey('checked');
@@ -4515,7 +4511,8 @@ extension _PureStates on Emitter {
       if (groupOwners.contains(owner) ||
           animOwners.contains(owner) ||
           ownerHasStateOwner.contains(owner) ||
-          ownerInLoop.contains(owner)) {
+          ownerInLoop.contains(owner) ||
+          _autoPopoverOwners.contains(owner)) {
         continue;
       }
       final defs = ownerDefs[owner];
