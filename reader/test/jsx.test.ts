@@ -947,5 +947,77 @@ describe("Pure UI-JSX security, budgets, CSS cascade, and semantics regressions"
       { tailwind: false },
     );
     expect(cmpRes.html).toContain("true|false|true");
+
+    // Sign-off P0: synthesized callback slots and intermediate JSX metadata must respect step/item/string budgets.
+    const cbDecls = Array.from({ length: 64 }, (_, i) => `onA${i}?: () => void`).join("; ");
+    expect(() =>
+      lowerJsxSource(
+        `
+        function Row(props: { ${cbDecls} }) { return props; }
+        const items = "x".padEnd(64, "x").split("");
+        const res = items.map(() => Row({}));
+        export default () => <div>{res.length}:{Object.keys(res[63]!).length}</div>;
+        `,
+        "/tmp/seeded_direct.tsx",
+        { tailwind: false, limits: { maxSteps: 600, maxArrayItems: 200 } },
+      ),
+    ).toThrow(/budget exceeded|step limit/);
+
+    expect(() =>
+      lowerJsxSource(
+        `
+        function Row(_props: { ${cbDecls} }) { return <span />; }
+        const items = "x".padEnd(64, "x").split("");
+        const rows = items.map(() => <Row />);
+        export default () => <div>{rows.length}</div>;
+        `,
+        "/tmp/seeded_jsx.tsx",
+        { tailwind: false, limits: { maxSteps: 600, maxArrayItems: 200, maxStringBytes: 512 } },
+      ),
+    ).toThrow(/budget exceeded|step limit/);
+
+    // Sign-off P1: named TypeScript handler aliases, qualified React.*EventHandler, and unknown imported handler types preserve callback slots while scalar aliases stay non-callbacks.
+    const namedHandlerDir = scratch("jsx-named-handlers-");
+    put(
+      join(namedHandlerDir, "Named.tsx"),
+      `
+      type Handler = () => void;
+      type LabelText = string;
+      type Cyclic = Cyclic;
+      export default function App({
+        onSelect,
+        onReactClick,
+        onExternal,
+        onCyclic,
+        onTitle = "Hello",
+      }: {
+        onSelect?: Handler;
+        onReactClick?: React.MouseEventHandler<HTMLSpanElement>;
+        onExternal?: ImportedHandler;
+        onCyclic?: Cyclic;
+        onTitle?: LabelText;
+      }) {
+        return (
+          <div>
+            <span id="h1" onClick={onSelect}>Named</span>
+            <span id="h2" onClick={onReactClick}>Qualified</span>
+            <span id="h3" onClick={onExternal}>External</span>
+            <span id="h4" onClick={onCyclic}>Cyclic</span>
+            <span id="h5">{onTitle}</span>
+          </div>
+        );
+      }
+      `,
+    );
+    const { page: hPage } = await readPageAsync(join(namedHandlerDir, "Named.tsx"), {
+      viewport: { width: 390, height: 844 },
+      siteRoot: namedHandlerDir,
+      tailwind: false,
+    });
+    expect(find(hPage.root, (n) => n?.attrs?.id === "h1").callback).toBe("onSelect");
+    expect(find(hPage.root, (n) => n?.attrs?.id === "h2").callback).toBe("onReactClick");
+    expect(find(hPage.root, (n) => n?.attrs?.id === "h3").callback).toBe("onExternal");
+    expect(find(hPage.root, (n) => n?.attrs?.id === "h4").callback).toBe("onCyclic");
+    expect(find(hPage.root, (n) => n?.attrs?.id === "h5").children[0].text).toBe("Hello");
   });
 });

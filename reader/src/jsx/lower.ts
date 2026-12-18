@@ -959,13 +959,16 @@ class Evaluator {
         this.copyOwnEntriesBounded(rawPropsArg, seeded, file);
         (seeded as any)[COMPONENT_PROPS] = true;
         for (const cbName of fn.callbackProps) {
+          this.budget.step(file);
           const hasProp = Object.prototype.hasOwnProperty.call(rawPropsArg, cbName);
           const rawPassed = hasProp ? rawPropsArg[cbName] : undefined;
           if (hasProp && (rawPassed === null || rawPassed === false)) continue;
           if (isCallbackSlot(seeded[cbName])) continue;
           if (seeded[cbName] === undefined) {
+            this.budget.chargeArray(1, file);
             seeded[cbName] = { [CALLBACK_SLOT]: true, propName: cbName } satisfies CallbackSlot;
           } else if (isPureFn(seeded[cbName])) {
+            this.budget.chargeArray(1, file);
             const fnVal = seeded[cbName] as PureFn;
             const derived = this.extractCallbackName(fnVal.node, fnVal.env) ?? cbName;
             seeded[cbName] = { [CALLBACK_SLOT]: true, propName: derived } satisfies CallbackSlot;
@@ -1606,8 +1609,12 @@ class Evaluator {
     if (tag.kind === "component") {
       // Strip reserved React keys (`key`, `ref`) before binding component props.
       const componentProps: Record<string, unknown> = Object.create(null);
-      for (const [k, v] of Object.entries(rawProps)) {
+      for (const k in rawProps) {
+        if (!Object.prototype.hasOwnProperty.call(rawProps, k)) continue;
         if (k === "key" || k === "ref") continue;
+        this.budget.step(file);
+        this.budget.chargeArray(1, file);
+        const v = rawProps[k];
         if (EVENT_PROP_RX.test(k)) {
           if (isPureFn(v)) {
             const derived = this.extractCallbackName(v.node, v.env) ?? k;
@@ -1629,18 +1636,57 @@ class Evaluator {
       const nodes = this.normalizeChildren(rendered, file);
       if (nodes.length === 0) return null;
 
-      // Stamp explicit component provenance onto cloned root element(s) atomically.
+      // Stamp explicit component provenance onto cloned root element(s) atomically,
+      // metering callback-list and metadata-string construction before allocation.
       if (!tag.fn.isFragment) {
         const scalarProps: Record<string, string | number | boolean> = {};
         let propCount = 0;
-        for (const [k, v] of Object.entries(componentProps)) {
+        let scalarChars = 2;
+        for (const k in componentProps) {
+          if (!Object.prototype.hasOwnProperty.call(componentProps, k)) continue;
+          this.budget.step(file);
+          const v = componentProps[k];
           if (k === "children" || isCallbackSlot(v)) continue;
           if (typeof v === "string" || typeof v === "number" || typeof v === "boolean") {
-            if (propCount++ < 12) scalarProps[k] = v;
+            if (propCount++ < 12) {
+              const est = k.length + (typeof v === "string" ? v.length : String(v).length) + 6;
+              if (scalarChars + est <= 1024) {
+                scalarProps[k] = v;
+                scalarChars += est;
+              }
+            }
           }
         }
-        const cbList = [...new Set([...wiredCallbacks, ...tag.fn.callbackProps])].sort();
-        const stamped = nodes.map((n) => this.stampComponentProvenance(n, tag.name, scalarProps, cbList, file));
+        let propsJson: string | null = null;
+        if (Object.keys(scalarProps).length > 0) {
+          this.budget.chargeString(scalarChars, file);
+          const serialized = JSON.stringify(scalarProps);
+          if (serialized.length <= 512) propsJson = serialized;
+        }
+        const cbSet = new Set<string>();
+        let cbChars = 0;
+        for (const cb of wiredCallbacks) {
+          this.budget.step(file);
+          if (!cbSet.has(cb)) {
+            this.budget.chargeArray(1, file);
+            cbSet.add(cb);
+            cbChars += cb.length + 1;
+          }
+        }
+        for (const cb of tag.fn.callbackProps) {
+          this.budget.step(file);
+          if (!cbSet.has(cb)) {
+            this.budget.chargeArray(1, file);
+            cbSet.add(cb);
+            cbChars += cb.length + 1;
+          }
+        }
+        let callbacksCsv: string | null = null;
+        if (cbSet.size > 0) {
+          this.budget.chargeString(cbChars, file);
+          callbacksCsv = [...cbSet].sort().join(",");
+        }
+        const stamped = nodes.map((n) => this.stampComponentProvenance(n, tag.name, propsJson, callbacksCsv, file));
         if (stamped.length === 1) return stamped[0]!;
         this.budget.chargeNodes(1, file);
         return { [VNODE]: "fragment", children: stamped };
@@ -1660,8 +1706,11 @@ class Evaluator {
     // Determine activation callback (only activation events, never hover/focus/null/strings).
     let callbackOnEl: string | null = null;
     const rawAttrs: [string, unknown][] = [];
-    for (const [k, v] of Object.entries(rawProps)) {
+    for (const k in rawProps) {
+      if (!Object.prototype.hasOwnProperty.call(rawProps, k)) continue;
       if (k === "key" || k === "ref" || k === "children" || k === "dangerouslySetInnerHTML") continue;
+      this.budget.step(file);
+      const v = rawProps[k];
       if (EVENT_PROP_RX.test(k)) {
         if (ACTIVATION_EVENTS.has(k)) {
           const cb = this.resolveCallbackValue(v);
@@ -1675,6 +1724,7 @@ class Evaluator {
         continue;
       }
       if (/^on[a-z]/i.test(k)) continue;
+      this.budget.chargeArray(1, file);
       rawAttrs.push([k, v]);
     }
 
@@ -1699,8 +1749,8 @@ class Evaluator {
   stampComponentProvenance(
     node: VNode,
     componentName: string,
-    scalarProps: Record<string, string | number | boolean>,
-    cbList: string[],
+    propsJson: string | null,
+    callbacksCsv: string | null,
     file: string,
   ): VNode {
     this.budget.chargeNodes(1, file);
@@ -1713,19 +1763,18 @@ class Evaluator {
       const hasAuthorLayerName = node.rawAttrs.some(([k, v]) => k.toLowerCase() === "layer-name" && v != null && v !== false);
       if (!hasAuthorLayerName && !metaAttrs["layer-name"]) metaAttrs["layer-name"] = componentName;
       metaAttrs["data-h2f-component"] = componentName;
-      if (Object.keys(scalarProps).length > 0) {
-        const serialized = JSON.stringify(scalarProps);
-        if (serialized.length <= 512) metaAttrs["data-h2f-props"] = serialized;
+      if (propsJson !== null) {
+        metaAttrs["data-h2f-props"] = propsJson;
       }
-      if (cbList.length > 0) {
-        metaAttrs["data-h2f-callbacks"] = cbList.join(",");
+      if (callbacksCsv !== null) {
+        metaAttrs["data-h2f-callbacks"] = callbacksCsv;
       }
       return { ...node, metaAttrs };
     }
     if (node[VNODE] === "fragment") {
       return {
         [VNODE]: "fragment",
-        children: node.children.map((c) => this.stampComponentProvenance(c, componentName, scalarProps, cbList, file)),
+        children: node.children.map((c) => this.stampComponentProvenance(c, componentName, propsJson, callbacksCsv, file)),
       };
     }
     return node;
