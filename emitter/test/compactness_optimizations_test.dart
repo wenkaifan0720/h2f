@@ -367,8 +367,10 @@ void main() {
         'id': 'shell',
         'tag': 'div',
         'style': {
+          // 290px gives 242px inner room inside side(24px)+navLink(20px)+margin(4px),
+          // fitting unbundled 1.0*fontSize Ahem-safe width (~239px) for 'Discover Rooms'.
           'display': 'grid',
-          'grid-template-columns': '220px minmax(0, 1fr)',
+          'grid-template-columns': '290px minmax(0, 1fr)',
           'column-gap': '0px',
         },
         'ranges': [

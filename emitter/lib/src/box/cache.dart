@@ -44,6 +44,8 @@ class _LoweringCache {
   final Set<String> fragmentTargets;
   final Set<String> labelForIds;
   final bands = <double, _BoxCache>{};
+  final forceFlexLineIds = <String>{};
+  final forceTracksIds = <String>{};
   final ids = Expando<int>();
   final shapes = <String, int>{};
   final inputIds = Expando<int>();

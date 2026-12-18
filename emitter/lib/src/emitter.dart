@@ -346,6 +346,8 @@ class Emitter {
     _reuseBoxes = ref._recordBoxes ?? ref._reuseBoxes;
     _textBase = ref._textBase;
     _cascadePlan = ref._cascadePlan;
+    _forceFlexLineIds = ref._bandCaches?.forceFlexLineIds ?? ref._forceFlexLineIds;
+    _forceTracksIds = ref._bandCaches?.forceTracksIds ?? ref._forceTracksIds;
     _dirtyBoxes = dirtyBoxes;
     if (ref._collapsedCells.isNotEmpty) _collapsedCells.addAll(ref._collapsedCells);
     if (_canvasLayers[ref] case final c?) _canvasLayers[this] = oldToNew[c] ?? c;
@@ -673,6 +675,12 @@ class Emitter {
   _LoweringCache? _bandCaches;
   Set<String> _dirtyBoxes = const {};
   bool _mergingBands = false;
+  Set<String> _forceFlexLineIds = const {};
+  Set<String> _forceTracksIds = const {};
+  final Set<String> _emittedFlexLineIds = {};
+  final Set<String> _emittedPlainFlexIds = {};
+  final Set<String> _emittedTracksIds = {};
+  final Set<String> _emittedPlainGridIds = {};
 
   void _lowerTreeAt() {
     for (final e in _elements) {
@@ -6163,6 +6171,8 @@ class Emitter {
         .._recordBoxes = null
         .._textBase = expectedTextBase
         .._cascadePlan = _cascadePlan
+        .._forceFlexLineIds = cache?.forceFlexLineIds ?? _forceFlexLineIds
+        .._forceTracksIds = cache?.forceTracksIds ?? _forceTracksIds
         .._lowerTree();
       _usesCssBox |= v._usesCssBox;
       _usesPictures |= v._usesPictures;
@@ -6182,8 +6192,16 @@ class Emitter {
     }) {
       final captureShared = key != null && key == component;
       final capturePrefix = key != null && !captureShared && prefixRevealers.contains(key);
-      if (captureShared) shared = _LoweringCache(_owned, this);
-      if (capturePrefix) prefixCaches[key] = _LoweringCache(_owned, this);
+      if (captureShared) {
+        shared = _LoweringCache(_owned, this)
+          ..forceFlexLineIds.addAll(_bandCaches?.forceFlexLineIds ?? _forceFlexLineIds)
+          ..forceTracksIds.addAll(_bandCaches?.forceTracksIds ?? _forceTracksIds);
+      }
+      if (capturePrefix) {
+        prefixCaches[key] = _LoweringCache(_owned, this)
+          ..forceFlexLineIds.addAll(_bandCaches?.forceFlexLineIds ?? _forceFlexLineIds)
+          ..forceTracksIds.addAll(_bandCaches?.forceTracksIds ?? _forceTracksIds);
+      }
       final useShared = !capturePrefix && component != null && (key?.split(' ').contains(component) ?? false);
       final _LoweringCache? cache;
       final _BoxCache? previous;
@@ -6252,6 +6270,8 @@ class Emitter {
         .._recordBoxes = record
         .._textBase = (isDarkKey ? _textBaseDark : null) ?? _textBase
         .._cascadePlan = _cascadePlan
+        .._forceFlexLineIds = cache?.forceFlexLineIds ?? _forceFlexLineIds
+        .._forceTracksIds = cache?.forceTracksIds ?? _forceTracksIds
         .._lowerTree();
       if (bands.length > 1) {
         v._mergeBands(bands, pages, effHints);
@@ -10528,15 +10548,18 @@ class Emitter {
     _bandStarts = bands;
     _baseBand = bands.lastIndexWhere((b) => b <= page.width);
     final trees = <X>[];
-    for (final (i, from) in bands.indexed) {
-      if (i == _baseBand) {
-        trees.add(_tree!);
-        continue;
-      }
-      final caches = _bandCaches;
-      final record = caches != null && !caches.bands.containsKey(from.toDouble()) ? _BoxCache() : null;
+    final bandEmitters = List<Emitter?>.filled(bands.length, null);
+    final recorded = List<bool>.filled(bands.length, false);
+    final caches = _bandCaches;
+    recorded[_baseBand] = _recordBoxes != null && caches != null;
+    bandEmitters[_baseBand] = this;
+
+    Emitter lowerBand(int i, {required bool fresh, required bool recordBox}) {
+      final isBase = i == _baseBand;
+      final from = bands[i];
+      final record = recordBox && caches != null ? _BoxCache() : null;
       final v = Emitter(
-        pages[from] ?? page.atWidth(from),
+        isBase ? page : (pages[from] ?? page.atWidth(from)),
         tokens,
         options: options,
         svgs: _svgs,
@@ -10549,20 +10572,95 @@ class Emitter {
         labelForIds: _labelForIds,
       )
         .._svgRefCache = _svgRefCache
-        .._reuseBoxes = caches?.bands[from.toDouble()] ?? caches?.bands[page.width]
+        .._reuseBoxes = fresh ? null : (caches?.bands[from.toDouble()] ?? caches?.bands[page.width])
         .._bandCaches = caches
         .._recordBoxes = record
         .._textBase = _textBase
         .._cascadePlan = _cascadePlan
+        .._forceFlexLineIds = _forceFlexLineIds
+        .._forceTracksIds = _forceTracksIds
         .._lowerTree();
       _usesCssBox |= v._usesCssBox;
       _usesPictures |= v._usesPictures;
       usesTabBar |= v.usesTabBar;
       _usesUi |= v._usesUi;
+      _usesStates |= v._usesStates;
       pictureIds.addAll(v.pictureIds);
-      if (record != null) caches!.bands[from.toDouble()] = record;
+      if (record != null) {
+        caches!.bands[isBase ? page.width : from.toDouble()] = record;
+        if (isBase) {
+          _recordBoxes = record;
+          _isFrameRoot = v._isFrameRoot;
+        }
+      }
+      return v;
+    }
+
+    for (final (i, from) in bands.indexed) {
+      if (i == _baseBand) {
+        trees.add(_tree!);
+        continue;
+      }
+      final shouldRecord = caches != null && !caches.bands.containsKey(from.toDouble());
+      recorded[i] = shouldRecord;
+      final v = lowerBand(i, fresh: false, recordBox: shouldRecord);
+      bandEmitters[i] = v;
       trees.add(v._tree!);
     }
+
+    // Band-consistent container lowering: if the same DOM container lowered to
+    // `FlexLine` in one width band and plain `Row`/`Column`/`Wrap`/`Align` in
+    // another (or `Tracks` vs plain `Column`/`IntrinsicHeight`), re-lower only
+    // the bands taking the incompatible plain shortcut so `_mergeAll` emits one
+    // unified widget with responsive properties instead of cloning the subtree.
+    if (!options.referenceOnly) {
+      for (var round = 0; round < 2; round++) {
+        final allFlexLine = <String>{};
+        final allPlainFlex = <String>{};
+        final allTracks = <String>{};
+        final allPlainGrid = <String>{};
+        for (final e in bandEmitters) {
+          if (e == null) continue;
+          allFlexLine.addAll(e._emittedFlexLineIds);
+          allPlainFlex.addAll(e._emittedPlainFlexIds);
+          allTracks.addAll(e._emittedTracksIds);
+          allPlainGrid.addAll(e._emittedPlainGridIds);
+        }
+        final needFlex = allFlexLine.intersection(allPlainFlex)..removeAll(_forceFlexLineIds);
+        final needTracks = allTracks.intersection(allPlainGrid)..removeAll(_forceTracksIds);
+        if (needFlex.isEmpty && needTracks.isEmpty) break;
+        _forceFlexLineIds = {..._forceFlexLineIds, ...needFlex};
+        _forceTracksIds = {..._forceTracksIds, ...needTracks};
+        if (caches != null && recorded.any((r) => r)) {
+          caches.forceFlexLineIds.addAll(needFlex);
+          caches.forceTracksIds.addAll(needTracks);
+        }
+
+        bool needsRelower(Emitter e) =>
+            e._emittedPlainFlexIds.any(_forceFlexLineIds.contains) ||
+            e._emittedPlainGridIds.any(_forceTracksIds.contains);
+
+        final baseNeeds = needsRelower(bandEmitters[_baseBand]!);
+        if (baseNeeds) {
+          final v = lowerBand(_baseBand, fresh: true, recordBox: recorded[_baseBand]);
+          bandEmitters[_baseBand] = v;
+          trees[_baseBand] = v._tree!;
+        }
+        for (var i = 0; i < bands.length; i++) {
+          if (i == _baseBand) continue;
+          if (!baseNeeds && !needsRelower(bandEmitters[i]!)) {
+            bandEmitters[i]!
+              .._forceFlexLineIds = _forceFlexLineIds
+              .._forceTracksIds = _forceTracksIds;
+            continue;
+          }
+          final v = lowerBand(i, fresh: true, recordBox: recorded[i]);
+          bandEmitters[i] = v;
+          trees[i] = v._tree!;
+        }
+      }
+    }
+
     _mergingBands = true;
     try {
       _tree = _mergeAll(trees);
@@ -10864,6 +10962,7 @@ class Emitter {
                 x.name == b.name &&
                 x.pos.length == b.pos.length &&
                 x.ctorConst == b.ctorConst &&
+                (b.name != 'StateOwner' || _same(b.named['id'], x.named['id'])) &&
                 (!(b.name == 'context.state' || b.name == 'context.stateOf') ||
                     (b.pos.isNotEmpty &&
                         b.pos.last is MapX &&
@@ -10928,6 +11027,12 @@ class Emitter {
           if (_variants == null) stats.bandForks++;
         }
         if (_variants != null) return _variantLeaf(xs);
+        // When 3+ bands do not all share one outer widget, merge any contiguous
+        // sub-runs that share a mergeable widget family instead of cloning
+        // every band separately (e.g. `Column | Text.rich | Text.rich`).
+        if (xs.length >= 3) {
+          if (_mergePartialBandRuns(xs) case final partial?) return partial;
+        }
         final runs = <(int, X)>[(_bandStarts.first, xs.first)];
         for (var i = 1; i < xs.length; i++) {
           if (!_same(xs[i], runs.last.$2)) runs.add((_bandStarts[i], xs[i]));
@@ -11270,6 +11375,7 @@ class Emitter {
     'SnappedBackground': ('decoration', 'BoxDecoration()'),
     'ColoredBox': ('color', 'Color(0x00000000)'),
     'ColorFiltered': ('colorFilter', 'ColorFilter.mode(Color(0x00000000), BlendMode.dst)'),
+    'ClipRect': ('clipBehavior', 'Clip.none'),
   };
 
   /// Paint wrappers with a value at which they paint nothing, for uses of
@@ -11297,22 +11403,163 @@ class Emitter {
     return cur is Call && _parentDataWidgets.contains(cur.name);
   }
 
+  static bool _containsCallNamed(X root, String name) {
+    var found = false;
+    final seen = Set<X>.identity();
+    void walk(X x) {
+      if (found || !seen.add(x)) return;
+      switch (x) {
+        case Call c when c.name == name:
+          found = true;
+        case Call c:
+          c.pos.forEach(walk);
+          c.named.values.forEach(walk);
+        case Ref r:
+          walk(r.body);
+        case ListX l:
+          l.items.forEach(walk);
+        case Named nm:
+          walk(nm.inner);
+        case Fn f:
+          walk(f.body);
+        case Then t:
+          walk(t.target);
+        case Pick p:
+          for (final (_, v) in p.runs) {
+            walk(v);
+          }
+        case Cond c:
+          walk(c.item);
+        case ForX f:
+          if (f.data != null) walk(f.data!);
+          walk(f.body);
+        case RecordX r:
+          for (final (_, v) in r.fields) {
+            walk(v);
+          }
+        default:
+      }
+    }
+
+    walk(root);
+    return found;
+  }
+
+  /// Merges contiguous merge-compatible sub-runs inside a 3+ band `Pick` when
+  /// full-list merging failed because another band genuinely switched widgets
+  /// (e.g. `Column | Text.rich | Text.rich` merges the two `Text.rich` bands).
+  X? _mergePartialBandRuns(List<X> xs) {
+    String? mergeKey(X x) => switch (x) {
+      Call c when c.pos.isEmpty && (c.name == 'Row' || c.name == 'Column' || c.name == 'Flex') =>
+        'Flex:${c.ctorConst}',
+      Call c when c.pos.isEmpty && (c.name == 'ClipRRect' || c.name == 'ClipRect') && !c.named.containsKey('clipper') =>
+        'Clip:${c.ctorConst}',
+      Call c
+          when c.pos.isEmpty &&
+              _paintWrapperNames.contains(c.name) &&
+              !(c.name == 'DecoratedBox' && c.named.containsKey('position')) =>
+        'Paint:${c.ctorConst}',
+      Call c when c.name == 'StateOwner' =>
+        c.named['id'] == null
+            ? 'StateOwner:null:${c.ctorConst}'
+            : (c.named['id'] is Lit ? 'StateOwner:${(c.named['id']! as Lit).code}:${c.ctorConst}' : null),
+      Call c when c.name == 'context.state' || c.name == 'context.stateOf' => null,
+      Call c => 'Call:${c.name}:${c.pos.length}:${c.ctorConst}',
+      Ref r when r.id.isNotEmpty => 'Ref:${r.id}',
+      Named nm => 'Named:${nm.name}',
+      ListX l when l is! MapX => 'List',
+      _ => null,
+    };
+
+    final slices = <(int, int)>[];
+    var i = 0;
+    while (i < xs.length) {
+      final k = mergeKey(xs[i]);
+      var j = i;
+      if (k != null) {
+        while (j + 1 < xs.length && mergeKey(xs[j + 1]) == k) {
+          j++;
+        }
+      }
+      slices.add((i, j));
+      i = j + 1;
+    }
+    if (slices.length <= 1 || slices.every((s) => s.$1 == s.$2)) return null;
+
+    final origBandStarts = _bandStarts;
+    final origBaseBand = _baseBand;
+    final origMergingBands = _mergingBands;
+    final runs = <(int, X)>[];
+    for (final (lo, hi) in slices) {
+      final X val;
+      if (lo == hi) {
+        val = xs[lo];
+      } else {
+        _bandStarts = origBandStarts.sublist(lo, hi + 1);
+        _baseBand = (origBaseBand >= lo && origBaseBand <= hi) ? origBaseBand - lo : 0;
+        _mergingBands = false;
+        try {
+          val = _mergeValues(xs.sublist(lo, hi + 1));
+        } finally {
+          _bandStarts = origBandStarts;
+          _baseBand = origBaseBand;
+          _mergingBands = origMergingBands;
+        }
+      }
+      if (runs.isEmpty || !_same(val, runs.last.$2)) {
+        runs.add((origBandStarts[lo], val));
+      }
+    }
+    return runs.length == 1 ? runs.single.$2 : Pick(runs, tokens);
+  }
+
   /// [xs] with a wrapper that some of them have round the others too, at
   /// its neutral value ([_neutralWrappers]); null where none fits.
   List<X>? _neutralWrap(List<X> xs) {
     // ParentDataWidgets must remain direct children of their Flex/Stack/Tracks
     // parent; never wrap them inside a neutral paint/transform wrapper.
     if (xs.any(_isParentDataWidget)) return null;
+    bool isExtraNeutral(String name) => name == 'SizedBox' || name == 'LineBox' || name == 'StickyBlock';
     // The neutral wrappers [x] starts with, outermost first.
     List<String> chain(X x) {
       final names = <String>[];
       while (x is Call &&
-          (_neutralWrappers.containsKey(x.name) || x.name == 'SizedBox') &&
+          (_neutralWrappers.containsKey(x.name) || isExtraNeutral(x.name)) &&
           x.named['child'] != null) {
         names.add(x.name);
         x = x.named['child']!;
       }
       return names;
+    }
+
+    X peelNeutral(X node) {
+      var cur = node;
+      while (true) {
+        if (cur is Ref && cur.paintBoundary) {
+          cur = cur.body;
+          continue;
+        }
+        if (cur is Call &&
+            cur.pos.isEmpty &&
+            (_neutralWrappers.containsKey(cur.name) || isExtraNeutral(cur.name)) &&
+            cur.named['child'] != null) {
+          cur = cur.named['child']!;
+          continue;
+        }
+        return cur;
+      }
+    }
+
+    bool childAligns(Call wrapper) {
+      final xCore = peelNeutral(wrapper.named['child']!);
+      final xIds = _outerIds(xCore);
+      return xs.any((y) {
+        if (y is Call && y.name == wrapper.name) return false;
+        final yCore = peelNeutral(y);
+        if (xCore is Call && yCore is Call && xCore.name == yCore.name) return true;
+        if (xIds.isNotEmpty && _outerIds(yCore).any(xIds.contains)) return true;
+        return false;
+      });
     }
 
     final chains = [for (final x in xs) chain(x)];
@@ -11325,8 +11572,10 @@ class Emitter {
         final isPaint = _paintWrapperNames.contains(x.name);
         if (isPaint != wantPaint) continue;
         final isSized = x.name == 'SizedBox';
+        final isLineBox = x.name == 'LineBox';
+        final isStickyBlock = x.name == 'StickyBlock';
         final n = _neutralWrappers[x.name];
-        if (n == null && !isSized) continue;
+        if (n == null && !isSized && !isLineBox && !isStickyBlock) continue;
         if (xs.every((y) => y is Call && y.name == x.name)) return null;
         // Only where the others lack it altogether: one that has it further in
         // has other wrappers round it first, which go round this one.
@@ -11385,34 +11634,58 @@ class Emitter {
           neutralArgs['constraints'] = Call('BoxConstraints');
         } else if (isSized) {
           if (x.named.keys.any((k) => k != 'width' && k != 'height' && k != 'child' && k != 'key')) continue;
-          X peelNeutral(X node) {
-            var cur = node;
-            while (true) {
-              if (cur is Ref && cur.paintBoundary) {
-                cur = cur.body;
-                continue;
+          if (!childAligns(x)) continue;
+        } else if (isLineBox) {
+          const allowed = {'keepWords', 'anywhere', 'lineHeight', 'height', 'ascent', 'child', 'key'};
+          if (x.named.keys.any((k) => !allowed.contains(k))) continue;
+          var hasLineH = false;
+          var hasRatioH = false;
+          var hasAnywhere = false;
+          var hasKeepWords = false;
+          var invalidOther = false;
+          for (final y in xs) {
+            if (y is Call && y.name == 'LineBox') {
+              if (y.named.keys.any((k) => !allowed.contains(k))) {
+                invalidOther = true;
+                break;
               }
-              if (cur is Call &&
-                  cur.pos.isEmpty &&
-                  (_neutralWrappers.containsKey(cur.name) || cur.name == 'SizedBox') &&
-                  cur.named['child'] != null) {
-                cur = cur.named['child']!;
-                continue;
+              if (y.named['lineHeight'] != null) hasLineH = true;
+              if (y.named['height'] != null) hasRatioH = true;
+              final aw = y.named['anywhere'];
+              if (aw != null && (aw is! Lit || aw.code != 'false')) hasAnywhere = true;
+              final kw = y.named['keepWords'];
+              if (kw == null || kw is! Lit || kw.code != 'false') hasKeepWords = true;
+            } else {
+              var direct = y;
+              while (direct is Ref && direct.paintBoundary) {
+                direct = direct.body;
               }
-              return cur;
+              if (direct is! Call || (direct.name != 'Text' && direct.name != 'Text.rich' && direct.name != 'RichText')) {
+                invalidOther = true;
+                break;
+              }
+              if (direct.named['softWrap'] is Lit && (direct.named['softWrap']! as Lit).code == 'false') {
+                invalidOther = true;
+                break;
+              }
+              final ov = direct.named['overflow'];
+              if (ov != null &&
+                  direct.named['maxLines'] == null &&
+                  (ov is! Lit || (ov.code != 'TextOverflow.visible' && ov.code != '.visible'))) {
+                invalidOther = true;
+                break;
+              }
             }
           }
-
-          final xCore = peelNeutral(x.named['child']!);
-          final xIds = _outerIds(xCore);
-          final aligns = xs.any((y) {
-            if (y is Call && y.name == 'SizedBox') return false;
-            final yCore = peelNeutral(y);
-            if (xCore is Call && yCore is Call && xCore.name == yCore.name) return true;
-            if (xIds.isNotEmpty && _outerIds(yCore).any(xIds.contains)) return true;
-            return false;
-          });
-          if (!aligns) continue;
+          if (invalidOther || (hasLineH && hasRatioH) || (_variants != null && hasAnywhere && hasKeepWords) || !childAligns(x)) {
+            continue;
+          }
+          neutralArgs['keepWords'] = const Lit('false');
+        } else if (isStickyBlock) {
+          if (x.named.keys.any((k) => k != 'inset' && k != 'child' && k != 'key')) continue;
+          if (xs.any((y) => !(y is Call && y.name == 'StickyBlock') && _containsCallNamed(y, 'Sticky'))) continue;
+          if (!childAligns(x)) continue;
+          if (x.named['inset'] case final ins?) neutralArgs['inset'] = ins;
         } else {
           if (x.named.keys.any((k) => k != n!.$1 && k != 'child' && k != 'key')) continue;
           neutralArgs[n!.$1] = Lit(n.$2);

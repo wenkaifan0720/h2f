@@ -15,16 +15,19 @@ extension _Grid on Emitter {
       stats.plainFlows++;
       return Call('SizedBox', named: {'height': nx(0)});
     }
-    if (!options.referenceOnly || _allowChecked(n, 'grid', 'C-GRID', 'Tracks', 'Column')) {
+    final forcedTracks = n.id != null && _forceTracksIds.contains(n.id);
+    if ((!options.referenceOnly || _allowChecked(n, 'grid', 'C-GRID', 'Tracks', 'Column')) && !forcedTracks) {
       final condKids = _hasConditionalChildren(n);
       if ((condKids ? null : _gridColumn(n)) ??
               (condKids ? null : _gridCell(n)) ??
               (!options.referenceOnly && !condKids ? _gridRows(n) : null)
           case final plain?) {
+        if (n.id != null) _emittedPlainGridIds.add(n.id!);
         return plain;
       }
     }
     _usesCssBox = true;
+    if (n.id != null) _emittedTracksIds.add(n.id!);
     final areas = _areas(n['grid-template-areas']);
     // The absolutely positioned boxes this grid is the containing block of
     // are its items too, out of the flow (css-grid-1 9.1): their containing

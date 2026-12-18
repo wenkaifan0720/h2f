@@ -89,7 +89,9 @@ extension _Flex on Emitter {
     // A single anonymous item with default start alignment has no sibling
     // against which to distribute space. The paragraph itself establishes
     // its orthogonal intrinsic sizes (CSS Writing Modes 4 §§5.1, 7.3).
-    final allowFlex = !options.referenceOnly || _allowChecked(n, 'flex', 'C-FLEX', 'FlexLine', 'Row/Column');
+    final forcedFlexLine = n.id != null && _forceFlexLineIds.contains(n.id);
+    final allowFlex =
+        (!options.referenceOnly || _allowChecked(n, 'flex', 'C-FLEX', 'FlexLine', 'Row/Column')) && !forcedFlexLine;
     if (allowFlex &&
         wrap == 'nowrap' &&
         !reverse &&
@@ -125,7 +127,10 @@ extension _Flex on Emitter {
       }
     }
     if (allowFlex && row && !reverse) {
-      if (_flexText(n, kids, inner, justify: justify, align: align) case final text?) return text;
+      if (_flexText(n, kids, inner, justify: justify, align: align) case final text?) {
+        if (n.id != null) _emittedPlainFlexIds.add(n.id!);
+        return text;
+      }
     }
     final (late: latePaint, :lifts) = _shadowPaintItems(kids, row: row, gap: gap);
     for (final t in lifts) {
@@ -138,7 +143,10 @@ extension _Flex on Emitter {
       final plain = !allowFlex || hasSlotLoop || gapShare != null || runShare != null || gapViewport || runGapViewport
           ? null
           : _plain(n, kids, row: row, reverse: reverse, wrap: wrap, gap: gap, justify: justify, align: align);
-      if (plain != null) return plain;
+      if (plain != null) {
+        if (n.id != null) _emittedPlainFlexIds.add(n.id!);
+        return plain;
+      }
       if (reverse) {
         _lineWhy[n] = 'a reversed line';
       } else if (wrap != 'nowrap') {
@@ -159,6 +167,7 @@ extension _Flex on Emitter {
             justify: justify,
             align: align,
           ) case final w?) {
+            if (n.id != null) _emittedPlainFlexIds.add(n.id!);
             return w;
           }
         }
@@ -175,6 +184,7 @@ extension _Flex on Emitter {
             justify: justify,
             align: align,
           ) case final r?) {
+            if (n.id != null) _emittedPlainFlexIds.add(n.id!);
             return r;
           }
         }
@@ -193,6 +203,7 @@ extension _Flex on Emitter {
           boundedH: inner.boundedH,
           reverse: reverse,
         ) case final column?) {
+          if (n.id != null) _emittedPlainFlexIds.add(n.id!);
           return column;
         }
       } else if (!row && !reverse && wrap == 'nowrap') {
@@ -201,12 +212,14 @@ extension _Flex on Emitter {
       if (allowFlex && !hasSlotLoop && !options.referenceOnly && !reverse && wrap == 'nowrap' && kids.length == 1 && kids.single is Node) {
         if (_singleFlexChild(n, kids.single as Node, inner, row: row, justify: justify, align: align)
             case final single?) {
+          if (n.id != null) _emittedPlainFlexIds.add(n.id!);
           return single;
         }
       }
     }
     stats.flexLines++;
     _usesCssBox = true;
+    if (n.id != null) _emittedFlexLineIds.add(n.id!);
     final cells = <X>[
       for (final k in kids)
         if (k is Run)

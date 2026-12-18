@@ -261,12 +261,16 @@ extension _Flow on Emitter {
       final inline = _text(n, kids);
       if (blockAlign == null) return inline;
       if (!options.referenceOnly &&
+          (n.id == null || !_forceFlexLineIds.contains(n.id)) &&
           !_columnRtl(n) &&
           !const {'safe end', 'safe center'}.contains(n['align-content'])) {
         final h = _bb(n, 'height', horizontal: false);
         final minH = parseLen(n['min-height']);
         final autoH = !tightH && (h == null || h.isAuto) && (minH == null || minH.isAuto || minH.isZero);
-        if (autoH) return inline;
+        if (autoH) {
+          if (n.id != null) _emittedPlainFlexIds.add(n.id!);
+          return inline;
+        }
         final t = n.text ?? _inheritedText(n);
         final fits = h == null || !h.isPx || _lineHeightPx(t) <= h.px - (_padding(n) + _border(n)).v + 0.01;
         if (fits && t['text-align'] != 'justify') {
@@ -276,6 +280,7 @@ extension _Flow on Emitter {
             'right' || 'end' || '-webkit-right' => isCenter ? 'Alignment.centerRight' : 'Alignment.bottomRight',
             _ => isCenter ? 'Alignment.centerLeft' : 'Alignment.bottomLeft',
           };
+          if (n.id != null) _emittedPlainFlexIds.add(n.id!);
           return Call(
             'Align',
             named: {
@@ -288,6 +293,7 @@ extension _Flow on Emitter {
         }
       }
       _usesCssBox = true;
+      if (n.id != null) _emittedFlexLineIds.add(n.id!);
       return Call(
         'FlexLine',
         named: {
@@ -300,12 +306,17 @@ extension _Flow on Emitter {
       )..why = _flowWhy[n] == null ? 'a block flow' : 'a block flow: ${_flowWhy[n]}';
     }
     if (kids.any((k) => k is Node && _display(k) == 'inline-block')) stats.gap('inline-block in a block');
-    if (!options.referenceOnly || _allowChecked(n, 'flow', 'C-COL', 'FlexLine', 'Column')) {
-      if (_plainFlow(n, kids, tightW: tightW, tightH: tightH, blockAlign: blockAlign) case final column?) return column;
+    final forcedFlowFlex = n.id != null && _forceFlexLineIds.contains(n.id);
+    if ((!options.referenceOnly || _allowChecked(n, 'flow', 'C-COL', 'FlexLine', 'Column')) && !forcedFlowFlex) {
+      if (_plainFlow(n, kids, tightW: tightW, tightH: tightH, blockAlign: blockAlign) case final column?) {
+        if (n.id != null) _emittedPlainFlexIds.add(n.id!);
+        return column;
+      }
     }
     // Block children, each a cell of a column that stretches them: block
     // flow without margin collapsing.
     _usesCssBox = true;
+    if (n.id != null) _emittedFlexLineIds.add(n.id!);
     final cells = <X>[];
     var run = <Kid>[];
 

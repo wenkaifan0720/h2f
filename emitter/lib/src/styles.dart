@@ -668,7 +668,8 @@ class _StyleSheet {
         if (ctx.isNotEmpty) return _joinCamel(ctx, 'text');
         if (val is Call && val.name == 'TextStyle') {
           final fam = val.named['fontFamily'];
-          final weight = switch ((val.named['fontWeight'] as Lit?)?.code) {
+          final fw = val.named['fontWeight'];
+          final weight = switch (fw is Lit ? fw.code : null) {
             'FontWeight.w300' => 'Light',
             'FontWeight.w500' => 'Medium',
             'FontWeight.w600' => 'Semibold',
@@ -676,7 +677,9 @@ class _StyleSheet {
             'FontWeight.w800' => 'Extrabold',
             _ => '',
           };
-          final italic = (val.named['fontStyle'] as Lit?)?.code == 'FontStyle.italic' ? 'Italic' : '';
+          final italic = val.named['fontStyle'] is Lit && (val.named['fontStyle']! as Lit).code == 'FontStyle.italic'
+              ? 'Italic'
+              : '';
           if (fam is Lit) {
             final words = fam.code
                 .replaceAll(RegExp("['\"]"), '')
@@ -724,7 +727,7 @@ class _StyleSheet {
         return _joinCamel(ctx, 'motion');
       case 'duration':
         if (val is Call && val.name == 'Duration') {
-          final ms = int.tryParse((val.named['milliseconds'] as Lit?)?.code ?? '');
+          final ms = int.tryParse(val.named['milliseconds'] is Lit ? (val.named['milliseconds']! as Lit).code : '');
           if (ms != null) {
             if (ms <= 120) return 'instantDuration';
             if (ms <= 160) return 'quickDuration';

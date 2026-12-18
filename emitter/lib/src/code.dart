@@ -570,6 +570,15 @@ class Pick extends X {
       return '$viewportWidth.bp$typeArg($base, const {${entries.join(', ')}})';
     }
 
+    if (active.length == 2) {
+      final a0 = renderArm(active[0].$1, active[0].$2, active[0].$3);
+      final a1 = renderArm(active[1].$1, active[1].$2, active[1].$3);
+      final bp = tokens.breakpoint(active[1].$1);
+      if (a0 == 'false' && a1 == 'true') return '($viewportWidth >= $bp)';
+      if (a0 == 'true' && a1 == 'false') return '($viewportWidth < $bp)';
+      return '($viewportWidth >= $bp ? $a1 : $a0)';
+    }
+
     var out = renderArm(active.first.$1, active.first.$2, active.first.$3);
     for (final (lo, hi, v) in active.skip(1)) {
       out = '$viewportWidth >= ${tokens.breakpoint(lo)} ? ${renderArm(lo, hi, v)} : $out';
@@ -1560,7 +1569,8 @@ class Tokens {
                 for (final (i, w) in words.indexed)
                   i == 0 ? w.toLowerCase() : w[0].toUpperCase() + w.substring(1).toLowerCase(),
               ].join();
-        final weight = switch ((v.named['fontWeight'] as Lit?)?.code) {
+        final fw = v.named['fontWeight'];
+        final weight = switch (fw is Lit ? fw.code : null) {
           'FontWeight.w100' => 'Thin',
           'FontWeight.w200' => 'ExtraLight',
           'FontWeight.w300' => 'Light',
@@ -1571,7 +1581,9 @@ class Tokens {
           'FontWeight.w900' => 'Black',
           _ => '',
         };
-        final italic = (v.named['fontStyle'] as Lit?)?.code == 'FontStyle.italic' ? 'Italic' : '';
+        final italic = v.named['fontStyle'] is Lit && (v.named['fontStyle']! as Lit).code == 'FontStyle.italic'
+            ? 'Italic'
+            : '';
         if (face == 'text' && size.isEmpty && weight.isEmpty && italic.isEmpty) return null;
         return '$face$size$weight$italic';
     }

@@ -1,0 +1,710 @@
+/// Regression tests for Wave 3 idiomatic responsive merging:
+/// 1. Band-consistent container lowering (`FlexLine` and `Tracks` consensus across
+///    viewport bands, while keeping pure-native `Row` <-> `Column` as `Flex`).
+/// 2. Neutral wrapper unification (`ClipRect(clipBehavior: .none)`,
+///    `LineBox(keepWords: false)` with `softWrap`/assertion guards, and
+///    `StickyBlock` when non-wrapped arms hold no `Sticky`).
+/// 3. Idiomatic 2-arm boolean `Pick` simplification (`(width >= bp)` / `(width < bp)`).
+/// 4. Partial contiguous-arm merging in 3+ band `Pick` while preserving
+///    `_bandCaches`/`_sameId` integrity across state variants (`StateOwner`).
+/// 5. Live `flutter analyze --fatal-infos --fatal-warnings` + `flutter test`
+///    rendering at narrow, mid, and wide viewports.
+library;
+
+import 'dart:io';
+
+import 'package:h2f/h2f.dart';
+import 'package:test/test.dart';
+
+Map<String, dynamic> _el(
+  String tag, {
+  required String id,
+  Map<String, String>? attrs,
+  Map<String, String>? style,
+  Map<String, String>? text,
+  List<Map<String, dynamic>>? ranges,
+  Map<String, dynamic>? states,
+  List<dynamic>? kids,
+}) => {
+  'id': id,
+  'tag': tag,
+  if (attrs != null) 'attrs': attrs,
+  'style': style ?? const {'display': 'block'},
+  if (text != null) 'text': text,
+  if (ranges != null) 'ranges': ranges,
+  if (states != null) 'states': states,
+  if (kids != null) 'children': [for (final k in kids) k is String ? {'text': k} : k],
+};
+
+Page _makePage(
+  Map<String, dynamic> body, {
+  String id = 'wave3_demo',
+  int width = 1280,
+  int height = 900,
+  Map<String, List<String>>? stateIndex,
+}) => Page.fromJson(
+  {
+    'viewport': {'width': width, 'height': height},
+    'fonts': const [],
+    if (stateIndex != null) 'stateIndex': stateIndex,
+    'root': {
+      'id': 'html_root',
+      'tag': 'html',
+      'style': const {'display': 'block'},
+      'children': [body],
+    },
+  },
+  id: id,
+);
+
+String _emit(
+  Page page, {
+  Options options = const Options(plain: true, states: true, foldRepeats: true),
+}) {
+  final tokens = Tokens();
+  final em = Emitter(page, tokens, options: options);
+  em.lower();
+  em.render();
+  tokens.frozen = true;
+  return em.render();
+}
+
+int _occurrences(String haystack, String needle) => needle.allMatches(haystack).length;
+
+void main() {
+  group('Wave 3 idiomatic responsive merging', () {
+    test('band-consistent FlexLine unifies wrapping FlexLine and nowrap Row without duplicating children', () {
+      final body = _el(
+        'body',
+        id: 'b',
+        style: const {'display': 'block', 'margin-top': '0px', 'margin-bottom': '0px', 'margin-left': '0px', 'margin-right': '0px'},
+        kids: [
+          _el(
+            'div',
+            id: 'toolbar',
+            style: const {
+              'display': 'flex',
+              'flex-direction': 'row',
+              'flex-wrap': 'nowrap',
+              'align-items': 'center',
+              'justify-content': 'space-between',
+              'column-gap': '16px',
+              'padding-top': '12px',
+              'padding-bottom': '12px',
+            },
+            ranges: const [
+              {
+                'min': 0,
+                'max': 767,
+                'style': {
+                  'flex-wrap': 'wrap',
+                  'row-gap': '8px',
+                  'column-gap': '8px',
+                  'justify-content': 'space-between',
+                },
+              },
+              {
+                'min': 768,
+                'max': null,
+                'style': {
+                  'flex-wrap': 'nowrap',
+                  'row-gap': '0px',
+                  'column-gap': '16px',
+                  'justify-content': 'space-between',
+                },
+              },
+            ],
+            kids: [
+              _el('div', id: 'c1', style: const {'display': 'block', 'flex-grow': '1', 'flex-shrink': '1', 'flex-basis': '0%', 'padding-left': '8px', 'padding-right': '8px'}, kids: ['Toolbar Alpha']),
+              _el('div', id: 'c2', style: const {'display': 'block', 'padding-left': '8px', 'padding-right': '8px'}, kids: ['Toolbar Beta']),
+              _el('div', id: 'c3', style: const {'display': 'block', 'padding-left': '8px', 'padding-right': '8px'}, kids: ['Toolbar Gamma']),
+            ],
+          ),
+        ],
+      );
+
+      final code = _emit(_makePage(body, id: 'flex_consensus'));
+      expect(_occurrences(code, 'FlexLine('), 1, reason: 'Toolbar should unify into a single FlexLine across bands');
+      expect(_occurrences(code, 'Toolbar Alpha'), 1, reason: 'FlexLine children must not be duplicated across bands');
+      expect(_occurrences(code, 'Toolbar Beta'), 1);
+      expect(_occurrences(code, 'Toolbar Gamma'), 1);
+      expect(code, contains('wrap: ('), reason: 'wrap should be simplified to a clean boolean expression');
+      expect(code, isNot(contains('? true : false')));
+      expect(code, isNot(contains('? false : true')));
+    });
+
+    test('pure native Row <-> Column responsive flex stays native Flex without forcing FlexLine', () {
+      final body = _el(
+        'body',
+        id: 'b',
+        style: const {'display': 'block', 'margin-top': '0px', 'margin-bottom': '0px', 'margin-left': '0px', 'margin-right': '0px'},
+        kids: [
+          _el(
+            'div',
+            id: 'stack_row',
+            style: const {
+              'display': 'flex',
+              'flex-direction': 'row',
+              'align-items': 'center',
+              'column-gap': '12px',
+              'row-gap': '12px',
+            },
+            ranges: const [
+              {
+                'min': 0,
+                'max': 767,
+                'style': {'flex-direction': 'column', 'align-items': 'flex-start'},
+              },
+              {
+                'min': 768,
+                'max': null,
+                'style': {'flex-direction': 'row', 'align-items': 'center'},
+              },
+            ],
+            kids: [
+              _el('div', id: 'n1', style: const {'display': 'block'}, kids: ['Native One']),
+              _el('div', id: 'n2', style: const {'display': 'block'}, kids: ['Native Two']),
+            ],
+          ),
+        ],
+      );
+
+      final code = _emit(_makePage(body, id: 'native_flex'));
+      expect(code, contains('Flex('));
+      expect(code, isNot(contains('FlexLine(')));
+      expect(_occurrences(code, 'Native One'), 1);
+      expect(_occurrences(code, 'Native Two'), 1);
+    });
+
+    test('band-consistent Tracks unifies 1-col Column and multi-col spanned Tracks without duplicating children', () {
+      final body = _el(
+        'body',
+        id: 'b',
+        style: const {'display': 'block', 'margin-top': '0px', 'margin-bottom': '0px', 'margin-left': '0px', 'margin-right': '0px'},
+        kids: [
+          _el(
+            'div',
+            id: 'grid_box',
+            style: const {
+              'display': 'grid',
+              'grid-template-columns': '1fr 1fr 1fr',
+              'column-gap': '16px',
+              'row-gap': '16px',
+            },
+            ranges: const [
+              {
+                'min': 0,
+                'max': 767,
+                'style': {'grid-template-columns': '1fr'},
+              },
+              {
+                'min': 768,
+                'max': null,
+                'style': {'grid-template-columns': '1fr 1fr 1fr'},
+              },
+            ],
+            kids: [
+              _el(
+                'div',
+                id: 'g1',
+                style: const {'display': 'block', 'grid-column-start': 'span 2', 'padding-top': '10px'},
+                ranges: const [
+                  {'min': 0, 'max': 767, 'style': {'grid-column-start': 'auto'}},
+                  {'min': 768, 'max': null, 'style': {'grid-column-start': 'span 2'}},
+                ],
+                kids: ['Grid Feature Card'],
+              ),
+              _el('div', id: 'g2', style: const {'display': 'block', 'padding-top': '10px'}, kids: ['Grid Side Card']),
+            ],
+          ),
+        ],
+      );
+
+      final code = _emit(_makePage(body, id: 'grid_consensus'));
+      expect(_occurrences(code, 'Tracks('), 1, reason: 'Grid should unify into a single Tracks across bands');
+      expect(_occurrences(code, 'Grid Feature Card'), 1, reason: 'Grid children must not be duplicated across bands');
+      expect(_occurrences(code, 'Grid Side Card'), 1);
+    });
+
+    test('LineBox neutral wrapper unifies wrapping text with clean boolean props and skips softWrap: false', () {
+      final body = _el(
+        'body',
+        id: 'b',
+        style: const {'display': 'block', 'margin-top': '0px', 'margin-bottom': '0px', 'margin-left': '0px', 'margin-right': '0px'},
+        kids: [
+          // 1. Wrapping text: LineBox (lineHeight 22.5px + keepWords true) at <768, plain Text (break-word) at >=768
+          _el(
+            'p',
+            id: 'p_wrap',
+            style: const {
+              'display': 'block',
+              'width': '240px',
+            },
+            text: const {
+              'font-size': '15px',
+              'color': 'rgb(15, 23, 42)',
+              'overflow-wrap': 'break-word',
+              'line-height': 'normal',
+            },
+            ranges: const [
+              {
+                'min': 0,
+                'max': 767,
+                'text': {'overflow-wrap': 'normal', 'line-height': '22.5px'},
+              },
+              {
+                'min': 768,
+                'max': null,
+                'text': {'overflow-wrap': 'break-word', 'line-height': 'normal'},
+              },
+            ],
+            kids: ['Unified wrapping paragraph text'],
+          ),
+          // 2. overflow-wrap: anywhere at <768 vs break-word at >=768 inside flex
+          //    -> LineBox(keepWords: false, anywhere: (width < 768))
+          _el(
+            'div',
+            id: 'any_flex',
+            style: const {'display': 'flex', 'flex-direction': 'row', 'width': '240px'},
+            kids: [
+              _el(
+                'p',
+                id: 'p_any',
+                style: const {
+                  'display': 'block',
+                  'flex-grow': '1',
+                  'flex-shrink': '1',
+                  'flex-basis': '0%',
+                },
+                text: const {
+                  'font-size': '14px',
+                  'color': 'rgb(15, 23, 42)',
+                  'overflow-wrap': 'break-word',
+                  'line-height': 'normal',
+                },
+                ranges: const [
+                  {
+                    'min': 0,
+                    'max': 767,
+                    'text': {'overflow-wrap': 'anywhere'},
+                  },
+                  {
+                    'min': 768,
+                    'max': null,
+                    'text': {'overflow-wrap': 'break-word'},
+                  },
+                ],
+                kids: ['supercalifragilistic_unbreakable_identifier'],
+              ),
+            ],
+          ),
+          // 3. Negative guard: softWrap: false (white-space: nowrap) at >=768 vs wrapping LineBox at <768
+          _el(
+            'p',
+            id: 'p_nowrap',
+            style: const {
+              'display': 'block',
+              'width': '240px',
+            },
+            text: const {
+              'font-size': '14px',
+              'color': 'rgb(15, 23, 42)',
+              'white-space': 'nowrap',
+              'overflow-wrap': 'normal',
+            },
+            ranges: const [
+              {
+                'min': 0,
+                'max': 767,
+                'text': {'white-space': 'normal', 'line-height': '22.5px'},
+              },
+              {
+                'min': 768,
+                'max': null,
+                'text': {'white-space': 'nowrap', 'line-height': 'normal'},
+              },
+            ],
+            kids: ['Nowrap guarded heading'],
+          ),
+        ],
+      );
+
+      final code = _emit(_makePage(body, id: 'linebox_neutral'));
+      expect(_occurrences(code, 'Unified wrapping paragraph text'), 1);
+      expect(_occurrences(code, 'supercalifragilistic_unbreakable_identifier'), 1);
+      expect(code, contains('keepWords: false'));
+      expect(code, contains('anywhere: ('));
+      expect(code, isNot(contains('? true : false')));
+      expect(code, isNot(contains('? false : true')));
+      // `p_nowrap` has `softWrap: false` in the wide band, so it must NOT wrap
+      // `softWrap: false` inside a neutral `LineBox`.
+      expect(_occurrences(code, 'Nowrap guarded heading'), 2);
+    });
+
+    test('ClipRect neutral wrapper merges overflow: hidden and overflow: visible via Clip.none', () {
+      final body = _el(
+        'body',
+        id: 'b',
+        style: const {'display': 'block', 'margin-top': '0px', 'margin-bottom': '0px', 'margin-left': '0px', 'margin-right': '0px'},
+        kids: [
+          _el(
+            'div',
+            id: 'clip_box',
+            style: const {
+              'display': 'block',
+              'overflow-x': 'visible',
+              'overflow-y': 'visible',
+              'padding-top': '12px',
+              'padding-bottom': '12px',
+            },
+            ranges: const [
+              {
+                'min': 0,
+                'max': 767,
+                'style': {'overflow-x': 'hidden', 'overflow-y': 'hidden'},
+              },
+              {
+                'min': 768,
+                'max': null,
+                'style': {'overflow-x': 'visible', 'overflow-y': 'visible'},
+              },
+            ],
+            kids: [
+              _el('div', id: 'clip_child', style: const {'display': 'block'}, kids: ['Single Clipped Content']),
+            ],
+          ),
+        ],
+      );
+
+      final code = _emit(_makePage(body, id: 'cliprect_neutral'));
+      expect(code, contains('ClipRect('));
+      expect(code, contains('clipBehavior:'));
+      expect(code, contains('.none'));
+      expect(_occurrences(code, 'Single Clipped Content'), 1);
+    });
+
+    test('StickyBlock neutral wrapper merges responsive sticky container without duplicating subtree', () {
+      final body = _el(
+        'body',
+        id: 'b',
+        style: const {'display': 'block', 'margin-top': '0px', 'margin-bottom': '0px', 'margin-left': '0px', 'margin-right': '0px'},
+        kids: [
+          _el(
+            'div',
+            id: 'sticky_parent',
+            style: const {'display': 'block', 'padding-top': '12px', 'padding-bottom': '12px'},
+            kids: [
+              _el(
+                'div',
+                id: 'sticky_rail',
+                style: const {'display': 'block', 'position': 'sticky', 'top': '16px'},
+                ranges: const [
+                  {'min': 0, 'max': 767, 'style': {'position': 'static', 'top': 'auto'}},
+                  {'min': 768, 'max': null, 'style': {'position': 'sticky', 'top': '16px'}},
+                ],
+                kids: [
+                  _el('div', id: 'rail_body', style: const {'display': 'block'}, kids: ['Sticky Rail Item']),
+                ],
+              ),
+              _el('div', id: 'main_copy', style: const {'display': 'block'}, kids: ['Main Body Copy']),
+            ],
+          ),
+        ],
+      );
+
+      final code = _emit(_makePage(body, id: 'sticky_neutral'));
+      expect(code, contains('StickyBlock('));
+      expect(_occurrences(code, 'Main Body Copy'), 1);
+    });
+
+    test('3+ band partial contiguous merge preserves _bandCaches/_sameId and StateOwner focus states', () {
+      // Exact regression shape for dev_08 / held_02:
+      // 3 bands [0, 600, 960] where band 0 has a distinct outer widget while
+      // bands 600 and 960 share a mergeable container with a `:focus-visible`
+      // interactive button inside.
+      final body = _el(
+        'body',
+        id: 'b',
+        style: const {'display': 'block', 'margin-top': '0px', 'margin-bottom': '0px', 'margin-left': '0px', 'margin-right': '0px'},
+        kids: [
+          _el(
+            'div',
+            id: 'panel',
+            style: const {
+              'display': 'flex',
+              'flex-direction': 'row',
+              'column-gap': '20px',
+              'padding-top': '16px',
+              'padding-bottom': '16px',
+            },
+            ranges: const [
+              {
+                'min': 0,
+                'max': 599,
+                'style': {
+                  'display': 'grid',
+                  'grid-template-columns': '1fr 1fr',
+                  'column-gap': '8px',
+                  'padding-top': '8px',
+                  'padding-bottom': '8px',
+                },
+              },
+              {
+                'min': 600,
+                'max': 959,
+                'style': {
+                  'display': 'flex',
+                  'flex-direction': 'row',
+                  'column-gap': '12px',
+                  'padding-top': '12px',
+                  'padding-bottom': '12px',
+                },
+              },
+              {
+                'min': 960,
+                'max': null,
+                'style': {
+                  'display': 'flex',
+                  'flex-direction': 'row',
+                  'column-gap': '20px',
+                  'padding-top': '16px',
+                  'padding-bottom': '16px',
+                },
+              },
+            ],
+            kids: [
+              _el(
+                'button',
+                id: 'action_btn',
+                style: const {
+                  'display': 'flex',
+                  'align-items': 'center',
+                  'cursor': 'pointer',
+                  'padding-left': '14px',
+                  'padding-right': '14px',
+                  'padding-top': '8px',
+                  'padding-bottom': '8px',
+                  'background-color': 'rgb(37, 99, 235)',
+                },
+                ranges: const [
+                  {'min': 0, 'max': 599, 'style': {'padding-left': '8px', 'padding-right': '8px'}},
+                  {'min': 600, 'max': 959, 'style': {'padding-left': '10px', 'padding-right': '10px'}},
+                  {'min': 960, 'max': null, 'style': {'padding-left': '14px', 'padding-right': '14px'}},
+                ],
+                states: const {
+                  'action_btn:focus-visible': {
+                    'style': {'outline-color': 'rgb(59, 130, 246)', 'outline-style': 'solid', 'outline-width': '2px'},
+                  },
+                },
+                text: const {'font-size': '14px', 'color': 'rgb(255, 255, 255)'},
+                kids: ['Resolve Thread'],
+              ),
+              _el('div', id: 'meta_lbl', style: const {'display': 'block'}, kids: ['Panel Meta']),
+            ],
+          ),
+        ],
+      );
+
+      final page = _makePage(
+        body,
+        id: 'partial_band_state',
+        stateIndex: const {'action_btn:focus-visible': ['action_btn']},
+      );
+      final code = _emit(page);
+      expect(code, contains('Resolve Thread'));
+      // Must never emit degenerate self-equal Pick arms from corrupted `_sameId`.
+      expect(code, isNot(contains('? () {} : () {}')));
+      // Bands 600 and 960 must merge their Row into one arm with spacing ternary.
+      expect(code, contains('spacing: ('));
+    });
+
+    test('live Flutter analyze + widget test at 390, 700, and 1024 widths', () {
+      final body = _el(
+        'body',
+        id: 'b',
+        style: const {'display': 'block', 'margin-top': '0px', 'margin-bottom': '0px', 'margin-left': '0px', 'margin-right': '0px'},
+        kids: [
+          // 1. FlexLine consensus
+          _el(
+            'div',
+            id: 'bar',
+            style: const {
+              'display': 'flex',
+              'flex-direction': 'row',
+              'flex-wrap': 'nowrap',
+              'justify-content': 'space-between',
+              'column-gap': '16px',
+            },
+            ranges: const [
+              {'min': 0, 'max': 767, 'style': {'flex-wrap': 'wrap', 'row-gap': '8px', 'column-gap': '8px'}},
+              {'min': 768, 'max': null, 'style': {'flex-wrap': 'nowrap', 'row-gap': '0px', 'column-gap': '16px'}},
+            ],
+            kids: [
+              _el('div', id: 'b1', style: const {'display': 'block', 'flex-grow': '1', 'flex-shrink': '1', 'flex-basis': '0%'}, kids: ['Item A']),
+              _el('div', id: 'b2', style: const {'display': 'block'}, kids: ['Item B']),
+            ],
+          ),
+          // 2. Tracks consensus
+          _el(
+            'div',
+            id: 'grid',
+            style: const {'display': 'grid', 'grid-template-columns': '1fr 1fr', 'column-gap': '12px', 'row-gap': '12px'},
+            ranges: const [
+              {'min': 0, 'max': 767, 'style': {'grid-template-columns': '1fr'}},
+              {'min': 768, 'max': null, 'style': {'grid-template-columns': '1fr 1fr'}},
+            ],
+            kids: [
+              _el(
+                'div',
+                id: 'gc1',
+                style: const {'display': 'block', 'grid-column-start': 'span 2'},
+                ranges: const [
+                  {'min': 0, 'max': 767, 'style': {'grid-column-start': 'auto'}},
+                  {'min': 768, 'max': null, 'style': {'grid-column-start': 'span 2'}},
+                ],
+                kids: ['Grid Wide'],
+              ),
+              _el('div', id: 'gc2', style: const {'display': 'block'}, kids: ['Grid Small']),
+            ],
+          ),
+          // 3. LineBox keepWords + anywhere + ClipRect neutral wrappers
+          _el(
+            'div',
+            id: 'card',
+            style: const {'display': 'block', 'overflow-x': 'visible', 'overflow-y': 'visible'},
+            ranges: const [
+              {'min': 0, 'max': 767, 'style': {'overflow-x': 'hidden', 'overflow-y': 'hidden'}},
+              {'min': 768, 'max': null, 'style': {'overflow-x': 'visible', 'overflow-y': 'visible'}},
+            ],
+            kids: [
+              _el(
+                'p',
+                id: 'lb1',
+                style: const {'display': 'block', 'width': '220px'},
+                text: const {'font-size': '14px', 'color': 'rgb(15, 23, 42)', 'overflow-wrap': 'break-word', 'line-height': 'normal'},
+                ranges: const [
+                  {'min': 0, 'max': 767, 'text': {'overflow-wrap': 'normal', 'line-height': '21.5px'}},
+                  {'min': 768, 'max': null, 'text': {'overflow-wrap': 'break-word', 'line-height': 'normal'}},
+                ],
+                kids: ['LineBox keepWords copy'],
+              ),
+              _el(
+                'div',
+                id: 'lb2_row',
+                style: const {'display': 'flex', 'flex-direction': 'row', 'width': '220px'},
+                kids: [
+                  _el(
+                    'p',
+                    id: 'lb2',
+                    style: const {'display': 'block', 'flex-grow': '1', 'flex-shrink': '1', 'flex-basis': '0%'},
+                    text: const {'font-size': '14px', 'color': 'rgb(15, 23, 42)', 'overflow-wrap': 'break-word', 'line-height': 'normal'},
+                    ranges: const [
+                      {'min': 0, 'max': 767, 'text': {'overflow-wrap': 'anywhere'}},
+                      {'min': 768, 'max': null, 'text': {'overflow-wrap': 'break-word'}},
+                    ],
+                    kids: ['supercalifragilistic_anywhere_live_token'],
+                  ),
+                ],
+              ),
+            ],
+          ),
+          // 4. 3-band partial merge with :focus-visible StateOwner
+          _el(
+            'div',
+            id: 'tri',
+            style: const {'display': 'flex', 'flex-direction': 'row', 'column-gap': '18px'},
+            ranges: const [
+              {'min': 0, 'max': 599, 'style': {'display': 'grid', 'grid-template-columns': '1fr 1fr', 'column-gap': '6px'}},
+              {'min': 600, 'max': 959, 'style': {'display': 'flex', 'flex-direction': 'row', 'column-gap': '10px'}},
+              {'min': 960, 'max': null, 'style': {'display': 'flex', 'flex-direction': 'row', 'column-gap': '18px'}},
+            ],
+            kids: [
+              _el(
+                'button',
+                id: 'tri_btn',
+                style: const {'display': 'flex', 'cursor': 'pointer', 'background-color': 'rgb(15, 23, 42)'},
+                states: const {
+                  'tri_btn:focus-visible': {
+                    'style': {'outline-color': 'rgb(59, 130, 246)', 'outline-style': 'solid', 'outline-width': '2px'},
+                  },
+                },
+                text: const {'font-size': '14px', 'color': 'rgb(255, 255, 255)'},
+                kids: ['Submit'],
+              ),
+              _el('div', id: 'tri_note', style: const {'display': 'block'}, kids: ['Note']),
+            ],
+          ),
+        ],
+      );
+
+      final tmp = Directory.systemTemp.createTempSync('h2f_wave3_live_');
+      try {
+        final page = _makePage(
+          body,
+          id: 'wave3_live',
+          stateIndex: const {'tri_btn:focus-visible': ['tri_btn']},
+        );
+        writePackage(
+          [page],
+          tmp.path,
+          name: 'h2f_wave3_live',
+          options: const Options(plain: true, states: true, foldRepeats: true, splitStyles: true),
+        );
+
+        final getRes = Process.runSync('flutter', ['pub', 'get'], workingDirectory: tmp.path);
+        expect(getRes.exitCode, 0, reason: 'flutter pub get failed:\n${getRes.stdout}\n${getRes.stderr}');
+
+        final analyzeRes = Process.runSync(
+          'flutter',
+          ['analyze', '--fatal-infos', '--fatal-warnings'],
+          workingDirectory: tmp.path,
+        );
+        expect(analyzeRes.exitCode, 0, reason: 'flutter analyze failed:\n${analyzeRes.stdout}\n${analyzeRes.stderr}');
+
+        File('${tmp.path}/test/wave3_runtime_test.dart')
+          ..createSync(recursive: true)
+          ..writeAsStringSync('''
+import 'package:flutter/widgets.dart';
+import 'package:flutter_test/flutter_test.dart';
+import 'package:h2f_wave3_live/h2f_wave3_live.dart';
+
+void main() {
+  for (final w in const [390.0, 700.0, 1024.0]) {
+    testWidgets('renders cleanly at width \$w', (tester) async {
+      tester.view.devicePixelRatio = 1.0;
+      tester.view.physicalSize = Size(w, 800);
+      addTearDown(tester.view.reset);
+
+      await tester.pumpWidget(
+        const Directionality(
+          textDirection: TextDirection.ltr,
+          child: Wave3Live(),
+        ),
+      );
+      await tester.pump();
+      expect(tester.takeException(), isNull);
+      expect(find.text('Item A'), findsOneWidget);
+      expect(find.text('Grid Wide'), findsOneWidget);
+      expect(find.text('LineBox keepWords copy'), findsOneWidget);
+      expect(find.text('supercalifragilistic_anywhere_live_token'), findsOneWidget);
+      expect(find.text('Submit'), findsOneWidget);
+    });
+  }
+}
+''');
+
+        // Match package name written in pubspec.yaml.
+        final pubName = RegExp(r'^name:\s*(\S+)', multiLine: true)
+            .firstMatch(File('${tmp.path}/pubspec.yaml').readAsStringSync())!
+            .group(1)!;
+        final testFile = File('${tmp.path}/test/wave3_runtime_test.dart');
+        testFile.writeAsStringSync(testFile.readAsStringSync().replaceAll('h2f_wave3_live', pubName));
+
+        final testRes = Process.runSync('flutter', ['test', 'test/wave3_runtime_test.dart'], workingDirectory: tmp.path);
+        expect(testRes.exitCode, 0, reason: 'flutter test failed:\n${testRes.stdout}\n${testRes.stderr}');
+      } finally {
+        if (tmp.existsSync()) tmp.deleteSync(recursive: true);
+      }
+    });
+  });
+}
