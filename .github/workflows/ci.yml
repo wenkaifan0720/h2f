@@ -34,6 +34,7 @@ jobs:
           dart test
           test/ir_v3_test.dart
           test/pure_ui_jsx_test.dart
+          test/jsx_compact_wave2_test.dart
           test/control_runtime_test.dart
           test/plain_column_test.dart
           test/plain_grid_test.dart

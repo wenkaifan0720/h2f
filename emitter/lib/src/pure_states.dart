@@ -3713,6 +3713,8 @@ extension _PureStates on Emitter {
             if (d.subst[x] case final mapped?) {
               if (mapped is Param) {
                 usedParams.add(mapped.name);
+                final dot = mapped.name.indexOf('.');
+                if (dot > 0) usedParams.add(mapped.name.substring(0, dot));
               } else {
                 scanUsed(mapped);
               }

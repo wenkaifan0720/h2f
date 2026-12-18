@@ -32,6 +32,7 @@ ParameterSchema _parameter(String name, String type, String role) {
     'double' || 'int' || 'num' => 'number',
     'IconData' => 'icon',
     'VoidCallback' => 'action',
+    final t when t.startsWith('({') && (r == 'tone' || t.contains('Color')) => 'color',
     _ when r.contains('svg') || r.contains('glyph') => 'glyph',
     _ when r.contains('picture') || r == 'image' => 'picture',
     _ when r.contains('icon') => 'icon',
@@ -41,11 +42,12 @@ ParameterSchema _parameter(String name, String type, String role) {
   return ParameterSchema(name: name, dartType: type, semanticRole: semantic);
 }
 
-bool _hasColor(X? root) {
+bool _hasColor(X? root, [Map<String, RecordX> toneMap = const {}]) {
   final seen = Set<X>.identity();
   bool visit(X x) {
     if (!seen.add(x)) return false;
     if (x is Tok) return x.kind == 'c' || visit(x.value);
+    if (x is Lit && toneMap[x.code] != null) return visit(toneMap[x.code]!);
     if (x is Call && (x.name == 'Color' || x.name == paletteColorCall)) return true;
     return Emitter._kids(x).any(visit);
   }
@@ -55,18 +57,22 @@ bool _hasColor(X? root) {
 
 // Read typed scalar leaves before the record printer inserts declarations,
 // qualification, escaping of identifiers, and const contexts.
-Object? _rowValue(X value, Map<String, String> glyphKeys) {
-  if (value is Tok) return _rowValue(value.value, glyphKeys);
+Object? _rowValue(X value, Map<String, String> glyphKeys, [Map<String, RecordX> toneMap = const {}]) {
+  if (value is Tok) return _rowValue(value.value, glyphKeys, toneMap);
+  if (value is RecordX) {
+    return {for (final (k, v) in value.fields) k: _rowValue(v, glyphKeys, toneMap)};
+  }
   if (value is Call) {
-    if (value.name == 'Color') return _rowValue(value.pos.single, glyphKeys);
+    if (value.name == 'Color') return _rowValue(value.pos.single, glyphKeys, toneMap);
     return {
       'kind': value.name,
-      'values': [for (final v in value.pos) _rowValue(v, glyphKeys)],
-      for (final e in value.named.entries) e.key: _rowValue(e.value, glyphKeys),
+      'values': [for (final v in value.pos) _rowValue(v, glyphKeys, toneMap)],
+      for (final e in value.named.entries) e.key: _rowValue(e.value, glyphKeys, toneMap),
     };
   }
   if (value is Lit) {
     final code = value.code;
+    if (toneMap[code] case final toneRec?) return _rowValue(toneRec, glyphKeys, toneMap);
     if (glyphKeys[code] case final key?) return key;
     if (value.stringValue != null) return value.stringValue;
     return switch (code) {
@@ -76,7 +82,7 @@ Object? _rowValue(X value, Map<String, String> glyphKeys) {
       _ => int.tryParse(code) ?? double.tryParse(code) ?? code,
     };
   }
-  if (value is ListX) return [for (final item in value.items) _rowValue(item, glyphKeys)];
+  if (value is ListX) return [for (final item in value.items) _rowValue(item, glyphKeys, toneMap)];
   return null;
 }
 
@@ -398,7 +404,8 @@ EmittedManifest collectManifest(
         declare(module, name, 'helper', constant: true);
       }
     }
-    declare(module, e.screenClass, 'component', context: true, color: _hasColor(e._tree));
+    final toneMap = {for (final (nm, rec) in e._toneDecls) nm: rec};
+    declare(module, e.screenClass, 'component', context: true, color: _hasColor(e._tree, toneMap));
     final promoted = components?.promotedFor(sid) ?? const <String, PromotedComponentRef>{};
     for (final helper in e._screenHelpers) {
       declare(
@@ -415,7 +422,7 @@ EmittedManifest collectManifest(
       if (public == null) {
         final file = e._declarationModules[d.name];
         if (file == null) continue;
-        declare(file, d.name, 'helper', context: true, color: _hasColor(d.body));
+        declare(file, d.name, 'helper', context: true, color: _hasColor(d.body, toneMap));
       } else {
         final src = bindings.putIfAbsent(
           public,
@@ -442,6 +449,11 @@ EmittedManifest collectManifest(
       (componentUses[b.key] ??= {})[sid] = b.value;
     }
     final svgKeys = {for (final svg in e._svgs.entries) svg.value: glyphKey(svg.key)};
+    for (final (nm, rec) in e._toneDecls) {
+      final toneModule = e._declarationModules[nm];
+      if (toneModule == null) continue;
+      declare(toneModule, nm, 'helper', constant: true, color: _hasColor(rec, toneMap));
+    }
     for (final data in e._dataDecls) {
       final dataModule = e._declarationModules[data.name];
       if (dataModule == null) continue;
@@ -450,8 +462,8 @@ EmittedManifest collectManifest(
       for (final row in data.items) {
         rows.add(
           row is RecordX
-              ? {for (final (key, val) in row.fields) key: _rowValue(val, svgKeys)}
-              : {fields.first.$1: _rowValue(row, svgKeys)},
+              ? {for (final (key, val) in row.fields) key: _rowValue(val, svgKeys, toneMap)}
+              : {fields.first.$1: _rowValue(row, svgKeys, toneMap)},
         );
       }
       final names = rows.first.keys.toSet();
@@ -468,7 +480,7 @@ EmittedManifest collectManifest(
           controlTags: {for (final node in data.sources) ...node.controlTags},
         ),
       );
-      declare(dataModule, data.name, 'record_table', constant: true, color: data.items.any(_hasColor));
+      declare(dataModule, data.name, 'record_table', constant: true, color: data.items.any((x) => _hasColor(x, toneMap)));
     }
     final seenIcons = <String>{}, seenPictures = <String>{}, seenGlyphs = <String>{};
     void font(Map<String, String> props) {

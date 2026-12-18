@@ -6035,7 +6035,12 @@ extension _LocalStatefulWidgets on Emitter {
           // Only drop param if no other live owner key maps to it AND no live subst/Param uses it.
           final stillMapped = d.owners.values.contains(pn) ||
               liveParams.contains(pn) ||
-              d.subst.entries.any((e) => liveNodes.contains(e.key) && e.value is Param && (e.value as Param).name == pn);
+              d.subst.entries.any(
+                (e) =>
+                    liveNodes.contains(e.key) &&
+                    e.value is Param &&
+                    ((e.value as Param).name == pn || (e.value as Param).name.startsWith('$pn.')),
+              );
           if (!stillMapped) deadParams.add(pn);
         }
         if (deadParams.isEmpty) continue;

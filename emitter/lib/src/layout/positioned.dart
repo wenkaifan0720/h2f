@@ -378,8 +378,40 @@ extension _Positioned on Emitter {
 
       X? shareSizeX(Len? l, String? rawExpr, String of, {required bool isConst}) {
         if (rawExpr == null) return null;
-        if (l != null && l.keyword == null && l.share != null && rawExpr == _shareOf(l, of)) {
-          return _sharePlusX(l.share!, l.px, of);
+        if (l != null && l.keyword == null && l.share != null && !l.viewport) {
+          final base = _shareOf(l, of);
+          if (rawExpr == base) return _sharePlusX(l.share!, l.px, of);
+          if (l.share != 0 && l.share != 1) {
+            var parens = 0;
+            while (parens < rawExpr.length && rawExpr[parens] == '(') {
+              parens++;
+            }
+            final afterBase = parens + base.length;
+            if (parens > 0 && rawExpr.startsWith(base, parens) && afterBase < rawExpr.length && rawExpr[afterBase] == ')') {
+              X expr = Call('', pos: [_sharePlusX(l.share!, l.px, of)], ctorConst: false);
+              var segStart = afterBase + 1;
+              var depth = parens - 1;
+              for (var idx = segStart; idx < rawExpr.length && depth > 0; idx++) {
+                final ch = rawExpr[idx];
+                if (ch == '(') {
+                  depth++;
+                } else if (ch == ')') {
+                  depth--;
+                  if (depth < parens - 1) {
+                    final seg = rawExpr.substring(segStart, idx);
+                    if (seg.isNotEmpty) expr = Then(expr, seg);
+                    expr = Call('', pos: [expr], ctorConst: false);
+                    segStart = idx + 1;
+                    parens--;
+                  }
+                }
+              }
+              if (depth == 0) {
+                final tail = rawExpr.substring(segStart);
+                return tail.isEmpty ? expr : Then(expr, tail);
+              }
+            }
+          }
         }
         return Lit(rawExpr, k: isConst);
       }

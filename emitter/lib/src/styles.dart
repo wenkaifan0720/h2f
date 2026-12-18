@@ -209,7 +209,10 @@ class SharedStyleSheet {
       ...rawConsts,
       ...baseDecls,
       ...factoredFns,
-      for (final MapEntry(key: rawSvg, value: name) in _promotedSvgs.entries) 'const $name = ${_raw(rawSvg)};',
+      ..._StyleSheet._factorSvgTemplates(
+        [for (final MapEntry(key: rawSvg, value: name) in _promotedSvgs.entries) (name, rawSvg)],
+        _taken,
+      ),
     ];
     final joined = bodyParts.join('\n');
     final usesMath = joined.contains('math.min<double>(') || joined.contains('math.max<double>(');
@@ -316,11 +319,12 @@ class _StyleSheet {
     ScreenVars.inStylesFile = true;
 
     void consider(X val, String kind, Map<X, X>? subst, Map<String, String>? owners) {
+      if (subst != null && subst.containsKey(val)) return;
       final unwrapped = _unwrapTok(val);
       if (unwrapped is! Call || !unwrapped.k) return;
       if (kind == 'padding' && !unwrapped.name.startsWith('EdgeInsets.')) return;
       if (kind == 'radius' && !unwrapped.name.startsWith('BorderRadius.')) return;
-      if (!_isClosed(unwrapped, subst, owners)) return;
+      if (!_isClosed(val, subst, owners)) return;
       final code = unwrapped.render(true);
       if (code.length < 22) return;
       counts[code] = (counts[code] ?? 0) + 1;
@@ -1131,9 +1135,10 @@ class _StyleSheet {
     Map<String, String>? renames,
     bool insideStyles,
   ) {
+    if (subst != null && subst.containsKey(val)) return val;
     final unwrapped = _unwrapTok(val);
     if (unwrapped.k &&
-        _isClosed(unwrapped, subst, owners, renames: renames) &&
+        _isClosed(val, subst, owners, renames: renames) &&
         !_isTrivialStyle(unwrapped) &&
         unwrapped is Call) {
       final kind = switch (unwrapped.name) {
@@ -1974,6 +1979,287 @@ class _StyleSheet {
     return (baseDecls, outFns);
   }
 
+  /// Splits [markup] into alternating static chunks and quoted XML attribute
+  /// values inside opening tags: `chunks[0] + vals[0] + ... + chunks[n] == markup`.
+  static (List<String> chunks, List<String> vals) _splitSvgAttrSlots(String markup) {
+    final chunks = <String>[];
+    final vals = <String>[];
+    final n = markup.length;
+    var chunkStart = 0;
+    var i = 0;
+    while (i < n) {
+      final lt = markup.indexOf('<', i);
+      if (lt < 0) break;
+      if (markup.startsWith('<!--', lt)) {
+        final end = markup.indexOf('-->', lt + 4);
+        if (end < 0) return ([markup], const []);
+        i = end + 3;
+        continue;
+      }
+      if (markup.startsWith('<![CDATA[', lt)) {
+        final end = markup.indexOf(']]>', lt + 9);
+        if (end < 0) return ([markup], const []);
+        i = end + 3;
+        continue;
+      }
+      if (lt + 1 >= n) return ([markup], const []);
+      final c1 = markup.codeUnitAt(lt + 1);
+      // Skip closing tags `</...>` and directives `<!...>`, `<?...>`.
+      if (c1 == 0x2F || c1 == 0x21 || c1 == 0x3F) {
+        final gt = markup.indexOf('>', lt + 2);
+        if (gt < 0) return ([markup], const []);
+        i = gt + 1;
+        continue;
+      }
+      // Opening tag: advance past tag name.
+      var p = lt + 1;
+      while (p < n) {
+        final cu = markup.codeUnitAt(p);
+        if (cu == 0x20 || cu == 0x09 || cu == 0x0A || cu == 0x0D || cu == 0x3E || cu == 0x2F) break;
+        p++;
+      }
+      while (p < n) {
+        while (p < n) {
+          final cu = markup.codeUnitAt(p);
+          if (cu != 0x20 && cu != 0x09 && cu != 0x0A && cu != 0x0D) break;
+          p++;
+        }
+        if (p >= n) return ([markup], const []);
+        final cu = markup.codeUnitAt(p);
+        if (cu == 0x3E) {
+          p++;
+          break;
+        }
+        if (cu == 0x2F && p + 1 < n && markup.codeUnitAt(p + 1) == 0x3E) {
+          p += 2;
+          break;
+        }
+        // Attribute name.
+        final nameStart = p;
+        while (p < n) {
+          final ch = markup.codeUnitAt(p);
+          if (ch == 0x3D || ch == 0x20 || ch == 0x09 || ch == 0x0A || ch == 0x0D || ch == 0x3E || ch == 0x2F) break;
+          p++;
+        }
+        if (p == nameStart) return ([markup], const []);
+        while (p < n && (markup.codeUnitAt(p) == 0x20 || markup.codeUnitAt(p) == 0x09 || markup.codeUnitAt(p) == 0x0A || markup.codeUnitAt(p) == 0x0D)) {
+          p++;
+        }
+        if (p >= n || markup.codeUnitAt(p) != 0x3D) continue; // Boolean attr
+        p++; // '='
+        while (p < n && (markup.codeUnitAt(p) == 0x20 || markup.codeUnitAt(p) == 0x09 || markup.codeUnitAt(p) == 0x0A || markup.codeUnitAt(p) == 0x0D)) {
+          p++;
+        }
+        if (p >= n) return ([markup], const []);
+        final quote = markup.codeUnitAt(p);
+        if (quote != 0x22 && quote != 0x27) return ([markup], const []);
+        final valStart = p + 1;
+        final valEnd = markup.indexOf(quote == 0x22 ? '"' : "'", valStart);
+        if (valEnd < 0) return ([markup], const []);
+        chunks.add(markup.substring(chunkStart, valStart));
+        vals.add(markup.substring(valStart, valEnd));
+        chunkStart = valEnd;
+        p = valEnd + 1;
+      }
+      i = p;
+    }
+    chunks.add(markup.substring(chunkStart));
+    return (chunks, vals);
+  }
+
+  static String _escapeDartSingleQuoted(String s) {
+    final buf = StringBuffer();
+    for (var i = 0; i < s.length; i++) {
+      final ch = s[i];
+      switch (ch) {
+        case r'\':
+          buf.write(r'\\');
+        case "'":
+          buf.write(r"\'");
+        case r'$':
+          buf.write(r'\$');
+        case '\n':
+          buf.write(r'\n');
+        case '\r':
+          buf.write(r'\r');
+        case '\t':
+          buf.write(r'\t');
+        default:
+          buf.write(ch);
+      }
+    }
+    return buf.toString();
+  }
+
+  /// Factors groups of `>= 2` SVG constants sharing an identical XML tag and
+  /// attribute skeleton into shared private `const _svgChunk*` pieces plus
+  /// compile-time `const` interpolated string constants. Every exported SVG
+  /// constant remains `const String` and evaluates byte-for-byte identically.
+  static List<String> _factorSvgTemplates(List<(String name, String markup)> svgs, Set<String> taken) {
+    if (svgs.length < 2) {
+      return [for (final (name, markup) in svgs) 'const $name = ${_raw(markup)};'];
+    }
+    final parsed = [for (final (_, markup) in svgs) _splitSvgAttrSlots(markup)];
+    final bySkeleton = <String, List<int>>{};
+    for (var i = 0; i < svgs.length; i++) {
+      final (chunks, vals) = parsed[i];
+      if (vals.isEmpty) continue;
+      final sk = chunks.join('\u0000');
+      bySkeleton.putIfAbsent(sk, () => []).add(i);
+    }
+
+    final localTaken = <String>{...taken, for (final (name, _) in svgs) name};
+    String claimChunk() {
+      const base = '_svgChunk';
+      if (localTaken.add(base)) return base;
+      for (var n = 1;; n++) {
+        final cand = '$base${_alphaSuffix(n)}';
+        if (localTaken.add(cand)) return cand;
+      }
+    }
+
+    final chunkDecls = <String>[];
+    final chunkNameByText = <String, String>{};
+    final exprByIndex = <int, String>{};
+
+    for (final indices in bySkeleton.values) {
+      if (indices.length < 2) continue;
+      final (baseChunks, baseVals) = parsed[indices.first];
+      final vary = <int>[];
+      for (var s = 0; s < baseVals.length; s++) {
+        final v0 = baseVals[s];
+        if (indices.skip(1).any((idx) => parsed[idx].$2[s] != v0)) {
+          vary.add(s);
+        }
+      }
+      if (vary.isEmpty) continue;
+
+      // Merge invariant attribute slots back into contiguous static pieces.
+      final staticParts = <String>[];
+      final sb = StringBuffer();
+      var prevVary = 0;
+      for (final slot in vary) {
+        for (var k = prevVary; k < slot; k++) {
+          sb
+            ..write(baseChunks[k])
+            ..write(baseVals[k]);
+        }
+        sb.write(baseChunks[slot]);
+        staticParts.add(sb.toString());
+        sb.clear();
+        prevVary = slot + 1;
+      }
+      for (var k = prevVary; k < baseVals.length; k++) {
+        sb
+          ..write(baseChunks[k])
+          ..write(baseVals[k]);
+      }
+      sb.write(baseChunks.last);
+      staticParts.add(sb.toString());
+
+      // Trial-assign chunk names only for static pieces >= 24 chars to check net savings.
+      final pendingNames = <String, String>{};
+      final trialTaken = <String>{...localTaken};
+      String trialClaim() {
+        const base = '_svgChunk';
+        if (trialTaken.add(base)) return base;
+        for (var n = 1;; n++) {
+          final cand = '$base${_alphaSuffix(n)}';
+          if (trialTaken.add(cand)) return cand;
+        }
+      }
+
+      var sharedCount = 0;
+      var newChunkDeclChars = 0;
+      final partRefs = <String?>[];
+      for (final part in staticParts) {
+        if (part.length < 24) {
+          partRefs.add(null);
+          continue;
+        }
+        sharedCount++;
+        final existing = chunkNameByText[part] ?? pendingNames[part];
+        if (existing != null) {
+          partRefs.add(existing);
+        } else {
+          final nm = trialClaim();
+          pendingNames[part] = nm;
+          partRefs.add(nm);
+          newChunkDeclChars += 'const $nm = ${_raw(part)};\n'.length;
+        }
+      }
+      if (sharedCount == 0) continue;
+
+      String buildExpr(int svgIndex) {
+        final vals = parsed[svgIndex].$2;
+        // Build alternating segments of (isChunkRef, text).
+        final segs = <(bool, String)>[];
+        void pushLit(String raw) {
+          if (raw.isEmpty) return;
+          final esc = _escapeDartSingleQuoted(raw);
+          if (segs.isNotEmpty && !segs.last.$1) {
+            segs[segs.length - 1] = (false, '${segs.last.$2}$esc');
+          } else {
+            segs.add((false, esc));
+          }
+        }
+
+        for (var p = 0; p < staticParts.length; p++) {
+          final ref = partRefs[p];
+          if (ref != null) {
+            segs.add((true, ref));
+          } else {
+            pushLit(staticParts[p]);
+          }
+          if (p < vary.length) pushLit(vals[vary[p]]);
+        }
+        final out = StringBuffer("'");
+        for (var i = 0; i < segs.length; i++) {
+          final (isRef, text) = segs[i];
+          if (!isRef) {
+            out.write(text);
+          } else {
+            final nextLit = (i + 1 < segs.length && !segs[i + 1].$1) ? segs[i + 1].$2 : '';
+            final needsBraces = nextLit.isNotEmpty && RegExp(r'^[A-Za-z0-9_]').hasMatch(nextLit);
+            out.write(needsBraces ? '\${$text}' : '\$$text');
+          }
+        }
+        out.write("'");
+        return out.toString();
+      }
+
+      var beforeChars = 0;
+      var afterChars = newChunkDeclChars;
+      final candidateExprs = <int, String>{};
+      for (final idx in indices) {
+        final (name, markup) = svgs[idx];
+        beforeChars += 'const $name = ${_raw(markup)};\n'.length;
+        final expr = buildExpr(idx);
+        candidateExprs[idx] = expr;
+        afterChars += 'const $name = $expr;\n'.length;
+      }
+      if (beforeChars - afterChars < 240) continue;
+
+      // Commit claimed chunk names in deterministic order.
+      final committedMap = <String, String>{};
+      for (final MapEntry(key: partText, value: trialName) in pendingNames.entries) {
+        final realName = claimChunk();
+        chunkNameByText[partText] = realName;
+        committedMap[trialName] = realName;
+        chunkDecls.add('const $realName = ${_raw(partText)};');
+      }
+      // Trial names match real names identically because trialClaim mirrors claimChunk.
+      assert(committedMap.entries.every((e) => e.key == e.value));
+      exprByIndex.addAll(candidateExprs);
+    }
+
+    return [
+      ...chunkDecls,
+      for (var i = 0; i < svgs.length; i++)
+        'const ${svgs[i].$1} = ${exprByIndex[i] ?? _raw(svgs[i].$2)};',
+    ];
+  }
+
   /// Renders `<screen>_styles.dart`, or null if nothing was hoisted into it.
   String? renderFile({SrcPaths paths = const SrcPaths(PackageLayout.flat), String? fromFile}) {
     if (isEmpty) return null;
@@ -1987,8 +2273,13 @@ class _StyleSheet {
       for (final d in baseDecls) d,
       for (final d in _finalDecls) d,
       for (final d in factoredFns) d,
-      for (final e in _emitter._svgs.entries)
-        if (_usedSvgs.contains(e.value)) 'const ${_svgAliases[e.value]!} = ${_raw(e.key)};',
+      ..._factorSvgTemplates(
+        [
+          for (final e in _emitter._svgs.entries)
+            if (_usedSvgs.contains(e.value)) (_svgAliases[e.value]!, e.key),
+        ],
+        _taken,
+      ),
       for (final e in _emitter._images.entries) "final ${_imgAliases[e.value]!} = base64Decode('${e.key}');",
       for (final t in _emitter._timingNames.entries) 'const ${_timingAliases[t.value]!} = ${t.key};',
       if (_emitter._motion.isNotEmpty) ...[

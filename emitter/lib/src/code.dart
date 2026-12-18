@@ -893,6 +893,9 @@ class Call extends X {
 
   String renderTyped(bool inConst, String? expectedType) {
     if (X.subst?[this] case final p?) return p.render(inConst);
+    if (name.isEmpty && pos.length == 1 && named.isEmpty) {
+      return '(${pos.single.render(inConst)})';
+    }
     if (name == paletteColorCall) {
       final cssVar = (pos[0] as Lit).code;
       final sv = ScreenVars.active;

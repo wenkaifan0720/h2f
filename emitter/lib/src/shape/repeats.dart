@@ -321,6 +321,7 @@ extension _RepeatLoops on Emitter {
     X root, {
     Map<String, _Def>? defs,
     Map<String, List<X>>? dataDecls,
+    Map<String, RecordX>? toneDecls,
     Map<X, String>? memo,
     bool compact = true,
   }) {
@@ -439,7 +440,31 @@ extension _RepeatLoops on Emitter {
           }
         case Call c:
           if (defs?[c.name] case final d?) {
-            final argVals = <String, String>{for (final e in c.named.entries) e.key: rec(e.value)};
+            final argVals = <String, String>{};
+            void unpackArg(String prefix, X val) {
+              argVals[prefix] = rec(val);
+              if (val case final RecordX rx) {
+                for (final (fn, fv) in rx.fields) {
+                  unpackArg('$prefix.$fn', fv);
+                }
+              } else if (val case final Lit lit when toneDecls != null && toneDecls.containsKey(lit.code)) {
+                final rx = toneDecls[lit.code]!;
+                for (final (fn, fv) in rx.fields) {
+                  unpackArg('$prefix.$fn', fv);
+                }
+              } else if (val case final Param argP when envVal != null) {
+                final pfx = '${argP.name}.';
+                for (final ev in envVal.entries) {
+                  if (ev.key.startsWith(pfx)) {
+                    argVals['$prefix.${ev.key.substring(pfx.length)}'] = ev.value;
+                  }
+                }
+              }
+            }
+
+            for (final e in c.named.entries) {
+              unpackArg(e.key, e.value);
+            }
             final nextSubst = Map<X, String>.identity();
             for (final e in d.subst.entries) {
               if (e.value case final Param p) {
@@ -554,13 +579,21 @@ extension _RepeatLoops on Emitter {
                 } else {
                   for (final row in rows) {
                     final nextEnv = <String, String>{...?envVal};
-                    if (row is RecordX) {
-                      for (final (fn, fv) in row.fields) {
-                        nextEnv['${item.binder}.$fn'] = rec(fv);
+                    void unpackRow(String prefix, X val) {
+                      nextEnv[prefix] = rec(val);
+                      if (val case final RecordX rx) {
+                        for (final (fn, fv) in rx.fields) {
+                          unpackRow('$prefix.$fn', fv);
+                        }
+                      } else if (val case final Lit lit when toneDecls != null && toneDecls.containsKey(lit.code)) {
+                        final rx = toneDecls[lit.code]!;
+                        for (final (fn, fv) in rx.fields) {
+                          unpackRow('$prefix.$fn', fv);
+                        }
                       }
-                    } else {
-                      nextEnv[item.binder] = rec(row);
                     }
+
+                    unpackRow(item.binder, row);
                     emitForBody(item.body, nextEnv);
                   }
                 }
@@ -609,11 +642,22 @@ extension _RepeatLoops on Emitter {
     return safe(x);
   }
 
-  /// Whether [x] contains any `Tap`, `Key`, or `StateOwner` that makes identical
-  /// repetition unsafe.
+  /// Whether [x] contains any `Tap`, `Key`, `StateOwner`, or live pure-state
+  /// listener/callback that makes identical repetition unsafe.
   bool _hasUniqueIdentity(X x) => switch (x) {
     Tap _ => true,
-    Call c when c.name == 'Key' || (c.name == 'StateOwner' && c.named.containsKey('id')) => true,
+    Lit l =>
+      l.code.contains('state.') ||
+          l.code.contains('_state.') ||
+          l.code.contains('ValueNotifier') ||
+          l.code.contains('.value ='),
+    Call c
+        when c.name == 'Key' ||
+            c.name == 'ListenableBuilder' ||
+            c.name == 'MouseRegion' ||
+            c.name == 'Focus' ||
+            (c.name == 'StateOwner' && c.named.containsKey('id')) =>
+      true,
     Call c => c.pos.any(_hasUniqueIdentity) || c.named.values.any(_hasUniqueIdentity),
     ListX l => l.items.any(_hasUniqueIdentity),
     Named nm => _hasUniqueIdentity(nm.inner),
@@ -1007,18 +1051,14 @@ extension _RepeatLoops on Emitter {
 
   /// Main Stage-7 repeat-loop pass: folds contiguous sibling runs in `_tree` and
   /// every extracted `_Def.body`.
-  void _foldRepeats() {
+  void _foldRepeats({bool postState = false}) {
     final byName = {for (final d in _defs) d.name: d};
     final expandedMemo = Expando<int>();
-    final takenData = <String>{
-      ...options.reservedNames,
-      screenClass,
-      for (final d in _defs) d.name,
-      ..._svgs.values,
-      ..._images.values,
-    };
+    final takenData = _libraryReservedNames();
 
-    final dataByContent = <String, String>{};
+    final dataByContent = <String, String>{
+      for (final dd in _dataDecls) '${dd.elementType}\u001E${dd.items.map(_exprKey).join('\u001F')}': dd.name,
+    };
 
     String? hoistData(
       String widgetName,
@@ -1029,18 +1069,27 @@ extension _RepeatLoops on Emitter {
     ) {
       final contentKey = '$elemType\u001E${rows.map(_exprKey).join('\u001F')}';
       if (dataByContent[contentKey] case final existing?) return existing;
+      final def = byName[widgetName]!;
+      String? repeatCand;
+      final repNames = <String>{
+        for (final src in def.sources)
+          if ((src.component?.repeat ?? src.parent?.component?.repeat) case final rep?)
+            if (Emitter._words(rep) case final w? when _isLegalRecordField(w)) '_$w',
+      };
+      if (repNames.length == 1) repeatCand = repNames.single;
       final base = _pluralDataName(widgetName, null);
       final prefixed = sectionPrefix == null ? null : _pluralDataName(widgetName, sectionPrefix);
       String? name;
-      for (final cand in [?base, ?prefixed]) {
+      for (final cand in [?repeatCand, ?base, ?prefixed]) {
         if (!takenData.contains(cand) && !tokens.isTaken(cand)) {
           name = cand;
           break;
         }
       }
-      if (name == null && base != null) {
+      if (name == null && (repeatCand ?? base) != null) {
+        final fallbackBase = repeatCand ?? base!;
         for (var s = 1; s <= 52; s++) {
-          final cand = '$base${Emitter._alphaSuffix(s)}';
+          final cand = '$fallbackBase${Emitter._alphaSuffix(s)}';
           if (cand.length <= 36 && !takenData.contains(cand) && !tokens.isTaken(cand)) {
             name = cand;
             break;
@@ -1049,12 +1098,14 @@ extension _RepeatLoops on Emitter {
       }
       if (name == null) return null;
       takenData.add(name);
-      final def = byName[widgetName]!;
-      _dataDecls.add(
-        _DataDecl(name, elemType, rows, [
-          for (final (key, type) in columns) (key, type, def.roles[key] ?? key),
-        ], def.sources),
-      );
+      final colSchemas =
+          columns.length == 1 &&
+              rows.isNotEmpty &&
+              rows.first is RecordX &&
+              def.recordFields[columns.single.$1] != null
+          ? def.recordFields[columns.single.$1]!
+          : [for (final (key, type) in columns) (key, type, def.roles[key] ?? key)];
+      _dataDecls.add(_DataDecl(name, elemType, rows, colSchemas, def.sources));
       dataByContent[contentKey] = name;
       return name;
     }
@@ -1072,14 +1123,24 @@ extension _RepeatLoops on Emitter {
           }
           for (final e in c.named.entries) {
             final v = e.value;
-            visit(v, enclosingDef, bound, section);
             if (e.key == 'children' &&
                 v is ListX &&
                 v is! MapX &&
                 v.items.length >= 2 &&
                 (enclosingDef == null || !enclosingDef.subst.containsKey(v))) {
-              _foldChildrenList(v, byName, enclosingDef, bound, section, hoistData, expandedMemo);
+              _foldChildrenList(
+                v,
+                byName,
+                enclosingDef,
+                bound,
+                section,
+                hoistData,
+                expandedMemo,
+                parentCallName: c.name,
+                postState: postState,
+              );
             }
+            visit(v, enclosingDef, bound, section);
           }
         case ListX l:
           for (final item in l.items) {
@@ -1130,8 +1191,10 @@ extension _RepeatLoops on Emitter {
       List<(String, String)> columns,
     )
     hoistData,
-    Expando<int> expandedMemo,
-  ) {
+    Expando<int> expandedMemo, {
+    String? parentCallName,
+    bool postState = false,
+  }) {
     final items = list.items;
     final out = <X>[];
     var changed = false;
@@ -1227,7 +1290,7 @@ extension _RepeatLoops on Emitter {
       }
 
       // Priority 2: contiguous run of unextracted sibling subtrees with identical skeleton.
-      final foldedAnon = _tryFoldAnonymousRun(items, i, enclosingDef, bound, expandedMemo);
+      final foldedAnon = _tryFoldAnonymousRun(items, i, enclosingDef, bound, expandedMemo, postState: postState);
       if (foldedAnon != null) {
         out.add(foldedAnon.loop);
         changed = true;
@@ -1250,7 +1313,7 @@ extension _RepeatLoops on Emitter {
               j += 2;
             }
             if (oddItems.length >= 2) {
-              final foldedOdd = _tryFoldAnonymousRun(oddItems, 0, enclosingDef, bound, expandedMemo);
+              final foldedOdd = _tryFoldAnonymousRun(oddItems, 0, enclosingDef, bound, expandedMemo, postState: postState);
               if (foldedOdd != null && foldedOdd.nextIndex >= 2) {
                 out.add(foldedOdd.loop.withParts(foldedOdd.loop.data, ListX([sep, foldedOdd.loop.body])));
                 changed = true;
@@ -1259,6 +1322,17 @@ extension _RepeatLoops on Emitter {
               }
             }
           }
+        }
+      }
+
+      // Priority 2c: stride-k contiguous `TableBox` row tuples (`[TableBand(row: r), TableSlot(row: r, ...), ...]`).
+      if (parentCallName == 'TableBox') {
+        final foldedRows = _tryFoldTableBoxRows(items, i, enclosingDef, bound, expandedMemo, postState: postState);
+        if (foldedRows != null) {
+          out.add(foldedRows.loop);
+          changed = true;
+          i = foldedRows.nextIndex;
+          continue;
         }
       }
 
@@ -1408,13 +1482,15 @@ extension _RepeatLoops on Emitter {
     int start,
     _Def? enclosingDef,
     Set<String> bound,
-    Expando<int> expandedMemo,
-  ) {
+    Expando<int> expandedMemo, {
+    bool postState = false,
+  }) {
     final first = items[start];
     if (first is Cond || first is ForX || first is Pick || first is Lit || first is Param || first is Tap) {
       return null;
     }
     if (_expanded(first, expandedMemo) > 4000 || _containsForX(first)) return null;
+    if (postState && _hasUniqueIdentity(first)) return null;
 
     ({String sig, List<_Leaf> leaves, List<String?> innerCalls})? measure(X item) {
       if (item is Cond || item is ForX || item is Pick || item is Lit || item is Param || item is Tap) {
@@ -1486,15 +1562,34 @@ extension _RepeatLoops on Emitter {
       if (!touches(first, {l0.x: const Param('_')})) return null;
       differ.add(k);
     }
-    if (differ.length > _maxExtractedParams) return null;
+
+    // Coalesce varying leaves that carry the exact same value series across
+    // every item in the run (e.g. a label repeated across responsive width
+    // branches, or `TableBand.row` + `TableSlot.row` sharing the same row index).
+    final seriesGroups = <List<int>>[];
+    final seriesIdx = <String, int>{};
+    for (final k in differ) {
+      final l0 = m0.leaves[k];
+      final sk = '${l0.type}::${[for (final ls in runLeaves) _exprKey(ls[k].x, subst: subst, owners: owners)].join('|||')}';
+      if (seriesIdx[sk] case final gi?) {
+        seriesGroups[gi].add(k);
+      } else {
+        seriesIdx[sk] = seriesGroups.length;
+        seriesGroups.add([k]);
+      }
+    }
+
+    final uiWidgets = _uiWidgetCount(first);
+    final maxCols = (len >= 4 && uiWidgets >= 4) ? 8 : _maxExtractedParams;
+    if (seriesGroups.length > maxCols) return null;
     // Never fold bare 1-widget leaves (e.g. standalone `Text`s with differing
     // text + TextStyle) into bloated multi-column record loops.
-    if (differ.length >= 2 && _uiWidgetCount(first) < 2) return null;
+    if (seriesGroups.length >= 2 && uiWidgets < 2) return null;
 
     final original = items.sublist(start, j);
 
     // 0 varying leaves: exact-count repetition when safe.
-    if (differ.isEmpty) {
+    if (seriesGroups.isEmpty) {
       if (_hasUniqueIdentity(first)) return null;
       final loop = ForX.repeat(len, first);
       final envs = List<Map<String, X>>.filled(len, const {});
@@ -1507,13 +1602,18 @@ extension _RepeatLoops on Emitter {
       return (loop: loop, nextIndex: j);
     }
 
-    // 1 varying scalar leaf: inline typed scalar list.
-    if (differ.length == 1) {
-      final idx = differ.single;
+    // 1 distinct varying scalar series: inline typed scalar list.
+    if (seriesGroups.length == 1) {
+      final grp = seriesGroups.single;
+      final idx = grp.first;
       final l0 = m0.leaves[idx];
       final binder = _pickBinder(l0.role, bound);
       if (binder == null) return null;
-      final template = _substCopy(first, {l0.x: Param(binder)});
+      final repl = Map<X, X>.identity();
+      for (final k in grp) {
+        repl[m0.leaves[k].x] = Param(binder);
+      }
+      final template = _substCopy(first, repl);
       final rows = [for (final ls in runLeaves) ls[idx].x];
       final loop = ForX(binder, TypedListX(l0.type, rows), template);
       final envs = [for (final r in rows) {binder: r}];
@@ -1526,15 +1626,16 @@ extension _RepeatLoops on Emitter {
       return (loop: loop, nextIndex: j);
     }
 
-    // 2+ varying leaves: require unambiguous unnumbered source-derived field names.
+    // 2+ distinct varying series: require unambiguous unnumbered field names.
     final colNames = <int, String>{};
     final usedCols = <String>{};
     final roleCounts = <String, int>{};
-    for (final k in differ) {
-      final r = m0.leaves[k].role;
+    for (var gi = 0; gi < seriesGroups.length; gi++) {
+      final r = m0.leaves[seriesGroups[gi].first].role;
       roleCounts[r] = (roleCounts[r] ?? 0) + 1;
     }
-    for (final k in differ) {
+    for (var gi = 0; gi < seriesGroups.length; gi++) {
+      final k = seriesGroups[gi].first;
       final role = m0.leaves[k].role;
       String? chosen;
       if (roleCounts[role]! > 1 || !_isLegalRecordField(role) || usedCols.contains(role)) {
@@ -1548,35 +1649,107 @@ extension _RepeatLoops on Emitter {
           }
         }
       }
-      chosen ??= role;
-      if (!_isLegalRecordField(chosen) || usedCols.contains(chosen) || RegExp(r'\d+$').hasMatch(chosen)) {
+      var fieldName = chosen ?? role;
+      if (!_isLegalRecordField(fieldName) || usedCols.contains(fieldName) || RegExp(r'\d+$').hasMatch(fieldName)) {
+        final baseField = fieldName.replaceFirst(RegExp(r'\d+$'), '');
+        if (_isLegalRecordField(baseField)) {
+          for (var s = 1; s <= 52; s++) {
+            final cand = '$baseField${Emitter._alphaSuffix(s)}';
+            if (cand.length <= 28 && _isLegalRecordField(cand) && !usedCols.contains(cand)) {
+              fieldName = cand;
+              break;
+            }
+          }
+        }
+      }
+      if (!_isLegalRecordField(fieldName) || usedCols.contains(fieldName) || RegExp(r'\d+$').hasMatch(fieldName)) {
         return null;
       }
-      usedCols.add(chosen);
-      colNames[k] = chosen;
+      usedCols.add(fieldName);
+      colNames[gi] = fieldName;
     }
 
     final binder = _pickBinder(null, bound);
     if (binder == null) return null;
     final repl = Map<X, X>.identity();
-    for (final k in differ) {
-      repl[m0.leaves[k].x] = Param('$binder.${colNames[k]!}');
+    for (var gi = 0; gi < seriesGroups.length; gi++) {
+      final param = Param('$binder.${colNames[gi]!}');
+      for (final k in seriesGroups[gi]) {
+        repl[m0.leaves[k].x] = param;
+      }
     }
     final template = _substCopy(first, repl);
-    final recordType = '({${differ.map((k) => '${m0.leaves[k].type} ${colNames[k]!}').join(', ')}})';
+    final recordType =
+        '({${[for (var gi = 0; gi < seriesGroups.length; gi++) '${m0.leaves[seriesGroups[gi].first].type} ${colNames[gi]!}'].join(', ')}})';
     final rows = <X>[
-      for (final ls in runLeaves) RecordX([for (final k in differ) (colNames[k]!, ls[k].x)]),
+      for (final ls in runLeaves)
+        RecordX([for (var gi = 0; gi < seriesGroups.length; gi++) (colNames[gi]!, ls[seriesGroups[gi].first].x)]),
     ];
     final loop = ForX(binder, TypedListX(recordType, rows), template);
     final envs = [
-      for (final ls in runLeaves) {for (final k in differ) '$binder.${colNames[k]!}': ls[k].x},
+      for (final ls in runLeaves)
+        {for (var gi = 0; gi < seriesGroups.length; gi++) '$binder.${colNames[gi]!}': ls[seriesGroups[gi].first].x},
     ];
     if (!_verifyForExpansion(loop, original, envs, enclosingDef: enclosingDef)) {
       if (Platform.environment.containsKey('H2F_DEBUG_ORACLE')) {
-        stderr.writeln('ORACLE DECLINED anon-for(${differ.length}) ${page.id} (len=$len)');
+        stderr.writeln('ORACLE DECLINED anon-for(${seriesGroups.length}) ${page.id} (len=$len)');
       }
       return null;
     }
     return (loop: loop, nextIndex: j);
+  }
+
+  /// Detects contiguous stride-k `TableBox` row tuples
+  /// (`[TableBand(row: r), TableSlot(row: r, column: 0), ...]`) starting at
+  /// [start] and folds `>= 3` consecutive rows into a spread collection-`for`.
+  ({ForX loop, int nextIndex})? _tryFoldTableBoxRows(
+    List<X> items,
+    int start,
+    _Def? enclosingDef,
+    Set<String> bound,
+    Expando<int> expandedMemo, {
+    bool postState = false,
+  }) {
+    int? rowIndexOf(X item) {
+      if (item is! Call) return null;
+      if (item.name != 'TableBand' && item.name != 'TableSlot') return null;
+      if (item.name == 'TableBand') {
+        final span = item.named['rows'];
+        if (span is Lit && span.code != '1') return null;
+      }
+      final r = item.named['row'];
+      if (r is! Lit) return null;
+      return int.tryParse(r.code);
+    }
+
+    final r0 = rowIndexOf(items[start]);
+    if (r0 == null) return null;
+    var stride = 1;
+    while (start + stride < items.length && stride <= 10 && rowIndexOf(items[start + stride]) == r0) {
+      stride++;
+    }
+    if (stride < 2 || stride > 10) return null;
+
+    final tuples = <X>[ListX(items.sublist(start, start + stride))];
+    var nextRow = r0 + 1;
+    var pos = start + stride;
+    while (pos + stride <= items.length) {
+      var ok = true;
+      for (var k = 0; k < stride; k++) {
+        if (rowIndexOf(items[pos + k]) != nextRow) {
+          ok = false;
+          break;
+        }
+      }
+      if (!ok) break;
+      tuples.add(ListX(items.sublist(pos, pos + stride)));
+      nextRow++;
+      pos += stride;
+    }
+    if (tuples.length < 3) return null;
+
+    final folded = _tryFoldAnonymousRun(tuples, 0, enclosingDef, bound, expandedMemo, postState: postState);
+    if (folded == null || folded.nextIndex < 3) return null;
+    return (loop: folded.loop, nextIndex: start + folded.nextIndex * stride);
   }
 }
