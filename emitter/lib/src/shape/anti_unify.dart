@@ -950,6 +950,7 @@ class CrossScreenFactorer {
     // 1. Stateless, ownerless screen-local `_Def`s.
     for (final d in e._defs) {
       if (d.isStateful || d.owners.isNotEmpty) continue;
+      if (d.subst.values.any((v) => v is Param && v.name.contains('.'))) continue;
       if (!e.options.factorInteractiveComponents && d.sources.any((n) => n.controlTags.isNotEmpty)) continue;
       if (_hasParentDataRoot(d.body)) continue;
       final uiCount = _uiWidgetCount(d.body);
@@ -1502,6 +1503,14 @@ class CrossScreenFactorer {
             }
             sig.write('‹${Emitter._insetSides(c)!.join(',')}›');
           }
+        case Call c when c.name.isEmpty && c.pos.length == 1 && c.named.isEmpty:
+          if (exParam != null) {
+            ok = false;
+            return;
+          }
+          sig.write('(');
+          walk(c.pos.single, curCtx);
+          sig.write(')');
         case Call c:
           if (exParam != null) {
             ok = false;

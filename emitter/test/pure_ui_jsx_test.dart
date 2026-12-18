@@ -214,7 +214,7 @@ export default function ActivityScreen() {
       // HomeScreen should factor AccountRow into a named widget + const repeat table with GestureDetector.
       final homeCode = File('${outDir.path}/lib/src/screens/homescreen.dart').readAsStringSync();
       expect(homeCode, contains('class _AccountRow extends StatelessWidget'));
-      expect(homeCode, contains('for (final accountRow in _accountRows)'));
+      expect(homeCode, contains('for (final accountRow in _accounts)'));
       expect(homeCode, contains('GestureDetector('));
 
       // Shared stateless MetricBanner used across both screens should promote to components.dart with exact name.

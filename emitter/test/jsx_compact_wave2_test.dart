@@ -1,0 +1,794 @@
+/// Regression tests for Wave 2 compact Flutter emission:
+/// 1. Parameterized `const String` SVG template chunking (exact runtime bytes,
+///    `$` escaping, lint-clean brace interpolation).
+/// 2. Coalesced duplicate varying leaves across responsive `Pick` arms,
+///    top-down `TableRow` folding, and post-state stride-k `TableBox` row
+///    folding with clamped percentage share leaves.
+/// 3. Typed data-record widget extraction (`required this.data`) preserving
+///    the strict `<= 5` constructor parameter cap and `pure_states` liveness.
+/// 4. JSX component/repeat provenance naming, `_uniteByComponent` boolean-prop
+///    unification with list-`Sel` & budget guards, and hoisted `const _*Tone`
+///    style-palette records (respecting enclosing multi-instance groups).
+library;
+
+import 'dart:io';
+
+import 'package:h2f/h2f.dart';
+import 'package:test/test.dart';
+
+Map<String, dynamic> _el(
+  String tag, {
+  required String id,
+  String? name,
+  Map<String, String>? attrs,
+  Map<String, String>? style,
+  Map<String, String>? text,
+  String? svg,
+  Map<String, dynamic>? states,
+  Map<String, dynamic>? component,
+  List<dynamic>? kids,
+}) => {
+  'id': id,
+  'tag': tag,
+  if (name != null) 'name': name,
+  if (attrs != null) 'attrs': attrs,
+  'style': style ?? const {'display': 'block'},
+  if (text != null) 'text': text,
+  if (svg != null) 'svg': svg,
+  if (states != null) 'states': states,
+  if (component != null) 'component': component,
+  if (kids != null) 'children': [for (final k in kids) k is String ? {'text': k} : k],
+};
+
+Page _makePage(
+  Map<String, dynamic> root, {
+  String id = 'demo',
+  int width = 1280,
+  int height = 900,
+  Map<String, List<String>>? stateIndex,
+  List<Map<String, dynamic>>? extraViews,
+}) => Page.fromJson(
+  {
+    'viewport': {'width': width, 'height': height},
+    'fonts': const [],
+    if (stateIndex != null) 'stateIndex': stateIndex,
+    'root': root,
+    if (extraViews != null)
+      'views': [
+        {
+          'viewport': {'width': width, 'height': height},
+          'root': root,
+        },
+        ...extraViews,
+      ],
+  },
+  id: id,
+);
+
+String _emitSingle(
+  Map<String, dynamic> root, {
+  String id = 'demo',
+  int width = 1280,
+  int height = 900,
+  Map<String, List<String>>? stateIndex,
+  List<Map<String, dynamic>>? extraViews,
+  Options options = const Options(plain: true, sourceShapeOnly: true, states: true, foldRepeats: true),
+}) {
+  final page = _makePage(root, id: id, width: width, height: height, stateIndex: stateIndex, extraViews: extraViews);
+  final tokens = Tokens();
+  final em = Emitter(page, tokens, options: options);
+  em.lower();
+  em.render();
+  tokens.frozen = true;
+  return em.render();
+}
+
+void main() {
+  group('Pass 1: Parameterized const String SVG template deduplication', () {
+    test('deduplicates repeated SVG skeletons into const chunks with exact runtime bytes', () async {
+      String makeShoeSvg(String viewBox, String gradId, String accent) =>
+          '<svg xmlns="http://www.w3.org/2000/svg" viewBox="$viewBox" width="240" height="160">'
+          '<defs><linearGradient id="$gradId" x1="0%" y1="0%" x2="100%" y2="100%">'
+          '<stop offset="0%" stop-color="$accent"/><stop offset="100%" stop-color="#0F172A"/>'
+          '</linearGradient></defs>'
+          '<g fill="url(#$gradId)">'
+          '<path d="M12 110 C42 60, 128 32, 224 94 L218 136 C152 146, 62 144, 12 110 Z"/>'
+          '<path d="M36 96 C78 68, 140 62, 198 102" stroke="#FFFFFF" stroke-width="3" fill="none"/>'
+          '<text x="20" y="30">\$180</text>'
+          '</g></svg>';
+
+      final svgA = makeShoeSvg('0 0 240 160', 'shoeGrad0', '#3B82F6');
+      final svgB = makeShoeSvg('0 0 120 80', 'shoeGrad1', '#EF4444');
+      final svgC = makeShoeSvg('10 10 240 160', 'shoeGrad2', '#10B981');
+
+      final root = _el(
+        'div',
+        id: 'root',
+        style: const {'display': 'flex', 'flex-direction': 'row', 'column-gap': '12px', 'width': '800px'},
+        kids: [
+          for (final (i, s) in [svgA, svgB, svgC].indexed)
+            _el(
+              'svg',
+              id: 'svg_$i',
+              style: const {'display': 'block', 'width': '120px', 'height': '80px'},
+              svg: s,
+            ),
+        ],
+      );
+
+      final page = _makePage(root, id: 'svg_dedup');
+      final tmp = Directory.systemTemp.createTempSync('h2f_svg_dedup_');
+      try {
+        final emitted = emitPages(
+          [page],
+          tmp.path,
+          const Options(plain: true, sourceShapeOnly: true, states: false),
+        );
+        final stylesPath = emitted.files.firstWhere(
+          (p) => p.endsWith('_styles.dart'),
+          orElse: () => emitted.files.firstWhere((p) => p.endsWith('.dart')),
+        );
+        final stylesDart = File(stylesPath).readAsStringSync();
+
+        expect(stylesDart, contains('const _svgChunk'));
+        // Escaped literal dollar sign inside raw/interpolated string must be preserved safely.
+        expect(stylesDart, contains(r'<text x="20" y="30">$180</text>'));
+        // No unnecessary braces before `<` or `"` (lint cleanliness).
+        expect(stylesDart, isNot(contains(r'${_svgChunk}<')));
+        expect(stylesDart, isNot(contains(r'${_svgChunk}"')));
+
+        // Compile & execute the generated SVG constants in Dart to prove 100% const + byte-for-byte parity.
+        final svgDecls = StringBuffer();
+        for (final line in stylesDart.split('\n')) {
+          if (line.startsWith('const _svgChunk') || line.startsWith('const _svg') || line.startsWith('const vectorSvg')) {
+            svgDecls.writeln(line);
+          }
+        }
+        final probeNames = RegExp(r'^const ((?:_)?(?:vector)?[A-Za-z0-9_]*[Ss]vg[0-9A-Za-z_]*)\s*=', multiLine: true)
+            .allMatches(svgDecls.toString())
+            .map((m) => m.group(1)!)
+            .where((n) => !n.startsWith('_svgChunk'))
+            .toList();
+        expect(probeNames.length, 3);
+
+        final harness = File('${tmp.path}/check.dart')
+          ..writeAsStringSync('''
+${svgDecls.toString()}
+const allSvgs = <String>[${probeNames.join(', ')}];
+void main() {
+  for (final s in allSvgs) {
+    print(s);
+  }
+}
+''');
+        final res = await Process.run(Platform.resolvedExecutable, ['run', harness.path]);
+        expect(res.exitCode, 0, reason: 'Failed to run const SVG harness:\n${res.stderr}');
+        final runtimeLines = res.stdout.toString().trim().split('\n');
+        expect(runtimeLines, [svgA, svgB, svgC]);
+      } finally {
+        if (tmp.existsSync()) tmp.deleteSync(recursive: true);
+      }
+    });
+  });
+
+  group('Pass 2 & 3: Leaf coalescing, top-down TableRow & post-state TableBox folding', () {
+    test('coalesces identical varying leaves across responsive Pick arms in anonymous loops', () {
+      Map<String, dynamic> buildTree(bool wide) => _el(
+        'div',
+        id: 'root',
+        style: const {'display': 'flex', 'flex-direction': 'column', 'row-gap': '8px'},
+        kids: [
+          for (var i = 0; i < 4; i++)
+            _el(
+              'div',
+              id: 'row_$i',
+              style: {
+                'display': 'flex',
+                'flex-direction': 'row',
+                'padding-top': wide ? '12px' : '8px',
+                'padding-bottom': wide ? '12px' : '8px',
+                'padding-left': '12px',
+                'padding-right': '12px',
+                'background-color': 'rgb(248, 250, 252)',
+                'column-gap': '12px',
+              },
+              kids: [
+                _el(
+                  'div',
+                  id: 'slot_a_$i',
+                  style: const {'display': 'block', 'background-color': 'rgb(226, 232, 240)', 'padding-left': '6px'},
+                  kids: [
+                    _el(
+                      'span',
+                      id: 't1_$i',
+                      style: const {'display': 'inline'},
+                      text: {'font-size': wide ? '14px' : '12px', 'color': 'rgb(15, 23, 42)'},
+                      kids: ['Item $i'],
+                    ),
+                  ],
+                ),
+                _el(
+                  'div',
+                  id: 'slot_b_$i',
+                  style: const {'display': 'block', 'padding-left': '6px'},
+                  kids: [
+                    _el(
+                      'span',
+                      id: 't2_$i',
+                      style: const {'display': 'inline'},
+                      text: {'font-size': '12px', 'color': 'rgb(100, 116, 139)'},
+                      kids: ['Meta $i'],
+                    ),
+                  ],
+                ),
+              ],
+            ),
+        ],
+      );
+
+      final code = _emitSingle(
+        buildTree(true),
+        width: 1280,
+        extraViews: [
+          {
+            'viewport': {'width': 390, 'height': 844},
+            'root': buildTree(false),
+          },
+        ],
+      );
+      // Should fold into a single loop/widget with each distinct text passed ONCE per row (no duplicate columns).
+      expect(RegExp(r"'Item 0'").allMatches(code).length, 1);
+      expect(RegExp(r"'Meta 0'").allMatches(code).length, 1);
+    });
+
+    test('folds TableBox stride-k rows post-state after pruning dead tr:hover states', () {
+      final rows = [
+        ('94,210.50', '0.412', '38,814', '92%'),
+        ('94,209.00', '1.250', '117,761', '74%'),
+        ('94,207.50', '0.880', '82,902', '58%'),
+        ('94,206.00', '2.100', '197,832', '41%'),
+        ('94,204.50', '0.505', '47,573', '25%'),
+      ];
+      final root = _el(
+        'table',
+        id: 'book',
+        style: const {
+          'display': 'table',
+          'width': '480px',
+          'border-collapse': 'collapse',
+          'background-color': 'rgb(15, 23, 42)',
+        },
+        kids: [
+          _el(
+            'tbody',
+            id: 'tb',
+            style: const {'display': 'table-row-group'},
+            kids: [
+              for (final (i, r) in rows.indexed)
+                _el(
+                  'tr',
+                  id: 'tr_$i',
+                  style: const {'display': 'table-row', 'position': 'relative'},
+                  // Dead hover state (same background as rest) that gets pruned after `_finishWidgets`.
+                  states: {
+                    'tr_$i:hover': {
+                      'style': {'background-color': 'rgba(0, 0, 0, 0)'},
+                    },
+                  },
+                  kids: [
+                    _el(
+                      'td',
+                      id: 'p_$i',
+                      style: const {'display': 'table-cell', 'padding-top': '4px', 'padding-bottom': '4px'},
+                      text: const {'font-size': '12px', 'color': 'rgb(34, 197, 94)'},
+                      kids: [r.$1],
+                    ),
+                    _el(
+                      'td',
+                      id: 's_$i',
+                      style: const {'display': 'table-cell', 'padding-top': '4px', 'padding-bottom': '4px'},
+                      text: const {'font-size': '12px', 'color': 'rgb(226, 232, 240)'},
+                      kids: [r.$2],
+                    ),
+                    _el(
+                      'td',
+                      id: 't_$i',
+                      style: const {'display': 'table-cell', 'padding-top': '4px', 'padding-bottom': '4px'},
+                      text: const {'font-size': '12px', 'color': 'rgb(148, 163, 184)'},
+                      kids: [r.$3],
+                    ),
+                  ],
+                ),
+            ],
+          ),
+        ],
+      );
+
+      final code = _emitSingle(
+        root,
+        id: 'orderbook',
+        stateIndex: {for (var i = 0; i < rows.length; i++) 'tr_$i:hover': ['tr_$i']},
+      );
+      // All 5 rows should fold into a single loop instead of 5 unrolled TableRow/TableSlot blocks.
+      expect(code, contains('for (final '));
+      expect(RegExp(r'TableRow\(|TableBand\(').allMatches(code).length, lessThanOrEqualTo(2));
+    });
+  });
+
+  group('Pass 4: Typed data-record widget extraction (<= 5 constructor params)', () {
+    test('bundles 7 varying content leaves into required this.data record keeping <= 5 ctor params', () {
+      Map<String, dynamic> richCard(int i) => _el(
+        'article',
+        id: 'card_$i',
+        component: const {'name': 'IssueCard', 'props': {}},
+        style: const {
+          'display': 'flex',
+          'flex-direction': 'column',
+          'row-gap': '8px',
+          'padding-top': '14px',
+          'padding-bottom': '14px',
+          'padding-left': '16px',
+          'padding-right': '16px',
+          'background-color': 'rgb(255, 255, 255)',
+          'border-top-width': '1px',
+          'border-top-style': 'solid',
+          'border-top-color': 'rgb(226, 232, 240)',
+          'border-top-left-radius': '10px',
+          'border-top-right-radius': '10px',
+          'border-bottom-right-radius': '10px',
+          'border-bottom-left-radius': '10px',
+        },
+        kids: [
+          _el(
+            'div',
+            id: 'top_$i',
+            style: const {'display': 'flex', 'flex-direction': 'row', 'justify-content': 'space-between'},
+            kids: [
+              _el('span', id: 'key_$i', style: const {'display': 'inline'}, text: const {'font-size': '11px', 'color': 'rgb(100, 116, 139)'}, kids: ['ENG-${100 + i}']),
+              _el('span', id: 'prio_$i', style: const {'display': 'inline'}, text: const {'font-size': '11px', 'color': 'rgb(239, 68, 68)'}, kids: ['P$i']),
+            ],
+          ),
+          _el('h3', id: 'title_$i', style: const {'display': 'block'}, text: const {'font-size': '15px', 'font-weight': '600', 'color': 'rgb(15, 23, 42)'}, kids: ['Refactor parser pass $i']),
+          _el('p', id: 'desc_$i', style: const {'display': 'block'}, text: const {'font-size': '13px', 'color': 'rgb(71, 85, 105)'}, kids: ['Detailed summary line for task $i']),
+          _el(
+            'div',
+            id: 'meta_$i',
+            style: const {'display': 'flex', 'flex-direction': 'row', 'column-gap': '10px'},
+            kids: [
+              _el('span', id: 'owner_$i', style: const {'display': 'inline'}, text: const {'font-size': '12px', 'color': 'rgb(51, 65, 85)'}, kids: ['Owner $i']),
+              _el('span', id: 'team_$i', style: const {'display': 'inline'}, text: const {'font-size': '12px', 'color': 'rgb(59, 130, 246)'}, kids: ['Core-$i']),
+              _el('span', id: 'eta_$i', style: const {'display': 'inline'}, text: const {'font-size': '12px', 'color': 'rgb(100, 116, 139)'}, kids: ['${i + 2}d']),
+            ],
+          ),
+        ],
+      );
+
+      final root = _el(
+        'section',
+        id: 'board',
+        component: const {'repeat': 'issues'},
+        style: const {'display': 'flex', 'flex-direction': 'column', 'row-gap': '12px', 'width': '420px'},
+        kids: [for (var i = 0; i < 5; i++) richCard(i)],
+      );
+
+      final code = _emitSingle(root, id: 'board_screen');
+      expect(code, contains('class _IssueCard extends StatelessWidget'));
+      expect(code, contains('const _IssueCard({required this.data});'));
+      expect(code, contains('data.'));
+      // Data list should inherit JSX `repeat: 'issues'` provenance.
+      expect(code, contains('const _issues ='));
+      // Verify constructor param cap (<= 5 params on every generated widget).
+      for (final m in RegExp(r'const (_[A-Za-z0-9_]+)\(\{([^}]*)\}\);').allMatches(code)) {
+        final params = m.group(2)!.split(',').where((p) => p.trim().isNotEmpty).length;
+        expect(params, lessThanOrEqualTo(5), reason: 'Widget ${m.group(1)} exceeded 5 params: ${m.group(2)}');
+      }
+    });
+  });
+
+  group('Pass 5: JSX component unification & hoisted style-tone records', () {
+    test('unifies two structural variants of the same JSX component using its boolean prop', () {
+      Map<String, dynamic> metricTile(int i, {required bool featured}) => _el(
+        'div',
+        id: 'tile_$i',
+        component: {
+          'name': 'MetricTile',
+          'props': {'featured': featured},
+        },
+        style: {
+          'display': 'flex',
+          'flex-direction': 'column',
+          'row-gap': '6px',
+          'padding-top': '16px',
+          'padding-bottom': '16px',
+          'padding-left': '16px',
+          'padding-right': '16px',
+          'background-color': featured ? 'rgb(15, 23, 42)' : 'rgb(255, 255, 255)',
+          'border-top-left-radius': '12px',
+          'border-top-right-radius': '12px',
+          'border-bottom-right-radius': '12px',
+          'border-bottom-left-radius': '12px',
+          if (featured) 'box-shadow': '0px 8px 24px rgba(15, 23, 42, 0.25)',
+        },
+        kids: [
+          _el('span', id: 'lbl_$i', style: const {'display': 'inline'}, text: const {'font-size': '12px', 'color': 'rgb(100, 116, 139)'}, kids: ['Metric $i']),
+          _el(
+            'div',
+            id: 'valwrap_$i',
+            style: const {'display': 'flex', 'flex-direction': 'row', 'align-items': 'center', 'column-gap': '8px'},
+            kids: [
+              _el(
+                'span',
+                id: 'val_$i',
+                style: const {'display': 'inline'},
+                text: {'font-size': '24px', 'font-weight': '700', 'color': featured ? 'rgb(255, 255, 255)' : 'rgb(15, 23, 42)'},
+                kids: ['${(i + 1) * 142}'],
+              ),
+              if (featured)
+                _el(
+                  'div',
+                  id: 'dot_$i',
+                  style: const {
+                    'display': 'block',
+                    'width': '8px',
+                    'height': '8px',
+                    'background-color': 'rgb(34, 197, 94)',
+                    'border-top-left-radius': '4px',
+                    'border-top-right-radius': '4px',
+                    'border-bottom-right-radius': '4px',
+                    'border-bottom-left-radius': '4px',
+                  },
+                )
+              else
+                _el(
+                  'span',
+                  id: 'unit_$i',
+                  style: const {'display': 'inline'},
+                  text: const {'font-size': '12px', 'color': 'rgb(148, 163, 184)'},
+                  kids: ['req/s'],
+                ),
+            ],
+          ),
+        ],
+      );
+
+      final root = _el(
+        'div',
+        id: 'grid',
+        style: const {'display': 'flex', 'flex-direction': 'row', 'column-gap': '12px', 'width': '800px'},
+        kids: [
+          metricTile(0, featured: false),
+          metricTile(1, featured: true),
+          metricTile(2, featured: false),
+          metricTile(3, featured: true),
+        ],
+      );
+
+      final code = _emitSingle(root, id: 'metrics_screen');
+      // All 4 tiles unify into a single `_MetricTile` parameterized by `bool featured`.
+      expect(RegExp(r'class _MetricTile\b').allMatches(code).length, 1);
+      expect(code, isNot(contains('class _MetricTileAlt')));
+      expect(code, contains('final bool featured;'));
+    });
+
+    test('hoists correlated style palettes into const _*Tone records on non-nested cells', () {
+      const palettes = [
+        ('rgb(220, 252, 231)', 'rgb(22, 163, 74)', 'rgb(21, 128, 61)'),
+        ('rgb(219, 234, 254)', 'rgb(37, 99, 235)', 'rgb(29, 78, 216)'),
+      ];
+      final root = _el(
+        'section',
+        id: 'heatmap',
+        component: const {'repeat': 'cohorts'},
+        style: const {'display': 'flex', 'flex-direction': 'row', 'flex-wrap': 'wrap', 'column-gap': '6px', 'row-gap': '6px', 'width': '600px'},
+        kids: [
+          for (var i = 0; i < 8; i++)
+            _el(
+              'div',
+              id: 'cell_$i',
+              component: const {'name': 'RetentionCell', 'props': {}},
+              style: {
+                'display': 'flex',
+                'flex-direction': 'column',
+                'padding-top': '6px',
+                'padding-bottom': '6px',
+                'padding-left': '10px',
+                'padding-right': '10px',
+                'background-color': palettes[i % 2].$1,
+                'border-top-width': '1px',
+                'border-top-style': 'solid',
+                'border-top-color': palettes[i % 2].$2,
+                'border-top-left-radius': '6px',
+                'border-top-right-radius': '6px',
+                'border-bottom-right-radius': '6px',
+                'border-bottom-left-radius': '6px',
+              },
+              kids: [
+                _el(
+                  'span',
+                  id: 'pct_$i',
+                  style: const {'display': 'inline'},
+                  text: {'font-size': '13px', 'font-weight': '600', 'color': palettes[i % 2].$3},
+                  kids: ['${92 - i * 4}%'],
+                ),
+                _el(
+                  'span',
+                  id: 'wk_$i',
+                  style: const {'display': 'inline'},
+                  text: {'font-size': '10px', 'color': palettes[i % 2].$2},
+                  kids: ['W$i'],
+                ),
+              ],
+            ),
+        ],
+      );
+
+      final code = _emitSingle(root, id: 'retention_screen');
+      expect(code, contains('class _RetentionCell extends StatelessWidget'));
+      expect(code, contains('const _retentionCellTone ='));
+      expect(code, contains('const _retentionCellToneAlt ='));
+      expect(code, contains('tone: _retentionCellTone'));
+    });
+
+    test('skips tone hoisting on inner groups nested inside an enclosing multi-instance widget', () {
+      const palettes = [
+        ('rgb(239, 246, 255)', 'rgb(59, 130, 246)', 'rgb(30, 64, 175)'),
+        ('rgb(240, 253, 244)', 'rgb(34, 197, 94)', 'rgb(22, 101, 52)'),
+      ];
+      final root = _el(
+        'div',
+        id: 'list',
+        style: const {'display': 'flex', 'flex-direction': 'column', 'row-gap': '10px', 'width': '400px'},
+        text: const {'font-size': '14px', 'color': 'rgb(15, 23, 42)'},
+        kids: [
+          _el('h2', id: 'hdr', style: const {'display': 'block'}, text: const {'font-size': '14px', 'color': 'rgb(15, 23, 42)'}, kids: ['Schedule']),
+          for (var i = 0; i < 6; i++)
+            _el(
+              'article',
+              id: 'event_$i',
+              component: const {'name': 'EventCard', 'props': {}},
+              style: {
+                'display': 'flex',
+                'flex-direction': 'column',
+                'row-gap': '4px',
+                'padding-top': '10px',
+                'padding-bottom': '10px',
+                'padding-left': '12px',
+                'padding-right': '12px',
+                'background-color': palettes[i % 2].$1,
+                'border-left-width': '4px',
+                'border-left-style': 'solid',
+                'border-left-color': palettes[i % 2].$2,
+              },
+              kids: [
+                _el(
+                  'h4',
+                  id: 'eh_$i',
+                  style: const {'display': 'block'},
+                  text: {'font-size': '15px', 'font-weight': '600', 'color': palettes[i % 2].$3},
+                  kids: ['Meeting $i'],
+                ),
+                // Inner repeated sub-group (3 style leaves + 1 text leaf <= 5 params) whose style leaves
+                // vary in lockstep with outer EventCard: must skip tone-hoisting so outer `touches` succeeds.
+                _el(
+                  'div',
+                  id: 'erow_$i',
+                  attrs: const {'class': 'event-time-row'},
+                  style: {
+                    'display': 'flex',
+                    'flex-direction': 'row',
+                    'column-gap': '6px',
+                    'background-color': palettes[i % 2].$1,
+                    'border-top-width': '1px',
+                    'border-top-style': 'solid',
+                    'border-top-color': palettes[i % 2].$2,
+                  },
+                  kids: [
+                    _el('span', id: 'st_$i', style: const {'display': 'inline'}, text: {'font-size': '12px', 'color': palettes[i % 2].$3}, kids: ['${9 + i}:00 – ${10 + i}:00']),
+                  ],
+                ),
+              ],
+            ),
+        ],
+      );
+
+      final code = _emitSingle(root, id: 'schedule_screen');
+      // Outer `_EventCard` MUST extract cleanly (inner row must NOT break outer `touches`).
+      expect(code, contains('class _EventCard extends StatelessWidget'));
+      expect(code, contains('const _eventCardTone ='));
+      expect(code, isNot(contains('const _eventTimeRowTone')));
+    });
+
+    test('preserves data-record param when pure_states prunes parameters on interactive hover cards', () {
+      Map<String, dynamic> hoverCard(int i) => _el(
+        'article',
+        id: 'hcard_$i',
+        component: const {'name': 'TaskCard', 'props': {}},
+        style: const {
+          'display': 'flex',
+          'flex-direction': 'column',
+          'row-gap': '8px',
+          'padding-top': '12px',
+          'padding-bottom': '12px',
+          'padding-left': '14px',
+          'padding-right': '14px',
+          'background-color': 'rgb(255, 255, 255)',
+          'border-top-width': '1px',
+          'border-top-style': 'solid',
+          'border-top-color': 'rgb(226, 232, 240)',
+          'border-top-left-radius': '10px',
+          'border-top-right-radius': '10px',
+          'border-bottom-right-radius': '10px',
+          'border-bottom-left-radius': '10px',
+        },
+        states: {
+          'hcard_$i:hover': {
+            'style': {'background-color': 'rgb(248, 250, 252)'},
+          },
+        },
+        kids: [
+          _el('span', id: 'hk_$i', style: const {'display': 'inline'}, text: const {'font-size': '11px', 'color': 'rgb(100, 116, 139)'}, kids: ['LIN-${200 + i}']),
+          _el('h3', id: 'ht_$i', style: const {'display': 'block'}, text: const {'font-size': '14px', 'font-weight': '600', 'color': 'rgb(15, 23, 42)'}, kids: ['Task title $i']),
+          _el('p', id: 'hd_$i', style: const {'display': 'block'}, text: const {'font-size': '12px', 'color': 'rgb(71, 85, 105)'}, kids: ['Task detail body $i']),
+          _el('span', id: 'ha_$i', style: const {'display': 'inline'}, text: const {'font-size': '11px', 'color': 'rgb(59, 130, 246)'}, kids: ['Assignee $i']),
+          _el('span', id: 'hb_$i', style: const {'display': 'inline'}, text: const {'font-size': '11px', 'color': 'rgb(16, 185, 129)'}, kids: ['Sprint $i']),
+          _el('span', id: 'hc_$i', style: const {'display': 'inline'}, text: const {'font-size': '11px', 'color': 'rgb(245, 158, 11)'}, kids: ['${i + 1} pts']),
+        ],
+      );
+
+      final root = _el(
+        'section',
+        id: 'col',
+        component: const {'repeat': 'tasks'},
+        style: const {'display': 'flex', 'flex-direction': 'column', 'row-gap': '10px', 'width': '360px'},
+        kids: [for (var i = 0; i < 5; i++) hoverCard(i)],
+      );
+
+      final code = _emitSingle(
+        root,
+        id: 'kanban_screen',
+        stateIndex: {for (var i = 0; i < 5; i++) 'hcard_$i:hover': ['hcard_$i']},
+      );
+      expect(code, contains('class _TaskCard extends StatefulWidget'));
+      expect(code, contains('const _TaskCard({required this.data});'));
+      expect(code, contains('widget.data.'));
+    });
+
+    test('_uniteByComponent refuses to wrap unequal children lists in Sel', () {
+      Map<String, dynamic> card(int i, {required bool withFooter}) => _el(
+        'article',
+        id: 'uc_$i',
+        component: const {'name': 'FeedCard', 'props': {}},
+        style: const {
+          'display': 'flex',
+          'flex-direction': 'column',
+          'row-gap': '6px',
+          'padding-top': '12px',
+          'padding-bottom': '12px',
+          'padding-left': '14px',
+          'padding-right': '14px',
+          'background-color': 'rgb(255, 255, 255)',
+          'border-top-width': '1px',
+          'border-top-style': 'solid',
+          'border-top-color': 'rgb(226, 232, 240)',
+          'border-top-left-radius': '10px',
+          'border-top-right-radius': '10px',
+          'border-bottom-right-radius': '10px',
+          'border-bottom-left-radius': '10px',
+        },
+        kids: [
+          _el('h4', id: 'ut_$i', style: const {'display': 'block'}, text: const {'font-size': '14px', 'font-weight': '600', 'color': 'rgb(15, 23, 42)'}, kids: ['Headline $i']),
+          _el('p', id: 'ub_$i', style: const {'display': 'block'}, text: const {'font-size': '12px', 'color': 'rgb(71, 85, 105)'}, kids: ['Summary copy $i']),
+          if (withFooter)
+            _el('span', id: 'uf_$i', style: const {'display': 'inline'}, text: const {'font-size': '11px', 'color': 'rgb(100, 116, 139)'}, kids: ['Footer $i']),
+        ],
+      );
+
+      final root = _el(
+        'div',
+        id: 'feed',
+        style: const {'display': 'flex', 'flex-direction': 'column', 'row-gap': '10px', 'width': '400px'},
+        kids: [
+          card(0, withFooter: true),
+          card(1, withFooter: true),
+          card(2, withFooter: false),
+          card(3, withFooter: false),
+        ],
+      );
+
+      final code = _emitSingle(root, id: 'feed_screen');
+      // Must NOT emit `children: (detailed ? [...] : [...])` list-level Sel duplication.
+      expect(code, isNot(contains('children: (detailed ?')));
+      expect(code, isNot(contains('children: (alt ?')));
+      expect(code, contains('class _FeedCard extends StatelessWidget'));
+    });
+
+    test('_StyleSheet._maybeHoistDataField preserves substituted TextStyle Toks inside nested RecordX args', () {
+      // Nested outer + inner data-record widgets where outer forwards a varying
+      // TextStyle Tok into inner's `data: (style: ..., ...)` RecordX call site.
+      // Regression test for `styles.dart` `_maybeHoistDataField` unwrapping `Tok`
+      // before checking `subst.containsKey(val)`, which hardcoded `styles.*Text`.
+      const colors = ['rgb(30, 64, 175)', 'rgb(22, 101, 52)', 'rgb(153, 27, 27)', 'rgb(107, 33, 168)', 'rgb(146, 64, 14)'];
+      Map<String, dynamic> card(int i) => _el(
+        'article',
+        id: 'nc_$i',
+        component: const {'name': 'ThreadCard', 'props': {}},
+        style: const {
+          'display': 'flex',
+          'flex-direction': 'column',
+          'row-gap': '8px',
+          'padding-top': '12px',
+          'padding-bottom': '12px',
+          'padding-left': '14px',
+          'padding-right': '14px',
+          'background-color': 'rgb(255, 255, 255)',
+          'border-top-width': '1px',
+          'border-top-style': 'solid',
+          'border-top-color': 'rgb(226, 232, 240)',
+        },
+        kids: [
+          _el('span', id: 'na_$i', style: const {'display': 'inline'}, text: const {'font-size': '11px', 'color': 'rgb(100, 116, 139)'}, kids: ['Badge $i']),
+          _el('span', id: 'ns_$i', style: const {'display': 'inline'}, text: const {'font-size': '11px', 'color': 'rgb(59, 130, 246)'}, kids: ['Inbox']),
+          _el('span', id: 'nu_$i', style: const {'display': 'inline'}, text: const {'font-size': '11px', 'color': 'rgb(16, 185, 129)'}, kids: ['Active']),
+          _el(
+            'div',
+            id: 'nin_$i',
+            component: const {'name': 'ThreadSummary', 'props': {}},
+            style: const {
+              'display': 'flex',
+              'flex-direction': 'column',
+              'row-gap': '4px',
+              'padding-top': '6px',
+              'padding-bottom': '6px',
+              'background-color': 'rgb(248, 250, 252)',
+            },
+            kids: [
+              _el('span', id: 'nt1_$i', style: const {'display': 'inline'}, text: const {'font-size': '13px', 'color': 'rgb(15, 23, 42)'}, kids: ['Sender $i']),
+              _el('span', id: 'nt2_$i', style: const {'display': 'inline'}, text: const {'font-size': '12px', 'color': 'rgb(71, 85, 105)'}, kids: ['Time $i']),
+              _el('span', id: 'nt3_$i', style: const {'display': 'inline'}, text: const {'font-size': '12px', 'color': 'rgb(100, 116, 139)'}, kids: ['Channel $i']),
+              _el('span', id: 'nt4_$i', style: const {'display': 'inline'}, text: const {'font-size': '12px', 'color': 'rgb(51, 65, 85)'}, kids: ['Tag $i']),
+              _el('span', id: 'nt5_$i', style: const {'display': 'inline'}, text: const {'font-size': '12px', 'color': 'rgb(30, 41, 59)'}, kids: ['Status $i']),
+              _el(
+                'p',
+                id: 'np_$i',
+                style: const {'display': 'block'},
+                text: {'font-size': '14px', 'font-weight': '600', 'color': colors[i]},
+                kids: ['Preview line $i'],
+              ),
+            ],
+          ),
+        ],
+      );
+
+      final root = _el(
+        'div',
+        id: 'inbox',
+        style: const {'display': 'flex', 'flex-direction': 'column', 'row-gap': '10px', 'width': '420px'},
+        text: const {'font-size': '12px', 'color': 'rgb(15, 23, 42)'},
+        kids: [for (var i = 0; i < 5; i++) card(i)],
+      );
+
+      final tmp = Directory.systemTemp.createTempSync('h2f_nested_rec_');
+      try {
+        final emitted = emitPages(
+          [_makePage(root, id: 'inbox_screen')],
+          tmp.path,
+          const Options(sourceShapeOnly: true, states: false, foldRepeats: true, splitStyles: true),
+        );
+        final screenCode = File(emitted.files.firstWhere((p) => p.endsWith('inbox_screen.dart'))).readAsStringSync();
+        expect(screenCode, contains('class _ThreadSummary extends StatelessWidget'));
+        expect(screenCode, contains('class _ThreadCard extends StatelessWidget'));
+        // Outer `_ThreadCard` must forward `data.style` (NOT hardcoded `styles.*Text`) into `_ThreadSummary(data: ...)`.
+        final outerIdx = screenCode.indexOf('class _ThreadCard extends StatelessWidget');
+        final outerEnd = screenCode.indexOf('\nconst ', outerIdx);
+        final outerBody = screenCode.substring(outerIdx, outerEnd > 0 ? outerEnd : screenCode.length);
+        final summaryCallIdx = outerBody.indexOf('_ThreadSummary(');
+        expect(summaryCallIdx, greaterThan(0));
+        final summaryCall = outerBody.substring(summaryCallIdx);
+        expect(summaryCall, contains('style: data.style'));
+        expect(summaryCall, isNot(contains('style: styles.')));
+      } finally {
+        if (tmp.existsSync()) tmp.deleteSync(recursive: true);
+      }
+    });
+  });
+}

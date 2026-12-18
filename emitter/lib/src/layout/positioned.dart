@@ -378,8 +378,13 @@ extension _Positioned on Emitter {
 
       X? shareSizeX(Len? l, String? rawExpr, String of, {required bool isConst}) {
         if (rawExpr == null) return null;
-        if (l != null && l.keyword == null && l.share != null && rawExpr == _shareOf(l, of)) {
-          return _sharePlusX(l.share!, l.px, of);
+        if (l != null && l.keyword == null && l.share != null && !l.viewport) {
+          final base = _shareOf(l, of);
+          if (rawExpr == base) return _sharePlusX(l.share!, l.px, of);
+          final wrapped = '($base)';
+          if (rawExpr.startsWith(wrapped) && l.share != 0 && l.share != 1) {
+            return Then(Call('', pos: [_sharePlusX(l.share!, l.px, of)], ctorConst: false), rawExpr.substring(wrapped.length));
+          }
         }
         return Lit(rawExpr, k: isConst);
       }

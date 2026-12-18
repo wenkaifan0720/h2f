@@ -403,6 +403,7 @@ class Emitter {
   }
 
   final List<_DataDecl> _dataDecls = [];
+  final List<(String name, RecordX value)> _toneDecls = [];
   bool _usesCssBox = false, _usesPictures = false, _usesUi = false;
   bool usesRequests = false;
   bool usesNavigation = false;
@@ -507,14 +508,15 @@ class Emitter {
       if (verifyWhole) {
         final defMap = {for (final d in _defs) d.name: d};
         final declMap = {for (final dd in _dataDecls) dd.name: dd.items};
+        final toneMap = {for (final (nm, rec) in _toneDecls) nm: rec};
         final afterMemo = Map<X, String>.identity();
-        final afterWhole = _wholeTreeKey(_tree!, defs: defMap, dataDecls: declMap, memo: afterMemo);
+        final afterWhole = _wholeTreeKey(_tree!, defs: defMap, dataDecls: declMap, toneDecls: toneMap, memo: afterMemo);
         if (beforeWhole != afterWhole) {
           final stage = beforeWhole != afterWidgetsWhole ? 'WIDGETS' : 'REPEATS';
           final badDefs = <String>[];
           for (final r in _refs) {
             if (r.call == null) continue;
-            final exp = _wholeTreeKey(r.call!, defs: defMap, dataDecls: declMap, memo: afterMemo);
+            final exp = _wholeTreeKey(r.call!, defs: defMap, dataDecls: declMap, toneDecls: toneMap, memo: afterMemo);
             if (exp != beforeRefs![r]) {
               if (!badDefs.contains(r.call!.name)) badDefs.add(r.call!.name);
             }
@@ -534,6 +536,7 @@ class Emitter {
         _fuseContainersFinal();
       }
       _pruneDegenerateSelsAndDeadLocalStates();
+      if (options.foldRepeats) _phase('repeats post-state', () => _foldRepeats(postState: true));
       _countCssBox();
     } finally {
       mathViewportWidth = was.$1;
@@ -937,7 +940,10 @@ class Emitter {
     var hoistedWithSize = hoistedWithSizeRaw;
     var defs = [for (final d in _defs) _renderDef(d, sheet: sheet)];
     var animDefs = [for (final ad in _animWidgetDefs) _renderAnimWidgetDef(ad, sheet: sheet)];
-    var dataDecls = [for (final d in _dataDecls) _renderDataDecl(d, sheet: sheet)];
+    var dataDecls = [
+      for (final (nm, rec) in _toneDecls) _renderToneDecl(nm, rec, sheet: sheet),
+      for (final d in _dataDecls) _renderDataDecl(d, sheet: sheet),
+    ];
     const unfocusStmt = 'FocusManager.instance.primaryFocus?.unfocus();';
     final unfocusParts = [body, ...hoistedWithSize, ...defs, ...animDefs, ...dataDecls];
     final unfocusCount = unfocusParts.fold<int>(0, (acc, s) => acc + unfocusStmt.allMatches(s).length);
@@ -1013,7 +1019,11 @@ class Emitter {
       // partitioning. No name recovery from generated declarations is needed.
       final defEntries = [for (final (i, d) in defs.indexed) (defNames[i], d)];
       final animEntries = [for (final (i, d) in animDefs.indexed) (animNames[i], d)];
-      final dataEntries = [for (final (i, d) in dataDecls.indexed) (_dataDecls[i].name, d)];
+      final dataDeclNames = [
+        for (final (nm, _) in _toneDecls) nm,
+        for (final d in _dataDecls) d.name,
+      ];
+      final dataEntries = [for (final (i, d) in dataDecls.indexed) (dataDeclNames[i], d)];
       final reachable = <String>{};
       final queue = <String>[...sizeLocals, ...hoistedWithSize, body, ..._pureStateDecls];
       void scanSource(String src, List<(String?, String)> pool, Set<String> seen) {
@@ -1365,8 +1375,13 @@ class Emitter {
       ],
       if (!hasStyles) ...[
         for (final d in screenVars.declarations()) ...['', d],
-        for (final e in _svgs.entries)
-          if (allParts.any((s) => s.contains(e.value))) ...['', 'const ${e.value} = ${_raw(e.key)};'],
+        for (final d in _StyleSheet._factorSvgTemplates(
+          [
+            for (final e in _svgs.entries)
+              if (allParts.any((s) => s.contains(e.value))) (e.value, e.key),
+          ],
+          {...options.reservedNames, screenClass, for (final d in _defs) d.name, ..._svgs.values, ..._images.values},
+        )) ...['', d],
         for (final e in _images.entries) ...['', "final ${e.value} = base64Decode('${e.key}');"],
         if (_motion.isNotEmpty) ...[
           '',
@@ -11993,6 +12008,8 @@ class Emitter {
   String? _identity(Ref r) {
     final n = _refNode[r];
     if (n == null) return null;
+    final comp = n.component?.name?.trim();
+    if (comp != null && comp.isNotEmpty) return '${n.tag}|comp:$comp';
     final cls = n.attrs['class']?.trim().replaceAll(RegExp(r'\s+'), ' ');
     if (cls != null && cls.isNotEmpty) {
       final parts = cls.split(' ').where((c) => c.isNotEmpty).toList();
@@ -12011,7 +12028,34 @@ class Emitter {
       final parentName = _nameOf(n.parent!);
       if (parentName != null) return 'dl.$parentName>div';
     }
+    if (_repeatOf(n) case final rep?) return '${n.tag}|rep:$rep';
     return null;
+  }
+
+  /// JSX `.map()` repeat provenance inherited from [n]'s parent when [n] shares
+  /// its tag with at least one sibling inside that repeat container.
+  static String? _repeatOf(Node n) {
+    final parent = n.parent;
+    final rep = parent?.component?.repeat?.trim();
+    if (parent == null || rep == null || rep.isEmpty) return null;
+    var sameTag = 0;
+    for (final k in parent.elementKids) {
+      if (k.tag == n.tag && ++sameTag >= 2) return rep;
+    }
+    return null;
+  }
+
+  static String? _singularizeRepeat(String? raw) {
+    final w = _words(raw);
+    if (w == null || w.length < 3) return w;
+    if (w.endsWith('ies') && w.length > 4) return '${w.substring(0, w.length - 3)}y';
+    if (w.endsWith('ses') || w.endsWith('xes') || w.endsWith('ches') || w.endsWith('shes')) {
+      return w.substring(0, w.length - 2);
+    }
+    if (w.endsWith('s') && !w.endsWith('ss') && !w.endsWith('us') && !w.endsWith('is')) {
+      return w.substring(0, w.length - 1);
+    }
+    return w;
   }
 
   /// A class name from the layer-name, else the tag and the element's index.
@@ -12105,6 +12149,7 @@ class Emitter {
   /// `id`, its `aria-label` or `role`, a landmark's tag with its heading
   /// (`menuSection`), its `layer-name`. Null where it has none.
   String? _nameOf(Node n) => _names.putIfAbsent(n, () {
+    if (_words(n.component?.name) case final w?) return w;
     for (final c in (n.attrs['class'] ?? '').trim().split(RegExp(r'\s+'))) {
       if (c.isNotEmpty && !_isUtility(c)) {
         if (_words(c) case final w?) return w;
@@ -12115,6 +12160,9 @@ class Emitter {
     final role = n.attrs['role'];
     if (role != null && role != 'presentation' && role != 'none') {
       if (_words(role) case final w?) return w;
+    }
+    if (_repeatOf(n) case final rep?) {
+      if (_singularizeRepeat(rep) case final w?) return w;
     }
     if (const {'header', 'nav', 'main', 'footer', 'section', 'article', 'aside', 'form', 'dialog'}.contains(n.tag)) {
       final heading = _headingOf(n);
@@ -12302,6 +12350,7 @@ class Emitter {
         if (r.extractable || r.forced) r: _wholeTreeKey(r.body, memo: preMemo),
     };
     _uniteByAttribute();
+    _uniteByComponent();
     lap('unite');
     final groups = <String, List<Ref>>{};
     final leavesOf = Map<Ref, List<_Leaf>>.identity();
@@ -12396,6 +12445,33 @@ class Emitter {
       bucket[k] = id!;
       isNamedBucket[k] = isNamed;
     }
+    // Track every Ref strictly inside a multi-instance group so tone-hoisting
+    // never replaces raw style AST leaves inside an enclosing repeated widget
+    // (which would prevent outer `touches` from reaching those leaves).
+    final insideMultiGroup = Set<Ref>.identity();
+    void markMultiDescendants(X x, {required bool root}) {
+      if (x is Ref) {
+        if (!root && !insideMultiGroup.add(x)) return;
+        markMultiDescendants(x.body, root: false);
+        return;
+      }
+      if (x is Sel) {
+        markMultiDescendants(x.on, root: false);
+        markMultiDescendants(x.off, root: false);
+        return;
+      }
+      for (final k in _kids(x)) {
+        markMultiDescendants(k, root: false);
+      }
+    }
+
+    for (final g in groups.values) {
+      if (g.length >= 2) {
+        for (final r in g) {
+          markMultiDescendants(r, root: true);
+        }
+      }
+    }
     // When a shape group exceeds our parameter budget (`> 5` distinct non-Key
     // varying leaves) or mixes many distinct TextStyle/Color variants, split by
     // look (`Color|TextStyle`) so cohesive visual subgroups still extract cleanly
@@ -12421,7 +12497,46 @@ class Emitter {
           final forwardedEst = (options.states && _usesStates && !options.keys && !options.referenceOnly)
               ? _estimatedForwardedStateParams(g.first.body, const {})
               : 0;
-          if (styleDiffs > 3 || varyingSeries.length + forwardedEst > _maxExtractedParams) {
+          final uiCount = _uiWidgetCount(g.first.body);
+          final distinctOwners = {
+            for (var i = 0; i < first.length; i++)
+              if (first[i].owner != null && g.any((r) => leavesOf[r]!.length <= i || leavesOf[r]![i].key != first[i].key))
+                '${first[i].type}::${[for (final r in g) leavesOf[r]![i].key].join('|||')}',
+          };
+          final styleTypes = const {'Color', 'TextStyle', 'EdgeInsets', 'Decoration', 'BoxDecoration'};
+          final styleSeries = <String>{};
+          final styleColIndices = <int>[];
+          for (var i = 0; i < first.length; i++) {
+            final varies = g.any((r) => leavesOf[r]!.length <= i || leavesOf[r]![i].key != first[i].key);
+            if (!varies) continue;
+            final isGuardKey = options.keys && first[i].role == 'id' && first[i].owner == null;
+            if (!isGuardKey && first[i].owner == null && styleTypes.contains(first[i].type)) {
+              final sk = '${first[i].type}::${[for (final r in g) leavesOf[r]![i].key].join('|||')}';
+              if (styleSeries.add(sk)) styleColIndices.add(i);
+            }
+          }
+          var effectiveVarying = varyingSeries.length;
+          if (!g.any(insideMultiGroup.contains) &&
+              g.length >= 4 &&
+              (styleColIndices.length >= 3 ||
+                  (styleColIndices.length >= 2 && varyingSeries.length + forwardedEst > _maxExtractedParams))) {
+            final tones = <String>{
+              for (final r in g) [for (final i in styleColIndices) _exprKey(leavesOf[r]![i].x)].join('|||'),
+            };
+            if (tones.length >= 2 &&
+                tones.length * 2 <= g.length &&
+                g.every((r) => styleColIndices.every((i) => _isHoistableConst(leavesOf[r]![i].x)))) {
+              effectiveVarying = varyingSeries.length - styleColIndices.length + 1;
+            }
+          }
+          final canBundleData =
+              effectiveVarying >= 2 &&
+              effectiveVarying <= 12 &&
+              1 + distinctOwners.length + forwardedEst <= _maxExtractedParams &&
+              uiCount >= 5 &&
+              (g.length - 1) * uiCount >= 12 + effectiveVarying &&
+              (isNamedBucket[k]! || g.length >= 3);
+          if (!canBundleData && (styleDiffs > 3 || effectiveVarying + forwardedEst > _maxExtractedParams)) {
             final byLook = <String, List<Ref>>{};
             for (final r in g) {
               final lk = [
@@ -12523,7 +12638,16 @@ class Emitter {
       return c != 0 ? c : a.$2.compareTo(b.$2);
     });
     for (final (_, _, g, fam, isNamed) in flatTasks) {
-      _share(g, leavesOf, namesOf, taken, instances: true, family: fam, isNamedGroup: isNamed);
+      _share(
+        g,
+        leavesOf,
+        namesOf,
+        taken,
+        instances: true,
+        family: fam,
+        isNamedGroup: isNamed,
+        allowToneHoist: !g.any(insideMultiGroup.contains),
+      );
     }
     lap('shapes and share');
     // Never let a single-use `alone` widget hijack a subtree inside an already
@@ -12561,6 +12685,7 @@ class Emitter {
       // Post-extraction whole-tree safety net: verify every extracted widget
       // expands identically to its pre-extraction subtree after all `alone`
       // and `_ownerBuilders` edits; roll back any violating `_Def` to a fixpoint.
+      final toneMap = {for (final (nm, rec) in _toneDecls) nm: rec};
       while (true) {
         final defMap = {for (final d in _defs) d.name: d};
         final afterMemo = Map<X, String>.identity();
@@ -12568,7 +12693,7 @@ class Emitter {
         for (final r in _refs) {
           final call = r.call;
           if (call == null || !defMap.containsKey(call.name)) continue;
-          if (_wholeTreeKey(call, defs: defMap, memo: afterMemo) != preDigest[r]) {
+          if (_wholeTreeKey(call, defs: defMap, toneDecls: toneMap, memo: afterMemo) != preDigest[r]) {
             badNames.add(call.name);
           }
         }
@@ -12714,6 +12839,236 @@ class Emitter {
       }
       for (final MapEntry(key: r, value: body) in bodies.entries) {
         r.body = body;
+      }
+    }
+    _ownerOrder.clear();
+  }
+
+  /// Unifies compatible structural shapes of the same JSX component
+  /// (`Node.component.name`) or `.map()` repeat siblings (`_repeatOf`) into a
+  /// shared widget parameterized by its distinguishing boolean JSX prop (or a
+  /// clean variant boolean when both shapes share `>= 50%` of structure).
+  void _uniteByComponent() {
+    final widgetsOf = <String, Set<Ref>>{};
+    void find(X x, Set<String> inside) {
+      if (x is Ref && x.id.isNotEmpty && !inside.contains(x.id)) {
+        (widgetsOf[x.id] ??= Set.identity()).add(x);
+        inside = {...inside, x.id};
+      }
+      for (final k in _kids(x)) {
+        find(k, inside);
+      }
+    }
+
+    find(_tree!, const {});
+    final byComp = <String, List<Ref>>{};
+    for (final r in _refs) {
+      final n = _refNode[r];
+      if (n == null || (!r.extractable && !r.forced)) continue;
+      if (widgetsOf[r.id]?.length != 1 || !widgetsOf[r.id]!.contains(r)) continue;
+      String? key;
+      final comp = n.component?.name?.trim();
+      if (comp != null && comp.isNotEmpty) {
+        key = '${n.tag}|comp:$comp';
+      } else if (_repeatOf(n) case final rep?) {
+        key = '${n.tag}|rep:${n.parent!.id}:$rep';
+      }
+      if (key == null) continue;
+      final list = byComp.putIfAbsent(key, () => []);
+      if (!list.any((x) => identical(x, r))) list.add(r);
+    }
+
+    Set<String> selAttrsOf(X root) {
+      final out = <String>{};
+      void walk(X x) {
+        if (x is Sel) {
+          out.add(x.attr);
+          walk(x.on);
+          walk(x.off);
+          return;
+        }
+        for (final k in _kids(x)) {
+          walk(k);
+        }
+      }
+
+      walk(root);
+      return out;
+    }
+
+    bool hasListSel(X root) {
+      if (root is Sel) {
+        if (root.on is ListX || root.off is ListX) return true;
+        return hasListSel(root.on) || hasListSel(root.off);
+      }
+      for (final k in _kids(root)) {
+        if (hasListSel(k)) return true;
+      }
+      return false;
+    }
+
+    bool mergeWithinBudget(List<Ref> merged, Map<Ref, X> bodies) {
+      final prev = <Ref, X>{for (final r in bodies.keys) r: r.body};
+      for (final MapEntry(key: r, value: body) in bodies.entries) {
+        r.body = body;
+      }
+      final leavesByRef = Map<Ref, List<_Leaf>>.identity();
+      String? firstSig;
+      var uiCount = 0;
+      var forwardedEst = 0;
+      try {
+        for (final r in merged) {
+          final sig = StringBuffer();
+          final leaves = <_Leaf>[];
+          _slots = {};
+          _walk(r.body, sig, leaves, '');
+          _slots = null;
+          final s = sig.toString();
+          if (firstSig == null) {
+            firstSig = s;
+          } else if (s != firstSig) {
+            return false;
+          }
+          leavesByRef[r] = leaves;
+        }
+        uiCount = _uiWidgetCount(merged.first.body);
+        if (options.states && _usesStates && !options.keys && !options.referenceOnly) {
+          forwardedEst = _estimatedForwardedStateParams(merged.first.body, const {});
+        }
+      } finally {
+        for (final MapEntry(key: r, value: body) in prev.entries) {
+          r.body = body;
+        }
+      }
+      final first = leavesByRef[merged.first]!;
+      if (merged.any((r) => leavesByRef[r]!.length != first.length)) return false;
+      final contentSeries = <String>{};
+      final ownerSeries = <String>{};
+      const styleTypes = {'Color', 'TextStyle', 'EdgeInsets', 'Decoration', 'BoxDecoration'};
+      final styleSeries = <String>{};
+      final styleIndices = <int>[];
+      for (var i = 0; i < first.length; i++) {
+        final varies = merged.any((r) => leavesByRef[r]!.length <= i || leavesByRef[r]![i].key != first[i].key);
+        if (!varies) continue;
+        final sk = '${first[i].type}::${[for (final r in merged) leavesByRef[r]![i].key].join('|||')}';
+        if (first[i].owner != null) {
+          ownerSeries.add(sk);
+          continue;
+        }
+        if (options.keys && first[i].role == 'id') continue;
+        contentSeries.add(sk);
+        if (styleTypes.contains(first[i].type) && styleSeries.add(sk)) styleIndices.add(i);
+      }
+      var effective = contentSeries.length;
+      if (merged.length >= 4 &&
+          (styleIndices.length >= 3 ||
+              (styleIndices.length >= 2 && contentSeries.length + forwardedEst > _maxExtractedParams))) {
+        final tones = <String>{
+          for (final r in merged) [for (final i in styleIndices) _exprKey(leavesByRef[r]![i].x)].join('|||'),
+        };
+        if (tones.length >= 2 &&
+            tones.length * 2 <= merged.length &&
+            merged.every((r) => styleIndices.every((i) => _isHoistableConst(leavesByRef[r]![i].x)))) {
+          effective = contentSeries.length - styleIndices.length + 1;
+        }
+      }
+      if (effective + forwardedEst <= _maxExtractedParams) return true;
+      return effective <= 12 &&
+          1 + ownerSeries.length + forwardedEst <= _maxExtractedParams &&
+          uiCount >= 5 &&
+          (merged.length - 1) * uiCount >= 12 + effective;
+    }
+
+    final sizes = Expando<int>();
+    for (final rs in byComp.values) {
+      if (rs.length < 2) continue;
+      final usedFlags = <String>{
+        for (final r in rs) ...selAttrsOf(r.body),
+      };
+      for (var round = 0; round < 3; round++) {
+        _ownerOrder.clear();
+        final shapes = <String, List<Ref>>{};
+        for (final r in rs) {
+          shapes.putIfAbsent(_shapeOf(r.body, '', {}), () => []).add(r);
+        }
+        if (shapes.length < 2 || shapes.length > 8) break;
+        final shapeList = shapes.values.toList();
+        (List<Ref> on, List<Ref> off, String propName, bool explicitProp, double ratio, Map<Ref, X> bodies)? best;
+        for (var i = 0; i < shapeList.length; i++) {
+          final a = shapeList[i];
+          if (selAttrsOf(a.first.body).length >= 2) continue;
+          final sizeA = _expanded(a.first.body, sizes);
+          for (var j = i + 1; j < shapeList.length; j++) {
+            final b = shapeList[j];
+            if (selAttrsOf(b.first.body).length >= 2) continue;
+            final sizeB = _expanded(b.first.body, sizes);
+            if (sizeA + sizeB > 20000) continue;
+
+            // Prefer an explicit distinguishing boolean JSX prop from `component.props`.
+            String? propName;
+            var aOn = true;
+            var explicitProp = false;
+            final propKeys = <String>{
+              for (final r in a) ...?_refNode[r]?.component?.props.keys,
+              for (final r in b) ...?_refNode[r]?.component?.props.keys,
+            };
+            for (final pk in propKeys) {
+              final va = {for (final r in a) _refNode[r]?.component?.props[pk]};
+              final vb = {for (final r in b) _refNode[r]?.component?.props[pk]};
+              if (va.length == 1 && vb.length == 1 && va.single is bool && vb.single is bool && va.single != vb.single) {
+                final clean = Emitter._words(pk);
+                if (clean != null &&
+                    clean.isNotEmpty &&
+                    !usedFlags.contains(clean) &&
+                    _RepeatLoops._isLegalRecordField(clean)) {
+                  propName = clean;
+                  aOn = va.single as bool;
+                  explicitProp = true;
+                  break;
+                }
+              }
+            }
+            if (propName == null) {
+              final candidates = sizeA != sizeB
+                  ? const ['detailed', 'alt', 'variant', 'compact']
+                  : const ['alt', 'variant', 'detailed', 'compact'];
+              for (final c in candidates) {
+                if (!usedFlags.contains(c)) {
+                  propName = c;
+                  aOn = c == 'detailed' ? sizeA > sizeB : a.length <= b.length;
+                  break;
+                }
+              }
+            }
+            if (propName == null) continue;
+
+            final on = aOn ? a : b, off = aOn ? b : a;
+            final trial = Map<Ref, X>.identity(), memo = <(X, String), String>{};
+            var cost = 0;
+            final whole = _unite(on.first.body, off.first.body, true, propName, '', trial, memo, (n) => cost += n, sizes, {});
+            if (whole is Sel || hasListSel(whole) || cost * 2 > sizeA + sizeB) continue;
+            final candBodies = Map<Ref, X>.identity();
+            for (final r in on) {
+              candBodies[r] = _unite(r.body, off.first.body, true, propName, '', candBodies, memo, (_) {}, sizes, {});
+            }
+            for (final r in off) {
+              candBodies[r] = _unite(r.body, on.first.body, false, propName, '', candBodies, memo, (_) {}, sizes, {});
+            }
+            if (!mergeWithinBudget([...on, ...off], candBodies)) continue;
+            final ratio = cost / (sizeA + sizeB);
+            final better =
+                best == null ||
+                (explicitProp && !best.$4) ||
+                (explicitProp == best.$4 && ratio < best.$5);
+            if (better) best = (on, off, propName, explicitProp, ratio, candBodies);
+          }
+        }
+        if (best == null) break;
+        final (_, _, propName, _, _, bodies) = best;
+        usedFlags.add(propName);
+        for (final MapEntry(key: r, value: body) in bodies.entries) {
+          r.body = body;
+        }
       }
     }
     _ownerOrder.clear();
@@ -12903,6 +13258,7 @@ class Emitter {
     bool instances = false,
     List<Ref>? family,
     bool isNamedGroup = true,
+    bool allowToneHoist = false,
   }) {
     if (_hasParentDataRoot(g.first.body)) return;
     // What names it, read from [family] where given: the instances of its
@@ -12938,6 +13294,10 @@ class Emitter {
       for (final i in differ)
         if (first[i].owner == null && !(options.keys && first[i].role == 'id')) seriesOf(i),
     };
+    final distinctOwnerSeries = {
+      for (final i in differ)
+        if (first[i].owner != null) seriesOf(i),
+    };
     final distinctNonKeySeries = {
       for (final i in differ)
         if (!(options.keys && first[i].role == 'id' && first[i].owner == null)) seriesOf(i),
@@ -12945,8 +13305,48 @@ class Emitter {
     final forwardedStateParams = (options.states && _usesStates && !options.keys && !options.referenceOnly)
         ? _estimatedForwardedStateParams(g.first.body, {for (final d in _defs) d.name: d})
         : 0;
-    if (distinctContentSeries.length + forwardedStateParams > _maxExtractedParams ||
-        distinctNonKeySeries.length + forwardedStateParams > _maxExtractedParams + 3) {
+    final uiCount = _uiWidgetCount(g.first.body);
+
+    // Detect correlated visual style palettes (Color/TextStyle/EdgeInsets/Decoration)
+    // that repeat across >= 4 instances with <= half as many unique tones.
+    const styleLeafTypes = {'Color', 'TextStyle', 'EdgeInsets', 'Decoration', 'BoxDecoration'};
+    final styleSeriesSet = <String>{};
+    final styleRepIndices = <int>[];
+    for (final i in differ) {
+      if (first[i].owner != null || (options.keys && first[i].role == 'id')) continue;
+      if (!styleLeafTypes.contains(first[i].type)) continue;
+      if (styleSeriesSet.add(seriesOf(i))) styleRepIndices.add(i);
+    }
+    var canHoistTones = false;
+    if (allowToneHoist &&
+        g.length >= 4 &&
+        (styleRepIndices.length >= 3 ||
+            (styleRepIndices.length >= 2 && distinctContentSeries.length + forwardedStateParams > _maxExtractedParams))) {
+      final toneKeys = <String>{
+        for (final r in g) [for (final i in styleRepIndices) _exprKey(leavesOf[r]![i].x)].join('|||'),
+      };
+      if (toneKeys.length >= 2 &&
+          toneKeys.length * 2 <= g.length &&
+          g.every((r) => styleRepIndices.every((i) => _isHoistableConst(leavesOf[r]![i].x)))) {
+        canHoistTones = true;
+      }
+    }
+    final effectiveContentCount = canHoistTones
+        ? distinctContentSeries.length - styleRepIndices.length + 1
+        : distinctContentSeries.length;
+
+    final bundleContent =
+        g.length > 1 &&
+        effectiveContentCount + forwardedStateParams > _maxExtractedParams &&
+        effectiveContentCount >= 2 &&
+        effectiveContentCount <= 12 &&
+        1 + distinctOwnerSeries.length + forwardedStateParams <= _maxExtractedParams &&
+        uiCount >= 5 &&
+        (g.length - 1) * uiCount >= 12 + effectiveContentCount &&
+        (isNamedGroup || g.length >= 3);
+    if (!bundleContent &&
+        (effectiveContentCount + forwardedStateParams > _maxExtractedParams ||
+            (!canHoistTones && distinctNonKeySeries.length + forwardedStateParams > _maxExtractedParams + 3))) {
       return;
     }
 
@@ -13069,15 +13469,50 @@ class Emitter {
       }
       return;
     }
+    String? toneParam;
+    if (canHoistTones) {
+      final okToneFields = styleRepIndices.every((i) => _RepeatLoops._isLegalRecordField(names[i]!));
+      if (okToneFields) {
+        for (final cand in const ['tone', 'palette', 'look', 'theme']) {
+          if (!used.contains(cand) && !_reservedParams.contains(cand) && !tokens.isTaken(cand)) {
+            toneParam = cand;
+            break;
+          }
+        }
+      }
+      if (toneParam == null) {
+        // Fallback: if we depended on tone collapsing to stay within budget, bail cleanly.
+        if (distinctContentSeries.length + forwardedStateParams > _maxExtractedParams && !bundleContent) return;
+        if (bundleContent && distinctContentSeries.length > 12) return;
+      } else {
+        pendingReserve.add(toneParam);
+      }
+    }
+    String? bundleParam;
+    if (bundleContent) {
+      final isContent = [
+        for (final i in differ) first[i].owner == null && !(options.keys && first[i].role == 'id'),
+      ];
+      for (var k = 0; k < differ.length; k++) {
+        if (!isContent[k]) continue;
+        final fn = names[differ[k]]!;
+        if (!_RepeatLoops._isLegalRecordField(fn)) return;
+      }
+      for (final cand in const ['data', 'props', 'item', 'entry']) {
+        if (!used.contains(cand) && cand != toneParam && !_reservedParams.contains(cand) && !tokens.isTaken(cand)) {
+          bundleParam = cand;
+          break;
+        }
+      }
+      if (bundleParam == null) return;
+      pendingReserve.add(bundleParam);
+    }
     // Commit reserved parameter names only after full validation succeeds.
     for (final p in pendingReserve) {
       tokens.reserve(p);
     }
     taken.add(name);
     final subst = Map<X, X>.identity();
-    for (final i in differ) {
-      subst[first[i].x] = Param(names[i]!);
-    }
     final comments = namesOf[g.first]!;
     final silent = Set<X>.identity()
       ..addAll([
@@ -13090,11 +13525,180 @@ class Emitter {
         layer != null && layer.isNotEmpty && named.every((r) => r.name?.replaceAll(RegExp(r'\s+'), ' ').trim() == layer)
         ? layer
         : null;
-    final params = <String, String>{for (final i in differ) names[i]!: first[i].type};
     final owners = {
       for (final i in differ)
         if (first[i].owner case final o?) o: names[i]!,
     };
+
+    // Hoist unique style-tone records when `toneParam != null`.
+    String? toneRecordType;
+    final toneConstByRef = Map<Ref, Lit>.identity();
+    final styleSeriesKeys = toneParam == null ? const <String>{} : styleSeriesSet;
+    if (toneParam != null) {
+      final toneFields = <(String, String, int)>[];
+      final seenToneF = <String>{};
+      for (final i in styleRepIndices) {
+        final fn = names[i]!;
+        if (seenToneF.add(fn)) toneFields.add((fn, first[i].type, i));
+      }
+      toneRecordType = '({${toneFields.map((f) => '${f.$2} ${f.$1}').join(', ')}})';
+      final rawStem = name.replaceFirst(RegExp(r'^_+'), '');
+      final toneBase = '_${rawStem[0].toLowerCase()}${rawStem.substring(1)}Tone';
+      final usedToneNames = <String>{
+        ...taken,
+        ...options.reservedNames,
+        screenClass,
+        for (final (nm, _) in _toneDecls) nm,
+        for (final dd in _dataDecls) dd.name,
+        ..._svgs.values,
+        ..._images.values,
+      };
+      String claimToneName() {
+        if (!usedToneNames.contains(toneBase) && !tokens.isTaken(toneBase)) {
+          usedToneNames.add(toneBase);
+          return toneBase;
+        }
+        for (var s = 1;; s++) {
+          final cand = '$toneBase${_alphaSuffix(s)}';
+          if (!usedToneNames.contains(cand) && !tokens.isTaken(cand)) {
+            usedToneNames.add(cand);
+            return cand;
+          }
+        }
+      }
+
+      final toneByKey = <String, Lit>{};
+      for (final r in g) {
+        final tk = [for (final (_, _, idx) in toneFields) _exprKey(leavesOf[r]![idx].x)].join('|||');
+        toneConstByRef[r] = toneByKey.putIfAbsent(tk, () {
+          final tn = claimToneName();
+          final rec = RecordX([for (final (fn, _, idx) in toneFields) (fn, leavesOf[r]![idx].x)]);
+          _toneDecls.add((tn, rec));
+          return Lit(tn, k: true);
+        });
+      }
+    }
+
+    if (bundleParam != null) {
+      final contentFields = <(String, String, int)>[];
+      final seenFields = <String>{};
+      final nonContentParams = <String, String>{};
+      final nonContentIndices = <int>[];
+      for (final i in differ) {
+        final isContent = first[i].owner == null && !(options.keys && first[i].role == 'id');
+        if (isContent) {
+          final fn = names[i]!;
+          if (toneParam != null && styleSeriesKeys.contains(seriesOf(i))) {
+            subst[first[i].x] = Param('$bundleParam.$toneParam.$fn');
+          } else {
+            subst[first[i].x] = Param('$bundleParam.$fn');
+            if (seenFields.add(fn)) contentFields.add((fn, first[i].type, i));
+          }
+        } else {
+          final pn = names[i]!;
+          subst[first[i].x] = Param(pn);
+          nonContentParams[pn] = first[i].type;
+          nonContentIndices.add(i);
+        }
+      }
+      final recordParts = [
+        for (final f in contentFields) '${f.$2} ${f.$1}',
+        if (toneParam != null) '$toneRecordType $toneParam',
+      ];
+      final recordType = '({${recordParts.join(', ')}})';
+      final paramsList = <(String, String)>[
+        (bundleParam, recordType),
+        for (final e in nonContentParams.entries) (e.key, e.value),
+      ];
+      _defs.add(
+        _Def(
+          name,
+          paramsList,
+          g.first.body,
+          subst,
+          silent,
+          doc: doc,
+          owners: owners,
+          sources: [
+            for (final r in g)
+              if (_refNode[r] case final node?) node,
+          ],
+          roles: {
+            bundleParam: bundleParam,
+            for (final i in nonContentIndices) names[i]!: first[i].role,
+          },
+        ),
+      );
+      for (final r in g) {
+        for (final i in differ) {
+          _dynamicLeaf(leavesOf[r]![i].x, first[i].role);
+        }
+        r.call = Call(
+          name,
+          named: {
+            bundleParam: RecordX([
+              for (final (fn, _, idx) in contentFields) (fn, leavesOf[r]![idx].x),
+              if (toneParam != null) (toneParam, toneConstByRef[r]!),
+            ]),
+            for (final i in nonContentIndices) names[i]!: leavesOf[r]![i].x,
+          },
+        );
+      }
+      return;
+    }
+
+    if (toneParam != null) {
+      final paramsMap = <String, String>{};
+      final directIndices = <int>[];
+      for (final i in differ) {
+        final isContent = first[i].owner == null && !(options.keys && first[i].role == 'id');
+        if (isContent && styleSeriesKeys.contains(seriesOf(i))) {
+          subst[first[i].x] = Param('$toneParam.${names[i]!}');
+        } else {
+          final pn = names[i]!;
+          subst[first[i].x] = Param(pn);
+          paramsMap[pn] = first[i].type;
+          directIndices.add(i);
+        }
+      }
+      paramsMap[toneParam] = toneRecordType!;
+      _defs.add(
+        _Def(
+          name,
+          [for (final e in paramsMap.entries) (e.key, e.value)],
+          g.first.body,
+          subst,
+          silent,
+          doc: doc,
+          owners: owners,
+          sources: [
+            for (final r in g)
+              if (_refNode[r] case final node?) node,
+          ],
+          roles: {
+            for (final i in directIndices) names[i]!: first[i].role,
+            toneParam: toneParam,
+          },
+        ),
+      );
+      for (final r in g) {
+        for (final i in differ) {
+          _dynamicLeaf(leavesOf[r]![i].x, first[i].role);
+        }
+        r.call = Call(
+          name,
+          named: {
+            for (final i in directIndices) names[i]!: leavesOf[r]![i].x,
+            toneParam: toneConstByRef[r]!,
+          },
+        );
+      }
+      return;
+    }
+    for (final i in differ) {
+      subst[first[i].x] = Param(names[i]!);
+    }
+    final params = <String, String>{for (final i in differ) names[i]!: first[i].type};
     _defs.add(
       _Def(
         name,
@@ -13645,6 +14249,8 @@ class Emitter {
           leaf(l, c, 'double', ctx == 'Compressible.natural' ? 'naturalWidth' : 'naturalHeight');
         } else if (double.tryParse(c) != null && _numericLeafRoleMap.containsKey(ctx)) {
           leaf(l, c, 'double', _numericLeafRoleMap[ctx]!);
+        } else if (int.tryParse(c) != null && (ctx == 'TableBand.row' || ctx == 'TableSlot.row')) {
+          leaf(l, c, 'int', 'row');
         } else if (c == 'EdgeInsets.zero' && _insetLeafCtx.contains(ctx)) {
           leaf(l, '‹0,0,0,0›', 'EdgeInsets', ctx.endsWith('.margin') ? 'margin' : 'padding');
         } else if (ctx == 'StateOwner.localToggle' && (c == 'true' || c == 'false')) {
@@ -13738,6 +14344,10 @@ class Emitter {
           // to a side changes its numbers, never its shape.
           sig.write('‹${_insetSides(c)!.join(',')}›');
         }
+      case Call c when c.name.isEmpty && c.pos.length == 1 && c.named.isEmpty:
+        sig.write('(');
+        _walk(c.pos.single, sig, leaves, ctx, names);
+        sig.write(')');
       case Call c:
         final pushed = c.sourceNode is Node;
         if (pushed) _walkIn.add(c.sourceNode! as Node);
@@ -13833,6 +14443,12 @@ class Emitter {
     final ctx = _StyleSheet._cleanCtx(d.name);
     final rendered = [for (final item in d.items) sheet.rewrite(item, ctx: ctx).render(true)];
     return 'const ${d.name} = <${d.elementType}>[${rendered.join(', ')},];';
+  }
+
+  String _renderToneDecl(String name, RecordX rec, {_StyleSheet? sheet}) {
+    if (sheet == null) return 'const $name = ${rec.render(true)};';
+    final ctx = _StyleSheet._cleanCtx(name);
+    return 'const $name = ${sheet.rewrite(rec, ctx: ctx).render(true)};';
   }
 
   static String _alphaSuffix(int index) {
@@ -15968,6 +16584,10 @@ class _FocusStateState extends State<_FocusState> {
           if (!ok) return;
           if (d.subst.containsKey(x)) {
             final sub = d.subst[x]!;
+            if (sub is Param && sub.name.contains('.')) {
+              ok = false;
+              return;
+            }
             if (sub is Param && paramNames.contains(sub.name)) {
               substParamUseCount[sub.name] = (substParamUseCount[sub.name] ?? 0) + 1;
             }
