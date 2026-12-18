@@ -187,14 +187,10 @@ extension _BoxPaint on Emitter {
       return v == null || v == 'auto' || v == '0px' || v == '0';
     }
 
-    bool unstyledBox(Node n, {bool checkPadding = false}) {
-      if (!['margin-top', 'margin-right', 'margin-bottom', 'margin-left'].every((k) => none(k, n))) return false;
-      if (checkPadding &&
-          !['padding-top', 'padding-right', 'padding-bottom', 'padding-left'].every((k) => none(k, n))) {
-        return false;
-      }
+    bool canSuppressBgOnCanvas(Node n) {
       if (!_border(n).isZero) return false;
       if (_radius(n).$1 != null) return false;
+      if (_shadowList(n, inset: false).isNotEmpty || _shadowList(n, inset: true).isNotEmpty) return false;
       if ((n['transform'] ?? 'none') != 'none' || (n['scale'] ?? 'none') != 'none' ||
           (n['rotate'] ?? 'none') != 'none' || (n['translate'] ?? 'none') != 'none') {
         return false;
@@ -205,6 +201,28 @@ extension _BoxPaint on Emitter {
       if (_clips(n)) return false;
       if (n['position'] == 'fixed' || n['position'] == 'absolute') return false;
       return true;
+    }
+
+    bool unstyledBox(Node n, {bool checkPadding = false}) {
+      if (!['margin-top', 'margin-right', 'margin-bottom', 'margin-left'].every((k) => none(k, n))) return false;
+      if (checkPadding &&
+          !['padding-top', 'padding-right', 'padding-bottom', 'padding-left'].every((k) => none(k, n))) {
+        return false;
+      }
+      return canSuppressBgOnCanvas(n);
+    }
+
+    bool fillsViewportHeight(String? raw) {
+      if (raw == null) return false;
+      final t = raw.trim().toLowerCase();
+      final vhRx = RegExp(r'^([+-]?(?:\d+\.?\d*|\.\d+))(?:vh|dvh|svh|lvh)$');
+      if (vhRx.firstMatch(t) case final m?) {
+        final v = double.tryParse(m[1]!);
+        return v != null && v >= 100;
+      }
+      final l = parseLen(raw);
+      if (l == null || l.keyword != null || l.share != null) return false;
+      return l.vh >= 100 && l.px >= 0;
     }
 
     List<String> all(Node n, String k, String initial) =>
@@ -256,23 +274,38 @@ extension _BoxPaint on Emitter {
             : s.length == 2 && s.every(length);
         if (!sized || !fromCorner(xs[i % xs.length]) || !fromCorner(ys[i % ys.length])) return;
       }
+      if (anyFixed) {
+        // CSS Backgrounds 3 §2.11.2: when propagating `from`'s fixed layers to
+        // the viewport canvas, its own background-color must move with them (so
+        // an opaque in-scroll `body` fill never paints over the canvas layers,
+        // even when `body` keeps its UA 8px margin). If `from` has borders,
+        // radius, shadows, or clip that prevent suppressing its own box color,
+        // decline the lift.
+        if (!canSuppressBgOnCanvas(from)) return;
+        _canvasLayers[this] = from;
+        _canvasSuppressedColor[this] = from;
+        return;
+      }
       _canvasLayers[this] = from;
-      if (anyFixed && unstyledBox(from)) _canvasSuppressedColor[this] = from;
       return;
     }
 
     // CSS Backgrounds 3 §3.5: when `html` and `body` have no background-image
     // layers of their own, and `body`'s single full-bleed root wrapper element
     // (common in React/JSX apps, e.g. `<div className="weather min-h-screen">`)
-    // sets `background-attachment: fixed` on every image layer, lift its fixed
-    // background onto the viewport canvas behind `SingleChildScrollView` so the
-    // gradients/images size against the viewport and stay pinned on scroll.
+    // sets `background-attachment: fixed` on every image layer AND is proven to
+    // cover the full viewport with no intervening opaque `body` paint, lift its
+    // fixed background onto the viewport canvas behind `SingleChildScrollView`.
     if (root.tag != 'html') return;
     if (!['width', 'height'].every((k) => none(k, root)) || !unstyledBox(root, checkPadding: true)) return;
     final body = root.elementKids.where((k) => k.tag == 'body').firstOrNull;
     if (body == null || !['width', 'height'].every((k) => none(k, body)) || !unstyledBox(body, checkPadding: true)) {
       return;
     }
+    final baseColorSrc = _canvasSource(layers: false);
+    final bodyPaintsBg = (cssColor(body['background-color']) ?? 0) >>> 24 != 0 || _changes(body, 'background-color');
+    if (bodyPaintsBg && !identical(body, baseColorSrc)) return;
+    if (baseColorSrc != null && !canSuppressBgOnCanvas(baseColorSrc)) return;
     final inFlow = <Node>[];
     for (final k in body.kids) {
       if (k is Run && k.text.trim().isNotEmpty) return;
@@ -286,7 +319,8 @@ extension _BoxPaint on Emitter {
     if (sw != null && sw != 'auto' && sw != '100%' && sw != '100vw') return;
     if ((shell['max-width'] ?? 'none') != 'none' || (shell['max-height'] ?? 'none') != 'none') return;
     final sh = shell['height'];
-    if (sh != null && sh != 'auto' && sh != '100%' && sh != '100vh' && sh != '100dvh') return;
+    if (sh != null && sh != 'auto' && !fillsViewportHeight(sh)) return;
+    if (!fillsViewportHeight(shell['min-height']) && !fillsViewportHeight(sh)) return;
     final imgs = all(shell, 'background-image', 'none');
     final atts = all(shell, 'background-attachment', 'scroll');
     final clips = all(shell, 'background-clip', 'border-box');
@@ -305,8 +339,7 @@ extension _BoxPaint on Emitter {
       return;
     }
     _canvasLayers[this] = shell;
-    final baseColorSrc = _canvasSource(layers: false);
-    if (baseColorSrc != null && unstyledBox(baseColorSrc)) {
+    if (baseColorSrc != null) {
       _canvasSuppressedColor[this] = baseColorSrc;
     }
   }

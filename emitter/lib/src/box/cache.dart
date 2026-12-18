@@ -186,7 +186,20 @@ class _BoxCache {
   ({Node target, bool dirtyDescendants})? localPatchTarget(Node old, Node next) {
     final id = old.id;
     if (!indexed || id == null || unsafe.contains(id) || reference._hasFloats) return null;
-    if (old.tag == 'html' || old.tag == 'body' || old.hasSlot || old.hasRepeat) {
+    if (old.tag == 'html' ||
+        old.tag == 'body' ||
+        identical(old, _canvasLayers[reference]) ||
+        identical(old, _canvasSuppressedColor[reference]) ||
+        old.hasSlot ||
+        old.hasRepeat) {
+      return null;
+    }
+    if (old.parent?.tag == 'body' &&
+        (old['background-image'] != next['background-image'] ||
+            old['background-attachment'] != next['background-attachment'] ||
+            old['background-color'] != next['background-color'] ||
+            (old['background-attachment'] ?? '').contains('fixed') ||
+            (next['background-attachment'] ?? '').contains('fixed'))) {
       return null;
     }
     if (!_mapsEqual(old.placeholder?.style, next.placeholder?.style) ||

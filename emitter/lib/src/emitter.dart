@@ -348,8 +348,8 @@ class Emitter {
     _cascadePlan = ref._cascadePlan;
     _dirtyBoxes = dirtyBoxes;
     if (ref._collapsedCells.isNotEmpty) _collapsedCells.addAll(ref._collapsedCells);
-    if (_canvasLayers[ref] case final c?) _canvasLayers[this] = c;
-    if (_canvasSuppressedColor[ref] case final s?) _canvasSuppressedColor[this] = s;
+    if (_canvasLayers[ref] case final c?) _canvasLayers[this] = oldToNew[c] ?? c;
+    if (_canvasSuppressedColor[ref] case final s?) _canvasSuppressedColor[this] = oldToNew[s] ?? s;
     if (_paintsOf[ref] case final p?) _paintsOf[this] = p;
     if (_quietOf[ref] case final q?) _quietOf[this] = q;
     if (_transformsOf[ref] case final t?) _transformsOf[this] = t;
@@ -4063,6 +4063,18 @@ class Emitter {
               },
             ),
           );
+          if (band(g, over: true) case final overlay?) {
+            kids.add(
+              Call(
+                'TableBand',
+                named: {
+                  'row': start == 0 ? null : Lit('$start'),
+                  'rows': Lit('${row - start}'),
+                  'child': overlay,
+                },
+              ),
+            );
+          }
         default:
           stats.gap('${_display(g)} in a table');
       }

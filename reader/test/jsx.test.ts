@@ -1099,7 +1099,7 @@ describe("Pure UI-JSX security, budgets, CSS cascade, and semantics regressions"
     }
   });
 
-  test("React form controls: textarea defaultValue/value becomes inner text and select defaultValue/value marks option selected", () => {
+  test("React form controls: textarea defaultValue/value becomes inner text and select defaultValue/value marks option selected", async () => {
     const src = `
       export default function FormDemo() {
         return (
@@ -1113,11 +1113,13 @@ describe("Pure UI-JSX security, budgets, CSS cascade, and semantics regressions"
                 <option value="pst">Pacific</option>
               </optgroup>
             </select>
-            <select id="tags" multiple value={["alpha", "Gamma"]}>
+            <select id="tags" multiple value={["alpha", "Gamma", "A B"]}>
               <option value="alpha">Alpha</option>
               <option value="beta">Beta</option>
               <option>Gamma</option>
+              <option>{"A   B"}</option>
             </select>
+            <textarea id="leadnl" value={"\\nFirst line"} />
           </form>
         );
       }
@@ -1127,6 +1129,7 @@ describe("Pure UI-JSX security, budgets, CSS cascade, and semantics regressions"
     expect(lowered.html).not.toContain('id="bio" value=');
     expect(lowered.html).toContain('<textarea id="ctrl">Controlled wins</textarea>');
     expect(lowered.html).toContain('<textarea id="explicit">Child text wins</textarea>');
+    expect(lowered.html).toContain('<textarea id="leadnl">\n\nFirst line</textarea>');
     expect(lowered.html).toContain('<select id="tz">');
     expect(lowered.html).not.toContain('<select id="tz" value=');
     expect(lowered.html).toContain('<option value="est">Eastern</option>');
@@ -1134,5 +1137,31 @@ describe("Pure UI-JSX security, budgets, CSS cascade, and semantics regressions"
     expect(lowered.html).toContain('<option value="alpha" selected>Alpha</option>');
     expect(lowered.html).toContain('<option value="beta">Beta</option>');
     expect(lowered.html).toContain('<option selected>Gamma</option>');
+    expect(lowered.html).toContain('<option selected>A   B</option>');
+
+    // Verify parse5 preserves the leading newline in <textarea> and matches normalized option values end-to-end.
+    const dir = mkdtempSync(join(tmpdir(), "h2f-jsx-forms-"));
+    try {
+      const entry = join(dir, "FormDemo.tsx");
+      writeFileSync(entry, src);
+      const { page } = await readPageAsync(entry, { viewport: { width: 390, height: 844 }, siteRoot: dir });
+      const findById = (n: any, id: string): any =>
+        n?.attrs?.id === id ? n : (n?.children ?? []).map((c: any) => findById(c, id)).find(Boolean);
+      expect(findById(page.root, "leadnl").control.value).toBe("\nFirst line");
+      expect(findById(page.root, "tz").control.value).toBe("pst");
+      const tagsOpts = findById(page.root, "tags").control.options;
+      expect(tagsOpts.filter((o: any) => o.selected).map((o: any) => o.value)).toEqual(["alpha", "Gamma", "A B"]);
+    } finally {
+      rmSync(dir, { recursive: true, force: true });
+    }
+
+    // Repeated references to a large shared <select value={big}> array stay metered by maxSteps.
+    const bigSrc = `
+      const BIG = ${JSON.stringify(Array.from({ length: 40 }, (_, i) => `v${i}`))};
+      export default function ManySelects() {
+        return <div>{BIG.map((k) => <select key={k} multiple value={BIG}><option value="v0">0</option></select>)}</div>;
+      }
+    `;
+    expect(() => lowerJsxSource(bigSrc, "/tmp/ManySelects.tsx", { limits: { maxSteps: 500 } })).toThrow(/budget|steps|limit/i);
   });
 });

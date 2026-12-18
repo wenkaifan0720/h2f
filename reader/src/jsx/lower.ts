@@ -1974,6 +1974,7 @@ function serializeVNode(
     } else if (Array.isArray(cv)) {
       const set = new Set<string>();
       for (const item of cv) {
+        budget.step(file);
         if (typeof item === "string" || typeof item === "number") set.add(String(item));
       }
       childSelectedValues = set;
@@ -1989,7 +1990,7 @@ function serializeVNode(
     const optVal =
       typeof explicitVal === "string"
         ? explicitVal
-        : collectRawTextChildren(node.children, budget, file).trim();
+        : collectRawTextChildren(node.children, budget, file).replace(/\s+/g, " ").trim();
     const isSelected = selectedValues.has(optVal);
     attrs = attrs.filter(([k]) => k !== "selected");
     if (isSelected) attrs.push(["selected", true]);
@@ -2025,7 +2026,10 @@ function serializeVNode(
   }
 
   if (!selfInSvg && tagLower === "textarea" && node.children.length === 0 && textareaText !== undefined) {
-    const escaped = escapeHtmlText(textareaText);
+    // HTML5 §13.2.6.4.7 strips a single leading newline immediately after `<textarea>`,
+    // so duplicate an initial LF/CR so Chrome and parse5 preserve the exact leading newline.
+    const rawTextarea = textareaText.startsWith("\n") || textareaText.startsWith("\r") ? `\n${textareaText}` : textareaText;
+    const escaped = escapeHtmlText(rawTextarea);
     if (charge) budget.chargeString(escaped.length, file);
     out += escaped;
   } else {

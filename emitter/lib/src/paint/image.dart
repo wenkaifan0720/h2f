@@ -107,7 +107,7 @@ extension _Images on Emitter {
     (RegExp(r'\bstroke-linecap\s*=', caseSensitive: false), RegExp(r'''\s+stroke-linecap\s*=\s*(?:"butt"|'butt')''', caseSensitive: false)),
     (RegExp(r'\bstroke-linejoin\s*=', caseSensitive: false), RegExp(r'''\s+stroke-linejoin\s*=\s*(?:"miter"|'miter')''', caseSensitive: false)),
     (RegExp(r'\bstroke-miterlimit\s*=', caseSensitive: false), RegExp(r'''\s+stroke-miterlimit\s*=\s*(?:"4"|'4')''', caseSensitive: false)),
-    (RegExp(r'\bstroke-dasharray\s*=', caseSensitive: false), RegExp(r'''\s+stroke-dasharray\s*=\s*(?:"(?:none|0(?:px)?)"|'(?:none|0(?:px)?)')''', caseSensitive: false)),
+    (RegExp(r'\bstroke-dasharray\s*=', caseSensitive: false), RegExp(r'''\s+stroke-dasharray\s*=\s*(?:"none"|'none')''', caseSensitive: false)),
     (RegExp(r'\bstroke-opacity\s*=', caseSensitive: false), RegExp(r'''\s+stroke-opacity\s*=\s*(?:"1(?:\.0+)?"|'1(?:\.0+)?')''', caseSensitive: false)),
     (RegExp(r'\bfill-opacity\s*=', caseSensitive: false), RegExp(r'''\s+fill-opacity\s*=\s*(?:"1(?:\.0+)?"|'1(?:\.0+)?')''', caseSensitive: false)),
     (RegExp(r'\bfill-rule\s*=', caseSensitive: false), RegExp(r'''\s+fill-rule\s*=\s*(?:"nonzero"|'nonzero')''', caseSensitive: false)),
@@ -185,9 +185,14 @@ extension _Images on Emitter {
       return null;
     }
     markup = _svgFontFamilies(_unfilledLines(_dashedCircles(_svgRgbaToOpacity(markup))));
-    // Strip degenerate `stroke-dasharray="0"` (solid stroke in SVG 2, which
-    // vector_graphics_compiler can treat as empty/broken).
-    markup = markup.replaceAll(RegExp(r'''\s+stroke-dasharray\s*=\s*(?:"0(?:px)?"|'0(?:px)?')''', caseSensitive: false), '');
+    // Normalize degenerate `stroke-dasharray="0"` / `"0px"` to `"none"` BEFORE
+    // inheritance-aware minification: if an ancestor `<g>` sets a dasharray,
+    // keeping `"none"` preserves the solid override instead of inheriting dashes,
+    // while `_minifySvg` strips `"none"` when no ancestor sets `stroke-dasharray`.
+    markup = markup.replaceAllMapped(
+      RegExp(r'''(\s+stroke-dasharray\s*=\s*)(["'])0(?:px)?\2''', caseSensitive: false),
+      (m) => '${m[1]}${m[2]}none${m[2]}',
+    );
     if (!options.referenceOnly) markup = _minifySvg(markup);
     // Flatten nested `<svg>` elements and resolve percentage geometry lengths
     // against the SVG viewport (statically when viewBox/px dims are known, or
@@ -1430,7 +1435,7 @@ class _SvgAffine {
       terms.add(_fmtNum(c));
     }
     final expr = terms.isEmpty ? '0' : terms.join(' + ').replaceAll(' + -', ' - ');
-    final wrapped = terms.length > 1 || expr.contains('*') ? '($expr)' : expr;
+    final wrapped = terms.length > 1 || expr.contains('*') || expr.startsWith('-') ? '($expr)' : expr;
     return '\${$wrapped.toStringAsFixed(2)}';
   }
 }
@@ -1510,11 +1515,21 @@ extension _ResponsiveSvg on Emitter {
       }
     }
 
-    // Track viewport stack across nested `<svg>` elements and skip paint servers.
+    // Track viewport stack and per-`<svg>` rewrite decisions (so an untouched
+    // `<svg>` inside `<defs>` never pops `vpStack` or closes with `</g>`).
     final vpStack = <(_SvgAffine, _SvgAffine)>[];
+    final svgTagStack = <({bool flattened, bool clipped})>[];
     final paintServerStack = <String>[];
     final pieces = <({bool isExpr, String text})>[];
     var usesDynamic = needsDynamicRoot;
+    var nextClipNum = 0;
+
+    String allocClipId() {
+      while (true) {
+        final cand = '_h2f_vp_${nextClipNum++}';
+        if (!markup.contains(cand)) return cand;
+      }
+    }
 
     void addLit(String s) {
       if (s.isNotEmpty) pieces.add((isExpr: false, text: s));
@@ -1575,11 +1590,16 @@ extension _ResponsiveSvg on Emitter {
           paintServerStack.removeLast();
         }
         if (tagLower == 'svg') {
-          if (vpStack.length > 1) {
-            vpStack.removeLast();
-            addLit('</g>');
+          if (svgTagStack.isNotEmpty) {
+            final entry = svgTagStack.removeLast();
+            if (entry.flattened) {
+              if (vpStack.isNotEmpty) vpStack.removeLast();
+              addLit(entry.clipped ? '</g></g>' : '</g>');
+            } else {
+              if (svgTagStack.isEmpty && vpStack.isNotEmpty) vpStack.removeLast();
+              addLit(token);
+            }
           } else {
-            if (vpStack.isNotEmpty) vpStack.removeLast();
             addLit(token);
           }
         } else {
@@ -1595,7 +1615,10 @@ extension _ResponsiveSvg on Emitter {
       final attrPart = token.substring(nameMatch.end, token.length - (isSelfClosing ? 2 : 1));
       if (tagLower == 'svg' && !sawRoot) {
         sawRoot = true;
-        if (!isSelfClosing) vpStack.add((rootW, rootH));
+        if (!isSelfClosing) {
+          vpStack.add((rootW, rootH));
+          svgTagStack.add((flattened: false, clipped: false));
+        }
         addLit('<$tagName');
         for (final am in _svgAttrRx.allMatches(attrPart)) {
           final an = am[2]!.toLowerCase();
@@ -1617,15 +1640,21 @@ extension _ResponsiveSvg on Emitter {
         continue;
       }
 
-      if (tagLower == 'svg' && sawRoot && paintServerStack.isEmpty && vpStack.isNotEmpty) {
-        // Nested `<svg>` container -> flatten into `<g transform="translate(x y)">`
-        // with child viewport pushed onto `vpStack`.
+      if (tagLower == 'svg' && sawRoot) {
+        if (paintServerStack.isNotEmpty || vpStack.isEmpty) {
+          if (!isSelfClosing) svgTagStack.add((flattened: false, clipped: false));
+          addLit(token);
+          continue;
+        }
+        // Nested `<svg>` container -> flatten into `<g transform="[existing] translate(x y)">`
+        // with viewport clipping (unless `overflow="visible"`) and child viewport on `vpStack`.
         final parentVp = vpStack.last;
         var nx = const _SvgAffine(0, 0, 0);
         var ny = const _SvgAffine(0, 0, 0);
         var nw = parentVp.$1;
         var nh = parentVp.$2;
         String? existingTransform;
+        var overflowVisible = false;
         final keptAttrs = <RegExpMatch>[];
         var nestedHasVb = false;
         for (final am in _svgAttrRx.allMatches(attrPart)) {
@@ -1643,31 +1672,54 @@ extension _ResponsiveSvg on Emitter {
             nh = _parseSvgAffine(av, parentVp.$2) ?? nh;
           } else if (an == 'transform') {
             existingTransform = av;
+          } else if (an == 'overflow') {
+            overflowVisible = av.trim().toLowerCase() == 'visible';
+          } else if (an == 'style') {
+            if (RegExp(r'\boverflow\s*:\s*visible\b', caseSensitive: false).hasMatch(av)) {
+              overflowVisible = true;
+            }
+            keptAttrs.add(am);
           } else if (an != 'xmlns' && an != 'preserveaspectratio') {
             keptAttrs.add(am);
           }
         }
         if (nestedHasVb) return null; // Bail cleanly if nested `<svg>` has its own viewBox scaling.
-        if (!isSelfClosing) vpStack.add((nw, nh));
+        final shouldClip = !isSelfClosing && !overflowVisible;
+        if (!isSelfClosing) {
+          vpStack.add((nw, nh));
+          svgTagStack.add((flattened: true, clipped: shouldClip));
+        }
         addLit('<g');
         final hasShift = !(nx.isStatic && nx.c == 0 && ny.isStatic && ny.c == 0);
+        // SVG 2 §8.2: an element's `transform` applies outside its `x`/`y` viewport translation.
         if (hasShift || existingTransform != null) {
           addLit(' transform="');
+          if (existingTransform != null) {
+            addLit(existingTransform);
+            if (hasShift) addLit(' ');
+          }
           if (hasShift) {
             addLit('translate(');
             addVal(nx);
             addLit(' ');
             addVal(ny);
             addLit(')');
-            if (existingTransform != null) addLit(' ');
           }
-          if (existingTransform != null) addLit(existingTransform);
           addLit('"');
         }
         for (final am in keptAttrs) {
           addLit(am[0]!);
         }
-        addLit(isSelfClosing ? '/>' : '>');
+        if (shouldClip) {
+          final clipId = allocClipId();
+          addLit('><defs><clipPath id="$clipId"><rect width="');
+          addVal(nw);
+          addLit('" height="');
+          addVal(nh);
+          addLit('"/></clipPath></defs><g clip-path="url(#$clipId)">');
+        } else {
+          addLit(isSelfClosing ? '/>' : '>');
+        }
         continue;
       }
 
