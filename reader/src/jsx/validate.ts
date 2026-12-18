@@ -192,60 +192,126 @@ function isFunctionTypeAnnotation(tsNode: any): boolean {
   }
 }
 
-function collectTypeCallbackProps(ast: any): Map<string, Set<string>> {
-  const byTypeName = new Map<string, Set<string>>();
-  const collectMembers = (members: any[], out: Set<string>) => {
+type TypePropClassification = {
+  callbacks: Set<string>;
+  nonCallbacks: Set<string>;
+};
+
+function isCallbackOrAnyType(key: string, tsNode: any): "callback" | "non-callback" | "unknown" {
+  if (!tsNode) return "unknown";
+  if (isFunctionTypeAnnotation(tsNode)) return "callback";
+  if (tsNode.type === "TSAnyKeyword" || tsNode.type === "TSUnknownKeyword") {
+    return EVENT_PROP_RX.test(key) ? "callback" : "non-callback";
+  }
+  if (tsNode.type === "TSParenthesizedType") return isCallbackOrAnyType(key, tsNode.typeAnnotation);
+  if (tsNode.type === "TSUnionType") {
+    const types: any[] = tsNode.types ?? [];
+    if (types.some((t) => t.type === "TSAnyKeyword" || t.type === "TSUnknownKeyword")) {
+      return EVENT_PROP_RX.test(key) ? "callback" : "non-callback";
+    }
+    return "non-callback";
+  }
+  return "non-callback";
+}
+
+function hasNonFunctionDefault(patValue: any): boolean {
+  if (patValue?.type !== "AssignmentPattern") return false;
+  let right = patValue.right;
+  while (
+    right &&
+    (right.type === "TSAsExpression" ||
+      right.type === "TSSatisfiesExpression" ||
+      right.type === "TSNonNullExpression" ||
+      right.type === "TSTypeAssertion" ||
+      right.type === "ParenthesizedExpression")
+  ) {
+    right = right.expression;
+  }
+  if (!right) return false;
+  if (right.type === "ArrowFunctionExpression" || right.type === "FunctionExpression") return false;
+  if (right.type === "NullLiteral") return false;
+  if (right.type === "Identifier" && (right.name === "undefined" || EVENT_PROP_RX.test(right.name))) return false;
+  return true;
+}
+
+function collectTypeCallbackProps(ast: any): Map<string, TypePropClassification> {
+  const byTypeName = new Map<string, TypePropClassification>();
+  const getOrCreate = (name: string): TypePropClassification => {
+    let entry = byTypeName.get(name);
+    if (!entry) {
+      entry = { callbacks: new Set(), nonCallbacks: new Set() };
+      byTypeName.set(name, entry);
+    }
+    return entry;
+  };
+  const collectMembers = (members: any[], out: TypePropClassification) => {
     for (const m of members) {
       if (m.type !== "TSPropertySignature") continue;
       const key = m.key?.type === "Identifier" ? m.key.name : m.key?.type === "StringLiteral" ? m.key.value : null;
       if (!key) continue;
-      if (EVENT_PROP_RX.test(key) || isFunctionTypeAnnotation(m.typeAnnotation?.typeAnnotation)) {
-        out.add(key);
+      const cls = isCallbackOrAnyType(key, m.typeAnnotation?.typeAnnotation);
+      if (cls === "callback" || (cls === "unknown" && EVENT_PROP_RX.test(key))) {
+        out.callbacks.add(key);
+        out.nonCallbacks.delete(key);
+      } else if (cls === "non-callback") {
+        out.nonCallbacks.add(key);
+        out.callbacks.delete(key);
       }
     }
   };
-  const inspectType = (t: any, out: Set<string>) => {
+  const inspectType = (t: any, out: TypePropClassification) => {
     if (!t) return;
     if (t.type === "TSTypeLiteral") collectMembers(t.members ?? [], out);
     else if (t.type === "TSIntersectionType") for (const part of t.types ?? []) inspectType(part, out);
     else if (t.type === "TSTypeReference" && t.typeName?.type === "Identifier") {
       const known = byTypeName.get(t.typeName.name);
-      if (known) for (const k of known) out.add(k);
+      if (known) {
+        for (const k of known.callbacks) out.callbacks.add(k);
+        for (const k of known.nonCallbacks) out.nonCallbacks.add(k);
+      }
     }
   };
   for (const stmt of ast.program.body) {
     const decl = stmt.type === "ExportNamedDeclaration" ? stmt.declaration : stmt;
     if (!decl) continue;
     if (decl.type === "TSInterfaceDeclaration" && decl.id?.name) {
-      const out = byTypeName.get(decl.id.name) ?? new Set<string>();
-      collectMembers(decl.body?.body ?? [], out);
-      byTypeName.set(decl.id.name, out);
+      collectMembers(decl.body?.body ?? [], getOrCreate(decl.id.name));
     } else if (decl.type === "TSTypeAliasDeclaration" && decl.id?.name) {
-      const out = byTypeName.get(decl.id.name) ?? new Set<string>();
-      inspectType(decl.typeAnnotation, out);
-      byTypeName.set(decl.id.name, out);
+      inspectType(decl.typeAnnotation, getOrCreate(decl.id.name));
     }
   }
   return byTypeName;
 }
 
-function extractParamMetadata(param: any, typeCallbacks: Map<string, Set<string>>): { propNames: string[]; callbackProps: string[] } {
+function extractParamMetadata(
+  param: any,
+  typeCallbacks: Map<string, TypePropClassification>,
+): { propNames: string[]; callbackProps: string[] } {
   const propNames = new Set<string>();
   const callbackProps = new Set<string>();
+  const nonCallbacks = new Set<string>();
   const inspectAnnotation = (ann: any) => {
     const t = ann?.typeAnnotation;
     if (!t) return;
     if (t.type === "TSTypeReference" && t.typeName?.type === "Identifier") {
-      const cbs = typeCallbacks.get(t.typeName.name);
-      if (cbs) for (const cb of cbs) callbackProps.add(cb);
+      const info = typeCallbacks.get(t.typeName.name);
+      if (info) {
+        for (const cb of info.callbacks) callbackProps.add(cb);
+        for (const nc of info.nonCallbacks) nonCallbacks.add(nc);
+      }
     } else if (t.type === "TSTypeLiteral") {
       for (const m of t.members ?? []) {
         if (m.type !== "TSPropertySignature") continue;
         const k = m.key?.type === "Identifier" ? m.key.name : null;
         if (!k) continue;
         propNames.add(k);
-        if (EVENT_PROP_RX.test(k) || isFunctionTypeAnnotation(m.typeAnnotation?.typeAnnotation)) {
+        const cls = isCallbackOrAnyType(k, m.typeAnnotation?.typeAnnotation);
+        if (cls === "callback" || (cls === "unknown" && EVENT_PROP_RX.test(k))) {
           callbackProps.add(k);
+          nonCallbacks.delete(k);
+        } else if (cls === "non-callback") {
+          nonCallbacks.add(k);
+          callbackProps.delete(k);
         }
       }
     } else if (t.type === "TSIntersectionType") {
@@ -259,8 +325,14 @@ function extractParamMetadata(param: any, typeCallbacks: Map<string, Set<string>
   if (target.type === "ObjectPattern") {
     for (const p of target.properties ?? []) {
       if (p.type === "ObjectProperty" && p.key?.type === "Identifier") {
-        propNames.add(p.key.name);
-        if (EVENT_PROP_RX.test(p.key.name)) callbackProps.add(p.key.name);
+        const k: string = p.key.name;
+        propNames.add(k);
+        if (hasNonFunctionDefault(p.value)) {
+          nonCallbacks.add(k);
+          callbackProps.delete(k);
+        } else if (!nonCallbacks.has(k) && EVENT_PROP_RX.test(k)) {
+          callbackProps.add(k);
+        }
       }
     }
   }

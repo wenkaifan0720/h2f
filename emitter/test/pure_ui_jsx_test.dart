@@ -255,6 +255,7 @@ export default function TypeAndTap({ onGo }: { onGo?: () => void }) {
       <span className="text-2xl">Hero line</span>
       <p className="text-base">Before <span onClick={onGo}>Click</span> after</p>
       <div className="text-base"><span onClick={onGo}>SoleClick</span></div>
+      <div className="text-base"><span className="hover:text-red-500" onClick={onGo}>HoverSole</span></div>
       <Wrap><b>Forwarded</b></Wrap>
       <div aria-hidden={true}>Decorative</div>
     </div>
@@ -320,6 +321,16 @@ void main() {
     final soleRect = tester.getRect(soleGd);
     expect(soleRect.width, lessThan(180.0), reason: 'sole clickable span detector stretched to \${soleRect.width}px');
     expect(soleRect.contains(Offset(340, soleRect.center.dy)), isFalse);
+
+    // Hover-styled sole clickable span must ALSO stay content-sized (not 390px) AND preserve its hover owner.
+    final hoverFinder = find.text('HoverSole');
+    expect(hoverFinder, findsOneWidget);
+    final hoverGd = find.ancestor(of: hoverFinder, matching: find.byType(GestureDetector));
+    expect(hoverGd, findsOneWidget);
+    final hoverRect = tester.getRect(hoverGd);
+    expect(hoverRect.width, lessThan(180.0), reason: 'hover clickable span detector stretched to \${hoverRect.width}px');
+    expect(hoverRect.contains(Offset(340, hoverRect.center.dy)), isFalse);
+    expect(find.ancestor(of: hoverFinder, matching: find.byType(MouseRegion)), findsWidgets);
 
     // Forwarded children render visibly (non-zero height) and ExcludeSemantics wraps aria-hidden.
     expect(find.text('Forwarded'), findsOneWidget);

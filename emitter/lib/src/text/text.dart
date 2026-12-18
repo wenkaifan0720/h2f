@@ -59,6 +59,10 @@ extension _Text on Emitter {
       return null;
     }
     if (k.attrs['for'] != null || (k.attrs['id'] != null && _fragmentTargets.contains(k.attrs['id']))) return null;
+    // Keep inline callback spans on a content-sized inline interaction path
+    // (`WidgetSpan` / `InlineAtom`) even when they also carry `:hover` states,
+    // so their hit region never stretches across the full containing block.
+    if (k.callback != null && k.callback!.isNotEmpty) return null;
     // Only take this path when `_spanOnly` would reject `k` (i.e. `k` owns
     // states, has focus/hover states, or is a link); plain spans already go
     // directly through `_buildPlainText`.
@@ -1291,7 +1295,7 @@ extension _Text on Emitter {
     final isShortCallback = k.callback != null && k.callback!.isNotEmpty;
     final isShortInteractive = isShortLink || isShortCallback;
     if (!isShortLink && k.attrs['href'] != null) return false;
-    if (isShortLink) {
+    if (isShortInteractive) {
       if (page.stateIndex[k.id]?.any((other) => other != k.id) ?? false) return false;
       bool badLinkStates(Map<String, StyleDiff> states) {
         for (final entry in states.entries) {

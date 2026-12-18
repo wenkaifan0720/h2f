@@ -82,6 +82,7 @@ const CALLBACK_SLOT = Symbol("CallbackSlot");
 const VNODE = Symbol("VNode");
 const BUILTIN_FN = Symbol("BuiltinFn");
 const RETURN_SIGNAL = Symbol("ReturnSignal");
+const COMPONENT_PROPS = Symbol("ComponentProps");
 
 class Scope {
   readonly bindings = new Map<string, unknown>();
@@ -168,6 +169,10 @@ function isVElement(v: unknown): v is VElement {
 
 function isReturnSignal(v: unknown): v is ReturnSignal {
   return typeof v === "object" && v !== null && (v as any)[RETURN_SIGNAL] === true;
+}
+
+function isComponentProps(v: unknown): boolean {
+  return typeof v === "object" && v !== null && (v as any)[COMPONENT_PROPS] === true;
 }
 
 export function isJsxPath(filePath: string): boolean {
@@ -535,6 +540,11 @@ class Evaluator {
               if (spec.type === "ExportSpecifier") {
                 const local = spec.local?.name ?? "";
                 const exported = spec.exported?.name ?? spec.exported?.value ?? "";
+                // Reserve key slot in source order so Pass 3 updates the binding
+                // in-place without reordering `named` ahead of later exports.
+                if (exported !== "default" && !named.has(exported)) {
+                  named.set(exported, undefined);
+                }
                 pendingLocalExports.push({ local, exported, line: spec.loc?.start?.line ?? 1 });
               }
             }
@@ -648,9 +658,8 @@ class Evaluator {
         for (const prop of pat.properties ?? []) {
           if (prop.type === "RestElement") {
             const rest: Record<string, unknown> = Object.create(null);
-            for (const [k, v] of Object.entries(obj)) {
-              if (!used.has(k) && !FORBIDDEN_KEYS.has(k)) rest[k] = v;
-            }
+            this.copyOwnEntriesBounded(obj, rest, file, used);
+            if (isComponentProps(obj)) (rest as any)[COMPONENT_PROPS] = true;
             this.bindPattern(prop.argument, rest, env, file, boundOut);
           } else if (prop.type === "ObjectProperty") {
             const key = prop.computed
@@ -754,6 +763,30 @@ class Evaluator {
     return parts.join("");
   }
 
+  /** Copies own enumerable properties without allocating an unmetered
+   *  `Object.entries()` array, charging both step and item budgets per property. */
+  private copyOwnEntriesBounded(
+    src: Record<string, unknown>,
+    dst: Record<string, unknown>,
+    file: string,
+    skip?: Set<string>,
+  ): void {
+    for (const k in src) {
+      if (!Object.prototype.hasOwnProperty.call(src, k)) continue;
+      if (FORBIDDEN_KEYS.has(k) || skip?.has(k)) continue;
+      this.budget.step(file);
+      this.budget.chargeArray(1, file);
+      dst[k] = src[k];
+    }
+  }
+
+  private toBoundedPrimitive(val: unknown, file: string): string | number | boolean | null | undefined {
+    if (val === null || val === undefined || typeof val !== "object") {
+      return val as string | number | boolean | null | undefined;
+    }
+    return this.toBoundedString(val, file);
+  }
+
   private toBoundedNumber(val: unknown, file: string): number {
     if (typeof val === "number") return val;
     if (val === null || val === false) return 0;
@@ -765,7 +798,8 @@ class Evaluator {
   }
 
   /** Standard ECMAScript GetSubstitution (`$$`, `$&`, `` $` ``, `$'`) with
-   *  strict per-chunk string and step metering BEFORE allocation. */
+   *  strict per-token step metering (even for empty expansions) and per-chunk
+   *  string metering BEFORE allocation. */
   private expandSubstitution(repl: string, target: string, match: string, matchIdx: number, file: string): string {
     if (!repl.includes("$")) {
       this.budget.chargeString(repl.length, file);
@@ -773,6 +807,7 @@ class Evaluator {
     }
     let out = "";
     for (let i = 0; i < repl.length; i++) {
+      this.budget.step(file);
       const ch = repl[i]!;
       if (ch === "$" && i + 1 < repl.length) {
         const next = repl[i + 1]!;
@@ -921,9 +956,8 @@ class Evaluator {
       if (fn.isComponent) {
         const rawPropsArg = (args[0] && typeof args[0] === "object" ? args[0] : {}) as Record<string, unknown>;
         const seeded: Record<string, unknown> = Object.create(null);
-        for (const [k, v] of Object.entries(rawPropsArg)) {
-          if (!FORBIDDEN_KEYS.has(k)) seeded[k] = v;
-        }
+        this.copyOwnEntriesBounded(rawPropsArg, seeded, file);
+        (seeded as any)[COMPONENT_PROPS] = true;
         for (const cbName of fn.callbackProps) {
           const hasProp = Object.prototype.hasOwnProperty.call(rawPropsArg, cbName);
           const rawPassed = hasProp ? rawPropsArg[cbName] : undefined;
@@ -1070,11 +1104,10 @@ class Evaluator {
           if (prop.type === "SpreadElement") {
             const src = this.evalExpr(prop.argument, env, file);
             if (src && typeof src === "object" && !isVNode(src) && !isPureFn(src) && !isCallbackSlot(src) && !isBuiltinFn(src)) {
-              for (const [k, v] of Object.entries(src)) {
-                if (!FORBIDDEN_KEYS.has(k)) obj[k] = v;
-              }
+              this.copyOwnEntriesBounded(src as Record<string, unknown>, obj, file);
             }
           } else if (prop.type === "ObjectProperty") {
+            this.budget.chargeArray(1, file);
             const key = prop.computed
               ? this.toBoundedString(this.evalExpr(prop.key, env, file), file)
               : prop.key.type === "Identifier"
@@ -1141,12 +1174,46 @@ class Evaluator {
           case "**": return this.toBoundedNumber(l, file) ** this.toBoundedNumber(r, file);
           case "===": return l === r;
           case "!==": return l !== r;
-          case "==": return (l !== null && typeof l === "object") || (r !== null && typeof r === "object") ? l === r : l == r;
-          case "!=": return (l !== null && typeof l === "object") || (r !== null && typeof r === "object") ? l !== r : l != r;
-          case "<": return typeof l === "string" && typeof r === "string" ? l < r : this.toBoundedNumber(l, file) < this.toBoundedNumber(r, file);
-          case "<=": return typeof l === "string" && typeof r === "string" ? l <= r : this.toBoundedNumber(l, file) <= this.toBoundedNumber(r, file);
-          case ">": return typeof l === "string" && typeof r === "string" ? l > r : this.toBoundedNumber(l, file) > this.toBoundedNumber(r, file);
-          case ">=": return typeof l === "string" && typeof r === "string" ? l >= r : this.toBoundedNumber(l, file) >= this.toBoundedNumber(r, file);
+          case "==": {
+            const lObj = l !== null && typeof l === "object";
+            const rObj = r !== null && typeof r === "object";
+            if (lObj && rObj) return l === r;
+            return this.toBoundedPrimitive(l, file) == this.toBoundedPrimitive(r, file);
+          }
+          case "!=": {
+            const lObj = l !== null && typeof l === "object";
+            const rObj = r !== null && typeof r === "object";
+            if (lObj && rObj) return l !== r;
+            return this.toBoundedPrimitive(l, file) != this.toBoundedPrimitive(r, file);
+          }
+          case "<": {
+            const lp = this.toBoundedPrimitive(l, file);
+            const rp = this.toBoundedPrimitive(r, file);
+            return typeof lp === "string" && typeof rp === "string"
+              ? lp < rp
+              : this.toBoundedNumber(lp, file) < this.toBoundedNumber(rp, file);
+          }
+          case "<=": {
+            const lp = this.toBoundedPrimitive(l, file);
+            const rp = this.toBoundedPrimitive(r, file);
+            return typeof lp === "string" && typeof rp === "string"
+              ? lp <= rp
+              : this.toBoundedNumber(lp, file) <= this.toBoundedNumber(rp, file);
+          }
+          case ">": {
+            const lp = this.toBoundedPrimitive(l, file);
+            const rp = this.toBoundedPrimitive(r, file);
+            return typeof lp === "string" && typeof rp === "string"
+              ? lp > rp
+              : this.toBoundedNumber(lp, file) > this.toBoundedNumber(rp, file);
+          }
+          case ">=": {
+            const lp = this.toBoundedPrimitive(l, file);
+            const rp = this.toBoundedPrimitive(r, file);
+            return typeof lp === "string" && typeof rp === "string"
+              ? lp >= rp
+              : this.toBoundedNumber(lp, file) >= this.toBoundedNumber(rp, file);
+          }
           case "in": return l != null && r != null && typeof r === "object" && Object.prototype.hasOwnProperty.call(r, this.toBoundedString(l, file));
           default: return undefined;
         }
@@ -1228,9 +1295,17 @@ class Evaluator {
         if (nsName === "Object") {
           const target = args[0];
           if (!target || typeof target !== "object" || isVNode(target) || isPureFn(target) || isCallbackSlot(target) || isBuiltinFn(target)) return [];
-          const res = (Object as any)[method](target) as unknown[];
-          this.budget.chargeArray(res.length, file);
-          return res;
+          const out: unknown[] = [];
+          const rec = target as Record<string, unknown>;
+          for (const k in rec) {
+            if (!Object.prototype.hasOwnProperty.call(rec, k)) continue;
+            this.budget.step(file);
+            this.budget.chargeArray(1, file);
+            if (method === "keys") out.push(k);
+            else if (method === "values") out.push(rec[k]);
+            else if (method === "entries") out.push([k, rec[k]]);
+          }
+          return out;
         }
         if (nsName === "Array" && method === "isArray") return Array.isArray(args[0]);
         return undefined;
@@ -1453,7 +1528,11 @@ class Evaluator {
         if (Object.prototype.hasOwnProperty.call(obj, propName)) {
           return (obj as Record<string, unknown>)[propName];
         }
-        return { [CALLBACK_SLOT]: true, propName } satisfies CallbackSlot;
+        // Only synthesize a missing `onX` callback slot on component props
+        // objects (e.g. untyped `Screen(props)`), never on arbitrary data rows.
+        if (isComponentProps(obj)) {
+          return { [CALLBACK_SLOT]: true, propName } satisfies CallbackSlot;
+        }
       }
       return undefined;
     }
@@ -1476,9 +1555,7 @@ class Evaluator {
       if (attr.type === "JSXSpreadAttribute") {
         const spread = this.evalExpr(attr.argument, env, file);
         if (spread && typeof spread === "object" && !isVNode(spread) && !isPureFn(spread) && !isCallbackSlot(spread) && !isBuiltinFn(spread)) {
-          for (const [k, v] of Object.entries(spread)) {
-            if (!FORBIDDEN_KEYS.has(k)) rawProps[k] = v;
-          }
+          this.copyOwnEntriesBounded(spread as Record<string, unknown>, rawProps, file);
         }
       } else if (attr.type === "JSXAttribute") {
         const name =
@@ -1557,7 +1634,7 @@ class Evaluator {
         const scalarProps: Record<string, string | number | boolean> = {};
         let propCount = 0;
         for (const [k, v] of Object.entries(componentProps)) {
-          if (k === "children" || EVENT_PROP_RX.test(k)) continue;
+          if (k === "children" || isCallbackSlot(v)) continue;
           if (typeof v === "string" || typeof v === "number" || typeof v === "boolean") {
             if (propCount++ < 12) scalarProps[k] = v;
           }
@@ -1897,12 +1974,22 @@ function makeSyntheticEl(tag: string, rawAttrs: [string, unknown][], rawText?: s
 function buildHtmlDocument(
   nodes: VNode[],
   entryFilePath: string,
+  siteRoot: string,
+  rootReal: string,
   cssFiles: string[],
   tailwindCss: string,
   budget: Budget,
 ): string {
-  const rawEntryDir = dirname(entryFilePath);
-  const entryDir = existsSync(rawEntryDir) ? realpathSync(rawEntryDir) : rawEntryDir;
+  // Derive the entry URL directory using the exact same lexical site-relative
+  // base that `Site.pageUrl` uses, so in-root file symlinks AND directory
+  // symlinks (e.g. `alias -> real/sub` importing `../master.css`) resolve every
+  // stylesheet against `Site`'s virtual origin identically.
+  const rawSiteRoot = resolve(siteRoot);
+  let entrySiteRel = relative(rawSiteRoot, entryFilePath);
+  if (entrySiteRel.startsWith("..")) {
+    entrySiteRel = relative(rootReal, entryFilePath);
+  }
+  const entryUrlDir = dirname(entrySiteRel);
 
   const headNodes: VElement[] = [makeSyntheticEl("meta", [["charset", "utf-8"]])];
   if (tailwindCss) {
@@ -1912,7 +1999,8 @@ function buildHtmlDocument(
   }
   for (const cssFile of cssFiles) {
     // URL-encode each path segment (handles `#`, `%`, spaces, etc. in filenames).
-    const relHref = relative(entryDir, cssFile)
+    const cssSiteRel = relative(rootReal, cssFile);
+    const relHref = relative(entryUrlDir, cssSiteRel)
       .split(sep)
       .map((seg) => encodeURIComponent(seg))
       .join("/");
@@ -1943,12 +2031,18 @@ function buildHtmlDocument(
   return `<!doctype html>\n<html>\n<head>\n${headHtml}\n</head>\n<body>\n${bodyHtml}\n</body>\n</html>\n`;
 }
 
-function finalizeLowered(ev: Evaluator, mod: ModuleExports, entryPath: string, opts: JsxLowerOpts): JsxLowerResult {
+function finalizeLowered(
+  ev: Evaluator,
+  mod: ModuleExports,
+  entryPath: string,
+  siteRoot: string,
+  opts: JsxLowerOpts,
+): JsxLowerResult {
   const nodes = renderEntryToVNodes(ev, mod, opts);
   const classes = new Set<string>();
   for (const n of nodes) collectClasses(n, classes, ev.budget, entryPath);
   const tailwindCss = opts.tailwind === false ? "" : compileTailwindClasses(classes);
-  const html = buildHtmlDocument(nodes, entryPath, ev.cssFiles, tailwindCss, ev.budget);
+  const html = buildHtmlDocument(nodes, entryPath, siteRoot, ev.rootReal, ev.cssFiles, tailwindCss, ev.budget);
   return {
     html,
     cssFiles: ev.cssFiles,
@@ -1963,7 +2057,7 @@ export function lowerJsxSource(source: string, filePath: string, opts: JsxLowerO
   const siteRoot = opts.siteRoot ?? dirname(abs);
   const ev = new Evaluator(siteRoot, opts.limits);
   const mod = ev.loadSource(source, abs);
-  return finalizeLowered(ev, mod, abs, opts);
+  return finalizeLowered(ev, mod, abs, siteRoot, opts);
 }
 
 export function lowerJsxFile(filePath: string, opts: JsxLowerOpts = {}): JsxLowerResult {
@@ -1972,9 +2066,9 @@ export function lowerJsxFile(filePath: string, opts: JsxLowerOpts = {}): JsxLowe
   const ev = new Evaluator(siteRoot, opts.limits);
   const mod = ev.loadFile(abs);
   // Use the requested entry path (`abs`) as the HTML document URL base so
-  // in-root symlinks (`Entry.tsx -> nested/View.tsx`) emit stylesheet links
-  // matching `Site.pageUrl`'s directory.
-  return finalizeLowered(ev, mod, abs, opts);
+  // in-root file and directory symlinks emit stylesheet links matching
+  // `Site.pageUrl`'s virtual path.
+  return finalizeLowered(ev, mod, abs, siteRoot, opts);
 }
 
 export type JsxRootDiscoveryResult = {

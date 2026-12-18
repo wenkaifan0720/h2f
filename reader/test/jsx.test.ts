@@ -849,4 +849,103 @@ describe("Pure UI-JSX security, budgets, CSS cascade, and semantics regressions"
     expect(find(symPage.root, (n) => n?.attrs?.id === "v").text.color).toBe("rgb(0, 0, 255)");
     expect(symMsgs.list.some((m) => String(m.what).includes("blue.css"))).toBe(false);
   });
+
+  test("final re-audit regressions: empty substitution steps, object spread budgets, row.onClick, scalar/default onX props, deferred export order, dir-symlink CSS base, and array comparisons", async () => {
+    // P0.2a: empty-match `$&` substitution must charge steps per scanned token.
+    expect(() =>
+      lowerJsxSource(
+        `export default () => <div>{"x".padEnd(64, "x").replaceAll("", "".padEnd(128, "$&")).length}</div>;`,
+        "/tmp/empty_subst.tsx",
+        { tailwind: false, limits: { maxSteps: 100, maxStringBytes: 512 } },
+      ),
+    ).toThrow(/exceeded step limit/);
+
+    // P0.2b: object spread inside `.map()` must charge copied properties against item budget.
+    expect(() =>
+      lowerJsxSource(
+        `
+        const xs = "x".padEnd(64, "x").split("");
+        const copies = xs.map(() => ({ ...xs }));
+        export default () => <div>{copies.length}</div>;
+        `,
+        "/tmp/obj_spread.tsx",
+        { tailwind: false, limits: { maxSteps: 180, maxArrayItems: 128 } },
+      ),
+    ).toThrow(/budget exceeded|step limit/);
+
+    // P1.2 + P1.3: missing row.onClick must NOT invent taps; typed/default scalar onX props must NOT be seeded as callbacks.
+    const dir = scratch("jsx-final-reg-");
+    const rowsFile = join(dir, "RowsAndDefaults.tsx");
+    put(
+      rowsFile,
+      `
+      function LabelRow({ onLabel = "Active" }: { onLabel?: string }) {
+        return <div id="lbl">{onLabel}</div>;
+      }
+      function ExplicitLabelRow({ onLabel = "Active" }: { onLabel?: string }) {
+        return <div id="lbl2">{onLabel}</div>;
+      }
+      function SaleRow({ onSale = false }) {
+        return <div id="sale">{onSale ? "sale" : "regular"}</div>;
+      }
+      export default function Screen({ onOpen }: { onOpen?: () => void }) {
+        const rows = [
+          { id: "r1", label: "WithTap", onClick: onOpen },
+          { id: "r2", label: "NoTap" },
+        ];
+        return (
+          <div>
+            {rows.map((row) => (
+              <span key={row.id} id={row.id} onClick={(row as any).onClick}>{row.label}</span>
+            ))}
+            <LabelRow />
+            <ExplicitLabelRow onLabel="Custom" />
+            <SaleRow />
+          </div>
+        );
+      }
+      `,
+    );
+    const { page: rowsPage } = await readPageAsync(rowsFile, { viewport: { width: 390, height: 844 }, siteRoot: dir, tailwind: false });
+    expect(find(rowsPage.root, (n) => n?.attrs?.id === "r1").callback).toBe("onOpen");
+    expect(find(rowsPage.root, (n) => n?.attrs?.id === "r2").callback).toBeUndefined();
+    const lbl = find(rowsPage.root, (n) => n?.attrs?.id === "lbl");
+    expect(lbl.children[0].text).toBe("Active");
+    expect(lbl.component?.callbacks).toBeUndefined();
+    const lbl2 = find(rowsPage.root, (n) => n?.attrs?.id === "lbl2");
+    expect(lbl2.children[0].text).toBe("Custom");
+    expect(lbl2.component?.callbacks).toBeUndefined();
+    expect(lbl2.component?.props?.onLabel).toBe("Custom");
+    expect(find(rowsPage.root, (n) => n?.attrs?.id === "sale").children[0].text).toBe("regular");
+
+    // P2.1: deferred local export specifier preserves source order (`Last` stays last).
+    const ordRes = lowerJsxSource(
+      `const Old = () => <div>first</div>; export { Old }; export const Last = () => <div>last</div>;`,
+      "/tmp/ordered.tsx",
+      { tailwind: false },
+    );
+    expect(ordRes.html).toContain(">last<");
+    expect(ordRes.html).not.toContain(">first<");
+
+    // P2.2: in-root directory symlink `alias -> real/sub` importing `../master.css` loads `/real/master.css`.
+    const dirSymSite = scratch("jsx-dir-sym-");
+    put(join(dirSymSite, "real/master.css"), `#m { color: rgb(0, 0, 255); }`);
+    put(join(dirSymSite, "real/sub/Screen.tsx"), `import "../master.css"; export default () => <div id="m">Blue</div>;`);
+    symlinkSync(join(dirSymSite, "real/sub"), join(dirSymSite, "alias"));
+    const { page: dirSymPage, messages: dirSymMsgs } = await readPageAsync(join(dirSymSite, "alias/Screen.tsx"), {
+      viewport: { width: 390, height: 844 },
+      siteRoot: dirSymSite,
+      tailwind: false,
+    });
+    expect(find(dirSymPage.root, (n) => n?.attrs?.id === "m").text.color).toBe("rgb(0, 0, 255)");
+    expect(dirSymMsgs.list.some((m) => String(m.what).includes("master.css"))).toBe(false);
+
+    // P2.3: JS array comparisons match JS semantics (`[1] == 1` true, `[2] < [10]` false) while staying metered.
+    const cmpRes = lowerJsxSource(
+      `export default () => <div>{String(([1] as any) == 1)}|{String(([2] as any) < ([10] as any))}|{String(([2] as any) < 10)}</div>;`,
+      "/tmp/arr_cmp.tsx",
+      { tailwind: false },
+    );
+    expect(cmpRes.html).toContain("true|false|true");
+  });
 });
