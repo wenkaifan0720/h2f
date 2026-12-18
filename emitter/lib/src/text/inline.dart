@@ -330,7 +330,8 @@ extension _Inline on Emitter {
 
   /// The face CSS font matching picks for [t], if the page has one.
   Face? _face(Map<String, String> t) {
-    final faces = _stretched(_family(t['font-family']), stretchOf(t['font-stretch']));
+    final res = _resolveFamily(t['font-family']);
+    final faces = _stretched(res.family, stretchOf(t['font-stretch']), systemOnly: res.systemOnly);
     if (faces.isEmpty) return null;
     final italic = (t['font-style'] ?? 'normal') != 'normal';
     final styled = faces.where((f) => (f.style != 'normal') == italic).toList();
@@ -544,25 +545,59 @@ extension _Inline on Emitter {
     return const {};
   }
 
-  String _family(String? v) {
-    final names = (v ?? '').split(',').map((s) => s.trim().replaceAll('"', '').replaceAll("'", '')).toList();
-    final have = page.fonts.map((f) => f.family).toSet();
-    final byLower = {for (final f in have) f.toLowerCase(): f};
-    for (final f in names) {
-      if (have.contains(f)) return f;
-      final lo = f.toLowerCase();
-      if (byLower[lo] case final matched?) return matched;
-      if (genericFontAliases[lo] case final alias?) {
-        if (have.contains(alias)) return alias;
-        if (byLower[alias.toLowerCase()] case final matched?) return matched;
+  ({String family, bool systemOnly}) _resolveFamily(String? v) {
+    final parsed = parseFontFamilyList(v ?? '');
+    final authorByLower = <String, String>{};
+    final systemByLower = <String, String>{};
+    for (final f in page.fonts) {
+      if (f.system) {
+        systemByLower.putIfAbsent(f.family.toLowerCase(), () => f.family);
+      } else {
+        authorByLower.putIfAbsent(f.family.toLowerCase(), () => f.family);
+      }
+    }
+    const chromeQuotedSystemUi = {'system-ui', 'blinkmacsystemfont'};
+    String? firstFallback;
+    var firstFallbackSystemOnly = false;
+    for (final (:name, :quoted) in parsed) {
+      final lo = name.toLowerCase();
+      // CSS Fonts 4 §5.2: unquoted generic keywords (other than BlinkMacSystemFont)
+      // never match author @font-face declarations.
+      final isGeneric = !quoted && genericFontAliases.containsKey(lo) && lo != 'blinkmacsystemfont';
+      if (!isGeneric) {
+        if (authorByLower[lo] case final matched?) return (family: matched, systemOnly: false);
+        if (systemByLower[lo] case final matched?) return (family: matched, systemOnly: true);
+      }
+      final allowAlias = !quoted || chromeQuotedSystemUi.contains(lo);
+      if (allowAlias) {
+        if (genericFontAliases[lo] case final alias?) {
+          // Generic aliases resolve strictly to system faces, never to an
+          // author @font-face that happens to share the canonical system name.
+          if (systemByLower[alias.toLowerCase()] case final matched?) {
+            return (family: matched, systemOnly: true);
+          }
+          if (firstFallback == null) {
+            firstFallback = authorByLower.containsKey(alias.toLowerCase()) ? name : alias;
+            if (authorByLower.containsKey(firstFallback.toLowerCase())) firstFallback = 'sans-serif';
+            firstFallbackSystemOnly = true;
+          }
+          continue;
+        }
+      }
+      if (firstFallback == null) {
+        firstFallback = name;
+        firstFallbackSystemOnly = isGeneric;
       }
     }
     // CSS Fonts 4 §5.2 step 5: when none of the listed families (nor any
     // generic fallback) exists in the page's loaded/system faces, Chrome on
     // macOS falls back to its standard default font (`Times`).
-    if (byLower['times'] case final fallback?) return fallback;
-    return names.firstWhere((s) => s.isNotEmpty, orElse: () => have.isEmpty ? 'sans-serif' : have.first);
+    if (systemByLower['times'] case final fallback?) return (family: fallback, systemOnly: true);
+    if (firstFallback != null) return (family: firstFallback, systemOnly: firstFallbackSystemOnly);
+    return (family: page.fonts.isEmpty ? 'sans-serif' : page.fonts.first.family, systemOnly: page.fonts.isEmpty);
   }
+
+  String _family(String? v) => _resolveFamily(v).family;
 
   /// The weight of the face CSS font matching picks (css-fonts-4 5.2).
   double _matchWeight(List<Face> faces, double want) {
@@ -588,8 +623,14 @@ extension _Inline on Emitter {
 
   /// The faces of [family] at the stretch CSS font matching picks for [want]
   /// (css-fonts-4 5.2: narrower first at or under normal, wider first over).
-  List<Face> _stretched(String family, double want) {
-    final faces = page.fonts.where((f) => f.family == family).toList();
+  List<Face> _stretched(String family, double want, {bool systemOnly = false}) {
+    final List<Face> faces;
+    if (systemOnly) {
+      faces = page.fonts.where((f) => f.family == family && f.system).toList();
+    } else {
+      final author = page.fonts.where((f) => f.family == family && !f.system).toList();
+      faces = author.isNotEmpty ? author : page.fonts.where((f) => f.family == family).toList();
+    }
     final have = faces.map((f) => f.stretchPercent).toSet().toList()..sort();
     if (have.length < 2 && (have.isEmpty || have.single == 100)) return faces;
     final under = have.where((s) => s <= want), over = have.where((s) => s >= want);
@@ -643,9 +684,12 @@ extension _Inline on Emitter {
   /// value of what [over] sets and [call] leaves at it (a
   /// `letter-spacing: normal` span in a spaced line is not spaced).
   Call _over(Call call, Call over, Map<String, String> t) {
+    final packageDiffers = !_same(call.named['package'], over.named['package']);
     final named = <String, X?>{
       for (final e in call.named.entries)
-        if (e.key != 'package' && !_same(e.value, over.named[e.key])) e.key: e.value,
+        if (e.key != 'package' &&
+            ((e.key == 'fontFamily' && packageDiffers) || !_same(e.value, over.named[e.key])))
+          e.key: e.value,
     };
     // A family of the package's is named in it wherever it is stated; one
     // inherited is already.
@@ -770,8 +814,9 @@ extension _Inline on Emitter {
   /// files where pages emitted together give it different ones
   /// ([Options.keyedFamilies]) or the guard loads every page's faces at once
   /// ([Options.familyPerPage]).
-  String _loadFamily(Face face) =>
-      options.familyPerPage || options.keyedFamilies.contains(face.loadFamily) ? page.familyKey(face) : face.loadFamily;
+  String _loadFamily(Face face) => !face.system && (options.familyPerPage || options.keyedFamilies.contains(face.loadFamily))
+      ? page.familyKey(face)
+      : face.loadFamily;
 
   /// CSS lists the frontmost shadow first. Flutter draws the list in order.
   X? _textShadows(Map<String, String> t) {
@@ -863,12 +908,12 @@ extension _Inline on Emitter {
   }
 
   (String family, bool bundled) _resolvedFamily(Map<String, String> t) {
-    final cssFamily = _family(t['font-family']);
+    final res = _resolveFamily(t['font-family']);
     final stretch = stretchOf(t['font-stretch']);
-    final faces = _stretched(cssFamily, stretch);
-    final family = faces.isEmpty ? cssFamily : _loadFamily(faces.first);
+    final faces = _stretched(res.family, stretch, systemOnly: res.systemOnly);
+    final family = faces.isEmpty ? res.family : _loadFamily(faces.first);
     // A face the package bundles is named in it; the system's are not.
-    final bundled = options.package != null && faces.isNotEmpty && !faces.first.file.startsWith(systemFontsDir);
+    final bundled = options.package != null && faces.isNotEmpty && !faces.first.system;
     return (family, bundled);
   }
 
@@ -1088,12 +1133,20 @@ extension _Inline on Emitter {
     return null;
   }
 
-  double _trak(Map<String, String> t, double size) {
+  double _trak(Map<String, String> t, double size, {Node? node}) {
     if (t['_no-trak'] == '1') return 0.0;
-    return switch (_face(t)) {
-      final face? => fontTracking(face.file, size),
-      null => 0.0,
-    };
+    // AAT `trak` is a non-linear function of font size (e.g. negative at 15px,
+    // positive at 32px in `.SF NS`), so do not freeze a single base-size scalar
+    // onto a fluid `clamp()` font size expression.
+    if (_fluidFontSize(node, t) != null) return 0.0;
+    final face = _face(t);
+    if (face == null) return 0.0;
+    // Unbundled macOS system fonts (e.g. /System/Library/Fonts/SFNS.ttf) are not
+    // shipped in production packages (`package.dart`); baking macOS-only AAT
+    // tracking into cross-platform production TextStyles would distort fallback
+    // fonts (Roboto, Segoe UI, CanvasKit) on non-macOS targets.
+    if (!options.referenceOnly && face.system) return 0.0;
+    return fontTracking(face.file, size);
   }
 
   /// When [fontSize] is fluid (`clamp(..., vw, ...)`) and `letter-spacing` was
@@ -1144,16 +1197,16 @@ extension _Inline on Emitter {
         }
       }
     }
-    final cssFamily = _family(t['font-family']);
+    final res = _resolveFamily(t['font-family']);
     final size = px(t['font-size']) ?? 16;
     final fluidFs = _fluidFontSize(node, t);
     final fluidFsX = fluidFs == null ? null : _lenX(fluidFs);
     final weight = parseFontWeight(t['font-weight'] ?? '400').toDouble();
     final stretch = stretchOf(t['font-stretch']);
-    final faces = _stretched(cssFamily, stretch);
-    final family = faces.isEmpty ? cssFamily : _loadFamily(faces.first);
+    final faces = _stretched(res.family, stretch, systemOnly: res.systemOnly);
+    final family = faces.isEmpty ? res.family : _loadFamily(faces.first);
     // A face the package bundles is named in it; the system's are not.
-    final bundled = options.package != null && faces.isNotEmpty && !faces.first.file.startsWith(systemFontsDir);
+    final bundled = options.package != null && faces.isNotEmpty && !faces.first.system;
     final variable = faces.any((f) => f.variable);
     final faceWeight = variable ? weight : _matchWeight(faces, weight);
     final step = ((faceWeight / 100).round() * 100).clamp(100, 900);
@@ -1187,7 +1240,7 @@ extension _Inline on Emitter {
     }
     final lsRaw = t['letter-spacing'];
     final ls = lsRaw == null || lsRaw == 'normal' ? null : px(lsRaw);
-    final trak = _trak(t, size);
+    final trak = _trak(t, size, node: node);
     final totalLs = (ls ?? 0.0) + trak;
     final fluidLsRatio = (fluidFsX != null && ls != null && ls != 0) ? _fluidLetterSpacingRatio(node, size, ls) : null;
     final variant = [
@@ -1232,12 +1285,7 @@ extension _Inline on Emitter {
         'fontWeight': step == 400 ? null : Lit('FontWeight.w$step'),
         'fontStyle': italic ? const Lit('FontStyle.italic') : null,
         'letterSpacing': (fluidLsRatio != null && fluidFsX != null)
-            ? (trak.abs() < 1e-4
-                  ? Lit('(${fluidFsX.render(false)} * ${fmt(fluidLsRatio)})', k: false)
-                  : Lit(
-                      '(${fluidFsX.render(false)} * ${fmt(fluidLsRatio)} ${trak >= 0 ? '+' : '-'} ${fmt(trak.abs())})',
-                      k: false,
-                    ))
+            ? Lit('(${fluidFsX.render(false)} * ${fmt(fluidLsRatio)})', k: false)
             : (totalLs.abs() < 1e-4 ? null : nx(double.parse(totalLs.toStringAsFixed(4)))),
         'decoration': dec.line,
         'decorationColor': dec.color,

@@ -106,6 +106,98 @@ test("BlinkMacSystemFont resolves to system-ui ahead of later fallback families"
   expect(fonts('<p style="font-family: system-ui, Arial">abc</p>')).toBe("");
 });
 
+test("quoted system-ui and BlinkMacSystemFont honor author @font-face while unquoted system-ui stays generic", () => {
+  const dir = mkdtempSync(join(tmpdir(), "h2f-sysui-ff-"));
+  try {
+    // Minimal portable SFNT font (head upem=1000, hhea, maxp, hmtx, OS/2 v2 xHeight=600, cmap format 4 for ASCII).
+    const makePortableTtf = () => {
+      const tables: Array<[string, Uint8Array]> = [];
+      const u16 = (v: number) => [(v >> 8) & 0xff, v & 0xff];
+      const u32 = (v: number) => [(v >>> 24) & 0xff, (v >>> 16) & 0xff, (v >>> 8) & 0xff, v & 0xff];
+      // OS/2 v2 (96 bytes, sxHeight at +86 = 600)
+      const os2 = new Uint8Array(96);
+      const os2v = new DataView(os2.buffer);
+      os2v.setUint16(0, 2); // version 2
+      os2v.setInt16(86, 600); // sxHeight
+      tables.push(["OS/2", os2]);
+      // cmap format 4 mapping U+0020..U+007E -> glyph 1
+      const cmap = new Uint8Array(48);
+      const cv = new DataView(cmap.buffer);
+      cv.setUint16(2, 1); // numTables = 1
+      cv.setUint16(4, 3); cv.setUint16(6, 1); cv.setUint32(8, 12); // platform 3, enc 1, off 12
+      cv.setUint16(12, 4); cv.setUint16(14, 36); // format 4, length 36
+      cv.setUint16(18, 4); // segCountX2 = 4 (2 segments)
+      cv.setUint16(26, 0x007e); cv.setUint16(28, 0xffff); // endCode
+      cv.setUint16(32, 0x0020); cv.setUint16(34, 0xffff); // startCode
+      cv.setInt16(36, 1 - 0x20); cv.setInt16(38, 1); // idDelta
+      tables.push(["cmap", cmap]);
+      // head (54 bytes, upem=1000 at +18)
+      const head = new Uint8Array(54);
+      new DataView(head.buffer).setUint16(18, 1000);
+      tables.push(["head", head]);
+      // hhea (36 bytes, ascent=800, descent=-200, numberOfHMetrics=2)
+      const hhea = new Uint8Array(36);
+      const hv = new DataView(hhea.buffer);
+      hv.setInt16(4, 800); hv.setInt16(6, -200); hv.setUint16(34, 2);
+      tables.push(["hhea", hhea]);
+      // hmtx (2 glyphs * 4 bytes, advance=600)
+      const hmtx = new Uint8Array(8);
+      const mv = new DataView(hmtx.buffer);
+      mv.setUint16(0, 600); mv.setUint16(4, 600);
+      tables.push(["hmtx", hmtx]);
+      // maxp (6 bytes, numGlyphs=2)
+      const maxp = new Uint8Array(6);
+      new DataView(maxp.buffer).setUint16(4, 2);
+      tables.push(["maxp", maxp]);
+      tables.sort((a, b) => (a[0] < b[0] ? -1 : 1));
+      const headerLen = 12 + tables.length * 16;
+      let off = headerLen;
+      const bodyLen = tables.reduce((s, [, d]) => s + ((d.length + 3) & ~3), 0);
+      const out = new Uint8Array(headerLen + bodyLen);
+      const ov = new DataView(out.buffer);
+      ov.setUint32(0, 0x00010000);
+      ov.setUint16(4, tables.length);
+      tables.forEach(([tag, data], i) => {
+        const rec = 12 + i * 16;
+        for (let k = 0; k < 4; k++) out[rec + k] = tag.charCodeAt(k);
+        ov.setUint32(rec + 8, off);
+        ov.setUint32(rec + 12, data.length);
+        out.set(data, off);
+        off += (data.length + 3) & ~3;
+      });
+      void u16; void u32;
+      return out;
+    };
+    writeFileSync(join(dir, "author.ttf"), makePortableTtf());
+    const css = `<style>@font-face { font-family: "system-ui"; src: url("author.ttf"); }</style>`;
+    const run = (ff: string, extraStyle = "") => {
+      writeFileSync(
+        join(dir, "page.html"),
+        `<!doctype html><html><head><meta charset=utf-8>${css}</head><body><p id="p" style='font-family: ${ff}; font-size: 10px; ${extraStyle}'>abc</p></body></html>`,
+      );
+      return readPage(join(dir, "page.html"), { viewport: { width: 390, height: 844 }, states: false, ranges: false }) as any;
+    };
+    expect(run('"system-ui", Arial').page.fonts.map((f: any) => f.family)).toContain("system-ui");
+    expect(run("BlinkMacSystemFont, Arial").page.fonts.map((f: any) => f.family)).toContain("system-ui");
+    // faceMetrics also resolves ex/ch against the loaded quoted author @font-face (10ex = 10 * 10px * 600/1000 = 60px).
+    const withEx = run('"system-ui", Arial', "height: 10ex");
+    const pNode = withEx.page.root.children[0].children[0];
+    expect(pNode.style.height).toBe("60px");
+    // Unquoted `system-ui` is a CSS generic keyword and must not load @font-face "system-ui".
+    expect(run("system-ui, Arial").page.fonts.map((f: any) => f.family)).toEqual([]);
+
+    // When @font-face "system-ui" fails to load, Chrome falls through to .SF NS (not Arial).
+    writeFileSync(
+      join(dir, "missing.html"),
+      `<!doctype html><html><head><meta charset=utf-8><style>@font-face { font-family: "system-ui"; src: url("missing.woff2"); }</style></head><body><p style='font-family: "system-ui", Arial'>abc</p></body></html>`,
+    );
+    const missingRes = readPage(join(dir, "missing.html"), { viewport: { width: 390, height: 844 }, states: false, ranges: false }) as any;
+    expect(missingRes.page.fonts.map((f: any) => f.family)).not.toContain("Arial");
+  } finally {
+    rmSync(dir, { recursive: true, force: true });
+  }
+});
+
 test("the initial family and generic fallback use the inherited CJK language", () => {
   // Secondary TTC faces need the extracted file before the reader can include them. Its diagnostic still names the face.
   const readFace = (body: string) => {

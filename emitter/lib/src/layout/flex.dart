@@ -1570,7 +1570,7 @@ extension _Flex on Emitter {
         if (!squeezed || runUnbreakable) {
           items.add(k);
           kinds.add(_Along.rigid);
-        } else if (!options.referenceOnly || _longestWord(k.text, t) <= _shortLeast) {
+        } else if (!options.referenceOnly || _longestWord(k.text, t, node: n) <= _shortLeast) {
           items.add(k);
           kinds.add(_Along.shrinks);
         } else {
@@ -1673,7 +1673,7 @@ extension _Flex on Emitter {
             final keep = nonShort.single;
             final keepItem = items[keep];
             final keepLeast = keepItem is Run
-                ? _longestWord(keepItem.text, t)
+                ? _longestWord(keepItem.text, t, node: n)
                 : ((_contentLeastWidth(keepItem as Node) ?? _leastWidth(keepItem)) ?? 40.0) +
                     _pxOf(keepItem, 'margin-left') +
                     _pxOf(keepItem, 'margin-right');
@@ -1708,7 +1708,7 @@ extension _Flex on Emitter {
             }
             final keepItem = items[keep];
             final keepLeast = keepItem is Run
-                ? _longestWord(keepItem.text, t)
+                ? _longestWord(keepItem.text, t, node: n)
                 : ((_contentLeastWidth(keepItem as Node) ?? _leastWidth(keepItem)) ?? 80.0) +
                     _pxOf(keepItem, 'margin-left') +
                     _pxOf(keepItem, 'margin-right');
@@ -1747,7 +1747,7 @@ extension _Flex on Emitter {
     for (final (i, k) in items.indexed) {
       if (kinds[i] != _Along.shrinks) continue;
       if (k is Node && _leastZero(k, row: true)) continue;
-      var selfLeast = k is Run ? _longestWord(k.text, t) : (_leastWidth(k as Node) ?? double.infinity);
+      var selfLeast = k is Run ? _longestWord(k.text, t, node: n) : (_leastWidth(k as Node) ?? double.infinity);
       // CSS Flexbox §4.5: automatic minimum size of a specified-width flex item
       // is min(specified size, content min-size), not the specified width alone.
       if (!options.referenceOnly && k is Node) {
@@ -2725,7 +2725,7 @@ extension _Flex on Emitter {
         final st = n.text ?? _inheritedText(n);
         var best = 0.0;
         for (final seg in txt.split('\n')) {
-          final lw = _measureEstTextLine(seg.trim(), st);
+          final lw = _measureEstTextLine(seg.trim(), st, node: n);
           if (lw > best) best = lw;
         }
         used += best;
@@ -2756,7 +2756,7 @@ extension _Flex on Emitter {
   /// widening (since `hmtx` holds default-weight metrics). Falls back to
   /// `1.0 * fontSize` for unbundled/system fonts so Flutter tests (Ahem) and
   /// cross-OS fallbacks never overflow a lowered `Row`.
-  double _measureEstTextLine(String raw, Map<String, String> st) {
+  double _measureEstTextLine(String raw, Map<String, String> st, {Node? node}) {
     final s = switch (st['text-transform']) {
       'uppercase' => raw.toUpperCase(),
       'lowercase' => raw.toLowerCase(),
@@ -2765,7 +2765,8 @@ extension _Flex on Emitter {
     };
     final fs = px(st['font-size']) ?? 14;
     final ls =
-        st['letter-spacing'] == null || st['letter-spacing'] == 'normal' ? 0.0 : (px(st['letter-spacing']) ?? 0.0);
+        (st['letter-spacing'] == null || st['letter-spacing'] == 'normal' ? 0.0 : (px(st['letter-spacing']) ?? 0.0)) +
+        _trak(st, fs, node: node);
     final face = _face(st);
     final bundled = face != null && !face.file.startsWith(systemFontsDir);
     final weight = parseFontWeight(st['font-weight'] ?? '400');
@@ -2815,7 +2816,7 @@ extension _Flex on Emitter {
     final isHorizFlex = (kd == 'flex' || kd == 'inline-flex') && !_columnFlex(kn);
     final allInline = !isHorizFlex && !_columnFlex(kn) && inFlowKids.every(_inlineLike);
 
-    double measureTextLine(String s, Map<String, String> st) => _measureEstTextLine(s, st);
+    double measureTextLine(String s, Map<String, String> st) => _measureEstTextLine(s, st, node: kn);
 
     var contentW = 0.0;
     if (isHorizFlex) {
@@ -3426,7 +3427,7 @@ extension _Flex on Emitter {
       double? kw;
       if (k is Run) {
         if (k.text.trim().isEmpty) continue;
-        kw = _longestWord(k.text, t);
+        kw = _longestWord(k.text, t, node: n);
       } else {
         final kn = k as Node;
         final l = _leastWidth(kn);
@@ -3523,7 +3524,7 @@ extension _Flex on Emitter {
         if (k.text.trim().isEmpty) continue;
         kw = nowrap
             ? k.text.trim().length * (px(t['font-size']) ?? 14) * 0.65
-            : _longestWord(k.text, t);
+            : _longestWord(k.text, t, node: n);
       } else {
         final kn = k as Node;
         final l = _leastWidth(kn);
@@ -3587,7 +3588,7 @@ extension _Flex on Emitter {
       if (txt.isEmpty) return (_padding(n) + _border(n)).h;
       final face = _face(t);
       final size = px(t['font-size']) ?? 14;
-      final spacing = px(t['letter-spacing']) ?? 0;
+      final spacing = (px(t['letter-spacing']) ?? 0) + _trak(t, size, node: n);
       var total = 0.0;
       for (final cp in txt.runes) {
         final adv = face == null ? null : glyphAdvance(face.file, cp);
@@ -3611,7 +3612,7 @@ extension _Flex on Emitter {
         for (final k in flowKids) {
           if (k is Run) {
             if (k.text.trim().isEmpty) continue;
-            colMins[idx % tracks.length] = math.max(colMins[idx % tracks.length], _longestWord(k.text, t));
+            colMins[idx % tracks.length] = math.max(colMins[idx % tracks.length], _longestWord(k.text, t, node: n));
             idx++;
           } else {
             final kn = k as Node;
@@ -3637,7 +3638,7 @@ extension _Flex on Emitter {
       double kw;
       if (k is Run) {
         if (k.text.trim().isEmpty) continue;
-        kw = _longestWord(k.text, t);
+        kw = _longestWord(k.text, t, node: n);
       } else {
         final kn = k as Node;
         kw = _minContentFloor(kn, flexOrGridItem: childIsItem) + _pxOf(kn, 'margin-left') + _pxOf(kn, 'margin-right');
