@@ -137,10 +137,19 @@ bool isSimplePostfixReceiver(String code) {
 /// [rawB] are proven mutually exclusive (can never evaluate to `true` at the
 /// same time), parsed with `package:analyzer` so operator precedence (`!` vs
 /// `&&` vs `||` vs `?:`) and bounded DNF expansion are always exact.
+///
+/// Unqualified identifiers (which in Dart may invoke stateful getters) are
+/// rejected unless explicitly listed in [knownStableVars] (for bool atoms) or
+/// [knownWidthVars] (for width receivers), or synthesized as counted-loop
+/// integer binders (`__h2f_loop_d__`). Numeric width thresholds are parsed only
+/// from finite AST numeric literals, while identifier thresholds are resolved
+/// exclusively via [resolveThreshold] (never parsing `Infinity` or `NaN`).
 bool dartBoolExprsDisjoint(
   String rawA,
   String rawB, {
   required double? Function(String) resolveThreshold,
+  Set<String> knownStableVars = const {},
+  Set<String> knownWidthVars = const {},
 }) {
   Expression? parseBoolExpr(String raw) {
     final trimmed = raw.trim();
@@ -165,9 +174,32 @@ bool dartBoolExprsDisjoint(
   final loopVarRx = RegExp(r'^__h2f_loop_\d+__$');
 
   String? widthReceiverOf(Expression raw) {
-    final src = unwrap(raw).toSource();
-    if (src == 'width' || src == 'context.w' || src == 'MediaQuery.sizeOf(context).width') return src;
+    final e = unwrap(raw);
+    if (e is SimpleIdentifier) {
+      return knownWidthVars.contains(e.name) ? e.name : null;
+    }
+    final src = e.toSource();
+    if (src == 'context.w' || src == 'MediaQuery.sizeOf(context).width') return src;
     return null;
+  }
+
+  double? parseThresholdExpr(Expression rawThr) {
+    final e = unwrap(rawThr);
+    double? parseNumLit(Expression lit) => switch (lit) {
+      IntegerLiteral n => n.value?.toDouble(),
+      DoubleLiteral n => n.value,
+      _ => null,
+    };
+    double? v;
+    if (e is IntegerLiteral || e is DoubleLiteral) {
+      v = parseNumLit(e);
+    } else if (e is PrefixExpression && (e.operator.lexeme == '-' || e.operator.lexeme == '+')) {
+      final inner = parseNumLit(unwrap(e.operand));
+      if (inner != null) v = e.operator.lexeme == '-' ? -inner : inner;
+    } else if (e is SimpleIdentifier) {
+      v = resolveThreshold(e.name);
+    }
+    return v != null && v.isFinite ? v : null;
   }
 
   ({String receiver, String op, double thr})? parseWidthCmp(Expression raw) {
@@ -177,12 +209,12 @@ bool dartBoolExprsDisjoint(
     if (op != '<' && op != '<=' && op != '>' && op != '>=') return null;
     final leftRecv = widthReceiverOf(e.leftOperand);
     if (leftRecv != null) {
-      final thr = resolveThreshold(unwrap(e.rightOperand).toSource());
+      final thr = parseThresholdExpr(e.rightOperand);
       if (thr != null) return (receiver: leftRecv, op: op, thr: thr);
     }
     final rightRecv = widthReceiverOf(e.rightOperand);
     if (rightRecv != null) {
-      final thr = resolveThreshold(unwrap(e.leftOperand).toSource());
+      final thr = parseThresholdExpr(e.leftOperand);
       if (thr != null) {
         final flipped = switch (op) {
           '<' => '>',
@@ -217,7 +249,8 @@ bool dartBoolExprsDisjoint(
   bool isPureBoolExpr(Expression raw) {
     final e = unwrap(raw);
     return switch (e) {
-      BooleanLiteral _ || SimpleIdentifier _ => true,
+      BooleanLiteral _ => true,
+      SimpleIdentifier id => knownStableVars.contains(id.name),
       PrefixedIdentifier p => p.toSource() == 'context.isDark',
       MethodInvocation m =>
         !m.isCascaded &&

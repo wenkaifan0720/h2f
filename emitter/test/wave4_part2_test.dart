@@ -453,8 +453,8 @@ void main() {
         'Column',
         named: {
           'children': ListX([
-            Cond('width >= 501', Ref(input('x'), hint: 'f', id: 'e9', forced: false, extractable: false)),
-            Cond('width < 501', Ref(input('x'), hint: 'f', id: 'e9', forced: false, extractable: false)),
+            Cond('MediaQuery.sizeOf(context).width >= 501', Ref(input('x'), hint: 'f', id: 'e9', forced: false, extractable: false)),
+            Cond('MediaQuery.sizeOf(context).width < 501', Ref(input('x'), hint: 'f', id: 'e9', forced: false, extractable: false)),
           ]),
         },
       );
@@ -482,7 +482,13 @@ void main() {
             ]),
           },
         );
-        final code = em.keyDynamicStatefulBoundariesForTest(col).render(false);
+        final code = em
+            .keyDynamicStatefulBoundariesForTest(
+              col,
+              knownStableVars: const {'flag', 'other', 'third'},
+              knownWidthVars: const {'width'},
+            )
+            .render(false);
         final ks = RegExp(r'_Sk\((\d+)\)').allMatches(code).map((m) => m.group(1)!).toList();
         expect(ks.length, 2, reason: '$label expected 2 keys: $code');
         expect(
@@ -551,8 +557,8 @@ void main() {
                 'Column',
                 named: {
                   'children': ListX([
-                    Cond('width >= 501', ForX.indexed('row', '2', s)),
-                    Cond('width < 501', ForX.indexed('col', '2', s)),
+                    Cond('MediaQuery.sizeOf(context).width >= 501', ForX.indexed('row', '2', s)),
+                    Cond('MediaQuery.sizeOf(context).width < 501', ForX.indexed('col', '2', s)),
                   ]),
                 },
               ),
@@ -689,8 +695,8 @@ void main() {
         ('nonBoolInt', '42', '!42', false),
         ('nonBoolStr', "'a'", "!'a'", false),
         ('nonBoolAnd', 'flag && 3', '!flag', false),
-        ('unboundSm', 'width < sm', 'width >= 640', false),
-        ('registeredSm2', 'width < $sm2', 'width >= 640', true),
+        ('unboundSm', 'MediaQuery.sizeOf(context).width < sm', 'MediaQuery.sizeOf(context).width >= 640', false),
+        ('registeredSm2', 'MediaQuery.sizeOf(context).width < $sm2', 'MediaQuery.sizeOf(context).width >= 640', true),
       ]) {
         final em = Emitter(dummyPage, tokens);
         final col = Call(
@@ -715,7 +721,15 @@ void main() {
       expect(dartBoolExprsDisjoint("context.isOn('a:hover')", "!context.isOn('a:hover')", resolveThreshold: double.tryParse), isTrue);
       expect(dartBoolExprsDisjoint('xs.removeLast()', '!xs.removeLast()', resolveThreshold: double.tryParse), isFalse);
       expect(dartBoolExprsDisjoint('i++ == 0', '!(i++ == 0)', resolveThreshold: double.tryParse), isFalse);
-      expect(dartBoolExprsDisjoint('a ? b : c', '!(a ? b : c)', resolveThreshold: double.tryParse), isTrue);
+      expect(
+        dartBoolExprsDisjoint(
+          'a ? b : c',
+          '!(a ? b : c)',
+          resolveThreshold: double.tryParse,
+          knownStableVars: const {'a', 'b', 'c'},
+        ),
+        isTrue,
+      );
 
       // 4) P3: dartUnitRefsAnyIdentifier scope completeness (import prefix, annotation args, enum, extension, inheritance, assignment pattern)
       for (final (src, expected) in [
@@ -755,6 +769,7 @@ void main() {
           '!pressed && (focused || hovered)',
           '!pressed && !focused && !hovered',
           resolveThreshold: double.tryParse,
+          knownStableVars: const {'pressed', 'focused', 'hovered'},
         ),
         isTrue,
       );
@@ -763,6 +778,8 @@ void main() {
           '(width < 501 || width >= 700) && a',
           'width >= 501 && width < 700 && a',
           resolveThreshold: double.tryParse,
+          knownStableVars: const {'a'},
+          knownWidthVars: const {'width'},
         ),
         isTrue,
       );
@@ -912,6 +929,142 @@ void main() {
         ("import 'base.dart' as lib; class A { int get accent => 1; } class B extends lib.A { int g() => accent; }", true),
       ]) {
         expect(dartUnitRefsAnyIdentifier(src, const {'accent'}), expected, reason: 'Re-Audit #6 unit scope failed on: $src');
+      }
+    });
+
+    test('Re-Audit #7 P2 #1/#2/#3: fallback merger disjointTags, Cond.withParts tag clearing, unqualified getter purity, and finite AST width thresholds', () {
+      final dummyPage = _makePage(_el('div', id: 'r', kids: const ['x']), id: 'r7_ast');
+      final tokens = Tokens();
+      tokens.reserve('sm');
+      final sm2 = tokens.breakpoint(640);
+      X item(String name) => Ref(
+        Call('HtmlTextInput', named: {'restChild': Call('SizedBox'), 'initialValue': Lit("'$name'")}),
+        hint: 'item',
+        forced: false,
+        id: name,
+      );
+      ListX flex(List<X> items, List<int> ord) => ListX(items, flexOrder: [for (final o in ord) (o, 0)]);
+
+      // 1) P2 #1a: Fallback merger must NOT attach disjointTags when one source variant has overlapping guarded or mixed buckets!
+      {
+        final em = Emitter(dummyPage, tokens);
+        final mergedOverlap = em.mergeFlexOrderListsForTest([
+          flex([Cond('flag', item('v')), Cond('other', item('v'))], [0, 1]),
+          flex([item('v')], [2]),
+        ], state: true);
+        expect(
+          mergedOverlap.items.whereType<Cond>().every((c) => c.disjointTags.isEmpty),
+          isTrue,
+          reason: 'Overlapping fallback guarded buckets must NOT receive disjointTags',
+        );
+        final code = em.keyDynamicStatefulBoundariesForTest(Call('Column', named: {'children': mergedOverlap})).render(false);
+        final ks = RegExp(r'_Sk\((\d+)\)').allMatches(code).map((m) => m.group(1)!).toList();
+        expect(ks.length, 3);
+        expect(ks[0], isNot(ks[1]), reason: 'Overlapping guarded siblings must get distinct keys: $code');
+
+        // Mixed guarded + unguarded in same source list must also NOT receive disjointTags!
+        final emMixed = Emitter(dummyPage, tokens);
+        final mergedMixed = emMixed.mergeFlexOrderListsForTest([
+          flex([Cond('flag', item('v')), item('v')], [0, 1]),
+          flex([item('v')], [2]),
+        ], state: true);
+        expect(mergedMixed.items.whereType<Cond>().every((c) => c.disjointTags.isEmpty), isTrue);
+
+        // Valid single-bucket-per-variant & bandonly merges MUST still receive disjointTags and share `_Sk(0)`!
+        for (final isState in const [true, false]) {
+          final emOk = Emitter(dummyPage, tokens);
+          final mergedOk = emOk.mergeFlexOrderListsForTest([
+            flex([item('v')], [0]),
+            flex([item('v')], [2]),
+          ], state: isState);
+          expect(mergedOk.items.whereType<Cond>().every((c) => c.disjointTags.isNotEmpty), isTrue);
+          final okCode = emOk.keyDynamicStatefulBoundariesForTest(Call('Column', named: {'children': mergedOk})).render(false);
+          final okKs = RegExp(r'_Sk\((\d+)\)').allMatches(okCode).map((m) => m.group(1)!).toSet();
+          expect(okKs.length, 1, reason: 'Valid mutually exclusive merge (state=$isState) must share key: $okCode');
+        }
+      }
+
+      // 2) P2 #1b: Cond.withParts clears disjointTags when test changes unless caller explicitly passes disjointTags; withItem preserves tags!
+      {
+        final em = Emitter(dummyPage, tokens);
+        final mergedValid = em.mergeFlexOrderListsForTest([
+          flex([item('v')], [0]),
+          flex([item('v')], [2]),
+        ], state: true);
+        final x = mergedValid.items[0] as Cond;
+        final y = mergedValid.items[1] as Cond;
+        expect(x.disjointTags, isNotEmpty);
+        expect(y.disjointTags, isNotEmpty);
+        final changedX = x.withParts('flag', item('v'));
+        final changedY = y.withParts('other', item('v'));
+        expect(changedX.disjointTags, isEmpty, reason: 'withParts with changed test must clear disjointTags by default');
+        expect(changedY.disjointTags, isEmpty);
+        final copyChangedCode = em
+            .keyDynamicStatefulBoundariesForTest(Call('Column', named: {'children': ListX([changedX, changedY])}))
+            .render(false);
+        expect(
+          RegExp(r'_Sk\((\d+)\)').allMatches(copyChangedCode).map((m) => m.group(1)!).toSet().length,
+          2,
+          reason: 'copyChanged must produce distinct keys: $copyChangedCode',
+        );
+        // Same-arm copy via withItem retains the same arm and still produces distinct keys!
+        final sameX = x.withItem(item('v'));
+        expect(sameX.disjointTags, isNotEmpty);
+        final copySameCode = em
+            .keyDynamicStatefulBoundariesForTest(Call('Column', named: {'children': ListX([sameX, x.withItem(item('v'))])}))
+            .render(false);
+        expect(
+          RegExp(r'_Sk\((\d+)\)').allMatches(copySameCode).map((m) => m.group(1)!).toSet().length,
+          2,
+          reason: 'copySame must produce distinct keys: $copySameCode',
+        );
+      }
+
+      // 3) P2 #2: Unqualified identifiers (which may be stateful getters) are rejected unless explicitly known stable!
+      for (final (label, cA, cB) in [
+        ('simpleGetter', 'flip', '!(flip)'),
+        ('implicitWidthGetter', 'width < 501', 'width >= 501'),
+      ]) {
+        expect(dartBoolExprsDisjoint(cA, cB, resolveThreshold: double.tryParse), isFalse, reason: '$label must fail closed by default');
+        final em = Emitter(dummyPage, tokens);
+        final code = em
+            .keyDynamicStatefulBoundariesForTest(Call('Column', named: {'children': ListX([Cond(cA, item('v')), Cond(cB, item('v'))])}))
+            .render(false);
+        expect(
+          RegExp(r'_Sk\((\d+)\)').allMatches(code).map((m) => m.group(1)!).toSet().length,
+          2,
+          reason: '$label must assign distinct keys without knownStableVars/knownWidthVars: $code',
+        );
+      }
+
+      // 4) P2 #3: Unregistered Infinity / NaN / sm identifiers are NEVER parsed as numeric width thresholds (even when width IS known stable)!
+      for (final (label, cA, cB, wantDisjoint) in [
+        ('fakeInfinity', 'width >= Infinity', 'width < 501', false),
+        ('fakeNegInfinity', 'width <= -Infinity', 'width > 501', false),
+        ('fakeNaN', 'width >= NaN', 'width < 501', false),
+        ('unboundSm', 'width < sm', 'width >= 640', false),
+        ('registeredSm2', 'width < $sm2', 'width >= 640', true),
+      ]) {
+        // Direct dartBoolExprsDisjoint with double.tryParse MUST still reject Infinity / NaN because isFinite fails!
+        if (label.startsWith('fake')) {
+          expect(
+            dartBoolExprsDisjoint(cA, cB, resolveThreshold: double.tryParse, knownWidthVars: const {'width'}),
+            isFalse,
+            reason: '$label must reject non-finite double.tryParse values',
+          );
+        }
+        final em = Emitter(dummyPage, tokens);
+        final code = em
+            .keyDynamicStatefulBoundariesForTest(
+              Call('Column', named: {'children': ListX([Cond(cA, item('v')), Cond(cB, item('v'))])}),
+              knownWidthVars: const {'width'},
+            )
+            .render(false);
+        expect(
+          RegExp(r'_Sk\((\d+)\)').allMatches(code).map((m) => m.group(1)!).toSet().length,
+          wantDisjoint ? 1 : 2,
+          reason: '$label expected ${wantDisjoint ? "shared" : "distinct"} keys: $code',
+        );
       }
     });
   });

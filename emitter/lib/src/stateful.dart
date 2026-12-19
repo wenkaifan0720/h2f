@@ -1654,7 +1654,11 @@ extension _LocalStatefulWidgets on Emitter {
                 return cls != null && cls.ok ? condCodeForSlot(cls.index, cls.dark) : m[0]!;
               },
             );
-            return c.withParts(nextTest, rewriteGroup(c.item, curOwner, curMotion, outerHasClick));
+            return c.withParts(
+              nextTest,
+              rewriteGroup(c.item, curOwner, curMotion, outerHasClick),
+              disjointTags: c.disjointTags,
+            );
           case ForX f:
             return f.withParts(
               f.data == null ? null : rewriteGroup(f.data!, curOwner, curMotion, outerHasClick),
@@ -3465,7 +3469,7 @@ extension _LocalStatefulWidgets on Emitter {
               return (k.startsWith(':') || k.contains(' :')) ? condCodeForKey(k) : m[0]!;
             },
           );
-          return c.withParts(test, rewriteBody(c.item));
+          return c.withParts(test, rewriteBody(c.item), disjointTags: c.disjointTags);
         case ForX f:
           return f.withParts(f.data == null ? null : rewriteBody(f.data!), rewriteBody(f.body));
         case RecordX r:
@@ -5801,7 +5805,11 @@ extension _LocalStatefulWidgets on Emitter {
                     return cl.dark ? '($darkScheme && $base)' : base;
                   });
                 }
-                return c.withParts(nextTest, walkBody(c.item, ren, activeIdx, curScoped, hasClick));
+                return c.withParts(
+                  nextTest,
+                  walkBody(c.item, ren, activeIdx, curScoped, hasClick),
+                  disjointTags: c.disjointTags,
+                );
               case ForX f:
                 return f.withParts(
                   f.data == null ? null : walkBody(f.data!, ren, activeIdx, curScoped, hasClick),

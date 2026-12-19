@@ -7701,7 +7701,7 @@ class Emitter {
                 RegExp(r"context\.isOn\('([^']*)'\)"),
                 (m) => "context.isOn('${remapMergedKey(m[1]!)}')",
               );
-              return c.withParts(nextTest, rewriteMerged(c.item));
+              return c.withParts(nextTest, rewriteMerged(c.item), disjointTags: c.disjointTags);
             case ForX f:
               return f.withParts(f.data == null ? null : rewriteMerged(f.data!), rewriteMerged(f.body));
             default:
@@ -7890,7 +7890,7 @@ class Emitter {
                   RegExp(r"context\.isOn\('([^']*)'\)"),
                   (m) => "context.isOn('${_motionKey(owner, m[1]!)}')",
                 );
-          return c.withParts(test, walk(c.item, owner));
+          return c.withParts(test, walk(c.item, owner), disjointTags: c.disjointTags);
         case ForX f:
           return f.withParts(f.data == null ? null : walk(f.data!, owner), walk(f.body, owner));
         default:
@@ -9241,7 +9241,11 @@ class Emitter {
                         (m) => "context.isOn('${rewriteScopedKey(m[1]!, toggleOwner, groupSlotByOwner)}')",
                       )
                     : c.test;
-                return c.withParts(nextTest, rewriteSubtree(c.item, toggleOwner, groupSlotByOwner));
+                return c.withParts(
+                  nextTest,
+                  rewriteSubtree(c.item, toggleOwner, groupSlotByOwner),
+                  disjointTags: c.disjointTags,
+                );
               case ForX f:
                 return f.withParts(
                   f.data == null ? null : rewriteSubtree(f.data!, toggleOwner, groupSlotByOwner),
@@ -10976,7 +10980,7 @@ class Emitter {
   // --------------------------------------------------------------- ranges
 
   List<int> _bandStarts = const [0];
-  late int _baseBand;
+  int _baseBand = 0;
 
   // The base band's tree is already lowered directly at the page width.
   Map<int, Page> _otherBandPages(Page p, List<int> bands) {
@@ -11724,7 +11728,7 @@ class Emitter {
     X wrapCond(String expr, X item) {
       if (item case final Cond c) {
         final combined = _andBool(expr, c.test);
-        return combined == 'true' ? c.item : c.withParts(combined, c.item);
+        return combined == 'true' ? c.item : c.withParts(combined, c.item, disjointTags: c.disjointTags);
       }
       return expr == 'true' ? item : Cond(expr, item);
     }
@@ -12727,6 +12731,7 @@ class Emitter {
       }
       final anyReorderingItem = bucketsByItem.values.any((b) => b.length > 1);
       final bucketGuard = <String, String>{};
+      final bandFactoredItems = <String>{};
       final hoverReorderedItems = <String>{};
 
       final bpVal = <String, int>{
@@ -12953,6 +12958,7 @@ class Emitter {
           }
 
           if (bandFactoredOk) {
+            bandFactoredItems.add(itemId);
             hoverReorderedItems.addAll(bandHoverReordered);
             for (var b = 0; b < buckets.length; b++) {
               final byExpr = <String, List<bool>>{};
@@ -13170,28 +13176,49 @@ class Emitter {
         return Cond(guard, item, disjointTags: tags);
       }
 
+      bool condPairProvenDisjoint(X a, X b) {
+        if (a is! Cond || b is! Cond) return false;
+        if (a.disjointTags.isNotEmpty && b.disjointTags.isNotEmpty) {
+          for (final ta in a.disjointTags) {
+            for (final tb in b.disjointTags) {
+              if (identical(ta.$1, tb.$1) && ta.$2 != tb.$2) return true;
+            }
+          }
+        }
+        return dartBoolExprsDisjoint(
+          a.test,
+          b.test,
+          resolveThreshold: (name) => tokens.breakpointValue(name)?.toDouble(),
+        );
+      }
+
       // Tag mutually exclusive order/band buckets of the same logical flex item
-      // with structural provenance so downstream keying never depends solely on
-      // heuristic boolean SAT when compound state/width predicates occur.
+      // with structural provenance ONLY when every source band/variant selects
+      // at most one bucket (either proven by `bandFactoredItems`, single
+      // occurrence per source list, or pairwise independent disjointness proof).
       final itemDisjointGroup = <String, Object>{};
       final itemDisjointArm = <String, int>{};
       for (final entry in bucketsByItem.entries) {
         final buckets = entry.value;
         if (buckets.length <= 1) continue;
-        var provenExclusive = true;
-        for (var i = 0; i < ls.length; i++) {
-          var present = 0;
-          var unguarded = 0;
-          for (final bk in buckets) {
-            final v = ordByKey[i][bk];
-            if (v != null) {
-              present++;
-              if (v is! Cond) unguarded++;
+        var provenExclusive = _variants != null && bandFactoredItems.contains(entry.key);
+        if (!provenExclusive) {
+          provenExclusive = true;
+          for (var i = 0; i < ls.length; i++) {
+            final active = <X>[
+              for (final bk in buckets)
+                if (ordByKey[i][bk] case final v?) v,
+            ];
+            if (active.length <= 1) continue;
+            for (var p = 0; p < active.length && provenExclusive; p++) {
+              for (var q = p + 1; q < active.length; q++) {
+                if (!condPairProvenDisjoint(active[p], active[q])) {
+                  provenExclusive = false;
+                  break;
+                }
+              }
             }
-          }
-          if (_variants == null ? present > 1 : unguarded > 1) {
-            provenExclusive = false;
-            break;
+            if (!provenExclusive) break;
           }
         }
         if (provenExclusive) {
@@ -13639,7 +13666,7 @@ class Emitter {
       } else {
         final outer = _variants != null ? _variantTest(on) : _test(on);
         if (merged case final Cond inner) {
-          items.add(inner.withParts(_andBool(outer, inner.test), inner.item));
+          items.add(inner.withParts(_andBool(outer, inner.test), inner.item, disjointTags: inner.disjointTags));
         } else {
           items.add(Cond(outer, merged));
         }
@@ -19163,7 +19190,7 @@ class _FocusStateState extends State<_FocusState> {
         case Cond c:
           final nt = ren(c.test);
           final ni = renameRegex(c.item, replacements, protected);
-          return nt == c.test && identical(ni, c.item) ? c : c.withParts(nt, ni);
+          return nt == c.test && identical(ni, c.item) ? c : c.withParts(nt, ni, disjointTags: c.disjointTags);
         case ForX f:
           final nd = f.data == null ? null : renameRegex(f.data!, replacements, protected);
           final nb = renameRegex(f.body, replacements, protected);
@@ -21244,7 +21271,10 @@ class _FocusStateState extends State<_FocusState> {
   /// Runs right after `_tidy()` (before `_finishWidgets` and `_foldRepeats`) so
   /// keys live at the exact reconciliation boundary, survive extraction and
   /// repeat folding, and are verified by `H2F_VERIFY_WHOLE_TREE=1`.
-  void _keyDynamicStatefulBoundaries() {
+  void _keyDynamicStatefulBoundaries({
+    Set<String> knownStableVars = const {},
+    Set<String> knownWidthVars = const {},
+  }) {
     if (_tree == null) return;
 
     const multiChildWidgets = {
@@ -21357,21 +21387,21 @@ class _FocusStateState extends State<_FocusState> {
       return go(root);
     }
 
-    // Parse a width threshold expression: ONLY numeric literals and breakpoint
-    // identifiers actually registered in [tokens] (never guess unbound names
-    // like `sm` or `bp501` that host code could bind to a different value).
-    double? parseWidthThreshold(String raw) {
-      final s = raw.trim();
-      if (double.tryParse(s) case final d?) return d;
-      if (tokens.breakpointValue(s) case final v?) return v.toDouble();
-      return null;
-    }
+    // Resolve width-threshold identifiers ONLY through registered breakpoint
+    // tokens in [tokens] (never calling `double.tryParse` on identifiers like
+    // `Infinity` or `NaN`; finite numeric literals are parsed directly from AST).
+    double? resolveBreakpointToken(String name) => tokens.breakpointValue(name)?.toDouble();
 
     /// Conservatively returns `true` ONLY when predicates [rawA] and [rawB] are
     /// proven mutually exclusive (can never both hold simultaneously), parsed
     /// with `package:analyzer` so unary `!` vs `&&` / `||` precedence is exact.
-    bool condsProvenDisjoint(String rawA, String rawB) =>
-        dartBoolExprsDisjoint(rawA, rawB, resolveThreshold: parseWidthThreshold);
+    bool condsProvenDisjoint(String rawA, String rawB) => dartBoolExprsDisjoint(
+      rawA,
+      rawB,
+      resolveThreshold: resolveBreakpointToken,
+      knownStableVars: knownStableVars,
+      knownWidthVars: knownWidthVars,
+    );
 
     String? loopBinderOf(ForX f) {
       if (f.countExpr != null) return f.binder.isNotEmpty ? f.binder : null;
@@ -21475,7 +21505,7 @@ class _FocusStateState extends State<_FocusState> {
           case Cond c:
             final nt = c.test.contains(oldId) ? renameDartExpression(c.test, oldId, newId) : c.test;
             final ni = visit(c.item);
-            out = nt == c.test && identical(ni, c.item) ? c : c.withParts(nt, ni);
+            out = nt == c.test && identical(ni, c.item) ? c : c.withParts(nt, ni, disjointTags: c.disjointTags);
           case Named nm:
             final ni = visit(nm.inner);
             out = identical(ni, nm.inner) ? nm : Named(nm.name, ni);
@@ -22420,14 +22450,43 @@ class _FocusStateState extends State<_FocusState> {
 
   /// Runs [_keyDynamicStatefulBoundaries] on an arbitrary synthetic widget AST
   /// (used by unit tests to exercise direct `Pick`/`Sel`/`ForX` boundaries).
-  X keyDynamicStatefulBoundariesForTest(X root) {
+  X keyDynamicStatefulBoundariesForTest(
+    X root, {
+    Set<String> knownStableVars = const {},
+    Set<String> knownWidthVars = const {},
+  }) {
     final prev = _tree;
     _tree = root;
     try {
-      _keyDynamicStatefulBoundaries();
+      _keyDynamicStatefulBoundaries(
+        knownStableVars: knownStableVars,
+        knownWidthVars: knownWidthVars,
+      );
       return _tree!;
     } finally {
       _tree = prev;
+    }
+  }
+
+  /// Exercises `_mergeAll` / `_mergeList` directly on synthetic `flexOrder`
+  /// lists (used by unit tests to verify structural `disjointTags` provenance
+  /// in band and variant fallback modes).
+  ListX mergeFlexOrderListsForTest(List<ListX> lists, {bool state = true}) {
+    final prevBands = _bandStarts;
+    final prevBase = _baseBand;
+    final prevVars = _variants;
+    final prevCaches = _bandCaches;
+    _bandStarts = state ? const [0] : const [0, 501];
+    _baseBand = 0;
+    _variants = state ? _Variants([_Group('a:hover', anim: false)]) : null;
+    _bandCaches ??= _LoweringCache(_owned, this);
+    try {
+      return _mergeAll(lists) as ListX;
+    } finally {
+      _bandStarts = prevBands;
+      _baseBand = prevBase;
+      _variants = prevVars;
+      _bandCaches = prevCaches;
     }
   }
 

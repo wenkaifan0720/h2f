@@ -669,8 +669,17 @@ class Cond extends X {
   }
 
   Cond withItem(X nextItem) => Cond(test, nextItem, disjointTags: disjointTags);
-  Cond withParts(String nextTest, X nextItem, {List<(Object, int)>? disjointTags}) =>
-      Cond(nextTest, nextItem, disjointTags: disjointTags ?? this.disjointTags);
+
+  /// Rebuilds this `Cond` with a new [nextTest] and [nextItem].
+  ///
+  /// Clears [disjointTags] whenever [nextTest] differs from [test] unless the
+  /// caller explicitly passes [disjointTags] (verified rename, equivalent
+  /// transform, or guard strengthening).
+  Cond withParts(String nextTest, X nextItem, {List<(Object, int)>? disjointTags}) => Cond(
+    nextTest,
+    nextItem,
+    disjointTags: disjointTags ?? (nextTest == test ? this.disjointTags : const []),
+  );
 
   @override
   bool get k => false;
