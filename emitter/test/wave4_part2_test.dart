@@ -27,7 +27,8 @@ import 'dart:io';
 
 import 'package:h2f/h2f.dart';
 import 'package:h2f/src/code.dart';
-import 'package:h2f/src/dart_rename.dart' show dartBoolExprsDisjoint, dartUnitRefsAnyIdentifier;
+import 'package:h2f/src/dart_rename.dart'
+    show dartBoolExprsDisjoint, dartUnitRefsAnyIdentifier, isValidDartExpr, negateDartBoolExpr, wrapDartExprForAnd, wrapDartExprForOr;
 import 'package:h2f/src/emitter.dart' show SharedStyleSheet;
 import 'package:test/test.dart';
 
@@ -1067,6 +1068,226 @@ void main() {
         );
       }
     });
+
+    test(
+      'Re-Audit #8 P2 #1/#2/#3/#4 + P3 #1: safe-int/NaN thresholds, gated keySlot, AST-aware boolean wrapping, explicit normalizedLoopVars, and band-edge widthOverlap',
+      () {
+        final dummyPage = _makePage(_el('div', id: 'r', kids: const ['x']), id: 'r8_ast');
+        final tokens = Tokens();
+        tokens.reserve('sm');
+        final sm2 = tokens.breakpoint(640);
+        X item(String name) => Ref(
+          Call('HtmlTextInput', named: {'restChild': Call('SizedBox'), 'initialValue': Lit("'$name'")}),
+          hint: 'item',
+          forced: false,
+          id: name,
+        );
+        ListX flex(List<X> items, List<int> ord) => ListX(items, flexOrder: [for (final o in ord) (o, 0)]);
+
+        // 1) P2 #1a: Signed 64-bit min-int wrap & precision-loss integers (>= 2^53) & non-finite double literals are rejected!
+        for (final (label, cA, cB, wantDisjoint) in [
+          ('negMinIntHex', 'MediaQuery.sizeOf(context).width >= -0x8000000000000000', 'MediaQuery.sizeOf(context).width < 701', false),
+          ('negMinIntDec', 'MediaQuery.sizeOf(context).width >= -9223372036854775808', 'MediaQuery.sizeOf(context).width < 701', false),
+          ('unsafeIntPair', 'MediaQuery.sizeOf(context).width < 9007199254740992', 'MediaQuery.sizeOf(context).width >= 9007199254740993', false),
+          ('unsafeIntEqual', 'MediaQuery.sizeOf(context).width < 9007199254740993', 'MediaQuery.sizeOf(context).width >= 9007199254740993', false),
+          ('overflowDouble', 'MediaQuery.sizeOf(context).width < 1e999', 'MediaQuery.sizeOf(context).width >= 1e999', false),
+          ('safeHex640', 'MediaQuery.sizeOf(context).width < 0x280', 'MediaQuery.sizeOf(context).width >= 640', true),
+          ('safeSci640', 'MediaQuery.sizeOf(context).width < 6.4e2', 'MediaQuery.sizeOf(context).width >= 640', true),
+          ('registeredSm2', 'MediaQuery.sizeOf(context).width < $sm2', 'MediaQuery.sizeOf(context).width >= 640', true),
+        ]) {
+          expect(
+            dartBoolExprsDisjoint(cA, cB, resolveThreshold: (t) => t == sm2 ? 640.0 : null),
+            wantDisjoint,
+            reason: '$label direct dartBoolExprsDisjoint mismatch',
+          );
+          final em = Emitter(dummyPage, tokens);
+          final code = em
+              .keyDynamicStatefulBoundariesForTest(Call('Column', named: {'children': ListX([Cond(cA, item('v')), Cond(cB, item('v'))])}))
+              .render(false);
+          expect(
+            RegExp(r'_Sk\((\d+)\)').allMatches(code).map((m) => m.group(1)!).toSet().length,
+            wantDisjoint ? 1 : 2,
+            reason: '$label expected ${wantDisjoint ? "shared" : "distinct"} keys: $code',
+          );
+        }
+
+        // 2) P2 #1b: NaN-safe inequality negation!
+        // Negated inequalities `!(w >= 500)` and `!(w < 500)` are BOTH true when `w` is `double.nan`,
+        // so they MUST return false unless `w` is explicitly in `knownFiniteWidthVars`.
+        // Exact negated atom `!(w >= 500)` vs `w >= 500` STILL returns true even for non-finite `w`.
+        for (final receiver in const ['width', 'context.w', 'MediaQuery.sizeOf(context).width']) {
+          expect(
+            dartBoolExprsDisjoint(
+              '!($receiver >= 500)',
+              '!($receiver < 500)',
+              resolveThreshold: (_) => null,
+              knownWidthVars: const {'width'},
+            ),
+            isFalse,
+            reason: 'Negated inequalities on $receiver must NOT invert without knownFiniteWidthVars (NaN-safe)',
+          );
+          expect(
+            dartBoolExprsDisjoint(
+              '!($receiver >= 500)',
+              '$receiver >= 500',
+              resolveThreshold: (_) => null,
+              knownWidthVars: const {'width'},
+            ),
+            isTrue,
+            reason: 'Exact negation of same comparison on $receiver is always disjoint even on NaN',
+          );
+          expect(
+            dartBoolExprsDisjoint(
+              '$receiver < 500',
+              '$receiver >= 500',
+              resolveThreshold: (_) => null,
+              knownWidthVars: const {'width'},
+            ),
+            isTrue,
+            reason: 'Positive disjoint inequalities on $receiver are always disjoint even on NaN (both false on NaN)',
+          );
+        }
+        expect(
+          dartBoolExprsDisjoint(
+            '!(width >= 500)',
+            '!(width < 500)',
+            resolveThreshold: (_) => null,
+            knownWidthVars: const {'width'},
+            knownFiniteWidthVars: const {'width'},
+          ),
+          isTrue,
+          reason: 'Explicit knownFiniteWidthVars permits safe inequality inversion',
+        );
+        {
+          final em = Emitter(dummyPage, tokens);
+          final code = em
+              .keyDynamicStatefulBoundariesForTest(
+                Call(
+                  'Column',
+                  named: {'children': ListX([Cond('!(width < 500)', item('v')), Cond('!(width >= 500)', item('v'))])},
+                ),
+                knownWidthVars: const {'width'},
+              )
+              .render(false);
+          expect(
+            RegExp(r'_Sk\((\d+)\)').allMatches(code).map((m) => m.group(1)!).toSet().length,
+            2,
+            reason: 'Negated width inequalities without knownFiniteWidthVars must get distinct keys: $code',
+          );
+        }
+
+        // 3) P2 #2: Gate early `keySlot` sharing on `provenExclusive` (`staticpair`).
+        // Base has two overlapping guarded buckets `[if (flag) v, if (other) v]` and variant keeps both + adds a third item:
+        // must NOT stamp `ValueKey('k0')` on the overlapping siblings and must assign distinct `_Sk` keys!
+        {
+          final em = Emitter(dummyPage, tokens);
+          final merged = em.mergeFlexOrderListsForTest([
+            flex([Cond('flag', item('v')), Cond('other', item('v'))], [0, 1]),
+            flex([Cond('flag', item('v')), Cond('other', item('v')), item('second')], [0, 1, 2]),
+          ], state: true);
+          expect(merged.items.whereType<Cond>().every((c) => c.disjointTags.isEmpty), isTrue);
+          final rawCode = Call('Column', named: {'children': merged}).render(false);
+          expect(
+            rawCode,
+            isNot(contains("ValueKey('k0')")),
+            reason: 'Overlapping unproven buckets must NOT receive shared early ValueKey(k0): $rawCode',
+          );
+          final keyedCode = em.keyDynamicStatefulBoundariesForTest(Call('Column', named: {'children': merged})).render(false);
+          final ks = RegExp(r'_Sk\((\d+)\)').allMatches(keyedCode).map((m) => m.group(1)!).toList();
+          expect(ks.length, greaterThanOrEqualTo(2));
+          expect(ks[0], isNot(ks[1]), reason: 'staticpair overlapping siblings must get distinct _Sk keys: $keyedCode');
+        }
+
+        // 4) P2 #3: AST-aware boolean wrapping for `?:`, spaceless `||`, and fail-closed unparseable guards.
+        expect(wrapDartExprForAnd('flag ? false : true'), '(flag ? false : true)');
+        expect(wrapDartExprForAnd('flag||other'), '(flag||other)');
+        expect(wrapDartExprForAnd('a && b'), 'a && b');
+        expect(wrapDartExprForAnd('flag'), 'flag');
+        expect(wrapDartExprForOr('flag ? a : b'), '(flag ? a : b)');
+        expect(negateDartBoolExpr('flag ? a : b'), '!(flag ? a : b)');
+        expect(negateDartBoolExpr('flag||other'), '!(flag||other)');
+        expect(isValidDartExpr('flag ? false : true'), isTrue);
+        expect(isValidDartExpr('flag &&'), isFalse);
+
+        for (final (label, condA, condB, wantWrapped) in [
+          ('ternary', 'flag ? false : true', null, '(flag ? false : true)'),
+          ('spacelessOr', 'flag||other', null, '(flag||other)'),
+          ('guardedTernary', 'context.isDark ? false : true', '!(context.isDark ? false : true)', '(context.isDark ? false : true)'),
+        ]) {
+          final em = Emitter(dummyPage, tokens);
+          final firstList = condB == null
+              ? flex([Cond(condA, item('v'))], [0])
+              : flex([Cond(condA, item('v')), Cond(condB, item('v'))], [0, 1]);
+          final merged = em.mergeFlexOrderListsForTest([firstList, flex([item('v')], [2])], state: true);
+          final code = em.keyDynamicStatefulBoundariesForTest(Call('Column', named: {'children': merged})).render(false);
+          expect(code, contains(wantWrapped), reason: '$label must parenthesize lower-precedence guard inside &&: $code');
+          for (final c in merged.items.whereType<Cond>()) {
+            expect(isValidDartExpr(c.test), isTrue, reason: '$label produced invalid Dart test: ${c.test}');
+          }
+        }
+        // Unparseable guard must fail closed (no disjointTags)!
+        {
+          final em = Emitter(dummyPage, tokens);
+          final merged = em.mergeFlexOrderListsForTest([
+            flex([Cond('flag &&', item('v'))], [0]),
+            flex([item('v')], [2]),
+          ], state: true);
+          expect(
+            merged.items.whereType<Cond>().every((c) => c.disjointTags.isEmpty),
+            isTrue,
+            reason: 'Unparseable guard must fail closed and drop disjointTags',
+          );
+        }
+
+        // 5) P2 #4: Explicit `normalizedLoopVars` — spoofed `__h2f_loop_0__` is NOT trusted as a loop binder!
+        expect(
+          dartBoolExprsDisjoint('__h2f_loop_0__ == 0', '!(__h2f_loop_0__ == 0)', resolveThreshold: (_) => null),
+          isFalse,
+          reason: 'Spoofed __h2f_loop_0__ must fail closed without explicit normalizedLoopVars',
+        );
+        expect(
+          dartBoolExprsDisjoint(
+            '__h2f_loop_0__ == 0',
+            '!(__h2f_loop_0__ == 0)',
+            resolveThreshold: (_) => null,
+            normalizedLoopVars: const {'__h2f_loop_0__'},
+          ),
+          isTrue,
+          reason: 'Explicitly normalized loop placeholder is still proved disjoint',
+        );
+        {
+          final em = Emitter(dummyPage, tokens);
+          final merged = em.mergeFlexOrderListsForTest([
+            flex([Cond('__h2f_loop_0__ == 0', item('v')), Cond('!(__h2f_loop_0__ == 0)', item('v'))], [0, 1]),
+            flex([item('v')], [2]),
+          ], state: true);
+          expect(merged.items.whereType<Cond>().every((c) => c.disjointTags.isEmpty), isTrue);
+          final code = em.keyDynamicStatefulBoundariesForTest(Call('Column', named: {'children': merged})).render(false);
+          final ks = RegExp(r'_Sk\((\d+)\)').allMatches(code).map((m) => m.group(1)!).toList();
+          expect(ks.length, 3);
+          expect(ks[0], isNot(ks[1]), reason: 'Spoofed __h2f_loop_0__ siblings must get distinct keys: $code');
+        }
+
+        // 6) Bonus P3 #1 (`widthOverlap`): Out-of-partition literal width thresholds must NOT be sampled only at bandStarts=[0]!
+        {
+          final em = Emitter(dummyPage, tokens);
+          final merged = em.mergeFlexOrderListsForTest([
+            flex([
+              Cond('MediaQuery.sizeOf(context).width < 700', item('v')),
+              Cond('MediaQuery.sizeOf(context).width >= 501', item('v')),
+            ], [0, 1]),
+            flex([item('v')], [2]),
+          ], state: true);
+          expect(merged.items.whereType<Cond>().every((c) => c.disjointTags.isEmpty), isTrue);
+          final code = em.keyDynamicStatefulBoundariesForTest(Call('Column', named: {'children': merged})).render(false);
+          expect(code, contains('< 700'));
+          expect(code, contains('>= 501'));
+          final ks = RegExp(r'_Sk\((\d+)\)').allMatches(code).map((m) => m.group(1)!).toList();
+          expect(ks.length, 3);
+          expect(ks[0], isNot(ks[1]), reason: 'Overlapping < 700 and >= 501 siblings must both survive with distinct keys: $code');
+        }
+      },
+    );
   });
 
   group('W4.2: Structural unification & multi-level loop folding', () {

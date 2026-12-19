@@ -133,23 +133,118 @@ bool isSimplePostfixReceiver(String code) {
   };
 }
 
+Expression? _parseSingleDartExpr(String code) {
+  final trimmed = code.trim();
+  if (trimmed.isEmpty) return null;
+  final parsed = parseString(content: 'final Object? __h2f_e__ = (\n$trimmed\n);', throwIfDiagnostics: false);
+  if (parsed.errors.isNotEmpty) return null;
+  final decl = parsed.unit.declarations.firstOrNull;
+  if (decl is! TopLevelVariableDeclaration) return null;
+  final init = decl.variables.variables.firstOrNull?.initializer;
+  if (init is! ParenthesizedExpression) return null;
+  return init.expression;
+}
+
+/// Returns `true` iff [code] parses with zero diagnostics as a single Dart
+/// expression.
+bool isValidDartExpr(String code) => _parseSingleDartExpr(code) != null;
+
+/// Wraps [code] in `(...)` unless it parses cleanly as a single Dart expression
+/// whose top-level precedence is strictly `>= &&` (never leaving ungrouped `?:`,
+/// `||`, `??`, cascades, assignments, throws, or unparseable syntax inside `&&`).
+String wrapDartExprForAnd(String code) {
+  final s = code.trim();
+  final e = _parseSingleDartExpr(s);
+  if (e == null) return '($s)';
+  final safe = switch (e) {
+    BooleanLiteral _ || SimpleIdentifier _ || PrefixedIdentifier _ || ParenthesizedExpression _ => true,
+    PropertyAccess p => !p.isCascaded,
+    MethodInvocation m => !m.isCascaded,
+    IndexExpression idx => !idx.isCascaded,
+    PrefixExpression _ || PostfixExpression _ => true,
+    BinaryExpression b => b.operator.lexeme != '||' && b.operator.lexeme != '??',
+    _ => false,
+  };
+  return safe ? s : '($s)';
+}
+
+/// Wraps [code] in `(...)` unless it parses cleanly as a single Dart expression
+/// whose top-level precedence is `> &&` or `||` (keeping `&&` grouped for clarity
+/// and always grouping `?:`, `??`, cascades, assignments, throws, or bad syntax).
+String wrapDartExprForOr(String code) {
+  final s = code.trim();
+  final e = _parseSingleDartExpr(s);
+  if (e == null) return '($s)';
+  final safe = switch (e) {
+    BooleanLiteral _ || SimpleIdentifier _ || PrefixedIdentifier _ || ParenthesizedExpression _ => true,
+    PropertyAccess p => !p.isCascaded,
+    MethodInvocation m => !m.isCascaded,
+    IndexExpression idx => !idx.isCascaded,
+    PrefixExpression _ || PostfixExpression _ => true,
+    BinaryExpression b => b.operator.lexeme != '&&' && b.operator.lexeme != '??',
+    _ => false,
+  };
+  return safe ? s : '($s)';
+}
+
+/// AST-aware boolean negation of [code]: unwraps a top-level unary `!` only
+/// when `!` applies to the entire expression, and parenthesizes compound
+/// expressions before prefixing `!`.
+String negateDartBoolExpr(String code) {
+  final s = code.trim();
+  final e = _parseSingleDartExpr(s);
+  if (e == null) return '!($s)';
+  if (e is PrefixExpression && e.operator.lexeme == '!') {
+    return e.operand.toSource();
+  }
+  final simpleUnaryOperand = switch (e) {
+    BooleanLiteral _ || SimpleIdentifier _ || PrefixedIdentifier _ || ParenthesizedExpression _ => true,
+    PropertyAccess p => !p.isCascaded,
+    MethodInvocation m => !m.isCascaded,
+    IndexExpression idx => !idx.isCascaded,
+    _ => false,
+  };
+  return simpleUnaryOperand ? '!$s' : '!($s)';
+}
+
+/// Returns `true` iff [code] parses cleanly as a single atomic boolean
+/// expression (primary/postfix or unary `!` thereof, never `&&`, `||`, `?:`,
+/// or relational comparisons).
+bool isSimpleDartBoolAtom(String code) {
+  final e = _parseSingleDartExpr(code);
+  if (e == null) return false;
+  final inner = (e is PrefixExpression && e.operator.lexeme == '!') ? e.operand : e;
+  return switch (inner) {
+    BooleanLiteral _ || SimpleIdentifier _ || PrefixedIdentifier _ => true,
+    PropertyAccess p => !p.isCascaded,
+    MethodInvocation m => !m.isCascaded,
+    IndexExpression idx => !idx.isCascaded,
+    _ => false,
+  };
+}
+
 /// Conservatively returns `true` ONLY when Dart boolean expressions [rawA] and
 /// [rawB] are proven mutually exclusive (can never evaluate to `true` at the
 /// same time), parsed with `package:analyzer` so operator precedence (`!` vs
 /// `&&` vs `||` vs `?:`) and bounded DNF expansion are always exact.
 ///
 /// Unqualified identifiers (which in Dart may invoke stateful getters) are
-/// rejected unless explicitly listed in [knownStableVars] (for bool atoms) or
-/// [knownWidthVars] (for width receivers), or synthesized as counted-loop
-/// integer binders (`__h2f_loop_d__`). Numeric width thresholds are parsed only
-/// from finite AST numeric literals, while identifier thresholds are resolved
-/// exclusively via [resolveThreshold] (never parsing `Infinity` or `NaN`).
+/// rejected unless explicitly listed in [knownStableVars] (for bool atoms),
+/// [knownWidthVars] / [knownFiniteWidthVars] (for width receivers), or
+/// [normalizedLoopVars] (exact synthetic counted-loop integer placeholders).
+/// Numeric width thresholds are parsed only from finite AST numeric literals
+/// within the exact IEEE-754 integer range `[-2^53+1, 2^53-1]`, while identifier
+/// thresholds are resolved exclusively via [resolveThreshold]. Negated width
+/// comparisons (`!(w >= T)`) are inverted to intervals only for receivers in
+/// [knownFiniteWidthVars], keeping general `double` comparisons NaN-safe.
 bool dartBoolExprsDisjoint(
   String rawA,
   String rawB, {
   required double? Function(String) resolveThreshold,
   Set<String> knownStableVars = const {},
   Set<String> knownWidthVars = const {},
+  Set<String> knownFiniteWidthVars = const {},
+  Set<String> normalizedLoopVars = const {},
 }) {
   Expression? parseBoolExpr(String raw) {
     final trimmed = raw.trim();
@@ -171,33 +266,42 @@ bool dartBoolExprsDisjoint(
     return cur;
   }
 
-  final loopVarRx = RegExp(r'^__h2f_loop_\d+__$');
+  const maxSafeInt = 9007199254740991; // 2^53 - 1: exact IEEE-754 integer bound
 
   String? widthReceiverOf(Expression raw) {
     final e = unwrap(raw);
     if (e is SimpleIdentifier) {
-      return knownWidthVars.contains(e.name) ? e.name : null;
+      return (knownWidthVars.contains(e.name) || knownFiniteWidthVars.contains(e.name)) ? e.name : null;
     }
     final src = e.toSource();
     if (src == 'context.w' || src == 'MediaQuery.sizeOf(context).width') return src;
     return null;
   }
 
+  int? parseSafeIntLit(IntegerLiteral n) {
+    final v = n.value;
+    if (v == null || v < -maxSafeInt || v > maxSafeInt) return null;
+    return v;
+  }
+
   double? parseThresholdExpr(Expression rawThr) {
     final e = unwrap(rawThr);
-    double? parseNumLit(Expression lit) => switch (lit) {
-      IntegerLiteral n => n.value?.toDouble(),
-      DoubleLiteral n => n.value,
-      _ => null,
-    };
     double? v;
-    if (e is IntegerLiteral || e is DoubleLiteral) {
-      v = parseNumLit(e);
+    if (e is IntegerLiteral) {
+      v = parseSafeIntLit(e)?.toDouble();
+    } else if (e is DoubleLiteral) {
+      v = e.value.isFinite ? e.value : null;
     } else if (e is PrefixExpression && (e.operator.lexeme == '-' || e.operator.lexeme == '+')) {
-      final inner = parseNumLit(unwrap(e.operand));
-      if (inner != null) v = e.operator.lexeme == '-' ? -inner : inner;
+      final inner = unwrap(e.operand);
+      if (inner is IntegerLiteral) {
+        final iv = parseSafeIntLit(inner);
+        if (iv != null) v = (e.operator.lexeme == '-' ? -iv : iv).toDouble();
+      } else if (inner is DoubleLiteral && inner.value.isFinite) {
+        v = e.operator.lexeme == '-' ? -inner.value : inner.value;
+      }
     } else if (e is SimpleIdentifier) {
-      v = resolveThreshold(e.name);
+      final tv = resolveThreshold(e.name);
+      if (tv != null && tv.isFinite && tv.abs() <= maxSafeInt) v = tv;
     }
     return v != null && v.isFinite ? v : null;
   }
@@ -231,19 +335,23 @@ bool dartBoolExprsDisjoint(
 
   bool isLoopIntOperand(Expression raw) {
     final e = unwrap(raw);
-    if (e is IntegerLiteral) return true;
-    if (e is PrefixExpression && e.operator.lexeme == '-' && unwrap(e.operand) is IntegerLiteral) return true;
-    return e is SimpleIdentifier && loopVarRx.hasMatch(e.name);
+    if (e is IntegerLiteral) return parseSafeIntLit(e) != null;
+    if (e is PrefixExpression && e.operator.lexeme == '-') {
+      final inner = unwrap(e.operand);
+      return inner is IntegerLiteral && parseSafeIntLit(inner) != null;
+    }
+    return e is SimpleIdentifier && normalizedLoopVars.contains(e.name);
   }
 
   bool isLoopIntCmp(BinaryExpression b) {
+    if (normalizedLoopVars.isEmpty) return false;
     final op = b.operator.lexeme;
     if (op != '==' && op != '!=' && op != '<' && op != '<=' && op != '>' && op != '>=') return false;
     if (!isLoopIntOperand(b.leftOperand) || !isLoopIntOperand(b.rightOperand)) return false;
     final l = unwrap(b.leftOperand);
     final r = unwrap(b.rightOperand);
-    return (l is SimpleIdentifier && loopVarRx.hasMatch(l.name)) ||
-        (r is SimpleIdentifier && loopVarRx.hasMatch(r.name));
+    return (l is SimpleIdentifier && normalizedLoopVars.contains(l.name)) ||
+        (r is SimpleIdentifier && normalizedLoopVars.contains(r.name));
   }
 
   bool isPureBoolExpr(Expression raw) {
@@ -316,7 +424,9 @@ bool dartBoolExprsDisjoint(
     final negSources = <String>{};
     // Track width intervals independently per canonical width receiver so
     // `width >= 501` and `context.w < 501` are NEVER assumed to refer to the
-    // same value!
+    // same value! Positive inequalities are always NaN-safe (NaN makes every
+    // `<`/`<=`/`>`/`>=` false), while negated inequalities invert only when the
+    // receiver is explicitly in [knownFiniteWidthVars].
     final boundsByRecv = <String, ({double lo, bool loIncl, double hi, bool hiIncl})>{};
     for (final lit in lits) {
       final src = lit.atom.toSource();
@@ -327,7 +437,7 @@ bool dartBoolExprsDisjoint(
         if (negSources.contains(src)) return true;
         posSources.add(src);
       }
-      if (parseWidthCmp(lit.atom) case final wc?) {
+      if (parseWidthCmp(lit.atom) case final wc? when !lit.neg || knownFiniteWidthVars.contains(wc.receiver)) {
         final effOp = lit.neg
             ? switch (wc.op) {
                 '<' => '>=',

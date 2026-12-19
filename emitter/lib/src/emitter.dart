@@ -11604,8 +11604,8 @@ class Emitter {
     return false;
   }
 
-  static String _wrapForAnd(String e) => _hasTopLevelOp(e, ' || ') ? '($e)' : e;
-  static String _wrapForOr(String e) => _hasTopLevelOp(e, ' && ') ? '($e)' : e;
+  static String _wrapForAnd(String e) => wrapDartExprForAnd(e);
+  static String _wrapForOr(String e) => wrapDartExprForOr(e);
 
   static String _stripOuterParens(String raw) {
     var s = raw.trim();
@@ -11651,12 +11651,7 @@ class Emitter {
     return parts;
   }
 
-  static bool _isSimpleBoolAtom(String s) =>
-      !s.startsWith('!(') &&
-      !_hasTopLevelOp(s, ' && ') &&
-      !_hasTopLevelOp(s, ' || ') &&
-      !s.contains(' < ') &&
-      !s.contains(' >= ');
+  static bool _isSimpleBoolAtom(String s) => isSimpleDartBoolAtom(s);
 
   static String _andBool(String a, String b) {
     final ta = _stripOuterParens(a), tb = _stripOuterParens(b);
@@ -11702,7 +11697,7 @@ class Emitter {
     return '${_wrapForOr(ta)} || ${_wrapForOr(tb)}';
   }
 
-  static String _negAtom(String c) => c.startsWith('!') ? c.substring(1) : '!$c';
+  static String _negAtom(String c) => negateDartBoolExpr(c);
 
   static String _boolIf(String cond, String whenTrue, String whenFalse) {
     final t = whenTrue.trim(), f = whenFalse.trim();
@@ -11728,7 +11723,8 @@ class Emitter {
     X wrapCond(String expr, X item) {
       if (item case final Cond c) {
         final combined = _andBool(expr, c.test);
-        return combined == 'true' ? c.item : c.withParts(combined, c.item, disjointTags: c.disjointTags);
+        final keepTags = isValidDartExpr(expr) && isValidDartExpr(c.test) ? c.disjointTags : const <(Object, int)>[];
+        return combined == 'true' ? c.item : c.withParts(combined, c.item, disjointTags: keepTags);
       }
       return expr == 'true' ? item : Cond(expr, item);
     }
@@ -12738,6 +12734,7 @@ class Emitter {
         for (final b in _bandStarts)
           if (b > 0) tokens.breakpoint(b): b,
       };
+      final bandEdges = _bandStarts.toSet();
 
       bool? evalBandTest(String raw, int w) {
         var s = raw.trim();
@@ -12803,12 +12800,14 @@ class Emitter {
         const vp = viewportWidth;
         if (s.startsWith('$vp >= ')) {
           final rhs = s.substring('$vp >= '.length).trim();
-          final bp = bpVal[rhs] ?? int.tryParse(rhs);
+          final litBp = int.tryParse(rhs);
+          final bp = bpVal[rhs] ?? (litBp != null && bandEdges.contains(litBp) ? litBp : null);
           return bp == null ? null : w >= bp;
         }
         if (s.startsWith('$vp < ')) {
           final rhs = s.substring('$vp < '.length).trim();
-          final bp = bpVal[rhs] ?? int.tryParse(rhs);
+          final litBp = int.tryParse(rhs);
+          final bp = bpVal[rhs] ?? (litBp != null && bandEdges.contains(litBp) ? litBp : null);
           return bp == null ? null : w < bp;
         }
         return null;
@@ -13195,12 +13194,23 @@ class Emitter {
       // Tag mutually exclusive order/band buckets of the same logical flex item
       // with structural provenance ONLY when every source band/variant selects
       // at most one bucket (either proven by `bandFactoredItems`, single
-      // occurrence per source list, or pairwise independent disjointness proof).
+      // occurrence per source list, or pairwise independent disjointness proof)
+      // and every source Cond guard parses cleanly as a valid Dart expression.
       final itemDisjointGroup = <String, Object>{};
       final itemDisjointArm = <String, int>{};
       for (final entry in bucketsByItem.entries) {
         final buckets = entry.value;
         if (buckets.length <= 1) continue;
+        var allGuardsValid = true;
+        for (var i = 0; i < ls.length && allGuardsValid; i++) {
+          for (final bk in buckets) {
+            if (ordByKey[i][bk] case final Cond c when !isValidDartExpr(c.test)) {
+              allGuardsValid = false;
+              break;
+            }
+          }
+        }
+        if (!allGuardsValid) continue;
         var provenExclusive = _variants != null && bandFactoredItems.contains(entry.key);
         if (!provenExclusive) {
           provenExclusive = true;
@@ -13236,11 +13246,13 @@ class Emitter {
         final tags = group == null
             ? const <(Object, int)>[]
             : <(Object, int)>[(group, itemDisjointArm[itemId] = (itemDisjointArm[itemId] ?? 0) + 1)];
+        final multiBucket = bucketsByItem[itemId]!.length > 1;
         final shouldKey =
             _variants != null &&
             anyReorderingItem &&
             !hoverReorderedItems.contains(itemId) &&
-            (hoverReorderedItems.isEmpty || bucketsByItem[itemId]!.length > 1);
+            (!multiBucket || group != null) &&
+            (hoverReorderedItems.isEmpty || multiBucket);
         if (bucketGuard.containsKey(k)) {
           final guard = bucketGuard[k]!;
           if (guard == 'false') continue;
@@ -13666,7 +13678,9 @@ class Emitter {
       } else {
         final outer = _variants != null ? _variantTest(on) : _test(on);
         if (merged case final Cond inner) {
-          items.add(inner.withParts(_andBool(outer, inner.test), inner.item, disjointTags: inner.disjointTags));
+          final keepTags =
+              isValidDartExpr(outer) && isValidDartExpr(inner.test) ? inner.disjointTags : const <(Object, int)>[];
+          items.add(inner.withParts(_andBool(outer, inner.test), inner.item, disjointTags: keepTags));
         } else {
           items.add(Cond(outer, merged));
         }
@@ -21274,6 +21288,7 @@ class _FocusStateState extends State<_FocusState> {
   void _keyDynamicStatefulBoundaries({
     Set<String> knownStableVars = const {},
     Set<String> knownWidthVars = const {},
+    Set<String> knownFiniteWidthVars = const {},
   }) {
     if (_tree == null) return;
 
@@ -21395,12 +21410,18 @@ class _FocusStateState extends State<_FocusState> {
     /// Conservatively returns `true` ONLY when predicates [rawA] and [rawB] are
     /// proven mutually exclusive (can never both hold simultaneously), parsed
     /// with `package:analyzer` so unary `!` vs `&&` / `||` precedence is exact.
-    bool condsProvenDisjoint(String rawA, String rawB) => dartBoolExprsDisjoint(
+    bool condsProvenDisjoint(
+      String rawA,
+      String rawB, {
+      Set<String> normalizedLoopVars = const {},
+    }) => dartBoolExprsDisjoint(
       rawA,
       rawB,
       resolveThreshold: resolveBreakpointToken,
       knownStableVars: knownStableVars,
       knownWidthVars: knownWidthVars,
+      knownFiniteWidthVars: knownFiniteWidthVars,
+      normalizedLoopVars: normalizedLoopVars,
     );
 
     String? loopBinderOf(ForX f) {
@@ -21832,11 +21853,19 @@ class _FocusStateState extends State<_FocusState> {
     ///    and their depth-normalized combined guards (with each loop-bound
     ///    binder alpha-tagged by its exact binding depth so outer host vars and
     ///    inner loop counters never alias!) are proven disjoint.
-    ({String outerCond, String loopSig, String innerCond, bool untaggedSafe, List<(Object, int)> tags})
+    ({
+      String outerCond,
+      String loopSig,
+      String innerCond,
+      bool untaggedSafe,
+      Set<String> normLoopVars,
+      List<(Object, int)> tags,
+    })
     extractSiblingGuard(X item) {
       final outerConds = <String>[];
       final loops = <String>[];
       final boundDepth = <String, int>{};
+      final normLoopVars = <String>{};
       final innerConds = <String>[];
       final tags = <(Object, int)>[];
       var untaggedSafe = true;
@@ -21850,7 +21879,12 @@ class _FocusStateState extends State<_FocusState> {
           } else if (boundDepth.isNotEmpty) {
             for (final entry in boundDepth.entries) {
               if (normTest.contains(entry.key)) {
-                normTest = renameDartExpression(normTest, entry.key, '__h2f_loop_${entry.value}__');
+                final placeholder = '__h2f_loop_${entry.value}__';
+                final renamed = renameDartExpression(normTest, entry.key, placeholder);
+                if (renamed != normTest) {
+                  normTest = renamed;
+                  normLoopVars.add(placeholder);
+                }
               }
             }
           }
@@ -21885,13 +21919,28 @@ class _FocusStateState extends State<_FocusState> {
         loopSig: loops.join('|'),
         innerCond: joinAnd(innerConds),
         untaggedSafe: untaggedSafe,
+        normLoopVars: normLoopVars,
         tags: tags,
       );
     }
 
     bool siblingGuardsDisjoint(
-      ({String outerCond, String loopSig, String innerCond, bool untaggedSafe, List<(Object, int)> tags}) a,
-      ({String outerCond, String loopSig, String innerCond, bool untaggedSafe, List<(Object, int)> tags}) b,
+      ({
+        String outerCond,
+        String loopSig,
+        String innerCond,
+        bool untaggedSafe,
+        Set<String> normLoopVars,
+        List<(Object, int)> tags,
+      }) a,
+      ({
+        String outerCond,
+        String loopSig,
+        String innerCond,
+        bool untaggedSafe,
+        Set<String> normLoopVars,
+        List<(Object, int)> tags,
+      }) b,
     ) {
       if (a.loopSig == b.loopSig && a.tags.isNotEmpty && b.tags.isNotEmpty) {
         for (final ta in a.tags) {
@@ -21911,7 +21960,9 @@ class _FocusStateState extends State<_FocusState> {
         final fullB = b.outerCond.isEmpty
             ? b.innerCond
             : (b.innerCond.isEmpty ? b.outerCond : '(${b.outerCond}) && (${b.innerCond})');
-        if (fullA.isNotEmpty && fullB.isNotEmpty && condsProvenDisjoint(fullA, fullB)) {
+        if (fullA.isNotEmpty &&
+            fullB.isNotEmpty &&
+            condsProvenDisjoint(fullA, fullB, normalizedLoopVars: {...a.normLoopVars, ...b.normLoopVars})) {
           return true;
         }
       }
@@ -21921,7 +21972,19 @@ class _FocusStateState extends State<_FocusState> {
     ListX deduplicateSiblingKeys(ListX l) {
       if (l is MapX || (l is TypedListX && !isWidgetTypedList(l)) || l.items.length < 2) return l;
       final usedGuardsForBase =
-          <int, List<({String outerCond, String loopSig, String innerCond, bool untaggedSafe, List<(Object, int)> tags})>>{};
+          <
+            int,
+            List<
+              ({
+                String outerCond,
+                String loopSig,
+                String innerCond,
+                bool untaggedSafe,
+                Set<String> normLoopVars,
+                List<(Object, int)> tags,
+              })
+            >
+          >{};
       var changed = false;
       final out = <X>[];
       for (final item in l.items) {
@@ -21946,7 +22009,17 @@ class _FocusStateState extends State<_FocusState> {
           usedGuardsForBase
               .putIfAbsent(
                 eff,
-                () => <({String outerCond, String loopSig, String innerCond, bool untaggedSafe, List<(Object, int)> tags})>[],
+                () =>
+                    <
+                      ({
+                        String outerCond,
+                        String loopSig,
+                        String innerCond,
+                        bool untaggedSafe,
+                        Set<String> normLoopVars,
+                        List<(Object, int)> tags,
+                      })
+                    >[],
               )
               .add(guard);
         }
@@ -22304,7 +22377,19 @@ class _FocusStateState extends State<_FocusState> {
               }
               if (needsKeys) {
                 final usedGuardsForId =
-                    <int, List<({String outerCond, String loopSig, String innerCond, bool untaggedSafe, List<(Object, int)> tags})>>{};
+                    <
+                      int,
+                      List<
+                        ({
+                          String outerCond,
+                          String loopSig,
+                          String innerCond,
+                          bool untaggedSafe,
+                          Set<String> normLoopVars,
+                          List<(Object, int)> tags,
+                        })
+                      >
+                    >{};
                 final keyedKids = <X>[];
                 for (final item in kids) {
                   if (!hasPersistentState(item)) {
@@ -22320,7 +22405,17 @@ class _FocusStateState extends State<_FocusState> {
                   usedGuardsForId
                       .putIfAbsent(
                         kid,
-                        () => <({String outerCond, String loopSig, String innerCond, bool untaggedSafe, List<(Object, int)> tags})>[],
+                        () =>
+                            <
+                              ({
+                                String outerCond,
+                                String loopSig,
+                                String innerCond,
+                                bool untaggedSafe,
+                                Set<String> normLoopVars,
+                                List<(Object, int)> tags,
+                              })
+                            >[],
                       )
                       .add(guard);
                   keyedKids.add(attachBoundaryKey(item, kid, const []));
@@ -22454,6 +22549,7 @@ class _FocusStateState extends State<_FocusState> {
     X root, {
     Set<String> knownStableVars = const {},
     Set<String> knownWidthVars = const {},
+    Set<String> knownFiniteWidthVars = const {},
   }) {
     final prev = _tree;
     _tree = root;
@@ -22461,6 +22557,7 @@ class _FocusStateState extends State<_FocusState> {
       _keyDynamicStatefulBoundaries(
         knownStableVars: knownStableVars,
         knownWidthVars: knownWidthVars,
+        knownFiniteWidthVars: knownFiniteWidthVars,
       );
       return _tree!;
     } finally {
