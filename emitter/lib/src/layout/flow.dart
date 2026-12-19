@@ -346,7 +346,9 @@ extension _Flow on Emitter {
     final blockAlign = _blockMainAlign(n);
     if (kids.every(_inlineLike)) {
       final p = n.parent;
-      if (p != null && _ownContext(n) && _floatsIn(p) && _simpleFloatLines(n)) return _floatParagraph(n, kids);
+      if (p != null && _display(n) != 'inline-block' && _ownContext(n) && _floatsIn(p) && _simpleFloatLines(n)) {
+        return _floatParagraph(n, kids);
+      }
       final inline = _text(n, kids);
       if (blockAlign == null) return inline;
       if (!options.referenceOnly &&
@@ -2742,6 +2744,7 @@ extension _Flow on Emitter {
       spanExpr = Call('TextSpan', named: {'text': Lit(str(text))});
     } else {
       var spaced = true;
+      var prevEndedWordChar = false;
       var foundEmoji = false;
       var pendingStrut = false;
       var pendingAbove = 0.0;
@@ -2830,24 +2833,19 @@ extension _Flow on Emitter {
         final (ka, kd, _, _) = _fontBox(kt);
         final klh = _lineHeightPx(kt);
         final kAbove = ka + ((klh - ka - kd) / 2).floorToDouble();
-        final topLead = math.max(0.0, kAbove - ka);
-        final topPad = math.max(0.0, topLead - pad.t - bor.t);
-        final positioned = topPad > 0
-            ? Call('Padding', named: {'padding': _insets(Edges(0, topPad, 0, 0), of: kn), 'child': framed})
-            : framed;
-        final sized = Call(
-          'ConstrainedBox',
+        final positioned = Call(
+          'Baseline',
           named: {
-            'constraints': Call('BoxConstraints', named: {'minHeight': nx(klh)}),
-            'child': Call(
-              'Align',
-              named: {
-                'alignment': const Lit('Alignment.topLeft'),
-                'widthFactor': nx(1),
-                'heightFactor': nx(1),
-                'child': positioned,
-              },
-            ),
+            'baseline': nx(_round6(kAbove)),
+            'baselineType': const Lit('TextBaseline.alphabetic'),
+            'child': framed,
+          },
+        );
+        final sized = Call(
+          'SizedBox',
+          named: {
+            'height': nx(klh),
+            'child': positioned,
           },
         );
         _usesCssBox = true;
@@ -2887,18 +2885,6 @@ extension _Flow on Emitter {
         return false;
       }
 
-      bool isSingleLineInlineBlock(Node cur) {
-        for (final kid in _inFlow(cur)) {
-          if (kid is Node) {
-            if (kid.tag == 'br' || _floated(kid) || _atomic(kid)) return false;
-            final disp = _display(kid);
-            if (disp != 'inline' && disp != 'contents') return false;
-            if (!isSingleLineInlineBlock(kid)) return false;
-          }
-        }
-        return true;
-      }
-
       bool hasInlineFrame(X x) => switch (x) {
         Call c => c.name == 'InlineFrameSpan' || c.pos.any(hasInlineFrame) || c.named.values.any(hasInlineFrame),
         ListX l => l.items.any(hasInlineFrame),
@@ -2934,10 +2920,16 @@ extension _Flow on Emitter {
               }
             }
           }
+          final scaledNamed = {for (final e in node.named.entries) e.key: scaleAlphaX(e.value, factor)};
+          if (node.name == 'BorderSide' && !scaledNamed.containsKey('color')) {
+            final a = (255 * factor).round().clamp(0, 255);
+            final defaultBlack = _color(_hex(a << 24));
+            if (defaultBlack != null) scaledNamed['color'] = defaultBlack;
+          }
           return Call(
             node.name,
             pos: [for (final p in node.pos) scaleAlphaX(p, factor)],
-            named: {for (final e in node.named.entries) e.key: scaleAlphaX(e.value, factor)},
+            named: scaledNamed,
             ctorConst: node.ctorConst,
           )..sourceNode = node.sourceNode;
         }
@@ -2945,6 +2937,114 @@ extension _Flow on Emitter {
           return ListX([for (final item in node.items) scaleAlphaX(item, factor)]);
         }
         return node;
+      }
+
+      X wrapGroupDecorations(
+        X inner, {
+        required List<Call> decs,
+        required Edges horizInset,
+        required double vertTop,
+        required double vertBot,
+        required Node of,
+      }) {
+        X content = horizInset.isZero
+            ? inner
+            : Call('Padding', named: {'padding': _insets(horizInset, of: of), 'child': inner});
+        if (decs.isEmpty) return content;
+        if (vertTop <= 0 && vertBot <= 0) {
+          X w = content;
+          for (var j = decs.length - 1; j >= 0; j--) {
+            w = Call('DecoratedBox', named: {'decoration': decs[j], 'child': w});
+          }
+          return w;
+        }
+        X bgLayer = Call('SizedBox.expand');
+        for (var j = decs.length - 1; j >= 0; j--) {
+          bgLayer = Call('DecoratedBox', named: {'decoration': decs[j], 'child': bgLayer});
+        }
+        return Call(
+          'Stack',
+          named: {
+            'clipBehavior': const Lit('Clip.none'),
+            'children': ListX([
+              Call(
+                'Positioned',
+                named: {
+                  'left': nx(0),
+                  'right': nx(0),
+                  'top': nx(_round6(-vertTop)),
+                  'bottom': nx(_round6(-vertBot)),
+                  'child': bgLayer,
+                },
+              ),
+              content,
+            ]),
+          },
+        );
+      }
+
+      List<Call> sliceWordDecs(
+        List<Call> baseDecs, {
+        required Node kn,
+        required Edges bor,
+        required Edges pad,
+        required X? radius,
+        required bool rounded,
+        required bool isFirst,
+        required bool isLast,
+        bool spaceOnly = false,
+      }) {
+        final slicedBor = Edges(isFirst ? bor.l : 0, bor.t, isLast ? bor.r : 0, bor.b);
+        final slicedPad = Edges(isFirst ? pad.l : 0, pad.t, isLast ? pad.r : 0, pad.b);
+        final slicedBorderX = slicedBor.isZero ? null : _borderX(kn, slicedBor, rounded);
+        final outDecs = <Call>[];
+        for (final d in baseDecs) {
+          if (d.name == 'BoxDecoration') {
+            final hasFill = d.named.containsKey('color') || d.named.containsKey('gradient');
+            if (!hasFill) {
+              if (spaceOnly && bor.t == 0 && bor.b == 0) continue;
+              if (slicedBorderX != null) {
+                outDecs.add(Call('BoxDecoration', named: {'border': slicedBorderX, 'borderRadius': radius}));
+              }
+              continue;
+            }
+            final nextNamed = Map<String, X>.of(d.named);
+            if (nextNamed.containsKey('border')) {
+              if (slicedBorderX != null && (!spaceOnly || bor.t > 0 || bor.b > 0)) {
+                nextNamed['border'] = slicedBorderX;
+              } else {
+                nextNamed.remove('border');
+              }
+            }
+            outDecs.add(Call('BoxDecoration', named: nextNamed));
+          } else if (d.name == 'GradientBand') {
+            if (spaceOnly &&
+                (d.named.containsKey('width') || d.named.containsKey('widthFactor') || d.named.containsKey('dx')) &&
+                (d.named['repeatX'] is! Lit || (d.named['repeatX'] as Lit).code != 'true')) {
+              continue;
+            }
+            if (d.named.containsKey('inset')) {
+              final origin = (kn['background-origin'] ?? 'padding-box').split(',').first.trim().toLowerCase();
+              final insetEdges = switch (origin) {
+                'border-box' => Edges.zero,
+                'content-box' => slicedBor + slicedPad,
+                _ => slicedBor,
+              };
+              final nextNamed = Map<String, X>.of(d.named);
+              if (insetEdges.isZero) {
+                nextNamed.remove('inset');
+              } else {
+                nextNamed['inset'] = _insets(insetEdges, of: kn);
+              }
+              outDecs.add(Call('GradientBand', named: nextNamed));
+            } else {
+              outDecs.add(d);
+            }
+          } else {
+            outDecs.add(d);
+          }
+        }
+        return outDecs;
       }
 
       Map<String, String> scaleStyleTextAlpha(Map<String, String> st, Node node, double factor) {
@@ -2974,10 +3074,6 @@ extension _Flow on Emitter {
         final (ka, kd, _, _) = _fontBox(kt);
         final klh = _lineHeightPx(kt);
         if (klh < ka + kd - 0.01) return false;
-        final kAbove = ka + ((klh - ka - kd) / 2).floorToDouble();
-        final topLead = math.max(0.0, kAbove - ka);
-        final botLead = math.max(0.0, klh - kAbove - kd);
-        if (pad.t + bor.t > topLead + 0.01 || pad.b + bor.b > botLead + 0.01) return false;
         var hasContent = false;
         bool walk(Node cur, Map<String, String> curT, bool isRoot) {
           if (!isRoot) {
@@ -3004,10 +3100,569 @@ extension _Flow on Emitter {
         return walk(kn, kt, true) && hasContent;
       }
 
+      bool canCoalesceInlineSubtree(Node kn, {bool allowNestedOpacity = true}) {
+        bool walk(Node cur, bool isRoot) {
+          if (!isRoot) {
+            final va = cur['vertical-align'];
+            if (va != null && va != 'baseline') return false;
+            if (!allowNestedOpacity && ((_opacity(cur['opacity']) ?? 1.0) < 1.0 - 1e-4)) return false;
+            if (_textClipLayers(cur) != null) return false;
+          }
+          for (final kid in _inFlow(cur)) {
+            if (kid is Node) {
+              if (_floated(kid) || _atomic(kid)) return false;
+              if (kid.tag == 'br' || kid.tag == 'wbr') continue;
+              if (!walk(kid, false)) return false;
+            }
+          }
+          return true;
+        }
+
+        return walk(kn, true);
+      }
+
+      /// True when an inline subtree contains an unbroken word spanning across
+      /// two different opacity levels (e.g. `AAAA<span style="opacity:.5">BBBB</span>`),
+      /// which would otherwise falsely split at the inner `WidgetSpan` boundary.
+      bool hasOpacityWordBoundary(List<Kid> kids, Map<String, String> baseT, Node baseNode) {
+        double? activeWordOp;
+        var found = false;
+        void walk(List<Kid> list, Map<String, String> curT, Node curNode, double curOp) {
+          if (found) return;
+          final ws = curT['white-space'] ?? curNode['white-space'] ?? 'normal';
+          final canWrap = ws != 'nowrap' && ws != 'pre' && (curT['text-wrap-mode'] ?? curNode['text-wrap-mode']) != 'nowrap';
+          for (final kid in list) {
+            if (found) return;
+            if (kid is Run) {
+              final part = kid.text.replaceAll(RegExp(r'[ \n\r\t\f]+'), ' ');
+              if (part.isEmpty) continue;
+              if (!canWrap) {
+                if (part.trim().isNotEmpty) {
+                  if (activeWordOp != null && (activeWordOp! - curOp).abs() > 1e-4) {
+                    found = true;
+                    return;
+                  }
+                  activeWordOp = curOp;
+                }
+                continue;
+              }
+              for (var i = 0; i < part.length; i++) {
+                final c = part.codeUnitAt(i);
+                if (c == 0x20 || c == 0x09 || c == 0x0A || c == 0x200B || isCjkUnit(c)) {
+                  activeWordOp = null;
+                } else {
+                  if (activeWordOp != null && (activeWordOp! - curOp).abs() > 1e-4) {
+                    found = true;
+                    return;
+                  }
+                  activeWordOp = curOp;
+                  if (c == 0x2D && i > 0 && isAsciiWordChar(part.codeUnitAt(i - 1))) {
+                    activeWordOp = null;
+                  }
+                }
+              }
+            } else if (kid is Node) {
+              if (kid.tag == 'br' || kid.tag == 'wbr' || _floated(kid) || _atomic(kid)) {
+                activeWordOp = null;
+                continue;
+              }
+              final kOp = _opacity(kid['opacity']) ?? 1.0;
+              walk(_inFlow(kid), kid.text ?? curT, kid, curOp * kOp);
+            }
+          }
+        }
+
+        walk(kids, baseT, baseNode, 1.0);
+        return found;
+      }
+
       final (rootA, rootD, _, _) = _fontBox(t);
       final rootLh = _lineHeightPx(t);
       final rootAbove = rootA + ((rootLh - rootA - rootD) / 2).floorToDouble();
       final rootBelow = rootLh - rootAbove;
+
+      List<X> emitCoalescedInlineWords({
+        required Node kn,
+        required Map<String, String> kt,
+        required double totalShift,
+        required double groupOpacity,
+        required Node? activeLink,
+        required List<Call> groupDecs,
+        required Edges pad,
+        required Edges bor,
+        required X? radius,
+        required bool rounded,
+        required bool applyGroupDecorations,
+        required bool liftSpaceStyle,
+        required bool hasShift,
+        required double maxAbove,
+        required double maxBelow,
+      }) {
+        final (ka, kd, _, _) = _fontBox(kt);
+        final klh = _lineHeightPx(kt);
+        final kAbove = ka + ((klh - ka - kd) / 2).floorToDouble();
+        final wsAbove = kAbove + totalShift;
+        final wsBelow = klh - wsAbove;
+
+        // Collect linear tokens: either a word (list of fragments), a space, a
+        // forced newline, or a zero-width soft break (`\u200B`).
+        final tokens = <({
+          String kind, // 'word', 'space', 'br', 'zwsp'
+          String raw,
+          Map<String, String>? spaceStyle,
+          Node? spaceNode,
+          List<({
+            String text,
+            Map<String, String> style,
+            Node node,
+            double opacity,
+            Node? link,
+            List<Call> decs,
+            Edges pad,
+            Edges bor,
+          })> frags,
+        })>[];
+
+        var curFrags = <({
+          String text,
+          Map<String, String> style,
+          Node node,
+          double opacity,
+          Node? link,
+          List<Call> decs,
+          Edges pad,
+          Edges bor,
+        })>[];
+
+        void pushWord() {
+          if (curFrags.isEmpty) return;
+          tokens.add((kind: 'word', raw: '', spaceStyle: null, spaceNode: null, frags: curFrags));
+          curFrags = [];
+        }
+
+        void walk(
+          List<Kid> list,
+          Map<String, String> curT,
+          Node curNode,
+          double curOp,
+          Node? curLink,
+          List<Call> innerDecs,
+          Edges innerPad,
+          Edges innerBor,
+        ) {
+          final ws = curT['white-space'] ?? curNode['white-space'] ?? 'normal';
+          final canWrap = ws != 'nowrap' && ws != 'pre' && (curT['text-wrap-mode'] ?? curNode['text-wrap-mode']) != 'nowrap';
+          for (final kid in list) {
+            if (kid is Run) {
+              var part = kid.text.replaceAll(RegExp(r'[ \n\r\t\f]+'), ' ');
+              if (spaced && part.startsWith(' ')) part = part.substring(1);
+              if (part.isEmpty) continue;
+              final startPrevWord = prevEndedWordChar;
+              spaced = part.endsWith(' ');
+              if (_Text._emoji.hasMatch(part)) foundEmoji = true;
+              if (!canWrap) {
+                final nb = part.replaceAll(' ', '\u00A0').replaceAll(_Text._zwsp, '');
+                if (nb.isNotEmpty) {
+                  curFrags.add((
+                    text: nb,
+                    style: curT,
+                    node: curNode,
+                    opacity: curOp,
+                    link: curLink,
+                    decs: innerDecs,
+                    pad: innerPad,
+                    bor: innerBor,
+                  ));
+                  prevEndedWordChar = isAsciiWordChar(nb.codeUnitAt(nb.length - 1));
+                }
+                continue;
+              }
+              var i = 0;
+              while (i < part.length) {
+                final c = part.codeUnitAt(i);
+                if (c == 0x20 || c == 0x09 || c == 0x0A) {
+                  final start = i;
+                  while (i < part.length) {
+                    final cc = part.codeUnitAt(i);
+                    if (cc != 0x20 && cc != 0x09 && cc != 0x0A) break;
+                    i++;
+                  }
+                  pushWord();
+                  tokens.add((
+                    kind: 'space',
+                    raw: part.substring(start, i),
+                    spaceStyle: curT,
+                    spaceNode: curNode,
+                    frags: const [],
+                  ));
+                  prevEndedWordChar = false;
+                  continue;
+                }
+                if (c == 0x200B) {
+                  pushWord();
+                  tokens.add((kind: 'zwsp', raw: _Text._zwsp, spaceStyle: null, spaceNode: null, frags: const []));
+                  prevEndedWordChar = false;
+                  i++;
+                  continue;
+                }
+                if (isCjkUnit(c)) {
+                  pushWord();
+                  curFrags.add((
+                    text: part.substring(i, i + 1),
+                    style: curT,
+                    node: curNode,
+                    opacity: curOp,
+                    link: curLink,
+                    decs: innerDecs,
+                    pad: innerPad,
+                    bor: innerBor,
+                  ));
+                  pushWord();
+                  prevEndedWordChar = false;
+                  i++;
+                  if (i < part.length) {
+                    final nextC = part.codeUnitAt(i);
+                    if (nextC != 0x20 && nextC != 0x09 && nextC != 0x0A && nextC != 0x200B) {
+                      tokens.add((kind: 'zwsp', raw: _Text._zwsp, spaceStyle: null, spaceNode: null, frags: const []));
+                    }
+                  }
+                  continue;
+                }
+                final start = i;
+                var brokeOnHyphen = false;
+                while (i < part.length) {
+                  final cc = part.codeUnitAt(i);
+                  if (cc == 0x20 || cc == 0x09 || cc == 0x0A || cc == 0x200B || isCjkUnit(cc)) break;
+                  final prevWord = i > start ? isAsciiWordChar(part.codeUnitAt(i - 1)) : (start == 0 && startPrevWord);
+                  if (cc == 0x2D && prevWord) {
+                    i++;
+                    brokeOnHyphen = true;
+                    break;
+                  }
+                  i++;
+                }
+                final chunk = part.substring(start, i);
+                curFrags.add((
+                  text: chunk,
+                  style: curT,
+                  node: curNode,
+                  opacity: curOp,
+                  link: curLink,
+                  decs: innerDecs,
+                  pad: innerPad,
+                  bor: innerBor,
+                ));
+                if (brokeOnHyphen) {
+                  pushWord();
+                  prevEndedWordChar = false;
+                  if (i < part.length) {
+                    final nextC = part.codeUnitAt(i);
+                    if (nextC != 0x20 && nextC != 0x09 && nextC != 0x0A && nextC != 0x200B) {
+                      tokens.add((kind: 'zwsp', raw: _Text._zwsp, spaceStyle: null, spaceNode: null, frags: const []));
+                    }
+                  }
+                } else {
+                  prevEndedWordChar = chunk.isNotEmpty && isAsciiWordChar(chunk.codeUnitAt(chunk.length - 1));
+                }
+              }
+            } else if (kid is Node) {
+              if (kid.tag == 'br') {
+                pushWord();
+                tokens.add((kind: 'br', raw: '\n', spaceStyle: null, spaceNode: null, frags: const []));
+                spaced = true;
+                prevEndedWordChar = false;
+                continue;
+              }
+              if (kid.tag == 'wbr') {
+                if (canWrap) {
+                  pushWord();
+                  tokens.add((kind: 'zwsp', raw: _Text._zwsp, spaceStyle: null, spaceNode: null, frags: const []));
+                  prevEndedWordChar = false;
+                }
+                continue;
+              }
+              final kOp = _opacity(kid['opacity']) ?? 1.0;
+              final kLink = (!options.referenceOnly && kid.tag == 'a' && kid.attrs.containsKey('href')) ? kid : curLink;
+              final kPad = _padding(kid), kBor = _border(kid);
+              final kBgRaw = kid['background-color'];
+              final kBgArgb = kBgRaw == null ? null : _paintColorArgb(kid, kBgRaw);
+              final kHasBg = !_bgColorClippedToText(kid) && kBgArgb != null && (kBgArgb >>> 24) > 0;
+              final kRadRes = _radius(kid);
+              final kBorder = kBor.isZero ? null : _borderX(kid, kBor, kRadRes.$2);
+              final prevU = _useNode;
+              _useNode = kid;
+              final List<Call> kDecs;
+              try {
+                kDecs = (curOp * kOp) <= 0
+                    ? const <Call>[]
+                    : _inlineBoxDecorations(
+                        kid,
+                        paintColor: kHasBg,
+                        bgRaw: kBgRaw,
+                        border: kBorder,
+                        radius: kRadRes.$1,
+                        asPropColor: true,
+                      );
+              } finally {
+                _useNode = prevU;
+              }
+              walk(
+                _inFlow(kid),
+                kid.text ?? curT,
+                kid,
+                curOp * kOp,
+                kLink,
+                kDecs.isNotEmpty ? kDecs : innerDecs,
+                !kPad.isZero ? kPad : innerPad,
+                !kBor.isZero ? kBor : innerBor,
+              );
+            }
+          }
+        }
+
+        walk(_inFlow(kn), kt, kn, 1.0, applyGroupDecorations ? null : activeLink, const <Call>[], Edges.zero, Edges.zero);
+        pushWord();
+
+        final wordTokenIndices = [for (var idx = 0; idx < tokens.length; idx++) if (tokens[idx].kind == 'word') idx];
+        if (wordTokenIndices.isEmpty) return const <X>[];
+        final firstWordTok = wordTokenIndices.first;
+        final lastWordTok = wordTokenIndices.last;
+
+        final vertInsets = Edges(0, pad.t + bor.t, 0, pad.b + bor.b);
+        final spaceDecs = applyGroupDecorations && groupDecs.isNotEmpty
+            ? [
+                for (final d in sliceWordDecs(
+                  groupDecs,
+                  kn: kn,
+                  bor: bor,
+                  pad: pad,
+                  radius: radius,
+                  rounded: rounded,
+                  isFirst: false,
+                  isLast: false,
+                  spaceOnly: true,
+                ))
+                  scaleAlphaX(d, groupOpacity) as Call,
+              ]
+            : const <Call>[];
+
+        final res = <X>[];
+        for (var idx = 0; idx < tokens.length; idx++) {
+          final tok = tokens[idx];
+          if (tok.kind == 'br') {
+            res.add(Call('TextSpan', named: {'text': Lit(str('\n'))}));
+            continue;
+          }
+          if (tok.kind == 'zwsp') {
+            res.add(Call('TextSpan', named: {'text': Lit(str(_Text._zwsp))}));
+            continue;
+          }
+          if (tok.kind == 'space') {
+            Call spSpan;
+            if (liftSpaceStyle && tok.spaceStyle != null) {
+              final spSt = {...tok.spaceStyle!, 'line-height': '0.01px'};
+              spSpan = Call(
+                'TextSpan',
+                named: {'text': Lit(str(tok.raw)), 'style': _textStyle(spSt, node: tok.spaceNode ?? kn)},
+              );
+            } else {
+              spSpan = Call('TextSpan', named: {'text': Lit(str(tok.raw))});
+            }
+            if (spaceDecs.isNotEmpty) {
+              final frameAscent = _round6(ka + totalShift);
+              final frameDescent = _round6(kd - totalShift);
+              Call fs = Call(
+                'InlineFrameSpan',
+                named: {
+                  'decoration': spaceDecs.last,
+                  'insets': vertInsets.isZero ? null : _insets(vertInsets, of: kn),
+                  'ascent': nx(frameAscent),
+                  'descent': nx(frameDescent),
+                  'children': ListX([spSpan]),
+                },
+              );
+              for (var j = spaceDecs.length - 2; j >= 0; j--) {
+                fs = Call(
+                  'InlineFrameSpan',
+                  named: {
+                    'decoration': spaceDecs[j],
+                    'insets': vertInsets.isZero ? null : _insets(vertInsets, of: kn),
+                    'ascent': nx(frameAscent),
+                    'descent': nx(frameDescent),
+                    'children': ListX([fs]),
+                  },
+                );
+              }
+              res.add(fs);
+            } else {
+              res.add(spSpan);
+            }
+            continue;
+          }
+          // Word token: group consecutive fragments sharing `(opacity, link, decs)`
+          // so mixed-opacity or inner-decorated pieces sit side-by-side inside
+          // ONE baseline-aligned `Row`, while uniform pieces emit ONE `Text`/`Text.rich`.
+          final frags = tok.frags;
+          final runs = <List<({
+            String text,
+            Map<String, String> style,
+            Node node,
+            double opacity,
+            Node? link,
+            List<Call> decs,
+            Edges pad,
+            Edges bor,
+          })>>[];
+          for (final f in frags) {
+            if (runs.isNotEmpty &&
+                (runs.last.first.opacity - f.opacity).abs() <= 1e-4 &&
+                identical(runs.last.first.link, f.link) &&
+                runs.last.first.decs.isEmpty &&
+                f.decs.isEmpty &&
+                runs.last.first.pad.isZero &&
+                f.pad.isZero &&
+                runs.last.first.bor.isZero &&
+                f.bor.isZero) {
+              runs.last.add(f);
+            } else {
+              runs.add([f]);
+            }
+          }
+
+          final runWidgets = <X>[];
+          for (final r in runs) {
+            final firstF = r.first;
+            final rtl = _rtl(firstF.node);
+            X w;
+            if (r.length == 1 && !_Text._emoji.hasMatch(firstF.text)) {
+              final st = _stripPositiveLeading(firstF.style);
+              final prevU = _useNode;
+              _useNode = firstF.node;
+              final X stX;
+              try {
+                stX = _textStyle(st, node: firstF.node);
+              } finally {
+                _useNode = prevU;
+              }
+              w = Call(
+                'Text',
+                pos: [_Text._paragraphLiteral(firstF.text)],
+                named: {
+                  'style': stX,
+                  'textDirection': rtl ? const Lit('TextDirection.rtl') : null,
+                  'softWrap': const Lit('false'),
+                  'overflow': const Lit('TextOverflow.visible'),
+                },
+              );
+            } else {
+              final childrenSpans = <X>[];
+              for (final f in r) {
+                final baseSt = _stripPositiveLeading(f.style);
+                final emojiParts = _Text._emojiParts(f.text, primary: _face(baseSt));
+                for (final (sub, isEm) in emojiParts) {
+                  final st = isEm ? _inEmojiFace(baseSt) : baseSt;
+                  final prevU = _useNode;
+                  _useNode = f.node;
+                  final X stX;
+                  try {
+                    stX = _textStyle(st, emoji: isEm, node: f.node);
+                  } finally {
+                    _useNode = prevU;
+                  }
+                  childrenSpans.add(Call('TextSpan', named: {'text': _Text._paragraphLiteral(sub), 'style': stX}));
+                }
+              }
+              w = Call(
+                'Text.rich',
+                pos: [Call('TextSpan', named: {'children': ListX(childrenSpans)})],
+                named: {
+                  'textDirection': rtl ? const Lit('TextDirection.rtl') : null,
+                  'softWrap': const Lit('false'),
+                  'overflow': const Lit('TextOverflow.visible'),
+                },
+              );
+            }
+            if (firstF.decs.isNotEmpty || !firstF.pad.isZero || !firstF.bor.isZero) {
+              w = wrapGroupDecorations(
+                w,
+                decs: firstF.decs,
+                horizInset: Edges(firstF.pad.l + firstF.bor.l, 0, firstF.pad.r + firstF.bor.r, 0),
+                vertTop: firstF.pad.t + firstF.bor.t,
+                vertBot: firstF.pad.b + firstF.bor.b,
+                of: firstF.node,
+              );
+            }
+            if (firstF.opacity <= 0) {
+              w = Call('Opacity', named: {'opacity': nx(0), 'child': w});
+            } else if (firstF.opacity < 1.0 - 1e-4) {
+              w = Call('Opacity', named: {'opacity': nx(_round6(firstF.opacity)), 'child': w});
+            }
+            if (firstF.link != null) {
+              w = _ownerOf(firstF.link!, _tapOf(firstF.link!, w));
+            }
+            runWidgets.add(w);
+          }
+
+          X wordW = runWidgets.length == 1
+              ? runWidgets.single
+              : Call(
+                  'Row',
+                  named: {
+                    'mainAxisSize': const Lit('MainAxisSize.min'),
+                    'crossAxisAlignment': const Lit('CrossAxisAlignment.baseline'),
+                    'textBaseline': const Lit('TextBaseline.alphabetic'),
+                    'children': ListX(runWidgets),
+                  },
+                );
+
+          if (applyGroupDecorations) {
+            final isFirst = idx == firstWordTok;
+            final isLast = idx == lastWordTok;
+            final wDecs = sliceWordDecs(
+              groupDecs,
+              kn: kn,
+              bor: bor,
+              pad: pad,
+              radius: radius,
+              rounded: rounded,
+              isFirst: isFirst,
+              isLast: isLast,
+            );
+            final horizInset = Edges(isFirst ? pad.l + bor.l : 0, 0, isLast ? pad.r + bor.r : 0, 0);
+            wordW = wrapGroupDecorations(
+              wordW,
+              decs: wDecs,
+              horizInset: horizInset,
+              vertTop: pad.t + bor.t,
+              vertBot: pad.b + bor.b,
+              of: kn,
+            );
+            if (groupOpacity <= 0) {
+              wordW = Call('Opacity', named: {'opacity': nx(0), 'child': wordW});
+            } else if (groupOpacity < 1.0 - 1e-4) {
+              wordW = Call('Opacity', named: {'opacity': nx(_round6(groupOpacity)), 'child': wordW});
+            }
+            if (activeLink != null) {
+              wordW = _ownerOf(activeLink, _tapOf(activeLink, wordW));
+            }
+          }
+
+          res.add(
+            wrapShiftedWidget(
+              wordW,
+              kt: kt,
+              kn: kn,
+              pad: Edges.zero,
+              bor: Edges.zero,
+              totalShift: totalShift,
+            ),
+          );
+          if (hasShift && (maxAbove > wsAbove + 0.01 || maxBelow > math.max(rootBelow, wsBelow) + 0.01)) {
+            recordWordStrut(maxAbove, maxBelow);
+          }
+        }
+        return res;
+      }
 
       List<X> buildSpans(
         List<Kid> items,
@@ -3027,6 +3682,7 @@ extension _Flow on Emitter {
             var part = k.text.replaceAll(RegExp(r'[ \n\r\t\f]+'), ' ');
             if (spaced && part.startsWith(' ')) part = part.substring(1);
             if (part.isEmpty) continue;
+            final startPrevWord = prevEndedWordChar;
             spaced = part.endsWith(' ');
             if (pendingStrut && (part.startsWith(' ') || part.startsWith(_Text._zwsp) || isCjkUnit(part.codeUnitAt(0)))) {
               flushWordStrut(out);
@@ -3352,6 +4008,7 @@ extension _Flow on Emitter {
                 final hasInnerHardBreak = nbPart.codeUnits.any((c) => c == 0x2D || isCjkUnit(c));
                 emitRunPiece(nbPart, forceWidget: hasInnerHardBreak);
                 if (!liftWordWidgets && !hasInnerHardBreak) recordWordStrut(ancMaxAbove, ancMaxBelow);
+                prevEndedWordChar = nbPart.isNotEmpty && isAsciiWordChar(nbPart.codeUnitAt(nbPart.length - 1));
               } else {
                 var i = 0;
                 while (i < part.length) {
@@ -3364,11 +4021,13 @@ extension _Flow on Emitter {
                       i++;
                     }
                     emitSpacePiece(part.substring(start, i));
+                    prevEndedWordChar = false;
                     continue;
                   }
                   if (c == 0x200B) {
                     flushWordStrut(out);
                     out.add(Call('TextSpan', named: {'text': Lit(str(_Text._zwsp))}));
+                    prevEndedWordChar = false;
                     i++;
                     continue;
                   }
@@ -3380,6 +4039,7 @@ extension _Flow on Emitter {
                     emitRunPiece(part.substring(i, i + 1));
                     if (!liftWordWidgets) recordWordStrut(ancMaxAbove, ancMaxBelow);
                     flushWordStrut(out);
+                    prevEndedWordChar = false;
                     i++;
                     if (i < part.length) {
                       final nextC = part.codeUnitAt(i);
@@ -3394,7 +4054,7 @@ extension _Flow on Emitter {
                   while (i < part.length) {
                     final cc = part.codeUnitAt(i);
                     if (cc == 0x20 || cc == 0x09 || cc == 0x0A || cc == 0x200B || isCjkUnit(cc)) break;
-                    final prevWord = i > start ? isAsciiWordChar(part.codeUnitAt(i - 1)) : (start == 0 && !spaced);
+                    final prevWord = i > start ? isAsciiWordChar(part.codeUnitAt(i - 1)) : (start == 0 && startPrevWord);
                     if (cc == 0x2D && prevWord) {
                       i++;
                       brokeOnHyphen = true;
@@ -3402,16 +4062,20 @@ extension _Flow on Emitter {
                     }
                     i++;
                   }
-                  emitRunPiece(part.substring(start, i));
+                  final chunk = part.substring(start, i);
+                  emitRunPiece(chunk);
                   if (!liftWordWidgets) recordWordStrut(ancMaxAbove, ancMaxBelow);
                   if (brokeOnHyphen) {
                     flushWordStrut(out);
+                    prevEndedWordChar = false;
                     if (i < part.length) {
                       final nextC = part.codeUnitAt(i);
                       if (nextC != 0x20 && nextC != 0x09 && nextC != 0x0A && nextC != 0x200B) {
                         out.add(Call('TextSpan', named: {'text': Lit(str(_Text._zwsp))}));
                       }
                     }
+                  } else {
+                    prevEndedWordChar = chunk.isNotEmpty && isAsciiWordChar(chunk.codeUnitAt(chunk.length - 1));
                   }
                 }
               }
@@ -3432,10 +4096,12 @@ extension _Flow on Emitter {
                 }
                 flushWordStrut(out);
                 out.add(Call('TextSpan', named: {'text': Lit(str(part.substring(breakIdx)))}));
+                prevEndedWordChar = part.isNotEmpty && isAsciiWordChar(part.codeUnitAt(part.length - 1));
                 continue;
               }
             }
             out.add(Call('TextSpan', named: {'text': Lit(str(part))}));
+            prevEndedWordChar = part.isNotEmpty && isAsciiWordChar(part.codeUnitAt(part.length - 1));
             continue;
           }
           final kn = k as Node;
@@ -3443,6 +4109,7 @@ extension _Flow on Emitter {
             flushWordStrut(out);
             out.add(Call('TextSpan', named: {'text': Lit(str('\n'))}));
             spaced = true;
+            prevEndedWordChar = false;
             continue;
           }
           if (kn.tag == 'wbr') {
@@ -3452,6 +4119,7 @@ extension _Flow on Emitter {
             if (canWrapParent) {
               flushWordStrut(out);
               out.add(Call('TextSpan', named: {'text': Lit(str(_Text._zwsp))}));
+              prevEndedWordChar = false;
             }
             continue;
           }
@@ -3540,22 +4208,100 @@ extension _Flow on Emitter {
                     );
                   }
                 }
-              } else if (_display(kn) == 'inline-block' && isSingleLineInlineBlock(kn)) {
-                final ct = kn.text ?? parentT;
-                final (ca, cd, _, _) = _fontBox(ct);
-                final clh = _lineHeightPx(ct);
-                final cAbove = ca + ((clh - ca - cd) / 2).floorToDouble();
-                final cPad = _padding(kn), cBor = _border(kn);
+              } else {
+                // Non-empty visible-overflow inline-block (1 or N wrapped lines):
+                // ensure any inner `Text`/`Text.rich` carries a forced strut so
+                // `css_box`'s `dryLastBaselineOf` computes the dynamic last-line
+                // baseline across wrapped lines, then wrap in `LastBaseline` +
+                // `Transform.translate` + `Padding` so outer line height and
+                // baseline follow the actual last line with zero clipping!
+                X ensureForcedStrut(X node, Map<String, String> st, Node owner) {
+                  if (node is Ref) {
+                    node.body = ensureForcedStrut(node.body, st, owner);
+                    return node;
+                  }
+                  if (node is Named) {
+                    return Named(node.name, ensureForcedStrut(node.inner, st, owner));
+                  }
+                  if (node is Call) {
+                    if (node.name == 'Text' || node.name == 'Text.rich') {
+                      final existingStrut = node.named['strutStyle'];
+                      if (existingStrut == null) {
+                        final refNode = node.sourceNode is Node ? node.sourceNode! as Node : owner;
+                        final refT = refNode.text ?? st;
+                        final s = _styleCall(refT, false, node: refNode).named;
+                        final fs = px(refT['font-size']) ?? 16.0;
+                        final lh = _lineHeightPx(refT);
+                        return Call(
+                          node.name,
+                          pos: node.pos,
+                          named: {
+                            ...node.named,
+                            'strutStyle': Call(
+                              'StrutStyle',
+                              named: {
+                                for (final k in const ['fontFamily', 'package', 'fontSize', 'fontWeight', 'fontStyle'])
+                                  k: s[k],
+                                'height': s['height'] ?? nx(double.parse((lh / fs).toStringAsFixed(5))),
+                                'leadingDistribution':
+                                    s['leadingDistribution'] ?? const Lit('TextLeadingDistribution.even'),
+                                'forceStrutHeight': const Lit('true'),
+                              },
+                            ),
+                          },
+                          ctorConst: node.ctorConst,
+                        )..sourceNode = node.sourceNode;
+                      }
+                      if (existingStrut is Call &&
+                          existingStrut.name == 'StrutStyle' &&
+                          !existingStrut.named.containsKey('forceStrutHeight')) {
+                        return Call(
+                          node.name,
+                          pos: node.pos,
+                          named: {
+                            ...node.named,
+                            'strutStyle': Call(
+                              'StrutStyle',
+                              pos: existingStrut.pos,
+                              named: {...existingStrut.named, 'forceStrutHeight': const Lit('true')},
+                              ctorConst: existingStrut.ctorConst,
+                            ),
+                          },
+                          ctorConst: node.ctorConst,
+                        )..sourceNode = node.sourceNode;
+                      }
+                    }
+                    return Call(
+                      node.name,
+                      pos: [for (final p in node.pos) ensureForcedStrut(p, st, owner)],
+                      named: {for (final e in node.named.entries) e.key: ensureForcedStrut(e.value, st, owner)},
+                      ctorConst: node.ctorConst,
+                    )..sourceNode = node.sourceNode;
+                  }
+                  if (node is ListX) {
+                    return ListX([for (final item in node.items) ensureForcedStrut(item, st, owner)]);
+                  }
+                  return node;
+                }
+
                 _usesCssBox = true;
                 align = 'PlaceholderAlignment.baseline';
+                final strutChild = ensureForcedStrut(child, kn.text ?? parentT, kn);
+                final padEdges = totalAtomicShift > 0
+                    ? Edges(0, totalAtomicShift, 0, 0)
+                    : Edges(0, 0, 0, -totalAtomicShift);
                 child = Call(
-                  'TopBaseline',
-                  named: {'at': nx(_round6(m.t + cBor.t + cPad.t + cAbove + totalAtomicShift)), 'child': child},
-                );
-              } else {
-                child = Call(
-                  'Transform.translate',
-                  named: {'offset': Call('Offset', pos: [nx(0), nx(_round6(-totalAtomicShift))]), 'child': child},
+                  'Padding',
+                  named: {
+                    'padding': _insets(padEdges, of: kn),
+                    'child': Call(
+                      'Transform.translate',
+                      named: {
+                        'offset': Call('Offset', pos: [nx(0), nx(_round6(-totalAtomicShift))]),
+                        'child': Call('LastBaseline', named: {'child': strutChild}),
+                      },
+                    ),
+                  },
                 );
               }
             }
@@ -3576,6 +4322,7 @@ extension _Flow on Emitter {
               flushWordStrut(out);
             }
             spaced = false;
+            prevEndedWordChar = false;
             continue;
           }
           // Inline element (`<span>`, `<a>`, `<mark>`, `<code>`, etc.): preserve
@@ -3816,13 +4563,14 @@ extension _Flow on Emitter {
                 groupW = Call('InlineFrames', named: {'child': groupW});
               }
             }
-            final boxInset = pad + bor;
-            if (!boxInset.isZero) {
-              groupW = Call('Padding', named: {'padding': _insets(boxInset, of: kn), 'child': groupW});
-            }
-            for (var j = decs.length - 1; j >= 0; j--) {
-              groupW = Call('DecoratedBox', named: {'decoration': decs[j], 'child': groupW});
-            }
+            groupW = wrapGroupDecorations(
+              groupW,
+              decs: decs,
+              horizInset: Edges(pad.l + bor.l, 0, pad.r + bor.r, 0),
+              vertTop: pad.t + bor.t,
+              vertBot: pad.b + bor.b,
+              of: kn,
+            );
             groupW = Call('Opacity', named: {'opacity': nx(_round6(nextOpacity)), 'child': groupW});
             if (nextLink != null) {
               groupW = _ownerOf(nextLink, _tapOf(nextLink, groupW));
@@ -3836,8 +4584,8 @@ extension _Flow on Emitter {
                 groupW,
                 kt: kt,
                 kn: kn,
-                pad: pad,
-                bor: bor,
+                pad: Edges.zero,
+                bor: Edges.zero,
                 totalShift: totalVaShift,
               )..sourceNode = kn,
             );
@@ -3848,6 +4596,42 @@ extension _Flow on Emitter {
               recordWordStrut(nextMaxAbove, nextMaxBelow);
             }
             spaced = false;
+            prevEndedWordChar = false;
+            continue;
+          }
+
+          // Multi-word inline span with `0 < opacity < 1`: emit per-word
+          // group-composited `Opacity` widgets (with CSS `box-decoration-break:
+          // slice`) separated by space-only `InlineFrameSpan`s so words get true
+          // CSS group opacity (no blue bleeding through red -> `#BF3F7F`, no
+          // solid black borders) while bridging spaces on single-line layouts
+          // and trimming cleanly on line wraps!
+          if (nextOpacity > 0 &&
+              nextOpacity < 1.0 - 1e-4 &&
+              !liftedUpper &&
+              klh >= ka + kd - 0.01 &&
+              canCoalesceInlineSubtree(kn, allowNestedOpacity: false)) {
+            final wordOut = emitCoalescedInlineWords(
+              kn: kn,
+              kt: kt,
+              totalShift: totalVaShift,
+              groupOpacity: nextOpacity,
+              activeLink: nextLink,
+              groupDecs: decs,
+              pad: pad,
+              bor: bor,
+              radius: radius,
+              rounded: rounded,
+              applyGroupDecorations: true,
+              liftSpaceStyle: false,
+              hasShift: nextHasShift,
+              maxAbove: nextMaxAbove,
+              maxBelow: nextMaxBelow,
+            );
+            if (wordOut.isEmpty) continue;
+            if (mar.l > 0) out.add(Call('edgeSpan', pos: [nx(mar.l)], ctorConst: false));
+            out.addAll(wordOut);
+            if (mar.r > 0) out.add(Call('edgeSpan', pos: [nx(mar.r)], ctorConst: false));
             continue;
           }
 
@@ -3889,28 +4673,50 @@ extension _Flow on Emitter {
 
           // When a shifted inline span has a larger font/line-height whose
           // unshifted `kAbove` or `kBelow` exceeds the shifted line bounds
-          // (e.g. `font: 32px/38px; vertical-align: -8px`), emit lifted
-          // baseline `WidgetSpan`s instead of `OffsetSpan` and omit the
-          // unshifted `font-size`/`line-height` from `styleTok` so
-          // `FloatText._measureLine` never inflates on the unshifted ascent
-          // and `OffsetSpan` never clips visible glyphs.
+          // (e.g. `font: 32px/38px; vertical-align: -8px`), OR when an unbroken
+          // word crosses an inner `opacity < 1` span boundary (e.g.
+          // `AAAA<span style="opacity:.5">BBBB</span>`), coalesce unbroken word
+          // runs across plain inline descendants into ONE `WidgetSpan` per word
+          // so words never split across lines at markup boundaries.
           final ownStrutInflates =
               totalVaShift.abs() > 1e-4 && (kAbove > nextMaxAbove + 0.01 || kBelow > nextMaxBelow + 0.01);
           final nextLiftWords = liftWordWidgets || ownStrutInflates;
+          final coalesceWords = liftedKids == null &&
+              nextOpacity > 0 &&
+              canCoalesceInlineSubtree(kn) &&
+              (ownStrutInflates || hasOpacityWordBoundary(_inFlow(kn), effKt, kn));
 
           final kidsOut = liftedKids ??
-              buildSpans(
-                _inFlow(kn),
-                effKt,
-                kn,
-                activeLink: nextLink,
-                activeVaShift: totalVaShift,
-                hasShiftAncestor: nextHasShift,
-                ancMaxAbove: nextMaxAbove,
-                ancMaxBelow: nextMaxBelow,
-                activeOpacity: nextOpacity,
-                liftWordWidgets: nextLiftWords,
-              );
+              (coalesceWords
+                  ? emitCoalescedInlineWords(
+                      kn: kn,
+                      kt: effKt,
+                      totalShift: totalVaShift,
+                      groupOpacity: 1.0,
+                      activeLink: nextLink,
+                      groupDecs: const <Call>[],
+                      pad: Edges.zero,
+                      bor: Edges.zero,
+                      radius: null,
+                      rounded: false,
+                      applyGroupDecorations: false,
+                      liftSpaceStyle: ownStrutInflates,
+                      hasShift: nextHasShift,
+                      maxAbove: nextMaxAbove,
+                      maxBelow: nextMaxBelow,
+                    )
+                  : buildSpans(
+                      _inFlow(kn),
+                      effKt,
+                      kn,
+                      activeLink: nextLink,
+                      activeVaShift: totalVaShift,
+                      hasShiftAncestor: nextHasShift,
+                      ancMaxAbove: nextMaxAbove,
+                      ancMaxBelow: nextMaxBelow,
+                      activeOpacity: nextOpacity,
+                      liftWordWidgets: nextLiftWords,
+                    ));
           if (kidsOut.isEmpty) continue;
           final frameStyleKt = ownStrutInflates
               ? ({

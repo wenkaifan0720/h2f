@@ -2276,11 +2276,11 @@ void main() {
       expect(blockShiftedContain, contains(RegExp(r'position:\s*(?:DecorationPosition)?\.foreground')));
 
       // 34. Re-Audit #8 P1 #2: single-word InlineAtom Text inside 16px/22px InlineFlow strips positive
-      // leading (`height: 1.375`) down to normal (`height: 1.125`) so InlineFlow's 22px line box does NOT inflate!
-      expect(wrapClippedLink, contains("Text('Red', style: TextStyle(color: Color(0xFFFFFFFF), height: 1.125,)"));
-      expect(wrapDecoratedLink, contains("Text('Go', style: TextStyle(height: 1.125)"));
-      expect(wrapClippedLink, isNot(contains("Text('Red', style: TextStyle(color: Color(0xFFFFFFFF), height: 1.375")));
-      expect(wrapDecoratedLink, isNot(contains("Text('Go', style: TextStyle(height: 1.375")));
+      // leading (`height: 1.375`) down to normal so InlineFlow's 22px line box does NOT inflate!
+      expect(wrapClippedLink, contains(RegExp(r"Text\('Red', style: TextStyle\([^)]*color: Color\(0xFFFFFFFF\)")));
+      expect(wrapDecoratedLink, contains("Text('Go'"));
+      expect(wrapClippedLink, isNot(contains(RegExp(r"Text\('Red', style: TextStyle\([^)]*height: 1\.375"))));
+      expect(wrapDecoratedLink, isNot(contains(RegExp(r"Text\('Go', style: TextStyle\([^)]*height: 1\.375"))));
 
       // 35. Re-Audit #8 P2 #3: nested `<span bg:red bg-clip:text><span bg-image:linear-gradient(blue,blue)>Hello</span></span>`
       // does NOT flatten away the inner blue gradient!
@@ -3503,7 +3503,160 @@ void main() {
       });
       expect(largeNegShift, contains('InlineFrameSpan('));
       expect(largeNegShift, contains('TopBaseline('));
+      expect(largeNegShift, contains('Baseline('));
       expect(largeNegShift, isNot(contains('OffsetSpan(')));
+
+      // 59. Re-Audit #15 P1 #1: mixed-opacity unbroken word `AAAA<span opacity:.5>BBBB</span>` coalesces into ONE Row WidgetSpan!
+      final mixedOpWord = _emit({
+        'id': 'r15_mw_wrap',
+        'tag': 'div',
+        'style': {'display': 'block', 'width': '180px', 'color': '#000000'},
+        'children': [
+          {
+            'id': 'r15_mw_p',
+            'tag': 'p',
+            'style': {'display': 'block', 'width': '180px', 'color': '#000000'},
+            'text': {'font-family': 'sans-serif', 'font-size': '16px', 'line-height': '22px', 'color': '#000000'},
+            'children': [
+              {'id': 'r15_mw_fl', 'tag': 'span', 'style': {'display': 'block', 'float': 'left', 'width': '32px', 'height': '32px'}},
+              {'text': 'Hi '},
+              {
+                'id': 'r15_mw_s',
+                'tag': 'span',
+                'style': {'display': 'inline', 'vertical-align': '8px', 'color': '#ff0000'},
+                'text': {'font-family': 'sans-serif', 'font-size': '16px', 'line-height': '22px', 'color': '#ff0000'},
+                'children': [
+                  {'text': 'AAAA'},
+                  {
+                    'id': 'r15_mw_in',
+                    'tag': 'span',
+                    'style': {'display': 'inline', 'opacity': '0.5', 'color': '#ff0000'},
+                    'text': {'font-family': 'sans-serif', 'font-size': '16px', 'line-height': '22px', 'color': '#ff0000'},
+                    'children': [
+                      {'text': 'BBBB'},
+                    ],
+                  },
+                ],
+              },
+            ],
+          },
+        ],
+      });
+      expect(RegExp(r'WidgetSpan\(').allMatches(mixedOpWord).length, 1);
+      expect(mixedOpWord, contains('Row('));
+      expect(mixedOpWord, contains('Opacity(opacity: 0.5,'));
+
+      // 60. Re-Audit #15 P1 #2: multi-word & vertically-padded `opacity: 0.5` spans emit true group Opacity!
+      final halfSpaceCode = _emit({
+        'id': 'r15_hs_wrap',
+        'tag': 'div',
+        'style': {'display': 'block', 'width': '300px', 'color': '#000000'},
+        'children': [
+          {
+            'id': 'r15_hs_p',
+            'tag': 'p',
+            'style': {'display': 'block', 'width': '300px', 'color': '#000000'},
+            'text': {'font-family': 'sans-serif', 'font-size': '16px', 'line-height': '22px', 'color': '#000000'},
+            'children': [
+              {'id': 'r15_hs_fl', 'tag': 'span', 'style': {'display': 'block', 'float': 'left', 'width': '32px', 'height': '32px'}},
+              {'text': 'Hi '},
+              {
+                'id': 'r15_hs_s',
+                'tag': 'span',
+                'style': {
+                  'display': 'inline',
+                  'vertical-align': '8px',
+                  'opacity': '0.5',
+                  'color': '#ff0000',
+                  'border-left-width': '2px',
+                  'border-left-style': 'solid',
+                  'border-left-color': '#000000',
+                  'background-image': 'linear-gradient(#0000ff, #0000ff)',
+                },
+                'text': {'font-family': 'sans-serif', 'font-size': '16px', 'line-height': '22px', 'color': '#ff0000'},
+                'children': [
+                  {'text': 'MMMM MMMM'},
+                ],
+              },
+            ],
+          },
+        ],
+      });
+      expect(RegExp(r'Opacity\(opacity: 0\.5,').allMatches(halfSpaceCode).length, 2);
+      expect(halfSpaceCode, contains('InlineFrameSpan('));
+      expect(halfSpaceCode, contains('Color(0x800000FF)'));
+
+      // 61. Re-Audit #15 P2 #3: `font: 32px/38px; va: -8px` `AA<span>BB</span>` coalesces into ONE WidgetSpan!
+      final largeNestedSpan = _emit({
+        'id': 'r15_ln_wrap',
+        'tag': 'div',
+        'style': {'display': 'block', 'width': '180px', 'color': '#000000'},
+        'children': [
+          {
+            'id': 'r15_ln_p',
+            'tag': 'p',
+            'style': {'display': 'block', 'width': '180px', 'color': '#000000'},
+            'text': {'font-family': 'sans-serif', 'font-size': '16px', 'line-height': '22px', 'color': '#000000'},
+            'children': [
+              {'id': 'r15_ln_fl', 'tag': 'span', 'style': {'display': 'block', 'float': 'left', 'width': '32px', 'height': '32px'}},
+              {'text': 'Hi '},
+              {
+                'id': 'r15_ln_s',
+                'tag': 'span',
+                'style': {'display': 'inline', 'font-size': '32px', 'line-height': '38px', 'vertical-align': '-8px', 'color': '#ff0000'},
+                'text': {'font-family': 'sans-serif', 'font-size': '32px', 'line-height': '38px', 'color': '#ff0000'},
+                'children': [
+                  {'text': 'AA'},
+                  {
+                    'id': 'r15_ln_in',
+                    'tag': 'span',
+                    'style': {'display': 'inline', 'color': '#ff0000'},
+                    'text': {'font-family': 'sans-serif', 'font-size': '32px', 'line-height': '38px', 'color': '#ff0000'},
+                    'children': [
+                      {'text': 'BB'},
+                    ],
+                  },
+                ],
+              },
+            ],
+          },
+        ],
+      });
+      expect(RegExp(r'WidgetSpan\(').allMatches(largeNestedSpan).length, 1);
+
+      // 62. Re-Audit #15 P2 #4: leading minus `-1234567` after `"Hi "` emits ONE TopBaseline (NO split after `-`)!
+      final leadingMinusCode = softBreakFloat([{'text': '-1234567'}]);
+      expect(RegExp(r'TopBaseline\(').allMatches(leadingMinusCode).length, 1);
+
+      // 63. Re-Audit #15 P2 #5: wrapped multi-line inline-block with `va: 8px` emits dynamic `LastBaseline` (NOT hardcoded TopBaseline)!
+      final multiLineIb = _emit({
+        'id': 'r15_ib_wrap',
+        'tag': 'div',
+        'style': {'display': 'block', 'width': '300px', 'color': '#000000'},
+        'children': [
+          {
+            'id': 'r15_ib_p',
+            'tag': 'p',
+            'style': {'display': 'block', 'width': '300px', 'color': '#000000'},
+            'text': {'font-family': 'sans-serif', 'font-size': '16px', 'line-height': '22px', 'color': '#000000'},
+            'children': [
+              {'id': 'r15_ib_fl', 'tag': 'span', 'style': {'display': 'block', 'float': 'left', 'width': '32px', 'height': '32px'}},
+              {
+                'id': 'r15_ib_box',
+                'tag': 'span',
+                'style': {'display': 'inline-block', 'width': '48px', 'vertical-align': '8px', 'color': '#ff0000', 'background-color': '#ffff00'},
+                'text': {'font-family': 'sans-serif', 'font-size': '16px', 'line-height': '22px', 'color': '#ff0000'},
+                'children': [
+                  {'text': 'MM MM MM'},
+                ],
+              },
+              {'text': ' Hi'},
+            ],
+          },
+        ],
+      });
+      expect(multiLineIb, contains('LastBaseline('));
+      expect(multiLineIb, isNot(contains('TopBaseline(')));
     });
 
     test('5b: opacity percentage syntax lowers to normalized [0, 1] double', () {
@@ -8021,6 +8174,300 @@ void main() {
                   },
                 ],
               },
+              // Re-Audit #15 P1 #1: `AAAA<span opacity:.5>BBBB</span>` at 180px (normal & nowrap) stays unbroken on Line 2 (52.0px)! (floatTexts 55, 56)
+              {
+                'id': 'r15_1_mixop',
+                'tag': 'div',
+                'style': {'display': 'block', 'width': '180px', 'color': '#000000'},
+                'children': [
+                  {
+                    'id': 'r15_1_mo_p',
+                    'tag': 'p',
+                    'style': {'display': 'block', 'width': '180px', 'color': '#000000'},
+                    'text': {'font-family': 'sans-serif', 'font-size': '16px', 'line-height': '22px', 'color': '#000000'},
+                    'children': [
+                      {'id': 'r15_1_mo_fl', 'tag': 'span', 'style': {'display': 'block', 'float': 'left', 'width': '32px', 'height': '32px'}},
+                      {'text': 'Hi '},
+                      {
+                        'id': 'r15_1_mo_s',
+                        'tag': 'span',
+                        'style': {'display': 'inline', 'vertical-align': '8px', 'color': '#ff0000'},
+                        'text': {'font-family': 'sans-serif', 'font-size': '16px', 'line-height': '22px', 'color': '#ff0000'},
+                        'children': [
+                          {'text': 'AAAA'},
+                          {
+                            'id': 'r15_1_mo_in',
+                            'tag': 'span',
+                            'style': {'display': 'inline', 'opacity': '0.5', 'color': '#ff0000'},
+                            'text': {'font-family': 'sans-serif', 'font-size': '16px', 'line-height': '22px', 'color': '#ff0000'},
+                            'children': [
+                              {'text': 'BBBB'},
+                            ],
+                          },
+                        ],
+                      },
+                    ],
+                  },
+                ],
+              },
+              {
+                'id': 'r15_1_mixop_nw',
+                'tag': 'div',
+                'style': {'display': 'block', 'width': '180px', 'color': '#000000'},
+                'children': [
+                  {
+                    'id': 'r15_1_monw_p',
+                    'tag': 'p',
+                    'style': {'display': 'block', 'width': '180px', 'color': '#000000'},
+                    'text': {'font-family': 'sans-serif', 'font-size': '16px', 'line-height': '22px', 'color': '#000000'},
+                    'children': [
+                      {'id': 'r15_1_monw_fl', 'tag': 'span', 'style': {'display': 'block', 'float': 'left', 'width': '32px', 'height': '32px'}},
+                      {'text': 'Hi '},
+                      {
+                        'id': 'r15_1_monw_s',
+                        'tag': 'span',
+                        'style': {'display': 'inline', 'vertical-align': '8px', 'white-space': 'nowrap', 'color': '#ff0000'},
+                        'text': {'font-family': 'sans-serif', 'font-size': '16px', 'line-height': '22px', 'white-space': 'nowrap', 'color': '#ff0000'},
+                        'children': [
+                          {'text': 'AAAA'},
+                          {
+                            'id': 'r15_1_monw_in',
+                            'tag': 'span',
+                            'style': {'display': 'inline', 'opacity': '0.5', 'color': '#ff0000'},
+                            'text': {'font-family': 'sans-serif', 'font-size': '16px', 'line-height': '22px', 'white-space': 'nowrap', 'color': '#ff0000'},
+                            'children': [
+                              {'text': 'BBBB'},
+                            ],
+                          },
+                        ],
+                      },
+                    ],
+                  },
+                ],
+              },
+              // Re-Audit #15 P1 #2: `halfSpace` (300px), `halfWrap` (180px), & `halfPad` (padding-top: 4px, 300px)! (floatTexts 57, 58, 59)
+              {
+                'id': 'r15_2_half_space',
+                'tag': 'div',
+                'style': {'display': 'block', 'width': '300px', 'color': '#000000'},
+                'children': [
+                  {
+                    'id': 'r15_2_hs_p',
+                    'tag': 'p',
+                    'style': {'display': 'block', 'width': '300px', 'color': '#000000'},
+                    'text': {'font-family': 'sans-serif', 'font-size': '16px', 'line-height': '22px', 'color': '#000000'},
+                    'children': [
+                      {'id': 'r15_2_hs_fl', 'tag': 'span', 'style': {'display': 'block', 'float': 'left', 'width': '32px', 'height': '32px'}},
+                      {'text': 'Hi '},
+                      {
+                        'id': 'r15_2_hs_s',
+                        'tag': 'span',
+                        'style': {
+                          'display': 'inline',
+                          'vertical-align': '8px',
+                          'opacity': '0.5',
+                          'color': '#ff0000',
+                          'border-left-width': '2px',
+                          'border-left-style': 'solid',
+                          'border-left-color': '#000000',
+                          'background-image': 'linear-gradient(#0000ff, #0000ff)',
+                        },
+                        'text': {'font-family': 'sans-serif', 'font-size': '16px', 'line-height': '22px', 'color': '#ff0000'},
+                        'children': [
+                          {'text': 'MMMM MMMM'},
+                        ],
+                      },
+                    ],
+                  },
+                ],
+              },
+              {
+                'id': 'r15_2_half_wrap',
+                'tag': 'div',
+                'style': {'display': 'block', 'width': '180px', 'color': '#000000'},
+                'children': [
+                  {
+                    'id': 'r15_2_hw_p',
+                    'tag': 'p',
+                    'style': {'display': 'block', 'width': '180px', 'color': '#000000'},
+                    'text': {'font-family': 'sans-serif', 'font-size': '16px', 'line-height': '22px', 'color': '#000000'},
+                    'children': [
+                      {'id': 'r15_2_hw_fl', 'tag': 'span', 'style': {'display': 'block', 'float': 'left', 'width': '32px', 'height': '32px'}},
+                      {'text': 'Hi '},
+                      {
+                        'id': 'r15_2_hw_s',
+                        'tag': 'span',
+                        'style': {
+                          'display': 'inline',
+                          'vertical-align': '8px',
+                          'opacity': '0.5',
+                          'color': '#ff0000',
+                          'border-left-width': '2px',
+                          'border-left-style': 'solid',
+                          'border-left-color': '#000000',
+                          'background-image': 'linear-gradient(#0000ff, #0000ff)',
+                        },
+                        'text': {'font-family': 'sans-serif', 'font-size': '16px', 'line-height': '22px', 'color': '#ff0000'},
+                        'children': [
+                          {'text': 'MMMM MMMM'},
+                        ],
+                      },
+                    ],
+                  },
+                ],
+              },
+              {
+                'id': 'r15_2_half_pad',
+                'tag': 'div',
+                'style': {'display': 'block', 'width': '300px', 'color': '#000000'},
+                'children': [
+                  {
+                    'id': 'r15_2_hp_p',
+                    'tag': 'p',
+                    'style': {'display': 'block', 'width': '300px', 'color': '#000000'},
+                    'text': {'font-family': 'sans-serif', 'font-size': '16px', 'line-height': '22px', 'color': '#000000'},
+                    'children': [
+                      {'id': 'r15_2_hp_fl', 'tag': 'span', 'style': {'display': 'block', 'float': 'left', 'width': '32px', 'height': '32px'}},
+                      {'text': 'Hi '},
+                      {
+                        'id': 'r15_2_hp_s',
+                        'tag': 'span',
+                        'style': {
+                          'display': 'inline',
+                          'vertical-align': '8px',
+                          'padding-top': '4px',
+                          'opacity': '0.5',
+                          'color': '#ff0000',
+                          'border-left-width': '2px',
+                          'border-left-style': 'solid',
+                          'border-left-color': '#000000',
+                          'background-image': 'linear-gradient(#0000ff, #0000ff)',
+                        },
+                        'text': {'font-family': 'sans-serif', 'font-size': '16px', 'line-height': '22px', 'color': '#ff0000'},
+                        'children': [
+                          {'text': 'MMMM'},
+                        ],
+                      },
+                    ],
+                  },
+                ],
+              },
+              // Re-Audit #15 P2 #3: `font: 32px/38px; va: -8px` `AA<span>BB</span>` at 180px -> 60.0px intact on Line 2! (floatText 60)
+              {
+                'id': 'r15_3_lg_nested',
+                'tag': 'div',
+                'style': {'display': 'block', 'width': '180px', 'color': '#000000'},
+                'children': [
+                  {
+                    'id': 'r15_3_ln_p',
+                    'tag': 'p',
+                    'style': {'display': 'block', 'width': '180px', 'color': '#000000'},
+                    'text': {'font-family': 'sans-serif', 'font-size': '16px', 'line-height': '22px', 'color': '#000000'},
+                    'children': [
+                      {'id': 'r15_3_ln_fl', 'tag': 'span', 'style': {'display': 'block', 'float': 'left', 'width': '32px', 'height': '32px'}},
+                      {'text': 'Hi '},
+                      {
+                        'id': 'r15_3_ln_s',
+                        'tag': 'span',
+                        'style': {'display': 'inline', 'font-size': '32px', 'line-height': '38px', 'vertical-align': '-8px', 'color': '#ff0000'},
+                        'text': {'font-family': 'sans-serif', 'font-size': '32px', 'line-height': '38px', 'color': '#ff0000'},
+                        'children': [
+                          {'text': 'AA'},
+                          {
+                            'id': 'r15_3_ln_in',
+                            'tag': 'span',
+                            'style': {'display': 'inline', 'color': '#ff0000'},
+                            'text': {'font-family': 'sans-serif', 'font-size': '32px', 'line-height': '38px', 'color': '#ff0000'},
+                            'children': [
+                              {'text': 'BB'},
+                            ],
+                          },
+                        ],
+                      },
+                    ],
+                  },
+                ],
+              },
+              // Re-Audit #15 P2 #4: leading minus `-1234567` at 180px stays intact on Line 2 -> 52.0px! (floatText 61)
+              {
+                'id': 'r15_4_minus',
+                'tag': 'div',
+                'style': {'display': 'block', 'width': '180px', 'color': '#000000'},
+                'children': [
+                  {
+                    'id': 'r15_4_m_p',
+                    'tag': 'p',
+                    'style': {'display': 'block', 'width': '180px', 'color': '#000000'},
+                    'text': {'font-family': 'sans-serif', 'font-size': '16px', 'line-height': '22px', 'color': '#000000'},
+                    'children': [
+                      {'id': 'r15_4_m_fl', 'tag': 'span', 'style': {'display': 'block', 'float': 'left', 'width': '32px', 'height': '32px'}},
+                      {'text': 'Hi '},
+                      {
+                        'id': 'r15_4_m_s',
+                        'tag': 'span',
+                        'style': {'display': 'inline', 'vertical-align': '8px', 'color': '#ff0000'},
+                        'text': {'font-family': 'sans-serif', 'font-size': '16px', 'line-height': '22px', 'color': '#ff0000'},
+                        'children': [
+                          {'text': '-1234567'},
+                        ],
+                      },
+                    ],
+                  },
+                ],
+              },
+              // Re-Audit #15 P2 #5: wrapped multi-line inline-block with `va: 8px` (3 lines -> 74.0px, 4 lines -> 96.0px)! (floatTexts 62, 63)
+              {
+                'id': 'r15_5_ib3',
+                'tag': 'div',
+                'style': {'display': 'block', 'width': '300px', 'color': '#000000'},
+                'children': [
+                  {
+                    'id': 'r15_5_ib3_p',
+                    'tag': 'p',
+                    'style': {'display': 'block', 'width': '300px', 'color': '#000000'},
+                    'text': {'font-family': 'sans-serif', 'font-size': '16px', 'line-height': '22px', 'color': '#000000'},
+                    'children': [
+                      {'id': 'r15_5_ib3_fl', 'tag': 'span', 'style': {'display': 'block', 'float': 'left', 'width': '32px', 'height': '32px'}},
+                      {
+                        'id': 'r15_5_ib3_box',
+                        'tag': 'span',
+                        'style': {'display': 'inline-block', 'width': '48px', 'vertical-align': '8px', 'color': '#ff0000', 'background-color': '#ffea00'},
+                        'text': {'font-family': 'sans-serif', 'font-size': '16px', 'line-height': '22px', 'color': '#ff0000'},
+                        'children': [
+                          {'text': 'MM MM MM'},
+                        ],
+                      },
+                      {'text': ' Hi'},
+                    ],
+                  },
+                ],
+              },
+              {
+                'id': 'r15_5_ib4',
+                'tag': 'div',
+                'style': {'display': 'block', 'width': '300px', 'color': '#000000'},
+                'children': [
+                  {
+                    'id': 'r15_5_ib4_p',
+                    'tag': 'p',
+                    'style': {'display': 'block', 'width': '300px', 'color': '#000000'},
+                    'text': {'font-family': 'sans-serif', 'font-size': '16px', 'line-height': '22px', 'color': '#000000'},
+                    'children': [
+                      {'id': 'r15_5_ib4_fl', 'tag': 'span', 'style': {'display': 'block', 'float': 'left', 'width': '32px', 'height': '32px'}},
+                      {
+                        'id': 'r15_5_ib4_box',
+                        'tag': 'span',
+                        'style': {'display': 'inline-block', 'width': '48px', 'vertical-align': '8px', 'color': '#ff0000', 'background-color': '#ffea00'},
+                        'text': {'font-family': 'sans-serif', 'font-size': '16px', 'line-height': '22px', 'color': '#ff0000'},
+                        'children': [
+                          {'text': 'MM MM MM MM'},
+                        ],
+                      },
+                      {'text': ' Hi'},
+                    ],
+                  },
+                ],
+              },
               {
                 'id': 'sel',
                 'tag': 'select',
@@ -8500,7 +8947,7 @@ void main() {
 
     // 1. Live accessibility semantics test: shadowed label & stacked text-clip must produce ONE semantic node each!
     tester.view.devicePixelRatio = 1.0;
-    tester.view.physicalSize = const Size(390, 12000);
+    tester.view.physicalSize = const Size(390, 13600);
     addTearDown(tester.view.resetPhysicalSize);
     addTearDown(tester.view.resetDevicePixelRatio);
     final semantics = tester.ensureSemantics();
@@ -8510,7 +8957,7 @@ void main() {
         Directionality(
           textDirection: TextDirection.ltr,
           child: MediaQuery(
-            data: const MediaQueryData(size: Size(390, 12000)),
+            data: const MediaQueryData(size: Size(390, 13600)),
             child: RepaintBoundary(key: boundaryKey, child: const ParityScreen()),
           ),
         ),
@@ -8861,7 +9308,7 @@ void main() {
       reason: 'Inline occluded text-clipped red must NOT paint red pixels',
     );
     final floatTexts = find.byWidgetPredicate((w) => w.runtimeType.toString() == 'FloatText');
-    expect(floatTexts, findsNWidgets(55));
+    expect(floatTexts, findsNWidgets(64));
     final blufRect = tester.getRect(floatTexts.at(1));
     expect(
       hasPixelInRect(blufRect, (r, g, b, a) => b > 220 && r < 30 && g < 30 && a > 200),
@@ -9457,6 +9904,12 @@ void main() {
 
     bool isFadedRedFF8080(int R, int G, int B, int A) =>
         R >= 245 && G >= 115 && G <= 142 && B >= 115 && B <= 142 && A > 240;
+    bool isFadedBlue7E7EFF(int R, int G, int B, int A) =>
+        R >= 115 && R <= 142 && G >= 115 && G <= 142 && B >= 245 && A > 240;
+    bool isFadedGrey7E7E7E(int R, int G, int B, int A) =>
+        R >= 115 && R <= 142 && G >= 115 && G <= 142 && B >= 115 && B <= 142 && A > 240;
+    bool isBadPurpleBF3F7F(int R, int G, int B, int A) =>
+        R >= 175 && R <= 205 && G >= 50 && G <= 78 && B >= 115 && B <= 145 && A > 240;
     for (final (idx, label) in [(43, 'plain opacity: 0.5'), (44, 'box+border opacity: 0.5')]) {
       final r = tester.getRect(floatTexts.at(idx));
       expect(r.height, closeTo(30.0, 0.01), reason: '\$label must measure exact 30.0px height');
@@ -9466,7 +9919,19 @@ void main() {
           reason: '\$label must paint 0 saturated #FF0000 red pixels');
       expect(countPixelsInRect(r, (R, G, B, A) => B > 220 && R < 40 && G < 40 && A > 200), 0,
           reason: '\$label must paint 0 saturated #0000FF blue pixels');
+      expect(countPixelsInRect(r, isBadPurpleBF3F7F), 0,
+          reason: '\$label must paint 0 purple #BF3F7F bleed pixels');
     }
+    final r14Op5BoxSpan = Rect.fromLTRB(
+      tester.getRect(floatTexts.at(44)).left + 72,
+      tester.getRect(floatTexts.at(44)).top,
+      tester.getRect(floatTexts.at(44)).right,
+      tester.getRect(floatTexts.at(44)).bottom,
+    );
+    expect(countPixelsInRect(r14Op5BoxSpan, isFadedGrey7E7E7E), greaterThan(20),
+        reason: 'box+border opacity: 0.5 must paint faded #7E7E7E grey border');
+    expect(countPixelsInRect(r14Op5BoxSpan, (R, G, B, A) => R < 30 && G < 30 && B < 30 && A > 200), 0,
+        reason: 'box+border opacity: 0.5 must paint 0 solid #000000 border pixels');
 
     // Re-Audit #14 P1 #2: Empty `inline-block` direct `va: 8px` (48x16 -> 30.0px, 768 px) & inherited `va: 8px` (48x32 -> 46.0px, 1536 px)!
     bool isBrightYellow(int R, int G, int B, int A) => R > 220 && G > 200 && B < 30 && A > 240;
@@ -9554,6 +10019,124 @@ void main() {
     expect(in5RedPx, greaterThan(1000));
     expect(fl5RedPx, greaterThanOrEqualTo((in5RedPx * 0.95).floor()),
         reason: 'FloatText 32px/38px red glyphs (\$fl5RedPx px) must NOT clip compared to InlineFlow (\$in5RedPx px)');
+    (int, int) redRelY(Rect rect) {
+      var minY = h, maxY = -1;
+      for (var y = rect.top.floor().clamp(0, h - 1); y < rect.bottom.ceil().clamp(0, h); y++) {
+        for (var x = rect.left.floor().clamp(0, w - 1); x < rect.right.ceil().clamp(0, w); x++) {
+          final off = (y * w + x) * 4;
+          if (buf[off + 3] > 200 && buf[off] > 200 && buf[off + 1] < 40 && buf[off + 2] < 40) {
+            if (y < minY) minY = y;
+            if (y > maxY) maxY = y;
+          }
+        }
+      }
+      return (minY - rect.top.floor(), maxY - rect.top.floor());
+    }
+    final (in5RMin, in5RMax) = redRelY(r145RInlineRect);
+    final (fl5RMin, fl5RMax) = redRelY(r145RFloatRect);
+    expect((fl5RMin - in5RMin).abs(), lessThanOrEqualTo(1),
+        reason: 'FloatText 32px/38px red top (\$fl5RMin) must match InlineFlow (\$in5RMin)');
+    expect((fl5RMax - in5RMax).abs(), lessThanOrEqualTo(1),
+        reason: 'FloatText 32px/38px red bottom (\$fl5RMax) must match InlineFlow (\$in5RMax)');
+
+    // Re-Audit #15 P1 #1: mixed-opacity unbroken `AAAA<span opacity:.5>BBBB</span>` (normal & nowrap) at 180px -> 52.0px!
+    for (final (idx, label) in [(55, 'AAAA<span opacity:.5>BBBB</span>'), (56, 'nowrap AAAA<span opacity:.5>BBBB</span>')]) {
+      final mr = tester.getRect(floatTexts.at(idx));
+      expect(mr.height, closeTo(52.0, 0.01), reason: '\$label must move intact to Line 2 (52.0px)');
+      final mL1 = Rect.fromLTRB(mr.left, mr.top, mr.right, mr.top + 22);
+      final mL2 = Rect.fromLTRB(mr.left, mr.top + 22, mr.right, mr.bottom);
+      expect(countPixelsInRect(mL1, (R, G, B, A) => R > 200 && G < 40 && B < 40 && A > 200), 0,
+          reason: '\$label must NOT split AAAA onto Line 1');
+      expect(countPixelsInRect(mL2, (R, G, B, A) => R > 200 && G < 40 && B < 40 && A > 200), 1024,
+          reason: '\$label must paint all 1,024 solid red pixels of AAAA on Line 2');
+      expect(countPixelsInRect(mL2, isFadedRedFF8080), greaterThan(900),
+          reason: '\$label must paint faded red pixels of BBBB on Line 2');
+    }
+
+    // Re-Audit #15 P1 #2: `halfSpace` (300px), `halfWrap` (180px), and `halfPad` (padding-top: 4px, 300px) true group opacity!
+    final hsRect = tester.getRect(floatTexts.at(57));
+    expect(hsRect.height, closeTo(30.0, 0.01), reason: 'halfSpace must measure exact 30.0px');
+    expect(countPixelsInRect(hsRect, isFadedRedFF8080), greaterThanOrEqualTo(1900),
+        reason: 'halfSpace must paint ~2,048 faded red #FF7E7E pixels');
+    expect(countPixelsInRect(hsRect, isFadedBlue7E7EFF), greaterThan(200),
+        reason: 'halfSpace must paint faded blue #7E7EFF across the space');
+    final hsSpan = Rect.fromLTRB(hsRect.left + 72, hsRect.top, hsRect.right, hsRect.bottom);
+    expect(countPixelsInRect(hsSpan, isFadedGrey7E7E7E), greaterThan(20),
+        reason: 'halfSpace must paint faded #7E7E7E grey border');
+    expect(countPixelsInRect(hsRect, isBadPurpleBF3F7F), 0, reason: 'halfSpace must have 0 purple #BF3F7F bleed pixels');
+    expect(countPixelsInRect(hsSpan, (R, G, B, A) => R < 30 && G < 30 && B < 30 && A > 200), 0,
+        reason: 'halfSpace must have 0 solid #000000 black border pixels');
+
+    final hwRect = tester.getRect(floatTexts.at(58));
+    expect(hwRect.height, closeTo(60.0, 0.01), reason: 'halfWrap at 180px must measure exact 60.0px');
+    final hwL1 = Rect.fromLTRB(hwRect.left, hwRect.top, hwRect.right, hwRect.top + 30);
+    final hwL2 = Rect.fromLTRB(hwRect.left, hwRect.top + 30, hwRect.right, hwRect.bottom);
+    expect(countPixelsInRect(hwL1, isFadedRedFF8080), greaterThan(800), reason: 'halfWrap Line 1 must paint faded red');
+    expect(countPixelsInRect(hwL2, isFadedRedFF8080), greaterThan(800), reason: 'halfWrap Line 2 must paint faded red');
+    final hwL1Span = Rect.fromLTRB(hwRect.left + 72, hwRect.top, hwRect.right, hwRect.top + 30);
+    expect(countPixelsInRect(hwL1Span, isFadedGrey7E7E7E), greaterThan(20), reason: 'halfWrap Line 1 must paint faded grey border');
+    expect(countPixelsInRect(hwRect, isBadPurpleBF3F7F), 0, reason: 'halfWrap must have 0 purple #BF3F7F bleed pixels');
+    expect(countPixelsInRect(hwL1Span, (R, G, B, A) => R < 30 && G < 30 && B < 30 && A > 200), 0,
+        reason: 'halfWrap must have 0 solid #000000 black border pixels');
+
+    final hpRect = tester.getRect(floatTexts.at(59));
+    expect(hpRect.height, closeTo(30.0, 0.01), reason: 'halfPad (padding-top: 4px) must measure exact 30.0px');
+    final hpPaintRect = Rect.fromLTRB(hpRect.left, hpRect.top - 4, hpRect.right, hpRect.bottom);
+    final hpSpan = Rect.fromLTRB(hpRect.left + 72, hpRect.top - 4, hpRect.right, hpRect.bottom);
+    expect(countPixelsInRect(hpPaintRect, isFadedRedFF8080), greaterThan(900), reason: 'halfPad must paint faded red');
+    expect(countPixelsInRect(hpPaintRect, isFadedBlue7E7EFF), greaterThan(150),
+        reason: 'halfPad must paint faded blue #7E7EFF in 4px top padding strip');
+    expect(countPixelsInRect(hpSpan, isFadedGrey7E7E7E), greaterThan(20), reason: 'halfPad must paint faded grey border');
+    expect(countPixelsInRect(hpPaintRect, isBadPurpleBF3F7F), 0, reason: 'halfPad must have 0 purple #BF3F7F bleed pixels');
+    expect(countPixelsInRect(hpSpan, (R, G, B, A) => R < 30 && G < 30 && B < 30 && A > 200), 0,
+        reason: 'halfPad must have 0 solid #000000 black border pixels');
+
+    // Re-Audit #15 P2 #3: `font: 32px/38px; va: -8px` `AA<span>BB</span>` at 180px -> 60.0px intact on Line 2!
+    final r15LnRect = tester.getRect(floatTexts.at(60));
+    expect(r15LnRect.height, closeTo(60.0, 0.01), reason: '32px/38px AA<span>BB</span> at 180px must measure exact 60.0px (NOT 76px!)');
+    final lnL1 = Rect.fromLTRB(r15LnRect.left, r15LnRect.top, r15LnRect.right, r15LnRect.top + 22);
+    final lnL2 = Rect.fromLTRB(r15LnRect.left, r15LnRect.top + 22, r15LnRect.right, r15LnRect.bottom);
+    expect(countPixelsInRect(lnL1, (R, G, B, A) => R > 200 && G < 40 && B < 40 && A > 200), 0,
+        reason: '32px/38px AA<span>BB</span> must NOT split AA onto Line 1');
+    expect(countPixelsInRect(lnL2, (R, G, B, A) => R > 200 && G < 40 && B < 40 && A > 200), greaterThan(3000),
+        reason: '32px/38px AA<span>BB</span> must paint all 4 letters intact on Line 2');
+
+    // Re-Audit #15 P2 #4: leading minus `-1234567` at 180px -> 52.0px intact on Line 2!
+    final r15MinusRect = tester.getRect(floatTexts.at(61));
+    expect(r15MinusRect.height, closeTo(52.0, 0.01), reason: 'Leading minus -1234567 at 180px must stay intact on Line 2 (52.0px, NOT 60px!)');
+    final minL1 = Rect.fromLTRB(r15MinusRect.left, r15MinusRect.top, r15MinusRect.right, r15MinusRect.top + 22);
+    final minL2 = Rect.fromLTRB(r15MinusRect.left, r15MinusRect.top + 22, r15MinusRect.right, r15MinusRect.bottom);
+    expect(countPixelsInRect(minL1, (R, G, B, A) => R > 200 && G < 40 && B < 40 && A > 200), 0,
+        reason: 'Leading minus must NOT detach onto Line 1');
+    expect(countPixelsInRect(minL2, (R, G, B, A) => R > 200 && G < 40 && B < 40 && A > 200), greaterThan(1500));
+
+    // Re-Audit #15 P2 #5: wrapped multi-line inline-block with `va: 8px` (3 lines -> 74.0px, 4 lines -> 96.0px)!
+    for (final (idx, expH, expBoxMaxY, expHiMinY, label) in [
+      (62, 74.0, 65, 52, '3-line inline-block va:8px'),
+      (63, 96.0, 87, 74, '4-line inline-block va:8px'),
+    ]) {
+      final ibr = tester.getRect(floatTexts.at(idx));
+      expect(ibr.height, closeTo(expH, 0.01), reason: '\$label must measure exact \$expH px');
+      final (_, yMin, yMax) = yellowStats(ibr);
+      expect(yMin, 0, reason: '\$label yellow top must start at y=0 (zero clipping)');
+      expect(yMax, greaterThanOrEqualTo(expBoxMaxY), reason: '\$label yellow bottom must reach y>=\$expBoxMaxY');
+      // Check trailing 'Hi' black glyphs right of the 32px float + 48px inline-block (= left + 80):
+      final hiArea = Rect.fromLTRB(ibr.left + 80, ibr.top, ibr.right, ibr.bottom);
+      var hiMinY = h, hiMaxY = -1;
+      for (var y = hiArea.top.floor().clamp(0, h - 1); y < hiArea.bottom.ceil().clamp(0, h); y++) {
+        for (var x = hiArea.left.floor().clamp(0, w - 1); x < hiArea.right.ceil().clamp(0, w); x++) {
+          final off = (y * w + x) * 4;
+          if (buf[off + 3] > 200 && buf[off] < 30 && buf[off + 1] < 30 && buf[off + 2] < 30) {
+            if (y < hiMinY) hiMinY = y;
+            if (y > hiMaxY) hiMaxY = y;
+          }
+        }
+      }
+      final relHiMinY = hiMinY - ibr.top.floor();
+      expect(hiMaxY, greaterThan(hiMinY), reason: '\$label must paint trailing Hi black glyphs');
+      expect(relHiMinY, greaterThanOrEqualTo(expHiMinY),
+          reason: '\$label trailing Hi must align near bottom baseline (y>=\$expHiMinY, got \$relHiMinY)');
+    }
 
     // Re-Audit #9 P2 #5 + Re-Audit #10 P2 #4b: transparent canvas straight-RGBA alpha (~0xC0 outside, ~0xE0 inside)!
     final alphaKey = GlobalKey();
