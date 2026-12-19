@@ -2743,7 +2743,7 @@ extension _Flow on Emitter {
     } else {
       var spaced = true;
       var foundEmoji = false;
-      List<X> buildSpans(List<Kid> items, Map<String, String> parentT, Node parentNode) {
+      List<X> buildSpans(List<Kid> items, Map<String, String> parentT, Node parentNode, {Node? activeLink}) {
         final out = <X>[];
         for (final k in items) {
           if (k is Run) {
@@ -2785,15 +2785,39 @@ extension _Flow on Emitter {
                     if (!tokHasNonEmoji) {
                       final emojiSt = {..._inEmojiFace(parentT), 'color': '#000000', '_raw-fill': '1'}
                         ..remove('-webkit-text-fill-color');
-                      out.add(
-                        Call(
-                          'TextSpan',
-                          named: {
-                            'text': Lit(str(tok)),
-                            'style': _spanStyle(emojiSt, parentT, true, node: parentNode, parentNode: parentNode),
-                          },
-                        ),
-                      );
+                      if (activeLink != null) {
+                        final w = _ownerOf(
+                          activeLink,
+                          _tapOf(
+                            activeLink,
+                            Call(
+                              'Text',
+                              pos: [Lit(str(tok))],
+                              named: {'style': _textStyle(_stripPositiveLeading(emojiSt), emoji: true, node: parentNode)},
+                            ),
+                          ),
+                        );
+                        out.add(
+                          Call(
+                            'WidgetSpan',
+                            named: {
+                              'alignment': const Lit('PlaceholderAlignment.baseline'),
+                              'baseline': const Lit('TextBaseline.alphabetic'),
+                              'child': w,
+                            },
+                          ),
+                        );
+                      } else {
+                        out.add(
+                          Call(
+                            'TextSpan',
+                            named: {
+                              'text': Lit(str(tok)),
+                              'style': _spanStyle(emojiSt, parentT, true, node: parentNode, parentNode: parentNode),
+                            },
+                          ),
+                        );
+                      }
                       continue;
                     }
                     final runParts = <(String, Map<String, String>)>[];
@@ -2806,7 +2830,7 @@ extension _Flow on Emitter {
                     final absStart = runVisStart + (tokStart - partLead);
                     final sa = ownerTotal > 0 ? (absStart / ownerTotal).clamp(0.0, 1.0) : 0.0;
                     final sb = ownerTotal > 0 ? ((absStart + tok.length) / ownerTotal).clamp(0.0, 1.0) : 1.0;
-                    final masked = _buildClippedRunWidget(
+                    X masked = _buildClippedRunWidget(
                       runClip.owner,
                       grads,
                       runParts,
@@ -2817,7 +2841,9 @@ extension _Flow on Emitter {
                       wraps: true,
                       sliceStart: sa,
                       sliceEnd: sb,
+                      stripLineHeight: true,
                     );
+                    if (activeLink != null) masked = _ownerOf(activeLink, _tapOf(activeLink, masked));
                     out.add(
                       Call(
                         'WidgetSpan',
@@ -2841,7 +2867,7 @@ extension _Flow on Emitter {
                 final visLen = part.trim().length;
                 final sa = ownerTotal > 0 ? (runVisStart / ownerTotal).clamp(0.0, 1.0) : 0.0;
                 final sb = ownerTotal > 0 ? ((runVisStart + visLen) / ownerTotal).clamp(0.0, 1.0) : 1.0;
-                final masked = _buildClippedRunWidget(
+                X masked = _buildClippedRunWidget(
                   runClip.owner,
                   grads,
                   runParts,
@@ -2852,7 +2878,9 @@ extension _Flow on Emitter {
                   wraps: canWrap,
                   sliceStart: sa,
                   sliceEnd: sb,
+                  stripLineHeight: true,
                 );
+                if (activeLink != null) masked = _ownerOf(activeLink, _tapOf(activeLink, masked));
                 out.add(
                   Call(
                     'WidgetSpan',
@@ -2868,17 +2896,106 @@ extension _Flow on Emitter {
               if (!hasNonEmoji && partHasEmoji) {
                 final emojiSt = {..._inEmojiFace(parentT), 'color': '#000000', '_raw-fill': '1'}
                   ..remove('-webkit-text-fill-color');
-                out.add(
-                  Call(
-                    'TextSpan',
-                    named: {
-                      'text': Lit(str(part)),
-                      'style': _spanStyle(emojiSt, parentT, true, node: parentNode, parentNode: parentNode),
-                    },
-                  ),
-                );
+                if (activeLink != null) {
+                  final w = _ownerOf(
+                    activeLink,
+                    _tapOf(
+                      activeLink,
+                      Call(
+                        'Text',
+                        pos: [Lit(str(part))],
+                        named: {'style': _textStyle(_stripPositiveLeading(emojiSt), emoji: true, node: parentNode)},
+                      ),
+                    ),
+                  );
+                  out.add(
+                    Call(
+                      'WidgetSpan',
+                      named: {
+                        'alignment': const Lit('PlaceholderAlignment.baseline'),
+                        'baseline': const Lit('TextBaseline.alphabetic'),
+                        'child': w,
+                      },
+                    ),
+                  );
+                } else {
+                  out.add(
+                    Call(
+                      'TextSpan',
+                      named: {
+                        'text': Lit(str(part)),
+                        'style': _spanStyle(emojiSt, parentT, true, node: parentNode, parentNode: parentNode),
+                      },
+                    ),
+                  );
+                }
                 continue;
               }
+            }
+            if (activeLink != null && part.trim().isNotEmpty) {
+              final ws = parentT['white-space'] ?? 'normal';
+              final canWrap = ws != 'nowrap' && ws != 'pre' && parentT['text-wrap-mode'] != 'nowrap';
+              final rtl = _rtl(parentNode);
+              final linkBaseT = _stripPositiveLeading(parentT);
+              X linkedWord(String tok, {required bool wrapsWord}) {
+                final parts = _Text._emojiParts(tok, primary: _face(linkBaseT));
+                final hasEm = parts.any((p) => p.$2);
+                final named = <String, X?>{
+                  'style': _textStyle(linkBaseT, emoji: partHasEmoji, node: parentNode),
+                  'textDirection': rtl ? const Lit('TextDirection.rtl') : null,
+                  'softWrap': wrapsWord ? null : const Lit('false'),
+                  'overflow': wrapsWord ? null : const Lit('TextOverflow.visible'),
+                };
+                final X textW;
+                if (!hasEm) {
+                  textW = Call('Text', pos: [_Text._paragraphLiteral(tok)], named: named);
+                } else {
+                  final runs = <(String, Map<String, String>)>[];
+                  final runNodes = <Map<String, String>, Node>{};
+                  for (final (sub, isEm) in parts) {
+                    var st = isEm ? _inEmojiFace(linkBaseT) : linkBaseT;
+                    if (isEm && runClip != null && runFillArgb != null && (runFillArgb >>> 24) == 0) {
+                      st = {...st, 'color': '#000000', '_raw-fill': '1'}..remove('-webkit-text-fill-color');
+                    }
+                    runNodes[st] = parentNode;
+                    runs.add((sub, st));
+                  }
+                  textW = _rich(runs, linkBaseT, named, true, runNodes, parentNode);
+                }
+                return _ownerOf(activeLink, _tapOf(activeLink, textW));
+              }
+
+              if (canWrap && RegExp(r'[ \t\n]').hasMatch(part)) {
+                for (final m in RegExp(r'[ \t\n]+|[^ \t\n]+').allMatches(part)) {
+                  final tok = m[0]!;
+                  if (tok.trim().isEmpty) {
+                    out.add(Call('TextSpan', named: {'text': Lit(str(tok))}));
+                    continue;
+                  }
+                  out.add(
+                    Call(
+                      'WidgetSpan',
+                      named: {
+                        'alignment': const Lit('PlaceholderAlignment.baseline'),
+                        'baseline': const Lit('TextBaseline.alphabetic'),
+                        'child': linkedWord(tok, wrapsWord: true),
+                      },
+                    ),
+                  );
+                }
+                continue;
+              }
+              out.add(
+                Call(
+                  'WidgetSpan',
+                  named: {
+                    'alignment': const Lit('PlaceholderAlignment.baseline'),
+                    'baseline': const Lit('TextBaseline.alphabetic'),
+                    'child': linkedWord(part, wrapsWord: canWrap),
+                  },
+                ),
+              );
+              continue;
             }
             out.add(Call('TextSpan', named: {'text': Lit(str(part))}));
             continue;
@@ -2902,6 +3019,11 @@ extension _Flow on Emitter {
             if (!_contentWide(child)) child = Call('IntrinsicWidth', named: {'child': child});
             final m = _marginEdges(kn);
             if (!m.isZero) child = _pad(m, child);
+            if (activeLink != null &&
+                !(kn.tag == 'a' && kn.attrs.containsKey('href')) &&
+                (kn.callback == null || kn.callback!.isEmpty)) {
+              child = _ownerOf(activeLink, _tapOf(activeLink, child));
+            }
             final va = kn['vertical-align'] ?? 'baseline';
             final (pa, _, _, pxh) = _fontBox(parentT);
             var align = (_baselineAtBottom(kn) || kn.tag == 'img')
@@ -2938,7 +3060,8 @@ extension _Flow on Emitter {
           // style deltas and box frames (`InlineFrameSpan` + `edgeSpan`) across
           // wrapped lines.
           final kt = kn.text ?? parentT;
-          final kidsOut = buildSpans(_inFlow(kn), kt, kn);
+          final nextLink = (!options.referenceOnly && kn.tag == 'a' && kn.attrs.containsKey('href')) ? kn : activeLink;
+          final kidsOut = buildSpans(_inFlow(kn), kt, kn, activeLink: nextLink);
           if (kidsOut.isEmpty) continue;
           final prevUse = _useNode;
           _useNode = kn;

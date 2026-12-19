@@ -2195,6 +2195,321 @@ void main() {
       expect(singlePassAlpha, contains('Color(0x800000FF)'));
       expect(singlePassAlpha, contains(RegExp(r'position:\s*(?:DecorationPosition)?\.foreground')));
       expect(singlePassAlpha, isNot(contains('Color(0xC0')));
+
+      // 32. Re-Audit #8 P1 #1A: partial `4px 4px no-repeat` blue border-box over red text-clip emits
+      // `GradientBand(width: 4, height: 4)` (NOT full-box BoxDecoration!) on inline AND float paths!
+      final inlinePartial4x4 = _emit({
+        'id': 'p_p4i',
+        'tag': 'p',
+        'style': {'display': 'block', 'width': '260px', 'color': '#111111'},
+        'text': {'font-family': 'sans-serif', 'font-size': '16px', 'line-height': '22px', 'color': '#111111'},
+        'children': [
+          {'text': 'Hi '},
+          {
+            'id': 's_p4i',
+            'tag': 'span',
+            'style': {
+              'display': 'inline',
+              'background-image': 'linear-gradient(#0000ff, #0000ff), none',
+              'background-clip': 'border-box, text',
+              'background-size': '4px 4px',
+              'background-repeat': 'no-repeat',
+              'background-color': '#ff0000',
+              'color': 'transparent',
+            },
+            'text': {'font-family': 'sans-serif', 'font-size': '16px', 'line-height': '22px', 'color': 'transparent'},
+            'children': [
+              {'text': 'Hello'},
+            ],
+          },
+        ],
+      });
+      expect(inlinePartial4x4, contains('GradientBand('));
+      expect(inlinePartial4x4, contains('width: 4'));
+      expect(inlinePartial4x4, contains('height: 4'));
+      expect(inlinePartial4x4, contains('ShaderMask('));
+      expect(inlinePartial4x4, contains('Color(0xFFFF0000)'));
+      expect(inlinePartial4x4, isNot(contains('BoxDecoration(')));
+
+      final floatPartial4x4 = floatClipped(const {
+        'background-image': 'linear-gradient(#0000ff, #0000ff), none',
+        'background-clip': 'border-box, text',
+        'background-size': '4px 4px',
+        'background-repeat': 'no-repeat',
+        'background-color': '#ff0000',
+        'color': 'transparent',
+      });
+      expect(floatPartial4x4, contains('FloatText('));
+      expect(floatPartial4x4, contains('GradientBand('));
+      expect(floatPartial4x4, contains('width: 4'));
+      expect(floatPartial4x4, contains('height: 4'));
+      expect(floatPartial4x4, contains('ShaderMask('));
+      expect(floatPartial4x4, contains('Color(0xFFFF0000)'));
+      expect(floatPartial4x4, isNot(contains('BoxDecoration(')));
+
+      // 33. Re-Audit #8 P1 #1B: block `background-size: contain; background-position: 100px 0; no-repeat`
+      // emits shifted `GradientBand(dx: 100)` instead of full-box BoxDecoration, leaving 0..100px red!
+      final blockShiftedContain = _emit({
+        'id': 'd_bsc',
+        'tag': 'div',
+        'style': {
+          'display': 'block',
+          'width': '260px',
+          'background-image': 'linear-gradient(#0000ff, #0000ff), none',
+          'background-size': 'contain',
+          'background-position-x': '100px',
+          'background-position-y': '0px',
+          'background-repeat': 'no-repeat',
+          'background-clip': 'border-box, text',
+          'background-color': '#ff0000',
+          'color': 'transparent',
+        },
+        'text': {'font-family': 'sans-serif', 'font-size': '18px', 'line-height': '24px', 'color': 'transparent'},
+        'children': [
+          {'text': 'Hello'},
+        ],
+      });
+      expect(blockShiftedContain, contains('GradientBand('));
+      expect(blockShiftedContain, contains('dx: 100'));
+      expect(blockShiftedContain, contains('ShaderMask('));
+      expect(blockShiftedContain, contains('Color(0xFFFF0000)'));
+      expect(blockShiftedContain, contains(RegExp(r'position:\s*(?:DecorationPosition)?\.foreground')));
+
+      // 34. Re-Audit #8 P1 #2: single-word InlineAtom Text inside 16px/22px InlineFlow strips positive
+      // leading (`height: 1.375`) down to normal (`height: 1.125`) so InlineFlow's 22px line box does NOT inflate!
+      expect(wrapClippedLink, contains("Text('Red', style: TextStyle(color: Color(0xFFFFFFFF), height: 1.125,)"));
+      expect(wrapDecoratedLink, contains("Text('Go', style: TextStyle(height: 1.125)"));
+      expect(wrapClippedLink, isNot(contains("Text('Red', style: TextStyle(color: Color(0xFFFFFFFF), height: 1.375")));
+      expect(wrapDecoratedLink, isNot(contains("Text('Go', style: TextStyle(height: 1.375")));
+
+      // 35. Re-Audit #8 P2 #3: nested `<span bg:red bg-clip:text><span bg-image:linear-gradient(blue,blue)>Hello</span></span>`
+      // does NOT flatten away the inner blue gradient!
+      final innerBlueNotFlattened = _emit({
+        'id': 'p_ibnf',
+        'tag': 'p',
+        'style': {'display': 'block', 'width': '260px', 'color': '#111111'},
+        'text': {'font-family': 'sans-serif', 'font-size': '16px', 'line-height': '22px', 'color': '#111111'},
+        'children': [
+          {'text': 'Hi '},
+          {
+            'id': 's_ibnf_outer',
+            'tag': 'span',
+            'style': {
+              'display': 'inline',
+              'color': 'transparent',
+              'background-color': '#ff0000',
+              'background-clip': 'text',
+            },
+            'text': {'font-family': 'sans-serif', 'font-size': '16px', 'line-height': '22px', 'color': 'transparent'},
+            'children': [
+              {
+                'id': 's_ibnf_inner',
+                'tag': 'span',
+                'style': {'display': 'inline', 'background-image': 'linear-gradient(#0000ff, #0000ff)'},
+                'text': {'font-family': 'sans-serif', 'font-size': '16px', 'line-height': '22px', 'color': 'transparent'},
+                'children': [
+                  {'text': 'Hello'},
+                ],
+              },
+            ],
+          },
+        ],
+      });
+      expect(innerBlueNotFlattened, contains('Color(0xFF0000FF)'));
+      expect(innerBlueNotFlattened, isNot(contains('ShaderMask(')));
+      expect(innerBlueNotFlattened, isNot(contains('Color(0xFFFF0000)')));
+
+      // 36. Re-Audit #8 P2 #4: Porter-Duff upper-overlay compensation (`0x807F0080`) preserves exact CSS
+      // `#7F3FBF` compositing on wrapping InlineFlow, padded InlineFlow, FloatText, and non-whole-box blocks!
+      final wrapTranslucent = _emit({
+        'id': 'p_wt',
+        'tag': 'p',
+        'style': {'display': 'block', 'width': '260px', 'color': '#111111'},
+        'text': {'font-family': 'sans-serif', 'font-size': '16px', 'line-height': '22px', 'color': '#111111'},
+        'children': [
+          {'text': 'Hi '},
+          {
+            'id': 's_wt',
+            'tag': 'span',
+            'style': {
+              'display': 'inline',
+              'background-image': 'linear-gradient(rgba(0, 0, 255, 0.5), rgba(0, 0, 255, 0.5)), none',
+              'background-clip': 'border-box, text',
+              'background-color': 'rgba(255, 0, 0, 0.5)',
+              'color': 'transparent',
+            },
+            'text': {'font-family': 'sans-serif', 'font-size': '16px', 'line-height': '22px', 'color': 'transparent'},
+            'children': [
+              {'text': 'Hello world'},
+            ],
+          },
+          {'text': ' after'},
+        ],
+      });
+      expect(wrapTranslucent, contains('Color(0x800000FF)'));
+      expect(wrapTranslucent, contains('Color(0x807F0080)'));
+      expect(wrapTranslucent, isNot(contains('Color(0x80FF0000)')));
+
+      final paddedTranslucent = _emit({
+        'id': 'p_pt',
+        'tag': 'p',
+        'style': {'display': 'block', 'width': '260px', 'color': '#111111'},
+        'text': {'font-family': 'sans-serif', 'font-size': '16px', 'line-height': '22px', 'color': '#111111'},
+        'children': [
+          {'text': 'Hi '},
+          {
+            'id': 's_pt',
+            'tag': 'span',
+            'style': {
+              'display': 'inline',
+              'padding-left': '1px',
+              'background-image': 'linear-gradient(rgba(0, 0, 255, 0.5), rgba(0, 0, 255, 0.5)), none',
+              'background-clip': 'border-box, text',
+              'background-color': 'rgba(255, 0, 0, 0.5)',
+              'color': 'transparent',
+            },
+            'text': {'font-family': 'sans-serif', 'font-size': '16px', 'line-height': '22px', 'color': 'transparent'},
+            'children': [
+              {'text': 'Hello'},
+            ],
+          },
+        ],
+      });
+      expect(paddedTranslucent, contains('Color(0x800000FF)'));
+      expect(paddedTranslucent, contains('Color(0x807F0080)'));
+      expect(paddedTranslucent, isNot(contains('Color(0x80FF0000)')));
+
+      final floatTranslucent = floatClipped(const {
+        'background-image': 'linear-gradient(rgba(0, 0, 255, 0.5), rgba(0, 0, 255, 0.5)), none',
+        'background-clip': 'border-box, text',
+        'background-color': 'rgba(255, 0, 0, 0.5)',
+        'color': 'transparent',
+      });
+      expect(floatTranslucent, contains('FloatText('));
+      expect(floatTranslucent, contains('Color(0x800000FF)'));
+      expect(floatTranslucent, contains('Color(0x807F0080)'));
+      expect(floatTranslucent, isNot(contains('Color(0x80FF0000)')));
+
+      final nonWholeBlockTranslucent = _emit({
+        'id': 'd_nwbt',
+        'tag': 'div',
+        'style': {
+          'display': 'block',
+          'width': '240px',
+          'background-image': 'linear-gradient(rgba(0, 0, 255, 0.5), rgba(0, 0, 255, 0.5)), none',
+          'background-clip': 'border-box, text',
+          'background-color': 'rgba(255, 0, 0, 0.5)',
+          'color': 'transparent',
+        },
+        'text': {'font-family': 'sans-serif', 'font-size': '18px', 'line-height': '24px', 'color': 'transparent'},
+        'children': [
+          {'text': 'WWWW '},
+          {
+            'id': 's_nwbt_blk',
+            'tag': 'span',
+            'style': {'display': 'inline', 'color': '#000000'},
+            'text': {'font-family': 'sans-serif', 'font-size': '18px', 'line-height': '24px', 'color': '#000000'},
+            'children': [
+              {'text': 'X'},
+            ],
+          },
+        ],
+      });
+      expect(nonWholeBlockTranslucent, contains('Color(0x800000FF)'));
+      expect(nonWholeBlockTranslucent, contains('Color(0x807F0080)'));
+      expect(nonWholeBlockTranslucent, contains('Color(0xFF000000)'));
+      expect(nonWholeBlockTranslucent, isNot(contains('Color(0x80FF0000)')));
+
+      // 37. Re-Audit #8 Bonus Gaps A & B: short gradient-clipped `<a href>` and float-adjacent `<a href>`
+      // (both clipped and decorated) preserve `HtmlLink(uri: '#go')`!
+      final gradClipLink = _emit({
+        'id': 'p_gcl',
+        'tag': 'p',
+        'style': {'display': 'block', 'width': '240px', 'color': '#111111'},
+        'text': {'font-family': 'sans-serif', 'font-size': '16px', 'line-height': '22px', 'color': '#111111'},
+        'children': [
+          {'text': 'Hi '},
+          {
+            'id': 'a_gcl',
+            'tag': 'a',
+            'attrs': {'href': '#go'},
+            'style': {
+              'display': 'inline',
+              'background-image': 'linear-gradient(#0000ff, #0000ff)',
+              'background-clip': 'text',
+              'color': 'transparent',
+            },
+            'text': {'font-family': 'sans-serif', 'font-size': '16px', 'line-height': '22px', 'color': 'transparent'},
+            'children': [
+              {
+                'id': 's_gcl',
+                'tag': 'span',
+                'style': {'display': 'inline'},
+                'text': {'font-family': 'sans-serif', 'font-size': '16px', 'line-height': '22px', 'color': 'transparent'},
+                'children': [
+                  {'text': 'Go'},
+                ],
+              },
+            ],
+          },
+        ],
+      });
+      expect(RegExp(r'HtmlLink\(').allMatches(gradClipLink).length, 1);
+      expect(gradClipLink, contains("uri: '#go'"));
+      expect(gradClipLink, contains('ShaderMask('));
+      expect(gradClipLink, contains('Color(0xFF0000FF)'));
+
+      final floatLinks = _emit({
+        'id': 'd_flnk',
+        'tag': 'div',
+        'style': {'display': 'block', 'width': '280px', 'color': '#111111'},
+        'children': [
+          {
+            'id': 'p_flnk',
+            'tag': 'p',
+            'style': {'display': 'block', 'width': '280px', 'color': '#111111'},
+            'text': {'font-family': 'sans-serif', 'font-size': '16px', 'line-height': '22px', 'color': '#111111'},
+            'children': [
+              {
+                'id': 'flnk_box',
+                'tag': 'span',
+                'style': {'display': 'block', 'float': 'left', 'width': '24px', 'height': '24px'},
+              },
+              {'text': 'Hi '},
+              {
+                'id': 'a_flnk_clip',
+                'tag': 'a',
+                'attrs': {'href': '#clip'},
+                'style': {
+                  'display': 'inline',
+                  'background-color': '#ff0000',
+                  'background-clip': 'text',
+                  'color': 'transparent',
+                },
+                'text': {'font-family': 'sans-serif', 'font-size': '16px', 'line-height': '22px', 'color': 'transparent'},
+                'children': [
+                  {'text': 'Red'},
+                ],
+              },
+              {'text': ' '},
+              {
+                'id': 'a_flnk_yel',
+                'tag': 'a',
+                'attrs': {'href': '#yel'},
+                'style': {'display': 'inline', 'color': '#000000', 'background-color': '#ffff00'},
+                'text': {'font-family': 'sans-serif', 'font-size': '16px', 'line-height': '22px', 'color': '#000000'},
+                'children': [
+                  {'text': 'Go now'},
+                ],
+              },
+            ],
+          },
+        ],
+      });
+      expect(floatLinks, contains('FloatText('));
+      expect(floatLinks, contains("uri: '#clip'"));
+      expect(floatLinks, contains("uri: '#yel'"));
+      expect(RegExp(r'HtmlLink\(').allMatches(floatLinks).length, 3);
     });
 
     test('5b: opacity percentage syntax lowers to normalized [0, 1] double', () {
@@ -3533,6 +3848,482 @@ void main() {
                   },
                 ],
               },
+              // Re-Audit #8 live fixtures:
+              // 1A: 4x4 no-repeat blue over red text-clip (inline & float)
+              {
+                'id': 'partial_4x4_inline_live',
+                'tag': 'p',
+                'style': {'display': 'block', 'width': '260px', 'color': '#111111'},
+                'text': {'font-family': 'sans-serif', 'font-size': '18px', 'line-height': '24px', 'color': '#111111'},
+                'children': [
+                  {'text': 'Hi '},
+                  {
+                    'id': 'partial_4x4_inline_span',
+                    'tag': 'span',
+                    'style': {
+                      'display': 'inline',
+                      'background-image': 'linear-gradient(#0000ff, #0000ff), none',
+                      'background-clip': 'border-box, text',
+                      'background-size': '4px 4px',
+                      'background-repeat': 'no-repeat',
+                      'background-color': '#ff0000',
+                      'color': 'transparent',
+                    },
+                    'text': {'font-family': 'sans-serif', 'font-size': '18px', 'line-height': '24px', 'color': 'transparent'},
+                    'children': [
+                      {'text': 'P4I'},
+                    ],
+                  },
+                ],
+              },
+              {
+                'id': 'partial_4x4_float_live',
+                'tag': 'div',
+                'style': {'display': 'block', 'width': '260px', 'color': '#111111'},
+                'children': [
+                  {
+                    'id': 'partial_4x4_float_p',
+                    'tag': 'p',
+                    'style': {'display': 'block', 'width': '260px', 'color': '#111111'},
+                    'text': {'font-family': 'sans-serif', 'font-size': '18px', 'line-height': '24px', 'color': '#111111'},
+                    'children': [
+                      {
+                        'id': 'partial_4x4_float_box',
+                        'tag': 'span',
+                        'style': {'display': 'block', 'float': 'left', 'width': '24px', 'height': '24px'},
+                      },
+                      {'text': 'Hi '},
+                      {
+                        'id': 'partial_4x4_float_span',
+                        'tag': 'span',
+                        'style': {
+                          'display': 'inline',
+                          'background-image': 'linear-gradient(#0000ff, #0000ff), none',
+                          'background-clip': 'border-box, text',
+                          'background-size': '4px 4px',
+                          'background-repeat': 'no-repeat',
+                          'background-color': '#ff0000',
+                          'color': 'transparent',
+                        },
+                        'text': {'font-family': 'sans-serif', 'font-size': '18px', 'line-height': '24px', 'color': 'transparent'},
+                        'children': [
+                          {'text': 'P4F'},
+                        ],
+                      },
+                    ],
+                  },
+                ],
+              },
+              // 1B: block contain + 100px 0 no-repeat blue over red text-clip
+              {
+                'id': 'block_shift100_live',
+                'tag': 'div',
+                'style': {
+                  'display': 'block',
+                  'width': '220px',
+                  'background-image': 'linear-gradient(#0000ff, #0000ff), none',
+                  'background-size': 'contain',
+                  'background-position-x': '100px',
+                  'background-position-y': '0px',
+                  'background-repeat': 'no-repeat',
+                  'background-clip': 'border-box, text',
+                  'background-color': '#ff0000',
+                  'color': 'transparent',
+                },
+                'text': {'font-family': 'sans-serif', 'font-size': '18px', 'line-height': '24px', 'color': 'transparent'},
+                'children': [
+                  {'text': 'SHFT'},
+                ],
+              },
+              // 2: Line-height parity (unlinked padded control vs clipped link vs yellow link; single-line & wrapped)
+              {
+                'id': 'lh_ctrl_sl_wrap',
+                'tag': 'div',
+                'style': {'display': 'flex', 'flex-direction': 'column', 'width': '260px'},
+                'children': [
+                  {
+                    'id': 'lh_ctrl_sl_tag',
+                    'tag': 'p',
+                    'style': {'display': 'block'},
+                    'text': {'font-family': 'sans-serif', 'font-size': '10px', 'line-height': '12px', 'color': '#111111'},
+                    'children': [
+                      {'text': 'HCS_TAG'},
+                    ],
+                  },
+                  {
+                    'id': 'lh_ctrl_sl',
+                    'tag': 'p',
+                    'style': {'display': 'block', 'width': '260px', 'color': '#111111'},
+                    'text': {'font-family': 'sans-serif', 'font-size': '16px', 'line-height': '22px', 'color': '#111111'},
+                    'children': [
+                      {'text': 'Hi '},
+                      {
+                        'id': 'lh_ctrl_sl_s',
+                        'tag': 'span',
+                        'style': {'display': 'inline', 'padding-top': '20px', 'background-color': '#ffff00'},
+                        'text': {'font-family': 'sans-serif', 'font-size': '16px', 'line-height': '22px', 'color': '#000000'},
+                        'children': [
+                          {'text': 'Red text'},
+                        ],
+                      },
+                    ],
+                  },
+                ],
+              },
+              {
+                'id': 'lh_clnk_sl',
+                'tag': 'p',
+                'style': {'display': 'block', 'width': '260px', 'color': '#111111'},
+                'text': {'font-family': 'sans-serif', 'font-size': '16px', 'line-height': '22px', 'color': '#111111'},
+                'children': [
+                  {'text': 'Hi '},
+                  {
+                    'id': 'lh_clnk_sl_a',
+                    'tag': 'a',
+                    'attrs': {'href': '#go'},
+                    'style': {
+                      'display': 'inline',
+                      'padding-top': '20px',
+                      'background-color': '#ff0000',
+                      'background-clip': 'text',
+                      'color': 'transparent',
+                    },
+                    'text': {'font-family': 'sans-serif', 'font-size': '16px', 'line-height': '22px', 'color': 'transparent'},
+                    'children': [
+                      {'text': 'LCR1 LCR2'},
+                    ],
+                  },
+                ],
+              },
+              {
+                'id': 'lh_ylnk_sl',
+                'tag': 'p',
+                'style': {'display': 'block', 'width': '260px', 'color': '#111111'},
+                'text': {'font-family': 'sans-serif', 'font-size': '16px', 'line-height': '22px', 'color': '#111111'},
+                'children': [
+                  {'text': 'Hi '},
+                  {
+                    'id': 'lh_ylnk_sl_a',
+                    'tag': 'a',
+                    'attrs': {'href': '#go'},
+                    'style': {'display': 'inline', 'padding-top': '20px', 'color': '#000000', 'background-color': '#ffff00'},
+                    'text': {'font-family': 'sans-serif', 'font-size': '16px', 'line-height': '22px', 'color': '#000000'},
+                    'children': [
+                      {'text': 'LYR1 LYR2'},
+                    ],
+                  },
+                ],
+              },
+              {
+                'id': 'lh_ctrl_wl_wrap',
+                'tag': 'div',
+                'style': {'display': 'flex', 'flex-direction': 'column', 'width': '115px'},
+                'children': [
+                  {
+                    'id': 'lh_ctrl_wl_tag',
+                    'tag': 'p',
+                    'style': {'display': 'block'},
+                    'text': {'font-family': 'sans-serif', 'font-size': '10px', 'line-height': '12px', 'color': '#111111'},
+                    'children': [
+                      {'text': 'HCW_TAG'},
+                    ],
+                  },
+                  {
+                    'id': 'lh_ctrl_wl',
+                    'tag': 'p',
+                    'style': {'display': 'block', 'width': '115px', 'color': '#111111'},
+                    'text': {'font-family': 'sans-serif', 'font-size': '16px', 'line-height': '22px', 'color': '#111111'},
+                    'children': [
+                      {'text': 'Hi '},
+                      {
+                        'id': 'lh_ctrl_wl_s',
+                        'tag': 'span',
+                        'style': {'display': 'inline', 'padding-top': '20px', 'background-color': '#ffff00'},
+                        'text': {'font-family': 'sans-serif', 'font-size': '16px', 'line-height': '22px', 'color': '#000000'},
+                        'children': [
+                          {'text': 'AAA BBB'},
+                        ],
+                      },
+                    ],
+                  },
+                ],
+              },
+              {
+                'id': 'lh_clnk_wl',
+                'tag': 'p',
+                'style': {'display': 'block', 'width': '115px', 'color': '#111111'},
+                'text': {'font-family': 'sans-serif', 'font-size': '16px', 'line-height': '22px', 'color': '#111111'},
+                'children': [
+                  {'text': 'Hi '},
+                  {
+                    'id': 'lh_clnk_wl_a',
+                    'tag': 'a',
+                    'attrs': {'href': '#go'},
+                    'style': {
+                      'display': 'inline',
+                      'padding-top': '20px',
+                      'background-color': '#ff0000',
+                      'background-clip': 'text',
+                      'color': 'transparent',
+                    },
+                    'text': {'font-family': 'sans-serif', 'font-size': '16px', 'line-height': '22px', 'color': 'transparent'},
+                    'children': [
+                      {'text': 'WCR1 WCR2'},
+                    ],
+                  },
+                ],
+              },
+              {
+                'id': 'lh_ylnk_wl',
+                'tag': 'p',
+                'style': {'display': 'block', 'width': '115px', 'color': '#111111'},
+                'text': {'font-family': 'sans-serif', 'font-size': '16px', 'line-height': '22px', 'color': '#111111'},
+                'children': [
+                  {'text': 'Hi '},
+                  {
+                    'id': 'lh_ylnk_wl_a',
+                    'tag': 'a',
+                    'attrs': {'href': '#go'},
+                    'style': {'display': 'inline', 'padding-top': '20px', 'color': '#000000', 'background-color': '#ffff00'},
+                    'text': {'font-family': 'sans-serif', 'font-size': '16px', 'line-height': '22px', 'color': '#000000'},
+                    'children': [
+                      {'text': 'WYR1 WYR2'},
+                    ],
+                  },
+                ],
+              },
+              // 3: Inner opaque blue gradient inside outer red text-clip
+              {
+                'id': 'inner_blue_grad_live',
+                'tag': 'p',
+                'style': {'display': 'block', 'width': '260px', 'color': '#111111'},
+                'text': {'font-family': 'sans-serif', 'font-size': '18px', 'line-height': '24px', 'color': '#111111'},
+                'children': [
+                  {
+                    'id': 'inner_blue_grad_m',
+                    'tag': 'span',
+                    'style': {'display': 'inline-block'},
+                    'text': {'font-family': 'sans-serif', 'font-size': '18px', 'line-height': '24px', 'color': '#111111'},
+                    'children': [
+                      {'text': 'IBG_M'},
+                    ],
+                  },
+                  {'text': ' '},
+                  {
+                    'id': 'inner_blue_grad_outer',
+                    'tag': 'span',
+                    'style': {
+                      'display': 'inline',
+                      'color': 'transparent',
+                      'background-color': '#ff0000',
+                      'background-clip': 'text',
+                    },
+                    'text': {'font-family': 'sans-serif', 'font-size': '18px', 'line-height': '24px', 'color': 'transparent'},
+                    'children': [
+                      {
+                        'id': 'inner_blue_grad_inner',
+                        'tag': 'span',
+                        'style': {'display': 'inline', 'background-image': 'linear-gradient(#0000ff, #0000ff)'},
+                        'text': {'font-family': 'sans-serif', 'font-size': '18px', 'line-height': '24px', 'color': 'transparent'},
+                        'children': [
+                          {'text': 'INNBLU'},
+                        ],
+                      },
+                    ],
+                  },
+                ],
+              },
+              // 4: Translucent #7F3FBF checks across wrapping InlineFlow, padded InlineFlow, FloatText, & non-whole-box block
+              {
+                'id': 'translucent_wrap_live',
+                'tag': 'p',
+                'style': {'display': 'block', 'width': '320px', 'color': '#111111'},
+                'text': {'font-family': 'sans-serif', 'font-size': '18px', 'line-height': '24px', 'color': '#111111'},
+                'children': [
+                  {'text': 'Hi '},
+                  {
+                    'id': 'translucent_wrap_span',
+                    'tag': 'span',
+                    'style': {
+                      'display': 'inline',
+                      'background-image': 'linear-gradient(rgba(0, 0, 255, 0.5), rgba(0, 0, 255, 0.5)), none',
+                      'background-clip': 'border-box, text',
+                      'background-color': 'rgba(255, 0, 0, 0.5)',
+                      'color': 'transparent',
+                    },
+                    'text': {'font-family': 'sans-serif', 'font-size': '18px', 'line-height': '24px', 'color': 'transparent'},
+                    'children': [
+                      {'text': 'TWRP1 TWRP2'},
+                    ],
+                  },
+                ],
+              },
+              {
+                'id': 'translucent_pad_live',
+                'tag': 'p',
+                'style': {'display': 'block', 'width': '260px', 'color': '#111111'},
+                'text': {'font-family': 'sans-serif', 'font-size': '18px', 'line-height': '24px', 'color': '#111111'},
+                'children': [
+                  {'text': 'Hi '},
+                  {
+                    'id': 'translucent_pad_span',
+                    'tag': 'span',
+                    'style': {
+                      'display': 'inline',
+                      'padding-left': '1px',
+                      'background-image': 'linear-gradient(rgba(0, 0, 255, 0.5), rgba(0, 0, 255, 0.5)), none',
+                      'background-clip': 'border-box, text',
+                      'background-color': 'rgba(255, 0, 0, 0.5)',
+                      'color': 'transparent',
+                    },
+                    'text': {'font-family': 'sans-serif', 'font-size': '18px', 'line-height': '24px', 'color': 'transparent'},
+                    'children': [
+                      {'text': 'TPAD1'},
+                    ],
+                  },
+                ],
+              },
+              {
+                'id': 'translucent_float_live',
+                'tag': 'div',
+                'style': {'display': 'block', 'width': '260px', 'color': '#111111'},
+                'children': [
+                  {
+                    'id': 'translucent_float_p',
+                    'tag': 'p',
+                    'style': {'display': 'block', 'width': '260px', 'color': '#111111'},
+                    'text': {'font-family': 'sans-serif', 'font-size': '18px', 'line-height': '24px', 'color': '#111111'},
+                    'children': [
+                      {
+                        'id': 'translucent_float_box',
+                        'tag': 'span',
+                        'style': {'display': 'block', 'float': 'left', 'width': '24px', 'height': '24px'},
+                      },
+                      {'text': 'Hi '},
+                      {
+                        'id': 'translucent_float_span',
+                        'tag': 'span',
+                        'style': {
+                          'display': 'inline',
+                          'background-image': 'linear-gradient(rgba(0, 0, 255, 0.5), rgba(0, 0, 255, 0.5)), none',
+                          'background-clip': 'border-box, text',
+                          'background-color': 'rgba(255, 0, 0, 0.5)',
+                          'color': 'transparent',
+                        },
+                        'text': {'font-family': 'sans-serif', 'font-size': '18px', 'line-height': '24px', 'color': 'transparent'},
+                        'children': [
+                          {'text': 'TFLT1'},
+                        ],
+                      },
+                    ],
+                  },
+                ],
+              },
+              {
+                'id': 'translucent_block_mixed_live',
+                'tag': 'div',
+                'style': {
+                  'display': 'block',
+                  'width': '260px',
+                  'background-image': 'linear-gradient(rgba(0, 0, 255, 0.5), rgba(0, 0, 255, 0.5)), none',
+                  'background-clip': 'border-box, text',
+                  'background-color': 'rgba(255, 0, 0, 0.5)',
+                  'color': 'transparent',
+                },
+                'text': {'font-family': 'sans-serif', 'font-size': '18px', 'line-height': '24px', 'color': 'transparent'},
+                'children': [
+                  {'text': 'TBLK1 '},
+                  {
+                    'id': 'translucent_block_opaque_child',
+                    'tag': 'span',
+                    'style': {'display': 'inline', 'color': '#000000'},
+                    'text': {'font-family': 'sans-serif', 'font-size': '18px', 'line-height': '24px', 'color': '#000000'},
+                    'children': [
+                      {'text': 'BLKK'},
+                    ],
+                  },
+                ],
+              },
+              // 5: Bonus link gaps (short gradient-clipped <a> & float-adjacent links)
+              {
+                'id': 'grad_link_live',
+                'tag': 'p',
+                'style': {'display': 'block', 'width': '240px', 'color': '#111111'},
+                'text': {'font-family': 'sans-serif', 'font-size': '18px', 'line-height': '24px', 'color': '#111111'},
+                'children': [
+                  {'text': 'Hi '},
+                  {
+                    'id': 'grad_link_a',
+                    'tag': 'a',
+                    'attrs': {'href': '#go'},
+                    'style': {
+                      'display': 'inline',
+                      'background-image': 'linear-gradient(#0000ff, #0000ff)',
+                      'background-clip': 'text',
+                      'color': 'transparent',
+                    },
+                    'text': {'font-family': 'sans-serif', 'font-size': '18px', 'line-height': '24px', 'color': 'transparent'},
+                    'children': [
+                      {
+                        'id': 'grad_link_span',
+                        'tag': 'span',
+                        'style': {'display': 'inline'},
+                        'text': {'font-family': 'sans-serif', 'font-size': '18px', 'line-height': '24px', 'color': 'transparent'},
+                        'children': [
+                          {'text': 'GBLU'},
+                        ],
+                      },
+                    ],
+                  },
+                ],
+              },
+              {
+                'id': 'float_links_live',
+                'tag': 'div',
+                'style': {'display': 'block', 'width': '280px', 'color': '#111111'},
+                'children': [
+                  {
+                    'id': 'float_links_p',
+                    'tag': 'p',
+                    'style': {'display': 'block', 'width': '280px', 'color': '#111111'},
+                    'text': {'font-family': 'sans-serif', 'font-size': '16px', 'line-height': '22px', 'color': '#111111'},
+                    'children': [
+                      {
+                        'id': 'float_links_box',
+                        'tag': 'span',
+                        'style': {'display': 'block', 'float': 'left', 'width': '24px', 'height': '24px'},
+                      },
+                      {'text': 'Hi '},
+                      {
+                        'id': 'float_links_clip',
+                        'tag': 'a',
+                        'attrs': {'href': '#clip'},
+                        'style': {
+                          'display': 'inline',
+                          'background-color': '#ff0000',
+                          'background-clip': 'text',
+                          'color': 'transparent',
+                        },
+                        'text': {'font-family': 'sans-serif', 'font-size': '16px', 'line-height': '22px', 'color': 'transparent'},
+                        'children': [
+                          {'text': 'FCLNK'},
+                        ],
+                      },
+                      {'text': ' '},
+                      {
+                        'id': 'float_links_yel',
+                        'tag': 'a',
+                        'attrs': {'href': '#yel'},
+                        'style': {'display': 'inline', 'color': '#000000', 'background-color': '#ffff00'},
+                        'text': {'font-family': 'sans-serif', 'font-size': '16px', 'line-height': '22px', 'color': '#000000'},
+                        'children': [
+                          {'text': 'FYLNK'},
+                        ],
+                      },
+                    ],
+                  },
+                ],
+              },
               {
                 'id': 'sel',
                 'tag': 'select',
@@ -3641,7 +4432,7 @@ void main() {
 
     // 1. Live accessibility semantics test: shadowed label & stacked text-clip must produce ONE semantic node each!
     tester.view.devicePixelRatio = 1.0;
-    tester.view.physicalSize = const Size(390, 2800);
+    tester.view.physicalSize = const Size(390, 3800);
     addTearDown(tester.view.resetPhysicalSize);
     addTearDown(tester.view.resetDevicePixelRatio);
     final semantics = tester.ensureSemantics();
@@ -3651,7 +4442,7 @@ void main() {
         Directionality(
           textDirection: TextDirection.ltr,
           child: MediaQuery(
-            data: const MediaQueryData(size: Size(390, 2800)),
+            data: const MediaQueryData(size: Size(390, 3800)),
             child: RepaintBoundary(key: boundaryKey, child: const ParityScreen()),
           ),
         ),
@@ -3693,19 +4484,23 @@ void main() {
     final h = bytes.h;
     final buf = bytes.buf;
 
-    bool hasPixelInRect(Rect rect, bool Function(int r, int g, int b, int a) pred) {
+    int countPixelsInRect(Rect rect, bool Function(int r, int g, int b, int a) pred) {
       final x0 = rect.left.floor().clamp(0, w - 1);
       final x1 = rect.right.ceil().clamp(0, w);
       final y0 = rect.top.floor().clamp(0, h - 1);
       final y1 = rect.bottom.ceil().clamp(0, h);
+      var n = 0;
       for (var y = y0; y < y1; y++) {
         for (var x = x0; x < x1; x++) {
           final off = (y * w + x) * 4;
-          if (pred(buf[off], buf[off + 1], buf[off + 2], buf[off + 3])) return true;
+          if (pred(buf[off], buf[off + 1], buf[off + 2], buf[off + 3])) n++;
         }
       }
-      return false;
+      return n;
     }
+
+    bool hasPixelInRect(Rect rect, bool Function(int r, int g, int b, int a) pred) =>
+        countPixelsInRect(rect, pred) > 0;
 
     // Yellow child box inside mixed_clip must stay pure yellow (NOT tinted by ShaderMask).
     final yellowBoxFinder = find.byWidgetPredicate(
@@ -3998,8 +4793,8 @@ void main() {
       reason: 'Inline occluded text-clipped red must NOT paint red pixels',
     );
     final floatTexts = find.byWidgetPredicate((w) => w.runtimeType.toString() == 'FloatText');
-    expect(floatTexts, findsNWidgets(2));
-    final blufRect = tester.getRect(floatTexts.last);
+    expect(floatTexts, findsNWidgets(5));
+    final blufRect = tester.getRect(floatTexts.at(1));
     expect(
       hasPixelInRect(blufRect, (r, g, b, a) => b > 220 && r < 30 && g < 30 && a > 200),
       isTrue,
@@ -4061,6 +4856,128 @@ void main() {
       ),
       isTrue,
       reason: 'Inline 50% blue over 50% red text over white must composite to ~(127, 63, 191) in exact CSS z-order',
+    );
+
+    // Re-Audit #8 P1 #1A: 4x4 no-repeat blue over red text-clip (inline P4I & float P4F) paints <= 20 blue
+    // pixels and abundant red glyph pixels!
+    for (final lbl in ['P4I', 'P4F']) {
+      final r = tester.getRect(find.text(lbl));
+      final bluePx = countPixelsInRect(r, (R, G, B, A) => B > 220 && R < 30 && G < 30 && A > 200);
+      final redPx = countPixelsInRect(r, (R, G, B, A) => R > 200 && G < 40 && B < 40 && A > 200);
+      expect(bluePx, lessThanOrEqualTo(20), reason: '\$lbl 4x4 no-repeat must NOT cover whole box (bluePx=\$bluePx)');
+      expect(redPx, greaterThan(40), reason: '\$lbl red glyphs must stay visible outside 4x4 tile (redPx=\$redPx)');
+    }
+
+    // Re-Audit #8 P1 #1B: block `contain` + `100px 0 no-repeat` blue over red text-clip leaves [0..100px] open for red SHFT!
+    final shiftRect = tester.getRect(find.text('SHFT'));
+    final shiftLeft = Rect.fromLTRB(shiftRect.left, shiftRect.top, shiftRect.left + 95, shiftRect.bottom);
+    final shiftRight = Rect.fromLTRB(shiftRect.left + 105, shiftRect.top, shiftRect.left + 210, shiftRect.bottom);
+    expect(
+      hasPixelInRect(shiftLeft, (R, G, B, A) => R > 200 && G < 40 && B < 40 && A > 200),
+      isTrue,
+      reason: 'Shifted 100px 0 no-repeat gradient must leave 0..100px open for red SHFT glyphs',
+    );
+    expect(
+      hasPixelInRect(shiftRight, (R, G, B, A) => B > 220 && R < 30 && G < 30 && A > 200),
+      isTrue,
+      reason: 'Shifted 100px 0 no-repeat gradient must paint blue starting at x=100px',
+    );
+
+    // Re-Audit #8 P1 #2: linked padded 16px/22px InlineFlow heights MUST match identical unlinked padded controls!
+    double inlineFlowHeightOf(String txt) {
+      final f = find.ancestor(
+        of: find.text(txt),
+        matching: find.byWidgetPredicate((w) => w.runtimeType.toString() == 'InlineFlow'),
+      );
+      expect(f, findsOneWidget, reason: 'Expected InlineFlow ancestor for \$txt');
+      return tester.getSize(f).height;
+    }
+    double controlFlowHeightByTag(String tag) {
+      final col = find.ancestor(of: find.text(tag), matching: find.byType(Column)).first;
+      final f = find.descendant(
+        of: col,
+        matching: find.byWidgetPredicate((w) => w.runtimeType.toString() == 'InlineFlow'),
+      );
+      expect(f, findsOneWidget, reason: 'Expected InlineFlow under \$tag');
+      return tester.getSize(f).height;
+    }
+    final ctrlSlH = controlFlowHeightByTag('HCS_TAG');
+    final clnkSlH = inlineFlowHeightOf('LCR1');
+    final ylnkSlH = inlineFlowHeightOf('LYR1');
+    expect(clnkSlH, closeTo(ctrlSlH, 0.01), reason: 'Clipped linked InlineFlow single-line height must match control (\$ctrlSlH vs \$clnkSlH)');
+    expect(ylnkSlH, closeTo(ctrlSlH, 0.01), reason: 'Yellow linked InlineFlow single-line height must match control (\$ctrlSlH vs \$ylnkSlH)');
+    expect(clnkSlH, closeTo(22.0, 0.01));
+
+    final ctrlWlH = controlFlowHeightByTag('HCW_TAG');
+    final clnkWlH = inlineFlowHeightOf('WCR1');
+    final ylnkWlH = inlineFlowHeightOf('WYR1');
+    expect(clnkWlH, closeTo(ctrlWlH, 0.01), reason: 'Clipped linked wrapped InlineFlow height must match control (\$ctrlWlH vs \$clnkWlH)');
+    expect(ylnkWlH, closeTo(ctrlWlH, 0.01), reason: 'Yellow linked wrapped InlineFlow height must match control (\$ctrlWlH vs \$ylnkWlH)');
+    expect(clnkWlH, closeTo(44.0, 0.01));
+
+    // Re-Audit #8 P2 #3: nested `<span bg:red bg-clip:text><span bg-image:linear-gradient(blue,blue)>INNBLU</span></span>`
+    // paints blue and ZERO red!
+    final ibgRect = tester.getRect(
+      find.ancestor(
+        of: find.text('IBG_M'),
+        matching: find.byWidgetPredicate((w) => w.runtimeType.toString() == 'InlineFlow'),
+      ),
+    );
+    expect(
+      hasPixelInRect(ibgRect, (R, G, B, A) => B > 220 && R < 30 && G < 30 && A > 200),
+      isTrue,
+      reason: 'Inner opaque blue gradient must NOT be flattened away',
+    );
+    expect(
+      hasPixelInRect(ibgRect, (R, G, B, A) => R > 200 && G < 40 && B < 40 && A > 200),
+      isFalse,
+      reason: 'Outer red text-clip must NOT bleed through inner opaque blue gradient',
+    );
+
+    // Re-Audit #8 P2 #4: Porter-Duff compensated `#7F3FBF` ~(127, 63, 191) on white (ZERO reversed `#BF3F7F`!)
+    // across wrapping InlineFlow (TWRP1/TWRP2), padded InlineFlow (TPAD1), FloatText (TFLT1), and mixed block (TBLK1+BLKK)!
+    bool isPurple7F3FBF(int R, int G, int B, int A) =>
+        R >= 115 && R <= 140 && G >= 52 && G <= 78 && B >= 180 && B <= 205 && A > 240;
+    bool isReversedBF3F7F(int R, int G, int B, int A) =>
+        R >= 178 && R <= 205 && G >= 52 && G <= 78 && B >= 115 && B <= 140 && A > 240;
+
+    for (final lbl in ['TWRP1', 'TWRP2', 'TPAD1', 'TFLT1']) {
+      final r = tester.getRect(find.text(lbl));
+      expect(hasPixelInRect(r, isPurple7F3FBF), isTrue, reason: '\$lbl must composite exact #7F3FBF');
+      expect(hasPixelInRect(r, isReversedBF3F7F), isFalse, reason: '\$lbl must NOT reverse z-order to #BF3F7F');
+    }
+    final mixedBlkFinder = find.byWidgetPredicate(
+      (w) => w is Text && w.textSpan != null && w.textSpan!.toPlainText() == 'TBLK1 BLKK',
+    );
+    expect(mixedBlkFinder, findsWidgets);
+    final mixedBlkRect = tester.getRect(mixedBlkFinder.first);
+    expect(hasPixelInRect(mixedBlkRect, isPurple7F3FBF), isTrue, reason: 'Non-whole-box block TBLK1 must composite exact #7F3FBF');
+    expect(hasPixelInRect(mixedBlkRect, isReversedBF3F7F), isFalse, reason: 'Non-whole-box block TBLK1 must NOT reverse to #BF3F7F');
+    expect(
+      hasPixelInRect(mixedBlkRect, (R, G, B, A) => R < 30 && G < 30 && B < 30 && A > 240),
+      isTrue,
+      reason: 'Opaque black child BLKK inside mixed block must remain opaque black',
+    );
+
+    // Re-Audit #8 Bonus Gaps A & B: short gradient-clipped <a> (GBLU) & float-adjacent links (FCLNK, FYLNK)!
+    for (final lbl in ['GBLU', 'FCLNK', 'FYLNK']) {
+      final lf = find.text(lbl);
+      expect(lf, findsOneWidget);
+      expect(
+        find.ancestor(of: lf, matching: find.byWidgetPredicate((w) => w.runtimeType.toString() == 'HtmlLink')),
+        findsOneWidget,
+        reason: '\$lbl must preserve HtmlLink',
+      );
+    }
+    expect(
+      hasPixelInRect(tester.getRect(find.text('GBLU')), (R, G, B, A) => B > 220 && R < 30 && G < 30 && A > 200),
+      isTrue,
+      reason: 'Gradient-clipped short link GBLU must render blue glyphs',
+    );
+    expect(
+      hasPixelInRect(tester.getRect(find.text('FCLNK')), (R, G, B, A) => R > 200 && G < 40 && B < 40 && A > 200),
+      isTrue,
+      reason: 'Float-adjacent clipped link FCLNK must render red glyphs',
     );
   });
 }

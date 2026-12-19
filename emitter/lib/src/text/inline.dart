@@ -93,6 +93,21 @@ extension _Inline on Emitter {
     return res;
   }
 
+  /// Strips positive leading (`line-height` >= font ascent+descent) down to
+  /// `'normal'` for single-line `Text` widgets inside `InlineAtom` / `FloatText`
+  /// `WidgetSpan`s, because `InlineFlow` / `FloatText` already enforce the exact
+  /// CSS line box height and baseline split (keeping `Text`'s own rounded
+  /// half-leading would expand a 22px line box to 22.7–23px).
+  Map<String, String> _stripPositiveLeading(Map<String, String> st) {
+    final lh = st['line-height'] ?? 'normal';
+    if (lh == 'normal') return st;
+    final (a, d, _, _) = _fontBox(st);
+    if (_lineHeightPx(st) >= a + d) {
+      return Map<String, String>.of(st)..['line-height'] = 'normal';
+    }
+    return st;
+  }
+
   /// Builds a self-contained owner-local masked widget for a contiguous run
   /// sequence [runs] owned by [owner] with bottom-to-top gradients [grads].
   /// - Without emoji: `ClipRect(ShaderMask(BlendMode.srcIn, Text/Text.rich with white glyphs))`.
@@ -117,7 +132,9 @@ extension _Inline on Emitter {
     bool wraps = true,
     double sliceStart = 0.0,
     double sliceEnd = 1.0,
+    bool stripLineHeight = false,
   }) {
+    final effBaseT = stripLineHeight ? _stripPositiveLeading(baseT) : baseT;
     final rtl = _rtl(parentNode);
     final hasEmojiRun = runs.any((p) => p.$2['_emoji-run'] == '1');
     final isSlice = (sliceStart > 1e-4 || sliceEnd < 1.0 - 1e-4) && (sliceEnd - sliceStart) > 1e-4;
@@ -132,14 +149,14 @@ extension _Inline on Emitter {
         final normNodes = <Map<String, String>, Node>{};
         for (final (s, st) in runs) {
           final isEmoji = st['_emoji-run'] == '1';
-          final nextSt = Map<String, String>.of(st)
+          final nextSt = Map<String, String>.of(stripLineHeight ? _stripPositiveLeading(st) : st)
             ..remove('-webkit-text-fill-color')
             ..['_raw-fill'] = '1'
             ..['color'] = (isEmoji && isTopLayer) ? '#000000' : 'rgba(0, 0, 0, 0)';
           if (runNodes[st] case final sn?) normNodes[nextSt] = sn;
           normRuns.add((s, nextSt));
         }
-        final richBaseT = Map<String, String>.of(baseT)
+        final richBaseT = Map<String, String>.of(effBaseT)
           ..remove('-webkit-text-fill-color')
           ..['_raw-fill'] = '1'
           ..['color'] = 'rgba(0, 0, 0, 0)';
@@ -191,11 +208,11 @@ extension _Inline on Emitter {
       final whiteRuns = <(String, Map<String, String>)>[];
       final whiteNodes = <Map<String, String>, Node>{};
       for (final (s, st) in runs) {
-        final nextSt = _maskTextMap(st, visible: true);
+        final nextSt = _maskTextMap(stripLineHeight ? _stripPositiveLeading(st) : st, visible: true);
         if (runNodes[st] case final sn?) whiteNodes[nextSt] = sn;
         whiteRuns.add((s, nextSt));
       }
-      final whiteBaseT = _maskTextMap(baseT, visible: true);
+      final whiteBaseT = _maskTextMap(effBaseT, visible: true);
       final firstStyle = _textStyle(
         whiteRuns.first.$2,
         emoji: emoji,
@@ -301,6 +318,12 @@ extension _Inline on Emitter {
           return false;
         }
         if (_textClipLayers(cur) != null) return false;
+        if ((cur['background-image'] ?? 'none') != 'none') return false;
+        if (_drawsShadow(cur['box-shadow'], inset: false) || _drawsShadow(cur['box-shadow'], inset: true)) {
+          return false;
+        }
+        final outStyle = cur['outline-style'];
+        if (outStyle != null && outStyle != 'none' && outStyle != 'hidden' && outStyle != 'auto') return false;
         final op = _opacity(cur['opacity']);
         if (op != null && op != 1) return false;
         if (cur['position'] == 'relative') return false;
@@ -515,7 +538,11 @@ extension _Inline on Emitter {
                         activeLink,
                         _tapOf(
                           activeLink,
-                          Call('Text', pos: [Lit.string(part)], named: {'style': _textStyle(emojiSt, emoji: true, node: parentNode)}),
+                          Call(
+                            'Text',
+                            pos: [Lit.string(part)],
+                            named: {'style': _textStyle(_stripPositiveLeading(emojiSt), emoji: true, node: parentNode)},
+                          ),
                         ),
                       );
                       spaces.content();
@@ -551,6 +578,7 @@ extension _Inline on Emitter {
                   wraps: true,
                   sliceStart: sa,
                   sliceEnd: sb,
+                  stripLineHeight: true,
                 );
                 if (activeLink != null) masked = _ownerOf(activeLink, _tapOf(activeLink, masked));
                 spaces.content();
@@ -582,6 +610,7 @@ extension _Inline on Emitter {
               wraps: canWrap,
               sliceStart: sa,
               sliceEnd: sb,
+              stripLineHeight: true,
             );
             if (activeLink != null) masked = _ownerOf(activeLink, _tapOf(activeLink, masked));
             spaces.content();
@@ -598,11 +627,12 @@ extension _Inline on Emitter {
         if (activeLink != null && shown.trim().isNotEmpty) {
           final collapseWs = ws == 'normal' || ws == 'nowrap' || ws == 'pre-line';
           final rtl = _rtl(parentNode);
+          final linkBaseT = _stripPositiveLeading(t);
           X linkedWord(String tok, {required bool wrapsWord}) {
-            final parts = _Text._emojiParts(tok, primary: _face(t));
+            final parts = _Text._emojiParts(tok, primary: _face(linkBaseT));
             final hasEm = parts.any((p) => p.$2);
             final named = <String, X?>{
-              'style': _textStyle(t, emoji: emoji, node: parentNode),
+              'style': _textStyle(linkBaseT, emoji: emoji, node: parentNode),
               'textDirection': rtl ? const Lit('TextDirection.rtl') : null,
               'softWrap': wrapsWord ? null : const Lit('false'),
               'overflow': wrapsWord ? null : const Lit('TextOverflow.visible'),
@@ -614,14 +644,14 @@ extension _Inline on Emitter {
               final runs = <(String, Map<String, String>)>[];
               final runNodes = <Map<String, String>, Node>{};
               for (final (part, isEm) in parts) {
-                var st = isEm ? _inEmojiFace(t) : t;
+                var st = isEm ? _inEmojiFace(linkBaseT) : linkBaseT;
                 if (isEm && runClip != null && runFillArgb != null && (runFillArgb >>> 24) == 0) {
                   st = {...st, 'color': '#000000', '_raw-fill': '1'}..remove('-webkit-text-fill-color');
                 }
                 runNodes[st] = parentNode;
                 runs.add((part, st));
               }
-              textW = _rich(runs, t, named, true, runNodes, parentNode);
+              textW = _rich(runs, linkBaseT, named, true, runNodes, parentNode);
             }
             return _ownerOf(activeLink, _tapOf(activeLink, textW));
           }
@@ -845,6 +875,7 @@ extension _Inline on Emitter {
               runNodes: spanNodes,
               parentNode: kn,
               wraps: kWraps,
+              stripLineHeight: true,
             );
             if (upperDec != null) {
               masked = Call(

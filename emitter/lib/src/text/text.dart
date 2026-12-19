@@ -2084,6 +2084,7 @@ extension _Text on Emitter {
         ('filter', 'none'),
         ('opacity', '1'),
       ]) {
+        if (p == 'background-image' && isShortInteractive && _isPureTextClipBg(node)) continue;
         if ((node[p] ?? none) != none) return false;
       }
       for (final (p, none) in const [('box-shadow', 'none'), ('outline-style', 'none')]) {
