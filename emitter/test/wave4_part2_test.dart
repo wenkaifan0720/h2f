@@ -27,6 +27,7 @@ import 'dart:io';
 
 import 'package:h2f/h2f.dart';
 import 'package:h2f/src/code.dart';
+import 'package:h2f/src/emitter.dart' show SharedStyleSheet;
 import 'package:test/test.dart';
 
 Map<String, dynamic> _el(
@@ -70,7 +71,12 @@ Page _makePage(
   id: id,
 );
 
-Page _readHtmlPage(String html, {String id = 'html_case', List<int> widths = const [390]}) {
+Page _readHtmlPage(
+  String html, {
+  String id = 'html_case',
+  List<int> widths = const [390],
+  void Function(Map<String, dynamic>)? mutateJson,
+}) {
   final tmp = Directory.systemTemp.createTempSync('h2f_w4p2_html_');
   try {
     final htmlFile = File('${tmp.path}/page.html')..writeAsStringSync(html);
@@ -93,6 +99,7 @@ Page _readHtmlPage(String html, {String id = 'html_case', List<int> widths = con
     }
     final jsonFile = File('${outDir.path}/page/page.json');
     final data = jsonDecode(jsonFile.readAsStringSync()) as Map<String, dynamic>;
+    mutateJson?.call(data);
     return Page.fromJson(data, id: id);
   } finally {
     if (tmp.existsSync()) tmp.deleteSync(recursive: true);
@@ -322,6 +329,83 @@ void main() {
       expect(renderedBool, contains('>= sm'));
       expect(renderedBool, contains('< lg'));
       expect(renderedBool, isNot(contains('.bp(')));
+    });
+
+    test('Re-Audit #2 P3: SharedStyleSheet.exprRefsIdentifier tracks enclosing delimiters for map keys, records, and ternaries', () {
+      // Map keys (both first and comma-preceded) are free value references, NEVER named-arg labels.
+      expect(SharedStyleSheet.exprRefsIdentifier('{accent: 1, b: 2}', 'accent'), isTrue);
+      expect(SharedStyleSheet.exprRefsIdentifier('{b: 1, accent: 2}', 'accent'), isTrue);
+      expect(SharedStyleSheet.exprRefsIdentifier('foo({b: 1, accent: 2})', 'accent'), isTrue);
+      expect(SharedStyleSheet.exprRefsIdentifier('const <Object, int>{b: 1, accent: 2}', 'accent'), isTrue);
+      // Ternary arms (both true and false) are free value references.
+      expect(SharedStyleSheet.exprRefsIdentifier('cond ? accent : other', 'accent'), isTrue);
+      expect(SharedStyleSheet.exprRefsIdentifier('cond ? other : accent', 'accent'), isTrue);
+      expect(SharedStyleSheet.exprRefsIdentifier('foo(color: cond ? accent : other)', 'accent'), isTrue);
+      expect(SharedStyleSheet.exprRefsIdentifier('foo(accent: accent)', 'accent'), isTrue);
+      // Parenthesized named-arg / record field labels, member accesses, and string literals are NOT free refs.
+      expect(SharedStyleSheet.exprRefsIdentifier('foo(accent: 1)', 'accent'), isFalse);
+      expect(SharedStyleSheet.exprRefsIdentifier('foo(a: 1, accent: 2)', 'accent'), isFalse);
+      expect(SharedStyleSheet.exprRefsIdentifier('(a: 1, accent: 2)', 'accent'), isFalse);
+      expect(SharedStyleSheet.exprRefsIdentifier('{k: (a: 1, accent: 2)}', 'accent'), isFalse);
+      expect(SharedStyleSheet.exprRefsIdentifier('obj.accent', 'accent'), isFalse);
+      expect(SharedStyleSheet.exprRefsIdentifier("'accent'", 'accent'), isFalse);
+      expect(SharedStyleSheet.exprRefsIdentifier("r'accent'", 'accent'), isFalse);
+    });
+
+    test('Re-Audit #2 P0/P2 direct AST: adjacent Pick, adjacent Sel, and ForX(Pick) emit collision-free keys', () {
+      final dummyPage = _makePage(_el('div', id: 'root', kids: const []), id: 'ast_keys');
+      final tokens = Tokens();
+      Call input(String init) => Call(
+        'HtmlTextInput',
+        named: {'restChild': Call('SizedBox'), 'initialValue': Lit("'$init'")},
+      );
+
+      // 1) Direct two-Pick AST (all null sourceNode): 4 globally distinct keys.
+      final emPick = Emitter(dummyPage, tokens);
+      final twoPicks = Call(
+        'Column',
+        named: {
+          'children': ListX([
+            Pick([(0, input('a0')), (501, input('a1'))], tokens),
+            Pick([(0, input('b0')), (501, input('b1'))], tokens),
+          ]),
+        },
+      );
+      final pickCode = emPick.keyDynamicStatefulBoundariesForTest(twoPicks).render(false);
+      final pickKeys = RegExp(r"ValueKey\('([^']+)'\)").allMatches(pickCode).map((m) => m.group(1)!).toList();
+      expect(pickKeys.length, 4, reason: 'Expected 4 distinct branch keys in: $pickCode');
+      expect(pickKeys.toSet().length, 4, reason: 'Adjacent Picks must not share keys: $pickCode');
+
+      // 2) Direct two-Sel AST (all null sourceNode): 4 globally distinct keys.
+      final emSel = Emitter(dummyPage, tokens);
+      final twoSels = Call(
+        'Column',
+        named: {
+          'children': ListX([
+            Sel('aria-selected', const Lit('flag0'), input('a0'), input('a1')),
+            Sel('aria-selected', const Lit('flag1'), input('b0'), input('b1')),
+          ]),
+        },
+      );
+      final selCode = emSel.keyDynamicStatefulBoundariesForTest(twoSels).render(false);
+      final selKeys = RegExp(r"ValueKey\('([^']+)'\)").allMatches(selCode).map((m) => m.group(1)!).toList();
+      expect(selKeys.length, 4, reason: 'Expected 4 distinct Sel branch keys in: $selCode');
+      expect(selKeys.toSet().length, 4, reason: 'Adjacent Sels must not share keys: $selCode');
+
+      // 3) Counted ForX directly wrapping Pick inside Column: composes loop binder `row` into both keys.
+      final emLoopPick = Emitter(dummyPage, tokens);
+      final loopPick = Call(
+        'Column',
+        named: {
+          'children': ListX([
+            ForX.indexed('row', '2', Pick([(0, input('a0')), (501, input('a1'))], tokens)),
+          ]),
+        },
+      );
+      final loopPickCode = emLoopPick.keyDynamicStatefulBoundariesForTest(loopPick).render(false);
+      final loopKeys = RegExp(r"ValueKey\(\('([^']+)', row\)\)").allMatches(loopPickCode).map((m) => m.group(1)!).toList();
+      expect(loopKeys.length, 2, reason: 'Expected loop-binder keys in: $loopPickCode');
+      expect(loopKeys.toSet().length, 2, reason: 'ForX(Pick) branches must have distinct tuple keys: $loopPickCode');
     });
   });
 
@@ -1167,6 +1251,166 @@ void main() {
 </div></body></html>
 ''', id: 'compound_radio', widths: const [390]);
 
+        // 13) Re-Audit #2 P0: Adjacent responsive Pick input groups (`adj7`) + adjacent Sel input groups
+        final adjPicksPage = _readHtmlPage('''
+<!doctype html><style>
+  body { margin: 0; font: 14px Arial; }
+  .form { display: flex; flex-direction: column; }
+  .box { display: flex; flex-direction: column; }
+  @media (max-width: 500px) { .a { display: none; } }
+  @media (min-width: 501px) { .b { display: none; } }
+  input { display: block; width: 100%; }
+</style>
+<div class="form">
+  <div class="box"><input class="a" value="A0"><input class="b" value="B0"></div>
+  <div class="box"><input class="a" value="A1" style="color:red;font-size:18px"><input class="b" value="B1" style="color:blue"></div>
+</div>
+''', id: 'adj_picks', widths: const [360, 500, 501, 800]);
+
+        final adjSelsPage = _readHtmlPage('''
+<!doctype html><style>
+  body { margin: 0; font: 14px Arial; }
+  .wrap { display: flex; flex-direction: column; gap: 6px; width: 300px; }
+  .grp { display: flex; flex-direction: column; gap: 4px; }
+  .grp label { display: flex; align-items: center; gap: 6px; }
+  .grp .on { display: none; }
+  .grp:has(input[type=checkbox]:checked) .off { display: none; }
+  .grp:has(input[type=checkbox]:checked) .on { display: block; }
+</style>
+<div class="wrap">
+  <div class="grp"><label><input type="checkbox"><span>Toggle0</span></label><input class="off" value="Off0"><input class="on" value="On0"></div>
+  <div class="grp"><label><input type="checkbox"><span>Toggle1</span></label><input class="off" value="Off1"><input class="on" value="On1"></div>
+</div>
+''', id: 'adj_sels', widths: const [390]);
+
+        // 14) Re-Audit #2 P1: Responsive Table / TableRow (4-row, 5-row folded, 2-col hide, and TableBox)
+        final tableFormPage = _readHtmlPage('''
+<!doctype html>
+<html><head><style>
+  body { margin: 0; font-family: Arial, sans-serif; }
+  .form { width: 320px; }
+  .field label { font-size: 12px; font-weight: 600; color: #374151; }
+  .field input { padding: 8px 10px; border: 1px solid #d1d5db; border-radius: 6px; font-size: 14px; }
+  .field input:focus { border-color: #4f46e5; outline: none; }
+  @media (max-width: 500px) { .field:first-child { display: none; } }
+</style></head>
+<body><table class="form">
+  <tr class="field"><td><label>First name</label><input type="text" value="Ada" placeholder="First"></td></tr>
+  <tr class="field"><td><label>Last name</label><input type="text" value="Lovelace" placeholder="Last"></td></tr>
+  <tr class="field"><td><label>Email</label><input type="text" value="ada@example.com" placeholder="Email"></td></tr>
+  <tr class="field"><td><label>Company</label><input type="text" value="Analytical" placeholder="Company"></td></tr>
+</table></body></html>
+''', id: 'table_form', widths: const [500, 501]);
+
+        final tableForm5Page = _readHtmlPage('''
+<!doctype html>
+<html><head><style>
+  body { margin: 0; font-family: Arial, sans-serif; }
+  .form { width: 320px; }
+  .field label { font-size: 12px; font-weight: 600; color: #374151; }
+  .field input { padding: 8px 10px; border: 1px solid #d1d5db; border-radius: 6px; font-size: 14px; }
+  .field input:focus { border-color: #4f46e5; outline: none; }
+  @media (max-width: 500px) { .field:first-child { display: none; } }
+</style></head>
+<body><table class="form">
+  <tr class="field"><td><label>R0</label><input type="text" value="V0" placeholder="P0"></td></tr>
+  <tr class="field"><td><label>R1</label><input type="text" value="V1" placeholder="P1"></td></tr>
+  <tr class="field"><td><label>R2</label><input type="text" value="V2" placeholder="P2"></td></tr>
+  <tr class="field"><td><label>R3</label><input type="text" value="V3" placeholder="P3"></td></tr>
+  <tr class="field"><td><label>R4</label><input type="text" value="V4" placeholder="P4"></td></tr>
+</table></body></html>
+''', id: 'table_form5', widths: const [500, 501]);
+
+        final tableColHidePage = _readHtmlPage('''
+<!doctype html>
+<html><head><style>
+  body { margin: 0; font-family: Arial, sans-serif; }
+  table { width: 360px; table-layout: fixed; }
+  td input { width: 120px; padding: 6px; border: 1px solid #d1d5db; font-size: 14px; }
+  @media (max-width: 500px) { td:first-child { display: none; } }
+</style></head>
+<body><table>
+  <tr><td><input value="Col0A" placeholder="C0A"></td><td><input value="Col1A" placeholder="C1A"></td></tr>
+  <tr><td><input value="Col0B" placeholder="C0B"></td><td><input value="Col1B" placeholder="C1B"></td></tr>
+</table></body></html>
+''', id: 'table_col_hide', widths: const [500, 501]);
+
+        final tableBoxFormPage = _readHtmlPage('''
+<!doctype html>
+<html><head><style>
+  body { margin: 0; font-family: Arial, sans-serif; }
+  .form { width: 320px; border-collapse: separate; border-spacing: 6px; }
+  .field label { font-size: 12px; font-weight: 600; color: #374151; }
+  .field input { padding: 8px 10px; border: 1px solid #d1d5db; border-radius: 6px; font-size: 14px; }
+  @media (max-width: 500px) { .field:first-child { display: none; } }
+</style></head>
+<body><table class="form">
+  <tr class="field"><td><label>TB0</label><input type="text" value="AdaTB" placeholder="P0"></td></tr>
+  <tr class="field"><td><label>TB1</label><input type="text" value="LoveTB" placeholder="P1"></td></tr>
+  <tr class="field"><td><label>TB2</label><input type="text" value="MailTB" placeholder="P2"></td></tr>
+</table></body></html>
+''', id: 'table_box_form', widths: const [500, 501]);
+
+        // 15) Re-Audit #2 P2: Reordered single & nested counted ForX fields
+        void injectFieldSlotLoop(Map<String, dynamic> data, {required bool nested}) {
+          var marked = false;
+          void markFirstField(dynamic node) {
+            if (marked || node is! Map<String, dynamic>) return;
+            final kids = (node['children'] ?? node['kids']) as List<dynamic>? ?? const [];
+            if (node['tag'] == 'div' &&
+                kids.any((k) => k is Map<String, dynamic> && k['tag'] == 'input')) {
+              node['slotLoop'] = {'var': 'row', 'count': '2'};
+              if (nested) {
+                for (final ck in kids) {
+                  if (ck is Map<String, dynamic> && ck['tag'] == 'input') {
+                    ck['slotLoop'] = {'var': 'col', 'count': '2'};
+                    break;
+                  }
+                }
+              }
+              marked = true;
+              return;
+            }
+            for (final k in kids) {
+              markFirstField(k);
+              if (marked) return;
+            }
+          }
+          markFirstField(data['root']);
+          expect(marked, isTrue, reason: 'Failed to inject slotLoop on first field div');
+        }
+
+        const movedFormHtml = '''
+<!doctype html>
+<html><head><style>
+  body { margin: 0; font-family: Arial, sans-serif; }
+  .form { width: 320px; display: flex; flex-direction: column; gap: 10px; }
+  .field { display: flex; flex-direction: column; gap: 4px; }
+  .field label { font-size: 12px; font-weight: 600; color: #374151; }
+  .field input { padding: 8px 10px; border: 1px solid #d1d5db; border-radius: 6px; font-size: 14px; }
+  .field input:focus { border-color: #4f46e5; outline: none; }
+  @media (max-width: 500px) { .field:first-child { order: 3; } }
+</style></head>
+<body><div class="form">
+  <div class="field"><label>First name</label><input type="text" value="Ada" placeholder="First"></div>
+  <div class="field"><label>Last name</label><input type="text" value="Lovelace" placeholder="Last"></div>
+  <div class="field"><label>Email</label><input type="text" value="ada@example.com" placeholder="Email"></div>
+  <div class="field"><label>Company</label><input type="text" value="Analytical" placeholder="Company"></div>
+</div></body></html>
+''';
+        final repeatInputsPage = _readHtmlPage(
+          movedFormHtml,
+          id: 'repeat_inputs',
+          widths: const [500, 501],
+          mutateJson: (d) => injectFieldSlotLoop(d, nested: false),
+        );
+        final nestedInputsPage = _readHtmlPage(
+          movedFormHtml,
+          id: 'nested_inputs',
+          widths: const [500, 501],
+          mutateJson: (d) => injectFieldSlotLoop(d, nested: true),
+        );
+
         final outDir = Directory.systemTemp.createTempSync('h2f_w4p2_live_');
         try {
           writePackage(
@@ -1187,6 +1431,14 @@ void main() {
               reorderDetailsPage,
               sameInitDetailsPage,
               compoundRadioPage,
+              adjPicksPage,
+              adjSelsPage,
+              tableFormPage,
+              tableForm5Page,
+              tableColHidePage,
+              tableBoxFormPage,
+              repeatInputsPage,
+              nestedInputsPage,
             ],
             outDir.path,
             name: 'wave4_p2_pkg',
@@ -1224,6 +1476,7 @@ import 'dart:ui' show Brightness, PointerDeviceKind;
 
 import 'package:flutter/widgets.dart';
 import 'package:flutter_test/flutter_test.dart';
+import 'package:wave4_p2_pkg/src/html_request.dart' show HtmlTextInput;
 import 'package:wave4_p2_pkg/wave4_p2_pkg.dart';
 
 Future<void> _pumpAt(
@@ -1643,6 +1896,174 @@ void main() {
       expect(find.text('First name'), findsOneWidget);
       expect(find.text('Company'), findsOneWidget);
     }
+  });
+
+  testWidgets('Re-Audit #2 P0: adjacent responsive Pick and Sel input groups have zero Duplicate keys across resizes and toggles', (tester) async {
+    // 1) Adjacent Picks (`adj7`): build fresh at 500 & 501, plus live resize 500 -> 501 -> 500.
+    for (final w in [500.0, 501.0]) {
+      await _pumpAt(tester, const AdjPicks(), Size(w, 400));
+      expect(find.text(w < 501 ? 'B0' : 'A0'), findsOneWidget);
+      expect(find.text(w < 501 ? 'B1' : 'A1'), findsOneWidget);
+    }
+    final adjW = ValueNotifier<double>(500.0);
+    addTearDown(adjW.dispose);
+    tester.view.devicePixelRatio = 1.0;
+    tester.view.physicalSize = const Size(500, 400);
+    addTearDown(tester.view.resetPhysicalSize);
+    addTearDown(tester.view.resetDevicePixelRatio);
+    await tester.pumpWidget(
+      Directionality(
+        textDirection: TextDirection.ltr,
+        child: ValueListenableBuilder<double>(
+          valueListenable: adjW,
+          builder: (context, w, child) => MediaQuery(
+            data: MediaQueryData(size: Size(w, 400), devicePixelRatio: 1.0),
+            child: Align(alignment: Alignment.topLeft, child: SizedBox(width: w, height: 400, child: child)),
+          ),
+          child: const AdjPicks(),
+        ),
+      ),
+    );
+    await tester.pumpAndSettle();
+    expect(tester.takeException(), isNull);
+    expect(find.text('B0'), findsOneWidget);
+    expect(find.text('B1'), findsOneWidget);
+    tester.view.physicalSize = const Size(501, 400);
+    adjW.value = 501.0;
+    await tester.pumpAndSettle();
+    expect(tester.takeException(), isNull);
+    expect(find.text('A0'), findsOneWidget);
+    expect(find.text('A1'), findsOneWidget);
+    tester.view.physicalSize = const Size(500, 400);
+    adjW.value = 500.0;
+    await tester.pumpAndSettle();
+    expect(tester.takeException(), isNull);
+    expect(find.text('B0'), findsOneWidget);
+    expect(find.text('B1'), findsOneWidget);
+
+    // 2) Adjacent Sels: toggle each checkbox independently with zero key collisions.
+    await _pumpAt(tester, const AdjSels(), const Size(390, 400));
+    expect(find.text('Off0'), findsOneWidget);
+    expect(find.text('Off1'), findsOneWidget);
+    await tester.tap(find.text('Toggle0'));
+    await tester.pumpAndSettle();
+    expect(tester.takeException(), isNull);
+    expect(find.text('On0'), findsOneWidget);
+    expect(find.text('Off1'), findsOneWidget);
+    await tester.tap(find.text('Toggle1'));
+    await tester.pumpAndSettle();
+    expect(tester.takeException(), isNull);
+    expect(find.text('On0'), findsOneWidget);
+    expect(find.text('On1'), findsOneWidget);
+  });
+
+  testWidgets('Re-Audit #2 P1 & P2: Table/TableRow, TableBox, and single/nested counted ForX preserve exact TextEditingController and focus across resizes', (tester) async {
+    Future<void> verifyControllerRetention({
+      required Widget screen,
+      required int tapIndex,
+      required String expectedOwnerInitial,
+      String? untouchedText,
+    }) async {
+      final wNotif = ValueNotifier<double>(600.0);
+      addTearDown(wNotif.dispose);
+      tester.view.devicePixelRatio = 1.0;
+      tester.view.physicalSize = const Size(600, 600);
+      addTearDown(tester.view.resetPhysicalSize);
+      addTearDown(tester.view.resetDevicePixelRatio);
+      await tester.pumpWidget(
+        Directionality(
+          textDirection: TextDirection.ltr,
+          child: ValueListenableBuilder<double>(
+            valueListenable: wNotif,
+            builder: (context, w, child) => MediaQuery(
+              data: MediaQueryData(size: Size(w, 600), devicePixelRatio: 1.0),
+              child: Align(alignment: Alignment.topLeft, child: SizedBox(width: w, height: 600, child: child)),
+            ),
+            child: screen,
+          ),
+        ),
+      );
+      await tester.pumpAndSettle();
+      expect(tester.takeException(), isNull);
+
+      await tester.tap(find.byType(HtmlTextInput).at(tapIndex));
+      await tester.pumpAndSettle();
+      await tester.enterText(find.byType(EditableText), 'EDIT');
+      await tester.pumpAndSettle();
+      final controller = tester.widget<EditableText>(find.byType(EditableText)).controller;
+
+      // Resize 600 -> 500: exact same controller instance, edit, focus, and owning HtmlTextInput!
+      tester.view.physicalSize = const Size(500, 600);
+      wNotif.value = 500.0;
+      await tester.pumpAndSettle();
+      expect(tester.takeException(), isNull);
+      final editing500 = find.byType(EditableText);
+      expect(editing500, findsOneWidget);
+      final et500 = tester.widget<EditableText>(editing500);
+      expect(et500.controller, same(controller));
+      expect(et500.controller.text, 'EDIT');
+      expect(et500.focusNode.hasFocus, isTrue);
+      final owner500 = tester.widget<HtmlTextInput>(
+        find.ancestor(of: editing500, matching: find.byType(HtmlTextInput)),
+      );
+      expect(owner500.initialValue, expectedOwnerInitial);
+      if (untouchedText != null) {
+        expect(find.text(untouchedText), findsOneWidget);
+      }
+
+      // Resize back 500 -> 600: still same controller and owner!
+      tester.view.physicalSize = const Size(600, 600);
+      wNotif.value = 600.0;
+      await tester.pumpAndSettle();
+      expect(tester.takeException(), isNull);
+      final editing600 = find.byType(EditableText);
+      expect(editing600, findsOneWidget);
+      expect(tester.widget<EditableText>(editing600).controller, same(controller));
+      final owner600 = tester.widget<HtmlTextInput>(
+        find.ancestor(of: editing600, matching: find.byType(HtmlTextInput)),
+      );
+      expect(owner600.initialValue, expectedOwnerInitial);
+    }
+
+    // P1: 4-row Table, 5-row folded Table, 2-column hiding Table, and TableBox form
+    await verifyControllerRetention(
+      screen: const TableForm(),
+      tapIndex: 1,
+      expectedOwnerInitial: 'Lovelace',
+      untouchedText: 'ada@example.com',
+    );
+    await verifyControllerRetention(
+      screen: const TableForm5(),
+      tapIndex: 1,
+      expectedOwnerInitial: 'V1',
+      untouchedText: 'V2',
+    );
+    await verifyControllerRetention(
+      screen: const TableColHide(),
+      tapIndex: 1,
+      expectedOwnerInitial: 'Col1A',
+      untouchedText: 'Col1B',
+    );
+    await verifyControllerRetention(
+      screen: const TableBoxForm(),
+      tapIndex: 1,
+      expectedOwnerInitial: 'LoveTB',
+      untouchedText: 'MailTB',
+    );
+
+    // P2: Single counted ForX (`row`) and nested counted ForX (`row` x `col`)
+    await verifyControllerRetention(
+      screen: const RepeatInputs(),
+      tapIndex: 1,
+      expectedOwnerInitial: 'Ada',
+      untouchedText: 'Lovelace',
+    );
+    await verifyControllerRetention(
+      screen: const NestedInputs(),
+      tapIndex: 1,
+      expectedOwnerInitial: 'Ada',
+      untouchedText: 'Lovelace',
+    );
   });
 }
 ''');

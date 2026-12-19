@@ -4420,7 +4420,7 @@ class Emitter {
             'decoration': r.bg == null ? null : Call('BoxDecoration', named: {'color': _color(r.bg)}),
             'children': ListX(rowCells),
           },
-        ),
+        )..sourceNode = r.tr,
       );
     }
 
@@ -11306,6 +11306,7 @@ class Emitter {
                 x.pos.length == b.pos.length &&
                 x.ctorConst == b.ctorConst &&
                 (b.name != 'StateOwner' || _same(b.named['id'], x.named['id'])) &&
+                (b.name != 'TableRow' || _sameSourceNodeId(b.sourceNode, x.sourceNode)) &&
                 (!(b.name == 'context.state' || b.name == 'context.stateOf') ||
                     (b.pos.isNotEmpty &&
                         b.pos.last is MapX &&
@@ -11328,6 +11329,14 @@ class Emitter {
           final fill = d == null ? const Lit('null') : Lit(d);
           named[k] = _merge([for (final a in args) a[k] ?? fill]);
         }
+        final preserveSource = b.name == 'TableRow' || _persistentStatefulWidgets.contains(b.name);
+        final sharedSource = preserveSource &&
+                b.sourceNode is Node &&
+                (b.sourceNode as Node).id != null &&
+                (b.sourceNode as Node).id!.isNotEmpty &&
+                calls.every((c) => _sameSourceNodeId(b.sourceNode, c.sourceNode))
+            ? b.sourceNode
+            : null;
         return Call(
           b.name,
           pos: [
@@ -11336,7 +11345,9 @@ class Emitter {
           named: named,
           ctorConst: b.ctorConst,
           hostCall: b.hostCall || calls.any((c) => c.hostCall),
-        )..why = b.why ?? calls.map((c) => c.why).nonNulls.firstOrNull;
+        )
+          ..why = b.why ?? calls.map((c) => c.why).nonNulls.firstOrNull
+          ..sourceNode = sharedSource;
       case MapX b when xs.every((x) => x is MapX && _sameStrings(x.keys, b.keys)):
         final maps = xs.cast<MapX>();
         return MapX(b.keys, [
@@ -13342,6 +13353,8 @@ class Emitter {
     Named nm => _idOf(nm.inner),
     Cond c => _idOf(c.item),
     ForX f => _idOf(f.body),
+    Call c when c.name == 'TableRow' && c.sourceNode is Node && (c.sourceNode as Node).id != null && (c.sourceNode as Node).id!.isNotEmpty =>
+      (c.sourceNode as Node).id,
     Call c when c.named['child'] != null => _idOf(c.named['child']!),
     Call c when c.name == 'LayoutBuilder' && c.named['builder'] is Fn => _idOf((c.named['builder'] as Fn).body),
     Call c when c.name == 'Stack' && c.named['children'] is ListX && (c.named['children'] as ListX).items.length == 1 =>
@@ -20894,12 +20907,35 @@ class _FocusStateState extends State<_FocusState> {
     }
   }
 
+  static const _persistentStatefulWidgets = {
+    'HtmlTextInput',
+    'HtmlCheckbox',
+    'HtmlRadio',
+    'HtmlSelect',
+    'HtmlDateField',
+    'HtmlRangeInput',
+    'HtmlColorInput',
+    'EditableText',
+  };
+
+  static bool _sameSourceNodeId(Object? a, Object? b) {
+    if (identical(a, b)) return true;
+    final aid = a is Node && a.id != null && a.id!.isNotEmpty ? a.id : null;
+    final bid = b is Node && b.id != null && b.id!.isNotEmpty ? b.id : null;
+    return aid == bid;
+  }
+
   /// Attaches stable DOM-identity `ValueKey`s at dynamic Flutter reconciliation
-  /// boundaries (multi-child widget lists containing conditional/reordering
-  /// children, and `Pick`/`Sel` branch swaps) whenever persistent stateful
-  /// controls (form inputs, `<details>` disclosures, or local-toggle switches)
-  /// could otherwise shift slot indices or swap identities across viewport
-  /// resizes or CSS state transitions.
+  /// boundaries (multi-child widget/table lists containing conditional or
+  /// reordering children, and `Pick`/`Sel` branch swaps) whenever persistent
+  /// stateful controls (form inputs, `<details>` disclosures, or local-toggle
+  /// switches) could otherwise shift slot indices or swap identities across
+  /// viewport resizes or CSS state transitions.
+  ///
+  /// Uses a single Emitter-wide collision-free key namespace (`sk0`, `sk1`, ...)
+  /// keyed by stable source DOM identity so alternate responsive positions of
+  /// the same control reuse one key while distinct active siblings (including
+  /// adjacent `Pick`/`Sel` groups and flattened wrappers) can never collide.
   ///
   /// Runs right after `_tidy()` (before `_finishWidgets` and `_foldRepeats`) so
   /// keys live at the exact reconciliation boundary, survive extraction and
@@ -20907,16 +20943,6 @@ class _FocusStateState extends State<_FocusState> {
   void _keyDynamicStatefulBoundaries() {
     if (_tree == null) return;
 
-    const persistentWidgets = {
-      'HtmlTextInput',
-      'HtmlCheckbox',
-      'HtmlRadio',
-      'HtmlSelect',
-      'HtmlDateField',
-      'HtmlRangeInput',
-      'HtmlColorInput',
-      'EditableText',
-    };
     const multiChildWidgets = {
       'Row',
       'Column',
@@ -20928,10 +20954,15 @@ class _FocusStateState extends State<_FocusState> {
       'MultiColumn',
       'ListView',
       'SliverList',
+      'Table',
+      'TableRow',
+      'TableBox',
     };
     const keyableDirectWidgets = {
       'FlexCell',
       'TrackCell',
+      'TableRow',
+      'TableSlot',
       'Expanded',
       'Flexible',
       'Positioned',
@@ -20970,6 +21001,96 @@ class _FocusStateState extends State<_FocusState> {
       'KeyedSubtree',
     };
 
+    // Collect any pre-existing string ValueKey literals in the tree so our
+    // generated `skN` tags can never collide with author/host/Wave-3 keys.
+    final takenKeyTags = <String>{};
+    final scanSeen = Set<X>.identity();
+    void scanExistingKeys(X x) {
+      if (!scanSeen.add(x)) return;
+      switch (x) {
+        case Sel s:
+          scanExistingKeys(s.flag);
+          scanExistingKeys(s.on);
+          scanExistingKeys(s.off);
+        case Ref r:
+          scanExistingKeys(r.call ?? r.body);
+        case Call c:
+          if (c.name == 'ValueKey' && c.pos.length == 1 && c.pos.single is Lit) {
+            final raw = (c.pos.single as Lit).code;
+            final m = RegExp(r"^'([^']+)'$").firstMatch(raw);
+            if (m != null) takenKeyTags.add(m.group(1)!);
+          }
+          for (final p in c.pos) {
+            scanExistingKeys(p);
+          }
+          for (final v in c.named.values) {
+            scanExistingKeys(v);
+          }
+        case ListX l:
+          for (final it in l.items) {
+            scanExistingKeys(it);
+          }
+        case Pick p:
+          for (final (_, v) in p.runs) {
+            scanExistingKeys(v);
+          }
+        case Cond c:
+          scanExistingKeys(c.item);
+        case Named nm:
+          scanExistingKeys(nm.inner);
+        case ForX f:
+          if (f.data != null) scanExistingKeys(f.data!);
+          scanExistingKeys(f.body);
+        case Fn f:
+          scanExistingKeys(f.body);
+        case Then t:
+          scanExistingKeys(t.target);
+        case RecordX r:
+          for (final (_, v) in r.fields) {
+            scanExistingKeys(v);
+          }
+        default:
+          break;
+      }
+    }
+    scanExistingKeys(_tree!);
+
+    final domKey = <String, String>{};
+    var nextKeyId = 0;
+    String allocFreshTag() {
+      while (true) {
+        final cand = 'sk${nextKeyId++}';
+        if (takenKeyTags.add(cand)) return cand;
+      }
+    }
+
+    String keyTagFor(String? domId) {
+      if (domId != null && domId.isNotEmpty) {
+        return domKey.putIfAbsent(domId, allocFreshTag);
+      }
+      return allocFreshTag();
+    }
+
+    final generatedKeyBase = Map<Call, String>.identity();
+    final generatedKeyBinders = Map<Call, List<String>>.identity();
+    Call makeKeyCall(String baseTag, List<String> binders) {
+      final Call k;
+      if (binders.isEmpty) {
+        k = Call('ValueKey', pos: [Lit("'$baseTag'")], ctorConst: true);
+      } else {
+        k = Call('ValueKey', pos: [Lit("('$baseTag', ${binders.join(', ')})", k: false, hostExpr: true)], ctorConst: true);
+      }
+      generatedKeyBase[k] = baseTag;
+      generatedKeyBinders[k] = List<String>.unmodifiable(binders);
+      return k;
+    }
+
+    String? loopBinderOf(ForX f) {
+      if (f.countExpr != null) return f.binder.isNotEmpty ? f.binder : null;
+      if (f.count != null) return 'i';
+      return f.binder.isNotEmpty ? f.binder : null;
+    }
+
     final stateMemo = Map<X, bool>.identity();
     bool hasPersistentState(X x) {
       if (stateMemo[x] case final cached?) return cached;
@@ -20979,7 +21100,7 @@ class _FocusStateState extends State<_FocusState> {
         Sel s => hasPersistentState(s.on) || hasPersistentState(s.off),
         Ref r => (_refNode[r]?.tag == 'details') || hasPersistentState(r.call ?? r.body),
         Call c =>
-          persistentWidgets.contains(c.name) ||
+          _persistentStatefulWidgets.contains(c.name) ||
               (c.name == 'StateOwner' && c.named['localToggle'] != null) ||
               c.pos.any(hasPersistentState) ||
               c.named.values.any(hasPersistentState),
@@ -20996,6 +21117,53 @@ class _FocusStateState extends State<_FocusState> {
       return stateMemo[x] = res;
     }
 
+    void collectSourceIds(X x, Set<String> out, Set<X> seen) {
+      if (!seen.add(x)) return;
+      switch (x) {
+        case Ref r:
+          if (r.id.isNotEmpty) {
+            out.add(r.id);
+          } else if (_refNode[r]?.id case final nid? when nid.isNotEmpty) {
+            out.add(nid);
+          } else {
+            collectSourceIds(r.call ?? r.body, out, seen);
+          }
+        case Sel s:
+          collectSourceIds(s.on, out, seen);
+          collectSourceIds(s.off, out, seen);
+        case Call c:
+          if (c.sourceNode case final Node sn when sn.id != null && sn.id!.isNotEmpty) {
+            out.add(sn.id!);
+          }
+          for (final p in c.pos) {
+            collectSourceIds(p, out, seen);
+          }
+          for (final v in c.named.values) {
+            collectSourceIds(v, out, seen);
+          }
+        case ListX l:
+          for (final it in l.items) {
+            collectSourceIds(it, out, seen);
+          }
+        case Pick p:
+          for (final (_, v) in p.runs) {
+            collectSourceIds(v, out, seen);
+          }
+        case Cond c:
+          collectSourceIds(c.item, out, seen);
+        case Named nm:
+          collectSourceIds(nm.inner, out, seen);
+        case ForX f:
+          collectSourceIds(f.body, out, seen);
+        case Fn f:
+          collectSourceIds(f.body, out, seen);
+        case Then t:
+          collectSourceIds(t.target, out, seen);
+        default:
+          break;
+      }
+    }
+
     String? stableNodeId(X x) {
       X? cur = x;
       final visited = Set<X>.identity();
@@ -21005,6 +21173,40 @@ class _FocusStateState extends State<_FocusState> {
             cur = c.item;
           case Named nm:
             cur = nm.inner;
+          case ForX f:
+            final b = stableNodeId(f.body);
+            if (b == null) return null;
+            final binder = loopBinderOf(f) ?? '';
+            return 'for($binder|$b)';
+          case ListX l:
+            final ids = <String>[];
+            for (final it in l.items) {
+              final id = stableNodeId(it);
+              if (id != null) ids.add(id);
+            }
+            return ids.isEmpty ? null : 'list(${ids.join(',')})';
+          case Pick p:
+            String? shared;
+            for (final (_, v) in p.runs) {
+              if (!hasPersistentState(v)) continue;
+              final id = stableNodeId(v);
+              if (id == null) return null;
+              if (shared == null) {
+                shared = id;
+              } else if (shared != id) {
+                return null;
+              }
+            }
+            return shared;
+          case Sel s:
+            final onState = hasPersistentState(s.on);
+            final offState = hasPersistentState(s.off);
+            if (onState && offState) {
+              final idOn = stableNodeId(s.on);
+              final idOff = stableNodeId(s.off);
+              return (idOn != null && idOn == idOff) ? idOn : null;
+            }
+            return onState ? stableNodeId(s.on) : (offState ? stableNodeId(s.off) : null);
           case Ref r:
             if (r.id.isNotEmpty) return r.id;
             if (_refNode[r]?.id case final nid? when nid.isNotEmpty) return nid;
@@ -21015,7 +21217,12 @@ class _FocusStateState extends State<_FocusState> {
               cur = c.named['child'];
             } else {
               final ids = _outerIds(c).toList()..sort();
-              return ids.isEmpty ? null : ids.join('|');
+              if (ids.isNotEmpty) return ids.join('|');
+              final srcIds = <String>{};
+              collectSourceIds(c, srcIds, Set<X>.identity());
+              if (srcIds.isEmpty) return null;
+              final sorted = srcIds.toList()..sort();
+              return sorted.join('|');
             }
           default:
             return null;
@@ -21029,34 +21236,72 @@ class _FocusStateState extends State<_FocusState> {
       while (cur is Ref || cur is Named) {
         cur = cur is Ref ? (cur.call ?? cur.body) : (cur as Named).inner;
       }
-      return _isParentDataWidget(cur);
+      return _isParentDataWidget(cur) || (cur is Call && cur.name == 'TableRow');
     }
 
-    X attachBoundaryKey(X w, Call keyExpr) {
+    X attachBoundaryKey(X w, String baseTag, List<String> binders) {
       switch (w) {
         case Cond c:
-          return Cond(c.test, attachBoundaryKey(c.item, keyExpr));
+          return Cond(c.test, attachBoundaryKey(c.item, baseTag, binders));
         case Pick p:
-          return Pick([for (final (bp, v) in p.runs) (bp, attachBoundaryKey(v, keyExpr))], p.tokens);
+          return Pick(
+            [for (final (bp, v) in p.runs) (bp, hasPersistentState(v) ? attachBoundaryKey(v, baseTag, binders) : v)],
+            p.tokens,
+          );
         case Sel s:
           return Sel(
             s.attr,
             s.flag,
-            attachBoundaryKey(s.on, keyExpr),
-            attachBoundaryKey(s.off, keyExpr),
+            hasPersistentState(s.on) ? attachBoundaryKey(s.on, baseTag, binders) : s.on,
+            hasPersistentState(s.off) ? attachBoundaryKey(s.off, baseTag, binders) : s.off,
             renames: s.renames,
             otherOn: s.otherOn,
           );
         case ForX f:
-          if (f.countExpr == null && f.count == null) return f;
-          final binder = f.countExpr != null ? f.binder : 'i';
-          final baseLit = keyExpr.pos.single is Lit ? (keyExpr.pos.single as Lit).code : "'k'";
-          final loopKey = Call('ValueKey', pos: [Lit('($baseLit, $binder)', k: false, hostExpr: true)], ctorConst: true);
-          return f.withParts(f.data, attachBoundaryKey(f.body, loopKey));
+          final loopBinder = loopBinderOf(f);
+          if (loopBinder == null) return f;
+          final nextBinders = binders.contains(loopBinder) ? binders : [...binders, loopBinder];
+          return f.withParts(f.data, attachBoundaryKey(f.body, baseTag, nextBinders));
+        case ListX l:
+          final usedTags = <String>{};
+          return ListX(
+            [
+              for (final it in l.items)
+                if (!hasPersistentState(it))
+                  it
+                else
+                  () {
+                    var t = keyTagFor(stableNodeId(it));
+                    if (!usedTags.add(t)) t = allocFreshTag();
+                    return attachBoundaryKey(it, t, binders);
+                  }(),
+            ],
+            flexOrder: l.flexOrder,
+          );
         case Named nm:
-          return Named(nm.name, attachBoundaryKey(nm.inner, keyExpr));
+          return Named(nm.name, attachBoundaryKey(nm.inner, baseTag, binders));
         case Call c:
+          if (c.named['key'] case final Call existingKey) {
+            if (generatedKeyBase[existingKey] case final existingBase?) {
+              final existingBinders = generatedKeyBinders[existingKey] ?? const <String>[];
+              final missing = [for (final b in binders) if (!existingBinders.contains(b)) b];
+              if (missing.isEmpty) return c;
+              final composed = makeKeyCall(existingBase, [...missing, ...existingBinders]);
+              return Call(
+                c.name,
+                pos: c.pos,
+                named: {...c.named, 'key': composed},
+                ctorConst: c.ctorConst,
+                hostCall: c.hostCall,
+              )
+                ..why = c.why
+                ..sourceNode = c.sourceNode;
+            }
+            // Preserve existing author/host/Wave-3 keys untouched.
+            return c;
+          }
           if (c.named.containsKey('key')) return c;
+          final keyExpr = makeKeyCall(baseTag, binders);
           if (keyableDirectWidgets.contains(c.name)) {
             return Call(
               c.name,
@@ -21072,29 +21317,32 @@ class _FocusStateState extends State<_FocusState> {
           return Call('KeyedSubtree', named: {'key': keyExpr, 'child': c}, ctorConst: true);
         case Ref r:
           if (r.call == null && isWrappedParentData(r)) {
-            r.body = attachBoundaryKey(r.body, keyExpr);
+            r.body = attachBoundaryKey(r.body, baseTag, binders);
             return r;
           }
-          return Call('KeyedSubtree', named: {'key': keyExpr, 'child': r}, ctorConst: true);
+          return Call('KeyedSubtree', named: {'key': makeKeyCall(baseTag, binders), 'child': r}, ctorConst: true);
         default:
-          return Call('KeyedSubtree', named: {'key': keyExpr, 'child': w}, ctorConst: true);
+          return Call('KeyedSubtree', named: {'key': makeKeyCall(baseTag, binders), 'child': w}, ctorConst: true);
       }
     }
 
     final visitedNodes = Set<X>.identity();
-    X walk(X x) {
+    X walk(X x, {List<String> directBinders = const []}) {
       if (x is! Ref && !visitedNodes.add(x)) return x;
       switch (x) {
         case Sel s:
           final nf = walk(s.flag);
-          var non = walk(s.on);
-          var noff = walk(s.off);
+          var non = walk(s.on, directBinders: directBinders);
+          var noff = walk(s.off, directBinders: directBinders);
           if (s.renames.isEmpty && hasPersistentState(non) && hasPersistentState(noff)) {
             final idOn = stableNodeId(non);
             final idOff = stableNodeId(noff);
             if (idOn == null || idOff == null || idOn != idOff) {
-              non = attachBoundaryKey(non, Call('ValueKey', pos: [const Lit("'a0'")], ctorConst: true));
-              noff = attachBoundaryKey(noff, Call('ValueKey', pos: [const Lit("'a1'")], ctorConst: true));
+              final tagOn = keyTagFor(idOn);
+              var tagOff = keyTagFor(idOff);
+              if (tagOff == tagOn) tagOff = allocFreshTag();
+              non = attachBoundaryKey(non, tagOn, directBinders);
+              noff = attachBoundaryKey(noff, tagOff, directBinders);
             }
           }
           return identical(nf, s.flag) && identical(non, s.on) && identical(noff, s.off)
@@ -21136,22 +21384,21 @@ class _FocusStateState extends State<_FocusState> {
                 }
               }
               if (needsKeys) {
-                final idToTag = <String, String>{};
-                var nextSlot = 0;
+                final usedByCondTest = <String, Set<String>>{};
                 final keyedKids = <X>[];
                 for (final item in kids) {
                   if (!hasPersistentState(item)) {
                     keyedKids.add(item);
                     continue;
                   }
-                  final nid = stableNodeId(item);
-                  final String tag;
-                  if (nid != null) {
-                    tag = idToTag[nid] ?? (idToTag[nid] = 's${nextSlot++}');
-                  } else {
-                    tag = 's${nextSlot++}';
+                  final condKey = item is Cond ? item.test : '';
+                  var tag = keyTagFor(stableNodeId(item));
+                  final seenForCond = usedByCondTest.putIfAbsent(condKey, () => <String>{});
+                  if (!seenForCond.add(tag)) {
+                    tag = allocFreshTag();
+                    seenForCond.add(tag);
                   }
-                  keyedKids.add(attachBoundaryKey(item, Call('ValueKey', pos: [Lit("'$tag'")], ctorConst: true)));
+                  keyedKids.add(attachBoundaryKey(item, tag, const []));
                 }
                 nv = ListX(keyedKids, flexOrder: nv.flexOrder);
               }
@@ -21168,7 +21415,7 @@ class _FocusStateState extends State<_FocusState> {
           var diff = false;
           final runs = <(int, X)>[];
           for (final (bp, v) in p.runs) {
-            final nv = walk(v);
+            final nv = walk(v, directBinders: directBinders);
             if (!identical(nv, v)) diff = true;
             runs.add((bp, nv));
           }
@@ -21186,31 +21433,23 @@ class _FocusStateState extends State<_FocusState> {
             }
           }
           if (statefulCount >= 2 && (anyNullId || distinctIds.length >= 2)) {
-            final idToTag = <String, String>{};
-            var nextSlot = 0;
             final keyedRuns = <(int, X)>[];
             for (final (bp, v) in runs) {
               if (!hasPersistentState(v)) {
                 keyedRuns.add((bp, v));
                 continue;
               }
-              final nid = stableNodeId(v);
-              final String tag;
-              if (nid != null) {
-                tag = idToTag[nid] ?? (idToTag[nid] = 'p${nextSlot++}');
-              } else {
-                tag = 'p${nextSlot++}';
-              }
-              keyedRuns.add((bp, attachBoundaryKey(v, Call('ValueKey', pos: [Lit("'$tag'")], ctorConst: true))));
+              final tag = keyTagFor(stableNodeId(v));
+              keyedRuns.add((bp, attachBoundaryKey(v, tag, directBinders)));
             }
             return Pick(keyedRuns, p.tokens);
           }
           return diff ? Pick(runs, p.tokens) : p;
         case Cond c:
-          final ni = walk(c.item);
+          final ni = walk(c.item, directBinders: directBinders);
           return identical(ni, c.item) ? c : Cond(c.test, ni);
         case Named nm:
-          final ni = walk(nm.inner);
+          final ni = walk(nm.inner, directBinders: directBinders);
           return identical(ni, nm.inner) ? nm : Named(nm.name, ni);
         case Fn f:
           final nb = walk(f.body);
@@ -21220,7 +21459,9 @@ class _FocusStateState extends State<_FocusState> {
           return identical(nt, t.target) ? t : Then(nt, t.suffix);
         case ForX f:
           final nd = f.data == null ? null : walk(f.data!);
-          final nb = walk(f.body);
+          final lb = loopBinderOf(f);
+          final nextBinders = (lb != null && !directBinders.contains(lb)) ? [...directBinders, lb] : directBinders;
+          final nb = walk(f.body, directBinders: nextBinders);
           return identical(nd, f.data) && identical(nb, f.body) ? f : f.withParts(nd, nb);
         case MapX m:
           var diff = false;
@@ -21244,7 +21485,7 @@ class _FocusStateState extends State<_FocusState> {
           var diff = false;
           final items = <X>[];
           for (final it in l.items) {
-            final ni = walk(it);
+            final ni = walk(it, directBinders: directBinders);
             if (!identical(ni, it)) diff = true;
             items.add(ni);
           }
@@ -21264,6 +21505,19 @@ class _FocusStateState extends State<_FocusState> {
     }
 
     _tree = walk(_tree!);
+  }
+
+  /// Runs [_keyDynamicStatefulBoundaries] on an arbitrary synthetic widget AST
+  /// (used by unit tests to exercise direct `Pick`/`Sel`/`ForX` boundaries).
+  X keyDynamicStatefulBoundariesForTest(X root) {
+    final prev = _tree;
+    _tree = root;
+    try {
+      _keyDynamicStatefulBoundaries();
+      return _tree!;
+    } finally {
+      _tree = prev;
+    }
   }
 
   /// Unifies 0-param post-state `_Def` widgets whose lowered bodies became

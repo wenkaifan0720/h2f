@@ -16,6 +16,11 @@ class SharedStyleSheet {
   bool frozen = false;
   final Set<String> _taken = {};
 
+  /// Returns whether Dart expression [expr] contains a free value reference to
+  /// identifier [name] (ignoring string literals, `.name` member accesses, and
+  /// parenthesized named-argument / record-field labels).
+  static bool exprRefsIdentifier(String expr, String name) => _StyleSheet.exprRefsIdentifier(expr, name);
+
   final Map<String, Set<String>> _featurePresetScreens = {};
   final Map<String, String> _promotedFeaturePresets = {};
 
@@ -880,32 +885,49 @@ class _StyleSheet {
 
   /// Whether [expr] contains a free value reference to [name] outside string
   /// literals, member accesses (`.name`), and Dart named-argument / record
-  /// field labels (`(name: ...)` / `, name: ...`).
+  /// field labels (`(name: ...)` / `(a: 1, name: ...)`).
   ///
-  /// Notably, ternary true arms (`cond ? name : other`) and map keys
-  /// (`{name: val}`) are preceded by `?` / `{`, NEVER `(` or `,`, so they are
-  /// always detected as free references.
-  static bool _exprRefsIdentifier(String expr, String name) {
+  /// Tracks enclosing delimiters `(`, `[`, `{` so `:` after an identifier is
+  /// only treated as a label when the innermost enclosing delimiter is `(`
+  /// (never map literal keys `{accent: 1}` / `{b: 1, accent: 2}`, nor ternary
+  /// true arms `cond ? accent : other`).
+  static bool exprRefsIdentifier(String expr, String name) {
     if (name.isEmpty || !expr.contains(name)) return false;
     bool isIdentChar(int c) =>
         (c >= 0x30 && c <= 0x39) || (c >= 0x41 && c <= 0x5A) || (c >= 0x61 && c <= 0x7A) || c == 0x5F;
     final len = expr.length;
     final nLen = name.length;
+    final delims = <int>[];
     var i = 0;
     int? quote;
+    var isRaw = false;
     while (i < len) {
       final c = expr.codeUnitAt(i);
       if (quote != null) {
-        if (c == 0x5C /* \ */ ) {
+        if (!isRaw && c == 0x5C /* \ */ ) {
           i += 2;
           continue;
         }
-        if (c == quote) quote = null;
+        if (c == quote) {
+          quote = null;
+          isRaw = false;
+        }
         i++;
         continue;
       }
       if (c == 0x27 /* ' */ || c == 0x22 /* " */ ) {
+        isRaw = i > 0 && expr.codeUnitAt(i - 1) == 0x72 /* r */ && (i == 1 || !isIdentChar(expr.codeUnitAt(i - 2)));
         quote = c;
+        i++;
+        continue;
+      }
+      if (c == 0x28 /* ( */ || c == 0x5B /* [ */ || c == 0x7B /* { */ ) {
+        delims.add(c);
+        i++;
+        continue;
+      }
+      if (c == 0x29 /* ) */ || c == 0x5D /* ] */ || c == 0x7D /* } */ ) {
+        if (delims.isNotEmpty) delims.removeLast();
         i++;
         continue;
       }
@@ -921,7 +943,9 @@ class _StyleSheet {
           while (prevIdx >= 0 && (expr.codeUnitAt(prevIdx) == 0x20 || expr.codeUnitAt(prevIdx) == 0x0A || expr.codeUnitAt(prevIdx) == 0x09)) {
             prevIdx--;
           }
+          final inParens = delims.isNotEmpty && delims.last == 0x28 /* ( */;
           final isNamedArgLabel =
+              inParens &&
               nextIdx < len &&
               expr.codeUnitAt(nextIdx) == 0x3A /* : */ &&
               prevIdx >= 0 &&
@@ -933,6 +957,8 @@ class _StyleSheet {
     }
     return false;
   }
+
+  static bool _exprRefsIdentifier(String expr, String name) => exprRefsIdentifier(expr, name);
 
   bool _isShareableConstExpr(String expr) {
     final screenTokens = _emitter.screenVars.tokensClass;
