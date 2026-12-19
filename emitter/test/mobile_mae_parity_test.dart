@@ -3941,9 +3941,9 @@ void main() {
         '<rect x="0" y="50" width="40" height="150" fill="url(#sh)"/>'
         '</svg>',
       );
-      expect(sharedCode, contains('id="sh" gradientUnits="userSpaceOnUse"'));
-      expect(sharedCode, contains('id="sh_u1" gradientUnits="userSpaceOnUse"'));
-      expect(sharedCode, contains('fill="url(#sh_u1)"'));
+      expect(sharedCode, contains('id="a" gradientUnits="userSpaceOnUse"'));
+      expect(sharedCode, contains('id="a_u1" gradientUnits="userSpaceOnUse"'));
+      expect(sharedCode, contains('fill="url(#a_u1)"'));
 
       // Square rect, axial gradient, and gradientTransform stay untouched.
       final squareCode = emitSvg(
@@ -3978,13 +3978,13 @@ void main() {
         '<rect x="0" y="50" width="40" height="50" fill="url(#other)"/>'
         '</svg>',
       );
-      expect(code, contains('id="other" gradientUnits="userSpaceOnUse"'));
-      expect(code, contains('id="other_u1" gradientUnits="userSpaceOnUse"'));
-      // Self-closing alias must remain intact and appear only once (never duplicated into cloned sibling).
-      expect(RegExp(r'id="alias"').allMatches(code).length, 1);
-      expect(code, contains('href="#base"'));
+      expect(code, contains('id="c" gradientUnits="userSpaceOnUse"'));
+      expect(code, contains('id="c_u1" gradientUnits="userSpaceOnUse"'));
+      // Self-closing alias (canonicalized to `b` referencing `a`) must remain intact and appear only once.
+      expect(RegExp(r'id="b"').allMatches(code).length, 1);
+      expect(code, contains('href="#a"'));
       // Base gradient referenced by alias stays untouched.
-      expect(code, isNot(contains('id="base" gradientUnits="userSpaceOnUse"')));
+      expect(code, isNot(contains('id="a" gradientUnits="userSpaceOnUse"')));
     });
   });
 

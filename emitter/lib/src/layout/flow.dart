@@ -1140,7 +1140,7 @@ extension _Flow on Emitter {
         !tightH &&
         !hasFixedH &&
         (parseLen(n['max-height'])?.keyword ?? 'none') == 'none' &&
-        !_clips(n) &&
+        !_scrollsOn(n, 'y') &&
         !hasGrow &&
         !hasAutoTop &&
         !hasAutoBottom &&
@@ -1233,14 +1233,14 @@ extension _Flow on Emitter {
     if (_childShares(n)) return no('an item sized by a share');
     if (_columnRtl(n)) return no('right to left');
     final okMinH = !options.referenceOnly &&
-        ((justify == 'MainAxisAlignment.start' && !hasGrow && !hasAutoTop && !hasAutoBottom && !_clips(n)) ||
+        ((justify == 'MainAxisAlignment.start' && !hasGrow && !hasAutoTop && !hasAutoBottom && !_scrollsOn(n, 'y')) ||
             (safeFlexH && (canFlexGrow || canFixedJustify)) ||
             canMinHJustify ||
             canOverflowCol);
     if (minH != null && !minH.isZero && !minH.isAuto && !okMinH) return no('a least height');
     if ((n['row-gap'] ?? '').contains('%')) return no('a percentage gap');
     final j = n['justify-content'];
-    if (canFlexGrow && j != null && !const {'normal', 'flex-start', 'start'}.contains(j)) {
+    if (canFlexGrow && _Flex._isSafe(j)) {
       return no('items justified');
     }
     final hasNegMargin = kids.any(
@@ -1587,7 +1587,8 @@ extension _Flow on Emitter {
         'mainAxisSize': (aligned || shrinkWrapH || canMinHJustify || canOverflowCol || canOverflowUnstretchedRow || inUnstretchedRowFlex)
             ? const Lit('MainAxisSize.min')
             : null,
-        'mainAxisAlignment': (justify == 'MainAxisAlignment.start' || aligned || canOverflowCol) ? null : Lit(justify),
+        'mainAxisAlignment':
+            (justify == 'MainAxisAlignment.start' || aligned || canOverflowCol || canFlexGrow) ? null : Lit(justify),
         'crossAxisAlignment': Lit(promoteColStretch ? 'CrossAxisAlignment.stretch' : align),
         'verticalDirection': reverse ? const Lit('VerticalDirection.up') : null,
         'spacing': explicitGap ? null : (gapX ?? (gap == 0 ? null : nx(gap))),

@@ -25,26 +25,59 @@ extension _Images on Emitter {
   }
 
   /// SVG 2 §8.2 and CSS Transforms 1 §§6, 7: an inline svg element is a CSS
-  /// box, and its transform and opacity apply to that box, which is lowered
-  /// as any element's. The markup keeps them in the svg's style attribute,
-  /// where the vector renderer applies them again inside the picture, about
-  /// its origin: a rotate(90deg) icon turned out of its own viewport, a
-  /// translucent icon twice as faint.
-  String _outerBoxStyle(String markup) {
-    final open = RegExp(r'''<svg\b(?:[^>"']|"[^"]*"|'[^']*')*>''').firstMatch(markup);
+  /// box, and its transform, opacity, and positioning apply to that box, which is
+  /// lowered as any element's. The markup keeps them in the svg's style
+  /// attribute, where the vector renderer either ignores them or applies them
+  /// again inside the picture, about its origin.
+  static String _outerBoxStyle(String markup) {
+    final open = RegExp(r'''<svg\b(?:[^>"']|"[^"]*"|'[^']*')*>''', caseSensitive: false).firstMatch(markup);
     if (open == null) return markup;
     final tag = open[0]!;
-    final restyled = tag.replaceFirstMapped(RegExp(r'''(\s+style\s*=\s*)(["'])(.*?)\2''', dotAll: true), (m) {
-      final kept = [
-        for (final d in m[3]!.split(';'))
-          if (d.trim().isNotEmpty && !_boxOnly.contains(d.split(':').first.trim().toLowerCase())) d.trim(),
-      ];
+    final styleRx = RegExp(r'''(\s+style\s*=\s*)(["'])(.*?)\2''', dotAll: true, caseSensitive: false);
+    if (!styleRx.hasMatch(tag)) return markup;
+    final tagNoStyle = tag.replaceFirst(styleRx, '');
+    final hasViewBox = RegExp(r'\sviewBox\s*=', caseSensitive: false).hasMatch(tagNoStyle);
+    final hasAttrW = RegExp(r'\swidth\s*=', caseSensitive: false).hasMatch(tagNoStyle);
+    final hasAttrH = RegExp(r'\sheight\s*=', caseSensitive: false).hasMatch(tagNoStyle);
+    bool isPosPx(String raw) {
+      final m = RegExp(r'^(\d+(?:\.\d+)?)(?:px)?$', caseSensitive: false).firstMatch(raw.trim());
+      if (m == null) return false;
+      final v = double.tryParse(m[1]!);
+      return v != null && v > 0;
+    }
+
+    final restyled = tag.replaceFirstMapped(styleRx, (m) {
+      final kept = <String>[];
+      for (final d in m[3]!.split(';')) {
+        final trimmed = d.trim();
+        if (trimmed.isEmpty) continue;
+        final colon = trimmed.indexOf(':');
+        final prop = (colon < 0 ? trimmed : trimmed.substring(0, colon)).trim().toLowerCase();
+        final val = colon < 0 ? '' : trimmed.substring(colon + 1).trim();
+        if (_boxOnly.contains(prop)) continue;
+        if (prop == 'width' && (hasViewBox || hasAttrW || !isPosPx(val))) continue;
+        if (prop == 'height' && (hasViewBox || hasAttrH || !isPosPx(val))) continue;
+        kept.add(trimmed);
+      }
       return kept.isEmpty ? '' : '${m[1]}${m[2]}${kept.join(';')}${m[2]}';
     });
     return restyled == tag ? markup : markup.replaceRange(open.start, open.end, restyled);
   }
 
-  static const _boxOnly = {'transform', 'transform-origin', 'transform-box', 'translate', 'rotate', 'scale', 'opacity'};
+  static const _boxOnly = {
+    'transform',
+    'transform-origin',
+    'transform-box',
+    'translate',
+    'rotate',
+    'scale',
+    'opacity',
+    'position',
+    'top',
+    'right',
+    'left',
+    'bottom',
+  };
 
   static final _svgNonRenderBlocks = RegExp(
     r'<!--[\s\S]*?-->|<defs\b[^>]*>[\s\S]*?</defs>|<symbol\b[^>]*>[\s\S]*?</symbol>|<title\b[^>]*>[\s\S]*?</title>|<desc\b[^>]*>[\s\S]*?</desc>|<style\b[^>]*>[\s\S]*?</style>',
@@ -54,15 +87,11 @@ extension _Images on Emitter {
     r'<(?:path|rect|circle|ellipse|line|polyline|polygon|text|image|use|foreignObject)\b',
     caseSensitive: false,
   );
-  static final _svgIgnoredAttrs = RegExp(
-    r'''\s+(?:class|role|focusable|aria-[a-z0-9-]+|data-[a-z0-9-]+|xmlns:xlink)\s*=\s*(?:"[^"]*"|'[^']*')''',
-    caseSensitive: false,
-  );
   static final _svgMetadataBlocks = RegExp(
     r'<!--[\s\S]*?-->|<(title|desc|metadata)\b[^>]*>[\s\S]*?</\1>',
     caseSensitive: false,
   );
-  static final _svgTextBlocks = RegExp(r'<text\b[^>]*>[\s\S]*?</text>', caseSensitive: false);
+  static final _svgProtectedWsBlocks = RegExp(r'<(text|style)\b[^>]*>[\s\S]*?</\1>', caseSensitive: false);
   static final _svgIdRef = RegExp(r'''url\(\s*#([^)\s"']+)|(?:xlink:)?href\s*=\s*["']#([^"']+)["']''', caseSensitive: false);
   static final _svgIdAttr = RegExp(r'''\s+id\s*=\s*(?:"([^"]*)"|'([^']*)')''', caseSensitive: false);
   static final _svgRgbColor = RegExp(
@@ -92,31 +121,230 @@ extension _Images on Emitter {
     return '#$rh$gh$bh';
   }
 
-  /// Losslessly strips metadata, unused IDs, ignored attributes, redundant SVG
-  /// 1.1 defaults (when not overridden on an enclosing `<svg>`/`<g>`), verbose
-  /// `rgb(...)` literals, and inter-tag whitespace ignored by `flutter_svg`,
-  /// while preserving `<text>` content verbatim.
-  static final _svgContainerTagRx = RegExp(r'<(?:svg|g)\b[^>]*>', caseSensitive: false);
-  static final _svgAnyTagRx = RegExp(r'<[^>]+>');
-  static final _svgMultiWsRx = RegExp(r'\s{2,}');
-  static final _svgCloseSpaceRx = RegExp(r'\s+(/?>)');
+  /// Losslessly strips metadata, unused IDs, ignored attributes, IEEE-754 float
+  /// tails, redundant SVG 1.1 defaults and inherited presentation attributes
+  /// along the `<svg>`/`<g>` ancestor stack, verbose `rgb(...)` literals, and
+  /// inter-tag whitespace ignored by `flutter_svg`, while preserving `<text>`
+  /// content verbatim and canonicalizing internal `<defs>` IDs for dedup.
   static final _svgBetweenTagsRx = RegExp(r'>\s+<');
-  static final _svgDefaultAttrs = <(RegExp, RegExp)>[
-    (RegExp(r'\bstroke\s*=', caseSensitive: false), RegExp(r'''\s+stroke\s*=\s*(?:"none"|'none')''', caseSensitive: false)),
-    (RegExp(r'\bstroke-width\s*=', caseSensitive: false), RegExp(r'''\s+stroke-width\s*=\s*(?:"1(?:px)?"|'1(?:px)?')''', caseSensitive: false)),
-    (RegExp(r'\bstroke-linecap\s*=', caseSensitive: false), RegExp(r'''\s+stroke-linecap\s*=\s*(?:"butt"|'butt')''', caseSensitive: false)),
-    (RegExp(r'\bstroke-linejoin\s*=', caseSensitive: false), RegExp(r'''\s+stroke-linejoin\s*=\s*(?:"miter"|'miter')''', caseSensitive: false)),
-    (RegExp(r'\bstroke-miterlimit\s*=', caseSensitive: false), RegExp(r'''\s+stroke-miterlimit\s*=\s*(?:"4"|'4')''', caseSensitive: false)),
-    (RegExp(r'\bstroke-dasharray\s*=', caseSensitive: false), RegExp(r'''\s+stroke-dasharray\s*=\s*(?:"none"|'none')''', caseSensitive: false)),
-    (RegExp(r'\bstroke-opacity\s*=', caseSensitive: false), RegExp(r'''\s+stroke-opacity\s*=\s*(?:"1(?:\.0+)?"|'1(?:\.0+)?')''', caseSensitive: false)),
-    (RegExp(r'\bfill-opacity\s*=', caseSensitive: false), RegExp(r'''\s+fill-opacity\s*=\s*(?:"1(?:\.0+)?"|'1(?:\.0+)?')''', caseSensitive: false)),
-    (RegExp(r'\bfill-rule\s*=', caseSensitive: false), RegExp(r'''\s+fill-rule\s*=\s*(?:"nonzero"|'nonzero')''', caseSensitive: false)),
-    (RegExp(r'\bdominant-baseline\s*=', caseSensitive: false), RegExp(r'''\s+dominant-baseline\s*=\s*(?:"auto"|'auto')''', caseSensitive: false)),
-    (RegExp(r'\bfont-style\s*=', caseSensitive: false), RegExp(r'''\s+font-style\s*=\s*(?:"normal"|'normal')''', caseSensitive: false)),
-    (RegExp(r'\bopacity\s*=', caseSensitive: false), RegExp(r'''\s+opacity\s*=\s*(?:"1(?:\.0+)?"|'1(?:\.0+)?')''', caseSensitive: false)),
-  ];
+  static final _svgTagOrDirectiveRx = RegExp(
+    r'''<!--[\s\S]*?-->|<!\[CDATA\[[\s\S]*?\]\]>|<(?:!|\?)[^>]*>|</?[a-zA-Z][\w:.-]*(?:[^>"']|"[^"]*"|'[^']*')*>''',
+  );
+  static final _svgLongFloatRx = RegExp(r'\d+\.\d{6,}');
+  static final _svgUrlIdRefRx = RegExp(r'''url\(\s*#([^)\s"']+)\s*\)''', caseSensitive: false);
+  static const _svgIgnoredAttrNames = {'class', 'role', 'focusable', 'layer-name', 'xmlns:xlink'};
+  static const _svgNoFloatAttrs = {'id', 'href', 'xlink:href', 'xmlns', 'font-family'};
+  static const _svgPaintServerContainerTags = {
+    'defs',
+    'symbol',
+    'pattern',
+    'mask',
+    'clippath',
+    'lineargradient',
+    'radialgradient',
+    'filter',
+    'marker',
+  };
+  static const _svgInheritedAttrs = <String>{
+    'fill',
+    'stroke',
+    'stroke-width',
+    'stroke-linecap',
+    'stroke-linejoin',
+    'stroke-miterlimit',
+    'stroke-dasharray',
+    'stroke-opacity',
+    'fill-opacity',
+    'fill-rule',
+    'dominant-baseline',
+    'font-family',
+    'font-size',
+    'font-weight',
+    'font-style',
+    'letter-spacing',
+  };
+  static const _svgRootDefaultEnv = <String, String>{
+    'stroke': 'none',
+    'stroke-width': '1',
+    'stroke-linecap': 'butt',
+    'stroke-linejoin': 'miter',
+    'stroke-miterlimit': '4',
+    'stroke-dasharray': 'none',
+    'stroke-opacity': '1',
+    'fill-opacity': '1',
+    'fill-rule': 'nonzero',
+    'dominant-baseline': 'auto',
+    'font-style': 'normal',
+    'font-weight': '400',
+    'letter-spacing': 'normal',
+  };
   static final _minifySvgCache = <String, String>{};
   static const _minifySvgCacheMax = 4000;
+
+  static bool _isIgnoredSvgAttr(String nameLower) =>
+      _svgIgnoredAttrNames.contains(nameLower) ||
+      nameLower.startsWith('aria-') ||
+      nameLower.startsWith('data-');
+
+  /// Rounds IEEE-754 precision artifacts (`\d+\.\d{6,}` -> 4 decimals trimmed),
+  /// leaving scientific notation, tiny non-zero numbers `< 1e-3`, and SVG path
+  /// implicit-decimal adjacency (`.5`) intact.
+  static String _roundSvgFloats(String val) {
+    if (!val.contains('.')) return val;
+    return val.replaceAllMapped(_svgLongFloatRx, (m) {
+      if (m.end < val.length) {
+        final next = val.codeUnitAt(m.end);
+        if (next == 0x65 || next == 0x45) return m[0]!; // scientific notation e/E
+      }
+      final v = double.tryParse(m[0]!);
+      if (v == null || !v.isFinite || (v > 0 && v < 1e-3)) return m[0]!;
+      var s = v.toStringAsFixed(4).replaceFirst(RegExp(r'0+$'), '').replaceFirst(RegExp(r'\.$'), '');
+      if (s.isEmpty) s = '0';
+      if (!s.contains('.') && m.end < val.length && val.codeUnitAt(m.end) == 0x2E) {
+        return '$s ';
+      }
+      return s;
+    });
+  }
+
+  static String? _normSvgNum(String raw, {bool allowPx = false}) {
+    var s = raw.trim().toLowerCase();
+    if (s.isEmpty || s.endsWith('%') || s.endsWith('em') || s.endsWith('rem')) return null;
+    if (allowPx && s.endsWith('px')) s = s.substring(0, s.length - 2).trim();
+    final v = double.tryParse(s);
+    if (v == null || !v.isFinite) return null;
+    if (v == 0) return '0';
+    final rounded = v.roundToDouble();
+    if ((v - rounded).abs() < 1e-9) return rounded.toInt().toString();
+    return v.toStringAsFixed(6).replaceFirst(RegExp(r'0+$'), '').replaceFirst(RegExp(r'\.$'), '');
+  }
+
+  static String? _normSvgColor(String raw) {
+    final s = raw.trim().toLowerCase();
+    if (s.isEmpty || s.startsWith('url(')) return null;
+    if (s == 'black') return '#000';
+    if (s == 'white') return '#fff';
+    if (s.length == 7 &&
+        s.codeUnitAt(0) == 0x23 &&
+        s[1] == s[2] &&
+        s[3] == s[4] &&
+        s[5] == s[6] &&
+        RegExp(r'^#[0-9a-f]{6}$').hasMatch(s)) {
+      return '#${s[1]}${s[3]}${s[5]}';
+    }
+    return s;
+  }
+
+  static String? _normSvgAttrVal(String nameLower, String raw) {
+    final trimmed = raw.trim();
+    if (trimmed.isEmpty) return null;
+    final low = trimmed.toLowerCase();
+    if (low == 'inherit' || low == 'initial' || low == 'unset' || low.contains('var(')) return null;
+    return switch (nameLower) {
+      'fill' || 'stroke' => _normSvgColor(trimmed),
+      'stroke-width' || 'font-size' => _normSvgNum(trimmed, allowPx: true),
+      'stroke-miterlimit' || 'stroke-opacity' || 'fill-opacity' || 'opacity' => _normSvgNum(trimmed),
+      'font-weight' => switch (low) {
+        'normal' => '400',
+        'bold' => '700',
+        _ => _normSvgNum(trimmed) ?? low,
+      },
+      'font-family' => trimmed.replaceAll(RegExp(r'''^["']|["']$'''), '').trim(),
+      _ => low,
+    };
+  }
+
+  /// Renames internal referenced `id="..."` / `url(#...)` / `href="#..."` in
+  /// encounter order to short valid XML NCName sequential IDs (`a`, `b`, ...),
+  /// deduplicating otherwise-identical SVGs with different HTML ID prefixes.
+  static String _canonicalizeSvgIds(String markup) {
+    final refIds = <String>{
+      for (final m in _svgIdRef.allMatches(markup)) (m[1] ?? m[2])!,
+    };
+    if (refIds.isEmpty) return markup;
+
+    final definedIds = <String>[];
+    final definedSet = <String>{};
+    for (final m in _svgIdAttr.allMatches(markup)) {
+      final id = (m[1] ?? m[2])!;
+      if (id.isNotEmpty && definedSet.add(id)) definedIds.add(id);
+    }
+    if (definedIds.isEmpty) return markup;
+
+    final reserved = <String>{
+      ...refIds.difference(definedSet),
+      ...definedSet.difference(refIds),
+    };
+    String shortId(int idx) {
+      var v = idx;
+      final chars = <int>[];
+      while (true) {
+        chars.add(97 + (v % 26));
+        v = v ~/ 26 - 1;
+        if (v < 0) break;
+      }
+      return String.fromCharCodes(chars.reversed);
+    }
+
+    final mapping = <String, String>{};
+    var nextIdx = 0;
+    for (final id in definedIds) {
+      if (!refIds.contains(id)) continue;
+      String cand;
+      do {
+        cand = shortId(nextIdx++);
+      } while (reserved.contains(cand));
+      mapping[id] = cand;
+    }
+    if (mapping.isEmpty) return markup;
+
+    return markup.replaceAllMapped(_svgTagOrDirectiveRx, (tm) {
+      final token = tm[0]!;
+      if (token.startsWith('</') || token.startsWith('<!') || token.startsWith('<?')) return token;
+      final nameMatch = RegExp(r'^<([a-zA-Z][\w:.-]*)').firstMatch(token);
+      if (nameMatch == null) return token;
+      final isSelfClosing = token.endsWith('/>');
+      final attrPart = token.substring(nameMatch.end, token.length - (isSelfClosing ? 2 : 1));
+      if (!attrPart.contains('id') && !attrPart.contains('#')) return token;
+      var changed = false;
+      final newAttrs = attrPart.replaceAllMapped(_svgAttrRe, (am) {
+        final name = am[1]!;
+        final lower = name.toLowerCase();
+        final q = am[2]!;
+        final val = am[3]!;
+        if (lower == 'id') {
+          final mapped = mapping[val];
+          if (mapped != null && mapped != val) {
+            changed = true;
+            return ' $name=$q$mapped$q';
+          }
+          return am[0]!;
+        }
+        if ((lower == 'href' || lower == 'xlink:href') && val.startsWith('#')) {
+          final target = val.substring(1);
+          final mapped = mapping[target];
+          if (mapped != null && mapped != target) {
+            changed = true;
+            return ' $name=$q#$mapped$q';
+          }
+          return am[0]!;
+        }
+        if (val.contains('url(') && val.contains('#')) {
+          final replaced = val.replaceAllMapped(_svgUrlIdRefRx, (um) {
+            final mapped = mapping[um[1]!];
+            return mapped == null ? um[0]! : 'url(#$mapped)';
+          });
+          if (replaced != val) {
+            changed = true;
+            return ' $name=$q$replaced$q';
+          }
+        }
+        return am[0]!;
+      });
+      if (!changed) return token;
+      return '<${nameMatch[1]}$newAttrs${isSelfClosing ? '/>' : '>'}';
+    });
+  }
 
   static String _minifySvg(String markup) {
     final cached = _minifySvgCache[markup];
@@ -128,51 +356,146 @@ extension _Images on Emitter {
   }
 
   static String _minifySvgUncached(String markup) {
-    var out = markup.replaceAll(_svgMetadataBlocks, '');
+    var out = _outerBoxStyle(markup.replaceAll(_svgMetadataBlocks, ''));
+    final protectedBlocks = <String>[];
+    out = out.replaceAllMapped(_svgProtectedWsBlocks, (m) {
+      final idx = protectedBlocks.length;
+      protectedBlocks.add(m[0]!);
+      return '\u0000P$idx\u0000';
+    });
+    out = out.replaceAll(_svgBetweenTagsRx, '><').trim();
+    for (var i = 0; i < protectedBlocks.length; i++) {
+      out = out.replaceFirst('\u0000P$i\u0000', protectedBlocks[i]);
+    }
+
+    final hasStyleTag = RegExp(r'<style\b', caseSensitive: false).hasMatch(out);
     final refIds = <String>{
       for (final m in _svgIdRef.allMatches(out)) (m[1] ?? m[2])!,
     };
-    // Detect which presentation attrs are ever set on container tags (<svg>, <g>)
-    // so we only strip SVG 1.1 spec defaults when no ancestor overrides them.
-    final containerTags = [
-      for (final m in _svgContainerTagRx.allMatches(out)) m[0]!,
-    ].join(' ');
-    final defaultAttrPatterns = <RegExp>[
-      for (final (checkRx, stripRx) in _svgDefaultAttrs)
-        if (!checkRx.hasMatch(containerTags)) stripRx,
-    ];
-    String stripDefaults(String tag) {
-      var res = tag;
-      for (final rx in defaultAttrPatterns) {
-        res = res.replaceAll(rx, '');
-      }
-      return res;
-    }
 
-    final textBlocks = <String>[];
-    out = out.replaceAllMapped(_svgTextBlocks, (m) {
-      var block = m[0]!;
-      // Minify only opening tag attributes inside <text>/<tspan>, never text content.
-      block = block.replaceAllMapped(_svgAnyTagRx, (tm) {
-        var tag = stripDefaults(tm[0]!.replaceAll(_svgIgnoredAttrs, '').replaceAllMapped(_svgRgbColor, _rgbToHex));
-        tag = tag.replaceAllMapped(_svgIdAttr, (im) => refIds.contains(im[1] ?? im[2]) ? im[0]! : '');
-        return tag.replaceAll(_svgMultiWsRx, ' ').replaceAll(_svgCloseSpaceRx, r'$1');
-      });
-      final idx = textBlocks.length;
-      textBlocks.add(block);
-      return '\u0000T$idx\u0000';
+    final tagStack = <({String tag, Map<String, String> env, bool paintServer})>[];
+    var paintServerDepth = 0;
+
+    out = out.replaceAllMapped(_svgTagOrDirectiveRx, (tm) {
+      final token = tm[0]!;
+      if (token.startsWith('<!--') || token.startsWith('<![CDATA[') || token.startsWith('<!') || token.startsWith('<?')) {
+        return token;
+      }
+      if (token.startsWith('</')) {
+        final closeMatch = RegExp(r'^</([a-zA-Z][\w:.-]*)').firstMatch(token);
+        if (closeMatch == null) return token;
+        final closeName = closeMatch[1]!;
+        final closeLower = closeName.toLowerCase();
+        for (var i = tagStack.length - 1; i >= 0; i--) {
+          if (tagStack[i].tag == closeLower) {
+            for (var j = tagStack.length - 1; j >= i; j--) {
+              if (tagStack.removeLast().paintServer) paintServerDepth--;
+            }
+            break;
+          }
+        }
+        return '</$closeName>';
+      }
+
+      final nameMatch = RegExp(r'^<([a-zA-Z][\w:.-]*)').firstMatch(token);
+      if (nameMatch == null) return token;
+      final tagName = nameMatch[1]!;
+      final tagLower = tagName.toLowerCase();
+      final isSelfClosing = token.endsWith('/>');
+      final attrPart = token.substring(nameMatch.end, token.length - (isSelfClosing ? 2 : 1));
+      final entersPaintServer = _svgPaintServerContainerTags.contains(tagLower);
+      final inPaintServer = paintServerDepth > 0 || entersPaintServer;
+      final parentEnv = tagStack.isEmpty ? _svgRootDefaultEnv : tagStack.last.env;
+      final nextEnv = !isSelfClosing && !inPaintServer && !hasStyleTag ? Map<String, String>.from(parentEnv) : null;
+
+      // Parse attributes and apply lossless per-attribute cleanup first.
+      final attrs = <({String name, String lower, String q, String val})>[];
+      final ownStyleKeys = <String>{};
+      var triggersSaveLayer = false;
+      for (final am in _svgAttrRe.allMatches(attrPart)) {
+        final name = am[1]!;
+        final lower = name.toLowerCase();
+        final q = am[2]!;
+        var val = am[3]!;
+        if (_isIgnoredSvgAttr(lower)) continue;
+        if (lower == 'id' && !refIds.contains(val)) continue;
+        if (!_svgNoFloatAttrs.contains(lower)) {
+          val = val.replaceAllMapped(_svgRgbColor, _rgbToHex);
+          val = _roundSvgFloats(val);
+        }
+        if (lower == 'style') {
+          for (final d in val.split(';')) {
+            final colon = d.indexOf(':');
+            if (colon <= 0) continue;
+            final sk = d.substring(0, colon).trim().toLowerCase();
+            final sv = d.substring(colon + 1).trim();
+            ownStyleKeys.add(sk);
+            if (sk == 'opacity' && _normSvgNum(sv) != '1') triggersSaveLayer = true;
+            if (sk == 'filter' || sk == 'mask' || sk == 'mix-blend-mode') triggersSaveLayer = true;
+            if (nextEnv != null && _svgInheritedAttrs.contains(sk)) {
+              final norm = _normSvgAttrVal(sk, sv);
+              if (norm != null) {
+                nextEnv[sk] = norm;
+              } else {
+                nextEnv.remove(sk);
+              }
+            }
+          }
+        } else if (lower == 'opacity') {
+          if (_normSvgNum(val) != '1') triggersSaveLayer = true;
+        } else if (lower == 'filter' || lower == 'mask') {
+          triggersSaveLayer = true;
+        }
+        attrs.add((name: name, lower: lower, q: q, val: val));
+      }
+
+      final kept = StringBuffer();
+      for (final a in attrs) {
+        if (!hasStyleTag && !inPaintServer) {
+          if (a.lower == 'opacity' && !ownStyleKeys.contains('opacity') && _normSvgNum(a.val) == '1') {
+            continue;
+          }
+          if (_svgInheritedAttrs.contains(a.lower) && !ownStyleKeys.contains(a.lower)) {
+            final norm = _normSvgAttrVal(a.lower, a.val);
+            final inherited = parentEnv[a.lower];
+            if (norm != null && inherited != null && norm == inherited) {
+              continue;
+            }
+            if (nextEnv != null) {
+              if (norm != null) {
+                nextEnv[a.lower] = norm;
+              } else {
+                nextEnv.remove(a.lower);
+              }
+            }
+          }
+        }
+        kept
+          ..write(' ')
+          ..write(a.name)
+          ..write('=')
+          ..write(a.q)
+          ..write(a.val)
+          ..write(a.q);
+      }
+
+      if (nextEnv != null && triggersSaveLayer) {
+        // `vector_graphics_compiler`'s `forSaveLayer()` clears group fill/stroke
+        // opacity when emitting a saveLayer, so never inherit them across it.
+        nextEnv.remove('fill-opacity');
+        nextEnv.remove('stroke-opacity');
+      }
+
+      if (!isSelfClosing) {
+        tagStack.add((tag: tagLower, env: nextEnv ?? parentEnv, paintServer: entersPaintServer));
+        if (entersPaintServer) paintServerDepth++;
+      }
+
+      return '<$tagName$kept${isSelfClosing ? '/>' : '>'}';
     });
-    out = out.replaceAll(_svgIgnoredAttrs, '');
-    out = out.replaceAllMapped(_svgIdAttr, (m) => refIds.contains(m[1] ?? m[2]) ? m[0]! : '');
-    out = out.replaceAllMapped(_svgRgbColor, _rgbToHex);
-    out = out.replaceAll(_svgBetweenTagsRx, '><').trim();
-    out = out.replaceAllMapped(_svgAnyTagRx, (m) {
-      return stripDefaults(m[0]!).replaceAll(_svgMultiWsRx, ' ').replaceAll(_svgCloseSpaceRx, r'$1');
-    });
+
     out = out.replaceAllMapped(_svgEmptyClose, (m) => '<${m[1]}${m[2]}/>');
-    for (var i = 0; i < textBlocks.length; i++) {
-      out = out.replaceFirst('\u0000T$i\u0000', textBlocks[i]);
-    }
+    if (!hasStyleTag) out = _canonicalizeSvgIds(out);
     return out;
   }
 
@@ -1751,21 +2074,30 @@ extension _ResponsiveSvg on Emitter {
       _assetsOf(source).glyphs[markup] = source.active.contains('scheme:dark');
     }
 
-    final dartTpl = StringBuffer("'");
+    final dartTplBuf = StringBuffer();
     for (final p in pieces) {
       if (p.isExpr) {
-        dartTpl.write(p.text);
+        dartTplBuf.write(p.text);
       } else {
-        dartTpl.write(_escapeDartTemplateLiteral(p.text));
+        dartTplBuf.write(_escapeDartTemplateLiteral(p.text));
       }
     }
-    dartTpl.write("'");
+    final rawTplBody = dartTplBuf.toString();
+    final looped = !options.referenceOnly
+        ? _StyleSheet._factorSvgLoops(
+            rawTplBody,
+            isDartTemplate: true,
+            allowSvgNumHelper: false,
+            reservedBinders: const {'w', 'h', 'context', 'box'},
+          )
+        : null;
+    final tplLiteral = looped?.expr ?? "'$rawTplBody'";
 
     final hasAlt = !options.referenceOnly && img != null && img.attrs.containsKey('alt');
     final altText = hasAlt ? img.attrs['alt']!.replaceAll(RegExp(r'\s+'), ' ').trim() : '';
     final svgCall = Call(
       'SvgPicture.string',
-      pos: [Lit(dartTpl.toString(), k: false)],
+      pos: [Lit(tplLiteral, k: false)],
       named: {
         'width': const Lit('w', k: false),
         'height': const Lit('h', k: false),

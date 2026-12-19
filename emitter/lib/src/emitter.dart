@@ -1208,8 +1208,22 @@ class Emitter {
             autoSplitModular);
     final entryRelPath = paths.screenEntry(stem, fileName, splitIntoDir: splitIntoDir);
     final stylesRelPath = paths.screenStyles(stem, stylesFileName, splitIntoDir: splitIntoDir);
-    final rawStylesCode = sheet?.renderFile(paths: paths, fromFile: stylesRelPath);
     final allParts = [...sizeLocals, ...hoistedWithSize, body, ...defs, ...animDefs, ..._pureStateDecls, ...dataDecls];
+    final constRequiredSvgs = sheet == null
+        ? const <String>{}
+        : _StyleSheet._findConstReferencedIds(
+            allParts,
+            {
+              for (final e in _svgs.entries)
+                if (sheet._usedSvgs.contains(e.value)) sheet._svgAliases[e.value]!,
+            },
+            qualifierPrefix: 'styles.',
+          );
+    final rawStylesCode = sheet?.renderFile(
+      paths: paths,
+      fromFile: stylesRelPath,
+      constRequiredSvgs: constRequiredSvgs,
+    );
     final hasStyles =
         rawStylesCode != null &&
         (_motion.isNotEmpty || _anims.isNotEmpty || screenVars.hasUsed || allParts.any((s) => s.contains('styles.')));
@@ -1511,6 +1525,14 @@ class Emitter {
               if (allParts.any((s) => s.contains(e.value))) (e.value, e.key),
           ],
           _libraryReservedNames(),
+          constRequired: _StyleSheet._findConstReferencedIds(
+            allParts,
+            {
+              for (final e in _svgs.entries)
+                if (allParts.any((s) => s.contains(e.value))) e.value,
+            },
+          ),
+          allowLoops: !options.referenceOnly,
         )) ...['', d],
         for (final e in _images.entries) ...['', "final ${e.value} = base64Decode('${e.key}');"],
         if (_motion.isNotEmpty) ...[
@@ -10171,7 +10193,7 @@ class Emitter {
           final pe = _staticEdgeInsets(c.named['padding']);
           if (pe != null && _sameQuad(pe, (0.0, 0.0, 0.0, 0.0))) return child;
         }
-      case 'SizedBox':
+      case 'SizedBox' || 'FlexCell' || 'TrackCell':
         if (c.named.keys.every((k) => k == 'child')) return child;
       case 'IntrinsicWidth' || 'IntrinsicHeight':
         if (c.named.keys.every((k) => k == 'child') &&

@@ -179,7 +179,11 @@ void main() {
         final res = await Process.run(Platform.resolvedExecutable, ['run', harness.path]);
         expect(res.exitCode, 0, reason: 'Failed to run const SVG harness:\n${res.stderr}');
         final runtimeLines = res.stdout.toString().trim().split('\n');
-        expect(runtimeLines, [svgA, svgB, svgC]);
+        expect(runtimeLines, [
+          makeShoeSvg('0 0 240 160', 'a', '#3B82F6'),
+          makeShoeSvg('0 0 120 80', 'a', '#EF4444'),
+          makeShoeSvg('10 10 240 160', 'a', '#10B981'),
+        ]);
       } finally {
         if (tmp.existsSync()) tmp.deleteSync(recursive: true);
       }

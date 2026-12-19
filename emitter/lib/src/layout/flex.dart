@@ -867,19 +867,23 @@ extension _Flex on Emitter {
       if (m.keyword != null || m.share != null || m.px < 0) return null;
     }
 
+    final w = parseLen(k['width']);
     final maxW = parseLen(k['max-width']), minW = parseLen(k['min-width']);
     final h = parseLen(k['height']), maxH = parseLen(k['max-height']), minH = parseLen(k['min-height']);
     final fullW = _isFullWidthShare(k);
+    final autoW = w == null || w.isAuto;
     final basis = parseLen(k['flex-basis']);
     if (basis != null && !basis.isAuto) return null;
     final grow = _num(k['flex-grow']) ?? 0;
     if (!row && grow > 0) return null;
-    // Only lower genuine fill-width single-child centering/aligning shells
-    // (`width: 100%` + optional `max-width`, e.g. centered page/card shells).
+    // Lower fill-width shells (`width: 100%` + optional `max-width`) and
+    // auto-width single items (`width: auto`, `flex-grow: 0`, e.g. a single
+    // button/badge aligned inside a flex bar) directly to `Align`/`Center`.
     // Items with an explicit pixel `width` can overflow narrower viewports in
     // CSS Flexbox rather than clamping to `Align`'s parent width, so leave them
     // to `FlexLine`.
-    if (!fullW) return null;
+    if (!fullW && !(autoW && grow == 0)) return null;
+    if (!fullW && (_scrolls(k) || (maxW != null && maxW.keyword != 'none'))) return null;
     final fullH = _isFullHeightShare(k);
     if (fullW &&
         fullH &&
@@ -904,7 +908,7 @@ extension _Flex on Emitter {
     if (crossEff == 'CrossAxisAlignment.baseline') return null;
 
     final knownW = inner.tightW || _widthFromAbove(n, forLayout: true);
-    if (!knownW) return null;
+    if (!knownW && (row || fullW)) return null;
 
     String? axisAlign(String a) => switch (a) {
       'MainAxisAlignment.start' || 'CrossAxisAlignment.start' => 'start',
@@ -927,11 +931,12 @@ extension _Flex on Emitter {
 
     final hPos = hRaw == 'stretch' ? 'start' : hRaw;
     final vPos = vRaw == 'stretch' ? 'start' : vRaw;
-    // Without a stated/min height on `n`, an unconstrained Flutter `Align` would
-    // expand to fill finite `maxHeight` from an ancestor rather than shrink-wrapping
-    // vertically as CSS auto-height flex containers do.
-    if (!nHasH && vPos != 'start') return null;
-    final alignment = switch ((vPos, hPos)) {
+    // Without a stated/min height on `n`, a single-child flex container sizes
+    // tightly to its child vertically (`heightFactor: 1`), so `vPos` collapses
+    // to `'start'` for auto-width items; keep the existing guard for fullW.
+    if (!nHasH && fullW && vPos != 'start') return null;
+    final effVPos = nHasH ? vPos : 'start';
+    final alignment = switch ((effVPos, hPos)) {
       ('start', 'start') => 'Alignment.topLeft',
       ('start', 'center') => 'Alignment.topCenter',
       ('start', 'end') => 'Alignment.topRight',
@@ -945,15 +950,33 @@ extension _Flex on Emitter {
     };
 
     final hasCapW = maxW != null && maxW.isFixed;
-    final childTightW = !hasCapW && alignment == 'Alignment.topLeft';
-    X child = _box(
-      k,
-      Ctx(
-        Parent.column,
-        tightW: childTightW,
-        fillW: !childTightW,
-      ),
-    );
+    final stretchAutoW = !fullW && !row && hRaw == 'stretch';
+    final childTightW = (fullW || stretchAutoW) && !hasCapW && alignment == 'Alignment.topLeft';
+    X child;
+    if (fullW || stretchAutoW) {
+      child = _box(
+        k,
+        Ctx(
+          Parent.column,
+          tightW: childTightW,
+          fillW: !childTightW,
+        ),
+      );
+    } else {
+      child = _box(k, row ? const Ctx(Parent.row) : const Ctx(Parent.column, tightW: true));
+      if (!_contentWide(child)) {
+        if (_needsTrueMinIntrinsicWidth(n)) return null;
+        final fitsNarrow = _shortRigid(k) ||
+            _unbreakable(k) ||
+            (() {
+              final ancW = _ancestorRoomW(n, allowRootFloor: true, bandFloor: true);
+              final estW = _estNaturalNodeW(k);
+              return ancW != null && estW != null && estW + (_padding(n) + _border(n)).h + 8 <= ancW;
+            })();
+        if (!fitsNarrow) return null;
+        child = Call('IntrinsicWidth', named: {'child': child});
+      }
+    }
     final m = _marginEdges(k);
     if (!m.isZero) {
       child = Call('Padding', named: {'padding': _insets(m, prop: 'margin', of: k), 'child': child});
@@ -965,7 +988,7 @@ extension _Flex on Emitter {
       'Align',
       named: {
         'alignment': Lit(alignment),
-        if (!inner.tightW) 'widthFactor': nx(1),
+        if (!inner.tightW && (!knownW || !row)) 'widthFactor': nx(1),
         if (!nHasH) 'heightFactor': nx(1),
         'child': child,
       },
@@ -1566,7 +1589,7 @@ extension _Flex on Emitter {
         (_bb(n, 'width', horizontal: true)?.isAuto ?? true) &&
         (n['max-width'] ?? 'none') == 'none' &&
         !gapViewport &&
-        _estimatedRigidFit(n, kids, gap, maxLimit: _display(n) == 'inline-flex' ? 320.0 : 240.0);
+        _estimatedRigidFit(n, kids, gap, maxLimit: _display(n) == 'inline-flex' ? 320.0 : 240.0, ahemSafe: true);
     final fitRigidChild = !options.referenceOnly &&
         !knownW &&
         !hasGrowKid &&
@@ -1580,7 +1603,7 @@ extension _Flex on Emitter {
         !horizScroll &&
         !inlineFlexNatural &&
         !fitRigidChild &&
-        (options.referenceOnly || knownW || inTableCell || gapViewport || !_estimatedRigidFit(n, kids, gap)) &&
+        (options.referenceOnly || knownW || inTableCell || gapViewport || !_estimatedRigidFit(n, kids, gap, ahemSafe: true)) &&
         !_atMaxContent(n);
     final t = n.text ?? _inheritedText(n);
     final ws = t['white-space'] ?? 'normal';
@@ -1650,6 +1673,7 @@ extension _Flex on Emitter {
               gap,
               maxLimit:
                   ancRoom - (_padding(n) + _border(n)).h - gap * (items.length - nonGrowItems.length) - (hasGrow ? 16 : 4),
+              ahemSafe: true,
             );
         for (final i in shrinkIdx) {
           if ((isShort(items[i]) && (!explicitShrink(items[i]) || roomFitsAll)) ||
@@ -1674,7 +1698,7 @@ extension _Flex on Emitter {
         final noEllipsisShrink = shrinkIdx.every((i) => !(items[i] is Node && (items[i] as Node)['text-overflow'] == 'ellipsis'));
         if (singleFixed ||
             (fitParentSlot && autoW && noEllipsisShrink) ||
-            (!gapViewport && _estimatedRigidFit(n, items, gap, maxLimit: fitLimit))) {
+            (!gapViewport && _estimatedRigidFit(n, items, gap, maxLimit: fitLimit, ahemSafe: true))) {
           for (final i in shrinkIdx) {
             final k = items[i];
             final hasEllipsis = k is Node && k['text-overflow'] == 'ellipsis';
@@ -1685,19 +1709,87 @@ extension _Flex on Emitter {
         final nBoxFit = _bb(n, 'width', horizontal: true);
         final ancRoomFit =
             (nBoxFit != null && nBoxFit.isPx) ? nBoxFit.px : _ancestorRoomW(n, allowRootFloor: true, bandFloor: true);
+        final canOverflowRow = knownW &&
+            !hasAutoH &&
+            !horizScroll &&
+            !_isSafe(n['justify-content']) &&
+            !_isSafe(n['align-items']) &&
+            (justify == 'MainAxisAlignment.start' ||
+                justify == 'MainAxisAlignment.center' ||
+                justify == 'MainAxisAlignment.end');
         final fitsComfortably = !gapViewport &&
             ((ancRoomFit != null &&
                     (inner.parent != Parent.flexLine || !parentSqueezes || parentFitsNatural) &&
-                    _estimatedRigidFit(n, items, gap, maxLimit: ancRoomFit - (_padding(n) + _border(n)).h - 16)) ||
+                    _estimatedRigidFit(
+                      n,
+                      items,
+                      gap,
+                      maxLimit: ancRoomFit - (_padding(n) + _border(n)).h - 16,
+                      ahemSafe: true,
+                    )) ||
                 (ancRoomFit == null &&
                     inner.parent != Parent.flexLine &&
                     (!parentSqueezes || parentFitsNatural) &&
                     !inTableCell &&
                     items.every((k) => !explicitShrink(k) && isShort(k)) &&
-                    _estimatedRigidFit(n, items, gap, maxLimit: 220.0)));
+                    _estimatedRigidFit(n, items, gap, maxLimit: 220.0, ahemSafe: true)));
         if (fitsComfortably) {
+          // On multi-band responsive pages with bounded width (`knownW == true`),
+          // keep a single primary wrappable/shrinking text child consistently in
+          // `Flexible` across bands when the row does not fit inside a narrow
+          // budget, avoiding `width >= bp ? Text(...) : Flexible(child: Text(...))`
+          // flips without ever turning a valid `Row` into a `FlexLine`.
+          int? stabilizeKeep;
+          if (knownW &&
+              !hasGrow &&
+              !hasAutoH &&
+              !horizScroll &&
+              page.bands.length > 1 &&
+              !n.ranges.any((r) => r.style.containsKey('flex-direction')) &&
+              !(nBoxFit != null && nBoxFit.isPx) &&
+              ancRoomFit != null &&
+              !_estimatedRigidFit(
+                n,
+                items,
+                gap,
+                maxLimit: math.min(ancRoomFit - (_padding(n) + _border(n)).h - 16, 220.0),
+                ahemSafe: true,
+              )) {
+            final nonShortAll = [for (final i in shrinkIdx) if (!isShort(items[i])) i];
+            int? cand;
+            if (nonShortAll.length == 1) {
+              cand = nonShortAll.single;
+            } else if (nonShortAll.isEmpty) {
+              var best = shrinkIdx.first;
+              var bestLen = -1;
+              for (final i in shrinkIdx) {
+                final len = items[i] is Run
+                    ? (items[i] as Run).text.trim().length
+                    : Emitter._textOf(items[i] as Node).trim().length;
+                if (len > bestLen) {
+                  bestLen = len;
+                  best = i;
+                }
+              }
+              cand = best;
+            }
+            if (cand != null) {
+              final ki = items[cand];
+              final txt = ki is Run ? ki.text.trim() : Emitter._textOf(ki as Node).trim();
+              final hasSpace = RegExp(r'\s').hasMatch(txt);
+              final okFlexText = ki is Run
+                  ? !runUnbreakable && hasSpace
+                  : _leastZero(ki as Node, row: true) ||
+                      ((!_isFlexBox(ki) || _columnFlex(ki)) &&
+                          !_display(ki).contains('grid') &&
+                          !_unbreakable(ki) &&
+                          (_leastWidth(ki) ?? double.infinity) <= _shortLeast &&
+                          hasSpace);
+              if (okFlexText) stabilizeKeep = cand;
+            }
+          }
           for (final i in shrinkIdx) {
-            if (!explicitShrink(items[i])) kinds[i] = _Along.rigid;
+            if (i != stabilizeKeep && !explicitShrink(items[i])) kinds[i] = _Along.rigid;
           }
         }
         final remShrink = [for (final i in shrinkIdx) if (kinds[i] == _Along.shrinks) i];
@@ -1722,6 +1814,7 @@ extension _Flex on Emitter {
                       others,
                       gap,
                       maxLimit: ancRoomFit - (_padding(n) + _border(n)).h - keepLeast - gap - 4,
+                      ahemSafe: true,
                     ));
             if (keepHasRoom) {
               for (final i in remShrink) {
@@ -1757,12 +1850,34 @@ extension _Flex on Emitter {
                       others,
                       gap,
                       maxLimit: ancRoomFit - (_padding(n) + _border(n)).h - keepLeast - gap - 4,
+                      ahemSafe: true,
                     ));
             if (keepHasRoom) {
               for (final i in remShrink) {
                 if (i != keep) kinds[i] = _Along.rigid;
               }
             }
+          }
+        }
+        // When Ahem-safe checks still leave >1 shrinking item (so the row would
+        // otherwise bail to `FlexLine`), promote rigid `OverflowBox(child: Row)`
+        // whenever calibrated system-font metrics confirm all items fit on one
+        // line (`canOverflowRow` ensures zero RenderFlex overflow even under Ahem).
+        final remAfterAhem = [for (final i in shrinkIdx) if (kinds[i] == _Along.shrinks) i];
+        if (remAfterAhem.length > 1 &&
+            canOverflowRow &&
+            !gapViewport &&
+            ancRoomFit != null &&
+            (inner.parent != Parent.flexLine || !parentSqueezes || parentFitsNatural) &&
+            _estimatedRigidFit(
+              n,
+              items,
+              gap,
+              maxLimit: ancRoomFit - (_padding(n) + _border(n)).h - 16,
+              ahemSafe: false,
+            )) {
+          for (final i in shrinkIdx) {
+            if (!explicitShrink(items[i])) kinds[i] = _Along.rigid;
           }
         }
       }
@@ -1934,7 +2049,7 @@ extension _Flex on Emitter {
       // combined width comfortably fits inside narrow mobile viewports (no risk
       // of RenderFlex overflow stripes).
       final estGap = gapViewport ? math.max(gap, 16.0) : gap;
-      if (options.referenceOnly || !_estimatedRigidFit(n, items, estGap)) {
+      if (options.referenceOnly || !_estimatedRigidFit(n, items, estGap, ahemSafe: true)) {
         final canOverflowBox = !options.referenceOnly &&
             knownW &&
             !hasAutoH &&
@@ -1983,7 +2098,7 @@ extension _Flex on Emitter {
       final short = sk is Run ? sk.text.trim().length <= 20 : _shortRigid(sk as Node);
       final fitLimit = fitParentSlot ? (_ancestorRoomW(n, allowRootFloor: true, bandFloor: true) ?? 320.0) : 260.0;
       if ((!explicit || (fitParentSlot && !hasEllipsis)) &&
-          (short || (!gapViewport && _estimatedRigidFit(n, items, gap, maxLimit: fitLimit)))) {
+          (short || (!gapViewport && _estimatedRigidFit(n, items, gap, maxLimit: fitLimit, ahemSafe: true)))) {
         kinds[si] = _Along.rigid;
         shrinking = 0;
       }
@@ -2618,7 +2733,7 @@ extension _Flex on Emitter {
   /// Conservative upper bound on the width of a small rigid row (icons,
   /// badges, short labels) so plain mode promotes safe rows without risking
   /// RenderFlex overflow stripes on narrow viewports.
-  bool _estimatedRigidFit(Node n, List<Kid> items, double gap, {double? maxLimit}) {
+  bool _estimatedRigidFit(Node n, List<Kid> items, double gap, {double? maxLimit, bool ahemSafe = false}) {
     final allFixedPx = items.every(
       (k) =>
           k is Node &&
@@ -2734,7 +2849,7 @@ extension _Flex on Emitter {
                       final txt = Emitter._textOf(sn).trim();
                       final fs = px((sn.text ?? _inheritedText(sn))['font-size']) ?? 14;
                       sibEst += txt.length * fs * 0.62 + (_padding(sn) + _border(sn)).h + _pxOf(sn, 'margin-left') + _pxOf(sn, 'margin-right') + 12;
-                    } else if (_estNaturalNodeW(sn) case final natW?) {
+                    } else if (_estNaturalNodeW(sn, ahemSafe: ahemSafe) case final natW?) {
                       sibEst += natW + _pxOf(sn, 'margin-left') + _pxOf(sn, 'margin-right');
                     } else {
                       boundedSibs = false;
@@ -2770,7 +2885,7 @@ extension _Flex on Emitter {
         final st = n.text ?? _inheritedText(n);
         var best = 0.0;
         for (final seg in txt.split('\n')) {
-          final lw = _measureEstTextLine(seg.trim(), st, node: n);
+          final lw = _measureEstTextLine(seg.trim(), st, node: n, ahemSafe: ahemSafe);
           if (lw > best) best = lw;
         }
         used += best;
@@ -2787,7 +2902,7 @@ extension _Flex on Emitter {
       } else if (svg != null) {
         used += svg.$1 + padBor + mar;
       } else {
-        final est = _estNaturalNodeW(kn);
+        final est = _estNaturalNodeW(kn, ahemSafe: ahemSafe);
         if (est == null) return false;
         used += est + mar;
       }
@@ -2797,11 +2912,12 @@ extension _Flex on Emitter {
   }
 
   /// Conservative single-line text width estimate honoring `text-transform`,
-  /// `letter-spacing`, bundled font glyph advances, and bold variable-font
+  /// `letter-spacing`, font glyph advances (with a `1.12x` safety margin for
+  /// system fonts and `1.04x` for bundled fonts), and bold variable-font
   /// widening (since `hmtx` holds default-weight metrics). Falls back to
-  /// `1.0 * fontSize` for unbundled/system fonts so Flutter tests (Ahem) and
-  /// cross-OS fallbacks never overflow a lowered `Row`.
-  double _measureEstTextLine(String raw, Map<String, String> st, {Node? node}) {
+  /// `1.0 * fontSize` when no font file is available or under Ahem test mode so
+  /// headless Flutter widget tests never overflow a lowered `Row`.
+  double _measureEstTextLine(String raw, Map<String, String> st, {Node? node, bool ahemSafe = false}) {
     final s = switch (st['text-transform']) {
       'uppercase' => raw.toUpperCase(),
       'lowercase' => raw.toLowerCase(),
@@ -2813,14 +2929,19 @@ extension _Flex on Emitter {
         (st['letter-spacing'] == null || st['letter-spacing'] == 'normal' ? 0.0 : (px(st['letter-spacing']) ?? 0.0)) +
         _trak(st, fs, node: node);
     final face = _face(st);
-    final bundled = face != null && !face.file.startsWith(systemFontsDir);
+    final isAhem = face?.family.toLowerCase() == 'ahem' ||
+        (st['font-family'] ?? '').toLowerCase().contains('ahem');
+    final bundled = face != null && !isAhem && !face.file.startsWith(systemFontsDir);
+    final useMetrics = face != null && !isAhem && (!ahemSafe || bundled);
     final weight = parseFontWeight(st['font-weight'] ?? '400');
-    final boldScale = (bundled && face.variable && weight > 450)
-        ? 1.0 + ((weight - 400) / 500.0) * 0.14
-        : 1.04;
+    final boldScale = !useMetrics
+        ? 1.0
+        : bundled
+            ? (face.variable && weight > 450 ? 1.0 + ((weight - 400) / 500.0) * 0.14 : 1.04)
+            : (face.variable && weight > 450 ? 1.12 + ((weight - 400) / 500.0) * 0.14 : 1.12);
     var lineW = 0.0;
     for (final cp in s.runes) {
-      final adv = bundled ? glyphAdvance(face.file, cp) : null;
+      final adv = useMetrics ? glyphAdvance(face.file, cp) : null;
       lineW += (adv == null ? fs * 1.0 : adv.$1 * fs / adv.$2 * boldScale) + ls;
     }
     return lineW + 4.0;
@@ -2830,7 +2951,7 @@ extension _Flex on Emitter {
   /// estimation: measures each text run at its own font/size (summing exact
   /// glyph advances when the face is known), sums horizontal rows/inline runs,
   /// and takes the max across vertically stacked column/block children.
-  double? _estNaturalNodeW(Node kn, {int depth = 0}) {
+  double? _estNaturalNodeW(Node kn, {int depth = 0, bool ahemSafe = false}) {
     if (depth > 4) return null;
     final w = _bb(kn, 'width', horizontal: true);
     final padBor = (_padding(kn) + _border(kn)).h;
@@ -2861,7 +2982,8 @@ extension _Flex on Emitter {
     final isHorizFlex = (kd == 'flex' || kd == 'inline-flex') && !_columnFlex(kn);
     final allInline = !isHorizFlex && !_columnFlex(kn) && inFlowKids.every(_inlineLike);
 
-    double measureTextLine(String s, Map<String, String> st) => _measureEstTextLine(s, st, node: kn);
+    double measureTextLine(String s, Map<String, String> st) =>
+        _measureEstTextLine(s, st, node: kn, ahemSafe: ahemSafe);
 
     var contentW = 0.0;
     if (isHorizFlex) {
@@ -2877,7 +2999,7 @@ extension _Flex on Emitter {
           contentW += best;
         } else {
           final cn = c as Node;
-          final cw = _estNaturalNodeW(cn, depth: depth + 1);
+          final cw = _estNaturalNodeW(cn, depth: depth + 1, ahemSafe: ahemSafe);
           if (cw == null) return null;
           contentW += cw + _pxOf(cn, 'margin-left') + _pxOf(cn, 'margin-right');
         }
@@ -2905,7 +3027,7 @@ extension _Flex on Emitter {
           }
         } else {
           final cn = c as Node;
-          final cw = _estNaturalNodeW(cn, depth: depth + 1);
+          final cw = _estNaturalNodeW(cn, depth: depth + 1, ahemSafe: ahemSafe);
           if (cw == null) return null;
           curLine += cw + _pxOf(cn, 'margin-left') + _pxOf(cn, 'margin-right');
         }
@@ -2922,7 +3044,7 @@ extension _Flex on Emitter {
           }
         } else {
           final cn = c as Node;
-          final cw = _estNaturalNodeW(cn, depth: depth + 1);
+          final cw = _estNaturalNodeW(cn, depth: depth + 1, ahemSafe: ahemSafe);
           if (cw == null) return null;
           final total = cw + _pxOf(cn, 'margin-left') + _pxOf(cn, 'margin-right');
           if (total > contentW) contentW = total;
