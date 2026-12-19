@@ -735,31 +735,47 @@ extension _Backgrounds on Emitter {
   }
 
   /// Evaluates premultiplied sRGB color along normalized linear stops at [t].
-  static int _evalLinearStopsAt(List<(double pos, int argb)> stops, double t, {bool preferLeft = false}) {
-    if (t <= stops.first.$1 + 1e-6) return stops.first.$2;
-    if (t >= stops.last.$1 - 1e-6) return stops.last.$2;
-    for (var i = 0; i < stops.length - 1; i++) {
-      final (p0, c0) = stops[i];
-      final (p1, c1) = stops[i + 1];
-      if ((t - p0).abs() <= 1e-6 && preferLeft) return c0;
-      if (t >= p0 - 1e-6 && t <= p1 + 1e-6) {
-        final span = p1 - p0;
-        if (span <= 1e-6) return preferLeft ? c0 : c1;
-        final u = ((t - p0) / span).clamp(0.0, 1.0);
-        final a0 = ((c0 >>> 24) & 0xFF) / 255.0;
-        final a1 = ((c1 >>> 24) & 0xFF) / 255.0;
-        final a = a0 + (a1 - a0) * u;
-        if (a <= 1e-6) return 0;
-        int ch(int shift) {
-          final v0 = ((c0 >>> shift) & 0xFF) / 255.0;
-          final v1 = ((c1 >>> shift) & 0xFF) / 255.0;
-          return (((v0 * a0 * (1.0 - u) + v1 * a1 * u) / a) * 255.0).round().clamp(0, 255);
-        }
-
-        return ((a * 255.0).round().clamp(0, 255) << 24) | (ch(16) << 16) | (ch(8) << 8) | ch(0);
+  /// When multiple stops coincide at [t] (CSS hard transition), returns the
+  /// left-side color (`firstMatch`) when [fromRight] is `false` and the
+  /// right-side color (`lastMatch`) when [fromRight] is `true`.
+  static int _evalLinearStopsAt(List<(double pos, int argb)> stops, double t, {bool fromRight = false}) {
+    int? firstMatch;
+    int? lastMatch;
+    for (final (p, c) in stops) {
+      if ((p - t).abs() <= 1e-6) {
+        firstMatch ??= c;
+        lastMatch = c;
       }
     }
-    return stops.last.$2;
+    if (firstMatch != null) return fromRight ? lastMatch! : firstMatch;
+    if (t < stops.first.$1) return stops.first.$2;
+    if (t > stops.last.$1) return stops.last.$2;
+
+    var leftIdx = 0;
+    for (var i = 0; i < stops.length; i++) {
+      if (stops[i].$1 < t) {
+        leftIdx = i;
+      } else {
+        break;
+      }
+    }
+    final rightIdx = (leftIdx + 1).clamp(0, stops.length - 1);
+    final (p0, c0) = stops[leftIdx];
+    final (p1, c1) = stops[rightIdx];
+    final span = p1 - p0;
+    if (span <= 1e-6) return fromRight ? c1 : c0;
+    final u = ((t - p0) / span).clamp(0.0, 1.0);
+    final a0 = ((c0 >>> 24) & 0xFF) / 255.0;
+    final a1 = ((c1 >>> 24) & 0xFF) / 255.0;
+    final a = a0 + (a1 - a0) * u;
+    if (a <= 1e-6) return 0;
+    int ch(int shift) {
+      final v0 = ((c0 >>> shift) & 0xFF) / 255.0;
+      final v1 = ((c1 >>> shift) & 0xFF) / 255.0;
+      return (((v0 * a0 * (1.0 - u) + v1 * a1 * u) / a) * 255.0).round().clamp(0, 255);
+    }
+
+    return ((a * 255.0).round().clamp(0, 255) << 24) | (ch(16) << 16) | (ch(8) << 8) | ch(0);
   }
 
   /// Algebraically compensates a bottom text layer (solid color, uniform
@@ -846,38 +862,36 @@ extension _Backgrounds on Emitter {
     }
     posSet.sort();
 
-    int evalUpper(double t, {bool preferLeft = false}) {
+    int evalUpper(double t, {bool fromRight = false}) {
       var acc = 0;
       for (var i = parsedUppers.length - 1; i >= 0; i--) {
         final u = parsedUppers[i];
-        final c = u.uniform ?? _evalLinearStopsAt(u.stops!, t, preferLeft: preferLeft);
+        final c = u.uniform ?? _evalLinearStopsAt(u.stops!, t, fromRight: fromRight);
         acc = acc == 0 ? c : _srcOverArgb(c, acc);
       }
       return acc;
     }
 
-    int evalBottom(double t, {bool preferLeft = false}) {
+    int evalBottom(double t, {bool fromRight = false}) {
       if (bottomUniform != null) return bottomUniform;
-      final c = _evalLinearStopsAt(bottomStops!, t, preferLeft: preferLeft);
+      final c = _evalLinearStopsAt(bottomStops!, t, fromRight: fromRight);
       return (bottomSolidArgb != null && (bottomSolidArgb >>> 24) > 0) ? _srcOverArgb(c, bottomSolidArgb) : c;
     }
 
     final synthStops = <String>[];
     for (var i = 0; i < posSet.length; i++) {
       final t = posSet[i];
-      final xL = _compensateUpperOverlayArgb(evalBottom(t, preferLeft: true), evalUpper(t, preferLeft: true));
-      final xR = _compensateUpperOverlayArgb(evalBottom(t, preferLeft: false), evalUpper(t, preferLeft: false));
+      final xL = _compensateUpperOverlayArgb(evalBottom(t, fromRight: false), evalUpper(t, fromRight: false));
+      final xR = _compensateUpperOverlayArgb(evalBottom(t, fromRight: true), evalUpper(t, fromRight: true));
       final pct = '${double.parse((t * 100.0).toStringAsFixed(4))}%';
-      if (xL != xR && i > 0 && i < posSet.length - 1) {
-        synthStops.add('${_argbToCssRgba(xL)} $pct');
-        synthStops.add('${_argbToCssRgba(xR)} $pct');
-      } else {
+      synthStops.add('${_argbToCssRgba(xL)} $pct');
+      if (xR != xL) {
         synthStops.add('${_argbToCssRgba(xR)} $pct');
       }
       if (i + 1 < posSet.length) {
         final tNext = posSet[i + 1];
-        final a0 = (evalUpper(t) >>> 24) & 0xFF;
-        final a1 = (evalUpper(tNext) >>> 24) & 0xFF;
+        final a0 = (evalUpper(t, fromRight: true) >>> 24) & 0xFF;
+        final a1 = (evalUpper(tNext, fromRight: false) >>> 24) & 0xFF;
         if ((a0 - a1).abs() > 2 && (tNext - t) > 0.05) {
           final mid = (t + tNext) * 0.5;
           final xMid = _compensateUpperOverlayArgb(evalBottom(mid), evalUpper(mid));
@@ -960,76 +974,103 @@ extension _Backgrounds on Emitter {
       _ => bor,
     };
 
-    if (!isSlice) {
-      // Single-word content box sits at `(pad.l + bor.l, pad.t + bor.t)` inside
-      // owner's border-box: align tile size and offset directly to owner's
-      // border-box so `50% 100%` and fixed-px tiles like `4px 4px at 8px 6px`
-      // match InlineBox / InlineFrameSpan to the pixel even with vertical padding.
-      final boxExtraW = pad.h + bor.h - originInset.h;
-      final boxExtraH = pad.v + bor.v - originInset.v;
-      final tileW = (wSpec.$1 ?? 0.0) + ((wSpec.$2 != null && boxExtraW != 0) ? wSpec.$2! * boxExtraW : 0.0);
-      final tileH = (hSpec.$1 ?? 0.0) + ((hSpec.$2 != null && boxExtraH != 0) ? hSpec.$2! * boxExtraH : 0.0);
-      final dx = px.$2 + originInset.l - pad.l - bor.l;
-      final dy = py.$2 + originInset.t - pad.t - bor.t;
+    // Universal exact owner-to-word `GradientBand` coordinate transform matching
+    // `css_box`'s `GradientBand.bandOf`: maps the owner's positioning area
+    // `(W_content + extraW, H_content + extraH)` (offset `(-leadX, -leadY)`
+    // from content-box origin) directly onto word slice `[sa, sb]` of width
+    // `W_word = sliceW * W_content` for any combination of fixed-px / percentage
+    // sizes, positions, padding, borders, origins, and repeat modes.
+    if ((wSpec.$1 != null || wSpec.$2 != null) && (hSpec.$1 != null || hSpec.$2 != null)) {
+      final leadX = (pad.l + bor.l) - originInset.l;
+      final extraW = (pad.h + bor.h) - originInset.h;
+      final leadY = (pad.t + bor.t) - originInset.t;
+      final extraH = (pad.v + bor.v) - originInset.v;
+
+      final wf = wSpec.$2 ?? 0.0;
+      final pxW = wSpec.$1 ?? 0.0;
+      final x0 = px.$1;
+      final dx0 = px.$2;
+
+      final hf = hSpec.$2 ?? 0.0;
+      final pxH = hSpec.$1 ?? 0.0;
+      final y0 = py.$1;
+      final dy0 = py.$2;
+
+      // Exact conservative disjointness short-circuit for pure-percentage
+      // `no-repeat` tiles so non-overlapping words stay on lightweight ShaderMask.
+      if (isSlice && rx == 'no-repeat' && wf > 0 && pxW == 0 && dx0 == 0) {
+        final origLeft = (1.0 - wf) * x0;
+        final origRight = origLeft + wf;
+        if (origRight <= sa + 1e-4 && origRight * extraW - leadX <= 1e-4) return null;
+        if (origLeft >= sb - 1e-4 && origLeft * extraW - leadX >= -1e-4) return null;
+        final fullVert = hf >= 1.0 && pxH == 0 && dy0 == 0 && leadY == 0 && extraH == 0;
+        final isUniform = _gradientAlphaSummary(owner, layer).uniformArgb != null;
+        if (origLeft <= sa + 1e-4 &&
+            origRight >= sb - 1e-4 &&
+            extraW == 0 &&
+            leadX == 0 &&
+            fullVert &&
+            isUniform) {
+          return Call('BoxDecoration', named: {'gradient': g});
+        }
+      }
+
+      double? newWf = wf == 0.0 ? null : wf / sliceW;
+      var newPxW = extraW * wf + pxW;
+      final double xNew;
+      final double dxNew;
+      if ((sliceW - wf).abs() > 1e-4) {
+        xNew = ((1.0 - wf) * x0 - sa) / (sliceW - wf);
+        dxNew = dx0 - leadX + (extraW * (1.0 - wf) - pxW) * x0 + newPxW * xNew;
+      } else if (rx == 'no-repeat' &&
+          wf > 0 &&
+          pxW == 0 &&
+          dx0 == 0 &&
+          extraW == 0 &&
+          leadX == 0 &&
+          _gradientAlphaSummary(owner, layer).uniformArgb != null) {
+        final origLeft = (1.0 - wf) * x0;
+        final origRight = origLeft + wf;
+        final visL = origLeft > sa ? origLeft : sa;
+        final visR = origRight < sb ? origRight : sb;
+        if (visR <= visL + 1e-4) return null;
+        newWf = (visR - visL) / sliceW;
+        newPxW = 0.0;
+        xNew = (1.0 - newWf).abs() > 1e-4 ? ((visL - sa) / sliceW) / (1.0 - newWf) : 0.0;
+        dxNew = 0.0;
+      } else {
+        xNew = 0.0;
+        dxNew = dx0 - leadX + (extraW * (1.0 - wf) - pxW) * x0;
+      }
+
+      final double? newHf = hf == 0.0 ? null : hf;
+      final newPxH = extraH * hf + pxH;
+      final double yNew;
+      final double dyNew;
+      if ((1.0 - hf).abs() > 1e-4) {
+        yNew = y0;
+        dyNew = dy0 - leadY + (extraH * (1.0 - hf) - pxH) * y0 + newPxH * yNew;
+      } else {
+        yNew = 0.0;
+        dyNew = dy0 - leadY - pxH * y0;
+      }
+
       _usesCssBox = true;
       return Call(
         'GradientBand',
         named: {
           'gradient': g,
-          'width': tileW == 0 && wSpec.$1 == null ? null : nx(_round6(tileW)),
-          'height': tileH == 0 && hSpec.$1 == null ? null : nx(_round6(tileH)),
-          'widthFactor': wSpec.$2 == null ? null : nx(_round6(wSpec.$2!)),
-          'heightFactor': hSpec.$2 == null ? null : nx(_round6(hSpec.$2!)),
-          'x': nx(_round6(px.$1)),
-          'y': nx(_round6(py.$1)),
-          'dx': nx(_round6(dx)),
-          'dy': nx(_round6(dy)),
+          'width': newPxW == 0 && newWf != null ? null : nx(_round6(newPxW)),
+          'height': newPxH == 0 && newHf != null ? null : nx(_round6(newPxH)),
+          'widthFactor': newWf == null ? null : nx(_round6(newWf)),
+          'heightFactor': newHf == null ? null : nx(_round6(newHf)),
+          'x': nx(_round6(xNew)),
+          'y': nx(_round6(yNew)),
+          'dx': nx(_round6(dxNew)),
+          'dy': nx(_round6(dyNew)),
           'repeatX': b(rx == 'repeat' || rx == 'round'),
           'repeatY': b(ry == 'repeat' || ry == 'round'),
           'spaceX': b(rx == 'space'),
-          'spaceY': b(ry == 'space'),
-        },
-      );
-    }
-
-    // Sliced word `[sa, sb]` of a wrapping span:
-    if (rx == 'no-repeat' && wSpec.$2 != null && (wSpec.$1 ?? 0) == 0 && px.$2 == 0) {
-      final wf = wSpec.$2!;
-      final origLeft = (1.0 - wf) * px.$1;
-      final origRight = origLeft + wf;
-      if (origRight <= sa + 1e-4 || origLeft >= sb - 1e-4) return null;
-      final fullVert = (hSpec.$2 == null || hSpec.$2! >= 1.0) && (hSpec.$1 ?? 0) == 0 && py.$2 == 0;
-      final isUniform = _gradientAlphaSummary(owner, layer).uniformArgb != null;
-      if (origLeft <= sa + 1e-4 && origRight >= sb - 1e-4 && fullVert && isUniform) {
-        return Call('BoxDecoration', named: {'gradient': g});
-      }
-      final double newWf;
-      final double newX;
-      if (isUniform) {
-        final visL = origLeft > sa ? origLeft : sa;
-        final visR = origRight < sb ? origRight : sb;
-        newWf = (visR - visL) / sliceW;
-        newX = (1.0 - newWf).abs() > 1e-4 ? ((visL - sa) / sliceW) / (1.0 - newWf) : 0.0;
-      } else {
-        newWf = wf / sliceW;
-        newX = (1.0 - newWf).abs() > 1e-4 ? (origLeft - sa) / (sliceW - wf) : 0.0;
-      }
-      final boxExtraH = pad.v + bor.v - originInset.v;
-      final tileH = (hSpec.$1 ?? 0.0) + ((hSpec.$2 != null && boxExtraH != 0) ? hSpec.$2! * boxExtraH : 0.0);
-      final dy = py.$2 + originInset.t - pad.t - bor.t;
-      _usesCssBox = true;
-      return Call(
-        'GradientBand',
-        named: {
-          'gradient': g,
-          'height': tileH == 0 && hSpec.$1 == null ? null : nx(_round6(tileH)),
-          'widthFactor': nx(_round6(newWf)),
-          'heightFactor': hSpec.$2 == null ? null : nx(_round6(hSpec.$2!)),
-          'x': nx(_round6(newX)),
-          'y': nx(_round6(py.$1)),
-          'dx': nx(0),
-          'dy': nx(_round6(dy)),
-          'repeatY': b(ry == 'repeat' || ry == 'round'),
           'spaceY': b(ry == 'space'),
         },
       );

@@ -3069,6 +3069,7 @@ extension _Flow on Emitter {
           final Tok? styleTok;
           final List<Call> decs;
           var liftedUpper = false;
+          X? liftedMasked;
           List<X>? liftedKids;
           try {
             final bgRaw = kn['background-color'];
@@ -3164,6 +3165,7 @@ extension _Flow on Emitter {
                   if (nextLink != null) {
                     masked = _ownerOf(nextLink, _tapOf(nextLink, masked));
                   }
+                  liftedMasked = masked;
                   liftedKids = [
                     Call(
                       'WidgetSpan',
@@ -3210,8 +3212,201 @@ extension _Flow on Emitter {
           }
           final leadEdge = liftedUpper ? mar.l : (mar.l + bor.l + pad.l);
           final trailEdge = liftedUpper ? mar.r : (mar.r + bor.r + pad.r);
+          // Honor CSS `vertical-align` shifts on inline spans inside `FloatText`
+          // (where `InlineFrameSpan` / `TextSpan` cannot shift baselines): lift
+          // the span into a `WidgetSpan` wrapped in `css_box`'s `TopBaseline`
+          // (or `PlaceholderAlignment.top`/`bottom`) with coincident decoration
+          // bounds and exact CSS `line-height` vertical extent.
+          final vaRaw = kn['vertical-align'];
+          final (pa, pd, _, pxh) = _fontBox(parentT);
+          final (ka, kd, _, _) = _fontBox(kt);
+          final klh = _lineHeightPx(kt);
+          final kAbove = ka + ((klh - ka - kd) / 2).floorToDouble();
+          final kBelow = klh - kAbove;
+          double? vaShift;
+          String? vaEdgeAlign;
+          if (vaRaw != null && vaRaw != 'baseline') {
+            switch (vaRaw) {
+              case 'top':
+                vaEdgeAlign = 'PlaceholderAlignment.top';
+              case 'bottom':
+                vaEdgeAlign = 'PlaceholderAlignment.bottom';
+              case 'middle':
+                final halfX = (((pxh ?? (px(parentT['font-size']) ?? 16) / 2) / 2) * 64).roundToDouble() / 64;
+                vaShift = halfX - (kAbove - kBelow) / 2;
+              case 'text-top':
+                vaShift = pa - kAbove;
+              case 'text-bottom':
+                vaShift = -(pd - kBelow);
+              case 'sub':
+                final pSize = px(parentT['font-size']) ?? 16;
+                vaShift = -(((pSize / 5) * 64).floorToDouble() / 64 + 1);
+              case 'super':
+                final pSize = px(parentT['font-size']) ?? 16;
+                vaShift = ((pSize / 3) * 64).floorToDouble() / 64 + 1;
+              default:
+                final l = parseLen(vaRaw);
+                if (l != null) {
+                  final raise = l.px + (l.share ?? 0) * klh;
+                  if (raise != 0) vaShift = raise;
+                }
+            }
+          }
+          if (vaShift != null || vaEdgeAlign != null) {
+            final prevUseVa = _useNode;
+            _useNode = kn;
+            final X kPlainStyle;
+            try {
+              kPlainStyle = _textStyle(_stripPositiveLeading(kt), emoji: foundEmoji, node: kn);
+            } finally {
+              _useNode = prevUseVa;
+            }
+            final X content;
+            if (liftedUpper && liftedMasked != null) {
+              content = liftedMasked;
+            } else if (kidsOut.length == 1 &&
+                kidsOut.single is Call &&
+                (kidsOut.single as Call).name == 'WidgetSpan' &&
+                (kidsOut.single as Call).named['child'] != null) {
+              content = (kidsOut.single as Call).named['child']!;
+            } else if (kidsOut.length == 1 &&
+                kidsOut.single is Call &&
+                (kidsOut.single as Call).name == 'TextSpan' &&
+                (kidsOut.single as Call).named['style'] == null &&
+                (kidsOut.single as Call).named['children'] == null &&
+                (kidsOut.single as Call).named['text'] != null) {
+              content = Call(
+                'Text',
+                pos: [(kidsOut.single as Call).named['text']!],
+                named: {
+                  'style': kPlainStyle,
+                  'textDirection': _rtl(kn) ? const Lit('TextDirection.rtl') : null,
+                },
+              );
+            } else {
+              content = Call(
+                'Text.rich',
+                pos: [
+                  Call(
+                    'TextSpan',
+                    named: {
+                      'style': kPlainStyle,
+                      'children': ListX(kidsOut),
+                    },
+                  ),
+                ],
+                named: {
+                  'textDirection': _rtl(kn) ? const Lit('TextDirection.rtl') : null,
+                },
+              );
+            }
+            final topLead = math.max(0.0, kAbove - ka);
+            final botLead = math.max(0.0, kBelow - kd);
+            final protrudingVert = !liftedUpper && (pad.t + bor.t > topLead + 0.01 || pad.b + bor.b > botLead + 0.01);
+            X framed;
+            if (liftedUpper) {
+              framed = content;
+              for (var j = decs.length - 1; j >= 0; j--) {
+                framed = Call('DecoratedBox', named: {'decoration': decs[j], 'child': framed});
+              }
+            } else if (protrudingVert) {
+              final horizInset = Edges(pad.l + bor.l, 0, pad.r + bor.r, 0);
+              final inner = horizInset.isZero
+                  ? content
+                  : Call('Padding', named: {'padding': _insets(horizInset, of: kn), 'child': content});
+              if (decs.isNotEmpty) {
+                X decBox = Call('SizedBox.expand');
+                for (var j = decs.length - 1; j >= 0; j--) {
+                  decBox = Call('DecoratedBox', named: {'decoration': decs[j], 'child': decBox});
+                }
+                framed = Call(
+                  'Stack',
+                  named: {
+                    'fit': const Lit('StackFit.passthrough'),
+                    'clipBehavior': const Lit('Clip.none'),
+                    'children': ListX([
+                      Call(
+                        'Positioned',
+                        named: {
+                          'left': nx(0),
+                          'right': nx(0),
+                          'top': nx(-(pad.t + bor.t)),
+                          'bottom': nx(-(pad.b + bor.b)),
+                          'child': decBox,
+                        },
+                      ),
+                      inner,
+                    ]),
+                  },
+                );
+              } else {
+                framed = inner;
+              }
+            } else {
+              final boxInset = pad + bor;
+              framed = boxInset.isZero
+                  ? content
+                  : Call('Padding', named: {'padding': _insets(boxInset, of: kn), 'child': content});
+              for (var j = decs.length - 1; j >= 0; j--) {
+                framed = Call('DecoratedBox', named: {'decoration': decs[j], 'child': framed});
+              }
+            }
+            final op = _opacity(kn['opacity']);
+            if (op != null && op < 1) {
+              framed = Call('Opacity', named: {'opacity': nx(op), 'child': framed});
+            }
+            final topPad = protrudingVert ? topLead : math.max(0.0, topLead - pad.t - bor.t);
+            final positioned = topPad > 0
+                ? Call('Padding', named: {'padding': _insets(Edges(0, topPad, 0, 0), of: kn), 'child': framed})
+                : framed;
+            final sized = Call(
+              'ConstrainedBox',
+              named: {
+                'constraints': Call('BoxConstraints', named: {'minHeight': nx(klh)}),
+                'child': Call(
+                  'Align',
+                  named: {
+                    'alignment': const Lit('Alignment.topLeft'),
+                    'widthFactor': nx(1),
+                    'heightFactor': nx(1),
+                    'child': positioned,
+                  },
+                ),
+              },
+            );
+            final Call ws;
+            if (vaEdgeAlign != null) {
+              ws = Call('WidgetSpan', named: {'alignment': Lit(vaEdgeAlign), 'child': sized});
+            } else {
+              _usesCssBox = true;
+              ws = Call(
+                'WidgetSpan',
+                named: {
+                  'alignment': const Lit('PlaceholderAlignment.baseline'),
+                  'baseline': const Lit('TextBaseline.alphabetic'),
+                  'child': Call('TopBaseline', named: {'at': nx(_round6(kAbove + vaShift!)), 'child': sized}),
+                },
+              );
+            }
+            if (mar.l > 0 || mar.r > 0) {
+              out.add(
+                Call(
+                  'TextSpan',
+                  named: {
+                    'children': ListX([
+                      if (mar.l > 0) Call('edgeSpan', pos: [nx(mar.l)], ctorConst: false),
+                      ws,
+                      if (mar.r > 0) Call('edgeSpan', pos: [nx(mar.r)], ctorConst: false),
+                    ]),
+                  },
+                )..sourceNode = kn,
+              );
+            } else {
+              out.add(ws..sourceNode = kn);
+            }
+            continue;
+          }
           if (decs.isNotEmpty) {
-            final (ka, kd, _, _) = _fontBox(kt);
             final vert = liftedUpper ? Edges.zero : Edges(0, pad.t + bor.t, 0, pad.b + bor.b);
             final horizMar = Edges(mar.l, 0, mar.r, 0);
             final frameKids = <X>[

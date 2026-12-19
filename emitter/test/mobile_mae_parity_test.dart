@@ -2850,6 +2850,150 @@ void main() {
       expect(floatLinks, contains("uri: '#clip'"));
       expect(floatLinks, contains("uri: '#yel'"));
       expect(RegExp(r'HtmlLink\(').allMatches(floatLinks).length, 3);
+
+      // 46. Re-Audit #11 P1 #1: FloatText honors `vertical-align: 8px` on inline spans via TopBaseline!
+      for (final origin in ['padding-box', 'border-box']) {
+        final vaFloat = _emit({
+          'id': 'fva_wrap',
+          'tag': 'div',
+          'style': {'display': 'block', 'width': '260px'},
+          'children': [
+            {
+              'id': 'fva_p',
+              'tag': 'p',
+              'style': {'display': 'block', 'width': '260px', 'color': '#000000'},
+              'text': {'font-family': 'sans-serif', 'font-size': '16px', 'line-height': '22px', 'color': '#000000'},
+              'children': [
+                {
+                  'id': 'fva_fl',
+                  'tag': 'span',
+                  'style': {'display': 'block', 'float': 'left', 'width': '32px', 'height': '32px'},
+                },
+                {'text': 'Hi '},
+                {
+                  'id': 'fva_s',
+                  'tag': 'span',
+                  'style': {
+                    'display': 'inline',
+                    'color': '#000000',
+                    'vertical-align': '8px',
+                    'border-left-width': '2px',
+                    'border-left-style': 'solid',
+                    'border-left-color': '#000000',
+                    'background-image': 'linear-gradient(#0000ff, #0000ff)',
+                    'background-origin': origin,
+                  },
+                  'text': {'font-family': 'sans-serif', 'font-size': '16px', 'line-height': '22px', 'color': '#000000'},
+                  'children': [
+                    {'text': 'MMMMMMMM'},
+                  ],
+                },
+              ],
+            },
+          ],
+        });
+        expect(vaFloat, contains('FloatText('));
+        expect(vaFloat, contains('TopBaseline(at: 24'));
+        expect(vaFloat, contains('BoxConstraints(minHeight: 22)'));
+      }
+
+      // 47. Re-Audit #11 P2 #2: hard transition (coincident stops at 50%) preserves BOTH stops!
+      final hardStop = _emit({
+        'id': 'hs_p',
+        'tag': 'p',
+        'style': {'display': 'block', 'width': '260px', 'color': '#111111'},
+        'text': {'font-family': 'sans-serif', 'font-size': '16px', 'line-height': '22px', 'color': '#111111'},
+        'children': [
+          {'text': 'Hi '},
+          {
+            'id': 'hs_s',
+            'tag': 'span',
+            'style': {
+              'display': 'inline',
+              'padding-left': '1px',
+              'color': 'transparent',
+              'background-color': '#ff0000',
+              'background-clip': 'border-box, text',
+              'background-image':
+                  'linear-gradient(to right, rgba(0, 0, 255, 0.5) 0%, rgba(0, 0, 255, 0.5) 50%, rgba(0, 255, 0, 0.5) 50%, rgba(0, 255, 0, 0.5) 100%), none',
+            },
+            'text': {'font-family': 'sans-serif', 'font-size': '16px', 'line-height': '22px', 'color': 'transparent'},
+            'children': [
+              {'text': 'MMMM MMMM'},
+            ],
+          },
+        ],
+      });
+      expect(hardStop, contains('Color(0xFF7F0080)'));
+      expect(hardStop, contains('Color(0xFF7F8000)'));
+      expect(hardStop, contains(RegExp(r'stops: \[0, 0\.5, 0\.5, 1,?\]')));
+
+      // 48. Re-Audit #11 P2 #3 & #4: universal owner-to-word GradientBand transform!
+      // (a) Fixed-width `60px 100% no-repeat` shifts Word 2 out of [0..60] instead of restarting!
+      final fixedWord2 = _emit({
+        'id': 'fw_p',
+        'tag': 'p',
+        'style': {'display': 'block', 'width': '260px', 'color': '#111111'},
+        'text': {'font-family': 'sans-serif', 'font-size': '16px', 'line-height': '22px', 'color': '#111111'},
+        'children': [
+          {'text': 'Hi '},
+          {
+            'id': 'fw_s',
+            'tag': 'span',
+            'style': {
+              'display': 'inline',
+              'padding-left': '1px',
+              'color': 'transparent',
+              'background-color': '#ff0000',
+              'background-clip': 'border-box, text',
+              'background-repeat': 'no-repeat',
+              'background-size': '60px 100%, auto',
+              'background-image': 'linear-gradient(#0000ff, #0000ff), none',
+            },
+            'text': {'font-family': 'sans-serif', 'font-size': '16px', 'line-height': '22px', 'color': 'transparent'},
+            'children': [
+              {'text': 'MMMM MMMM'},
+            ],
+          },
+        ],
+      });
+      expect(fixedWord2, contains('x: -1.25'));
+      expect(fixedWord2, contains('dx: -76'));
+
+      // (b) Right-aligned `50% 100% no-repeat` with `padding-left: 40px; padding-top: 1px` aligns to border-box (dx: 0, width: 20)!
+      final rightAlignPad = _emit({
+        'id': 'ra_p',
+        'tag': 'p',
+        'style': {'display': 'block', 'width': '260px', 'color': '#111111'},
+        'text': {'font-family': 'sans-serif', 'font-size': '16px', 'line-height': '22px', 'color': '#111111'},
+        'children': [
+          {'text': 'Hi '},
+          {
+            'id': 'ra_s',
+            'tag': 'span',
+            'style': {
+              'display': 'inline',
+              'padding-left': '40px',
+              'padding-top': '1px',
+              'color': 'transparent',
+              'background-color': '#ff0000',
+              'background-clip': 'border-box, text',
+              'background-repeat': 'no-repeat',
+              'background-size': '50% 100%, auto',
+              'background-position-x': '100%',
+              'background-image': 'linear-gradient(#0000ff, #0000ff), none',
+            },
+            'text': {'font-family': 'sans-serif', 'font-size': '16px', 'line-height': '22px', 'color': 'transparent'},
+            'children': [
+              {'text': 'MMMMMM'},
+            ],
+          },
+        ],
+      });
+      expect(rightAlignPad, contains('width: 20'));
+      expect(rightAlignPad, contains('widthFactor: 0.5'));
+      expect(rightAlignPad, contains('x: 1'));
+      expect(rightAlignPad, isNot(contains('dx: -40')));
     });
 
     test('5b: opacity percentage syntax lowers to normalized [0, 1] double', () {
@@ -5633,6 +5777,326 @@ void main() {
                   },
                 ],
               },
+              // Re-Audit #11 live fixtures (InlineFlow & FloatText for Findings #1, #2, #3, #4):
+              // 1: FloatText `vertical-align: 8px; border-left: 2px solid black; linear-gradient(blue,blue)` (black text + padding-box + border-box)
+              {
+                'id': 'r11_1_fblk',
+                'tag': 'div',
+                'style': {'display': 'block', 'width': '260px', 'color': '#000000'},
+                'children': [
+                  {
+                    'id': 'r11_1_fblk_p',
+                    'tag': 'p',
+                    'style': {'display': 'block', 'width': '260px', 'color': '#000000'},
+                    'text': {'font-family': 'sans-serif', 'font-size': '16px', 'line-height': '22px', 'color': '#000000'},
+                    'children': [
+                      {
+                        'id': 'r11_1_fblk_fl',
+                        'tag': 'span',
+                        'style': {'display': 'block', 'float': 'left', 'width': '32px', 'height': '32px'},
+                      },
+                      {'text': 'Hi '},
+                      {
+                        'id': 'r11_1_fblk_s',
+                        'tag': 'span',
+                        'style': {
+                          'display': 'inline',
+                          'color': '#000000',
+                          'vertical-align': '8px',
+                          'border-left-width': '2px',
+                          'border-left-style': 'solid',
+                          'border-left-color': '#000000',
+                          'background-image': 'linear-gradient(#0000ff, #0000ff)',
+                        },
+                        'text': {'font-family': 'sans-serif', 'font-size': '16px', 'line-height': '22px', 'color': '#000000'},
+                        'children': [
+                          {'text': 'R11VAB'},
+                        ],
+                      },
+                    ],
+                  },
+                ],
+              },
+              {
+                'id': 'r11_1_fpad',
+                'tag': 'div',
+                'style': {'display': 'block', 'width': '260px', 'color': '#000000'},
+                'children': [
+                  {
+                    'id': 'r11_1_fpad_p',
+                    'tag': 'p',
+                    'style': {'display': 'block', 'width': '260px', 'color': '#000000'},
+                    'text': {'font-family': 'sans-serif', 'font-size': '16px', 'line-height': '22px', 'color': '#000000'},
+                    'children': [
+                      {
+                        'id': 'r11_1_fpad_fl',
+                        'tag': 'span',
+                        'style': {'display': 'block', 'float': 'left', 'width': '32px', 'height': '32px'},
+                      },
+                      {'text': 'Hi '},
+                      {
+                        'id': 'r11_1_fpad_s',
+                        'tag': 'span',
+                        'style': {
+                          'display': 'inline',
+                          'color': 'transparent',
+                          'vertical-align': '8px',
+                          'border-left-width': '2px',
+                          'border-left-style': 'solid',
+                          'border-left-color': '#000000',
+                          'background-image': 'linear-gradient(#0000ff, #0000ff)',
+                        },
+                        'text': {'font-family': 'sans-serif', 'font-size': '16px', 'line-height': '22px', 'color': 'transparent'},
+                        'children': [
+                          {'text': 'R11VAP'},
+                        ],
+                      },
+                    ],
+                  },
+                ],
+              },
+              {
+                'id': 'r11_1_fbor',
+                'tag': 'div',
+                'style': {'display': 'block', 'width': '260px', 'color': '#000000'},
+                'children': [
+                  {
+                    'id': 'r11_1_fbor_p',
+                    'tag': 'p',
+                    'style': {'display': 'block', 'width': '260px', 'color': '#000000'},
+                    'text': {'font-family': 'sans-serif', 'font-size': '16px', 'line-height': '22px', 'color': '#000000'},
+                    'children': [
+                      {
+                        'id': 'r11_1_fbor_fl',
+                        'tag': 'span',
+                        'style': {'display': 'block', 'float': 'left', 'width': '32px', 'height': '32px'},
+                      },
+                      {'text': 'Hi '},
+                      {
+                        'id': 'r11_1_fbor_s',
+                        'tag': 'span',
+                        'style': {
+                          'display': 'inline',
+                          'color': 'transparent',
+                          'vertical-align': '8px',
+                          'border-left-width': '2px',
+                          'border-left-style': 'solid',
+                          'border-left-color': '#000000',
+                          'background-image': 'linear-gradient(#0000ff, #0000ff)',
+                          'background-origin': 'border-box',
+                        },
+                        'text': {'font-family': 'sans-serif', 'font-size': '16px', 'line-height': '22px', 'color': 'transparent'},
+                        'children': [
+                          {'text': 'R11VAO'},
+                        ],
+                      },
+                    ],
+                  },
+                ],
+              },
+              // 2: Hard transition (0%, 50%, 50%, 100%) `#0000ff80 -> #00ff0080` over red on 2 words (InlineFlow & FloatText)
+              {
+                'id': 'r11_2_inline',
+                'tag': 'p',
+                'style': {'display': 'block', 'width': '300px', 'color': '#111111'},
+                'text': {'font-family': 'sans-serif', 'font-size': '16px', 'line-height': '22px', 'color': '#111111'},
+                'children': [
+                  {'text': 'Hi '},
+                  {
+                    'id': 'r11_2_is',
+                    'tag': 'span',
+                    'style': {
+                      'display': 'inline',
+                      'padding-left': '1px',
+                      'color': 'transparent',
+                      'background-color': '#ff0000',
+                      'background-clip': 'border-box, text',
+                      'background-image':
+                          'linear-gradient(to right, rgba(0, 0, 255, 0.5) 0%, rgba(0, 0, 255, 0.5) 50%, rgba(0, 255, 0, 0.5) 50%, rgba(0, 255, 0, 0.5) 100%), none',
+                    },
+                    'text': {'font-family': 'sans-serif', 'font-size': '16px', 'line-height': '22px', 'color': 'transparent'},
+                    'children': [
+                      {'text': 'R1121 R1122'},
+                    ],
+                  },
+                ],
+              },
+              {
+                'id': 'r11_2_float',
+                'tag': 'div',
+                'style': {'display': 'block', 'width': '300px', 'color': '#111111'},
+                'children': [
+                  {
+                    'id': 'r11_2_fp',
+                    'tag': 'p',
+                    'style': {'display': 'block', 'width': '300px', 'color': '#111111'},
+                    'text': {'font-family': 'sans-serif', 'font-size': '16px', 'line-height': '22px', 'color': '#111111'},
+                    'children': [
+                      {
+                        'id': 'r11_2_fb',
+                        'tag': 'span',
+                        'style': {'display': 'block', 'float': 'left', 'width': '24px', 'height': '24px'},
+                      },
+                      {'text': 'Hi '},
+                      {
+                        'id': 'r11_2_fs',
+                        'tag': 'span',
+                        'style': {
+                          'display': 'inline',
+                          'padding-left': '1px',
+                          'color': 'transparent',
+                          'background-color': '#ff0000',
+                          'background-clip': 'border-box, text',
+                          'background-image':
+                              'linear-gradient(to right, rgba(0, 0, 255, 0.5) 0%, rgba(0, 0, 255, 0.5) 50%, rgba(0, 255, 0, 0.5) 50%, rgba(0, 255, 0, 0.5) 100%), none',
+                        },
+                        'text': {'font-family': 'sans-serif', 'font-size': '16px', 'line-height': '22px', 'color': 'transparent'},
+                        'children': [
+                          {'text': 'R11F1 R11F2'},
+                        ],
+                      },
+                    ],
+                  },
+                ],
+              },
+              // 3: Fixed-width `60px 100% no-repeat` blue over red on 2 words (InlineFlow & FloatText)
+              {
+                'id': 'r11_3_inline',
+                'tag': 'p',
+                'style': {'display': 'block', 'width': '300px', 'color': '#111111'},
+                'text': {'font-family': 'sans-serif', 'font-size': '16px', 'line-height': '22px', 'color': '#111111'},
+                'children': [
+                  {'text': 'Hi '},
+                  {
+                    'id': 'r11_3_is',
+                    'tag': 'span',
+                    'style': {
+                      'display': 'inline',
+                      'padding-left': '1px',
+                      'color': 'transparent',
+                      'background-color': '#ff0000',
+                      'background-clip': 'border-box, text',
+                      'background-repeat': 'no-repeat',
+                      'background-size': '60px 100%, auto',
+                      'background-image': 'linear-gradient(#0000ff, #0000ff), none',
+                    },
+                    'text': {'font-family': 'sans-serif', 'font-size': '16px', 'line-height': '22px', 'color': 'transparent'},
+                    'children': [
+                      {'text': 'R113A R113B'},
+                    ],
+                  },
+                ],
+              },
+              {
+                'id': 'r11_3_float',
+                'tag': 'div',
+                'style': {'display': 'block', 'width': '300px', 'color': '#111111'},
+                'children': [
+                  {
+                    'id': 'r11_3_fp',
+                    'tag': 'p',
+                    'style': {'display': 'block', 'width': '300px', 'color': '#111111'},
+                    'text': {'font-family': 'sans-serif', 'font-size': '16px', 'line-height': '22px', 'color': '#111111'},
+                    'children': [
+                      {
+                        'id': 'r11_3_fb',
+                        'tag': 'span',
+                        'style': {'display': 'block', 'float': 'left', 'width': '24px', 'height': '24px'},
+                      },
+                      {'text': 'Hi '},
+                      {
+                        'id': 'r11_3_fs',
+                        'tag': 'span',
+                        'style': {
+                          'display': 'inline',
+                          'padding-left': '1px',
+                          'color': 'transparent',
+                          'background-color': '#ff0000',
+                          'background-clip': 'border-box, text',
+                          'background-repeat': 'no-repeat',
+                          'background-size': '60px 100%, auto',
+                          'background-image': 'linear-gradient(#0000ff, #0000ff), none',
+                        },
+                        'text': {'font-family': 'sans-serif', 'font-size': '16px', 'line-height': '22px', 'color': 'transparent'},
+                        'children': [
+                          {'text': 'R113C R113D'},
+                        ],
+                      },
+                    ],
+                  },
+                ],
+              },
+              // 4: Right-aligned `50% 100% no-repeat; background-position-x: 100%` with `padding-left: 40px; padding-top: 1px` (InlineFlow & FloatText)
+              {
+                'id': 'r11_4_inline',
+                'tag': 'p',
+                'style': {'display': 'block', 'width': '300px', 'color': '#111111'},
+                'text': {'font-family': 'sans-serif', 'font-size': '16px', 'line-height': '22px', 'color': '#111111'},
+                'children': [
+                  {'text': 'Hi '},
+                  {
+                    'id': 'r11_4_is',
+                    'tag': 'span',
+                    'style': {
+                      'display': 'inline',
+                      'padding-left': '40px',
+                      'padding-top': '1px',
+                      'color': 'transparent',
+                      'background-color': '#ff0000',
+                      'background-clip': 'border-box, text',
+                      'background-repeat': 'no-repeat',
+                      'background-size': '50% 100%, auto',
+                      'background-position-x': '100%',
+                      'background-image': 'linear-gradient(#0000ff, #0000ff), none',
+                    },
+                    'text': {'font-family': 'sans-serif', 'font-size': '16px', 'line-height': '22px', 'color': 'transparent'},
+                    'children': [
+                      {'text': 'R114MM'},
+                    ],
+                  },
+                ],
+              },
+              {
+                'id': 'r11_4_float',
+                'tag': 'div',
+                'style': {'display': 'block', 'width': '300px', 'color': '#111111'},
+                'children': [
+                  {
+                    'id': 'r11_4_fp',
+                    'tag': 'p',
+                    'style': {'display': 'block', 'width': '300px', 'color': '#111111'},
+                    'text': {'font-family': 'sans-serif', 'font-size': '16px', 'line-height': '22px', 'color': '#111111'},
+                    'children': [
+                      {
+                        'id': 'r11_4_fb',
+                        'tag': 'span',
+                        'style': {'display': 'block', 'float': 'left', 'width': '24px', 'height': '24px'},
+                      },
+                      {'text': 'Hi '},
+                      {
+                        'id': 'r11_4_fs',
+                        'tag': 'span',
+                        'style': {
+                          'display': 'inline',
+                          'padding-left': '40px',
+                          'padding-top': '1px',
+                          'color': 'transparent',
+                          'background-color': '#ff0000',
+                          'background-clip': 'border-box, text',
+                          'background-repeat': 'no-repeat',
+                          'background-size': '50% 100%, auto',
+                          'background-position-x': '100%',
+                          'background-image': 'linear-gradient(#0000ff, #0000ff), none',
+                        },
+                        'text': {'font-family': 'sans-serif', 'font-size': '16px', 'line-height': '22px', 'color': 'transparent'},
+                        'children': [
+                          {'text': 'R114FM'},
+                        ],
+                      },
+                    ],
+                  },
+                ],
+              },
               {
                 'id': 'sel',
                 'tag': 'select',
@@ -5954,7 +6418,7 @@ void main() {
 
     // 1. Live accessibility semantics test: shadowed label & stacked text-clip must produce ONE semantic node each!
     tester.view.devicePixelRatio = 1.0;
-    tester.view.physicalSize = const Size(390, 6600);
+    tester.view.physicalSize = const Size(390, 7600);
     addTearDown(tester.view.resetPhysicalSize);
     addTearDown(tester.view.resetDevicePixelRatio);
     final semantics = tester.ensureSemantics();
@@ -5964,7 +6428,7 @@ void main() {
         Directionality(
           textDirection: TextDirection.ltr,
           child: MediaQuery(
-            data: const MediaQueryData(size: Size(390, 6600)),
+            data: const MediaQueryData(size: Size(390, 7600)),
             child: RepaintBoundary(key: boundaryKey, child: const ParityScreen()),
           ),
         ),
@@ -6315,7 +6779,7 @@ void main() {
       reason: 'Inline occluded text-clipped red must NOT paint red pixels',
     );
     final floatTexts = find.byWidgetPredicate((w) => w.runtimeType.toString() == 'FloatText');
-    expect(floatTexts, findsNWidgets(18));
+    expect(floatTexts, findsNWidgets(24));
     final blufRect = tester.getRect(floatTexts.at(1));
     expect(
       hasPixelInRect(blufRect, (r, g, b, a) => b > 220 && r < 30 && g < 30 && a > 200),
@@ -6682,6 +7146,85 @@ void main() {
       final r = tester.getRect(find.text(lbl));
       expect(hasPixelInRect(r, isDeepPurple3F1FDF), isTrue, reason: '\$lbl must composite ~#3F1FDF');
       expect(hasPixelInRect(r, isReversed9F1F7F), isFalse, reason: '\$lbl must NOT reverse to #9F1F7F');
+    }
+
+    // Re-Audit #11 P1 #1: FloatText `vertical-align: 8px` matches 30.0px height & coincident border/fill bounds (padding-box & border-box)!
+    expect(tester.getSize(floatTexts.at(18)).height, closeTo(30.0, 0.01),
+        reason: 'FloatText vertical-align: 8px (black text) must measure exact 30.0px height');
+    for (final (idx, label) in [(19, 'padding-box'), (20, 'border-box')]) {
+      final fr = tester.getRect(floatTexts.at(idx));
+      expect(fr.height, closeTo(30.0, 0.01),
+          reason: 'FloatText vertical-align: 8px (\$label) must measure exact 30.0px height');
+      // Span starts after 32px float + 'Hi ' (~48px) = ~80px from FloatText left:
+      final spanArea = Rect.fromLTRB(fr.left + 72, fr.top, fr.right, fr.bottom);
+      var fBlueMinY = h, fBlueMaxY = -1, fBlkMinY = h, fBlkMaxY = -1;
+      for (var y = spanArea.top.floor().clamp(0, h - 1); y < spanArea.bottom.ceil().clamp(0, h); y++) {
+        for (var x = spanArea.left.floor().clamp(0, w - 1); x < spanArea.right.ceil().clamp(0, w); x++) {
+          final off = (y * w + x) * 4;
+          final R = buf[off], G = buf[off + 1], B = buf[off + 2], A = buf[off + 3];
+          if (A > 200 && B > 220 && R < 30 && G < 30) {
+            if (y < fBlueMinY) fBlueMinY = y;
+            if (y > fBlueMaxY) fBlueMaxY = y;
+          }
+          if (x < spanArea.left + 20 && A > 200 && R < 20 && G < 20 && B < 20) {
+            if (y < fBlkMinY) fBlkMinY = y;
+            if (y > fBlkMaxY) fBlkMaxY = y;
+          }
+        }
+      }
+      expect(fBlueMaxY, greaterThan(fBlueMinY), reason: 'FloatText \$label must paint blue fill');
+      expect(fBlkMaxY, greaterThan(fBlkMinY), reason: 'FloatText \$label must paint 2px black border');
+      expect((fBlkMinY - fBlueMinY).abs(), lessThanOrEqualTo(1),
+          reason: 'FloatText \$label border top (\$fBlkMinY) must match blue fill top (\$fBlueMinY)');
+      expect((fBlkMaxY - fBlueMaxY).abs(), lessThanOrEqualTo(1),
+          reason: 'FloatText \$label border bottom (\$fBlkMaxY) must match blue fill bottom (\$fBlueMaxY)');
+    }
+
+    // Re-Audit #11 P2 #2: Hard stop (0%, 50%, 50%, 100%) #0000ff80 -> #00ff0080 over red (InlineFlow & FloatText)!
+    bool isSolidPurple7F0080(int R, int G, int B, int A) =>
+        R >= 118 && R <= 138 && G < 12 && B >= 118 && B <= 138 && A > 240;
+    bool isSolidOlive7F8000(int R, int G, int B, int A) =>
+        R >= 118 && R <= 138 && G >= 118 && G <= 138 && B < 12 && A > 240;
+    bool isBlended7F1C65(int R, int G, int B, int A) =>
+        R >= 115 && R <= 140 && G >= 15 && G <= 110 && B >= 15 && B <= 115 && A > 240;
+    for (final (w1, w2) in [('R1121', 'R1122'), ('R11F1', 'R11F2')]) {
+      final r1 = tester.getRect(find.text(w1));
+      final r2 = tester.getRect(find.text(w2));
+      expect(countPixelsInRect(r1, isSolidPurple7F0080), greaterThan(500),
+          reason: '\$w1 must render solid #7F0080');
+      expect(countPixelsInRect(r2, isSolidOlive7F8000), greaterThan(500),
+          reason: '\$w2 must render solid #7F8000 after 50% hard stop');
+      expect(countPixelsInRect(r2, isBlended7F1C65), 0,
+          reason: '\$w2 must have ZERO blended #7F1C65 pixels');
+    }
+
+    // Re-Audit #11 P2 #3: Fixed-width `60px 100% no-repeat` blue over red on 2 words (InlineFlow & FloatText)!
+    for (final (w1, w2) in [('R113A', 'R113B'), ('R113C', 'R113D')]) {
+      final r1 = tester.getRect(find.text(w1));
+      final r2 = tester.getRect(find.text(w2));
+      expect(countPixelsInRect(r1, (R, G, B, A) => B > 220 && R < 30 && G < 30 && A > 200), greaterThan(300),
+          reason: '\$w1 must have blue pixels under 60px tile');
+      expect(countPixelsInRect(r2, (R, G, B, A) => B > 220 && R < 30 && G < 30 && A > 200), 0,
+          reason: '\$w2 must have ZERO blue pixels (60px tile must NOT restart per word)');
+      expect(countPixelsInRect(r2, (R, G, B, A) => R > 200 && G < 40 && B < 40 && A > 200), greaterThan(400),
+          reason: '\$w2 must render pure red glyphs');
+    }
+
+    // Re-Audit #11 P2 #4: Right-aligned `50% 100% no-repeat; background-position-x: 100%` with `padding-left: 40px; padding-top: 1px`!
+    expect(inlineFlowHeightOf('R114MM'), closeTo(22.0, 0.01),
+        reason: 'Right-aligned padded span must keep exact 22.0px line height');
+    for (final lbl in ['R114MM', 'R114FM']) {
+      final r = tester.getRect(find.text(lbl));
+      final right40 = Rect.fromLTRB(r.right - 40, r.top, r.right, r.bottom);
+      final left24 = Rect.fromLTRB(r.left, r.top, r.left + 24, r.bottom);
+      expect(countPixelsInRect(right40, (R, G, B, A) => B > 220 && R < 30 && G < 30 && A > 200), greaterThan(400),
+          reason: '\$lbl right 40px must be solid blue aligned to border-box');
+      expect(countPixelsInRect(right40, (R, G, B, A) => R > 200 && G < 40 && B < 40 && A > 200), 0,
+          reason: '\$lbl right 40px must have ZERO red pixels');
+      expect(countPixelsInRect(left24, (R, G, B, A) => R > 200 && G < 40 && B < 40 && A > 200), greaterThan(200),
+          reason: '\$lbl left 24px must remain pure red');
+      expect(countPixelsInRect(left24, (R, G, B, A) => B > 220 && R < 30 && G < 30 && A > 200), 0,
+          reason: '\$lbl left 24px must have ZERO blue pixels');
     }
 
     // Re-Audit #9 P2 #5 + Re-Audit #10 P2 #4b: transparent canvas straight-RGBA alpha (~0xC0 outside, ~0xE0 inside)!
