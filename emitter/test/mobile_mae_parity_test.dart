@@ -3299,6 +3299,120 @@ void main() {
       expect(coBorderPad, contains('dx: -4'));
       expect(coBorderPad, contains('dy: -4'));
       expect(coBorderPad, contains('clipInset: true'));
+
+      // 56. Re-Audit #26 P2: `background-repeat: space` with `background-clip != background-origin`
+      //     must space tiles over `originInset` while clipping independently to `clipEdges`
+      //     (both blocks via InsetClip/RoundInsetClip and FloatText via InlineFrameSpan + negative/relative inset).
+      String emitSpacedBlock(Map<String, String> boxStyle) => _emit({
+        'id': 'r26_blk',
+        'tag': 'div',
+        'style': {
+          'display': 'block',
+          'box-sizing': 'border-box',
+          'width': '68px',
+          'height': '26px',
+          'background-color': '#ffff00',
+          'background-image': 'linear-gradient(#0000ff, #0000ff)',
+          'background-size': '20px 100%',
+          'background-repeat': 'space no-repeat',
+          ...boxStyle,
+        },
+      });
+      // Block Direction 1: origin=content-box [8,4,12,4], clip=padding-box [4,4,4,4]
+      final blkSpaceDir1 = emitSpacedBlock(const {
+        'border-left-width': '4px',
+        'border-right-width': '4px',
+        'border-top-width': '4px',
+        'border-bottom-width': '4px',
+        'border-left-style': 'solid',
+        'border-right-style': 'solid',
+        'border-top-style': 'solid',
+        'border-bottom-style': 'solid',
+        'border-left-color': 'rgba(0, 0, 0, 0)',
+        'border-right-color': 'rgba(0, 0, 0, 0)',
+        'border-top-color': 'rgba(0, 0, 0, 0)',
+        'border-bottom-color': 'rgba(0, 0, 0, 0)',
+        'padding-left': '4px',
+        'padding-right': '8px',
+        'background-origin': 'content-box',
+        'background-clip': 'padding-box',
+      });
+      expect(blkSpaceDir1, contains('InsetClip('));
+      expect(blkSpaceDir1, contains('GradientBand('));
+      expect(blkSpaceDir1, contains('spaceX: true'));
+      expect(blkSpaceDir1, contains('fromLTRB(8, 4, 12, 4'));
+      expect(blkSpaceDir1, isNot(contains('clipInset: true')));
+
+      // Block Direction 2: origin=padding-box [0], clip=content-box [10,0,10,0]
+      final blkSpaceDir2 = emitSpacedBlock(const {
+        'padding-left': '10px',
+        'padding-right': '10px',
+        'background-origin': 'padding-box',
+        'background-clip': 'content-box',
+      });
+      expect(blkSpaceDir2, contains('InsetClip('));
+      expect(blkSpaceDir2, contains('GradientBand('));
+      expect(blkSpaceDir2, contains('spaceX: true'));
+      expect(blkSpaceDir2, isNot(contains('clipInset: true')));
+
+      // Rounded block: exercises RoundInsetClip with inner corner radii
+      final blkSpaceRound = emitSpacedBlock(const {
+        'border-top-left-radius': '16px',
+        'border-top-right-radius': '16px',
+        'border-bottom-right-radius': '16px',
+        'border-bottom-left-radius': '16px',
+        'padding-left': '10px',
+        'padding-right': '10px',
+        'background-origin': 'padding-box',
+        'background-clip': 'content-box',
+      });
+      expect(blkSpaceRound, contains('RoundInsetClip('));
+      expect(blkSpaceRound, contains('spaceX: true'));
+      expect(blkSpaceRound, isNot(contains('clipInset: true')));
+
+      // FloatText Direction 1: InlineFrameSpan inset by clipEdges (4,0,4,0) and GradientBand inset = origin - clip (4,0,8,0)
+      final flSpaceDir1 = emitFloatClipOrigin(const {
+        'border-left-width': '4px',
+        'border-right-width': '4px',
+        'border-top-width': '4px',
+        'border-bottom-width': '4px',
+        'border-left-style': 'solid',
+        'border-right-style': 'solid',
+        'border-top-style': 'solid',
+        'border-bottom-style': 'solid',
+        'border-left-color': 'rgba(0, 0, 0, 0)',
+        'border-right-color': 'rgba(0, 0, 0, 0)',
+        'border-top-color': 'rgba(0, 0, 0, 0)',
+        'border-bottom-color': 'rgba(0, 0, 0, 0)',
+        'padding-left': '4px',
+        'padding-right': '8px',
+        'background-color': '#ffff00',
+        'background-image': 'linear-gradient(#0000ff, #0000ff)',
+        'background-size': '20px 100%',
+        'background-repeat': 'space no-repeat',
+        'background-origin': 'content-box',
+        'background-clip': 'padding-box',
+      });
+      expect(flSpaceDir1, contains('InlineFrameSpan('));
+      expect(flSpaceDir1, contains('spaceX: true'));
+      expect(flSpaceDir1, contains('only(left: 4, right: 8'));
+      expect(flSpaceDir1, isNot(contains('clipInset: true')));
+
+      // FloatText Direction 2: InlineFrameSpan inset by clipEdges (10,0,10,0) and GradientBand inset = origin - clip (-10,0,-10,0)
+      final flSpaceDir2 = emitFloatClipOrigin(const {
+        'padding-left': '10px',
+        'padding-right': '10px',
+        'background-color': '#ffff00',
+        'background-image': 'linear-gradient(#0000ff, #0000ff)',
+        'background-size': '20px 100%',
+        'background-repeat': 'space no-repeat',
+        'background-origin': 'padding-box',
+        'background-clip': 'content-box',
+      });
+      expect(flSpaceDir2, contains('InlineFrameSpan('));
+      expect(flSpaceDir2, contains('spaceX: true'));
+      expect(flSpaceDir2, contains('horizontal: -10'));
+      expect(flSpaceDir2, isNot(contains('clipInset: true')));
     });
 
     test('5b: opacity percentage syntax lowers to normalized [0, 1] double', () {
@@ -7480,8 +7594,176 @@ void main() {
           },
         }, id: 'float_clip_origin_screen');
 
+        // Dedicated 390x844 screen for Re-Audit #26 P2 spaced gradients (`background-repeat: space`)
+        // when `background-clip` differs from `background-origin` (both directions, block + FloatText,
+        // vertical `no-repeat space`, and rounded `border-radius` via `RoundInsetClip`).
+        final spacedClipOriginPage = Page.fromJson({
+          'viewport': {'width': 390, 'height': 844},
+          'root': {
+            'id': 'sco_root',
+            'tag': 'div',
+            'style': {
+              'display': 'flex',
+              'flex-direction': 'column',
+              'row-gap': '20px',
+              'width': '390px',
+              'padding-left': '16px',
+              'padding-top': '16px',
+              'background-color': '#ffffff',
+            },
+            'children': [
+              // Row 0: Block fixtures (Dir 1, Dir 2, Vertical space, Rounded Dir 2)
+              {
+                'id': 'sco_blocks',
+                'tag': 'div',
+                'style': {'display': 'flex', 'flex-direction': 'row', 'column-gap': '16px', 'align-items': 'flex-start'},
+                'children': [
+                  // 0: Block Direction 1 (68x26, border 4px, padding 0 8px 0 4px, origin content-box, clip padding-box)
+                  //    -> 4 all-yellow rows top/bottom + 18 rows of `8Y 20B 8Y 20B 12Y` (720B / 1048Y)
+                  {
+                    'id': 'sco_blk_dir1',
+                    'tag': 'div',
+                    'style': {
+                      'display': 'block',
+                      'box-sizing': 'border-box',
+                      'width': '68px',
+                      'height': '26px',
+                      'border-left-width': '4px',
+                      'border-right-width': '4px',
+                      'border-top-width': '4px',
+                      'border-bottom-width': '4px',
+                      'border-left-style': 'solid',
+                      'border-right-style': 'solid',
+                      'border-top-style': 'solid',
+                      'border-bottom-style': 'solid',
+                      'border-left-color': 'rgba(0, 0, 0, 0)',
+                      'border-right-color': 'rgba(0, 0, 0, 0)',
+                      'border-top-color': 'rgba(0, 0, 0, 0)',
+                      'border-bottom-color': 'rgba(0, 0, 0, 0)',
+                      'padding-left': '4px',
+                      'padding-right': '8px',
+                      'background-color': '#ffff00',
+                      'background-image': 'linear-gradient(#0000ff, #0000ff)',
+                      'background-size': '20px 100%',
+                      'background-repeat': 'space no-repeat',
+                      'background-origin': 'content-box',
+                      'background-clip': 'padding-box',
+                    },
+                  },
+                  // 1: Block Direction 2 (68x26, border 0, padding 0 10px, origin padding-box, clip content-box)
+                  //    -> 26 rows of `10Y 10B 4Y 20B 4Y 10B 10Y` (1040B / 728Y)
+                  {
+                    'id': 'sco_blk_dir2',
+                    'tag': 'div',
+                    'style': {
+                      'display': 'block',
+                      'box-sizing': 'border-box',
+                      'width': '68px',
+                      'height': '26px',
+                      'padding-left': '10px',
+                      'padding-right': '10px',
+                      'background-color': '#ffff00',
+                      'background-image': 'linear-gradient(#0000ff, #0000ff)',
+                      'background-size': '20px 100%',
+                      'background-repeat': 'space no-repeat',
+                      'background-origin': 'padding-box',
+                      'background-clip': 'content-box',
+                    },
+                  },
+                  // 2: Vertical `no-repeat space` block (26x68, border 0, padding 10px 0, origin padding-box, clip content-box)
+                  //    -> 26 columns of `10Y 10B 4Y 20B 4Y 10B 10Y` (1040B / 728Y)
+                  {
+                    'id': 'sco_blk_vert',
+                    'tag': 'div',
+                    'style': {
+                      'display': 'block',
+                      'box-sizing': 'border-box',
+                      'width': '26px',
+                      'height': '68px',
+                      'padding-top': '10px',
+                      'padding-bottom': '10px',
+                      'background-color': '#ffff00',
+                      'background-image': 'linear-gradient(#0000ff, #0000ff)',
+                      'background-size': '100% 20px',
+                      'background-repeat': 'no-repeat space',
+                      'background-origin': 'padding-box',
+                      'background-clip': 'content-box',
+                    },
+                  },
+                  // 3: Rounded block exercising `RoundInsetClip` (68x26, border-radius 16px, padding 0 10px,
+                  //    origin padding-box, clip content-box) -> corner (10,0) clipped yellow, mid row `10Y 10B 4Y 20B 4Y 10B 10Y`
+                  {
+                    'id': 'sco_blk_round',
+                    'tag': 'div',
+                    'style': {
+                      'display': 'block',
+                      'box-sizing': 'border-box',
+                      'width': '68px',
+                      'height': '26px',
+                      'border-top-left-radius': '16px',
+                      'border-top-right-radius': '16px',
+                      'border-bottom-right-radius': '16px',
+                      'border-bottom-left-radius': '16px',
+                      'padding-left': '10px',
+                      'padding-right': '10px',
+                      'background-color': '#ffff00',
+                      'background-image': 'linear-gradient(#0000ff, #0000ff)',
+                      'background-size': '20px 100%',
+                      'background-repeat': 'space no-repeat',
+                      'background-origin': 'padding-box',
+                      'background-clip': 'content-box',
+                    },
+                  },
+                ],
+              },
+              // Row 1: FloatText fixtures (Dir 1 & Dir 2)
+              {
+                'id': 'sco_floats',
+                'tag': 'div',
+                'style': {'display': 'flex', 'flex-direction': 'row', 'column-gap': '12px', 'padding-top': '8px'},
+                'children': [
+                  // FloatText Direction 1
+                  floatClipOriginBox('sco_fl_dir1', const {
+                    'border-left-width': '4px',
+                    'border-right-width': '4px',
+                    'border-top-width': '4px',
+                    'border-bottom-width': '4px',
+                    'border-left-style': 'solid',
+                    'border-right-style': 'solid',
+                    'border-top-style': 'solid',
+                    'border-bottom-style': 'solid',
+                    'border-left-color': 'rgba(0, 0, 0, 0)',
+                    'border-right-color': 'rgba(0, 0, 0, 0)',
+                    'border-top-color': 'rgba(0, 0, 0, 0)',
+                    'border-bottom-color': 'rgba(0, 0, 0, 0)',
+                    'padding-left': '4px',
+                    'padding-right': '8px',
+                    'background-color': '#ffff00',
+                    'background-image': 'linear-gradient(#0000ff, #0000ff)',
+                    'background-size': '20px 100%',
+                    'background-repeat': 'space no-repeat',
+                    'background-origin': 'content-box',
+                    'background-clip': 'padding-box',
+                  }),
+                  // FloatText Direction 2
+                  floatClipOriginBox('sco_fl_dir2', const {
+                    'padding-left': '10px',
+                    'padding-right': '10px',
+                    'background-color': '#ffff00',
+                    'background-image': 'linear-gradient(#0000ff, #0000ff)',
+                    'background-size': '20px 100%',
+                    'background-repeat': 'space no-repeat',
+                    'background-origin': 'padding-box',
+                    'background-clip': 'content-box',
+                  }),
+                ],
+              },
+            ],
+          },
+        }, id: 'spaced_clip_origin_screen');
+
         writePackage(
-          [page, alphaPage, propPage, floatParityPage, floatClipOriginPage],
+          [page, alphaPage, propPage, floatParityPage, floatClipOriginPage, spacedClipOriginPage],
           outDir.path,
           name: 'parity_pkg',
           options: const Options(
@@ -8730,6 +9012,172 @@ void main() {
       expect(lG, lessThan(10));
       expect(lB, inInclusiveRange(12, 30), reason: 'fco_bor dx=4 must sample border-box shader at 4.5/56 (blue ~20, got \$lB)');
       expect(lR, inInclusiveRange(225, 245));
+    }
+
+    // Re-Audit #26 P2: live Flutter pixel checks for `background-repeat: space` with
+    // `background-clip != background-origin` (both directions in block & FloatText,
+    // vertical `no-repeat space`, and rounded `RoundInsetClip`) at 390x844 DPR 1!
+    final scoKey = GlobalKey();
+    await tester.pumpWidget(
+      Directionality(
+        textDirection: TextDirection.ltr,
+        child: MediaQuery(
+          data: const MediaQueryData(size: Size(390, 844)),
+          child: RepaintBoundary(key: scoKey, child: const SpacedClipOriginScreen()),
+        ),
+      ),
+    );
+    expect(tester.takeException(), isNull);
+    final scoBoundary = scoKey.currentContext!.findRenderObject()! as RenderRepaintBoundary;
+    final scoBytes = await tester.runAsync(() async {
+      final img = await scoBoundary.toImage(pixelRatio: 1.0);
+      final data = await img.toByteData(format: ui.ImageByteFormat.rawRgba);
+      return (w: img.width, h: img.height, buf: data!.buffer.asUint8List());
+    });
+    expect(scoBytes, isNotNull);
+    final sw = scoBytes!.w, sh = scoBytes.h, sbuf = scoBytes.buf;
+    (int, int, int, int) scoPx(int x, int y) {
+      final off = (y * sw + x) * 4;
+      return (sbuf[off], sbuf[off + 1], sbuf[off + 2], sbuf[off + 3]);
+    }
+    String runSpec(Iterable<(int, int, int, int)> pixels) {
+      final parts = <String>[];
+      String? cur;
+      var cnt = 0;
+      for (final (R, G, B, A) in pixels) {
+        final tag = isBlue(R, G, B, A) ? 'B' : (isYellow(R, G, B, A) ? 'Y' : '?');
+        if (tag == cur) {
+          cnt++;
+        } else {
+          if (cur != null) parts.add('\$cnt\$cur');
+          cur = tag;
+          cnt = 1;
+        }
+      }
+      if (cur != null) parts.add('\$cnt\$cur');
+      return parts.join(' ');
+    }
+    ({int blue, int yellow}) countBox(int x0, int y0, int w, int h) {
+      var b = 0, yCnt = 0;
+      for (var y = y0; y < y0 + h; y++) {
+        for (var x = x0; x < x0 + w; x++) {
+          final (R, G, B, A) = scoPx(x, y);
+          if (isBlue(R, G, B, A)) b++;
+          if (isYellow(R, G, B, A)) yCnt++;
+        }
+      }
+      return (blue: b, yellow: yCnt);
+    }
+
+    // Row 0 blocks sit at y=16 with left x = 16, 100 (16+68+16), 184 (100+68+16), 226 (184+26+16).
+    // 0: Block Direction 1 (68x26, origin=content-box [48px], clip=padding-box [60px])
+    {
+      const x0 = 16, y0 = 16;
+      for (var dy = 0; dy < 26; dy++) {
+        final row = runSpec([for (var dx = 0; dx < 68; dx++) scoPx(x0 + dx, y0 + dy)]);
+        if (dy < 4 || dy >= 22) {
+          expect(row, '68Y', reason: 'sco_blk_dir1 border row dy=\$dy must be 68Y (got \$row)');
+        } else {
+          expect(row, '8Y 20B 8Y 20B 12Y', reason: 'sco_blk_dir1 row dy=\$dy must be 8Y 20B 8Y 20B 12Y (got \$row)');
+        }
+      }
+      final cnt = countBox(x0, y0, 68, 26);
+      expect(cnt.blue, 720, reason: 'sco_blk_dir1 blue pixels must be 720');
+      expect(cnt.yellow, 1048, reason: 'sco_blk_dir1 yellow pixels must be 1048');
+    }
+
+    // 1: Block Direction 2 (68x26, origin=padding-box [68px], clip=content-box [48px])
+    {
+      const x0 = 100, y0 = 16;
+      for (var dy = 0; dy < 26; dy++) {
+        final row = runSpec([for (var dx = 0; dx < 68; dx++) scoPx(x0 + dx, y0 + dy)]);
+        expect(row, '10Y 10B 4Y 20B 4Y 10B 10Y', reason: 'sco_blk_dir2 row dy=\$dy must be 10Y 10B 4Y 20B 4Y 10B 10Y (got \$row)');
+      }
+      final cnt = countBox(x0, y0, 68, 26);
+      expect(cnt.blue, 1040, reason: 'sco_blk_dir2 blue pixels must be 1040');
+      expect(cnt.yellow, 728, reason: 'sco_blk_dir2 yellow pixels must be 728');
+    }
+
+    // 2: Vertical `no-repeat space` Block (26x68, origin=padding-box [68px], clip=content-box [48px])
+    {
+      const x0 = 184, y0 = 16;
+      for (var dx = 0; dx < 26; dx++) {
+        final col = runSpec([for (var dy = 0; dy < 68; dy++) scoPx(x0 + dx, y0 + dy)]);
+        expect(col, '10Y 10B 4Y 20B 4Y 10B 10Y', reason: 'sco_blk_vert col dx=\$dx must be 10Y 10B 4Y 20B 4Y 10B 10Y (got \$col)');
+      }
+      final cnt = countBox(x0, y0, 26, 68);
+      expect(cnt.blue, 1040, reason: 'sco_blk_vert blue pixels must be 1040');
+      expect(cnt.yellow, 728, reason: 'sco_blk_vert yellow pixels must be 728');
+    }
+
+    // 3: Rounded Block exercising `RoundInsetClip` (68x26, border-radius 16px, padding 0 10px)
+    {
+      const x0 = 226, y0 = 16;
+      final midRow = runSpec([for (var dx = 0; dx < 68; dx++) scoPx(x0 + dx, y0 + 13)]);
+      expect(midRow, '10Y 10B 4Y 20B 4Y 10B 10Y', reason: 'sco_blk_round center row must be 10Y 10B 4Y 20B 4Y 10B 10Y (got \$midRow)');
+      // Top-left inner corner (dx=10, dy=2) is strictly inside outer radius-13 yellow box
+      // but strictly outside RoundInsetClip's elliptical(4.875, 13) inner arc -> clipped to pure yellow!
+      // Meanwhile (dx=15, dy=2) is inside both -> pure blue!
+      final (cR, cG, cB, cA) = scoPx(x0 + 10, y0 + 2);
+      expect(isYellow(cR, cG, cB, cA), isTrue, reason: 'sco_blk_round inner corner (10,2) must be clipped by RoundInsetClip to yellow (got \$cR,\$cG,\$cB)');
+      final (bR, bG, bB, bA) = scoPx(x0 + 15, y0 + 2);
+      expect(isBlue(bR, bG, bB, bA), isTrue, reason: 'sco_blk_round interior (15,2) must be blue (got \$bR,\$bG,\$bB)');
+    }
+
+    // Row 1 FloatText fixtures (Dir 1 & Dir 2)
+    final scoFloats = find.byType(FloatText);
+    expect(scoFloats, findsNWidgets(2));
+    ({int x0, int x1, int y0, int y1}) findScoFloatBounds(int idx) {
+      final r = tester.getRect(scoFloats.at(idx));
+      var x0 = sw, x1 = -1, y0 = sh, y1 = -1;
+      for (var y = (r.top - 8).floor().clamp(0, sh - 1); y < (r.top + 32).ceil().clamp(0, sh); y++) {
+        for (var x = (r.left + 72).floor().clamp(0, sw - 1); x < r.right.ceil().clamp(0, sw); x++) {
+          final (R, G, B, A) = scoPx(x, y);
+          if (isBlue(R, G, B, A) || isYellow(R, G, B, A)) {
+            if (x < x0) x0 = x;
+            if (x > x1) x1 = x;
+            if (y < y0) y0 = y;
+            if (y > y1) y1 = y;
+          }
+        }
+      }
+      return (x0: x0, x1: x1 + 1, y0: y0, y1: y1 + 1);
+    }
+
+    // 4: FloatText Direction 1 (`MMM` + border 4px + padding 0 8px 0 4px -> 68 x (innerH+8), 4Y top/bot + 8Y 20B 8Y 20B 12Y)
+    {
+      final fb = findScoFloatBounds(0);
+      final frameW = fb.x1 - fb.x0, frameH = fb.y1 - fb.y0;
+      final midRow0 = runSpec([for (var dx = 0; dx < frameW; dx++) scoPx(fb.x0 + dx, (fb.y0 + fb.y1) ~/ 2)]);
+      expect(frameW, 68, reason: 'sco_fl_dir1 frame width must be 68px (got \$frameW, fb=\$fb, midRow=\$midRow0, rect=\${tester.getRect(scoFloats.at(0))})');
+      expect(frameH, greaterThanOrEqualTo(20));
+      for (var dy = 0; dy < frameH; dy++) {
+        final row = runSpec([for (var dx = 0; dx < 68; dx++) scoPx(fb.x0 + dx, fb.y0 + dy)]);
+        if (dy < 4 || dy >= frameH - 4) {
+          expect(row, '68Y', reason: 'sco_fl_dir1 border row dy=\$dy must be 68Y (got \$row)');
+        } else {
+          expect(row, '8Y 20B 8Y 20B 12Y', reason: 'sco_fl_dir1 row dy=\$dy must be 8Y 20B 8Y 20B 12Y (got \$row)');
+        }
+      }
+      final cnt = countBox(fb.x0, fb.y0, 68, frameH);
+      final innerH = frameH - 8;
+      expect(cnt.blue, 40 * innerH, reason: 'sco_fl_dir1 blue pixels must be 40*\$innerH (got \${cnt.blue})');
+      expect(cnt.yellow, 28 * innerH + 8 * 68, reason: 'sco_fl_dir1 yellow pixels must be 28*\$innerH+544 (got \${cnt.yellow})');
+    }
+
+    // 5: FloatText Direction 2 (`MMM` + padding 0 10px, border 0 -> 68 x frameH, 10Y 10B 4Y 20B 4Y 10B 10Y)
+    {
+      final fb = findScoFloatBounds(1);
+      final frameW = fb.x1 - fb.x0, frameH = fb.y1 - fb.y0;
+      expect(frameW, 68, reason: 'sco_fl_dir2 frame width must be 68px (got \$frameW)');
+      expect(frameH, greaterThanOrEqualTo(12));
+      for (var dy = 0; dy < frameH; dy++) {
+        final row = runSpec([for (var dx = 0; dx < 68; dx++) scoPx(fb.x0 + dx, fb.y0 + dy)]);
+        expect(row, '10Y 10B 4Y 20B 4Y 10B 10Y', reason: 'sco_fl_dir2 row dy=\$dy must be 10Y 10B 4Y 20B 4Y 10B 10Y (got \$row)');
+      }
+      final cnt = countBox(fb.x0, fb.y0, 68, frameH);
+      expect(cnt.blue, 40 * frameH, reason: 'sco_fl_dir2 blue pixels must be 40*\$frameH (got \${cnt.blue})');
+      expect(cnt.yellow, 28 * frameH, reason: 'sco_fl_dir2 yellow pixels must be 28*\$frameH (got \${cnt.yellow})');
     }
   });
 }

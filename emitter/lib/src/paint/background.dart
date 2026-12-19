@@ -123,14 +123,21 @@ extension _Backgrounds on Emitter {
         final size = nth('background-size', i, 'auto');
         // CSS Backgrounds 3 §3.9: a zero width or height background image paints nothing.
         if (_zeroSize(size)) continue;
+        final x = nth('background-position-x', i, '0%');
+        final y = nth('background-position-y', i, '0%');
+        final repeat = nth('background-repeat', i, 'repeat');
+        final origin = nth('background-origin', i, 'padding-box');
+        final clip = nth('background-clip', i, 'border-box');
+        final info = _clipOriginInfo(n, repeat: repeat, origin: origin, clip: clip);
         final band = _band(
           n,
           size: _noPixel(size) ? 'auto' : size,
-          x: nth('background-position-x', i, '0%'),
-          y: nth('background-position-y', i, '0%'),
-          repeat: nth('background-repeat', i, 'repeat'),
-          origin: nth('background-origin', i, 'padding-box'),
-          clip: nth('background-clip', i, 'border-box'),
+          x: x,
+          y: y,
+          repeat: repeat,
+          origin: origin,
+          clip: clip,
+          omitBorderRadius: info.spacedClipMismatch,
         );
         final g = layer.contains('linear-gradient(')
             ? _linearGradient(n, layer, tile: band != null)
@@ -140,6 +147,35 @@ extension _Backgrounds on Emitter {
         if (g != null) {
           if (band == null) {
             out.add(('gradient', g));
+          } else if (info.spacedClipMismatch) {
+            _usesCssBox = true;
+            final decBox = Call(
+              'DecoratedBox',
+              named: {'decoration': Call('GradientBand', named: {'gradient': g, ...band})},
+            );
+            final (_, rounded) = _radius(n);
+            final X clipped = rounded
+                ? Call(
+                    'ClipRRect',
+                    named: {
+                      'clipper': Call(
+                        'RoundInsetClip',
+                        named: {
+                          'px': _insets(info.clipEdges),
+                          'borderRadius': _innerRadius(n, info.clipEdges) ?? const Lit('BorderRadius.zero'),
+                        },
+                      ),
+                      'child': decBox,
+                    },
+                  )
+                : Call(
+                    'ClipRect',
+                    named: {
+                      'clipper': Call('InsetClip', named: {'px': _insets(info.clipEdges)}),
+                      'child': decBox,
+                    },
+                  );
+            out.add(('tile', Call('Positioned.fill', named: {'child': clipped})));
           } else {
             _usesCssBox = true;
             out.add(('band', Call('GradientBand', named: {'gradient': g, ...band})));
@@ -424,8 +460,38 @@ extension _Backgrounds on Emitter {
     bool asPropColor = false,
     int minIndex = 0,
     int? maxIndex,
+  }) => [
+    for (final item in _inlineFrameDecorations(
+      kn,
+      paintColor: paintColor,
+      bgRaw: bgRaw,
+      border: border,
+      radius: radius,
+      asPropColor: asPropColor,
+      minIndex: minIndex,
+      maxIndex: maxIndex,
+      useFrameClip: false,
+    ))
+      item.dec,
+  ];
+
+  /// Companion to [_inlineBoxDecorations] for `InlineFrameSpan` layers: when a
+  /// `background-repeat: space` gradient has `background-clip` differing from
+  /// `background-origin`, tags that layer with its `clip` inset so the caller
+  /// sizes the `InlineFrameSpan` to the clip box while `GradientBand` spaces
+  /// tiles over the origin box (`originInset - clip`).
+  List<({Call dec, Edges? clip})> _inlineFrameDecorations(
+    Node kn, {
+    required bool paintColor,
+    required String? bgRaw,
+    required X? border,
+    required X? radius,
+    bool asPropColor = false,
+    int minIndex = 0,
+    int? maxIndex,
+    bool useFrameClip = true,
   }) {
-    final topDownGrads = <({X grad, Map<String, X?>? band})>[];
+    final topDownGrads = <({X grad, Map<String, X?>? band, Edges? clip})>[];
     var occludedBelow = false;
     final v = kn['background-image']?.trim();
     if (v != null && v.isNotEmpty && v != 'none') {
@@ -453,6 +519,8 @@ extension _Backgrounds on Emitter {
         final posX = nth('background-position-x', i, '0%');
         final posY = nth('background-position-y', i, '0%');
         final origin = nth('background-origin', i, 'padding-box');
+        final info = _clipOriginInfo(kn, repeat: repeat, origin: origin, clip: clip);
+        final Edges? frameClip = useFrameClip && info.spacedClipMismatch ? info.clipEdges : null;
         final layerBand = _band(
           kn,
           size: _noPixel(size) ? 'auto' : size,
@@ -461,6 +529,7 @@ extension _Backgrounds on Emitter {
           repeat: repeat,
           origin: origin,
           clip: clip,
+          frameClip: frameClip,
         );
         final g = layer.contains('linear-gradient(')
             ? _linearGradient(kn, layer, tile: layerBand != null)
@@ -468,13 +537,9 @@ extension _Backgrounds on Emitter {
             ? _radialGradient(kn, layer, tile: layerBand != null)
             : _conicGradient(kn, layer);
         if (g == null) continue;
-        topDownGrads.add((grad: g, band: layerBand));
+        topDownGrads.add((grad: g, band: layerBand, clip: frameClip));
         final fullBox = _isFullBoxGradientCoverage(size: size, repeat: repeat, posX: posX, posY: posY);
-        final originInset = switch (origin) {
-          'border-box' => Edges.zero,
-          'content-box' => bor + pad,
-          _ => bor,
-        };
+        final originInset = info.originInset;
         final reps = splitSpaces(repeat);
         final (rx, ry) = switch (reps) {
           ['repeat-x'] => ('repeat', 'no-repeat'),
@@ -494,29 +559,32 @@ extension _Backgrounds on Emitter {
         }
       }
     }
-    final out = <Call>[];
+    final out = <({Call dec, Edges? clip})>[];
     if (!occludedBelow && paintColor && bgRaw != null) {
       final colorX = asPropColor ? _asProp('background-color', () => _paintColor(kn, bgRaw)) : _paintColor(kn, bgRaw);
       if (topDownGrads.isEmpty) {
         return [
-          Call('BoxDecoration', named: {'color': colorX, 'border': border, 'borderRadius': radius}),
+          (dec: Call('BoxDecoration', named: {'color': colorX, 'border': border, 'borderRadius': radius}), clip: null),
         ];
       }
-      out.add(Call('BoxDecoration', named: {'color': colorX, 'borderRadius': radius}));
+      out.add((dec: Call('BoxDecoration', named: {'color': colorX, 'borderRadius': radius}), clip: null));
     }
     for (final item in topDownGrads.reversed) {
       if (item.band != null) {
         _usesCssBox = true;
-        out.add(Call('GradientBand', named: {'gradient': item.grad, ...item.band!}));
+        out.add((dec: Call('GradientBand', named: {'gradient': item.grad, ...item.band!}), clip: item.clip));
       } else {
-        out.add(Call('BoxDecoration', named: {'gradient': item.grad, 'borderRadius': radius}));
+        out.add((dec: Call('BoxDecoration', named: {'gradient': item.grad, 'borderRadius': radius}), clip: null));
       }
     }
     if (border != null) {
-      if (out.isNotEmpty && out.last.name == 'BoxDecoration' && out.last.named['border'] == null) {
-        out[out.length - 1] = Call('BoxDecoration', named: {...out.last.named, 'border': border});
+      if (out.isNotEmpty &&
+          out.last.clip == null &&
+          out.last.dec.name == 'BoxDecoration' &&
+          out.last.dec.named['border'] == null) {
+        out[out.length - 1] = (dec: Call('BoxDecoration', named: {...out.last.dec.named, 'border': border}), clip: null);
       } else {
-        out.add(Call('BoxDecoration', named: {'border': border, 'borderRadius': radius}));
+        out.add((dec: Call('BoxDecoration', named: {'border': border, 'borderRadius': radius}), clip: null));
       }
     }
     return out;
@@ -1387,6 +1455,50 @@ extension _Backgrounds on Emitter {
   /// does (3.8). Null where the tile is the box: a gradient has no size of
   /// its own, so `auto`, `cover` and `contain` are the positioning area,
   /// which a [BoxDecoration] gradient covers already.
+  ({Edges originInset, Edges clipEdges, bool needClip, bool spacedClipMismatch}) _clipOriginInfo(
+    Node n, {
+    required String repeat,
+    required String origin,
+    required String clip,
+  }) {
+    final bor = _border(n);
+    final pad = _padding(n);
+    final o = origin.toLowerCase();
+    final c = clip.toLowerCase();
+    final originInset = switch (o) {
+      'border-box' => Edges.zero,
+      'content-box' => bor + pad,
+      _ => bor,
+    };
+    final clipEdges = switch (c) {
+      'border-box' => Edges.zero,
+      'content-box' => bor + pad,
+      'padding-box' => bor,
+      _ => Edges.zero,
+    };
+    final needClip = (c == 'padding-box' || c == 'content-box') && !clipEdges.isZero;
+    final reps = splitSpaces(repeat.toLowerCase());
+    final (rx, ry) = switch (reps) {
+      ['repeat-x'] => ('repeat', 'no-repeat'),
+      ['repeat-y'] => ('no-repeat', 'repeat'),
+      [final one] => (one, one),
+      [final a, final b, ...] => (a, b),
+      _ => ('repeat', 'repeat'),
+    };
+    final clipDiffers =
+        clipEdges.l != originInset.l ||
+        clipEdges.t != originInset.t ||
+        clipEdges.r != originInset.r ||
+        clipEdges.b != originInset.b;
+    final spacedClipMismatch = needClip && (rx == 'space' || ry == 'space') && clipDiffers;
+    return (
+      originInset: originInset,
+      clipEdges: clipEdges,
+      needClip: needClip,
+      spacedClipMismatch: spacedClipMismatch,
+    );
+  }
+
   /// `background-size: 100% 1px; background-repeat: no-repeat` is a
   /// hairline along the top of a card, not the whole card in its colours.
   Map<String, X?>? _band(
@@ -1397,23 +1509,16 @@ extension _Backgrounds on Emitter {
     required String repeat,
     required String origin,
     required String clip,
+    Edges? frameClip,
+    bool omitBorderRadius = false,
   }) {
     var sizes = splitSpaces(size);
     bool fills(String s) => s == 'auto' || s == 'cover' || s == 'contain';
-    final bor = _border(n);
-    final pad = _padding(n);
-    final originInset = switch (origin) {
-      'border-box' => Edges.zero,
-      'content-box' => bor + pad,
-      _ => bor,
-    };
-    final clipEdges = switch (clip) {
-      'border-box' => Edges.zero,
-      'content-box' => bor + pad,
-      'padding-box' => bor,
-      _ => Edges.zero,
-    };
-    final needClip = (clip == 'padding-box' || clip == 'content-box') && !clipEdges.isZero;
+    final info = _clipOriginInfo(n, repeat: repeat, origin: origin, clip: clip);
+    final originInset = info.originInset;
+    final clipEdges = info.clipEdges;
+    final needClip = info.needClip;
+    final spacedClipMismatch = info.spacedClipMismatch;
     if (sizes.every(fills)) {
       // A gradient fills the positioning area. Where that area is smaller
       // than the painting area, clipped to a smaller box (e.g. `background-clip:
@@ -1459,7 +1564,28 @@ extension _Backgrounds on Emitter {
     var (yFrac, dyVal) = py;
     var bandInset = originInset;
     var clipInset = false;
-    if (needClip) {
+    X? bandRadius;
+    if (frameClip != null) {
+      // InlineFrameSpan already insets the painted frame box to `frameClip`,
+      // so expressing `originInset` relative to `frameClip` gives the exact
+      // positioning area (including negative edges when origin is larger than
+      // clip) while the frame box and GradientBand clip to `frameClip`.
+      bandInset = Edges(
+        originInset.l - frameClip.l,
+        originInset.t - frameClip.t,
+        originInset.r - frameClip.r,
+        originInset.b - frameClip.b,
+      );
+      clipInset = false;
+      bandRadius = omitBorderRadius ? null : _innerRadius(n, frameClip);
+    } else if (spacedClipMismatch) {
+      // Keep `bandInset = originInset` and `clipInset = false` so
+      // `GradientBand.copies` distributes spaced tiles across `originInset`;
+      // the caller clips the painted band independently to `clipEdges`.
+      bandInset = originInset;
+      clipInset = false;
+      bandRadius = omitBorderRadius ? null : _radius(n).$1;
+    } else if (needClip) {
       clipInset = true;
       bandInset = clipEdges;
       final dL = clipEdges.l - originInset.l;
@@ -1489,14 +1615,14 @@ extension _Backgrounds on Emitter {
         }
         dxVal = dxVal + dH * xFrac - dL;
         dyVal = dyVal + dV * yFrac - dT;
-        if (rx == 'space' || ry == 'space') {
-          stats.gap('background-repeat: space with background-clip: $clip over background-origin: $origin');
-        }
       }
-    } else if (clip != 'border-box' && clip != 'padding-box' && clip != 'content-box') {
-      stats.gap('background-clip: $clip over background-origin: $origin');
+      bandRadius = omitBorderRadius ? null : _radius(n).$1;
+    } else {
+      if (clip != 'border-box' && clip != 'padding-box' && clip != 'content-box') {
+        stats.gap('background-clip: $clip over background-origin: $origin');
+      }
+      bandRadius = omitBorderRadius ? null : _radius(n).$1;
     }
-    final (radius, _) = _radius(n);
     X? b(bool v) => v ? const Lit('true') : null;
     return {
       'width': wPx == null ? null : nx(_round6(wPx)),
@@ -1508,7 +1634,7 @@ extension _Backgrounds on Emitter {
       'dx': nx(_round6(dxVal)),
       'dy': nx(_round6(dyVal)),
       'inset': bandInset.isZero ? null : _insets(bandInset),
-      'borderRadius': radius,
+      'borderRadius': bandRadius,
       'repeatX': b(rx == 'repeat' || rx == 'round'),
       'repeatY': b(ry == 'repeat' || ry == 'round'),
       'spaceX': b(rx == 'space'),
