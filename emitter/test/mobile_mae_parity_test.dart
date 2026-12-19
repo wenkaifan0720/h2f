@@ -3078,6 +3078,141 @@ void main() {
         }
       }
 
+      // 54. Re-Audit #17 P2 #1 & #2 (portable): FloatText `<a href>` word continuity across start/nested/end
+      //     boundaries AND explicit inline `line-height` preservation when taller than paragraph strut!
+      final linkBoundaryStart = _emit({
+        'id': 'r17_ls_wrap',
+        'tag': 'div',
+        'style': {'display': 'block', 'width': '180px'},
+        'children': [
+          {
+            'id': 'r17_ls_p',
+            'tag': 'p',
+            'style': {'display': 'block', 'width': '180px', 'color': '#000000'},
+            'text': {'font-family': 'sans-serif', 'font-size': '16px', 'line-height': '22px', 'color': '#000000'},
+            'children': [
+              {'id': 'r17_ls_fl', 'tag': 'span', 'style': {'display': 'block', 'float': 'left', 'width': '32px', 'height': '32px'}},
+              {'text': 'Hi AAAA'},
+              {
+                'id': 'r17_ls_a',
+                'tag': 'a',
+                'attrs': {'href': '#go'},
+                'style': {'display': 'inline', 'color': '#0000ee', 'text-decoration-line': 'underline'},
+                'text': {'font-family': 'sans-serif', 'font-size': '16px', 'line-height': '22px', 'color': '#0000ee', 'text-decoration-line': 'underline'},
+                'children': [
+                  {'text': 'BBBB CCCC'},
+                ],
+              },
+            ],
+          },
+        ],
+      });
+      expect(linkBoundaryStart, contains('Row('));
+      expect(linkBoundaryStart, contains("Text('AAAA'"));
+      expect(linkBoundaryStart, contains("HtmlRequest.link(uri: '#go')"));
+      expect(RegExp(r'WidgetSpan\(').allMatches(linkBoundaryStart).length, 2);
+
+      final linkNestedSpan = _emit({
+        'id': 'r17_ln_wrap',
+        'tag': 'div',
+        'style': {'display': 'block', 'width': '180px'},
+        'children': [
+          {
+            'id': 'r17_ln_p',
+            'tag': 'p',
+            'style': {'display': 'block', 'width': '180px', 'color': '#000000'},
+            'text': {'font-family': 'sans-serif', 'font-size': '16px', 'line-height': '22px', 'color': '#000000'},
+            'children': [
+              {'id': 'r17_ln_fl', 'tag': 'span', 'style': {'display': 'block', 'float': 'left', 'width': '32px', 'height': '32px'}},
+              {'text': 'Hi '},
+              {
+                'id': 'r17_ln_a',
+                'tag': 'a',
+                'attrs': {'href': '#go'},
+                'style': {'display': 'inline', 'color': '#0000ee', 'text-decoration-line': 'underline'},
+                'text': {'font-family': 'sans-serif', 'font-size': '16px', 'line-height': '22px', 'color': '#0000ee', 'text-decoration-line': 'underline'},
+                'children': [
+                  {'text': 'AAAA'},
+                  {
+                    'id': 'r17_ln_sp',
+                    'tag': 'span',
+                    'style': {'display': 'inline'},
+                    'text': {'font-family': 'sans-serif', 'font-size': '16px', 'line-height': '22px', 'color': '#0000ee', 'text-decoration-line': 'underline'},
+                    'children': [
+                      {'text': 'BBBB CCCC'},
+                    ],
+                  },
+                ],
+              },
+            ],
+          },
+        ],
+      });
+      expect(RegExp(r'WidgetSpan\(').allMatches(linkNestedSpan).length, 2);
+      expect(linkNestedSpan, contains("HtmlRequest.link(uri: '#go')"));
+
+      final linkBoundaryEnd = _emit({
+        'id': 'r17_le_wrap',
+        'tag': 'div',
+        'style': {'display': 'block', 'width': '180px'},
+        'children': [
+          {
+            'id': 'r17_le_p',
+            'tag': 'p',
+            'style': {'display': 'block', 'width': '180px', 'color': '#000000'},
+            'text': {'font-family': 'sans-serif', 'font-size': '16px', 'line-height': '22px', 'color': '#000000'},
+            'children': [
+              {'id': 'r17_le_fl', 'tag': 'span', 'style': {'display': 'block', 'float': 'left', 'width': '32px', 'height': '32px'}},
+              {'text': 'Hi '},
+              {
+                'id': 'r17_le_a',
+                'tag': 'a',
+                'attrs': {'href': '#go'},
+                'style': {'display': 'inline', 'color': '#0000ee', 'text-decoration-line': 'underline'},
+                'text': {'font-family': 'sans-serif', 'font-size': '16px', 'line-height': '22px', 'color': '#0000ee', 'text-decoration-line': 'underline'},
+                'children': [
+                  {'text': 'AAAA'},
+                ],
+              },
+              {'text': 'BBBB'},
+            ],
+          },
+        ],
+      });
+      expect(linkBoundaryEnd, contains('Row('));
+      expect(linkBoundaryEnd, contains("Text('BBBB'"));
+      expect(RegExp(r'WidgetSpan\(').allMatches(linkBoundaryEnd).length, 1);
+
+      final linkTallLh = _emit({
+        'id': 'r17_lh_wrap',
+        'tag': 'div',
+        'style': {'display': 'block', 'width': '300px'},
+        'children': [
+          {
+            'id': 'r17_lh_p',
+            'tag': 'p',
+            'style': {'display': 'block', 'width': '300px', 'color': '#000000'},
+            'text': {'font-family': 'sans-serif', 'font-size': '16px', 'line-height': '22px', 'color': '#000000'},
+            'children': [
+              {'id': 'r17_lh_fl', 'tag': 'span', 'style': {'display': 'block', 'float': 'left', 'width': '32px', 'height': '32px'}},
+              {'text': 'Hi '},
+              {
+                'id': 'r17_lh_a',
+                'tag': 'a',
+                'attrs': {'href': '#go'},
+                'style': {'display': 'inline', 'line-height': '60px', 'color': '#0000ee'},
+                'text': {'font-family': 'sans-serif', 'font-size': '16px', 'line-height': '60px', 'color': '#0000ee'},
+                'children': [
+                  {'text': 'X'},
+                ],
+              },
+            ],
+          },
+        ],
+      });
+      expect(linkTallLh, contains('height: 3.75'));
+      expect(linkTallLh, contains("HtmlRequest.link(uri: '#go')"));
+
     });
 
     test('5b: opacity percentage syntax lowers to normalized [0, 1] double', () {
@@ -6379,6 +6514,152 @@ void main() {
                   },
                 ],
               },
+              // Re-Audit #17 P2 #1 & #2: FloatText `<a href>` word continuity & explicit taller line-height!
+              {
+                'id': 'r17_f_start',
+                'tag': 'div',
+                'style': {'display': 'block', 'width': '180px', 'color': '#000000'},
+                'children': [
+                  {
+                    'id': 'r17_f_start_p',
+                    'tag': 'p',
+                    'style': {'display': 'block', 'width': '180px', 'color': '#000000'},
+                    'text': {'font-family': 'sans-serif', 'font-size': '16px', 'line-height': '22px', 'color': '#000000'},
+                    'children': [
+                      {'id': 'r17_f_start_fl', 'tag': 'span', 'style': {'display': 'block', 'float': 'left', 'width': '32px', 'height': '32px'}},
+                      {'text': 'Hi R17A'},
+                      {
+                        'id': 'r17_f_start_a',
+                        'tag': 'a',
+                        'attrs': {'href': '#go'},
+                        'style': {'display': 'inline', 'color': '#0000ee', 'text-decoration-line': 'underline'},
+                        'text': {'font-family': 'sans-serif', 'font-size': '16px', 'line-height': '22px', 'color': '#0000ee', 'text-decoration-line': 'underline'},
+                        'children': [
+                          {'text': 'R17B R17C'},
+                        ],
+                      },
+                    ],
+                  },
+                ],
+              },
+              {
+                'id': 'r17_f_nested',
+                'tag': 'div',
+                'style': {'display': 'block', 'width': '180px', 'color': '#000000'},
+                'children': [
+                  {
+                    'id': 'r17_f_nested_p',
+                    'tag': 'p',
+                    'style': {'display': 'block', 'width': '180px', 'color': '#000000'},
+                    'text': {'font-family': 'sans-serif', 'font-size': '16px', 'line-height': '22px', 'color': '#000000'},
+                    'children': [
+                      {'id': 'r17_f_nested_fl', 'tag': 'span', 'style': {'display': 'block', 'float': 'left', 'width': '32px', 'height': '32px'}},
+                      {'text': 'Hi '},
+                      {
+                        'id': 'r17_f_nested_a',
+                        'tag': 'a',
+                        'attrs': {'href': '#go'},
+                        'style': {'display': 'inline', 'color': '#0000ee', 'text-decoration-line': 'underline'},
+                        'text': {'font-family': 'sans-serif', 'font-size': '16px', 'line-height': '22px', 'color': '#0000ee', 'text-decoration-line': 'underline'},
+                        'children': [
+                          {'text': 'R17D'},
+                          {
+                            'id': 'r17_f_nested_sp',
+                            'tag': 'span',
+                            'style': {'display': 'inline'},
+                            'text': {'font-family': 'sans-serif', 'font-size': '16px', 'line-height': '22px', 'color': '#0000ee', 'text-decoration-line': 'underline'},
+                            'children': [
+                              {'text': 'R17E R17F'},
+                            ],
+                          },
+                        ],
+                      },
+                    ],
+                  },
+                ],
+              },
+              {
+                'id': 'r17_f_end',
+                'tag': 'div',
+                'style': {'display': 'block', 'width': '180px', 'color': '#000000'},
+                'children': [
+                  {
+                    'id': 'r17_f_end_p',
+                    'tag': 'p',
+                    'style': {'display': 'block', 'width': '180px', 'color': '#000000'},
+                    'text': {'font-family': 'sans-serif', 'font-size': '16px', 'line-height': '22px', 'color': '#000000'},
+                    'children': [
+                      {'id': 'r17_f_end_fl', 'tag': 'span', 'style': {'display': 'block', 'float': 'left', 'width': '32px', 'height': '32px'}},
+                      {'text': 'Hi '},
+                      {
+                        'id': 'r17_f_end_a',
+                        'tag': 'a',
+                        'attrs': {'href': '#go'},
+                        'style': {'display': 'inline', 'color': '#0000ee', 'text-decoration-line': 'underline'},
+                        'text': {'font-family': 'sans-serif', 'font-size': '16px', 'line-height': '22px', 'color': '#0000ee', 'text-decoration-line': 'underline'},
+                        'children': [
+                          {'text': 'R17G'},
+                        ],
+                      },
+                      {'text': 'R17H'},
+                    ],
+                  },
+                ],
+              },
+              {
+                'id': 'r17_f_lh60',
+                'tag': 'div',
+                'style': {'display': 'block', 'width': '300px', 'color': '#000000'},
+                'children': [
+                  {
+                    'id': 'r17_f_lh60_p',
+                    'tag': 'p',
+                    'style': {'display': 'block', 'width': '300px', 'color': '#000000'},
+                    'text': {'font-family': 'sans-serif', 'font-size': '16px', 'line-height': '22px', 'color': '#000000'},
+                    'children': [
+                      {'id': 'r17_f_lh60_fl', 'tag': 'span', 'style': {'display': 'block', 'float': 'left', 'width': '32px', 'height': '32px'}},
+                      {'text': 'Hi '},
+                      {
+                        'id': 'r17_f_lh60_a',
+                        'tag': 'a',
+                        'attrs': {'href': '#go'},
+                        'style': {'display': 'inline', 'line-height': '60px', 'color': '#0000ee'},
+                        'text': {'font-family': 'sans-serif', 'font-size': '16px', 'line-height': '60px', 'color': '#0000ee'},
+                        'children': [
+                          {'text': 'R17X'},
+                        ],
+                      },
+                    ],
+                  },
+                ],
+              },
+              {
+                'id': 'r17_f_lh40',
+                'tag': 'div',
+                'style': {'display': 'block', 'width': '300px', 'color': '#000000'},
+                'children': [
+                  {
+                    'id': 'r17_f_lh40_p',
+                    'tag': 'p',
+                    'style': {'display': 'block', 'width': '300px', 'color': '#000000'},
+                    'text': {'font-family': 'sans-serif', 'font-size': '16px', 'line-height': '22px', 'color': '#000000'},
+                    'children': [
+                      {'id': 'r17_f_lh40_fl', 'tag': 'span', 'style': {'display': 'block', 'float': 'left', 'width': '32px', 'height': '32px'}},
+                      {'text': 'Hi '},
+                      {
+                        'id': 'r17_f_lh40_a',
+                        'tag': 'a',
+                        'attrs': {'href': '#go'},
+                        'style': {'display': 'inline', 'line-height': '40px', 'color': '#0000ee'},
+                        'text': {'font-family': 'sans-serif', 'font-size': '16px', 'line-height': '40px', 'color': '#0000ee'},
+                        'children': [
+                          {'text': 'R17Y'},
+                        ],
+                      },
+                    ],
+                  },
+                ],
+              },
               {
                 'id': 'sel',
                 'tag': 'select',
@@ -6858,7 +7139,7 @@ void main() {
 
     // 1. Live accessibility semantics test: shadowed label & stacked text-clip must produce ONE semantic node each!
     tester.view.devicePixelRatio = 1.0;
-    tester.view.physicalSize = const Size(390, 8600);
+    tester.view.physicalSize = const Size(390, 9200);
     addTearDown(tester.view.resetPhysicalSize);
     addTearDown(tester.view.resetDevicePixelRatio);
     final semantics = tester.ensureSemantics();
@@ -6868,7 +7149,7 @@ void main() {
         Directionality(
           textDirection: TextDirection.ltr,
           child: MediaQuery(
-            data: const MediaQueryData(size: Size(390, 8600)),
+            data: const MediaQueryData(size: Size(390, 9200)),
             child: RepaintBoundary(key: boundaryKey, child: const ParityScreen()),
           ),
         ),
@@ -7219,7 +7500,7 @@ void main() {
       reason: 'Inline occluded text-clipped red must NOT paint red pixels',
     );
     final floatTexts = find.byWidgetPredicate((w) => w.runtimeType.toString() == 'FloatText');
-    expect(floatTexts, findsNWidgets(30));
+    expect(floatTexts, findsNWidgets(35));
     final blufRect = tester.getRect(floatTexts.at(1));
     expect(
       hasPixelInRect(blufRect, (r, g, b, a) => b > 220 && r < 30 && g < 30 && a > 200),
@@ -7669,6 +7950,53 @@ void main() {
         reason: 'ibLarge (32px/38px MM MM in 48px inline-block) must match bfde913 height (76-78px)');
     expect(tester.getSize(floatTexts.at(28)).height, closeTo(60.0, 0.01),
         reason: 'ibPadded (padding-bottom: 16px in 48px inline-block) must measure 60.0px');
+
+    // Re-Audit #17 P2 #1 & #2: FloatText `<a href>` word continuity & taller explicit inline `line-height`!
+    final htmlLinkPred = find.byWidgetPredicate((w) => w.runtimeType.toString() == 'HtmlLink');
+    // (a) `Hi R17A<a href="#go">R17B R17C</a>` at 180px: exact 66.0px (3 lines), R17A unlinked, R17B & R17C linked!
+    expect(tester.getSize(floatTexts.at(30)).height, closeTo(66.0, 0.01),
+        reason: 'Hi R17A<a href="#go">R17B R17C</a> must stay unbroken across link start boundary (66.0px)');
+    expect(find.ancestor(of: find.text('R17A'), matching: htmlLinkPred), findsNothing,
+        reason: 'Prefix R17A before <a> must NOT be wrapped in HtmlLink');
+    expect(find.ancestor(of: find.text('R17B'), matching: htmlLinkPred), findsOneWidget,
+        reason: 'First link word R17B must keep HtmlLink');
+    expect(find.ancestor(of: find.text('R17C'), matching: htmlLinkPred), findsOneWidget,
+        reason: 'Second link word R17C must keep HtmlLink');
+
+    // (b) `Hi <a href="#go">R17D<span>R17E R17F</span></a>` at 180px: exact 66.0px (3 lines), R17DR17E & R17F linked!
+    expect(tester.getSize(floatTexts.at(31)).height, closeTo(66.0, 0.01),
+        reason: 'Hi <a href="#go">R17D<span>R17E R17F</span></a> must keep R17DR17E unbroken (66.0px)');
+    final nestedMergedFinder = find.byWidgetPredicate(
+      (w) => w is Text && w.textSpan != null && w.textSpan!.toPlainText() == 'R17DR17E',
+    );
+    expect(nestedMergedFinder, findsOneWidget);
+    expect(find.ancestor(of: nestedMergedFinder, matching: htmlLinkPred), findsOneWidget,
+        reason: 'Merged R17DR17E inside <a> must keep HtmlLink');
+    expect(find.ancestor(of: find.text('R17F'), matching: htmlLinkPred), findsOneWidget,
+        reason: 'Second word R17F inside <a><span> must keep HtmlLink');
+
+    // (c) `Hi <a href="#go">R17G</a>R17H` at 180px: exact 44.0px, R17G & R17H on same line 2, R17G linked, R17H unlinked!
+    final endFloatRect = tester.getRect(floatTexts.at(32));
+    expect(endFloatRect.height, closeTo(44.0, 0.01),
+        reason: 'Hi <a href="#go">R17G</a>R17H must stay unbroken across </a> end boundary (44.0px)');
+    final r17gRect = tester.getRect(find.text('R17G'));
+    final r17hRect = tester.getRect(find.text('R17H'));
+    expect((r17gRect.top - r17hRect.top).abs(), lessThan(1.0),
+        reason: 'R17G and trailing suffix R17H must sit on the same line');
+    expect(r17gRect.top, greaterThanOrEqualTo(endFloatRect.top + 20.0),
+        reason: 'Unbroken R17GR17H (128px) must wrap together onto line 2 beside 32px float');
+    expect(find.ancestor(of: find.text('R17G'), matching: htmlLinkPred), findsOneWidget,
+        reason: 'Linked R17G must keep HtmlLink');
+    expect(find.ancestor(of: find.text('R17H'), matching: htmlLinkPred), findsNothing,
+        reason: 'Trailing suffix R17H after </a> must NOT be wrapped in HtmlLink');
+
+    // (d) `Hi <a href="#go" style="line-height:60px">R17X</a>` (60.0px) & `line-height:40px` (40.0px) at 300px!
+    expect(tester.getSize(floatTexts.at(33)).height, closeTo(60.0, 0.01),
+        reason: 'Inline <a href="#go" style="line-height:60px"> beside float must measure exact 60.0px');
+    expect(find.ancestor(of: find.text('R17X'), matching: htmlLinkPred), findsOneWidget);
+    expect(tester.getSize(floatTexts.at(34)).height, closeTo(40.0, 0.01),
+        reason: 'Inline <a href="#go" style="line-height:40px"> beside float must measure exact 40.0px');
+    expect(find.ancestor(of: find.text('R17Y'), matching: htmlLinkPred), findsOneWidget);
 
     // Re-Audit #9 P2 #5 + Re-Audit #10 P2 #4b: transparent canvas straight-RGBA alpha (~0xC0 outside, ~0xE0 inside)!
     final alphaKey = GlobalKey();
