@@ -848,6 +848,125 @@ void main() {
       );
       final navAnywhereCode = (Emitter(navAnywhere, Tokens(), options: const Options(plain: true))..lower()).render();
       expect(navAnywhereCode, contains('FlexLine('));
+
+      // Re-Audit #3 proactive guards: percent ancestor padding, multi-level fixed-height
+      // ancestor for auto-height auto-margin column, and fluid ancestor font-size with `1.5em` child.
+      final pctPadAnc = _makePage(
+        _el(
+          'div',
+          id: 'root',
+          style: const {'display': 'block', 'padding-left': '30%'},
+          kids: [
+            _el(
+              'div',
+              id: 'bar',
+              style: const {
+                'display': 'flex',
+                'height': '56px',
+                'justify-content': 'flex-end',
+                'align-items': 'center',
+              },
+              kids: [
+                _el(
+                  'span',
+                  id: 'buy',
+                  style: const {'display': 'block', 'background-color': 'rgb(255, 0, 0)', 'min-width': '240px'},
+                  text: const {'font-family': 'Arial', 'font-size': '14px', 'color': 'rgb(0, 0, 0)'},
+                  kids: ['Buy'],
+                ),
+              ],
+            ),
+          ],
+        ),
+        id: 'pct_pad_anc',
+        width: 390,
+      );
+      expect((Emitter(pctPadAnc, Tokens(), options: const Options(plain: true))..lower()).render(), contains('FlexLine('));
+
+      final deepFixedH = _makePage(
+        _el(
+          'div',
+          id: 'root',
+          style: const {'display': 'block'},
+          kids: [
+            _el(
+              'div',
+              id: 'outer',
+              style: const {'display': 'flex', 'flex-direction': 'column', 'height': '80px'},
+              kids: [
+                _el(
+                  'div',
+                  id: 'mid',
+                  style: const {'display': 'flex', 'flex-direction': 'column', 'flex-grow': '1'},
+                  kids: [
+                    _el(
+                      'div',
+                      id: 'inner',
+                      style: const {'display': 'flex', 'flex-direction': 'column', 'flex-grow': '1', 'row-gap': '16px'},
+                      kids: [
+                        _el(
+                          'span',
+                          id: 't',
+                          style: const {'display': 'block'},
+                          text: const {'font-family': 'Arial', 'font-size': '22px', 'color': 'rgb(0, 0, 0)'},
+                          kids: ['WWWWW WWWWW'],
+                        ),
+                        _el(
+                          'span',
+                          id: 'f',
+                          style: const {'display': 'block', 'height': '40px', 'margin-top': 'auto'},
+                          text: const {'font-family': 'Arial', 'font-size': '14px', 'color': 'rgb(0, 0, 0)'},
+                          kids: ['X'],
+                        ),
+                      ],
+                    ),
+                  ],
+                ),
+              ],
+            ),
+          ],
+        ),
+        id: 'deep_fixed_h',
+        width: 390,
+      );
+      expect((Emitter(deepFixedH, Tokens(), options: const Options(plain: true))..lower()).render(), contains('FlexLine('));
+
+      final fluidEmChild = _makePage(
+        _el(
+          'div',
+          id: 'root',
+          style: const {'display': 'block', 'font-size': 'clamp(20px, 5vw, 64px)'},
+          kids: [
+            _el(
+              'div',
+              id: 'bar',
+              style: const {'display': 'flex', 'flex-direction': 'column', 'height': '100px', 'row-gap': '16px'},
+              kids: [
+                _el(
+                  'span',
+                  id: 't',
+                  style: const {'display': 'block', 'font-size': '1.5em'},
+                  text: const {'font-family': 'Arial', 'font-size': '20px', 'color': 'rgb(0, 0, 0)'},
+                  kids: ['Hi'],
+                ),
+                _el(
+                  'span',
+                  id: 'f',
+                  style: const {'display': 'block', 'height': '40px', 'margin-top': 'auto'},
+                  text: const {'font-family': 'Arial', 'font-size': '14px', 'color': 'rgb(0, 0, 0)'},
+                  kids: ['X'],
+                ),
+              ],
+            ),
+          ],
+        ),
+        id: 'fluid_em_child',
+        width: 390,
+      );
+      expect(
+        (Emitter(fluidEmChild, Tokens(), options: const Options(plain: true))..lower()).render(),
+        contains('FlexLine('),
+      );
     });
 
     test('all 10 audit repros pass strict flutter analyze and live Flutter pixel/geometry parity', () async {
@@ -1038,6 +1157,7 @@ void main() {
       Page makeAutoColRepro(
         String id, {
         String text = 'WWWW WWWW',
+        Map<String, String> rootExtra = const {},
         Map<String, String> colExtra = const {},
         Map<String, String> titleExtra = const {},
         Map<String, String> textExtra = const {},
@@ -1045,7 +1165,7 @@ void main() {
         _el(
           'div',
           id: 'root',
-          style: const {'display': 'block'},
+          style: {'display': 'block', ...rootExtra},
           kids: [
             _el(
               'div',
@@ -1083,6 +1203,161 @@ void main() {
           ],
         ),
         id: id,
+        width: 390,
+        height: 844,
+      );
+
+      Page makeAlignRootRepro(String id, String rootWidth) => _makePage(
+        _el(
+          'div',
+          id: 'root',
+          style: {'display': 'block', 'width': rootWidth},
+          kids: [
+            _el(
+              'div',
+              id: 'bar',
+              style: const {
+                'display': 'flex',
+                'height': '56px',
+                'justify-content': 'flex-end',
+                'align-items': 'center',
+              },
+              kids: [
+                _el(
+                  'span',
+                  id: 'buy',
+                  style: const {'display': 'block', 'background-color': 'rgb(255, 0, 0)', 'min-width': '180px'},
+                  text: const {'font-family': 'Arial', 'font-size': '14px', 'color': 'rgb(0, 0, 0)'},
+                  kids: ['Buy'],
+                ),
+              ],
+            ),
+          ],
+        ),
+        id: id,
+        width: 390,
+        height: 844,
+      );
+
+      final gridColPage = _makePage(
+        _el(
+          'div',
+          id: 'root',
+          style: const {'display': 'block'},
+          kids: [
+            _el(
+              'div',
+              id: 'bar',
+              style: const {
+                'display': 'flex',
+                'flex-direction': 'column',
+                'height': '100px',
+                'row-gap': '16px',
+                'justify-content': 'space-between',
+              },
+              kids: [
+                _el(
+                  'div',
+                  id: 'g',
+                  style: const {
+                    'display': 'grid',
+                    'grid-template-columns': '50px 1fr',
+                    'background-color': 'rgb(255, 0, 0)',
+                  },
+                  kids: [
+                    _el(
+                      'span',
+                      id: 'g0',
+                      style: const {'display': 'block'},
+                      text: const {'font-family': 'Arial', 'font-size': '22px', 'color': 'rgb(0, 0, 0)'},
+                      kids: ['W WW'],
+                    ),
+                    _el(
+                      'span',
+                      id: 'g1',
+                      style: const {'display': 'block'},
+                      text: const {'font-family': 'Arial', 'font-size': '22px', 'color': 'rgb(0, 0, 0)'},
+                      kids: ['X'],
+                    ),
+                  ],
+                ),
+                _el(
+                  'span',
+                  id: 'footer',
+                  style: const {
+                    'display': 'block',
+                    'background-color': 'rgb(0, 0, 255)',
+                    'height': '40px',
+                    'margin-top': 'auto',
+                  },
+                  text: const {'font-family': 'Arial', 'font-size': '14px', 'color': 'rgb(255, 255, 255)'},
+                  kids: ['X'],
+                ),
+              ],
+            ),
+          ],
+        ),
+        id: 'grid_col_screen',
+        width: 390,
+        height: 844,
+      );
+
+      final flexbColPage = _makePage(
+        _el(
+          'div',
+          id: 'root',
+          style: const {'display': 'block'},
+          kids: [
+            _el(
+              'div',
+              id: 'bar',
+              style: const {
+                'display': 'flex',
+                'flex-direction': 'column',
+                'width': '320px',
+                'height': '100px',
+                'row-gap': '16px',
+                'justify-content': 'space-between',
+              },
+              kids: [
+                _el(
+                  'div',
+                  id: 'row',
+                  style: const {'display': 'flex', 'background-color': 'rgb(255, 0, 0)'},
+                  kids: [
+                    _el(
+                      'span',
+                      id: 'f0',
+                      style: const {'display': 'block', 'flex-grow': '1', 'flex-basis': '0px', 'min-width': '0px'},
+                      text: const {'font-family': 'Arial', 'font-size': '22px', 'color': 'rgb(0, 0, 0)'},
+                      kids: ['W WW'],
+                    ),
+                    _el(
+                      'span',
+                      id: 'f1',
+                      style: const {'display': 'block', 'flex-grow': '6', 'flex-basis': '0px', 'min-width': '0px'},
+                      text: const {'font-family': 'Arial', 'font-size': '22px', 'color': 'rgb(0, 0, 0)'},
+                      kids: ['X'],
+                    ),
+                  ],
+                ),
+                _el(
+                  'span',
+                  id: 'footer',
+                  style: const {
+                    'display': 'block',
+                    'background-color': 'rgb(0, 0, 255)',
+                    'height': '40px',
+                    'margin-top': 'auto',
+                  },
+                  text: const {'font-family': 'Arial', 'font-size': '14px', 'color': 'rgb(255, 255, 255)'},
+                  kids: ['X'],
+                ),
+              ],
+            ),
+          ],
+        ),
+        id: 'flexb_col_screen',
         width: 390,
         height: 844,
       );
@@ -1237,6 +1512,26 @@ void main() {
         svgPage(
           'tinysvg_screen',
           '<svg xmlns="http://www.w3.org/2000/svg" viewBox="0.00000001 0 0.000000000002 0.000000000002"><rect x="0.0000000100009" width="0.000000000001" height="0.000000000002" fill="red"/></svg>',
+        ),
+        // Re-Audit #3 live Flutter screens:
+        makeAutoColRepro('capped_screen', text: 'Hi', colExtra: const {'max-height': '65px'}),
+        makeAutoColRepro('narrowhtml_screen', rootExtra: const {'width': '100px'}),
+        makeAlignRootRepro('alignroot_px_screen', '100px'),
+        makeAlignRootRepro('alignroot_pct_screen', '30%'),
+        gridColPage,
+        flexbColPage,
+        makeAutoColRepro(
+          'fluid_col_screen',
+          text: 'Hi',
+          titleExtra: const {'font-size': 'clamp(20px, 5vw, 64px)'},
+          textExtra: const {'font-size': '20px'},
+        ),
+        makeAutoColRepro('fluidheight_screen', text: 'Hi', colExtra: const {'height': '25vh'}),
+        makeAutoColRepro(
+          'prelong_screen',
+          text: List.filled(110, 'A').join('\n'),
+          colExtra: const {'height': '2700px'},
+          textExtra: const {'white-space': 'pre'},
         ),
       ];
 
@@ -1636,6 +1931,107 @@ void main() {
       expect(cap.rgba[rightPx], greaterThan(200), reason: '$screen rect missing at x=100');
       expect(cap.rgba[rightPx + 3], greaterThan(200));
     }
+  });
+
+  testWidgets('Re-Audit #3 P1 #1/#2/#3/#4/#5 & P2 #6: capped, narrowhtml, grid, flexb, fluid, fluidheight, prelong have 0 RenderFlex overflows', (tester) async {
+    for (final screen in const [
+      CappedScreen(),
+      NarrowhtmlScreen(),
+      GridColScreen(),
+      FlexbColScreen(),
+      FluidColScreen(),
+    ]) {
+      for (final w in const [320.0, 375.0, 390.0, 1280.0]) {
+        for (final scale in const [1.0, 1.5]) {
+          tester.view.devicePixelRatio = 1.0;
+          tester.view.physicalSize = Size(w, 240);
+          await tester.pumpWidget(
+            Directionality(
+              textDirection: TextDirection.ltr,
+              child: MediaQuery(
+                data: MediaQueryData(size: Size(w, 240), textScaler: TextScaler.linear(scale)),
+                child: Align(alignment: Alignment.topLeft, child: SizedBox(width: w, child: screen)),
+              ),
+            ),
+          );
+          await tester.pumpAndSettle();
+          expect(tester.takeException(), isNull, reason: 'Overflow on $screen at w=$w scale=$scale');
+        }
+      }
+    }
+
+    // P1 #5: 25vh column rendered at 390x320 and 320x320 (25vh = 80px).
+    for (final w in const [320.0, 390.0]) {
+      for (final scale in const [1.0, 1.5]) {
+        tester.view.devicePixelRatio = 1.0;
+        tester.view.physicalSize = Size(w, 320);
+        await tester.pumpWidget(
+          Directionality(
+            textDirection: TextDirection.ltr,
+            child: MediaQuery(
+              data: MediaQueryData(size: Size(w, 320), textScaler: TextScaler.linear(scale)),
+              child: Align(alignment: Alignment.topLeft, child: SizedBox(width: w, child: const FluidheightScreen())),
+            ),
+          ),
+        );
+        await tester.pumpAndSettle();
+        expect(tester.takeException(), isNull, reason: 'Overflow on FluidheightScreen at ${w}x320 scale=$scale');
+      }
+    }
+
+    // P2 #6: 110-line white-space:pre column at height: 2700px.
+    for (final scale in const [1.0, 1.5]) {
+      tester.view.devicePixelRatio = 1.0;
+      tester.view.physicalSize = const Size(390, 2800);
+      await tester.pumpWidget(
+        Directionality(
+          textDirection: TextDirection.ltr,
+          child: MediaQuery(
+            data: MediaQueryData(size: const Size(390, 2800), textScaler: TextScaler.linear(scale)),
+            child: const Align(alignment: Alignment.topLeft, child: SizedBox(width: 390, child: PrelongScreen())),
+          ),
+        ),
+      );
+      await tester.pumpAndSettle();
+      expect(tester.takeException(), isNull, reason: 'Overflow on PrelongScreen at scale=$scale');
+    }
+
+    tester.view.resetPhysicalSize();
+    tester.view.resetDevicePixelRatio();
+  });
+
+  testWidgets('Re-Audit #3 P1 #2: alignroot (html width 100px and 30%) preserves 180px child min-width without clamping', (tester) async {
+    Future<Rect> measureRed(Widget screen, double viewW) async {
+      tester.view.devicePixelRatio = 1.0;
+      tester.view.physicalSize = Size(viewW, 200);
+      await tester.pumpWidget(
+        Directionality(
+          textDirection: TextDirection.ltr,
+          child: MediaQuery(
+            data: MediaQueryData(size: Size(viewW, 200)),
+            child: Align(alignment: Alignment.topLeft, child: SizedBox(width: viewW, child: screen)),
+          ),
+        ),
+      );
+      await tester.pumpAndSettle();
+      expect(tester.takeException(), isNull);
+      final red = find.byWidgetPredicate((w) => w is ColoredBox && w.color == const Color(0xFFFF0000));
+      expect(red, findsOneWidget);
+      return tester.getRect(red);
+    }
+
+    final rPx = await measureRed(const AlignrootPxScreen(), 390.0);
+    expect(rPx.width, closeTo(180.0, 0.5));
+    expect(rPx.right, closeTo(100.0, 0.5));
+    expect(rPx.left, closeTo(-80.0, 0.5));
+
+    final rPct = await measureRed(const AlignrootPctScreen(), 320.0);
+    expect(rPct.width, closeTo(180.0, 0.5));
+    expect(rPct.right, closeTo(96.0, 0.5));
+    expect(rPct.left, closeTo(-84.0, 0.5));
+
+    tester.view.resetPhysicalSize();
+    tester.view.resetDevicePixelRatio();
   });
 }
 ''');

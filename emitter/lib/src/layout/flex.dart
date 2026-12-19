@@ -982,7 +982,11 @@ extension _Flex on Emitter {
     final kMinH = _bb(k, 'min-height', horizontal: false);
     // `Align` clamps its child to the container's finite max constraints; retain
     // `FlexLine` whenever the child's full outer border-box + margin minimum or
-    // stated size on either axis could exceed the container's inner room.
+    // stated size on either axis could exceed the container's inner room, or
+    // when fluid/percentage spacing or fluid typography makes fit viewport-dependent.
+    if (!fullW && (_Flow._hasFluidOrPercentEdge(n) || _Flow._hasFluidOrPercentEdge(k) || _hasFluidTextStyle(k))) {
+      return null;
+    }
     if (kMinW != null && !kMinW.isAuto && !kMinW.isZero) {
       if (!kMinW.isPx || roomW == null || kMinW.px + m.h > roomW - 0.5) return null;
     }
@@ -1000,6 +1004,15 @@ extension _Flex on Emitter {
       }
     }
     if (!fullW && !stretchAutoW) {
+      bool subtreeHasFluidText(Node node) {
+        if (_hasFluidTextStyle(node) || _Flow._hasFluidOrPercentEdge(node)) return true;
+        for (final c in _inFlow(node)) {
+          if (c is Node && subtreeHasFluidText(c)) return true;
+        }
+        return false;
+      }
+
+      if (subtreeHasFluidText(k)) return null;
       final estW = _estNaturalNodeW(k, ahemSafe: true);
       if (roomW == null || estW == null || estW + m.h + 4 > roomW) return null;
     }
@@ -3460,6 +3473,7 @@ extension _Flex on Emitter {
   /// `null` if any width/max-width constraint is unresolvable (viewport units,
   /// `calc()`, intrinsic keywords, or unresolvable ancestor width).
   double? _resolvedInnerW(Node box, {double? parentAvailW, double rootCap = 320.0}) {
+    if (_Flow._hasFluidOrPercentHorizEdge(box)) return null;
     final frameH = (_padding(box) + _border(box)).h;
     final borderBox = _borderBox(box);
     final w = parseLen(box['width']);
@@ -3467,7 +3481,7 @@ extension _Flex on Emitter {
     final avail = parentAvailW ??
         (identical(box, page.root)
             ? (page.width > 0 ? math.min(page.width, rootCap) : rootCap)
-            : _ancestorRoomW(box, allowRootFloor: true, bandFloor: true, rootCap: rootCap));
+            : _ancestorRoomW(box, allowRootFloor: true, bandFloor: true, rootCap: rootCap, strictEdges: true));
 
     double? toOuterPx(Len len) {
       if (len.viewport) return null;
@@ -3482,8 +3496,10 @@ extension _Flex on Emitter {
     double? outerW;
     if (w != null && !w.isAuto) {
       outerW = toOuterPx(w);
-    } else {
-      outerW = avail;
+    } else if (avail != null) {
+      outerW = identical(box, page.root) && parentAvailW == null
+          ? avail - _pxOf(box, 'margin-left') - _pxOf(box, 'margin-right')
+          : avail;
     }
     if (outerW == null) return null;
     if (maxW != null && !maxW.isAuto && maxW.keyword != 'none') {
@@ -3499,7 +3515,14 @@ extension _Flex on Emitter {
   /// siblings, and definite `px`/`fr` CSS Grid column tracks), capping
   /// `page.root` at [rootCap] (or the active band floor when [bandFloor] is set).
   /// Tracks the exact affine transform `avail = ancestorInnerW * scale - offset`.
-  double? _ancestorRoomW(Node n, {bool allowRootFloor = false, bool bandFloor = false, double rootCap = 375.0}) {
+  double? _ancestorRoomW(
+    Node n, {
+    bool allowRootFloor = false,
+    bool bandFloor = false,
+    double rootCap = 375.0,
+    bool strictEdges = false,
+  }) {
+    if (strictEdges && _Flow._hasFluidOrPercentHorizEdge(n)) return null;
     var scale = 1.0;
     var offset = _pxOf(n, 'margin-left') + _pxOf(n, 'margin-right');
     double? cap;
@@ -3513,6 +3536,11 @@ extension _Flex on Emitter {
         offset += (l.px + r.px) * scale;
       }
       final pd = _display(p);
+      if (strictEdges) {
+        final hasColGap = (pd == 'grid' || pd == 'inline-grid') ||
+            ((pd == 'flex' || pd == 'inline-flex') && !_columnFlex(p));
+        if (_Flow._hasFluidOrPercentHorizEdge(p, checkColGap: hasColGap)) return null;
+      }
       if (pd == 'table-cell' || pd == 'table' || pd == 'inline-table') {
         final pw = _bb(p, 'width', horizontal: true);
         if (pw == null || !pw.isPx) return null;
@@ -3610,6 +3638,10 @@ extension _Flex on Emitter {
         }
       }
       if ((pd == 'flex' || pd == 'inline-flex') && !_columnFlex(p)) {
+        if (strictEdges) {
+          final cfb = parseLen(cur['flex-basis']);
+          if (cfb != null && !cfb.isAuto) return null;
+        }
         final sibs = [
           for (final k in _inFlow(p))
             if (k is Node ? !identical(k, cur) : (k as Run).text.trim().isNotEmpty) k,
@@ -3619,6 +3651,7 @@ extension _Flex on Emitter {
           var fixedSibs = 0.0;
           for (final s in sibs) {
             if (s is! Node) return null;
+            if (strictEdges && _Flow._hasFluidOrPercentHorizEdge(s)) return null;
             final sw = _bb(s, 'width', horizontal: true);
             final svgW = s.tag == 'svg' && sw == null ? _svgSize(s).$1 : null;
             final spx = sw != null && sw.isPx ? sw.px : svgW;
@@ -3652,7 +3685,35 @@ extension _Flex on Emitter {
             floorW = bf;
           }
         }
-        var avail = (floorW - pFrame) * scale - offset;
+        // Apply `page.root`'s own `width` and `max-width` (e.g. `html { width: 100px }`
+        // or `html { width: 30% }`) before computing available inner room.
+        final rootBorderBox = _borderBox(p);
+        final rootW = parseLen(p['width']);
+        double rootOuterW;
+        if (rootW != null && !rootW.isAuto) {
+          if (rootW.viewport) return null;
+          if (rootW.isPx) {
+            rootOuterW = rootW.px + (rootBorderBox ? 0.0 : pFrame);
+          } else if (rootW.share != null) {
+            rootOuterW = floorW * rootW.share! + rootW.px + (rootBorderBox ? 0.0 : pFrame);
+          } else {
+            return null;
+          }
+        } else {
+          rootOuterW = floorW - _pxOf(p, 'margin-left') - _pxOf(p, 'margin-right');
+        }
+        final rootMaxW = parseLen(p['max-width']);
+        if (rootMaxW != null && !rootMaxW.isAuto && rootMaxW.keyword != 'none') {
+          if (rootMaxW.viewport) return null;
+          if (rootMaxW.isPx) {
+            rootOuterW = math.min(rootOuterW, rootMaxW.px + (rootBorderBox ? 0.0 : pFrame));
+          } else if (rootMaxW.share != null) {
+            rootOuterW = math.min(rootOuterW, floorW * rootMaxW.share! + rootMaxW.px + (rootBorderBox ? 0.0 : pFrame));
+          } else {
+            return null;
+          }
+        }
+        var avail = (rootOuterW - pFrame) * scale - offset;
         if (cap != null) avail = math.min(avail, cap);
         return avail > 0 ? avail : null;
       }
