@@ -28,7 +28,10 @@ extension _BoxPaint on Emitter {
     final edge = -(width + (px(n['outline-offset']) ?? 0));
     final radius = _radius(n, Edges(edge, edge, edge, edge)).$1;
     final color =
-        _color(n['outline-color']) ?? _color(n['color']) ?? _color(_inheritedText(n)['color']) ?? _color('black');
+        (n['outline-color'] == null ? null : _paintColor(n, n['outline-color'])) ??
+        _color(n['color']) ??
+        _color(_inheritedText(n)['color']) ??
+        _color('black');
     final overlay = Call(
       'DecoratedBox',
       named: {
@@ -161,7 +164,7 @@ extension _BoxPaint on Emitter {
     final root = page.root;
     if (root.tag != 'html') return null;
     bool paints(Node n) =>
-        (cssColor(n['background-color']) ?? 0) >>> 24 != 0 ||
+        (_paintColorArgb(n, n['background-color']) ?? 0) >>> 24 != 0 ||
         _changes(n, 'background-color') ||
         (layers && _hasLayers(n));
     final body = root.elementKids.where((k) => k.tag == 'body').firstOrNull;
@@ -197,7 +200,7 @@ extension _BoxPaint on Emitter {
       }
       if ((n['filter'] ?? 'none') != 'none' || (n['backdrop-filter'] ?? 'none') != 'none') return false;
       if ((n['clip-path'] ?? 'none') != 'none' || (n['mask-image'] ?? 'none') != 'none') return false;
-      if ((_num(n['opacity']) ?? 1) < 1) return false;
+      if ((_opacity(n['opacity']) ?? 1) < 1) return false;
       if (_clips(n)) return false;
       if (n['position'] == 'fixed' || n['position'] == 'absolute') return false;
       return true;
@@ -340,7 +343,7 @@ extension _BoxPaint on Emitter {
       return;
     }
     final baseColorSrc = _canvasSource(layers: false);
-    final bodyPaintsBg = (cssColor(body['background-color']) ?? 0) >>> 24 != 0;
+    final bodyPaintsBg = (_paintColorArgb(body, body['background-color']) ?? 0) >>> 24 != 0;
     if (bodyPaintsBg && !identical(body, baseColorSrc)) return;
     if (baseColorSrc != null && !canSuppressBgOnCanvas(baseColorSrc)) return;
     final inFlow = <Node>[];
@@ -398,9 +401,13 @@ extension _BoxPaint on Emitter {
       if (from.tag != 'html' && from.tag != 'body') {
         final base = _canvasSource(layers: false);
         if (base != null && !identical(base, from)) {
+          final baseBg = base['background-color'];
           out = Call(
             'ColoredBox',
-            named: {'color': _color(base['background-color']) ?? Lit('Color(0x00000000)'), 'child': out},
+            named: {
+              'color': (baseBg == null ? null : _paintColor(base, baseBg)) ?? Lit('Color(0x00000000)'),
+              'child': out,
+            },
           );
         }
       }
@@ -409,9 +416,13 @@ extension _BoxPaint on Emitter {
     // The colour alone: the element's that paints one.
     final from = _canvasSource(layers: false);
     if (from == null) return tree;
+    final fromBg = from['background-color'];
     return Call(
       'ColoredBox',
-      named: {'color': _color(from['background-color']) ?? Lit('Color(0x00000000)'), 'child': tree},
+      named: {
+        'color': (fromBg == null ? null : _paintColor(from, fromBg)) ?? Lit('Color(0x00000000)'),
+        'child': tree,
+      },
     );
   }
 
@@ -507,8 +518,9 @@ extension _BoxPaint on Emitter {
         !canvas &&
         (identical(_canvasSuppressedColor[this], n) ||
             (identical(_canvasLayers[this], n) && n.tag != 'html' && n.tag != 'body'));
-    final bg = suppressBg ? null : _asProp('background', () => _color(n['background-color']));
-    final argb = suppressBg ? 0 : (cssColor(n['background-color']) ?? 0);
+    final bgRaw = n['background-color'];
+    final bg = suppressBg || bgRaw == null ? null : _asProp('background', () => _paintColor(n, bgRaw));
+    final argb = suppressBg ? 0 : (_paintColorArgb(n, bgRaw) ?? 0);
     final transparent = bg == null || argb == 0;
     // The layers the canvas paints ([claimCanvas]) are not the box's too.
     final layers = canvas || !identical(_canvasLayers[this], n) ? _backgroundLayers(n) : const <(String, X)>[];
@@ -613,7 +625,7 @@ extension _BoxPaint on Emitter {
     for (final (s, w) in [('top', bor.t), ('right', bor.r), ('bottom', bor.b), ('left', bor.l)]) {
       if (w == 0) continue;
       final (b, bs) = from[s] ?? (n, s);
-      final color = cssColor(b['border-$bs-color'] ?? 'currentcolor') ?? 0xFF000000;
+      final color = _paintColorArgb(b, b['border-$bs-color'] ?? 'currentcolor') ?? 0xFF000000;
       final style = b['border-$bs-style'] ?? 'solid';
       if (style != 'solid' && style != 'dashed' && style != 'dotted') stats.gap('border-style: $style');
       sides[s] = (w, color, style);
@@ -671,14 +683,14 @@ extension _BoxPaint on Emitter {
   /// not opaque, and whether any paints a box at all.
   (bool, bool) _paints(Node n, bool shadows) {
     final o = (n.id == null ? null : _origin[n.id]) ?? n;
-    final key = '$shadows|${n.style['box-shadow']}|${n.style['background-color']}';
+    final key = '$shadows|${n.style['box-shadow']}|${n.style['background-color']}|${n.style['color']}';
     final cache = _paintsOf[o] ??= {};
     return cache[key] ??= () {
       final every = _everyStyle(n);
-      final anyCut = shadows && every.any(_needsOuterCut);
+      final anyCut = shadows && every.any((s) => _needsOuterCut(s, n));
       final anyBox = every.any(
         (s) =>
-            ((cssColor(s['background-color']) ?? 0) >>> 24) != 0 ||
+            ((_paintColorArgb(n, s['background-color'], style: s) ?? 0) >>> 24) != 0 ||
             _drawsBorder(s) ||
             (shadows && !anyCut && _drawsShadow(s['box-shadow'], inset: false)) ||
             (s['background-image'] ?? 'none') != 'none',
@@ -920,9 +932,9 @@ extension _BoxPaint on Emitter {
     return true;
   }
 
-  bool _needsOuterCut(Map<String, String> s) {
+  bool _needsOuterCut(Map<String, String> s, Node n) {
     if (!_drawsShadow(s['box-shadow'], inset: false)) return false;
-    final bgAlpha = (cssColor(s['background-color']) ?? 0) >>> 24;
+    final bgAlpha = (_paintColorArgb(n, s['background-color'], style: s) ?? 0) >>> 24;
     if (_hasSpreadShadow(s['box-shadow']) && _hasNonZeroRadius(s)) {
       if (options.referenceOnly || bgAlpha != 0xFF || !_isFullPillRadius(s)) return true;
     }
@@ -938,7 +950,7 @@ extension _BoxPaint on Emitter {
   /// opaque background hides -- in this style, or in any the element takes,
   /// so that a state or a band changes the decoration, not the widgets.
   bool _cutsShadows(Node n, List<X> outer) {
-    if (outer.isNotEmpty && _needsOuterCut(n.style)) return true;
+    if (outer.isNotEmpty && _needsOuterCut(n.style, n)) return true;
     return _paints(n, true).$1;
   }
 
@@ -1023,9 +1035,12 @@ extension _BoxPaint on Emitter {
     return out.reversed.toList();
   }
 
-  X? _paintColor(Node n, String? color) {
-    final value = color ?? 'currentcolor';
-    if (!value.toLowerCase().contains('currentcolor')) return _color(value);
+  /// Resolves [color] (including `currentcolor` and `color-mix(..., currentcolor, ...)`)
+  /// to an ARGB int in [n]'s foreground-color scope (using [style]'s own `color`
+  /// first when provided for state/band style maps).
+  int? _paintColorArgb(Node n, String? color, {Map<String, String>? style}) {
+    if (color == null) return null;
+    if (!color.toLowerCase().contains('currentcolor')) return cssColor(color);
     // CSS Color 4 §6.4. A non-text box need not have a text record.
     // Walk the color declarations, including inherited or mixed currentColor.
     int foreground(Node? box) {
@@ -1037,7 +1052,25 @@ extension _BoxPaint on Emitter {
       final inherited = foreground(box.parent);
       return cssColor(ink, currentColor: inherited) ?? inherited;
     }
-    final argb = cssColor(value, currentColor: foreground(n));
+
+    int current;
+    if (style != null) {
+      final sInk = style['color'];
+      if (sInk != null && !sInk.toLowerCase().contains('currentcolor')) {
+        current = cssColor(sInk) ?? foreground(n);
+      } else {
+        current = cssColor(sInk, currentColor: foreground(n.parent)) ?? foreground(n);
+      }
+    } else {
+      current = foreground(n);
+    }
+    return cssColor(color, currentColor: current);
+  }
+
+  X? _paintColor(Node n, String? color) {
+    final value = color ?? 'currentcolor';
+    if (!value.toLowerCase().contains('currentcolor')) return _color(value);
+    final argb = _paintColorArgb(n, value);
     return argb == null ? null : _color(_hex(argb));
   }
 }

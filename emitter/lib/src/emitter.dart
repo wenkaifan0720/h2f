@@ -1419,6 +1419,11 @@ class Emitter {
       if (hasStyles) "import '${SrcPaths.relativeUri(entryRelPath, stylesRelPath)}' as styles;",
       if (screenImportsTokens) imp(paths.tokens),
     ]..sort();
+    final screenFoundationSymbols = <String>[
+      if (RegExp(r'(?<![.\w])TargetPlatform\.').hasMatch(screenCodeOnly)) 'TargetPlatform',
+      if (RegExp(r'(?<![.\w])defaultTargetPlatform\b').hasMatch(screenCodeOnly)) 'defaultTargetPlatform',
+      if (RegExp(r'(?<![.\w])kIsWeb\b').hasMatch(screenCodeOnly)) 'kIsWeb',
+    ];
     final screenMaterialSymbols = <String>[
       if (RegExp(r'(?<![.\w])Checkbox\s*\(').hasMatch(screenCodeOnly)) 'Checkbox',
       if (RegExp(r'(?<![.\w])Icons\.').hasMatch(screenCodeOnly)) 'Icons',
@@ -1435,6 +1440,8 @@ class Emitter {
       if (screenUsesUi) "import 'dart:ui' show ImageFilter;",
       if (screenUsesAsync || usesMath || screenUsesUi || screenUsesBase64) '',
       if (screenUsesCssBox) "import 'package:css_box/css_box.dart';",
+      if (screenFoundationSymbols.isNotEmpty)
+        "import 'package:flutter/foundation.dart' show ${screenFoundationSymbols.join(', ')};",
       if (screenMaterialSymbols.isNotEmpty) '// ignore: deprecated_member_use',
       if (screenMaterialSymbols.isNotEmpty)
         "import 'package:flutter/material.dart' show ${screenMaterialSymbols.join(', ')};",
@@ -1692,7 +1699,7 @@ class Emitter {
     if (n.tag != 'input') return false;
     final type = (n.attrs['type'] ?? '').toLowerCase();
     if (type != 'radio' && type != 'checkbox') return false;
-    final op = double.tryParse((n['opacity'] ?? '1').trim());
+    final op = _opacity(n['opacity']);
     final w = parseLen(n['width']), h = parseLen(n['height']);
     final tiny = (w != null && w.isPx && w.px <= 1.5) && (h != null && h.isPx && h.px <= 1.5);
     final invisible = (op != null && op <= 0.001) || tiny;
@@ -2061,6 +2068,19 @@ class Emitter {
   }
 
   double? _num(String? v) => v == null ? null : double.tryParse(v.trim());
+
+  /// Parses CSS Color 4 `<alpha-value>` (`<number>` or `<percentage>`) for
+  /// `opacity`, clamped to `[0.0, 1.0]`.
+  double? _opacity(String? v) {
+    final s = v?.trim();
+    if (s == null) return null;
+    if (s.endsWith('%')) {
+      final n = double.tryParse(s.substring(0, s.length - 1).trim());
+      return n == null ? null : (n / 100.0).clamp(0.0, 1.0).toDouble();
+    }
+    final n = double.tryParse(s);
+    return n?.clamp(0.0, 1.0).toDouble();
+  }
 
   bool _clips(Node n) {
     if (_isSplitInline(n)) return false;
@@ -2664,6 +2684,7 @@ class Emitter {
             : Call('ColorFiltered', named: {'colorFilter': filter.$1, 'child': drawn});
       }
     }
+    drawn = _applyDropShadows(n, n['filter'], drawn);
 
     final clipPath = n['clip-path'];
     if (_polygonClip(clipPath) case final clipper?) {
@@ -2677,7 +2698,7 @@ class Emitter {
     }
     if (mask != null && !maskInBackdrop) drawn = _masked(mask, drawn, inBackdrop: blend != null);
 
-    final opacity = _num(n['opacity']);
+    final opacity = _opacity(n['opacity']);
     if (blend != null) {
       _usesCssBox = true;
       drawn = Call('Blend', named: {'mode': Lit('BlendMode.$blend'), 'opacity': nx(opacity ?? 1), 'child': drawn});
@@ -5373,7 +5394,7 @@ class Emitter {
         final hidePicker = pickerPart != null &&
             (pickerPart['display'] == 'none' ||
                 pickerPart['visibility'] == 'hidden' ||
-                (double.tryParse(pickerPart['opacity'] ?? '') ?? 1.0) <= 0.01);
+                (_opacity(pickerPart['opacity']) ?? 1.0) <= 0.01);
         final cw = _bb(n, 'width', horizontal: true);
         final mw = _bb(n, 'max-width', horizontal: true);
         final insetH = (_padding(n) + _border(n)).h;
@@ -5490,6 +5511,27 @@ class Emitter {
           if (nativeSelect) 'showChevron': const Lit('true'),
         },
       );
+      if (nativeSelect) {
+        final h = _bb(n, 'height', horizontal: false);
+        final minH = parseLen(n['min-height']);
+        final autoH = (h == null || h.isAuto) && (minH == null || minH.isAuto || minH.isZero);
+        text = Call(
+          'Padding',
+          named: {
+            'padding': Call(
+              'EdgeInsetsDirectional.fromSTEB',
+              pos: [nx(4), nx(autoH ? 1 : 0), nx(0), nx(autoH ? 1 : 0)],
+            ),
+            'child': text,
+          },
+        );
+        if (_rtl(n)) {
+          text = Call(
+            'Directionality',
+            named: {'textDirection': const Lit('TextDirection.rtl'), 'child': text},
+          );
+        }
+      }
     }
     // HTML §15.5.3 (single-line text/button input controls): the inner line box
     // is vertically centered inside the control's content box, carrying its

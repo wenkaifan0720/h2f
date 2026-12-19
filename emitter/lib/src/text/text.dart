@@ -532,10 +532,10 @@ extension _Text on Emitter {
     // break-control characters (U+200B, U+2060), distorting line widths by
     // `letterSpacing` per control char (e.g. negative tracking preventing exact
     // wraps). Isolate those control chars into letterSpacing: 0 spans.
-    bool hasEffectiveTracking(Map<String, String> style) =>
-        ((px(style['letter-spacing']) ?? 0) + _trak(style, px(style['font-size']) ?? 16, node: styleNodes[style] ?? n))
-            .abs() >=
-        1e-4;
+    bool hasEffectiveTracking(Map<String, String> style) {
+      final tc = _trackingComponents(style, node: styleNodes[style] ?? n);
+      return tc.baseLs.abs() >= 1e-4 || (tc.baseLs + tc.trak).abs() >= 1e-4;
+    }
     if (out.any(
       (p) =>
           p.$3 == null &&
@@ -937,18 +937,73 @@ extension _Text on Emitter {
     }
     final firstVisibleRun = plainOut.where((p) => !_isBreakControlOnly(p.$1)).firstOrNull;
     final trackingStyle = firstVisibleRun?.$2 ?? (plainOut.isEmpty ? t : plainOut.first.$2);
-    final tracking = px(trackingStyle['letter-spacing']) ?? 0;
-    final dx = (tracking != 0 &&
-            (options.referenceOnly || tracking.abs() >= 1.8) &&
-            plainOut.every(
-              (p) =>
-                  _isBreakControlOnly(p.$1) ||
-                  ((px(p.$2['letter-spacing']) ?? 0) == tracking && !_cursiveScript.hasMatch(p.$1)),
-            ))
-        ? -tracking / 2
-        : 0.0;
-    final dy = 0.0;
-    if (dx != 0 || dy != 0) {
+    final trackingNode = styleNodes[trackingStyle] ?? n;
+    final tc0 = _trackingComponents(trackingStyle, node: trackingNode);
+    final appleTrack0 = tc0.baseLs + tc0.trak;
+    final otherTrack0 = tc0.appleGated ? tc0.baseLs : appleTrack0;
+    final ta = (t['text-align'] ?? n['text-align'] ?? 'start').trim().toLowerCase();
+    final rtl = _rtl(n);
+    final alignSign = switch (ta) {
+      'center' || '-webkit-center' => 0.0,
+      'left' || '-webkit-left' => -1.0,
+      'right' || '-webkit-right' => 1.0,
+      'end' => rtl ? -1.0 : 1.0,
+      _ => rtl ? 1.0 : -1.0,
+    };
+    final uniformTrack =
+        alignSign != 0.0 &&
+        (appleTrack0.abs() >= 1e-4 || otherTrack0.abs() >= 1e-4) &&
+        plainOut.every((p) {
+          if (_isBreakControlOnly(p.$1)) return true;
+          if (_cursiveScript.hasMatch(p.$1)) return false;
+          final tc = _trackingComponents(p.$2, node: styleNodes[p.$2] ?? n);
+          final a = tc.baseLs + tc.trak;
+          final o = tc.appleGated ? tc.baseLs : a;
+          return (a - appleTrack0).abs() <= 1e-4 && (o - otherTrack0).abs() <= 1e-4;
+        });
+    double dxFor(double track) {
+      if (!uniformTrack) return 0.0;
+      if (!options.referenceOnly && track.abs() < 0.4) return 0.0;
+      if (track.abs() < 1e-4) return 0.0;
+      return double.parse((alignSign * track / 2).toStringAsFixed(4));
+    }
+
+    final appleDx = dxFor(appleTrack0);
+    final otherDx = dxFor(otherTrack0);
+    final X? dxX = (appleDx == 0.0 && otherDx == 0.0)
+        ? null
+        : ((appleDx - otherDx).abs() < 1e-4 ? nx(appleDx) : _Inline._applePlatformTernary(appleDx, otherDx));
+
+    var dy = 0.0;
+    if (!options.referenceOnly &&
+        (emitOffGrid || fluidLhRatio != null) &&
+        floorLineBoxLh == null &&
+        pictured == null &&
+        !hasGapSpan &&
+        named['strutStyle'] == null &&
+        plainOut.isNotEmpty) {
+      final face = _face(t);
+      final m = face == null ? null : fontMetrics(face.file);
+      final fs = px(t['font-size']) ?? 16.0;
+      if (m != null &&
+          fs > 0 &&
+          plainOut.every(
+            (p) =>
+                _isBreakControlOnly(p.$1) ||
+                (((px(p.$2['font-size']) ?? fs) - fs).abs() <= 0.01 && (_lineHeightPx(p.$2) - lh).abs() <= 0.01),
+          )) {
+        final blinkAscent = pa0 + ((lh - pa0 - pd0) / 2).floorToDouble();
+        final k = fs / m.upem;
+        final metricDiff = (m.ascent + m.descent) * k;
+        final lhRound = lh.roundToDouble();
+        final skiaBase = (lh + metricDiff) / 2 + (lhRound - lh);
+        final delta = blinkAscent - skiaBase;
+        if (delta < -0.52) {
+          dy = double.parse(delta.clamp(-1.5, -0.5).toStringAsFixed(4));
+        }
+      }
+    }
+    if (dxX != null || dy != 0) {
       // SkParagraph shifts each line by half its first cluster's spacing
       // (whereas Blink adds tracking after drawing ink) and rounds the
       // baseline after leading distribution (whereas Blink floors half
@@ -957,7 +1012,7 @@ extension _Text on Emitter {
       text = Call(
         'Transform.translate',
         named: {
-          'offset': Call('Offset', pos: [nx(dx), nx(dy)]),
+          'offset': Call('Offset', pos: [dxX ?? nx(0), nx(dy)]),
           'child': text,
         },
         ctorConst: false,

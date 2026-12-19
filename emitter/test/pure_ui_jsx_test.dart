@@ -994,7 +994,7 @@ export default function Home(_p: SettingsProps) { return <Tile />; }
     expect(dart, contains('font-family=".SF NS"'));
   });
 
-  test('unbundled macOS SFNS.ttf applies AAT trak only in referenceOnly mode, not production', () {
+  test('unbundled macOS SFNS.ttf emits Apple-gated AAT trak in production and direct scalar in referenceOnly', () {
     if (!File('/System/Library/Fonts/SFNS.ttf').existsSync()) return;
     final page = Page.fromJson({
       'viewport': {'width': 390, 'height': 844},
@@ -1012,8 +1012,16 @@ export default function Home(_p: SettingsProps) { return <Tile />; }
 
     final prod = (Emitter(page, Tokens(), options: const Options(referenceOnly: false))..lower()).render();
     final ref = (Emitter(page, Tokens(), options: const Options(referenceOnly: true))..lower()).render();
-    expect(prod, isNot(contains('letterSpacing:')));
+    expect(prod, contains("import 'package:flutter/foundation.dart' show TargetPlatform, defaultTargetPlatform, kIsWeb;"));
+    expect(
+      prod,
+      contains(
+        'letterSpacing: !kIsWeb && (defaultTargetPlatform == TargetPlatform.macOS || defaultTargetPlatform == TargetPlatform.iOS) ? -0.2344 : 0',
+      ),
+    );
+    expect(prod, isNot(contains('letterSpacing: -0.2344')));
     expect(ref, contains('letterSpacing: -0.2344'));
+    expect(ref, isNot(contains('defaultTargetPlatform')));
   });
 
   test('earlier installed system family is not skipped when a later fallback is already loaded', () {

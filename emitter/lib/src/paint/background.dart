@@ -153,11 +153,48 @@ extension _Backgrounds on Emitter {
     return out;
   }
 
+  /// Returns the top `background-clip: text` gradient layer when [n] clips a
+  /// supported gradient to non-opaque text glyphs, or null otherwise.
+  String? _textClipGradientLayer(Node n) {
+    final v = n['background-image'];
+    if (v == null || v == 'none') return null;
+    final layers = splitCommas(v).map((s) => s.trim()).toList();
+    final clips = splitCommas(n['background-clip'] ?? 'border-box').map((s) => s.trim()).toList();
+    final i = [
+      for (var i = 0; i < layers.length; i++) i,
+    ].firstWhere((i) => clips[i % clips.length] == 'text', orElse: () => -1);
+    if (i < 0) return null;
+    final fillRaw =
+        n['-webkit-text-fill-color'] ??
+        n.text?['-webkit-text-fill-color'] ??
+        n['color'] ??
+        n.text?['color'] ??
+        _inheritedText(n)['color'];
+    final fill = fillRaw == null ? null : cssColor(_resolveStopColor(n, fillRaw));
+    if (fill == null || (fill >>> 24) == 0xFF) return null;
+    final layer = layers[i];
+    if (!layer.contains('linear-gradient(') &&
+        !layer.contains('radial-gradient(') &&
+        !layer.contains('conic-gradient(')) {
+      return null;
+    }
+    return layer;
+  }
+
+  /// Whether [node] or an ancestor actively masks text with a `ShaderMask`
+  /// (`BlendMode.srcIn`) for `background-clip: text` over a transparent fill.
+  bool _inTransparentTextClip(Node? node) {
+    for (Node? cur = node; cur != null; cur = cur.parent) {
+      if (_textClipGradientLayer(cur) != null) return true;
+    }
+    return false;
+  }
+
   /// `background-clip: text` (css-backgrounds-4 4.2.1): a layer cut to the
   /// box's text, painted under it. Where the text's fill is clear
-  /// (`-webkit-text-fill-color: transparent`) the layer is what the text
-  /// shows: [body], the content, drawn in the top such gradient
-  /// ([ShaderMask], srcIn: the gradient where the glyphs are), as
+  /// (`-webkit-text-fill-color: transparent` or `color: transparent`) the
+  /// layer is what the text shows: [body], the content, drawn in the top such
+  /// gradient ([ShaderMask], srcIn: the gradient where the glyphs are), as
   /// scorebug's two-tone digits are. An opaque fill covers the layer.
   X? _textClip(Node n, X? body) {
     final v = n['background-image'];
@@ -168,7 +205,13 @@ extension _Backgrounds on Emitter {
       for (var i = 0; i < layers.length; i++) i,
     ].firstWhere((i) => clips[i % clips.length] == 'text', orElse: () => -1);
     if (i < 0) return body;
-    final fill = cssColor(n['-webkit-text-fill-color'] ?? n.text?['-webkit-text-fill-color'] ?? n['color']);
+    final fillRaw =
+        n['-webkit-text-fill-color'] ??
+        n.text?['-webkit-text-fill-color'] ??
+        n['color'] ??
+        n.text?['color'] ??
+        _inheritedText(n)['color'];
+    final fill = fillRaw == null ? null : cssColor(_resolveStopColor(n, fillRaw));
     if (fill == null || (fill >>> 24) == 0xFF) return body;
     if ((fill >>> 24) != 0) stats.gap('background-clip: text under a fill not clear');
     final layer = layers[i];

@@ -240,9 +240,10 @@ extension _Inline on Emitter {
       final pad = _padding(kn), bor = _border(kn);
       final (radius, rounded) = _radius(kn);
       final bg = kn['background-color'];
-      final paint = bg != null && bg != 'transparent' && bg != 'rgba(0, 0, 0, 0)';
+      final bgArgb = bg == null ? null : _paintColorArgb(kn, bg);
+      final paint = bgArgb != null && (bgArgb >>> 24) > 0;
       final border = bor.isZero ? null : _borderX(kn, bor, rounded);
-      final opacity = double.tryParse(kn['opacity'] ?? '');
+      final opacity = _opacity(kn['opacity']);
       // CSS 2.1 §9.4.3: relatively positioned inline boxes shift visually
       // (and in boxRects) by `left`/`right` and `top`/`bottom` without
       // affecting line-box layout.
@@ -275,7 +276,7 @@ extension _Inline on Emitter {
             'decoration': paint || border != null
                 ? Call(
                     'BoxDecoration',
-                    named: {'color': paint ? _color(bg) : null, 'border': border, 'borderRadius': radius},
+                    named: {'color': paint ? _paintColor(kn, bg) : null, 'border': border, 'borderRadius': radius},
                   )
                 : null,
             'opacity': opacity == null || opacity == 1 ? null : nx(opacity),
@@ -1080,11 +1081,12 @@ extension _Inline on Emitter {
     var familyTag = '';
     if (cascade.color) {
       final raw = n.text?['color'] ?? n['color'];
-      if (raw != null) {
+      final rawArgb = raw == null ? null : cssColor(raw);
+      if (raw != null && !(rawArgb != null && (rawArgb >>> 24) == 0 && _inTransparentTextClip(n))) {
         final cx = _color(raw);
         mergeNamed['color'] = cx;
         nextNamed['color'] = cx;
-        colorTag = '${cssColor(raw) ?? raw}';
+        colorTag = '${rawArgb ?? raw}';
       }
     }
     if (cascade.family) {
@@ -1133,6 +1135,37 @@ extension _Inline on Emitter {
     return null;
   }
 
+  static Lit _applePlatformTernary(double appleValue, double otherValue) {
+    final a = double.parse(appleValue.toStringAsFixed(4));
+    final o = double.parse(otherValue.toStringAsFixed(4));
+    return Lit(
+      '!kIsWeb && (defaultTargetPlatform == TargetPlatform.macOS || defaultTargetPlatform == TargetPlatform.iOS) ? ${fmt(a)} : ${fmt(o)}',
+      k: false,
+    );
+  }
+
+  /// Resolves CSS `letter-spacing` and AAT `trak` tracking components for [t].
+  ///
+  /// For unbundled macOS system fonts (e.g. `.SF NS`) in production mode, sets
+  /// [appleGated] to true so callers emit a runtime Apple-only platform check
+  /// instead of applying macOS AAT tracking on Android/Windows/Linux/Web.
+  ({double baseLs, double trak, bool appleGated}) _trackingComponents(Map<String, String> t, {Node? node}) {
+    final size = px(t['font-size']) ?? 16.0;
+    final lsRaw = t['letter-spacing'];
+    final baseLs = lsRaw == null || lsRaw == 'normal' ? 0.0 : (px(lsRaw) ?? 0.0);
+    if (t['_no-trak'] == '1') return (baseLs: baseLs, trak: 0.0, appleGated: false);
+    // AAT `trak` is a non-linear function of font size (e.g. negative at 15px,
+    // positive at 32px in `.SF NS`), so do not freeze a single base-size scalar
+    // onto a fluid `clamp()` font size expression.
+    if (_fluidFontSize(node, t) != null) return (baseLs: baseLs, trak: 0.0, appleGated: false);
+    final face = _face(t);
+    if (face == null) return (baseLs: baseLs, trak: 0.0, appleGated: false);
+    final rawTrak = fontTracking(face.file, size);
+    if (rawTrak.abs() < 1e-4) return (baseLs: baseLs, trak: 0.0, appleGated: false);
+    final appleGated = !options.referenceOnly && face.system;
+    return (baseLs: baseLs, trak: rawTrak, appleGated: appleGated);
+  }
+
   double _trak(Map<String, String> t, double size, {Node? node}) {
     if (t['_no-trak'] == '1') return 0.0;
     // AAT `trak` is a non-linear function of font size (e.g. negative at 15px,
@@ -1142,9 +1175,8 @@ extension _Inline on Emitter {
     final face = _face(t);
     if (face == null) return 0.0;
     // Unbundled macOS system fonts (e.g. /System/Library/Fonts/SFNS.ttf) are not
-    // shipped in production packages (`package.dart`); baking macOS-only AAT
-    // tracking into cross-platform production TextStyles would distort fallback
-    // fonts (Roboto, Segoe UI, CanvasKit) on non-macOS targets.
+    // shipped in production packages (`package.dart`); keep compile-time layout
+    // estimates cross-platform safe (non-Apple targets omit macOS AAT tracking).
     if (!options.referenceOnly && face.system) return 0.0;
     return fontTracking(face.file, size);
   }
@@ -1240,8 +1272,8 @@ extension _Inline on Emitter {
     }
     final lsRaw = t['letter-spacing'];
     final ls = lsRaw == null || lsRaw == 'normal' ? null : px(lsRaw);
-    final trak = _trak(t, size, node: node);
-    final totalLs = (ls ?? 0.0) + trak;
+    final tc = _trackingComponents(t, node: node);
+    final totalLs = tc.baseLs + tc.trak;
     final fluidLsRatio = (fluidFsX != null && ls != null && ls != 0) ? _fluidLetterSpacingRatio(node, size, ls) : null;
     final variant = [
       t['font-variant-numeric'],
@@ -1275,10 +1307,14 @@ extension _Inline on Emitter {
     }
     final italic = (t['font-style'] ?? 'normal').startsWith('italic') || (t['font-style'] ?? '').startsWith('oblique');
     final dec = _textDecoration(node, t);
+    final rawColor = t['color'] ?? '#000000';
+    final rawColorArgb = cssColor(rawColor);
+    final maskedTransparent =
+        rawColorArgb != null && (rawColorArgb >>> 24) == 0 && _inTransparentTextClip(node ?? _useNode);
     return Call(
       'TextStyle',
       named: {
-        'color': _color(t['color'] ?? '#000000'),
+        'color': maskedTransparent ? _color('#ffffff') : _color(rawColor),
         'fontFamily': Lit(str(family)),
         'package': bundled ? Lit(str(options.package!)) : null,
         'fontSize': fluidFsX ?? nx(size),
@@ -1286,6 +1322,8 @@ extension _Inline on Emitter {
         'fontStyle': italic ? const Lit('FontStyle.italic') : null,
         'letterSpacing': (fluidLsRatio != null && fluidFsX != null)
             ? Lit('(${fluidFsX.render(false)} * ${fmt(fluidLsRatio)})', k: false)
+            : tc.appleGated
+            ? _Inline._applePlatformTernary(totalLs, tc.baseLs)
             : (totalLs.abs() < 1e-4 ? null : nx(double.parse(totalLs.toStringAsFixed(4)))),
         'decoration': dec.line,
         'decorationColor': dec.color,

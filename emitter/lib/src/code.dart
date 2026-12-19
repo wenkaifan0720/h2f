@@ -542,7 +542,7 @@ class Pick extends X {
     if (activeMinWidth == null &&
         activeMaxWidth == null &&
         !tokens.sourceOnly &&
-        runs.every((r) => r.$2 is Tok && (r.$2 as Tok).kind == 't')) {
+        runs.every((r) => r.$2 is Tok && (r.$2 as Tok).kind == 't' && r.$2.k)) {
       return '${tokens.responsive(this)}(context)';
     }
     final armType = active.any((a) => _isNullExpr(a.$3)) ? null : expectedType;

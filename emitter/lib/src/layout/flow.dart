@@ -162,6 +162,7 @@ extension _Flow on Emitter {
     final d = _display(k);
     return const {'inline-block', 'inline-flex', 'inline-grid', 'ruby'}.contains(d) ||
         ((k.tag == 'svg' || k.tag == 'img' || k.tag == 'icon') && d == 'inline') ||
+        (d == 'inline' && _textClipGradientLayer(k) != null) ||
         (d == 'inline' &&
             k['position'] == 'relative' &&
             k.kids.any((c) => c is Node && _isAbs(c)) &&
@@ -2818,7 +2819,7 @@ extension _Flow on Emitter {
           try {
             styleTok = _spanStyle(kt, parentT, foundEmoji, node: kn, parentNode: parentNode);
             final bgRaw = kn['background-color'];
-            final bgArgb = bgRaw == null ? null : cssColor(bgRaw);
+            final bgArgb = bgRaw == null ? null : _paintColorArgb(kn, bgRaw);
             final hasBg = bgArgb != null && (bgArgb >>> 24) > 0;
             final (radius, rounded) = _radius(kn);
             final border = bor.isZero ? null : _borderX(kn, bor, rounded);

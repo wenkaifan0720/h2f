@@ -18,6 +18,46 @@ extension _Filters on Emitter {
   bool _containsBlend(Node n) =>
       n.elementKids.any((child) => _mixMode(child['mix-blend-mode']) != null || _containsBlend(child));
 
+  /// Splits a CSS `filter` / `backdrop-filter` value into `(name, arg)` pairs
+  /// supporting arbitrarily nested parentheses (e.g. `drop-shadow(0 4px 8px color-mix(...))`).
+  static List<(String name, String arg)> _splitFilterFunctions(String v) {
+    final out = <(String, String)>[];
+    var i = 0;
+    while (i < v.length) {
+      while (i < v.length && v.codeUnitAt(i) <= 32) {
+        i++;
+      }
+      if (i >= v.length) break;
+      final nameStart = i;
+      while (i < v.length) {
+        final c = v.codeUnitAt(i);
+        final isIdent = (c >= 97 && c <= 122) || (c >= 65 && c <= 90) || (c >= 48 && c <= 57) || c == 45;
+        if (!isIdent) break;
+        i++;
+      }
+      final name = v.substring(nameStart, i).toLowerCase();
+      if (i >= v.length || v.codeUnitAt(i) != 40 /* ( */) {
+        i++;
+        continue;
+      }
+      final argStart = ++i;
+      var depth = 1;
+      while (i < v.length && depth > 0) {
+        final c = v.codeUnitAt(i);
+        if (c == 40) {
+          depth++;
+        } else if (c == 41) {
+          depth--;
+        }
+        i++;
+      }
+      if (depth == 0 && name.isNotEmpty) {
+        out.add((name, v.substring(argStart, i - 1).trim()));
+      }
+    }
+    return out;
+  }
+
   /// A `filter` or `backdrop-filter` list (filter-effects-1 13): a blur
   /// as [ImageFilter.blur] and the colour functions as one matrix, the
   /// functions applied in the order written. Null for `none`, or where
@@ -48,8 +88,7 @@ extension _Filters on Emitter {
       return double.tryParse(a) ?? initial;
     }
 
-    for (final f in RegExp(r'([a-z-]+)\(([^()]*(?:\([^()]*\)[^()]*)*)\)').allMatches(v)) {
-      final name = f[1]!, arg = f[2]!.trim();
+    for (final (name, arg) in _splitFilterFunctions(v)) {
       switch (name) {
         case 'blur':
           blur = px(arg.isEmpty ? '0px' : arg) ?? 0;
@@ -93,6 +132,9 @@ extension _Filters on Emitter {
         case 'opacity':
           alpha *= amount(arg, 1).clamp(0, 1);
           colour = true;
+        case 'drop-shadow':
+          // Handled separately as behind-child shadow layers ([_applyDropShadows]).
+          break;
         default:
           stats.gap('filter: $name');
       }
@@ -181,6 +223,267 @@ extension _Filters on Emitter {
     final image = _blur(blur);
     if (matrix == null) return (image, true);
     return (Call('ImageFilter.compose', named: {'outer': _matrix(matrix), 'inner': image}, ctorConst: false), true);
+  }
+
+  /// Parses `drop-shadow(dx dy [blur] [color])` functions from a CSS `filter`
+  /// list (CSS Filter Effects 1 §9.2: color may appear before or after lengths,
+  /// defaulting to `currentcolor`; blur defaults to `0`).
+  List<({double dx, double dy, double blur, String? color})> _parseDropShadows(String? v) {
+    if (v == null || v == 'none' || !v.contains('drop-shadow(')) return const [];
+    final out = <({double dx, double dy, double blur, String? color})>[];
+    for (final (name, arg) in _splitFilterFunctions(v)) {
+      if (name != 'drop-shadow') continue;
+      final parts = splitSpaces(arg);
+      final lens = <double>[];
+      final colorParts = <String>[];
+      for (final p in parts) {
+        final l = parseLen(p);
+        if (l != null && l.isFixed) {
+          lens.add(l.px);
+        } else {
+          colorParts.add(p);
+        }
+      }
+      if (lens.length < 2 || lens.length > 3) continue;
+      final dx = lens[0];
+      final dy = lens[1];
+      final blur = lens.length >= 3 ? math.max(0.0, lens[2]) : 0.0;
+      if (dx == 0 && dy == 0 && blur == 0) continue;
+      final color = colorParts.isEmpty ? null : colorParts.join(' ');
+      out.add((dx: dx, dy: dy, blur: blur, color: color));
+    }
+    return out;
+  }
+
+  static const _dropShadowBlockedCalls = {
+    'StateOwner',
+    'CssStates',
+    'HtmlLink',
+    'HtmlAnchorTarget',
+    'HtmlRequestScope',
+    'RouteScope',
+    'HtmlTextInput',
+    'HtmlSelect',
+    'HtmlSelectValue',
+    'HtmlCheckbox',
+    'HtmlRadio',
+    'HtmlRangeInput',
+    'HtmlDateField',
+    'HtmlDatePickerIcon',
+    'Checkbox',
+    'Radio',
+    'TextField',
+    'EditableText',
+    'GestureDetector',
+    'MouseRegion',
+    'Listener',
+    'Focus',
+    'FocusableActionDetector',
+    'FocusScope',
+    'TapRegion',
+    'TapRegionSurface',
+    'SingleChildScrollView',
+    'ListView',
+    'CustomScrollView',
+    'Interact',
+    '_Interact',
+    '_FocusWithin',
+    '_FocusState',
+    'FormOverlay',
+    'context.state',
+    'context.stateOf',
+    'context.keyframes',
+    'context.isOn',
+  };
+
+  bool _hasInteractiveDescendant(Node n) {
+    bool scan(Node cur) {
+      for (final child in cur.elementKids) {
+        if (child.control != null) return true;
+        if (child.callback != null && child.callback!.isNotEmpty) return true;
+        if (child.id != null && (_owned.containsKey(child.id) || (_toggles[child.id]?.isNotEmpty ?? false))) {
+          return true;
+        }
+        if (child.states.keys.any((k) => k != 'scheme:dark')) return true;
+        if (const {'input', 'select', 'textarea', 'button', 'summary'}.contains(child.tag)) return true;
+        if (child.tag == 'a' && child.attrs['href'] != null) return true;
+        if (_scrolls(child)) return true;
+        if (scan(child)) return true;
+      }
+      return false;
+    }
+
+    return scan(n);
+  }
+
+  /// Deep-clones [x] into a pure key-free, ref-free, non-semantic paint copy
+  /// for `filter: drop-shadow(...)`, returning null if any interactive,
+  /// stateful, or scrollable subtree is encountered.
+  X? _shadowClone(X x) {
+    switch (x) {
+      case Tap _ || Param _ || ForX _:
+        return null;
+      case Named nm:
+        return _shadowClone(nm.inner);
+      case Ref r:
+        return _shadowClone(r.body);
+      case Tok t:
+        return t;
+      case Lit l:
+        if (l.code.contains('HtmlRequestScope.') ||
+            l.code.contains('RouteScope.') ||
+            l.code.contains('CssStates.') ||
+            l.code.contains('context.state') ||
+            l.code.contains('context.keyframes') ||
+            l.code.contains('context.isOn')) {
+          return null;
+        }
+        return Lit(l.code, k: l.k, stringValue: l.stringValue, hostExpr: l.hostExpr);
+      case Sel s:
+        final flag = _shadowClone(s.flag);
+        final on = _shadowClone(s.on);
+        final off = _shadowClone(s.off);
+        if (flag == null || on == null || off == null) return null;
+        return Sel(s.attr, flag, on, off, renames: s.renames, otherOn: s.otherOn);
+      case Call c:
+        if (_dropShadowBlockedCalls.contains(c.name)) return null;
+        if (c.name == 'KeyedSubtree' || c.name == 'Semantics') {
+          final inner = c.named['child'];
+          return inner == null ? null : _shadowClone(inner);
+        }
+        final newPos = <X>[];
+        for (final p in c.pos) {
+          final cp = _shadowClone(p);
+          if (cp == null) return null;
+          newPos.add(cp);
+        }
+        final newNamed = <String, X>{};
+        for (final e in c.named.entries) {
+          if (e.key == 'key') continue;
+          if ((c.name == 'SvgPicture.string' || c.name.startsWith('Image')) &&
+              (e.key == 'semanticsLabel' || e.key == 'excludeFromSemantics')) {
+            continue;
+          }
+          final cv = _shadowClone(e.value);
+          if (cv == null) return null;
+          newNamed[e.key] = cv;
+        }
+        return Call(c.name, pos: newPos, named: newNamed, ctorConst: c.ctorConst, hostCall: c.hostCall);
+      case MapX m:
+        final items = <X>[];
+        for (final i in m.items) {
+          final ci = _shadowClone(i);
+          if (ci == null) return null;
+          items.add(ci);
+        }
+        return MapX(m.keys, items);
+      case TypedListX l:
+        final items = <X>[];
+        for (final i in l.items) {
+          final ci = _shadowClone(i);
+          if (ci == null) return null;
+          items.add(ci);
+        }
+        return TypedListX(l.elementType, items);
+      case ListX l:
+        final items = <X>[];
+        for (final i in l.items) {
+          final ci = _shadowClone(i);
+          if (ci == null) return null;
+          items.add(ci);
+        }
+        return ListX(items);
+      case Fn f:
+        final body = _shadowClone(f.body);
+        return body == null ? null : Fn(f.params, body);
+      case Then t:
+        final target = _shadowClone(t.target);
+        return target == null ? null : Then(target, t.suffix);
+      case Pick p:
+        final runs = <(int, X)>[];
+        for (final (w, v) in p.runs) {
+          final cv = _shadowClone(v);
+          if (cv == null) return null;
+          runs.add((w, cv));
+        }
+        return Pick(runs, p.tokens);
+      case Cond c:
+        if (c.test.contains('context.isOn')) return null;
+        final item = _shadowClone(c.item);
+        return item == null ? null : Cond(c.test, item);
+      case RecordX r:
+        final fields = <(String, X)>[];
+        for (final (k, v) in r.fields) {
+          final cv = _shadowClone(v);
+          if (cv == null) return null;
+          fields.add((k, cv));
+        }
+        return RecordX(fields);
+    }
+  }
+
+  /// Wraps [drawn] with behind-child `drop-shadow(...)` layers in a `Stack`
+  /// when safe (no interactive/stateful descendants or keys duplicated).
+  X _applyDropShadows(Node n, String? v, X drawn) {
+    final shadows = _parseDropShadows(v);
+    if (shadows.isEmpty) return drawn;
+    if (_hasInteractiveDescendant(n)) {
+      stats.gap('filter: drop-shadow on interactive subtree');
+      return drawn;
+    }
+    final shadowLayers = <X>[];
+    for (final s in shadows) {
+      final colorArgb = _paintColorArgb(n, s.color ?? 'currentcolor');
+      if (colorArgb != null && (colorArgb >>> 24) == 0) continue;
+      final colorX = _paintColor(n, s.color);
+      if (colorX == null) continue;
+      final clone = _shadowClone(drawn);
+      if (clone == null) {
+        stats.gap('filter: drop-shadow on stateful subtree');
+        return drawn;
+      }
+      X layer = Call(
+        'ColorFiltered',
+        named: {
+          'colorFilter': Call('ColorFilter.mode', pos: [colorX, const Lit('BlendMode.srcIn')]),
+          'child': clone,
+        },
+      );
+      if (s.blur > 0) {
+        layer = Call(
+          'ImageFiltered',
+          named: {'imageFilter': _blur(s.blur), 'child': layer},
+          ctorConst: false,
+        );
+      }
+      if (s.dx != 0 || s.dy != 0) {
+        layer = Call(
+          'Transform.translate',
+          named: {
+            'offset': Call('Offset', pos: [nx(s.dx), nx(s.dy)]),
+            'child': layer,
+          },
+          ctorConst: false,
+        );
+      }
+      shadowLayers.add(
+        Call(
+          'Positioned.fill',
+          named: {
+            'child': Call('IgnorePointer', named: {'child': layer}),
+          },
+        ),
+      );
+    }
+    if (shadowLayers.isEmpty) return drawn;
+    return Call(
+      'Stack',
+      named: {
+        'clipBehavior': const Lit('Clip.none'),
+        'fit': const Lit('StackFit.passthrough'),
+        'children': ListX([...shadowLayers, drawn]),
+      },
+    );
   }
 
   /// A polygon's length-percentage pairs resolve against the border box's

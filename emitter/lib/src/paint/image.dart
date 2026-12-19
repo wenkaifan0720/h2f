@@ -204,6 +204,7 @@ extension _Images on Emitter {
       if (resolved.widget != null) return resolved.widget;
       markup = resolved.staticMarkup!;
     }
+    markup = _ResponsiveSvg._normalizeDiagonalSvgGradients(markup);
     final openMatch = RegExp(r'<svg\b[^>]*>').firstMatch(markup);
     final open = openMatch?[0] ?? '';
     final hasBox = RegExp(r'\sviewBox\s*=').hasMatch(open);
@@ -1799,5 +1800,677 @@ extension _ResponsiveSvg on Emitter {
         ctorConst: false,
       ),
     );
+  }
+
+  static final _svgLinearGradRx = RegExp(
+    r'<linearGradient\b([^>]*)>([\s\S]*?)</linearGradient>',
+    caseSensitive: false,
+  );
+  static final _svgOpenTagRx = RegExp(r'<([a-zA-Z][\w:-]*)\b([^>]*?)(/?)>');
+  static final _svgUrlRefRx = RegExp(r'''url\(\s*['"]?#([^)\s'"]+)['"]?\s*\)''', caseSensitive: false);
+  static final _svgHrefRefRx = RegExp(r'''\b(?:xlink:)?href\s*=\s*["']#([^"']+)["']''', caseSensitive: false);
+  static final _svgGradStripAttrsRx = RegExp(
+    r'''\s+(?:id|x1|y1|x2|y2|gradientUnits)\s*=\s*(?:"[^"]*"|'[^']*')''',
+    caseSensitive: false,
+  );
+  static const _svgBoundShapeTags = {'path', 'rect', 'ellipse', 'circle', 'polygon', 'polyline'};
+
+  static double? _parseUnitGradCoord(String? raw, double fallback) {
+    if (raw == null) return fallback;
+    final s = raw.trim();
+    if (s.isEmpty) return fallback;
+    if (s.endsWith('%')) {
+      final v = double.tryParse(s.substring(0, s.length - 1).trim());
+      return v == null || !v.isFinite ? null : v / 100.0;
+    }
+    final v = double.tryParse(s);
+    return v == null || !v.isFinite ? null : v;
+  }
+
+  static double? _parseSvgPlainNum(String? raw, {double? fallback}) {
+    if (raw == null) return fallback;
+    var s = raw.trim();
+    if (s.isEmpty) return fallback;
+    if (s.endsWith('px')) s = s.substring(0, s.length - 2).trim();
+    final v = double.tryParse(s);
+    return v == null || !v.isFinite ? null : v;
+  }
+
+  static String _fmtSvgNum(double v) {
+    final r = double.parse(v.toStringAsFixed(3));
+    if (r == 0) return '0';
+    final s = r.toString();
+    return s.endsWith('.0') ? s.substring(0, s.length - 2) : s;
+  }
+
+  /// SVG 1.1 §13.2.2 normalization for `flutter_svg` (`vector_graphics_compiler`):
+  /// `flutter_svg` scales diagonal `objectBoundingBox` `<linearGradient>`
+  /// endpoints directly by `(W, H)` without transforming the iso-color normal,
+  /// skewing the gradient angle on non-square shapes. Rewrites eligible
+  /// diagonal `objectBoundingBox` gradients to mathematically equivalent
+  /// `gradientUnits="userSpaceOnUse"` per referencing shape bounding box.
+  static String _normalizeDiagonalSvgGradients(String markup) {
+    if (!markup.contains('linearGradient') && !markup.contains('lineargradient')) return markup;
+    final gradMatches = _svgLinearGradRx.allMatches(markup).toList();
+    if (gradMatches.isEmpty) return markup;
+
+    final existingIds = <String>{
+      for (final m in _Images._svgIdAttr.allMatches(markup))
+        if ((m[1] ?? m[2]) case final id? when id.isNotEmpty) id,
+    };
+
+    final candidates =
+        <
+          String,
+          ({
+            int start,
+            int end,
+            String attrPart,
+            String inner,
+            double x1,
+            double y1,
+            double dx,
+            double dy,
+          })
+        >{};
+    final duplicateIds = <String>{};
+
+    for (final gm in gradMatches) {
+      final attrPart = gm[1]!;
+      final inner = gm[2]!;
+      final attrs = <String, String>{};
+      for (final am in _svgAttrRx.allMatches(attrPart)) {
+        attrs[am[2]!.toLowerCase()] = am[5]!;
+      }
+      final id = attrs['id']?.trim();
+      if (id == null || id.isEmpty) continue;
+      if (candidates.containsKey(id)) {
+        duplicateIds.add(id);
+        continue;
+      }
+      if (attrs.containsKey('gradienttransform') ||
+          attrs.containsKey('href') ||
+          attrs.containsKey('xlink:href')) {
+        continue;
+      }
+      final units = attrs['gradientunits']?.trim();
+      if (units != null && units.isNotEmpty && units != 'objectBoundingBox') continue;
+      final x1 = _parseUnitGradCoord(attrs['x1'], 0.0);
+      final y1 = _parseUnitGradCoord(attrs['y1'], 0.0);
+      final x2 = _parseUnitGradCoord(attrs['x2'], 1.0);
+      final y2 = _parseUnitGradCoord(attrs['y2'], 0.0);
+      if (x1 == null || y1 == null || x2 == null || y2 == null) continue;
+      final dx = x2 - x1;
+      final dy = y2 - y1;
+      if (dx.abs() <= 1e-6 || dy.abs() <= 1e-6) continue;
+      candidates[id] = (
+        start: gm.start,
+        end: gm.end,
+        attrPart: attrPart,
+        inner: inner,
+        x1: x1,
+        y1: y1,
+        dx: dx,
+        dy: dy,
+      );
+    }
+    for (final dup in duplicateIds) {
+      candidates.remove(dup);
+    }
+    if (candidates.isEmpty) return markup;
+
+    final unrewritten = <String>{};
+    // Per gradient id -> list of rewritable `url(#id)` spans and their computed userSpace coords.
+    final rewritesByGrad =
+        <
+          String,
+          List<
+            ({
+              int urlStart,
+              int urlEnd,
+              String coordKey,
+              double ux1,
+              double uy1,
+              double ux2,
+              double uy2,
+            })
+          >
+        >{};
+
+    for (final tm in _svgOpenTagRx.allMatches(markup)) {
+      final tagLower = tm[1]!.toLowerCase();
+      final attrPart = tm[2]!;
+      final attrBase = tm.start + 1 + tm[1]!.length;
+
+      for (final hm in _svgHrefRefRx.allMatches(attrPart)) {
+        final target = hm[1]!;
+        if (candidates.containsKey(target)) unrewritten.add(target);
+      }
+
+      if (!attrPart.contains('url(') && !attrPart.contains('URL(')) continue;
+      final urlMatches = _svgUrlRefRx.allMatches(attrPart).toList();
+      if (urlMatches.isEmpty) continue;
+
+      final isShape = _svgBoundShapeTags.contains(tagLower);
+      (double, double, double, double)? bounds;
+      var boundsComputed = false;
+      Map<String, String>? tagAttrs;
+
+      for (final um in urlMatches) {
+        final target = um[1]!;
+        final g = candidates[target];
+        if (g == null) continue;
+        if (!isShape) {
+          unrewritten.add(target);
+          continue;
+        }
+        if (!boundsComputed) {
+          boundsComputed = true;
+          tagAttrs = <String, String>{
+            for (final am in _svgAttrRx.allMatches(attrPart)) am[2]!.toLowerCase(): am[5]!,
+          };
+          bounds = _svgShapeBounds(tagLower, tagAttrs);
+        }
+        if (bounds == null) {
+          unrewritten.add(target);
+          continue;
+        }
+        final (bx, by, w, h) = bounds;
+        final maxDim = math.max(w, h);
+        if (w <= 1e-6 || h <= 1e-6 || maxDim <= 1e-6 || (w - h).abs() / maxDim < 0.05) {
+          unrewritten.add(target);
+          continue;
+        }
+        final s = g.dx * g.dx + g.dy * g.dy;
+        final a = g.dx / w;
+        final b = g.dy / h;
+        final denom = a * a + b * b;
+        if (denom <= 1e-18 || !denom.isFinite) {
+          unrewritten.add(target);
+          continue;
+        }
+        final ux1 = bx + w * g.x1;
+        final uy1 = by + h * g.y1;
+        final ux2 = ux1 + (s * a) / denom;
+        final uy2 = uy1 + (s * b) / denom;
+        if (!ux1.isFinite || !uy1.isFinite || !ux2.isFinite || !uy2.isFinite) {
+          unrewritten.add(target);
+          continue;
+        }
+        final coordKey = '${_fmtSvgNum(ux1)}|${_fmtSvgNum(uy1)}|${_fmtSvgNum(ux2)}|${_fmtSvgNum(uy2)}';
+        (rewritesByGrad[target] ??= []).add((
+          urlStart: attrBase + um.start,
+          urlEnd: attrBase + um.end,
+          coordKey: coordKey,
+          ux1: ux1,
+          uy1: uy1,
+          ux2: ux2,
+          uy2: uy2,
+        ));
+      }
+    }
+
+    if (rewritesByGrad.isEmpty) return markup;
+
+    String claimGradId(String base) {
+      for (var i = 1; ; i++) {
+        final cand = '${base}_u$i';
+        if (existingIds.add(cand)) return cand;
+      }
+    }
+
+    String buildUserGrad(
+      String attrPart,
+      String inner,
+      String id,
+      double ux1,
+      double uy1,
+      double ux2,
+      double uy2,
+    ) {
+      final rest = attrPart.replaceAll(_svgGradStripAttrsRx, '');
+      return '<linearGradient id="$id" gradientUnits="userSpaceOnUse" '
+          'x1="${_fmtSvgNum(ux1)}" y1="${_fmtSvgNum(uy1)}" '
+          'x2="${_fmtSvgNum(ux2)}" y2="${_fmtSvgNum(uy2)}"$rest>$inner</linearGradient>';
+    }
+
+    final edits = <({int start, int end, String replacement})>[];
+
+    for (final entry in rewritesByGrad.entries) {
+      final origId = entry.key;
+      final g = candidates[origId]!;
+      final refs = entry.value;
+      final keepOrig = unrewritten.contains(origId);
+
+      // Deduplicate rewritten gradients by exact `(ux1, uy1, ux2, uy2)` coords.
+      final idByCoordKey = <String, String>{};
+      final emittedGrads = <String>[];
+      if (keepOrig) {
+        emittedGrads.add(markup.substring(g.start, g.end));
+      }
+      for (final ref in refs) {
+        final assignedId = idByCoordKey.putIfAbsent(ref.coordKey, () {
+          final useId = (!keepOrig && idByCoordKey.isEmpty) ? origId : claimGradId(origId);
+          emittedGrads.add(buildUserGrad(g.attrPart, g.inner, useId, ref.ux1, ref.uy1, ref.ux2, ref.uy2));
+          return useId;
+        });
+        if (assignedId != origId) {
+          edits.add((start: ref.urlStart, end: ref.urlEnd, replacement: 'url(#$assignedId)'));
+        }
+      }
+      edits.add((start: g.start, end: g.end, replacement: emittedGrads.join()));
+    }
+
+    if (edits.isEmpty) return markup;
+    edits.sort((a, b) => b.start.compareTo(a.start));
+    var out = markup;
+    for (final e in edits) {
+      out = out.replaceRange(e.start, e.end, e.replacement);
+    }
+    return out;
+  }
+
+  /// Computes the tight local bounding box `(minX, minY, width, height)` for an
+  /// SVG geometric shape tag, or null if unsupported or non-numeric.
+  static (double, double, double, double)? _svgShapeBounds(String tagLower, Map<String, String> attrs) {
+    switch (tagLower) {
+      case 'rect':
+        final x = _parseSvgPlainNum(attrs['x'], fallback: 0.0);
+        final y = _parseSvgPlainNum(attrs['y'], fallback: 0.0);
+        final w = _parseSvgPlainNum(attrs['width']);
+        final h = _parseSvgPlainNum(attrs['height']);
+        if (x == null || y == null || w == null || h == null || w <= 0 || h <= 0) return null;
+        return (x, y, w, h);
+      case 'circle':
+        final cx = _parseSvgPlainNum(attrs['cx'], fallback: 0.0);
+        final cy = _parseSvgPlainNum(attrs['cy'], fallback: 0.0);
+        final r = _parseSvgPlainNum(attrs['r']);
+        if (cx == null || cy == null || r == null || r <= 0) return null;
+        return (cx - r, cy - r, 2 * r, 2 * r);
+      case 'ellipse':
+        final cx = _parseSvgPlainNum(attrs['cx'], fallback: 0.0);
+        final cy = _parseSvgPlainNum(attrs['cy'], fallback: 0.0);
+        final rx = _parseSvgPlainNum(attrs['rx']);
+        final ry = _parseSvgPlainNum(attrs['ry']);
+        if (cx == null || cy == null || rx == null || ry == null || rx <= 0 || ry <= 0) return null;
+        return (cx - rx, cy - ry, 2 * rx, 2 * ry);
+      case 'polygon' || 'polyline':
+        final raw = attrs['points'];
+        if (raw == null || raw.trim().isEmpty) return null;
+        final nums = <double>[];
+        for (final m in RegExp(r'[+-]?(?:\d+\.?\d*|\.\d+)(?:[eE][+-]?\d+)?').allMatches(raw)) {
+          final v = double.tryParse(m[0]!);
+          if (v == null || !v.isFinite) return null;
+          nums.add(v);
+        }
+        if (nums.length < 4 || nums.length.isOdd) return null;
+        var minX = double.infinity, minY = double.infinity;
+        var maxX = -double.infinity, maxY = -double.infinity;
+        for (var i = 0; i < nums.length; i += 2) {
+          final x = nums[i], y = nums[i + 1];
+          if (x < minX) minX = x;
+          if (x > maxX) maxX = x;
+          if (y < minY) minY = y;
+          if (y > maxY) maxY = y;
+        }
+        return (minX, minY, maxX - minX, maxY - minY);
+      case 'path':
+        final d = attrs['d'];
+        if (d == null || d.trim().isEmpty) return null;
+        return _svgPathBounds(d);
+      default:
+        return null;
+    }
+  }
+
+  /// Exact tight bounding box `(minX, minY, width, height)` of an SVG 1.1 path
+  /// `d` string, including exact cubic/quadratic Bezier and elliptical arc
+  /// extrema. Returns null on malformed or unsupported input.
+  static (double, double, double, double)? _svgPathBounds(String d) {
+    var pos = 0;
+    final len = d.length;
+
+    void skipSep() {
+      while (pos < len) {
+        final c = d.codeUnitAt(pos);
+        if (c <= 32 || c == 44 /* , */) {
+          pos++;
+        } else {
+          break;
+        }
+      }
+    }
+
+    bool hasNumStart() {
+      skipSep();
+      if (pos >= len) return false;
+      final c = d.codeUnitAt(pos);
+      return (c >= 48 && c <= 57) || c == 43 /* + */ || c == 45 /* - */ || c == 46 /* . */;
+    }
+
+    double? readNum() {
+      skipSep();
+      if (pos >= len) return null;
+      final start = pos;
+      if (d.codeUnitAt(pos) == 43 || d.codeUnitAt(pos) == 45) pos++;
+      var hasDigits = false;
+      while (pos < len && d.codeUnitAt(pos) >= 48 && d.codeUnitAt(pos) <= 57) {
+        hasDigits = true;
+        pos++;
+      }
+      if (pos < len && d.codeUnitAt(pos) == 46 /* . */) {
+        pos++;
+        while (pos < len && d.codeUnitAt(pos) >= 48 && d.codeUnitAt(pos) <= 57) {
+          hasDigits = true;
+          pos++;
+        }
+      }
+      if (!hasDigits) return null;
+      if (pos < len && (d.codeUnitAt(pos) == 101 /* e */ || d.codeUnitAt(pos) == 69 /* E */)) {
+        final expStart = pos;
+        pos++;
+        if (pos < len && (d.codeUnitAt(pos) == 43 || d.codeUnitAt(pos) == 45)) pos++;
+        var expDigits = false;
+        while (pos < len && d.codeUnitAt(pos) >= 48 && d.codeUnitAt(pos) <= 57) {
+          expDigits = true;
+          pos++;
+        }
+        if (!expDigits) pos = expStart;
+      }
+      final v = double.tryParse(d.substring(start, pos));
+      return v == null || !v.isFinite ? null : v;
+    }
+
+    bool? readFlag() {
+      skipSep();
+      if (pos >= len) return null;
+      final c = d.codeUnitAt(pos);
+      if (c == 48 /* 0 */) {
+        pos++;
+        return false;
+      }
+      if (c == 49 /* 1 */) {
+        pos++;
+        return true;
+      }
+      return null;
+    }
+
+    var minX = double.infinity, minY = double.infinity;
+    var maxX = -double.infinity, maxY = -double.infinity;
+    var anyPoint = false;
+    void addPt(double x, double y) {
+      anyPoint = true;
+      if (x < minX) minX = x;
+      if (x > maxX) maxX = x;
+      if (y < minY) minY = y;
+      if (y > maxY) maxY = y;
+    }
+
+    void addQuad(double x0, double y0, double x1, double y1, double x2, double y2) {
+      addPt(x0, y0);
+      addPt(x2, y2);
+      double evalQ(double p0, double p1, double p2, double t) {
+        final u = 1 - t;
+        return u * u * p0 + 2 * u * t * p1 + t * t * p2;
+      }
+
+      for (final (p0, p1, p2) in [(x0, x1, x2), (y0, y1, y2)]) {
+        final den = p0 - 2 * p1 + p2;
+        if (den.abs() > 1e-12) {
+          final t = (p0 - p1) / den;
+          if (t > 0 && t < 1) addPt(evalQ(x0, x1, x2, t), evalQ(y0, y1, y2, t));
+        }
+      }
+    }
+
+    void addCubic(double x0, double y0, double x1, double y1, double x2, double y2, double x3, double y3) {
+      addPt(x0, y0);
+      addPt(x3, y3);
+      double evalC(double p0, double p1, double p2, double p3, double t) {
+        final u = 1 - t;
+        return u * u * u * p0 + 3 * u * u * t * p1 + 3 * u * t * t * p2 + t * t * t * p3;
+      }
+
+      void checkAxis(double p0, double p1, double p2, double p3) {
+        final a = -p0 + 3 * p1 - 3 * p2 + p3;
+        final b = 2 * (p0 - 2 * p1 + p2);
+        final c = p1 - p0;
+        if (a.abs() < 1e-12) {
+          if (b.abs() > 1e-12) {
+            final t = -c / b;
+            if (t > 0 && t < 1) addPt(evalC(x0, x1, x2, x3, t), evalC(y0, y1, y2, y3, t));
+          }
+          return;
+        }
+        final disc = b * b - 4 * a * c;
+        if (disc < 0) return;
+        final sq = math.sqrt(disc);
+        for (final t in [(-b - sq) / (2 * a), (-b + sq) / (2 * a)]) {
+          if (t > 0 && t < 1) addPt(evalC(x0, x1, x2, x3, t), evalC(y0, y1, y2, y3, t));
+        }
+      }
+
+      checkAxis(x0, x1, x2, x3);
+      checkAxis(y0, y1, y2, y3);
+    }
+
+    void addArc(
+      double x1,
+      double y1,
+      double rxIn,
+      double ryIn,
+      double phiDeg,
+      bool largeArc,
+      bool sweep,
+      double x2,
+      double y2,
+    ) {
+      addPt(x1, y1);
+      addPt(x2, y2);
+      if ((x1 - x2).abs() <= 1e-12 && (y1 - y2).abs() <= 1e-12) return;
+      var rx = rxIn.abs(), ry = ryIn.abs();
+      if (rx <= 1e-12 || ry <= 1e-12) return;
+      final phi = phiDeg * math.pi / 180.0;
+      final cosPhi = math.cos(phi), sinPhi = math.sin(phi);
+      final dx2 = (x1 - x2) / 2, dy2 = (y1 - y2) / 2;
+      final x1p = cosPhi * dx2 + sinPhi * dy2;
+      final y1p = -sinPhi * dx2 + cosPhi * dy2;
+      final lambda = (x1p * x1p) / (rx * rx) + (y1p * y1p) / (ry * ry);
+      if (lambda > 1.0) {
+        final scale = math.sqrt(lambda);
+        rx *= scale;
+        ry *= scale;
+      }
+      final rx2 = rx * rx, ry2 = ry * ry;
+      final x1p2 = x1p * x1p, y1p2 = y1p * y1p;
+      final den = rx2 * y1p2 + ry2 * x1p2;
+      final num = math.max(0.0, rx2 * ry2 - den);
+      final coef = (largeArc == sweep ? -1.0 : 1.0) * (den > 1e-18 ? math.sqrt(num / den) : 0.0);
+      final cxp = coef * (rx * y1p) / ry;
+      final cyp = coef * -(ry * x1p) / rx;
+      final cx = cosPhi * cxp - sinPhi * cyp + (x1 + x2) / 2;
+      final cy = sinPhi * cxp + cosPhi * cyp + (y1 + y2) / 2;
+
+      double vecAngle(double ux, double uy, double vx, double vy) {
+        final mag = math.sqrt((ux * ux + uy * uy) * (vx * vx + vy * vy));
+        if (mag <= 1e-18) return 0.0;
+        final cosA = ((ux * vx + uy * vy) / mag).clamp(-1.0, 1.0);
+        final ang = math.acos(cosA);
+        return (ux * vy - uy * vx) < 0 ? -ang : ang;
+      }
+
+      final ux = (x1p - cxp) / rx, uy = (y1p - cyp) / ry;
+      final vx = (-x1p - cxp) / rx, vy = (-y1p - cyp) / ry;
+      final theta1 = vecAngle(1.0, 0.0, ux, uy);
+      var dTheta = vecAngle(ux, uy, vx, vy);
+      if (!sweep && dTheta > 0) dTheta -= 2 * math.pi;
+      if (sweep && dTheta < 0) dTheta += 2 * math.pi;
+
+      const twoPi = 2 * math.pi;
+      final tx = math.atan2(-ry * sinPhi, rx * cosPhi);
+      final ty = math.atan2(ry * cosPhi, rx * sinPhi);
+      for (final alpha in [tx, tx + math.pi, ty, ty + math.pi]) {
+        final inside = dTheta > 0
+            ? (((alpha - theta1) % twoPi + twoPi) % twoPi) < dTheta
+            : (((theta1 - alpha) % twoPi + twoPi) % twoPi) < -dTheta;
+        if (inside) {
+          final ca = math.cos(alpha), sa = math.sin(alpha);
+          addPt(cx + rx * cosPhi * ca - ry * sinPhi * sa, cy + rx * sinPhi * ca + ry * cosPhi * sa);
+        }
+      }
+    }
+
+    var cx = 0.0, cy = 0.0;
+    var sx = 0.0, sy = 0.0;
+    var lastCtrlX = 0.0, lastCtrlY = 0.0;
+    var prevCmd = '';
+    var cmd = '';
+
+    while (true) {
+      skipSep();
+      if (pos >= len) break;
+      final ch = d.codeUnitAt(pos);
+      final isLetter = (ch >= 65 && ch <= 90) || (ch >= 97 && ch <= 122);
+      if (isLetter) {
+        cmd = d[pos++];
+      } else if (cmd.isEmpty) {
+        return null;
+      } else if (cmd == 'M') {
+        cmd = 'L';
+      } else if (cmd == 'm') {
+        cmd = 'l';
+      }
+
+      final rel = cmd.codeUnitAt(0) >= 97;
+      final up = cmd.toUpperCase();
+      switch (up) {
+        case 'M':
+          final x = readNum(), y = readNum();
+          if (x == null || y == null) return null;
+          cx = rel ? cx + x : x;
+          cy = rel ? cy + y : y;
+          sx = cx;
+          sy = cy;
+          addPt(cx, cy);
+          prevCmd = 'M';
+          while (hasNumStart()) {
+            final lx = readNum(), ly = readNum();
+            if (lx == null || ly == null) return null;
+            cx = rel ? cx + lx : lx;
+            cy = rel ? cy + ly : ly;
+            addPt(cx, cy);
+            prevCmd = 'L';
+          }
+        case 'L':
+          do {
+            final x = readNum(), y = readNum();
+            if (x == null || y == null) return null;
+            cx = rel ? cx + x : x;
+            cy = rel ? cy + y : y;
+            addPt(cx, cy);
+            prevCmd = 'L';
+          } while (hasNumStart());
+        case 'H':
+          do {
+            final x = readNum();
+            if (x == null) return null;
+            cx = rel ? cx + x : x;
+            addPt(cx, cy);
+            prevCmd = 'H';
+          } while (hasNumStart());
+        case 'V':
+          do {
+            final y = readNum();
+            if (y == null) return null;
+            cy = rel ? cy + y : y;
+            addPt(cx, cy);
+            prevCmd = 'V';
+          } while (hasNumStart());
+        case 'Z':
+          cx = sx;
+          cy = sy;
+          prevCmd = 'Z';
+          cmd = '';
+        case 'C':
+          do {
+            final x1 = readNum(), y1 = readNum();
+            final x2 = readNum(), y2 = readNum();
+            final x = readNum(), y = readNum();
+            if (x1 == null || y1 == null || x2 == null || y2 == null || x == null || y == null) return null;
+            final ax1 = rel ? cx + x1 : x1, ay1 = rel ? cy + y1 : y1;
+            final ax2 = rel ? cx + x2 : x2, ay2 = rel ? cy + y2 : y2;
+            final ax = rel ? cx + x : x, ay = rel ? cy + y : y;
+            addCubic(cx, cy, ax1, ay1, ax2, ay2, ax, ay);
+            lastCtrlX = ax2;
+            lastCtrlY = ay2;
+            cx = ax;
+            cy = ay;
+            prevCmd = 'C';
+          } while (hasNumStart());
+        case 'S':
+          do {
+            final x2 = readNum(), y2 = readNum();
+            final x = readNum(), y = readNum();
+            if (x2 == null || y2 == null || x == null || y == null) return null;
+            final ax1 = (prevCmd == 'C' || prevCmd == 'S') ? 2 * cx - lastCtrlX : cx;
+            final ay1 = (prevCmd == 'C' || prevCmd == 'S') ? 2 * cy - lastCtrlY : cy;
+            final ax2 = rel ? cx + x2 : x2, ay2 = rel ? cy + y2 : y2;
+            final ax = rel ? cx + x : x, ay = rel ? cy + y : y;
+            addCubic(cx, cy, ax1, ay1, ax2, ay2, ax, ay);
+            lastCtrlX = ax2;
+            lastCtrlY = ay2;
+            cx = ax;
+            cy = ay;
+            prevCmd = 'S';
+          } while (hasNumStart());
+        case 'Q':
+          do {
+            final x1 = readNum(), y1 = readNum();
+            final x = readNum(), y = readNum();
+            if (x1 == null || y1 == null || x == null || y == null) return null;
+            final ax1 = rel ? cx + x1 : x1, ay1 = rel ? cy + y1 : y1;
+            final ax = rel ? cx + x : x, ay = rel ? cy + y : y;
+            addQuad(cx, cy, ax1, ay1, ax, ay);
+            lastCtrlX = ax1;
+            lastCtrlY = ay1;
+            cx = ax;
+            cy = ay;
+            prevCmd = 'Q';
+          } while (hasNumStart());
+        case 'T':
+          do {
+            final x = readNum(), y = readNum();
+            if (x == null || y == null) return null;
+            final ax1 = (prevCmd == 'Q' || prevCmd == 'T') ? 2 * cx - lastCtrlX : cx;
+            final ay1 = (prevCmd == 'Q' || prevCmd == 'T') ? 2 * cy - lastCtrlY : cy;
+            final ax = rel ? cx + x : x, ay = rel ? cy + y : y;
+            addQuad(cx, cy, ax1, ay1, ax, ay);
+            lastCtrlX = ax1;
+            lastCtrlY = ay1;
+            cx = ax;
+            cy = ay;
+            prevCmd = 'T';
+          } while (hasNumStart());
+        case 'A':
+          do {
+            final rx = readNum(), ry = readNum(), rot = readNum();
+            final la = readFlag(), sw = readFlag();
+            final x = readNum(), y = readNum();
+            if (rx == null || ry == null || rot == null || la == null || sw == null || x == null || y == null) {
+              return null;
+            }
+            final ax = rel ? cx + x : x, ay = rel ? cy + y : y;
+            addArc(cx, cy, rx, ry, rot, la, sw, ax, ay);
+            cx = ax;
+            cy = ay;
+            prevCmd = 'A';
+          } while (hasNumStart());
+        default:
+          return null;
+      }
+    }
+    if (!anyPoint) return null;
+    return (minX, minY, maxX - minX, maxY - minY);
   }
 }
