@@ -449,38 +449,19 @@ extension _Backgrounds on Emitter {
   /// 2. Every visible non-`text` gradient layer in `[minIndex, maxIndex)` from
   ///    bottom to top (using `GradientBand` for partial/shifted/origin-inset
   ///    layers and `BoxDecoration` for full border-box layers),
-  /// 3. Top [border] (merged onto the topmost `BoxDecoration` when possible, or
-  ///    appended as a separate `BoxDecoration(border: ...)` above `GradientBand`s).
-  List<Call> _inlineBoxDecorations(
-    Node kn, {
-    required bool paintColor,
-    required String? bgRaw,
-    required X? border,
-    required X? radius,
-    bool asPropColor = false,
-    int minIndex = 0,
-    int? maxIndex,
-  }) => [
-    for (final item in _inlineFrameDecorations(
-      kn,
-      paintColor: paintColor,
-      bgRaw: bgRaw,
-      border: border,
-      radius: radius,
-      asPropColor: asPropColor,
-      minIndex: minIndex,
-      maxIndex: maxIndex,
-      useFrameClip: false,
-    ))
-      item.dec,
-  ];
-
-  /// Companion to [_inlineBoxDecorations] for `InlineFrameSpan` layers: when a
-  /// `background-repeat: space` gradient has `background-clip` differing from
-  /// `background-origin`, tags that layer with its `clip` inset so the caller
-  /// sizes the `InlineFrameSpan` to the clip box while `GradientBand` spaces
-  /// tiles over the origin box (`originInset - clip`).
-  List<({Call dec, Edges? clip})> _inlineFrameDecorations(
+  /// 3. Top [border] (merged onto the topmost unclipped `BoxDecoration` when
+  ///    possible, or appended as a separate `BoxDecoration(border: ...)` above
+  ///    `GradientBand`s), tagged with `hasBorder: true`.
+  ///
+  /// When a `background-repeat: space` gradient has `background-clip` differing
+  /// from `background-origin`, tags that layer with its `clip` inset:
+  /// - When [useFrameClip] is true (`InlineFrameSpan` / `InlineBox` telescoping),
+  ///   passes `frameClip: clip` to `_band` so `GradientBand` spaces tiles over
+  ///   `originInset - clip` while the frame box clips to `clip`.
+  /// - When [useFrameClip] is false (foreground overlay widget stack), keeps
+  ///   `bandInset = originInset` and omits `borderRadius` so the caller can clip
+  ///   independently via `InsetClip` / `RoundInsetClip`.
+  List<({Call dec, Edges? clip, bool hasBorder})> _inlineFrameDecorations(
     Node kn, {
     required bool paintColor,
     required String? bgRaw,
@@ -520,7 +501,8 @@ extension _Backgrounds on Emitter {
         final posY = nth('background-position-y', i, '0%');
         final origin = nth('background-origin', i, 'padding-box');
         final info = _clipOriginInfo(kn, repeat: repeat, origin: origin, clip: clip);
-        final Edges? frameClip = useFrameClip && info.spacedClipMismatch ? info.clipEdges : null;
+        final Edges? mismatchClip = info.spacedClipMismatch ? info.clipEdges : null;
+        final Edges? frameClip = useFrameClip ? mismatchClip : null;
         final layerBand = _band(
           kn,
           size: _noPixel(size) ? 'auto' : size,
@@ -530,6 +512,7 @@ extension _Backgrounds on Emitter {
           origin: origin,
           clip: clip,
           frameClip: frameClip,
+          omitBorderRadius: !useFrameClip && mismatchClip != null,
         );
         final g = layer.contains('linear-gradient(')
             ? _linearGradient(kn, layer, tile: layerBand != null)
@@ -537,7 +520,7 @@ extension _Backgrounds on Emitter {
             ? _radialGradient(kn, layer, tile: layerBand != null)
             : _conicGradient(kn, layer);
         if (g == null) continue;
-        topDownGrads.add((grad: g, band: layerBand, clip: frameClip));
+        topDownGrads.add((grad: g, band: layerBand, clip: mismatchClip));
         final fullBox = _isFullBoxGradientCoverage(size: size, repeat: repeat, posX: posX, posY: posY);
         final originInset = info.originInset;
         final reps = splitSpaces(repeat);
@@ -559,22 +542,30 @@ extension _Backgrounds on Emitter {
         }
       }
     }
-    final out = <({Call dec, Edges? clip})>[];
+    final out = <({Call dec, Edges? clip, bool hasBorder})>[];
     if (!occludedBelow && paintColor && bgRaw != null) {
       final colorX = asPropColor ? _asProp('background-color', () => _paintColor(kn, bgRaw)) : _paintColor(kn, bgRaw);
       if (topDownGrads.isEmpty) {
         return [
-          (dec: Call('BoxDecoration', named: {'color': colorX, 'border': border, 'borderRadius': radius}), clip: null),
+          (
+            dec: Call('BoxDecoration', named: {'color': colorX, 'border': border, 'borderRadius': radius}),
+            clip: null,
+            hasBorder: border != null,
+          ),
         ];
       }
-      out.add((dec: Call('BoxDecoration', named: {'color': colorX, 'borderRadius': radius}), clip: null));
+      out.add((dec: Call('BoxDecoration', named: {'color': colorX, 'borderRadius': radius}), clip: null, hasBorder: false));
     }
     for (final item in topDownGrads.reversed) {
       if (item.band != null) {
         _usesCssBox = true;
-        out.add((dec: Call('GradientBand', named: {'gradient': item.grad, ...item.band!}), clip: item.clip));
+        out.add((
+          dec: Call('GradientBand', named: {'gradient': item.grad, ...item.band!}),
+          clip: item.clip,
+          hasBorder: false,
+        ));
       } else {
-        out.add((dec: Call('BoxDecoration', named: {'gradient': item.grad, 'borderRadius': radius}), clip: null));
+        out.add((dec: Call('BoxDecoration', named: {'gradient': item.grad, 'borderRadius': radius}), clip: null, hasBorder: false));
       }
     }
     if (border != null) {
@@ -582,9 +573,13 @@ extension _Backgrounds on Emitter {
           out.last.clip == null &&
           out.last.dec.name == 'BoxDecoration' &&
           out.last.dec.named['border'] == null) {
-        out[out.length - 1] = (dec: Call('BoxDecoration', named: {...out.last.dec.named, 'border': border}), clip: null);
+        out[out.length - 1] = (
+          dec: Call('BoxDecoration', named: {...out.last.dec.named, 'border': border}),
+          clip: null,
+          hasBorder: true,
+        );
       } else {
-        out.add((dec: Call('BoxDecoration', named: {'border': border, 'borderRadius': radius}), clip: null));
+        out.add((dec: Call('BoxDecoration', named: {'border': border, 'borderRadius': radius}), clip: null, hasBorder: true));
       }
     }
     return out;

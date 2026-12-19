@@ -3413,6 +3413,92 @@ void main() {
       expect(flSpaceDir2, contains('spaceX: true'));
       expect(flSpaceDir2, contains('horizontal: -10'));
       expect(flSpaceDir2, isNot(contains('clipInset: true')));
+
+      // Non-float InlineFlow -> InlineBox (Re-Audit #27 P2):
+      // telescoping `InlineBox` margin/padding + `GradientBand(inset: origin - clip)`.
+      String emitInlineClipOrigin(Map<String, String> spanStyle, {String tag = 'span', Map<String, String>? attrs}) =>
+          _emit({
+            'id': 'r27_p',
+            'tag': 'p',
+            'style': {'display': 'block', 'width': '260px', 'color': '#000000'},
+            'text': {'font-family': 'sans-serif', 'font-size': '16px', 'line-height': '22px', 'color': '#000000'},
+            'children': [
+              {'text': 'Hi '},
+              {
+                'id': 'r27_s',
+                'tag': tag,
+                if (attrs != null) 'attrs': attrs,
+                'style': {'display': 'inline', 'color': 'transparent', ...spanStyle},
+                'text': {'font-family': 'sans-serif', 'font-size': '16px', 'line-height': '22px', 'color': 'transparent'},
+                'children': [
+                  {'text': 'MMM'},
+                ],
+              },
+              {'text': ' End'},
+            ],
+          });
+
+      // Non-float Direction 2 (m=2): yellow backing + clipped blue spaced layer (`margin: horizontal: 10`, `inset: horizontal: -10`)
+      final inlSpaceDir2 = emitInlineClipOrigin(const {
+        'padding-left': '10px',
+        'padding-right': '10px',
+        'background-image': 'linear-gradient(#0000ff, #0000ff), linear-gradient(#ffff00, #ffff00)',
+        'background-size': '20px 100%, auto',
+        'background-repeat': 'space no-repeat, no-repeat',
+        'background-origin': 'padding-box, border-box',
+        'background-clip': 'content-box, border-box',
+      });
+      expect(inlSpaceDir2, contains('InlineBox('));
+      expect(inlSpaceDir2, contains('spaceX: true'));
+      expect(inlSpaceDir2, contains('horizontal: -10'));
+      expect(inlSpaceDir2, contains('margin: .symmetric(horizontal: 10)'));
+      expect(inlSpaceDir2, isNot(contains('clipInset: true')));
+
+      // Non-float Direction 1 (m=3): yellow backing + blue spaced layer (margin +4, inset left:4 right:8) + border layer (margin -4)
+      final inlSpaceDir1 = emitInlineClipOrigin(const {
+        'border-left-width': '4px',
+        'border-right-width': '4px',
+        'border-top-width': '4px',
+        'border-bottom-width': '4px',
+        'border-left-style': 'solid',
+        'border-right-style': 'solid',
+        'border-top-style': 'solid',
+        'border-bottom-style': 'solid',
+        'border-left-color': 'rgba(0, 0, 0, 0)',
+        'border-right-color': 'rgba(0, 0, 0, 0)',
+        'border-top-color': 'rgba(0, 0, 0, 0)',
+        'border-bottom-color': 'rgba(0, 0, 0, 0)',
+        'padding-left': '4px',
+        'padding-right': '8px',
+        'background-color': '#ffff00',
+        'background-image': 'linear-gradient(#0000ff, #0000ff)',
+        'background-size': '20px 100%',
+        'background-repeat': 'space no-repeat',
+        'background-origin': 'content-box',
+        'background-clip': 'padding-box',
+      });
+      expect(inlSpaceDir1, contains('InlineBox('));
+      expect(inlSpaceDir1, contains('spaceX: true'));
+      expect(inlSpaceDir1, contains('only(left: 4, right: 8'));
+      expect(inlSpaceDir1, contains('margin: .symmetric(horizontal: 4)'));
+      expect(inlSpaceDir1, contains('margin: .symmetric(horizontal: -4)'));
+      expect(inlSpaceDir1, isNot(contains('clipInset: true')));
+
+      // Non-float single-layer (m=1): no backing layer, margin: horizontal: 10, GradientBand inset: horizontal: -10
+      final inlSpaceSingle = emitInlineClipOrigin(const {
+        'padding-left': '10px',
+        'padding-right': '10px',
+        'background-image': 'linear-gradient(#0000ff, #0000ff)',
+        'background-size': '20px 100%',
+        'background-repeat': 'space no-repeat',
+        'background-origin': 'padding-box',
+        'background-clip': 'content-box',
+      });
+      expect(inlSpaceSingle, contains('InlineBox('));
+      expect(inlSpaceSingle, contains('spaceX: true'));
+      expect(inlSpaceSingle, contains('horizontal: -10'));
+      expect(inlSpaceSingle, contains('margin: .symmetric(horizontal: 10)'));
+      expect(inlSpaceSingle, isNot(contains('clipInset: true')));
     });
 
     test('5b: opacity percentage syntax lowers to normalized [0, 1] double', () {
@@ -7594,9 +7680,35 @@ void main() {
           },
         }, id: 'float_clip_origin_screen');
 
-        // Dedicated 390x844 screen for Re-Audit #26 P2 spaced gradients (`background-repeat: space`)
-        // when `background-clip` differs from `background-origin` (both directions, block + FloatText,
-        // vertical `no-repeat space`, and rounded `border-radius` via `RoundInsetClip`).
+        // Dedicated 390x844 screen for Re-Audit #26 & #27 P2 spaced gradients (`background-repeat: space`)
+        // when `background-clip` differs from `background-origin` (both directions in block, FloatText,
+        // and ordinary non-float InlineBox — plus vertical `no-repeat space`, rounded `RoundInsetClip`,
+        // fewer-than-2-tile 36px at 100% X, single-layer m=1, and `<a href="#inl">` link tap).
+        Map<String, Object?> inlineClipOriginPara(
+          String id,
+          Map<String, String> spanStyle, {
+          String tag = 'span',
+          Map<String, String>? attrs,
+        }) => {
+          'id': id,
+          'tag': 'p',
+          'style': {'display': 'block', 'width': '260px', 'color': '#000000'},
+          'text': {'font-family': 'sans-serif', 'font-size': '16px', 'line-height': '22px', 'color': '#000000'},
+          'children': [
+            {'text': 'Hi '},
+            {
+              'id': '${id}_s',
+              'tag': tag,
+              if (attrs != null) 'attrs': attrs,
+              'style': {'display': 'inline', 'color': 'transparent', ...spanStyle},
+              'text': {'font-family': 'sans-serif', 'font-size': '16px', 'line-height': '22px', 'color': 'transparent'},
+              'children': [
+                {'text': 'MMM'},
+              ],
+            },
+            {'text': ' End'},
+          ],
+        };
         final spacedClipOriginPage = Page.fromJson({
           'viewport': {'width': 390, 'height': 844},
           'root': {
@@ -7750,6 +7862,87 @@ void main() {
                     'padding-left': '10px',
                     'padding-right': '10px',
                     'background-color': '#ffff00',
+                    'background-image': 'linear-gradient(#0000ff, #0000ff)',
+                    'background-size': '20px 100%',
+                    'background-repeat': 'space no-repeat',
+                    'background-origin': 'padding-box',
+                    'background-clip': 'content-box',
+                  }),
+                ],
+              },
+              // Row 2: Non-float InlineBox fixtures (Re-Audit #27 P2)
+              {
+                'id': 'sco_inlines',
+                'tag': 'div',
+                'style': {'display': 'flex', 'flex-direction': 'column', 'row-gap': '14px', 'padding-top': '8px'},
+                'children': [
+                  // 0: Non-float Dir 2 over yellow border-box gradient (20px 100%, 0% 0%) -> 10Y 10B 4Y 20B 4Y 10B 10Y
+                  inlineClipOriginPara('sco_inl_dir2_grad', const {
+                    'padding-left': '10px',
+                    'padding-right': '10px',
+                    'background-image': 'linear-gradient(#0000ff, #0000ff), linear-gradient(#ffff00, #ffff00)',
+                    'background-size': '20px 100%, auto',
+                    'background-repeat': 'space no-repeat, no-repeat',
+                    'background-origin': 'padding-box, border-box',
+                    'background-clip': 'content-box, border-box',
+                  }),
+                  // 1: Non-float Dir 2 `<a href="#inl">` over yellow background-color -> 10Y 10B 4Y 20B 4Y 10B 10Y + tap
+                  inlineClipOriginPara(
+                    'sco_inl_dir2_link',
+                    const {
+                      'padding-left': '10px',
+                      'padding-right': '10px',
+                      'background-color': '#ffff00',
+                      'background-image': 'linear-gradient(#0000ff, #0000ff)',
+                      'background-size': '20px 100%',
+                      'background-repeat': 'space no-repeat',
+                      'background-origin': 'padding-box',
+                      'background-clip': 'content-box',
+                    },
+                    tag: 'a',
+                    attrs: const {'href': '#inl'},
+                  ),
+                  // 2: Non-float Dir 2 fewer than 2 tiles (`36px 100%` at `100% 0%`) -> 32Y 26B 10Y
+                  inlineClipOriginPara('sco_inl_dir2_36', const {
+                    'padding-left': '10px',
+                    'padding-right': '10px',
+                    'background-image': 'linear-gradient(#0000ff, #0000ff), linear-gradient(#ffff00, #ffff00)',
+                    'background-size': '36px 100%, auto',
+                    'background-position-x': '100%, 0%',
+                    'background-position-y': '0%, 0%',
+                    'background-repeat': 'space no-repeat, no-repeat',
+                    'background-origin': 'padding-box, border-box',
+                    'background-clip': 'content-box, border-box',
+                  }),
+                  // 3: Non-float Dir 1 (`border: 4px`, `padding: 0 8px 0 4px`, `origin: content-box`, `clip: padding-box`)
+                  //    -> 4Y top/bot + 8Y 20B 8Y 20B 12Y
+                  inlineClipOriginPara('sco_inl_dir1', const {
+                    'border-left-width': '4px',
+                    'border-right-width': '4px',
+                    'border-top-width': '4px',
+                    'border-bottom-width': '4px',
+                    'border-left-style': 'solid',
+                    'border-right-style': 'solid',
+                    'border-top-style': 'solid',
+                    'border-bottom-style': 'solid',
+                    'border-left-color': 'rgba(0, 0, 0, 0)',
+                    'border-right-color': 'rgba(0, 0, 0, 0)',
+                    'border-top-color': 'rgba(0, 0, 0, 0)',
+                    'border-bottom-color': 'rgba(0, 0, 0, 0)',
+                    'padding-left': '4px',
+                    'padding-right': '8px',
+                    'background-color': '#ffff00',
+                    'background-image': 'linear-gradient(#0000ff, #0000ff)',
+                    'background-size': '20px 100%',
+                    'background-repeat': 'space no-repeat',
+                    'background-origin': 'content-box',
+                    'background-clip': 'padding-box',
+                  }),
+                  // 4: Non-float single-layer (`m = 1`, no backing layer, `20px 100%`, `padding: 0 10px`)
+                  //    -> 68px width preserved + `10W 10B 4W 20B 4W 10B 10W`
+                  inlineClipOriginPara('sco_inl_single', const {
+                    'padding-left': '10px',
+                    'padding-right': '10px',
                     'background-image': 'linear-gradient(#0000ff, #0000ff)',
                     'background-size': '20px 100%',
                     'background-repeat': 'space no-repeat',
@@ -9014,16 +9207,25 @@ void main() {
       expect(lR, inInclusiveRange(225, 245));
     }
 
-    // Re-Audit #26 P2: live Flutter pixel checks for `background-repeat: space` with
-    // `background-clip != background-origin` (both directions in block & FloatText,
-    // vertical `no-repeat space`, and rounded `RoundInsetClip`) at 390x844 DPR 1!
+    // Re-Audit #26 & #27 P2: live Flutter pixel checks for `background-repeat: space` with
+    // `background-clip != background-origin` (both directions in block, FloatText, & non-float InlineBox,
+    // vertical `no-repeat space`, rounded `RoundInsetClip`, 36px@100%, m=1 single-layer, and `#inl` link tap)
+    // at 390x844 DPR 1!
     final scoKey = GlobalKey();
+    final scoTapped = <String>[];
     await tester.pumpWidget(
       Directionality(
         textDirection: TextDirection.ltr,
         child: MediaQuery(
           data: const MediaQueryData(size: Size(390, 844)),
-          child: RepaintBoundary(key: scoKey, child: const SpacedClipOriginScreen()),
+          child: RepaintBoundary(
+            key: scoKey,
+            child: SpacedClipOriginScreen(
+              onRequest: (req) {
+                scoTapped.add(req.uri);
+              },
+            ),
+          ),
         ),
       ),
     );
@@ -9179,6 +9381,151 @@ void main() {
       expect(cnt.blue, 40 * frameH, reason: 'sco_fl_dir2 blue pixels must be 40*\$frameH (got \${cnt.blue})');
       expect(cnt.yellow, 28 * frameH, reason: 'sco_fl_dir2 yellow pixels must be 28*\$frameH (got \${cnt.yellow})');
     }
+
+    // Row 2 Non-float InlineBox fixtures (Re-Audit #27 P2)
+    bool isWhite(int r, int g, int b, int a) => r > 245 && g > 245 && b > 245 && a > 200;
+    String runSpecW(Iterable<(int, int, int, int)> pixels) {
+      final parts = <String>[];
+      String? cur;
+      var cnt = 0;
+      for (final (R, G, B, A) in pixels) {
+        final tag = isBlue(R, G, B, A) ? 'B' : (isWhite(R, G, B, A) ? 'W' : '?');
+        if (tag == cur) {
+          cnt++;
+        } else {
+          if (cur != null) parts.add('\$cnt\$cur');
+          cur = tag;
+          cnt = 1;
+        }
+      }
+      if (cur != null) parts.add('\$cnt\$cur');
+      return parts.join(' ');
+    }
+    final scoInlines = find.byType(InlineFlow);
+    expect(scoInlines, findsNWidgets(5));
+    ({int x0, int x1, int y0, int y1}) findScoInlineBounds(int idx) {
+      final r = tester.getRect(scoInlines.at(idx));
+      var x0 = sw, x1 = -1, y0 = sh, y1 = -1;
+      for (var y = (r.top - 8).floor().clamp(0, sh - 1); y < (r.bottom + 8).ceil().clamp(0, sh); y++) {
+        for (var x = r.left.floor().clamp(0, sw - 1); x < r.right.ceil().clamp(0, sw); x++) {
+          final (R, G, B, A) = scoPx(x, y);
+          if (isBlue(R, G, B, A) || isYellow(R, G, B, A)) {
+            if (x < x0) x0 = x;
+            if (x > x1) x1 = x;
+            if (y < y0) y0 = y;
+            if (y > y1) y1 = y;
+          }
+        }
+      }
+      return (x0: x0, x1: x1 + 1, y0: y0, y1: y1 + 1);
+    }
+
+    // 6: Non-float Dir 2 over yellow border-box gradient -> exact 10Y 10B 4Y 20B 4Y 10B 10Y
+    int refInlineX0 = 0;
+    {
+      final fb = findScoInlineBounds(0);
+      refInlineX0 = fb.x0;
+      final frameW = fb.x1 - fb.x0, frameH = fb.y1 - fb.y0;
+      expect(frameW, 68, reason: 'sco_inl_dir2_grad frame width must be 68px (got \$frameW, fb=\$fb)');
+      expect(frameH, greaterThanOrEqualTo(12));
+      for (var dy = 0; dy < frameH; dy++) {
+        final row = runSpec([for (var dx = 0; dx < 68; dx++) scoPx(fb.x0 + dx, fb.y0 + dy)]);
+        expect(row, '10Y 10B 4Y 20B 4Y 10B 10Y', reason: 'sco_inl_dir2_grad row dy=\$dy must be 10Y 10B 4Y 20B 4Y 10B 10Y (got \$row)');
+      }
+      final cnt = countBox(fb.x0, fb.y0, 68, frameH);
+      expect(cnt.blue, 40 * frameH);
+      expect(cnt.yellow, 28 * frameH);
+    }
+
+    // 7: Non-float Dir 2 `<a href="#inl">` over yellow background-color -> exact 10Y 10B 4Y 20B 4Y 10B 10Y + tap
+    {
+      final fb = findScoInlineBounds(1);
+      final frameW = fb.x1 - fb.x0, frameH = fb.y1 - fb.y0;
+      expect(frameW, 68, reason: 'sco_inl_dir2_link frame width must be 68px (got \$frameW, fb=\$fb)');
+      expect(frameH, greaterThanOrEqualTo(12));
+      for (var dy = 0; dy < frameH; dy++) {
+        final row = runSpec([for (var dx = 0; dx < 68; dx++) scoPx(fb.x0 + dx, fb.y0 + dy)]);
+        expect(row, '10Y 10B 4Y 20B 4Y 10B 10Y', reason: 'sco_inl_dir2_link row dy=\$dy must be 10Y 10B 4Y 20B 4Y 10B 10Y (got \$row)');
+      }
+      final cnt = countBox(fb.x0, fb.y0, 68, frameH);
+      expect(cnt.blue, 40 * frameH);
+      expect(cnt.yellow, 28 * frameH);
+    }
+
+    // 8: Non-float Dir 2 fewer than 2 tiles (`36px 100%` at `100% 0%`) -> exact 32Y 26B 10Y
+    {
+      final fb = findScoInlineBounds(2);
+      final frameW = fb.x1 - fb.x0, frameH = fb.y1 - fb.y0;
+      expect(frameW, 68, reason: 'sco_inl_dir2_36 frame width must be 68px (got \$frameW, fb=\$fb)');
+      expect(frameH, greaterThanOrEqualTo(12));
+      for (var dy = 0; dy < frameH; dy++) {
+        final row = runSpec([for (var dx = 0; dx < 68; dx++) scoPx(fb.x0 + dx, fb.y0 + dy)]);
+        expect(row, '32Y 26B 10Y', reason: 'sco_inl_dir2_36 row dy=\$dy must be 32Y 26B 10Y (got \$row)');
+      }
+      final cnt = countBox(fb.x0, fb.y0, 68, frameH);
+      expect(cnt.blue, 26 * frameH);
+      expect(cnt.yellow, 42 * frameH);
+    }
+
+    // 9: Non-float Dir 1 (`border: 4px`, `padding: 0 8px 0 4px`, `origin: content-box`, `clip: padding-box`)
+    //    -> 4Y top/bot + 8Y 20B 8Y 20B 12Y
+    {
+      final fb = findScoInlineBounds(3);
+      final frameW = fb.x1 - fb.x0, frameH = fb.y1 - fb.y0;
+      expect(frameW, 68, reason: 'sco_inl_dir1 frame width must be 68px (got \$frameW, fb=\$fb)');
+      expect(frameH, greaterThanOrEqualTo(20));
+      for (var dy = 0; dy < frameH; dy++) {
+        final row = runSpec([for (var dx = 0; dx < 68; dx++) scoPx(fb.x0 + dx, fb.y0 + dy)]);
+        if (dy < 4 || dy >= frameH - 4) {
+          expect(row, '68Y', reason: 'sco_inl_dir1 border row dy=\$dy must be 68Y (got \$row)');
+        } else {
+          expect(row, '8Y 20B 8Y 20B 12Y', reason: 'sco_inl_dir1 row dy=\$dy must be 8Y 20B 8Y 20B 12Y (got \$row)');
+        }
+      }
+      final cnt = countBox(fb.x0, fb.y0, 68, frameH);
+      final innerH = frameH - 8;
+      expect(cnt.blue, 40 * innerH);
+      expect(cnt.yellow, 28 * innerH + 8 * 68);
+    }
+
+    // 10: Non-float single-layer (`m = 1`, no backing layer, `20px 100%`, `padding: 0 10px`)
+    //     -> blue painted only in [refInlineX0 + 10 .. refInlineX0 + 58), full 68px width preserved (`10W 10B 4W 20B 4W 10B 10W`),
+    //        and `' End'` starts at the exact same x as in `sco_inl_dir2_grad`!
+    {
+      final fb = findScoInlineBounds(4);
+      final frameH = fb.y1 - fb.y0;
+      expect(fb.x0, refInlineX0 + 10, reason: 'sco_inl_single blue left edge must start at 10px content inset (got \${fb.x0} vs \${refInlineX0 + 10})');
+      expect(fb.x1, refInlineX0 + 58, reason: 'sco_inl_single blue right edge must end at 58px content inset (got \${fb.x1} vs \${refInlineX0 + 58})');
+      for (var dy = 0; dy < frameH; dy++) {
+        final row = runSpecW([for (var dx = 0; dx < 68; dx++) scoPx(refInlineX0 + dx, fb.y0 + dy)]);
+        expect(row, '10W 10B 4W 20B 4W 10B 10W', reason: 'sco_inl_single row dy=\$dy must be 10W 10B 4W 20B 4W 10B 10W (got \$row)');
+      }
+      // Verify `' End'` starts at the exact same x as on `sco_inl_dir2_grad` (68px span width preserved!)
+      final r0 = tester.getRect(scoInlines.at(0));
+      final r4 = tester.getRect(scoInlines.at(4));
+      int findEndTextX(double top, double bottom) {
+        for (var x = refInlineX0 + 68; x < sw; x++) {
+          for (var y = top.floor(); y < bottom.ceil(); y++) {
+            final (R, G, B, A) = scoPx(x, y);
+            if (A > 200 && R < 80 && G < 80 && B < 80) return x;
+          }
+        }
+        return -1;
+      }
+      expect(findEndTextX(r4.top, r4.bottom), findEndTextX(r0.top, r0.bottom),
+          reason: 'sco_inl_single must preserve exact 68px advance before " End"');
+    }
+
+    // Verify `<a href="#inl">` tap dispatch on `sco_inl_dir2_link`!
+    final inlLinks = find.descendant(
+      of: scoInlines.at(1),
+      matching: find.byWidgetPredicate((w) => w.runtimeType.toString() == 'HtmlLink'),
+    );
+    expect(inlLinks, findsOneWidget);
+    scoTapped.clear();
+    await tester.tap(inlLinks.first);
+    await tester.pump();
+    expect(scoTapped, ['#inl'], reason: 'Non-float spaced InlineBox link must dispatch #inl');
   });
 }
 ''');

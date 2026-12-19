@@ -2820,7 +2820,7 @@ extension _Flow on Emitter {
           final prevUse = _useNode;
           _useNode = kn;
           final Tok? styleTok;
-          final List<({Call dec, Edges? clip})> decs;
+          final List<({Call dec, Edges? clip, bool hasBorder})> decs;
           try {
             styleTok = _spanStyle(kt, parentT, foundEmoji, node: kn, parentNode: parentNode);
             final bgRaw = kn['background-color'];
