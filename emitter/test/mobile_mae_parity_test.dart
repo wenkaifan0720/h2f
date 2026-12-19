@@ -1743,7 +1743,8 @@ void main() {
       expect(opaqueBorderBoxOverTextRed, isNot(contains('ShaderMask(')));
       expect(opaqueBorderBoxOverTextRed, isNot(contains('Color(0xFFFF0000)')));
 
-      // (b) Translucent 50% blue border-box layer over text-clipped red -> glyphs composite purple (#800080)!
+      // (b) Translucent 50% blue border-box layer over text-clipped red -> single-pass foreground
+      // blue DecoratedBox painted ONCE over red ShaderMask (composites purple without double alpha!).
       final translucentBorderBoxOverTextRed = _emit({
         'id': 'd_tbbotr',
         'tag': 'div',
@@ -1761,7 +1762,10 @@ void main() {
         ],
       });
       expect(translucentBorderBoxOverTextRed, contains('ShaderMask('));
-      expect(translucentBorderBoxOverTextRed, contains('Color(0xFF7F0080)'));
+      expect(translucentBorderBoxOverTextRed, contains('Color(0xFFFF0000)'));
+      expect(translucentBorderBoxOverTextRed, contains('Color(0x800000FF)'));
+      expect(translucentBorderBoxOverTextRed, contains(RegExp(r'position:\s*(?:DecorationPosition)?\.foreground')));
+      expect(RegExp(r'Color\(0x800000FF\)').allMatches(translucentBorderBoxOverTextRed).length, 2);
 
       // (c) `background-size: 0px 0px` blue gradient paints nothing and MUST NOT hide text-clipped red!
       final zeroSizeBlueOverRed = _emit({
@@ -1938,6 +1942,259 @@ void main() {
         );
         expect(code, contains('Color(0xFF00FF00)'));
       }
+
+      // 27. Re-Audit #7 P1: ordinary decorated nested `<a href="#go" style="background-color:yellow"><span>Go</span></a>`
+      // keeps HtmlLink navigation AND yellow BoxDecoration!
+      final decoratedNestedLink = _emit({
+        'id': 'p_dnl',
+        'tag': 'p',
+        'style': {'display': 'block', 'width': '260px', 'color': '#111111'},
+        'text': {'font-family': 'sans-serif', 'font-size': '16px', 'line-height': '22px', 'color': '#111111'},
+        'children': [
+          {'text': 'Hi '},
+          {
+            'id': 'a_dnl',
+            'tag': 'a',
+            'attrs': {'href': '#go'},
+            'style': {'display': 'inline', 'color': '#000000', 'background-color': '#ffff00'},
+            'text': {'font-family': 'sans-serif', 'font-size': '16px', 'line-height': '22px', 'color': '#000000'},
+            'children': [
+              {
+                'id': 's_dnl',
+                'tag': 'span',
+                'style': {'display': 'inline'},
+                'text': {'font-family': 'sans-serif', 'font-size': '16px', 'line-height': '22px', 'color': '#000000'},
+                'children': [
+                  {'text': 'Go'},
+                ],
+              },
+            ],
+          },
+        ],
+      });
+      expect(RegExp(r'HtmlLink\(').allMatches(decoratedNestedLink).length, 1);
+      expect(decoratedNestedLink, contains("uri: '#go'"));
+      expect(decoratedNestedLink, contains('Color(0xFFFFFF00)'));
+
+      // 28. Re-Audit #7 P1: wrapping links inside `InlineFlow` (both text-clipped & ordinary decorated with
+      // `padding-top: 20px`) preserve `HtmlLink` navigation on EVERY word!
+      final wrapClippedLink = _emit({
+        'id': 'p_wcl',
+        'tag': 'p',
+        'style': {'display': 'block', 'width': '260px', 'color': '#111111'},
+        'text': {'font-family': 'sans-serif', 'font-size': '16px', 'line-height': '22px', 'color': '#111111'},
+        'children': [
+          {'text': 'Hi '},
+          {
+            'id': 'a_wcl',
+            'tag': 'a',
+            'attrs': {'href': '#go'},
+            'style': {
+              'display': 'inline',
+              'padding-top': '20px',
+              'background-color': '#ff0000',
+              'background-clip': 'text',
+              'color': 'transparent',
+            },
+            'text': {'font-family': 'sans-serif', 'font-size': '16px', 'line-height': '22px', 'color': 'transparent'},
+            'children': [
+              {
+                'id': 's_wcl',
+                'tag': 'span',
+                'style': {'display': 'inline'},
+                'text': {'font-family': 'sans-serif', 'font-size': '16px', 'line-height': '22px', 'color': 'transparent'},
+                'children': [
+                  {'text': 'Red text'},
+                ],
+              },
+            ],
+          },
+        ],
+      });
+      expect(wrapClippedLink, contains('InlineFlow('));
+      expect(RegExp(r'HtmlLink\(').allMatches(wrapClippedLink).length, 2);
+      expect(wrapClippedLink, contains("uri: '#go'"));
+      expect(wrapClippedLink, contains('ShaderMask('));
+      expect(wrapClippedLink, isNot(contains('BoxDecoration(')));
+
+      final wrapDecoratedLink = _emit({
+        'id': 'p_wdl',
+        'tag': 'p',
+        'style': {'display': 'block', 'width': '260px', 'color': '#111111'},
+        'text': {'font-family': 'sans-serif', 'font-size': '16px', 'line-height': '22px', 'color': '#111111'},
+        'children': [
+          {'text': 'Hi '},
+          {
+            'id': 'a_wdl',
+            'tag': 'a',
+            'attrs': {'href': '#go'},
+            'style': {'display': 'inline', 'padding-top': '20px', 'color': '#000000', 'background-color': '#ffff00'},
+            'text': {'font-family': 'sans-serif', 'font-size': '16px', 'line-height': '22px', 'color': '#000000'},
+            'children': [
+              {
+                'id': 's_wdl',
+                'tag': 'span',
+                'style': {'display': 'inline'},
+                'text': {'font-family': 'sans-serif', 'font-size': '16px', 'line-height': '22px', 'color': '#000000'},
+                'children': [
+                  {'text': 'Go now'},
+                ],
+              },
+            ],
+          },
+        ],
+      });
+      expect(wrapDecoratedLink, contains('InlineFlow('));
+      expect(RegExp(r'HtmlLink\(').allMatches(wrapDecoratedLink).length, 2);
+      expect(wrapDecoratedLink, contains("uri: '#go'"));
+      expect(wrapDecoratedLink, contains('Color(0xFFFFFF00)'));
+
+      // 29. Re-Audit #7 P1: opaque `border-box` gradient occluding lower `text` color paints its blue
+      // `BoxDecoration(gradient: ...)` on BOTH inline (`InlineBox`) and float (`InlineFrameSpan`) paths!
+      final inlineMixedOpaque = _emit({
+        'id': 'p_imo',
+        'tag': 'p',
+        'style': {'display': 'block', 'width': '280px', 'color': '#111111'},
+        'text': {'font-family': 'sans-serif', 'font-size': '16px', 'line-height': '22px', 'color': '#111111'},
+        'children': [
+          {'text': 'Hi '},
+          {
+            'id': 's_imo',
+            'tag': 'span',
+            'style': {
+              'display': 'inline',
+              'background-image': 'linear-gradient(#0000ff, #0000ff), none',
+              'background-clip': 'border-box, text',
+              'background-color': '#ff0000',
+              'color': 'transparent',
+            },
+            'text': {'font-family': 'sans-serif', 'font-size': '16px', 'line-height': '22px', 'color': 'transparent'},
+            'children': [
+              {'text': 'Hello'},
+            ],
+          },
+          {'text': ' after'},
+        ],
+      });
+      expect(inlineMixedOpaque, contains('BoxDecoration('));
+      expect(inlineMixedOpaque, contains('Color(0xFF0000FF)'));
+      expect(inlineMixedOpaque, isNot(contains('ShaderMask(')));
+      expect(inlineMixedOpaque, isNot(contains('Color(0xFFFF0000)')));
+
+      final floatMixedOpaque = floatClipped(const {
+        'background-image': 'linear-gradient(#0000ff, #0000ff), none',
+        'background-clip': 'border-box, text',
+        'background-color': '#ff0000',
+        'color': 'transparent',
+      });
+      expect(floatMixedOpaque, contains('FloatText('));
+      expect(floatMixedOpaque, contains('InlineFrameSpan('));
+      expect(floatMixedOpaque, contains('Color(0xFF0000FF)'));
+      expect(floatMixedOpaque, isNot(contains('ShaderMask(')));
+      expect(floatMixedOpaque, isNot(contains('Color(0xFFFF0000)')));
+
+      // 30. Re-Audit #7 P2: `background-size: contain` occludes lower text clip, opaque full-box inner
+      // gradient stops outer ancestor text-clip walk, and non-repeating partial tile does NOT falsely occlude!
+      final containOccludes = _emit({
+        'id': 'd_co',
+        'tag': 'div',
+        'style': {
+          'display': 'block',
+          'width': '200px',
+          'background-image': 'linear-gradient(#0000ff, #0000ff), none',
+          'background-size': 'contain',
+          'background-clip': 'border-box, text',
+          'background-color': '#ff0000',
+          'color': 'transparent',
+        },
+        'text': {'font-family': 'sans-serif', 'font-size': '18px', 'line-height': '24px', 'color': 'transparent'},
+        'children': [
+          {'text': 'Hello'},
+        ],
+      });
+      expect(containOccludes, contains('Color(0xFF0000FF)'));
+      expect(containOccludes, isNot(contains('ShaderMask(')));
+      expect(containOccludes, isNot(contains('Color(0xFFFF0000)')));
+
+      final innerOpaqueBlocksOuter = _emit({
+        'id': 'd_iobo_outer',
+        'tag': 'div',
+        'style': {
+          'display': 'block',
+          'width': '200px',
+          'background-color': '#ff0000',
+          'background-clip': 'text',
+          'color': 'transparent',
+        },
+        'text': {'font-family': 'sans-serif', 'font-size': '18px', 'line-height': '24px', 'color': 'transparent'},
+        'children': [
+          {
+            'id': 'd_iobo_inner',
+            'tag': 'div',
+            'style': {
+              'display': 'block',
+              'background-image': 'linear-gradient(#0000ff, #0000ff), none',
+              'background-clip': 'border-box, text',
+              'background-color': '#00ff00',
+            },
+            'text': {'font-family': 'sans-serif', 'font-size': '18px', 'line-height': '24px', 'color': 'transparent'},
+            'children': [
+              {'text': 'Hidden'},
+            ],
+          },
+        ],
+      });
+      expect(innerOpaqueBlocksOuter, contains('Color(0xFF0000FF)'));
+      expect(innerOpaqueBlocksOuter, isNot(contains('ShaderMask(')));
+      expect(innerOpaqueBlocksOuter, isNot(contains('Color(0xFFFF0000)')));
+      expect(innerOpaqueBlocksOuter, isNot(contains('Color(0xFF00FF00)')));
+
+      final partialNoRepeatKeepsClip = _emit({
+        'id': 'd_pnr',
+        'tag': 'div',
+        'style': {
+          'display': 'block',
+          'width': '200px',
+          'background-image': 'linear-gradient(#0000ff, #0000ff), none',
+          'background-size': '20px 20px',
+          'background-repeat': 'no-repeat',
+          'background-clip': 'border-box, text',
+          'background-color': '#ff0000',
+          'color': 'transparent',
+        },
+        'text': {'font-family': 'sans-serif', 'font-size': '18px', 'line-height': '24px', 'color': 'transparent'},
+        'children': [
+          {'text': 'Visible'},
+        ],
+      });
+      expect(partialNoRepeatKeepsClip, contains('ShaderMask('));
+      expect(partialNoRepeatKeepsClip, contains('Color(0xFFFF0000)'));
+      expect(partialNoRepeatKeepsClip, contains('GradientBand('));
+      expect(partialNoRepeatKeepsClip, contains(RegExp(r'position:\s*(?:DecorationPosition)?\.foreground')));
+
+      // 31. Re-Audit #7 P2: translucent 50% blue border-box over translucent 50% red text-clipped color
+      // paints blue ONCE on foreground (75% combined alpha, NEVER double-applied to 87.5%!)!
+      final singlePassAlpha = _emit({
+        'id': 'd_spa',
+        'tag': 'div',
+        'style': {
+          'display': 'block',
+          'width': '200px',
+          'background-image': 'linear-gradient(rgba(0, 0, 255, 0.5), rgba(0, 0, 255, 0.5)), none',
+          'background-clip': 'border-box, text',
+          'background-color': 'rgba(255, 0, 0, 0.5)',
+          'color': 'transparent',
+        },
+        'text': {'font-family': 'sans-serif', 'font-size': '18px', 'line-height': '24px', 'color': 'transparent'},
+        'children': [
+          {'text': 'Hello'},
+        ],
+      });
+      expect(singlePassAlpha, contains('ShaderMask('));
+      expect(singlePassAlpha, contains('Color(0x80FF0000)'));
+      expect(singlePassAlpha, contains('Color(0x800000FF)'));
+      expect(singlePassAlpha, contains(RegExp(r'position:\s*(?:DecorationPosition)?\.foreground')));
+      expect(singlePassAlpha, isNot(contains('Color(0xC0')));
     });
 
     test('5b: opacity percentage syntax lowers to normalized [0, 1] double', () {
@@ -3039,6 +3296,244 @@ void main() {
                 ],
               },
               {
+                'id': 'decorated_link_live',
+                'tag': 'p',
+                'style': {'display': 'block', 'width': '260px', 'color': '#111111'},
+                'text': {'font-family': 'sans-serif', 'font-size': '16px', 'line-height': '22px', 'color': '#111111'},
+                'children': [
+                  {'text': 'Go '},
+                  {
+                    'id': 'decorated_link_a',
+                    'tag': 'a',
+                    'attrs': {'href': '#go'},
+                    'style': {'display': 'inline', 'color': '#000000', 'background-color': '#ffff00'},
+                    'text': {'font-family': 'sans-serif', 'font-size': '16px', 'line-height': '22px', 'color': '#000000'},
+                    'children': [
+                      {
+                        'id': 'decorated_link_span',
+                        'tag': 'span',
+                        'style': {'display': 'inline'},
+                        'text': {'font-family': 'sans-serif', 'font-size': '16px', 'line-height': '22px', 'color': '#000000'},
+                        'children': [
+                          {'text': 'YEL'},
+                        ],
+                      },
+                    ],
+                  },
+                ],
+              },
+              {
+                'id': 'wrap_clipped_link_live',
+                'tag': 'p',
+                'style': {'display': 'block', 'width': '260px', 'color': '#111111'},
+                'text': {'font-family': 'sans-serif', 'font-size': '16px', 'line-height': '22px', 'color': '#111111'},
+                'children': [
+                  {'text': 'Hi '},
+                  {
+                    'id': 'wrap_clipped_link_a',
+                    'tag': 'a',
+                    'attrs': {'href': '#go'},
+                    'style': {
+                      'display': 'inline',
+                      'padding-top': '20px',
+                      'background-color': '#ff0000',
+                      'background-clip': 'text',
+                      'color': 'transparent',
+                    },
+                    'text': {'font-family': 'sans-serif', 'font-size': '16px', 'line-height': '22px', 'color': 'transparent'},
+                    'children': [
+                      {
+                        'id': 'wrap_clipped_link_span',
+                        'tag': 'span',
+                        'style': {'display': 'inline'},
+                        'text': {'font-family': 'sans-serif', 'font-size': '16px', 'line-height': '22px', 'color': 'transparent'},
+                        'children': [
+                          {'text': 'REDW TEXTW'},
+                        ],
+                      },
+                    ],
+                  },
+                ],
+              },
+              {
+                'id': 'wrap_decorated_link_live',
+                'tag': 'p',
+                'style': {'display': 'block', 'width': '260px', 'color': '#111111'},
+                'text': {'font-family': 'sans-serif', 'font-size': '16px', 'line-height': '22px', 'color': '#111111'},
+                'children': [
+                  {'text': 'Hi '},
+                  {
+                    'id': 'wrap_decorated_link_a',
+                    'tag': 'a',
+                    'attrs': {'href': '#go'},
+                    'style': {'display': 'inline', 'padding-top': '20px', 'color': '#000000', 'background-color': '#ffff00'},
+                    'text': {'font-family': 'sans-serif', 'font-size': '16px', 'line-height': '22px', 'color': '#000000'},
+                    'children': [
+                      {
+                        'id': 'wrap_decorated_link_span',
+                        'tag': 'span',
+                        'style': {'display': 'inline'},
+                        'text': {'font-family': 'sans-serif', 'font-size': '16px', 'line-height': '22px', 'color': '#000000'},
+                        'children': [
+                          {'text': 'GOW NOWW'},
+                        ],
+                      },
+                    ],
+                  },
+                ],
+              },
+              {
+                'id': 'inline_opaque_mixed_live',
+                'tag': 'p',
+                'style': {'display': 'block', 'width': '280px', 'color': '#111111'},
+                'text': {'font-family': 'sans-serif', 'font-size': '18px', 'line-height': '24px', 'color': '#111111'},
+                'children': [
+                  {
+                    'id': 'inline_opaque_marker',
+                    'tag': 'span',
+                    'style': {'display': 'inline-block'},
+                    'text': {'font-family': 'sans-serif', 'font-size': '18px', 'line-height': '24px', 'color': '#111111'},
+                    'children': [
+                      {'text': 'BLUB_M'},
+                    ],
+                  },
+                  {'text': ' '},
+                  {
+                    'id': 'inline_opaque_mixed_span',
+                    'tag': 'span',
+                    'style': {
+                      'display': 'inline',
+                      'background-image': 'linear-gradient(#0000ff, #0000ff), none',
+                      'background-clip': 'border-box, text',
+                      'background-color': '#ff0000',
+                      'color': 'transparent',
+                    },
+                    'text': {'font-family': 'sans-serif', 'font-size': '18px', 'line-height': '24px', 'color': 'transparent'},
+                    'children': [
+                      {'text': 'BLUB'},
+                    ],
+                  },
+                  {'text': ' ok'},
+                ],
+              },
+              {
+                'id': 'float_opaque_mixed_live',
+                'tag': 'div',
+                'style': {'display': 'block', 'width': '280px', 'color': '#111111'},
+                'children': [
+                  {
+                    'id': 'float_opaque_mixed_p',
+                    'tag': 'p',
+                    'style': {'display': 'block', 'width': '280px', 'color': '#111111'},
+                    'text': {'font-family': 'sans-serif', 'font-size': '18px', 'line-height': '24px', 'color': '#111111'},
+                    'children': [
+                      {
+                        'id': 'float_opaque_box',
+                        'tag': 'span',
+                        'style': {'display': 'block', 'float': 'left', 'width': '24px', 'height': '24px'},
+                      },
+                      {'text': 'Hi '},
+                      {
+                        'id': 'float_opaque_span',
+                        'tag': 'span',
+                        'style': {
+                          'display': 'inline',
+                          'background-image': 'linear-gradient(#0000ff, #0000ff), none',
+                          'background-clip': 'border-box, text',
+                          'background-color': '#ff0000',
+                          'color': 'transparent',
+                        },
+                        'text': {'font-family': 'sans-serif', 'font-size': '18px', 'line-height': '24px', 'color': 'transparent'},
+                        'children': [
+                          {'text': 'BLUF'},
+                        ],
+                      },
+                      {'text': ' ok'},
+                    ],
+                  },
+                ],
+              },
+              {
+                'id': 'inner_opaque_blocks_outer_live',
+                'tag': 'div',
+                'style': {
+                  'display': 'block',
+                  'width': '200px',
+                  'background-color': '#ff0000',
+                  'background-clip': 'text',
+                  'color': 'transparent',
+                },
+                'text': {'font-family': 'sans-serif', 'font-size': '18px', 'line-height': '24px', 'color': 'transparent'},
+                'children': [
+                  {
+                    'id': 'inner_opaque_child',
+                    'tag': 'div',
+                    'style': {
+                      'display': 'block',
+                      'background-image': 'linear-gradient(#0000ff, #0000ff), none',
+                      'background-clip': 'border-box, text',
+                      'background-color': '#00ff00',
+                    },
+                    'text': {'font-family': 'sans-serif', 'font-size': '18px', 'line-height': '24px', 'color': 'transparent'},
+                    'children': [
+                      {'text': 'HIDN'},
+                    ],
+                  },
+                ],
+              },
+              {
+                'id': 'single_pass_alpha_live',
+                'tag': 'div',
+                'style': {
+                  'display': 'block',
+                  'width': '200px',
+                  'border-top-width': '4px',
+                  'border-top-style': 'solid',
+                  'border-top-color': '#00ff00',
+                  'border-right-width': '4px',
+                  'border-right-style': 'solid',
+                  'border-right-color': '#00ff00',
+                  'border-bottom-width': '4px',
+                  'border-bottom-style': 'solid',
+                  'border-bottom-color': '#00ff00',
+                  'border-left-width': '4px',
+                  'border-left-style': 'solid',
+                  'border-left-color': '#00ff00',
+                  'background-image': 'linear-gradient(rgba(0, 0, 255, 0.5), rgba(0, 0, 255, 0.5)), none',
+                  'background-clip': 'border-box, text',
+                  'background-color': 'rgba(255, 0, 0, 0.5)',
+                  'color': 'transparent',
+                },
+                'text': {'font-family': 'sans-serif', 'font-size': '20px', 'line-height': '26px', 'color': 'transparent'},
+                'children': [
+                  {'text': 'WWWW'},
+                ],
+              },
+              {
+                'id': 'single_pass_inline_live',
+                'tag': 'p',
+                'style': {'display': 'block', 'width': '260px', 'color': '#111111'},
+                'text': {'font-family': 'sans-serif', 'font-size': '20px', 'line-height': '26px', 'color': '#111111'},
+                'children': [
+                  {'text': 'Hi '},
+                  {
+                    'id': 'single_pass_inline_span',
+                    'tag': 'span',
+                    'style': {
+                      'display': 'inline',
+                      'background-image': 'linear-gradient(rgba(0, 0, 255, 0.5), rgba(0, 0, 255, 0.5)), none',
+                      'background-clip': 'border-box, text',
+                      'background-color': 'rgba(255, 0, 0, 0.5)',
+                      'color': 'transparent',
+                    },
+                    'text': {'font-family': 'sans-serif', 'font-size': '20px', 'line-height': '26px', 'color': 'transparent'},
+                    'children': [
+                      {'text': 'XXXX'},
+                    ],
+                  },
+                ],
+              },
+              {
                 'id': 'sel',
                 'tag': 'select',
                 'attrs': <String, String>{},
@@ -3146,7 +3641,7 @@ void main() {
 
     // 1. Live accessibility semantics test: shadowed label & stacked text-clip must produce ONE semantic node each!
     tester.view.devicePixelRatio = 1.0;
-    tester.view.physicalSize = const Size(390, 2100);
+    tester.view.physicalSize = const Size(390, 2800);
     addTearDown(tester.view.resetPhysicalSize);
     addTearDown(tester.view.resetDevicePixelRatio);
     final semantics = tester.ensureSemantics();
@@ -3156,7 +3651,7 @@ void main() {
         Directionality(
           textDirection: TextDirection.ltr,
           child: MediaQuery(
-            data: const MediaQueryData(size: Size(390, 2100)),
+            data: const MediaQueryData(size: Size(390, 2800)),
             child: RepaintBoundary(key: boundaryKey, child: const ParityScreen()),
           ),
         ),
@@ -3452,6 +3947,120 @@ void main() {
       hasPixelInRect(floatLeftPad, (r, g, b, a) => r > 200 && g < 40 && b < 40 && a > 200),
       isFalse,
       reason: 'Text-clipped span beside float must NOT paint solid red padding box',
+    );
+
+    // Re-Audit #7 P1 #1: ordinary decorated nested `<a href="#go" style="background-color:yellow"><span>YEL</span></a>`
+    // keeps HtmlLink AND yellow background pixels!
+    final yelFinder = find.text('YEL');
+    expect(yelFinder, findsOneWidget);
+    expect(
+      find.ancestor(of: yelFinder, matching: find.byWidgetPredicate((w) => w.runtimeType.toString() == 'HtmlLink')),
+      findsOneWidget,
+      reason: 'Decorated nested <a href="#go"><span>YEL</span></a> must preserve HtmlLink',
+    );
+    expect(
+      hasPixelInRect(tester.getRect(yelFinder), (r, g, b, a) => r > 230 && g > 230 && b < 30 && a > 200),
+      isTrue,
+      reason: 'Decorated nested link must preserve yellow background pixels',
+    );
+
+    // Re-Audit #7 P1 #2: wrapping clipped & decorated links inside InlineFlow keep HtmlLink on BOTH words!
+    for (final word in ['REDW', 'TEXTW', 'GOW', 'NOWW']) {
+      final wf = find.text(word);
+      expect(wf, findsOneWidget, reason: 'Word \$word must render in InlineFlow');
+      expect(
+        find.ancestor(of: wf, matching: find.byWidgetPredicate((w) => w.runtimeType.toString() == 'HtmlLink')),
+        findsOneWidget,
+        reason: 'Wrapping InlineFlow link word \$word must preserve HtmlLink',
+      );
+    }
+    expect(
+      hasPixelInRect(tester.getRect(find.text('REDW')), (r, g, b, a) => r > 200 && g < 40 && b < 40 && a > 200),
+      isTrue,
+      reason: 'Wrapping clipped link must paint red glyphs',
+    );
+
+    // Re-Audit #7 P1 #3: opaque blue border-box over text-clipped red paints pure blue on inline (BLUB) and float (BLUF)!
+    final blubRect = tester.getRect(
+      find.ancestor(
+        of: find.text('BLUB_M'),
+        matching: find.byWidgetPredicate((w) => w.runtimeType.toString() == 'InlineFlow'),
+      ),
+    );
+    expect(
+      hasPixelInRect(blubRect, (r, g, b, a) => b > 220 && r < 30 && g < 30 && a > 200),
+      isTrue,
+      reason: 'Inline opaque blue border-box gradient must paint blue pixels',
+    );
+    expect(
+      hasPixelInRect(blubRect, (r, g, b, a) => r > 200 && g < 40 && b < 40 && a > 200),
+      isFalse,
+      reason: 'Inline occluded text-clipped red must NOT paint red pixels',
+    );
+    final floatTexts = find.byWidgetPredicate((w) => w.runtimeType.toString() == 'FloatText');
+    expect(floatTexts, findsNWidgets(2));
+    final blufRect = tester.getRect(floatTexts.last);
+    expect(
+      hasPixelInRect(blufRect, (r, g, b, a) => b > 220 && r < 30 && g < 30 && a > 200),
+      isTrue,
+      reason: 'Float opaque blue border-box gradient must paint blue pixels',
+    );
+    expect(
+      hasPixelInRect(blufRect, (r, g, b, a) => r > 200 && g < 40 && b < 40 && a > 200),
+      isFalse,
+      reason: 'Float occluded text-clipped red must NOT paint red pixels',
+    );
+
+    // Re-Audit #7 P2 #4b: inner opaque blue border-box stops outer red text-clip from painting red on HIDN!
+    final hidnRect = tester.getRect(find.text('HIDN'));
+    expect(
+      hasPixelInRect(hidnRect, (r, g, b, a) => b > 220 && r < 30 && g < 30 && a > 200),
+      isTrue,
+      reason: 'Inner opaque blue gradient must paint blue pixels on HIDN',
+    );
+    expect(
+      hasPixelInRect(hidnRect, (r, g, b, a) => r > 180 && g < 60 && b < 60 && a > 200),
+      isFalse,
+      reason: 'Outer red text-clip must NOT bleed through inner opaque blue box',
+    );
+
+    // Re-Audit #7 P2 #5: translucent 50% blue border-box over 50% red text-clipped color over white (#ffffff)
+    // MUST composite to 75% alpha bluish purple ~(127, 63, 191) (NEVER double-applied 87.5% ~(96, 32, 192)!),
+    // AND the green border must paint cleanly ON TOP of the foreground blue gradient!
+    final singlePassRect = tester.getRect(find.text('WWWW'));
+    expect(
+      hasPixelInRect(
+        singlePassRect,
+        (r, g, b, a) => r >= 115 && r <= 140 && g >= 52 && g <= 78 && b >= 180 && b <= 205 && a > 240,
+      ),
+      isTrue,
+      reason: '50% blue over 50% red text over white must composite to ~(127, 63, 191) (75% alpha, single pass!)',
+    );
+    expect(
+      hasPixelInRect(
+        singlePassRect,
+        (r, g, b, a) => r >= 85 && r <= 108 && g >= 20 && g <= 44 && b >= 180 && b <= 205 && a > 240,
+      ),
+      isFalse,
+      reason: '50% blue must NOT be double-applied to ~(96, 32, 192) (87.5% alpha!)',
+    );
+    // Border sits 4px outside WWWW's padded content rect: check top border edge is pure green!
+    final borderTopEdge = Rect.fromLTRB(singlePassRect.left, singlePassRect.top - 4, singlePassRect.right, singlePassRect.top);
+    expect(
+      hasPixelInRect(borderTopEdge, (r, g, b, a) => g > 220 && r < 30 && b < 30 && a > 240),
+      isTrue,
+      reason: 'Solid green border must paint cleanly on top of foreground upper blue gradient',
+    );
+
+    // Inline 50% blue over 50% red text over white (XXXX) also paints single-pass 75% bluish purple ~(127, 63, 191)!
+    final inlineSinglePassRect = tester.getRect(find.text('XXXX'));
+    expect(
+      hasPixelInRect(
+        inlineSinglePassRect,
+        (r, g, b, a) => r >= 115 && r <= 140 && g >= 52 && g <= 78 && b >= 180 && b <= 205 && a > 240,
+      ),
+      isTrue,
+      reason: 'Inline 50% blue over 50% red text over white must composite to ~(127, 63, 191) in exact CSS z-order',
     );
   });
 }

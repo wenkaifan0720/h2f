@@ -27,7 +27,7 @@ extension _Backgrounds on Emitter {
     return color.replaceAll(RegExp('currentcolor', caseSensitive: false), rep);
   }
 
-  List<(String, X)> _backgroundLayers(Node n) {
+  List<(String, X)> _backgroundLayers(Node n, {int minIndex = 0, int? maxIndex}) {
     final v = n['background-image'];
     if (v == null || v == 'none') return const [];
     final out = <(String, X)>[];
@@ -37,7 +37,8 @@ extension _Backgrounds on Emitter {
       return all.isEmpty ? initial : all[i % all.length];
     }
 
-    for (var i = 0; i < layers.length; i++) {
+    final hi = maxIndex == null ? layers.length : math.min(maxIndex, layers.length);
+    for (var i = minIndex; i < hi; i++) {
       final layer = layers[i];
       if (layer == 'none') continue;
       // Cut to the text, not the box: [_textClip].
@@ -271,6 +272,181 @@ extension _Backgrounds on Emitter {
   static bool _isSupportedGradientLayer(String layer) =>
       layer.contains('linear-gradient(') || layer.contains('radial-gradient(') || layer.contains('conic-gradient(');
 
+  /// Whether a gradient layer covers 100% of its positioning area, accounting
+  /// for `background-size`, `background-repeat`, and `background-position`
+  /// (gradients have no intrinsic aspect ratio, so `auto`, `cover`, `contain`,
+  /// and `>= 100%` all fill the box; repeating non-zero tiles also fill it).
+  static bool _isFullBoxGradientCoverage({
+    required String size,
+    required String repeat,
+    required String posX,
+    required String posY,
+  }) {
+    final reps = splitSpaces(repeat.trim().toLowerCase());
+    final (rx, ry) = switch (reps) {
+      ['repeat-x'] => ('repeat', 'no-repeat'),
+      ['repeat-y'] => ('no-repeat', 'repeat'),
+      [final one] => (one, one),
+      [final a, final b, ...] => (a, b),
+      _ => ('repeat', 'repeat'),
+    };
+    final tokens = splitSpaces(size.trim().toLowerCase());
+    final sx = tokens.isEmpty ? 'auto' : tokens[0];
+    final sy = tokens.length > 1 ? tokens[1] : (sx == 'cover' || sx == 'contain' ? sx : 'auto');
+    bool axisCovers(String s, String r, String pos, String near) {
+      if (r == 'repeat' || r == 'round') return true;
+      final sl = parseLen(s);
+      final full = s == 'auto' || s == 'cover' || s == 'contain' || (sl != null && (sl.share ?? 0) >= 1.0 && sl.px >= 0);
+      if (!full) return false;
+      final p = pos.trim().toLowerCase();
+      if (p.isEmpty || p == near || p == '0' || p == '0px' || p == '0%') return true;
+      final exact100 = s == 'auto' || s == 'cover' || s == 'contain' || (sl != null && sl.share == 1.0 && sl.px == 0);
+      if (exact100) {
+        final pl = parseLen(p);
+        if (p == 'center' || p == 'right' || p == 'bottom' || (pl != null && pl.share != null && pl.px == 0)) {
+          return true;
+        }
+      }
+      return false;
+    }
+
+    return axisCovers(sx, rx, posX, 'left') && axisCovers(sy, ry, posY, 'top');
+  }
+
+  /// Whether [cur] paints a fully opaque non-`text` box background (either an
+  /// unclipped opaque `background-color` or an opaque full-box gradient) that
+  /// occludes ancestor backgrounds behind it.
+  bool _hasOpaqueBoxBackground(Node cur) {
+    if (!_bgColorClippedToText(cur) && ((_paintColorArgb(cur, cur['background-color']) ?? 0) >>> 24) == 0xFF) {
+      return true;
+    }
+    final v = cur['background-image']?.trim();
+    if (v == null || v.isEmpty || v == 'none') return false;
+    final layers = splitCommas(v).map((s) => s.trim()).toList();
+    final clips = splitCommas(cur['background-clip'] ?? 'border-box').map((s) => s.trim().toLowerCase()).toList();
+    final sizes = splitCommas(cur['background-size'] ?? 'auto').map((s) => s.trim().toLowerCase()).toList();
+    final repeats = splitCommas(cur['background-repeat'] ?? 'repeat').map((s) => s.trim().toLowerCase()).toList();
+    final posXs = splitCommas(cur['background-position-x'] ?? '0%').map((s) => s.trim().toLowerCase()).toList();
+    final posYs = splitCommas(cur['background-position-y'] ?? '0%').map((s) => s.trim().toLowerCase()).toList();
+    for (var i = 0; i < layers.length; i++) {
+      final layer = layers[i];
+      if (layer == 'none' || !_isSupportedGradientLayer(layer)) continue;
+      final size = sizes.isEmpty ? 'auto' : sizes[i % sizes.length];
+      if (_zeroSize(size)) continue;
+      final repeat = repeats.isEmpty ? 'repeat' : repeats[i % repeats.length];
+      final posX = posXs.isEmpty ? '0%' : posXs[i % posXs.length];
+      final posY = posYs.isEmpty ? '0%' : posYs[i % posYs.length];
+      if (!_isFullBoxGradientCoverage(size: size, repeat: repeat, posX: posX, posY: posY)) continue;
+      final clip = clips.isEmpty ? 'border-box' : clips[i % clips.length];
+      if (clip == 'text') continue;
+      if (_gradientAlphaSummary(cur, layer).allOpaque) return true;
+    }
+    return false;
+  }
+
+  /// Returns the index in `background-image` of the topmost unoccluded visible
+  /// `background-clip: text` layer (or `layers.length` when only
+  /// `background-color` is clipped to text and unoccluded), or `null` if none
+  /// exists or an opaque full-box non-`text` layer occludes it.
+  int? _firstUnoccludedTextLayerIndex(Node n) {
+    final v = n['background-image']?.trim();
+    final layers = (v == null || v.isEmpty || v == 'none') ? const <String>[] : splitCommas(v).map((s) => s.trim()).toList();
+    final clips = splitCommas(n['background-clip'] ?? 'border-box').map((s) => s.trim().toLowerCase()).toList();
+    final sizes = splitCommas(n['background-size'] ?? 'auto').map((s) => s.trim().toLowerCase()).toList();
+    final repeats = splitCommas(n['background-repeat'] ?? 'repeat').map((s) => s.trim().toLowerCase()).toList();
+    final posXs = splitCommas(n['background-position-x'] ?? '0%').map((s) => s.trim().toLowerCase()).toList();
+    final posYs = splitCommas(n['background-position-y'] ?? '0%').map((s) => s.trim().toLowerCase()).toList();
+    for (var i = 0; i < layers.length; i++) {
+      final layer = layers[i];
+      if (layer == 'none') continue;
+      final size = sizes.isEmpty ? 'auto' : sizes[i % sizes.length];
+      if (_zeroSize(size)) continue;
+      final clip = clips.isEmpty ? 'border-box' : clips[i % clips.length];
+      if (clip != 'text') {
+        final repeat = repeats.isEmpty ? 'repeat' : repeats[i % repeats.length];
+        final posX = posXs.isEmpty ? '0%' : posXs[i % posXs.length];
+        final posY = posYs.isEmpty ? '0%' : posYs[i % posYs.length];
+        if (_isSupportedGradientLayer(layer) &&
+            _isFullBoxGradientCoverage(size: size, repeat: repeat, posX: posX, posY: posY) &&
+            _gradientAlphaSummary(n, layer).allOpaque) {
+          return null;
+        }
+        continue;
+      }
+      if (!_isSupportedGradientLayer(layer)) return null;
+      if (_gradientAlphaSummary(n, layer).allTransparent) continue;
+      return i;
+    }
+    if (_bgColorClippedToText(n) && ((_paintColorArgb(n, n['background-color']) ?? 0) >>> 24) > 0) {
+      return layers.length;
+    }
+    return null;
+  }
+
+  /// Whether [n] is a whole-box text-clipped element that also has non-`text`
+  /// background layers painted ABOVE its text-clipped layer(s). Those upper box
+  /// layers are emitted once on foreground `DecoratedBox`es in `_decorated`
+  /// instead of being baked into `_textClip` (which would double-apply alpha!).
+  bool _hasUpperBoxOverWholeBoxText(Node n) {
+    if (identical(_canvasLayers[this], n)) return false;
+    final firstIdx = _firstUnoccludedTextLayerIndex(n);
+    if (firstIdx == null || firstIdx <= 0) return false;
+    if (!_canWholeBoxTextClip(n)) return false;
+    return _backgroundLayers(n, maxIndex: firstIdx).isNotEmpty;
+  }
+
+  /// Builds a `BoxDecoration` for an inline box (`InlineBox` / `InlineFrameSpan`),
+  /// supporting non-`text` background gradients (e.g. an opaque `border-box`
+  /// gradient that occludes a lower `text`-clipped `background-color`) alongside
+  /// solid `background-color`, `border`, and `borderRadius`.
+  Call? _inlineBoxDecoration(
+    Node kn, {
+    required bool paintColor,
+    required String? bgRaw,
+    required X? border,
+    required X? radius,
+    bool asPropColor = false,
+    int minIndex = 0,
+    int? maxIndex,
+  }) {
+    X? grad;
+    final v = kn['background-image']?.trim();
+    if (v != null && v.isNotEmpty && v != 'none') {
+      final layers = splitCommas(v).map((s) => s.trim()).toList();
+      final clips = splitCommas(kn['background-clip'] ?? 'border-box').map((s) => s.trim().toLowerCase()).toList();
+      final sizes = splitCommas(kn['background-size'] ?? 'auto').map((s) => s.trim().toLowerCase()).toList();
+      final hi = maxIndex == null ? layers.length : math.min(maxIndex, layers.length);
+      for (var i = minIndex; i < hi; i++) {
+        final layer = layers[i];
+        if (layer == 'none' || !_isSupportedGradientLayer(layer)) continue;
+        final size = sizes.isEmpty ? 'auto' : sizes[i % sizes.length];
+        if (_zeroSize(size)) continue;
+        final clip = clips.isEmpty ? 'border-box' : clips[i % clips.length];
+        if (clip == 'text') continue;
+        final alpha = _gradientAlphaSummary(kn, layer);
+        if (alpha.allTransparent) continue;
+        final underlay = (paintColor && !alpha.allOpaque && bgRaw != null) ? _paintColorArgb(kn, bgRaw) : null;
+        final g = layer.contains('linear-gradient(')
+            ? _linearGradient(kn, layer, underlayArgb: underlay)
+            : layer.contains('radial-gradient(')
+            ? _radialGradient(kn, layer, underlayArgb: underlay)
+            : _conicGradient(kn, layer, underlayArgb: underlay);
+        if (g != null) {
+          grad = g;
+          break;
+        }
+      }
+    }
+    if (!paintColor && grad == null && border == null) return null;
+    final colorX = (grad == null && paintColor && bgRaw != null)
+        ? (asPropColor ? _asProp('background-color', () => _paintColor(kn, bgRaw)) : _paintColor(kn, bgRaw))
+        : null;
+    return Call(
+      'BoxDecoration',
+      named: {'color': colorX, 'gradient': grad, 'border': border, 'borderRadius': radius},
+    );
+  }
+
   /// Returns the visible top-to-bottom stack of `background-clip: text` layers
   /// on [n], respecting CSS Backgrounds 4 painting order across mixed
   /// `background-clip` values and skipping zero-size (`background-size: 0px`)
@@ -278,11 +454,12 @@ extension _Backgrounds on Emitter {
   /// - An opaque full-box non-`text` layer (e.g. `border-box`) above a `text`
   ///   layer occludes every lower layer (returning `null` if no `text` layer
   ///   sat above it).
-  /// - A translucent full-box non-`text` layer above a `text` layer is included
-  ///   above that `text` layer so glyphs composite in exact CSS z-order.
-  /// - Appends [_solidTextClipLayer] when `background-color` is clipped to text
-  ///   and not occluded by any upper opaque layer.
-  List<String>? _textClipLayers(Node n) {
+  /// - When [includeUpper] is true (non-whole-box fallback), a translucent
+  ///   full-box non-`text` layer above an opaque `text` layer is included above
+  ///   that `text` layer so glyphs composite in CSS z-order without double alpha.
+  /// - When [includeUpper] is false (whole-box split path), upper non-`text`
+  ///   layers are omitted here because `_decorated` paints them once on top.
+  List<String>? _textClipLayers(Node n, {bool includeUpper = true}) {
     final topDown = <String>[];
     final pendingUpper = <String>[];
     var hasTextLayer = false;
@@ -292,6 +469,9 @@ extension _Backgrounds on Emitter {
       final layers = splitCommas(v).map((s) => s.trim()).toList();
       final clips = splitCommas(n['background-clip'] ?? 'border-box').map((s) => s.trim().toLowerCase()).toList();
       final sizes = splitCommas(n['background-size'] ?? 'auto').map((s) => s.trim().toLowerCase()).toList();
+      final repeats = splitCommas(n['background-repeat'] ?? 'repeat').map((s) => s.trim().toLowerCase()).toList();
+      final posXs = splitCommas(n['background-position-x'] ?? '0%').map((s) => s.trim().toLowerCase()).toList();
+      final posYs = splitCommas(n['background-position-y'] ?? '0%').map((s) => s.trim().toLowerCase()).toList();
       for (var i = 0; i < layers.length; i++) {
         final layer = layers[i];
         if (layer == 'none') continue;
@@ -302,19 +482,22 @@ extension _Backgrounds on Emitter {
           if (_isSupportedGradientLayer(layer)) {
             final alpha = _gradientAlphaSummary(n, layer);
             if (alpha.allTransparent) continue;
-            final fullBox = size == 'auto' || size == 'cover' || size == '100%' || size == '100% 100%';
+            final repeat = repeats.isEmpty ? 'repeat' : repeats[i % repeats.length];
+            final posX = posXs.isEmpty ? '0%' : posXs[i % posXs.length];
+            final posY = posYs.isEmpty ? '0%' : posYs[i % posYs.length];
+            final fullBox = _isFullBoxGradientCoverage(size: size, repeat: repeat, posX: posX, posY: posY);
             if (alpha.allOpaque && fullBox) {
               occluded = true;
               break;
             }
-            if (fullBox) pendingUpper.add(layer);
+            if (includeUpper && fullBox) pendingUpper.add(layer);
           }
           continue;
         }
         if (!_isSupportedGradientLayer(layer)) return null;
         final alpha = _gradientAlphaSummary(n, layer);
         if (alpha.allTransparent) continue;
-        if (pendingUpper.isNotEmpty) {
+        if (includeUpper && pendingUpper.isNotEmpty && alpha.allOpaque) {
           topDown.addAll(pendingUpper);
           pendingUpper.clear();
         }
@@ -326,8 +509,9 @@ extension _Backgrounds on Emitter {
         }
       }
     }
-    if (!occluded && _bgColorClippedToText(n) && ((_paintColorArgb(n, n['background-color']) ?? 0) >>> 24) > 0) {
-      if (pendingUpper.isNotEmpty) {
+    final bgArgb = _bgColorClippedToText(n) ? (_paintColorArgb(n, n['background-color']) ?? 0) : 0;
+    if (!occluded && (bgArgb >>> 24) > 0) {
+      if (includeUpper && pendingUpper.isNotEmpty && (bgArgb >>> 24) == 0xFF) {
         topDown.addAll(pendingUpper);
         pendingUpper.clear();
       }
@@ -402,7 +586,7 @@ extension _Backgrounds on Emitter {
   /// color emoji runs, or non-transparent text runs that a whole-box
   /// `ShaderMask` would erroneously tint.
   bool _canWholeBoxTextClip(Node n) {
-    final layers = _textClipLayers(n);
+    final layers = _textClipLayers(n, includeUpper: false);
     if (layers == null || _textClipGradients(n, layers).length != 1) return false;
     if (_display(n) == 'inline') return false;
     var hasTransparentText = false;
@@ -460,9 +644,9 @@ extension _Backgrounds on Emitter {
       if (_textClipLayers(cur) case final layers?) {
         return (owner: cur, layers: layers, wholeBox: _canWholeBoxTextClip(cur));
       }
-      // An opaque intermediate box background paints over ancestor backgrounds
-      // (unless clipped to text itself).
-      if (!_bgColorClippedToText(cur) && (_paintColorArgb(cur, cur['background-color']) ?? 0) >>> 24 == 0xFF) {
+      // An opaque intermediate box background (solid color or opaque full-box
+      // gradient) paints over ancestor backgrounds.
+      if (_hasOpaqueBoxBackground(cur)) {
         return null;
       }
     }
@@ -479,7 +663,8 @@ extension _Backgrounds on Emitter {
   /// the transparent text runs.
   X? _textClip(Node n, X? body) {
     if (body == null) return body;
-    final layers = _textClipLayers(n);
+    final splitUpper = _hasUpperBoxOverWholeBoxText(n);
+    final layers = _textClipLayers(n, includeUpper: !splitUpper);
     if (layers == null) {
       final v = n['background-image'];
       if (v != null && v != 'none') {

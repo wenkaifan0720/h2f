@@ -2952,16 +2952,14 @@ extension _Flow on Emitter {
             final hasBg = !_bgColorClippedToText(kn) && bgArgb != null && (bgArgb >>> 24) > 0;
             final (radius, rounded) = _radius(kn);
             final border = bor.isZero ? null : _borderX(kn, bor, rounded);
-            dec = hasBg || border != null
-                ? Call(
-                    'BoxDecoration',
-                    named: {
-                      'color': hasBg ? _asProp('background-color', () => _paintColor(kn, bgRaw!)) : null,
-                      'border': border,
-                      'borderRadius': radius,
-                    },
-                  )
-                : null;
+            dec = _inlineBoxDecoration(
+              kn,
+              paintColor: hasBg,
+              bgRaw: bgRaw,
+              border: border,
+              radius: radius,
+              asPropColor: true,
+            );
           } finally {
             _useNode = prevUse;
           }

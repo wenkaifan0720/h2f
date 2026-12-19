@@ -2092,18 +2092,20 @@ extension _Text on Emitter {
       if ((parseLen(node['margin-top'])?.px ?? 0) != 0 || (parseLen(node['margin-bottom'])?.px ?? 0) != 0) return false;
       if ((parseLen(node['margin-left'])?.px ?? 0) < 0 || (parseLen(node['margin-right'])?.px ?? 0) < 0) return false;
     }
-    if (!identical(contentNode, k)) {
-      final kBg = k['background-color'];
-      final kHasUnclippedBg =
-          !_bgColorClippedToText(k) && kBg != null && kBg != 'transparent' && !RegExp(r'[,/]\s*0\)$').hasMatch(kBg);
-      if (!_border(k).isZero || kHasUnclippedBg) return false;
-    }
-    final pad = _padding(contentNode) + (identical(contentNode, k) ? Edges.zero : _padding(k));
-    final bor = _border(contentNode);
+    final padK = identical(contentNode, k) ? Edges.zero : _padding(k);
+    final borK = identical(contentNode, k) ? Edges.zero : _border(k);
+    final pad = _padding(contentNode) + padK;
+    final bor = _border(contentNode) + borK;
     final bgClipped = _bgColorClippedToText(contentNode);
     final bg = contentNode['background-color'];
     final hasBg = !bgClipped && bg != null && bg != 'transparent' && !RegExp(r'[,/]\s*0\)$').hasMatch(bg);
-    final hasBox = !pad.isZero || !bor.isZero || hasBg;
+    final kBg = identical(contentNode, k) ? null : k['background-color'];
+    final kHasBg = !identical(contentNode, k) &&
+        !_bgColorClippedToText(k) &&
+        kBg != null &&
+        kBg != 'transparent' &&
+        !RegExp(r'[,/]\s*0\)$').hasMatch(kBg);
+    final hasBox = !pad.isZero || !bor.isZero || hasBg || kHasBg;
     if (!isSup && !isShortInteractive && !hasBox) return false;
     // CSS Inline Layout §2.1: vertical padding and border on `display: inline`
     // paint visually outside the inline box without expanding the line box.
@@ -2135,21 +2137,35 @@ extension _Text on Emitter {
     final emoji = _emoji.hasMatch(s);
     final va = contentNode['vertical-align'] ?? k['vertical-align'] ?? 'baseline';
     final isSup = !isShortLink && (k.tag == 'sup' || va == 'super');
-    final pad = _padding(contentNode) + (identical(contentNode, k) ? Edges.zero : _padding(k));
-    final bor = _border(contentNode);
-    final ml = (parseLen(k['margin-left'])?.px ?? 0) + (identical(contentNode, k) ? 0 : (parseLen(contentNode['margin-left'])?.px ?? 0));
-    final mr = (parseLen(k['margin-right'])?.px ?? 0) + (identical(contentNode, k) ? 0 : (parseLen(contentNode['margin-right'])?.px ?? 0));
-    final margin = (ml > 0 || mr > 0) ? Edges(ml, 0, mr, 0) : Edges.zero;
-    final (radius, rounded) = _radius(contentNode);
-    final border = _borderX(contentNode, bor, rounded);
-    final bgClipped = _bgColorClippedToText(contentNode);
-    final bg = _color(contentNode['background-color']);
-    final argb = cssColor(contentNode['background-color']) ?? 0;
-    final hasBg = !bgClipped && bg != null && argb != 0;
+    final padC = _padding(contentNode), borC = _border(contentNode);
+    final padK = identical(contentNode, k) ? Edges.zero : _padding(k);
+    final borK = identical(contentNode, k) ? Edges.zero : _border(k);
+    final mlC = parseLen(contentNode['margin-left'])?.px ?? 0;
+    final mrC = parseLen(contentNode['margin-right'])?.px ?? 0;
+    final marginC = (mlC > 0 || mrC > 0) ? Edges(mlC, 0, mrC, 0) : Edges.zero;
+    final mlK = identical(contentNode, k) ? 0.0 : (parseLen(k['margin-left'])?.px ?? 0);
+    final mrK = identical(contentNode, k) ? 0.0 : (parseLen(k['margin-right'])?.px ?? 0);
+    final marginK = (mlK > 0 || mrK > 0) ? Edges(mlK, 0, mrK, 0) : Edges.zero;
+    final (radiusC, roundedC) = _radius(contentNode);
+    final borderC = _borderX(contentNode, borC, roundedC);
+    final bgClippedC = _bgColorClippedToText(contentNode);
+    final bgRawC = contentNode['background-color'];
+    final argbC = bgRawC == null ? 0 : (_paintColorArgb(contentNode, bgRawC) ?? 0);
+    final hasBgC = !bgClippedC && bgRawC != null && (argbC >>> 24) > 0;
+    final bgC = hasBgC ? _paintColor(contentNode, bgRawC) : null;
+
+    final (radiusK, roundedK) = identical(contentNode, k) ? (null, false) : _radius(k);
+    final borderK = identical(contentNode, k) ? null : _borderX(k, borK, roundedK);
+    final bgClippedK = identical(contentNode, k) ? false : _bgColorClippedToText(k);
+    final bgRawK = identical(contentNode, k) ? null : k['background-color'];
+    final argbK = bgRawK == null ? 0 : (_paintColorArgb(k, bgRawK) ?? 0);
+    final hasBgK = !identical(contentNode, k) && !bgClippedK && bgRawK != null && (argbK >>> 24) > 0;
+    final bgK = hasBgK ? _paintColor(k, bgRawK) : null;
+
     // CSS Inline Layout §2.1: a `display: inline` box's painted background and
     // padding wrap its font content box (normal height), NOT extra leading
     // inherited from an ancestor paragraph (e.g. `line-height: 1.42`).
-    final hasBox = hasBg || border != null || !pad.isZero;
+    final hasBox = hasBgC || borderC != null || !padC.isZero || hasBgK || borderK != null || !padK.isZero;
     final chipKt = (hasBox && (kt['line-height'] ?? 'normal') != 'normal')
         ? (Map<String, String>.of(kt)..['line-height'] = 'normal')
         : kt;
@@ -2221,24 +2237,58 @@ extension _Text on Emitter {
         },
       );
     }
-    final dec = (hasBg || border != null || radius != null)
+    final decC = (hasBgC || borderC != null || radiusC != null)
         ? _shared(
             'd',
-            Call('BoxDecoration', named: {'color': hasBg ? bg : null, 'border': border, 'borderRadius': radius}),
+            Call('BoxDecoration', named: {'color': hasBgC ? bgC : null, 'border': borderC, 'borderRadius': radiusC}),
             use: _useOf(contentNode, 'decoration'),
           )
         : null;
-    if (dec != null || !pad.isZero || !margin.isZero) {
-      chip = Call(
-        'Container',
-        named: {
-          if (!margin.isZero) 'margin': _insets(margin, prop: 'margin', of: contentNode),
-          if (!pad.isZero) 'padding': _insets(pad, prop: 'padding', of: contentNode),
-          if (dec != null) 'decoration': dec,
-          'child': chip,
-        },
-        ctorConst: false,
-      );
+    final decK = (!identical(contentNode, k) && (hasBgK || borderK != null || radiusK != null))
+        ? _shared(
+            'd',
+            Call('BoxDecoration', named: {'color': hasBgK ? bgK : null, 'border': borderK, 'borderRadius': radiusK}),
+            use: _useOf(k, 'decoration'),
+          )
+        : null;
+    if (identical(contentNode, k)) {
+      if (decC != null || !padC.isZero || !marginC.isZero) {
+        chip = Call(
+          'Container',
+          named: {
+            if (!marginC.isZero) 'margin': _insets(marginC, prop: 'margin', of: contentNode),
+            if (!padC.isZero) 'padding': _insets(padC, prop: 'padding', of: contentNode),
+            if (decC != null) 'decoration': decC,
+            'child': chip,
+          },
+          ctorConst: false,
+        );
+      }
+    } else {
+      if (decC != null || !padC.isZero || !marginC.isZero) {
+        chip = Call(
+          'Container',
+          named: {
+            if (!marginC.isZero) 'margin': _insets(marginC, prop: 'margin', of: contentNode),
+            if (!padC.isZero) 'padding': _insets(padC, prop: 'padding', of: contentNode),
+            if (decC != null) 'decoration': decC,
+            'child': chip,
+          },
+          ctorConst: false,
+        );
+      }
+      if (decK != null || !padK.isZero || !marginK.isZero) {
+        chip = Call(
+          'Container',
+          named: {
+            if (!marginK.isZero) 'margin': _insets(marginK, prop: 'margin', of: k),
+            if (!padK.isZero) 'padding': _insets(padK, prop: 'padding', of: k),
+            if (decK != null) 'decoration': decK,
+            'child': chip,
+          },
+          ctorConst: false,
+        );
+      }
     }
     if (isShortLink || (k.callback != null && k.callback!.isNotEmpty)) {
       chip = _tapOf(k, chip);

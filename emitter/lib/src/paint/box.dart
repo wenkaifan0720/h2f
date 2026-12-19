@@ -397,7 +397,7 @@ extension _BoxPaint on Emitter {
   /// window (the root's box, at a page as tall as the window or taller).
   X paintCanvas(X tree) {
     if (_canvasLayers[this] case final from?) {
-      var out = _decorated(from, _decorations(from, Edges.zero, shadows: false, canvas: true), tree) ?? tree;
+      var out = _decorated(from, _decorations(from, Edges.zero, shadows: false, canvas: true), tree, canvas: true) ?? tree;
       if (from.tag != 'html' && from.tag != 'body') {
         final base = _canvasSource(layers: false);
         if (base != null && !identical(base, from)) {
@@ -427,10 +427,89 @@ extension _BoxPaint on Emitter {
   }
 
   /// [body] in [n]'s paint: its content drawn in a `background-clip: text`
-  /// layer ([_textClip]), then [decos] ([_decorations]) round it, the one
-  /// painted first outermost.
-  X? _decorated(Node n, List<X> decos, X? body) {
+  /// layer ([_textClip]), any upper non-`text` box layers painted once on the
+  /// foreground (followed by any deferred innerShadow/border), then [decos]
+  /// ([_decorations]) round it, the one painted first outermost.
+  X? _decorated(Node n, List<X> decos, X? body, {bool canvas = false}) {
     body = _textClip(n, body);
+    if (!canvas && _hasUpperBoxOverWholeBoxText(n)) {
+      final firstTextIdx = _firstUnoccludedTextLayerIndex(n)!;
+      final (radius, rounded) = _radius(n);
+      final bor = _border(n);
+      final upperLayers = _backgroundLayers(n, maxIndex: firstTextIdx);
+      for (final (kind, x) in upperLayers.reversed) {
+        if (kind == 'tile') {
+          final tileX = (x is Call && x.name == 'Positioned.fill' && x.named['child'] != null)
+              ? Call(
+                  'Positioned.fill',
+                  named: {'child': Call('IgnorePointer', named: {'child': x.named['child']})},
+                )
+              : Call('IgnorePointer', named: {'child': x});
+          body = Call(
+            'Stack',
+            named: {
+              'clipBehavior': const Lit('Clip.none'),
+              'fit': const Lit('StackFit.passthrough'),
+              'children': ListX([body ?? Call('SizedBox.shrink'), tileX]),
+            },
+          );
+        } else if (kind == 'band') {
+          body = Call(
+            'DecoratedBox',
+            named: {'position': const Lit('DecorationPosition.foreground'), 'decoration': x, 'child': body},
+          );
+        } else {
+          final dec = _shared(
+            'd',
+            Call('BoxDecoration', named: {kind: x, 'borderRadius': radius}),
+            use: _useOf(n, 'decoration'),
+          );
+          body = Call(
+            'DecoratedBox',
+            named: {'position': const Lit('DecorationPosition.foreground'), 'decoration': dec, 'child': body},
+          );
+        }
+      }
+      final inner = _shadowList(n, inset: true);
+      final border = _asProp('border', () => _borderX(n, bor, rounded));
+      X? insetRingBorder;
+      if (inner.isNotEmpty) {
+        if (!options.referenceOnly &&
+            bor.isZero &&
+            border == null &&
+            !_everyStyle(n).any(_drawsBorder) &&
+            !_everyStyle(n).any((s) => _hasNonRingInsetShadow(s['box-shadow']))) {
+          insetRingBorder = _insetRingBorder(inner);
+        }
+        if (insetRingBorder == null) {
+          _usesCssBox = true;
+          final innerShadow = Call(
+            'InnerShadow',
+            named: {
+              'shadows': ListX(inner),
+              'inset': bor.isZero ? null : _insets(bor),
+              'borderRadius': _innerRadius(n, bor),
+            },
+          );
+          body = Call(
+            'DecoratedBox',
+            named: {'position': const Lit('DecorationPosition.foreground'), 'decoration': innerShadow, 'child': body},
+          );
+        }
+      }
+      final effectiveBorder = border ?? insetRingBorder;
+      if (effectiveBorder != null) {
+        final borderDec = _shared(
+          'd',
+          Call('BoxDecoration', named: {'border': effectiveBorder, 'borderRadius': radius}),
+          use: _useOf(n, 'border'),
+        );
+        body = Call(
+          'DecoratedBox',
+          named: {'position': const Lit('DecorationPosition.foreground'), 'decoration': borderDec, 'child': body},
+        );
+      }
+    }
     final transform = _backgroundTransform(n);
     for (final deco in decos.reversed) {
       if (deco is Call && deco.name == 'Positioned.fill') {
@@ -524,7 +603,14 @@ extension _BoxPaint on Emitter {
     final argb = suppressBg ? 0 : (_paintColorArgb(n, bgRaw) ?? 0);
     final transparent = bg == null || argb == 0;
     // The layers the canvas paints ([claimCanvas]) are not the box's too.
-    final layers = canvas || !identical(_canvasLayers[this], n) ? _backgroundLayers(n) : const <(String, X)>[];
+    // When whole-box text-clip has non-`text` layers painted ABOVE it, only
+    // layers below the text-clipped layer paint behind `body` here; upper
+    // layers and border/insetShadow paint once on the foreground in `_decorated`.
+    final splitUpper = !canvas && _hasUpperBoxOverWholeBoxText(n);
+    final firstTextIdx = splitUpper ? _firstUnoccludedTextLayerIndex(n)! : 0;
+    final layers = canvas || !identical(_canvasLayers[this], n)
+        ? _backgroundLayers(n, minIndex: firstTextIdx)
+        : const <(String, X)>[];
     // What any style the element takes paints is there, empty, in the
     // others: a state or a band changes the decoration, not the widgets.
     final (_, anyBox) = _paints(n, shadows);
@@ -557,7 +643,7 @@ extension _BoxPaint on Emitter {
     // content (css-backgrounds-3 7.1.1), cut to the padding box. A single
     // uniform zero-blur, zero-offset positive-spread inset ring (`inset 0 0 0 Wpx c`)
     // on a borderless box paints identically as a native `BoxDecoration.border`.
-    final inner = canvas ? const <X>[] : _shadowList(n, inset: true);
+    final inner = (canvas || splitUpper) ? const <X>[] : _shadowList(n, inset: true);
     X? innerShadow;
     X? insetRingBorder;
     if (inner.isNotEmpty) {
@@ -580,7 +666,7 @@ extension _BoxPaint on Emitter {
         );
       }
     }
-    final effectiveBorder = border ?? insetRingBorder;
+    final effectiveBorder = splitUpper ? null : (border ?? insetRingBorder);
     if (effectiveBorder != null && innerShadow == null) {
       if (decos.length > 1) stats.gap('border over several background layers');
       if (decos.last.containsKey('band') || decos.last.containsKey('tile')) {

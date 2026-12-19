@@ -408,8 +408,9 @@ extension _Inline on Emitter {
     X font,
     bool emoji,
     _Spaces spaces,
-    Node parentNode,
-  ) {
+    Node parentNode, {
+    Node? activeLink,
+  }) {
     final out = <X>[];
     final ws = t['white-space'] ?? 'normal';
     final canWrap = ws != 'nowrap' && ws != 'pre' && t['text-wrap-mode'] != 'nowrap';
@@ -509,11 +510,24 @@ extension _Inline on Emitter {
                   for (final (part, _) in tokEmoji) {
                     final emojiSt = {..._inEmojiFace(t), 'color': '#000000', '_raw-fill': '1'}
                       ..remove('-webkit-text-fill-color');
-                    final call = Call('InlineText', pos: [Lit.string(part)], named: {'style': _spanStyle(emojiSt, t, emoji)});
-                    out.add(call);
-                    spaces.wrote(out, call, part);
+                    if (activeLink != null) {
+                      final w = _ownerOf(
+                        activeLink,
+                        _tapOf(
+                          activeLink,
+                          Call('Text', pos: [Lit.string(part)], named: {'style': _textStyle(emojiSt, emoji: true, node: parentNode)}),
+                        ),
+                      );
+                      spaces.content();
+                      out.add(Call('InlineAtom', named: {'child': w}));
+                      lastWasAtom = true;
+                    } else {
+                      final call = Call('InlineText', pos: [Lit.string(part)], named: {'style': _spanStyle(emojiSt, t, emoji)});
+                      out.add(call);
+                      spaces.wrote(out, call, part);
+                      lastWasAtom = false;
+                    }
                   }
-                  lastWasAtom = false;
                   continue;
                 }
                 final runParts = <(String, Map<String, String>)>[];
@@ -526,7 +540,7 @@ extension _Inline on Emitter {
                 final absStart = runVisStart + (tokStart - shownLead);
                 final sa = ownerTotal > 0 ? (absStart / ownerTotal).clamp(0.0, 1.0) : 0.0;
                 final sb = ownerTotal > 0 ? ((absStart + tok.length) / ownerTotal).clamp(0.0, 1.0) : 1.0;
-                final masked = _buildClippedRunWidget(
+                X masked = _buildClippedRunWidget(
                   runClip.owner,
                   grads,
                   runParts,
@@ -538,6 +552,7 @@ extension _Inline on Emitter {
                   sliceStart: sa,
                   sliceEnd: sb,
                 );
+                if (activeLink != null) masked = _ownerOf(activeLink, _tapOf(activeLink, masked));
                 spaces.content();
                 out.add(Call('InlineAtom', named: {'child': masked}));
                 lastWasAtom = true;
@@ -556,7 +571,7 @@ extension _Inline on Emitter {
             final visLen = shown.trim().length;
             final sa = ownerTotal > 0 ? (runVisStart / ownerTotal).clamp(0.0, 1.0) : 0.0;
             final sb = ownerTotal > 0 ? ((runVisStart + visLen) / ownerTotal).clamp(0.0, 1.0) : 1.0;
-            final masked = _buildClippedRunWidget(
+            X masked = _buildClippedRunWidget(
               runClip.owner,
               grads,
               runParts,
@@ -568,12 +583,74 @@ extension _Inline on Emitter {
               sliceStart: sa,
               sliceEnd: sb,
             );
+            if (activeLink != null) masked = _ownerOf(activeLink, _tapOf(activeLink, masked));
             spaces.content();
             out.add(Call('InlineAtom', named: {'child': masked}));
             prevWasAtom = true;
             prevEndedBreakOrOpen = isOpenOrSpace(shown);
             continue;
           }
+        }
+        // Ordinary (non-clipped) text inside an `<a href>` that entered
+        // `InlineFlow` (e.g. decorated/padded wrapping links): emit clickable
+        // word-level `InlineAtom(HtmlLink(Text(...)))` separated by normal
+        // `InlineText` whitespace so links keep navigation and wrap naturally.
+        if (activeLink != null && shown.trim().isNotEmpty) {
+          final collapseWs = ws == 'normal' || ws == 'nowrap' || ws == 'pre-line';
+          final rtl = _rtl(parentNode);
+          X linkedWord(String tok, {required bool wrapsWord}) {
+            final parts = _Text._emojiParts(tok, primary: _face(t));
+            final hasEm = parts.any((p) => p.$2);
+            final named = <String, X?>{
+              'style': _textStyle(t, emoji: emoji, node: parentNode),
+              'textDirection': rtl ? const Lit('TextDirection.rtl') : null,
+              'softWrap': wrapsWord ? null : const Lit('false'),
+              'overflow': wrapsWord ? null : const Lit('TextOverflow.visible'),
+            };
+            final X textW;
+            if (!hasEm) {
+              textW = Call('Text', pos: [_Text._paragraphLiteral(tok)], named: named);
+            } else {
+              final runs = <(String, Map<String, String>)>[];
+              final runNodes = <Map<String, String>, Node>{};
+              for (final (part, isEm) in parts) {
+                var st = isEm ? _inEmojiFace(t) : t;
+                if (isEm && runClip != null && runFillArgb != null && (runFillArgb >>> 24) == 0) {
+                  st = {...st, 'color': '#000000', '_raw-fill': '1'}..remove('-webkit-text-fill-color');
+                }
+                runNodes[st] = parentNode;
+                runs.add((part, st));
+              }
+              textW = _rich(runs, t, named, true, runNodes, parentNode);
+            }
+            return _ownerOf(activeLink, _tapOf(activeLink, textW));
+          }
+
+          if (canWrap && RegExp(r'[ \t\n]').hasMatch(shown)) {
+            var lastWasAtom = false;
+            for (final m in RegExp(r'[ \t\n]+|[^ \t\n]+').allMatches(shown)) {
+              final tok = m[0]!;
+              if (tok.trim().isEmpty) {
+                if (collapseWs) spaces.run(' ', ws);
+                final wsCall = Call('InlineText', pos: [Lit.string(tok)]);
+                out.add(wsCall);
+                spaces.wrote(out, wsCall, tok);
+                lastWasAtom = false;
+                continue;
+              }
+              spaces.content();
+              out.add(Call('InlineAtom', named: {'child': linkedWord(tok, wrapsWord: true)}));
+              lastWasAtom = true;
+            }
+            prevWasAtom = lastWasAtom;
+            prevEndedBreakOrOpen = isOpenOrSpace(shown);
+            continue;
+          }
+          spaces.content();
+          out.add(Call('InlineAtom', named: {'child': linkedWord(shown, wrapsWord: canWrap)}));
+          prevWasAtom = true;
+          prevEndedBreakOrOpen = isOpenOrSpace(shown);
+          continue;
         }
         // An emoji presentation sequence is set in the emoji face
         // (_Text._pictured).
@@ -661,6 +738,9 @@ extension _Inline on Emitter {
           // said (CSS 2.1 10.3.9, shrink-to-fit).
           child = _shrinkWidth(child);
         }
+        if (activeLink != null && !inlineToggle && !inlineCallback && !(kn.tag == 'a' && kn.attrs.containsKey('href'))) {
+          child = _ownerOf(activeLink, _tapOf(activeLink, child));
+        }
         spaces.content();
         out.add(
           Call(
@@ -714,6 +794,7 @@ extension _Inline on Emitter {
         }
         relDy = _offset(kn, 'top', 'bottom');
       }
+      final nextLink = (!options.referenceOnly && kn.tag == 'a' && kn.attrs.containsKey('href')) ? kn : activeLink;
       final kStyle = _textStyle(kt, emoji: emoji, parent: t, node: kn, parentNode: parentNode);
       final kFont = _inlineFont(kt);
       // Unbreakable pure-text inline `<span>` with its own `background-clip: text`:
@@ -721,8 +802,13 @@ extension _Inline on Emitter {
       // offset apply with zero vertical line-box height inflation, and emit the
       // content as one owner-local masked `InlineAtom`.
       List<X>? selfMaskedKids;
+      var liftedUpperBox = false;
       if (_canInlineSelfMaskedSpan(kn, t)) {
-        final layers = _textClipLayers(kn)!;
+        final firstIdx = _firstUnoccludedTextLayerIndex(kn);
+        final upperDec = (pad.isZero && bor.isZero && firstIdx != null && firstIdx > 0)
+            ? _inlineBoxDecoration(kn, paintColor: false, bgRaw: null, border: null, radius: radius, maxIndex: firstIdx)
+            : null;
+        final layers = _textClipLayers(kn, includeUpper: upperDec == null)!;
         final grads = _textClipGradients(kn, layers);
         if (grads.isNotEmpty) {
           final spanRuns = <(String, Map<String, String>)>[];
@@ -760,14 +846,31 @@ extension _Inline on Emitter {
               parentNode: kn,
               wraps: kWraps,
             );
-            if (!options.referenceOnly && kn.tag == 'a' && kn.attrs.containsKey('href')) {
-              masked = _ownerOf(kn, _tapOf(kn, masked));
+            if (upperDec != null) {
+              masked = Call(
+                'DecoratedBox',
+                named: {'position': const Lit('DecorationPosition.foreground'), 'decoration': upperDec, 'child': masked},
+              );
+              liftedUpperBox = true;
+            }
+            if (nextLink != null) {
+              masked = _ownerOf(nextLink, _tapOf(nextLink, masked));
             }
             spaces.content();
             selfMaskedKids = [Call('InlineAtom', named: {'child': masked})];
           }
         }
       }
+      final boxDec = liftedUpperBox
+          ? _inlineBoxDecoration(
+              kn,
+              paintColor: paint,
+              bgRaw: bg,
+              border: border,
+              radius: radius,
+              minIndex: _firstUnoccludedTextLayerIndex(kn) ?? 0,
+            )
+          : _inlineBoxDecoration(kn, paintColor: paint, bgRaw: bg, border: border, radius: radius);
       out.add(
         Call(
           'InlineBox',
@@ -780,16 +883,13 @@ extension _Inline on Emitter {
             'whiteSpace': kt['white-space'] == t['white-space'] ? null : _whiteSpace(kt['white-space']),
             'padding': pad.isZero ? null : _insets(pad, of: kn),
             'margin': margin.isZero ? null : _insets(margin, prop: 'margin', of: kn),
-            'decoration': paint || border != null
-                ? Call(
-                    'BoxDecoration',
-                    named: {'color': paint ? _paintColor(kn, bg) : null, 'border': border, 'borderRadius': radius},
-                  )
-                : null,
+            'decoration': boxDec,
             'opacity': opacity == null || opacity == 1 ? null : nx(opacity),
             'offset': relDx == 0 && relDy == 0 ? null : Call('Offset', pos: [nx(relDx), nx(relDy)]),
             'offsetShare': relShare == 0 ? null : nx(relShare),
-            'children': ListX(selfMaskedKids ?? _inlineNodes(kn.kids, kt, kStyle, kFont, emoji, spaces, kn)),
+            'children': ListX(
+              selfMaskedKids ?? _inlineNodes(kn.kids, kt, kStyle, kFont, emoji, spaces, kn, activeLink: nextLink),
+            ),
           },
         )..sourceNode = kn,
       );
