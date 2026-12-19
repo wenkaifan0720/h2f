@@ -867,23 +867,19 @@ extension _Flex on Emitter {
       if (m.keyword != null || m.share != null || m.px < 0) return null;
     }
 
-    final w = parseLen(k['width']);
     final maxW = parseLen(k['max-width']), minW = parseLen(k['min-width']);
     final h = parseLen(k['height']), maxH = parseLen(k['max-height']), minH = parseLen(k['min-height']);
     final fullW = _isFullWidthShare(k);
-    final autoW = w == null || w.isAuto;
     final basis = parseLen(k['flex-basis']);
     if (basis != null && !basis.isAuto) return null;
     final grow = _num(k['flex-grow']) ?? 0;
     if (!row && grow > 0) return null;
-    // Lower fill-width shells (`width: 100%` + optional `max-width`) and
-    // auto-width single items (`width: auto`, `flex-grow: 0`, e.g. a single
-    // button/badge aligned inside a flex bar) directly to `Align`/`Center`.
+    // Only lower genuine fill-width single-child centering/aligning shells
+    // (`width: 100%` + optional `max-width`, e.g. centered page/card shells).
     // Items with an explicit pixel `width` can overflow narrower viewports in
     // CSS Flexbox rather than clamping to `Align`'s parent width, so leave them
     // to `FlexLine`.
-    if (!fullW && !(autoW && grow == 0)) return null;
-    if (!fullW && (_scrolls(k) || (maxW != null && maxW.keyword != 'none'))) return null;
+    if (!fullW) return null;
     final fullH = _isFullHeightShare(k);
     if (fullW &&
         fullH &&
@@ -908,7 +904,7 @@ extension _Flex on Emitter {
     if (crossEff == 'CrossAxisAlignment.baseline') return null;
 
     final knownW = inner.tightW || _widthFromAbove(n, forLayout: true);
-    if (!knownW && (row || fullW)) return null;
+    if (!knownW) return null;
 
     String? axisAlign(String a) => switch (a) {
       'MainAxisAlignment.start' || 'CrossAxisAlignment.start' => 'start',
@@ -931,12 +927,11 @@ extension _Flex on Emitter {
 
     final hPos = hRaw == 'stretch' ? 'start' : hRaw;
     final vPos = vRaw == 'stretch' ? 'start' : vRaw;
-    // Without a stated/min height on `n`, a single-child flex container sizes
-    // tightly to its child vertically (`heightFactor: 1`), so `vPos` collapses
-    // to `'start'` for auto-width items; keep the existing guard for fullW.
-    if (!nHasH && fullW && vPos != 'start') return null;
-    final effVPos = nHasH ? vPos : 'start';
-    final alignment = switch ((effVPos, hPos)) {
+    // Without a stated/min height on `n`, an unconstrained Flutter `Align` would
+    // expand to fill finite `maxHeight` from an ancestor rather than shrink-wrapping
+    // vertically as CSS auto-height flex containers do.
+    if (!nHasH && vPos != 'start') return null;
+    final alignment = switch ((vPos, hPos)) {
       ('start', 'start') => 'Alignment.topLeft',
       ('start', 'center') => 'Alignment.topCenter',
       ('start', 'end') => 'Alignment.topRight',
@@ -950,89 +945,16 @@ extension _Flex on Emitter {
     };
 
     final hasCapW = maxW != null && maxW.isFixed;
-    final stretchAutoW = !fullW && !row && hRaw == 'stretch';
-    final childTightW = (fullW || stretchAutoW) && !hasCapW && alignment == 'Alignment.topLeft';
+    final childTightW = !hasCapW && alignment == 'Alignment.topLeft';
+    X child = _box(
+      k,
+      Ctx(
+        Parent.column,
+        tightW: childTightW,
+        fillW: !childTightW,
+      ),
+    );
     final m = _marginEdges(k);
-    final nFrame = _padding(n) + _border(n);
-    final roomW = _resolvedInnerW(n, rootCap: 320.0);
-    final nH = _bb(n, 'height', horizontal: false);
-    final nMaxH = _bb(n, 'max-height', horizontal: false);
-    final hasFiniteMaxH = inner.tightH ||
-        (nH != null && !nH.isAuto) ||
-        (nMaxH != null && !nMaxH.isAuto && nMaxH.keyword != 'none');
-    double? roomH;
-    var unresolvableH = false;
-    if (nH != null && !nH.isAuto) {
-      if (nH.isPx) {
-        roomH = nH.px - nFrame.v;
-      } else {
-        unresolvableH = true;
-      }
-    }
-    if (nMaxH != null && !nMaxH.isAuto && nMaxH.keyword != 'none') {
-      if (nMaxH.isPx) {
-        roomH = roomH == null ? nMaxH.px - nFrame.v : math.min(roomH, nMaxH.px - nFrame.v);
-      } else {
-        unresolvableH = true;
-      }
-    }
-    if (unresolvableH) roomH = null;
-    final kMinW = _bb(k, 'min-width', horizontal: true);
-    final kH = _bb(k, 'height', horizontal: false);
-    final kMinH = _bb(k, 'min-height', horizontal: false);
-    // `Align` clamps its child to the container's finite max constraints; retain
-    // `FlexLine` whenever the child's full outer border-box + margin minimum or
-    // stated size on either axis could exceed the container's inner room, or
-    // when fluid/percentage spacing or fluid typography makes fit viewport-dependent.
-    if (!fullW && (_Flow._hasFluidOrPercentEdge(n) || _Flow._hasFluidOrPercentEdge(k) || _hasFluidTextStyle(k))) {
-      return null;
-    }
-    if (kMinW != null && !kMinW.isAuto && !kMinW.isZero) {
-      if (!kMinW.isPx || roomW == null || kMinW.px + m.h > roomW - 0.5) return null;
-    }
-    if (hasFiniteMaxH) {
-      if (kH != null && !kH.isAuto) {
-        if (!kH.isPx || roomH == null || kH.px + m.v > roomH - 0.5) return null;
-      }
-      if (kMinH != null && !kMinH.isAuto && !kMinH.isZero) {
-        if (!kMinH.isPx || roomH == null || kMinH.px + m.v > roomH - 0.5) return null;
-      }
-      if (!fullW && (kH == null || kH.isAuto)) {
-        if (roomH == null || roomW == null) return null;
-        final estH = _estColumnItemHeight(k, availW: roomW, worstCaseText: true);
-        if (estH == null || estH + m.v > roomH - 0.5) return null;
-      }
-    }
-    if (!fullW && !stretchAutoW) {
-      bool subtreeHasFluidText(Node node) {
-        if (_hasFluidTextStyle(node) || _Flow._hasFluidOrPercentEdge(node)) return true;
-        for (final c in _inFlow(node)) {
-          if (c is Node && subtreeHasFluidText(c)) return true;
-        }
-        return false;
-      }
-
-      if (subtreeHasFluidText(k)) return null;
-      final estW = _estNaturalNodeW(k, ahemSafe: true);
-      if (roomW == null || estW == null || estW + m.h + 4 > roomW) return null;
-    }
-    X child;
-    if (fullW || stretchAutoW) {
-      child = _box(
-        k,
-        Ctx(
-          Parent.column,
-          tightW: childTightW,
-          fillW: !childTightW,
-        ),
-      );
-    } else {
-      child = _box(k, row ? const Ctx(Parent.row) : const Ctx(Parent.column, tightW: true));
-      if (!_contentWide(child)) {
-        if (_needsTrueMinIntrinsicWidth(n)) return null;
-        child = Call('IntrinsicWidth', named: {'child': child});
-      }
-    }
     if (!m.isZero) {
       child = Call('Padding', named: {'padding': _insets(m, prop: 'margin', of: k), 'child': child});
     }
@@ -1043,7 +965,7 @@ extension _Flex on Emitter {
       'Align',
       named: {
         'alignment': Lit(alignment),
-        if (!inner.tightW && (!knownW || !row)) 'widthFactor': nx(1),
+        if (!inner.tightW) 'widthFactor': nx(1),
         if (!nHasH) 'heightFactor': nx(1),
         'child': child,
       },
@@ -3467,62 +3389,12 @@ extension _Flex on Emitter {
     return tokens.isNotEmpty && tokens.every(ok);
   }
 
-  /// Conservatively resolves [box]'s own inner content-box width by applying
-  /// BOTH `width` and `max-width` (`px` and `%` against [parentAvailW] or
-  /// [_ancestorRoomW] with [rootCap]), subtracting `padding + border`. Returns
-  /// `null` if any width/max-width constraint is unresolvable (viewport units,
-  /// `calc()`, intrinsic keywords, or unresolvable ancestor width).
-  double? _resolvedInnerW(Node box, {double? parentAvailW, double rootCap = 320.0}) {
-    if (_Flow._hasFluidOrPercentHorizEdge(box)) return null;
-    final frameH = (_padding(box) + _border(box)).h;
-    final borderBox = _borderBox(box);
-    final w = parseLen(box['width']);
-    final maxW = parseLen(box['max-width']);
-    final avail = parentAvailW ??
-        (identical(box, page.root)
-            ? (page.width > 0 ? math.min(page.width, rootCap) : rootCap)
-            : _ancestorRoomW(box, allowRootFloor: true, bandFloor: true, rootCap: rootCap, strictEdges: true));
-
-    double? toOuterPx(Len len) {
-      if (len.viewport) return null;
-      if (len.isPx) return len.px + (borderBox ? 0.0 : frameH);
-      if (len.share != null) {
-        if (avail == null) return null;
-        return avail * len.share! + len.px + (borderBox ? 0.0 : frameH);
-      }
-      return null;
-    }
-
-    double? outerW;
-    if (w != null && !w.isAuto) {
-      outerW = toOuterPx(w);
-    } else if (avail != null) {
-      outerW = identical(box, page.root) && parentAvailW == null
-          ? avail - _pxOf(box, 'margin-left') - _pxOf(box, 'margin-right')
-          : avail;
-    }
-    if (outerW == null) return null;
-    if (maxW != null && !maxW.isAuto && maxW.keyword != 'none') {
-      final capOuter = toOuterPx(maxW);
-      if (capOuter == null) return null;
-      outerW = math.min(outerW, capOuter);
-    }
-    return math.max(0.0, outerW - frameH);
-  }
-
   /// Definite inner width available to [n] from its nearest fixed-px ancestor
   /// (subtracting intermediate padding, borders, margins, fixed-width row
   /// siblings, and definite `px`/`fr` CSS Grid column tracks), capping
-  /// `page.root` at [rootCap] (or the active band floor when [bandFloor] is set).
+  /// `page.root` at 375px (or the active band floor when [bandFloor] is set).
   /// Tracks the exact affine transform `avail = ancestorInnerW * scale - offset`.
-  double? _ancestorRoomW(
-    Node n, {
-    bool allowRootFloor = false,
-    bool bandFloor = false,
-    double rootCap = 375.0,
-    bool strictEdges = false,
-  }) {
-    if (strictEdges && _Flow._hasFluidOrPercentHorizEdge(n)) return null;
+  double? _ancestorRoomW(Node n, {bool allowRootFloor = false, bool bandFloor = false}) {
     var scale = 1.0;
     var offset = _pxOf(n, 'margin-left') + _pxOf(n, 'margin-right');
     double? cap;
@@ -3536,11 +3408,6 @@ extension _Flex on Emitter {
         offset += (l.px + r.px) * scale;
       }
       final pd = _display(p);
-      if (strictEdges) {
-        final hasColGap = (pd == 'grid' || pd == 'inline-grid') ||
-            ((pd == 'flex' || pd == 'inline-flex') && !_columnFlex(p));
-        if (_Flow._hasFluidOrPercentHorizEdge(p, checkColGap: hasColGap)) return null;
-      }
       if (pd == 'table-cell' || pd == 'table' || pd == 'inline-table') {
         final pw = _bb(p, 'width', horizontal: true);
         if (pw == null || !pw.isPx) return null;
@@ -3638,10 +3505,6 @@ extension _Flex on Emitter {
         }
       }
       if ((pd == 'flex' || pd == 'inline-flex') && !_columnFlex(p)) {
-        if (strictEdges) {
-          final cfb = parseLen(cur['flex-basis']);
-          if (cfb != null && !cfb.isAuto) return null;
-        }
         final sibs = [
           for (final k in _inFlow(p))
             if (k is Node ? !identical(k, cur) : (k as Run).text.trim().isNotEmpty) k,
@@ -3651,7 +3514,6 @@ extension _Flex on Emitter {
           var fixedSibs = 0.0;
           for (final s in sibs) {
             if (s is! Node) return null;
-            if (strictEdges && _Flow._hasFluidOrPercentHorizEdge(s)) return null;
             final sw = _bb(s, 'width', horizontal: true);
             final svgW = s.tag == 'svg' && sw == null ? _svgSize(s).$1 : null;
             final spx = sw != null && sw.isPx ? sw.px : svgW;
@@ -3673,7 +3535,7 @@ extension _Flex on Emitter {
       }
       if (identical(p, page.root)) {
         if (!allowRootFloor) return null;
-        double floorW = page.width > 0 ? math.min(page.width, rootCap) : rootCap;
+        double floorW = page.width > 0 ? math.min(page.width, 375.0) : 375.0;
         if (bandFloor) {
           final bs = page.bands;
           final idx = bs.lastIndexWhere((b) => b <= page.width);
@@ -3685,35 +3547,7 @@ extension _Flex on Emitter {
             floorW = bf;
           }
         }
-        // Apply `page.root`'s own `width` and `max-width` (e.g. `html { width: 100px }`
-        // or `html { width: 30% }`) before computing available inner room.
-        final rootBorderBox = _borderBox(p);
-        final rootW = parseLen(p['width']);
-        double rootOuterW;
-        if (rootW != null && !rootW.isAuto) {
-          if (rootW.viewport) return null;
-          if (rootW.isPx) {
-            rootOuterW = rootW.px + (rootBorderBox ? 0.0 : pFrame);
-          } else if (rootW.share != null) {
-            rootOuterW = floorW * rootW.share! + rootW.px + (rootBorderBox ? 0.0 : pFrame);
-          } else {
-            return null;
-          }
-        } else {
-          rootOuterW = floorW - _pxOf(p, 'margin-left') - _pxOf(p, 'margin-right');
-        }
-        final rootMaxW = parseLen(p['max-width']);
-        if (rootMaxW != null && !rootMaxW.isAuto && rootMaxW.keyword != 'none') {
-          if (rootMaxW.viewport) return null;
-          if (rootMaxW.isPx) {
-            rootOuterW = math.min(rootOuterW, rootMaxW.px + (rootBorderBox ? 0.0 : pFrame));
-          } else if (rootMaxW.share != null) {
-            rootOuterW = math.min(rootOuterW, floorW * rootMaxW.share! + rootMaxW.px + (rootBorderBox ? 0.0 : pFrame));
-          } else {
-            return null;
-          }
-        }
-        var avail = (rootOuterW - pFrame) * scale - offset;
+        var avail = (floorW - pFrame) * scale - offset;
         if (cap != null) avail = math.min(avail, cap);
         return avail > 0 ? avail : null;
       }
@@ -4008,13 +3842,7 @@ extension _Flex on Emitter {
     if (_bb(k, 'height', horizontal: false)?.isPx ?? false) return null;
     final kids = _inFlow(k);
     if (kids.isEmpty || !kids.every((c) => c is Run)) return null;
-    final t = k.text ?? _inheritedText(k);
-    final ws = (t['white-space'] ?? 'normal').trim().toLowerCase();
-    if (const {'pre', 'pre-wrap', 'pre-line', 'break-spaces'}.contains(ws) &&
-        kids.any((c) => RegExp(r'[\r\n\u2028\u2029]').hasMatch((c as Run).text))) {
-      return null;
-    }
-    return _lineHeightPx(t) + (_padding(k) + _border(k)).v;
+    return _lineHeightPx(k.text ?? _inheritedText(k)) + (_padding(k) + _border(k)).v;
   }
 
   /// Lower bound on [k]'s natural vertical height (including nested vertical

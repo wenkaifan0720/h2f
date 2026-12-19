@@ -1117,41 +1117,12 @@ extension _Flow on Emitter {
         }
       }
     }
-    final hasActiveAuto = !reverse && (hasActiveAutoTop || hasActiveAutoBottom);
-    bool hasUnboundedAutoAncestorH(Node node) {
-      for (var cur = node, p = node.parent; p != null; cur = p, p = p.parent) {
-        final ph = parseLen(p['height']);
-        if (ph != null && !ph.isAuto) return false;
-        final pMaxH = parseLen(p['max-height']);
-        if (pMaxH != null && !pMaxH.isAuto && pMaxH.keyword != 'none') return false;
-        final pd = _display(p);
-        if (pd == 'grid' || pd == 'inline-grid') {
-          final gtr = (p['grid-template-rows'] ?? 'none').trim().toLowerCase();
-          if (gtr != 'none' && gtr != 'auto') return false;
-        }
-        if (const {'block', 'flow-root', 'list-item', 'inline-block'}.contains(pd) && !_isFullHeightShare(cur)) {
-          return true;
-        }
-      }
-      return true;
-    }
-
-    final nOwnH = parseLen(n['height']);
-    final autoMarginFits = !hasActiveAuto ||
-        (hasFixedH && _fixedColumnFits(n, kids, gap, skipGrowing: true, worstCaseText: true)) ||
-        (!hasFixedH &&
-            (nOwnH == null || nOwnH.isAuto) &&
-            (parseLen(n['max-height'])?.keyword ?? 'none') == 'none' &&
-            !_isFullHeightShare(n) &&
-            n.parent != null &&
-            hasUnboundedAutoAncestorH(n));
     final canFlexGrow = !options.referenceOnly &&
         safeFlexH &&
         boundedH &&
         !_scrollsOn(n, 'y') &&
-        (hasActiveGrow || hasActiveAuto) &&
-        autoMarginFits &&
-        (!hasFixedH || _fixedColumnFits(n, kids, gap, skipGrowing: true, worstCaseText: hasActiveAuto));
+        (hasActiveGrow || (!reverse && (hasActiveAutoTop || hasActiveAutoBottom))) &&
+        (!hasFixedH || _fixedColumnFits(n, kids, gap, skipGrowing: true));
     final canFixedJustify =
         !options.referenceOnly &&
         (safeFlexH || hasFixedH) &&
@@ -1169,7 +1140,7 @@ extension _Flow on Emitter {
         !tightH &&
         !hasFixedH &&
         (parseLen(n['max-height'])?.keyword ?? 'none') == 'none' &&
-        !_scrollsOn(n, 'y') &&
+        !_clips(n) &&
         !hasGrow &&
         !hasAutoTop &&
         !hasAutoBottom &&
@@ -1262,14 +1233,14 @@ extension _Flow on Emitter {
     if (_childShares(n)) return no('an item sized by a share');
     if (_columnRtl(n)) return no('right to left');
     final okMinH = !options.referenceOnly &&
-        ((justify == 'MainAxisAlignment.start' && !hasGrow && !hasAutoTop && !hasAutoBottom && !_scrollsOn(n, 'y')) ||
+        ((justify == 'MainAxisAlignment.start' && !hasGrow && !hasAutoTop && !hasAutoBottom && !_clips(n)) ||
             (safeFlexH && (canFlexGrow || canFixedJustify)) ||
             canMinHJustify ||
             canOverflowCol);
     if (minH != null && !minH.isZero && !minH.isAuto && !okMinH) return no('a least height');
     if ((n['row-gap'] ?? '').contains('%')) return no('a percentage gap');
     final j = n['justify-content'];
-    if (canFlexGrow && _Flex._isSafe(j)) {
+    if (canFlexGrow && j != null && !const {'normal', 'flex-start', 'start'}.contains(j)) {
       return no('items justified');
     }
     final hasNegMargin = kids.any(
@@ -1389,13 +1360,6 @@ extension _Flow on Emitter {
         }
         if (grow != grow.roundToDouble() && options.referenceOnly) {
           return no('a fractional flex-grow');
-        }
-        // Retain `FlexLine` whenever a growing child has a finite main-axis
-        // `max-height` cap: Flutter `Expanded` consumes all remaining free space
-        // and drops `justify-content` instead of stopping at `max-height`.
-        final kMaxH = parseLen(k['max-height']);
-        if (kMaxH != null && kMaxH.keyword != 'none') {
-          return no('a growing item capped by max-height');
         }
         // An Align wrapper around a fixed-width growing child would loosen its
         // tight height from Expanded, unless its width matches the parent's.
@@ -1623,8 +1587,7 @@ extension _Flow on Emitter {
         'mainAxisSize': (aligned || shrinkWrapH || canMinHJustify || canOverflowCol || canOverflowUnstretchedRow || inUnstretchedRowFlex)
             ? const Lit('MainAxisSize.min')
             : null,
-        'mainAxisAlignment':
-            (justify == 'MainAxisAlignment.start' || aligned || canOverflowCol || canFlexGrow) ? null : Lit(justify),
+        'mainAxisAlignment': (justify == 'MainAxisAlignment.start' || aligned || canOverflowCol) ? null : Lit(justify),
         'crossAxisAlignment': Lit(promoteColStretch ? 'CrossAxisAlignment.stretch' : align),
         'verticalDirection': reverse ? const Lit('VerticalDirection.up') : null,
         'spacing': explicitGap ? null : (gapX ?? (gap == 0 ? null : nx(gap))),
@@ -1655,381 +1618,81 @@ extension _Flow on Emitter {
 
   static const _columnAligns = {'CrossAxisAlignment.start', 'CrossAxisAlignment.center', 'CrossAxisAlignment.end'};
 
-  static final _fluidOrMathLenRx = RegExp(
-    r'\b(?:clamp|min|max|calc)\s*\(|(?:^|[\d.])(?:[sdl]?v[wh]|v(?:min|max|i|b)|cq[whib]|cq(?:min|max))\b',
-    caseSensitive: false,
-  );
-
-  /// Whether [raw] contains a fluid/viewport/container length or CSS math
-  /// function (`clamp()`, `min()`, `max()`, `calc()`, `vw`/`vh`/`vmin`/`vmax`...).
-  static bool _isFluidOrMathLen(String? raw) {
-    if (raw == null) return false;
-    final s = raw.trim();
-    if (s.isEmpty || s == 'auto' || s == 'none' || s == 'normal' || s == '0' || s == '0px') return false;
-    if (_fluidOrMathLenRx.hasMatch(s)) return true;
-    final l = parseLen(s);
-    return l != null && l.viewport;
-  }
-
-  /// Whether [node] declares any fluid, viewport-relative, or percentage
-  /// horizontal padding/margin/border-width/column-gap edge.
-  static bool _hasFluidOrPercentHorizEdge(Node node, {bool checkColGap = false}) {
-    for (final prop in const ['padding-left', 'padding-right', 'margin-left', 'margin-right']) {
-      final raw = node[prop];
-      if (raw == null) continue;
-      final s = raw.trim().toLowerCase();
-      if (s.isEmpty || s == '0' || s == '0px' || s == 'normal') continue;
-      if (prop.startsWith('margin-') && s == 'auto') continue;
-      if (_isFluidOrMathLen(s) || s.contains('%')) return true;
-      final l = parseLen(s);
-      if (l == null || !l.isPx) return true;
-    }
-    for (final prop in const ['border-left-width', 'border-right-width']) {
-      final raw = node[prop];
-      if (raw != null && (_isFluidOrMathLen(raw) || raw.contains('%'))) return true;
-    }
-    if (checkColGap) {
-      final raw = node['column-gap'];
-      if (raw != null) {
-        final s = raw.trim().toLowerCase();
-        if (s.isNotEmpty && s != '0' && s != '0px' && s != 'normal') {
-          if (_isFluidOrMathLen(s) || s.contains('%')) return true;
-          final l = parseLen(s);
-          if (l == null || !l.isPx) return true;
-        }
-      }
-    }
-    return false;
-  }
-
-  /// Whether [node] declares any fluid, viewport-relative, or percentage
-  /// padding/margin/gap/border edge that cannot be statically bounded to a px floor.
-  static bool _hasFluidOrPercentEdge(Node node) {
-    if (_hasFluidOrPercentHorizEdge(node, checkColGap: true)) return true;
-    for (final prop in const ['padding-top', 'padding-bottom', 'margin-top', 'margin-bottom', 'row-gap']) {
-      final raw = node[prop];
-      if (raw == null) continue;
-      final s = raw.trim().toLowerCase();
-      if (s.isEmpty || s == '0' || s == '0px' || s == 'normal') continue;
-      if (prop.startsWith('margin-') && s == 'auto') continue;
-      if (_isFluidOrMathLen(s) || s.contains('%')) return true;
-      final l = parseLen(s);
-      if (l == null || !l.isPx) return true;
-    }
-    for (final prop in const ['border-top-width', 'border-bottom-width']) {
-      final raw = node[prop];
-      if (raw != null && (_isFluidOrMathLen(raw) || raw.contains('%'))) return true;
-    }
-    return false;
-  }
-
-  /// Whether [node]'s effective typography (`font-size`, `line-height`,
-  /// `letter-spacing`, `word-spacing`, `text-indent`) uses a fluid, viewport,
-  /// or CSS math expression anywhere along its inheritance chain.
-  bool _hasFluidTextStyle(Node node) {
-    final t = node.text ?? _inheritedText(node);
-    if (_fluidFontSize(node, t) != null) return true;
-    final rootFsFluid = _isFluidOrMathLen(page.root['font-size']);
-    for (final prop in const ['font-size', 'line-height', 'letter-spacing', 'word-spacing', 'text-indent']) {
-      final tv = t[prop];
-      if (_isFluidOrMathLen(tv)) return true;
-      if (rootFsFluid && tv != null && tv.toLowerCase().contains('rem')) return true;
-      for (Node? cur = node; cur != null; cur = cur.parent) {
-        final raw = cur[prop];
-        if (raw == null) continue;
-        if (_isFluidOrMathLen(raw)) return true;
-        if (rootFsFluid && raw.toLowerCase().contains('rem')) return true;
-        // Stop walking only when an absolute static `px` value overrides
-        // inherited typography; relative (`em`, `%`, unitless) values can
-        // still scale with a fluid ancestor `font-size`.
-        if (px(raw) != null) break;
-      }
-    }
-    return false;
-  }
-
-  static double? _parseTextSpacingPx(String? raw, double fs) {
-    if (raw == null) return 0.0;
-    final s = raw.trim().toLowerCase();
-    if (s.isEmpty || s == 'normal' || s == '0' || s == '0px') return 0.0;
-    final p = px(s);
-    if (p != null) return p;
-    if (s.endsWith('em') && !s.endsWith('rem')) {
-      final v = double.tryParse(s.substring(0, s.length - 2).trim());
-      if (v != null && v.isFinite) return v * fs;
-    }
-    return null;
-  }
-
-  /// Greedy word-wrap height estimate for [raw] text inside [innerW].
-  /// Counts preserved hard line breaks (`white-space: pre`/`pre-wrap`/`pre-line`/
-  /// `break-spaces` and `<br>` when [forceHardBreaks] is true) even when soft
-  /// wrapping is disabled, and includes positive `letter-spacing`, `word-spacing`,
-  /// and `text-indent`. When [worstCase] is true, scales glyph advance and line
-  /// height by `1.5x` (`1.0em` Ahem/worst-case glyphs) so auto-margin columns
-  /// and single-child `Align` containers cannot overflow under `TextScaler.linear(1.5)`
-  /// or Ahem widget tests. Returns `null` if spacing/width cannot be safely resolved.
-  double? _estWrappedTextHeight(
-    String raw,
-    Map<String, String> st,
-    double innerW, {
-    required bool unbreakable,
-    required bool worstCase,
-    bool forceHardBreaks = false,
-    double? overrideFs,
-    double? overrideLh,
-  }) {
-    final fs = overrideFs ?? px(st['font-size']) ?? 14.0;
-    final lh = overrideLh ?? _lineHeightPx(st);
-    final scale = worstCase ? 1.5 : 1.0;
-    final ws = (st['white-space'] ?? 'normal').trim().toLowerCase();
-    final preservesNewlines = forceHardBreaks || const {'pre', 'pre-wrap', 'pre-line', 'break-spaces'}.contains(ws);
-    final preservesSpaces = ws == 'pre' || ws == 'pre-wrap' || ws == 'break-spaces';
-
-    final lsRaw = _parseTextSpacingPx(st['letter-spacing'], fs);
-    final wsRaw = _parseTextSpacingPx(st['word-spacing'], fs);
-    final indentRaw = _parseTextSpacingPx(st['text-indent'], fs);
-    if (worstCase && (lsRaw == null || wsRaw == null || indentRaw == null)) return null;
-    final addLs = math.max(0.0, lsRaw ?? 0.0);
-    final addWs = math.max(0.0, wsRaw ?? 0.0);
-    final indentPx = math.max(0.0, indentRaw ?? 0.0);
-
-    final List<String> hardSegments;
-    if (preservesNewlines) {
-      hardSegments = raw.split(RegExp(r'\r\n|\r|\n|\u2028|\u2029'));
-    } else if (raw.contains('\u2028') || raw.contains('\u2029')) {
-      hardSegments = [for (final s in raw.split(RegExp(r'[\u2028\u2029]'))) s.replaceAll(RegExp(r'[\r\n]+'), ' ').trim()];
-    } else {
-      hardSegments = [raw.replaceAll(RegExp(r'[\r\n]+'), ' ').trim()];
-    }
-
-    if (unbreakable) {
-      return math.max(1, hardSegments.length) * lh * scale;
-    }
-
-    final charW = (worstCase ? fs * 1.5 : fs * 0.56) + addLs;
-    final spaceW = charW + addWs;
-    final maxW = worstCase ? innerW : math.max(80.0, innerW);
-    if (maxW <= 0.5) return null;
-
-    var totalLines = 0;
-    for (var sIdx = 0; sIdx < hardSegments.length; sIdx++) {
-      final seg = preservesSpaces ? hardSegments[sIdx] : hardSegments[sIdx].trim();
-      if (seg.isEmpty) {
-        totalLines += 1;
-        continue;
-      }
-      var lines = 1;
-      var lineW = sIdx == 0 ? indentPx : 0.0;
-      if (lineW > maxW) {
-        final extra = (lineW / maxW).ceil() - 1;
-        lines += extra;
-        lineW = lineW - extra * maxW;
-      }
-      if (preservesSpaces) {
-        for (final m in RegExp(r'\S+|[ \t]+').allMatches(seg)) {
-          final tok = m[0]!;
-          final isSp = tok.codeUnitAt(0) == 0x20 || tok.codeUnitAt(0) == 0x09;
-          final tokW = tok.runes.length * (isSp ? spaceW : charW);
-          if (lineW == 0.0 || lineW + tokW <= maxW) {
-            lineW += tokW;
-            if (lineW > maxW) {
-              final extra = (lineW / maxW).ceil() - 1;
-              lines += extra;
-              lineW = lineW - extra * maxW;
-            }
-          } else {
-            lines++;
-            if (tokW > maxW) {
-              final extra = (tokW / maxW).ceil() - 1;
-              lines += extra;
-              lineW = tokW - extra * maxW;
-            } else {
-              lineW = tokW;
-            }
-          }
-        }
-      } else {
-        for (final word in seg.split(RegExp(r'[ \t]+'))) {
-          if (word.isEmpty) continue;
-          final wordW = word.runes.length * charW;
-          if (lineW == 0.0) {
-            if (wordW > maxW) {
-              final extra = (wordW / maxW).ceil() - 1;
-              lines += extra;
-              lineW = wordW - extra * maxW;
-            } else {
-              lineW = wordW;
-            }
-          } else if (lineW + spaceW + wordW <= maxW) {
-            lineW += spaceW + wordW;
-          } else {
-            lines++;
-            if (wordW > maxW) {
-              final extra = (wordW / maxW).ceil() - 1;
-              lines += extra;
-              lineW = wordW - extra * maxW;
-            } else {
-              lineW = wordW;
-            }
-          }
-        }
-      }
-      totalLines += lines;
-    }
-    return math.max(1, totalLines) * lh * scale;
-  }
-
   /// Conservative upper-bound height estimate for [k] when checking whether a
   /// fixed-height flex column fits inside its definite height without overflow.
-  double? _estColumnItemHeight(Node k, {int depth = 0, double availW = 340.0, bool worstCaseText = false}) {
+  double? _estColumnItemHeight(Node k, {int depth = 0, double availW = 340.0}) {
     if (depth > 10) return null;
-    if (worstCaseText && _hasFluidOrPercentEdge(k)) return null;
-    final wm = (k['writing-mode'] ?? 'horizontal-tb').trim().toLowerCase();
-    if (worstCaseText && wm != 'horizontal-tb') return null;
-    if (worstCaseText && (k['column-count'] != null && k['column-count'] != 'auto')) return null;
     final ch = _bb(k, 'height', horizontal: false);
-    final kmh = _bb(k, 'min-height', horizontal: false);
-    if (kmh != null && !kmh.isAuto && !kmh.isZero && !kmh.isPx) return null;
-    final minHPx = kmh != null && kmh.isPx ? kmh.px : 0.0;
-    if (ch != null && ch.isPx) return math.max(ch.px, minHPx);
+    if (ch != null && ch.isPx) return ch.px;
     if (ch != null && !ch.isAuto) return null;
-    if (worstCaseText && _hasControlLine(k)) return null;
     final boxAr = Emitter._aspectRatio(k['aspect-ratio'])?.$2;
     if (boxAr != null && boxAr > 0 && k.tag != 'img' && k.tag != 'svg') {
       final kw = _bb(k, 'width', horizontal: true);
       final wPx = kw != null && kw.isPx ? kw.px : availW;
-      if (wPx > 0) return math.max(wPx / boxAr, minHPx);
+      if (wPx > 0) return wPx / boxAr;
     }
     if (k.tag == 'svg') {
       final sh = _svgSize(k).$2;
-      return sh > 0 ? math.max(sh + (_padding(k) + _border(k)).v, minHPx) : null;
+      return sh > 0 ? sh + (_padding(k) + _border(k)).v : null;
     }
     if (k.tag == 'img') {
       final kw = _bb(k, 'width', horizontal: true);
       final ar = Emitter._aspectRatio(k['aspect-ratio'])?.$2 ?? _natural[k]?.$3;
       if (kw != null && kw.isPx && ar != null && ar > 0) {
-        return math.max(kw.px / ar + (_padding(k) + _border(k)).v, minHPx);
+        return kw.px / ar + (_padding(k) + _border(k)).v;
       }
       return null;
     }
-    final double innerW;
-    if (worstCaseText) {
-      final resolved = _resolvedInnerW(k, parentAvailW: availW);
-      if (resolved == null) return null;
-      innerW = resolved;
-    } else {
-      final kw = _bb(k, 'width', horizontal: true);
-      final kMaxW = _bb(k, 'max-width', horizontal: true);
-      var boxW = kw != null && kw.isPx ? kw.px : availW;
-      if (kMaxW != null && kMaxW.isPx) boxW = math.min(boxW, kMaxW.px);
-      innerW = math.max(80.0, boxW - (_padding(k) + _border(k)).h);
-    }
+    final kw = _bb(k, 'width', horizontal: true);
+    final boxW = kw != null && kw.isPx ? kw.px : availW;
+    final innerW = math.max(120.0, boxW - (_padding(k) + _border(k)).h);
     final th = _textHigh(k);
     if (th != null) {
-      if (worstCaseText && _hasFluidTextStyle(k)) return null;
-      final txt = Emitter._textOf(k);
+      final txt = Emitter._textOf(k).trim();
+      if (_unbreakable(k) || txt.length <= 24) return th;
       final t = k.text ?? _inheritedText(k);
-      final frameV = (_padding(k) + _border(k)).v;
-      final hText = _estWrappedTextHeight(txt, t, innerW, unbreakable: _unbreakable(k), worstCase: worstCaseText);
-      if (hText == null) return null;
-      return math.max(hText + frameV, minHPx);
+      final fs = px(t['font-size']) ?? 14;
+      final lh = _lineHeightPx(t);
+      final lines = ((txt.length * fs * 0.56) / innerW).ceil().clamp(1, 24);
+      return lines * lh + (_padding(k) + _border(k)).v;
     }
     final d = _display(k);
     final frameV = (_padding(k) + _border(k)).v;
     final flowKids = [
       for (final c in _inFlow(k))
-        if (c is Node || (c as Run).text.trim().isNotEmpty || (c.text.contains('\n'))) c,
+        if (c is Node || (c as Run).text.trim().isNotEmpty) c,
     ];
-    if (flowKids.isEmpty) return math.max(frameV, minHPx);
-    // Inline-only block (e.g. `<p>About <span>$264</span> free until payday.</p>`
-    // or multi-line `pre` / `<br>`): all children share one inline formatting context.
-    if (flowKids.every(
-      (c) => c is Run || (c as Node).tag == 'br' || (_display(c) == 'inline' && _inFlow(c).every((gc) => gc is Run || (gc as Node).tag == 'br')),
-    )) {
-      if (worstCaseText && _hasFluidTextStyle(k)) return null;
-      final buf = StringBuffer();
-      var hasBr = false;
-      void collect(Kid c) {
-        if (c is Run) {
-          buf.write(c.text);
-        } else {
-          final cn = c as Node;
-          if (cn.tag == 'br') {
-            hasBr = true;
-            buf.write('\n');
-          } else {
-            for (final gc in _inFlow(cn)) {
-              collect(gc);
-            }
-          }
-        }
-      }
-      for (final c in flowKids) {
-        collect(c);
-      }
+    if (flowKids.isEmpty) return frameV;
+    // Inline-only block (e.g. `<p>About <span>$264</span> free until payday.</p>`):
+    // all children share one inline formatting context rather than stacking vertically.
+    if (flowKids.every((c) => c is Run || (_display(c as Node) == 'inline' && _inFlow(c).every((gc) => gc is Run)))) {
+      final txt = Emitter._textOf(k).trim();
       final t = k.text ?? _inheritedText(k);
       var fs = px(t['font-size']) ?? 14;
       var lh = _lineHeightPx(t);
-      var mergedStyle = t;
       for (final c in flowKids) {
-        if (c is Node && c.tag != 'br') {
-          if (worstCaseText && (_hasFluidTextStyle(c) || _hasFluidOrPercentEdge(c))) return null;
+        if (c is Node) {
           final ct = c.text ?? _inheritedText(c);
           fs = math.max(fs, px(ct['font-size']) ?? fs);
           lh = math.max(lh, _lineHeightPx(ct));
-          for (final prop in const ['letter-spacing', 'word-spacing']) {
-            final cv = ct[prop];
-            if (cv != null && cv != 'normal') {
-              final curPx = _parseTextSpacingPx(mergedStyle[prop], fs);
-              final childPx = _parseTextSpacingPx(cv, fs);
-              if (childPx == null || (curPx != null && childPx > curPx)) {
-                mergedStyle = {...mergedStyle, prop: cv};
-              }
-            }
-          }
         }
       }
-      final hText = _estWrappedTextHeight(
-        buf.toString(),
-        mergedStyle,
-        innerW,
-        unbreakable: _unbreakable(k),
-        worstCase: worstCaseText,
-        forceHardBreaks: hasBr,
-        overrideFs: fs,
-        overrideLh: lh,
-      );
-      if (hText == null) return null;
-      return math.max(hText + frameV, minHPx);
+      if (_unbreakable(k) || txt.length <= 24) return lh + frameV;
+      final lines = ((txt.length * fs * 0.56) / innerW).ceil().clamp(1, 24);
+      return lines * lh + frameV;
     }
-    double? estRunH(Node host, String raw, double w) {
-      if (worstCaseText && _hasFluidTextStyle(host)) return null;
+    double estRunH(Node host, String raw, double w) {
+      final txt = raw.trim();
       final t = host.text ?? _inheritedText(host);
-      return _estWrappedTextHeight(raw, t, w, unbreakable: _unbreakable(host), worstCase: worstCaseText);
-    }
-
-    bool allFixedPxChildHeights() {
-      for (final c in flowKids) {
-        if (c is! Node) return false;
-        if (_hasFluidOrPercentEdge(c)) return false;
-        final cH = _bb(c, 'height', horizontal: false);
-        if (cH == null || !cH.isPx) return false;
-        final cMh = _bb(c, 'min-height', horizontal: false);
-        if (cMh != null && !cMh.isAuto && !cMh.isZero && !cMh.isPx) return false;
-      }
-      return true;
+      final lh = _lineHeightPx(t);
+      if (_unbreakable(host) || txt.length <= 24) return lh;
+      final fs = px(t['font-size']) ?? 14;
+      final lines = ((txt.length * fs * 0.56) / math.max(120.0, w)).ceil().clamp(1, 24);
+      return lines * lh;
     }
 
     if ((d == 'flex' || d == 'inline-flex') && !(k['flex-direction'] ?? 'row').startsWith('column')) {
       if ((k['flex-wrap'] ?? 'nowrap') != 'nowrap') return null;
-      // Under worstCaseText, never assume equal slot widths across >1 horizontal
-      // flex siblings (e.g. `flex: 1` vs `flex: 6`); require fixed px heights or bail out.
-      if (worstCaseText && flowKids.length > 1 && !allFixedPxChildHeights()) return null;
-      if (worstCaseText && flowKids.length == 1 && flowKids.single is Node) {
-        final fb = parseLen((flowKids.single as Node)['flex-basis']);
-        if (fb != null && !fb.isAuto) return null;
-      }
       var maxH = 0.0;
       var fixedSibW = _gap(k['column-gap']) * math.max(0, flowKids.length - 1);
       var flexCount = 0;
@@ -2050,50 +1713,39 @@ extension _Flow on Emitter {
         }
         flexCount++;
       }
-      final slotW = math.max(worstCaseText ? 1.0 : 80.0, (innerW - fixedSibW) / math.max(1, flexCount));
+      final slotW = math.max(120.0, (innerW - fixedSibW) / math.max(1, flexCount));
       for (final c in flowKids) {
         if (c is Run) {
-          final rh = estRunH(k, c.text, slotW);
-          if (rh == null) return null;
-          maxH = math.max(maxH, rh);
+          maxH = math.max(maxH, estRunH(k, c.text, slotW));
         } else {
           final cn = c as Node;
-          final h = _estColumnItemHeight(cn, depth: depth + 1, availW: slotW, worstCaseText: worstCaseText);
+          final h = _estColumnItemHeight(cn, depth: depth + 1, availW: slotW);
           if (h == null) return null;
           maxH = math.max(maxH, h + _pxOf(cn, 'margin-top') + _pxOf(cn, 'margin-bottom'));
         }
       }
-      return math.max(maxH + frameV, minHPx);
+      return maxH + frameV;
     }
     if (d == 'grid' || d == 'inline-grid') {
-      final gtc = (k['grid-template-columns'] ?? 'none').trim().toLowerCase();
       final tracks = _Grid._plainGridTracks(k['grid-template-columns'], allowSingle: true);
       final cols = tracks?.length ?? 1;
-      // Under worstCaseText, never assume equal track widths on multi-column,
-      // fixed-track, or complex CSS Grids (e.g. `50px 1fr`, `minmax(...)`);
-      // require fixed px heights or bail out.
-      final hasNonSingleFrTrack =
-          cols > 1 || (tracks == null && gtc != 'none') || (tracks != null && tracks.any((t) => t.kind != 'fr'));
-      if (worstCaseText && (hasNonSingleFrTrack || flowKids.length > 1) && !allFixedPxChildHeights()) {
-        return null;
-      }
       if (flowKids.every((c) => c is Node && (c['grid-row-start'] ?? 'auto') == 'auto' && (c['grid-column-start'] ?? 'auto') == 'auto')) {
         final rowGap = _gap(k['row-gap']);
-        final slotW = math.max(worstCaseText ? 1.0 : 80.0, (innerW - _gap(k['column-gap']) * math.max(0, cols - 1)) / cols);
+        final slotW = math.max(120.0, (innerW - _gap(k['column-gap']) * math.max(0, cols - 1)) / cols);
         var sumH = 0.0;
         var rowCount = 0;
         for (var i = 0; i < flowKids.length; i += cols) {
           var rowMax = 0.0;
           for (var j = i; j < math.min(flowKids.length, i + cols); j++) {
             final cn = flowKids[j] as Node;
-            final h = _estColumnItemHeight(cn, depth: depth + 1, availW: slotW, worstCaseText: worstCaseText);
+            final h = _estColumnItemHeight(cn, depth: depth + 1, availW: slotW);
             if (h == null) return null;
             rowMax = math.max(rowMax, h + _pxOf(cn, 'margin-top') + _pxOf(cn, 'margin-bottom'));
           }
           sumH += rowMax;
           rowCount++;
         }
-        return math.max(sumH + rowGap * math.max(0, rowCount - 1) + frameV, minHPx);
+        return sumH + rowGap * math.max(0, rowCount - 1) + frameV;
       }
     }
     if (const {'block', 'flow-root', 'list-item', 'inline-block'}.contains(d) || _columnFlex(k)) {
@@ -2103,86 +1755,62 @@ extension _Flow on Emitter {
       var sumH = rowGap * math.max(0, flowKids.length - 1);
       for (final c in flowKids) {
         if (c is Run) {
-          final rh = estRunH(k, c.text, innerW);
-          if (rh == null) return null;
-          sumH += rh;
+          sumH += estRunH(k, c.text, innerW);
         } else {
           final cn = c as Node;
-          final childW = math.max(worstCaseText ? 0.0 : 80.0, innerW - _pxOf(cn, 'margin-left') - _pxOf(cn, 'margin-right'));
-          final h = _estColumnItemHeight(cn, depth: depth + 1, availW: childW, worstCaseText: worstCaseText);
+          final childW = math.max(120.0, innerW - _pxOf(cn, 'margin-left') - _pxOf(cn, 'margin-right'));
+          final h = _estColumnItemHeight(cn, depth: depth + 1, availW: childW);
           if (h == null) return null;
           sumH += h + _pxOf(cn, 'margin-top') + _pxOf(cn, 'margin-bottom');
         }
       }
-      return math.max(sumH + frameV, minHPx);
+      return sumH + frameV;
     }
     return null;
   }
 
   /// Conservative check that every item in a fixed-height flex column fits
   /// within the container's inner height so `Column` cannot overflow.
-  bool _fixedColumnFits(
-    Node n,
-    List<Kid> kids,
-    double gap, {
-    double? fallbackMinH,
-    bool skipGrowing = false,
-    bool worstCaseText = false,
-  }) {
-    if (worstCaseText && _hasFluidOrPercentEdge(n)) return false;
+  bool _fixedColumnFits(Node n, List<Kid> kids, double gap, {double? fallbackMinH, bool skipGrowing = false}) {
     final boxH = _bb(n, 'height', horizontal: false);
-    final rawMaxH = parseLen(n['max-height']);
-    final boxMaxH = _bb(n, 'max-height', horizontal: false);
-    double totalH;
-    // Only accept pure static px heights (never assume a viewport-height floor
-    // such as 667px for `25vh` / `100vh`), and clamp by `max-height` when present.
+    final double totalH;
     if (boxH != null && boxH.isPx) {
       totalH = boxH.px;
+    } else if (boxH != null && boxH.isFixed && boxH.viewport && boxH.vh > 0 && boxH.vw == 0) {
+      // Conservative mobile viewport height so `height: 100vh` app shells with
+      // growing content keep native `Column`.
+      totalH = boxH.px + boxH.vh * 667.0;
     } else if (fallbackMinH != null && fallbackMinH > 0) {
       totalH = fallbackMinH;
     } else {
       return false;
     }
-    if (rawMaxH != null && !rawMaxH.isAuto && rawMaxH.keyword != 'none') {
-      if (boxMaxH != null && boxMaxH.isPx) {
-        totalH = math.min(totalH, boxMaxH.px);
-      } else {
-        return false;
-      }
-    }
     final roomH = totalH - (_padding(n) + _border(n)).v;
-    final double innerW;
-    if (worstCaseText) {
-      final resolved = _resolvedInnerW(n, rootCap: 320.0);
-      if (resolved == null) return false;
-      innerW = resolved;
-    } else {
-      final boxW = _bb(n, 'width', horizontal: true);
-      final boxMaxW = _bb(n, 'max-width', horizontal: true);
-      var outerW = boxW != null && boxW.isPx ? boxW.px : 360.0;
-      if (boxMaxW != null && boxMaxW.isPx) outerW = math.min(outerW, boxMaxW.px);
-      innerW = math.max(80.0, outerW - (_padding(n) + _border(n)).h);
-    }
+    final boxW = _bb(n, 'width', horizontal: true);
+    final innerW = math.max(160.0, (boxW != null && boxW.isPx ? boxW.px : 360.0) - (_padding(n) + _border(n)).h);
     var estH = gap * (kids.length - 1);
     var allExplicitPx = true;
     for (final k in kids) {
       if (k is Run) {
-        if (worstCaseText && _hasFluidTextStyle(n)) return false;
         final t = n.text ?? _inheritedText(n);
+        final txt = k.text.trim();
+        final lh = _lineHeightPx(t);
         allExplicitPx = false;
-        final rh = _estWrappedTextHeight(k.text, t, innerW, unbreakable: _unbreakable(n), worstCase: worstCaseText);
-        if (rh == null) return false;
-        estH += rh;
+        if (_unbreakable(n) || txt.length <= 24) {
+          estH += lh;
+        } else {
+          final fs = px(t['font-size']) ?? 14;
+          final lines = ((txt.length * fs * 0.56) / innerW).ceil().clamp(1, 24);
+          estH += lines * lh;
+        }
         continue;
       }
       final kn = k as Node;
-      if (worstCaseText && _hasFluidOrPercentEdge(kn)) return false;
       if (skipGrowing && (_num(kn['flex-grow']) ?? 0) > 0) {
         // A flex-grow spacer or zero-min-height growing item shrinks to 0 when
         // non-growing siblings fill the fixed height; a non-zero min-height or
         // unshrinkable growing item still contributes its minimum height.
         final mh = _bb(kn, 'min-height', horizontal: false);
-        if (mh != null && !mh.isAuto && !mh.isZero && !mh.isPx) return false;
         if (mh != null && mh.isPx) estH += mh.px;
         estH += _pxOf(kn, 'margin-top') + _pxOf(kn, 'margin-bottom');
         continue;
@@ -2190,14 +1818,17 @@ extension _Flow on Emitter {
       final ch = _bb(kn, 'height', horizontal: false);
       final double? hPx;
       if (ch != null && ch.isPx) {
-        final mh = _bb(kn, 'min-height', horizontal: false);
-        if (mh != null && !mh.isAuto && !mh.isZero && !mh.isPx) return false;
-        hPx = math.max(ch.px, mh != null && mh.isPx ? mh.px : 0.0);
-        if ((hPx - hPx.roundToDouble()).abs() > 1e-4) allExplicitPx = false;
+        hPx = ch.px;
+        if ((ch.px - ch.px.roundToDouble()).abs() > 1e-4) allExplicitPx = false;
+      } else if (_textHigh(kn) case final th? when _unbreakable(kn)) {
+        // Text height is computed at runtime in float32 by Skia/LineBox and can
+        // exceed CSS double height by ~1e-5 px, overflowing a tight Column.
+        allExplicitPx = false;
+        hPx = th;
       } else {
         allExplicitPx = false;
-        final childW = math.max(worstCaseText ? 0.0 : 80.0, innerW - _pxOf(kn, 'margin-left') - _pxOf(kn, 'margin-right'));
-        hPx = _estColumnItemHeight(kn, availW: childW, worstCaseText: worstCaseText);
+        final childW = math.max(120.0, innerW - _pxOf(kn, 'margin-left') - _pxOf(kn, 'margin-right'));
+        hPx = _estColumnItemHeight(kn, availW: childW);
       }
       if (hPx == null) return false;
       estH += hPx + _pxOf(kn, 'margin-top') + _pxOf(kn, 'margin-bottom');

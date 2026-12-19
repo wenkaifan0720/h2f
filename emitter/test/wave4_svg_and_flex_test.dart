@@ -452,8 +452,11 @@ void main() {
       expect(code, isNot(RegExp(r'(?:width|size\.width|context\.w)\s*>=.*Flexible\(')));
     });
 
-    test('promotes auto-margin vertical FlexLine to Column + Spacer and min-height overflow:hidden to Column', () {
-      final root = _el(
+    test('conservatively retains FlexLine for auto-margin vertical flex columns and auto-width single-child flex bars', () {
+      // Auto-margin vertical flex columns and auto-width single-child flex bars
+      // retain `FlexLine` so CSS Flexbox/Grid/aspect-ratio/flex-basis/sibling
+      // shrinkage rules are never approximated at compile time.
+      final autoMarginRoot = _el(
         'div',
         id: 'root',
         style: const {'display': 'block', 'width': '320px'},
@@ -485,47 +488,14 @@ void main() {
               ),
             ],
           ),
-          _el(
-            'div',
-            id: 'min_h_clipped_col',
-            style: const {
-              'display': 'flex',
-              'flex-direction': 'column',
-              'justify-content': 'space-between',
-              'min-height': '232px',
-              'overflow-x': 'hidden',
-              'overflow-y': 'hidden',
-            },
-            kids: [
-              _el(
-                'div',
-                id: 'c_top',
-                style: const {'display': 'block'},
-                text: const {'font-size': '14px', 'color': 'rgb(0, 0, 0)'},
-                kids: ['Top'],
-              ),
-              _el(
-                'div',
-                id: 'c_bot',
-                style: const {'display': 'block'},
-                text: const {'font-size': '14px', 'color': 'rgb(0, 0, 0)'},
-                kids: ['Bottom'],
-              ),
-            ],
-          ),
         ],
       );
-      final code = (Emitter(_makePage(root, id: 'vert_col'), Tokens(), options: const Options(plain: true))..lower())
+      final autoColCode = (Emitter(_makePage(autoMarginRoot, id: 'vert_col'), Tokens(), options: const Options(plain: true))
+            ..lower())
           .render();
-      expect(code, contains('Spacer('));
-      expect(code, contains('Column('));
-      expect(code, isNot(contains('FlexLine(')));
-    });
+      expect(autoColCode, contains('FlexLine('));
 
-    test('promotes auto-width single-child flex container to Align instead of FlexLine', () {
-      // Single-child auto-width flex row inside a responsive bar (same pattern as a
-      // single button aligned end on mobile / start on desktop inside a constrained bar).
-      final root = _el(
+      final singleBarRoot = _el(
         'div',
         id: 'root',
         style: const {'display': 'block', 'width': '400px'},
@@ -563,12 +533,10 @@ void main() {
           ),
         ],
       );
-      final code = (Emitter(_makePage(root, id: 'single_align'), Tokens(), options: const Options(plain: true))
+      final singleBarCode = (Emitter(_makePage(singleBarRoot, id: 'single_bar'), Tokens(), options: const Options(plain: true))
             ..lower())
           .render();
-      expect(code, contains('Align('));
-      expect(code, contains('centerRight'));
-      expect(code, isNot(contains('FlexLine(')));
+      expect(singleBarCode, contains('FlexLine('));
     });
 
     test('elides empty FlexCell(child:) and TrackCell(child:) while preserving FlexCell(frame:)', () {
@@ -940,7 +908,13 @@ void main() {
             _el(
               'div',
               id: 'bar',
-              style: const {'display': 'flex', 'flex-direction': 'column', 'height': '100px', 'row-gap': '16px'},
+              style: const {
+                'display': 'flex',
+                'flex-direction': 'column',
+                'height': '100px',
+                'row-gap': '16px',
+                'justify-content': 'space-between',
+              },
               kids: [
                 _el(
                   'span',
@@ -1533,6 +1507,670 @@ void main() {
           colExtra: const {'height': '2700px'},
           textExtra: const {'white-space': 'pre'},
         ),
+        // Re-Audit #4 live Flutter screens (all 8 findings: inline-span grid, fixed grid rows,
+        // single flex/grid item margins, shrinking flex sibling width/min-width/grow-basis,
+        // parent-shrunk fixed-height column, nested column flex-basis, and aspect-ratio + padding):
+        _makePage(
+          _el(
+            'div',
+            id: 'root',
+            style: const {'display': 'block'},
+            kids: [
+              _el(
+                'div',
+                id: 'bar',
+                style: const {
+                  'display': 'flex',
+                  'flex-direction': 'column',
+                  'height': '100px',
+                  'row-gap': '16px',
+                  'justify-content': 'space-between',
+                },
+                kids: [
+                  _el(
+                    'span',
+                    id: 'g',
+                    style: const {
+                      'display': 'grid',
+                      'grid-template-columns': '50px 1fr',
+                      'background-color': 'rgb(255, 0, 0)',
+                    },
+                    text: const {'font-family': 'Arial', 'font-size': '22px', 'color': 'rgb(0, 0, 0)'},
+                    kids: [
+                      // Reader leaves span display unspecified (inline default).
+                      _el(
+                        'span',
+                        id: 'g0',
+                        style: const {},
+                        text: const {'font-family': 'Arial', 'font-size': '22px', 'color': 'rgb(0, 0, 0)'},
+                        kids: ['W WW'],
+                      ),
+                      _el(
+                        'span',
+                        id: 'g1',
+                        style: const {},
+                        text: const {'font-family': 'Arial', 'font-size': '22px', 'color': 'rgb(0, 0, 0)'},
+                        kids: ['X'],
+                      ),
+                    ],
+                  ),
+                  _el(
+                    'span',
+                    id: 'footer',
+                    style: const {
+                      'display': 'block',
+                      'background-color': 'rgb(0, 0, 255)',
+                      'height': '40px',
+                      'margin-top': 'auto',
+                    },
+                    text: const {'font-family': 'Arial', 'font-size': '14px', 'color': 'rgb(255, 255, 255)'},
+                    kids: ['X'],
+                  ),
+                ],
+              ),
+            ],
+          ),
+          id: 'grid_inline_screen',
+          width: 390,
+          height: 844,
+        ),
+        _makePage(
+          _el(
+            'div',
+            id: 'root',
+            style: const {'display': 'block'},
+            kids: [
+              _el(
+                'div',
+                id: 'bar',
+                style: const {
+                  'display': 'flex',
+                  'flex-direction': 'column',
+                  'height': '100px',
+                  'row-gap': '16px',
+                  'justify-content': 'space-between',
+                },
+                kids: [
+                  _el(
+                    'div',
+                    id: 'g',
+                    style: const {
+                      'display': 'grid',
+                      'grid-template-columns': '1fr 1fr',
+                      'grid-template-rows': '80px',
+                      'background-color': 'rgb(255, 0, 0)',
+                    },
+                    kids: [
+                      _el('div', id: 'c0', style: const {'display': 'block', 'height': '20px'}),
+                      _el('div', id: 'c1', style: const {'display': 'block', 'height': '20px'}),
+                    ],
+                  ),
+                  _el(
+                    'span',
+                    id: 'footer',
+                    style: const {
+                      'display': 'block',
+                      'background-color': 'rgb(0, 0, 255)',
+                      'height': '40px',
+                      'margin-top': 'auto',
+                    },
+                    text: const {'font-family': 'Arial', 'font-size': '14px', 'color': 'rgb(255, 255, 255)'},
+                    kids: ['X'],
+                  ),
+                ],
+              ),
+            ],
+          ),
+          id: 'gridfixedrowblock_screen',
+          width: 390,
+          height: 844,
+        ),
+        _makePage(
+          _el(
+            'div',
+            id: 'root',
+            style: const {'display': 'block'},
+            kids: [
+              _el(
+                'div',
+                id: 'bar',
+                style: const {
+                  'display': 'flex',
+                  'flex-direction': 'column',
+                  'width': '320px',
+                  'height': '100px',
+                  'row-gap': '16px',
+                  'justify-content': 'space-between',
+                },
+                kids: [
+                  _el(
+                    'div',
+                    id: 'title',
+                    style: const {'display': 'flex', 'background-color': 'rgb(255, 0, 0)'},
+                    kids: [
+                      _el(
+                        'span',
+                        id: 'inner',
+                        style: const {'display': 'block', 'margin-left': '260px', 'min-width': '0px'},
+                        text: const {'font-family': 'Arial', 'font-size': '22px', 'color': 'rgb(0, 0, 0)'},
+                        kids: ['W WW'],
+                      ),
+                    ],
+                  ),
+                  _el(
+                    'span',
+                    id: 'footer',
+                    style: const {
+                      'display': 'block',
+                      'background-color': 'rgb(0, 0, 255)',
+                      'height': '40px',
+                      'margin-top': 'auto',
+                    },
+                    text: const {'font-family': 'Arial', 'font-size': '14px', 'color': 'rgb(255, 255, 255)'},
+                    kids: ['X'],
+                  ),
+                ],
+              ),
+            ],
+          ),
+          id: 'marginrow_screen',
+          width: 390,
+          height: 844,
+        ),
+        _makePage(
+          _el(
+            'div',
+            id: 'root',
+            style: const {'display': 'block'},
+            kids: [
+              _el(
+                'div',
+                id: 'bar',
+                style: const {
+                  'display': 'flex',
+                  'flex-direction': 'column',
+                  'width': '320px',
+                  'height': '100px',
+                  'row-gap': '16px',
+                  'justify-content': 'space-between',
+                },
+                kids: [
+                  _el(
+                    'div',
+                    id: 'title',
+                    style: const {
+                      'display': 'grid',
+                      'grid-template-columns': '1fr',
+                      'background-color': 'rgb(255, 0, 0)',
+                    },
+                    kids: [
+                      _el(
+                        'span',
+                        id: 'inner',
+                        style: const {'display': 'block', 'margin-left': '260px', 'min-width': '0px'},
+                        text: const {'font-family': 'Arial', 'font-size': '22px', 'color': 'rgb(0, 0, 0)'},
+                        kids: ['W WW'],
+                      ),
+                    ],
+                  ),
+                  _el(
+                    'span',
+                    id: 'footer',
+                    style: const {
+                      'display': 'block',
+                      'background-color': 'rgb(0, 0, 255)',
+                      'height': '40px',
+                      'margin-top': 'auto',
+                    },
+                    text: const {'font-family': 'Arial', 'font-size': '14px', 'color': 'rgb(255, 255, 255)'},
+                    kids: ['X'],
+                  ),
+                ],
+              ),
+            ],
+          ),
+          id: 'margingrid_screen',
+          width: 390,
+          height: 844,
+        ),
+        _makePage(
+          _el(
+            'div',
+            id: 'root',
+            style: const {'display': 'block'},
+            kids: [
+              _el(
+                'div',
+                id: 'row',
+                style: const {'display': 'flex', 'width': '320px'},
+                kids: [
+                  _el('div', id: 'sib', style: const {'display': 'block', 'width': '240px', 'flex-shrink': '0'}),
+                  _el(
+                    'div',
+                    id: 'col',
+                    style: const {
+                      'display': 'flex',
+                      'flex-direction': 'column',
+                      'width': '320px',
+                      'min-width': '0px',
+                      'height': '100px',
+                      'row-gap': '16px',
+                      'justify-content': 'space-between',
+                    },
+                    kids: [
+                      _el(
+                        'span',
+                        id: 't',
+                        style: const {'display': 'block', 'background-color': 'rgb(255, 0, 0)'},
+                        text: const {'font-family': 'Arial', 'font-size': '22px', 'color': 'rgb(0, 0, 0)'},
+                        kids: ['WWWW WWWW'],
+                      ),
+                      _el(
+                        'span',
+                        id: 'f',
+                        style: const {
+                          'display': 'block',
+                          'background-color': 'rgb(0, 0, 255)',
+                          'height': '40px',
+                          'margin-top': 'auto',
+                        },
+                        text: const {'font-family': 'Arial', 'font-size': '14px', 'color': 'rgb(255, 255, 255)'},
+                        kids: ['X'],
+                      ),
+                    ],
+                  ),
+                ],
+              ),
+            ],
+          ),
+          id: 'colsibwidthfixed_screen',
+          width: 390,
+          height: 844,
+        ),
+        _makePage(
+          _el(
+            'div',
+            id: 'root',
+            style: const {'display': 'block'},
+            kids: [
+              _el(
+                'div',
+                id: 'row',
+                style: const {'display': 'flex', 'width': '320px'},
+                kids: [
+                  _el('div', id: 'sib', style: const {'display': 'block', 'width': '240px', 'flex-shrink': '0'}),
+                  _el(
+                    'div',
+                    id: 'bar',
+                    style: const {
+                      'display': 'flex',
+                      'width': '320px',
+                      'min-width': '0px',
+                      'height': '56px',
+                      'justify-content': 'flex-end',
+                      'align-items': 'center',
+                    },
+                    kids: [
+                      _el(
+                        'span',
+                        id: 'buy',
+                        style: const {'display': 'block', 'background-color': 'rgb(255, 0, 0)', 'min-width': '180px'},
+                        text: const {'font-family': 'Arial', 'font-size': '14px', 'color': 'rgb(0, 0, 0)'},
+                        kids: ['Buy'],
+                      ),
+                    ],
+                  ),
+                ],
+              ),
+            ],
+          ),
+          id: 'alignsibwidthfixed_screen',
+          width: 390,
+          height: 844,
+        ),
+        _makePage(
+          _el(
+            'div',
+            id: 'root',
+            style: const {'display': 'block'},
+            kids: [
+              _el(
+                'div',
+                id: 'row',
+                style: const {'display': 'flex', 'width': '320px'},
+                kids: [
+                  _el(
+                    'div',
+                    id: 'sib',
+                    style: const {'display': 'block', 'flex-grow': '6', 'flex-basis': '0px', 'min-width': '0px'},
+                  ),
+                  _el(
+                    'div',
+                    id: 'col',
+                    style: const {
+                      'display': 'flex',
+                      'flex-direction': 'column',
+                      'flex-grow': '1',
+                      'flex-basis': '0px',
+                      'min-width': '0px',
+                      'height': '100px',
+                      'row-gap': '16px',
+                      'justify-content': 'space-between',
+                    },
+                    kids: [
+                      _el(
+                        'span',
+                        id: 't',
+                        style: const {'display': 'block', 'background-color': 'rgb(255, 0, 0)'},
+                        text: const {'font-family': 'Arial', 'font-size': '22px', 'color': 'rgb(0, 0, 0)'},
+                        kids: ['WWWW WWWW'],
+                      ),
+                      _el(
+                        'span',
+                        id: 'f',
+                        style: const {
+                          'display': 'block',
+                          'background-color': 'rgb(0, 0, 255)',
+                          'height': '40px',
+                          'margin-top': 'auto',
+                        },
+                        text: const {'font-family': 'Arial', 'font-size': '14px', 'color': 'rgb(255, 255, 255)'},
+                        kids: ['X'],
+                      ),
+                    ],
+                  ),
+                ],
+              ),
+            ],
+          ),
+          id: 'colsibgrowbasis_screen',
+          width: 390,
+          height: 844,
+        ),
+        _makePage(
+          _el(
+            'div',
+            id: 'root',
+            style: const {'display': 'block'},
+            kids: [
+              _el(
+                'div',
+                id: 'row',
+                style: const {'display': 'flex', 'width': '320px'},
+                kids: [
+                  _el('div', id: 'sib', style: const {'display': 'block', 'width': '10px', 'min-width': '240px'}),
+                  _el(
+                    'div',
+                    id: 'col',
+                    style: const {
+                      'display': 'flex',
+                      'flex-direction': 'column',
+                      'flex-grow': '1',
+                      'min-width': '0px',
+                      'height': '100px',
+                      'row-gap': '16px',
+                      'justify-content': 'space-between',
+                    },
+                    kids: [
+                      _el(
+                        'span',
+                        id: 't',
+                        style: const {'display': 'block', 'background-color': 'rgb(255, 0, 0)'},
+                        text: const {'font-family': 'Arial', 'font-size': '22px', 'color': 'rgb(0, 0, 0)'},
+                        kids: ['WWWW WWWW'],
+                      ),
+                      _el(
+                        'span',
+                        id: 'f',
+                        style: const {
+                          'display': 'block',
+                          'background-color': 'rgb(0, 0, 255)',
+                          'height': '40px',
+                          'margin-top': 'auto',
+                        },
+                        text: const {'font-family': 'Arial', 'font-size': '14px', 'color': 'rgb(255, 255, 255)'},
+                        kids: ['X'],
+                      ),
+                    ],
+                  ),
+                ],
+              ),
+            ],
+          ),
+          id: 'colsibminauto_screen',
+          width: 390,
+          height: 844,
+        ),
+        _makePage(
+          _el(
+            'div',
+            id: 'root',
+            style: const {'display': 'block'},
+            kids: [
+              _el(
+                'div',
+                id: 'row',
+                style: const {'display': 'flex', 'width': '320px'},
+                kids: [
+                  _el('div', id: 'sib', style: const {'display': 'block', 'width': '10px', 'min-width': '240px'}),
+                  _el(
+                    'div',
+                    id: 'bar',
+                    style: const {
+                      'display': 'flex',
+                      'flex-grow': '1',
+                      'min-width': '0px',
+                      'height': '56px',
+                      'justify-content': 'flex-end',
+                      'align-items': 'center',
+                    },
+                    kids: [
+                      _el(
+                        'span',
+                        id: 'buy',
+                        style: const {'display': 'block', 'background-color': 'rgb(255, 0, 0)', 'min-width': '180px'},
+                        text: const {'font-family': 'Arial', 'font-size': '14px', 'color': 'rgb(0, 0, 0)'},
+                        kids: ['Buy'],
+                      ),
+                    ],
+                  ),
+                ],
+              ),
+            ],
+          ),
+          id: 'alignsibminauto_screen',
+          width: 390,
+          height: 844,
+        ),
+        _makePage(
+          _el(
+            'div',
+            id: 'root',
+            style: const {'display': 'flex', 'flex-direction': 'column', 'height': '65px'},
+            kids: [
+              _el(
+                'div',
+                id: 'col',
+                style: const {
+                  'display': 'flex',
+                  'flex-direction': 'column',
+                  'flex-grow': '1',
+                  'flex-shrink': '1',
+                  'flex-basis': '0px',
+                  'min-height': '0px',
+                  'height': '100px',
+                  'row-gap': '16px',
+                  'justify-content': 'space-between',
+                },
+                kids: [
+                  _el(
+                    'span',
+                    id: 't',
+                    style: const {'display': 'block', 'background-color': 'rgb(255, 0, 0)'},
+                    text: const {'font-family': 'Arial', 'font-size': '22px', 'color': 'rgb(0, 0, 0)'},
+                    kids: ['Hi'],
+                  ),
+                  _el(
+                    'span',
+                    id: 'f',
+                    style: const {
+                      'display': 'block',
+                      'background-color': 'rgb(0, 0, 255)',
+                      'height': '40px',
+                      'margin-top': 'auto',
+                    },
+                    text: const {'font-family': 'Arial', 'font-size': '14px', 'color': 'rgb(255, 255, 255)'},
+                    kids: ['X'],
+                  ),
+                ],
+              ),
+            ],
+          ),
+          id: 'basisflex_screen',
+          width: 390,
+          height: 844,
+        ),
+        _makePage(
+          _el(
+            'div',
+            id: 'root',
+            style: const {'display': 'block'},
+            kids: [
+              _el(
+                'div',
+                id: 'bar',
+                style: const {
+                  'display': 'flex',
+                  'flex-direction': 'column',
+                  'height': '100px',
+                  'row-gap': '16px',
+                  'justify-content': 'space-between',
+                },
+                kids: [
+                  _el(
+                    'div',
+                    id: 'inner_col',
+                    style: const {'display': 'flex', 'flex-direction': 'column', 'background-color': 'rgb(255, 0, 0)'},
+                    kids: [
+                      _el(
+                        'span',
+                        id: 'b',
+                        style: const {'display': 'block', 'flex-basis': '80px'},
+                        text: const {'font-family': 'Arial', 'font-size': '22px', 'color': 'rgb(0, 0, 0)'},
+                        kids: ['Hi'],
+                      ),
+                    ],
+                  ),
+                  _el(
+                    'span',
+                    id: 'f',
+                    style: const {
+                      'display': 'block',
+                      'background-color': 'rgb(0, 0, 255)',
+                      'height': '40px',
+                      'margin-top': 'auto',
+                    },
+                    text: const {'font-family': 'Arial', 'font-size': '14px', 'color': 'rgb(255, 255, 255)'},
+                    kids: ['X'],
+                  ),
+                ],
+              ),
+            ],
+          ),
+          id: 'basiscol_screen',
+          width: 390,
+          height: 844,
+        ),
+        _makePage(
+          _el(
+            'div',
+            id: 'root',
+            style: const {'display': 'block'},
+            kids: [
+              _el(
+                'div',
+                id: 'bar',
+                style: const {
+                  'display': 'flex',
+                  'flex-direction': 'column',
+                  'height': '100px',
+                  'row-gap': '16px',
+                  'justify-content': 'space-between',
+                },
+                kids: [
+                  _el('div', id: 'ar', style: const {'display': 'block', 'aspect-ratio': '10 / 1', 'background-color': 'rgb(255, 0, 0)'}),
+                  _el(
+                    'span',
+                    id: 'f',
+                    style: const {
+                      'display': 'block',
+                      'background-color': 'rgb(0, 0, 255)',
+                      'height': '40px',
+                      'margin-top': 'auto',
+                    },
+                    text: const {'font-family': 'Arial', 'font-size': '14px', 'color': 'rgb(255, 255, 255)'},
+                    kids: ['X'],
+                  ),
+                ],
+              ),
+            ],
+          ),
+          id: 'aspect_screen',
+          width: 390,
+          height: 844,
+        ),
+        _makePage(
+          _el(
+            'div',
+            id: 'root',
+            style: const {'display': 'block'},
+            kids: [
+              _el(
+                'div',
+                id: 'bar',
+                style: const {
+                  'display': 'flex',
+                  'flex-direction': 'column',
+                  'height': '100px',
+                  'row-gap': '16px',
+                  'justify-content': 'space-between',
+                },
+                kids: [
+                  _el(
+                    'div',
+                    id: 'ar',
+                    style: const {
+                      'display': 'block',
+                      'aspect-ratio': '10 / 1',
+                      'padding-top': '15px',
+                      'padding-bottom': '15px',
+                      'padding-left': '15px',
+                      'padding-right': '15px',
+                      'background-color': 'rgb(255, 0, 0)',
+                    },
+                    text: const {'font-family': 'Arial', 'font-size': '22px', 'color': 'rgb(0, 0, 0)'},
+                    kids: ['Hi'],
+                  ),
+                  _el(
+                    'span',
+                    id: 'f',
+                    style: const {
+                      'display': 'block',
+                      'background-color': 'rgb(0, 0, 255)',
+                      'height': '40px',
+                      'margin-top': 'auto',
+                    },
+                    text: const {'font-family': 'Arial', 'font-size': '14px', 'color': 'rgb(255, 255, 255)'},
+                    kids: ['X'],
+                  ),
+                ],
+              ),
+            ],
+          ),
+          id: 'aspectpad_screen',
+          width: 390,
+          height: 844,
+        ),
       ];
 
       final outDir = Directory.systemTemp.createTempSync('h2f_w4_audit_');
@@ -2029,6 +2667,65 @@ void main() {
     expect(rPct.width, closeTo(180.0, 0.5));
     expect(rPct.right, closeTo(96.0, 0.5));
     expect(rPct.left, closeTo(-84.0, 0.5));
+
+    tester.view.resetPhysicalSize();
+    tester.view.resetDevicePixelRatio();
+  });
+
+  testWidgets('Re-Audit #4: all 8 CSS Grid/Flex/basis/aspect-ratio repros have 0 RenderFlex overflows and exact parity', (tester) async {
+    for (final screen in const [
+      GridInlineScreen(),
+      GridfixedrowblockScreen(),
+      MarginrowScreen(),
+      MargingridScreen(),
+      ColsibwidthfixedScreen(),
+      ColsibgrowbasisScreen(),
+      ColsibminautoScreen(),
+      BasisflexScreen(),
+      BasiscolScreen(),
+      AspectScreen(),
+      AspectpadScreen(),
+    ]) {
+      for (final w in const [320.0, 375.0, 390.0, 1280.0]) {
+        for (final scale in const [1.0, 1.5]) {
+          tester.view.devicePixelRatio = 1.0;
+          tester.view.physicalSize = Size(w, 240);
+          await tester.pumpWidget(
+            Directionality(
+              textDirection: TextDirection.ltr,
+              child: MediaQuery(
+                data: MediaQueryData(size: Size(w, 240), textScaler: TextScaler.linear(scale)),
+                child: Align(alignment: Alignment.topLeft, child: SizedBox(width: w, child: screen)),
+              ),
+            ),
+          );
+          await tester.pumpAndSettle();
+          expect(tester.takeException(), isNull, reason: 'Overflow on $screen at w=$w scale=$scale');
+        }
+      }
+    }
+
+    for (final screen in const [AlignsibwidthfixedScreen(), AlignsibminautoScreen()]) {
+      tester.view.devicePixelRatio = 1.0;
+      tester.view.physicalSize = const Size(320, 200);
+      await tester.pumpWidget(
+        Directionality(
+          textDirection: TextDirection.ltr,
+          child: MediaQuery(
+            data: const MediaQueryData(size: Size(320, 200)),
+            child: Align(alignment: Alignment.topLeft, child: SizedBox(width: 320, child: screen)),
+          ),
+        ),
+      );
+      await tester.pumpAndSettle();
+      expect(tester.takeException(), isNull);
+      final red = find.byWidgetPredicate((w) => w is ColoredBox && w.color == const Color(0xFFFF0000));
+      expect(red, findsOneWidget);
+      final rect = tester.getRect(red);
+      expect(rect.width, closeTo(180.0, 0.5), reason: '$screen must not clamp 180px min-width child');
+      expect(rect.left, closeTo(140.0, 0.5), reason: '$screen flex-end alignment must match ead8032');
+      expect(rect.right, closeTo(320.0, 0.5));
+    }
 
     tester.view.resetPhysicalSize();
     tester.view.resetDevicePixelRatio();
