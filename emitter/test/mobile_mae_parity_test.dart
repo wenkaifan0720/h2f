@@ -2893,8 +2893,11 @@ void main() {
           ],
         });
         expect(vaFloat, contains('FloatText('));
+        expect(vaFloat, contains('InlineFrameSpan('));
+        expect(vaFloat, contains('ascent: 22'));
+        expect(vaFloat, contains('descent: -4'));
+        expect(vaFloat, contains("OffsetSpan(dy: -8, text: 'MMMMMMMM'"));
         expect(vaFloat, contains('TopBaseline(at: 24'));
-        expect(vaFloat, contains('BoxConstraints(minHeight: 22)'));
       }
 
       // 47. Re-Audit #11 P2 #2: hard transition (coincident stops at 50%) preserves BOTH stops!
@@ -3040,7 +3043,9 @@ void main() {
       });
       expect(nestedDecFloat, contains('TopBaseline(at: 24'));
       expect(nestedDecFloat, contains('Color(0xFF0000FF)'));
-      expect(nestedDecFloat, isNot(contains('InlineFrameSpan(')));
+      expect(nestedDecFloat, contains('InlineFrameSpan('));
+      expect(nestedDecFloat, contains('ascent: 22'));
+      expect(nestedDecFloat, contains('descent: -4'));
 
       final nestedOuterDecFloat = _emit({
         'id': 'r12_nod_wrap',
@@ -3080,7 +3085,10 @@ void main() {
           },
         ],
       });
-      expect(nestedOuterDecFloat, contains('InlineFrames('));
+      // Native nested InlineFrameSpans (both shifted to ascent: 22, descent: -4) without WidgetSpan lifting!
+      expect(RegExp(r'InlineFrameSpan\(').allMatches(nestedOuterDecFloat).length, 2);
+      expect(nestedOuterDecFloat, contains('Color(0xFFFFFF00)'));
+      expect(nestedOuterDecFloat, contains('Color(0xFF0000FF)'));
 
       final doubleShiftFloat = _emit({
         'id': 'r12_ds_wrap',
@@ -3121,8 +3129,9 @@ void main() {
         ],
       });
       expect(doubleShiftFloat, contains('TopBaseline(at: 32'));
+      expect(doubleShiftFloat, contains("OffsetSpan(dy: -16, text: 'MMMM'"));
 
-      // 50. Re-Audit #12 P1 #2: shifted multi-word span in FloatText splits into word-level WidgetSpans for wrapping!
+      // 50. Re-Audit #12/#13 P1 #1/#2: shifted multi-word span in FloatText stays ONE native InlineFrameSpan with leaf OffsetSpans!
       final shiftWrapFloat = _emit({
         'id': 'r12_sw_wrap',
         'tag': 'div',
@@ -3164,8 +3173,9 @@ void main() {
       expect(RegExp(r'TopBaseline\(at: 24').allMatches(shiftWrapFloat).length, 2);
       expect(shiftWrapFloat, contains("TextSpan(text: ' ')"));
       expect(RegExp(r'Border\(').allMatches(shiftWrapFloat).length, 1);
+      expect(RegExp(r'OffsetSpan\(dy: -8').allMatches(shiftWrapFloat).length, 2);
 
-      // 51. Re-Audit #12 P2 #3: equal-width (`sliceW == wf`) centered tile keeps exact partial intersection!
+      // 51. Re-Audit #12/#13 P2 #3 & #4: equal-width (`sliceW == wf`) tile with centered x0=50% AND pixel dx0=130px!
       final eqWidthTile = _emit({
         'id': 'r12_eq_p',
         'tag': 'p',
@@ -3194,8 +3204,41 @@ void main() {
           },
         ],
       });
-      expect(eqWidthTile, contains('widthFactor: 0.25'));
-      expect(eqWidthTile, contains('width: -0.3'));
+      expect(eqWidthTile, contains('widthFactor: 0.999'));
+      expect(eqWidthTile, contains('x: -750'));
+      expect(eqWidthTile, contains('dx: -300.7'));
+
+      final eqWidthDxTile = _emit({
+        'id': 'r13_eqdx_p',
+        'tag': 'p',
+        'style': {'display': 'block', 'width': '260px', 'color': '#111111'},
+        'text': {'font-family': 'monospace', 'font-size': '16px', 'line-height': '22px', 'color': '#111111'},
+        'children': [
+          {'text': 'Hi '},
+          {
+            'id': 'r13_eqdx_s',
+            'tag': 'span',
+            'style': {
+              'display': 'inline',
+              'padding-left': '1px',
+              'color': 'transparent',
+              'background-color': '#ff0000',
+              'background-clip': 'border-box, text',
+              'background-repeat': 'no-repeat',
+              'background-size': '40% 100%, auto',
+              'background-position-x': '130px',
+              'background-image': 'linear-gradient(#0000ff, #0000ff), none',
+            },
+            'text': {'font-family': 'monospace', 'font-size': '16px', 'line-height': '22px', 'color': 'transparent'},
+            'children': [
+              {'text': 'MMMMM MMMM'},
+            ],
+          },
+        ],
+      });
+      expect(eqWidthDxTile, contains('widthFactor: 0.999'));
+      expect(eqWidthDxTile, contains('x: -1500'));
+      expect(eqWidthDxTile, contains('dx: -471'));
 
       // 52. Re-Audit #12 P2 #4: `vertical-align: top` and `bottom` in FloatText never emit PlaceholderAlignment.top/bottom!
       for (final va in ['top', 'bottom']) {
@@ -3233,7 +3276,8 @@ void main() {
         expect(tbFloat, isNot(contains('PlaceholderAlignment.bottom')));
       }
 
-      // 53. Re-Audit #12 P2 #5: proportional `WWWW iiii` uses real Helvetica glyph advances (`x < -3.0`)!
+      // 53. Re-Audit #12 P2 #5 (portable): proportional `WWWW iiii` uses real Helvetica glyph advances (`x < -3.0`) when system Helvetica is present!
+      final hasMacHelvetica = File('/System/Library/Fonts/Helvetica.ttc').existsSync();
       for (final useFloat in [false, true]) {
         final propCode = _emit({
           'id': 'r12_pr_wrap',
@@ -3277,7 +3321,9 @@ void main() {
         });
         final xMatches = RegExp(r'x: (-\d+\.\d+)').allMatches(propCode).map((m) => double.parse(m.group(1)!)).toList();
         expect(xMatches, isNotEmpty, reason: 'useFloat=$useFloat must emit negative x shift for Word 2');
-        expect(xMatches.first, lessThan(-3.0), reason: 'useFloat=$useFloat must use Helvetica glyph advance (~ -4.56), not char count (-1.25)');
+        if (hasMacHelvetica) {
+          expect(xMatches.first, lessThan(-3.0), reason: 'useFloat=$useFloat must use Helvetica glyph advance (~ -4.56), not char count (-1.25)');
+        }
       }
     });
 
@@ -6834,6 +6880,468 @@ void main() {
                   },
                 ],
               },
+              // Re-Audit #13 live fixtures (all 6 findings on InlineFlow & FloatText):
+              // 1a: 300px shifted `MMMM MMMM` continuous blue across space (zero white gap!)
+              {
+                'id': 'r13_1_sp300',
+                'tag': 'div',
+                'style': {'display': 'block', 'width': '300px', 'color': '#000000'},
+                'children': [
+                  {
+                    'id': 'r13_1_sp300_p',
+                    'tag': 'p',
+                    'style': {'display': 'block', 'width': '300px', 'color': '#000000'},
+                    'text': {'font-family': 'sans-serif', 'font-size': '16px', 'line-height': '22px', 'color': '#000000'},
+                    'children': [
+                      {
+                        'id': 'r13_1_sp300_fl',
+                        'tag': 'span',
+                        'style': {'display': 'block', 'float': 'left', 'width': '32px', 'height': '32px'},
+                      },
+                      {'text': 'Hi '},
+                      {
+                        'id': 'r13_1_sp300_s',
+                        'tag': 'span',
+                        'style': {
+                          'display': 'inline',
+                          'color': 'transparent',
+                          'vertical-align': '8px',
+                          'border-left-width': '2px',
+                          'border-left-style': 'solid',
+                          'border-left-color': '#000000',
+                          'background-image': 'linear-gradient(#0000ff, #0000ff)',
+                        },
+                        'text': {'font-family': 'sans-serif', 'font-size': '16px', 'line-height': '22px', 'color': 'transparent'},
+                        'children': [
+                          {'text': 'MMMM MMMM'},
+                        ],
+                      },
+                    ],
+                  },
+                ],
+              },
+              // 1b: 300px & 180px shifted `MMMM MMMM` with yellow + single `40px 100% no-repeat` blue tile!
+              {
+                'id': 'r13_1_t300',
+                'tag': 'div',
+                'style': {'display': 'block', 'width': '300px', 'color': '#000000'},
+                'children': [
+                  {
+                    'id': 'r13_1_t300_p',
+                    'tag': 'p',
+                    'style': {'display': 'block', 'width': '300px', 'color': '#000000'},
+                    'text': {'font-family': 'sans-serif', 'font-size': '16px', 'line-height': '22px', 'color': '#000000'},
+                    'children': [
+                      {
+                        'id': 'r13_1_t300_fl',
+                        'tag': 'span',
+                        'style': {'display': 'block', 'float': 'left', 'width': '32px', 'height': '32px'},
+                      },
+                      {'text': 'Hi '},
+                      {
+                        'id': 'r13_1_t300_s',
+                        'tag': 'span',
+                        'style': {
+                          'display': 'inline',
+                          'color': 'transparent',
+                          'vertical-align': '8px',
+                          'border-left-width': '2px',
+                          'border-left-style': 'solid',
+                          'border-left-color': '#000000',
+                          'background-color': '#ffff00',
+                          'background-image': 'linear-gradient(#0000ff, #0000ff)',
+                          'background-size': '40px 100%',
+                          'background-repeat': 'no-repeat',
+                        },
+                        'text': {'font-family': 'sans-serif', 'font-size': '16px', 'line-height': '22px', 'color': 'transparent'},
+                        'children': [
+                          {'text': 'MMMM MMMM'},
+                        ],
+                      },
+                    ],
+                  },
+                ],
+              },
+              {
+                'id': 'r13_1_t180',
+                'tag': 'div',
+                'style': {'display': 'block', 'width': '180px', 'color': '#000000'},
+                'children': [
+                  {
+                    'id': 'r13_1_t180_p',
+                    'tag': 'p',
+                    'style': {'display': 'block', 'width': '180px', 'color': '#000000'},
+                    'text': {'font-family': 'sans-serif', 'font-size': '16px', 'line-height': '22px', 'color': '#000000'},
+                    'children': [
+                      {
+                        'id': 'r13_1_t180_fl',
+                        'tag': 'span',
+                        'style': {'display': 'block', 'float': 'left', 'width': '32px', 'height': '32px'},
+                      },
+                      {'text': 'Hi '},
+                      {
+                        'id': 'r13_1_t180_s',
+                        'tag': 'span',
+                        'style': {
+                          'display': 'inline',
+                          'color': 'transparent',
+                          'vertical-align': '8px',
+                          'border-left-width': '2px',
+                          'border-left-style': 'solid',
+                          'border-left-color': '#000000',
+                          'background-color': '#ffff00',
+                          'background-image': 'linear-gradient(#0000ff, #0000ff)',
+                          'background-size': '40px 100%',
+                          'background-repeat': 'no-repeat',
+                        },
+                        'text': {'font-family': 'sans-serif', 'font-size': '16px', 'line-height': '22px', 'color': 'transparent'},
+                        'children': [
+                          {'text': 'MMMM MMMM'},
+                        ],
+                      },
+                    ],
+                  },
+                ],
+              },
+              // 2: Nested `<span>MMMM MMMM</span>` and `MMMM <span>MMMM</span>` at 180px -> exact 60.0px!
+              {
+                'id': 'r13_2_n1',
+                'tag': 'div',
+                'style': {'display': 'block', 'width': '180px', 'color': '#000000'},
+                'children': [
+                  {
+                    'id': 'r13_2_n1_p',
+                    'tag': 'p',
+                    'style': {'display': 'block', 'width': '180px', 'color': '#000000'},
+                    'text': {'font-family': 'sans-serif', 'font-size': '16px', 'line-height': '22px', 'color': '#000000'},
+                    'children': [
+                      {
+                        'id': 'r13_2_n1_fl',
+                        'tag': 'span',
+                        'style': {'display': 'block', 'float': 'left', 'width': '32px', 'height': '32px'},
+                      },
+                      {'text': 'Hi '},
+                      {
+                        'id': 'r13_2_n1_o',
+                        'tag': 'span',
+                        'style': {
+                          'display': 'inline',
+                          'color': 'transparent',
+                          'vertical-align': '8px',
+                          'border-left-width': '2px',
+                          'border-left-style': 'solid',
+                          'border-left-color': '#000000',
+                          'background-image': 'linear-gradient(#0000ff, #0000ff)',
+                        },
+                        'text': {'font-family': 'sans-serif', 'font-size': '16px', 'line-height': '22px', 'color': 'transparent'},
+                        'children': [
+                          {
+                            'id': 'r13_2_n1_i',
+                            'tag': 'span',
+                            'style': {'display': 'inline'},
+                            'text': {'font-family': 'sans-serif', 'font-size': '16px', 'line-height': '22px', 'color': 'transparent'},
+                            'children': [
+                              {'text': 'MMMM MMMM'},
+                            ],
+                          },
+                        ],
+                      },
+                    ],
+                  },
+                ],
+              },
+              {
+                'id': 'r13_2_n2',
+                'tag': 'div',
+                'style': {'display': 'block', 'width': '180px', 'color': '#000000'},
+                'children': [
+                  {
+                    'id': 'r13_2_n2_p',
+                    'tag': 'p',
+                    'style': {'display': 'block', 'width': '180px', 'color': '#000000'},
+                    'text': {'font-family': 'sans-serif', 'font-size': '16px', 'line-height': '22px', 'color': '#000000'},
+                    'children': [
+                      {
+                        'id': 'r13_2_n2_fl',
+                        'tag': 'span',
+                        'style': {'display': 'block', 'float': 'left', 'width': '32px', 'height': '32px'},
+                      },
+                      {'text': 'Hi '},
+                      {
+                        'id': 'r13_2_n2_o',
+                        'tag': 'span',
+                        'style': {
+                          'display': 'inline',
+                          'color': 'transparent',
+                          'vertical-align': '8px',
+                          'border-left-width': '2px',
+                          'border-left-style': 'solid',
+                          'border-left-color': '#000000',
+                          'background-image': 'linear-gradient(#0000ff, #0000ff)',
+                        },
+                        'text': {'font-family': 'sans-serif', 'font-size': '16px', 'line-height': '22px', 'color': 'transparent'},
+                        'children': [
+                          {'text': 'MMMM '},
+                          {
+                            'id': 'r13_2_n2_i',
+                            'tag': 'span',
+                            'style': {'display': 'inline'},
+                            'text': {'font-family': 'sans-serif', 'font-size': '16px', 'line-height': '22px', 'color': 'transparent'},
+                            'children': [
+                              {'text': 'MMMM'},
+                            ],
+                          },
+                        ],
+                      },
+                    ],
+                  },
+                ],
+              },
+              // 3: Atomic inline-block `48x16 yellow` inside `<span va:8px>` in FloatText -> exact 30.0px!
+              {
+                'id': 'r13_3_at',
+                'tag': 'div',
+                'style': {'display': 'block', 'width': '260px', 'color': '#000000'},
+                'children': [
+                  {
+                    'id': 'r13_3_at_p',
+                    'tag': 'p',
+                    'style': {'display': 'block', 'width': '260px', 'color': '#000000'},
+                    'text': {'font-family': 'sans-serif', 'font-size': '16px', 'line-height': '22px', 'color': '#000000'},
+                    'children': [
+                      {
+                        'id': 'r13_3_at_fl',
+                        'tag': 'span',
+                        'style': {'display': 'block', 'float': 'left', 'width': '32px', 'height': '32px'},
+                      },
+                      {'text': 'Hi '},
+                      {
+                        'id': 'r13_3_at_o',
+                        'tag': 'span',
+                        'style': {'display': 'inline', 'vertical-align': '8px'},
+                        'text': {'font-family': 'sans-serif', 'font-size': '16px', 'line-height': '22px', 'color': '#000000'},
+                        'children': [
+                          {
+                            'id': 'r13_3_at_ib',
+                            'tag': 'span',
+                            'style': {'display': 'inline-block', 'width': '48px', 'height': '16px', 'background-color': '#ffea00'},
+                          },
+                        ],
+                      },
+                    ],
+                  },
+                ],
+              },
+              // 4: Monospace `MMMMM MMMM` `40% 100% no-repeat; background-position-x: 130px` (InlineFlow & FloatText)
+              {
+                'id': 'r13_4_inline',
+                'tag': 'p',
+                'style': {'display': 'block', 'width': '300px', 'color': '#111111'},
+                'text': {'font-family': 'monospace', 'font-size': '16px', 'line-height': '22px', 'color': '#111111'},
+                'children': [
+                  {'text': 'Hi '},
+                  {
+                    'id': 'r13_4_is',
+                    'tag': 'span',
+                    'style': {
+                      'display': 'inline',
+                      'padding-left': '1px',
+                      'color': 'transparent',
+                      'background-color': '#ff0000',
+                      'background-clip': 'border-box, text',
+                      'background-repeat': 'no-repeat',
+                      'background-size': '40% 100%, auto',
+                      'background-position-x': '130px',
+                      'background-image': 'linear-gradient(#0000ff, #0000ff), none',
+                    },
+                    'text': {'font-family': 'monospace', 'font-size': '16px', 'line-height': '22px', 'color': 'transparent'},
+                    'children': [
+                      {'text': 'R134M R13N'},
+                    ],
+                  },
+                ],
+              },
+              {
+                'id': 'r13_4_float',
+                'tag': 'div',
+                'style': {'display': 'block', 'width': '300px', 'color': '#111111'},
+                'children': [
+                  {
+                    'id': 'r13_4_fp',
+                    'tag': 'p',
+                    'style': {'display': 'block', 'width': '300px', 'color': '#111111'},
+                    'text': {'font-family': 'monospace', 'font-size': '16px', 'line-height': '22px', 'color': '#111111'},
+                    'children': [
+                      {
+                        'id': 'r13_4_fl',
+                        'tag': 'span',
+                        'style': {'display': 'block', 'float': 'left', 'width': '24px', 'height': '24px'},
+                      },
+                      {'text': 'Hi '},
+                      {
+                        'id': 'r13_4_fs',
+                        'tag': 'span',
+                        'style': {
+                          'display': 'inline',
+                          'padding-left': '1px',
+                          'color': 'transparent',
+                          'background-color': '#ff0000',
+                          'background-clip': 'border-box, text',
+                          'background-repeat': 'no-repeat',
+                          'background-size': '40% 100%, auto',
+                          'background-position-x': '130px',
+                          'background-image': 'linear-gradient(#0000ff, #0000ff), none',
+                        },
+                        'text': {'font-family': 'monospace', 'font-size': '16px', 'line-height': '22px', 'color': 'transparent'},
+                        'children': [
+                          {'text': 'R134P R13Q'},
+                        ],
+                      },
+                    ],
+                  },
+                ],
+              },
+              // 5: Unbroken `<span va:8px>AAAA<span>BBBB</span></span>` at 180px -> exact 52.0px (NOT 60.0px!)
+              {
+                'id': 'r13_5_ub',
+                'tag': 'div',
+                'style': {'display': 'block', 'width': '180px', 'color': '#000000'},
+                'children': [
+                  {
+                    'id': 'r13_5_ub_p',
+                    'tag': 'p',
+                    'style': {'display': 'block', 'width': '180px', 'color': '#000000'},
+                    'text': {'font-family': 'sans-serif', 'font-size': '16px', 'line-height': '22px', 'color': '#000000'},
+                    'children': [
+                      {
+                        'id': 'r13_5_ub_fl',
+                        'tag': 'span',
+                        'style': {'display': 'block', 'float': 'left', 'width': '32px', 'height': '32px'},
+                      },
+                      {'text': 'Hi '},
+                      {
+                        'id': 'r13_5_ub_o',
+                        'tag': 'span',
+                        'style': {'display': 'inline', 'vertical-align': '8px'},
+                        'text': {'font-family': 'sans-serif', 'font-size': '16px', 'line-height': '22px', 'color': '#000000'},
+                        'children': [
+                          {'text': 'AAAA'},
+                          {
+                            'id': 'r13_5_ub_i',
+                            'tag': 'span',
+                            'style': {'display': 'inline'},
+                            'text': {'font-family': 'sans-serif', 'font-size': '16px', 'line-height': '22px', 'color': '#000000'},
+                            'children': [
+                              {'text': 'BBBB'},
+                            ],
+                          },
+                        ],
+                      },
+                    ],
+                  },
+                ],
+              },
+              // 6: Cancelling nested shifts `va: +8px` yellow -> `va: -8px` blue at 300px (InlineFlow control vs FloatText!)
+              {
+                'id': 'r13_6_ctrl_wrap',
+                'tag': 'div',
+                'style': {'display': 'flex', 'flex-direction': 'column', 'width': '300px'},
+                'children': [
+                  {
+                    'id': 'r13_6_tag',
+                    'tag': 'p',
+                    'style': {'display': 'block'},
+                    'text': {'font-family': 'sans-serif', 'font-size': '10px', 'line-height': '12px', 'color': '#111111'},
+                    'children': [
+                      {'text': 'R136_CTRL'},
+                    ],
+                  },
+                  {
+                    'id': 'r13_6_ctrl_p',
+                    'tag': 'p',
+                    'style': {'display': 'block', 'width': '300px', 'color': '#000000'},
+                    'text': {'font-family': 'sans-serif', 'font-size': '16px', 'line-height': '22px', 'color': '#000000'},
+                    'children': [
+                      {'text': 'Hi '},
+                      {
+                        'id': 'r13_6_co',
+                        'tag': 'span',
+                        'style': {
+                          'display': 'inline',
+                          'vertical-align': '8px',
+                          'padding-left': '16px',
+                          'background-color': '#ffff00',
+                        },
+                        'text': {'font-family': 'sans-serif', 'font-size': '16px', 'line-height': '22px', 'color': '#000000'},
+                        'children': [
+                          {
+                            'id': 'r13_6_ci',
+                            'tag': 'span',
+                            'style': {
+                              'display': 'inline',
+                              'vertical-align': '-8px',
+                              'color': 'transparent',
+                              'background-image': 'linear-gradient(#0000ff, #0000ff)',
+                            },
+                            'text': {'font-family': 'sans-serif', 'font-size': '16px', 'line-height': '22px', 'color': 'transparent'},
+                            'children': [
+                              {'text': 'MMMM'},
+                            ],
+                          },
+                        ],
+                      },
+                    ],
+                  },
+                ],
+              },
+              {
+                'id': 'r13_6_float',
+                'tag': 'div',
+                'style': {'display': 'block', 'width': '300px', 'color': '#000000'},
+                'children': [
+                  {
+                    'id': 'r13_6_fp',
+                    'tag': 'p',
+                    'style': {'display': 'block', 'width': '300px', 'color': '#000000'},
+                    'text': {'font-family': 'sans-serif', 'font-size': '16px', 'line-height': '22px', 'color': '#000000'},
+                    'children': [
+                      {
+                        'id': 'r13_6_fl',
+                        'tag': 'span',
+                        'style': {'display': 'block', 'float': 'left', 'width': '32px', 'height': '32px'},
+                      },
+                      {'text': 'Hi '},
+                      {
+                        'id': 'r13_6_fo',
+                        'tag': 'span',
+                        'style': {
+                          'display': 'inline',
+                          'vertical-align': '8px',
+                          'padding-left': '16px',
+                          'background-color': '#ffff00',
+                        },
+                        'text': {'font-family': 'sans-serif', 'font-size': '16px', 'line-height': '22px', 'color': '#000000'},
+                        'children': [
+                          {
+                            'id': 'r13_6_fi',
+                            'tag': 'span',
+                            'style': {
+                              'display': 'inline',
+                              'vertical-align': '-8px',
+                              'color': 'transparent',
+                              'background-image': 'linear-gradient(#0000ff, #0000ff)',
+                            },
+                            'text': {'font-family': 'sans-serif', 'font-size': '16px', 'line-height': '22px', 'color': 'transparent'},
+                            'children': [
+                              {'text': 'MMMM'},
+                            ],
+                          },
+                        ],
+                      },
+                    ],
+                  },
+                ],
+              },
               {
                 'id': 'sel',
                 'tag': 'select',
@@ -7169,6 +7677,75 @@ void main() {
                   },
                 ],
               },
+              // Re-Audit #13 P2 #4 under real Courier New TTF: `40% 100% no-repeat; background-position-x: 130px` -> 0 blue px on Word 2!
+              {
+                'id': 'r13_4_ci',
+                'tag': 'p',
+                'style': {'display': 'block', 'width': '260px', 'color': '#111111'},
+                'text': {'font-family': 'Courier New', 'font-size': '16px', 'line-height': '22px', 'color': '#111111'},
+                'children': [
+                  {'text': 'Hi '},
+                  {
+                    'id': 'r13_4_cis',
+                    'tag': 'span',
+                    'style': {
+                      'display': 'inline',
+                      'padding-left': '1px',
+                      'color': 'transparent',
+                      'background-color': '#ff0000',
+                      'background-clip': 'border-box, text',
+                      'background-repeat': 'no-repeat',
+                      'background-size': '40% 100%, auto',
+                      'background-position-x': '130px',
+                      'background-image': 'linear-gradient(#0000ff, #0000ff), none',
+                    },
+                    'text': {'font-family': 'Courier New', 'font-size': '16px', 'line-height': '22px', 'color': 'transparent'},
+                    'children': [
+                      {'text': 'R134C R13D'},
+                    ],
+                  },
+                ],
+              },
+              {
+                'id': 'r13_4_cf',
+                'tag': 'div',
+                'style': {'display': 'block', 'width': '260px', 'color': '#111111'},
+                'children': [
+                  {
+                    'id': 'r13_4_cfp',
+                    'tag': 'p',
+                    'style': {'display': 'block', 'width': '260px', 'color': '#111111'},
+                    'text': {'font-family': 'Courier New', 'font-size': '16px', 'line-height': '22px', 'color': '#111111'},
+                    'children': [
+                      {
+                        'id': 'r13_4_cfl',
+                        'tag': 'span',
+                        'style': {'display': 'block', 'float': 'left', 'width': '24px', 'height': '24px'},
+                      },
+                      {'text': 'Hi '},
+                      {
+                        'id': 'r13_4_cfs',
+                        'tag': 'span',
+                        'style': {
+                          'display': 'inline',
+                          'padding-left': '1px',
+                          'color': 'transparent',
+                          'background-color': '#ff0000',
+                          'background-clip': 'border-box, text',
+                          'background-repeat': 'no-repeat',
+                          'background-size': '40% 100%, auto',
+                          'background-position-x': '130px',
+                          'background-image': 'linear-gradient(#0000ff, #0000ff), none',
+                        },
+                        'text': {'font-family': 'Courier New', 'font-size': '16px', 'line-height': '22px', 'color': 'transparent'},
+                        'children': [
+                          {'text': 'R134E R13F'},
+                        ],
+                      },
+                    ],
+                  },
+                ],
+              },
             ],
           },
         }, id: 'prop_screen');
@@ -7244,7 +7821,7 @@ void main() {
 
     // 1. Live accessibility semantics test: shadowed label & stacked text-clip must produce ONE semantic node each!
     tester.view.devicePixelRatio = 1.0;
-    tester.view.physicalSize = const Size(390, 9000);
+    tester.view.physicalSize = const Size(390, 10200);
     addTearDown(tester.view.resetPhysicalSize);
     addTearDown(tester.view.resetDevicePixelRatio);
     final semantics = tester.ensureSemantics();
@@ -7254,7 +7831,7 @@ void main() {
         Directionality(
           textDirection: TextDirection.ltr,
           child: MediaQuery(
-            data: const MediaQueryData(size: Size(390, 9000)),
+            data: const MediaQueryData(size: Size(390, 10200)),
             child: RepaintBoundary(key: boundaryKey, child: const ParityScreen()),
           ),
         ),
@@ -7605,7 +8182,7 @@ void main() {
       reason: 'Inline occluded text-clipped red must NOT paint red pixels',
     );
     final floatTexts = find.byWidgetPredicate((w) => w.runtimeType.toString() == 'FloatText');
-    expect(floatTexts, findsNWidgets(33));
+    expect(floatTexts, findsNWidgets(42));
     final blufRect = tester.getRect(floatTexts.at(1));
     expect(
       hasPixelInRect(blufRect, (r, g, b, a) => b > 220 && r < 30 && g < 30 && a > 200),
@@ -8103,6 +8680,91 @@ void main() {
     expect(tester.getSize(floatTexts.at(32)).height, closeTo(22.0, 0.01),
         reason: 'FloatText vertical-align: bottom must measure 22.0px, not 28.0px');
 
+    // Re-Audit #13 P1 #1: continuous shifted background across space at 300px & single 40px tile at 300px and 180px!
+    final r13Sp300 = tester.getRect(floatTexts.at(33));
+    expect(r13Sp300.height, closeTo(30.0, 0.01));
+    // Space between MMMM and MMMM sits around left + 32 (float) + 48 ('Hi ') + 2 (border) + 64 ('MMMM') = left + 146..162:
+    final spaceStrip = Rect.fromLTRB(r13Sp300.left + 147, r13Sp300.top + 2, r13Sp300.left + 161, r13Sp300.top + 19);
+    expect(countPixelsInRect(spaceStrip, (R, G, B, A) => B > 220 && R < 30 && G < 30 && A > 200), greaterThan(150),
+        reason: '300px shifted MMMM MMMM must paint continuous blue across the space (zero white gap)');
+
+    final r13Tile300 = tester.getRect(floatTexts.at(34));
+    expect(r13Tile300.height, closeTo(30.0, 0.01));
+    final tile300Blue = countPixelsInRect(r13Tile300, (R, G, B, A) => B > 220 && R < 30 && G < 30 && A > 200);
+    expect(tile300Blue, greaterThan(500), reason: '300px shifted 40px tile must paint blue');
+    expect(tile300Blue, lessThanOrEqualTo(800), reason: '300px shifted 40px no-repeat tile must NOT duplicate per word (was 1440)');
+    expect(countPixelsInRect(r13Tile300, (R, G, B, A) => R > 220 && G > 220 && B < 30 && A > 200), greaterThan(1000));
+
+    final r13Tile180 = tester.getRect(floatTexts.at(35));
+    expect(r13Tile180.height, closeTo(60.0, 0.01));
+    final tile180Blue = countPixelsInRect(r13Tile180, (R, G, B, A) => B > 220 && R < 30 && G < 30 && A > 200);
+    expect(tile180Blue, greaterThan(500));
+    expect(tile180Blue, lessThanOrEqualTo(800), reason: '180px wrapped shifted 40px no-repeat tile must paint ONCE across slice');
+    final tile180Line2 = Rect.fromLTRB(r13Tile180.left, r13Tile180.top + 30, r13Tile180.right, r13Tile180.bottom);
+    expect(countPixelsInRect(tile180Line2, (R, G, B, A) => B > 220 && R < 30 && G < 30 && A > 200), 0,
+        reason: '180px wrapped Line 2 must have 0 blue pixels from 40px no-repeat tile');
+    expect(countPixelsInRect(tile180Line2, (R, G, B, A) => R > 220 && G > 220 && B < 30 && A > 200), greaterThan(800));
+
+    // Re-Audit #13 P1 #2: nested `<span>MMMM MMMM</span>` and `MMMM <span>MMMM</span>` at 180px wrap to exact 60.0px!
+    for (final idx in [36, 37]) {
+      final nr = tester.getRect(floatTexts.at(idx));
+      expect(nr.height, closeTo(60.0, 0.01), reason: 'Nested shifted span at idx=\$idx must wrap into two 30px lines (60.0px)');
+      final l1 = Rect.fromLTRB(nr.left, nr.top, nr.right, nr.top + 22);
+      final l2 = Rect.fromLTRB(nr.left, nr.top + 30, nr.right, nr.top + 52);
+      expect(countPixelsInRect(l1, (R, G, B, A) => B > 220 && R < 30 && G < 30 && A > 200), greaterThan(400));
+      expect(countPixelsInRect(l2, (R, G, B, A) => B > 220 && R < 30 && G < 30 && A > 200), greaterThan(400));
+    }
+
+    // Re-Audit #13 P1 #3: atomic inline-block inside `<span va:8px>` in FloatText measures exact 30.0px!
+    final r13AtRect = tester.getRect(floatTexts.at(38));
+    expect(r13AtRect.height, closeTo(30.0, 0.01),
+        reason: 'Shifted atomic 48x16 inline-block in FloatText must measure 30.0px');
+    expect(countPixelsInRect(r13AtRect, (R, G, B, A) => R > 220 && G > 220 && B < 30 && A > 200), greaterThan(600));
+
+    // Re-Audit #13 P2 #4 (Ahem): monospace `40% 100% no-repeat; background-position-x: 130px` on InlineFlow & FloatText!
+    for (final w2 in ['R13N', 'R13Q']) {
+      final r = tester.getRect(find.text(w2));
+      final left30 = Rect.fromLTRB(r.left, r.top, r.left + 30, r.bottom);
+      final right28 = Rect.fromLTRB(r.right - 28, r.top, r.right, r.bottom);
+      expect(countPixelsInRect(left30, (R, G, B, A) => B > 220 && R < 30 && G < 30 && A > 200), 0,
+          reason: '\$w2 left 30px must have ZERO blue pixels (130px tile starts at +33px)');
+      expect(countPixelsInRect(left30, (R, G, B, A) => R > 200 && G < 40 && B < 40 && A > 200), greaterThan(300),
+          reason: '\$w2 left 30px must render pure red glyphs');
+      expect(countPixelsInRect(right28, (R, G, B, A) => B > 220 && R < 30 && G < 30 && A > 200), greaterThan(300),
+          reason: '\$w2 right 28px must render blue tile');
+    }
+
+    // Re-Audit #13 P2 #5: unbroken `<span va:8px>AAAA<span>BBBB</span></span>` at 180px stays intact on Line 2 (52.0px, NOT 60.0px)!
+    expect(tester.getSize(floatTexts.at(40)).height, closeTo(52.0, 0.01),
+        reason: 'Unbroken shifted AAAA<span>BBBB</span> at 180px must stay intact on Line 2 (22+30=52.0px)');
+
+    // Re-Audit #13 P2 #6: cancelling nested shifts (`va: +8px` yellow -> `va: -8px` blue) match InlineFlow vertical bounds!
+    final r136CtrlCol = find.ancestor(of: find.text('R136_CTRL'), matching: find.byType(Column)).first;
+    final r136InlineRect = tester.getRect(
+      find.descendant(of: r136CtrlCol, matching: find.byWidgetPredicate((w) => w.runtimeType.toString() == 'InlineFlow')),
+    );
+    final r136FloatRect = tester.getRect(floatTexts.at(41));
+    expect(r136InlineRect.height, closeTo(30.0, 0.01));
+    expect(r136FloatRect.height, closeTo(30.0, 0.01));
+    (int, int) blueRelY(Rect rect) {
+      var minY = h, maxY = -1;
+      for (var y = rect.top.floor().clamp(0, h - 1); y < rect.bottom.ceil().clamp(0, h); y++) {
+        for (var x = rect.left.floor().clamp(0, w - 1); x < rect.right.ceil().clamp(0, w); x++) {
+          final off = (y * w + x) * 4;
+          if (buf[off + 3] > 200 && buf[off + 2] > 220 && buf[off] < 30 && buf[off + 1] < 30) {
+            if (y < minY) minY = y;
+            if (y > maxY) maxY = y;
+          }
+        }
+      }
+      return (minY - rect.top.floor(), maxY - rect.top.floor());
+    }
+    final (inBMin, inBMax) = blueRelY(r136InlineRect);
+    final (flBMin, flBMax) = blueRelY(r136FloatRect);
+    expect(inBMin, greaterThanOrEqualTo(8), reason: 'InlineFlow va:+8->-8 blue must sit at baseline (~y=9..27), got \$inBMin..\$inBMax');
+    expect((flBMin - inBMin).abs(), lessThanOrEqualTo(1), reason: 'FloatText blue top (\$flBMin) must match InlineFlow (\$inBMin)');
+    expect((flBMax - inBMax).abs(), lessThanOrEqualTo(1), reason: 'FloatText blue bottom (\$flBMax) must match InlineFlow (\$inBMax)');
+
     // Re-Audit #9 P2 #5 + Re-Audit #10 P2 #4b: transparent canvas straight-RGBA alpha (~0xC0 outside, ~0xE0 inside)!
     final alphaKey = GlobalKey();
     tester.view.physicalSize = const Size(390, 900);
@@ -8151,7 +8813,7 @@ void main() {
       );
     }
 
-    // Re-Audit #12 P2 #5: Proportional `WWWW iiii` (`60px 100% no-repeat` blue over red) under real proportional Arial TTF!
+    // Re-Audit #12 P2 #5 + Re-Audit #13 P2 #4: Proportional Arial + Courier New TTF live render checks!
     final arialFile = File('/System/Library/Fonts/Supplemental/Arial.ttf');
     if (arialFile.existsSync()) {
       await tester.runAsync(() async {
@@ -8160,13 +8822,22 @@ void main() {
         await loader.load();
       });
     }
+    final courierFile = File('/System/Library/Fonts/Supplemental/Courier New.ttf');
+    final hasCourier = courierFile.existsSync();
+    if (hasCourier) {
+      await tester.runAsync(() async {
+        final bytes = await courierFile.readAsBytes();
+        final loader = FontLoader('Courier New')..addFont(Future.value(ByteData.sublistView(bytes)));
+        await loader.load();
+      });
+    }
     final propKey = GlobalKey();
-    tester.view.physicalSize = const Size(390, 400);
+    tester.view.physicalSize = const Size(390, 500);
     await tester.pumpWidget(
       Directionality(
         textDirection: TextDirection.ltr,
         child: MediaQuery(
-          data: const MediaQueryData(size: Size(390, 400)),
+          data: const MediaQueryData(size: Size(390, 500)),
           child: RepaintBoundary(key: propKey, child: const PropScreen()),
         ),
       ),
@@ -8199,6 +8870,15 @@ void main() {
           reason: 'Proportional \$narrowWord after WWWW must have ZERO blue pixels under 60px tile');
       expect(countPropPixels(nr, (R, G, B, A) => R > 200 && G < 40 && B < 40 && A > 200), greaterThan(20),
           reason: 'Proportional \$narrowWord after WWWW must render red glyphs');
+    }
+    if (hasCourier) {
+      for (final courierWord2 in ['R13D', 'R13F']) {
+        final cr = tester.getRect(find.text(courierWord2));
+        expect(countPropPixels(cr, (R, G, B, A) => B > 220 && R < 30 && G < 30 && A > 200), 0,
+            reason: 'Courier \$courierWord2 (40% tile at dx=130px past 97px owner) must have ZERO blue pixels');
+        expect(countPropPixels(cr, (R, G, B, A) => R > 200 && G < 40 && B < 40 && A > 200), greaterThan(20),
+            reason: 'Courier \$courierWord2 must render pure red glyphs');
+      }
     }
   });
 }

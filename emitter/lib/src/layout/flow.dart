@@ -2743,22 +2743,44 @@ extension _Flow on Emitter {
     } else {
       var spaced = true;
       var foundEmoji = false;
+      var pendingStrut = false;
+      var pendingAbove = 0.0;
+      var pendingBelow = 0.0;
 
-      bool hasInlineFrame(X x) {
-        if (x is Call) {
-          if (x.name == 'InlineFrameSpan') return true;
-          for (final p in x.pos) {
-            if (hasInlineFrame(p)) return true;
-          }
-          for (final v in x.named.values) {
-            if (hasInlineFrame(v)) return true;
-          }
-        } else if (x is ListX) {
-          for (final item in x.items) {
-            if (hasInlineFrame(item)) return true;
-          }
+      void recordWordStrut(double above, double below) {
+        if (!pendingStrut) {
+          pendingStrut = true;
+          pendingAbove = above;
+          pendingBelow = below;
+        } else {
+          if (above > pendingAbove) pendingAbove = above;
+          if (below > pendingBelow) pendingBelow = below;
         }
-        return false;
+      }
+
+      void flushWordStrut(List<X> target) {
+        if (!pendingStrut) return;
+        _usesCssBox = true;
+        target.add(Call('TextSpan', named: {'text': Lit(str('\u2060'))}));
+        target.add(
+          Call(
+            'WidgetSpan',
+            named: {
+              'alignment': const Lit('PlaceholderAlignment.baseline'),
+              'baseline': const Lit('TextBaseline.alphabetic'),
+              'child': Call(
+                'TopBaseline',
+                named: {
+                  'at': nx(_round6(pendingAbove)),
+                  'child': Call('SizedBox', named: {'height': nx(_round6(pendingAbove + pendingBelow))}),
+                },
+              ),
+            },
+          ),
+        );
+        pendingStrut = false;
+        pendingAbove = 0.0;
+        pendingBelow = 0.0;
       }
 
       double parseVaShift(Node kn, Map<String, String> kt, Map<String, String> parentT) {
@@ -2803,14 +2825,13 @@ extension _Flow on Emitter {
         required Node kn,
         required Edges pad,
         required Edges bor,
-        required bool protrudingVert,
         required double totalShift,
       }) {
         final (ka, kd, _, _) = _fontBox(kt);
         final klh = _lineHeightPx(kt);
         final kAbove = ka + ((klh - ka - kd) / 2).floorToDouble();
         final topLead = math.max(0.0, kAbove - ka);
-        final topPad = protrudingVert ? topLead : math.max(0.0, topLead - pad.t - bor.t);
+        final topPad = math.max(0.0, topLead - pad.t - bor.t);
         final positioned = topPad > 0
             ? Call('Padding', named: {'padding': _insets(Edges(0, topPad, 0, 0), of: kn), 'child': framed})
             : framed;
@@ -2846,6 +2867,9 @@ extension _Flow on Emitter {
         Node parentNode, {
         Node? activeLink,
         double activeVaShift = 0.0,
+        bool hasShiftAncestor = false,
+        double ancMaxAbove = 0.0,
+        double ancMaxBelow = 0.0,
       }) {
         final out = <X>[];
         for (final k in items) {
@@ -2854,28 +2878,31 @@ extension _Flow on Emitter {
             if (spaced && part.startsWith(' ')) part = part.substring(1);
             if (part.isEmpty) continue;
             spaced = part.endsWith(' ');
+            if (pendingStrut && part.startsWith(' ')) flushWordStrut(out);
             final partHasEmoji = _Text._emoji.hasMatch(part);
             if (partHasEmoji) foundEmoji = true;
             final runClip = _nearestTextClip(parentNode);
             final runFillArgb = _effectiveTextFillArgb(parentT, node: parentNode);
-            Call emitBaselineWidget(X child) => activeVaShift.abs() > 1e-4
-                ? wrapShiftedWidget(
-                    child,
-                    kt: parentT,
-                    kn: parentNode,
-                    pad: Edges.zero,
-                    bor: Edges.zero,
-                    protrudingVert: false,
-                    totalShift: activeVaShift,
-                  )
-                : Call(
-                    'WidgetSpan',
-                    named: {
-                      'alignment': const Lit('PlaceholderAlignment.baseline'),
-                      'baseline': const Lit('TextBaseline.alphabetic'),
-                      'child': child,
-                    },
-                  );
+            Call emitBaselineWidget(X child) {
+              if (hasShiftAncestor) recordWordStrut(ancMaxAbove, ancMaxBelow);
+              return activeVaShift.abs() > 1e-4
+                  ? wrapShiftedWidget(
+                      child,
+                      kt: parentT,
+                      kn: parentNode,
+                      pad: Edges.zero,
+                      bor: Edges.zero,
+                      totalShift: activeVaShift,
+                    )
+                  : Call(
+                      'WidgetSpan',
+                      named: {
+                        'alignment': const Lit('PlaceholderAlignment.baseline'),
+                        'baseline': const Lit('TextBaseline.alphabetic'),
+                        'child': child,
+                      },
+                    );
+            }
             if (runClip != null &&
                 !runClip.wholeBox &&
                 runFillArgb != null &&
@@ -2901,6 +2928,7 @@ extension _Flow on Emitter {
                     final tokAdv = _runAdvance(tok, parentT, node: parentNode);
                     advOffset += tokAdv;
                     if (tok.trim().isEmpty) {
+                      flushWordStrut(out);
                       out.add(Call('TextSpan', named: {'text': Lit(str(tok))}));
                       continue;
                     }
@@ -2927,6 +2955,7 @@ extension _Flow on Emitter {
                             },
                           ),
                         );
+                        if (hasShiftAncestor) recordWordStrut(ancMaxAbove, ancMaxBelow);
                       }
                       continue;
                     }
@@ -3008,11 +3037,12 @@ extension _Flow on Emitter {
                       },
                     ),
                   );
+                  if (hasShiftAncestor) recordWordStrut(ancMaxAbove, ancMaxBelow);
                 }
                 continue;
               }
             }
-            if ((activeLink != null || activeVaShift.abs() > 1e-4) && part.trim().isNotEmpty) {
+            if (activeLink != null && part.trim().isNotEmpty) {
               final ws = parentT['white-space'] ?? 'normal';
               final canWrap = ws != 'nowrap' && ws != 'pre' && parentT['text-wrap-mode'] != 'nowrap';
               final rtl = _rtl(parentNode);
@@ -3042,13 +3072,14 @@ extension _Flow on Emitter {
                   }
                   textW = _rich(runs, linkBaseT, named, true, runNodes, parentNode);
                 }
-                return activeLink != null ? _ownerOf(activeLink, _tapOf(activeLink, textW)) : textW;
+                return _ownerOf(activeLink, _tapOf(activeLink, textW));
               }
 
               if (canWrap && RegExp(r'[ \t\n]').hasMatch(part)) {
                 for (final m in RegExp(r'[ \t\n]+|[^ \t\n]+').allMatches(part)) {
                   final tok = m[0]!;
                   if (tok.trim().isEmpty) {
+                    flushWordStrut(out);
                     out.add(Call('TextSpan', named: {'text': Lit(str(tok))}));
                     continue;
                   }
@@ -3059,11 +3090,46 @@ extension _Flow on Emitter {
               out.add(emitBaselineWidget(buildWord(part, wrapsWord: canWrap)));
               continue;
             }
+            // Leaf runs under a `vertical-align` ancestor: paint shifted glyphs
+            // natively via `OffsetSpan(dy: -activeVaShift)` and attach ONE
+            // zero-width `TopBaseline` height strut per complete whitespace-
+            // delimited word (glued with U+2060) so line heights grow accurately
+            // across wrapped lines without EVER breaking inside words!
+            if (activeVaShift.abs() > 1e-4 || hasShiftAncestor) {
+              for (final m in RegExp(r'[ \t\n]+|[^ \t\n]+').allMatches(part)) {
+                final tok = m[0]!;
+                if (tok.trim().isEmpty) {
+                  flushWordStrut(out);
+                  out.add(Call('TextSpan', named: {'text': Lit(str(tok))}));
+                } else {
+                  if (activeVaShift.abs() > 1e-4) {
+                    _usesCssBox = true;
+                    out.add(Call('OffsetSpan', named: {'dy': nx(_round6(-activeVaShift)), 'text': Lit(str(tok))}));
+                  } else {
+                    out.add(Call('TextSpan', named: {'text': Lit(str(tok))}));
+                  }
+                  recordWordStrut(ancMaxAbove, ancMaxBelow);
+                }
+              }
+              continue;
+            }
+            if (pendingStrut) {
+              final wsMatch = RegExp(r'[ \t\n]+').firstMatch(part);
+              if (wsMatch != null) {
+                if (wsMatch.start > 0) {
+                  out.add(Call('TextSpan', named: {'text': Lit(str(part.substring(0, wsMatch.start)))}));
+                }
+                flushWordStrut(out);
+                out.add(Call('TextSpan', named: {'text': Lit(str(part.substring(wsMatch.start)))}));
+                continue;
+              }
+            }
             out.add(Call('TextSpan', named: {'text': Lit(str(part))}));
             continue;
           }
           final kn = k as Node;
           if (kn.tag == 'br') {
+            flushWordStrut(out);
             out.add(Call('TextSpan', named: {'text': Lit(str('\n'))}));
             spaced = true;
             continue;
@@ -3077,6 +3143,7 @@ extension _Flow on Emitter {
             continue;
           }
           if (_atomic(kn)) {
+            flushWordStrut(out);
             X child = _box(kn, const Ctx(Parent.row));
             if (!_contentWide(child)) child = Call('IntrinsicWidth', named: {'child': child});
             final m = _marginEdges(kn);
@@ -3088,20 +3155,64 @@ extension _Flow on Emitter {
             }
             final va = kn['vertical-align'] ?? 'baseline';
             final (pa, _, _, pxh) = _fontBox(parentT);
-            var align = (_baselineAtBottom(kn) || kn.tag == 'img')
-                ? 'PlaceholderAlignment.aboveBaseline'
-                : 'PlaceholderAlignment.baseline';
+            final pSize = px(parentT['font-size']) ?? 16;
+            var ownAtomicShift = 0.0;
+            if (va == 'sub') {
+              ownAtomicShift = -(((pSize / 5) * 64).floorToDouble() / 64 + 1);
+            } else if (va == 'super') {
+              ownAtomicShift = ((pSize / 3) * 64).floorToDouble() / 64 + 1;
+            } else if (va != 'baseline' && va != 'middle' && va != 'text-top' && va != 'top' && va != 'bottom' && va != 'text-bottom') {
+              final l = parseLen(va);
+              if (l != null) ownAtomicShift = l.px + (l.share ?? 0) * _lineHeightPx(parentT);
+            }
+            final totalAtomicShift = activeVaShift + ownAtomicShift;
+            final bottomBase = _baselineAtBottom(kn) || kn.tag == 'img';
+            var align = bottomBase ? 'PlaceholderAlignment.aboveBaseline' : 'PlaceholderAlignment.baseline';
             if (va == 'middle') {
               align = 'PlaceholderAlignment.baseline';
-              final halfX = double.parse(((pxh ?? (px(parentT['font-size']) ?? 16) / 2) / 2).toStringAsFixed(3));
-              child = Call('MiddleBaseline', named: {'over': nx(halfX), 'child': child});
+              final halfX = double.parse(((pxh ?? pSize / 2) / 2).toStringAsFixed(3));
+              _usesCssBox = true;
+              child = Call('MiddleBaseline', named: {'over': nx(_round6(halfX + totalAtomicShift)), 'child': child});
             } else if (va == 'text-top') {
               align = 'PlaceholderAlignment.baseline';
-              child = Call('TopBaseline', named: {'at': nx(pa), 'child': child});
+              _usesCssBox = true;
+              child = Call('TopBaseline', named: {'at': nx(_round6(pa + totalAtomicShift)), 'child': child});
             } else if (va == 'top') {
               align = 'PlaceholderAlignment.top';
             } else if (va == 'bottom' || va == 'text-bottom') {
               align = 'PlaceholderAlignment.bottom';
+            } else if (totalAtomicShift.abs() > 1e-4) {
+              if (bottomBase) {
+                if (totalAtomicShift > 0) {
+                  _usesCssBox = true;
+                  align = 'PlaceholderAlignment.baseline';
+                  child = Call(
+                    'EdgeBaseline',
+                    named: {
+                      'only': const Lit('true'),
+                      'child': Call(
+                        'Padding',
+                        named: {'padding': _insets(Edges(0, 0, 0, totalAtomicShift), of: kn), 'child': child},
+                      ),
+                    },
+                  );
+                } else {
+                  final fixedH = px(kn['height']);
+                  if (fixedH != null) {
+                    _usesCssBox = true;
+                    align = 'PlaceholderAlignment.baseline';
+                    child = Call(
+                      'TopBaseline',
+                      named: {'at': nx(_round6(fixedH + m.v + totalAtomicShift)), 'child': child},
+                    );
+                  }
+                }
+              } else {
+                child = Call(
+                  'Transform.translate',
+                  named: {'offset': Call('Offset', pos: [nx(0), nx(_round6(-totalAtomicShift))]), 'child': child},
+                );
+              }
             }
             out.add(
               Call(
@@ -3115,6 +3226,10 @@ extension _Flow on Emitter {
                 },
               ),
             );
+            if (hasShiftAncestor) {
+              recordWordStrut(ancMaxAbove, ancMaxBelow);
+              flushWordStrut(out);
+            }
             spaced = false;
             continue;
           }
@@ -3269,341 +3384,39 @@ extension _Flow on Emitter {
           }
           final ownVaShift = parseVaShift(kn, kt, parentT);
           final totalVaShift = activeVaShift + ownVaShift;
-          final op = _opacity(kn['opacity']);
-          final hasOpacity = op != null && op < 1;
-          final hasOwnBox = decs.isNotEmpty || !pad.isZero || !bor.isZero || !mar.isZero || hasOpacity || liftedUpper;
+          final (ka, kd, _, _) = _fontBox(kt);
+          final klh = _lineHeightPx(kt);
+          final kAbove = ka + ((klh - ka - kd) / 2).floorToDouble();
+          final kBelow = klh - kAbove;
+          final nextHasShift = hasShiftAncestor || totalVaShift.abs() > 1e-4;
+          final nextMaxAbove = nextHasShift ? math.max(ancMaxAbove, kAbove + totalVaShift) : ancMaxAbove;
+          final nextMaxBelow = nextHasShift ? math.max(ancMaxBelow, kBelow - totalVaShift) : ancMaxBelow;
 
-          // Pure shift wrapper (no own box/decoration/opacity): propagate
-          // cumulative `totalVaShift` down to descendants so nested decorations
-          // (`InlineFrameSpan`) paint cleanly and nested shifts accumulate.
-          if (totalVaShift.abs() > 1e-4 && !hasOwnBox) {
-            final shiftedKids = buildSpans(_inFlow(kn), kt, kn, activeLink: nextLink, activeVaShift: totalVaShift);
-            if (shiftedKids.isEmpty) continue;
-            final prevUseStyle = _useNode;
-            _useNode = kn;
-            try {
-              styleTok = _spanStyle(kt, parentT, foundEmoji, node: kn, parentNode: parentNode);
-            } finally {
-              _useNode = prevUseStyle;
-            }
-            if (styleTok != null) {
-              out.add(Call('TextSpan', named: {'style': styleTok, 'children': ListX(shiftedKids)})..sourceNode = kn);
-            } else {
-              out.addAll(shiftedKids);
-            }
-            continue;
+          if (liftedUpper && liftedMasked != null && totalVaShift.abs() > 1e-4) {
+            liftedKids = [
+              wrapShiftedWidget(
+                liftedMasked,
+                kt: kt,
+                kn: kn,
+                pad: pad,
+                bor: bor,
+                totalShift: totalVaShift,
+              ),
+            ];
+            if (nextHasShift) recordWordStrut(nextMaxAbove, nextMaxBelow);
           }
 
-          // Shifted inline box with its own decoration/padding/border/opacity:
-          if (totalVaShift.abs() > 1e-4) {
-            final (ka, kd, _, _) = _fontBox(kt);
-            final klh = _lineHeightPx(kt);
-            final kAbove = ka + ((klh - ka - kd) / 2).floorToDouble();
-            final kBelow = klh - kAbove;
-            final topLead = math.max(0.0, kAbove - ka);
-            final botLead = math.max(0.0, kBelow - kd);
-            final prevUseVa = _useNode;
-            _useNode = kn;
-            final X kPlainStyle;
-            try {
-              kPlainStyle = _textStyle(_stripPositiveLeading(kt), emoji: foundEmoji, node: kn);
-            } finally {
-              _useNode = prevUseVa;
-            }
-
-            // Wrappable multi-word shifted inline box: split into word-level
-            // shifted `WidgetSpan`s separated by normal `TextSpan(' ')` so
-            // soft line-wrapping and CSS `box-decoration-break: slice` work!
-            final kWs = kt['white-space'] ?? 'normal';
-            final kCanWrap = kWs != 'nowrap' && kWs != 'pre' && kt['text-wrap-mode'] != 'nowrap';
-            final knFlow = _inFlow(kn);
-            if (!liftedUpper &&
-                kCanWrap &&
-                _nearestTextClip(kn) == null &&
-                knFlow.isNotEmpty &&
-                knFlow.every((c) => c is Run)) {
-              final buf = StringBuffer();
-              var curSpaced = spaced;
-              for (final c in knFlow) {
-                var p = (c as Run).text.replaceAll(RegExp(r'[ \n\r\t\f]+'), ' ');
-                if (curSpaced && p.startsWith(' ')) p = p.substring(1);
-                if (p.isEmpty) continue;
-                curSpaced = p.endsWith(' ');
-                buf.write(p);
-              }
-              final joined = buf.toString();
-              if (joined.isNotEmpty && RegExp(r'[ \t\n]').hasMatch(joined)) {
-                final tokens = [for (final m in RegExp(r'[ \t\n]+|[^ \t\n]+').allMatches(joined)) m[0]!];
-                final wordIndices = [for (var i = 0; i < tokens.length; i++) if (tokens[i].trim().isNotEmpty) i];
-                if (wordIndices.length >= 2) {
-                  spaced = curSpaced;
-                  if (_Text._emoji.hasMatch(joined)) foundEmoji = true;
-                  final firstWord = wordIndices.first;
-                  final lastWord = wordIndices.last;
-                  for (var ti = 0; ti < tokens.length; ti++) {
-                    final tok = tokens[ti];
-                    if (tok.trim().isEmpty) {
-                      out.add(Call('TextSpan', named: {'text': Lit(str(tok))}));
-                      continue;
-                    }
-                    final isFirst = ti == firstWord;
-                    final isLast = ti == lastWord;
-                    final wPad = Edges(isFirst ? pad.l : 0, pad.t, isLast ? pad.r : 0, pad.b);
-                    final wBor = Edges(isFirst ? bor.l : 0, bor.t, isLast ? bor.r : 0, bor.b);
-                    final wMar = Edges(isFirst ? mar.l : 0, 0, isLast ? mar.r : 0, 0);
-                    final prevW = _useNode;
-                    _useNode = kn;
-                    final List<Call> wDecs;
-                    try {
-                      final wBorder = wBor.isZero ? null : _borderX(kn, wBor, rounded);
-                      wDecs = _inlineBoxDecorations(
-                        kn,
-                        paintColor: hasBg,
-                        bgRaw: bgRaw,
-                        border: wBorder,
-                        radius: (isFirst && isLast) ? radius : null,
-                        asPropColor: true,
-                        borderOverride: wBor,
-                        padOverride: wPad,
-                      );
-                    } finally {
-                      _useNode = prevW;
-                    }
-                    X wordContent = Call(
-                      'Text',
-                      pos: [_Text._paragraphLiteral(tok)],
-                      named: {
-                        'style': kPlainStyle,
-                        'textDirection': _rtl(kn) ? const Lit('TextDirection.rtl') : null,
-                      },
-                    );
-                    if (nextLink != null) wordContent = _ownerOf(nextLink, _tapOf(nextLink, wordContent));
-                    final wProtruding = wPad.t + wBor.t > topLead + 0.01 || wPad.b + wBor.b > botLead + 0.01;
-                    X wFramed;
-                    if (wProtruding) {
-                      final hIn = Edges(wPad.l + wBor.l, 0, wPad.r + wBor.r, 0);
-                      final inner = hIn.isZero
-                          ? wordContent
-                          : Call('Padding', named: {'padding': _insets(hIn, of: kn), 'child': wordContent});
-                      if (wDecs.isNotEmpty) {
-                        X decBox = Call('SizedBox.expand');
-                        for (var j = wDecs.length - 1; j >= 0; j--) {
-                          decBox = Call('DecoratedBox', named: {'decoration': wDecs[j], 'child': decBox});
-                        }
-                        wFramed = Call(
-                          'Stack',
-                          named: {
-                            'fit': const Lit('StackFit.passthrough'),
-                            'clipBehavior': const Lit('Clip.none'),
-                            'children': ListX([
-                              Call(
-                                'Positioned',
-                                named: {
-                                  'left': nx(0),
-                                  'right': nx(0),
-                                  'top': nx(-(wPad.t + wBor.t)),
-                                  'bottom': nx(-(wPad.b + wBor.b)),
-                                  'child': decBox,
-                                },
-                              ),
-                              inner,
-                            ]),
-                          },
-                        );
-                      } else {
-                        wFramed = inner;
-                      }
-                    } else {
-                      final boxIn = wPad + wBor;
-                      wFramed = boxIn.isZero
-                          ? wordContent
-                          : Call('Padding', named: {'padding': _insets(boxIn, of: kn), 'child': wordContent});
-                      for (var j = wDecs.length - 1; j >= 0; j--) {
-                        wFramed = Call('DecoratedBox', named: {'decoration': wDecs[j], 'child': wFramed});
-                      }
-                    }
-                    if (hasOpacity) {
-                      wFramed = Call('Opacity', named: {'opacity': nx(op), 'child': wFramed});
-                    }
-                    final ws = wrapShiftedWidget(
-                      wFramed,
-                      kt: kt,
-                      kn: kn,
-                      pad: wPad,
-                      bor: wBor,
-                      protrudingVert: wProtruding,
-                      totalShift: totalVaShift,
-                    );
-                    if (wMar.l > 0 || wMar.r > 0) {
-                      out.add(
-                        Call(
-                          'TextSpan',
-                          named: {
-                            'children': ListX([
-                              if (wMar.l > 0) Call('edgeSpan', pos: [nx(wMar.l)], ctorConst: false),
-                              ws,
-                              if (wMar.r > 0) Call('edgeSpan', pos: [nx(wMar.r)], ctorConst: false),
-                            ]),
-                          },
-                        ),
-                      );
-                    } else {
-                      out.add(ws);
-                    }
-                  }
-                  continue;
-                }
-              }
-            }
-
-            final kidsOut = liftedKids ?? buildSpans(knFlow, kt, kn, activeLink: nextLink, activeVaShift: 0.0);
-            if (kidsOut.isEmpty) continue;
-            // Compute maximum positive nested `vertical-align` shift inside `kn`
-            // so `TopBaseline` on the outer shifted box preserves cumulative
-            // ascent when a decorated shifted span wraps another shifted span.
-            double maxNestedUp(List<Kid> items, Map<String, String> curT, double acc) {
-              var best = acc;
-              for (final item in items) {
-                if (item is! Node || _atomic(item) || _floated(item)) continue;
-                final it = item.text ?? curT;
-                final nextAcc = acc + parseVaShift(item, it, curT);
-                if (nextAcc > best) best = nextAcc;
-                final sub = maxNestedUp(_inFlow(item), it, nextAcc);
-                if (sub > best) best = sub;
-              }
-              return best;
-            }
-
-            final extraInnerUp = liftedUpper ? 0.0 : maxNestedUp(knFlow, kt, 0.0);
-            X content;
-            if (liftedUpper && liftedMasked != null) {
-              content = liftedMasked;
-            } else if (kidsOut.length == 1 &&
-                kidsOut.single is Call &&
-                (kidsOut.single as Call).name == 'WidgetSpan' &&
-                (kidsOut.single as Call).named['child'] != null &&
-                extraInnerUp <= 1e-4) {
-              content = (kidsOut.single as Call).named['child']!;
-            } else if (kidsOut.length == 1 &&
-                kidsOut.single is Call &&
-                (kidsOut.single as Call).name == 'TextSpan' &&
-                (kidsOut.single as Call).named['style'] == null &&
-                (kidsOut.single as Call).named['children'] == null &&
-                (kidsOut.single as Call).named['text'] != null) {
-              content = Call(
-                'Text',
-                pos: [(kidsOut.single as Call).named['text']!],
-                named: {
-                  'style': kPlainStyle,
-                  'textDirection': _rtl(kn) ? const Lit('TextDirection.rtl') : null,
-                },
+          final kidsOut = liftedKids ??
+              buildSpans(
+                _inFlow(kn),
+                kt,
+                kn,
+                activeLink: nextLink,
+                activeVaShift: totalVaShift,
+                hasShiftAncestor: nextHasShift,
+                ancMaxAbove: nextMaxAbove,
+                ancMaxBelow: nextMaxBelow,
               );
-            } else {
-              final hasNestedFrame = kidsOut.any(hasInlineFrame);
-              content = Call(
-                'Text.rich',
-                pos: [
-                  Call(
-                    'TextSpan',
-                    named: {
-                      'style': kPlainStyle,
-                      'children': ListX(kidsOut),
-                    },
-                  ),
-                ],
-                named: {
-                  'textDirection': _rtl(kn) ? const Lit('TextDirection.rtl') : null,
-                  // `css_box`'s `RenderInlineFrames` requires a non-zero `strutStyle`
-                  // on the wrapped `RenderParagraph` to locate line baselines & frames.
-                  'strutStyle': hasNestedFrame ? Call('StrutStyle', named: {'fontSize': nx(px(kt['font-size']) ?? 16)}) : null,
-                },
-              );
-              if (hasNestedFrame) {
-                _usesCssBox = true;
-                content = Call('InlineFrames', named: {'child': content});
-              }
-            }
-            final protrudingVert = !liftedUpper && (pad.t + bor.t > topLead + 0.01 || pad.b + bor.b > botLead + 0.01);
-            X framed;
-            if (liftedUpper) {
-              framed = content;
-              for (var j = decs.length - 1; j >= 0; j--) {
-                framed = Call('DecoratedBox', named: {'decoration': decs[j], 'child': framed});
-              }
-            } else if (protrudingVert) {
-              final horizInset = Edges(pad.l + bor.l, 0, pad.r + bor.r, 0);
-              final inner = horizInset.isZero
-                  ? content
-                  : Call('Padding', named: {'padding': _insets(horizInset, of: kn), 'child': content});
-              if (decs.isNotEmpty) {
-                X decBox = Call('SizedBox.expand');
-                for (var j = decs.length - 1; j >= 0; j--) {
-                  decBox = Call('DecoratedBox', named: {'decoration': decs[j], 'child': decBox});
-                }
-                framed = Call(
-                  'Stack',
-                  named: {
-                    'fit': const Lit('StackFit.passthrough'),
-                    'clipBehavior': const Lit('Clip.none'),
-                    'children': ListX([
-                      Call(
-                        'Positioned',
-                        named: {
-                          'left': nx(0),
-                          'right': nx(0),
-                          'top': nx(-(pad.t + bor.t)),
-                          'bottom': nx(-(pad.b + bor.b)),
-                          'child': decBox,
-                        },
-                      ),
-                      inner,
-                    ]),
-                  },
-                );
-              } else {
-                framed = inner;
-              }
-            } else {
-              final boxInset = pad + bor;
-              framed = boxInset.isZero
-                  ? content
-                  : Call('Padding', named: {'padding': _insets(boxInset, of: kn), 'child': content});
-              for (var j = decs.length - 1; j >= 0; j--) {
-                framed = Call('DecoratedBox', named: {'decoration': decs[j], 'child': framed});
-              }
-            }
-            if (hasOpacity) {
-              framed = Call('Opacity', named: {'opacity': nx(op), 'child': framed});
-            }
-            final ws = wrapShiftedWidget(
-              framed,
-              kt: kt,
-              kn: kn,
-              pad: pad,
-              bor: bor,
-              protrudingVert: protrudingVert,
-              totalShift: totalVaShift + extraInnerUp,
-            );
-            if (mar.l > 0 || mar.r > 0) {
-              out.add(
-                Call(
-                  'TextSpan',
-                  named: {
-                    'children': ListX([
-                      if (mar.l > 0) Call('edgeSpan', pos: [nx(mar.l)], ctorConst: false),
-                      ws,
-                      if (mar.r > 0) Call('edgeSpan', pos: [nx(mar.r)], ctorConst: false),
-                    ]),
-                  },
-                )..sourceNode = kn,
-              );
-            } else {
-              out.add(ws..sourceNode = kn);
-            }
-            continue;
-          }
-
-          final kidsOut = liftedKids ?? buildSpans(_inFlow(kn), kt, kn, activeLink: nextLink, activeVaShift: 0.0);
           if (kidsOut.isEmpty) continue;
           final prevUseStyle = _useNode;
           _useNode = kn;
@@ -3615,7 +3428,6 @@ extension _Flow on Emitter {
           final leadEdge = liftedUpper ? mar.l : (mar.l + bor.l + pad.l);
           final trailEdge = liftedUpper ? mar.r : (mar.r + bor.r + pad.r);
           if (decs.isNotEmpty) {
-            final (ka, kd, _, _) = _fontBox(kt);
             final vert = liftedUpper ? Edges.zero : Edges(0, pad.t + bor.t, 0, pad.b + bor.b);
             final horizMar = Edges(mar.l, 0, mar.r, 0);
             final frameKids = <X>[
@@ -3623,14 +3435,16 @@ extension _Flow on Emitter {
               ...kidsOut,
               if (trailEdge > 0) Call('edgeSpan', pos: [nx(trailEdge)], ctorConst: false),
             ];
+            final frameAscent = _round6(ka + totalVaShift);
+            final frameDescent = _round6(kd - totalVaShift);
             Call frameSpan = Call(
               'InlineFrameSpan',
               named: {
                 'decoration': decs.last,
                 'insets': vert.isZero ? null : _insets(vert, of: kn),
                 'margin': horizMar.isZero ? null : _insets(horizMar, prop: 'margin', of: kn),
-                'ascent': nx(ka),
-                'descent': nx(kd),
+                'ascent': nx(frameAscent),
+                'descent': nx(frameDescent),
                 'style': styleTok,
                 'children': ListX(frameKids),
               },
@@ -3642,8 +3456,8 @@ extension _Flow on Emitter {
                   'decoration': decs[j],
                   'insets': vert.isZero ? null : _insets(vert, of: kn),
                   'margin': horizMar.isZero ? null : _insets(horizMar, prop: 'margin', of: kn),
-                  'ascent': nx(ka),
-                  'descent': nx(kd),
+                  'ascent': nx(frameAscent),
+                  'descent': nx(frameDescent),
                   'children': ListX([frameSpan]),
                 },
               );
@@ -3680,7 +3494,11 @@ extension _Flow on Emitter {
         return out;
       }
 
-      final built = buildSpans(run, t, n);
+      final (rootA, rootD, _, _) = _fontBox(t);
+      final rootLh = _lineHeightPx(t);
+      final rootAbove = rootA + ((rootLh - rootA - rootD) / 2).floorToDouble();
+      final rootBelow = rootLh - rootAbove;
+      final built = buildSpans(run, t, n, ancMaxAbove: rootAbove, ancMaxBelow: rootBelow);
       // Strip trailing collapsible space on the final text span.
       if (built.isNotEmpty && built.last is Call) {
         final last = built.last as Call;
@@ -3692,6 +3510,7 @@ extension _Flow on Emitter {
           }
         }
       }
+      flushWordStrut(built);
       hasEmoji = foundEmoji;
       spanExpr = Call('TextSpan', named: {'children': ListX(built)});
     }
