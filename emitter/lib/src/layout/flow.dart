@@ -2709,6 +2709,153 @@ extension _Flow on Emitter {
     );
   }
 
+  static bool _isCombiningOrExtend(int cp) =>
+      (cp >= 0x0300 && cp <= 0x036F) ||
+      (cp >= 0x1AB0 && cp <= 0x1AFF) ||
+      (cp >= 0x1DC0 && cp <= 0x1DFF) ||
+      (cp >= 0x20D0 && cp <= 0x20FF) ||
+      cp == 0x20E3 ||
+      cp == 0x3099 ||
+      cp == 0x309A ||
+      (cp >= 0xFE00 && cp <= 0xFE0F) ||
+      (cp >= 0xFE20 && cp <= 0xFE2F) ||
+      (cp >= 0x1F3FB && cp <= 0x1F3FF);
+
+  static bool _isCjkCp(int cp) =>
+      (cp >= 0x2E80 && cp <= 0x9FFF) ||
+      (cp >= 0xAC00 && cp <= 0xD7AF) ||
+      (cp >= 0xF900 && cp <= 0xFAFF) ||
+      (cp >= 0xFF00 && cp <= 0xFFEF);
+
+  static bool _isAsciiWsCp(int cp) => cp == 0x20 || cp == 0x09 || cp == 0x0A;
+
+  static bool _isHyphenCp(int cp) => cp == 0x2D || cp == 0x2010;
+
+  static const Set<int> _kinsokuNoStart = {
+    // Small hiragana & katakana (CJ)
+    0x3041, 0x3043, 0x3045, 0x3047, 0x3049, 0x3063, 0x3083, 0x3085, 0x3087, 0x308E, 0x3095, 0x3096,
+    0x30A1, 0x30A3, 0x30A5, 0x30A7, 0x30A9, 0x30C3, 0x30E3, 0x30E5, 0x30E7, 0x30EE, 0x30F5, 0x30F6,
+    // Prolonged sound & iteration marks (NS)
+    0x30FC, 0x3005, 0x309D, 0x309E, 0x30FD, 0x30FE,
+    // CJK & ASCII closing / ending punctuation (CL / CP / EX / IS / NS)
+    0xFF0C, 0x3002, 0x3001, 0xFF01, 0xFF1F, 0xFF1A, 0xFF1B,
+    0xFF09, 0x3011, 0x300B, 0x300D, 0x300F, 0x3015, 0x3009, 0xFF5D, 0x301F,
+    0x2019, 0x201D,
+    0x2E, 0x2C, 0x21, 0x3F, 0x3A, 0x3B, 0x29, 0x5D, 0x7D, 0x25,
+    0x2026, 0x2014, 0xFF5E,
+  };
+
+  static const Set<int> _kinsokuNoEnd = {
+    // CJK & ASCII opening punctuation (OP)
+    0xFF08, 0x3010, 0x300A, 0x300C, 0x300E, 0x3014, 0x3008, 0xFF5B, 0x301D,
+    0x2018, 0x201C, 0x28, 0x5B, 0x7B,
+  };
+
+  static bool _isWordCharCp(int cp) =>
+      (cp >= 0x30 && cp <= 0x39) ||
+      (cp >= 0x41 && cp <= 0x5A) ||
+      (cp >= 0x61 && cp <= 0x7A) ||
+      (cp >= 0x00C0 && cp <= 0x024F && cp != 0x00D7 && cp != 0x00F7) ||
+      (cp >= 0x0370 && cp <= 0x04FF) ||
+      (_isCjkCp(cp) && !_kinsokuNoStart.contains(cp) && !_kinsokuNoEnd.contains(cp));
+
+  static bool _isLetterOrCjkCp(int cp) =>
+      (cp >= 0x41 && cp <= 0x5A) ||
+      (cp >= 0x61 && cp <= 0x7A) ||
+      (cp >= 0x00C0 && cp <= 0x024F && cp != 0x00D7 && cp != 0x00F7) ||
+      (cp >= 0x0370 && cp <= 0x04FF) ||
+      (_isCjkCp(cp) && !_kinsokuNoStart.contains(cp) && !_kinsokuNoEnd.contains(cp));
+
+  /// Splits a wrappable text-clipped `FloatText` run into grapheme-safe
+  /// breakable tokens matching the intersection of Skia (UAX #14) and
+  /// `css_box` `FloatText._breaksAt` (ASCII whitespace, explicit `\u200B`,
+  /// intra-word letter/CJK hyphens, and Kinsoku-aware CJK boundaries).
+  static List<String> _splitClippedFloatTokens(String part) {
+    if (part.isEmpty) return const [];
+    final clusters = <({String text, int baseCp})>[];
+    final len = part.length;
+    (int, int) readCp(int idx) {
+      final cu = part.codeUnitAt(idx);
+      if (cu >= 0xD800 && cu <= 0xDBFF && idx + 1 < len) {
+        final lo = part.codeUnitAt(idx + 1);
+        if (lo >= 0xDC00 && lo <= 0xDFFF) {
+          return (0x10000 + ((cu - 0xD800) << 10) + (lo - 0xDC00), idx + 2);
+        }
+      }
+      return (cu, idx + 1);
+    }
+
+    var i = 0;
+    while (i < len) {
+      final start = i;
+      final (baseCp, nextIdx) = readCp(i);
+      i = nextIdx;
+      while (i < len) {
+        final (cp, after) = readCp(i);
+        if (_isCombiningOrExtend(cp)) {
+          i = after;
+          continue;
+        }
+        if (cp == 0x200D && after < len) {
+          final (_, afterJoin) = readCp(after);
+          i = afterJoin;
+          continue;
+        }
+        break;
+      }
+      clusters.add((text: part.substring(start, i), baseCp: baseCp));
+    }
+
+    final out = <String>[];
+    final cur = StringBuffer();
+    var curHasWord = false;
+    void flushCur() {
+      if (cur.isNotEmpty) {
+        out.add(cur.toString());
+        cur.clear();
+        curHasWord = false;
+      }
+    }
+
+    var ci = 0;
+    while (ci < clusters.length) {
+      final c = clusters[ci];
+      if (_isAsciiWsCp(c.baseCp)) {
+        flushCur();
+        final wsBuf = StringBuffer();
+        while (ci < clusters.length && _isAsciiWsCp(clusters[ci].baseCp)) {
+          wsBuf.write(clusters[ci].text);
+          ci++;
+        }
+        out.add(wsBuf.toString());
+        continue;
+      }
+      if (c.baseCp == 0x200B) {
+        flushCur();
+        ci++;
+        continue;
+      }
+      cur.write(c.text);
+      if (_isWordCharCp(c.baseCp)) curHasWord = true;
+      if (ci + 1 < clusters.length) {
+        final next = clusters[ci + 1];
+        if (!_isAsciiWsCp(next.baseCp) && next.baseCp != 0x200B) {
+          final hyphenBreak = _isHyphenCp(c.baseCp) && curHasWord && _isLetterOrCjkCp(next.baseCp);
+          final cjkBreak = (_isCjkCp(c.baseCp) || _isCjkCp(next.baseCp)) &&
+              !_isHyphenCp(next.baseCp) &&
+              !_kinsokuNoStart.contains(next.baseCp) &&
+              !_kinsokuNoEnd.contains(c.baseCp);
+          if (hyphenBreak || cjkBreak) {
+            flushCur();
+          }
+        }
+      }
+      ci++;
+    }
+    flushCur();
+    return out;
+  }
+
   X _floatParagraph(Node n, List<Kid> run) {
     final t = n.text ?? _inheritedText(n);
     final line = _lineHeightPx(t);
@@ -2762,10 +2909,10 @@ extension _Flow on Emitter {
                 !runClip.wholeBox &&
                 runFillArgb != null &&
                 (runFillArgb >>> 24) == 0 &&
-                part.trim().isNotEmpty) {
+                part.replaceAll('\u200B', '').trim().isNotEmpty) {
               final grads = _textClipGradients(runClip.owner, runClip.layers);
               final emojiParts = _Text._emojiParts(part, primary: _face(parentT));
-              final hasNonEmoji = emojiParts.any((p) => !p.$2 && p.$1.trim().isNotEmpty);
+              final hasNonEmoji = emojiParts.any((p) => !p.$2 && p.$1.replaceAll('\u200B', '').trim().isNotEmpty);
               if (grads.isNotEmpty && hasNonEmoji) {
                 final ws = parentT['white-space'] ?? 'normal';
                 final canWrap = ws != 'nowrap' && ws != 'pre' && parentT['text-wrap-mode'] != 'nowrap';
@@ -2776,10 +2923,10 @@ extension _Flow on Emitter {
                 final ownerTotal = ownerSlices.totalAdv > 0 ? ownerSlices.totalAdv : fallbackAdv;
                 final runVisStart = ownerSlices.runVisStart[k] ?? 0.0;
                 final stripClipLh = _lineHeightPx(parentT) <= line + 0.01;
-                if (canWrap && RegExp(r'[ \t\n]').hasMatch(part)) {
+                final clipTokens = canWrap ? _splitClippedFloatTokens(part) : const <String>[];
+                if (canWrap && (clipTokens.length > 1 || (clipTokens.length == 1 && clipTokens.first != part))) {
                   var advOffset = 0.0;
-                  for (final m in RegExp(r'[ \t\n]+|[^ \t\n]+').allMatches(part)) {
-                    final tok = m[0]!;
+                  for (final tok in clipTokens) {
                     final tokStartAdv = advOffset;
                     final tokAdv = _runAdvance(tok, parentT, node: parentNode);
                     advOffset += tokAdv;

@@ -3134,6 +3134,138 @@ void main() {
         }
       }
 
+      // 54. Re-Audit #21 P2 (100% fontless-portable): wrappable text-clipped runs beside a float split
+      //     into grapheme-safe breakable tokens (CJK/Kinsoku, intra-word letter/CJK hyphens, explicit ZWSP,
+      //     ASCII whitespace) without stray ZWSP TextSpans, while ordinary unclipped links stay native TextSpan!
+      String emitClippedFloat(String text, {String lineHeight = '60px', bool clipped = true}) => _emit({
+        'id': 'r21_wrap',
+        'tag': 'div',
+        'style': {'display': 'block', 'width': '180px'},
+        'children': [
+          {
+            'id': 'r21_p',
+            'tag': 'p',
+            'style': {'display': 'block', 'width': '180px', 'color': '#000000'},
+            'text': {'font-family': 'sans-serif', 'font-size': '16px', 'line-height': '22px', 'color': '#000000'},
+            'children': [
+              {'id': 'r21_fl', 'tag': 'span', 'style': {'display': 'block', 'float': 'left', 'width': '32px', 'height': '160px'}},
+              {'text': 'Hi '},
+              {
+                'id': 'r21_a',
+                'tag': 'a',
+                'attrs': {'href': '#go'},
+                'style': {
+                  'display': 'inline',
+                  'line-height': lineHeight,
+                  if (clipped) ...{
+                    'color': 'transparent',
+                    'background-image': 'linear-gradient(to right, #ff0000, #0000ff)',
+                    'background-clip': 'text',
+                  } else
+                    'color': '#0000ee',
+                },
+                'text': {
+                  'font-family': 'sans-serif',
+                  'font-size': '16px',
+                  'line-height': lineHeight,
+                  'color': clipped ? 'transparent' : '#0000ee',
+                },
+                'children': [
+                  {'text': text},
+                ],
+              },
+              {'text': ' End'},
+            ],
+          },
+        ],
+      });
+
+      // (a) 10-char CJK: 10 clipped WidgetSpans, 10 HtmlLinks (#go), continuous [0.0..0.1]..[0.9..1.0] slices!
+      final cjk10 = emitClippedFloat('中文中文中文中文中文');
+      expect(RegExp(r'WidgetSpan\(').allMatches(cjk10).length, 10);
+      expect(RegExp(r'HtmlLink\(').allMatches(cjk10).length, 10);
+      expect(cjk10, contains("uri: '#go'"));
+      expect(cjk10, contains('Rect.fromLTWH(rect.left, rect.top, rect.width * 10, rect.height)'));
+      expect(cjk10, contains('Rect.fromLTWH(rect.left - rect.width * 1, rect.top, rect.width * 10, rect.height)'));
+      expect(cjk10, contains('Rect.fromLTWH(rect.left - rect.width * 8, rect.top, rect.width * 10, rect.height)'));
+      expect(cjk10, contains('Rect.fromLTWH(rect.left - rect.width * 9, rect.top, rect.width * 10, rect.height)'));
+      expect(cjk10, isNot(contains(r'\u200B')));
+
+      // (b) Hyphenated letters: 3 clipped WidgetSpans (`AAAABBBB-`, `CCCC-`, `DDDD`), `#go` tap.
+      final hyp3 = emitClippedFloat('AAAABBBB-CCCC-DDDD');
+      expect(RegExp(r'WidgetSpan\(').allMatches(hyp3).length, 3);
+      expect(RegExp(r'HtmlLink\(').allMatches(hyp3).length, 3);
+      expect(hyp3, contains("Text('AAAABBBB-'"));
+      expect(hyp3, contains("Text('CCCC-'"));
+      expect(hyp3, contains("Text('DDDD'"));
+
+      // (c) Trailing period stays glued to `DDDD.`.
+      final hypDot = emitClippedFloat('AAAABBBB-CCCC-DDDD.');
+      expect(RegExp(r'WidgetSpan\(').allMatches(hypDot).length, 3);
+      expect(hypDot, contains("Text('DDDD.'"));
+
+      // (d) Numeric hyphen (`AAAA-1234`) and leading minus (`-1234`, `--flag`) stay unsplit!
+      for (final unsplit in ['AAAA-1234', '-1234', '--flag']) {
+        final code = emitClippedFloat(unsplit);
+        expect(RegExp(r'WidgetSpan\(').allMatches(code).length, 1, reason: '$unsplit must stay 1 WidgetSpan');
+        expect(code, contains("Text('$unsplit'"));
+      }
+
+      // (e) Kinsoku closing/ending punctuation (`中文，中文。` -> `中`, `文，`, `中`, `文。`).
+      final kinsokuClose = emitClippedFloat('中文，中文。');
+      expect(RegExp(r'WidgetSpan\(').allMatches(kinsokuClose).length, 4);
+      expect(kinsokuClose, contains("Text('文，'"));
+      expect(kinsokuClose, contains("Text('文。'"));
+
+      // (f) Kinsoku opening + closing punctuation (`（中文）` -> `（中`, `文）`).
+      final kinsokuOpen = emitClippedFloat('（中文）');
+      expect(RegExp(r'WidgetSpan\(').allMatches(kinsokuOpen).length, 2);
+      expect(kinsokuOpen, contains("Text('（中'"));
+      expect(kinsokuOpen, contains("Text('文）'"));
+
+      // (g) Combining dakuten stays glued to its base kana (`か\u3099き\u3099` -> 2 WidgetSpans).
+      final dakutenClip = emitClippedFloat('か\u3099き\u3099');
+      expect(RegExp(r'WidgetSpan\(').allMatches(dakutenClip).length, 2);
+      expect(dakutenClip, contains("Text('か\u3099'"));
+      expect(dakutenClip, contains("Text('き\u3099'"));
+
+      // (h) Small kana glued (`ちょっと` -> `ちょっ`, `と`).
+      final smallKana = emitClippedFloat('ちょっと');
+      expect(RegExp(r'WidgetSpan\(').allMatches(smallKana).length, 2);
+      expect(smallKana, contains("Text('ちょっ'"));
+      expect(smallKana, contains("Text('と'"));
+
+      // (i) Explicit ZWSP (`AAAABBBB\u200BCCCC` -> 2 WidgetSpans, ZERO stray `\u200B` TextSpan!).
+      final zwspClip = emitClippedFloat('AAAABBBB\u200BCCCC');
+      expect(RegExp(r'WidgetSpan\(').allMatches(zwspClip).length, 2);
+      expect(zwspClip, contains("Text('AAAABBBB'"));
+      expect(zwspClip, contains("Text('CCCC'"));
+      expect(zwspClip, isNot(contains('\u200B')));
+      expect(zwspClip, isNot(contains(r'\u200B')));
+
+      // (j) ASCII `Hello World` / `Hello` and mixed whitespace + CJK / hyphen runs!
+      final hwClip = emitClippedFloat('Hello World');
+      expect(RegExp(r'WidgetSpan\(').allMatches(hwClip).length, 2);
+      expect(hwClip, contains("TextSpan(text: ' ')"));
+      final singleClip = emitClippedFloat('Hello');
+      expect(RegExp(r'WidgetSpan\(').allMatches(singleClip).length, 1);
+      final mixedCjk = emitClippedFloat('Hi 中文中文');
+      expect(RegExp(r'WidgetSpan\(').allMatches(mixedCjk).length, 5);
+      expect(mixedCjk, contains("Text('Hi'"));
+      expect(mixedCjk, contains("TextSpan(text: ' ')"));
+      final mixedHyp = emitClippedFloat('AAAABBBB-CCCC DDDD');
+      expect(RegExp(r'WidgetSpan\(').allMatches(mixedHyp).length, 3);
+      expect(mixedHyp, contains("Text('AAAABBBB-'"));
+      expect(mixedHyp, contains("Text('CCCC'"));
+      expect(mixedHyp, contains("Text('DDDD'"));
+      expect(mixedHyp, contains("TextSpan(text: ' ')"));
+
+      // (k) Ordinary UNCLIPPED `<a href="#go">中文中文中文中文中文</a>` stays native TextSpan (0 WidgetSpans, 0 HtmlLinks)!
+      final unclippedCjk = emitClippedFloat('中文中文中文中文中文', clipped: false);
+      expect(RegExp(r'WidgetSpan\(').allMatches(unclippedCjk).length, 0);
+      expect(RegExp(r'HtmlLink\(').allMatches(unclippedCjk).length, 0);
+      expect(unclippedCjk, contains("TextSpan(text: '中文中文中文中文中文'"));
+
     });
 
     test('5b: opacity percentage syntax lowers to normalized [0, 1] double', () {
@@ -7054,8 +7186,71 @@ void main() {
           },
         }, id: 'prop_screen');
 
+        // Separate 390x844 page testing Re-Audit #21 P2 clipped-FloatText wrapping & tap dispatch
+        // across CJK, hyphenated, Kinsoku, combining dakuten, and numeric-hyphen links beside a 32x160 float.
+        Map<String, Object?> clippedFloatBox(String id, String href, String text, String lh) => {
+          'id': id,
+          'tag': 'div',
+          'style': {'display': 'block', 'width': '180px', 'color': '#000000'},
+          'children': [
+            {
+              'id': '${id}_p',
+              'tag': 'p',
+              'style': {'display': 'block', 'width': '180px', 'color': '#000000'},
+              'text': {'font-family': 'sans-serif', 'font-size': '16px', 'line-height': '22px', 'color': '#000000'},
+              'children': [
+                {'id': '${id}_fl', 'tag': 'span', 'style': {'display': 'block', 'float': 'left', 'width': '32px', 'height': '160px'}},
+                {'text': 'Hi '},
+                {
+                  'id': '${id}_a',
+                  'tag': 'a',
+                  'attrs': {'href': href},
+                  'style': {
+                    'display': 'inline',
+                    'line-height': lh,
+                    'color': 'transparent',
+                    'background-image': 'linear-gradient(to right, #ff0000, #0000ff)',
+                    'background-clip': 'text',
+                  },
+                  'text': {'font-family': 'sans-serif', 'font-size': '16px', 'line-height': lh, 'color': 'transparent'},
+                  'children': [
+                    {'text': text},
+                  ],
+                },
+                {'text': ' End'},
+              ],
+            },
+          ],
+        };
+        final clippedFloatPage = Page.fromJson({
+          'viewport': {'width': 390, 'height': 844},
+          'root': {
+            'id': 'cf_root',
+            'tag': 'div',
+            'style': {
+              'display': 'flex',
+              'flex-direction': 'row',
+              'flex-wrap': 'wrap',
+              'column-gap': '10px',
+              'row-gap': '12px',
+              'width': '390px',
+              'padding-left': '10px',
+              'padding-top': '10px',
+              'background-color': '#ffffff',
+            },
+            'children': [
+              clippedFloatBox('cf_cjk60', '#go1', '中文中文中文中文中文', '60px'),
+              clippedFloatBox('cf_cjk22', '#go2', '中文中文中文中文中文', '22px'),
+              clippedFloatBox('cf_hyp60', '#go3', 'AAAABBBB-CCCC-DDDD', '60px'),
+              clippedFloatBox('cf_kin60', '#go4', '中文，中文。', '60px'),
+              clippedFloatBox('cf_dak60', '#go5', 'か\u3099き\u3099', '60px'),
+              clippedFloatBox('cf_num60', '#go6', 'AAAA-1234', '60px'),
+            ],
+          },
+        }, id: 'clipped_float_screen');
+
         writePackage(
-          [page, alphaPage, propPage],
+          [page, alphaPage, propPage, clippedFloatPage],
           outDir.path,
           name: 'parity_pkg',
           options: const Options(
@@ -7088,6 +7283,8 @@ void main() {
 import 'dart:io';
 import 'dart:ui' as ui;
 
+import 'package:css_box/css_box.dart';
+import 'package:css_box/rendering.dart';
 import 'package:flutter/foundation.dart';
 import 'package:flutter/rendering.dart';
 import 'package:flutter/services.dart';
@@ -8070,6 +8267,50 @@ void main() {
             reason: 'Courier \$courierWord2 must render pure red glyphs');
       }
     }
+
+    // Re-Audit #21 P2: live Flutter geometry + trailing `End` placement + `#goN` tap dispatch at 390x844 DPR 1!
+    final tappedUris = <String>[];
+    tester.view.devicePixelRatio = 1.0;
+    tester.view.physicalSize = const Size(390, 844);
+    await tester.pumpWidget(
+      Directionality(
+        textDirection: TextDirection.ltr,
+        child: MediaQuery(
+          data: const MediaQueryData(size: Size(390, 844)),
+          child: ClippedFloatScreen(
+            onRequest: (req) {
+              if (req.uri != null) tappedUris.add(req.uri!);
+            },
+          ),
+        ),
+      ),
+    );
+    expect(tester.takeException(), isNull);
+    final cfFloats = find.byType(FloatText);
+    expect(cfFloats, findsNWidgets(6));
+
+    Future<void> checkClippedFloat(int idx, double expectedH, String tapLabel, String expectedUri, String desc) async {
+      final ft = cfFloats.at(idx);
+      final sz = tester.getSize(ft);
+      expect(sz.height, closeTo(expectedH, 0.01), reason: '\$desc height must be \$expectedH (got \${sz.height})');
+      final rft = tester.renderObject<RenderFloatText>(ft);
+      final lines = rft.debugLines;
+      expect(lines, isNotEmpty, reason: '\$desc must lay out lines');
+      expect(lines.last.text.trim().endsWith('End'), isTrue, reason: '\$desc last line must contain End (got \${lines.last.text})');
+      expect(lines.last.y, lessThan(160.0), reason: '\$desc trailing End must sit beside the 160px float (y=\${lines.last.y})');
+      expect(lines.last.x, greaterThanOrEqualTo(32.0), reason: '\$desc trailing End must be offset right of 32px float (x=\${lines.last.x})');
+      tappedUris.clear();
+      await tester.tap(find.descendant(of: ft, matching: find.text(tapLabel)).first);
+      await tester.pump();
+      expect(tappedUris, [expectedUri], reason: 'Tapping \$tapLabel in \$desc must dispatch \$expectedUri');
+    }
+
+    await checkClippedFloat(0, 120.0, '中', '#go1', 'CJK 10-char line-height:60px');
+    await checkClippedFloat(1, 44.0, '中', '#go2', 'CJK 10-char line-height:22px');
+    await checkClippedFloat(2, 164.0, 'CCCC-', '#go3', 'Hyphenated AAAABBBB-CCCC-DDDD line-height:60px');
+    await checkClippedFloat(3, 82.0, '文，', '#go4', 'Kinsoku 中文，中文。 line-height:60px');
+    await checkClippedFloat(4, 60.0, 'か\u3099', '#go5', 'Combining dakuten ka+dakuten line-height:60px');
+    await checkClippedFloat(5, 104.0, 'AAAA-1234', '#go6', 'Numeric hyphen AAAA-1234 line-height:60px');
   });
 }
 ''');
