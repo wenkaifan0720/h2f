@@ -133,6 +133,7 @@ extension _Inline on Emitter {
     double sliceStart = 0.0,
     double sliceEnd = 1.0,
     bool stripLineHeight = false,
+    List<String>? rawLayers,
   }) {
     final effBaseT = stripLineHeight ? _stripPositiveLeading(baseT) : baseT;
     final rtl = _rtl(parentNode);
@@ -141,6 +142,107 @@ extension _Inline on Emitter {
     final sa = isSlice ? (rtl ? (1.0 - sliceEnd) : sliceStart) : 0.0;
     final sb = isSlice ? (rtl ? (1.0 - sliceStart) : sliceEnd) : 1.0;
     final sliceW = sb - sa;
+
+    X buildWhiteText() {
+      final whiteRuns = <(String, Map<String, String>)>[];
+      final whiteNodes = <Map<String, String>, Node>{};
+      for (final (s, st) in runs) {
+        final nextSt = _maskTextMap(stripLineHeight ? _stripPositiveLeading(st) : st, visible: true);
+        if (runNodes[st] case final sn?) whiteNodes[nextSt] = sn;
+        whiteRuns.add((s, nextSt));
+      }
+      final whiteBaseT = _maskTextMap(effBaseT, visible: true);
+      final firstStyle = _textStyle(
+        whiteRuns.first.$2,
+        emoji: emoji,
+        node: whiteNodes[whiteRuns.first.$2] ?? parentNode,
+      );
+      final sameStyle = whiteRuns.skip(1).every(
+        (p) => _textStyle(p.$2, emoji: emoji, node: whiteNodes[p.$2] ?? parentNode).key == firstStyle.key,
+      );
+      final named = <String, X?>{
+        'style': sameStyle ? firstStyle : _textStyle(whiteBaseT, emoji: emoji, node: parentNode),
+        'textDirection': rtl ? const Lit('TextDirection.rtl') : null,
+        'softWrap': wraps ? null : const Lit('false'),
+        'overflow': wraps ? null : const Lit('TextOverflow.visible'),
+      };
+      return sameStyle
+          ? Call('Text', pos: [_Text._paragraphLiteral(whiteRuns.map((p) => p.$1).join())], named: named)
+          : _rich(whiteRuns, whiteBaseT, named, emoji, whiteNodes, parentNode);
+    }
+
+    // Isolated offscreen `Blend(srcOver)` + `Blend(dstIn)` glyph composite when
+    // a partial non-`text` box tile (`50% 100% no-repeat`, `4px 4px at 8px 6px`,
+    // or an interleaved partial tile between text layers) sits above an opaque
+    // text layer. Because the glyph composite is opaque (alpha == 1.0), painting
+    // it over `InlineBox` / `InlineFrameSpan` preserves exact CSS z-order with
+    // zero double alpha, single semantics, and exact alphabetic baseline!
+    if (rawLayers != null && !hasEmojiRun && _Backgrounds._hasPartialUpperLayers(rawLayers)) {
+      final stackChildren = <X>[];
+      var hasOverlappingPartial = false;
+      for (var i = rawLayers.length - 1; i >= 0; i--) {
+        final item = rawLayers[i];
+        if (item.startsWith(_Backgrounds._partialUpperPrefix)) {
+          final idx = int.tryParse(item.substring(_Backgrounds._partialUpperPrefix.length));
+          if (idx == null) continue;
+          final d = _slicedPartialLayerDecoration(
+            owner,
+            idx,
+            sliceStart: sliceStart,
+            sliceEnd: sliceEnd,
+            rtl: rtl,
+          );
+          if (d != null) {
+            hasOverlappingPartial = true;
+            stackChildren.add(
+              Call('Positioned.fill', named: {'child': Call('DecoratedBox', named: {'decoration': d})}),
+            );
+          }
+          continue;
+        }
+        final rawLayer = item.startsWith(_Backgrounds._upperOverlayPrefix)
+            ? item.substring(_Backgrounds._upperOverlayPrefix.length)
+            : item;
+        final layerGrads = _textClipGradients(owner, [rawLayer]);
+        for (final g in layerGrads) {
+          final Call dec;
+          if (isSlice) {
+            _usesCssBox = true;
+            final wf = double.parse((1.0 / sliceW).toStringAsFixed(4));
+            final xPos = (1.0 - sliceW).abs() > 1e-6 ? double.parse((sa / (1.0 - sliceW)).toStringAsFixed(4)) : 0.0;
+            dec = Call(
+              'GradientBand',
+              named: {'gradient': g, 'widthFactor': nx(wf), if (xPos != 0) 'x': nx(xPos)},
+            );
+          } else {
+            dec = Call('BoxDecoration', named: {'gradient': g});
+          }
+          stackChildren.add(
+            Call('Positioned.fill', named: {'child': Call('DecoratedBox', named: {'decoration': dec})}),
+          );
+        }
+      }
+      if (hasOverlappingPartial && stackChildren.isNotEmpty) {
+        _usesCssBox = true;
+        stackChildren.add(
+          Call('Blend', named: {'mode': const Lit('BlendMode.dstIn'), 'child': buildWhiteText()}),
+        );
+        return Call(
+          'Blend',
+          named: {
+            'mode': const Lit('BlendMode.srcOver'),
+            'child': Call(
+              'Stack',
+              named: {
+                'fit': const Lit('StackFit.passthrough'),
+                'clipBehavior': const Lit('Clip.none'),
+                'children': ListX(stackChildren),
+              },
+            ),
+          },
+        );
+      }
+    }
 
     X buildLayer(X grad, {required bool isTopLayer}) {
       if (hasEmojiRun) {
@@ -205,31 +307,7 @@ extension _Inline on Emitter {
       }
 
       // Plain non-emoji runs: white glyphs inside ClipRect(ShaderMask(srcIn)).
-      final whiteRuns = <(String, Map<String, String>)>[];
-      final whiteNodes = <Map<String, String>, Node>{};
-      for (final (s, st) in runs) {
-        final nextSt = _maskTextMap(stripLineHeight ? _stripPositiveLeading(st) : st, visible: true);
-        if (runNodes[st] case final sn?) whiteNodes[nextSt] = sn;
-        whiteRuns.add((s, nextSt));
-      }
-      final whiteBaseT = _maskTextMap(effBaseT, visible: true);
-      final firstStyle = _textStyle(
-        whiteRuns.first.$2,
-        emoji: emoji,
-        node: whiteNodes[whiteRuns.first.$2] ?? parentNode,
-      );
-      final sameStyle = whiteRuns.skip(1).every(
-        (p) => _textStyle(p.$2, emoji: emoji, node: whiteNodes[p.$2] ?? parentNode).key == firstStyle.key,
-      );
-      final named = <String, X?>{
-        'style': sameStyle ? firstStyle : _textStyle(whiteBaseT, emoji: emoji, node: parentNode),
-        'textDirection': rtl ? const Lit('TextDirection.rtl') : null,
-        'softWrap': wraps ? null : const Lit('false'),
-        'overflow': wraps ? null : const Lit('TextOverflow.visible'),
-      };
-      final X textW = sameStyle
-          ? Call('Text', pos: [_Text._paragraphLiteral(whiteRuns.map((p) => p.$1).join())], named: named)
-          : _rich(whiteRuns, whiteBaseT, named, emoji, whiteNodes, parentNode);
+      final textW = buildWhiteText();
       final X shaderBody;
       if (isSlice) {
         final shift = double.parse((sa / sliceW).toStringAsFixed(4));
@@ -579,6 +657,7 @@ extension _Inline on Emitter {
                   sliceStart: sa,
                   sliceEnd: sb,
                   stripLineHeight: true,
+                  rawLayers: runClip.layers,
                 );
                 if (activeLink != null) masked = _ownerOf(activeLink, _tapOf(activeLink, masked));
                 spaces.content();
@@ -611,6 +690,7 @@ extension _Inline on Emitter {
               sliceStart: sa,
               sliceEnd: sb,
               stripLineHeight: true,
+              rawLayers: runClip.layers,
             );
             if (activeLink != null) masked = _ownerOf(activeLink, _tapOf(activeLink, masked));
             spaces.content();
@@ -885,6 +965,7 @@ extension _Inline on Emitter {
               parentNode: kn,
               wraps: kWraps,
               stripLineHeight: true,
+              rawLayers: layers,
             );
             if (upperDecs.isNotEmpty) {
               final horizInset = pad + bor;
@@ -965,7 +1046,6 @@ extension _Inline on Emitter {
           named: {
             'style': kStyle.key == 'TextStyle()' ? null : kStyle,
             'font': kFontDiff,
-            'verticalAlign': va,
             'whiteSpace': kt['white-space'] == t['white-space'] ? null : _whiteSpace(kt['white-space']),
             'padding': boxPad.isZero ? null : _insets(boxPad, of: kn),
             'decoration': boxDecs.last,
@@ -980,7 +1060,7 @@ extension _Inline on Emitter {
             named: {
               'key': isOuter && options.keys && kn.id != null ? Call('Key', pos: [Lit(str(kn.id!))]) : null,
               'font': kFontDiff,
-              'verticalAlign': va,
+              'verticalAlign': isOuter ? va : null,
               'padding': outerVertPad.isZero ? null : _insets(outerVertPad, of: kn),
               'margin': isOuter && !margin.isZero ? _insets(margin, prop: 'margin', of: kn) : null,
               'decoration': boxDecs[j],

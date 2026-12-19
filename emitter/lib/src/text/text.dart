@@ -820,10 +820,11 @@ extension _Text on Emitter {
           if (p.$3 != null || p.$4 != null) return false;
           final runNode = styleNodes[p.$2] ?? n;
           final clip = _nearestTextClip(runNode);
-          if (clip == null || clip.wholeBox || _display(clip.owner) != 'inline') return false;
+          if (clip == null || clip.wholeBox) return false;
           final fillArgb = _effectiveTextFillArgb(p.$2, node: runNode);
           if (fillArgb == null || (fillArgb >>> 24) != 0) return false;
-          return _textClipGradients(clip.owner, clip.layers).length > 1;
+          if (_Backgrounds._hasPartialUpperLayers(clip.layers)) return true;
+          return _display(clip.owner) == 'inline' && _textClipGradients(clip.owner, clip.layers).length > 1;
         });
     final useGapClip = hasGapSpan || hasMultiLayerInlineClip;
     var emittedGapWidget = hasGapSpan;
@@ -853,7 +854,7 @@ extension _Text on Emitter {
     if (useGapClip) {
       // Tag text entries in `out` that belong to a non-whole-box `background-clip: text`
       // owner, keeping embedded emoji runs inside the same owner so `A 👋 B` stays one ramp.
-      final entryClip = List<({Node owner, List<X> grads, bool isEmoji})?>.filled(out.length, null);
+      final entryClip = List<({Node owner, List<X> grads, List<String> layers, bool isEmoji})?>.filled(out.length, null);
       var anyGapClipped = false;
       final ownersSeen = <Node>{};
       for (var i = 0; i < out.length; i++) {
@@ -867,7 +868,7 @@ extension _Text on Emitter {
         final grads = _textClipGradients(clip.owner, clip.layers);
         if (grads.isEmpty) continue;
         final isEmojiRun = st['_emoji-run'] == '1';
-        entryClip[i] = (owner: clip.owner, grads: grads, isEmoji: isEmojiRun);
+        entryClip[i] = (owner: clip.owner, grads: grads, layers: clip.layers, isEmoji: isEmojiRun);
         ownersSeen.add(clip.owner);
         if (isEmojiRun || (!_isBreakControlOnly(s) && s.trim().isNotEmpty)) {
           anyGapClipped = true;
@@ -962,6 +963,7 @@ extension _Text on Emitter {
                 wraps: wraps,
                 sliceStart: sa,
                 sliceEnd: sb,
+                rawLayers: ec.layers,
               );
               emittedGapWidget = true;
               nextOut.add((
@@ -1009,6 +1011,7 @@ extension _Text on Emitter {
                     wraps: true,
                     sliceStart: sa,
                     sliceEnd: sb,
+                    rawLayers: ec.layers,
                   );
                   emittedGapWidget = true;
                   nextOut.add((

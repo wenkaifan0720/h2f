@@ -2842,6 +2842,7 @@ extension _Flow on Emitter {
                       sliceStart: sa,
                       sliceEnd: sb,
                       stripLineHeight: true,
+                      rawLayers: runClip.layers,
                     );
                     if (activeLink != null) masked = _ownerOf(activeLink, _tapOf(activeLink, masked));
                     out.add(
@@ -2879,6 +2880,7 @@ extension _Flow on Emitter {
                   sliceStart: sa,
                   sliceEnd: sb,
                   stripLineHeight: true,
+                  rawLayers: runClip.layers,
                 );
                 if (activeLink != null) masked = _ownerOf(activeLink, _tapOf(activeLink, masked));
                 out.add(
@@ -3137,6 +3139,7 @@ extension _Flow on Emitter {
                     parentNode: kn,
                     wraps: kWraps,
                     stripLineHeight: true,
+                    rawLayers: layers,
                   );
                   final horizInset = pad + bor;
                   if (!horizInset.isZero) {
