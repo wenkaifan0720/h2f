@@ -145,7 +145,7 @@ void main() {
       );
     });
 
-    test('pattern assignments including shorthand (:width)', () {
+    test('pattern assignments including shorthand (:width) and wrapped unary patterns', () {
       expect(
         renameDartExpression('(() { (:width) = (width: 1); return width; })()', 'width', 'width2'),
         '(() { (width: width2) = (width: 1); return width2; })()',
@@ -153,6 +153,30 @@ void main() {
       expect(
         renameDartExpression('(() { (: /* keep */ width) = (width: 1); return width; })()', 'width', 'width2'),
         '(() { (width: /* keep */ width2) = (width: 1); return width2; })()',
+      );
+      expect(
+        renameDartExpression('(() { final Object v = width; (:width as int) = (width: v); return width; })()', 'width', 'width2'),
+        '(() { final Object v = width2; (width: width2 as int) = (width: v); return width2; })()',
+      );
+      expect(
+        renameDartExpression('(() { (:(width)) = (width: width); return width; })()', 'width', 'width2'),
+        '(() { (width:(width2)) = (width: width2); return width2; })()',
+      );
+      expect(
+        renameDartExpression('(() { final int? v = width; (:width!) = (width: v); return width; })()', 'width', 'width2'),
+        '(() { final int? v = width2; (width: width2!) = (width: v); return width2; })()',
+      );
+      expect(
+        renameDartExpression('(() { final Object? v = width; (:((width!) as int)) = (width: v); return width; })()', 'width', 'width2'),
+        '(() { final Object? v = width2; (width:((width2!) as int)) = (width: v); return width2; })()',
+      );
+      expect(
+        renameDartExpression('(() { (width: width as int) = (width: width); return width; })()', 'width', 'width2'),
+        '(() { (width: width2 as int) = (width: width2); return width2; })()',
+      );
+      expect(
+        renameDartExpression('(() { ((width as int),) = (width,); return width; })()', 'width', 'width2'),
+        '(() { ((width2 as int),) = (width2,); return width2; })()',
       );
       expect(
         renameDartExpression('(() { var width = 0; (:width) = (width: 1); return width; })()', 'width', 'width2'),

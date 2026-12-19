@@ -896,8 +896,10 @@ extension _PureStates on Emitter {
               return memo[c] = identical(ni, c.item) ? c : Cond(c.test, ni);
             case ForX f:
               final nd = f.data == null ? null : visit(f.data!);
-              final nextCount = f.countExpr == null ? null : renameDartExpression(f.countExpr!, oldId, newId);
               final curB = f.countExpr != null ? f.binder : (f.count != null ? 'i' : f.binder);
+              final nextCount = f.countExpr == null || curB == oldId
+                  ? f.countExpr
+                  : renameDartExpression(f.countExpr!, oldId, newId);
               final nb = curB == oldId ? f.body : visit(f.body);
               if (identical(nd, f.data) && nextCount == f.countExpr && identical(nb, f.body)) {
                 return memo[f] = f;
@@ -1125,6 +1127,7 @@ extension _PureStates on Emitter {
                   suffix++;
                   newB = '$baseB$suffix';
                 }
+                final renamedCount = f.countExpr == null ? null : renameDartExpression(f.countExpr!, curB, newB);
                 final renamed = renameFreeInSubtree(
                   f.body,
                   curB,
@@ -1134,7 +1137,7 @@ extension _PureStates on Emitter {
                 );
                 final nb = visit(renamed, {...active, newB});
                 return f.countExpr != null
-                    ? ForX.indexed(newB, f.countExpr!, nb)
+                    ? ForX.indexed(newB, renamedCount!, nb)
                     : f.count != null
                     ? ForX.indexed(newB, '${f.count}', nb)
                     : ForX(newB, nd, nb);

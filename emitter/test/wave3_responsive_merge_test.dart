@@ -6388,5 +6388,207 @@ void main() {
         }
       },
     );
+
+    test(
+      'Audit #18 P2 live Flutter test: wrapped shorthand pattern assignments and self-referencing/shadowed slotLoop countExpr',
+      () {
+        Map<String, dynamic> makeSingleLoop(String binder, String count, String expr) => _el(
+          'body',
+          id: 'b',
+          style: const {'display': 'block'},
+          kids: [
+            _el(
+              'div',
+              id: 'row',
+              style: const {'display': 'flex', 'column-gap': '1%'},
+              kids: [
+                {
+                  'id': 'tile',
+                  'tag': 'div',
+                  'slotLoop': {'var': binder, 'count': count},
+                  'style': const {'display': 'block', 'width': '100px', 'height': '24px', 'background-color': 'rgb(1, 2, 3)'},
+                  'children': [
+                    {
+                      'id': 'slot',
+                      'tag': 'div',
+                      'style': const {'display': 'block'},
+                      'slotExpr': expr,
+                    },
+                  ],
+                },
+                {
+                  'id': 'sep',
+                  'tag': 'div',
+                  'style': const {'display': 'block', 'width': '50px', 'height': '24px'},
+                  'states': const {
+                    'sep:hover': {
+                      'style': {'width': '120px', 'background-color': 'rgb(10, 11, 12)'},
+                    },
+                  },
+                  'children': const [
+                    {'text': 'Sep'},
+                  ],
+                },
+              ],
+            ),
+          ],
+        );
+
+        final nestedShadowedCountBody = _el(
+          'body',
+          id: 'b',
+          style: const {'display': 'block'},
+          kids: [
+            _el(
+              'div',
+              id: 'stack',
+              style: const {'display': 'flex', 'flex-direction': 'column', 'row-gap': '4px'},
+              kids: [
+                {
+                  'id': 'row',
+                  'tag': 'div',
+                  'slotLoop': const {'var': 'width', 'count': '2'},
+                  'style': const {'display': 'flex', 'column-gap': '1%'},
+                  'children': [
+                    {
+                      'id': 'tile',
+                      'tag': 'div',
+                      'slotLoop': const {'var': 'width', 'count': '([true, true, true, false][width] ? 4 : 0)'},
+                      'style': const {'display': 'block', 'width': '100px', 'height': '24px', 'background-color': 'rgb(1, 2, 3)'},
+                      'states': const {
+                        'tile:hover': {
+                          'style': {'width': '120px', 'background-color': 'rgb(10, 11, 12)'},
+                        },
+                      },
+                      'children': [
+                        {
+                          'id': 'slot',
+                          'tag': 'div',
+                          'style': const {'display': 'block'},
+                          'slotExpr': 'Text(width.toString())',
+                        },
+                      ],
+                    },
+                  ],
+                },
+              ],
+            ),
+          ],
+        );
+
+        final tmp = Directory.systemTemp.createTempSync('h2f_wave3_audit18_');
+        try {
+          writePackage(
+            [
+              _makePage(
+                makeSingleLoop(
+                  'width',
+                  '3',
+                  'Text((() { final Object v = width; (:width as int) = (width: v); return width.toString(); })())',
+                ),
+                id: 'cast_pattern',
+                stateIndex: const {'sep:hover': ['sep']},
+              ),
+              _makePage(
+                makeSingleLoop(
+                  'width',
+                  '3',
+                  'Text((() { (:(width)) = (width: width); return width.toString(); })())',
+                ),
+                id: 'paren_pattern',
+                stateIndex: const {'sep:hover': ['sep']},
+              ),
+              _makePage(
+                makeSingleLoop(
+                  'width',
+                  '3',
+                  'Text((() { final v = int.tryParse(width.toString()); (:width!) = (width: v); return width.toString(); })())',
+                ),
+                id: 'null_pattern',
+                stateIndex: const {'sep:hover': ['sep']},
+              ),
+              _makePage(
+                makeSingleLoop(
+                  'width',
+                  '([true, true, true, false][width] ? 4 : 0)',
+                  'Text(width.toString())',
+                ),
+                id: 'self_count',
+                stateIndex: const {'sep:hover': ['sep']},
+              ),
+              _makePage(
+                nestedShadowedCountBody,
+                id: 'nested_shadowed_count',
+                stateIndex: const {'tile:hover': ['tile']},
+              ),
+            ],
+            tmp.path,
+            name: 'h2f_wave3_audit18',
+            options: const Options(plain: true, states: true, foldRepeats: true, splitStyles: true),
+          );
+
+          expect(
+            File('${tmp.path}/lib/src/cast_pattern.dart').readAsStringSync(),
+            contains('(width: width2 as int) = (width: v);'),
+          );
+          expect(
+            File('${tmp.path}/lib/src/paren_pattern.dart').readAsStringSync(),
+            contains('(width: (width2)) = (width: width2);'),
+          );
+          expect(
+            File('${tmp.path}/lib/src/null_pattern.dart').readAsStringSync(),
+            contains('(width: width2!) = (width: v);'),
+          );
+          expect(
+            File('${tmp.path}/lib/src/self_count.dart').readAsStringSync(),
+            contains('for (var width2 = 0; width2 < ([true, true, true, false][width2] ? 4 : 0); width2++)'),
+          );
+          final nestedSrc = File('${tmp.path}/lib/src/nested_shadowed_count.dart').readAsStringSync();
+          expect(nestedSrc, contains('for (var width2 = 0; width2 < 2; width2++)'));
+          expect(nestedSrc, contains('for (var width3 = 0; width3 < ([true, true, true, false][width3] ? 4 : 0); width3++)'));
+
+          final pubGet = Process.runSync('flutter', ['pub', 'get'], workingDirectory: tmp.path);
+          expect(pubGet.exitCode, 0, reason: 'flutter pub get failed:\n${pubGet.stdout}\n${pubGet.stderr}');
+
+          final analyzeRes = Process.runSync(
+            'flutter',
+            ['analyze', '--fatal-infos', '--fatal-warnings'],
+            workingDirectory: tmp.path,
+          );
+          expect(analyzeRes.exitCode, 0, reason: 'flutter analyze failed:\n${analyzeRes.stdout}\n${analyzeRes.stderr}');
+
+          final testDir = Directory('${tmp.path}/test')..createSync(recursive: true);
+          File('${testDir.path}/audit18_runtime_test.dart').writeAsStringSync('''
+import 'package:flutter/material.dart';
+import 'package:flutter_test/flutter_test.dart';
+import 'package:h2f_wave3_audit18/h2f_wave3_audit18.dart';
+
+void main() {
+  for (final (name, page) in screens.take(4)) {
+    testWidgets('Audit #18 \$name renders expected tiles', (tester) async {
+      await tester.pumpWidget(MaterialApp(home: Scaffold(body: page)));
+      await tester.pumpAndSettle();
+      expect(tester.widgetList<Text>(find.byType(Text)).map((t) => t.data).toList(), ['0', '1', '2', 'Sep']);
+    });
+  }
+
+  testWidgets('Audit #18 nested_shadowed_count shadows inner countExpr independently', (tester) async {
+    await tester.pumpWidget(const MaterialApp(home: Scaffold(body: NestedShadowedCount())));
+    await tester.pumpAndSettle();
+    expect(
+      tester.widgetList<Text>(find.byType(Text)).map((t) => t.data).toList(),
+      ['0', '1', '2', '0', '1', '2'],
+    );
+  });
+}
+''');
+
+          final testRes = Process.runSync('flutter', ['test', 'test/audit18_runtime_test.dart'], workingDirectory: tmp.path);
+          expect(testRes.exitCode, 0, reason: 'flutter test failed:\n${testRes.stdout}\n${testRes.stderr}');
+        } finally {
+          if (tmp.existsSync()) tmp.deleteSync(recursive: true);
+        }
+      },
+    );
   });
 }

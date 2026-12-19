@@ -184,12 +184,20 @@ final class _FreeVarRenamer extends RecursiveAstVisitor<void> {
   @override
   void visitAssignedVariablePattern(AssignedVariablePattern node) {
     if (node.name.lexeme != oldId) return;
-    final parent = node.parent;
-    if (parent is PatternField && parent.name != null && parent.name!.name == null) {
-      // Shorthand record/object pattern assignment `(:width) = ...` must keep
-      // the field name explicit when the target variable is renamed:
-      // `(width: width2) = ...`.
-      final colonOffset = parent.name!.colon.offset;
+    // Unwrap unary pattern wrappers (`CastPattern`, `NullAssertPattern`,
+    // `NullCheckPattern`, `ParenthesizedPattern`) matching Dart's
+    // `PatternField.effectiveName` / `DartPattern.variablePattern` rules so
+    // shorthand assignments like `(:width as int)`, `(:width!)`, and
+    // `(:(width))` keep the inferred field name explicit when renamed.
+    AstNode? ancestor = node.parent;
+    while (ancestor is CastPattern ||
+        ancestor is NullAssertPattern ||
+        ancestor is NullCheckPattern ||
+        ancestor is ParenthesizedPattern) {
+      ancestor = ancestor?.parent;
+    }
+    if (ancestor is PatternField && ancestor.name != null && ancestor.name!.name == null) {
+      final colonOffset = ancestor.name!.colon.offset;
       if (colonOffset + 1 == node.name.offset) {
         _record(colonOffset, node.name.end, '$oldId: $newId');
         return;
