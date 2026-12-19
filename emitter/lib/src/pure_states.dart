@@ -157,6 +157,7 @@ extension _PureStates on Emitter {
     'HtmlRequest',
     'Key',
     'ValueKey',
+    '_Sk',
     'Cubic',
     'Duration',
     // Non-widget css_box / Flutter decorations, clippers, borders, table widths, tweens
@@ -1670,8 +1671,12 @@ extension _PureStates on Emitter {
         }
         recordOwnerScope(owner, isWrite: true);
         writtenBoolKeys.add((owner, atom));
-        if (curDef != null && defOwners.containsKey(owner)) {
-          defOwnerWrittenAtoms.putIfAbsent((curDef, owner), () => <String>{}).add(atom);
+        if (curDef != null) {
+          if (defOwners.containsKey(owner)) {
+            defOwnerWrittenAtoms.putIfAbsent((curDef, owner), () => <String>{}).add(atom);
+          } else {
+            slotUsageInDefs.add('b:$owner:$atom');
+          }
         }
       }
 
@@ -2011,16 +2016,39 @@ extension _PureStates on Emitter {
           }
         }
       }
+      final anyReadConcreteAtoms = <(String, String)>{...readBoolKeys};
       for (final e in defOwnerReadAtoms.entries) {
         final (d, repOwner) = e.key;
         final paramName = d.owners[repOwner];
         if (paramName == null) continue;
         final passed = passedOwnersByDefParam[(d, paramName)];
+        for (final atom in e.value) {
+          anyReadConcreteAtoms.add((repOwner, atom));
+        }
         if (passed == null) continue;
         for (final concrete in passed) {
           ownerDefs.putIfAbsent(concrete, () => <_Def?>{}).add(d);
           for (final atom in e.value) {
             atomDefs.putIfAbsent((concrete, atom), () => <_Def?>{}).add(d);
+            anyReadConcreteAtoms.add((concrete, atom));
+          }
+        }
+      }
+      // Write-only parameterized owners inside a `_Def` (e.g. `.box:hover` /
+      // `.box:active` / `.box:focus-within { order: -1 }` where the read lives
+      // only in the parent's order condition) MUST be marked dynamic so Phase
+      // 6c wires a per-call `ValueNotifier<bool>` parameter (or `.flag(...)`)
+      // instead of dropping the writer or emitting an out-of-scope parent field!
+      for (final e in defOwnerWrittenAtoms.entries) {
+        final (d, repOwner) = e.key;
+        final paramName = d.owners[repOwner];
+        if (paramName == null) continue;
+        final passed = passedOwnersByDefParam[(d, paramName)];
+        final allConcrete = <String>{repOwner, ...?passed};
+        for (final atom in e.value) {
+          if (allConcrete.any((o) => anyReadConcreteAtoms.contains((o, atom)))) {
+            dynamicOwners.add('$repOwner:$atom');
+            slotUsageInDefs.add('__dyn__');
           }
         }
       }
@@ -2302,7 +2330,7 @@ extension _PureStates on Emitter {
             concreteOwners.any(groupSlotsByOwner.containsKey) ||
             forwardedEdges.any((edge) => identical(edge.$1.$1, d) && edge.$1.$2 == paramName) ||
             readA.any((a) => !locAtoms.contains(a)) ||
-            writeA.any((a) => !locAtoms.contains(a) && !localPointerAtoms.contains(a));
+            writeA.any((a) => !locAtoms.contains(a) && (!localPointerAtoms.contains(a) || dynamicOwners.contains('$repOwner:$a')));
 
         if (!stillNeedsParam && (loopDirectCalls.isNotEmpty || loopRecordCalls.isNotEmpty)) {
           final dataUseCount = <_DataDecl, int>{};
@@ -4461,9 +4489,11 @@ extension _PureStates on Emitter {
                 if (curDef != null && typedNotifierParam[(curDef, owner, 'active')] != null) {
                   final np = typedNotifierParam[(curDef, owner, 'active')]!;
                   nf = defIsStateful ? 'widget.$np' : np;
-                } else if (defOwners[owner] case final paramName? when dynamicOwners.contains('$owner:active')) {
-                  final refParam = defIsStateful ? 'widget.$paramName' : paramName;
-                  nf = dynamicFlagExpr(refParam, 'active', inDef: inDef);
+                } else if (defOwners[owner] case final paramName?) {
+                  if (dynamicOwners.contains('$owner:active')) {
+                    final refParam = defIsStateful ? 'widget.$paramName' : paramName;
+                    nf = dynamicFlagExpr(refParam, 'active', inDef: inDef);
+                  }
                 } else if (boolSlots[(owner, 'active')] case final b?) {
                   nf = notifierExpr(b.fieldName, inDef: inDef);
                 }
@@ -4555,9 +4585,11 @@ extension _PureStates on Emitter {
                   if (curDef != null && typedNotifierParam[(curDef, owner, 'hover')] != null) {
                     final np = typedNotifierParam[(curDef, owner, 'hover')]!;
                     nf = defIsStateful ? 'widget.$np' : np;
-                  } else if (defOwners[owner] case final paramName? when dynamicOwners.contains('$owner:hover')) {
-                    final refParam = defIsStateful ? 'widget.$paramName' : paramName;
-                    nf = dynamicFlagExpr(refParam, 'hover', inDef: inDef);
+                  } else if (defOwners[owner] case final paramName?) {
+                    if (dynamicOwners.contains('$owner:hover')) {
+                      final refParam = defIsStateful ? 'widget.$paramName' : paramName;
+                      nf = dynamicFlagExpr(refParam, 'hover', inDef: inDef);
+                    }
                   } else if (boolSlots[(owner, 'hover')] case final b?) {
                     nf = notifierExpr(b.fieldName, inDef: inDef);
                   }

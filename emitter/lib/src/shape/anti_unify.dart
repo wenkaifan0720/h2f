@@ -52,6 +52,7 @@ const _nonWidgetCalls = {
   'HtmlRequest',
   'Key',
   'ValueKey',
+  '_Sk',
   'GlobalKey',
   'ObjectKey',
   'UniqueKey',

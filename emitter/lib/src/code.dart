@@ -1520,6 +1520,15 @@ class Tokens {
     return name;
   }
 
+  /// Resolves a breakpoint token identifier (e.g. `sm`, `bp501`) back to its
+  /// numeric width threshold when claimed by this [Tokens] table.
+  int? breakpointValue(String name) {
+    for (final e in _breakpoints.entries) {
+      if (e.value == name) return e.key;
+    }
+    return null;
+  }
+
   /// The name of the responsive text style [p] picks, given out the first
   /// time it is asked for.
   String responsive(Pick p) {

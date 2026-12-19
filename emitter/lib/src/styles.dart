@@ -883,80 +883,11 @@ class _StyleSheet {
     }
   }
 
-  /// Whether [expr] contains a free value reference to [name] outside string
-  /// literals, member accesses (`.name`), and Dart named-argument / record
-  /// field labels (`(name: ...)` / `(a: 1, name: ...)`).
-  ///
-  /// Tracks enclosing delimiters `(`, `[`, `{` so `:` after an identifier is
-  /// only treated as a label when the innermost enclosing delimiter is `(`
-  /// (never map literal keys `{accent: 1}` / `{b: 1, accent: 2}`, nor ternary
-  /// true arms `cond ? accent : other`).
-  static bool exprRefsIdentifier(String expr, String name) {
-    if (name.isEmpty || !expr.contains(name)) return false;
-    bool isIdentChar(int c) =>
-        (c >= 0x30 && c <= 0x39) || (c >= 0x41 && c <= 0x5A) || (c >= 0x61 && c <= 0x7A) || c == 0x5F;
-    final len = expr.length;
-    final nLen = name.length;
-    final delims = <int>[];
-    var i = 0;
-    int? quote;
-    var isRaw = false;
-    while (i < len) {
-      final c = expr.codeUnitAt(i);
-      if (quote != null) {
-        if (!isRaw && c == 0x5C /* \ */ ) {
-          i += 2;
-          continue;
-        }
-        if (c == quote) {
-          quote = null;
-          isRaw = false;
-        }
-        i++;
-        continue;
-      }
-      if (c == 0x27 /* ' */ || c == 0x22 /* " */ ) {
-        isRaw = i > 0 && expr.codeUnitAt(i - 1) == 0x72 /* r */ && (i == 1 || !isIdentChar(expr.codeUnitAt(i - 2)));
-        quote = c;
-        i++;
-        continue;
-      }
-      if (c == 0x28 /* ( */ || c == 0x5B /* [ */ || c == 0x7B /* { */ ) {
-        delims.add(c);
-        i++;
-        continue;
-      }
-      if (c == 0x29 /* ) */ || c == 0x5D /* ] */ || c == 0x7D /* } */ ) {
-        if (delims.isNotEmpty) delims.removeLast();
-        i++;
-        continue;
-      }
-      if (i + nLen <= len && expr.startsWith(name, i)) {
-        final leftOk = i == 0 || (!isIdentChar(expr.codeUnitAt(i - 1)) && expr.codeUnitAt(i - 1) != 0x2E /* . */ );
-        final rightOk = i + nLen == len || !isIdentChar(expr.codeUnitAt(i + nLen));
-        if (leftOk && rightOk) {
-          var nextIdx = i + nLen;
-          while (nextIdx < len && (expr.codeUnitAt(nextIdx) == 0x20 || expr.codeUnitAt(nextIdx) == 0x0A || expr.codeUnitAt(nextIdx) == 0x09)) {
-            nextIdx++;
-          }
-          var prevIdx = i - 1;
-          while (prevIdx >= 0 && (expr.codeUnitAt(prevIdx) == 0x20 || expr.codeUnitAt(prevIdx) == 0x0A || expr.codeUnitAt(prevIdx) == 0x09)) {
-            prevIdx--;
-          }
-          final inParens = delims.isNotEmpty && delims.last == 0x28 /* ( */;
-          final isNamedArgLabel =
-              inParens &&
-              nextIdx < len &&
-              expr.codeUnitAt(nextIdx) == 0x3A /* : */ &&
-              prevIdx >= 0 &&
-              (expr.codeUnitAt(prevIdx) == 0x28 /* ( */ || expr.codeUnitAt(prevIdx) == 0x2C /* , */ );
-          if (!isNamedArgLabel) return true;
-        }
-      }
-      i++;
-    }
-    return false;
-  }
+  /// Whether [expr] contains a free value reference to [name], parsed via
+  /// `package:analyzer` (`dartExprRefsIdentifier`) so comments, triple-quoted /
+  /// raw strings, interpolations, map keys, ternary arms, named-argument
+  /// labels, and record field labels are all classified accurately.
+  static bool exprRefsIdentifier(String expr, String name) => dartExprRefsIdentifier(expr, name);
 
   static bool _exprRefsIdentifier(String expr, String name) => exprRefsIdentifier(expr, name);
 

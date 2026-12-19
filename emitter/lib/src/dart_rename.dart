@@ -58,6 +58,37 @@ String renameDartExpression(String code, String oldId, String newId) {
   );
 }
 
+/// Returns whether Dart expression or statement-block snippet [code] contains a
+/// free value reference to identifier [name], parsed with `package:analyzer`.
+///
+/// Ignores comments, string literals (unless interpolated via `$name`/`${name}`),
+/// member accesses (`.name`), named-argument / record-field labels, and shadowed
+/// local declarations, while accurately detecting map keys (`{b: 1, name: 2}`),
+/// ternary arms, and string interpolations.
+bool dartExprRefsIdentifier(String code, String name) {
+  if (name.isEmpty || !code.contains(name)) return false;
+  final fnName = name == '__h2f_ref__' ? '__h2f_ref2__' : '__h2f_ref__';
+  for (final (prefix, suffix) in [
+    ('Object? $fnName() => (\n', '\n);'),
+    ('Object? $fnName() {\n', '\n}'),
+    ('Object? $fnName() {\n', ';\n}'),
+    ('Object? $fnName() => [\n', '\n];'),
+  ]) {
+    final parsed = parseString(content: '$prefix$code$suffix', throwIfDiagnostics: false);
+    if (parsed.errors.isEmpty) {
+      final collector = _FreeVarRenamer(
+        oldId: name,
+        newId: name,
+        baseOffset: prefix.length,
+        endOffset: prefix.length + code.length,
+      );
+      parsed.unit.accept(collector);
+      return collector.edits.isNotEmpty;
+    }
+  }
+  return true;
+}
+
 /// Scope-aware alpha-renaming of free references to [oldId] into [newId] inside
 /// a postfix expression suffix [suffix] (e.g. `.foo`, `[i]`, `.bar(i)`,
 /// `..x = i`), parsed as `<sentinel>$suffix`.
