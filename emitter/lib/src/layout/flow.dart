@@ -2746,16 +2746,38 @@ extension _Flow on Emitter {
       var foundEmoji = false;
       Call? tailLinkSpan;
       var tailLinkEndedWordChar = false;
+      Call? mergedPrefixSpan;
       final plainTrail =
           <({List<X> list, int index, String text, Map<String, String> styleT, Node node, bool hasEmoji, bool canWrap})>[];
+
+      bool isCjk(int c) =>
+          (c >= 0x2E80 && c <= 0x9FFF) ||
+          (c >= 0xAC00 && c <= 0xD7AF) ||
+          (c >= 0xF900 && c <= 0xFAFF) ||
+          (c >= 0xFF00 && c <= 0xFFEF);
 
       bool isWordChar(int cu) =>
           cu != 0x20 && cu != 0x09 && cu != 0x0A && cu != 0x0D && cu != 0x0C && cu != 0x2D && cu != 0x200B;
 
+      bool trailEndsWordChar(
+        List<({List<X> list, int index, String text, Map<String, String> styleT, Node node, bool hasEmoji, bool canWrap})>
+            trail,
+      ) {
+        for (var i = trail.length - 1; i >= 0; i--) {
+          final s = trail[i].text;
+          if (s.isEmpty) continue;
+          final cu = s.codeUnitAt(s.length - 1);
+          return isWordChar(cu) && !isCjk(cu);
+        }
+        return false;
+      }
+
       int lastSoftBreakEnd(String s) {
         for (var i = s.length - 1; i >= 0; i--) {
           final cu = s.codeUnitAt(i);
-          if (cu == 0x20 || cu == 0x09 || cu == 0x0A || cu == 0x0D || cu == 0x0C || cu == 0x200B) return i + 1;
+          if (cu == 0x20 || cu == 0x09 || cu == 0x0A || cu == 0x0D || cu == 0x0C || cu == 0x200B || isCjk(cu)) {
+            return i + 1;
+          }
           if (cu == 0x2D && i > 0 && isWordChar(s.codeUnitAt(i - 1))) return i + 1;
         }
         return -1;
@@ -2766,6 +2788,7 @@ extension _Flow on Emitter {
         for (var i = 0; i < s.length; i++) {
           final cu = s.codeUnitAt(i);
           if (cu == 0x20 || cu == 0x09 || cu == 0x0A || cu == 0x0D || cu == 0x0C || cu == 0x200B) return (i, false);
+          if (isCjk(cu)) return (i, false);
           if (cu == 0x2D) {
             if (hadWord) return (i + 1, true);
             continue;
@@ -2775,14 +2798,14 @@ extension _Flow on Emitter {
         return null;
       }
 
-      ({List<String> pieces, bool trailingHyphen, bool endsWordChar}) splitHyphenWord(
+      ({List<String> pieces, bool trailingBreak, bool endsWordChar}) splitSoftWord(
         String tok, {
         required bool prevWordChar,
       }) {
         final pieces = <String>[];
         var start = 0;
         var hadWord = prevWordChar;
-        var lastWasBreakableHyphen = false;
+        var lastWasTrailingBreak = false;
         for (var i = 0; i < tok.length; i++) {
           final cu = tok.codeUnitAt(i);
           if (cu == 0x2D) {
@@ -2790,30 +2813,31 @@ extension _Flow on Emitter {
               pieces.add(tok.substring(start, i + 1));
               start = i + 1;
               hadWord = false;
-              lastWasBreakableHyphen = i == tok.length - 1;
+              lastWasTrailingBreak = i == tok.length - 1;
             }
             continue;
           }
+          if (isCjk(cu)) {
+            if (i > start) pieces.add(tok.substring(start, i));
+            pieces.add(tok.substring(i, i + 1));
+            start = i + 1;
+            hadWord = false;
+            lastWasTrailingBreak = false;
+            continue;
+          }
           hadWord = isWordChar(cu);
-          lastWasBreakableHyphen = false;
+          lastWasTrailingBreak = false;
         }
         if (start < tok.length) pieces.add(tok.substring(start));
-        return (pieces: pieces, trailingHyphen: lastWasBreakableHyphen, endsWordChar: hadWord);
+        return (pieces: pieces, trailingBreak: lastWasTrailingBreak, endsWordChar: hadWord);
       }
 
-      bool nextSiblingAttaches(List<Kid> list, int idx) {
-        for (var j = idx + 1; j < list.length; j++) {
-          final nxt = list[j];
-          if (nxt is Run) {
-            final norm = nxt.text.replaceAll(RegExp(r'[ \n\r\t\f]+'), ' ');
-            if (norm.isEmpty) continue;
-            return !norm.startsWith(' ');
-          }
-          final nn = nxt as Node;
-          if (nn.tag == 'br' || nn.tag == 'wbr' || _floated(nn) || _atomic(nn)) return false;
-          final sub = _inFlow(nn);
-          if (sub.isEmpty) continue;
-          return nextSiblingAttaches(sub, -1);
+      bool containsLinkDescendant(Node root) {
+        for (final kid in _inFlow(root)) {
+          if (kid is! Node) continue;
+          if (kid.tag == 'a' && kid.attrs.containsKey('href')) return true;
+          if (kid.tag == 'br' || kid.tag == 'wbr' || _floated(kid) || _atomic(kid)) continue;
+          if (containsLinkDescendant(kid)) return true;
         }
         return false;
       }
@@ -3010,7 +3034,11 @@ extension _Flow on Emitter {
         return walk(root);
       }
 
-      ({List<X> spans, bool lastEndedWordChar}) buildFlattenedLinkSpans(Node linkNode, Map<String, String> linkT) {
+      ({List<X> spans, bool lastEndedWordChar}) buildFlattenedLinkSpans(
+        Node linkNode,
+        Map<String, String> linkT, {
+        bool prevWordChar = false,
+      }) {
         final rawFrags = <({String text, Map<String, String> styleT, Node node, bool hasEmoji, bool canWrap})>[];
         void collect(Node cur, Map<String, String> curT) {
           final ws = curT['white-space'] ?? 'normal';
@@ -3034,13 +3062,15 @@ extension _Flow on Emitter {
         collect(linkNode, linkT);
         final res = <X>[];
         final curWord = <({String text, Map<String, String> styleT, Node node, bool hasEmoji, bool canWrap})>[];
-        var curWordEndsWordChar = false;
+        var curWordEndsWordChar = prevWordChar;
         var lastFlushedWordChar = false;
         void flushWord() {
           if (curWord.isEmpty) return;
           final wrapsWord = curWord.every((f) => f.canWrap);
           final lastText = curWord.last.text;
-          lastFlushedWordChar = lastText.isNotEmpty && isWordChar(lastText.codeUnitAt(lastText.length - 1));
+          lastFlushedWordChar = lastText.isNotEmpty &&
+              isWordChar(lastText.codeUnitAt(lastText.length - 1)) &&
+              !isCjk(lastText.codeUnitAt(lastText.length - 1));
           final w = _ownerOf(
             linkNode,
             _tapOf(
@@ -3069,18 +3099,25 @@ extension _Flow on Emitter {
           if (!f.canWrap) {
             curWord.add(f);
             if (f.text.isNotEmpty) {
-              curWordEndsWordChar = isWordChar(f.text.codeUnitAt(f.text.length - 1));
+              final cu = f.text.codeUnitAt(f.text.length - 1);
+              curWordEndsWordChar = isWordChar(cu) && !isCjk(cu);
             }
             continue;
           }
-          for (final m in RegExp(r'[ \t\n]+|[^ \t\n]+').allMatches(f.text)) {
+          for (final m in RegExp(r'[ \t\n]+|\u200B+|[^ \t\n\u200B]+').allMatches(f.text)) {
             final tok = m[0]!;
-            if (tok.trim().isEmpty) {
+            if (tok.startsWith('\u200B')) {
               flushWord();
+              curWordEndsWordChar = false;
+              lastFlushedWordChar = false;
+              res.add(Call('TextSpan', named: {'text': Lit(str(_Text._zwsp))}));
+            } else if (tok.trim().isEmpty) {
+              flushWord();
+              curWordEndsWordChar = false;
               lastFlushedWordChar = false;
               res.add(Call('TextSpan', named: {'text': Lit(str(tok))}));
             } else {
-              final sp = splitHyphenWord(tok, prevWordChar: curWordEndsWordChar);
+              final sp = splitSoftWord(tok, prevWordChar: curWordEndsWordChar);
               for (var pi = 0; pi < sp.pieces.length; pi++) {
                 final piece = sp.pieces[pi];
                 curWord.add((
@@ -3090,7 +3127,7 @@ extension _Flow on Emitter {
                   hasEmoji: _Text._emoji.hasMatch(piece),
                   canWrap: f.canWrap,
                 ));
-                if (pi < sp.pieces.length - 1 || sp.trailingHyphen) {
+                if (pi < sp.pieces.length - 1 || sp.trailingBreak) {
                   flushWord();
                   lastFlushedWordChar = false;
                   res.add(Call('TextSpan', named: {'text': Lit(str(_Text._zwsp))}));
@@ -3114,42 +3151,131 @@ extension _Flow on Emitter {
         required bool isFirst,
         required bool isLast,
       }) {
-        final piecePad = Edges(isFirst ? pad.l : 0, 0, isLast ? pad.r : 0, 0);
-        X res = piecePad.isZero ? child : Call('Padding', named: {'padding': _insets(piecePad, of: kn), 'child': child});
+        final vertTop = pad.t + bor.t;
+        final vertBot = pad.b + bor.b;
+        final pieceBor = Edges(isFirst ? bor.l : 0, bor.t, isLast ? bor.r : 0, bor.b);
+        final List<Call> pieceDecs;
         if (bor.isZero) {
-          for (var j = decs.length - 1; j >= 0; j--) {
-            res = Call('DecoratedBox', named: {'decoration': decs[j], 'child': res});
+          pieceDecs = decs;
+        } else {
+          final bgRaw = kn['background-color'];
+          final bgArgb = bgRaw == null ? null : _paintColorArgb(kn, bgRaw);
+          final hasBg = !_bgColorClippedToText(kn) && bgArgb != null && (bgArgb >>> 24) > 0;
+          final (radius, rounded) = _radius(kn);
+          final pieceBorder = pieceBor.isZero ? null : _borderX(kn, pieceBor, rounded);
+          pieceDecs = _inlineBoxDecorations(
+            kn,
+            paintColor: hasBg,
+            bgRaw: bgRaw,
+            border: pieceBorder,
+            radius: radius,
+            asPropColor: true,
+          );
+        }
+        if (vertTop == 0 && vertBot == 0) {
+          final piecePad = Edges(isFirst ? pad.l : 0, 0, isLast ? pad.r : 0, 0);
+          X res = piecePad.isZero ? child : Call('Padding', named: {'padding': _insets(piecePad, of: kn), 'child': child});
+          for (var j = pieceDecs.length - 1; j >= 0; j--) {
+            res = Call('DecoratedBox', named: {'decoration': pieceDecs[j], 'child': res});
           }
           return res;
         }
-        final bgRaw = kn['background-color'];
-        final bgArgb = bgRaw == null ? null : _paintColorArgb(kn, bgRaw);
-        final hasBg = !_bgColorClippedToText(kn) && bgArgb != null && (bgArgb >>> 24) > 0;
-        final (radius, rounded) = _radius(kn);
-        final pieceBor = Edges(isFirst ? bor.l : 0, 0, isLast ? bor.r : 0, 0);
-        final pieceBorder = pieceBor.isZero ? null : _borderX(kn, pieceBor, rounded);
-        final pieceDecs = _inlineBoxDecorations(
-          kn,
-          paintColor: hasBg,
-          bgRaw: bgRaw,
-          border: pieceBorder,
-          radius: radius,
-          asPropColor: true,
-        );
+        // Non-inflating vertical inline box paint: CSS inline vertical padding
+        // and borders extend visually above/below the glyph content box without
+        // expanding the line-box height (CSS 2.1 §10.6.1).
+        final horizInset = Edges(isFirst ? (pad.l + bor.l) : 0, 0, isLast ? (pad.r + bor.r) : 0, 0);
+        final inner =
+            horizInset.isZero ? child : Call('Padding', named: {'padding': _insets(horizInset, of: kn), 'child': child});
+        X bg = Call('SizedBox.expand');
         for (var j = pieceDecs.length - 1; j >= 0; j--) {
-          res = Call('DecoratedBox', named: {'decoration': pieceDecs[j], 'child': res});
+          bg = Call('DecoratedBox', named: {'decoration': pieceDecs[j], 'child': bg});
         }
-        return res;
+        return Call(
+          'Stack',
+          named: {
+            'clipBehavior': const Lit('Clip.none'),
+            'children': ListX([
+              Call(
+                'Positioned',
+                named: {
+                  'left': const Lit('0'),
+                  'right': const Lit('0'),
+                  'top': vertTop == 0 ? const Lit('0') : nx(-vertTop),
+                  'bottom': vertBot == 0 ? const Lit('0') : nx(-vertBot),
+                  'child': bg,
+                },
+              ),
+              inner,
+            ]),
+          },
+        );
       }
 
-      List<X> buildSpans(List<Kid> items, Map<String, String> parentT, Node parentNode, {Node? activeLink}) {
+      Call? peekFirstWidgetSpan(List<X> list) {
+        if (list.isEmpty) return null;
+        final first = list.first;
+        if (isBaselineWidgetSpan(first)) return first as Call;
+        if (first is Call && first.name == 'TextSpan' && first.named['children'] is ListX) {
+          return peekFirstWidgetSpan((first.named['children'] as ListX).items);
+        }
+        return null;
+      }
+
+      Call? removeFirstWidgetSpan(List<X> list) {
+        if (list.isEmpty) return null;
+        final first = list.first;
+        if (isBaselineWidgetSpan(first)) return list.removeAt(0) as Call;
+        if (first is Call && first.name == 'TextSpan' && first.named['children'] is ListX) {
+          final inner = (first.named['children'] as ListX).items;
+          final got = removeFirstWidgetSpan(inner);
+          if (got != null) {
+            if (inner.isEmpty) {
+              list.removeAt(0);
+            } else {
+              first.setNamed('children', ListX(inner));
+            }
+          }
+          return got;
+        }
+        return null;
+      }
+
+      Call? removeLastWidgetSpan(List<X> list) {
+        if (list.isEmpty) return null;
+        final last = list.last;
+        if (isBaselineWidgetSpan(last)) return list.removeLast() as Call;
+        if (last is Call && last.name == 'TextSpan' && last.named['children'] is ListX) {
+          final inner = (last.named['children'] as ListX).items;
+          final got = removeLastWidgetSpan(inner);
+          if (got != null) {
+            if (inner.isEmpty) {
+              list.removeLast();
+            } else {
+              last.setNamed('children', ListX(inner));
+            }
+          }
+          return got;
+        }
+        return null;
+      }
+
+      List<X> buildSpans(
+        List<Kid> items,
+        Map<String, String> parentT,
+        Node parentNode, {
+        Node? activeLink,
+        bool prevWordChar = false,
+      }) {
         final out = <X>[];
+        var leadWordChar = prevWordChar;
         for (var itemIdx = 0; itemIdx < items.length; itemIdx++) {
           final k = items[itemIdx];
           if (k is Run) {
             var part = k.text.replaceAll(RegExp(r'[ \n\r\t\f]+'), ' ');
             if (spaced && part.startsWith(' ')) part = part.substring(1);
             if (part.isEmpty) continue;
+            final runLeadWc = leadWordChar;
+            leadWordChar = false;
             spaced = part.endsWith(' ');
             final partHasEmoji = _Text._emoji.hasMatch(part);
             if (partHasEmoji) foundEmoji = true;
@@ -3342,7 +3468,6 @@ extension _Flow on Emitter {
               }
             }
             if (activeLink != null && part.trim().isNotEmpty) {
-              plainTrail.clear();
               final ws = parentT['white-space'] ?? 'normal';
               final canWrap = ws != 'nowrap' && ws != 'pre' && parentT['text-wrap-mode'] != 'nowrap';
               X linkedWord(String tok, {required bool wrapsWord}) => _ownerOf(
@@ -3358,21 +3483,32 @@ extension _Flow on Emitter {
 
               if (canWrap) {
                 var firstTok = true;
-                for (final m in RegExp(r'[ \t\n]+|[^ \t\n]+').allMatches(part)) {
+                for (final m in RegExp(r'[ \t\n]+|\u200B+|[^ \t\n\u200B]+').allMatches(part)) {
                   final tok = m[0]!;
+                  if (tok.startsWith('\u200B')) {
+                    tailLinkSpan = null;
+                    tailLinkEndedWordChar = false;
+                    plainTrail.clear();
+                    out.add(Call('TextSpan', named: {'text': Lit(str(_Text._zwsp))}));
+                    firstTok = false;
+                    continue;
+                  }
                   if (tok.trim().isEmpty) {
                     tailLinkSpan = null;
                     tailLinkEndedWordChar = false;
+                    plainTrail.clear();
                     out.add(Call('TextSpan', named: {'text': Lit(str(tok))}));
                     firstTok = false;
                     continue;
                   }
-                  final prevWc = firstTok && tailLinkSpan != null ? tailLinkEndedWordChar : false;
-                  final sp = splitHyphenWord(tok, prevWordChar: prevWc);
+                  final prevWc = firstTok
+                      ? (tailLinkSpan != null ? tailLinkEndedWordChar : (runLeadWc || trailEndsWordChar(plainTrail)))
+                      : false;
+                  final sp = splitSoftWord(tok, prevWordChar: prevWc);
                   for (var pi = 0; pi < sp.pieces.length; pi++) {
                     final piece = sp.pieces[pi];
                     final w = linkedWord(piece, wrapsWord: true);
-                    final breakAfter = pi < sp.pieces.length - 1 || sp.trailingHyphen;
+                    final breakAfter = pi < sp.pieces.length - 1 || sp.trailingBreak;
                     if (firstTok && pi == 0 && tailLinkSpan != null) {
                       mergeIntoWidgetSpan(tailLinkSpan!, w, prepend: false, rtl: _rtl(parentNode));
                       if (breakAfter) {
@@ -3391,6 +3527,22 @@ extension _Flow on Emitter {
                           'child': w,
                         },
                       )..sourceNode = activeLink;
+                      if (firstTok && pi == 0 && plainTrail.isNotEmpty) {
+                        final popped = popPlainPrefix(plainTrail, out);
+                        plainTrail.clear();
+                        if (popped.frags.isNotEmpty) {
+                          final prefixW = buildWordWidget(
+                            [for (final f in popped.frags) (text: f.text, styleT: f.styleT, node: f.node, hasEmoji: f.hasEmoji)],
+                            wrapsWord: popped.frags.every((f) => f.canWrap),
+                          );
+                          mergeIntoWidgetSpan(wsCall, prefixW, prepend: true, rtl: _rtl(parentNode));
+                          mergedPrefixSpan = wsCall;
+                        } else if (popped.endedHyphen) {
+                          out.add(Call('TextSpan', named: {'text': Lit(str(_Text._zwsp))}));
+                        }
+                      } else {
+                        plainTrail.clear();
+                      }
                       out.add(wsCall);
                       if (breakAfter) {
                         out.add(Call('TextSpan', named: {'text': Lit(str(_Text._zwsp))}));
@@ -3408,8 +3560,10 @@ extension _Flow on Emitter {
               }
               final w = linkedWord(part, wrapsWord: false);
               if (tailLinkSpan != null && !part.startsWith(' ')) {
+                plainTrail.clear();
                 mergeIntoWidgetSpan(tailLinkSpan!, w, prepend: false, rtl: _rtl(parentNode));
-                tailLinkEndedWordChar = part.isNotEmpty && isWordChar(part.codeUnitAt(part.length - 1));
+                final cu = part.isNotEmpty ? part.codeUnitAt(part.length - 1) : 0;
+                tailLinkEndedWordChar = part.isNotEmpty && isWordChar(cu) && !isCjk(cu);
               } else {
                 final wsCall = Call(
                   'WidgetSpan',
@@ -3419,9 +3573,24 @@ extension _Flow on Emitter {
                     'child': w,
                   },
                 )..sourceNode = activeLink;
+                if (!part.startsWith(' ') && plainTrail.isNotEmpty) {
+                  final popped = popPlainPrefix(plainTrail, out);
+                  plainTrail.clear();
+                  if (popped.frags.isNotEmpty) {
+                    final prefixW = buildWordWidget(
+                      [for (final f in popped.frags) (text: f.text, styleT: f.styleT, node: f.node, hasEmoji: f.hasEmoji)],
+                      wrapsWord: popped.frags.every((f) => f.canWrap),
+                    );
+                    mergeIntoWidgetSpan(wsCall, prefixW, prepend: true, rtl: _rtl(parentNode));
+                    mergedPrefixSpan = wsCall;
+                  }
+                } else {
+                  plainTrail.clear();
+                }
                 out.add(wsCall);
                 tailLinkSpan = wsCall;
-                tailLinkEndedWordChar = part.isNotEmpty && isWordChar(part.codeUnitAt(part.length - 1));
+                final cu = part.isNotEmpty ? part.codeUnitAt(part.length - 1) : 0;
+                tailLinkEndedWordChar = part.isNotEmpty && isWordChar(cu) && !isCjk(cu);
               }
               continue;
             }
@@ -3695,18 +3864,23 @@ extension _Flow on Emitter {
             _useNode = prevUse;
           }
           final unframed = decs.isEmpty && pad.isZero && bor.isZero && mar.isZero && !liftedUpper;
+          final hasLinkChild = !options.referenceOnly && !isLinkEl && activeLink == null && containsLinkDescendant(kn);
           final canSliceDecorated = !liftedUpper &&
               decs.isNotEmpty &&
-              pad.t == 0 &&
-              pad.b == 0 &&
-              bor.t == 0 &&
-              bor.b == 0 &&
               mar.isZero &&
               !decs.any((d) => d.name == 'GradientBand');
+          final willFlattenLink = isLinkEl && activeLink == null && canFlattenLinkKids(kn);
+          final nodeLeadWc = leadWordChar;
+          leadWordChar = false;
+          final startsAfterWordChar = !prevSpaced &&
+              (tailLinkSpan != null
+                  ? tailLinkEndedWordChar
+                  : (nodeLeadWc || trailEndsWordChar(plainTrail)));
+          final isolateTrail = !unframed || willFlattenLink;
           final savedTail = tailLinkSpan;
           final savedTailWc = tailLinkEndedWordChar;
-          final savedPlainTrail = (isLinkEl || !unframed) ? List.of(plainTrail) : null;
-          if (isLinkEl || !unframed) {
+          final savedPlainTrail = isolateTrail ? List.of(plainTrail) : null;
+          if (isolateTrail) {
             tailLinkSpan = null;
             tailLinkEndedWordChar = false;
             plainTrail.clear();
@@ -3715,16 +3889,16 @@ extension _Flow on Emitter {
           final List<X> kidsOut;
           if (liftedKids != null) {
             kidsOut = liftedKids;
-          } else if (isLinkEl && activeLink == null && canFlattenLinkKids(kn)) {
-            final flat = buildFlattenedLinkSpans(kn, kt);
+          } else if (willFlattenLink) {
+            final flat = buildFlattenedLinkSpans(kn, kt, prevWordChar: startsAfterWordChar);
             kidsOut = flat.spans;
             flatLastWc = flat.lastEndedWordChar;
           } else {
-            kidsOut = buildSpans(_inFlow(kn), kt, kn, activeLink: nextLink);
+            kidsOut = buildSpans(_inFlow(kn), kt, kn, activeLink: nextLink, prevWordChar: startsAfterWordChar);
             flatLastWc = tailLinkEndedWordChar;
           }
           if (kidsOut.isEmpty) {
-            if (isLinkEl || !unframed) {
+            if (isolateTrail) {
               tailLinkSpan = savedTail;
               tailLinkEndedWordChar = savedTailWc;
               if (savedPlainTrail != null) plainTrail.addAll(savedPlainTrail);
@@ -3742,8 +3916,17 @@ extension _Flow on Emitter {
           var trailEdge = liftedUpper ? mar.r : (mar.r + bor.r + pad.r);
           var remDecs = decs;
           if (isLinkEl && activeLink == null && unframed && leadEdge == 0 && trailEdge == 0) {
-            if (!prevSpaced && isBaselineWidgetSpan(kidsOut.first)) {
-              if (savedTail != null) {
+            if (mergedPrefixSpan != null && identical(kidsOut.first, mergedPrefixSpan)) {
+              final hoistedFirst = (kidsOut.removeAt(0) as Call)..sourceNode = kn;
+              mergedPrefixSpan = null;
+              out.add(hoistedFirst);
+              if (kidsOut.isEmpty) {
+                tailLinkSpan = spaced ? null : hoistedFirst;
+                tailLinkEndedWordChar = spaced ? false : flatLastWc;
+                continue;
+              }
+            } else if (!prevSpaced && isBaselineWidgetSpan(kidsOut.first)) {
+              if (savedTail != null && isolateTrail) {
                 final firstChild = (kidsOut.removeAt(0) as Call).named['child']!;
                 mergeIntoWidgetSpan(savedTail, firstChild, prepend: false, rtl: _rtl(parentNode));
                 if (kidsOut.isEmpty) {
@@ -3795,17 +3978,20 @@ extension _Flow on Emitter {
             }
             continue;
           }
-          // Decorated `<a href>` or decorated inner `<span>` inside `<a href>`:
-          // preserve word continuity across start/end boundaries by wrapping ONLY
-          // the boundary word in `DecoratedBox` while keeping the rest inside
-          // `InlineFrameSpan` (preserving continuous inter-word highlights!).
-          if (canSliceDecorated && (isLinkEl || activeLink != null)) {
+          // Decorated `<a href>`, decorated inner `<span>` inside `<a href>`,
+          // or decorated `<span>` wrapping `<a href>`: preserve word continuity
+          // across start/end boundaries by wrapping boundary & remaining link
+          // `WidgetSpan`s with sliced `DecoratedBox` (non-inflating vertical
+          // `Stack` when vertical padding/border is present) while keeping
+          // inter-word spaces inside `InlineFrameSpan` for continuous highlights.
+          if (canSliceDecorated && (isLinkEl || activeLink != null || hasLinkChild)) {
             var slicedStart = false;
-            if (!prevSpaced && isBaselineWidgetSpan(kidsOut.first)) {
-              final onlyOne = kidsOut.length == 1;
+            final firstWsPeek = peekFirstWidgetSpan(kidsOut);
+            if (!prevSpaced && firstWsPeek != null) {
+              final onlyOne = kidsOut.length == 1 && identical(kidsOut.single, firstWsPeek);
               if (savedTail != null) {
-                final firstChild = (kidsOut.removeAt(0) as Call).named['child']!;
-                final decChild = wrapDecoratedSlice(firstChild, kn, decs, pad, bor, isFirst: true, isLast: onlyOne);
+                final firstWs = removeFirstWidgetSpan(kidsOut)!;
+                final decChild = wrapDecoratedSlice(firstWs.named['child']!, kn, decs, pad, bor, isFirst: true, isLast: onlyOne);
                 mergeIntoWidgetSpan(savedTail, decChild, prepend: false, rtl: _rtl(parentNode));
                 slicedStart = true;
                 if (kidsOut.isEmpty) {
@@ -3813,18 +3999,19 @@ extension _Flow on Emitter {
                   tailLinkEndedWordChar = spaced ? false : flatLastWc;
                   continue;
                 }
-              } else if (isLinkEl && activeLink == null && savedPlainTrail != null && savedPlainTrail.isNotEmpty) {
+              } else if (savedPlainTrail != null && savedPlainTrail.isNotEmpty) {
                 final popped = popPlainPrefix(savedPlainTrail, out);
                 if (popped.frags.isNotEmpty) {
                   final prefixW = buildWordWidget(
                     [for (final f in popped.frags) (text: f.text, styleT: f.styleT, node: f.node, hasEmoji: f.hasEmoji)],
                     wrapsWord: popped.frags.every((f) => f.canWrap),
                   );
-                  final firstWs = (kidsOut.removeAt(0) as Call)..sourceNode = kn;
+                  final firstWs = removeFirstWidgetSpan(kidsOut)!..sourceNode = kn;
                   final decChild =
                       wrapDecoratedSlice(firstWs.named['child']!, kn, decs, pad, bor, isFirst: true, isLast: onlyOne);
                   firstWs.setNamed('child', decChild);
                   mergeIntoWidgetSpan(firstWs, prefixW, prepend: true, rtl: _rtl(parentNode));
+                  mergedPrefixSpan = firstWs;
                   out.add(firstWs);
                   slicedStart = true;
                   if (kidsOut.isEmpty) {
@@ -3838,16 +4025,16 @@ extension _Flow on Emitter {
               }
             }
             Call? hoistedDecTail;
-            if (!spaced &&
-                kidsOut.isNotEmpty &&
-                isBaselineWidgetSpan(kidsOut.last) &&
-                nextSiblingAttaches(items, itemIdx)) {
-              final wasOnly = !slicedStart && kidsOut.length == 1;
-              hoistedDecTail = (kidsOut.removeLast() as Call)..sourceNode = kn;
-              final decChild =
-                  wrapDecoratedSlice(hoistedDecTail.named['child']!, kn, decs, pad, bor, isFirst: wasOnly, isLast: true);
-              hoistedDecTail.setNamed('child', decChild);
-              trailEdge = 0;
+            if (!spaced && kidsOut.isNotEmpty) {
+              final wasOnly = !slicedStart && kidsOut.length == 1 && isBaselineWidgetSpan(kidsOut.single);
+              final tailWs = removeLastWidgetSpan(kidsOut);
+              if (tailWs != null) {
+                hoistedDecTail = tailWs..sourceNode = kn;
+                final decChild =
+                    wrapDecoratedSlice(hoistedDecTail.named['child']!, kn, decs, pad, bor, isFirst: wasOnly, isLast: true);
+                hoistedDecTail.setNamed('child', decChild);
+                trailEdge = 0;
+              }
             }
             if (slicedStart) leadEdge = 0;
             // In `css_box` FloatText, `InlineFrameSpan` paints via `getBoxesForSelection`,
@@ -3856,30 +4043,45 @@ extension _Flow on Emitter {
             // keeps exact background/border paint while `InlineFrameSpan` bridges spaces!
             var wrappedFirstInFrame = slicedStart;
             var wrappedLastInFrame = hoistedDecTail != null;
-            for (var ki = 0; ki < kidsOut.length; ki++) {
-              if (!isBaselineWidgetSpan(kidsOut[ki])) continue;
-              final ws = kidsOut[ki] as Call;
-              final isFirstPiece = !slicedStart && ki == 0;
-              final isLastPiece = hoistedDecTail == null && ki == kidsOut.length - 1;
-              ws.setNamed(
-                'child',
-                wrapDecoratedSlice(ws.named['child']!, kn, decs, pad, bor, isFirst: isFirstPiece, isLast: isLastPiece),
-              );
-              if (isFirstPiece) {
-                leadEdge = 0;
-                wrappedFirstInFrame = true;
-              }
-              if (isLastPiece) {
-                trailEdge = 0;
-                wrappedLastInFrame = true;
+            void wrapNestedWidgetSpans(List<X> list, {required bool atStart, required bool atEnd}) {
+              for (var ki = 0; ki < list.length; ki++) {
+                final item = list[ki];
+                final itemAtStart = atStart && ki == 0;
+                final itemAtEnd = atEnd && ki == list.length - 1;
+                if (isBaselineWidgetSpan(item)) {
+                  final ws = item as Call;
+                  final isFirstPiece = !slicedStart && itemAtStart;
+                  final isLastPiece = hoistedDecTail == null && itemAtEnd;
+                  ws.setNamed(
+                    'child',
+                    wrapDecoratedSlice(ws.named['child']!, kn, decs, pad, bor, isFirst: isFirstPiece, isLast: isLastPiece),
+                  );
+                  if (isFirstPiece) {
+                    leadEdge = 0;
+                    wrappedFirstInFrame = true;
+                  }
+                  if (isLastPiece) {
+                    trailEdge = 0;
+                    wrappedLastInFrame = true;
+                  }
+                } else if (item is Call && item.name == 'TextSpan' && item.named['children'] is ListX) {
+                  wrapNestedWidgetSpans(
+                    (item.named['children'] as ListX).items,
+                    atStart: itemAtStart,
+                    atEnd: itemAtEnd,
+                  );
+                }
               }
             }
+
+            wrapNestedWidgetSpans(kidsOut, atStart: true, atEnd: true);
+            final vert = Edges(0, pad.t + bor.t, 0, pad.b + bor.b);
             if ((wrappedFirstInFrame || wrappedLastInFrame) && !bor.isZero && kidsOut.isNotEmpty) {
               final bgRaw = kn['background-color'];
               final bgArgb = bgRaw == null ? null : _paintColorArgb(kn, bgRaw);
               final hasBg = !_bgColorClippedToText(kn) && bgArgb != null && (bgArgb >>> 24) > 0;
               final (radius, rounded) = _radius(kn);
-              final remBor = Edges(wrappedFirstInFrame ? 0 : bor.l, 0, wrappedLastInFrame ? 0 : bor.r, 0);
+              final remBor = Edges(wrappedFirstInFrame ? 0 : bor.l, bor.t, wrappedLastInFrame ? 0 : bor.r, bor.b);
               remDecs = _inlineBoxDecorations(
                 kn,
                 paintColor: hasBg,
@@ -3903,6 +4105,7 @@ extension _Flow on Emitter {
                   'InlineFrameSpan',
                   named: {
                     'decoration': remDecs.last,
+                    'insets': vert.isZero ? null : _insets(vert, of: kn),
                     'ascent': nx(ka),
                     'descent': nx(kd),
                     'style': styleTok,
@@ -3914,6 +4117,7 @@ extension _Flow on Emitter {
                     'InlineFrameSpan',
                     named: {
                       'decoration': remDecs[j],
+                      'insets': vert.isZero ? null : _insets(vert, of: kn),
                       'ascent': nx(ka),
                       'descent': nx(kd),
                       'children': ListX([frameSpan]),

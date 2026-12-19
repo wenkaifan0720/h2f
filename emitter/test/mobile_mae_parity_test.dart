@@ -3418,6 +3418,134 @@ void main() {
       expect(linkDecInner, contains('DecoratedBox('));
       expect(linkDecInner, contains('InlineFrameSpan('));
 
+      // 56. Re-Audit #19 P2 #1, #2, #3 (portable): leading hyphen after word char, ZWSP/CJK soft breaks,
+      //     and framed descendant / ancestor / vertical-padded anchor boundaries!
+      final linkLeadHyphenAfterWord = _emit({
+        'id': 'r19_lh_wrap',
+        'tag': 'div',
+        'style': {'display': 'block', 'width': '180px'},
+        'children': [
+          {
+            'id': 'r19_lh_p',
+            'tag': 'p',
+            'style': {'display': 'block', 'width': '180px', 'color': '#000000'},
+            'text': {'font-family': 'sans-serif', 'font-size': '16px', 'line-height': '22px', 'color': '#000000'},
+            'children': [
+              {'id': 'r19_lh_fl', 'tag': 'span', 'style': {'display': 'block', 'float': 'left', 'width': '32px', 'height': '32px'}},
+              {'text': 'Hi AAAA'},
+              {
+                'id': 'r19_lh_a',
+                'tag': 'a',
+                'attrs': {'href': '#go'},
+                'style': {'display': 'inline', 'color': '#0000ee'},
+                'text': {'font-family': 'sans-serif', 'font-size': '16px', 'line-height': '22px', 'color': '#0000ee'},
+                'children': [
+                  {'text': '-BBBB CCCC'},
+                ],
+              },
+            ],
+          },
+        ],
+      });
+      expect(linkLeadHyphenAfterWord, contains("Text('AAAA'"));
+      expect(linkLeadHyphenAfterWord, contains("Text('-'"));
+      expect(linkLeadHyphenAfterWord, contains("Text('BBBB'"));
+      expect(RegExp(r'WidgetSpan\(').allMatches(linkLeadHyphenAfterWord).length, 3);
+
+      final linkZwspDot = _emit({
+        'id': 'r19_zw_wrap',
+        'tag': 'div',
+        'style': {'display': 'block', 'width': '180px'},
+        'children': [
+          {
+            'id': 'r19_zw_p',
+            'tag': 'p',
+            'style': {'display': 'block', 'width': '180px', 'color': '#000000'},
+            'text': {'font-family': 'sans-serif', 'font-size': '16px', 'line-height': '22px', 'color': '#000000'},
+            'children': [
+              {'id': 'r19_zw_fl', 'tag': 'span', 'style': {'display': 'block', 'float': 'left', 'width': '32px', 'height': '32px'}},
+              {'text': 'Hi '},
+              {
+                'id': 'r19_zw_a',
+                'tag': 'a',
+                'attrs': {'href': '#go'},
+                'style': {'display': 'inline', 'color': '#0000ee'},
+                'text': {'font-family': 'sans-serif', 'font-size': '16px', 'line-height': '22px', 'color': '#0000ee'},
+                'children': [
+                  {'text': 'AAAABBBB\u200BCCCC\u200BDDDD'},
+                ],
+              },
+              {'text': '.'},
+            ],
+          },
+        ],
+      });
+      expect(RegExp(r'WidgetSpan\(').allMatches(linkZwspDot).length, 3);
+      expect(linkZwspDot, contains("Text('AAAABBBB'"));
+      expect(linkZwspDot, contains("Text('CCCC'"));
+      expect(linkZwspDot, contains("Text('DDDD'"));
+
+      final linkCjkDot = _emit({
+        'id': 'r19_cjk_wrap',
+        'tag': 'div',
+        'style': {'display': 'block', 'width': '180px'},
+        'children': [
+          {
+            'id': 'r19_cjk_p',
+            'tag': 'p',
+            'style': {'display': 'block', 'width': '180px', 'color': '#000000'},
+            'text': {'font-family': 'sans-serif', 'font-size': '16px', 'line-height': '22px', 'color': '#000000'},
+            'children': [
+              {'id': 'r19_cjk_fl', 'tag': 'span', 'style': {'display': 'block', 'float': 'left', 'width': '32px', 'height': '32px'}},
+              {'text': 'Hi '},
+              {
+                'id': 'r19_cjk_a',
+                'tag': 'a',
+                'attrs': {'href': '#go'},
+                'style': {'display': 'inline', 'color': '#0000ee'},
+                'text': {'font-family': 'sans-serif', 'font-size': '16px', 'line-height': '22px', 'color': '#0000ee'},
+                'children': [
+                  {'text': '你好你好'},
+                ],
+              },
+              {'text': '.'},
+            ],
+          },
+        ],
+      });
+      expect(RegExp(r'WidgetSpan\(').allMatches(linkCjkDot).length, 4);
+
+      final linkVertPad = _emit({
+        'id': 'r19_vp_wrap',
+        'tag': 'div',
+        'style': {'display': 'block', 'width': '180px'},
+        'children': [
+          {
+            'id': 'r19_vp_p',
+            'tag': 'p',
+            'style': {'display': 'block', 'width': '180px', 'color': '#000000'},
+            'text': {'font-family': 'sans-serif', 'font-size': '16px', 'line-height': '22px', 'color': '#000000'},
+            'children': [
+              {'id': 'r19_vp_fl', 'tag': 'span', 'style': {'display': 'block', 'float': 'left', 'width': '32px', 'height': '32px'}},
+              {'text': 'Hi AAAA'},
+              {
+                'id': 'r19_vp_a',
+                'tag': 'a',
+                'attrs': {'href': '#go'},
+                'style': {'display': 'inline', 'color': '#0000ee', 'background-color': '#ffff00', 'padding-top': '1px'},
+                'text': {'font-family': 'sans-serif', 'font-size': '16px', 'line-height': '22px', 'color': '#0000ee'},
+                'children': [
+                  {'text': 'BBBB CCCC'},
+                ],
+              },
+            ],
+          },
+        ],
+      });
+      expect(linkVertPad, contains('Row('));
+      expect(linkVertPad, contains('Stack('));
+      expect(linkVertPad, contains('top: -1'));
+
     });
 
     test('5b: opacity percentage syntax lowers to normalized [0, 1] double', () {
@@ -7082,6 +7210,285 @@ void main() {
                   },
                 ],
               },
+              // Re-Audit #19 P2 #1, #2, #3: leading hyphen after word, ZWSP breaks, and framed descendant/ancestor/vert-pad!
+              {
+                'id': 'r19_f_1a',
+                'tag': 'div',
+                'style': {'display': 'block', 'width': '180px', 'color': '#000000'},
+                'children': [
+                  {
+                    'id': 'r19_f_1a_p',
+                    'tag': 'p',
+                    'style': {'display': 'block', 'width': '180px', 'color': '#000000'},
+                    'text': {'font-family': 'sans-serif', 'font-size': '16px', 'line-height': '22px', 'color': '#000000'},
+                    'children': [
+                      {'id': 'r19_f_1a_fl', 'tag': 'span', 'style': {'display': 'block', 'float': 'left', 'width': '32px', 'height': '32px'}},
+                      {'text': 'Hi R19A'},
+                      {
+                        'id': 'r19_f_1a_a',
+                        'tag': 'a',
+                        'attrs': {'href': '#go'},
+                        'style': {'display': 'inline', 'color': '#0000ee'},
+                        'text': {'font-family': 'sans-serif', 'font-size': '16px', 'line-height': '22px', 'color': '#0000ee'},
+                        'children': [
+                          {'text': '-R19B R19C'},
+                        ],
+                      },
+                    ],
+                  },
+                ],
+              },
+              {
+                'id': 'r19_f_1b',
+                'tag': 'div',
+                'style': {'display': 'block', 'width': '180px', 'color': '#000000'},
+                'children': [
+                  {
+                    'id': 'r19_f_1b_p',
+                    'tag': 'p',
+                    'style': {'display': 'block', 'width': '180px', 'color': '#000000'},
+                    'text': {'font-family': 'sans-serif', 'font-size': '16px', 'line-height': '22px', 'color': '#000000'},
+                    'children': [
+                      {'id': 'r19_f_1b_fl', 'tag': 'span', 'style': {'display': 'block', 'float': 'left', 'width': '32px', 'height': '32px'}},
+                      {'text': 'Hi R19DDDDD'},
+                      {
+                        'id': 'r19_f_1b_a',
+                        'tag': 'a',
+                        'attrs': {'href': '#go'},
+                        'style': {'display': 'inline', 'color': '#0000ee'},
+                        'text': {'font-family': 'sans-serif', 'font-size': '16px', 'line-height': '22px', 'color': '#0000ee'},
+                        'children': [
+                          {'text': '-R19E-R19F'},
+                        ],
+                      },
+                      {'text': '.'},
+                    ],
+                  },
+                ],
+              },
+              {
+                'id': 'r19_f_2',
+                'tag': 'div',
+                'style': {'display': 'block', 'width': '180px', 'color': '#000000'},
+                'children': [
+                  {
+                    'id': 'r19_f_2_p',
+                    'tag': 'p',
+                    'style': {'display': 'block', 'width': '180px', 'color': '#000000'},
+                    'text': {'font-family': 'sans-serif', 'font-size': '16px', 'line-height': '22px', 'color': '#000000'},
+                    'children': [
+                      {'id': 'r19_f_2_fl', 'tag': 'span', 'style': {'display': 'block', 'float': 'left', 'width': '32px', 'height': '32px'}},
+                      {'text': 'Hi '},
+                      {
+                        'id': 'r19_f_2_a',
+                        'tag': 'a',
+                        'attrs': {'href': '#go'},
+                        'style': {'display': 'inline', 'color': '#0000ee'},
+                        'text': {'font-family': 'sans-serif', 'font-size': '16px', 'line-height': '22px', 'color': '#0000ee'},
+                        'children': [
+                          {'text': 'R19GGGGG\u200BR19H\u200BR19I'},
+                        ],
+                      },
+                      {'text': '.'},
+                    ],
+                  },
+                ],
+              },
+              {
+                'id': 'r19_f_3a',
+                'tag': 'div',
+                'style': {'display': 'block', 'width': '180px', 'color': '#000000'},
+                'children': [
+                  {
+                    'id': 'r19_f_3a_p',
+                    'tag': 'p',
+                    'style': {'display': 'block', 'width': '180px', 'color': '#000000'},
+                    'text': {'font-family': 'sans-serif', 'font-size': '16px', 'line-height': '22px', 'color': '#000000'},
+                    'children': [
+                      {'id': 'r19_f_3a_fl', 'tag': 'span', 'style': {'display': 'block', 'float': 'left', 'width': '32px', 'height': '32px'}},
+                      {'text': 'Hi R19J'},
+                      {
+                        'id': 'r19_f_3a_a',
+                        'tag': 'a',
+                        'attrs': {'href': '#go'},
+                        'style': {'display': 'inline', 'color': '#0000ee'},
+                        'text': {'font-family': 'sans-serif', 'font-size': '16px', 'line-height': '22px', 'color': '#0000ee'},
+                        'children': [
+                          {
+                            'id': 'r19_f_3a_sp',
+                            'tag': 'span',
+                            'style': {'display': 'inline', 'background-color': '#ffff00'},
+                            'text': {'font-family': 'sans-serif', 'font-size': '16px', 'line-height': '22px', 'color': '#0000ee'},
+                            'children': [
+                              {'text': 'R19K R19L'},
+                            ],
+                          },
+                        ],
+                      },
+                    ],
+                  },
+                ],
+              },
+              {
+                'id': 'r19_f_3a_wide',
+                'tag': 'div',
+                'style': {'display': 'block', 'width': '300px', 'color': '#000000'},
+                'children': [
+                  {
+                    'id': 'r19_f_3a_wp',
+                    'tag': 'p',
+                    'style': {'display': 'block', 'width': '300px', 'color': '#000000'},
+                    'text': {'font-family': 'sans-serif', 'font-size': '16px', 'line-height': '22px', 'color': '#000000'},
+                    'children': [
+                      {'id': 'r19_f_3a_wfl', 'tag': 'span', 'style': {'display': 'block', 'float': 'left', 'width': '32px', 'height': '32px'}},
+                      {'text': 'Hi R19M'},
+                      {
+                        'id': 'r19_f_3a_wa',
+                        'tag': 'a',
+                        'attrs': {'href': '#go'},
+                        'style': {'display': 'inline', 'color': '#0000ee'},
+                        'text': {'font-family': 'sans-serif', 'font-size': '16px', 'line-height': '22px', 'color': '#0000ee'},
+                        'children': [
+                          {
+                            'id': 'r19_f_3a_wsp',
+                            'tag': 'span',
+                            'style': {'display': 'inline', 'background-color': '#ffff00'},
+                            'text': {'font-family': 'sans-serif', 'font-size': '16px', 'line-height': '22px', 'color': '#0000ee'},
+                            'children': [
+                              {'text': 'R19N R19O'},
+                            ],
+                          },
+                        ],
+                      },
+                    ],
+                  },
+                ],
+              },
+              {
+                'id': 'r19_f_3b',
+                'tag': 'div',
+                'style': {'display': 'block', 'width': '180px', 'color': '#000000'},
+                'children': [
+                  {
+                    'id': 'r19_f_3b_p',
+                    'tag': 'p',
+                    'style': {'display': 'block', 'width': '180px', 'color': '#000000'},
+                    'text': {'font-family': 'sans-serif', 'font-size': '16px', 'line-height': '22px', 'color': '#000000'},
+                    'children': [
+                      {'id': 'r19_f_3b_fl', 'tag': 'span', 'style': {'display': 'block', 'float': 'left', 'width': '32px', 'height': '32px'}},
+                      {'text': 'Hi '},
+                      {
+                        'id': 'r19_f_3b_a',
+                        'tag': 'a',
+                        'attrs': {'href': '#go'},
+                        'style': {'display': 'inline', 'color': '#0000ee'},
+                        'text': {'font-family': 'sans-serif', 'font-size': '16px', 'line-height': '22px', 'color': '#0000ee'},
+                        'children': [
+                          {
+                            'id': 'r19_f_3b_sp',
+                            'tag': 'span',
+                            'style': {'display': 'inline', 'background-color': '#ffff00'},
+                            'text': {'font-family': 'sans-serif', 'font-size': '16px', 'line-height': '22px', 'color': '#0000ee'},
+                            'children': [
+                              {'text': 'R19P'},
+                            ],
+                          },
+                        ],
+                      },
+                      {'text': 'R19Q R19R'},
+                    ],
+                  },
+                ],
+              },
+              {
+                'id': 'r19_f_3c',
+                'tag': 'div',
+                'style': {'display': 'block', 'width': '180px', 'color': '#000000'},
+                'children': [
+                  {
+                    'id': 'r19_f_3c_p',
+                    'tag': 'p',
+                    'style': {'display': 'block', 'width': '180px', 'color': '#000000'},
+                    'text': {'font-family': 'sans-serif', 'font-size': '16px', 'line-height': '22px', 'color': '#000000'},
+                    'children': [
+                      {'id': 'r19_f_3c_fl', 'tag': 'span', 'style': {'display': 'block', 'float': 'left', 'width': '32px', 'height': '32px'}},
+                      {'text': 'Hi R19S'},
+                      {
+                        'id': 'r19_f_3c_sp',
+                        'tag': 'span',
+                        'style': {'display': 'inline', 'background-color': '#ffff00'},
+                        'text': {'font-family': 'sans-serif', 'font-size': '16px', 'line-height': '22px', 'color': '#000000'},
+                        'children': [
+                          {
+                            'id': 'r19_f_3c_a',
+                            'tag': 'a',
+                            'attrs': {'href': '#go'},
+                            'style': {'display': 'inline', 'color': '#0000ee'},
+                            'text': {'font-family': 'sans-serif', 'font-size': '16px', 'line-height': '22px', 'color': '#0000ee'},
+                            'children': [
+                              {'text': 'R19T R19U'},
+                            ],
+                          },
+                        ],
+                      },
+                    ],
+                  },
+                ],
+              },
+              {
+                'id': 'r19_f_3d',
+                'tag': 'div',
+                'style': {'display': 'block', 'width': '180px', 'color': '#000000'},
+                'children': [
+                  {
+                    'id': 'r19_f_3d_p',
+                    'tag': 'p',
+                    'style': {'display': 'block', 'width': '180px', 'color': '#000000'},
+                    'text': {'font-family': 'sans-serif', 'font-size': '16px', 'line-height': '22px', 'color': '#000000'},
+                    'children': [
+                      {'id': 'r19_f_3d_fl', 'tag': 'span', 'style': {'display': 'block', 'float': 'left', 'width': '32px', 'height': '32px'}},
+                      {'text': 'Hi R19V'},
+                      {
+                        'id': 'r19_f_3d_a',
+                        'tag': 'a',
+                        'attrs': {'href': '#go'},
+                        'style': {'display': 'inline', 'color': '#0000ee', 'background-color': '#ffff00', 'padding-top': '1px'},
+                        'text': {'font-family': 'sans-serif', 'font-size': '16px', 'line-height': '22px', 'color': '#0000ee'},
+                        'children': [
+                          {'text': 'R19W R19X'},
+                        ],
+                      },
+                    ],
+                  },
+                ],
+              },
+              {
+                'id': 'r19_f_3d_wide',
+                'tag': 'div',
+                'style': {'display': 'block', 'width': '300px', 'color': '#000000'},
+                'children': [
+                  {
+                    'id': 'r19_f_3d_wp',
+                    'tag': 'p',
+                    'style': {'display': 'block', 'width': '300px', 'color': '#000000'},
+                    'text': {'font-family': 'sans-serif', 'font-size': '16px', 'line-height': '22px', 'color': '#000000'},
+                    'children': [
+                      {'id': 'r19_f_3d_wfl', 'tag': 'span', 'style': {'display': 'block', 'float': 'left', 'width': '32px', 'height': '32px'}},
+                      {'text': 'Hi R19Y'},
+                      {
+                        'id': 'r19_f_3d_wa',
+                        'tag': 'a',
+                        'attrs': {'href': '#go'},
+                        'style': {'display': 'inline', 'color': '#0000ee', 'background-color': '#ffff00', 'padding-top': '1px'},
+                        'text': {'font-family': 'sans-serif', 'font-size': '16px', 'line-height': '22px', 'color': '#0000ee'},
+                        'children': [
+                          {'text': 'R19Z R191'},
+                        ],
+                      },
+                    ],
+                  },
+                ],
+              },
               {
                 'id': 'sel',
                 'tag': 'select',
@@ -7561,7 +7968,7 @@ void main() {
 
     // 1. Live accessibility semantics test: shadowed label & stacked text-clip must produce ONE semantic node each!
     tester.view.devicePixelRatio = 1.0;
-    tester.view.physicalSize = const Size(390, 10000);
+    tester.view.physicalSize = const Size(390, 11000);
     addTearDown(tester.view.resetPhysicalSize);
     addTearDown(tester.view.resetDevicePixelRatio);
     final semantics = tester.ensureSemantics();
@@ -7571,7 +7978,7 @@ void main() {
         Directionality(
           textDirection: TextDirection.ltr,
           child: MediaQuery(
-            data: const MediaQueryData(size: Size(390, 10000)),
+            data: const MediaQueryData(size: Size(390, 11000)),
             child: RepaintBoundary(key: boundaryKey, child: const ParityScreen()),
           ),
         ),
@@ -7922,7 +8329,7 @@ void main() {
       reason: 'Inline occluded text-clipped red must NOT paint red pixels',
     );
     final floatTexts = find.byWidgetPredicate((w) => w.runtimeType.toString() == 'FloatText');
-    expect(floatTexts, findsNWidgets(42));
+    expect(floatTexts, findsNWidgets(51));
     final blufRect = tester.getRect(floatTexts.at(1));
     expect(
       hasPixelInRect(blufRect, (r, g, b, a) => b > 220 && r < 30 && g < 30 && a > 200),
@@ -8429,7 +8836,8 @@ void main() {
       expect(find.ancestor(of: find.text(seg), matching: htmlLinkPred), findsOneWidget,
           reason: 'Hyphenated link piece \$seg must keep HtmlLink');
     }
-    expect(find.ancestor(of: find.text('.'), matching: htmlLinkPred), findsNothing,
+    expect(find.ancestor(of: find.descendant(of: floatTexts.at(35), matching: find.text('.')), matching: htmlLinkPred),
+        findsNothing,
         reason: 'Trailing period after </a> must NOT be wrapped in HtmlLink');
 
     // (1b) `Hi R18E-<a href="#go">R18F R18G</a>` at 180px: exact 44.0px (legal break after R18E-!), R18F & R18G linked!
@@ -8487,6 +8895,87 @@ void main() {
     expect(hasPixelInRect(gap2c, isYellowPx), isTrue,
         reason: 'Inter-word space inside decorated inner <span> at 300px must have continuous yellow highlight');
     expect(hasPixelInRect(tester.getRect(find.text('R18T')), isYellowPx), isFalse);
+
+    // Re-Audit #19 P2 #1, #2, #3: leading hyphen after word, ZWSP breaks, and framed descendant/ancestor/vert-pad!
+    // (1a) `Hi R19A<a href="#go">-R19B R19C</a>` at 180px: exact 44.0px, R19A unlinked, `-`, R19B, R19C linked!
+    expect(tester.getSize(floatTexts.at(42)).height, closeTo(44.0, 0.01),
+        reason: 'Leading hyphen inside <a> after word R19A must break after hyphen (44.0px)');
+    expect(find.ancestor(of: find.text('R19A'), matching: htmlLinkPred), findsNothing);
+    expect(find.ancestor(of: find.descendant(of: floatTexts.at(42), matching: find.text('-')), matching: htmlLinkPred),
+        findsOneWidget);
+    expect(find.ancestor(of: find.text('R19B'), matching: htmlLinkPred), findsOneWidget);
+    expect(find.ancestor(of: find.text('R19C'), matching: htmlLinkPred), findsOneWidget);
+
+    // (1b) `Hi R19DDDDD<a href="#go">-R19E-R19F</a>.` at 180px: exact 66.0px, 0 overflow, `.` unlinked!
+    expect(tester.getSize(floatTexts.at(43)).height, closeTo(66.0, 0.01),
+        reason: 'Hi R19DDDDD<a href="#go">-R19E-R19F</a>. must wrap cleanly to 66.0px without RenderFlex overflow');
+    expect(find.ancestor(of: find.descendant(of: floatTexts.at(43), matching: find.text('.')), matching: htmlLinkPred),
+        findsNothing);
+    expect(find.ancestor(of: find.text('R19F'), matching: htmlLinkPred), findsOneWidget);
+
+    // (2) `Hi <a href="#go">R19GGGGG\u200BR19H\u200BR19I</a>.` at 180px: exact 66.0px, 0 overflow, `.` unlinked!
+    expect(tester.getSize(floatTexts.at(44)).height, closeTo(66.0, 0.01),
+        reason: 'Explicit ZWSP breaks inside <a> + trailing dot must wrap cleanly to 66.0px without overflow');
+    for (final seg in ['R19GGGGG', 'R19H', 'R19I']) {
+      expect(find.ancestor(of: find.text(seg), matching: htmlLinkPred), findsOneWidget);
+    }
+    expect(find.ancestor(of: find.descendant(of: floatTexts.at(44), matching: find.text('.')), matching: htmlLinkPred),
+        findsNothing);
+
+    // (3a) `Hi R19J<a href="#go"><span style="background-color:#ffff00">R19K R19L</span></a>` at 180px & 300px!
+    expect(tester.getSize(floatTexts.at(45)).height, closeTo(66.0, 0.01),
+        reason: 'Framed span inside <a> must stay unbroken with preceding R19J (66.0px)');
+    expect(find.ancestor(of: find.text('R19J'), matching: htmlLinkPred), findsNothing);
+    expect(find.ancestor(of: find.text('R19K'), matching: htmlLinkPred), findsOneWidget);
+    expect(find.ancestor(of: find.text('R19L'), matching: htmlLinkPred), findsOneWidget);
+    expect(hasPixelInRect(tester.getRect(find.text('R19J')), isYellowPx), isFalse);
+    expect(hasPixelInRect(tester.getRect(find.text('R19K')), isYellowPx), isTrue);
+    expect(hasPixelInRect(tester.getRect(find.text('R19L')), isYellowPx), isTrue);
+
+    expect(tester.getSize(floatTexts.at(46)).height, closeTo(22.0, 0.01));
+    final r19nRect = tester.getRect(find.text('R19N'));
+    final r19oRect = tester.getRect(find.text('R19O'));
+    final gap3a = Rect.fromLTRB(r19nRect.right + 1, r19nRect.top + 2, r19oRect.left - 1, r19nRect.bottom - 2);
+    expect(hasPixelInRect(gap3a, isYellowPx), isTrue,
+        reason: '3a at 300px must have continuous yellow across space between R19N and R19O');
+    expect(hasPixelInRect(tester.getRect(find.text('R19M')), isYellowPx), isFalse);
+
+    // (3b) `Hi <a href="#go"><span style="background-color:#ffff00">R19P</span></a>R19Q R19R` at 180px: exact 66.0px!
+    expect(tester.getSize(floatTexts.at(47)).height, closeTo(66.0, 0.01),
+        reason: 'Framed span inside <a> followed by R19Q must stay unbroken at 66.0px');
+    expect(find.ancestor(of: find.text('R19P'), matching: htmlLinkPred), findsOneWidget);
+    expect(find.ancestor(of: find.text('R19Q'), matching: htmlLinkPred), findsNothing);
+    expect(hasPixelInRect(tester.getRect(find.text('R19P')), isYellowPx), isTrue);
+    expect(hasPixelInRect(tester.getRect(find.text('R19Q')), isYellowPx), isFalse);
+
+    // (3c) `Hi R19S<span style="background-color:#ffff00"><a href="#go">R19T R19U</a></span>` at 180px: exact 66.0px!
+    expect(tester.getSize(floatTexts.at(48)).height, closeTo(66.0, 0.01),
+        reason: 'Decorated ancestor <span> wrapping <a> must stay unbroken with R19S (66.0px)');
+    expect(find.ancestor(of: find.text('R19S'), matching: htmlLinkPred), findsNothing);
+    expect(find.ancestor(of: find.text('R19T'), matching: htmlLinkPred), findsOneWidget);
+    expect(find.ancestor(of: find.text('R19U'), matching: htmlLinkPred), findsOneWidget);
+    expect(hasPixelInRect(tester.getRect(find.text('R19S')), isYellowPx), isFalse);
+    expect(hasPixelInRect(tester.getRect(find.text('R19T')), isYellowPx), isTrue);
+    expect(hasPixelInRect(tester.getRect(find.text('R19U')), isYellowPx), isTrue);
+
+    // (3d) `Hi R19V<a href="#go" style="background-color:#ffff00;padding-top:1px">R19W R19X</a>` at 180px & 300px!
+    expect(tester.getSize(floatTexts.at(49)).height, closeTo(66.0, 0.01),
+        reason: 'Vertical-padded decorated <a> must stay unbroken at 66.0px without line inflation');
+    expect(find.ancestor(of: find.text('R19V'), matching: htmlLinkPred), findsNothing);
+    expect(find.ancestor(of: find.text('R19W'), matching: htmlLinkPred), findsOneWidget);
+    expect(find.ancestor(of: find.text('R19X'), matching: htmlLinkPred), findsOneWidget);
+    expect(hasPixelInRect(tester.getRect(find.text('R19V')), isYellowPx), isFalse);
+    expect(hasPixelInRect(tester.getRect(find.text('R19W')), isYellowPx), isTrue);
+    expect(hasPixelInRect(tester.getRect(find.text('R19X')), isYellowPx), isTrue);
+
+    expect(tester.getSize(floatTexts.at(50)).height, closeTo(22.0, 0.01),
+        reason: 'Vertical-padded decorated <a> at 300px must keep exact 22.0px height (zero line inflation)');
+    final r19zRect = tester.getRect(find.text('R19Z'));
+    final r191Rect = tester.getRect(find.text('R191'));
+    final gap3d = Rect.fromLTRB(r19zRect.right + 1, r19zRect.top + 2, r191Rect.left - 1, r19zRect.bottom - 2);
+    expect(hasPixelInRect(gap3d, isYellowPx), isTrue,
+        reason: '3d at 300px must have continuous yellow across inter-word space');
+    expect(hasPixelInRect(tester.getRect(find.text('R19Y')), isYellowPx), isFalse);
 
     // Re-Audit #9 P2 #5 + Re-Audit #10 P2 #4b: transparent canvas straight-RGBA alpha (~0xC0 outside, ~0xE0 inside)!
     final alphaKey = GlobalKey();
