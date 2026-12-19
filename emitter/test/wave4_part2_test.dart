@@ -449,7 +449,7 @@ void main() {
   .opts { display: flex; flex-direction: column; gap: 8px; width: 320px; }
   .opt { display: flex; align-items: center; gap: 10px; padding: 12px; border: 1px solid #cbd5e1; border-radius: 8px; }
   .opt:has(input:checked) { background: #eef2ff; border-color: #4f46e5; }
-  .opt:has(input:not(:checked):hover) { background: #f8fafc; }
+  .opt:hover:has(input:not(:checked)) { background: #f8fafc; }
 </style>
 </head>
 <body>
@@ -469,8 +469,119 @@ void main() {
           const Options(plain: true, splitStyles: true, states: true, foldRepeats: true),
         );
         final screenCode = File(emitted.files.firstWhere((p) => p.endsWith('neg_eq_case.dart'))).readAsStringSync();
+        final stylesCode = File(emitted.files.firstWhere((p) => p.endsWith('neg_eq_case_styles.dart'))).readAsStringSync();
         // Simple ternary arms should use `== 0` rather than `!= 0 ? off : on`.
         expect(screenCode, isNot(contains('!= 0 ?')));
+        // Compound `:hover:has(input:not(:checked))` styles & hover state MUST still be preserved.
+        expect('$screenCode\n$stylesCode', contains('0xFFF8FAFC'));
+        expect('$screenCode\n$stylesCode', contains('0xFFEEF2FF'));
+        expect(screenCode, contains('== 0'));
+        expect(screenCode, contains('Hover'));
+      } finally {
+        if (tmp.existsSync()) tmp.deleteSync(recursive: true);
+      }
+    });
+
+    test('P0 #1: tone pairing projection growth never throws RangeError across all 8 emit mode combos', () {
+      final html = '''
+<!doctype html>
+<html><head><style>
+  body { margin: 0; font: 12px Arial, sans-serif; }
+  .cell { display: flex; flex-direction: column; padding: 4px; border-radius: 6px; }
+  .cell[aria-selected="true"] div { width: 120px; }
+</style></head>
+<body>
+  <div class="cell" aria-selected="false" style="background:#dddddd"><span>A0</span><div style="color:#047910">More0</div></div>
+  <div class="cell" aria-selected="true" style="background:#dddddd"><span>A1</span><div style="color:#cc2245">More1</div></div>
+  <div class="cell" aria-selected="false" style="background:#cc9810"><span>A2</span><div style="color:#0f8310">More2</div></div>
+  <div class="cell" aria-selected="true" style="background:#cc9810"><span>A3</span><div style="color:#bb2346">More3</div></div>
+  <div class="cell" aria-selected="false" style="background:#dddddd"><span>A4</span><div style="color:#047910">More4</div></div>
+  <div class="cell" aria-selected="true" style="background:#dddddd"><span>A5</span><div style="color:#cc2245">More5</div></div>
+</body></html>
+''';
+      final page = _readHtmlPage(html, id: 'tone_growth', widths: const [390]);
+      final tmp = Directory.systemTemp.createTempSync('h2f_w4p2_tone_growth_');
+      try {
+        for (final fold in const [true, false]) {
+          for (final split in const [true, false]) {
+            for (final layout in const [PackageLayout.flat, PackageLayout.modular]) {
+              final dir = Directory('${tmp.path}/f${fold}_s${split}_${layout.name}')..createSync();
+              final emitted = emitPages(
+                [page],
+                dir.path,
+                Options(plain: true, foldRepeats: fold, splitStyles: split, layout: layout, states: false),
+              );
+              final dartSrc = emitted.files
+                  .where((p) => p.endsWith('.dart'))
+                  .map((p) => File(p).readAsStringSync())
+                  .join('\n');
+              expect(dartSrc, contains('More0'));
+              expect(dartSrc, contains('More5'));
+            }
+          }
+        }
+      } finally {
+        if (tmp.existsSync()) tmp.deleteSync(recursive: true);
+      }
+    });
+
+    test('P0 #2: multi-page responsive & dark screen-local tokens never escape into shared_styles.dart', () {
+      String makeThemeHtml(String accent) => '''
+<!doctype html>
+<html><head><style>
+  :root { --accent: $accent; }
+  body { margin: 0; color: #121212; font: 14px Arial, sans-serif; }
+  .h-true { color: #454545; font-size: 22px; font-weight: 700; line-height: 1.3; }
+  .h-false { color: var(--accent); font-size: 20px; font-weight: 700; line-height: 1.3; }
+  .h-dark { color: #333333; font-size: 18px; font-weight: 600; line-height: 1.3; }
+  @media (min-width: 501px) {
+    .h-true { color: var(--accent); }
+    .h-false { color: #555555; }
+  }
+  @media (prefers-color-scheme: dark) {
+    .h-dark { color: var(--accent); }
+  }
+</style></head>
+<body>
+  <div class="h-true">TrueArm 1</div><div class="h-true">TrueArm 2</div>
+  <div class="h-false">FalseArm 1</div><div class="h-false">FalseArm 2</div>
+  <div class="h-dark">DarkArm 1</div><div class="h-dark">DarkArm 2</div>
+  <p>Row 1</p><p>Row 2</p><p>Row 3</p>
+</body></html>
+''';
+      final ocean = _readHtmlPage(makeThemeHtml('#2166ef'), id: 'ocean', widths: const [500, 501]);
+      final sun = _readHtmlPage(makeThemeHtml('#ca5321'), id: 'sun', widths: const [500, 501]);
+      final tmp = Directory.systemTemp.createTempSync('h2f_w4p2_shared_local_');
+      try {
+        for (final layout in const [PackageLayout.flat, PackageLayout.modular]) {
+          final dir = Directory('${tmp.path}/${layout.name}')..createSync();
+          writePackage(
+            [ocean, sun],
+            dir.path,
+            name: 'shared_local_${layout.name}',
+            options: Options(plain: true, splitStyles: true, foldRepeats: true, layout: layout, states: true),
+          );
+          final sharedFiles = dir
+              .listSync(recursive: true)
+              .whereType<File>()
+              .where((f) => f.path.endsWith('shared_styles.dart'));
+          for (final sf in sharedFiles) {
+            final src = sf.readAsStringSync();
+            expect(src, isNot(contains('accent')), reason: 'shared_styles.dart must never reference screen-local accent (${layout.name}):\n$src');
+          }
+          final oceanStyles = dir
+              .listSync(recursive: true)
+              .whereType<File>()
+              .firstWhere((f) => f.path.endsWith('ocean_styles.dart'))
+              .readAsStringSync();
+          final sunStyles = dir
+              .listSync(recursive: true)
+              .whereType<File>()
+              .firstWhere((f) => f.path.endsWith('sun_styles.dart'))
+              .readAsStringSync();
+          expect(oceanStyles, contains('const accent = Color(0xFF2166EF);'));
+          expect(sunStyles, contains('const accent = Color(0xFFCA5321);'));
+        }
       } finally {
         if (tmp.existsSync()) tmp.deleteSync(recursive: true);
       }
@@ -667,12 +778,20 @@ void main() {
           const Options(plain: true, splitStyles: true, states: true),
         );
         final screenCode = File(emitted.files.firstWhere((p) => p.endsWith('paintless_box.dart'))).readAsStringSync();
-        // Static box should NOT emit a paint-less DecoratedBox/Container decoration with only borderRadius.
-        final staticIdx = screenCode.indexOf('Static No Paint');
-        expect(staticIdx, greaterThan(0));
+        final stylesCode = File(emitted.files.firstWhere((p) => p.endsWith('paintless_box_styles.dart'))).readAsStringSync();
+        // Static box (`Static No Paint`) must NOT emit a paint-less BoxDecoration(borderRadius: .all(.circular(12))):
+        // its wrapper should be a plain Padding, NOT a DecoratedBox/Container with decoration.
+        expect(
+          RegExp(r"(?:const )?Padding\(\s*padding: (?:const )?\.all\(10\),\s*child: (?:const )?Text\('Static No Paint'\),?\s*\)")
+              .hasMatch(screenCode),
+          isTrue,
+          reason: 'Static No Paint must wrap directly in plain Padding without paint-less decoration:\n$screenCode',
+        );
+        final beforeHover = screenCode.substring(0, screenCode.indexOf('_LocalHoverRegion'));
+        expect(beforeHover, isNot(contains('BoxDecoration')));
         // Hover box MUST still emit the hover background color & borderRadius.
-        expect(screenCode, contains('0xFFE0E7FF'));
-        expect(screenCode, contains('.circular(12)'));
+        expect('$screenCode\n$stylesCode', contains('0xFFE0E7FF'));
+        expect('$screenCode\n$stylesCode', contains('.circular(12)'));
       } finally {
         if (tmp.existsSync()) tmp.deleteSync(recursive: true);
       }
@@ -900,10 +1019,175 @@ void main() {
 </div></body></html>
 ''', id: 'inputs_runtime', widths: const [390]);
 
+        // 8) P0 #1: 6-card alternating aria-selected tone pairing
+        final toneGrowthPage = _readHtmlPage('''
+<!doctype html>
+<html><head><style>
+  body { margin: 0; font: 12px Arial, sans-serif; }
+  .cell { display: flex; flex-direction: column; padding: 4px; border-radius: 6px; }
+  .cell[aria-selected="true"] div { width: 120px; }
+</style></head>
+<body>
+  <div class="cell" aria-selected="false" style="background:#dddddd"><span>A0</span><div style="color:#047910">More0</div></div>
+  <div class="cell" aria-selected="true" style="background:#dddddd"><span>A1</span><div style="color:#cc2245">More1</div></div>
+  <div class="cell" aria-selected="false" style="background:#cc9810"><span>A2</span><div style="color:#0f8310">More2</div></div>
+  <div class="cell" aria-selected="true" style="background:#cc9810"><span>A3</span><div style="color:#bb2346">More3</div></div>
+  <div class="cell" aria-selected="false" style="background:#dddddd"><span>A4</span><div style="color:#047910">More4</div></div>
+  <div class="cell" aria-selected="true" style="background:#dddddd"><span>A5</span><div style="color:#cc2245">More5</div></div>
+</body></html>
+''', id: 'tone_growth_live', widths: const [390]);
+
+        // 9) P0 #2: Multi-page responsive + dark screen-local `--accent` (both ternary arms!)
+        String makeAccentPageHtml(String accent) => '''
+<!doctype html>
+<html><head><style>
+  :root { --accent: $accent; }
+  body { margin: 0; color: #121212; font: 14px Arial, sans-serif; }
+  .h-true { color: #454545; font-size: 22px; font-weight: 700; line-height: 1.3; }
+  .h-false { color: var(--accent); font-size: 20px; font-weight: 700; line-height: 1.3; }
+  .h-dark { color: #333333; font-size: 18px; font-weight: 600; line-height: 1.3; }
+  @media (min-width: 501px) {
+    .h-true { color: var(--accent); }
+    .h-false { color: #555555; }
+  }
+  @media (prefers-color-scheme: dark) {
+    .h-dark { color: var(--accent); }
+  }
+</style></head>
+<body>
+  <div class="h-true">TrueArm 1</div><div class="h-true">TrueArm 2</div>
+  <div class="h-false">FalseArm 1</div><div class="h-false">FalseArm 2</div>
+  <div class="h-dark">DarkArm 1</div><div class="h-dark">DarkArm 2</div>
+  <p>Row 1</p><p>Row 2</p><p>Row 3</p>
+</body></html>
+''';
+        final oceanPage = _readHtmlPage(makeAccentPageHtml('#2166ef'), id: 'ocean_live', widths: const [500, 501]);
+        final sunPage = _readHtmlPage(makeAccentPageHtml('#ca5321'), id: 'sun_live', widths: const [500, 501]);
+
+        // 10) P1 #3: Form with responsive `order:` reorder AND duplicate initial values + distinct placeholders
+        final movedInputsPage = _readHtmlPage('''
+<!doctype html>
+<html><head><style>
+  body { margin: 0; font-family: Arial, sans-serif; }
+  .form { width: 320px; display: flex; flex-direction: column; gap: 10px; }
+  .field { display: flex; flex-direction: column; gap: 4px; }
+  .field label { font-size: 12px; font-weight: 600; color: #374151; }
+  .field input { padding: 8px 10px; border: 1px solid #d1d5db; border-radius: 6px; font-size: 14px; }
+  .field input:focus { border-color: #4f46e5; outline: none; }
+  @media (max-width: 500px) { .field:first-child { order: 3; } }
+</style></head>
+<body><div class="form">
+  <div class="field"><label>First name</label><input type="text" value="Ada" placeholder="First"></div>
+  <div class="field"><label>Last name</label><input type="text" value="Lovelace" placeholder="Last"></div>
+  <div class="field"><label>Email</label><input type="text" value="ada@example.com" placeholder="Email"></div>
+  <div class="field"><label>Company</label><input type="text" value="Analytical" placeholder="Company"></div>
+</div></body></html>
+''', id: 'moved_inputs', widths: const [390, 600]);
+
+        final dupInputsPage = _readHtmlPage('''
+<!doctype html>
+<html><head><style>
+  body { margin: 0; font-family: Arial, sans-serif; }
+  .form { width: 320px; display: flex; flex-direction: column; gap: 10px; }
+  .field { display: flex; flex-direction: column; gap: 4px; }
+  .field label { font-size: 12px; font-weight: 600; color: #374151; }
+  .field input { padding: 8px 10px; border: 1px solid #d1d5db; border-radius: 6px; font-size: 14px; }
+  @media (max-width: 500px) { .field:first-child { order: 3; } }
+</style></head>
+<body><div class="form">
+  <div class="field"><label>Alpha</label><input type="text" value="Same" placeholder="PH-Alpha"></div>
+  <div class="field"><label>Beta</label><input type="text" value="Same" placeholder="PH-Beta"></div>
+  <div class="field"><label>Gamma</label><input type="text" value="Same" placeholder="PH-Gamma"></div>
+</div></body></html>
+''', id: 'dup_inputs', widths: const [390, 600]);
+
+        // 11) P1 #4: Responsive disclosure swap, reorder, and same-initialOpen bidirectional toggle
+        final swapDetailsPage = _readHtmlPage('''
+<!doctype html>
+<html><head><style>
+  body { margin: 0; font-family: Arial, sans-serif; color: #172e29; }
+  .wrap { width: 320px; display: flex; flex-direction: column; }
+  details { border-bottom: 1px solid #d4d4d8; padding: 12px 0; }
+  summary { display: flex; justify-content: space-between; cursor: pointer; font-weight: 600; font-size: 14px; }
+  details p { margin: 8px 0 0; font-size: 13px; color: #52525b; }
+  @media (max-width: 500px) { details:first-child { display: none; } }
+  @media (min-width: 501px) { details:last-child { display: none; } }
+</style></head>
+<body><div class="wrap">
+  <details open><summary><span>Materials</span><span>+</span></summary><p>Recycled knit upper</p></details>
+  <details><summary><span>Shipping</span><span>+</span></summary><p>Free 30 day returns</p></details>
+</div></body></html>
+''', id: 'swap_details', widths: const [500, 501]);
+
+        final reorderDetailsPage = _readHtmlPage('''
+<!doctype html>
+<html><head><style>
+  body { margin: 0; font-family: Arial, sans-serif; color: #172e29; }
+  .wrap { width: 320px; display: flex; flex-direction: column; }
+  details { border-bottom: 1px solid #d4d4d8; padding: 12px 0; }
+  summary { display: flex; justify-content: space-between; cursor: pointer; font-weight: 600; font-size: 14px; }
+  details p { margin: 8px 0 0; font-size: 13px; color: #52525b; }
+  @media (max-width: 500px) { details:first-child { order: 2; } }
+</style></head>
+<body><div class="wrap">
+  <details open><summary><span>Materials</span><span>+</span></summary><p>Recycled knit upper</p></details>
+  <details><summary><span>Shipping</span><span>+</span></summary><p>Free 30 day returns</p></details>
+</div></body></html>
+''', id: 'reorder_details', widths: const [500, 501]);
+
+        final sameInitDetailsPage = _readHtmlPage('''
+<!doctype html>
+<html><head><style>
+  body { margin: 0; font-family: Arial, sans-serif; color: #172e29; }
+  .wrap { width: 320px; display: flex; flex-direction: column; }
+  details { border-bottom: 1px solid #d4d4d8; padding: 12px 0; }
+  summary { display: flex; justify-content: space-between; cursor: pointer; font-weight: 600; font-size: 14px; }
+  details p { margin: 8px 0 0; font-size: 13px; color: #52525b; }
+  @media (max-width: 500px) { details:first-child { order: 2; } }
+</style></head>
+<body><div class="wrap">
+  <details><summary><span>AlphaDet</span><span>+</span></summary><p>Alpha body</p></details>
+  <details><summary><span>BetaDet</span><span>+</span></summary><p>Beta body</p></details>
+</div></body></html>
+''', id: 'same_init_details', widths: const [500, 501]);
+
+        // 12) P3: Compound `:not(:checked):hover` + `:checked` truth table
+        final compoundRadioPage = _readHtmlPage('''
+<!doctype html>
+<html><head><style>
+  body { margin: 0; font-family: Arial, sans-serif; }
+  .opts { display: flex; flex-direction: column; gap: 8px; width: 320px; }
+  .opt { display: flex; align-items: center; gap: 10px; padding: 12px; border: 1px solid #cbd5e1; border-radius: 8px; background: #ffffff; }
+  .opt:has(input:checked) { background: #eef2ff; border-color: #4f46e5; }
+  .opt:hover:has(input:not(:checked)) { background: #f8fafc; }
+</style></head>
+<body><div class="opts">
+  <label class="opt"><input type="radio" name="tier" checked><span>StarterOpt</span></label>
+  <label class="opt"><input type="radio" name="tier"><span>ProOpt</span></label>
+</div></body></html>
+''', id: 'compound_radio', widths: const [390]);
+
         final outDir = Directory.systemTemp.createTempSync('h2f_w4p2_live_');
         try {
           writePackage(
-            [detailsPage, radioPage, posPage, respPage, sharePage, grid2dPage, inputsPage],
+            [
+              detailsPage,
+              radioPage,
+              posPage,
+              respPage,
+              sharePage,
+              grid2dPage,
+              inputsPage,
+              toneGrowthPage,
+              oceanPage,
+              sunPage,
+              movedInputsPage,
+              dupInputsPage,
+              swapDetailsPage,
+              reorderDetailsPage,
+              sameInitDetailsPage,
+              compoundRadioPage,
+            ],
             outDir.path,
             name: 'wave4_p2_pkg',
             options: const Options(
@@ -936,11 +1220,19 @@ void main() {
           expect(analyze.exitCode, 0, reason: 'flutter analyze failed:\n${analyze.stdout}\n${analyze.stderr}');
 
           File('${outDir.path}/test/wave4_p2_runtime_test.dart').writeAsStringSync(r'''
+import 'dart:ui' show Brightness, PointerDeviceKind;
+
 import 'package:flutter/widgets.dart';
 import 'package:flutter_test/flutter_test.dart';
 import 'package:wave4_p2_pkg/wave4_p2_pkg.dart';
 
-Future<void> _pumpAt(WidgetTester tester, Widget child, Size size, {double scale = 1.0}) async {
+Future<void> _pumpAt(
+  WidgetTester tester,
+  Widget child,
+  Size size, {
+  double scale = 1.0,
+  Brightness brightness = Brightness.light,
+}) async {
   tester.view.devicePixelRatio = 1.0;
   tester.view.physicalSize = size;
   addTearDown(tester.view.resetPhysicalSize);
@@ -949,7 +1241,12 @@ Future<void> _pumpAt(WidgetTester tester, Widget child, Size size, {double scale
     Directionality(
       textDirection: TextDirection.ltr,
       child: MediaQuery(
-        data: MediaQueryData(size: size, devicePixelRatio: 1.0, textScaler: TextScaler.linear(scale)),
+        data: MediaQueryData(
+          size: size,
+          devicePixelRatio: 1.0,
+          textScaler: TextScaler.linear(scale),
+          platformBrightness: brightness,
+        ),
         child: Align(alignment: Alignment.topLeft, child: SizedBox(width: size.width, height: size.height, child: child)),
       ),
     ),
@@ -958,21 +1255,37 @@ Future<void> _pumpAt(WidgetTester tester, Widget child, Size size, {double scale
   expect(tester.takeException(), isNull);
 }
 
+Color? _cardBgColor(WidgetTester tester, String text) {
+  final finder = find.ancestor(of: find.text(text), matching: find.byType(DecoratedBox));
+  for (final el in finder.evaluate()) {
+    final dec = (el.widget as DecoratedBox).decoration;
+    if (dec is BoxDecoration && dec.color != null) return dec.color;
+  }
+  final colFinder = find.ancestor(of: find.text(text), matching: find.byType(ColoredBox));
+  for (final el in colFinder.evaluate()) {
+    return (el.widget as ColoredBox).color;
+  }
+  return null;
+}
+
+Color? _textColor(WidgetTester tester, String text) {
+  final f = find.text(text).first;
+  final w = tester.widget<Text>(f);
+  return w.style?.color ?? DefaultTextStyle.of(tester.element(f)).style.color;
+}
+
 void main() {
   testWidgets('unified <details open> + <details> toggle independently', (tester) async {
     await _pumpAt(tester, const DetailsUnify(), const Size(390, 400));
-    // Initially Materials is open (visible) and Shipping is closed (offstage).
     expect(find.text('Recycled knit upper'), findsOneWidget);
     expect(find.text('Free 30 day returns'), findsNothing);
 
-    // Tap Shipping -> opens Shipping while keeping Materials open.
     await tester.tap(find.text('Shipping'));
     await tester.pumpAndSettle();
     expect(tester.takeException(), isNull);
     expect(find.text('Recycled knit upper'), findsOneWidget);
     expect(find.text('Free 30 day returns'), findsOneWidget);
 
-    // Tap Materials -> closes Materials while keeping Shipping open.
     await tester.tap(find.text('Materials'));
     await tester.pumpAndSettle();
     expect(tester.takeException(), isNull);
@@ -980,46 +1293,310 @@ void main() {
     expect(find.text('Free 30 day returns'), findsOneWidget);
   });
 
-  testWidgets('unified checked + unchecked radio cards switch selection cleanly', (tester) async {
+  testWidgets('unified checked + unchecked radio cards move selected paint on every tap', (tester) async {
     await _pumpAt(tester, const RadioUnify(), const Size(390, 400));
-    expect(find.text('Starter'), findsOneWidget);
-    expect(find.text('Team'), findsOneWidget);
+    const selectedBg = Color(0xFFF5F3FF);
+    // Initially Team is checked and Starter is unchecked.
+    expect(_cardBgColor(tester, 'Team'), selectedBg);
+    expect(_cardBgColor(tester, 'Starter'), isNot(selectedBg));
 
-    // Tap Starter, then back to Team: zero exceptions & selected decoration moves.
-    for (final label in const ['Starter', 'Team', 'Starter']) {
-      await tester.tap(find.text(label));
-      await tester.pumpAndSettle();
-      expect(tester.takeException(), isNull);
+    // Tap Starter -> Starter becomes selected, Team becomes unselected.
+    await tester.tap(find.text('Starter'));
+    await tester.pumpAndSettle();
+    expect(tester.takeException(), isNull);
+    expect(_cardBgColor(tester, 'Starter'), selectedBg);
+    expect(_cardBgColor(tester, 'Team'), isNot(selectedBg));
+
+    // Tap Team -> Team becomes selected again, Starter becomes unselected.
+    await tester.tap(find.text('Team'));
+    await tester.pumpAndSettle();
+    expect(tester.takeException(), isNull);
+    expect(_cardBgColor(tester, 'Team'), selectedBg);
+    expect(_cardBgColor(tester, 'Starter'), isNot(selectedBg));
+  });
+
+  testWidgets('P3: compound :checked + :not(:checked):hover radio truth table holds across all 4 states', (tester) async {
+    await _pumpAt(tester, const CompoundRadio(), const Size(390, 300));
+    const checkedBg = Color(0xFFEEF2FF);
+    const hoverBg = Color(0xFFF8FAFC);
+    const restBg = Color(0xFFFFFFFF);
+
+    // State 1 & 2: StarterOpt is checked (#eef2ff), ProOpt is unchecked rest (#ffffff).
+    expect(_cardBgColor(tester, 'StarterOpt'), checkedBg);
+    expect(_cardBgColor(tester, 'ProOpt'), restBg);
+
+    final mouse = await tester.createGesture(kind: PointerDeviceKind.mouse);
+    await mouse.addPointer(location: Offset.zero);
+    addTearDown(mouse.removePointer);
+
+    // State 3: Hovering unchecked ProOpt triggers `:not(:checked):hover` (#f8fafc).
+    await mouse.moveTo(tester.getCenter(find.text('ProOpt')));
+    await tester.pumpAndSettle();
+    expect(_cardBgColor(tester, 'ProOpt'), hoverBg);
+    expect(_cardBgColor(tester, 'StarterOpt'), checkedBg);
+
+    // State 4: Hovering checked StarterOpt stays #eef2ff (NOT overwritten by `:not(:checked):hover`).
+    await mouse.moveTo(tester.getCenter(find.text('StarterOpt')));
+    await tester.pumpAndSettle();
+    expect(_cardBgColor(tester, 'StarterOpt'), checkedBg);
+    expect(_cardBgColor(tester, 'ProOpt'), restBg);
+
+    // Flip selection to ProOpt and test ProOpt checked+hovered (#eef2ff, NOT hoverBg) & checked+unhovered (#eef2ff).
+    await tester.tap(find.text('ProOpt'));
+    await tester.pumpAndSettle();
+    await mouse.moveTo(tester.getCenter(find.text('ProOpt')));
+    await tester.pumpAndSettle();
+    expect(_cardBgColor(tester, 'ProOpt'), checkedBg);
+    expect(_cardBgColor(tester, 'StarterOpt'), restBg);
+    await mouse.moveTo(Offset.zero);
+    await tester.pumpAndSettle();
+    expect(_cardBgColor(tester, 'ProOpt'), checkedBg);
+    expect(_cardBgColor(tester, 'StarterOpt'), restBg);
+  });
+
+  testWidgets('P0 #1: 6-card tone projection preserves exact background & text colors on all 6 cards', (tester) async {
+    await _pumpAt(tester, const ToneGrowthLive(), const Size(390, 500));
+    final expected = <(String, Color, Color)>[
+      ('More0', const Color(0xFFDDDDDD), const Color(0xFF047910)),
+      ('More1', const Color(0xFFDDDDDD), const Color(0xFFCC2245)),
+      ('More2', const Color(0xFFCC9810), const Color(0xFF0F8310)),
+      ('More3', const Color(0xFFCC9810), const Color(0xFFBB2346)),
+      ('More4', const Color(0xFFDDDDDD), const Color(0xFF047910)),
+      ('More5', const Color(0xFFDDDDDD), const Color(0xFFCC2245)),
+    ];
+    for (final (label, bg, fg) in expected) {
+      expect(_cardBgColor(tester, label), bg, reason: '$label background mismatch');
+      expect(_textColor(tester, label), fg, reason: '$label text color mismatch');
     }
+  });
+
+  testWidgets('P0 #2: ocean & sun multi-page screen-local --accent renders distinct colors across widths and dark mode', (tester) async {
+    // Ocean (--accent: #2166ef) at 500 vs 501 (light & dark)
+    await _pumpAt(tester, const OceanLive(), const Size(500, 400));
+    expect(_textColor(tester, 'TrueArm 1'), const Color(0xFF454545));
+    expect(_textColor(tester, 'FalseArm 1'), const Color(0xFF2166EF));
+    expect(_textColor(tester, 'DarkArm 1'), const Color(0xFF333333));
+
+    await _pumpAt(tester, const OceanLive(), const Size(501, 400), brightness: Brightness.dark);
+    expect(_textColor(tester, 'TrueArm 1'), const Color(0xFF2166EF));
+    expect(_textColor(tester, 'FalseArm 1'), const Color(0xFF555555));
+    expect(_textColor(tester, 'DarkArm 1'), const Color(0xFF2166EF));
+
+    // Sun (--accent: #ca5321) at 500 vs 501 (light & dark)
+    await _pumpAt(tester, const SunLive(), const Size(500, 400));
+    expect(_textColor(tester, 'TrueArm 1'), const Color(0xFF454545));
+    expect(_textColor(tester, 'FalseArm 1'), const Color(0xFFCA5321));
+    expect(_textColor(tester, 'DarkArm 1'), const Color(0xFF333333));
+
+    await _pumpAt(tester, const SunLive(), const Size(501, 400), brightness: Brightness.dark);
+    expect(_textColor(tester, 'TrueArm 1'), const Color(0xFFCA5321));
+    expect(_textColor(tester, 'FalseArm 1'), const Color(0xFF555555));
+    expect(_textColor(tester, 'DarkArm 1'), const Color(0xFFCA5321));
+  });
+
+  testWidgets('P1 #3: resizing reordered form preserves controller values and focus ownership (unique & duplicate initial values)', (tester) async {
+    // Part A: Reordered form with unique initial values.
+    final widthNotifier = ValueNotifier<double>(600.0);
+    addTearDown(widthNotifier.dispose);
+    tester.view.devicePixelRatio = 1.0;
+    tester.view.physicalSize = const Size(600, 500);
+    addTearDown(tester.view.resetPhysicalSize);
+    addTearDown(tester.view.resetDevicePixelRatio);
+
+    await tester.pumpWidget(
+      Directionality(
+        textDirection: TextDirection.ltr,
+        child: ValueListenableBuilder<double>(
+          valueListenable: widthNotifier,
+          builder: (context, w, child) => MediaQuery(
+            data: MediaQueryData(size: Size(w, 500), devicePixelRatio: 1.0),
+            child: Align(alignment: Alignment.topLeft, child: SizedBox(width: w, height: 500, child: child)),
+          ),
+          child: const MovedInputs(),
+        ),
+      ),
+    );
+    await tester.pumpAndSettle();
+
+    // Tap Last name (`Lovelace`), enter `EDIT`, verify focus and value.
+    await tester.tap(find.text('Lovelace'));
+    await tester.pumpAndSettle();
+    final editables600 = tester.widgetList<EditableText>(find.byType(EditableText)).toList();
+    expect(editables600.length, 1);
+    expect(editables600.single.focusNode.hasFocus, isTrue);
+    tester.testTextInput.enterText('EDIT');
+    await tester.pumpAndSettle();
+    expect(find.text('EDIT'), findsOneWidget);
+
+    // Resize 600 -> 390 WITHOUT replacing the screen!
+    tester.view.physicalSize = const Size(390, 500);
+    widthNotifier.value = 390.0;
+    await tester.pumpAndSettle();
+    expect(tester.takeException(), isNull);
+
+    // Last name moved to slot 0 (above Email) and MUST still hold `EDIT` + focus!
+    expect(tester.getRect(find.text('Last name')).top, lessThan(tester.getRect(find.text('Email')).top));
+    expect(tester.getRect(find.text('EDIT')).top, lessThan(tester.getRect(find.text('Email')).top));
+    expect(tester.getRect(find.text('ada@example.com')).top, greaterThan(tester.getRect(find.text('Email')).top));
+    expect(tester.getRect(find.text('ada@example.com')).top, lessThan(tester.getRect(find.text('Company')).top));
+    expect(find.text('Analytical'), findsOneWidget);
+    expect(find.text('Ada'), findsOneWidget);
+    final focusedEditable390 = tester.widgetList<EditableText>(find.byType(EditableText)).where((e) => e.focusNode.hasFocus).toList();
+    expect(focusedEditable390.length, 1);
+    expect(focusedEditable390.single.controller.text, 'EDIT');
+
+    // Part B: Duplicate initial values (`Same`) with distinct placeholders across 600 -> 390 -> 600.
+    widthNotifier.value = 600.0;
+    tester.view.physicalSize = const Size(600, 500);
+    await tester.pumpWidget(
+      Directionality(
+        textDirection: TextDirection.ltr,
+        child: ValueListenableBuilder<double>(
+          valueListenable: widthNotifier,
+          builder: (context, w, child) => MediaQuery(
+            data: MediaQueryData(size: Size(w, 500), devicePixelRatio: 1.0),
+            child: Align(alignment: Alignment.topLeft, child: SizedBox(width: w, height: 500, child: child)),
+          ),
+          child: const DupInputs(),
+        ),
+      ),
+    );
+    await tester.pumpAndSettle();
+    // Tap Beta's input (the 2nd `Same` text, located below `Beta` label and above `Gamma` label).
+    final betaY = tester.getRect(find.text('Beta')).bottom;
+    final gammaY = tester.getRect(find.text('Gamma')).top;
+    final betaInput = find.text('Same').evaluate().firstWhere((el) {
+      final r = tester.getRect(find.byElementPredicate((e) => e == el));
+      return r.top > betaY && r.bottom < gammaY;
+    });
+    await tester.tap(find.byElementPredicate((e) => e == betaInput));
+    await tester.pumpAndSettle();
+    tester.testTextInput.enterText('BETA_EDITED');
+    await tester.pumpAndSettle();
+
+    // Resize 600 -> 390: Beta moves to slot 0 with `BETA_EDITED` + focus; Gamma & Alpha keep `Same`.
+    tester.view.physicalSize = const Size(390, 500);
+    widthNotifier.value = 390.0;
+    await tester.pumpAndSettle();
+    expect(tester.getRect(find.text('BETA_EDITED')).top, lessThan(tester.getRect(find.text('Gamma')).top));
+    expect(find.text('Same'), findsNWidgets(2));
+    final betaFocus = tester.widgetList<EditableText>(find.byType(EditableText)).where((e) => e.focusNode.hasFocus).toList();
+    expect(betaFocus.single.controller.text, 'BETA_EDITED');
+
+    // Resize back 390 -> 600: Beta returns below Alpha, still holding `BETA_EDITED` + focus!
+    tester.view.physicalSize = const Size(600, 500);
+    widthNotifier.value = 600.0;
+    await tester.pumpAndSettle();
+    expect(tester.getRect(find.text('BETA_EDITED')).top, greaterThan(tester.getRect(find.text('Alpha')).bottom));
+    expect(tester.getRect(find.text('BETA_EDITED')).top, lessThan(tester.getRect(find.text('Gamma')).top));
+    expect(find.text('Same'), findsNWidgets(2));
+  });
+
+  testWidgets('P1 #4: responsive disclosure swap, reorder, and same-initialOpen toggles preserve exact per-element state', (tester) async {
+    Future<ValueNotifier<double>> mountResizable(Widget screen, double initialW) async {
+      final wNotif = ValueNotifier<double>(initialW);
+      addTearDown(wNotif.dispose);
+      tester.view.devicePixelRatio = 1.0;
+      tester.view.physicalSize = Size(initialW, 400);
+      addTearDown(tester.view.resetPhysicalSize);
+      addTearDown(tester.view.resetDevicePixelRatio);
+      await tester.pumpWidget(
+        Directionality(
+          textDirection: TextDirection.ltr,
+          child: ValueListenableBuilder<double>(
+            valueListenable: wNotif,
+            builder: (context, w, child) => MediaQuery(
+              data: MediaQueryData(size: Size(w, 400), devicePixelRatio: 1.0),
+              child: Align(alignment: Alignment.topLeft, child: SizedBox(width: w, height: 400, child: child)),
+            ),
+            child: screen,
+          ),
+        ),
+      );
+      await tester.pumpAndSettle();
+      return wNotif;
+    }
+
+    // 1) Swap: hide Materials at <=500, hide Shipping at >=501.
+    final swapW = await mountResizable(const SwapDetails(), 500.0);
+    expect(find.text('Shipping'), findsOneWidget);
+    expect(find.text('Free 30 day returns'), findsNothing);
+    expect(find.text('Materials'), findsNothing);
+    // Toggle Shipping open at 500, then resize to 501 -> Materials MUST open (its own initialOpen=true), Shipping absent!
+    await tester.tap(find.text('Shipping'));
+    await tester.pumpAndSettle();
+    expect(find.text('Free 30 day returns'), findsOneWidget);
+    tester.view.physicalSize = const Size(501, 400);
+    swapW.value = 501.0;
+    await tester.pumpAndSettle();
+    expect(find.text('Materials'), findsOneWidget);
+    expect(find.text('Recycled knit upper'), findsOneWidget);
+    expect(find.text('Shipping'), findsNothing);
+    // Resize back 501 -> 500 -> Shipping remounts cleanly closed (does NOT inherit Materials' open state!).
+    tester.view.physicalSize = const Size(500, 400);
+    swapW.value = 500.0;
+    await tester.pumpAndSettle();
+    expect(find.text('Shipping'), findsOneWidget);
+    expect(find.text('Free 30 day returns'), findsNothing);
+
+    // 2) Reorder: Materials (open) & Shipping (closed), order swaps at <=500.
+    final reoW = await mountResizable(const ReorderDetails(), 500.0);
+    expect(tester.getRect(find.text('Shipping')).top, lessThan(tester.getRect(find.text('Materials')).top));
+    expect(find.text('Recycled knit upper'), findsOneWidget);
+    expect(find.text('Free 30 day returns'), findsNothing);
+    tester.view.physicalSize = const Size(501, 400);
+    reoW.value = 501.0;
+    await tester.pumpAndSettle();
+    expect(tester.getRect(find.text('Materials')).top, lessThan(tester.getRect(find.text('Shipping')).top));
+    expect(find.text('Recycled knit upper'), findsOneWidget);
+    expect(find.text('Free 30 day returns'), findsNothing);
+
+    // 3) Same initialOpen=false siblings: toggle AlphaDet open at 500, resize 500 -> 501 -> 500!
+    final sameW = await mountResizable(const SameInitDetails(), 500.0);
+    expect(find.text('Alpha body'), findsNothing);
+    expect(find.text('Beta body'), findsNothing);
+    await tester.tap(find.text('AlphaDet'));
+    await tester.pumpAndSettle();
+    expect(find.text('Alpha body'), findsOneWidget);
+    expect(find.text('Beta body'), findsNothing);
+    // Resize 500 -> 501: AlphaDet moves to top and stays OPEN; BetaDet moves to bottom and stays CLOSED.
+    tester.view.physicalSize = const Size(501, 400);
+    sameW.value = 501.0;
+    await tester.pumpAndSettle();
+    expect(tester.getRect(find.text('AlphaDet')).top, lessThan(tester.getRect(find.text('BetaDet')).top));
+    expect(find.text('Alpha body'), findsOneWidget);
+    expect(find.text('Beta body'), findsNothing);
+    // Resize 501 -> 500: AlphaDet moves back below BetaDet and STILL stays OPEN!
+    tester.view.physicalSize = const Size(500, 400);
+    sameW.value = 500.0;
+    await tester.pumpAndSettle();
+    expect(tester.getRect(find.text('BetaDet')).top, lessThan(tester.getRect(find.text('AlphaDet')).top));
+    expect(find.text('Alpha body'), findsOneWidget);
+    expect(find.text('Beta body'), findsNothing);
   });
 
   testWidgets('Positioned(left: 0, right: 0) direct lowering & negative guards preserve exact geometry', (tester) async {
     await _pumpAt(tester, const PosRuntime(), const Size(390, 300));
-    // DirectBar fills full 300px stage width [0..300].
     final directParent = find.ancestor(of: find.text('DirectBar'), matching: find.byType(Container)).first;
     final directRect = tester.getRect(directParent);
     expect(directRect.left, closeTo(0.0, 0.5));
     expect(directRect.width, closeTo(300.0, 0.5));
 
-    // MarginBar is shifted by margin-left: 20px and keeps width 300px.
     final marginParent = find.ancestor(of: find.text('MarginBar'), matching: find.byType(Container)).first;
     final marginRect = tester.getRect(marginParent);
     expect(marginRect.left, closeTo(20.0, 0.5));
     expect(marginRect.width, closeTo(300.0, 0.5));
 
-    // MaxBar is clamped to max-width: 150px.
     final maxParent = find.ancestor(of: find.text('MaxBar'), matching: find.byType(Container)).first;
     final maxRect = tester.getRect(maxParent);
     expect(maxRect.left, closeTo(0.0, 0.5));
     expect(maxRect.width, closeTo(150.0, 0.5));
 
-    // MinBar honours min-width: 340px (> 300px stage).
     final minParent = find.ancestor(of: find.text('MinBar'), matching: find.byType(Container)).first;
     final minRect = tester.getRect(minParent);
     expect(minRect.left, closeTo(0.0, 0.5));
     expect(minRect.width, closeTo(340.0, 0.5));
 
-    // RtlBar spans [0..300] inside RTL stage.
     final rtlParent = find.ancestor(of: find.text('RtlBar'), matching: find.byType(Container)).first;
     final rtlRect = tester.getRect(rtlParent);
     expect(rtlRect.left, closeTo(0.0, 0.5));
@@ -1036,7 +1613,6 @@ void main() {
       final insetParent = find.ancestor(of: find.text('InsetCard'), matching: find.byType(Container)).first;
       final expectedLeft = w >= 700.0 ? w * 0.10 : 0.0;
       expect(tester.getRect(insetParent).left, closeTo(expectedLeft, 1.0), reason: 'InsetCard left at w=$w');
-      // Verify distinct text colors for HeadA1, HeadB1, HeadC1 (HeadC1 inherits default #111827).
       final ctxC = tester.element(find.text('HeadC1'));
       final tsA = tester.widget<Text>(find.text('HeadA1')).style!;
       final tsB = tester.widget<Text>(find.text('HeadB1')).style!;
@@ -1060,7 +1636,6 @@ void main() {
           expect(find.text('C${r}_$c'), findsOneWidget);
         }
       }
-      // Verify row-major grid alignment: Row0 is left of C0_0, and Row1 is below Row0.
       expect(tester.getRect(find.text('Row0')).left, lessThan(tester.getRect(find.text('C0_0')).left));
       expect(tester.getRect(find.text('Row1')).top, greaterThan(tester.getRect(find.text('Row0')).top));
 

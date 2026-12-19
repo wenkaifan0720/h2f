@@ -1317,6 +1317,11 @@ class ScreenVars {
   static bool inStylesFile = false;
   static ScreenVars? active;
 
+  /// Monotonic counter incremented whenever [referConst] or [referThemed]
+  /// emits a reference to a screen-local (non-shared) token, allowing
+  /// `_StyleSheet` to structurally block cross-screen style promotion.
+  static int localRefCounter = 0;
+
   String get tokensClass => isAppShared ? 'AppTokens' : (emitInStyles ? '${screenClass}Tokens' : '_Tokens');
   String get colorsClass => isAppShared ? 'AppColors' : (emitInStyles ? '${screenClass}Colors' : '_Colors');
 
@@ -1384,6 +1389,7 @@ class ScreenVars {
       }
     }
     usedConst.add(cssVar);
+    if (!isAppShared) localRefCounter++;
     if (emitInStyles && flatConstInStyles) {
       final name = flatConstNameOf(cssVar);
       return inStyles ? name : 'styles.$name';
@@ -1405,6 +1411,7 @@ class ScreenVars {
       }
     }
     usedThemed.add(cssVar);
+    if (!isAppShared) localRefCounter++;
     final field = themedColors[cssVar]!.field;
     final prefix = emitInStyles && !inStyles ? 'styles.' : '';
     return '$prefix$colorsClass.of(context).$field';

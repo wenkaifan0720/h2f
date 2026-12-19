@@ -574,6 +574,9 @@ class Emitter {
       }
       _phase('scope states', _scopeStates);
       _phase('tidy', _tidy);
+      if (!options.keys && !options.referenceOnly) {
+        _phase('stateful keys', _keyDynamicStatefulBoundaries);
+      }
       final verifyWhole = Platform.environment.containsKey('H2F_VERIFY_WHOLE_TREE');
       final beforeMemo = verifyWhole ? Map<X, String>.identity() : null;
       final beforeWhole = verifyWhole ? _wholeTreeKey(_tree!, memo: beforeMemo) : null;
@@ -16596,6 +16599,31 @@ class Emitter {
         ];
         if (keptFields.isEmpty) continue;
 
+        // Compute and intern the complete projected tone set BEFORE mutating
+        // `d.subst`, `d.body`, `_toneDecls`, or call sites. Projecting opposite
+        // `Sel` arms of a shared original tone can produce more distinct tone
+        // records than existed originally; skip when the tone count would grow.
+        final existingNamesInOrder = <String>[];
+        for (final (nm, _) in _toneDecls) {
+          if (localToneCounts.containsKey(nm)) existingNamesInOrder.add(nm);
+        }
+        final projectedKeyToIdx = <String, int>{};
+        final projectedRecords = <RecordX>[];
+        final siteNewIdx = <int>[];
+        for (var si = 0; si < sites.length; si++) {
+          final fm = siteFieldMaps[si];
+          final rec = RecordX([for (final (fn, _, _) in keptFields) (fn, fm[fn]!)]);
+          final rk = [for (final (_, v) in rec.fields) _exprKey(v)].join('|||');
+          var idx = projectedKeyToIdx[rk];
+          if (idx == null) {
+            idx = projectedRecords.length;
+            projectedKeyToIdx[rk] = idx;
+            projectedRecords.add(rec);
+          }
+          siteNewIdx.add(idx);
+        }
+        if (projectedRecords.length > existingNamesInOrder.length) continue;
+
         // Update `d.subst` and `d.body` tone field references.
         final prefixDot = '$tonePrefix.';
         final nextSubst = Map<X, X>.identity();
@@ -16620,29 +16648,16 @@ class Emitter {
           return node;
         });
 
-        // Re-intern deduplicated tone records, reusing existing tone names for `d`.
-        final existingNamesInOrder = <String>[];
-        for (final (nm, _) in _toneDecls) {
-          if (localToneCounts.containsKey(nm)) existingNamesInOrder.add(nm);
+        // Commit deduplicated tone records reusing existing tone names for `d`.
+        for (var k = 0; k < projectedRecords.length; k++) {
+          updatedToneDecls[existingNamesInOrder[k]] = projectedRecords[k];
         }
-        var nextNameIdx = 0;
-        final keyToToneName = <String, String>{};
-        final siteNewToneName = <String>[];
-        for (var si = 0; si < sites.length; si++) {
-          final fm = siteFieldMaps[si];
-          final rec = RecordX([for (final (fn, _, _) in keptFields) (fn, fm[fn]!)]);
-          final rk = [for (final (_, v) in rec.fields) _exprKey(v)].join('|||');
-          var tn = keyToToneName[rk];
-          if (tn == null) {
-            tn = existingNamesInOrder[nextNameIdx++];
-            updatedToneDecls[tn] = rec;
-            keyToToneName[rk] = tn;
-          }
-          siteNewToneName.add(tn);
-        }
-        for (var k = nextNameIdx; k < existingNamesInOrder.length; k++) {
+        for (var k = projectedRecords.length; k < existingNamesInOrder.length; k++) {
           removedToneNames.add(existingNamesInOrder[k]);
         }
+        final siteNewToneName = <String>[
+          for (final idx in siteNewIdx) existingNamesInOrder[idx],
+        ];
 
         // Update `d.recordFields` and `d.params`.
         final newToneType = '({${keptFields.map((f) => '${f.$2} ${f.$1}').join(', ')}})';
@@ -20879,6 +20894,378 @@ class _FocusStateState extends State<_FocusState> {
     }
   }
 
+  /// Attaches stable DOM-identity `ValueKey`s at dynamic Flutter reconciliation
+  /// boundaries (multi-child widget lists containing conditional/reordering
+  /// children, and `Pick`/`Sel` branch swaps) whenever persistent stateful
+  /// controls (form inputs, `<details>` disclosures, or local-toggle switches)
+  /// could otherwise shift slot indices or swap identities across viewport
+  /// resizes or CSS state transitions.
+  ///
+  /// Runs right after `_tidy()` (before `_finishWidgets` and `_foldRepeats`) so
+  /// keys live at the exact reconciliation boundary, survive extraction and
+  /// repeat folding, and are verified by `H2F_VERIFY_WHOLE_TREE=1`.
+  void _keyDynamicStatefulBoundaries() {
+    if (_tree == null) return;
+
+    const persistentWidgets = {
+      'HtmlTextInput',
+      'HtmlCheckbox',
+      'HtmlRadio',
+      'HtmlSelect',
+      'HtmlDateField',
+      'HtmlRangeInput',
+      'HtmlColorInput',
+      'EditableText',
+    };
+    const multiChildWidgets = {
+      'Row',
+      'Column',
+      'Flex',
+      'Wrap',
+      'Stack',
+      'FlexLine',
+      'Tracks',
+      'MultiColumn',
+      'ListView',
+      'SliverList',
+    };
+    const keyableDirectWidgets = {
+      'FlexCell',
+      'TrackCell',
+      'Expanded',
+      'Flexible',
+      'Positioned',
+      'Positioned.fill',
+      'Padding',
+      'Container',
+      'Align',
+      'Center',
+      'SizedBox',
+      'ConstrainedBox',
+      'DecoratedBox',
+      'ColoredBox',
+      'ClipRect',
+      'ClipRRect',
+      'Opacity',
+      'Transform',
+      'Transform.translate',
+      'Transform.scale',
+      'Transform.rotate',
+      'MouseRegion',
+      'GestureDetector',
+      'Focus',
+      'Semantics',
+      'ExcludeSemantics',
+      'IgnorePointer',
+      'Row',
+      'Column',
+      'Flex',
+      'Wrap',
+      'Stack',
+      'FlexLine',
+      'Tracks',
+      'StickyBlock',
+      'Inset',
+      'LineBox',
+      'KeyedSubtree',
+    };
+
+    final stateMemo = Map<X, bool>.identity();
+    bool hasPersistentState(X x) {
+      if (stateMemo[x] case final cached?) return cached;
+      // Guard cycles defensively.
+      stateMemo[x] = false;
+      final res = switch (x) {
+        Sel s => hasPersistentState(s.on) || hasPersistentState(s.off),
+        Ref r => (_refNode[r]?.tag == 'details') || hasPersistentState(r.call ?? r.body),
+        Call c =>
+          persistentWidgets.contains(c.name) ||
+              (c.name == 'StateOwner' && c.named['localToggle'] != null) ||
+              c.pos.any(hasPersistentState) ||
+              c.named.values.any(hasPersistentState),
+        ListX l => l.items.any(hasPersistentState),
+        Pick p => p.runs.any((r) => hasPersistentState(r.$2)),
+        Cond c => hasPersistentState(c.item),
+        Named nm => hasPersistentState(nm.inner),
+        ForX f => hasPersistentState(f.body),
+        Fn f => hasPersistentState(f.body),
+        Then t => hasPersistentState(t.target),
+        RecordX r => r.fields.any((e) => hasPersistentState(e.$2)),
+        _ => false,
+      };
+      return stateMemo[x] = res;
+    }
+
+    String? stableNodeId(X x) {
+      X? cur = x;
+      final visited = Set<X>.identity();
+      while (cur != null && visited.add(cur)) {
+        switch (cur) {
+          case Cond c:
+            cur = c.item;
+          case Named nm:
+            cur = nm.inner;
+          case Ref r:
+            if (r.id.isNotEmpty) return r.id;
+            if (_refNode[r]?.id case final nid? when nid.isNotEmpty) return nid;
+            cur = r.call ?? r.body;
+          case Call c:
+            if (c.sourceNode case final Node sn when sn.id != null && sn.id!.isNotEmpty) return sn.id;
+            if (!c.named.containsKey('children') && c.named['child'] != null) {
+              cur = c.named['child'];
+            } else {
+              final ids = _outerIds(c).toList()..sort();
+              return ids.isEmpty ? null : ids.join('|');
+            }
+          default:
+            return null;
+        }
+      }
+      return null;
+    }
+
+    bool isWrappedParentData(X x) {
+      var cur = x;
+      while (cur is Ref || cur is Named) {
+        cur = cur is Ref ? (cur.call ?? cur.body) : (cur as Named).inner;
+      }
+      return _isParentDataWidget(cur);
+    }
+
+    X attachBoundaryKey(X w, Call keyExpr) {
+      switch (w) {
+        case Cond c:
+          return Cond(c.test, attachBoundaryKey(c.item, keyExpr));
+        case Pick p:
+          return Pick([for (final (bp, v) in p.runs) (bp, attachBoundaryKey(v, keyExpr))], p.tokens);
+        case Sel s:
+          return Sel(
+            s.attr,
+            s.flag,
+            attachBoundaryKey(s.on, keyExpr),
+            attachBoundaryKey(s.off, keyExpr),
+            renames: s.renames,
+            otherOn: s.otherOn,
+          );
+        case ForX f:
+          if (f.countExpr == null && f.count == null) return f;
+          final binder = f.countExpr != null ? f.binder : 'i';
+          final baseLit = keyExpr.pos.single is Lit ? (keyExpr.pos.single as Lit).code : "'k'";
+          final loopKey = Call('ValueKey', pos: [Lit('($baseLit, $binder)', k: false, hostExpr: true)], ctorConst: true);
+          return f.withParts(f.data, attachBoundaryKey(f.body, loopKey));
+        case Named nm:
+          return Named(nm.name, attachBoundaryKey(nm.inner, keyExpr));
+        case Call c:
+          if (c.named.containsKey('key')) return c;
+          if (keyableDirectWidgets.contains(c.name)) {
+            return Call(
+              c.name,
+              pos: c.pos,
+              named: {'key': keyExpr, ...c.named},
+              ctorConst: c.ctorConst,
+              hostCall: c.hostCall,
+            )
+              ..why = c.why
+              ..sourceNode = c.sourceNode;
+          }
+          if (_isParentDataWidget(c)) return c;
+          return Call('KeyedSubtree', named: {'key': keyExpr, 'child': c}, ctorConst: true);
+        case Ref r:
+          if (r.call == null && isWrappedParentData(r)) {
+            r.body = attachBoundaryKey(r.body, keyExpr);
+            return r;
+          }
+          return Call('KeyedSubtree', named: {'key': keyExpr, 'child': r}, ctorConst: true);
+        default:
+          return Call('KeyedSubtree', named: {'key': keyExpr, 'child': w}, ctorConst: true);
+      }
+    }
+
+    final visitedNodes = Set<X>.identity();
+    X walk(X x) {
+      if (x is! Ref && !visitedNodes.add(x)) return x;
+      switch (x) {
+        case Sel s:
+          final nf = walk(s.flag);
+          var non = walk(s.on);
+          var noff = walk(s.off);
+          if (s.renames.isEmpty && hasPersistentState(non) && hasPersistentState(noff)) {
+            final idOn = stableNodeId(non);
+            final idOff = stableNodeId(noff);
+            if (idOn == null || idOff == null || idOn != idOff) {
+              non = attachBoundaryKey(non, Call('ValueKey', pos: [const Lit("'a0'")], ctorConst: true));
+              noff = attachBoundaryKey(noff, Call('ValueKey', pos: [const Lit("'a1'")], ctorConst: true));
+            }
+          }
+          return identical(nf, s.flag) && identical(non, s.on) && identical(noff, s.off)
+              ? s
+              : Sel(s.attr, nf, non, noff, renames: s.renames, otherOn: s.otherOn);
+        case Ref r:
+          if (!visitedNodes.add(r)) return r;
+          if (r.call == null) {
+            r.body = walk(r.body);
+          }
+          return r;
+        case Call c:
+          var diff = false;
+          final pos = <X>[];
+          for (final p in c.pos) {
+            final np = walk(p);
+            if (!identical(np, p)) diff = true;
+            pos.add(np);
+          }
+          final named = <String, X>{};
+          for (final e in c.named.entries) {
+            var nv = walk(e.value);
+            if (e.key == 'children' &&
+                multiChildWidgets.contains(c.name) &&
+                nv is ListX &&
+                nv is! MapX &&
+                nv is! TypedListX &&
+                nv.items.length >= 2) {
+              final kids = nv.items;
+              var sawDynamic = false;
+              var needsKeys = false;
+              for (final item in kids) {
+                final isDyn = item is Cond || item is Pick || item is Sel;
+                final isState = hasPersistentState(item);
+                if (isDyn) sawDynamic = true;
+                if (sawDynamic && isState) {
+                  needsKeys = true;
+                  break;
+                }
+              }
+              if (needsKeys) {
+                final idToTag = <String, String>{};
+                var nextSlot = 0;
+                final keyedKids = <X>[];
+                for (final item in kids) {
+                  if (!hasPersistentState(item)) {
+                    keyedKids.add(item);
+                    continue;
+                  }
+                  final nid = stableNodeId(item);
+                  final String tag;
+                  if (nid != null) {
+                    tag = idToTag[nid] ?? (idToTag[nid] = 's${nextSlot++}');
+                  } else {
+                    tag = 's${nextSlot++}';
+                  }
+                  keyedKids.add(attachBoundaryKey(item, Call('ValueKey', pos: [Lit("'$tag'")], ctorConst: true)));
+                }
+                nv = ListX(keyedKids, flexOrder: nv.flexOrder);
+              }
+            }
+            if (!identical(nv, e.value)) diff = true;
+            named[e.key] = nv;
+          }
+          return diff
+              ? (Call(c.name, pos: pos, named: named, ctorConst: c.ctorConst, hostCall: c.hostCall)
+                  ..why = c.why
+                  ..sourceNode = c.sourceNode)
+              : c;
+        case Pick p:
+          var diff = false;
+          final runs = <(int, X)>[];
+          for (final (bp, v) in p.runs) {
+            final nv = walk(v);
+            if (!identical(nv, v)) diff = true;
+            runs.add((bp, nv));
+          }
+          var statefulCount = 0;
+          final distinctIds = <String>{};
+          var anyNullId = false;
+          for (final (_, v) in runs) {
+            if (!hasPersistentState(v)) continue;
+            statefulCount++;
+            final nid = stableNodeId(v);
+            if (nid == null) {
+              anyNullId = true;
+            } else {
+              distinctIds.add(nid);
+            }
+          }
+          if (statefulCount >= 2 && (anyNullId || distinctIds.length >= 2)) {
+            final idToTag = <String, String>{};
+            var nextSlot = 0;
+            final keyedRuns = <(int, X)>[];
+            for (final (bp, v) in runs) {
+              if (!hasPersistentState(v)) {
+                keyedRuns.add((bp, v));
+                continue;
+              }
+              final nid = stableNodeId(v);
+              final String tag;
+              if (nid != null) {
+                tag = idToTag[nid] ?? (idToTag[nid] = 'p${nextSlot++}');
+              } else {
+                tag = 'p${nextSlot++}';
+              }
+              keyedRuns.add((bp, attachBoundaryKey(v, Call('ValueKey', pos: [Lit("'$tag'")], ctorConst: true))));
+            }
+            return Pick(keyedRuns, p.tokens);
+          }
+          return diff ? Pick(runs, p.tokens) : p;
+        case Cond c:
+          final ni = walk(c.item);
+          return identical(ni, c.item) ? c : Cond(c.test, ni);
+        case Named nm:
+          final ni = walk(nm.inner);
+          return identical(ni, nm.inner) ? nm : Named(nm.name, ni);
+        case Fn f:
+          final nb = walk(f.body);
+          return identical(nb, f.body) ? f : Fn(f.params, nb);
+        case Then t:
+          final nt = walk(t.target);
+          return identical(nt, t.target) ? t : Then(nt, t.suffix);
+        case ForX f:
+          final nd = f.data == null ? null : walk(f.data!);
+          final nb = walk(f.body);
+          return identical(nd, f.data) && identical(nb, f.body) ? f : f.withParts(nd, nb);
+        case MapX m:
+          var diff = false;
+          final items = <X>[];
+          for (final it in m.items) {
+            final ni = walk(it);
+            if (!identical(ni, it)) diff = true;
+            items.add(ni);
+          }
+          return diff ? MapX(m.keys, items) : m;
+        case TypedListX tl:
+          var diff = false;
+          final items = <X>[];
+          for (final it in tl.items) {
+            final ni = walk(it);
+            if (!identical(ni, it)) diff = true;
+            items.add(ni);
+          }
+          return diff ? TypedListX(tl.elementType, items) : tl;
+        case ListX l:
+          var diff = false;
+          final items = <X>[];
+          for (final it in l.items) {
+            final ni = walk(it);
+            if (!identical(ni, it)) diff = true;
+            items.add(ni);
+          }
+          return diff ? ListX(items, flexOrder: l.flexOrder) : l;
+        case RecordX r:
+          var diff = false;
+          final fields = <(String, X)>[];
+          for (final (k, v) in r.fields) {
+            final nv = walk(v);
+            if (!identical(nv, v)) diff = true;
+            fields.add((k, nv));
+          }
+          return diff ? RecordX(fields) : r;
+        default:
+          return x;
+      }
+    }
+
+    _tree = walk(_tree!);
+  }
+
   /// Unifies 0-param post-state `_Def` widgets whose lowered bodies became
   /// structurally identical after pure-states lowering and `!=` -> `==` /
   /// `<details open>` normalization (e.g. initially-checked radio cards or
@@ -20963,6 +21350,7 @@ class _FocusStateState extends State<_FocusState> {
           d1.localStates.isNotEmpty ||
           d1.localGroups.isNotEmpty ||
           d1.localDisclosures.length > 1 ||
+          (d1.localDisclosures.isNotEmpty && d1.sources.length > 1) ||
           hasNonEmptyCallArgs.contains(d1.name)) {
         continue;
       }
@@ -20978,6 +21366,7 @@ class _FocusStateState extends State<_FocusState> {
             d2.localStates.isNotEmpty ||
             d2.localGroups.isNotEmpty ||
             d2.localDisclosures.length != d1.localDisclosures.length ||
+            (isDisc && d2.sources.length > 1) ||
             hasNonEmptyCallArgs.contains(d2.name)) {
           continue;
         }
@@ -21223,11 +21612,16 @@ class _FocusStateState extends State<_FocusState> {
           if (initParamName != null) (initParamName, 'bool'),
           for (final p in paramList) (p.name, p.type),
         ];
+        final key1 = isDisc ? Call('ValueKey', pos: [Lit("'u_${d1.name}'")], ctorConst: true) : null;
+        final key2 = isDisc ? Call('ValueKey', pos: [Lit("'u_${d2.name}'")], ctorConst: true) : null;
+        if (isDisc) d1.acceptKey = true;
         final callArgs1 = <String, X>{
+          if (key1 != null) 'key': key1,
           if (initParamName != null) initParamName: Lit(init1!),
           for (final p in paramList) p.name: p.v1,
         };
         final callArgs2 = <String, X>{
+          if (key2 != null) 'key': key2,
           if (initParamName != null) initParamName: Lit(init2!),
           for (final p in paramList) p.name: p.v2,
         };
@@ -21355,9 +21749,11 @@ class _FocusStateState extends State<_FocusState> {
     X.silent = prevSilent;
     X.owners = prevOwners;
     final (locals, ret) = readSizeOnceBlock(hoistedLocals, body, reserved: reservedDefNames);
-    final ctor = d.params.isEmpty
-        ? 'const ${d.name}();'
-        : 'const ${d.name}({${d.params.map((p) => p.$2.endsWith('?') ? 'this.${p.$1}' : 'required this.${p.$1}').join(', ')}});';
+    final ctorArgs = [
+      if (d.acceptKey) 'super.key',
+      for (final p in d.params) p.$2.endsWith('?') ? 'this.${p.$1}' : 'required this.${p.$1}',
+    ];
+    final ctor = ctorArgs.isEmpty ? 'const ${d.name}();' : 'const ${d.name}({${ctorArgs.join(', ')}});';
     final doc = d.doc;
     if (!stateful) {
       return [
@@ -21712,6 +22108,7 @@ class _Def {
   final List<_LocalStateSlot> localStates = [];
   final List<_LocalGroupSlot> localGroups = [];
   final List<_LocalDisclosureSlot> localDisclosures = [];
+  bool acceptKey = false;
   bool get isStateful => localStates.isNotEmpty || localGroups.isNotEmpty || localDisclosures.isNotEmpty;
 }
 

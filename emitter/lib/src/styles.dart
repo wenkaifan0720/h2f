@@ -878,6 +878,62 @@ class _StyleSheet {
     }
   }
 
+  /// Whether [expr] contains a free value reference to [name] outside string
+  /// literals, member accesses (`.name`), and Dart named-argument / record
+  /// field labels (`(name: ...)` / `, name: ...`).
+  ///
+  /// Notably, ternary true arms (`cond ? name : other`) and map keys
+  /// (`{name: val}`) are preceded by `?` / `{`, NEVER `(` or `,`, so they are
+  /// always detected as free references.
+  static bool _exprRefsIdentifier(String expr, String name) {
+    if (name.isEmpty || !expr.contains(name)) return false;
+    bool isIdentChar(int c) =>
+        (c >= 0x30 && c <= 0x39) || (c >= 0x41 && c <= 0x5A) || (c >= 0x61 && c <= 0x7A) || c == 0x5F;
+    final len = expr.length;
+    final nLen = name.length;
+    var i = 0;
+    int? quote;
+    while (i < len) {
+      final c = expr.codeUnitAt(i);
+      if (quote != null) {
+        if (c == 0x5C /* \ */ ) {
+          i += 2;
+          continue;
+        }
+        if (c == quote) quote = null;
+        i++;
+        continue;
+      }
+      if (c == 0x27 /* ' */ || c == 0x22 /* " */ ) {
+        quote = c;
+        i++;
+        continue;
+      }
+      if (i + nLen <= len && expr.startsWith(name, i)) {
+        final leftOk = i == 0 || (!isIdentChar(expr.codeUnitAt(i - 1)) && expr.codeUnitAt(i - 1) != 0x2E /* . */ );
+        final rightOk = i + nLen == len || !isIdentChar(expr.codeUnitAt(i + nLen));
+        if (leftOk && rightOk) {
+          var nextIdx = i + nLen;
+          while (nextIdx < len && (expr.codeUnitAt(nextIdx) == 0x20 || expr.codeUnitAt(nextIdx) == 0x0A || expr.codeUnitAt(nextIdx) == 0x09)) {
+            nextIdx++;
+          }
+          var prevIdx = i - 1;
+          while (prevIdx >= 0 && (expr.codeUnitAt(prevIdx) == 0x20 || expr.codeUnitAt(prevIdx) == 0x0A || expr.codeUnitAt(prevIdx) == 0x09)) {
+            prevIdx--;
+          }
+          final isNamedArgLabel =
+              nextIdx < len &&
+              expr.codeUnitAt(nextIdx) == 0x3A /* : */ &&
+              prevIdx >= 0 &&
+              (expr.codeUnitAt(prevIdx) == 0x28 /* ( */ || expr.codeUnitAt(prevIdx) == 0x2C /* , */ );
+          if (!isNamedArgLabel) return true;
+        }
+      }
+      i++;
+    }
+    return false;
+  }
+
   bool _isShareableConstExpr(String expr) {
     final screenTokens = _emitter.screenVars.tokensClass;
     final screenColors = _emitter.screenVars.colorsClass;
@@ -889,7 +945,7 @@ class _StyleSheet {
       return false;
     }
     for (final flat in _emitter.screenVars.flatConstNames) {
-      if (RegExp('(?<![.\\w])${RegExp.escape(flat)}\\b(?!\\s*:)').hasMatch(expr)) return false;
+      if (_exprRefsIdentifier(expr, flat)) return false;
     }
     for (final local in [
       ..._constByCode.values,
@@ -898,7 +954,7 @@ class _StyleSheet {
         if (!_sharedSvgLocalKeys.contains(e.key)) e.value,
       ..._imgAliases.values,
     ]) {
-      if (RegExp('(?<![.\\w])${RegExp.escape(local)}\\b(?!\\s*:)').hasMatch(expr)) return false;
+      if (_exprRefsIdentifier(expr, local)) return false;
     }
     return true;
   }
@@ -927,8 +983,10 @@ class _StyleSheet {
     X.owners = null;
     X.renames = renames;
     final prevInStyles = ScreenVars.inStylesFile;
+    final prevLocalRefs = ScreenVars.localRefCounter;
     ScreenVars.inStylesFile = true;
     final rendered = val.render(true);
+    final usedLocalVar = ScreenVars.localRefCounter != prevLocalRefs;
     ScreenVars.inStylesFile = prevInStyles;
     X.owners = prevOwners;
     X.renames = prevRenames;
@@ -960,8 +1018,9 @@ class _StyleSheet {
     final key = '${explicitType ?? ''}|$rendered';
     final shared = sharedStyles;
     if (shared != null) {
+      final shareable = !usedLocalVar && _isShareableConstExpr(rendered);
       if (!shared.frozen) {
-        if (_isShareableConstExpr(rendered)) {
+        if (shareable) {
           final screens = recordScreenIds ?? [_emitter.page.id];
           final suggested = _styleBaseName(kind, ctx, val);
           for (final sid in screens) {
@@ -973,7 +1032,8 @@ class _StyleSheet {
           restoreSvUsed();
           return null;
         }
-      } else if (shared.promotedConst(key) case final sharedName?) {
+      } else if (shareable && shared.promotedConst(key) != null) {
+        final sharedName = shared.promotedConst(key)!;
         restoreSvUsed();
         _usedSharedStyles.add(sharedName);
         return sharedName;
@@ -1049,10 +1109,12 @@ class _StyleSheet {
     X.renames = renames;
     final prevMinW = Pick.activeMinWidth, prevMaxW = Pick.activeMaxWidth;
     final prevInStyles = ScreenVars.inStylesFile;
+    final prevLocalRefs = ScreenVars.localRefCounter;
     Pick.activeMinWidth = null;
     Pick.activeMaxWidth = null;
     ScreenVars.inStylesFile = true;
     final raw = val.render(false);
+    final usedLocalVar = ScreenVars.localRefCounter != prevLocalRefs;
     ScreenVars.inStylesFile = prevInStyles;
     Pick.activeMinWidth = prevMinW;
     Pick.activeMaxWidth = prevMaxW;
@@ -1091,12 +1153,14 @@ class _StyleSheet {
     final key = '$returnType|$sigParams|${locals.join(';')}|$body';
     final shared = sharedStyles;
     if (shared != null && ownerParams.isEmpty) {
+      final full = locals.isEmpty ? body : '${locals.join(' ')} $body';
+      final readsCssState = RegExp(r'context\.(state|stateOf|isOn|keyframes)\b|CssStates\.').hasMatch(raw);
+      final shareable = !usedLocalVar &&
+          !readsCssState &&
+          _isShareableConstExpr(full) &&
+          !_fnByKey.values.any((local) => _exprRefsIdentifier(full, local));
       if (!shared.frozen) {
-        final full = locals.isEmpty ? body : '${locals.join(' ')} $body';
-        final readsCssState = RegExp(r'context\.(state|stateOf|isOn|keyframes)\b|CssStates\.').hasMatch(raw);
-        if (!readsCssState &&
-            _isShareableConstExpr(full) &&
-            !_fnByKey.values.any((local) => RegExp('\\b${RegExp.escape(local)}\\b').hasMatch(full))) {
+        if (shareable) {
           final screens = recordScreenIds ?? [_emitter.page.id];
           final suggested = _styleBaseName(kind, ctx, val);
           for (final sid in screens) {
@@ -1117,7 +1181,8 @@ class _StyleSheet {
           restoreSvUsed();
           return null;
         }
-      } else if (shared.promotedFn(key) case final sharedName?) {
+      } else if (shareable && shared.promotedFn(key) != null) {
+        final sharedName = shared.promotedFn(key)!;
         restoreSvUsed();
         _usedSharedStyles.add(sharedName);
         return sharedName;
