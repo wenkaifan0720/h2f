@@ -2712,9 +2712,11 @@ extension _Flow on Emitter {
   X _floatParagraph(Node n, List<Kid> run) {
     final t = n.text ?? _inheritedText(n);
     final hasInlineNode = !options.referenceOnly && run.any((k) => k is Node && k.tag != 'br' && k.tag != 'wbr' && !_floated(k));
+    final pClip = !options.referenceOnly ? _nearestTextClip(n) : null;
+    final hasRichSpans = hasInlineNode || (pClip != null && !pClip.wholeBox);
     final X spanExpr;
     final bool hasEmoji;
-    if (!hasInlineNode) {
+    if (!hasRichSpans) {
       final buffer = StringBuffer();
       var spaced = true;
       for (final k in run) {
@@ -2749,7 +2751,135 @@ extension _Flow on Emitter {
             if (spaced && part.startsWith(' ')) part = part.substring(1);
             if (part.isEmpty) continue;
             spaced = part.endsWith(' ');
-            if (_Text._emoji.hasMatch(part)) foundEmoji = true;
+            final partHasEmoji = _Text._emoji.hasMatch(part);
+            if (partHasEmoji) foundEmoji = true;
+            final runClip = _nearestTextClip(parentNode);
+            final runFillArgb = _effectiveTextFillArgb(parentT, node: parentNode);
+            if (runClip != null &&
+                !runClip.wholeBox &&
+                runFillArgb != null &&
+                (runFillArgb >>> 24) == 0 &&
+                part.trim().isNotEmpty) {
+              final grads = _textClipGradients(runClip.owner, runClip.layers);
+              final emojiParts = _Text._emojiParts(part, primary: _face(parentT));
+              final hasNonEmoji = emojiParts.any((p) => !p.$2 && p.$1.trim().isNotEmpty);
+              if (grads.isNotEmpty && hasNonEmoji) {
+                final ws = parentT['white-space'] ?? 'normal';
+                final canWrap = ws != 'nowrap' && ws != 'pre' && parentT['text-wrap-mode'] != 'nowrap';
+                final ownerSlices = _ownerClipSlices(runClip.owner, parentT);
+                final partLead = part.length - part.trimLeft().length;
+                final ownerTotal = ownerSlices.totalLen > 0 ? ownerSlices.totalLen : part.trim().length;
+                final runVisStart = ownerSlices.runVisStart[k] ?? 0;
+                if (canWrap && RegExp(r'[ \t\n]').hasMatch(part)) {
+                  var offset = 0;
+                  for (final m in RegExp(r'[ \t\n]+|[^ \t\n]+').allMatches(part)) {
+                    final tok = m[0]!;
+                    final tokStart = offset;
+                    offset += tok.length;
+                    if (tok.trim().isEmpty) {
+                      out.add(Call('TextSpan', named: {'text': Lit(str(tok))}));
+                      continue;
+                    }
+                    final tokEmoji = _Text._emojiParts(tok, primary: _face(parentT));
+                    final tokHasNonEmoji = tokEmoji.any((p) => !p.$2 && p.$1.trim().isNotEmpty);
+                    if (!tokHasNonEmoji) {
+                      final emojiSt = {..._inEmojiFace(parentT), 'color': '#000000', '_raw-fill': '1'}
+                        ..remove('-webkit-text-fill-color');
+                      out.add(
+                        Call(
+                          'TextSpan',
+                          named: {
+                            'text': Lit(str(tok)),
+                            'style': _spanStyle(emojiSt, parentT, true, node: parentNode, parentNode: parentNode),
+                          },
+                        ),
+                      );
+                      continue;
+                    }
+                    final runParts = <(String, Map<String, String>)>[];
+                    final runNodes = <Map<String, String>, Node>{};
+                    for (final (sub, isEmoji) in tokEmoji) {
+                      final st = isEmoji ? _inEmojiFace(parentT) : parentT;
+                      runNodes[st] = parentNode;
+                      runParts.add((sub, st));
+                    }
+                    final absStart = runVisStart + (tokStart - partLead);
+                    final sa = ownerTotal > 0 ? (absStart / ownerTotal).clamp(0.0, 1.0) : 0.0;
+                    final sb = ownerTotal > 0 ? ((absStart + tok.length) / ownerTotal).clamp(0.0, 1.0) : 1.0;
+                    final masked = _buildClippedRunWidget(
+                      runClip.owner,
+                      grads,
+                      runParts,
+                      parentT,
+                      emoji: partHasEmoji,
+                      runNodes: runNodes,
+                      parentNode: parentNode,
+                      wraps: true,
+                      sliceStart: sa,
+                      sliceEnd: sb,
+                    );
+                    out.add(
+                      Call(
+                        'WidgetSpan',
+                        named: {
+                          'alignment': const Lit('PlaceholderAlignment.baseline'),
+                          'baseline': const Lit('TextBaseline.alphabetic'),
+                          'child': masked,
+                        },
+                      ),
+                    );
+                  }
+                  continue;
+                }
+                final runParts = <(String, Map<String, String>)>[];
+                final runNodes = <Map<String, String>, Node>{};
+                for (final (sub, isEmoji) in emojiParts) {
+                  final st = isEmoji ? _inEmojiFace(parentT) : parentT;
+                  runNodes[st] = parentNode;
+                  runParts.add((sub, st));
+                }
+                final visLen = part.trim().length;
+                final sa = ownerTotal > 0 ? (runVisStart / ownerTotal).clamp(0.0, 1.0) : 0.0;
+                final sb = ownerTotal > 0 ? ((runVisStart + visLen) / ownerTotal).clamp(0.0, 1.0) : 1.0;
+                final masked = _buildClippedRunWidget(
+                  runClip.owner,
+                  grads,
+                  runParts,
+                  parentT,
+                  emoji: partHasEmoji,
+                  runNodes: runNodes,
+                  parentNode: parentNode,
+                  wraps: canWrap,
+                  sliceStart: sa,
+                  sliceEnd: sb,
+                );
+                out.add(
+                  Call(
+                    'WidgetSpan',
+                    named: {
+                      'alignment': const Lit('PlaceholderAlignment.baseline'),
+                      'baseline': const Lit('TextBaseline.alphabetic'),
+                      'child': masked,
+                    },
+                  ),
+                );
+                continue;
+              }
+              if (!hasNonEmoji && partHasEmoji) {
+                final emojiSt = {..._inEmojiFace(parentT), 'color': '#000000', '_raw-fill': '1'}
+                  ..remove('-webkit-text-fill-color');
+                out.add(
+                  Call(
+                    'TextSpan',
+                    named: {
+                      'text': Lit(str(part)),
+                      'style': _spanStyle(emojiSt, parentT, true, node: parentNode, parentNode: parentNode),
+                    },
+                  ),
+                );
+                continue;
+              }
+            }
             out.add(Call('TextSpan', named: {'text': Lit(str(part))}));
             continue;
           }
@@ -2819,7 +2949,7 @@ extension _Flow on Emitter {
             styleTok = _spanStyle(kt, parentT, foundEmoji, node: kn, parentNode: parentNode);
             final bgRaw = kn['background-color'];
             final bgArgb = bgRaw == null ? null : _paintColorArgb(kn, bgRaw);
-            final hasBg = bgArgb != null && (bgArgb >>> 24) > 0;
+            final hasBg = !_bgColorClippedToText(kn) && bgArgb != null && (bgArgb >>> 24) > 0;
             final (radius, rounded) = _radius(kn);
             final border = bor.isZero ? null : _borderX(kn, bor, rounded);
             dec = hasBg || border != null

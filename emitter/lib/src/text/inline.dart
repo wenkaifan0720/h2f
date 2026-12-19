@@ -30,7 +30,8 @@ extension _Inline on Emitter {
     final buf = StringBuffer();
     final raw = <(Run, int visRawStart)>[];
 
-    void walk(Node cur, Map<String, String> curT, {required bool isRoot}) {
+    void walk(Node cur, Map<String, String> curT, {required bool isRoot, bool recordRuns = true}) {
+      var nextRecord = recordRuns;
       if (!isRoot) {
         if (_display(cur) == 'none' || _isAbs(cur) || _isSrHiddenInput(cur)) return;
         if (cur.tag == 'br') {
@@ -38,9 +39,12 @@ extension _Inline on Emitter {
           return;
         }
         if (cur.tag == 'wbr') return;
-        if (_textClipLayers(cur) != null) return;
-        if (!_bgColorClippedToText(cur) && ((_paintColorArgb(cur, cur['background-color']) ?? 0) >>> 24) == 0xFF) {
-          return;
+        // Nested text-clipped spans or opaque backgrounds do not belong to
+        // [owner]'s shader, but their inline text STILL advances [owner]'s
+        // layout width so sibling runs before/after keep exact [0..1] slices.
+        if (_textClipLayers(cur) != null ||
+            (!_bgColorClippedToText(cur) && ((_paintColorArgb(cur, cur['background-color']) ?? 0) >>> 24) == 0xFF)) {
+          nextRecord = false;
         }
         final inlineToggle =
             !options.referenceOnly &&
@@ -49,8 +53,12 @@ extension _Inline on Emitter {
             (_toggles[cur.id]?.isNotEmpty ?? false);
         final inlineCallback = cur.callback != null && cur.callback!.isNotEmpty;
         if ((cur.pseudo == 'marker' && cur.markerSymbol != null) || _atomic(cur) || inlineToggle || inlineCallback) {
-          sp.content();
-          return;
+          if (cur.kids.isEmpty ||
+              const {'img', 'svg', 'icon', 'input', 'select', 'textarea', 'canvas', 'video'}.contains(cur.tag)) {
+            sp.content();
+            return;
+          }
+          nextRecord = false;
         }
       }
       final nextT = cur.text ?? curT;
@@ -62,12 +70,12 @@ extension _Inline on Emitter {
           final sh = _transformText(txt, nextT);
           final start = buf.length;
           buf.write(sh);
-          if (sh.trim().isNotEmpty) {
+          if (nextRecord && sh.trim().isNotEmpty) {
             final visLead = sh.length - sh.trimLeft().length;
             raw.add((kid, start + visLead));
           }
         } else if (kid is Node) {
-          walk(kid, nextT, isRoot: false);
+          walk(kid, nextT, isRoot: false, recordRuns: nextRecord);
         }
       }
     }
@@ -279,7 +287,12 @@ extension _Inline on Emitter {
             cur.id != null &&
             (_toggles[cur.id]?.isNotEmpty ?? false);
         final inlineCallback = cur.callback != null && cur.callback!.isNotEmpty;
-        if ((cur.pseudo == 'marker' && cur.markerSymbol != null) || _atomic(cur) || inlineToggle || inlineCallback) {
+        final inlineHref = cur.tag == 'a' && cur.attrs.containsKey('href');
+        if ((cur.pseudo == 'marker' && cur.markerSymbol != null) ||
+            _atomic(cur) ||
+            inlineToggle ||
+            inlineCallback ||
+            inlineHref) {
           return false;
         }
         if (!_padding(cur).isZero || !_border(cur).isZero) return false;
@@ -737,7 +750,7 @@ extension _Inline on Emitter {
           if (spanRuns.isNotEmpty) {
             final kWs = kt['white-space'] ?? 'normal';
             final kWraps = kWs != 'nowrap' && kWs != 'pre' && kt['text-wrap-mode'] != 'nowrap';
-            final masked = _buildClippedRunWidget(
+            X masked = _buildClippedRunWidget(
               kn,
               grads,
               spanRuns,
@@ -747,6 +760,9 @@ extension _Inline on Emitter {
               parentNode: kn,
               wraps: kWraps,
             );
+            if (!options.referenceOnly && kn.tag == 'a' && kn.attrs.containsKey('href')) {
+              masked = _ownerOf(kn, _tapOf(kn, masked));
+            }
             spaces.content();
             selfMaskedKids = [Call('InlineAtom', named: {'child': masked})];
           }

@@ -272,25 +272,53 @@ extension _Backgrounds on Emitter {
       layer.contains('linear-gradient(') || layer.contains('radial-gradient(') || layer.contains('conic-gradient(');
 
   /// Returns the visible top-to-bottom stack of `background-clip: text` layers
-  /// on [n] (skipping non-`text` layers and fully transparent gradients,
-  /// stopping at the first fully opaque gradient, and appending
-  /// [_solidTextClipLayer] when `background-color` is clipped to text and not
-  /// occluded). Returns `null` if no visible text-clipped layer exists or if a
-  /// visible `text`-clipped layer uses an unsupported image type.
+  /// on [n], respecting CSS Backgrounds 4 painting order across mixed
+  /// `background-clip` values and skipping zero-size (`background-size: 0px`)
+  /// and fully transparent layers:
+  /// - An opaque full-box non-`text` layer (e.g. `border-box`) above a `text`
+  ///   layer occludes every lower layer (returning `null` if no `text` layer
+  ///   sat above it).
+  /// - A translucent full-box non-`text` layer above a `text` layer is included
+  ///   above that `text` layer so glyphs composite in exact CSS z-order.
+  /// - Appends [_solidTextClipLayer] when `background-color` is clipped to text
+  ///   and not occluded by any upper opaque layer.
   List<String>? _textClipLayers(Node n) {
     final topDown = <String>[];
+    final pendingUpper = <String>[];
+    var hasTextLayer = false;
     var occluded = false;
     final v = n['background-image']?.trim();
     if (v != null && v.isNotEmpty && v != 'none') {
       final layers = splitCommas(v).map((s) => s.trim()).toList();
       final clips = splitCommas(n['background-clip'] ?? 'border-box').map((s) => s.trim().toLowerCase()).toList();
+      final sizes = splitCommas(n['background-size'] ?? 'auto').map((s) => s.trim().toLowerCase()).toList();
       for (var i = 0; i < layers.length; i++) {
         final layer = layers[i];
         if (layer == 'none') continue;
-        if (clips[i % clips.length] != 'text') continue;
+        final size = sizes.isEmpty ? 'auto' : sizes[i % sizes.length];
+        if (_zeroSize(size)) continue;
+        final clip = clips.isEmpty ? 'border-box' : clips[i % clips.length];
+        if (clip != 'text') {
+          if (_isSupportedGradientLayer(layer)) {
+            final alpha = _gradientAlphaSummary(n, layer);
+            if (alpha.allTransparent) continue;
+            final fullBox = size == 'auto' || size == 'cover' || size == '100%' || size == '100% 100%';
+            if (alpha.allOpaque && fullBox) {
+              occluded = true;
+              break;
+            }
+            if (fullBox) pendingUpper.add(layer);
+          }
+          continue;
+        }
         if (!_isSupportedGradientLayer(layer)) return null;
         final alpha = _gradientAlphaSummary(n, layer);
         if (alpha.allTransparent) continue;
+        if (pendingUpper.isNotEmpty) {
+          topDown.addAll(pendingUpper);
+          pendingUpper.clear();
+        }
+        hasTextLayer = true;
         topDown.add(layer);
         if (alpha.allOpaque) {
           occluded = true;
@@ -299,9 +327,14 @@ extension _Backgrounds on Emitter {
       }
     }
     if (!occluded && _bgColorClippedToText(n) && ((_paintColorArgb(n, n['background-color']) ?? 0) >>> 24) > 0) {
+      if (pendingUpper.isNotEmpty) {
+        topDown.addAll(pendingUpper);
+        pendingUpper.clear();
+      }
+      hasTextLayer = true;
       topDown.add(_solidTextClipLayer);
     }
-    return topDown.isEmpty ? null : topDown;
+    return hasTextLayer && topDown.isNotEmpty ? topDown : null;
   }
 
   /// Whether every painted background layer on [n] clips strictly to `text`
@@ -312,9 +345,12 @@ extension _Backgrounds on Emitter {
     if (v != null && v.isNotEmpty && v != 'none') {
       final layers = splitCommas(v).map((s) => s.trim()).toList();
       final clips = splitCommas(n['background-clip'] ?? 'border-box').map((s) => s.trim().toLowerCase()).toList();
+      final sizes = splitCommas(n['background-size'] ?? 'auto').map((s) => s.trim().toLowerCase()).toList();
       for (var i = 0; i < layers.length; i++) {
         final layer = layers[i];
         if (layer == 'none') continue;
+        final size = sizes.isEmpty ? 'auto' : sizes[i % sizes.length];
+        if (_zeroSize(size)) continue;
         if (clips[i % clips.length] != 'text') return false;
         if (!_isSupportedGradientLayer(layer)) return false;
       }
@@ -449,10 +485,15 @@ extension _Backgrounds on Emitter {
       if (v != null && v != 'none') {
         final imgLayers = splitCommas(v).map((s) => s.trim()).toList();
         final clips = splitCommas(n['background-clip'] ?? 'border-box').map((s) => s.trim().toLowerCase()).toList();
+        final sizes = splitCommas(n['background-size'] ?? 'auto').map((s) => s.trim().toLowerCase()).toList();
         final i = [
           for (var i = 0; i < imgLayers.length; i++) i,
         ].firstWhere(
-          (i) => imgLayers[i] != 'none' && clips[i % clips.length] == 'text' && !_isSupportedGradientLayer(imgLayers[i]),
+          (i) =>
+              imgLayers[i] != 'none' &&
+              !_zeroSize(sizes.isEmpty ? 'auto' : sizes[i % sizes.length]) &&
+              clips[i % clips.length] == 'text' &&
+              !_isSupportedGradientLayer(imgLayers[i]),
           orElse: () => -1,
         );
         if (i >= 0) {

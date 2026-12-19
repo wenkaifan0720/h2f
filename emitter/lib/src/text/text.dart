@@ -827,6 +827,7 @@ extension _Text on Emitter {
         });
     final useGapClip = hasGapSpan || hasMultiLayerInlineClip;
     var emittedGapWidget = hasGapSpan;
+    var rewroteOut = false;
 
     if (useGapClip && emoji) {
       final splitOut = <(String, Map<String, String>, double?, X?)>[];
@@ -933,6 +934,7 @@ extension _Text on Emitter {
             for (var k = i; k < end; k++) {
               final (s, st, _, _) = out[k];
               if (entryClip[k]!.isEmoji) {
+                rewroteOut = true;
                 nextOut.add((s, opaqueEmojiStyle(st), null, null));
               } else {
                 nextOut.add(out[k]);
@@ -990,6 +992,7 @@ extension _Text on Emitter {
                 );
                 if (!wordHasNonEmoji) {
                   for (final (ws, wst) in curWord) {
+                    if (wst['_emoji-run'] == '1') rewroteOut = true;
                     nextOut.add((ws, wst['_emoji-run'] == '1' ? opaqueEmojiStyle(wst) : wst, null, null));
                   }
                 } else {
@@ -1131,6 +1134,36 @@ extension _Text on Emitter {
       Map<String, X?> richNamed,
       Map<Map<String, String>, Node> runNodes,
     ) {
+      bool isDescendantOf(Node? node, Node anc) {
+        for (Node? cur = node; cur != null; cur = cur.parent) {
+          if (identical(cur, anc)) return true;
+        }
+        return false;
+      }
+
+      // When an inline clip owner is split into multiple GlyphBackgroundSpan
+      // segments by a nested clipped/opaque span (e.g. `foo <inner>bar</inner> baz`),
+      // compute owner-wide character offsets including the intervening descendant
+      // text so outer segments share one continuous [0..1] gradient tile.
+      final ownerSpanMetrics = Map<Node, ({int trimLead, int trimLen, List<int?> rawStarts})>.identity();
+      final seenOwners = <Node>{};
+      for (final ig in inlineRunClips) {
+        if (ig != null) seenOwners.add(ig.owner);
+      }
+      for (final owner in seenOwners) {
+        final buf = StringBuffer();
+        final rawStarts = List<int?>.filled(runs.length, null);
+        for (var k = 0; k < runs.length; k++) {
+          final rn = runNodes[runs[k].$2] ?? n;
+          if (!isDescendantOf(rn, owner)) continue;
+          rawStarts[k] = buf.length;
+          buf.write(runs[k].$1);
+        }
+        final full = buf.toString();
+        final trimLead = full.length - full.trimLeft().length;
+        ownerSpanMetrics[owner] = (trimLead: trimLead, trimLen: full.trim().length, rawStarts: rawStarts);
+      }
+
       final children = <X>[];
       var idx = 0;
       while (idx < runs.length) {
@@ -1177,6 +1210,27 @@ extension _Text on Emitter {
           idx = end;
           continue;
         }
+        double? widthFactor;
+        double? xPos;
+        if (ownerSpanMetrics[ig.owner] case final om? when om.trimLen > 0) {
+          final rawStart = om.rawStarts[idx];
+          if (rawStart != null) {
+            final groupLen = [for (var k = idx; k < end; k++) runs[k].$1.length].fold<int>(0, (a, b) => a + b);
+            final gStart = (rawStart - om.trimLead).clamp(0, om.trimLen);
+            final gEnd = (rawStart + groupLen - om.trimLead).clamp(0, om.trimLen);
+            final saRaw = gStart / om.trimLen;
+            final sbRaw = gEnd / om.trimLen;
+            if ((saRaw > 1e-4 || sbRaw < 1.0 - 1e-4) && (sbRaw - saRaw) > 1e-4) {
+              final sa = rtl ? (1.0 - sbRaw) : saRaw;
+              final sb = rtl ? (1.0 - saRaw) : sbRaw;
+              final w = sb - sa;
+              widthFactor = double.parse((1.0 / w).toStringAsFixed(4));
+              if ((1.0 - w).abs() > 1e-6) {
+                xPos = double.parse((sa / (1.0 - w)).toStringAsFixed(4));
+              }
+            }
+          }
+        }
         if (end == idx + 1) {
           final (s, style) = runs[idx];
           children.add(
@@ -1184,6 +1238,8 @@ extension _Text on Emitter {
               'GlyphBackgroundSpan',
               named: {
                 'background': ig.grad,
+                if (widthFactor != null) 'widthFactor': nx(widthFactor),
+                if (xPos != null && xPos != 0) 'x': nx(xPos),
                 'text': _Text._paragraphLiteral(s),
                 'style': identical(style, baseT) && runNodes[style] == null
                     ? null
@@ -1197,6 +1253,8 @@ extension _Text on Emitter {
               'GlyphBackgroundSpan',
               named: {
                 'background': ig.grad,
+                if (widthFactor != null) 'widthFactor': nx(widthFactor),
+                if (xPos != null && xPos != 0) 'x': nx(xPos),
                 'children': ListX([
                   for (var k = idx; k < end; k++)
                     Call(
@@ -1225,7 +1283,7 @@ extension _Text on Emitter {
     }
 
     final topNamed = Map<String, X?>.of(named);
-    if (pictured == null && sameStyle && !hasInlineGlyphBg && !emittedGapWidget) {
+    if (pictured == null && sameStyle && !hasInlineGlyphBg && !emittedGapWidget && !rewroteOut) {
       // A block containing only a strong or emphasis span uses the span's style.
       topNamed['style'] = floorLineBoxLh == null
           ? firstStyle
@@ -1235,7 +1293,7 @@ extension _Text on Emitter {
               node: styleNodes[plainOut.first.$2] ?? n,
             );
       text = Call('Text', pos: [_Text._paragraphLiteral(plainOut.map((p) => p.$1).join())], named: topNamed);
-    } else if (emittedGapWidget) {
+    } else if (emittedGapWidget || rewroteOut) {
       text = _richWithGaps(out, t, topNamed, emoji, styleNodes, n);
     } else if (floorLineBoxLh != null) {
       final effLhStr = '${fmt(floorLineBoxLh)}px';
@@ -2034,8 +2092,14 @@ extension _Text on Emitter {
       if ((parseLen(node['margin-top'])?.px ?? 0) != 0 || (parseLen(node['margin-bottom'])?.px ?? 0) != 0) return false;
       if ((parseLen(node['margin-left'])?.px ?? 0) < 0 || (parseLen(node['margin-right'])?.px ?? 0) < 0) return false;
     }
-    if (!identical(contentNode, k) && _bgColorClippedToText(k)) return false;
-    final pad = _padding(contentNode), bor = _border(contentNode);
+    if (!identical(contentNode, k)) {
+      final kBg = k['background-color'];
+      final kHasUnclippedBg =
+          !_bgColorClippedToText(k) && kBg != null && kBg != 'transparent' && !RegExp(r'[,/]\s*0\)$').hasMatch(kBg);
+      if (!_border(k).isZero || kHasUnclippedBg) return false;
+    }
+    final pad = _padding(contentNode) + (identical(contentNode, k) ? Edges.zero : _padding(k));
+    final bor = _border(contentNode);
     final bgClipped = _bgColorClippedToText(contentNode);
     final bg = contentNode['background-color'];
     final hasBg = !bgClipped && bg != null && bg != 'transparent' && !RegExp(r'[,/]\s*0\)$').hasMatch(bg);
@@ -2071,7 +2135,8 @@ extension _Text on Emitter {
     final emoji = _emoji.hasMatch(s);
     final va = contentNode['vertical-align'] ?? k['vertical-align'] ?? 'baseline';
     final isSup = !isShortLink && (k.tag == 'sup' || va == 'super');
-    final pad = _padding(contentNode), bor = _border(contentNode);
+    final pad = _padding(contentNode) + (identical(contentNode, k) ? Edges.zero : _padding(k));
+    final bor = _border(contentNode);
     final ml = (parseLen(k['margin-left'])?.px ?? 0) + (identical(contentNode, k) ? 0 : (parseLen(contentNode['margin-left'])?.px ?? 0));
     final mr = (parseLen(k['margin-right'])?.px ?? 0) + (identical(contentNode, k) ? 0 : (parseLen(contentNode['margin-right'])?.px ?? 0));
     final margin = (ml > 0 || mr > 0) ? Edges(ml, 0, mr, 0) : Edges.zero;

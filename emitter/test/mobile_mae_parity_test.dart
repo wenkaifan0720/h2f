@@ -1672,6 +1672,272 @@ void main() {
         expect(code, contains('widthFactor: 2.5'));
         expect(code, contains('Rect.fromLTWH(rect.left - rect.width * 1, rect.top, rect.width * 2, rect.height)'));
       }
+
+      // 22. Re-Audit #6 P1: nested `<a href="#go" style="background-color:#f00;background-clip:text;color:transparent"><span>Red</span></a>`
+      // (without padding, with padding-left:2px, AND with vertical padding forcing InlineFlow) MUST preserve
+      // exactly ONE HtmlLink(uri: '#go') and emit ZERO solid red BoxDecoration!
+      String nestedClippedLink(Map<String, String> extraStyle) => _emit({
+        'id': 'p_ncl',
+        'tag': 'p',
+        'style': {'display': 'block', 'width': '260px', 'color': '#111111'},
+        'text': {'font-family': 'sans-serif', 'font-size': '16px', 'line-height': '24px', 'color': '#111111'},
+        'children': [
+          {'text': 'Hi '},
+          {
+            'id': 'a_ncl',
+            'tag': 'a',
+            'attrs': {'href': '#go'},
+            'style': {
+              'display': 'inline',
+              'background-color': '#ff0000',
+              'background-clip': 'text',
+              'color': 'transparent',
+              ...extraStyle,
+            },
+            'text': {'font-family': 'sans-serif', 'font-size': '16px', 'line-height': '24px', 'color': 'transparent'},
+            'children': [
+              {
+                'id': 's_ncl',
+                'tag': 'span',
+                'style': {'display': 'inline'},
+                'text': {'font-family': 'sans-serif', 'font-size': '16px', 'line-height': '24px', 'color': 'transparent'},
+                'children': [
+                  {'text': 'Red'},
+                ],
+              },
+            ],
+          },
+        ],
+      });
+      final linkPlain = nestedClippedLink(const {});
+      final linkPadLeft = nestedClippedLink(const {'padding-left': '2px'});
+      final linkPadTall = nestedClippedLink(const {'padding-top': '20px', 'padding-bottom': '20px', 'padding-left': '2px'});
+      for (final code in [linkPlain, linkPadLeft, linkPadTall]) {
+        expect(RegExp(r'HtmlLink\(').allMatches(code).length, 1);
+        expect(code, contains("uri: '#go'"));
+        expect(code, contains('ShaderMask('));
+        expect(code, contains('Color(0xFFFF0000)'));
+        expect(code, isNot(contains('BoxDecoration(')));
+      }
+      expect(linkPadLeft, contains('left: 2'));
+
+      // 23. Re-Audit #6 P1 + P2 #6: background layer z-order across differing `background-clip` values & `background-size: 0px 0px`:
+      // (a) Opaque upper border-box blue layer occludes lower text-clipped red -> NO red ShaderMask!
+      final opaqueBorderBoxOverTextRed = _emit({
+        'id': 'd_obbotr',
+        'tag': 'div',
+        'style': {
+          'display': 'block',
+          'width': '200px',
+          'background-image': 'linear-gradient(#0000ff, #0000ff), none',
+          'background-clip': 'border-box, text',
+          'background-color': '#ff0000',
+          'color': 'transparent',
+        },
+        'text': {'font-family': 'sans-serif', 'font-size': '18px', 'line-height': '24px', 'color': 'transparent'},
+        'children': [
+          {'text': 'HiddenByBlue'},
+        ],
+      });
+      expect(opaqueBorderBoxOverTextRed, contains('Color(0xFF0000FF)'));
+      expect(opaqueBorderBoxOverTextRed, isNot(contains('ShaderMask(')));
+      expect(opaqueBorderBoxOverTextRed, isNot(contains('Color(0xFFFF0000)')));
+
+      // (b) Translucent 50% blue border-box layer over text-clipped red -> glyphs composite purple (#800080)!
+      final translucentBorderBoxOverTextRed = _emit({
+        'id': 'd_tbbotr',
+        'tag': 'div',
+        'style': {
+          'display': 'block',
+          'width': '200px',
+          'background-image': 'linear-gradient(rgba(0, 0, 255, 0.5), rgba(0, 0, 255, 0.5)), none',
+          'background-clip': 'border-box, text',
+          'background-color': '#ff0000',
+          'color': 'transparent',
+        },
+        'text': {'font-family': 'sans-serif', 'font-size': '18px', 'line-height': '24px', 'color': 'transparent'},
+        'children': [
+          {'text': 'PurpleGlyphs'},
+        ],
+      });
+      expect(translucentBorderBoxOverTextRed, contains('ShaderMask('));
+      expect(translucentBorderBoxOverTextRed, contains('Color(0xFF7F0080)'));
+
+      // (c) `background-size: 0px 0px` blue gradient paints nothing and MUST NOT hide text-clipped red!
+      final zeroSizeBlueOverRed = _emit({
+        'id': 'd_zsbor',
+        'tag': 'div',
+        'style': {
+          'display': 'block',
+          'width': '200px',
+          'background-image': 'linear-gradient(#0000ff, #0000ff)',
+          'background-size': '0px 0px',
+          'background-color': '#ff0000',
+          'background-clip': 'text',
+          'color': 'transparent',
+        },
+        'text': {'font-family': 'sans-serif', 'font-size': '18px', 'line-height': '24px', 'color': 'transparent'},
+        'children': [
+          {'text': 'ZeroSizeRed'},
+        ],
+      });
+      expect(zeroSizeBlueOverRed, contains('ShaderMask('));
+      expect(zeroSizeBlueOverRed, contains('Color(0xFFFF0000)'));
+      expect(zeroSizeBlueOverRed, isNot(contains('Color(0xFF0000FF)')));
+
+      // 24. Re-Audit #6 P1: float paragraph path (`_floatParagraph`) with text-clipped background-color,
+      // padding-left:2px, AND stacked gradients -> ZERO solid red BoxDecoration, visible ShaderMask glyphs!
+      String floatClipped(Map<String, String> spanStyle) => _emit({
+        'id': 'd_fl',
+        'tag': 'div',
+        'style': {'display': 'block', 'width': '280px', 'color': '#111111'},
+        'children': [
+          {
+            'id': 'p_fl',
+            'tag': 'p',
+            'style': {'display': 'block', 'width': '280px', 'color': '#111111'},
+            'text': {'font-family': 'sans-serif', 'font-size': '16px', 'line-height': '22px', 'color': '#111111'},
+            'children': [
+              {
+                'id': 'fl_box',
+                'tag': 'span',
+                'style': {'display': 'block', 'float': 'left', 'width': '32px', 'height': '32px'},
+              },
+              {'text': 'Hi '},
+              {
+                'id': 'fl_span',
+                'tag': 'span',
+                'style': {'display': 'inline', ...spanStyle},
+                'text': {'font-family': 'sans-serif', 'font-size': '16px', 'line-height': '22px', 'color': 'transparent'},
+                'children': [
+                  {'text': 'Red'},
+                ],
+              },
+              {'text': ' after'},
+            ],
+          },
+        ],
+      });
+      final floatSolid = floatClipped(const {
+        'background-color': '#ff0000',
+        'background-clip': 'text',
+        'color': 'transparent',
+      });
+      expect(floatSolid, contains('FloatText('));
+      expect(floatSolid, contains('ShaderMask('));
+      expect(floatSolid, contains('Color(0xFFFF0000)'));
+      expect(floatSolid, isNot(contains('InlineFrameSpan(')));
+      expect(floatSolid, isNot(contains('BoxDecoration(')));
+
+      final floatSolidPad = floatClipped(const {
+        'padding-left': '2px',
+        'background-color': '#ff0000',
+        'background-clip': 'text',
+        'color': 'transparent',
+      });
+      expect(floatSolidPad, contains('FloatText('));
+      expect(floatSolidPad, contains('ShaderMask('));
+      expect(floatSolidPad, contains('edgeSpan(2)'));
+      expect(floatSolidPad, isNot(contains('BoxDecoration(')));
+
+      final floatStacked = floatClipped(const {
+        'background-image':
+            'linear-gradient(rgba(255, 0, 0, 0.5), rgba(255, 0, 0, 0.5)), linear-gradient(#0000ff, #0000ff)',
+        'background-clip': 'text',
+        'color': 'transparent',
+      });
+      expect(floatStacked, contains('FloatText('));
+      expect(RegExp(r'ShaderMask\(').allMatches(floatStacked).length, 2);
+      expect(floatStacked, contains('ExcludeSemantics('));
+      expect(floatStacked, contains('Color(0xFF0000FF)'));
+      expect(floatStacked, contains('Color(0x80FF0000)'));
+
+      // 25. Re-Audit #6 P2: emoji-only stacked span (no margin-left) MUST preserve opaque #000000 emoji style!
+      final emojiOnlyStacked = _emit({
+        'id': 'p_eos',
+        'tag': 'p',
+        'style': {'display': 'block', 'width': '260px', 'color': '#111111'},
+        'text': {'font-family': 'sans-serif', 'font-size': '18px', 'line-height': '24px', 'color': '#111111'},
+        'children': [
+          {'text': 'Hi '},
+          {
+            'id': 's_eos',
+            'tag': 'span',
+            'style': {
+              'display': 'inline',
+              'background-image':
+                  'linear-gradient(rgba(255, 0, 0, 0.5), rgba(255, 0, 0, 0.5)), linear-gradient(#0000ff, #0000ff)',
+              'background-clip': 'text',
+              'color': 'transparent',
+            },
+            'text': {'font-family': 'sans-serif', 'font-size': '18px', 'line-height': '24px', 'color': 'transparent'},
+            'children': [
+              {'text': '👋'},
+            ],
+          },
+        ],
+      });
+      expect(emojiOnlyStacked, contains('👋'));
+      expect(emojiOnlyStacked, contains('Color(0xFF000000)'));
+      expect(emojiOnlyStacked, isNot(contains('Color(0x00000000)')));
+
+      // 26. Re-Audit #6 P2: nested clipped span `foo <span bg:#0f0 bg-clip:text>bar</span> baz` preserves
+      // 'bar' width (11 chars) in the outer red->blue gradient across ALL 3 paths (plain, padded, margin)!
+      String nestedClippedOuter(Map<String, String> outerExtra) => _emit({
+        'id': 'p_nco',
+        'tag': 'p',
+        'style': {'display': 'block', 'width': '300px', 'color': '#111111'},
+        'text': {'font-family': 'sans-serif', 'font-size': '16px', 'line-height': '22px', 'color': '#111111'},
+        'children': [
+          {
+            'id': 's_nco_outer',
+            'tag': 'span',
+            'style': {
+              'display': 'inline',
+              'background-image': 'linear-gradient(to right, #ff0000, #0000ff)',
+              'background-clip': 'text',
+              'color': 'transparent',
+              ...outerExtra,
+            },
+            'text': {'font-family': 'sans-serif', 'font-size': '16px', 'line-height': '22px', 'color': 'transparent'},
+            'children': [
+              {'text': 'foo '},
+              {
+                'id': 's_nco_inner',
+                'tag': 'span',
+                'style': {
+                  'display': 'inline',
+                  'background-color': '#00ff00',
+                  'background-clip': 'text',
+                  'color': 'transparent',
+                },
+                'text': {'font-family': 'sans-serif', 'font-size': '16px', 'line-height': '22px', 'color': 'transparent'},
+                'children': [
+                  {'text': 'bar'},
+                ],
+              },
+              {'text': ' baz'},
+            ],
+          },
+        ],
+      });
+      final ncoPlain = nestedClippedOuter(const {});
+      // Plain Text.rich uses GlyphBackgroundSpan slices (`widthFactor: 2.75` for 4/11 on 'foo ' and ' baz' with `x: 1`)!
+      expect(RegExp(r'widthFactor: 2\.75').allMatches(ncoPlain).length, 2);
+      expect(ncoPlain, contains('x: 1'));
+      expect(ncoPlain, contains('Color(0xFF00FF00)'));
+
+      final ncoPadded = nestedClippedOuter(const {'padding-left': '2px'});
+      final ncoMargin = nestedClippedOuter(const {'margin-left': '2px'});
+      for (final code in [ncoPadded, ncoMargin]) {
+        // Outer 'foo' = [0/11..3/11] (scale 3.6667, shift 0), outer 'baz' = [8/11..11/11] (scale 3.6667, shift 2.6667)!
+        expect(code, contains('Rect.fromLTWH(rect.left, rect.top, rect.width * 3.6667, rect.height)'));
+        expect(
+          code,
+          contains('Rect.fromLTWH(rect.left - rect.width * 2.6667, rect.top, rect.width * 3.6667, rect.height)'),
+        );
+        expect(code, contains('Color(0xFF00FF00)'));
+      }
     });
 
     test('5b: opacity percentage syntax lowers to normalized [0, 1] double', () {
@@ -2609,6 +2875,102 @@ void main() {
                 ],
               },
               {
+                'id': 'nested_link_live',
+                'tag': 'p',
+                'style': {'display': 'block', 'width': '260px', 'color': '#111111'},
+                'text': {'font-family': 'sans-serif', 'font-size': '18px', 'line-height': '24px', 'color': '#111111'},
+                'children': [
+                  {'text': 'Go '},
+                  {
+                    'id': 'nested_link_a',
+                    'tag': 'a',
+                    'attrs': {'href': '#go'},
+                    'style': {
+                      'display': 'inline',
+                      'padding-left': '2px',
+                      'background-color': '#ff0000',
+                      'background-clip': 'text',
+                      'color': 'transparent',
+                    },
+                    'text': {'font-family': 'sans-serif', 'font-size': '18px', 'line-height': '24px', 'color': 'transparent'},
+                    'children': [
+                      {
+                        'id': 'nested_link_span',
+                        'tag': 'span',
+                        'style': {'display': 'inline'},
+                        'text': {
+                          'font-family': 'sans-serif',
+                          'font-size': '18px',
+                          'line-height': '24px',
+                          'color': 'transparent',
+                        },
+                        'children': [
+                          {'text': 'LLLL'},
+                        ],
+                      },
+                    ],
+                  },
+                ],
+              },
+              {
+                'id': 'zorder_purple_live',
+                'tag': 'div',
+                'style': {
+                  'display': 'block',
+                  'width': '200px',
+                  'background-image': 'linear-gradient(rgba(0, 0, 255, 0.5), rgba(0, 0, 255, 0.5)), none',
+                  'background-clip': 'border-box, text',
+                  'background-color': '#ff0000',
+                  'color': 'transparent',
+                },
+                'text': {'font-family': 'sans-serif', 'font-size': '20px', 'line-height': '26px', 'color': 'transparent'},
+                'children': [
+                  {'text': 'ZZZZ'},
+                ],
+              },
+              {
+                'id': 'float_clip_live',
+                'tag': 'div',
+                'style': {'display': 'block', 'width': '280px', 'color': '#111111'},
+                'children': [
+                  {
+                    'id': 'float_clip_p',
+                    'tag': 'p',
+                    'style': {'display': 'block', 'width': '280px', 'color': '#111111'},
+                    'text': {'font-family': 'sans-serif', 'font-size': '18px', 'line-height': '24px', 'color': '#111111'},
+                    'children': [
+                      {
+                        'id': 'float_clip_box',
+                        'tag': 'span',
+                        'style': {'display': 'block', 'float': 'left', 'width': '24px', 'height': '24px'},
+                      },
+                      {'text': 'Hi '},
+                      {
+                        'id': 'float_clip_span',
+                        'tag': 'span',
+                        'style': {
+                          'display': 'inline',
+                          'padding-left': '8px',
+                          'background-color': '#ff0000',
+                          'background-clip': 'text',
+                          'color': 'transparent',
+                        },
+                        'text': {
+                          'font-family': 'sans-serif',
+                          'font-size': '18px',
+                          'line-height': '24px',
+                          'color': 'transparent',
+                        },
+                        'children': [
+                          {'text': 'FFFF'},
+                        ],
+                      },
+                      {'text': ' ok'},
+                    ],
+                  },
+                ],
+              },
+              {
                 'id': 'emoji_grad',
                 'tag': 'p',
                 'style': {'display': 'block', 'width': '300px', 'color': '#111111'},
@@ -2784,7 +3146,7 @@ void main() {
 
     // 1. Live accessibility semantics test: shadowed label & stacked text-clip must produce ONE semantic node each!
     tester.view.devicePixelRatio = 1.0;
-    tester.view.physicalSize = const Size(390, 1800);
+    tester.view.physicalSize = const Size(390, 2100);
     addTearDown(tester.view.resetPhysicalSize);
     addTearDown(tester.view.resetDevicePixelRatio);
     final semantics = tester.ensureSemantics();
@@ -2794,7 +3156,7 @@ void main() {
         Directionality(
           textDirection: TextDirection.ltr,
           child: MediaQuery(
-            data: const MediaQueryData(size: Size(390, 1800)),
+            data: const MediaQueryData(size: Size(390, 2100)),
             child: RepaintBoundary(key: boundaryKey, child: const ParityScreen()),
           ),
         ),
@@ -3051,6 +3413,45 @@ void main() {
       hasPixelInRect(nestedSolidRect, (r, g, b, a) => g > 180 && r < 40 && b < 40 && a > 200),
       isTrue,
       reason: 'Nested solid-clipped green span > 28 chars must stay green inside gradient parent',
+    );
+
+    // Re-Audit #6 P1: nested `<a href="#go" style="padding-left:2px;background-color:#f00;background-clip:text"><span>LLLL</span></a>`
+    // renders red glyphs on LLLL (no solid red padding box) AND keeps its HtmlLink ancestor!
+    final linkTextFinder = find.text('LLLL');
+    expect(linkTextFinder, findsOneWidget);
+    final linkAncestor = find.ancestor(
+      of: linkTextFinder,
+      matching: find.byWidgetPredicate((w) => w.runtimeType.toString() == 'HtmlLink'),
+    );
+    expect(linkAncestor, findsOneWidget, reason: 'Nested text-clipped <a href="#go"> must preserve HtmlLink');
+    final linkRect = tester.getRect(linkTextFinder);
+    expect(
+      hasPixelInRect(linkRect, (r, g, b, a) => r > 200 && g < 40 && b < 40 && a > 200),
+      isTrue,
+      reason: 'Nested text-clipped link must paint red glyphs',
+    );
+
+    // Re-Audit #6 P1: translucent 50% blue border-box over text-clipped red composites purple glyphs on ZZZZ!
+    final zorderRect = tester.getRect(find.text('ZZZZ'));
+    expect(
+      hasPixelInRect(zorderRect, (r, g, b, a) => r > 90 && b > 90 && g < 30 && a > 200),
+      isTrue,
+      reason: '50% blue border-box over text-clipped red must composite purple glyphs',
+    );
+
+    // Re-Audit #6 P1: float paragraph with padded text-clipped red span renders red glyphs on FFFF
+    // without a solid red padding box!
+    final floatTextRect = tester.getRect(find.text('FFFF'));
+    expect(
+      hasPixelInRect(floatTextRect, (r, g, b, a) => r > 200 && g < 40 && b < 40 && a > 200),
+      isTrue,
+      reason: 'Text-clipped span beside float must paint red glyphs',
+    );
+    final floatLeftPad = Rect.fromLTRB(floatTextRect.left - 7, floatTextRect.top, floatTextRect.left - 2, floatTextRect.bottom);
+    expect(
+      hasPixelInRect(floatLeftPad, (r, g, b, a) => r > 200 && g < 40 && b < 40 && a > 200),
+      isFalse,
+      reason: 'Text-clipped span beside float must NOT paint solid red padding box',
     );
   });
 }
