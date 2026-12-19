@@ -6817,5 +6817,244 @@ void main() {
         }
       },
     );
+
+    test(
+      'Audit #20 P1 live Flutter test: order-only press state never reveals hover-hidden tile across negative, positive, compound, and responsive orders',
+      () {
+        Map<String, dynamic> makeHiddenReorderBody({
+          required String orderValue,
+          bool compoundReveal = false,
+          bool responsiveKeepDesktop = false,
+        }) {
+          final tile = <String, dynamic>{
+            'id': 'tile',
+            'tag': 'div',
+            'style': const {
+              'display': 'block',
+              'order': '0',
+              'width': '100px',
+              'height': '30px',
+              'background-color': 'rgb(1, 2, 3)',
+            },
+            if (responsiveKeepDesktop)
+              'ranges': [
+                {
+                  'min': 0,
+                  'max': 767,
+                  'style': const {'display': 'block', 'order': '0', 'width': '100px'},
+                  'states': {
+                    'row:hover': const {
+                      'style': {'display': 'none'},
+                    },
+                    'row:active': {
+                      'style': {'order': orderValue},
+                    },
+                  },
+                },
+              ],
+            'states': {
+              'row:hover': responsiveKeepDesktop
+                  ? const {
+                      'style': {'width': '150px', 'background-color': 'rgb(20, 21, 22)'},
+                    }
+                  : const {
+                      'style': {'display': 'none'},
+                    },
+              'row:active': {
+                'style': {'order': orderValue},
+              },
+              if (compoundReveal)
+                'row:hover row:active': const {
+                  'style': {'display': 'block', 'order': '2', 'background-color': 'rgb(30, 40, 50)'},
+                },
+            },
+            'children': const [
+              {'text': 'Tile'},
+            ],
+          };
+          return _el(
+            'body',
+            id: 'b',
+            style: const {'display': 'block'},
+            kids: [
+              _el(
+                'div',
+                id: 'row',
+                style: const {
+                  'display': 'flex',
+                  'column-gap': '1%',
+                  'width': '600px',
+                  'height': '50px',
+                  'background-color': 'rgb(200, 200, 200)',
+                },
+                kids: [
+                  tile,
+                  _el(
+                    'div',
+                    id: 'sep',
+                    style: const {'display': 'block', 'width': '50px', 'height': '24px'},
+                    kids: const ['Sep'],
+                  ),
+                ],
+              ),
+            ],
+          );
+        }
+
+        final tmp = Directory.systemTemp.createTempSync('h2f_wave3_audit20_');
+        try {
+          writePackage(
+            [
+              _makePage(
+                makeHiddenReorderBody(orderValue: '-1'),
+                id: 'negative_hidden',
+                stateIndex: const {
+                  'row:hover': ['tile'],
+                  'row:active': ['tile'],
+                },
+              ),
+              _makePage(
+                makeHiddenReorderBody(orderValue: '1'),
+                id: 'positive_hidden',
+                stateIndex: const {
+                  'row:hover': ['tile'],
+                  'row:active': ['tile'],
+                },
+              ),
+              _makePage(
+                makeHiddenReorderBody(orderValue: '1', compoundReveal: true),
+                id: 'compound_re_reveal',
+                stateIndex: const {
+                  'row:hover': ['tile'],
+                  'row:active': ['tile'],
+                  'row:hover row:active': ['tile'],
+                },
+              ),
+              _makePage(
+                makeHiddenReorderBody(orderValue: '1', responsiveKeepDesktop: true),
+                id: 'responsive_hidden',
+                stateIndex: const {
+                  'row:hover': ['tile'],
+                  'row:active': ['tile'],
+                },
+              ),
+            ],
+            tmp.path,
+            name: 'h2f_wave3_audit20',
+            options: const Options(plain: true, states: true, foldRepeats: true, splitStyles: true),
+          );
+
+          final pubGet = Process.runSync('flutter', ['pub', 'get'], workingDirectory: tmp.path);
+          expect(pubGet.exitCode, 0, reason: 'flutter pub get failed:\n${pubGet.stdout}\n${pubGet.stderr}');
+
+          final analyzeRes = Process.runSync(
+            'flutter',
+            ['analyze', '--fatal-infos', '--fatal-warnings'],
+            workingDirectory: tmp.path,
+          );
+          expect(analyzeRes.exitCode, 0, reason: 'flutter analyze failed:\n${analyzeRes.stdout}\n${analyzeRes.stderr}');
+
+          final testDir = Directory('${tmp.path}/test')..createSync(recursive: true);
+          File('${testDir.path}/audit20_runtime_test.dart').writeAsStringSync('''
+import 'package:flutter/gestures.dart';
+import 'package:flutter/material.dart';
+import 'package:flutter_test/flutter_test.dart';
+import 'package:h2f_wave3_audit20/h2f_wave3_audit20.dart';
+
+void main() {
+  for (final (name, page) in [
+    ('negative_hidden', const NegativeHidden()),
+    ('positive_hidden', const PositiveHidden()),
+  ]) {
+    testWidgets('Audit #20 \$name keeps hover-hidden tile hidden on press', (tester) async {
+      await tester.pumpWidget(MaterialApp(home: Scaffold(body: page)));
+      await tester.pumpAndSettle();
+      expect(find.text('Tile'), findsOneWidget);
+      const p = Offset(20, 12);
+      final mouse = await tester.createGesture(kind: PointerDeviceKind.mouse);
+      await mouse.addPointer(location: const Offset(700, 200));
+      addTearDown(mouse.removePointer);
+      await mouse.moveTo(p);
+      await tester.pumpAndSettle();
+      expect(find.text('Tile'), findsNothing);
+      final beforeSep = tester.getTopLeft(find.text('Sep'));
+      await mouse.down(p);
+      await tester.pumpAndSettle();
+      expect(find.text('Tile'), findsNothing);
+      expect(tester.getTopLeft(find.text('Sep')), beforeSep);
+      await mouse.up();
+      await tester.pumpAndSettle();
+      expect(find.text('Tile'), findsNothing);
+    });
+  }
+
+  testWidgets('Audit #20 compound_re_reveal hides on hover and re-reveals on hover+active at order 2', (tester) async {
+    await tester.pumpWidget(const MaterialApp(home: Scaffold(body: CompoundReReveal())));
+    await tester.pumpAndSettle();
+    expect(find.text('Tile'), findsOneWidget);
+    const p = Offset(20, 12);
+    final mouse = await tester.createGesture(kind: PointerDeviceKind.mouse);
+    await mouse.addPointer(location: const Offset(700, 200));
+    addTearDown(mouse.removePointer);
+    await mouse.moveTo(p);
+    await tester.pumpAndSettle();
+    expect(find.text('Tile'), findsNothing);
+    await mouse.down(p);
+    await tester.pumpAndSettle();
+    expect(find.text('Tile'), findsOneWidget);
+    expect(tester.getTopLeft(find.text('Tile')).dx, greaterThan(tester.getTopLeft(find.text('Sep')).dx));
+    await mouse.up();
+    await tester.pumpAndSettle();
+    expect(find.text('Tile'), findsNothing);
+  });
+
+  testWidgets('Audit #20 responsive_hidden hides on mobile hover+press and keeps desktop hover width on press', (tester) async {
+    tester.view.devicePixelRatio = 1.0;
+    addTearDown(tester.view.reset);
+
+    // Mobile (< 768): hover hides tile and press keeps it hidden.
+    tester.view.physicalSize = const Size(640, 400);
+    await tester.pumpWidget(const MaterialApp(home: Scaffold(body: ResponsiveHidden())));
+    await tester.pumpAndSettle();
+    expect(find.text('Tile'), findsOneWidget);
+    final mouse = await tester.createGesture(kind: PointerDeviceKind.mouse);
+    await mouse.addPointer(location: const Offset(620, 200));
+    addTearDown(mouse.removePointer);
+    const p = Offset(20, 12);
+    await mouse.moveTo(p);
+    await tester.pumpAndSettle();
+    expect(find.text('Tile'), findsNothing);
+    await mouse.down(p);
+    await tester.pumpAndSettle();
+    expect(find.text('Tile'), findsNothing);
+    await mouse.up();
+    await tester.pumpAndSettle();
+
+    // Desktop (>= 768): hover expands to 150px and press moves past Sep keeping 150px.
+    tester.view.physicalSize = const Size(900, 400);
+    await mouse.moveTo(const Offset(700, 200));
+    await tester.pumpAndSettle();
+    expect(find.text('Tile'), findsOneWidget);
+    await mouse.moveTo(p);
+    await tester.pumpAndSettle();
+    final tileBox = find.ancestor(of: find.text('Tile'), matching: find.byType(ColoredBox)).first;
+    expect(tester.getRect(tileBox).width, closeTo(150, 1));
+    await mouse.down(p);
+    await tester.pumpAndSettle();
+    expect(tester.getRect(tileBox).left, greaterThan(tester.getTopLeft(find.text('Sep')).dx));
+    expect(tester.getRect(tileBox).width, closeTo(150, 1));
+    await mouse.up();
+    await tester.pumpAndSettle();
+  });
+}
+''');
+
+          final testRes = Process.runSync('flutter', ['test', 'test/audit20_runtime_test.dart'], workingDirectory: tmp.path);
+          expect(testRes.exitCode, 0, reason: 'flutter test failed:\n${testRes.stdout}\n${testRes.stderr}');
+        } finally {
+          if (tmp.existsSync()) tmp.deleteSync(recursive: true);
+        }
+      },
+    );
   });
 }

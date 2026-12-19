@@ -11343,12 +11343,89 @@ class Emitter {
   static String _wrapForAnd(String e) => _hasTopLevelOp(e, ' || ') ? '($e)' : e;
   static String _wrapForOr(String e) => _hasTopLevelOp(e, ' && ') ? '($e)' : e;
 
+  static String _stripOuterParens(String raw) {
+    var s = raw.trim();
+    while (s.startsWith('(') && s.endsWith(')')) {
+      var depth = 0;
+      var wrapsAll = true;
+      for (var i = 0; i < s.length - 1; i++) {
+        final ch = s[i];
+        if (ch == '(') {
+          depth++;
+        } else if (ch == ')') {
+          depth--;
+          if (depth == 0) {
+            wrapsAll = false;
+            break;
+          }
+        }
+      }
+      if (!wrapsAll) break;
+      s = s.substring(1, s.length - 1).trim();
+    }
+    return s;
+  }
+
+  static List<String> _splitTopLevelOp(String s, String op) {
+    final parts = <String>[];
+    var depth = 0;
+    var start = 0;
+    for (var i = 0; i <= s.length - op.length; i++) {
+      final ch = s[i];
+      if (ch == '(') {
+        depth++;
+      } else if (ch == ')') {
+        depth--;
+      } else if (depth == 0 && s.startsWith(op, i)) {
+        parts.add(s.substring(start, i).trim());
+        i += op.length - 1;
+        start = i + 1;
+      }
+    }
+    if (parts.isEmpty) return [s];
+    parts.add(s.substring(start).trim());
+    return parts;
+  }
+
+  static bool _isSimpleBoolAtom(String s) =>
+      !s.startsWith('!(') &&
+      !_hasTopLevelOp(s, ' && ') &&
+      !_hasTopLevelOp(s, ' || ') &&
+      !s.contains(' < ') &&
+      !s.contains(' >= ');
+
   static String _andBool(String a, String b) {
-    final ta = a.trim(), tb = b.trim();
+    final ta = _stripOuterParens(a), tb = _stripOuterParens(b);
     if (ta == 'false' || tb == 'false') return 'false';
     if (ta == 'true') return tb;
     if (tb == 'true') return ta;
     if (ta == tb) return ta;
+    if (_isSimpleBoolAtom(ta) && _isSimpleBoolAtom(tb) && ta == _negAtom(tb)) return 'false';
+    String? simplifyDisjAndAtom(String disjExpr, String atom) {
+      if (!_isSimpleBoolAtom(atom) || !_hasTopLevelOp(disjExpr, ' || ')) return null;
+      final neg = _negAtom(atom);
+      final disj = _splitTopLevelOp(disjExpr, ' || ');
+      final remaining = <String>[];
+      for (final rawD in disj) {
+        final d = _stripOuterParens(rawD);
+        if (d == atom) return atom;
+        final conj = _splitTopLevelOp(d, ' && ').map(_stripOuterParens);
+        if (conj.contains(neg)) continue;
+        remaining.add(d);
+      }
+      if (remaining.isEmpty) return 'false';
+      if (remaining.length < disj.length) {
+        var rem = remaining.first;
+        for (var i = 1; i < remaining.length; i++) {
+          rem = _orBool(rem, remaining[i]);
+        }
+        return _andBool(atom, rem);
+      }
+      return null;
+    }
+
+    if (simplifyDisjAndAtom(ta, tb) case final simplified?) return simplified;
+    if (simplifyDisjAndAtom(tb, ta) case final simplified?) return simplified;
     return '${_wrapForAnd(ta)} && ${_wrapForAnd(tb)}';
   }
 
@@ -12330,75 +12407,6 @@ class Emitter {
       final bucketGuard = <String, String>{};
       final hoverReorderedItems = <String>{};
 
-      if (_variants != null) {
-        final v = _variants!;
-        bool sameProfile(List<String> a, List<String> b) {
-          if (a.length != b.length) return false;
-          for (var i = 0; i < a.length; i++) {
-            if (a[i] != b[i]) return false;
-          }
-          return true;
-        }
-
-        for (final entry in bucketsByItem.entries) {
-          final itemId = entry.key;
-          final buckets = entry.value;
-          if (buckets.length <= 1) continue;
-          final profiles = <List<String>>[
-            for (var i = 0; i < ls.length; i++)
-              [
-                for (final bk in buckets)
-                  switch (ordByKey[i][bk]) {
-                    null => 'false',
-                    final Cond c => c.test,
-                    _ => 'true',
-                  },
-              ],
-          ];
-          final baseProf = profiles[0];
-          List<String>? darkProf;
-          final emitted = <(Set<String>, List<String>)>[];
-          final overrides = <(String, List<String>)>[];
-          for (var i = 1; i < profiles.length; i++) {
-            final g = v.groups[i - 1];
-            if (g.anim) continue;
-            final p = profiles[i];
-            if (g.key == 'scheme:dark') {
-              if (!sameProfile(p, baseProf)) darkProf = p;
-              continue;
-            }
-            final atoms = g.atoms;
-            var effective = g.isDark && darkProf != null ? darkProf : baseProf;
-            for (final (subAtoms, subProf) in emitted) {
-              if (subAtoms.length <= atoms.length && subAtoms.every(atoms.contains)) {
-                effective = subProf;
-              }
-            }
-            if (sameProfile(p, effective)) continue;
-            emitted.add((atoms, p));
-            if (atoms.any((a) => a.endsWith(':hover'))) {
-              hoverReorderedItems.add(itemId);
-            }
-            var effKey = g.key;
-            if (_revealStripKey != null && effKey.startsWith('$_revealStripKey ')) {
-              effKey = effKey.substring(_revealStripKey!.length + 1);
-            }
-            overrides.add((effKey, p));
-          }
-          for (var b = 0; b < buckets.length; b++) {
-            var expr = baseProf[b];
-            if (darkProf != null && darkProf[b] != baseProf[b]) {
-              expr = _boolIf('context.isDark', darkProf[b], expr);
-            }
-            for (final (k, p) in overrides) {
-              final cond = k == 'scheme:dark' ? 'context.isDark' : 'context.isOn(${str(_sk(k))})';
-              expr = _boolIf(cond, p[b], expr);
-            }
-            bucketGuard[buckets[b]] = expr;
-          }
-        }
-      }
-
       final bpVal = <String, int>{
         for (final b in _bandStarts)
           if (b > 0) tokens.breakpoint(b): b,
@@ -12477,6 +12485,218 @@ class Emitter {
           return bp == null ? null : w < bp;
         }
         return null;
+      }
+
+      if (_variants != null) {
+        final v = _variants!;
+        bool sameProfile(List<String> a, List<String> b) {
+          if (a.length != b.length) return false;
+          for (var i = 0; i < a.length; i++) {
+            if (a[i] != b[i]) return false;
+          }
+          return true;
+        }
+
+        String stripRevealKey(String key) {
+          if (_revealStripKey != null && key.startsWith('$_revealStripKey ')) {
+            return key.substring(_revealStripKey!.length + 1);
+          }
+          return key;
+        }
+
+        String stateCond(String k) => k == 'scheme:dark' ? 'context.isDark' : 'context.isOn(${str(_sk(k))})';
+
+        for (final entry in bucketsByItem.entries) {
+          final itemId = entry.key;
+          final buckets = entry.value;
+          if (buckets.length <= 1) continue;
+
+          // Separate independent item visibility (`display: none` vs present)
+          // from `order` bucket selection per width band so an order-only
+          // state (e.g. `:active { order: 1 }`) never clobbers an independent
+          // visibility state (e.g. `:hover { display: none }`), while explicit
+          // compound overrides (e.g. `:hover:active { display: block }`) win
+          // via standard subset precedence.
+          final bandGuards = <List<String>>[];
+          var bandFactoredOk = true;
+          final bandHoverReordered = <String>{};
+          for (final w in _bandStarts) {
+            final vis = <bool>[];
+            final ordBucket = <int?>[];
+            for (var i = 0; i < ls.length; i++) {
+              int? hitBucket;
+              for (var b = 0; b < buckets.length; b++) {
+                final x = ordByKey[i][buckets[b]];
+                if (x == null) continue;
+                final activeAtW = x is Cond ? evalBandTest(x.test, w) : true;
+                if (activeAtW == null) {
+                  bandFactoredOk = false;
+                  break;
+                }
+                if (activeAtW) {
+                  if (hitBucket != null) {
+                    bandFactoredOk = false;
+                    break;
+                  }
+                  hitBucket = b;
+                }
+              }
+              if (!bandFactoredOk) break;
+              vis.add(hitBucket != null);
+              ordBucket.add(hitBucket);
+            }
+            if (!bandFactoredOk) break;
+
+            // 1. Visibility cascade for this band.
+            final baseVis = vis[0];
+            bool? darkVis;
+            final emittedVis = <(Set<String>, bool)>[];
+            final visOverrides = <(String, bool)>[];
+            for (var i = 1; i < vis.length; i++) {
+              final g = v.groups[i - 1];
+              if (g.anim) continue;
+              final cur = vis[i];
+              if (g.key == 'scheme:dark') {
+                if (cur != baseVis) darkVis = cur;
+                continue;
+              }
+              final atoms = g.atoms;
+              var effective = g.isDark && darkVis != null ? darkVis : baseVis;
+              for (final (subAtoms, subVal) in emittedVis) {
+                if (subAtoms.length <= atoms.length && subAtoms.every(atoms.contains)) {
+                  effective = subVal;
+                }
+              }
+              if (cur == effective) continue;
+              emittedVis.add((atoms, cur));
+              visOverrides.add((stripRevealKey(g.key), cur));
+            }
+            var visExpr = baseVis ? 'true' : 'false';
+            if (darkVis != null && darkVis != baseVis) {
+              visExpr = _boolIf('context.isDark', darkVis ? 'true' : 'false', visExpr);
+            }
+            for (final (k, val) in visOverrides) {
+              visExpr = _boolIf(stateCond(k), val ? 'true' : 'false', visExpr);
+            }
+
+            if (visExpr == 'false') {
+              bandGuards.add(List<String>.filled(buckets.length, 'false'));
+              continue;
+            }
+
+            // 2. Order-bucket cascade for this band (ignoring absent variants
+            //    so `display: none` never acts as an `order` override).
+            final firstVisOrd = ordBucket.firstWhere((o) => o != null)!;
+            final baseOrd = ordBucket[0] ?? firstVisOrd;
+            int? darkOrd;
+            final emittedOrd = <(Set<String>, int)>[];
+            final ordOverrides = <(String, int)>[];
+            for (var i = 1; i < ordBucket.length; i++) {
+              final g = v.groups[i - 1];
+              if (g.anim) continue;
+              final cur = ordBucket[i];
+              if (cur == null) continue;
+              if (g.key == 'scheme:dark') {
+                if (cur != baseOrd) darkOrd = cur;
+                continue;
+              }
+              final atoms = g.atoms;
+              var effective = g.isDark && darkOrd != null ? darkOrd : baseOrd;
+              for (final (subAtoms, subOrd) in emittedOrd) {
+                if (subAtoms.length <= atoms.length && subAtoms.every(atoms.contains)) {
+                  effective = subOrd;
+                }
+              }
+              if (cur == effective) continue;
+              emittedOrd.add((atoms, cur));
+              if (atoms.any((a) => a.endsWith(':hover'))) {
+                bandHoverReordered.add(itemId);
+              }
+              ordOverrides.add((stripRevealKey(g.key), cur));
+            }
+
+            bandGuards.add([
+              for (var b = 0; b < buckets.length; b++)
+                () {
+                  var ordExpr = baseOrd == b ? 'true' : 'false';
+                  if (darkOrd != null && (darkOrd == b) != (baseOrd == b)) {
+                    ordExpr = _boolIf('context.isDark', darkOrd == b ? 'true' : 'false', ordExpr);
+                  }
+                  for (final (k, targetB) in ordOverrides) {
+                    ordExpr = _boolIf(stateCond(k), targetB == b ? 'true' : 'false', ordExpr);
+                  }
+                  return _andBool(visExpr, ordExpr);
+                }(),
+            ]);
+          }
+
+          if (bandFactoredOk) {
+            hoverReorderedItems.addAll(bandHoverReordered);
+            for (var b = 0; b < buckets.length; b++) {
+              final byExpr = <String, List<bool>>{};
+              for (var bi = 0; bi < _bandStarts.length; bi++) {
+                final gExpr = bandGuards[bi][b];
+                if (gExpr == 'false') continue;
+                (byExpr[gExpr] ??= List<bool>.filled(_bandStarts.length, false))[bi] = true;
+              }
+              var combined = 'false';
+              for (final MapEntry(key: gExpr, value: mask) in byExpr.entries) {
+                combined = _orBool(combined, _andBool(_test(mask), gExpr));
+              }
+              bucketGuard[buckets[b]] = combined;
+            }
+            continue;
+          }
+
+          // Fallback when an unparseable `Cond.test` prevents per-band factoring.
+          final profiles = <List<String>>[
+            for (var i = 0; i < ls.length; i++)
+              [
+                for (final bk in buckets)
+                  switch (ordByKey[i][bk]) {
+                    null => 'false',
+                    final Cond c => c.test,
+                    _ => 'true',
+                  },
+              ],
+          ];
+          final baseProf = profiles[0];
+          List<String>? darkProf;
+          final emitted = <(Set<String>, List<String>)>[];
+          final overrides = <(String, List<String>)>[];
+          for (var i = 1; i < profiles.length; i++) {
+            final g = v.groups[i - 1];
+            if (g.anim) continue;
+            final p = profiles[i];
+            if (g.key == 'scheme:dark') {
+              if (!sameProfile(p, baseProf)) darkProf = p;
+              continue;
+            }
+            final atoms = g.atoms;
+            var effective = g.isDark && darkProf != null ? darkProf : baseProf;
+            for (final (subAtoms, subProf) in emitted) {
+              if (subAtoms.length <= atoms.length && subAtoms.every(atoms.contains)) {
+                effective = subProf;
+              }
+            }
+            if (sameProfile(p, effective)) continue;
+            emitted.add((atoms, p));
+            if (atoms.any((a) => a.endsWith(':hover'))) {
+              hoverReorderedItems.add(itemId);
+            }
+            overrides.add((stripRevealKey(g.key), p));
+          }
+          for (var b = 0; b < buckets.length; b++) {
+            var expr = baseProf[b];
+            if (darkProf != null && darkProf[b] != baseProf[b]) {
+              expr = _boolIf('context.isDark', darkProf[b], expr);
+            }
+            for (final (k, p) in overrides) {
+              expr = _boolIf(stateCond(k), p[b], expr);
+            }
+            bucketGuard[buckets[b]] = expr;
+          }
+        }
       }
 
       // For each reordering logical item under `_variants`, assemble its
