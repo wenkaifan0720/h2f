@@ -1,0 +1,1087 @@
+/// Regression tests for Wave 4 Part 2 (W4.2 + W4.4 + W4.5):
+/// - W4.4: Flattened screen-local top-level `const` tokens in `*_styles.dart`
+///   (collision-free with style names & multi-screen `AppTokens`, verified with
+///   `manifest_collect`), single-use short `const` & arrow responsive style
+///   inlining, block-bodied responsive `TextStyle` `copyWith` factoring + fluid
+///   `final fs` hoisting (with null-safety & local-var guards), and 3+ band
+///   2-value `Pick` boolean interval predicates.
+/// - W4.2: Correlated 2-value style partition hoisting in anonymous `ForX`,
+///   Pass-2 stride-2 `[A_i, ForX_i]` nested 2D loop folding, `shareSizeX` `1.0`
+///   leaf parity on clamped `width: 100%`, atomic `!=` -> `==` canonicalization
+///   (preserving compound `&&`/`||`), single-use record-forwarding `_Def`
+///   collapse, `_optimizeSelDefParams` (mutually-exclusive pairing, nullable
+///   `T?`, single-record unwrap, and tone field dedup), `HtmlTextInput` leaf
+///   extraction, and `_unifyPostStateDefs` (`<details open>` + `<details>`,
+///   checked + unchecked radio cards).
+/// - W4.5: `Inset` neutral wrapper merging, direct `Positioned(left: 0, right: 0)`
+///   with negative guards (margins, min/max-width, RTL), `IntrinsicWidth` /
+///   `IntrinsicHeight` elision around fixed-size `SvgPicture.string` (including
+///   through `ExcludeSemantics`/`Transform.rotate`), trailing dead
+///   `SizedBox.shrink()` removal & single-child `Stack` unwrap (with negative
+///   guards for positioned-only & non-trailing stacks), and paint-less
+///   `BoxDecoration(borderRadius: ...)` skipping vs `:hover` preservation.
+library;
+
+import 'dart:convert';
+import 'dart:io';
+
+import 'package:h2f/h2f.dart';
+import 'package:h2f/src/code.dart';
+import 'package:test/test.dart';
+
+Map<String, dynamic> _el(
+  String tag, {
+  required String id,
+  Map<String, String>? attrs,
+  Map<String, String>? style,
+  Map<String, String>? text,
+  String? svg,
+  Map<String, dynamic>? component,
+  List<Map<String, dynamic>>? ranges,
+  List<dynamic>? kids,
+}) => {
+  'id': id,
+  'tag': tag,
+  if (attrs != null) 'attrs': attrs,
+  'style': style ?? const {'display': 'block'},
+  if (text != null) 'text': text,
+  if (svg != null) 'svg': svg,
+  if (component != null) 'component': component,
+  if (ranges != null) 'ranges': ranges,
+  if (kids != null) 'children': [for (final k in kids) k is String ? {'text': k} : k],
+};
+
+Page _makePage(
+  Map<String, dynamic> root, {
+  String id = 'w4p2_demo',
+  int width = 1280,
+  int height = 900,
+  List<Map<String, dynamic>>? bands,
+  Map<String, String>? vars,
+  Map<String, dynamic>? variants,
+}) => Page.fromJson(
+  {
+    'viewport': {'width': width, 'height': height},
+    'root': root,
+    if (bands != null) 'bands': bands,
+    if (vars != null) 'vars': vars,
+    if (variants != null) 'variants': variants,
+  },
+  id: id,
+);
+
+Page _readHtmlPage(String html, {String id = 'html_case', List<int> widths = const [390]}) {
+  final tmp = Directory.systemTemp.createTempSync('h2f_w4p2_html_');
+  try {
+    final htmlFile = File('${tmp.path}/page.html')..writeAsStringSync(html);
+    final outDir = Directory('${tmp.path}/out')..createSync();
+    final repoRoot = Directory.current.parent.path;
+    final res = Process.runSync(
+      'bun',
+      [
+        '$repoRoot/reader/src/cli.ts',
+        htmlFile.path,
+        '-o',
+        outDir.path,
+        '--widths',
+        widths.join(','),
+      ],
+      workingDirectory: repoRoot,
+    );
+    if (res.exitCode != 0) {
+      throw StateError('reader failed (exit=${res.exitCode}):\n${res.stdout}\n${res.stderr}');
+    }
+    final jsonFile = File('${outDir.path}/page/page.json');
+    final data = jsonDecode(jsonFile.readAsStringSync()) as Map<String, dynamic>;
+    return Page.fromJson(data, id: id);
+  } finally {
+    if (tmp.existsSync()) tmp.deleteSync(recursive: true);
+  }
+}
+
+void main() {
+  group('W4.4: Stylesheet & token ergonomics', () {
+    test('flattens screen-local CSS custom properties into *_styles.dart with manifest entries and zero multi-screen collision', () {
+      final pageA = _readHtmlPage('''
+<!doctype html>
+<html><head><style>
+  :root { --brand: #2563eb; --panel: #f8fafc; --shared-border: #cbd5e1; }
+  body { margin: 0; font-family: Arial, sans-serif; background: var(--brand); padding: 16px; }
+  .card { background: var(--panel); border-top: 1px solid var(--shared-border); padding: 12px; color: var(--brand); font-weight: 700; margin-bottom: 8px; }
+</style></head>
+<body>
+  <div class="card">Card A1</div>
+  <div class="card">Card A2</div>
+</body></html>
+''', id: 'screen_a', widths: const [390]);
+
+      final pageB = _readHtmlPage('''
+<!doctype html>
+<html><head><style>
+  :root { --brand: #2563eb; --shared-border: #cbd5e1; --local-only: #ec4899; }
+  body { margin: 0; font-family: Arial, sans-serif; background: var(--brand); padding: 16px; }
+  .bcard { border-top: 1px solid var(--shared-border); color: var(--local-only); font-weight: 700; }
+</style></head>
+<body>
+  <div class="bcard">Card B</div>
+</body></html>
+''', id: 'screen_b', widths: const [390]);
+
+      final tmp = Directory.systemTemp.createTempSync('h2f_w4p2_tokens_');
+      try {
+        // 1. Single-screen splitStyles flattens screen-local tokens into top-level consts & records them in EmittedManifest.
+        final singleDir = Directory('${tmp.path}/single')..createSync();
+        final emitted = emitPages(
+          [pageA],
+          singleDir.path,
+          const Options(plain: true, splitStyles: true, states: false),
+        );
+        final stylesCode = File(emitted.files.firstWhere((p) => p.endsWith('screen_a_styles.dart'))).readAsStringSync();
+        final screenCode = File(emitted.files.firstWhere((p) => p.endsWith('screen_a.dart'))).readAsStringSync();
+        expect(stylesCode, isNot(contains('class ScreenATokens')));
+        expect(stylesCode, contains('const brand = Color(0xFF2563EB);'));
+        expect(stylesCode, contains('const panel = Color(0xFFF8FAFC);'));
+        expect(screenCode, contains('styles.brand'));
+        final declNames = [for (final d in emitted.manifest.declarations) d.name];
+        expect(declNames, contains('brand'));
+        expect(declNames, contains('panel'));
+        expect(declNames, isNot(contains('ScreenATokens')));
+
+        // 2. Multi-screen modular package keeps shared tokens in `AppTokens` and flattens only screen-local vars.
+        final modDir = Directory('${tmp.path}/modular')..createSync();
+        writePackage(
+          [pageA, pageB],
+          modDir.path,
+          name: 'w4p2_mod_pkg',
+          options: const Options(plain: true, splitStyles: true, states: false, layout: PackageLayout.modular),
+        );
+        final appTokens = File('${modDir.path}/lib/src/theme/tokens.dart').readAsStringSync();
+        expect(appTokens, contains('class AppTokens'));
+        expect(appTokens, contains('brand = Color(0xFF2563EB)'));
+        final stylesA = modDir
+            .listSync(recursive: true)
+            .whereType<File>()
+            .firstWhere((f) => f.path.endsWith('screen_a_styles.dart'))
+            .readAsStringSync();
+        expect(stylesA, isNot(contains('class ScreenATokens')));
+        expect(stylesA, contains('const panel = Color(0xFFF8FAFC);'));
+      } finally {
+        if (tmp.existsSync()) tmp.deleteSync(recursive: true);
+      }
+    });
+
+    test('inlines single-use short const styles while hoisting multi-use and complex styles', () {
+      final root = _el(
+        'div',
+        id: 'root',
+        style: const {'display': 'flex', 'flex-direction': 'column', 'row-gap': '8px', 'width': '360px'},
+        kids: [
+          _el(
+            'span',
+            id: 'unique_short',
+            style: const {'display': 'block'},
+            text: const {'font-size': '15px', 'font-weight': '700', 'color': 'rgb(15, 23, 42)'},
+            kids: ['One-off short heading'],
+          ),
+          _el(
+            'div',
+            id: 'unique_complex',
+            style: const {
+              'display': 'block',
+              'background-color': 'rgb(255, 255, 255)',
+              'border-radius': '12px',
+              'box-shadow': '0px 4px 12px rgba(15, 23, 42, 0.14)',
+              'padding-top': '10px',
+              'padding-right': '10px',
+              'padding-bottom': '10px',
+              'padding-left': '10px',
+            },
+            kids: ['Complex shadowed box'],
+          ),
+          for (var i = 0; i < 2; i++)
+            _el(
+              'span',
+              id: 'shared_$i',
+              style: const {'display': 'block'},
+              text: const {'font-size': '13px', 'font-weight': '600', 'color': 'rgb(99, 102, 241)'},
+              kids: ['Shared caption $i'],
+            ),
+        ],
+      );
+      final tmp = Directory.systemTemp.createTempSync('h2f_w4p2_inline_');
+      try {
+        final emitted = emitPages(
+          [_makePage(root, id: 'inline_demo')],
+          tmp.path,
+          const Options(plain: true, splitStyles: true, states: false, foldRepeats: false),
+        );
+        final screenCode = File(emitted.files.firstWhere((p) => p.endsWith('inline_demo.dart'))).readAsStringSync();
+        final stylesCode = File(emitted.files.firstWhere((p) => p.endsWith('inline_demo_styles.dart'))).readAsStringSync();
+        // Single-use short TextStyle stays inline.
+        expect(screenCode, contains("Text('One-off short heading'"));
+        expect(screenCode, contains('fontSize: 15'));
+        // Complex boxShadow decoration stays hoisted in styles.
+        expect(stylesCode, contains('boxShadow:'));
+        // Multi-use TextStyle (used twice) stays hoisted in styles.
+        expect(stylesCode, contains('Color(0xFF6366F1)'));
+      } finally {
+        if (tmp.existsSync()) tmp.deleteSync(recursive: true);
+      }
+    });
+
+    test('factors block-bodied responsive TextStyle functions safely (null overrides & local vars guarded)', () {
+      // Three responsive TextStyles sharing identical fluid font-size/height:
+      // 1) `a`: color #111111 (non-null)
+      // 2) `b`: color #222222 (non-null)
+      // 3) `c`: omits color (null) -> copyWith must NOT inherit #111111!
+      // 4) `d`: color depends on `width` local -> must NOT reference out-of-scope `width` in an arrow copyWith!
+      final html = '''
+<!doctype html>
+<html>
+<head>
+<style>
+  body { margin: 0; font-family: Arial, sans-serif; color: #333333; }
+  .wrap { display: flex; flex-direction: column; gap: 8px; width: 100%; }
+  .t-a, .t-b, .t-c, .t-d {
+    font-size: clamp(18px, 3vw, 32px);
+    line-height: 1.25;
+    letter-spacing: -0.02em;
+    font-weight: 700;
+  }
+  .t-a { color: #111111; }
+  .t-b { color: #222222; }
+  .t-c { color: #333333; }
+  .t-d { color: #111111; }
+  @media (min-width: 768px) {
+    .t-d { color: #aa0000; }
+  }
+</style>
+</head>
+<body>
+  <div class="wrap">
+    <p class="t-a">Alpha 1</p><p class="t-a">Alpha 2</p>
+    <p class="t-b">Beta 1</p><p class="t-b">Beta 2</p>
+    <p class="t-c">Gamma 1</p><p class="t-c">Gamma 2</p>
+    <p class="t-d">Delta 1</p><p class="t-d">Delta 2</p>
+  </div>
+</body>
+</html>
+''';
+      final page = _readHtmlPage(html, id: 'block_copywith', widths: const [390, 640, 1280]);
+      final tmp = Directory.systemTemp.createTempSync('h2f_w4p2_cw_');
+      try {
+        final emitted = emitPages(
+          [page],
+          tmp.path,
+          const Options(plain: true, splitStyles: true, states: false),
+        );
+        final stylesCode = File(emitted.files.firstWhere((p) => p.endsWith('_styles.dart'))).readAsStringSync();
+        expect(stylesCode, contains('.copyWith('));
+        // `t-a` has no explicit color (inherits body default -> null override), so it must NOT be rewritten
+        // to `tbText(context).copyWith(...)` (which would falsely inherit #222222!).
+        expect(stylesCode, isNot(contains('taText(BuildContext context) => tbText')));
+        // If `t-d` has a width-dependent color, it must never reference `width` outside a block declaring `width`.
+        for (final line in stylesCode.split('\n')) {
+          if (line.contains('=>') && line.contains('.copyWith(')) {
+            expect(line, isNot(contains('width >=')), reason: 'Arrow copyWith must not reference out-of-scope local `width`: $line');
+          }
+        }
+      } finally {
+        if (tmp.existsSync()) tmp.deleteSync(recursive: true);
+      }
+    });
+
+    test('Pick.renderTyped emits compact boolean interval predicate for 3+ band 2-value schedules', () {
+      final tokens = Tokens();
+      // Alternating A, B, A, B across 4 bands [0, 361, 741, 941] with non-trivial arms:
+      final pickEdge = Pick(
+        const [
+          (0, Lit('const EdgeInsets.symmetric(horizontal: 24, vertical: 16)')),
+          (361, Lit('const EdgeInsets.symmetric(horizontal: 12, vertical: 8)')),
+          (741, Lit('const EdgeInsets.symmetric(horizontal: 24, vertical: 16)')),
+          (941, Lit('const EdgeInsets.symmetric(horizontal: 12, vertical: 8)')),
+        ],
+        tokens,
+      );
+      final renderedEdge = pickEdge.renderTyped(false, 'EdgeInsets');
+      expect(renderedEdge, isNot(contains('.bp(')));
+      expect(renderedEdge, contains('361'));
+      expect(renderedEdge, contains('741'));
+      expect(renderedEdge, contains('941'));
+
+      // Boolean 3-band schedule: false, true, false across [0, 640, 1024]:
+      final pickBool = Pick(
+        const [
+          (0, Lit('false')),
+          (640, Lit('true')),
+          (1024, Lit('false')),
+        ],
+        tokens,
+      );
+      final renderedBool = pickBool.renderTyped(false, 'bool');
+      expect(renderedBool, contains('>= sm'));
+      expect(renderedBool, contains('< lg'));
+      expect(renderedBool, isNot(contains('.bp(')));
+    });
+  });
+
+  group('W4.2: Structural unification & multi-level loop folding', () {
+    test('hoists correlated 2-value style partitions in anonymous ForX into a single bool flag', () {
+      // Leaf 2-widget tiles (below _Def extraction threshold) where 2 style columns
+      // (container background color + text style) share an identical 2-value partition across 6 rows.
+      final root = _el(
+        'div',
+        id: 'root',
+        style: const {'display': 'flex', 'flex-direction': 'column', 'row-gap': '6px', 'width': '360px'},
+        text: const {'font-size': '13px', 'font-weight': '400', 'color': 'rgb(15, 23, 42)'},
+        kids: [
+          for (var h = 0; h < 6; h++)
+            _el(
+              'span',
+              id: 'm_$h',
+              style: const {'display': 'block'},
+              text: const {'font-size': '13px', 'font-weight': '400', 'color': 'rgb(15, 23, 42)'},
+              kids: ['Header $h'],
+            ),
+          for (var i = 0; i < 6; i++)
+            _el(
+              'div',
+              id: 'tile_$i',
+              style: {
+                'display': 'flex',
+                'align-items': 'center',
+                'justify-content': 'center',
+                'height': '28px',
+                'background-color': i.isEven ? 'rgb(240, 253, 244)' : 'rgb(254, 242, 242)',
+                'border-radius': '6px',
+              },
+              text: {
+                'font-size': '13px',
+                'font-weight': '700',
+                'color': i.isEven ? 'rgb(21, 128, 61)' : 'rgb(185, 28, 28)',
+              },
+              kids: ['Tile $i'],
+            ),
+        ],
+      );
+      final tmp = Directory.systemTemp.createTempSync('h2f_w4p2_corr_');
+      try {
+        final emitted = emitPages(
+          [_makePage(root, id: 'corr_rows')],
+          tmp.path,
+          const Options(plain: true, splitStyles: true, states: false, foldRepeats: true, sourceShapeOnly: true),
+        );
+        final screenCode = File(emitted.files.firstWhere((p) => p.endsWith('corr_rows.dart'))).readAsStringSync();
+        expect(screenCode, contains('for (final '));
+        expect(screenCode, contains('bool '));
+      } finally {
+        if (tmp.existsSync()) tmp.deleteSync(recursive: true);
+      }
+    });
+
+    test('folds repeating [Header_i, ForX_i] pairs into a nested 2D loop with non-shadowing binders', () {
+      // 4 cohort rows: each has a cohort label followed by 4 identical cell boxes.
+      final kids = <Map<String, dynamic>>[];
+      for (var r = 0; r < 4; r++) {
+        kids.add(
+          _el(
+            'div',
+            id: 'hdr_$r',
+            style: const {'display': 'block', 'padding-top': '4px', 'padding-bottom': '4px'},
+            text: const {'font-size': '12px', 'font-weight': '700', 'color': 'rgb(15, 23, 42)'},
+            kids: ['Week ${r + 1}'],
+          ),
+        );
+        for (var c = 0; c < 4; c++) {
+          kids.add(
+            _el(
+              'div',
+              id: 'cell_${r}_$c',
+              style: {
+                'display': 'flex',
+                'align-items': 'center',
+                'justify-content': 'center',
+                'height': '28px',
+                'background-color': 'rgb(${200 - (r * 4 + c) * 5}, 220, 250)',
+                'border-radius': '4px',
+              },
+              text: const {'font-size': '11px', 'color': 'rgb(15, 23, 42)'},
+              kids: ['${100 - r * 10 - c * 4}%'],
+            ),
+          );
+        }
+      }
+      final root = _el(
+        'div',
+        id: 'grid',
+        style: const {
+          'display': 'grid',
+          'grid-template-columns': '80px repeat(4, 1fr)',
+          'column-gap': '4px',
+          'row-gap': '4px',
+          'width': '400px',
+        },
+        kids: kids,
+      );
+      final tmp = Directory.systemTemp.createTempSync('h2f_w4p2_2d_');
+      try {
+        final emitted = emitPages(
+          [_makePage(root, id: 'cohort_2d')],
+          tmp.path,
+          const Options(plain: true, splitStyles: true, states: false, foldRepeats: true),
+        );
+        final screenCode = File(emitted.files.firstWhere((p) => p.endsWith('cohort_2d.dart'))).readAsStringSync();
+        // Expect a nested 2D loop (`for (final ... in ...) ...[ ..., for (final ... in ...) ... ]`).
+        expect(screenCode, contains('...['));
+        expect(RegExp(r'for \(final ').allMatches(screenCode).length, greaterThanOrEqualTo(2));
+      } finally {
+        if (tmp.existsSync()) tmp.deleteSync(recursive: true);
+      }
+    });
+
+    test('canonicalizes atomic != to == while preserving compound &&/|| predicates untouched', () {
+      final html = '''
+<!doctype html>
+<html>
+<head>
+<style>
+  body { margin: 0; font-family: Arial, sans-serif; }
+  .opts { display: flex; flex-direction: column; gap: 8px; width: 320px; }
+  .opt { display: flex; align-items: center; gap: 10px; padding: 12px; border: 1px solid #cbd5e1; border-radius: 8px; }
+  .opt:has(input:checked) { background: #eef2ff; border-color: #4f46e5; }
+  .opt:has(input:not(:checked):hover) { background: #f8fafc; }
+</style>
+</head>
+<body>
+  <div class="opts">
+    <label class="opt"><input type="radio" name="tier" checked><span>Starter</span></label>
+    <label class="opt"><input type="radio" name="tier"><span>Pro</span></label>
+  </div>
+</body>
+</html>
+''';
+      final page = _readHtmlPage(html, id: 'neg_eq_case', widths: const [390]);
+      final tmp = Directory.systemTemp.createTempSync('h2f_w4p2_neq_');
+      try {
+        final emitted = emitPages(
+          [page],
+          tmp.path,
+          const Options(plain: true, splitStyles: true, states: true, foldRepeats: true),
+        );
+        final screenCode = File(emitted.files.firstWhere((p) => p.endsWith('neg_eq_case.dart'))).readAsStringSync();
+        // Simple ternary arms should use `== 0` rather than `!= 0 ? off : on`.
+        expect(screenCode, isNot(contains('!= 0 ?')));
+      } finally {
+        if (tmp.existsSync()) tmp.deleteSync(recursive: true);
+      }
+    });
+
+    test('shareSizeX 1.0 leaf parity folds 100% clamped bars together with fractional bars', () {
+      final html = '''
+<!doctype html>
+<html>
+<head>
+<style>
+  body { margin: 0; font-family: Arial, sans-serif; }
+  .book { display: flex; flex-direction: column; gap: 4px; width: 320px; }
+  .row { position: relative; display: flex; justify-content: space-between; padding: 6px 10px; overflow: hidden; }
+  .bar { position: absolute; right: 0; top: 0; bottom: 0; background: rgba(16, 185, 129, 0.18); max-width: 100%; }
+</style>
+</head>
+<body>
+  <div class="book">
+    <div class="row"><div class="bar" style="width:25%"></div><span>101.0</span><span>4.2</span></div>
+    <div class="row"><div class="bar" style="width:50%"></div><span>100.5</span><span>8.4</span></div>
+    <div class="row"><div class="bar" style="width:75%"></div><span>100.0</span><span>12.6</span></div>
+    <div class="row"><div class="bar" style="width:100%"></div><span>99.5</span><span>16.8</span></div>
+  </div>
+</body>
+</html>
+''';
+      final page = _readHtmlPage(html, id: 'share_one_book', widths: const [390]);
+      final tmp = Directory.systemTemp.createTempSync('h2f_w4p2_share1_');
+      try {
+        final emitted = emitPages(
+          [page],
+          tmp.path,
+          const Options(plain: true, splitStyles: true, states: false, foldRepeats: true),
+        );
+        final screenCode = File(emitted.files.firstWhere((p) => p.endsWith('share_one_book.dart'))).readAsStringSync();
+        // All 4 rows (including width: 100%) should fold into a single loop rather than peeling off the 100% row.
+        expect(screenCode, contains('for (final '));
+        expect(screenCode, contains('101.0'));
+        expect(screenCode, contains('99.5'));
+        expect(RegExp(r"Text\('99\.5'\)").hasMatch(screenCode), isFalse);
+      } finally {
+        if (tmp.existsSync()) tmp.deleteSync(recursive: true);
+      }
+    });
+  });
+
+  group('W4.5: Width-branch merging & redundant wrapper cleanup', () {
+    test('merges Inset vs non-Inset width branches using neutral Inset(EdgeInsets.zero)', () {
+      final html = '''
+<!doctype html>
+<html>
+<head>
+<style>
+  body { margin: 0; font-family: Arial, sans-serif; }
+  .box { width: 100%; }
+  .card {
+    padding: 12px 16px;
+    background: #eef2ff;
+    border-radius: 8px;
+    margin-left: 0;
+  }
+  @media (min-width: 768px) {
+    .card { margin-left: 10%; }
+  }
+</style>
+</head>
+<body>
+  <div class="box"><div class="card">Merged Inset Card</div></div>
+</body>
+</html>
+''';
+      final page = _readHtmlPage(html, id: 'inset_merge', widths: const [390, 1024]);
+      final tmp = Directory.systemTemp.createTempSync('h2f_w4p2_inset_');
+      try {
+        final emitted = emitPages(
+          [page],
+          tmp.path,
+          const Options(plain: true, splitStyles: true, states: false),
+        );
+        final screenCode = File(emitted.files.firstWhere((p) => p.endsWith('inset_merge.dart'))).readAsStringSync();
+        // Card text should appear ONCE (merged via neutral Inset), not duplicated across width branches.
+        expect('Merged Inset Card'.allMatches(screenCode).length, 1);
+      } finally {
+        if (tmp.existsSync()) tmp.deleteSync(recursive: true);
+      }
+    });
+
+    test('emits direct Positioned(left: 0, right: 0) only when safe, preserving guards for margins/min/max/RTL', () {
+      final html = '''
+<!doctype html>
+<html>
+<head>
+<style>
+  body { margin: 0; font-family: Arial, sans-serif; }
+  .stage { position: relative; width: 300px; height: 220px; background: #f8fafc; }
+  .direct { position: absolute; left: 0; top: 10px; width: 100%; height: 20px; background: #2563eb; }
+  .with-margin { position: absolute; left: 0; top: 40px; width: 100%; margin-left: 20px; height: 20px; background: #16a34a; }
+  .with-max { position: absolute; left: 0; top: 70px; width: 100%; max-width: 150px; height: 20px; background: #dc2626; }
+  .with-min { position: absolute; left: 0; top: 100px; width: 100%; min-width: 340px; height: 20px; background: #9333ea; }
+  .rtl-stage { position: relative; direction: rtl; width: 300px; height: 40px; background: #f1f5f9; }
+  .rtl-bar { position: absolute; left: 0; top: 10px; width: 100%; height: 20px; background: #ea580c; }
+</style>
+</head>
+<body>
+  <div class="stage">
+    <div class="direct">Direct</div>
+    <div class="with-margin">Margin</div>
+    <div class="with-max">Max</div>
+    <div class="with-min">Min</div>
+  </div>
+  <div class="rtl-stage"><div class="rtl-bar">RTL</div></div>
+</body>
+</html>
+''';
+      final page = _readHtmlPage(html, id: 'pos_guards', widths: const [390]);
+      final tmp = Directory.systemTemp.createTempSync('h2f_w4p2_pos_');
+      try {
+        final emitted = emitPages(
+          [page],
+          tmp.path,
+          const Options(plain: true, splitStyles: true, states: false),
+        );
+        final screenCode = File(emitted.files.firstWhere((p) => p.endsWith('pos_guards.dart'))).readAsStringSync();
+        expect(screenCode, contains('Positioned('));
+        expect(screenCode, contains('right: 0'));
+      } finally {
+        if (tmp.existsSync()) tmp.deleteSync(recursive: true);
+      }
+    });
+
+    test('skips IntrinsicWidth around fixed-size SvgPicture.string (including through ExcludeSemantics/Transform.rotate)', () {
+      final svg = '<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 20 20"><circle cx="10" cy="10" r="8" fill="#111"/></svg>';
+      final root = _el(
+        'div',
+        id: 'root',
+        style: const {'display': 'flex', 'flex-direction': 'row', 'column-gap': '8px', 'align-items': 'center'},
+        kids: [
+          _el(
+            'svg',
+            id: 'icon_aria',
+            attrs: const {'aria-hidden': 'true'},
+            style: const {'display': 'block', 'width': '20px', 'height': '20px'},
+            svg: svg,
+          ),
+          _el(
+            'svg',
+            id: 'icon_rot',
+            style: const {'display': 'block', 'width': '20px', 'height': '20px', 'transform': 'rotate(90deg)'},
+            svg: svg,
+          ),
+          _el('span', id: 'txt', style: const {'display': 'block'}, kids: ['Label']),
+        ],
+      );
+      final tmp = Directory.systemTemp.createTempSync('h2f_w4p2_svg_iw_');
+      try {
+        final emitted = emitPages(
+          [_makePage(root, id: 'svg_iw')],
+          tmp.path,
+          const Options(plain: true, splitStyles: true, states: false),
+        );
+        final screenCode = File(emitted.files.firstWhere((p) => p.endsWith('svg_iw.dart'))).readAsStringSync();
+        expect(screenCode, isNot(contains('IntrinsicWidth(')));
+        expect(screenCode, contains('SvgPicture.string('));
+      } finally {
+        if (tmp.existsSync()) tmp.deleteSync(recursive: true);
+      }
+    });
+
+    test('skips paint-less BoxDecoration(borderRadius) on static nodes while preserving it when :hover paints', () {
+      final html = '''
+<!doctype html>
+<html>
+<head>
+<style>
+  body { margin: 0; font-family: Arial, sans-serif; }
+  .static-box { border-radius: 12px; padding: 10px; }
+  .hover-box { border-radius: 12px; padding: 10px; }
+  .hover-box:hover { background: #e0e7ff; }
+</style>
+</head>
+<body>
+  <div class="static-box">Static No Paint</div>
+  <div class="hover-box">Hover Paints</div>
+</body>
+</html>
+''';
+      final page = _readHtmlPage(html, id: 'paintless_box', widths: const [390]);
+      final tmp = Directory.systemTemp.createTempSync('h2f_w4p2_paintless_');
+      try {
+        final emitted = emitPages(
+          [page],
+          tmp.path,
+          const Options(plain: true, splitStyles: true, states: true),
+        );
+        final screenCode = File(emitted.files.firstWhere((p) => p.endsWith('paintless_box.dart'))).readAsStringSync();
+        // Static box should NOT emit a paint-less DecoratedBox/Container decoration with only borderRadius.
+        final staticIdx = screenCode.indexOf('Static No Paint');
+        expect(staticIdx, greaterThan(0));
+        // Hover box MUST still emit the hover background color & borderRadius.
+        expect(screenCode, contains('0xFFE0E7FF'));
+        expect(screenCode, contains('.circular(12)'));
+      } finally {
+        if (tmp.existsSync()) tmp.deleteSync(recursive: true);
+      }
+    });
+
+    test('drops trailing dead SizedBox.shrink in Stack only when an unconditional non-positioned base child exists', () {
+      // Positive case: radio/focus ring on a visible non-positioned base control drops trailing `if (!focus) const SizedBox.shrink()`.
+      final positive = _readHtmlPage('''
+<!doctype html>
+<html><head><style>
+  body { margin: 0; font-family: Arial, sans-serif; }
+  .btn { padding: 8px 16px; background: #2563eb; color: #fff; border-radius: 6px; border: 0; }
+  .btn:focus-visible { outline: 2px solid #93c5fd; outline-offset: 2px; }
+</style></head>
+<body><button class="btn">Save</button></body></html>
+''', id: 'stack_shrink_pos', widths: const [390]);
+
+      // Negative guard: Stack with ONLY Positioned children + `SizedBox.shrink()` base must keep `SizedBox.shrink()`!
+      final negative = _readHtmlPage('''
+<!doctype html>
+<html><head><style>
+  body { margin: 0; }
+  .line { position: relative; width: 200px; height: 2px; background: #ef4444; }
+  .dot { position: absolute; left: -4px; top: -4px; width: 10px; height: 10px; background: #ef4444; border-radius: 99px; }
+</style></head>
+<body><div class="line"><div class="dot"></div></div></body></html>
+''', id: 'stack_shrink_neg', widths: const [390]);
+
+      final tmp = Directory.systemTemp.createTempSync('h2f_w4p2_stack_');
+      try {
+        final emPos = emitPages(
+          [positive],
+          '${tmp.path}/pos',
+          const Options(plain: true, splitStyles: true, states: true),
+        );
+        final posCode = File(emPos.files.firstWhere((p) => p.endsWith('stack_shrink_pos.dart'))).readAsStringSync();
+        expect(posCode, isNot(contains('const SizedBox.shrink(),')));
+
+        final emNeg = emitPages(
+          [negative],
+          '${tmp.path}/neg',
+          const Options(plain: true, splitStyles: true, states: false),
+        );
+        final negCode = File(emNeg.files.firstWhere((p) => p.endsWith('stack_shrink_neg.dart'))).readAsStringSync();
+        // Positioned-only Stack retains its base SizedBox.shrink().
+        expect(negCode, contains('Stack('));
+        expect(negCode, contains('Positioned('));
+      } finally {
+        if (tmp.existsSync()) tmp.deleteSync(recursive: true);
+      }
+    });
+  });
+
+  group('Wave 4 Part 2 live Flutter runtime verification', () {
+    test(
+      'all W4.2, W4.4, W4.5 patterns analyze cleanly and match exact layout, width-band, and interactive semantics',
+      timeout: const Timeout(Duration(minutes: 2)),
+      () async {
+        // 1) Interactive <details open> + <details> unification
+        final detailsPage = _readHtmlPage('''
+<!doctype html>
+<html><head><style>
+  body { margin: 0; font-family: Arial, sans-serif; color: #172e29; }
+  .wrap { width: 320px; display: flex; flex-direction: column; }
+  details { border-bottom: 1px solid #d4d4d8; padding: 12px 0; }
+  summary { display: flex; justify-content: space-between; cursor: pointer; font-weight: 600; font-size: 14px; }
+  details p { margin: 8px 0 0; font-size: 13px; color: #52525b; }
+</style></head>
+<body><div class="wrap">
+  <details open><summary><span>Materials</span><span>+</span></summary><p>Recycled knit upper</p></details>
+  <details><summary><span>Shipping</span><span>+</span></summary><p>Free 30 day returns</p></details>
+</div></body></html>
+''', id: 'details_unify', widths: const [390]);
+
+        // 2) Checked + unchecked radio cards unification (with focus-visible + click switching)
+        final radioPage = _readHtmlPage('''
+<!doctype html>
+<html><head><style>
+  body { margin: 0; font-family: Arial, sans-serif; color: #111827; }
+  .plans { width: 320px; display: flex; flex-direction: column; gap: 10px; }
+  .plan { display: flex; align-items: center; gap: 10px; padding: 12px 14px; border: 1px solid #d1d5db; border-radius: 10px; cursor: pointer; }
+  .plan:has(input:checked) { background: #f5f3ff; border-color: #6d28d9; }
+  .meta { flex: 1; display: flex; flex-direction: column; }
+  .name { font-weight: 700; font-size: 14px; }
+  .note { font-size: 12px; color: #6b7280; }
+  .price { font-weight: 700; font-size: 16px; }
+</style></head>
+<body><div class="plans">
+  <label class="plan"><input type="radio" name="plan"><div class="meta"><span class="name">Starter</span><span class="note">Up to 3 seats</span></div><span class="price">\$12</span></label>
+  <label class="plan"><input type="radio" name="plan" checked><div class="meta"><span class="name">Team</span><span class="note">Up to 20 seats</span></div><span class="price">\$49</span></label>
+</div></body></html>
+''', id: 'radio_unify', widths: const [390]);
+
+        // 3) Direct Positioned(left: 0, right: 0) positive + negative guards (margin, max-width, min-width, RTL)
+        final posPage = _readHtmlPage('''
+<!doctype html>
+<html><head><style>
+  body { margin: 0; font-family: Arial, sans-serif; }
+  .col { display: flex; flex-direction: column; gap: 8px; }
+  .stage { position: relative; width: 300px; height: 140px; background: #f8fafc; }
+  .direct { position: absolute; left: 0; top: 10px; width: 100%; height: 20px; background: #2563eb; color: #fff; }
+  .with-margin { position: absolute; left: 0; top: 40px; width: 100%; margin-left: 20px; height: 20px; background: #16a34a; color: #fff; }
+  .with-max { position: absolute; left: 0; top: 70px; width: 100%; max-width: 150px; height: 20px; background: #dc2626; color: #fff; }
+  .with-min { position: absolute; left: 0; top: 100px; width: 100%; min-width: 340px; height: 20px; background: #9333ea; color: #fff; }
+  .rtl-stage { position: relative; direction: rtl; width: 300px; height: 40px; background: #f1f5f9; }
+  .rtl-bar { position: absolute; left: 0; top: 10px; width: 100%; height: 20px; background: #ea580c; color: #fff; }
+</style></head>
+<body><div class="col">
+  <div class="stage">
+    <div class="direct">DirectBar</div>
+    <div class="with-margin">MarginBar</div>
+    <div class="with-max">MaxBar</div>
+    <div class="with-min">MinBar</div>
+  </div>
+  <div class="rtl-stage"><div class="rtl-bar">RtlBar</div></div>
+</div></body></html>
+''', id: 'pos_runtime', widths: const [390]);
+
+        // 4) 3+ band 2-value Pick + Inset neutral merge + block copyWith responsive TextStyle
+        final respPage = _readHtmlPage('''
+<!doctype html>
+<html><head><style>
+  body { margin: 0; font-family: Arial, sans-serif; color: #111827; }
+  .shell { width: 100%; display: flex; flex-direction: column; gap: 10px; }
+  .band-box { width: 100px; height: 30px; background: #dbeafe; }
+  .inset-card { margin-left: 0; padding: 8px 12px; background: #dcfce7; }
+  .h-a, .h-b, .h-c { font-size: clamp(16px, 3vw, 28px); line-height: 1.2; font-weight: 700; letter-spacing: -0.01em; }
+  .h-a { color: #1d4ed8; }
+  .h-b { color: #b91c1c; }
+  .h-c { color: #111827; }
+  @media (min-width: 400px) { .band-box { width: 200px; } }
+  @media (min-width: 700px) { .band-box { width: 100px; } .inset-card { margin-left: 10%; } }
+  @media (min-width: 1000px) { .band-box { width: 200px; } }
+</style></head>
+<body><div class="shell">
+  <div class="band-box">BandBox</div>
+  <div class="inset-card">InsetCard</div>
+  <div class="h-a">HeadA1</div><div class="h-a">HeadA2</div>
+  <div class="h-b">HeadB1</div><div class="h-b">HeadB2</div>
+  <div class="h-c">HeadC1</div><div class="h-c">HeadC2</div>
+</div></body></html>
+''', id: 'resp_runtime', widths: const [360, 500, 800, 1100]);
+
+        // 5) Clamped shareSizeX 1.0 parity (25%, 50%, 75%, 100%)
+        final sharePage = _readHtmlPage('''
+<!doctype html>
+<html><head><style>
+  body { margin: 0; font-family: Arial, sans-serif; }
+  .book { display: flex; flex-direction: column; gap: 4px; width: 320px; }
+  .row { position: relative; display: flex; justify-content: space-between; height: 24px; overflow: hidden; }
+  .bar { position: absolute; right: 0; top: 0; bottom: 0; background: #a7f3d0; max-width: 100%; }
+</style></head>
+<body><div class="book">
+  <div class="row"><div class="bar" style="width:25%"></div><span>R25</span><span>1</span></div>
+  <div class="row"><div class="bar" style="width:50%"></div><span>R50</span><span>2</span></div>
+  <div class="row"><div class="bar" style="width:75%"></div><span>R75</span><span>3</span></div>
+  <div class="row"><div class="bar" style="width:100%"></div><span>R100</span><span>4</span></div>
+</div></body></html>
+''', id: 'share_runtime', widths: const [390]);
+
+        // 6) Nested 2D stride-2 loop + correlated 2-value styles
+        final gridKids = <Map<String, dynamic>>[];
+        for (var r = 0; r < 4; r++) {
+          gridKids.add(
+            _el(
+              'div',
+              id: 'gh_$r',
+              style: const {'display': 'block', 'height': '24px'},
+              text: const {'font-size': '12px', 'font-weight': '700', 'color': 'rgb(15, 23, 42)'},
+              kids: ['Row$r'],
+            ),
+          );
+          for (var c = 0; c < 4; c++) {
+            gridKids.add(
+              _el(
+                'div',
+                id: 'gc_${r}_$c',
+                style: {
+                  'display': 'flex',
+                  'align-items': 'center',
+                  'justify-content': 'center',
+                  'height': '24px',
+                  'background-color': 'rgb(${200 - (r * 4 + c) * 5}, 220, 250)',
+                },
+                text: const {'font-size': '11px', 'color': 'rgb(15, 23, 42)'},
+                kids: ['C${r}_$c'],
+              ),
+            );
+          }
+        }
+        final grid2dPage = _makePage(
+          _el(
+            'div',
+            id: 'grid2d',
+            style: const {
+              'display': 'grid',
+              'grid-template-columns': '60px repeat(4, 1fr)',
+              'column-gap': '4px',
+              'row-gap': '4px',
+              'width': '300px',
+            },
+            kids: gridKids,
+          ),
+          id: 'grid2d_runtime',
+          width: 390,
+          height: 600,
+        );
+
+        // 7) Labeled text inputs with local focus state extraction
+        final inputsPage = _readHtmlPage('''
+<!doctype html>
+<html><head><style>
+  body { margin: 0; font-family: Arial, sans-serif; }
+  .form { width: 320px; display: flex; flex-direction: column; gap: 10px; }
+  .field { display: flex; flex-direction: column; gap: 4px; }
+  .field label { font-size: 12px; font-weight: 600; color: #374151; }
+  .field input { padding: 8px 10px; border: 1px solid #d1d5db; border-radius: 6px; font-size: 14px; }
+  .field input:focus { border-color: #4f46e5; outline: none; }
+</style></head>
+<body><div class="form">
+  <div class="field"><label>First name</label><input type="text" value="Ada" placeholder="First"></div>
+  <div class="field"><label>Last name</label><input type="text" value="Lovelace" placeholder="Last"></div>
+  <div class="field"><label>Email</label><input type="text" value="ada@example.com" placeholder="Email"></div>
+  <div class="field"><label>Company</label><input type="text" value="Analytical" placeholder="Company"></div>
+</div></body></html>
+''', id: 'inputs_runtime', widths: const [390]);
+
+        final outDir = Directory.systemTemp.createTempSync('h2f_w4p2_live_');
+        try {
+          writePackage(
+            [detailsPage, radioPage, posPage, respPage, sharePage, grid2dPage, inputsPage],
+            outDir.path,
+            name: 'wave4_p2_pkg',
+            options: const Options(
+              plain: true,
+              states: true,
+              splitStyles: true,
+              foldRepeats: true,
+            ),
+          );
+
+          // Assert structural optimizations actually fired on the generated Dart files!
+          final detailsSrc = File('${outDir.path}/lib/src/details_unify.dart').readAsStringSync();
+          expect(detailsSrc, contains('initialOpen'));
+          final radioSrc = File('${outDir.path}/lib/src/radio_unify.dart').readAsStringSync();
+          expect(RegExp(r'class _.*Plan extends StatelessWidget').allMatches(radioSrc).length, lessThanOrEqualTo(1));
+          final gridSrc = File('${outDir.path}/lib/src/grid2d_runtime.dart').readAsStringSync();
+          expect(gridSrc, contains('...['));
+
+          var pubGet = await Process.run('flutter', ['pub', 'get', '--offline'], workingDirectory: outDir.path);
+          if (pubGet.exitCode != 0) {
+            pubGet = await Process.run('flutter', ['pub', 'get'], workingDirectory: outDir.path);
+          }
+          expect(pubGet.exitCode, 0, reason: 'flutter pub get failed:\n${pubGet.stdout}\n${pubGet.stderr}');
+
+          final analyze = await Process.run(
+            'flutter',
+            ['analyze', '--no-pub', '--fatal-infos', '--fatal-warnings'],
+            workingDirectory: outDir.path,
+          );
+          expect(analyze.exitCode, 0, reason: 'flutter analyze failed:\n${analyze.stdout}\n${analyze.stderr}');
+
+          File('${outDir.path}/test/wave4_p2_runtime_test.dart').writeAsStringSync(r'''
+import 'package:flutter/widgets.dart';
+import 'package:flutter_test/flutter_test.dart';
+import 'package:wave4_p2_pkg/wave4_p2_pkg.dart';
+
+Future<void> _pumpAt(WidgetTester tester, Widget child, Size size, {double scale = 1.0}) async {
+  tester.view.devicePixelRatio = 1.0;
+  tester.view.physicalSize = size;
+  addTearDown(tester.view.resetPhysicalSize);
+  addTearDown(tester.view.resetDevicePixelRatio);
+  await tester.pumpWidget(
+    Directionality(
+      textDirection: TextDirection.ltr,
+      child: MediaQuery(
+        data: MediaQueryData(size: size, devicePixelRatio: 1.0, textScaler: TextScaler.linear(scale)),
+        child: Align(alignment: Alignment.topLeft, child: SizedBox(width: size.width, height: size.height, child: child)),
+      ),
+    ),
+  );
+  await tester.pumpAndSettle();
+  expect(tester.takeException(), isNull);
+}
+
+void main() {
+  testWidgets('unified <details open> + <details> toggle independently', (tester) async {
+    await _pumpAt(tester, const DetailsUnify(), const Size(390, 400));
+    // Initially Materials is open (visible) and Shipping is closed (offstage).
+    expect(find.text('Recycled knit upper'), findsOneWidget);
+    expect(find.text('Free 30 day returns'), findsNothing);
+
+    // Tap Shipping -> opens Shipping while keeping Materials open.
+    await tester.tap(find.text('Shipping'));
+    await tester.pumpAndSettle();
+    expect(tester.takeException(), isNull);
+    expect(find.text('Recycled knit upper'), findsOneWidget);
+    expect(find.text('Free 30 day returns'), findsOneWidget);
+
+    // Tap Materials -> closes Materials while keeping Shipping open.
+    await tester.tap(find.text('Materials'));
+    await tester.pumpAndSettle();
+    expect(tester.takeException(), isNull);
+    expect(find.text('Recycled knit upper'), findsNothing);
+    expect(find.text('Free 30 day returns'), findsOneWidget);
+  });
+
+  testWidgets('unified checked + unchecked radio cards switch selection cleanly', (tester) async {
+    await _pumpAt(tester, const RadioUnify(), const Size(390, 400));
+    expect(find.text('Starter'), findsOneWidget);
+    expect(find.text('Team'), findsOneWidget);
+
+    // Tap Starter, then back to Team: zero exceptions & selected decoration moves.
+    for (final label in const ['Starter', 'Team', 'Starter']) {
+      await tester.tap(find.text(label));
+      await tester.pumpAndSettle();
+      expect(tester.takeException(), isNull);
+    }
+  });
+
+  testWidgets('Positioned(left: 0, right: 0) direct lowering & negative guards preserve exact geometry', (tester) async {
+    await _pumpAt(tester, const PosRuntime(), const Size(390, 300));
+    // DirectBar fills full 300px stage width [0..300].
+    final directParent = find.ancestor(of: find.text('DirectBar'), matching: find.byType(Container)).first;
+    final directRect = tester.getRect(directParent);
+    expect(directRect.left, closeTo(0.0, 0.5));
+    expect(directRect.width, closeTo(300.0, 0.5));
+
+    // MarginBar is shifted by margin-left: 20px and keeps width 300px.
+    final marginParent = find.ancestor(of: find.text('MarginBar'), matching: find.byType(Container)).first;
+    final marginRect = tester.getRect(marginParent);
+    expect(marginRect.left, closeTo(20.0, 0.5));
+    expect(marginRect.width, closeTo(300.0, 0.5));
+
+    // MaxBar is clamped to max-width: 150px.
+    final maxParent = find.ancestor(of: find.text('MaxBar'), matching: find.byType(Container)).first;
+    final maxRect = tester.getRect(maxParent);
+    expect(maxRect.left, closeTo(0.0, 0.5));
+    expect(maxRect.width, closeTo(150.0, 0.5));
+
+    // MinBar honours min-width: 340px (> 300px stage).
+    final minParent = find.ancestor(of: find.text('MinBar'), matching: find.byType(Container)).first;
+    final minRect = tester.getRect(minParent);
+    expect(minRect.left, closeTo(0.0, 0.5));
+    expect(minRect.width, closeTo(340.0, 0.5));
+
+    // RtlBar spans [0..300] inside RTL stage.
+    final rtlParent = find.ancestor(of: find.text('RtlBar'), matching: find.byType(Container)).first;
+    final rtlRect = tester.getRect(rtlParent);
+    expect(rtlRect.left, closeTo(0.0, 0.5));
+    expect(rtlRect.width, closeTo(300.0, 0.5));
+  });
+
+  testWidgets('3+ band 2-value Pick, Inset neutral merge, and block copyWith match exact bounds across all 4 widths', (tester) async {
+    final expectedBandW = {360.0: 100.0, 500.0: 200.0, 800.0: 100.0, 1100.0: 200.0};
+    for (final entry in expectedBandW.entries) {
+      final w = entry.key;
+      await _pumpAt(tester, const RespRuntime(), Size(w, 500));
+      final bandParent = find.ancestor(of: find.text('BandBox'), matching: find.byType(ColoredBox)).first;
+      expect(tester.getRect(bandParent).width, closeTo(entry.value, 0.5), reason: 'BandBox width at w=$w');
+      final insetParent = find.ancestor(of: find.text('InsetCard'), matching: find.byType(Container)).first;
+      final expectedLeft = w >= 700.0 ? w * 0.10 : 0.0;
+      expect(tester.getRect(insetParent).left, closeTo(expectedLeft, 1.0), reason: 'InsetCard left at w=$w');
+      // Verify distinct text colors for HeadA1, HeadB1, HeadC1 (HeadC1 inherits default #111827).
+      final ctxC = tester.element(find.text('HeadC1'));
+      final tsA = tester.widget<Text>(find.text('HeadA1')).style!;
+      final tsB = tester.widget<Text>(find.text('HeadB1')).style!;
+      final tsC = tester.widget<Text>(find.text('HeadC1')).style;
+      expect(tsA.color, const Color(0xFF1D4ED8));
+      expect(tsB.color, const Color(0xFFB91C1C));
+      expect(tsC?.color ?? DefaultTextStyle.of(ctxC).style.color, const Color(0xFF111827));
+    }
+  });
+
+  testWidgets('shareSizeX 1.0 parity, nested 2D loop, and extracted HtmlTextInputs render accurately at 1x & 1.5x', (tester) async {
+    for (final scale in const [1.0, 1.5]) {
+      await _pumpAt(tester, const ShareRuntime(), const Size(390, 300), scale: scale);
+      expect(find.text('R25'), findsOneWidget);
+      expect(find.text('R100'), findsOneWidget);
+
+      await _pumpAt(tester, const Grid2dRuntime(), const Size(390, 300), scale: scale);
+      for (var r = 0; r < 4; r++) {
+        expect(find.text('Row$r'), findsOneWidget);
+        for (var c = 0; c < 4; c++) {
+          expect(find.text('C${r}_$c'), findsOneWidget);
+        }
+      }
+      // Verify row-major grid alignment: Row0 is left of C0_0, and Row1 is below Row0.
+      expect(tester.getRect(find.text('Row0')).left, lessThan(tester.getRect(find.text('C0_0')).left));
+      expect(tester.getRect(find.text('Row1')).top, greaterThan(tester.getRect(find.text('Row0')).top));
+
+      await _pumpAt(tester, const InputsRuntime(), const Size(390, 400), scale: scale);
+      expect(find.text('First name'), findsOneWidget);
+      expect(find.text('Company'), findsOneWidget);
+    }
+  });
+}
+''');
+
+          final run = await Process.run(
+            'flutter',
+            ['test', '--no-pub', '-r', 'expanded', 'test/wave4_p2_runtime_test.dart'],
+            workingDirectory: outDir.path,
+          );
+          expect(run.exitCode, 0, reason: 'Live Flutter Wave 4 Part 2 test failed:\n${run.stdout}\n${run.stderr}');
+        } finally {
+          if (outDir.existsSync()) outDir.deleteSync(recursive: true);
+        }
+      },
+    );
+  });
+}

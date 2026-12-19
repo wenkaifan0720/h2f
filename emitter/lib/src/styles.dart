@@ -292,6 +292,9 @@ class _StyleSheet {
     if (sharedStyles != null && sharedStyles!.frozen) {
       _taken.addAll(sharedStyles!.promotedNames);
     }
+    if (!sharedOnly && !_emitter.screenVars.isAppShared && _emitter.screenVars.emitInStyles) {
+      _emitter.screenVars.bindStylesNamespace(_taken);
+    }
   }
 
   final Emitter _emitter;
@@ -315,18 +318,46 @@ class _StyleSheet {
   final Set<String> _usedSvgs = {};
   final Set<String> _usedSharedStyles = {};
   final Set<String> _repeatedPrimitives = {};
+  final Map<String, int> _constStyleCounts = {};
+  final Map<String, int> _fnStyleCounts = {};
   final Map<String, String> _imgAliases = {};
+
+  static bool _isShortInlineConst(X val, String rendered) =>
+      val is Call &&
+      (val.name == 'TextStyle' || val.name == 'BoxDecoration') &&
+      val.pos.isEmpty &&
+      val.named.length <= 3 &&
+      rendered.length <= 120 &&
+      !val.named.containsKey('boxShadow') &&
+      !val.named.containsKey('gradient') &&
+      !val.named.containsKey('image') &&
+      !val.named.containsKey('fontFeatures');
+
+  static final _nonInlineArrowStyleRx = RegExp(
+    r'context\.(?:state|stateOf|isOn|keyframes|isDark)\b|CssStates\.|Colors\.of\(|AppColors\.of\(|pictures\(',
+  );
 
   /// Identifies closed constant `EdgeInsets` and `BorderRadius` expressions
   /// repeated >= 3 times across [root] and [defs] so only genuinely recurring
-  /// spacing/radius values are consolidated into `<screen>_styles.dart`.
+  /// spacing/radius values are consolidated into `<screen>_styles.dart`, and
+  /// pre-counts constant/arrow `TextStyle` & `BoxDecoration` occurrences so
+  /// single-use short styles can remain cleanly inline.
   void prepareRepeatedPrimitives(X root, List<_Def> defs) {
     final counts = <String, int>{};
     final prevTokens = Set<String>.from(_emitter.tokens.used);
     final prevInStyles = ScreenVars.inStylesFile;
+    final sv = _emitter.screenVars;
+    final prevSvConst = Set<String>.from(sv.usedConst);
+    final prevSvThemed = Set<String>.from(sv.usedThemed);
+    final prevSvShared = Set<String>.from(sv.usedSharedClasses);
+    final prevSharedConst = sv.shared == null ? null : Set<String>.from(sv.shared!.usedConst);
+    final prevSharedThemed = sv.shared == null ? null : Set<String>.from(sv.shared!.usedThemed);
+    final prevMinW = Pick.activeMinWidth, prevMaxW = Pick.activeMaxWidth;
     ScreenVars.inStylesFile = true;
+    Pick.activeMinWidth = null;
+    Pick.activeMaxWidth = null;
 
-    void consider(X val, String kind, Map<X, X>? subst, Map<String, String>? owners) {
+    void considerPrimitive(X val, String kind, Map<X, X>? subst, Map<String, String>? owners) {
       if (subst != null && subst.containsKey(val)) return;
       final unwrapped = _unwrapTok(val);
       if (unwrapped is! Call || !unwrapped.k) return;
@@ -336,6 +367,44 @@ class _StyleSheet {
       final code = unwrapped.render(true);
       if (code.length < 22) return;
       counts[code] = (counts[code] ?? 0) + 1;
+    }
+
+    void considerStyle(X rawVal, Map<X, X>? subst, Map<String, String>? owners) {
+      if (_emitter.options.referenceOnly || sharedOnly) return;
+      if (subst != null && subst.containsKey(rawVal)) return;
+      final val = _unwrapTok(rawVal);
+      if (_isTrivialStyle(val)) return;
+      if (!_isClosed(rawVal, subst, owners)) {
+        if (val is Sel) {
+          considerStyle(val.on, subst, owners);
+          considerStyle(val.off, subst, owners);
+        } else if (val is Pick) {
+          for (final (_, v) in val.runs) {
+            considerStyle(v, subst, owners);
+          }
+        }
+        return;
+      }
+      if (val.k) {
+        if (val is Call && (val.name == 'TextStyle' || val.name == 'BoxDecoration')) {
+          final code = val.render(true);
+          _constStyleCounts[code] = (_constStyleCounts[code] ?? 0) + 1;
+        }
+        return;
+      }
+      final collapsed = _collapseStyleBranch(val);
+      if (collapsed is Call && (collapsed.name == 'TextStyle' || collapsed.name == 'BoxDecoration')) {
+        if (collapsed.k) {
+          final code = collapsed.render(true);
+          _constStyleCounts[code] = (_constStyleCounts[code] ?? 0) + 1;
+        } else {
+          final raw = collapsed.render(false);
+          final (locals, body) = readSizeOnce(raw);
+          if (locals.isEmpty) {
+            _fnStyleCounts[body] = (_fnStyleCounts[body] ?? 0) + 1;
+          }
+        }
+      }
     }
 
     void scan(X x, Map<X, X>? subst, Map<String, String>? owners, Set<X> seen) {
@@ -355,13 +424,24 @@ class _StyleSheet {
           for (final e in c.named.entries) {
             final slot = _styleSlot(c.name, e.key);
             if (slot != null && (slot.$1 == 'padding' || slot.$1 == 'radius')) {
-              consider(e.value, slot.$1, subst, owners);
+              considerPrimitive(e.value, slot.$1, subst, owners);
+            } else if (slot != null && (slot.$1 == 'textStyle' || slot.$1 == 'decoration')) {
+              considerStyle(e.value, subst, owners);
+              scan(e.value, subst, owners, seen);
             } else {
+              final inferred = _inferredValueSlot(e.value);
+              if (inferred != null && (inferred.$1 == 'textStyle' || inferred.$1 == 'decoration')) {
+                considerStyle(e.value, subst, owners);
+              }
               scan(e.value, subst, owners, seen);
             }
           }
         case ListX l:
           for (final i in l.items) {
+            final inferred = _inferredValueSlot(i);
+            if (inferred != null && (inferred.$1 == 'textStyle' || inferred.$1 == 'decoration')) {
+              considerStyle(i, subst, owners);
+            }
             scan(i, subst, owners, seen);
           }
         case Named nm:
@@ -381,6 +461,10 @@ class _StyleSheet {
           scan(f.body, subst, owners, seen);
         case RecordX r:
           for (final (_, v) in r.fields) {
+            final inferred = _inferredValueSlot(v);
+            if (inferred != null && (inferred.$1 == 'textStyle' || inferred.$1 == 'decoration')) {
+              considerStyle(v, subst, owners);
+            }
             scan(v, subst, owners, seen);
           }
         case Lit _ || Param _ || Tap _ || Tok _:
@@ -389,14 +473,49 @@ class _StyleSheet {
 
     try {
       scan(root, null, null, Set<X>.identity());
+      final tb = _emitter._textBase;
+      if (tb != null) {
+        final baseStyle = _emitter._textBaseDark != null ? _emitter._dark(tb, _emitter._textBaseDark!) : tb;
+        considerStyle(baseStyle, null, null);
+      }
       for (final d in defs) {
         scan(d.body, d.subst, d.owners, Set<X>.identity());
       }
+      for (final ad in _emitter._animWidgetDefs) {
+        scan(ad.builderBody, null, null, Set<X>.identity());
+      }
+      for (final (_, rec) in _emitter._toneDecls) {
+        scan(rec, null, null, Set<X>.identity());
+      }
+      for (final d in _emitter._dataDecls) {
+        for (final item in d.items) {
+          scan(item, null, null, Set<X>.identity());
+        }
+      }
     } finally {
       ScreenVars.inStylesFile = prevInStyles;
+      Pick.activeMinWidth = prevMinW;
+      Pick.activeMaxWidth = prevMaxW;
       _emitter.tokens.used
         ..clear()
         ..addAll(prevTokens);
+      sv.usedConst
+        ..clear()
+        ..addAll(prevSvConst);
+      sv.usedThemed
+        ..clear()
+        ..addAll(prevSvThemed);
+      sv.usedSharedClasses
+        ..clear()
+        ..addAll(prevSvShared);
+      if (sv.shared != null && prevSharedConst != null && prevSharedThemed != null) {
+        sv.shared!.usedConst
+          ..clear()
+          ..addAll(prevSharedConst);
+        sv.shared!.usedThemed
+          ..clear()
+          ..addAll(prevSharedThemed);
+      }
     }
     for (final e in counts.entries) {
       if (e.value >= 3 && (e.key.contains(',') || e.key.contains('BorderRadius') || e.value >= 5)) {
@@ -769,6 +888,9 @@ class _StyleSheet {
         RegExp(r'\b_(?:svg|img)\d+\b').hasMatch(expr)) {
       return false;
     }
+    for (final flat in _emitter.screenVars.flatConstNames) {
+      if (RegExp('(?<![.\\w])${RegExp.escape(flat)}\\b(?!\\s*:)').hasMatch(expr)) return false;
+    }
     for (final local in [
       ..._constByCode.values,
       ..._timingAliases.values,
@@ -776,7 +898,7 @@ class _StyleSheet {
         if (!_sharedSvgLocalKeys.contains(e.key)) e.value,
       ..._imgAliases.values,
     ]) {
-      if (RegExp('\\b${RegExp.escape(local)}\\b').hasMatch(expr)) return false;
+      if (RegExp('(?<![.\\w])${RegExp.escape(local)}\\b(?!\\s*:)').hasMatch(expr)) return false;
     }
     return true;
   }
@@ -790,10 +912,17 @@ class _StyleSheet {
     X val, {
     String? explicitType,
     Map<String, String>? renames,
+    bool skipSingleUseShort = false,
   }) {
     final prevUsed = Set<String>.from(_emitter.tokens.used);
     final prevOwners = X.owners;
     final prevRenames = X.renames;
+    final sv = _emitter.screenVars;
+    final prevSvConst = Set<String>.from(sv.usedConst);
+    final prevSvThemed = Set<String>.from(sv.usedThemed);
+    final prevSvShared = Set<String>.from(sv.usedSharedClasses);
+    final prevSharedConst = sv.shared == null ? null : Set<String>.from(sv.shared!.usedConst);
+    final prevSharedThemed = sv.shared == null ? null : Set<String>.from(sv.shared!.usedThemed);
     _emitter.tokens.used.clear();
     X.owners = null;
     X.renames = renames;
@@ -808,6 +937,26 @@ class _StyleSheet {
       ..clear()
       ..addAll(prevUsed);
 
+    void restoreSvUsed() {
+      sv.usedConst
+        ..clear()
+        ..addAll(prevSvConst);
+      sv.usedThemed
+        ..clear()
+        ..addAll(prevSvThemed);
+      sv.usedSharedClasses
+        ..clear()
+        ..addAll(prevSvShared);
+      if (sv.shared != null && prevSharedConst != null && prevSharedThemed != null) {
+        sv.shared!.usedConst
+          ..clear()
+          ..addAll(prevSharedConst);
+        sv.shared!.usedThemed
+          ..clear()
+          ..addAll(prevSharedThemed);
+      }
+    }
+
     final key = '${explicitType ?? ''}|$rendered';
     final shared = sharedStyles;
     if (shared != null) {
@@ -820,14 +969,30 @@ class _StyleSheet {
             shared.recordConst(sid, key, rendered, explicitType, suggested, localTokens);
           }
         }
-        if (sharedOnly) return null;
+        if (sharedOnly) {
+          restoreSvUsed();
+          return null;
+        }
       } else if (shared.promotedConst(key) case final sharedName?) {
+        restoreSvUsed();
         _usedSharedStyles.add(sharedName);
         return sharedName;
       } else if (sharedOnly) {
+        restoreSvUsed();
         return null;
       }
     } else if (sharedOnly) {
+      restoreSvUsed();
+      return null;
+    }
+    if (skipSingleUseShort &&
+        !_emitter.options.referenceOnly &&
+        !_constByCode.containsKey(key) &&
+        explicitType == null &&
+        (kind == 'textStyle' || kind == 'decoration') &&
+        (_constStyleCounts[rendered] ?? 2) <= 1 &&
+        _isShortInlineConst(val, rendered)) {
+      restoreSvUsed();
       return null;
     }
     usedTokens.addAll(localTokens);
@@ -847,7 +1012,8 @@ class _StyleSheet {
   /// function `<returnType> <name>(BuildContext context[, String owner...])` in
   /// `<screen>_styles.dart` (or `shared_styles.dart` when [sharedOnly] is true)
   /// and returns its identifier (without `styles.`), or null when [sharedOnly]
-  /// declines hoisting.
+  /// declines hoisting (or when [skipSingleUseArrow] keeps a single-use pure
+  /// width-only arrow expression inline).
   String? _hoistFn(
     String kind,
     String ctx,
@@ -856,10 +1022,17 @@ class _StyleSheet {
     List<String> ownerParams = const [],
     Map<String, String>? owners,
     Map<String, String>? renames,
+    bool skipSingleUseArrow = false,
   }) {
     final prevUsed = Set<String>.from(_emitter.tokens.used);
     final prevOwners = X.owners;
     final prevRenames = X.renames;
+    final sv = _emitter.screenVars;
+    final prevSvConst = Set<String>.from(sv.usedConst);
+    final prevSvThemed = Set<String>.from(sv.usedThemed);
+    final prevSvShared = Set<String>.from(sv.usedSharedClasses);
+    final prevSharedConst = sv.shared == null ? null : Set<String>.from(sv.shared!.usedConst);
+    final prevSharedThemed = sv.shared == null ? null : Set<String>.from(sv.shared!.usedThemed);
     _emitter.tokens.used.clear();
     final formalOwners = <String>[
       for (var i = 0; i < ownerParams.length; i++) i == 0 ? 'owner' : 'owner${_alphaSuffix(i)}',
@@ -889,6 +1062,26 @@ class _StyleSheet {
     _emitter.tokens.used
       ..clear()
       ..addAll(prevUsed);
+
+    void restoreSvUsed() {
+      sv.usedConst
+        ..clear()
+        ..addAll(prevSvConst);
+      sv.usedThemed
+        ..clear()
+        ..addAll(prevSvThemed);
+      sv.usedSharedClasses
+        ..clear()
+        ..addAll(prevSvShared);
+      if (sv.shared != null && prevSharedConst != null && prevSharedThemed != null) {
+        sv.shared!.usedConst
+          ..clear()
+          ..addAll(prevSharedConst);
+        sv.shared!.usedThemed
+          ..clear()
+          ..addAll(prevSharedThemed);
+      }
+    }
 
     final sigParams = [
       'BuildContext context',
@@ -920,14 +1113,34 @@ class _StyleSheet {
             );
           }
         }
-        if (sharedOnly) return null;
+        if (sharedOnly) {
+          restoreSvUsed();
+          return null;
+        }
       } else if (shared.promotedFn(key) case final sharedName?) {
+        restoreSvUsed();
         _usedSharedStyles.add(sharedName);
         return sharedName;
       } else if (sharedOnly) {
+        restoreSvUsed();
         return null;
       }
     } else if (sharedOnly) {
+      restoreSvUsed();
+      return null;
+    }
+    if (skipSingleUseArrow &&
+        !_emitter.options.referenceOnly &&
+        ownerParams.isEmpty &&
+        locals.isEmpty &&
+        !_fnByKey.containsKey(key) &&
+        (kind == 'textStyle' || kind == 'decoration') &&
+        val is Call &&
+        (val.name == 'TextStyle' || val.name == 'BoxDecoration') &&
+        body.length <= 160 &&
+        !_nonInlineArrowStyleRx.hasMatch(raw) &&
+        (_fnStyleCounts[body] ?? 2) <= 1) {
+      restoreSvUsed();
       return null;
     }
     usedTokens.addAll(localTokens);
@@ -1564,7 +1777,14 @@ class _StyleSheet {
       );
       if (_isTrivialStyle(inner) || !inner.k) return null;
       final explicitType = kind == 'motion' ? '<String, Timing>' : null;
-      final name = _hoistConst(kind, ctx, inner, explicitType: explicitType, renames: renames);
+      final name = _hoistConst(
+        kind,
+        ctx,
+        inner,
+        explicitType: explicitType,
+        renames: renames,
+        skipSingleUseShort: true,
+      );
       if (name == null) return null;
       return Lit('styles.$name', k: true);
     }
@@ -1576,7 +1796,7 @@ class _StyleSheet {
     final inner = rewrite(collapsed, ctx: ctx, subst: subst, owners: owners, renames: renames, insideStyles: true);
     if (_isTrivialStyle(inner)) return null;
     if (ownerParams.isEmpty && inner.k) {
-      final name = _hoistConst(kind, ctx, inner, renames: renames);
+      final name = _hoistConst(kind, ctx, inner, renames: renames, skipSingleUseShort: true);
       if (name == null) return null;
       return Lit('styles.$name', k: true);
     }
@@ -1585,8 +1805,22 @@ class _StyleSheet {
       type = 'BoxDecoration';
     }
     if (hasNull) type = '$type?';
-    final name = _hoistFn(kind, ctx, inner, type, ownerParams: ownerParams, owners: owners, renames: renames);
-    if (name == null) return null;
+    final name = _hoistFn(
+      kind,
+      ctx,
+      inner,
+      type,
+      ownerParams: ownerParams,
+      owners: owners,
+      renames: renames,
+      skipSingleUseArrow: true,
+    );
+    if (name == null) {
+      if (!sharedOnly && !_emitter.options.referenceOnly && ownerParams.isEmpty && !identical(collapsed, val)) {
+        return rewrite(collapsed, ctx: ctx, subst: subst, owners: owners, renames: renames, insideStyles: false);
+      }
+      return null;
+    }
     final callArgs = ['context', ...ownerParams].join(', ');
     return Lit('styles.$name($callArgs)', k: false);
   }
@@ -1877,17 +2111,168 @@ class _StyleSheet {
     r'\b(?:context|colors|AppColors|CssStates|width|height|size|owner|base64Decode|defaultTargetPlatform|kIsWeb)\b|\bmath\.|\?',
   );
 
+  /// Factors a repeated fluid `fontSize` expression inside a block-bodied
+  /// `TextStyle` function (e.g. `fontSize: (width >= 741 ? math.min(...) : ...)`,
+  /// `letterSpacing: (width >= 741 ? (math.min(...) * -0.059) : (... * -0.059))`)
+  /// into a shared `final fs = ...;` local with exact IEEE-754 identity.
+  static String _factorFluidFontSizeLocal(String decl) {
+    final blockRx = RegExp(
+      r'^TextStyle\s+([A-Za-z_]\w*)\(BuildContext context\)\s*\{\n((?:  final [^\n]+\n)+)  return TextStyle\(([\s\S]+)\);\n\}$',
+    );
+    final m = blockRx.firstMatch(decl.trim());
+    if (m == null) return decl;
+    final fnName = m[1]!;
+    final localsBlock = m[2]!;
+    final args = _splitNamedArgs(m[3]!);
+    if (args == null || args.length < 2) return decl;
+    if (RegExp(r'\bfs\b').hasMatch(decl)) return decl;
+
+    int fsIdx = -1;
+    for (var i = 0; i < args.length; i++) {
+      if (args[i].$1 == 'fontSize') {
+        fsIdx = i;
+        break;
+      }
+    }
+    if (fsIdx < 0) return decl;
+    final fsExpr = args[fsIdx].$2.trim();
+    if (fsExpr.length < 18 || !fsExpr.contains('width')) return decl;
+
+    // Optional ternary decomposition `(cond ? e1 : e2)` for `fsExpr`.
+    (String cond, String e1, String e2)? splitTernary(String expr) {
+      var s = expr.trim();
+      if (s.startsWith('(') && s.endsWith(')')) {
+        // Verify outer parens actually match each other.
+        var depth = 0;
+        var matchesOuter = true;
+        for (var i = 0; i < s.length; i++) {
+          final cu = s.codeUnitAt(i);
+          if (cu == 0x28) {
+            depth++;
+          } else if (cu == 0x29) {
+            depth--;
+            if (depth == 0 && i < s.length - 1) {
+              matchesOuter = false;
+              break;
+            }
+          }
+        }
+        if (matchesOuter) s = s.substring(1, s.length - 1).trim();
+      }
+      var depth = 0;
+      var qPos = -1;
+      var cPos = -1;
+      for (var i = 0; i < s.length; i++) {
+        final cu = s.codeUnitAt(i);
+        if (cu == 0x28 || cu == 0x5B || cu == 0x7B) {
+          depth++;
+        } else if (cu == 0x29 || cu == 0x5D || cu == 0x7D) {
+          depth--;
+        } else if (depth == 0) {
+          if (cu == 0x3F && qPos < 0) {
+            qPos = i;
+          } else if (cu == 0x3A && qPos >= 0 && cPos < 0) {
+            cPos = i;
+            break;
+          }
+        }
+      }
+      if (qPos < 0 || cPos < 0) return null;
+      return (s.substring(0, qPos).trim(), s.substring(qPos + 1, cPos).trim(), s.substring(cPos + 1).trim());
+    }
+
+    String? extractMulFactor(String expr, String target) {
+      var s = expr.trim();
+      while (s.startsWith('(') && s.endsWith(')')) {
+        var depth = 0;
+        var outer = true;
+        for (var i = 0; i < s.length; i++) {
+          final cu = s.codeUnitAt(i);
+          if (cu == 0x28) {
+            depth++;
+          } else if (cu == 0x29) {
+            depth--;
+            if (depth == 0 && i < s.length - 1) {
+              outer = false;
+              break;
+            }
+          }
+        }
+        if (!outer) break;
+        s = s.substring(1, s.length - 1).trim();
+      }
+      final prefix = '$target * ';
+      if (s.startsWith(prefix)) {
+        final rest = s.substring(prefix.length).trim();
+        if (RegExp(r'^-?(?:\d+\.\d+|\d+)$').hasMatch(rest)) return rest;
+      }
+      final parenPrefix = '($target) * ';
+      if (s.startsWith(parenPrefix)) {
+        final rest = s.substring(parenPrefix.length).trim();
+        if (RegExp(r'^-?(?:\d+\.\d+|\d+)$').hasMatch(rest)) return rest;
+      }
+      return null;
+    }
+
+    final fsTern = splitTernary(fsExpr);
+    var changed = false;
+    final newArgs = <(String, String)>[];
+    for (var i = 0; i < args.length; i++) {
+      final (k, v) = args[i];
+      if (i == fsIdx) {
+        newArgs.add((k, 'fs'));
+        continue;
+      }
+      if (k == 'letterSpacing' || k == 'wordSpacing') {
+        final directK = extractMulFactor(v, fsExpr);
+        if (directK != null) {
+          newArgs.add((k, 'fs * $directK'));
+          changed = true;
+          continue;
+        }
+        if (fsTern != null) {
+          final vTern = splitTernary(v);
+          if (vTern != null && vTern.$1 == fsTern.$1) {
+            final k1 = extractMulFactor(vTern.$2, fsTern.$2);
+            final k2 = extractMulFactor(vTern.$3, fsTern.$3);
+            if (k1 != null && k2 != null) {
+              newArgs.add((k, k1 == k2 ? 'fs * $k1' : '(${fsTern.$1} ? fs * $k1 : fs * $k2)'));
+              changed = true;
+              continue;
+            }
+          }
+        }
+      }
+      newArgs.add((k, v));
+    }
+    if (!changed) return decl;
+    final argsCode = [for (final (k, v) in newArgs) '$k: $v'].join(', ');
+    return 'TextStyle $fnName(BuildContext context) {\n$localsBlock  final fs = $fsExpr;\n  return TextStyle($argsCode);\n}';
+  }
+
+  static bool _isProvablyNonNullStyleExpr(String v) {
+    final s = v.trim();
+    if (s.isEmpty || s == 'null' || s.contains('?') || RegExp(r'\bnull\b').hasMatch(s)) return false;
+    if (s.startsWith('const Color(') || s.startsWith('Color(')) return true;
+    if ((s.startsWith("'") && s.endsWith("'")) || (s.startsWith('"') && s.endsWith('"'))) return true;
+    if (RegExp(r'^(?:FontWeight)?\.w[1-9]00$').hasMatch(s)) return true;
+    if (RegExp(r'^[A-Za-z_]\w*(?:\.[A-Za-z_]\w*)?$').hasMatch(s)) return true;
+    return false;
+  }
+
   /// Factors shared invariant `TextStyle` / `BoxDecoration` base properties
   /// across `fnDecls` (and matching existing `constDecls`) into idiomatic
-  /// `<base>.copyWith(...)` expressions. Base declarations only include
-  /// strictly invariant non-color properties, so `.copyWith(...)` is 100%
-  /// semantically identical even when a varying expression evaluates to `null`.
+  /// `<base>.copyWith(...)` expressions — covering BOTH arrow-bodied functions
+  /// and block-bodied responsive `TextStyle` functions. Base declarations only
+  /// include strictly invariant or shared core properties so `.copyWith(...)`
+  /// is 100% semantically identical even when a varying expression is `null`.
   static (List<String> baseDecls, List<String> fnDecls) _factorStyleCopyWith(
     List<String> constDecls,
     List<String> fnDecls,
     Set<String> taken,
   ) {
     if (fnDecls.isEmpty) return (const [], fnDecls);
+    final preFns = [for (final d in fnDecls) _factorFluidFontSizeLocal(d)];
     const varyingColorKeys = {'color', 'backgroundColor', 'decorationColor'};
     final fnHeadRx = RegExp(
       r'^(TextStyle|BoxDecoration|Decoration)\s+([A-Za-z_]\w*)\(BuildContext context\)\s*=>\s*(TextStyle|BoxDecoration)\(([\s\S]+)\);$',
@@ -1924,8 +2309,8 @@ class _StyleSheet {
         >{};
     final groups = <String, List<int>>{};
 
-    for (var i = 0; i < fnDecls.length; i++) {
-      final m = fnHeadRx.firstMatch(fnDecls[i].trim());
+    for (var i = 0; i < preFns.length; i++) {
+      final m = fnHeadRx.firstMatch(preFns[i].trim());
       if (m == null) continue;
       final retType = m[1]!;
       final fnName = m[2]!;
@@ -1953,8 +2338,6 @@ class _StyleSheet {
       groups.putIfAbsent(sig, () => []).add(i);
     }
 
-    if (groups.isEmpty) return (const [], fnDecls);
-
     final baseDecls = <String>[];
     final baseNameBySig = <String, String>{};
     final localTaken = {...taken};
@@ -1979,15 +2362,138 @@ class _StyleSheet {
       baseDecls.add('const $baseName = ${first.ctor}(${first.invCode});');
     }
 
-    if (baseNameBySig.isEmpty) return (const [], fnDecls);
     final outFns = [
-      for (var i = 0; i < fnDecls.length; i++)
+      for (var i = 0; i < preFns.length; i++)
         if (parsed[i] case final p? when baseNameBySig.containsKey(p.sig))
           '${p.retType} ${p.fnName}(BuildContext context) => ${baseNameBySig[p.sig]!}.copyWith(${p.varyCode});'
         else
-          fnDecls[i],
+          preFns[i],
     ];
-    return (baseDecls, outFns);
+
+    // Pass 2: Factor block-bodied responsive `TextStyle` functions sharing
+    // identical locals + core responsive properties (differing only by
+    // color/fontFamily/fontWeight) via `baseFn(context).copyWith(...)`.
+    const blockOverrideKeys = {'color', 'backgroundColor', 'decorationColor', 'fontFamily', 'fontWeight'};
+    final blockTsRx = RegExp(
+      r'^TextStyle\s+([A-Za-z_]\w*)\(BuildContext context\)\s*\{\n((?:  final [^\n]+\n)+)  return TextStyle\(([\s\S]+)\);\n\}$',
+    );
+    final blockParsed =
+        <
+          int,
+          ({
+            String fnName,
+            String localsBlock,
+            String coreCode,
+            Map<String, String> overrides,
+          })
+        >{};
+    final blockGroups = <String, List<int>>{};
+    for (var i = 0; i < outFns.length; i++) {
+      final m = blockTsRx.firstMatch(outFns[i].trim());
+      if (m == null) continue;
+      final fnName = m[1]!;
+      final localsBlock = m[2]!;
+      final args = _splitNamedArgs(m[3]!);
+      if (args == null || args.length < 3) continue;
+      final declaredLocals = <String>{
+        for (final lm in RegExp(r'\bfinal\s+(?:[A-Za-z_][\w<>?]*\s+)?([A-Za-z_]\w*)\s*=').allMatches(localsBlock))
+          lm[1]!,
+      };
+      final core = <(String, String)>[];
+      final overrides = <String, String>{};
+      for (final (k, v) in args) {
+        final usesLocal = declaredLocals.any((id) => RegExp('\\b${RegExp.escape(id)}\\b').hasMatch(v));
+        if (blockOverrideKeys.contains(k) && !usesLocal) {
+          overrides[k] = v;
+        } else {
+          core.add((k, v));
+        }
+      }
+      if (core.length < 2) continue;
+      final coreCode = [for (final (k, v) in core) '$k: $v'].join(', ');
+      if (coreCode.length < 55) continue;
+      final sig = '$localsBlock|$coreCode';
+      blockParsed[i] = (fnName: fnName, localsBlock: localsBlock, coreCode: coreCode, overrides: overrides);
+      blockGroups.putIfAbsent(sig, () => []).add(i);
+    }
+
+    final extraBaseFns = <String>[];
+    for (final indices in blockGroups.values) {
+      if (indices.length < 2) continue;
+      final members = [for (final idx in indices) (idx, blockParsed[idx]!)];
+      // Can an existing member serve as the exact base (its overrides are a
+      // subset of every sibling, and any differing key it carries is provably
+      // non-null in every overriding sibling)?
+      (int, ({String fnName, String localsBlock, String coreCode, Map<String, String> overrides}))? directBase;
+      for (final cand in members) {
+        var ok = true;
+        for (final other in members) {
+          if (other.$1 == cand.$1) continue;
+          for (final e in cand.$2.overrides.entries) {
+            final ov = other.$2.overrides[e.key];
+            if (ov == null) {
+              // copyWith cannot reset a non-null base property back to null.
+              ok = false;
+              break;
+            }
+            if (ov != e.value && !_isProvablyNonNullStyleExpr(ov)) {
+              ok = false;
+              break;
+            }
+          }
+          if (!ok) break;
+        }
+        if (ok && (directBase == null || cand.$2.overrides.length < directBase.$2.overrides.length)) {
+          directBase = cand;
+        }
+      }
+
+      String baseFnName;
+      Map<String, String> baseOverrides;
+      if (directBase != null) {
+        baseFnName = directBase.$2.fnName;
+        baseOverrides = directBase.$2.overrides;
+      } else {
+        // Synthesize a private base function holding core + any override key
+        // identical across every member of the group (omitting all varying keys).
+        final first = members.first.$2;
+        baseOverrides = <String, String>{};
+        for (final e in first.overrides.entries) {
+          if (members.every((m) => m.$2.overrides[e.key] == e.value)) {
+            baseOverrides[e.key] = e.value;
+          }
+        }
+        baseFnName = claimPrivateBase(first.fnName);
+        final allBaseArgs = [
+          for (final e in baseOverrides.entries) '${e.key}: ${e.value}',
+          first.coreCode,
+        ].join(', ');
+        extraBaseFns.add(
+          'TextStyle $baseFnName(BuildContext context) {\n${first.localsBlock}  return TextStyle($allBaseArgs);\n}',
+        );
+      }
+
+      for (final (idx, m) in members) {
+        if (directBase != null && idx == directBase.$1) continue;
+        final diff = [
+          for (final e in m.overrides.entries)
+            if (baseOverrides[e.key] != e.value) '${e.key}: ${e.value}',
+        ];
+        if (diff.isEmpty) {
+          outFns[idx] = 'TextStyle ${m.fnName}(BuildContext context) => $baseFnName(context);';
+        } else {
+          final diffCode = diff.join(', ');
+          if (!RegExp(r'\b(?:width|height|size|fs)\b').hasMatch(diffCode)) {
+            outFns[idx] = 'TextStyle ${m.fnName}(BuildContext context) => $baseFnName(context).copyWith($diffCode);';
+          } else {
+            outFns[idx] =
+                'TextStyle ${m.fnName}(BuildContext context) {\n${m.localsBlock}  return $baseFnName(context).copyWith($diffCode);\n}';
+          }
+        }
+      }
+    }
+
+    return (baseDecls, [...extraBaseFns, ...outFns]);
   }
 
   /// Splits [markup] into alternating static chunks and quoted XML attribute
@@ -2877,9 +3383,10 @@ class _StyleSheet {
                 if (ints[i] != a + (i % p) * dm) okM = false;
               }
               if (okM) {
-                colExpr[c] = fmtModDiv(a, p, dm, '%', idxVar);
-                colEval[c] = (i) => '${a + (i % p) * dm}';
-                if (kind == 3) colEvalDbl[c] = (i) => (a + (i % p) * dm).toDouble();
+                final period = p;
+                colExpr[c] = fmtModDiv(a, period, dm, '%', idxVar);
+                colEval[c] = (i) => '${a + (i % period) * dm}';
+                if (kind == 3) colEvalDbl[c] = (i) => (a + (i % period) * dm).toDouble();
                 colUsesIdx[c] = true;
                 matchedPeriodic = true;
                 break;
@@ -2893,9 +3400,10 @@ class _StyleSheet {
                 if (ints[i] != a + (i ~/ p) * dd) okD = false;
               }
               if (okD) {
-                colExpr[c] = fmtModDiv(a, p, dd, '~/', idxVar);
-                colEval[c] = (i) => '${a + (i ~/ p) * dd}';
-                if (kind == 3) colEvalDbl[c] = (i) => (a + (i ~/ p) * dd).toDouble();
+                final period = p;
+                colExpr[c] = fmtModDiv(a, period, dd, '~/', idxVar);
+                colEval[c] = (i) => '${a + (i ~/ period) * dd}';
+                if (kind == 3) colEvalDbl[c] = (i) => (a + (i ~/ period) * dd).toDouble();
                 colUsesIdx[c] = true;
                 matchedPeriodic = true;
                 break;

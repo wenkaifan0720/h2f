@@ -52,6 +52,7 @@ const Map<String, Map<String, String>> argDefaults = {
     'grow': '0',
     'shrink': '1',
     'margin': 'EdgeInsets.zero',
+    'marginShare': 'EdgeInsets.zero',
     'autoMargin': 'AutoEdges.none',
     'frame': 'EdgeInsets.zero',
     'frameFraction': 'EdgeInsets.zero',

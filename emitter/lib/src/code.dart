@@ -558,6 +558,70 @@ class Pick extends X {
       }
     }
 
+    if (active.length == 2) {
+      final a0 = renderArm(active[0].$1, active[0].$2, active[0].$3);
+      final a1 = renderArm(active[1].$1, active[1].$2, active[1].$3);
+      final bp = tokens.breakpoint(active[1].$1);
+      if (a0 == 'false' && a1 == 'true') return '($viewportWidth >= $bp)';
+      if (a0 == 'true' && a1 == 'false') return '($viewportWidth < $bp)';
+      return '($viewportWidth >= $bp ? $a1 : $a0)';
+    }
+
+    // When 3+ active bands take only 2 distinct rendered values (e.g.
+    // alternating `A, B, A, B` or `A, B, A`), emit a single boolean interval
+    // predicate `((w >= b1 && w < b2) || w >= b3 ? A : B)` (or bare `(cond)`
+    // for `bool` arms) whenever shorter than `.bp(...)` / nested ternaries.
+    final renderedArms = [for (final (lo, hi, v) in active) renderArm(lo, hi, v)];
+    String? compactTwoVal;
+    final distinctVals = renderedArms.toSet().toList();
+    if (distinctVals.length == 2) {
+      String intervalCond(String target) {
+        final clauses = <String>[];
+        var idx = 0;
+        while (idx < active.length) {
+          if (renderedArms[idx] != target) {
+            idx++;
+            continue;
+          }
+          var end = idx;
+          while (end + 1 < active.length && renderedArms[end + 1] == target) {
+            end++;
+          }
+          final hasLow = idx > 0;
+          final hasHigh = end + 1 < active.length;
+          if (hasLow && hasHigh) {
+            clauses.add(
+              '($viewportWidth >= ${tokens.breakpoint(active[idx].$1)} && $viewportWidth < ${tokens.breakpoint(active[end + 1].$1)})',
+            );
+          } else if (hasLow) {
+            clauses.add('$viewportWidth >= ${tokens.breakpoint(active[idx].$1)}');
+          } else if (hasHigh) {
+            clauses.add('$viewportWidth < ${tokens.breakpoint(active[end + 1].$1)}');
+          }
+          idx = end + 1;
+        }
+        if (clauses.length == 1 && clauses.single.startsWith('(') && clauses.single.endsWith(')')) {
+          return clauses.single.substring(1, clauses.single.length - 1);
+        }
+        return clauses.join(' || ');
+      }
+
+      final v0 = distinctVals[0], v1 = distinctVals[1];
+      if (v0 == 'true' && v1 == 'false') {
+        compactTwoVal = '(${intervalCond('true')})';
+      } else if (v0 == 'false' && v1 == 'true') {
+        compactTwoVal = '(${intervalCond('true')})';
+      } else {
+        final c0 = intervalCond(v0);
+        final c1 = intervalCond(v1);
+        final opt0 = '($c0 ? $v0 : $v1)';
+        final opt1 = '($c1 ? $v1 : $v0)';
+        compactTwoVal = opt0.length <= opt1.length ? opt0 : opt1;
+      }
+    }
+
+    int hoistedLen(String s) => s.replaceAll(viewportWidth, 'width').length;
+
     if (active.length >= 3 && active.every((a) => _isBpValue(a.$3) && !_isNullExpr(a.$3))) {
       final base = renderArm(active.first.$1, active.first.$2, active.first.$3, armConst: false);
       final vals = [
@@ -568,23 +632,22 @@ class Pick extends X {
       final hasFloat = allNum && allRendered.any((s) => s.contains('.'));
       final typeArg = (hasFloat || (allNum && expectedType == 'double')) ? '<double>' : '';
       final entries = [for (final (lo, s) in vals) '${tokens.breakpoint(lo)}: $s'];
-      return '$viewportWidth.bp$typeArg($base, const {${entries.join(', ')}})';
+      final bpOut = '$viewportWidth.bp$typeArg($base, const {${entries.join(', ')}})';
+      if (compactTwoVal != null && hoistedLen(compactTwoVal) < hoistedLen(bpOut)) {
+        return compactTwoVal;
+      }
+      return bpOut;
     }
 
-    if (active.length == 2) {
-      final a0 = renderArm(active[0].$1, active[0].$2, active[0].$3);
-      final a1 = renderArm(active[1].$1, active[1].$2, active[1].$3);
-      final bp = tokens.breakpoint(active[1].$1);
-      if (a0 == 'false' && a1 == 'true') return '($viewportWidth >= $bp)';
-      if (a0 == 'true' && a1 == 'false') return '($viewportWidth < $bp)';
-      return '($viewportWidth >= $bp ? $a1 : $a0)';
+    var out = renderedArms.first;
+    for (var i = 1; i < active.length; i++) {
+      out = '$viewportWidth >= ${tokens.breakpoint(active[i].$1)} ? ${renderedArms[i]} : $out';
     }
-
-    var out = renderArm(active.first.$1, active.first.$2, active.first.$3);
-    for (final (lo, hi, v) in active.skip(1)) {
-      out = '$viewportWidth >= ${tokens.breakpoint(lo)} ? ${renderArm(lo, hi, v)} : $out';
+    final ternaryOut = '($out)';
+    if (compactTwoVal != null && hoistedLen(compactTwoVal) < hoistedLen(ternaryOut)) {
+      return compactTwoVal;
     }
-    return '($out)';
+    return ternaryOut;
   }
 }
 
@@ -1237,6 +1300,12 @@ class ScreenVars {
   /// Whether the current render pass splits styles into `<screen>_styles.dart`.
   bool emitInStyles = false;
 
+  /// Whether screen-local `const` tokens are emitted as flat top-level `const`
+  /// declarations inside `<screen>_styles.dart` (collision-checked against
+  /// `_StyleSheet._taken`) instead of `abstract final class ${screenClass}Tokens`.
+  bool flatConstInStyles = false;
+  final Map<String, String> _flatConstNames = {};
+
   /// CSS custom property keys referenced in the current render pass.
   final Set<String> usedConst = {};
   final Set<String> usedThemed = {};
@@ -1251,12 +1320,49 @@ class ScreenVars {
   String get tokensClass => isAppShared ? 'AppTokens' : (emitInStyles ? '${screenClass}Tokens' : '_Tokens');
   String get colorsClass => isAppShared ? 'AppColors' : (emitInStyles ? '${screenClass}Colors' : '_Colors');
 
+  Iterable<String> get flatConstNames => _flatConstNames.values;
+
+  String flatConstNameOf(String cssVar) =>
+      _flatConstNames[cssVar] ?? constColors[cssVar]?.field ?? constLengths[cssVar]!.field;
+
+  /// Reserves collision-free top-level `const` names in [taken] for all
+  /// screen-local `constColors` and `constLengths` so `<screen>_styles.dart`
+  /// emits compact top-level constants (`colorSlate200` / `styles.colorSlate200`)
+  /// instead of `Dev...Tokens.colorSlate200`.
+  void bindStylesNamespace(Set<String> taken) {
+    flatConstInStyles = true;
+    _flatConstNames.clear();
+    String claimFlat(String base) {
+      var cand = base;
+      if (RegExp(r'^c[0-9a-f]{6,8}$').hasMatch(cand) ||
+          RegExp(r'^(?:insets|textStyle|decoration|bp)\d+$').hasMatch(cand)) {
+        cand = '${cand}Token';
+      }
+      if (taken.add(cand)) return cand;
+      final suffixed = '${cand}Token';
+      if (taken.add(suffixed)) return suffixed;
+      for (var n = 2; ; n++) {
+        final next = '${cand}Token$n';
+        if (taken.add(next)) return next;
+      }
+    }
+
+    for (final e in constColors.entries) {
+      _flatConstNames[e.key] = claimFlat(e.value.field);
+    }
+    for (final e in constLengths.entries) {
+      _flatConstNames[e.key] = claimFlat(e.value.field);
+    }
+  }
+
   bool get hasUsed => usedConst.isNotEmpty || usedThemed.isNotEmpty;
 
   void resetUsed() {
     usedConst.clear();
     usedThemed.clear();
     usedSharedClasses.clear();
+    flatConstInStyles = false;
+    _flatConstNames.clear();
   }
 
   String referConst(String cssVar, {required bool inStyles}) {
@@ -1278,6 +1384,10 @@ class ScreenVars {
       }
     }
     usedConst.add(cssVar);
+    if (emitInStyles && flatConstInStyles) {
+      final name = flatConstNameOf(cssVar);
+      return inStyles ? name : 'styles.$name';
+    }
     final field = constColors[cssVar]?.field ?? constLengths[cssVar]!.field;
     final prefix = emitInStyles && !inStyles ? 'styles.' : '';
     return '$prefix$tokensClass.$field';
@@ -1305,17 +1415,30 @@ class ScreenVars {
   List<String> declarations() {
     final out = <String>[];
     if (usedConst.isNotEmpty) {
-      final fields = <String>[];
-      for (final e in constColors.entries) {
-        if (!usedConst.contains(e.key)) continue;
-        fields.add('  static const ${e.value.field} = ${_colorLit(e.value.argb)};');
-      }
-      for (final e in constLengths.entries) {
-        if (!usedConst.contains(e.key)) continue;
-        fields.add('  static const double ${e.value.field} = ${fmt(e.value.px)};');
-      }
-      if (fields.isNotEmpty) {
-        out.add(['abstract final class $tokensClass {', ...fields, '}'].join('\n'));
+      if (emitInStyles && flatConstInStyles) {
+        final lines = <String>[];
+        for (final e in constColors.entries) {
+          if (!usedConst.contains(e.key)) continue;
+          lines.add('const ${flatConstNameOf(e.key)} = ${_colorLit(e.value.argb)};');
+        }
+        for (final e in constLengths.entries) {
+          if (!usedConst.contains(e.key)) continue;
+          lines.add('const double ${flatConstNameOf(e.key)} = ${fmt(e.value.px)};');
+        }
+        if (lines.isNotEmpty) out.add(lines.join('\n'));
+      } else {
+        final fields = <String>[];
+        for (final e in constColors.entries) {
+          if (!usedConst.contains(e.key)) continue;
+          fields.add('  static const ${e.value.field} = ${_colorLit(e.value.argb)};');
+        }
+        for (final e in constLengths.entries) {
+          if (!usedConst.contains(e.key)) continue;
+          fields.add('  static const double ${e.value.field} = ${fmt(e.value.px)};');
+        }
+        if (fields.isNotEmpty) {
+          out.add(['abstract final class $tokensClass {', ...fields, '}'].join('\n'));
+        }
       }
     }
     if (usedThemed.isNotEmpty) {

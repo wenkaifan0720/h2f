@@ -318,7 +318,38 @@ extension _Positioned on Emitter {
     } else if (t == null) {
       ay = 1;
     }
-    final tightW = (l != null && r != null && !centre) || (w?.isPx ?? false) || hasDynamicW || ratioW != null;
+    // `left: 0; right: auto; width: 100%` (including LTR static `l == 0`,
+    // zero margins, no min/max/frame clamp) fills the containing block
+    // horizontally via `Positioned(left: 0, right: 0)` without needing a
+    // `LayoutBuilder` + inner `Stack` wrapper.
+    final mlLen = parseLen(a['margin-left']);
+    final mrLen = parseLen(a['margin-right']);
+    final directFullWidth =
+        !options.referenceOnly &&
+        !_rtl(cb) &&
+        !centre &&
+        centeredLeft == null &&
+        centeredRight == null &&
+        boundedWidth == null &&
+        ratioW == null &&
+        l == 0 &&
+        !shares.containsKey('left') &&
+        r == null &&
+        !shares.containsKey('right') &&
+        wShare &&
+        w.share == 1 &&
+        w.px == 0 &&
+        !w.viewport &&
+        dynamicWidthExpr == 'box.maxWidth' &&
+        (mlLen == null || (mlLen.isPx && mlLen.px == 0)) &&
+        (mrLen == null || (mrLen.isPx && mrLen.px == 0));
+    if (directFullWidth) {
+      r = 0;
+    }
+    final effHasDynamicW = hasDynamicW && !directFullWidth;
+    final effDynamicWidthExpr = directFullWidth ? null : dynamicWidthExpr;
+    final effDynamicWUsesBox = !directFullWidth && dynamicWUsesBox;
+    final tightW = (l != null && r != null && !centre) || (w?.isPx ?? false) || effHasDynamicW || ratioW != null;
     final tightH = (t != null && b != null && !centre) || (h?.isPx ?? false) || hasDynamicH;
     X child = _box(a, Ctx(Parent.stack, tightW: tightW, tightH: tightH));
     if (alignY != null) {
@@ -354,7 +385,7 @@ extension _Positioned on Emitter {
         boundedWidth != null ||
         boundedHeight != null ||
         shares.isNotEmpty ||
-        hasDynamicW ||
+        effHasDynamicW ||
         hasDynamicH) {
       // A share of the containing block's padding box, which a Stack cannot
       // state: the box's size is read where it is laid out. If every share is 0
@@ -364,7 +395,7 @@ extension _Positioned on Emitter {
           centeredRight != null ||
           boundedWidth != null ||
           boundedHeight != null ||
-          dynamicWUsesBox ||
+          effDynamicWUsesBox ||
           dynamicHUsesBox ||
           ratioW != null;
       X side(String s, double? v) {
@@ -381,14 +412,14 @@ extension _Positioned on Emitter {
         if (l != null && l.keyword == null && l.share != null && !l.viewport) {
           final base = _shareOf(l, of);
           if (rawExpr == base) return _sharePlusX(l.share!, l.px, of);
-          if (l.share != 0 && l.share != 1) {
+          if (l.share != 0) {
             var parens = 0;
             while (parens < rawExpr.length && rawExpr[parens] == '(') {
               parens++;
             }
             final afterBase = parens + base.length;
             if (parens > 0 && rawExpr.startsWith(base, parens) && afterBase < rawExpr.length && rawExpr[afterBase] == ')') {
-              X expr = Call('', pos: [_sharePlusX(l.share!, l.px, of)], ctorConst: false);
+              X expr = Call('', pos: [_sharePlusX(l.share!, l.px, of, exposeOne: true)], ctorConst: false);
               var segStart = afterBase + 1;
               var depth = parens - 1;
               for (var idx = segStart; idx < rawExpr.length && depth > 0; idx++) {
@@ -427,8 +458,8 @@ extension _Positioned on Emitter {
             'width': marginWidth
           else if (boundedWidth != null)
             'width': boundedWidth
-          else if (dynamicWidthExpr != null)
-            'width': shareSizeX(w, dynamicWidthExpr, 'box.maxWidth', isConst: dynamicWConst),
+          else if (effDynamicWidthExpr != null)
+            'width': shareSizeX(w, effDynamicWidthExpr, 'box.maxWidth', isConst: dynamicWConst),
           if (boundedHeight != null)
             'height': boundedHeight
           else if (dynamicHeightExpr != null)
@@ -504,10 +535,10 @@ extension _Positioned on Emitter {
 
   /// Structured [X] form of [_sharePlus] exposing non-trivial scale factors
   /// (`0.92 * box.maxWidth`) as a parameterizable `double` leaf (`Then(Lit(f), ' * ...')`).
-  X _sharePlusX(double f, double px, String of) {
+  X _sharePlusX(double f, double px, String of, {bool exposeOne = false}) {
     if (f == 0) return nx(px);
     final tail = px == 0 ? '' : (px < 0 ? ' - ${fmt(-px)}' : ' + ${fmt(px)}');
-    if (f == 1) return Lit('$of$tail', k: false);
+    if (f == 1 && !exposeOne) return Lit('$of$tail', k: false);
     return Then(nx(f), ' * $of$tail');
   }
 
