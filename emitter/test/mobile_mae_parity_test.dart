@@ -228,6 +228,50 @@ void main() {
       }, id: 'fluid_max_bound');
       final maxCode = (Emitter(unsampledMaxPage, Tokens(), options: const Options(plain: true, states: true))..lower()).render();
       expect(maxCode, contains('fs >= 50 ? (fs * 0.004) : 0.0'));
+
+      // Compound fluid calc(clamp(16px, 4vw, 36px) + 20px) with -0.008em sampled at 36px (-0.288px)
+      // and 44px (-0.352px): inner clamp(16, 36) MUST NOT be mistaken for outer upper bound 36px
+      // (outer range reaches 56px -> -0.448px >= 0.4px -> dx = +0.224px)!
+      final compoundClampPage = Page.fromJson({
+        'viewport': {'width': 600, 'height': 900},
+        'root': {
+          'id': 'e0',
+          'tag': 'div',
+          'style': {'display': 'block'},
+          'children': [
+            {
+              'id': 'e1',
+              'tag': 'h1',
+              'style': {
+                'display': 'block',
+                'font-size': 'calc(clamp(16px, 4vw, 36px) + 20px)',
+                'line-height': '1.2',
+                'letter-spacing': '-0.352px',
+              },
+              'text': {
+                'font-size': '44px',
+                'line-height': '52.8px',
+                'letter-spacing': '-0.352px',
+                'color': 'rgb(26, 22, 19)',
+              },
+              'ranges': [
+                {
+                  'min': 0,
+                  'max': 450,
+                  'style': {'font-size': '36px', 'letter-spacing': '-0.288px'},
+                  'text': {'font-size': '36px', 'line-height': '43.2px', 'letter-spacing': '-0.288px'},
+                },
+              ],
+              'children': [
+                {'text': 'Compound clamp heading'},
+              ],
+            },
+          ],
+        },
+      }, id: 'fluid_compound_clamp');
+      final compoundCode =
+          (Emitter(compoundClampPage, Tokens(), options: const Options(plain: true, states: true))..lower()).render();
+      expect(compoundCode, contains('fs >= 50 ? (fs * 0.004) : 0.0'));
     });
 
     test('R5 fluid clamp() font-size and em letter-spacing emit continuous dx and continuous per-width dy', () {
@@ -1073,7 +1117,7 @@ void main() {
         ],
       });
       expect(RegExp(r'ShaderMask\(').allMatches(mixedBlockChip).length, 2);
-      expect(mixedBlockChip, contains("Text('Hello ', style: TextStyle(color: Color(0xFFFFFFFF))"));
+      expect(mixedBlockChip, contains("Text('Hello', style: TextStyle(color: Color(0xFFFFFFFF))"));
       expect(mixedBlockChip, contains("Text('Chip', style: TextStyle(color: Color(0xFFFFFFFF)"));
       expect(mixedBlockChip, contains('Color(0xFFEF4444)'));
 
@@ -1193,10 +1237,193 @@ void main() {
           },
         ],
       });
-      expect(marginEmoji, contains('GlyphBackgrounds('));
-      expect(RegExp(r'GlyphBackgroundSpan\(').allMatches(marginEmoji).length, 1);
+      // Wrappable `A 👋 B` with margin-left splits cleanly at spaces with continuous gradient slices
+      // and opaque emoji (never restarts twice or drops emoji color!).
+      expect(marginEmoji, contains('Rect.fromLTWH('));
       expect(marginEmoji, contains('👋'));
       expect(marginEmoji, contains('Color(0xFF000000)'));
+
+      // Unbreakable `A👋B` with margin-left uses ONE continuous GlyphBackgroundSpan!
+      final marginEmojiUnbreakable = _emit({
+        'id': 'p_mabu',
+        'tag': 'p',
+        'style': {'display': 'block', 'width': '260px', 'color': '#111111'},
+        'text': {'font-family': 'sans-serif', 'font-size': '18px', 'line-height': '24px', 'color': '#111111'},
+        'children': [
+          {'text': 'Hi '},
+          {
+            'id': 's_mabu',
+            'tag': 'span',
+            'style': {
+              'display': 'inline',
+              'margin-left': '2px',
+              'background-image': 'linear-gradient(90deg, #0000ff, #00ff00)',
+              'background-clip': 'text',
+              'color': 'transparent',
+            },
+            'text': {'font-family': 'sans-serif', 'font-size': '18px', 'line-height': '24px', 'color': 'transparent'},
+            'children': [
+              {'text': 'A👋B'},
+            ],
+          },
+        ],
+      });
+      expect(marginEmojiUnbreakable, contains('GlyphBackgrounds('));
+      expect(RegExp(r'GlyphBackgroundSpan\(').allMatches(marginEmojiUnbreakable).length, 1);
+      expect(marginEmojiUnbreakable, contains('👋'));
+      expect(marginEmojiUnbreakable, contains('Color(0xFF000000)'));
+
+      // 13. Emoji-only margin-left span inside bg-clip-text MUST normalize emoji color to opaque #000000 (NOT alpha 0)!
+      final marginEmojiOnly = _emit({
+        'id': 'p_meo',
+        'tag': 'p',
+        'style': {'display': 'block', 'width': '260px', 'color': '#111111'},
+        'text': {'font-family': 'sans-serif', 'font-size': '18px', 'line-height': '24px', 'color': '#111111'},
+        'children': [
+          {'text': 'Wave '},
+          {
+            'id': 's_meo',
+            'tag': 'span',
+            'style': {
+              'display': 'inline',
+              'margin-left': '8px',
+              'background-image': 'linear-gradient(90deg, #0000ff, #00ff00)',
+              'background-clip': 'text',
+              'color': 'transparent',
+            },
+            'text': {'font-family': 'sans-serif', 'font-size': '18px', 'line-height': '24px', 'color': 'transparent'},
+            'children': [
+              {'text': '👋'},
+            ],
+          },
+        ],
+      });
+      expect(marginEmojiOnly, contains('👋'));
+      expect(marginEmojiOnly, contains('Color(0xFF000000)'));
+      expect(marginEmojiOnly, isNot(contains('Color(0x00000000)')));
+
+      // 14. CSS Backgrounds 4 layer indexing: 1 gradient + `background-clip: text, border-box` + `background-color: red`
+      // clips background-color to `clips[(1 - 1) % 2] == 'text'` (NO unclipped red box!).
+      final bgClipListIndex = _emit({
+        'id': 'p_bcli',
+        'tag': 'div',
+        'style': {
+          'display': 'block',
+          'width': '260px',
+          'background-color': '#ff0000',
+          'background-image': 'linear-gradient(90deg, #0000ff, #00ff00)',
+          'background-clip': 'text, border-box',
+          'color': 'transparent',
+        },
+        'text': {'font-family': 'sans-serif', 'font-size': '18px', 'line-height': '24px', 'color': 'transparent'},
+        'children': [
+          {'text': 'ClipIndexed'},
+        ],
+      });
+      expect(bgClipListIndex, contains('ShaderMask('));
+      expect(bgClipListIndex, isNot(contains('Color(0xFFFF0000)')));
+
+      // 15. Background-color under transparent gradient (`linear-gradient(transparent, transparent)`) + `background-clip: text`
+      // AND solid `background-color: red; background-clip: text` (no background-image) both composite red into glyphs!
+      final bgColorUnderTransparentGrad = _emit({
+        'id': 'p_bcut',
+        'tag': 'div',
+        'style': {
+          'display': 'block',
+          'width': '260px',
+          'background-color': '#ff0000',
+          'background-image': 'linear-gradient(transparent, transparent)',
+          'background-clip': 'text',
+          'color': 'transparent',
+        },
+        'text': {'font-family': 'sans-serif', 'font-size': '18px', 'line-height': '24px', 'color': 'transparent'},
+        'children': [
+          {'text': 'RedUnderTrans'},
+        ],
+      });
+      expect(bgColorUnderTransparentGrad, contains('ShaderMask('));
+      expect(bgColorUnderTransparentGrad, contains('Color(0xFFFF0000)'));
+      expect(bgColorUnderTransparentGrad, isNot(contains('BoxDecoration(')));
+
+      final solidBgColorTextClip = _emit({
+        'id': 'p_sbtc',
+        'tag': 'div',
+        'style': {
+          'display': 'block',
+          'width': '260px',
+          'background-color': '#ff0000',
+          'background-clip': 'text',
+          'color': 'transparent',
+        },
+        'text': {'font-family': 'sans-serif', 'font-size': '18px', 'line-height': '24px', 'color': 'transparent'},
+        'children': [
+          {'text': 'SolidRedText'},
+        ],
+      });
+      expect(solidBgColorTextClip, contains('ShaderMask('));
+      expect(solidBgColorTextClip, contains('Color(0xFFFF0000)'));
+      expect(solidBgColorTextClip, isNot(contains('BoxDecoration(')));
+
+      // 16. Wrapping multi-word inline gradient spans with `padding: 20px 4px` OR `margin-left: 4px`:
+      // NEVER turned into a single indivisible atom, and vertical padding stays on InlineBox (zero line inflation)!
+      final wrapPaddedSpan = _emit({
+        'id': 'p_wps',
+        'tag': 'p',
+        'style': {'display': 'block', 'width': '240px', 'color': '#111111'},
+        'text': {'font-family': 'monospace', 'font-size': '16px', 'line-height': '20px', 'color': '#111111'},
+        'children': [
+          {'text': '1234567890 '},
+          {
+            'id': 's_wps',
+            'tag': 'span',
+            'style': {
+              'display': 'inline',
+              'padding-top': '20px',
+              'padding-bottom': '20px',
+              'padding-left': '4px',
+              'padding-right': '4px',
+              'background-image': 'linear-gradient(90deg, #0000ff, #00ff00)',
+              'background-clip': 'text',
+              'color': 'transparent',
+            },
+            'text': {'font-family': 'monospace', 'font-size': '16px', 'line-height': '20px', 'color': 'transparent'},
+            'children': [
+              {'text': 'ABCDEF GHIJKL MNOPQR'},
+            ],
+          },
+        ],
+      });
+      expect(wrapPaddedSpan, contains('InlineBox('));
+      expect(wrapPaddedSpan, isNot(contains('Padding(')));
+      expect(RegExp(r'ShaderMask\(').allMatches(wrapPaddedSpan).length, 3);
+      expect(wrapPaddedSpan, contains("InlineText(' ')"));
+
+      final wrapMarginSpan = _emit({
+        'id': 'p_wms',
+        'tag': 'p',
+        'style': {'display': 'block', 'width': '240px', 'color': '#111111'},
+        'text': {'font-family': 'monospace', 'font-size': '16px', 'line-height': '20px', 'color': '#111111'},
+        'children': [
+          {'text': '1234567890 '},
+          {
+            'id': 's_wms',
+            'tag': 'span',
+            'style': {
+              'display': 'inline',
+              'margin-left': '4px',
+              'background-image': 'linear-gradient(90deg, #0000ff, #00ff00)',
+              'background-clip': 'text',
+              'color': 'transparent',
+            },
+            'text': {'font-family': 'monospace', 'font-size': '16px', 'line-height': '20px', 'color': 'transparent'},
+            'children': [
+              {'text': 'ABCDEF GHIJKL MNOPQR'},
+            ],
+          },
+        ],
+      });
+      expect(RegExp(r'ShaderMask\(').allMatches(wrapMarginSpan).length, 3);
+      expect(wrapMarginSpan, contains("TextSpan(text: ' '"));
     });
 
     test('5b: opacity percentage syntax lowers to normalized [0, 1] double', () {
@@ -1876,6 +2103,64 @@ void main() {
                 ],
               },
               {
+                'id': 'red_underlay_live',
+                'tag': 'div',
+                'style': {
+                  'display': 'block',
+                  'width': '200px',
+                  'background-color': '#ff0000',
+                  'background-image': 'linear-gradient(transparent, transparent)',
+                  'background-clip': 'text',
+                  'color': 'transparent',
+                },
+                'text': {
+                  'font-family': 'sans-serif',
+                  'font-size': '20px',
+                  'line-height': '26px',
+                  'color': 'transparent',
+                },
+                'children': [
+                  {'text': 'RRRR'},
+                ],
+              },
+              {
+                'id': 'wrap_pad_live',
+                'tag': 'p',
+                'style': {'display': 'block', 'width': '240px', 'color': '#111111'},
+                'text': {
+                  'font-family': 'monospace',
+                  'font-size': '12px',
+                  'line-height': '20px',
+                  'color': '#111111',
+                },
+                'children': [
+                  {'text': '1234567890 '},
+                  {
+                    'id': 'wrap_pad_span',
+                    'tag': 'span',
+                    'style': {
+                      'display': 'inline',
+                      'padding-top': '20px',
+                      'padding-bottom': '20px',
+                      'padding-left': '4px',
+                      'padding-right': '4px',
+                      'background-image': 'linear-gradient(90deg, #0000ff, #00ff00)',
+                      'background-clip': 'text',
+                      'color': 'transparent',
+                    },
+                    'text': {
+                      'font-family': 'monospace',
+                      'font-size': '12px',
+                      'line-height': '20px',
+                      'color': 'transparent',
+                    },
+                    'children': [
+                      {'text': 'ABCDEF GHIJKL MNOPQR'},
+                    ],
+                  },
+                ],
+              },
+              {
                 'id': 'local_inline_grad',
                 'tag': 'p',
                 'style': {'display': 'block', 'width': '340px', 'color': '#111111'},
@@ -2133,7 +2418,7 @@ void main() {
 
     // 1. Live accessibility semantics test: shadowed label must produce EXACTLY ONE semantic node!
     tester.view.devicePixelRatio = 1.0;
-    tester.view.physicalSize = const Size(390, 1200);
+    tester.view.physicalSize = const Size(390, 1500);
     addTearDown(tester.view.resetPhysicalSize);
     addTearDown(tester.view.resetDevicePixelRatio);
     final semantics = tester.ensureSemantics();
@@ -2143,7 +2428,7 @@ void main() {
         Directionality(
           textDirection: TextDirection.ltr,
           child: MediaQuery(
-            data: const MediaQueryData(size: Size(390, 1200)),
+            data: const MediaQueryData(size: Size(390, 1500)),
             child: RepaintBoundary(key: boundaryKey, child: const ParityScreen()),
           ),
         ),
@@ -2261,6 +2546,37 @@ void main() {
       hasPixelInRect(cbSpanRect, (r, g, b, a) => r < 40 && b > 180 && g < 90 && a > 200),
       isTrue,
       reason: 'Gradient span next to callback button must remain masked and visible (no clone rejection!)',
+    );
+
+    // background-color: #ff0000 under linear-gradient(transparent, transparent) + background-clip: text
+    // MUST paint visible red glyph pixels on "RRRR" (and NOT disappear!).
+    final redUnderlayRect = tester.getRect(find.text('RRRR'));
+    expect(
+      hasPixelInRect(redUnderlayRect, (r, g, b, a) => r > 200 && g < 40 && b < 40 && a > 200),
+      isTrue,
+      reason: 'Suppressed background-color must composite underneath transparent gradient inside glyphs',
+    );
+
+    // Multi-word padded gradient span (`padding: 20px 4px`, 12px/20px monospace at 240px) MUST wrap
+    // across 2 lines (`ABCDEF` on line 1, `GHIJKL`/`MNOPQR` on line 2) with height <= 44px (NOT inflated by 40px)!
+    final abcRect = tester.getRect(find.text('ABCDEF'));
+    final ghiRect = tester.getRect(find.text('GHIJKL'));
+    final mnoRect = tester.getRect(find.text('MNOPQR'));
+    expect(ghiRect.top, greaterThan(abcRect.top + 10), reason: 'GHIJKL must wrap onto line 2');
+    expect((mnoRect.top - ghiRect.top).abs(), lessThan(2.0), reason: 'MNOPQR must sit on line 2 beside GHIJKL');
+    final wrapFlowFinder = find.ancestor(of: find.text('ABCDEF'), matching: find.byWidgetPredicate((w) => w.runtimeType.toString() == 'InlineFlow'));
+    expect(wrapFlowFinder, findsOneWidget);
+    final wrapFlowSize = tester.getSize(wrapFlowFinder);
+    expect(wrapFlowSize.height, lessThanOrEqualTo(44.0), reason: 'CSS inline vertical padding must NOT inflate line height (got \${wrapFlowSize.height})');
+    expect(
+      hasPixelInRect(abcRect, (r, g, b, a) => r < 40 && b > 140 && a > 200),
+      isTrue,
+      reason: 'First word ABCDEF must render blue end of gradient',
+    );
+    expect(
+      hasPixelInRect(mnoRect, (r, g, b, a) => r < 40 && g > 140 && a > 200),
+      isTrue,
+      reason: 'Last word MNOPQR must render green end of gradient',
     );
 
     // Owner-local bounds check: "Prefix text " + inline gradient "MMMM" must start BLUE on MMMM's left

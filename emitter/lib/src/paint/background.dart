@@ -197,45 +197,62 @@ extension _Backgrounds on Emitter {
     return _paintColorArgb(node, fill.value, style: t);
   }
 
-  /// Returns the top supported gradient layer on [n] whose `background-clip`
-  /// is `text`, regardless of whether [n]'s own fill is transparent (a child
-  /// span may override `color: transparent`).
-  String? _textClipLayer(Node n) {
-    final v = n['background-image'];
-    if (v == null || v == 'none') return null;
-    final layers = splitCommas(v).map((s) => s.trim()).toList();
-    final clips = splitCommas(n['background-clip'] ?? 'border-box').map((s) => s.trim()).toList();
-    final i = [
-      for (var i = 0; i < layers.length; i++) i,
-    ].firstWhere((i) => clips[i % clips.length] == 'text', orElse: () => -1);
-    if (i < 0) return null;
-    final layer = layers[i];
-    if (!layer.contains('linear-gradient(') &&
-        !layer.contains('radial-gradient(') &&
-        !layer.contains('conic-gradient(')) {
-      return null;
-    }
-    return layer;
-  }
+  static const _solidTextClipLayer = '__bg_color_clip__';
 
-  /// CSS Backgrounds 4: `background-color` is clipped by the final layer's
-  /// `background-clip` value; when a text-clipped gradient is active and the
-  /// final clip value is `text`, `background-color` must NOT paint as an
-  /// unclipped solid box behind or over the glyphs.
+  /// CSS Backgrounds 4: `background-color` is clipped by the final background
+  /// layer's `background-clip` value (`clips[(imageCount - 1) % clips.length]`,
+  /// where `imageCount` is the number of declared `background-image` layers, or
+  /// `1` when none is declared).
   bool _bgColorClippedToText(Node n) {
-    if (_textClipLayer(n) == null) return false;
-    final clips = splitCommas(n['background-clip'] ?? 'border-box').map((s) => s.trim().toLowerCase()).toList();
-    return clips.isNotEmpty && clips.last == 'text';
+    final rawClip = n['background-clip'];
+    if (rawClip == null) return false;
+    final clips = splitCommas(rawClip).map((s) => s.trim().toLowerCase()).where((s) => s.isNotEmpty).toList();
+    if (clips.isEmpty) return false;
+    final v = n['background-image']?.trim();
+    final layerCount = (v == null || v.isEmpty) ? 1 : splitCommas(v).length;
+    return clips[(layerCount - 1) % clips.length] == 'text';
   }
 
-  /// Whether every `background-image` layer on [n] clips strictly to `text`
-  /// with a supported gradient (so a plain inline `<span>` can stay in
-  /// `Text.rich` without dropping into `InlineFlow` or `InlineAtom`).
+  /// Returns the top supported gradient layer on [n] whose `background-clip`
+  /// is `text`, or [_solidTextClipLayer] when `background-image` is empty/`none`
+  /// and a visible `background-color` is itself clipped to `text`.
+  String? _textClipLayer(Node n) {
+    final v = n['background-image']?.trim();
+    if (v != null && v.isNotEmpty && v != 'none') {
+      final layers = splitCommas(v).map((s) => s.trim()).toList();
+      final clips = splitCommas(n['background-clip'] ?? 'border-box').map((s) => s.trim().toLowerCase()).toList();
+      final i = [
+        for (var i = 0; i < layers.length; i++) i,
+      ].firstWhere((i) => layers[i] != 'none' && clips[i % clips.length] == 'text', orElse: () => -1);
+      if (i >= 0) {
+        final layer = layers[i];
+        if (layer.contains('linear-gradient(') ||
+            layer.contains('radial-gradient(') ||
+            layer.contains('conic-gradient(')) {
+          return layer;
+        }
+        return null;
+      }
+      // If every declared background-image layer is `none`, fall through to
+      // solid `background-color` clipped to text.
+      if (layers.any((l) => l != 'none')) return null;
+    }
+    if (_bgColorClippedToText(n) && ((_paintColorArgb(n, n['background-color']) ?? 0) >>> 24) > 0) {
+      return _solidTextClipLayer;
+    }
+    return null;
+  }
+
+  /// Whether every painted background layer on [n] clips strictly to `text`
+  /// with a supported gradient or solid `background-color` (so a plain inline
+  /// `<span>` can stay in `Text.rich` without dropping into `InlineFlow`).
   bool _isPureTextClipBg(Node n) {
-    final v = n['background-image'];
-    if (v == null || v == 'none') return false;
+    final v = n['background-image']?.trim();
+    if (v == null || v.isEmpty || v == 'none') {
+      return _bgColorClippedToText(n) && ((_paintColorArgb(n, n['background-color']) ?? 0) >>> 24) > 0;
+    }
     final layers = splitCommas(v).map((s) => s.trim()).toList();
-    final clips = splitCommas(n['background-clip'] ?? 'border-box').map((s) => s.trim()).toList();
+    final clips = splitCommas(n['background-clip'] ?? 'border-box').map((s) => s.trim().toLowerCase()).toList();
     var anyGrad = false;
     for (var i = 0; i < layers.length; i++) {
       final layer = layers[i];
@@ -248,16 +265,26 @@ extension _Backgrounds on Emitter {
       }
       anyGrad = true;
     }
-    return anyGrad;
+    if (anyGrad) return true;
+    return _bgColorClippedToText(n) && ((_paintColorArgb(n, n['background-color']) ?? 0) >>> 24) > 0;
   }
 
-  X? _textClipGradient(Node n, String layer) => layer.contains('linear-gradient(')
-      ? _linearGradient(n, layer)
-      : layer.contains('radial-gradient(')
-      ? _radialGradient(n, layer)
-      : layer.contains('conic-gradient(')
-      ? _conicGradient(n, layer)
-      : null;
+  X? _textClipGradient(Node n, String layer) {
+    final underlayArgb = _bgColorClippedToText(n) ? _paintColorArgb(n, n['background-color']) : null;
+    if (layer == _solidTextClipLayer) {
+      if (underlayArgb == null || (underlayArgb >>> 24) == 0) return null;
+      final c = _color(_argbToCssRgba(underlayArgb)) ??
+          Lit('Color(0x${underlayArgb.toRadixString(16).padLeft(8, '0').toUpperCase()})');
+      return Call('LinearGradient', named: {'colors': ListX([c, c])});
+    }
+    return layer.contains('linear-gradient(')
+        ? _linearGradient(n, layer, underlayArgb: underlayArgb)
+        : layer.contains('radial-gradient(')
+        ? _radialGradient(n, layer, underlayArgb: underlayArgb)
+        : layer.contains('conic-gradient(')
+        ? _conicGradient(n, layer, underlayArgb: underlayArgb)
+        : null;
+  }
 
   /// Whether [n]'s entire content body can safely be wrapped in a single
   /// whole-box `ShaderMask(BlendMode.srcIn)`: true only when [n] declares a
@@ -335,19 +362,29 @@ extension _Backgrounds on Emitter {
   /// descendants keep their real colors while `_buildPlainText` / `_inlineFlow`
   /// masks only the transparent text runs.
   X? _textClip(Node n, X? body) {
-    final v = n['background-image'];
-    if (body == null || v == null || v == 'none') return body;
-    final layers = splitCommas(v).map((s) => s.trim()).toList();
-    final clips = splitCommas(n['background-clip'] ?? 'border-box').map((s) => s.trim()).toList();
-    final i = [
-      for (var i = 0; i < layers.length; i++) i,
-    ].firstWhere((i) => clips[i % clips.length] == 'text', orElse: () => -1);
-    if (i < 0) return body;
+    if (body == null) return body;
+    final layer = _textClipLayer(n);
+    if (layer == null) {
+      final v = n['background-image'];
+      if (v != null && v != 'none') {
+        final layers = splitCommas(v).map((s) => s.trim()).toList();
+        final clips = splitCommas(n['background-clip'] ?? 'border-box').map((s) => s.trim().toLowerCase()).toList();
+        final i = [
+          for (var i = 0; i < layers.length; i++) i,
+        ].firstWhere((i) => layers[i] != 'none' && clips[i % clips.length] == 'text', orElse: () => -1);
+        if (i >= 0) {
+          final fill = _effectiveTextFillArgb(n.text ?? _inheritedText(n), node: n);
+          if (fill != null && (fill >>> 24) != 0xFF) {
+            stats.gap('background-clip: text of ${layers[i].split('(').first}');
+          }
+        }
+      }
+      return body;
+    }
     final fill = _effectiveTextFillArgb(n.text ?? _inheritedText(n), node: n);
     if (fill != null && (fill >>> 24) != 0 && (fill >>> 24) != 0xFF) {
       stats.gap('background-clip: text under a fill not clear');
     }
-    final layer = layers[i];
     final g = _textClipGradient(n, layer);
     if (g == null) {
       if (fill != null && (fill >>> 24) != 0xFF) {
@@ -849,7 +886,7 @@ extension _Backgrounds on Emitter {
   /// line is begin to end in the box's own units, which is the same line
   /// where the box's size is known (and a right angle on any box), and the
   /// one for a square box elsewhere.
-  X? _linearGradient(Node n, String v, {bool tile = false}) {
+  X? _linearGradient(Node n, String v, {bool tile = false, int? underlayArgb}) {
     final repeating = v.startsWith('repeating-');
     final args = splitCommas(v.substring(v.indexOf('(') + 1, v.length - 1)).map((s) => s.trim()).toList();
     if (args.isEmpty) return null;
@@ -927,7 +964,10 @@ extension _Backgrounds on Emitter {
     }
     if (colors.length < 2) return null;
     final clear = _premultiplied(
-      _inSpace([for (final (i, p) in _fillStopsAt(given).indexed) (colors[i], p)], method),
+      _compositeStopsOverBg(
+        _inSpace([for (final (i, p) in _fillStopsAt(given).indexed) (colors[i], p)], method),
+        underlayArgb,
+      ),
       polar: _polar(method),
     );
     colors
@@ -1027,7 +1067,7 @@ extension _Backgrounds on Emitter {
   /// `radial-gradient()` (css-images-3 3.2) as a [RadialGradient] css_box's
   /// [GradientOval] maps onto the ending shape the box says, at paint time;
   /// stops in px through [LengthStopsRadialGradient].
-  X? _radialGradient(Node n, String v, {bool tile = false}) {
+  X? _radialGradient(Node n, String v, {bool tile = false, int? underlayArgb}) {
     final repeating = v.startsWith('repeating-');
     if (repeating) stats.gap('repeating-radial-gradient');
     final args = splitCommas(v.substring(v.indexOf('(') + 1, v.length - 1)).map((s) => s.trim()).toList();
@@ -1114,7 +1154,10 @@ extension _Backgrounds on Emitter {
     }
     if (colors.length < 2) return null;
     final clear = _premultiplied(
-      _inSpace([for (final (i, p) in _fillStops(shares).indexed) (colors[i], (p, lengths[i]))], method),
+      _compositeStopsOverBg(
+        _inSpace([for (final (i, p) in _fillStops(shares).indexed) (colors[i], (p, lengths[i]))], method),
+        underlayArgb,
+      ),
       polar: _polar(method),
     );
     colors
@@ -1171,7 +1214,7 @@ extension _Backgrounds on Emitter {
   /// CSS starts at 12 o'clock (`0deg`) clockwise whereas Flutter's
   /// [SweepGradient] starts at 3 o'clock (`0 rad`), so `from <angle>` maps to
   /// `GradientRotation(fromRad - pi / 2)`.
-  X? _conicGradient(Node n, String v) {
+  X? _conicGradient(Node n, String v, {int? underlayArgb}) {
     final repeating = v.startsWith('repeating-');
     if (repeating) stats.gap('repeating-conic-gradient');
     final args = splitCommas(v.substring(v.indexOf('(') + 1, v.length - 1)).map((s) => s.trim()).toList();
@@ -1249,7 +1292,10 @@ extension _Backgrounds on Emitter {
     }
     if (colors.length < 2) return null;
     final clear = _premultiplied(
-      _inSpace([for (final (i, p) in _fillStops(shares).indexed) (colors[i], (p, 0.0))], method),
+      _compositeStopsOverBg(
+        _inSpace([for (final (i, p) in _fillStops(shares).indexed) (colors[i], (p, 0.0))], method),
+        underlayArgb,
+      ),
       polar: _polar(method),
     );
     final pos = [for (final s in clear) s.$2.$1];
@@ -1344,6 +1390,43 @@ bool _polar(String? space) => space != null && RegExp(r'\bin\s+(hsl|hwb|lch|oklc
 double _sin(double r) => math.sin(r);
 
 double _cos(double r) => math.cos(r);
+
+/// Porter-Duff `srcOver` of [fg] over [bg] in sRGB ARGB.
+int _srcOverArgb(int fg, int bg) {
+  final fa = ((fg >>> 24) & 0xFF) / 255.0;
+  if (fa >= 1.0) return fg;
+  final ba = ((bg >>> 24) & 0xFF) / 255.0;
+  if (ba <= 0.0) return fg;
+  if (fa <= 0.0) return bg;
+  final invFa = 1.0 - fa;
+  final outA = fa + ba * invFa;
+  if (outA <= 0.0) return 0;
+  int ch(int shift) {
+    final fc = ((fg >>> shift) & 0xFF) / 255.0;
+    final bc = ((bg >>> shift) & 0xFF) / 255.0;
+    return (((fc * fa + bc * ba * invFa) / outA) * 255.0).round().clamp(0, 255);
+  }
+
+  return ((outA * 255.0).round().clamp(0, 255) << 24) | (ch(16) << 16) | (ch(8) << 8) | ch(0);
+}
+
+String _argbToCssRgba(int c) {
+  final a = ((c >>> 24) & 0xFF) / 255.0;
+  final r = (c >>> 16) & 0xFF;
+  final g = (c >>> 8) & 0xFF;
+  final b = c & 0xFF;
+  return a >= 1.0 ? 'rgb($r, $g, $b)' : 'rgba($r, $g, $b, ${a.toStringAsFixed(4)})';
+}
+
+/// Composites each gradient stop over [bgArgb] when `background-color` is
+/// clipped into the same `background-clip: text` foreground layer.
+List<(String, P)> _compositeStopsOverBg<P>(List<(String, P)> stops, int? bgArgb) {
+  if (bgArgb == null || (bgArgb >>> 24) == 0) return stops;
+  return [
+    for (final (c, p) in stops)
+      if (cssColor(c) case final fg?) (_argbToCssRgba(_srcOverArgb(fg, bgArgb)), p) else (c, p),
+  ];
+}
 
 /// Stops as CSS blends them, premultiplied (css-images-3 3.5.2): toward a
 /// clear stop a colour keeps its hue and only fades. Flutter blends the

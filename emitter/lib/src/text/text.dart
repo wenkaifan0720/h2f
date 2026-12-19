@@ -853,11 +853,20 @@ extension _Text on Emitter {
         if (grad == null) continue;
         final isEmojiRun = st['_emoji-run'] == '1';
         entryClip[i] = (owner: clip.owner, grad: grad, isEmoji: isEmojiRun);
-        if (!isEmojiRun && !_isBreakControlOnly(s) && s.trim().isNotEmpty) {
+        if (isEmojiRun || (!_isBreakControlOnly(s) && s.trim().isNotEmpty)) {
           anyGapClipped = true;
         }
       }
       if (anyGapClipped) {
+        Map<String, String> opaqueEmojiStyle(Map<String, String> st) {
+          final opaqueSt = Map<String, String>.of(st)
+            ..remove('-webkit-text-fill-color')
+            ..['_raw-fill'] = '1'
+            ..['color'] = '#000000';
+          if (styleNodes[st] case final sn?) styleNodes[opaqueSt] = sn;
+          return opaqueSt;
+        }
+
         final nextOut = <(String, Map<String, String>, double?, X?)>[];
         var i = 0;
         while (i < out.length) {
@@ -879,41 +888,107 @@ extension _Text on Emitter {
             for (var k = i; k < end; k++) {
               final (s, st, _, _) = out[k];
               if (entryClip[k]!.isEmoji) {
-                final opaqueSt = Map<String, String>.of(st)
-                  ..remove('-webkit-text-fill-color')
-                  ..['_raw-fill'] = '1'
-                  ..['color'] = '#000000';
-                if (styleNodes[st] case final sn?) styleNodes[opaqueSt] = sn;
-                nextOut.add((s, opaqueSt, null, null));
+                nextOut.add((s, opaqueEmojiStyle(st), null, null));
               } else {
                 nextOut.add(out[k]);
               }
             }
           } else {
             final groupRuns = [for (var k = i; k < end; k++) (out[k].$1, out[k].$2)];
-            final masked = _buildClippedRunWidget(
-              ec.owner,
-              ec.grad,
-              groupRuns,
-              t,
-              emoji: emoji,
-              runNodes: styleNodes,
-              parentNode: n,
-              wraps: wraps,
-            );
-            nextOut.add((
-              '',
-              t,
-              null,
-              Call(
-                'WidgetSpan',
-                named: {
-                  'alignment': const Lit('PlaceholderAlignment.baseline'),
-                  'baseline': const Lit('TextBaseline.alphabetic'),
-                  'child': masked,
-                },
-              ),
-            ));
+            final fullText = groupRuns.map((r) => r.$1).join();
+            final canSplitWords = wraps && RegExp(r'[ \t\n]').hasMatch(fullText);
+            if (!canSplitWords) {
+              final masked = _buildClippedRunWidget(
+                ec.owner,
+                ec.grad,
+                groupRuns,
+                t,
+                emoji: emoji,
+                runNodes: styleNodes,
+                parentNode: n,
+                wraps: wraps,
+              );
+              nextOut.add((
+                '',
+                t,
+                null,
+                Call(
+                  'WidgetSpan',
+                  named: {
+                    'alignment': const Lit('PlaceholderAlignment.baseline'),
+                    'baseline': const Lit('TextBaseline.alphabetic'),
+                    'child': masked,
+                  },
+                ),
+              ));
+            } else {
+              // Split multi-word wrappable clipped runs at soft-wrap whitespace so
+              // lines wrap naturally while proportional horizontal slices keep the
+              // gradient flowing continuously across words.
+              final trimStart = fullText.length - fullText.trimLeft().length;
+              final trimLen = fullText.trim().length;
+              var curWord = <(String, Map<String, String>)>[];
+              var curWordStart = 0;
+              var curWordLen = 0;
+              var charPos = 0;
+              void flushWord() {
+                if (curWord.isEmpty) return;
+                final wordHasNonEmoji = curWord.any(
+                  (p) => p.$2['_emoji-run'] != '1' && !_isBreakControlOnly(p.$1) && p.$1.trim().isNotEmpty,
+                );
+                if (!wordHasNonEmoji) {
+                  for (final (ws, wst) in curWord) {
+                    nextOut.add((ws, wst['_emoji-run'] == '1' ? opaqueEmojiStyle(wst) : wst, null, null));
+                  }
+                } else {
+                  final sa = trimLen > 0 ? ((curWordStart - trimStart) / trimLen).clamp(0.0, 1.0) : 0.0;
+                  final sb = trimLen > 0 ? ((curWordStart + curWordLen - trimStart) / trimLen).clamp(0.0, 1.0) : 1.0;
+                  final masked = _buildClippedRunWidget(
+                    ec.owner,
+                    ec.grad,
+                    curWord,
+                    t,
+                    emoji: emoji,
+                    runNodes: styleNodes,
+                    parentNode: n,
+                    wraps: true,
+                    sliceStart: sa,
+                    sliceEnd: sb,
+                  );
+                  nextOut.add((
+                    '',
+                    t,
+                    null,
+                    Call(
+                      'WidgetSpan',
+                      named: {
+                        'alignment': const Lit('PlaceholderAlignment.baseline'),
+                        'baseline': const Lit('TextBaseline.alphabetic'),
+                        'child': masked,
+                      },
+                    ),
+                  ));
+                }
+                curWord = <(String, Map<String, String>)>[];
+                curWordLen = 0;
+              }
+
+              for (final (rs, rst) in groupRuns) {
+                for (final m in RegExp(r'[ \t\n]+|[^ \t\n]+').allMatches(rs)) {
+                  final tok = m[0]!;
+                  if (tok.trim().isEmpty) {
+                    flushWord();
+                    nextOut.add((tok, rst, null, null));
+                  } else {
+                    if (curWord.isEmpty) curWordStart = charPos;
+                    curWord.add((tok, rst));
+                    curWordLen += tok.length;
+                  }
+                  charPos += tok.length;
+                }
+              }
+              flushWord();
+            }
           }
           i = end;
         }
@@ -1373,19 +1448,11 @@ extension _Text on Emitter {
         dxX = Lit('($fsExpr * ${fmt(coeff)})', k: false);
       } else {
         final minFs = double.parse((0.4 / fluidTrackingLsRatio.abs()).toStringAsFixed(4));
-        // Parse clamp(lo, hi) or math.min(..., hi) bounds from the emitted fluid
-        // expression so both the always-above fast path and the can-ever-reach
-        // check respect the full fluid range, not only sampled breakpoints.
-        final clampMatch = RegExp(
-          r'\.clamp\(\s*([0-9]+(?:\.[0-9]+)?)\s*,\s*([0-9]+(?:\.[0-9]+)?)\s*\)',
-        ).firstMatch(fsExpr);
-        final clampLo = clampMatch == null ? null : double.tryParse(clampMatch[1]!);
-        final clampHi = clampMatch == null ? null : double.tryParse(clampMatch[2]!);
-        final minMatch = clampHi == null
-            ? (RegExp(r'math\.min<double>\([^,]+,\s*([0-9]+(?:\.[0-9]+)?)\s*\)').firstMatch(fsExpr) ??
-                RegExp(r'math\.min<double>\(\s*([0-9]+(?:\.[0-9]+)?)\s*,').firstMatch(fsExpr))
-            : null;
-        final fluidMaxFs = clampHi ?? (minMatch == null ? null : double.tryParse(minMatch[1]!));
+        // Only extract [clampLo, fluidMaxFs] when `.clamp(lo, hi).toDouble()` or
+        // `math.min<double>(...)` is the ENTIRE outermost balanced expression so
+        // nested clamps inside compound `calc(...)` expressions (e.g.
+        // `calc(clamp(16px, 4vw, 36px) + 20px)`) are never mistaken for outer bounds.
+        final (clampLo, fluidMaxFs) = _outerFluidBounds(fsExpr);
         if (clampLo != null && clampLo >= minFs - 1e-6) {
           dxX = Lit('($fsExpr * ${fmt(coeff)})', k: false);
         } else {
@@ -2445,6 +2512,95 @@ extension _Text on Emitter {
       }
     }
     return false;
+  }
+
+  /// Extracts constant `(lo, hi)` bounds from a Dart fluid-length expression
+  /// ONLY when `.clamp(lo, hi).toDouble()` or `math.min<double>(...)` is the
+  /// entire outermost balanced expression. Compound expressions such as
+  /// `((w * 0.04).clamp(16, 36).toDouble() + 20)` return `(null, null)` so
+  /// inner clamps are never mistaken for outer bounds.
+  static (double?, double?) _outerFluidBounds(String raw) {
+    String unwrapParens(String s) {
+      var cur = s.trim();
+      while (cur.startsWith('(') && cur.endsWith(')')) {
+        var depth = 0;
+        var wrapsAll = true;
+        for (var i = 0; i < cur.length; i++) {
+          final ch = cur.codeUnitAt(i);
+          if (ch == 0x28) {
+            depth++;
+          } else if (ch == 0x29) {
+            depth--;
+            if (depth == 0 && i < cur.length - 1) {
+              wrapsAll = false;
+              break;
+            }
+          }
+        }
+        if (!wrapsAll || depth != 0) break;
+        cur = cur.substring(1, cur.length - 1).trim();
+      }
+      return cur;
+    }
+
+    final expr = unwrapParens(raw);
+    final clampRe = RegExp(r'\.clamp\(\s*([0-9]+(?:\.[0-9]+)?)\s*,\s*([0-9]+(?:\.[0-9]+)?)\s*\)\.toDouble\(\)$');
+    if (clampRe.firstMatch(expr) case final m?) {
+      final prefix = expr.substring(0, m.start).trim();
+      if (prefix.startsWith('(') && prefix.endsWith(')')) {
+        var depth = 0;
+        var singleGroup = true;
+        for (var i = 0; i < prefix.length; i++) {
+          final ch = prefix.codeUnitAt(i);
+          if (ch == 0x28) {
+            depth++;
+          } else if (ch == 0x29) {
+            depth--;
+            if (depth == 0 && i < prefix.length - 1) {
+              singleGroup = false;
+              break;
+            }
+          }
+        }
+        if (singleGroup && depth == 0) {
+          return (double.tryParse(m[1]!), double.tryParse(m[2]!));
+        }
+      }
+      return (null, null);
+    }
+
+    const minPrefix = 'math.min<double>(';
+    if (expr.startsWith(minPrefix) && expr.endsWith(')')) {
+      var depth = 0;
+      var commaAt = -1;
+      var wrapsAll = true;
+      for (var i = minPrefix.length - 1; i < expr.length; i++) {
+        final ch = expr.codeUnitAt(i);
+        if (ch == 0x28) {
+          depth++;
+        } else if (ch == 0x29) {
+          depth--;
+          if (depth == 0 && i < expr.length - 1) {
+            wrapsAll = false;
+            break;
+          }
+        } else if (ch == 0x2C && depth == 1 && commaAt < 0) {
+          commaAt = i;
+        }
+      }
+      if (wrapsAll && depth == 0 && commaAt > 0) {
+        final a = expr.substring(minPrefix.length, commaAt).trim();
+        final b = expr.substring(commaAt + 1, expr.length - 1).trim();
+        final numRe = RegExp(r'^[0-9]+(?:\.[0-9]+)?$');
+        final hi = numRe.hasMatch(b)
+            ? double.tryParse(b)
+            : numRe.hasMatch(a)
+            ? double.tryParse(a)
+            : null;
+        return (null, hi);
+      }
+    }
+    return (null, null);
   }
 
   /// [style] set in the emoji face.

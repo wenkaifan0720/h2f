@@ -22,6 +22,10 @@ extension _Inline on Emitter {
   /// - Without emoji: `ClipRect(ShaderMask(BlendMode.srcIn, Text/Text.rich with white glyphs))`.
   /// - With emoji (e.g. `A 👋 B`): `GlyphBackgrounds(Text.rich(GlyphBackgroundSpan(children: ...)))`
   ///   so the gradient runs continuously across `A 👋 B` while emoji renders unmasked on top.
+  ///
+  /// When [sliceStart]..[sliceEnd] is a sub-range of `[0, 1]` (a word piece of
+  /// a wrapping multi-word inline gradient span), the shader rect is shifted
+  /// and scaled horizontally so the gradient flows continuously across words.
   X _buildClippedRunWidget(
     Node owner,
     X grad,
@@ -31,6 +35,8 @@ extension _Inline on Emitter {
     required Map<Map<String, String>, Node> runNodes,
     required Node parentNode,
     bool wraps = true,
+    double sliceStart = 0.0,
+    double sliceEnd = 1.0,
   }) {
     final rtl = _rtl(parentNode);
     final hasEmojiRun = runs.any((p) => p.$2['_emoji-run'] == '1');
@@ -107,6 +113,19 @@ extension _Inline on Emitter {
     final X textW = sameStyle
         ? Call('Text', pos: [_Text._paragraphLiteral(whiteRuns.map((p) => p.$1).join())], named: named)
         : _rich(whiteRuns, whiteBaseT, named, emoji, whiteNodes, parentNode);
+    final isSlice = (sliceStart > 1e-4 || sliceEnd < 1.0 - 1e-4) && (sliceEnd - sliceStart) > 1e-4;
+    final X shaderBody;
+    if (isSlice) {
+      final sa = rtl ? (1.0 - sliceEnd) : sliceStart;
+      final sb = rtl ? (1.0 - sliceStart) : sliceEnd;
+      final w = sb - sa;
+      final shift = double.parse((sa / w).toStringAsFixed(4));
+      final scale = double.parse((1.0 / w).toStringAsFixed(4));
+      final rectLeft = shift == 0 ? 'rect.left' : 'rect.left - rect.width * ${fmt(shift)}';
+      shaderBody = Then(grad, '.createShader(Rect.fromLTWH($rectLeft, rect.top, rect.width * ${fmt(scale)}, rect.height))');
+    } else {
+      shaderBody = Then(grad, '.createShader(rect)');
+    }
     return Call(
       'ClipRect',
       named: {
@@ -114,7 +133,7 @@ extension _Inline on Emitter {
           'ShaderMask',
           named: {
             'blendMode': const Lit('BlendMode.srcIn'),
-            'shaderCallback': Fn('rect', Then(grad, '.createShader(rect)')),
+            'shaderCallback': Fn('rect', shaderBody),
             'child': textW,
           },
           ctorConst: false,
@@ -124,12 +143,16 @@ extension _Inline on Emitter {
   }
 
   /// Whether inline span [kn] (declaring its own `background-clip: text`
-  /// gradient) contains only plain transparent-fill inline text (and optional
-  /// inline emoji) so it can lower directly to one owner-local masked widget
-  /// inside `InlineAtom` with zero whole-flow cloning or atom re-lowering.
+  /// gradient) contains only unbreakable (single-word or `nowrap`) plain
+  /// transparent-fill inline text so it can lower to one `InlineAtom` inside
+  /// its `InlineBox` without breaking words or inflating vertical line height.
   bool _canInlineSelfMaskedSpan(Node kn, Map<String, String> parentT) {
     if (_textClipLayer(kn) == null) return false;
+    final rootT = kn.text ?? parentT;
+    final rootWs = rootT['white-space'] ?? 'normal';
+    final rootWraps = rootWs != 'nowrap' && rootWs != 'pre' && rootT['text-wrap-mode'] != 'nowrap';
     var hasTransparentText = false;
+    final buf = StringBuffer();
     bool scan(Node cur, Map<String, String> curT, {required bool isRoot}) {
       if (!isRoot) {
         if (_display(cur) == 'none' || _isAbs(cur) || _isSrHiddenInput(cur)) return true;
@@ -156,6 +179,7 @@ extension _Inline on Emitter {
       final nextT = cur.text ?? curT;
       for (final kid in cur.kids) {
         if (kid is Run) {
+          buf.write(kid.text);
           if (kid.text.trim().isEmpty) continue;
           final nonEmoji = _Text._emojiParts(kid.text, primary: _face(nextT)).any((p) => !p.$2 && p.$1.trim().isNotEmpty);
           if (nonEmoji) {
@@ -170,7 +194,11 @@ extension _Inline on Emitter {
       return true;
     }
 
-    return scan(kn, parentT, isRoot: true) && hasTransparentText;
+    if (!scan(kn, parentT, isRoot: true) || !hasTransparentText) return false;
+    // Never turn a multi-word wrappable inline span into an indivisible atom:
+    // let it fall through to `InlineBox` so individual words wrap naturally.
+    if (rootWraps && RegExp(r'[ \t\n]').hasMatch(buf.toString().trim())) return false;
+    return true;
   }
 
   /// A block's lines, laid out the way CSS lays them (css_box InlineFlow):
@@ -318,6 +346,68 @@ extension _Inline on Emitter {
           final emojiParts = _Text._emojiParts(shown, primary: _face(t));
           final hasNonEmoji = emojiParts.any((p) => !p.$2 && p.$1.trim().isNotEmpty);
           if (grad != null && hasNonEmoji) {
+            // When wrapping is allowed and the run contains soft-wrap whitespace,
+            // emit word-level masked InlineAtoms separated by normal `InlineText`
+            // whitespace so lines wrap naturally while the gradient flows across
+            // words via proportional horizontal slices.
+            if (canWrap && RegExp(r'[ \t\n]').hasMatch(shown)) {
+              final trimStart = shown.length - shown.trimLeft().length;
+              final trimLen = shown.trim().length;
+              var offset = 0;
+              var lastWasAtom = false;
+              for (final m in RegExp(r'[ \t\n]+|[^ \t\n]+').allMatches(shown)) {
+                final tok = m[0]!;
+                final tokStart = offset;
+                offset += tok.length;
+                if (tok.trim().isEmpty) {
+                  final wsCall = Call('InlineText', pos: [Lit.string(tok)]);
+                  out.add(wsCall);
+                  spaces.wrote(out, wsCall, tok);
+                  lastWasAtom = false;
+                  continue;
+                }
+                final tokEmoji = _Text._emojiParts(tok, primary: _face(t));
+                final tokHasNonEmoji = tokEmoji.any((p) => !p.$2 && p.$1.trim().isNotEmpty);
+                if (!tokHasNonEmoji) {
+                  for (final (part, _) in tokEmoji) {
+                    final emojiSt = {..._inEmojiFace(t), 'color': '#000000', '_raw-fill': '1'}
+                      ..remove('-webkit-text-fill-color');
+                    final call = Call('InlineText', pos: [Lit.string(part)], named: {'style': _spanStyle(emojiSt, t, emoji)});
+                    out.add(call);
+                    spaces.wrote(out, call, part);
+                  }
+                  lastWasAtom = false;
+                  continue;
+                }
+                final runParts = <(String, Map<String, String>)>[];
+                final runNodes = <Map<String, String>, Node>{};
+                for (final (part, isEmoji) in tokEmoji) {
+                  final st = isEmoji ? _inEmojiFace(t) : t;
+                  runNodes[st] = parentNode;
+                  runParts.add((part, st));
+                }
+                final sa = trimLen > 0 ? ((tokStart - trimStart) / trimLen).clamp(0.0, 1.0) : 0.0;
+                final sb = trimLen > 0 ? ((tokStart + tok.length - trimStart) / trimLen).clamp(0.0, 1.0) : 1.0;
+                final masked = _buildClippedRunWidget(
+                  runClip.owner,
+                  grad,
+                  runParts,
+                  t,
+                  emoji: emoji,
+                  runNodes: runNodes,
+                  parentNode: parentNode,
+                  wraps: true,
+                  sliceStart: sa,
+                  sliceEnd: sb,
+                );
+                spaces.content();
+                out.add(Call('InlineAtom', named: {'child': masked}));
+                lastWasAtom = true;
+              }
+              prevWasAtom = lastWasAtom;
+              prevEndedBreakOrOpen = isOpenOrSpace(shown);
+              continue;
+            }
             final runParts = <(String, Map<String, String>)>[];
             final runNodes = <Map<String, String>, Node>{};
             for (final (part, isEmoji) in emojiParts) {
@@ -337,6 +427,7 @@ extension _Inline on Emitter {
             );
             spaces.content();
             out.add(Call('InlineAtom', named: {'child': masked}));
+            prevWasAtom = true;
             prevEndedBreakOrOpen = isOpenOrSpace(shown);
             continue;
           }
@@ -480,11 +571,14 @@ extension _Inline on Emitter {
         }
         relDy = _offset(kn, 'top', 'bottom');
       }
-      // Pure-text inline `<span>` with its own `background-clip: text` gradient:
-      // emit one self-contained owner-local masked widget inside InlineAtom so
-      // padding/opacity/sibling-atoms/arbitrary gradient counts stay O(k) with
-      // exact [0..1] owner-local gradient bounds and zero whole-flow cloning.
-      if (relShare == 0 && _canInlineSelfMaskedSpan(kn, t)) {
+      final kStyle = _textStyle(kt, emoji: emoji, parent: t, node: kn, parentNode: parentNode);
+      final kFont = _inlineFont(kt);
+      // Unbreakable pure-text inline `<span>` with its own `background-clip: text`:
+      // keep the outer `InlineBox` so CSS inline padding/border/margin/opacity/
+      // offset apply with zero vertical line-box height inflation, and emit the
+      // content as one owner-local masked `InlineAtom`.
+      List<X>? selfMaskedKids;
+      if (_canInlineSelfMaskedSpan(kn, t)) {
         final layer = _textClipLayer(kn)!;
         final grad = _textClipGradient(kn, layer);
         if (grad != null) {
@@ -513,7 +607,7 @@ extension _Inline on Emitter {
           if (spanRuns.isNotEmpty) {
             final kWs = kt['white-space'] ?? 'normal';
             final kWraps = kWs != 'nowrap' && kWs != 'pre' && kt['text-wrap-mode'] != 'nowrap';
-            X child = _buildClippedRunWidget(
+            final masked = _buildClippedRunWidget(
               kn,
               grad,
               spanRuns,
@@ -523,43 +617,11 @@ extension _Inline on Emitter {
               parentNode: kn,
               wraps: kWraps,
             );
-            if (!pad.isZero) child = Call('Padding', named: {'padding': _insets(pad, of: kn), 'child': child});
-            if (border != null) {
-              child = Call(
-                'DecoratedBox',
-                named: {
-                  'decoration': Call('BoxDecoration', named: {'border': border, 'borderRadius': radius}),
-                  'child': child,
-                },
-              );
-            }
-            if (opacity != null && opacity < 1) {
-              child = Call('Opacity', named: {'opacity': nx(opacity), 'child': child});
-            }
-            if (relDx != 0 || relDy != 0) {
-              child = Call(
-                'Transform.translate',
-                named: {'offset': Call('Offset', pos: [nx(relDx), nx(relDy)]), 'child': child},
-                ctorConst: false,
-              );
-            }
             spaces.content();
-            out.add(
-              Call(
-                'InlineAtom',
-                named: {
-                  'child': child,
-                  'verticalAlign': va,
-                  'margin': margin.isZero ? null : _insets(margin, prop: 'margin', of: kn),
-                },
-              ),
-            );
-            continue;
+            selfMaskedKids = [Call('InlineAtom', named: {'child': masked})];
           }
         }
       }
-      final kStyle = _textStyle(kt, emoji: emoji, parent: t, node: kn, parentNode: parentNode);
-      final kFont = _inlineFont(kt);
       out.add(
         Call(
           'InlineBox',
@@ -581,7 +643,7 @@ extension _Inline on Emitter {
             'opacity': opacity == null || opacity == 1 ? null : nx(opacity),
             'offset': relDx == 0 && relDy == 0 ? null : Call('Offset', pos: [nx(relDx), nx(relDy)]),
             'offsetShare': relShare == 0 ? null : nx(relShare),
-            'children': ListX(_inlineNodes(kn.kids, kt, kStyle, kFont, emoji, spaces, kn)),
+            'children': ListX(selfMaskedKids ?? _inlineNodes(kn.kids, kt, kStyle, kFont, emoji, spaces, kn)),
           },
         )..sourceNode = kn,
       );
