@@ -20,13 +20,11 @@ extension _Backgrounds on Emitter {
 
   String _resolveStopColor(Node n, String color) {
     if (!color.toLowerCase().contains('currentcolor')) return color;
-    for (Node? cur = n; cur != null; cur = cur.parent) {
-      final ink = cur['color'] ?? cur.text?['color'];
-      if (ink != null && !ink.toLowerCase().contains('currentcolor')) {
-        return color.replaceAll(RegExp('currentcolor', caseSensitive: false), ink);
-      }
-    }
-    return color.replaceAll(RegExp('currentcolor', caseSensitive: false), '#000000');
+    final argb = _paintColorArgb(n, color);
+    if (argb != null) return _hex(argb);
+    final fg = _paintColorArgb(n, 'currentcolor');
+    final rep = fg == null ? '#000000' : _hex(fg);
+    return color.replaceAll(RegExp('currentcolor', caseSensitive: false), rep);
   }
 
   List<(String, X)> _backgroundLayers(Node n) {
@@ -153,9 +151,35 @@ extension _Backgrounds on Emitter {
     return out;
   }
 
-  /// Returns the top `background-clip: text` gradient layer when [n] clips a
-  /// supported gradient to non-opaque text glyphs, or null otherwise.
-  String? _textClipGradientLayer(Node n) {
+  static bool _isExplicitTextFill(String? v) {
+    if (v == null) return false;
+    final low = v.trim().toLowerCase();
+    return low.isNotEmpty && low != 'initial' && low != 'inherit' && low != 'unset' && low != 'currentcolor';
+  }
+
+  /// Resolves the effective CSS glyph fill color for text run [t] at [node],
+  /// honoring `-webkit-text-fill-color` inheritance and precedence over `color`.
+  String _effectiveTextFillColor(Map<String, String> t, {Node? node}) {
+    if (t['_raw-fill'] == '1') return t['color'] ?? '#000000';
+    final fromRun = t['-webkit-text-fill-color'];
+    if (_isExplicitTextFill(fromRun)) return fromRun!;
+    if (fromRun?.trim().toLowerCase() != 'currentcolor') {
+      for (Node? cur = node; cur != null; cur = cur.parent) {
+        final styleFill = cur['-webkit-text-fill-color'];
+        if (_isExplicitTextFill(styleFill)) return styleFill!;
+        if (styleFill?.trim().toLowerCase() == 'currentcolor') break;
+        final textFill = cur.text?['-webkit-text-fill-color'];
+        if (_isExplicitTextFill(textFill)) return textFill!;
+        if (textFill?.trim().toLowerCase() == 'currentcolor') break;
+      }
+    }
+    return t['color'] ?? node?['color'] ?? '#000000';
+  }
+
+  /// Returns the top supported gradient layer on [n] whose `background-clip`
+  /// is `text`, regardless of whether [n]'s own fill is transparent (a child
+  /// span may override `color: transparent`).
+  String? _textClipLayer(Node n) {
     final v = n['background-image'];
     if (v == null || v == 'none') return null;
     final layers = splitCommas(v).map((s) => s.trim()).toList();
@@ -164,14 +188,6 @@ extension _Backgrounds on Emitter {
       for (var i = 0; i < layers.length; i++) i,
     ].firstWhere((i) => clips[i % clips.length] == 'text', orElse: () => -1);
     if (i < 0) return null;
-    final fillRaw =
-        n['-webkit-text-fill-color'] ??
-        n.text?['-webkit-text-fill-color'] ??
-        n['color'] ??
-        n.text?['color'] ??
-        _inheritedText(n)['color'];
-    final fill = fillRaw == null ? null : cssColor(_resolveStopColor(n, fillRaw));
-    if (fill == null || (fill >>> 24) == 0xFF) return null;
     final layer = layers[i];
     if (!layer.contains('linear-gradient(') &&
         !layer.contains('radial-gradient(') &&
@@ -181,21 +197,107 @@ extension _Backgrounds on Emitter {
     return layer;
   }
 
-  /// Whether [node] or an ancestor actively masks text with a `ShaderMask`
-  /// (`BlendMode.srcIn`) for `background-clip: text` over a transparent fill.
-  bool _inTransparentTextClip(Node? node) {
-    for (Node? cur = node; cur != null; cur = cur.parent) {
-      if (_textClipGradientLayer(cur) != null) return true;
+  /// Whether every `background-image` layer on [n] clips strictly to `text`
+  /// with a supported gradient (so a plain inline `<span>` can stay in
+  /// `Text.rich` without dropping into `InlineFlow` or `InlineAtom`).
+  bool _isPureTextClipBg(Node n) {
+    final v = n['background-image'];
+    if (v == null || v == 'none') return false;
+    final layers = splitCommas(v).map((s) => s.trim()).toList();
+    final clips = splitCommas(n['background-clip'] ?? 'border-box').map((s) => s.trim()).toList();
+    var anyGrad = false;
+    for (var i = 0; i < layers.length; i++) {
+      final layer = layers[i];
+      if (layer == 'none') continue;
+      if (clips[i % clips.length] != 'text') return false;
+      if (!layer.contains('linear-gradient(') &&
+          !layer.contains('radial-gradient(') &&
+          !layer.contains('conic-gradient(')) {
+        return false;
+      }
+      anyGrad = true;
     }
-    return false;
+    return anyGrad;
+  }
+
+  X? _textClipGradient(Node n, String layer) => layer.contains('linear-gradient(')
+      ? _linearGradient(n, layer)
+      : layer.contains('radial-gradient(')
+      ? _radialGradient(n, layer)
+      : layer.contains('conic-gradient(')
+      ? _conicGradient(n, layer)
+      : null;
+
+  /// Whether [n]'s entire content body can safely be wrapped in a single
+  /// whole-box `ShaderMask(BlendMode.srcIn)`: true only when [n] declares a
+  /// `background-clip: text` gradient, contains transparent-fill text, and has
+  /// zero opaque child boxes, replaced elements, or non-transparent text runs
+  /// that a whole-box `ShaderMask` would erroneously tint into the gradient.
+  bool _canWholeBoxTextClip(Node n) {
+    if (_textClipLayer(n) == null) return false;
+    if (_display(n) == 'inline') return false;
+    var hasTransparentText = false;
+
+    bool checkSubtree(Node cur, {required bool isRoot}) {
+      if (!isRoot) {
+        if (_display(cur) == 'none') return true;
+        if (cur.control != null ||
+            const {'img', 'svg', 'canvas', 'video', 'hr', 'input', 'select', 'textarea', 'meter', 'progress'}
+                .contains(cur.tag)) {
+          return false;
+        }
+        if ((_paintColorArgb(cur, cur['background-color']) ?? 0) >>> 24 != 0) return false;
+        final bgImg = cur['background-image'];
+        if (bgImg != null && bgImg != 'none') return false;
+        if (!_border(cur).isZero) return false;
+        if (_drawsShadow(cur['box-shadow'], inset: false) || _drawsShadow(cur['box-shadow'], inset: true)) {
+          return false;
+        }
+        final outStyle = cur['outline-style'];
+        if (outStyle != null && outStyle != 'none' && outStyle != 'hidden' && outStyle != 'auto') return false;
+      }
+      var hasDirectText = false;
+      for (final kid in cur.kids) {
+        if (kid is Run) {
+          if (kid.text.trim().isNotEmpty) hasDirectText = true;
+        } else if (kid is Node) {
+          if (!checkSubtree(kid, isRoot: false)) return false;
+        }
+      }
+      if (hasDirectText) {
+        final eff = _effectiveTextFillColor(cur.text ?? _inheritedText(cur), node: cur);
+        final argb = _paintColorArgb(cur, eff);
+        if (argb == null || (argb >>> 24) != 0) return false;
+        hasTransparentText = true;
+      }
+      return true;
+    }
+
+    final rootFill = _paintColorArgb(n, _effectiveTextFillColor(n.text ?? _inheritedText(n), node: n));
+    final rootTransparent = rootFill != null && (rootFill >>> 24) == 0;
+    return checkSubtree(n, isRoot: true) && (hasTransparentText || rootTransparent);
+  }
+
+  /// Nearest ancestor (or self) declaring a supported `background-clip: text`
+  /// gradient, and whether that ancestor applies a whole-box `ShaderMask`.
+  ({Node owner, String layer, bool wholeBox})? _nearestTextClip(Node? node) {
+    for (Node? cur = node; cur != null; cur = cur.parent) {
+      if (_textClipLayer(cur) case final layer?) {
+        return (owner: cur, layer: layer, wholeBox: _canWholeBoxTextClip(cur));
+      }
+      // An opaque intermediate box background paints over ancestor backgrounds.
+      if ((_paintColorArgb(cur, cur['background-color']) ?? 0) >>> 24 == 0xFF) return null;
+    }
+    return null;
   }
 
   /// `background-clip: text` (css-backgrounds-4 4.2.1): a layer cut to the
-  /// box's text, painted under it. Where the text's fill is clear
-  /// (`-webkit-text-fill-color: transparent` or `color: transparent`) the
-  /// layer is what the text shows: [body], the content, drawn in the top such
-  /// gradient ([ShaderMask], srcIn: the gradient where the glyphs are), as
-  /// scorebug's two-tone digits are. An opaque fill covers the layer.
+  /// box's text, painted under it. Where every painted descendant is
+  /// transparent-fill text ([_canWholeBoxTextClip]), wrap [body] in a single
+  /// `ClipRect(ShaderMask(srcIn))`. Where opaque child spans or opaque child
+  /// boxes coexist with transparent text, leave [body] unmasked here so opaque
+  /// descendants keep their real colors while `_buildPlainText` masks only the
+  /// transparent text runs.
   X? _textClip(Node n, X? body) {
     final v = n['background-image'];
     if (body == null || v == null || v == 'none') return body;
@@ -205,27 +307,20 @@ extension _Backgrounds on Emitter {
       for (var i = 0; i < layers.length; i++) i,
     ].firstWhere((i) => clips[i % clips.length] == 'text', orElse: () => -1);
     if (i < 0) return body;
-    final fillRaw =
-        n['-webkit-text-fill-color'] ??
-        n.text?['-webkit-text-fill-color'] ??
-        n['color'] ??
-        n.text?['color'] ??
-        _inheritedText(n)['color'];
-    final fill = fillRaw == null ? null : cssColor(_resolveStopColor(n, fillRaw));
-    if (fill == null || (fill >>> 24) == 0xFF) return body;
-    if ((fill >>> 24) != 0) stats.gap('background-clip: text under a fill not clear');
+    final effFill = _effectiveTextFillColor(n.text ?? _inheritedText(n), node: n);
+    final fill = _paintColorArgb(n, effFill);
+    if (fill != null && (fill >>> 24) != 0 && (fill >>> 24) != 0xFF) {
+      stats.gap('background-clip: text under a fill not clear');
+    }
     final layer = layers[i];
-    final g = layer.contains('linear-gradient(')
-        ? _linearGradient(n, layer)
-        : layer.contains('radial-gradient(')
-        ? _radialGradient(n, layer)
-        : layer.contains('conic-gradient(')
-        ? _conicGradient(n, layer)
-        : null;
+    final g = _textClipGradient(n, layer);
     if (g == null) {
-      stats.gap('background-clip: text of ${layer.split('(').first}');
+      if (fill != null && (fill >>> 24) != 0xFF) {
+        stats.gap('background-clip: text of ${layer.split('(').first}');
+      }
       return body;
     }
+    if (!_canWholeBoxTextClip(n)) return body;
     final glyphs = Call(
       'ShaderMask',
       named: {

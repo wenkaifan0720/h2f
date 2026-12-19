@@ -2674,17 +2674,7 @@ class Emitter {
 
     final blend =
         _mixMode(n['mix-blend-mode']) ?? (n['isolation'] == 'isolate' && _containsBlend(n) ? 'srcOver' : null);
-    final filter = _elementFilter(n['filter']);
-    if (filter != null) {
-      if (blend != null) {
-        drawn = Call('CanvasFiltered', named: {'imageFilter': filter.$1, 'child': drawn});
-      } else {
-        drawn = filter.$2
-            ? Call('ImageFiltered', named: {'imageFilter': filter.$1, 'child': drawn})
-            : Call('ColorFiltered', named: {'colorFilter': filter.$1, 'child': drawn});
-      }
-    }
-    drawn = _applyDropShadows(n, n['filter'], drawn);
+    drawn = _applyElementFilter(n, n['filter'], drawn, inBlend: blend != null);
 
     final clipPath = n['clip-path'];
     if (_polygonClip(clipPath) case final clipper?) {

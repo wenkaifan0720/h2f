@@ -25,11 +25,13 @@ extension _Inline on Emitter {
         'font': face == null ? font : null,
         'face': face,
         'style': style,
-        'textAlign': switch (t['text-align']) {
+        'textAlign': switch ((t['text-align'] ?? n['text-align'] ?? 'start').trim().toLowerCase()) {
           'center' || '-webkit-center' => const Lit('TextAlign.center'),
-          'right' || 'end' || '-webkit-right' => const Lit('TextAlign.right'),
+          'left' || '-webkit-left' => _rtl(n) ? const Lit('TextAlign.left') : null,
+          'right' || '-webkit-right' => const Lit('TextAlign.right'),
+          'end' => _rtl(n) ? const Lit('TextAlign.left') : const Lit('TextAlign.right'),
           'justify' => const Lit('TextAlign.justify'),
-          _ => null,
+          _ => _rtl(n) ? const Lit('TextAlign.right') : null,
         },
         'textIndent': indent == null || indent == 0 ? null : nx(indent),
         'whiteSpace': _whiteSpace(t['white-space']),
@@ -716,6 +718,7 @@ extension _Inline on Emitter {
   (Call, Call?)? _pickTextBasePair() {
     const keys = [
       'color',
+      '-webkit-text-fill-color',
       'font-family',
       'font-size',
       'font-weight',
@@ -1082,7 +1085,8 @@ extension _Inline on Emitter {
     if (cascade.color) {
       final raw = n.text?['color'] ?? n['color'];
       final rawArgb = raw == null ? null : cssColor(raw);
-      if (raw != null && !(rawArgb != null && (rawArgb >>> 24) == 0 && _inTransparentTextClip(n))) {
+      final clip = _nearestTextClip(n);
+      if (raw != null && !(rawArgb != null && (rawArgb >>> 24) == 0 && clip != null && clip.wholeBox)) {
         final cx = _color(raw);
         mergeNamed['color'] = cx;
         nextNamed['color'] = cx;
@@ -1306,15 +1310,28 @@ extension _Inline on Emitter {
       height = _lineHeightPx(t) / size;
     }
     final italic = (t['font-style'] ?? 'normal').startsWith('italic') || (t['font-style'] ?? '').startsWith('oblique');
-    final dec = _textDecoration(node, t);
+    final dec = t['_mask-hidden'] == '1'
+        ? (line: null, color: null, style: null, thickness: null)
+        : _textDecoration(node, t);
+    final effNode = node ?? _useNode;
     final rawColor = t['color'] ?? '#000000';
-    final rawColorArgb = cssColor(rawColor);
+    final effectiveFill = _effectiveTextFillColor(t, node: effNode);
+    final effectiveArgb = effNode == null ? cssColor(effectiveFill) : _paintColorArgb(effNode, effectiveFill);
+    final clipInfo = t['_raw-fill'] == '1' ? null : _nearestTextClip(effNode);
     final maskedTransparent =
-        rawColorArgb != null && (rawColorArgb >>> 24) == 0 && _inTransparentTextClip(node ?? _useNode);
+        effectiveArgb != null && (effectiveArgb >>> 24) == 0 && clipInfo != null && clipInfo.wholeBox;
+    final X? colorX;
+    if (maskedTransparent) {
+      colorX = _color('#ffffff');
+    } else if (effectiveFill == rawColor && !effectiveFill.toLowerCase().contains('currentcolor')) {
+      colorX = _color(rawColor);
+    } else {
+      colorX = effectiveArgb == null ? _color(effectiveFill) : _color(_hex(effectiveArgb));
+    }
     return Call(
       'TextStyle',
       named: {
-        'color': maskedTransparent ? _color('#ffffff') : _color(rawColor),
+        'color': colorX,
         'fontFamily': Lit(str(family)),
         'package': bundled ? Lit(str(options.package!)) : null,
         'fontSize': fluidFsX ?? nx(size),

@@ -1802,10 +1802,11 @@ extension _ResponsiveSvg on Emitter {
     );
   }
 
-  static final _svgLinearGradRx = RegExp(
-    r'<linearGradient\b([^>]*)>([\s\S]*?)</linearGradient>',
+  static final _svgLinearGradOpenRx = RegExp(
+    r'''<linearGradient\b((?:[^>"']|"[^"]*"|'[^']*')*)>''',
     caseSensitive: false,
   );
+  static final _svgLinearGradCloseRx = RegExp(r'</linearGradient\s*>', caseSensitive: false);
   static final _svgOpenTagRx = RegExp(r'<([a-zA-Z][\w:-]*)\b([^>]*?)(/?)>');
   static final _svgUrlRefRx = RegExp(r'''url\(\s*['"]?#([^)\s'"]+)['"]?\s*\)''', caseSensitive: false);
   static final _svgHrefRefRx = RegExp(r'''\b(?:xlink:)?href\s*=\s*["']#([^"']+)["']''', caseSensitive: false);
@@ -1843,6 +1844,37 @@ extension _ResponsiveSvg on Emitter {
     return s.endsWith('.0') ? s.substring(0, s.length - 2) : s;
   }
 
+  static List<({int start, int end, String attrPart, String inner})> _findPairedLinearGradients(String markup) {
+    final out = <({int start, int end, String attrPart, String inner})>[];
+    var cursor = 0;
+    while (cursor < markup.length) {
+      final open = _svgLinearGradOpenRx.firstMatch(markup.substring(cursor));
+      if (open == null) break;
+      final start = cursor + open.start;
+      final openEnd = cursor + open.end;
+      final rawAttrs = open[1]!;
+      // Self-closing `<linearGradient id="alias" href="#base"/>` has no body;
+      // advance past it so it never consumes a following `</linearGradient>`.
+      if (rawAttrs.trimRight().endsWith('/')) {
+        cursor = openEnd;
+        continue;
+      }
+      final close = _svgLinearGradCloseRx.firstMatch(markup.substring(openEnd));
+      if (close == null) break;
+      final closeStart = openEnd + close.start;
+      final closeEnd = openEnd + close.end;
+      // Guard against malformed unclosed `<linearGradient>` swallowing a later sibling.
+      final nestedOpen = _svgLinearGradOpenRx.firstMatch(markup.substring(openEnd, closeStart));
+      if (nestedOpen != null) {
+        cursor = openEnd + nestedOpen.start;
+        continue;
+      }
+      out.add((start: start, end: closeEnd, attrPart: rawAttrs, inner: markup.substring(openEnd, closeStart)));
+      cursor = closeEnd;
+    }
+    return out;
+  }
+
   /// SVG 1.1 §13.2.2 normalization for `flutter_svg` (`vector_graphics_compiler`):
   /// `flutter_svg` scales diagonal `objectBoundingBox` `<linearGradient>`
   /// endpoints directly by `(W, H)` without transforming the iso-color normal,
@@ -1851,7 +1883,7 @@ extension _ResponsiveSvg on Emitter {
   /// `gradientUnits="userSpaceOnUse"` per referencing shape bounding box.
   static String _normalizeDiagonalSvgGradients(String markup) {
     if (!markup.contains('linearGradient') && !markup.contains('lineargradient')) return markup;
-    final gradMatches = _svgLinearGradRx.allMatches(markup).toList();
+    final gradMatches = _findPairedLinearGradients(markup);
     if (gradMatches.isEmpty) return markup;
 
     final existingIds = <String>{
@@ -1876,8 +1908,8 @@ extension _ResponsiveSvg on Emitter {
     final duplicateIds = <String>{};
 
     for (final gm in gradMatches) {
-      final attrPart = gm[1]!;
-      final inner = gm[2]!;
+      final attrPart = gm.attrPart;
+      final inner = gm.inner;
       final attrs = <String, String>{};
       for (final am in _svgAttrRx.allMatches(attrPart)) {
         attrs[am[2]!.toLowerCase()] = am[5]!;

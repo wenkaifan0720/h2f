@@ -162,7 +162,6 @@ extension _Flow on Emitter {
     final d = _display(k);
     return const {'inline-block', 'inline-flex', 'inline-grid', 'ruby'}.contains(d) ||
         ((k.tag == 'svg' || k.tag == 'img' || k.tag == 'icon') && d == 'inline') ||
-        (d == 'inline' && _textClipGradientLayer(k) != null) ||
         (d == 'inline' &&
             k['position'] == 'relative' &&
             k.kids.any((c) => c is Node && _isAbs(c)) &&

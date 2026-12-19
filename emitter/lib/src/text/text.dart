@@ -577,11 +577,15 @@ extension _Text on Emitter {
     final base = _textStyle(t, emoji: emoji, node: n);
     final clamp = _lineClamp(n);
     final ellipsis = n['text-overflow'] == 'ellipsis' && _clips(n) && (!wraps || clamp != null);
-    final align = switch (t['text-align']) {
-      'center' || '-webkit-center' => 'TextAlign.center',
-      'right' || 'end' || '-webkit-right' => 'TextAlign.right',
-      'justify' => 'TextAlign.justify',
-      _ => null,
+    final ta = (t['text-align'] ?? n['text-align'] ?? 'start').trim().toLowerCase();
+    final rtl = _rtl(n);
+    final (String? align, double alignSign) = switch (ta) {
+      'center' || '-webkit-center' => ('TextAlign.center', 0.0),
+      'left' || '-webkit-left' => (rtl ? 'TextAlign.left' : null, -1.0),
+      'right' || '-webkit-right' => ('TextAlign.right', 1.0),
+      'end' => rtl ? ('TextAlign.left', -1.0) : ('TextAlign.right', 1.0),
+      'justify' => ('TextAlign.justify', rtl ? 1.0 : -1.0),
+      _ => rtl ? ('TextAlign.right', 1.0) : (null, -1.0),
     };
     final singleWideWord = !options.referenceOnly &&
         wraps &&
@@ -598,6 +602,7 @@ extension _Text on Emitter {
     final named = <String, X?>{
       'style': base,
       'textAlign': align == null ? null : Lit(align),
+      'textDirection': rtl ? const Lit('TextDirection.rtl') : null,
       'softWrap': (wraps && !singleWideWord) ? null : const Lit('false'),
       'maxLines': clamp != null ? Lit('$clamp') : null,
       'overflow': clamp != null || ellipsis
@@ -797,22 +802,52 @@ extension _Text on Emitter {
         }
       }
     }
+    // Per-run `background-clip: text` handling for mixed boxes (where opaque
+    // child spans or child boxes prevent a whole-box ShaderMask) and pure
+    // inline `<span>` gradient text (kept inside Text.rich so multi-word
+    // spans wrap naturally without synthetic InlineAtom break opportunities).
+    final runClips = <({Node owner, String layer})?>[];
+    final clipGroups = <Node, String>{};
+    var hasClippedRun = false;
+    var hasOpaqueVisibleRun = false;
+    if (pictured == null) {
+      for (final (s, st) in plainOut) {
+        final runNode = styleNodes[st] ?? n;
+        final visible = !_isBreakControlOnly(s) && s.trim().isNotEmpty;
+        final clip = _nearestTextClip(runNode);
+        if (clip != null && !clip.wholeBox) {
+          final effFill = _effectiveTextFillColor(st, node: runNode);
+          final argb = _paintColorArgb(runNode, effFill);
+          if (argb != null && (argb >>> 24) == 0) {
+            runClips.add((owner: clip.owner, layer: clip.layer));
+            if (visible) {
+              hasClippedRun = true;
+              clipGroups.putIfAbsent(clip.owner, () => clip.layer);
+            }
+            continue;
+          }
+        }
+        runClips.add(null);
+        if (visible) hasOpaqueVisibleRun = true;
+      }
+    }
+    final topNamed = Map<String, X?>.of(named);
     if (pictured == null && sameStyle) {
       // A block containing only a strong or emphasis span uses the span's style.
-      named['style'] = floorLineBoxLh == null
+      topNamed['style'] = floorLineBoxLh == null
           ? firstStyle
           : _textStyle(
               Map<String, String>.of(plainOut.first.$2)..['line-height'] = '${fmt(floorLineBoxLh)}px',
               emoji: emoji,
               node: styleNodes[plainOut.first.$2] ?? n,
             );
-      text = Call('Text', pos: [_Text._paragraphLiteral(plainOut.map((p) => p.$1).join())], named: named);
+      text = Call('Text', pos: [_Text._paragraphLiteral(plainOut.map((p) => p.$1).join())], named: topNamed);
     } else if (hasGapSpan) {
-      text = _richWithGaps(out, t, named, emoji, styleNodes, n);
+      text = _richWithGaps(out, t, topNamed, emoji, styleNodes, n);
     } else if (floorLineBoxLh != null) {
       final effLhStr = '${fmt(floorLineBoxLh)}px';
       final effT = Map<String, String>.of(t)..['line-height'] = effLhStr;
-      named['style'] = _textStyle(effT, emoji: emoji, node: n);
+      topNamed['style'] = _textStyle(effT, emoji: emoji, node: n);
       final effStyleNodes = <Map<String, String>, Node>{};
       final effPlainOut = <(String, Map<String, String>)>[];
       for (final (s, st) in plainOut) {
@@ -820,9 +855,9 @@ extension _Text on Emitter {
         if (styleNodes[st] case final sn?) effStyleNodes[nextSt] = sn;
         effPlainOut.add((s, nextSt));
       }
-      text = _rich(effPlainOut, effT, named, emoji, effStyleNodes, n);
+      text = _rich(effPlainOut, effT, topNamed, emoji, effStyleNodes, n);
     } else {
-      text = _rich(pictured ?? plainOut, t, named, emoji, styleNodes, n);
+      text = _rich(pictured ?? plainOut, t, topNamed, emoji, styleNodes, n);
     }
     final wideWord =
         wraps && !breaks && !singleWideWord && plainOut.any((p) => _longestWord(p.$1, p.$2, node: styleNodes[p.$2] ?? n) > 120);
@@ -896,12 +931,14 @@ extension _Text on Emitter {
         anywhere &&
         (options.referenceOnly ||
             ((isAnonRowFlexRun || inRowFlex || !_widthFromAbove(n, forLayout: true)) && hasLongWord));
-    if (emitOffGrid ||
+    final useLineBox = emitOffGrid ||
         fluidLhRatio != null ||
         narrowGridKeepWords ||
         needsZwspFloor ||
         (options.referenceOnly && (wideWord || hasBreakControl)) ||
-        needsAnywhereBox) {
+        needsAnywhereBox;
+    X wrapLineBox(X child) {
+      if (!useLineBox) return child;
       final (a, d, _, _) = _fontBox(t);
       // Blink keeps the floor of half the leading above the baseline, in
       // whole pixels, and the rest under it (CalculateLeadingSpace): the
@@ -910,7 +947,7 @@ extension _Text on Emitter {
       final exactMetrics = options.referenceOnly && emitOffGrid;
       final face = exactMetrics ? _faceMetrics(t) : null;
       _usesCssBox = true;
-      text = Call(
+      return Call(
         'LineBox',
         named: {
           'keepWords': wraps && !breaks ? null : const Lit('false'),
@@ -919,9 +956,127 @@ extension _Text on Emitter {
           'lineHeight': emitOffGrid ? nx(double.parse(lh.toStringAsFixed(4))) : null,
           'ascent': emitOffGrid && face == null ? nx(double.parse((a + half).toStringAsFixed(4))) : null,
           'face': face,
-          'child': text,
+          'child': child,
         },
       );
+    }
+
+    text = wrapLineBox(text);
+    if (hasClippedRun) {
+      X? buildMaskClip(Node owner, String layer, {required bool singlePass}) {
+        final g = _textClipGradient(owner, layer);
+        if (g == null) return null;
+        final effLhStr = floorLineBoxLh == null ? null : '${fmt(floorLineBoxLh)}px';
+        final maskT = Map<String, String>.of(t)
+          ..remove('-webkit-text-fill-color')
+          ..['_raw-fill'] = '1'
+          ..['text-shadow'] = 'none'
+          ..['color'] = singlePass ? '#ffffff' : 'rgba(0, 0, 0, 0)';
+        if (!singlePass) maskT['_mask-hidden'] = '1';
+        if (effLhStr != null) maskT['line-height'] = effLhStr;
+        final maskStyleNodes = <Map<String, String>, Node>{};
+        final maskPlainOut = <(String, Map<String, String>)>[];
+        for (var idx = 0; idx < plainOut.length; idx++) {
+          final (s, st) = plainOut[idx];
+          final inGroup = singlePass || identical(runClips[idx]?.owner, owner);
+          final nextSt = Map<String, String>.of(st)
+            ..remove('-webkit-text-fill-color')
+            ..['_raw-fill'] = '1'
+            ..['text-shadow'] = 'none'
+            ..['color'] = inGroup ? '#ffffff' : 'rgba(0, 0, 0, 0)';
+          if (!inGroup) nextSt['_mask-hidden'] = '1';
+          if (effLhStr != null) nextSt['line-height'] = effLhStr;
+          if (styleNodes[st] case final sn?) maskStyleNodes[nextSt] = sn;
+          maskPlainOut.add((s, nextSt));
+        }
+        final maskNamed = Map<String, X?>.of(named);
+        X maskText;
+        if (singlePass && sameStyle && !hasGapSpan) {
+          maskNamed['style'] = _textStyle(
+            maskPlainOut.first.$2,
+            emoji: emoji,
+            node: maskStyleNodes[maskPlainOut.first.$2] ?? n,
+          );
+          maskText = Call('Text', pos: [_Text._paragraphLiteral(plainOut.map((p) => p.$1).join())], named: maskNamed);
+        } else if (hasGapSpan) {
+          final maskOut = <(String, Map<String, String>, double?, X?)>[];
+          var plainIdx = 0;
+          for (final (s, st, gap, widget) in out) {
+            if (widget != null) {
+              if (widget is Call && widget.name == 'WidgetSpan' && widget.named['child'] != null) {
+                final clonedChild = _shadowClone(
+                  widget.named['child']!,
+                  stripInnerShadows: true,
+                  budget: [256, 0],
+                );
+                if (clonedChild == null) return null;
+                final spanNamed = Map<String, X?>.of(widget.named)
+                  ..['child'] = Call('Opacity', named: {'opacity': nx(0), 'child': clonedChild});
+                maskOut.add((s, st, gap, Call('WidgetSpan', named: spanNamed)));
+              } else {
+                return null;
+              }
+            } else if (gap != null) {
+              maskOut.add((s, st, gap, null));
+            } else {
+              final (ms, mst) = maskPlainOut[plainIdx++];
+              maskOut.add((ms, mst, null, null));
+            }
+          }
+          maskNamed['style'] = _textStyle(maskT, emoji: emoji, node: n);
+          maskText = _richWithGaps(maskOut, maskT, maskNamed, emoji, maskStyleNodes, n);
+        } else {
+          maskNamed['style'] = _textStyle(maskT, emoji: emoji, node: n);
+          maskText = _rich(maskPlainOut, maskT, maskNamed, emoji, maskStyleNodes, n);
+        }
+        maskText = wrapLineBox(maskText);
+        final masked = Call(
+          'ShaderMask',
+          named: {
+            'blendMode': const Lit('BlendMode.srcIn'),
+            'shaderCallback': Fn('rect', Then(g, '.createShader(rect)')),
+            'child': maskText,
+          },
+          ctorConst: false,
+        );
+        return Call('ClipRect', named: {'child': masked});
+      }
+
+      if (!hasOpaqueVisibleRun && clipGroups.length == 1 && !hasGapSpan) {
+        final e = clipGroups.entries.single;
+        if (buildMaskClip(e.key, e.value, singlePass: true) case final singleMask?) {
+          text = singleMask;
+        }
+      } else {
+        final maskLayers = <X>[];
+        for (final e in clipGroups.entries) {
+          if (buildMaskClip(e.key, e.value, singlePass: false) case final layer?) {
+            maskLayers.add(
+              Call(
+                'Positioned.fill',
+                named: {
+                  'child': Call(
+                    'ExcludeSemantics',
+                    named: {
+                      'child': Call('IgnorePointer', named: {'child': layer}),
+                    },
+                  ),
+                },
+              ),
+            );
+          }
+        }
+        if (maskLayers.isNotEmpty) {
+          text = Call(
+            'Stack',
+            named: {
+              'fit': const Lit('StackFit.passthrough'),
+              'clipBehavior': const Lit('Clip.none'),
+              'children': ListX([...maskLayers, text]),
+            },
+          );
+        }
+      }
     }
     // Text that does not wrap is as wide at its narrowest as at its widest
     // (css-sizing-3 5.1: min-content is the longest line), where Flutter's
@@ -941,15 +1096,6 @@ extension _Text on Emitter {
     final tc0 = _trackingComponents(trackingStyle, node: trackingNode);
     final appleTrack0 = tc0.baseLs + tc0.trak;
     final otherTrack0 = tc0.appleGated ? tc0.baseLs : appleTrack0;
-    final ta = (t['text-align'] ?? n['text-align'] ?? 'start').trim().toLowerCase();
-    final rtl = _rtl(n);
-    final alignSign = switch (ta) {
-      'center' || '-webkit-center' => 0.0,
-      'left' || '-webkit-left' => -1.0,
-      'right' || '-webkit-right' => 1.0,
-      'end' => rtl ? -1.0 : 1.0,
-      _ => rtl ? 1.0 : -1.0,
-    };
     final uniformTrack =
         alignSign != 0.0 &&
         (appleTrack0.abs() >= 1e-4 || otherTrack0.abs() >= 1e-4) &&
@@ -961,6 +1107,21 @@ extension _Text on Emitter {
           final o = tc.appleGated ? tc.baseLs : a;
           return (a - appleTrack0).abs() <= 1e-4 && (o - otherTrack0).abs() <= 1e-4;
         });
+    final fluidTrackingFs = _fluidFontSize(trackingNode, trackingStyle);
+    final fluidTrackingLsRatio = (uniformTrack && fluidTrackingFs != null && tc0.baseLs != 0)
+        ? _fluidLetterSpacingRatio(trackingNode, px(trackingStyle['font-size']) ?? 16.0, tc0.baseLs)
+        : null;
+    final uniformFluidTrack =
+        fluidTrackingLsRatio != null &&
+        plainOut.every((p) {
+          if (_isBreakControlOnly(p.$1)) return true;
+          final pn = styleNodes[p.$2] ?? n;
+          final pfs = _fluidFontSize(pn, p.$2);
+          if (pfs == null || pfs.dart != fluidTrackingFs!.dart) return false;
+          final pls = _trackingComponents(p.$2, node: pn).baseLs;
+          final pr = _fluidLetterSpacingRatio(pn, px(p.$2['font-size']) ?? 16.0, pls);
+          return pr != null && (pr - fluidTrackingLsRatio).abs() < 1e-6;
+        });
     double dxFor(double track) {
       if (!uniformTrack) return 0.0;
       if (!options.referenceOnly && track.abs() < 0.4) return 0.0;
@@ -968,13 +1129,22 @@ extension _Text on Emitter {
       return double.parse((alignSign * track / 2).toStringAsFixed(4));
     }
 
-    final appleDx = dxFor(appleTrack0);
-    final otherDx = dxFor(otherTrack0);
-    final X? dxX = (appleDx == 0.0 && otherDx == 0.0)
-        ? null
-        : ((appleDx - otherDx).abs() < 1e-4 ? nx(appleDx) : _Inline._applePlatformTernary(appleDx, otherDx));
+    final X? dxX;
+    if (uniformFluidTrack &&
+        (options.referenceOnly ||
+            appleTrack0.abs() >= 0.4 ||
+            trackingNode.ranges.any((r) => (px(r.text?['letter-spacing'] ?? r.style['letter-spacing'])?.abs() ?? 0) >= 0.4))) {
+      final coeff = double.parse((alignSign * fluidTrackingLsRatio / 2).toStringAsFixed(6));
+      dxX = Lit('(${_lenX(fluidTrackingFs!).render(false)} * ${fmt(coeff)})', k: false);
+    } else {
+      final appleDx = dxFor(appleTrack0);
+      final otherDx = dxFor(otherTrack0);
+      dxX = (appleDx == 0.0 && otherDx == 0.0)
+          ? null
+          : ((appleDx - otherDx).abs() < 1e-4 ? nx(appleDx) : _Inline._applePlatformTernary(appleDx, otherDx));
+    }
 
-    var dy = 0.0;
+    X? dyX;
     if (!options.referenceOnly &&
         (emitOffGrid || fluidLhRatio != null) &&
         floorLineBoxLh == null &&
@@ -992,18 +1162,34 @@ extension _Text on Emitter {
                 _isBreakControlOnly(p.$1) ||
                 (((px(p.$2['font-size']) ?? fs) - fs).abs() <= 0.01 && (_lineHeightPx(p.$2) - lh).abs() <= 0.01),
           )) {
-        final blinkAscent = pa0 + ((lh - pa0 - pd0) / 2).floorToDouble();
-        final k = fs / m.upem;
-        final metricDiff = (m.ascent + m.descent) * k;
-        final lhRound = lh.roundToDouble();
-        final skiaBase = (lh + metricDiff) / 2 + (lhRound - lh);
-        final delta = blinkAscent - skiaBase;
-        if (delta < -0.52) {
-          dy = double.parse(delta.clamp(-1.5, -0.5).toStringAsFixed(4));
+        if (fluidFs != null && fluidLhRatio != null) {
+          final ascR = double.parse((m.ascent / m.upem).toStringAsFixed(6));
+          final descR = double.parse((-m.descent / m.upem).toStringAsFixed(6));
+          final diffR = double.parse(((m.ascent + m.descent) / m.upem).toStringAsFixed(6));
+          final lhR = double.parse(fluidLhRatio.toStringAsFixed(6));
+          final fsExpr = _lenX(fluidFs).render(false);
+          final aExpr = _Inline._tallerOnMac(face!.file)
+              ? 'final a0 = (fs * ${fmt(ascR)}).roundToDouble(); final a = a0 + ((a0 + d) * 0.15 + 0.5).floorToDouble();'
+              : 'final a = (fs * ${fmt(ascR)}).roundToDouble();';
+          dyX = Lit(
+            '((double fs) { final lh = fs * ${fmt(lhR)}; final d = (fs * ${fmt(descR)}).roundToDouble(); $aExpr final delta = a + ((lh - a - d) / 2).floorToDouble() - (lh + fs * ${fmt(diffR)}) / 2 - (lh.roundToDouble() - lh); return delta < -0.52 ? delta.clamp(-1.5, -0.5).toDouble() : 0.0; })($fsExpr)',
+            k: false,
+          );
+        } else if (fluidFs == null &&
+            plainOut.every((p) => _isBreakControlOnly(p.$1) || _fluidFontSize(styleNodes[p.$2] ?? n, p.$2) == null)) {
+          final blinkAscent = pa0 + ((lh - pa0 - pd0) / 2).floorToDouble();
+          final k = fs / m.upem;
+          final metricDiff = (m.ascent + m.descent) * k;
+          final lhRound = lh.roundToDouble();
+          final skiaBase = (lh + metricDiff) / 2 + (lhRound - lh);
+          final delta = blinkAscent - skiaBase;
+          if (delta < -0.52) {
+            dyX = nx(double.parse(delta.clamp(-1.5, -0.5).toStringAsFixed(4)));
+          }
         }
       }
     }
-    if (dxX != null || dy != 0) {
+    if (dxX != null || dyX != null) {
       // SkParagraph shifts each line by half its first cluster's spacing
       // (whereas Blink adds tracking after drawing ink) and rounds the
       // baseline after leading distribution (whereas Blink floors half
@@ -1012,7 +1198,7 @@ extension _Text on Emitter {
       text = Call(
         'Transform.translate',
         named: {
-          'offset': Call('Offset', pos: [dxX ?? nx(0), nx(dy)]),
+          'offset': Call('Offset', pos: [dxX ?? nx(0), dyX ?? nx(0)]),
           'child': text,
         },
         ctorConst: false,
@@ -1309,6 +1495,7 @@ extension _Text on Emitter {
       ('opacity', '1'),
       ('mix-blend-mode', 'normal'),
     ]) {
+      if (p == 'background-image' && _isPureTextClipBg(k)) continue;
       if ((k[p] ?? none) != none) return false;
     }
     for (final (p, none) in const [('box-shadow', 'none'), ('outline-style', 'none')]) {

@@ -1580,9 +1580,6 @@ class _StyleSheet {
       return Lit('styles.$name', k: true);
     }
     var type = returnType;
-    if (kind == 'padding' && inner.render(false).contains('EdgeInsetsDirectional')) {
-      type = 'EdgeInsetsGeometry';
-    }
     if (kind == 'decoration' && !hasNull && _allBoxDecorations(val)) {
       type = 'BoxDecoration';
     }

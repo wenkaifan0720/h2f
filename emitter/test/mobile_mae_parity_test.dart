@@ -89,12 +89,154 @@ void main() {
       expect(emitAlign('end', '-0.8px'), contains(RegExp(r'Offset\(-0\.4, 0,?\)' )));
     });
 
-    test('RTL reverses start/end polarity while keeping physical left/right', () {
-      expect(emitAlign('start', '0.8px', direction: 'rtl'), contains(RegExp(r'Offset\(0\.4, 0,?\)' )));
-      expect(emitAlign('end', '0.8px', direction: 'rtl'), contains(RegExp(r'Offset\(-0\.4, 0,?\)' )));
-      expect(emitAlign('left', '0.8px', direction: 'rtl'), contains(RegExp(r'Offset\(-0\.4, 0,?\)' )));
-      expect(emitAlign('right', '0.8px', direction: 'rtl'), contains(RegExp(r'Offset\(0\.4, 0,?\)' )));
-      expect(emitAlign('center', '1.2px', direction: 'rtl'), isNot(contains('Transform.translate(')));
+    test('RTL reverses start/end polarity while keeping physical left/right and emits consistent TextAlign + TextDirection.rtl', () {
+      final rtlStart = emitAlign('start', '0.8px', direction: 'rtl');
+      expect(rtlStart, contains('textDirection: .rtl'));
+      expect(rtlStart, contains('textAlign: .right'));
+      expect(rtlStart, contains(RegExp(r'Offset\(0\.4, 0,?\)' )));
+
+      final rtlEnd = emitAlign('end', '0.8px', direction: 'rtl');
+      expect(rtlEnd, contains('textDirection: .rtl'));
+      expect(rtlEnd, contains('textAlign: .left'));
+      expect(rtlEnd, contains(RegExp(r'Offset\(-0\.4, 0,?\)' )));
+
+      final rtlLeft = emitAlign('left', '0.8px', direction: 'rtl');
+      expect(rtlLeft, contains('textDirection: .rtl'));
+      expect(rtlLeft, contains('textAlign: .left'));
+      expect(rtlLeft, contains(RegExp(r'Offset\(-0\.4, 0,?\)' )));
+
+      final rtlRight = emitAlign('right', '0.8px', direction: 'rtl');
+      expect(rtlRight, contains('textDirection: .rtl'));
+      expect(rtlRight, contains('textAlign: .right'));
+      expect(rtlRight, contains(RegExp(r'Offset\(0\.4, 0,?\)' )));
+
+      final rtlCenter = emitAlign('center', '1.2px', direction: 'rtl');
+      expect(rtlCenter, contains('textDirection: .rtl'));
+      expect(rtlCenter, contains('textAlign: .center'));
+      expect(rtlCenter, isNot(contains('Transform.translate(')));
+    });
+
+    test('R5 fluid clamp() font-size and em letter-spacing emit continuous dx and continuous per-width dy', () {
+      final tmp = Directory.systemTemp.createTempSync('h2f_r5_fluid_');
+      try {
+        // 1. Without loaded font metrics: continuous fluid dx, zero sampled dy.
+        final pageNoMetrics = Page.fromJson({
+          'viewport': {'width': 1024, 'height': 900},
+          'root': {
+            'id': 'e0',
+            'tag': 'div',
+            'style': {'display': 'block'},
+            'children': [
+              {
+                'id': 'e1',
+                'tag': 'h1',
+                'style': {
+                  'display': 'block',
+                  'font-size': 'clamp(36px, 4.6vw, 62px)',
+                  'line-height': '1.02',
+                  'letter-spacing': '-1.1776px',
+                },
+                'text': {
+                  'font-size': '47.104px',
+                  'line-height': '48.0461px',
+                  'letter-spacing': '-1.1776px',
+                  'color': 'rgb(26, 22, 19)',
+                },
+                'ranges': [
+                  {
+                    'min': 0,
+                    'max': 639,
+                    'style': {'font-size': '36px', 'letter-spacing': '-0.9px'},
+                    'text': {'font-size': '36px', 'line-height': '36.72px', 'letter-spacing': '-0.9px'},
+                  },
+                  {
+                    'min': 1181,
+                    'max': null,
+                    'style': {'letter-spacing': '-1.55px'},
+                    'text': {'font-size': '62px', 'line-height': '63.24px', 'letter-spacing': '-1.55px'},
+                  },
+                ],
+                'children': [
+                  {'text': 'Houses that hold the quiet of a place.'},
+                ],
+              },
+            ],
+          },
+        }, id: 'r5_fluid');
+        final code = (Emitter(pageNoMetrics, Tokens(), options: const Options(plain: true, states: true))..lower()).render();
+        // Continuous fluid dx expression ((width * 0.046).clamp(36, 62).toDouble() * 0.0125), never fixed sampled 0.5888!
+        expect(code, contains('* 0.0125'));
+        expect(code, isNot(contains('0.5888')));
+        expect(code, contains(RegExp(r'Offset\([^\n]*\* 0\.0125[^\n]*,\s*0,?\s*\)')));
+
+        // 2. With loaded font metrics: dy is computed continuously from runtime fluid fs (not frozen sampled metrics).
+        final font = _writeMetricFont(tmp, 'FluidSerif', upem: 2048, ascent: 1878, descent: -449);
+        final pageWithMetrics = Page.fromJson({
+          'viewport': {'width': 1024, 'height': 900},
+          'fonts': [
+            {'family': 'FluidSerif', 'file': font.path, 'weight': '400', 'style': 'normal'},
+          ],
+          'root': {
+            'id': 'e0',
+            'tag': 'div',
+            'style': {'display': 'block'},
+            'children': [
+              {
+                'id': 'e1',
+                'tag': 'h1',
+                'style': {
+                  'display': 'block',
+                  'font-size': 'clamp(36px, 4.6vw, 62px)',
+                  'line-height': '1.02',
+                  'letter-spacing': '-1.1776px',
+                },
+                'text': {
+                  'font-family': 'FluidSerif',
+                  'font-size': '47.104px',
+                  'line-height': '48.0461px',
+                  'letter-spacing': '-1.1776px',
+                  'color': 'rgb(26, 22, 19)',
+                },
+                'ranges': [
+                  {
+                    'min': 0,
+                    'max': 639,
+                    'style': {'font-size': '36px', 'letter-spacing': '-0.9px'},
+                    'text': {
+                      'font-family': 'FluidSerif',
+                      'font-size': '36px',
+                      'line-height': '36.72px',
+                      'letter-spacing': '-0.9px',
+                    },
+                  },
+                  {
+                    'min': 1181,
+                    'max': null,
+                    'style': {'letter-spacing': '-1.55px'},
+                    'text': {
+                      'font-family': 'FluidSerif',
+                      'font-size': '62px',
+                      'line-height': '63.24px',
+                      'letter-spacing': '-1.55px',
+                    },
+                  },
+                ],
+                'children': [
+                  {'text': 'Houses that hold the quiet of a place.'},
+                ],
+              },
+            ],
+          },
+        }, id: 'r5_fluid_metrics');
+        final mCode = (Emitter(pageWithMetrics, Tokens(), options: const Options(plain: true, states: true))..lower()).render();
+        expect(mCode, contains('* 0.0125'));
+        expect(mCode, isNot(contains('0.5888')));
+        // Fluid branch computes continuous per-width dy from ((width * 0.046).clamp(36, 62).toDouble()).
+        expect(mCode, contains('((double fs) {'));
+        expect(mCode, contains('((width * 0.046).clamp(36, 62).toDouble())'));
+      } finally {
+        tmp.deleteSync(recursive: true);
+      }
     });
 
     test('threshold is 0.4px in production mode', () {
@@ -286,6 +428,114 @@ void main() {
       expect(code, contains("Text('Gradient Headline', style: TextStyle(color: Color(0xFFFFFFFF))"));
     });
 
+    test('5a-ext: background-clip: text honors -webkit-text-fill-color precedence & preserves opaque descendants', () {
+      // 1. Opaque -webkit-text-fill-color overrides color: transparent (must NOT be invisible or ShaderMask'd).
+      final overridden = _emit({
+        'id': 'root',
+        'tag': 'div',
+        'style': {
+          'display': 'block',
+          'width': '300px',
+          'background-image': 'linear-gradient(90deg, #0000ff, #00ff00)',
+          'background-clip': 'text',
+          'color': 'transparent',
+          '-webkit-text-fill-color': '#111111',
+        },
+        'text': {
+          'font-family': 'sans-serif',
+          'font-size': '20px',
+          'line-height': '24px',
+          'color': 'transparent',
+          '-webkit-text-fill-color': '#111111',
+        },
+        'children': [
+          {'text': 'Visible Dark Text'},
+        ],
+      });
+      expect(overridden, isNot(contains('ShaderMask(')));
+      expect(overridden, contains('Color(0xFF111111)'));
+
+      // 2. Mixed opaque child span + opaque child box inside bg-clip-text:
+      // yellow box must NOT sit under ShaderMask, and opaque red span keeps red outside mask!
+      final mixed = _emit({
+        'id': 'root',
+        'tag': 'div',
+        'style': {
+          'display': 'block',
+          'width': '320px',
+          'background-image': 'linear-gradient(90deg, #0000ff, #00ff00)',
+          'background-clip': 'text',
+          'color': 'rgba(0, 0, 0, 0)',
+        },
+        'text': {
+          'font-family': 'sans-serif',
+          'font-size': '20px',
+          'line-height': '26px',
+          'color': 'rgba(0, 0, 0, 0)',
+        },
+        'children': [
+          {'text': 'Grad '},
+          {
+            'id': 'red',
+            'tag': 'span',
+            'style': {'display': 'inline', 'color': '#ff0000'},
+            'text': {'font-family': 'sans-serif', 'font-size': '20px', 'line-height': '26px', 'color': '#ff0000'},
+            'children': [
+              {'text': 'Red'},
+            ],
+          },
+          {
+            'id': 'box',
+            'tag': 'div',
+            'style': {'display': 'block', 'width': '80px', 'height': '24px', 'background-color': '#ffff00'},
+          },
+        ],
+      });
+      expect(mixed, contains('ShaderMask('));
+      expect(mixed, contains('ExcludeSemantics('));
+      expect(mixed, contains('Color(0xFFFF0000)'));
+      expect(mixed, contains('Color(0xFFFFFF00)'));
+      // Yellow child box is emitted outside the ShaderMask (Column sibling of the text Stack, not wrapped by ShaderMask).
+      expect(mixed.indexOf('Color(0xFFFFFF00)'), greaterThan(mixed.indexOf('ShaderMask(')));
+
+      // 3. Inline <span> with bg-clip-text stays in Text.rich (no InlineAtom, no WidgetSpan, no mid-word ZWSP).
+      final inlineSpan = _emit({
+        'id': 'p',
+        'tag': 'p',
+        'style': {'display': 'block', 'width': '260px', 'color': '#111111'},
+        'text': {'font-family': 'sans-serif', 'font-size': '16px', 'line-height': '22px', 'color': '#111111'},
+        'children': [
+          {'text': 'foo'},
+          {
+            'id': 'g1',
+            'tag': 'span',
+            'style': {
+              'display': 'inline',
+              'background-image': 'linear-gradient(90deg, #0000ff, #00ff00)',
+              'background-clip': 'text',
+              'color': 'rgba(0, 0, 0, 0)',
+            },
+            'text': {
+              'font-family': 'sans-serif',
+              'font-size': '16px',
+              'line-height': '22px',
+              'color': 'rgba(0, 0, 0, 0)',
+            },
+            'children': [
+              {'text': 'bar multi word'},
+            ],
+          },
+        ],
+      });
+      expect(inlineSpan, contains('Text.rich('));
+      expect(inlineSpan, contains('ShaderMask('));
+      expect(inlineSpan, contains('ExcludeSemantics('));
+      expect(inlineSpan, isNot(contains('InlineAtom')));
+      expect(inlineSpan, isNot(contains('InlineFlow')));
+      expect(inlineSpan, isNot(contains('WidgetSpan')));
+      expect(inlineSpan, isNot(contains(r'\u200B')));
+    });
+
     test('5b: opacity percentage syntax lowers to normalized [0, 1] double', () {
       final code = _emit({
         'id': 'root',
@@ -359,6 +609,42 @@ void main() {
       expect(code, contains('Color(0x80EF4444)'));
     });
 
+    test('5c-ext: currentColor in gradient stops resolves element own color-mix() instead of parent color', () {
+      final code = _emit({
+        'id': 'parent',
+        'tag': 'div',
+        'style': {'display': 'block', 'width': '200px', 'color': '#ff0000'},
+        'children': [
+          {
+            'id': 'child1',
+            'tag': 'div',
+            'style': {
+              'display': 'block',
+              'width': '100px',
+              'height': '20px',
+              'color': 'color-mix(in srgb, red 50%, blue)',
+              'background-image': 'linear-gradient(90deg, currentColor, transparent)',
+            },
+          },
+          {
+            'id': 'child2',
+            'tag': 'div',
+            'style': {
+              'display': 'block',
+              'width': '110px',
+              'height': '20px',
+              'color': 'color-mix(in srgb, currentcolor 50%, lime)',
+              'background-image': 'linear-gradient(90deg, currentColor, transparent)',
+            },
+          },
+        ],
+      });
+      // child1: 50% red + 50% blue = #800080; child2: 50% inherited red + 50% lime (#00ff00) = #808000.
+      expect(code, contains('Color(0xFF800080)'));
+      expect(code, contains('Color(0xFF808000)'));
+      expect(code, isNot(contains('Color(0xFFFF0000)')));
+    });
+
     test('5d: filter: drop-shadow emits behind-child Stack and guards keys & stateful descendants', () {
       // 1. Static card with drop-shadow + keys enabled: emits Stack and strips Key from clone.
       final keyed = _emit(
@@ -391,6 +677,7 @@ void main() {
       );
       expect(keyed, contains('Stack('));
       expect(keyed, contains('Positioned.fill('));
+      expect(keyed, contains('ExcludeSemantics('));
       expect(keyed, contains('IgnorePointer('));
       expect(keyed, contains(RegExp(r'Offset\(0, 4,?\)' )));
       expect(keyed, contains('ImageFilter.blur(sigmaX: 8, sigmaY: 8'));
@@ -418,6 +705,81 @@ void main() {
       });
       expect(interactive, isNot(contains('ColorFiltered(')));
       expect(interactive, isNot(contains('ImageFilter.blur(')));
+    });
+
+    test('5d-ext: nested drop-shadow stays linear/bounded and CSS filter ordering is preserved', () {
+      // 1. Depth-9 nested drop-shadow must NOT explode exponentially (O(2^9) = 512 copies).
+      Map<String, Object?> cur = {
+        'id': 'leaf',
+        'tag': 'span',
+        'style': {'display': 'inline'},
+        'text': {'font-family': 'sans-serif', 'font-size': '14px', 'line-height': '20px'},
+        'children': [
+          {'text': 'Deep Label'},
+        ],
+      };
+      for (var d = 8; d >= 0; d--) {
+        cur = {
+          'id': 'd$d',
+          'tag': 'div',
+          'style': {'display': 'block', 'filter': 'drop-shadow(0px 2px 2px rgba(0, 0, 0, 0.2))'},
+          'children': [cur],
+        };
+      }
+      final deep = _emit(cur);
+      expect(deep.length, lessThan(8192));
+      expect(RegExp(r'Positioned\.fill\(').allMatches(deep).length, lessThanOrEqualTo(15));
+
+      // 2. Chained drop-shadow(10px 0) drop-shadow(0 10px): second shadow also shadows the first!
+      final chained = _emit({
+        'id': 'box',
+        'tag': 'div',
+        'style': {
+          'display': 'block',
+          'width': '40px',
+          'height': '40px',
+          'background-color': '#111111',
+          'filter': 'drop-shadow(10px 0px 0px #ff0000) drop-shadow(0px 10px 0px #0000ff)',
+        },
+      });
+      // Outer Stack carries Offset(0, 10) shadow whose cloned child includes an inner Stack
+      // with the first shadow (Offset(10, 0), possibly hoisted via CSE) AND the foreground Stack!
+      expect(RegExp(r'Offset\(0, 10,?\)').allMatches(chained).length, 1);
+      expect(RegExp(r'Offset\(10, 0,?\)').allMatches(chained).length, greaterThanOrEqualTo(1));
+      expect(RegExp(r'Stack\(').allMatches(chained).length, 3);
+      expect(RegExp(r'Positioned\.fill\(').allMatches(chained).length, 3);
+
+      // 3. Filter pipeline order: `blur(4px) drop-shadow(...)` vs `drop-shadow(...) blur(4px)`.
+      final blurThenShadow = _emit({
+        'id': 'b1',
+        'tag': 'div',
+        'style': {
+          'display': 'block',
+          'width': '40px',
+          'height': '40px',
+          'background-color': '#111111',
+          'filter': 'blur(4px) drop-shadow(0px 6px 0px #ff0000)',
+        },
+      });
+      final shadowThenBlur = _emit({
+        'id': 'b2',
+        'tag': 'div',
+        'style': {
+          'display': 'block',
+          'width': '40px',
+          'height': '40px',
+          'background-color': '#111111',
+          'filter': 'drop-shadow(0px 6px 0px #ff0000) blur(4px)',
+        },
+      });
+      final blurThenShadowRet = blurThenShadow.substring(blurThenShadow.indexOf('return '));
+      final shadowThenBlurRet = shadowThenBlur.substring(shadowThenBlur.indexOf('return '));
+      // In `blur() drop-shadow()`, Stack is the OUTER widget in the return tree (blur is inside Stack / CSE-hoisted child).
+      expect(blurThenShadowRet, contains('Stack('));
+      expect(blurThenShadowRet, isNot(contains('ImageFiltered(')));
+      expect(blurThenShadow, contains('ImageFilter.blur(sigmaX: 4'));
+      // In `drop-shadow() blur()`, ImageFiltered(blur(4)) wraps Stack in the return tree.
+      expect(shadowThenBlurRet.indexOf('ImageFilter.blur(sigmaX: 4'), lessThan(shadowThenBlurRet.indexOf('Stack(')));
     });
   });
 
@@ -533,6 +895,32 @@ void main() {
       );
       expect(squareCode, isNot(contains('userSpaceOnUse')));
     });
+
+    test('self-closing <linearGradient href="..."/> does not consume next sibling </linearGradient>', () {
+      final code = emitSvg(
+        '<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 200 100">'
+        '<defs>'
+        '<linearGradient id="base" x1="0%" y1="0%" x2="100%" y2="100%">'
+        '<stop offset="0%" stop-color="#f00"/><stop offset="100%" stop-color="#00f"/>'
+        '</linearGradient>'
+        '<linearGradient id="alias" href="#base"/>'
+        '<linearGradient id="other" x1="0%" y1="0%" x2="100%" y2="100%">'
+        '<stop offset="0%" stop-color="#0f0"/><stop offset="100%" stop-color="#ff0"/>'
+        '</linearGradient>'
+        '</defs>'
+        '<rect x="0" y="0" width="20" height="20" fill="url(#alias)"/>'
+        '<rect x="0" y="0" width="200" height="40" fill="url(#other)"/>'
+        '<rect x="0" y="50" width="40" height="50" fill="url(#other)"/>'
+        '</svg>',
+      );
+      expect(code, contains('id="other" gradientUnits="userSpaceOnUse"'));
+      expect(code, contains('id="other_u1" gradientUnits="userSpaceOnUse"'));
+      // Self-closing alias must remain intact and appear only once (never duplicated into cloned sibling).
+      expect(RegExp(r'id="alias"').allMatches(code).length, 1);
+      expect(code, contains('href="#base"'));
+      // Base gradient referenced by alias stays untouched.
+      expect(code, isNot(contains('id="base" gradientUnits="userSpaceOnUse"')));
+    });
   });
 
   group('Live Flutter analyze & widget test across all 6 fixes', () {
@@ -600,6 +988,87 @@ void main() {
                 },
               },
               {
+                'id': 'shadow_lbl',
+                'tag': 'div',
+                'style': {
+                  'display': 'block',
+                  'filter': 'drop-shadow(0px 2px 4px rgba(0, 0, 0, 0.3))',
+                },
+                'text': {'font-family': 'sans-serif', 'font-size': '16px', 'line-height': '20px', 'color': '#111111'},
+                'children': [
+                  {'text': 'Shadowed Semantics Label'},
+                ],
+              },
+              {
+                'id': 'mixed_clip',
+                'tag': 'div',
+                'style': {
+                  'display': 'block',
+                  'width': '300px',
+                  'background-image': 'linear-gradient(90deg, #0000ff, #00ff00)',
+                  'background-clip': 'text',
+                  'color': 'rgba(0, 0, 0, 0)',
+                },
+                'text': {
+                  'font-family': 'sans-serif',
+                  'font-size': '28px',
+                  'font-weight': '700',
+                  'line-height': '34px',
+                  'color': 'rgba(0, 0, 0, 0)',
+                },
+                'children': [
+                  {'text': 'MMMM '},
+                  {
+                    'id': 'mixed_red',
+                    'tag': 'span',
+                    'style': {'display': 'inline', 'color': '#ff0000'},
+                    'text': {
+                      'font-family': 'sans-serif',
+                      'font-size': '28px',
+                      'font-weight': '700',
+                      'line-height': '34px',
+                      'color': '#ff0000',
+                    },
+                    'children': [
+                      {'text': 'MMMM'},
+                    ],
+                  },
+                  {
+                    'id': 'mixed_yellow',
+                    'tag': 'div',
+                    'style': {
+                      'display': 'block',
+                      'width': '120px',
+                      'height': '24px',
+                      'background-color': '#ffff00',
+                    },
+                  },
+                ],
+              },
+              {
+                'id': 'fill_override',
+                'tag': 'div',
+                'style': {
+                  'display': 'block',
+                  'width': '240px',
+                  'background-image': 'linear-gradient(90deg, #0000ff, #00ff00)',
+                  'background-clip': 'text',
+                  'color': 'transparent',
+                  '-webkit-text-fill-color': '#111111',
+                },
+                'text': {
+                  'font-family': 'sans-serif',
+                  'font-size': '28px',
+                  'font-weight': '700',
+                  'line-height': '34px',
+                  'color': 'transparent',
+                  '-webkit-text-fill-color': '#111111',
+                },
+                'children': [
+                  {'text': 'MMMM'},
+                ],
+              },
+              {
                 'id': 'sel',
                 'tag': 'select',
                 'attrs': <String, String>{},
@@ -665,16 +1134,20 @@ void main() {
         );
         expect(analyze.exitCode, 0, reason: 'flutter analyze failed:\n${analyze.stdout}\n${analyze.stderr}');
 
-        // Write a live Flutter widget test verifying runtime platform switching for Apple-gated trak
-        // and clean rendering of ShaderMask, Opacity(0.6), currentcolor, drop-shadow, and RTL select.
+        // Write a live Flutter widget test verifying runtime platform switching for Apple-gated trak,
+        // single semantics node on drop-shadowed text, and pixel-accurate rendering of mixed
+        // background-clip: text (opaque red span + yellow child box + -webkit-text-fill-color override).
         File('${outDir.path}/test/parity_runtime_test.dart').writeAsStringSync('''
+import 'dart:ui' as ui;
+
 import 'package:flutter/foundation.dart';
+import 'package:flutter/rendering.dart';
 import 'package:flutter/widgets.dart';
 import 'package:flutter_test/flutter_test.dart';
 import 'package:parity_pkg/parity_pkg.dart';
 
 void main() {
-  testWidgets('Apple-gated trak activates on macOS/iOS and stays 0 on Android/Linux', (tester) async {
+  testWidgets('Apple-gated trak, single drop-shadow semantics, and mixed bg-clip-text pixels', (tester) async {
     Future<double?> measureLetterSpacing(TargetPlatform platform) async {
       debugDefaultTargetPlatformOverride = platform;
       try {
@@ -701,22 +1174,103 @@ void main() {
     expect(await measureLetterSpacing(TargetPlatform.android), 0.0);
     expect(await measureLetterSpacing(TargetPlatform.linux), 0.0);
 
-    // Verify ShaderMask has opaque white text, Opacity is 0.6, and no exceptions occurred.
-    await tester.pumpWidget(
-      const Directionality(
-        textDirection: TextDirection.ltr,
-        child: MediaQuery(
-          data: MediaQueryData(size: Size(390, 844)),
-          child: ParityScreen(),
+    // 1. Live accessibility semantics test: shadowed label must produce EXACTLY ONE semantic node!
+    final semantics = tester.ensureSemantics();
+    final boundaryKey = GlobalKey();
+    try {
+      await tester.pumpWidget(
+        Directionality(
+          textDirection: TextDirection.ltr,
+          child: MediaQuery(
+            data: const MediaQueryData(size: Size(390, 844)),
+            child: RepaintBoundary(key: boundaryKey, child: const ParityScreen()),
+          ),
         ),
-      ),
-    );
-    expect(find.byType(ShaderMask), findsOneWidget);
+      );
+      var shadowSemCount = 0;
+      void walk(SemanticsNode node) {
+        if (node.label.contains('Shadowed Semantics Label')) shadowSemCount++;
+        node.visitChildren((child) {
+          walk(child);
+          return true;
+        });
+      }
+      walk(tester.binding.pipelineOwner.semanticsOwner!.rootSemanticsNode!);
+      expect(shadowSemCount, 1, reason: 'Drop-shadow clone must be excluded from semantics tree');
+    } finally {
+      semantics.dispose();
+    }
+
+    // 2. Verify ShaderMask, Opacity(0.6), and no runtime exceptions.
+    expect(find.byType(ShaderMask), findsNWidgets(2));
     final gradText = tester.widget<Text>(find.text('Gradient Title'));
     expect(gradText.style?.color, const Color(0xFFFFFFFF));
     final op = tester.widget<Opacity>(find.byType(Opacity));
     expect(op.opacity, closeTo(0.6, 1e-4));
     expect(tester.takeException(), isNull);
+
+    // 3. Live Flutter pixel render check for mixed bg-clip-text (red span + yellow box) & -webkit-text-fill-color.
+    final boundary = boundaryKey.currentContext!.findRenderObject()! as RenderRepaintBoundary;
+    final bytes = await tester.runAsync(() async {
+      final img = await boundary.toImage(pixelRatio: 1.0);
+      final data = await img.toByteData(format: ui.ImageByteFormat.rawRgba);
+      return (w: img.width, h: img.height, buf: data!.buffer.asUint8List());
+    });
+    expect(bytes, isNotNull);
+    final w = bytes!.w;
+    final h = bytes.h;
+    final buf = bytes.buf;
+
+    bool hasPixelInRect(Rect rect, bool Function(int r, int g, int b, int a) pred) {
+      final x0 = rect.left.floor().clamp(0, w - 1);
+      final x1 = rect.right.ceil().clamp(0, w);
+      final y0 = rect.top.floor().clamp(0, h - 1);
+      final y1 = rect.bottom.ceil().clamp(0, h);
+      for (var y = y0; y < y1; y++) {
+        for (var x = x0; x < x1; x++) {
+          final off = (y * w + x) * 4;
+          if (pred(buf[off], buf[off + 1], buf[off + 2], buf[off + 3])) return true;
+        }
+      }
+      return false;
+    }
+
+    // Yellow child box inside mixed_clip must stay pure yellow (NOT tinted by ShaderMask).
+    final yellowBoxFinder = find.byWidgetPredicate(
+      (w) => w is ColoredBox && w.color == const Color(0xFFFFFF00),
+    );
+    expect(yellowBoxFinder, findsOneWidget);
+    final yellowRect = tester.getRect(yellowBoxFinder);
+    expect(
+      hasPixelInRect(yellowRect, (r, g, b, a) => r > 240 && g > 240 && b < 20 && a > 240),
+      isTrue,
+      reason: 'Yellow child box inside bg-clip-text must keep yellow pixels',
+    );
+
+    // Mixed text row ("MMMM MMMM"): left half has blue/green gradient pixels, right half has pure red pixels!
+    final mixedTextFinder = find.byWidgetPredicate(
+      (w) => w is Text && w.textSpan != null && w.textSpan!.toPlainText() == 'MMMM MMMM',
+    );
+    expect(mixedTextFinder, findsWidgets);
+    final mixedRect = tester.getRect(mixedTextFinder.first);
+    expect(
+      hasPixelInRect(mixedRect, (r, g, b, a) => r < 40 && (b > 120 || g > 120) && a > 200),
+      isTrue,
+      reason: 'Transparent prefix in mixed bg-clip-text must render gradient pixels',
+    );
+    expect(
+      hasPixelInRect(mixedRect, (r, g, b, a) => r > 180 && g < 60 && b < 60 && a > 200),
+      isTrue,
+      reason: 'Opaque red child span in mixed bg-clip-text must stay red',
+    );
+
+    // -webkit-text-fill-color: #111111 overriding color: transparent must paint visible dark glyphs!
+    final overrideRect = tester.getRect(find.text('MMMM').last);
+    expect(
+      hasPixelInRect(overrideRect, (r, g, b, a) => r < 60 && g < 60 && b < 60 && a > 200),
+      isTrue,
+      reason: 'Opaque -webkit-text-fill-color must render dark visible glyphs despite color: transparent',
+    );
   });
 }
 ''');
