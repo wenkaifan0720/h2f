@@ -17,18 +17,21 @@ extension _Inline on Emitter {
     return out;
   }
 
-  static final _ownerSliceCache = Expando<Map<Node, ({Map<Run, int> runVisStart, int totalLen})>>();
+  static final _ownerSliceCache = Expando<Map<Node, ({Map<Run, double> runVisStart, double totalAdv})>>();
 
-  /// Computes each descendant [Run]'s visible start offset inside [owner]'s
-  /// trimmed text (and [owner]'s total trimmed length) so multi-run / nested
-  /// inline spans like `foo <span>bar</span> baz` get monotonically advancing
-  /// gradient slices without restarting per run.
-  ({Map<Run, int> runVisStart, int totalLen}) _ownerClipSlices(Node owner, Map<String, String> baseT) {
-    final cache = _ownerSliceCache[this] ??= Map<Node, ({Map<Run, int> runVisStart, int totalLen})>.identity();
+  /// Computes each descendant [Run]'s visible advance start inside [owner]'s
+  /// trimmed text (and [owner]'s total trimmed glyph advance) using real font
+  /// glyph advances (`_runAdvance`) so proportional multi-word spans like
+  /// `WWWW iiii` and nested spans like `foo <span>bar</span> baz` get exact
+  /// horizontal gradient/tile slices without restarting per run.
+  ({Map<Run, double> runVisStart, double totalAdv}) _ownerClipSlices(Node owner, Map<String, String> baseT) {
+    final cache = _ownerSliceCache[this] ??= Map<Node, ({Map<Run, double> runVisStart, double totalAdv})>.identity();
     if (cache[owner] case final hit?) return hit;
     final sp = _Spaces();
-    final buf = StringBuffer();
-    final raw = <(Run, int visRawStart)>[];
+    var cursor = 0.0;
+    double? firstNonWs;
+    var lastNonWs = 0.0;
+    final raw = <(Run, double visRawStart)>[];
 
     void walk(Node cur, Map<String, String> curT, {required bool isRoot, bool recordRuns = true}) {
       var nextRecord = recordRuns;
@@ -68,12 +71,18 @@ extension _Inline on Emitter {
           final txt = sp.run(kid.text, ws);
           if (txt.isEmpty) continue;
           final sh = _transformText(txt, nextT);
-          final start = buf.length;
-          buf.write(sh);
-          if (nextRecord && sh.trim().isNotEmpty) {
-            final visLead = sh.length - sh.trimLeft().length;
-            raw.add((kid, start + visLead));
+          final trimStr = sh.trim();
+          if (trimStr.isNotEmpty) {
+            final leadStr = sh.substring(0, sh.length - sh.trimLeft().length);
+            final leadAdv = _runAdvance(leadStr, nextT, node: cur);
+            final visAdv = _runAdvance(trimStr, nextT, node: cur);
+            firstNonWs ??= cursor + leadAdv;
+            lastNonWs = cursor + leadAdv + visAdv;
+            if (nextRecord) {
+              raw.add((kid, cursor + leadAdv));
+            }
           }
+          cursor += _runAdvance(sh, nextT, node: cur);
         } else if (kid is Node) {
           walk(kid, nextT, isRoot: false, recordRuns: nextRecord);
         }
@@ -81,14 +90,13 @@ extension _Inline on Emitter {
     }
 
     walk(owner, owner.text ?? baseT, isRoot: true);
-    final full = buf.toString();
-    final trimStart = full.length - full.trimLeft().length;
-    final totalLen = full.trim().length;
-    final map = Map<Run, int>.identity();
+    final trimStart = firstNonWs ?? 0.0;
+    final totalAdv = math.max(0.0, lastNonWs - trimStart);
+    final map = Map<Run, double>.identity();
     for (final (run, visRaw) in raw) {
-      map[run] = math.max(0, visRaw - trimStart);
+      map[run] = math.max(0.0, visRaw - trimStart);
     }
-    final res = (runVisStart: map, totalLen: totalLen);
+    final res = (runVisStart: map, totalAdv: totalAdv);
     cache[owner] = res;
     return res;
   }
@@ -581,22 +589,25 @@ extension _Inline on Emitter {
             // nested spans (e.g. `foo <span>bar</span> baz`) share one continuous
             // gradient ramp without restarting at each run boundary.
             final ownerSlices = _ownerClipSlices(runClip.owner, t);
-            final shownLead = shown.length - shown.trimLeft().length;
-            final ownerTotal = ownerSlices.totalLen > 0 ? ownerSlices.totalLen : shown.trim().length;
-            final runVisStart = ownerSlices.runVisStart[k] ?? 0;
+            final shownLeadStr = shown.substring(0, shown.length - shown.trimLeft().length);
+            final shownLeadAdv = _runAdvance(shownLeadStr, t, node: parentNode);
+            final fallbackAdv = _runAdvance(shown.trim(), t, node: parentNode);
+            final ownerTotal = ownerSlices.totalAdv > 0 ? ownerSlices.totalAdv : fallbackAdv;
+            final runVisStart = ownerSlices.runVisStart[k] ?? 0.0;
 
             // When wrapping is allowed and the run contains soft-wrap whitespace,
             // emit word-level masked InlineAtoms separated by normal `InlineText`
             // whitespace so lines wrap naturally while the gradient flows across
-            // words via proportional horizontal slices.
+            // words via real glyph-advance horizontal slices.
             if (canWrap && RegExp(r'[ \t\n]').hasMatch(shown)) {
               final collapseWs = ws == 'normal' || ws == 'nowrap' || ws == 'pre-line';
-              var offset = 0;
+              var advOffset = 0.0;
               var lastWasAtom = false;
               for (final m in RegExp(r'[ \t\n]+|[^ \t\n]+').allMatches(shown)) {
                 final tok = m[0]!;
-                final tokStart = offset;
-                offset += tok.length;
+                final tokStartAdv = advOffset;
+                final tokAdv = _runAdvance(tok, t, node: parentNode);
+                advOffset += tokAdv;
                 if (tok.trim().isEmpty) {
                   if (collapseWs) spaces.run(' ', ws);
                   final wsCall = Call('InlineText', pos: [Lit.string(tok)]);
@@ -642,9 +653,9 @@ extension _Inline on Emitter {
                   runNodes[st] = parentNode;
                   runParts.add((part, st));
                 }
-                final absStart = runVisStart + (tokStart - shownLead);
+                final absStart = runVisStart + (tokStartAdv - shownLeadAdv);
                 final sa = ownerTotal > 0 ? (absStart / ownerTotal).clamp(0.0, 1.0) : 0.0;
-                final sb = ownerTotal > 0 ? ((absStart + tok.length) / ownerTotal).clamp(0.0, 1.0) : 1.0;
+                final sb = ownerTotal > 0 ? ((absStart + tokAdv) / ownerTotal).clamp(0.0, 1.0) : 1.0;
                 X masked = _buildClippedRunWidget(
                   runClip.owner,
                   grads,
@@ -675,9 +686,9 @@ extension _Inline on Emitter {
               runNodes[st] = parentNode;
               runParts.add((part, st));
             }
-            final visLen = shown.trim().length;
+            final visAdv = _runAdvance(shown.trim(), t, node: parentNode);
             final sa = ownerTotal > 0 ? (runVisStart / ownerTotal).clamp(0.0, 1.0) : 0.0;
-            final sb = ownerTotal > 0 ? ((runVisStart + visLen) / ownerTotal).clamp(0.0, 1.0) : 1.0;
+            final sb = ownerTotal > 0 ? ((runVisStart + visAdv) / ownerTotal).clamp(0.0, 1.0) : 1.0;
             X masked = _buildClippedRunWidget(
               runClip.owner,
               grads,

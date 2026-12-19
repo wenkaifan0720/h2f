@@ -882,26 +882,36 @@ extension _Text on Emitter {
           return false;
         }
 
-        // Compute owner-wide character offsets across all entries inside each owner
-        // so separated runs of the same owner share one continuous [0..1] ramp.
-        final ownerTrimLen = Map<Node, int>.identity();
-        final ownerEntryOffset = Map<Node, List<int?>>.identity();
+        // Compute owner-wide glyph advances across all entries inside each owner
+        // so separated runs of the same owner share one continuous [0..1] ramp
+        // weighted by actual font advances (not raw character counts).
+        final ownerTrimAdv = Map<Node, double>.identity();
+        final ownerEntryOffset = Map<Node, List<double?>>.identity();
         for (final owner in ownersSeen) {
-          final buf = StringBuffer();
-          final rawStarts = List<int?>.filled(out.length, null);
+          var cursor = 0.0;
+          double? firstNonWs;
+          var lastNonWs = 0.0;
+          final rawStarts = List<double?>.filled(out.length, null);
           for (var j = 0; j < out.length; j++) {
             final (s, st, gap, widget) = out[j];
             if (gap != null || widget != null) continue;
             final rn = styleNodes[st] ?? n;
             if (!isDescendantOf(rn, owner)) continue;
-            rawStarts[j] = buf.length;
-            buf.write(s);
+            rawStarts[j] = cursor;
+            final leadStr = s.substring(0, s.length - s.trimLeft().length);
+            final trimStr = s.trim();
+            if (trimStr.isNotEmpty) {
+              final leadAdv = _runAdvance(leadStr, st, node: rn);
+              final visAdv = _runAdvance(trimStr, st, node: rn);
+              firstNonWs ??= cursor + leadAdv;
+              lastNonWs = cursor + leadAdv + visAdv;
+            }
+            cursor += _runAdvance(s, st, node: rn);
           }
-          final full = buf.toString();
-          final lead = full.length - full.trimLeft().length;
-          ownerTrimLen[owner] = full.trim().length;
+          final trimStart = firstNonWs ?? 0.0;
+          ownerTrimAdv[owner] = math.max(0.0, lastNonWs - trimStart);
           ownerEntryOffset[owner] = [
-            for (var j = 0; j < out.length; j++) rawStarts[j] == null ? null : rawStarts[j]! - lead,
+            for (var j = 0; j < out.length; j++) rawStarts[j] == null ? null : rawStarts[j]! - trimStart,
           ];
         }
 
@@ -944,14 +954,39 @@ extension _Text on Emitter {
           } else {
             final groupRuns = [for (var k = i; k < end; k++) (out[k].$1, out[k].$2)];
             final fullText = groupRuns.map((r) => r.$1).join();
-            final groupBaseOffset = ownerEntryOffset[ec.owner]?[i] ?? 0;
-            final totalLen = (ownerTrimLen[ec.owner] ?? 0) > 0 ? ownerTrimLen[ec.owner]! : fullText.trim().length;
+            final groupBaseOffset = ownerEntryOffset[ec.owner]?[i] ?? 0.0;
+            final fallbackAdv = _runAdvance(fullText.trim(), t, node: n);
+            final totalAdv = (ownerTrimAdv[ec.owner] ?? 0.0) > 0 ? ownerTrimAdv[ec.owner]! : fallbackAdv;
             final canSplitWords = wraps && RegExp(r'[ \t\n]').hasMatch(fullText);
             if (!canSplitWords) {
-              final groupLead = fullText.length - fullText.trimLeft().length;
-              final groupVisLen = fullText.trim().length;
-              final sa = totalLen > 0 ? ((groupBaseOffset + groupLead) / totalLen).clamp(0.0, 1.0) : 0.0;
-              final sb = totalLen > 0 ? ((groupBaseOffset + groupLead + groupVisLen) / totalLen).clamp(0.0, 1.0) : 1.0;
+              var groupLeadAdv = 0.0;
+              var groupVisAdv = 0.0;
+              var seenNonWs = false;
+              var trailingWsAdv = 0.0;
+              for (final (rs, rst) in groupRuns) {
+                final rn = styleNodes[rst] ?? n;
+                if (!seenNonWs) {
+                  final leadLen = rs.length - rs.trimLeft().length;
+                  groupLeadAdv += _runAdvance(rs.substring(0, leadLen), rst, node: rn);
+                  final rest = rs.substring(leadLen);
+                  if (rest.isNotEmpty) {
+                    seenNonWs = true;
+                    final tr = rest.trimRight();
+                    groupVisAdv += _runAdvance(tr, rst, node: rn);
+                    trailingWsAdv = _runAdvance(rest.substring(tr.length), rst, node: rn);
+                  }
+                } else {
+                  final tr = rs.trimRight();
+                  if (tr.isNotEmpty) {
+                    groupVisAdv += trailingWsAdv + _runAdvance(tr, rst, node: rn);
+                    trailingWsAdv = _runAdvance(rs.substring(tr.length), rst, node: rn);
+                  } else {
+                    trailingWsAdv += _runAdvance(rs, rst, node: rn);
+                  }
+                }
+              }
+              final sa = totalAdv > 0 ? ((groupBaseOffset + groupLeadAdv) / totalAdv).clamp(0.0, 1.0) : 0.0;
+              final sb = totalAdv > 0 ? ((groupBaseOffset + groupLeadAdv + groupVisAdv) / totalAdv).clamp(0.0, 1.0) : 1.0;
               final masked = _buildClippedRunWidget(
                 ec.owner,
                 ec.grads,
@@ -981,12 +1016,12 @@ extension _Text on Emitter {
               ));
             } else {
               // Split multi-word wrappable clipped runs at soft-wrap whitespace so
-              // lines wrap naturally while proportional horizontal slices keep the
-              // gradient flowing continuously across words (including `A👋B`).
+              // lines wrap naturally while proportional advance-weighted slices keep
+              // the gradient flowing continuously across words (including `A👋B`).
               var curWord = <(String, Map<String, String>)>[];
-              var curWordStart = 0;
-              var curWordLen = 0;
-              var charPos = groupBaseOffset;
+              var curWordStart = 0.0;
+              var curWordAdv = 0.0;
+              var advPos = groupBaseOffset;
               void flushWord() {
                 if (curWord.isEmpty) return;
                 final wordHasNonEmoji = curWord.any(
@@ -998,8 +1033,8 @@ extension _Text on Emitter {
                     nextOut.add((ws, wst['_emoji-run'] == '1' ? opaqueEmojiStyle(wst) : wst, null, null));
                   }
                 } else {
-                  final sa = totalLen > 0 ? (curWordStart / totalLen).clamp(0.0, 1.0) : 0.0;
-                  final sb = totalLen > 0 ? ((curWordStart + curWordLen) / totalLen).clamp(0.0, 1.0) : 1.0;
+                  final sa = totalAdv > 0 ? (curWordStart / totalAdv).clamp(0.0, 1.0) : 0.0;
+                  final sb = totalAdv > 0 ? ((curWordStart + curWordAdv) / totalAdv).clamp(0.0, 1.0) : 1.0;
                   final masked = _buildClippedRunWidget(
                     ec.owner,
                     ec.grads,
@@ -1029,21 +1064,23 @@ extension _Text on Emitter {
                   ));
                 }
                 curWord = <(String, Map<String, String>)>[];
-                curWordLen = 0;
+                curWordAdv = 0.0;
               }
 
               for (final (rs, rst) in groupRuns) {
+                final rn = styleNodes[rst] ?? n;
                 for (final m in RegExp(r'[ \t\n]+|[^ \t\n]+').allMatches(rs)) {
                   final tok = m[0]!;
+                  final tokAdv = _runAdvance(tok, rst, node: rn);
                   if (tok.trim().isEmpty) {
                     flushWord();
                     nextOut.add((tok, rst, null, null));
                   } else {
-                    if (curWord.isEmpty) curWordStart = charPos;
+                    if (curWord.isEmpty) curWordStart = advPos;
                     curWord.add((tok, rst));
-                    curWordLen += tok.length;
+                    curWordAdv += tokAdv;
                   }
-                  charPos += tok.length;
+                  advPos += tokAdv;
                 }
               }
               flushWord();
@@ -2510,6 +2547,34 @@ extension _Text on Emitter {
       id = '${id}Color';
     }
     return id;
+  }
+
+  /// Horizontal advance of [s] set in [t], in px, from the face's own glyph
+  /// advances (falling back to `size * 0.6` per rune when unavailable, `size`
+  /// for emoji-presentation runes, and `size * 0.28` for spaces).
+  double _runAdvance(String s, Map<String, String> t, {Node? node}) {
+    if (s.isEmpty) return 0.0;
+    final face = _face(t);
+    final size = px(t['font-size']) ?? 16.0;
+    final spacing = (px(t['letter-spacing']) ?? 0.0) + _trak(t, size, node: node);
+    final wordSpacing = px(t['word-spacing']) ?? 0.0;
+    var w = 0.0;
+    for (final cp in s.runes) {
+      if (cp == 0x2060 || cp == 0x200B || cp == 0xFE0F || cp == 0x200D) continue;
+      if (cp == 0x20 || cp == 0x09 || cp == 0x0A) {
+        final adv = face == null ? null : glyphAdvance(face.file, 0x20);
+        w += (adv == null ? size * 0.28 : adv.$1 * size / adv.$2) + spacing + wordSpacing;
+        continue;
+      }
+      final adv = face == null ? null : glyphAdvance(face.file, cp);
+      if (adv != null) {
+        w += adv.$1 * size / adv.$2 + spacing;
+      } else {
+        final isEm = cp >= 0x1F000 && cp <= 0x1FAFF;
+        w += (isEm ? size : size * 0.6) + spacing;
+      }
+    }
+    return w;
   }
 
   /// The advance of the widest word of [s] set in [t], in px, from the

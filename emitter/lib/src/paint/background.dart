@@ -424,6 +424,8 @@ extension _Backgrounds on Emitter {
     bool asPropColor = false,
     int minIndex = 0,
     int? maxIndex,
+    Edges? borderOverride,
+    Edges? padOverride,
   }) {
     final topDownGrads = <({X grad, Map<String, X?>? band})>[];
     var occludedBelow = false;
@@ -437,8 +439,8 @@ extension _Backgrounds on Emitter {
         return all.isEmpty ? initial : all[i % all.length];
       }
 
-      final bor = _border(kn);
-      final pad = _padding(kn);
+      final bor = borderOverride ?? _border(kn);
+      final pad = padOverride ?? _padding(kn);
       final hi = maxIndex == null ? layers.length : math.min(maxIndex, layers.length);
       for (var i = minIndex; i < hi; i++) {
         final layer = layers[i];
@@ -461,6 +463,8 @@ extension _Backgrounds on Emitter {
           repeat: repeat,
           origin: origin,
           clip: clip,
+          borderOverride: borderOverride,
+          padOverride: padOverride,
         );
         final g = layer.contains('linear-gradient(')
             ? _linearGradient(kn, layer, tile: layerBand != null)
@@ -1022,22 +1026,48 @@ extension _Backgrounds on Emitter {
       if ((sliceW - wf).abs() > 1e-4) {
         xNew = ((1.0 - wf) * x0 - sa) / (sliceW - wf);
         dxNew = dx0 - leadX + (extraW * (1.0 - wf) - pxW) * x0 + newPxW * xNew;
-      } else if (rx == 'no-repeat' &&
-          wf > 0 &&
-          pxW == 0 &&
-          dx0 == 0 &&
-          extraW == 0 &&
-          leadX == 0 &&
-          _gradientAlphaSummary(owner, layer).uniformArgb != null) {
+      } else if (rx == 'no-repeat' && wf > 0) {
+        // Equal-width tile (`sliceW == wf`, e.g. `40% 100%` centered over a
+        // 40%-wide word): `(W_word - w_tile) * x` loses the `W_word` linear
+        // term, so compute the exact intersection with `[sa, sb]` directly!
         final origLeft = (1.0 - wf) * x0;
         final origRight = origLeft + wf;
-        final visL = origLeft > sa ? origLeft : sa;
-        final visR = origRight < sb ? origRight : sb;
-        if (visR <= visL + 1e-4) return null;
-        newWf = (visR - visL) / sliceW;
-        newPxW = 0.0;
-        xNew = (1.0 - newWf).abs() > 1e-4 ? ((visL - sa) / sliceW) / (1.0 - newWf) : 0.0;
-        dxNew = 0.0;
+        final leftConst = extraW * origLeft + dx0 - leadX - pxW * x0;
+        final rightConst = extraW * origRight + dx0 - leadX + pxW * (1.0 - x0);
+        if (origRight <= sa + 1e-4 && rightConst <= 1e-4) return null;
+        if (origLeft >= sb - 1e-4 && leftConst >= -1e-4) return null;
+        if ((origLeft - sa).abs() <= 1e-4) {
+          xNew = 0.0;
+          dxNew = leftConst;
+        } else if (_gradientAlphaSummary(owner, layer).uniformArgb != null) {
+          if (origLeft < sa && origRight < sb) {
+            // Tile enters from left and ends at `tileRight_local` inside word:
+            newWf = (origRight - sa) / sliceW;
+            newPxW = rightConst;
+            xNew = 0.0;
+            dxNew = 0.0;
+          } else if (origLeft > sa && origRight > sb) {
+            // Tile starts at `tileLeft_local` inside word and exits right:
+            newWf = (sb - origLeft) / sliceW;
+            newPxW = -leftConst;
+            xNew = 1.0;
+            dxNew = 0.0;
+          } else {
+            // Tile spans entire word (clamped to `[0, W_word]`):
+            newWf = 1.0;
+            newPxW = 0.0;
+            xNew = 0.0;
+            dxNew = 0.0;
+          }
+        } else {
+          // Non-uniform gradient with `wf == sliceW` and `origLeft != sa`:
+          // nudge `wf` by 0.1% so `GradientBand`'s `xNew` preserves the offset.
+          final wfAdj = wf * 0.999;
+          newWf = wfAdj / sliceW;
+          newPxW = extraW * wfAdj + pxW;
+          xNew = ((1.0 - wfAdj) * x0 - sa) / (sliceW - wfAdj);
+          dxNew = dx0 - leadX + (extraW * (1.0 - wfAdj) - pxW) * x0 + newPxW * xNew;
+        }
       } else {
         xNew = 0.0;
         dxNew = dx0 - leadX + (extraW * (1.0 - wf) - pxW) * x0;
@@ -1402,13 +1432,16 @@ extension _Backgrounds on Emitter {
     required String repeat,
     required String origin,
     required String clip,
+    Edges? borderOverride,
+    Edges? padOverride,
   }) {
     var sizes = splitSpaces(size);
     bool fills(String s) => s == 'auto' || s == 'cover' || s == 'contain';
-    final bor = _border(n);
+    final bor = borderOverride ?? _border(n);
+    final pad = padOverride ?? _padding(n);
     final inset = switch (origin) {
       'border-box' => Edges.zero,
-      'content-box' => bor + _padding(n),
+      'content-box' => bor + pad,
       _ => bor,
     };
     if (sizes.every(fills)) {
