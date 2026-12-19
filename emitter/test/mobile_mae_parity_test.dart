@@ -3204,21 +3204,56 @@ void main() {
       expect(RegExp(r'WidgetSpan\(').allMatches(hypDot).length, 3);
       expect(hypDot, contains("Text('DDDD.'"));
 
-      // (d) Intra-word alphanumeric hyphens (`AAAA-1234`, `1234-5678`) split after `-` matching
-      //     bfde913 / Unicode 15.1 LB25, while leading minus (`-1234`, `-12345678`, `(-1234)`, `--flag`) stays unsplit!
+      // (d) Intra-word alphanumeric hyphens (`AAAA-1234`, `1234-5678`) split after ASCII `-`
+      //     matching the Flutter/Skia FloatText engine (`bfde913`), while leading minus
+      //     (`-1234`, `-12345678`, `(-1234)`, `--flag`, `-Ống`) and non-ASCII U+2010 stay unsplit!
       for (final (src, first, second) in [
         ('AAAA-1234', 'AAAA-', '1234'),
         ('1234-5678', '1234-', '5678'),
+        ('AAAABBBB-Ống', 'AAAABBBB-', 'Ống'),
+        ('AAAABBBB-שלום', 'AAAABBBB-', 'שלום'),
+        ('AAAABBBB-हिन्दी', 'AAAABBBB-', 'हिन्दी'),
+        ('AAAABBBB-العربية', 'AAAABBBB-', 'العربية'),
+        ('AAAABBBB-(foo)', 'AAAABBBB-', '(foo)'),
       ]) {
         final code = emitClippedFloat(src);
         expect(RegExp(r'WidgetSpan\(').allMatches(code).length, 2, reason: '$src must split into 2 WidgetSpans');
         expect(code, contains("Text('$first'"));
         expect(code, contains("Text('$second'"));
       }
-      for (final unsplit in ['-1234', '-12345678', '(-1234)', '--flag']) {
+      for (final unsplit in ['-1234', '-12345678', '(-1234)', '--flag', '-Ống', 'AAAABBBB\u2010CCCC\u2010DDDD']) {
         final code = emitClippedFloat(unsplit);
         expect(RegExp(r'WidgetSpan\(').allMatches(code).length, 1, reason: '$unsplit must stay 1 WidgetSpan');
         expect(code, contains("Text('$unsplit'"));
+      }
+
+      // (d2) Grapheme cluster preservation via package:characters (`AAAAAｶﾞｷﾞ`, `AAAAA中\u{E0100}文`).
+      final hwkanaClip = emitClippedFloat('AAAAA\uFF76\uFF9E\uFF77\uFF9E');
+      expect(RegExp(r'WidgetSpan\(').allMatches(hwkanaClip).length, 3);
+      expect(RegExp(r'HtmlLink\(').allMatches(hwkanaClip).length, 3);
+      expect(hwkanaClip, contains("Text('AAAAA'"));
+      expect(hwkanaClip, contains("Text('\uFF76\uFF9E'"));
+      expect(hwkanaClip, contains("Text('\uFF77\uFF9E'"));
+      expect(hwkanaClip, isNot(contains("Text('\uFF9E'")));
+
+      final vs17Clip = emitClippedFloat('AAAAA中\u{E0100}文');
+      expect(RegExp(r'WidgetSpan\(').allMatches(vs17Clip).length, 3);
+      expect(RegExp(r'HtmlLink\(').allMatches(vs17Clip).length, 3);
+      expect(vs17Clip, contains("Text('AAAAA'"));
+      expect(vs17Clip, contains("Text('中\u{E0100}'"));
+      expect(vs17Clip, contains("Text('文'"));
+      expect(vs17Clip, isNot(contains("Text('\u{E0100}'")));
+
+      // (d3) CJK non-breaking & fullwidth closing punctuation boundaries (LB11/LB12/LB13/LB19).
+      for (final (src, glued) in [
+        ('中文中文中文\u00A0中文中文', '文\u00A0中'),
+        ('中文中文中文\u2011中文中文', '文\u2011中'),
+        ('中文中文中文\u2060中文中文', r'文\u2060中'),
+        ('中文中文中文\uFF0E中文中文', '文\uFF0E'),
+        ('中文中文中文\uFF3D中文中文', '文\uFF3D'),
+      ]) {
+        final code = emitClippedFloat(src);
+        expect(code, contains("Text('$glued'"), reason: '$src must keep $glued glued together');
       }
 
       // (e) Kinsoku closing/ending punctuation (`中文，中文。` -> `中`, `文，`, `中`, `文。`).
@@ -7233,7 +7268,7 @@ void main() {
           ],
         };
         final clippedFloatPage = Page.fromJson({
-          'viewport': {'width': 390, 'height': 844},
+          'viewport': {'width': 390, 'height': 2400},
           'root': {
             'id': 'cf_root',
             'tag': 'div',
@@ -7257,6 +7292,18 @@ void main() {
               clippedFloatBox('cf_num60', '#go6', 'AAAA-1234', '60px'),
               clippedFloatBox('cf_num2', '#go7', '1234-5678', '60px'),
               clippedFloatBox('cf_neg60', '#go8', '-12345678', '60px'),
+              clippedFloatBox('cf_viet', '#go9', 'AAAABBBB-Ống', '60px'),
+              clippedFloatBox('cf_heb', '#go10', 'AAAABBBB-שלום', '60px'),
+              clippedFloatBox('cf_dev', '#go11', 'AAAABBBB-हिन्दी', '60px'),
+              clippedFloatBox('cf_arab', '#go12', 'AAAABBBB-العربية', '60px'),
+              clippedFloatBox('cf_u2010', '#go13', 'AAAABBBB\u2010CCCC\u2010DDDD', '60px'),
+              clippedFloatBox('cf_hwkana', '#go14', 'AAAAA\uFF76\uFF9E\uFF77\uFF9E', '60px'),
+              clippedFloatBox('cf_vs17', '#go15', 'AAAAA中\u{E0100}文', '60px'),
+              clippedFloatBox('cf_nbsp', '#go16', '中文中文中文\u00A0中文中文', '60px'),
+              clippedFloatBox('cf_nbh', '#go17', '中文中文中文\u2011中文中文', '60px'),
+              clippedFloatBox('cf_wj', '#go18', '中文中文中文\u2060中文中文', '60px'),
+              clippedFloatBox('cf_ff0e', '#go19', '中文中文中文\uFF0E中文中文', '60px'),
+              clippedFloatBox('cf_ff3d', '#go20', '中文中文中文\uFF3D中文中文', '60px'),
             ],
           },
         }, id: 'clipped_float_screen');
@@ -8280,15 +8327,15 @@ void main() {
       }
     }
 
-    // Re-Audit #21 P2: live Flutter geometry + trailing `End` placement + `#goN` tap dispatch at 390x844 DPR 1!
+    // Re-Audit #21 + #22 P2: live Flutter geometry + trailing `End` placement + `#goN` tap dispatch at 390x2400 DPR 1!
     final tappedUris = <String>[];
     tester.view.devicePixelRatio = 1.0;
-    tester.view.physicalSize = const Size(390, 844);
+    tester.view.physicalSize = const Size(390, 2400);
     await tester.pumpWidget(
       Directionality(
         textDirection: TextDirection.ltr,
         child: MediaQuery(
-          data: const MediaQueryData(size: Size(390, 844)),
+          data: const MediaQueryData(size: Size(390, 2400)),
           child: ClippedFloatScreen(
             onRequest: (req) {
               if (req.uri != null) tappedUris.add(req.uri!);
@@ -8299,9 +8346,17 @@ void main() {
     );
     expect(tester.takeException(), isNull);
     final cfFloats = find.byType(FloatText);
-    expect(cfFloats, findsNWidgets(8));
+    expect(cfFloats, findsNWidgets(20));
 
-    Future<void> checkClippedFloat(int idx, double expectedH, String tapLabel, String expectedUri, String desc) async {
+    Future<void> checkClippedFloat(
+      int idx,
+      double expectedH,
+      double expectedEndY,
+      String tapLabel,
+      String expectedUri,
+      String desc, {
+      bool besideFloat = true,
+    }) async {
       final ft = cfFloats.at(idx);
       final sz = tester.getSize(ft);
       expect(sz.height, closeTo(expectedH, 0.01), reason: '\$desc height must be \$expectedH (got \${sz.height})');
@@ -8309,22 +8364,57 @@ void main() {
       final lines = rft.debugLines;
       expect(lines, isNotEmpty, reason: '\$desc must lay out lines');
       expect(lines.last.text.trim().endsWith('End'), isTrue, reason: '\$desc last line must contain End (got \${lines.last.text})');
-      expect(lines.last.y, lessThan(160.0), reason: '\$desc trailing End must sit beside the 160px float (y=\${lines.last.y})');
-      expect(lines.last.x, greaterThanOrEqualTo(32.0), reason: '\$desc trailing End must be offset right of 32px float (x=\${lines.last.x})');
+      expect(lines.last.y, closeTo(expectedEndY, 0.01), reason: '\$desc trailing End y must be \$expectedEndY (got \${lines.last.y})');
+      if (besideFloat) {
+        expect(lines.last.y, lessThan(160.0), reason: '\$desc trailing End must sit beside the 160px float (y=\${lines.last.y})');
+        expect(lines.last.x, greaterThanOrEqualTo(32.0), reason: '\$desc trailing End must be offset right of 32px float (x=\${lines.last.x})');
+      }
       tappedUris.clear();
       await tester.tap(find.descendant(of: ft, matching: find.text(tapLabel)).first);
       await tester.pump();
       expect(tappedUris, [expectedUri], reason: 'Tapping \$tapLabel in \$desc must dispatch \$expectedUri');
     }
 
-    await checkClippedFloat(0, 120.0, '中', '#go1', 'CJK 10-char line-height:60px');
-    await checkClippedFloat(1, 44.0, '中', '#go2', 'CJK 10-char line-height:22px');
-    await checkClippedFloat(2, 164.0, 'CCCC-', '#go3', 'Hyphenated AAAABBBB-CCCC-DDDD line-height:60px');
-    await checkClippedFloat(3, 82.0, '文，', '#go4', 'Kinsoku 中文，中文。 line-height:60px');
-    await checkClippedFloat(4, 60.0, 'か\u3099', '#go5', 'Combining dakuten ka+dakuten line-height:60px');
-    await checkClippedFloat(5, 120.0, 'AAAA-', '#go6', 'Intra-word numeric hyphen AAAA-1234 line-height:60px');
-    await checkClippedFloat(6, 120.0, '1234-', '#go7', 'Numeric hyphen 1234-5678 line-height:60px');
-    await checkClippedFloat(7, 104.0, '-12345678', '#go8', 'Leading minus -12345678 line-height:60px');
+    await checkClippedFloat(0, 120.0, 60.0, '中', '#go1', 'CJK 10-char line-height:60px');
+    await checkClippedFloat(1, 44.0, 22.0, '中', '#go2', 'CJK 10-char line-height:22px');
+    await checkClippedFloat(2, 164.0, 142.0, 'CCCC-', '#go3', 'Hyphenated AAAABBBB-CCCC-DDDD line-height:60px');
+    await checkClippedFloat(3, 82.0, 60.0, '文，', '#go4', 'Kinsoku 中文，中文。 line-height:60px');
+    await checkClippedFloat(4, 60.0, 0.0, 'か\u3099', '#go5', 'Combining dakuten ka+dakuten line-height:60px');
+    await checkClippedFloat(5, 120.0, 60.0, 'AAAA-', '#go6', 'Intra-word numeric hyphen AAAA-1234 line-height:60px');
+    await checkClippedFloat(6, 120.0, 60.0, '1234-', '#go7', 'Numeric hyphen 1234-5678 line-height:60px');
+    await checkClippedFloat(7, 104.0, 82.0, '-12345678', '#go8', 'Leading minus -12345678 line-height:60px');
+    await checkClippedFloat(8, 142.0, 82.0, 'Ống', '#go9', 'Vietnamese hyphen AAAABBBB-Ống');
+    await checkClippedFloat(9, 142.0, 82.0, 'שלום', '#go10', 'Hebrew hyphen AAAABBBB-שלום');
+    await checkClippedFloat(10, 142.0, 82.0, 'हिन्दी', '#go11', 'Devanagari hyphen AAAABBBB-हिन्दी');
+    await checkClippedFloat(11, 164.0, 142.0, 'العربية', '#go12', 'Arabic hyphen AAAABBBB-العربية');
+    await checkClippedFloat(12, 242.0, 220.0, 'AAAABBBB\u2010CCCC\u2010DDDD', '#go13', 'Non-ASCII U+2010 hyphen stays unsplit', besideFloat: false);
+    await checkClippedFloat(13, 120.0, 60.0, '\uFF76\uFF9E', '#go14', 'Halfwidth voiced kana AAAAAｶﾞｷﾞ');
+    await checkClippedFloat(14, 120.0, 60.0, '中\u{E0100}', '#go15', 'Supplementary VS17 AAAAA中+VS17+文');
+    await checkClippedFloat(15, 142.0, 120.0, '文\u00A0中', '#go16', 'CJK NBSP U+00A0 right-edge glue');
+    await checkClippedFloat(16, 142.0, 120.0, '文\u2011中', '#go17', 'CJK non-breaking hyphen U+2011 right-edge glue');
+    await checkClippedFloat(17, 120.0, 60.0, '文\u2060中', '#go18', 'CJK word joiner U+2060 right-edge glue');
+    await checkClippedFloat(18, 142.0, 120.0, '文\uFF0E', '#go19', 'CJK fullwidth period U+FF0E right-edge glue');
+    await checkClippedFloat(19, 142.0, 120.0, '文\uFF3D', '#go20', 'CJK fullwidth right bracket U+FF3D right-edge glue');
+
+    // Verify exact grapheme widget counts & line-2 coordinates without stranding marks/punctuation!
+    final hwFt = cfFloats.at(13);
+    expect(find.descendant(of: hwFt, matching: find.byWidgetPredicate((w) => w.runtimeType.toString() == 'HtmlLink')), findsNWidgets(3));
+    expect(find.descendant(of: hwFt, matching: find.text('\uFF9E')), findsNothing);
+    final hwOrigin = tester.getTopLeft(hwFt);
+    expect(tester.getTopLeft(find.descendant(of: hwFt, matching: find.text('\uFF76\uFF9E'))).dy - hwOrigin.dy, closeTo(60.0, 0.01));
+    expect(tester.getTopLeft(find.descendant(of: hwFt, matching: find.text('\uFF77\uFF9E'))).dy - hwOrigin.dy, closeTo(60.0, 0.01));
+
+    final vsFt = cfFloats.at(14);
+    expect(find.descendant(of: vsFt, matching: find.byWidgetPredicate((w) => w.runtimeType.toString() == 'HtmlLink')), findsNWidgets(3));
+    expect(find.descendant(of: vsFt, matching: find.text('\u{E0100}')), findsNothing);
+
+    final ff0eFt = cfFloats.at(18);
+    expect(find.descendant(of: ff0eFt, matching: find.text('\uFF0E')), findsNothing);
+    expect(tester.getTopLeft(find.descendant(of: ff0eFt, matching: find.text('文\uFF0E'))).dy - tester.getTopLeft(ff0eFt).dy, closeTo(60.0, 0.01));
+
+    final ff3dFt = cfFloats.at(19);
+    expect(find.descendant(of: ff3dFt, matching: find.text('\uFF3D')), findsNothing);
+    expect(tester.getTopLeft(find.descendant(of: ff3dFt, matching: find.text('文\uFF3D'))).dy - tester.getTopLeft(ff3dFt).dy, closeTo(60.0, 0.01));
   });
 }
 ''');

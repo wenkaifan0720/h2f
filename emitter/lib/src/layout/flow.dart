@@ -2709,18 +2709,6 @@ extension _Flow on Emitter {
     );
   }
 
-  static bool _isCombiningOrExtend(int cp) =>
-      (cp >= 0x0300 && cp <= 0x036F) ||
-      (cp >= 0x1AB0 && cp <= 0x1AFF) ||
-      (cp >= 0x1DC0 && cp <= 0x1DFF) ||
-      (cp >= 0x20D0 && cp <= 0x20FF) ||
-      cp == 0x20E3 ||
-      cp == 0x3099 ||
-      cp == 0x309A ||
-      (cp >= 0xFE00 && cp <= 0xFE0F) ||
-      (cp >= 0xFE20 && cp <= 0xFE2F) ||
-      (cp >= 0x1F3FB && cp <= 0x1F3FF);
-
   static bool _isCjkCp(int cp) =>
       (cp >= 0x2E80 && cp <= 0x9FFF) ||
       (cp >= 0xAC00 && cp <= 0xD7AF) ||
@@ -2729,75 +2717,62 @@ extension _Flow on Emitter {
 
   static bool _isAsciiWsCp(int cp) => cp == 0x20 || cp == 0x09 || cp == 0x0A;
 
-  static bool _isHyphenCp(int cp) => cp == 0x2D || cp == 0x2010;
+  static final RegExp _unicodeWordChar = RegExp(r'[\p{L}\p{N}]', unicode: true);
+  static final RegExp _closeOrFinalPunct = RegExp(r'^[\p{Pe}\p{Pf}]', unicode: true);
+  static final RegExp _openOrInitialPunct = RegExp(r'^[\p{Ps}\p{Pi}]', unicode: true);
 
-  static const Set<int> _kinsokuNoStart = {
-    // Small hiragana & katakana (CJ)
+  // UAX #14 LB11 (WJ), LB12/LB12a (GL), LB19 (ambiguous ASCII QU).
+  static const Set<int> _noBreakEitherSideCps = {
+    0x00A0, 0x2007, 0x2011, 0x202F, 0x2060, 0xFEFF, 0x034F, 0x0F0C, 0x180E,
+    0x0022, 0x0027,
+  };
+
+  // UAX #14 LB13 (EX, IS, SY) + LB21 (NS, CJ, HY, BA) + PO.
+  static const Set<int> _noBreakBeforeCps = {
+    // EX
+    0x0021, 0x003F, 0xFF01, 0xFF1F, 0x203C, 0x2047, 0x2048, 0x2049, 0xFE57, 0xFE56, 0xFE15, 0xFE16, 0x203D,
+    // IS
+    0x002E, 0x002C, 0x003A, 0x003B, 0xFF0E, 0xFF0C, 0xFF1A, 0xFF1B, 0x3002, 0x3001, 0xFF61, 0xFF64,
+    0xFE50, 0xFE51, 0xFE52, 0xFE54, 0xFE55, 0xFE30, 0xFE10, 0xFE11, 0xFE12, 0xFE13, 0xFE14,
+    // SY
+    0x002F, 0xFF0F,
+    // CJ (fullwidth small hiragana & katakana)
     0x3041, 0x3043, 0x3045, 0x3047, 0x3049, 0x3063, 0x3083, 0x3085, 0x3087, 0x308E, 0x3095, 0x3096,
     0x30A1, 0x30A3, 0x30A5, 0x30A7, 0x30A9, 0x30C3, 0x30E3, 0x30E5, 0x30E7, 0x30EE, 0x30F5, 0x30F6,
-    // Prolonged sound & iteration marks (NS)
-    0x30FC, 0x3005, 0x309D, 0x309E, 0x30FD, 0x30FE,
-    // CJK & ASCII closing / ending punctuation (CL / CP / EX / IS / NS)
-    0xFF0C, 0x3002, 0x3001, 0xFF01, 0xFF1F, 0xFF1A, 0xFF1B,
-    0xFF09, 0x3011, 0x300B, 0x300D, 0x300F, 0x3015, 0x3009, 0xFF5D, 0x301F,
-    0x2019, 0x201D,
-    0x2E, 0x2C, 0x21, 0x3F, 0x3A, 0x3B, 0x29, 0x5D, 0x7D, 0x25,
-    0x2026, 0x2014, 0xFF5E,
+    // Halfwidth voiced marks + NS / BA / HY / PO
+    0xFF9E, 0xFF9F,
+    0x30FC, 0x30FB, 0xFF65, 0x3005, 0x303B, 0x303C, 0x309D, 0x309E, 0x30FD, 0x30FE, 0x30A0,
+    0x2025, 0x2026, 0x2010, 0x2012, 0x2013, 0x2014, 0x301C, 0xFF5E,
+    0x0025, 0xFF05, 0x00B0, 0x2103, 0x2109, 0x2030, 0x2031, 0x2032, 0x2033,
+    0x002D, 0xFF0D,
   };
 
-  static const Set<int> _kinsokuNoEnd = {
-    // CJK & ASCII opening punctuation (OP)
-    0xFF08, 0x3010, 0x300A, 0x300C, 0x300E, 0x3014, 0x3008, 0xFF5B, 0x301D,
-    0x2018, 0x201C, 0x28, 0x5B, 0x7B,
+  // UAX #14 LB15 (OP extras) + PR currency prefixes.
+  static const Set<int> _noBreakAfterCps = {
+    0x301D, 0x201B, 0x201F,
+    0x0024, 0x00A5, 0xFFE5, 0x20AC, 0x00A3, 0x20A9, 0xFFE6, 0x00A2, 0xFF04,
   };
 
-  static bool _isWordCharCp(int cp) =>
-      (cp >= 0x30 && cp <= 0x39) ||
-      (cp >= 0x41 && cp <= 0x5A) ||
-      (cp >= 0x61 && cp <= 0x7A) ||
-      (cp >= 0x00C0 && cp <= 0x024F && cp != 0x00D7 && cp != 0x00F7) ||
-      (cp >= 0x0370 && cp <= 0x04FF) ||
-      (_isCjkCp(cp) && !_kinsokuNoStart.contains(cp) && !_kinsokuNoEnd.contains(cp));
+  static bool _isNoBreakEitherSide(int cp) => _noBreakEitherSideCps.contains(cp);
+
+  static bool _isNoBreakBefore(String cluster, int cp) =>
+      _noBreakBeforeCps.contains(cp) ||
+      (cp >= 0x31F0 && cp <= 0x31FF) ||
+      (cp >= 0xFF67 && cp <= 0xFF70) ||
+      _closeOrFinalPunct.hasMatch(cluster);
+
+  static bool _isNoBreakAfter(String cluster, int cp) =>
+      _noBreakAfterCps.contains(cp) || _openOrInitialPunct.hasMatch(cluster);
 
   /// Splits a wrappable text-clipped `FloatText` run into grapheme-safe
   /// breakable tokens matching the intersection of Skia (UAX #14) and
   /// `css_box` `FloatText._breaksAt` (ASCII whitespace, explicit `\u200B`,
-  /// intra-word hyphens, and Kinsoku-aware CJK boundaries).
+  /// intra-word ASCII `0x2D` hyphens, and Kinsoku-aware CJK boundaries).
   static List<String> _splitClippedFloatTokens(String part) {
     if (part.isEmpty) return const [];
-    final clusters = <({String text, int baseCp})>[];
-    final len = part.length;
-    (int, int) readCp(int idx) {
-      final cu = part.codeUnitAt(idx);
-      if (cu >= 0xD800 && cu <= 0xDBFF && idx + 1 < len) {
-        final lo = part.codeUnitAt(idx + 1);
-        if (lo >= 0xDC00 && lo <= 0xDFFF) {
-          return (0x10000 + ((cu - 0xD800) << 10) + (lo - 0xDC00), idx + 2);
-        }
-      }
-      return (cu, idx + 1);
-    }
-
-    var i = 0;
-    while (i < len) {
-      final start = i;
-      final (baseCp, nextIdx) = readCp(i);
-      i = nextIdx;
-      while (i < len) {
-        final (cp, after) = readCp(i);
-        if (_isCombiningOrExtend(cp)) {
-          i = after;
-          continue;
-        }
-        if (cp == 0x200D && after < len) {
-          final (_, afterJoin) = readCp(after);
-          i = afterJoin;
-          continue;
-        }
-        break;
-      }
-      clusters.add((text: part.substring(start, i), baseCp: baseCp));
-    }
+    final clusters = <({String text, int baseCp})>[
+      for (final ch in part.characters) (text: ch, baseCp: ch.runes.first),
+    ];
 
     final out = <String>[];
     final cur = StringBuffer();
@@ -2829,17 +2804,24 @@ extension _Flow on Emitter {
         continue;
       }
       cur.write(c.text);
-      if (_isWordCharCp(c.baseCp)) curHasWord = true;
+      if (_unicodeWordChar.hasMatch(c.text)) curHasWord = true;
       if (ci + 1 < clusters.length) {
         final next = clusters[ci + 1];
         if (!_isAsciiWsCp(next.baseCp) && next.baseCp != 0x200B) {
-          final hyphenBreak = _isHyphenCp(c.baseCp) && curHasWord && _isWordCharCp(next.baseCp);
-          final cjkBreak = (_isCjkCp(c.baseCp) || _isCjkCp(next.baseCp)) &&
-              !_isHyphenCp(next.baseCp) &&
-              !_kinsokuNoStart.contains(next.baseCp) &&
-              !_kinsokuNoEnd.contains(c.baseCp);
-          if (hyphenBreak || cjkBreak) {
-            flushCur();
+          final forbidBreak =
+              _isNoBreakEitherSide(c.baseCp) ||
+              _isNoBreakEitherSide(next.baseCp) ||
+              _isNoBreakAfter(c.text, c.baseCp) ||
+              _isNoBreakBefore(next.text, next.baseCp);
+          if (!forbidBreak) {
+            final hyphenBreak =
+                c.baseCp == 0x2D &&
+                curHasWord &&
+                (_unicodeWordChar.hasMatch(next.text) || _isNoBreakAfter(next.text, next.baseCp));
+            final cjkBreak = _isCjkCp(c.baseCp) || _isCjkCp(next.baseCp);
+            if (hyphenBreak || cjkBreak) {
+              flushCur();
+            }
           }
         }
       }
@@ -2985,7 +2967,7 @@ extension _Flow on Emitter {
                       emoji: partHasEmoji,
                       runNodes: runNodes,
                       parentNode: parentNode,
-                      wraps: true,
+                      wraps: false,
                       sliceStart: sa,
                       sliceEnd: sb,
                       stripLineHeight: stripClipLh,
@@ -3023,7 +3005,7 @@ extension _Flow on Emitter {
                   emoji: partHasEmoji,
                   runNodes: runNodes,
                   parentNode: parentNode,
-                  wraps: canWrap,
+                  wraps: false,
                   sliceStart: sa,
                   sliceEnd: sb,
                   stripLineHeight: stripClipLh,
