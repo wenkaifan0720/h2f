@@ -2745,7 +2745,156 @@ extension _Flow on Emitter {
       var spaced = true;
       var foundEmoji = false;
       Call? tailLinkSpan;
-      final plainMeta = <Call, ({String text, Map<String, String> styleT, Node node, bool hasEmoji, bool canWrap})>{};
+      var tailLinkEndedWordChar = false;
+      final plainTrail =
+          <({List<X> list, int index, String text, Map<String, String> styleT, Node node, bool hasEmoji, bool canWrap})>[];
+
+      bool isWordChar(int cu) =>
+          cu != 0x20 && cu != 0x09 && cu != 0x0A && cu != 0x0D && cu != 0x0C && cu != 0x2D && cu != 0x200B;
+
+      int lastSoftBreakEnd(String s) {
+        for (var i = s.length - 1; i >= 0; i--) {
+          final cu = s.codeUnitAt(i);
+          if (cu == 0x20 || cu == 0x09 || cu == 0x0A || cu == 0x0D || cu == 0x0C || cu == 0x200B) return i + 1;
+          if (cu == 0x2D && i > 0 && isWordChar(s.codeUnitAt(i - 1))) return i + 1;
+        }
+        return -1;
+      }
+
+      (int, bool)? firstSoftBreak(String s, {required bool prevWordChar}) {
+        var hadWord = prevWordChar;
+        for (var i = 0; i < s.length; i++) {
+          final cu = s.codeUnitAt(i);
+          if (cu == 0x20 || cu == 0x09 || cu == 0x0A || cu == 0x0D || cu == 0x0C || cu == 0x200B) return (i, false);
+          if (cu == 0x2D) {
+            if (hadWord) return (i + 1, true);
+            continue;
+          }
+          hadWord = true;
+        }
+        return null;
+      }
+
+      ({List<String> pieces, bool trailingHyphen, bool endsWordChar}) splitHyphenWord(
+        String tok, {
+        required bool prevWordChar,
+      }) {
+        final pieces = <String>[];
+        var start = 0;
+        var hadWord = prevWordChar;
+        var lastWasBreakableHyphen = false;
+        for (var i = 0; i < tok.length; i++) {
+          final cu = tok.codeUnitAt(i);
+          if (cu == 0x2D) {
+            if (hadWord) {
+              pieces.add(tok.substring(start, i + 1));
+              start = i + 1;
+              hadWord = false;
+              lastWasBreakableHyphen = i == tok.length - 1;
+            }
+            continue;
+          }
+          hadWord = isWordChar(cu);
+          lastWasBreakableHyphen = false;
+        }
+        if (start < tok.length) pieces.add(tok.substring(start));
+        return (pieces: pieces, trailingHyphen: lastWasBreakableHyphen, endsWordChar: hadWord);
+      }
+
+      bool nextSiblingAttaches(List<Kid> list, int idx) {
+        for (var j = idx + 1; j < list.length; j++) {
+          final nxt = list[j];
+          if (nxt is Run) {
+            final norm = nxt.text.replaceAll(RegExp(r'[ \n\r\t\f]+'), ' ');
+            if (norm.isEmpty) continue;
+            return !norm.startsWith(' ');
+          }
+          final nn = nxt as Node;
+          if (nn.tag == 'br' || nn.tag == 'wbr' || _floated(nn) || _atomic(nn)) return false;
+          final sub = _inFlow(nn);
+          if (sub.isEmpty) continue;
+          return nextSiblingAttaches(sub, -1);
+        }
+        return false;
+      }
+
+      ({List<({String text, Map<String, String> styleT, Node node, bool hasEmoji, bool canWrap})> frags, bool endedHyphen})
+      popPlainPrefix(
+        List<({List<X> list, int index, String text, Map<String, String> styleT, Node node, bool hasEmoji, bool canWrap})>
+            trail,
+        List<X> curOut,
+      ) {
+        final prefixFrags = <({String text, Map<String, String> styleT, Node node, bool hasEmoji, bool canWrap})>[];
+        var endedHyphen = false;
+        while (trail.isNotEmpty) {
+          final e = trail.last;
+          if (e.index < 0 || e.index >= e.list.length) {
+            trail.removeLast();
+            continue;
+          }
+          final old = e.list[e.index];
+          if (old is! Call || old.name != 'TextSpan') {
+            trail.removeLast();
+            break;
+          }
+          if (!e.canWrap) {
+            trail.removeLast();
+            if (e.index == e.list.length - 1 && (e.list.length > 1 || identical(e.list, curOut))) {
+              e.list.removeLast();
+            } else {
+              e.list[e.index] = Call('TextSpan', named: {'text': const Lit("''")});
+            }
+            prefixFrags.insert(0, (
+              text: e.text,
+              styleT: e.styleT,
+              node: e.node,
+              hasEmoji: e.hasEmoji,
+              canWrap: e.canWrap,
+            ));
+            continue;
+          }
+          final brk = lastSoftBreakEnd(e.text);
+          if (prefixFrags.isEmpty && e.text.endsWith('-') && brk < 0 && trail.length >= 2) {
+            final prev = trail[trail.length - 2];
+            if (prev.text.isNotEmpty && isWordChar(prev.text.codeUnitAt(prev.text.length - 1))) {
+              endedHyphen = true;
+              break;
+            }
+          }
+          if (brk == e.text.length) {
+            if (e.text.endsWith('-')) endedHyphen = true;
+            break;
+          }
+          if (brk >= 0) {
+            final keep = e.text.substring(0, brk);
+            final tail = e.text.substring(brk);
+            final kept = Call('TextSpan', named: {...old.named, 'text': Lit(str(keep))})..sourceNode = old.sourceNode;
+            e.list[e.index] = kept;
+            prefixFrags.insert(0, (
+              text: tail,
+              styleT: e.styleT,
+              node: e.node,
+              hasEmoji: _Text._emoji.hasMatch(tail),
+              canWrap: e.canWrap,
+            ));
+            break;
+          }
+          trail.removeLast();
+          if (e.index == e.list.length - 1 && (e.list.length > 1 || identical(e.list, curOut))) {
+            e.list.removeLast();
+          } else {
+            e.list[e.index] = Call('TextSpan', named: {'text': const Lit("''")});
+          }
+          prefixFrags.insert(0, (
+            text: e.text,
+            styleT: e.styleT,
+            node: e.node,
+            hasEmoji: e.hasEmoji,
+            canWrap: e.canWrap,
+          ));
+        }
+        return (frags: prefixFrags, endedHyphen: endedHyphen);
+      }
 
       Map<String, String> linkTextStyleMap(Map<String, String> st) =>
           _lineHeightPx(st) <= line + 0.01 ? _stripPositiveLeading(st) : st;
@@ -2861,7 +3010,7 @@ extension _Flow on Emitter {
         return walk(root);
       }
 
-      List<X> buildFlattenedLinkSpans(Node linkNode, Map<String, String> linkT) {
+      ({List<X> spans, bool lastEndedWordChar}) buildFlattenedLinkSpans(Node linkNode, Map<String, String> linkT) {
         final rawFrags = <({String text, Map<String, String> styleT, Node node, bool hasEmoji, bool canWrap})>[];
         void collect(Node cur, Map<String, String> curT) {
           final ws = curT['white-space'] ?? 'normal';
@@ -2885,9 +3034,13 @@ extension _Flow on Emitter {
         collect(linkNode, linkT);
         final res = <X>[];
         final curWord = <({String text, Map<String, String> styleT, Node node, bool hasEmoji, bool canWrap})>[];
+        var curWordEndsWordChar = false;
+        var lastFlushedWordChar = false;
         void flushWord() {
           if (curWord.isEmpty) return;
           final wrapsWord = curWord.every((f) => f.canWrap);
+          final lastText = curWord.last.text;
+          lastFlushedWordChar = lastText.isNotEmpty && isWordChar(lastText.codeUnitAt(lastText.length - 1));
           final w = _ownerOf(
             linkNode,
             _tapOf(
@@ -2909,36 +3062,90 @@ extension _Flow on Emitter {
             )..sourceNode = linkNode,
           );
           curWord.clear();
+          curWordEndsWordChar = false;
         }
 
         for (final f in rawFrags) {
           if (!f.canWrap) {
             curWord.add(f);
+            if (f.text.isNotEmpty) {
+              curWordEndsWordChar = isWordChar(f.text.codeUnitAt(f.text.length - 1));
+            }
             continue;
           }
           for (final m in RegExp(r'[ \t\n]+|[^ \t\n]+').allMatches(f.text)) {
             final tok = m[0]!;
             if (tok.trim().isEmpty) {
               flushWord();
+              lastFlushedWordChar = false;
               res.add(Call('TextSpan', named: {'text': Lit(str(tok))}));
             } else {
-              curWord.add((
-                text: tok,
-                styleT: f.styleT,
-                node: f.node,
-                hasEmoji: _Text._emoji.hasMatch(tok),
-                canWrap: f.canWrap,
-              ));
+              final sp = splitHyphenWord(tok, prevWordChar: curWordEndsWordChar);
+              for (var pi = 0; pi < sp.pieces.length; pi++) {
+                final piece = sp.pieces[pi];
+                curWord.add((
+                  text: piece,
+                  styleT: f.styleT,
+                  node: f.node,
+                  hasEmoji: _Text._emoji.hasMatch(piece),
+                  canWrap: f.canWrap,
+                ));
+                if (pi < sp.pieces.length - 1 || sp.trailingHyphen) {
+                  flushWord();
+                  lastFlushedWordChar = false;
+                  res.add(Call('TextSpan', named: {'text': Lit(str(_Text._zwsp))}));
+                } else {
+                  curWordEndsWordChar = sp.endsWordChar;
+                }
+              }
             }
           }
         }
         flushWord();
+        return (spans: res, lastEndedWordChar: lastFlushedWordChar);
+      }
+
+      X wrapDecoratedSlice(
+        X child,
+        Node kn,
+        List<Call> decs,
+        Edges pad,
+        Edges bor, {
+        required bool isFirst,
+        required bool isLast,
+      }) {
+        final piecePad = Edges(isFirst ? pad.l : 0, 0, isLast ? pad.r : 0, 0);
+        X res = piecePad.isZero ? child : Call('Padding', named: {'padding': _insets(piecePad, of: kn), 'child': child});
+        if (bor.isZero) {
+          for (var j = decs.length - 1; j >= 0; j--) {
+            res = Call('DecoratedBox', named: {'decoration': decs[j], 'child': res});
+          }
+          return res;
+        }
+        final bgRaw = kn['background-color'];
+        final bgArgb = bgRaw == null ? null : _paintColorArgb(kn, bgRaw);
+        final hasBg = !_bgColorClippedToText(kn) && bgArgb != null && (bgArgb >>> 24) > 0;
+        final (radius, rounded) = _radius(kn);
+        final pieceBor = Edges(isFirst ? bor.l : 0, 0, isLast ? bor.r : 0, 0);
+        final pieceBorder = pieceBor.isZero ? null : _borderX(kn, pieceBor, rounded);
+        final pieceDecs = _inlineBoxDecorations(
+          kn,
+          paintColor: hasBg,
+          bgRaw: bgRaw,
+          border: pieceBorder,
+          radius: radius,
+          asPropColor: true,
+        );
+        for (var j = pieceDecs.length - 1; j >= 0; j--) {
+          res = Call('DecoratedBox', named: {'decoration': pieceDecs[j], 'child': res});
+        }
         return res;
       }
 
       List<X> buildSpans(List<Kid> items, Map<String, String> parentT, Node parentNode, {Node? activeLink}) {
         final out = <X>[];
-        for (final k in items) {
+        for (var itemIdx = 0; itemIdx < items.length; itemIdx++) {
+          final k = items[itemIdx];
           if (k is Run) {
             var part = k.text.replaceAll(RegExp(r'[ \n\r\t\f]+'), ' ');
             if (spaced && part.startsWith(' ')) part = part.substring(1);
@@ -2954,6 +3161,8 @@ extension _Flow on Emitter {
                 (runFillArgb >>> 24) == 0 &&
                 part.trim().isNotEmpty) {
               tailLinkSpan = null;
+              tailLinkEndedWordChar = false;
+              plainTrail.clear();
               final grads = _textClipGradients(runClip.owner, runClip.layers);
               final emojiParts = _Text._emojiParts(part, primary: _face(parentT));
               final hasNonEmoji = emojiParts.any((p) => !p.$2 && p.$1.trim().isNotEmpty);
@@ -3133,6 +3342,7 @@ extension _Flow on Emitter {
               }
             }
             if (activeLink != null && part.trim().isNotEmpty) {
+              plainTrail.clear();
               final ws = parentT['white-space'] ?? 'normal';
               final canWrap = ws != 'nowrap' && ws != 'pre' && parentT['text-wrap-mode'] != 'nowrap';
               X linkedWord(String tok, {required bool wrapsWord}) => _ownerOf(
@@ -3146,87 +3356,160 @@ extension _Flow on Emitter {
                 ),
               );
 
-              if (canWrap && RegExp(r'[ \t\n]').hasMatch(part)) {
+              if (canWrap) {
+                var firstTok = true;
                 for (final m in RegExp(r'[ \t\n]+|[^ \t\n]+').allMatches(part)) {
                   final tok = m[0]!;
                   if (tok.trim().isEmpty) {
+                    tailLinkSpan = null;
+                    tailLinkEndedWordChar = false;
                     out.add(Call('TextSpan', named: {'text': Lit(str(tok))}));
+                    firstTok = false;
                     continue;
                   }
-                  out.add(
-                    Call(
-                      'WidgetSpan',
-                      named: {
-                        'alignment': const Lit('PlaceholderAlignment.baseline'),
-                        'baseline': const Lit('TextBaseline.alphabetic'),
-                        'child': linkedWord(tok, wrapsWord: true),
-                      },
-                    ),
-                  );
+                  final prevWc = firstTok && tailLinkSpan != null ? tailLinkEndedWordChar : false;
+                  final sp = splitHyphenWord(tok, prevWordChar: prevWc);
+                  for (var pi = 0; pi < sp.pieces.length; pi++) {
+                    final piece = sp.pieces[pi];
+                    final w = linkedWord(piece, wrapsWord: true);
+                    final breakAfter = pi < sp.pieces.length - 1 || sp.trailingHyphen;
+                    if (firstTok && pi == 0 && tailLinkSpan != null) {
+                      mergeIntoWidgetSpan(tailLinkSpan!, w, prepend: false, rtl: _rtl(parentNode));
+                      if (breakAfter) {
+                        out.add(Call('TextSpan', named: {'text': Lit(str(_Text._zwsp))}));
+                        tailLinkSpan = null;
+                        tailLinkEndedWordChar = false;
+                      } else {
+                        tailLinkEndedWordChar = sp.endsWordChar;
+                      }
+                    } else {
+                      final wsCall = Call(
+                        'WidgetSpan',
+                        named: {
+                          'alignment': const Lit('PlaceholderAlignment.baseline'),
+                          'baseline': const Lit('TextBaseline.alphabetic'),
+                          'child': w,
+                        },
+                      )..sourceNode = activeLink;
+                      out.add(wsCall);
+                      if (breakAfter) {
+                        out.add(Call('TextSpan', named: {'text': Lit(str(_Text._zwsp))}));
+                        tailLinkSpan = null;
+                        tailLinkEndedWordChar = false;
+                      } else {
+                        tailLinkSpan = wsCall;
+                        tailLinkEndedWordChar = sp.endsWordChar;
+                      }
+                    }
+                  }
+                  firstTok = false;
                 }
                 continue;
               }
-              out.add(
-                Call(
+              final w = linkedWord(part, wrapsWord: false);
+              if (tailLinkSpan != null && !part.startsWith(' ')) {
+                mergeIntoWidgetSpan(tailLinkSpan!, w, prepend: false, rtl: _rtl(parentNode));
+                tailLinkEndedWordChar = part.isNotEmpty && isWordChar(part.codeUnitAt(part.length - 1));
+              } else {
+                final wsCall = Call(
                   'WidgetSpan',
                   named: {
                     'alignment': const Lit('PlaceholderAlignment.baseline'),
                     'baseline': const Lit('TextBaseline.alphabetic'),
-                    'child': linkedWord(part, wrapsWord: canWrap),
+                    'child': w,
                   },
-                ),
-              );
+                )..sourceNode = activeLink;
+                out.add(wsCall);
+                tailLinkSpan = wsCall;
+                tailLinkEndedWordChar = part.isNotEmpty && isWordChar(part.codeUnitAt(part.length - 1));
+              }
+              continue;
+            }
+            if (activeLink != null) {
+              // Whitespace-only run inside activeLink.
+              tailLinkSpan = null;
+              tailLinkEndedWordChar = false;
+              plainTrail.clear();
+              out.add(Call('TextSpan', named: {'text': Lit(str(part))}));
               continue;
             }
             final runWs = parentT['white-space'] ?? 'normal';
             final runCanWrap = runWs != 'nowrap' && runWs != 'pre' && parentT['text-wrap-mode'] != 'nowrap';
-            if (activeLink == null && tailLinkSpan != null) {
+            if (tailLinkSpan != null) {
               if (part.startsWith(' ')) {
                 tailLinkSpan = null;
+                tailLinkEndedWordChar = false;
               } else {
-                final spIdx = runCanWrap ? part.indexOf(' ') : -1;
-                final leadWord = spIdx < 0 ? part : part.substring(0, spIdx);
-                final rest = spIdx < 0 ? '' : part.substring(spIdx);
-                final suffixW = buildWordWidget(
-                  [(text: leadWord, styleT: parentT, node: parentNode, hasEmoji: _Text._emoji.hasMatch(leadWord))],
-                  wrapsWord: runCanWrap,
-                );
-                mergeIntoWidgetSpan(tailLinkSpan!, suffixW, prepend: false, rtl: _rtl(parentNode));
-                if (rest.isEmpty) continue;
-                tailLinkSpan = null;
-                part = rest;
+                final brk = runCanWrap ? firstSoftBreak(part, prevWordChar: tailLinkEndedWordChar) : null;
+                final leadWord = brk == null ? part : part.substring(0, brk.$1);
+                final rest = brk == null ? '' : part.substring(brk.$1);
+                if (leadWord.isNotEmpty) {
+                  final suffixW = buildWordWidget(
+                    [(text: leadWord, styleT: parentT, node: parentNode, hasEmoji: _Text._emoji.hasMatch(leadWord))],
+                    wrapsWord: runCanWrap,
+                  );
+                  mergeIntoWidgetSpan(tailLinkSpan!, suffixW, prepend: false, rtl: _rtl(parentNode));
+                }
+                if (brk != null && brk.$2) {
+                  // Ended on a legal intra-word hyphen break: detach tailLinkSpan and keep break opportunity.
+                  out.add(Call('TextSpan', named: {'text': Lit(str(_Text._zwsp))}));
+                  tailLinkSpan = null;
+                  tailLinkEndedWordChar = false;
+                  if (rest.isEmpty) continue;
+                  part = rest;
+                } else if (rest.isEmpty) {
+                  if (leadWord.isNotEmpty) {
+                    tailLinkEndedWordChar = isWordChar(leadWord.codeUnitAt(leadWord.length - 1));
+                  }
+                  continue;
+                } else {
+                  tailLinkSpan = null;
+                  tailLinkEndedWordChar = false;
+                  part = rest;
+                }
               }
             }
+            if (part.startsWith(' ')) plainTrail.clear();
             final plainSpan = Call('TextSpan', named: {'text': Lit(str(part))});
-            plainMeta[plainSpan] = (
+            out.add(plainSpan);
+            plainTrail.add((
+              list: out,
+              index: out.length - 1,
               text: part,
               styleT: parentT,
               node: parentNode,
               hasEmoji: _Text._emoji.hasMatch(part),
               canWrap: runCanWrap,
-            );
-            out.add(plainSpan);
+            ));
             continue;
           }
           final kn = k as Node;
           if (kn.tag == 'br') {
             tailLinkSpan = null;
+            tailLinkEndedWordChar = false;
+            plainTrail.clear();
             out.add(Call('TextSpan', named: {'text': Lit(str('\n'))}));
             spaced = true;
             continue;
           }
           if (kn.tag == 'wbr') {
             tailLinkSpan = null;
+            tailLinkEndedWordChar = false;
+            plainTrail.clear();
             out.add(Call('TextSpan', named: {'text': Lit(str(_Text._zwsp))}));
             continue;
           }
           if (_floated(kn)) {
             tailLinkSpan = null;
+            tailLinkEndedWordChar = false;
+            plainTrail.clear();
             out.add(Call('TextSpan', named: {'text': Lit(str('\uFFFC'))}));
             continue;
           }
           if (_atomic(kn)) {
             tailLinkSpan = null;
+            tailLinkEndedWordChar = false;
+            plainTrail.clear();
             X child = _box(kn, const Ctx(Parent.row));
             if (!_contentWide(child)) child = Call('IntrinsicWidth', named: {'child': child});
             final m = _marginEdges(kn);
@@ -3412,12 +3695,42 @@ extension _Flow on Emitter {
             _useNode = prevUse;
           }
           final unframed = decs.isEmpty && pad.isZero && bor.isZero && mar.isZero && !liftedUpper;
-          if (!unframed) tailLinkSpan = null;
-          final kidsOut = liftedKids ??
-              ((isLinkEl && activeLink == null && canFlattenLinkKids(kn))
-                  ? buildFlattenedLinkSpans(kn, kt)
-                  : buildSpans(_inFlow(kn), kt, kn, activeLink: nextLink));
-          if (kidsOut.isEmpty) continue;
+          final canSliceDecorated = !liftedUpper &&
+              decs.isNotEmpty &&
+              pad.t == 0 &&
+              pad.b == 0 &&
+              bor.t == 0 &&
+              bor.b == 0 &&
+              mar.isZero &&
+              !decs.any((d) => d.name == 'GradientBand');
+          final savedTail = tailLinkSpan;
+          final savedTailWc = tailLinkEndedWordChar;
+          final savedPlainTrail = (isLinkEl || !unframed) ? List.of(plainTrail) : null;
+          if (isLinkEl || !unframed) {
+            tailLinkSpan = null;
+            tailLinkEndedWordChar = false;
+            plainTrail.clear();
+          }
+          var flatLastWc = false;
+          final List<X> kidsOut;
+          if (liftedKids != null) {
+            kidsOut = liftedKids;
+          } else if (isLinkEl && activeLink == null && canFlattenLinkKids(kn)) {
+            final flat = buildFlattenedLinkSpans(kn, kt);
+            kidsOut = flat.spans;
+            flatLastWc = flat.lastEndedWordChar;
+          } else {
+            kidsOut = buildSpans(_inFlow(kn), kt, kn, activeLink: nextLink);
+            flatLastWc = tailLinkEndedWordChar;
+          }
+          if (kidsOut.isEmpty) {
+            if (isLinkEl || !unframed) {
+              tailLinkSpan = savedTail;
+              tailLinkEndedWordChar = savedTailWc;
+              if (savedPlainTrail != null) plainTrail.addAll(savedPlainTrail);
+            }
+            continue;
+          }
           final prevUseStyle = _useNode;
           _useNode = kn;
           try {
@@ -3425,88 +3738,44 @@ extension _Flow on Emitter {
           } finally {
             _useNode = prevUseStyle;
           }
-          final leadEdge = liftedUpper ? mar.l : (mar.l + bor.l + pad.l);
-          final trailEdge = liftedUpper ? mar.r : (mar.r + bor.r + pad.r);
+          var leadEdge = liftedUpper ? mar.l : (mar.l + bor.l + pad.l);
+          var trailEdge = liftedUpper ? mar.r : (mar.r + bor.r + pad.r);
+          var remDecs = decs;
           if (isLinkEl && activeLink == null && unframed && leadEdge == 0 && trailEdge == 0) {
             if (!prevSpaced && isBaselineWidgetSpan(kidsOut.first)) {
-              if (tailLinkSpan != null) {
+              if (savedTail != null) {
                 final firstChild = (kidsOut.removeAt(0) as Call).named['child']!;
-                mergeIntoWidgetSpan(tailLinkSpan!, firstChild, prepend: false, rtl: _rtl(parentNode));
-              } else {
-                final prefixFrags = <({String text, Map<String, String> styleT, Node node, bool hasEmoji, bool canWrap})>[];
-                bool popFrom(List<X> list) {
-                  while (list.isNotEmpty) {
-                    final last = list.last;
-                    if (last is Call && plainMeta.containsKey(last)) {
-                      final meta = plainMeta[last]!;
-                      if (meta.text.endsWith(' ')) return true;
-                      if (!meta.canWrap) {
-                        list.removeLast();
-                        prefixFrags.insert(0, meta);
-                        continue;
-                      }
-                      final sp = meta.text.lastIndexOf(' ');
-                      if (sp >= 0) {
-                        final keep = meta.text.substring(0, sp + 1);
-                        final tail = meta.text.substring(sp + 1);
-                        final kept = Call('TextSpan', named: {...last.named, 'text': Lit(str(keep))})
-                          ..sourceNode = last.sourceNode;
-                        plainMeta[kept] = (
-                          text: keep,
-                          styleT: meta.styleT,
-                          node: meta.node,
-                          hasEmoji: _Text._emoji.hasMatch(keep),
-                          canWrap: meta.canWrap,
-                        );
-                        list[list.length - 1] = kept;
-                        prefixFrags.insert(0, (
-                          text: tail,
-                          styleT: meta.styleT,
-                          node: meta.node,
-                          hasEmoji: _Text._emoji.hasMatch(tail),
-                          canWrap: meta.canWrap,
-                        ));
-                        return true;
-                      }
-                      list.removeLast();
-                      prefixFrags.insert(0, meta);
-                      continue;
-                    }
-                    if (last is Call && last.name == 'TextSpan' && last.named['children'] is ListX) {
-                      final inner = (last.named['children'] as ListX).items;
-                      if (inner.any((c) => c is Call && c.name == 'edgeSpan')) return true;
-                      final done = popFrom(inner);
-                      if (inner.isEmpty) {
-                        list.removeLast();
-                      } else {
-                        last.setNamed('children', ListX(inner));
-                      }
-                      if (done) return true;
-                      continue;
-                    }
-                    return true;
-                  }
-                  return false;
+                mergeIntoWidgetSpan(savedTail, firstChild, prepend: false, rtl: _rtl(parentNode));
+                if (kidsOut.isEmpty) {
+                  tailLinkSpan = spaced ? null : savedTail;
+                  tailLinkEndedWordChar = spaced ? false : flatLastWc;
+                  continue;
                 }
-
-                popFrom(out);
-                if (prefixFrags.isNotEmpty) {
+              } else if (savedPlainTrail != null && savedPlainTrail.isNotEmpty) {
+                final popped = popPlainPrefix(savedPlainTrail, out);
+                if (popped.frags.isNotEmpty) {
                   final prefixW = buildWordWidget(
-                    [for (final f in prefixFrags) (text: f.text, styleT: f.styleT, node: f.node, hasEmoji: f.hasEmoji)],
-                    wrapsWord: prefixFrags.every((f) => f.canWrap),
+                    [for (final f in popped.frags) (text: f.text, styleT: f.styleT, node: f.node, hasEmoji: f.hasEmoji)],
+                    wrapsWord: popped.frags.every((f) => f.canWrap),
                   );
                   final firstWs = (kidsOut.removeAt(0) as Call)..sourceNode = kn;
                   mergeIntoWidgetSpan(firstWs, prefixW, prepend: true, rtl: _rtl(parentNode));
                   out.add(firstWs);
                   if (kidsOut.isEmpty) {
                     tailLinkSpan = spaced ? null : firstWs;
+                    tailLinkEndedWordChar = spaced ? false : flatLastWc;
                     continue;
                   }
+                } else if (popped.endedHyphen) {
+                  out.add(Call('TextSpan', named: {'text': Lit(str(_Text._zwsp))}));
                 }
               }
             }
             if (kidsOut.isEmpty) {
-              if (spaced) tailLinkSpan = null;
+              if (spaced) {
+                tailLinkSpan = null;
+                tailLinkEndedWordChar = false;
+              }
               continue;
             }
             Call? hoistedTail;
@@ -3519,8 +3788,149 @@ extension _Flow on Emitter {
             if (hoistedTail != null) {
               out.add(hoistedTail);
               tailLinkSpan = hoistedTail;
+              tailLinkEndedWordChar = flatLastWc;
             } else {
               tailLinkSpan = null;
+              tailLinkEndedWordChar = false;
+            }
+            continue;
+          }
+          // Decorated `<a href>` or decorated inner `<span>` inside `<a href>`:
+          // preserve word continuity across start/end boundaries by wrapping ONLY
+          // the boundary word in `DecoratedBox` while keeping the rest inside
+          // `InlineFrameSpan` (preserving continuous inter-word highlights!).
+          if (canSliceDecorated && (isLinkEl || activeLink != null)) {
+            var slicedStart = false;
+            if (!prevSpaced && isBaselineWidgetSpan(kidsOut.first)) {
+              final onlyOne = kidsOut.length == 1;
+              if (savedTail != null) {
+                final firstChild = (kidsOut.removeAt(0) as Call).named['child']!;
+                final decChild = wrapDecoratedSlice(firstChild, kn, decs, pad, bor, isFirst: true, isLast: onlyOne);
+                mergeIntoWidgetSpan(savedTail, decChild, prepend: false, rtl: _rtl(parentNode));
+                slicedStart = true;
+                if (kidsOut.isEmpty) {
+                  tailLinkSpan = spaced ? null : savedTail;
+                  tailLinkEndedWordChar = spaced ? false : flatLastWc;
+                  continue;
+                }
+              } else if (isLinkEl && activeLink == null && savedPlainTrail != null && savedPlainTrail.isNotEmpty) {
+                final popped = popPlainPrefix(savedPlainTrail, out);
+                if (popped.frags.isNotEmpty) {
+                  final prefixW = buildWordWidget(
+                    [for (final f in popped.frags) (text: f.text, styleT: f.styleT, node: f.node, hasEmoji: f.hasEmoji)],
+                    wrapsWord: popped.frags.every((f) => f.canWrap),
+                  );
+                  final firstWs = (kidsOut.removeAt(0) as Call)..sourceNode = kn;
+                  final decChild =
+                      wrapDecoratedSlice(firstWs.named['child']!, kn, decs, pad, bor, isFirst: true, isLast: onlyOne);
+                  firstWs.setNamed('child', decChild);
+                  mergeIntoWidgetSpan(firstWs, prefixW, prepend: true, rtl: _rtl(parentNode));
+                  out.add(firstWs);
+                  slicedStart = true;
+                  if (kidsOut.isEmpty) {
+                    tailLinkSpan = spaced ? null : firstWs;
+                    tailLinkEndedWordChar = spaced ? false : flatLastWc;
+                    continue;
+                  }
+                } else if (popped.endedHyphen) {
+                  out.add(Call('TextSpan', named: {'text': Lit(str(_Text._zwsp))}));
+                }
+              }
+            }
+            Call? hoistedDecTail;
+            if (!spaced &&
+                kidsOut.isNotEmpty &&
+                isBaselineWidgetSpan(kidsOut.last) &&
+                nextSiblingAttaches(items, itemIdx)) {
+              final wasOnly = !slicedStart && kidsOut.length == 1;
+              hoistedDecTail = (kidsOut.removeLast() as Call)..sourceNode = kn;
+              final decChild =
+                  wrapDecoratedSlice(hoistedDecTail.named['child']!, kn, decs, pad, bor, isFirst: wasOnly, isLast: true);
+              hoistedDecTail.setNamed('child', decChild);
+              trailEdge = 0;
+            }
+            if (slicedStart) leadEdge = 0;
+            // In `css_box` FloatText, `InlineFrameSpan` paints via `getBoxesForSelection`,
+            // which skips `WidgetSpan` placeholders (painting only text/spaces). Wrap each
+            // remaining link `WidgetSpan` with its own sliced `DecoratedBox` so every word
+            // keeps exact background/border paint while `InlineFrameSpan` bridges spaces!
+            var wrappedFirstInFrame = slicedStart;
+            var wrappedLastInFrame = hoistedDecTail != null;
+            for (var ki = 0; ki < kidsOut.length; ki++) {
+              if (!isBaselineWidgetSpan(kidsOut[ki])) continue;
+              final ws = kidsOut[ki] as Call;
+              final isFirstPiece = !slicedStart && ki == 0;
+              final isLastPiece = hoistedDecTail == null && ki == kidsOut.length - 1;
+              ws.setNamed(
+                'child',
+                wrapDecoratedSlice(ws.named['child']!, kn, decs, pad, bor, isFirst: isFirstPiece, isLast: isLastPiece),
+              );
+              if (isFirstPiece) {
+                leadEdge = 0;
+                wrappedFirstInFrame = true;
+              }
+              if (isLastPiece) {
+                trailEdge = 0;
+                wrappedLastInFrame = true;
+              }
+            }
+            if ((wrappedFirstInFrame || wrappedLastInFrame) && !bor.isZero && kidsOut.isNotEmpty) {
+              final bgRaw = kn['background-color'];
+              final bgArgb = bgRaw == null ? null : _paintColorArgb(kn, bgRaw);
+              final hasBg = !_bgColorClippedToText(kn) && bgArgb != null && (bgArgb >>> 24) > 0;
+              final (radius, rounded) = _radius(kn);
+              final remBor = Edges(wrappedFirstInFrame ? 0 : bor.l, 0, wrappedLastInFrame ? 0 : bor.r, 0);
+              remDecs = _inlineBoxDecorations(
+                kn,
+                paintColor: hasBg,
+                bgRaw: bgRaw,
+                border: remBor.isZero ? null : _borderX(kn, remBor, rounded),
+                radius: radius,
+                asPropColor: true,
+              );
+            }
+            if (kidsOut.isNotEmpty) {
+              if (remDecs.isEmpty) {
+                out.add(Call('TextSpan', named: {'style': styleTok, 'children': ListX(kidsOut)})..sourceNode = kn);
+              } else {
+                final (ka, kd, _, _) = _fontBox(kt);
+                final frameKids = <X>[
+                  if (leadEdge > 0) Call('edgeSpan', pos: [nx(leadEdge)], ctorConst: false),
+                  ...kidsOut,
+                  if (trailEdge > 0) Call('edgeSpan', pos: [nx(trailEdge)], ctorConst: false),
+                ];
+                Call frameSpan = Call(
+                  'InlineFrameSpan',
+                  named: {
+                    'decoration': remDecs.last,
+                    'ascent': nx(ka),
+                    'descent': nx(kd),
+                    'style': styleTok,
+                    'children': ListX(frameKids),
+                  },
+                );
+                for (var j = remDecs.length - 2; j >= 0; j--) {
+                  frameSpan = Call(
+                    'InlineFrameSpan',
+                    named: {
+                      'decoration': remDecs[j],
+                      'ascent': nx(ka),
+                      'descent': nx(kd),
+                      'children': ListX([frameSpan]),
+                    },
+                  );
+                }
+                frameSpan.sourceNode = kn;
+                out.add(frameSpan);
+              }
+            }
+            if (hoistedDecTail != null) {
+              out.add(hoistedDecTail);
+              tailLinkSpan = hoistedDecTail;
+              tailLinkEndedWordChar = flatLastWc;
+            } else {
+              tailLinkSpan = null;
+              tailLinkEndedWordChar = false;
             }
             continue;
           }
@@ -3561,6 +3971,8 @@ extension _Flow on Emitter {
             frameSpan.sourceNode = kn;
             out.add(frameSpan);
             tailLinkSpan = null;
+            tailLinkEndedWordChar = false;
+            plainTrail.clear();
           } else if (leadEdge > 0 || trailEdge > 0) {
             out.add(
               Call(
@@ -3576,6 +3988,8 @@ extension _Flow on Emitter {
               )..sourceNode = kn,
             );
             tailLinkSpan = null;
+            tailLinkEndedWordChar = false;
+            plainTrail.clear();
           } else if (kidsOut.length == 1 &&
               kidsOut.single is Call &&
               (kidsOut.single as Call).name == 'TextSpan' &&
@@ -3583,14 +3997,31 @@ extension _Flow on Emitter {
               (kidsOut.single as Call).named['children'] == null) {
             final single = kidsOut.single as Call;
             final collapsed = Call('TextSpan', named: {'text': single.named['text'], 'style': styleTok})..sourceNode = kn;
-            if (plainMeta[single] case final meta?) plainMeta[collapsed] = meta;
             out.add(collapsed);
+            if (plainTrail.isNotEmpty && identical(plainTrail.last.list, kidsOut) && plainTrail.last.index == 0) {
+              final prev = plainTrail.last;
+              plainTrail[plainTrail.length - 1] = (
+                list: out,
+                index: out.length - 1,
+                text: prev.text,
+                styleT: prev.styleT,
+                node: prev.node,
+                hasEmoji: prev.hasEmoji,
+                canWrap: prev.canWrap,
+              );
+            }
           } else if (liftedUpper && kidsOut.length == 1 && styleTok == null) {
             out.add(kidsOut.single);
             tailLinkSpan = null;
+            tailLinkEndedWordChar = false;
+            plainTrail.clear();
           } else {
             out.add(Call('TextSpan', named: {'style': styleTok, 'children': ListX(kidsOut)})..sourceNode = kn);
-            if (liftedUpper) tailLinkSpan = null;
+            if (liftedUpper) {
+              tailLinkSpan = null;
+              tailLinkEndedWordChar = false;
+              plainTrail.clear();
+            }
           }
         }
         return out;
