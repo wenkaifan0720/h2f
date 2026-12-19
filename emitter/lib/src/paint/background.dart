@@ -1401,20 +1401,29 @@ extension _Backgrounds on Emitter {
     var sizes = splitSpaces(size);
     bool fills(String s) => s == 'auto' || s == 'cover' || s == 'contain';
     final bor = _border(n);
-    final inset = switch (origin) {
+    final pad = _padding(n);
+    final originInset = switch (origin) {
       'border-box' => Edges.zero,
-      'content-box' => bor + _padding(n),
+      'content-box' => bor + pad,
       _ => bor,
     };
+    final clipEdges = switch (clip) {
+      'border-box' => Edges.zero,
+      'content-box' => bor + pad,
+      'padding-box' => bor,
+      _ => Edges.zero,
+    };
+    final needClip = (clip == 'padding-box' || clip == 'content-box') && !clipEdges.isZero;
     if (sizes.every(fills)) {
       // A gradient fills the positioning area. Where that area is smaller
-      // than the painting area, or displaced by a non-zero px background-position
+      // than the painting area, clipped to a smaller box (e.g. `background-clip:
+      // content-box`), or displaced by a non-zero px background-position
       // (e.g. `background-size: contain; background-position: 100px 0`), a
-      // full-box BoxDecoration shader cannot represent the offset tile.
+      // full-box BoxDecoration shader cannot represent the offset/clipped tile.
       final pxCheck = _tilePlace(x, 'left', 'right');
       final pyCheck = _tilePlace(y, 'top', 'bottom');
       final shifted = (pxCheck != null && pxCheck.$2 != 0) || (pyCheck != null && pyCheck.$2 != 0);
-      if (inset.isZero && !shifted) return null;
+      if (originInset.isZero && !needClip && !shifted) return null;
       sizes = ['auto'];
     }
     // One value: the height is `auto`, which for a gradient is the area's.
@@ -1444,29 +1453,61 @@ extension _Backgrounds on Emitter {
       _ => ('repeat', 'repeat'),
     };
     if (rx == 'round' || ry == 'round') stats.gap('background-repeat: round on a gradient');
+    var (wPx, wShare) = w;
+    var (hPx, hShare) = h;
+    var (xFrac, dxVal) = px;
+    var (yFrac, dyVal) = py;
+    var bandInset = originInset;
     var clipInset = false;
-    switch (clip) {
-      case 'border-box':
-        break;
-      case 'padding-box' when origin == 'padding-box' || bor.isZero:
-        clipInset = !bor.isZero;
-      case 'content-box' when origin == 'content-box':
-        clipInset = !inset.isZero;
-      default:
-        stats.gap('background-clip: $clip over background-origin: $origin');
+    if (needClip) {
+      clipInset = true;
+      bandInset = clipEdges;
+      final dL = clipEdges.l - originInset.l;
+      final dR = clipEdges.r - originInset.r;
+      final dH = dL + dR;
+      final dT = clipEdges.t - originInset.t;
+      final dB = clipEdges.b - originInset.b;
+      final dV = dT + dB;
+      if (dL != 0 || dR != 0 || dT != 0 || dB != 0) {
+        if (dH != 0) {
+          if (wPx == null && wShare == null) {
+            wShare = 1.0;
+            wPx = dH;
+          } else if (wShare != null) {
+            final nextW = (wPx ?? 0.0) + wShare * dH;
+            wPx = nextW.abs() < 1e-6 ? null : nextW;
+          }
+        }
+        if (dV != 0) {
+          if (hPx == null && hShare == null) {
+            hShare = 1.0;
+            hPx = dV;
+          } else if (hShare != null) {
+            final nextH = (hPx ?? 0.0) + hShare * dV;
+            hPx = nextH.abs() < 1e-6 ? null : nextH;
+          }
+        }
+        dxVal = dxVal + dH * xFrac - dL;
+        dyVal = dyVal + dV * yFrac - dT;
+        if (rx == 'space' || ry == 'space') {
+          stats.gap('background-repeat: space with background-clip: $clip over background-origin: $origin');
+        }
+      }
+    } else if (clip != 'border-box' && clip != 'padding-box' && clip != 'content-box') {
+      stats.gap('background-clip: $clip over background-origin: $origin');
     }
     final (radius, _) = _radius(n);
     X? b(bool v) => v ? const Lit('true') : null;
     return {
-      'width': w.$1 == null ? null : nx(w.$1!),
-      'height': h.$1 == null ? null : nx(h.$1!),
-      'widthFactor': w.$2 == null ? null : nx(w.$2!),
-      'heightFactor': h.$2 == null ? null : nx(h.$2!),
-      'x': nx(px.$1),
-      'y': nx(py.$1),
-      'dx': nx(px.$2),
-      'dy': nx(py.$2),
-      'inset': inset.isZero ? null : _insets(inset),
+      'width': wPx == null ? null : nx(_round6(wPx)),
+      'height': hPx == null ? null : nx(_round6(hPx)),
+      'widthFactor': wShare == null ? null : nx(_round6(wShare)),
+      'heightFactor': hShare == null ? null : nx(_round6(hShare)),
+      'x': nx(_round6(xFrac)),
+      'y': nx(_round6(yFrac)),
+      'dx': nx(_round6(dxVal)),
+      'dy': nx(_round6(dyVal)),
+      'inset': bandInset.isZero ? null : _insets(bandInset),
       'borderRadius': radius,
       'repeatX': b(rx == 'repeat' || rx == 'round'),
       'repeatY': b(ry == 'repeat' || ry == 'round'),

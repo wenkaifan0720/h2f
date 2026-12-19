@@ -3191,6 +3191,114 @@ void main() {
         }
       }
 
+      // 55. Re-Audit #25 P2: gradient layer with `background-clip` differing from `background-origin`
+      //     (e.g. `clip: content-box` over default `origin: padding-box`, or `clip: padding-box` over `origin: border-box`)
+      //     emits closed-form affine `GradientBand(inset: clipEdges, clipInset: true, ...)`!
+      String emitFloatClipOrigin(Map<String, String> aStyle) => _emit({
+        'id': 'r25_wrap',
+        'tag': 'div',
+        'style': {'display': 'block', 'width': '180px'},
+        'children': [
+          {
+            'id': 'r25_p',
+            'tag': 'p',
+            'style': {'display': 'block', 'width': '180px', 'color': '#000000'},
+            'text': {'font-family': 'sans-serif', 'font-size': '16px', 'line-height': '22px', 'color': '#000000'},
+            'children': [
+              {'id': 'r25_fl', 'tag': 'span', 'style': {'display': 'block', 'float': 'left', 'width': '32px', 'height': '160px'}},
+              {'text': 'Hi '},
+              {
+                'id': 'r25_a',
+                'tag': 'a',
+                'attrs': {'href': '#go'},
+                'style': {'display': 'inline', 'color': 'transparent', ...aStyle},
+                'text': {'font-family': 'sans-serif', 'font-size': '16px', 'line-height': '22px', 'color': 'transparent'},
+                'children': [
+                  {'text': 'MMM'},
+                ],
+              },
+              {'text': ' End'},
+            ],
+          },
+        ],
+      });
+      // (a) Full-size (`auto`) upper gradient clipped to `content-box` over `padding-box` origin (`padding: 0 10px`).
+      final coFull = emitFloatClipOrigin(const {
+        'padding-left': '10px',
+        'padding-right': '10px',
+        'background-image': 'linear-gradient(#0000ff, #0000ff), linear-gradient(#ff0000, #ff0000)',
+        'background-clip': 'content-box, border-box',
+        'background-repeat': 'no-repeat',
+      });
+      expect(coFull, contains('GradientBand('));
+      expect(coFull, contains('width: 20'));
+      expect(coFull, contains('widthFactor: 1'));
+      expect(coFull, contains('dx: -10'));
+      expect(coFull, contains('clipInset: true'));
+      expect(coFull, contains('Color(0xFFFF0000)'));
+      expect(coFull, contains('Color(0xFF0000FF)'));
+
+      // (b) Half-width (`50% 100%`) upper gradient clipped to `content-box` over `padding-box` origin.
+      final coHalfLeft = emitFloatClipOrigin(const {
+        'padding-left': '10px',
+        'padding-right': '10px',
+        'background-color': '#ffff00',
+        'background-image': 'linear-gradient(#0000ff, #0000ff), none',
+        'background-size': '50% 100%, auto',
+        'background-clip': 'content-box, border-box',
+        'background-repeat': 'no-repeat',
+      });
+      expect(coHalfLeft, contains('width: 10'));
+      expect(coHalfLeft, contains('widthFactor: 0.5'));
+      expect(coHalfLeft, contains('dx: -10'));
+      expect(coHalfLeft, contains('clipInset: true'));
+      expect(coHalfLeft, contains('Color(0xFFFFFF00)'));
+
+      // (c) Right-aligned (`100% 0%`) half-width (`50% 100%`) clipped to `content-box` over `padding-box` origin.
+      final coHalfRight = emitFloatClipOrigin(const {
+        'padding-left': '10px',
+        'padding-right': '10px',
+        'background-color': '#ffff00',
+        'background-image': 'linear-gradient(#0000ff, #0000ff), none',
+        'background-size': '50% 100%, auto',
+        'background-position-x': '100%, 0%',
+        'background-position-y': '0%, 0%',
+        'background-clip': 'content-box, border-box',
+        'background-repeat': 'no-repeat',
+      });
+      expect(coHalfRight, contains('width: 10'));
+      expect(coHalfRight, contains('widthFactor: 0.5'));
+      expect(coHalfRight, contains('x: 1'));
+      expect(coHalfRight, contains('dx: 10'));
+      expect(coHalfRight, contains('clipInset: true'));
+
+      // (d) Bordered `padding-box` clip over `border-box` origin (`border: 4px solid transparent`).
+      final coBorderPad = emitFloatClipOrigin(const {
+        'border-left-width': '4px',
+        'border-right-width': '4px',
+        'border-top-width': '4px',
+        'border-bottom-width': '4px',
+        'border-left-style': 'solid',
+        'border-right-style': 'solid',
+        'border-top-style': 'solid',
+        'border-bottom-style': 'solid',
+        'border-left-color': 'rgba(0, 0, 0, 0)',
+        'border-right-color': 'rgba(0, 0, 0, 0)',
+        'border-top-color': 'rgba(0, 0, 0, 0)',
+        'border-bottom-color': 'rgba(0, 0, 0, 0)',
+        'background-color': '#ffff00',
+        'background-image': 'linear-gradient(to right, #ff0000, #0000ff), none',
+        'background-origin': 'border-box, border-box',
+        'background-clip': 'padding-box, border-box',
+        'background-repeat': 'no-repeat',
+      });
+      expect(coBorderPad, contains('width: 8'));
+      expect(coBorderPad, contains('height: 8'));
+      expect(coBorderPad, contains('widthFactor: 1'));
+      expect(coBorderPad, contains('heightFactor: 1'));
+      expect(coBorderPad, contains('dx: -4'));
+      expect(coBorderPad, contains('dy: -4'));
+      expect(coBorderPad, contains('clipInset: true'));
     });
 
     test('5b: opacity percentage syntax lowers to normalized [0, 1] double', () {
@@ -7253,8 +7361,127 @@ void main() {
           },
         }, id: 'float_parity_screen');
 
+        // Dedicated 390x844 screen for Re-Audit #25 P2 FloatText `background-clip != background-origin`
+        // live pixel checks (content-box over padding-box + padding-box over border-box).
+        Map<String, Object?> floatClipOriginBox(String id, Map<String, String> aStyle) => {
+          'id': id,
+          'tag': 'div',
+          'style': {'display': 'block', 'width': '180px', 'color': '#000000'},
+          'children': [
+            {
+              'id': '${id}_p',
+              'tag': 'p',
+              'style': {'display': 'block', 'width': '180px', 'color': '#000000'},
+              'text': {'font-family': 'sans-serif', 'font-size': '16px', 'line-height': '22px', 'color': '#000000'},
+              'children': [
+                {'id': '${id}_fl', 'tag': 'span', 'style': {'display': 'block', 'float': 'left', 'width': '32px', 'height': '160px'}},
+                {'text': 'Hi '},
+                {
+                  'id': '${id}_a',
+                  'tag': 'a',
+                  'attrs': {'href': '#go'},
+                  'style': {'display': 'inline', 'color': 'transparent', ...aStyle},
+                  'text': {'font-family': 'sans-serif', 'font-size': '16px', 'line-height': '22px', 'color': 'transparent'},
+                  'children': [
+                    {'text': 'MMM'},
+                  ],
+                },
+                {'text': ' End'},
+              ],
+            },
+          ],
+        };
+        final floatClipOriginPage = Page.fromJson({
+          'viewport': {'width': 390, 'height': 844},
+          'root': {
+            'id': 'fco_root',
+            'tag': 'div',
+            'style': {
+              'display': 'flex',
+              'flex-direction': 'row',
+              'flex-wrap': 'wrap',
+              'column-gap': '10px',
+              'row-gap': '16px',
+              'width': '390px',
+              'padding-left': '10px',
+              'padding-top': '10px',
+              'background-color': '#ffffff',
+            },
+            'children': [
+              // 0: full-size blue (content-box) over red (border-box), padding 0 10px -> 10 red, 48 blue, 10 red
+              floatClipOriginBox('fco_full_red', const {
+                'padding-left': '10px',
+                'padding-right': '10px',
+                'background-image': 'linear-gradient(#0000ff, #0000ff), linear-gradient(#ff0000, #ff0000)',
+                'background-clip': 'content-box, border-box',
+                'background-repeat': 'no-repeat',
+              }),
+              // 1: full-size blue (content-box) over yellow background-color -> 10 yellow, 48 blue, 10 yellow
+              floatClipOriginBox('fco_full_yel', const {
+                'padding-left': '10px',
+                'padding-right': '10px',
+                'background-color': '#ffff00',
+                'background-image': 'linear-gradient(#0000ff, #0000ff), none',
+                'background-clip': 'content-box, border-box',
+                'background-repeat': 'no-repeat',
+              }),
+              // 2: half-width 50% 100% left-aligned blue (content-box) over yellow -> 10 yellow, 24 blue, 34 yellow
+              floatClipOriginBox('fco_half_l', const {
+                'padding-left': '10px',
+                'padding-right': '10px',
+                'background-color': '#ffff00',
+                'background-image': 'linear-gradient(#0000ff, #0000ff), none',
+                'background-size': '50% 100%, auto',
+                'background-clip': 'content-box, border-box',
+                'background-repeat': 'no-repeat',
+              }),
+              // 3: half-width 50% 100% right-aligned (100% 0%) blue (content-box) over yellow -> 34 yellow, 24 blue, 10 yellow
+              floatClipOriginBox('fco_half_r', const {
+                'padding-left': '10px',
+                'padding-right': '10px',
+                'background-color': '#ffff00',
+                'background-image': 'linear-gradient(#0000ff, #0000ff), none',
+                'background-size': '50% 100%, auto',
+                'background-position-x': '100%, 0%',
+                'background-position-y': '0%, 0%',
+                'background-clip': 'content-box, border-box',
+                'background-repeat': 'no-repeat',
+              }),
+              // 4: non-solid red->blue full-size (origin: padding-box, clip: content-box) over yellow -> shader spans 0..68 clipped to 10..58
+              floatClipOriginBox('fco_grad', const {
+                'padding-left': '10px',
+                'padding-right': '10px',
+                'background-color': '#ffff00',
+                'background-image': 'linear-gradient(to right, #ff0000, #0000ff), none',
+                'background-clip': 'content-box, border-box',
+                'background-repeat': 'no-repeat',
+              }),
+              // 5: bordered padding-box clip over border-box origin (4px transparent border) over yellow -> 4 yellow, 48 grad, 4 yellow
+              floatClipOriginBox('fco_bor', const {
+                'border-left-width': '4px',
+                'border-right-width': '4px',
+                'border-top-width': '4px',
+                'border-bottom-width': '4px',
+                'border-left-style': 'solid',
+                'border-right-style': 'solid',
+                'border-top-style': 'solid',
+                'border-bottom-style': 'solid',
+                'border-left-color': 'rgba(0, 0, 0, 0)',
+                'border-right-color': 'rgba(0, 0, 0, 0)',
+                'border-top-color': 'rgba(0, 0, 0, 0)',
+                'border-bottom-color': 'rgba(0, 0, 0, 0)',
+                'background-color': '#ffff00',
+                'background-image': 'linear-gradient(to right, #ff0000, #0000ff), none',
+                'background-origin': 'border-box, border-box',
+                'background-clip': 'padding-box, border-box',
+                'background-repeat': 'no-repeat',
+              }),
+            ],
+          },
+        }, id: 'float_clip_origin_screen');
+
         writePackage(
-          [page, alphaPage, propPage, floatParityPage],
+          [page, alphaPage, propPage, floatParityPage, floatClipOriginPage],
           outDir.path,
           name: 'parity_pkg',
           options: const Options(
@@ -8310,6 +8537,199 @@ void main() {
       await tester.tap(atomLinks.at(i));
       await tester.pump();
       expect(tappedUris, ['#atom\${i + 1}'], reason: 'Atomic float link \$i must dispatch #atom\${i + 1}');
+    }
+    // Re-Audit #25 P2: live Flutter pixel checks for FloatText `background-clip != background-origin`
+    // (content-box over padding-box + padding-box over border-box) at 390x844 DPR 1!
+    final fcoKey = GlobalKey();
+    tester.view.devicePixelRatio = 1.0;
+    tester.view.physicalSize = const Size(390, 844);
+    await tester.pumpWidget(
+      Directionality(
+        textDirection: TextDirection.ltr,
+        child: MediaQuery(
+          data: const MediaQueryData(size: Size(390, 844)),
+          child: RepaintBoundary(key: fcoKey, child: const FloatClipOriginScreen()),
+        ),
+      ),
+    );
+    expect(tester.takeException(), isNull);
+    final fcoFloats = find.byType(FloatText);
+    expect(fcoFloats, findsNWidgets(6));
+    final fcoBoundary = fcoKey.currentContext!.findRenderObject()! as RenderRepaintBoundary;
+    final fcoBytes = await tester.runAsync(() async {
+      final img = await fcoBoundary.toImage(pixelRatio: 1.0);
+      final data = await img.toByteData(format: ui.ImageByteFormat.rawRgba);
+      return (w: img.width, h: img.height, buf: data!.buffer.asUint8List());
+    });
+    expect(fcoBytes, isNotNull);
+    final fw = fcoBytes!.w, fh = fcoBytes.h, fbuf = fcoBytes.buf;
+    (int, int, int, int) fcoPx(int x, int y) {
+      final off = (y * fw + x) * 4;
+      return (fbuf[off], fbuf[off + 1], fbuf[off + 2], fbuf[off + 3]);
+    }
+    bool isBlue(int r, int g, int b, int a) => b > 220 && r < 30 && g < 30 && a > 200;
+    bool isRed(int r, int g, int b, int a) => r > 220 && g < 30 && b < 30 && a > 200;
+    bool isYellow(int r, int g, int b, int a) => r > 220 && g > 220 && b < 30 && a > 200;
+    bool isColored(int r, int g, int b, int a) => a > 200 && !(r > 240 && g > 240 && b > 240) && !(r < 30 && g < 30 && b < 30);
+
+    ({int x0, int x1, int y0, int y1}) findFrameBounds(int idx) {
+      final r = tester.getRect(fcoFloats.at(idx));
+      // InlineFrameSpan sits on line 1 after `Hi ` (x >= r.left + 72, y in [r.top..r.top+24]).
+      var x0 = fw, x1 = -1, y0 = fh, y1 = -1;
+      for (var y = r.top.floor().clamp(0, fh - 1); y < (r.top + 24).ceil().clamp(0, fh); y++) {
+        for (var x = (r.left + 72).floor().clamp(0, fw - 1); x < r.right.ceil().clamp(0, fw); x++) {
+          final (R, G, B, A) = fcoPx(x, y);
+          if (isColored(R, G, B, A)) {
+            if (x < x0) x0 = x;
+            if (x > x1) x1 = x;
+            if (y < y0) y0 = y;
+            if (y > y1) y1 = y;
+          }
+        }
+      }
+      return (x0: x0, x1: x1 + 1, y0: y0, y1: y1 + 1);
+    }
+
+    // 0: Full-size blue (content-box) over red (border-box) -> exact 10 red, 48 blue, 10 red!
+    {
+      final fb = findFrameBounds(0);
+      final frameW = fb.x1 - fb.x0, frameH = fb.y1 - fb.y0;
+      expect(frameW, 68, reason: 'fco_full_red frame width must be 68px (got \$frameW)');
+      final midY = (fb.y0 + fb.y1) ~/ 2;
+      for (var dx = 0; dx < 68; dx++) {
+        final (R, G, B, A) = fcoPx(fb.x0 + dx, midY);
+        if (dx < 10 || dx >= 58) {
+          expect(isRed(R, G, B, A), isTrue, reason: 'fco_full_red dx=\$dx must be red (got \$R,\$G,\$B)');
+        } else {
+          expect(isBlue(R, G, B, A), isTrue, reason: 'fco_full_red dx=\$dx must be blue (got \$R,\$G,\$B)');
+        }
+      }
+      var blueCnt = 0, redCnt = 0;
+      for (var y = fb.y0; y < fb.y1; y++) {
+        for (var x = fb.x0; x < fb.x1; x++) {
+          final (R, G, B, A) = fcoPx(x, y);
+          if (isBlue(R, G, B, A)) blueCnt++;
+          if (isRed(R, G, B, A)) redCnt++;
+        }
+      }
+      expect(blueCnt, 48 * frameH, reason: 'fco_full_red total blue pixels must be 48*\$frameH');
+      expect(redCnt, 20 * frameH, reason: 'fco_full_red total red pixels must be 20*\$frameH');
+    }
+
+    // 1: Full-size blue (content-box) over yellow background-color -> exact 10 yellow, 48 blue, 10 yellow!
+    {
+      final fb = findFrameBounds(1);
+      final frameW = fb.x1 - fb.x0, frameH = fb.y1 - fb.y0;
+      expect(frameW, 68);
+      final midY = (fb.y0 + fb.y1) ~/ 2;
+      for (var dx = 0; dx < 68; dx++) {
+        final (R, G, B, A) = fcoPx(fb.x0 + dx, midY);
+        if (dx < 10 || dx >= 58) {
+          expect(isYellow(R, G, B, A), isTrue, reason: 'fco_full_yel dx=\$dx must be yellow');
+        } else {
+          expect(isBlue(R, G, B, A), isTrue, reason: 'fco_full_yel dx=\$dx must be blue');
+        }
+      }
+      var blueCnt = 0, yelCnt = 0;
+      for (var y = fb.y0; y < fb.y1; y++) {
+        for (var x = fb.x0; x < fb.x1; x++) {
+          final (R, G, B, A) = fcoPx(x, y);
+          if (isBlue(R, G, B, A)) blueCnt++;
+          if (isYellow(R, G, B, A)) yelCnt++;
+        }
+      }
+      expect(blueCnt, 48 * frameH);
+      expect(yelCnt, 20 * frameH);
+    }
+
+    // 2: Half-width 50% 100% left-aligned blue (content-box) over yellow -> exact 10 yellow, 24 blue, 34 yellow!
+    {
+      final fb = findFrameBounds(2);
+      final frameW = fb.x1 - fb.x0, frameH = fb.y1 - fb.y0;
+      expect(frameW, 68);
+      final midY = (fb.y0 + fb.y1) ~/ 2;
+      for (var dx = 0; dx < 68; dx++) {
+        final (R, G, B, A) = fcoPx(fb.x0 + dx, midY);
+        if (dx >= 10 && dx < 34) {
+          expect(isBlue(R, G, B, A), isTrue, reason: 'fco_half_l dx=\$dx must be blue');
+        } else {
+          expect(isYellow(R, G, B, A), isTrue, reason: 'fco_half_l dx=\$dx must be yellow');
+        }
+      }
+      var blueCnt = 0, yelCnt = 0;
+      for (var y = fb.y0; y < fb.y1; y++) {
+        for (var x = fb.x0; x < fb.x1; x++) {
+          final (R, G, B, A) = fcoPx(x, y);
+          if (isBlue(R, G, B, A)) blueCnt++;
+          if (isYellow(R, G, B, A)) yelCnt++;
+        }
+      }
+      expect(blueCnt, 24 * frameH);
+      expect(yelCnt, 44 * frameH);
+    }
+
+    // 3: Half-width 50% 100% right-aligned (100% 0%) blue (content-box) over yellow -> exact 34 yellow, 24 blue, 10 yellow!
+    {
+      final fb = findFrameBounds(3);
+      final frameW = fb.x1 - fb.x0, frameH = fb.y1 - fb.y0;
+      expect(frameW, 68);
+      final midY = (fb.y0 + fb.y1) ~/ 2;
+      for (var dx = 0; dx < 68; dx++) {
+        final (R, G, B, A) = fcoPx(fb.x0 + dx, midY);
+        if (dx >= 34 && dx < 58) {
+          expect(isBlue(R, G, B, A), isTrue, reason: 'fco_half_r dx=\$dx must be blue');
+        } else {
+          expect(isYellow(R, G, B, A), isTrue, reason: 'fco_half_r dx=\$dx must be yellow');
+        }
+      }
+      var blueCnt = 0, yelCnt = 0;
+      for (var y = fb.y0; y < fb.y1; y++) {
+        for (var x = fb.x0; x < fb.x1; x++) {
+          final (R, G, B, A) = fcoPx(x, y);
+          if (isBlue(R, G, B, A)) blueCnt++;
+          if (isYellow(R, G, B, A)) yelCnt++;
+        }
+      }
+      expect(blueCnt, 24 * frameH);
+      expect(yelCnt, 44 * frameH);
+    }
+
+    // 4: Non-solid red->blue full-size (origin: padding-box, clip: content-box): shader spans 0..68 clipped to 10..58!
+    {
+      final fb = findFrameBounds(4);
+      expect(fb.x1 - fb.x0, 68);
+      final midY = (fb.y0 + fb.y1) ~/ 2;
+      expect(isYellow(fcoPx(fb.x0 + 5, midY).\$1, fcoPx(fb.x0 + 5, midY).\$2, fcoPx(fb.x0 + 5, midY).\$3, fcoPx(fb.x0 + 5, midY).\$4), isTrue);
+      expect(isYellow(fcoPx(fb.x0 + 62, midY).\$1, fcoPx(fb.x0 + 62, midY).\$2, fcoPx(fb.x0 + 62, midY).\$3, fcoPx(fb.x0 + 62, midY).\$4), isTrue);
+      // Leftmost visible gradient pixel at dx=10 sits at t=10.5/68 (~39 blue, NOT 0 pure red!).
+      final (lR, lG, lB, lA) = fcoPx(fb.x0 + 10, midY);
+      expect(lA, greaterThan(240));
+      expect(lG, lessThan(10));
+      expect(lB, inInclusiveRange(30, 50), reason: 'dx=10 must sample padding-box shader at 10.5/68 (blue ~39, got \$lB)');
+      expect(lR, inInclusiveRange(205, 225), reason: 'dx=10 red channel must be ~216 (got \$lR)');
+      // Rightmost visible gradient pixel at dx=57 sits at t=57.5/68 (~39 red, NOT 0 pure blue!).
+      final (rR, rG, rB, rA) = fcoPx(fb.x0 + 57, midY);
+      expect(rA, greaterThan(240));
+      expect(rG, lessThan(10));
+      expect(rR, inInclusiveRange(30, 50), reason: 'dx=57 must sample padding-box shader at 57.5/68 (red ~39, got \$rR)');
+      expect(rB, inInclusiveRange(205, 225), reason: 'dx=57 blue channel must be ~216 (got \$rB)');
+    }
+
+    // 5: Bordered padding-box clip over border-box origin (4px transparent border) over yellow -> 4 yellow, 48 grad, 4 yellow!
+    {
+      final fb = findFrameBounds(5);
+      expect(fb.x1 - fb.x0, 56, reason: 'fco_bor frame width must be 48 + 8 = 56px');
+      final midY = (fb.y0 + fb.y1) ~/ 2;
+      for (final dx in [0, 1, 2, 3, 52, 53, 54, 55]) {
+        final (R, G, B, A) = fcoPx(fb.x0 + dx, midY);
+        expect(isYellow(R, G, B, A), isTrue, reason: 'fco_bor border strip dx=\$dx must be yellow (got \$R,\$G,\$B)');
+      }
+      // Leftmost visible gradient pixel at dx=4 sits at t=4.5/56 (~20 blue, NOT 0 pure red!).
+      final (lR, lG, lB, lA) = fcoPx(fb.x0 + 4, midY);
+      expect(lA, greaterThan(240));
+      expect(lG, lessThan(10));
+      expect(lB, inInclusiveRange(12, 30), reason: 'fco_bor dx=4 must sample border-box shader at 4.5/56 (blue ~20, got \$lB)');
+      expect(lR, inInclusiveRange(225, 245));
     }
   });
 }
