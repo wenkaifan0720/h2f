@@ -218,6 +218,16 @@ extension _Backgrounds on Emitter {
     return layer;
   }
 
+  /// CSS Backgrounds 4: `background-color` is clipped by the final layer's
+  /// `background-clip` value; when a text-clipped gradient is active and the
+  /// final clip value is `text`, `background-color` must NOT paint as an
+  /// unclipped solid box behind or over the glyphs.
+  bool _bgColorClippedToText(Node n) {
+    if (_textClipLayer(n) == null) return false;
+    final clips = splitCommas(n['background-clip'] ?? 'border-box').map((s) => s.trim().toLowerCase()).toList();
+    return clips.isNotEmpty && clips.last == 'text';
+  }
+
   /// Whether every `background-image` layer on [n] clips strictly to `text`
   /// with a supported gradient (so a plain inline `<span>` can stay in
   /// `Text.rich` without dropping into `InlineFlow` or `InlineAtom`).
@@ -267,7 +277,9 @@ extension _Backgrounds on Emitter {
                 .contains(cur.tag)) {
           return false;
         }
-        if ((_paintColorArgb(cur, cur['background-color']) ?? 0) >>> 24 != 0) return false;
+        if (!_bgColorClippedToText(cur) && (_paintColorArgb(cur, cur['background-color']) ?? 0) >>> 24 != 0) {
+          return false;
+        }
         final bgImg = cur['background-image'];
         if (bgImg != null && bgImg != 'none') return false;
         if (!_border(cur).isZero) return false;
@@ -306,8 +318,11 @@ extension _Backgrounds on Emitter {
       if (_textClipLayer(cur) case final layer?) {
         return (owner: cur, layer: layer, wholeBox: _canWholeBoxTextClip(cur));
       }
-      // An opaque intermediate box background paints over ancestor backgrounds.
-      if ((_paintColorArgb(cur, cur['background-color']) ?? 0) >>> 24 == 0xFF) return null;
+      // An opaque intermediate box background paints over ancestor backgrounds
+      // (unless clipped to text itself).
+      if (!_bgColorClippedToText(cur) && (_paintColorArgb(cur, cur['background-color']) ?? 0) >>> 24 == 0xFF) {
+        return null;
+      }
     }
     return null;
   }

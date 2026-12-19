@@ -17,11 +17,160 @@ extension _Inline on Emitter {
     return out;
   }
 
-  bool _isClippedMaskNode(Node node, Map<String, String> st, Set<Node> maskOwners) {
-    final clip = _nearestTextClip(node);
-    if (clip == null || clip.wholeBox || !maskOwners.contains(clip.owner)) return false;
-    final argb = _effectiveTextFillArgb(st, node: node);
-    return argb != null && (argb >>> 24) == 0;
+  /// Builds a self-contained owner-local masked widget for a contiguous run
+  /// sequence [runs] owned by [owner] with gradient [grad].
+  /// - Without emoji: `ClipRect(ShaderMask(BlendMode.srcIn, Text/Text.rich with white glyphs))`.
+  /// - With emoji (e.g. `A 👋 B`): `GlyphBackgrounds(Text.rich(GlyphBackgroundSpan(children: ...)))`
+  ///   so the gradient runs continuously across `A 👋 B` while emoji renders unmasked on top.
+  X _buildClippedRunWidget(
+    Node owner,
+    X grad,
+    List<(String, Map<String, String>)> runs,
+    Map<String, String> baseT, {
+    required bool emoji,
+    required Map<Map<String, String>, Node> runNodes,
+    required Node parentNode,
+    bool wraps = true,
+  }) {
+    final rtl = _rtl(parentNode);
+    final hasEmojiRun = runs.any((p) => p.$2['_emoji-run'] == '1');
+    if (hasEmojiRun) {
+      _usesCssBox = true;
+      final normRuns = <(String, Map<String, String>)>[];
+      final normNodes = <Map<String, String>, Node>{};
+      for (final (s, st) in runs) {
+        final nextSt = Map<String, String>.of(st)
+          ..remove('-webkit-text-fill-color')
+          ..['_raw-fill'] = '1'
+          ..['color'] = st['_emoji-run'] == '1' ? '#000000' : 'rgba(0, 0, 0, 0)';
+        if (runNodes[st] case final sn?) normNodes[nextSt] = sn;
+        normRuns.add((s, nextSt));
+      }
+      final richBaseT = Map<String, String>.of(baseT)
+        ..remove('-webkit-text-fill-color')
+        ..['_raw-fill'] = '1'
+        ..['color'] = 'rgba(0, 0, 0, 0)';
+      final spans = <X>[
+        for (final (s, st) in normRuns)
+          Call(
+            'TextSpan',
+            named: {
+              'text': _Text._paragraphLiteral(s),
+              'style': _spanStyle(st, richBaseT, emoji, node: normNodes[st] ?? parentNode, parentNode: parentNode),
+            },
+          )..sourceNode = normNodes[st],
+      ];
+      final rich = Call(
+        'Text.rich',
+        pos: [
+          Call(
+            'TextSpan',
+            named: {
+              'children': ListX([
+                Call(
+                  'GlyphBackgroundSpan',
+                  named: {'background': grad, 'children': ListX(spans)},
+                )..sourceNode = owner,
+              ]),
+            },
+          ),
+        ],
+        named: {
+          'style': _textStyle(richBaseT, emoji: emoji, node: parentNode),
+          'textDirection': rtl ? const Lit('TextDirection.rtl') : null,
+          'softWrap': wraps ? null : const Lit('false'),
+          'overflow': wraps ? null : const Lit('TextOverflow.visible'),
+        },
+      );
+      return Call('GlyphBackgrounds', named: {'child': rich});
+    }
+
+    // Plain non-emoji runs: single-pass white glyphs inside ClipRect(ShaderMask(srcIn)).
+    final whiteRuns = <(String, Map<String, String>)>[];
+    final whiteNodes = <Map<String, String>, Node>{};
+    for (final (s, st) in runs) {
+      final nextSt = _maskTextMap(st, visible: true);
+      if (runNodes[st] case final sn?) whiteNodes[nextSt] = sn;
+      whiteRuns.add((s, nextSt));
+    }
+    final whiteBaseT = _maskTextMap(baseT, visible: true);
+    final firstStyle = _textStyle(whiteRuns.first.$2, emoji: emoji, node: whiteNodes[whiteRuns.first.$2] ?? parentNode);
+    final sameStyle = whiteRuns.skip(1).every(
+      (p) => _textStyle(p.$2, emoji: emoji, node: whiteNodes[p.$2] ?? parentNode).key == firstStyle.key,
+    );
+    final named = <String, X?>{
+      'style': sameStyle ? firstStyle : _textStyle(whiteBaseT, emoji: emoji, node: parentNode),
+      'textDirection': rtl ? const Lit('TextDirection.rtl') : null,
+      'softWrap': wraps ? null : const Lit('false'),
+      'overflow': wraps ? null : const Lit('TextOverflow.visible'),
+    };
+    final X textW = sameStyle
+        ? Call('Text', pos: [_Text._paragraphLiteral(whiteRuns.map((p) => p.$1).join())], named: named)
+        : _rich(whiteRuns, whiteBaseT, named, emoji, whiteNodes, parentNode);
+    return Call(
+      'ClipRect',
+      named: {
+        'child': Call(
+          'ShaderMask',
+          named: {
+            'blendMode': const Lit('BlendMode.srcIn'),
+            'shaderCallback': Fn('rect', Then(grad, '.createShader(rect)')),
+            'child': textW,
+          },
+          ctorConst: false,
+        ),
+      },
+    );
+  }
+
+  /// Whether inline span [kn] (declaring its own `background-clip: text`
+  /// gradient) contains only plain transparent-fill inline text (and optional
+  /// inline emoji) so it can lower directly to one owner-local masked widget
+  /// inside `InlineAtom` with zero whole-flow cloning or atom re-lowering.
+  bool _canInlineSelfMaskedSpan(Node kn, Map<String, String> parentT) {
+    if (_textClipLayer(kn) == null) return false;
+    var hasTransparentText = false;
+    bool scan(Node cur, Map<String, String> curT, {required bool isRoot}) {
+      if (!isRoot) {
+        if (_display(cur) == 'none' || _isAbs(cur) || _isSrHiddenInput(cur)) return true;
+        if (cur.tag == 'br' || cur.tag == 'wbr') return false;
+        final inlineToggle =
+            !options.referenceOnly &&
+            options.states &&
+            cur.id != null &&
+            (_toggles[cur.id]?.isNotEmpty ?? false);
+        final inlineCallback = cur.callback != null && cur.callback!.isNotEmpty;
+        if ((cur.pseudo == 'marker' && cur.markerSymbol != null) || _atomic(cur) || inlineToggle || inlineCallback) {
+          return false;
+        }
+        if (!_padding(cur).isZero || !_border(cur).isZero) return false;
+        if (_pxOf(cur, 'margin-left') != 0 || _pxOf(cur, 'margin-right') != 0) return false;
+        if (!_bgColorClippedToText(cur) && ((_paintColorArgb(cur, cur['background-color']) ?? 0) >>> 24) != 0) {
+          return false;
+        }
+        if (_textClipLayer(cur) != null) return false;
+        final op = _opacity(cur['opacity']);
+        if (op != null && op != 1) return false;
+        if (cur['position'] == 'relative') return false;
+      }
+      final nextT = cur.text ?? curT;
+      for (final kid in cur.kids) {
+        if (kid is Run) {
+          if (kid.text.trim().isEmpty) continue;
+          final nonEmoji = _Text._emojiParts(kid.text, primary: _face(nextT)).any((p) => !p.$2 && p.$1.trim().isNotEmpty);
+          if (nonEmoji) {
+            final argb = _effectiveTextFillArgb(nextT, node: cur);
+            if (argb == null || (argb >>> 24) != 0) return false;
+            hasTransparentText = true;
+          }
+        } else if (kid is Node) {
+          if (!scan(kid, nextT, isRoot: false)) return false;
+        }
+      }
+      return true;
+    }
+
+    return scan(kn, parentT, isRoot: true) && hasTransparentText;
   }
 
   /// A block's lines, laid out the way CSS lays them (css_box InlineFlow):
@@ -33,196 +182,57 @@ extension _Inline on Emitter {
     bool hasEmoji(List<Kid> ks) =>
         ks.any((k) => k is Run ? _Text._emoji.hasMatch(k.text) : (k as Node).tag != 'svg' && hasEmoji(k.kids));
     final emoji = hasEmoji(kids);
+    final style = _textStyle(t, emoji: emoji, node: n);
     final font = _inlineFont(t);
     final face = _strutFace(t, node: n);
     final indent = px(t['text-indent']);
     final rtl = _rtl(n);
-    final textAlign = switch ((t['text-align'] ?? n['text-align'] ?? 'start').trim().toLowerCase()) {
-      'center' || '-webkit-center' => const Lit('TextAlign.center'),
-      'left' || '-webkit-left' => rtl ? const Lit('TextAlign.left') : null,
-      'right' || '-webkit-right' => const Lit('TextAlign.right'),
-      'end' => rtl ? const Lit('TextAlign.left') : const Lit('TextAlign.right'),
-      'justify' => const Lit('TextAlign.justify'),
-      _ => rtl ? const Lit('TextAlign.right') : null,
-    };
-
-    // Detect individually text-clipped transparent runs inside this InlineFlow
-    // (e.g. gradient span with `opacity` / `padding`, or gradient span beside
-    // an `opacity` sibling) so their text is masked rather than disappearing.
-    final clipGroups = <String, ({X grad, Set<Node> owners})>{};
-    var hasOpaqueOrOther = false;
-    void scanClips(List<Kid> ks, Node curNode, Map<String, String> curT) {
-      for (final k in ks) {
-        if (k is Run) {
-          if (k.text.trim().isEmpty) continue;
-          if (_Text._emoji.hasMatch(k.text)) hasOpaqueOrOther = true;
-          final clip = _nearestTextClip(curNode);
-          final argb = _effectiveTextFillArgb(curT, node: curNode);
-          if (clip != null && !clip.wholeBox && argb != null && (argb >>> 24) == 0) {
-            final nonEmoji = _Text._emojiParts(k.text, primary: _face(curT)).any((p) => !p.$2 && p.$1.trim().isNotEmpty);
-            if (nonEmoji) {
-              if (_textClipGradient(clip.owner, clip.layer) case final g?) {
-                final gk = g.render(true);
-                clipGroups.putIfAbsent(gk, () => (grad: g, owners: <Node>{})).owners.add(clip.owner);
-              }
-            }
-          } else {
-            hasOpaqueOrOther = true;
-          }
-          continue;
-        }
-        final kn = k as Node;
-        if (_display(kn) == 'none' || _isAbs(kn) || _isSrHiddenInput(kn)) continue;
-        if (kn.tag == 'br' || kn.tag == 'wbr') continue;
-        final inlineToggle =
-            !options.referenceOnly &&
-            options.states &&
-            kn.id != null &&
-            (_toggles[kn.id]?.isNotEmpty ?? false);
-        final inlineCallback = kn.callback != null && kn.callback!.isNotEmpty;
-        if ((kn.pseudo == 'marker' && kn.markerSymbol != null) || _atomic(kn) || inlineToggle || inlineCallback) {
-          hasOpaqueOrOther = true;
-          continue;
-        }
-        final bg = kn['background-color'];
-        final bgArgb = bg == null ? null : _paintColorArgb(kn, bg);
-        if ((bgArgb != null && (bgArgb >>> 24) > 0) || !_border(kn).isZero) {
-          hasOpaqueOrOther = true;
-        }
-        scanClips(kn.kids, kn, kn.text ?? curT);
-      }
-    }
-
-    scanClips(kids, n, t);
-
-    X? buildFlow({Set<Node>? maskOwners, bool singlePassMask = false}) {
-      final flowT = maskOwners == null
-          ? t
-          : _maskTextMap(t, visible: singlePassMask || _isClippedMaskNode(n, t, maskOwners));
-      final style = _textStyle(flowT, emoji: emoji, node: n);
-      final spaces = _Spaces();
-      final failed = [false];
-      final children = _inlineNodes(
-        kids,
-        flowT,
-        style,
-        font,
-        emoji,
-        spaces,
-        n,
-        rawParentT: t,
-        maskOwners: maskOwners,
-        singlePassMask: singlePassMask,
-        maskFailed: failed,
-      );
-      spaces.end();
-      if (failed[0]) return null;
-      return Call(
-        'InlineFlow',
-        named: {
-          // The strut is the face at the style's size and line height where the
-          // style says them both; stated where it does not.
-          'font': face == null ? font : null,
-          'face': face,
-          'style': style,
-          'textAlign': textAlign,
-          'textDirection': rtl ? const Lit('TextDirection.rtl') : null,
-          'textIndent': indent == null || indent == 0 ? null : nx(indent),
-          'whiteSpace': _whiteSpace(t['white-space']),
-          'wordBreak': switch (t['word-break']) {
-            'break-all' => const Lit('WordBreak.breakAll'),
-            'keep-all' => const Lit('WordBreak.keepAll'),
-            'break-word' => const Lit('WordBreak.breakWord'),
-            _ => null,
-          },
-          'overflowWrap': switch (t['overflow-wrap']) {
-            'anywhere' => const Lit('OverflowWrap.anywhere'),
-            'break-word' => const Lit('OverflowWrap.breakWord'),
-            _ => null,
-          },
-          'textWrap': switch (t['text-wrap-style']) {
-            'balance' => const Lit('TextWrapStyle.balance'),
-            'pretty' => const Lit('TextWrapStyle.pretty'),
-            _ => null,
-          },
-          'ellipsis': n['text-overflow'] == 'ellipsis' && _clips(n) ? const Lit('true') : null,
-          'maxLines': switch (_lineClamp(n)) {
-            final int clamp => Lit('$clamp'),
-            null => null,
-          },
-          'children': ListX(children),
-        },
-      );
-    }
-
-    if (clipGroups.isNotEmpty && !hasOpaqueOrOther && clipGroups.length == 1) {
-      final group = clipGroups.values.single;
-      if (buildFlow(maskOwners: group.owners, singlePassMask: true) case final singleMask?) {
-        return Call(
-          'ClipRect',
-          named: {
-            'child': Call(
-              'ShaderMask',
-              named: {
-                'blendMode': const Lit('BlendMode.srcIn'),
-                'shaderCallback': Fn('rect', Then(group.grad, '.createShader(rect)')),
-                'child': singleMask,
-              },
-              ctorConst: false,
-            ),
-          },
-        );
-      }
-    }
-
-    final topFlow = buildFlow()!;
-    if (clipGroups.isEmpty) return topFlow;
-
-    final maskLayers = <X>[];
-    for (final group in clipGroups.values.take(8)) {
-      final maskFlow = buildFlow(maskOwners: group.owners);
-      if (maskFlow == null) continue;
-      maskLayers.add(
-        Call(
-          'Positioned.fill',
-          named: {
-            'child': Call(
-              'ExcludeSemantics',
-              named: {
-                'child': Call(
-                  'IgnorePointer',
-                  named: {
-                    'child': Call(
-                      'ClipRect',
-                      named: {
-                        'child': Call(
-                          'ShaderMask',
-                          named: {
-                            'blendMode': const Lit('BlendMode.srcIn'),
-                            'shaderCallback': Fn('rect', Then(group.grad, '.createShader(rect)')),
-                            'child': maskFlow,
-                          },
-                          ctorConst: false,
-                        ),
-                      },
-                    ),
-                  },
-                ),
-              },
-            ),
-          },
-        ),
-      );
-    }
-    if (maskLayers.isEmpty) return topFlow;
-    return Call(
-      'Stack',
+    final spaces = _Spaces();
+    final flow = Call(
+      'InlineFlow',
       named: {
-        'fit': const Lit('StackFit.passthrough'),
-        'clipBehavior': const Lit('Clip.none'),
-        'children': ListX([...maskLayers, topFlow]),
+        // The strut is the face at the style's size and line height where the
+        // style says them both; stated where it does not.
+        'font': face == null ? font : null,
+        'face': face,
+        'style': style,
+        'textAlign': switch ((t['text-align'] ?? n['text-align'] ?? 'start').trim().toLowerCase()) {
+          'center' || '-webkit-center' => const Lit('TextAlign.center'),
+          'left' || '-webkit-left' => rtl ? const Lit('TextAlign.left') : null,
+          'right' || '-webkit-right' => const Lit('TextAlign.right'),
+          'end' => rtl ? const Lit('TextAlign.left') : const Lit('TextAlign.right'),
+          'justify' => const Lit('TextAlign.justify'),
+          _ => rtl ? const Lit('TextAlign.right') : null,
+        },
+        'textDirection': rtl ? const Lit('TextDirection.rtl') : null,
+        'textIndent': indent == null || indent == 0 ? null : nx(indent),
+        'whiteSpace': _whiteSpace(t['white-space']),
+        'wordBreak': switch (t['word-break']) {
+          'break-all' => const Lit('WordBreak.breakAll'),
+          'keep-all' => const Lit('WordBreak.keepAll'),
+          'break-word' => const Lit('WordBreak.breakWord'),
+          _ => null,
+        },
+        'overflowWrap': switch (t['overflow-wrap']) {
+          'anywhere' => const Lit('OverflowWrap.anywhere'),
+          'break-word' => const Lit('OverflowWrap.breakWord'),
+          _ => null,
+        },
+        'textWrap': switch (t['text-wrap-style']) {
+          'balance' => const Lit('TextWrapStyle.balance'),
+          'pretty' => const Lit('TextWrapStyle.pretty'),
+          _ => null,
+        },
+        'ellipsis': n['text-overflow'] == 'ellipsis' && _clips(n) ? const Lit('true') : null,
+        'maxLines': switch (_lineClamp(n)) {
+          final int clamp => Lit('$clamp'),
+          null => null,
+        },
+        'children': ListX(_inlineNodes(kids, t, style, font, emoji, spaces, n)),
       },
     );
+    spaces.end();
+    return flow;
   }
 
   Lit? _whiteSpace(String? ws) => switch (ws) {
@@ -241,13 +251,8 @@ extension _Inline on Emitter {
     X font,
     bool emoji,
     _Spaces spaces,
-    Node parentNode, {
-    Map<String, String>? rawParentT,
-    Set<Node>? maskOwners,
-    bool singlePassMask = false,
-    List<bool>? maskFailed,
-  }) {
-    final origT = rawParentT ?? t;
+    Node parentNode,
+  ) {
     final out = <X>[];
     final ws = t['white-space'] ?? 'normal';
     final canWrap = ws != 'nowrap' && ws != 'pre' && t['text-wrap-mode'] != 'nowrap';
@@ -298,19 +303,52 @@ extension _Inline on Emitter {
           out.add(Call('InlineText', pos: [Lit(str(_Text._zwsp))]));
         }
         prevWasAtom = false;
+        // Direct transparent text run under a non-whole-box `background-clip: text`
+        // ancestor (e.g. mixed inline span containing an inline-block atom, or
+        // block-owned bg-clip-text whose paragraph took InlineFlow): emit a
+        // self-contained masked InlineAtom without cloning any sibling/child atoms.
+        final runClip = _nearestTextClip(parentNode);
+        final runFillArgb = _effectiveTextFillArgb(t, node: parentNode);
+        if (runClip != null &&
+            !runClip.wholeBox &&
+            runFillArgb != null &&
+            (runFillArgb >>> 24) == 0 &&
+            shown.trim().isNotEmpty) {
+          final grad = _textClipGradient(runClip.owner, runClip.layer);
+          final emojiParts = _Text._emojiParts(shown, primary: _face(t));
+          final hasNonEmoji = emojiParts.any((p) => !p.$2 && p.$1.trim().isNotEmpty);
+          if (grad != null && hasNonEmoji) {
+            final runParts = <(String, Map<String, String>)>[];
+            final runNodes = <Map<String, String>, Node>{};
+            for (final (part, isEmoji) in emojiParts) {
+              final st = isEmoji ? _inEmojiFace(t) : t;
+              runNodes[st] = parentNode;
+              runParts.add((part, st));
+            }
+            final masked = _buildClippedRunWidget(
+              runClip.owner,
+              grad,
+              runParts,
+              t,
+              emoji: emoji,
+              runNodes: runNodes,
+              parentNode: parentNode,
+              wraps: canWrap,
+            );
+            spaces.content();
+            out.add(Call('InlineAtom', named: {'child': masked}));
+            prevEndedBreakOrOpen = isOpenOrSpace(shown);
+            continue;
+          }
+        }
         // An emoji presentation sequence is set in the emoji face
         // (_Text._pictured).
         for (final (part, pictured) in _Text._emojiParts(shown)) {
           Call call;
           if (pictured) {
             var emojiSt = _inEmojiFace(t);
-            if (maskOwners != null) {
-              emojiSt = _maskTextMap(emojiSt, visible: false);
-            } else {
-              final fillArgb = _effectiveTextFillArgb(t, node: parentNode);
-              if (fillArgb != null && (fillArgb >>> 24) == 0 && _nearestTextClip(parentNode) != null) {
-                emojiSt = {...emojiSt, 'color': '#000000', '_raw-fill': '1'}..remove('-webkit-text-fill-color');
-              }
+            if (runClip != null && runFillArgb != null && (runFillArgb >>> 24) == 0) {
+              emojiSt = {...emojiSt, 'color': '#000000', '_raw-fill': '1'}..remove('-webkit-text-fill-color');
             }
             call = Call('InlineText', pos: [Lit.string(part)], named: {'style': _spanStyle(emojiSt, t, emoji)});
           } else {
@@ -341,16 +379,7 @@ extension _Inline on Emitter {
         final mkW = _buildMarkerWidget(parentNode, kn, outside: false);
         if (mkW != null) {
           spaces.content();
-          X atomChild = mkW;
-          if (maskOwners != null) {
-            final cloned = _shadowClone(mkW, stripInnerShadows: true, budget: [256, 0]);
-            if (cloned == null) {
-              maskFailed?[0] = true;
-              continue;
-            }
-            atomChild = Call('Opacity', named: {'opacity': nx(0), 'child': cloned});
-          }
-          out.add(Call('InlineAtom', named: {'child': atomChild, 'ownBaseline': const Lit('false')}));
+          out.add(Call('InlineAtom', named: {'child': mkW, 'ownBaseline': const Lit('false')}));
           prevWasAtom = true;
           prevEndedBreakOrOpen = false;
         }
@@ -399,20 +428,11 @@ extension _Inline on Emitter {
           child = _shrinkWidth(child);
         }
         spaces.content();
-        X atomChild = child;
-        if (maskOwners != null) {
-          final cloned = _shadowClone(child, stripInnerShadows: true, budget: [256, 0]);
-          if (cloned == null) {
-            maskFailed?[0] = true;
-            continue;
-          }
-          atomChild = Call('Opacity', named: {'opacity': nx(0), 'child': cloned});
-        }
         out.add(
           Call(
             'InlineAtom',
             named: {
-              'child': atomChild,
+              'child': child,
               'verticalAlign': va,
               'margin': m.isZero ? null : _insets(m, prop: 'margin', of: kn),
               // An inline-block that hides its overflow, or holds no line,
@@ -433,19 +453,15 @@ extension _Inline on Emitter {
       prevWasAtom = false;
       prevEndedBreakOrOpen = isOpenOrSpace(Emitter._textOf(kn));
       stats.elements++;
-      final rawKt = kn.text ?? origT;
-      final kt = maskOwners == null
-          ? rawKt
-          : _maskTextMap(rawKt, visible: singlePassMask || _isClippedMaskNode(kn, rawKt, maskOwners));
-      final kStyle = _textStyle(kt, emoji: emoji, parent: t, node: kn, parentNode: parentNode);
-      final kFont = _inlineFont(rawKt);
+      final kt = kn.text ?? t;
       final pad = _padding(kn), bor = _border(kn);
       final (radius, rounded) = _radius(kn);
       final bg = kn['background-color'];
       final bgArgb = bg == null ? null : _paintColorArgb(kn, bg);
-      final paint = maskOwners == null && bgArgb != null && (bgArgb >>> 24) > 0;
-      final border = maskOwners == null && !bor.isZero ? _borderX(kn, bor, rounded) : null;
-      final effPad = maskOwners != null && !bor.isZero ? pad + bor : pad;
+      // CSS Backgrounds 4: `background-clip: text` clips `background-color` too,
+      // so never paint an uncut solid box color behind/over text-clipped glyphs.
+      final paint = !_bgColorClippedToText(kn) && bgArgb != null && (bgArgb >>> 24) > 0;
+      final border = bor.isZero ? null : _borderX(kn, bor, rounded);
       final opacity = _opacity(kn['opacity']);
       // CSS 2.1 §9.4.3: relatively positioned inline boxes shift visually
       // (and in boxRects) by `left`/`right` and `top`/`bottom` without
@@ -464,17 +480,97 @@ extension _Inline on Emitter {
         }
         relDy = _offset(kn, 'top', 'bottom');
       }
+      // Pure-text inline `<span>` with its own `background-clip: text` gradient:
+      // emit one self-contained owner-local masked widget inside InlineAtom so
+      // padding/opacity/sibling-atoms/arbitrary gradient counts stay O(k) with
+      // exact [0..1] owner-local gradient bounds and zero whole-flow cloning.
+      if (relShare == 0 && _canInlineSelfMaskedSpan(kn, t)) {
+        final layer = _textClipLayer(kn)!;
+        final grad = _textClipGradient(kn, layer);
+        if (grad != null) {
+          final spanRuns = <(String, Map<String, String>)>[];
+          final spanNodes = <Map<String, String>, Node>{};
+          void collectRuns(Node cur, Map<String, String> curT) {
+            final cWs = curT['white-space'] ?? 'normal';
+            for (final kid in cur.kids) {
+              if (kid is Run) {
+                final txt = spaces.run(kid.text, cWs);
+                if (txt.isEmpty) continue;
+                final sh = _transformText(txt, curT);
+                for (final (part, isEmoji) in _Text._emojiParts(sh, primary: _face(curT))) {
+                  final st = isEmoji ? _inEmojiFace(curT) : curT;
+                  spanNodes[st] = cur;
+                  spanRuns.add((part, st));
+                }
+              } else if (kid is Node) {
+                if (_display(kid) == 'none' || _isAbs(kid) || _isSrHiddenInput(kid)) continue;
+                collectRuns(kid, kid.text ?? curT);
+              }
+            }
+          }
+
+          collectRuns(kn, kt);
+          if (spanRuns.isNotEmpty) {
+            final kWs = kt['white-space'] ?? 'normal';
+            final kWraps = kWs != 'nowrap' && kWs != 'pre' && kt['text-wrap-mode'] != 'nowrap';
+            X child = _buildClippedRunWidget(
+              kn,
+              grad,
+              spanRuns,
+              kt,
+              emoji: emoji,
+              runNodes: spanNodes,
+              parentNode: kn,
+              wraps: kWraps,
+            );
+            if (!pad.isZero) child = Call('Padding', named: {'padding': _insets(pad, of: kn), 'child': child});
+            if (border != null) {
+              child = Call(
+                'DecoratedBox',
+                named: {
+                  'decoration': Call('BoxDecoration', named: {'border': border, 'borderRadius': radius}),
+                  'child': child,
+                },
+              );
+            }
+            if (opacity != null && opacity < 1) {
+              child = Call('Opacity', named: {'opacity': nx(opacity), 'child': child});
+            }
+            if (relDx != 0 || relDy != 0) {
+              child = Call(
+                'Transform.translate',
+                named: {'offset': Call('Offset', pos: [nx(relDx), nx(relDy)]), 'child': child},
+                ctorConst: false,
+              );
+            }
+            spaces.content();
+            out.add(
+              Call(
+                'InlineAtom',
+                named: {
+                  'child': child,
+                  'verticalAlign': va,
+                  'margin': margin.isZero ? null : _insets(margin, prop: 'margin', of: kn),
+                },
+              ),
+            );
+            continue;
+          }
+        }
+      }
+      final kStyle = _textStyle(kt, emoji: emoji, parent: t, node: kn, parentNode: parentNode);
+      final kFont = _inlineFont(kt);
       out.add(
         Call(
           'InlineBox',
           named: {
-            'key': maskOwners == null && options.keys && kn.id != null ? Call('Key', pos: [Lit(str(kn.id!))]) : null,
+            'key': options.keys && kn.id != null ? Call('Key', pos: [Lit(str(kn.id!))]) : null,
             // Stated over the parent's: nothing where it has nothing of its own.
             'style': kStyle.key == 'TextStyle()' ? null : kStyle,
             'font': kFont.render(true) == font.render(true) ? null : kFont,
             'verticalAlign': va,
-            'whiteSpace': rawKt['white-space'] == origT['white-space'] ? null : _whiteSpace(rawKt['white-space']),
-            'padding': effPad.isZero ? null : _insets(effPad, of: kn),
+            'whiteSpace': kt['white-space'] == t['white-space'] ? null : _whiteSpace(kt['white-space']),
+            'padding': pad.isZero ? null : _insets(pad, of: kn),
             'margin': margin.isZero ? null : _insets(margin, prop: 'margin', of: kn),
             'decoration': paint || border != null
                 ? Call(
@@ -485,21 +581,7 @@ extension _Inline on Emitter {
             'opacity': opacity == null || opacity == 1 ? null : nx(opacity),
             'offset': relDx == 0 && relDy == 0 ? null : Call('Offset', pos: [nx(relDx), nx(relDy)]),
             'offsetShare': relShare == 0 ? null : nx(relShare),
-            'children': ListX(
-              _inlineNodes(
-                kn.kids,
-                kt,
-                kStyle,
-                kFont,
-                emoji,
-                spaces,
-                kn,
-                rawParentT: rawKt,
-                maskOwners: maskOwners,
-                singlePassMask: singlePassMask,
-                maskFailed: maskFailed,
-              ),
-            ),
+            'children': ListX(_inlineNodes(kn.kids, kt, kStyle, kFont, emoji, spaces, kn)),
           },
         )..sourceNode = kn,
       );

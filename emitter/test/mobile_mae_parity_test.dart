@@ -185,6 +185,49 @@ void main() {
       final code = (Emitter(page, Tokens(), options: const Options(plain: true, states: true))..lower()).render();
       // Runtime guard: fs >= 40 ? (fs * 0.005) : 0.0 (so w=700 -> fs=36 -> 0.0, w=1440 -> fs=62 -> 0.31!).
       expect(code, contains('fs >= 40 ? (fs * 0.005) : 0.0'));
+
+      // clamp(36px, 4.6vw, 62px) with -0.008em sampled ONLY at 390px (-0.288px) and 1024px (-0.3768px):
+      // clamp upper bound 62px reaches -0.496px (>= 0.4), so runtime guard fs >= 50 ? (fs * 0.004) : 0.0
+      // MUST still emit (0.0 at w=700/1024, +0.248 at w=1440 where fs=62)!
+      final unsampledMaxPage = Page.fromJson({
+        'viewport': {'width': 1024, 'height': 900},
+        'root': {
+          'id': 'e0',
+          'tag': 'div',
+          'style': {'display': 'block'},
+          'children': [
+            {
+              'id': 'e1',
+              'tag': 'h1',
+              'style': {
+                'display': 'block',
+                'font-size': 'clamp(36px, 4.6vw, 62px)',
+                'line-height': '1.2',
+                'letter-spacing': '-0.3768px',
+              },
+              'text': {
+                'font-size': '47.104px',
+                'line-height': '56.5248px',
+                'letter-spacing': '-0.3768px',
+                'color': 'rgb(26, 22, 19)',
+              },
+              'ranges': [
+                {
+                  'min': 0,
+                  'max': 639,
+                  'style': {'font-size': '36px', 'letter-spacing': '-0.288px'},
+                  'text': {'font-size': '36px', 'line-height': '43.2px', 'letter-spacing': '-0.288px'},
+                },
+              ],
+              'children': [
+                {'text': 'Clamp max reaches 0.4px above 1348px'},
+              ],
+            },
+          ],
+        },
+      }, id: 'fluid_max_bound');
+      final maxCode = (Emitter(unsampledMaxPage, Tokens(), options: const Options(plain: true, states: true))..lower()).render();
+      expect(maxCode, contains('fs >= 50 ? (fs * 0.004) : 0.0'));
     });
 
     test('R5 fluid clamp() font-size and em letter-spacing emit continuous dx and continuous per-width dy', () {
@@ -825,8 +868,335 @@ void main() {
       });
       expect(flowOpacitySibling, contains('InlineFlow('));
       expect(flowOpacitySibling, contains('ShaderMask('));
-      expect(flowOpacitySibling, contains('ExcludeSemantics('));
       expect(flowOpacitySibling, contains('Color(0xFFFFFFFF)'));
+
+      // 8. Depth-10 nested opacity gradient + inline-block atoms stays strictly O(d) (never 2^10 = 1024!).
+      Map<String, Object?> deepAtom = {
+        'id': 'leaf_a',
+        'tag': 'span',
+        'style': {'display': 'inline-block', 'width': '20px', 'height': '16px'},
+        'text': {'font-family': 'sans-serif', 'font-size': '14px', 'line-height': '20px', 'color': '#111111'},
+        'children': [
+          {'text': 'Leaf'},
+        ],
+      };
+      for (var d = 9; d >= 0; d--) {
+        deepAtom = {
+          'id': 'ib$d',
+          'tag': 'span',
+          'style': {'display': 'inline-block'},
+          'text': {'font-family': 'sans-serif', 'font-size': '14px', 'line-height': '20px', 'color': '#111111'},
+          'children': [
+            {
+              'id': 'og$d',
+              'tag': 'span',
+              'style': {
+                'display': 'inline',
+                'opacity': '0.9',
+                'background-image': 'linear-gradient(90deg, #0000ff, #00ff00)',
+                'background-clip': 'text',
+                'color': 'transparent',
+              },
+              'text': {'font-family': 'sans-serif', 'font-size': '14px', 'line-height': '20px', 'color': 'transparent'},
+              'children': [
+                {'text': 'L$d '},
+                deepAtom,
+              ],
+            },
+          ],
+        };
+      }
+      final deepCode = _emit({
+        'id': 'root_deep',
+        'tag': 'div',
+        'style': {'display': 'block', 'width': '360px'},
+        'children': [deepAtom],
+      });
+      expect(deepCode.length, lessThan(24000));
+      expect(RegExp(r'InlineFlow\(').allMatches(deepCode).length, lessThanOrEqualTo(12));
+      for (var d = 0; d < 10; d++) {
+        expect(deepCode, contains('L$d'));
+      }
+
+      // 9. Callback sibling (<button onclick=...>) next to gradient span in BOTH InlineFlow (padded)
+      // and plain Text.rich (inline callback chip) NEVER drops the gradient mask or clones GestureDetector!
+      final flowWithCallback = _emit({
+        'id': 'p_cb_flow',
+        'tag': 'p',
+        'style': {'display': 'block', 'width': '300px', 'color': '#111111'},
+        'text': {'font-family': 'sans-serif', 'font-size': '16px', 'line-height': '22px', 'color': '#111111'},
+        'children': [
+          {
+            'id': 'g_cb1',
+            'tag': 'span',
+            'style': {
+              'display': 'inline',
+              'padding-left': '2px',
+              'padding-right': '2px',
+              'background-image': 'linear-gradient(90deg, #0000ff, #00ff00)',
+              'background-clip': 'text',
+              'color': 'transparent',
+            },
+            'text': {'font-family': 'sans-serif', 'font-size': '16px', 'line-height': '22px', 'color': 'transparent'},
+            'children': [
+              {'text': 'Masked'},
+            ],
+          },
+          {'text': ' '},
+          {
+            'id': 'btn_cb1',
+            'tag': 'button',
+            'attrs': <String, String>{},
+            'callback': 'onAction',
+            'style': {'display': 'inline-block', 'width': '60px', 'height': '24px'},
+            'text': {'font-family': 'sans-serif', 'font-size': '14px', 'line-height': '20px', 'color': '#111111'},
+            'children': [
+              {'text': 'Click'},
+            ],
+          },
+        ],
+      });
+      expect(flowWithCallback, contains('ShaderMask('));
+      expect(flowWithCallback, contains('Color(0xFFFFFFFF)'));
+      expect(RegExp(r'GestureDetector\(').allMatches(flowWithCallback).length, 1);
+
+      final richWithCallback = _emit({
+        'id': 'p_cb_rich',
+        'tag': 'p',
+        'style': {'display': 'block', 'width': '300px', 'color': '#111111'},
+        'text': {'font-family': 'sans-serif', 'font-size': '16px', 'line-height': '22px', 'color': '#111111'},
+        'children': [
+          {
+            'id': 'g_cb2',
+            'tag': 'span',
+            'style': {
+              'display': 'inline',
+              'margin-left': '2px',
+              'background-image': 'linear-gradient(90deg, #0000ff, #00ff00)',
+              'background-clip': 'text',
+              'color': 'transparent',
+            },
+            'text': {'font-family': 'sans-serif', 'font-size': '16px', 'line-height': '22px', 'color': 'transparent'},
+            'children': [
+              {'text': 'MaskedMargin'},
+            ],
+          },
+          {'text': ' '},
+          {
+            'id': 'link_cb2',
+            'tag': 'span',
+            'callback': 'onGo',
+            'style': {'display': 'inline', 'padding-left': '4px', 'padding-right': '4px', 'color': '#2563eb'},
+            'text': {'font-family': 'sans-serif', 'font-size': '16px', 'line-height': '22px', 'color': '#2563eb'},
+            'children': [
+              {'text': 'Go'},
+            ],
+          },
+        ],
+      });
+      expect(richWithCallback, contains('ShaderMask('));
+      expect(richWithCallback, contains('Color(0xFFFFFFFF)'));
+      expect(richWithCallback, contains('MaskedMargin'));
+      expect(RegExp(r'GestureDetector\(').allMatches(richWithCallback).length, 1);
+
+      // 9b. Two separate margin-left spans sharing the SAME gradient keep distinct owner-local ShaderMasks!
+      final sameGradDistinct = _emit({
+        'id': 'p_same_grad',
+        'tag': 'p',
+        'style': {'display': 'block', 'width': '300px', 'color': '#111111'},
+        'text': {'font-family': 'sans-serif', 'font-size': '16px', 'line-height': '22px', 'color': '#111111'},
+        'children': [
+          {
+            'id': 'sg1',
+            'tag': 'span',
+            'style': {
+              'display': 'inline',
+              'margin-left': '2px',
+              'background-image': 'linear-gradient(90deg, #0000ff, #00ff00)',
+              'background-clip': 'text',
+              'color': 'transparent',
+            },
+            'text': {'font-family': 'sans-serif', 'font-size': '16px', 'line-height': '22px', 'color': 'transparent'},
+            'children': [
+              {'text': 'First'},
+            ],
+          },
+          {
+            'id': 'sg2',
+            'tag': 'span',
+            'style': {
+              'display': 'inline',
+              'margin-left': '2px',
+              'background-image': 'linear-gradient(90deg, #0000ff, #00ff00)',
+              'background-clip': 'text',
+              'color': 'transparent',
+            },
+            'text': {'font-family': 'sans-serif', 'font-size': '16px', 'line-height': '22px', 'color': 'transparent'},
+            'children': [
+              {'text': 'Second'},
+            ],
+          },
+        ],
+      });
+      expect(RegExp(r'ShaderMask\(').allMatches(sameGradDistinct).length, 2);
+
+      // 9c. Transparent inline chip (<a> with border) inside a mixed block bg-clip-text keeps its own ShaderMask!
+      final mixedBlockChip = _emit({
+        'id': 'p_mbc',
+        'tag': 'p',
+        'style': {
+          'display': 'block',
+          'width': '300px',
+          'background-image': 'linear-gradient(90deg, #0000ff, #00ff00)',
+          'background-clip': 'text',
+          'color': 'transparent',
+        },
+        'text': {'font-family': 'sans-serif', 'font-size': '16px', 'line-height': '22px', 'color': 'transparent'},
+        'children': [
+          {'text': 'Hello '},
+          {
+            'id': 'a_mbc',
+            'tag': 'a',
+            'attrs': {'href': '#go'},
+            'style': {
+              'display': 'inline',
+              'border-left-width': '1px',
+              'border-left-style': 'solid',
+              'border-left-color': '#ef4444',
+              'color': 'transparent',
+            },
+            'text': {'font-family': 'sans-serif', 'font-size': '16px', 'line-height': '22px', 'color': 'transparent'},
+            'children': [
+              {'text': 'Chip'},
+            ],
+          },
+        ],
+      });
+      expect(RegExp(r'ShaderMask\(').allMatches(mixedBlockChip).length, 2);
+      expect(mixedBlockChip, contains("Text('Hello ', style: TextStyle(color: Color(0xFFFFFFFF))"));
+      expect(mixedBlockChip, contains("Text('Chip', style: TextStyle(color: Color(0xFFFFFFFF)"));
+      expect(mixedBlockChip, contains('Color(0xFFEF4444)'));
+
+      // 10. 10 distinct gradients with padding-left: 2px AND with margin-left: 2px (NO .take(8) cap!).
+      String tenGradients(String prop) => _emit({
+        'id': 'p10',
+        'tag': 'p',
+        'style': {'display': 'block', 'width': '360px', 'color': '#111111'},
+        'text': {'font-family': 'sans-serif', 'font-size': '14px', 'line-height': '20px', 'color': '#111111'},
+        'children': [
+          for (var i = 0; i < 10; i++)
+            {
+              'id': 't$i',
+              'tag': 'span',
+              'style': {
+                'display': 'inline',
+                prop: '2px',
+                'background-image': 'linear-gradient(90deg, #${((i + 1) * 20).toRadixString(16).padLeft(2, '0')}00ff, #00ff00)',
+                'background-clip': 'text',
+                'color': 'transparent',
+              },
+              'text': {'font-family': 'sans-serif', 'font-size': '14px', 'line-height': '20px', 'color': 'transparent'},
+              'children': [
+                {'text': 'G$i '},
+              ],
+            },
+        ],
+      });
+      final tenPadded = tenGradients('padding-left');
+      final tenMargin = tenGradients('margin-left');
+      expect(RegExp(r'ShaderMask\(').allMatches(tenPadded).length, 10);
+      expect(RegExp(r'ShaderMask\(').allMatches(tenMargin).length, 10);
+      for (var i = 0; i < 10; i++) {
+        final hex = ((i + 1) * 20).toRadixString(16).padLeft(2, '0').toUpperCase();
+        expect(tenPadded, contains('Color(0xFF${hex}00FF)'));
+        expect(tenMargin, contains('Color(0xFF${hex}00FF)'));
+      }
+
+      // 11. Opaque fallback background-color: red alongside background-clip: text must NOT paint uncut red box!
+      final bgFallbackInline = _emit({
+        'id': 'p_bgf',
+        'tag': 'p',
+        'style': {'display': 'block', 'width': '260px', 'color': '#111111'},
+        'text': {'font-family': 'sans-serif', 'font-size': '16px', 'line-height': '22px', 'color': '#111111'},
+        'children': [
+          {
+            'id': 's_bgf',
+            'tag': 'span',
+            'style': {
+              'display': 'inline',
+              'padding-left': '4px',
+              'padding-right': '4px',
+              'background-color': '#ff0000',
+              'background-image': 'linear-gradient(90deg, #0000ff, #00ff00)',
+              'background-clip': 'text',
+              'color': 'transparent',
+            },
+            'text': {'font-family': 'sans-serif', 'font-size': '16px', 'line-height': '22px', 'color': 'transparent'},
+            'children': [
+              {'text': 'NoRedBox'},
+            ],
+          },
+        ],
+      });
+      expect(bgFallbackInline, contains('ShaderMask('));
+      expect(bgFallbackInline, isNot(contains('Color(0xFFFF0000)')));
+
+      // 12. `A 👋 B` spans ONE continuous GlyphBackgroundSpan (NOT two restarted gradients!),
+      // and `margin-left: 2px` still splits emoji cleanly!
+      final emojiMidSpan = _emit({
+        'id': 'p_ab',
+        'tag': 'p',
+        'style': {'display': 'block', 'width': '260px', 'color': '#111111'},
+        'text': {'font-family': 'sans-serif', 'font-size': '18px', 'line-height': '24px', 'color': '#111111'},
+        'children': [
+          {
+            'id': 's_ab',
+            'tag': 'span',
+            'style': {
+              'display': 'inline',
+              'background-image': 'linear-gradient(90deg, #0000ff, #00ff00)',
+              'background-clip': 'text',
+              'color': 'transparent',
+            },
+            'text': {'font-family': 'sans-serif', 'font-size': '18px', 'line-height': '24px', 'color': 'transparent'},
+            'children': [
+              {'text': 'A 👋 B'},
+            ],
+          },
+        ],
+      });
+      expect(RegExp(r'GlyphBackgroundSpan\(').allMatches(emojiMidSpan).length, 1);
+      expect(emojiMidSpan, contains('👋'));
+      expect(emojiMidSpan, contains('Color(0xFF000000)'));
+
+      final marginEmoji = _emit({
+        'id': 'p_mab',
+        'tag': 'p',
+        'style': {'display': 'block', 'width': '260px', 'color': '#111111'},
+        'text': {'font-family': 'sans-serif', 'font-size': '18px', 'line-height': '24px', 'color': '#111111'},
+        'children': [
+          {'text': 'Hi '},
+          {
+            'id': 's_mab',
+            'tag': 'span',
+            'style': {
+              'display': 'inline',
+              'margin-left': '2px',
+              'background-image': 'linear-gradient(90deg, #0000ff, #00ff00)',
+              'background-clip': 'text',
+              'color': 'transparent',
+            },
+            'text': {'font-family': 'sans-serif', 'font-size': '18px', 'line-height': '24px', 'color': 'transparent'},
+            'children': [
+              {'text': 'A 👋 B'},
+            ],
+          },
+        ],
+      });
+      expect(marginEmoji, contains('GlyphBackgrounds('));
+      expect(RegExp(r'GlyphBackgroundSpan\(').allMatches(marginEmoji).length, 1);
+      expect(marginEmoji, contains('👋'));
+      expect(marginEmoji, contains('Color(0xFF000000)'));
     });
 
     test('5b: opacity percentage syntax lowers to normalized [0, 1] double', () {
@@ -1420,7 +1790,89 @@ void main() {
                   '-webkit-text-fill-color': '#111111',
                 },
                 'children': [
-                  {'text': 'MMMM'},
+                  {'text': 'DDDD'},
+                ],
+              },
+              {
+                'id': 'padded_local_grad',
+                'tag': 'p',
+                'style': {'display': 'block', 'width': '350px', 'color': '#111111'},
+                'text': {
+                  'font-family': 'sans-serif',
+                  'font-size': '20px',
+                  'line-height': '26px',
+                  'color': '#111111',
+                },
+                'children': [
+                  {'text': 'Prefix text '},
+                  {
+                    'id': 'padded_local_span',
+                    'tag': 'span',
+                    'style': {
+                      'display': 'inline',
+                      'padding-left': '2px',
+                      'padding-right': '2px',
+                      'background-color': '#ff0000',
+                      'background-image': 'linear-gradient(90deg, #0000ff, #00ff00)',
+                      'background-clip': 'text',
+                      'color': 'transparent',
+                    },
+                    'text': {
+                      'font-family': 'sans-serif',
+                      'font-size': '20px',
+                      'line-height': '26px',
+                      'color': 'transparent',
+                    },
+                    'children': [
+                      {'text': 'QQQQ'},
+                    ],
+                  },
+                ],
+              },
+              {
+                'id': 'cb_flow_live',
+                'tag': 'p',
+                'style': {'display': 'block', 'width': '340px', 'color': '#111111'},
+                'text': {
+                  'font-family': 'sans-serif',
+                  'font-size': '20px',
+                  'line-height': '26px',
+                  'color': '#111111',
+                },
+                'children': [
+                  {
+                    'id': 'cb_grad_span',
+                    'tag': 'span',
+                    'style': {
+                      'display': 'inline',
+                      'padding-left': '2px',
+                      'padding-right': '2px',
+                      'background-image': 'linear-gradient(90deg, #0000ff, #00ff00)',
+                      'background-clip': 'text',
+                      'color': 'transparent',
+                    },
+                    'text': {
+                      'font-family': 'sans-serif',
+                      'font-size': '20px',
+                      'line-height': '26px',
+                      'color': 'transparent',
+                    },
+                    'children': [
+                      {'text': 'CCCC'},
+                    ],
+                  },
+                  {'text': ' '},
+                  {
+                    'id': 'cb_btn_live',
+                    'tag': 'button',
+                    'attrs': <String, String>{},
+                    'callback': 'onLiveBtn',
+                    'style': {'display': 'inline-block', 'width': '48px', 'height': '24px'},
+                    'text': {'font-family': 'sans-serif', 'font-size': '14px', 'line-height': '20px', 'color': '#111111'},
+                    'children': [
+                      {'text': 'Go'},
+                    ],
+                  },
                 ],
               },
               {
@@ -1774,11 +2226,41 @@ void main() {
     );
 
     // -webkit-text-fill-color: #111111 overriding color: transparent must paint visible dark glyphs!
-    final overrideRect = tester.getRect(find.text('MMMM').last);
+    final overrideRect = tester.getRect(find.text('DDDD'));
     expect(
       hasPixelInRect(overrideRect, (r, g, b, a) => r < 60 && g < 60 && b < 60 && a > 200),
       isTrue,
       reason: 'Opaque -webkit-text-fill-color must render dark visible glyphs despite color: transparent',
+    );
+
+    // Padded inline gradient span after long prefix ("Prefix text " + QQQQ with padding: 2px + bg-color: red):
+    // 1. Left edge of QQQQ must be BLUE and right edge GREEN (owner-local [0..1] bounds, NOT paragraph-wide!).
+    // 2. ZERO uncut red pixels from background-color: #ff0000!
+    final paddedSpanRect = tester.getRect(find.text('QQQQ'));
+    final qLeft = Rect.fromLTRB(paddedSpanRect.left, paddedSpanRect.top, paddedSpanRect.left + 20, paddedSpanRect.bottom);
+    final qRight = Rect.fromLTRB(paddedSpanRect.right - 20, paddedSpanRect.top, paddedSpanRect.right, paddedSpanRect.bottom);
+    expect(
+      hasPixelInRect(qLeft, (r, g, b, a) => r < 40 && b > 180 && g < 90 && a > 200),
+      isTrue,
+      reason: 'Padded inline gradient span left edge must be blue (owner-local [0..1] bounds!)',
+    );
+    expect(
+      hasPixelInRect(qRight, (r, g, b, a) => r < 40 && g > 180 && b < 90 && a > 200),
+      isTrue,
+      reason: 'Padded inline gradient span right edge must be green (owner-local [0..1] bounds!)',
+    );
+    expect(
+      hasPixelInRect(paddedSpanRect.inflate(2), (r, g, b, a) => r > 200 && g < 40 && b < 40 && a > 200),
+      isFalse,
+      reason: 'background-color: red under background-clip: text must NOT paint an uncut red box',
+    );
+
+    // Padded inline gradient span next to callback <button> ("CCCC" + Go button) must render visible gradient!
+    final cbSpanRect = tester.getRect(find.text('CCCC'));
+    expect(
+      hasPixelInRect(cbSpanRect, (r, g, b, a) => r < 40 && b > 180 && g < 90 && a > 200),
+      isTrue,
+      reason: 'Gradient span next to callback button must remain masked and visible (no clone rejection!)',
     );
 
     // Owner-local bounds check: "Prefix text " + inline gradient "MMMM" must start BLUE on MMMM's left

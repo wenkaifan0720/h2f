@@ -516,7 +516,8 @@ extension _BoxPaint on Emitter {
     final outer = shadows ? _asProp('shadow', () => _shadowList(n, inset: false)) : const <X>[];
     final suppressBg =
         !canvas &&
-        (identical(_canvasSuppressedColor[this], n) ||
+        (_bgColorClippedToText(n) ||
+            identical(_canvasSuppressedColor[this], n) ||
             (identical(_canvasLayers[this], n) && n.tag != 'html' && n.tag != 'body'));
     final bgRaw = n['background-color'];
     final bg = suppressBg || bgRaw == null ? null : _asProp('background', () => _paintColor(n, bgRaw));
