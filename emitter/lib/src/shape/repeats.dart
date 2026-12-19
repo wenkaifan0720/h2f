@@ -839,7 +839,7 @@ extension _RepeatLoops on Emitter {
           named[e.key] = nv;
         }
         return changed
-            ? (Call(c.name, pos: pos, named: named, ctorConst: c.ctorConst)
+            ? (Call(c.name, pos: pos, named: named, ctorConst: c.ctorConst, hostCall: c.hostCall)
               ..why = c.why
               ..sourceNode = c.sourceNode)
             : c;

@@ -44,6 +44,8 @@ class _LoweringCache {
   final Set<String> fragmentTargets;
   final Set<String> labelForIds;
   final bands = <double, _BoxCache>{};
+  final forceFlexLineIds = <String>{};
+  final forceTracksIds = <String>{};
   final ids = Expando<int>();
   final shapes = <String, int>{};
   final inputIds = Expando<int>();
@@ -64,6 +66,10 @@ class _BoxCache {
   final boxEntriesById = <String, List<_SavedBox>>{};
   final log = <Tok>[];
   final placements = <String>[];
+  final flexLineLog = <String>[];
+  final plainFlexLog = <String>[];
+  final tracksLog = <String>[];
+  final plainGridLog = <String>[];
   late final Emitter reference;
   X? rootTree;
   Map<X, List<X>>? _parentMap;
@@ -114,6 +120,9 @@ class _BoxCache {
           edge(t.target);
         case Cond c:
           edge(c.item);
+        case ForX f:
+          if (f.data != null) edge(f.data!);
+          edge(f.body);
         case Pick p:
           for (final (_, v) in p.runs) {
             edge(v);
@@ -631,6 +640,10 @@ class _SavedBox {
     this.start,
     this.end,
     this.placed, {
+    this.flexLineIds = const [],
+    this.plainFlexIds = const [],
+    this.tracksIds = const [],
+    this.plainGridIds = const [],
     this.boxCtx,
     this.boxFrame = false,
     this.boxNestedFlow = false,
@@ -639,6 +652,10 @@ class _SavedBox {
     this.boxTextBase,
   });
   final List<String> placed;
+  final List<String> flexLineIds;
+  final List<String> plainFlexIds;
+  final List<String> tracksIds;
+  final List<String> plainGridIds;
   final X tree;
   final List<Tok> log;
   final int start, end;
@@ -678,14 +695,18 @@ X _mapChildren(X x, X Function(X) visit) {
     case Call c:
       final pos = c.pos.map(child).toList();
       final named = c.named.map((k, v) => MapEntry(k, child(v)));
-      return changed ? (Call(c.name, pos: pos, named: named, ctorConst: c.ctorConst)..why = c.why..sourceNode = c.sourceNode) : c;
+      return changed
+          ? (Call(c.name, pos: pos, named: named, ctorConst: c.ctorConst, hostCall: c.hostCall)
+              ..why = c.why
+              ..sourceNode = c.sourceNode)
+          : c;
     case ListX l:
       final items = l.items.map(child).toList();
       return !changed
           ? l
           : l is MapX
           ? MapX(l.keys, items)
-          : ListX(items);
+          : ListX(items, flexOrder: l.flexOrder);
     case Named n:
       final body = child(n.inner);
       return changed ? Named(n.name, body) : n;
@@ -698,6 +719,10 @@ X _mapChildren(X x, X Function(X) visit) {
     case Cond c:
       final item = child(c.item);
       return changed ? Cond(c.test, item) : c;
+    case ForX f:
+      final data = f.data == null ? null : child(f.data!);
+      final body = child(f.body);
+      return changed ? f.withParts(data, body) : f;
     case Pick p:
       final runs = [for (final (from, v) in p.runs) (from, child(v))];
       return changed ? Pick(runs, p.tokens) : p;
@@ -757,10 +782,26 @@ extension _CachedLowering on Emitter {
       for (final id in box.placed) {
         if (_byId[id] case final placed?) _markPlaced(placed);
       }
+      for (final cid in box.flexLineIds) {
+        _noteFlexLine(cid);
+      }
+      for (final cid in box.plainFlexIds) {
+        _notePlainFlex(cid);
+      }
+      for (final cid in box.tracksIds) {
+        _noteTracks(cid);
+      }
+      for (final cid in box.plainGridIds) {
+        _notePlainGrid(cid);
+      }
       return box.tree;
     }
     if (record == null) return build();
     final start = record.log.length, placed = record.placements.length;
+    final flStart = record.flexLineLog.length;
+    final pfStart = record.plainFlexLog.length;
+    final trStart = record.tracksLog.length;
+    final pgStart = record.plainGridLog.length;
     final x = tokens.sourceOnly ? build() : TokenTrace.record(record.log, build);
     final saved = _SavedBox(
       x,
@@ -768,6 +809,10 @@ extension _CachedLowering on Emitter {
       start,
       record.log.length,
       record.placements.sublist(placed),
+      flexLineIds: record.flexLineLog.length == flStart ? const [] : record.flexLineLog.sublist(flStart),
+      plainFlexIds: record.plainFlexLog.length == pfStart ? const [] : record.plainFlexLog.sublist(pfStart),
+      tracksIds: record.tracksLog.length == trStart ? const [] : record.tracksLog.sublist(trStart),
+      plainGridIds: record.plainGridLog.length == pgStart ? const [] : record.plainGridLog.sublist(pgStart),
       boxCtx: boxCtx,
       boxFrame: boxFrame,
       boxNestedFlow: nestedFlow,

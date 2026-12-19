@@ -13,6 +13,7 @@ import 'package:characters/characters.dart';
 
 import 'code.dart';
 import 'components.dart';
+import 'dart_rename.dart';
 import 'css/color.dart';
 import 'css/font.dart';
 import 'css/length.dart';
@@ -346,6 +347,8 @@ class Emitter {
     _reuseBoxes = ref._recordBoxes ?? ref._reuseBoxes;
     _textBase = ref._textBase;
     _cascadePlan = ref._cascadePlan;
+    _forceFlexLineIds = ref._bandCaches?.forceFlexLineIds ?? ref._forceFlexLineIds;
+    _forceTracksIds = ref._bandCaches?.forceTracksIds ?? ref._forceTracksIds;
     _dirtyBoxes = dirtyBoxes;
     if (ref._collapsedCells.isNotEmpty) _collapsedCells.addAll(ref._collapsedCells);
     if (_canvasLayers[ref] case final c?) _canvasLayers[this] = oldToNew[c] ?? c;
@@ -502,6 +505,32 @@ class Emitter {
   /// Whether this page declares any `:target` pseudo-class states requiring
   /// in-page `#fragment` tracking even when `options.webLinks` is false.
   late final bool _hasTargetPseudo = page.stateIndex.keys.any((k) => k.contains(':target'));
+
+  /// Variant-invariant DOM pre-order index for every [Kid] in [page.root].
+  Map<Kid, int>? _domOrder;
+
+  /// Element ids whose interactive states change `order` or `z-index`.
+  late final Set<String> _stateReorderIds = {
+    for (final n in page.elements)
+      if (n.id != null &&
+          (n.states.values.any((d) => d.style.containsKey('order') || d.style.containsKey('z-index')) ||
+              n.ranges.any(
+                (r) => r.states.values.any((d) => d.style.containsKey('order') || d.style.containsKey('z-index')),
+              )))
+        n.id!,
+  };
+
+  /// Element ids whose responsive `ranges` change `order` or `z-index` from base.
+  late final Set<String> _rangeReorderIds = {
+    for (final n in page.elements)
+      if (n.id != null &&
+          n.ranges.any(
+            (r) =>
+                (r.style['order'] != null && r.style['order'] != (n.style['order'] ?? '0')) ||
+                (r.style['z-index'] != null && r.style['z-index'] != (n.style['z-index'] ?? 'auto')),
+          ))
+        n.id!,
+  };
 
   /// Lowers the page; tokens are counted here and named once all the pages
   /// sharing them are lowered.
@@ -673,6 +702,32 @@ class Emitter {
   _LoweringCache? _bandCaches;
   Set<String> _dirtyBoxes = const {};
   bool _mergingBands = false;
+  Set<String> _forceFlexLineIds = const {};
+  Set<String> _forceTracksIds = const {};
+  final Set<String> _emittedFlexLineIds = {};
+  final Set<String> _emittedPlainFlexIds = {};
+  final Set<String> _emittedTracksIds = {};
+  final Set<String> _emittedPlainGridIds = {};
+
+  void _noteFlexLine(String id) {
+    _emittedFlexLineIds.add(id);
+    _recordBoxes?.flexLineLog.add(id);
+  }
+
+  void _notePlainFlex(String id) {
+    _emittedPlainFlexIds.add(id);
+    _recordBoxes?.plainFlexLog.add(id);
+  }
+
+  void _noteTracks(String id) {
+    _emittedTracksIds.add(id);
+    _recordBoxes?.tracksLog.add(id);
+  }
+
+  void _notePlainGrid(String id) {
+    _emittedPlainGridIds.add(id);
+    _recordBoxes?.plainGridLog.add(id);
+  }
 
   void _lowerTreeAt() {
     for (final e in _elements) {
@@ -2147,7 +2202,7 @@ class Emitter {
 
   X _hostWidget(HostSlot slot, HostRepeat? repeat) {
     X param(Object? v) => switch (v) {
-      {'ref': final String ref} => Lit(_binding(ref), k: false),
+      {'ref': final String ref} => Lit(_binding(ref), k: false, hostExpr: true),
       String value => Lit.string(value),
       bool() || num() || null => Lit('$v'),
       List values => ListX(values.map(param).toList()),
@@ -2158,14 +2213,14 @@ class Emitter {
     final args = <String, X>{};
     if (repeat != null) {
       final index = _loopIndex(repeat);
-      args['index'] = Lit(index, k: false);
-      if (repeat.itemId case final id?) args['itemId'] = Lit(_binding(id), k: false);
+      args['index'] = Lit(index, k: false, hostExpr: true);
+      if (repeat.itemId case final id?) args['itemId'] = Lit(_binding(id), k: false, hostExpr: true);
       if (repeat.selectionPredicate case final predicate?) {
         final operands = predicate.split('==').map((s) => _binding(s.trim())).toList();
         if (operands.length > 2) throw const FormatException('Invalid host selection');
-        args['selected'] = Lit(operands.join(' == '), k: false);
+        args['selected'] = Lit(operands.join(' == '), k: false, hostExpr: true);
       }
-      if (repeat.measuredBy case final ref?) args['key'] = Lit('${_binding(ref)}[$index]', k: false);
+      if (repeat.measuredBy case final ref?) args['key'] = Lit('${_binding(ref)}[$index]', k: false, hostExpr: true);
     }
     for (final e in slot.params.entries) {
       final name = _binding(e.key, identifier: true);
@@ -2174,15 +2229,21 @@ class Emitter {
       }
       args[name] = param(e.value);
     }
-    if (slot.actionId case final action?) args['onTap'] = Lit(_binding(action), k: false);
-    return Call('$owner${_binding(target)}', pos: [const Lit('context', k: false)], named: args, ctorConst: false);
+    if (slot.actionId case final action?) args['onTap'] = Lit(_binding(action), k: false, hostExpr: true);
+    return Call(
+      '$owner${_binding(target)}',
+      pos: [const Lit('context', k: false)],
+      named: args,
+      ctorConst: false,
+      hostCall: true,
+    );
   }
 
   X _boxOf(Node n, Ctx ctx, {bool frame = false}) {
     stats.elements++;
     if (n.hostSlot case final slot?) return _hostWidget(slot, n.hostRepeat);
     if (n.hostRepeat?.templateRef case final role?) return _hostWidget(HostSlot(role: role), n.hostRepeat);
-    if (n.slotExpr case final expr?) return Lit(expr, k: false);
+    if (n.slotExpr case final expr?) return Lit(expr, k: false, hostExpr: true);
     if (_srOnly(n)) {
       // Read out, not drawn: its text as a label on an empty box of its
       // size, where it is.
@@ -5812,8 +5873,9 @@ class Emitter {
       _BoxCache? reuse,
       Map<String, Node> bandBaseById,
       Set<String> effHints,
-      X? expectedTextBase,
-    ) {
+      X? expectedTextBase, {
+      ({Set<String> flexLine, Set<String> plainFlex, Set<String> tracks, Set<String> plainGrid})? kinds,
+    }) {
       if (!tokens.sourceOnly || reuse == null || reuse.rootTree == null || !reuse.indexed || reuse.reference._hasFloats) {
         return null;
       }
@@ -5863,7 +5925,15 @@ class Emitter {
         patchTargets[id] = match.target;
         if (match.dirtyDescendants) dirtyDescIds.add(id);
       }
-      if (changedIds.isEmpty) return reuse.rootTree!;
+      if (changedIds.isEmpty) {
+        if (kinds != null) {
+          kinds.flexLine.addAll(ref._emittedFlexLineIds);
+          kinds.plainFlex.addAll(ref._emittedPlainFlexIds);
+          kinds.tracks.addAll(ref._emittedTracksIds);
+          kinds.plainGrid.addAll(ref._emittedPlainGridIds);
+        }
+        return reuse.rootTree!;
+      }
 
       // Resolve each changed node to its enclosing lowered `_box` host:
       // pseudo-elements (`::before`/`::after`), inline text spans, and flex
@@ -5931,6 +6001,11 @@ class Emitter {
       }
 
       final replacements = Map<X, X>.identity();
+      final patchedAllIds = <String>{};
+      final patchFlexLine = <String>{};
+      final patchPlainFlex = <String>{};
+      final patchTracks = <String>{};
+      final patchPlainGrid = <String>{};
       final wasVp = (mathViewportWidth, mathViewportHeight);
       mathViewportWidth = ref.page.width;
       mathViewportHeight = ref.page.height;
@@ -5980,10 +6055,35 @@ class Emitter {
           usesTabBar |= patcher.usesTabBar;
           _usesUi |= patcher._usesUi;
           pictureIds.addAll(patcher.pictureIds);
+          if (kinds != null) {
+            patchedAllIds.addAll(patchedById.keys);
+            patchFlexLine.addAll(patcher._emittedFlexLineIds);
+            patchPlainFlex.addAll(patcher._emittedPlainFlexIds);
+            patchTracks.addAll(patcher._emittedTracksIds);
+            patchPlainGrid.addAll(patcher._emittedPlainGridIds);
+          }
         }
       } finally {
         mathViewportWidth = wasVp.$1;
         mathViewportHeight = wasVp.$2;
+      }
+      if (kinds != null) {
+        for (final id in ref._emittedFlexLineIds) {
+          if (!patchedAllIds.contains(id)) kinds.flexLine.add(id);
+        }
+        for (final id in ref._emittedPlainFlexIds) {
+          if (!patchedAllIds.contains(id)) kinds.plainFlex.add(id);
+        }
+        for (final id in ref._emittedTracksIds) {
+          if (!patchedAllIds.contains(id)) kinds.tracks.add(id);
+        }
+        for (final id in ref._emittedPlainGridIds) {
+          if (!patchedAllIds.contains(id)) kinds.plainGrid.add(id);
+        }
+        kinds.flexLine.addAll(patchFlexLine);
+        kinds.plainFlex.addAll(patchPlainFlex);
+        kinds.tracks.addAll(patchTracks);
+        kinds.plainGrid.addAll(patchPlainGrid);
       }
       return reuse.patchTree(replacements);
     }
@@ -5991,8 +6091,9 @@ class Emitter {
     X? tryPatchFrameBand(
       String targetId,
       Map<String, String> frameStyle,
-      _BoxCache? reuse,
-    ) {
+      _BoxCache? reuse, {
+      ({Set<String> flexLine, Set<String> plainFlex, Set<String> tracks, Set<String> plainGrid})? kinds,
+    }) {
       if (!tokens.sourceOnly || reuse == null || reuse.rootTree == null || !reuse.indexed || reuse.reference._hasFloats) {
         return null;
       }
@@ -6005,7 +6106,15 @@ class Emitter {
           (frameStyle['float'] == null || frameStyle['float'] == old['float'])) {
         final parentHidden = old.parent != null && ref._hidden(old.parent!);
         final selfStillHidden = ref._display(old) == 'none' && (frameStyle['display'] ?? 'none') == 'none';
-        if (parentHidden || selfStillHidden) return reuse.rootTree!;
+        if (parentHidden || selfStillHidden) {
+          if (kinds != null) {
+            kinds.flexLine.addAll(ref._emittedFlexLineIds);
+            kinds.plainFlex.addAll(ref._emittedPlainFlexIds);
+            kinds.tracks.addAll(ref._emittedTracksIds);
+            kinds.plainGrid.addAll(ref._emittedPlainGridIds);
+          }
+          return reuse.rootTree!;
+        }
       }
       final nextSelf =
           Node(
@@ -6133,6 +6242,24 @@ class Emitter {
       usesTabBar |= patcher.usesTabBar;
       _usesUi |= patcher._usesUi;
       pictureIds.addAll(patcher.pictureIds);
+      if (kinds != null) {
+        for (final id in ref._emittedFlexLineIds) {
+          if (!patchedById.containsKey(id)) kinds.flexLine.add(id);
+        }
+        for (final id in ref._emittedPlainFlexIds) {
+          if (!patchedById.containsKey(id)) kinds.plainFlex.add(id);
+        }
+        for (final id in ref._emittedTracksIds) {
+          if (!patchedById.containsKey(id)) kinds.tracks.add(id);
+        }
+        for (final id in ref._emittedPlainGridIds) {
+          if (!patchedById.containsKey(id)) kinds.plainGrid.add(id);
+        }
+        kinds.flexLine.addAll(patcher._emittedFlexLineIds);
+        kinds.plainFlex.addAll(patcher._emittedPlainFlexIds);
+        kinds.tracks.addAll(patcher._emittedTracksIds);
+        kinds.plainGrid.addAll(patcher._emittedPlainGridIds);
+      }
       return reuse.patchTree(replacements);
     }
 
@@ -6142,8 +6269,9 @@ class Emitter {
       _BoxCache? previous,
       Set<String>? effHints,
       Call? expectedTextBase,
-      bool hasSvgDefChange,
-    ) {
+      bool hasSvgDefChange, {
+      ({Set<String> flexLine, Set<String> plainFlex, Set<String> tracks, Set<String> plainGrid})? kinds,
+    }) {
       final v = Emitter(
         bp,
         tokens,
@@ -6163,6 +6291,8 @@ class Emitter {
         .._recordBoxes = null
         .._textBase = expectedTextBase
         .._cascadePlan = _cascadePlan
+        .._forceFlexLineIds = cache?.forceFlexLineIds ?? _forceFlexLineIds
+        .._forceTracksIds = cache?.forceTracksIds ?? _forceTracksIds
         .._lowerTree();
       _usesCssBox |= v._usesCssBox;
       _usesPictures |= v._usesPictures;
@@ -6170,6 +6300,12 @@ class Emitter {
       _usesUi |= v._usesUi;
       _usesStates |= v._usesStates;
       pictureIds.addAll(v.pictureIds);
+      if (kinds != null) {
+        kinds.flexLine.addAll(v._emittedFlexLineIds);
+        kinds.plainFlex.addAll(v._emittedPlainFlexIds);
+        kinds.tracks.addAll(v._emittedTracksIds);
+        kinds.plainGrid.addAll(v._emittedPlainGridIds);
+      }
       return v._tree!;
     }
 
@@ -6182,8 +6318,16 @@ class Emitter {
     }) {
       final captureShared = key != null && key == component;
       final capturePrefix = key != null && !captureShared && prefixRevealers.contains(key);
-      if (captureShared) shared = _LoweringCache(_owned, this);
-      if (capturePrefix) prefixCaches[key] = _LoweringCache(_owned, this);
+      if (captureShared) {
+        shared = _LoweringCache(_owned, this)
+          ..forceFlexLineIds.addAll(_bandCaches?.forceFlexLineIds ?? _forceFlexLineIds)
+          ..forceTracksIds.addAll(_bandCaches?.forceTracksIds ?? _forceTracksIds);
+      }
+      if (capturePrefix) {
+        prefixCaches[key] = _LoweringCache(_owned, this)
+          ..forceFlexLineIds.addAll(_bandCaches?.forceFlexLineIds ?? _forceFlexLineIds)
+          ..forceTracksIds.addAll(_bandCaches?.forceTracksIds ?? _forceTracksIds);
+      }
       final useShared = !capturePrefix && component != null && (key?.split(' ').contains(component) ?? false);
       final _LoweringCache? cache;
       final _BoxCache? previous;
@@ -6252,6 +6396,8 @@ class Emitter {
         .._recordBoxes = record
         .._textBase = (isDarkKey ? _textBaseDark : null) ?? _textBase
         .._cascadePlan = _cascadePlan
+        .._forceFlexLineIds = cache?.forceFlexLineIds ?? _forceFlexLineIds
+        .._forceTracksIds = cache?.forceTracksIds ?? _forceTracksIds
         .._lowerTree();
       if (bands.length > 1) {
         v._mergeBands(bands, pages, effHints);
@@ -6352,7 +6498,18 @@ class Emitter {
         X? patchedMerged;
         if (!hasSvgDefChange && cache != null) {
           final baseBoxCache = cache.bands[refBase.width];
-          final basePatched = tryPatchBand(k, -1, baseBoxCache, baseBandById[-1]!, effHints, expectedTextBase);
+          final kinds = bands.length > 1 && !options.referenceOnly
+              ? (flexLine: <String>{}, plainFlex: <String>{}, tracks: <String>{}, plainGrid: <String>{})
+              : null;
+          final basePatched = tryPatchBand(
+            k,
+            -1,
+            baseBoxCache,
+            baseBandById[-1]!,
+            effHints,
+            expectedTextBase,
+            kinds: kinds,
+          );
           if (bands.length <= 1) {
             patchedMerged = basePatched;
           } else {
@@ -6373,13 +6530,22 @@ class Emitter {
                       effHints,
                       expectedTextBase,
                       hasSvgDefChange,
+                      kinds: kinds,
                     );
                 if (allUnchanged && !identical(bt, baseBoxCache?.rootTree)) allUnchanged = false;
                 bandTrees.add(bt);
                 continue;
               }
               final bCache = cache.bands[from.toDouble()];
-              final bp = tryPatchBand(k, from, bCache, baseBandById[from]!, effHints, expectedTextBase);
+              final bp = tryPatchBand(
+                k,
+                from,
+                bCache,
+                baseBandById[from]!,
+                effHints,
+                expectedTextBase,
+                kinds: kinds,
+              );
               final bt =
                   bp ??
                   lowerSingleBandFallback(
@@ -6389,13 +6555,18 @@ class Emitter {
                     effHints,
                     expectedTextBase,
                     hasSvgDefChange,
+                    kinds: kinds,
                   );
               if (allUnchanged && !identical(bt, bCache?.rootTree)) allUnchanged = false;
               bandTrees.add(bt);
             }
+            final hasContainerConflict =
+                kinds != null &&
+                (kinds.flexLine.intersection(kinds.plainFlex).isNotEmpty ||
+                    kinds.tracks.intersection(kinds.plainGrid).isNotEmpty);
             if (allUnchanged) {
               patchedMerged = refMergedTree;
-            } else {
+            } else if (!hasContainerConflict) {
               final prevCaches = _bandCaches;
               final prevRecord = _recordBoxes;
               final prevBandStarts = _bandStarts;
@@ -6439,7 +6610,10 @@ class Emitter {
           if (_bandCaches != null) {
             final baseBandIdx = bands.lastIndexWhere((b) => b <= page.width);
             final baseBoxCache = _bandCaches!.bands[page.width];
-            final basePatched = tryPatchFrameBand(id, style, baseBoxCache);
+            final frameKinds = bands.length > 1 && !options.referenceOnly
+                ? (flexLine: <String>{}, plainFlex: <String>{}, tracks: <String>{}, plainGrid: <String>{})
+                : null;
+            final basePatched = tryPatchFrameBand(id, style, baseBoxCache, kinds: frameKinds);
             if (bands.length <= 1) {
               patchedFrame = basePatched;
             } else if (basePatched != null) {
@@ -6452,7 +6626,7 @@ class Emitter {
                   continue;
                 }
                 final bCache = _bandCaches!.bands[from.toDouble()];
-                final bp = tryPatchFrameBand(id, style, bCache);
+                final bp = tryPatchFrameBand(id, style, bCache, kinds: frameKinds);
                 if (bp == null) {
                   ok = false;
                   break;
@@ -6460,10 +6634,14 @@ class Emitter {
                 if (allUnchanged && !identical(bp, bCache?.rootTree)) allUnchanged = false;
                 bandTrees.add(bp);
               }
+              final hasContainerConflict =
+                  frameKinds != null &&
+                  (frameKinds.flexLine.intersection(frameKinds.plainFlex).isNotEmpty ||
+                      frameKinds.tracks.intersection(frameKinds.plainGrid).isNotEmpty);
               if (ok) {
                 if (allUnchanged) {
                   patchedFrame = trees.first;
-                } else {
+                } else if (!hasContainerConflict) {
                   final prevRecord = _recordBoxes;
                   final prevBandStarts = _bandStarts;
                   final prevBaseBand = _baseBand;
@@ -6727,32 +6905,47 @@ class Emitter {
     return inside.length == 1 ? inside.single : _mergeOwner;
   }
 
-  /// The test an item of a list is there under: true where the base has it
-  /// unless a key that takes it away is on, else a key that brings it.
+  /// The test an item of a list is there under, folding specificity-ordered
+  /// variant overrides so compound states (e.g. hover+focus) override subset
+  /// states accurately even when they restore the base presence value.
   String _variantTest(List<bool> on) {
     final v = _variants!;
-    final off = <String>{}, bring = <String>{};
+    final baseTest = on[0] ? 'true' : 'false';
+    String? darkTest;
+    final emitted = <(Set<String>, String)>[];
+    final overrides = <(String, String)>[];
     for (var i = 1; i < on.length; i++) {
       final g = v.groups[i - 1];
-      if (g.anim || on[i] == on[0]) continue;
-      (on[i] ? bring : off).add(g.key);
+      if (g.anim) continue;
+      final t = on[i] ? 'true' : 'false';
+      if (g.key == 'scheme:dark') {
+        if (t != baseTest) darkTest = t;
+        continue;
+      }
+      final atoms = g.atoms;
+      var effective = g.isDark && darkTest != null ? darkTest : baseTest;
+      for (final (subAtoms, subT) in emitted) {
+        if (subAtoms.length <= atoms.length && subAtoms.every(atoms.contains)) {
+          effective = subT;
+        }
+      }
+      if (effective == t) continue;
+      emitted.add((atoms, t));
+      var effKey = g.key;
+      if (_revealStripKey != null && effKey.startsWith('$_revealStripKey ')) {
+        effKey = effKey.substring(_revealStripKey!.length + 1);
+      }
+      overrides.add((effKey, t));
     }
-    Set<String> simplify(Set<String> keys) {
-      if (keys.length <= 1) return keys;
-      final parts = {for (final k in keys) k: k.split(' ').toSet()};
-      return {
-        for (final k in keys)
-          if (!keys.any((other) => other != k && parts[other]!.length < parts[k]!.length && parts[other]!.every(parts[k]!.contains)))
-            k,
-      };
+    var expr = baseTest;
+    if (darkTest != null && darkTest != baseTest) {
+      expr = _boolIf('context.isDark', darkTest, expr);
     }
-
-    if (on[0]) {
-      final s = simplify(off);
-      return s.isEmpty ? 'true' : s.map((k) => '!context.isOn(${str(_sk(k))})').join(' && ');
+    for (final (k, t) in overrides) {
+      final cond = k == 'scheme:dark' ? 'context.isDark' : 'context.isOn(${str(_sk(k))})';
+      expr = _boolIf(cond, t, expr);
     }
-    final s = simplify(bring);
-    return s.isEmpty ? 'false' : s.map((k) => 'context.isOn(${str(_sk(k))})').join(' || ');
+    return expr;
   }
 
   /// Each element's transitions under each key: the destination style's
@@ -7094,6 +7287,9 @@ class Emitter {
               recordOwnerKey(m[1]!, curOwner, curOwnerName);
             }
             scanMerge(c.item, curOwner, curOwnerName);
+          case ForX f:
+            if (f.data != null) scanMerge(f.data!, curOwner, curOwnerName);
+            scanMerge(f.body, curOwner, curOwnerName);
           default:
         }
       }
@@ -7245,6 +7441,7 @@ class Emitter {
                 pos: [for (final p in c.pos) rewriteMerged(p)],
                 named: {for (final e in c.named.entries) e.key: rewriteMerged(e.value)},
                 ctorConst: c.ctorConst,
+                hostCall: c.hostCall,
               )..why = c.why;
             case Call c when (c.name == 'context.state' || c.name == 'context.stateOf') &&
                 c.pos.length >= 2 &&
@@ -7270,6 +7467,7 @@ class Emitter {
                 pos: [for (final p in c.pos) rewriteMerged(p)],
                 named: {for (final e in c.named.entries) e.key: rewriteMerged(e.value)},
                 ctorConst: c.ctorConst,
+                hostCall: c.hostCall,
               )..why = c.why;
             case MapX m:
               return MapX(m.keys, [for (final i in m.items) rewriteMerged(i)]);
@@ -7289,6 +7487,8 @@ class Emitter {
                 (m) => "context.isOn('${remapMergedKey(m[1]!)}')",
               );
               return Cond(nextTest, rewriteMerged(c.item));
+            case ForX f:
+              return f.withParts(f.data == null ? null : rewriteMerged(f.data!), rewriteMerged(f.body));
             default:
               return x;
           }
@@ -7385,6 +7585,7 @@ class Emitter {
             pos: [for (final p in c.pos) walk(p, owner)],
             named: {for (final e in c.named.entries) e.key: walk(e.value, owner)},
             ctorConst: c.ctorConst,
+            hostCall: c.hostCall,
           )..why = c.why;
         case Call c when c.name == 'context.stateOf' && owner != null && c.pos.length == 3 && c.pos[0] is Lit:
           final holderCode = (c.pos[0] as Lit).code;
@@ -7445,6 +7646,7 @@ class Emitter {
             pos: [for (final p in c.pos) walk(p, owner)],
             named: {for (final e in c.named.entries) e.key: walk(e.value, owner)},
             ctorConst: c.ctorConst,
+            hostCall: c.hostCall,
           )..why = c.why;
         case Call c:
           return Call(
@@ -7452,6 +7654,7 @@ class Emitter {
             pos: [for (final p in c.pos) walk(p, owner)],
             named: {for (final e in c.named.entries) e.key: walk(e.value, owner)},
             ctorConst: c.ctorConst,
+            hostCall: c.hostCall,
           )..why = c.why;
         case MapX m:
           return MapX(m.keys, [for (final i in m.items) walk(i, owner)]);
@@ -7473,6 +7676,8 @@ class Emitter {
                   (m) => "context.isOn('${_motionKey(owner, m[1]!)}')",
                 );
           return Cond(test, walk(c.item, owner));
+        case ForX f:
+          return f.withParts(f.data == null ? null : walk(f.data!, owner), walk(f.body, owner));
         default:
           return x;
       }
@@ -7552,6 +7757,9 @@ class Emitter {
             }
           case Cond c:
             scanMotion(c.item, owner);
+          case ForX f:
+            if (f.data != null) scanMotion(f.data!, owner);
+            scanMotion(f.body, owner);
           default:
         }
       }
@@ -7651,6 +7859,9 @@ class Emitter {
             }
           case Cond c:
             scanLive(c.item);
+          case ForX f:
+            if (f.data != null) scanLive(f.data!);
+            scanLive(f.body);
           default:
         }
       }
@@ -7722,6 +7933,7 @@ class Emitter {
               pos: [for (final p in c.pos) pruneUnmounted(p)],
               named: {for (final e in c.named.entries) e.key: pruneUnmounted(e.value)},
               ctorConst: c.ctorConst,
+              hostCall: c.hostCall,
             )..why = c.why;
           case MapX m:
             return MapX(m.keys, [for (final i in m.items) pruneUnmounted(i)]);
@@ -7737,6 +7949,8 @@ class Emitter {
             return Pick([for (final (s, v) in p.runs) (s, pruneUnmounted(v))], p.tokens);
           case Cond c:
             return Cond(c.test, pruneUnmounted(c.item));
+          case ForX f:
+            return f.withParts(f.data == null ? null : pruneUnmounted(f.data!), pruneUnmounted(f.body));
           default:
             return x;
         }
@@ -7839,6 +8053,9 @@ class Emitter {
           case Cond c:
             addOwnersInCode(c.test);
             scanRefs(c.item);
+          case ForX f:
+            if (f.data != null) scanRefs(f.data!);
+            scanRefs(f.body);
           default:
         }
       }
@@ -7881,6 +8098,9 @@ class Emitter {
             }
           case Cond c:
             dropLocalIds(c.item);
+          case ForX f:
+            if (f.data != null) dropLocalIds(f.data!);
+            dropLocalIds(f.body);
           default:
         }
       }
@@ -7984,6 +8204,7 @@ class Emitter {
                   e.key: pruneOwnScope(e.value, producible, activeToggle: activeToggle),
               },
               ctorConst: c.ctorConst,
+              hostCall: c.hostCall,
             )..why = c.why;
             if (rebuilt.name == 'MouseRegion' &&
                 rebuilt.pos.isEmpty &&
@@ -8013,6 +8234,11 @@ class Emitter {
             );
           case Cond c:
             return Cond(c.test, pruneOwnScope(c.item, producible, activeToggle: activeToggle));
+          case ForX f:
+            return f.withParts(
+              f.data == null ? null : pruneOwnScope(f.data!, producible, activeToggle: activeToggle),
+              pruneOwnScope(f.body, producible, activeToggle: activeToggle),
+            );
           default:
             return x;
         }
@@ -8078,6 +8304,9 @@ class Emitter {
                 }
               }
               go(c.item);
+            case ForX f:
+              if (f.data != null) go(f.data!);
+              go(f.body);
             default:
           }
         }
@@ -8136,6 +8365,9 @@ class Emitter {
               }
             case Cond c:
               go(c.item);
+            case ForX f:
+              if (f.data != null) go(f.data!);
+              go(f.body);
             default:
           }
         }
@@ -8227,6 +8459,7 @@ class Emitter {
               pos: [for (final p in c.pos) cleanLocalOwners(p)],
               named: {for (final e in c.named.entries) e.key: cleanLocalOwners(e.value)},
               ctorConst: c.ctorConst,
+              hostCall: c.hostCall,
             )..why = c.why;
           case MapX m:
             return MapX(m.keys, [for (final i in m.items) cleanLocalOwners(i)]);
@@ -8242,6 +8475,8 @@ class Emitter {
             return Pick([for (final (s, v) in p.runs) (s, cleanLocalOwners(v))], p.tokens);
           case Cond c:
             return Cond(c.test, cleanLocalOwners(c.item));
+          case ForX f:
+            return f.withParts(f.data == null ? null : cleanLocalOwners(f.data!), cleanLocalOwners(f.body));
           default:
             return x;
         }
@@ -8481,6 +8716,9 @@ class Emitter {
                 recordKeyRefs(m[1]!, stack, isRead: true);
               }
               scanSubtreeOwners(c.item, stack);
+            case ForX f:
+              if (f.data != null) scanSubtreeOwners(f.data!, stack);
+              scanSubtreeOwners(f.body, stack);
             default:
           }
         }
@@ -8764,6 +9002,7 @@ class Emitter {
                   pos: [for (final p in c.pos) rewriteSubtree(p, toggleOwner, groupSlotByOwner)],
                   named: {for (final e in c.named.entries) e.key: rewriteSubtree(e.value, toggleOwner, groupSlotByOwner)},
                   ctorConst: c.ctorConst,
+                  hostCall: c.hostCall,
                 )..why = c.why;
               case MapX m:
                 return MapX(m.keys, [for (final i in m.items) rewriteSubtree(i, toggleOwner, groupSlotByOwner)]);
@@ -8788,6 +9027,11 @@ class Emitter {
                       )
                     : c.test;
                 return Cond(nextTest, rewriteSubtree(c.item, toggleOwner, groupSlotByOwner));
+              case ForX f:
+                return f.withParts(
+                  f.data == null ? null : rewriteSubtree(f.data!, toggleOwner, groupSlotByOwner),
+                  rewriteSubtree(f.body, toggleOwner, groupSlotByOwner),
+                );
               default:
                 return x;
             }
@@ -8838,6 +9082,9 @@ class Emitter {
               }
             case Cond c:
               markExtractable(c.item);
+            case ForX f:
+              if (f.data != null) markExtractable(f.data!);
+              markExtractable(f.body);
             default:
           }
         }
@@ -8887,6 +9134,9 @@ class Emitter {
           }
         case Cond c:
           walk(c.item, inside);
+        case ForX f:
+          if (f.data != null) walk(f.data!, inside);
+          walk(f.body, inside);
         default:
       }
     }
@@ -9258,7 +9508,8 @@ class Emitter {
                 _same(_staticBoxDecorationRadius(dec)!, inner.named['borderRadius']!);
             final matchRect = inner.name == 'ClipRect' && _isPlainRectDecoration(dec);
             if (matchRRect || matchRect) {
-              final clip = matchRRect ? const Lit('Clip.antiAlias') : const Lit('Clip.hardEdge');
+              final clip =
+                  inner.named['clipBehavior'] ?? (matchRRect ? const Lit('Clip.antiAlias') : const Lit('Clip.hardEdge'));
               final clipped = peel(inner.named['child']);
               if (clipped is Call && _plainPadding(clipped) != null) {
                 final pad = _plainPadding(clipped)!;
@@ -9693,7 +9944,8 @@ class Emitter {
             _same(_staticBoxDecorationRadius(dec)!, inner.named['borderRadius']!);
         final matchRect = inner.name == 'ClipRect' && _isPlainRectDecoration(dec);
         if (matchRRect || matchRect) {
-          final clip = matchRRect ? const Lit('Clip.antiAlias') : const Lit('Clip.hardEdge');
+          final clip =
+              inner.named['clipBehavior'] ?? (matchRRect ? const Lit('Clip.antiAlias') : const Lit('Clip.hardEdge'));
           return Call(
             'Container',
             named: {
@@ -9993,6 +10245,7 @@ class Emitter {
             pos: [for (final p in c.pos) walk(p, lo, hi, dark)],
             named: named,
             ctorConst: c.ctorConst,
+            hostCall: c.hostCall,
           )..why = c.why;
           final pruned = _pruneIdentity(rebuilt);
           if (pruned is Call) {
@@ -10009,7 +10262,7 @@ class Emitter {
         case MapX m:
           out = MapX(m.keys, [for (final i in m.items) walk(i, lo, hi, dark)]);
         case ListX l:
-          out = ListX([for (final i in l.items) walk(i, lo, hi, dark)]);
+          out = ListX([for (final i in l.items) walk(i, lo, hi, dark)], flexOrder: l.flexOrder);
         case Named nm:
           out = Named(nm.name, walk(nm.inner, lo, hi, dark));
         case Fn f:
@@ -10038,6 +10291,8 @@ class Emitter {
           final narrowed = _narrowWidth(c.test, lo, hi);
           final nextDark = _narrowDark(c.test) ?? dark;
           out = Cond(c.test, walk(c.item, narrowed?.$1 ?? lo, narrowed?.$2 ?? hi, nextDark));
+        case ForX f:
+          out = f.withParts(f.data == null ? null : walk(f.data!, lo, hi, dark), walk(f.body, lo, hi, dark));
         default:
           out = x;
       }
@@ -10528,15 +10783,18 @@ class Emitter {
     _bandStarts = bands;
     _baseBand = bands.lastIndexWhere((b) => b <= page.width);
     final trees = <X>[];
-    for (final (i, from) in bands.indexed) {
-      if (i == _baseBand) {
-        trees.add(_tree!);
-        continue;
-      }
-      final caches = _bandCaches;
-      final record = caches != null && !caches.bands.containsKey(from.toDouble()) ? _BoxCache() : null;
+    final bandEmitters = List<Emitter?>.filled(bands.length, null);
+    final recorded = List<bool>.filled(bands.length, false);
+    final caches = _bandCaches;
+    recorded[_baseBand] = _recordBoxes != null && caches != null;
+    bandEmitters[_baseBand] = this;
+
+    Emitter lowerBand(int i, {required bool fresh, required bool recordBox}) {
+      final isBase = i == _baseBand;
+      final from = bands[i];
+      final record = recordBox && caches != null ? _BoxCache() : null;
       final v = Emitter(
-        pages[from] ?? page.atWidth(from),
+        isBase ? page : (pages[from] ?? page.atWidth(from)),
         tokens,
         options: options,
         svgs: _svgs,
@@ -10549,20 +10807,114 @@ class Emitter {
         labelForIds: _labelForIds,
       )
         .._svgRefCache = _svgRefCache
-        .._reuseBoxes = caches?.bands[from.toDouble()] ?? caches?.bands[page.width]
+        .._reuseBoxes = fresh ? null : (caches?.bands[from.toDouble()] ?? caches?.bands[page.width])
         .._bandCaches = caches
         .._recordBoxes = record
         .._textBase = _textBase
         .._cascadePlan = _cascadePlan
+        .._forceFlexLineIds = _forceFlexLineIds
+        .._forceTracksIds = _forceTracksIds
         .._lowerTree();
       _usesCssBox |= v._usesCssBox;
       _usesPictures |= v._usesPictures;
       usesTabBar |= v.usesTabBar;
       _usesUi |= v._usesUi;
+      _usesStates |= v._usesStates;
       pictureIds.addAll(v.pictureIds);
-      if (record != null) caches!.bands[from.toDouble()] = record;
+      if (record != null) {
+        caches!.bands[isBase ? page.width : from.toDouble()] = record;
+        if (isBase) {
+          _recordBoxes = record;
+          _isFrameRoot = v._isFrameRoot;
+        }
+      }
+      return v;
+    }
+
+    for (final (i, from) in bands.indexed) {
+      if (i == _baseBand) {
+        trees.add(_tree!);
+        continue;
+      }
+      final shouldRecord = caches != null && !caches.bands.containsKey(from.toDouble());
+      recorded[i] = shouldRecord;
+      final v = lowerBand(i, fresh: false, recordBox: shouldRecord);
+      bandEmitters[i] = v;
       trees.add(v._tree!);
     }
+
+    // Band-consistent container lowering: if the same DOM container lowered to
+    // `FlexLine` in one width band and plain `Row`/`Column`/`Wrap`/`Align` in
+    // another (or `Tracks` vs plain `Column`/`IntrinsicHeight`), re-lower only
+    // the bands taking the incompatible plain shortcut so `_mergeAll` emits one
+    // unified widget with responsive properties instead of cloning the subtree.
+    if (!options.referenceOnly) {
+      for (var round = 0; round < 2; round++) {
+        final allFlexLine = <String>{};
+        final allPlainFlex = <String>{};
+        final allTracks = <String>{};
+        final allPlainGrid = <String>{};
+        for (final e in bandEmitters) {
+          if (e == null) continue;
+          allFlexLine.addAll(e._emittedFlexLineIds);
+          allPlainFlex.addAll(e._emittedPlainFlexIds);
+          allTracks.addAll(e._emittedTracksIds);
+          allPlainGrid.addAll(e._emittedPlainGridIds);
+        }
+        final needFlex = allFlexLine.intersection(allPlainFlex)..removeAll(_forceFlexLineIds);
+        final needTracks = allTracks.intersection(allPlainGrid)..removeAll(_forceTracksIds);
+        if (needFlex.isEmpty && needTracks.isEmpty) break;
+        _forceFlexLineIds = {..._forceFlexLineIds, ...needFlex};
+        _forceTracksIds = {..._forceTracksIds, ...needTracks};
+        if (caches != null && recorded.any((r) => r)) {
+          caches.forceFlexLineIds.addAll(needFlex);
+          caches.forceTracksIds.addAll(needTracks);
+        }
+
+        bool needsRelower(Emitter e) =>
+            e._emittedPlainFlexIds.any(_forceFlexLineIds.contains) ||
+            e._emittedPlainGridIds.any(_forceTracksIds.contains);
+
+        final baseNeeds = needsRelower(bandEmitters[_baseBand]!);
+        if (baseNeeds) {
+          final v = lowerBand(_baseBand, fresh: true, recordBox: recorded[_baseBand]);
+          bandEmitters[_baseBand] = v;
+          trees[_baseBand] = v._tree!;
+          stats
+            ..elements = v.stats.elements
+            ..flexLines = v.stats.flexLines
+            ..plainFlex = v.stats.plainFlex
+            ..plainFlows = v.stats.plainFlows
+            ..texts = v.stats.texts
+            ..placeholders = v.stats.placeholders
+            ..positioned = v.stats.positioned
+            ..inlineFlows = v.stats.inlineFlows
+            ..grids = v.stats.grids;
+          stats.gaps
+            ..clear()
+            ..addAll(v.stats.gaps);
+          stats._locations
+            ..clear()
+            ..addAll(v.stats._locations);
+          stats.cssBox
+            ..clear()
+            ..addAll(v.stats.cssBox);
+        }
+        for (var i = 0; i < bands.length; i++) {
+          if (i == _baseBand) continue;
+          if (!baseNeeds && !needsRelower(bandEmitters[i]!)) {
+            bandEmitters[i]!
+              .._forceFlexLineIds = _forceFlexLineIds
+              .._forceTracksIds = _forceTracksIds;
+            continue;
+          }
+          final v = lowerBand(i, fresh: true, recordBox: recorded[i]);
+          bandEmitters[i] = v;
+          trees[i] = v._tree!;
+        }
+      }
+    }
+
     _mergingBands = true;
     try {
       _tree = _mergeAll(trees);
@@ -10603,6 +10955,9 @@ class Emitter {
           }
         case Cond c:
           collect(c.item);
+        case ForX f:
+          if (f.data != null) collect(f.data!);
+          collect(f.body);
         default:
       }
     }
@@ -10656,17 +11011,19 @@ class Emitter {
       }
       final darkBase = darkIdx > 0 ? given[darkIdx] : null;
       final keep = List<bool>.filled(given.length, true);
-      final activeNonDark = <String>{};
+      final activeNonDarkSets = <Set<String>>[];
       var pruned = false;
       for (var i = 1; i < given.length; i++) {
         final g = variants.groups[i - 1];
-        if (g.anim) continue;
-        if (g.isDark) continue;
-        if (given[i] == null || _sameInput(given[i], given.first!)) {
+        if (g.anim || g.isDark) continue;
+        final hasActiveSubset = activeNonDarkSets.any(
+          (s) => s.length < g.atoms.length && s.every(g.atoms.contains),
+        );
+        if (!hasActiveSubset && (given[i] == null || _sameInput(given[i], given.first!))) {
           keep[i] = false;
           pruned = true;
         } else {
-          activeNonDark.addAll(g.atoms);
+          activeNonDarkSets.add(g.atoms);
         }
       }
       if (darkBase != null) {
@@ -10674,13 +11031,23 @@ class Emitter {
           keep[darkIdx] = false;
           pruned = true;
         }
+        final activeDarkSets = <Set<String>>[];
         for (var i = 1; i < given.length; i++) {
           if (i == darkIdx) continue;
           final g = variants.groups[i - 1];
           if (g.anim || !g.isDark) continue;
-          if ((given[i] == null || _sameInput(given[i], darkBase)) && !g.nonDarkAtoms.any(activeNonDark.contains)) {
+          final hasActiveSubset =
+              activeNonDarkSets.any(
+                (s) => s.length <= g.nonDarkAtoms.length && s.every(g.nonDarkAtoms.contains),
+              ) ||
+              activeDarkSets.any(
+                (s) => s.length < g.nonDarkAtoms.length && s.every(g.nonDarkAtoms.contains),
+              );
+          if (!hasActiveSubset && (given[i] == null || _sameInput(given[i], darkBase))) {
             keep[i] = false;
             pruned = true;
+          } else {
+            activeDarkSets.add(g.nonDarkAtoms);
           }
         }
       }
@@ -10726,7 +11093,18 @@ class Emitter {
     final prevStrip = _revealStripKey;
     if (_variants != null && given[0] == null && firstIdx > 0 && !_variants!.groups[firstIdx - 1].anim) {
       final k = _variants!.groups[firstIdx - 1].key;
-      if (!k.contains(' ') && k != 'scheme:dark') _revealStripKey = k;
+      if (!k.contains(' ') && k != 'scheme:dark') {
+        var guaranteed = true;
+        for (var i = firstIdx + 1; i < given.length; i++) {
+          final gi = _variants!.groups[i - 1];
+          if (gi.anim || given[i] == null) continue;
+          if (!gi.atoms.contains(k)) {
+            guaranteed = false;
+            break;
+          }
+        }
+        if (guaranteed) _revealStripKey = k;
+      }
     }
     try {
       return _mergeValuesBody(given, first);
@@ -10864,13 +11242,15 @@ class Emitter {
                 x.name == b.name &&
                 x.pos.length == b.pos.length &&
                 x.ctorConst == b.ctorConst &&
+                (b.name != 'StateOwner' || _same(b.named['id'], x.named['id'])) &&
                 (!(b.name == 'context.state' || b.name == 'context.stateOf') ||
                     (b.pos.isNotEmpty &&
                         b.pos.last is MapX &&
                         x.pos.last is MapX &&
                         (b.name == 'context.state' || (b.pos.length >= 2 && _same(b.pos.first, x.pos.first))) &&
                         _sameStrings((b.pos.last as MapX).keys, (x.pos.last as MapX).keys))),
-          ):
+          ) &&
+          (b.name != 'LineBox' || _canMergeLineBoxes(xs.cast<Call>())):
         final calls = xs.cast<Call>();
         final args = [for (final c in calls) c.named];
         final keys = <String>[];
@@ -10892,6 +11272,7 @@ class Emitter {
           ],
           named: named,
           ctorConst: b.ctorConst,
+          hostCall: b.hostCall || calls.any((c) => c.hostCall),
         )..why = b.why ?? calls.map((c) => c.why).nonNulls.firstOrNull;
       case MapX b when xs.every((x) => x is MapX && _sameStrings(x.keys, b.keys)):
         final maps = xs.cast<MapX>();
@@ -10902,6 +11283,8 @@ class Emitter {
         return _mergeList(xs.cast<ListX>());
       case Fn b when xs.every((x) => x is Fn && x.params == b.params):
         return Fn(b.params, _merge([for (final x in xs) (x as Fn).body]));
+      case ForX b when xs.every((x) => x is ForX && _sameForHeader(x, b)):
+        return b.withParts(b.data, _merge([for (final x in xs) (x as ForX).body]));
       case Then b when xs.every((x) => x is Then && x.suffix == b.suffix):
         return Then(_merge([for (final x in xs) (x as Then).target]), b.suffix);
       default:
@@ -10928,6 +11311,12 @@ class Emitter {
           if (_variants == null) stats.bandForks++;
         }
         if (_variants != null) return _variantLeaf(xs);
+        // When 3+ bands do not all share one outer widget, merge any contiguous
+        // sub-runs that share a mergeable widget family instead of cloning
+        // every band separately (e.g. `Column | Text.rich | Text.rich`).
+        if (xs.length >= 3) {
+          if (_mergePartialBandRuns(xs) case final partial?) return partial;
+        }
         final runs = <(int, X)>[(_bandStarts.first, xs.first)];
         for (var i = 1; i < xs.length; i++) {
           if (!_same(xs[i], runs.last.$2)) runs.add((_bandStarts[i], xs[i]));
@@ -10954,12 +11343,89 @@ class Emitter {
   static String _wrapForAnd(String e) => _hasTopLevelOp(e, ' || ') ? '($e)' : e;
   static String _wrapForOr(String e) => _hasTopLevelOp(e, ' && ') ? '($e)' : e;
 
+  static String _stripOuterParens(String raw) {
+    var s = raw.trim();
+    while (s.startsWith('(') && s.endsWith(')')) {
+      var depth = 0;
+      var wrapsAll = true;
+      for (var i = 0; i < s.length - 1; i++) {
+        final ch = s[i];
+        if (ch == '(') {
+          depth++;
+        } else if (ch == ')') {
+          depth--;
+          if (depth == 0) {
+            wrapsAll = false;
+            break;
+          }
+        }
+      }
+      if (!wrapsAll) break;
+      s = s.substring(1, s.length - 1).trim();
+    }
+    return s;
+  }
+
+  static List<String> _splitTopLevelOp(String s, String op) {
+    final parts = <String>[];
+    var depth = 0;
+    var start = 0;
+    for (var i = 0; i <= s.length - op.length; i++) {
+      final ch = s[i];
+      if (ch == '(') {
+        depth++;
+      } else if (ch == ')') {
+        depth--;
+      } else if (depth == 0 && s.startsWith(op, i)) {
+        parts.add(s.substring(start, i).trim());
+        i += op.length - 1;
+        start = i + 1;
+      }
+    }
+    if (parts.isEmpty) return [s];
+    parts.add(s.substring(start).trim());
+    return parts;
+  }
+
+  static bool _isSimpleBoolAtom(String s) =>
+      !s.startsWith('!(') &&
+      !_hasTopLevelOp(s, ' && ') &&
+      !_hasTopLevelOp(s, ' || ') &&
+      !s.contains(' < ') &&
+      !s.contains(' >= ');
+
   static String _andBool(String a, String b) {
-    final ta = a.trim(), tb = b.trim();
+    final ta = _stripOuterParens(a), tb = _stripOuterParens(b);
     if (ta == 'false' || tb == 'false') return 'false';
     if (ta == 'true') return tb;
     if (tb == 'true') return ta;
     if (ta == tb) return ta;
+    if (_isSimpleBoolAtom(ta) && _isSimpleBoolAtom(tb) && ta == _negAtom(tb)) return 'false';
+    String? simplifyDisjAndAtom(String disjExpr, String atom) {
+      if (!_isSimpleBoolAtom(atom) || !_hasTopLevelOp(disjExpr, ' || ')) return null;
+      final neg = _negAtom(atom);
+      final disj = _splitTopLevelOp(disjExpr, ' || ');
+      final remaining = <String>[];
+      for (final rawD in disj) {
+        final d = _stripOuterParens(rawD);
+        if (d == atom) return atom;
+        final conj = _splitTopLevelOp(d, ' && ').map(_stripOuterParens);
+        if (conj.contains(neg)) continue;
+        remaining.add(d);
+      }
+      if (remaining.isEmpty) return 'false';
+      if (remaining.length < disj.length) {
+        var rem = remaining.first;
+        for (var i = 1; i < remaining.length; i++) {
+          rem = _orBool(rem, remaining[i]);
+        }
+        return _andBool(atom, rem);
+      }
+      return null;
+    }
+
+    if (simplifyDisjAndAtom(ta, tb) case final simplified?) return simplified;
+    if (simplifyDisjAndAtom(tb, ta) case final simplified?) return simplified;
     return '${_wrapForAnd(ta)} && ${_wrapForAnd(tb)}';
   }
 
@@ -11098,6 +11564,50 @@ class Emitter {
       }
     }
     return null;
+  }
+
+  bool _sameForHeader(ForX a, ForX b) =>
+      a.binder == b.binder && a.count == b.count && a.countExpr == b.countExpr && _same(a.data, b.data);
+
+  /// Whether merging [calls] of `LineBox` field-by-field preserves `LineBox`'s
+  /// constructor invariants (`!anywhere || !keepWords` and
+  /// `lineHeight == null || height == null`) even when independent state
+  /// variants are active simultaneously.
+  bool _canMergeLineBoxes(List<Call> calls) {
+    if (_variants == null) return true;
+    final base = calls[_baseIndex];
+    final sameKwAw = calls.every(
+      (c) => _same(c.named['keepWords'], base.named['keepWords']) && _same(c.named['anywhere'], base.named['anywhere']),
+    );
+    if (!sameKwAw) {
+      var hasAnywhere = false;
+      var hasKeepWords = false;
+      for (final c in calls) {
+        final aw = c.named['anywhere'];
+        if (aw != null && (aw is! Lit || aw.code != 'false')) hasAnywhere = true;
+        final kw = c.named['keepWords'];
+        if (kw == null || kw is! Lit || kw.code != 'false') hasKeepWords = true;
+      }
+      if (hasAnywhere && hasKeepWords) return false;
+    }
+    final sameLh = calls.every(
+      (c) => _same(c.named['lineHeight'], base.named['lineHeight']) && _same(c.named['height'], base.named['height']),
+    );
+    if (!sameLh) {
+      var hasLineH = false;
+      var hasRatioH = false;
+      for (final c in calls) {
+        if (c.named['lineHeight'] != null) hasLineH = true;
+        if (c.named['height'] != null) hasRatioH = true;
+      }
+      if (hasLineH && hasRatioH) return false;
+    }
+    return true;
+  }
+
+  static bool _isUnconditionalClip(Call w) {
+    final cb = w.named['clipBehavior'];
+    return cb == null || (cb is Lit && cb.code != 'Clip.none' && cb.code != '.none');
   }
 
   static bool _sameStrings(List<String> a, List<String> b) {
@@ -11270,6 +11780,7 @@ class Emitter {
     'SnappedBackground': ('decoration', 'BoxDecoration()'),
     'ColoredBox': ('color', 'Color(0x00000000)'),
     'ColorFiltered': ('colorFilter', 'ColorFilter.mode(Color(0x00000000), BlendMode.dst)'),
+    'ClipRect': ('clipBehavior', 'Clip.none'),
   };
 
   /// Paint wrappers with a value at which they paint nothing, for uses of
@@ -11297,22 +11808,163 @@ class Emitter {
     return cur is Call && _parentDataWidgets.contains(cur.name);
   }
 
+  static bool _containsCallNamed(X root, String name) {
+    var found = false;
+    final seen = Set<X>.identity();
+    void walk(X x) {
+      if (found || !seen.add(x)) return;
+      switch (x) {
+        case Call c when c.name == name:
+          found = true;
+        case Call c:
+          c.pos.forEach(walk);
+          c.named.values.forEach(walk);
+        case Ref r:
+          walk(r.body);
+        case ListX l:
+          l.items.forEach(walk);
+        case Named nm:
+          walk(nm.inner);
+        case Fn f:
+          walk(f.body);
+        case Then t:
+          walk(t.target);
+        case Pick p:
+          for (final (_, v) in p.runs) {
+            walk(v);
+          }
+        case Cond c:
+          walk(c.item);
+        case ForX f:
+          if (f.data != null) walk(f.data!);
+          walk(f.body);
+        case RecordX r:
+          for (final (_, v) in r.fields) {
+            walk(v);
+          }
+        default:
+      }
+    }
+
+    walk(root);
+    return found;
+  }
+
+  /// Merges contiguous merge-compatible sub-runs inside a 3+ band `Pick` when
+  /// full-list merging failed because another band genuinely switched widgets
+  /// (e.g. `Column | Text.rich | Text.rich` merges the two `Text.rich` bands).
+  X? _mergePartialBandRuns(List<X> xs) {
+    String? mergeKey(X x) => switch (x) {
+      Call c when c.pos.isEmpty && (c.name == 'Row' || c.name == 'Column' || c.name == 'Flex') =>
+        'Flex:${c.ctorConst}',
+      Call c when c.pos.isEmpty && (c.name == 'ClipRRect' || c.name == 'ClipRect') && !c.named.containsKey('clipper') =>
+        'Clip:${c.ctorConst}',
+      Call c
+          when c.pos.isEmpty &&
+              _paintWrapperNames.contains(c.name) &&
+              !(c.name == 'DecoratedBox' && c.named.containsKey('position')) =>
+        'Paint:${c.ctorConst}',
+      Call c when c.name == 'StateOwner' =>
+        c.named['id'] == null
+            ? 'StateOwner:null:${c.ctorConst}'
+            : (c.named['id'] is Lit ? 'StateOwner:${(c.named['id']! as Lit).code}:${c.ctorConst}' : null),
+      Call c when c.name == 'context.state' || c.name == 'context.stateOf' => null,
+      Call c => 'Call:${c.name}:${c.pos.length}:${c.ctorConst}',
+      Ref r when r.id.isNotEmpty => 'Ref:${r.id}',
+      Named nm => 'Named:${nm.name}',
+      ListX l when l is! MapX => 'List',
+      _ => null,
+    };
+
+    final slices = <(int, int)>[];
+    var i = 0;
+    while (i < xs.length) {
+      final k = mergeKey(xs[i]);
+      var j = i;
+      if (k != null) {
+        while (j + 1 < xs.length && mergeKey(xs[j + 1]) == k) {
+          j++;
+        }
+      }
+      slices.add((i, j));
+      i = j + 1;
+    }
+    if (slices.length <= 1 || slices.every((s) => s.$1 == s.$2)) return null;
+
+    final origBandStarts = _bandStarts;
+    final origBaseBand = _baseBand;
+    final origMergingBands = _mergingBands;
+    final runs = <(int, X)>[];
+    for (final (lo, hi) in slices) {
+      final X val;
+      if (lo == hi) {
+        val = xs[lo];
+      } else {
+        _bandStarts = origBandStarts.sublist(lo, hi + 1);
+        _baseBand = (origBaseBand >= lo && origBaseBand <= hi) ? origBaseBand - lo : 0;
+        _mergingBands = false;
+        try {
+          val = _mergeValues(xs.sublist(lo, hi + 1));
+        } finally {
+          _bandStarts = origBandStarts;
+          _baseBand = origBaseBand;
+          _mergingBands = origMergingBands;
+        }
+      }
+      if (runs.isEmpty || !_same(val, runs.last.$2)) {
+        runs.add((origBandStarts[lo], val));
+      }
+    }
+    return runs.length == 1 ? runs.single.$2 : Pick(runs, tokens);
+  }
+
   /// [xs] with a wrapper that some of them have round the others too, at
   /// its neutral value ([_neutralWrappers]); null where none fits.
   List<X>? _neutralWrap(List<X> xs) {
     // ParentDataWidgets must remain direct children of their Flex/Stack/Tracks
     // parent; never wrap them inside a neutral paint/transform wrapper.
     if (xs.any(_isParentDataWidget)) return null;
+    bool isExtraNeutral(String name) => name == 'SizedBox' || name == 'LineBox' || name == 'StickyBlock';
     // The neutral wrappers [x] starts with, outermost first.
     List<String> chain(X x) {
       final names = <String>[];
       while (x is Call &&
-          (_neutralWrappers.containsKey(x.name) || x.name == 'SizedBox') &&
+          (_neutralWrappers.containsKey(x.name) || isExtraNeutral(x.name)) &&
           x.named['child'] != null) {
         names.add(x.name);
         x = x.named['child']!;
       }
       return names;
+    }
+
+    X peelNeutral(X node) {
+      var cur = node;
+      while (true) {
+        if (cur is Ref && cur.paintBoundary) {
+          cur = cur.body;
+          continue;
+        }
+        if (cur is Call &&
+            cur.pos.isEmpty &&
+            (_neutralWrappers.containsKey(cur.name) || isExtraNeutral(cur.name)) &&
+            cur.named['child'] != null) {
+          cur = cur.named['child']!;
+          continue;
+        }
+        return cur;
+      }
+    }
+
+    bool childAligns(Call wrapper) {
+      final xCore = peelNeutral(wrapper.named['child']!);
+      final xIds = _outerIds(xCore);
+      return xs.any((y) {
+        if (y is Call && y.name == wrapper.name) return false;
+        final yCore = peelNeutral(y);
+        if (xCore is Call && yCore is Call && xCore.name == yCore.name) return true;
+        if (xIds.isNotEmpty && _outerIds(yCore).any(xIds.contains)) return true;
+        return false;
+      });
     }
 
     final chains = [for (final x in xs) chain(x)];
@@ -11325,8 +11977,10 @@ class Emitter {
         final isPaint = _paintWrapperNames.contains(x.name);
         if (isPaint != wantPaint) continue;
         final isSized = x.name == 'SizedBox';
+        final isLineBox = x.name == 'LineBox';
+        final isStickyBlock = x.name == 'StickyBlock';
         final n = _neutralWrappers[x.name];
-        if (n == null && !isSized) continue;
+        if (n == null && !isSized && !isLineBox && !isStickyBlock) continue;
         if (xs.every((y) => y is Call && y.name == x.name)) return null;
         // Only where the others lack it altogether: one that has it further in
         // has other wrappers round it first, which go round this one.
@@ -11385,34 +12039,58 @@ class Emitter {
           neutralArgs['constraints'] = Call('BoxConstraints');
         } else if (isSized) {
           if (x.named.keys.any((k) => k != 'width' && k != 'height' && k != 'child' && k != 'key')) continue;
-          X peelNeutral(X node) {
-            var cur = node;
-            while (true) {
-              if (cur is Ref && cur.paintBoundary) {
-                cur = cur.body;
-                continue;
+          if (!childAligns(x)) continue;
+        } else if (isLineBox) {
+          const allowed = {'keepWords', 'anywhere', 'lineHeight', 'height', 'ascent', 'child', 'key'};
+          if (x.named.keys.any((k) => !allowed.contains(k))) continue;
+          var hasLineH = false;
+          var hasRatioH = false;
+          var hasAnywhere = false;
+          var hasKeepWords = false;
+          var invalidOther = false;
+          for (final y in xs) {
+            if (y is Call && y.name == 'LineBox') {
+              if (y.named.keys.any((k) => !allowed.contains(k))) {
+                invalidOther = true;
+                break;
               }
-              if (cur is Call &&
-                  cur.pos.isEmpty &&
-                  (_neutralWrappers.containsKey(cur.name) || cur.name == 'SizedBox') &&
-                  cur.named['child'] != null) {
-                cur = cur.named['child']!;
-                continue;
+              if (y.named['lineHeight'] != null) hasLineH = true;
+              if (y.named['height'] != null) hasRatioH = true;
+              final aw = y.named['anywhere'];
+              if (aw != null && (aw is! Lit || aw.code != 'false')) hasAnywhere = true;
+              final kw = y.named['keepWords'];
+              if (kw == null || kw is! Lit || kw.code != 'false') hasKeepWords = true;
+            } else {
+              var direct = y;
+              while (direct is Ref && direct.paintBoundary) {
+                direct = direct.body;
               }
-              return cur;
+              if (direct is! Call || (direct.name != 'Text' && direct.name != 'Text.rich' && direct.name != 'RichText')) {
+                invalidOther = true;
+                break;
+              }
+              if (direct.named['softWrap'] is Lit && (direct.named['softWrap']! as Lit).code == 'false') {
+                invalidOther = true;
+                break;
+              }
+              final ov = direct.named['overflow'];
+              if (ov != null &&
+                  direct.named['maxLines'] == null &&
+                  (ov is! Lit || (ov.code != 'TextOverflow.visible' && ov.code != '.visible'))) {
+                invalidOther = true;
+                break;
+              }
             }
           }
-
-          final xCore = peelNeutral(x.named['child']!);
-          final xIds = _outerIds(xCore);
-          final aligns = xs.any((y) {
-            if (y is Call && y.name == 'SizedBox') return false;
-            final yCore = peelNeutral(y);
-            if (xCore is Call && yCore is Call && xCore.name == yCore.name) return true;
-            if (xIds.isNotEmpty && _outerIds(yCore).any(xIds.contains)) return true;
-            return false;
-          });
-          if (!aligns) continue;
+          if (invalidOther || (hasLineH && hasRatioH) || (_variants != null && hasAnywhere && hasKeepWords) || !childAligns(x)) {
+            continue;
+          }
+          neutralArgs['keepWords'] = const Lit('false');
+        } else if (isStickyBlock) {
+          if (x.named.keys.any((k) => k != 'inset' && k != 'child' && k != 'key')) continue;
+          if (xs.any((y) => !(y is Call && y.name == 'StickyBlock') && _containsCallNamed(y, 'Sticky'))) continue;
+          if (!childAligns(x)) continue;
+          if (x.named['inset'] case final ins?) neutralArgs['inset'] = ins;
         } else {
           if (x.named.keys.any((k) => k != n!.$1 && k != 'child' && k != 'key')) continue;
           neutralArgs[n!.$1] = Lit(n.$2);
@@ -11475,6 +12153,8 @@ class Emitter {
           res = out;
         case Cond c:
           res = scanRefs(c.item);
+        case ForX f:
+          res = [if (f.data != null) ...scanRefs(f.data!), ...scanRefs(f.body)];
         default:
           res = const [];
       }
@@ -11541,6 +12221,7 @@ class Emitter {
     Then t => _outerIds(t.target),
     Pick p => {...p.runs.expand((r) => _outerIds(r.$2))},
     Cond c => _outerIds(c.item),
+    ForX f => {if (f.data != null) ..._outerIds(f.data!), ..._outerIds(f.body)},
     _ => const {},
   };
 
@@ -11549,26 +12230,641 @@ class Emitter {
     Call c => c.pos.any(_holdsElement) || c.named.values.any(_holdsElement),
     ListX l => l.items.any(_holdsElement),
     Named nm => _holdsElement(nm.inner),
+    ForX f => (f.data != null && _holdsElement(f.data!)) || _holdsElement(f.body),
     _ => false,
   };
 
   /// A list's items matched across the bands by element id (else by kind
   /// and place), each merged; one missing over some bands is an \`if\`.
   X _mergeList(List<ListX> ls) {
+    String forPrefix(X x) {
+      var cur = x;
+      while (cur is Cond) {
+        cur = cur.item;
+      }
+      if (cur is! ForX) return '';
+      final dataKey = cur.data == null ? '' : (_sameIds != null ? '${_sameId(cur.data!)}' : cur.data!.render(false));
+      return 'for:${cur.binder}:${cur.count ?? ''}:${cur.countExpr ?? ''}:$dataKey:';
+    }
+
+    String baseItemKey(X x, Map<String, int> seen) {
+      final fp = forPrefix(x);
+      final id = _idOf(x);
+      if (id != null) return '$fp$id';
+      final kind = x is Call ? x.name : x.runtimeType.toString();
+      final n = seen['$fp#$kind'] = (seen['$fp#$kind'] ?? 0) + 1;
+      return '$fp#$kind#$n';
+    }
+
+    // When every input list carries CSS `(order, docIndex)` metadata from a
+    // flex/grid container whose children reorder across states, merge directly
+    // by `(order, docIndex, baseKey)` buckets sorted in `(order ASC, doc ASC)`.
+    // For each source item appearing across multiple `order` buckets under
+    // `_variants`, compute a single mutually exclusive cascade over its order
+    // profiles so independent states (e.g. `:active` + `:focus`) never render
+    // duplicate copies of one item, while keeping distinct items independent.
+    if (ls.every((l) => l.flexOrder != null && l.flexOrder!.length == l.items.length)) {
+      const keyableWidgets = <String>{
+        'FlexCell',
+        'TrackCell',
+        'Expanded',
+        'Flexible',
+        'Positioned',
+        'Align',
+        'Center',
+        'Container',
+        'ColoredBox',
+        'DecoratedBox',
+        'Padding',
+        'SizedBox',
+        'ConstrainedBox',
+        'FractionallySizedBox',
+        'IntrinsicWidth',
+        'IntrinsicHeight',
+        'Opacity',
+        'Transform',
+        'ClipRect',
+        'ClipRRect',
+        'ClipPath',
+        'ClipOval',
+        'Focus',
+        'Listener',
+        'MouseRegion',
+        'GestureDetector',
+        'Semantics',
+        'DefaultTextStyle',
+        'Text',
+        'RichText',
+        'Row',
+        'Column',
+        'Flex',
+        'Wrap',
+        'Stack',
+        'FlexLine',
+        'Tracks',
+        'StickyBlock',
+        'LineBox',
+        'KeyedSubtree',
+      };
+
+      X attachKeyToWidget(X w, Call keyExpr) {
+        if (w case final Pick p) {
+          return Pick([for (final (bp, v) in p.runs) (bp, attachKeyToWidget(v, keyExpr))], p.tokens);
+        }
+        if (w is Call && keyableWidgets.contains(w.name)) {
+          if (w.named.containsKey('key')) return w;
+          return Call(
+            w.name,
+            pos: w.pos,
+            named: {'key': keyExpr, ...w.named},
+            ctorConst: w.ctorConst,
+            hostCall: w.hostCall,
+          )
+            ..why = w.why
+            ..sourceNode = w.sourceNode;
+        }
+        if (w is Call && w.named.containsKey('key')) return w;
+        if (_isParentDataWidget(w)) return w;
+        return Call('KeyedSubtree', named: {'key': keyExpr, 'child': w}, ctorConst: true);
+      }
+
+      X attachSiblingKey(X x, int doc) {
+        if (x case final Cond c) {
+          return Cond(c.test, attachSiblingKey(c.item, doc));
+        }
+        if (x case final ForX f) {
+          if (f.countExpr == null && f.count == null) return f;
+          final binder = f.countExpr != null ? f.binder : 'i';
+          final keyExpr = Call('ValueKey', pos: [Lit("('k$doc', $binder)", k: false, hostExpr: true)], ctorConst: true);
+          return f.withParts(f.data, attachKeyToWidget(f.body, keyExpr));
+        }
+        final keyExpr = Call('ValueKey', pos: [Lit("'k$doc'")], ctorConst: true);
+        return attachKeyToWidget(x, keyExpr);
+      }
+
+      final keyMeta = <String, (int, int, int, String, bool)>{};
+      List<(String, X)> ordKeyList(ListX l, {bool record = false}) {
+        final seen = <String, int>{};
+        final occs = <String, int>{};
+        final fo = l.flexOrder!;
+        return [
+          for (var j = 0; j < l.items.length; j++)
+            () {
+              final x = l.items[j];
+              final (ord, doc) = fo[j];
+              final hasId = _idOf(x) != null;
+              final bk = baseItemKey(x, seen);
+              final raw = '$bk@ord:$ord:$doc';
+              final occ = occs[raw] = (occs[raw] ?? 0) + 1;
+              final key = occ == 1 ? raw : '$raw#$occ';
+              if (record) keyMeta[key] = (ord, doc, occ, bk, hasId);
+              return (key, x);
+            }(),
+        ];
+      }
+
+      final holders = <String, Set<String>>{};
+      for (final l in ls) {
+        for (final (key, x) in ordKeyList(l)) {
+          for (final id in _outerIds(x)) {
+            (holders[id] ??= {}).add(key);
+          }
+        }
+      }
+      final across = {
+        for (final MapEntry(:key, :value) in holders.entries)
+          if (value.length > 1) key,
+      };
+      if (across.isNotEmpty) ls = _hoist(ls, only: across).cast<ListX>();
+      final ordKeyed = [for (final l in ls) ordKeyList(l, record: true)];
+      final ordByKey = [
+        for (final list in ordKeyed) {for (final e in list.reversed) e.$1: e.$2},
+      ];
+      final sortedKeys = keyMeta.keys.toList()
+        ..sort((a, b) {
+          final ma = keyMeta[a]!;
+          final mb = keyMeta[b]!;
+          final c1 = ma.$1.compareTo(mb.$1);
+          if (c1 != 0) return c1;
+          final c2 = ma.$2.compareTo(mb.$2);
+          if (c2 != 0) return c2;
+          final c3 = ma.$3.compareTo(mb.$3);
+          return c3 != 0 ? c3 : a.compareTo(b);
+        });
+
+      final bucketsByItem = <String, List<String>>{};
+      final itemOfKey = <String, String>{};
+      final itemKeySlot = <String, int>{};
+      for (final k in sortedKeys) {
+        final m = keyMeta[k]!;
+        final occSuffix = m.$3 == 1 ? '' : '#${m.$3}';
+        final itemId = m.$5 ? '${m.$4}$occSuffix' : '${m.$4}@${m.$2}$occSuffix';
+        itemOfKey[k] = itemId;
+        itemKeySlot.putIfAbsent(itemId, () => itemKeySlot.length);
+        (bucketsByItem[itemId] ??= <String>[]).add(k);
+      }
+      final anyReorderingItem = bucketsByItem.values.any((b) => b.length > 1);
+      final bucketGuard = <String, String>{};
+      final hoverReorderedItems = <String>{};
+
+      final bpVal = <String, int>{
+        for (final b in _bandStarts)
+          if (b > 0) tokens.breakpoint(b): b,
+      };
+
+      bool? evalBandTest(String raw, int w) {
+        var s = raw.trim();
+        while (s.startsWith('(') && s.endsWith(')')) {
+          var depth = 0;
+          var wrapsAll = true;
+          for (var i = 0; i < s.length - 1; i++) {
+            final ch = s[i];
+            if (ch == '(') depth++;
+            if (ch == ')') {
+              depth--;
+              if (depth == 0) {
+                wrapsAll = false;
+                break;
+              }
+            }
+          }
+          if (!wrapsAll) break;
+          s = s.substring(1, s.length - 1).trim();
+        }
+        if (s == 'true') return true;
+        if (s == 'false') return false;
+        List<String> splitTop(String input, String op) {
+          final parts = <String>[];
+          var depth = 0;
+          var start = 0;
+          for (var i = 0; i <= input.length - op.length; i++) {
+            final ch = input[i];
+            if (ch == '(') {
+              depth++;
+            } else if (ch == ')') {
+              depth--;
+            } else if (depth == 0 && input.startsWith(op, i)) {
+              parts.add(input.substring(start, i));
+              i += op.length - 1;
+              start = i + 1;
+            }
+          }
+          if (parts.isEmpty) return const [];
+          parts.add(input.substring(start));
+          return parts;
+        }
+
+        final orParts = splitTop(s, ' || ');
+        if (orParts.isNotEmpty) {
+          var anyTrue = false;
+          for (final p in orParts) {
+            final v = evalBandTest(p, w);
+            if (v == null) return null;
+            if (v) anyTrue = true;
+          }
+          return anyTrue;
+        }
+        final andParts = splitTop(s, ' && ');
+        if (andParts.isNotEmpty) {
+          for (final p in andParts) {
+            final v = evalBandTest(p, w);
+            if (v == null) return null;
+            if (!v) return false;
+          }
+          return true;
+        }
+        const vp = viewportWidth;
+        if (s.startsWith('$vp >= ')) {
+          final rhs = s.substring('$vp >= '.length).trim();
+          final bp = bpVal[rhs] ?? int.tryParse(rhs);
+          return bp == null ? null : w >= bp;
+        }
+        if (s.startsWith('$vp < ')) {
+          final rhs = s.substring('$vp < '.length).trim();
+          final bp = bpVal[rhs] ?? int.tryParse(rhs);
+          return bp == null ? null : w < bp;
+        }
+        return null;
+      }
+
+      if (_variants != null) {
+        final v = _variants!;
+        bool sameProfile(List<String> a, List<String> b) {
+          if (a.length != b.length) return false;
+          for (var i = 0; i < a.length; i++) {
+            if (a[i] != b[i]) return false;
+          }
+          return true;
+        }
+
+        String stripRevealKey(String key) {
+          if (_revealStripKey != null && key.startsWith('$_revealStripKey ')) {
+            return key.substring(_revealStripKey!.length + 1);
+          }
+          return key;
+        }
+
+        String stateCond(String k) => k == 'scheme:dark' ? 'context.isDark' : 'context.isOn(${str(_sk(k))})';
+
+        for (final entry in bucketsByItem.entries) {
+          final itemId = entry.key;
+          final buckets = entry.value;
+          if (buckets.length <= 1) continue;
+
+          // Separate independent item visibility (`display: none` vs present)
+          // from `order` bucket selection per width band so an order-only
+          // state (e.g. `:active { order: 1 }`) never clobbers an independent
+          // visibility state (e.g. `:hover { display: none }`), while explicit
+          // compound overrides (e.g. `:hover:active { display: block }`) win
+          // via standard subset precedence.
+          final bandGuards = <List<String>>[];
+          var bandFactoredOk = true;
+          final bandHoverReordered = <String>{};
+          for (final w in _bandStarts) {
+            final vis = <bool>[];
+            final ordBucket = <int?>[];
+            for (var i = 0; i < ls.length; i++) {
+              int? hitBucket;
+              for (var b = 0; b < buckets.length; b++) {
+                final x = ordByKey[i][buckets[b]];
+                if (x == null) continue;
+                final activeAtW = x is Cond ? evalBandTest(x.test, w) : true;
+                if (activeAtW == null) {
+                  bandFactoredOk = false;
+                  break;
+                }
+                if (activeAtW) {
+                  if (hitBucket != null) {
+                    bandFactoredOk = false;
+                    break;
+                  }
+                  hitBucket = b;
+                }
+              }
+              if (!bandFactoredOk) break;
+              vis.add(hitBucket != null);
+              ordBucket.add(hitBucket);
+            }
+            if (!bandFactoredOk) break;
+
+            // 1. Visibility cascade for this band.
+            final baseVis = vis[0];
+            bool? darkVis;
+            final emittedVis = <(Set<String>, bool)>[];
+            final visOverrides = <(String, bool)>[];
+            for (var i = 1; i < vis.length; i++) {
+              final g = v.groups[i - 1];
+              if (g.anim) continue;
+              final cur = vis[i];
+              if (g.key == 'scheme:dark') {
+                if (cur != baseVis) darkVis = cur;
+                continue;
+              }
+              final atoms = g.atoms;
+              var effective = g.isDark && darkVis != null ? darkVis : baseVis;
+              for (final (subAtoms, subVal) in emittedVis) {
+                if (subAtoms.length <= atoms.length && subAtoms.every(atoms.contains)) {
+                  effective = subVal;
+                }
+              }
+              if (cur == effective) continue;
+              emittedVis.add((atoms, cur));
+              visOverrides.add((stripRevealKey(g.key), cur));
+            }
+            var visExpr = baseVis ? 'true' : 'false';
+            if (darkVis != null && darkVis != baseVis) {
+              visExpr = _boolIf('context.isDark', darkVis ? 'true' : 'false', visExpr);
+            }
+            for (final (k, val) in visOverrides) {
+              visExpr = _boolIf(stateCond(k), val ? 'true' : 'false', visExpr);
+            }
+
+            if (visExpr == 'false') {
+              bandGuards.add(List<String>.filled(buckets.length, 'false'));
+              continue;
+            }
+
+            // 2. Order-bucket cascade for this band (ignoring absent variants
+            //    so `display: none` never acts as an `order` override).
+            final firstVisOrd = ordBucket.firstWhere((o) => o != null)!;
+            final baseOrd = ordBucket[0] ?? firstVisOrd;
+            int? darkOrd;
+            final emittedOrd = <(Set<String>, int)>[];
+            final ordOverrides = <(String, int)>[];
+            for (var i = 1; i < ordBucket.length; i++) {
+              final g = v.groups[i - 1];
+              if (g.anim) continue;
+              final cur = ordBucket[i];
+              if (cur == null) continue;
+              if (g.key == 'scheme:dark') {
+                if (cur != baseOrd) darkOrd = cur;
+                continue;
+              }
+              final atoms = g.atoms;
+              var effective = g.isDark && darkOrd != null ? darkOrd : baseOrd;
+              for (final (subAtoms, subOrd) in emittedOrd) {
+                if (subAtoms.length <= atoms.length && subAtoms.every(atoms.contains)) {
+                  effective = subOrd;
+                }
+              }
+              if (cur == effective) continue;
+              emittedOrd.add((atoms, cur));
+              if (atoms.any((a) => a.endsWith(':hover'))) {
+                bandHoverReordered.add(itemId);
+              }
+              ordOverrides.add((stripRevealKey(g.key), cur));
+            }
+
+            bandGuards.add([
+              for (var b = 0; b < buckets.length; b++)
+                () {
+                  var ordExpr = baseOrd == b ? 'true' : 'false';
+                  if (darkOrd != null && (darkOrd == b) != (baseOrd == b)) {
+                    ordExpr = _boolIf('context.isDark', darkOrd == b ? 'true' : 'false', ordExpr);
+                  }
+                  for (final (k, targetB) in ordOverrides) {
+                    ordExpr = _boolIf(stateCond(k), targetB == b ? 'true' : 'false', ordExpr);
+                  }
+                  return _andBool(visExpr, ordExpr);
+                }(),
+            ]);
+          }
+
+          if (bandFactoredOk) {
+            hoverReorderedItems.addAll(bandHoverReordered);
+            for (var b = 0; b < buckets.length; b++) {
+              final byExpr = <String, List<bool>>{};
+              for (var bi = 0; bi < _bandStarts.length; bi++) {
+                final gExpr = bandGuards[bi][b];
+                if (gExpr == 'false') continue;
+                (byExpr[gExpr] ??= List<bool>.filled(_bandStarts.length, false))[bi] = true;
+              }
+              var combined = 'false';
+              for (final MapEntry(key: gExpr, value: mask) in byExpr.entries) {
+                combined = _orBool(combined, _andBool(_test(mask), gExpr));
+              }
+              bucketGuard[buckets[b]] = combined;
+            }
+            continue;
+          }
+
+          // Fallback when an unparseable `Cond.test` prevents per-band factoring.
+          final profiles = <List<String>>[
+            for (var i = 0; i < ls.length; i++)
+              [
+                for (final bk in buckets)
+                  switch (ordByKey[i][bk]) {
+                    null => 'false',
+                    final Cond c => c.test,
+                    _ => 'true',
+                  },
+              ],
+          ];
+          final baseProf = profiles[0];
+          List<String>? darkProf;
+          final emitted = <(Set<String>, List<String>)>[];
+          final overrides = <(String, List<String>)>[];
+          for (var i = 1; i < profiles.length; i++) {
+            final g = v.groups[i - 1];
+            if (g.anim) continue;
+            final p = profiles[i];
+            if (g.key == 'scheme:dark') {
+              if (!sameProfile(p, baseProf)) darkProf = p;
+              continue;
+            }
+            final atoms = g.atoms;
+            var effective = g.isDark && darkProf != null ? darkProf : baseProf;
+            for (final (subAtoms, subProf) in emitted) {
+              if (subAtoms.length <= atoms.length && subAtoms.every(atoms.contains)) {
+                effective = subProf;
+              }
+            }
+            if (sameProfile(p, effective)) continue;
+            emitted.add((atoms, p));
+            if (atoms.any((a) => a.endsWith(':hover'))) {
+              hoverReorderedItems.add(itemId);
+            }
+            overrides.add((stripRevealKey(g.key), p));
+          }
+          for (var b = 0; b < buckets.length; b++) {
+            var expr = baseProf[b];
+            if (darkProf != null && darkProf[b] != baseProf[b]) {
+              expr = _boolIf('context.isDark', darkProf[b], expr);
+            }
+            for (final (k, p) in overrides) {
+              expr = _boolIf(stateCond(k), p[b], expr);
+            }
+            bucketGuard[buckets[b]] = expr;
+          }
+        }
+      }
+
+      // For each reordering logical item under `_variants`, assemble its
+      // layout widget across ALL variants (regardless of which `order` bucket
+      // each variant placed it in) so independent layout overrides such as
+      // `:hover { width: 150px }` are preserved when `:active` or `:focus`
+      // moves the item to another `order` position.
+      final itemValsByItem = <String, List<X?>?>{};
+      if (_variants != null) {
+        for (final entry in bucketsByItem.entries) {
+          final buckets = entry.value;
+          if (buckets.length <= 1) continue;
+          final vals = <X?>[];
+          var usable = true;
+          for (var i = 0; i < ls.length; i++) {
+            final byK = ordByKey[i];
+            final hits = <X>[
+              for (final bk in buckets)
+                if (byK[bk] case final x?) x,
+            ];
+            if (hits.isEmpty) {
+              vals.add(null);
+            } else if (hits.length == 1) {
+              final x = hits.single;
+              vals.add(x is Cond ? x.item : x);
+            } else if (_bandStarts.length > 1) {
+              final perBand = <X?>[];
+              var ok = true;
+              for (final s in _bandStarts) {
+                X? match;
+                for (final h in hits) {
+                  if (h is Cond) {
+                    final v = evalBandTest(h.test, s);
+                    if (v == null) {
+                      ok = false;
+                      break;
+                    }
+                    if (v) {
+                      match = h.item;
+                      break;
+                    }
+                  } else {
+                    match = h;
+                    break;
+                  }
+                }
+                if (!ok) break;
+                perBand.add(match);
+              }
+              if (ok && perBand.any((x) => x != null)) {
+                final savedVariants = _variants;
+                _variants = null;
+                try {
+                  vals.add(_merge(perBand));
+                } finally {
+                  _variants = savedVariants;
+                }
+              } else {
+                usable = false;
+                break;
+              }
+            } else {
+              usable = false;
+              break;
+            }
+          }
+          if (usable && vals.any((x) => x != null)) {
+            itemValsByItem[entry.key] = vals;
+          }
+        }
+      }
+
+      final outItems = <X>[];
+      final outOrders = <(int, int)>[];
+      for (final k in sortedKeys) {
+        final m = keyMeta[k]!;
+        final itemId = itemOfKey[k]!;
+        final keySlot = itemKeySlot[itemId]!;
+        final shouldKey =
+            _variants != null &&
+            anyReorderingItem &&
+            !hoverReorderedItems.contains(itemId) &&
+            (hoverReorderedItems.isEmpty || bucketsByItem[itemId]!.length > 1);
+        if (bucketGuard.containsKey(k)) {
+          final guard = bucketGuard[k]!;
+          if (guard == 'false') continue;
+          final innerVals =
+              itemValsByItem[itemId] ??
+              [
+                for (final byK in ordByKey)
+                  switch (byK[k]) {
+                    null => null,
+                    final Cond c => c.item,
+                    final x => x,
+                  },
+              ];
+          var merged = _merge(innerVals);
+          if (shouldKey) merged = attachSiblingKey(merged, keySlot);
+          if (guard == 'true') {
+            outItems.add(merged);
+          } else if (merged case final Cond inner) {
+            outItems.add(Cond(_andBool(guard, inner.test), inner.item));
+          } else {
+            outItems.add(Cond(guard, merged));
+          }
+          outOrders.add((m.$1, m.$2));
+          continue;
+        }
+        final vals = [for (final byK in ordByKey) byK[k]];
+        var merged = _merge(vals);
+        if (shouldKey) merged = attachSiblingKey(merged, keySlot);
+        final on = [for (final v in vals) v != null];
+        if (on.every((v) => v)) {
+          outItems.add(merged);
+        } else {
+          final outer = _variants != null ? _variantTest(on) : _test(on);
+          if (merged case final Cond inner) {
+            outItems.add(Cond(_andBool(outer, inner.test), inner.item));
+          } else {
+            outItems.add(Cond(outer, merged));
+          }
+        }
+        outOrders.add((m.$1, m.$2));
+      }
+      return ListX(outItems, flexOrder: outOrders);
+    }
+
+    // When a single list contains multiple conditional/split copies of the same
+    // base key (e.g. a responsive-order `Cond(ForX)` split before and after a
+    // stationary sibling), disambiguate that key across all lists by its
+    // preceding non-duplicate anchor so same-position items merge instead of
+    // splitting an unchanged band into separate loops.
+    final dupBaseKeys = <String>{};
+    for (final l in ls) {
+      final seen = <String, int>{};
+      final counts = <String, int>{};
+      for (final x in l.items) {
+        final bk = baseItemKey(x, seen);
+        final c = (counts[bk] = (counts[bk] ?? 0) + 1);
+        if (c > 1) dupBaseKeys.add(bk);
+      }
+    }
+
+    List<(String, X)> keyList(ListX l) {
+      final seen = <String, int>{};
+      final dupSeen = <String, int>{};
+      var anchor = '^';
+      return [
+        for (final x in l.items)
+          () {
+            final bk = baseItemKey(x, seen);
+            if (!dupBaseKeys.contains(bk)) {
+              anchor = bk;
+              return (bk, x);
+            }
+            final tagged = '$bk@$anchor';
+            final occ = dupSeen[tagged] = (dupSeen[tagged] ?? 0) + 1;
+            return (occ == 1 ? tagged : '$tagged#$occ', x);
+          }(),
+      ];
+    }
+
     // An element that different items hold over different bands (a toast
     // positioned by its insets under 640 and by a share of the width from
     // there) is one widget, shared by the items.
     final holders = <String, Set<String>>{};
     for (final l in ls) {
-      final seen = <String, int>{};
-      for (final x in l.items) {
-        final key =
-            _idOf(x) ??
-            () {
-              final kind = x is Call ? x.name : x.runtimeType.toString();
-              final n = seen[kind] = (seen[kind] ?? 0) + 1;
-              return '#$kind#$n';
-            }();
+      for (final (key, x) in keyList(l)) {
         for (final id in _outerIds(x)) {
           (holders[id] ??= {}).add(key);
         }
@@ -11579,24 +12875,7 @@ class Emitter {
         if (value.length > 1) key,
     };
     if (across.isNotEmpty) ls = _hoist(ls, only: across).cast<ListX>();
-    final keyed = [
-      for (final l in ls)
-        () {
-          final seen = <String, int>{};
-          return [
-            for (final x in l.items)
-              (
-                _idOf(x) ??
-                    () {
-                      final kind = x is Call ? x.name : x.runtimeType.toString();
-                      final n = seen[kind] = (seen[kind] ?? 0) + 1;
-                      return '#$kind#$n';
-                    }(),
-                x,
-              ),
-          ];
-        }(),
-    ];
+    final keyed = [for (final l in ls) keyList(l)];
     // Preserve the first occurrence when a list repeats an element id.
     final byKey = [
       for (final list in keyed) {for (final e in list.reversed) e.$1: e.$2},
@@ -11626,6 +12905,58 @@ class Emitter {
     var activeByKey = byKey;
     var activeBaseKeys = baseKeys;
     if (hasOrderConflict) {
+      bool isForItem(X? x) {
+        var cur = x;
+        while (cur is Cond) {
+          cur = cur.item;
+        }
+        return cur is ForX;
+      }
+
+      Set<String> deepOwnerIds(X? root) {
+        if (root == null) return const {};
+        final ids = <String>{};
+        final seen = Set<X>.identity();
+        void collect(X x) {
+          if (!seen.add(x)) return;
+          switch (x) {
+            case Ref r:
+              if (r.id.isNotEmpty) ids.add(r.id);
+              collect(r.body);
+            case Call c:
+              if (c.name == 'StateOwner') {
+                final idLit = c.named['id'];
+                if (idLit is Lit && idLit.code.length >= 2 && idLit.code.startsWith("'")) {
+                  ids.add(idLit.code.substring(1, idLit.code.length - 1));
+                }
+              }
+              c.pos.forEach(collect);
+              c.named.values.forEach(collect);
+            case ListX l:
+              l.items.forEach(collect);
+            case Named nm:
+              collect(nm.inner);
+            case Fn f:
+              collect(f.body);
+            case Then t:
+              collect(t.target);
+            case Pick p:
+              for (final (_, v) in p.runs) {
+                collect(v);
+              }
+            case Cond c:
+              collect(c.item);
+            case ForX f:
+              if (f.data != null) collect(f.data!);
+              collect(f.body);
+            default:
+          }
+        }
+
+        collect(root);
+        return ids;
+      }
+
       // Per-variant LCS against `baseKeys`: keep items in each variant's LCS
       // under their original key and re-key only the items that actually moved
       // out of base order in that variant by their preceding LCS anchor (e.g.
@@ -11647,24 +12978,87 @@ class Emitter {
           rekeyed.add(list);
           continue;
         }
-        final n = ks.length, m = bs.length;
+        // When a variant moves a `ForX` loop that owns one of the variant's
+        // state owners (e.g. `tile:hover` setting `order: +1` on `[ForX(tile), S]`),
+        // or when responsive bands reorder a stateful `ForX` loop, force the
+        // owning `ForX` loop to be split rather than the static sibling so
+        // per-iteration guards stay inside `ForX` and move items independently.
+        final forceMove = <String>{};
+        final preferMove = <String>{};
+        final ksPos = {for (var idx = 0; idx < ks.length; idx++) ks[idx]: idx};
+        final bsPos = {for (var idx = 0; idx < bs.length; idx++) bs[idx]: idx};
+        if (_variants != null && i > 0) {
+          final g = _variants!.groups[i - 1];
+          final varOwners = <String>{
+            for (final a in g.atoms)
+              if (a != 'scheme:dark' && a.contains(':')) a.substring(0, a.indexOf(':')),
+          };
+          if (varOwners.isNotEmpty) {
+            for (final k in ks) {
+              final item = byKey[i][k] ?? byKey[_baseIndex][k];
+              if (!deepOwnerIds(item).any(varOwners.contains)) continue;
+              preferMove.add(k);
+              if (!isForItem(item)) continue;
+              final kp = ksPos[k]!;
+              final bp = bsPos[k]!;
+              final inverted = ks.any(
+                (other) => other != k && !forceMove.contains(other) && (bp < bsPos[other]!) != (kp < ksPos[other]!),
+              );
+              if (inverted) forceMove.add(k);
+            }
+          }
+        } else if (_variants == null) {
+          // Prioritize loops whose states or ranges actually change `order`/`z-index`
+          // and never force-move both sides of an inversion pair so a stationary
+          // anchor loop (e.g. adjacent stateful loop B) stays unguarded.
+          final cands = <(int, String)>[];
+          for (final k in ks) {
+            final item = byKey[i][k] ?? byKey[_baseIndex][k];
+            if (!isForItem(item)) continue;
+            preferMove.add(k);
+            final ids = deepOwnerIds(item);
+            if (ids.any(_stateReorderIds.contains)) {
+              cands.add((2, k));
+            } else if (ids.any(_rangeReorderIds.contains)) {
+              cands.add((1, k));
+            }
+          }
+          cands.sort((a, b) => b.$1.compareTo(a.$1));
+          for (final (_, k) in cands) {
+            final kp = ksPos[k]!;
+            final bp = bsPos[k]!;
+            final inverted = ks.any(
+              (other) => other != k && !forceMove.contains(other) && (bp < bsPos[other]!) != (kp < ksPos[other]!),
+            );
+            if (inverted) forceMove.add(k);
+          }
+        }
+        final ksLcs = forceMove.isEmpty ? ks : [for (final k in ks) if (!forceMove.contains(k)) k];
+        final bsLcs = forceMove.isEmpty ? bs : [for (final k in bs) if (!forceMove.contains(k)) k];
+        final n = ksLcs.length, m = bsLcs.length;
         final dp = List.generate(n + 1, (_) => List<int>.filled(m + 1, 0));
         for (var a = n - 1; a >= 0; a--) {
           for (var b = m - 1; b >= 0; b--) {
-            dp[a][b] = ks[a] == bs[b] ? dp[a + 1][b + 1] + 1 : math.max(dp[a + 1][b], dp[a][b + 1]);
+            dp[a][b] = ksLcs[a] == bsLcs[b] ? dp[a + 1][b + 1] + 1 : math.max(dp[a + 1][b], dp[a][b + 1]);
           }
         }
         final inLcs = <String>{};
         var a = 0, b = 0;
         while (a < n && b < m) {
-          if (ks[a] == bs[b]) {
-            inLcs.add(ks[a]);
+          if (ksLcs[a] == bsLcs[b]) {
+            inLcs.add(ksLcs[a]);
             a++;
             b++;
-          } else if (dp[a + 1][b] >= dp[a][b + 1]) {
+          } else if (dp[a + 1][b] > dp[a][b + 1]) {
             a++;
+          } else if (dp[a][b + 1] > dp[a + 1][b]) {
+            b++;
+          } else if (preferMove.contains(ksLcs[a]) && !preferMove.contains(bsLcs[b])) {
+            a++;
+          } else if (preferMove.contains(bsLcs[b]) && !preferMove.contains(ksLcs[a])) {
+            b++;
           } else {
-            b++;
+            a++;
           }
         }
         var anchor = '^';
@@ -11766,7 +13160,7 @@ class Emitter {
         for (var i = 1; i < hs.length; i++) {
           if (!_same(hs[i], runs.last.$2)) runs.add((_bandStarts[i], hs[i]));
         }
-        return Pick(runs, tokens);
+        return runs.length == 1 ? runs.single.$2 : Pick(runs, tokens);
       }
     }
     final order = [...activeBaseKeys];
@@ -11777,6 +13171,35 @@ class Emitter {
         if (!order.contains(k)) order.insert(prev == null ? 0 : order.indexOf(prev) + 1, k);
         prev = k;
       }
+    }
+    // Validate that every input list's unique key sequence is an exact
+    // subsequence of `order` (including keys absent at `_baseIndex` that
+    // invert order between non-base bands/variants).
+    final posOfOrder = {for (var i = 0; i < order.length; i++) order[i]: i};
+    var orderValid = true;
+    for (final list in activeKeyed) {
+      var last = -1;
+      final seen = <String>{};
+      for (final (k, _) in list) {
+        if (!seen.add(k)) continue;
+        final p = posOfOrder[k];
+        if (p == null || p < last) {
+          orderValid = false;
+          break;
+        }
+        last = p;
+      }
+      if (!orderValid) break;
+    }
+    if (!orderValid) {
+      final hs = _hoist(ls);
+      if (_variants != null) return _variantLeaf(hs);
+      stats.bandForks++;
+      final runs = <(int, X)>[(_bandStarts.first, hs.first)];
+      for (var i = 1; i < hs.length; i++) {
+        if (!_same(hs[i], runs.last.$2)) runs.add((_bandStarts[i], hs[i]));
+      }
+      return runs.length == 1 ? runs.single.$2 : Pick(runs, tokens);
     }
     final items = <X>[];
     for (final k in order) {
@@ -11801,6 +13224,7 @@ class Emitter {
     Ref r when r.id.isNotEmpty => r.id,
     Named nm => _idOf(nm.inner),
     Cond c => _idOf(c.item),
+    ForX f => _idOf(f.body),
     Call c when c.named['child'] != null => _idOf(c.named['child']!),
     Call c when c.name == 'LayoutBuilder' && c.named['builder'] is Fn => _idOf((c.named['builder'] as Fn).body),
     Call c when c.name == 'Stack' && c.named['children'] is ListX && (c.named['children'] as ListX).items.length == 1 =>
@@ -11859,11 +13283,16 @@ class Emitter {
     if (_sameIds != null) return _sameId(a) == _sameId(b);
     switch ((a, b)) {
       case (Lit x, Lit y):
-        return x.code == y.code && x.k == y.k;
+        return x.code == y.code && x.k == y.k && x.hostExpr == y.hostExpr;
       case (Tok x, Tok y):
         return x.key == y.key;
       case (Call x, Call y):
-        if (x.name != y.name || x.ctorConst != y.ctorConst || x.pos.length != y.pos.length) return false;
+        if (x.name != y.name ||
+            x.ctorConst != y.ctorConst ||
+            x.hostCall != y.hostCall ||
+            x.pos.length != y.pos.length) {
+          return false;
+        }
         for (var i = 0; i < x.pos.length; i++) {
           if (!_same(x.pos[i], y.pos[i])) return false;
         }
@@ -11874,6 +13303,12 @@ class Emitter {
         return true;
       case (ListX x, ListX y):
         if ((x is MapX ? x.keys.join('|') : null) != (y is MapX ? y.keys.join('|') : null)) return false;
+        if (x.flexOrder?.length != y.flexOrder?.length) return false;
+        if (x.flexOrder != null) {
+          for (var i = 0; i < x.flexOrder!.length; i++) {
+            if (x.flexOrder![i] != y.flexOrder![i]) return false;
+          }
+        }
         if (x.items.length != y.items.length) return false;
         for (var i = 0; i < x.items.length; i++) {
           if (!_same(x.items[i], y.items[i])) return false;
@@ -11891,6 +13326,8 @@ class Emitter {
         return x.name == y.name;
       case (Cond x, Cond y):
         return x.test == y.test && _same(x.item, y.item);
+      case (ForX x, ForX y):
+        return _sameForHeader(x, y) && _same(x.body, y.body);
       case (Pick x, Pick y):
         if (x.runs.length != y.runs.length) return false;
         for (var i = 0; i < x.runs.length; i++) {
@@ -11945,14 +13382,15 @@ class Emitter {
     String ids(Iterable<X> xs) => xs.map(id).join(',');
     String refFlags(Ref r) => exact ? '${s(r.hint)}:${r.forced}:${r.extractable}:${r.pinned}:' : '';
     return switch (x) {
-      Lit l => 'L${l.k ? 1 : 0}${s(l.code)}',
+      Lit l => 'L${l.k ? 1 : 0}${l.hostExpr ? 1 : 0}${s(l.code)}',
       Tok t when exact => 'T${s(t.kind)}${s(t.use)}${id(t.value)}',
       Tok t => 'T${s(t.key)}',
       MapX m when exact => 'M${m.keys.map(s).join()}:${ids(m.items)}',
       MapX m => 'M${s(m.keys.join('|'))}${ids(m.items)}',
-      ListX l => 'A${ids(l.items)}',
+      ListX l =>
+        'A${l.flexOrder == null ? '' : '#${l.flexOrder!.map((o) => '${o.$1}:${o.$2}').join(',')}'}${ids(l.items)}',
       Call c =>
-        'C${s(c.name)}${c.ctorConst ? 1 : 0}(${ids(c.pos)})'
+        'C${s(c.name)}${c.ctorConst ? 1 : 0}${c.hostCall ? 1 : 0}(${ids(c.pos)})'
             '${(exact ? c.named.keys : ([...c.named.keys]..sort())).map((k) => '${s(k)}=${switch (c.named[k]) {
               final v? => id(v),
               null => -1,
@@ -12034,6 +13472,7 @@ class Emitter {
     Fn f => _widgets(f.body),
     Pick p => p.runs.fold<int>(0, (s, r) => s + _widgets(r.$2)),
     Cond c => _widgets(c.item),
+    ForX f => _widgets(f.body),
     _ => 0,
   };
 
@@ -12375,6 +13814,8 @@ class Emitter {
         return best;
       case Cond c:
         return _deep(c.item);
+      case ForX f:
+        return _deep(f.body);
       case Named nm:
         return _deep(nm.inner);
       case Fn f:
@@ -13915,6 +15356,7 @@ class Emitter {
       Then t => reads(t.target),
       Pick p => p.runs.any((r) => reads(r.$2)),
       Cond c => c.test.contains("context.isOn(':") || reads(c.item),
+      ForX f => (f.data != null && reads(f.data!)) || reads(f.body),
       _ => false,
     };
     final seen = Set<X>.identity();
@@ -13945,6 +15387,9 @@ class Emitter {
           }
         case Cond c:
           visit(c.item);
+        case ForX f:
+          if (f.data != null) visit(f.data!);
+          visit(f.body);
         default:
       }
     }
@@ -15620,19 +17065,60 @@ class _Interact extends StatefulWidget {
 class _InteractState extends State<_Interact> {
   var _hovered = false;
   var _pressed = false;
+  final _devices = <int>{};
+  final _pointers = <int>{};
+  var _disposed = false;
+
+  void _releasePointer(int pointer) {
+    if (!_pointers.remove(pointer) || _disposed || !mounted) {
+      return;
+    }
+    if (_pointers.isEmpty) {
+      setState(() => _pressed = false);
+    }
+  }
+
+  @override
+  void dispose() {
+    _disposed = true;
+    _devices.clear();
+    _pointers.clear();
+    super.dispose();
+  }
 
   @override
   Widget build(BuildContext context) {
     return MouseRegion(
       cursor: widget.cursor,
       opaque: false,
-      onEnter: (_) => setState(() => _hovered = true),
-      onExit: (_) => setState(() => _hovered = false),
+      onEnter: (event) {
+        if (_disposed || !mounted) {
+          return;
+        }
+        if (_devices.add(event.device) && _devices.length == 1) {
+          setState(() => _hovered = true);
+        }
+      },
+      onExit: (event) {
+        if (!_devices.remove(event.device) || _disposed || !mounted) {
+          return;
+        }
+        if (_devices.isEmpty) {
+          setState(() => _hovered = false);
+        }
+      },
       child: Listener(
         behavior: .translucent,
-        onPointerDown: (_) => setState(() => _pressed = true),
-        onPointerUp: (_) => setState(() => _pressed = false),
-        onPointerCancel: (_) => setState(() => _pressed = false),
+        onPointerDown: (event) {
+          if (_disposed || !mounted) {
+            return;
+          }
+          if (_pointers.add(event.pointer) && _pointers.length == 1) {
+            setState(() => _pressed = true);
+          }
+        },
+        onPointerUp: (event) => _releasePointer(event.pointer),
+        onPointerCancel: (event) => _releasePointer(event.pointer),
         child: widget.builder(context, _hovered, _pressed),
       ),
     );
@@ -15698,6 +17184,12 @@ class _FocusStateState extends State<_FocusState> {
     final setterRx = RegExp(
       r'^\(_\)\s*=>\s*setState\(\(\)\s*=>\s*(_(?:hovered|pressed)(?:[A-Z][a-z]*|\d+)?)\s*=\s*(true|false)\)$',
     );
+    final trackedEnterRx = RegExp(
+      r'^\(event\)\s*\{\s*if\s*\(mounted\s*&&\s*(_(?:hoverDevices|pressPointers)(?:[A-Z][a-z]*|\d+)?)\.add\(event\.(?:device|pointer)\)\s*&&\s*\1\.length\s*==\s*1\)\s*\{\s*setState\(\(\)\s*=>\s*(_(?:hovered|pressed)(?:[A-Z][a-z]*|\d+)?)\s*=\s*true\);\s*\}\s*\}$',
+    );
+    final trackedExitRx = RegExp(
+      r'^\(event\)\s*\{\s*if\s*\((_(?:hoverDevices|pressPointers)(?:[A-Z][a-z]*|\d+)?)\.remove\(event\.(?:device|pointer)\)\s*&&\s*\1\.isEmpty\s*&&\s*mounted\)\s*\{\s*setState\(\(\)\s*=>\s*(_(?:hovered|pressed)(?:[A-Z][a-z]*|\d+)?)\s*=\s*false\);\s*\}\s*\}$',
+    );
     final fwSetterRx = RegExp(
       r'^\(hasFocus\)\s*(?:=>\s*setState\(\(\)\s*=>\s*(_focusWithin(?:[A-Z][a-z]*|\d+)?)\s*=\s*hasFocus\)|\{\s*setState\(\(\)\s*=>\s*(_focusWithin(?:[A-Z][a-z]*|\d+)?)\s*=\s*hasFocus;\s*\})$',
     );
@@ -15728,11 +17220,16 @@ class _FocusStateState extends State<_FocusState> {
 
     String? exactSetterField(X? fn, Set<String> pool, bool expected) {
       if (fn == null) return null;
-      final m = setterRx.firstMatch(fn.render(false).trim());
-      if (m == null) return null;
-      final field = m[1]!;
-      if ((m[2] == 'true') != expected || !pool.contains(field)) return null;
-      return field;
+      final code = fn.render(false).replaceAll(RegExp(r'\s+'), ' ').trim();
+      if (setterRx.firstMatch(code) case final m?) {
+        final field = m[1]!;
+        if ((m[2] == 'true') == expected && pool.contains(field)) return field;
+      }
+      if ((expected ? trackedEnterRx : trackedExitRx).firstMatch(code) case final m?) {
+        final field = m[2]!;
+        if (pool.contains(field)) return field;
+      }
+      return null;
     }
 
     String? exactFocusWithinField(X? fn, Set<String> pool) {
@@ -15939,7 +17436,11 @@ class _FocusStateState extends State<_FocusState> {
       }
     }
 
-    final reserved = <String>{for (final d in _defs) d.name, screenClass};
+    final reserved = <String>{
+      for (final d in _defs) ...[d.name, if (d.isStateful) '${d.name}State'],
+      screenClass,
+      '_${screenClass}State',
+    };
     final canInteract = !reserved.contains('_Interact') && !reserved.contains('_InteractState');
     final canFocusWithin = !reserved.contains('_FocusWithin') && !reserved.contains('_FocusWithinState');
     final canFocusState = !reserved.contains('_FocusState') && !reserved.contains('_FocusStateState');
@@ -16237,7 +17738,14 @@ class _FocusStateState extends State<_FocusState> {
 
       var next = rewrite(d.body);
       if (matchedFields.length != allFields.length) continue;
+      final trackedFields = {
+        for (final s in d.localStates) ...[
+          if (s.hover) s.hoverDevicesField,
+          if (s.press) s.pressPointersField,
+        ],
+      };
       if (allFields.any((f) => mentionsField(next, RegExp('\\b${RegExp.escape(f)}\\b')))) continue;
+      if (trackedFields.any((f) => mentionsField(next, RegExp('\\b${RegExp.escape(f)}\\b')))) continue;
       if (d.params.isNotEmpty) {
         final stripWidget = [
           for (final p in d.params) (RegExp('\\bwidget\\.${RegExp.escape(p.$1)}\\b'), p.$1),
@@ -17185,10 +18693,10 @@ class _FocusStateState extends State<_FocusState> {
                   peeled.named['key'] == null &&
                   peeled.named['clipper'] == null &&
                   (peeled.name == 'ClipRect' || peeled.name == 'ClipRRect')) {
-                if (cur.name == 'ClipRect' && cur.named['key'] == null) {
+                if (cur.name == 'ClipRect' && cur.named['key'] == null && _isUnconditionalClip(peeled)) {
                   return peeled;
                 }
-                if (peeled.name == 'ClipRect' && peeled.named['child'] != null) {
+                if (peeled.name == 'ClipRect' && peeled.named['child'] != null && _isUnconditionalClip(cur)) {
                   cur = Call(
                     cur.name,
                     named: {...cur.named, 'child': peeled.named['child']!},
@@ -17239,7 +18747,8 @@ class _FocusStateState extends State<_FocusState> {
                   }
                   if (innerClip is Call &&
                       (innerClip.name == 'ClipRect' || innerClip.name == 'ClipRRect') &&
-                      innerClip.named['clipper'] == null) {
+                      innerClip.named['clipper'] == null &&
+                      _isUnconditionalClip(innerClip)) {
                     return box2;
                   }
                 }
@@ -17283,7 +18792,8 @@ class _FocusStateState extends State<_FocusState> {
                             (innerClip.name == 'ClipRect' || innerClip.name == 'ClipRRect') &&
                             innerClip.pos.isEmpty &&
                             innerClip.named['key'] == null &&
-                            innerClip.named['clipper'] == null)
+                            innerClip.named['clipper'] == null &&
+                            _isUnconditionalClip(innerClip))
                         ? innerClip
                         : Call('ClipRect', named: {...peeled.named, 'child': innerBox.named['child']!}, ctorConst: peeled.ctorConst);
                     cur = Call('ColoredBox', named: {'color': cur.named['color']!, 'child': nextChild}, ctorConst: cur.ctorConst)
@@ -17356,6 +18866,10 @@ class _FocusStateState extends State<_FocusState> {
         case Cond c:
           final ni = walk(c.item, activeListenables);
           return identical(ni, c.item) ? c : Cond(c.test, ni);
+        case ForX f:
+          final nd = f.data == null ? null : walk(f.data!, activeListenables);
+          final nb = walk(f.body, activeListenables);
+          return identical(nd, f.data) && identical(nb, f.body) ? f : f.withParts(nd, nb);
         case Ref r:
           if (r.call == null) {
             r.body = walk(r.body, activeListenables);
@@ -17832,6 +19346,12 @@ class _FocusStateState extends State<_FocusState> {
     }
     claimedStateClasses?.add(stateClass);
     final focusNodes = [for (final s in d.localStates) if (s.needsFocusNode) s.focusNodeField];
+    final trackedSets = [
+      for (final s in d.localStates) ...[
+        if (s.hover) s.hoverDevicesField,
+        if (s.press) s.pressPointersField,
+      ],
+    ];
     return [
       if (doc != null) '/// ${doc.endsWith('.') ? doc : '$doc.'}',
       'class ${d.name} extends StatefulWidget {',
@@ -17849,17 +19369,20 @@ class _FocusStateState extends State<_FocusState> {
         dis.isLate ? '  late var ${dis.fieldName} = ${dis.initialExpr};' : '  var ${dis.fieldName} = ${dis.initialExpr};',
       for (final s in d.localStates) ...[
         if (s.hover) '  var ${s.hoverField} = false;',
+        if (s.hover) '  final ${s.hoverDevicesField} = <int>{};',
         if (s.press) '  var ${s.pressField} = false;',
+        if (s.press) '  final ${s.pressPointersField} = <int>{};',
         if (s.focus) '  var ${s.focusField} = false;',
         if (s.focusVisible) '  var ${s.focusVisibleField} = false;',
         if (s.focusWithin) '  var ${s.focusWithinField} = false;',
         if (s.toggleAtom != null) '  var ${s.toggleField} = false;',
         if (s.needsFocusNode) '  late final ${s.focusNodeField} = FocusNode();',
       ],
-      if (focusNodes.isNotEmpty) ...[
+      if (focusNodes.isNotEmpty || trackedSets.isNotEmpty) ...[
         '',
         '  @override',
         '  void dispose() {',
+        for (final ts in trackedSets) '    $ts.clear();',
         for (final fn in focusNodes) '    $fn.dispose();',
         '    super.dispose();',
         '  }',

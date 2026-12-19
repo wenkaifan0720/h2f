@@ -9,6 +9,7 @@ environment:
   sdk: ^3.13.0
 
 dependencies:
+  analyzer: ^14.7.0
   characters: ^1.4.1
 
 dev_dependencies:

@@ -20,7 +20,9 @@ class _LocalStateSlot {
   final String? toggleAltAtom;
 
   String get hoverField => '_hovered$suffix';
+  String get hoverDevicesField => '_hoverDevices$suffix';
   String get pressField => '_pressed$suffix';
+  String get pressPointersField => '_pressPointers$suffix';
   String get focusField => '_focused$suffix';
   String get focusVisibleField => '_focusVisible$suffix';
   String get focusWithinField => '_focusWithin$suffix';
@@ -44,7 +46,9 @@ class _LocalStateSlot {
 
   List<String> get fieldNames => [
     if (hover) hoverField,
+    if (hover) hoverDevicesField,
     if (press) pressField,
+    if (press) pressPointersField,
     if (focus) focusField,
     if (focusVisible) focusVisibleField,
     if (focusWithin) focusWithinField,
@@ -1275,6 +1279,9 @@ extension _LocalStatefulWidgets on Emitter {
               }
             }
             validate(c.item, curOwner, curMotion);
+          case ForX f:
+            if (f.data != null) validate(f.data!, curOwner, curMotion);
+            validate(f.body, curOwner, curMotion);
           case RecordX r:
             for (final (_, v) in r.fields) {
               validate(v, curOwner, curMotion);
@@ -1363,6 +1370,9 @@ extension _LocalStatefulWidgets on Emitter {
                 }
               case Cond c:
                 walk(c.item);
+              case ForX f:
+                if (f.data != null) walk(f.data!);
+                walk(f.body);
               case RecordX r:
                 for (final (_, v) in r.fields) {
                   walk(v);
@@ -1419,6 +1429,7 @@ extension _LocalStatefulWidgets on Emitter {
                   pos: [for (final p in c.pos) descend(p)],
                   named: {for (final e in c.named.entries) e.key: descend(e.value)},
                   ctorConst: c.ctorConst,
+                  hostCall: c.hostCall,
                 )..why = c.why;
               }
               var base = descend(c.pos[c.pos.length - 2]);
@@ -1464,6 +1475,7 @@ extension _LocalStatefulWidgets on Emitter {
                 pos: [for (final p in c.pos) descend(p)],
                 named: {for (final e in c.named.entries) e.key: descend(e.value)},
                 ctorConst: c.ctorConst,
+                hostCall: c.hostCall,
               )
                 ..why = c.why
                 ..sourceNode = c.sourceNode;
@@ -1483,6 +1495,8 @@ extension _LocalStatefulWidgets on Emitter {
               return Pick([for (final (w, v) in p.runs) (w, descend(v))], p.tokens);
             case Cond c:
               return insideAnimated ? Cond(c.test, descend(c.item)) : rewriteGroup(c, curOwner, curMotion, outerHasClick);
+            case ForX f:
+              return f.withParts(f.data == null ? null : descend(f.data!), descend(f.body));
             case RecordX r:
               return RecordX([for (final (k, v) in r.fields) (k, descend(v))]);
             default:
@@ -1578,6 +1592,7 @@ extension _LocalStatefulWidgets on Emitter {
                 pos: [for (final p in c.pos) rewriteGroup(p, curOwner, curMotion, outerHasClick)],
                 named: {for (final e in c.named.entries) e.key: rewriteGroup(e.value, curOwner, curMotion, outerHasClick)},
                 ctorConst: c.ctorConst,
+                hostCall: c.hostCall,
               )..why = c.why;
             }
             for (final k in map.keys) {
@@ -1613,6 +1628,7 @@ extension _LocalStatefulWidgets on Emitter {
               pos: [for (final p in c.pos) rewriteGroup(p, curOwner, curMotion, outerHasClick)],
               named: {for (final e in c.named.entries) e.key: rewriteGroup(e.value, curOwner, curMotion, outerHasClick)},
               ctorConst: c.ctorConst,
+              hostCall: c.hostCall,
             )
               ..why = c.why
               ..sourceNode = c.sourceNode;
@@ -1639,6 +1655,11 @@ extension _LocalStatefulWidgets on Emitter {
               },
             );
             return Cond(nextTest, rewriteGroup(c.item, curOwner, curMotion, outerHasClick));
+          case ForX f:
+            return f.withParts(
+              f.data == null ? null : rewriteGroup(f.data!, curOwner, curMotion, outerHasClick),
+              rewriteGroup(f.body, curOwner, curMotion, outerHasClick),
+            );
           case RecordX r:
             return RecordX([for (final (k, v) in r.fields) (k, rewriteGroup(v, curOwner, curMotion, outerHasClick))]);
           default:
@@ -1682,6 +1703,9 @@ extension _LocalStatefulWidgets on Emitter {
             }
           case Cond c:
             verifyNoGroupToggle(c.item);
+          case ForX f:
+            if (f.data != null) verifyNoGroupToggle(f.data!);
+            verifyNoGroupToggle(f.body);
           case RecordX r:
             for (final (_, v) in r.fields) {
               verifyNoGroupToggle(v);
@@ -1762,6 +1786,9 @@ extension _LocalStatefulWidgets on Emitter {
               }
             }
             scanStillRef(c.item);
+          case ForX f:
+            if (f.data != null) scanStillRef(f.data!);
+            scanStillRef(f.body);
           case RecordX r:
             for (final (_, v) in r.fields) {
               scanStillRef(v);
@@ -1817,6 +1844,9 @@ extension _LocalStatefulWidgets on Emitter {
                 found = true;
               }
               go(c.item);
+            case ForX f:
+              if (f.data != null) go(f.data!);
+              go(f.body);
             case RecordX r:
               for (final (_, v) in r.fields) {
                 go(v);
@@ -1890,6 +1920,7 @@ extension _LocalStatefulWidgets on Emitter {
               pos: [for (final p in c.pos) cleanupGroupOwners(p)],
               named: {for (final e in c.named.entries) e.key: cleanupGroupOwners(e.value)},
               ctorConst: c.ctorConst,
+              hostCall: c.hostCall,
             )
               ..why = c.why
               ..sourceNode = c.sourceNode;
@@ -1909,6 +1940,8 @@ extension _LocalStatefulWidgets on Emitter {
             return Pick([for (final (w, v) in p.runs) (w, cleanupGroupOwners(v))], p.tokens);
           case Cond c:
             return Cond(c.test, cleanupGroupOwners(c.item));
+          case ForX f:
+            return f.withParts(f.data == null ? null : cleanupGroupOwners(f.data!), cleanupGroupOwners(f.body));
           case RecordX r:
             return RecordX([for (final (k, v) in r.fields) (k, cleanupGroupOwners(v))]);
           default:
@@ -2742,7 +2775,7 @@ extension _LocalStatefulWidgets on Emitter {
             named[e.key] = nv;
           }
           if (!diff) return c;
-          final rebuilt = Call(c.name, pos: pos, named: named, ctorConst: c.ctorConst)
+          final rebuilt = Call(c.name, pos: pos, named: named, ctorConst: c.ctorConst, hostCall: c.hostCall)
             ..why = c.why
             ..sourceNode = c.sourceNode;
           loweredByIdentity[c] = rebuilt;
@@ -3036,21 +3069,23 @@ extension _LocalStatefulWidgets on Emitter {
 
     var out = rewrittenInner;
     if (liveSlot.press) {
+      final pf = liveSlot.pressField;
+      final pp = liveSlot.pressPointersField;
       out = Call(
         'Listener',
         named: {
           'behavior': const Lit('HitTestBehavior.translucent'),
-          'onPointerDown': Fn(
-            '_',
-            Call('setState', pos: [Fn('', Lit('${liveSlot.pressField} = true', k: false))], ctorConst: false),
+          'onPointerDown': Lit(
+            '(event) { if (mounted && $pp.add(event.pointer) && $pp.length == 1) { setState(() => $pf = true); } }',
+            k: false,
           ),
-          'onPointerUp': Fn(
-            '_',
-            Call('setState', pos: [Fn('', Lit('${liveSlot.pressField} = false', k: false))], ctorConst: false),
+          'onPointerUp': Lit(
+            '(event) { if ($pp.remove(event.pointer) && $pp.isEmpty && mounted) { setState(() => $pf = false); } }',
+            k: false,
           ),
-          'onPointerCancel': Fn(
-            '_',
-            Call('setState', pos: [Fn('', Lit('${liveSlot.pressField} = false', k: false))], ctorConst: false),
+          'onPointerCancel': Lit(
+            '(event) { if ($pp.remove(event.pointer) && $pp.isEmpty && mounted) { setState(() => $pf = false); } }',
+            k: false,
           ),
           'child': out,
         },
@@ -3059,19 +3094,21 @@ extension _LocalStatefulWidgets on Emitter {
     }
 
     if (liveSlot.hover || loweredCursor != null) {
+      final hf = liveSlot.hoverField;
+      final hd = liveSlot.hoverDevicesField;
       out = Call(
         'MouseRegion',
         named: {
           if (loweredCursor != null) 'cursor': loweredCursor,
           if (liveSlot.hover)
-            'onEnter': Fn(
-              '_',
-              Call('setState', pos: [Fn('', Lit('${liveSlot.hoverField} = true', k: false))], ctorConst: false),
+            'onEnter': Lit(
+              '(event) { if (mounted && $hd.add(event.device) && $hd.length == 1) { setState(() => $hf = true); } }',
+              k: false,
             ),
           if (liveSlot.hover)
-            'onExit': Fn(
-              '_',
-              Call('setState', pos: [Fn('', Lit('${liveSlot.hoverField} = false', k: false))], ctorConst: false),
+            'onExit': Lit(
+              '(event) { if ($hd.remove(event.device) && $hd.isEmpty && mounted) { setState(() => $hf = false); } }',
+              k: false,
             ),
           'opaque': const Lit('false'),
           'child': out,
@@ -3160,6 +3197,7 @@ extension _LocalStatefulWidgets on Emitter {
           pos: [for (final p in c.pos) _replaceScopeStates(p, d, condExprForKey)],
           named: {for (final e in c.named.entries) e.key: _replaceScopeStates(e.value, d, condExprForKey)},
           ctorConst: c.ctorConst,
+          hostCall: c.hostCall,
         )
           ..why = c.why
           ..sourceNode = c.sourceNode;
@@ -3179,6 +3217,11 @@ extension _LocalStatefulWidgets on Emitter {
         return Pick([for (final (w, v) in p.runs) (w, _replaceScopeStates(v, d, condExprForKey))], p.tokens);
       case Cond c:
         return Cond(c.test, _replaceScopeStates(c.item, d, condExprForKey));
+      case ForX f:
+        return f.withParts(
+          f.data == null ? null : _replaceScopeStates(f.data!, d, condExprForKey),
+          _replaceScopeStates(f.body, d, condExprForKey),
+        );
       case RecordX r:
         return RecordX([for (final (k, v) in r.fields) (k, _replaceScopeStates(v, d, condExprForKey))]);
       default:
@@ -3254,6 +3297,9 @@ extension _LocalStatefulWidgets on Emitter {
             }
           case Cond c:
             walk(c.item);
+          case ForX f:
+            if (f.data != null) walk(f.data!);
+            walk(f.body);
           case RecordX r:
             for (final (_, v) in r.fields) {
               walk(v);
@@ -3332,6 +3378,7 @@ extension _LocalStatefulWidgets on Emitter {
             pos: [for (final p in c.pos) rewriteBody(p)],
             named: {for (final e in c.named.entries) e.key: rewriteBody(e.value)},
             ctorConst: c.ctorConst,
+            hostCall: c.hostCall,
           )
             ..why = c.why
             ..sourceNode = c.sourceNode;
@@ -3392,6 +3439,7 @@ extension _LocalStatefulWidgets on Emitter {
             pos: [for (final p in c.pos) rewriteBody(p)],
             named: named,
             ctorConst: c.ctorConst,
+            hostCall: c.hostCall,
           )
             ..why = c.why
             ..sourceNode = c.sourceNode;
@@ -4390,6 +4438,9 @@ extension _LocalStatefulWidgets on Emitter {
                       }
                     case Cond c:
                       findSkip(c.item);
+                    case ForX f:
+                      if (f.data != null) findSkip(f.data!);
+                      findSkip(f.body);
                     default:
                   }
                 }
@@ -5322,6 +5373,9 @@ extension _LocalStatefulWidgets on Emitter {
                   }
                 case Cond c:
                   walk(c.item, r2, idx, sc);
+                case ForX f:
+                  if (f.data != null) walk(f.data!, r2, idx, sc);
+                  walk(f.body, r2, idx, sc);
                 case RecordX r:
                   for (final (_, v) in r.fields) {
                     walk(v, r2, idx, sc);
@@ -5516,6 +5570,7 @@ extension _LocalStatefulWidgets on Emitter {
                       e.key: replaceDisInExpr(e.value, ren, activeIdx, curScoped, outerAnimates: outerAnimates),
                   },
                   ctorConst: c.ctorConst,
+                  hostCall: c.hostCall,
                 )..why = c.why;
               case Call c:
                 return Call(
@@ -5526,6 +5581,7 @@ extension _LocalStatefulWidgets on Emitter {
                       e.key: replaceDisInExpr(e.value, ren, activeIdx, curScoped, outerAnimates: outerAnimates),
                   },
                   ctorConst: c.ctorConst,
+                  hostCall: c.hostCall,
                 )
                   ..why = c.why
                   ..sourceNode = c.sourceNode;
@@ -5545,6 +5601,11 @@ extension _LocalStatefulWidgets on Emitter {
                 return Pick([for (final (w, v) in p.runs) (w, replaceDisInExpr(v, ren, activeIdx, curScoped, outerAnimates: outerAnimates))], p.tokens);
               case Cond c:
                 return Cond(c.test, replaceDisInExpr(c.item, ren, activeIdx, curScoped, outerAnimates: outerAnimates));
+              case ForX f:
+                return f.withParts(
+                  f.data == null ? null : replaceDisInExpr(f.data!, ren, activeIdx, curScoped, outerAnimates: outerAnimates),
+                  replaceDisInExpr(f.body, ren, activeIdx, curScoped, outerAnimates: outerAnimates),
+                );
               case RecordX r:
                 return RecordX([for (final (k, v) in r.fields) (k, replaceDisInExpr(v, ren, activeIdx, curScoped, outerAnimates: outerAnimates))]);
               default:
@@ -5644,6 +5705,7 @@ extension _LocalStatefulWidgets on Emitter {
                   c.name,
                   named: {for (final e in c.named.entries) e.key: walkBody(e.value, ren, activeIdx, curScoped, hasClick)},
                   ctorConst: c.ctorConst,
+                  hostCall: c.hostCall,
                 )..why = c.why;
               case Call c when (c.name == 'context.state' || c.name == 'context.stateOf') && c.pos.length >= 2 && disOwner != null:
                 final info = inspectExprTiming(c, ren, activeIdx, curScoped);
@@ -5703,6 +5765,7 @@ extension _LocalStatefulWidgets on Emitter {
                     ...extraNamed,
                   },
                   ctorConst: extraNamed.isEmpty ? c.ctorConst : false,
+                  hostCall: c.hostCall,
                 )
                   ..why = c.why
                   ..sourceNode = c.sourceNode;
@@ -5867,6 +5930,7 @@ extension _LocalStatefulWidgets on Emitter {
                   pos: [for (final p in c.pos) dropId(p)],
                   named: {for (final e in c.named.entries) e.key: dropId(e.value)},
                   ctorConst: c.ctorConst,
+                  hostCall: c.hostCall,
                 )
                   ..why = c.why
                   ..sourceNode = c.sourceNode;
@@ -6171,6 +6235,7 @@ extension _LocalStatefulWidgets on Emitter {
                 pos: [for (final p in c.pos) stripCalls(p, curLoop, inlineDrop)],
                 named: nextNamed,
                 ctorConst: c.ctorConst,
+                hostCall: c.hostCall,
               )
                 ..why = c.why
                 ..sourceNode = c.sourceNode;
@@ -6180,6 +6245,7 @@ extension _LocalStatefulWidgets on Emitter {
                 pos: [for (final p in c.pos) stripCalls(p, curLoop, inlineDrop)],
                 named: {for (final e in c.named.entries) e.key: stripCalls(e.value, curLoop, inlineDrop)},
                 ctorConst: c.ctorConst,
+                hostCall: c.hostCall,
               )
                 ..why = c.why
                 ..sourceNode = c.sourceNode;

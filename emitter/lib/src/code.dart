@@ -190,12 +190,13 @@ String typedIsOn(String test) => test.replaceAllMapped(RegExp(r"context\.isOn\('
 
 /// Code written as it is: a number, a string, a name.
 class Lit extends X {
-  const Lit(this.code, {bool k = true, this.stringValue}) : _isConst = k;
+  const Lit(this.code, {bool k = true, this.stringValue, this.hostExpr = false}) : _isConst = k;
   Lit.string(String value) : this(str(value), stringValue: value);
   // Keep the underlying string for record schemas and asset references.
   final String? stringValue;
   final String code;
   final bool _isConst;
+  final bool hostExpr;
   @override
   bool get k => _isConst && !(X.subst?.containsKey(this) ?? false) && !owned(code).$2;
   @override
@@ -570,6 +571,15 @@ class Pick extends X {
       return '$viewportWidth.bp$typeArg($base, const {${entries.join(', ')}})';
     }
 
+    if (active.length == 2) {
+      final a0 = renderArm(active[0].$1, active[0].$2, active[0].$3);
+      final a1 = renderArm(active[1].$1, active[1].$2, active[1].$3);
+      final bp = tokens.breakpoint(active[1].$1);
+      if (a0 == 'false' && a1 == 'true') return '($viewportWidth >= $bp)';
+      if (a0 == 'true' && a1 == 'false') return '($viewportWidth < $bp)';
+      return '($viewportWidth >= $bp ? $a1 : $a0)';
+    }
+
     var out = renderArm(active.first.$1, active.first.$2, active.first.$3);
     for (final (lo, hi, v) in active.skip(1)) {
       out = '$viewportWidth >= ${tokens.breakpoint(lo)} ? ${renderArm(lo, hi, v)} : $out';
@@ -816,7 +826,7 @@ const _neverConstCtors = {'ConstrainedBox', 'Container', 'Semantics'};
 
 /// A constructor or function call.
 class Call extends X {
-  Call(this.name, {List<X>? pos, Map<String, X?>? named, bool ctorConst = true})
+  Call(this.name, {List<X>? pos, Map<String, X?>? named, bool ctorConst = true, this.hostCall = false})
     : ctorConst = ctorConst && !_neverConstCtors.contains(name),
       pos = pos ?? const [],
       named = {
@@ -828,6 +838,7 @@ class Call extends X {
   final List<X> pos;
   final Map<String, X> named;
   final bool ctorConst;
+  final bool hostCall;
 
   /// Why this css_box widget is one rather than a built-in widget, for the
   /// emit stats (M1); kept by every copy of the call.
@@ -1088,8 +1099,13 @@ String? _namedArgType(String callee, String arg) => switch ((callee, arg)) {
 
 /// A list literal.
 class ListX extends X {
-  ListX(this.items);
+  ListX(this.items, {this.flexOrder});
   final List<X> items;
+
+  /// Optional per-item `(cssOrder, docIndex)` metadata attached to flex/grid
+  /// children lists whose items reorder across interactive states so `_mergeList`
+  /// can merge per-order buckets without cross-loop state contamination.
+  final List<(int, int)>? flexOrder;
   bool? _k;
 
   /// Clears any cached const-ness result after in-place item folding.
@@ -1560,7 +1576,8 @@ class Tokens {
                 for (final (i, w) in words.indexed)
                   i == 0 ? w.toLowerCase() : w[0].toUpperCase() + w.substring(1).toLowerCase(),
               ].join();
-        final weight = switch ((v.named['fontWeight'] as Lit?)?.code) {
+        final fw = v.named['fontWeight'];
+        final weight = switch (fw is Lit ? fw.code : null) {
           'FontWeight.w100' => 'Thin',
           'FontWeight.w200' => 'ExtraLight',
           'FontWeight.w300' => 'Light',
@@ -1571,7 +1588,9 @@ class Tokens {
           'FontWeight.w900' => 'Black',
           _ => '',
         };
-        final italic = (v.named['fontStyle'] as Lit?)?.code == 'FontStyle.italic' ? 'Italic' : '';
+        final italic = v.named['fontStyle'] is Lit && (v.named['fontStyle']! as Lit).code == 'FontStyle.italic'
+            ? 'Italic'
+            : '';
         if (face == 'text' && size.isEmpty && weight.isEmpty && italic.isEmpty) return null;
         return '$face$size$weight$italic';
     }

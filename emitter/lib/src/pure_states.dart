@@ -671,6 +671,788 @@ extension _PureStates on Emitter {
       for (final d in _defs) d: freeScoped[d]!.intersection(suppliedScoped[d]!),
     };
 
+    // 5b. Disambiguate shadowed nested loop binders (e.g. nested `hostRepeat`
+    //     loops with omitted `itemVar` both defaulting to `i`, or nested
+    //     `ForX.repeat`) via capture-avoiding alpha-renaming so every enclosing
+    //     loop index remains uniquely addressable inside inner loops.
+    {
+      final staticReserved = <String>{
+        ...Emitter._reservedParams,
+        'context',
+        'widget',
+        'key',
+        'child',
+        'value',
+        'state',
+        'setState',
+        'build',
+        '_',
+      };
+      void collectAllIds(X root, Map<X, X> defSubst) {
+        final seenI = Set<X>.identity();
+        final idRx = RegExp(r'\b[A-Za-z_][A-Za-z0-9_]*\b');
+        void scanCode(String s) {
+          for (final m in idRx.allMatches(s)) {
+            staticReserved.add(m[0]!);
+          }
+        }
+
+        void walk(X x) {
+          if (defSubst.containsKey(x)) return;
+          if (!seenI.add(x)) return;
+          switch (x) {
+            case Ref r:
+              walk(r.call ?? r.body);
+            case Sel s:
+              walk(s.flag);
+              walk(s.on);
+              walk(s.off);
+            case Call c:
+              scanCode(c.name);
+              c.pos.forEach(walk);
+              c.named.values.forEach(walk);
+            case MapX m:
+              m.items.forEach(walk);
+            case ListX l:
+              l.items.forEach(walk);
+            case Named nm:
+              walk(nm.inner);
+            case Fn f:
+              scanCode(f.params);
+              walk(f.body);
+            case Then t:
+              walk(t.target);
+              scanCode(t.suffix);
+            case Pick p:
+              for (final (_, v) in p.runs) {
+                walk(v);
+              }
+            case Cond c:
+              scanCode(c.test);
+              walk(c.item);
+            case ForX f:
+              final b = f.countExpr != null ? f.binder : (f.count != null ? 'i' : f.binder);
+              if (b.isNotEmpty) staticReserved.add(b);
+              if (f.countExpr != null) scanCode(f.countExpr!);
+              if (f.data != null) walk(f.data!);
+              walk(f.body);
+            case RecordX r:
+              for (final (_, v) in r.fields) {
+                walk(v);
+              }
+            case Lit l:
+              scanCode(l.code);
+            case Param p:
+              scanCode(p.name);
+            case Tap _ || Tok _:
+          }
+        }
+
+        walk(root);
+      }
+
+      if (_tree != null) collectAllIds(_tree!, const {});
+      for (final d in _defs) {
+        for (final p in d.params) {
+          staticReserved.add(p.$1);
+        }
+        collectAllIds(d.body, d.subst);
+      }
+
+      X renameFreeInSubtree(X root, String oldId, String newId, Map<X, X> defSubst, {required bool isIndexed}) {
+        final memo = Map<X, X>.identity();
+        X visit(X x) {
+          if (defSubst.containsKey(x)) return x;
+          if (memo[x] case final prev?) return prev;
+          switch (x) {
+            case Ref r:
+              if (r.call != null) {
+                final nc = visit(r.call!);
+                if (identical(nc, r.call)) return memo[r] = r;
+                return memo[r] = nc;
+              }
+              final nb = visit(r.body);
+              if (identical(nb, r.body)) return memo[r] = r;
+              return memo[r] = Ref(
+                nb,
+                hint: r.hint,
+                forced: r.forced,
+                name: r.name,
+                id: r.id,
+                extractable: r.extractable,
+                pinned: r.pinned,
+                paintBoundary: r.paintBoundary,
+              );
+            case Sel s:
+              final non = visit(s.on);
+              final noff = visit(s.off);
+              final res = identical(non, s.on) && identical(noff, s.off)
+                  ? s
+                  : Sel(s.attr, s.flag, non, noff, renames: s.renames, otherOn: s.otherOn);
+              return memo[s] = res;
+            case Call c:
+              var changed = false;
+              var nextName = c.name;
+              if (c.hostCall) {
+                nextName = c.name.replaceAllMapped(
+                  RegExp(r'\[\s*([a-zA-Z_]\w*)\s*\]'),
+                  (m) => m[1] == oldId ? '[$newId]' : m[0]!,
+                );
+                if (oldId != 'context' &&
+                    (nextName == oldId || nextName.startsWith('$oldId.') || nextName.startsWith('$oldId['))) {
+                  nextName = '$newId${nextName.substring(oldId.length)}';
+                }
+                if (nextName != c.name) changed = true;
+              }
+              final pos = [
+                for (final p in c.pos)
+                  () {
+                    if (c.hostCall && p is Lit && !p.hostExpr) return p;
+                    final np = visit(p);
+                    if (!identical(np, p)) changed = true;
+                    return np;
+                  }(),
+              ];
+              final named = <String, X>{};
+              for (final e in c.named.entries) {
+                final X nv;
+                if (c.name == 'StateOwner' && e.key == 'builder' && e.value is Fn) {
+                  final fn = e.value as Fn;
+                  final nb = visit(fn.body);
+                  nv = identical(nb, fn.body) ? fn : Fn(fn.params, nb);
+                } else {
+                  nv = visit(e.value);
+                }
+                if (!identical(nv, e.value)) changed = true;
+                named[e.key] = nv;
+              }
+              return memo[c] = changed
+                  ? (Call(nextName, pos: pos, named: named, ctorConst: c.ctorConst, hostCall: c.hostCall)
+                      ..why = c.why
+                      ..sourceNode = c.sourceNode)
+                  : c;
+            case MapX m:
+              var changed = false;
+              final items = [
+                for (final it in m.items)
+                  () {
+                    final ni = visit(it);
+                    if (!identical(ni, it)) changed = true;
+                    return ni;
+                  }(),
+              ];
+              return memo[m] = changed ? MapX(m.keys, items) : m;
+            case TypedListX l:
+              var changed = false;
+              final items = [
+                for (final it in l.items)
+                  () {
+                    final ni = visit(it);
+                    if (!identical(ni, it)) changed = true;
+                    return ni;
+                  }(),
+              ];
+              return memo[l] = changed ? TypedListX(l.elementType, items) : l;
+            case ListX l:
+              var changed = false;
+              final items = [
+                for (final it in l.items)
+                  () {
+                    final ni = visit(it);
+                    if (!identical(ni, it)) changed = true;
+                    return ni;
+                  }(),
+              ];
+              return memo[l] = changed ? ListX(items) : l;
+            case Named nm:
+              final ni = visit(nm.inner);
+              return memo[nm] = identical(ni, nm.inner) ? nm : Named(nm.name, ni);
+            case Fn f:
+              final pNames = f.params
+                  .split(',')
+                  .map((p) => p.trim().split(' ').last.trim())
+                  .where((p) => p.isNotEmpty)
+                  .toSet();
+              if (pNames.contains(oldId)) return memo[f] = f;
+              final nb = visit(f.body);
+              return memo[f] = identical(nb, f.body) ? f : Fn(f.params, nb);
+            case Then t:
+              final nt = visit(t.target);
+              final ns = isIndexed ? t.suffix : renameDartSuffix(t.suffix, oldId, newId);
+              return memo[t] = identical(nt, t.target) && ns == t.suffix ? t : Then(nt, ns);
+            case Pick p:
+              var changed = false;
+              final runs = [
+                for (final (bp, v) in p.runs)
+                  () {
+                    final nv = visit(v);
+                    if (!identical(nv, v)) changed = true;
+                    return (bp, nv);
+                  }(),
+              ];
+              return memo[p] = changed ? Pick(runs, p.tokens) : p;
+            case Cond c:
+              final ni = visit(c.item);
+              return memo[c] = identical(ni, c.item) ? c : Cond(c.test, ni);
+            case ForX f:
+              final nd = f.data == null ? null : visit(f.data!);
+              final curB = f.countExpr != null ? f.binder : (f.count != null ? 'i' : f.binder);
+              final nextCount = f.countExpr == null || curB == oldId
+                  ? f.countExpr
+                  : renameDartExpression(f.countExpr!, oldId, newId);
+              final nb = curB == oldId ? f.body : visit(f.body);
+              if (identical(nd, f.data) && nextCount == f.countExpr && identical(nb, f.body)) {
+                return memo[f] = f;
+              }
+              return memo[f] = f.countExpr != null
+                  ? ForX.indexed(f.binder, nextCount!, nb)
+                  : f.count != null
+                  ? ForX.repeat(f.count, nb)
+                  : ForX(f.binder, nd, nb);
+            case RecordX r:
+              var changed = false;
+              final fields = [
+                for (final (k, v) in r.fields)
+                  () {
+                    final nv = visit(v);
+                    if (!identical(nv, v)) changed = true;
+                    return (k, nv);
+                  }(),
+              ];
+              return memo[r] = changed ? RecordX(fields) : r;
+            case Lit l:
+              if (l.k || (isIndexed && !l.hostExpr)) return l;
+              final nc = renameDartExpression(l.code, oldId, newId);
+              return nc == l.code ? l : Lit(nc, k: false, hostExpr: l.hostExpr);
+            case Param p:
+              if (isIndexed) return p;
+              if (p.name.startsWith('context.') || p.name.startsWith('styles.') || p.name.startsWith('tokens.')) {
+                return p;
+              }
+              final nn = renameDartExpression(p.name, oldId, newId);
+              return nn == p.name ? p : Param(nn);
+            case Tap _ || Tok _:
+              return x;
+          }
+        }
+
+        return visit(root);
+      }
+
+      const reservedLoopBinders = <String>{
+        'int',
+        'bool',
+        'double',
+        'num',
+        'String',
+        'Object',
+        'Set',
+        'List',
+        'Map',
+        'Widget',
+        'BuildContext',
+        'Color',
+        'Colors',
+        'EdgeInsets',
+        'TextStyle',
+        'ValueNotifier',
+        'Listenable',
+        'ListenableBuilder',
+        'FocusManager',
+        'FocusHighlightMode',
+        'Focus',
+        'FocusNode',
+        'Listener',
+        'MouseRegion',
+        'MouseCursor',
+        'HitTestBehavior',
+        'SystemMouseCursors',
+        'Key',
+        'ValueKey',
+        'State',
+        'StatefulWidget',
+        'StatelessWidget',
+        'Expando',
+        'Future',
+        'PointerEvent',
+        'WidgetsBinding',
+        'Container',
+        'ColoredBox',
+        'Text',
+        'FlexLine',
+        'FlexCell',
+        'Tracks',
+        'GridCell',
+        'context',
+        'width',
+        'styles',
+        'tokens',
+        '_LocalNotifier',
+        '_LocalHoverRegion',
+        '_LocalPressRegion',
+        '_SetHoverRegion',
+        '_SetPressRegion',
+        '_SetFocusRegion',
+      };
+      final initialLoopReserved = <String>{
+        ...reservedLoopBinders,
+        for (final d in _defs) d.name,
+      };
+
+      X disambiguateLoops(X root, Map<X, X> defSubst) {
+        X visit(X x, Set<String> active) {
+          if (defSubst.containsKey(x)) return x;
+          switch (x) {
+            case Ref r:
+              if (r.call != null) {
+                final nc = visit(r.call!, active);
+                return identical(nc, r.call) ? r : nc;
+              }
+              final nb = visit(r.body, active);
+              if (identical(nb, r.body)) return r;
+              return Ref(
+                nb,
+                hint: r.hint,
+                forced: r.forced,
+                name: r.name,
+                id: r.id,
+                extractable: r.extractable,
+                pinned: r.pinned,
+                paintBoundary: r.paintBoundary,
+              );
+            case Sel s:
+              final nf = visit(s.flag, active);
+              final non = visit(s.on, active);
+              final noff = visit(s.off, active);
+              return identical(nf, s.flag) && identical(non, s.on) && identical(noff, s.off)
+                  ? s
+                  : Sel(s.attr, nf, non, noff, renames: s.renames, otherOn: s.otherOn);
+            case Call c:
+              var changed = false;
+              final pos = [
+                for (final p in c.pos)
+                  () {
+                    final np = visit(p, active);
+                    if (!identical(np, p)) changed = true;
+                    return np;
+                  }(),
+              ];
+              final named = <String, X>{};
+              for (final e in c.named.entries) {
+                final nv = visit(e.value, active);
+                if (!identical(nv, e.value)) changed = true;
+                named[e.key] = nv;
+              }
+              return changed
+                  ? (Call(c.name, pos: pos, named: named, ctorConst: c.ctorConst, hostCall: c.hostCall)
+                      ..why = c.why
+                      ..sourceNode = c.sourceNode)
+                  : c;
+            case MapX m:
+              var changed = false;
+              final items = [
+                for (final it in m.items)
+                  () {
+                    final ni = visit(it, active);
+                    if (!identical(ni, it)) changed = true;
+                    return ni;
+                  }(),
+              ];
+              return changed ? MapX(m.keys, items) : m;
+            case TypedListX l:
+              var changed = false;
+              final items = [
+                for (final it in l.items)
+                  () {
+                    final ni = visit(it, active);
+                    if (!identical(ni, it)) changed = true;
+                    return ni;
+                  }(),
+              ];
+              return changed ? TypedListX(l.elementType, items) : l;
+            case ListX l:
+              var changed = false;
+              final items = [
+                for (final it in l.items)
+                  () {
+                    final ni = visit(it, active);
+                    if (!identical(ni, it)) changed = true;
+                    return ni;
+                  }(),
+              ];
+              return changed ? ListX(items) : l;
+            case Named nm:
+              final ni = visit(nm.inner, active);
+              return identical(ni, nm.inner) ? nm : Named(nm.name, ni);
+            case Fn f:
+              final nb = visit(f.body, active);
+              return identical(nb, f.body) ? f : Fn(f.params, nb);
+            case Then t:
+              final nt = visit(t.target, active);
+              return identical(nt, t.target) ? t : Then(nt, t.suffix);
+            case Pick p:
+              var changed = false;
+              final runs = [
+                for (final (bp, v) in p.runs)
+                  () {
+                    final nv = visit(v, active);
+                    if (!identical(nv, v)) changed = true;
+                    return (bp, nv);
+                  }(),
+              ];
+              return changed ? Pick(runs, p.tokens) : p;
+            case Cond c:
+              final ni = visit(c.item, active);
+              return identical(ni, c.item) ? c : Cond(c.test, ni);
+            case ForX f:
+              final nd = f.data == null ? null : visit(f.data!, active);
+              final curB = f.countExpr != null ? f.binder : (f.count != null ? 'i' : f.binder);
+              final mustRename =
+                  curB.isNotEmpty && (active.contains(curB) || (curB != '_' && curB.startsWith('_')));
+              if (mustRename) {
+                final stripped = curB.replaceFirst(RegExp(r'^[_$]+'), '').replaceAll(r'$', '');
+                final firstCode = stripped.isEmpty ? 0 : stripped.codeUnitAt(0);
+                final isAsciiLetter = (firstCode >= 65 && firstCode <= 90) || (firstCode >= 97 && firstCode <= 122);
+                final rawBase = stripped.isEmpty
+                    ? 'idx'
+                    : isAsciiLetter
+                    ? stripped
+                    : 'idx$stripped';
+                final baseB = rawBase.codeUnitAt(0) >= 65 && rawBase.codeUnitAt(0) <= 90
+                    ? '${rawBase[0].toLowerCase()}${rawBase.substring(1)}'
+                    : rawBase;
+                var suffix = 2;
+                var newB = '$baseB$suffix';
+                while (active.contains(newB) || staticReserved.contains(newB)) {
+                  suffix++;
+                  newB = '$baseB$suffix';
+                }
+                final renamedCount = f.countExpr == null ? null : renameDartExpression(f.countExpr!, curB, newB);
+                final renamed = renameFreeInSubtree(
+                  f.body,
+                  curB,
+                  newB,
+                  defSubst,
+                  isIndexed: f.countExpr != null || f.count != null,
+                );
+                final nb = visit(renamed, {...active, newB});
+                return f.countExpr != null
+                    ? ForX.indexed(newB, renamedCount!, nb)
+                    : f.count != null
+                    ? ForX.indexed(newB, '${f.count}', nb)
+                    : ForX(newB, nd, nb);
+              }
+              final nextActive = curB.isEmpty ? active : {...active, curB};
+              final nb = visit(f.body, nextActive);
+              return identical(nd, f.data) && identical(nb, f.body) ? f : f.withParts(nd, nb);
+            case RecordX r:
+              var changed = false;
+              final fields = [
+                for (final (k, v) in r.fields)
+                  () {
+                    final nv = visit(v, active);
+                    if (!identical(nv, v)) changed = true;
+                    return (k, nv);
+                  }(),
+              ];
+              return changed ? RecordX(fields) : r;
+            case Lit _ || Param _ || Tap _ || Tok _:
+              return x;
+          }
+        }
+
+        return visit(root, initialLoopReserved);
+      }
+
+      if (_tree != null) _tree = disambiguateLoops(_tree!, const {});
+      for (final d in _defs) {
+        d.body = disambiguateLoops(d.body, d.subst);
+      }
+    }
+
+    // 5c. Push any `Cond` whose test reads a loop-owned state (e.g. `tile:hover`
+    //     setting `order: -1` on a `slotLoop` child) inside the enclosing `ForX`
+    //     so each iteration evaluates the guard against its own loop index path.
+    {
+      final forXWritesOwners = Map<ForX, Set<String>>.identity();
+      final allLoopWrittenOwners = <String>{};
+      void collectForXWrites(X root, Map<X, X> defSubst) {
+        final seenC = Map<X, Set<ForX?>>.identity();
+        final stack = <ForX>[];
+        void recordWriteOwner(String owner) {
+          if (owner.isEmpty || owner == 'scheme' || owner.startsWith('~') || stack.isEmpty) return;
+          allLoopWrittenOwners.add(owner);
+          for (final fx in stack) {
+            (forXWritesOwners[fx] ??= <String>{}).add(owner);
+          }
+        }
+
+        void walk(X x) {
+          if (defSubst.containsKey(x)) return;
+          final key = stack.isEmpty ? null : stack.last;
+          if (!(seenC[x] ??= Set<ForX?>.identity()).add(key)) return;
+          switch (x) {
+            case Ref r:
+              walk(r.call ?? r.body);
+            case Sel s:
+              walk(s.flag);
+              walk(s.on);
+              walk(s.off);
+            case Call c when c.name == 'StateOwner':
+              if (c.named['id'] case final Lit idLit when idLit.code.length >= 2 && idLit.code.startsWith("'")) {
+                recordWriteOwner(idLit.code.substring(1, idLit.code.length - 1));
+              }
+              for (final v in c.named.values) {
+                walk(v);
+              }
+            case Call c when c.name == 'StateToggle':
+              if (c.named['toggle'] case final Lit tLit when tLit.code.length >= 2 && tLit.code.startsWith("'")) {
+                final raw = tLit.code.substring(1, tLit.code.length - 1);
+                if (ownerOf(raw) case (final name, final at) when at == 0) {
+                  recordWriteOwner(name);
+                }
+              }
+              for (final v in c.named.values) {
+                walk(v);
+              }
+            case Call c when c.name == 'CssStates.activate' && c.pos.length >= 2 && c.pos[1] is Lit:
+              final lit = (c.pos[1] as Lit).code;
+              if (lit.length >= 2 && lit.startsWith("'")) {
+                final raw = lit.substring(1, lit.length - 1);
+                if (!raw.endsWith(':target')) {
+                  if (ownerOf(raw) case (final name, final at) when at == 0) {
+                    recordWriteOwner(name);
+                  }
+                }
+              }
+            case Call c when c.name == 'CssStates.setOwnerState' && c.pos.length >= 3 && c.pos[1] is Lit:
+              final oLit = (c.pos[1] as Lit).code;
+              if (oLit.length >= 2 && oLit.startsWith("'")) {
+                recordWriteOwner(oLit.substring(1, oLit.length - 1));
+              }
+            case Call c:
+              c.pos.forEach(walk);
+              c.named.values.forEach(walk);
+            case MapX m:
+              m.items.forEach(walk);
+            case ListX l:
+              l.items.forEach(walk);
+            case Named nm:
+              walk(nm.inner);
+            case Fn f:
+              walk(f.body);
+            case Then t:
+              walk(t.target);
+            case Pick p:
+              for (final (_, v) in p.runs) {
+                walk(v);
+              }
+            case Cond c:
+              walk(c.item);
+            case ForX f:
+              if (f.data != null) walk(f.data!);
+              stack.add(f);
+              try {
+                walk(f.body);
+              } finally {
+                stack.removeLast();
+              }
+            case RecordX r:
+              for (final (_, v) in r.fields) {
+                walk(v);
+              }
+            case Lit _ || Param _ || Tap _ || Tok _:
+          }
+        }
+
+        walk(root);
+      }
+
+      if (_tree != null) collectForXWrites(_tree!, const {});
+      for (final d in _defs) {
+        collectForXWrites(d.body, d.subst);
+      }
+
+      if (allLoopWrittenOwners.isNotEmpty) {
+        Set<String> condTestOwners(String test) {
+          final out = <String>{};
+          for (final m in RegExp(r"context\.isOn\('([^']*)'\)").allMatches(test)) {
+            for (final part in m[1]!.split(' ')) {
+              if (part.isEmpty || part == 'scheme:dark' || part.startsWith(':')) continue;
+              if (ownerOf(part) case (final name, final at) when at == 0) out.add(name);
+            }
+          }
+          return out;
+        }
+
+        ForX pushCondIntoForX(String test, Set<String> testOwners, ForX fx) {
+          final owners = forXWritesOwners[fx];
+          X nextBody;
+          if (fx.body case final ForX innerFx
+              when (forXWritesOwners[innerFx] ?? const <String>{}).any(testOwners.contains)) {
+            nextBody = pushCondIntoForX(test, testOwners, innerFx);
+          } else if (fx.body case final Cond innerC) {
+            nextBody = Cond(Emitter._andBool(test, innerC.test), innerC.item);
+          } else if (fx.body case final ListX innerL) {
+            nextBody = ListX([
+              for (final it in innerL.items)
+                it is Cond ? Cond(Emitter._andBool(test, it.test), it.item) : Cond(test, it),
+            ]);
+          } else {
+            nextBody = Cond(test, fx.body);
+          }
+          final rebuilt = fx.withParts(fx.data, nextBody);
+          if (owners != null) forXWritesOwners[rebuilt] = owners;
+          return rebuilt;
+        }
+
+        X rewriteConds(X root, Map<X, X> defSubst) {
+          final memo = Map<X, X>.identity();
+          X visit(X x) {
+            if (defSubst.containsKey(x)) return x;
+            if (memo[x] case final prev?) return prev;
+            switch (x) {
+              case Ref r:
+                memo[r] = r;
+                if (r.call != null) {
+                  final nc = visit(r.call!);
+                  if (!identical(nc, r.call)) r.call = nc as Call;
+                } else {
+                  final nb = visit(r.body);
+                  if (!identical(nb, r.body)) r.body = nb;
+                }
+                return r;
+              case Sel s:
+                final nf = visit(s.flag);
+                final non = visit(s.on);
+                final noff = visit(s.off);
+                final res = identical(nf, s.flag) && identical(non, s.on) && identical(noff, s.off)
+                    ? s
+                    : Sel(s.attr, nf, non, noff, renames: s.renames, otherOn: s.otherOn);
+                return memo[s] = res;
+              case Call c:
+                var changed = false;
+                final pos = [
+                  for (final p in c.pos)
+                    () {
+                      final np = visit(p);
+                      if (!identical(np, p)) changed = true;
+                      return np;
+                    }(),
+                ];
+                final named = <String, X>{};
+                for (final e in c.named.entries) {
+                  final nv = visit(e.value);
+                  if (!identical(nv, e.value)) changed = true;
+                  named[e.key] = nv;
+                }
+                final res = changed
+                    ? (Call(c.name, pos: pos, named: named, ctorConst: c.ctorConst)
+                        ..why = c.why
+                        ..sourceNode = c.sourceNode)
+                    : c;
+                return memo[c] = res;
+              case MapX m:
+                var changed = false;
+                final items = [
+                  for (final i in m.items)
+                    () {
+                      final ni = visit(i);
+                      if (!identical(ni, i)) changed = true;
+                      return ni;
+                    }(),
+                ];
+                return memo[m] = changed ? MapX(m.keys, items) : m;
+              case TypedListX l:
+                var changed = false;
+                final items = [
+                  for (final i in l.items)
+                    () {
+                      final ni = visit(i);
+                      if (!identical(ni, i)) changed = true;
+                      return ni;
+                    }(),
+                ];
+                return memo[l] = changed ? TypedListX(l.elementType, items) : l;
+              case ListX l:
+                var changed = false;
+                final items = [
+                  for (final i in l.items)
+                    () {
+                      final ni = visit(i);
+                      if (!identical(ni, i)) changed = true;
+                      return ni;
+                    }(),
+                ];
+                return memo[l] = changed ? ListX(items) : l;
+              case Named nm:
+                final ni = visit(nm.inner);
+                return memo[nm] = identical(ni, nm.inner) ? nm : Named(nm.name, ni);
+              case Fn f:
+                final nb = visit(f.body);
+                return memo[f] = identical(nb, f.body) ? f : Fn(f.params, nb);
+              case Then t:
+                final nt = visit(t.target);
+                return memo[t] = identical(nt, t.target) ? t : Then(nt, t.suffix);
+              case Pick p:
+                var changed = false;
+                final runs = [
+                  for (final (bp, v) in p.runs)
+                    () {
+                      final nv = visit(v);
+                      if (!identical(nv, v)) changed = true;
+                      return (bp, nv);
+                    }(),
+                ];
+                return memo[p] = changed ? Pick(runs, p.tokens) : p;
+              case Cond c:
+                final nextItem = visit(c.item);
+                final tOwners = condTestOwners(c.test);
+                if (tOwners.any(allLoopWrittenOwners.contains)) {
+                  if (nextItem is ForX && (forXWritesOwners[nextItem] ?? const <String>{}).any(tOwners.contains)) {
+                    return memo[c] = pushCondIntoForX(c.test, tOwners, nextItem);
+                  }
+                  if (nextItem is Cond &&
+                      nextItem.item is ForX &&
+                      (forXWritesOwners[nextItem.item as ForX] ?? const <String>{}).any(tOwners.contains)) {
+                    final combined = Emitter._andBool(c.test, nextItem.test);
+                    return memo[c] = pushCondIntoForX(combined, tOwners, nextItem.item as ForX);
+                  }
+                }
+                return memo[c] = identical(nextItem, c.item) ? c : Cond(c.test, nextItem);
+              case ForX f:
+                final nd = f.data == null ? null : visit(f.data!);
+                final nb = visit(f.body);
+                if (identical(nd, f.data) && identical(nb, f.body)) return memo[f] = f;
+                final rebuilt = f.withParts(nd, nb);
+                if (forXWritesOwners[f] case final owners?) forXWritesOwners[rebuilt] = owners;
+                return memo[f] = rebuilt;
+              case RecordX r:
+                var changed = false;
+                final fields = [
+                  for (final (k, v) in r.fields)
+                    () {
+                      final nv = visit(v);
+                      if (!identical(nv, v)) changed = true;
+                      return (k, nv);
+                    }(),
+                ];
+                return memo[r] = changed ? RecordX(fields) : r;
+              case Lit _ || Param _ || Tap _ || Tok _:
+                return x;
+            }
+          }
+
+          return visit(root);
+        }
+
+        if (_tree != null) _tree = rewriteConds(_tree!, const {});
+        for (final d in _defs) {
+          d.body = rewriteConds(d.body, d.subst);
+        }
+      }
+    }
+
     // 6. Normalize anonymous `StateOwner`s (assign synthetic names) and collect
     //    EVERY remaining state read/mutation across `_tree` and `_defs`.
     var anonCounter = 0;
@@ -685,6 +1467,18 @@ extension _PureStates on Emitter {
     final ownerDefs = <String, Set<_Def?>>{};
     final atomDefs = <(String, String), Set<_Def?>>{};
     final ownerInLoop = <String>{};
+    final ownerWrittenInLoop = <String>{};
+    final ownerCallsByOwner = <String, Set<Call>>{};
+    final loopOwnerCalls = Set<Call>.identity();
+    final ownerTouchCalls = <String, Set<Call?>>{};
+    final ownerLoops = <String, Set<ForX?>>{};
+    final ownerWriteLoopPaths = <String, Map<String, List<({String binder, bool isInt})>>>{};
+    final ownerReadLoopPaths = <String, Map<String, List<({String binder, bool isInt})>>>{};
+    final ownerUnkeyableWritePath = <String>{};
+    final ownerUnkeyableReadPath = <String>{};
+    final loopBinders = <String>{};
+    final activeLoopStack = <ForX>[];
+    final activeOwnerCallStack = <(Call, String)>[];
     final defsWithKeyframes = <_Def>{};
     final defOwnerReadAtoms = <(_Def, String), Set<String>>{};
     final defOwnerWrittenAtoms = <(_Def, String), Set<String>>{};
@@ -744,6 +1538,42 @@ extension _PureStates on Emitter {
 
     bool isTargetAtom(String atom) => atom == 'target' || atom == 'target-within';
 
+    void recordOwnerScope(String owner, {required bool isWrite}) {
+      final curLoop = activeLoopStack.isEmpty ? null : activeLoopStack.last;
+      ownerLoops.putIfAbsent(owner, () => Set<ForX?>.identity()).add(curLoop);
+      if (activeLoopStack.isEmpty) {
+        (isWrite ? ownerUnkeyableWritePath : ownerUnkeyableReadPath).add(owner);
+      } else {
+        final path = <({String binder, bool isInt})>[];
+        final seenBinders = <String>{};
+        var ok = true;
+        for (final fx in activeLoopStack) {
+          final isInt = fx.countExpr != null || fx.count != null;
+          final b = fx.countExpr != null ? fx.binder : (fx.count != null ? 'i' : fx.binder);
+          if (b.isEmpty || !seenBinders.add(b)) {
+            ok = false;
+            break;
+          }
+          path.add((binder: b, isInt: isInt));
+        }
+        if (!ok) {
+          (isWrite ? ownerUnkeyableWritePath : ownerUnkeyableReadPath).add(owner);
+        } else {
+          final sig = [for (final p in path) '${p.binder}:${p.isInt ? 'i' : 'o'}'].join('|');
+          final target = isWrite ? ownerWriteLoopPaths : ownerReadLoopPaths;
+          target.putIfAbsent(owner, () => <String, List<({String binder, bool isInt})>>{})[sig] = path;
+        }
+      }
+      Call? matchingCall;
+      for (var i = activeOwnerCallStack.length - 1; i >= 0; i--) {
+        if (activeOwnerCallStack[i].$2 == owner) {
+          matchingCall = activeOwnerCallStack[i].$1;
+          break;
+        }
+      }
+      ownerTouchCalls.putIfAbsent(owner, () => Set<Call?>.identity()).add(matchingCall);
+    }
+
     void recordAtom(
       String owner,
       String rawAtom, {
@@ -757,6 +1587,7 @@ extension _PureStates on Emitter {
       if (isPause) animPauseOwners.add(owner);
       ownerDefs.putIfAbsent(owner, () => <_Def?>{}).add(curDef);
       if (inLoop) ownerInLoop.add(owner);
+      recordOwnerScope(owner, isWrite: false);
       for (final atom in cssStateAtoms(rawAtom)) {
         if (isTargetAtom(atom)) {
           _usesTargetFragment = true;
@@ -828,12 +1659,16 @@ extension _PureStates on Emitter {
 
     void scanTree(X root, {required _Def? curDef, required Map<String, String> defOwners, required Map<X, X> defSubst}) {
       final inDef = curDef != null;
-      final seen = Map<X, Set<String?>>.identity();
+      final seen = Map<X, Set<(String?, ForX?, Call?)>>.identity();
       void markWrite(String owner, String atom, bool inLoop) {
         if (owner == 'scheme' || owner.isEmpty) return;
         ownerDefs.putIfAbsent(owner, () => <_Def?>{}).add(curDef);
         atomDefs.putIfAbsent((owner, atom), () => <_Def?>{}).add(curDef);
-        if (inLoop) ownerInLoop.add(owner);
+        if (inLoop) {
+          ownerInLoop.add(owner);
+          ownerWrittenInLoop.add(owner);
+        }
+        recordOwnerScope(owner, isWrite: true);
         writtenBoolKeys.add((owner, atom));
         if (curDef != null && defOwners.containsKey(owner)) {
           defOwnerWrittenAtoms.putIfAbsent((curDef, owner), () => <String>{}).add(atom);
@@ -842,7 +1677,12 @@ extension _PureStates on Emitter {
 
       void walk(X x, String? curOwner, {required bool inLoop}) {
         if (defSubst.containsKey(x)) return;
-        if (!(seen[x] ??= <String?>{}).add(curOwner)) return;
+        final seenKey = (
+          curOwner,
+          activeLoopStack.isEmpty ? null : activeLoopStack.last,
+          activeOwnerCallStack.isEmpty ? null : activeOwnerCallStack.last.$1,
+        );
+        if (!(seen[x] ??= <(String?, ForX?, Call?)>{}).add(seenKey)) return;
         switch (x) {
           case Ref r:
             walk(r.call ?? r.body, curOwner, inLoop: inLoop);
@@ -878,14 +1718,21 @@ extension _PureStates on Emitter {
               } else {
                 owner = synthOwners.putIfAbsent(c, () => '_el${++anonCounter}');
               }
-              if (c.named['hover'] != null) markWrite(owner, 'hover', inLoop);
-              if (c.named['press'] != null) markWrite(owner, 'active', inLoop);
-              if (c.named['focus'] != null) {
-                markWrite(owner, 'focus', inLoop);
-                markWrite(owner, 'focus-visible', inLoop);
+              ownerCallsByOwner.putIfAbsent(owner, () => Set<Call>.identity()).add(c);
+              if (inLoop) loopOwnerCalls.add(c);
+              activeOwnerCallStack.add((c, owner));
+              try {
+                if (c.named['hover'] != null) markWrite(owner, 'hover', inLoop);
+                if (c.named['press'] != null) markWrite(owner, 'active', inLoop);
+                if (c.named['focus'] != null) {
+                  markWrite(owner, 'focus', inLoop);
+                  markWrite(owner, 'focus-visible', inLoop);
+                }
+                if (c.named['within'] != null) markWrite(owner, 'focus-within', inLoop);
+                if (inner != null) walk(inner, owner, inLoop: inLoop);
+              } finally {
+                activeOwnerCallStack.removeLast();
               }
-              if (c.named['within'] != null) markWrite(owner, 'focus-within', inLoop);
-              if (inner != null) walk(inner, owner, inLoop: inLoop);
             }
           case Call c when c.name == 'StateToggle':
             if (c.named['group'] case final Lit gLit when gLit.code.length >= 2 && gLit.code.startsWith("'")) {
@@ -986,8 +1833,15 @@ extension _PureStates on Emitter {
             }
             walk(c.item, curOwner, inLoop: inLoop);
           case ForX f:
+            final b = f.countExpr != null ? f.binder : (f.count != null ? 'i' : f.binder);
+            if (b.isNotEmpty) loopBinders.add(b);
             if (f.data != null) walk(f.data!, curOwner, inLoop: inLoop);
-            walk(f.body, curOwner, inLoop: true);
+            activeLoopStack.add(f);
+            try {
+              walk(f.body, curOwner, inLoop: true);
+            } finally {
+              activeLoopStack.removeLast();
+            }
           case RecordX r:
             for (final (_, v) in r.fields) {
               walk(v, curOwner, inLoop: inLoop);
@@ -1729,30 +2583,95 @@ extension _PureStates on Emitter {
     }
 
     // 7. Allocate clean, strongly-typed `ValueNotifier` slots for every remaining
-    //    group and boolean state variable, plus local fields (or notifier fallback)
-    //    for canonicalized `localToggle` / `localGroup` `StateOwner`s.
-    final usedFieldNames = DartNames({'dispose', 'flag', 'of', 'controller', 'child'});
+    //    group and boolean state variable, plus local fields (or per-iteration
+    //    `_LocalNotifier` / indexed `ValueNotifier<Set<int>>` isolation for
+    //    loop-owned states) and notifier fallback for canonicalized `localToggle` /
+    //    `localGroup` `StateOwner`s.
+    final usedFieldNames = DartNames({
+      'dispose',
+      'flag',
+      'of',
+      'controller',
+      'child',
+      for (final b in loopBinders) ...[b, if (b.startsWith('_')) b.substring(1)],
+    });
+    final localLoopVarNames = DartNames({
+      ...Emitter._reservedParams,
+      'context',
+      'widget',
+      'key',
+      'child',
+      'value',
+      'state',
+      'setState',
+      'build',
+      '_',
+      '__',
+      ...loopBinders,
+      for (final d in _defs) ...[
+        for (final p in d.params) p.$1,
+        for (final s in d.localStates) ...s.fieldNames,
+        for (final g in d.localGroups) g.fieldName,
+        for (final dis in d.localDisclosures) dis.fieldName,
+      ],
+    });
     final groupSlots = <String, _PureStateSlot>{};
     final boolSlots = <(String, String), _PureStateSlot>{};
-    final localToggleBinding = Map<Call, ({bool isLocal, String field})>.identity();
-    final localGroupBinding = Map<Call, ({bool isLocal, String field})>.identity();
+    final boolSetSlots =
+        <(String, String), ({String fieldName, String keyType, String keyExpr, String tmpVar, bool initialBool, String ownerName})>{};
+    String freshLoopTmp(Iterable<String> avoid) {
+      final blocked = {...avoid, ...loopBinders};
+      for (final c in const ['k', 'j', 'm', 'n', 'idx']) {
+        if (!blocked.contains(c)) return c;
+      }
+      var s = 2;
+      while (blocked.contains('idx$s')) {
+        s++;
+      }
+      return 'idx$s';
+    }
+    final loopCallNotifiers =
+        Map<Call, List<({String owner, String atom, String varName, bool initialBool, bool isAutoPopover})>>.identity();
+    final loopWrapNotifiers =
+        Map<Call, List<({String owner, String atom, String varName, bool initialBool, bool isAutoPopover})>>.identity();
+    final localToggleBinding =
+        Map<Call, ({bool isLocal, bool isLoopLocal, String field, X initArg})>.identity();
+    final localGroupBinding = Map<Call, ({bool isLocal, bool isLoopLocal, String field, int initInt})>.identity();
+    var emittedLocalNotifier = false;
+    var emittedLocalHover = false;
+    var emittedLocalHoverCursor = false;
+    var emittedLocalHoverNotifier = false;
+    var emittedLocalPress = false;
+    var emittedLocalPressNotifier = false;
+    var emittedSetHover = false;
+    var emittedSetHoverCursor = false;
+    var emittedSetPress = false;
+    var emittedSetFocus = false;
+    var emittedSetFocusAtom = false;
+    var emittedSetFocusVisibleAtom = false;
+    var emittedSetFocusWithinAtom = false;
+    var emittedSetFocusWithinOnly = false;
 
     for (final e in scopedToggleCalls.entries) {
       final c = e.key;
       final info = e.value;
       final d = info.curDef;
+      final initBool = info.initX is Lit && (info.initX as Lit).code == 'true';
+      final initArg = (d != null && d.subst[info.initX] is Param) ? info.initX : Lit('$initBool');
       if (d != null && !info.inLoop && canPromoteDef(d)) {
         final field = claimLocalField(d, 'checked');
         final mapped = d.subst[info.initX];
         if (mapped is Param) {
           d.localDisclosures.add(_LocalDisclosureSlot(field, 'widget.${mapped.name}', isLate: true));
         } else {
-          final initCode = info.initX is Lit && (info.initX as Lit).code == 'true' ? 'true' : 'false';
+          final initCode = initBool ? 'true' : 'false';
           d.localDisclosures.add(_LocalDisclosureSlot(field, initCode));
         }
-        localToggleBinding[c] = (isLocal: true, field: field);
+        localToggleBinding[c] = (isLocal: true, isLoopLocal: false, field: field, initArg: initArg);
+      } else if (info.inLoop) {
+        final field = localLoopVarNames.claim('itemChecked');
+        localToggleBinding[c] = (isLocal: false, isLoopLocal: true, field: field, initArg: initArg);
       } else {
-        final initBool = info.initX is Lit && (info.initX as Lit).code == 'true';
         final field = usedFieldNames.claim('itemChecked');
         final key = ('~lt_${localToggleBinding.length}', 'checked');
         boolSlots[key] = _PureStateSlot(
@@ -1762,7 +2681,7 @@ extension _PureStates on Emitter {
           initialBool: initBool,
         );
         if (d != null) slotUsageInDefs.add('b:${key.$1}:${key.$2}');
-        localToggleBinding[c] = (isLocal: false, field: field);
+        localToggleBinding[c] = (isLocal: false, isLoopLocal: false, field: field, initArg: initArg);
       }
     }
 
@@ -1773,7 +2692,10 @@ extension _PureStates on Emitter {
       if (d != null && !info.inLoop && canPromoteDef(d)) {
         final field = claimLocalField(d, 'aria-selected');
         d.localGroups.add(_LocalGroupSlot(field, info.initIdx));
-        localGroupBinding[c] = (isLocal: true, field: field);
+        localGroupBinding[c] = (isLocal: true, isLoopLocal: false, field: field, initInt: info.initIdx);
+      } else if (info.inLoop) {
+        final field = localLoopVarNames.claim('groupIndex');
+        localGroupBinding[c] = (isLocal: false, isLoopLocal: true, field: field, initInt: info.initIdx);
       } else {
         final field = usedFieldNames.claim('groupIndex');
         final gKey = '~lg_${localGroupBinding.length}';
@@ -1784,7 +2706,7 @@ extension _PureStates on Emitter {
           initialBool: false,
         );
         if (d != null) slotUsageInDefs.add('g:$gKey');
-        localGroupBinding[c] = (isLocal: false, field: field);
+        localGroupBinding[c] = (isLocal: false, isLoopLocal: false, field: field, initInt: info.initIdx);
       }
     }
 
@@ -1808,6 +2730,237 @@ extension _PureStates on Emitter {
       final bare = owner.replaceFirst(RegExp(r'^_+'), '');
       if (bare.isEmpty) return 'item';
       return bare[0].toLowerCase() + bare.substring(1);
+    }
+
+    String loopLocalVarBase(String owner, String baseAtom) {
+      if (owner.startsWith('_el')) {
+        return switch (baseAtom) {
+          'hover' => 'hovered',
+          'active' => 'pressed',
+          'focus' => 'focused',
+          'focus-visible' => 'focusVisible',
+          'focus-within' => 'focusWithin',
+          'checked' => 'checked',
+          'open' => 'open',
+          'popover-open' => 'open',
+          'modal' => 'open',
+          'placeholder-shown' => 'empty',
+          'disabled' => 'disabled',
+          'indeterminate' => 'indeterminate',
+          _ => Emitter._words(baseAtom) ?? 'active',
+        };
+      }
+      return '${cleanOwnerPrefix(owner)}${atomSuffix(baseAtom)}';
+    }
+
+    final defNamesForWrap = {for (final d in _defs) d.name};
+
+    bool exprTouchesOwner(X root, String targetOwner) {
+      final seenExpr = Set<X>.identity();
+      final prefix = '$targetOwner:';
+      bool keyMentions(String raw) {
+        for (final part in raw.split(' ')) {
+          if (part.startsWith(prefix)) return true;
+        }
+        return false;
+      }
+
+      bool check(X x) {
+        if (!seenExpr.add(x)) return false;
+        return switch (x) {
+          Ref r => check(r.call ?? r.body),
+          Sel s => check(s.flag) || check(s.on) || check(s.off),
+          Call c when c.name == 'StateOwner' =>
+            (c.named['id'] is Lit && (c.named['id']! as Lit).code == str(targetOwner)) ||
+                c.pos.any(check) ||
+                c.named.values.any(check),
+          Call c when c.name == 'StateToggle' =>
+            (c.named['toggle'] is Lit &&
+                    (c.named['toggle']! as Lit).code.length >= 2 &&
+                    keyMentions(
+                      (c.named['toggle']! as Lit).code.substring(1, (c.named['toggle']! as Lit).code.length - 1),
+                    )) ||
+                c.pos.any(check) ||
+                c.named.values.any(check),
+          Call c when c.name == 'CssStates.activate' && c.pos.length >= 2 && c.pos[1] is Lit =>
+            ((c.pos[1] as Lit).code.length >= 2 &&
+                    keyMentions((c.pos[1] as Lit).code.substring(1, (c.pos[1] as Lit).code.length - 1))) ||
+                c.pos.any(check) ||
+                c.named.values.any(check),
+          Call c when c.name == 'CssStates.setOwnerState' && c.pos.length >= 2 && c.pos[1] is Lit =>
+            (c.pos[1] as Lit).code == str(targetOwner) || c.pos.any(check) || c.named.values.any(check),
+          Call c when c.name == 'context.stateOf' && c.pos.length >= 3 && c.pos[0] is Lit && c.pos[2] is MapX =>
+            (c.pos[0] as Lit).code == str(targetOwner) ||
+                (c.pos[2] as MapX).keys.any(keyMentions) ||
+                c.pos.any(check) ||
+                c.named.values.any(check),
+          Call c when c.name == 'context.state' && c.pos.length >= 2 && c.pos.last is MapX =>
+            (c.pos.last as MapX).keys.any(keyMentions) || c.pos.any(check) || c.named.values.any(check),
+          Call c => c.pos.any(check) || c.named.values.any(check),
+          MapX m => m.items.any(check),
+          ListX l => l.items.any(check),
+          Named nm => check(nm.inner),
+          Fn f => check(f.body),
+          Then t => check(t.target),
+          Pick p => p.runs.any((r) => check(r.$2)),
+          Cond c =>
+            RegExp(r"context\.isOn\('([^']*)'\)").allMatches(c.test).any((m) => keyMentions(m[1]!)) || check(c.item),
+          ForX fx => (fx.data != null && check(fx.data!)) || check(fx.body),
+          RecordX r => r.fields.any((f) => check(f.$2)),
+          Lit _ || Param _ || Tap _ || Tok _ => false,
+        };
+      }
+
+      return check(root);
+    }
+
+    Call? findWrapTargetForLoopOwner(ForX fx, String targetOwner) {
+      X cur = fx.body;
+      while (true) {
+        switch (cur) {
+          case Ref r when r.call == null:
+            cur = r.body;
+          case Named nm:
+            cur = nm.inner;
+          case Cond c:
+            if (RegExp(r"context\.isOn\('([^']*)'\)")
+                .allMatches(c.test)
+                .any((m) => m[1]!.split(' ').any((p) => p.startsWith('$targetOwner:')))) {
+              return null;
+            }
+            cur = c.item;
+          case Call c:
+            if (c.name != 'StateOwner' &&
+                c.name != 'StateToggle' &&
+                c.name != 'HtmlLink' &&
+                _isWrapSafeWidget(c, defNamesForWrap)) {
+              return c;
+            }
+            final ch = c.named['child'];
+            if (ch == null) return null;
+            if (c.pos.any((p) => exprTouchesOwner(p, targetOwner))) return null;
+            for (final e in c.named.entries) {
+              if (e.key != 'child' && exprTouchesOwner(e.value, targetOwner)) return null;
+            }
+            cur = ch;
+          default:
+            return null;
+        }
+      }
+    }
+
+    // Isolate loop-owned boolean state per iteration instead of sharing one
+    // screen-level ValueNotifier across all loop iterations.
+    for (final key in readBoolKeys.toList()) {
+      if (!writtenBoolKeys.contains(key)) continue;
+      final (owner, baseAtom) = key;
+      if (!ownerWrittenInLoop.contains(owner)) continue;
+      if (groupSlotsByOwner.containsKey(owner) || animPauseOwners.contains(owner)) continue;
+      final defs = ownerDefs[owner];
+      if (defs == null || defs.length != 1) continue;
+      final singleDef = defs.single;
+      if (singleDef != null && singleDef.owners.containsKey(owner)) continue;
+      final isPop = baseAtom == 'popover-open' && autoPopoverOwners.contains(owner);
+      final initVal = switch (baseAtom) {
+        'checked' => ownerInitialChecked[owner] ?? false,
+        'open' => ownerInitialOpen[owner] ?? false,
+        'popover-open' => ownerInitialPopover[owner] ?? false,
+        'placeholder-shown' => true,
+        _ => false,
+      };
+      final calls = ownerCallsByOwner[owner];
+      final touches = ownerTouchCalls[owner];
+      if (calls != null &&
+          calls.isNotEmpty &&
+          calls.every(loopOwnerCalls.contains) &&
+          touches != null &&
+          touches.every((t) => t != null && calls.contains(t))) {
+        for (final c in calls) {
+          final vName = localLoopVarNames.claim(loopLocalVarBase(owner, baseAtom));
+          (loopCallNotifiers[c] ??= []).add((
+            owner: owner,
+            atom: baseAtom,
+            varName: vName,
+            initialBool: initVal,
+            isAutoPopover: isPop,
+          ));
+        }
+        readBoolKeys.remove(key);
+        slotUsageInRoot.remove('b:$owner:$baseAtom');
+        slotUsageInDefs.remove('b:$owner:$baseAtom');
+        continue;
+      }
+      final loops = ownerLoops[owner];
+      if (loops == null || loops.isEmpty || loops.contains(null)) continue;
+      if (loops.length == 1) {
+        final target = findWrapTargetForLoopOwner(loops.single!, owner);
+        if (target != null) {
+          final vName = localLoopVarNames.claim(loopLocalVarBase(owner, baseAtom));
+          (loopWrapNotifiers[target] ??= []).add((
+            owner: owner,
+            atom: baseAtom,
+            varName: vName,
+            initialBool: initVal,
+            isAutoPopover: isPop,
+          ));
+          readBoolKeys.remove(key);
+          slotUsageInRoot.remove('b:$owner:$baseAtom');
+          slotUsageInDefs.remove('b:$owner:$baseAtom');
+          continue;
+        }
+      }
+      final writePaths = ownerWriteLoopPaths[owner];
+      final readPaths = ownerReadLoopPaths[owner];
+      if (!isPop &&
+          !ownerUnkeyableWritePath.contains(owner) &&
+          !ownerUnkeyableReadPath.contains(owner) &&
+          writePaths != null &&
+          writePaths.length == 1) {
+        final wPath = writePaths.values.single;
+        final wBinders = {for (final p in wPath) p.binder};
+        var readsValid = true;
+        final avoidTmp = <String>{...wBinders};
+        for (final rPath in readPaths?.values ?? const <List<({String binder, bool isInt})>>[]) {
+          if (rPath.length < wPath.length) {
+            readsValid = false;
+            break;
+          }
+          for (var i = 0; i < wPath.length; i++) {
+            if (rPath[i].binder != wPath[i].binder || rPath[i].isInt != wPath[i].isInt) {
+              readsValid = false;
+              break;
+            }
+          }
+          if (!readsValid) break;
+          for (var i = wPath.length; i < rPath.length; i++) {
+            if (wBinders.contains(rPath[i].binder)) {
+              readsValid = false;
+              break;
+            }
+            avoidTmp.add(rPath[i].binder);
+          }
+          if (!readsValid) break;
+        }
+        if (readsValid) {
+          final keyType = wPath.length == 1
+              ? (wPath.single.isInt ? 'int' : 'Object?')
+              : '(${[for (final p in wPath) p.isInt ? 'int' : 'Object?'].join(', ')})';
+          final keyExpr = wPath.length == 1
+              ? wPath.single.binder
+              : '(${[for (final p in wPath) p.binder].join(', ')})';
+          final tmpVar = freshLoopTmp(avoidTmp);
+          final field = usedFieldNames.claim('${cleanOwnerPrefix(owner)}${atomSuffix(baseAtom)}');
+          boolSetSlots[key] = (
+            fieldName: field,
+            keyType: keyType,
+            keyExpr: keyExpr,
+            tmpVar: tmpVar,
+            initialBool: initVal,
+            ownerName: owner,
+          );
+          readBoolKeys.remove(key);
+        }
+      }
     }
 
     for (final gName in usedGroupNames) {
@@ -2196,10 +3349,11 @@ extension _PureStates on Emitter {
     }
 
       final hasDynamicFlags = dynamicOwners.isNotEmpty;
-      final hasAnySlots = groupSlots.isNotEmpty || boolSlots.isNotEmpty || hasDynamicFlags;
+      final hasAnySlots = groupSlots.isNotEmpty || boolSlots.isNotEmpty || boolSetSlots.isNotEmpty || hasDynamicFlags;
       final activeSlotKeys = <String>{
         for (final g in groupSlots.keys) 'g:$g',
         for (final k in boolSlots.keys) 'b:${k.$1}:${k.$2}',
+        for (final k in boolSetSlots.keys) 'b:${k.$1}:${k.$2}',
       };
       final needsScope =
           hasAnySlots &&
@@ -2209,7 +3363,45 @@ extension _PureStates on Emitter {
               slotUsageInDefs.any(activeSlotKeys.contains));
     final controllerClass = '_${screenClass}StateController';
     final scopeClass = '_${screenClass}StateScope';
+    final helperNames = DartNames({
+      ..._libraryReservedNames(),
+      controllerClass,
+      scopeClass,
+      ...loopBinders,
+    });
+    String claimStatefulHelper(String base) {
+      if (!helperNames.contains(base) && !helperNames.contains('${base}State')) {
+        helperNames.claim(base);
+        helperNames.claim('${base}State');
+        return base;
+      }
+      for (var n = 2; ; n++) {
+        final cand = '$base$n';
+        if (!helperNames.contains(cand) && !helperNames.contains('${cand}State')) {
+          helperNames.claim(cand);
+          helperNames.claim('${cand}State');
+          return cand;
+        }
+      }
+    }
+
+    final localNotifierClass = claimStatefulHelper('_LocalNotifier');
+    final localHoverClass = claimStatefulHelper('_LocalHoverRegion');
+    final localPressClass = claimStatefulHelper('_LocalPressRegion');
+    final setHoverClass = claimStatefulHelper('_SetHoverRegion');
+    final setPressClass = claimStatefulHelper('_SetPressRegion');
+    final setFocusClass = claimStatefulHelper('_SetFocusRegion');
     final defNames = {for (final d in _defs) d.name};
+
+    String setBoolSetExpr(String nf, String keyExpr, String tmpVar, String rhs, bool initialBool) {
+      final addExpr = '{...$nf.value, $keyExpr}';
+      final remExpr = '{for (final $tmpVar in $nf.value) if ($tmpVar != $keyExpr) $tmpVar}';
+      if (rhs == 'true') return initialBool ? '$nf.value = $remExpr' : '$nf.value = $addExpr';
+      if (rhs == 'false') return initialBool ? '$nf.value = $addExpr' : '$nf.value = $remExpr';
+      return initialBool
+          ? '$nf.value = ($rhs) ? $remExpr : $addExpr'
+          : '$nf.value = ($rhs) ? $addExpr : $remExpr';
+    }
 
     // Allocate clean typed `bool` widget parameters for `_Def`s that read or
     // forward ambient enclosing `StateOwner` states (`hovered`, `pressed`, ...).
@@ -2371,6 +3563,7 @@ extension _PureStates on Emitter {
       required bool defIsStateful,
       ({String readExpr, String toggleStmt, String? dep, String? forwardCb})? curToggle,
       ({String readExpr, String Function(String) selectStmt, String? dep, String? forwardCb})? curGroup,
+      Map<(String, String), ({String varName, bool isAutoPopover})> localLoopNotifiers = const {},
     }) {
       final parts = <String>[];
       final deps = <String>{};
@@ -2454,6 +3647,12 @@ extension _PureStates on Emitter {
           }
           final isNeg = atom.startsWith('not(:') && atom.endsWith(')');
           final base = stripNot(atom);
+          if (localLoopNotifiers[(owner, base)] case final ln?) {
+            deps.add(ln.varName);
+            if (ln.isAutoPopover && !isNeg) autoPopNf = ln.varName;
+            parts.add(isNeg ? '!${ln.varName}.value' : '${ln.varName}.value');
+            continue;
+          }
           if (curDef != null) {
             if (localDefField[(curDef, owner, base)] case final lf?) {
               parts.add(isNeg ? '!$lf' : lf);
@@ -2508,6 +3707,14 @@ extension _PureStates on Emitter {
             parts.add(isNeg ? '!$nf.value' : '$nf.value');
             continue;
           }
+          if (boolSetSlots[(owner, base)] case final bs?) {
+            final nf = notifierExpr(bs.fieldName, inDef: inDef);
+            deps.add(nf);
+            final rawHas = '$nf.value.contains(${bs.keyExpr})';
+            final wantNeg = bs.initialBool ? !isNeg : isNeg;
+            parts.add(wantNeg ? '!$rawHas' : rawHas);
+            continue;
+          }
           return (expr: 'false', notifiers: const {}, autoPopoverNotifier: null);
         }
       }
@@ -2548,6 +3755,7 @@ extension _PureStates on Emitter {
       required bool defIsStateful,
       ({String readExpr, String toggleStmt, String? dep, String? forwardCb})? curToggle,
       ({String readExpr, String Function(String) selectStmt, String? dep, String? forwardCb})? curGroup,
+      Map<(String, String), ({String varName, bool isAutoPopover})> localLoopNotifiers = const {},
     }) {
       if (rawKey.startsWith('~toggle:')) {
         if (curToggle == null) return (stmt: '', popoverGroupExpr: null, closeStmt: null);
@@ -2575,6 +3783,20 @@ extension _PureStates on Emitter {
       final atom = cssStateAtoms(rawAtom).firstOrNull ?? rawAtom;
       final base = stripNot(atom);
       if (isTargetAtom(atom)) return (stmt: '', popoverGroupExpr: null, closeStmt: null);
+
+      if (localLoopNotifiers[(owner, base)] case final ln?) {
+        final nf = ln.varName;
+        final stmt = switch (action) {
+          'open' => '$nf.value = true;',
+          'close' => '$nf.value = false;',
+          _ => '$nf.value = !$nf.value;',
+        };
+        return (
+          stmt: stmt,
+          popoverGroupExpr: ln.isAutoPopover ? nf : null,
+          closeStmt: '$nf.value = false;',
+        );
+      }
 
       if (curDef != null) {
         if (localDefField[(curDef, owner, base)] case final lf?) {
@@ -2651,6 +3873,21 @@ extension _PureStates on Emitter {
           stmt: stmt,
           popoverGroupExpr: bSlot.isAutoPopover ? nf : null,
           closeStmt: '$nf.value = false;',
+        );
+      }
+      if (boolSetSlots[(owner, base)] case final bs?) {
+        final nf = notifierExpr(bs.fieldName, inDef: inDef);
+        final addExpr = '{...$nf.value, ${bs.keyExpr}}';
+        final remExpr = '{for (final ${bs.tmpVar} in $nf.value) if (${bs.tmpVar} != ${bs.keyExpr}) ${bs.tmpVar}}';
+        final stmt = switch (action) {
+          'open' => '${setBoolSetExpr(nf, bs.keyExpr, bs.tmpVar, 'true', bs.initialBool)};',
+          'close' => '${setBoolSetExpr(nf, bs.keyExpr, bs.tmpVar, 'false', bs.initialBool)};',
+          _ => '$nf.value = $nf.value.contains(${bs.keyExpr}) ? $remExpr : $addExpr;',
+        };
+        return (
+          stmt: stmt,
+          popoverGroupExpr: null,
+          closeStmt: '${setBoolSetExpr(nf, bs.keyExpr, bs.tmpVar, 'false', bs.initialBool)};',
         );
       }
       return (stmt: '', popoverGroupExpr: null, closeStmt: null);
@@ -2743,6 +3980,8 @@ extension _PureStates on Emitter {
                   );
                 }();
 
+      var localLoopNotifiers = const <(String, String), ({String varName, bool isAutoPopover})>{};
+
       ({X node, Set<String> deps, _SimpleTiming? timing}) walk(
         X x,
         String? curOwner,
@@ -2826,6 +4065,7 @@ extension _PureStates on Emitter {
               inDef: inDef,
               defOwners: defOwners,
               defIsStateful: defIsStateful,
+              localLoopNotifiers: localLoopNotifiers,
             );
             final expr = mut.stmt.endsWith(';') ? mut.stmt.substring(0, mut.stmt.length - 1) : mut.stmt;
             return (node: Lit(expr.isEmpty ? 'null' : expr, k: false), deps: const {}, timing: null);
@@ -2842,6 +4082,9 @@ extension _PureStates on Emitter {
             final base = stripNot(rawAtom);
             final valCode = c.pos[3].render(false);
             final rhs = isNeg ? '!($valCode)' : valCode;
+            if (localLoopNotifiers[(owner, base)] case final ln?) {
+              return (node: Lit('${ln.varName}.value = $rhs', k: false), deps: const {}, timing: null);
+            }
             if (curDef != null) {
               if (localDefField[(curDef, owner, base)] case final lf?) {
                 return (node: Lit('setState(() => $lf = $rhs)', k: false), deps: const {}, timing: null);
@@ -2861,18 +4104,34 @@ extension _PureStates on Emitter {
               final nf = notifierExpr(bSlot.fieldName, inDef: inDef);
               return (node: Lit('$nf.value = $rhs', k: false), deps: const {}, timing: null);
             }
+            if (boolSetSlots[(owner, base)] case final bs?) {
+              final nf = notifierExpr(bs.fieldName, inDef: inDef);
+              return (
+                node: Lit(setBoolSetExpr(nf, bs.keyExpr, bs.tmpVar, rhs, bs.initialBool), k: false),
+                deps: const {},
+                timing: null,
+              );
+            }
             return (node: const Lit('null', k: false), deps: const {}, timing: null);
 
           case Call c when c.name == 'StateOwner':
             final inner = c.named['child'] ?? (c.named['builder'] is Fn ? (c.named['builder']! as Fn).body : Call('SizedBox.shrink'));
             if (c.named.containsKey('localToggle')) {
               final prevToggle = curToggle;
-              if (localToggleBinding[c] case final bind?) {
+              final bind = localToggleBinding[c];
+              if (bind != null) {
                 if (bind.isLocal) {
                   curToggle = (
                     readExpr: bind.field,
                     toggleStmt: 'setState(() => ${bind.field} = !${bind.field});',
                     dep: null,
+                    forwardCb: null,
+                  );
+                } else if (bind.isLoopLocal) {
+                  curToggle = (
+                    readExpr: '${bind.field}.value',
+                    toggleStmt: '${bind.field}.value = !${bind.field}.value;',
+                    dep: bind.field,
                     forwardCb: null,
                   );
                 } else {
@@ -2889,16 +4148,32 @@ extension _PureStates on Emitter {
               curToggle = prevToggle;
               var out = res.node;
               if (res.deps.isNotEmpty) out = wrapListenable(out, res.deps);
+              if (bind != null && bind.isLoopLocal) {
+                emittedLocalNotifier = true;
+                out = Call(
+                  '$localNotifierClass<bool>',
+                  named: {'initial': bind.initArg, 'builder': Fn(bind.field, out)},
+                  ctorConst: false,
+                );
+              }
               return (node: out, deps: const {}, timing: null);
             }
             if (c.named.containsKey('localGroup')) {
               final prevGroup = curGroup;
-              if (localGroupBinding[c] case final bind?) {
+              final bind = localGroupBinding[c];
+              if (bind != null) {
                 if (bind.isLocal) {
                   curGroup = (
                     readExpr: bind.field,
                     selectStmt: (String v) => 'setState(() => ${bind.field} = $v);',
                     dep: null,
+                    forwardCb: null,
+                  );
+                } else if (bind.isLoopLocal) {
+                  curGroup = (
+                    readExpr: '${bind.field}.value',
+                    selectStmt: (String v) => '${bind.field}.value = $v;',
+                    dep: bind.field,
                     forwardCb: null,
                   );
                 } else {
@@ -2915,6 +4190,14 @@ extension _PureStates on Emitter {
               curGroup = prevGroup;
               var out = res.node;
               if (res.deps.isNotEmpty) out = wrapListenable(out, res.deps);
+              if (bind != null && bind.isLoopLocal) {
+                emittedLocalNotifier = true;
+                out = Call(
+                  '$localNotifierClass<int>',
+                  named: {'initial': Lit('${bind.initInt}'), 'builder': Fn(bind.field, out)},
+                  ctorConst: false,
+                );
+              }
               return (node: out, deps: const {}, timing: null);
             }
             final idVal = c.named['id'];
@@ -2928,7 +4211,27 @@ extension _PureStates on Emitter {
                 if (t != null && !t.isInstant) nextMotion[e.key] = t;
               }
             }
-            final innerRes = walk(inner, owner, nextMotion);
+            final callLns = loopCallNotifiers[c];
+            final prevLoopNotifiers = localLoopNotifiers;
+            if (callLns != null && callLns.isNotEmpty) {
+              localLoopNotifiers = {
+                ...localLoopNotifiers,
+                for (final ln in callLns) (ln.owner, ln.atom): (varName: ln.varName, isAutoPopover: ln.isAutoPopover),
+              };
+            }
+            late final ({X node, Set<String> deps, _SimpleTiming? timing}) innerRes;
+            try {
+              innerRes = walk(inner, owner, nextMotion);
+            } finally {
+              localLoopNotifiers = prevLoopNotifiers;
+            }
+            final activeLoopNotifiers = callLns != null && callLns.isNotEmpty
+                ? {
+                    ...prevLoopNotifiers,
+                    for (final ln in callLns)
+                      (ln.owner, ln.atom): (varName: ln.varName, isAutoPopover: ln.isAutoPopover),
+                  }
+                : prevLoopNotifiers;
             var out = innerRes.node;
             if (innerRes.deps.isNotEmpty) {
               out = wrapListenable(out, innerRes.deps);
@@ -2941,6 +4244,10 @@ extension _PureStates on Emitter {
               final localStmts = <String>[];
               final notifStmts = <String>[];
               void addFocusSet(String atom, String rhs) {
+                if (activeLoopNotifiers[(owner, atom)] case final ln?) {
+                  notifStmts.add('${ln.varName}.value = $rhs;');
+                  return;
+                }
                 if (curDef != null) {
                   if (localDefField[(curDef, owner, atom)] case final lf?) {
                     localStmts.add('$lf = $rhs;');
@@ -2959,51 +4266,192 @@ extension _PureStates on Emitter {
                   return;
                 }
                 final b = boolSlots[(owner, atom)];
-                if (b == null) return;
-                notifStmts.add('${notifierExpr(b.fieldName, inDef: inDef)}.value = $rhs;');
+                if (b != null) {
+                  notifStmts.add('${notifierExpr(b.fieldName, inDef: inDef)}.value = $rhs;');
+                  return;
+                }
+                if (boolSetSlots[(owner, atom)] case final bs?) {
+                  final nf = notifierExpr(bs.fieldName, inDef: inDef);
+                  notifStmts.add('${setBoolSetExpr(nf, bs.keyExpr, bs.tmpVar, rhs, bs.initialBool)};');
+                }
               }
 
-              if (hasFocus) {
-                addFocusSet('focus', 'hasFocus');
-                addFocusSet(
-                  'focus-visible',
-                  'hasFocus && FocusManager.instance.highlightMode == FocusHighlightMode.traditional',
-                );
+              final blockedFocusNames = <String>{
+                ...loopBinders,
+                for (final ln in activeLoopNotifiers.values) ln.varName,
+                if (curDef != null) ...[
+                  for (final p in curDef.params) p.$1,
+                  for (final s in curDef.localStates) ...s.fieldNames,
+                  for (final g in curDef.localGroups) g.fieldName,
+                  for (final dis in curDef.localDisclosures) dis.fieldName,
+                ],
+              };
+              var focusParam = 'hasFocus';
+              if (blockedFocusNames.contains(focusParam)) {
+                var n = 1;
+                while (true) {
+                  final cand = n == 1 ? 'isFocused' : 'isFocused$n';
+                  if (!blockedFocusNames.contains(cand)) {
+                    focusParam = cand;
+                    break;
+                  }
+                  n++;
+                }
               }
-              if (hasWithin) {
-                addFocusSet('focus-within', 'hasFocus');
-              }
-              if (localStmts.isNotEmpty || notifStmts.isNotEmpty) {
-                final allStmts = [
-                  if (localStmts.isNotEmpty)
-                    localStmts.length == 1
-                        ? 'setState(() => ${localStmts.single.substring(0, localStmts.single.length - 1)});'
-                        : 'setState(() { ${localStmts.join(' ')} });',
-                  ...notifStmts,
-                ];
+
+              final focusBs = hasFocus ? boolSetSlots[(owner, 'focus')] : null;
+              final focusVisBs = hasFocus ? boolSetSlots[(owner, 'focus-visible')] : null;
+              final focusWithinBs = hasWithin ? boolSetSlots[(owner, 'focus-within')] : null;
+              final setFocusSlots = [
+                if (focusBs != null) focusBs,
+                if (focusVisBs != null) focusVisBs,
+                if (focusWithinBs != null) focusWithinBs,
+              ];
+              final pureSetFocus =
+                  setFocusSlots.isNotEmpty &&
+                  setFocusSlots.every(
+                    (s) =>
+                        !s.initialBool &&
+                        s.keyType == setFocusSlots.first.keyType &&
+                        s.keyExpr == setFocusSlots.first.keyExpr,
+                  ) &&
+                  [
+                    if (hasFocus) 'focus',
+                    if (hasFocus) 'focus-visible',
+                    if (hasWithin) 'focus-within',
+                  ].every((atom) {
+                    if (boolSetSlots.containsKey((owner, atom))) return true;
+                    if (activeLoopNotifiers.containsKey((owner, atom))) return false;
+                    if (curDef != null &&
+                        (localDefField.containsKey((curDef, owner, atom)) ||
+                            typedNotifierParam.containsKey((curDef, owner, atom)))) {
+                      return false;
+                    }
+                    if (defOwners.containsKey(owner) && dynamicOwners.contains('$owner:$atom')) return false;
+                    if (boolSlots.containsKey((owner, atom))) return false;
+                    return true;
+                  });
+              if (pureSetFocus) {
+                emittedSetFocus = true;
+                if (focusBs != null) emittedSetFocusAtom = true;
+                if (focusVisBs != null) emittedSetFocusVisibleAtom = true;
+                if (focusWithinBs != null) emittedSetFocusWithinAtom = true;
+                if (hasWithin && !hasFocus) emittedSetFocusWithinOnly = true;
+                final refSlot = setFocusSlots.first;
                 out = Call(
-                  'Focus',
+                  '$setFocusClass<${refSlot.keyType}>',
                   named: {
-                    if (hasWithin && !hasFocus) 'canRequestFocus': const Lit('false'),
-                    if (hasWithin && !hasFocus) 'skipTraversal': const Lit('true'),
-                    'onFocusChange': Lit('(hasFocus) { ${allStmts.join(' ')} }', k: false),
+                    'value': Lit(refSlot.keyExpr, k: false),
+                    if (focusBs != null) 'focus': Lit(notifierExpr(focusBs.fieldName, inDef: inDef), k: false),
+                    if (focusVisBs != null)
+                      'focusVisible': Lit(notifierExpr(focusVisBs.fieldName, inDef: inDef), k: false),
+                    if (focusWithinBs != null)
+                      'focusWithin': Lit(notifierExpr(focusWithinBs.fieldName, inDef: inDef), k: false),
                     'child': out,
                   },
                   ctorConst: false,
                 );
+              } else {
+                if (hasFocus) {
+                  addFocusSet('focus', focusParam);
+                  addFocusSet(
+                    'focus-visible',
+                    '$focusParam && FocusManager.instance.highlightMode == FocusHighlightMode.traditional',
+                  );
+                }
+                if (hasWithin) {
+                  addFocusSet('focus-within', focusParam);
+                }
+                if (localStmts.isNotEmpty || notifStmts.isNotEmpty) {
+                  final allStmts = [
+                    if (localStmts.isNotEmpty)
+                      localStmts.length == 1
+                          ? 'setState(() => ${localStmts.single.substring(0, localStmts.single.length - 1)});'
+                          : 'setState(() { ${localStmts.join(' ')} });',
+                    ...notifStmts,
+                  ];
+                  out = Call(
+                    'Focus',
+                    named: {
+                      if (hasWithin && !hasFocus) 'canRequestFocus': const Lit('false'),
+                      if (hasWithin && !hasFocus) 'skipTraversal': const Lit('true'),
+                      'onFocusChange': Lit('($focusParam) { ${allStmts.join(' ')} }', k: false),
+                      'child': out,
+                    },
+                    ctorConst: false,
+                  );
+                }
               }
+            }
+
+            String freshCbParam(String base) {
+              final blocked = <String>{
+                ...loopBinders,
+                for (final ln in activeLoopNotifiers.values) ln.varName,
+                if (curDef != null) ...[
+                  for (final p in curDef.params) p.$1,
+                  for (final s in curDef.localStates) ...s.fieldNames,
+                  for (final g in curDef.localGroups) g.fieldName,
+                  for (final dis in curDef.localDisclosures) dis.fieldName,
+                ],
+              };
+              if (!blocked.contains(base)) return base;
+              var n = 2;
+              while (blocked.contains('$base$n')) {
+                n++;
+              }
+              return '$base$n';
             }
 
             if (c.named['press'] != null) {
               final localPress = curDef == null ? null : localDefField[(curDef, owner, 'active')];
               if (localPress != null) {
+                emittedLocalPress = true;
+                final p = freshCbParam('isPressed');
                 out = Call(
-                  'Listener',
+                  localPressClass,
                   named: {
-                    'behavior': const Lit('HitTestBehavior.translucent'),
-                    'onPointerDown': Fn('_', Lit('setState(() => $localPress = true)', k: false)),
-                    'onPointerUp': Fn('_', Lit('setState(() => $localPress = false)', k: false)),
-                    'onPointerCancel': Fn('_', Lit('setState(() => $localPress = false)', k: false)),
+                    'onChanged': Lit('($p) { if (mounted) { setState(() => $localPress = $p); } }', k: false),
+                    'child': out,
+                  },
+                  ctorConst: false,
+                );
+              } else if (boolSetSlots[(owner, 'active')] case final bs?) {
+                final nf = notifierExpr(bs.fieldName, inDef: inDef);
+                if (!bs.initialBool) {
+                  emittedSetPress = true;
+                  out = Call(
+                    '$setPressClass<${bs.keyType}>',
+                    named: {
+                      'notifier': Lit(nf, k: false),
+                      'value': Lit(bs.keyExpr, k: false),
+                      'child': out,
+                    },
+                    ctorConst: false,
+                  );
+                } else {
+                  emittedLocalPress = true;
+                  emittedLocalPressNotifier = true;
+                  final p = freshCbParam('isPressed');
+                  out = Call(
+                    localPressClass,
+                    named: {
+                      'notifier': Lit(nf, k: false),
+                      'onChanged': Fn(p, Lit(setBoolSetExpr(nf, bs.keyExpr, bs.tmpVar, p, bs.initialBool), k: false)),
+                      'child': out,
+                    },
+                    ctorConst: false,
+                  );
+                }
+              } else if (activeLoopNotifiers[(owner, 'active')] case final ln?) {
+                emittedLocalPress = true;
+                emittedLocalPressNotifier = true;
+                final p = freshCbParam('isPressed');
+                out = Call(
+                  localPressClass,
+                  named: {
+                    'notifier': Lit(ln.varName, k: false),
+                    'onChanged': Fn(p, Lit('${ln.varName}.value = $p', k: false)),
                     'child': out,
                   },
                   ctorConst: false,
@@ -3020,13 +4468,14 @@ extension _PureStates on Emitter {
                   nf = notifierExpr(b.fieldName, inDef: inDef);
                 }
                 if (nf != null) {
+                  emittedLocalPress = true;
+                  emittedLocalPressNotifier = true;
+                  final p = freshCbParam('isPressed');
                   out = Call(
-                    'Listener',
+                    localPressClass,
                     named: {
-                      'behavior': const Lit('HitTestBehavior.translucent'),
-                      'onPointerDown': Fn('_', Lit('$nf.value = true', k: false)),
-                      'onPointerUp': Fn('_', Lit('$nf.value = false', k: false)),
-                      'onPointerCancel': Fn('_', Lit('$nf.value = false', k: false)),
+                      'notifier': Lit(nf, k: false),
+                      'onChanged': Fn(p, Lit('$nf.value = $p', k: false)),
                       'child': out,
                     },
                     ctorConst: false,
@@ -3040,13 +4489,62 @@ extension _PureStates on Emitter {
             if (hasHover || cursor != null) {
               final localHover = hasHover && curDef != null ? localDefField[(curDef, owner, 'hover')] : null;
               if (localHover != null) {
+                emittedLocalHover = true;
+                if (cursor != null) emittedLocalHoverCursor = true;
+                final p = freshCbParam('isHovered');
                 out = Call(
-                  'MouseRegion',
+                  localHoverClass,
                   named: {
+                    'onChanged': Lit('($p) { if (mounted) { setState(() => $localHover = $p); } }', k: false),
                     if (cursor != null) 'cursor': cursor,
-                    'opaque': const Lit('false'),
-                    'onEnter': Fn('_', Lit('setState(() => $localHover = true)', k: false)),
-                    'onExit': Fn('_', Lit('setState(() => $localHover = false)', k: false)),
+                    'child': out,
+                  },
+                  ctorConst: false,
+                );
+              } else if (hasHover && boolSetSlots[(owner, 'hover')] != null) {
+                final bs = boolSetSlots[(owner, 'hover')]!;
+                final nf = notifierExpr(bs.fieldName, inDef: inDef);
+                if (!bs.initialBool) {
+                  emittedSetHover = true;
+                  if (cursor != null) emittedSetHoverCursor = true;
+                  out = Call(
+                    '$setHoverClass<${bs.keyType}>',
+                    named: {
+                      'notifier': Lit(nf, k: false),
+                      'value': Lit(bs.keyExpr, k: false),
+                      if (cursor != null) 'cursor': cursor,
+                      'child': out,
+                    },
+                    ctorConst: false,
+                  );
+                } else {
+                  emittedLocalHover = true;
+                  emittedLocalHoverNotifier = true;
+                  if (cursor != null) emittedLocalHoverCursor = true;
+                  final p = freshCbParam('isHovered');
+                  out = Call(
+                    localHoverClass,
+                    named: {
+                      'notifier': Lit(nf, k: false),
+                      'onChanged': Fn(p, Lit(setBoolSetExpr(nf, bs.keyExpr, bs.tmpVar, p, bs.initialBool), k: false)),
+                      if (cursor != null) 'cursor': cursor,
+                      'child': out,
+                    },
+                    ctorConst: false,
+                  );
+                }
+              } else if (hasHover && activeLoopNotifiers[(owner, 'hover')] != null) {
+                final ln = activeLoopNotifiers[(owner, 'hover')]!;
+                emittedLocalHover = true;
+                emittedLocalHoverNotifier = true;
+                if (cursor != null) emittedLocalHoverCursor = true;
+                final p = freshCbParam('isHovered');
+                out = Call(
+                  localHoverClass,
+                  named: {
+                    'notifier': Lit(ln.varName, k: false),
+                    'onChanged': Fn(p, Lit('${ln.varName}.value = $p', k: false)),
+                    if (cursor != null) 'cursor': cursor,
                     'child': out,
                   },
                   ctorConst: false,
@@ -3064,19 +4562,42 @@ extension _PureStates on Emitter {
                     nf = notifierExpr(b.fieldName, inDef: inDef);
                   }
                 }
-                if (nf != null || cursor != null) {
+                if (nf != null) {
+                  emittedLocalHover = true;
+                  emittedLocalHoverNotifier = true;
+                  if (cursor != null) emittedLocalHoverCursor = true;
+                  final p = freshCbParam('isHovered');
+                  out = Call(
+                    localHoverClass,
+                    named: {
+                      'notifier': Lit(nf, k: false),
+                      'onChanged': Fn(p, Lit('$nf.value = $p', k: false)),
+                      if (cursor != null) 'cursor': cursor,
+                      'child': out,
+                    },
+                    ctorConst: false,
+                  );
+                } else if (cursor != null) {
                   out = Call(
                     'MouseRegion',
                     named: {
-                      if (cursor != null) 'cursor': cursor,
+                      'cursor': cursor,
                       'opaque': const Lit('false'),
-                      if (nf != null) 'onEnter': Fn('_', Lit('$nf.value = true', k: false)),
-                      if (nf != null) 'onExit': Fn('_', Lit('$nf.value = false', k: false)),
                       'child': out,
                     },
                     ctorConst: false,
                   );
                 }
+              }
+            }
+            if (callLns != null && callLns.isNotEmpty) {
+              emittedLocalNotifier = true;
+              for (final ln in callLns.reversed) {
+                out = Call(
+                  '$localNotifierClass<bool>',
+                  named: {'initial': Lit('${ln.initialBool}'), 'builder': Fn(ln.varName, out)},
+                  ctorConst: false,
+                );
               }
             }
             return (node: out, deps: const {}, timing: null);
@@ -3110,6 +4631,7 @@ extension _PureStates on Emitter {
               defIsStateful: defIsStateful,
               curToggle: curToggle,
               curGroup: curGroup,
+              localLoopNotifiers: localLoopNotifiers,
             );
             if (mut.stmt.isEmpty) {
               return (node: child, deps: const {}, timing: null);
@@ -3178,6 +4700,7 @@ extension _PureStates on Emitter {
                 defIsStateful: defIsStateful,
                 curToggle: curToggle,
                 curGroup: curGroup,
+                localLoopNotifiers: localLoopNotifiers,
               );
               deps.addAll(itemRes.deps);
               deps.addAll(cond.notifiers);
@@ -3279,42 +4802,55 @@ extension _PureStates on Emitter {
             return (node: out, deps: deps, timing: pruned.isEmpty ? baseRes.timing : (timing ?? baseRes.timing));
 
           case Call c:
+            final wrapLns = loopWrapNotifiers[c];
+            final prevLoopNotifiers = localLoopNotifiers;
+            if (wrapLns != null && wrapLns.isNotEmpty) {
+              localLoopNotifiers = {
+                ...localLoopNotifiers,
+                for (final ln in wrapLns) (ln.owner, ln.atom): (varName: ln.varName, isAutoPopover: ln.isAutoPopover),
+              };
+            }
             final deps = <String>{};
             _SimpleTiming? propTiming;
             final newPos = <X>[];
-            for (final p in c.pos) {
-              final r = walk(p, curOwner, ownerMotion);
-              newPos.add(r.node);
-              deps.addAll(r.deps);
-              propTiming ??= r.timing;
-            }
             final newNamed = <String, X>{};
-            for (final e in c.named.entries) {
-              final r = walk(e.value, curOwner, ownerMotion);
-              newNamed[e.key] = r.node;
-              deps.addAll(r.deps);
-              if (e.key != 'child' && e.key != 'children' && r.timing != null) {
+            try {
+              for (final p in c.pos) {
+                final r = walk(p, curOwner, ownerMotion);
+                newPos.add(r.node);
+                deps.addAll(r.deps);
                 propTiming ??= r.timing;
               }
-            }
-            if (defAmbientParams[c.name] case final amb?) {
-              for (final e in amb.entries) {
-                if (newNamed.containsKey(e.value)) continue;
-                final cond = evalKey(
-                  ':${e.key}',
-                  curOwner,
-                  curDef: curDef,
-                  inDef: inDef,
-                  defOwners: defOwners,
-                  defIsStateful: defIsStateful,
-                  curToggle: curToggle,
-                  curGroup: curGroup,
-                );
-                deps.addAll(cond.notifiers);
-                newNamed[e.value] = cond.expr == 'false'
-                    ? const Lit('false')
-                    : (cond.expr == 'true' ? const Lit('true') : Lit(cond.expr, k: false));
+              for (final e in c.named.entries) {
+                final r = walk(e.value, curOwner, ownerMotion);
+                newNamed[e.key] = r.node;
+                deps.addAll(r.deps);
+                if (e.key != 'child' && e.key != 'children' && r.timing != null) {
+                  propTiming ??= r.timing;
+                }
               }
+              if (defAmbientParams[c.name] case final amb?) {
+                for (final e in amb.entries) {
+                  if (newNamed.containsKey(e.value)) continue;
+                  final cond = evalKey(
+                    ':${e.key}',
+                    curOwner,
+                    curDef: curDef,
+                    inDef: inDef,
+                    defOwners: defOwners,
+                    defIsStateful: defIsStateful,
+                    curToggle: curToggle,
+                    curGroup: curGroup,
+                    localLoopNotifiers: localLoopNotifiers,
+                  );
+                  deps.addAll(cond.notifiers);
+                  newNamed[e.value] = cond.expr == 'false'
+                      ? const Lit('false')
+                      : (cond.expr == 'true' ? const Lit('true') : Lit(cond.expr, k: false));
+                }
+              }
+            } finally {
+              localLoopNotifiers = prevLoopNotifiers;
             }
             if (defScopedParams[c.name] case final sc?) {
               if (sc['~toggleRead'] case final pName? when !newNamed.containsKey(pName)) {
@@ -3369,7 +4905,29 @@ extension _PureStates on Emitter {
             }
 
             if (deps.isNotEmpty && _isWrapSafeWidget(c, defNames)) {
-              return (node: wrapListenable(rebuilt, deps), deps: const {}, timing: null);
+              rebuilt = wrapListenable(rebuilt, deps);
+              if (wrapLns != null && wrapLns.isNotEmpty) {
+                emittedLocalNotifier = true;
+                for (final ln in wrapLns.reversed) {
+                  rebuilt = Call(
+                    '$localNotifierClass<bool>',
+                    named: {'initial': Lit('${ln.initialBool}'), 'builder': Fn(ln.varName, rebuilt)},
+                    ctorConst: false,
+                  );
+                }
+              }
+              return (node: rebuilt, deps: const {}, timing: null);
+            }
+            if (wrapLns != null && wrapLns.isNotEmpty) {
+              emittedLocalNotifier = true;
+              for (final ln in wrapLns.reversed) {
+                rebuilt = Call(
+                  '$localNotifierClass<bool>',
+                  named: {'initial': Lit('${ln.initialBool}'), 'builder': Fn(ln.varName, rebuilt)},
+                  ctorConst: false,
+                );
+              }
+              return (node: rebuilt, deps: const {}, timing: null);
             }
             return (node: rebuilt, deps: deps, timing: propTiming);
 
@@ -3469,6 +5027,7 @@ extension _PureStates on Emitter {
                 defIsStateful: defIsStateful,
                 curToggle: curToggle,
                 curGroup: curGroup,
+                localLoopNotifiers: localLoopNotifiers,
               );
               deps.addAll(res.notifiers);
               if (!negated) popNotifier ??= res.autoPopoverNotifier;
@@ -3635,9 +5194,15 @@ extension _PureStates on Emitter {
             final dataRes = f.data == null ? null : walk(f.data!, curOwner, ownerMotion);
             if (dataRes != null) deps.addAll(dataRes.deps);
             final bodyRes = walk(f.body, curOwner, ownerMotion);
+            var bodyNode = bodyRes.node;
+            if (bodyNode case final Cond cc when cc.test == 'true') {
+              bodyNode = cc.item;
+            } else if (bodyNode case final Cond cc when cc.test == 'false') {
+              return (node: Cond('false', f), deps: const {}, timing: null);
+            }
             deps.addAll(bodyRes.deps);
             return (
-              node: f.withParts(dataRes?.node, bodyRes.node),
+              node: f.withParts(dataRes?.node, bodyNode),
               deps: deps,
               timing: null,
             );
@@ -4010,13 +5575,33 @@ extension _PureStates on Emitter {
             '  static const _initialTrueFlags = <String>{${initialTrueFlags.map(str).join(', ')}};',
           for (final s in groupSlots.values) '  final ${s.fieldName} = ValueNotifier<int>(${s.initialInt});',
           for (final s in boolSlots.values) '  final ${s.fieldName} = ValueNotifier<bool>(${s.initialBool});',
+          for (final s in boolSetSlots.values)
+            '  final ${s.fieldName} = ValueNotifier<Set<${s.keyType}>>(<${s.keyType}>{});',
           if (hasDynamicFlags) '  final Map<String, ValueNotifier<bool>> _flags = <String, ValueNotifier<bool>>{};',
         ];
         final ctrlDispose = <String>[
           for (final s in groupSlots.values) '    ${s.fieldName}.dispose();',
-          for (final s in boolSlots.values) '    ${s.fieldName}.dispose();',
+          for (final e in boolSlots.entries) ...[
+            if (emittedLocalHoverNotifier && e.key.$2 == 'hover') '    $localHoverClass.cancel(${e.value.fieldName});',
+            if (emittedLocalPressNotifier && e.key.$2 == 'active') '    $localPressClass.cancel(${e.value.fieldName});',
+            '    ${e.value.fieldName}.dispose();',
+          ],
+          for (final e in boolSetSlots.entries) ...[
+            if (emittedSetHover && e.key.$2 == 'hover') '    $setHoverClass.cancel(${e.value.fieldName});',
+            if (emittedLocalHoverNotifier && e.key.$2 == 'hover' && e.value.initialBool)
+              '    $localHoverClass.cancel(${e.value.fieldName});',
+            if (emittedSetPress && e.key.$2 == 'active') '    $setPressClass.cancel(${e.value.fieldName});',
+            if (emittedLocalPressNotifier && e.key.$2 == 'active' && e.value.initialBool)
+              '    $localPressClass.cancel(${e.value.fieldName});',
+            if (emittedSetFocus &&
+                (e.key.$2 == 'focus' || e.key.$2 == 'focus-visible' || e.key.$2 == 'focus-within'))
+              '    $setFocusClass.cancel(${e.value.fieldName});',
+            '    ${e.value.fieldName}.dispose();',
+          ],
           if (hasDynamicFlags) ...[
             '    for (final n in _flags.values) {',
+            if (emittedLocalHoverNotifier) '      $localHoverClass.cancel(n);',
+            if (emittedLocalPressNotifier) '      $localPressClass.cancel(n);',
             '      n.dispose();',
             '    }',
           ],
@@ -4078,11 +5663,1051 @@ extension _PureStates on Emitter {
           _screenStateFields.add('final _${s.fieldName} = ValueNotifier<int>(${s.initialInt});');
           _screenStateDisposes.add('_${s.fieldName}.dispose();');
         }
-        for (final s in boolSlots.values) {
+        for (final e in boolSlots.entries) {
+          final s = e.value;
           _screenStateFields.add('final _${s.fieldName} = ValueNotifier<bool>(${s.initialBool});');
+          if (emittedLocalHoverNotifier && e.key.$2 == 'hover') {
+            _screenStateDisposes.add('$localHoverClass.cancel(_${s.fieldName});');
+          }
+          if (emittedLocalPressNotifier && e.key.$2 == 'active') {
+            _screenStateDisposes.add('$localPressClass.cancel(_${s.fieldName});');
+          }
+          _screenStateDisposes.add('_${s.fieldName}.dispose();');
+        }
+        for (final e in boolSetSlots.entries) {
+          final s = e.value;
+          _screenStateFields.add('final _${s.fieldName} = ValueNotifier<Set<${s.keyType}>>(<${s.keyType}>{});');
+          if (emittedSetHover && e.key.$2 == 'hover') {
+            _screenStateDisposes.add('$setHoverClass.cancel(_${s.fieldName});');
+          }
+          if (emittedLocalHoverNotifier && e.key.$2 == 'hover' && s.initialBool) {
+            _screenStateDisposes.add('$localHoverClass.cancel(_${s.fieldName});');
+          }
+          if (emittedSetPress && e.key.$2 == 'active') {
+            _screenStateDisposes.add('$setPressClass.cancel(_${s.fieldName});');
+          }
+          if (emittedLocalPressNotifier && e.key.$2 == 'active' && s.initialBool) {
+            _screenStateDisposes.add('$localPressClass.cancel(_${s.fieldName});');
+          }
+          if (emittedSetFocus &&
+              (e.key.$2 == 'focus' || e.key.$2 == 'focus-visible' || e.key.$2 == 'focus-within')) {
+            _screenStateDisposes.add('$setFocusClass.cancel(_${s.fieldName});');
+          }
           _screenStateDisposes.add('_${s.fieldName}.dispose();');
         }
       }
+    }
+
+    if (emittedSetHover) {
+      _pureStateDecls.add(
+        [
+          'class $setHoverClass<T> extends StatefulWidget {',
+          if (emittedSetHoverCursor)
+            '  const $setHoverClass({required this.notifier, required this.value, this.cursor = MouseCursor.defer, required this.child});'
+          else
+            '  const $setHoverClass({required this.notifier, required this.value, required this.child});',
+          '',
+          '  final ValueNotifier<Set<T>> notifier;',
+          '  final T value;',
+          if (emittedSetHoverCursor) '  final MouseCursor cursor;',
+          '  final Widget child;',
+          '',
+          '  static final _active = Expando<Map<Object?, Set<Object>>>();',
+          '  static final _pending = Expando<Set<void Function(PointerEvent)>>();',
+          '  static final _disposed = Expando<bool>();',
+          '',
+          '  static void cancel(ValueNotifier<Object?> notifier) {',
+          '    _disposed[notifier] = true;',
+          '    final routes = _pending[notifier];',
+          '    if (routes != null) {',
+          '      for (final r in routes.toList()) {',
+          '        WidgetsBinding.instance.pointerRouter.removeGlobalRoute(r);',
+          '      }',
+          '      routes.clear();',
+          '    }',
+          '    _active[notifier]?.clear();',
+          '  }',
+          '',
+          '  @override',
+          '  State<$setHoverClass<T>> createState() => ${setHoverClass}State<T>();',
+          '}',
+          '',
+          'class ${setHoverClass}State<T> extends State<$setHoverClass<T>> {',
+          '  final _devices = <int, (ValueNotifier<Set<T>>, T)>{};',
+          '',
+          '  void _removeKey(ValueNotifier<Set<T>> notifier, T key) {',
+          '    if ($setHoverClass._disposed[notifier] == true) {',
+          '      return;',
+          '    }',
+          '    final cur = notifier.value;',
+          '    if (cur.contains(key)) {',
+          '      notifier.value = {for (final k in cur) if (k != key) k};',
+          '    }',
+          '  }',
+          '',
+          '  @override',
+          '  void dispose() {',
+          '    final entries = _devices.entries.toList();',
+          '    _devices.clear();',
+          '    for (final entry in entries) {',
+          '      final device = entry.key;',
+          '      final (notifier, key) = entry.value;',
+          '      final token = (this, device);',
+          '      if ($setHoverClass._disposed[notifier] == true) {',
+          '        $setHoverClass._active[notifier]?[key]?.remove(token);',
+          '        continue;',
+          '      }',
+          '      final routes = $setHoverClass._pending[notifier] ??= <void Function(PointerEvent)>{};',
+          '      late final void Function(PointerEvent) route;',
+          '      route = (event) {',
+          '        if (event.device != device) {',
+          '          return;',
+          '        }',
+          '        WidgetsBinding.instance.pointerRouter.removeGlobalRoute(route);',
+          '        routes.remove(route);',
+          '        Future<void>.microtask(() {',
+          '          if ($setHoverClass._disposed[notifier] == true) {',
+          '            return;',
+          '          }',
+          '          $setHoverClass._active[notifier]?[key]?.remove(token);',
+          '          if ($setHoverClass._active[notifier]?[key]?.isEmpty ?? true) {',
+          '            _removeKey(notifier, key);',
+          '          }',
+          '        });',
+          '      };',
+          '      routes.add(route);',
+          '      WidgetsBinding.instance.pointerRouter.addGlobalRoute(route);',
+          '    }',
+          '    super.dispose();',
+          '  }',
+          '',
+          '  @override',
+          '  Widget build(BuildContext context) {',
+          '    return MouseRegion(',
+          if (emittedSetHoverCursor) '      cursor: widget.cursor,',
+          '      opaque: false,',
+          '      onEnter: (event) {',
+          '        if (!mounted) {',
+          '          return;',
+          '        }',
+          '        final device = event.device;',
+          '        final prev = _devices.remove(device);',
+          '        if (prev != null) {',
+          '          final (prevNotifier, prevKey) = prev;',
+          '          $setHoverClass._active[prevNotifier]?[prevKey]?.remove((this, device));',
+          '          if ($setHoverClass._active[prevNotifier]?[prevKey]?.isEmpty ?? true) {',
+          '            _removeKey(prevNotifier, prevKey);',
+          '          }',
+          '        }',
+          '        final notifier = widget.notifier;',
+          '        final key = widget.value;',
+          '        _devices[device] = (notifier, key);',
+          '        final map = $setHoverClass._active[notifier] ??= <Object?, Set<Object>>{};',
+          '        (map[key] ??= <Object>{}).add((this, device));',
+          '        final cur = notifier.value;',
+          '        if (!cur.contains(key)) {',
+          '          notifier.value = {...cur, key};',
+          '        }',
+          '      },',
+          '      onExit: (event) {',
+          '        final device = event.device;',
+          '        final prev = _devices.remove(device);',
+          '        if (prev == null) {',
+          '          return;',
+          '        }',
+          '        final (notifier, key) = prev;',
+          '        $setHoverClass._active[notifier]?[key]?.remove((this, device));',
+          '        if ($setHoverClass._active[notifier]?[key]?.isEmpty ?? true) {',
+          '          _removeKey(notifier, key);',
+          '        }',
+          '      },',
+          '      child: widget.child,',
+          '    );',
+          '  }',
+          '}',
+        ].join('\n'),
+      );
+    }
+
+    if (emittedSetPress) {
+      _pureStateDecls.add(
+        [
+          'class $setPressClass<T> extends StatefulWidget {',
+          '  const $setPressClass({required this.notifier, required this.value, required this.child});',
+          '',
+          '  final ValueNotifier<Set<T>> notifier;',
+          '  final T value;',
+          '  final Widget child;',
+          '',
+          '  static final _active = Expando<Map<Object?, Set<Object>>>();',
+          '  static final _pending = Expando<Set<void Function(PointerEvent)>>();',
+          '  static final _disposed = Expando<bool>();',
+          '',
+          '  static void cancel(ValueNotifier<Object?> notifier) {',
+          '    _disposed[notifier] = true;',
+          '    final routes = _pending[notifier];',
+          '    if (routes != null) {',
+          '      for (final r in routes.toList()) {',
+          '        WidgetsBinding.instance.pointerRouter.removeGlobalRoute(r);',
+          '      }',
+          '      routes.clear();',
+          '    }',
+          '    _active[notifier]?.clear();',
+          '  }',
+          '',
+          '  @override',
+          '  State<$setPressClass<T>> createState() => ${setPressClass}State<T>();',
+          '}',
+          '',
+          'class ${setPressClass}State<T> extends State<$setPressClass<T>> {',
+          '  final _pointers = <int, (ValueNotifier<Set<T>>, T)>{};',
+          '',
+          '  void _removeKey(ValueNotifier<Set<T>> notifier, T key) {',
+          '    if ($setPressClass._disposed[notifier] == true) {',
+          '      return;',
+          '    }',
+          '    final cur = notifier.value;',
+          '    if (cur.contains(key)) {',
+          '      notifier.value = {for (final k in cur) if (k != key) k};',
+          '    }',
+          '  }',
+          '',
+          '  void _releasePointer(int pointer) {',
+          '    final prev = _pointers.remove(pointer);',
+          '    if (prev == null) {',
+          '      return;',
+          '    }',
+          '    final (notifier, key) = prev;',
+          '    $setPressClass._active[notifier]?[key]?.remove((this, pointer));',
+          '    if ($setPressClass._active[notifier]?[key]?.isEmpty ?? true) {',
+          '      _removeKey(notifier, key);',
+          '    }',
+          '  }',
+          '',
+          '  @override',
+          '  void dispose() {',
+          '    final entries = _pointers.entries.toList();',
+          '    _pointers.clear();',
+          '    for (final entry in entries) {',
+          '      final pointer = entry.key;',
+          '      final (notifier, key) = entry.value;',
+          '      final token = (this, pointer);',
+          '      if ($setPressClass._disposed[notifier] == true) {',
+          '        $setPressClass._active[notifier]?[key]?.remove(token);',
+          '        continue;',
+          '      }',
+          '      final routes = $setPressClass._pending[notifier] ??= <void Function(PointerEvent)>{};',
+          '      late final void Function(PointerEvent) route;',
+          '      route = (event) {',
+          '        if (event.pointer != pointer || event.down) {',
+          '          return;',
+          '        }',
+          '        WidgetsBinding.instance.pointerRouter.removeGlobalRoute(route);',
+          '        routes.remove(route);',
+          '        Future<void>.microtask(() {',
+          '          if ($setPressClass._disposed[notifier] == true) {',
+          '            return;',
+          '          }',
+          '          $setPressClass._active[notifier]?[key]?.remove(token);',
+          '          if ($setPressClass._active[notifier]?[key]?.isEmpty ?? true) {',
+          '            _removeKey(notifier, key);',
+          '          }',
+          '        });',
+          '      };',
+          '      routes.add(route);',
+          '      WidgetsBinding.instance.pointerRouter.addGlobalRoute(route);',
+          '    }',
+          '    super.dispose();',
+          '  }',
+          '',
+          '  @override',
+          '  Widget build(BuildContext context) {',
+          '    return Listener(',
+          '      behavior: HitTestBehavior.translucent,',
+          '      onPointerDown: (event) {',
+          '        if (!mounted) {',
+          '          return;',
+          '        }',
+          '        final pointer = event.pointer;',
+          '        if (_pointers.containsKey(pointer)) {',
+          '          _releasePointer(pointer);',
+          '        }',
+          '        final notifier = widget.notifier;',
+          '        final key = widget.value;',
+          '        _pointers[pointer] = (notifier, key);',
+          '        final map = $setPressClass._active[notifier] ??= <Object?, Set<Object>>{};',
+          '        (map[key] ??= <Object>{}).add((this, pointer));',
+          '        final cur = notifier.value;',
+          '        if (!cur.contains(key)) {',
+          '          notifier.value = {...cur, key};',
+          '        }',
+          '      },',
+          '      onPointerUp: (event) => _releasePointer(event.pointer),',
+          '      onPointerCancel: (event) => _releasePointer(event.pointer),',
+          '      child: widget.child,',
+          '    );',
+          '  }',
+          '}',
+        ].join('\n'),
+      );
+    }
+
+    if (emittedSetFocus) {
+      final focusParams = [
+        'required this.value',
+        if (emittedSetFocusAtom) 'this.focus',
+        if (emittedSetFocusVisibleAtom) 'this.focusVisible',
+        if (emittedSetFocusWithinAtom) 'this.focusWithin',
+        'required this.child',
+      ].join(', ');
+      final withinOnlyExpr = [
+        if (emittedSetFocusAtom) 'w.focus == null',
+        if (emittedSetFocusVisibleAtom) 'w.focusVisible == null',
+      ].join(' && ');
+      final primaryExpr = [
+        if (emittedSetFocusAtom) 'w.focus',
+        if (emittedSetFocusVisibleAtom) 'w.focusVisible',
+        if (emittedSetFocusWithinAtom) 'w.focusWithin',
+      ].join(' ?? ');
+      _pureStateDecls.add(
+        [
+          'class $setFocusClass<T> extends StatefulWidget {',
+          '  const $setFocusClass({$focusParams});',
+          '',
+          '  final T value;',
+          if (emittedSetFocusAtom) '  final ValueNotifier<Set<T>>? focus;',
+          if (emittedSetFocusVisibleAtom) '  final ValueNotifier<Set<T>>? focusVisible;',
+          if (emittedSetFocusWithinAtom) '  final ValueNotifier<Set<T>>? focusWithin;',
+          '  final Widget child;',
+          '',
+          '  static final _active = Expando<Map<Object?, Set<Object>>>();',
+          '  static final _mounted = Expando<Map<Object?, Set<bool Function(int)>>>();',
+          '  static final _disposed = Expando<bool>();',
+          '',
+          '  static void cancel(ValueNotifier<Object?> notifier) {',
+          '    _disposed[notifier] = true;',
+          '    _active[notifier]?.clear();',
+          '    _mounted[notifier]?.clear();',
+          '  }',
+          '',
+          '  @override',
+          '  State<$setFocusClass<T>> createState() => ${setFocusClass}State<T>();',
+          '}',
+          '',
+          'class ${setFocusClass}State<T> extends State<$setFocusClass<T>> {',
+          '  final FocusNode _node = FocusNode();',
+          '  var _focused = false;',
+          '  var _targetIdx = -2;',
+          '  late T _focusedValue;',
+          '  ValueNotifier<Set<T>>? _focusedPrimary;',
+          if (emittedSetFocusAtom) '  ValueNotifier<Set<T>>? _focusNotifier;',
+          if (emittedSetFocusVisibleAtom) '  ValueNotifier<Set<T>>? _focusVisibleNotifier;',
+          if (emittedSetFocusWithinAtom) '  ValueNotifier<Set<T>>? _focusWithinNotifier;',
+          '  ValueNotifier<Set<T>>? _mountedPrimary;',
+          '  late T _mountedValue;',
+          '  var _isRegistered = false;',
+          '',
+          '  ValueNotifier<Set<T>>? _primaryOf($setFocusClass<T> w) => $primaryExpr;',
+          '',
+          '  int _primaryDescendantIndex() {',
+          '    if (_node.hasPrimaryFocus) {',
+          '      return -1;',
+          '    }',
+          '    final primary = FocusManager.instance.primaryFocus;',
+          '    if (primary == null) {',
+          '      return -2;',
+          '    }',
+          '    var idx = 0;',
+          '    for (final d in _node.descendants) {',
+          '      if (d == primary) {',
+          '        return idx;',
+          '      }',
+          '      if (d.canRequestFocus) {',
+          '        idx++;',
+          '      }',
+          '    }',
+          '    return -2;',
+          '  }',
+          '',
+          '  void _syncPrimary() {',
+          '    final idx = _primaryDescendantIndex();',
+          '    if (idx != -2 || !_node.hasFocus) {',
+          '      _targetIdx = idx;',
+          '    }',
+          '  }',
+          '',
+          '  bool _claimFocus(int targetIdx) {',
+          '    if (!mounted) {',
+          '      return false;',
+          '    }',
+          '    if (targetIdx == -1) {',
+          '      if (!_node.canRequestFocus) {',
+          '        return false;',
+          '      }',
+          '      if (!_node.hasPrimaryFocus) {',
+          '        _node.requestFocus();',
+          '      }',
+          '      return true;',
+          '    }',
+          '    if (targetIdx < 0) {',
+          '      return false;',
+          '    }',
+          '    var idx = 0;',
+          '    for (final d in _node.descendants) {',
+          '      if (d.canRequestFocus) {',
+          '        if (idx == targetIdx) {',
+          '          if (!d.hasPrimaryFocus) {',
+          '            d.requestFocus();',
+          '          }',
+          '          return true;',
+          '        }',
+          '        idx++;',
+          '      }',
+          '    }',
+          '    return false;',
+          '  }',
+          '',
+          '  void _unregisterMount() {',
+          '    if (!_isRegistered) {',
+          '      return;',
+          '    }',
+          '    _isRegistered = false;',
+          '    final primary = _mountedPrimary;',
+          '    _mountedPrimary = null;',
+          '    if (primary != null) {',
+          '      $setFocusClass._mounted[primary]?[_mountedValue]?.remove(_claimFocus);',
+          '    }',
+          '  }',
+          '',
+          '  void _registerMount() {',
+          '    _unregisterMount();',
+          '    final primary = _primaryOf(widget);',
+          '    if (primary == null || $setFocusClass._disposed[primary] == true) {',
+          '      return;',
+          '    }',
+          '    _isRegistered = true;',
+          '    _mountedPrimary = primary;',
+          '    _mountedValue = widget.value;',
+          '    final map = $setFocusClass._mounted[primary] ??= <Object?, Set<bool Function(int)>>{};',
+          '    (map[widget.value] ??= <bool Function(int)>{}).add(_claimFocus);',
+          '  }',
+          '',
+          '  @override',
+          '  void initState() {',
+          '    super.initState();',
+          '    _node.addListener(_syncPrimary);',
+          '    _registerMount();',
+          '  }',
+          '',
+          '  @override',
+          '  void didUpdateWidget(covariant $setFocusClass<T> oldWidget) {',
+          '    super.didUpdateWidget(oldWidget);',
+          '    final oldPrimary = _primaryOf(oldWidget);',
+          '    final newPrimary = _primaryOf(widget);',
+          '    if (oldPrimary != newPrimary || oldWidget.value != widget.value) {',
+          '      _registerMount();',
+          '      if (_focused && (_focusedPrimary != newPrimary || _focusedValue != widget.value)) {',
+          '        final live = _primaryDescendantIndex();',
+          '        _transferOrClear(targetIdx: live != -2 ? live : _targetIdx, unfocusSelf: true);',
+          '      }',
+          '    }',
+          '  }',
+          '',
+          '  @override',
+          '  void deactivate() {',
+          '    final live = _primaryDescendantIndex();',
+          '    if (live != -2) {',
+          '      _targetIdx = live;',
+          '    }',
+          '    _node.removeListener(_syncPrimary);',
+          '    super.deactivate();',
+          '  }',
+          '',
+          '  @override',
+          '  void activate() {',
+          '    super.activate();',
+          '    _node.addListener(_syncPrimary);',
+          '  }',
+          '',
+          '  void _addKey(ValueNotifier<Set<T>>? notifier, T key) {',
+          '    if (notifier == null || $setFocusClass._disposed[notifier] == true) {',
+          '      return;',
+          '    }',
+          '    final map = $setFocusClass._active[notifier] ??= <Object?, Set<Object>>{};',
+          '    (map[key] ??= <Object>{}).add(this);',
+          '    final cur = notifier.value;',
+          '    if (!cur.contains(key)) {',
+          '      notifier.value = {...cur, key};',
+          '    }',
+          '  }',
+          '',
+          '  void _removeKey(ValueNotifier<Set<T>>? notifier, T key) {',
+          '    if (notifier == null || $setFocusClass._disposed[notifier] == true) {',
+          '      return;',
+          '    }',
+          '    if ($setFocusClass._active[notifier]?[key]?.isEmpty ?? true) {',
+          '      final cur = notifier.value;',
+          '      if (cur.contains(key)) {',
+          '        notifier.value = {for (final k in cur) if (k != key) k};',
+          '      }',
+          '    }',
+          '  }',
+          '',
+          '  void _transferOrClear({required int targetIdx, required bool unfocusSelf}) {',
+          '    if (!_focused) {',
+          '      return;',
+          '    }',
+          '    _focused = false;',
+          '    _targetIdx = -2;',
+          '    final primary = _focusedPrimary;',
+          '    _focusedPrimary = null;',
+          '    final key = _focusedValue;',
+          if (emittedSetFocusAtom) '    final f = _focusNotifier;',
+          if (emittedSetFocusAtom) '    _focusNotifier = null;',
+          if (emittedSetFocusAtom) '    if (f != null) { $setFocusClass._active[f]?[key]?.remove(this); }',
+          if (emittedSetFocusVisibleAtom) '    final fv = _focusVisibleNotifier;',
+          if (emittedSetFocusVisibleAtom) '    _focusVisibleNotifier = null;',
+          if (emittedSetFocusVisibleAtom) '    if (fv != null) { $setFocusClass._active[fv]?[key]?.remove(this); }',
+          if (emittedSetFocusWithinAtom) '    final fw = _focusWithinNotifier;',
+          if (emittedSetFocusWithinAtom) '    _focusWithinNotifier = null;',
+          if (emittedSetFocusWithinAtom) '    if (fw != null) { $setFocusClass._active[fw]?[key]?.remove(this); }',
+          '    Future<void>.microtask(() {',
+          '      if (primary != null && $setFocusClass._disposed[primary] == true) {',
+          '        return;',
+          '      }',
+          '      final targets = primary == null ? null : $setFocusClass._mounted[primary]?[key];',
+          '      var claimed = false;',
+          '      if (targetIdx >= -1 && targets != null) {',
+          '        for (final claim in targets.toList()) {',
+          '          if (claim(targetIdx)) {',
+          '            claimed = true;',
+          '            break;',
+          '          }',
+          '        }',
+          '      }',
+          '      if (claimed) {',
+          if (emittedSetFocusVisibleAtom) ...[
+            '        if (fv != null && FocusManager.instance.highlightMode != FocusHighlightMode.traditional) {',
+            '          _removeKey(fv, key);',
+            '        }',
+          ],
+          '        return;',
+          '      }',
+          '      if (unfocusSelf && mounted && _node.hasFocus) {',
+          '        FocusManager.instance.primaryFocus?.unfocus();',
+          '      }',
+          if (emittedSetFocusAtom) '      _removeKey(f, key);',
+          if (emittedSetFocusVisibleAtom) '      _removeKey(fv, key);',
+          if (emittedSetFocusWithinAtom) '      _removeKey(fw, key);',
+          '    });',
+          '  }',
+          '',
+          '  void _clearFocused() {',
+          '    if (!_focused) {',
+          '      return;',
+          '    }',
+          '    _focused = false;',
+          '    _targetIdx = -2;',
+          '    _focusedPrimary = null;',
+          '    final key = _focusedValue;',
+          if (emittedSetFocusAtom) '    final f = _focusNotifier;',
+          if (emittedSetFocusAtom) '    _focusNotifier = null;',
+          if (emittedSetFocusAtom) '    if (f != null) { $setFocusClass._active[f]?[key]?.remove(this); }',
+          if (emittedSetFocusVisibleAtom) '    final fv = _focusVisibleNotifier;',
+          if (emittedSetFocusVisibleAtom) '    _focusVisibleNotifier = null;',
+          if (emittedSetFocusVisibleAtom) '    if (fv != null) { $setFocusClass._active[fv]?[key]?.remove(this); }',
+          if (emittedSetFocusWithinAtom) '    final fw = _focusWithinNotifier;',
+          if (emittedSetFocusWithinAtom) '    _focusWithinNotifier = null;',
+          if (emittedSetFocusWithinAtom) '    if (fw != null) { $setFocusClass._active[fw]?[key]?.remove(this); }',
+          if (emittedSetFocusAtom) '    _removeKey(f, key);',
+          if (emittedSetFocusVisibleAtom) '    _removeKey(fv, key);',
+          if (emittedSetFocusWithinAtom) '    _removeKey(fw, key);',
+          '  }',
+          '',
+          '  @override',
+          '  void dispose() {',
+          '    _unregisterMount();',
+          '    if (_focused) {',
+          '      final live = _primaryDescendantIndex();',
+          '      _transferOrClear(targetIdx: live != -2 ? live : _targetIdx, unfocusSelf: false);',
+          '    }',
+          '    _node.removeListener(_syncPrimary);',
+          '    _node.dispose();',
+          '    super.dispose();',
+          '  }',
+          '',
+          '  @override',
+          '  Widget build(BuildContext context) {',
+          if (emittedSetFocusWithinOnly && withinOnlyExpr.isNotEmpty) '    final w = widget;',
+          if (emittedSetFocusWithinOnly && withinOnlyExpr.isNotEmpty) '    final withinOnly = $withinOnlyExpr;',
+          '    return Focus(',
+          '      focusNode: _node,',
+          if (emittedSetFocusWithinOnly)
+            withinOnlyExpr.isEmpty ? '      canRequestFocus: false,' : '      canRequestFocus: !withinOnly,',
+          if (emittedSetFocusWithinOnly)
+            withinOnlyExpr.isEmpty ? '      skipTraversal: true,' : '      skipTraversal: withinOnly,',
+          '      onFocusChange: (isFocused) {',
+          '        if (isFocused) {',
+          '          _clearFocused();',
+          '          _focused = true;',
+          '          _targetIdx = _primaryDescendantIndex();',
+          '          _focusedPrimary = _primaryOf(widget);',
+          '          _focusedValue = widget.value;',
+          if (emittedSetFocusAtom) '          _focusNotifier = widget.focus;',
+          if (emittedSetFocusAtom) '          _addKey(widget.focus, widget.value);',
+          if (emittedSetFocusVisibleAtom) ...[
+            '          if (FocusManager.instance.highlightMode == FocusHighlightMode.traditional) {',
+            '            _focusVisibleNotifier = widget.focusVisible;',
+            '            _addKey(widget.focusVisible, widget.value);',
+            '          }',
+          ],
+          if (emittedSetFocusWithinAtom) '          _focusWithinNotifier = widget.focusWithin;',
+          if (emittedSetFocusWithinAtom) '          _addKey(widget.focusWithin, widget.value);',
+          '        } else {',
+          '          _clearFocused();',
+          '        }',
+          '      },',
+          '      child: widget.child,',
+          '    );',
+          '  }',
+          '}',
+        ].join('\n'),
+      );
+    }
+
+    if (emittedLocalHover) {
+      final hoverParams = [
+        if (emittedLocalHoverNotifier) 'this.notifier',
+        'required this.onChanged',
+        if (emittedLocalHoverCursor) 'this.cursor = MouseCursor.defer',
+        'required this.child',
+      ].join(', ');
+      if (emittedLocalHoverNotifier) {
+        _pureStateDecls.add(
+          [
+            'class $localHoverClass extends StatefulWidget {',
+            '  const $localHoverClass({$hoverParams});',
+            '',
+            '  final ValueNotifier<Object?>? notifier;',
+            '  final void Function(bool) onChanged;',
+            if (emittedLocalHoverCursor) '  final MouseCursor cursor;',
+            '  final Widget child;',
+            '',
+            '  static final _active = Expando<Set<Object>>();',
+            '  static final _pending = Expando<Set<void Function(PointerEvent)>>();',
+            '  static final _disposed = Expando<bool>();',
+            '',
+            '  static void cancel(ValueNotifier<Object?> notifier) {',
+            '    _disposed[notifier] = true;',
+            '    final routes = _pending[notifier];',
+            '    if (routes != null) {',
+            '      for (final r in routes.toList()) {',
+            '        WidgetsBinding.instance.pointerRouter.removeGlobalRoute(r);',
+            '      }',
+            '      routes.clear();',
+            '    }',
+            '    _active[notifier]?.clear();',
+            '  }',
+            '',
+            '  @override',
+            '  State<$localHoverClass> createState() => ${localHoverClass}State();',
+            '}',
+            '',
+            'class ${localHoverClass}State extends State<$localHoverClass> {',
+            '  final _devices = <int, (ValueNotifier<Object?>?, void Function(bool))>{};',
+            '  var _stateDisposed = false;',
+            '',
+            '  void _releaseDevice(int device) {',
+            '    final prev = _devices.remove(device);',
+            '    if (prev == null) {',
+            '      return;',
+            '    }',
+            '    final (notifier, onChanged) = prev;',
+            '    if (notifier != null) {',
+            '      if ($localHoverClass._disposed[notifier] == true) {',
+            '        return;',
+            '      }',
+            '      final active = $localHoverClass._active[notifier];',
+            '      active?.remove((this, device));',
+            '      if (active == null || active.isEmpty) {',
+            '        onChanged(false);',
+            '      }',
+            '      return;',
+            '    }',
+            '    if (_stateDisposed || !mounted) {',
+            '      return;',
+            '    }',
+            '    if (_devices.isEmpty) {',
+            '      onChanged(false);',
+            '    }',
+            '  }',
+            '',
+            '  @override',
+            '  void dispose() {',
+            '    _stateDisposed = true;',
+            '    final entries = _devices.entries.toList();',
+            '    _devices.clear();',
+            '    for (final entry in entries) {',
+            '      final device = entry.key;',
+            '      final (notifier, onChanged) = entry.value;',
+            '      if (notifier == null) {',
+            '        continue;',
+            '      }',
+            '      final token = (this, device);',
+            '      if ($localHoverClass._disposed[notifier] == true) {',
+            '        $localHoverClass._active[notifier]?.remove(token);',
+            '        continue;',
+            '      }',
+            '      final routes = $localHoverClass._pending[notifier] ??= <void Function(PointerEvent)>{};',
+            '      late final void Function(PointerEvent) route;',
+            '      route = (event) {',
+            '        if (event.device != device) {',
+            '          return;',
+            '        }',
+            '        WidgetsBinding.instance.pointerRouter.removeGlobalRoute(route);',
+            '        routes.remove(route);',
+            '        Future<void>.microtask(() {',
+            '          if ($localHoverClass._disposed[notifier] == true) {',
+            '            return;',
+            '          }',
+            '          final active = $localHoverClass._active[notifier];',
+            '          active?.remove(token);',
+            '          if (active == null || active.isEmpty) {',
+            '            onChanged(false);',
+            '          }',
+            '        });',
+            '      };',
+            '      routes.add(route);',
+            '      WidgetsBinding.instance.pointerRouter.addGlobalRoute(route);',
+            '    }',
+            '    super.dispose();',
+            '  }',
+            '',
+            '  @override',
+            '  Widget build(BuildContext context) {',
+            '    return MouseRegion(',
+            if (emittedLocalHoverCursor) '      cursor: widget.cursor,',
+            '      opaque: false,',
+            '      onEnter: (event) {',
+            '        if (_stateDisposed || !mounted) {',
+            '          return;',
+            '        }',
+            '        final device = event.device;',
+            '        if (_devices.containsKey(device)) {',
+            '          _releaseDevice(device);',
+            '        }',
+            '        final notifier = widget.notifier;',
+            '        if (notifier != null) {',
+            '          if ($localHoverClass._disposed[notifier] == true) {',
+            '            return;',
+            '          }',
+            '          final active = $localHoverClass._active[notifier] ??= <Object>{};',
+            '          final wasEmpty = active.isEmpty;',
+            '          active.add((this, device));',
+            '          _devices[device] = (notifier, widget.onChanged);',
+            '          if (wasEmpty) {',
+            '            widget.onChanged(true);',
+            '          }',
+            '          return;',
+            '        }',
+            '        final wasEmpty = _devices.isEmpty;',
+            '        _devices[device] = (null, widget.onChanged);',
+            '        if (wasEmpty) {',
+            '          widget.onChanged(true);',
+            '        }',
+            '      },',
+            '      onExit: (event) => _releaseDevice(event.device),',
+            '      child: widget.child,',
+            '    );',
+            '  }',
+            '}',
+          ].join('\n'),
+        );
+      } else {
+        _pureStateDecls.add(
+          [
+            'class $localHoverClass extends StatefulWidget {',
+            '  const $localHoverClass({$hoverParams});',
+            '',
+            '  final void Function(bool) onChanged;',
+            if (emittedLocalHoverCursor) '  final MouseCursor cursor;',
+            '  final Widget child;',
+            '',
+            '  @override',
+            '  State<$localHoverClass> createState() => ${localHoverClass}State();',
+            '}',
+            '',
+            'class ${localHoverClass}State extends State<$localHoverClass> {',
+            '  final _devices = <int>{};',
+            '  var _disposed = false;',
+            '',
+            '  @override',
+            '  void dispose() {',
+            '    _disposed = true;',
+            '    _devices.clear();',
+            '    super.dispose();',
+            '  }',
+            '',
+            '  @override',
+            '  Widget build(BuildContext context) {',
+            '    return MouseRegion(',
+            if (emittedLocalHoverCursor) '      cursor: widget.cursor,',
+            '      opaque: false,',
+            '      onEnter: (event) {',
+            '        if (_disposed || !mounted) {',
+            '          return;',
+            '        }',
+            '        final wasEmpty = _devices.isEmpty;',
+            '        _devices.add(event.device);',
+            '        if (wasEmpty) {',
+            '          widget.onChanged(true);',
+            '        }',
+            '      },',
+            '      onExit: (event) {',
+            '        if (!_devices.remove(event.device) || _disposed || !mounted) {',
+            '          return;',
+            '        }',
+            '        if (_devices.isEmpty) {',
+            '          widget.onChanged(false);',
+            '        }',
+            '      },',
+            '      child: widget.child,',
+            '    );',
+            '  }',
+            '}',
+          ].join('\n'),
+        );
+      }
+    }
+
+    if (emittedLocalPress) {
+      if (emittedLocalPressNotifier) {
+        _pureStateDecls.add(
+          [
+            'class $localPressClass extends StatefulWidget {',
+            '  const $localPressClass({this.notifier, required this.onChanged, required this.child});',
+            '',
+            '  final ValueNotifier<Object?>? notifier;',
+            '  final void Function(bool) onChanged;',
+            '  final Widget child;',
+            '',
+            '  static final _active = Expando<Set<Object>>();',
+            '  static final _pending = Expando<Set<void Function(PointerEvent)>>();',
+            '  static final _disposed = Expando<bool>();',
+            '',
+            '  static void cancel(ValueNotifier<Object?> notifier) {',
+            '    _disposed[notifier] = true;',
+            '    final routes = _pending[notifier];',
+            '    if (routes != null) {',
+            '      for (final r in routes.toList()) {',
+            '        WidgetsBinding.instance.pointerRouter.removeGlobalRoute(r);',
+            '      }',
+            '      routes.clear();',
+            '    }',
+            '    _active[notifier]?.clear();',
+            '  }',
+            '',
+            '  @override',
+            '  State<$localPressClass> createState() => ${localPressClass}State();',
+            '}',
+            '',
+            'class ${localPressClass}State extends State<$localPressClass> {',
+            '  final _pointers = <int, (ValueNotifier<Object?>?, void Function(bool))>{};',
+            '  var _stateDisposed = false;',
+            '',
+            '  void _release(int pointer) {',
+            '    final prev = _pointers.remove(pointer);',
+            '    if (prev == null) {',
+            '      return;',
+            '    }',
+            '    final (notifier, onChanged) = prev;',
+            '    if (notifier != null) {',
+            '      if ($localPressClass._disposed[notifier] == true) {',
+            '        return;',
+            '      }',
+            '      final active = $localPressClass._active[notifier];',
+            '      active?.remove((this, pointer));',
+            '      if (active == null || active.isEmpty) {',
+            '        onChanged(false);',
+            '      }',
+            '      return;',
+            '    }',
+            '    if (_stateDisposed || !mounted) {',
+            '      return;',
+            '    }',
+            '    if (_pointers.isEmpty) {',
+            '      onChanged(false);',
+            '    }',
+            '  }',
+            '',
+            '  @override',
+            '  void dispose() {',
+            '    _stateDisposed = true;',
+            '    final entries = _pointers.entries.toList();',
+            '    _pointers.clear();',
+            '    for (final entry in entries) {',
+            '      final pointer = entry.key;',
+            '      final (notifier, onChanged) = entry.value;',
+            '      if (notifier == null) {',
+            '        continue;',
+            '      }',
+            '      final token = (this, pointer);',
+            '      if ($localPressClass._disposed[notifier] == true) {',
+            '        $localPressClass._active[notifier]?.remove(token);',
+            '        continue;',
+            '      }',
+            '      final routes = $localPressClass._pending[notifier] ??= <void Function(PointerEvent)>{};',
+            '      late final void Function(PointerEvent) route;',
+            '      route = (event) {',
+            '        if (event.pointer != pointer || event.down) {',
+            '          return;',
+            '        }',
+            '        WidgetsBinding.instance.pointerRouter.removeGlobalRoute(route);',
+            '        routes.remove(route);',
+            '        Future<void>.microtask(() {',
+            '          if ($localPressClass._disposed[notifier] == true) {',
+            '            return;',
+            '          }',
+            '          final active = $localPressClass._active[notifier];',
+            '          active?.remove(token);',
+            '          if (active == null || active.isEmpty) {',
+            '            onChanged(false);',
+            '          }',
+            '        });',
+            '      };',
+            '      routes.add(route);',
+            '      WidgetsBinding.instance.pointerRouter.addGlobalRoute(route);',
+            '    }',
+            '    super.dispose();',
+            '  }',
+            '',
+            '  @override',
+            '  Widget build(BuildContext context) {',
+            '    return Listener(',
+            '      behavior: HitTestBehavior.translucent,',
+            '      onPointerDown: (event) {',
+            '        if (_stateDisposed || !mounted) {',
+            '          return;',
+            '        }',
+            '        final pointer = event.pointer;',
+            '        if (_pointers.containsKey(pointer)) {',
+            '          _release(pointer);',
+            '        }',
+            '        final notifier = widget.notifier;',
+            '        if (notifier != null) {',
+            '          if ($localPressClass._disposed[notifier] == true) {',
+            '            return;',
+            '          }',
+            '          final active = $localPressClass._active[notifier] ??= <Object>{};',
+            '          final wasEmpty = active.isEmpty;',
+            '          active.add((this, pointer));',
+            '          _pointers[pointer] = (notifier, widget.onChanged);',
+            '          if (wasEmpty) {',
+            '            widget.onChanged(true);',
+            '          }',
+            '          return;',
+            '        }',
+            '        final wasEmpty = _pointers.isEmpty;',
+            '        _pointers[pointer] = (null, widget.onChanged);',
+            '        if (wasEmpty) {',
+            '          widget.onChanged(true);',
+            '        }',
+            '      },',
+            '      onPointerUp: (event) => _release(event.pointer),',
+            '      onPointerCancel: (event) => _release(event.pointer),',
+            '      child: widget.child,',
+            '    );',
+            '  }',
+            '}',
+          ].join('\n'),
+        );
+      } else {
+        _pureStateDecls.add(
+          [
+            'class $localPressClass extends StatefulWidget {',
+            '  const $localPressClass({required this.onChanged, required this.child});',
+            '',
+            '  final void Function(bool) onChanged;',
+            '  final Widget child;',
+            '',
+            '  @override',
+            '  State<$localPressClass> createState() => ${localPressClass}State();',
+            '}',
+            '',
+            'class ${localPressClass}State extends State<$localPressClass> {',
+            '  final _pointers = <int>{};',
+            '  var _disposed = false;',
+            '',
+            '  void _release(int pointer) {',
+            '    if (!_pointers.remove(pointer) || _disposed || !mounted) {',
+            '      return;',
+            '    }',
+            '    if (_pointers.isEmpty) {',
+            '      widget.onChanged(false);',
+            '    }',
+            '  }',
+            '',
+            '  @override',
+            '  void dispose() {',
+            '    _disposed = true;',
+            '    _pointers.clear();',
+            '    super.dispose();',
+            '  }',
+            '',
+            '  @override',
+            '  Widget build(BuildContext context) {',
+            '    return Listener(',
+            '      behavior: HitTestBehavior.translucent,',
+            '      onPointerDown: (event) {',
+            '        if (_disposed || !mounted) {',
+            '          return;',
+            '        }',
+            '        final wasEmpty = _pointers.isEmpty;',
+            '        _pointers.add(event.pointer);',
+            '        if (wasEmpty) {',
+            '          widget.onChanged(true);',
+            '        }',
+            '      },',
+            '      onPointerUp: (event) => _release(event.pointer),',
+            '      onPointerCancel: (event) => _release(event.pointer),',
+            '      child: widget.child,',
+            '    );',
+            '  }',
+            '}',
+          ].join('\n'),
+        );
+      }
+    }
+
+    if (emittedLocalNotifier) {
+      _pureStateDecls.add(
+        [
+          'class $localNotifierClass<T> extends StatefulWidget {',
+          '  const $localNotifierClass({required this.initial, required this.builder});',
+          '',
+          '  final T initial;',
+          '  final Widget Function(ValueNotifier<T>) builder;',
+          '',
+          '  @override',
+          '  State<$localNotifierClass<T>> createState() => ${localNotifierClass}State<T>();',
+          '}',
+          '',
+          'class ${localNotifierClass}State<T> extends State<$localNotifierClass<T>> {',
+          '  late final _notifier = ValueNotifier<T>(widget.initial);',
+          '',
+          '  @override',
+          '  void dispose() {',
+          if (emittedLocalHoverNotifier) '    $localHoverClass.cancel(_notifier);',
+          if (emittedLocalPressNotifier) '    $localPressClass.cancel(_notifier);',
+          '    _notifier.dispose();',
+          '    super.dispose();',
+          '  }',
+          '',
+          '  @override',
+          '  Widget build(BuildContext context) => widget.builder(_notifier);',
+          '}',
+        ].join('\n'),
+      );
     }
 
     // 10. Clear all legacy CssStates tables so zero CssStates/Timing/CssAnimation

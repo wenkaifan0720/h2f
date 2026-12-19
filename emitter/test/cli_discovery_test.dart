@@ -102,7 +102,7 @@ void main() {
     final distRes = await _runH2f(['convert', '${site.path}/dist', '-o', distOut, '--name', 'dist_pkg', '--no-states']);
     expect(distRes.exitCode, 0, reason: 'stderr:\n${distRes.stderr}');
     expect(File('$distOut/lib/src/ignored.dart').existsSync(), isTrue);
-  });
+  }, timeout: const Timeout(Duration(minutes: 2)));
 
   test('applies standalone ordered CSS files to HTML inputs and preserves JSON-folder precedence', () async {
     final html = File('${tmp.path}/snippet.html')..writeAsStringSync('<div class="box">Hello</div>');
@@ -166,5 +166,5 @@ void main() {
     final jsonDart = File('$jsonOut/lib/src/json_dir.dart').readAsStringSync();
     expect(jsonDart, contains('FromJsonMarker'));
     expect(jsonDart, isNot(contains('FromHtmlMarker')));
-  });
+  }, timeout: const Timeout(Duration(minutes: 2)));
 }

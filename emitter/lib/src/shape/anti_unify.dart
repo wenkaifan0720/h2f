@@ -683,7 +683,9 @@ class CrossScreenFactorer {
             if (!identical(nv, e.value)) diff = true;
             named[e.key] = nv;
           }
-          return diff ? (Call(c.name, pos: pos, named: named, ctorConst: c.ctorConst)..why = c.why) : c;
+          return diff
+              ? (Call(c.name, pos: pos, named: named, ctorConst: c.ctorConst, hostCall: c.hostCall)..why = c.why)
+              : c;
         case MapX m:
           var diff = false;
           final items = [
@@ -2044,7 +2046,9 @@ class CrossScreenFactorer {
             if (!identical(nv, e.value)) diff = true;
             named[e.key] = nv;
           }
-          return diff ? (Call(c.name, pos: pos, named: named, ctorConst: c.ctorConst)..why = c.why) : c;
+          return diff
+              ? (Call(c.name, pos: pos, named: named, ctorConst: c.ctorConst, hostCall: c.hostCall)..why = c.why)
+              : c;
         case MapX m:
           var diff = false;
           final items = [
@@ -2255,7 +2259,9 @@ class CrossScreenFactorer {
                 }
               }
             }
-            out = diff ? (Call(c.name, pos: pos, named: named, ctorConst: c.ctorConst)..why = c.why) : c;
+            out = diff
+                ? (Call(c.name, pos: pos, named: named, ctorConst: c.ctorConst, hostCall: c.hostCall)..why = c.why)
+                : c;
           }
         case Ref r:
           if (r.call != null) {

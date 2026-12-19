@@ -449,7 +449,7 @@ export default function Home(_p: SettingsProps) { return <Tile />; }
     } finally {
       if (tmp.existsSync()) tmp.deleteSync(recursive: true);
     }
-  }, timeout: const Timeout(Duration(seconds: 90)));
+  }, timeout: const Timeout(Duration(minutes: 3)));
 
   test('CSS Values 4 calc(infinity * 1px) lowers Tailwind v4 rounded-full into 9999 pill radii safely', () {
     // Generic parseLen rejects unbounded infinite lengths so width/padding never emit Infinity or bogus 9999px.

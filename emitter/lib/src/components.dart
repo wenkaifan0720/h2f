@@ -795,19 +795,60 @@ class Interact extends StatefulWidget {
 class _InteractState extends State<Interact> {
   var _hovered = false;
   var _pressed = false;
+  final _devices = <int>{};
+  final _pointers = <int>{};
+  var _disposed = false;
+
+  void _releasePointer(int pointer) {
+    if (!_pointers.remove(pointer) || _disposed || !mounted) {
+      return;
+    }
+    if (_pointers.isEmpty) {
+      setState(() => _pressed = false);
+    }
+  }
+
+  @override
+  void dispose() {
+    _disposed = true;
+    _devices.clear();
+    _pointers.clear();
+    super.dispose();
+  }
 
   @override
   Widget build(BuildContext context) {
     return MouseRegion(
       cursor: widget.cursor,
       opaque: false,
-      onEnter: (_) => setState(() => _hovered = true),
-      onExit: (_) => setState(() => _hovered = false),
+      onEnter: (event) {
+        if (_disposed || !mounted) {
+          return;
+        }
+        if (_devices.add(event.device) && _devices.length == 1) {
+          setState(() => _hovered = true);
+        }
+      },
+      onExit: (event) {
+        if (!_devices.remove(event.device) || _disposed || !mounted) {
+          return;
+        }
+        if (_devices.isEmpty) {
+          setState(() => _hovered = false);
+        }
+      },
       child: Listener(
         behavior: .translucent,
-        onPointerDown: (_) => setState(() => _pressed = true),
-        onPointerUp: (_) => setState(() => _pressed = false),
-        onPointerCancel: (_) => setState(() => _pressed = false),
+        onPointerDown: (event) {
+          if (_disposed || !mounted) {
+            return;
+          }
+          if (_pointers.add(event.pointer) && _pointers.length == 1) {
+            setState(() => _pressed = true);
+          }
+        },
+        onPointerUp: (event) => _releasePointer(event.pointer),
+        onPointerCancel: (event) => _releasePointer(event.pointer),
         child: widget.builder(context, _hovered, _pressed),
       ),
     );

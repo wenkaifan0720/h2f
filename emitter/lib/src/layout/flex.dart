@@ -78,10 +78,12 @@ extension _Flex on Emitter {
       _ => _justify(mainAlign),
     };
     final align = _align(n['align-items']);
-    final kids = [
-      for (final k in _inFlow(n))
-        if (k is Node || (k as Run).text.trim().isNotEmpty) k,
+    final orderedKids = [
+      for (final e in _inFlowOrdered(n))
+        if (e.$1 is Node || (e.$1 as Run).text.trim().isNotEmpty) e,
     ];
+    final kids = [for (final e in orderedKids) e.$1];
+    final flexOrder = _hasStatefulFlexOrder(n) ? [for (final e in orderedKids) (e.$2, e.$3)] : null;
     if (!options.referenceOnly && kids.isEmpty) {
       stats.plainFlex++;
       return Call('SizedBox.shrink');
@@ -89,7 +91,9 @@ extension _Flex on Emitter {
     // A single anonymous item with default start alignment has no sibling
     // against which to distribute space. The paragraph itself establishes
     // its orthogonal intrinsic sizes (CSS Writing Modes 4 §§5.1, 7.3).
-    final allowFlex = !options.referenceOnly || _allowChecked(n, 'flex', 'C-FLEX', 'FlexLine', 'Row/Column');
+    final forcedFlexLine = n.id != null && _forceFlexLineIds.contains(n.id);
+    final allowFlex =
+        (!options.referenceOnly || _allowChecked(n, 'flex', 'C-FLEX', 'FlexLine', 'Row/Column')) && !forcedFlexLine;
     if (allowFlex &&
         wrap == 'nowrap' &&
         !reverse &&
@@ -125,7 +129,10 @@ extension _Flex on Emitter {
       }
     }
     if (allowFlex && row && !reverse) {
-      if (_flexText(n, kids, inner, justify: justify, align: align) case final text?) return text;
+      if (_flexText(n, kids, inner, justify: justify, align: align) case final text?) {
+        if (n.id != null) _notePlainFlex(n.id!);
+        return text;
+      }
     }
     final (late: latePaint, :lifts) = _shadowPaintItems(kids, row: row, gap: gap);
     for (final t in lifts) {
@@ -138,7 +145,10 @@ extension _Flex on Emitter {
       final plain = !allowFlex || hasSlotLoop || gapShare != null || runShare != null || gapViewport || runGapViewport
           ? null
           : _plain(n, kids, row: row, reverse: reverse, wrap: wrap, gap: gap, justify: justify, align: align);
-      if (plain != null) return plain;
+      if (plain != null) {
+        if (n.id != null) _notePlainFlex(n.id!);
+        return plain;
+      }
       if (reverse) {
         _lineWhy[n] = 'a reversed line';
       } else if (wrap != 'nowrap') {
@@ -159,6 +169,7 @@ extension _Flex on Emitter {
             justify: justify,
             align: align,
           ) case final w?) {
+            if (n.id != null) _notePlainFlex(n.id!);
             return w;
           }
         }
@@ -175,6 +186,7 @@ extension _Flex on Emitter {
             justify: justify,
             align: align,
           ) case final r?) {
+            if (n.id != null) _notePlainFlex(n.id!);
             return r;
           }
         }
@@ -193,6 +205,7 @@ extension _Flex on Emitter {
           boundedH: inner.boundedH,
           reverse: reverse,
         ) case final column?) {
+          if (n.id != null) _notePlainFlex(n.id!);
           return column;
         }
       } else if (!row && !reverse && wrap == 'nowrap') {
@@ -201,12 +214,14 @@ extension _Flex on Emitter {
       if (allowFlex && !hasSlotLoop && !options.referenceOnly && !reverse && wrap == 'nowrap' && kids.length == 1 && kids.single is Node) {
         if (_singleFlexChild(n, kids.single as Node, inner, row: row, justify: justify, align: align)
             case final single?) {
+          if (n.id != null) _notePlainFlex(n.id!);
           return single;
         }
       }
     }
     stats.flexLines++;
     _usesCssBox = true;
+    if (n.id != null) _noteFlexLine(n.id!);
     final cells = <X>[
       for (final k in kids)
         if (k is Run)
@@ -267,7 +282,7 @@ extension _Flex on Emitter {
                 }),
           'textDirection': _rtl(n) ? const Lit('TextDirection.rtl') : null,
           'liftScope': lifts.isEmpty ? null : const Lit('true'),
-          'children': ListX(cells),
+          'children': ListX(cells, flexOrder: flexOrder),
         },
       ),
       why,
@@ -1021,7 +1036,15 @@ extension _Flex on Emitter {
         'mainAxisAlignment': justify == 'MainAxisAlignment.start' ? null : Lit(justify),
         'crossAxisAlignment': cross == 'CrossAxisAlignment.center' ? null : Lit(cross),
         'spacing': gap == 0 ? null : nx(gap),
-        'children': ListX([for (final k in kids) _box(k as Node, Ctx(row ? Parent.row : Parent.column))]),
+        'children': ListX(
+          [for (final k in kids) _box(k as Node, Ctx(row ? Parent.row : Parent.column))],
+          flexOrder: _hasStatefulFlexOrder(n)
+              ? [
+                  for (final e in _inFlowOrdered(n))
+                    if (e.$1 is Node || (e.$1 as Run).text.trim().isNotEmpty) (e.$2, e.$3),
+                ]
+              : null,
+        ),
       },
     );
   }
@@ -1125,7 +1148,18 @@ extension _Flex on Emitter {
         'crossAxisAlignment': wrapCross == 'WrapCrossAlignment.start' ? null : Lit(wrapCross),
         'spacing': gapX ?? (gap == 0 ? null : nx(gap)),
         'runSpacing': runGapX ?? (runGap == 0 ? null : nx(runGap)),
-        'children': ListX(children),
+        'children': ListX(
+          children,
+          flexOrder: _hasStatefulFlexOrder(n)
+              ? () {
+                  final ord = [
+                    for (final e in _inFlowOrdered(n))
+                      if (e.$1 is Node || (e.$1 as Run).text.trim().isNotEmpty) (e.$2, e.$3),
+                  ];
+                  return ord.length == children.length ? ord : null;
+                }()
+              : null,
+        ),
       },
     );
   }
@@ -2465,7 +2499,18 @@ extension _Flex on Emitter {
         'crossAxisAlignment': rowAlign == 'CrossAxisAlignment.center' ? null : Lit(rowAlign),
         'textBaseline': rowAlign == 'CrossAxisAlignment.baseline' ? const Lit('TextBaseline.alphabetic') : null,
         'spacing': explicitGap ? null : (gapX ?? (gap == 0 ? null : nx(gap))),
-        'children': ListX(children),
+        'children': ListX(
+          children,
+          flexOrder: _hasStatefulFlexOrder(n)
+              ? () {
+                  final ord = [
+                    for (final e in _inFlowOrdered(n))
+                      if (e.$1 is Node || (e.$1 as Run).text.trim().isNotEmpty) (e.$2, e.$3),
+                  ];
+                  return ord.length == children.length ? ord : null;
+                }()
+              : null,
+        ),
       },
     );
     // Stretched items need the line's depth: as deep as its deepest item.

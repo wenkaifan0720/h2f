@@ -15,12 +15,14 @@ extension _Grid on Emitter {
       stats.plainFlows++;
       return Call('SizedBox', named: {'height': nx(0)});
     }
-    if (!options.referenceOnly || _allowChecked(n, 'grid', 'C-GRID', 'Tracks', 'Column')) {
+    final forcedTracks = n.id != null && _forceTracksIds.contains(n.id);
+    if ((!options.referenceOnly || _allowChecked(n, 'grid', 'C-GRID', 'Tracks', 'Column')) && !forcedTracks) {
       final condKids = _hasConditionalChildren(n);
       if ((condKids ? null : _gridColumn(n)) ??
               (condKids ? null : _gridCell(n)) ??
               (!options.referenceOnly && !condKids ? _gridRows(n) : null)
           case final plain?) {
+        if (n.id != null) _notePlainGrid(n.id!);
         return plain;
       }
     }
@@ -48,9 +50,11 @@ extension _Grid on Emitter {
     // Tracks paints its children by [_paintLevel], ties in the order given
     // (CSS 2.1 Appendix E), and places only those in the flow.
     final children = <X>[];
+    final childOrders = <(int, int)>[];
+    final trackFlexOrder = outOfFlow.isEmpty && _hasStatefulFlexOrder(n);
     final later = [...outOfFlow]..sort((a, b) => _orderOf(a).compareTo(_orderOf(b)));
     var next = 0;
-    for (final k in _inFlow(n)) {
+    for (final (k, ord, doc) in _inFlowOrdered(n)) {
       if (k is Run) {
         if (k.text.trim().isNotEmpty) {
           // An anonymous grid item (css-grid-1 6.1) is placed by the grid's
@@ -59,6 +63,7 @@ extension _Grid on Emitter {
           final along = n['justify-items'] ?? 'normal';
           final text = _text(n, [k]);
           children.add(along == 'stretch' || along == 'normal' || along == 'legacy' ? text : _shrinkWidth(text));
+          if (trackFlexOrder) childOrders.add((ord, doc));
         }
         continue;
       }
@@ -66,6 +71,7 @@ extension _Grid on Emitter {
         children.add(_trackCell(later[next++], areas, grid: n, positionedIn: pad));
       }
       children.add(_trackCell(k as Node, areas, grid: n));
+      if (trackFlexOrder) childOrders.add((ord, doc));
     }
     for (final a in later.skip(next)) {
       children.add(_trackCell(a, areas, grid: n, positionedIn: pad));
@@ -78,6 +84,7 @@ extension _Grid on Emitter {
     if (!options.referenceOnly && children.isEmpty && !_hasConditionalChildren(n)) {
       return Call('SizedBox.shrink');
     }
+    if (n.id != null) _noteTracks(n.id!);
     final tracks = Call(
       'Tracks',
       named: {
@@ -103,7 +110,7 @@ extension _Grid on Emitter {
         'textDirection': _rtl(n) ? const Lit('TextDirection.rtl') : null,
         'minWidth': floorW == null ? null : nx(floorW),
         'minHeight': floorH == null ? null : nx(floorH),
-        'children': ListX(children),
+        'children': ListX(children, flexOrder: trackFlexOrder && childOrders.length == children.length ? childOrders : null),
       },
     );
     return _gridWhy[n] == null ? tracks : _cssBox(tracks, _gridWhy[n]!);

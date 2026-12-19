@@ -68,6 +68,95 @@ extension _Flow on Emitter {
     });
   }
 
+  int _domOrderOf(Kid k) {
+    var map = _domOrder;
+    if (map == null) {
+      map = Map<Kid, int>.identity();
+      var next = 0;
+      void walk(Node node) {
+        map![node] = next++;
+        for (final c in node.kids) {
+          if (c is Node) {
+            walk(c);
+          } else {
+            map[c] = next++;
+          }
+        }
+      }
+
+      walk(page.root);
+      _domOrder = map;
+    }
+    return map[k] ?? -1;
+  }
+
+  /// Like [_inFlow], returning each visible item paired with its `(cssOrder, docIndex)`
+  /// where `docIndex` is the variant-invariant DOM pre-order index in [page.root]
+  /// so document positions stay invariant when siblings toggle `display: none` or
+  /// `display: contents`.
+  List<(Kid, int, int)> _inFlowOrdered(Node n) {
+    final entries = <(Kid, int, int)>[];
+    var fallback = 1000000;
+    int docOf(Kid k) {
+      final d = _domOrderOf(k);
+      return d >= 0 ? d : fallback++;
+    }
+
+    void collect(Node parent) {
+      for (final k in parent.kids) {
+        if (k is Run) {
+          entries.add((k, 0, docOf(k)));
+        } else if (k is Node && !_isAbs(k) && !_isSrHiddenInput(k)) {
+          if (identical(k, _hoistedLegend)) continue;
+          final d = _display(k);
+          if (d == 'contents') {
+            collect(k);
+          } else {
+            if (d == 'none') continue;
+            entries.add((k, int.tryParse(k['order'] ?? '') ?? 0, docOf(k)));
+          }
+        }
+      }
+    }
+
+    collect(n);
+    if (!const {'flex', 'inline-flex', 'grid', 'inline-grid'}.contains(_display(n)) ||
+        entries.every((e) => e.$2 == 0)) {
+      return entries;
+    }
+    return entries..sort((a, b) {
+      final o = a.$2.compareTo(b.$2);
+      return o != 0 ? o : a.$3.compareTo(b.$3);
+    });
+  }
+
+  /// Whether any direct/flattened child of [n] has a stateful CSS `order` change.
+  bool _hasStatefulFlexOrder(Node n) {
+    if (_stateReorderIds.isEmpty) return false;
+    bool check(Node parent) {
+      for (final k in parent.kids) {
+        if (k is! Node || _isAbs(k) || _isSrHiddenInput(k)) continue;
+        if (identical(k, _hoistedLegend)) continue;
+        if (k.id != null && _stateReorderIds.contains(k.id)) return true;
+        if (_display(k) == 'contents' && check(k)) return true;
+      }
+      return false;
+    }
+
+    return check(n);
+  }
+
+  /// Returns per-child `(cssOrder, docIndex)` pairs for [n] when any direct/flattened
+  /// child has stateful `order` changes and the lowered list length matches [count].
+  List<(int, int)>? _flexOrderFor(Node n, int count) {
+    if (!_hasStatefulFlexOrder(n)) return null;
+    final ord = [
+      for (final e in _inFlowOrdered(n))
+        if (e.$1 is Node || (e.$1 as Run).text.trim().isNotEmpty) (e.$2, e.$3),
+    ];
+    return ord.length == count ? ord : null;
+  }
+
   /// An atomic inline: one unbreakable box on a line (CSS 2.1 9.2.2).
   bool _atomic(Node k) {
     final d = _display(k);
@@ -261,12 +350,16 @@ extension _Flow on Emitter {
       final inline = _text(n, kids);
       if (blockAlign == null) return inline;
       if (!options.referenceOnly &&
+          (n.id == null || !_forceFlexLineIds.contains(n.id)) &&
           !_columnRtl(n) &&
           !const {'safe end', 'safe center'}.contains(n['align-content'])) {
         final h = _bb(n, 'height', horizontal: false);
         final minH = parseLen(n['min-height']);
         final autoH = !tightH && (h == null || h.isAuto) && (minH == null || minH.isAuto || minH.isZero);
-        if (autoH) return inline;
+        if (autoH) {
+          if (n.id != null) _notePlainFlex(n.id!);
+          return inline;
+        }
         final t = n.text ?? _inheritedText(n);
         final fits = h == null || !h.isPx || _lineHeightPx(t) <= h.px - (_padding(n) + _border(n)).v + 0.01;
         if (fits && t['text-align'] != 'justify') {
@@ -276,6 +369,7 @@ extension _Flow on Emitter {
             'right' || 'end' || '-webkit-right' => isCenter ? 'Alignment.centerRight' : 'Alignment.bottomRight',
             _ => isCenter ? 'Alignment.centerLeft' : 'Alignment.bottomLeft',
           };
+          if (n.id != null) _notePlainFlex(n.id!);
           return Call(
             'Align',
             named: {
@@ -288,6 +382,7 @@ extension _Flow on Emitter {
         }
       }
       _usesCssBox = true;
+      if (n.id != null) _noteFlexLine(n.id!);
       return Call(
         'FlexLine',
         named: {
@@ -300,12 +395,17 @@ extension _Flow on Emitter {
       )..why = _flowWhy[n] == null ? 'a block flow' : 'a block flow: ${_flowWhy[n]}';
     }
     if (kids.any((k) => k is Node && _display(k) == 'inline-block')) stats.gap('inline-block in a block');
-    if (!options.referenceOnly || _allowChecked(n, 'flow', 'C-COL', 'FlexLine', 'Column')) {
-      if (_plainFlow(n, kids, tightW: tightW, tightH: tightH, blockAlign: blockAlign) case final column?) return column;
+    final forcedFlowFlex = n.id != null && _forceFlexLineIds.contains(n.id);
+    if ((!options.referenceOnly || _allowChecked(n, 'flow', 'C-COL', 'FlexLine', 'Column')) && !forcedFlowFlex) {
+      if (_plainFlow(n, kids, tightW: tightW, tightH: tightH, blockAlign: blockAlign) case final column?) {
+        if (n.id != null) _notePlainFlex(n.id!);
+        return column;
+      }
     }
     // Block children, each a cell of a column that stretches them: block
     // flow without margin collapsing.
     _usesCssBox = true;
+    if (n.id != null) _noteFlexLine(n.id!);
     final cells = <X>[];
     var run = <Kid>[];
 
@@ -997,16 +1097,19 @@ extension _Flow on Emitter {
                   'crossAxisAlignment': const Lit('CrossAxisAlignment.stretch'),
                   'verticalDirection': reverse ? const Lit('VerticalDirection.up') : null,
                   'spacing': gapX ?? (gap == 0 ? null : nx(gap)),
-                  'children': ListX([
-                    for (final (kn, _) in shrinkPairs)
-                      Call(
-                        'Expanded',
-                        named: {
-                          'flex': flexMap[kn] == 1 ? null : Lit('${flexMap[kn]}'),
-                          'child': _box(kn, const Ctx(Parent.column, tightH: true), frame: true),
-                        },
-                      ),
-                  ]),
+                  'children': ListX(
+                    [
+                      for (final (kn, _) in shrinkPairs)
+                        Call(
+                          'Expanded',
+                          named: {
+                            'flex': flexMap[kn] == 1 ? null : Lit('${flexMap[kn]}'),
+                            'child': _box(kn, const Ctx(Parent.column, tightH: true), frame: true),
+                          },
+                        ),
+                    ],
+                    flexOrder: _flexOrderFor(n, shrinkPairs.length),
+                  ),
                 },
               );
             }
@@ -1488,7 +1591,7 @@ extension _Flow on Emitter {
         'crossAxisAlignment': Lit(promoteColStretch ? 'CrossAxisAlignment.stretch' : align),
         'verticalDirection': reverse ? const Lit('VerticalDirection.up') : null,
         'spacing': explicitGap ? null : (gapX ?? (gap == 0 ? null : nx(gap))),
-        'children': ListX(children),
+        'children': ListX(children, flexOrder: _flexOrderFor(n, children.length)),
       },
     );
     if (canOverflowCol || canOverflowUnstretchedRow) {
