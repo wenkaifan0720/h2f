@@ -3,6 +3,7 @@
 library;
 
 import 'code.dart' show str;
+import 'dart_rename.dart' show dartUnitRefsAnyIdentifier;
 import 'defaults.dart' show stripDartStringsAndComments, usesCssBoxCode;
 import 'layout_paths.dart';
 import 'names.dart';
@@ -106,7 +107,7 @@ class SharedComponents {
 
   /// Identifiers declared in `tokens.dart` so `components.dart` imports `tokens.dart`
   /// whenever any promoted component references a token or breakpoint.
-  final Set<String> tokenNames;
+  Set<String> tokenNames;
 
   /// Whether the conversion runs in web-links mode (`html_request.dart` hosts
   /// form controls and `HtmlSelect` popups instead of `form_controls.dart`).
@@ -756,7 +757,7 @@ class SharedComponents {
         codeOnly.contains('pictures(') ||
         RegExp(r'\bcontext\.[wh]\b').hasMatch(codeOnly) ||
         RegExp(r'\.bp(?:<[^>]+>)?\(').hasMatch(codeOnly) ||
-        tokenNames.any((t) => RegExp('(?<![.\\w])${RegExp.escape(t)}\\b(?!\\s*:)').hasMatch(codeOnly));
+        dartUnitRefsAnyIdentifier(bodyParts.join('\n\n'), tokenNames);
     final relImports = <String>[
       if (usesForms) "import '${SrcPaths.relativeUri(paths.components, paths.formControls)}';",
       if (usesReq) "import '${SrcPaths.relativeUri(paths.components, paths.htmlRequest)}';",

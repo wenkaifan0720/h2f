@@ -349,6 +349,7 @@ class Emitter {
     _cascadePlan = ref._cascadePlan;
     _forceFlexLineIds = ref._bandCaches?.forceFlexLineIds ?? ref._forceFlexLineIds;
     _forceTracksIds = ref._bandCaches?.forceTracksIds ?? ref._forceTracksIds;
+    _forceTableBoxIds = ref._bandCaches?.forceTableBoxIds ?? ref._forceTableBoxIds;
     _dirtyBoxes = dirtyBoxes;
     if (ref._collapsedCells.isNotEmpty) _collapsedCells.addAll(ref._collapsedCells);
     if (_canvasLayers[ref] case final c?) _canvasLayers[this] = oldToNew[c] ?? c;
@@ -552,7 +553,6 @@ class Emitter {
       // into the base elements' styles.
       if (options.sourceShapeOnly) tokens.sourceOnly = true;
       final pages = _otherBandPages(page, bands);
-      if (bands.length > 1) _computeForceTableBoxIds(pages.values);
       if (_textBase == null) {
         if (_pickTextBasePair() case (final light, final dark)) {
           _textBase = light;
@@ -568,6 +568,32 @@ class Emitter {
       _phase('lower', _lowerTree);
       if (bands.length > 1) _phase('bands ${bands.length}', () => _mergeBands(bands, pages));
       _phase('variants', () => _mergeVariants(bands));
+      if (_pendingVariantTableBoxIds.isNotEmpty) {
+        final extra = {..._pendingVariantTableBoxIds};
+        _pendingVariantTableBoxIds.clear();
+        _forceTableBoxIds = {..._forceTableBoxIds, ...extra};
+        _plainTables.clear();
+        _refs.clear();
+        _refNode.clear();
+        _emittedFlexLineIds.clear();
+        _emittedPlainFlexIds.clear();
+        _emittedTracksIds.clear();
+        _emittedPlainGridIds.clear();
+        _emittedTableBoxIds.clear();
+        _emittedPlainTableIds.clear();
+        if (_bandCaches != null) {
+          _bandCaches = _LoweringCache(_owned, this)
+            ..forceFlexLineIds.addAll(_forceFlexLineIds)
+            ..forceTracksIds.addAll(_forceTracksIds)
+            ..forceTableBoxIds.addAll(_forceTableBoxIds);
+          _recordBoxes = _BoxCache();
+          _bandCaches!.bands[page.width] = _recordBoxes!;
+        }
+        _phase('lower', _lowerTree);
+        if (bands.length > 1) _phase('bands ${bands.length}', () => _mergeBands(bands, pages));
+        _phase('variants', () => _mergeVariants(bands));
+        _pendingVariantTableBoxIds.clear();
+      }
       if (_bandCaches != null) {
         // The merged tree now owns the refs that widget extraction edits.
         _recordBoxes = null;
@@ -715,10 +741,14 @@ class Emitter {
   bool _mergingBands = false;
   Set<String> _forceFlexLineIds = const {};
   Set<String> _forceTracksIds = const {};
+  Set<String> _forceTableBoxIds = const {};
   final Set<String> _emittedFlexLineIds = {};
   final Set<String> _emittedPlainFlexIds = {};
   final Set<String> _emittedTracksIds = {};
   final Set<String> _emittedPlainGridIds = {};
+  final Set<String> _emittedTableBoxIds = {};
+  final Set<String> _emittedPlainTableIds = {};
+  final Set<String> _pendingVariantTableBoxIds = {};
 
   void _noteFlexLine(String id) {
     _emittedFlexLineIds.add(id);
@@ -738,6 +768,16 @@ class Emitter {
   void _notePlainGrid(String id) {
     _emittedPlainGridIds.add(id);
     _recordBoxes?.plainGridLog.add(id);
+  }
+
+  void _noteTableBox(String id) {
+    _emittedTableBoxIds.add(id);
+    _recordBoxes?.tableBoxLog.add(id);
+  }
+
+  void _notePlainTable(String id) {
+    _emittedPlainTableIds.add(id);
+    _recordBoxes?.plainTableLog.add(id);
   }
 
   void _lowerTreeAt() {
@@ -1208,7 +1248,7 @@ class Emitter {
       ...animDefs,
       ..._pureStateDecls,
       ...dataDecls,
-    ].any((s) => RegExp(r'\b_Sk\s*\(').hasMatch(s));
+    ].any((s) => RegExp(r'\b_Sk\s*\(').hasMatch(stripDartStringsAndComments(s)));
     final hasHelperParts =
         (_usesInteractHelper && !shareInteract) ||
         (_usesFocusWithinHelper && !shareFocusWithin) ||
@@ -3994,134 +4034,29 @@ class Emitter {
   /// `border-collapse: collapse` table has no spacing between its cells
   /// (CSS 2.1 §17.6.2) and must lay out as a table rather than stacked blocks.
   final Set<Node> _plainTables = {};
-  final Set<String> _forceTableBoxIds = {};
   final Set<Node> _plainExpandedNodes = {};
   final Set<Node> _boundedFlexSlotNodes = {};
   final Set<Node> _plainRowNodes = {};
   final Set<Node> _fitRigidSlotNodes = {};
 
-  /// Precomputes table element ids that contain persistent stateful controls
-  /// (`<input>`, `<select>`, `<textarea>`, `<details>`) and require `TableBox`
-  /// in at least one responsive band while qualifying for plain `Table` in
-  /// another (e.g. a `colspan` row hidden on narrow screens). Keeping `TableBox`
-  /// across all bands avoids tearing down the table subtree and dropping live
-  /// edits/focus across resizes.
-  void _computeForceTableBoxIds(Iterable<Page> otherBandPages) {
-    _forceTableBoxIds.clear();
-    bool hasStatefulControl(Node n) {
-      if (n.tag == 'input' || n.tag == 'select' || n.tag == 'textarea' || n.tag == 'details') return true;
-      for (final k in n.kids) {
-        if (k is Node && hasStatefulControl(k)) return true;
-      }
-      return false;
+  static bool _hasStatefulTableControl(Node n) {
+    if (n.tag == 'input' || n.tag == 'select' || n.tag == 'textarea' || n.tag == 'details') return true;
+    for (final k in n.kids) {
+      if (k is Node && _hasStatefulTableControl(k)) return true;
     }
-
-    bool canUsePlainTableInBand(Node n) {
-      final raw = n['border-collapse'] == 'collapse' ? '' : (n['border-spacing'] ?? '');
-      final gaps = raw.isEmpty ? const <String>[] : raw.split(RegExp(r'\s+'));
-      final sx = gaps.isEmpty ? 0.0 : (px(gaps[0]) ?? 0), sy = gaps.length > 1 ? (px(gaps[1]) ?? 0) : sx;
-      if (sx != 0 || sy != 0) return false;
-      final parts = [
-        for (final k in n.kids)
-          if (k is Node && _display(k) != 'none') k,
-      ];
-      final head = parts.where((g) => _display(g) == 'table-header-group').take(1).toList();
-      final foot = parts.where((g) => _display(g) == 'table-footer-group').take(1).toList();
-      final ordered = [
-        ...head,
-        for (final g in parts)
-          if (!head.contains(g) && !foot.contains(g)) g,
-        ...foot,
-      ];
-      final rows = <List<Node>>[];
-      bool collectRow(Node tr) {
-        if (_drawsBorder(tr.style)) return false;
-        final h = _bb(tr, 'height', horizontal: false);
-        if (h != null && !h.isAuto) return false;
-        final cells = <Node>[];
-        for (final td in tr.kids) {
-          if (td is! Node || _display(td) == 'none') continue;
-          if (_isAbs(td)) return false;
-          if (td['vertical-align'] == 'baseline') return false;
-          final cs = int.tryParse(td.attrs['colspan'] ?? '') ?? 1;
-          final rs = int.tryParse(td.attrs['rowspan'] ?? '') ?? 1;
-          if (cs > 1 || rs > 1) return false;
-          cells.add(td);
-        }
-        if (cells.isEmpty) return false;
-        rows.add(cells);
-        return true;
-      }
-
-      for (final g in ordered) {
-        if (_isAbs(g)) continue;
-        switch (_display(g)) {
-          case 'table-row':
-            if (!collectRow(g)) return false;
-          case 'table-caption':
-            continue;
-          case 'table-header-group' || 'table-row-group' || 'table-footer-group':
-            if (_drawsBorder(g.style)) return false;
-            for (final tr in g.kids) {
-              if (tr is Node && _display(tr) != 'none') {
-                if (_display(tr) != 'table-row' || !collectRow(tr)) return false;
-              }
-            }
-          default:
-            return false;
-        }
-      }
-      if (rows.isEmpty) return false;
-      final cols = rows.first.length;
-      if (rows.any((r) => r.length != cols)) return false;
-      final fixedLayout = n['table-layout'] == 'fixed';
-      final fillsWidth = (parseLen(n['width'])?.share ?? 0) > 0;
-      if (!fixedLayout && fillsWidth && cols >= 2) {
-        var sizedCols = 0;
-        for (var c = 0; c < cols; c++) {
-          for (final r in rows) {
-            final td = r[c];
-            final w = _bb(td, 'width', horizontal: true);
-            if ((w != null && w.isPx && w.px > 0) ||
-                (w != null && w.share != null && w.px == 0 && w.share! > 0 && w.share! <= 1)) {
-              sizedCols++;
-              break;
-            }
-          }
-        }
-        if (sizedCols < cols) return false;
-      }
-      return true;
-    }
-
-    final sawPlain = <String>{};
-    final sawTableBox = <String>{};
-    for (final p in [page, ...otherBandPages]) {
-      for (final n in p.elements) {
-        final id = n.id;
-        if (id == null || id.isEmpty) continue;
-        final d = _display(n);
-        if (d != 'table' && d != 'inline-table') continue;
-        if (!hasStatefulControl(n)) continue;
-        if (canUsePlainTableInBand(n)) {
-          sawPlain.add(id);
-        } else {
-          sawTableBox.add(id);
-        }
-      }
-    }
-    for (final id in sawTableBox) {
-      if (sawPlain.contains(id)) _forceTableBoxIds.add(id);
-    }
+    return false;
   }
 
   X _table(Node n, {bool tightW = false}) {
-    if (!options.referenceOnly && (n.id == null || !_forceTableBoxIds.contains(n.id))) {
+    final trackStatefulTable = n.id != null && _hasStatefulTableControl(n);
+    if (!options.referenceOnly && (!trackStatefulTable || !_forceTableBoxIds.contains(n.id))) {
       if (_plainTable(n, tightW: tightW) case final plain?) {
         _plainTables.add(n);
+        if (trackStatefulTable) _notePlainTable(n.id!);
         return plain;
       }
     }
+    if (trackStatefulTable) _noteTableBox(n.id!);
     _usesCssBox = true;
     final kids = <X>[];
     final above = <X>[], below = <X>[];
@@ -6059,6 +5994,11 @@ class Emitter {
     final local = needsProjectedBase ? _smallestLocalState(keys, component) : null;
     Set<String> projectedBaseDirtyIds = const {};
     final svgRefs = _svgRefTargets();
+    final variantTableBoxIds = <String>{};
+    if (_emittedTableBoxIds.isNotEmpty) {
+      _forceTableBoxIds = {..._forceTableBoxIds, ..._emittedTableBoxIds};
+      _bandCaches?.forceTableBoxIds.addAll(_emittedTableBoxIds);
+    }
 
     X? tryPatchBand(
       String key,
@@ -6067,7 +6007,15 @@ class Emitter {
       Map<String, Node> bandBaseById,
       Set<String> effHints,
       X? expectedTextBase, {
-      ({Set<String> flexLine, Set<String> plainFlex, Set<String> tracks, Set<String> plainGrid})? kinds,
+      ({
+        Set<String> flexLine,
+        Set<String> plainFlex,
+        Set<String> tracks,
+        Set<String> plainGrid,
+        Set<String> tableBox,
+        Set<String> plainTable,
+      })?
+      kinds,
     }) {
       if (!tokens.sourceOnly || reuse == null || reuse.rootTree == null || !reuse.indexed || reuse.reference._hasFloats) {
         return null;
@@ -6124,6 +6072,8 @@ class Emitter {
           kinds.plainFlex.addAll(ref._emittedPlainFlexIds);
           kinds.tracks.addAll(ref._emittedTracksIds);
           kinds.plainGrid.addAll(ref._emittedPlainGridIds);
+          kinds.tableBox.addAll(ref._emittedTableBoxIds);
+          kinds.plainTable.addAll(ref._emittedPlainTableIds);
         }
         return reuse.rootTree!;
       }
@@ -6199,6 +6149,8 @@ class Emitter {
       final patchPlainFlex = <String>{};
       final patchTracks = <String>{};
       final patchPlainGrid = <String>{};
+      final patchTableBox = <String>{};
+      final patchPlainTable = <String>{};
       final wasVp = (mathViewportWidth, mathViewportHeight);
       mathViewportWidth = ref.page.width;
       mathViewportHeight = ref.page.height;
@@ -6248,12 +6200,15 @@ class Emitter {
           usesTabBar |= patcher.usesTabBar;
           _usesUi |= patcher._usesUi;
           pictureIds.addAll(patcher.pictureIds);
+          variantTableBoxIds.addAll(patcher._emittedTableBoxIds);
           if (kinds != null) {
             patchedAllIds.addAll(patchedById.keys);
             patchFlexLine.addAll(patcher._emittedFlexLineIds);
             patchPlainFlex.addAll(patcher._emittedPlainFlexIds);
             patchTracks.addAll(patcher._emittedTracksIds);
             patchPlainGrid.addAll(patcher._emittedPlainGridIds);
+            patchTableBox.addAll(patcher._emittedTableBoxIds);
+            patchPlainTable.addAll(patcher._emittedPlainTableIds);
           }
         }
       } finally {
@@ -6273,10 +6228,18 @@ class Emitter {
         for (final id in ref._emittedPlainGridIds) {
           if (!patchedAllIds.contains(id)) kinds.plainGrid.add(id);
         }
+        for (final id in ref._emittedTableBoxIds) {
+          if (!patchedAllIds.contains(id)) kinds.tableBox.add(id);
+        }
+        for (final id in ref._emittedPlainTableIds) {
+          if (!patchedAllIds.contains(id)) kinds.plainTable.add(id);
+        }
         kinds.flexLine.addAll(patchFlexLine);
         kinds.plainFlex.addAll(patchPlainFlex);
         kinds.tracks.addAll(patchTracks);
         kinds.plainGrid.addAll(patchPlainGrid);
+        kinds.tableBox.addAll(patchTableBox);
+        kinds.plainTable.addAll(patchPlainTable);
       }
       return reuse.patchTree(replacements);
     }
@@ -6285,7 +6248,15 @@ class Emitter {
       String targetId,
       Map<String, String> frameStyle,
       _BoxCache? reuse, {
-      ({Set<String> flexLine, Set<String> plainFlex, Set<String> tracks, Set<String> plainGrid})? kinds,
+      ({
+        Set<String> flexLine,
+        Set<String> plainFlex,
+        Set<String> tracks,
+        Set<String> plainGrid,
+        Set<String> tableBox,
+        Set<String> plainTable,
+      })?
+      kinds,
     }) {
       if (!tokens.sourceOnly || reuse == null || reuse.rootTree == null || !reuse.indexed || reuse.reference._hasFloats) {
         return null;
@@ -6305,6 +6276,8 @@ class Emitter {
             kinds.plainFlex.addAll(ref._emittedPlainFlexIds);
             kinds.tracks.addAll(ref._emittedTracksIds);
             kinds.plainGrid.addAll(ref._emittedPlainGridIds);
+            kinds.tableBox.addAll(ref._emittedTableBoxIds);
+            kinds.plainTable.addAll(ref._emittedPlainTableIds);
           }
           return reuse.rootTree!;
         }
@@ -6435,6 +6408,7 @@ class Emitter {
       usesTabBar |= patcher.usesTabBar;
       _usesUi |= patcher._usesUi;
       pictureIds.addAll(patcher.pictureIds);
+      variantTableBoxIds.addAll(patcher._emittedTableBoxIds);
       if (kinds != null) {
         for (final id in ref._emittedFlexLineIds) {
           if (!patchedById.containsKey(id)) kinds.flexLine.add(id);
@@ -6448,10 +6422,18 @@ class Emitter {
         for (final id in ref._emittedPlainGridIds) {
           if (!patchedById.containsKey(id)) kinds.plainGrid.add(id);
         }
+        for (final id in ref._emittedTableBoxIds) {
+          if (!patchedById.containsKey(id)) kinds.tableBox.add(id);
+        }
+        for (final id in ref._emittedPlainTableIds) {
+          if (!patchedById.containsKey(id)) kinds.plainTable.add(id);
+        }
         kinds.flexLine.addAll(patcher._emittedFlexLineIds);
         kinds.plainFlex.addAll(patcher._emittedPlainFlexIds);
         kinds.tracks.addAll(patcher._emittedTracksIds);
         kinds.plainGrid.addAll(patcher._emittedPlainGridIds);
+        kinds.tableBox.addAll(patcher._emittedTableBoxIds);
+        kinds.plainTable.addAll(patcher._emittedPlainTableIds);
       }
       return reuse.patchTree(replacements);
     }
@@ -6463,7 +6445,15 @@ class Emitter {
       Set<String>? effHints,
       Call? expectedTextBase,
       bool hasSvgDefChange, {
-      ({Set<String> flexLine, Set<String> plainFlex, Set<String> tracks, Set<String> plainGrid})? kinds,
+      ({
+        Set<String> flexLine,
+        Set<String> plainFlex,
+        Set<String> tracks,
+        Set<String> plainGrid,
+        Set<String> tableBox,
+        Set<String> plainTable,
+      })?
+      kinds,
     }) {
       final v = Emitter(
         bp,
@@ -6486,6 +6476,7 @@ class Emitter {
         .._cascadePlan = _cascadePlan
         .._forceFlexLineIds = cache?.forceFlexLineIds ?? _forceFlexLineIds
         .._forceTracksIds = cache?.forceTracksIds ?? _forceTracksIds
+        .._forceTableBoxIds = cache?.forceTableBoxIds ?? _forceTableBoxIds
         .._lowerTree();
       _usesCssBox |= v._usesCssBox;
       _usesPictures |= v._usesPictures;
@@ -6498,7 +6489,10 @@ class Emitter {
         kinds.plainFlex.addAll(v._emittedPlainFlexIds);
         kinds.tracks.addAll(v._emittedTracksIds);
         kinds.plainGrid.addAll(v._emittedPlainGridIds);
+        kinds.tableBox.addAll(v._emittedTableBoxIds);
+        kinds.plainTable.addAll(v._emittedPlainTableIds);
       }
+      variantTableBoxIds.addAll(v._emittedTableBoxIds);
       return v._tree!;
     }
 
@@ -6514,12 +6508,14 @@ class Emitter {
       if (captureShared) {
         shared = _LoweringCache(_owned, this)
           ..forceFlexLineIds.addAll(_bandCaches?.forceFlexLineIds ?? _forceFlexLineIds)
-          ..forceTracksIds.addAll(_bandCaches?.forceTracksIds ?? _forceTracksIds);
+          ..forceTracksIds.addAll(_bandCaches?.forceTracksIds ?? _forceTracksIds)
+          ..forceTableBoxIds.addAll(_bandCaches?.forceTableBoxIds ?? _forceTableBoxIds);
       }
       if (capturePrefix) {
         prefixCaches[key] = _LoweringCache(_owned, this)
           ..forceFlexLineIds.addAll(_bandCaches?.forceFlexLineIds ?? _forceFlexLineIds)
-          ..forceTracksIds.addAll(_bandCaches?.forceTracksIds ?? _forceTracksIds);
+          ..forceTracksIds.addAll(_bandCaches?.forceTracksIds ?? _forceTracksIds)
+          ..forceTableBoxIds.addAll(_bandCaches?.forceTableBoxIds ?? _forceTableBoxIds);
       }
       final useShared = !capturePrefix && component != null && (key?.split(' ').contains(component) ?? false);
       final _LoweringCache? cache;
@@ -6591,10 +6587,13 @@ class Emitter {
         .._cascadePlan = _cascadePlan
         .._forceFlexLineIds = cache?.forceFlexLineIds ?? _forceFlexLineIds
         .._forceTracksIds = cache?.forceTracksIds ?? _forceTracksIds
+        .._forceTableBoxIds = cache?.forceTableBoxIds ?? _forceTableBoxIds
         .._lowerTree();
       if (bands.length > 1) {
         v._mergeBands(bands, pages, effHints);
       }
+      variantTableBoxIds.addAll(v._emittedTableBoxIds);
+      variantTableBoxIds.addAll(v._forceTableBoxIds);
       _usesCssBox |= v._usesCssBox;
       _usesPictures |= v._usesPictures;
       usesTabBar |= v.usesTabBar;
@@ -6692,7 +6691,14 @@ class Emitter {
         if (!hasSvgDefChange && cache != null) {
           final baseBoxCache = cache.bands[refBase.width];
           final kinds = bands.length > 1 && !options.referenceOnly
-              ? (flexLine: <String>{}, plainFlex: <String>{}, tracks: <String>{}, plainGrid: <String>{})
+              ? (
+                  flexLine: <String>{},
+                  plainFlex: <String>{},
+                  tracks: <String>{},
+                  plainGrid: <String>{},
+                  tableBox: <String>{},
+                  plainTable: <String>{},
+                )
               : null;
           final basePatched = tryPatchBand(
             k,
@@ -6756,7 +6762,8 @@ class Emitter {
             final hasContainerConflict =
                 kinds != null &&
                 (kinds.flexLine.intersection(kinds.plainFlex).isNotEmpty ||
-                    kinds.tracks.intersection(kinds.plainGrid).isNotEmpty);
+                    kinds.tracks.intersection(kinds.plainGrid).isNotEmpty ||
+                    kinds.tableBox.intersection(kinds.plainTable).isNotEmpty);
             if (allUnchanged) {
               patchedMerged = refMergedTree;
             } else if (!hasContainerConflict) {
@@ -6804,7 +6811,14 @@ class Emitter {
             final baseBandIdx = bands.lastIndexWhere((b) => b <= page.width);
             final baseBoxCache = _bandCaches!.bands[page.width];
             final frameKinds = bands.length > 1 && !options.referenceOnly
-                ? (flexLine: <String>{}, plainFlex: <String>{}, tracks: <String>{}, plainGrid: <String>{})
+                ? (
+                    flexLine: <String>{},
+                    plainFlex: <String>{},
+                    tracks: <String>{},
+                    plainGrid: <String>{},
+                    tableBox: <String>{},
+                    plainTable: <String>{},
+                  )
                 : null;
             final basePatched = tryPatchFrameBand(id, style, baseBoxCache, kinds: frameKinds);
             if (bands.length <= 1) {
@@ -6830,7 +6844,8 @@ class Emitter {
               final hasContainerConflict =
                   frameKinds != null &&
                   (frameKinds.flexLine.intersection(frameKinds.plainFlex).isNotEmpty ||
-                      frameKinds.tracks.intersection(frameKinds.plainGrid).isNotEmpty);
+                      frameKinds.tracks.intersection(frameKinds.plainGrid).isNotEmpty ||
+                      frameKinds.tableBox.intersection(frameKinds.plainTable).isNotEmpty);
               if (ok) {
                 if (allUnchanged) {
                   patchedFrame = trees.first;
@@ -6864,6 +6879,13 @@ class Emitter {
           }
           groups.add(_Group('anim:$id', anim: true, track: t.property, offset: offset, easing: easing));
         }
+      }
+    }
+    if (!options.referenceOnly && _emittedPlainTableIds.isNotEmpty) {
+      final needTableBox = variantTableBoxIds.intersection(_emittedPlainTableIds)..removeAll(_forceTableBoxIds);
+      if (needTableBox.isNotEmpty) {
+        _pendingVariantTableBoxIds.addAll(needTableBox);
+        return;
       }
     }
     if (Platform.environment.containsKey('H2F_TIMING')) {
@@ -11007,6 +11029,7 @@ class Emitter {
         .._cascadePlan = _cascadePlan
         .._forceFlexLineIds = _forceFlexLineIds
         .._forceTracksIds = _forceTracksIds
+        .._forceTableBoxIds = _forceTableBoxIds
         .._lowerTree();
       _usesCssBox |= v._usesCssBox;
       _usesPictures |= v._usesPictures;
@@ -11047,32 +11070,58 @@ class Emitter {
         final allPlainFlex = <String>{};
         final allTracks = <String>{};
         final allPlainGrid = <String>{};
+        final allTableBox = <String>{};
+        final allPlainTable = <String>{};
         for (final e in bandEmitters) {
           if (e == null) continue;
           allFlexLine.addAll(e._emittedFlexLineIds);
           allPlainFlex.addAll(e._emittedPlainFlexIds);
           allTracks.addAll(e._emittedTracksIds);
           allPlainGrid.addAll(e._emittedPlainGridIds);
+          allTableBox.addAll(e._emittedTableBoxIds);
+          allPlainTable.addAll(e._emittedPlainTableIds);
         }
         final needFlex = allFlexLine.intersection(allPlainFlex)..removeAll(_forceFlexLineIds);
         final needTracks = allTracks.intersection(allPlainGrid)..removeAll(_forceTracksIds);
-        if (needFlex.isEmpty && needTracks.isEmpty) break;
+        final needTableBox = allTableBox.intersection(allPlainTable)..removeAll(_forceTableBoxIds);
+        if (needFlex.isEmpty && needTracks.isEmpty && needTableBox.isEmpty) break;
         _forceFlexLineIds = {..._forceFlexLineIds, ...needFlex};
         _forceTracksIds = {..._forceTracksIds, ...needTracks};
+        _forceTableBoxIds = {..._forceTableBoxIds, ...needTableBox};
         if (caches != null && recorded.any((r) => r)) {
           caches.forceFlexLineIds.addAll(needFlex);
           caches.forceTracksIds.addAll(needTracks);
+          caches.forceTableBoxIds.addAll(needTableBox);
         }
 
         bool needsRelower(Emitter e) =>
             e._emittedPlainFlexIds.any(_forceFlexLineIds.contains) ||
-            e._emittedPlainGridIds.any(_forceTracksIds.contains);
+            e._emittedPlainGridIds.any(_forceTracksIds.contains) ||
+            e._emittedPlainTableIds.any(_forceTableBoxIds.contains);
 
         final baseNeeds = needsRelower(bandEmitters[_baseBand]!);
         if (baseNeeds) {
           final v = lowerBand(_baseBand, fresh: true, recordBox: recorded[_baseBand]);
           bandEmitters[_baseBand] = v;
           trees[_baseBand] = v._tree!;
+          _emittedFlexLineIds
+            ..clear()
+            ..addAll(v._emittedFlexLineIds);
+          _emittedPlainFlexIds
+            ..clear()
+            ..addAll(v._emittedPlainFlexIds);
+          _emittedTracksIds
+            ..clear()
+            ..addAll(v._emittedTracksIds);
+          _emittedPlainGridIds
+            ..clear()
+            ..addAll(v._emittedPlainGridIds);
+          _emittedTableBoxIds
+            ..clear()
+            ..addAll(v._emittedTableBoxIds);
+          _emittedPlainTableIds
+            ..clear()
+            ..addAll(v._emittedPlainTableIds);
           stats
             ..elements = v.stats.elements
             ..flexLines = v.stats.flexLines
@@ -11098,7 +11147,8 @@ class Emitter {
           if (!baseNeeds && !needsRelower(bandEmitters[i]!)) {
             bandEmitters[i]!
               .._forceFlexLineIds = _forceFlexLineIds
-              .._forceTracksIds = _forceTracksIds;
+              .._forceTracksIds = _forceTracksIds
+              .._forceTableBoxIds = _forceTableBoxIds;
             continue;
           }
           final v = lowerBand(i, fresh: true, recordBox: recorded[i]);
@@ -12566,6 +12616,9 @@ class Emitter {
       };
 
       X attachKeyToWidget(X w, Call keyExpr) {
+        if (w case final Cond c) {
+          return Cond(c.test, attachKeyToWidget(c.item, keyExpr));
+        }
         if (w case final Pick p) {
           return Pick([for (final (bp, v) in p.runs) (bp, attachKeyToWidget(v, keyExpr))], p.tokens);
         }
@@ -12586,17 +12639,22 @@ class Emitter {
         return Call('KeyedSubtree', named: {'key': keyExpr, 'child': w}, ctorConst: true);
       }
 
-      X attachSiblingKey(X x, int doc) {
+      X attachSiblingKey(X x, int doc, [List<String> loopBinders = const []]) {
         if (x case final Cond c) {
-          return Cond(c.test, attachSiblingKey(c.item, doc));
+          return Cond(c.test, attachSiblingKey(c.item, doc, loopBinders));
         }
         if (x case final ForX f) {
           if (f.countExpr == null && f.count == null) return f;
           final binder = f.countExpr != null ? f.binder : 'i';
-          final keyExpr = Call('ValueKey', pos: [Lit("('k$doc', $binder)", k: false, hostExpr: true)], ctorConst: true);
-          return f.withParts(f.data, attachKeyToWidget(f.body, keyExpr));
+          return f.withParts(f.data, attachSiblingKey(f.body, doc, [...loopBinders, binder]));
         }
-        final keyExpr = Call('ValueKey', pos: [Lit("'k$doc'")], ctorConst: true);
+        final keyExpr = loopBinders.isEmpty
+            ? Call('ValueKey', pos: [Lit("'k$doc'")], ctorConst: true)
+            : Call(
+                'ValueKey',
+                pos: [Lit("('k$doc', ${loopBinders.join(', ')})", k: false, hostExpr: true)],
+                ctorConst: true,
+              );
         return attachKeyToWidget(x, keyExpr);
       }
 
@@ -13027,6 +13085,81 @@ class Emitter {
         }
       }
 
+      final guardOwnerRx = RegExp(r"context\.isOn\('([^':]+):");
+      bool disableEnclosingOwnerRefs(X x, Set<String> owners, Set<X> seen) {
+        if (!seen.add(x)) return false;
+        switch (x) {
+          case Ref r:
+            final hit = disableEnclosingOwnerRefs(r.call ?? r.body, owners, seen);
+            if (hit) {
+              r.extractable = false;
+              r.forced = false;
+            }
+            return hit;
+          case Sel s:
+            final a = disableEnclosingOwnerRefs(s.on, owners, seen);
+            final b = disableEnclosingOwnerRefs(s.off, owners, seen);
+            return a || b;
+          case Call c:
+            var hit = false;
+            if (c.name == 'StateOwner') {
+              if (c.named['id'] case final Lit idLit when idLit.code.length >= 2 && idLit.code.startsWith("'")) {
+                if (owners.contains(idLit.code.substring(1, idLit.code.length - 1))) hit = true;
+              }
+            }
+            for (final a in c.pos) {
+              if (disableEnclosingOwnerRefs(a, owners, seen)) hit = true;
+            }
+            for (final v in c.named.values) {
+              if (disableEnclosingOwnerRefs(v, owners, seen)) hit = true;
+            }
+            return hit;
+          case ListX l:
+            var hit = false;
+            for (final it in l.items) {
+              if (disableEnclosingOwnerRefs(it, owners, seen)) hit = true;
+            }
+            return hit;
+          case Pick p:
+            var hit = false;
+            for (final (_, v) in p.runs) {
+              if (disableEnclosingOwnerRefs(v, owners, seen)) hit = true;
+            }
+            return hit;
+          case Cond c:
+            return disableEnclosingOwnerRefs(c.item, owners, seen);
+          case Named nm:
+            return disableEnclosingOwnerRefs(nm.inner, owners, seen);
+          case ForX f:
+            return disableEnclosingOwnerRefs(f.body, owners, seen);
+          case Fn f:
+            return disableEnclosingOwnerRefs(f.body, owners, seen);
+          case Then t:
+            return disableEnclosingOwnerRefs(t.target, owners, seen);
+          case RecordX r:
+            var hit = false;
+            for (final (_, v) in r.fields) {
+              if (disableEnclosingOwnerRefs(v, owners, seen)) hit = true;
+            }
+            return hit;
+          default:
+            return false;
+        }
+      }
+
+      X wrapGuardOnForX(String guard, X item) {
+        if (item case final Cond inner) {
+          return wrapGuardOnForX(_andBool(guard, inner.test), inner.item);
+        }
+        if (item case final ForX f when f.countExpr != null || f.count != null) {
+          final owners = {for (final m in guardOwnerRx.allMatches(guard)) m[1]!};
+          if (owners.isNotEmpty && disableEnclosingOwnerRefs(f.body, owners, Set<X>.identity())) {
+            return f.withParts(f.data, wrapGuardOnForX(guard, f.body));
+          }
+        }
+        return Cond(guard, item);
+      }
+
       final outItems = <X>[];
       final outOrders = <(int, int)>[];
       for (final k in sortedKeys) {
@@ -13055,10 +13188,8 @@ class Emitter {
           if (shouldKey) merged = attachSiblingKey(merged, keySlot);
           if (guard == 'true') {
             outItems.add(merged);
-          } else if (merged case final Cond inner) {
-            outItems.add(Cond(_andBool(guard, inner.test), inner.item));
           } else {
-            outItems.add(Cond(guard, merged));
+            outItems.add(wrapGuardOnForX(guard, merged));
           }
           outOrders.add((m.$1, m.$2));
           continue;
@@ -13071,11 +13202,7 @@ class Emitter {
           outItems.add(merged);
         } else {
           final outer = _variants != null ? _variantTest(on) : _test(on);
-          if (merged case final Cond inner) {
-            outItems.add(Cond(_andBool(outer, inner.test), inner.item));
-          } else {
-            outItems.add(Cond(outer, merged));
-          }
+          outItems.add(wrapGuardOnForX(outer, merged));
         }
         outOrders.add((m.$1, m.$2));
       }
@@ -21204,101 +21331,428 @@ class _FocusStateState extends State<_FocusState> {
       };
     }
 
-    final widthCmpRx = RegExp(r'^(?:context\.w|width|MediaQuery\.sizeOf\(context\)\.width)\s*(<=|>=|<|>)\s*([A-Za-z0-9_.]+)$');
-
-    ({double lo, bool loIncl, double hi, bool hiIncl})? parseWidthInterval(String conj) {
-      var lo = double.negativeInfinity;
-      var loIncl = false;
-      var hi = double.infinity;
-      var hiIncl = false;
-      var any = false;
-      for (final rawPart in _splitTopLevelOp(conj, ' && ')) {
-        final part = _stripOuterParens(rawPart);
-        final m = widthCmpRx.firstMatch(part);
-        if (m == null) continue;
-        final op = m.group(1)!;
-        final thr = parseWidthThreshold(m.group(2)!);
-        if (thr == null) continue;
-        any = true;
-        switch (op) {
-          case '>=':
-            if (thr > lo) {
-              lo = thr;
-              loIncl = true;
-            }
-          case '>':
-            if (thr > lo || (thr == lo && loIncl)) {
-              lo = thr;
-              loIncl = false;
-            }
-          case '<=':
-            if (thr < hi) {
-              hi = thr;
-              hiIncl = true;
-            }
-          case '<':
-            if (thr < hi || (thr == hi && hiIncl)) {
-              hi = thr;
-              hiIncl = false;
-            }
-        }
-      }
-      return any ? (lo: lo, loIncl: loIncl, hi: hi, hiIncl: hiIncl) : null;
-    }
-
-    bool intervalsDisjoint(
-      ({double lo, bool loIncl, double hi, bool hiIncl}) a,
-      ({double lo, bool loIncl, double hi, bool hiIncl}) b,
-    ) {
-      if (a.hi < b.lo || (a.hi == b.lo && (!a.hiIncl || !b.loIncl))) return true;
-      if (b.hi < a.lo || (b.hi == a.lo && (!b.hiIncl || !a.loIncl))) return true;
-      return false;
-    }
-
-    bool atomsOpposite(String a, String b) {
-      final sa = _stripOuterParens(a);
-      final sb = _stripOuterParens(b);
-      if (sa.startsWith('!') && _stripOuterParens(sa.substring(1)) == sb) return true;
-      if (sb.startsWith('!') && _stripOuterParens(sb.substring(1)) == sa) return true;
-      return false;
-    }
-
     /// Conservatively returns `true` ONLY when predicates [rawA] and [rawB] are
-    /// proven mutually exclusive (can never both hold simultaneously).
-    bool condsProvenDisjoint(String rawA, String rawB) {
-      final a = _stripOuterParens(rawA);
-      final b = _stripOuterParens(rawB);
-      if (a.isEmpty || b.isEmpty) return false;
-      if (atomsOpposite(a, b)) return true;
-
-      final aOrs = _splitTopLevelOp(a, ' || ');
-      if (aOrs.length > 1) {
-        return aOrs.every((part) => condsProvenDisjoint(part, b));
-      }
-      final bOrs = _splitTopLevelOp(b, ' || ');
-      if (bOrs.length > 1) {
-        return bOrs.every((part) => condsProvenDisjoint(a, part));
-      }
-
-      // Both `a` and `b` are pure conjunctions.
-      final aAnds = _splitTopLevelOp(a, ' && ');
-      final bAnds = _splitTopLevelOp(b, ' && ');
-      for (final ac in aAnds) {
-        for (final bc in bAnds) {
-          if (atomsOpposite(ac, bc)) return true;
-        }
-      }
-      final ia = parseWidthInterval(a);
-      final ib = parseWidthInterval(b);
-      if (ia != null && ib != null && intervalsDisjoint(ia, ib)) return true;
-      return false;
-    }
+    /// proven mutually exclusive (can never both hold simultaneously), parsed
+    /// with `package:analyzer` so unary `!` vs `&&` / `||` precedence is exact.
+    bool condsProvenDisjoint(String rawA, String rawB) =>
+        dartBoolExprsDisjoint(rawA, rawB, resolveThreshold: parseWidthThreshold);
 
     String? loopBinderOf(ForX f) {
       if (f.countExpr != null) return f.binder.isNotEmpty ? f.binder : null;
       if (f.count != null) return 'i';
       return f.binder.isNotEmpty ? f.binder : null;
     }
+
+    final identWordRx = RegExp(r'\b[A-Za-z_]\w*\b');
+    void collectBodyWords(X x, Set<String> out, Set<X> seen) {
+      if (!seen.add(x)) return;
+      void addWords(String s) {
+        for (final m in identWordRx.allMatches(s)) {
+          out.add(m[0]!);
+        }
+      }
+
+      switch (x) {
+        case Lit l:
+          addWords(l.code);
+        case Param p:
+          addWords(p.name);
+        case Cond c:
+          addWords(c.test);
+          collectBodyWords(c.item, out, seen);
+        case Named nm:
+          collectBodyWords(nm.inner, out, seen);
+        case ForX f:
+          if (f.binder.isNotEmpty) out.add(f.binder);
+          if (f.countExpr case final ce?) addWords(ce);
+          if (f.data case final d?) collectBodyWords(d, out, seen);
+          collectBodyWords(f.body, out, seen);
+        case Fn f:
+          addWords(f.params);
+          collectBodyWords(f.body, out, seen);
+        case Then t:
+          collectBodyWords(t.target, out, seen);
+          addWords(t.suffix);
+        case Ref r:
+          collectBodyWords(r.call ?? r.body, out, seen);
+        case Sel s:
+          collectBodyWords(s.flag, out, seen);
+          collectBodyWords(s.on, out, seen);
+          collectBodyWords(s.off, out, seen);
+        case Call c:
+          for (final a in c.pos) {
+            collectBodyWords(a, out, seen);
+          }
+          for (final v in c.named.values) {
+            collectBodyWords(v, out, seen);
+          }
+        case ListX l:
+          for (final it in l.items) {
+            collectBodyWords(it, out, seen);
+          }
+        case Pick p:
+          for (final (_, v) in p.runs) {
+            collectBodyWords(v, out, seen);
+          }
+        case RecordX r:
+          for (final (_, v) in r.fields) {
+            collectBodyWords(v, out, seen);
+          }
+        default:
+          break;
+      }
+    }
+
+    X renameBinderInX(X root, String oldId, String newId) {
+      final memo = Map<X, X>.identity();
+      X visit(X x) {
+        if (memo[x] case final cached?) return cached;
+        memo[x] = x;
+        final X out;
+        switch (x) {
+          case Lit l:
+            if (l.k || !l.code.contains(oldId)) {
+              out = l;
+            } else {
+              final nc = renameDartExpression(l.code, oldId, newId);
+              out = nc == l.code ? l : Lit(nc, k: false, hostExpr: l.hostExpr);
+            }
+          case Param p:
+            if (!p.name.contains(oldId)) {
+              out = p;
+            } else {
+              final nn = renameDartExpression(p.name, oldId, newId);
+              out = nn == p.name ? p : Param(nn);
+            }
+          case Cond c:
+            final nt = c.test.contains(oldId) ? renameDartExpression(c.test, oldId, newId) : c.test;
+            final ni = visit(c.item);
+            out = nt == c.test && identical(ni, c.item) ? c : Cond(nt, ni);
+          case Named nm:
+            final ni = visit(nm.inner);
+            out = identical(ni, nm.inner) ? nm : Named(nm.name, ni);
+          case ForX f:
+            final nd = f.data == null ? null : visit(f.data!);
+            final curB = loopBinderOf(f);
+            final nc = f.countExpr != null && curB != oldId && f.countExpr!.contains(oldId)
+                ? renameDartExpression(f.countExpr!, oldId, newId)
+                : f.countExpr;
+            final nb = curB == oldId ? f.body : visit(f.body);
+            if (identical(nd, f.data) && nc == f.countExpr && identical(nb, f.body)) {
+              out = f;
+            } else {
+              out = f.countExpr != null
+                  ? ForX.indexed(f.binder, nc!, nb)
+                  : f.count != null
+                  ? ForX.repeat(f.count, nb)
+                  : ForX(f.binder, nd, nb);
+            }
+          case Fn f:
+            final bound = {for (final m in identWordRx.allMatches(f.params)) m[0]!};
+            if (bound.contains(oldId)) {
+              out = f;
+            } else {
+              final nb = visit(f.body);
+              out = identical(nb, f.body) ? f : Fn(f.params, nb);
+            }
+          case Then t:
+            final nt = visit(t.target);
+            final ns = t.suffix.contains(oldId) ? renameDartSuffix(t.suffix, oldId, newId) : t.suffix;
+            out = identical(nt, t.target) && ns == t.suffix ? t : Then(nt, ns);
+          case Ref r:
+            if (r.call != null) {
+              out = r;
+            } else {
+              final nb = visit(r.body);
+              if (identical(nb, r.body)) {
+                out = r;
+              } else {
+                final cloned = Ref(
+                  nb,
+                  hint: r.hint,
+                  forced: r.forced,
+                  name: r.name,
+                  id: r.id,
+                  extractable: r.extractable,
+                  pinned: r.pinned,
+                  paintBoundary: r.paintBoundary,
+                );
+                if (_refNode[r] case final rn?) _refNode[cloned] = rn;
+                _refs.add(cloned);
+                out = cloned;
+              }
+            }
+          case Sel s:
+            final nf = visit(s.flag);
+            final non = visit(s.on);
+            final noff = visit(s.off);
+            out = identical(nf, s.flag) && identical(non, s.on) && identical(noff, s.off)
+                ? s
+                : Sel(s.attr, nf, non, noff, renames: s.renames, otherOn: s.otherOn);
+          case Call c:
+            var diff = false;
+            final pos = <X>[];
+            for (final a in c.pos) {
+              final na = visit(a);
+              if (!identical(na, a)) diff = true;
+              pos.add(na);
+            }
+            final named = <String, X>{};
+            for (final e in c.named.entries) {
+              final nv = visit(e.value);
+              if (!identical(nv, e.value)) diff = true;
+              named[e.key] = nv;
+            }
+            if (!diff) {
+              out = c;
+            } else {
+              final nc = Call(c.name, pos: pos, named: named, ctorConst: c.ctorConst, hostCall: c.hostCall)
+                ..why = c.why
+                ..sourceNode = c.sourceNode;
+              if (generatedKeyBase[c] case final b?) {
+                generatedKeyBase[nc] = b;
+                generatedKeyBinders[nc] = [
+                  for (final binder in generatedKeyBinders[c] ?? const <String>[])
+                    binder == oldId ? newId : binder,
+                ];
+              }
+              out = nc;
+            }
+          case MapX m:
+            var diff = false;
+            final items = <X>[];
+            for (final it in m.items) {
+              final ni = visit(it);
+              if (!identical(ni, it)) diff = true;
+              items.add(ni);
+            }
+            out = diff ? MapX(m.keys, items) : m;
+          case TypedListX tl:
+            var diff = false;
+            final items = <X>[];
+            for (final it in tl.items) {
+              final ni = visit(it);
+              if (!identical(ni, it)) diff = true;
+              items.add(ni);
+            }
+            out = diff ? TypedListX(tl.elementType, items) : tl;
+          case ListX l:
+            var diff = false;
+            final items = <X>[];
+            for (final it in l.items) {
+              final ni = visit(it);
+              if (!identical(ni, it)) diff = true;
+              items.add(ni);
+            }
+            out = diff ? ListX(items, flexOrder: l.flexOrder) : l;
+          case Pick p:
+            var diff = false;
+            final runs = <(int, X)>[];
+            for (final (bp, v) in p.runs) {
+              final nv = visit(v);
+              if (!identical(nv, v)) diff = true;
+              runs.add((bp, nv));
+            }
+            out = diff ? Pick(runs, p.tokens) : p;
+          case RecordX r:
+            var diff = false;
+            final fields = <(String, X)>[];
+            for (final (k, v) in r.fields) {
+              final nv = visit(v);
+              if (!identical(nv, v)) diff = true;
+              fields.add((k, nv));
+            }
+            out = diff ? RecordX(fields) : r;
+          default:
+            out = x;
+        }
+        return memo[x] = out;
+      }
+
+      return visit(root);
+    }
+
+    ForX alphaRenameShadowingForX(ForX f, List<String> activeBinders) {
+      final lb = loopBinderOf(f);
+      if (lb == null || !activeBinders.contains(lb)) return f;
+      final avoid = <String>{...activeBinders, 'i', 'context', 'widget', 'styles'};
+      collectBodyWords(f.body, avoid, Set<X>.identity());
+      var suffix = 1;
+      while (avoid.contains('$lb$suffix')) {
+        suffix++;
+      }
+      final fresh = '$lb$suffix';
+      final renamedBody = renameBinderInX(f.body, lb, fresh);
+      return f.countExpr != null
+          ? ForX.indexed(fresh, f.countExpr!, renamedBody)
+          : f.count != null
+          ? ForX.indexed(fresh, '${f.count!}', renamedBody)
+          : ForX(fresh, f.data, renamedBody);
+    }
+
+    void collectTopLevelKeyBases(X x, Set<int> out, Set<X> seen) {
+      if (!seen.add(x)) return;
+      switch (x) {
+        case Cond c:
+          collectTopLevelKeyBases(c.item, out, seen);
+        case Pick p:
+          for (final (_, v) in p.runs) {
+            collectTopLevelKeyBases(v, out, seen);
+          }
+        case Sel s:
+          collectTopLevelKeyBases(s.on, out, seen);
+          collectTopLevelKeyBases(s.off, out, seen);
+        case ForX f:
+          collectTopLevelKeyBases(f.body, out, seen);
+        case Named nm:
+          collectTopLevelKeyBases(nm.inner, out, seen);
+        case ListX lx:
+          for (final it in lx.items) {
+            collectTopLevelKeyBases(it, out, seen);
+          }
+        case Ref r:
+          collectTopLevelKeyBases(r.call ?? r.body, out, seen);
+        case Call c:
+          if (c.named['key'] case final Call k) {
+            if (generatedKeyBase[k] case final b?) out.add(b);
+          }
+        default:
+          break;
+      }
+    }
+
+    X rebaseTopLevelKeys(X root, Map<int, int> remap) {
+      if (remap.isEmpty) return root;
+      final memo = Map<X, X>.identity();
+      X visit(X x) {
+        if (memo[x] case final cached?) return cached;
+        memo[x] = x;
+        final X out;
+        switch (x) {
+          case Cond c:
+            final ni = visit(c.item);
+            out = identical(ni, c.item) ? c : Cond(c.test, ni);
+          case Pick p:
+            var diff = false;
+            final runs = <(int, X)>[];
+            for (final (bp, v) in p.runs) {
+              final nv = visit(v);
+              if (!identical(nv, v)) diff = true;
+              runs.add((bp, nv));
+            }
+            out = diff ? Pick(runs, p.tokens) : p;
+          case Sel s:
+            final non = visit(s.on);
+            final noff = visit(s.off);
+            out = identical(non, s.on) && identical(noff, s.off)
+                ? s
+                : Sel(s.attr, s.flag, non, noff, renames: s.renames, otherOn: s.otherOn);
+          case ForX f:
+            final nb = visit(f.body);
+            out = identical(nb, f.body) ? f : f.withParts(f.data, nb);
+          case Named nm:
+            final ni = visit(nm.inner);
+            out = identical(ni, nm.inner) ? nm : Named(nm.name, ni);
+          case ListX lx:
+            var diff = false;
+            final items = <X>[];
+            for (final it in lx.items) {
+              final ni = visit(it);
+              if (!identical(ni, it)) diff = true;
+              items.add(ni);
+            }
+            out = diff ? ListX(items, flexOrder: lx.flexOrder) : lx;
+          case Ref r:
+            if (r.call != null) {
+              out = r;
+            } else {
+              final nb = visit(r.body);
+              if (identical(nb, r.body)) {
+                out = r;
+              } else {
+                // Clone shared Ref cleanly rather than mutating r.body in place.
+                final cloned = Ref(
+                  nb,
+                  hint: r.hint,
+                  forced: r.forced,
+                  name: r.name,
+                  id: r.id,
+                  extractable: r.extractable,
+                  pinned: r.pinned,
+                  paintBoundary: r.paintBoundary,
+                );
+                if (_refNode[r] case final rn?) _refNode[cloned] = rn;
+                _refs.add(cloned);
+                out = cloned;
+              }
+            }
+          case Call c:
+            if (c.named['key'] case final Call k) {
+              final b = generatedKeyBase[k];
+              final nb = b == null ? null : remap[b];
+              if (nb != null) {
+                final nk = makeKeyCall(nb, generatedKeyBinders[k] ?? const <String>[]);
+                out = Call(
+                  c.name,
+                  pos: c.pos,
+                  named: {...c.named, 'key': nk},
+                  ctorConst: c.ctorConst,
+                  hostCall: c.hostCall,
+                )
+                  ..why = c.why
+                  ..sourceNode = c.sourceNode;
+              } else {
+                out = c;
+              }
+            } else {
+              out = c;
+            }
+          default:
+            out = x;
+        }
+        return memo[x] = out;
+      }
+
+      return visit(root);
+    }
+
+    ListX deduplicateSiblingKeys(ListX l) {
+      if (l is MapX || l is TypedListX || l.items.length < 2) return l;
+      final usedCondsForBase = <int, List<String>>{};
+      var changed = false;
+      final out = <X>[];
+      for (final item in l.items) {
+        final bases = <int>{};
+        collectTopLevelKeyBases(item, bases, Set<X>.identity());
+        if (bases.isEmpty) {
+          out.add(item);
+          continue;
+        }
+        final condKey = item is Cond ? item.test : '';
+        final remap = <int, int>{};
+        for (final b in bases) {
+          final prevConds = usedCondsForBase[b];
+          if (prevConds != null && !prevConds.every((pc) => condsProvenDisjoint(pc, condKey))) {
+            remap[b] = allocFreshId();
+          }
+        }
+        final nextItem = remap.isEmpty ? item : rebaseTopLevelKeys(item, remap);
+        if (!identical(nextItem, item)) changed = true;
+        for (final b in bases) {
+          final eff = remap[b] ?? b;
+          usedCondsForBase.putIfAbsent(eff, () => <String>[]).add(condKey);
+        }
+        out.add(nextItem);
+      }
+      return changed ? ListX(out, flexOrder: l.flexOrder) : l;
+    }
+
+    bool hasTopLevelCond(X x) => switch (x) {
+      Cond _ => true,
+      ForX f => hasTopLevelCond(f.body),
+      Named nm => hasTopLevelCond(nm.inner),
+      _ => false,
+    };
 
     final stateMemo = Map<X, bool>.identity();
     bool hasPersistentState(X x) {
@@ -21467,10 +21921,11 @@ class _FocusStateState extends State<_FocusState> {
             otherOn: s.otherOn,
           );
         case ForX f:
-          final loopBinder = loopBinderOf(f);
-          if (loopBinder == null) return f;
-          final nextBinders = binders.contains(loopBinder) ? binders : [...binders, loopBinder];
-          return f.withParts(f.data, attachBoundaryKey(f.body, baseId, nextBinders));
+          final rf = alphaRenameShadowingForX(f, binders);
+          final loopBinder = loopBinderOf(rf);
+          if (loopBinder == null) return rf;
+          final nextBinders = [...binders, loopBinder];
+          return rf.withParts(rf.data, attachBoundaryKey(rf.body, baseId, nextBinders));
         case ListX l:
           final usedIds = <int>{};
           return ListX(
@@ -21624,7 +22079,7 @@ class _FocusStateState extends State<_FocusState> {
               var sawDynamic = false;
               var needsKeys = false;
               for (final item in kids) {
-                final isDyn = item is Cond || item is Pick || item is Sel;
+                final isDyn = item is Cond || item is Pick || item is Sel || (item is ForX && hasTopLevelCond(item));
                 final isState = hasPersistentState(item);
                 if (isDyn) sawDynamic = true;
                 if (sawDynamic && isState) {
@@ -21649,7 +22104,9 @@ class _FocusStateState extends State<_FocusState> {
                   usedCondsForId.putIfAbsent(kid, () => <String>[]).add(condKey);
                   keyedKids.add(attachBoundaryKey(item, kid, const []));
                 }
-                nv = ListX(keyedKids, flexOrder: nv.flexOrder);
+                nv = deduplicateSiblingKeys(ListX(keyedKids, flexOrder: nv.flexOrder));
+              } else {
+                nv = deduplicateSiblingKeys(nv);
               }
             }
             if (!identical(nv, e.value)) diff = true;
@@ -21709,10 +22166,11 @@ class _FocusStateState extends State<_FocusState> {
           result = identical(nt, t.target) ? t : Then(nt, t.suffix);
         case ForX f:
           final nd = f.data == null ? null : walk(f.data!);
-          final lb = loopBinderOf(f);
-          final nextBinders = (lb != null && !directBinders.contains(lb)) ? [...directBinders, lb] : directBinders;
-          final nb = walk(f.body, directBinders: nextBinders);
-          result = identical(nd, f.data) && identical(nb, f.body) ? f : f.withParts(nd, nb);
+          final rf = alphaRenameShadowingForX(f, directBinders);
+          final lb = loopBinderOf(rf);
+          final nextBinders = lb != null ? [...directBinders, lb] : directBinders;
+          final nb = walk(rf.body, directBinders: nextBinders);
+          result = identical(rf, f) && identical(nd, f.data) && identical(nb, f.body) ? f : rf.withParts(nd, nb);
         case MapX m:
           var diff = false;
           final items = <X>[];
@@ -21739,7 +22197,8 @@ class _FocusStateState extends State<_FocusState> {
             if (!identical(ni, it)) diff = true;
             items.add(ni);
           }
-          result = diff ? ListX(items, flexOrder: l.flexOrder) : l;
+          final nextList = diff ? ListX(items, flexOrder: l.flexOrder) : l;
+          result = deduplicateSiblingKeys(nextList);
         case RecordX r:
           var diff = false;
           final fields = <(String, X)>[];

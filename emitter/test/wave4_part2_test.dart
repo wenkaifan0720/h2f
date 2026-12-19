@@ -461,6 +461,167 @@ void main() {
       final disjointKeys = RegExp(r'_Sk\((\d+)\)').allMatches(disjointCode).map((m) => m.group(1)!).toList();
       expect(disjointKeys.length, 2, reason: 'Expected 2 keys in disjoint Conds: $disjointCode');
       expect(disjointKeys.toSet().length, 1, reason: 'Complementary disjoint Conds MUST share the same key: $disjointCode');
+
+      // 5) Re-Audit #4 P2 #3: Unary `!` vs `||` / `&&` / `==` operator precedence in condsProvenDisjoint!
+      for (final (label, cA, cB, wantShared) in [
+        ('orOverlap', '!flag || other', 'flag || other', false),
+        ('andOverlap', '!flag && other || third', 'flag && other || third', false),
+        ('negation', '!(flag || other)', 'flag || other', true),
+        ('exclusiveMixed', 'width >= 501 && flag', 'width < 501 || !flag', true),
+        ('inclusive', 'width >= 600', 'width <= 600', false),
+        ('eqPrec', '!flag == other', 'flag == other', false),
+      ]) {
+        final em = Emitter(dummyPage, tokens);
+        final col = Call(
+          'Column',
+          named: {
+            'children': ListX([
+              Cond(cA, Ref(input('v'), hint: 'f', id: 'v', forced: false, extractable: false)),
+              Cond(cB, Ref(input('v'), hint: 'f', id: 'v', forced: false, extractable: false)),
+            ]),
+          },
+        );
+        final code = em.keyDynamicStatefulBoundariesForTest(col).render(false);
+        final ks = RegExp(r'_Sk\((\d+)\)').allMatches(code).map((m) => m.group(1)!).toList();
+        expect(ks.length, 2, reason: '$label expected 2 keys: $code');
+        expect(
+          ks.toSet().length,
+          wantShared ? 1 : 2,
+          reason: '$label expected ${wantShared ? "shared" : "distinct"} keys: $code',
+        );
+      }
+
+      // 6) Re-Audit #4 P2 #4: Concurrent sibling ForX loops sharing a Ref (Pick & Sel),
+      //    same-binder sibling loops, inout/outin, disjoint loopalternatives, and shadowing binders!
+      X makeSharedPick(String id) => Ref(
+        Pick([(0, Ref(input('${id}0'), hint: 'it', id: '${id}0', forced: false)), (501, Ref(input('${id}1'), hint: 'it', id: '${id}1', forced: false))], tokens),
+        hint: 'ref',
+        id: 'e4',
+        forced: false,
+      );
+      X makeSharedSel(String id) => Ref(
+        Sel(
+          'aria-selected',
+          const Lit('flag', k: false),
+          Ref(input('${id}A'), hint: 'it', id: '${id}A', forced: false),
+          Ref(input('${id}B'), hint: 'it', id: '${id}B', forced: false),
+        ),
+        hint: 'ref',
+        id: 'e4',
+        forced: false,
+      );
+
+      for (final (label, kids) in [
+        ('sibloop', () {
+          final s = makeSharedPick('a');
+          return [ForX.indexed('row', '2', s), ForX.indexed('col', '2', s)];
+        }()),
+        ('sameBinderSibloop', () {
+          final s = makeSharedPick('s');
+          return [ForX.indexed('row', '2', s), ForX.indexed('row', '2', s)];
+        }()),
+        ('siblingSel', () {
+          final s = makeSharedSel('q');
+          return [ForX.indexed('row', '2', s), ForX.indexed('col', '2', s)];
+        }()),
+        ('inout', () {
+          final s = makeSharedPick('b');
+          return [ForX.indexed('row', '2', s), s];
+        }()),
+        ('outin', () {
+          final s = makeSharedPick('c');
+          return [s, ForX.indexed('row', '2', s)];
+        }()),
+      ]) {
+        final em = Emitter(dummyPage, tokens);
+        final code = em.keyDynamicStatefulBoundariesForTest(Call('Column', named: {'children': ListX(kids)})).render(false);
+        final bases = RegExp(r'_Sk\(\(?(\d+)').allMatches(code).map((m) => m.group(1)!).toList();
+        expect(bases.length, 4, reason: '$label expected 4 generated keys: $code');
+        expect(bases.toSet().length, 4, reason: '$label coexisting siblings must have distinct base IDs: $code');
+      }
+
+      // Disjoint loopalternatives preserve common inner identities!
+      {
+        final s = makeSharedPick('d');
+        final em = Emitter(dummyPage, tokens);
+        final code = em
+            .keyDynamicStatefulBoundariesForTest(
+              Call(
+                'Column',
+                named: {
+                  'children': ListX([
+                    Cond('width >= 501', ForX.indexed('row', '2', s)),
+                    Cond('width < 501', ForX.indexed('col', '2', s)),
+                  ]),
+                },
+              ),
+            )
+            .render(false);
+        // Inner Pick branches in both disjoint alternatives share base IDs (0 and 1).
+        final innerRow = RegExp(r'_Sk\(\((\d+), row\)\)').allMatches(code).map((m) => m.group(1)!).toSet();
+        final innerCol = RegExp(r'_Sk\(\((\d+), col\)\)').allMatches(code).map((m) => m.group(1)!).toSet();
+        expect(innerRow.intersection(innerCol).length, greaterThanOrEqualTo(2), reason: 'Disjoint loopalternatives should preserve shared inner base IDs: $code');
+      }
+
+      // Shadowing nested ForX binders (indexed `row`/`row` AND `ForX.repeat` `i`/`i`) are alpha-renamed!
+      {
+        final em = Emitter(dummyPage, tokens);
+        final shadow = Call(
+          'Column',
+          named: {
+            'children': ListX([
+              ForX.indexed('row', '2', ForX.indexed('row', '2', Pick([(0, input('a0')), (501, input('a1'))], tokens))),
+            ]),
+          },
+        );
+        final code = em.keyDynamicStatefulBoundariesForTest(shadow).render(false);
+        expect(code, contains('for (var row = 0; row < 2; row++)'));
+        expect(code, contains('for (var row1 = 0; row1 < 2; row1++)'));
+        expect(RegExp(r'_Sk\(\(\d+, row, row1\)\)').allMatches(code).length, 2, reason: 'Expected 2D tuple keys in: $code');
+      }
+      {
+        final em = Emitter(dummyPage, tokens);
+        final shadowRep = Call(
+          'Column',
+          named: {
+            'children': ListX([
+              ForX.repeat(2, ForX.repeat(2, Pick([(0, input('r0')), (501, input('r1'))], tokens))),
+            ]),
+          },
+        );
+        final code = em.keyDynamicStatefulBoundariesForTest(shadowRep).render(false);
+        expect(code, contains('for (var i = 0; i < 2; i++)'));
+        expect(code, contains('for (var i1 = 0; i1 < 2; i1++)'));
+        expect(RegExp(r'_Sk\(\(\d+, i, i1\)\)').allMatches(code).length, 2, reason: 'Expected 2D repeat tuple keys in: $code');
+      }
+    });
+
+    test('Re-Audit #4 P2 #5: literal page text _Sk( does not emit unused _Sk class declaration', () {
+      for (final (id, text) in [
+        ('braced_sk', '_Sk('),
+        ('literal_sk', 'how to call _Sk(1)'),
+      ]) {
+        final root = _el(
+          'div',
+          id: 'root',
+          style: const {'display': 'block'},
+          text: const {'font-size': '14px', 'color': 'rgb(0, 0, 0)'},
+          kids: [text],
+        );
+        final tmp = Directory.systemTemp.createTempSync('h2f_w4p2_lit_sk_');
+        try {
+          emitPages(
+            [_makePage(root, id: id)],
+            tmp.path,
+            const Options(plain: true, splitStyles: true, states: true, foldRepeats: true),
+          );
+          final src = File('${tmp.path}/$id.dart').readAsStringSync();
+          expect(src, contains(text));
+          expect(src, isNot(contains('class _Sk')), reason: '$id must not emit unused _Sk declaration:\n$src');
+        } finally {
+          if (tmp.existsSync()) tmp.deleteSync(recursive: true);
+        }
+      }
     });
   });
 
@@ -1608,7 +1769,7 @@ void main() {
           mutateJson: (d) => injectLastFieldHostExpr(d, 'const SizedBox(key: ValueKey(0))'),
         );
 
-        // 19) Re-Audit #3 P2 #6: Stateful table hiding its only colspan=2 row keeps TableBox across bands
+        // 19) Re-Audit #3 P2 #6 + Re-Audit #4 P2 #1: Stateful tables keeping TableBox across bands & state variants
         final spanHideTablePage = _readHtmlPage('''
 <!doctype html><style>
   body{margin:0;font:12px Arial}
@@ -1622,6 +1783,181 @@ void main() {
   <tr><td><input value="R" placeholder="pR"></td><td><input value="Q" placeholder="pQ"></td></tr>
 </table>
 ''', id: 'span_hide_table', widths: const [500, 501]);
+
+        final inverseTablePage = _readHtmlPage('''
+<!doctype html><style>
+  body{margin:0;font:12px Arial}
+  input{padding:2px;width:52px;box-sizing:border-box}
+  table{width:310px;table-layout:fixed;border-spacing:0}
+  @media(min-width:501px){.r0{display:none}}
+</style>
+<table>
+  <tr class=r0><td colspan=2><input value="X" placeholder="pX"></td></tr>
+  <tr><td><input value="Y" placeholder="pY"></td><td><input value="Keep" placeholder="pKeep"></td></tr>
+  <tr><td><input value="R" placeholder="pR"></td><td><input value="Q" placeholder="pQ"></td></tr>
+</table>
+''', id: 'inverse_table', widths: const [390, 500, 501, 600]);
+
+        final directionTablePage = _readHtmlPage('''
+<!doctype html><style>
+  body{margin:0;font:12px Arial}
+  input{padding:2px;width:52px;box-sizing:border-box}
+  table{width:310px;table-layout:fixed;border-spacing:0}
+  @media(min-width:501px){table{direction:rtl}}
+</style>
+<table>
+  <tr><td><input value="Y" placeholder="pY"></td><td><input value="Keep" placeholder="pKeep"></td></tr>
+  <tr><td><input value="R" placeholder="pR"></td><td><input value="Q" placeholder="pQ"></td></tr>
+</table>
+''', id: 'direction_table', widths: const [390, 500, 501, 600]);
+
+        final inlinedTablePage = _readHtmlPage('''
+<!doctype html><style>
+  body{margin:0;font:12px Arial}
+  input{padding:2px;width:52px;box-sizing:border-box}
+  table{width:310px;table-layout:fixed;border-spacing:0}
+  @media(min-width:501px){table{display:inline-table}}
+</style>
+<table>
+  <tr><td><input value="Y" placeholder="pY"></td><td><input value="Keep" placeholder="pKeep"></td></tr>
+  <tr><td><input value="R" placeholder="pR"></td><td><input value="Q" placeholder="pQ"></td></tr>
+</table>
+''', id: 'inlined_table', widths: const [390, 500, 501, 600]);
+
+        final detailsCtrlTablePage = _readHtmlPage('''
+<!doctype html><style>
+  body{margin:0;font:12px Arial}
+  input{padding:2px;width:52px;box-sizing:border-box}
+  table{width:310px;table-layout:fixed;border-spacing:0}
+  @media(max-width:500px){.r0{display:none}}
+</style>
+<table>
+  <tr class=r0><td colspan=2><input value="X" placeholder="pX"></td></tr>
+  <tr><td><details><summary>Read</summary>Answer</details></td><td><input value="Keep" placeholder="pKeep"></td></tr>
+  <tr><td><input value="R" placeholder="pR"></td><td><input value="Q" placeholder="pQ"></td></tr>
+</table>
+''', id: 'details_ctrl_table', widths: const [390, 500, 501, 600]);
+
+        final checkToggleTablePage = _readHtmlPage('''
+<!doctype html><style>
+  body{margin:0;font:12px Arial}
+  input[type=text]{padding:2px;width:52px;box-sizing:border-box}
+  table{width:310px;table-layout:fixed;border-spacing:0}
+  .r0{display:none}
+  #t:checked ~ table .r0{display:table-row}
+</style>
+<input id=t type=checkbox>
+<table>
+  <tr class=r0><td colspan=2><input type=text value="X" placeholder="pX"></td></tr>
+  <tr><td><input type=text value="Y" placeholder="pY"></td><td><input type=text value="Keep" placeholder="pKeep"></td></tr>
+  <tr><td><input type=text value="R" placeholder="pR"></td><td><input type=text value="Q" placeholder="pQ"></td></tr>
+</table>
+''', id: 'check_toggle_table', widths: const [390]);
+
+        // 20) Re-Audit #4 P2 #2: Parent :focus-within { order: -1 } on explicit slotLoop (ForX)
+        final loopFocusOrderPage = _readHtmlPage(
+          '''
+<!doctype html><style>
+  body{margin:0}.form,.box,.inner{display:flex;flex-direction:column}
+  .box{padding:3px;border:1px solid blue}.head{font:12px Arial}
+  .box:focus-within{order:-1}.inner:hover{background:yellow}
+</style>
+<div class=form>
+  <div class="box"><div class=inner><span class=head>Item0</span><input value="V0" placeholder="pV0"></div></div>
+  <div class="box"><div class=inner><span class=head>Item1</span><input value="V1" placeholder="pV1"></div></div>
+  <div class="box"><div class=inner><span class=head>Item2</span><input value="V2" placeholder="pV2"></div></div>
+</div>
+''',
+          id: 'loop_focus_order',
+          widths: const [600],
+          mutateJson: (data) {
+            var marked = false;
+            void walk(dynamic node) {
+              if (marked || node is! Map<String, dynamic>) return;
+              final attrs = node['attrs'] as Map<String, dynamic>?;
+              if (attrs != null && attrs['class'] == 'box') {
+                node['slotLoop'] = {'var': 'row', 'count': '2'};
+                marked = true;
+                return;
+              }
+              for (final k in (node['children'] ?? node['kids']) as List<dynamic>? ?? const []) {
+                walk(k);
+              }
+            }
+            walk(data['root']);
+            expect(marked, isTrue);
+          },
+        );
+
+        // 21) Re-Audit #4 P2 #5: Literal page text `_Sk(` and `how to call _Sk(1)`
+        final literalSkBracedPage = _readHtmlPage('<!doctype html><div>_Sk(</div>', id: 'literal_sk_braced', widths: const [390]);
+        final literalSkCallPage = _readHtmlPage('<!doctype html><div>how to call _Sk(1)</div>', id: 'literal_sk_call', widths: const [390]);
+
+        // 22) Re-Audit #4 P0: Multi-page modular package with splitStyles: false + sourceShapeOnly: false + factorInteractiveComponents: true
+        final modNoStyleDir = Directory.systemTemp.createTempSync('h2f_w4p2_mod_nostyle_');
+        try {
+          final modPages = <Page>[
+            spanHideTablePage,
+            _readHtmlPage('''
+<!doctype html><style>
+  body{margin:0;font:12px Arial}
+  input{padding:2px;width:52px;box-sizing:border-box}
+  table{width:310px;table-layout:fixed;border-spacing:0}
+  @media(max-width:500px){.r0{display:none}}
+</style>
+<table>
+  <tr class=r0><td colspan=2><input value="X" placeholder="pX"></td></tr>
+  <tr><td><input value="Y" placeholder="pY"></td><td><input value="Keep" placeholder="pKeep"></td></tr>
+  <tr><td><input value="R" placeholder="pR"></td><td><input value="Q" placeholder="pQ"></td></tr>
+</table>
+''', id: 'span_hide_table_copy', widths: const [500, 501]),
+            tableFormPage,
+            _readHtmlPage('''
+<!doctype html><html><head><style>
+  body { margin: 0; font: 14px Arial; }
+  table { border-collapse: collapse; width: 100%; }
+  td { padding: 4px; }
+  @media (max-width: 500px) { .field:first-child { display: none; } }
+</style></head><body><table>
+  <tr class="field"><td>First name</td><td><input type="text" value="Ada" placeholder="First"></td></tr>
+  <tr class="field"><td>Last name</td><td><input type="text" value="Lovelace" placeholder="Last"></td></tr>
+  <tr class="field"><td>Email</td><td><input type="text" value="ada@example.com" placeholder="Email"></td></tr>
+  <tr class="field"><td>Company</td><td><input type="text" value="Analytical" placeholder="Company"></td></tr>
+</table></body></html>
+''', id: 'table_form_copy', widths: const [500, 501]),
+          ];
+          writePackage(
+            modPages,
+            modNoStyleDir.path,
+            name: 'mod_nostyle_pkg',
+            options: const Options(
+              plain: true,
+              states: true,
+              splitStyles: false,
+              splitSections: true,
+              layout: PackageLayout.modular,
+              sourceShapeOnly: false,
+              factorInteractiveComponents: true,
+              foldRepeats: true,
+            ),
+          );
+          final compFile = File('${modNoStyleDir.path}/lib/src/components/components.dart');
+          expect(compFile.existsSync(), isTrue);
+          expect(compFile.readAsStringSync(), contains("import '../theme/tokens.dart';"));
+          var modPubGet = await Process.run('flutter', ['pub', 'get', '--offline'], workingDirectory: modNoStyleDir.path);
+          if (modPubGet.exitCode != 0) {
+            modPubGet = await Process.run('flutter', ['pub', 'get'], workingDirectory: modNoStyleDir.path);
+          }
+          expect(modPubGet.exitCode, 0, reason: 'modular splitStyles:false pub get failed:\n${modPubGet.stdout}\n${modPubGet.stderr}');
+          final modAnalyze = await Process.run(
+            'flutter',
+            ['analyze', '--no-pub', '--fatal-infos', '--fatal-warnings'],
+            workingDirectory: modNoStyleDir.path,
+          );
+          expect(modAnalyze.exitCode, 0, reason: 'modular splitStyles:false analyze failed:\n${modAnalyze.stdout}\n${modAnalyze.stderr}');
+        } finally {
+          if (modNoStyleDir.existsSync()) modNoStyleDir.deleteSync(recursive: true);
+        }
 
         final outDir = Directory.systemTemp.createTempSync('h2f_w4p2_live_');
         try {
@@ -1663,6 +1999,14 @@ void main() {
               hostPlainKeyPage,
               hostIntKeyPage,
               spanHideTablePage,
+              inverseTablePage,
+              directionTablePage,
+              inlinedTablePage,
+              detailsCtrlTablePage,
+              checkToggleTablePage,
+              loopFocusOrderPage,
+              literalSkBracedPage,
+              literalSkCallPage,
             ],
             outDir.path,
             name: 'wave4_p2_pkg',
@@ -1700,7 +2044,7 @@ import 'dart:ui' show Brightness, PointerDeviceKind;
 
 import 'package:flutter/widgets.dart';
 import 'package:flutter_test/flutter_test.dart';
-import 'package:wave4_p2_pkg/src/html_request.dart' show HtmlTextInput;
+import 'package:wave4_p2_pkg/src/html_request.dart' show HtmlCheckbox, HtmlTextInput;
 import 'package:wave4_p2_pkg/wave4_p2_pkg.dart';
 
 Future<void> _pumpAt(
@@ -2296,6 +2640,95 @@ void main() {
       expectedOwnerInitial: 'Keep',
       untouchedText: 'Y',
     );
+
+    // Re-Audit #4 P2 #1: inverse, direction (RTL), inlined (inline-table), detailsctrl all retain controller + focus + details state
+    for (final (screen, tapIdx) in const <(Widget, int)>[
+      (InverseTable(), 1),
+      (DirectionTable(), 1),
+      (InlinedTable(), 1),
+    ]) {
+      await verifyControllerRetention(
+        screen: screen,
+        tapIndex: tapIdx,
+        expectedOwnerInitial: 'Keep',
+        untouchedText: 'Y',
+      );
+    }
+
+    // detailsctrl: open disclosure, edit Keep, resize 600 -> 500 -> 600 -> 390 -> 600
+    await _pumpAt(tester, const DetailsCtrlTable(), const Size(600, 400));
+    await tester.tap(find.text('▸'));
+    await tester.pumpAndSettle();
+    expect(find.text('Answer'), findsOneWidget);
+    final keepInput = find.byWidgetPredicate((w) => w is HtmlTextInput && w.initialValue == 'Keep');
+    await tester.tap(keepInput);
+    await tester.pumpAndSettle();
+    await tester.enterText(find.byType(EditableText), 'EDIT');
+    await tester.pumpAndSettle();
+    final detailsCtrl = tester.widget<EditableText>(find.byType(EditableText)).controller;
+    for (final w in const [500.0, 600.0, 390.0, 600.0]) {
+      await _pumpAt(tester, const DetailsCtrlTable(), Size(w, 400));
+      expect(find.text('Answer'), findsOneWidget);
+      final ed = tester.widget<EditableText>(find.byType(EditableText));
+      expect(ed.controller, same(detailsCtrl));
+      expect(ed.controller.text, 'EDIT');
+      expect(ed.focusNode.hasFocus, isTrue);
+    }
+
+    // Single-band checkbox toggling table -> inline-table retains TableBox + edit + controller
+    await _pumpAt(tester, const CheckToggleTable(), const Size(400, 400));
+    final keepCheck = find.byWidgetPredicate((w) => w is HtmlTextInput && w.initialValue == 'Keep');
+    await tester.tap(keepCheck);
+    await tester.pumpAndSettle();
+    await tester.enterText(find.byType(EditableText), 'KEPT');
+    await tester.pumpAndSettle();
+    final checkCtrl = tester.widget<EditableText>(find.byType(EditableText)).controller;
+    await tester.tap(find.byType(HtmlCheckbox));
+    await tester.pumpAndSettle();
+    expect(tester.widget<HtmlCheckbox>(find.byType(HtmlCheckbox)).checked, isTrue);
+    expect(find.text('KEPT'), findsOneWidget);
+    await tester.tap(find.byType(HtmlCheckbox));
+    await tester.pumpAndSettle();
+    expect(find.text('KEPT'), findsOneWidget);
+    await tester.tap(keepCheck);
+    await tester.pumpAndSettle();
+    expect(tester.widget<EditableText>(find.byType(EditableText)).controller, same(checkCtrl));
+  });
+
+  testWidgets('Re-Audit #4 P2 #2 + P2 #5: slotLoop focus-within order isolates iterations and literal _Sk( text renders cleanly', (tester) async {
+    // 1) loopfocus: focusing 2nd V0 (row=1) reorders ONLY row=1 to top keeping EDIT + focus;
+    //    focusing 1st V0 (row=0) swaps row=0 to top while row=1 keeps EDIT!
+    await _pumpAt(tester, const LoopFocusOrder(), const Size(600, 600));
+    final inputs = find.byType(HtmlTextInput);
+    final topY = tester.getTopLeft(inputs.at(0)).dy;
+    final secondY = tester.getTopLeft(inputs.at(1)).dy;
+    expect(secondY, greaterThan(topY));
+
+    await tester.tap(inputs.at(1));
+    await tester.pumpAndSettle();
+    await tester.enterText(find.byType(EditableText), 'EDIT_ROW1');
+    await tester.pumpAndSettle();
+    final row1Ctrl = tester.widget<EditableText>(find.byType(EditableText)).controller;
+    expect(tester.getTopLeft(find.byType(EditableText)).dy, closeTo(topY, 2.0));
+    expect(tester.widget<EditableText>(find.byType(EditableText)).focusNode.hasFocus, isTrue);
+    // Row 0 must remain at secondY (not both moving together as one shared notifier).
+    expect(tester.getTopLeft(find.byType(HtmlTextInput).at(1)).dy, greaterThan(topY + 10));
+
+    // Tap row 0 (now at index 1): row 0 moves to top with focus, row 1 moves down keeping EDIT_ROW1!
+    await tester.tap(find.byType(HtmlTextInput).at(1));
+    await tester.pumpAndSettle();
+    final focusedEd = find.byWidgetPredicate((w) => w is EditableText && w.focusNode.hasFocus);
+    expect(focusedEd, findsOneWidget);
+    expect(tester.getTopLeft(focusedEd).dy, closeTo(topY, 2.0));
+    expect(tester.widget<EditableText>(focusedEd).controller, isNot(same(row1Ctrl)));
+    expect(find.text('EDIT_ROW1'), findsOneWidget);
+    expect(tester.getTopLeft(find.text('EDIT_ROW1')).dy, greaterThan(topY + 10));
+
+    // 2) Literal _Sk( and how to call _Sk(1) render cleanly with 0 analyzer warnings
+    await _pumpAt(tester, const LiteralSkBraced(), const Size(390, 200));
+    expect(find.text('_Sk('), findsOneWidget);
+    await _pumpAt(tester, const LiteralSkCall(), const Size(390, 200));
+    expect(find.text('how to call _Sk(1)'), findsOneWidget);
   });
 
   testWidgets('Re-Audit #3 P0 #1 + P1 #4: extracted interactive input rows wire per-row hover/active/focus-within order notifiers', (tester) async {
