@@ -11601,13 +11601,19 @@ class Emitter {
 
   static String _andBool(String a, String b) {
     final ta = stripOuterDartParens(a), tb = stripOuterDartParens(b);
-    if (ta == 'false' || tb == 'false') return 'false';
+    if (ta == 'false') return 'false';
+    if (tb == 'false' && isPureDartBoolExpr(ta)) return 'false';
     if (ta == 'true') return tb;
     if (tb == 'true') return ta;
-    if (ta == tb) return ta;
-    if (_isSimpleBoolAtom(ta) && _isSimpleBoolAtom(tb) && ta == stripOuterDartParens(_negAtom(tb))) return 'false';
+    if (ta == tb && isPureDartBoolExpr(ta)) return ta;
+    if (_isSimpleBoolAtom(ta) &&
+        _isSimpleBoolAtom(tb) &&
+        isPureDartBoolExpr(ta) &&
+        ta == stripOuterDartParens(_negAtom(tb))) {
+      return 'false';
+    }
     String? simplifyDisjAndAtom(String disjExpr, String atom) {
-      if (!_isSimpleBoolAtom(atom)) return null;
+      if (!_isSimpleBoolAtom(atom) || !isPureDartBoolExpr(atom) || !isPureDartBoolExpr(disjExpr)) return null;
       final disj = splitDartTopLevelBinary(disjExpr, '||');
       if (disj == null) return null;
       final normAtom = stripOuterDartParens(atom);
@@ -11637,10 +11643,11 @@ class Emitter {
 
   static String _orBool(String a, String b) {
     final ta = cleanDartExpr(a), tb = cleanDartExpr(b);
-    if (ta == 'true' || tb == 'true') return 'true';
+    if (ta == 'true') return 'true';
+    if (tb == 'true' && isPureDartBoolExpr(ta)) return 'true';
     if (ta == 'false') return tb;
     if (tb == 'false') return ta;
-    if (ta == tb) return ta;
+    if (ta == tb && isPureDartBoolExpr(ta)) return ta;
     return '${_wrapForOr(ta)} || ${_wrapForOr(tb)}';
   }
 
@@ -11649,13 +11656,14 @@ class Emitter {
   static String _boolIf(String cond, String whenTrue, String whenFalse) {
     final c = cleanDartExpr(cond);
     final t = cleanDartExpr(whenTrue), f = cleanDartExpr(whenFalse);
-    if (t == f) return f;
+    if (t == f && isPureDartBoolExpr(c)) return f;
     if (t == 'true' && f == 'false') return c;
     if (t == 'false' && f == 'true') return _negAtom(c);
     if (t == 'true') return _orBool(c, f);
     if (f == 'true') return _orBool(_negAtom(c), t);
     if (t == 'false') return _andBool(_negAtom(c), f);
     if (f == 'false') return _andBool(c, t);
+    if (!isPureDartBoolExpr(c)) return '(${_wrapForOr(c)} ? $t : $f)';
     return _orBool(_andBool(c, t), _andBool(_negAtom(c), f));
   }
 
@@ -21539,7 +21547,102 @@ class _FocusStateState extends State<_FocusState> {
       }
     }
 
-    X renameBinderInX(X root, String oldId, String newId) {
+    final reservedLoopBinders = <String>{
+      'int',
+      'bool',
+      'double',
+      'num',
+      'String',
+      'Object',
+      'Set',
+      'List',
+      'Map',
+      'Widget',
+      'BuildContext',
+      'Color',
+      'Colors',
+      'EdgeInsets',
+      'TextStyle',
+      'ValueNotifier',
+      'Listenable',
+      'ListenableBuilder',
+      'FocusManager',
+      'FocusHighlightMode',
+      'Focus',
+      'FocusNode',
+      'Listener',
+      'MouseRegion',
+      'MouseCursor',
+      'HitTestBehavior',
+      'SystemMouseCursors',
+      'Key',
+      'ValueKey',
+      '_Sk',
+      'KeyedSubtree',
+      'TableRow',
+      'TableSlot',
+      'TableBox',
+      'State',
+      'StatefulWidget',
+      'StatelessWidget',
+      'Expando',
+      'Future',
+      'PointerEvent',
+      'WidgetsBinding',
+      'Container',
+      'ColoredBox',
+      'Text',
+      'FlexLine',
+      'FlexCell',
+      'Tracks',
+      'TrackCell',
+      'GridCell',
+      'MediaQuery',
+      'context',
+      'width',
+      'box',
+      'widget',
+      'styles',
+      'tokens',
+      'super',
+      'this',
+      'null',
+      'true',
+      'false',
+      '_LocalNotifier',
+      '_LocalHoverRegion',
+      '_LocalPressRegion',
+      '_SetHoverRegion',
+      '_SetPressRegion',
+      '_SetFocusRegion',
+      for (final d in _defs) d.name,
+    };
+
+    bool isReservedOrNonCamelBinder(String name) {
+      if (name.isEmpty || name == '_') return false;
+      if (reservedLoopBinders.contains(name)) return true;
+      if (name.startsWith('_') || name.startsWith(r'$')) return true;
+      final first = name.codeUnitAt(0);
+      return first >= 65 && first <= 90;
+    }
+
+    String normalizeLoopBase(String raw) {
+      final stripped = raw.replaceFirst(RegExp(r'^[_$]+'), '').replaceAll(r'$', '');
+      final first = stripped.isEmpty ? 0 : stripped.codeUnitAt(0);
+      final isLetter = (first >= 65 && first <= 90) || (first >= 97 && first <= 122);
+      final rawBase = stripped.isEmpty
+          ? 'idx'
+          : isLetter
+          ? stripped
+          : 'idx$stripped';
+      return rawBase.codeUnitAt(0) >= 65 && rawBase.codeUnitAt(0) <= 90
+          ? '${rawBase[0].toLowerCase()}${rawBase.substring(1)}'
+          : rawBase;
+    }
+
+    final bracketIdxRx = RegExp(r'\[([A-Za-z_$][A-Za-z0-9_$]*)\]');
+
+    X renameBinderInX(X root, String oldId, String newId, {bool hostOnly = false}) {
       final memo = Map<X, X>.identity();
       X visit(X x) {
         if (memo[x] case final cached?) return cached;
@@ -21547,21 +21650,28 @@ class _FocusStateState extends State<_FocusState> {
         final X out;
         switch (x) {
           case Lit l:
-            if (l.k || !l.code.contains(oldId)) {
+            if (l.k || (hostOnly && !l.hostExpr) || !l.code.contains(oldId)) {
               out = l;
             } else {
               final nc = renameDartExpression(l.code, oldId, newId);
               out = nc == l.code ? l : Lit(nc, k: false, hostExpr: l.hostExpr);
             }
           case Param p:
-            if (!p.name.contains(oldId)) {
+            if (!p.name.contains(oldId) ||
+                (hostOnly &&
+                    (p.name == 'context' ||
+                        p.name == 'styles' ||
+                        p.name == 'tokens' ||
+                        p.name.startsWith('context.') ||
+                        p.name.startsWith('styles.') ||
+                        p.name.startsWith('tokens.')))) {
               out = p;
             } else {
               final nn = renameDartExpression(p.name, oldId, newId);
               out = nn == p.name ? p : Param(nn);
             }
           case Cond c:
-            final nt = c.test.contains(oldId) ? renameDartExpression(c.test, oldId, newId) : c.test;
+            final nt = (!hostOnly && c.test.contains(oldId)) ? renameDartExpression(c.test, oldId, newId) : c.test;
             final ni = visit(c.item);
             out = nt == c.test && identical(ni, c.item) ? c : c.withParts(nt, ni, disjointTags: c.disjointTags);
           case Named nm:
@@ -21571,7 +21681,11 @@ class _FocusStateState extends State<_FocusState> {
             final nd = f.data == null ? null : visit(f.data!);
             final curB = loopBinderOf(f);
             final shadows = curB == oldId || f.indexBinder == oldId;
-            final nc = f.countExpr != null && !shadows && f.countExpr!.contains(oldId)
+            final nc =
+                f.countExpr != null &&
+                    !shadows &&
+                    (!hostOnly || oldId != 'context') &&
+                    f.countExpr!.contains(oldId)
                 ? renameDartExpression(f.countExpr!, oldId, newId)
                 : f.countExpr;
             final nb = shadows ? f.body : visit(f.body);
@@ -21594,7 +21708,7 @@ class _FocusStateState extends State<_FocusState> {
             }
           case Then t:
             final nt = visit(t.target);
-            final ns = t.suffix.contains(oldId) ? renameDartSuffix(t.suffix, oldId, newId) : t.suffix;
+            final ns = (!hostOnly && t.suffix.contains(oldId)) ? renameDartSuffix(t.suffix, oldId, newId) : t.suffix;
             out = identical(nt, t.target) && ns == t.suffix ? t : Then(nt, ns);
           case Ref r:
             if (r.call != null) {
@@ -21628,22 +21742,42 @@ class _FocusStateState extends State<_FocusState> {
                 : Sel(s.attr, nf, non, noff, renames: s.renames, otherOn: s.otherOn);
           case Call c:
             var diff = false;
+            var nextName = c.name;
+            if (c.hostCall && c.name.contains(oldId)) {
+              nextName = nextName.replaceAllMapped(bracketIdxRx, (m) => m[1] == oldId ? '[$newId]' : m[0]!);
+              if (oldId != 'context' &&
+                  (nextName == oldId || nextName.startsWith('$oldId.') || nextName.startsWith('$oldId['))) {
+                nextName = '$newId${nextName.substring(oldId.length)}';
+              }
+              if (nextName != c.name) diff = true;
+            }
             final pos = <X>[];
             for (final a in c.pos) {
+              if (hostOnly && c.hostCall && a is Lit && !a.hostExpr) {
+                pos.add(a);
+                continue;
+              }
               final na = visit(a);
               if (!identical(na, a)) diff = true;
               pos.add(na);
             }
             final named = <String, X>{};
             for (final e in c.named.entries) {
-              final nv = visit(e.value);
+              final X nv;
+              if (c.name == 'StateOwner' && e.key == 'builder' && e.value is Fn) {
+                final fn = e.value as Fn;
+                final nb = visit(fn.body);
+                nv = identical(nb, fn.body) ? fn : Fn(fn.params, nb);
+              } else {
+                nv = visit(e.value);
+              }
               if (!identical(nv, e.value)) diff = true;
               named[e.key] = nv;
             }
             if (!diff) {
               out = c;
             } else {
-              final nc = Call(c.name, pos: pos, named: named, ctorConst: c.ctorConst, hostCall: c.hostCall)
+              final nc = Call(nextName, pos: pos, named: named, ctorConst: c.ctorConst, hostCall: c.hostCall)
                 ..why = c.why
                 ..sourceNode = c.sourceNode;
               if (generatedKeyBase[c] case final b?) {
@@ -21712,19 +21846,28 @@ class _FocusStateState extends State<_FocusState> {
     ForX alphaRenameShadowingForX(ForX f, List<String> activeBinders, {bool needOrdinal = false}) {
       var cur = f;
       final lb = loopBinderOf(cur);
-      if (lb != null && activeBinders.contains(lb)) {
-        final avoid = <String>{...activeBinders, 'i', 'context', 'widget', 'styles'};
+      final isShadow = lb != null && activeBinders.contains(lb);
+      final isReserved = lb != null && isReservedOrNonCamelBinder(lb);
+      if (isShadow || isReserved) {
+        final avoid = <String>{...activeBinders, ...reservedLoopBinders, 'i'};
         if (cur.indexBinder case final ib?) avoid.add(ib);
+        if (cur.countExpr case final ce?) {
+          for (final m in identWordRx.allMatches(ce)) {
+            avoid.add(m[0]!);
+          }
+        }
         if (cur.data case final d?) collectBodyWords(d, avoid, Set<X>.identity());
         collectBodyWords(cur.body, avoid, Set<X>.identity());
-        var suffix = 1;
-        while (avoid.contains('$lb$suffix')) {
+        final base = isReserved ? normalizeLoopBase(lb) : lb;
+        var suffix = isReserved ? 2 : 1;
+        while (avoid.contains('$base$suffix')) {
           suffix++;
         }
-        final fresh = '$lb$suffix';
-        final renamedBody = renameBinderInX(cur.body, lb, fresh);
-        cur = cur.countExpr != null
-            ? ForX.indexed(fresh, cur.countExpr!, renamedBody)
+        final fresh = '$base$suffix';
+        final nextCount = isReserved && cur.countExpr != null ? renameDartExpression(cur.countExpr!, lb, fresh) : cur.countExpr;
+        final renamedBody = renameBinderInX(cur.body, lb, fresh, hostOnly: isReserved);
+        cur = nextCount != null
+            ? ForX.indexed(fresh, nextCount, renamedBody)
             : cur.count != null
             ? ForX.indexed(fresh, '${cur.count!}', renamedBody)
             : ForX(fresh, cur.data, renamedBody, indexBinder: cur.indexBinder);
@@ -21734,8 +21877,13 @@ class _FocusStateState extends State<_FocusState> {
       // via `.indexed` while keeping the value binder intact for the body!
       if (cur.data != null && (needOrdinal || cur.indexBinder != null)) {
         final curIdx = cur.indexBinder;
-        if (curIdx == null || curIdx == cur.binder || activeBinders.contains(curIdx)) {
-          final avoid = <String>{...activeBinders, cur.binder, 'i', 'context', 'widget', 'styles'};
+        final badIdx =
+            curIdx == null ||
+            curIdx == cur.binder ||
+            activeBinders.contains(curIdx) ||
+            isReservedOrNonCamelBinder(curIdx);
+        if (badIdx) {
+          final avoid = <String>{...activeBinders, ...reservedLoopBinders, cur.binder, 'i'};
           collectBodyWords(cur.data!, avoid, Set<X>.identity());
           collectBodyWords(cur.body, avoid, Set<X>.identity());
           var freshIdx = 'idx';
@@ -21746,8 +21894,9 @@ class _FocusStateState extends State<_FocusState> {
             }
             freshIdx = 'idx$n';
           }
-          final nextBody =
-              curIdx != null && curIdx != cur.binder ? renameBinderInX(cur.body, curIdx, freshIdx) : cur.body;
+          final nextBody = curIdx != null && curIdx != cur.binder
+              ? renameBinderInX(cur.body, curIdx, freshIdx, hostOnly: isReservedOrNonCamelBinder(curIdx))
+              : cur.body;
           cur = ForX(cur.binder, cur.data, nextBody, indexBinder: freshIdx);
         }
       }
@@ -22551,7 +22700,9 @@ class _FocusStateState extends State<_FocusState> {
           final nd = f.data == null ? null : walk(f.data!, enclosingBinders: enclosingBinders);
           final bodyHasSk = hasEmitterSk(f.body);
           final needOrd = f.data != null && ((!onlyUpgradeExistingSk && hasPersistentState(f.body)) || bodyHasSk);
-          final scopeBinders = bodyHasSk ? enclosingBinders : directBinders;
+          final scopeBinders = (bodyHasSk || isReservedOrNonCamelBinder(loopBinderOf(f) ?? ''))
+              ? enclosingBinders
+              : directBinders;
           final rf = alphaRenameShadowingForX(f, scopeBinders, needOrdinal: needOrd);
           final kb = keyBinderOf(rf);
           final nextDirect = kb != null ? [...directBinders, kb] : directBinders;

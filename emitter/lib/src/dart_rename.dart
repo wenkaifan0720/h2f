@@ -281,6 +281,92 @@ bool isSimpleDartBoolAtom(String code) {
   };
 }
 
+/// Returns `true` ONLY when [code] parses cleanly as a single Dart boolean
+/// expression whose evaluation is proven side-effect-free and stable across
+/// repeated reads in one build: boolean literals, `context.isDark`,
+/// `context.isOn(<string>)`, `context.isOn(WidgetState.<id>, <string>)`,
+/// finite numeric-literal comparisons against `context.w` or
+/// `MediaQuery.sizeOf(context).width`, and `!`/`&&`/`||`/`?:`/parens over those.
+bool isPureDartBoolExpr(String code) {
+  final parsed = _parseSingleDartExpr(code);
+  if (parsed == null) return false;
+
+  bool isWidthRecv(Expression e) {
+    while (e is ParenthesizedExpression) {
+      e = e.expression;
+    }
+    if (e is PrefixedIdentifier) return e.prefix.name == 'context' && e.identifier.name == 'w';
+    if (e is PropertyAccess && !e.isCascaded && e.propertyName.name == 'width') {
+      final t = e.target;
+      if (t is MethodInvocation &&
+          !t.isCascaded &&
+          t.methodName.name == 'sizeOf' &&
+          t.argumentList.arguments.length == 1) {
+        final tgt = t.target;
+        final arg = t.argumentList.arguments.single;
+        return tgt is SimpleIdentifier &&
+            tgt.name == 'MediaQuery' &&
+            arg is SimpleIdentifier &&
+            arg.name == 'context';
+      }
+    }
+    return false;
+  }
+
+  bool isFiniteNumLit(Expression e) {
+    while (e is ParenthesizedExpression) {
+      e = e.expression;
+    }
+    if (e is PrefixExpression && (e.operator.lexeme == '-' || e.operator.lexeme == '+')) {
+      return isFiniteNumLit(e.operand);
+    }
+    if (e is IntegerLiteral) return e.value != null;
+    if (e is DoubleLiteral) return e.value.isFinite;
+    return false;
+  }
+
+  bool isPure(Expression e) {
+    while (e is ParenthesizedExpression) {
+      e = e.expression;
+    }
+    if (e is BooleanLiteral) return true;
+    if (e is PrefixExpression && e.operator.lexeme == '!') return isPure(e.operand);
+    if (e is BinaryExpression) {
+      final op = e.operator.lexeme;
+      if (op == '&&' || op == '||') return isPure(e.leftOperand) && isPure(e.rightOperand);
+      if (op == '<' || op == '<=' || op == '>' || op == '>=' || op == '==' || op == '!=') {
+        return (isWidthRecv(e.leftOperand) && isFiniteNumLit(e.rightOperand)) ||
+            (isFiniteNumLit(e.leftOperand) && isWidthRecv(e.rightOperand));
+      }
+      return false;
+    }
+    if (e is ConditionalExpression) {
+      return isPure(e.condition) && isPure(e.thenExpression) && isPure(e.elseExpression);
+    }
+    if (e is PrefixedIdentifier) return e.prefix.name == 'context' && e.identifier.name == 'isDark';
+    if (e is PropertyAccess && !e.isCascaded) {
+      final t = e.target;
+      return t is SimpleIdentifier && t.name == 'context' && e.propertyName.name == 'isDark';
+    }
+    if (e is MethodInvocation && !e.isCascaded && e.methodName.name == 'isOn') {
+      final t = e.target;
+      if (t is! SimpleIdentifier || t.name != 'context') return false;
+      final args = e.argumentList.arguments;
+      if (args.length == 1 && args.single is SimpleStringLiteral) return true;
+      if (args.length == 2 &&
+          args[0] is PrefixedIdentifier &&
+          (args[0] as PrefixedIdentifier).prefix.name == 'WidgetState' &&
+          args[1] is SimpleStringLiteral) {
+        return true;
+      }
+      return false;
+    }
+    return false;
+  }
+
+  return isPure(parsed.expr);
+}
+
 /// Conservatively returns `true` ONLY when Dart boolean expressions [rawA] and
 /// [rawB] are proven mutually exclusive (can never evaluate to `true` at the
 /// same time), parsed with `package:analyzer` so operator precedence (`!` vs

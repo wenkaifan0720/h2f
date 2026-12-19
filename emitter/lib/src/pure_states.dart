@@ -970,6 +970,7 @@ extension _PureStates on Emitter {
         'SystemMouseCursors',
         'Key',
         'ValueKey',
+        '_Sk',
         'State',
         'StatefulWidget',
         'StatelessWidget',

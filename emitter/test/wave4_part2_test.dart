@@ -32,6 +32,7 @@ import 'package:h2f/src/dart_rename.dart'
         cleanDartExpr,
         dartBoolExprsDisjoint,
         dartUnitRefsAnyIdentifier,
+        isPureDartBoolExpr,
         isValidDartExpr,
         negateDartBoolExpr,
         splitDartTopLevelBinary,
@@ -70,6 +71,7 @@ Page _makePage(
   List<Map<String, dynamic>>? bands,
   Map<String, String>? vars,
   Map<String, dynamic>? variants,
+  Map<String, List<String>>? stateIndex,
 }) => Page.fromJson(
   {
     'viewport': {'width': width, 'height': height},
@@ -77,6 +79,7 @@ Page _makePage(
     if (bands != null) 'bands': bands,
     if (vars != null) 'vars': vars,
     if (variants != null) 'variants': variants,
+    if (stateIndex != null) 'stateIndex': stateIndex,
   },
   id: id,
 );
@@ -1451,6 +1454,230 @@ void main() {
           }
         }
       },
+    );
+
+    test(
+      'Re-Audit #10 P1 + P2: reserved loop binders in referenceOnly/ordinary packages and purity-gated boolean simplification (live Flutter verify)',
+      () {
+        final dummyPage = _makePage(_el('div', id: 'r', kids: const ['x']), id: 'r10_ast');
+        final tokens = Tokens();
+        X item(String name) => Ref(
+          Call('HtmlTextInput', named: {'restChild': Call('SizedBox'), 'initialValue': Lit("'$name'")}),
+          hint: 'item',
+          forced: false,
+          id: name,
+        );
+        ListX flex(List<X> items, List<int> ord) => ListX(items, flexOrder: [for (final o in ord) (o, 0)]);
+
+        // 1) P2: `isPureDartBoolExpr` fail-closed purity checks
+        const h = "context.isOn('a:hover')";
+        expect(isPureDartBoolExpr('true'), isTrue);
+        expect(isPureDartBoolExpr('context.isDark'), isTrue);
+        expect(isPureDartBoolExpr('!$h || context.isDark'), isTrue);
+        expect(isPureDartBoolExpr('MediaQuery.sizeOf(context).width >= 640'), isTrue);
+        expect(isPureDartBoolExpr('context.w < 501'), isTrue);
+        expect(isPureDartBoolExpr('flip'), isFalse);
+        expect(isPureDartBoolExpr('step()'), isFalse);
+        expect(isPureDartBoolExpr('k++==0'), isFalse);
+        expect(isPureDartBoolExpr('step()||!$h'), isFalse);
+        expect(isPureDartBoolExpr('(step()&&$h)||context.isDark'), isFalse);
+        expect(isPureDartBoolExpr('width < 501'), isFalse);
+
+        final effectCases = <(String, String, int, int)>[
+          ('getter', 'flip||!$h', 2, 1),
+          ('method', 'step()||!$h', 2, 1),
+          ('counter', 'k++==0||!$h', 2, 1),
+          ('spaced', 'step() || !$h', 2, 1),
+          ('grouped', '(step() || !$h)', 2, 1),
+          ('skip', '!$h||step()', 1, 0),
+          ('sensitive', '(step()&&$h)||context.isDark', 2, 1),
+          ('late', '(context.isDark || step()) && true', 1, 0),
+          ('withComment', 'step()/*x*/||!$h', 2, 1),
+        ];
+        final emittedEffectSnippets = <(String, String, int, int)>[];
+        for (final (name, expr, wantInputs, wantK) in effectCases) {
+          final em = Emitter(dummyPage, tokens);
+          final first = flex([Cond(expr, item('v')), Cond('k > 0', item('after'))], [0, 1]);
+          final second = flex([Cond('k > 0', item('after')), item('v')], [1, 2]);
+          final merged = em.mergeFlexOrderListsForTest([first, second], state: true);
+          final keyed = em.keyDynamicStatefulBoundariesForTest(Call('Column', named: {'children': merged}));
+          final code = keyed.render(false);
+          if (name != 'skip' && name != 'late') {
+            expect(code, anyOf(contains('step()'), contains('flip'), contains('k++')), reason: '$name must NOT drop impure call: $code');
+          }
+          emittedEffectSnippets.add((name, code, wantInputs, wantK));
+        }
+
+        // 2) P1: Reserved loop binders (`_Sk`, `context`, `ValueKey`, `_sk`) in BOTH `slotLoop` and `hostRepeat`
+        //    under `referenceOnly: true` AND ordinary mode (`plain: true, referenceOnly: false`) with modular splitSections!
+        const loopHtml = '''
+<!doctype html><html><head><style>
+body { margin: 0; font-family: Arial, sans-serif; }
+.col { display: flex; flex-direction: column; gap: 6px; width: 360px; }
+.box { display: block; width: 160px; padding: 4px; background: #eee; }
+.box:focus-within { order: -1; background: #dcebff; }
+</style></head><body><div class="col"><div class="box"><input value="V0"></div><div class="tail">Tail</div></div></body></html>
+''';
+        Page makeFocusReorderLoopPage(String id, {required String binder, required bool hostRepeat}) {
+          void attachLoop(dynamic node) {
+            if (node is! Map<String, dynamic>) return;
+            final attrs = node['attrs'];
+            if (attrs is Map && attrs['class'] == 'box') {
+              if (hostRepeat) {
+                node['hostRepeat'] = {'collection': 'items', 'itemVar': binder, 'countExpr': '2'};
+              } else {
+                node['slotLoop'] = {'var': binder, 'count': '2'};
+              }
+            }
+            if (node['children'] case final List kids) {
+              for (final k in kids) {
+                attachLoop(k);
+              }
+            }
+          }
+
+          return _readHtmlPage(loopHtml, id: id, mutateJson: (j) => attachLoop(j['root']));
+        }
+
+        final tmp = Directory.systemTemp.createTempSync('h2f_w4p2_r10_');
+        try {
+          final pages = <Page>[
+            makeFocusReorderLoopPage('slot_sk', binder: '_Sk', hostRepeat: false),
+            makeFocusReorderLoopPage('host_sk', binder: '_Sk', hostRepeat: true),
+            makeFocusReorderLoopPage('slot_ctx', binder: 'context', hostRepeat: false),
+            makeFocusReorderLoopPage('host_vk', binder: 'ValueKey', hostRepeat: true),
+            makeFocusReorderLoopPage('slot_vk', binder: 'ValueKey', hostRepeat: false),
+            makeFocusReorderLoopPage('slot_low_sk', binder: '_sk', hostRepeat: false),
+          ];
+          final refDir = '${tmp.path}/ref_pkg';
+          writePackage(
+            pages,
+            refDir,
+            name: 'r10_ref',
+            options: const Options(
+              plain: false,
+              referenceOnly: true,
+              splitStyles: true,
+              states: true,
+              foldRepeats: true,
+              splitSections: true,
+              layout: PackageLayout.modular,
+            ),
+          );
+          final plainDir = '${tmp.path}/plain_pkg';
+          writePackage(
+            pages,
+            plainDir,
+            name: 'r10_plain',
+            options: const Options(
+              plain: true,
+              referenceOnly: false,
+              splitStyles: true,
+              states: true,
+              foldRepeats: true,
+              splitSections: true,
+              layout: PackageLayout.modular,
+            ),
+          );
+
+          for (final (label, dir) in [('ref', refDir), ('plain', plainDir)]) {
+            for (final id in const ['slot_sk', 'host_sk', 'slot_ctx', 'host_vk', 'slot_vk', 'slot_low_sk']) {
+              final splitFile = File('$dir/lib/src/screens/$id/$id.dart');
+              final flatFile = File('$dir/lib/src/screens/$id.dart');
+              final src = (splitFile.existsSync() ? splitFile : flatFile).readAsStringSync();
+              expect(src, isNot(contains('var _Sk =')), reason: '$label/$id must rename reserved _Sk loop binder');
+              expect(src, isNot(contains('var context =')), reason: '$label/$id must rename reserved context loop binder');
+              expect(src, isNot(contains('var _sk =')), reason: '$label/$id must rename leading-underscore _sk loop binder');
+              expect(src, isNot(contains('var ValueKey =')), reason: '$label/$id must rename uppercase ValueKey loop binder');
+              expect(src, contains('_Sk(('), reason: '$label/$id must emit private _Sk tuple key');
+              expect(src, contains('extends ValueKey<Object>'), reason: '$label/$id must declare private _Sk');
+            }
+            final pubGet = Process.runSync('flutter', ['pub', 'get', '--offline'], workingDirectory: dir);
+            if (pubGet.exitCode != 0) {
+              final retry = Process.runSync('flutter', ['pub', 'get'], workingDirectory: dir);
+              expect(retry.exitCode, 0, reason: 'flutter pub get failed ($label):\n${retry.stdout}\n${retry.stderr}');
+            }
+            final analyze = Process.runSync(
+              'flutter',
+              ['analyze', '--no-pub', '--fatal-infos', '--fatal-warnings'],
+              workingDirectory: dir,
+            );
+            expect(analyze.exitCode, 0, reason: 'flutter analyze failed ($label):\n${analyze.stdout}\n${analyze.stderr}');
+          }
+
+          // Live Flutter mount verification inside `ref_pkg` (referenceOnly: true) AND `plain_pkg` (plain: true) + all 9 effect-order cases!
+          final refTestDir = Directory('$refDir/test')..createSync(recursive: true);
+          File('${refTestDir.path}/r10_ref_mount_test.dart').writeAsStringSync('''
+import 'package:flutter/material.dart';
+import 'package:flutter_test/flutter_test.dart';
+import 'package:r10_ref/r10_ref.dart';
+
+void main() {
+  testWidgets('mounts all 6 referenceOnly reserved-binder screens cleanly', (tester) async {
+    for (final (name, widget) in screens) {
+      await tester.pumpWidget(MaterialApp(home: Scaffold(body: widget)));
+      await tester.pump();
+      expect(tester.takeException(), isNull, reason: 'Screen \$name threw');
+    }
+  });
+}
+''');
+          final refRun = Process.runSync(
+            'flutter',
+            ['test', '--no-pub', '-r', 'compact', 'test/r10_ref_mount_test.dart'],
+            workingDirectory: refDir,
+          );
+          expect(refRun.exitCode, 0, reason: 'r10_ref_mount_test failed:\n${refRun.stdout}\n${refRun.stderr}');
+
+          final formsFile = Directory('$plainDir/lib')
+              .listSync(recursive: true)
+              .whereType<File>()
+              .firstWhere((f) => f.path.endsWith('.dart') && f.readAsStringSync().contains('class HtmlTextInput'));
+          final formsRel = formsFile.path.substring('$plainDir/lib/'.length);
+          final testBuf = StringBuffer()
+            ..writeln("import 'package:flutter/material.dart';")
+            ..writeln("import 'package:flutter_test/flutter_test.dart';")
+            ..writeln("import 'package:r10_plain/r10_plain.dart';")
+            ..writeln("import 'package:r10_plain/$formsRel' show HtmlTextInput;")
+            ..writeln('final class _Sk extends ValueKey<Object> { const _Sk(super.value); }')
+            ..writeln("extension _TestFlags on BuildContext { bool isOn(WidgetState state, String id) => false; bool get isDark => true; }")
+            ..writeln('int k = 0;')
+            ..writeln('bool step() => k++ == 0;')
+            ..writeln('bool get flip => k++ == 0;')
+            ..writeln('void main() {')
+            ..writeln("  testWidgets('mounts all 6 plain reserved-binder screens cleanly', (tester) async {")
+            ..writeln('    for (final (name, widget) in screens) {')
+            ..writeln('      await tester.pumpWidget(MaterialApp(home: Scaffold(body: widget)));')
+            ..writeln('      await tester.pump();')
+            ..writeln("      expect(tester.takeException(), isNull, reason: 'Screen \$name threw');")
+            ..writeln("      expect(find.byType(HtmlTextInput), findsNWidgets(2), reason: 'Screen \$name input count');")
+            ..writeln('    }')
+            ..writeln('  });');
+          for (final (name, code, wantInputs, wantK) in emittedEffectSnippets) {
+            testBuf
+              ..writeln("  testWidgets('effect_$name preserves call count and mounted inputs', (tester) async {")
+              ..writeln('    k = 0;')
+              ..writeln('    await tester.pumpWidget(Directionality(textDirection: TextDirection.ltr, child: MediaQuery(data: const MediaQueryData(size: Size(600, 600)), child: Builder(builder: (context) => $code))));')
+              ..writeln('    expect(tester.takeException(), isNull);')
+              ..writeln('    expect(find.byType(HtmlTextInput), findsNWidgets($wantInputs));')
+              ..writeln('    expect(k, $wantK);')
+              ..writeln('  });');
+          }
+          testBuf.writeln('}');
+          final plainTestDir = Directory('$plainDir/test')..createSync(recursive: true);
+          File('${plainTestDir.path}/r10_plain_runtime_test.dart').writeAsStringSync(testBuf.toString());
+
+          final runTest = Process.runSync(
+            'flutter',
+            ['test', '--no-pub', '-r', 'compact', 'test/r10_plain_runtime_test.dart'],
+            workingDirectory: plainDir,
+          );
+          expect(runTest.exitCode, 0, reason: 'r10_plain_runtime_test failed:\n${runTest.stdout}\n${runTest.stderr}');
+        } finally {
+          if (tmp.existsSync()) tmp.deleteSync(recursive: true);
+        }
+      },
+      timeout: const Timeout(Duration(minutes: 2)),
     );
   });
 
