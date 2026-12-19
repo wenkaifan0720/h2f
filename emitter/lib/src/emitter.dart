@@ -7701,7 +7701,7 @@ class Emitter {
                 RegExp(r"context\.isOn\('([^']*)'\)"),
                 (m) => "context.isOn('${remapMergedKey(m[1]!)}')",
               );
-              return Cond(nextTest, rewriteMerged(c.item));
+              return c.withParts(nextTest, rewriteMerged(c.item));
             case ForX f:
               return f.withParts(f.data == null ? null : rewriteMerged(f.data!), rewriteMerged(f.body));
             default:
@@ -7890,7 +7890,7 @@ class Emitter {
                   RegExp(r"context\.isOn\('([^']*)'\)"),
                   (m) => "context.isOn('${_motionKey(owner, m[1]!)}')",
                 );
-          return Cond(test, walk(c.item, owner));
+          return c.withParts(test, walk(c.item, owner));
         case ForX f:
           return f.withParts(f.data == null ? null : walk(f.data!, owner), walk(f.body, owner));
         default:
@@ -8163,7 +8163,7 @@ class Emitter {
           case Pick p:
             return Pick([for (final (s, v) in p.runs) (s, pruneUnmounted(v))], p.tokens);
           case Cond c:
-            return Cond(c.test, pruneUnmounted(c.item));
+            return c.withItem(pruneUnmounted(c.item));
           case ForX f:
             return f.withParts(f.data == null ? null : pruneUnmounted(f.data!), pruneUnmounted(f.body));
           default:
@@ -8448,7 +8448,7 @@ class Emitter {
               p.tokens,
             );
           case Cond c:
-            return Cond(c.test, pruneOwnScope(c.item, producible, activeToggle: activeToggle));
+            return c.withItem(pruneOwnScope(c.item, producible, activeToggle: activeToggle));
           case ForX f:
             return f.withParts(
               f.data == null ? null : pruneOwnScope(f.data!, producible, activeToggle: activeToggle),
@@ -8689,7 +8689,7 @@ class Emitter {
           case Pick p:
             return Pick([for (final (s, v) in p.runs) (s, cleanLocalOwners(v))], p.tokens);
           case Cond c:
-            return Cond(c.test, cleanLocalOwners(c.item));
+            return c.withItem(cleanLocalOwners(c.item));
           case ForX f:
             return f.withParts(f.data == null ? null : cleanLocalOwners(f.data!), cleanLocalOwners(f.body));
           default:
@@ -9241,7 +9241,7 @@ class Emitter {
                         (m) => "context.isOn('${rewriteScopedKey(m[1]!, toggleOwner, groupSlotByOwner)}')",
                       )
                     : c.test;
-                return Cond(nextTest, rewriteSubtree(c.item, toggleOwner, groupSlotByOwner));
+                return c.withParts(nextTest, rewriteSubtree(c.item, toggleOwner, groupSlotByOwner));
               case ForX f:
                 return f.withParts(
                   f.data == null ? null : rewriteSubtree(f.data!, toggleOwner, groupSlotByOwner),
@@ -10505,7 +10505,7 @@ class Emitter {
         case Cond c:
           final narrowed = _narrowWidth(c.test, lo, hi);
           final nextDark = _narrowDark(c.test) ?? dark;
-          out = Cond(c.test, walk(c.item, narrowed?.$1 ?? lo, narrowed?.$2 ?? hi, nextDark));
+          out = c.withItem(walk(c.item, narrowed?.$1 ?? lo, narrowed?.$2 ?? hi, nextDark));
         case ForX f:
           out = f.withParts(f.data == null ? null : walk(f.data!, lo, hi, dark), walk(f.body, lo, hi, dark));
         default:
@@ -11431,11 +11431,17 @@ class Emitter {
       // and later hoisted into a non-list named argument (e.g. `FlexCell(child: ...)`).
       case Cond b when xs.every((x) => x is Cond && x.test == b.test):
         final inner = _merge([for (final x in xs) (x as Cond).item]);
+        final commonTags = [
+          for (final t in b.disjointTags)
+            if (xs.every((x) => (x as Cond).disjointTags.any((u) => identical(u.$1, t.$1) && u.$2 == t.$2))) t,
+        ];
         if (inner case final Cond c) {
           final combined = _andBool(b.test, c.test);
-          return combined == 'true' ? c.item : Cond(combined, c.item);
+          return combined == 'true'
+              ? c.item
+              : Cond(combined, c.item, disjointTags: Cond.mergeTags(commonTags, c.disjointTags));
         }
-        return Cond(b.test, inner);
+        return Cond(b.test, inner, disjointTags: commonTags);
       case _ when xs.any((x) => x is Cond):
         return _mergeCond(given, xs);
       case Ref b when b.id.isNotEmpty && xs.every((x) => x is Ref && x.id == b.id):
@@ -11718,7 +11724,7 @@ class Emitter {
     X wrapCond(String expr, X item) {
       if (item case final Cond c) {
         final combined = _andBool(expr, c.test);
-        return combined == 'true' ? c.item : Cond(combined, c.item);
+        return combined == 'true' ? c.item : c.withParts(combined, c.item);
       }
       return expr == 'true' ? item : Cond(expr, item);
     }
@@ -12617,7 +12623,7 @@ class Emitter {
 
       X attachKeyToWidget(X w, Call keyExpr) {
         if (w case final Cond c) {
-          return Cond(c.test, attachKeyToWidget(c.item, keyExpr));
+          return c.withItem(attachKeyToWidget(c.item, keyExpr));
         }
         if (w case final Pick p) {
           return Pick([for (final (bp, v) in p.runs) (bp, attachKeyToWidget(v, keyExpr))], p.tokens);
@@ -12641,7 +12647,7 @@ class Emitter {
 
       X attachSiblingKey(X x, int doc, [List<String> loopBinders = const []]) {
         if (x case final Cond c) {
-          return Cond(c.test, attachSiblingKey(c.item, doc, loopBinders));
+          return c.withItem(attachSiblingKey(c.item, doc, loopBinders));
         }
         if (x case final ForX f) {
           if (f.countExpr == null && f.count == null) return f;
@@ -13147,17 +13153,50 @@ class Emitter {
         }
       }
 
-      X wrapGuardOnForX(String guard, X item) {
+      X wrapGuardOnForX(String guard, X item, [List<(Object, int)> tags = const []]) {
         if (item case final Cond inner) {
-          return wrapGuardOnForX(_andBool(guard, inner.test), inner.item);
+          return wrapGuardOnForX(
+            _andBool(guard, inner.test),
+            inner.item,
+            Cond.mergeTags(tags, inner.disjointTags),
+          );
         }
         if (item case final ForX f when f.countExpr != null || f.count != null) {
           final owners = {for (final m in guardOwnerRx.allMatches(guard)) m[1]!};
           if (owners.isNotEmpty && disableEnclosingOwnerRefs(f.body, owners, Set<X>.identity())) {
-            return f.withParts(f.data, wrapGuardOnForX(guard, f.body));
+            return f.withParts(f.data, wrapGuardOnForX(guard, f.body, tags));
           }
         }
-        return Cond(guard, item);
+        return Cond(guard, item, disjointTags: tags);
+      }
+
+      // Tag mutually exclusive order/band buckets of the same logical flex item
+      // with structural provenance so downstream keying never depends solely on
+      // heuristic boolean SAT when compound state/width predicates occur.
+      final itemDisjointGroup = <String, Object>{};
+      final itemDisjointArm = <String, int>{};
+      for (final entry in bucketsByItem.entries) {
+        final buckets = entry.value;
+        if (buckets.length <= 1) continue;
+        var provenExclusive = true;
+        for (var i = 0; i < ls.length; i++) {
+          var present = 0;
+          var unguarded = 0;
+          for (final bk in buckets) {
+            final v = ordByKey[i][bk];
+            if (v != null) {
+              present++;
+              if (v is! Cond) unguarded++;
+            }
+          }
+          if (_variants == null ? present > 1 : unguarded > 1) {
+            provenExclusive = false;
+            break;
+          }
+        }
+        if (provenExclusive) {
+          itemDisjointGroup[entry.key] = Object();
+        }
       }
 
       final outItems = <X>[];
@@ -13166,6 +13205,10 @@ class Emitter {
         final m = keyMeta[k]!;
         final itemId = itemOfKey[k]!;
         final keySlot = itemKeySlot[itemId]!;
+        final group = itemDisjointGroup[itemId];
+        final tags = group == null
+            ? const <(Object, int)>[]
+            : <(Object, int)>[(group, itemDisjointArm[itemId] = (itemDisjointArm[itemId] ?? 0) + 1)];
         final shouldKey =
             _variants != null &&
             anyReorderingItem &&
@@ -13189,7 +13232,7 @@ class Emitter {
           if (guard == 'true') {
             outItems.add(merged);
           } else {
-            outItems.add(wrapGuardOnForX(guard, merged));
+            outItems.add(wrapGuardOnForX(guard, merged, tags));
           }
           outOrders.add((m.$1, m.$2));
           continue;
@@ -13202,7 +13245,7 @@ class Emitter {
           outItems.add(merged);
         } else {
           final outer = _variants != null ? _variantTest(on) : _test(on);
-          outItems.add(wrapGuardOnForX(outer, merged));
+          outItems.add(wrapGuardOnForX(outer, merged, tags));
         }
         outOrders.add((m.$1, m.$2));
       }
@@ -13596,7 +13639,7 @@ class Emitter {
       } else {
         final outer = _variants != null ? _variantTest(on) : _test(on);
         if (merged case final Cond inner) {
-          items.add(Cond(_andBool(outer, inner.test), inner.item));
+          items.add(inner.withParts(_andBool(outer, inner.test), inner.item));
         } else {
           items.add(Cond(outer, merged));
         }
@@ -15206,7 +15249,7 @@ class Emitter {
       case (Then a, Then b) when _ownerless(a.suffix) == _ownerless(b.suffix):
         return Then(go(a.target, b.target, ctx), a.suffix);
       case (Cond a, Cond b) when _ownerless(a.test) == _ownerless(b.test):
-        return Cond(a.test, go(a.item, b.item, ctx));
+        return a.withItem(go(a.item, b.item, ctx));
       case (Pick a, Pick b) when a.runs.map((r) => r.$1).join(',') == b.runs.map((r) => r.$1).join(','):
         return Pick([
           for (var i = 0; i < a.runs.length; i++) (a.runs[i].$1, go(a.runs[i].$2, b.runs[i].$2, ctx)),
@@ -15846,7 +15889,7 @@ class Emitter {
         }(),
         Cond c => () {
           final ni = rewriteExpr(c.item, fn);
-          return identical(ni, c.item) ? c : Cond(c.test, ni);
+          return identical(ni, c.item) ? c : c.withItem(ni);
         }(),
         ForX f => () {
           final nd = f.data == null ? null : rewriteExpr(f.data!, fn);
@@ -18088,7 +18131,7 @@ class Emitter {
           return diff ? Pick(runs, p.tokens) : p;
         case Cond c:
           final ni = hoistBuilderFns(c.item, activeSubst);
-          return identical(ni, c.item) ? c : Cond(c.test, ni);
+          return identical(ni, c.item) ? c : c.withItem(ni);
         case Ref r:
           if (r.call != null) return r;
           final nb = hoistBuilderFns(r.body, activeSubst);
@@ -18364,7 +18407,7 @@ class Emitter {
             return diff ? Pick(runs, p.tokens) : p;
           case Cond c:
             final ni = replaceDup(c.item);
-            return identical(ni, c.item) ? c : Cond(c.test, ni);
+            return identical(ni, c.item) ? c : c.withItem(ni);
           case Ref r:
             if (r.call != null) {
               final nc = replaceDup(r.call!);
@@ -18406,7 +18449,7 @@ class Emitter {
       if (item is Cond) {
         final inner = unwrapPosFill(item.item, activeSubst);
         if (inner == null) return null;
-        return [for (final c in inner) Cond(item.test, c)];
+        return [for (final c in inner) item.withItem(c)];
       }
       if (item is Call && item.name == 'Positioned.fill' && item.pos.isEmpty && item.named.length == 1) {
         var lb = item.named['child'];
@@ -18566,7 +18609,7 @@ class Emitter {
           return diff ? Pick(runs, p.tokens) : p;
         case Cond c:
           final ni = mergeAdjacentPosBuilders(c.item, activeSubst);
-          return identical(ni, c.item) ? c : Cond(c.test, ni);
+          return identical(ni, c.item) ? c : c.withItem(ni);
         case Ref r:
           if (r.call != null) return r;
           final nb = mergeAdjacentPosBuilders(r.body, activeSubst);
@@ -19120,7 +19163,7 @@ class _FocusStateState extends State<_FocusState> {
         case Cond c:
           final nt = ren(c.test);
           final ni = renameRegex(c.item, replacements, protected);
-          return nt == c.test && identical(ni, c.item) ? c : Cond(nt, ni);
+          return nt == c.test && identical(ni, c.item) ? c : c.withParts(nt, ni);
         case ForX f:
           final nd = f.data == null ? null : renameRegex(f.data!, replacements, protected);
           final nb = renameRegex(f.body, replacements, protected);
@@ -19430,7 +19473,7 @@ class _FocusStateState extends State<_FocusState> {
             return diff ? Pick(runs, p.tokens) : p;
           case Cond c:
             final ni = rewrite(c.item);
-            return identical(ni, c.item) ? c : Cond(c.test, ni);
+            return identical(ni, c.item) ? c : c.withItem(ni);
           case Fn f:
             final nb = rewrite(f.body);
             return identical(nb, f.body) ? f : Fn(f.params, nb);
@@ -19657,7 +19700,7 @@ class _FocusStateState extends State<_FocusState> {
           return diff ? Pick(runs, p.tokens) : p;
         case Cond c:
           final ni = walk(c.item, subst, isStateful: isStateful);
-          return identical(ni, c.item) ? c : Cond(c.test, ni);
+          return identical(ni, c.item) ? c : c.withItem(ni);
         case Ref r:
           if (r.call == null) r.body = walk(r.body, subst, isStateful: isStateful);
           return r;
@@ -19810,7 +19853,7 @@ class _FocusStateState extends State<_FocusState> {
           out = diff ? Pick(runs, p.tokens) : p;
         case Cond c:
           final ni = rewrite(c.item);
-          out = identical(ni, c.item) ? c : Cond(c.test, ni);
+          out = identical(ni, c.item) ? c : c.withItem(ni);
         case RecordX r:
           var diff = false;
           final fields = [
@@ -20185,7 +20228,7 @@ class _FocusStateState extends State<_FocusState> {
             Fn f => Fn(f.params, sub(f.body)),
             Then t => Then(sub(t.target), t.suffix),
             Pick p => Pick([for (final (w, v) in p.runs) (w, sub(v))], p.tokens),
-            Cond c => Cond(c.test, sub(c.item)),
+            Cond c => c.withItem(sub(c.item)),
             ForX f => f.withParts(f.data == null ? null : sub(f.data!), sub(f.body)),
             RecordX r => RecordX([for (final (k, v) in r.fields) (k, sub(v))]),
             _ => x,
@@ -20241,7 +20284,7 @@ class _FocusStateState extends State<_FocusState> {
           Fn f => Fn(f.params, replace(f.body)),
           Then t => Then(replace(t.target), t.suffix),
           Pick p => Pick([for (final (w, v) in p.runs) (w, replace(v))], p.tokens),
-          Cond c => Cond(c.test, replace(c.item)),
+          Cond c => c.withItem(replace(c.item)),
           ForX f => f.withParts(f.data == null ? null : replace(f.data!), replace(f.body)),
           RecordX r => RecordX([for (final (k, v) in r.fields) (k, replace(v))]),
           _ => x,
@@ -20683,7 +20726,7 @@ class _FocusStateState extends State<_FocusState> {
           return diff ? Pick(runs, p.tokens) : p;
         case Cond c:
           final ni = walk(c.item, activeListenables);
-          return identical(ni, c.item) ? c : Cond(c.test, ni);
+          return identical(ni, c.item) ? c : c.withItem(ni);
         case ForX f:
           final nd = f.data == null ? null : walk(f.data!, activeListenables);
           final nb = walk(f.body, activeListenables);
@@ -20884,7 +20927,7 @@ class _FocusStateState extends State<_FocusState> {
               return identical(nt, t.target) ? t : Then(nt, t.suffix);
             case Cond c:
               final ni = walk(c.item);
-              return identical(ni, c.item) ? c : Cond(c.test, ni);
+              return identical(ni, c.item) ? c : c.withItem(ni);
             case ForX f:
               final nd = f.data == null ? null : walk(f.data!);
               final nb = walk(f.body);
@@ -21147,7 +21190,7 @@ class _FocusStateState extends State<_FocusState> {
           case Pick p:
             return Pick([for (final (bp, v) in p.runs) (bp, stripDeadWrappers(v))], p.tokens);
           case Cond c:
-            return Cond(c.test, stripDeadWrappers(c.item));
+            return c.withItem(stripDeadWrappers(c.item));
           case ForX f:
             return f.withParts(f.data == null ? null : stripDeadWrappers(f.data!), stripDeadWrappers(f.body));
           case RecordX r:
@@ -21432,7 +21475,7 @@ class _FocusStateState extends State<_FocusState> {
           case Cond c:
             final nt = c.test.contains(oldId) ? renameDartExpression(c.test, oldId, newId) : c.test;
             final ni = visit(c.item);
-            out = nt == c.test && identical(ni, c.item) ? c : Cond(nt, ni);
+            out = nt == c.test && identical(ni, c.item) ? c : c.withParts(nt, ni);
           case Named nm:
             final ni = visit(nm.inner);
             out = identical(ni, nm.inner) ? nm : Named(nm.name, ni);
@@ -21584,6 +21627,7 @@ class _FocusStateState extends State<_FocusState> {
       if (lb != null && activeBinders.contains(lb)) {
         final avoid = <String>{...activeBinders, 'i', 'context', 'widget', 'styles'};
         if (cur.indexBinder case final ib?) avoid.add(ib);
+        if (cur.data case final d?) collectBodyWords(d, avoid, Set<X>.identity());
         collectBodyWords(cur.body, avoid, Set<X>.identity());
         var suffix = 1;
         while (avoid.contains('$lb$suffix')) {
@@ -21602,8 +21646,9 @@ class _FocusStateState extends State<_FocusState> {
       // via `.indexed` while keeping the value binder intact for the body!
       if (cur.data != null && (needOrdinal || cur.indexBinder != null)) {
         final curIdx = cur.indexBinder;
-        if (curIdx == null || activeBinders.contains(curIdx)) {
+        if (curIdx == null || curIdx == cur.binder || activeBinders.contains(curIdx)) {
           final avoid = <String>{...activeBinders, cur.binder, 'i', 'context', 'widget', 'styles'};
+          collectBodyWords(cur.data!, avoid, Set<X>.identity());
           collectBodyWords(cur.body, avoid, Set<X>.identity());
           var freshIdx = 'idx';
           if (avoid.contains(freshIdx)) {
@@ -21613,7 +21658,8 @@ class _FocusStateState extends State<_FocusState> {
             }
             freshIdx = 'idx$n';
           }
-          final nextBody = curIdx != null ? renameBinderInX(cur.body, curIdx, freshIdx) : cur.body;
+          final nextBody =
+              curIdx != null && curIdx != cur.binder ? renameBinderInX(cur.body, curIdx, freshIdx) : cur.body;
           cur = ForX(cur.binder, cur.data, nextBody, indexBinder: freshIdx);
         }
       }
@@ -21661,7 +21707,7 @@ class _FocusStateState extends State<_FocusState> {
         switch (x) {
           case Cond c:
             final ni = visit(c.item);
-            out = identical(ni, c.item) ? c : Cond(c.test, ni);
+            out = identical(ni, c.item) ? c : c.withItem(ni);
           case Pick p:
             var diff = false;
             final runs = <(int, X)>[];
@@ -21746,22 +21792,42 @@ class _FocusStateState extends State<_FocusState> {
       return visit(root);
     }
 
-    /// Extracts the enclosing counted-loop signature and outer/inner `Cond`
-    /// guards for a sibling item. Two siblings are mutually exclusive iff:
-    /// 1) Their outer `Cond` guards (outside any loop) are proven disjoint, OR
-    /// 2) They share the exact same counted-loop path/binders/counts (`loopSig`)
-    ///    and their combined outer+inner `Cond` guards are proven disjoint!
-    ({String outerCond, String loopSig, String innerCond}) extractSiblingGuard(X item) {
+    /// Extracts the enclosing counted-loop signature, structural disjointness
+    /// provenance tags, and lexically depth-normalized `Cond` guards for a
+    /// sibling item. Two siblings are mutually exclusive iff:
+    /// 1) They share a counted-loop signature and carry distinct arms of the
+    ///    same structural `disjointTags` group constructed by `_mergeList`, OR
+    /// 2) Their outer `Cond` guards (at loop depth 0) are proven disjoint, OR
+    /// 3) They share the exact same counted-loop path/binders/counts (`loopSig`)
+    ///    and their depth-normalized combined guards (with each loop-bound
+    ///    binder alpha-tagged by its exact binding depth so outer host vars and
+    ///    inner loop counters never alias!) are proven disjoint.
+    ({String outerCond, String loopSig, String innerCond, bool untaggedSafe, List<(Object, int)> tags})
+    extractSiblingGuard(X item) {
       final outerConds = <String>[];
       final loops = <String>[];
+      final boundDepth = <String, int>{};
       final innerConds = <String>[];
+      final tags = <(Object, int)>[];
+      var untaggedSafe = true;
       X cur = item;
       while (true) {
         if (cur case final Cond c) {
+          if (c.disjointTags.isNotEmpty) tags.addAll(c.disjointTags);
+          var normTest = c.test;
+          if (normTest.contains('__h2f_loop_')) {
+            untaggedSafe = false;
+          } else if (boundDepth.isNotEmpty) {
+            for (final entry in boundDepth.entries) {
+              if (normTest.contains(entry.key)) {
+                normTest = renameDartExpression(normTest, entry.key, '__h2f_loop_${entry.value}__');
+              }
+            }
+          }
           if (loops.isEmpty) {
-            outerConds.add(c.test);
+            outerConds.add(normTest);
           } else {
-            innerConds.add(c.test);
+            innerConds.add(normTest);
           }
           cur = c.item;
         } else if (cur case final Named nm) {
@@ -21769,7 +21835,10 @@ class _FocusStateState extends State<_FocusState> {
         } else if (cur case final ForX f when f.countExpr != null || f.count != null) {
           final b = loopBinderOf(f);
           if (b == null) break;
+          if (b.startsWith('__h2f_loop_')) untaggedSafe = false;
+          final depth = loops.length;
           loops.add('$b:${f.countExpr ?? f.count}');
+          boundDepth[b] = depth;
           cur = f.body;
         } else {
           break;
@@ -21785,13 +21854,23 @@ class _FocusStateState extends State<_FocusState> {
         outerCond: joinAnd(outerConds),
         loopSig: loops.join('|'),
         innerCond: joinAnd(innerConds),
+        untaggedSafe: untaggedSafe,
+        tags: tags,
       );
     }
 
     bool siblingGuardsDisjoint(
-      ({String outerCond, String loopSig, String innerCond}) a,
-      ({String outerCond, String loopSig, String innerCond}) b,
+      ({String outerCond, String loopSig, String innerCond, bool untaggedSafe, List<(Object, int)> tags}) a,
+      ({String outerCond, String loopSig, String innerCond, bool untaggedSafe, List<(Object, int)> tags}) b,
     ) {
+      if (a.loopSig == b.loopSig && a.tags.isNotEmpty && b.tags.isNotEmpty) {
+        for (final ta in a.tags) {
+          for (final tb in b.tags) {
+            if (identical(ta.$1, tb.$1) && ta.$2 != tb.$2) return true;
+          }
+        }
+      }
+      if (!a.untaggedSafe || !b.untaggedSafe) return false;
       if (a.outerCond.isNotEmpty && b.outerCond.isNotEmpty && condsProvenDisjoint(a.outerCond, b.outerCond)) {
         return true;
       }
@@ -21811,7 +21890,8 @@ class _FocusStateState extends State<_FocusState> {
 
     ListX deduplicateSiblingKeys(ListX l) {
       if (l is MapX || (l is TypedListX && !isWidgetTypedList(l)) || l.items.length < 2) return l;
-      final usedGuardsForBase = <int, List<({String outerCond, String loopSig, String innerCond})>>{};
+      final usedGuardsForBase =
+          <int, List<({String outerCond, String loopSig, String innerCond, bool untaggedSafe, List<(Object, int)> tags})>>{};
       var changed = false;
       final out = <X>[];
       for (final item in l.items) {
@@ -21833,7 +21913,12 @@ class _FocusStateState extends State<_FocusState> {
         if (!identical(nextItem, item)) changed = true;
         for (final b in bases) {
           final eff = remap[b] ?? b;
-          usedGuardsForBase.putIfAbsent(eff, () => <({String outerCond, String loopSig, String innerCond})>[]).add(guard);
+          usedGuardsForBase
+              .putIfAbsent(
+                eff,
+                () => <({String outerCond, String loopSig, String innerCond, bool untaggedSafe, List<(Object, int)> tags})>[],
+              )
+              .add(guard);
         }
         out.add(nextItem);
       }
@@ -21998,7 +22083,7 @@ class _FocusStateState extends State<_FocusState> {
     X attachBoundaryKey(X w, int baseId, List<String> binders) {
       switch (w) {
         case Cond c:
-          return Cond(c.test, attachBoundaryKey(c.item, baseId, binders));
+          return c.withItem(attachBoundaryKey(c.item, baseId, binders));
         case Pick p:
           return Pick(
             [for (final (bp, v) in p.runs) (bp, hasPersistentState(v) ? attachBoundaryKey(v, baseId, binders) : v)],
@@ -22018,7 +22103,14 @@ class _FocusStateState extends State<_FocusState> {
           final keyBinder = keyBinderOf(rf);
           if (keyBinder == null) return rf;
           final nextBinders = [...binders, keyBinder];
-          return rf.withParts(rf.data, attachBoundaryKey(rf.body, baseId, nextBinders));
+          final nb = attachBoundaryKey(rf.body, baseId, nextBinders);
+          if (rf.data != null &&
+              f.indexBinder == null &&
+              rf.indexBinder != null &&
+              !subtreeUsesAnyBinder(nb, {rf.indexBinder!})) {
+            return ForX(rf.binder, rf.data, nb);
+          }
+          return rf.withParts(rf.data, nb);
         case ListX l:
           final usedIds = <int>{};
           return rebuildListLike(
@@ -22181,7 +22273,8 @@ class _FocusStateState extends State<_FocusState> {
                 }
               }
               if (needsKeys) {
-                final usedGuardsForId = <int, List<({String outerCond, String loopSig, String innerCond})>>{};
+                final usedGuardsForId =
+                    <int, List<({String outerCond, String loopSig, String innerCond, bool untaggedSafe, List<(Object, int)> tags})>>{};
                 final keyedKids = <X>[];
                 for (final item in kids) {
                   if (!hasPersistentState(item)) {
@@ -22194,7 +22287,12 @@ class _FocusStateState extends State<_FocusState> {
                   if (prevGuards != null && !prevGuards.every((pg) => siblingGuardsDisjoint(pg, guard))) {
                     kid = allocFreshId();
                   }
-                  usedGuardsForId.putIfAbsent(kid, () => <({String outerCond, String loopSig, String innerCond})>[]).add(guard);
+                  usedGuardsForId
+                      .putIfAbsent(
+                        kid,
+                        () => <({String outerCond, String loopSig, String innerCond, bool untaggedSafe, List<(Object, int)> tags})>[],
+                      )
+                      .add(guard);
                   keyedKids.add(attachBoundaryKey(item, kid, const []));
                 }
                 nv = deduplicateSiblingKeys(rebuildListLike(nv, keyedKids));
@@ -22247,7 +22345,7 @@ class _FocusStateState extends State<_FocusState> {
           }
         case Cond c:
           final ni = walk(c.item, directBinders: directBinders);
-          result = identical(ni, c.item) ? c : Cond(c.test, ni);
+          result = identical(ni, c.item) ? c : c.withItem(ni);
         case Named nm:
           final ni = walk(nm.inner, directBinders: directBinders);
           result = identical(ni, nm.inner) ? nm : Named(nm.name, ni);
@@ -22263,7 +22361,14 @@ class _FocusStateState extends State<_FocusState> {
           final kb = keyBinderOf(rf);
           final nextBinders = kb != null ? [...directBinders, kb] : directBinders;
           final nb = walk(rf.body, directBinders: nextBinders);
-          result = identical(rf, f) && identical(nd, f.data) && identical(nb, f.body) ? f : rf.withParts(nd, nb);
+          final dropUnusedIdx =
+              rf.data != null &&
+              f.indexBinder == null &&
+              rf.indexBinder != null &&
+              !subtreeUsesAnyBinder(nb, {rf.indexBinder!});
+          result = identical(rf, f) && identical(nd, f.data) && identical(nb, f.body) && !dropUnusedIdx
+              ? f
+              : (dropUnusedIdx ? ForX(rf.binder, nd, nb) : rf.withParts(nd, nb));
         case MapX m:
           var diff = false;
           final items = <X>[];
@@ -22737,7 +22842,7 @@ class _FocusStateState extends State<_FocusState> {
           Fn f => Fn(f.params, rewriteCalls(f.body)),
           Then t => Then(rewriteCalls(t.target), t.suffix),
           Pick p => Pick([for (final (w, v) in p.runs) (w, rewriteCalls(v))], p.tokens),
-          Cond c => Cond(c.test, rewriteCalls(c.item)),
+          Cond c => c.withItem(rewriteCalls(c.item)),
           ForX f => f.withParts(f.data == null ? null : rewriteCalls(f.data!), rewriteCalls(f.body)),
           RecordX r => RecordX([for (final (k, v) in r.fields) (k, rewriteCalls(v))]),
           _ => x,

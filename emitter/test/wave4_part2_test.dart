@@ -648,7 +648,7 @@ void main() {
           },
         );
         final code = em.keyDynamicStatefulBoundariesForTest(ast).render(false);
-        expect(code, contains('for (final (idx, item) in '), reason: '$label must enumerate ordinal via .indexed: $code');
+        expect(code, contains('for (final (idx, _) in '), reason: '$label must enumerate ordinal via .indexed with wildcard value: $code');
         expect(code, contains('.indexed)'), reason: '$label must call .indexed: $code');
         if (label == 'compoundExpr') {
           expect(code, contains('(const [1, 2] + [3, 4]).indexed'), reason: 'Compound iterable must be parenthesized: $code');
@@ -729,6 +729,189 @@ void main() {
         ('void f() { late int x; (x, accent) = (1, 2); }', true),
       ]) {
         expect(dartUnitRefsAnyIdentifier(src, const {'accent'}), expected, reason: 'dartUnitRefsAnyIdentifier failed on: $src');
+      }
+    });
+
+    test('Re-Audit #6 P1/P2/P3: bounded DNF, lexical binding depth, strict purity, comment-safe .indexed, ordinal hygiene, and formal/static unit scope', () {
+      final dummyPage = _makePage(_el('div', id: 'r', kids: const ['x']), id: 'r6_ast');
+      final tokens = Tokens();
+      X item(String name) => Ref(
+        Call('HtmlTextInput', named: {'restChild': Call('SizedBox'), 'initialValue': Lit("'$name'")}),
+        hint: 'item',
+        forced: false,
+        id: name,
+      );
+      X valueItem(String expr, String id) => Ref(
+        Call('HtmlTextInput', named: {'restChild': Call('SizedBox'), 'initialValue': Lit(expr, k: false, hostExpr: true)}),
+        hint: 'input',
+        forced: false,
+        id: id,
+      );
+      Pick pair(String letter) => Pick([(0, item('${letter}0')), (501, item('${letter}1'))], tokens);
+
+      // 1) Bounded DNF disjointness for compound order guards & width disjunctions inside conjunctions
+      expect(
+        dartBoolExprsDisjoint(
+          '!pressed && (focused || hovered)',
+          '!pressed && !focused && !hovered',
+          resolveThreshold: double.tryParse,
+        ),
+        isTrue,
+      );
+      expect(
+        dartBoolExprsDisjoint(
+          '(width < 501 || width >= 700) && a',
+          'width >= 501 && width < 700 && a',
+          resolveThreshold: double.tryParse,
+        ),
+        isTrue,
+      );
+
+      // 2) Lexical binding depth (`sameGuard` shares key; `outerVsInner`, `levelShadow`, `shadowBool` get distinct keys!)
+      {
+        final em = Emitter(dummyPage, tokens);
+        final sameGuard = Call(
+          'Column',
+          named: {
+            'children': ListX([
+              ForX.indexed('row', '2', Cond('row == 0', item('v'))),
+              ForX.indexed('row', '2', Cond('!(row == 0)', item('v'))),
+            ]),
+          },
+        );
+        final code = em.keyDynamicStatefulBoundariesForTest(sameGuard).render(false);
+        final bases = RegExp(r'_Sk\(\((\d+), row\)\)').allMatches(code).map((m) => m.group(1)!).toList();
+        expect(bases.length, 2, reason: 'sameGuard expected 2 tuple keys: $code');
+        expect(bases.toSet().length, 1, reason: 'sameGuard same-depth disjoint guards must share base key: $code');
+      }
+      for (final (label, ast) in <(String, X)>[
+        (
+          'outerVsInner',
+          Call(
+            'Column',
+            named: {
+              'children': ListX([
+                Cond('row == 0', ForX.indexed('row', '2', item('v'))),
+                ForX.indexed('row', '2', Cond('!(row == 0)', item('v'))),
+              ]),
+            },
+          ),
+        ),
+        (
+          'levelShadow',
+          Call(
+            'Column',
+            named: {
+              'children': ListX([
+                ForX.indexed('row', '2', Cond('col == 0', ForX.indexed('col', '2', item('v')))),
+                ForX.indexed('row', '2', ForX.indexed('col', '2', Cond('!(col == 0)', item('v')))),
+              ]),
+            },
+          ),
+        ),
+        (
+          'shadowBool',
+          Call(
+            'Column',
+            named: {
+              'children': ListX([
+                Cond('flag', ForX.indexed('flag', '2', item('v'))),
+                ForX.indexed('flag', '2', Cond('!flag', item('v'))),
+              ]),
+            },
+          ),
+        ),
+      ]) {
+        final em = Emitter(dummyPage, tokens);
+        final code = em.keyDynamicStatefulBoundariesForTest(ast).render(false);
+        final bases = RegExp(r'_Sk\(\((\d+),').allMatches(code).map((m) => m.group(1)!).toList();
+        expect(bases.length, 2, reason: '$label expected 2 tuple keys: $code');
+        expect(bases.toSet().length, 2, reason: '$label differing lexical depths MUST get distinct base keys: $code');
+      }
+
+      // 3) Strict purity & common width-receiver identity
+      for (final (label, cA, cB) in [
+        ('mutableGetter', 's.flip', '!(s.flip)'),
+        ('mutableIndex', 's[0]', '!(s[0])'),
+        ('mutableContains', 'lazy.contains(true)', '!(lazy.contains(true))'),
+        ('mutatingCompare', 's == otherState', '!(s == otherState)'),
+        ('hostWidth', 'width >= 501', 'context.w < 501'),
+      ]) {
+        expect(dartBoolExprsDisjoint(cA, cB, resolveThreshold: double.tryParse), isFalse, reason: '$label must be rejected');
+        final em = Emitter(dummyPage, tokens);
+        final col = Call('Column', named: {'children': ListX([Cond(cA, item('v')), Cond(cB, item('v'))])});
+        final code = em.keyDynamicStatefulBoundariesForTest(col).render(false);
+        final ks = RegExp(r'_Sk\((\d+)\)').allMatches(code).map((m) => m.group(1)!).toList();
+        expect(ks.toSet().length, 2, reason: '$label must assign distinct keys: $code');
+      }
+
+      // 4) Comment-safe .indexed precedence & ordinal hygiene (`dataBracketComment`, `onlyValue`, `bothBinders`, `sameForcedIndex`, `idxInIterable`)
+      {
+        final em = Emitter(dummyPage, tokens);
+        final bracketComment = Call(
+          'Column',
+          named: {'children': ListX([ForX('item', Lit('[1 /* [ */] + [2 /* ] */]', k: false), pair('v'))])},
+        );
+        final code = em.keyDynamicStatefulBoundariesForTest(bracketComment).render(false);
+        expect(code, contains('([1 /* [ */] + [2 /* ] */]).indexed'), reason: 'Comments must not break .indexed precedence: $code');
+        expect(code, contains('for (final (idx, _) in '), reason: 'Unused value binder must become wildcard _: $code');
+      }
+      {
+        final em = Emitter(dummyPage, tokens);
+        final onlyVal = Call(
+          'Column',
+          named: {'children': ListX([ForX('item', Lit('a', k: false), valueItem(r"'$item'", 't'))])},
+        );
+        final code = em.keyDynamicStatefulBoundariesForTest(onlyVal).render(false);
+        expect(code, contains('for (final item in a)'), reason: 'Value-only loop must not emit unused .indexed: $code');
+        expect(code, isNot(contains('.indexed')));
+      }
+      {
+        final em = Emitter(dummyPage, tokens);
+        final both = Call(
+          'Column',
+          named: {
+            'children': ListX([
+              ForX('item', Lit('a', k: false), Pick([(0, valueItem(r"'$item'", 't')), (501, valueItem(r"'$item'", 'u'))], tokens)),
+            ]),
+          },
+        );
+        final code = em.keyDynamicStatefulBoundariesForTest(both).render(false);
+        expect(code, contains('for (final (idx, item) in a.indexed)'), reason: 'Both idx & item used must emit both names: $code');
+      }
+      {
+        final em = Emitter(dummyPage, tokens);
+        final sameForced = Call(
+          'Column',
+          named: {'children': ListX([ForX('x', Lit('[1, 2]', k: false), pair('u'), indexBinder: 'x')])},
+        );
+        final code = em.keyDynamicStatefulBoundariesForTest(sameForced).render(false);
+        expect(code, contains('for (final (idx, _) in [1, 2].indexed)'), reason: 'indexBinder == binder must allocate distinct fresh idx: $code');
+      }
+      {
+        final em = Emitter(dummyPage, tokens);
+        final idxInIter = Call(
+          'Column',
+          named: {'children': ListX([ForX('item', Lit('idx', k: false), pair('v'))])},
+        );
+        final code = em.keyDynamicStatefulBoundariesForTest(idxInIter).render(false);
+        expect(code, contains('for (final (idx1, _) in idx.indexed)'), reason: 'Ordinal must avoid shadowing iterable name idx: $code');
+      }
+
+      // 5) Unit-scope scanner: formal metadata, superclass static, mixin static, prefixed supertype, enum with mixin, extension on class, type-param metadata
+      for (final (src, expected) in [
+        ('class Mark { const Mark(int v); } void f(@Mark(accent) int x) {}', true),
+        ('class Mark { const Mark(int v); } class C<@Mark(accent) T> {}', true),
+        ('class A { static const accent = 1; } class B extends A { int g() => accent; }', true),
+        ('class A { int get accent => 1; } class B extends A { static int g() => accent; }', true),
+        ('mixin M { static const accent = 1; } class B with M { int g() => accent; }', true),
+        ('mixin M { int get accent => 1; } class B with M { int g() => accent; }', false),
+        ('mixin M { int get accent => 1; } enum E with M { a; int g() => accent; }', false),
+        ('mixin M { int get accent => 1; } enum E with M { a(accent); const E(this.x); final int x; }', true),
+        ('class A { int get accent => 1; } extension B on A { int g() => accent; }', false),
+        ("import 'base.dart' as lib; class A { int get accent => 1; } class B extends lib.A { int g() => accent; }", true),
+      ]) {
+        expect(dartUnitRefsAnyIdentifier(src, const {'accent'}), expected, reason: 'Re-Audit #6 unit scope failed on: $src');
       }
     });
   });
@@ -2056,6 +2239,48 @@ void main() {
         final literalSkBracedPage = _readHtmlPage('<!doctype html><div>_Sk(</div>', id: 'literal_sk_braced', widths: const [390]);
         final literalSkCallPage = _readHtmlPage('<!doctype html><div>how to call _Sk(1)</div>', id: 'literal_sk_call', widths: const [390]);
 
+        // 21b) Re-Audit #6 P1: Ordinary HTML & slotLoop compound order guards (`simple`, `hmix`, `hmid`, `hovermix`)
+        final simpleOrderPage = _readHtmlPage(
+          '<!doctype html><style>.form{display:flex;flex-direction:column}.box:hover,.box:focus-within{order:-1}.box:active{order:-2}</style>'
+          '<div class=form><div class=box><input value="A"></div><div class=box><input value="B"></div></div>',
+          id: 'simple_order',
+          widths: const [600],
+        );
+        String compoundOrderHtml(String orderCss) => '''
+<!doctype html><style>
+  body{margin:0}.form,.box,.inner{display:flex;flex-direction:column}
+  .box{padding:3px;border:1px solid blue}.head{font:12px Arial}
+  $orderCss
+  .inner:active{background:green}
+</style>
+<div class=form>
+  <div class="box"><div class=inner><span class=head>Item0</span><input value="V0" placeholder="pV0"></div></div>
+  <div class="box"><div class=inner><span class=head>Item1</span><input value="V1" placeholder="pV1"></div></div>
+  <div class="box"><div class=inner><span class=head>Item2</span><input value="V2" placeholder="pV2"></div></div>
+</div>
+''';
+        final hmixOrdinaryPage = _readHtmlPage(
+          compoundOrderHtml('.box:hover{order:-1}.box:focus-within{order:-1}.box:active{order:-2}'),
+          id: 'hmix_ordinary',
+          widths: const [390, 500, 501, 600, 699, 700, 800],
+        );
+        final hmidOrdinaryPage = _readHtmlPage(
+          compoundOrderHtml('.box:hover{order:-2}.box:focus-within{order:-1}@media(min-width:501px) and (max-width:699px){.box:hover{order:1}.box:focus-within{order:2}}'),
+          id: 'hmid_ordinary',
+          widths: const [390, 500, 501, 600, 699, 700, 800],
+        );
+        final hoverMixOrdinaryPage = _readHtmlPage(
+          compoundOrderHtml('.box:hover{order:1}.box:focus-within{order:-2}.box:active{order:2}@media(min-width:501px){.box:hover{order:-1}.box:focus-within{order:1}}'),
+          id: 'hover_mix_ordinary',
+          widths: const [390, 500, 501, 600, 699, 700, 800],
+        );
+        final hmixLoopPage = _readHtmlPage(
+          compoundOrderHtml('.box:hover{order:-1}.box:focus-within{order:-1}.box:active{order:-2}'),
+          id: 'hmix_loop',
+          widths: const [390, 500, 501, 600, 699, 700, 800],
+          mutateJson: injectFirstBoxRowLoop,
+        );
+
         // 22) Re-Audit #4 P0: Multi-page modular package with splitStyles: false + sourceShapeOnly: false + factorInteractiveComponents: true
         final modNoStyleDir = Directory.systemTemp.createTempSync('h2f_w4p2_mod_nostyle_');
         try {
@@ -2172,6 +2397,11 @@ void main() {
               loopHoverFocusOrderPage,
               literalSkBracedPage,
               literalSkCallPage,
+              simpleOrderPage,
+              hmixOrdinaryPage,
+              hmidOrdinaryPage,
+              hoverMixOrdinaryPage,
+              hmixLoopPage,
             ],
             outDir.path,
             name: 'wave4_p2_pkg',
@@ -3001,6 +3231,74 @@ void main() {
       expect(ed.focusNode.hasFocus, isTrue);
       expect(tester.getTopLeft(edFinder).dy, closeTo(topY, 2.0));
     }
+  });
+
+  testWidgets('Re-Audit #6 P1: ordinary HTML & slotLoop compound order guards keep active editor, controller, EDIT, and focus across tap, hover, and resizes', (tester) async {
+    final mouse = await tester.createGesture(kind: PointerDeviceKind.mouse);
+    await mouse.addPointer(location: Offset.zero);
+    addTearDown(mouse.removePointer);
+
+    Future<void> verifyLiveCompoundOrder(String label, Widget screen, List<double> widths) async {
+      final wNotif = ValueNotifier<double>(600.0);
+      addTearDown(wNotif.dispose);
+      tester.view.devicePixelRatio = 1.0;
+      tester.view.physicalSize = const Size(600, 600);
+      addTearDown(tester.view.resetPhysicalSize);
+      addTearDown(tester.view.resetDevicePixelRatio);
+      await tester.pumpWidget(
+        Directionality(
+          textDirection: TextDirection.ltr,
+          child: ValueListenableBuilder<double>(
+            valueListenable: wNotif,
+            builder: (context, w, child) => MediaQuery(
+              data: MediaQueryData(size: Size(w, 600), devicePixelRatio: 1.0),
+              child: Align(alignment: Alignment.topLeft, child: SizedBox(width: w, height: 600, child: child)),
+            ),
+            child: screen,
+          ),
+        ),
+      );
+      await tester.pumpAndSettle();
+      expect(tester.takeException(), isNull, reason: '$label initial mount');
+
+      final edFinder = find.byType(EditableText);
+      await tester.tap(find.byType(HtmlTextInput).at(1));
+      await tester.pumpAndSettle();
+      expect(edFinder, findsOneWidget, reason: '$label tapping 2nd input must keep active EditableText');
+      await tester.enterText(edFinder, 'EDIT');
+      await tester.pumpAndSettle();
+      final ctrl = tester.widget<EditableText>(edFinder).controller;
+
+      // Hover over active editor and move pointer away.
+      await mouse.moveTo(tester.getCenter(edFinder));
+      await tester.pump();
+      expect(edFinder, findsOneWidget, reason: '$label hover must keep active EditableText');
+      expect(tester.widget<EditableText>(edFinder).controller, same(ctrl));
+      await mouse.moveTo(const Offset(590, 590));
+      await tester.pumpAndSettle();
+      expect(edFinder, findsOneWidget);
+      expect(tester.widget<EditableText>(edFinder).controller, same(ctrl));
+      expect(ctrl.text, 'EDIT');
+      expect(tester.widget<EditableText>(edFinder).focusNode.hasFocus, isTrue);
+
+      for (final w in widths) {
+        tester.view.physicalSize = Size(w, 600);
+        wNotif.value = w;
+        await tester.pumpAndSettle();
+        expect(tester.takeException(), isNull, reason: '$label resize to $w');
+        expect(edFinder, findsOneWidget, reason: '$label at width $w must retain active editor');
+        final ed = tester.widget<EditableText>(edFinder);
+        expect(ed.controller, same(ctrl), reason: '$label at width $w controller identity');
+        expect(ed.controller.text, 'EDIT', reason: '$label at width $w text');
+        expect(ed.focusNode.hasFocus, isTrue, reason: '$label at width $w focus');
+      }
+    }
+
+    await verifyLiveCompoundOrder('SimpleOrder', const SimpleOrder(), const [600.0]);
+    await verifyLiveCompoundOrder('HmixOrdinary', const HmixOrdinary(), const [500.0, 501.0, 700.0, 390.0, 600.0]);
+    await verifyLiveCompoundOrder('HmidOrdinary', const HmidOrdinary(), const [500.0, 501.0, 700.0, 390.0, 600.0]);
+    await verifyLiveCompoundOrder('HoverMixOrdinary', const HoverMixOrdinary(), const [500.0, 501.0, 700.0, 390.0, 600.0]);
+    await verifyLiveCompoundOrder('HmixLoop', const HmixLoop(), const [500.0, 501.0, 700.0, 390.0, 600.0]);
   });
 }
 ''');

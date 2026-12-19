@@ -725,7 +725,7 @@ X _mapChildren(X x, X Function(X) visit) {
       return changed ? Then(target, t.suffix) : t;
     case Cond c:
       final item = child(c.item);
-      return changed ? Cond(c.test, item) : c;
+      return changed ? c.withItem(item) : c;
     case ForX f:
       final data = f.data == null ? null : child(f.data!);
       final body = child(f.body);

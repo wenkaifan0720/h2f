@@ -979,7 +979,7 @@ extension _RepeatLoops on Emitter {
         return changed ? Pick(runs, p.tokens) : p;
       case Cond c:
         final ni = _substCopy(c.item, repl);
-        return identical(ni, c.item) ? c : Cond(c.test, ni);
+        return identical(ni, c.item) ? c : c.withItem(ni);
       case ForX f:
         final nd = f.data == null ? null : _substCopy(f.data!, repl);
         final nb = _substCopy(f.body, repl);

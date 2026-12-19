@@ -1337,7 +1337,7 @@ class _StyleSheet {
         }
         return Pick([for (final (w, v) in p.runs) (w, rec(v))], p.tokens);
       case Cond c:
-        return Cond(c.test, rec(c.item));
+        return c.withItem(rec(c.item));
       case ForX f:
         return f.withParts(f.data == null ? null : rec(f.data!), rec(f.body));
       case RecordX r:

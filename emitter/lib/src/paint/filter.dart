@@ -488,7 +488,7 @@ extension _Filters on Emitter {
       case Cond c:
         if (c.test.contains('context.isOn')) return null;
         final item = _shadowClone(c.item, stripInnerShadows: stripInnerShadows, budget: budget);
-        return item == null ? null : Cond(c.test, item);
+        return item == null ? null : c.withItem(item);
       case RecordX r:
         final fields = <(String, X)>[];
         for (final (k, v) in r.fields) {

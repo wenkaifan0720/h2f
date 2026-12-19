@@ -1,6 +1,7 @@
 /// A small Dart expression tree that knows where `const` goes.
 library;
 
+import 'dart_rename.dart' show dartExprRefsIdentifier, isSimplePostfixReceiver;
 import 'names.dart';
 
 /// A Dart expression being built.
@@ -653,9 +654,24 @@ class Pick extends X {
 
 /// An item of a list that is only there over some widths: `if (cond) item`.
 class Cond extends X {
-  Cond(this.test, this.item);
+  Cond(this.test, this.item, {this.disjointTags = const []});
   final String test;
   final X item;
+
+  /// Optional provenance tags shared by sibling `Cond` buckets constructed as
+  /// mutually exclusive order/band alternatives for the same DOM item.
+  final List<(Object, int)> disjointTags;
+
+  static List<(Object, int)> mergeTags(List<(Object, int)> a, List<(Object, int)> b) {
+    if (a.isEmpty) return b;
+    if (b.isEmpty) return a;
+    return [...a, ...b];
+  }
+
+  Cond withItem(X nextItem) => Cond(test, nextItem, disjointTags: disjointTags);
+  Cond withParts(String nextTest, X nextItem, {List<(Object, int)>? disjointTags}) =>
+      Cond(nextTest, nextItem, disjointTags: disjointTags ?? this.disjointTags);
+
   @override
   bool get k => false;
   @override
@@ -696,41 +712,16 @@ class ForX extends X {
     if (count != null) return 'for (var i = 0; i < $count; i++) $bodyCode';
     final dataCode = data!.render(false);
     if (indexBinder case final idx?) {
-      bool isSingleBracketList(String s) {
-        var i = 0;
-        if (s.startsWith('const ')) i = 6;
-        while (i < s.length && s[i] == ' ') {
-          i++;
-        }
-        if (i >= s.length || s[i] != '[') return false;
-        var depth = 0;
-        String? quote;
-        for (; i < s.length; i++) {
-          final ch = s[i];
-          if (quote != null) {
-            if (ch == r'\' && i + 1 < s.length) {
-              i++;
-            } else if (ch == quote) {
-              quote = null;
-            }
-            continue;
-          }
-          if (ch == "'" || ch == '"') {
-            quote = ch;
-          } else if (ch == '[') {
-            depth++;
-          } else if (ch == ']') {
-            depth--;
-            if (depth == 0) return i == s.length - 1;
-          }
-        }
-        return false;
+      final idxUsed = idx.isNotEmpty && idx != '_' && dartExprRefsIdentifier(bodyCode, idx);
+      final valUsed =
+          binder.isNotEmpty && binder != '_' && binder != idx && dartExprRefsIdentifier(bodyCode, binder);
+      if (!idxUsed) {
+        final pat = valUsed ? binder : '_';
+        return 'for (final $pat in $dataCode) $bodyCode';
       }
-
-      final simple =
-          isSingleBracketList(dataCode) || RegExp(r'^[A-Za-z_]\w*(?:\.[A-Za-z_]\w*)*$').hasMatch(dataCode);
-      final target = simple ? dataCode : '($dataCode)';
-      return 'for (final ($idx, $binder) in $target.indexed) $bodyCode';
+      final target = isSimplePostfixReceiver(dataCode) ? dataCode : '($dataCode)';
+      final valPat = valUsed ? binder : '_';
+      return 'for (final ($idx, $valPat) in $target.indexed) $bodyCode';
     }
     return 'for (final $binder in $dataCode) $bodyCode';
   }

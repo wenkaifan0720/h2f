@@ -781,7 +781,7 @@ class CrossScreenFactorer {
           return diff ? Pick(runs, p.tokens) : p;
         case Cond c:
           final ni = walk(c.item);
-          return identical(ni, c.item) ? c : Cond(c.test, ni);
+          return identical(ni, c.item) ? c : c.withItem(ni);
         case ForX f:
           final nd = f.data == null ? null : walk(f.data!);
           final nb = walk(f.body);
@@ -2144,7 +2144,7 @@ class CrossScreenFactorer {
           return diff ? Pick(runs, p.tokens) : p;
         case Cond c:
           final ni = walk(c.item);
-          return identical(ni, c.item) ? c : Cond(c.test, ni);
+          return identical(ni, c.item) ? c : c.withItem(ni);
         case ForX f:
           final nd = f.data == null ? null : walk(f.data!);
           final nb = walk(f.body);
@@ -2339,7 +2339,7 @@ class CrossScreenFactorer {
           out = diff ? Pick(runs, p.tokens) : p;
         case Cond c:
           final ni = rw(c.item);
-          out = identical(ni, c.item) ? c : Cond(c.test, ni);
+          out = identical(ni, c.item) ? c : c.withItem(ni);
         case ForX f:
           final nd = f.data == null ? null : rw(f.data!);
           final nb = rw(f.body);

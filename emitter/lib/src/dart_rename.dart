@@ -113,10 +113,30 @@ bool dartUnitRefsAnyIdentifier(String unitSource, Set<String> names) {
   return candidates.any((n) => RegExp('(?<![.\\w])${RegExp.escape(n)}\\b').hasMatch(unitSource));
 }
 
+/// Returns `true` iff [code] parses with zero errors as a single postfix-safe
+/// Dart primary/postfix expression so `$code.indexed` binds to the entire
+/// expression (never splitting across `+`, `?:`, cascades, comments, etc.).
+bool isSimplePostfixReceiver(String code) {
+  final parsed = parseString(content: 'final Object? __h2f_recv__ = $code;', throwIfDiagnostics: false);
+  if (parsed.errors.isNotEmpty) return false;
+  final decl = parsed.unit.declarations.firstOrNull;
+  if (decl is! TopLevelVariableDeclaration) return false;
+  final init = decl.variables.variables.firstOrNull?.initializer;
+  if (init == null) return false;
+  return switch (init) {
+    SimpleIdentifier _ || PrefixedIdentifier _ || ListLiteral _ || SetOrMapLiteral _ || ParenthesizedExpression _ =>
+      true,
+    PropertyAccess p => !p.isCascaded,
+    IndexExpression idx => !idx.isCascaded,
+    MethodInvocation m => !m.isCascaded,
+    _ => false,
+  };
+}
+
 /// Conservatively returns `true` ONLY when Dart boolean expressions [rawA] and
 /// [rawB] are proven mutually exclusive (can never evaluate to `true` at the
 /// same time), parsed with `package:analyzer` so operator precedence (`!` vs
-/// `&&` vs `||` vs `?:`) is always exact.
+/// `&&` vs `||` vs `?:`) and bounded DNF expansion are always exact.
 bool dartBoolExprsDisjoint(
   String rawA,
   String rawB, {
@@ -142,214 +162,181 @@ bool dartBoolExprsDisjoint(
     return cur;
   }
 
-  late bool Function(Expression) isPureBoolExpr;
-  late bool Function(Expression) isPureValueExpr;
+  final loopVarRx = RegExp(r'^__h2f_loop_\d+__$');
 
-  bool isPureEmitterCall(MethodInvocation m, {required bool boolOnly}) {
-    if (m.isCascaded) return false;
-    final args = m.argumentList.arguments;
-    if (args.any((a) => a is! Expression || !isPureValueExpr(a))) return false;
-    final name = m.methodName.name;
-    final target = m.target;
-    if (target == null) {
-      return name == 'identical' && args.length == 2;
-    }
-    final tSrc = unwrap(target).toSource();
-    if (!boolOnly && tSrc == 'MediaQuery' && name == 'sizeOf' && args.length == 1) return true;
-    if (tSrc == 'context' && name == 'isOn' && args.length == 1) return true;
-    if ((name == 'contains' || name == 'startsWith' || name == 'endsWith') &&
-        args.length == 1 &&
-        isPureValueExpr(target)) {
-      return true;
-    }
-    return false;
+  String? widthReceiverOf(Expression raw) {
+    final src = unwrap(raw).toSource();
+    if (src == 'width' || src == 'context.w' || src == 'MediaQuery.sizeOf(context).width') return src;
+    return null;
   }
 
-  isPureValueExpr = (Expression raw) {
+  ({String receiver, String op, double thr})? parseWidthCmp(Expression raw) {
     final e = unwrap(raw);
-    return switch (e) {
-      BooleanLiteral _ || IntegerLiteral _ || DoubleLiteral _ || NullLiteral _ || SimpleStringLiteral _ => true,
-      StringInterpolation si => si.elements.every((el) => el is! InterpolationExpression || isPureValueExpr(el.expression)),
-      SimpleIdentifier _ || PrefixedIdentifier _ => true,
-      PropertyAccess p => !p.isCascaded && (p.target == null || isPureValueExpr(p.target!)),
-      IndexExpression idx =>
-        !idx.isCascaded && (idx.target == null || isPureValueExpr(idx.target!)) && isPureValueExpr(idx.index),
-      PrefixExpression p =>
-        (p.operator.lexeme == '!' && isPureBoolExpr(p.operand)) ||
-            ((p.operator.lexeme == '-' || p.operator.lexeme == '~') && isPureValueExpr(p.operand)),
-      BinaryExpression b =>
-        const {
-              '+',
-              '-',
-              '*',
-              '/',
-              '~/',
-              '%',
-              '<<',
-              '>>',
-              '>>>',
-              '&',
-              '|',
-              '^',
-              '==',
-              '!=',
-              '<',
-              '<=',
-              '>',
-              '>=',
-              '??',
-            }.contains(b.operator.lexeme) &&
-            isPureValueExpr(b.leftOperand) &&
-            isPureValueExpr(b.rightOperand) ||
-            ((b.operator.lexeme == '&&' || b.operator.lexeme == '||') &&
-                isPureBoolExpr(b.leftOperand) &&
-                isPureBoolExpr(b.rightOperand)),
-      ConditionalExpression c =>
-        isPureBoolExpr(c.condition) && isPureValueExpr(c.thenExpression) && isPureValueExpr(c.elseExpression),
-      MethodInvocation m => isPureEmitterCall(m, boolOnly: false),
-      _ => false,
-    };
-  };
-
-  isPureBoolExpr = (Expression raw) {
-    final e = unwrap(raw);
-    return switch (e) {
-      BooleanLiteral _ => true,
-      SimpleIdentifier _ || PrefixedIdentifier _ => true,
-      PropertyAccess p => !p.isCascaded && (p.target == null || isPureValueExpr(p.target!)),
-      IndexExpression idx =>
-        !idx.isCascaded && (idx.target == null || isPureValueExpr(idx.target!)) && isPureValueExpr(idx.index),
-      PrefixExpression p => p.operator.lexeme == '!' && isPureBoolExpr(p.operand),
-      BinaryExpression b =>
-        ((b.operator.lexeme == '&&' || b.operator.lexeme == '||') &&
-                isPureBoolExpr(b.leftOperand) &&
-                isPureBoolExpr(b.rightOperand)) ||
-            (const {'==', '!=', '<', '<=', '>', '>='}.contains(b.operator.lexeme) &&
-                isPureValueExpr(b.leftOperand) &&
-                isPureValueExpr(b.rightOperand)),
-      ConditionalExpression c =>
-        isPureBoolExpr(c.condition) && isPureBoolExpr(c.thenExpression) && isPureBoolExpr(c.elseExpression),
-      MethodInvocation m => isPureEmitterCall(m, boolOnly: true),
-      _ => false,
-    };
-  };
-
-  bool sameExpr(Expression a, Expression b) => unwrap(a).toSource() == unwrap(b).toSource();
-
-  bool atomsOpposite(Expression rawA, Expression rawB) {
-    final a = unwrap(rawA);
-    final b = unwrap(rawB);
-    if (a is PrefixExpression && a.operator.lexeme == '!' && sameExpr(a.operand, b) && isPureBoolExpr(b)) return true;
-    if (b is PrefixExpression && b.operator.lexeme == '!' && sameExpr(b.operand, a) && isPureBoolExpr(a)) return true;
-    return false;
-  }
-
-  void collectBinary(Expression e, String op, List<Expression> out) {
-    final u = unwrap(e);
-    if (u is BinaryExpression && u.operator.lexeme == op) {
-      collectBinary(u.leftOperand, op, out);
-      collectBinary(u.rightOperand, op, out);
-    } else {
-      out.add(u);
+    if (e is! BinaryExpression) return null;
+    var op = e.operator.lexeme;
+    if (op != '<' && op != '<=' && op != '>' && op != '>=') return null;
+    final leftRecv = widthReceiverOf(e.leftOperand);
+    if (leftRecv != null) {
+      final thr = resolveThreshold(unwrap(e.rightOperand).toSource());
+      if (thr != null) return (receiver: leftRecv, op: op, thr: thr);
     }
-  }
-
-  bool isWidthExpr(String src) =>
-      src == 'width' || src == 'context.w' || src == 'MediaQuery.sizeOf(context).width';
-
-  ({double lo, bool loIncl, double hi, bool hiIncl})? parseWidthInterval(List<Expression> conjuncts) {
-    var lo = double.negativeInfinity;
-    var loIncl = false;
-    var hi = double.infinity;
-    var hiIncl = false;
-    var any = false;
-    for (final rawPart in conjuncts) {
-      final part = unwrap(rawPart);
-      if (part is! BinaryExpression) continue;
-      var op = part.operator.lexeme;
-      if (op != '<' && op != '<=' && op != '>' && op != '>=') continue;
-      final leftSrc = unwrap(part.leftOperand).toSource();
-      final rightSrc = unwrap(part.rightOperand).toSource();
-      double? thr;
-      if (isWidthExpr(leftSrc)) {
-        thr = resolveThreshold(rightSrc);
-      } else if (isWidthExpr(rightSrc)) {
-        thr = resolveThreshold(leftSrc);
-        op = switch (op) {
+    final rightRecv = widthReceiverOf(e.rightOperand);
+    if (rightRecv != null) {
+      final thr = resolveThreshold(unwrap(e.leftOperand).toSource());
+      if (thr != null) {
+        final flipped = switch (op) {
           '<' => '>',
           '<=' => '>=',
           '>' => '<',
           '>=' => '<=',
           _ => op,
         };
-      }
-      if (thr == null) continue;
-      any = true;
-      switch (op) {
-        case '>=':
-          if (thr > lo) {
-            lo = thr;
-            loIncl = true;
-          }
-        case '>':
-          if (thr > lo || (thr == lo && loIncl)) {
-            lo = thr;
-            loIncl = false;
-          }
-        case '<=':
-          if (thr < hi) {
-            hi = thr;
-            hiIncl = true;
-          }
-        case '<':
-          if (thr < hi || (thr == hi && hiIncl)) {
-            hi = thr;
-            hiIncl = false;
-          }
+        return (receiver: rightRecv, op: flipped, thr: thr);
       }
     }
-    return any ? (lo: lo, loIncl: loIncl, hi: hi, hiIncl: hiIncl) : null;
+    return null;
   }
 
-  bool intervalsDisjoint(
-    ({double lo, bool loIncl, double hi, bool hiIncl}) a,
-    ({double lo, bool loIncl, double hi, bool hiIncl}) b,
-  ) {
-    if (a.lo > a.hi || (a.lo == a.hi && (!a.loIncl || !a.hiIncl))) return true;
-    if (b.lo > b.hi || (b.lo == b.hi && (!b.loIncl || !b.hiIncl))) return true;
-    if (a.hi < b.lo || (a.hi == b.lo && (!a.hiIncl || !b.loIncl))) return true;
-    if (b.hi < a.lo || (b.hi == a.lo && (!b.hiIncl || !a.loIncl))) return true;
-    return false;
+  bool isLoopIntOperand(Expression raw) {
+    final e = unwrap(raw);
+    if (e is IntegerLiteral) return true;
+    if (e is PrefixExpression && e.operator.lexeme == '-' && unwrap(e.operand) is IntegerLiteral) return true;
+    return e is SimpleIdentifier && loopVarRx.hasMatch(e.name);
   }
 
-  bool disjoint(Expression rawX, Expression rawY) {
-    final a = unwrap(rawX);
-    final b = unwrap(rawY);
-    if (atomsOpposite(a, b)) return true;
+  bool isLoopIntCmp(BinaryExpression b) {
+    final op = b.operator.lexeme;
+    if (op != '==' && op != '!=' && op != '<' && op != '<=' && op != '>' && op != '>=') return false;
+    if (!isLoopIntOperand(b.leftOperand) || !isLoopIntOperand(b.rightOperand)) return false;
+    final l = unwrap(b.leftOperand);
+    final r = unwrap(b.rightOperand);
+    return (l is SimpleIdentifier && loopVarRx.hasMatch(l.name)) ||
+        (r is SimpleIdentifier && loopVarRx.hasMatch(r.name));
+  }
 
-    final aOrs = <Expression>[];
-    collectBinary(a, '||', aOrs);
-    if (aOrs.length > 1) {
-      return aOrs.every((part) => disjoint(part, b));
-    }
-    final bOrs = <Expression>[];
-    collectBinary(b, '||', bOrs);
-    if (bOrs.length > 1) {
-      return bOrs.every((part) => disjoint(a, part));
-    }
+  bool isPureBoolExpr(Expression raw) {
+    final e = unwrap(raw);
+    return switch (e) {
+      BooleanLiteral _ || SimpleIdentifier _ => true,
+      PrefixedIdentifier p => p.toSource() == 'context.isDark',
+      MethodInvocation m =>
+        !m.isCascaded &&
+            m.target != null &&
+            unwrap(m.target!).toSource() == 'context' &&
+            m.methodName.name == 'isOn' &&
+            m.argumentList.arguments.length == 1 &&
+            m.argumentList.arguments.single is SimpleStringLiteral,
+      PrefixExpression p => p.operator.lexeme == '!' && isPureBoolExpr(p.operand),
+      BinaryExpression b =>
+        ((b.operator.lexeme == '&&' || b.operator.lexeme == '||') &&
+                isPureBoolExpr(b.leftOperand) &&
+                isPureBoolExpr(b.rightOperand)) ||
+            parseWidthCmp(b) != null ||
+            isLoopIntCmp(b),
+      ConditionalExpression c =>
+        isPureBoolExpr(c.condition) && isPureBoolExpr(c.thenExpression) && isPureBoolExpr(c.elseExpression),
+      _ => false,
+    };
+  }
 
-    final aAnds = <Expression>[];
-    collectBinary(a, '&&', aAnds);
-    final bAnds = <Expression>[];
-    collectBinary(b, '&&', bAnds);
-    for (final ac in aAnds) {
-      for (final bc in bAnds) {
-        if (atomsOpposite(ac, bc)) return true;
+  const maxDnfClauses = 16;
+
+  // Bounded DNF expansion (`||` of `&&` clauses) with De Morgan normalization
+  // so nested `(a || b)` inside `&&` and `!(a || b)` are handled uniformly.
+  List<List<({bool neg, Expression atom})>>? toDnf(Expression raw, {required bool neg}) {
+    final e = unwrap(raw);
+    if (e is PrefixExpression && e.operator.lexeme == '!') {
+      return toDnf(e.operand, neg: !neg);
+    }
+    if (e is BooleanLiteral) {
+      final truth = neg ? !e.value : e.value;
+      return truth ? [const []] : const [];
+    }
+    if (e is BinaryExpression && (e.operator.lexeme == '||' || e.operator.lexeme == '&&')) {
+      final op = e.operator.lexeme;
+      final isOr = (!neg && op == '||') || (neg && op == '&&');
+      final left = toDnf(e.leftOperand, neg: neg);
+      if (left == null) return null;
+      final right = toDnf(e.rightOperand, neg: neg);
+      if (right == null) return null;
+      if (isOr) {
+        if (left.length + right.length > maxDnfClauses) return null;
+        return [...left, ...right];
+      }
+      if (left.isEmpty || right.isEmpty) return const [];
+      if (left.length * right.length > maxDnfClauses) return null;
+      final out = <List<({bool neg, Expression atom})>>[];
+      for (final lc in left) {
+        for (final rc in right) {
+          out.add([...lc, ...rc]);
+        }
+      }
+      return out;
+    }
+    return [
+      [(neg: neg, atom: e)],
+    ];
+  }
+
+  bool conjUnsatisfiable(List<({bool neg, Expression atom})> lits) {
+    final posSources = <String>{};
+    final negSources = <String>{};
+    // Track width intervals independently per canonical width receiver so
+    // `width >= 501` and `context.w < 501` are NEVER assumed to refer to the
+    // same value!
+    final boundsByRecv = <String, ({double lo, bool loIncl, double hi, bool hiIncl})>{};
+    for (final lit in lits) {
+      final src = lit.atom.toSource();
+      if (lit.neg) {
+        if (posSources.contains(src)) return true;
+        negSources.add(src);
+      } else {
+        if (negSources.contains(src)) return true;
+        posSources.add(src);
+      }
+      if (parseWidthCmp(lit.atom) case final wc?) {
+        final effOp = lit.neg
+            ? switch (wc.op) {
+                '<' => '>=',
+                '<=' => '>',
+                '>' => '<=',
+                '>=' => '<',
+                _ => wc.op,
+              }
+            : wc.op;
+        final prev =
+            boundsByRecv[wc.receiver] ??
+            (lo: double.negativeInfinity, loIncl: false, hi: double.infinity, hiIncl: false);
+        var lo = prev.lo;
+        var loIncl = prev.loIncl;
+        var hi = prev.hi;
+        var hiIncl = prev.hiIncl;
+        switch (effOp) {
+          case '>=':
+            if (wc.thr > lo) {
+              lo = wc.thr;
+              loIncl = true;
+            }
+          case '>':
+            if (wc.thr > lo || (wc.thr == lo && loIncl)) {
+              lo = wc.thr;
+              loIncl = false;
+            }
+          case '<=':
+            if (wc.thr < hi) {
+              hi = wc.thr;
+              hiIncl = true;
+            }
+          case '<':
+            if (wc.thr < hi || (wc.thr == hi && hiIncl)) {
+              hi = wc.thr;
+              hiIncl = false;
+            }
+        }
+        if (lo > hi || (lo == hi && (!loIncl || !hiIncl))) return true;
+        boundsByRecv[wc.receiver] = (lo: lo, loIncl: loIncl, hi: hi, hiIncl: hiIncl);
       }
     }
-    final ia = parseWidthInterval(aAnds);
-    final ib = parseWidthInterval(bAnds);
-    if (ia != null && ib != null && intervalsDisjoint(ia, ib)) return true;
     return false;
   }
 
@@ -357,7 +344,15 @@ bool dartBoolExprsDisjoint(
   final exprB = parseBoolExpr(rawB);
   if (exprA == null || exprB == null) return false;
   if (!isPureBoolExpr(exprA) || !isPureBoolExpr(exprB)) return false;
-  return disjoint(exprA, exprB);
+  final dnfA = toDnf(exprA, neg: false);
+  final dnfB = toDnf(exprB, neg: false);
+  if (dnfA == null || dnfB == null) return false;
+  for (final ca in dnfA) {
+    for (final cb in dnfB) {
+      if (!conjUnsatisfiable([...ca, ...cb])) return false;
+    }
+  }
+  return true;
 }
 
 /// Scope-aware alpha-renaming of free references to [oldId] into [newId] inside
@@ -793,7 +788,9 @@ final class _UnitFreeRefFinder extends RecursiveAstVisitor<void> {
     }
   }
 
-  final Map<String, Set<String>> _typeMembers = {};
+  final Map<String, Set<String>> _typeOwnMembers = {};
+  final Map<String, Set<String>> _typeStaticMembers = {};
+  final Map<String, Set<String>> _typeInstanceMembers = {};
   final Map<String, List<String>> _typeSupers = {};
 
   void _visitMetadata(NodeList<Annotation> metadata) {
@@ -803,30 +800,83 @@ final class _UnitFreeRefFinder extends RecursiveAstVisitor<void> {
     }
   }
 
-  Set<String> _collectClassMemberNames(ClassBody body) {
-    final out = <String>{};
+  void _visitTypeParams(TypeParameterList? tpl, Set<String> outScope) {
+    if (tpl == null) return;
+    for (final p in tpl.typeParameters) {
+      _visitMetadata(p.metadata);
+      if (found) return;
+      outScope.add(p.name.lexeme);
+    }
+  }
+
+  void _visitFormalParams(FormalParameterList? pl, Set<String> outScope) {
+    if (pl == null) return;
+    for (final p in pl.parameters) {
+      _visitMetadata(p.metadata);
+      if (found) return;
+      p.defaultClause?.accept(this);
+      if (found) return;
+      if (p.name case final tok?) outScope.add(tok.lexeme);
+    }
+  }
+
+  ({Set<String> all, Set<String> statics, Set<String> instance}) _collectClassMemberNames(ClassBody body) {
+    final all = <String>{};
+    final statics = <String>{};
+    final instance = <String>{};
     if (body case final BlockClassBody b) {
       for (final m in b.members) {
         switch (m) {
           case FieldDeclaration f:
             for (final v in f.fields.variables) {
-              out.add(v.name.lexeme);
+              all.add(v.name.lexeme);
+              if (f.isStatic) {
+                statics.add(v.name.lexeme);
+              } else {
+                instance.add(v.name.lexeme);
+              }
             }
           case MethodDeclaration md:
-            out.add(md.name.lexeme);
+            all.add(md.name.lexeme);
+            if (md.isStatic) {
+              statics.add(md.name.lexeme);
+            } else {
+              instance.add(md.name.lexeme);
+            }
           default:
             break;
         }
       }
     }
-    return out;
+    return (all: all, statics: statics, instance: instance);
   }
 
-  void _addInheritedMembers(String typeName, Set<String> into, Set<String> seen) {
+  void _addInheritedInstanceMembers(String typeName, Set<String> into, Set<String> seen) {
     if (!seen.add(typeName)) return;
-    if (_typeMembers[typeName] case final own?) into.addAll(own);
+    if (_typeInstanceMembers[typeName] case final inst?) into.addAll(inst);
     for (final sup in _typeSupers[typeName] ?? const <String>[]) {
-      _addInheritedMembers(sup, into, seen);
+      _addInheritedInstanceMembers(sup, into, seen);
+    }
+  }
+
+  void _addTypeScopeMembers(String typeName, Set<String> into) {
+    if (_typeOwnMembers[typeName] case final own?) into.addAll(own);
+    final seen = <String>{typeName};
+    for (final sup in _typeSupers[typeName] ?? const <String>[]) {
+      _addInheritedInstanceMembers(sup, into, seen);
+    }
+  }
+
+  bool _isStaticClassMember(ClassMember m) => switch (m) {
+    FieldDeclaration f => f.isStatic,
+    MethodDeclaration md => md.isStatic,
+    _ => false,
+  };
+
+  void _visitClassMembers(List<ClassMember> members, Set<String> instanceScope, Set<String> staticScope) {
+    for (final m in members) {
+      if (found) return;
+      _withScope(_isStaticClassMember(m) ? staticScope : instanceScope, () => m.accept(this));
     }
   }
 
@@ -843,33 +893,41 @@ final class _UnitFreeRefFinder extends RecursiveAstVisitor<void> {
         case ClassDeclaration c:
           final name = c.namePart.typeName.lexeme;
           top.add(name);
-          _typeMembers[name] = _collectClassMemberNames(c.body);
+          final mem = _collectClassMemberNames(c.body);
+          _typeOwnMembers[name] = mem.all;
+          _typeStaticMembers[name] = mem.statics;
+          _typeInstanceMembers[name] = mem.instance;
           final supers = <String>[];
-          if (c.extendsClause case final ext?) supers.add(ext.superclass.name.lexeme);
+          if (c.extendsClause case final ext? when ext.superclass.importPrefix == null) {
+            supers.add(ext.superclass.name.lexeme);
+          }
           if (c.withClause case final w?) {
             for (final t in w.mixinTypes) {
-              supers.add(t.name.lexeme);
+              if (t.importPrefix == null) supers.add(t.name.lexeme);
             }
           }
           if (c.implementsClause case final imp?) {
             for (final t in imp.interfaces) {
-              supers.add(t.name.lexeme);
+              if (t.importPrefix == null) supers.add(t.name.lexeme);
             }
           }
           _typeSupers[name] = supers;
         case MixinDeclaration m:
           final name = m.name.lexeme;
           top.add(name);
-          _typeMembers[name] = _collectClassMemberNames(m.body);
+          final mem = _collectClassMemberNames(m.body);
+          _typeOwnMembers[name] = mem.all;
+          _typeStaticMembers[name] = mem.statics;
+          _typeInstanceMembers[name] = mem.instance;
           final supers = <String>[];
           if (m.onClause case final on?) {
             for (final t in on.superclassConstraints) {
-              supers.add(t.name.lexeme);
+              if (t.importPrefix == null) supers.add(t.name.lexeme);
             }
           }
           if (m.implementsClause case final imp?) {
             for (final t in imp.interfaces) {
-              supers.add(t.name.lexeme);
+              if (t.importPrefix == null) supers.add(t.name.lexeme);
             }
           }
           _typeSupers[name] = supers;
@@ -908,23 +966,17 @@ final class _UnitFreeRefFinder extends RecursiveAstVisitor<void> {
     if (found) return;
     _visitMetadata(node.metadata);
     if (found) return;
-    final classScope = <String>{};
-    if (node.namePart.typeParameters case final tp?) {
-      for (final p in tp.typeParameters) {
-        classScope.add(p.name.lexeme);
-      }
-    }
-    _addInheritedMembers(node.namePart.typeName.lexeme, classScope, <String>{});
+    final name = node.namePart.typeName.lexeme;
+    final staticScope = <String>{...?_typeStaticMembers[name]};
+    final instanceScope = <String>{};
+    _visitTypeParams(node.namePart.typeParameters, instanceScope);
+    if (found) return;
+    _addTypeScopeMembers(name, instanceScope);
     final members = switch (node.body) {
       final BlockClassBody b => b.members,
       _ => const <ClassMember>[],
     };
-    _withScope(classScope, () {
-      for (final m in members) {
-        if (found) return;
-        m.accept(this);
-      }
-    });
+    _visitClassMembers(members, instanceScope, staticScope);
   }
 
   @override
@@ -932,23 +984,17 @@ final class _UnitFreeRefFinder extends RecursiveAstVisitor<void> {
     if (found) return;
     _visitMetadata(node.metadata);
     if (found) return;
-    final scope = <String>{};
-    if (node.typeParameters case final tp?) {
-      for (final p in tp.typeParameters) {
-        scope.add(p.name.lexeme);
-      }
-    }
-    _addInheritedMembers(node.name.lexeme, scope, <String>{});
+    final name = node.name.lexeme;
+    final staticScope = <String>{...?_typeStaticMembers[name]};
+    final instanceScope = <String>{};
+    _visitTypeParams(node.typeParameters, instanceScope);
+    if (found) return;
+    _addTypeScopeMembers(name, instanceScope);
     final members = switch (node.body) {
       final BlockClassBody b => b.members,
       _ => const <ClassMember>[],
     };
-    _withScope(scope, () {
-      for (final m in members) {
-        if (found) return;
-        m.accept(this);
-      }
-    });
+    _visitClassMembers(members, instanceScope, staticScope);
   }
 
   @override
@@ -956,45 +1002,48 @@ final class _UnitFreeRefFinder extends RecursiveAstVisitor<void> {
     if (found) return;
     _visitMetadata(node.metadata);
     if (found) return;
-    final scope = <String>{};
-    if (node.namePart.typeParameters case final tp?) {
-      for (final p in tp.typeParameters) {
-        scope.add(p.name.lexeme);
+    final staticScope = <String>{};
+    final instanceScope = <String>{};
+    _visitTypeParams(node.namePart.typeParameters, instanceScope);
+    if (found) return;
+    if (node.withClause case final w?) {
+      for (final t in w.mixinTypes) {
+        if (t.importPrefix == null) _addInheritedInstanceMembers(t.name.lexeme, instanceScope, <String>{});
       }
     }
     if (node.implementsClause case final imp?) {
       for (final t in imp.interfaces) {
-        _addInheritedMembers(t.name.lexeme, scope, <String>{});
+        if (t.importPrefix == null) _addInheritedInstanceMembers(t.name.lexeme, instanceScope, <String>{});
       }
     }
     if (node.body case final BlockEnumBody b) {
       for (final c in b.constants) {
-        scope.add(c.name.lexeme);
+        staticScope.add(c.name.lexeme);
+        instanceScope.add(c.name.lexeme);
       }
       for (final m in b.members) {
         switch (m) {
           case FieldDeclaration f:
             for (final v in f.fields.variables) {
-              scope.add(v.name.lexeme);
+              instanceScope.add(v.name.lexeme);
+              if (f.isStatic) staticScope.add(v.name.lexeme);
             }
           case MethodDeclaration md:
-            scope.add(md.name.lexeme);
+            instanceScope.add(md.name.lexeme);
+            if (md.isStatic) staticScope.add(md.name.lexeme);
           default:
             break;
         }
       }
-      _withScope(scope, () {
+      _withScope(staticScope, () {
         for (final c in b.constants) {
           if (found) return;
           _visitMetadata(c.metadata);
           if (found) return;
           c.arguments?.argumentList.accept(this);
         }
-        for (final m in b.members) {
-          if (found) return;
-          m.accept(this);
-        }
       });
+      _visitClassMembers(b.members, instanceScope, staticScope);
     }
   }
 
@@ -1003,23 +1052,19 @@ final class _UnitFreeRefFinder extends RecursiveAstVisitor<void> {
     if (found) return;
     _visitMetadata(node.metadata);
     if (found) return;
-    final scope = <String>{};
-    if (node.typeParameters case final tp?) {
-      for (final p in tp.typeParameters) {
-        scope.add(p.name.lexeme);
-      }
+    final mem = _collectClassMemberNames(node.body);
+    final staticScope = <String>{...mem.statics};
+    final instanceScope = <String>{...mem.all};
+    _visitTypeParams(node.typeParameters, instanceScope);
+    if (found) return;
+    if (node.onClause?.extendedType case final NamedType nt when nt.importPrefix == null) {
+      _addInheritedInstanceMembers(nt.name.lexeme, instanceScope, <String>{});
     }
-    scope.addAll(_collectClassMemberNames(node.body));
     final members = switch (node.body) {
       final BlockClassBody b => b.members,
       _ => const <ClassMember>[],
     };
-    _withScope(scope, () {
-      for (final m in members) {
-        if (found) return;
-        m.accept(this);
-      }
-    });
+    _visitClassMembers(members, instanceScope, staticScope);
   }
 
   @override
@@ -1046,11 +1091,8 @@ final class _UnitFreeRefFinder extends RecursiveAstVisitor<void> {
     _visitMetadata(node.metadata);
     if (found) return;
     final paramNames = <String>{};
-    for (final p in node.parameters.parameters) {
-      p.defaultClause?.accept(this);
-      if (found) return;
-      if (p.name case final tok?) paramNames.add(tok.lexeme);
-    }
+    _visitFormalParams(node.parameters, paramNames);
+    if (found) return;
     _withScope(paramNames, () {
       for (final init in node.initializers) {
         if (found) return;
@@ -1071,18 +1113,10 @@ final class _UnitFreeRefFinder extends RecursiveAstVisitor<void> {
     _visitMetadata(node.metadata);
     if (found) return;
     final scope = <String>{};
-    if (node.typeParameters case final tp?) {
-      for (final p in tp.typeParameters) {
-        scope.add(p.name.lexeme);
-      }
-    }
-    if (node.parameters case final pl?) {
-      for (final p in pl.parameters) {
-        p.defaultClause?.accept(this);
-        if (found) return;
-        if (p.name case final tok?) scope.add(tok.lexeme);
-      }
-    }
+    _visitTypeParams(node.typeParameters, scope);
+    if (found) return;
+    _visitFormalParams(node.parameters, scope);
+    if (found) return;
     _withScope(scope, () => node.body.accept(this));
   }
 
@@ -1098,18 +1132,10 @@ final class _UnitFreeRefFinder extends RecursiveAstVisitor<void> {
   void visitFunctionExpression(FunctionExpression node) {
     if (found) return;
     final scope = <String>{};
-    if (node.typeParameters case final tp?) {
-      for (final p in tp.typeParameters) {
-        scope.add(p.name.lexeme);
-      }
-    }
-    if (node.parameters case final pl?) {
-      for (final p in pl.parameters) {
-        p.defaultClause?.accept(this);
-        if (found) return;
-        if (p.name case final tok?) scope.add(tok.lexeme);
-      }
-    }
+    _visitTypeParams(node.typeParameters, scope);
+    if (found) return;
+    _visitFormalParams(node.parameters, scope);
+    if (found) return;
     _withScope(scope, () => node.body.accept(this));
   }
 

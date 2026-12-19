@@ -341,7 +341,7 @@ extension _PureStates on Emitter {
         case Pick p:
           return Pick([for (final (w, v) in p.runs) (w, distributeSelStateMaps(v))], p.tokens);
         case Cond c:
-          return Cond(c.test, distributeSelStateMaps(c.item));
+          return c.withItem(distributeSelStateMaps(c.item));
         case ForX f:
           return f.withParts(f.data == null ? null : distributeSelStateMaps(f.data!), distributeSelStateMaps(f.body));
         case RecordX r:
@@ -894,7 +894,7 @@ extension _PureStates on Emitter {
               return memo[p] = changed ? Pick(runs, p.tokens) : p;
             case Cond c:
               final ni = visit(c.item);
-              return memo[c] = identical(ni, c.item) ? c : Cond(c.test, ni);
+              return memo[c] = identical(ni, c.item) ? c : c.withItem(ni);
             case ForX f:
               final nd = f.data == null ? null : visit(f.data!);
               final curB = f.countExpr != null ? f.binder : (f.count != null ? 'i' : f.binder);
@@ -1104,7 +1104,7 @@ extension _PureStates on Emitter {
               return changed ? Pick(runs, p.tokens) : p;
             case Cond c:
               final ni = visit(c.item, active);
-              return identical(ni, c.item) ? c : Cond(c.test, ni);
+              return identical(ni, c.item) ? c : c.withItem(ni);
             case ForX f:
               final nd = f.data == null ? null : visit(f.data!, active);
               final curB = f.countExpr != null ? f.binder : (f.count != null ? 'i' : f.binder);
@@ -1286,21 +1286,31 @@ extension _PureStates on Emitter {
           return out;
         }
 
-        ForX pushCondIntoForX(String test, Set<String> testOwners, ForX fx) {
+        ForX pushCondIntoForX(String test, Set<String> testOwners, ForX fx, List<(Object, int)> tags) {
           final owners = forXWritesOwners[fx];
           X nextBody;
           if (fx.body case final ForX innerFx
               when (forXWritesOwners[innerFx] ?? const <String>{}).any(testOwners.contains)) {
-            nextBody = pushCondIntoForX(test, testOwners, innerFx);
+            nextBody = pushCondIntoForX(test, testOwners, innerFx, tags);
           } else if (fx.body case final Cond innerC) {
-            nextBody = Cond(Emitter._andBool(test, innerC.test), innerC.item);
+            nextBody = Cond(
+              Emitter._andBool(test, innerC.test),
+              innerC.item,
+              disjointTags: Cond.mergeTags(tags, innerC.disjointTags),
+            );
           } else if (fx.body case final ListX innerL) {
             nextBody = ListX([
               for (final it in innerL.items)
-                it is Cond ? Cond(Emitter._andBool(test, it.test), it.item) : Cond(test, it),
+                it is Cond
+                    ? Cond(
+                        Emitter._andBool(test, it.test),
+                        it.item,
+                        disjointTags: Cond.mergeTags(tags, it.disjointTags),
+                      )
+                    : Cond(test, it, disjointTags: tags),
             ]);
           } else {
-            nextBody = Cond(test, fx.body);
+            nextBody = Cond(test, fx.body, disjointTags: tags);
           }
           final rebuilt = fx.withParts(fx.data, nextBody);
           if (owners != null) forXWritesOwners[rebuilt] = owners;
@@ -1411,16 +1421,21 @@ extension _PureStates on Emitter {
                 final tOwners = condTestOwners(c.test);
                 if (tOwners.any(allLoopWrittenOwners.contains)) {
                   if (nextItem is ForX && (forXWritesOwners[nextItem] ?? const <String>{}).any(tOwners.contains)) {
-                    return memo[c] = pushCondIntoForX(c.test, tOwners, nextItem);
+                    return memo[c] = pushCondIntoForX(c.test, tOwners, nextItem, c.disjointTags);
                   }
                   if (nextItem is Cond &&
                       nextItem.item is ForX &&
                       (forXWritesOwners[nextItem.item as ForX] ?? const <String>{}).any(tOwners.contains)) {
                     final combined = Emitter._andBool(c.test, nextItem.test);
-                    return memo[c] = pushCondIntoForX(combined, tOwners, nextItem.item as ForX);
+                    return memo[c] = pushCondIntoForX(
+                      combined,
+                      tOwners,
+                      nextItem.item as ForX,
+                      Cond.mergeTags(c.disjointTags, nextItem.disjointTags),
+                    );
                   }
                 }
-                return memo[c] = identical(nextItem, c.item) ? c : Cond(c.test, nextItem);
+                return memo[c] = identical(nextItem, c.item) ? c : c.withItem(nextItem);
               case ForX f:
                 final nd = f.data == null ? null : visit(f.data!);
                 final nb = visit(f.body);
@@ -2496,7 +2511,7 @@ extension _PureStates on Emitter {
                     Fn fn => Fn(fn.params, swapFx(fn.body)),
                     Then t => Then(swapFx(t.target), t.suffix),
                     Pick p => Pick([for (final (bp, v) in p.runs) (bp, swapFx(v))], p.tokens),
-                    Cond cd => Cond(cd.test, swapFx(cd.item)),
+                    Cond cd => cd.withItem(swapFx(cd.item)),
                     ForX f2 => f2.withParts(f2.data == null ? null : swapFx(f2.data!), swapFx(f2.body)),
                     RecordX r => RecordX([for (final (k, v) in r.fields) (k, swapFx(v))]),
                     _ => x,
@@ -5170,7 +5185,7 @@ extension _PureStates on Emitter {
 
             final newTest = simplifyTest(replaced);
             if (newTest == 'false') {
-              return (node: Cond('false', c.item), deps: const {}, timing: null);
+              return (node: c.withParts('false', c.item), deps: const {}, timing: null);
             }
             final itemRes = walk(c.item, curOwner, ownerMotion);
             var item = itemRes.node;
@@ -5181,7 +5196,7 @@ extension _PureStates on Emitter {
               // Wrap popover content (inside Positioned/FixedLayer/Cond if needed) in TapRegion + Escape shortcut.
               X wrapPop(X target) {
                 if (target is Cond) {
-                  return Cond(target.test, wrapPop(target.item));
+                  return target.withItem(wrapPop(target.item));
                 }
                 if (target is Pick) {
                   return Pick([for (final (bp, v) in target.runs) (bp, wrapPop(v))], target.tokens);
@@ -5234,7 +5249,7 @@ extension _PureStates on Emitter {
 
               item = wrapPop(item);
             }
-            return (node: Cond(newTest, item), deps: deps, timing: null);
+            return (node: c.withParts(newTest, item), deps: deps, timing: null);
 
           case ForX f:
             final deps = <String>{};
@@ -7315,7 +7330,7 @@ extension _PureStates on Emitter {
             return Pick([for (final (bp, v) in p.runs) (bp, rewrite(v))], p.tokens);
           case Cond c:
             final nextTest = c.test.replaceAll("context.isOn(${str(matchKey)})", condCode);
-            return Cond(nextTest, rewrite(c.item));
+            return c.withParts(nextTest, rewrite(c.item));
           case ForX f:
             return f.withParts(f.data == null ? null : rewrite(f.data!), rewrite(f.body));
           case RecordX r:
@@ -7383,7 +7398,7 @@ extension _PureStates on Emitter {
         Fn f => Fn(f.params, rewriteRootStateToScope(f.body)),
         Then t => Then(rewriteRootStateToScope(t.target), t.suffix),
         Pick p => Pick([for (final (bp, v) in p.runs) (bp, rewriteRootStateToScope(v))], p.tokens),
-        Cond c => Cond(fix(c.test), rewriteRootStateToScope(c.item)),
+        Cond c => c.withParts(fix(c.test), rewriteRootStateToScope(c.item)),
         ForX f => f.withParts(
           f.data == null ? null : rewriteRootStateToScope(f.data!),
           rewriteRootStateToScope(f.body),
@@ -7656,7 +7671,7 @@ extension _PureStates on Emitter {
           case Pick p:
             return Pick([for (final (bp, v) in p.runs) (bp, replaceKf(v))], p.tokens);
           case Cond c:
-            return Cond(c.test, replaceKf(c.item));
+            return c.withItem(replaceKf(c.item));
           case ForX f:
             return f.withParts(f.data == null ? null : replaceKf(f.data!), replaceKf(f.body));
           case RecordX r:
@@ -7887,7 +7902,7 @@ extension _PureStates on Emitter {
         case Pick p:
           return Pick([for (final (bp, v) in p.runs) (bp, rec(v))], p.tokens);
         case Cond c:
-          return Cond(c.test, rec(c.item));
+          return c.withItem(rec(c.item));
         case ForX f:
           return f.withParts(f.data == null ? null : rec(f.data!), rec(f.body));
         case RecordX r:
