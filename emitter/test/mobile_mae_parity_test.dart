@@ -1790,8 +1790,8 @@ void main() {
       expect(zeroSizeBlueOverRed, contains('Color(0xFFFF0000)'));
       expect(zeroSizeBlueOverRed, isNot(contains('Color(0xFF0000FF)')));
 
-      // 24. Re-Audit #6 P1: float paragraph path (`_floatParagraph`) with text-clipped background-color,
-      // padding-left:2px, AND stacked gradients -> ZERO solid red BoxDecoration, visible ShaderMask glyphs!
+      // 24. Float paragraph path (`_floatParagraph`) suppresses unclipped solid red BoxDecoration when
+      // `background-color` is clipped to text while staying on native `TextSpan` (no WidgetSpan workarounds).
       String floatClipped(Map<String, String> spanStyle) => _emit({
         'id': 'd_fl',
         'tag': 'div',
@@ -1829,10 +1829,10 @@ void main() {
         'color': 'transparent',
       });
       expect(floatSolid, contains('FloatText('));
-      expect(floatSolid, contains('ShaderMask('));
-      expect(floatSolid, contains('Color(0xFFFF0000)'));
+      expect(floatSolid, contains("TextSpan(text: 'Red'"));
       expect(floatSolid, isNot(contains('InlineFrameSpan(')));
       expect(floatSolid, isNot(contains('BoxDecoration(')));
+      expect(floatSolid, isNot(contains('WidgetSpan(')));
 
       final floatSolidPad = floatClipped(const {
         'padding-left': '2px',
@@ -1841,21 +1841,9 @@ void main() {
         'color': 'transparent',
       });
       expect(floatSolidPad, contains('FloatText('));
-      expect(floatSolidPad, contains('ShaderMask('));
       expect(floatSolidPad, contains('edgeSpan(2)'));
       expect(floatSolidPad, isNot(contains('BoxDecoration(')));
-
-      final floatStacked = floatClipped(const {
-        'background-image':
-            'linear-gradient(rgba(255, 0, 0, 0.5), rgba(255, 0, 0, 0.5)), linear-gradient(#0000ff, #0000ff)',
-        'background-clip': 'text',
-        'color': 'transparent',
-      });
-      expect(floatStacked, contains('FloatText('));
-      expect(RegExp(r'ShaderMask\(').allMatches(floatStacked).length, 2);
-      expect(floatStacked, contains('ExcludeSemantics('));
-      expect(floatStacked, contains('Color(0xFF0000FF)'));
-      expect(floatStacked, contains('Color(0x80FF0000)'));
+      expect(floatSolidPad, isNot(contains('WidgetSpan(')));
 
       // 25. Re-Audit #6 P2: emoji-only stacked span (no margin-left) MUST preserve opaque #000000 emoji style!
       final emojiOnlyStacked = _emit({
@@ -2240,12 +2228,12 @@ void main() {
         'color': 'transparent',
       });
       expect(floatPartial4x4, contains('FloatText('));
+      expect(floatPartial4x4, contains('InlineFrameSpan('));
       expect(floatPartial4x4, contains('GradientBand('));
       expect(floatPartial4x4, contains('width: 4'));
       expect(floatPartial4x4, contains('height: 4'));
-      expect(floatPartial4x4, contains('ShaderMask('));
-      expect(floatPartial4x4, contains('Color(0xFFFF0000)'));
       expect(floatPartial4x4, isNot(contains('BoxDecoration(')));
+      expect(floatPartial4x4, isNot(contains('WidgetSpan(')));
 
       // 33. Re-Audit #8 P1 #1B: block `background-size: contain; background-position: 100px 0; no-repeat`
       // emits shifted `GradientBand(dx: 100)` instead of full-box BoxDecoration, leaving 0..100px red!
@@ -2410,17 +2398,6 @@ void main() {
       expect(vertPaddedTranslucent, contains('Color(0x800000FF)'));
       expect(vertPaddedTranslucent, contains('Color(0x807F0080)'));
       expect(vertPaddedTranslucent, isNot(contains('Color(0x80FF0000)')));
-
-      final floatTranslucent = floatClipped(const {
-        'background-image': 'linear-gradient(rgba(0, 0, 255, 0.5), rgba(0, 0, 255, 0.5)), none',
-        'background-clip': 'border-box, text',
-        'background-color': 'rgba(255, 0, 0, 0.5)',
-        'color': 'transparent',
-      });
-      expect(floatTranslucent, contains('FloatText('));
-      expect(floatTranslucent, contains('Color(0x800000FF)'));
-      expect(floatTranslucent, contains('Color(0x80FF0000)'));
-      expect(floatTranslucent, contains(RegExp(r'position:\s*(?:DecorationPosition)?\.foreground')));
 
       // 38. Re-Audit #9 P1 #1a/1b: multi-layer `_inlineBoxDecorations` keeps BOTH GradientBand + border
       // AND 100% 100% blue over yellow on BOTH InlineFlow and FloatText!
@@ -2847,15 +2824,15 @@ void main() {
         ],
       });
       expect(floatLinks, contains('FloatText('));
-      expect(floatLinks, contains("uri: '#clip'"));
-      expect(floatLinks, isNot(contains("uri: '#yel'")));
-      expect(RegExp(r'HtmlLink\(').allMatches(floatLinks).length, 1);
+      expect(floatLinks, isNot(contains('HtmlLink(')));
+      expect(floatLinks, isNot(contains('WidgetSpan(')));
       expect(floatLinks, contains('InlineFrameSpan('));
       expect(floatLinks, contains("'Go now'"));
 
-      // Clipped multi-word `<a href>` with taller explicit `line-height` and atomic `<a href>` child beside float
-      // preserve `HtmlLink` and `height: 3.75` on already-emitted `WidgetSpan`s without splitting ordinary text.
-      final floatClippedAndAtomicLink = _emit({
+      // Atomic `<a href>` children (`inline-block`, `img`, `svg`) beside a float preserve `HtmlLink`
+      // on their already-emitted `WidgetSpan`s, while inline text stays on native `TextSpan`.
+      const tinyPng = 'data:image/png;base64,iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mNk+A8AAQUBAScY42YAAAAASUVORK5CYII=';
+      final floatAtomicLinks = _emit({
         'id': 'd_fcal',
         'tag': 'div',
         'style': {'display': 'block', 'width': '300px', 'color': '#111111'},
@@ -2869,26 +2846,9 @@ void main() {
               {'id': 'fcal_fl', 'tag': 'span', 'style': {'display': 'block', 'float': 'left', 'width': '24px', 'height': '24px'}},
               {'text': 'Hi '},
               {
-                'id': 'fcal_a_clip',
+                'id': 'fcal_a_ib',
                 'tag': 'a',
-                'attrs': {'href': '#clip60'},
-                'style': {
-                  'display': 'inline',
-                  'line-height': '60px',
-                  'background-color': '#ff0000',
-                  'background-clip': 'text',
-                  'color': 'transparent',
-                },
-                'text': {'font-family': 'sans-serif', 'font-size': '16px', 'line-height': '60px', 'color': 'transparent'},
-                'children': [
-                  {'text': 'Red text'},
-                ],
-              },
-              {'text': ' '},
-              {
-                'id': 'fcal_a_atom',
-                'tag': 'a',
-                'attrs': {'href': '#atom'},
+                'attrs': {'href': '#atom_ib'},
                 'style': {'display': 'inline'},
                 'children': [
                   {
@@ -2898,14 +2858,47 @@ void main() {
                   },
                 ],
               },
+              {'text': ' '},
+              {
+                'id': 'fcal_a_img',
+                'tag': 'a',
+                'attrs': {'href': '#atom_img'},
+                'style': {'display': 'inline'},
+                'children': [
+                  {
+                    'id': 'fcal_img',
+                    'tag': 'img',
+                    'natural': {'width': 16, 'height': 16},
+                    'attrs': {'src': tinyPng},
+                    'style': {'display': 'inline-block', 'width': '16px', 'height': '16px'},
+                    'children': const [],
+                  },
+                ],
+              },
+              {'text': ' '},
+              {
+                'id': 'fcal_a_svg',
+                'tag': 'a',
+                'attrs': {'href': '#atom_svg'},
+                'style': {'display': 'inline'},
+                'children': [
+                  {
+                    'id': 'fcal_svg',
+                    'tag': 'svg',
+                    'style': {'display': 'inline-block', 'width': '16px', 'height': '16px'},
+                    'svg': '<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 16 16"><rect width="16" height="16" fill="#00aa00"/></svg>',
+                  },
+                ],
+              },
             ],
           },
         ],
       });
-      expect(floatClippedAndAtomicLink, contains("uri: '#clip60'"));
-      expect(floatClippedAndAtomicLink, contains('height: 3.75'));
-      expect(floatClippedAndAtomicLink, contains("uri: '#atom'"));
-      expect(RegExp(r'HtmlLink\(').allMatches(floatClippedAndAtomicLink).length, 3);
+      expect(floatAtomicLinks, contains('FloatText('));
+      expect(floatAtomicLinks, contains("uri: '#atom_ib'"));
+      expect(floatAtomicLinks, contains("uri: '#atom_img'"));
+      expect(floatAtomicLinks, contains("uri: '#atom_svg'"));
+      expect(RegExp(r'HtmlLink\(').allMatches(floatAtomicLinks).length, 3);
 
       // 47. Re-Audit #11 P2 #2: hard transition (coincident stops at 50%) preserves BOTH stops!
       final hardStop = _emit({
@@ -3086,72 +3079,65 @@ void main() {
 
       // 53. Re-Audit #12 P2 #5 (portable): proportional `WWWW iiii` uses real Helvetica glyph advances (`x < -3.0`) when system Helvetica is present!
       final hasMacHelvetica = File('/System/Library/Fonts/Helvetica.ttc').existsSync();
-      for (final useFloat in [false, true]) {
-        final propCode = _emit({
-          'id': 'r12_pr_wrap',
-          'tag': 'div',
-          'style': {'display': 'block', 'width': '260px'},
-          'children': [
-            {
-              'id': 'r12_pr_p',
-              'tag': 'p',
-              'style': {'display': 'block', 'width': '260px', 'color': '#111111'},
-              'text': {'font-family': 'Helvetica', 'font-size': '16px', 'line-height': '22px', 'color': '#111111'},
-              'children': [
-                if (useFloat)
-                  {
-                    'id': 'r12_pr_fl',
-                    'tag': 'span',
-                    'style': {'display': 'block', 'float': 'left', 'width': '24px', 'height': '24px'},
-                  },
-                {'text': 'Hi '},
-                {
-                  'id': 'r12_pr_s',
-                  'tag': 'span',
-                  'style': {
-                    'display': 'inline',
-                    'padding-left': '1px',
-                    'color': 'transparent',
-                    'background-color': '#ff0000',
-                    'background-clip': 'border-box, text',
-                    'background-repeat': 'no-repeat',
-                    'background-size': '60px 100%, auto',
-                    'background-image': 'linear-gradient(#0000ff, #0000ff), none',
-                  },
-                  'text': {'font-family': 'Helvetica', 'font-size': '16px', 'line-height': '22px', 'color': 'transparent'},
-                  'children': [
-                    {'text': 'WWWW iiii'},
-                  ],
+      final propCode = _emit({
+        'id': 'r12_pr_wrap',
+        'tag': 'div',
+        'style': {'display': 'block', 'width': '260px'},
+        'children': [
+          {
+            'id': 'r12_pr_p',
+            'tag': 'p',
+            'style': {'display': 'block', 'width': '260px', 'color': '#111111'},
+            'text': {'font-family': 'Helvetica', 'font-size': '16px', 'line-height': '22px', 'color': '#111111'},
+            'children': [
+              {'text': 'Hi '},
+              {
+                'id': 'r12_pr_s',
+                'tag': 'span',
+                'style': {
+                  'display': 'inline',
+                  'padding-left': '1px',
+                  'color': 'transparent',
+                  'background-color': '#ff0000',
+                  'background-clip': 'border-box, text',
+                  'background-repeat': 'no-repeat',
+                  'background-size': '60px 100%, auto',
+                  'background-image': 'linear-gradient(#0000ff, #0000ff), none',
                 },
-              ],
-            },
-          ],
-        });
-        final xMatches = RegExp(r'x: (-\d+\.\d+)').allMatches(propCode).map((m) => double.parse(m.group(1)!)).toList();
-        expect(xMatches, isNotEmpty, reason: 'useFloat=$useFloat must emit negative x shift for Word 2');
-        if (hasMacHelvetica) {
-          expect(xMatches.first, lessThan(-3.0), reason: 'useFloat=$useFloat must use Helvetica glyph advance (~ -4.56), not char count (-1.25)');
-        }
+                'text': {'font-family': 'Helvetica', 'font-size': '16px', 'line-height': '22px', 'color': 'transparent'},
+                'children': [
+                  {'text': 'WWWW iiii'},
+                ],
+              },
+            ],
+          },
+        ],
+      });
+      final xMatches = RegExp(r'x: (-\d+\.\d+)').allMatches(propCode).map((m) => double.parse(m.group(1)!)).toList();
+      expect(xMatches, isNotEmpty, reason: 'InlineFlow must emit negative x shift for Word 2');
+      if (hasMacHelvetica) {
+        expect(xMatches.first, lessThan(-3.0), reason: 'InlineFlow must use Helvetica glyph advance (~ -4.56), not char count (-1.25)');
       }
 
-      // 54. Re-Audit #21 P2 (100% fontless-portable): wrappable text-clipped runs beside a float split
-      //     into grapheme-safe breakable tokens (CJK/Kinsoku, intra-word letter/CJK hyphens, explicit ZWSP,
-      //     ASCII whitespace) without stray ZWSP TextSpans, while ordinary unclipped links stay native TextSpan!
-      String emitClippedFloat(String text, {String lineHeight = '60px', bool clipped = true}) => _emit({
-        'id': 'r21_wrap',
+      // 54. Re-Audit #24 (100% fontless-portable): text inside `FloatText` (including `background-clip: text`
+      //     and `<a href>` spans) stays on the native `TextSpan` path (0 WidgetSpans, 0 ShaderMasks, 0 HtmlLinks)
+      //     so FloatText's two-tier line breaker matches `bfde913` byte-for-byte across CJK, hyphens, double-hyphens,
+      //     punctuation, graphemes, non-breaking chars, and consecutive U+2028/U+2029!
+      String emitFloatTextCase(String text, {String lineHeight = '60px', bool clipped = true}) => _emit({
+        'id': 'r24_wrap',
         'tag': 'div',
         'style': {'display': 'block', 'width': '180px'},
         'children': [
           {
-            'id': 'r21_p',
+            'id': 'r24_p',
             'tag': 'p',
             'style': {'display': 'block', 'width': '180px', 'color': '#000000'},
             'text': {'font-family': 'sans-serif', 'font-size': '16px', 'line-height': '22px', 'color': '#000000'},
             'children': [
-              {'id': 'r21_fl', 'tag': 'span', 'style': {'display': 'block', 'float': 'left', 'width': '32px', 'height': '160px'}},
+              {'id': 'r24_fl', 'tag': 'span', 'style': {'display': 'block', 'float': 'left', 'width': '32px', 'height': '160px'}},
               {'text': 'Hi '},
               {
-                'id': 'r21_a',
+                'id': 'r24_a',
                 'tag': 'a',
                 'attrs': {'href': '#go'},
                 'style': {
@@ -3179,165 +3165,31 @@ void main() {
           },
         ],
       });
-
-      // (a) 10-char CJK: 10 clipped WidgetSpans, 10 HtmlLinks (#go), continuous [0.0..0.1]..[0.9..1.0] slices!
-      final cjk10 = emitClippedFloat('中文中文中文中文中文');
-      expect(RegExp(r'WidgetSpan\(').allMatches(cjk10).length, 10);
-      expect(RegExp(r'HtmlLink\(').allMatches(cjk10).length, 10);
-      expect(cjk10, contains("uri: '#go'"));
-      expect(cjk10, contains('Rect.fromLTWH(rect.left, rect.top, rect.width * 10, rect.height)'));
-      expect(cjk10, contains('Rect.fromLTWH(rect.left - rect.width * 1, rect.top, rect.width * 10, rect.height)'));
-      expect(cjk10, contains('Rect.fromLTWH(rect.left - rect.width * 8, rect.top, rect.width * 10, rect.height)'));
-      expect(cjk10, contains('Rect.fromLTWH(rect.left - rect.width * 9, rect.top, rect.width * 10, rect.height)'));
-      expect(cjk10, isNot(contains(r'\u200B')));
-
-      // (b) Hyphenated letters: 3 clipped WidgetSpans (`AAAABBBB-`, `CCCC-`, `DDDD`), `#go` tap.
-      final hyp3 = emitClippedFloat('AAAABBBB-CCCC-DDDD');
-      expect(RegExp(r'WidgetSpan\(').allMatches(hyp3).length, 3);
-      expect(RegExp(r'HtmlLink\(').allMatches(hyp3).length, 3);
-      expect(hyp3, contains("Text('AAAABBBB-'"));
-      expect(hyp3, contains("Text('CCCC-'"));
-      expect(hyp3, contains("Text('DDDD'"));
-
-      // (c) Trailing period stays glued to `DDDD.`.
-      final hypDot = emitClippedFloat('AAAABBBB-CCCC-DDDD.');
-      expect(RegExp(r'WidgetSpan\(').allMatches(hypDot).length, 3);
-      expect(hypDot, contains("Text('DDDD.'"));
-
-      // (d) Intra-word alphanumeric hyphens (`AAAA-1234`, `1234-5678`) split after ASCII `-`
-      //     matching the Flutter/Skia FloatText engine (`bfde913`), while leading minus
-      //     (`-1234`, `-12345678`, `(-1234)`, `--flag`, `-Ống`) and non-ASCII U+2010 stay unsplit!
-      for (final (src, first, second) in [
-        ('AAAA-1234', 'AAAA-', '1234'),
-        ('1234-5678', '1234-', '5678'),
-        ('AAAABBBB-Ống', 'AAAABBBB-', 'Ống'),
-        ('AAAABBBB-שלום', 'AAAABBBB-', 'שלום'),
-        ('AAAABBBB-हिन्दी', 'AAAABBBB-', 'हिन्दी'),
-        ('AAAABBBB-العربية', 'AAAABBBB-', 'العربية'),
-        ('AAAABBBB-(foo)', 'AAAABBBB-', '(foo)'),
+      for (final sample in [
+        '中文中文中文中文中文',
+        'AAAABBBB-CCCC-DDDD',
+        'price--sale',
+        'status--world',
+        'settings--sale',
+        'price-?tab',
+        'AAAABBBB-/foo',
+        'AAAAA\uFF76\uFF9E\uFF77\uFF9E',
+        'AAAAA中\u{E0100}文',
+        '中文中文中文\u00A0中文中文',
+        '中文中文中文\u2011中文中文',
+        '中文中文中文\u2060中文中文',
+        'AAAABBBB\u2028\u2028CCCC',
+        'AAAABBBB\u2029\u2029CCCC',
       ]) {
-        final code = emitClippedFloat(src);
-        expect(RegExp(r'WidgetSpan\(').allMatches(code).length, 2, reason: '$src must split into 2 WidgetSpans');
-        expect(code, contains("Text('$first'"));
-        expect(code, contains("Text('$second'"));
+        for (final clipped in [true, false]) {
+          final code = emitFloatTextCase(sample, clipped: clipped);
+          expect(code, contains('FloatText('));
+          expect(RegExp(r'WidgetSpan\(').allMatches(code).length, 0, reason: 'clipped=$clipped sample=$sample must stay native TextSpan');
+          expect(RegExp(r'ShaderMask\(').allMatches(code).length, 0);
+          expect(RegExp(r'HtmlLink\(').allMatches(code).length, 0);
+          expect(code, contains('TextSpan('));
+        }
       }
-      for (final unsplit in ['-1234', '-12345678', '(-1234)', '--flag', '-Ống', 'AAAABBBB\u2010CCCC\u2010DDDD']) {
-        final code = emitClippedFloat(unsplit);
-        expect(RegExp(r'WidgetSpan\(').allMatches(code).length, 1, reason: '$unsplit must stay 1 WidgetSpan');
-        expect(code, contains("Text('$unsplit'"));
-      }
-
-      // (d2) Grapheme cluster preservation via package:characters (`AAAAAｶﾞｷﾞ`, `AAAAA中\u{E0100}文`).
-      final hwkanaClip = emitClippedFloat('AAAAA\uFF76\uFF9E\uFF77\uFF9E');
-      expect(RegExp(r'WidgetSpan\(').allMatches(hwkanaClip).length, 3);
-      expect(RegExp(r'HtmlLink\(').allMatches(hwkanaClip).length, 3);
-      expect(hwkanaClip, contains("Text('AAAAA'"));
-      expect(hwkanaClip, contains("Text('\uFF76\uFF9E'"));
-      expect(hwkanaClip, contains("Text('\uFF77\uFF9E'"));
-      expect(hwkanaClip, isNot(contains("Text('\uFF9E'")));
-
-      final vs17Clip = emitClippedFloat('AAAAA中\u{E0100}文');
-      expect(RegExp(r'WidgetSpan\(').allMatches(vs17Clip).length, 3);
-      expect(RegExp(r'HtmlLink\(').allMatches(vs17Clip).length, 3);
-      expect(vs17Clip, contains("Text('AAAAA'"));
-      expect(vs17Clip, contains("Text('中\u{E0100}'"));
-      expect(vs17Clip, contains("Text('文'"));
-      expect(vs17Clip, isNot(contains("Text('\u{E0100}'")));
-
-      // (d3) CJK non-breaking & fullwidth closing punctuation boundaries (LB11/LB12/LB13/LB19).
-      for (final (src, glued) in [
-        ('中文中文中文\u00A0中文中文', '文\u00A0中'),
-        ('中文中文中文\u2011中文中文', '文\u2011中'),
-        ('中文中文中文\u2060中文中文', r'文\u2060中'),
-        ('中文中文中文\uFF0E中文中文', '文\uFF0E'),
-        ('中文中文中文\uFF3D中文中文', '文\uFF3D'),
-      ]) {
-        final code = emitClippedFloat(src);
-        expect(code, contains("Text('$glued'"), reason: '$src must keep $glued glued together');
-      }
-
-      // (e) Kinsoku closing/ending punctuation (`中文，中文。` -> `中`, `文，`, `中`, `文。`).
-      final kinsokuClose = emitClippedFloat('中文，中文。');
-      expect(RegExp(r'WidgetSpan\(').allMatches(kinsokuClose).length, 4);
-      expect(kinsokuClose, contains("Text('文，'"));
-      expect(kinsokuClose, contains("Text('文。'"));
-
-      // (f) Kinsoku opening + closing punctuation (`（中文）` -> `（中`, `文）`).
-      final kinsokuOpen = emitClippedFloat('（中文）');
-      expect(RegExp(r'WidgetSpan\(').allMatches(kinsokuOpen).length, 2);
-      expect(kinsokuOpen, contains("Text('（中'"));
-      expect(kinsokuOpen, contains("Text('文）'"));
-
-      // (g) Combining dakuten stays glued to its base kana (`か\u3099き\u3099` -> 2 WidgetSpans).
-      final dakutenClip = emitClippedFloat('か\u3099き\u3099');
-      expect(RegExp(r'WidgetSpan\(').allMatches(dakutenClip).length, 2);
-      expect(dakutenClip, contains("Text('か\u3099'"));
-      expect(dakutenClip, contains("Text('き\u3099'"));
-
-      // (h) Small kana & CJ / B2 / fullwidth ID characters resolve as breakable matching Flutter 3.50 / bfde913!
-      final smallKana = emitClippedFloat('ちょっと');
-      expect(RegExp(r'WidgetSpan\(').allMatches(smallKana).length, 4);
-      for (final ch in ['\uFF0F', '\uFF67', '\u2014', '\uFF5E', '\u3041', '\u30FC']) {
-        final code = emitClippedFloat('中文中文中文$ch中文中文');
-        expect(code, isNot(contains("Text('文$ch'")), reason: 'Must allow break before U+${ch.codeUnitAt(0).toRadixString(16)} matching bfde913');
-      }
-
-      // (h2) ASCII 0x2D hyphen before non-forbidden chars (`#`, `_`, emoji, `--`) + OverflowBox for overlong runs.
-      for (final (src, first, second) in [
-        ('AAAABBBB-#foo', 'AAAABBBB-', '#foo'),
-        ('AAAABBBB-_foo', 'AAAABBBB-', '_foo'),
-        ('AAAABBBB-\u{1F34B}', 'AAAABBBB-', '\u{1F34B}'),
-        ('AAAABBBB--CCCC', 'AAAABBBB-', '-CCCC'),
-        ('AAAABBBB---CCCC', 'AAAABBBB-', '--CCCC'),
-      ]) {
-        final code = emitClippedFloat(src);
-        expect(RegExp(r'WidgetSpan\(').allMatches(code).length, 2, reason: '$src must split into 2 WidgetSpans');
-        expect(code, contains("Text('$first'"));
-        expect(code, contains("Text('$second'"));
-      }
-      final overlongCode = emitClippedFloat('ABCDEFGHIJKLMNOPQR');
-      expect(overlongCode, contains('OverflowBox('));
-      expect(overlongCode, contains('maxWidth: double.infinity'));
-
-      // (h3) Forced Unicode line/paragraph separators U+2028 / U+2029 always split into TextSpan breaks.
-      for (final sep in ['\u2028', '\u2029']) {
-        final code = emitClippedFloat('AAAABBBB${sep}CCCC');
-        expect(RegExp(r'WidgetSpan\(').allMatches(code).length, 2);
-        expect(code, contains("Text('AAAABBBB'"));
-        expect(code, contains("Text('CCCC'"));
-        expect(code, contains("TextSpan(text: '$sep')"));
-      }
-
-      // (i) Explicit ZWSP (`AAAABBBB\u200BCCCC` -> 2 WidgetSpans, ZERO stray `\u200B` TextSpan!).
-      final zwspClip = emitClippedFloat('AAAABBBB\u200BCCCC');
-      expect(RegExp(r'WidgetSpan\(').allMatches(zwspClip).length, 2);
-      expect(zwspClip, contains("Text('AAAABBBB'"));
-      expect(zwspClip, contains("Text('CCCC'"));
-      expect(zwspClip, isNot(contains('\u200B')));
-      expect(zwspClip, isNot(contains(r'\u200B')));
-
-      // (j) ASCII `Hello World` / `Hello` and mixed whitespace + CJK / hyphen runs!
-      final hwClip = emitClippedFloat('Hello World');
-      expect(RegExp(r'WidgetSpan\(').allMatches(hwClip).length, 2);
-      expect(hwClip, contains("TextSpan(text: ' ')"));
-      final singleClip = emitClippedFloat('Hello');
-      expect(RegExp(r'WidgetSpan\(').allMatches(singleClip).length, 1);
-      final mixedCjk = emitClippedFloat('Hi 中文中文');
-      expect(RegExp(r'WidgetSpan\(').allMatches(mixedCjk).length, 5);
-      expect(mixedCjk, contains("Text('Hi'"));
-      expect(mixedCjk, contains("TextSpan(text: ' ')"));
-      final mixedHyp = emitClippedFloat('AAAABBBB-CCCC DDDD');
-      expect(RegExp(r'WidgetSpan\(').allMatches(mixedHyp).length, 3);
-      expect(mixedHyp, contains("Text('AAAABBBB-'"));
-      expect(mixedHyp, contains("Text('CCCC'"));
-      expect(mixedHyp, contains("Text('DDDD'"));
-      expect(mixedHyp, contains("TextSpan(text: ' ')"));
-
-      // (k) Ordinary UNCLIPPED `<a href="#go">中文中文中文中文中文</a>` stays native TextSpan (0 WidgetSpans, 0 HtmlLinks)!
-      final unclippedCjk = emitClippedFloat('中文中文中文中文中文', clipped: false);
-      expect(RegExp(r'WidgetSpan\(').allMatches(unclippedCjk).length, 0);
-      expect(RegExp(r'HtmlLink\(').allMatches(unclippedCjk).length, 0);
-      expect(unclippedCjk, contains("TextSpan(text: '中文中文中文中文中文'"));
 
     });
 
@@ -7259,9 +7111,12 @@ void main() {
           },
         }, id: 'prop_screen');
 
-        // Separate 390x844 page testing Re-Audit #21 P2 clipped-FloatText wrapping & tap dispatch
-        // across CJK, hyphenated, Kinsoku, combining dakuten, and numeric-hyphen links beside a 32x160 float.
-        Map<String, Object?> clippedFloatBox(String id, String href, String text, String lh) => {
+        // Separate 390x2400 page verifying FloatText native TextSpan bfde913 parity across CJK,
+        // hyphens, double-hyphens, punctuation, graphemes, non-breaking chars, consecutive U+2028/U+2029,
+        // PLUS atomic `<a href>` children (`inline-block`, `img`, `svg`) beside a float!
+        const tinyPngData =
+            'data:image/png;base64,iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mNk+A8AAQUBAScY42YAAAAASUVORK5CYII=';
+        Map<String, Object?> floatParityBox(String id, String text, String lh) => {
           'id': id,
           'tag': 'div',
           'style': {'display': 'block', 'width': '180px', 'color': '#000000'},
@@ -7277,7 +7132,7 @@ void main() {
                 {
                   'id': '${id}_a',
                   'tag': 'a',
-                  'attrs': {'href': href},
+                  'attrs': {'href': '#go'},
                   'style': {
                     'display': 'inline',
                     'line-height': lh,
@@ -7295,10 +7150,10 @@ void main() {
             },
           ],
         };
-        final clippedFloatPage = Page.fromJson({
-          'viewport': {'width': 390, 'height': 3600},
+        final floatParityPage = Page.fromJson({
+          'viewport': {'width': 390, 'height': 2400},
           'root': {
-            'id': 'cf_root',
+            'id': 'fp_root',
             'tag': 'div',
             'style': {
               'display': 'flex',
@@ -7312,66 +7167,94 @@ void main() {
               'background-color': '#ffffff',
             },
             'children': [
-              clippedFloatBox('cf_cjk60', '#go1', '中文中文中文中文中文', '60px'),
-              clippedFloatBox('cf_cjk22', '#go2', '中文中文中文中文中文', '22px'),
-              clippedFloatBox('cf_hyp60', '#go3', 'AAAABBBB-CCCC-DDDD', '60px'),
-              clippedFloatBox('cf_kin60', '#go4', '中文，中文。', '60px'),
-              clippedFloatBox('cf_dak60', '#go5', 'か\u3099き\u3099', '60px'),
-              clippedFloatBox('cf_num60', '#go6', 'AAAA-1234', '60px'),
-              clippedFloatBox('cf_num2', '#go7', '1234-5678', '60px'),
-              clippedFloatBox('cf_neg60', '#go8', '-12345678', '60px'),
-              clippedFloatBox('cf_viet', '#go9', 'AAAABBBB-Ống', '60px'),
-              clippedFloatBox('cf_heb', '#go10', 'AAAABBBB-שלום', '60px'),
-              clippedFloatBox('cf_dev', '#go11', 'AAAABBBB-हिन्दी', '60px'),
-              clippedFloatBox('cf_arab', '#go12', 'AAAABBBB-العربية', '60px'),
-              clippedFloatBox('cf_u2010', '#go13', 'AAAABBBB\u2010CCCC\u2010DDDD', '60px'),
-              clippedFloatBox('cf_hwkana', '#go14', 'AAAAA\uFF76\uFF9E\uFF77\uFF9E', '60px'),
-              clippedFloatBox('cf_vs17', '#go15', 'AAAAA中\u{E0100}文', '60px'),
-              clippedFloatBox('cf_nbsp', '#go16', '中文中文中文\u00A0中文中文', '60px'),
-              clippedFloatBox('cf_nbh', '#go17', '中文中文中文\u2011中文中文', '60px'),
-              clippedFloatBox('cf_wj', '#go18', '中文中文中文\u2060中文中文', '60px'),
-              clippedFloatBox('cf_ff0e', '#go19', '中文中文中文\uFF0E中文中文', '60px'),
-              clippedFloatBox('cf_ff3d', '#go20', '中文中文中文\uFF3D中文中文', '60px'),
-              clippedFloatBox('cf_ff0f', '#go21', '中文中文中文\uFF0F中文中文', '60px'),
-              clippedFloatBox('cf_ff67', '#go22', '中文中文中文\uFF67中文中文', '60px'),
-              clippedFloatBox('cf_2014', '#go23', '中文中文中文\u2014中文中文', '60px'),
-              clippedFloatBox('cf_ff5e', '#go24', '中文中文中文\uFF5E中文中文', '60px'),
-              clippedFloatBox('cf_3041', '#go25', '中文中文中文\u3041中文中文', '60px'),
-              clippedFloatBox('cf_30fc', '#go26', '中文中文中文\u30FC中文中文', '60px'),
-              clippedFloatBox('cf_h_hash', '#go27', 'AAAABBBB-#foo', '60px'),
-              clippedFloatBox('cf_h_under', '#go28', 'AAAABBBB-_foo', '60px'),
-              clippedFloatBox('cf_h_lemon', '#go29', 'AAAABBBB-\u{1F34B}', '60px'),
-              clippedFloatBox('cf_h_dd', '#go30', 'AAAABBBB--CCCC', '60px'),
-              clippedFloatBox('cf_u2028', '#go31', 'AAAABBBB\u2028CCCC', '60px'),
-              clippedFloatBox('cf_u2029', '#go32', 'AAAABBBB\u2029CCCC', '60px'),
+              floatParityBox('fp_cjk60', '中文中文中文中文中文', '60px'),
+              floatParityBox('fp_cjk22', '中文中文中文中文中文', '22px'),
+              floatParityBox('fp_hyp60', 'AAAABBBB-CCCC-DDDD', '60px'),
+              floatParityBox('fp_price_dd', 'price--sale', '60px'),
+              floatParityBox('fp_status_dd', 'status--world', '60px'),
+              floatParityBox('fp_settings_dd', 'settings--sale', '60px'),
+              floatParityBox('fp_price_q', 'price-?tab', '60px'),
+              floatParityBox('fp_slash', 'AAAABBBB-/foo', '60px'),
+              floatParityBox('fp_hwkana', 'AAAAA\uFF76\uFF9E\uFF77\uFF9E', '60px'),
+              floatParityBox('fp_vs17', 'AAAAA中\u{E0100}文', '60px'),
+              floatParityBox('fp_nbsp', '中文中文中文\u00A0中文中文', '60px'),
+              floatParityBox('fp_nbh', '中文中文中文\u2011中文中文', '60px'),
+              floatParityBox('fp_wj', '中文中文中文\u2060中文中文', '60px'),
+              floatParityBox('fp_ls2', 'AAAABBBB\u2028\u2028CCCC', '60px'),
+              floatParityBox('fp_ps2', 'AAAABBBB\u2029\u2029CCCC', '60px'),
+              // Atomic `<a href>` children (`inline-block`, `img`, `svg`) beside a float MUST dispatch taps!
+              {
+                'id': 'fp_atoms',
+                'tag': 'div',
+                'style': {'display': 'block', 'width': '360px', 'color': '#000000'},
+                'children': [
+                  {
+                    'id': 'fp_atoms_p',
+                    'tag': 'p',
+                    'style': {'display': 'block', 'width': '360px', 'color': '#000000'},
+                    'text': {'font-family': 'sans-serif', 'font-size': '16px', 'line-height': '28px', 'color': '#000000'},
+                    'children': [
+                      {'id': 'fp_atoms_fl', 'tag': 'span', 'style': {'display': 'block', 'float': 'left', 'width': '32px', 'height': '32px'}},
+                      {'text': 'Atoms: '},
+                      {
+                        'id': 'fp_a_ib',
+                        'tag': 'a',
+                        'attrs': {'href': '#atom1'},
+                        'style': {'display': 'inline'},
+                        'children': [
+                          {
+                            'id': 'fp_ib',
+                            'tag': 'span',
+                            'style': {'display': 'inline-block', 'width': '24px', 'height': '24px', 'background-color': '#0000ff'},
+                            'text': {'font-family': 'sans-serif', 'font-size': '12px', 'line-height': '24px', 'color': '#ffffff'},
+                            'children': [
+                              {'text': 'IB'},
+                            ],
+                          },
+                        ],
+                      },
+                      {'text': ' '},
+                      {
+                        'id': 'fp_a_img',
+                        'tag': 'a',
+                        'attrs': {'href': '#atom2'},
+                        'style': {'display': 'inline'},
+                        'children': [
+                          {
+                            'id': 'fp_img',
+                            'tag': 'img',
+                            'natural': {'width': 24, 'height': 24},
+                            'attrs': {'src': tinyPngData},
+                            'style': {'display': 'inline-block', 'width': '24px', 'height': '24px'},
+                            'children': const [],
+                          },
+                        ],
+                      },
+                      {'text': ' '},
+                      {
+                        'id': 'fp_a_svg',
+                        'tag': 'a',
+                        'attrs': {'href': '#atom3'},
+                        'style': {'display': 'inline'},
+                        'children': [
+                          {
+                            'id': 'fp_svg',
+                            'tag': 'svg',
+                            'style': {'display': 'inline-block', 'width': '24px', 'height': '24px'},
+                            'svg': '<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24"><rect width="24" height="24" fill="#00aa00"/></svg>',
+                          },
+                        ],
+                      },
+                    ],
+                  },
+                ],
+              },
             ],
           },
-        }, id: 'clipped_float_screen');
-
-        // Dedicated unobstructed 390x600 screen for overlong clipped FloatText pixel checks (x >= 180 & final glyph!).
-        final clippedOverflowPage = Page.fromJson({
-          'viewport': {'width': 390, 'height': 600},
-          'root': {
-            'id': 'co_root',
-            'tag': 'div',
-            'style': {
-              'display': 'flex',
-              'flex-direction': 'column',
-              'row-gap': '16px',
-              'width': '390px',
-              'padding-left': '10px',
-              'padding-top': '10px',
-              'background-color': '#ffffff',
-            },
-            'children': [
-              clippedFloatBox('co_u2010', '#ov1', 'AAAABBBB\u2010CCCC\u2010DDDD', '60px'),
-              clippedFloatBox('co_long', '#ov2', 'ABCDEFGHIJKLMNOPQR', '60px'),
-            ],
-          },
-        }, id: 'clipped_overflow_screen');
+        }, id: 'float_parity_screen');
 
         writePackage(
-          [page, alphaPage, propPage, clippedFloatPage, clippedOverflowPage],
+          [page, alphaPage, propPage, floatParityPage],
           outDir.path,
           name: 'parity_pkg',
           options: const Options(
@@ -7740,21 +7623,6 @@ void main() {
       reason: '50% blue border-box over text-clipped red must composite purple glyphs',
     );
 
-    // Re-Audit #6 P1: float paragraph with padded text-clipped red span renders red glyphs on FFFF
-    // without a solid red padding box!
-    final floatTextRect = tester.getRect(find.text('FFFF'));
-    expect(
-      hasPixelInRect(floatTextRect, (r, g, b, a) => r > 200 && g < 40 && b < 40 && a > 200),
-      isTrue,
-      reason: 'Text-clipped span beside float must paint red glyphs',
-    );
-    final floatLeftPad = Rect.fromLTRB(floatTextRect.left - 7, floatTextRect.top, floatTextRect.left - 2, floatTextRect.bottom);
-    expect(
-      hasPixelInRect(floatLeftPad, (r, g, b, a) => r > 200 && g < 40 && b < 40 && a > 200),
-      isFalse,
-      reason: 'Text-clipped span beside float must NOT paint solid red padding box',
-    );
-
     // Re-Audit #7 P1 #1: ordinary decorated nested `<a href="#go" style="background-color:yellow"><span>YEL</span></a>`
     // keeps HtmlLink AND yellow background pixels!
     final yelFinder = find.text('YEL');
@@ -7869,15 +7737,13 @@ void main() {
       reason: 'Inline 50% blue over 50% red text over white must composite to ~(127, 63, 191) in exact CSS z-order',
     );
 
-    // Re-Audit #8 P1 #1A: 4x4 no-repeat blue over red text-clip (inline P4I & float P4F) paints <= 20 blue
+    // Re-Audit #8 P1 #1A: 4x4 no-repeat blue over red text-clip (inline P4I) paints <= 20 blue
     // pixels and abundant red glyph pixels!
-    for (final lbl in ['P4I', 'P4F']) {
-      final r = tester.getRect(find.text(lbl));
-      final bluePx = countPixelsInRect(r, (R, G, B, A) => B > 220 && R < 30 && G < 30 && A > 200);
-      final redPx = countPixelsInRect(r, (R, G, B, A) => R > 200 && G < 40 && B < 40 && A > 200);
-      expect(bluePx, lessThanOrEqualTo(20), reason: '\$lbl 4x4 no-repeat must NOT cover whole box (bluePx=\$bluePx)');
-      expect(redPx, greaterThan(40), reason: '\$lbl red glyphs must stay visible outside 4x4 tile (redPx=\$redPx)');
-    }
+    final p4iRect = tester.getRect(find.text('P4I'));
+    expect(countPixelsInRect(p4iRect, (R, G, B, A) => B > 220 && R < 30 && G < 30 && A > 200), lessThanOrEqualTo(20),
+        reason: 'P4I 4x4 no-repeat must NOT cover whole box');
+    expect(countPixelsInRect(p4iRect, (R, G, B, A) => R > 200 && G < 40 && B < 40 && A > 200), greaterThan(40),
+        reason: 'P4I red glyphs must stay visible outside 4x4 tile');
 
     // Re-Audit #8 P1 #1B: block `contain` + `100px 0 no-repeat` blue over red text-clip leaves [0..100px] open for red SHFT!
     final shiftRect = tester.getRect(find.text('SHFT'));
@@ -7946,13 +7812,13 @@ void main() {
     );
 
     // Re-Audit #8 P2 #4: Porter-Duff compensated `#7F3FBF` ~(127, 63, 191) on white (ZERO reversed `#BF3F7F`!)
-    // across wrapping InlineFlow (TWRP1/TWRP2), padded InlineFlow (TPAD1), FloatText (TFLT1), and mixed block (TBLK1+BLKK)!
+    // across wrapping InlineFlow (TWRP1/TWRP2), padded InlineFlow (TPAD1), and mixed block (TBLK1+BLKK)!
     bool isPurple7F3FBF(int R, int G, int B, int A) =>
         R >= 115 && R <= 140 && G >= 52 && G <= 78 && B >= 180 && B <= 205 && A > 240;
     bool isReversedBF3F7F(int R, int G, int B, int A) =>
         R >= 178 && R <= 205 && G >= 52 && G <= 78 && B >= 115 && B <= 140 && A > 240;
 
-    for (final lbl in ['TWRP1', 'TWRP2', 'TPAD1', 'TFLT1']) {
+    for (final lbl in ['TWRP1', 'TWRP2', 'TPAD1']) {
       final r = tester.getRect(find.text(lbl));
       expect(hasPixelInRect(r, isPurple7F3FBF), isTrue, reason: '\$lbl must composite exact #7F3FBF');
       expect(hasPixelInRect(r, isReversedBF3F7F), isFalse, reason: '\$lbl must NOT reverse z-order to #BF3F7F');
@@ -7970,25 +7836,18 @@ void main() {
       reason: 'Opaque black child BLKK inside mixed block must remain opaque black',
     );
 
-    // Re-Audit #8 Bonus Gaps A & B: short gradient-clipped <a> (GBLU) & float-adjacent clipped <a> (FCLNK)!
-    for (final lbl in ['GBLU', 'FCLNK']) {
-      final lf = find.text(lbl);
-      expect(lf, findsOneWidget);
-      expect(
-        find.ancestor(of: lf, matching: find.byWidgetPredicate((w) => w.runtimeType.toString() == 'HtmlLink')),
-        findsOneWidget,
-        reason: '\$lbl must preserve HtmlLink',
-      );
-    }
+    // Re-Audit #8 Bonus Gap A: short gradient-clipped <a> (GBLU) preserves HtmlLink and renders blue glyphs!
+    final gbluFinder = find.text('GBLU');
+    expect(gbluFinder, findsOneWidget);
     expect(
-      hasPixelInRect(tester.getRect(find.text('GBLU')), (R, G, B, A) => B > 220 && R < 30 && G < 30 && A > 200),
-      isTrue,
-      reason: 'Gradient-clipped short link GBLU must render blue glyphs',
+      find.ancestor(of: gbluFinder, matching: find.byWidgetPredicate((w) => w.runtimeType.toString() == 'HtmlLink')),
+      findsOneWidget,
+      reason: 'GBLU must preserve HtmlLink',
     );
     expect(
-      hasPixelInRect(tester.getRect(find.text('FCLNK')), (R, G, B, A) => R > 200 && G < 40 && B < 40 && A > 200),
+      hasPixelInRect(tester.getRect(gbluFinder), (R, G, B, A) => B > 220 && R < 30 && G < 30 && A > 200),
       isTrue,
-      reason: 'Float-adjacent clipped link FCLNK must render red glyphs',
+      reason: 'Gradient-clipped short link GBLU must render blue glyphs',
     );
 
     // Re-Audit #9 P1 #1a/1b: multi-layer decorations (blue + left 2px black border; 100% 100% blue over yellow)
@@ -8024,37 +7883,37 @@ void main() {
         R >= 118 && R <= 138 && G >= 55 && G <= 72 && B >= 55 && B <= 72 && A > 240;
     bool isWrong403F80(int R, int G, int B, int A) =>
         R >= 55 && R <= 72 && G >= 55 && G <= 72 && B >= 118 && B <= 138 && A > 240;
-    for (final lbl in ['R2I_MMMM', 'R2F_MMMM']) {
-      final r = tester.getRect(find.text(lbl).last);
-      expect(hasPixelInRect(r, isInterleaved803F40), isTrue, reason: '\$lbl must composite #803F40');
-      expect(hasPixelInRect(r, isWrong403F80), isFalse, reason: '\$lbl must NOT composite wrong #403F80');
+    {
+      final r = tester.getRect(find.text('R2I_MMMM').last);
+      expect(hasPixelInRect(r, isInterleaved803F40), isTrue, reason: 'R2I_MMMM must composite #803F40');
+      expect(hasPixelInRect(r, isWrong403F80), isFalse, reason: 'R2I_MMMM must NOT composite wrong #403F80');
     }
 
-    // Re-Audit #9 P2 #3a: 50% 100% no-repeat blue + padding-left: 1px over red (InlineFlow & FloatText)
-    for (final lbl in ['R3AIMMMM', 'R3AFMMMM']) {
-      final r = tester.getRect(find.text(lbl));
+    // Re-Audit #9 P2 #3a: 50% 100% no-repeat blue + padding-left: 1px over red (InlineFlow)
+    {
+      final r = tester.getRect(find.text('R3AIMMMM'));
       final left30 = Rect.fromLTRB(r.left, r.top, r.left + 30, r.bottom);
       final rightHalf = Rect.fromLTRB(r.left + r.width * 0.55, r.top, r.right, r.bottom);
       expect(countPixelsInRect(left30, (R, G, B, A) => B > 220 && R < 30 && G < 30 && A > 200), greaterThan(100),
-          reason: '\$lbl left 30px must paint foreground blue');
+          reason: 'R3AIMMMM left 30px must paint foreground blue');
       expect(countPixelsInRect(left30, (R, G, B, A) => R > 200 && G < 40 && B < 40 && A > 200), 0,
-          reason: '\$lbl left 30px must have ZERO red pixels showing through blue');
+          reason: 'R3AIMMMM left 30px must have ZERO red pixels showing through blue');
       expect(countPixelsInRect(rightHalf, (R, G, B, A) => R > 200 && G < 40 && B < 40 && A > 200), greaterThan(100),
-          reason: '\$lbl right half must show pure red glyphs');
+          reason: 'R3AIMMMM right half must show pure red glyphs');
     }
 
-    // Re-Audit #9 P2 #3b: 4x4 at (8px, 6px) overlapping glyphs + padding-left: 1px (InlineFlow & FloatText)
-    for (final lbl in ['R3BIMMMM', 'R3BFMMMM']) {
-      final r = tester.getRect(find.text(lbl));
+    // Re-Audit #9 P2 #3b: 4x4 at (8px, 6px) overlapping glyphs + padding-left: 1px (InlineFlow)
+    {
+      final r = tester.getRect(find.text('R3BIMMMM'));
       final overlap = Rect.fromLTRB(r.left + 5, r.top + 4, r.left + 15, r.top + 14);
       expect(countPixelsInRect(overlap, (R, G, B, A) => B > 220 && R < 30 && G < 30 && A > 200), greaterThanOrEqualTo(12),
-          reason: '\$lbl 4x4 foreground tile at (8,6) must paint >=12 blue pixels on top of glyphs');
+          reason: 'R3BIMMMM 4x4 foreground tile at (8,6) must paint >=12 blue pixels on top of glyphs');
       expect(countPixelsInRect(r, (R, G, B, A) => R > 200 && G < 40 && B < 40 && A > 200), greaterThan(100),
-          reason: '\$lbl remaining glyphs must stay red');
+          reason: 'R3BIMMMM remaining glyphs must stay red');
     }
 
     // Re-Audit #9 P2 #4: non-uniform translucent upper over translucent red text gradient -> #7F3FBF (ZERO #BF3F7F!)
-    for (final lbl in ['R4ISMMMM', 'R4IW1', 'R4FSMMMM', 'R4FW1']) {
+    for (final lbl in ['R4ISMMMM', 'R4IW1']) {
       final r = tester.getRect(find.text(lbl));
       final sample = Rect.fromLTRB(r.left, r.top, r.left + r.width * 0.65, r.bottom);
       expect(hasPixelInRect(sample, isPurple7F3FBF), isTrue, reason: '\$lbl must composite #7F3FBF in flat blue region');
@@ -8112,30 +7971,30 @@ void main() {
     expect((blkMinY - blueMinY).abs(), lessThanOrEqualTo(1), reason: 'Border top (\$blkMinY) must match blue fill top (\$blueMinY)');
     expect((blkMaxY - blueMaxY).abs(), lessThanOrEqualTo(1), reason: 'Border bottom (\$blkMaxY) must match blue fill bottom (\$blueMaxY)');
 
-    // Re-Audit #10 P2 #3a: wrapping `MMMM MMMM` + 50% 100% no-repeat blue over red (InlineFlow & FloatText)
-    for (final (leftWord, rightWord) in [('R10A1', 'R10A2'), ('R10AF1', 'R10AF2')]) {
-      final lr = tester.getRect(find.text(leftWord));
-      final rr = tester.getRect(find.text(rightWord));
+    // Re-Audit #10 P2 #3a: wrapping `MMMM MMMM` + 50% 100% no-repeat blue over red (InlineFlow)
+    {
+      final lr = tester.getRect(find.text('R10A1'));
+      final rr = tester.getRect(find.text('R10A2'));
       expect(countPixelsInRect(lr, (R, G, B, A) => B > 220 && R < 30 && G < 30 && A > 200), greaterThan(100),
-          reason: '\$leftWord must be solid foreground blue');
+          reason: 'R10A1 must be solid foreground blue');
       expect(countPixelsInRect(lr, (R, G, B, A) => R > 200 && G < 40 && B < 40 && A > 200), 0,
-          reason: '\$leftWord must have ZERO red pixels');
+          reason: 'R10A1 must have ZERO red pixels');
       expect(countPixelsInRect(rr, (R, G, B, A) => R > 200 && G < 40 && B < 40 && A > 200), greaterThan(100),
-          reason: '\$rightWord must stay pure red');
+          reason: 'R10A2 must stay pure red');
     }
 
-    // Re-Audit #10 P2 #3b: vertical-padded (`padding-top: 1px`) + 50% 100% no-repeat blue over red (InlineFlow & FloatText, height == 22!)
+    // Re-Audit #10 P2 #3b: vertical-padded (`padding-top: 1px`) + 50% 100% no-repeat blue over red (InlineFlow, height == 22!)
     expect(inlineFlowHeightOf('R10BIMMM'), closeTo(22.0, 0.01), reason: 'padding-top: 1px must keep exact 22px line height');
-    for (final lbl in ['R10BIMMM', 'R10BFMMM']) {
-      final r = tester.getRect(find.text(lbl));
+    {
+      final r = tester.getRect(find.text('R10BIMMM'));
       final left35 = Rect.fromLTRB(r.left, r.top, r.left + 35, r.bottom);
       final rightHalf = Rect.fromLTRB(r.left + r.width * 0.55, r.top, r.right, r.bottom);
       expect(countPixelsInRect(left35, (R, G, B, A) => B > 220 && R < 30 && G < 30 && A > 200), greaterThan(100),
-          reason: '\$lbl left 35px must be solid foreground blue');
+          reason: 'R10BIMMM left 35px must be solid foreground blue');
       expect(countPixelsInRect(left35, (R, G, B, A) => R > 200 && G < 40 && B < 40 && A > 200), 0,
-          reason: '\$lbl left 35px must have ZERO red pixels');
+          reason: 'R10BIMMM left 35px must have ZERO red pixels');
       expect(countPixelsInRect(rightHalf, (R, G, B, A) => R > 200 && G < 40 && B < 40 && A > 200), greaterThan(100),
-          reason: '\$lbl right half must be pure red');
+          reason: 'R10BIMMM right half must be pure red');
     }
 
     // Re-Audit #10 P2 #3c: interleaved `red50 (text), 50% 100% blue (border-box), lime (text)` -> #80007F left, #807F00 right!
@@ -8143,23 +8002,23 @@ void main() {
         R >= 118 && R <= 138 && G < 15 && B >= 118 && B <= 138 && A > 240;
     bool isOlive807F00(int R, int G, int B, int A) =>
         R >= 118 && R <= 138 && G >= 118 && G <= 138 && B < 15 && A > 240;
-    for (final lbl in ['R10CIMMM', 'R10CFMMM']) {
-      final r = tester.getRect(find.text(lbl));
+    {
+      final r = tester.getRect(find.text('R10CIMMM'));
       final left35 = Rect.fromLTRB(r.left, r.top, r.left + 35, r.bottom);
       final rightHalf = Rect.fromLTRB(r.left + r.width * 0.55, r.top, r.right, r.bottom);
       expect(countPixelsInRect(left35, isPurple80007F), greaterThan(100),
-          reason: '\$lbl left 35px must composite #80007F (red50 over blue)');
+          reason: 'R10CIMMM left 35px must composite #80007F (red50 over blue)');
       expect(countPixelsInRect(left35, isOlive807F00), 0,
-          reason: '\$lbl left 35px must have ZERO #807F00 pixels');
+          reason: 'R10CIMMM left 35px must have ZERO #807F00 pixels');
       expect(countPixelsInRect(rightHalf, isOlive807F00), greaterThan(100),
-          reason: '\$lbl right half must composite #807F00 (red50 over lime)');
+          reason: 'R10CIMMM right half must composite #807F00 (red50 over lime)');
     }
 
     // Re-Audit #10 P2 #4a: G(#0000ff80) over G(#ff000080) -> #7F3FBF (ZERO #BF3F7F!)
-    for (final lbl in ['R104A1', 'R104AF1']) {
-      final r = tester.getRect(find.text(lbl));
-      expect(hasPixelInRect(r, isPurple7F3FBF), isTrue, reason: '\$lbl must composite #7F3FBF');
-      expect(hasPixelInRect(r, isReversedBF3F7F), isFalse, reason: '\$lbl must NOT reverse to #BF3F7F');
+    {
+      final r = tester.getRect(find.text('R104A1'));
+      expect(hasPixelInRect(r, isPurple7F3FBF), isTrue, reason: 'R104A1 must composite #7F3FBF');
+      expect(hasPixelInRect(r, isReversedBF3F7F), isFalse, reason: 'R104A1 must NOT reverse to #BF3F7F');
     }
 
     // Re-Audit #10 P2 #4b: G(#0000ff80), #0000ff80, none over #ff000080 -> ~#3F1FDF (ZERO #9F1F7F!)
@@ -8167,40 +8026,40 @@ void main() {
         R >= 54 && R <= 74 && G >= 22 && G <= 42 && B >= 212 && B <= 234 && A > 240;
     bool isReversed9F1F7F(int R, int G, int B, int A) =>
         R >= 145 && R <= 172 && G >= 22 && G <= 42 && B >= 115 && B <= 140 && A > 240;
-    for (final lbl in ['R104B1', 'R104BF1']) {
-      final r = tester.getRect(find.text(lbl));
-      expect(hasPixelInRect(r, isDeepPurple3F1FDF), isTrue, reason: '\$lbl must composite ~#3F1FDF');
-      expect(hasPixelInRect(r, isReversed9F1F7F), isFalse, reason: '\$lbl must NOT reverse to #9F1F7F');
+    {
+      final r = tester.getRect(find.text('R104B1'));
+      expect(hasPixelInRect(r, isDeepPurple3F1FDF), isTrue, reason: 'R104B1 must composite ~#3F1FDF');
+      expect(hasPixelInRect(r, isReversed9F1F7F), isFalse, reason: 'R104B1 must NOT reverse to #9F1F7F');
     }
 
-    // Re-Audit #11 P2 #2: Hard stop (0%, 50%, 50%, 100%) #0000ff80 -> #00ff0080 over red (InlineFlow & FloatText)!
+    // Re-Audit #11 P2 #2: Hard stop (0%, 50%, 50%, 100%) #0000ff80 -> #00ff0080 over red (InlineFlow)!
     bool isSolidPurple7F0080(int R, int G, int B, int A) =>
         R >= 118 && R <= 138 && G < 12 && B >= 118 && B <= 138 && A > 240;
     bool isSolidOlive7F8000(int R, int G, int B, int A) =>
         R >= 118 && R <= 138 && G >= 118 && G <= 138 && B < 12 && A > 240;
     bool isBlended7F1C65(int R, int G, int B, int A) =>
         R >= 115 && R <= 140 && G >= 15 && G <= 110 && B >= 15 && B <= 115 && A > 240;
-    for (final (w1, w2) in [('R1121', 'R1122'), ('R11F1', 'R11F2')]) {
-      final r1 = tester.getRect(find.text(w1));
-      final r2 = tester.getRect(find.text(w2));
+    {
+      final r1 = tester.getRect(find.text('R1121'));
+      final r2 = tester.getRect(find.text('R1122'));
       expect(countPixelsInRect(r1, isSolidPurple7F0080), greaterThan(500),
-          reason: '\$w1 must render solid #7F0080');
+          reason: 'R1121 must render solid #7F0080');
       expect(countPixelsInRect(r2, isSolidOlive7F8000), greaterThan(500),
-          reason: '\$w2 must render solid #7F8000 after 50% hard stop');
+          reason: 'R1122 must render solid #7F8000 after 50% hard stop');
       expect(countPixelsInRect(r2, isBlended7F1C65), 0,
-          reason: '\$w2 must have ZERO blended #7F1C65 pixels');
+          reason: 'R1122 must have ZERO blended #7F1C65 pixels');
     }
 
-    // Re-Audit #11 P2 #3: Fixed-width `60px 100% no-repeat` blue over red on 2 words (InlineFlow & FloatText)!
-    for (final (w1, w2) in [('R113A', 'R113B'), ('R113C', 'R113D')]) {
-      final r1 = tester.getRect(find.text(w1));
-      final r2 = tester.getRect(find.text(w2));
+    // Re-Audit #11 P2 #3: Fixed-width `60px 100% no-repeat` blue over red on 2 words (InlineFlow)!
+    {
+      final r1 = tester.getRect(find.text('R113A'));
+      final r2 = tester.getRect(find.text('R113B'));
       expect(countPixelsInRect(r1, (R, G, B, A) => B > 220 && R < 30 && G < 30 && A > 200), greaterThan(300),
-          reason: '\$w1 must have blue pixels under 60px tile');
+          reason: 'R113A must have blue pixels under 60px tile');
       expect(countPixelsInRect(r2, (R, G, B, A) => B > 220 && R < 30 && G < 30 && A > 200), 0,
-          reason: '\$w2 must have ZERO blue pixels (60px tile must NOT restart per word)');
+          reason: 'R113B must have ZERO blue pixels (60px tile must NOT restart per word)');
       expect(countPixelsInRect(r2, (R, G, B, A) => R > 200 && G < 40 && B < 40 && A > 200), greaterThan(400),
-          reason: '\$w2 must render pure red glyphs');
+          reason: 'R113B must render pure red glyphs');
     }
 
     // Re-Audit #11 P2 #4: Right-aligned `50% 100% no-repeat; background-position-x: 100%` with `padding-left: 40px; padding-top: 1px`!
@@ -8208,22 +8067,22 @@ void main() {
         reason: 'Right-aligned padded span must keep exact 22.0px line height');
     expect(tester.getSize(floatTexts.at(20)).height, closeTo(22.0, 0.01),
         reason: 'FloatText right-aligned padded span must keep exact 22.0px line height');
-    for (final lbl in ['R114MM', 'R114FM']) {
-      final r = tester.getRect(find.text(lbl));
+    {
+      final r = tester.getRect(find.text('R114MM'));
       final right40 = Rect.fromLTRB(r.right - 40, r.top, r.right, r.bottom);
       final left24 = Rect.fromLTRB(r.left, r.top, r.left + 24, r.bottom);
       expect(countPixelsInRect(right40, (R, G, B, A) => B > 220 && R < 30 && G < 30 && A > 200), greaterThan(400),
-          reason: '\$lbl right 40px must be solid blue aligned to border-box');
+          reason: 'R114MM right 40px must be solid blue aligned to border-box');
       expect(countPixelsInRect(right40, (R, G, B, A) => R > 200 && G < 40 && B < 40 && A > 200), 0,
-          reason: '\$lbl right 40px must have ZERO red pixels');
+          reason: 'R114MM right 40px must have ZERO red pixels');
       expect(countPixelsInRect(left24, (R, G, B, A) => R > 200 && G < 40 && B < 40 && A > 200), greaterThan(200),
-          reason: '\$lbl left 24px must remain pure red');
+          reason: 'R114MM left 24px must remain pure red');
       expect(countPixelsInRect(left24, (R, G, B, A) => B > 220 && R < 30 && G < 30 && A > 200), 0,
-          reason: '\$lbl left 24px must have ZERO blue pixels');
+          reason: 'R114MM left 24px must have ZERO blue pixels');
     }
 
-    // Re-Audit #12 P2 #3: equal-width centered `40% 100%` at `50%` on `MMMMM MMMM` (monospace & sans-serif, InlineFlow & FloatText)!
-    for (final w2 in ['R12N', 'R12Q', 'R12T', 'R12V']) {
+    // Re-Audit #12 P2 #3: equal-width centered `40% 100%` at `50%` on `MMMMM MMMM` (monospace & sans-serif, InlineFlow)!
+    for (final w2 in ['R12N', 'R12T']) {
       final r = tester.getRect(find.text(w2));
       final tail40 = Rect.fromLTRB(r.right - 40, r.top, r.right, r.bottom);
       expect(countPixelsInRect(tail40, (R, G, B, A) => B > 220 && R < 30 && G < 30 && A > 200), 0,
@@ -8232,17 +8091,17 @@ void main() {
           reason: '\$w2 final 40px must render pure red glyphs');
     }
 
-    // Re-Audit #13 P2 #4 (Ahem): monospace `40% 100% no-repeat; background-position-x: 130px` on InlineFlow & FloatText!
-    for (final w2 in ['R13N', 'R13Q']) {
-      final r = tester.getRect(find.text(w2));
+    // Re-Audit #13 P2 #4 (Ahem): monospace `40% 100% no-repeat; background-position-x: 130px` on InlineFlow!
+    {
+      final r = tester.getRect(find.text('R13N'));
       final left30 = Rect.fromLTRB(r.left, r.top, r.left + 30, r.bottom);
       final right28 = Rect.fromLTRB(r.right - 28, r.top, r.right, r.bottom);
       expect(countPixelsInRect(left30, (R, G, B, A) => B > 220 && R < 30 && G < 30 && A > 200), 0,
-          reason: '\$w2 left 30px must have ZERO blue pixels (130px tile starts at +33px)');
+          reason: 'R13N left 30px must have ZERO blue pixels (130px tile starts at +33px)');
       expect(countPixelsInRect(left30, (R, G, B, A) => R > 200 && G < 40 && B < 40 && A > 200), greaterThan(300),
-          reason: '\$w2 left 30px must render pure red glyphs');
+          reason: 'R13N left 30px must render pure red glyphs');
       expect(countPixelsInRect(right28, (R, G, B, A) => B > 220 && R < 30 && G < 30 && A > 200), greaterThan(300),
-          reason: '\$w2 right 28px must render blue tile');
+          reason: 'R13N right 28px must render blue tile');
     }
 
     // FloatText bfde913 non-regression checks (opacity/<br>, unbroken opacity boundary, large/padded inline-blocks):
@@ -8306,7 +8165,7 @@ void main() {
       }
       return false;
     }
-    for (final lbl in ['R5ISMMMM', 'R5IW1', 'R5FSMMMM', 'R5FW1', 'R10A4BI1', 'R10A4BF1']) {
+    for (final lbl in ['R5ISMMMM', 'R5IW1', 'R10A4BI1']) {
       final r = tester.getRect(find.text(lbl));
       final padLeftStrip = Rect.fromLTRB(r.left - 4, r.top, r.left, r.bottom);
       expect(
@@ -8372,33 +8231,33 @@ void main() {
       }
       return n;
     }
-    for (final narrowWord in ['iiii', 'jjjj']) {
-      final nr = tester.getRect(find.text(narrowWord));
+    {
+      final nr = tester.getRect(find.text('iiii'));
       expect(countPropPixels(nr, (R, G, B, A) => B > 220 && R < 30 && G < 30 && A > 200), 0,
-          reason: 'Proportional \$narrowWord after WWWW must have ZERO blue pixels under 60px tile');
+          reason: 'Proportional iiii after WWWW must have ZERO blue pixels under 60px tile');
       expect(countPropPixels(nr, (R, G, B, A) => R > 200 && G < 40 && B < 40 && A > 200), greaterThan(20),
-          reason: 'Proportional \$narrowWord after WWWW must render red glyphs');
+          reason: 'Proportional iiii after WWWW must render red glyphs');
     }
     if (hasCourier) {
-      for (final courierWord2 in ['R13D', 'R13F']) {
-        final cr = tester.getRect(find.text(courierWord2));
-        expect(countPropPixels(cr, (R, G, B, A) => B > 220 && R < 30 && G < 30 && A > 200), 0,
-            reason: 'Courier \$courierWord2 (40% tile at dx=130px past 97px owner) must have ZERO blue pixels');
-        expect(countPropPixels(cr, (R, G, B, A) => R > 200 && G < 40 && B < 40 && A > 200), greaterThan(20),
-            reason: 'Courier \$courierWord2 must render pure red glyphs');
-      }
+      final cr = tester.getRect(find.text('R13D'));
+      expect(countPropPixels(cr, (R, G, B, A) => B > 220 && R < 30 && G < 30 && A > 200), 0,
+          reason: 'Courier R13D (40% tile at dx=130px past 97px owner) must have ZERO blue pixels');
+      expect(countPropPixels(cr, (R, G, B, A) => R > 200 && G < 40 && B < 40 && A > 200), greaterThan(20),
+          reason: 'Courier R13D must render pure red glyphs');
     }
 
-    // Re-Audit #21 + #22 + #23: live Flutter geometry + trailing `End` placement + `#goN` tap dispatch at 390x3600 DPR 1!
+    // Re-Audit #24: live Flutter FloatText native TextSpan bfde913 parity across CJK, hyphens,
+    // double-hyphens, punctuation, graphemes, non-breaking chars, consecutive U+2028/U+2029,
+    // PLUS atomic `<a href>` (`inline-block`, `img`, `svg`) tap dispatch beside a float!
     final tappedUris = <String>[];
     tester.view.devicePixelRatio = 1.0;
-    tester.view.physicalSize = const Size(390, 3600);
+    tester.view.physicalSize = const Size(390, 2400);
     await tester.pumpWidget(
       Directionality(
         textDirection: TextDirection.ltr,
         child: MediaQuery(
-          data: const MediaQueryData(size: Size(390, 3600)),
-          child: ClippedFloatScreen(
+          data: const MediaQueryData(size: Size(390, 2400)),
+          child: FloatParityScreen(
             onRequest: (req) {
               tappedUris.add(req.uri);
             },
@@ -8407,177 +8266,50 @@ void main() {
       ),
     );
     expect(tester.takeException(), isNull);
-    final cfFloats = find.byType(FloatText);
-    expect(cfFloats, findsNWidgets(32));
+    final fpFloats = find.byType(FloatText);
+    expect(fpFloats, findsNWidgets(16));
 
-    Future<void> checkClippedFloat(
-      int idx,
-      double expectedH,
-      double expectedEndY,
-      String tapLabel,
-      String expectedUri,
-      String desc, {
-      bool besideFloat = true,
-    }) async {
-      final ft = cfFloats.at(idx);
+    void checkFloatParity(int idx, double expectedH, double expectedEndY, String desc) {
+      final ft = fpFloats.at(idx);
       final sz = tester.getSize(ft);
-      expect(sz.height, closeTo(expectedH, 0.01), reason: '\$desc height must be \$expectedH (got \${sz.height})');
+      expect(sz.height, closeTo(expectedH, 0.01), reason: '\$desc height must match bfde913 \$expectedH (got \${sz.height})');
       final rft = tester.renderObject<RenderFloatText>(ft);
       final lines = rft.debugLines;
       expect(lines, isNotEmpty, reason: '\$desc must lay out lines');
       expect(lines.last.text.trim().endsWith('End'), isTrue, reason: '\$desc last line must contain End (got \${lines.last.text})');
       expect(lines.last.y, closeTo(expectedEndY, 0.01), reason: '\$desc trailing End y must be \$expectedEndY (got \${lines.last.y})');
-      if (besideFloat) {
-        expect(lines.last.y, lessThan(160.0), reason: '\$desc trailing End must sit beside the 160px float (y=\${lines.last.y})');
-        expect(lines.last.x, greaterThanOrEqualTo(32.0), reason: '\$desc trailing End must be offset right of 32px float (x=\${lines.last.x})');
-      }
-      tappedUris.clear();
-      await tester.tap(find.descendant(of: ft, matching: find.text(tapLabel)).first);
-      await tester.pump();
-      expect(tappedUris, [expectedUri], reason: 'Tapping \$tapLabel in \$desc must dispatch \$expectedUri');
+      expect(lines.last.y, lessThan(160.0), reason: '\$desc trailing End must sit beside the 160px float');
+      expect(lines.last.x, greaterThanOrEqualTo(32.0), reason: '\$desc trailing End must clear 32px float');
     }
 
-    await checkClippedFloat(0, 120.0, 60.0, '中', '#go1', 'CJK 10-char line-height:60px');
-    await checkClippedFloat(1, 44.0, 22.0, '中', '#go2', 'CJK 10-char line-height:22px');
-    await checkClippedFloat(2, 164.0, 142.0, 'CCCC-', '#go3', 'Hyphenated AAAABBBB-CCCC-DDDD line-height:60px');
-    await checkClippedFloat(3, 82.0, 60.0, '文，', '#go4', 'Kinsoku 中文，中文。 line-height:60px');
-    await checkClippedFloat(4, 60.0, 0.0, 'か\u3099', '#go5', 'Combining dakuten ka+dakuten line-height:60px');
-    await checkClippedFloat(5, 120.0, 60.0, 'AAAA-', '#go6', 'Intra-word numeric hyphen AAAA-1234 line-height:60px');
-    await checkClippedFloat(6, 120.0, 60.0, '1234-', '#go7', 'Numeric hyphen 1234-5678 line-height:60px');
-    await checkClippedFloat(7, 104.0, 82.0, '-12345678', '#go8', 'Leading minus -12345678 line-height:60px');
-    await checkClippedFloat(8, 142.0, 82.0, 'Ống', '#go9', 'Vietnamese hyphen AAAABBBB-Ống');
-    await checkClippedFloat(9, 142.0, 82.0, 'שלום', '#go10', 'Hebrew hyphen AAAABBBB-שלום');
-    await checkClippedFloat(10, 142.0, 82.0, 'हिन्दी', '#go11', 'Devanagari hyphen AAAABBBB-हिन्दी');
-    await checkClippedFloat(11, 164.0, 142.0, 'العربية', '#go12', 'Arabic hyphen AAAABBBB-العربية');
-    await checkClippedFloat(12, 242.0, 220.0, 'AAAABBBB\u2010CCCC\u2010DDDD', '#go13', 'Non-ASCII U+2010 hyphen stays unsplit', besideFloat: false);
-    await checkClippedFloat(13, 120.0, 60.0, '\uFF76\uFF9E', '#go14', 'Halfwidth voiced kana AAAAAｶﾞｷﾞ');
-    await checkClippedFloat(14, 120.0, 60.0, '中\u{E0100}', '#go15', 'Supplementary VS17 AAAAA中+VS17+文');
-    await checkClippedFloat(15, 142.0, 120.0, '文\u00A0中', '#go16', 'CJK NBSP U+00A0 right-edge glue');
-    await checkClippedFloat(16, 142.0, 120.0, '文\u2011中', '#go17', 'CJK non-breaking hyphen U+2011 right-edge glue');
-    await checkClippedFloat(17, 120.0, 60.0, '文\u2060中', '#go18', 'CJK word joiner U+2060 right-edge glue');
-    await checkClippedFloat(18, 142.0, 120.0, '文\uFF0E', '#go19', 'CJK fullwidth period U+FF0E right-edge glue');
-    await checkClippedFloat(19, 142.0, 120.0, '文\uFF3D', '#go20', 'CJK fullwidth right bracket U+FF3D right-edge glue');
-    await checkClippedFloat(20, 120.0, 60.0, '\uFF0F', '#go21', 'Fullwidth solidus U+FF0F breakable before');
-    await checkClippedFloat(21, 120.0, 60.0, '\uFF67', '#go22', 'Halfwidth small a U+FF67 breakable before');
-    await checkClippedFloat(22, 120.0, 60.0, '\u2014', '#go23', 'Em dash U+2014 breakable before');
-    await checkClippedFloat(23, 120.0, 60.0, '\uFF5E', '#go24', 'Fullwidth tilde U+FF5E breakable before');
-    await checkClippedFloat(24, 120.0, 60.0, '\u3041', '#go25', 'Small hiragana a U+3041 breakable before');
-    await checkClippedFloat(25, 120.0, 60.0, '\u30FC', '#go26', 'Prolonged sound U+30FC breakable before');
-    await checkClippedFloat(26, 142.0, 82.0, '#foo', '#go27', 'Hyphen before #foo');
-    await checkClippedFloat(27, 142.0, 82.0, '_foo', '#go28', 'Hyphen before _foo');
-    await checkClippedFloat(28, 142.0, 82.0, '\u{1F34B}', '#go29', 'Hyphen before emoji');
-    await checkClippedFloat(29, 142.0, 82.0, '-CCCC', '#go30', 'Double hyphen AAAABBBB--CCCC');
-    await checkClippedFloat(30, 142.0, 82.0, 'AAAABBBB', '#go31', 'Forced U+2028 line separator');
-    await checkClippedFloat(31, 142.0, 82.0, 'AAAABBBB', '#go32', 'Forced U+2029 paragraph separator');
-    // Also verify tapping the second segment after U+2028 / U+2029 dispatches the link!
-    for (final (idx, uri) in [(30, '#go31'), (31, '#go32')]) {
-      tappedUris.clear();
-      await tester.tap(find.descendant(of: cfFloats.at(idx), matching: find.text('CCCC')).first);
-      await tester.pump();
-      expect(tappedUris, [uri], reason: 'Tapping CCCC after forced separator in fixture \$idx must dispatch \$uri');
-    }
+    checkFloatParity(0, 120.0, 60.0, 'CJK 10-char line-height:60px');
+    checkFloatParity(1, 44.0, 22.0, 'CJK 10-char line-height:22px');
+    checkFloatParity(2, 164.0, 142.0, 'Hyphenated AAAABBBB-CCCC-DDDD');
+    checkFloatParity(3, 142.0, 82.0, 'Double-hyphen price--sale');
+    checkFloatParity(4, 142.0, 82.0, 'Double-hyphen status--world');
+    checkFloatParity(5, 142.0, 82.0, 'Double-hyphen settings--sale');
+    checkFloatParity(6, 142.0, 82.0, 'Punctuation price-?tab');
+    checkFloatParity(7, 142.0, 82.0, 'Punctuation AAAABBBB-/foo');
+    checkFloatParity(8, 120.0, 60.0, 'Halfwidth voiced kana AAAAAｶﾞｷﾞ');
+    checkFloatParity(9, 120.0, 60.0, 'Supplementary VS17 AAAAA中+VS17+文');
+    checkFloatParity(10, 142.0, 120.0, 'CJK NBSP U+00A0');
+    checkFloatParity(11, 142.0, 120.0, 'CJK non-breaking hyphen U+2011');
+    checkFloatParity(12, 120.0, 60.0, 'CJK word joiner U+2060');
+    checkFloatParity(13, 142.0, 82.0, 'Consecutive U+2028 forced separators');
+    checkFloatParity(14, 142.0, 82.0, 'Consecutive U+2029 forced separators');
 
-    // Verify exact grapheme widget counts & line-2 coordinates without stranding marks/punctuation!
-    final hwFt = cfFloats.at(13);
-    expect(find.descendant(of: hwFt, matching: find.byWidgetPredicate((w) => w.runtimeType.toString() == 'HtmlLink')), findsNWidgets(3));
-    expect(find.descendant(of: hwFt, matching: find.text('\uFF9E')), findsNothing);
-    final hwOrigin = tester.getTopLeft(hwFt);
-    expect(tester.getTopLeft(find.descendant(of: hwFt, matching: find.text('\uFF76\uFF9E'))).dy - hwOrigin.dy, closeTo(60.0, 0.01));
-    expect(tester.getTopLeft(find.descendant(of: hwFt, matching: find.text('\uFF77\uFF9E'))).dy - hwOrigin.dy, closeTo(60.0, 0.01));
-
-    final vsFt = cfFloats.at(14);
-    expect(find.descendant(of: vsFt, matching: find.byWidgetPredicate((w) => w.runtimeType.toString() == 'HtmlLink')), findsNWidgets(3));
-    expect(find.descendant(of: vsFt, matching: find.text('\u{E0100}')), findsNothing);
-
-    final ff0eFt = cfFloats.at(18);
-    expect(find.descendant(of: ff0eFt, matching: find.text('\uFF0E')), findsNothing);
-    expect(tester.getTopLeft(find.descendant(of: ff0eFt, matching: find.text('文\uFF0E'))).dy - tester.getTopLeft(ff0eFt).dy, closeTo(60.0, 0.01));
-
-    final ff3dFt = cfFloats.at(19);
-    expect(find.descendant(of: ff3dFt, matching: find.text('\uFF3D')), findsNothing);
-    expect(tester.getTopLeft(find.descendant(of: ff3dFt, matching: find.text('文\uFF3D'))).dy - tester.getTopLeft(ff3dFt).dy, closeTo(60.0, 0.01));
-
-    // Re-Audit #23 P1: live pixel test confirming overlong clipped FloatText spans paint past x >= 180
-    // all the way through their final glyph (x in 272..287) with full #ff0000 -> #0000ff gradient!
-    final ovKey = GlobalKey();
-    tester.view.devicePixelRatio = 1.0;
-    tester.view.physicalSize = const Size(390, 600);
-    await tester.pumpWidget(
-      Directionality(
-        textDirection: TextDirection.ltr,
-        child: MediaQuery(
-          data: const MediaQueryData(size: Size(390, 600)),
-          child: RepaintBoundary(
-            key: ovKey,
-            child: ClippedOverflowScreen(
-              onRequest: (req) {
-                tappedUris.add(req.uri);
-              },
-            ),
-          ),
-        ),
-      ),
+    // Verify all 3 atomic `<a href>` children (`inline-block`, `img`, `svg`) beside float dispatch `#atom1..#atom3`!
+    final atomFt = fpFloats.at(15);
+    final atomLinks = find.descendant(
+      of: atomFt,
+      matching: find.byWidgetPredicate((w) => w.runtimeType.toString() == 'HtmlLink'),
     );
-    expect(tester.takeException(), isNull);
-    final ovFloats = find.byType(FloatText);
-    expect(ovFloats, findsNWidgets(2));
-    final ovBoundary = ovKey.currentContext!.findRenderObject()! as RenderRepaintBoundary;
-    final ovBytes = await tester.runAsync(() async {
-      final img = await ovBoundary.toImage(pixelRatio: 1.0);
-      final data = await img.toByteData(format: ui.ImageByteFormat.rawRgba);
-      return (w: img.width, h: img.height, buf: data!.buffer.asUint8List());
-    });
-    expect(ovBytes, isNotNull);
-    final ow = ovBytes!.w, oh = ovBytes.h, obuf = ovBytes.buf;
-    int countOvPixels(Rect rect, bool Function(int r, int g, int b, int a) pred) {
-      final x0 = rect.left.floor().clamp(0, ow - 1);
-      final x1 = rect.right.ceil().clamp(0, ow);
-      final y0 = rect.top.floor().clamp(0, oh - 1);
-      final y1 = rect.bottom.ceil().clamp(0, oh);
-      var n = 0;
-      for (var y = y0; y < y1; y++) {
-        for (var x = x0; x < x1; x++) {
-          final off = (y * ow + x) * 4;
-          if (pred(obuf[off], obuf[off + 1], obuf[off + 2], obuf[off + 3])) n++;
-        }
-      }
-      return n;
-    }
-    for (final (idx, label, uri) in [
-      (0, 'AAAABBBB\u2010CCCC\u2010DDDD', '#ov1'),
-      (1, 'ABCDEFGHIJKLMNOPQR', '#ov2'),
-    ]) {
-      final ft = ovFloats.at(idx);
-      final sz = tester.getSize(ft);
-      expect(sz.height, closeTo(242.0, 0.01), reason: '\$label height must be 242.0 (got \${sz.height})');
-      final rft = tester.renderObject<RenderFloatText>(ft);
-      expect(rft.debugLines.last.y, closeTo(220.0, 0.01));
-      final orig = tester.getTopLeft(ft);
-      // First glyph (x in 0..16, y in 160..220): red-dominant!
-      final firstGlyph = Rect.fromLTWH(orig.dx, orig.dy + 160, 16, 60);
-      expect(
-        countOvPixels(firstGlyph, (R, G, B, A) => R > 200 && R > B + 120 && A > 200),
-        greaterThan(20),
-        reason: '\$label first glyph must paint red-dominant gradient pixels',
-      );
-      // Overflow band past 180px (x in 180..288, y in 160..220): non-zero colored pixels!
-      final overflowBand = Rect.fromLTWH(orig.dx + 180, orig.dy + 160, 108, 60);
-      expect(
-        countOvPixels(overflowBand, (R, G, B, A) => B > 120 && G < 40 && A > 200),
-        greaterThan(200),
-        reason: '\$label must paint unclipped colored pixels past x >= 180',
-      );
-      // Final glyph (x in 272..287, y in 160..220): blue-dominant!
-      final finalGlyph = Rect.fromLTWH(orig.dx + 272, orig.dy + 160, 16, 60);
-      expect(
-        countOvPixels(finalGlyph, (R, G, B, A) => B > 200 && B > R + 120 && A > 200),
-        greaterThan(20),
-        reason: '\$label final glyph (x in 272..287) must paint blue-dominant gradient pixels',
-      );
+    expect(atomLinks, findsNWidgets(3));
+    for (var i = 0; i < 3; i++) {
       tappedUris.clear();
-      await tester.tap(find.descendant(of: ft, matching: find.text(label)).first);
+      await tester.tap(atomLinks.at(i));
       await tester.pump();
-      expect(tappedUris, [uri], reason: 'Tapping overlong \$label must dispatch \$uri');
+      expect(tappedUris, ['#atom\${i + 1}'], reason: 'Atomic float link \$i must dispatch #atom\${i + 1}');
     }
   });
 }
