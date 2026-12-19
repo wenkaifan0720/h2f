@@ -2861,6 +2861,154 @@ extension _Flow on Emitter {
         );
       }
 
+      bool isCjkUnit(int c) =>
+          (c >= 0x2E80 && c <= 0x9FFF) ||
+          (c >= 0xAC00 && c <= 0xD7AF) ||
+          (c >= 0xF900 && c <= 0xFAFF) ||
+          (c >= 0xFF00 && c <= 0xFFEF);
+
+      bool isAsciiWordChar(int c) =>
+          (c >= 0x30 && c <= 0x39) || (c >= 0x41 && c <= 0x5A) || (c >= 0x61 && c <= 0x7A);
+
+      bool hasInFlowContent(Node cur) {
+        for (final kid in _inFlow(cur)) {
+          if (kid is Run) {
+            final ws = cur.text?['white-space'] ?? 'normal';
+            if (ws == 'pre' || ws == 'pre-wrap' || ws == 'break-spaces') {
+              if (kid.text.isNotEmpty) return true;
+            } else if (kid.text.trim().isNotEmpty) {
+              return true;
+            }
+          } else if (kid is Node) {
+            if (kid.tag == 'br' || kid.tag == 'img' || kid.tag == 'svg' || _atomic(kid)) return true;
+            if (hasInFlowContent(kid)) return true;
+          }
+        }
+        return false;
+      }
+
+      bool isSingleLineInlineBlock(Node cur) {
+        for (final kid in _inFlow(cur)) {
+          if (kid is Node) {
+            if (kid.tag == 'br' || _floated(kid) || _atomic(kid)) return false;
+            final disp = _display(kid);
+            if (disp != 'inline' && disp != 'contents') return false;
+            if (!isSingleLineInlineBlock(kid)) return false;
+          }
+        }
+        return true;
+      }
+
+      bool hasInlineFrame(X x) => switch (x) {
+        Call c => c.name == 'InlineFrameSpan' || c.pos.any(hasInlineFrame) || c.named.values.any(hasInlineFrame),
+        ListX l => l.items.any(hasInlineFrame),
+        _ => false,
+      };
+
+      X scaleAlphaX(X node, double factor) {
+        if (factor >= 1.0 - 1e-4) return node;
+        if (node is Tok && node.kind == 'c') {
+          final inner = node.value;
+          if (inner is Call && inner.name == 'Color' && inner.pos.length == 1 && inner.pos.single is Lit) {
+            final hex = (inner.pos.single as Lit).code;
+            if (hex.startsWith('0x') || hex.startsWith('0X')) {
+              final argb = int.tryParse(hex.substring(2), radix: 16);
+              if (argb != null) {
+                final a = (((argb >>> 24) & 0xFF) * factor).round().clamp(0, 255);
+                final scaled = (a << 24) | (argb & 0x00FFFFFF);
+                return _color(_hex(scaled)) ?? node;
+              }
+            }
+          }
+          return node;
+        }
+        if (node is Call) {
+          if (node.name == 'Color' && node.pos.length == 1 && node.pos.single is Lit) {
+            final hex = (node.pos.single as Lit).code;
+            if (hex.startsWith('0x') || hex.startsWith('0X')) {
+              final argb = int.tryParse(hex.substring(2), radix: 16);
+              if (argb != null) {
+                final a = (((argb >>> 24) & 0xFF) * factor).round().clamp(0, 255);
+                final scaled = (a << 24) | (argb & 0x00FFFFFF);
+                return Call('Color', pos: [Lit('0x${scaled.toRadixString(16).padLeft(8, '0').toUpperCase()}')]);
+              }
+            }
+          }
+          return Call(
+            node.name,
+            pos: [for (final p in node.pos) scaleAlphaX(p, factor)],
+            named: {for (final e in node.named.entries) e.key: scaleAlphaX(e.value, factor)},
+            ctorConst: node.ctorConst,
+          )..sourceNode = node.sourceNode;
+        }
+        if (node is ListX) {
+          return ListX([for (final item in node.items) scaleAlphaX(item, factor)]);
+        }
+        return node;
+      }
+
+      Map<String, String> scaleStyleTextAlpha(Map<String, String> st, Node node, double factor) {
+        final origArgb = _effectiveTextFillArgb(st, node: node);
+        if (origArgb == null || (origArgb >>> 24) == 0) return st;
+        final a = (((origArgb >>> 24) & 0xFF) * factor).round().clamp(0, 255);
+        final r = (origArgb >>> 16) & 0xFF;
+        final g = (origArgb >>> 8) & 0xFF;
+        final b = origArgb & 0xFF;
+        return {
+          ...st,
+          'color': 'rgba($r, $g, $b, ${(a / 255.0).toStringAsFixed(4)})',
+          '_raw-fill': '1',
+        }..remove('-webkit-text-fill-color');
+      }
+
+      bool hasBreakableOpportunity(String text) {
+        for (var i = 0; i < text.length; i++) {
+          final c = text.codeUnitAt(i);
+          if (c == 0x20 || c == 0x09 || c == 0x0A || c == 0x200B || isCjkUnit(c)) return true;
+          if (c == 0x2D && i > 0 && isAsciiWordChar(text.codeUnitAt(i - 1))) return true;
+        }
+        return false;
+      }
+
+      bool canWrapOpacityGroup(Node kn, Map<String, String> kt, Edges pad, Edges bor) {
+        final (ka, kd, _, _) = _fontBox(kt);
+        final klh = _lineHeightPx(kt);
+        if (klh < ka + kd - 0.01) return false;
+        final kAbove = ka + ((klh - ka - kd) / 2).floorToDouble();
+        final topLead = math.max(0.0, kAbove - ka);
+        final botLead = math.max(0.0, klh - kAbove - kd);
+        if (pad.t + bor.t > topLead + 0.01 || pad.b + bor.b > botLead + 0.01) return false;
+        var hasContent = false;
+        bool walk(Node cur, Map<String, String> curT, bool isRoot) {
+          if (!isRoot) {
+            final va = cur['vertical-align'];
+            if (va != null && va != 'baseline') return false;
+            if ((_opacity(cur['opacity']) ?? 1.0) < 1.0 - 1e-4) return false;
+          }
+          final ws = curT['white-space'] ?? cur['white-space'] ?? 'normal';
+          final canWrap = ws != 'nowrap' && ws != 'pre' && (curT['text-wrap-mode'] ?? cur['text-wrap-mode']) != 'nowrap';
+          for (final kid in _inFlow(cur)) {
+            if (kid is Run) {
+              final part = kid.text.replaceAll(RegExp(r'[ \n\r\t\f]+'), ' ');
+              if (part.isEmpty) continue;
+              if (canWrap && hasBreakableOpportunity(part)) return false;
+              if (part.trim().isNotEmpty) hasContent = true;
+            } else if (kid is Node) {
+              if (kid.tag == 'br' || kid.tag == 'wbr' || _floated(kid) || _atomic(kid)) return false;
+              if (!walk(kid, kid.text ?? curT, false)) return false;
+            }
+          }
+          return true;
+        }
+
+        return walk(kn, kt, true) && hasContent;
+      }
+
+      final (rootA, rootD, _, _) = _fontBox(t);
+      final rootLh = _lineHeightPx(t);
+      final rootAbove = rootA + ((rootLh - rootA - rootD) / 2).floorToDouble();
+      final rootBelow = rootLh - rootAbove;
+
       List<X> buildSpans(
         List<Kid> items,
         Map<String, String> parentT,
@@ -2870,6 +3018,8 @@ extension _Flow on Emitter {
         bool hasShiftAncestor = false,
         double ancMaxAbove = 0.0,
         double ancMaxBelow = 0.0,
+        double activeOpacity = 1.0,
+        bool liftWordWidgets = false,
       }) {
         final out = <X>[];
         for (final k in items) {
@@ -2878,13 +3028,25 @@ extension _Flow on Emitter {
             if (spaced && part.startsWith(' ')) part = part.substring(1);
             if (part.isEmpty) continue;
             spaced = part.endsWith(' ');
-            if (pendingStrut && part.startsWith(' ')) flushWordStrut(out);
+            if (pendingStrut && (part.startsWith(' ') || part.startsWith(_Text._zwsp) || isCjkUnit(part.codeUnitAt(0)))) {
+              flushWordStrut(out);
+            }
             final partHasEmoji = _Text._emoji.hasMatch(part);
             if (partHasEmoji) foundEmoji = true;
-            final runClip = _nearestTextClip(parentNode);
+            final runClip = activeOpacity <= 0 ? null : _nearestTextClip(parentNode);
             final runFillArgb = _effectiveTextFillArgb(parentT, node: parentNode);
+            final (runA, runD, _, _) = _fontBox(parentT);
+            final runLh = _lineHeightPx(parentT);
+            final runAbove = runA + ((runLh - runA - runD) / 2).floorToDouble();
             Call emitBaselineWidget(X child) {
-              if (hasShiftAncestor) recordWordStrut(ancMaxAbove, ancMaxBelow);
+              final wsAbove = runAbove + activeVaShift;
+              final wsBelow = runLh - wsAbove;
+              if (hasShiftAncestor &&
+                  (activeVaShift.abs() <= 1e-4 ||
+                      ancMaxAbove > wsAbove + 0.01 ||
+                      ancMaxBelow > math.max(rootBelow, wsBelow) + 0.01)) {
+                recordWordStrut(ancMaxAbove, ancMaxBelow);
+              }
               return activeVaShift.abs() > 1e-4
                   ? wrapShiftedWidget(
                       child,
@@ -2902,6 +3064,22 @@ extension _Flow on Emitter {
                         'child': child,
                       },
                     );
+            }
+            if (activeOpacity <= 0 && partHasEmoji && part.trim().isNotEmpty) {
+              X w = Call(
+                'Opacity',
+                named: {
+                  'opacity': nx(0),
+                  'child': Call(
+                    'Text',
+                    pos: [Lit(str(part))],
+                    named: {'style': _textStyle(_stripPositiveLeading(parentT), emoji: true, node: parentNode)},
+                  ),
+                },
+              );
+              if (activeLink != null) w = _ownerOf(activeLink, _tapOf(activeLink, w));
+              out.add(emitBaselineWidget(w));
+              continue;
             }
             if (runClip != null &&
                 !runClip.wholeBox &&
@@ -2937,12 +3115,15 @@ extension _Flow on Emitter {
                     if (!tokHasNonEmoji) {
                       final emojiSt = {..._inEmojiFace(parentT), 'color': '#000000', '_raw-fill': '1'}
                         ..remove('-webkit-text-fill-color');
-                      if (activeLink != null || activeVaShift.abs() > 1e-4) {
+                      if (activeLink != null || activeVaShift.abs() > 1e-4 || activeOpacity < 1.0 - 1e-4) {
                         X w = Call(
                           'Text',
                           pos: [Lit(str(tok))],
                           named: {'style': _textStyle(_stripPositiveLeading(emojiSt), emoji: true, node: parentNode)},
                         );
+                        if (activeOpacity < 1.0 - 1e-4) {
+                          w = Call('Opacity', named: {'opacity': nx(_round6(activeOpacity)), 'child': w});
+                        }
                         if (activeLink != null) w = _ownerOf(activeLink, _tapOf(activeLink, w));
                         out.add(emitBaselineWidget(w));
                       } else {
@@ -2983,6 +3164,9 @@ extension _Flow on Emitter {
                       stripLineHeight: true,
                       rawLayers: runClip.layers,
                     );
+                    if (activeOpacity < 1.0 - 1e-4) {
+                      masked = Call('Opacity', named: {'opacity': nx(_round6(activeOpacity)), 'child': masked});
+                    }
                     if (activeLink != null) masked = _ownerOf(activeLink, _tapOf(activeLink, masked));
                     out.add(emitBaselineWidget(masked));
                   }
@@ -3012,6 +3196,9 @@ extension _Flow on Emitter {
                   stripLineHeight: true,
                   rawLayers: runClip.layers,
                 );
+                if (activeOpacity < 1.0 - 1e-4) {
+                  masked = Call('Opacity', named: {'opacity': nx(_round6(activeOpacity)), 'child': masked});
+                }
                 if (activeLink != null) masked = _ownerOf(activeLink, _tapOf(activeLink, masked));
                 out.add(emitBaselineWidget(masked));
                 continue;
@@ -3019,12 +3206,15 @@ extension _Flow on Emitter {
               if (!hasNonEmoji && partHasEmoji) {
                 final emojiSt = {..._inEmojiFace(parentT), 'color': '#000000', '_raw-fill': '1'}
                   ..remove('-webkit-text-fill-color');
-                if (activeLink != null || activeVaShift.abs() > 1e-4) {
+                if (activeLink != null || activeVaShift.abs() > 1e-4 || activeOpacity < 1.0 - 1e-4) {
                   X w = Call(
                     'Text',
                     pos: [Lit(str(part))],
                     named: {'style': _textStyle(_stripPositiveLeading(emojiSt), emoji: true, node: parentNode)},
                   );
+                  if (activeOpacity < 1.0 - 1e-4) {
+                    w = Call('Opacity', named: {'opacity': nx(_round6(activeOpacity)), 'child': w});
+                  }
                   if (activeLink != null) w = _ownerOf(activeLink, _tapOf(activeLink, w));
                   out.add(emitBaselineWidget(w));
                 } else {
@@ -3056,7 +3246,7 @@ extension _Flow on Emitter {
                   'softWrap': wrapsWord ? null : const Lit('false'),
                   'overflow': wrapsWord ? null : const Lit('TextOverflow.visible'),
                 };
-                final X textW;
+                X textW;
                 if (!hasEm) {
                   textW = Call('Text', pos: [_Text._paragraphLiteral(tok)], named: named);
                 } else {
@@ -3071,6 +3261,9 @@ extension _Flow on Emitter {
                     runs.add((sub, st));
                   }
                   textW = _rich(runs, linkBaseT, named, true, runNodes, parentNode);
+                }
+                if (activeOpacity <= 0) {
+                  textW = Call('Opacity', named: {'opacity': nx(0), 'child': textW});
                 }
                 return _ownerOf(activeLink, _tapOf(activeLink, textW));
               }
@@ -3091,36 +3284,154 @@ extension _Flow on Emitter {
               continue;
             }
             // Leaf runs under a `vertical-align` ancestor: paint shifted glyphs
-            // natively via `OffsetSpan(dy: -activeVaShift)` and attach ONE
-            // zero-width `TopBaseline` height strut per complete whitespace-
-            // delimited word (glued with U+2060) so line heights grow accurately
-            // across wrapped lines without EVER breaking inside words!
-            if (activeVaShift.abs() > 1e-4 || hasShiftAncestor) {
-              for (final m in RegExp(r'[ \t\n]+|[^ \t\n]+').allMatches(part)) {
-                final tok = m[0]!;
-                if (tok.trim().isEmpty) {
-                  flushWordStrut(out);
-                  out.add(Call('TextSpan', named: {'text': Lit(str(tok))}));
-                } else {
-                  if (activeVaShift.abs() > 1e-4) {
-                    _usesCssBox = true;
-                    out.add(Call('OffsetSpan', named: {'dy': nx(_round6(-activeVaShift)), 'text': Lit(str(tok))}));
+            // natively via `OffsetSpan(dy: -activeVaShift)` (or lifted baseline
+            // `WidgetSpan`s when a shifted larger font would otherwise inflate
+            // unshifted line metrics) and attach ONE zero-width `TopBaseline`
+            // height strut per breakable unit (spaces, `\u200B`, internal `-`,
+            // CJK) glued with U+2060 while respecting `white-space: nowrap`.
+            if (activeVaShift.abs() > 1e-4 || hasShiftAncestor || liftWordWidgets) {
+              final runWs = parentT['white-space'] ?? parentNode['white-space'] ?? 'normal';
+              final canWrapRun =
+                  runWs != 'nowrap' && runWs != 'pre' && (parentT['text-wrap-mode'] ?? parentNode['text-wrap-mode']) != 'nowrap';
+              final rtl = _rtl(parentNode);
+              final liftedBaseT = liftWordWidgets ? _stripPositiveLeading(parentT) : parentT;
+
+              void emitRunPiece(String tok, {bool forceWidget = false}) {
+                if (liftWordWidgets || forceWidget) {
+                  final baseT = forceWidget ? _stripPositiveLeading(parentT) : liftedBaseT;
+                  final parts = _Text._emojiParts(tok, primary: _face(baseT));
+                  final hasEm = parts.any((p) => p.$2);
+                  final named = <String, X?>{
+                    'style': _textStyle(baseT, emoji: hasEm, node: parentNode),
+                    'textDirection': rtl ? const Lit('TextDirection.rtl') : null,
+                    'softWrap': const Lit('false'),
+                    'overflow': const Lit('TextOverflow.visible'),
+                  };
+                  X wordW;
+                  if (!hasEm) {
+                    wordW = Call('Text', pos: [_Text._paragraphLiteral(tok)], named: named);
                   } else {
-                    out.add(Call('TextSpan', named: {'text': Lit(str(tok))}));
+                    final runs = <(String, Map<String, String>)>[];
+                    final runNodes = <Map<String, String>, Node>{};
+                    for (final (sub, isEm) in parts) {
+                      final st = isEm ? _inEmojiFace(baseT) : baseT;
+                      runNodes[st] = parentNode;
+                      runs.add((sub, st));
+                    }
+                    wordW = _rich(runs, baseT, named, true, runNodes, parentNode);
                   }
-                  recordWordStrut(ancMaxAbove, ancMaxBelow);
+                  if (activeOpacity <= 0) {
+                    wordW = Call('Opacity', named: {'opacity': nx(0), 'child': wordW});
+                  }
+                  out.add(emitBaselineWidget(wordW));
+                } else if (activeVaShift.abs() > 1e-4) {
+                  _usesCssBox = true;
+                  out.add(Call('OffsetSpan', named: {'dy': nx(_round6(-activeVaShift)), 'text': Lit(str(tok))}));
+                } else {
+                  out.add(Call('TextSpan', named: {'text': Lit(str(tok))}));
+                }
+              }
+
+              void emitSpacePiece(String wsTok) {
+                flushWordStrut(out);
+                if (liftWordWidgets) {
+                  final spaceSt = {...parentT, 'line-height': '0.01px'};
+                  out.add(
+                    Call(
+                      'TextSpan',
+                      named: {'text': Lit(str(wsTok)), 'style': _textStyle(spaceSt, node: parentNode)},
+                    ),
+                  );
+                } else {
+                  out.add(Call('TextSpan', named: {'text': Lit(str(wsTok))}));
+                }
+              }
+
+              if (!canWrapRun) {
+                final nbPart = part.replaceAll(' ', '\u00A0').replaceAll(_Text._zwsp, '');
+                final hasInnerHardBreak = nbPart.codeUnits.any((c) => c == 0x2D || isCjkUnit(c));
+                emitRunPiece(nbPart, forceWidget: hasInnerHardBreak);
+                if (!liftWordWidgets && !hasInnerHardBreak) recordWordStrut(ancMaxAbove, ancMaxBelow);
+              } else {
+                var i = 0;
+                while (i < part.length) {
+                  final c = part.codeUnitAt(i);
+                  if (c == 0x20 || c == 0x09 || c == 0x0A) {
+                    final start = i;
+                    while (i < part.length) {
+                      final cc = part.codeUnitAt(i);
+                      if (cc != 0x20 && cc != 0x09 && cc != 0x0A) break;
+                      i++;
+                    }
+                    emitSpacePiece(part.substring(start, i));
+                    continue;
+                  }
+                  if (c == 0x200B) {
+                    flushWordStrut(out);
+                    out.add(Call('TextSpan', named: {'text': Lit(str(_Text._zwsp))}));
+                    i++;
+                    continue;
+                  }
+                  if (isCjkUnit(c)) {
+                    if (pendingStrut) {
+                      flushWordStrut(out);
+                      out.add(Call('TextSpan', named: {'text': Lit(str(_Text._zwsp))}));
+                    }
+                    emitRunPiece(part.substring(i, i + 1));
+                    if (!liftWordWidgets) recordWordStrut(ancMaxAbove, ancMaxBelow);
+                    flushWordStrut(out);
+                    i++;
+                    if (i < part.length) {
+                      final nextC = part.codeUnitAt(i);
+                      if (nextC != 0x20 && nextC != 0x09 && nextC != 0x0A && nextC != 0x200B) {
+                        out.add(Call('TextSpan', named: {'text': Lit(str(_Text._zwsp))}));
+                      }
+                    }
+                    continue;
+                  }
+                  final start = i;
+                  var brokeOnHyphen = false;
+                  while (i < part.length) {
+                    final cc = part.codeUnitAt(i);
+                    if (cc == 0x20 || cc == 0x09 || cc == 0x0A || cc == 0x200B || isCjkUnit(cc)) break;
+                    final prevWord = i > start ? isAsciiWordChar(part.codeUnitAt(i - 1)) : (start == 0 && !spaced);
+                    if (cc == 0x2D && prevWord) {
+                      i++;
+                      brokeOnHyphen = true;
+                      break;
+                    }
+                    i++;
+                  }
+                  emitRunPiece(part.substring(start, i));
+                  if (!liftWordWidgets) recordWordStrut(ancMaxAbove, ancMaxBelow);
+                  if (brokeOnHyphen) {
+                    flushWordStrut(out);
+                    if (i < part.length) {
+                      final nextC = part.codeUnitAt(i);
+                      if (nextC != 0x20 && nextC != 0x09 && nextC != 0x0A && nextC != 0x200B) {
+                        out.add(Call('TextSpan', named: {'text': Lit(str(_Text._zwsp))}));
+                      }
+                    }
+                  }
                 }
               }
               continue;
             }
             if (pendingStrut) {
-              final wsMatch = RegExp(r'[ \t\n]+').firstMatch(part);
-              if (wsMatch != null) {
-                if (wsMatch.start > 0) {
-                  out.add(Call('TextSpan', named: {'text': Lit(str(part.substring(0, wsMatch.start)))}));
+              var breakIdx = -1;
+              for (var i = 0; i < part.length; i++) {
+                final c = part.codeUnitAt(i);
+                if (c == 0x20 || c == 0x09 || c == 0x0A || c == 0x200B || isCjkUnit(c)) {
+                  breakIdx = i;
+                  break;
+                }
+              }
+              if (breakIdx >= 0) {
+                if (breakIdx > 0) {
+                  out.add(Call('TextSpan', named: {'text': Lit(str(part.substring(0, breakIdx)))}));
                 }
                 flushWordStrut(out);
-                out.add(Call('TextSpan', named: {'text': Lit(str(part.substring(wsMatch.start)))}));
+                out.add(Call('TextSpan', named: {'text': Lit(str(part.substring(breakIdx)))}));
                 continue;
               }
             }
@@ -3135,7 +3446,13 @@ extension _Flow on Emitter {
             continue;
           }
           if (kn.tag == 'wbr') {
-            out.add(Call('TextSpan', named: {'text': Lit(str(_Text._zwsp))}));
+            final ws = parentT['white-space'] ?? parentNode['white-space'] ?? 'normal';
+            final canWrapParent =
+                ws != 'nowrap' && ws != 'pre' && (parentT['text-wrap-mode'] ?? parentNode['text-wrap-mode']) != 'nowrap';
+            if (canWrapParent) {
+              flushWordStrut(out);
+              out.add(Call('TextSpan', named: {'text': Lit(str(_Text._zwsp))}));
+            }
             continue;
           }
           if (_floated(kn)) {
@@ -3148,6 +3465,11 @@ extension _Flow on Emitter {
             if (!_contentWide(child)) child = Call('IntrinsicWidth', named: {'child': child});
             final m = _marginEdges(kn);
             if (!m.isZero) child = _pad(m, child);
+            if (activeOpacity <= 0) {
+              child = Call('Opacity', named: {'opacity': nx(0), 'child': child});
+            } else if (activeOpacity < 1.0 - 1e-4) {
+              child = Call('Opacity', named: {'opacity': nx(_round6(activeOpacity)), 'child': child});
+            }
             if (activeLink != null &&
                 !(kn.tag == 'a' && kn.attrs.containsKey('href')) &&
                 (kn.callback == null || kn.callback!.isEmpty)) {
@@ -3166,7 +3488,8 @@ extension _Flow on Emitter {
               if (l != null) ownAtomicShift = l.px + (l.share ?? 0) * _lineHeightPx(parentT);
             }
             final totalAtomicShift = activeVaShift + ownAtomicShift;
-            final bottomBase = _baselineAtBottom(kn) || kn.tag == 'img';
+            final isEmptyInlineBlock = _display(kn) == 'inline-block' && !hasInFlowContent(kn);
+            final bottomBase = _baselineAtBottom(kn) || kn.tag == 'img' || kn.tag == 'svg' || isEmptyInlineBlock;
             var align = bottomBase ? 'PlaceholderAlignment.aboveBaseline' : 'PlaceholderAlignment.baseline';
             if (va == 'middle') {
               align = 'PlaceholderAlignment.baseline';
@@ -3198,15 +3521,37 @@ extension _Flow on Emitter {
                   );
                 } else {
                   final fixedH = px(kn['height']);
-                  if (fixedH != null) {
+                  final bH = fixedH == null
+                      ? null
+                      : (kn['box-sizing'] == 'border-box'
+                            ? fixedH
+                            : fixedH + _padding(kn).v + _border(kn).v);
+                  if (bH != null) {
                     _usesCssBox = true;
                     align = 'PlaceholderAlignment.baseline';
                     child = Call(
                       'TopBaseline',
-                      named: {'at': nx(_round6(fixedH + m.v + totalAtomicShift)), 'child': child},
+                      named: {'at': nx(_round6(bH + m.v + totalAtomicShift)), 'child': child},
+                    );
+                  } else {
+                    child = Call(
+                      'Transform.translate',
+                      named: {'offset': Call('Offset', pos: [nx(0), nx(_round6(-totalAtomicShift))]), 'child': child},
                     );
                   }
                 }
+              } else if (_display(kn) == 'inline-block' && isSingleLineInlineBlock(kn)) {
+                final ct = kn.text ?? parentT;
+                final (ca, cd, _, _) = _fontBox(ct);
+                final clh = _lineHeightPx(ct);
+                final cAbove = ca + ((clh - ca - cd) / 2).floorToDouble();
+                final cPad = _padding(kn), cBor = _border(kn);
+                _usesCssBox = true;
+                align = 'PlaceholderAlignment.baseline';
+                child = Call(
+                  'TopBaseline',
+                  named: {'at': nx(_round6(m.t + cBor.t + cPad.t + cAbove + totalAtomicShift)), 'child': child},
+                );
               } else {
                 child = Call(
                   'Transform.translate',
@@ -3237,12 +3582,14 @@ extension _Flow on Emitter {
           // style deltas and box frames (`InlineFrameSpan` + `edgeSpan`) across
           // wrapped lines.
           final kt = kn.text ?? parentT;
+          final ownOp = _opacity(kn['opacity']);
+          final nextOpacity = (activeOpacity * (ownOp ?? 1.0)).clamp(0.0, 1.0);
           final nextLink = (!options.referenceOnly && kn.tag == 'a' && kn.attrs.containsKey('href')) ? kn : activeLink;
           final Edges pad = _padding(kn), bor = _border(kn), mar = _marginEdges(kn);
           final prevUse = _useNode;
           _useNode = kn;
           final Tok? styleTok;
-          final List<Call> decs;
+          List<Call> decs;
           final String? bgRaw;
           final bool hasBg;
           final X? radius;
@@ -3258,7 +3605,7 @@ extension _Flow on Emitter {
             radius = radRes.$1;
             rounded = radRes.$2;
             final border = bor.isZero ? null : _borderX(kn, bor, rounded);
-            final selfMasked = !options.referenceOnly && _canInlineSelfMaskedSpan(kn, parentT);
+            final selfMasked = nextOpacity > 0 && !options.referenceOnly && _canInlineSelfMaskedSpan(kn, parentT);
             final firstTextIdx = selfMasked ? _firstUnoccludedTextLayerIndex(kn) : null;
             final canLiftUpper = selfMasked &&
                 pad.t == 0 &&
@@ -3343,6 +3690,9 @@ extension _Flow on Emitter {
                       },
                     );
                   }
+                  if (nextOpacity < 1.0 - 1e-4) {
+                    masked = Call('Opacity', named: {'opacity': nx(_round6(nextOpacity)), 'child': masked});
+                  }
                   if (nextLink != null) {
                     masked = _ownerOf(nextLink, _tapOf(nextLink, masked));
                   }
@@ -3361,7 +3711,9 @@ extension _Flow on Emitter {
                 }
               }
             }
-            decs = liftedUpper
+            decs = nextOpacity <= 0
+                ? const <Call>[]
+                : liftedUpper
                 ? _inlineBoxDecorations(
                     kn,
                     paintColor: hasBg,
@@ -3392,6 +3744,131 @@ extension _Flow on Emitter {
           final nextMaxAbove = nextHasShift ? math.max(ancMaxAbove, kAbove + totalVaShift) : ancMaxAbove;
           final nextMaxBelow = nextHasShift ? math.max(ancMaxBelow, kBelow - totalVaShift) : ancMaxBelow;
 
+          // Unbreakable inline span with `0 < opacity < 1`: wrap the entire
+          // painted box + text group in ONE `Opacity` widget for exact CSS
+          // group opacity without inflating line height or losing `vertical-align`.
+          if (nextOpacity > 0 && nextOpacity < 1.0 - 1e-4 && !liftedUpper && canWrapOpacityGroup(kn, kt, pad, bor)) {
+            final savedSpaced = spaced;
+            final savedPending = pendingStrut;
+            final savedAbove = pendingAbove;
+            final savedBelow = pendingBelow;
+            pendingStrut = false;
+            pendingAbove = 0.0;
+            pendingBelow = 0.0;
+            final groupSpans = buildSpans(
+              _inFlow(kn),
+              kt,
+              kn,
+              activeLink: null,
+              activeVaShift: 0.0,
+              hasShiftAncestor: false,
+              ancMaxAbove: kAbove,
+              ancMaxBelow: kBelow,
+              activeOpacity: 1.0,
+              liftWordWidgets: false,
+            );
+            pendingStrut = savedPending;
+            pendingAbove = savedAbove;
+            pendingBelow = savedBelow;
+            if (groupSpans.isEmpty) continue;
+            final rtl = _rtl(kn);
+            final innerStyleT = _stripPositiveLeading(kt);
+            final prevUseGroup = _useNode;
+            _useNode = kn;
+            final X innerStyle;
+            try {
+              innerStyle = _textStyle(innerStyleT, emoji: foundEmoji, node: kn);
+            } finally {
+              _useNode = prevUseGroup;
+            }
+            X groupW;
+            if (groupSpans.length == 1 &&
+                groupSpans.single is Call &&
+                (groupSpans.single as Call).name == 'TextSpan' &&
+                (groupSpans.single as Call).named['style'] == null &&
+                (groupSpans.single as Call).named['children'] == null &&
+                (groupSpans.single as Call).named['text'] != null) {
+              groupW = Call(
+                'Text',
+                pos: [(groupSpans.single as Call).named['text']!],
+                named: {
+                  'style': innerStyle,
+                  'textDirection': rtl ? const Lit('TextDirection.rtl') : null,
+                  'softWrap': const Lit('false'),
+                  'overflow': const Lit('TextOverflow.visible'),
+                },
+              );
+            } else {
+              final needsFrames = groupSpans.any(hasInlineFrame);
+              final fs = px(kt['font-size']) ?? 16.0;
+              groupW = Call(
+                'Text.rich',
+                pos: [Call('TextSpan', named: {'style': innerStyle, 'children': ListX(groupSpans)})],
+                named: {
+                  'textDirection': rtl ? const Lit('TextDirection.rtl') : null,
+                  'softWrap': const Lit('false'),
+                  'overflow': const Lit('TextOverflow.visible'),
+                  if (needsFrames) 'strutStyle': Call('StrutStyle', named: {'fontSize': nx(fs)}),
+                },
+              );
+              if (needsFrames) {
+                _usesCssBox = true;
+                groupW = Call('InlineFrames', named: {'child': groupW});
+              }
+            }
+            final boxInset = pad + bor;
+            if (!boxInset.isZero) {
+              groupW = Call('Padding', named: {'padding': _insets(boxInset, of: kn), 'child': groupW});
+            }
+            for (var j = decs.length - 1; j >= 0; j--) {
+              groupW = Call('DecoratedBox', named: {'decoration': decs[j], 'child': groupW});
+            }
+            groupW = Call('Opacity', named: {'opacity': nx(_round6(nextOpacity)), 'child': groupW});
+            if (nextLink != null) {
+              groupW = _ownerOf(nextLink, _tapOf(nextLink, groupW));
+            }
+            if (!savedSpaced && mar.l == 0) {
+              out.add(Call('TextSpan', named: {'text': Lit(str('\u2060'))}));
+            }
+            if (mar.l > 0) out.add(Call('edgeSpan', pos: [nx(mar.l)], ctorConst: false));
+            out.add(
+              wrapShiftedWidget(
+                groupW,
+                kt: kt,
+                kn: kn,
+                pad: pad,
+                bor: bor,
+                totalShift: totalVaShift,
+              )..sourceNode = kn,
+            );
+            if (mar.r > 0) out.add(Call('edgeSpan', pos: [nx(mar.r)], ctorConst: false));
+            final wsAbove = kAbove + totalVaShift;
+            final wsBelow = klh - wsAbove;
+            if (nextHasShift && (nextMaxAbove > wsAbove + 0.01 || nextMaxBelow > math.max(rootBelow, wsBelow) + 0.01)) {
+              recordWordStrut(nextMaxAbove, nextMaxBelow);
+            }
+            spaced = false;
+            continue;
+          }
+
+          Map<String, String> effKt = kt;
+          if (nextOpacity <= 0) {
+            effKt = {
+              ...kt,
+              'color': 'rgba(0, 0, 0, 0)',
+              '_raw-fill': '1',
+              'text-decoration-line': 'none',
+            }..remove('-webkit-text-fill-color')..remove('text-shadow');
+          } else if (nextOpacity < 1.0 - 1e-4) {
+            final scaleFactor = kn.text != null ? nextOpacity : (ownOp ?? 1.0);
+            if (scaleFactor < 1.0 - 1e-4) {
+              effKt = scaleStyleTextAlpha(kt, kn, scaleFactor);
+            }
+            if (decs.isNotEmpty) {
+              decs = [for (final d in decs) scaleAlphaX(d, nextOpacity) as Call];
+            }
+          }
+
           if (liftedUpper && liftedMasked != null && totalVaShift.abs() > 1e-4) {
             liftedKids = [
               wrapShiftedWidget(
@@ -3403,25 +3880,49 @@ extension _Flow on Emitter {
                 totalShift: totalVaShift,
               ),
             ];
-            if (nextHasShift) recordWordStrut(nextMaxAbove, nextMaxBelow);
+            final wsAbove = kAbove + totalVaShift;
+            final wsBelow = klh - wsAbove;
+            if (nextHasShift && (nextMaxAbove > wsAbove + 0.01 || nextMaxBelow > math.max(rootBelow, wsBelow) + 0.01)) {
+              recordWordStrut(nextMaxAbove, nextMaxBelow);
+            }
           }
+
+          // When a shifted inline span has a larger font/line-height whose
+          // unshifted `kAbove` or `kBelow` exceeds the shifted line bounds
+          // (e.g. `font: 32px/38px; vertical-align: -8px`), emit lifted
+          // baseline `WidgetSpan`s instead of `OffsetSpan` and omit the
+          // unshifted `font-size`/`line-height` from `styleTok` so
+          // `FloatText._measureLine` never inflates on the unshifted ascent
+          // and `OffsetSpan` never clips visible glyphs.
+          final ownStrutInflates =
+              totalVaShift.abs() > 1e-4 && (kAbove > nextMaxAbove + 0.01 || kBelow > nextMaxBelow + 0.01);
+          final nextLiftWords = liftWordWidgets || ownStrutInflates;
 
           final kidsOut = liftedKids ??
               buildSpans(
                 _inFlow(kn),
-                kt,
+                effKt,
                 kn,
                 activeLink: nextLink,
                 activeVaShift: totalVaShift,
                 hasShiftAncestor: nextHasShift,
                 ancMaxAbove: nextMaxAbove,
                 ancMaxBelow: nextMaxBelow,
+                activeOpacity: nextOpacity,
+                liftWordWidgets: nextLiftWords,
               );
           if (kidsOut.isEmpty) continue;
+          final frameStyleKt = ownStrutInflates
+              ? ({
+                  ...effKt,
+                  'font-size': parentT['font-size'] ?? '16px',
+                  'line-height': parentT['line-height'] ?? 'normal',
+                })
+              : effKt;
           final prevUseStyle = _useNode;
           _useNode = kn;
           try {
-            styleTok = _spanStyle(kt, parentT, foundEmoji, node: kn, parentNode: parentNode);
+            styleTok = _spanStyle(frameStyleKt, parentT, foundEmoji, node: kn, parentNode: parentNode);
           } finally {
             _useNode = prevUseStyle;
           }
@@ -3494,10 +3995,6 @@ extension _Flow on Emitter {
         return out;
       }
 
-      final (rootA, rootD, _, _) = _fontBox(t);
-      final rootLh = _lineHeightPx(t);
-      final rootAbove = rootA + ((rootLh - rootA - rootD) / 2).floorToDouble();
-      final rootBelow = rootLh - rootAbove;
       final built = buildSpans(run, t, n, ancMaxAbove: rootAbove, ancMaxBelow: rootBelow);
       // Strip trailing collapsible space on the final text span.
       if (built.isNotEmpty && built.last is Call) {
