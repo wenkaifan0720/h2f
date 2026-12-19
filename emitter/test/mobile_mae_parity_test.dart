@@ -1424,6 +1424,254 @@ void main() {
       });
       expect(RegExp(r'ShaderMask\(').allMatches(wrapMarginSpan).length, 3);
       expect(wrapMarginSpan, contains("TextSpan(text: ' '"));
+
+      // 17. Re-Audit #5 P1: inline `<span style="background-color: red; background-clip: text; color: transparent">Red</span>`
+      // (both unpadded and padded) must NEVER paint an opaque solid red BoxDecoration box!
+      final inlineSolidClip = _emit({
+        'id': 'p_isc',
+        'tag': 'p',
+        'style': {'display': 'block', 'width': '260px', 'color': '#111111'},
+        'text': {'font-family': 'sans-serif', 'font-size': '16px', 'line-height': '24px', 'color': '#111111'},
+        'children': [
+          {'text': 'Hi '},
+          {
+            'id': 's_isc',
+            'tag': 'span',
+            'style': {
+              'display': 'inline',
+              'background-color': '#ff0000',
+              'background-clip': 'text',
+              'color': 'transparent',
+            },
+            'text': {'font-family': 'sans-serif', 'font-size': '16px', 'line-height': '24px', 'color': 'transparent'},
+            'children': [
+              {'text': 'Red'},
+            ],
+          },
+        ],
+      });
+      expect(inlineSolidClip, contains('GlyphBackgroundSpan('));
+      expect(inlineSolidClip, contains('Color(0xFFFF0000)'));
+      expect(inlineSolidClip, isNot(contains('BoxDecoration(')));
+
+      final inlineSolidPaddedClip = _emit({
+        'id': 'p_ispc',
+        'tag': 'p',
+        'style': {'display': 'block', 'width': '260px', 'color': '#111111'},
+        'text': {'font-family': 'sans-serif', 'font-size': '16px', 'line-height': '24px', 'color': '#111111'},
+        'children': [
+          {'text': 'Hi '},
+          {
+            'id': 's_ispc',
+            'tag': 'span',
+            'style': {
+              'display': 'inline',
+              'padding-top': '2px',
+              'padding-bottom': '2px',
+              'padding-left': '2px',
+              'padding-right': '2px',
+              'background-color': '#ff0000',
+              'background-clip': 'text',
+              'color': 'transparent',
+            },
+            'text': {'font-family': 'sans-serif', 'font-size': '16px', 'line-height': '24px', 'color': 'transparent'},
+            'children': [
+              {'text': 'Red'},
+            ],
+          },
+        ],
+      });
+      expect(inlineSolidPaddedClip, contains('ShaderMask('));
+      expect(inlineSolidPaddedClip, contains('Color(0xFFFF0000)'));
+      expect(inlineSolidPaddedClip, isNot(contains('BoxDecoration(')));
+
+      // 18. Re-Audit #5 P1 + P2: multi-layer text-clip stack:
+      // (a) `linear-gradient(transparent, transparent), none` with `background-clip: border-box, text` + `background-color: red`
+      //     MUST paint red glyphs (not drop them because of the unrelated border-box layer!).
+      final borderBoxPlusTextNoneRed = _emit({
+        'id': 'd_bbtn',
+        'tag': 'div',
+        'style': {
+          'display': 'block',
+          'width': '260px',
+          'background-image': 'linear-gradient(transparent, transparent), none',
+          'background-clip': 'border-box, text',
+          'background-color': '#ff0000',
+          'color': 'transparent',
+        },
+        'text': {'font-family': 'sans-serif', 'font-size': '18px', 'line-height': '24px', 'color': 'transparent'},
+        'children': [
+          {'text': 'StillRed'},
+        ],
+      });
+      expect(borderBoxPlusTextNoneRed, contains('ShaderMask('));
+      expect(borderBoxPlusTextNoneRed, contains('Color(0xFFFF0000)'));
+      expect(borderBoxPlusTextNoneRed, isNot(contains('BoxDecoration(color: Color(0xFFFF0000)')));
+
+      // (b) `linear-gradient(transparent, transparent), linear-gradient(#0000ff, #0000ff)` with `background-clip: text`
+      //     and `background-color: #ff0000` MUST skip transparent top layer and paint opaque BLUE (occluding red!).
+      final transOverBlue = _emit({
+        'id': 'd_tob',
+        'tag': 'div',
+        'style': {
+          'display': 'block',
+          'width': '260px',
+          'background-image': 'linear-gradient(transparent, transparent), linear-gradient(#0000ff, #0000ff)',
+          'background-clip': 'text',
+          'background-color': '#ff0000',
+          'color': 'transparent',
+        },
+        'text': {'font-family': 'sans-serif', 'font-size': '18px', 'line-height': '24px', 'color': 'transparent'},
+        'children': [
+          {'text': 'BlueWins'},
+        ],
+      });
+      expect(transOverBlue, contains('ShaderMask('));
+      expect(transOverBlue, contains('Color(0xFF0000FF)'));
+      expect(transOverBlue, isNot(contains('Color(0xFFFF0000)')));
+
+      // (c) Translucent top gradient (`rgba(255, 0, 0, 0.5)`) over lower opaque blue gradient stacks cleanly
+      //     with ExcludeSemantics on lower layer (zero duplicate semantics).
+      final translucentOverBlue = _emit({
+        'id': 'd_trob',
+        'tag': 'div',
+        'style': {
+          'display': 'block',
+          'width': '260px',
+          'background-image':
+              'linear-gradient(rgba(255, 0, 0, 0.5), rgba(255, 0, 0, 0.5)), linear-gradient(#0000ff, #0000ff)',
+          'background-clip': 'text',
+          'color': 'transparent',
+        },
+        'text': {'font-family': 'sans-serif', 'font-size': '18px', 'line-height': '24px', 'color': 'transparent'},
+        'children': [
+          {'text': 'StackedGrad'},
+        ],
+      });
+      expect(RegExp(r'ShaderMask\(').allMatches(translucentOverBlue).length, 2);
+      expect(translucentOverBlue, contains('ExcludeSemantics('));
+      expect(translucentOverBlue, contains('Color(0xFF0000FF)'));
+      expect(translucentOverBlue, contains('Color(0x80FF0000)'));
+
+      // 19. Re-Audit #5 P2: parent whole-box mask MUST NOT overwrite nested solid-clipped span > 28 chars!
+      final nestedLongSolidSpan = _emit({
+        'id': 'd_nlss',
+        'tag': 'div',
+        'style': {
+          'display': 'block',
+          'width': '340px',
+          'background-image': 'linear-gradient(#ff0000, #0000ff)',
+          'background-clip': 'text',
+          'color': 'transparent',
+        },
+        'text': {'font-family': 'sans-serif', 'font-size': '16px', 'line-height': '22px', 'color': 'transparent'},
+        'children': [
+          {'text': 'Parent '},
+          {
+            'id': 's_nlss',
+            'tag': 'span',
+            'style': {
+              'display': 'inline',
+              'background-color': '#00ff00',
+              'background-clip': 'text',
+              'color': 'transparent',
+            },
+            'text': {'font-family': 'sans-serif', 'font-size': '16px', 'line-height': '22px', 'color': 'transparent'},
+            'children': [
+              {'text': 'a very long nested solid clipped span over 28 chars'},
+            ],
+          },
+        ],
+      });
+      expect(nestedLongSolidSpan, contains('GlyphBackgroundSpan('));
+      expect(nestedLongSolidSpan, contains('Color(0xFF00FF00)'));
+      expect(nestedLongSolidSpan, contains('Color(0xFFFF0000)'));
+      expect(nestedLongSolidSpan, contains('Color(0xFF0000FF)'));
+
+      // 20. Re-Audit #5 P2 #5a: padded `foo <span>bar</span> baz` under bg-clip-text gets continuous
+      //     monotonically advancing slices [0/11..3/11], [4/11..7/11], [8/11..1.0] (never restarts!).
+      final nestedPaddedSlices = _emit({
+        'id': 'p_nps',
+        'tag': 'p',
+        'style': {'display': 'block', 'width': '300px', 'color': '#111111'},
+        'text': {'font-family': 'sans-serif', 'font-size': '16px', 'line-height': '22px', 'color': '#111111'},
+        'children': [
+          {
+            'id': 's_nps_outer',
+            'tag': 'span',
+            'style': {
+              'display': 'inline',
+              'padding-left': '2px',
+              'padding-right': '2px',
+              'background-image': 'linear-gradient(to right, #ff0000, #0000ff)',
+              'background-clip': 'text',
+              'color': 'transparent',
+            },
+            'text': {'font-family': 'sans-serif', 'font-size': '16px', 'line-height': '22px', 'color': 'transparent'},
+            'children': [
+              {'text': 'foo '},
+              {
+                'id': 's_nps_inner',
+                'tag': 'span',
+                'style': {'display': 'inline', 'font-weight': '700'},
+                'text': {
+                  'font-family': 'sans-serif',
+                  'font-size': '16px',
+                  'font-weight': '700',
+                  'line-height': '22px',
+                  'color': 'transparent',
+                },
+                'children': [
+                  {'text': 'bar'},
+                ],
+              },
+              {'text': ' baz'},
+            ],
+          },
+        ],
+      });
+      expect(nestedPaddedSlices, contains('Rect.fromLTWH(rect.left, rect.top, rect.width * 3.6667, rect.height)'));
+      expect(
+        nestedPaddedSlices,
+        contains('Rect.fromLTWH(rect.left - rect.width * 1.3333, rect.top, rect.width * 3.6667, rect.height)'),
+      );
+      expect(
+        nestedPaddedSlices,
+        contains('Rect.fromLTWH(rect.left - rect.width * 2.6667, rect.top, rect.width * 3.6667, rect.height)'),
+      );
+
+      // 21. Re-Audit #5 P2 #5b: emoji-containing word `A👋B` in `A👋B CCCCC` honors slice via
+      //     `GlyphBackgroundSpan(widthFactor: 2.5)` in BOTH padded InlineFlow and margin Text.rich!
+      String emojiWordSlice(String prop) => _emit({
+        'id': 'p_ews',
+        'tag': 'p',
+        'style': {'display': 'block', 'width': '300px', 'color': '#111111'},
+        'text': {'font-family': 'sans-serif', 'font-size': '18px', 'line-height': '24px', 'color': '#111111'},
+        'children': [
+          {
+            'id': 's_ews',
+            'tag': 'span',
+            'style': {
+              'display': 'inline',
+              prop: '2px',
+              'background-image': 'linear-gradient(to right, #ff0000, #0000ff)',
+              'background-clip': 'text',
+              'color': 'transparent',
+            },
+            'text': {'font-family': 'sans-serif', 'font-size': '18px', 'line-height': '24px', 'color': 'transparent'},
+            'children': [
+              {'text': 'A👋B CCCCC'},
+            ],
+          },
+        ],
+      });
+      final emojiWordMargin = emojiWordSlice('margin-left');
+      final emojiWordPadded = emojiWordSlice('padding-left');
+      for (final code in [emojiWordMargin, emojiWordPadded]) {
+        expect(code, contains('GlyphBackgroundSpan('));
+        expect(code, contains('widthFactor: 2.5'));
+        expect(code, contains('Rect.fromLTWH(rect.left - rect.width * 1, rect.top, rect.width * 2, rect.height)'));
+      }
     });
 
     test('5b: opacity percentage syntax lowers to normalized [0, 1] double', () {
@@ -2243,6 +2491,124 @@ void main() {
                 ],
               },
               {
+                'id': 'inline_red_chip_live',
+                'tag': 'p',
+                'style': {'display': 'block', 'width': '260px', 'color': '#111111'},
+                'text': {
+                  'font-family': 'sans-serif',
+                  'font-size': '16px',
+                  'line-height': '24px',
+                  'color': '#111111',
+                },
+                'children': [
+                  {'text': 'Hi '},
+                  {
+                    'id': 'inline_red_chip_span',
+                    'tag': 'span',
+                    'style': {
+                      'display': 'inline',
+                      'padding-top': '2px',
+                      'padding-bottom': '2px',
+                      'padding-left': '2px',
+                      'padding-right': '2px',
+                      'background-color': '#ff0000',
+                      'background-clip': 'text',
+                      'color': 'transparent',
+                    },
+                    'text': {
+                      'font-family': 'sans-serif',
+                      'font-size': '16px',
+                      'line-height': '24px',
+                      'color': 'transparent',
+                    },
+                    'children': [
+                      {'text': 'VVVV'},
+                    ],
+                  },
+                ],
+              },
+              {
+                'id': 'border_none_red_live',
+                'tag': 'div',
+                'style': {
+                  'display': 'block',
+                  'width': '200px',
+                  'background-image': 'linear-gradient(transparent, transparent), none',
+                  'background-clip': 'border-box, text',
+                  'background-color': '#ff0000',
+                  'color': 'transparent',
+                },
+                'text': {
+                  'font-family': 'sans-serif',
+                  'font-size': '20px',
+                  'line-height': '26px',
+                  'color': 'transparent',
+                },
+                'children': [
+                  {'text': 'KKKK'},
+                ],
+              },
+              {
+                'id': 'multi_layer_live',
+                'tag': 'div',
+                'style': {
+                  'display': 'block',
+                  'width': '200px',
+                  'background-image':
+                      'linear-gradient(rgba(255, 0, 0, 0.5), rgba(255, 0, 0, 0.5)), linear-gradient(#0000ff, #0000ff)',
+                  'background-clip': 'text',
+                  'color': 'transparent',
+                },
+                'text': {
+                  'font-family': 'sans-serif',
+                  'font-size': '20px',
+                  'line-height': '26px',
+                  'color': 'transparent',
+                },
+                'children': [
+                  {'text': 'PPPP'},
+                ],
+              },
+              {
+                'id': 'nested_solid_live',
+                'tag': 'div',
+                'style': {
+                  'display': 'block',
+                  'width': '340px',
+                  'background-image': 'linear-gradient(#ff0000, #0000ff)',
+                  'background-clip': 'text',
+                  'color': 'transparent',
+                },
+                'text': {
+                  'font-family': 'sans-serif',
+                  'font-size': '16px',
+                  'line-height': '22px',
+                  'color': 'transparent',
+                },
+                'children': [
+                  {'text': 'AAAA '},
+                  {
+                    'id': 'nested_solid_span',
+                    'tag': 'span',
+                    'style': {
+                      'display': 'inline',
+                      'background-color': '#00ff00',
+                      'background-clip': 'text',
+                      'color': 'transparent',
+                    },
+                    'text': {
+                      'font-family': 'sans-serif',
+                      'font-size': '16px',
+                      'line-height': '22px',
+                      'color': 'transparent',
+                    },
+                    'children': [
+                      {'text': 'GGGGGGGGGGGGGGGGGGGGGGGGGGGGGG'},
+                    ],
+                  },
+                ],
+              },
+              {
                 'id': 'emoji_grad',
                 'tag': 'p',
                 'style': {'display': 'block', 'width': '300px', 'color': '#111111'},
@@ -2416,9 +2782,9 @@ void main() {
     expect(await measureLetterSpacing(TargetPlatform.android), 0.0);
     expect(await measureLetterSpacing(TargetPlatform.linux), 0.0);
 
-    // 1. Live accessibility semantics test: shadowed label must produce EXACTLY ONE semantic node!
+    // 1. Live accessibility semantics test: shadowed label & stacked text-clip must produce ONE semantic node each!
     tester.view.devicePixelRatio = 1.0;
-    tester.view.physicalSize = const Size(390, 1500);
+    tester.view.physicalSize = const Size(390, 1800);
     addTearDown(tester.view.resetPhysicalSize);
     addTearDown(tester.view.resetDevicePixelRatio);
     final semantics = tester.ensureSemantics();
@@ -2428,14 +2794,16 @@ void main() {
         Directionality(
           textDirection: TextDirection.ltr,
           child: MediaQuery(
-            data: const MediaQueryData(size: Size(390, 1500)),
+            data: const MediaQueryData(size: Size(390, 1800)),
             child: RepaintBoundary(key: boundaryKey, child: const ParityScreen()),
           ),
         ),
       );
       var shadowSemCount = 0;
+      var stackedSemCount = 0;
       void walk(SemanticsNode node) {
         if (node.label.contains('Shadowed Semantics Label')) shadowSemCount++;
+        if (node.label.contains('PPPP')) stackedSemCount++;
         node.visitChildren((child) {
           walk(child);
           return true;
@@ -2443,6 +2811,7 @@ void main() {
       }
       walk(tester.binding.pipelineOwner.semanticsOwner!.rootSemanticsNode!);
       expect(shadowSemCount, 1, reason: 'Drop-shadow clone must be excluded from semantics tree');
+      expect(stackedSemCount, 1, reason: 'Multi-layer translucent text-clip lower layers must exclude semantics');
     } finally {
       semantics.dispose();
     }
@@ -2637,6 +3006,51 @@ void main() {
       hasPixelInRect(resetRect, (r, g, b, a) => r > 180 && g < 60 && b < 60 && a > 200),
       isTrue,
       reason: 'Child span with -webkit-text-fill-color: initial must revert to its own red color',
+    );
+
+    // Re-Audit #5 P1: padded inline chip with `background-color: red; background-clip: text` paints
+    // red glyphs on VVVV and leaves the padding area around VVVV transparent (no solid red BoxDecoration!).
+    final chipTextRect = tester.getRect(find.text('VVVV'));
+    expect(
+      hasPixelInRect(chipTextRect, (r, g, b, a) => r > 200 && g < 40 && b < 40 && a > 200),
+      isTrue,
+      reason: 'Inline text-clipped background-color chip must paint red glyphs',
+    );
+    final chipLeftPad = Rect.fromLTRB(chipTextRect.left - 2, chipTextRect.top, chipTextRect.left, chipTextRect.bottom);
+    expect(
+      hasPixelInRect(chipLeftPad, (r, g, b, a) => r > 200 && g < 40 && b < 40 && a > 200),
+      isFalse,
+      reason: 'Inline text-clipped background-color chip must NOT paint solid red padding box',
+    );
+
+    // Re-Audit #5 P1: `linear-gradient(transparent, transparent), none` with `background-clip: border-box, text`
+    // and `background-color: red` renders red glyphs on KKKK!
+    final borderNoneRect = tester.getRect(find.text('KKKK'));
+    expect(
+      hasPixelInRect(borderNoneRect, (r, g, b, a) => r > 200 && g < 40 && b < 40 && a > 200),
+      isTrue,
+      reason: 'Unrelated border-box layer must not prevent background-color clipped to text from rendering red glyphs',
+    );
+
+    // Re-Audit #5 P2: multi-layer translucent red (50%) over opaque blue composites purple pixels on PPPP!
+    final multiLayerRect = tester.getRect(find.text('PPPP').last);
+    expect(
+      hasPixelInRect(multiLayerRect, (r, g, b, a) => r > 90 && b > 90 && g < 30 && a > 200),
+      isTrue,
+      reason: 'Translucent red gradient over opaque blue gradient must composite purple pixels inside glyphs',
+    );
+
+    // Re-Audit #5 P2: parent red->blue bg-clip-text with nested solid-clipped green span > 28 chars:
+    // nested span must keep green pixels (NOT recolored by parent whole-box ShaderMask!).
+    final nestedSolidFinder = find.byWidgetPredicate(
+      (w) => w is Text && w.textSpan != null && w.textSpan!.toPlainText().contains('GGGGGGGGGG'),
+    );
+    expect(nestedSolidFinder, findsWidgets);
+    final nestedSolidRect = tester.getRect(nestedSolidFinder.first);
+    expect(
+      hasPixelInRect(nestedSolidRect, (r, g, b, a) => g > 180 && r < 40 && b < 40 && a > 200),
+      isTrue,
+      reason: 'Nested solid-clipped green span > 28 chars must stay green inside gradient parent',
     );
   });
 }

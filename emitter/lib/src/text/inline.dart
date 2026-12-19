@@ -17,18 +17,90 @@ extension _Inline on Emitter {
     return out;
   }
 
+  static final _ownerSliceCache = Expando<Map<Node, ({Map<Run, int> runVisStart, int totalLen})>>();
+
+  /// Computes each descendant [Run]'s visible start offset inside [owner]'s
+  /// trimmed text (and [owner]'s total trimmed length) so multi-run / nested
+  /// inline spans like `foo <span>bar</span> baz` get monotonically advancing
+  /// gradient slices without restarting per run.
+  ({Map<Run, int> runVisStart, int totalLen}) _ownerClipSlices(Node owner, Map<String, String> baseT) {
+    final cache = _ownerSliceCache[this] ??= Map<Node, ({Map<Run, int> runVisStart, int totalLen})>.identity();
+    if (cache[owner] case final hit?) return hit;
+    final sp = _Spaces();
+    final buf = StringBuffer();
+    final raw = <(Run, int visRawStart)>[];
+
+    void walk(Node cur, Map<String, String> curT, {required bool isRoot}) {
+      if (!isRoot) {
+        if (_display(cur) == 'none' || _isAbs(cur) || _isSrHiddenInput(cur)) return;
+        if (cur.tag == 'br') {
+          sp.lineStart();
+          return;
+        }
+        if (cur.tag == 'wbr') return;
+        if (_textClipLayers(cur) != null) return;
+        if (!_bgColorClippedToText(cur) && ((_paintColorArgb(cur, cur['background-color']) ?? 0) >>> 24) == 0xFF) {
+          return;
+        }
+        final inlineToggle =
+            !options.referenceOnly &&
+            options.states &&
+            cur.id != null &&
+            (_toggles[cur.id]?.isNotEmpty ?? false);
+        final inlineCallback = cur.callback != null && cur.callback!.isNotEmpty;
+        if ((cur.pseudo == 'marker' && cur.markerSymbol != null) || _atomic(cur) || inlineToggle || inlineCallback) {
+          sp.content();
+          return;
+        }
+      }
+      final nextT = cur.text ?? curT;
+      final ws = nextT['white-space'] ?? 'normal';
+      for (final kid in cur.kids) {
+        if (kid is Run) {
+          final txt = sp.run(kid.text, ws);
+          if (txt.isEmpty) continue;
+          final sh = _transformText(txt, nextT);
+          final start = buf.length;
+          buf.write(sh);
+          if (sh.trim().isNotEmpty) {
+            final visLead = sh.length - sh.trimLeft().length;
+            raw.add((kid, start + visLead));
+          }
+        } else if (kid is Node) {
+          walk(kid, nextT, isRoot: false);
+        }
+      }
+    }
+
+    walk(owner, owner.text ?? baseT, isRoot: true);
+    final full = buf.toString();
+    final trimStart = full.length - full.trimLeft().length;
+    final totalLen = full.trim().length;
+    final map = Map<Run, int>.identity();
+    for (final (run, visRaw) in raw) {
+      map[run] = math.max(0, visRaw - trimStart);
+    }
+    final res = (runVisStart: map, totalLen: totalLen);
+    cache[owner] = res;
+    return res;
+  }
+
   /// Builds a self-contained owner-local masked widget for a contiguous run
-  /// sequence [runs] owned by [owner] with gradient [grad].
+  /// sequence [runs] owned by [owner] with bottom-to-top gradients [grads].
   /// - Without emoji: `ClipRect(ShaderMask(BlendMode.srcIn, Text/Text.rich with white glyphs))`.
-  /// - With emoji (e.g. `A 👋 B`): `GlyphBackgrounds(Text.rich(GlyphBackgroundSpan(children: ...)))`
+  /// - With emoji (e.g. `A 👋 B` or `A👋B`): `GlyphBackgrounds(Text.rich(GlyphBackgroundSpan(...)))`
   ///   so the gradient runs continuously across `A 👋 B` while emoji renders unmasked on top.
+  /// - When `grads.length > 1` (multi-layer translucent gradients): stacks lower
+  ///   layers via `Positioned.fill(ExcludeSemantics(IgnorePointer(...)))` beneath
+  ///   the non-positioned top layer so intrinsic sizing & semantics stay single.
   ///
   /// When [sliceStart]..[sliceEnd] is a sub-range of `[0, 1]` (a word piece of
-  /// a wrapping multi-word inline gradient span), the shader rect is shifted
-  /// and scaled horizontally so the gradient flows continuously across words.
+  /// a wrapping multi-word or nested inline gradient span), both `ShaderMask`
+  /// and `GlyphBackgroundSpan` shift/scale horizontally so the gradient flows
+  /// continuously without restarting.
   X _buildClippedRunWidget(
     Node owner,
-    X grad,
+    List<X> grads,
     List<(String, Map<String, String>)> runs,
     Map<String, String> baseT, {
     required bool emoji,
@@ -40,104 +112,148 @@ extension _Inline on Emitter {
   }) {
     final rtl = _rtl(parentNode);
     final hasEmojiRun = runs.any((p) => p.$2['_emoji-run'] == '1');
-    if (hasEmojiRun) {
-      _usesCssBox = true;
-      final normRuns = <(String, Map<String, String>)>[];
-      final normNodes = <Map<String, String>, Node>{};
-      for (final (s, st) in runs) {
-        final nextSt = Map<String, String>.of(st)
+    final isSlice = (sliceStart > 1e-4 || sliceEnd < 1.0 - 1e-4) && (sliceEnd - sliceStart) > 1e-4;
+    final sa = isSlice ? (rtl ? (1.0 - sliceEnd) : sliceStart) : 0.0;
+    final sb = isSlice ? (rtl ? (1.0 - sliceStart) : sliceEnd) : 1.0;
+    final sliceW = sb - sa;
+
+    X buildLayer(X grad, {required bool isTopLayer}) {
+      if (hasEmojiRun) {
+        _usesCssBox = true;
+        final normRuns = <(String, Map<String, String>)>[];
+        final normNodes = <Map<String, String>, Node>{};
+        for (final (s, st) in runs) {
+          final isEmoji = st['_emoji-run'] == '1';
+          final nextSt = Map<String, String>.of(st)
+            ..remove('-webkit-text-fill-color')
+            ..['_raw-fill'] = '1'
+            ..['color'] = (isEmoji && isTopLayer) ? '#000000' : 'rgba(0, 0, 0, 0)';
+          if (runNodes[st] case final sn?) normNodes[nextSt] = sn;
+          normRuns.add((s, nextSt));
+        }
+        final richBaseT = Map<String, String>.of(baseT)
           ..remove('-webkit-text-fill-color')
           ..['_raw-fill'] = '1'
-          ..['color'] = st['_emoji-run'] == '1' ? '#000000' : 'rgba(0, 0, 0, 0)';
-        if (runNodes[st] case final sn?) normNodes[nextSt] = sn;
-        normRuns.add((s, nextSt));
+          ..['color'] = 'rgba(0, 0, 0, 0)';
+        final spans = <X>[
+          for (final (s, st) in normRuns)
+            Call(
+              'TextSpan',
+              named: {
+                'text': _Text._paragraphLiteral(s),
+                'style': _spanStyle(st, richBaseT, emoji, node: normNodes[st] ?? parentNode, parentNode: parentNode),
+              },
+            )..sourceNode = normNodes[st],
+        ];
+        final double? widthFactor = isSlice ? double.parse((1.0 / sliceW).toStringAsFixed(4)) : null;
+        final double? xPos = (isSlice && (1.0 - sliceW).abs() > 1e-6)
+            ? double.parse((sa / (1.0 - sliceW)).toStringAsFixed(4))
+            : null;
+        final rich = Call(
+          'Text.rich',
+          pos: [
+            Call(
+              'TextSpan',
+              named: {
+                'children': ListX([
+                  Call(
+                    'GlyphBackgroundSpan',
+                    named: {
+                      'background': grad,
+                      if (widthFactor != null) 'widthFactor': nx(widthFactor),
+                      if (xPos != null && xPos != 0) 'x': nx(xPos),
+                      'children': ListX(spans),
+                    },
+                  )..sourceNode = owner,
+                ]),
+              },
+            ),
+          ],
+          named: {
+            'style': _textStyle(richBaseT, emoji: emoji, node: parentNode),
+            'textDirection': rtl ? const Lit('TextDirection.rtl') : null,
+            'softWrap': wraps ? null : const Lit('false'),
+            'overflow': wraps ? null : const Lit('TextOverflow.visible'),
+          },
+        );
+        return Call('GlyphBackgrounds', named: {'child': rich});
       }
-      final richBaseT = Map<String, String>.of(baseT)
-        ..remove('-webkit-text-fill-color')
-        ..['_raw-fill'] = '1'
-        ..['color'] = 'rgba(0, 0, 0, 0)';
-      final spans = <X>[
-        for (final (s, st) in normRuns)
-          Call(
-            'TextSpan',
-            named: {
-              'text': _Text._paragraphLiteral(s),
-              'style': _spanStyle(st, richBaseT, emoji, node: normNodes[st] ?? parentNode, parentNode: parentNode),
-            },
-          )..sourceNode = normNodes[st],
-      ];
-      final rich = Call(
-        'Text.rich',
-        pos: [
-          Call(
-            'TextSpan',
-            named: {
-              'children': ListX([
-                Call(
-                  'GlyphBackgroundSpan',
-                  named: {'background': grad, 'children': ListX(spans)},
-                )..sourceNode = owner,
-              ]),
-            },
-          ),
-        ],
+
+      // Plain non-emoji runs: white glyphs inside ClipRect(ShaderMask(srcIn)).
+      final whiteRuns = <(String, Map<String, String>)>[];
+      final whiteNodes = <Map<String, String>, Node>{};
+      for (final (s, st) in runs) {
+        final nextSt = _maskTextMap(st, visible: true);
+        if (runNodes[st] case final sn?) whiteNodes[nextSt] = sn;
+        whiteRuns.add((s, nextSt));
+      }
+      final whiteBaseT = _maskTextMap(baseT, visible: true);
+      final firstStyle = _textStyle(
+        whiteRuns.first.$2,
+        emoji: emoji,
+        node: whiteNodes[whiteRuns.first.$2] ?? parentNode,
+      );
+      final sameStyle = whiteRuns.skip(1).every(
+        (p) => _textStyle(p.$2, emoji: emoji, node: whiteNodes[p.$2] ?? parentNode).key == firstStyle.key,
+      );
+      final named = <String, X?>{
+        'style': sameStyle ? firstStyle : _textStyle(whiteBaseT, emoji: emoji, node: parentNode),
+        'textDirection': rtl ? const Lit('TextDirection.rtl') : null,
+        'softWrap': wraps ? null : const Lit('false'),
+        'overflow': wraps ? null : const Lit('TextOverflow.visible'),
+      };
+      final X textW = sameStyle
+          ? Call('Text', pos: [_Text._paragraphLiteral(whiteRuns.map((p) => p.$1).join())], named: named)
+          : _rich(whiteRuns, whiteBaseT, named, emoji, whiteNodes, parentNode);
+      final X shaderBody;
+      if (isSlice) {
+        final shift = double.parse((sa / sliceW).toStringAsFixed(4));
+        final scale = double.parse((1.0 / sliceW).toStringAsFixed(4));
+        final rectLeft = shift == 0 ? 'rect.left' : 'rect.left - rect.width * ${fmt(shift)}';
+        shaderBody = Then(
+          grad,
+          '.createShader(Rect.fromLTWH($rectLeft, rect.top, rect.width * ${fmt(scale)}, rect.height))',
+        );
+      } else {
+        shaderBody = Then(grad, '.createShader(rect)');
+      }
+      return Call(
+        'ClipRect',
         named: {
-          'style': _textStyle(richBaseT, emoji: emoji, node: parentNode),
-          'textDirection': rtl ? const Lit('TextDirection.rtl') : null,
-          'softWrap': wraps ? null : const Lit('false'),
-          'overflow': wraps ? null : const Lit('TextOverflow.visible'),
+          'child': Call(
+            'ShaderMask',
+            named: {
+              'blendMode': const Lit('BlendMode.srcIn'),
+              'shaderCallback': Fn('rect', shaderBody),
+              'child': textW,
+            },
+            ctorConst: false,
+          ),
         },
       );
-      return Call('GlyphBackgrounds', named: {'child': rich});
     }
 
-    // Plain non-emoji runs: single-pass white glyphs inside ClipRect(ShaderMask(srcIn)).
-    final whiteRuns = <(String, Map<String, String>)>[];
-    final whiteNodes = <Map<String, String>, Node>{};
-    for (final (s, st) in runs) {
-      final nextSt = _maskTextMap(st, visible: true);
-      if (runNodes[st] case final sn?) whiteNodes[nextSt] = sn;
-      whiteRuns.add((s, nextSt));
-    }
-    final whiteBaseT = _maskTextMap(baseT, visible: true);
-    final firstStyle = _textStyle(whiteRuns.first.$2, emoji: emoji, node: whiteNodes[whiteRuns.first.$2] ?? parentNode);
-    final sameStyle = whiteRuns.skip(1).every(
-      (p) => _textStyle(p.$2, emoji: emoji, node: whiteNodes[p.$2] ?? parentNode).key == firstStyle.key,
-    );
-    final named = <String, X?>{
-      'style': sameStyle ? firstStyle : _textStyle(whiteBaseT, emoji: emoji, node: parentNode),
-      'textDirection': rtl ? const Lit('TextDirection.rtl') : null,
-      'softWrap': wraps ? null : const Lit('false'),
-      'overflow': wraps ? null : const Lit('TextOverflow.visible'),
-    };
-    final X textW = sameStyle
-        ? Call('Text', pos: [_Text._paragraphLiteral(whiteRuns.map((p) => p.$1).join())], named: named)
-        : _rich(whiteRuns, whiteBaseT, named, emoji, whiteNodes, parentNode);
-    final isSlice = (sliceStart > 1e-4 || sliceEnd < 1.0 - 1e-4) && (sliceEnd - sliceStart) > 1e-4;
-    final X shaderBody;
-    if (isSlice) {
-      final sa = rtl ? (1.0 - sliceEnd) : sliceStart;
-      final sb = rtl ? (1.0 - sliceStart) : sliceEnd;
-      final w = sb - sa;
-      final shift = double.parse((sa / w).toStringAsFixed(4));
-      final scale = double.parse((1.0 / w).toStringAsFixed(4));
-      final rectLeft = shift == 0 ? 'rect.left' : 'rect.left - rect.width * ${fmt(shift)}';
-      shaderBody = Then(grad, '.createShader(Rect.fromLTWH($rectLeft, rect.top, rect.width * ${fmt(scale)}, rect.height))');
-    } else {
-      shaderBody = Then(grad, '.createShader(rect)');
-    }
+    if (grads.length == 1) return buildLayer(grads.single, isTopLayer: true);
     return Call(
-      'ClipRect',
+      'Stack',
       named: {
-        'child': Call(
-          'ShaderMask',
-          named: {
-            'blendMode': const Lit('BlendMode.srcIn'),
-            'shaderCallback': Fn('rect', shaderBody),
-            'child': textW,
-          },
-          ctorConst: false,
-        ),
+        'fit': const Lit('StackFit.passthrough'),
+        'clipBehavior': const Lit('Clip.none'),
+        'children': ListX([
+          for (var i = 0; i < grads.length - 1; i++)
+            Call(
+              'Positioned.fill',
+              named: {
+                'child': Call(
+                  'ExcludeSemantics',
+                  named: {
+                    'child': Call('IgnorePointer', named: {'child': buildLayer(grads[i], isTopLayer: false)}),
+                  },
+                ),
+              },
+            ),
+          buildLayer(grads.last, isTopLayer: true),
+        ]),
       },
     );
   }
@@ -147,7 +263,7 @@ extension _Inline on Emitter {
   /// transparent-fill inline text so it can lower to one `InlineAtom` inside
   /// its `InlineBox` without breaking words or inflating vertical line height.
   bool _canInlineSelfMaskedSpan(Node kn, Map<String, String> parentT) {
-    if (_textClipLayer(kn) == null) return false;
+    if (_textClipLayers(kn) == null) return false;
     final rootT = kn.text ?? parentT;
     final rootWs = rootT['white-space'] ?? 'normal';
     final rootWraps = rootWs != 'nowrap' && rootWs != 'pre' && rootT['text-wrap-mode'] != 'nowrap';
@@ -168,10 +284,10 @@ extension _Inline on Emitter {
         }
         if (!_padding(cur).isZero || !_border(cur).isZero) return false;
         if (_pxOf(cur, 'margin-left') != 0 || _pxOf(cur, 'margin-right') != 0) return false;
-        if (!_bgColorClippedToText(cur) && ((_paintColorArgb(cur, cur['background-color']) ?? 0) >>> 24) != 0) {
+        if (((_paintColorArgb(cur, cur['background-color']) ?? 0) >>> 24) != 0) {
           return false;
         }
-        if (_textClipLayer(cur) != null) return false;
+        if (_textClipLayers(cur) != null) return false;
         final op = _opacity(cur['opacity']);
         if (op != null && op != 1) return false;
         if (cur['position'] == 'relative') return false;
@@ -342,17 +458,24 @@ extension _Inline on Emitter {
             runFillArgb != null &&
             (runFillArgb >>> 24) == 0 &&
             shown.trim().isNotEmpty) {
-          final grad = _textClipGradient(runClip.owner, runClip.layer);
+          final grads = _textClipGradients(runClip.owner, runClip.layers);
           final emojiParts = _Text._emojiParts(shown, primary: _face(t));
           final hasNonEmoji = emojiParts.any((p) => !p.$2 && p.$1.trim().isNotEmpty);
-          if (grad != null && hasNonEmoji) {
+          if (grads.isNotEmpty && hasNonEmoji) {
+            // Compute offsets relative to the clip owner's full trimmed text so
+            // nested spans (e.g. `foo <span>bar</span> baz`) share one continuous
+            // gradient ramp without restarting at each run boundary.
+            final ownerSlices = _ownerClipSlices(runClip.owner, t);
+            final shownLead = shown.length - shown.trimLeft().length;
+            final ownerTotal = ownerSlices.totalLen > 0 ? ownerSlices.totalLen : shown.trim().length;
+            final runVisStart = ownerSlices.runVisStart[k] ?? 0;
+
             // When wrapping is allowed and the run contains soft-wrap whitespace,
             // emit word-level masked InlineAtoms separated by normal `InlineText`
             // whitespace so lines wrap naturally while the gradient flows across
             // words via proportional horizontal slices.
             if (canWrap && RegExp(r'[ \t\n]').hasMatch(shown)) {
-              final trimStart = shown.length - shown.trimLeft().length;
-              final trimLen = shown.trim().length;
+              final collapseWs = ws == 'normal' || ws == 'nowrap' || ws == 'pre-line';
               var offset = 0;
               var lastWasAtom = false;
               for (final m in RegExp(r'[ \t\n]+|[^ \t\n]+').allMatches(shown)) {
@@ -360,6 +483,7 @@ extension _Inline on Emitter {
                 final tokStart = offset;
                 offset += tok.length;
                 if (tok.trim().isEmpty) {
+                  if (collapseWs) spaces.run(' ', ws);
                   final wsCall = Call('InlineText', pos: [Lit.string(tok)]);
                   out.add(wsCall);
                   spaces.wrote(out, wsCall, tok);
@@ -386,11 +510,12 @@ extension _Inline on Emitter {
                   runNodes[st] = parentNode;
                   runParts.add((part, st));
                 }
-                final sa = trimLen > 0 ? ((tokStart - trimStart) / trimLen).clamp(0.0, 1.0) : 0.0;
-                final sb = trimLen > 0 ? ((tokStart + tok.length - trimStart) / trimLen).clamp(0.0, 1.0) : 1.0;
+                final absStart = runVisStart + (tokStart - shownLead);
+                final sa = ownerTotal > 0 ? (absStart / ownerTotal).clamp(0.0, 1.0) : 0.0;
+                final sb = ownerTotal > 0 ? ((absStart + tok.length) / ownerTotal).clamp(0.0, 1.0) : 1.0;
                 final masked = _buildClippedRunWidget(
                   runClip.owner,
-                  grad,
+                  grads,
                   runParts,
                   t,
                   emoji: emoji,
@@ -415,15 +540,20 @@ extension _Inline on Emitter {
               runNodes[st] = parentNode;
               runParts.add((part, st));
             }
+            final visLen = shown.trim().length;
+            final sa = ownerTotal > 0 ? (runVisStart / ownerTotal).clamp(0.0, 1.0) : 0.0;
+            final sb = ownerTotal > 0 ? ((runVisStart + visLen) / ownerTotal).clamp(0.0, 1.0) : 1.0;
             final masked = _buildClippedRunWidget(
               runClip.owner,
-              grad,
+              grads,
               runParts,
               t,
               emoji: emoji,
               runNodes: runNodes,
               parentNode: parentNode,
               wraps: canWrap,
+              sliceStart: sa,
+              sliceEnd: sb,
             );
             spaces.content();
             out.add(Call('InlineAtom', named: {'child': masked}));
@@ -579,9 +709,9 @@ extension _Inline on Emitter {
       // content as one owner-local masked `InlineAtom`.
       List<X>? selfMaskedKids;
       if (_canInlineSelfMaskedSpan(kn, t)) {
-        final layer = _textClipLayer(kn)!;
-        final grad = _textClipGradient(kn, layer);
-        if (grad != null) {
+        final layers = _textClipLayers(kn)!;
+        final grads = _textClipGradients(kn, layers);
+        if (grads.isNotEmpty) {
           final spanRuns = <(String, Map<String, String>)>[];
           final spanNodes = <Map<String, String>, Node>{};
           void collectRuns(Node cur, Map<String, String> curT) {
@@ -609,7 +739,7 @@ extension _Inline on Emitter {
             final kWraps = kWs != 'nowrap' && kWs != 'pre' && kt['text-wrap-mode'] != 'nowrap';
             final masked = _buildClippedRunWidget(
               kn,
-              grad,
+              grads,
               spanRuns,
               kt,
               emoji: emoji,

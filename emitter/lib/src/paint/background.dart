@@ -213,86 +213,161 @@ extension _Backgrounds on Emitter {
     return clips[(layerCount - 1) % clips.length] == 'text';
   }
 
-  /// Returns the top supported gradient layer on [n] whose `background-clip`
-  /// is `text`, or [_solidTextClipLayer] when `background-image` is empty/`none`
-  /// and a visible `background-color` is itself clipped to `text`.
-  String? _textClipLayer(Node n) {
+  /// Summarizes stop opacities for a supported CSS gradient [layer] on [n].
+  /// Conservative on unresolvable stops (returns neither allTransparent nor allOpaque).
+  ({bool allTransparent, bool allOpaque}) _gradientAlphaSummary(Node n, String layer) {
+    final open = layer.indexOf('(');
+    if (open < 0 || !layer.endsWith(')')) return (allTransparent: false, allOpaque: false);
+    final args = splitCommas(layer.substring(open + 1, layer.length - 1)).map((s) => s.trim()).toList();
+    if (args.isEmpty) return (allTransparent: false, allOpaque: false);
+    final isConic = layer.contains('conic-gradient(');
+    final isRadial = !isConic && layer.contains('radial-gradient(');
+    final (tokens, method) = _gradientPrelude(args.first);
+    final head = tokens.join(' ');
+    bool isHead;
+    if (isConic) {
+      isHead = method != null ||
+          (tokens.isNotEmpty &&
+              (tokens.first == 'from' || tokens.first == 'at') &&
+              tokens.every((t) => cssColor(_resolveStopColor(n, t)) == null));
+    } else if (isRadial) {
+      isHead = method != null || tokens.every((t) => cssColor(_resolveStopColor(n, t)) == null);
+    } else {
+      isHead = method != null ||
+          head.startsWith('to ') ||
+          RegExp(r'^-?[\d.]+(deg|rad|turn|grad)$').hasMatch(head) ||
+          head.isEmpty;
+    }
+    final stopArgs = isHead ? args.sublist(1) : args;
+    final angleRe = RegExp(r'^-?(?:\d+\.?\d*|\.\d+)(?:deg|rad|grad|turn)$');
+    var allTransparent = true;
+    var allOpaque = true;
+    var stopCount = 0;
+    for (final s in stopArgs) {
+      final parts = splitSpaces(s);
+      String? color;
+      for (final p in parts) {
+        if (isConic) {
+          if (p.endsWith('%') || angleRe.hasMatch(p) || p == '0' || p == '0px') continue;
+          color = p;
+        } else {
+          final l = parseLen(p);
+          if (l != null && l.keyword == null) continue;
+          color = p;
+        }
+      }
+      if (color == null) continue;
+      final argb = cssColor(_resolveStopColor(n, color));
+      if (argb == null) return (allTransparent: false, allOpaque: false);
+      final a = (argb >>> 24) & 0xFF;
+      if (a != 0) allTransparent = false;
+      if (a != 0xFF) allOpaque = false;
+      stopCount++;
+    }
+    if (stopCount < 2) return (allTransparent: false, allOpaque: false);
+    return (allTransparent: allTransparent, allOpaque: allOpaque);
+  }
+
+  static bool _isSupportedGradientLayer(String layer) =>
+      layer.contains('linear-gradient(') || layer.contains('radial-gradient(') || layer.contains('conic-gradient(');
+
+  /// Returns the visible top-to-bottom stack of `background-clip: text` layers
+  /// on [n] (skipping non-`text` layers and fully transparent gradients,
+  /// stopping at the first fully opaque gradient, and appending
+  /// [_solidTextClipLayer] when `background-color` is clipped to text and not
+  /// occluded). Returns `null` if no visible text-clipped layer exists or if a
+  /// visible `text`-clipped layer uses an unsupported image type.
+  List<String>? _textClipLayers(Node n) {
+    final topDown = <String>[];
+    var occluded = false;
     final v = n['background-image']?.trim();
     if (v != null && v.isNotEmpty && v != 'none') {
       final layers = splitCommas(v).map((s) => s.trim()).toList();
       final clips = splitCommas(n['background-clip'] ?? 'border-box').map((s) => s.trim().toLowerCase()).toList();
-      final i = [
-        for (var i = 0; i < layers.length; i++) i,
-      ].firstWhere((i) => layers[i] != 'none' && clips[i % clips.length] == 'text', orElse: () => -1);
-      if (i >= 0) {
+      for (var i = 0; i < layers.length; i++) {
         final layer = layers[i];
-        if (layer.contains('linear-gradient(') ||
-            layer.contains('radial-gradient(') ||
-            layer.contains('conic-gradient(')) {
-          return layer;
+        if (layer == 'none') continue;
+        if (clips[i % clips.length] != 'text') continue;
+        if (!_isSupportedGradientLayer(layer)) return null;
+        final alpha = _gradientAlphaSummary(n, layer);
+        if (alpha.allTransparent) continue;
+        topDown.add(layer);
+        if (alpha.allOpaque) {
+          occluded = true;
+          break;
         }
-        return null;
       }
-      // If every declared background-image layer is `none`, fall through to
-      // solid `background-color` clipped to text.
-      if (layers.any((l) => l != 'none')) return null;
     }
-    if (_bgColorClippedToText(n) && ((_paintColorArgb(n, n['background-color']) ?? 0) >>> 24) > 0) {
-      return _solidTextClipLayer;
+    if (!occluded && _bgColorClippedToText(n) && ((_paintColorArgb(n, n['background-color']) ?? 0) >>> 24) > 0) {
+      topDown.add(_solidTextClipLayer);
     }
-    return null;
+    return topDown.isEmpty ? null : topDown;
   }
 
   /// Whether every painted background layer on [n] clips strictly to `text`
-  /// with a supported gradient or solid `background-color` (so a plain inline
+  /// with supported gradients / solid `background-color` (so a plain inline
   /// `<span>` can stay in `Text.rich` without dropping into `InlineFlow`).
   bool _isPureTextClipBg(Node n) {
     final v = n['background-image']?.trim();
-    if (v == null || v.isEmpty || v == 'none') {
-      return _bgColorClippedToText(n) && ((_paintColorArgb(n, n['background-color']) ?? 0) >>> 24) > 0;
-    }
-    final layers = splitCommas(v).map((s) => s.trim()).toList();
-    final clips = splitCommas(n['background-clip'] ?? 'border-box').map((s) => s.trim().toLowerCase()).toList();
-    var anyGrad = false;
-    for (var i = 0; i < layers.length; i++) {
-      final layer = layers[i];
-      if (layer == 'none') continue;
-      if (clips[i % clips.length] != 'text') return false;
-      if (!layer.contains('linear-gradient(') &&
-          !layer.contains('radial-gradient(') &&
-          !layer.contains('conic-gradient(')) {
-        return false;
+    if (v != null && v.isNotEmpty && v != 'none') {
+      final layers = splitCommas(v).map((s) => s.trim()).toList();
+      final clips = splitCommas(n['background-clip'] ?? 'border-box').map((s) => s.trim().toLowerCase()).toList();
+      for (var i = 0; i < layers.length; i++) {
+        final layer = layers[i];
+        if (layer == 'none') continue;
+        if (clips[i % clips.length] != 'text') return false;
+        if (!_isSupportedGradientLayer(layer)) return false;
       }
-      anyGrad = true;
     }
-    if (anyGrad) return true;
-    return _bgColorClippedToText(n) && ((_paintColorArgb(n, n['background-color']) ?? 0) >>> 24) > 0;
+    if (((_paintColorArgb(n, n['background-color']) ?? 0) >>> 24) > 0 && !_bgColorClippedToText(n)) {
+      return false;
+    }
+    return _textClipLayers(n) != null;
   }
 
-  X? _textClipGradient(Node n, String layer) {
-    final underlayArgb = _bgColorClippedToText(n) ? _paintColorArgb(n, n['background-color']) : null;
-    if (layer == _solidTextClipLayer) {
-      if (underlayArgb == null || (underlayArgb >>> 24) == 0) return null;
+  /// Lowers a top-to-bottom [layers] list from [_textClipLayers] into Flutter
+  /// `Gradient` expressions in **bottom-to-top** paint order. When the bottom
+  /// layer is [_solidTextClipLayer] below a gradient, its ARGB is algebraically
+  /// composited into the bottommost gradient's stops so single-gradient +
+  /// `background-color` lowers to one gradient expression.
+  List<X> _textClipGradients(Node n, List<String> layers) {
+    if (layers.isEmpty) return const [];
+    final hasSolidBottom = layers.last == _solidTextClipLayer;
+    final underlayArgb = hasSolidBottom ? _paintColorArgb(n, n['background-color']) : null;
+    final gradLayers = hasSolidBottom ? layers.sublist(0, layers.length - 1) : layers;
+    if (gradLayers.isEmpty) {
+      if (underlayArgb == null || (underlayArgb >>> 24) == 0) return const [];
       final c = _color(_argbToCssRgba(underlayArgb)) ??
           Lit('Color(0x${underlayArgb.toRadixString(16).padLeft(8, '0').toUpperCase()})');
-      return Call('LinearGradient', named: {'colors': ListX([c, c])});
+      return [
+        Call('LinearGradient', named: {'colors': ListX([c, c])}),
+      ];
     }
-    return layer.contains('linear-gradient(')
-        ? _linearGradient(n, layer, underlayArgb: underlayArgb)
-        : layer.contains('radial-gradient(')
-        ? _radialGradient(n, layer, underlayArgb: underlayArgb)
-        : layer.contains('conic-gradient(')
-        ? _conicGradient(n, layer, underlayArgb: underlayArgb)
-        : null;
+    final bottomUp = <X>[];
+    for (var i = gradLayers.length - 1; i >= 0; i--) {
+      final layer = gradLayers[i];
+      final bg = i == gradLayers.length - 1 ? underlayArgb : null;
+      final g = layer.contains('linear-gradient(')
+          ? _linearGradient(n, layer, underlayArgb: bg)
+          : layer.contains('radial-gradient(')
+          ? _radialGradient(n, layer, underlayArgb: bg)
+          : layer.contains('conic-gradient(')
+          ? _conicGradient(n, layer, underlayArgb: bg)
+          : null;
+      if (g != null) bottomUp.add(g);
+    }
+    return bottomUp;
   }
 
   /// Whether [n]'s entire content body can safely be wrapped in a single
   /// whole-box `ShaderMask(BlendMode.srcIn)`: true only when [n] declares a
-  /// `background-clip: text` gradient, contains transparent-fill text, and has
-  /// zero opaque child boxes, replaced elements, color emoji runs, or
-  /// non-transparent text runs that a whole-box `ShaderMask` would erroneously tint.
+  /// single-layer `background-clip: text` gradient, contains transparent-fill
+  /// text, and has zero child boxes/backgrounds/text-clips, replaced elements,
+  /// color emoji runs, or non-transparent text runs that a whole-box
+  /// `ShaderMask` would erroneously tint.
   bool _canWholeBoxTextClip(Node n) {
-    if (_textClipLayer(n) == null) return false;
+    final layers = _textClipLayers(n);
+    if (layers == null || _textClipGradients(n, layers).length != 1) return false;
     if (_display(n) == 'inline') return false;
     var hasTransparentText = false;
 
@@ -304,9 +379,13 @@ extension _Backgrounds on Emitter {
                 .contains(cur.tag)) {
           return false;
         }
-        if (!_bgColorClippedToText(cur) && (_paintColorArgb(cur, cur['background-color']) ?? 0) >>> 24 != 0) {
+        // Any visible background-color or nested text-clip on a descendant
+        // (including its own solid `background-clip: text`!) must NOT be
+        // overwritten by an ancestor's whole-box ShaderMask.
+        if ((_paintColorArgb(cur, cur['background-color']) ?? 0) >>> 24 != 0) {
           return false;
         }
+        if (_textClipLayers(cur) != null) return false;
         final bgImg = cur['background-image'];
         if (bgImg != null && bgImg != 'none') return false;
         if (!_border(cur).isZero) return false;
@@ -338,12 +417,12 @@ extension _Backgrounds on Emitter {
     return checkSubtree(n, isRoot: true) && (hasTransparentText || rootTransparent);
   }
 
-  /// Nearest ancestor (or self) declaring a supported `background-clip: text`
-  /// gradient, and whether that ancestor applies a whole-box `ShaderMask`.
-  ({Node owner, String layer, bool wholeBox})? _nearestTextClip(Node? node) {
+  /// Nearest ancestor (or self) declaring visible supported `background-clip: text`
+  /// layers, and whether that ancestor applies a whole-box `ShaderMask`.
+  ({Node owner, List<String> layers, bool wholeBox})? _nearestTextClip(Node? node) {
     for (Node? cur = node; cur != null; cur = cur.parent) {
-      if (_textClipLayer(cur) case final layer?) {
-        return (owner: cur, layer: layer, wholeBox: _canWholeBoxTextClip(cur));
+      if (_textClipLayers(cur) case final layers?) {
+        return (owner: cur, layers: layers, wholeBox: _canWholeBoxTextClip(cur));
       }
       // An opaque intermediate box background paints over ancestor backgrounds
       // (unless clipped to text itself).
@@ -357,25 +436,29 @@ extension _Backgrounds on Emitter {
   /// `background-clip: text` (css-backgrounds-4 4.2.1): a layer cut to the
   /// box's text, painted under it. Where every painted descendant is
   /// transparent-fill text ([_canWholeBoxTextClip]), wrap [body] in a single
-  /// `ClipRect(ShaderMask(srcIn))`. Where opaque child spans or opaque child
-  /// boxes coexist with transparent text, leave [body] unmasked here so opaque
-  /// descendants keep their real colors while `_buildPlainText` / `_inlineFlow`
-  /// masks only the transparent text runs.
+  /// `ClipRect(ShaderMask(srcIn))`. Where opaque child spans, nested
+  /// text-clips, multi-layer translucent stacks, or opaque child boxes coexist
+  /// with transparent text, leave [body] unmasked here so opaque descendants
+  /// keep their real colors while `_buildPlainText` / `_inlineFlow` masks only
+  /// the transparent text runs.
   X? _textClip(Node n, X? body) {
     if (body == null) return body;
-    final layer = _textClipLayer(n);
-    if (layer == null) {
+    final layers = _textClipLayers(n);
+    if (layers == null) {
       final v = n['background-image'];
       if (v != null && v != 'none') {
-        final layers = splitCommas(v).map((s) => s.trim()).toList();
+        final imgLayers = splitCommas(v).map((s) => s.trim()).toList();
         final clips = splitCommas(n['background-clip'] ?? 'border-box').map((s) => s.trim().toLowerCase()).toList();
         final i = [
-          for (var i = 0; i < layers.length; i++) i,
-        ].firstWhere((i) => layers[i] != 'none' && clips[i % clips.length] == 'text', orElse: () => -1);
+          for (var i = 0; i < imgLayers.length; i++) i,
+        ].firstWhere(
+          (i) => imgLayers[i] != 'none' && clips[i % clips.length] == 'text' && !_isSupportedGradientLayer(imgLayers[i]),
+          orElse: () => -1,
+        );
         if (i >= 0) {
           final fill = _effectiveTextFillArgb(n.text ?? _inheritedText(n), node: n);
           if (fill != null && (fill >>> 24) != 0xFF) {
-            stats.gap('background-clip: text of ${layers[i].split('(').first}');
+            stats.gap('background-clip: text of ${imgLayers[i].split('(').first}');
           }
         }
       }
@@ -385,10 +468,10 @@ extension _Backgrounds on Emitter {
     if (fill != null && (fill >>> 24) != 0 && (fill >>> 24) != 0xFF) {
       stats.gap('background-clip: text under a fill not clear');
     }
-    final g = _textClipGradient(n, layer);
-    if (g == null) {
+    final grads = _textClipGradients(n, layers);
+    if (grads.isEmpty) {
       if (fill != null && (fill >>> 24) != 0xFF) {
-        stats.gap('background-clip: text of ${layer.split('(').first}');
+        stats.gap('background-clip: text of ${layers.first.split('(').first}');
       }
       return body;
     }
@@ -397,7 +480,7 @@ extension _Backgrounds on Emitter {
       'ShaderMask',
       named: {
         'blendMode': const Lit('BlendMode.srcIn'),
-        'shaderCallback': Fn('rect', Then(g, '.createShader(rect)')),
+        'shaderCallback': Fn('rect', Then(grads.single, '.createShader(rect)')),
         'child': body,
       },
       ctorConst: false,

@@ -815,7 +815,20 @@ extension _Text on Emitter {
     //   * Block-owned mixed boxes use at most one behind-child `ShaderMask` overlay
     //     in a `Stack` (O(1), zero WidgetSpan cloning), keeping opaque child spans
     //     and color emoji unmasked on top.
-    if (hasGapSpan && emoji) {
+    final hasMultiLayerInlineClip = !hasGapSpan &&
+        out.any((p) {
+          if (p.$3 != null || p.$4 != null) return false;
+          final runNode = styleNodes[p.$2] ?? n;
+          final clip = _nearestTextClip(runNode);
+          if (clip == null || clip.wholeBox || _display(clip.owner) != 'inline') return false;
+          final fillArgb = _effectiveTextFillArgb(p.$2, node: runNode);
+          if (fillArgb == null || (fillArgb >>> 24) != 0) return false;
+          return _textClipGradients(clip.owner, clip.layers).length > 1;
+        });
+    final useGapClip = hasGapSpan || hasMultiLayerInlineClip;
+    var emittedGapWidget = hasGapSpan;
+
+    if (useGapClip && emoji) {
       final splitOut = <(String, Map<String, String>, double?, X?)>[];
       for (final p in out) {
         final (s, style, gap, widget) = p;
@@ -836,11 +849,12 @@ extension _Text on Emitter {
         ..addAll(splitOut);
     }
 
-    if (hasGapSpan) {
+    if (useGapClip) {
       // Tag text entries in `out` that belong to a non-whole-box `background-clip: text`
       // owner, keeping embedded emoji runs inside the same owner so `A 👋 B` stays one ramp.
-      final entryClip = List<({Node owner, X grad, bool isEmoji})?>.filled(out.length, null);
+      final entryClip = List<({Node owner, List<X> grads, bool isEmoji})?>.filled(out.length, null);
       var anyGapClipped = false;
+      final ownersSeen = <Node>{};
       for (var i = 0; i < out.length; i++) {
         final (s, st, gap, widget) = out[i];
         if (gap != null || widget != null) continue;
@@ -849,15 +863,46 @@ extension _Text on Emitter {
         if (clip == null || clip.wholeBox) continue;
         final fillArgb = _effectiveTextFillArgb(st, node: runNode);
         if (fillArgb == null || (fillArgb >>> 24) != 0) continue;
-        final grad = _textClipGradient(clip.owner, clip.layer);
-        if (grad == null) continue;
+        final grads = _textClipGradients(clip.owner, clip.layers);
+        if (grads.isEmpty) continue;
         final isEmojiRun = st['_emoji-run'] == '1';
-        entryClip[i] = (owner: clip.owner, grad: grad, isEmoji: isEmojiRun);
+        entryClip[i] = (owner: clip.owner, grads: grads, isEmoji: isEmojiRun);
+        ownersSeen.add(clip.owner);
         if (isEmojiRun || (!_isBreakControlOnly(s) && s.trim().isNotEmpty)) {
           anyGapClipped = true;
         }
       }
       if (anyGapClipped) {
+        bool isDescendantOf(Node? node, Node anc) {
+          for (Node? cur = node; cur != null; cur = cur.parent) {
+            if (identical(cur, anc)) return true;
+          }
+          return false;
+        }
+
+        // Compute owner-wide character offsets across all entries inside each owner
+        // so separated runs of the same owner share one continuous [0..1] ramp.
+        final ownerTrimLen = Map<Node, int>.identity();
+        final ownerEntryOffset = Map<Node, List<int?>>.identity();
+        for (final owner in ownersSeen) {
+          final buf = StringBuffer();
+          final rawStarts = List<int?>.filled(out.length, null);
+          for (var j = 0; j < out.length; j++) {
+            final (s, st, gap, widget) = out[j];
+            if (gap != null || widget != null) continue;
+            final rn = styleNodes[st] ?? n;
+            if (!isDescendantOf(rn, owner)) continue;
+            rawStarts[j] = buf.length;
+            buf.write(s);
+          }
+          final full = buf.toString();
+          final lead = full.length - full.trimLeft().length;
+          ownerTrimLen[owner] = full.trim().length;
+          ownerEntryOffset[owner] = [
+            for (var j = 0; j < out.length; j++) rawStarts[j] == null ? null : rawStarts[j]! - lead,
+          ];
+        }
+
         Map<String, String> opaqueEmojiStyle(Map<String, String> st) {
           final opaqueSt = Map<String, String>.of(st)
             ..remove('-webkit-text-fill-color')
@@ -896,18 +941,27 @@ extension _Text on Emitter {
           } else {
             final groupRuns = [for (var k = i; k < end; k++) (out[k].$1, out[k].$2)];
             final fullText = groupRuns.map((r) => r.$1).join();
+            final groupBaseOffset = ownerEntryOffset[ec.owner]?[i] ?? 0;
+            final totalLen = (ownerTrimLen[ec.owner] ?? 0) > 0 ? ownerTrimLen[ec.owner]! : fullText.trim().length;
             final canSplitWords = wraps && RegExp(r'[ \t\n]').hasMatch(fullText);
             if (!canSplitWords) {
+              final groupLead = fullText.length - fullText.trimLeft().length;
+              final groupVisLen = fullText.trim().length;
+              final sa = totalLen > 0 ? ((groupBaseOffset + groupLead) / totalLen).clamp(0.0, 1.0) : 0.0;
+              final sb = totalLen > 0 ? ((groupBaseOffset + groupLead + groupVisLen) / totalLen).clamp(0.0, 1.0) : 1.0;
               final masked = _buildClippedRunWidget(
                 ec.owner,
-                ec.grad,
+                ec.grads,
                 groupRuns,
                 t,
                 emoji: emoji,
                 runNodes: styleNodes,
                 parentNode: n,
                 wraps: wraps,
+                sliceStart: sa,
+                sliceEnd: sb,
               );
+              emittedGapWidget = true;
               nextOut.add((
                 '',
                 t,
@@ -924,13 +978,11 @@ extension _Text on Emitter {
             } else {
               // Split multi-word wrappable clipped runs at soft-wrap whitespace so
               // lines wrap naturally while proportional horizontal slices keep the
-              // gradient flowing continuously across words.
-              final trimStart = fullText.length - fullText.trimLeft().length;
-              final trimLen = fullText.trim().length;
+              // gradient flowing continuously across words (including `A👋B`).
               var curWord = <(String, Map<String, String>)>[];
               var curWordStart = 0;
               var curWordLen = 0;
-              var charPos = 0;
+              var charPos = groupBaseOffset;
               void flushWord() {
                 if (curWord.isEmpty) return;
                 final wordHasNonEmoji = curWord.any(
@@ -941,11 +993,11 @@ extension _Text on Emitter {
                     nextOut.add((ws, wst['_emoji-run'] == '1' ? opaqueEmojiStyle(wst) : wst, null, null));
                   }
                 } else {
-                  final sa = trimLen > 0 ? ((curWordStart - trimStart) / trimLen).clamp(0.0, 1.0) : 0.0;
-                  final sb = trimLen > 0 ? ((curWordStart + curWordLen - trimStart) / trimLen).clamp(0.0, 1.0) : 1.0;
+                  final sa = totalLen > 0 ? (curWordStart / totalLen).clamp(0.0, 1.0) : 0.0;
+                  final sb = totalLen > 0 ? ((curWordStart + curWordLen) / totalLen).clamp(0.0, 1.0) : 1.0;
                   final masked = _buildClippedRunWidget(
                     ec.owner,
-                    ec.grad,
+                    ec.grads,
                     curWord,
                     t,
                     emoji: emoji,
@@ -955,6 +1007,7 @@ extension _Text on Emitter {
                     sliceStart: sa,
                     sliceEnd: sb,
                   );
+                  emittedGapWidget = true;
                   nextOut.add((
                     '',
                     t,
@@ -1000,13 +1053,13 @@ extension _Text on Emitter {
 
     final renderRuns = pictured ?? plainOut;
     final inlineRunClips = List<({Node owner, X grad, bool isEmoji})?>.filled(renderRuns.length, null);
-    final blockRunClips = List<({Node owner, String layer})?>.filled(renderRuns.length, null);
-    final blockClipGroups = <Node, ({X grad, String layer})>{};
+    final blockRunClips = List<Node?>.filled(renderRuns.length, null);
+    final blockClipGroups = <Node, List<X>>{};
     var hasInlineGlyphBg = false;
     var hasBlockClippedRun = false;
     var hasOpaqueVisibleRun = false;
     var hasTransparentClippedEmoji = false;
-    if (!hasGapSpan) {
+    if (!useGapClip) {
       for (var i = 0; i < renderRuns.length; i++) {
         final (s, st) = renderRuns[i];
         final runNode = styleNodes[st] ?? n;
@@ -1021,8 +1074,9 @@ extension _Text on Emitter {
             // Keep emoji inside its inline gradient owner's span group so `A 👋 B`
             // shares one continuous `[0..1]` GlyphBackgroundSpan across the emoji!
             if (!clip.wholeBox && _display(clip.owner) == 'inline') {
-              if (_textClipGradient(clip.owner, clip.layer) case final grad?) {
-                inlineRunClips[i] = (owner: clip.owner, grad: grad, isEmoji: true);
+              final grads = _textClipGradients(clip.owner, clip.layers);
+              if (grads.length == 1) {
+                inlineRunClips[i] = (owner: clip.owner, grad: grads.single, isEmoji: true);
               }
             }
           }
@@ -1031,15 +1085,16 @@ extension _Text on Emitter {
         if (clip != null && !clip.wholeBox) {
           final argb = _effectiveTextFillArgb(st, node: runNode);
           if (argb != null && (argb >>> 24) == 0) {
-            if (_textClipGradient(clip.owner, clip.layer) case final grad?) {
-              if (_display(clip.owner) == 'inline') {
-                inlineRunClips[i] = (owner: clip.owner, grad: grad, isEmoji: false);
+            final grads = _textClipGradients(clip.owner, clip.layers);
+            if (grads.isNotEmpty) {
+              if (_display(clip.owner) == 'inline' && grads.length == 1) {
+                inlineRunClips[i] = (owner: clip.owner, grad: grads.single, isEmoji: false);
                 if (visible) hasInlineGlyphBg = true;
               } else {
-                blockRunClips[i] = (owner: clip.owner, layer: clip.layer);
+                blockRunClips[i] = clip.owner;
                 if (visible) {
                   hasBlockClippedRun = true;
-                  blockClipGroups.putIfAbsent(clip.owner, () => (grad: grad, layer: clip.layer));
+                  blockClipGroups.putIfAbsent(clip.owner, () => grads);
                 }
               }
               continue;
@@ -1170,7 +1225,7 @@ extension _Text on Emitter {
     }
 
     final topNamed = Map<String, X?>.of(named);
-    if (pictured == null && sameStyle && !hasInlineGlyphBg) {
+    if (pictured == null && sameStyle && !hasInlineGlyphBg && !emittedGapWidget) {
       // A block containing only a strong or emphasis span uses the span's style.
       topNamed['style'] = floorLineBoxLh == null
           ? firstStyle
@@ -1180,7 +1235,7 @@ extension _Text on Emitter {
               node: styleNodes[plainOut.first.$2] ?? n,
             );
       text = Call('Text', pos: [_Text._paragraphLiteral(plainOut.map((p) => p.$1).join())], named: topNamed);
-    } else if (hasGapSpan) {
+    } else if (emittedGapWidget) {
       text = _richWithGaps(out, t, topNamed, emoji, styleNodes, n);
     } else if (floorLineBoxLh != null) {
       final effLhStr = '${fmt(floorLineBoxLh)}px';
@@ -1322,7 +1377,7 @@ extension _Text on Emitter {
         final maskRuns = <(String, Map<String, String>)>[];
         for (var idx = 0; idx < renderRuns.length; idx++) {
           final (s, st) = renderRuns[idx];
-          final inGroup = singlePass || identical(blockRunClips[idx]?.owner, owner);
+          final inGroup = singlePass || identical(blockRunClips[idx], owner);
           final nextSt = Map<String, String>.of(st)
             ..remove('-webkit-text-fill-color')
             ..['_raw-fill'] = '1'
@@ -1361,21 +1416,48 @@ extension _Text on Emitter {
 
       if (!hasOpaqueVisibleRun && !hasInlineGlyphBg && blockClipGroups.length == 1 && pictured == null) {
         final e = blockClipGroups.entries.single;
-        text = buildMaskClip(e.value.grad, e.key, singlePass: true);
+        final grads = e.value;
+        if (grads.length == 1) {
+          text = buildMaskClip(grads.single, e.key, singlePass: true);
+        } else {
+          text = Call(
+            'Stack',
+            named: {
+              'fit': const Lit('StackFit.passthrough'),
+              'clipBehavior': const Lit('Clip.none'),
+              'children': ListX([
+                for (var i = 0; i < grads.length - 1; i++)
+                  Call(
+                    'Positioned.fill',
+                    named: {
+                      'child': Call(
+                        'ExcludeSemantics',
+                        named: {
+                          'child': Call('IgnorePointer', named: {'child': buildMaskClip(grads[i], e.key, singlePass: true)}),
+                        },
+                      ),
+                    },
+                  ),
+                buildMaskClip(grads.last, e.key, singlePass: true),
+              ]),
+            },
+          );
+        }
       } else {
         final maskLayers = <X>[
           for (final e in blockClipGroups.entries)
-            Call(
-              'Positioned.fill',
-              named: {
-                'child': Call(
-                  'ExcludeSemantics',
-                  named: {
-                    'child': Call('IgnorePointer', named: {'child': buildMaskClip(e.value.grad, e.key, singlePass: false)}),
-                  },
-                ),
-              },
-            ),
+            for (final g in e.value)
+              Call(
+                'Positioned.fill',
+                named: {
+                  'child': Call(
+                    'ExcludeSemantics',
+                    named: {
+                      'child': Call('IgnorePointer', named: {'child': buildMaskClip(g, e.key, singlePass: false)}),
+                    },
+                  ),
+                },
+              ),
         ];
         if (maskLayers.isNotEmpty) {
           text = Call(
@@ -1952,9 +2034,11 @@ extension _Text on Emitter {
       if ((parseLen(node['margin-top'])?.px ?? 0) != 0 || (parseLen(node['margin-bottom'])?.px ?? 0) != 0) return false;
       if ((parseLen(node['margin-left'])?.px ?? 0) < 0 || (parseLen(node['margin-right'])?.px ?? 0) < 0) return false;
     }
+    if (!identical(contentNode, k) && _bgColorClippedToText(k)) return false;
     final pad = _padding(contentNode), bor = _border(contentNode);
+    final bgClipped = _bgColorClippedToText(contentNode);
     final bg = contentNode['background-color'];
-    final hasBg = bg != null && bg != 'transparent' && !RegExp(r'[,/]\s*0\)$').hasMatch(bg);
+    final hasBg = !bgClipped && bg != null && bg != 'transparent' && !RegExp(r'[,/]\s*0\)$').hasMatch(bg);
     final hasBox = !pad.isZero || !bor.isZero || hasBg;
     if (!isSup && !isShortInteractive && !hasBox) return false;
     // CSS Inline Layout §2.1: vertical padding and border on `display: inline`
@@ -1993,9 +2077,10 @@ extension _Text on Emitter {
     final margin = (ml > 0 || mr > 0) ? Edges(ml, 0, mr, 0) : Edges.zero;
     final (radius, rounded) = _radius(contentNode);
     final border = _borderX(contentNode, bor, rounded);
+    final bgClipped = _bgColorClippedToText(contentNode);
     final bg = _color(contentNode['background-color']);
     final argb = cssColor(contentNode['background-color']) ?? 0;
-    final hasBg = bg != null && argb != 0;
+    final hasBg = !bgClipped && bg != null && argb != 0;
     // CSS Inline Layout §2.1: a `display: inline` box's painted background and
     // padding wrap its font content box (normal height), NOT extra leading
     // inherited from an ancestor paragraph (e.g. `line-height: 1.42`).
@@ -2005,10 +2090,10 @@ extension _Text on Emitter {
         : kt;
     final chipClip = _nearestTextClip(contentNode);
     final chipFillArgb = _effectiveTextFillArgb(chipKt, node: contentNode);
-    final chipGrad = (chipClip != null && !chipClip.wholeBox && chipFillArgb != null && (chipFillArgb >>> 24) == 0)
-        ? _textClipGradient(chipClip.owner, chipClip.layer)
-        : null;
-    final effChipKt = chipGrad != null ? _Inline._maskTextMap(chipKt, visible: true) : chipKt;
+    final chipGrads = (chipClip != null && !chipClip.wholeBox && chipFillArgb != null && (chipFillArgb >>> 24) == 0)
+        ? _textClipGradients(chipClip.owner, chipClip.layers)
+        : const <X>[];
+    final effChipKt = chipGrads.isNotEmpty ? _Inline._maskTextMap(chipKt, visible: true) : chipKt;
     final style = _textStyle(effChipKt, emoji: emoji, node: identical(contentNode, k) ? k : k);
     final chipStrut = !options.referenceOnly && _hasMissingFallbackSymbol([(s, effChipKt)], effChipKt)
         ? _missingFallbackStrut([(s, effChipKt)], effChipKt, emoji: emoji)
@@ -2018,7 +2103,7 @@ extension _Text on Emitter {
       pos: [_Text._paragraphLiteral(s)],
       named: {'style': style, if (chipStrut != null) 'strutStyle': chipStrut},
     );
-    if (chipGrad != null) {
+    if (chipGrads.length == 1) {
       chip = Call(
         'ClipRect',
         named: {
@@ -2026,11 +2111,48 @@ extension _Text on Emitter {
             'ShaderMask',
             named: {
               'blendMode': const Lit('BlendMode.srcIn'),
-              'shaderCallback': Fn('rect', Then(chipGrad, '.createShader(rect)')),
+              'shaderCallback': Fn('rect', Then(chipGrads.single, '.createShader(rect)')),
               'child': chip,
             },
             ctorConst: false,
           ),
+        },
+      );
+    } else if (chipGrads.length > 1) {
+      X chipLayer(X g) => Call(
+        'ClipRect',
+        named: {
+          'child': Call(
+            'ShaderMask',
+            named: {
+              'blendMode': const Lit('BlendMode.srcIn'),
+              'shaderCallback': Fn('rect', Then(g, '.createShader(rect)')),
+              'child': chip,
+            },
+            ctorConst: false,
+          ),
+        },
+      );
+      chip = Call(
+        'Stack',
+        named: {
+          'fit': const Lit('StackFit.passthrough'),
+          'clipBehavior': const Lit('Clip.none'),
+          'children': ListX([
+            for (var i = 0; i < chipGrads.length - 1; i++)
+              Call(
+                'Positioned.fill',
+                named: {
+                  'child': Call(
+                    'ExcludeSemantics',
+                    named: {
+                      'child': Call('IgnorePointer', named: {'child': chipLayer(chipGrads[i])}),
+                    },
+                  ),
+                },
+              ),
+            chipLayer(chipGrads.last),
+          ]),
         },
       );
     }
