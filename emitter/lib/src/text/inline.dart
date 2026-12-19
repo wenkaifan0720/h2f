@@ -833,12 +833,21 @@ extension _Inline on Emitter {
       // content as one owner-local masked `InlineAtom`.
       List<X>? selfMaskedKids;
       var liftedUpperBox = false;
+      final firstTextIdx = _canInlineSelfMaskedSpan(kn, t) ? _firstUnoccludedTextLayerIndex(kn) : null;
       if (_canInlineSelfMaskedSpan(kn, t)) {
-        final firstIdx = _firstUnoccludedTextLayerIndex(kn);
-        final upperDec = (pad.isZero && bor.isZero && firstIdx != null && firstIdx > 0)
-            ? _inlineBoxDecoration(kn, paintColor: false, bgRaw: null, border: null, radius: radius, maxIndex: firstIdx)
-            : null;
-        final layers = _textClipLayers(kn, includeUpper: upperDec == null)!;
+        final canLiftUpper =
+            pad.t == 0 && pad.b == 0 && bor.t == 0 && bor.b == 0 && firstTextIdx != null && firstTextIdx > 0;
+        final upperDecs = canLiftUpper
+            ? _inlineBoxDecorations(
+                kn,
+                paintColor: false,
+                bgRaw: null,
+                border: null,
+                radius: radius,
+                maxIndex: firstTextIdx,
+              )
+            : const <Call>[];
+        final layers = _textClipLayers(kn, includeUpper: upperDecs.isEmpty)!;
         final grads = _textClipGradients(kn, layers);
         if (grads.isNotEmpty) {
           final spanRuns = <(String, Map<String, String>)>[];
@@ -877,11 +886,27 @@ extension _Inline on Emitter {
               wraps: kWraps,
               stripLineHeight: true,
             );
-            if (upperDec != null) {
-              masked = Call(
-                'DecoratedBox',
-                named: {'position': const Lit('DecorationPosition.foreground'), 'decoration': upperDec, 'child': masked},
-              );
+            if (upperDecs.isNotEmpty) {
+              final horizInset = pad + bor;
+              if (!horizInset.isZero) {
+                masked = Call('Padding', named: {'padding': _insets(horizInset, of: kn), 'child': masked});
+              }
+              for (final d in upperDecs) {
+                masked = Call(
+                  'DecoratedBox',
+                  named: {'position': const Lit('DecorationPosition.foreground'), 'decoration': d, 'child': masked},
+                );
+              }
+              if (border != null) {
+                masked = Call(
+                  'DecoratedBox',
+                  named: {
+                    'position': const Lit('DecorationPosition.foreground'),
+                    'decoration': Call('BoxDecoration', named: {'border': border, 'borderRadius': radius}),
+                    'child': masked,
+                  },
+                );
+              }
               liftedUpperBox = true;
             }
             if (nextLink != null) {
@@ -892,38 +917,83 @@ extension _Inline on Emitter {
           }
         }
       }
-      final boxDec = liftedUpperBox
-          ? _inlineBoxDecoration(
+      final boxPad = liftedUpperBox ? Edges.zero : pad;
+      final boxBor = liftedUpperBox ? Edges.zero : bor;
+      final boxDecs = liftedUpperBox
+          ? _inlineBoxDecorations(
               kn,
               paintColor: paint,
               bgRaw: bg,
-              border: border,
+              border: null,
               radius: radius,
-              minIndex: _firstUnoccludedTextLayerIndex(kn) ?? 0,
+              minIndex: firstTextIdx ?? 0,
             )
-          : _inlineBoxDecoration(kn, paintColor: paint, bgRaw: bg, border: border, radius: radius);
-      out.add(
-        Call(
+          : _inlineBoxDecorations(kn, paintColor: paint, bgRaw: bg, border: border, radius: radius);
+      final kFontDiff = kFont.render(true) == font.render(true) ? null : kFont;
+      final kidsList = ListX(
+        selfMaskedKids ?? _inlineNodes(kn.kids, kt, kStyle, kFont, emoji, spaces, kn, activeLink: nextLink),
+      );
+      if (boxDecs.length <= 1) {
+        out.add(
+          Call(
+            'InlineBox',
+            named: {
+              'key': options.keys && kn.id != null ? Call('Key', pos: [Lit(str(kn.id!))]) : null,
+              // Stated over the parent's: nothing where it has nothing of its own.
+              'style': kStyle.key == 'TextStyle()' ? null : kStyle,
+              'font': kFontDiff,
+              'verticalAlign': va,
+              'whiteSpace': kt['white-space'] == t['white-space'] ? null : _whiteSpace(kt['white-space']),
+              'padding': boxPad.isZero ? null : _insets(boxPad, of: kn),
+              'margin': margin.isZero ? null : _insets(margin, prop: 'margin', of: kn),
+              'decoration': boxDecs.firstOrNull,
+              'opacity': opacity == null || opacity == 1 ? null : nx(opacity),
+              'offset': relDx == 0 && relDy == 0 ? null : Call('Offset', pos: [nx(relDx), nx(relDy)]),
+              'offsetShare': relShare == 0 ? null : nx(relShare),
+              'children': kidsList,
+            },
+          )..sourceNode = kn,
+        );
+      } else {
+        // Multi-layer inline box decorations: nest bottom-to-top (`boxDecs[0]`
+        // outermost painted first, `boxDecs.last` innermost painted last with
+        // horizontal padding & border). Outer layers carry vertical-only padding
+        // (`boxPad.t + boxBor.t`, `boxPad.b + boxBor.b`) so every layer covers
+        // the exact same border-box vertically without doubling horizontal space.
+        Call boxNode = Call(
           'InlineBox',
           named: {
-            'key': options.keys && kn.id != null ? Call('Key', pos: [Lit(str(kn.id!))]) : null,
-            // Stated over the parent's: nothing where it has nothing of its own.
             'style': kStyle.key == 'TextStyle()' ? null : kStyle,
-            'font': kFont.render(true) == font.render(true) ? null : kFont,
+            'font': kFontDiff,
             'verticalAlign': va,
             'whiteSpace': kt['white-space'] == t['white-space'] ? null : _whiteSpace(kt['white-space']),
-            'padding': pad.isZero ? null : _insets(pad, of: kn),
-            'margin': margin.isZero ? null : _insets(margin, prop: 'margin', of: kn),
-            'decoration': boxDec,
-            'opacity': opacity == null || opacity == 1 ? null : nx(opacity),
-            'offset': relDx == 0 && relDy == 0 ? null : Call('Offset', pos: [nx(relDx), nx(relDy)]),
-            'offsetShare': relShare == 0 ? null : nx(relShare),
-            'children': ListX(
-              selfMaskedKids ?? _inlineNodes(kn.kids, kt, kStyle, kFont, emoji, spaces, kn, activeLink: nextLink),
-            ),
+            'padding': boxPad.isZero ? null : _insets(boxPad, of: kn),
+            'decoration': boxDecs.last,
+            'children': kidsList,
           },
-        )..sourceNode = kn,
-      );
+        );
+        final outerVertPad = Edges(0, boxPad.t + boxBor.t, 0, boxPad.b + boxBor.b);
+        for (var j = boxDecs.length - 2; j >= 0; j--) {
+          final isOuter = j == 0;
+          boxNode = Call(
+            'InlineBox',
+            named: {
+              'key': isOuter && options.keys && kn.id != null ? Call('Key', pos: [Lit(str(kn.id!))]) : null,
+              'font': kFontDiff,
+              'verticalAlign': va,
+              'padding': outerVertPad.isZero ? null : _insets(outerVertPad, of: kn),
+              'margin': isOuter && !margin.isZero ? _insets(margin, prop: 'margin', of: kn) : null,
+              'decoration': boxDecs[j],
+              'opacity': isOuter && opacity != null && opacity != 1 ? nx(opacity) : null,
+              'offset': isOuter && (relDx != 0 || relDy != 0) ? Call('Offset', pos: [nx(relDx), nx(relDy)]) : null,
+              'offsetShare': isOuter && relShare != 0 ? nx(relShare) : null,
+              'children': ListX([boxNode]),
+            },
+          );
+          if (isOuter) boxNode.sourceNode = kn;
+        }
+        out.add(boxNode);
+      }
       if (kn.kids.any((c) => c is Node && _isAbs(c))) stats.gap('absolute box inside an inline box');
     }
     return out;

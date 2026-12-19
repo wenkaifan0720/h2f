@@ -3061,56 +3061,188 @@ extension _Flow on Emitter {
           // wrapped lines.
           final kt = kn.text ?? parentT;
           final nextLink = (!options.referenceOnly && kn.tag == 'a' && kn.attrs.containsKey('href')) ? kn : activeLink;
-          final kidsOut = buildSpans(_inFlow(kn), kt, kn, activeLink: nextLink);
-          if (kidsOut.isEmpty) continue;
+          final Edges pad = _padding(kn), bor = _border(kn), mar = _marginEdges(kn);
           final prevUse = _useNode;
           _useNode = kn;
           final Tok? styleTok;
-          final Call? dec;
-          final Edges pad = _padding(kn), bor = _border(kn), mar = _marginEdges(kn);
+          final List<Call> decs;
+          var liftedUpper = false;
+          List<X>? liftedKids;
           try {
-            styleTok = _spanStyle(kt, parentT, foundEmoji, node: kn, parentNode: parentNode);
             final bgRaw = kn['background-color'];
             final bgArgb = bgRaw == null ? null : _paintColorArgb(kn, bgRaw);
             final hasBg = !_bgColorClippedToText(kn) && bgArgb != null && (bgArgb >>> 24) > 0;
             final (radius, rounded) = _radius(kn);
             final border = bor.isZero ? null : _borderX(kn, bor, rounded);
-            dec = _inlineBoxDecoration(
-              kn,
-              paintColor: hasBg,
-              bgRaw: bgRaw,
-              border: border,
-              radius: radius,
-              asPropColor: true,
-            );
+            final selfMasked = !options.referenceOnly && _canInlineSelfMaskedSpan(kn, parentT);
+            final firstTextIdx = selfMasked ? _firstUnoccludedTextLayerIndex(kn) : null;
+            final canLiftUpper = selfMasked &&
+                pad.t == 0 &&
+                pad.b == 0 &&
+                bor.t == 0 &&
+                bor.b == 0 &&
+                firstTextIdx != null &&
+                firstTextIdx > 0;
+            final upperDecs = canLiftUpper
+                ? _inlineBoxDecorations(
+                    kn,
+                    paintColor: false,
+                    bgRaw: null,
+                    border: null,
+                    radius: radius,
+                    maxIndex: firstTextIdx,
+                  )
+                : const <Call>[];
+            if (upperDecs.isNotEmpty) {
+              final layers = _textClipLayers(kn, includeUpper: false)!;
+              final grads = _textClipGradients(kn, layers);
+              if (grads.isNotEmpty) {
+                final spanRuns = <(String, Map<String, String>)>[];
+                final spanNodes = <Map<String, String>, Node>{};
+                var spanEmoji = false;
+                void collectRuns(Node cur, Map<String, String> curT) {
+                  for (final kid in _inFlow(cur)) {
+                    if (kid is Run) {
+                      var part = kid.text.replaceAll(RegExp(r'[ \n\r\t\f]+'), ' ');
+                      if (spaced && part.startsWith(' ')) part = part.substring(1);
+                      if (part.isEmpty) continue;
+                      spaced = part.endsWith(' ');
+                      final sh = _transformText(part, curT);
+                      if (_Text._emoji.hasMatch(sh)) {
+                        spanEmoji = true;
+                        foundEmoji = true;
+                      }
+                      for (final (sub, isEm) in _Text._emojiParts(sh, primary: _face(curT))) {
+                        final st = isEm ? _inEmojiFace(curT) : curT;
+                        spanNodes[st] = cur;
+                        spanRuns.add((sub, st));
+                      }
+                    } else if (kid is Node) {
+                      collectRuns(kid, kid.text ?? curT);
+                    }
+                  }
+                }
+
+                collectRuns(kn, kt);
+                if (spanRuns.isNotEmpty) {
+                  final kWs = kt['white-space'] ?? 'normal';
+                  final kWraps = kWs != 'nowrap' && kWs != 'pre' && kt['text-wrap-mode'] != 'nowrap';
+                  X masked = _buildClippedRunWidget(
+                    kn,
+                    grads,
+                    spanRuns,
+                    kt,
+                    emoji: spanEmoji,
+                    runNodes: spanNodes,
+                    parentNode: kn,
+                    wraps: kWraps,
+                    stripLineHeight: true,
+                  );
+                  final horizInset = pad + bor;
+                  if (!horizInset.isZero) {
+                    masked = Call('Padding', named: {'padding': _insets(horizInset, of: kn), 'child': masked});
+                  }
+                  for (final d in upperDecs) {
+                    masked = Call(
+                      'DecoratedBox',
+                      named: {'position': const Lit('DecorationPosition.foreground'), 'decoration': d, 'child': masked},
+                    );
+                  }
+                  if (border != null) {
+                    masked = Call(
+                      'DecoratedBox',
+                      named: {
+                        'position': const Lit('DecorationPosition.foreground'),
+                        'decoration': Call('BoxDecoration', named: {'border': border, 'borderRadius': radius}),
+                        'child': masked,
+                      },
+                    );
+                  }
+                  if (nextLink != null) {
+                    masked = _ownerOf(nextLink, _tapOf(nextLink, masked));
+                  }
+                  liftedKids = [
+                    Call(
+                      'WidgetSpan',
+                      named: {
+                        'alignment': const Lit('PlaceholderAlignment.baseline'),
+                        'baseline': const Lit('TextBaseline.alphabetic'),
+                        'child': masked,
+                      },
+                    ),
+                  ];
+                  liftedUpper = true;
+                }
+              }
+            }
+            decs = liftedUpper
+                ? _inlineBoxDecorations(
+                    kn,
+                    paintColor: hasBg,
+                    bgRaw: bgRaw,
+                    border: null,
+                    radius: radius,
+                    asPropColor: true,
+                    minIndex: firstTextIdx ?? 0,
+                  )
+                : _inlineBoxDecorations(
+                    kn,
+                    paintColor: hasBg,
+                    bgRaw: bgRaw,
+                    border: border,
+                    radius: radius,
+                    asPropColor: true,
+                  );
           } finally {
             _useNode = prevUse;
           }
-          final leadEdge = mar.l + bor.l + pad.l;
-          final trailEdge = mar.r + bor.r + pad.r;
-          if (dec != null) {
+          final kidsOut = liftedKids ?? buildSpans(_inFlow(kn), kt, kn, activeLink: nextLink);
+          if (kidsOut.isEmpty) continue;
+          final prevUseStyle = _useNode;
+          _useNode = kn;
+          try {
+            styleTok = _spanStyle(kt, parentT, foundEmoji, node: kn, parentNode: parentNode);
+          } finally {
+            _useNode = prevUseStyle;
+          }
+          final leadEdge = liftedUpper ? mar.l : (mar.l + bor.l + pad.l);
+          final trailEdge = liftedUpper ? mar.r : (mar.r + bor.r + pad.r);
+          if (decs.isNotEmpty) {
             final (ka, kd, _, _) = _fontBox(kt);
-            final vert = Edges(0, pad.t + bor.t, 0, pad.b + bor.b);
+            final vert = liftedUpper ? Edges.zero : Edges(0, pad.t + bor.t, 0, pad.b + bor.b);
             final horizMar = Edges(mar.l, 0, mar.r, 0);
             final frameKids = <X>[
               if (leadEdge > 0) Call('edgeSpan', pos: [nx(leadEdge)], ctorConst: false),
               ...kidsOut,
               if (trailEdge > 0) Call('edgeSpan', pos: [nx(trailEdge)], ctorConst: false),
             ];
-            out.add(
-              Call(
+            Call frameSpan = Call(
+              'InlineFrameSpan',
+              named: {
+                'decoration': decs.last,
+                'insets': vert.isZero ? null : _insets(vert, of: kn),
+                'margin': horizMar.isZero ? null : _insets(horizMar, prop: 'margin', of: kn),
+                'ascent': nx(ka),
+                'descent': nx(kd),
+                'style': styleTok,
+                'children': ListX(frameKids),
+              },
+            );
+            for (var j = decs.length - 2; j >= 0; j--) {
+              frameSpan = Call(
                 'InlineFrameSpan',
                 named: {
-                  'decoration': dec,
+                  'decoration': decs[j],
                   'insets': vert.isZero ? null : _insets(vert, of: kn),
                   'margin': horizMar.isZero ? null : _insets(horizMar, prop: 'margin', of: kn),
                   'ascent': nx(ka),
                   'descent': nx(kd),
-                  'style': styleTok,
-                  'children': ListX(frameKids),
+                  'children': ListX([frameSpan]),
                 },
-              )..sourceNode = kn,
-            );
+              );
+            }
+            frameSpan.sourceNode = kn;
+            out.add(frameSpan);
           } else if (leadEdge > 0 || trailEdge > 0) {
             out.add(
               Call(
@@ -3132,6 +3264,8 @@ extension _Flow on Emitter {
               (kidsOut.single as Call).named['children'] == null) {
             final single = kidsOut.single as Call;
             out.add(Call('TextSpan', named: {'text': single.named['text'], 'style': styleTok})..sourceNode = kn);
+          } else if (liftedUpper && kidsOut.length == 1 && styleTok == null) {
+            out.add(kidsOut.single);
           } else {
             out.add(Call('TextSpan', named: {'style': styleTok, 'children': ListX(kidsOut)})..sourceNode = kn);
           }
