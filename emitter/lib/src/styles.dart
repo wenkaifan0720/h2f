@@ -3048,14 +3048,32 @@ class _StyleSheet {
       }
 
       // Build the loop body template.
+      bool hasBalancedOuterParens(String s) {
+        if (!s.startsWith('(') || !s.endsWith(')')) return false;
+        var depth = 0;
+        for (var i = 0; i < s.length; i++) {
+          final cu = s.codeUnitAt(i);
+          if (cu == 0x28) {
+            depth++;
+          } else if (cu == 0x29) {
+            depth--;
+            if (depth == 0 && i < s.length - 1) return false;
+          }
+        }
+        return depth == 0;
+      }
+
       final bodyBuf = StringBuffer("'");
       for (var c = 0; c < mergedStatics.length; c++) {
         bodyBuf.write(escStatic(mergedStatics[c]));
         if (c < colExpr.length) {
           final expr = colExpr[c]!;
           if (colKinds[c] == 3) {
-            // Already inside `${(w * <SLOT>).toStringAsFixed(2)}`!
-            bodyBuf.write(expr);
+            // Already inside `${(w * <SLOT>).toStringAsFixed(2)}`! Parenthesize
+            // any non-atomic expression (`+`, `-`, `%`, `~/`, etc.) so `*` binds
+            // to the entire coefficient.
+            final needsParens = !identRx.hasMatch(expr) && !hasBalancedOuterParens(expr);
+            bodyBuf.write(needsParens ? '($expr)' : expr);
           } else {
             final nextStatic = escStatic(mergedStatics[c + 1]);
             final needsBraces =

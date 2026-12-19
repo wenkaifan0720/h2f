@@ -772,6 +772,82 @@ void main() {
       expect(quotedStyle, contains("url('#a')"));
       expect(quotedStyle, contains('url(#a)'));
       expect(quotedStyle, isNot(contains('#grad')));
+
+      // Re-Audit #2 P2 #5 (`hexstroke`), P2 #6 (`smallstroke`), P2 #7 (`floatgeo`, `tinysvg`),
+      // P3 #1 (`urlup`, `urlquot`, `urlapos`), and P3 #2 (inherited `overflow-wrap: anywhere`).
+      final hexStroke = _emitSingleSvg(
+        '<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 100 100">'
+        '<g stroke="#f00" style="stroke:blue" opacity="0.5" stroke-width="20">'
+        '<rect width="100" height="100" stroke="#f00"/></g></svg>',
+      );
+      expect(hexStroke, contains('<rect width="100" height="100" stroke="#f00"/>'));
+
+      final smallStroke = _emitSingleSvg(
+        '<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 0.000002 0.000002">'
+        '<g stroke="red" stroke-width="0.0000001">'
+        '<rect width="0.000002" height="0.000002" stroke-width="0.0000004"/></g></svg>',
+      );
+      expect(smallStroke, contains('stroke-width="0.0000004"'));
+
+      final floatGeo = _emitSingleSvg(
+        '<svg xmlns="http://www.w3.org/2000/svg" viewBox="1 0 0.000000002 0.000000002">'
+        '<rect x="1.0000000009" width="0.000000001" height="0.000000002" fill="red"/></svg>',
+      );
+      expect(floatGeo, contains('x="1.0000000009"'));
+
+      final tinySvg = _emitSingleSvg(
+        '<svg xmlns="http://www.w3.org/2000/svg" viewBox="0.00000001 0 0.000000000002 0.000000000002">'
+        '<rect x="0.0000000100009" width="0.000000000001" height="0.000000000002" fill="red"/></svg>',
+      );
+      expect(tinySvg, contains('x="0.0000000100009"'));
+
+      final urlVariants = _emitSingleSvg(
+        '<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 100 100">'
+        '<defs><linearGradient id="grad"><stop offset="0" stop-color="red"/><stop offset="1" stop-color="blue"/></linearGradient></defs>'
+        '<rect width="25" height="100" fill="url(#grad)"/>'
+        '<rect x="25" width="25" height="100" fill="URL(#grad)"/>'
+        '<rect x="50" width="25" height="100" fill="url(&quot;#grad&quot;)"/>'
+        '<rect x="75" width="25" height="100" fill="url(&apos;#grad&apos;)"/></svg>',
+      );
+      expect(urlVariants, contains('id="a"'));
+      expect(urlVariants, isNot(contains('#grad')));
+      expect(urlVariants, contains('url(&quot;#a&quot;)'));
+      expect(urlVariants, contains('url(&apos;#a&apos;)'));
+
+      // P3 #2: inherited `overflow-wrap: anywhere` in children's text records retains `FlexLine`.
+      final navAnywhere = _makePage(
+        _el(
+          'div',
+          id: 'root',
+          style: const {'display': 'block'},
+          kids: [
+            _el(
+              'div',
+              id: 'bar',
+              style: const {'display': 'flex', 'align-items': 'center', 'column-gap': '12px'},
+              kids: [
+                for (final (i, label) in ['Overview', 'Analytics', 'Billing', 'Settings'].indexed)
+                  _el(
+                    'span',
+                    id: 'n$i',
+                    style: const {'display': 'block'},
+                    text: const {
+                      'font-family': 'Arial',
+                      'font-size': '14px',
+                      'color': 'rgb(0, 0, 0)',
+                      'overflow-wrap': 'anywhere',
+                    },
+                    kids: [label],
+                  ),
+              ],
+            ),
+          ],
+        ),
+        id: 'nav_anywhere',
+        width: 390,
+      );
+      final navAnywhereCode = (Emitter(navAnywhere, Tokens(), options: const Options(plain: true))..lower()).render();
+      expect(navAnywhereCode, contains('FlexLine('));
     });
 
     test('all 10 audit repros pass strict flutter analyze and live Flutter pixel/geometry parity', () async {
@@ -959,6 +1035,108 @@ void main() {
         height: 844,
       );
 
+      Page makeAutoColRepro(
+        String id, {
+        String text = 'WWWW WWWW',
+        Map<String, String> colExtra = const {},
+        Map<String, String> titleExtra = const {},
+        Map<String, String> textExtra = const {},
+      }) => _makePage(
+        _el(
+          'div',
+          id: 'root',
+          style: const {'display': 'block'},
+          kids: [
+            _el(
+              'div',
+              id: 'bar',
+              style: {
+                'display': 'flex',
+                'flex-direction': 'column',
+                'height': '100px',
+                'row-gap': '16px',
+                'justify-content': 'space-between',
+                ...colExtra,
+              },
+              kids: [
+                _el(
+                  'span',
+                  id: 'title',
+                  style: {'display': 'block', 'background-color': 'rgb(255, 0, 0)', ...titleExtra},
+                  text: {'font-family': 'Arial', 'font-size': '22px', 'color': 'rgb(0, 0, 0)', ...textExtra},
+                  kids: [text],
+                ),
+                _el(
+                  'span',
+                  id: 'footer',
+                  style: const {
+                    'display': 'block',
+                    'background-color': 'rgb(0, 0, 255)',
+                    'height': '40px',
+                    'margin-top': 'auto',
+                  },
+                  text: const {'font-family': 'Arial', 'font-size': '14px', 'color': 'rgb(255, 255, 255)'},
+                  kids: ['X'],
+                ),
+              ],
+            ),
+          ],
+        ),
+        id: id,
+        width: 390,
+        height: 844,
+      );
+
+      final htmlPctPage = _makePage(
+        _el(
+          'div',
+          id: 'root',
+          style: const {'display': 'block'},
+          kids: [
+            _el(
+              'div',
+              id: 'wrap',
+              style: const {'display': 'block', 'padding-left': '64px'},
+              kids: [
+                _el(
+                  'div',
+                  id: 'bar',
+                  style: const {
+                    'display': 'flex',
+                    'height': '56px',
+                    'width': '50%',
+                    'justify-content': 'flex-end',
+                    'align-items': 'center',
+                  },
+                  kids: [
+                    _el(
+                      'span',
+                      id: 'buy',
+                      style: const {'display': 'block', 'background-color': 'rgb(255, 0, 0)', 'min-width': '180px'},
+                      text: const {'font-family': 'Arial', 'font-size': '14px', 'color': 'rgb(0, 0, 0)'},
+                      kids: ['Buy'],
+                    ),
+                  ],
+                ),
+              ],
+            ),
+          ],
+        ),
+        id: 'htmlpct_screen',
+        width: 390,
+        height: 844,
+      );
+
+      final htmlDynRects = [
+        for (var i = 0; i < 8; i++) '<rect x="${(2 + i) * 100}%" width="50%" height="80" fill="#00aa33"/>',
+      ].join();
+      final dynModRects = [
+        for (var i = 0; i < 6; i++) '<rect x="${(2 + (i % 3)) * 100}%" y="${i * 20}" width="50%" height="15" fill="#00aa33"/>',
+      ].join();
+      final dynDivRects = [
+        for (var i = 0; i < 6; i++) '<rect x="${(2 + (i ~/ 2)) * 100}%" y="${i * 20}" width="50%" height="15" fill="#00aa33"/>',
+      ].join();
+
       final pages = <Page>[
         svgPage(
           'fraction_screen',
@@ -1009,6 +1187,57 @@ void main() {
         makeAlignBadge('aligne_screen', barW: '320px', minW: '330px'),
         makeAlignBadge('alignh_screen', barW: '320px', minW: '120px', height: '80px'),
         makeAlignBadge('large_screen', barW: '150px', minW: '120px'),
+        // Re-Audit #2 live Flutter screens:
+        makeAutoColRepro('htmlcap_screen', colExtra: const {'max-width': '100px'}),
+        makeAutoColRepro('htmlchildcap_screen', titleExtra: const {'max-width': '100px'}),
+        makeAutoColRepro('htmlfrac_screen', colExtra: const {'width': '30%'}),
+        makeAutoColRepro('htmltrack_screen', textExtra: const {'letter-spacing': '10px'}),
+        makeAutoColRepro(
+          'htmlnow_screen',
+          text: 'Hi',
+          titleExtra: const {'min-height': '80px'},
+          textExtra: const {'white-space': 'nowrap'},
+        ),
+        makeAutoColRepro(
+          'htmlpre_screen',
+          text: 'A\nB\nC',
+          textExtra: const {'white-space': 'pre'},
+        ),
+        htmlPctPage,
+        svgPage(
+          'htmldyn_screen',
+          '<svg xmlns="http://www.w3.org/2000/svg"><g transform="scale(0.1 1)">$htmlDynRects</g></svg>',
+          w: '100%',
+          h: '160px',
+        ),
+        svgPage(
+          'dynmod_screen',
+          '<svg xmlns="http://www.w3.org/2000/svg"><g transform="scale(0.1 1)">$dynModRects</g></svg>',
+          w: '100%',
+          h: '160px',
+        ),
+        svgPage(
+          'dyndiv_screen',
+          '<svg xmlns="http://www.w3.org/2000/svg"><g transform="scale(0.1 1)">$dynDivRects</g></svg>',
+          w: '100%',
+          h: '160px',
+        ),
+        svgPage(
+          'hexstroke_screen',
+          '<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 100 100"><g stroke="#f00" style="stroke:blue" opacity="0.5" stroke-width="20"><rect width="100" height="100" stroke="#f00"/></g></svg>',
+        ),
+        svgPage(
+          'smallstroke_screen',
+          '<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 0.000002 0.000002"><g stroke="red" stroke-width="0.0000001"><rect width="0.000002" height="0.000002" stroke-width="0.0000004"/></g></svg>',
+        ),
+        svgPage(
+          'floatgeo_screen',
+          '<svg xmlns="http://www.w3.org/2000/svg" viewBox="1 0 0.000000002 0.000000002"><rect x="1.0000000009" width="0.000000001" height="0.000000002" fill="red"/></svg>',
+        ),
+        svgPage(
+          'tinysvg_screen',
+          '<svg xmlns="http://www.w3.org/2000/svg" viewBox="0.00000001 0 0.000000000002 0.000000000002"><rect x="0.0000000100009" width="0.000000000001" height="0.000000000002" fill="red"/></svg>',
+        ),
       ];
 
       final outDir = Directory.systemTemp.createTempSync('h2f_w4_audit_');
@@ -1287,6 +1516,126 @@ void main() {
     }
     tester.view.resetPhysicalSize();
     tester.view.resetDevicePixelRatio();
+  });
+
+  testWidgets('Re-Audit #2 P1 #1 & #2: htmlcap, htmlchildcap, htmlfrac, htmltrack, htmlnow, htmlpre have 0 RenderFlex overflows', (tester) async {
+    for (final screen in const [
+      HtmlcapScreen(),
+      HtmlchildcapScreen(),
+      HtmlfracScreen(),
+      HtmltrackScreen(),
+      HtmlnowScreen(),
+      HtmlpreScreen(),
+    ]) {
+      for (final w in const [320.0, 375.0, 390.0]) {
+        for (final scale in const [1.0, 1.5]) {
+          tester.view.devicePixelRatio = 1.0;
+          tester.view.physicalSize = Size(w, 240);
+          await tester.pumpWidget(
+            Directionality(
+              textDirection: TextDirection.ltr,
+              child: MediaQuery(
+                data: MediaQueryData(size: Size(w, 240), textScaler: TextScaler.linear(scale)),
+                child: Align(alignment: Alignment.topLeft, child: SizedBox(width: w, child: screen)),
+              ),
+            ),
+          );
+          await tester.pumpAndSettle();
+          expect(tester.takeException(), isNull, reason: 'Overflow on $screen at w=$w scale=$scale');
+        }
+      }
+    }
+    tester.view.resetPhysicalSize();
+    tester.view.resetDevicePixelRatio();
+  });
+
+  testWidgets('Re-Audit #2 P1 #3: htmlpct does not clamp 180px min-width child inside 128px 50%-wide bar', (tester) async {
+    tester.view.devicePixelRatio = 1.0;
+    tester.view.physicalSize = const Size(320, 200);
+    addTearDown(tester.view.resetPhysicalSize);
+    addTearDown(tester.view.resetDevicePixelRatio);
+    await tester.pumpWidget(
+      const Directionality(
+        textDirection: TextDirection.ltr,
+        child: MediaQuery(
+          data: MediaQueryData(size: Size(320, 200)),
+          child: Align(alignment: Alignment.topLeft, child: SizedBox(width: 320, child: HtmlpctScreen())),
+        ),
+      ),
+    );
+    await tester.pumpAndSettle();
+    expect(tester.takeException(), isNull);
+    final red = find.byWidgetPredicate((w) => w is ColoredBox && w.color == const Color(0xFFFF0000));
+    expect(red, findsOneWidget);
+    final rect = tester.getRect(red);
+    expect(rect.left, closeTo(12.0, 0.5));
+    expect(rect.right, closeTo(192.0, 0.5));
+    expect(rect.width, closeTo(180.0, 0.5));
+  });
+
+  testWidgets('Re-Audit #2 P1 #4: htmldyn, dynmod, and dyndiv parenthesize dynamic coefficients before multiplication', (tester) async {
+    Future<String> svgXmlAt320(Widget screen) async {
+      tester.view.devicePixelRatio = 1.0;
+      tester.view.physicalSize = const Size(320, 200);
+      await tester.pumpWidget(
+        Directionality(
+          textDirection: TextDirection.ltr,
+          child: MediaQuery(
+            data: const MediaQueryData(size: Size(320, 200), devicePixelRatio: 1.0),
+            child: SizedBox(width: 320, height: 160, child: screen),
+          ),
+        ),
+      );
+      await tester.pumpAndSettle();
+      final pic = tester.widget<SvgPicture>(find.byType(SvgPicture).first);
+      return (pic.bytesLoader as SvgStringLoader).provideSvg(null);
+    }
+
+    final dynXml = await svgXmlAt320(const HtmldynScreen());
+    expect(dynXml, contains('x="640.00"'));
+    expect(dynXml, contains('x="960.00"'));
+    expect(dynXml, contains('x="2880.00"'));
+    expect(dynXml, isNot(contains('x="641.00"')));
+
+    final modXml = await svgXmlAt320(const DynmodScreen());
+    expect(modXml, contains('x="640.00"'));
+    expect(modXml, contains('x="960.00"'));
+    expect(modXml, contains('x="1280.00"'));
+    expect(modXml, isNot(contains('x="641.00"')));
+
+    final divXml = await svgXmlAt320(const DyndivScreen());
+    expect(divXml, contains('x="640.00"'));
+    expect(divXml, contains('x="960.00"'));
+    expect(divXml, contains('x="1280.00"'));
+    expect(divXml, isNot(contains('x="641.00"')));
+
+    tester.view.resetPhysicalSize();
+    tester.view.resetDevicePixelRatio();
+  });
+
+  testWidgets('Re-Audit #2 P2 #5/#6/#7: hexstroke, smallstroke, floatgeo, and tinysvg render exact pixels', (tester) async {
+    final hex = await _captureRgba(tester, const HexstrokeScreen());
+    final p10 = (10 * hex.w + 10) * 4;
+    // Red stroke wins over group inline style="stroke:blue" -> ~(127, 0, 0, 127).
+    expect(hex.rgba[p10], inInclusiveRange(120, 134));
+    expect(hex.rgba[p10 + 2], lessThan(10));
+    expect(hex.rgba[p10 + 3], inInclusiveRange(120, 134));
+
+    final small = await _captureRgba(tester, const SmallstrokeScreen());
+    // 0.0000004 in 0.000002 viewBox -> 32px wide stroke on 160px canvas (16px inward), so (12, 80) is red!
+    final s12 = (80 * small.w + 12) * 4;
+    expect(small.rgba[s12], greaterThan(200));
+    expect(small.rgba[s12 + 3], greaterThan(200));
+
+    for (final screen in const [FloatgeoScreen(), TinysvgScreen()]) {
+      final cap = await _captureRgba(tester, screen);
+      // Rect sits at x = 0.9 / 2.0 = 45% -> x = 72..152px: left edge (x=20) must be transparent, x=100 must be red!
+      final leftPx = (80 * cap.w + 20) * 4;
+      final rightPx = (80 * cap.w + 100) * 4;
+      expect(cap.rgba[leftPx + 3], 0, reason: '$screen rect shifted left into x=20');
+      expect(cap.rgba[rightPx], greaterThan(200), reason: '$screen rect missing at x=100');
+      expect(cap.rgba[rightPx + 3], greaterThan(200));
+    }
   });
 }
 ''');

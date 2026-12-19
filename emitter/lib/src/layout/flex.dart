@@ -954,28 +954,29 @@ extension _Flex on Emitter {
     final childTightW = (fullW || stretchAutoW) && !hasCapW && alignment == 'Alignment.topLeft';
     final m = _marginEdges(k);
     final nFrame = _padding(n) + _border(n);
-    final nW = _bb(n, 'width', horizontal: true);
-    final nMaxW = _bb(n, 'max-width', horizontal: true);
-    final ancW = _ancestorRoomW(n, allowRootFloor: true, bandFloor: true);
-    double? roomW;
-    if (nW != null && nW.isPx) {
-      roomW = nW.px - nFrame.h;
-    } else if (ancW != null) {
-      roomW = math.min(ancW, page.bands.length > 1 ? ancW : 320.0) - nFrame.h;
-    }
-    if (nMaxW != null && nMaxW.isPx) {
-      roomW = roomW == null ? nMaxW.px - nFrame.h : math.min(roomW, nMaxW.px - nFrame.h);
-    }
+    final roomW = _resolvedInnerW(n, rootCap: 320.0);
     final nH = _bb(n, 'height', horizontal: false);
     final nMaxH = _bb(n, 'max-height', horizontal: false);
     final hasFiniteMaxH = inner.tightH ||
-        (nH != null && nH.isFixed) ||
-        (nMaxH != null && nMaxH.keyword != 'none');
+        (nH != null && !nH.isAuto) ||
+        (nMaxH != null && !nMaxH.isAuto && nMaxH.keyword != 'none');
     double? roomH;
-    if (nH != null && nH.isPx) roomH = nH.px - nFrame.v;
-    if (nMaxH != null && nMaxH.isPx) {
-      roomH = roomH == null ? nMaxH.px - nFrame.v : math.min(roomH, nMaxH.px - nFrame.v);
+    var unresolvableH = false;
+    if (nH != null && !nH.isAuto) {
+      if (nH.isPx) {
+        roomH = nH.px - nFrame.v;
+      } else {
+        unresolvableH = true;
+      }
     }
+    if (nMaxH != null && !nMaxH.isAuto && nMaxH.keyword != 'none') {
+      if (nMaxH.isPx) {
+        roomH = roomH == null ? nMaxH.px - nFrame.v : math.min(roomH, nMaxH.px - nFrame.v);
+      } else {
+        unresolvableH = true;
+      }
+    }
+    if (unresolvableH) roomH = null;
     final kMinW = _bb(k, 'min-width', horizontal: true);
     final kH = _bb(k, 'height', horizontal: false);
     final kMinH = _bb(k, 'min-height', horizontal: false);
@@ -993,8 +994,8 @@ extension _Flex on Emitter {
         if (!kMinH.isPx || roomH == null || kMinH.px + m.v > roomH - 0.5) return null;
       }
       if (!fullW && (kH == null || kH.isAuto)) {
-        if (roomH == null) return null;
-        final estH = _estColumnItemHeight(k, availW: roomW ?? 320.0, worstCaseText: true);
+        if (roomH == null || roomW == null) return null;
+        final estH = _estColumnItemHeight(k, availW: roomW, worstCaseText: true);
         if (estH == null || estH + m.v > roomH - 0.5) return null;
       }
     }
@@ -1913,6 +1914,9 @@ extension _Flex on Emitter {
         bool isUnshrinkableSingleWord(Kid k) {
           if (k is Run) {
             if (runUnbreakable) return true;
+            if (const {'break-word', 'anywhere'}.contains(t['overflow-wrap']) || t['word-break'] == 'break-all') {
+              return false;
+            }
             final txt = k.text.trim();
             return txt.isNotEmpty && RegExp(r'^[A-Za-z0-9._$%+&@#:]+$').hasMatch(txt);
           }
@@ -1920,7 +1924,10 @@ extension _Flex on Emitter {
           if ((_num(kn['flex-shrink']) ?? 1) == 0) return true;
           if (_unbreakable(kn) && !_isScrollContainer(kn)) return true;
           if (_leastZero(kn, row: true) || kn['text-overflow'] == 'ellipsis') return false;
-          if (const {'break-word', 'anywhere'}.contains(kn['overflow-wrap']) || kn['word-break'] == 'break-all') {
+          final kt = kn.text ?? _inheritedText(kn);
+          final ow = kn['overflow-wrap'] ?? kt['overflow-wrap'];
+          final wb = kn['word-break'] ?? kt['word-break'];
+          if (const {'break-word', 'anywhere'}.contains(ow) || wb == 'break-all') {
             return false;
           }
           final kw = _bb(kn, 'width', horizontal: true);
@@ -3447,12 +3454,52 @@ extension _Flex on Emitter {
     return tokens.isNotEmpty && tokens.every(ok);
   }
 
+  /// Conservatively resolves [box]'s own inner content-box width by applying
+  /// BOTH `width` and `max-width` (`px` and `%` against [parentAvailW] or
+  /// [_ancestorRoomW] with [rootCap]), subtracting `padding + border`. Returns
+  /// `null` if any width/max-width constraint is unresolvable (viewport units,
+  /// `calc()`, intrinsic keywords, or unresolvable ancestor width).
+  double? _resolvedInnerW(Node box, {double? parentAvailW, double rootCap = 320.0}) {
+    final frameH = (_padding(box) + _border(box)).h;
+    final borderBox = _borderBox(box);
+    final w = parseLen(box['width']);
+    final maxW = parseLen(box['max-width']);
+    final avail = parentAvailW ??
+        (identical(box, page.root)
+            ? (page.width > 0 ? math.min(page.width, rootCap) : rootCap)
+            : _ancestorRoomW(box, allowRootFloor: true, bandFloor: true, rootCap: rootCap));
+
+    double? toOuterPx(Len len) {
+      if (len.viewport) return null;
+      if (len.isPx) return len.px + (borderBox ? 0.0 : frameH);
+      if (len.share != null) {
+        if (avail == null) return null;
+        return avail * len.share! + len.px + (borderBox ? 0.0 : frameH);
+      }
+      return null;
+    }
+
+    double? outerW;
+    if (w != null && !w.isAuto) {
+      outerW = toOuterPx(w);
+    } else {
+      outerW = avail;
+    }
+    if (outerW == null) return null;
+    if (maxW != null && !maxW.isAuto && maxW.keyword != 'none') {
+      final capOuter = toOuterPx(maxW);
+      if (capOuter == null) return null;
+      outerW = math.min(outerW, capOuter);
+    }
+    return math.max(0.0, outerW - frameH);
+  }
+
   /// Definite inner width available to [n] from its nearest fixed-px ancestor
   /// (subtracting intermediate padding, borders, margins, fixed-width row
   /// siblings, and definite `px`/`fr` CSS Grid column tracks), capping
-  /// `page.root` at 375px (or the active band floor when [bandFloor] is set).
+  /// `page.root` at [rootCap] (or the active band floor when [bandFloor] is set).
   /// Tracks the exact affine transform `avail = ancestorInnerW * scale - offset`.
-  double? _ancestorRoomW(Node n, {bool allowRootFloor = false, bool bandFloor = false}) {
+  double? _ancestorRoomW(Node n, {bool allowRootFloor = false, bool bandFloor = false, double rootCap = 375.0}) {
     var scale = 1.0;
     var offset = _pxOf(n, 'margin-left') + _pxOf(n, 'margin-right');
     double? cap;
@@ -3593,7 +3640,7 @@ extension _Flex on Emitter {
       }
       if (identical(p, page.root)) {
         if (!allowRootFloor) return null;
-        double floorW = page.width > 0 ? math.min(page.width, 375.0) : 375.0;
+        double floorW = page.width > 0 ? math.min(page.width, rootCap) : rootCap;
         if (bandFloor) {
           final bs = page.bands;
           final idx = bs.lastIndexWhere((b) => b <= page.width);
@@ -3900,7 +3947,13 @@ extension _Flex on Emitter {
     if (_bb(k, 'height', horizontal: false)?.isPx ?? false) return null;
     final kids = _inFlow(k);
     if (kids.isEmpty || !kids.every((c) => c is Run)) return null;
-    return _lineHeightPx(k.text ?? _inheritedText(k)) + (_padding(k) + _border(k)).v;
+    final t = k.text ?? _inheritedText(k);
+    final ws = (t['white-space'] ?? 'normal').trim().toLowerCase();
+    if (const {'pre', 'pre-wrap', 'pre-line', 'break-spaces'}.contains(ws) &&
+        kids.any((c) => RegExp(r'[\r\n\u2028\u2029]').hasMatch((c as Run).text))) {
+      return null;
+    }
+    return _lineHeightPx(t) + (_padding(k) + _border(k)).v;
   }
 
   /// Lower bound on [k]'s natural vertical height (including nested vertical

@@ -92,9 +92,29 @@ extension _Images on Emitter {
     caseSensitive: false,
   );
   static final _svgProtectedWsBlocks = RegExp(r'<(text|style)\b[^>]*>[\s\S]*?</\1>', caseSensitive: false);
-  static final _svgUrlIdRefRx = RegExp(r'''url\(\s*(["']?)#([^)"'\s]+)\1\s*\)''', caseSensitive: false);
+  static final _svgUrlIdRefRx = RegExp(
+    r'''url\(\s*("|'|&quot;|&apos;|&#34;|&#39;|&#x22;|&#x27;|)#([^)"'\s]+?)\1\s*\)''',
+    caseSensitive: false,
+  );
   static final _svgHrefIdRefRx = RegExp(r'''(?:xlink:)?href\s*=\s*(["'])#([^"']+)\1''', caseSensitive: false);
+  static final _svgViewBoxAttrRx = RegExp(r'''\s+viewBox\s*=\s*(["'])([^"']+)\1''', caseSensitive: false);
   static final _svgIdAttr = RegExp(r'''\s+id\s*=\s*(?:"([^"]*)"|'([^']*)')''', caseSensitive: false);
+
+  /// Conservative minimum positive `viewBox` extent (min(width, height)) across
+  /// all `<svg viewBox="...">` declarations in [markup]; null if none valid.
+  static double? _svgMinViewBoxExtent(String markup) {
+    double? minExt;
+    for (final m in _svgViewBoxAttrRx.allMatches(markup)) {
+      final parts = m[2]!.trim().split(RegExp(r'[\s,]+'));
+      if (parts.length != 4) continue;
+      final w = double.tryParse(parts[2]);
+      final h = double.tryParse(parts[3]);
+      if (w == null || h == null || !w.isFinite || !h.isFinite || w <= 0 || h <= 0) return null;
+      final e = math.min(w, h);
+      minExt = minExt == null ? e : math.min(minExt, e);
+    }
+    return minExt;
+  }
 
   static Set<String> _collectSvgIdRefs(String markup) => <String>{
     for (final m in _svgUrlIdRefRx.allMatches(markup)) m[2]!,
@@ -218,17 +238,19 @@ extension _Images on Emitter {
       nameLower.startsWith('aria-') ||
       nameLower.startsWith('data-');
 
-  /// Simplifies only exact trailing fractional zeros (`10.00` -> `10`) and
-  /// genuine IEEE-754 float tails (`184.60000000000002` -> `184.6`,
-  /// `0.6699999999999999` -> `0.67`) whose shortened decimal parses within
-  /// `max(1e-12, |v| * 1e-9)` without ever collapsing a non-zero number to `0`
-  /// or altering meaningful small geometry (`0.001249`, `.999999`).
-  static String _cleanFloatTail(String rawNum) {
+  /// Simplifies exact IEEE-754 round-trips (`10.00` -> `10`, `1.50` -> `1.5`)
+  /// unconditionally, and genuine IEEE-754 float tails (`184.60000000000002` ->
+  /// `184.6`, `0.6699999999999999` -> `0.67`) ONLY when a positive `viewBox`
+  /// extent is known and the error satisfies BOTH `(r - v).abs() <= vbMinExtent * 1e-6`
+  /// AND `(r - v).abs() <= v.abs() * 1e-12` (never moving geometry under
+  /// magnification or collapsing non-zero values to `0`).
+  static String _cleanFloatTail(String rawNum, {double? vbMinExtent}) {
     if (!rawNum.contains('.') || rawNum.contains('e') || rawNum.contains('E')) return rawNum;
     final v = double.tryParse(rawNum);
     if (v == null || !v.isFinite) return rawNum;
     if (v == 0.0) return '0';
-    final tol = math.max(1e-12, v.abs() * 1e-9);
+    final double? nonExactTol =
+        vbMinExtent != null && vbMinExtent > 0 ? math.min(vbMinExtent * 1e-6, v.abs() * 1e-12) : null;
     for (var prec = 0; prec <= 8; prec++) {
       var cand = v.toStringAsFixed(prec);
       if (cand.contains('.')) {
@@ -238,7 +260,7 @@ extension _Images on Emitter {
       if (cand.length >= rawNum.length) continue;
       final r = double.tryParse(cand);
       if (r == null || r == 0.0) continue;
-      if ((r - v).abs() <= tol) return cand;
+      if (r == v || (nonExactTol != null && (r - v).abs() <= nonExactTol)) return cand;
     }
     return rawNum;
   }
@@ -246,7 +268,7 @@ extension _Images on Emitter {
   /// Cleans IEEE-754 float tails on a space/comma-separated list of numeric
   /// tokens (e.g. `viewBox`, `points`, `stroke-dasharray`, `x`/`y`/`dx`/`dy`).
   /// Returns [raw] verbatim if any token is non-numeric (e.g. `none`).
-  static String _cleanSvgNumListFloats(String raw, {bool allowUnits = false}) {
+  static String _cleanSvgNumListFloats(String raw, {bool allowUnits = false, double? vbMinExtent}) {
     if (!raw.contains('.')) return raw;
     final buf = StringBuffer();
     var pos = 0;
@@ -264,7 +286,7 @@ extension _Images on Emitter {
       final tok = raw.substring(pos, end);
       final m = _svgSingleNumRx.firstMatch(tok);
       if (m == null || (!allowUnits && m[2] != null)) return raw;
-      final clean = _cleanFloatTail(m[1]!);
+      final clean = _cleanFloatTail(m[1]!, vbMinExtent: vbMinExtent);
       if (clean != m[1]) changed = true;
       buf
         ..write(clean)
@@ -275,12 +297,12 @@ extension _Images on Emitter {
   }
 
   /// Cleans IEEE-754 float tails inside SVG transform function argument lists.
-  static String _cleanSvgTransformFloats(String raw) {
+  static String _cleanSvgTransformFloats(String raw, {double? vbMinExtent}) {
     if (!raw.contains('.')) return raw;
     return raw.replaceAllMapped(_svgTransformFnRx, (fm) {
       final args = fm[2]!;
       if (!args.contains('.')) return fm[0]!;
-      final cleaned = _cleanSvgNumListFloats(args);
+      final cleaned = _cleanSvgNumListFloats(args, vbMinExtent: vbMinExtent);
       if (cleaned == args) return fm[0]!;
       final openIdx = fm[0]!.indexOf('(');
       return '${fm[0]!.substring(0, openIdx + 1)}$cleaned)';
@@ -291,7 +313,7 @@ extension _Images on Emitter {
   /// IEEE-754 float tails on complete path numbers (respecting leading-dot
   /// numbers like `10.5.999999`, exponents, and 1-char arc flags `0`/`1`) and
   /// inserts a space separator whenever shortening could fuse adjacent tokens.
-  static String _cleanSvgPathFloats(String d) {
+  static String _cleanSvgPathFloats(String d, {double? vbMinExtent}) {
     if (!d.contains('.')) return d;
     final buf = StringBuffer();
     var pos = 0;
@@ -347,7 +369,7 @@ extension _Images on Emitter {
       final m = _svgNumTokenRx.matchAsPrefix(d, pos);
       if (m == null) return d;
       final rawTok = m[0]!;
-      final clean = _cleanFloatTail(rawTok);
+      final clean = _cleanFloatTail(rawTok, vbMinExtent: vbMinExtent);
       if (clean != rawTok) changed = true;
       if (prevWasNum && !prevIsFlag && !hadSep) {
         final first = clean.codeUnitAt(0);
@@ -372,21 +394,22 @@ extension _Images on Emitter {
 
   /// Applies `_cleanFloatTail` strictly to allowlisted numeric SVG attributes
   /// (never touching `id`, `href`, `url(#...)`, CSS strings, or `<text>`).
-  static String _cleanSvgAttrFloats(String lower, String val) {
+  static String _cleanSvgAttrFloats(String lower, String val, {double? vbMinExtent}) {
     if (!val.contains('.')) return val;
-    if (lower == 'd') return _cleanSvgPathFloats(val);
+    if (lower == 'd') return _cleanSvgPathFloats(val, vbMinExtent: vbMinExtent);
     if (_svgSingleNumAttrs.contains(lower)) {
       final m = _svgSingleNumRx.firstMatch(val.trim());
       if (m == null) return val;
-      final clean = _cleanFloatTail(m[1]!);
+      final clean = _cleanFloatTail(m[1]!, vbMinExtent: vbMinExtent);
       return clean == m[1] ? val : '$clean${m[2] ?? ''}';
     }
     if (_svgNumListAttrs.contains(lower)) {
       final allowUnits = lower != 'viewbox' && lower != 'points';
-      return _cleanSvgNumListFloats(val, allowUnits: allowUnits);
+      // Never apply non-exact rounding to `viewBox` itself.
+      return _cleanSvgNumListFloats(val, allowUnits: allowUnits, vbMinExtent: lower == 'viewbox' ? null : vbMinExtent);
     }
     if (_svgTransformAttrs.contains(lower)) {
-      return _cleanSvgTransformFloats(val);
+      return _cleanSvgTransformFloats(val, vbMinExtent: vbMinExtent);
     }
     return val;
   }
@@ -397,10 +420,13 @@ extension _Images on Emitter {
     if (allowPx && s.endsWith('px')) s = s.substring(0, s.length - 2).trim();
     final v = double.tryParse(s);
     if (v == null || !v.isFinite) return null;
-    if (v == 0) return '0';
-    final rounded = v.roundToDouble();
-    if ((v - rounded).abs() < 1e-9) return rounded.toInt().toString();
-    return v.toStringAsFixed(6).replaceFirst(RegExp(r'0+$'), '').replaceFirst(RegExp(r'\.$'), '');
+    if (v == 0.0) return '0';
+    // Exact IEEE-754 double round-trip representation so distinct small values
+    // like `0.0000001` vs `0.0000004` NEVER collide when checking inheritance.
+    if (v >= -9007199254740992.0 && v <= 9007199254740992.0 && v == v.truncateToDouble()) {
+      return v.toInt().toString();
+    }
+    return v.toString();
   }
 
   static String? _normSvgColor(String raw) {
@@ -516,7 +542,7 @@ extension _Images on Emitter {
           }
           return am[0]!;
         }
-        if (val.contains('url(') && val.contains('#')) {
+        if (val.contains('#') && _svgUrlIdRefRx.hasMatch(val)) {
           final replaced = val.replaceAllMapped(_svgUrlIdRefRx, (um) {
             final uq = um[1]!;
             final mapped = mapping[um[2]!];
@@ -558,6 +584,7 @@ extension _Images on Emitter {
 
     final hasStyleTag = RegExp(r'<style\b', caseSensitive: false).hasMatch(out);
     final refIds = _collectSvgIdRefs(out);
+    final vbMinExtent = _svgMinViewBoxExtent(out);
 
     final tagStack = <({String tag, Map<String, String> env, bool paintServer})>[];
     var paintServerDepth = 0;
@@ -608,7 +635,7 @@ extension _Images on Emitter {
         if (!_svgNoColorRewriteAttrs.contains(lower)) {
           val = val.replaceAllMapped(_svgRgbColor, _rgbToHex);
         }
-        val = _cleanSvgAttrFloats(lower, val);
+        val = _cleanSvgAttrFloats(lower, val, vbMinExtent: vbMinExtent);
         ownAttrNames.add(lower);
         if (lower == 'style') {
           for (final d in val.split(';')) {
@@ -655,7 +682,10 @@ extension _Images on Emitter {
                 nextEnv.remove(a.lower);
               }
             }
-          } else if (preserveStroke && nextEnv != null && _svgInheritedAttrs.contains(a.lower)) {
+          } else if (preserveStroke &&
+              nextEnv != null &&
+              _svgInheritedAttrs.contains(a.lower) &&
+              !ownStyleKeys.contains(a.lower)) {
             final norm = _normSvgAttrVal(a.lower, a.val);
             if (norm != null) {
               nextEnv[a.lower] = norm;
