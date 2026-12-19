@@ -5402,7 +5402,8 @@ void main() {
           final hostSrc = File('${tmp.path}/lib/src/host_value_key_var.dart').readAsStringSync();
           expect(legacySrc, isNot(contains('context2.stateOf')));
           expect(hostSrc, isNot(contains('ValueKey2(')));
-          expect(hostSrc, contains('ValueKey('));
+          expect(hostSrc, contains('extends ValueKey<Object>'));
+          expect(hostSrc, contains('_Sk(('));
 
           final pubGet = Process.runSync('flutter', ['pub', 'get'], workingDirectory: tmp.path);
           expect(pubGet.exitCode, 0, reason: 'flutter pub get failed:\n${pubGet.stdout}\n${pubGet.stderr}');

@@ -117,13 +117,9 @@ bool dartUnitRefsAnyIdentifier(String unitSource, Set<String> names) {
 /// Dart primary/postfix expression so `$code.indexed` binds to the entire
 /// expression (never splitting across `+`, `?:`, cascades, comments, etc.).
 bool isSimplePostfixReceiver(String code) {
-  final parsed = parseString(content: 'final Object? __h2f_recv__ = $code;', throwIfDiagnostics: false);
-  if (parsed.errors.isNotEmpty) return false;
-  final decl = parsed.unit.declarations.firstOrNull;
-  if (decl is! TopLevelVariableDeclaration) return false;
-  final init = decl.variables.variables.firstOrNull?.initializer;
-  if (init == null) return false;
-  return switch (init) {
+  final parsed = _parseSingleDartExpr(code);
+  if (parsed == null || parsed.source != code.trim()) return false;
+  return switch (parsed.expr) {
     SimpleIdentifier _ || PrefixedIdentifier _ || ListLiteral _ || SetOrMapLiteral _ || ParenthesizedExpression _ =>
       true,
     PropertyAccess p => !p.isCascaded,
@@ -133,29 +129,88 @@ bool isSimplePostfixReceiver(String code) {
   };
 }
 
-Expression? _parseSingleDartExpr(String code) {
-  final trimmed = code.trim();
-  if (trimmed.isEmpty) return null;
-  final parsed = parseString(content: 'final Object? __h2f_e__ = (\n$trimmed\n);', throwIfDiagnostics: false);
+({Expression expr, String wrapped, String source})? _parseSingleDartExpr(String code) {
+  if (code.trim().isEmpty) return null;
+  const prefix = 'final Object? __h2f_e__ = (';
+  final wrapped = '$prefix$code);';
+  final parsed = parseString(content: wrapped, throwIfDiagnostics: false);
   if (parsed.errors.isNotEmpty) return null;
-  final decl = parsed.unit.declarations.firstOrNull;
+  if (parsed.unit.declarations.length != 1) return null;
+  final decl = parsed.unit.declarations.single;
   if (decl is! TopLevelVariableDeclaration) return null;
-  final init = decl.variables.variables.firstOrNull?.initializer;
+  if (decl.variables.variables.length != 1) return null;
+  final init = decl.variables.variables.single.initializer;
   if (init is! ParenthesizedExpression) return null;
-  return init.expression;
+  if (init.leftParenthesis.offset != prefix.length - 1 ||
+      init.rightParenthesis.offset != prefix.length + code.length) {
+    return null;
+  }
+  final expr = init.expression;
+  return (expr: expr, wrapped: wrapped, source: wrapped.substring(expr.offset, expr.end));
 }
 
 /// Returns `true` iff [code] parses with zero diagnostics as a single Dart
-/// expression.
+/// expression occupying the full sentinel parenthesis span.
 bool isValidDartExpr(String code) => _parseSingleDartExpr(code) != null;
+
+/// Returns the comment-safe source span of [code] (dropping leading/trailing
+/// trivia such as trailing `// comment\n` while keeping internal comments and
+/// string literals intact). Falls back to `code.trim()` if unparseable.
+String cleanDartExpr(String code) => _parseSingleDartExpr(code)?.source ?? code.trim();
+
+/// Strips outer AST [ParenthesizedExpression] groupings from [code] and drops
+/// outer trivia (including trailing `// ...\n` comments). Falls back to
+/// `code.trim()` if [code] is not a valid single expression.
+String stripOuterDartParens(String code) {
+  final parsed = _parseSingleDartExpr(code);
+  if (parsed == null) return code.trim();
+  var e = parsed.expr;
+  while (e is ParenthesizedExpression) {
+    e = e.expression;
+  }
+  return parsed.wrapped.substring(e.offset, e.end);
+}
+
+/// Splits [code] into top-level operands of binary operator [op] (`'||'` or
+/// `'&&'`), recursing ONLY through grouping [ParenthesizedExpression]s and
+/// matching [BinaryExpression]s — NEVER splitting inside `?:`, `??`, or any
+/// other expression. Returns `null` if [code] is invalid or its top-level AST
+/// node is not a binary [op].
+List<String>? splitDartTopLevelBinary(String code, String op) {
+  final parsed = _parseSingleDartExpr(code);
+  if (parsed == null) return null;
+  Expression unwrap(Expression e) {
+    while (e is ParenthesizedExpression) {
+      e = e.expression;
+    }
+    return e;
+  }
+
+  final root = unwrap(parsed.expr);
+  if (root is! BinaryExpression || root.operator.lexeme != op) return null;
+  final out = <String>[];
+  void collect(Expression e) {
+    final u = unwrap(e);
+    if (u is BinaryExpression && u.operator.lexeme == op) {
+      collect(u.leftOperand);
+      collect(u.rightOperand);
+    } else {
+      out.add(parsed.wrapped.substring(u.offset, u.end));
+    }
+  }
+
+  collect(root);
+  return out;
+}
 
 /// Wraps [code] in `(...)` unless it parses cleanly as a single Dart expression
 /// whose top-level precedence is strictly `>= &&` (never leaving ungrouped `?:`,
 /// `||`, `??`, cascades, assignments, throws, or unparseable syntax inside `&&`).
 String wrapDartExprForAnd(String code) {
-  final s = code.trim();
-  final e = _parseSingleDartExpr(s);
-  if (e == null) return '($s)';
+  final parsed = _parseSingleDartExpr(code);
+  if (parsed == null) return '(${code.trim()})';
+  final e = parsed.expr;
+  final s = parsed.source;
   final safe = switch (e) {
     BooleanLiteral _ || SimpleIdentifier _ || PrefixedIdentifier _ || ParenthesizedExpression _ => true,
     PropertyAccess p => !p.isCascaded,
@@ -172,9 +227,10 @@ String wrapDartExprForAnd(String code) {
 /// whose top-level precedence is `> &&` or `||` (keeping `&&` grouped for clarity
 /// and always grouping `?:`, `??`, cascades, assignments, throws, or bad syntax).
 String wrapDartExprForOr(String code) {
-  final s = code.trim();
-  final e = _parseSingleDartExpr(s);
-  if (e == null) return '($s)';
+  final parsed = _parseSingleDartExpr(code);
+  if (parsed == null) return '(${code.trim()})';
+  final e = parsed.expr;
+  final s = parsed.source;
   final safe = switch (e) {
     BooleanLiteral _ || SimpleIdentifier _ || PrefixedIdentifier _ || ParenthesizedExpression _ => true,
     PropertyAccess p => !p.isCascaded,
@@ -191,11 +247,12 @@ String wrapDartExprForOr(String code) {
 /// when `!` applies to the entire expression, and parenthesizes compound
 /// expressions before prefixing `!`.
 String negateDartBoolExpr(String code) {
-  final s = code.trim();
-  final e = _parseSingleDartExpr(s);
-  if (e == null) return '!($s)';
+  final parsed = _parseSingleDartExpr(code);
+  if (parsed == null) return '!(${code.trim()})';
+  final e = parsed.expr;
+  final s = parsed.source;
   if (e is PrefixExpression && e.operator.lexeme == '!') {
-    return e.operand.toSource();
+    return parsed.wrapped.substring(e.operand.offset, e.operand.end);
   }
   final simpleUnaryOperand = switch (e) {
     BooleanLiteral _ || SimpleIdentifier _ || PrefixedIdentifier _ || ParenthesizedExpression _ => true,
@@ -211,8 +268,9 @@ String negateDartBoolExpr(String code) {
 /// expression (primary/postfix or unary `!` thereof, never `&&`, `||`, `?:`,
 /// or relational comparisons).
 bool isSimpleDartBoolAtom(String code) {
-  final e = _parseSingleDartExpr(code);
-  if (e == null) return false;
+  final parsed = _parseSingleDartExpr(code);
+  if (parsed == null) return false;
+  final e = parsed.expr;
   final inner = (e is PrefixExpression && e.operator.lexeme == '!') ? e.operand : e;
   return switch (inner) {
     BooleanLiteral _ || SimpleIdentifier _ || PrefixedIdentifier _ => true,
@@ -246,17 +304,7 @@ bool dartBoolExprsDisjoint(
   Set<String> knownFiniteWidthVars = const {},
   Set<String> normalizedLoopVars = const {},
 }) {
-  Expression? parseBoolExpr(String raw) {
-    final trimmed = raw.trim();
-    if (trimmed.isEmpty) return null;
-    final parsed = parseString(content: 'bool __h2f_cond__() => (\n$trimmed\n);', throwIfDiagnostics: false);
-    if (parsed.errors.isNotEmpty) return null;
-    final decl = parsed.unit.declarations.firstOrNull;
-    if (decl is! FunctionDeclaration) return null;
-    final body = decl.functionExpression.body;
-    if (body is! ExpressionFunctionBody) return null;
-    return body.expression;
-  }
+  Expression? parseBoolExpr(String raw) => _parseSingleDartExpr(raw)?.expr;
 
   Expression unwrap(Expression e) {
     var cur = e;

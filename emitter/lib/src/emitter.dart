@@ -514,6 +514,10 @@ class Emitter {
   /// Variant-invariant DOM pre-order index for every [Kid] in [page.root].
   Map<Kid, int>? _domOrder;
 
+  /// Emitter-wide monotonic base-ID counter for collision-free private `_Sk`
+  /// identity keys shared between `_mergeList` and `_keyDynamicStatefulBoundaries`.
+  int _nextSkId = 0;
+
   /// Element ids whose interactive states change `order` or `z-index`.
   late final Set<String> _stateReorderIds = {
     for (final n in page.elements)
@@ -604,6 +608,8 @@ class Emitter {
       _phase('tidy', _tidy);
       if (!options.keys && !options.referenceOnly) {
         _phase('stateful keys', _keyDynamicStatefulBoundaries);
+      } else if (!options.keys) {
+        _phase('stateful keys', () => _keyDynamicStatefulBoundaries(onlyUpgradeExistingSk: true));
       }
       final verifyWhole = Platform.environment.containsKey('H2F_VERIFY_WHOLE_TREE');
       final beforeMemo = verifyWhole ? Map<X, String>.identity() : null;
@@ -11589,86 +11595,27 @@ class Emitter {
     }
   }
 
-  static bool _hasTopLevelOp(String s, String op) {
-    var depth = 0;
-    for (var i = 0; i < s.length; i++) {
-      final ch = s[i];
-      if (ch == '(') {
-        depth++;
-      } else if (ch == ')') {
-        depth--;
-      } else if (depth == 0 && s.startsWith(op, i)) {
-        return true;
-      }
-    }
-    return false;
-  }
-
   static String _wrapForAnd(String e) => wrapDartExprForAnd(e);
   static String _wrapForOr(String e) => wrapDartExprForOr(e);
-
-  static String _stripOuterParens(String raw) {
-    var s = raw.trim();
-    while (s.startsWith('(') && s.endsWith(')')) {
-      var depth = 0;
-      var wrapsAll = true;
-      for (var i = 0; i < s.length - 1; i++) {
-        final ch = s[i];
-        if (ch == '(') {
-          depth++;
-        } else if (ch == ')') {
-          depth--;
-          if (depth == 0) {
-            wrapsAll = false;
-            break;
-          }
-        }
-      }
-      if (!wrapsAll) break;
-      s = s.substring(1, s.length - 1).trim();
-    }
-    return s;
-  }
-
-  static List<String> _splitTopLevelOp(String s, String op) {
-    final parts = <String>[];
-    var depth = 0;
-    var start = 0;
-    for (var i = 0; i <= s.length - op.length; i++) {
-      final ch = s[i];
-      if (ch == '(') {
-        depth++;
-      } else if (ch == ')') {
-        depth--;
-      } else if (depth == 0 && s.startsWith(op, i)) {
-        parts.add(s.substring(start, i).trim());
-        i += op.length - 1;
-        start = i + 1;
-      }
-    }
-    if (parts.isEmpty) return [s];
-    parts.add(s.substring(start).trim());
-    return parts;
-  }
-
   static bool _isSimpleBoolAtom(String s) => isSimpleDartBoolAtom(s);
 
   static String _andBool(String a, String b) {
-    final ta = _stripOuterParens(a), tb = _stripOuterParens(b);
+    final ta = stripOuterDartParens(a), tb = stripOuterDartParens(b);
     if (ta == 'false' || tb == 'false') return 'false';
     if (ta == 'true') return tb;
     if (tb == 'true') return ta;
     if (ta == tb) return ta;
-    if (_isSimpleBoolAtom(ta) && _isSimpleBoolAtom(tb) && ta == _negAtom(tb)) return 'false';
+    if (_isSimpleBoolAtom(ta) && _isSimpleBoolAtom(tb) && ta == stripOuterDartParens(_negAtom(tb))) return 'false';
     String? simplifyDisjAndAtom(String disjExpr, String atom) {
-      if (!_isSimpleBoolAtom(atom) || !_hasTopLevelOp(disjExpr, ' || ')) return null;
-      final neg = _negAtom(atom);
-      final disj = _splitTopLevelOp(disjExpr, ' || ');
+      if (!_isSimpleBoolAtom(atom)) return null;
+      final disj = splitDartTopLevelBinary(disjExpr, '||');
+      if (disj == null) return null;
+      final normAtom = stripOuterDartParens(atom);
+      final neg = stripOuterDartParens(_negAtom(atom));
       final remaining = <String>[];
-      for (final rawD in disj) {
-        final d = _stripOuterParens(rawD);
-        if (d == atom) return atom;
-        final conj = _splitTopLevelOp(d, ' && ').map(_stripOuterParens);
+      for (final d in disj) {
+        if (d == normAtom) return normAtom;
+        final conj = splitDartTopLevelBinary(d, '&&') ?? <String>[d];
         if (conj.contains(neg)) continue;
         remaining.add(d);
       }
@@ -11678,7 +11625,7 @@ class Emitter {
         for (var i = 1; i < remaining.length; i++) {
           rem = _orBool(rem, remaining[i]);
         }
-        return _andBool(atom, rem);
+        return _andBool(normAtom, rem);
       }
       return null;
     }
@@ -11689,7 +11636,7 @@ class Emitter {
   }
 
   static String _orBool(String a, String b) {
-    final ta = a.trim(), tb = b.trim();
+    final ta = cleanDartExpr(a), tb = cleanDartExpr(b);
     if (ta == 'true' || tb == 'true') return 'true';
     if (ta == 'false') return tb;
     if (tb == 'false') return ta;
@@ -11700,15 +11647,16 @@ class Emitter {
   static String _negAtom(String c) => negateDartBoolExpr(c);
 
   static String _boolIf(String cond, String whenTrue, String whenFalse) {
-    final t = whenTrue.trim(), f = whenFalse.trim();
+    final c = cleanDartExpr(cond);
+    final t = cleanDartExpr(whenTrue), f = cleanDartExpr(whenFalse);
     if (t == f) return f;
-    if (t == 'true' && f == 'false') return cond;
-    if (t == 'false' && f == 'true') return _negAtom(cond);
-    if (t == 'true') return _orBool(cond, f);
-    if (f == 'true') return _orBool(_negAtom(cond), t);
-    if (t == 'false') return _andBool(_negAtom(cond), f);
-    if (f == 'false') return _andBool(cond, t);
-    return _orBool(_andBool(cond, t), _andBool(_negAtom(cond), f));
+    if (t == 'true' && f == 'false') return c;
+    if (t == 'false' && f == 'true') return _negAtom(c);
+    if (t == 'true') return _orBool(c, f);
+    if (f == 'true') return _orBool(_negAtom(c), t);
+    if (t == 'false') return _andBool(_negAtom(c), f);
+    if (f == 'false') return _andBool(c, t);
+    return _orBool(_andBool(c, t), _andBool(_negAtom(c), f));
   }
 
   /// Merges list items where at least one variant/band is a `Cond(test, item)`
@@ -12645,22 +12593,19 @@ class Emitter {
         return Call('KeyedSubtree', named: {'key': keyExpr, 'child': w}, ctorConst: true);
       }
 
-      X attachSiblingKey(X x, int doc, [List<String> loopBinders = const []]) {
+      // Attach a deferred emitter-owned private `_Sk(slot)` key; loop binder
+      // tuples are materialized AFTER `_scopeStates` and `alphaRenameShadowingForX`
+      // inside `_keyDynamicStatefulBoundaries` so nested shadowing binders are
+      // disambiguated first and keys never collide with host `ValueKey`s.
+      X attachSiblingKey(X x, int skSlot) {
         if (x case final Cond c) {
-          return c.withItem(attachSiblingKey(c.item, doc, loopBinders));
+          return c.withItem(attachSiblingKey(c.item, skSlot));
         }
         if (x case final ForX f) {
           if (f.countExpr == null && f.count == null) return f;
-          final binder = f.countExpr != null ? f.binder : 'i';
-          return f.withParts(f.data, attachSiblingKey(f.body, doc, [...loopBinders, binder]));
+          return f.withParts(f.data, attachSiblingKey(f.body, skSlot));
         }
-        final keyExpr = loopBinders.isEmpty
-            ? Call('ValueKey', pos: [Lit("'k$doc'")], ctorConst: true)
-            : Call(
-                'ValueKey',
-                pos: [Lit("('k$doc', ${loopBinders.join(', ')})", k: false, hostExpr: true)],
-                ctorConst: true,
-              );
+        final keyExpr = Call('_Sk', pos: [Lit('$skSlot')], ctorConst: true);
         return attachKeyToWidget(x, keyExpr);
       }
 
@@ -12722,7 +12667,6 @@ class Emitter {
         final occSuffix = m.$3 == 1 ? '' : '#${m.$3}';
         final itemId = m.$5 ? '${m.$4}$occSuffix' : '${m.$4}@${m.$2}$occSuffix';
         itemOfKey[k] = itemId;
-        itemKeySlot.putIfAbsent(itemId, () => itemKeySlot.length);
         (bucketsByItem[itemId] ??= <String>[]).add(k);
       }
       final anyReorderingItem = bucketsByItem.values.any((b) => b.length > 1);
@@ -13159,20 +13103,21 @@ class Emitter {
       }
 
       X wrapGuardOnForX(String guard, X item, [List<(Object, int)> tags = const []]) {
+        final cleanGuard = cleanDartExpr(guard);
         if (item case final Cond inner) {
           return wrapGuardOnForX(
-            _andBool(guard, inner.test),
+            _andBool(cleanGuard, inner.test),
             inner.item,
             Cond.mergeTags(tags, inner.disjointTags),
           );
         }
         if (item case final ForX f when f.countExpr != null || f.count != null) {
-          final owners = {for (final m in guardOwnerRx.allMatches(guard)) m[1]!};
+          final owners = {for (final m in guardOwnerRx.allMatches(cleanGuard)) m[1]!};
           if (owners.isNotEmpty && disableEnclosingOwnerRefs(f.body, owners, Set<X>.identity())) {
-            return f.withParts(f.data, wrapGuardOnForX(guard, f.body, tags));
+            return f.withParts(f.data, wrapGuardOnForX(cleanGuard, f.body, tags));
           }
         }
-        return Cond(guard, item, disjointTags: tags);
+        return Cond(cleanGuard, item, disjointTags: tags);
       }
 
       bool condPairProvenDisjoint(X a, X b) {
@@ -13241,13 +13186,13 @@ class Emitter {
       for (final k in sortedKeys) {
         final m = keyMeta[k]!;
         final itemId = itemOfKey[k]!;
-        final keySlot = itemKeySlot[itemId]!;
         final group = itemDisjointGroup[itemId];
         final tags = group == null
             ? const <(Object, int)>[]
             : <(Object, int)>[(group, itemDisjointArm[itemId] = (itemDisjointArm[itemId] ?? 0) + 1)];
         final multiBucket = bucketsByItem[itemId]!.length > 1;
         final shouldKey =
+            !options.keys &&
             _variants != null &&
             anyReorderingItem &&
             !hoverReorderedItems.contains(itemId) &&
@@ -13267,7 +13212,7 @@ class Emitter {
                   },
               ];
           var merged = _merge(innerVals);
-          if (shouldKey) merged = attachSiblingKey(merged, keySlot);
+          if (shouldKey) merged = attachSiblingKey(merged, itemKeySlot.putIfAbsent(itemId, () => _nextSkId++));
           if (guard == 'true') {
             outItems.add(merged);
           } else {
@@ -13278,7 +13223,7 @@ class Emitter {
         }
         final vals = [for (final byK in ordByKey) byK[k]];
         var merged = _merge(vals);
-        if (shouldKey) merged = attachSiblingKey(merged, keySlot);
+        if (shouldKey) merged = attachSiblingKey(merged, itemKeySlot.putIfAbsent(itemId, () => _nextSkId++));
         final on = [for (final v in vals) v != null];
         if (on.every((v) => v)) {
           outItems.add(merged);
@@ -21289,6 +21234,7 @@ class _FocusStateState extends State<_FocusState> {
     Set<String> knownStableVars = const {},
     Set<String> knownWidthVars = const {},
     Set<String> knownFiniteWidthVars = const {},
+    bool onlyUpgradeExistingSk = false,
   }) {
     if (_tree == null) return;
 
@@ -21351,7 +21297,7 @@ class _FocusStateState extends State<_FocusState> {
     };
 
     final domKey = <String, int>{};
-    var nextKeyId = 0;
+    var nextKeyId = _nextSkId;
     int allocFreshId() => nextKeyId++;
 
     int keyIdFor(String? domId) {
@@ -21363,6 +21309,97 @@ class _FocusStateState extends State<_FocusState> {
 
     final generatedKeyBase = Map<Call, int>.identity();
     final generatedKeyBinders = Map<Call, List<String>>.identity();
+    final skScalarRx = RegExp(r'^(\d+)$');
+    final skTupleRx = RegExp(r'^\((\d+),\s*(.+)\)$');
+    void seedExistingSkKeys(X root) {
+      final seen = Set<X>.identity();
+      void visit(X x) {
+        if (!seen.add(x)) return;
+        switch (x) {
+          case Sel s:
+            visit(s.flag);
+            visit(s.on);
+            visit(s.off);
+          case Call c:
+            if (c.name == '_Sk' && c.pos.length == 1 && c.pos.first is Lit) {
+              final code = (c.pos.first as Lit).code.trim();
+              if (skScalarRx.firstMatch(code) case final m?) {
+                final id = int.parse(m[1]!);
+                generatedKeyBase[c] = id;
+                generatedKeyBinders[c] = const <String>[];
+                if (id >= nextKeyId) nextKeyId = id + 1;
+              } else if (skTupleRx.firstMatch(code) case final m?) {
+                final id = int.parse(m[1]!);
+                final bs = [
+                  for (final p in m[2]!.split(','))
+                    if (p.trim().isNotEmpty) p.trim(),
+                ];
+                generatedKeyBase[c] = id;
+                generatedKeyBinders[c] = List<String>.unmodifiable(bs);
+                if (id >= nextKeyId) nextKeyId = id + 1;
+              }
+            }
+            for (final a in c.pos) {
+              visit(a);
+            }
+            for (final v in c.named.values) {
+              visit(v);
+            }
+          case Ref r:
+            visit(r.call ?? r.body);
+          case ListX l:
+            for (final it in l.items) {
+              visit(it);
+            }
+          case Pick p:
+            for (final (_, v) in p.runs) {
+              visit(v);
+            }
+          case Cond c:
+            visit(c.item);
+          case Named nm:
+            visit(nm.inner);
+          case ForX f:
+            if (f.data case final d?) visit(d);
+            visit(f.body);
+          case Fn f:
+            visit(f.body);
+          case Then t:
+            visit(t.target);
+          case RecordX r:
+            for (final (_, v) in r.fields) {
+              visit(v);
+            }
+          default:
+            break;
+        }
+      }
+
+      visit(root);
+    }
+
+    seedExistingSkKeys(_tree!);
+
+    final emitterSkMemo = Map<X, bool>.identity();
+    bool hasEmitterSk(X x) {
+      if (emitterSkMemo[x] case final cached?) return cached;
+      emitterSkMemo[x] = false;
+      final res = switch (x) {
+        Sel s => hasEmitterSk(s.on) || hasEmitterSk(s.off),
+        Call c => generatedKeyBase.containsKey(c) || c.pos.any(hasEmitterSk) || c.named.values.any(hasEmitterSk),
+        Ref r => hasEmitterSk(r.call ?? r.body),
+        ListX l => l.items.any(hasEmitterSk),
+        Pick p => p.runs.any((r) => hasEmitterSk(r.$2)),
+        Cond c => hasEmitterSk(c.item),
+        Named nm => hasEmitterSk(nm.inner),
+        ForX f => hasEmitterSk(f.body),
+        Fn f => hasEmitterSk(f.body),
+        Then t => hasEmitterSk(t.target),
+        RecordX r => r.fields.any((e) => hasEmitterSk(e.$2)),
+        _ => false,
+      };
+      return emitterSkMemo[x] = res;
+    }
     Call makeKeyCall(int baseId, List<String> binders) {
       final Call k;
       if (binders.isEmpty) {
@@ -22285,8 +22322,10 @@ class _FocusStateState extends State<_FocusState> {
     final visitedByBinders = Map<X, Map<String, X>>.identity();
     final refOrigBody = Map<Ref, X>.identity();
     final refFirstBinder = Map<Ref, String>.identity();
-    X walk(X x, {List<String> directBinders = const []}) {
-      final binderKey = directBinders.isEmpty ? '' : directBinders.join('\x00');
+    X walk(X x, {List<String> directBinders = const [], List<String> enclosingBinders = const []}) {
+      final binderKey = directBinders.isEmpty && enclosingBinders.isEmpty
+          ? ''
+          : '${directBinders.join('\x00')}\x01${enclosingBinders.join('\x00')}';
       if (x is! Ref) {
         final byB = visitedByBinders.putIfAbsent(x, () => <String, X>{});
         if (byB[binderKey] case final cached?) return cached;
@@ -22296,10 +22335,10 @@ class _FocusStateState extends State<_FocusState> {
       late final X result;
       switch (x) {
         case Sel s:
-          final nf = walk(s.flag);
-          var non = walk(s.on, directBinders: directBinders);
-          var noff = walk(s.off, directBinders: directBinders);
-          if (s.renames.isEmpty && hasPersistentState(non) && hasPersistentState(noff)) {
+          final nf = walk(s.flag, enclosingBinders: enclosingBinders);
+          var non = walk(s.on, directBinders: directBinders, enclosingBinders: enclosingBinders);
+          var noff = walk(s.off, directBinders: directBinders, enclosingBinders: enclosingBinders);
+          if (!onlyUpgradeExistingSk && s.renames.isEmpty && hasPersistentState(non) && hasPersistentState(noff)) {
             final idOn = stableNodeId(non);
             final idOff = stableNodeId(noff);
             if (idOn == null || idOff == null || idOn != idOff) {
@@ -22318,20 +22357,23 @@ class _FocusStateState extends State<_FocusState> {
           final byB = visitedByBinders.putIfAbsent(r, () => <String, X>{});
           if (byB[binderKey] case final cached?) return cached;
           final origBody = refOrigBody.putIfAbsent(r, () => r.body);
+          final allScopeBinders = directBinders.isEmpty && enclosingBinders.isEmpty
+              ? const <String>{}
+              : {...directBinders, ...enclosingBinders};
           if (!refFirstBinder.containsKey(r)) {
             refFirstBinder[r] = binderKey;
             byB[binderKey] = r;
-            r.body = walk(origBody, directBinders: directBinders);
-            if (directBinders.isNotEmpty && subtreeUsesAnyBinder(r.body, directBinders.toSet())) {
+            r.body = walk(origBody, directBinders: directBinders, enclosingBinders: enclosingBinders);
+            if (allScopeBinders.isNotEmpty && subtreeUsesAnyBinder(r.body, allScopeBinders)) {
               r.extractable = false;
               r.forced = false;
             }
             return r;
           }
-          // Shared `Ref` visited under a different `directBinders` context:
+          // Shared `Ref` visited under a different binder context:
           // clone cleanly rather than mutating the original `Ref` in place.
-          final clonedBody = walk(origBody, directBinders: directBinders);
-          final usesBinder = directBinders.isNotEmpty && subtreeUsesAnyBinder(clonedBody, directBinders.toSet());
+          final clonedBody = walk(origBody, directBinders: directBinders, enclosingBinders: enclosingBinders);
+          final usesBinder = allScopeBinders.isNotEmpty && subtreeUsesAnyBinder(clonedBody, allScopeBinders);
           final cloned = Ref(
             clonedBody,
             hint: r.hint,
@@ -22350,14 +22392,30 @@ class _FocusStateState extends State<_FocusState> {
           var diff = false;
           final pos = <X>[];
           for (final p in c.pos) {
-            final np = walk(p);
+            final np = walk(p, enclosingBinders: enclosingBinders);
             if (!identical(np, p)) diff = true;
             pos.add(np);
           }
           final named = <String, X>{};
           for (final e in c.named.entries) {
-            var nv = walk(e.value);
-            if (e.key == 'children' &&
+            if (e.key == 'key' && e.value is Call && enclosingBinders.isNotEmpty) {
+              final existingKey = e.value as Call;
+              if (generatedKeyBase[existingKey] case final existingBase?) {
+                final existingBinders = generatedKeyBinders[existingKey] ?? const <String>[];
+                final missing = [
+                  for (final b in enclosingBinders)
+                    if (!existingBinders.contains(b)) b,
+                ];
+                if (missing.isNotEmpty) {
+                  named['key'] = makeKeyCall(existingBase, [...missing, ...existingBinders]);
+                  diff = true;
+                  continue;
+                }
+              }
+            }
+            var nv = walk(e.value, enclosingBinders: enclosingBinders);
+            if (!onlyUpgradeExistingSk &&
+                e.key == 'children' &&
                 multiChildWidgets.contains(c.name) &&
                 nv is ListX &&
                 nv is! MapX &&
@@ -22437,24 +22495,26 @@ class _FocusStateState extends State<_FocusState> {
           var diff = false;
           final runs = <(int, X)>[];
           for (final (bp, v) in p.runs) {
-            final nv = walk(v, directBinders: directBinders);
+            final nv = walk(v, directBinders: directBinders, enclosingBinders: enclosingBinders);
             if (!identical(nv, v)) diff = true;
             runs.add((bp, nv));
           }
           var statefulCount = 0;
           final distinctIds = <String>{};
           var anyNullId = false;
-          for (final (_, v) in runs) {
-            if (!hasPersistentState(v)) continue;
-            statefulCount++;
-            final nid = stableNodeId(v);
-            if (nid == null) {
-              anyNullId = true;
-            } else {
-              distinctIds.add(nid);
+          if (!onlyUpgradeExistingSk) {
+            for (final (_, v) in runs) {
+              if (!hasPersistentState(v)) continue;
+              statefulCount++;
+              final nid = stableNodeId(v);
+              if (nid == null) {
+                anyNullId = true;
+              } else {
+                distinctIds.add(nid);
+              }
             }
           }
-          if (statefulCount >= 2 && (anyNullId || distinctIds.length >= 2)) {
+          if (!onlyUpgradeExistingSk && statefulCount >= 2 && (anyNullId || distinctIds.length >= 2)) {
             final keyedRuns = <(int, X)>[];
             for (final (bp, v) in runs) {
               if (!hasPersistentState(v)) {
@@ -22469,23 +22529,34 @@ class _FocusStateState extends State<_FocusState> {
             result = diff ? Pick(runs, p.tokens) : p;
           }
         case Cond c:
-          final ni = walk(c.item, directBinders: directBinders);
+          final ni = walk(c.item, directBinders: directBinders, enclosingBinders: enclosingBinders);
           result = identical(ni, c.item) ? c : c.withItem(ni);
         case Named nm:
-          final ni = walk(nm.inner, directBinders: directBinders);
+          final ni = walk(nm.inner, directBinders: directBinders, enclosingBinders: enclosingBinders);
           result = identical(ni, nm.inner) ? nm : Named(nm.name, ni);
         case Fn f:
-          final nb = walk(f.body);
+          final bound = {for (final m in identWordRx.allMatches(f.params)) m[0]!};
+          final nextEnclosing = bound.isEmpty
+              ? enclosingBinders
+              : [
+                  for (final b in enclosingBinders)
+                    if (!bound.contains(b)) b,
+                ];
+          final nb = walk(f.body, enclosingBinders: nextEnclosing);
           result = identical(nb, f.body) ? f : Fn(f.params, nb);
         case Then t:
-          final nt = walk(t.target);
+          final nt = walk(t.target, enclosingBinders: enclosingBinders);
           result = identical(nt, t.target) ? t : Then(nt, t.suffix);
         case ForX f:
-          final nd = f.data == null ? null : walk(f.data!);
-          final rf = alphaRenameShadowingForX(f, directBinders, needOrdinal: f.data != null && hasPersistentState(f.body));
+          final nd = f.data == null ? null : walk(f.data!, enclosingBinders: enclosingBinders);
+          final bodyHasSk = hasEmitterSk(f.body);
+          final needOrd = f.data != null && ((!onlyUpgradeExistingSk && hasPersistentState(f.body)) || bodyHasSk);
+          final scopeBinders = bodyHasSk ? enclosingBinders : directBinders;
+          final rf = alphaRenameShadowingForX(f, scopeBinders, needOrdinal: needOrd);
           final kb = keyBinderOf(rf);
-          final nextBinders = kb != null ? [...directBinders, kb] : directBinders;
-          final nb = walk(rf.body, directBinders: nextBinders);
+          final nextDirect = kb != null ? [...directBinders, kb] : directBinders;
+          final nextEnclosing = kb != null ? [...enclosingBinders, kb] : enclosingBinders;
+          final nb = walk(rf.body, directBinders: nextDirect, enclosingBinders: nextEnclosing);
           final dropUnusedIdx =
               rf.data != null &&
               f.indexBinder == null &&
@@ -22498,7 +22569,7 @@ class _FocusStateState extends State<_FocusState> {
           var diff = false;
           final items = <X>[];
           for (final it in m.items) {
-            final ni = walk(it);
+            final ni = walk(it, enclosingBinders: enclosingBinders);
             if (!identical(ni, it)) diff = true;
             items.add(ni);
           }
@@ -22508,7 +22579,9 @@ class _FocusStateState extends State<_FocusState> {
           var diff = false;
           final items = <X>[];
           for (final it in tl.items) {
-            final ni = isWidgetList ? walk(it, directBinders: directBinders) : walk(it);
+            final ni = isWidgetList
+                ? walk(it, directBinders: directBinders, enclosingBinders: enclosingBinders)
+                : walk(it, enclosingBinders: enclosingBinders);
             if (!identical(ni, it)) diff = true;
             items.add(ni);
           }
@@ -22518,7 +22591,7 @@ class _FocusStateState extends State<_FocusState> {
           var diff = false;
           final items = <X>[];
           for (final it in l.items) {
-            final ni = walk(it, directBinders: directBinders);
+            final ni = walk(it, directBinders: directBinders, enclosingBinders: enclosingBinders);
             if (!identical(ni, it)) diff = true;
             items.add(ni);
           }
@@ -22528,7 +22601,7 @@ class _FocusStateState extends State<_FocusState> {
           var diff = false;
           final fields = <(String, X)>[];
           for (final (k, v) in r.fields) {
-            final nv = walk(v);
+            final nv = walk(v, enclosingBinders: enclosingBinders);
             if (!identical(nv, v)) diff = true;
             fields.add((k, nv));
           }
@@ -22541,6 +22614,7 @@ class _FocusStateState extends State<_FocusState> {
     }
 
     _tree = walk(_tree!);
+    _nextSkId = nextKeyId;
   }
 
   /// Runs [_keyDynamicStatefulBoundaries] on an arbitrary synthetic widget AST

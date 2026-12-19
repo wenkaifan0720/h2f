@@ -28,7 +28,15 @@ import 'dart:io';
 import 'package:h2f/h2f.dart';
 import 'package:h2f/src/code.dart';
 import 'package:h2f/src/dart_rename.dart'
-    show dartBoolExprsDisjoint, dartUnitRefsAnyIdentifier, isValidDartExpr, negateDartBoolExpr, wrapDartExprForAnd, wrapDartExprForOr;
+    show
+        cleanDartExpr,
+        dartBoolExprsDisjoint,
+        dartUnitRefsAnyIdentifier,
+        isValidDartExpr,
+        negateDartBoolExpr,
+        splitDartTopLevelBinary,
+        wrapDartExprForAnd,
+        wrapDartExprForOr;
 import 'package:h2f/src/emitter.dart' show SharedStyleSheet;
 import 'package:test/test.dart';
 
@@ -1189,8 +1197,18 @@ void main() {
           final rawCode = Call('Column', named: {'children': merged}).render(false);
           expect(
             rawCode,
-            isNot(contains("ValueKey('k0')")),
-            reason: 'Overlapping unproven buckets must NOT receive shared early ValueKey(k0): $rawCode',
+            isNot(contains("ValueKey('k")),
+            reason: 'Early flex keys must never use public ValueKey(kN): $rawCode',
+          );
+          expect(
+            merged.items[0].render(false),
+            isNot(contains('_Sk(')),
+            reason: 'Overlapping unproven buckets must NOT receive shared early _Sk key: ${merged.items[0].render(false)}',
+          );
+          expect(
+            merged.items[1].render(false),
+            isNot(contains('_Sk(')),
+            reason: 'Overlapping unproven buckets must NOT receive shared early _Sk key: ${merged.items[1].render(false)}',
           );
           final keyedCode = em.keyDynamicStatefulBoundariesForTest(Call('Column', named: {'children': merged})).render(false);
           final ks = RegExp(r'_Sk\((\d+)\)').allMatches(keyedCode).map((m) => m.group(1)!).toList();
@@ -1285,6 +1303,152 @@ void main() {
           final ks = RegExp(r'_Sk\((\d+)\)').allMatches(code).map((m) => m.group(1)!).toList();
           expect(ks.length, 3);
           expect(ks[0], isNot(ks[1]), reason: 'Overlapping < 700 and >= 501 siblings must both survive with distinct keys: $code');
+        }
+      },
+    );
+
+    test(
+      'Re-Audit #9 P2 #1/#2/#3/#4 + P3 #2: AST simplifyDisjAndAtom on ternaries, deferred private _Sk for shadowing loops & host ValueKey isolation, and strict single-expr comment-safe validation',
+      () {
+        final dummyPage = _makePage(_el('div', id: 'r', kids: const ['x']), id: 'r9_ast');
+        final tokens = Tokens();
+        X item(String name) => Ref(
+          Call('HtmlTextInput', named: {'restChild': Call('SizedBox'), 'initialValue': Lit("'$name'")}),
+          hint: 'item',
+          forced: false,
+          id: name,
+        );
+        ListX flex(List<X> items, List<int> ord) => ListX(items, flexOrder: [for (final o in ord) (o, 0)]);
+
+        // 1) P2 #1: AST-only binary splitting never splits inside ?: ternaries (with or without spaces around || / &&).
+        const h = "context.isOn('a:hover')";
+        expect(splitDartTopLevelBinary('!$h || context.isDark ? false : true', '||'), isNull);
+        expect(splitDartTopLevelBinary('context.isDark ? false : false || !$h', '||'), isNull);
+        expect(splitDartTopLevelBinary('context.isDark ? true : true && $h || false', '||'), isNull);
+        expect(splitDartTopLevelBinary('!$h || context.isDark', '||'), ['!$h', 'context.isDark']);
+        expect(splitDartTopLevelBinary('!$h&&context.isDark||$h', '||'), ['!$h&&context.isDark', h]);
+
+        for (final (label, expr) in [
+          ('inCond', '!$h || context.isDark ? false : true'),
+          ('inCondSpaceless', '!$h||context.isDark ? false : true'),
+          ('inThen', 'context.isDark ? false : false || !$h'),
+          ('inThenSpaceless', 'context.isDark ? false : false||!$h'),
+          ('inElse', 'context.isDark ? true : true && $h || false'),
+        ]) {
+          final em = Emitter(dummyPage, tokens);
+          final first = flex([Cond(expr, item('v')), Cond('!($expr)', item('v'))], [0, 1]);
+          final merged = em.mergeFlexOrderListsForTest([first, flex([item('v')], [2])], state: true);
+          final conds = merged.items.whereType<Cond>().toList();
+          expect(conds.length, 3, reason: '$label must preserve all 3 mutually exclusive order branches');
+          expect(
+            conds[0].test,
+            contains('($expr)'),
+            reason: '$label must NOT split ternary as top-level || in simplifyDisjAndAtom: ${conds[0].test}',
+          );
+          expect(
+            conds[1].test,
+            contains('!($expr)'),
+            reason: '$label must keep negated ternary branch intact: ${conds[1].test}',
+          );
+          final keyed = em.keyDynamicStatefulBoundariesForTest(Call('Column', named: {'children': merged})).render(false);
+          expect(
+            RegExp(r'_Sk\((\d+)\)').allMatches(keyed).map((m) => m.group(1)!).toSet().length,
+            1,
+            reason: '$label mutually exclusive branches share one _Sk base ID: $keyed',
+          );
+        }
+
+        // 2) P2 #2 + P2 #3: Deferred private `_Sk` keys disambiguate nested shadowing ForX binders (indexed, repeat, mixed)
+        //    AND never collide with host `ValueKey('k0')` or `ValueKey(('k0', 0, 0))`!
+        for (final (label, mkBlock, wantTuplePattern) in [
+          (
+            'sameIndexed',
+            () => ForX.indexed('row', '2', ForX.indexed('row', '2', item('v'))),
+            RegExp(r'_Sk\(\(\d+, row, row1\)\)'),
+          ),
+          (
+            'repeatNested',
+            () => ForX.repeat(2, ForX.repeat(2, item('v'))),
+            RegExp(r'_Sk\(\(\d+, i, i1\)\)'),
+          ),
+          (
+            'mixedIndexedRepeat',
+            () => ForX.indexed('i', '2', ForX.repeat(2, item('v'))),
+            RegExp(r'_Sk\(\(\d+, i, i1\)\)'),
+          ),
+          (
+            'diffHost',
+            () => ForX.indexed('row', '2', ForX.indexed('col', '2', item('v'))),
+            RegExp(r'_Sk\(\(\d+, row, col\)\)'),
+          ),
+        ]) {
+          final em = Emitter(dummyPage, tokens);
+          X host() => Call('SizedBox', named: {'key': Call('ValueKey', pos: [Lit("('k0', 0, 0)")])});
+          ListX src(bool extra) => flex(
+            [
+              Cond('context.isDark', mkBlock()),
+              Cond('!context.isDark', mkBlock()),
+              if (label == 'diffHost') host(),
+              if (extra) item('second'),
+            ],
+            [0, 1, if (label == 'diffHost') 2, if (extra) 3],
+          );
+          final merged = em.mergeFlexOrderListsForTest([src(false), src(true)], state: true);
+          final keyed = em.keyDynamicStatefulBoundariesForTest(Call('Column', named: {'children': merged})).render(false);
+          expect(keyed, contains(wantTuplePattern), reason: '$label must materialize disambiguated _Sk tuple: $keyed');
+          expect(keyed, isNot(contains("ValueKey('k")), reason: '$label must not emit public ValueKey(kN): $keyed');
+          if (label == 'diffHost') {
+            expect(keyed, contains("ValueKey(('k0', 0, 0))"), reason: 'Host ValueKey must remain intact: $keyed');
+          }
+        }
+        {
+          // Scalar host ValueKey('k0') collision check (`hostk0`)
+          final em = Emitter(dummyPage, tokens);
+          X host() => Call('SizedBox', named: {'key': Call('ValueKey', pos: [Lit("'k0'")])});
+          ListX src(bool extra) => flex(
+            [Cond('context.isDark', item('v')), Cond('!context.isDark', item('v')), host(), if (extra) item('second')],
+            [0, 1, 2, if (extra) 3],
+          );
+          final merged = em.mergeFlexOrderListsForTest([src(false), src(true)], state: true);
+          final keyed = em.keyDynamicStatefulBoundariesForTest(Call('Column', named: {'children': merged})).render(false);
+          expect(keyed, contains("ValueKey('k0')"), reason: 'Host ValueKey(k0) preserved');
+          expect(RegExp(r'_Sk\(\d+\)').allMatches(keyed).length, 3, reason: 'Emitter keys use private _Sk: $keyed');
+        }
+
+        // 3) P2 #4 + P3 #2: Strict single-expression sentinel validation & trailing line-comment hygiene!
+        expect(isValidDartExpr('flag), other = (false'), isFalse);
+        expect(isValidDartExpr('flag); final other = (false'), isFalse);
+        expect(isValidDartExpr('flag // no newline'), isFalse);
+        expect(isValidDartExpr('flag // ends here\n'), isTrue);
+        expect(isValidDartExpr('flag /* block */'), isTrue);
+        expect(isValidDartExpr("url == 'https://a.test'"), isTrue);
+        expect(cleanDartExpr('flag // ends here\n'), 'flag');
+        expect(cleanDartExpr('flag /* block */'), 'flag');
+        expect(cleanDartExpr("url == 'https://a.test'"), "url == 'https://a.test'");
+
+        for (final malformed in const ['flag), other = (false', 'flag); final other = (false', 'flag &&']) {
+          final em = Emitter(dummyPage, tokens);
+          final merged = em.mergeFlexOrderListsForTest([
+            flex([Cond(malformed, item('v'))], [0]),
+            flex([item('v')], [2]),
+          ], state: true);
+          expect(
+            merged.items.whereType<Cond>().every((c) => c.disjointTags.isEmpty),
+            isTrue,
+            reason: 'Malformed guard `$malformed` must fail closed with empty disjointTags',
+          );
+        }
+        {
+          final em = Emitter(dummyPage, tokens);
+          final merged = em.mergeFlexOrderListsForTest([
+            flex([Cond('flag // ends here\n', item('v'))], [0]),
+            flex([item('v')], [2]),
+          ], state: true);
+          final rendered = Call('Column', named: {'children': merged}).render(false);
+          expect(rendered, isNot(contains('// ends here')), reason: 'Trailing line comment trivia stripped: $rendered');
+          for (final c in merged.items.whereType<Cond>()) {
+            expect(isValidDartExpr(c.test), isTrue, reason: 'Composed guard must parse cleanly: ${c.test}');
+          }
         }
       },
     );
