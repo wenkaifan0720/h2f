@@ -744,7 +744,7 @@ void main() {
       // Hidden-at-base flex child must not lose its order inversion between <600 and 600..959.
       expect(code, contains('Flex HiddenAtBase'));
       expect(code, contains('Flex Anchor'));
-      expect(code, contains('[flexcellAlt, flexcell'));
+      expect(code, contains('[textAlt, text'));
     });
 
     test('P2 #2: state-only layout change across bands triggers consensus instead of stale patched fork', () {

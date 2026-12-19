@@ -17,9 +17,11 @@ void main() {
     return pictures.keys.single;
   }
 
-  test('the box transform and opacity of an inline svg stay out of its picture', () {
+  test('the box transform, opacity, and redundant width/height of an inline svg stay out of its picture', () {
     final m = markup('width:22px;height:22px;transform:rotate(90deg);opacity:.5;color:#144dae');
-    expect(m, contains('style="width:22px;height:22px;color:#144dae"'));
+    expect(m, contains('style="color:#144dae"'));
+    expect(m, isNot(contains('width:22px')));
+    expect(m, isNot(contains('height:22px')));
     expect(m, isNot(contains('rotate(90deg)')));
     expect(m, isNot(contains('opacity')));
   });
