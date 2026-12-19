@@ -12231,6 +12231,9 @@ class Emitter {
       };
 
       X attachKeyToWidget(X w, Call keyExpr) {
+        if (w case final Pick p) {
+          return Pick([for (final (bp, v) in p.runs) (bp, attachKeyToWidget(v, keyExpr))], p.tokens);
+        }
         if (w is Call && keyableWidgets.contains(w.name)) {
           if (w.named.containsKey('key')) return w;
           return Call(
@@ -12238,6 +12241,7 @@ class Emitter {
             pos: w.pos,
             named: {'key': keyExpr, ...w.named},
             ctorConst: w.ctorConst,
+            hostCall: w.hostCall,
           )
             ..why = w.why
             ..sourceNode = w.sourceNode;
@@ -12395,6 +12399,156 @@ class Emitter {
         }
       }
 
+      final bpVal = <String, int>{
+        for (final b in _bandStarts)
+          if (b > 0) tokens.breakpoint(b): b,
+      };
+
+      bool? evalBandTest(String raw, int w) {
+        var s = raw.trim();
+        while (s.startsWith('(') && s.endsWith(')')) {
+          var depth = 0;
+          var wrapsAll = true;
+          for (var i = 0; i < s.length - 1; i++) {
+            final ch = s[i];
+            if (ch == '(') depth++;
+            if (ch == ')') {
+              depth--;
+              if (depth == 0) {
+                wrapsAll = false;
+                break;
+              }
+            }
+          }
+          if (!wrapsAll) break;
+          s = s.substring(1, s.length - 1).trim();
+        }
+        if (s == 'true') return true;
+        if (s == 'false') return false;
+        List<String> splitTop(String input, String op) {
+          final parts = <String>[];
+          var depth = 0;
+          var start = 0;
+          for (var i = 0; i <= input.length - op.length; i++) {
+            final ch = input[i];
+            if (ch == '(') {
+              depth++;
+            } else if (ch == ')') {
+              depth--;
+            } else if (depth == 0 && input.startsWith(op, i)) {
+              parts.add(input.substring(start, i));
+              i += op.length - 1;
+              start = i + 1;
+            }
+          }
+          if (parts.isEmpty) return const [];
+          parts.add(input.substring(start));
+          return parts;
+        }
+
+        final orParts = splitTop(s, ' || ');
+        if (orParts.isNotEmpty) {
+          var anyTrue = false;
+          for (final p in orParts) {
+            final v = evalBandTest(p, w);
+            if (v == null) return null;
+            if (v) anyTrue = true;
+          }
+          return anyTrue;
+        }
+        final andParts = splitTop(s, ' && ');
+        if (andParts.isNotEmpty) {
+          for (final p in andParts) {
+            final v = evalBandTest(p, w);
+            if (v == null) return null;
+            if (!v) return false;
+          }
+          return true;
+        }
+        const vp = viewportWidth;
+        if (s.startsWith('$vp >= ')) {
+          final rhs = s.substring('$vp >= '.length).trim();
+          final bp = bpVal[rhs] ?? int.tryParse(rhs);
+          return bp == null ? null : w >= bp;
+        }
+        if (s.startsWith('$vp < ')) {
+          final rhs = s.substring('$vp < '.length).trim();
+          final bp = bpVal[rhs] ?? int.tryParse(rhs);
+          return bp == null ? null : w < bp;
+        }
+        return null;
+      }
+
+      // For each reordering logical item under `_variants`, assemble its
+      // layout widget across ALL variants (regardless of which `order` bucket
+      // each variant placed it in) so independent layout overrides such as
+      // `:hover { width: 150px }` are preserved when `:active` or `:focus`
+      // moves the item to another `order` position.
+      final itemValsByItem = <String, List<X?>?>{};
+      if (_variants != null) {
+        for (final entry in bucketsByItem.entries) {
+          final buckets = entry.value;
+          if (buckets.length <= 1) continue;
+          final vals = <X?>[];
+          var usable = true;
+          for (var i = 0; i < ls.length; i++) {
+            final byK = ordByKey[i];
+            final hits = <X>[
+              for (final bk in buckets)
+                if (byK[bk] case final x?) x,
+            ];
+            if (hits.isEmpty) {
+              vals.add(null);
+            } else if (hits.length == 1) {
+              final x = hits.single;
+              vals.add(x is Cond ? x.item : x);
+            } else if (_bandStarts.length > 1) {
+              final perBand = <X?>[];
+              var ok = true;
+              for (final s in _bandStarts) {
+                X? match;
+                for (final h in hits) {
+                  if (h is Cond) {
+                    final v = evalBandTest(h.test, s);
+                    if (v == null) {
+                      ok = false;
+                      break;
+                    }
+                    if (v) {
+                      match = h.item;
+                      break;
+                    }
+                  } else {
+                    match = h;
+                    break;
+                  }
+                }
+                if (!ok) break;
+                perBand.add(match);
+              }
+              if (ok && perBand.any((x) => x != null)) {
+                final savedVariants = _variants;
+                _variants = null;
+                try {
+                  vals.add(_merge(perBand));
+                } finally {
+                  _variants = savedVariants;
+                }
+              } else {
+                usable = false;
+                break;
+              }
+            } else {
+              usable = false;
+              break;
+            }
+          }
+          if (usable && vals.any((x) => x != null)) {
+            itemValsByItem[entry.key] = vals;
+          }
+        }
+      }
+
       final outItems = <X>[];
       final outOrders = <(int, int)>[];
       for (final k in sortedKeys) {
@@ -12409,14 +12563,16 @@ class Emitter {
         if (bucketGuard.containsKey(k)) {
           final guard = bucketGuard[k]!;
           if (guard == 'false') continue;
-          final innerVals = [
-            for (final byK in ordByKey)
-              switch (byK[k]) {
-                null => null,
-                final Cond c => c.item,
-                final x => x,
-              },
-          ];
+          final innerVals =
+              itemValsByItem[itemId] ??
+              [
+                for (final byK in ordByKey)
+                  switch (byK[k]) {
+                    null => null,
+                    final Cond c => c.item,
+                    final x => x,
+                  },
+              ];
           var merged = _merge(innerVals);
           if (shouldKey) merged = attachSiblingKey(merged, keySlot);
           if (guard == 'true') {

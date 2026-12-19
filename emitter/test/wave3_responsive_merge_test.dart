@@ -6590,5 +6590,232 @@ void main() {
         }
       },
     );
+
+    test(
+      'Audit #19 P1 live Flutter test: pressing or focusing a reordering flex item preserves independent hover width across positive, negative, and responsive orders',
+      () {
+        Map<String, dynamic> makeOrderHoverBody({
+          required String orderState,
+          required String orderValue,
+          bool responsive = false,
+        }) {
+          final tile = <String, dynamic>{
+            'id': 'tile',
+            'tag': 'button',
+            'style': {
+              'display': 'block',
+              'order': responsive ? '1' : '0',
+              'width': responsive ? '200px' : '100px',
+              'height': '30px',
+              'background-color': 'rgb(1, 2, 3)',
+            },
+            if (responsive)
+              'ranges': [
+                {
+                  'min': 0,
+                  'max': 767,
+                  'style': const {'order': '0', 'width': '100px'},
+                  'states': {
+                    'tile:$orderState': {
+                      'style': {'order': orderValue},
+                    },
+                    'tile:hover': const {
+                      'style': {'width': '150px', 'background-color': 'rgb(20, 21, 22)'},
+                    },
+                  },
+                },
+              ],
+            'states': {
+              'tile:$orderState': {
+                'style': {'order': orderValue},
+              },
+              'tile:hover': {
+                'style': {'width': responsive ? '250px' : '150px', 'background-color': 'rgb(20, 21, 22)'},
+              },
+            },
+            'children': const [
+              {'text': 'Button'},
+            ],
+          };
+          return _el(
+            'body',
+            id: 'b',
+            style: const {'display': 'block'},
+            kids: [
+              _el(
+                'div',
+                id: 'row',
+                style: const {'display': 'flex', 'column-gap': '1%', 'width': '600px'},
+                kids: [
+                  tile,
+                  _el(
+                    'div',
+                    id: 'sep',
+                    style: const {'display': 'block', 'width': '50px', 'height': '24px'},
+                    kids: const ['Sep'],
+                  ),
+                ],
+              ),
+            ],
+          );
+        }
+
+        final tmp = Directory.systemTemp.createTempSync('h2f_wave3_audit19_');
+        try {
+          writePackage(
+            [
+              _makePage(
+                makeOrderHoverBody(orderState: 'focus', orderValue: '1'),
+                id: 'focused_order',
+                stateIndex: const {
+                  'tile:focus': ['tile'],
+                  'tile:hover': ['tile'],
+                },
+              ),
+              _makePage(
+                makeOrderHoverBody(orderState: 'active', orderValue: '1'),
+                id: 'pressed_order',
+                stateIndex: const {
+                  'tile:active': ['tile'],
+                  'tile:hover': ['tile'],
+                },
+              ),
+              _makePage(
+                makeOrderHoverBody(orderState: 'active', orderValue: '-1'),
+                id: 'negative_order',
+                stateIndex: const {
+                  'tile:active': ['tile'],
+                  'tile:hover': ['tile'],
+                },
+              ),
+              _makePage(
+                makeOrderHoverBody(orderState: 'active', orderValue: '2', responsive: true),
+                id: 'responsive_order',
+                stateIndex: const {
+                  'tile:active': ['tile'],
+                  'tile:hover': ['tile'],
+                },
+              ),
+            ],
+            tmp.path,
+            name: 'h2f_wave3_audit19',
+            options: const Options(plain: true, states: true, foldRepeats: true, splitStyles: true),
+          );
+
+          for (final file in ['focused_order', 'pressed_order', 'negative_order']) {
+            final src = File('${tmp.path}/lib/src/$file.dart').readAsStringSync();
+            // Both order buckets must carry the hover mainSize ternary (never static 100).
+            expect(RegExp(r'mainSize:\s*\([^)]+\?\s*150\s*:\s*100\)').allMatches(src).length, 2, reason: src);
+          }
+          final respSrc = File('${tmp.path}/lib/src/responsive_order.dart').readAsStringSync();
+          expect(respSrc, contains('250'));
+          expect(respSrc, contains('150'));
+
+          final pubGet = Process.runSync('flutter', ['pub', 'get'], workingDirectory: tmp.path);
+          expect(pubGet.exitCode, 0, reason: 'flutter pub get failed:\n${pubGet.stdout}\n${pubGet.stderr}');
+
+          final analyzeRes = Process.runSync(
+            'flutter',
+            ['analyze', '--fatal-infos', '--fatal-warnings'],
+            workingDirectory: tmp.path,
+          );
+          expect(analyzeRes.exitCode, 0, reason: 'flutter analyze failed:\n${analyzeRes.stdout}\n${analyzeRes.stderr}');
+
+          final testDir = Directory('${tmp.path}/test')..createSync(recursive: true);
+          File('${testDir.path}/audit19_runtime_test.dart').writeAsStringSync('''
+import 'package:flutter/gestures.dart';
+import 'package:flutter/material.dart';
+import 'package:flutter_test/flutter_test.dart';
+import 'package:h2f_wave3_audit19/h2f_wave3_audit19.dart';
+
+void main() {
+  for (final (name, page) in [
+    ('focused_order', const FocusedOrder()),
+    ('pressed_order', const PressedOrder()),
+    ('negative_order', const NegativeOrder()),
+  ]) {
+    testWidgets('Audit #19 \$name preserves hover width on reorder', (tester) async {
+      await tester.pumpWidget(MaterialApp(home: Scaffold(body: page)));
+      await tester.pumpAndSettle();
+      final button = find.ancestor(of: find.text('Button'), matching: find.byType(ColoredBox)).first;
+      Rect bounds() => tester.getRect(button);
+      expect(bounds().width, closeTo(100, 1));
+      const p = Offset(85, 12);
+      final mouse = await tester.createGesture(kind: PointerDeviceKind.mouse);
+      await mouse.addPointer(location: const Offset(400, 200));
+      addTearDown(mouse.removePointer);
+      await mouse.moveTo(p);
+      await tester.pumpAndSettle();
+      final before = bounds();
+      expect(before.width, closeTo(150, 1));
+      if (name == 'focused_order') {
+        Focus.of(tester.element(find.text('Button'))).requestFocus();
+      } else {
+        await mouse.down(p);
+      }
+      await tester.pumpAndSettle();
+      final after = bounds();
+      final color = tester.widget<ColoredBox>(button).color;
+      if (name != 'focused_order') {
+        await mouse.up();
+        await tester.pumpAndSettle();
+      }
+      expect(after.contains(p), isTrue);
+      expect(color, const Color(0xFF141516));
+      expect(after.left > before.left, name != 'negative_order');
+      expect(after.width, closeTo(150, 1));
+    });
+  }
+
+  testWidgets('Audit #19 responsive_order preserves hover width across mobile and desktop reorder', (tester) async {
+    tester.view.devicePixelRatio = 1.0;
+    addTearDown(tester.view.reset);
+
+    // Mobile (< 768): base 100, hover 150, active moves to order 2 keeping 150.
+    tester.view.physicalSize = const Size(640, 400);
+    await tester.pumpWidget(const MaterialApp(home: Scaffold(body: ResponsiveOrder())));
+    await tester.pumpAndSettle();
+    final buttonMob = find.ancestor(of: find.text('Button'), matching: find.byType(ColoredBox)).first;
+    expect(tester.getRect(buttonMob).width, closeTo(100, 1));
+    final mouse = await tester.createGesture(kind: PointerDeviceKind.mouse);
+    await mouse.addPointer(location: const Offset(500, 200));
+    addTearDown(mouse.removePointer);
+    const pMob = Offset(85, 12);
+    await mouse.moveTo(pMob);
+    await tester.pumpAndSettle();
+    expect(tester.getRect(buttonMob).width, closeTo(150, 1));
+    await mouse.down(pMob);
+    await tester.pumpAndSettle();
+    expect(tester.getRect(buttonMob).left, greaterThan(0));
+    expect(tester.getRect(buttonMob).width, closeTo(150, 1));
+    await mouse.up();
+    await tester.pumpAndSettle();
+
+    // Desktop (>= 768): base 200 at order 1 (after Sep), hover 250, active moves to order 2 keeping 250.
+    tester.view.physicalSize = const Size(900, 400);
+    await mouse.moveTo(const Offset(500, 200));
+    await tester.pumpAndSettle();
+    final buttonDesk = find.ancestor(of: find.text('Button'), matching: find.byType(ColoredBox)).first;
+    expect(tester.getRect(buttonDesk).width, closeTo(200, 1));
+    const pDesk = Offset(120, 12);
+    await mouse.moveTo(pDesk);
+    await tester.pumpAndSettle();
+    expect(tester.getRect(buttonDesk).width, closeTo(250, 1));
+    await mouse.down(pDesk);
+    await tester.pumpAndSettle();
+    expect(tester.getRect(buttonDesk).width, closeTo(250, 1));
+    await mouse.up();
+    await tester.pumpAndSettle();
+  });
+}
+''');
+
+          final testRes = Process.runSync('flutter', ['test', 'test/audit19_runtime_test.dart'], workingDirectory: tmp.path);
+          expect(testRes.exitCode, 0, reason: 'flutter test failed:\n${testRes.stdout}\n${testRes.stderr}');
+        } finally {
+          if (tmp.existsSync()) tmp.deleteSync(recursive: true);
+        }
+      },
+    );
   });
 }
