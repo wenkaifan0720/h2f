@@ -233,6 +233,63 @@ void main() {
       }
     });
 
+    test('multi-column non-periodic & periodic <g><rect/></g> SVG runs emit safely and match byte-for-byte', () async {
+      final cases = <List<int>>[
+        [10, 10, 10, 10, 10, 10, 20, 30, 40, 50],
+        [10, 10, 20, 10, 15, 25, 30, 12],
+        [10, 20, 10, 30, 10, 40, 10, 50],
+        [10, 10, 10, 20],
+        [10, 10, 10, 10, 10, 20],
+        [for (var i = 0; i < 64; i++) 10 + (i % 2) * 5, 99],
+        [for (var i = 0; i < 64; i++) 10 + (i ~/ 2) * 5, 99],
+        [10, 20, 30, 10, 20, 30, 10, 20, 30, 10, 20, 30],
+      ];
+      final svgs = <String>[
+        for (final heights in cases)
+          '<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 120 50"><g>'
+              '${[for (var i = 0; i < heights.length; i++) '<rect x="${i * 8}" y="${heights[i]}" width="${heights[(i + 1) % heights.length]}" height="${heights[(i + 2) % heights.length]}" fill="#fff"/>'].join()}'
+              '</g></svg>',
+      ];
+
+      final tmp = Directory.systemTemp.createTempSync('h2f_w4_jit_svg_');
+      try {
+        for (var iter = 0; iter < 6; iter++) {
+          for (var k = 0; k < svgs.length; k++) {
+            final root = _el(
+              'div',
+              id: 'root',
+              style: const {'display': 'block', 'width': '240px', 'height': '120px'},
+              kids: [
+                _el('svg', id: 'pic', style: const {'display': 'block', 'width': '120px', 'height': '50px'}, svg: svgs[k]),
+              ],
+            );
+            final emitted = emitPages(
+              [_makePage(root, id: 'jit_case_$k')],
+              tmp.path,
+              const Options(plain: true, splitStyles: true, foldRepeats: true, states: false),
+            );
+            if (iter == 0 && k == svgs.length - 1) {
+              // Verify periodic multi-column output is byte-for-byte identical at runtime.
+              final stylesCode = File(emitted.files.firstWhere((p) => p.endsWith('_styles.dart'))).readAsStringSync();
+              final harness = File('${tmp.path}/verify_periodic.dart')
+                ..writeAsStringSync('''
+import 'dart:io';
+${stylesCode.split('\n').where((l) => !l.startsWith('import ')).join('\n')}
+void main() {
+  stdout.write(vectorSvg);
+}
+''');
+              final run = await Process.run(Platform.resolvedExecutable, ['run', harness.path]);
+              expect(run.exitCode, 0, reason: 'Generated periodic SVG failed:\n${run.stderr}');
+              expect(run.stdout.toString(), svgs[k]);
+            }
+          }
+        }
+      } finally {
+        if (tmp.existsSync()) tmp.deleteSync(recursive: true);
+      }
+    });
+
     test('keeps SVG const when referenced inside a const data list while sharing repeated ray chunks', () async {
       final rays = [
         for (var i = 0; i < 8; i++)
@@ -2924,10 +2981,11 @@ void main() {
     expect(strokeCap.rgba[s104 + 2], 0);
     expect(strokeCap.rgba[s104 + 3], 255);
 
-    // reusestrokewidth1: stroke-width=4 kept (not widened to 12), so pixel (89,80) stays transparent!
+    // reusestrokewidth1: stroke-width=4 kept (not widened to 12), so pixel (97,80) stays transparent!
+    // (Left stroke center is x=65 -> 104px; width=4 covers 100.8..107.2, width=12 covers 94.4..113.6.)
     final swCap = await _captureRgba(tester, const Reusestrokewidth1Screen());
-    final sw89 = (80 * swCap.w + 89) * 4;
-    expect(swCap.rgba[sw89 + 3], 0, reason: 'reusestrokewidth1 (89,80) must be transparent (stroke-width=4, not 12)');
+    final sw97 = (80 * swCap.w + 97) * 4;
+    expect(swCap.rgba[sw97 + 3], 0, reason: 'reusestrokewidth1 (97,80) must be transparent (stroke-width=4, not 12)');
     final sw104 = (80 * swCap.w + 104) * 4;
     expect(swCap.rgba[sw104], 255);
     expect(swCap.rgba[sw104 + 3], 255);

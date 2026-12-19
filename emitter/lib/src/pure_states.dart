@@ -4796,8 +4796,23 @@ extension _PureStates on Emitter {
               baseOut = _dark(baseOut, pruned.removeLast().$2);
             }
             var out = baseOut;
-            for (var i = pruned.length - 1; i >= 0; i--) {
-              out = Sel('', Param(pruned[i].$1), pruned[i].$2, out);
+            // Canonicalize a single-arm negated equality `x.value != k ? B : A`
+            // into `x.value == k ? A : B` (strictly atomic `lhs != rhs`, no
+            // compound `&&`/`||`) so initially-checked radios/toggles match
+            // unchecked siblings identically and `!(x != k)` becomes `x == k`.
+            if (pruned.length == 1) {
+              final m = RegExp(
+                r"^([A-Za-z_][A-Za-z0-9_.]*)\s*!=\s*(-?\d+|'[^']*'|[A-Za-z_][A-Za-z0-9_.]*)$",
+              ).firstMatch(pruned.single.$1.trim());
+              if (m != null) {
+                out = Sel('', Param('${m[1]!} == ${m[2]!}'), out, pruned.single.$2);
+              } else {
+                out = Sel('', Param(pruned.single.$1), pruned.single.$2, out);
+              }
+            } else {
+              for (var i = pruned.length - 1; i >= 0; i--) {
+                out = Sel('', Param(pruned[i].$1), pruned[i].$2, out);
+              }
             }
             return (node: out, deps: deps, timing: pruned.isEmpty ? baseRes.timing : (timing ?? baseRes.timing));
 
@@ -5548,6 +5563,9 @@ extension _PureStates on Emitter {
         _screenControllerClass = controllerClass;
         _screenScopeClass = scopeClass;
         _screenUsesScope = true;
+        _controllerBoolNotifierFields
+          ..clear()
+          ..addAll([for (final s in boolSlots.values) s.fieldName]);
         final dynamicGroupSlotDecls = <String>[];
         for (final gName in dynamicGroupNames) {
           final slot = groupSlots[gName];

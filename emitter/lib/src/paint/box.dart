@@ -687,7 +687,8 @@ extension _BoxPaint on Emitter {
         out.add(band);
         continue;
       }
-      if (d.values.every((v) => v == null) && !(anyBox && identical(d, decos.first))) continue;
+      final needsEmptyBase = anyBox && identical(d, decos.first) && (options.referenceOnly || _hasPaintVariants(n));
+      if (d.values.every((v) => v == null) && !needsEmptyBase) continue;
       out.add(_shared('d', Call('BoxDecoration', named: {...d, 'borderRadius': radius}), use: _useOf(n, 'decoration')));
     }
     if (innerShadow != null) {
@@ -703,6 +704,29 @@ extension _BoxPaint on Emitter {
       }
     }
     return out;
+  }
+
+  /// Whether any responsive range, interactive state, or keyframe on [n]
+  /// modifies box paint properties (so an empty rest `BoxDecoration` slot must
+  /// remain present for branch/state merging).
+  bool _hasPaintVariants(Node n) {
+    final o = (n.id == null ? null : _origin[n.id]) ?? n;
+    bool touchesPaint(Map<String, String> st) => st.keys.any(
+      (k) =>
+          k == 'background-color' ||
+          k == 'background-image' ||
+          k == 'box-shadow' ||
+          k.startsWith('border-'),
+    );
+    if (o.ranges.any((r) => touchesPaint(r.style))) return true;
+    if (options.states) {
+      if (o.states.values.any((d) => touchesPaint(d.style))) return true;
+      for (final r in o.ranges) {
+        if (r.states.values.any((d) => touchesPaint(d.style))) return true;
+      }
+      if (_keyframesOf(o).any((f) => touchesPaint(f.style))) return true;
+    }
+    return false;
   }
 
   X? _borderX(Node n, Edges bor, bool rounded) {

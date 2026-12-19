@@ -407,6 +407,9 @@ class Emitter {
 
   final List<_DataDecl> _dataDecls = [];
   final List<(String name, RecordX value)> _toneDecls = [];
+  Map<String, _Def>? _walkDefsByName;
+  Map<String, _Def>? _expandedDefsByName;
+  final Set<String> _controllerBoolNotifierFields = {};
 
   static final _pureDeclNameRx = RegExp(r'^(?:const|class)\s+([A-Za-z_][A-Za-z0-9_]*)\b', multiLine: true);
 
@@ -611,6 +614,9 @@ class Emitter {
         _fuseContainersFinal();
       }
       _pruneDegenerateSelsAndDeadLocalStates();
+      if (!options.keys && !options.referenceOnly) {
+        _unifyPostStateDefs();
+      }
       if (options.foldRepeats) {
         final prePostState = verifyWhole
             ? _wholeTreeKey(
@@ -11664,6 +11670,50 @@ class Emitter {
     return cb == null || (cb is Lit && cb.code != 'Clip.none' && cb.code != '.none');
   }
 
+  static const _pureLayoutProxyWrappers = {
+    'ExcludeSemantics',
+    'Semantics',
+    'IgnorePointer',
+    'MouseRegion',
+    'GestureDetector',
+    'Opacity',
+    'Transform.rotate',
+    'Transform.translate',
+    'Transform.scale',
+  };
+
+  /// Whether [x] is a `SvgPicture.string` with explicit finite non-negative
+  /// literal `width` and `height`, directly or through pure `RenderProxyBox`
+  /// pass-through wrappers that never alter layout constraints or intrinsics.
+  static bool _isFixedSizeSvgThroughProxy(X x) {
+    X? cur = x;
+    while (cur != null) {
+      if (cur is Ref && cur.call == null) {
+        cur = cur.body;
+        continue;
+      }
+      if (cur is Named) {
+        cur = cur.inner;
+        continue;
+      }
+      if (cur is! Call) return false;
+      if (cur.name == 'SvgPicture.string') {
+        final w = cur.named['width'];
+        final h = cur.named['height'];
+        if (w is! Lit || h is! Lit) return false;
+        final wv = double.tryParse(w.code);
+        final hv = double.tryParse(h.code);
+        return wv != null && wv.isFinite && wv >= 0 && hv != null && hv.isFinite && hv >= 0;
+      }
+      if (_pureLayoutProxyWrappers.contains(cur.name) && cur.named['child'] != null) {
+        cur = cur.named['child'];
+        continue;
+      }
+      return false;
+    }
+    return false;
+  }
+
   static bool _sameStrings(List<String> a, List<String> b) {
     if (a.length != b.length) return false;
     for (var i = 0; i < a.length; i++) {
@@ -11978,7 +12028,8 @@ class Emitter {
     // ParentDataWidgets must remain direct children of their Flex/Stack/Tracks
     // parent; never wrap them inside a neutral paint/transform wrapper.
     if (xs.any(_isParentDataWidget)) return null;
-    bool isExtraNeutral(String name) => name == 'SizedBox' || name == 'LineBox' || name == 'StickyBlock';
+    bool isExtraNeutral(String name) =>
+        name == 'SizedBox' || name == 'LineBox' || name == 'StickyBlock' || name == 'Inset';
     // The neutral wrappers [x] starts with, outermost first.
     List<String> chain(X x) {
       final names = <String>[];
@@ -12033,8 +12084,9 @@ class Emitter {
         final isSized = x.name == 'SizedBox';
         final isLineBox = x.name == 'LineBox';
         final isStickyBlock = x.name == 'StickyBlock';
+        final isInset = x.name == 'Inset';
         final n = _neutralWrappers[x.name];
-        if (n == null && !isSized && !isLineBox && !isStickyBlock) continue;
+        if (n == null && !isSized && !isLineBox && !isStickyBlock && !isInset) continue;
         if (xs.every((y) => y is Call && y.name == x.name)) return null;
         // Only where the others lack it altogether: one that has it further in
         // has other wrappers round it first, which go round this one.
@@ -12145,6 +12197,14 @@ class Emitter {
           if (xs.any((y) => !(y is Call && y.name == 'StickyBlock') && _containsCallNamed(y, 'Sticky'))) continue;
           if (!childAligns(x)) continue;
           if (x.named['inset'] case final ins?) neutralArgs['inset'] = ins;
+        } else if (isInset) {
+          const allowed = {
+            'insets', 'shares', 'least', 'most', 'mostShares', 'room', 'fits', 'ofRoom', 'keepsHeight', 'height',
+            'child', 'key',
+          };
+          if (x.named.keys.any((k) => !allowed.contains(k))) continue;
+          if (!childAligns(x)) continue;
+          neutralArgs['insets'] = const Lit('EdgeInsets.zero');
         } else {
           if (x.named.keys.any((k) => k != n!.$1 && k != 'child' && k != 'key')) continue;
           neutralArgs[n!.$1] = Lit(n.$2);
@@ -14253,6 +14313,9 @@ class Emitter {
     lap('alone');
     _ownerBuilders();
     _retainUsedWidgets();
+    if (!options.keys && !options.referenceOnly && _defs.isNotEmpty) {
+      _optimizeSelDefParams();
+    }
     if (_defs.isNotEmpty) {
       // Post-extraction whole-tree safety net: verify every extracted widget
       // expands identically to its pre-extraction subtree after all `alone`
@@ -15396,6 +15459,1263 @@ class Emitter {
     }
   }
 
+  /// Optimizes branch-exclusive parameters on `Sel`-unified `_Def` widgets:
+  /// 1. Pairs mutually-exclusive same-type parameters (`on`-only + `off`-only
+  ///    under the same boolean `Sel` flag) into one shared parameter so call
+  ///    sites drop dead dummy placeholders.
+  /// 2. Makes remaining unpaired branch-exclusive scalar parameters nullable
+  ///    (`T?`, optional `this.p`) so dead call sites omit them (or pass `null`
+  ///    inside records) instead of dummy placeholder literals.
+  void _optimizeSelDefParams() {
+    const nullableTypes = {'String', 'Color', 'TextStyle', 'double', 'int', 'Size', 'IconData', 'EdgeInsets'};
+
+    X rewriteExpr(X x, X Function(X) fn) {
+      final mapped = fn(x);
+      if (!identical(mapped, x)) return mapped;
+      return switch (x) {
+        Ref r => () {
+          if (r.call != null) {
+            r.call = rewriteExpr(r.call!, fn) as Call;
+          } else {
+            r.body = rewriteExpr(r.body, fn);
+          }
+          return r;
+        }(),
+        Sel s => () {
+          final nf = rewriteExpr(s.flag, fn);
+          final no = rewriteExpr(s.on, fn);
+          final noff = rewriteExpr(s.off, fn);
+          return identical(nf, s.flag) && identical(no, s.on) && identical(noff, s.off)
+              ? s
+              : Sel(s.attr, nf, no, noff, renames: s.renames, otherOn: s.otherOn);
+        }(),
+        Call c => () {
+          var diff = false;
+          final pos = [
+            for (final p in c.pos)
+              () {
+                final np = rewriteExpr(p, fn);
+                if (!identical(np, p)) diff = true;
+                return np;
+              }(),
+          ];
+          final named = <String, X>{};
+          for (final e in c.named.entries) {
+            final nv = rewriteExpr(e.value, fn);
+            if (!identical(nv, e.value)) diff = true;
+            named[e.key] = nv;
+          }
+          return diff
+              ? (Call(c.name, pos: pos, named: named, ctorConst: c.ctorConst, hostCall: c.hostCall)
+                  ..why = c.why
+                  ..sourceNode = c.sourceNode)
+              : c;
+        }(),
+        MapX m => () {
+          var diff = false;
+          final items = [
+            for (final it in m.items)
+              () {
+                final ni = rewriteExpr(it, fn);
+                if (!identical(ni, it)) diff = true;
+                return ni;
+              }(),
+          ];
+          return diff ? MapX(m.keys, items) : m;
+        }(),
+        TypedListX tl => () {
+          var diff = false;
+          final items = [
+            for (final it in tl.items)
+              () {
+                final ni = rewriteExpr(it, fn);
+                if (!identical(ni, it)) diff = true;
+                return ni;
+              }(),
+          ];
+          return diff ? TypedListX(tl.elementType, items) : tl;
+        }(),
+        ListX l => () {
+          var diff = false;
+          final items = [
+            for (final it in l.items)
+              () {
+                final ni = rewriteExpr(it, fn);
+                if (!identical(ni, it)) diff = true;
+                return ni;
+              }(),
+          ];
+          return diff ? ListX(items) : l;
+        }(),
+        Named nm => () {
+          final ni = rewriteExpr(nm.inner, fn);
+          return identical(ni, nm.inner) ? nm : Named(nm.name, ni);
+        }(),
+        Fn f => () {
+          final nb = rewriteExpr(f.body, fn);
+          return identical(nb, f.body) ? f : Fn(f.params, nb);
+        }(),
+        Then t => () {
+          final nt = rewriteExpr(t.target, fn);
+          return identical(nt, t.target) ? t : Then(nt, t.suffix);
+        }(),
+        Pick p => () {
+          var diff = false;
+          final runs = [
+            for (final (w, v) in p.runs)
+              () {
+                final nv = rewriteExpr(v, fn);
+                if (!identical(nv, v)) diff = true;
+                return (w, nv);
+              }(),
+          ];
+          return diff ? Pick(runs, p.tokens) : p;
+        }(),
+        Cond c => () {
+          final ni = rewriteExpr(c.item, fn);
+          return identical(ni, c.item) ? c : Cond(c.test, ni);
+        }(),
+        ForX f => () {
+          final nd = f.data == null ? null : rewriteExpr(f.data!, fn);
+          final nb = rewriteExpr(f.body, fn);
+          return identical(nd, f.data) && identical(nb, f.body) ? f : f.withParts(nd, nb);
+        }(),
+        RecordX r => () {
+          var diff = false;
+          final fields = [
+            for (final (k, v) in r.fields)
+              () {
+                final nv = rewriteExpr(v, fn);
+                if (!identical(nv, v)) diff = true;
+                return (k, nv);
+              }(),
+          ];
+          return diff ? RecordX(fields) : r;
+        }(),
+        _ => x,
+      };
+    }
+
+    String? substParamPath(X x, Map<X, X> subst) {
+      if (subst[x] case final mapped?) {
+        if (mapped is Param) return mapped.name;
+        if (mapped is Then && mapped.suffix == '!' && mapped.target is Param) {
+          return (mapped.target as Param).name;
+        }
+      }
+      if (x is Param) return x.name;
+      return null;
+    }
+
+    for (var pass = 0; pass < 4; pass++) {
+      var anyChanged = false;
+      for (final d in _defs) {
+        if (d.isStateful || d.owners.isNotEmpty || d.params.isEmpty) continue;
+
+        // Enumerate direct params and top-level record fields (excluding nested tone records).
+        final pathType = <String, String>{};
+        final pathContainer = <String, String>{}; // '' for direct param, or record param name
+        final pathOrder = <String>[];
+        for (final (pName, pType) in d.params) {
+          if (d.recordFields[pName] case final fields?) {
+            for (final (fName, fType, _) in fields) {
+              if (d.recordFields.containsKey(fName)) continue; // skip nested tone record
+              final full = '$pName.$fName';
+              pathType[full] = fType;
+              pathContainer[full] = pName;
+              pathOrder.add(full);
+            }
+          } else {
+            pathType[pName] = pType;
+            pathContainer[pName] = '';
+            pathOrder.add(pName);
+          }
+        }
+        final boolFlagPaths = {
+          for (final p in pathOrder)
+            if (pathType[p] == 'bool') p,
+        };
+        if (boolFlagPaths.isEmpty) continue;
+
+        // Collect all call sites to `d.name` along with their enclosing `_Def?`.
+        final callSites = <({Call call, _Def? owner})>[];
+        void collectCalls(X root, _Def? owner) {
+          final seen = Set<X>.identity();
+          void walk(X x) {
+            if (!seen.add(x)) return;
+            switch (x) {
+              case Ref r:
+                walk(r.call ?? r.body);
+              case Sel s:
+                walk(s.flag);
+                walk(s.on);
+                walk(s.off);
+              case Call c:
+                if (c.name == d.name) callSites.add((call: c, owner: owner));
+                c.pos.forEach(walk);
+                c.named.values.forEach(walk);
+              case ListX l:
+                l.items.forEach(walk);
+              case Named nm:
+                walk(nm.inner);
+              case Fn f:
+                walk(f.body);
+              case Then t:
+                walk(t.target);
+              case Pick p:
+                for (final (_, v) in p.runs) {
+                  walk(v);
+                }
+              case Cond c:
+                walk(c.item);
+              case ForX f:
+                if (f.data != null) walk(f.data!);
+                walk(f.body);
+              case RecordX r:
+                for (final (_, v) in r.fields) {
+                  walk(v);
+                }
+              default:
+            }
+          }
+
+          walk(root);
+        }
+
+        if (_tree != null) collectCalls(_tree!, null);
+        for (final other in _defs) {
+          collectCalls(other.body, other);
+        }
+        if (callSites.isEmpty) continue;
+        // Require every call site to pass RecordX for any bundled record param of `d`.
+        var sitesCompatible = true;
+        for (final site in callSites) {
+          if (site.call.pos.isNotEmpty) {
+            sitesCompatible = false;
+            break;
+          }
+          for (final recName in d.recordFields.keys) {
+            if (d.params.any((p) => p.$1 == recName) && site.call.named[recName] is! RecordX) {
+              sitesCompatible = false;
+              break;
+            }
+          }
+          if (!sitesCompatible) break;
+        }
+        if (!sitesCompatible) continue;
+
+        // Compute branch-exclusivity guards for every path referenced in `d.body`.
+        final pathGuards = <String, Map<String, bool>>{};
+        final visitedPaths = <String>{};
+        void recordPathUse(String path, Map<String, bool> active) {
+          if (!pathType.containsKey(path)) return;
+          visitedPaths.add(path);
+          if (!pathGuards.containsKey(path)) {
+            pathGuards[path] = Map<String, bool>.from(active);
+          } else {
+            final cur = pathGuards[path]!;
+            cur.removeWhere((k, v) => active[k] != v);
+          }
+        }
+
+        void analyze(X x, Map<String, bool> active) {
+          if (d.subst[x] case final mapped?) {
+            final p = substParamPath(x, d.subst);
+            if (p != null) {
+              recordPathUse(p, active);
+            } else {
+              analyze(mapped, active);
+            }
+            return;
+          }
+          switch (x) {
+            case Ref r:
+              analyze(r.call ?? r.body, active);
+            case Param p:
+              recordPathUse(p.name, active);
+            case Sel s:
+              analyze(s.flag, active);
+              final fp = s.renames.isEmpty ? substParamPath(s.flag, d.subst) : null;
+              if (fp != null && boolFlagPaths.contains(fp)) {
+                if (!active.containsKey(fp)) {
+                  analyze(s.on, {...active, fp: true});
+                  analyze(s.off, {...active, fp: false});
+                } else if (active[fp]!) {
+                  analyze(s.on, active);
+                } else {
+                  analyze(s.off, active);
+                }
+              } else {
+                analyze(s.on, active);
+                analyze(s.off, active);
+              }
+            case Call c:
+              for (final p in c.pos) {
+                analyze(p, active);
+              }
+              for (final v in c.named.values) {
+                analyze(v, active);
+              }
+            case ListX l:
+              for (final it in l.items) {
+                analyze(it, active);
+              }
+            case Named nm:
+              analyze(nm.inner, active);
+            case Fn f:
+              analyze(f.body, active);
+            case Then t:
+              analyze(t.target, active);
+            case Pick p:
+              for (final (_, v) in p.runs) {
+                analyze(v, active);
+              }
+            case Cond c:
+              analyze(c.item, active);
+            case ForX f:
+              if (f.data != null) analyze(f.data!, active);
+              analyze(f.body, active);
+            case RecordX r:
+              for (final (_, v) in r.fields) {
+                analyze(v, active);
+              }
+            default:
+          }
+        }
+
+        analyze(d.body, const {});
+
+        // 1. Greedily pair mutually-exclusive same-type paths under the same bool flag.
+        final onBuckets = <(String container, String flag, String type), List<String>>{};
+        final offBuckets = <(String container, String flag, String type), List<String>>{};
+        for (final p in pathOrder) {
+          if (boolFlagPaths.contains(p) || !visitedPaths.contains(p)) continue;
+          final guards = pathGuards[p];
+          if (guards == null || guards.isEmpty) continue;
+          final cont = pathContainer[p]!;
+          final ty = pathType[p]!;
+          if (ty.endsWith('?')) continue;
+          // Use the first deterministic flag guarding this path in `pathOrder`.
+          for (final fp in pathOrder) {
+            if (guards[fp] case final dir?) {
+              if (pathContainer[fp] != cont) continue;
+              final key = (cont, fp, ty);
+              (dir ? onBuckets : offBuckets).putIfAbsent(key, () => []).add(p);
+              break;
+            }
+          }
+        }
+
+        final pairedOffToOn = <String, ({String onPath, String flagPath})>{};
+        final pairedOnPaths = <String>{};
+        for (final entry in onBuckets.entries) {
+          final offList = offBuckets[entry.key];
+          if (offList == null || offList.isEmpty) continue;
+          final onList = entry.value;
+          final nPairs = math.min(onList.length, offList.length);
+          for (var k = 0; k < nPairs; k++) {
+            pairedOffToOn[offList[k]] = (onPath: onList[k], flagPath: entry.key.$2);
+            pairedOnPaths.add(onList[k]);
+          }
+        }
+
+        // 2. Identify remaining unpaired branch-exclusive scalar paths that have
+        //    at least one dead call site (or forwarding call site) and can become `T?`.
+        X? readCallPath(Call c, String path) {
+          final dot = path.indexOf('.');
+          if (dot < 0) return c.named[path];
+          final rec = c.named[path.substring(0, dot)];
+          if (rec is! RecordX) return null;
+          final field = path.substring(dot + 1);
+          for (final (k, v) in rec.fields) {
+            if (k == field) return v;
+          }
+          return null;
+        }
+
+        bool? staticBoolOf(X? x, _Def? owner) {
+          if (x == null) return null;
+          if (owner != null && owner.subst.containsKey(x)) return null;
+          if (x is Lit && x.code == 'true') return true;
+          if (x is Lit && x.code == 'false') return false;
+          return null;
+        }
+
+        final makeNullable = <String, ({String flagPath, bool activeDir})>{};
+        for (final p in pathOrder) {
+          if (boolFlagPaths.contains(p) || pairedOnPaths.contains(p) || pairedOffToOn.containsKey(p)) continue;
+          if (!visitedPaths.contains(p)) continue;
+          final ty = pathType[p]!;
+          if (!nullableTypes.contains(ty)) continue;
+          final guards = pathGuards[p];
+          if (guards == null || guards.isEmpty) continue;
+          String? chosenFlag;
+          bool? activeDir;
+          for (final fp in pathOrder) {
+            if (guards[fp] case final dir?) {
+              chosenFlag = fp;
+              activeDir = dir;
+              break;
+            }
+          }
+          if (chosenFlag == null || activeDir == null) continue;
+          // Only make nullable if at least one call site (directly or transitively
+          // through forwarding outer `_Def`s) is provably dead.
+          bool hasTransitiveDead(_Def curD, String flagPath, bool wantActive, Set<String> visiting) {
+            if (!visiting.add('${curD.name}:$flagPath')) return false;
+            final sites = <({Call call, _Def? owner})>[];
+            void findCalls(X root, _Def? owner) {
+              final seenC = Set<X>.identity();
+              void w(X x) {
+                if (!seenC.add(x)) return;
+                switch (x) {
+                  case Ref r:
+                    w(r.call ?? r.body);
+                  case Sel s:
+                    w(s.flag);
+                    w(s.on);
+                    w(s.off);
+                  case Call c:
+                    if (c.name == curD.name) sites.add((call: c, owner: owner));
+                    c.pos.forEach(w);
+                    c.named.values.forEach(w);
+                  case ListX l:
+                    l.items.forEach(w);
+                  case Named nm:
+                    w(nm.inner);
+                  case Fn f:
+                    w(f.body);
+                  case Then t:
+                    w(t.target);
+                  case Pick p:
+                    for (final (_, v) in p.runs) {
+                      w(v);
+                    }
+                  case Cond c:
+                    w(c.item);
+                  case ForX f:
+                    if (f.data != null) w(f.data!);
+                    w(f.body);
+                  case RecordX r:
+                    for (final (_, v) in r.fields) {
+                      w(v);
+                    }
+                  default:
+                }
+              }
+
+              w(root);
+            }
+
+            if (_tree != null) findCalls(_tree!, null);
+            for (final o in _defs) {
+              findCalls(o.body, o);
+            }
+            for (final s in sites) {
+              final arg = readCallPath(s.call, flagPath);
+              final fVal = staticBoolOf(arg, s.owner);
+              if (fVal != null && fVal != wantActive) return true;
+              if (fVal == null && arg != null && s.owner != null) {
+                final outerPath = substParamPath(arg, s.owner!.subst);
+                if (outerPath != null && hasTransitiveDead(s.owner!, outerPath, wantActive, visiting)) {
+                  return true;
+                }
+              }
+            }
+            return false;
+          }
+
+          if (!hasTransitiveDead(d, chosenFlag, activeDir, <String>{})) continue;
+          makeNullable[p] = (flagPath: chosenFlag, activeDir: activeDir);
+        }
+
+        if (pairedOffToOn.isEmpty && makeNullable.isEmpty) continue;
+        anyChanged = true;
+
+        // Build lookup from `onPath -> (offPath, flagPath)`.
+        final pairedOnInfo = <String, ({String offPath, String flagPath})>{
+          for (final e in pairedOffToOn.entries) e.value.onPath: (offPath: e.key, flagPath: e.value.flagPath),
+        };
+
+        // Update `d.subst` for paired & nullable paths.
+        final nextSubst = Map<X, X>.identity();
+        for (final e in d.subst.entries) {
+          final v = e.value;
+          if (v is Param) {
+            if (pairedOffToOn[v.name] case final pair?) {
+              nextSubst[e.key] = Param(pair.onPath);
+            } else if (makeNullable.containsKey(v.name)) {
+              nextSubst[e.key] = Then(Param(v.name), '!');
+            } else {
+              nextSubst[e.key] = v;
+            }
+          } else {
+            nextSubst[e.key] = v;
+          }
+        }
+        d.subst
+          ..clear()
+          ..addAll(nextSubst);
+
+        // Update any direct `Param` references in `d.body` (e.g. created by earlier iterations).
+        d.body = rewriteExpr(d.body, (node) {
+          if (node is Param) {
+            if (pairedOffToOn[node.name] case final pair?) return Param(pair.onPath);
+            if (makeNullable.containsKey(node.name)) return Then(Param(node.name), '!');
+          }
+          return node;
+        });
+
+        // Update `d.recordFields` and `d.params`.
+        final nextParams = <(String, String)>[];
+        for (final (pName, pType) in d.params) {
+          if (d.recordFields[pName] case final fields?) {
+            final nextFields = <(String, String, String)>[];
+            for (final (fName, fType, fRole) in fields) {
+              final full = '$pName.$fName';
+              if (pairedOffToOn.containsKey(full)) continue;
+              final newType = makeNullable.containsKey(full) ? '$fType?' : fType;
+              nextFields.add((fName, newType, fRole));
+            }
+            d.recordFields[pName] = nextFields;
+            final recType = '({${nextFields.map((f) => '${f.$2} ${f.$1}').join(', ')}})';
+            nextParams.add((pName, recType));
+          } else {
+            if (pairedOffToOn.containsKey(pName)) continue;
+            final newType = makeNullable.containsKey(pName) ? '$pType?' : pType;
+            nextParams.add((pName, newType));
+          }
+        }
+        d.params
+          ..clear()
+          ..addAll(nextParams);
+
+        // Update every call site to `d.name`.
+        Call updateCall(Call c, _Def? owner) {
+          X? makeMerged(X flagArg, X onArg, X offArg) {
+            final sb = staticBoolOf(flagArg, owner);
+            if (sb == true) return onArg;
+            if (sb == false) return offArg;
+            final ownerSubst = owner?.subst;
+            final sameExpr =
+                (ownerSubst == null || (!ownerSubst.containsKey(onArg) && !ownerSubst.containsKey(offArg))) &&
+                _exprKey(onArg) == _exprKey(offArg);
+            if (sameExpr) return onArg;
+            if (ownerSubst != null &&
+                ownerSubst[onArg] is Param &&
+                ownerSubst[offArg] is Param &&
+                (ownerSubst[onArg]! as Param).name == (ownerSubst[offArg]! as Param).name) {
+              return onArg;
+            }
+            return Sel('', flagArg, onArg, offArg);
+          }
+
+          final nextNamed = <String, X>{};
+          for (final e in c.named.entries) {
+            final k = e.key;
+            final v = e.value;
+            if (d.recordFields.containsKey(k) && v is RecordX) {
+              final fieldMap = {for (final (fk, fv) in v.fields) fk: fv};
+              final nextFields = <(String, X)>[];
+              for (final (fk, fv) in v.fields) {
+                final full = '$k.$fk';
+                if (pairedOffToOn.containsKey(full)) continue;
+                if (pairedOnInfo[full] case final info?) {
+                  final offField = info.offPath.substring(k.length + 1);
+                  final flagArg = readCallPath(c, info.flagPath)!;
+                  final merged = makeMerged(flagArg, fv, fieldMap[offField]!)!;
+                  nextFields.add((fk, merged));
+                } else if (makeNullable[full] case final nul?) {
+                  final flagArg = readCallPath(c, nul.flagPath)!;
+                  final sb = staticBoolOf(flagArg, owner);
+                  if (sb != null) {
+                    nextFields.add((fk, sb == nul.activeDir ? fv : const Lit('null')));
+                  } else {
+                    nextFields.add(
+                      (fk, nul.activeDir ? Sel('', flagArg, fv, const Lit('null')) : Sel('', flagArg, const Lit('null'), fv)),
+                    );
+                  }
+                } else {
+                  nextFields.add((fk, fv));
+                }
+              }
+              nextNamed[k] = RecordX(nextFields);
+            } else {
+              if (pairedOffToOn.containsKey(k)) continue;
+              if (pairedOnInfo[k] case final info?) {
+                final flagArg = readCallPath(c, info.flagPath)!;
+                nextNamed[k] = makeMerged(flagArg, v, c.named[info.offPath]!)!;
+              } else if (makeNullable[k] case final nul?) {
+                final flagArg = readCallPath(c, nul.flagPath)!;
+                final sb = staticBoolOf(flagArg, owner);
+                if (sb != null) {
+                  if (sb == nul.activeDir) nextNamed[k] = v;
+                  // Else omit optional nullable named argument!
+                } else {
+                  nextNamed[k] = nul.activeDir
+                      ? Sel('', flagArg, v, const Lit('null'))
+                      : Sel('', flagArg, const Lit('null'), v);
+                }
+              } else {
+                nextNamed[k] = v;
+              }
+            }
+          }
+          return Call(c.name, pos: c.pos, named: nextNamed, ctorConst: c.ctorConst, hostCall: c.hostCall)
+            ..why = c.why
+            ..sourceNode = c.sourceNode;
+        }
+
+        final updatedCalls = Set<Call>.identity();
+        Call updateOnce(Call c, _Def? owner) {
+          if (updatedCalls.contains(c)) return c;
+          final next = updateCall(c, owner);
+          updatedCalls.add(next);
+          return next;
+        }
+
+        if (_tree != null) {
+          _tree = rewriteExpr(_tree!, (n) => n is Call && n.name == d.name ? updateOnce(n, null) : n);
+        }
+        for (final other in _defs) {
+          other.body = rewriteExpr(other.body, (n) => n is Call && n.name == d.name ? updateOnce(n, other) : n);
+        }
+        for (final r in _refs) {
+          if (r.call != null && r.call!.name == d.name && !updatedCalls.contains(r.call)) {
+            final matchingOwner = callSites.where((s) => identical(s.call, r.call)).firstOrNull?.owner;
+            r.call = updateOnce(r.call!, matchingOwner);
+          }
+        }
+      }
+      if (!anyChanged) break;
+    }
+
+    // Unwrap any single-record `_Def` whose record shrank to <= `_maxExtractedParams`
+    // fields (e.g. after pairing mutually-exclusive `Sel` params) into clean direct params.
+    for (final d in _defs) {
+      if (d.isStateful || d.owners.isNotEmpty || d.params.length != 1) continue;
+      final recName = d.params.single.$1;
+      final fields = d.recordFields[recName];
+      if (fields == null || fields.isEmpty || fields.length > _maxExtractedParams) continue;
+      final binders = _lexicalBinders(d.body);
+      final seenF = <String>{};
+      final canUnwrap = fields.every(
+        (f) =>
+            _RepeatLoops._isLegalRecordField(f.$1) &&
+            seenF.add(f.$1) &&
+            !_reservedParams.contains(f.$1) &&
+            !binders.contains(f.$1) &&
+            !tokens.isTaken(f.$1),
+      );
+      if (!canUnwrap) continue;
+
+      final sites = <Call>[];
+      void collectU(X root) {
+        final seenC = Set<X>.identity();
+        void w(X x) {
+          if (!seenC.add(x)) return;
+          switch (x) {
+            case Ref r:
+              w(r.call ?? r.body);
+            case Sel s:
+              w(s.flag);
+              w(s.on);
+              w(s.off);
+            case Call c:
+              if (c.name == d.name) sites.add(c);
+              c.pos.forEach(w);
+              c.named.values.forEach(w);
+            case ListX l:
+              l.items.forEach(w);
+            case Named nm:
+              w(nm.inner);
+            case Fn f:
+              w(f.body);
+            case Then t:
+              w(t.target);
+            case Pick p:
+              for (final (_, v) in p.runs) {
+                w(v);
+              }
+            case Cond c:
+              w(c.item);
+            case ForX f:
+              if (f.data != null) w(f.data!);
+              w(f.body);
+            case RecordX r:
+              for (final (_, v) in r.fields) {
+                w(v);
+              }
+            default:
+          }
+        }
+
+        w(root);
+      }
+
+      if (_tree != null) collectU(_tree!);
+      for (final o in _defs) {
+        collectU(o.body);
+      }
+      if (sites.isEmpty || sites.any((c) => c.pos.isNotEmpty || c.named[recName] is! RecordX)) continue;
+
+      final prefix = '$recName.';
+      for (final f in fields) {
+        tokens.reserve(f.$1);
+      }
+      final nextSubst = Map<X, X>.identity();
+      for (final e in d.subst.entries) {
+        final v = e.value;
+        if (v is Param && v.name.startsWith(prefix)) {
+          nextSubst[e.key] = Param(v.name.substring(prefix.length));
+        } else if (v is Then && v.suffix == '!' && v.target is Param && (v.target as Param).name.startsWith(prefix)) {
+          nextSubst[e.key] = Then(Param((v.target as Param).name.substring(prefix.length)), '!');
+        } else {
+          nextSubst[e.key] = v;
+        }
+      }
+      d.subst
+        ..clear()
+        ..addAll(nextSubst);
+      d.body = rewriteExpr(d.body, (node) {
+        if (node is Param && node.name.startsWith(prefix)) {
+          return Param(node.name.substring(prefix.length));
+        }
+        return node;
+      });
+      final nullableFieldNames = {
+        for (final f in fields)
+          if (f.$2.endsWith('?')) f.$1,
+      };
+      d.params
+        ..clear()
+        ..addAll([for (final f in fields) (f.$1, f.$2)]);
+      d.recordFields.remove(recName);
+
+      final unwrappedCalls = Set<Call>.identity();
+      Call unwrapCall(Call c) {
+        if (unwrappedCalls.contains(c)) return c;
+        final rx = c.named[recName]! as RecordX;
+        final nextNamed = <String, X>{
+          for (final (fk, fv) in rx.fields)
+            if (!(nullableFieldNames.contains(fk) && fv is Lit && fv.code == 'null')) fk: fv,
+        };
+        final next = Call(c.name, pos: c.pos, named: nextNamed, ctorConst: c.ctorConst, hostCall: c.hostCall)
+          ..why = c.why
+          ..sourceNode = c.sourceNode;
+        unwrappedCalls.add(next);
+        return next;
+      }
+
+      if (_tree != null) {
+        _tree = rewriteExpr(_tree!, (n) => n is Call && n.name == d.name ? unwrapCall(n) : n);
+      }
+      for (final o in _defs) {
+        o.body = rewriteExpr(o.body, (n) => n is Call && n.name == d.name ? unwrapCall(n) : n);
+      }
+      for (final r in _refs) {
+        if (r.call != null && r.call!.name == d.name && !unwrappedCalls.contains(r.call)) {
+          r.call = unwrapCall(r.call!);
+        }
+      }
+    }
+
+    // Optimize hoisted tone record fields on `_Def`s:
+    //  a) Pair mutually-exclusive same-type tone fields under opposite branches
+    //     of a boolean `Sel` param (when every call site passes a literal bool).
+    //  b) Collapse duplicate tone fields that always evaluate identically across
+    //     every call site.
+    //  c) Re-intern and prune unused `_toneDecls`.
+    if (_toneDecls.isNotEmpty) {
+      final toneDeclsMap = <String, RecordX>{for (final (nm, rec) in _toneDecls) nm: rec};
+      final toneUseCounts = <String, int>{};
+      void countToneUses(X root) {
+        final seen = Set<X>.identity();
+        void walk(X x) {
+          if (x is Lit) {
+            if (toneDeclsMap.containsKey(x.code)) {
+              toneUseCounts[x.code] = (toneUseCounts[x.code] ?? 0) + 1;
+            }
+            return;
+          }
+          if (!seen.add(x)) return;
+          switch (x) {
+            case Ref r:
+              walk(r.call ?? r.body);
+            case Sel s:
+              walk(s.flag);
+              walk(s.on);
+              walk(s.off);
+            case Call c:
+              c.pos.forEach(walk);
+              c.named.values.forEach(walk);
+            case ListX l:
+              l.items.forEach(walk);
+            case Named nm:
+              walk(nm.inner);
+            case Fn f:
+              walk(f.body);
+            case Then t:
+              walk(t.target);
+            case Pick p:
+              for (final (_, v) in p.runs) {
+                walk(v);
+              }
+            case Cond c:
+              walk(c.item);
+            case ForX f:
+              if (f.data != null) walk(f.data!);
+              walk(f.body);
+            case RecordX r:
+              for (final (_, v) in r.fields) {
+                walk(v);
+              }
+            default:
+          }
+        }
+
+        walk(root);
+      }
+
+      if (_tree != null) countToneUses(_tree!);
+      for (final o in _defs) {
+        countToneUses(o.body);
+      }
+
+      final removedToneNames = <String>{};
+      final updatedToneDecls = <String, RecordX>{};
+
+      for (final d in _defs) {
+        if (d.isStateful || d.owners.isNotEmpty || d.recordFields.isEmpty) continue;
+
+        // Locate this `_Def`'s tone parameter (either direct `tone` or nested `data.tone`).
+        String? bundleParam;
+        String? toneParam;
+        for (final (pName, _) in d.params) {
+          if (d.recordFields[pName] case final fields?) {
+            final nestedTone = fields.where((f) => d.recordFields.containsKey(f.$1)).firstOrNull;
+            if (nestedTone != null) {
+              bundleParam = pName;
+              toneParam = nestedTone.$1;
+              break;
+            }
+          }
+        }
+        if (toneParam == null) {
+          for (final (pName, _) in d.params) {
+            if (d.recordFields.containsKey(pName)) {
+              toneParam = pName;
+              break;
+            }
+          }
+        }
+        if (toneParam == null) continue;
+        final toneFields = d.recordFields[toneParam];
+        if (toneFields == null || toneFields.length < 2) continue;
+        final tonePrefix = bundleParam != null ? '$bundleParam.$toneParam' : toneParam;
+
+        // Collect all call sites to `d.name` and verify every call passes a known tone Lit.
+        final sites = <({Call call, _Def? owner})>[];
+        void collectToneCalls(X root, _Def? owner) {
+          final seen = Set<X>.identity();
+          void walk(X x) {
+            if (!seen.add(x)) return;
+            switch (x) {
+              case Ref r:
+                walk(r.call ?? r.body);
+              case Sel s:
+                walk(s.flag);
+                walk(s.on);
+                walk(s.off);
+              case Call c:
+                if (c.name == d.name) sites.add((call: c, owner: owner));
+                c.pos.forEach(walk);
+                c.named.values.forEach(walk);
+              case ListX l:
+                l.items.forEach(walk);
+              case Named nm:
+                walk(nm.inner);
+              case Fn f:
+                walk(f.body);
+              case Then t:
+                walk(t.target);
+              case Pick p:
+                for (final (_, v) in p.runs) {
+                  walk(v);
+                }
+              case Cond c:
+                walk(c.item);
+              case ForX f:
+                if (f.data != null) walk(f.data!);
+                walk(f.body);
+              case RecordX r:
+                for (final (_, v) in r.fields) {
+                  walk(v);
+                }
+              default:
+            }
+          }
+
+          walk(root);
+        }
+
+        if (_tree != null) collectToneCalls(_tree!, null);
+        for (final o in _defs) {
+          collectToneCalls(o.body, o);
+        }
+        if (sites.isEmpty) continue;
+
+        X? readSitePath(Call c, String path) {
+          final dot = path.indexOf('.');
+          if (dot < 0) return c.named[path];
+          final rec = c.named[path.substring(0, dot)];
+          if (rec is! RecordX) return null;
+          final field = path.substring(dot + 1);
+          for (final (k, v) in rec.fields) {
+            if (k == field) return v;
+          }
+          return null;
+        }
+
+        final siteToneNames = <String>[];
+        final localToneCounts = <String, int>{};
+        var allLiteralTones = true;
+        for (final s in sites) {
+          if (s.call.pos.isNotEmpty) {
+            allLiteralTones = false;
+            break;
+          }
+          final tArg = readSitePath(s.call, tonePrefix);
+          if (tArg is! Lit || !toneDeclsMap.containsKey(tArg.code)) {
+            allLiteralTones = false;
+            break;
+          }
+          siteToneNames.add(tArg.code);
+          localToneCounts[tArg.code] = (localToneCounts[tArg.code] ?? 0) + 1;
+        }
+        if (!allLiteralTones) continue;
+        // Require every referenced tone constant to belong exclusively to `d`'s call sites.
+        if (localToneCounts.entries.any((e) => (toneUseCounts[e.key] ?? 0) != e.value)) continue;
+
+        // Gather boolean flag paths on `d` that are static bool literals at EVERY call site.
+        final staticBoolFlagPaths = <String>[];
+        final siteFlagVals = <String, List<bool>>{};
+        for (final (pName, pType) in d.params) {
+          if (bundleParam != null && pName == bundleParam) {
+            for (final (fName, fType, _) in d.recordFields[bundleParam]!) {
+              if (fType != 'bool') continue;
+              final full = '$bundleParam.$fName';
+              final vals = <bool>[];
+              var ok = true;
+              for (final s in sites) {
+                final arg = readSitePath(s.call, full);
+                if (arg is Lit && (arg.code == 'true' || arg.code == 'false') && !(s.owner?.subst.containsKey(arg) ?? false)) {
+                  vals.add(arg.code == 'true');
+                } else {
+                  ok = false;
+                  break;
+                }
+              }
+              if (ok) {
+                staticBoolFlagPaths.add(full);
+                siteFlagVals[full] = vals;
+              }
+            }
+          } else if (pType == 'bool') {
+            final vals = <bool>[];
+            var ok = true;
+            for (final s in sites) {
+              final arg = readSitePath(s.call, pName);
+              if (arg is Lit && (arg.code == 'true' || arg.code == 'false') && !(s.owner?.subst.containsKey(arg) ?? false)) {
+                vals.add(arg.code == 'true');
+              } else {
+                ok = false;
+                break;
+              }
+            }
+            if (ok) {
+              staticBoolFlagPaths.add(pName);
+              siteFlagVals[pName] = vals;
+            }
+          }
+        }
+
+        final toneFieldSet = {for (final f in toneFields) f.$1};
+        final toneGuards = <String, Map<String, bool>>{};
+        final visitedToneFields = <String>{};
+        final boolFlagSet = staticBoolFlagPaths.toSet();
+
+        void recordToneUse(String path, Map<String, bool> active) {
+          final prefixDot = '$tonePrefix.';
+          if (!path.startsWith(prefixDot)) return;
+          final fName = path.substring(prefixDot.length);
+          if (!toneFieldSet.contains(fName)) return;
+          visitedToneFields.add(fName);
+          if (!toneGuards.containsKey(fName)) {
+            toneGuards[fName] = Map<String, bool>.from(active);
+          } else {
+            toneGuards[fName]!.removeWhere((k, v) => active[k] != v);
+          }
+        }
+
+        void analyzeTone(X x, Map<String, bool> active) {
+          if (d.subst[x] case final mapped?) {
+            final p = substParamPath(x, d.subst);
+            if (p != null) {
+              recordToneUse(p, active);
+            } else {
+              analyzeTone(mapped, active);
+            }
+            return;
+          }
+          switch (x) {
+            case Ref r:
+              analyzeTone(r.call ?? r.body, active);
+            case Param p:
+              recordToneUse(p.name, active);
+            case Sel s:
+              analyzeTone(s.flag, active);
+              final fp = s.renames.isEmpty ? substParamPath(s.flag, d.subst) : null;
+              if (fp != null && boolFlagSet.contains(fp)) {
+                if (!active.containsKey(fp)) {
+                  analyzeTone(s.on, {...active, fp: true});
+                  analyzeTone(s.off, {...active, fp: false});
+                } else if (active[fp]!) {
+                  analyzeTone(s.on, active);
+                } else {
+                  analyzeTone(s.off, active);
+                }
+              } else {
+                analyzeTone(s.on, active);
+                analyzeTone(s.off, active);
+              }
+            case Call c:
+              for (final p in c.pos) {
+                analyzeTone(p, active);
+              }
+              for (final v in c.named.values) {
+                analyzeTone(v, active);
+              }
+            case ListX l:
+              for (final it in l.items) {
+                analyzeTone(it, active);
+              }
+            case Named nm:
+              analyzeTone(nm.inner, active);
+            case Fn f:
+              analyzeTone(f.body, active);
+            case Then t:
+              analyzeTone(t.target, active);
+            case Pick p:
+              for (final (_, v) in p.runs) {
+                analyzeTone(v, active);
+              }
+            case Cond c:
+              analyzeTone(c.item, active);
+            case ForX f:
+              if (f.data != null) analyzeTone(f.data!, active);
+              analyzeTone(f.body, active);
+            case RecordX r:
+              for (final (_, v) in r.fields) {
+                analyzeTone(v, active);
+              }
+            default:
+          }
+        }
+
+        analyzeTone(d.body, const {});
+
+        // 1. Pair mutually-exclusive same-type tone fields under the same static bool flag.
+        final onBuckets = <(String flag, String type), List<String>>{};
+        final offBuckets = <(String flag, String type), List<String>>{};
+        for (final (fName, fType, _) in toneFields) {
+          if (!visitedToneFields.contains(fName)) continue;
+          final guards = toneGuards[fName];
+          if (guards == null || guards.isEmpty) continue;
+          for (final fp in staticBoolFlagPaths) {
+            if (guards[fp] case final dir?) {
+              (dir ? onBuckets : offBuckets).putIfAbsent((fp, fType), () => []).add(fName);
+              break;
+            }
+          }
+        }
+
+        final pairedOffToOn = <String, ({String onField, String flagPath})>{};
+        final pairedOnInfo = <String, ({String offField, String flagPath})>{};
+        for (final entry in onBuckets.entries) {
+          final offList = offBuckets[entry.key];
+          if (offList == null || offList.isEmpty) continue;
+          final onList = entry.value;
+          final nPairs = math.min(onList.length, offList.length);
+          for (var k = 0; k < nPairs; k++) {
+            pairedOffToOn[offList[k]] = (onField: onList[k], flagPath: entry.key.$1);
+            pairedOnInfo[onList[k]] = (offField: offList[k], flagPath: entry.key.$1);
+          }
+        }
+
+        // Compute per-site resolved values for every surviving tone field.
+        final siteFieldMaps = <Map<String, X>>[];
+        for (var si = 0; si < sites.length; si++) {
+          final rec = toneDeclsMap[siteToneNames[si]]!;
+          final orig = {for (final (k, v) in rec.fields) k: v};
+          final next = <String, X>{};
+          for (final (fName, _, _) in toneFields) {
+            if (pairedOffToOn.containsKey(fName)) continue;
+            if (pairedOnInfo[fName] case final info?) {
+              final flagVal = siteFlagVals[info.flagPath]![si];
+              next[fName] = flagVal ? orig[fName]! : orig[info.offField]!;
+            } else {
+              next[fName] = orig[fName]!;
+            }
+          }
+          siteFieldMaps.add(next);
+        }
+
+        // 2. Collapse any remaining tone fields with identical type + identical values across all sites.
+        final dupToKeep = <String, String>{};
+        final seriesByKey = <String, String>{};
+        for (final (fName, fType, _) in toneFields) {
+          if (pairedOffToOn.containsKey(fName)) continue;
+          final sk = '$fType::${[for (final fm in siteFieldMaps) _exprKey(fm[fName]!)].join('|||')}';
+          if (seriesByKey[sk] case final keep?) {
+            dupToKeep[fName] = keep;
+          } else {
+            seriesByKey[sk] = fName;
+          }
+        }
+
+        if (pairedOffToOn.isEmpty && dupToKeep.isEmpty) continue;
+
+        final fieldRemap = <String, String>{
+          for (final e in pairedOffToOn.entries) e.key: dupToKeep[e.value.onField] ?? e.value.onField,
+          for (final e in dupToKeep.entries) e.key: e.value,
+        };
+        final keptFields = <(String, String, String)>[
+          for (final f in toneFields)
+            if (!fieldRemap.containsKey(f.$1)) f,
+        ];
+        if (keptFields.isEmpty) continue;
+
+        // Update `d.subst` and `d.body` tone field references.
+        final prefixDot = '$tonePrefix.';
+        final nextSubst = Map<X, X>.identity();
+        for (final e in d.subst.entries) {
+          final v = e.value;
+          if (v is Param && v.name.startsWith(prefixDot)) {
+            final fn = v.name.substring(prefixDot.length);
+            final keep = fieldRemap[fn];
+            nextSubst[e.key] = keep != null ? Param('$prefixDot$keep') : v;
+          } else {
+            nextSubst[e.key] = v;
+          }
+        }
+        d.subst
+          ..clear()
+          ..addAll(nextSubst);
+        d.body = rewriteExpr(d.body, (node) {
+          if (node is Param && node.name.startsWith(prefixDot)) {
+            final fn = node.name.substring(prefixDot.length);
+            if (fieldRemap[fn] case final keep?) return Param('$prefixDot$keep');
+          }
+          return node;
+        });
+
+        // Re-intern deduplicated tone records, reusing existing tone names for `d`.
+        final existingNamesInOrder = <String>[];
+        for (final (nm, _) in _toneDecls) {
+          if (localToneCounts.containsKey(nm)) existingNamesInOrder.add(nm);
+        }
+        var nextNameIdx = 0;
+        final keyToToneName = <String, String>{};
+        final siteNewToneName = <String>[];
+        for (var si = 0; si < sites.length; si++) {
+          final fm = siteFieldMaps[si];
+          final rec = RecordX([for (final (fn, _, _) in keptFields) (fn, fm[fn]!)]);
+          final rk = [for (final (_, v) in rec.fields) _exprKey(v)].join('|||');
+          var tn = keyToToneName[rk];
+          if (tn == null) {
+            tn = existingNamesInOrder[nextNameIdx++];
+            updatedToneDecls[tn] = rec;
+            keyToToneName[rk] = tn;
+          }
+          siteNewToneName.add(tn);
+        }
+        for (var k = nextNameIdx; k < existingNamesInOrder.length; k++) {
+          removedToneNames.add(existingNamesInOrder[k]);
+        }
+
+        // Update `d.recordFields` and `d.params`.
+        final newToneType = '({${keptFields.map((f) => '${f.$2} ${f.$1}').join(', ')}})';
+        d.recordFields[toneParam] = keptFields;
+        if (bundleParam != null) {
+          final nextBundleFields = <(String, String, String)>[
+            for (final f in d.recordFields[bundleParam]!)
+              if (f.$1 == toneParam) (f.$1, newToneType, f.$3) else f,
+          ];
+          d.recordFields[bundleParam] = nextBundleFields;
+          final newBundleType = '({${nextBundleFields.map((f) => '${f.$2} ${f.$1}').join(', ')}})';
+          for (var pi = 0; pi < d.params.length; pi++) {
+            if (d.params[pi].$1 == bundleParam) d.params[pi] = (bundleParam, newBundleType);
+          }
+        } else {
+          for (var pi = 0; pi < d.params.length; pi++) {
+            if (d.params[pi].$1 == toneParam) d.params[pi] = (toneParam, newToneType);
+          }
+        }
+
+        // Update call sites with new deduplicated tone constant names.
+        final callToNewTone = Map<Call, String>.identity();
+        for (var si = 0; si < sites.length; si++) {
+          callToNewTone[sites[si].call] = siteNewToneName[si];
+        }
+        final rewrittenToneCalls = Set<Call>.identity();
+        final bp = bundleParam;
+        final tp = toneParam;
+        Call rewriteToneCall(Call c) {
+          if (rewrittenToneCalls.contains(c)) return c;
+          final tn = callToNewTone[c];
+          if (tn == null) return c;
+          final nextNamed = Map<String, X>.from(c.named);
+          if (bp != null && nextNamed[bp] is RecordX) {
+            final rx = nextNamed[bp]! as RecordX;
+            nextNamed[bp] = RecordX([
+              for (final (fk, fv) in rx.fields) (fk, fk == tp ? Lit(tn, k: true) : fv),
+            ]);
+          } else {
+            nextNamed[tp] = Lit(tn, k: true);
+          }
+          final next = Call(c.name, pos: c.pos, named: nextNamed, ctorConst: c.ctorConst, hostCall: c.hostCall)
+            ..why = c.why
+            ..sourceNode = c.sourceNode;
+          rewrittenToneCalls.add(next);
+          return next;
+        }
+
+        if (_tree != null) {
+          _tree = rewriteExpr(_tree!, (n) => n is Call && callToNewTone.containsKey(n) ? rewriteToneCall(n) : n);
+        }
+        for (final o in _defs) {
+          o.body = rewriteExpr(o.body, (n) => n is Call && callToNewTone.containsKey(n) ? rewriteToneCall(n) : n);
+        }
+        for (final r in _refs) {
+          if (r.call != null && callToNewTone.containsKey(r.call) && !rewrittenToneCalls.contains(r.call)) {
+            r.call = rewriteToneCall(r.call!);
+          }
+        }
+      }
+
+      if (updatedToneDecls.isNotEmpty || removedToneNames.isNotEmpty) {
+        final nextTones = <(String, RecordX)>[
+          for (final (nm, rec) in _toneDecls)
+            if (!removedToneNames.contains(nm)) (nm, updatedToneDecls[nm] ?? rec),
+        ];
+        _toneDecls
+          ..clear()
+          ..addAll(nextTones);
+      }
+    }
+  }
+
   /// A StateOwner whose content reads its states in the same build method
   /// builds it with its own context, under it.
   void _ownerBuilders() {
@@ -15928,6 +17248,8 @@ class Emitter {
           leaf(l, c, 'Color', 'color');
         } else if (c.startsWith("'") && (ctx == 'Text' || ctx == 'TextSpan.text' || ctx == 'InlineText')) {
           leaf(l, c, 'String', 'text');
+        } else if (c.startsWith("'") && (ctx == 'HtmlTextInput.initialValue' || ctx == 'HtmlTextInput.placeholder')) {
+          leaf(l, c, 'String', ctx == 'HtmlTextInput.placeholder' ? 'placeholder' : 'initialValue');
         } else if (c.startsWith("'") && ctx == 'IconSlot') {
           leaf(l, c, 'String', 'icon');
         } else if (CrossScreenFactorer._iconDataRx.hasMatch(c)) {
@@ -16056,6 +17378,18 @@ class Emitter {
       case Call c:
         final pushed = c.sourceNode is Node;
         if (pushed) _walkIn.add(c.sourceNode! as Node);
+        final def = _walkDefsByName?[c.name];
+        const defScalarTypes = {'String', 'Color', 'TextStyle', 'bool', 'double', 'int', 'Size', 'IconData', 'EdgeInsets'};
+        void walkDefArg(X val, String pType, String role) {
+          final baseType = pType.endsWith('?') ? pType.substring(0, pType.length - 1) : pType;
+          final isLeafVal = val is Lit || val is Tok || (val is Call && val.k && (baseType == 'Color' || baseType == 'TextStyle' || baseType == 'EdgeInsets' || baseType == 'Size'));
+          if (defScalarTypes.contains(baseType) && isLeafVal && !(val is Lit && val.code == 'null')) {
+            leaf(val, _exprKey(val), pType, role);
+          } else {
+            _walk(val, sig, leaves, '${c.name}.$role', names);
+          }
+        }
+
         sig
           ..write(c.name)
           ..write('(');
@@ -16063,11 +17397,34 @@ class Emitter {
           _walk(p, sig, leaves, c.name, names);
           sig.write(',');
         }
+        final defParamTypes = def == null ? null : {for (final p in def.params) p.$1: p.$2};
         for (final e in c.named.entries) {
           sig
             ..write(e.key)
             ..write(':');
-          _walk(e.value, sig, leaves, '${c.name}.${e.key}', names);
+          if (def != null && defParamTypes != null && defParamTypes.containsKey(e.key)) {
+            if (def.recordFields[e.key] case final fields? when e.value is RecordX) {
+              final rx = e.value as RecordX;
+              final fieldTypeMap = {for (final f in fields) f.$1: (f.$2, f.$3)};
+              sig.write('Rec(');
+              for (final (fk, fv) in rx.fields) {
+                sig
+                  ..write(fk)
+                  ..write(':');
+                if (fieldTypeMap[fk] case (final ft, final fr)?) {
+                  walkDefArg(fv, ft, fr);
+                } else {
+                  _walk(fv, sig, leaves, '${c.name}.${e.key}.$fk', names);
+                }
+                sig.write(',');
+              }
+              sig.write(')');
+            } else {
+              walkDefArg(e.value, defParamTypes[e.key]!, def.roles[e.key] ?? e.key);
+            }
+          } else {
+            _walk(e.value, sig, leaves, '${c.name}.${e.key}', names);
+          }
           sig.write(',');
         }
         sig.write(')');
@@ -16085,6 +17442,13 @@ class Emitter {
         names?.add((nm, nm.name));
         _walk(nm.inner, sig, leaves, ctx, names);
       case Ref r:
+        if (_walkDefsByName != null && r.call != null) {
+          final n = _refNode[r];
+          if (n != null) _walkIn.add(n);
+          _walk(r.call!, sig, leaves, ctx, names);
+          if (n != null) _walkIn.removeLast();
+          return;
+        }
         sig.write('R(');
         if (r.name != null) names?.add((r, r.name!));
         final n = _refNode[r];
@@ -18255,7 +19619,8 @@ class _FocusStateState extends State<_FocusState> {
       final sharedSameScopeDefs = <String>{};
       final usedInRoot = <String>{};
       final singleCall = <String, Call>{};
-      void countUses(X root, {bool inRoot = false}) {
+      final singleCallOwner = <String, _Def?>{};
+      void countUses(X root, {bool inRoot = false, _Def? owner}) {
         // Track `(node, enclosingFn)` so a shared `Ref` rendered in two
         // DIFFERENT `Fn` scopes (e.g. one inside a `LayoutBuilder` and one
         // outside) is counted as 2 uses (never inlined + duplicated!), while a
@@ -18281,7 +19646,10 @@ class _FocusStateState extends State<_FocusState> {
             case Call c:
               if (defNameSet.contains(c.name)) {
                 useCount[c.name] = (useCount[c.name] ?? 0) + (inLoop ? 2 : 1);
-                if (useCount[c.name] == 1) singleCall[c.name] = c;
+                if (useCount[c.name] == 1) {
+                  singleCall[c.name] = c;
+                  singleCallOwner[c.name] = owner;
+                }
                 if (inRoot) usedInRoot.add(c.name);
               }
               for (final p in c.pos) {
@@ -18322,28 +19690,52 @@ class _FocusStateState extends State<_FocusState> {
 
       countUses(_tree!, inRoot: true);
       for (final d in _defs) {
-        countUses(d.body);
+        countUses(d.body, owner: d);
       }
       for (final ad in _animWidgetDefs) {
         if (!ad.usesBuilder) countUses(ad.builderBody);
       }
 
+      X? resolveParamPath(String path, Call call) {
+        final parts = path.split('.');
+        var cur = call.named[parts.first];
+        if (cur == null) return null;
+        for (var idx = 1; idx < parts.length; idx++) {
+          if (cur is! RecordX) return null;
+          X? next;
+          for (final (k, v) in cur.fields) {
+            if (k == parts[idx]) {
+              next = v;
+              break;
+            }
+          }
+          if (next == null) return null;
+          cur = next;
+        }
+        return cur;
+      }
+
       final toInline = <String, _Def>{};
       for (final d in _defs) {
         if (d.isStateful || d.owners.isNotEmpty || d.silent.isNotEmpty) continue;
+        if (options.sourceShapeOnly && d.recordFields.isNotEmpty && d.sources.any(_hasSourceName)) continue;
         if (d.params.any((p) => p.$2 == 'bool')) continue;
         if (useCount[d.name] != 1) continue;
         final callSite = singleCall[d.name];
         if (callSite == null) continue;
         if (d.params.isNotEmpty) {
-          if (callSite.pos.isNotEmpty || !d.params.every((p) => callSite.named.containsKey(p.$1))) continue;
+          if (callSite.pos.isNotEmpty ||
+              !d.params.every((p) => p.$2.endsWith('?') || callSite.named.containsKey(p.$1))) {
+            continue;
+          }
         }
         final paramNames = {for (final p in d.params) p.$1};
         final paramRx = paramNames.isEmpty
             ? null
             : RegExp('\\b(?:${paramNames.map(RegExp.escape).join('|')})\\b');
         final substParamUseCount = <String, int>{};
-        final maxWidgets = d.doc == null ? 24 : 18;
+        final isRecordForward = d.recordFields.isNotEmpty && singleCallOwner[d.name] != null;
+        final maxWidgets = isRecordForward ? 36 : (d.doc == null ? 24 : 18);
         var widgetCalls = 0;
         var ok = true;
         var usesStateScope = false;
@@ -18352,13 +19744,24 @@ class _FocusStateState extends State<_FocusState> {
           if (!ok) return;
           if (d.subst.containsKey(x)) {
             final sub = d.subst[x]!;
-            if (sub is Param && sub.name.contains('.')) {
+            final String? pPath;
+            final bool nonNullBang;
+            if (sub is Param) {
+              pPath = sub.name;
+              nonNullBang = false;
+            } else if (sub is Then && sub.suffix == '!' && sub.target is Param) {
+              pPath = (sub.target as Param).name;
+              nonNullBang = true;
+            } else {
               ok = false;
               return;
             }
-            if (sub is Param && paramNames.contains(sub.name)) {
-              substParamUseCount[sub.name] = (substParamUseCount[sub.name] ?? 0) + 1;
+            final resolved = resolveParamPath(pPath, callSite);
+            if (resolved == null || (nonNullBang && resolved is Lit && resolved.code == 'null')) {
+              ok = false;
+              return;
             }
+            substParamUseCount[pPath] = (substParamUseCount[pPath] ?? 0) + 1;
             return;
           }
           if (!seen.add(x)) return;
@@ -18423,10 +19826,13 @@ class _FocusStateState extends State<_FocusState> {
         }
 
         inspect(d.body);
-        if (ok && d.params.isNotEmpty) {
-          for (final (pName, _) in d.params) {
-            final arg = callSite.named[pName]!;
-            if ((substParamUseCount[pName] ?? 0) > 1 && arg is! Lit && arg is! Param) {
+        if (ok && substParamUseCount.isNotEmpty) {
+          final ownerSubst = singleCallOwner[d.name]?.subst;
+          for (final entry in substParamUseCount.entries) {
+            if (entry.value <= 1) continue;
+            final arg = resolveParamPath(entry.key, callSite);
+            if (arg == null ||
+                (arg is! Lit && arg is! Param && !(ownerSubst != null && ownerSubst.containsKey(arg)))) {
               ok = false;
               break;
             }
@@ -18442,8 +19848,14 @@ class _FocusStateState extends State<_FocusState> {
         X sub(X x) {
           if (target.subst.containsKey(x)) {
             final mapped = target.subst[x]!;
-            if (mapped is Param && call.named.containsKey(mapped.name)) {
-              return call.named[mapped.name]!;
+            final String? pPath = mapped is Param
+                ? mapped.name
+                : (mapped is Then && mapped.suffix == '!' && mapped.target is Param
+                      ? (mapped.target as Param).name
+                      : null);
+            if (pPath != null) {
+              final resolved = resolveParamPath(pPath, call);
+              if (resolved != null) return resolved;
             }
             return mapped;
           }
@@ -18722,8 +20134,10 @@ class _FocusStateState extends State<_FocusState> {
                     ..why = cur.why ?? peeled.why;
                 }
               }
-              // 2b) Collapse redundant nested IntrinsicWidth/IntrinsicHeight wrappers
-              // and redundant IntrinsicWidth around naturally content-wide Text.
+              // 2b) Collapse redundant nested IntrinsicWidth/IntrinsicHeight wrappers,
+              // redundant IntrinsicWidth around naturally content-wide Text, and
+              // redundant IntrinsicWidth/IntrinsicHeight around fixed finite-size
+              // SvgPicture.string (directly or through pure RenderProxyBox wrappers).
               if ((cur.name == 'IntrinsicWidth' || cur.name == 'IntrinsicHeight') &&
                   cur.pos.isEmpty &&
                   cur.named['key'] == null &&
@@ -18734,6 +20148,9 @@ class _FocusStateState extends State<_FocusState> {
                   return peeled;
                 }
                 if (cur.name == 'IntrinsicWidth' && (peeled.name == 'Text' || peeled.name == 'Text.rich')) {
+                  return peeled;
+                }
+                if (_isFixedSizeSvgThroughProxy(peeled)) {
                   return peeled;
                 }
               }
@@ -18855,6 +20272,65 @@ class _FocusStateState extends State<_FocusState> {
                   }
                 }
               }
+              // 2f) Normalize `Padding(padding: Sel(f, p, zero), child: Sel(f, a, SizedBox(height: H, child: b)))`
+              // into `Container(height: Sel(f, null, H), padding: Sel(f, p, zero), child: Sel(f, a, b))`
+              // so `<details open>` matches `<details>` identically.
+              if (cur.name == 'Padding' &&
+                  cur.pos.isEmpty &&
+                  cur.named['key'] == null &&
+                  cur.named['padding'] is Sel &&
+                  peeled is Sel) {
+                final pSel = cur.named['padding']! as Sel;
+                final cSel = peeled;
+                if (pSel.renames.isEmpty &&
+                    cSel.renames.isEmpty &&
+                    pSel.flag.render(false) == cSel.flag.render(false)) {
+                  bool isZeroInsets(X v) => v is Lit && v.code == 'EdgeInsets.zero';
+                  (X height, X inner)? heightOnlyBox(X v) {
+                    var n = v;
+                    while (n is Ref && n.call == null) {
+                      n = n.body;
+                    }
+                    if (n is Call &&
+                        n.name == 'SizedBox' &&
+                        n.pos.isEmpty &&
+                        n.named['key'] == null &&
+                        n.named['width'] == null &&
+                        n.named['height'] != null &&
+                        n.named['child'] != null &&
+                        n.named.keys.every((k) => k == 'height' || k == 'child')) {
+                      return (n.named['height']!, n.named['child']!);
+                    }
+                    return null;
+                  }
+
+                  if (isZeroInsets(pSel.off)) {
+                    if (heightOnlyBox(cSel.off) case (final hOff, final innerOff)?) {
+                      cur = Call(
+                        'Container',
+                        named: {
+                          'height': Sel('', pSel.flag, const Lit('null'), hOff),
+                          'padding': pSel,
+                          'child': Sel('', cSel.flag, cSel.on, innerOff),
+                        },
+                        ctorConst: false,
+                      )..why = cur.why;
+                    }
+                  } else if (isZeroInsets(pSel.on)) {
+                    if (heightOnlyBox(cSel.on) case (final hOn, final innerOn)?) {
+                      cur = Call(
+                        'Container',
+                        named: {
+                          'height': Sel('', pSel.flag, hOn, const Lit('null')),
+                          'padding': pSel,
+                          'child': Sel('', cSel.flag, innerOn, cSel.off),
+                        },
+                        ctorConst: false,
+                      )..why = cur.why;
+                    }
+                  }
+                }
+              }
               // 3) Bottom-up Container fusion.
               for (var step = 0; step < 3; step++) {
                 final next = _fuseContainer(cur, peelInlineRefs: true);
@@ -18963,6 +20439,21 @@ class _FocusStateState extends State<_FocusState> {
                 if (fCode == 'true') return non;
                 if (fCode == 'false') return noff;
                 if (non.render(false) == noff.render(false)) return noff;
+                if (nf is Param || nf is Lit) {
+                  final negM = RegExp(
+                    r"^([A-Za-z_][A-Za-z0-9_.]*(?:\.of\(context\))?[A-Za-z0-9_.]*)\s*!=\s*(-?\d+|'[^']*'|[A-Za-z_][A-Za-z0-9_.]*)$",
+                  ).firstMatch(fCode.trim());
+                  if (negM != null) {
+                    return Sel(
+                      s.attr,
+                      Param('${negM[1]!} == ${negM[2]!}'),
+                      noff,
+                      non,
+                      renames: s.renames,
+                      otherOn: s.otherOn,
+                    );
+                  }
+                }
               }
               return identical(nf, s.flag) && identical(non, s.on) && identical(noff, s.off)
                   ? s
@@ -18994,6 +20485,67 @@ class _FocusStateState extends State<_FocusState> {
                 final nv = walk(e.value);
                 if (!identical(nv, e.value)) diff = true;
                 named[e.key] = nv;
+              }
+              if (c.name == 'Stack' && named['children'] is ListX && !subst.containsKey(named['children'])) {
+                final kids = (named['children']! as ListX).items;
+                bool isDeadShrink(X item) {
+                  if (subst.containsKey(item)) return false;
+                  var cur = item;
+                  if (cur is Cond) cur = cur.item;
+                  while (cur is Ref && cur.call == null) {
+                    cur = cur.body;
+                  }
+                  return cur is Call && cur.name == 'SizedBox.shrink' && cur.pos.isEmpty && cur.named.isEmpty;
+                }
+
+                bool isUnconditionalNonPositioned(X item) {
+                  if (item is Cond || item is ForX || item is Pick || item is Sel) return false;
+                  var cur = item;
+                  while ((cur is Ref && cur.call == null) || cur is Named) {
+                    cur = cur is Ref ? cur.body : (cur as Named).inner;
+                  }
+                  if (cur is Ref && cur.call != null) return false;
+                  if (cur is Call &&
+                      (cur.name == 'Positioned' ||
+                          cur.name == 'Positioned.fill' ||
+                          cur.name == 'Positioned.directional' ||
+                          cur.name == 'Positioned.fromRect' ||
+                          cur.name == 'Positioned.fromRelativeRect')) {
+                    return false;
+                  }
+                  if (cur is Call && cur.name == 'SizedBox.shrink' && cur.pos.isEmpty && cur.named.isEmpty) return false;
+                  return true;
+                }
+
+                var activeKids = kids;
+                if (activeKids.length >= 2 && isDeadShrink(activeKids.last)) {
+                  var trimEnd = activeKids.length;
+                  while (trimEnd > 0 && isDeadShrink(activeKids[trimEnd - 1])) {
+                    trimEnd--;
+                  }
+                  final hasBaseFlow = [
+                    for (var idx = 0; idx < trimEnd; idx++) activeKids[idx],
+                  ].any(isUnconditionalNonPositioned);
+                  if (hasBaseFlow && trimEnd < activeKids.length) {
+                    activeKids = activeKids.sublist(0, trimEnd);
+                    named['children'] = ListX(activeKids);
+                    diff = true;
+                  }
+                }
+                if (activeKids.length == 1 &&
+                    !subst.containsKey(activeKids.single) &&
+                    isUnconditionalNonPositioned(activeKids.single) &&
+                    c.pos.isEmpty &&
+                    named['key'] == null &&
+                    named['alignment'] == null &&
+                    named['textDirection'] == null &&
+                    (named['clipBehavior'] == null ||
+                        (named['clipBehavior'] is Lit &&
+                            const {'.none', 'Clip.none'}.contains((named['clipBehavior']! as Lit).code))) &&
+                    named['fit'] is Lit &&
+                    const {'.passthrough', 'StackFit.passthrough'}.contains((named['fit']! as Lit).code)) {
+                  return activeKids.single;
+                }
               }
               return diff
                   ? (Call(c.name, pos: pos, named: named, ctorConst: c.ctorConst)
@@ -19327,13 +20879,449 @@ class _FocusStateState extends State<_FocusState> {
     }
   }
 
+  /// Unifies 0-param post-state `_Def` widgets whose lowered bodies became
+  /// structurally identical after pure-states lowering and `!=` -> `==` /
+  /// `<details open>` normalization (e.g. initially-checked radio cards or
+  /// initially-open `<details>` panels).
+  void _unifyPostStateDefs() {
+    if (_defs.length < 2 || _tree == null) return;
+    final scopePfx = _screenScopeClass == null ? null : '${_screenScopeClass!}.of(context).';
+
+    X unwrap(X x) {
+      var cur = x;
+      while (cur is Ref) {
+        cur = cur.call ?? cur.body;
+      }
+      return cur;
+    }
+
+    // Track defs called in root `_tree`, inside `ForX.data`, inside a `Fn`
+    // shadowing `context`, or with non-empty call args (unsafe to rewrite).
+    final unsafeScopeCall = <String>{};
+    final hasNonEmptyCallArgs = <String>{};
+    void scanCalls(X x, Set<X> seen, {required bool canReadScope}) {
+      if (!seen.add(x)) return;
+      switch (x) {
+        case Ref r:
+          scanCalls(r.call ?? r.body, seen, canReadScope: canReadScope);
+        case Sel s:
+          scanCalls(s.flag, seen, canReadScope: canReadScope);
+          scanCalls(s.on, seen, canReadScope: canReadScope);
+          scanCalls(s.off, seen, canReadScope: canReadScope);
+        case Call c:
+          if (!canReadScope) unsafeScopeCall.add(c.name);
+          if (c.pos.isNotEmpty || c.named.isNotEmpty) hasNonEmptyCallArgs.add(c.name);
+          for (final p in c.pos) {
+            scanCalls(p, seen, canReadScope: canReadScope);
+          }
+          for (final v in c.named.values) {
+            scanCalls(v, seen, canReadScope: canReadScope);
+          }
+        case ListX l:
+          for (final it in l.items) {
+            scanCalls(it, seen, canReadScope: canReadScope);
+          }
+        case Named nm:
+          scanCalls(nm.inner, seen, canReadScope: canReadScope);
+        case Fn f:
+          final shadowsCtx = RegExp(r'\bcontext\b').hasMatch(f.params);
+          scanCalls(f.body, seen, canReadScope: canReadScope && !shadowsCtx);
+        case Then t:
+          scanCalls(t.target, seen, canReadScope: canReadScope);
+        case Pick p:
+          for (final (_, v) in p.runs) {
+            scanCalls(v, seen, canReadScope: canReadScope);
+          }
+        case Cond c:
+          scanCalls(c.item, seen, canReadScope: canReadScope);
+        case ForX f:
+          if (f.data != null) scanCalls(f.data!, seen, canReadScope: false);
+          scanCalls(f.body, seen, canReadScope: canReadScope);
+        case RecordX r:
+          for (final (_, v) in r.fields) {
+            scanCalls(v, seen, canReadScope: canReadScope);
+          }
+        default:
+      }
+    }
+
+    scanCalls(_tree!, Set<X>.identity(), canReadScope: false);
+    for (final d in _defs) {
+      scanCalls(d.body, Set<X>.identity(), canReadScope: true);
+    }
+
+    final removed = <String>{};
+    final intSlotRx = RegExp(r'^(.+\.value\s*(?:==|=)\s*)(-?\d+)((?:;\s*\}?)?)$', dotAll: true);
+
+    for (var i = 0; i < _defs.length; i++) {
+      final d1 = _defs[i];
+      if (removed.contains(d1.name)) continue;
+      if (d1.params.isNotEmpty ||
+          d1.owners.isNotEmpty ||
+          d1.subst.isNotEmpty ||
+          d1.silent.isNotEmpty ||
+          d1.localStates.isNotEmpty ||
+          d1.localGroups.isNotEmpty ||
+          d1.localDisclosures.length > 1 ||
+          hasNonEmptyCallArgs.contains(d1.name)) {
+        continue;
+      }
+      final isDisc = d1.localDisclosures.length == 1;
+      final group = <_Def>[d1];
+      for (var j = i + 1; j < _defs.length; j++) {
+        final d2 = _defs[j];
+        if (removed.contains(d2.name)) continue;
+        if (d2.params.isNotEmpty ||
+            d2.owners.isNotEmpty ||
+            d2.subst.isNotEmpty ||
+            d2.silent.isNotEmpty ||
+            d2.localStates.isNotEmpty ||
+            d2.localGroups.isNotEmpty ||
+            d2.localDisclosures.length != d1.localDisclosures.length ||
+            hasNonEmptyCallArgs.contains(d2.name)) {
+          continue;
+        }
+        if (isDisc && d2.localDisclosures.single.fieldName != d1.localDisclosures.single.fieldName) continue;
+        group.add(d2);
+      }
+      if (group.length < 2) continue;
+
+      // Pairwise exact structural diff against `d1` (requiring >= 8 widgets so
+      // we only unify substantial widgets like radio cards / disclosure rows).
+      if (_widgets(d1.body) < 8) continue;
+
+      final reserved = <String>{
+        ..._reservedParams,
+        ..._lexicalBinders(d1.body),
+        'state',
+        'width',
+        'colors',
+        'theme',
+        'widget',
+        'context',
+        if (isDisc) d1.localDisclosures.single.fieldName,
+      };
+      var didUnify = false;
+
+      for (final d2 in group.skip(1)) {
+        final usedNames = Set<String>.from(reserved);
+        final seriesMap = <String, ({String name, String type, X v1, X v2})>{};
+        final paramList = <({String name, String type, X v1, X v2})>[];
+        var ok = true;
+
+        String? claimParam(String base) {
+          var cand = base;
+          if (!RegExp(r'^[a-z][A-Za-z0-9_]*$').hasMatch(cand) || usedNames.contains(cand) || tokens.isTaken(cand)) {
+            cand = '';
+            for (var s = 1; s <= 26; s++) {
+              final c = '$base${_alphaSuffix(s)}';
+              if (RegExp(r'^[a-z][A-Za-z0-9_]*$').hasMatch(c) && !usedNames.contains(c) && !tokens.isTaken(c)) {
+                cand = c;
+                break;
+              }
+            }
+          }
+          if (cand.isEmpty) return null;
+          usedNames.add(cand);
+          return cand;
+        }
+
+        String? getOrAddParam(String type, String baseRole, X v1, X v2) {
+          final key = '$type|${_exprKey(v1)}|${_exprKey(v2)}';
+          if (seriesMap[key] case final hit?) return hit.name;
+          if (paramList.length >= _maxExtractedParams - (isDisc ? 1 : 0)) {
+            ok = false;
+            return null;
+          }
+          final pName = claimParam(baseRole);
+          if (pName == null) {
+            ok = false;
+            return null;
+          }
+          final rec = (name: pName, type: type, v1: v1, v2: v2);
+          seriesMap[key] = rec;
+          paramList.add(rec);
+          return pName;
+        }
+
+        String? diffCodeExpr(String s1, String s2) {
+          if (s1 == s2) return s1;
+          // 1) Integer index in `...Index.value = k` or `...Index.value == k`.
+          final m1 = intSlotRx.firstMatch(s1.trim());
+          final m2 = intSlotRx.firstMatch(s2.trim());
+          if (m1 != null && m2 != null && m1[1] == m2[1] && m1[3] == m2[3] && m1[2] != m2[2]) {
+            final p = getOrAddParam('int', 'index', Lit(m1[2]!), Lit(m2[2]!));
+            if (p == null) return null;
+            final ref = isDisc ? 'widget.$p' : p;
+            return '${m1[1]!}$ref${m1[3]!}';
+          }
+          // 2) `ValueNotifier<bool>` controller field difference (only when
+          //    every call site of both defs is safely beneath `_StateScope`).
+          if (scopePfx != null &&
+              !unsafeScopeCall.contains(d1.name) &&
+              !unsafeScopeCall.contains(d2.name) &&
+              s1.contains(scopePfx) &&
+              s2.contains(scopePfx)) {
+            final fieldRx = RegExp('${RegExp.escape(scopePfx)}([A-Za-z_][A-Za-z0-9_]*)\\b');
+            final ms1 = fieldRx.allMatches(s1).toList();
+            final ms2 = fieldRx.allMatches(s2).toList();
+            if (ms1.length == 1 && ms2.length == 1) {
+              final f1 = ms1.single[1]!;
+              final f2 = ms2.single[1]!;
+              if (f1 != f2 &&
+                  _controllerBoolNotifierFields.contains(f1) &&
+                  _controllerBoolNotifierFields.contains(f2)) {
+                final before1 = s1.substring(0, ms1.single.start);
+                final after1 = s1.substring(ms1.single.end);
+                final before2 = s2.substring(0, ms2.single.start);
+                final after2 = s2.substring(ms2.single.end);
+                if (before1 == before2 && after1 == after2) {
+                  final p = getOrAddParam(
+                    'ValueNotifier<bool>',
+                    'focusVisible',
+                    Lit('$scopePfx$f1', k: false),
+                    Lit('$scopePfx$f2', k: false),
+                  );
+                  if (p == null) return null;
+                  final ref = isDisc ? 'widget.$p' : p;
+                  return '$before1$ref$after1';
+                }
+              }
+            }
+          }
+          return null;
+        }
+
+        X? au(X rawA, X rawB, String roleHint) {
+          if (!ok) return null;
+          final a = unwrap(rawA), b = unwrap(rawB);
+          if (_exprKey(a) == _exprKey(b)) return a;
+          switch ((a, b)) {
+            case (Lit l1, Lit l2):
+              if (l1.stringValue != null && l2.stringValue != null) {
+                final p = getOrAddParam('String', roleHint, l1, l2);
+                if (p == null) return null;
+                return Param(isDisc ? 'widget.$p' : p);
+              }
+              final codeDiff = diffCodeExpr(l1.code, l2.code);
+              if (codeDiff != null) return Lit(codeDiff, k: false);
+              ok = false;
+              return null;
+            case (Param p1, Param p2):
+              final codeDiff = diffCodeExpr(p1.name, p2.name);
+              if (codeDiff != null) return Param(codeDiff);
+              ok = false;
+              return null;
+            case (Sel s1, Sel s2) when s1.renames.isEmpty && s2.renames.isEmpty:
+              final nf = au(s1.flag, s2.flag, 'flag');
+              final no = au(s1.on, s2.on, roleHint);
+              final noff = au(s1.off, s2.off, roleHint);
+              if (!ok || nf == null || no == null || noff == null) return null;
+              return Sel(s1.attr, nf, no, noff);
+            case (Call c1, Call c2)
+                when c1.name == c2.name &&
+                    c1.ctorConst == c2.ctorConst &&
+                    c1.hostCall == c2.hostCall &&
+                    c1.pos.length == c2.pos.length &&
+                    c1.named.length == c2.named.length &&
+                    c1.named.keys.every(c2.named.containsKey):
+              final pos = <X>[];
+              for (var k = 0; k < c1.pos.length; k++) {
+                final m = au(c1.pos[k], c2.pos[k], c1.name == 'Text' ? 'text' : roleHint);
+                if (!ok || m == null) return null;
+                pos.add(m);
+              }
+              final named = <String, X>{};
+              for (final k in c1.named.keys) {
+                final m = au(c1.named[k]!, c2.named[k]!, _RepeatLoops._isLegalRecordField(k) ? k : roleHint);
+                if (!ok || m == null) return null;
+                named[k] = m;
+              }
+              return Call(c1.name, pos: pos, named: named, ctorConst: c1.ctorConst, hostCall: c1.hostCall)
+                ..why = c1.why
+                ..sourceNode = c1.sourceNode;
+            case (TypedListX l1, TypedListX l2)
+                when l1.elementType == l2.elementType && l1.items.length == l2.items.length:
+              final items = <X>[];
+              for (var k = 0; k < l1.items.length; k++) {
+                final m = au(l1.items[k], l2.items[k], roleHint);
+                if (!ok || m == null) return null;
+                items.add(m);
+              }
+              return TypedListX(l1.elementType, items);
+            case (ListX l1, ListX l2)
+                when l1 is! MapX &&
+                    l2 is! MapX &&
+                    l1 is! TypedListX &&
+                    l2 is! TypedListX &&
+                    l1.items.length == l2.items.length:
+              final items = <X>[];
+              for (var k = 0; k < l1.items.length; k++) {
+                final m = au(l1.items[k], l2.items[k], roleHint);
+                if (!ok || m == null) return null;
+                items.add(m);
+              }
+              return ListX(items);
+            case (Named n1, Named n2) when n1.name == n2.name:
+              final m = au(n1.inner, n2.inner, roleHint);
+              return m == null ? null : Named(n1.name, m);
+            case (Fn f1, Fn f2) when f1.params == f2.params:
+              final m = au(f1.body, f2.body, roleHint);
+              return m == null ? null : Fn(f1.params, m);
+            case (Then t1, Then t2) when t1.suffix == t2.suffix:
+              final m = au(t1.target, t2.target, roleHint);
+              return m == null ? null : Then(m, t1.suffix);
+            case (Cond c1, Cond c2):
+              final testDiff = diffCodeExpr(c1.test, c2.test);
+              if (testDiff == null) {
+                ok = false;
+                return null;
+              }
+              final m = au(c1.item, c2.item, roleHint);
+              return m == null ? null : Cond(testDiff, m);
+            case (Pick p1, Pick p2) when p1.runs.length == p2.runs.length:
+              final runs = <(int, X)>[];
+              for (var k = 0; k < p1.runs.length; k++) {
+                if (p1.runs[k].$1 != p2.runs[k].$1) {
+                  ok = false;
+                  return null;
+                }
+                final m = au(p1.runs[k].$2, p2.runs[k].$2, roleHint);
+                if (!ok || m == null) return null;
+                runs.add((p1.runs[k].$1, m));
+              }
+              return Pick(runs, p1.tokens);
+            default:
+              ok = false;
+              return null;
+          }
+        }
+
+        final unifiedBody = au(d1.body, d2.body, 'text');
+        if (!ok || unifiedBody == null) continue;
+
+        String? initParamName;
+        String? init1, init2;
+        if (isDisc && d1.localDisclosures.single.initialExpr != d2.localDisclosures.single.initialExpr) {
+          init1 = d1.localDisclosures.single.initialExpr;
+          init2 = d2.localDisclosures.single.initialExpr;
+          if ((init1 == 'true' || init1 == 'false') && (init2 == 'true' || init2 == 'false')) {
+            initParamName = claimParam('initialOpen');
+            if (initParamName == null) continue;
+          } else {
+            continue;
+          }
+        }
+
+        // Commit unification of `d2` into `d1` (1-to-1 pair; clean & exact).
+        for (final p in paramList) {
+          tokens.reserve(p.name);
+        }
+        if (initParamName != null) tokens.reserve(initParamName);
+
+        final nextParams = <(String, String)>[
+          if (initParamName != null) (initParamName, 'bool'),
+          for (final p in paramList) (p.name, p.type),
+        ];
+        final callArgs1 = <String, X>{
+          if (initParamName != null) initParamName: Lit(init1!),
+          for (final p in paramList) p.name: p.v1,
+        };
+        final callArgs2 = <String, X>{
+          if (initParamName != null) initParamName: Lit(init2!),
+          for (final p in paramList) p.name: p.v2,
+        };
+
+        d1.params
+          ..clear()
+          ..addAll(nextParams);
+        d1.body = unifiedBody;
+        if (initParamName != null) {
+          final dis = d1.localDisclosures.single;
+          d1.localDisclosures[0] = _LocalDisclosureSlot(
+            dis.fieldName,
+            'widget.$initParamName',
+            isLate: true,
+          );
+        }
+        removed.add(d2.name);
+
+        X rewriteCalls(X x) => switch (x) {
+          Ref r => () {
+            if (r.call != null) {
+              r.call = rewriteCalls(r.call!) as Call;
+            } else {
+              r.body = rewriteCalls(r.body);
+            }
+            return r;
+          }(),
+          Sel s => Sel(
+            s.attr,
+            rewriteCalls(s.flag),
+            rewriteCalls(s.on),
+            rewriteCalls(s.off),
+            renames: s.renames,
+            otherOn: s.otherOn,
+          ),
+          Call c when c.name == d1.name && c.pos.isEmpty && c.named.isEmpty =>
+            Call(d1.name, named: callArgs1, ctorConst: c.ctorConst)..why = c.why,
+          Call c when c.name == d2.name && c.pos.isEmpty && c.named.isEmpty =>
+            Call(d1.name, named: callArgs2, ctorConst: c.ctorConst)..why = c.why,
+          Call c => Call(
+            c.name,
+            pos: [for (final p in c.pos) rewriteCalls(p)],
+            named: {for (final e in c.named.entries) e.key: rewriteCalls(e.value)},
+            ctorConst: c.ctorConst,
+            hostCall: c.hostCall,
+          )
+            ..why = c.why
+            ..sourceNode = c.sourceNode,
+          MapX m => MapX(m.keys, [for (final it in m.items) rewriteCalls(it)]),
+          TypedListX tl => TypedListX(tl.elementType, [for (final it in tl.items) rewriteCalls(it)]),
+          ListX l => ListX([for (final it in l.items) rewriteCalls(it)]),
+          Named nm => Named(nm.name, rewriteCalls(nm.inner)),
+          Fn f => Fn(f.params, rewriteCalls(f.body)),
+          Then t => Then(rewriteCalls(t.target), t.suffix),
+          Pick p => Pick([for (final (w, v) in p.runs) (w, rewriteCalls(v))], p.tokens),
+          Cond c => Cond(c.test, rewriteCalls(c.item)),
+          ForX f => f.withParts(f.data == null ? null : rewriteCalls(f.data!), rewriteCalls(f.body)),
+          RecordX r => RecordX([for (final (k, v) in r.fields) (k, rewriteCalls(v))]),
+          _ => x,
+        };
+
+        _tree = rewriteCalls(_tree!);
+        for (final other in _defs) {
+          if (removed.contains(other.name)) continue;
+          other.body = rewriteCalls(other.body);
+        }
+        didUnify = true;
+        break; // Re-run only pairwise cleanly per outer def.
+      }
+      if (didUnify) {
+        _resetConstCaches(d1.body);
+      }
+    }
+
+    if (removed.isNotEmpty) {
+      _defs.removeWhere((d) => removed.contains(d.name));
+      _resetConstCaches(_tree!);
+      for (final d in _defs) {
+        _resetConstCaches(d.body);
+      }
+    }
+  }
+
   String _renderDef(_Def d, {_StyleSheet? sheet, Set<String>? claimedStateClasses}) {
     final stateful = d.isStateful;
     final renderSubst = stateful
         ? (Map<X, X>.identity()
             ..addAll({
               for (final e in d.subst.entries)
-                e.key: e.value is Param ? Param('widget.${(e.value as Param).name}') : e.value,
+                e.key: switch (e.value) {
+                  Param p => Param('widget.${p.name}'),
+                  Then(target: final Param p, suffix: '!') => Then(Param('widget.${p.name}'), '!'),
+                  _ => e.value,
+                },
             }))
         : d.subst;
     final renderOwners = stateful
@@ -19369,7 +21357,7 @@ class _FocusStateState extends State<_FocusState> {
     final (locals, ret) = readSizeOnceBlock(hoistedLocals, body, reserved: reservedDefNames);
     final ctor = d.params.isEmpty
         ? 'const ${d.name}();'
-        : 'const ${d.name}({${d.params.map((p) => 'required this.${p.$1}').join(', ')}});';
+        : 'const ${d.name}({${d.params.map((p) => p.$2.endsWith('?') ? 'this.${p.$1}' : 'required this.${p.$1}').join(', ')}});';
     final doc = d.doc;
     if (!stateful) {
       return [
@@ -19694,16 +21682,18 @@ class _FocusStateState extends State<_FocusState> {
 class _Def {
   _Def(
     this.name,
-    this.params,
+    List<(String, String)> params,
     this.body,
     this.subst,
     this.silent, {
     this.doc,
     this.sources = const [],
     this.roles = const {},
-    this.recordFields = const {},
+    Map<String, List<(String, String, String)>> recordFields = const {},
     Map<String, String> owners = const {},
-  }) : owners = Map<String, String>.of(owners);
+  }) : params = List<(String, String)>.of(params),
+       recordFields = Map<String, List<(String, String, String)>>.of(recordFields),
+       owners = Map<String, String>.of(owners);
   final String name;
 
   final List<Node> sources;
