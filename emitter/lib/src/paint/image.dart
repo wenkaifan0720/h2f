@@ -569,6 +569,37 @@ extension _Images on Emitter {
     return res;
   }
 
+  /// Collects internal IDs targeted by `<use href="#id">` / `xlink:href="#id"`
+  /// (and `<feImage>`), whose subtrees can be cloned under different inherited
+  /// presentation attributes and therefore must not have explicit attributes
+  /// stripped against definition-site ancestors.
+  static Set<String> _collectSvgUseTargetIds(String markup) {
+    final ids = <String>{};
+    if (!markup.contains('#')) return ids;
+    for (final tm in _svgTagOrDirectiveRx.allMatches(markup)) {
+      final token = tm[0]!;
+      if (token.startsWith('</') || token.startsWith('<!') || token.startsWith('<?')) continue;
+      final nameMatch = RegExp(r'^<([a-zA-Z][\w:.-]*)').firstMatch(token);
+      if (nameMatch == null) continue;
+      final tagLower = nameMatch[1]!.toLowerCase();
+      if (tagLower != 'use' &&
+          !tagLower.endsWith(':use') &&
+          tagLower != 'feimage' &&
+          !tagLower.endsWith(':feimage')) {
+        continue;
+      }
+      final isSelfClosing = token.endsWith('/>');
+      final attrPart = token.substring(nameMatch.end, token.length - (isSelfClosing ? 2 : 1));
+      for (final am in _svgAttrRe.allMatches(attrPart)) {
+        final lower = am[1]!.toLowerCase();
+        if (lower != 'href' && lower != 'xlink:href') continue;
+        final val = am[3]!.trim();
+        if (val.startsWith('#') && val.length > 1) ids.add(val.substring(1));
+      }
+    }
+    return ids;
+  }
+
   static String _minifySvgUncached(String markup) {
     var out = _outerBoxStyle(markup.replaceAll(_svgMetadataBlocks, ''));
     final protectedBlocks = <String>[];
@@ -584,6 +615,7 @@ extension _Images on Emitter {
 
     final hasStyleTag = RegExp(r'<style\b', caseSensitive: false).hasMatch(out);
     final refIds = _collectSvgIdRefs(out);
+    final useTargetIds = _collectSvgUseTargetIds(out);
     final vbMinExtent = _svgMinViewBoxExtent(out);
 
     final tagStack = <({String tag, Map<String, String> env, bool paintServer})>[];
@@ -616,7 +648,9 @@ extension _Images on Emitter {
       final tagLower = tagName.toLowerCase();
       final isSelfClosing = token.endsWith('/>');
       final attrPart = token.substring(nameMatch.end, token.length - (isSelfClosing ? 2 : 1));
-      final entersPaintServer = _svgPaintServerContainerTags.contains(tagLower);
+      final isUseTarget = useTargetIds.isNotEmpty &&
+          _svgAttrRe.allMatches(attrPart).any((am) => am[1]!.toLowerCase() == 'id' && useTargetIds.contains(am[3]!));
+      final entersPaintServer = _svgPaintServerContainerTags.contains(tagLower) || isUseTarget;
       final inPaintServer = paintServerDepth > 0 || entersPaintServer;
       final parentEnv = tagStack.isEmpty ? _svgRootDefaultEnv : tagStack.last.env;
       final nextEnv = !isSelfClosing && !inPaintServer && !hasStyleTag ? Map<String, String>.from(parentEnv) : null;

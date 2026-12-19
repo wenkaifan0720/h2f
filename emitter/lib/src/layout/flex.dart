@@ -1566,7 +1566,7 @@ extension _Flex on Emitter {
         (_bb(n, 'width', horizontal: true)?.isAuto ?? true) &&
         (n['max-width'] ?? 'none') == 'none' &&
         !gapViewport &&
-        _estimatedRigidFit(n, kids, gap, maxLimit: _display(n) == 'inline-flex' ? 320.0 : 240.0, ahemSafe: true);
+        _estimatedRigidFit(n, kids, gap, maxLimit: _display(n) == 'inline-flex' ? 320.0 : 240.0);
     final fitRigidChild = !options.referenceOnly &&
         !knownW &&
         !hasGrowKid &&
@@ -1580,7 +1580,7 @@ extension _Flex on Emitter {
         !horizScroll &&
         !inlineFlexNatural &&
         !fitRigidChild &&
-        (options.referenceOnly || knownW || inTableCell || gapViewport || !_estimatedRigidFit(n, kids, gap, ahemSafe: true)) &&
+        (options.referenceOnly || knownW || inTableCell || gapViewport || !_estimatedRigidFit(n, kids, gap)) &&
         !_atMaxContent(n);
     final t = n.text ?? _inheritedText(n);
     final ws = t['white-space'] ?? 'normal';
@@ -1650,7 +1650,6 @@ extension _Flex on Emitter {
               gap,
               maxLimit:
                   ancRoom - (_padding(n) + _border(n)).h - gap * (items.length - nonGrowItems.length) - (hasGrow ? 16 : 4),
-              ahemSafe: true,
             );
         for (final i in shrinkIdx) {
           if ((isShort(items[i]) && (!explicitShrink(items[i]) || roomFitsAll)) ||
@@ -1675,7 +1674,7 @@ extension _Flex on Emitter {
         final noEllipsisShrink = shrinkIdx.every((i) => !(items[i] is Node && (items[i] as Node)['text-overflow'] == 'ellipsis'));
         if (singleFixed ||
             (fitParentSlot && autoW && noEllipsisShrink) ||
-            (!gapViewport && _estimatedRigidFit(n, items, gap, maxLimit: fitLimit, ahemSafe: true))) {
+            (!gapViewport && _estimatedRigidFit(n, items, gap, maxLimit: fitLimit))) {
           for (final i in shrinkIdx) {
             final k = items[i];
             final hasEllipsis = k is Node && k['text-overflow'] == 'ellipsis';
@@ -1700,19 +1699,13 @@ extension _Flex on Emitter {
         final fitsComfortably = !gapViewport &&
             ((ancRoomFit != null &&
                     (inner.parent != Parent.flexLine || !parentSqueezes || parentFitsNatural) &&
-                    _estimatedRigidFit(
-                      n,
-                      items,
-                      gap,
-                      maxLimit: ancRoomFit - (_padding(n) + _border(n)).h - 16,
-                      ahemSafe: true,
-                    )) ||
+                    _estimatedRigidFit(n, items, gap, maxLimit: ancRoomFit - (_padding(n) + _border(n)).h - 16)) ||
                 (ancRoomFit == null &&
                     inner.parent != Parent.flexLine &&
                     (!parentSqueezes || parentFitsNatural) &&
                     !inTableCell &&
                     items.every((k) => !explicitShrink(k) && isShort(k)) &&
-                    _estimatedRigidFit(n, items, gap, maxLimit: 220.0, ahemSafe: true)));
+                    _estimatedRigidFit(n, items, gap, maxLimit: 220.0)));
         if (fitsComfortably) {
           // On multi-band responsive pages with bounded width (`knownW == true`),
           // keep a single primary wrappable/shrinking text child consistently in
@@ -1733,7 +1726,6 @@ extension _Flex on Emitter {
                 items,
                 gap,
                 maxLimit: math.min(ancRoomFit - (_padding(n) + _border(n)).h - 16, 220.0),
-                ahemSafe: true,
               )) {
             final nonShortAll = [for (final i in shrinkIdx) if (!isShort(items[i])) i];
             int? cand;
@@ -1794,7 +1786,6 @@ extension _Flex on Emitter {
                       others,
                       gap,
                       maxLimit: ancRoomFit - (_padding(n) + _border(n)).h - keepLeast - gap - 4,
-                      ahemSafe: true,
                     ));
             if (keepHasRoom) {
               for (final i in remShrink) {
@@ -1830,7 +1821,6 @@ extension _Flex on Emitter {
                       others,
                       gap,
                       maxLimit: ancRoomFit - (_padding(n) + _border(n)).h - keepLeast - gap - 4,
-                      ahemSafe: true,
                     ));
             if (keepHasRoom) {
               for (final i in remShrink) {
@@ -2061,7 +2051,7 @@ extension _Flex on Emitter {
       // combined width comfortably fits inside narrow mobile viewports (no risk
       // of RenderFlex overflow stripes).
       final estGap = gapViewport ? math.max(gap, 16.0) : gap;
-      if (options.referenceOnly || !_estimatedRigidFit(n, items, estGap, ahemSafe: true)) {
+      if (options.referenceOnly || !_estimatedRigidFit(n, items, estGap)) {
         final canOverflowBox = !options.referenceOnly &&
             knownW &&
             !hasAutoH &&
@@ -2110,7 +2100,7 @@ extension _Flex on Emitter {
       final short = sk is Run ? sk.text.trim().length <= 20 : _shortRigid(sk as Node);
       final fitLimit = fitParentSlot ? (_ancestorRoomW(n, allowRootFloor: true, bandFloor: true) ?? 320.0) : 260.0;
       if ((!explicit || (fitParentSlot && !hasEllipsis)) &&
-          (short || (!gapViewport && _estimatedRigidFit(n, items, gap, maxLimit: fitLimit, ahemSafe: true)))) {
+          (short || (!gapViewport && _estimatedRigidFit(n, items, gap, maxLimit: fitLimit)))) {
         kinds[si] = _Along.rigid;
         shrinking = 0;
       }
@@ -2745,7 +2735,7 @@ extension _Flex on Emitter {
   /// Conservative upper bound on the width of a small rigid row (icons,
   /// badges, short labels) so plain mode promotes safe rows without risking
   /// RenderFlex overflow stripes on narrow viewports.
-  bool _estimatedRigidFit(Node n, List<Kid> items, double gap, {double? maxLimit, bool ahemSafe = false}) {
+  bool _estimatedRigidFit(Node n, List<Kid> items, double gap, {double? maxLimit, bool ahemSafe = true}) {
     final allFixedPx = items.every(
       (k) =>
           k is Node &&
@@ -2929,7 +2919,7 @@ extension _Flex on Emitter {
   /// widening (since `hmtx` holds default-weight metrics). Falls back to
   /// `1.0 * fontSize` when no font file is available or under Ahem test mode so
   /// headless Flutter widget tests never overflow a lowered `Row`.
-  double _measureEstTextLine(String raw, Map<String, String> st, {Node? node, bool ahemSafe = false}) {
+  double _measureEstTextLine(String raw, Map<String, String> st, {Node? node, bool ahemSafe = true}) {
     final s = switch (st['text-transform']) {
       'uppercase' => raw.toUpperCase(),
       'lowercase' => raw.toLowerCase(),
@@ -2963,7 +2953,7 @@ extension _Flex on Emitter {
   /// estimation: measures each text run at its own font/size (summing exact
   /// glyph advances when the face is known), sums horizontal rows/inline runs,
   /// and takes the max across vertically stacked column/block children.
-  double? _estNaturalNodeW(Node kn, {int depth = 0, bool ahemSafe = false}) {
+  double? _estNaturalNodeW(Node kn, {int depth = 0, bool ahemSafe = true}) {
     if (depth > 4) return null;
     final w = _bb(kn, 'width', horizontal: true);
     final padBor = (_padding(kn) + _border(kn)).h;

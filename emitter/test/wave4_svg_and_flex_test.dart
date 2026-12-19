@@ -941,9 +941,80 @@ void main() {
         (Emitter(fluidEmChild, Tokens(), options: const Options(plain: true))..lower()).render(),
         contains('FlexLine('),
       );
+
+      // Re-Audit #5 P1 #1: `<use>`-targeted groups/elements outside `<defs>` preserve explicit
+      // presentation attrs while unreferenced sibling shapes still strip redundant inherited attrs.
+      final reuseFill = _emitSingleSvg(
+        '<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 100 100">'
+        '<g fill="#f00"><rect fill="#f00" x="0" y="0" width="4" height="4"/>'
+        '<g id="target"><rect fill="#f00" x="10" y="10" width="30" height="80"/></g></g>'
+        '<use href="#target" x="50" fill="blue"/></svg>',
+      );
+      expect(reuseFill, contains('<rect x="0" y="0" width="4" height="4"/>'));
+      expect(reuseFill, contains('<g id="a"><rect fill="#f00" x="10" y="10" width="30" height="80"/></g>'));
+
+      final reuseDirect = _emitSingleSvg(
+        '<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 100 100">'
+        '<g fill="#f00"><rect id="target" fill="#f00" x="10" y="10" width="30" height="80"/></g>'
+        '<use xlink:href="#target" x="50" fill="blue"/></svg>',
+      );
+      expect(reuseDirect, contains('<rect id="a" fill="#f00" x="10" y="10" width="30" height="80"/>'));
+
+      // Re-Audit #5 P1 #2: outer end-aligned/center-aligned column containing a 4-item nav row
+      // uses conservative `ahemSafe: true` default in `_estimatedRigidFit` and retains `FlexLine`.
+      final coleEnd = _makePage(
+        _el(
+          'div',
+          id: 'root',
+          style: const {'display': 'block'},
+          kids: [
+            _el(
+              'div',
+              id: 'col',
+              style: const {
+                'display': 'flex',
+                'flex-direction': 'column',
+                'align-items': 'flex-end',
+                'width': '320px',
+              },
+              kids: [
+                _el(
+                  'div',
+                  id: 'nav',
+                  style: const {'display': 'flex', 'column-gap': '8px', 'align-items': 'center'},
+                  kids: [
+                    for (final (i, lbl) in ['Overview', 'Analytics', 'Billing', 'Settings'].indexed)
+                      _el(
+                        'span',
+                        id: 'n$i',
+                        style: const {'display': 'block'},
+                        text: const {'font-family': 'Arial', 'font-size': '14px', 'color': 'rgb(0, 0, 0)'},
+                        kids: [lbl],
+                      ),
+                  ],
+                ),
+                _el(
+                  'div',
+                  id: 'done',
+                  style: const {'display': 'block'},
+                  text: const {'font-family': 'Arial', 'font-size': '14px', 'color': 'rgb(0, 0, 0)'},
+                  kids: ['Done'],
+                ),
+              ],
+            ),
+          ],
+        ),
+        id: 'cole_end_unit',
+        width: 390,
+      );
+      final coleEndCode = (Emitter(coleEnd, Tokens(), options: const Options(plain: true))..lower()).render();
+      expect(coleEndCode, isNot(contains('IntrinsicWidth(')));
     });
 
-    test('all 10 audit repros pass strict flutter analyze and live Flutter pixel/geometry parity', () async {
+    test(
+      'all audit repros pass strict flutter analyze and live Flutter pixel/geometry parity',
+      timeout: const Timeout(Duration(minutes: 2)),
+      () async {
       Page svgPage(String id, String svg, {String w = '160px', String h = '160px'}) => _makePage(
         _el(
           'div',
@@ -2171,6 +2242,83 @@ void main() {
           width: 390,
           height: 844,
         ),
+        // Re-Audit #5 live Flutter screens:
+        svgPage(
+          'reusefill1_screen',
+          '<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 100 100">'
+          '<g fill="#f00"><g id="target"><rect fill="#f00" x="10" y="10" width="30" height="80"/></g></g>'
+          '<use href="#target" x="50" fill="blue"/></svg>',
+        ),
+        svgPage(
+          'reusestroke1_screen',
+          '<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 100 100">'
+          '<g stroke="#f00"><g id="target"><rect fill="none" stroke="#f00" stroke-width="12" x="15" y="15" width="20" height="70"/></g></g>'
+          '<use href="#target" x="50" stroke="blue"/></svg>',
+        ),
+        svgPage(
+          'reusestrokewidth1_screen',
+          '<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 100 100">'
+          '<g stroke="red" stroke-width="4"><g id="target"><rect fill="none" stroke="red" stroke-width="4" x="15" y="15" width="20" height="70"/></g></g>'
+          '<use href="#target" x="50" stroke-width="12"/></svg>',
+        ),
+        svgPage(
+          'reusegroupattr_screen',
+          '<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 100 100">'
+          '<g fill="#f00"><rect fill="#f00" x="0" y="0" width="5" height="5"/>'
+          '<g id="target" fill="#f00"><rect x="10" y="10" width="30" height="80"/></g></g>'
+          '<use href="#target" x="50" fill="blue"/></svg>',
+        ),
+        for (final (id, align, fs) in const [
+          ('cole_end_screen', 'flex-end', '14px'),
+          ('cole_center_screen', 'center', '14px'),
+          ('cole16_screen', 'flex-end', '16px'),
+        ])
+          _makePage(
+            _el(
+              'div',
+              id: 'root',
+              style: const {'display': 'block'},
+              kids: [
+                _el(
+                  'div',
+                  id: 'col',
+                  style: {
+                    'display': 'flex',
+                    'flex-direction': 'column',
+                    'align-items': align,
+                    'width': '320px',
+                  },
+                  kids: [
+                    _el(
+                      'div',
+                      id: 'nav',
+                      style: const {'display': 'flex', 'column-gap': '8px', 'align-items': 'center'},
+                      kids: [
+                        for (final (i, lbl) in ['Overview', 'Analytics', 'Billing', 'Settings'].indexed)
+                          _el(
+                            'span',
+                            id: 'n$i',
+                            style: const {'display': 'block'},
+                            text: {'font-family': 'Arial', 'font-size': fs, 'color': 'rgb(0, 0, 0)'},
+                            kids: [lbl],
+                          ),
+                      ],
+                    ),
+                    _el(
+                      'div',
+                      id: 'done',
+                      style: const {'display': 'block'},
+                      text: {'font-family': 'Arial', 'font-size': fs, 'color': 'rgb(0, 0, 0)'},
+                      kids: ['Done'],
+                    ),
+                  ],
+                ),
+              ],
+            ),
+            id: id,
+            width: 390,
+            height: 844,
+          ),
       ];
 
       final outDir = Directory.systemTemp.createTempSync('h2f_w4_audit_');
@@ -2672,7 +2820,26 @@ void main() {
     tester.view.resetDevicePixelRatio();
   });
 
-  testWidgets('Re-Audit #4: all 8 CSS Grid/Flex/basis/aspect-ratio repros have 0 RenderFlex overflows and exact parity', (tester) async {
+  testWidgets('Re-Audit #4: all 8 CSS Grid/Flex/basis/aspect-ratio repros have 0 RenderFlex overflows and exact geometry parity', (tester) async {
+    Future<void> pumpAt(Widget screen, double w, double scale) async {
+      tester.view.devicePixelRatio = 1.0;
+      tester.view.physicalSize = Size(w, 240);
+      await tester.pumpWidget(
+        Directionality(
+          textDirection: TextDirection.ltr,
+          child: MediaQuery(
+            data: MediaQueryData(size: Size(w, 240), textScaler: TextScaler.linear(scale)),
+            child: Align(alignment: Alignment.topLeft, child: SizedBox(width: w, child: screen)),
+          ),
+        ),
+      );
+      await tester.pumpAndSettle();
+      expect(tester.takeException(), isNull, reason: 'Overflow on $screen at w=$w scale=$scale');
+    }
+
+    final blueFinder = find.byWidgetPredicate((w) => w is ColoredBox && w.color == const Color(0xFF0000FF));
+    final redFinder = find.byWidgetPredicate((w) => w is ColoredBox && w.color == const Color(0xFFFF0000));
+
     for (final screen in const [
       GridInlineScreen(),
       GridfixedrowblockScreen(),
@@ -2688,45 +2855,127 @@ void main() {
     ]) {
       for (final w in const [320.0, 375.0, 390.0, 1280.0]) {
         for (final scale in const [1.0, 1.5]) {
+          await pumpAt(screen, w, scale);
+          // Footer follows the title + 16px row-gap with 0 RenderFlex overflow exceptions.
+          final red = tester.getRect(redFinder);
+          final blue = tester.getRect(blueFinder);
+          expect(blue.top, greaterThanOrEqualTo(red.bottom + 15.5), reason: 'Gap broken on $screen at w=$w scale=$scale');
+        }
+      }
+    }
+
+    // Representative geometry parity assertions matching ead8032 at 320px / 1280px:
+    // 1. GridInlineScreen: 50px first track wraps `W WW` to 52px under Arial (26px line-height -> footer shrinks
+    //    from 40px to 32px inside 100px) and 44px under Ahem (22px line-height -> 44 + 16 + 40 = 100px exact fit).
+    await pumpAt(const GridInlineScreen(), 320.0, 1.0);
+    if (hasArial) {
+      expect(tester.getRect(blueFinder).height, lessThan(39.5));
+    }
+    expect(tester.getRect(blueFinder).bottom, closeTo(100.0, 0.5));
+
+    // 2. GridfixedrowblockScreen: 80px grid row + 16px gap shrinks footer cleanly inside 100px (red box is 80px tall).
+    await pumpAt(const GridfixedrowblockScreen(), 320.0, 1.0);
+    expect(tester.getRect(redFinder).height, closeTo(80.0, 0.5));
+    expect(tester.getRect(blueFinder).height, lessThan(39.5));
+
+    // 3. BasiscolScreen: nested 80px flex-basis child fills 80px; footer shrinks cleanly.
+    await pumpAt(const BasiscolScreen(), 320.0, 1.0);
+    expect(tester.getRect(redFinder).height, closeTo(80.0, 0.5));
+    expect(tester.getRect(blueFinder).height, lessThan(39.5));
+
+    // 4. BasisflexScreen: 65px flex parent shrinks 100px child; footer shrinks below 40px (23px under Arial 1x).
+    await pumpAt(const BasisflexScreen(), 320.0, 1.0);
+    expect(tester.getRect(blueFinder).height, lessThan(39.5));
+    expect(tester.getRect(blueFinder).bottom, closeTo(65.0, 0.5));
+
+    // 5. AspectScreen at 1280px: 10/1 aspect-ratio red box spans 1280px with 0 overflow exceptions.
+    await pumpAt(const AspectScreen(), 1280.0, 1.0);
+    expect(tester.getRect(redFinder).width, closeTo(1280.0, 0.5));
+
+    // 6. AlignsibwidthfixedScreen & AlignsibminautoScreen across 320/1280 and 1.0/1.5:
+    for (final screen in const [AlignsibwidthfixedScreen(), AlignsibminautoScreen()]) {
+      for (final w in const [320.0, 1280.0]) {
+        for (final scale in const [1.0, 1.5]) {
+          await pumpAt(screen, w, scale);
+          final rect = tester.getRect(redFinder);
+          expect(rect.width, closeTo(180.0, 0.5), reason: '$screen clamped at w=$w scale=$scale');
+          expect(rect.left, closeTo(140.0, 0.5), reason: '$screen flex-end alignment shifted at w=$w scale=$scale');
+          expect(rect.right, closeTo(320.0, 0.5));
+        }
+      }
+    }
+
+    tester.view.resetPhysicalSize();
+    tester.view.resetDevicePixelRatio();
+  });
+
+  testWidgets('Re-Audit #5 P1 #1: <use>-targeted SVG subtrees preserve explicit fill, stroke, and stroke-width overrides', (tester) async {
+    // reusefill1: cloned rect at x=60..90 in 100-wide viewBox (96..144px) must stay RED, not blue!
+    final fillCap = await _captureRgba(tester, const Reusefill1Screen());
+    final f120 = (80 * fillCap.w + 120) * 4;
+    expect(fillCap.rgba[f120], 255, reason: 'reusefill1 clone (120,80) R channel must be 255');
+    expect(fillCap.rgba[f120 + 2], 0, reason: 'reusefill1 clone (120,80) B channel must be 0 (not inherited blue)');
+    expect(fillCap.rgba[f120 + 3], 255);
+
+    // reusestroke1: cloned stroke at left edge x=65 (104px) must stay RED, not blue!
+    final strokeCap = await _captureRgba(tester, const Reusestroke1Screen());
+    final s104 = (80 * strokeCap.w + 104) * 4;
+    expect(strokeCap.rgba[s104], 255, reason: 'reusestroke1 clone stroke must stay red');
+    expect(strokeCap.rgba[s104 + 2], 0);
+    expect(strokeCap.rgba[s104 + 3], 255);
+
+    // reusestrokewidth1: stroke-width=4 kept (not widened to 12), so pixel (89,80) stays transparent!
+    final swCap = await _captureRgba(tester, const Reusestrokewidth1Screen());
+    final sw89 = (80 * swCap.w + 89) * 4;
+    expect(swCap.rgba[sw89 + 3], 0, reason: 'reusestrokewidth1 (89,80) must be transparent (stroke-width=4, not 12)');
+    final sw104 = (80 * swCap.w + 104) * 4;
+    expect(swCap.rgba[sw104], 255);
+    expect(swCap.rgba[sw104 + 3], 255);
+
+    // reusegroupattr: explicit fill="#f00" on referenced <g id="target"> preserves red in clone.
+    final grpCap = await _captureRgba(tester, const ReusegroupattrScreen());
+    final g120 = (80 * grpCap.w + 120) * 4;
+    expect(grpCap.rgba[g120], 255);
+    expect(grpCap.rgba[g120 + 2], 0);
+    expect(grpCap.rgba[g120 + 3], 255);
+  });
+
+  testWidgets('Re-Audit #5 P1 #2: end-aligned and center-aligned columns keep nested nav row inside 320px under Ahem and Arial 1.5x', (tester) async {
+    for (final screen in const [ColeEndScreen(), ColeCenterScreen(), Cole16Screen()]) {
+      for (final w in const [320.0, 375.0, 390.0, 1280.0]) {
+        for (final scale in const [1.0, 1.5]) {
           tester.view.devicePixelRatio = 1.0;
-          tester.view.physicalSize = Size(w, 240);
+          tester.view.physicalSize = Size(w, 200);
           await tester.pumpWidget(
             Directionality(
               textDirection: TextDirection.ltr,
               child: MediaQuery(
-                data: MediaQueryData(size: Size(w, 240), textScaler: TextScaler.linear(scale)),
+                data: MediaQueryData(size: Size(w, 200), textScaler: TextScaler.linear(scale)),
                 child: Align(alignment: Alignment.topLeft, child: SizedBox(width: w, child: screen)),
               ),
             ),
           );
           await tester.pumpAndSettle();
-          expect(tester.takeException(), isNull, reason: 'Overflow on $screen at w=$w scale=$scale');
+          expect(tester.takeException(), isNull, reason: 'Exception on $screen at w=$w scale=$scale');
+          final settingsRect = tester.getRect(find.text('Settings'));
+          if (screen is ColeEndScreen || screen is Cole16Screen) {
+            expect(
+              settingsRect.right,
+              lessThanOrEqualTo(320.5),
+              reason: 'Settings pushed outside 320px on $screen at w=$w scale=$scale (hasArial=$hasArial): $settingsRect',
+            );
+          } else {
+            // ColeCenterScreen: centered in 320px -> must remain symmetric around x=160 (right <= 320.5 when fits/wraps).
+            final overviewRect = tester.getRect(find.text('Overview'));
+            expect(
+              (overviewRect.left + settingsRect.right) / 2.0,
+              closeTo(160.0, 2.0),
+              reason: 'ColeCenterScreen shifted off center at w=$w scale=$scale: left=${overviewRect.left}, right=${settingsRect.right}',
+            );
+          }
         }
       }
     }
-
-    for (final screen in const [AlignsibwidthfixedScreen(), AlignsibminautoScreen()]) {
-      tester.view.devicePixelRatio = 1.0;
-      tester.view.physicalSize = const Size(320, 200);
-      await tester.pumpWidget(
-        Directionality(
-          textDirection: TextDirection.ltr,
-          child: MediaQuery(
-            data: const MediaQueryData(size: Size(320, 200)),
-            child: Align(alignment: Alignment.topLeft, child: SizedBox(width: 320, child: screen)),
-          ),
-        ),
-      );
-      await tester.pumpAndSettle();
-      expect(tester.takeException(), isNull);
-      final red = find.byWidgetPredicate((w) => w is ColoredBox && w.color == const Color(0xFFFF0000));
-      expect(red, findsOneWidget);
-      final rect = tester.getRect(red);
-      expect(rect.width, closeTo(180.0, 0.5), reason: '$screen must not clamp 180px min-width child');
-      expect(rect.left, closeTo(140.0, 0.5), reason: '$screen flex-end alignment must match ead8032');
-      expect(rect.right, closeTo(320.0, 0.5));
-    }
-
     tester.view.resetPhysicalSize();
     tester.view.resetDevicePixelRatio();
   });
