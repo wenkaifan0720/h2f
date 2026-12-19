@@ -2759,17 +2759,10 @@ extension _Flow on Emitter {
       (cp >= 0x0370 && cp <= 0x04FF) ||
       (_isCjkCp(cp) && !_kinsokuNoStart.contains(cp) && !_kinsokuNoEnd.contains(cp));
 
-  static bool _isLetterOrCjkCp(int cp) =>
-      (cp >= 0x41 && cp <= 0x5A) ||
-      (cp >= 0x61 && cp <= 0x7A) ||
-      (cp >= 0x00C0 && cp <= 0x024F && cp != 0x00D7 && cp != 0x00F7) ||
-      (cp >= 0x0370 && cp <= 0x04FF) ||
-      (_isCjkCp(cp) && !_kinsokuNoStart.contains(cp) && !_kinsokuNoEnd.contains(cp));
-
   /// Splits a wrappable text-clipped `FloatText` run into grapheme-safe
   /// breakable tokens matching the intersection of Skia (UAX #14) and
   /// `css_box` `FloatText._breaksAt` (ASCII whitespace, explicit `\u200B`,
-  /// intra-word letter/CJK hyphens, and Kinsoku-aware CJK boundaries).
+  /// intra-word hyphens, and Kinsoku-aware CJK boundaries).
   static List<String> _splitClippedFloatTokens(String part) {
     if (part.isEmpty) return const [];
     final clusters = <({String text, int baseCp})>[];
@@ -2840,7 +2833,7 @@ extension _Flow on Emitter {
       if (ci + 1 < clusters.length) {
         final next = clusters[ci + 1];
         if (!_isAsciiWsCp(next.baseCp) && next.baseCp != 0x200B) {
-          final hyphenBreak = _isHyphenCp(c.baseCp) && curHasWord && _isLetterOrCjkCp(next.baseCp);
+          final hyphenBreak = _isHyphenCp(c.baseCp) && curHasWord && _isWordCharCp(next.baseCp);
           final cjkBreak = (_isCjkCp(c.baseCp) || _isCjkCp(next.baseCp)) &&
               !_isHyphenCp(next.baseCp) &&
               !_kinsokuNoStart.contains(next.baseCp) &&

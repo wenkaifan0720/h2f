@@ -3204,8 +3204,18 @@ void main() {
       expect(RegExp(r'WidgetSpan\(').allMatches(hypDot).length, 3);
       expect(hypDot, contains("Text('DDDD.'"));
 
-      // (d) Numeric hyphen (`AAAA-1234`) and leading minus (`-1234`, `--flag`) stay unsplit!
-      for (final unsplit in ['AAAA-1234', '-1234', '--flag']) {
+      // (d) Intra-word alphanumeric hyphens (`AAAA-1234`, `1234-5678`) split after `-` matching
+      //     bfde913 / Unicode 15.1 LB25, while leading minus (`-1234`, `-12345678`, `(-1234)`, `--flag`) stays unsplit!
+      for (final (src, first, second) in [
+        ('AAAA-1234', 'AAAA-', '1234'),
+        ('1234-5678', '1234-', '5678'),
+      ]) {
+        final code = emitClippedFloat(src);
+        expect(RegExp(r'WidgetSpan\(').allMatches(code).length, 2, reason: '$src must split into 2 WidgetSpans');
+        expect(code, contains("Text('$first'"));
+        expect(code, contains("Text('$second'"));
+      }
+      for (final unsplit in ['-1234', '-12345678', '(-1234)', '--flag']) {
         final code = emitClippedFloat(unsplit);
         expect(RegExp(r'WidgetSpan\(').allMatches(code).length, 1, reason: '$unsplit must stay 1 WidgetSpan');
         expect(code, contains("Text('$unsplit'"));
@@ -7245,6 +7255,8 @@ void main() {
               clippedFloatBox('cf_kin60', '#go4', '中文，中文。', '60px'),
               clippedFloatBox('cf_dak60', '#go5', 'か\u3099き\u3099', '60px'),
               clippedFloatBox('cf_num60', '#go6', 'AAAA-1234', '60px'),
+              clippedFloatBox('cf_num2', '#go7', '1234-5678', '60px'),
+              clippedFloatBox('cf_neg60', '#go8', '-12345678', '60px'),
             ],
           },
         }, id: 'clipped_float_screen');
@@ -8287,7 +8299,7 @@ void main() {
     );
     expect(tester.takeException(), isNull);
     final cfFloats = find.byType(FloatText);
-    expect(cfFloats, findsNWidgets(6));
+    expect(cfFloats, findsNWidgets(8));
 
     Future<void> checkClippedFloat(int idx, double expectedH, String tapLabel, String expectedUri, String desc) async {
       final ft = cfFloats.at(idx);
@@ -8310,7 +8322,9 @@ void main() {
     await checkClippedFloat(2, 164.0, 'CCCC-', '#go3', 'Hyphenated AAAABBBB-CCCC-DDDD line-height:60px');
     await checkClippedFloat(3, 82.0, '文，', '#go4', 'Kinsoku 中文，中文。 line-height:60px');
     await checkClippedFloat(4, 60.0, 'か\u3099', '#go5', 'Combining dakuten ka+dakuten line-height:60px');
-    await checkClippedFloat(5, 104.0, 'AAAA-1234', '#go6', 'Numeric hyphen AAAA-1234 line-height:60px');
+    await checkClippedFloat(5, 120.0, 'AAAA-', '#go6', 'Intra-word numeric hyphen AAAA-1234 line-height:60px');
+    await checkClippedFloat(6, 120.0, '1234-', '#go7', 'Numeric hyphen 1234-5678 line-height:60px');
+    await checkClippedFloat(7, 104.0, '-12345678', '#go8', 'Leading minus -12345678 line-height:60px');
   });
 }
 ''');
