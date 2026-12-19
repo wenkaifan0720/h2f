@@ -6150,5 +6150,243 @@ void main() {
         }
       },
     );
+
+    test(
+      'Audit #17 P2 live Flutter test: Dart AST renamer preserves spreads, interpolations, comment trivia, and nested scopes',
+      () {
+        Map<String, dynamic> makeSingleLoop(String binder, String expr) => _el(
+          'body',
+          id: 'b',
+          style: const {'display': 'block'},
+          kids: [
+            _el(
+              'div',
+              id: 'row',
+              style: const {'display': 'flex', 'column-gap': '1%'},
+              kids: [
+                {
+                  'id': 'tile',
+                  'tag': 'div',
+                  'slotLoop': {'var': binder, 'count': '3'},
+                  'style': const {'display': 'block', 'width': '100px', 'height': '24px', 'background-color': 'rgb(1, 2, 3)'},
+                  'children': [
+                    {
+                      'id': 'slot',
+                      'tag': 'div',
+                      'style': const {'display': 'block'},
+                      'slotExpr': expr,
+                    },
+                  ],
+                },
+                {
+                  'id': 'sep',
+                  'tag': 'div',
+                  'style': const {'display': 'block', 'width': '50px', 'height': '24px'},
+                  'states': const {
+                    'sep:hover': {
+                      'style': {'width': '120px', 'background-color': 'rgb(10, 11, 12)'},
+                    },
+                  },
+                  'children': const [
+                    {'text': 'Sep'},
+                  ],
+                },
+              ],
+            ),
+          ],
+        );
+
+        final nestedComboBody = _el(
+          'body',
+          id: 'b',
+          style: const {'display': 'block'},
+          kids: [
+            _el(
+              'div',
+              id: 'stack',
+              style: const {'display': 'flex', 'flex-direction': 'column', 'row-gap': '4px'},
+              kids: [
+                {
+                  'id': 'row',
+                  'tag': 'div',
+                  'hostRepeat': const {'collection': 'rows', 'countExpr': '2'},
+                  'style': const {'display': 'flex', 'column-gap': '1%'},
+                  'children': [
+                    {
+                      'id': 'tile',
+                      'tag': 'div',
+                      'hostRepeat': const {'collection': 'tiles', 'itemVar': 'i', 'countExpr': '3'},
+                      'style': const {'display': 'block', 'width': '100px', 'height': '24px', 'background-color': 'rgb(1, 2, 3)'},
+                      'states': const {
+                        'tile:hover': {
+                          'style': {'width': '120px', 'background-color': 'rgb(10, 11, 12)'},
+                        },
+                      },
+                      'children': [
+                        {
+                          'id': 'slot',
+                          'tag': 'div',
+                          'style': const {'display': 'block'},
+                          'slotExpr': r'''Text('$i$i|${[...i.toString().split('')].join()}|${'}'.length - 1 + i}')''',
+                        },
+                      ],
+                    },
+                  ],
+                },
+              ],
+            ),
+          ],
+        );
+
+        final tmp = Directory.systemTemp.createTempSync('h2f_wave3_audit17_');
+        try {
+          writePackage(
+            [
+              _makePage(
+                makeSingleLoop('width', "Text([... width.toString().split('')].join())"),
+                id: 'spread_spaced',
+                stateIndex: const {'sep:hover': ['sep']},
+              ),
+              _makePage(
+                makeSingleLoop('width', "Text([...width.toString().split('')].join())"),
+                id: 'spread_tight',
+                stateIndex: const {'sep:hover': ['sep']},
+              ),
+              _makePage(
+                makeSingleLoop('width', 'Text((/* axis */ width: width).width.toString())'),
+                id: 'labels_comment',
+                stateIndex: const {'sep:hover': ['sep']},
+              ),
+              _makePage(
+                makeSingleLoop('width', '(({required int width}) => Text(width.toString()))(width: width)'),
+                id: 'named_closure',
+                stateIndex: const {'sep:hover': ['sep']},
+              ),
+              _makePage(
+                makeSingleLoop('width', r'''Text("${'}'.length - 1 + width}")'''),
+                id: 'braces_quoted',
+                stateIndex: const {'sep:hover': ['sep']},
+              ),
+              _makePage(
+                makeSingleLoop('width', 'Text(switch ((width: width)) { (:final width) => width.toString() })'),
+                id: 'pattern_shorthand',
+                stateIndex: const {'sep:hover': ['sep']},
+              ),
+              _makePage(
+                makeSingleLoop('width', r"Text('$width$width'.substring(1))"),
+                id: 'adjacent_interp',
+                stateIndex: const {'sep:hover': ['sep']},
+              ),
+              _makePage(
+                makeSingleLoop('width', 'SizedBox(/* size */ width: 10, child: Text(width.toString()))'),
+                id: 'trivia_named_arg',
+                stateIndex: const {'sep:hover': ['sep']},
+              ),
+              _makePage(
+                makeSingleLoop('width', "Text([for (final width in [width]) width].single.toString())"),
+                id: 'for_in_outer',
+                stateIndex: const {'sep:hover': ['sep']},
+              ),
+              _makePage(
+                makeSingleLoop('width', 'Text([if (width case final width when width >= 0) width else -1].single.toString())'),
+                id: 'if_case_shadow',
+                stateIndex: const {'sep:hover': ['sep']},
+              ),
+              _makePage(
+                nestedComboBody,
+                id: 'nested_silent',
+                stateIndex: const {'tile:hover': ['tile']},
+              ),
+            ],
+            tmp.path,
+            name: 'h2f_wave3_audit17',
+            options: const Options(plain: true, states: true, foldRepeats: true, splitStyles: true),
+          );
+
+          expect(
+            File('${tmp.path}/lib/src/spread_spaced.dart').readAsStringSync(),
+            contains("Text([...width2.toString().split('')].join())"),
+          );
+          expect(
+            File('${tmp.path}/lib/src/spread_tight.dart').readAsStringSync(),
+            contains("Text([...width2.toString().split('')].join())"),
+          );
+          expect(
+            File('${tmp.path}/lib/src/labels_comment.dart').readAsStringSync(),
+            contains('Text((/* axis */ width: width2).width.toString())'),
+          );
+          expect(
+            File('${tmp.path}/lib/src/named_closure.dart').readAsStringSync(),
+            contains('(({required int width}) => Text(width.toString()))(width: width2)'),
+          );
+          expect(
+            File('${tmp.path}/lib/src/braces_quoted.dart').readAsStringSync(),
+            contains(r'''Text("${'}'.length - 1 + width2}")'''),
+          );
+          final patternSrc = File('${tmp.path}/lib/src/pattern_shorthand.dart').readAsStringSync();
+          expect(patternSrc, contains('switch ((width: width2))'));
+          expect(patternSrc, contains('(:final width) => width.toString()'));
+          expect(
+            File('${tmp.path}/lib/src/adjacent_interp.dart').readAsStringSync(),
+            contains(r"Text('$width2$width2'.substring(1))"),
+          );
+          expect(
+            File('${tmp.path}/lib/src/trivia_named_arg.dart').readAsStringSync(),
+            contains('SizedBox(/* size */ width: 10, child: Text(width2.toString()))'),
+          );
+          expect(
+            File('${tmp.path}/lib/src/for_in_outer.dart').readAsStringSync(),
+            contains('for (final width in [width2]) width'),
+          );
+          final ifCaseSrc = File('${tmp.path}/lib/src/if_case_shadow.dart').readAsStringSync();
+          expect(ifCaseSrc, contains('if (width2 case final width when width >= 0)'));
+          expect(
+            File('${tmp.path}/lib/src/nested_silent.dart').readAsStringSync(),
+            contains(r'''Text('$i2$i2|${[...i2.toString().split('')].join()}|${'}'.length - 1 + i2}')'''),
+          );
+
+          final pubGet = Process.runSync('flutter', ['pub', 'get'], workingDirectory: tmp.path);
+          expect(pubGet.exitCode, 0, reason: 'flutter pub get failed:\n${pubGet.stdout}\n${pubGet.stderr}');
+
+          final analyzeRes = Process.runSync(
+            'flutter',
+            ['analyze', '--fatal-infos', '--fatal-warnings'],
+            workingDirectory: tmp.path,
+          );
+          expect(analyzeRes.exitCode, 0, reason: 'flutter analyze failed:\n${analyzeRes.stdout}\n${analyzeRes.stderr}');
+
+          final testDir = Directory('${tmp.path}/test')..createSync(recursive: true);
+          File('${testDir.path}/audit17_runtime_test.dart').writeAsStringSync('''
+import 'package:flutter/material.dart';
+import 'package:flutter_test/flutter_test.dart';
+import 'package:h2f_wave3_audit17/h2f_wave3_audit17.dart';
+
+void main() {
+  for (final (name, page) in screens.take(10)) {
+    testWidgets('Audit #17 \$name renders expected tiles', (tester) async {
+      await tester.pumpWidget(MaterialApp(home: Scaffold(body: page)));
+      await tester.pumpAndSettle();
+      expect(tester.widgetList<Text>(find.byType(Text)).map((t) => t.data).toList(), ['0', '1', '2', 'Sep']);
+    });
+  }
+
+  testWidgets('Audit #17 nested_silent uses inner i2 across interpolation, spread, and braced quotes', (tester) async {
+    await tester.pumpWidget(const MaterialApp(home: Scaffold(body: NestedSilent())));
+    await tester.pumpAndSettle();
+    expect(
+      tester.widgetList<Text>(find.byType(Text)).map((t) => t.data).toList(),
+      ['00|0|0', '11|1|1', '22|2|2', '00|0|0', '11|1|1', '22|2|2'],
+    );
+  });
+}
+''');
+
+          final testRes = Process.runSync('flutter', ['test', 'test/audit17_runtime_test.dart'], workingDirectory: tmp.path);
+          expect(testRes.exitCode, 0, reason: 'flutter test failed:\n${testRes.stdout}\n${testRes.stderr}');
+        } finally {
+          if (tmp.existsSync()) tmp.deleteSync(recursive: true);
+        }
+      },
+    );
   });
 }

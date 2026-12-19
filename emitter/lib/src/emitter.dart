@@ -13,6 +13,7 @@ import 'package:characters/characters.dart';
 
 import 'code.dart';
 import 'components.dart';
+import 'dart_rename.dart';
 import 'css/color.dart';
 import 'css/font.dart';
 import 'css/length.dart';

@@ -759,172 +759,6 @@ extension _PureStates on Emitter {
         collectAllIds(d.body, d.subst);
       }
 
-      bool isIdentStart(int c) =>
-          (c >= 65 && c <= 90) || (c >= 97 && c <= 122) || c == 95 || c == 36;
-      bool isIdentPart(int c) => isIdentStart(c) || (c >= 48 && c <= 57);
-
-      String renameCode(String code, String oldId, String newId) {
-        if (!code.contains(oldId)) return code;
-        final out = StringBuffer();
-        var i = 0;
-        final n = code.length;
-        final delims = <int>[];
-        int prevNonSpaceIdx(int pos) {
-          var p = pos - 1;
-          while (p >= 0 && (code.codeUnitAt(p) == 32 || code.codeUnitAt(p) == 9 || code.codeUnitAt(p) == 10 || code.codeUnitAt(p) == 13)) {
-            p--;
-          }
-          return p;
-        }
-
-        int nextNonSpaceIdx(int pos) {
-          var p = pos;
-          while (p < n && (code.codeUnitAt(p) == 32 || code.codeUnitAt(p) == 9 || code.codeUnitAt(p) == 10 || code.codeUnitAt(p) == 13)) {
-            p++;
-          }
-          return p;
-        }
-
-        while (i < n) {
-          final ch = code.codeUnitAt(i);
-          // Line comment `// ...` or block comment `/* ... */`.
-          if (ch == 47 && i + 1 < n) {
-            final nextCh = code.codeUnitAt(i + 1);
-            if (nextCh == 47) {
-              final nl = code.indexOf('\n', i + 2);
-              final end = nl < 0 ? n : nl + 1;
-              out.write(code.substring(i, end));
-              i = end;
-              continue;
-            }
-            if (nextCh == 42) {
-              final close = code.indexOf('*/', i + 2);
-              final end = close < 0 ? n : close + 2;
-              out.write(code.substring(i, end));
-              i = end;
-              continue;
-            }
-          }
-          // Raw string literal: r'...' / r"..." / r'''...''' / r"""..."""
-          if (ch == 114 &&
-              i + 1 < n &&
-              (code.codeUnitAt(i + 1) == 39 || code.codeUnitAt(i + 1) == 34) &&
-              (i == 0 || !isIdentPart(code.codeUnitAt(i - 1)))) {
-            final q = code.codeUnitAt(i + 1);
-            final triple = i + 3 < n && code.codeUnitAt(i + 2) == q && code.codeUnitAt(i + 3) == q;
-            final delim = triple ? String.fromCharCodes([q, q, q]) : String.fromCharCode(q);
-            final end = code.indexOf(delim, i + 1 + delim.length);
-            if (end < 0) {
-              out.write(code.substring(i));
-              break;
-            }
-            out.write(code.substring(i, end + delim.length));
-            i = end + delim.length;
-            continue;
-          }
-          // Normal string literal with interpolation support.
-          if (ch == 39 || ch == 34) {
-            final q = ch;
-            final triple = i + 2 < n && code.codeUnitAt(i + 1) == q && code.codeUnitAt(i + 2) == q;
-            final delimLen = triple ? 3 : 1;
-            out.write(code.substring(i, i + delimLen));
-            i += delimLen;
-            while (i < n) {
-              final c = code.codeUnitAt(i);
-              if (c == 92 && i + 1 < n) {
-                out.write(code.substring(i, i + 2));
-                i += 2;
-                continue;
-              }
-              if (c == 36) {
-                if (i + 1 < n && code.codeUnitAt(i + 1) == 123) {
-                  // `${...}` interpolation
-                  var depth = 1;
-                  var j = i + 2;
-                  while (j < n && depth > 0) {
-                    final cj = code.codeUnitAt(j);
-                    if (cj == 123) depth++;
-                    if (cj == 125) depth--;
-                    j++;
-                  }
-                  final inner = code.substring(i + 2, j - (depth == 0 ? 1 : 0));
-                  out.write(r'${');
-                  out.write(renameCode(inner, oldId, newId));
-                  if (depth == 0) out.write('}');
-                  i = j;
-                  continue;
-                }
-                if (i + 1 < n && isIdentStart(code.codeUnitAt(i + 1))) {
-                  var j = i + 2;
-                  while (j < n && isIdentPart(code.codeUnitAt(j))) {
-                    j++;
-                  }
-                  final ident = code.substring(i + 1, j);
-                  out.write(r'$');
-                  out.write(ident == oldId ? newId : ident);
-                  i = j;
-                  continue;
-                }
-              }
-              if (triple) {
-                if (i + 2 < n && code.codeUnitAt(i) == q && code.codeUnitAt(i + 1) == q && code.codeUnitAt(i + 2) == q) {
-                  out.write(code.substring(i, i + 3));
-                  i += 3;
-                  break;
-                }
-              } else if (c == q) {
-                out.writeCharCode(q);
-                i++;
-                break;
-              }
-              out.writeCharCode(c);
-              i++;
-            }
-            continue;
-          }
-          if (ch == 40 || ch == 91 || ch == 123) {
-            delims.add(ch);
-            out.writeCharCode(ch);
-            i++;
-            continue;
-          }
-          if (ch == 41 || ch == 93 || ch == 125) {
-            if (delims.isNotEmpty) delims.removeLast();
-            out.writeCharCode(ch);
-            i++;
-            continue;
-          }
-          if (isIdentStart(ch)) {
-            var j = i + 1;
-            while (j < n && isIdentPart(code.codeUnitAt(j))) {
-              j++;
-            }
-            final ident = code.substring(i, j);
-            if (ident == oldId) {
-              final prev = prevNonSpaceIdx(i);
-              final next = nextNonSpaceIdx(j);
-              final isProp = prev >= 0 && code.codeUnitAt(prev) == 46;
-              final isSymbol = prev >= 0 && code.codeUnitAt(prev) == 35;
-              final isLabel =
-                  next < n &&
-                  code.codeUnitAt(next) == 58 &&
-                  delims.isNotEmpty &&
-                  delims.last == 40 &&
-                  prev >= 0 &&
-                  (code.codeUnitAt(prev) == 40 || code.codeUnitAt(prev) == 44);
-              out.write(!isProp && !isSymbol && !isLabel ? newId : ident);
-            } else {
-              out.write(ident);
-            }
-            i = j;
-            continue;
-          }
-          out.writeCharCode(ch);
-          i++;
-        }
-        return out.toString();
-      }
-
       X renameFreeInSubtree(X root, String oldId, String newId, Map<X, X> defSubst, {required bool isIndexed}) {
         final memo = Map<X, X>.identity();
         X visit(X x) {
@@ -1044,7 +878,7 @@ extension _PureStates on Emitter {
               return memo[f] = identical(nb, f.body) ? f : Fn(f.params, nb);
             case Then t:
               final nt = visit(t.target);
-              final ns = isIndexed ? t.suffix : renameCode(t.suffix, oldId, newId);
+              final ns = isIndexed ? t.suffix : renameDartSuffix(t.suffix, oldId, newId);
               return memo[t] = identical(nt, t.target) && ns == t.suffix ? t : Then(nt, ns);
             case Pick p:
               var changed = false;
@@ -1062,7 +896,7 @@ extension _PureStates on Emitter {
               return memo[c] = identical(ni, c.item) ? c : Cond(c.test, ni);
             case ForX f:
               final nd = f.data == null ? null : visit(f.data!);
-              final nextCount = f.countExpr == null ? null : renameCode(f.countExpr!, oldId, newId);
+              final nextCount = f.countExpr == null ? null : renameDartExpression(f.countExpr!, oldId, newId);
               final curB = f.countExpr != null ? f.binder : (f.count != null ? 'i' : f.binder);
               final nb = curB == oldId ? f.body : visit(f.body);
               if (identical(nd, f.data) && nextCount == f.countExpr && identical(nb, f.body)) {
@@ -1086,14 +920,14 @@ extension _PureStates on Emitter {
               return memo[r] = changed ? RecordX(fields) : r;
             case Lit l:
               if (l.k || (isIndexed && !l.hostExpr)) return l;
-              final nc = renameCode(l.code, oldId, newId);
+              final nc = renameDartExpression(l.code, oldId, newId);
               return nc == l.code ? l : Lit(nc, k: false, hostExpr: l.hostExpr);
             case Param p:
               if (isIndexed) return p;
               if (p.name.startsWith('context.') || p.name.startsWith('styles.') || p.name.startsWith('tokens.')) {
                 return p;
               }
-              final nn = renameCode(p.name, oldId, newId);
+              final nn = renameDartExpression(p.name, oldId, newId);
               return nn == p.name ? p : Param(nn);
             case Tap _ || Tok _:
               return x;
@@ -1274,7 +1108,7 @@ extension _PureStates on Emitter {
               final mustRename =
                   curB.isNotEmpty && (active.contains(curB) || (curB != '_' && curB.startsWith('_')));
               if (mustRename) {
-                final stripped = curB.startsWith('_') ? curB.replaceFirst(RegExp(r'^_+'), '') : curB;
+                final stripped = curB.replaceFirst(RegExp(r'^[_$]+'), '').replaceAll(r'$', '');
                 final firstCode = stripped.isEmpty ? 0 : stripped.codeUnitAt(0);
                 final isAsciiLetter = (firstCode >= 65 && firstCode <= 90) || (firstCode >= 97 && firstCode <= 122);
                 final rawBase = stripped.isEmpty
