@@ -952,6 +952,56 @@ extension _Flex on Emitter {
     final hasCapW = maxW != null && maxW.isFixed;
     final stretchAutoW = !fullW && !row && hRaw == 'stretch';
     final childTightW = (fullW || stretchAutoW) && !hasCapW && alignment == 'Alignment.topLeft';
+    final m = _marginEdges(k);
+    final nFrame = _padding(n) + _border(n);
+    final nW = _bb(n, 'width', horizontal: true);
+    final nMaxW = _bb(n, 'max-width', horizontal: true);
+    final ancW = _ancestorRoomW(n, allowRootFloor: true, bandFloor: true);
+    double? roomW;
+    if (nW != null && nW.isPx) {
+      roomW = nW.px - nFrame.h;
+    } else if (ancW != null) {
+      roomW = math.min(ancW, page.bands.length > 1 ? ancW : 320.0) - nFrame.h;
+    }
+    if (nMaxW != null && nMaxW.isPx) {
+      roomW = roomW == null ? nMaxW.px - nFrame.h : math.min(roomW, nMaxW.px - nFrame.h);
+    }
+    final nH = _bb(n, 'height', horizontal: false);
+    final nMaxH = _bb(n, 'max-height', horizontal: false);
+    final hasFiniteMaxH = inner.tightH ||
+        (nH != null && nH.isFixed) ||
+        (nMaxH != null && nMaxH.keyword != 'none');
+    double? roomH;
+    if (nH != null && nH.isPx) roomH = nH.px - nFrame.v;
+    if (nMaxH != null && nMaxH.isPx) {
+      roomH = roomH == null ? nMaxH.px - nFrame.v : math.min(roomH, nMaxH.px - nFrame.v);
+    }
+    final kMinW = _bb(k, 'min-width', horizontal: true);
+    final kH = _bb(k, 'height', horizontal: false);
+    final kMinH = _bb(k, 'min-height', horizontal: false);
+    // `Align` clamps its child to the container's finite max constraints; retain
+    // `FlexLine` whenever the child's full outer border-box + margin minimum or
+    // stated size on either axis could exceed the container's inner room.
+    if (kMinW != null && !kMinW.isAuto && !kMinW.isZero) {
+      if (!kMinW.isPx || roomW == null || kMinW.px + m.h > roomW - 0.5) return null;
+    }
+    if (hasFiniteMaxH) {
+      if (kH != null && !kH.isAuto) {
+        if (!kH.isPx || roomH == null || kH.px + m.v > roomH - 0.5) return null;
+      }
+      if (kMinH != null && !kMinH.isAuto && !kMinH.isZero) {
+        if (!kMinH.isPx || roomH == null || kMinH.px + m.v > roomH - 0.5) return null;
+      }
+      if (!fullW && (kH == null || kH.isAuto)) {
+        if (roomH == null) return null;
+        final estH = _estColumnItemHeight(k, availW: roomW ?? 320.0, worstCaseText: true);
+        if (estH == null || estH + m.v > roomH - 0.5) return null;
+      }
+    }
+    if (!fullW && !stretchAutoW) {
+      final estW = _estNaturalNodeW(k, ahemSafe: true);
+      if (roomW == null || estW == null || estW + m.h + 4 > roomW) return null;
+    }
     X child;
     if (fullW || stretchAutoW) {
       child = _box(
@@ -966,18 +1016,9 @@ extension _Flex on Emitter {
       child = _box(k, row ? const Ctx(Parent.row) : const Ctx(Parent.column, tightW: true));
       if (!_contentWide(child)) {
         if (_needsTrueMinIntrinsicWidth(n)) return null;
-        final fitsNarrow = _shortRigid(k) ||
-            _unbreakable(k) ||
-            (() {
-              final ancW = _ancestorRoomW(n, allowRootFloor: true, bandFloor: true);
-              final estW = _estNaturalNodeW(k);
-              return ancW != null && estW != null && estW + (_padding(n) + _border(n)).h + 8 <= ancW;
-            })();
-        if (!fitsNarrow) return null;
         child = Call('IntrinsicWidth', named: {'child': child});
       }
     }
-    final m = _marginEdges(k);
     if (!m.isZero) {
       child = Call('Padding', named: {'padding': _insets(m, prop: 'margin', of: k), 'child': child});
     }
@@ -1707,8 +1748,11 @@ extension _Flex on Emitter {
         }
       } else if (shrinkIdx.length > 1) {
         final nBoxFit = _bb(n, 'width', horizontal: true);
-        final ancRoomFit =
+        final rawAncRoomFit =
             (nBoxFit != null && nBoxFit.isPx) ? nBoxFit.px : _ancestorRoomW(n, allowRootFloor: true, bandFloor: true);
+        final ancRoomFit = (nBoxFit != null && nBoxFit.isPx) || page.bands.length > 1 || rawAncRoomFit == null
+            ? rawAncRoomFit
+            : math.min(rawAncRoomFit, 320.0);
         final canOverflowRow = knownW &&
             !hasAutoH &&
             !horizScroll &&
@@ -1859,16 +1903,42 @@ extension _Flex on Emitter {
             }
           }
         }
-        // When Ahem-safe checks still leave >1 shrinking item (so the row would
-        // otherwise bail to `FlexLine`), promote rigid `OverflowBox(child: Row)`
-        // whenever calibrated system-font metrics confirm all items fit on one
-        // line (`canOverflowRow` ensures zero RenderFlex overflow even under Ahem).
+        // When Ahem-safe checks still leave >1 shrinking item, ONLY promote to
+        // rigid `OverflowBox(child: Row)` when EVERY remaining shrinking item is
+        // genuinely unshrinkable under CSS Flexbox §4.5 (single unbroken word
+        // with `min-width: auto`, no clip, no break-word/break-all). Wrappable
+        // default-shrink items (like multi-word nav labels) MUST retain
+        // `FlexLine` so `TextScaler.linear(1.5)` / Ahem wraps instead of pushing
+        // items offscreen.
+        bool isUnshrinkableSingleWord(Kid k) {
+          if (k is Run) {
+            if (runUnbreakable) return true;
+            final txt = k.text.trim();
+            return txt.isNotEmpty && RegExp(r'^[A-Za-z0-9._$%+&@#:]+$').hasMatch(txt);
+          }
+          final kn = k as Node;
+          if ((_num(kn['flex-shrink']) ?? 1) == 0) return true;
+          if (_unbreakable(kn) && !_isScrollContainer(kn)) return true;
+          if (_leastZero(kn, row: true) || kn['text-overflow'] == 'ellipsis') return false;
+          if (const {'break-word', 'anywhere'}.contains(kn['overflow-wrap']) || kn['word-break'] == 'break-all') {
+            return false;
+          }
+          final kw = _bb(kn, 'width', horizontal: true);
+          if (kw != null && !kw.isAuto) return false;
+          if (kn.elementKids.isNotEmpty) return false;
+          if (_isFlexBox(kn) && !_columnFlex(kn)) return false;
+          if (_display(kn).contains('grid')) return false;
+          final txt = Emitter._textOf(kn).trim();
+          return txt.isNotEmpty && RegExp(r'^[A-Za-z0-9._$%+&@#:]+$').hasMatch(txt);
+        }
+
         final remAfterAhem = [for (final i in shrinkIdx) if (kinds[i] == _Along.shrinks) i];
         if (remAfterAhem.length > 1 &&
             canOverflowRow &&
             !gapViewport &&
             ancRoomFit != null &&
             (inner.parent != Parent.flexLine || !parentSqueezes || parentFitsNatural) &&
+            remAfterAhem.every((i) => isUnshrinkableSingleWord(items[i])) &&
             _estimatedRigidFit(
               n,
               items,
@@ -1877,7 +1947,7 @@ extension _Flex on Emitter {
               ahemSafe: false,
             )) {
           for (final i in shrinkIdx) {
-            if (!explicitShrink(items[i])) kinds[i] = _Along.rigid;
+            if (!explicitShrink(items[i]) && isUnshrinkableSingleWord(items[i])) kinds[i] = _Along.rigid;
           }
         }
       }

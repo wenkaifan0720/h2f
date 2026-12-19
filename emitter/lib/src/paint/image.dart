@@ -92,8 +92,14 @@ extension _Images on Emitter {
     caseSensitive: false,
   );
   static final _svgProtectedWsBlocks = RegExp(r'<(text|style)\b[^>]*>[\s\S]*?</\1>', caseSensitive: false);
-  static final _svgIdRef = RegExp(r'''url\(\s*#([^)\s"']+)|(?:xlink:)?href\s*=\s*["']#([^"']+)["']''', caseSensitive: false);
+  static final _svgUrlIdRefRx = RegExp(r'''url\(\s*(["']?)#([^)"'\s]+)\1\s*\)''', caseSensitive: false);
+  static final _svgHrefIdRefRx = RegExp(r'''(?:xlink:)?href\s*=\s*(["'])#([^"']+)\1''', caseSensitive: false);
   static final _svgIdAttr = RegExp(r'''\s+id\s*=\s*(?:"([^"]*)"|'([^']*)')''', caseSensitive: false);
+
+  static Set<String> _collectSvgIdRefs(String markup) => <String>{
+    for (final m in _svgUrlIdRefRx.allMatches(markup)) m[2]!,
+    for (final m in _svgHrefIdRefRx.allMatches(markup)) m[2]!,
+  };
   static final _svgRgbColor = RegExp(
     r'rgba?\(\s*(\d{1,3})\s*,\s*(\d{1,3})\s*,\s*(\d{1,3})(?:\s*,\s*1(?:\.0+)?)?\s*\)',
     caseSensitive: false,
@@ -130,10 +136,40 @@ extension _Images on Emitter {
   static final _svgTagOrDirectiveRx = RegExp(
     r'''<!--[\s\S]*?-->|<!\[CDATA\[[\s\S]*?\]\]>|<(?:!|\?)[^>]*>|</?[a-zA-Z][\w:.-]*(?:[^>"']|"[^"]*"|'[^']*')*>''',
   );
-  static final _svgLongFloatRx = RegExp(r'\d+\.\d{6,}');
-  static final _svgUrlIdRefRx = RegExp(r'''url\(\s*#([^)\s"']+)\s*\)''', caseSensitive: false);
+  static final _svgSingleNumRx = RegExp(r'^([+-]?(?:\d+\.\d+|\d+\.?|\.\d+))(%|px|em|rem|pt|cm|mm|in)?$', caseSensitive: false);
+  static final _svgNumTokenRx = RegExp(r'[+-]?(?:\d+\.\d+|\d+\.?|\.\d+)(?:[eE][+-]?\d+)?');
+  static final _svgTransformFnRx = RegExp(
+    r'\b(matrix|translate|scale|rotate|skewX|skewY)\s*\(([^)]*)\)',
+    caseSensitive: false,
+  );
+  static const _svgSingleNumAttrs = {
+    'x1',
+    'y1',
+    'x2',
+    'y2',
+    'cx',
+    'cy',
+    'r',
+    'rx',
+    'ry',
+    'fx',
+    'fy',
+    'width',
+    'height',
+    'offset',
+    'stroke-width',
+    'stroke-miterlimit',
+    'stroke-dashoffset',
+    'opacity',
+    'fill-opacity',
+    'stroke-opacity',
+    'stop-opacity',
+    'font-size',
+  };
+  static const _svgNumListAttrs = {'viewbox', 'points', 'stroke-dasharray', 'x', 'y', 'dx', 'dy'};
+  static const _svgTransformAttrs = {'transform', 'gradienttransform', 'patterntransform'};
   static const _svgIgnoredAttrNames = {'class', 'role', 'focusable', 'layer-name', 'xmlns:xlink'};
-  static const _svgNoFloatAttrs = {'id', 'href', 'xlink:href', 'xmlns', 'font-family'};
+  static const _svgNoColorRewriteAttrs = {'id', 'href', 'xlink:href', 'xmlns', 'font-family'};
   static const _svgPaintServerContainerTags = {
     'defs',
     'symbol',
@@ -153,8 +189,6 @@ extension _Images on Emitter {
     'stroke-linejoin',
     'stroke-miterlimit',
     'stroke-dasharray',
-    'stroke-opacity',
-    'fill-opacity',
     'fill-rule',
     'dominant-baseline',
     'font-family',
@@ -170,8 +204,6 @@ extension _Images on Emitter {
     'stroke-linejoin': 'miter',
     'stroke-miterlimit': '4',
     'stroke-dasharray': 'none',
-    'stroke-opacity': '1',
-    'fill-opacity': '1',
     'fill-rule': 'nonzero',
     'dominant-baseline': 'auto',
     'font-style': 'normal',
@@ -186,25 +218,177 @@ extension _Images on Emitter {
       nameLower.startsWith('aria-') ||
       nameLower.startsWith('data-');
 
-  /// Rounds IEEE-754 precision artifacts (`\d+\.\d{6,}` -> 4 decimals trimmed),
-  /// leaving scientific notation, tiny non-zero numbers `< 1e-3`, and SVG path
-  /// implicit-decimal adjacency (`.5`) intact.
-  static String _roundSvgFloats(String val) {
-    if (!val.contains('.')) return val;
-    return val.replaceAllMapped(_svgLongFloatRx, (m) {
-      if (m.end < val.length) {
-        final next = val.codeUnitAt(m.end);
-        if (next == 0x65 || next == 0x45) return m[0]!; // scientific notation e/E
+  /// Simplifies only exact trailing fractional zeros (`10.00` -> `10`) and
+  /// genuine IEEE-754 float tails (`184.60000000000002` -> `184.6`,
+  /// `0.6699999999999999` -> `0.67`) whose shortened decimal parses within
+  /// `max(1e-12, |v| * 1e-9)` without ever collapsing a non-zero number to `0`
+  /// or altering meaningful small geometry (`0.001249`, `.999999`).
+  static String _cleanFloatTail(String rawNum) {
+    if (!rawNum.contains('.') || rawNum.contains('e') || rawNum.contains('E')) return rawNum;
+    final v = double.tryParse(rawNum);
+    if (v == null || !v.isFinite) return rawNum;
+    if (v == 0.0) return '0';
+    final tol = math.max(1e-12, v.abs() * 1e-9);
+    for (var prec = 0; prec <= 8; prec++) {
+      var cand = v.toStringAsFixed(prec);
+      if (cand.contains('.')) {
+        cand = cand.replaceFirst(RegExp(r'0+$'), '').replaceFirst(RegExp(r'\.$'), '');
       }
-      final v = double.tryParse(m[0]!);
-      if (v == null || !v.isFinite || (v > 0 && v < 1e-3)) return m[0]!;
-      var s = v.toStringAsFixed(4).replaceFirst(RegExp(r'0+$'), '').replaceFirst(RegExp(r'\.$'), '');
-      if (s.isEmpty) s = '0';
-      if (!s.contains('.') && m.end < val.length && val.codeUnitAt(m.end) == 0x2E) {
-        return '$s ';
+      if (cand == '-0' || cand.isEmpty) cand = '0';
+      if (cand.length >= rawNum.length) continue;
+      final r = double.tryParse(cand);
+      if (r == null || r == 0.0) continue;
+      if ((r - v).abs() <= tol) return cand;
+    }
+    return rawNum;
+  }
+
+  /// Cleans IEEE-754 float tails on a space/comma-separated list of numeric
+  /// tokens (e.g. `viewBox`, `points`, `stroke-dasharray`, `x`/`y`/`dx`/`dy`).
+  /// Returns [raw] verbatim if any token is non-numeric (e.g. `none`).
+  static String _cleanSvgNumListFloats(String raw, {bool allowUnits = false}) {
+    if (!raw.contains('.')) return raw;
+    final buf = StringBuffer();
+    var pos = 0;
+    var changed = false;
+    final sepRx = RegExp(r'[\s,]+');
+    while (pos < raw.length) {
+      final sep = sepRx.matchAsPrefix(raw, pos);
+      if (sep != null) {
+        buf.write(raw.substring(sep.start, sep.end));
+        pos = sep.end;
+        continue;
       }
-      return s;
+      final nextSep = sepRx.firstMatch(raw.substring(pos));
+      final end = nextSep == null ? raw.length : pos + nextSep.start;
+      final tok = raw.substring(pos, end);
+      final m = _svgSingleNumRx.firstMatch(tok);
+      if (m == null || (!allowUnits && m[2] != null)) return raw;
+      final clean = _cleanFloatTail(m[1]!);
+      if (clean != m[1]) changed = true;
+      buf
+        ..write(clean)
+        ..write(m[2] ?? '');
+      pos = end;
+    }
+    return changed ? buf.toString() : raw;
+  }
+
+  /// Cleans IEEE-754 float tails inside SVG transform function argument lists.
+  static String _cleanSvgTransformFloats(String raw) {
+    if (!raw.contains('.')) return raw;
+    return raw.replaceAllMapped(_svgTransformFnRx, (fm) {
+      final args = fm[2]!;
+      if (!args.contains('.')) return fm[0]!;
+      final cleaned = _cleanSvgNumListFloats(args);
+      if (cleaned == args) return fm[0]!;
+      final openIdx = fm[0]!.indexOf('(');
+      return '${fm[0]!.substring(0, openIdx + 1)}$cleaned)';
     });
+  }
+
+  /// Left-to-right SVG 1.1 path data tokenizer that cleans only genuine
+  /// IEEE-754 float tails on complete path numbers (respecting leading-dot
+  /// numbers like `10.5.999999`, exponents, and 1-char arc flags `0`/`1`) and
+  /// inserts a space separator whenever shortening could fuse adjacent tokens.
+  static String _cleanSvgPathFloats(String d) {
+    if (!d.contains('.')) return d;
+    final buf = StringBuffer();
+    var pos = 0;
+    String? cmd;
+    var argIdx = 0;
+    var prevWasNum = false;
+    var prevIsFlag = false;
+    var prevHasDot = false;
+    var prevHasExp = false;
+    var hadSep = false;
+    var changed = false;
+
+    while (pos < d.length) {
+      final cu = d.codeUnitAt(pos);
+      if (cu == 0x20 || cu == 0x09 || cu == 0x0A || cu == 0x0D || cu == 0x2C) {
+        buf.writeCharCode(cu);
+        hadSep = true;
+        pos++;
+        continue;
+      }
+      final ch = d[pos];
+      if ((cu >= 0x41 && cu <= 0x5A) || (cu >= 0x61 && cu <= 0x7A)) {
+        switch (ch) {
+          case 'M' || 'm' || 'Z' || 'z' || 'L' || 'l' || 'H' || 'h' || 'V' || 'v' ||
+               'C' || 'c' || 'S' || 's' || 'Q' || 'q' || 'T' || 't' || 'A' || 'a':
+            buf.writeCharCode(cu);
+            cmd = ch;
+            argIdx = 0;
+            prevWasNum = false;
+            prevIsFlag = false;
+            prevHasDot = false;
+            prevHasExp = false;
+            hadSep = false;
+            pos++;
+            continue;
+          default:
+            return d;
+        }
+      }
+      if (cmd == null) return d;
+      if ((cmd == 'a' || cmd == 'A') && (argIdx % 7 == 3 || argIdx % 7 == 4)) {
+        if (cu != 0x30 && cu != 0x31) return d;
+        buf.writeCharCode(cu);
+        argIdx++;
+        prevWasNum = true;
+        prevIsFlag = true;
+        prevHasDot = false;
+        prevHasExp = false;
+        hadSep = false;
+        pos++;
+        continue;
+      }
+      final m = _svgNumTokenRx.matchAsPrefix(d, pos);
+      if (m == null) return d;
+      final rawTok = m[0]!;
+      final clean = _cleanFloatTail(rawTok);
+      if (clean != rawTok) changed = true;
+      if (prevWasNum && !prevIsFlag && !hadSep) {
+        final first = clean.codeUnitAt(0);
+        final startsDigit = first >= 0x30 && first <= 0x39;
+        final startsDot = first == 0x2E;
+        if (startsDigit || (startsDot && !prevHasDot && !prevHasExp)) {
+          buf.write(' ');
+          changed = true;
+        }
+      }
+      buf.write(clean);
+      argIdx++;
+      prevWasNum = true;
+      prevIsFlag = false;
+      prevHasDot = clean.contains('.');
+      prevHasExp = clean.contains('e') || clean.contains('E');
+      hadSep = false;
+      pos = m.end;
+    }
+    return changed ? buf.toString() : d;
+  }
+
+  /// Applies `_cleanFloatTail` strictly to allowlisted numeric SVG attributes
+  /// (never touching `id`, `href`, `url(#...)`, CSS strings, or `<text>`).
+  static String _cleanSvgAttrFloats(String lower, String val) {
+    if (!val.contains('.')) return val;
+    if (lower == 'd') return _cleanSvgPathFloats(val);
+    if (_svgSingleNumAttrs.contains(lower)) {
+      final m = _svgSingleNumRx.firstMatch(val.trim());
+      if (m == null) return val;
+      final clean = _cleanFloatTail(m[1]!);
+      return clean == m[1] ? val : '$clean${m[2] ?? ''}';
+    }
+    if (_svgNumListAttrs.contains(lower)) {
+      final allowUnits = lower != 'viewbox' && lower != 'points';
+      return _cleanSvgNumListFloats(val, allowUnits: allowUnits);
+    }
+    if (_svgTransformAttrs.contains(lower)) {
+      return _cleanSvgTransformFloats(val);
+    }
+    return val;
   }
 
   static String? _normSvgNum(String raw, {bool allowPx = false}) {
@@ -222,6 +406,11 @@ extension _Images on Emitter {
   static String? _normSvgColor(String raw) {
     final s = raw.trim().toLowerCase();
     if (s.isEmpty || s.startsWith('url(')) return null;
+    // Preserve translucent colors (`#rgba`, `#rrggbbaa`, `rgba(...)`, `hsla(...)`,
+    // CSS Color 4 `/`) because `vector_graphics_compiler` extracts their alpha
+    // into a group `saveLayer` and clears opacity on descendants.
+    if (s.contains('/') || s.startsWith('rgba(') || s.startsWith('hsla(')) return null;
+    if (s.startsWith('#') && (s.length == 5 || s.length == 9)) return null;
     if (s == 'black') return '#000';
     if (s == 'white') return '#fff';
     if (s.length == 7 &&
@@ -258,9 +447,7 @@ extension _Images on Emitter {
   /// encounter order to short valid XML NCName sequential IDs (`a`, `b`, ...),
   /// deduplicating otherwise-identical SVGs with different HTML ID prefixes.
   static String _canonicalizeSvgIds(String markup) {
-    final refIds = <String>{
-      for (final m in _svgIdRef.allMatches(markup)) (m[1] ?? m[2])!,
-    };
+    final refIds = _collectSvgIdRefs(markup);
     if (refIds.isEmpty) return markup;
 
     final definedIds = <String>[];
@@ -331,8 +518,9 @@ extension _Images on Emitter {
         }
         if (val.contains('url(') && val.contains('#')) {
           final replaced = val.replaceAllMapped(_svgUrlIdRefRx, (um) {
-            final mapped = mapping[um[1]!];
-            return mapped == null ? um[0]! : 'url(#$mapped)';
+            final uq = um[1]!;
+            final mapped = mapping[um[2]!];
+            return mapped == null ? um[0]! : 'url($uq#$mapped$uq)';
           });
           if (replaced != val) {
             changed = true;
@@ -369,9 +557,7 @@ extension _Images on Emitter {
     }
 
     final hasStyleTag = RegExp(r'<style\b', caseSensitive: false).hasMatch(out);
-    final refIds = <String>{
-      for (final m in _svgIdRef.allMatches(out)) (m[1] ?? m[2])!,
-    };
+    final refIds = _collectSvgIdRefs(out);
 
     final tagStack = <({String tag, Map<String, String> env, bool paintServer})>[];
     var paintServerDepth = 0;
@@ -411,7 +597,7 @@ extension _Images on Emitter {
       // Parse attributes and apply lossless per-attribute cleanup first.
       final attrs = <({String name, String lower, String q, String val})>[];
       final ownStyleKeys = <String>{};
-      var triggersSaveLayer = false;
+      final ownAttrNames = <String>{};
       for (final am in _svgAttrRe.allMatches(attrPart)) {
         final name = am[1]!;
         final lower = name.toLowerCase();
@@ -419,10 +605,11 @@ extension _Images on Emitter {
         var val = am[3]!;
         if (_isIgnoredSvgAttr(lower)) continue;
         if (lower == 'id' && !refIds.contains(val)) continue;
-        if (!_svgNoFloatAttrs.contains(lower)) {
+        if (!_svgNoColorRewriteAttrs.contains(lower)) {
           val = val.replaceAllMapped(_svgRgbColor, _rgbToHex);
-          val = _roundSvgFloats(val);
         }
+        val = _cleanSvgAttrFloats(lower, val);
+        ownAttrNames.add(lower);
         if (lower == 'style') {
           for (final d in val.split(';')) {
             final colon = d.indexOf(':');
@@ -430,8 +617,6 @@ extension _Images on Emitter {
             final sk = d.substring(0, colon).trim().toLowerCase();
             final sv = d.substring(colon + 1).trim();
             ownStyleKeys.add(sk);
-            if (sk == 'opacity' && _normSvgNum(sv) != '1') triggersSaveLayer = true;
-            if (sk == 'filter' || sk == 'mask' || sk == 'mix-blend-mode') triggersSaveLayer = true;
             if (nextEnv != null && _svgInheritedAttrs.contains(sk)) {
               final norm = _normSvgAttrVal(sk, sv);
               if (norm != null) {
@@ -441,21 +626,23 @@ extension _Images on Emitter {
               }
             }
           }
-        } else if (lower == 'opacity') {
-          if (_normSvgNum(val) != '1') triggersSaveLayer = true;
-        } else if (lower == 'filter' || lower == 'mask') {
-          triggersSaveLayer = true;
         }
         attrs.add((name: name, lower: lower, q: q, val: val));
       }
 
+      // `vector_graphics_compiler`'s `_parseStrokeAttributes` returns null
+      // (discarding `stroke-opacity` / `opacity`) unless at least one
+      // non-opacity `stroke*` attribute remains on the element.
+      final keepStrokeAttrs = ownAttrNames.contains('stroke-opacity') ||
+          ownStyleKeys.contains('stroke-opacity') ||
+          ownAttrNames.contains('opacity') ||
+          ownStyleKeys.contains('opacity');
+
       final kept = StringBuffer();
       for (final a in attrs) {
         if (!hasStyleTag && !inPaintServer) {
-          if (a.lower == 'opacity' && !ownStyleKeys.contains('opacity') && _normSvgNum(a.val) == '1') {
-            continue;
-          }
-          if (_svgInheritedAttrs.contains(a.lower) && !ownStyleKeys.contains(a.lower)) {
+          final preserveStroke = keepStrokeAttrs && (a.lower == 'stroke' || a.lower.startsWith('stroke-'));
+          if (_svgInheritedAttrs.contains(a.lower) && !ownStyleKeys.contains(a.lower) && !preserveStroke) {
             final norm = _normSvgAttrVal(a.lower, a.val);
             final inherited = parentEnv[a.lower];
             if (norm != null && inherited != null && norm == inherited) {
@@ -468,6 +655,13 @@ extension _Images on Emitter {
                 nextEnv.remove(a.lower);
               }
             }
+          } else if (preserveStroke && nextEnv != null && _svgInheritedAttrs.contains(a.lower)) {
+            final norm = _normSvgAttrVal(a.lower, a.val);
+            if (norm != null) {
+              nextEnv[a.lower] = norm;
+            } else {
+              nextEnv.remove(a.lower);
+            }
           }
         }
         kept
@@ -477,13 +671,6 @@ extension _Images on Emitter {
           ..write(a.q)
           ..write(a.val)
           ..write(a.q);
-      }
-
-      if (nextEnv != null && triggersSaveLayer) {
-        // `vector_graphics_compiler`'s `forSaveLayer()` clears group fill/stroke
-        // opacity when emitting a saveLayer, so never inherit them across it.
-        nextEnv.remove('fill-opacity');
-        nextEnv.remove('stroke-opacity');
       }
 
       if (!isSelfClosing) {

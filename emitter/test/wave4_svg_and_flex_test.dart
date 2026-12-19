@@ -105,13 +105,14 @@ void main() {
     test('rounds IEEE-754 precision artifacts while guarding tiny values, scientific notation, and .5 adjacency', () {
       final out = _emitSingleSvg(
         '<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 400 400">'
-        '<path d="M130 63Q184.60000000000002 60 239 63L13.0000001.5" '
+        '<path d="M130 63Q184.60000000000002 60 239 63L13.000000000000002.5M10.5.999999999999999" '
         'opacity="0.6699999999999999" stroke="#111" stroke-width="1.0000001e-2" fill="none"/>'
         '<circle cx="50" cy="50" r="0.000001" fill="#222"/>'
         '</svg>',
       );
       expect(out, contains('Q184.6 60 239 63'));
       expect(out, contains('L13 .5'));
+      expect(out, contains('M10.5 1'));
       expect(out, contains('opacity="0.67"'));
       expect(out, contains('stroke-width="1.0000001e-2"'));
       expect(out, contains('r="0.000001"'));
@@ -141,8 +142,9 @@ void main() {
       expect(out, contains('<g stroke="#f00"><path d="M2 2L8 8" stroke="#aaaabb"/></g>'));
       // Attributes inside <defs>/<clipPath> are never stripped via outer container inheritance.
       expect(out, contains('<clipPath id="b"><path d="M0 0H100V100H0Z" fill="none" stroke="#aab" stroke-width="2"/></clipPath>'));
-      // Default opacity="1", font-weight="400", letter-spacing="normal", and inherited tspan font attrs stripped.
-      expect(out, isNot(contains('opacity="1"')));
+      // Explicit opacity is preserved (never stripped across save-layer boundaries),
+      // while default font-weight="400", letter-spacing="normal", and inherited tspan font attrs are stripped.
+      expect(out, contains('opacity="1"'));
       expect(out, isNot(contains('font-weight="400"')));
       expect(out, isNot(contains('letter-spacing="normal"')));
       expect(out, contains('<tspan>Hi</tspan>'));
@@ -651,6 +653,653 @@ void main() {
       // Non-empty `FlexCell(frame: ...)` and `TrackCell(rowSpan: 2, ...)` MUST be preserved!
       expect(code, contains('frame:'));
       expect(code, contains('rowSpan: 2'));
+    });
+  });
+
+  group('PR #21 Audit #1 regressions (unit + live Flutter)', () {
+    test('SVG cleanup preserves compact path coords, decimal IDs, small geometry, opacity, and mixed url() quotes', () {
+      // P1 #1: Compact path commands with leading decimals (`fraction`, `adjacent`).
+      final frac = _emitSingleSvg(
+        '<svg xmlns="http://www.w3.org/2000/svg" viewBox="10 0 8 8"><path d="M10.5.999999L10 7L17 7Z" fill="red"/></svg>',
+      );
+      expect(frac, contains('d="M10.5.999999L10 7L17 7Z"'));
+      final adj = _emitSingleSvg(
+        '<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 8 8"><path fill="red" d="M.5.999999L.5 7L7 7Z"/></svg>',
+      );
+      expect(adj, contains('d="M.5.999999L.5 7L7 7Z"'));
+
+      // P1 #2: Decimal fragment IDs (`decimal`, `decimalclip`) stay connected & canonicalized.
+      final decGrad = _emitSingleSvg(
+        '<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 100 100">'
+        '<defs><linearGradient id="grad1.123456"><stop offset="0" stop-color="red"/><stop offset="1" stop-color="blue"/></linearGradient></defs>'
+        '<rect width="100" height="100" fill="url(#grad1.123456)"/></svg>',
+      );
+      expect(decGrad, contains('id="a"'));
+      expect(decGrad, contains('fill="url(#a)"'));
+      expect(decGrad, isNot(contains('1.1235')));
+
+      final decClip = _emitSingleSvg(
+        '<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 100 100">'
+        '<defs><clipPath id="clip1.123456"><rect width="25" height="50"/></clipPath></defs>'
+        '<rect width="100" height="100" fill="red" clip-path="url(#clip1.123456)"/></svg>',
+      );
+      expect(decClip, contains('id="a"'));
+      expect(decClip, contains('clip-path="url(#a)"'));
+      expect(decClip, isNot(contains('1.1235')));
+
+      // P2 #7: Explicit fill-opacity / stroke-opacity (and paired stroke attr for
+      // vector_graphics_compiler `_parseStrokeAttributes`) preserved across save layers.
+      final opReal = _emitSingleSvg(
+        '<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 100 100">'
+        '<g fill="red" fill-opacity="0.5" stroke="blue" stroke-opacity="0.25" stroke-width="20">'
+        '<rect width="100" height="100" fill="red" stroke="blue" stroke-opacity="0.25"/></g></svg>',
+      );
+      expect(opReal, contains('<rect width="100" height="100" stroke="blue" stroke-opacity="0.25"/>'));
+      final opDup = _emitSingleSvg(
+        '<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 100 100">'
+        '<g fill="red" fill-opacity="0.5"><rect width="100" height="100" fill="red" fill-opacity="0.5"/></g></svg>',
+      );
+      expect(opDup, contains('<rect width="100" height="100" fill-opacity="0.5"/>'));
+      final opStyle = _emitSingleSvg(
+        '<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 100 100">'
+        '<g style="fill:red;fill-opacity:0.5"><rect width="100" height="100" fill="red" fill-opacity="0.5"/></g></svg>',
+      );
+      expect(opStyle, contains('<rect width="100" height="100" fill-opacity="0.5"/>'));
+
+      // P2 #8: Small geometry & distinct gradient transforms (`precision`, `scale`, `gradcollision`).
+      final prec = _emitSingleSvg(
+        '<svg xmlns="http://www.w3.org/2000/svg" viewBox="0.001 0 0.0005 0.0005">'
+        '<rect x="0.001249" y="0" width="0.000251" height="0.0005" fill="red"/></svg>',
+      );
+      expect(prec, contains('x="0.001249"'));
+      expect(prec, contains('width="0.000251"'));
+      final scl = _emitSingleSvg(
+        '<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 100 100">'
+        '<g transform="scale(0.001249)"><rect width="40000" height="80000" fill="red"/></g></svg>',
+      );
+      expect(scl, contains('scale(0.001249)'));
+
+      final gradCollRoot = _el(
+        'div',
+        id: 'root',
+        style: const {'display': 'block'},
+        kids: [
+          _el(
+            'svg',
+            id: 'g1',
+            style: const {'width': '160px', 'height': '160px'},
+            svg: '<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 100 100">'
+                '<defs><linearGradient id="old" gradientTransform="translate(0.001211 0) scale(0.001211)">'
+                '<stop offset="0" stop-color="red"/><stop offset="1" stop-color="blue"/></linearGradient></defs>'
+                '<rect width="100" height="100" fill="url(#old)"/></svg>',
+          ),
+          _el(
+            'svg',
+            id: 'g2',
+            style: const {'width': '160px', 'height': '160px'},
+            svg: '<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 100 100">'
+                '<defs><linearGradient id="new" gradientTransform="translate(0.001244 0) scale(0.001244)">'
+                '<stop offset="0" stop-color="red"/><stop offset="1" stop-color="blue"/></linearGradient></defs>'
+                '<rect width="100" height="100" fill="url(#new)"/></svg>',
+          ),
+        ],
+      );
+      final svgs = <String, String>{};
+      (Emitter(_makePage(gradCollRoot, id: 'gradcoll'), Tokens(), options: const Options(plain: true), svgs: svgs)
+            ..lower())
+          .render();
+      expect(svgs.length, 2, reason: '0.001211 and 0.001244 gradientTransforms must NOT collide');
+      expect(svgs.keys.any((s) => s.contains('0.001211')), isTrue);
+      expect(svgs.keys.any((s) => s.contains('0.001244')), isTrue);
+
+      // P2 #10: Mixed bare, single-quoted, and double-quoted url(...) refs (`mixed`, `quotedstyle`).
+      final mixed = _emitSingleSvg(
+        '<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 100 100">'
+        '<defs><linearGradient id="grad"><stop offset="0" stop-color="red"/><stop offset="1" stop-color="blue"/></linearGradient></defs>'
+        '<rect width="100" height="100" fill="url(#grad)"/><rect width="50" height="100" fill="url(\'#grad\')"/></svg>',
+      );
+      expect(mixed, contains('id="a"'));
+      expect(mixed, contains('fill="url(#a)"'));
+      expect(mixed, contains('fill="url(\'#a\')"'));
+      expect(mixed, isNot(contains('#grad')));
+
+      final quotedStyle = _emitSingleSvg(
+        '<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 100 100">'
+        '<defs><linearGradient id="grad"><stop offset="0" stop-color="red"/><stop offset="1" stop-color="blue"/></linearGradient></defs>'
+        '<rect width="100" height="100" style="fill:url(\'#grad\');stroke:url(#grad)"/></svg>',
+      );
+      expect(quotedStyle, contains('id="a"'));
+      expect(quotedStyle, contains("url('#a')"));
+      expect(quotedStyle, contains('url(#a)'));
+      expect(quotedStyle, isNot(contains('#grad')));
+    });
+
+    test('all 10 audit repros pass strict flutter analyze and live Flutter pixel/geometry parity', () async {
+      Page svgPage(String id, String svg, {String w = '160px', String h = '160px'}) => _makePage(
+        _el(
+          'div',
+          id: 'root',
+          style: const {'display': 'block'},
+          kids: [
+            _el('svg', id: 'pic', style: {'display': 'block', 'width': w, 'height': h}, svg: svg),
+          ],
+        ),
+        id: id,
+        width: 390,
+        height: 844,
+      );
+
+      final dynamicGroups = [
+        for (var i = 0; i < 8; i++)
+          '<g><rect x="${5 + i * 10}%" width="5%" height="80" fill="#00aa33"/>'
+          '<text x="${7.5 + i * 10}%" y="100" font-size="10">Label $i</text></g>',
+      ].join();
+
+      Page makeGapReal(String id, String text) => _makePage(
+        _el(
+          'div',
+          id: 'root',
+          style: const {'display': 'block'},
+          kids: [
+            _el(
+              'div',
+              id: 'bar',
+              style: const {
+                'display': 'flex',
+                'flex-direction': 'column',
+                'height': '100px',
+                'row-gap': '16px',
+                'justify-content': 'space-between',
+              },
+              kids: [
+                _el(
+                  'span',
+                  id: 'title',
+                  style: const {'display': 'block', 'background-color': 'rgb(255, 0, 0)'},
+                  text: const {'font-family': 'Arial', 'font-size': '22px', 'color': 'rgb(0, 0, 0)'},
+                  kids: [text],
+                ),
+                _el(
+                  'span',
+                  id: 'footer',
+                  style: const {
+                    'display': 'block',
+                    'background-color': 'rgb(0, 0, 255)',
+                    'height': '40px',
+                    'margin-top': 'auto',
+                  },
+                  text: const {'font-family': 'Arial', 'font-size': '14px', 'color': 'rgb(255, 255, 255)'},
+                  kids: ['Footer'],
+                ),
+              ],
+            ),
+          ],
+        ),
+        id: id,
+        width: 390,
+        height: 844,
+      );
+
+      final navWrapPage = _makePage(
+        _el(
+          'div',
+          id: 'root',
+          style: const {'display': 'block'},
+          kids: [
+            _el(
+              'div',
+              id: 'bar',
+              style: const {'display': 'flex', 'align-items': 'center', 'column-gap': '12px'},
+              kids: [
+                for (final (i, label) in ['My profile', 'New orders', 'My billing', 'Our team'].indexed)
+                  _el(
+                    'span',
+                    id: 'lbl$i',
+                    style: const {'display': 'block'},
+                    text: const {'font-family': 'Arial', 'font-size': '14px', 'color': 'rgb(0, 0, 0)'},
+                    kids: [label],
+                  ),
+              ],
+            ),
+          ],
+        ),
+        id: 'navwrap_screen',
+        width: 390,
+        height: 844,
+      );
+
+      final gapGrowMaxPage = _makePage(
+        _el(
+          'div',
+          id: 'root',
+          style: const {'display': 'block'},
+          kids: [
+            _el(
+              'div',
+              id: 'bar',
+              style: const {
+                'display': 'flex',
+                'flex-direction': 'column',
+                'justify-content': 'space-between',
+                'row-gap': '16px',
+                'height': '240px',
+              },
+              kids: [
+                _el(
+                  'span',
+                  id: 'lbl0',
+                  style: const {'display': 'block', 'background-color': 'rgb(255, 0, 0)', 'height': '40px'},
+                  text: const {'font-family': 'Arial', 'font-size': '14px', 'color': 'rgb(0, 0, 0)'},
+                  kids: ['0'],
+                ),
+                _el(
+                  'span',
+                  id: 'lbl1',
+                  style: const {
+                    'display': 'block',
+                    'background-color': 'rgb(0, 0, 255)',
+                    'height': '40px',
+                    'flex-grow': '1',
+                    'flex-basis': '0px',
+                    'max-height': '60px',
+                  },
+                  text: const {'font-family': 'Arial', 'font-size': '14px', 'color': 'rgb(0, 0, 0)'},
+                  kids: ['1'],
+                ),
+              ],
+            ),
+          ],
+        ),
+        id: 'gapgrowmax_screen',
+        width: 390,
+        height: 844,
+      );
+
+      Page makeAlignBadge(String id, {required String barW, required String minW, String? height}) => _makePage(
+        _el(
+          'div',
+          id: 'root',
+          style: const {'display': 'block'},
+          kids: [
+            _el(
+              'div',
+              id: 'bar',
+              style: {
+                'display': 'flex',
+                'align-items': 'center',
+                'height': '56px',
+                'justify-content': 'flex-end',
+                'width': barW,
+              },
+              kids: [
+                _el(
+                  'span',
+                  id: 'label',
+                  style: {
+                    'display': 'inline-flex',
+                    'background-color': 'rgb(255, 0, 0)',
+                    'justify-content': 'center',
+                    'align-items': 'center',
+                    'min-width': minW,
+                    'padding-left': '16px',
+                    'padding-right': '16px',
+                    'padding-top': '8px',
+                    'padding-bottom': '8px',
+                    if (height != null) 'height': height,
+                  },
+                  text: const {'font-family': 'Arial', 'font-size': '14px', 'color': 'rgb(0, 0, 0)'},
+                  kids: ['Save changes now'],
+                ),
+              ],
+            ),
+          ],
+        ),
+        id: id,
+        width: 390,
+        height: 844,
+      );
+
+      final pages = <Page>[
+        svgPage(
+          'fraction_screen',
+          '<svg xmlns="http://www.w3.org/2000/svg" viewBox="10 0 8 8"><path d="M10.5.999999L10 7L17 7Z" fill="red"/></svg>',
+        ),
+        svgPage(
+          'adjacent_screen',
+          '<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 8 8"><path fill="red" d="M.5.999999L.5 7L7 7Z"/></svg>',
+        ),
+        svgPage(
+          'decimal_screen',
+          '<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 100 100"><defs><linearGradient id="grad1.123456"><stop offset="0" stop-color="red"/><stop offset="1" stop-color="blue"/></linearGradient></defs><rect width="100" height="100" fill="url(#grad1.123456)"/></svg>',
+        ),
+        svgPage(
+          'decimalclip_screen',
+          '<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 100 100"><defs><clipPath id="clip1.123456"><rect width="25" height="50"/></clipPath></defs><rect width="100" height="100" fill="red" clip-path="url(#clip1.123456)"/></svg>',
+        ),
+        svgPage(
+          'opacityreal_screen',
+          '<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 100 100"><g fill="red" fill-opacity="0.5" stroke="blue" stroke-opacity="0.25" stroke-width="20"><rect width="100" height="100" fill="red" stroke="blue" stroke-opacity="0.25"/></g></svg>',
+        ),
+        svgPage(
+          'opacity_screen',
+          '<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 100 100"><g fill="red" fill-opacity="0.5"><rect width="100" height="100" fill="red" fill-opacity="0.5"/></g></svg>',
+        ),
+        svgPage(
+          'opacitystyle_screen',
+          '<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 100 100"><g style="fill:red;fill-opacity:0.5"><rect width="100" height="100" fill="red" fill-opacity="0.5"/></g></svg>',
+        ),
+        svgPage(
+          'precision_screen',
+          '<svg xmlns="http://www.w3.org/2000/svg" viewBox="0.001 0 0.0005 0.0005"><rect x="0.001249" y="0" width="0.000251" height="0.0005" fill="red"/></svg>',
+        ),
+        svgPage(
+          'scale_screen',
+          '<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 100 100"><g transform="scale(0.001249)"><rect width="40000" height="80000" fill="red"/></g></svg>',
+        ),
+        svgPage(
+          'dynamic_screen',
+          '<svg xmlns="http://www.w3.org/2000/svg">$dynamicGroups</svg>',
+          w: '100%',
+          h: '160px',
+        ),
+        makeGapReal('gapreal_screen', 'WWWWW WWWWW WWWWW'),
+        makeGapReal('gapreal_short_screen', 'A long text bla hello'),
+        navWrapPage,
+        gapGrowMaxPage,
+        makeAlignBadge('aligne_screen', barW: '320px', minW: '330px'),
+        makeAlignBadge('alignh_screen', barW: '320px', minW: '120px', height: '80px'),
+        makeAlignBadge('large_screen', barW: '150px', minW: '120px'),
+      ];
+
+      final outDir = Directory.systemTemp.createTempSync('h2f_w4_audit_');
+      try {
+        writePackage(
+          pages,
+          outDir.path,
+          name: 'wave4_audit_pkg',
+          options: const Options(
+            plain: true,
+            states: true,
+            sourceShapeOnly: true,
+            splitStyles: true,
+            foldRepeats: true,
+          ),
+        );
+
+        var pubGet = await Process.run('flutter', ['pub', 'get', '--offline'], workingDirectory: outDir.path);
+        if (pubGet.exitCode != 0) {
+          pubGet = await Process.run('flutter', ['pub', 'get'], workingDirectory: outDir.path);
+        }
+        expect(pubGet.exitCode, 0, reason: 'flutter pub get failed:\n${pubGet.stdout}\n${pubGet.stderr}');
+
+        final analyze = await Process.run(
+          'flutter',
+          ['analyze', '--no-pub', '--fatal-infos', '--fatal-warnings'],
+          workingDirectory: outDir.path,
+        );
+        expect(analyze.exitCode, 0, reason: 'flutter analyze failed:\n${analyze.stdout}\n${analyze.stderr}');
+
+        File('${outDir.path}/test/wave4_runtime_test.dart').writeAsStringSync(r'''
+import 'dart:io';
+import 'dart:ui' as ui;
+
+import 'package:flutter/material.dart';
+import 'package:flutter/rendering.dart';
+import 'package:flutter/services.dart';
+import 'package:flutter_svg/flutter_svg.dart';
+import 'package:flutter_test/flutter_test.dart';
+import 'package:wave4_audit_pkg/wave4_audit_pkg.dart';
+
+Future<({int w, int h, Uint8List rgba})> _captureRgba(
+  WidgetTester tester,
+  Widget child, {
+  Size size = const Size(160, 160),
+}) async {
+  final key = GlobalKey();
+  tester.view.devicePixelRatio = 1.0;
+  tester.view.physicalSize = size;
+  addTearDown(tester.view.resetPhysicalSize);
+  addTearDown(tester.view.resetDevicePixelRatio);
+  await tester.pumpWidget(
+    Directionality(
+      textDirection: TextDirection.ltr,
+      child: MediaQuery(
+        data: MediaQueryData(size: size, devicePixelRatio: 1.0),
+        child: RepaintBoundary(key: key, child: SizedBox(width: size.width, height: size.height, child: child)),
+      ),
+    ),
+  );
+  await tester.pumpAndSettle();
+  expect(tester.takeException(), isNull);
+  final boundary = key.currentContext!.findRenderObject()! as RenderRepaintBoundary;
+  final out = await tester.runAsync(() async {
+    final img = await boundary.toImage(pixelRatio: 1.0);
+    try {
+      final data = await img.toByteData(format: ui.ImageByteFormat.rawRgba);
+      return (w: img.width, h: img.height, rgba: data!.buffer.asUint8List());
+    } finally {
+      img.dispose();
+    }
+  });
+  return out!;
+}
+
+int _countNonTransparent(Uint8List rgba) {
+  var n = 0;
+  for (var i = 3; i < rgba.length; i += 4) {
+    if (rgba[i] > 0) n++;
+  }
+  return n;
+}
+
+void main() {
+  final arialFile = File('/System/Library/Fonts/Supplemental/Arial.ttf');
+  final hasArial = arialFile.existsSync();
+
+  setUpAll(() async {
+    TestWidgetsFlutterBinding.ensureInitialized();
+    if (hasArial) {
+      final bytes = arialFile.readAsBytesSync();
+      final loader = FontLoader('Arial')..addFont(Future.value(ByteData.sublistView(bytes)));
+      await loader.load();
+    }
+  });
+
+  testWidgets('P1 #1: fraction and adjacent compact SVG paths paint full triangles', (tester) async {
+    final f = await _captureRgba(tester, const FractionScreen());
+    expect(_countNonTransparent(f.rgba), greaterThan(7000));
+    final a = await _captureRgba(tester, const AdjacentScreen());
+    expect(_countNonTransparent(a.rgba), greaterThan(7000));
+  });
+
+  testWidgets('P1 #2: decimal gradient and clipPath IDs stay connected', (tester) async {
+    final g = await _captureRgba(tester, const DecimalScreen());
+    expect(_countNonTransparent(g.rgba), 25600);
+    final c = await _captureRgba(tester, const DecimalclipScreen());
+    expect(_countNonTransparent(c.rgba), inInclusiveRange(3100, 3300));
+  });
+
+  testWidgets('P2 #7: opacityreal, opacity, and opacitystyle preserve renderer save-layer parity', (tester) async {
+    final real = await _captureRgba(tester, const OpacityrealScreen());
+    final off = (10 * real.w + 10) * 4;
+    // Matches premultiplied RGBA ~(96, 0, 31, 127), not (0, 0, 127, 127).
+    expect(real.rgba[off], greaterThan(70));
+    expect(real.rgba[off + 2], lessThan(60));
+    expect(real.rgba[off + 3], inInclusiveRange(120, 134));
+
+    for (final w in const [OpacityScreen(), OpacitystyleScreen()]) {
+      final cap = await _captureRgba(tester, w);
+      final mid = (80 * cap.w + 80) * 4;
+      expect(cap.rgba[mid + 3], inInclusiveRange(58, 70));
+    }
+  });
+
+  testWidgets('P2 #8: precision and scale keep small-coordinate SVG geometry intact', (tester) async {
+    final prec = await _captureRgba(tester, const PrecisionScreen());
+    // x=0.001249..0.001500 inside viewBox 0.001..0.0015 -> right half (~12,850 px, not shifted ~15,360 px).
+    expect(_countNonTransparent(prec.rgba), inInclusiveRange(12400, 13400));
+    final scl = await _captureRgba(tester, const ScaleScreen());
+    // 40000 * 0.001249 = 49.96 in 100-wide viewBox -> ~80px * 160px = ~12,800 px (not 76.8 * 160 = ~12,288).
+    expect(_countNonTransparent(scl.rgba), inInclusiveRange(12700, 12950));
+  });
+
+  testWidgets('P2 #9: dynamic responsive chart reproduces exact 215.62 at 375px', (tester) async {
+    tester.view.devicePixelRatio = 1.0;
+    tester.view.physicalSize = const Size(375, 200);
+    addTearDown(tester.view.resetPhysicalSize);
+    addTearDown(tester.view.resetDevicePixelRatio);
+    await tester.pumpWidget(
+      const Directionality(
+        textDirection: TextDirection.ltr,
+        child: MediaQuery(
+          data: MediaQueryData(size: Size(375, 200), devicePixelRatio: 1.0),
+          child: DynamicScreen(),
+        ),
+      ),
+    );
+    await tester.pumpAndSettle();
+    final pic = tester.widget<SvgPicture>(find.byType(SvgPicture).first);
+    final loader = pic.bytesLoader as SvgStringLoader;
+    final xml = loader.provideSvg(null);
+    expect(xml, contains('x="215.62"'));
+    expect(xml, isNot(contains('x="215.63"')));
+  });
+
+  testWidgets('P1 #3: auto-margin columns never overflow RenderFlex across widths and text scalers', (tester) async {
+    for (final screen in const [GaprealScreen(), GaprealShortScreen()]) {
+      for (final w in const [320.0, 375.0, 390.0]) {
+        for (final scale in const [1.0, 1.5]) {
+          tester.view.devicePixelRatio = 1.0;
+          tester.view.physicalSize = Size(w, 200);
+          await tester.pumpWidget(
+            Directionality(
+              textDirection: TextDirection.ltr,
+              child: MediaQuery(
+                data: MediaQueryData(size: Size(w, 200), textScaler: TextScaler.linear(scale)),
+                child: Align(alignment: Alignment.topLeft, child: SizedBox(width: w, child: screen)),
+              ),
+            ),
+          );
+          await tester.pumpAndSettle();
+          expect(tester.takeException(), isNull, reason: 'Overflow on $screen at w=$w scale=$scale');
+          if (scale == 1.0 && hasArial) {
+            final footerRect = tester.getRect(find.text('Footer'));
+            expect(footerRect.bottom, lessThanOrEqualTo(100.5));
+          }
+        }
+      }
+    }
+    tester.view.resetPhysicalSize();
+    tester.view.resetDevicePixelRatio();
+  });
+
+  testWidgets('P1 #4: navwrap shrinks/wraps inside 320px under 1.5x text scaling', (tester) async {
+    for (final scale in const [1.0, 1.5]) {
+      tester.view.devicePixelRatio = 1.0;
+      tester.view.physicalSize = const Size(320, 200);
+      await tester.pumpWidget(
+        Directionality(
+          textDirection: TextDirection.ltr,
+          child: MediaQuery(
+            data: MediaQueryData(size: const Size(320, 200), textScaler: TextScaler.linear(scale)),
+            child: const Align(alignment: Alignment.topLeft, child: SizedBox(width: 320, child: NavwrapScreen())),
+          ),
+        ),
+      );
+      await tester.pumpAndSettle();
+      expect(tester.takeException(), isNull);
+      final lastRect = tester.getRect(find.text('Our team'));
+      if (hasArial) {
+        expect(lastRect.right, lessThanOrEqualTo(320.5), reason: 'Our team pushed offscreen at scale=$scale: $lastRect');
+      } else if (scale == 1.0) {
+        // Under Ahem 1x, CSS min-content sum of longest words (profile+orders+billing+team + 3*12 gap) is 372px
+        // wrapped to 2 lines (28px tall), vs 568px single-line under a rigid OverflowBox Row.
+        expect(lastRect.right, closeTo(372.0, 2.0), reason: 'Expected FlexLine min-content wrap under Ahem: $lastRect');
+      }
+      if (scale > 1.0 || !hasArial) {
+        expect(lastRect.height, greaterThan(26.0), reason: 'Expected wrapping at scale=$scale');
+      }
+    }
+    tester.view.resetPhysicalSize();
+    tester.view.resetDevicePixelRatio();
+  });
+
+  testWidgets('P1 #5: gapgrowmax respects max-height 60px and space-between justification', (tester) async {
+    for (final w in const [320.0, 375.0, 390.0, 1280.0]) {
+      tester.view.devicePixelRatio = 1.0;
+      tester.view.physicalSize = Size(w, 300);
+      await tester.pumpWidget(
+        Directionality(
+          textDirection: TextDirection.ltr,
+          child: MediaQuery(
+            data: MediaQueryData(size: Size(w, 300)),
+            child: Align(alignment: Alignment.topLeft, child: SizedBox(width: w, child: const GapgrowmaxScreen())),
+          ),
+        ),
+      );
+      await tester.pumpAndSettle();
+      expect(tester.takeException(), isNull);
+      final blueBoxes = find
+          .byWidgetPredicate((widget) => widget is ColoredBox && widget.color == const Color(0xFF0000FF));
+      expect(blueBoxes, findsOneWidget);
+      final rect = tester.getRect(blueBoxes);
+      expect(rect.top, closeTo(180.0, 0.5), reason: 'gapgrowmax blue box top at w=$w');
+      expect(rect.height, closeTo(60.0, 0.5), reason: 'gapgrowmax blue box height at w=$w');
+    }
+    tester.view.resetPhysicalSize();
+    tester.view.resetDevicePixelRatio();
+  });
+
+  testWidgets('P1 #6: aligne, alignh, and large do not clamp child min-width, height, or content-box frame', (tester) async {
+    Future<Rect> measureRedBadge(Widget screen, {double viewW = 390}) async {
+      tester.view.devicePixelRatio = 1.0;
+      tester.view.physicalSize = Size(viewW, 200);
+      await tester.pumpWidget(
+        Directionality(
+          textDirection: TextDirection.ltr,
+          child: MediaQuery(
+            data: MediaQueryData(size: Size(viewW, 200)),
+            child: Align(alignment: Alignment.topLeft, child: screen),
+          ),
+        ),
+      );
+      await tester.pumpAndSettle();
+      expect(tester.takeException(), isNull);
+      final red = find.byWidgetPredicate((w) => w is ColoredBox && w.color == const Color(0xFFFF0000));
+      expect(red, findsOneWidget);
+      return tester.getRect(red);
+    }
+
+    final rE = await measureRedBadge(const AligneScreen());
+    expect(rE.left, closeTo(-42.0, 0.5));
+    expect(rE.right, closeTo(320.0, 0.5));
+    expect(rE.width, closeTo(362.0, 0.5));
+
+    final rH = await measureRedBadge(const AlignhScreen());
+    expect(rH.top, closeTo(-20.0, 0.5));
+    expect(rH.bottom, closeTo(76.0, 0.5));
+    expect(rH.height, closeTo(96.0, 0.5));
+
+    if (hasArial) {
+      final rL = await measureRedBadge(const LargeScreen());
+      expect(rL.width, closeTo(152.0, 0.5));
+      expect(rL.height, lessThan(44.0), reason: 'large badge must stay single-line under 1x Arial, got $rL');
+    }
+    tester.view.resetPhysicalSize();
+    tester.view.resetDevicePixelRatio();
+  });
+}
+''');
+
+        final run = await Process.run(
+          'flutter',
+          ['test', '--no-pub', '-r', 'expanded', 'test/wave4_runtime_test.dart'],
+          workingDirectory: outDir.path,
+        );
+        expect(run.exitCode, 0, reason: 'Live Flutter audit repro test failed:\n${run.stdout}\n${run.stderr}');
+      } finally {
+        if (outDir.existsSync()) outDir.deleteSync(recursive: true);
+      }
     });
   });
 }

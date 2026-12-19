@@ -2816,6 +2816,7 @@ class _StyleSheet {
       // Analyze each varying column: index formula, derived from earlier column, or data field.
       final colExpr = List<String?>.filled(colVals.length, null);
       final colEval = List<String Function(int)?>.filled(colVals.length, null);
+      final colEvalDbl = List<double Function(int)?>.filled(colVals.length, null);
       final colIntVals = List<List<int>?>.filled(colVals.length, null);
       final colDblVals = List<List<double>?>.filled(colVals.length, null);
       final colUsesIdx = List<bool>.filled(colVals.length, false);
@@ -2861,6 +2862,7 @@ class _StyleSheet {
           if (ok) {
             colExpr[c] = fmtLinear(a, d, idxVar);
             colEval[c] = (i) => '${a + i * d}';
+            if (kind == 3) colEvalDbl[c] = (i) => (a + i * d).toDouble();
             colUsesIdx[c] = true;
             continue;
           }
@@ -2877,6 +2879,7 @@ class _StyleSheet {
               if (okM) {
                 colExpr[c] = fmtModDiv(a, p, dm, '%', idxVar);
                 colEval[c] = (i) => '${a + (i % p) * dm}';
+                if (kind == 3) colEvalDbl[c] = (i) => (a + (i % p) * dm).toDouble();
                 colUsesIdx[c] = true;
                 matchedPeriodic = true;
                 break;
@@ -2892,6 +2895,7 @@ class _StyleSheet {
               if (okD) {
                 colExpr[c] = fmtModDiv(a, p, dd, '~/', idxVar);
                 colEval[c] = (i) => '${a + (i ~/ p) * dd}';
+                if (kind == 3) colEvalDbl[c] = (i) => (a + (i ~/ p) * dd).toDouble();
                 colUsesIdx[c] = true;
                 matchedPeriodic = true;
                 break;
@@ -2963,6 +2967,7 @@ class _StyleSheet {
           if (eq) {
             colExpr[c] = colExpr[p];
             colEval[c] = colEval[p];
+            colEvalDbl[c] = colEvalDbl[p];
             colUsesIdx[c] = colUsesIdx[p];
             matchedDerived = true;
             break;
@@ -2981,6 +2986,7 @@ class _StyleSheet {
             if (okDiff) {
               colExpr[c] = diff > 0 ? '$wrapP + $diff' : '$wrapP - ${-diff}';
               colEval[c] = (i) => '${pi[i] + diff}';
+              if (kind == 3) colEvalDbl[c] = (i) => (pi[i] + diff).toDouble();
               colUsesIdx[c] = colUsesIdx[p];
               matchedDerived = true;
               break;
@@ -2993,25 +2999,34 @@ class _StyleSheet {
             if (okSum) {
               colExpr[c] = '$sum - $wrapP';
               colEval[c] = (i) => '${sum - pi[i]}';
+              if (kind == 3) colEvalDbl[c] = (i) => (sum - pi[i]).toDouble();
               colUsesIdx[c] = colUsesIdx[p];
               matchedDerived = true;
               break;
             }
           }
-          // Dynamic template coefficient offset (`w * (a + 0.0264)`).
-          if (isDartTemplate && kind == 3 && colKinds[p] == 3 && colDblVals[c] != null && colDblVals[p] != null) {
+          // Dynamic template coefficient offset (`w * (a + 0.0264)`): require
+          // exact IEEE-754 double round-trip equality for every iteration so
+          // expressions like `0.55 + 0.025` never drift across rounding boundaries.
+          if (isDartTemplate && kind == 3 && colKinds[p] == 3 && colDblVals[c] != null && colEvalDbl[p] != null) {
             final cd = colDblVals[c]!;
-            final pd = colDblVals[p]!;
-            final diff = cd[0] - pd[0];
-            var okDiff = true;
-            for (var i = 1; okDiff && i < m; i++) {
-              if (((cd[i] - pd[i]) - diff).abs() > 1e-6) okDiff = false;
+            final pEvalDbl = colEvalDbl[p]!;
+            final rawDiff = cd[0] - pEvalDbl(0);
+            final add = rawDiff >= 0;
+            final diffLit = fmtCoeff(rawDiff.abs());
+            final parsedDiff = double.tryParse(diffLit);
+            var okDiff = parsedDiff != null && parsedDiff.isFinite;
+            for (var i = 0; okDiff && i < m; i++) {
+              final computed = add ? (pEvalDbl(i) + parsedDiff!) : (pEvalDbl(i) - parsedDiff!);
+              if (computed != cd[i]) okDiff = false;
             }
             if (okDiff) {
               final pExpr = colExpr[p]!;
               final wrapP = identRx.hasMatch(pExpr) ? pExpr : '($pExpr)';
-              colExpr[c] = diff >= 0 ? '($wrapP + ${fmtCoeff(diff)})' : '($wrapP - ${fmtCoeff(-diff)})';
-              colEval[c] = (i) => fmtCoeff(pd[i] + diff);
+              final step = parsedDiff!;
+              colExpr[c] = add ? '($wrapP + $diffLit)' : '($wrapP - $diffLit)';
+              colEval[c] = (i) => fmtCoeff(add ? (pEvalDbl(i) + step) : (pEvalDbl(i) - step));
+              colEvalDbl[c] = (i) => add ? (pEvalDbl(i) + step) : (pEvalDbl(i) - step);
               colUsesIdx[c] = colUsesIdx[p];
               matchedDerived = true;
               break;
@@ -3026,6 +3041,10 @@ class _StyleSheet {
         dataCols.add(c);
         colExpr[c] = binder;
         colEval[c] = (i) => vals[i];
+        if (colDblVals[c] != null) {
+          final cd = colDblVals[c]!;
+          colEvalDbl[c] = (i) => cd[i];
+        }
       }
 
       // Build the loop body template.
@@ -3076,7 +3095,7 @@ class _StyleSheet {
         }
       }
 
-      // Runtime byte-for-byte verification for static SVG runs.
+      // Runtime byte-for-byte / exact IEEE-754 double verification.
       final originalSlice = rawEls.join();
       if (!isDartTemplate) {
         final check = StringBuffer();
@@ -3089,6 +3108,18 @@ class _StyleSheet {
           }
         }
         if (check.toString() != originalSlice) return null;
+      } else {
+        for (var i = 0; i < m; i++) {
+          for (var c = 0; c < colVals.length; c++) {
+            if (colKinds[c] == 3) {
+              if (colDblVals[c] == null || colEvalDbl[c] == null || colEvalDbl[c]!(i) != colDblVals[c]![i]) {
+                return null;
+              }
+            } else if (colEval[c]!(i) != colVals[c][i]) {
+              return null;
+            }
+          }
+        }
       }
 
       if (originalSlice.length - (loopCode.length + 3) < 60) return null;
