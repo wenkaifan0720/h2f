@@ -3499,6 +3499,44 @@ void main() {
       expect(inlSpaceSingle, contains('horizontal: -10'));
       expect(inlSpaceSingle, contains('margin: .symmetric(horizontal: 10)'));
       expect(inlSpaceSingle, isNot(contains('clipInset: true')));
+
+      // Re-Audit #28 P2: liftedUpperBox mixed stack (`upper border-box`, `text`,
+      // `lower spaced padding-box -> content-box`, `bottom border-box`) must clip
+      // the lower spaced band independently via InsetClip / RoundInsetClip behind
+      // the masked text rather than leaking unclipped blue onto the outer InlineBox!
+      final inlMixedUnrounded = emitInlineClipOrigin(const {
+        'padding-left': '10px',
+        'padding-right': '10px',
+        'background-image':
+            'linear-gradient(#ff0000, #ff0000), linear-gradient(#00ff00, #00ff00), linear-gradient(#0000ff, #0000ff), linear-gradient(#ffff00, #ffff00)',
+        'background-size': '1px 100%, auto, 20px 100%, auto',
+        'background-repeat': 'no-repeat, no-repeat, space no-repeat, no-repeat',
+        'background-origin': 'padding-box, padding-box, padding-box, border-box',
+        'background-clip': 'border-box, text, content-box, border-box',
+      });
+      expect(inlMixedUnrounded, contains('InsetClip('));
+      expect(inlMixedUnrounded, contains('spaceX: true'));
+      expect(inlMixedUnrounded, isNot(contains('clipInset: true')));
+
+      final inlMixedRounded = emitInlineClipOrigin(const {
+        'padding-left': '10px',
+        'padding-right': '10px',
+        'border-top-left-radius': '9px',
+        'border-top-right-radius': '9px',
+        'border-bottom-right-radius': '9px',
+        'border-bottom-left-radius': '9px',
+        'background-image':
+            'linear-gradient(#ff0000, #ff0000), linear-gradient(#00ff00, #00ff00), linear-gradient(#0000ff, #0000ff), linear-gradient(#ffff00, #ffff00)',
+        'background-size': '1px 100%, auto, 20px 100%, auto',
+        'background-position-x': '50%, 0%, 0%, 0%',
+        'background-position-y': '0%, 0%, 0%, 0%',
+        'background-repeat': 'no-repeat, no-repeat, space no-repeat, no-repeat',
+        'background-origin': 'padding-box, padding-box, padding-box, border-box',
+        'background-clip': 'border-box, text, content-box, border-box',
+      });
+      expect(inlMixedRounded, contains('RoundInsetClip('));
+      expect(inlMixedRounded, contains('spaceX: true'));
+      expect(inlMixedRounded, isNot(contains('clipInset: true')));
     });
 
     test('5b: opacity percentage syntax lowers to normalized [0, 1] double', () {
@@ -7949,6 +7987,36 @@ void main() {
                     'background-origin': 'padding-box',
                     'background-clip': 'content-box',
                   }),
+                  // 5: Re-Audit #28 P2 mixed stack (unrounded): red 1px left, lime text, blue 20px space content-box, yellow border-box
+                  //    -> `1R 9Y 48G 10Y`, 0 blue pixels in padding!
+                  inlineClipOriginPara('sco_inl_mixed_unrounded', const {
+                    'padding-left': '10px',
+                    'padding-right': '10px',
+                    'background-image':
+                        'linear-gradient(#ff0000, #ff0000), linear-gradient(#00ff00, #00ff00), linear-gradient(#0000ff, #0000ff), linear-gradient(#ffff00, #ffff00)',
+                    'background-size': '1px 100%, auto, 20px 100%, auto',
+                    'background-repeat': 'no-repeat, no-repeat, space no-repeat, no-repeat',
+                    'background-origin': 'padding-box, padding-box, padding-box, border-box',
+                    'background-clip': 'border-box, text, content-box, border-box',
+                  }),
+                  // 6: Re-Audit #28 P2 mixed stack (rounded 9px + red 1px at 50% X):
+                  //    -> 0 blue pixels in padding, white rounded corners preserved, centered red strip over lime text!
+                  inlineClipOriginPara('sco_inl_mixed_rounded', const {
+                    'padding-left': '10px',
+                    'padding-right': '10px',
+                    'border-top-left-radius': '9px',
+                    'border-top-right-radius': '9px',
+                    'border-bottom-right-radius': '9px',
+                    'border-bottom-left-radius': '9px',
+                    'background-image':
+                        'linear-gradient(#ff0000, #ff0000), linear-gradient(#00ff00, #00ff00), linear-gradient(#0000ff, #0000ff), linear-gradient(#ffff00, #ffff00)',
+                    'background-size': '1px 100%, auto, 20px 100%, auto',
+                    'background-position-x': '50%, 0%, 0%, 0%',
+                    'background-position-y': '0%, 0%, 0%, 0%',
+                    'background-repeat': 'no-repeat, no-repeat, space no-repeat, no-repeat',
+                    'background-origin': 'padding-box, padding-box, padding-box, border-box',
+                    'background-clip': 'border-box, text, content-box, border-box',
+                  }),
                 ],
               },
             ],
@@ -9402,14 +9470,14 @@ void main() {
       return parts.join(' ');
     }
     final scoInlines = find.byType(InlineFlow);
-    expect(scoInlines, findsNWidgets(5));
+    expect(scoInlines, findsNWidgets(7));
     ({int x0, int x1, int y0, int y1}) findScoInlineBounds(int idx) {
       final r = tester.getRect(scoInlines.at(idx));
       var x0 = sw, x1 = -1, y0 = sh, y1 = -1;
       for (var y = (r.top - 8).floor().clamp(0, sh - 1); y < (r.bottom + 8).ceil().clamp(0, sh); y++) {
         for (var x = r.left.floor().clamp(0, sw - 1); x < r.right.ceil().clamp(0, sw); x++) {
           final (R, G, B, A) = scoPx(x, y);
-          if (isBlue(R, G, B, A) || isYellow(R, G, B, A)) {
+          if (isBlue(R, G, B, A) || isYellow(R, G, B, A) || isRed(R, G, B, A) || (G > 220 && R < 30 && B < 30 && A > 200)) {
             if (x < x0) x0 = x;
             if (x > x1) x1 = x;
             if (y < y0) y0 = y;
@@ -9514,6 +9582,103 @@ void main() {
       }
       expect(findEndTextX(r4.top, r4.bottom), findEndTextX(r0.top, r0.bottom),
           reason: 'sco_inl_single must preserve exact 68px advance before " End"');
+    }
+
+    // 11: Re-Audit #28 P2 mixed stack (unrounded): red 1px left, lime text, blue 20px space content-box, yellow border-box
+    //     -> center row `1R 9Y 48G 10Y`, 0 blue pixels across all 20*frameH padding pixels!
+    bool isLime(int r, int g, int b, int a) => g > 220 && r < 30 && b < 30 && a > 200;
+    String runSpecMixed(Iterable<(int, int, int, int)> pixels) {
+      final parts = <String>[];
+      String? cur;
+      var cnt = 0;
+      for (final (R, G, B, A) in pixels) {
+        final tag = isRed(R, G, B, A)
+            ? 'R'
+            : isLime(R, G, B, A)
+            ? 'G'
+            : isBlue(R, G, B, A)
+            ? 'B'
+            : isYellow(R, G, B, A)
+            ? 'Y'
+            : isWhite(R, G, B, A)
+            ? 'W'
+            : '?';
+        if (tag == cur) {
+          cnt++;
+        } else {
+          if (cur != null) parts.add('\$cnt\$cur');
+          cur = tag;
+          cnt = 1;
+        }
+      }
+      if (cur != null) parts.add('\$cnt\$cur');
+      return parts.join(' ');
+    }
+    {
+      final fb = findScoInlineBounds(5);
+      final frameW = fb.x1 - fb.x0, frameH = fb.y1 - fb.y0;
+      expect(frameW, 68, reason: 'sco_inl_mixed_unrounded frame width must be 68px (got \$frameW, fb=\$fb)');
+      expect(frameH, greaterThanOrEqualTo(12));
+      final midY = (fb.y0 + fb.y1) ~/ 2;
+      final midRow = runSpecMixed([for (var dx = 0; dx < 68; dx++) scoPx(fb.x0 + dx, midY)]);
+      expect(midRow, '1R 9Y 48G 10Y', reason: 'sco_inl_mixed_unrounded mid row must be 1R 9Y 48G 10Y (got \$midRow)');
+      var padBlue = 0, padRed = 0, padYellow = 0, contentLime = 0;
+      for (var y = fb.y0; y < fb.y1; y++) {
+        for (var dx = 0; dx < 68; dx++) {
+          final (R, G, B, A) = scoPx(fb.x0 + dx, y);
+          if (dx < 10 || dx >= 58) {
+            if (isBlue(R, G, B, A)) padBlue++;
+            if (isRed(R, G, B, A)) padRed++;
+            if (isYellow(R, G, B, A)) padYellow++;
+          } else {
+            if (isLime(R, G, B, A)) contentLime++;
+          }
+        }
+      }
+      expect(padBlue, 0, reason: 'sco_inl_mixed_unrounded must have 0 blue pixels in padding (got \$padBlue)');
+      expect(padRed, frameH, reason: 'sco_inl_mixed_unrounded left 1px red stripe must span \$frameH px');
+      expect(padYellow, 19 * frameH, reason: 'sco_inl_mixed_unrounded remaining padding must be 19*\$frameH yellow');
+      expect(contentLime, greaterThan(0), reason: 'sco_inl_mixed_unrounded content area must paint lime text');
+    }
+
+    // 12: Re-Audit #28 P2 mixed stack (rounded 9px + red 1px at 50% X):
+    //     -> 0 blue pixels in padding, white rounded corners preserved (incl. upper-left corner), centered red stripe over lime text!
+    {
+      final fb = findScoInlineBounds(6);
+      final frameW = fb.x1 - fb.x0, frameH = fb.y1 - fb.y0;
+      expect(frameW, 68, reason: 'sco_inl_mixed_rounded frame width must be 68px (got \$frameW, fb=\$fb)');
+      expect(frameH, greaterThanOrEqualTo(12));
+      // All 4 corners MUST remain pure opaque white (not covered by unclipped blue!).
+      for (final (cx, cy, label) in [
+        (0, 0, 'top-left'),
+        (67, 0, 'top-right'),
+        (0, frameH - 1, 'bottom-left'),
+        (67, frameH - 1, 'bottom-right'),
+      ]) {
+        final (cR, cG, cB, cA) = scoPx(fb.x0 + cx, fb.y0 + cy);
+        expect(isWhite(cR, cG, cB, cA), isTrue,
+            reason: 'sco_inl_mixed_rounded \$label corner must stay opaque white (got \$cR,\$cG,\$cB,\$cA)');
+      }
+      var padBlue = 0, padWhite = 0, centerRedBlended = 0, contentLime = 0;
+      for (var y = fb.y0; y < fb.y1; y++) {
+        for (var dx = 0; dx < 68; dx++) {
+          final (R, G, B, A) = scoPx(fb.x0 + dx, y);
+          if (dx < 10 || dx >= 58) {
+            if (isBlue(R, G, B, A)) padBlue++;
+            if (isWhite(R, G, B, A)) padWhite++;
+          } else {
+            // 1px red stripe at 50% of 68px sits at [33.5..34.5], blending 50% red onto lime at dx=33,34.
+            if ((dx == 33 || dx == 34) && R > 100 && B < 30 && A > 200) centerRedBlended++;
+            if (isLime(R, G, B, A)) contentLime++;
+          }
+        }
+      }
+      expect(padBlue, 0, reason: 'sco_inl_mixed_rounded must have 0 blue pixels in padding (got \$padBlue)');
+      expect(padWhite, greaterThanOrEqualTo(40),
+          reason: 'sco_inl_mixed_rounded must preserve rounded white corner pixels (got \$padWhite)');
+      expect(centerRedBlended, greaterThanOrEqualTo(2 * (frameH - 2)),
+          reason: 'sco_inl_mixed_rounded centered 1px red stripe at [33.5..34.5] must paint over lime text (got \$centerRedBlended)');
+      expect(contentLime, greaterThan(0), reason: 'sco_inl_mixed_rounded must paint lime text in content area');
     }
 
     // Verify `<a href="#inl">` tap dispatch on `sco_inl_dir2_link`!

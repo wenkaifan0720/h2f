@@ -924,6 +924,7 @@ extension _Inline on Emitter {
       // content as one owner-local masked `InlineAtom`.
       List<X>? selfMaskedKids;
       var liftedUpperBox = false;
+      var liftedLowerBox = false;
       final firstTextIdx = _canInlineSelfMaskedSpan(kn, t) ? _firstUnoccludedTextLayerIndex(kn) : null;
       if (_canInlineSelfMaskedSpan(kn, t)) {
         final canLiftUpper =
@@ -980,35 +981,69 @@ extension _Inline on Emitter {
               rawLayers: layers,
             );
             if (upperItems.isNotEmpty) {
+              X clipSpacedDecoration(Call dec, Edges layerClip) {
+                _usesCssBox = true;
+                final decBox = Call('DecoratedBox', named: {'decoration': dec});
+                return rounded
+                    ? Call(
+                        'ClipRRect',
+                        named: {
+                          'clipper': Call(
+                            'RoundInsetClip',
+                            named: {
+                              'px': _insets(layerClip),
+                              'borderRadius': _innerRadius(kn, layerClip) ?? const Lit('BorderRadius.zero'),
+                            },
+                          ),
+                          'child': decBox,
+                        },
+                      )
+                    : Call(
+                        'ClipRect',
+                        named: {
+                          'clipper': Call('InsetClip', named: {'px': _insets(layerClip)}),
+                          'child': decBox,
+                        },
+                      );
+              }
+
               final horizInset = pad + bor;
               if (!horizInset.isZero) {
                 masked = Call('Padding', named: {'padding': _insets(horizInset, of: kn), 'child': masked});
               }
+              final lowerItems = _inlineFrameDecorations(
+                kn,
+                paintColor: paint,
+                bgRaw: bg,
+                border: null,
+                radius: radius,
+                minIndex: firstTextIdx ?? 0,
+                useFrameClip: false,
+              );
+              if (lowerItems.any((item) => item.clip != null)) {
+                for (final item in lowerItems.reversed) {
+                  if (item.clip case final layerClip?) {
+                    final clipped = clipSpacedDecoration(item.dec, layerClip);
+                    masked = Call(
+                      'Stack',
+                      named: {
+                        'clipBehavior': const Lit('Clip.none'),
+                        'fit': const Lit('StackFit.passthrough'),
+                        'children': ListX([
+                          Call('Positioned.fill', named: {'child': Call('IgnorePointer', named: {'child': clipped})}),
+                          masked,
+                        ]),
+                      },
+                    );
+                  } else {
+                    masked = Call('DecoratedBox', named: {'decoration': item.dec, 'child': masked});
+                  }
+                }
+                liftedLowerBox = true;
+              }
               for (final item in upperItems) {
                 if (item.clip case final layerClip?) {
-                  _usesCssBox = true;
-                  final decBox = Call('DecoratedBox', named: {'decoration': item.dec});
-                  final X clipped = rounded
-                      ? Call(
-                          'ClipRRect',
-                          named: {
-                            'clipper': Call(
-                              'RoundInsetClip',
-                              named: {
-                                'px': _insets(layerClip),
-                                'borderRadius': _innerRadius(kn, layerClip) ?? const Lit('BorderRadius.zero'),
-                              },
-                            ),
-                            'child': decBox,
-                          },
-                        )
-                      : Call(
-                          'ClipRect',
-                          named: {
-                            'clipper': Call('InsetClip', named: {'px': _insets(layerClip)}),
-                            'child': decBox,
-                          },
-                        );
+                  final clipped = clipSpacedDecoration(item.dec, layerClip);
                   masked = Call(
                     'Stack',
                     named: {
@@ -1053,7 +1088,9 @@ extension _Inline on Emitter {
       }
       final boxPad = liftedUpperBox ? Edges.zero : pad;
       final boxBor = liftedUpperBox ? Edges.zero : bor;
-      final boxItems = liftedUpperBox
+      final boxItems = liftedLowerBox
+          ? const <({Call dec, Edges? clip, bool hasBorder})>[]
+          : liftedUpperBox
           ? _inlineFrameDecorations(
               kn,
               paintColor: paint,
