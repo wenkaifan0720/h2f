@@ -142,13 +142,105 @@ bool dartBoolExprsDisjoint(
     return cur;
   }
 
+  late bool Function(Expression) isPureBoolExpr;
+  late bool Function(Expression) isPureValueExpr;
+
+  bool isPureEmitterCall(MethodInvocation m, {required bool boolOnly}) {
+    if (m.isCascaded) return false;
+    final args = m.argumentList.arguments;
+    if (args.any((a) => a is! Expression || !isPureValueExpr(a))) return false;
+    final name = m.methodName.name;
+    final target = m.target;
+    if (target == null) {
+      return name == 'identical' && args.length == 2;
+    }
+    final tSrc = unwrap(target).toSource();
+    if (!boolOnly && tSrc == 'MediaQuery' && name == 'sizeOf' && args.length == 1) return true;
+    if (tSrc == 'context' && name == 'isOn' && args.length == 1) return true;
+    if ((name == 'contains' || name == 'startsWith' || name == 'endsWith') &&
+        args.length == 1 &&
+        isPureValueExpr(target)) {
+      return true;
+    }
+    return false;
+  }
+
+  isPureValueExpr = (Expression raw) {
+    final e = unwrap(raw);
+    return switch (e) {
+      BooleanLiteral _ || IntegerLiteral _ || DoubleLiteral _ || NullLiteral _ || SimpleStringLiteral _ => true,
+      StringInterpolation si => si.elements.every((el) => el is! InterpolationExpression || isPureValueExpr(el.expression)),
+      SimpleIdentifier _ || PrefixedIdentifier _ => true,
+      PropertyAccess p => !p.isCascaded && (p.target == null || isPureValueExpr(p.target!)),
+      IndexExpression idx =>
+        !idx.isCascaded && (idx.target == null || isPureValueExpr(idx.target!)) && isPureValueExpr(idx.index),
+      PrefixExpression p =>
+        (p.operator.lexeme == '!' && isPureBoolExpr(p.operand)) ||
+            ((p.operator.lexeme == '-' || p.operator.lexeme == '~') && isPureValueExpr(p.operand)),
+      BinaryExpression b =>
+        const {
+              '+',
+              '-',
+              '*',
+              '/',
+              '~/',
+              '%',
+              '<<',
+              '>>',
+              '>>>',
+              '&',
+              '|',
+              '^',
+              '==',
+              '!=',
+              '<',
+              '<=',
+              '>',
+              '>=',
+              '??',
+            }.contains(b.operator.lexeme) &&
+            isPureValueExpr(b.leftOperand) &&
+            isPureValueExpr(b.rightOperand) ||
+            ((b.operator.lexeme == '&&' || b.operator.lexeme == '||') &&
+                isPureBoolExpr(b.leftOperand) &&
+                isPureBoolExpr(b.rightOperand)),
+      ConditionalExpression c =>
+        isPureBoolExpr(c.condition) && isPureValueExpr(c.thenExpression) && isPureValueExpr(c.elseExpression),
+      MethodInvocation m => isPureEmitterCall(m, boolOnly: false),
+      _ => false,
+    };
+  };
+
+  isPureBoolExpr = (Expression raw) {
+    final e = unwrap(raw);
+    return switch (e) {
+      BooleanLiteral _ => true,
+      SimpleIdentifier _ || PrefixedIdentifier _ => true,
+      PropertyAccess p => !p.isCascaded && (p.target == null || isPureValueExpr(p.target!)),
+      IndexExpression idx =>
+        !idx.isCascaded && (idx.target == null || isPureValueExpr(idx.target!)) && isPureValueExpr(idx.index),
+      PrefixExpression p => p.operator.lexeme == '!' && isPureBoolExpr(p.operand),
+      BinaryExpression b =>
+        ((b.operator.lexeme == '&&' || b.operator.lexeme == '||') &&
+                isPureBoolExpr(b.leftOperand) &&
+                isPureBoolExpr(b.rightOperand)) ||
+            (const {'==', '!=', '<', '<=', '>', '>='}.contains(b.operator.lexeme) &&
+                isPureValueExpr(b.leftOperand) &&
+                isPureValueExpr(b.rightOperand)),
+      ConditionalExpression c =>
+        isPureBoolExpr(c.condition) && isPureBoolExpr(c.thenExpression) && isPureBoolExpr(c.elseExpression),
+      MethodInvocation m => isPureEmitterCall(m, boolOnly: true),
+      _ => false,
+    };
+  };
+
   bool sameExpr(Expression a, Expression b) => unwrap(a).toSource() == unwrap(b).toSource();
 
   bool atomsOpposite(Expression rawA, Expression rawB) {
     final a = unwrap(rawA);
     final b = unwrap(rawB);
-    if (a is PrefixExpression && a.operator.lexeme == '!' && sameExpr(a.operand, b)) return true;
-    if (b is PrefixExpression && b.operator.lexeme == '!' && sameExpr(b.operand, a)) return true;
+    if (a is PrefixExpression && a.operator.lexeme == '!' && sameExpr(a.operand, b) && isPureBoolExpr(b)) return true;
+    if (b is PrefixExpression && b.operator.lexeme == '!' && sameExpr(b.operand, a) && isPureBoolExpr(a)) return true;
     return false;
   }
 
@@ -264,6 +356,7 @@ bool dartBoolExprsDisjoint(
   final exprA = parseBoolExpr(rawA);
   final exprB = parseBoolExpr(rawB);
   if (exprA == null || exprB == null) return false;
+  if (!isPureBoolExpr(exprA) || !isPureBoolExpr(exprB)) return false;
   return disjoint(exprA, exprB);
 }
 
@@ -700,17 +793,90 @@ final class _UnitFreeRefFinder extends RecursiveAstVisitor<void> {
     }
   }
 
+  final Map<String, Set<String>> _typeMembers = {};
+  final Map<String, List<String>> _typeSupers = {};
+
+  void _visitMetadata(NodeList<Annotation> metadata) {
+    for (final a in metadata) {
+      if (found) return;
+      a.accept(this);
+    }
+  }
+
+  Set<String> _collectClassMemberNames(ClassBody body) {
+    final out = <String>{};
+    if (body case final BlockClassBody b) {
+      for (final m in b.members) {
+        switch (m) {
+          case FieldDeclaration f:
+            for (final v in f.fields.variables) {
+              out.add(v.name.lexeme);
+            }
+          case MethodDeclaration md:
+            out.add(md.name.lexeme);
+          default:
+            break;
+        }
+      }
+    }
+    return out;
+  }
+
+  void _addInheritedMembers(String typeName, Set<String> into, Set<String> seen) {
+    if (!seen.add(typeName)) return;
+    if (_typeMembers[typeName] case final own?) into.addAll(own);
+    for (final sup in _typeSupers[typeName] ?? const <String>[]) {
+      _addInheritedMembers(sup, into, seen);
+    }
+  }
+
   @override
   void visitCompilationUnit(CompilationUnit node) {
     final top = <String>{};
+    for (final d in node.directives) {
+      if (d is ImportDirective && d.prefix != null) {
+        top.add(d.prefix!.name);
+      }
+    }
     for (final d in node.declarations) {
       switch (d) {
         case ClassDeclaration c:
-          top.add(c.namePart.typeName.lexeme);
+          final name = c.namePart.typeName.lexeme;
+          top.add(name);
+          _typeMembers[name] = _collectClassMemberNames(c.body);
+          final supers = <String>[];
+          if (c.extendsClause case final ext?) supers.add(ext.superclass.name.lexeme);
+          if (c.withClause case final w?) {
+            for (final t in w.mixinTypes) {
+              supers.add(t.name.lexeme);
+            }
+          }
+          if (c.implementsClause case final imp?) {
+            for (final t in imp.interfaces) {
+              supers.add(t.name.lexeme);
+            }
+          }
+          _typeSupers[name] = supers;
         case MixinDeclaration m:
-          top.add(m.name.lexeme);
+          final name = m.name.lexeme;
+          top.add(name);
+          _typeMembers[name] = _collectClassMemberNames(m.body);
+          final supers = <String>[];
+          if (m.onClause case final on?) {
+            for (final t in on.superclassConstraints) {
+              supers.add(t.name.lexeme);
+            }
+          }
+          if (m.implementsClause case final imp?) {
+            for (final t in imp.interfaces) {
+              supers.add(t.name.lexeme);
+            }
+          }
+          _typeSupers[name] = supers;
         case EnumDeclaration e:
           top.add(e.namePart.typeName.lexeme);
+        case ExtensionDeclaration ext:
+          if (ext.name case final tok?) top.add(tok.lexeme);
         case FunctionDeclaration f:
           top.add(f.name.lexeme);
         case TopLevelVariableDeclaration v:
@@ -726,6 +892,10 @@ final class _UnitFreeRefFinder extends RecursiveAstVisitor<void> {
       }
     }
     _withScope(top, () {
+      for (final d in node.directives) {
+        if (found) return;
+        _visitMetadata(d.metadata);
+      }
       for (final d in node.declarations) {
         if (found) return;
         d.accept(this);
@@ -736,28 +906,19 @@ final class _UnitFreeRefFinder extends RecursiveAstVisitor<void> {
   @override
   void visitClassDeclaration(ClassDeclaration node) {
     if (found) return;
+    _visitMetadata(node.metadata);
+    if (found) return;
     final classScope = <String>{};
     if (node.namePart.typeParameters case final tp?) {
       for (final p in tp.typeParameters) {
         classScope.add(p.name.lexeme);
       }
     }
+    _addInheritedMembers(node.namePart.typeName.lexeme, classScope, <String>{});
     final members = switch (node.body) {
       final BlockClassBody b => b.members,
       _ => const <ClassMember>[],
     };
-    for (final m in members) {
-      switch (m) {
-        case FieldDeclaration f:
-          for (final v in f.fields.variables) {
-            classScope.add(v.name.lexeme);
-          }
-        case MethodDeclaration md:
-          classScope.add(md.name.lexeme);
-        default:
-          break;
-      }
-    }
     _withScope(classScope, () {
       for (final m in members) {
         if (found) return;
@@ -767,7 +928,103 @@ final class _UnitFreeRefFinder extends RecursiveAstVisitor<void> {
   }
 
   @override
+  void visitMixinDeclaration(MixinDeclaration node) {
+    if (found) return;
+    _visitMetadata(node.metadata);
+    if (found) return;
+    final scope = <String>{};
+    if (node.typeParameters case final tp?) {
+      for (final p in tp.typeParameters) {
+        scope.add(p.name.lexeme);
+      }
+    }
+    _addInheritedMembers(node.name.lexeme, scope, <String>{});
+    final members = switch (node.body) {
+      final BlockClassBody b => b.members,
+      _ => const <ClassMember>[],
+    };
+    _withScope(scope, () {
+      for (final m in members) {
+        if (found) return;
+        m.accept(this);
+      }
+    });
+  }
+
+  @override
+  void visitEnumDeclaration(EnumDeclaration node) {
+    if (found) return;
+    _visitMetadata(node.metadata);
+    if (found) return;
+    final scope = <String>{};
+    if (node.namePart.typeParameters case final tp?) {
+      for (final p in tp.typeParameters) {
+        scope.add(p.name.lexeme);
+      }
+    }
+    if (node.implementsClause case final imp?) {
+      for (final t in imp.interfaces) {
+        _addInheritedMembers(t.name.lexeme, scope, <String>{});
+      }
+    }
+    if (node.body case final BlockEnumBody b) {
+      for (final c in b.constants) {
+        scope.add(c.name.lexeme);
+      }
+      for (final m in b.members) {
+        switch (m) {
+          case FieldDeclaration f:
+            for (final v in f.fields.variables) {
+              scope.add(v.name.lexeme);
+            }
+          case MethodDeclaration md:
+            scope.add(md.name.lexeme);
+          default:
+            break;
+        }
+      }
+      _withScope(scope, () {
+        for (final c in b.constants) {
+          if (found) return;
+          _visitMetadata(c.metadata);
+          if (found) return;
+          c.arguments?.argumentList.accept(this);
+        }
+        for (final m in b.members) {
+          if (found) return;
+          m.accept(this);
+        }
+      });
+    }
+  }
+
+  @override
+  void visitExtensionDeclaration(ExtensionDeclaration node) {
+    if (found) return;
+    _visitMetadata(node.metadata);
+    if (found) return;
+    final scope = <String>{};
+    if (node.typeParameters case final tp?) {
+      for (final p in tp.typeParameters) {
+        scope.add(p.name.lexeme);
+      }
+    }
+    scope.addAll(_collectClassMemberNames(node.body));
+    final members = switch (node.body) {
+      final BlockClassBody b => b.members,
+      _ => const <ClassMember>[],
+    };
+    _withScope(scope, () {
+      for (final m in members) {
+        if (found) return;
+        m.accept(this);
+      }
+    });
+  }
+
+  @override
   void visitFieldDeclaration(FieldDeclaration node) {
+    _visitMetadata(node.metadata);
     for (final v in node.fields.variables) {
       if (found) return;
       v.initializer?.accept(this);
@@ -776,6 +1033,7 @@ final class _UnitFreeRefFinder extends RecursiveAstVisitor<void> {
 
   @override
   void visitTopLevelVariableDeclaration(TopLevelVariableDeclaration node) {
+    _visitMetadata(node.metadata);
     for (final v in node.variables.variables) {
       if (found) return;
       v.initializer?.accept(this);
@@ -784,6 +1042,8 @@ final class _UnitFreeRefFinder extends RecursiveAstVisitor<void> {
 
   @override
   void visitConstructorDeclaration(ConstructorDeclaration node) {
+    if (found) return;
+    _visitMetadata(node.metadata);
     if (found) return;
     final paramNames = <String>{};
     for (final p in node.parameters.parameters) {
@@ -808,6 +1068,8 @@ final class _UnitFreeRefFinder extends RecursiveAstVisitor<void> {
   @override
   void visitMethodDeclaration(MethodDeclaration node) {
     if (found) return;
+    _visitMetadata(node.metadata);
+    if (found) return;
     final scope = <String>{};
     if (node.typeParameters case final tp?) {
       for (final p in tp.typeParameters) {
@@ -826,6 +1088,8 @@ final class _UnitFreeRefFinder extends RecursiveAstVisitor<void> {
 
   @override
   void visitFunctionDeclaration(FunctionDeclaration node) {
+    if (found) return;
+    _visitMetadata(node.metadata);
     if (found) return;
     node.functionExpression.accept(this);
   }
@@ -1040,6 +1304,15 @@ final class _UnitFreeRefFinder extends RecursiveAstVisitor<void> {
   }
 
   @override
+  void visitAssignedVariablePattern(AssignedVariablePattern node) {
+    if (found) return;
+    final name = node.name.lexeme;
+    if (targets.contains(name) && !_isBound(name)) {
+      found = true;
+    }
+  }
+
+  @override
   void visitPrefixedIdentifier(PrefixedIdentifier node) {
     node.prefix.accept(this);
   }
@@ -1118,7 +1391,14 @@ final class _UnitFreeRefFinder extends RecursiveAstVisitor<void> {
   void visitContinueStatement(ContinueStatement node) {}
 
   @override
-  void visitAnnotation(Annotation node) {}
+  void visitAnnotation(Annotation node) {
+    if (found) return;
+    if (node.arguments case final args?) {
+      args.accept(this);
+    } else if (node.constructorName == null) {
+      node.name.accept(this);
+    }
+  }
 
   @override
   void visitComment(Comment node) {}

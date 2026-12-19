@@ -666,14 +666,15 @@ class Cond extends X {
 /// `for (final binder in data) body`, `for (var i = 0; i < count; i++) body`, or
 /// `for (var binder = 0; binder < countExpr; binder++) body`.
 class ForX extends X {
-  ForX(this.binder, this.data, this.body) : count = null, countExpr = null;
-  ForX.repeat(this.count, this.body) : binder = '', data = null, countExpr = null;
-  ForX.indexed(this.binder, this.countExpr, this.body) : data = null, count = null;
+  ForX(this.binder, this.data, this.body, {this.indexBinder}) : count = null, countExpr = null;
+  ForX.repeat(this.count, this.body) : binder = '', data = null, countExpr = null, indexBinder = null;
+  ForX.indexed(this.binder, this.countExpr, this.body) : data = null, count = null, indexBinder = null;
 
   final String binder;
   final X? data;
   final int? count;
   final String? countExpr;
+  final String? indexBinder;
   final X body;
 
   /// Rebuilds this loop preserving its kind (indexed, fixed repeat, or data-backed).
@@ -681,7 +682,7 @@ class ForX extends X {
       ? ForX.indexed(binder, countExpr!, nextBody)
       : count != null
       ? ForX.repeat(count, nextBody)
-      : ForX(binder, nextData, nextBody);
+      : ForX(binder, nextData, nextBody, indexBinder: indexBinder);
 
   @override
   bool get k => false;
@@ -691,11 +692,47 @@ class ForX extends X {
     final bodyCode = body is ListX
         ? '...[${(body as ListX).items.map((x) => x.render(false)).join(', ')}]'
         : body.render(false);
-    return countExpr != null
-        ? 'for (var $binder = 0; $binder < $countExpr; $binder++) $bodyCode'
-        : count != null
-        ? 'for (var i = 0; i < $count; i++) $bodyCode'
-        : 'for (final $binder in ${data!.render(false)}) $bodyCode';
+    if (countExpr != null) return 'for (var $binder = 0; $binder < $countExpr; $binder++) $bodyCode';
+    if (count != null) return 'for (var i = 0; i < $count; i++) $bodyCode';
+    final dataCode = data!.render(false);
+    if (indexBinder case final idx?) {
+      bool isSingleBracketList(String s) {
+        var i = 0;
+        if (s.startsWith('const ')) i = 6;
+        while (i < s.length && s[i] == ' ') {
+          i++;
+        }
+        if (i >= s.length || s[i] != '[') return false;
+        var depth = 0;
+        String? quote;
+        for (; i < s.length; i++) {
+          final ch = s[i];
+          if (quote != null) {
+            if (ch == r'\' && i + 1 < s.length) {
+              i++;
+            } else if (ch == quote) {
+              quote = null;
+            }
+            continue;
+          }
+          if (ch == "'" || ch == '"') {
+            quote = ch;
+          } else if (ch == '[') {
+            depth++;
+          } else if (ch == ']') {
+            depth--;
+            if (depth == 0) return i == s.length - 1;
+          }
+        }
+        return false;
+      }
+
+      final simple =
+          isSingleBracketList(dataCode) || RegExp(r'^[A-Za-z_]\w*(?:\.[A-Za-z_]\w*)*$').hasMatch(dataCode);
+      final target = simple ? dataCode : '($dataCode)';
+      return 'for (final ($idx, $binder) in $target.indexed) $bodyCode';
+    }
+    return 'for (final $binder in $dataCode) $bodyCode';
   }
 }
 

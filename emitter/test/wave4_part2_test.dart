@@ -27,6 +27,7 @@ import 'dart:io';
 
 import 'package:h2f/h2f.dart';
 import 'package:h2f/src/code.dart';
+import 'package:h2f/src/dart_rename.dart' show dartBoolExprsDisjoint, dartUnitRefsAnyIdentifier;
 import 'package:h2f/src/emitter.dart' show SharedStyleSheet;
 import 'package:test/test.dart';
 
@@ -621,6 +622,113 @@ void main() {
         } finally {
           if (tmp.existsSync()) tmp.deleteSync(recursive: true);
         }
+      }
+    });
+
+    test('Re-Audit #5 P2 #1/#2/#3 + P3: data-backed .indexed keys, TypedListX(Widget), pure disjoint guards, and unit-scope refs', () {
+      final dummyPage = _makePage(_el('div', id: 'r', kids: const ['x']), id: 'r5_ast');
+      final tokens = Tokens();
+      tokens.reserve('sm');
+      final sm2 = tokens.breakpoint(640);
+      Call input(String val) => Call('HtmlTextInput', named: {'restChild': Call('SizedBox'), 'initialValue': Lit("'$val'")});
+
+      // 1) P2 #1: Data-backed ForX with duplicate scalar/record rows keys by fresh ordinal via `.indexed`
+      for (final (label, expr) in [
+        ('equalValues', 'const [7, 7]'),
+        ('equalRecords', "const [(name: 'a'), (name: 'a')]"),
+        ('compoundExpr', 'const [1, 2] + [3, 4]'),
+      ]) {
+        final em = Emitter(dummyPage, tokens);
+        final ast = Call(
+          'Column',
+          named: {
+            'children': ListX([
+              ForX('item', Lit(expr, k: false), Pick([(0, input('a0')), (501, input('a1'))], tokens)),
+            ]),
+          },
+        );
+        final code = em.keyDynamicStatefulBoundariesForTest(ast).render(false);
+        expect(code, contains('for (final (idx, item) in '), reason: '$label must enumerate ordinal via .indexed: $code');
+        expect(code, contains('.indexed)'), reason: '$label must call .indexed: $code');
+        if (label == 'compoundExpr') {
+          expect(code, contains('(const [1, 2] + [3, 4]).indexed'), reason: 'Compound iterable must be parenthesized: $code');
+        }
+        expect(RegExp(r'_Sk\(\(\d+, idx\)\)').allMatches(code).length, 2, reason: '$label must key by ordinal idx: $code');
+      }
+
+      // 2) P2 #2: TypedListX('Widget', [...]) applies sibling dedup & preserves <Widget>[...] element type
+      {
+        final em = Emitter(dummyPage, tokens);
+        final shared = Ref(
+          Pick([(0, Ref(input('b0'), hint: 'it', id: 'b0', forced: false)), (501, Ref(input('b1'), hint: 'it', id: 'b1', forced: false))], tokens),
+          hint: 'ref',
+          id: 'e4',
+          forced: false,
+        );
+        final ast = Call(
+          'Column',
+          named: {
+            'children': TypedListX('Widget', [
+              ForX.indexed('row', '2', shared),
+              ForX.indexed('col', '2', shared),
+            ]),
+          },
+        );
+        final code = em.keyDynamicStatefulBoundariesForTest(ast).render(false);
+        expect(code, contains('<Widget>['), reason: 'Must preserve TypedListX element type: $code');
+        final bases = RegExp(r'_Sk\(\((\d+),').allMatches(code).map((m) => m.group(1)!).toList();
+        expect(bases.length, 4, reason: 'Expected 4 tuple keys in TypedListX: $code');
+        expect(bases.toSet().length, 4, reason: 'Sibling ForX in TypedListX must get distinct bases: $code');
+      }
+
+      // 3) P2 #3: Effectful predicates & unbound breakpoint names must NOT be treated as mutually exclusive
+      for (final (label, cA, cB, wantShared) in [
+        ('removeLast', 'xs.removeLast()', '!xs.removeLast()', false),
+        ('postInc', 'i++ == 0', '!(i++ == 0)', false),
+        ('arbCall', 'foo()', '!foo()', false),
+        ('nonBoolInt', '42', '!42', false),
+        ('nonBoolStr', "'a'", "!'a'", false),
+        ('nonBoolAnd', 'flag && 3', '!flag', false),
+        ('unboundSm', 'width < sm', 'width >= 640', false),
+        ('registeredSm2', 'width < $sm2', 'width >= 640', true),
+      ]) {
+        final em = Emitter(dummyPage, tokens);
+        final col = Call(
+          'Column',
+          named: {
+            'children': ListX([
+              Cond(cA, Ref(input('v'), hint: 'f', id: 'v', forced: false, extractable: false)),
+              Cond(cB, Ref(input('v'), hint: 'f', id: 'v', forced: false, extractable: false)),
+            ]),
+          },
+        );
+        final code = em.keyDynamicStatefulBoundariesForTest(col).render(false);
+        final ks = RegExp(r'_Sk\((\d+)\)').allMatches(code).map((m) => m.group(1)!).toList();
+        expect(ks.length, 2, reason: '$label expected 2 keys: $code');
+        expect(
+          ks.toSet().length,
+          wantShared ? 1 : 2,
+          reason: '$label expected ${wantShared ? "shared" : "distinct"} keys: $code',
+        );
+      }
+      // Verify dartBoolExprsDisjoint directly on pure vs effectful expressions
+      expect(dartBoolExprsDisjoint("context.isOn('a:hover')", "!context.isOn('a:hover')", resolveThreshold: double.tryParse), isTrue);
+      expect(dartBoolExprsDisjoint('xs.removeLast()', '!xs.removeLast()', resolveThreshold: double.tryParse), isFalse);
+      expect(dartBoolExprsDisjoint('i++ == 0', '!(i++ == 0)', resolveThreshold: double.tryParse), isFalse);
+      expect(dartBoolExprsDisjoint('a ? b : c', '!(a ? b : c)', resolveThreshold: double.tryParse), isTrue);
+
+      // 4) P3: dartUnitRefsAnyIdentifier scope completeness (import prefix, annotation args, enum, extension, inheritance, assignment pattern)
+      for (final (src, expected) in [
+        ("import 'x.dart' as accent; int f() => accent.data;", false),
+        ("import 'x.dart' as accent; int f() => accent.call();", false),
+        ('@Foo(accent) class C {}', true),
+        ('@accent class C {}', true),
+        ('enum E { accent; String f() => accent.name; }', false),
+        ('extension X on String { int get accent => 0; int f() => accent; }', false),
+        ('class B { int get accent => 0; } class C extends B { int f() => accent; }', false),
+        ('void f() { late int x; (x, accent) = (1, 2); }', true),
+      ]) {
+        expect(dartUnitRefsAnyIdentifier(src, const {'accent'}), expected, reason: 'dartUnitRefsAnyIdentifier failed on: $src');
       }
     });
   });
@@ -1889,6 +1997,61 @@ void main() {
           },
         );
 
+        // 20b) Re-Audit #5 P1: slotLoop with .box:hover{order:-1} (`loophover`) and .box:hover{order:-2} + .box:focus-within{order:-1} (`loophf2`)
+        void injectFirstBoxRowLoop(Map<String, dynamic> data) {
+          var marked = false;
+          void walk(dynamic node) {
+            if (marked || node is! Map<String, dynamic>) return;
+            final attrs = node['attrs'] as Map<String, dynamic>?;
+            if (attrs != null && attrs['class'] == 'box') {
+              node['slotLoop'] = {'var': 'row', 'count': '2'};
+              marked = true;
+              return;
+            }
+            for (final k in (node['children'] ?? node['kids']) as List<dynamic>? ?? const []) {
+              walk(k);
+            }
+          }
+          walk(data['root']);
+          expect(marked, isTrue);
+        }
+
+        final loopHoverOrderPage = _readHtmlPage(
+          '''
+<!doctype html><style>
+  body{margin:0}.form,.box,.inner{display:flex;flex-direction:column}
+  .box{padding:3px;border:1px solid blue}.head{font:12px Arial}
+  .box:hover{order:-1}.inner:active{background:green}
+</style>
+<div class=form>
+  <div class="box"><div class=inner><span class=head>Item0</span><input value="V0" placeholder="pV0"></div></div>
+  <div class="box"><div class=inner><span class=head>Item1</span><input value="V1" placeholder="pV1"></div></div>
+  <div class="box"><div class=inner><span class=head>Item2</span><input value="V2" placeholder="pV2"></div></div>
+</div>
+''',
+          id: 'loop_hover_order',
+          widths: const [600],
+          mutateJson: injectFirstBoxRowLoop,
+        );
+
+        final loopHoverFocusOrderPage = _readHtmlPage(
+          '''
+<!doctype html><style>
+  body{margin:0}.form,.box,.inner{display:flex;flex-direction:column}
+  .box{padding:3px;border:1px solid blue}.head{font:12px Arial}
+  .box:hover{order:-2}.box:focus-within{order:-1}.inner:active{background:green}
+</style>
+<div class=form>
+  <div class="box"><div class=inner><span class=head>Item0</span><input value="V0" placeholder="pV0"></div></div>
+  <div class="box"><div class=inner><span class=head>Item1</span><input value="V1" placeholder="pV1"></div></div>
+  <div class="box"><div class=inner><span class=head>Item2</span><input value="V2" placeholder="pV2"></div></div>
+</div>
+''',
+          id: 'loop_hover_focus_order',
+          widths: const [500, 600],
+          mutateJson: injectFirstBoxRowLoop,
+        );
+
         // 21) Re-Audit #4 P2 #5: Literal page text `_Sk(` and `how to call _Sk(1)`
         final literalSkBracedPage = _readHtmlPage('<!doctype html><div>_Sk(</div>', id: 'literal_sk_braced', widths: const [390]);
         final literalSkCallPage = _readHtmlPage('<!doctype html><div>how to call _Sk(1)</div>', id: 'literal_sk_call', widths: const [390]);
@@ -2005,6 +2168,8 @@ void main() {
               detailsCtrlTablePage,
               checkToggleTablePage,
               loopFocusOrderPage,
+              loopHoverOrderPage,
+              loopHoverFocusOrderPage,
               literalSkBracedPage,
               literalSkCallPage,
             ],
@@ -2790,6 +2955,51 @@ void main() {
       for (final w in [500.0, 501.0, 600.0]) {
         await _pumpAt(tester, widget, Size(w, 600));
       }
+    }
+  });
+
+  testWidgets('Re-Audit #5 P1: hovering or focusing repeated slotLoop fields preserves active editor, controller, and focus', (tester) async {
+    // 1) loophover: tap 2nd V0, enter EDIT, hover over it and move pointer away — editor & controller survive!
+    await _pumpAt(tester, const LoopHoverOrder(), const Size(600, 600));
+    final target = find.byType(HtmlTextInput).at(1);
+    final edFinder = find.byType(EditableText);
+    await tester.tap(target);
+    await tester.pumpAndSettle();
+    await tester.enterText(edFinder, 'EDIT');
+    await tester.pumpAndSettle();
+    final ctrl = tester.widget<EditableText>(edFinder).controller;
+    final mouse = await tester.createGesture(kind: PointerDeviceKind.mouse);
+    await mouse.addPointer(location: Offset.zero);
+    addTearDown(mouse.removePointer);
+    await mouse.moveTo(tester.getCenter(target));
+    await tester.pump();
+    expect(edFinder, findsOneWidget);
+    expect(tester.widget<EditableText>(edFinder).controller, same(ctrl));
+    await mouse.moveTo(const Offset(750, 500));
+    await tester.pumpAndSettle();
+    expect(edFinder, findsOneWidget);
+    expect(tester.widget<EditableText>(edFinder).controller, same(ctrl));
+    expect(ctrl.text, 'EDIT');
+    expect(tester.widget<EditableText>(edFinder).focusNode.hasFocus, isTrue);
+
+    // 2) loophf2 (.box:hover{order:-2} + .box:focus-within{order:-1}): tap 2nd V0 moves to top with editor & controller intact!
+    await _pumpAt(tester, const LoopHoverFocusOrder(), const Size(600, 600));
+    final hfInputs = find.byType(HtmlTextInput);
+    final topY = tester.getTopLeft(hfInputs.first).dy;
+    await tester.tap(hfInputs.at(1));
+    await tester.pumpAndSettle();
+    expect(edFinder, findsOneWidget);
+    await tester.enterText(edFinder, 'EDIT_HF');
+    await tester.pumpAndSettle();
+    final hfCtrl = tester.widget<EditableText>(edFinder).controller;
+    for (final w in const [600.0, 500.0, 600.0]) {
+      await _pumpAt(tester, const LoopHoverFocusOrder(), Size(w, 600));
+      expect(edFinder, findsOneWidget);
+      final ed = tester.widget<EditableText>(edFinder);
+      expect(ed.controller, same(hfCtrl));
+      expect(ed.controller.text, 'EDIT_HF');
+      expect(ed.focusNode.hasFocus, isTrue);
+      expect(tester.getTopLeft(edFinder).dy, closeTo(topY, 2.0));
     }
   });
 }

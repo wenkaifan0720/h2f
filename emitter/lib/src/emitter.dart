@@ -21314,21 +21314,14 @@ class _FocusStateState extends State<_FocusState> {
       return go(root);
     }
 
-    // Parse a width threshold expression (numeric literal, `bp501`, `sm`, etc.).
+    // Parse a width threshold expression: ONLY numeric literals and breakpoint
+    // identifiers actually registered in [tokens] (never guess unbound names
+    // like `sm` or `bp501` that host code could bind to a different value).
     double? parseWidthThreshold(String raw) {
       final s = raw.trim();
       if (double.tryParse(s) case final d?) return d;
       if (tokens.breakpointValue(s) case final v?) return v.toDouble();
-      final bpM = RegExp(r'^bp(\d+)$').firstMatch(s);
-      if (bpM != null) return double.parse(bpM.group(1)!);
-      return switch (s) {
-        'sm' => 640.0,
-        'md' => 768.0,
-        'lg' => 1024.0,
-        'xl' => 1280.0,
-        'xl2' => 1536.0,
-        _ => null,
-      };
+      return null;
     }
 
     /// Conservatively returns `true` ONLY when predicates [rawA] and [rawB] are
@@ -21342,6 +21335,17 @@ class _FocusStateState extends State<_FocusState> {
       if (f.count != null) return 'i';
       return f.binder.isNotEmpty ? f.binder : null;
     }
+
+    String? keyBinderOf(ForX f) {
+      if (f.countExpr != null) return f.binder.isNotEmpty ? f.binder : null;
+      if (f.count != null) return 'i';
+      return f.indexBinder ?? (f.binder.isNotEmpty ? f.binder : null);
+    }
+
+    bool isWidgetTypedList(TypedListX tl) => tl.elementType == 'Widget' || tl.elementType == 'TableRow';
+
+    ListX rebuildListLike(ListX orig, List<X> items) =>
+        orig is TypedListX ? TypedListX(orig.elementType, items) : ListX(items, flexOrder: orig.flexOrder);
 
     final identWordRx = RegExp(r'\b[A-Za-z_]\w*\b');
     void collectBodyWords(X x, Set<String> out, Set<X> seen) {
@@ -21364,6 +21368,7 @@ class _FocusStateState extends State<_FocusState> {
           collectBodyWords(nm.inner, out, seen);
         case ForX f:
           if (f.binder.isNotEmpty) out.add(f.binder);
+          if (f.indexBinder case final ib?) out.add(ib);
           if (f.countExpr case final ce?) addWords(ce);
           if (f.data case final d?) collectBodyWords(d, out, seen);
           collectBodyWords(f.body, out, seen);
@@ -21434,10 +21439,11 @@ class _FocusStateState extends State<_FocusState> {
           case ForX f:
             final nd = f.data == null ? null : visit(f.data!);
             final curB = loopBinderOf(f);
-            final nc = f.countExpr != null && curB != oldId && f.countExpr!.contains(oldId)
+            final shadows = curB == oldId || f.indexBinder == oldId;
+            final nc = f.countExpr != null && !shadows && f.countExpr!.contains(oldId)
                 ? renameDartExpression(f.countExpr!, oldId, newId)
                 : f.countExpr;
-            final nb = curB == oldId ? f.body : visit(f.body);
+            final nb = shadows ? f.body : visit(f.body);
             if (identical(nd, f.data) && nc == f.countExpr && identical(nb, f.body)) {
               out = f;
             } else {
@@ -21445,7 +21451,7 @@ class _FocusStateState extends State<_FocusState> {
                   ? ForX.indexed(f.binder, nc!, nb)
                   : f.count != null
                   ? ForX.repeat(f.count, nb)
-                  : ForX(f.binder, nd, nb);
+                  : ForX(f.binder, nd, nb, indexBinder: f.indexBinder);
             }
           case Fn f:
             final bound = {for (final m in identWordRx.allMatches(f.params)) m[0]!};
@@ -21572,22 +21578,46 @@ class _FocusStateState extends State<_FocusState> {
       return visit(root);
     }
 
-    ForX alphaRenameShadowingForX(ForX f, List<String> activeBinders) {
-      final lb = loopBinderOf(f);
-      if (lb == null || !activeBinders.contains(lb)) return f;
-      final avoid = <String>{...activeBinders, 'i', 'context', 'widget', 'styles'};
-      collectBodyWords(f.body, avoid, Set<X>.identity());
-      var suffix = 1;
-      while (avoid.contains('$lb$suffix')) {
-        suffix++;
+    ForX alphaRenameShadowingForX(ForX f, List<String> activeBinders, {bool needOrdinal = false}) {
+      var cur = f;
+      final lb = loopBinderOf(cur);
+      if (lb != null && activeBinders.contains(lb)) {
+        final avoid = <String>{...activeBinders, 'i', 'context', 'widget', 'styles'};
+        if (cur.indexBinder case final ib?) avoid.add(ib);
+        collectBodyWords(cur.body, avoid, Set<X>.identity());
+        var suffix = 1;
+        while (avoid.contains('$lb$suffix')) {
+          suffix++;
+        }
+        final fresh = '$lb$suffix';
+        final renamedBody = renameBinderInX(cur.body, lb, fresh);
+        cur = cur.countExpr != null
+            ? ForX.indexed(fresh, cur.countExpr!, renamedBody)
+            : cur.count != null
+            ? ForX.indexed(fresh, '${cur.count!}', renamedBody)
+            : ForX(fresh, cur.data, renamedBody, indexBinder: cur.indexBinder);
       }
-      final fresh = '$lb$suffix';
-      final renamedBody = renameBinderInX(f.body, lb, fresh);
-      return f.countExpr != null
-          ? ForX.indexed(fresh, f.countExpr!, renamedBody)
-          : f.count != null
-          ? ForX.indexed(fresh, '${f.count!}', renamedBody)
-          : ForX(fresh, f.data, renamedBody);
+      // Data-backed loops can contain duplicate element values (e.g. `const [7, 7]`
+      // or equal records), so key stateful iterations by a fresh ordinal index
+      // via `.indexed` while keeping the value binder intact for the body!
+      if (cur.data != null && (needOrdinal || cur.indexBinder != null)) {
+        final curIdx = cur.indexBinder;
+        if (curIdx == null || activeBinders.contains(curIdx)) {
+          final avoid = <String>{...activeBinders, cur.binder, 'i', 'context', 'widget', 'styles'};
+          collectBodyWords(cur.body, avoid, Set<X>.identity());
+          var freshIdx = 'idx';
+          if (avoid.contains(freshIdx)) {
+            var n = 1;
+            while (avoid.contains('idx$n')) {
+              n++;
+            }
+            freshIdx = 'idx$n';
+          }
+          final nextBody = curIdx != null ? renameBinderInX(cur.body, curIdx, freshIdx) : cur.body;
+          cur = ForX(cur.binder, cur.data, nextBody, indexBinder: freshIdx);
+        }
+      }
+      return cur;
     }
 
     void collectTopLevelKeyBases(X x, Set<int> out, Set<X> seen) {
@@ -21661,7 +21691,7 @@ class _FocusStateState extends State<_FocusState> {
               if (!identical(ni, it)) diff = true;
               items.add(ni);
             }
-            out = diff ? ListX(items, flexOrder: lx.flexOrder) : lx;
+            out = diff ? rebuildListLike(lx, items) : lx;
           case Ref r:
             if (r.call != null) {
               out = r;
@@ -21716,9 +21746,72 @@ class _FocusStateState extends State<_FocusState> {
       return visit(root);
     }
 
+    /// Extracts the enclosing counted-loop signature and outer/inner `Cond`
+    /// guards for a sibling item. Two siblings are mutually exclusive iff:
+    /// 1) Their outer `Cond` guards (outside any loop) are proven disjoint, OR
+    /// 2) They share the exact same counted-loop path/binders/counts (`loopSig`)
+    ///    and their combined outer+inner `Cond` guards are proven disjoint!
+    ({String outerCond, String loopSig, String innerCond}) extractSiblingGuard(X item) {
+      final outerConds = <String>[];
+      final loops = <String>[];
+      final innerConds = <String>[];
+      X cur = item;
+      while (true) {
+        if (cur case final Cond c) {
+          if (loops.isEmpty) {
+            outerConds.add(c.test);
+          } else {
+            innerConds.add(c.test);
+          }
+          cur = c.item;
+        } else if (cur case final Named nm) {
+          cur = nm.inner;
+        } else if (cur case final ForX f when f.countExpr != null || f.count != null) {
+          final b = loopBinderOf(f);
+          if (b == null) break;
+          loops.add('$b:${f.countExpr ?? f.count}');
+          cur = f.body;
+        } else {
+          break;
+        }
+      }
+      String joinAnd(List<String> parts) {
+        if (parts.isEmpty) return '';
+        if (parts.length == 1) return parts.single;
+        return parts.map((p) => '($p)').join(' && ');
+      }
+
+      return (
+        outerCond: joinAnd(outerConds),
+        loopSig: loops.join('|'),
+        innerCond: joinAnd(innerConds),
+      );
+    }
+
+    bool siblingGuardsDisjoint(
+      ({String outerCond, String loopSig, String innerCond}) a,
+      ({String outerCond, String loopSig, String innerCond}) b,
+    ) {
+      if (a.outerCond.isNotEmpty && b.outerCond.isNotEmpty && condsProvenDisjoint(a.outerCond, b.outerCond)) {
+        return true;
+      }
+      if (a.loopSig.isNotEmpty && a.loopSig == b.loopSig) {
+        final fullA = a.outerCond.isEmpty
+            ? a.innerCond
+            : (a.innerCond.isEmpty ? a.outerCond : '(${a.outerCond}) && (${a.innerCond})');
+        final fullB = b.outerCond.isEmpty
+            ? b.innerCond
+            : (b.innerCond.isEmpty ? b.outerCond : '(${b.outerCond}) && (${b.innerCond})');
+        if (fullA.isNotEmpty && fullB.isNotEmpty && condsProvenDisjoint(fullA, fullB)) {
+          return true;
+        }
+      }
+      return false;
+    }
+
     ListX deduplicateSiblingKeys(ListX l) {
-      if (l is MapX || l is TypedListX || l.items.length < 2) return l;
-      final usedCondsForBase = <int, List<String>>{};
+      if (l is MapX || (l is TypedListX && !isWidgetTypedList(l)) || l.items.length < 2) return l;
+      final usedGuardsForBase = <int, List<({String outerCond, String loopSig, String innerCond})>>{};
       var changed = false;
       final out = <X>[];
       for (final item in l.items) {
@@ -21728,11 +21821,11 @@ class _FocusStateState extends State<_FocusState> {
           out.add(item);
           continue;
         }
-        final condKey = item is Cond ? item.test : '';
+        final guard = extractSiblingGuard(item);
         final remap = <int, int>{};
         for (final b in bases) {
-          final prevConds = usedCondsForBase[b];
-          if (prevConds != null && !prevConds.every((pc) => condsProvenDisjoint(pc, condKey))) {
+          final prevGuards = usedGuardsForBase[b];
+          if (prevGuards != null && !prevGuards.every((pg) => siblingGuardsDisjoint(pg, guard))) {
             remap[b] = allocFreshId();
           }
         }
@@ -21740,11 +21833,11 @@ class _FocusStateState extends State<_FocusState> {
         if (!identical(nextItem, item)) changed = true;
         for (final b in bases) {
           final eff = remap[b] ?? b;
-          usedCondsForBase.putIfAbsent(eff, () => <String>[]).add(condKey);
+          usedGuardsForBase.putIfAbsent(eff, () => <({String outerCond, String loopSig, String innerCond})>[]).add(guard);
         }
         out.add(nextItem);
       }
-      return changed ? ListX(out, flexOrder: l.flexOrder) : l;
+      return changed ? rebuildListLike(l, out) : l;
     }
 
     bool hasTopLevelCond(X x) => switch (x) {
@@ -21921,14 +22014,15 @@ class _FocusStateState extends State<_FocusState> {
             otherOn: s.otherOn,
           );
         case ForX f:
-          final rf = alphaRenameShadowingForX(f, binders);
-          final loopBinder = loopBinderOf(rf);
-          if (loopBinder == null) return rf;
-          final nextBinders = [...binders, loopBinder];
+          final rf = alphaRenameShadowingForX(f, binders, needOrdinal: true);
+          final keyBinder = keyBinderOf(rf);
+          if (keyBinder == null) return rf;
+          final nextBinders = [...binders, keyBinder];
           return rf.withParts(rf.data, attachBoundaryKey(rf.body, baseId, nextBinders));
         case ListX l:
           final usedIds = <int>{};
-          return ListX(
+          return rebuildListLike(
+            l,
             [
               for (final it in l.items)
                 if (!hasPersistentState(it))
@@ -21940,7 +22034,6 @@ class _FocusStateState extends State<_FocusState> {
                     return attachBoundaryKey(it, id, binders);
                   }(),
             ],
-            flexOrder: l.flexOrder,
           );
         case Named nm:
           return Named(nm.name, attachBoundaryKey(nm.inner, baseId, binders));
@@ -22073,7 +22166,7 @@ class _FocusStateState extends State<_FocusState> {
                 multiChildWidgets.contains(c.name) &&
                 nv is ListX &&
                 nv is! MapX &&
-                nv is! TypedListX &&
+                (nv is! TypedListX || isWidgetTypedList(nv)) &&
                 nv.items.length >= 2) {
               final kids = nv.items;
               var sawDynamic = false;
@@ -22088,23 +22181,23 @@ class _FocusStateState extends State<_FocusState> {
                 }
               }
               if (needsKeys) {
-                final usedCondsForId = <int, List<String>>{};
+                final usedGuardsForId = <int, List<({String outerCond, String loopSig, String innerCond})>>{};
                 final keyedKids = <X>[];
                 for (final item in kids) {
                   if (!hasPersistentState(item)) {
                     keyedKids.add(item);
                     continue;
                   }
-                  final condKey = item is Cond ? item.test : '';
+                  final guard = extractSiblingGuard(item);
                   var kid = keyIdFor(stableNodeId(item));
-                  final prevConds = usedCondsForId[kid];
-                  if (prevConds != null && !prevConds.every((pc) => condsProvenDisjoint(pc, condKey))) {
+                  final prevGuards = usedGuardsForId[kid];
+                  if (prevGuards != null && !prevGuards.every((pg) => siblingGuardsDisjoint(pg, guard))) {
                     kid = allocFreshId();
                   }
-                  usedCondsForId.putIfAbsent(kid, () => <String>[]).add(condKey);
+                  usedGuardsForId.putIfAbsent(kid, () => <({String outerCond, String loopSig, String innerCond})>[]).add(guard);
                   keyedKids.add(attachBoundaryKey(item, kid, const []));
                 }
-                nv = deduplicateSiblingKeys(ListX(keyedKids, flexOrder: nv.flexOrder));
+                nv = deduplicateSiblingKeys(rebuildListLike(nv, keyedKids));
               } else {
                 nv = deduplicateSiblingKeys(nv);
               }
@@ -22166,9 +22259,9 @@ class _FocusStateState extends State<_FocusState> {
           result = identical(nt, t.target) ? t : Then(nt, t.suffix);
         case ForX f:
           final nd = f.data == null ? null : walk(f.data!);
-          final rf = alphaRenameShadowingForX(f, directBinders);
-          final lb = loopBinderOf(rf);
-          final nextBinders = lb != null ? [...directBinders, lb] : directBinders;
+          final rf = alphaRenameShadowingForX(f, directBinders, needOrdinal: f.data != null && hasPersistentState(f.body));
+          final kb = keyBinderOf(rf);
+          final nextBinders = kb != null ? [...directBinders, kb] : directBinders;
           final nb = walk(rf.body, directBinders: nextBinders);
           result = identical(rf, f) && identical(nd, f.data) && identical(nb, f.body) ? f : rf.withParts(nd, nb);
         case MapX m:
@@ -22181,14 +22274,16 @@ class _FocusStateState extends State<_FocusState> {
           }
           result = diff ? MapX(m.keys, items) : m;
         case TypedListX tl:
+          final isWidgetList = isWidgetTypedList(tl);
           var diff = false;
           final items = <X>[];
           for (final it in tl.items) {
-            final ni = walk(it);
+            final ni = isWidgetList ? walk(it, directBinders: directBinders) : walk(it);
             if (!identical(ni, it)) diff = true;
             items.add(ni);
           }
-          result = diff ? TypedListX(tl.elementType, items) : tl;
+          final nextTyped = diff ? TypedListX(tl.elementType, items) : tl;
+          result = isWidgetList ? deduplicateSiblingKeys(nextTyped) : nextTyped;
         case ListX l:
           var diff = false;
           final items = <X>[];
