@@ -3,6 +3,27 @@ part of '../emitter.dart';
 /// Inline formatting: an InlineFlow of text, inline boxes and atoms
 /// (CSS 2.1 9.4.2, 10.8), and the font metrics its struts stand on.
 extension _Inline on Emitter {
+  static Map<String, String> _maskTextMap(Map<String, String> src, {required bool visible}) {
+    final out = Map<String, String>.of(src)
+      ..remove('-webkit-text-fill-color')
+      ..['_raw-fill'] = '1'
+      ..['text-shadow'] = 'none'
+      ..['color'] = visible ? '#ffffff' : 'rgba(0, 0, 0, 0)';
+    if (visible) {
+      out.remove('_mask-hidden');
+    } else {
+      out['_mask-hidden'] = '1';
+    }
+    return out;
+  }
+
+  bool _isClippedMaskNode(Node node, Map<String, String> st, Set<Node> maskOwners) {
+    final clip = _nearestTextClip(node);
+    if (clip == null || clip.wholeBox || !maskOwners.contains(clip.owner)) return false;
+    final argb = _effectiveTextFillArgb(st, node: node);
+    return argb != null && (argb >>> 24) == 0;
+  }
+
   /// A block's lines, laid out the way CSS lays them (css_box InlineFlow):
   /// each inline element an InlineBox with its own frame and box, each
   /// atomic inline an InlineAtom, each br an InlineBreak.
@@ -12,55 +33,196 @@ extension _Inline on Emitter {
     bool hasEmoji(List<Kid> ks) =>
         ks.any((k) => k is Run ? _Text._emoji.hasMatch(k.text) : (k as Node).tag != 'svg' && hasEmoji(k.kids));
     final emoji = hasEmoji(kids);
-    final style = _textStyle(t, emoji: emoji, node: n);
     final font = _inlineFont(t);
     final face = _strutFace(t, node: n);
     final indent = px(t['text-indent']);
-    final spaces = _Spaces();
-    final flow = Call(
-      'InlineFlow',
+    final rtl = _rtl(n);
+    final textAlign = switch ((t['text-align'] ?? n['text-align'] ?? 'start').trim().toLowerCase()) {
+      'center' || '-webkit-center' => const Lit('TextAlign.center'),
+      'left' || '-webkit-left' => rtl ? const Lit('TextAlign.left') : null,
+      'right' || '-webkit-right' => const Lit('TextAlign.right'),
+      'end' => rtl ? const Lit('TextAlign.left') : const Lit('TextAlign.right'),
+      'justify' => const Lit('TextAlign.justify'),
+      _ => rtl ? const Lit('TextAlign.right') : null,
+    };
+
+    // Detect individually text-clipped transparent runs inside this InlineFlow
+    // (e.g. gradient span with `opacity` / `padding`, or gradient span beside
+    // an `opacity` sibling) so their text is masked rather than disappearing.
+    final clipGroups = <String, ({X grad, Set<Node> owners})>{};
+    var hasOpaqueOrOther = false;
+    void scanClips(List<Kid> ks, Node curNode, Map<String, String> curT) {
+      for (final k in ks) {
+        if (k is Run) {
+          if (k.text.trim().isEmpty) continue;
+          if (_Text._emoji.hasMatch(k.text)) hasOpaqueOrOther = true;
+          final clip = _nearestTextClip(curNode);
+          final argb = _effectiveTextFillArgb(curT, node: curNode);
+          if (clip != null && !clip.wholeBox && argb != null && (argb >>> 24) == 0) {
+            final nonEmoji = _Text._emojiParts(k.text, primary: _face(curT)).any((p) => !p.$2 && p.$1.trim().isNotEmpty);
+            if (nonEmoji) {
+              if (_textClipGradient(clip.owner, clip.layer) case final g?) {
+                final gk = g.render(true);
+                clipGroups.putIfAbsent(gk, () => (grad: g, owners: <Node>{})).owners.add(clip.owner);
+              }
+            }
+          } else {
+            hasOpaqueOrOther = true;
+          }
+          continue;
+        }
+        final kn = k as Node;
+        if (_display(kn) == 'none' || _isAbs(kn) || _isSrHiddenInput(kn)) continue;
+        if (kn.tag == 'br' || kn.tag == 'wbr') continue;
+        final inlineToggle =
+            !options.referenceOnly &&
+            options.states &&
+            kn.id != null &&
+            (_toggles[kn.id]?.isNotEmpty ?? false);
+        final inlineCallback = kn.callback != null && kn.callback!.isNotEmpty;
+        if ((kn.pseudo == 'marker' && kn.markerSymbol != null) || _atomic(kn) || inlineToggle || inlineCallback) {
+          hasOpaqueOrOther = true;
+          continue;
+        }
+        final bg = kn['background-color'];
+        final bgArgb = bg == null ? null : _paintColorArgb(kn, bg);
+        if ((bgArgb != null && (bgArgb >>> 24) > 0) || !_border(kn).isZero) {
+          hasOpaqueOrOther = true;
+        }
+        scanClips(kn.kids, kn, kn.text ?? curT);
+      }
+    }
+
+    scanClips(kids, n, t);
+
+    X? buildFlow({Set<Node>? maskOwners, bool singlePassMask = false}) {
+      final flowT = maskOwners == null
+          ? t
+          : _maskTextMap(t, visible: singlePassMask || _isClippedMaskNode(n, t, maskOwners));
+      final style = _textStyle(flowT, emoji: emoji, node: n);
+      final spaces = _Spaces();
+      final failed = [false];
+      final children = _inlineNodes(
+        kids,
+        flowT,
+        style,
+        font,
+        emoji,
+        spaces,
+        n,
+        rawParentT: t,
+        maskOwners: maskOwners,
+        singlePassMask: singlePassMask,
+        maskFailed: failed,
+      );
+      spaces.end();
+      if (failed[0]) return null;
+      return Call(
+        'InlineFlow',
+        named: {
+          // The strut is the face at the style's size and line height where the
+          // style says them both; stated where it does not.
+          'font': face == null ? font : null,
+          'face': face,
+          'style': style,
+          'textAlign': textAlign,
+          'textDirection': rtl ? const Lit('TextDirection.rtl') : null,
+          'textIndent': indent == null || indent == 0 ? null : nx(indent),
+          'whiteSpace': _whiteSpace(t['white-space']),
+          'wordBreak': switch (t['word-break']) {
+            'break-all' => const Lit('WordBreak.breakAll'),
+            'keep-all' => const Lit('WordBreak.keepAll'),
+            'break-word' => const Lit('WordBreak.breakWord'),
+            _ => null,
+          },
+          'overflowWrap': switch (t['overflow-wrap']) {
+            'anywhere' => const Lit('OverflowWrap.anywhere'),
+            'break-word' => const Lit('OverflowWrap.breakWord'),
+            _ => null,
+          },
+          'textWrap': switch (t['text-wrap-style']) {
+            'balance' => const Lit('TextWrapStyle.balance'),
+            'pretty' => const Lit('TextWrapStyle.pretty'),
+            _ => null,
+          },
+          'ellipsis': n['text-overflow'] == 'ellipsis' && _clips(n) ? const Lit('true') : null,
+          'maxLines': switch (_lineClamp(n)) {
+            final int clamp => Lit('$clamp'),
+            null => null,
+          },
+          'children': ListX(children),
+        },
+      );
+    }
+
+    if (clipGroups.isNotEmpty && !hasOpaqueOrOther && clipGroups.length == 1) {
+      final group = clipGroups.values.single;
+      if (buildFlow(maskOwners: group.owners, singlePassMask: true) case final singleMask?) {
+        return Call(
+          'ClipRect',
+          named: {
+            'child': Call(
+              'ShaderMask',
+              named: {
+                'blendMode': const Lit('BlendMode.srcIn'),
+                'shaderCallback': Fn('rect', Then(group.grad, '.createShader(rect)')),
+                'child': singleMask,
+              },
+              ctorConst: false,
+            ),
+          },
+        );
+      }
+    }
+
+    final topFlow = buildFlow()!;
+    if (clipGroups.isEmpty) return topFlow;
+
+    final maskLayers = <X>[];
+    for (final group in clipGroups.values.take(8)) {
+      final maskFlow = buildFlow(maskOwners: group.owners);
+      if (maskFlow == null) continue;
+      maskLayers.add(
+        Call(
+          'Positioned.fill',
+          named: {
+            'child': Call(
+              'ExcludeSemantics',
+              named: {
+                'child': Call(
+                  'IgnorePointer',
+                  named: {
+                    'child': Call(
+                      'ClipRect',
+                      named: {
+                        'child': Call(
+                          'ShaderMask',
+                          named: {
+                            'blendMode': const Lit('BlendMode.srcIn'),
+                            'shaderCallback': Fn('rect', Then(group.grad, '.createShader(rect)')),
+                            'child': maskFlow,
+                          },
+                          ctorConst: false,
+                        ),
+                      },
+                    ),
+                  },
+                ),
+              },
+            ),
+          },
+        ),
+      );
+    }
+    if (maskLayers.isEmpty) return topFlow;
+    return Call(
+      'Stack',
       named: {
-        // The strut is the face at the style's size and line height where the
-        // style says them both; stated where it does not.
-        'font': face == null ? font : null,
-        'face': face,
-        'style': style,
-        'textAlign': switch ((t['text-align'] ?? n['text-align'] ?? 'start').trim().toLowerCase()) {
-          'center' || '-webkit-center' => const Lit('TextAlign.center'),
-          'left' || '-webkit-left' => _rtl(n) ? const Lit('TextAlign.left') : null,
-          'right' || '-webkit-right' => const Lit('TextAlign.right'),
-          'end' => _rtl(n) ? const Lit('TextAlign.left') : const Lit('TextAlign.right'),
-          'justify' => const Lit('TextAlign.justify'),
-          _ => _rtl(n) ? const Lit('TextAlign.right') : null,
-        },
-        'textIndent': indent == null || indent == 0 ? null : nx(indent),
-        'whiteSpace': _whiteSpace(t['white-space']),
-        'wordBreak': switch (t['word-break']) {
-          'break-all' => const Lit('WordBreak.breakAll'),
-          'keep-all' => const Lit('WordBreak.keepAll'),
-          'break-word' => const Lit('WordBreak.breakWord'),
-          _ => null,
-        },
-        'overflowWrap': switch (t['overflow-wrap']) {
-          'anywhere' => const Lit('OverflowWrap.anywhere'),
-          'break-word' => const Lit('OverflowWrap.breakWord'),
-          _ => null,
-        },
-        'textWrap': switch (t['text-wrap-style']) {
-          'balance' => const Lit('TextWrapStyle.balance'),
-          'pretty' => const Lit('TextWrapStyle.pretty'),
-          _ => null,
-        },
-        'ellipsis': n['text-overflow'] == 'ellipsis' && _clips(n) ? const Lit('true') : null,
-        'maxLines': switch (_lineClamp(n)) {
-          final int clamp => Lit('$clamp'),
-          null => null,
-        },
-        'children': ListX(_inlineNodes(kids, t, style, font, emoji, spaces, n)),
+        'fit': const Lit('StackFit.passthrough'),
+        'clipBehavior': const Lit('Clip.none'),
+        'children': ListX([...maskLayers, topFlow]),
       },
     );
-    spaces.end();
-    return flow;
   }
 
   Lit? _whiteSpace(String? ws) => switch (ws) {
@@ -79,8 +241,13 @@ extension _Inline on Emitter {
     X font,
     bool emoji,
     _Spaces spaces,
-    Node parentNode,
-  ) {
+    Node parentNode, {
+    Map<String, String>? rawParentT,
+    Set<Node>? maskOwners,
+    bool singlePassMask = false,
+    List<bool>? maskFailed,
+  }) {
+    final origT = rawParentT ?? t;
     final out = <X>[];
     final ws = t['white-space'] ?? 'normal';
     final canWrap = ws != 'nowrap' && ws != 'pre' && t['text-wrap-mode'] != 'nowrap';
@@ -134,9 +301,21 @@ extension _Inline on Emitter {
         // An emoji presentation sequence is set in the emoji face
         // (_Text._pictured).
         for (final (part, pictured) in _Text._emojiParts(shown)) {
-          final call = pictured
-              ? Call('InlineText', pos: [Lit.string(part)], named: {'style': _spanStyle(_inEmojiFace(t), t, emoji)})
-              : Call('InlineText', pos: [Lit.string(part)]);
+          Call call;
+          if (pictured) {
+            var emojiSt = _inEmojiFace(t);
+            if (maskOwners != null) {
+              emojiSt = _maskTextMap(emojiSt, visible: false);
+            } else {
+              final fillArgb = _effectiveTextFillArgb(t, node: parentNode);
+              if (fillArgb != null && (fillArgb >>> 24) == 0 && _nearestTextClip(parentNode) != null) {
+                emojiSt = {...emojiSt, 'color': '#000000', '_raw-fill': '1'}..remove('-webkit-text-fill-color');
+              }
+            }
+            call = Call('InlineText', pos: [Lit.string(part)], named: {'style': _spanStyle(emojiSt, t, emoji)});
+          } else {
+            call = Call('InlineText', pos: [Lit.string(part)]);
+          }
           out.add(call);
           spaces.wrote(out, call, part);
         }
@@ -162,7 +341,16 @@ extension _Inline on Emitter {
         final mkW = _buildMarkerWidget(parentNode, kn, outside: false);
         if (mkW != null) {
           spaces.content();
-          out.add(Call('InlineAtom', named: {'child': mkW, 'ownBaseline': const Lit('false')}));
+          X atomChild = mkW;
+          if (maskOwners != null) {
+            final cloned = _shadowClone(mkW, stripInnerShadows: true, budget: [256, 0]);
+            if (cloned == null) {
+              maskFailed?[0] = true;
+              continue;
+            }
+            atomChild = Call('Opacity', named: {'opacity': nx(0), 'child': cloned});
+          }
+          out.add(Call('InlineAtom', named: {'child': atomChild, 'ownBaseline': const Lit('false')}));
           prevWasAtom = true;
           prevEndedBreakOrOpen = false;
         }
@@ -211,11 +399,20 @@ extension _Inline on Emitter {
           child = _shrinkWidth(child);
         }
         spaces.content();
+        X atomChild = child;
+        if (maskOwners != null) {
+          final cloned = _shadowClone(child, stripInnerShadows: true, budget: [256, 0]);
+          if (cloned == null) {
+            maskFailed?[0] = true;
+            continue;
+          }
+          atomChild = Call('Opacity', named: {'opacity': nx(0), 'child': cloned});
+        }
         out.add(
           Call(
             'InlineAtom',
             named: {
-              'child': child,
+              'child': atomChild,
               'verticalAlign': va,
               'margin': m.isZero ? null : _insets(m, prop: 'margin', of: kn),
               // An inline-block that hides its overflow, or holds no line,
@@ -236,15 +433,19 @@ extension _Inline on Emitter {
       prevWasAtom = false;
       prevEndedBreakOrOpen = isOpenOrSpace(Emitter._textOf(kn));
       stats.elements++;
-      final kt = kn.text ?? t;
+      final rawKt = kn.text ?? origT;
+      final kt = maskOwners == null
+          ? rawKt
+          : _maskTextMap(rawKt, visible: singlePassMask || _isClippedMaskNode(kn, rawKt, maskOwners));
       final kStyle = _textStyle(kt, emoji: emoji, parent: t, node: kn, parentNode: parentNode);
-      final kFont = _inlineFont(kt);
+      final kFont = _inlineFont(rawKt);
       final pad = _padding(kn), bor = _border(kn);
       final (radius, rounded) = _radius(kn);
       final bg = kn['background-color'];
       final bgArgb = bg == null ? null : _paintColorArgb(kn, bg);
-      final paint = bgArgb != null && (bgArgb >>> 24) > 0;
-      final border = bor.isZero ? null : _borderX(kn, bor, rounded);
+      final paint = maskOwners == null && bgArgb != null && (bgArgb >>> 24) > 0;
+      final border = maskOwners == null && !bor.isZero ? _borderX(kn, bor, rounded) : null;
+      final effPad = maskOwners != null && !bor.isZero ? pad + bor : pad;
       final opacity = _opacity(kn['opacity']);
       // CSS 2.1 §9.4.3: relatively positioned inline boxes shift visually
       // (and in boxRects) by `left`/`right` and `top`/`bottom` without
@@ -267,13 +468,13 @@ extension _Inline on Emitter {
         Call(
           'InlineBox',
           named: {
-            'key': options.keys && kn.id != null ? Call('Key', pos: [Lit(str(kn.id!))]) : null,
+            'key': maskOwners == null && options.keys && kn.id != null ? Call('Key', pos: [Lit(str(kn.id!))]) : null,
             // Stated over the parent's: nothing where it has nothing of its own.
             'style': kStyle.key == 'TextStyle()' ? null : kStyle,
             'font': kFont.render(true) == font.render(true) ? null : kFont,
             'verticalAlign': va,
-            'whiteSpace': kt['white-space'] == t['white-space'] ? null : _whiteSpace(kt['white-space']),
-            'padding': pad.isZero ? null : _insets(pad, of: kn),
+            'whiteSpace': rawKt['white-space'] == origT['white-space'] ? null : _whiteSpace(rawKt['white-space']),
+            'padding': effPad.isZero ? null : _insets(effPad, of: kn),
             'margin': margin.isZero ? null : _insets(margin, prop: 'margin', of: kn),
             'decoration': paint || border != null
                 ? Call(
@@ -284,7 +485,21 @@ extension _Inline on Emitter {
             'opacity': opacity == null || opacity == 1 ? null : nx(opacity),
             'offset': relDx == 0 && relDy == 0 ? null : Call('Offset', pos: [nx(relDx), nx(relDy)]),
             'offsetShare': relShare == 0 ? null : nx(relShare),
-            'children': ListX(_inlineNodes(kn.kids, kt, kStyle, kFont, emoji, spaces, kn)),
+            'children': ListX(
+              _inlineNodes(
+                kn.kids,
+                kt,
+                kStyle,
+                kFont,
+                emoji,
+                spaces,
+                kn,
+                rawParentT: rawKt,
+                maskOwners: maskOwners,
+                singlePassMask: singlePassMask,
+                maskFailed: maskFailed,
+              ),
+            ),
           },
         )..sourceNode = kn,
       );
@@ -1315,18 +1530,20 @@ extension _Inline on Emitter {
         : _textDecoration(node, t);
     final effNode = node ?? _useNode;
     final rawColor = t['color'] ?? '#000000';
-    final effectiveFill = _effectiveTextFillColor(t, node: effNode);
-    final effectiveArgb = effNode == null ? cssColor(effectiveFill) : _paintColorArgb(effNode, effectiveFill);
+    final effectiveFill = _effectiveTextFill(t, node: effNode);
+    final effectiveArgb = _effectiveTextFillArgb(t, node: effNode);
     final clipInfo = t['_raw-fill'] == '1' ? null : _nearestTextClip(effNode);
     final maskedTransparent =
         effectiveArgb != null && (effectiveArgb >>> 24) == 0 && clipInfo != null && clipInfo.wholeBox;
     final X? colorX;
     if (maskedTransparent) {
       colorX = _color('#ffffff');
-    } else if (effectiveFill == rawColor && !effectiveFill.toLowerCase().contains('currentcolor')) {
+    } else if (effectiveFill.fromColor &&
+        effectiveFill.value == rawColor &&
+        !effectiveFill.value.toLowerCase().contains('currentcolor')) {
       colorX = _color(rawColor);
     } else {
-      colorX = effectiveArgb == null ? _color(effectiveFill) : _color(_hex(effectiveArgb));
+      colorX = effectiveArgb == null ? _color(effectiveFill.value) : _color(_hex(effectiveArgb));
     }
     return Call(
       'TextStyle',

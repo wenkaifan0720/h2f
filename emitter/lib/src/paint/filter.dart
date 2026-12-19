@@ -99,7 +99,8 @@ extension _Filters on Emitter {
     for (final (name, arg) in funcs) {
       switch (name) {
         case 'blur':
-          blur = px(arg.isEmpty ? '0px' : arg) ?? 0;
+          final b = px(arg.isEmpty ? '0px' : arg) ?? 0;
+          if (b > 0) blur = blur <= 0 ? b : math.sqrt(blur * blur + b * b);
         case 'brightness':
           final b = amount(arg, 1);
           then([b, 0, 0, 0, 0, b, 0, 0, 0, 0, b, 0]);
@@ -275,12 +276,16 @@ extension _Filters on Emitter {
 
     var out = drawn;
     var pending = <(String, String)>[];
+    var pendingHasBlur = false;
+    var pendingHasColor = false;
     bool? interactiveChecked;
 
     void flushPending() {
       if (pending.isEmpty) return;
       final parts = _filterPartsOf(pending, allowDropShadowSkip: false);
       pending = <(String, String)>[];
+      pendingHasBlur = false;
+      pendingHasColor = false;
       if (parts != null) {
         out = _wrapFilterStage(parts, out, inBlend: inBlend);
       }
@@ -288,7 +293,17 @@ extension _Filters on Emitter {
 
     for (final fn in funcs) {
       if (fn.$1 != 'drop-shadow') {
-        pending.add(fn);
+        if (fn.$1 == 'blur') {
+          // A repeated blur (`blur(3px) blur(4px)`) or a blur after a color
+          // stage (`brightness(...) blur(...)`) cannot collapse into the prior
+          // pending stage without discarding the earlier blur or reversing order.
+          if (pendingHasBlur || pendingHasColor) flushPending();
+          pending.add(fn);
+          pendingHasBlur = true;
+        } else {
+          pending.add(fn);
+          pendingHasColor = true;
+        }
         continue;
       }
       flushPending();

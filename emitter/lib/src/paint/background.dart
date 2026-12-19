@@ -151,29 +151,50 @@ extension _Backgrounds on Emitter {
     return out;
   }
 
+  static bool _isResetTextFill(String? v) {
+    if (v == null) return false;
+    final low = v.trim().toLowerCase();
+    return low == 'initial' || low == 'revert' || low == 'revert-layer' || low == 'currentcolor';
+  }
+
   static bool _isExplicitTextFill(String? v) {
     if (v == null) return false;
     final low = v.trim().toLowerCase();
-    return low.isNotEmpty && low != 'initial' && low != 'inherit' && low != 'unset' && low != 'currentcolor';
+    return low.isNotEmpty && low != 'inherit' && low != 'unset' && !_isResetTextFill(low);
   }
 
-  /// Resolves the effective CSS glyph fill color for text run [t] at [node],
-  /// honoring `-webkit-text-fill-color` inheritance and precedence over `color`.
-  String _effectiveTextFillColor(Map<String, String> t, {Node? node}) {
-    if (t['_raw-fill'] == '1') return t['color'] ?? '#000000';
+  /// Resolves the effective CSS glyph fill declaration for text run [t] at [node],
+  /// honoring `-webkit-text-fill-color` inheritance, reset keywords (`initial` /
+  /// `revert` / `currentcolor`), and precedence over `color`.
+  ({String value, bool fromColor}) _effectiveTextFill(Map<String, String> t, {Node? node}) {
+    if (t['_raw-fill'] == '1') return (value: t['color'] ?? '#000000', fromColor: true);
     final fromRun = t['-webkit-text-fill-color'];
-    if (_isExplicitTextFill(fromRun)) return fromRun!;
-    if (fromRun?.trim().toLowerCase() != 'currentcolor') {
+    if (_isExplicitTextFill(fromRun)) return (value: fromRun!, fromColor: false);
+    if (!_isResetTextFill(fromRun)) {
       for (Node? cur = node; cur != null; cur = cur.parent) {
         final styleFill = cur['-webkit-text-fill-color'];
-        if (_isExplicitTextFill(styleFill)) return styleFill!;
-        if (styleFill?.trim().toLowerCase() == 'currentcolor') break;
+        if (_isExplicitTextFill(styleFill)) return (value: styleFill!, fromColor: false);
+        if (_isResetTextFill(styleFill)) break;
         final textFill = cur.text?['-webkit-text-fill-color'];
-        if (_isExplicitTextFill(textFill)) return textFill!;
-        if (textFill?.trim().toLowerCase() == 'currentcolor') break;
+        if (_isExplicitTextFill(textFill)) return (value: textFill!, fromColor: false);
+        if (_isResetTextFill(textFill)) break;
       }
     }
-    return t['color'] ?? node?['color'] ?? '#000000';
+    return (value: t['color'] ?? node?['color'] ?? '#000000', fromColor: true);
+  }
+
+  /// Resolves the effective glyph fill ARGB for [t] at [node] without double-resolving
+  /// `color-mix(..., currentcolor, ...)` declared on the `color` property itself.
+  int? _effectiveTextFillArgb(Map<String, String> t, {Node? node}) {
+    final fill = _effectiveTextFill(t, node: node);
+    if (node == null) return cssColor(fill.value);
+    if (fill.fromColor) {
+      if (!fill.value.toLowerCase().contains('currentcolor')) return cssColor(fill.value);
+      // On `color`, `currentcolor` refers to the parent's computed color; passing
+      // `'currentcolor'` with `style: t` evaluates `t['color']` against `node.parent` once.
+      return _paintColorArgb(node, 'currentcolor', style: t);
+    }
+    return _paintColorArgb(node, fill.value, style: t);
   }
 
   /// Returns the top supported gradient layer on [n] whose `background-clip`
@@ -231,8 +252,8 @@ extension _Backgrounds on Emitter {
   /// Whether [n]'s entire content body can safely be wrapped in a single
   /// whole-box `ShaderMask(BlendMode.srcIn)`: true only when [n] declares a
   /// `background-clip: text` gradient, contains transparent-fill text, and has
-  /// zero opaque child boxes, replaced elements, or non-transparent text runs
-  /// that a whole-box `ShaderMask` would erroneously tint into the gradient.
+  /// zero opaque child boxes, replaced elements, color emoji runs, or
+  /// non-transparent text runs that a whole-box `ShaderMask` would erroneously tint.
   bool _canWholeBoxTextClip(Node n) {
     if (_textClipLayer(n) == null) return false;
     if (_display(n) == 'inline') return false;
@@ -259,21 +280,21 @@ extension _Backgrounds on Emitter {
       var hasDirectText = false;
       for (final kid in cur.kids) {
         if (kid is Run) {
+          if (_Text._emoji.hasMatch(kid.text)) return false;
           if (kid.text.trim().isNotEmpty) hasDirectText = true;
         } else if (kid is Node) {
           if (!checkSubtree(kid, isRoot: false)) return false;
         }
       }
       if (hasDirectText) {
-        final eff = _effectiveTextFillColor(cur.text ?? _inheritedText(cur), node: cur);
-        final argb = _paintColorArgb(cur, eff);
+        final argb = _effectiveTextFillArgb(cur.text ?? _inheritedText(cur), node: cur);
         if (argb == null || (argb >>> 24) != 0) return false;
         hasTransparentText = true;
       }
       return true;
     }
 
-    final rootFill = _paintColorArgb(n, _effectiveTextFillColor(n.text ?? _inheritedText(n), node: n));
+    final rootFill = _effectiveTextFillArgb(n.text ?? _inheritedText(n), node: n);
     final rootTransparent = rootFill != null && (rootFill >>> 24) == 0;
     return checkSubtree(n, isRoot: true) && (hasTransparentText || rootTransparent);
   }
@@ -296,8 +317,8 @@ extension _Backgrounds on Emitter {
   /// transparent-fill text ([_canWholeBoxTextClip]), wrap [body] in a single
   /// `ClipRect(ShaderMask(srcIn))`. Where opaque child spans or opaque child
   /// boxes coexist with transparent text, leave [body] unmasked here so opaque
-  /// descendants keep their real colors while `_buildPlainText` masks only the
-  /// transparent text runs.
+  /// descendants keep their real colors while `_buildPlainText` / `_inlineFlow`
+  /// masks only the transparent text runs.
   X? _textClip(Node n, X? body) {
     final v = n['background-image'];
     if (body == null || v == null || v == 'none') return body;
@@ -307,8 +328,7 @@ extension _Backgrounds on Emitter {
       for (var i = 0; i < layers.length; i++) i,
     ].firstWhere((i) => clips[i % clips.length] == 'text', orElse: () => -1);
     if (i < 0) return body;
-    final effFill = _effectiveTextFillColor(n.text ?? _inheritedText(n), node: n);
-    final fill = _paintColorArgb(n, effFill);
+    final fill = _effectiveTextFillArgb(n.text ?? _inheritedText(n), node: n);
     if (fill != null && (fill >>> 24) != 0 && (fill >>> 24) != 0xFF) {
       stats.gap('background-clip: text under a fill not clear');
     }
