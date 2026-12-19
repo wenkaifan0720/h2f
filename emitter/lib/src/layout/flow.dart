@@ -2717,58 +2717,58 @@ extension _Flow on Emitter {
 
   static bool _isAsciiWsCp(int cp) => cp == 0x20 || cp == 0x09 || cp == 0x0A;
 
+  static bool _isForcedSepCp(int cp) => cp == 0x2028 || cp == 0x2029;
+
   static final RegExp _unicodeWordChar = RegExp(r'[\p{L}\p{N}]', unicode: true);
   static final RegExp _closeOrFinalPunct = RegExp(r'^[\p{Pe}\p{Pf}]', unicode: true);
   static final RegExp _openOrInitialPunct = RegExp(r'^[\p{Ps}\p{Pi}]', unicode: true);
 
-  // UAX #14 LB11 (WJ), LB12/LB12a (GL), LB19 (ambiguous ASCII QU).
+  // UAX #14 LB11 (WJ), LB12/LB12a (GL), LB19 (ambiguous ASCII QU), empirically
+  // aligned to Flutter 3.50 / Skia / css_box 0.1.7 FloatText.
   static const Set<int> _noBreakEitherSideCps = {
-    0x00A0, 0x2007, 0x2011, 0x202F, 0x2060, 0xFEFF, 0x034F, 0x0F0C, 0x180E,
+    0x00A0, 0x2007, 0x2011, 0x202F, 0x2060, 0xFEFF, 0x0F0C, 0x180E,
     0x0022, 0x0027,
   };
 
-  // UAX #14 LB13 (EX, IS, SY) + LB21 (NS, CJ, HY, BA) + PO.
+  // UAX #14 LB13 (EX, IS, SY) + LB21 (NS, HY, BA) + PO, empirically aligned to
+  // Flutter 3.50 / Skia / css_box 0.1.7 FloatText (excludes CJ / B2 / fullwidth ID
+  // characters that Skia's default line-break resolves as breakable).
   static const Set<int> _noBreakBeforeCps = {
     // EX
     0x0021, 0x003F, 0xFF01, 0xFF1F, 0x203C, 0x2047, 0x2048, 0x2049, 0xFE57, 0xFE56, 0xFE15, 0xFE16, 0x203D,
     // IS
     0x002E, 0x002C, 0x003A, 0x003B, 0xFF0E, 0xFF0C, 0xFF1A, 0xFF1B, 0x3002, 0x3001, 0xFF61, 0xFF64,
-    0xFE50, 0xFE51, 0xFE52, 0xFE54, 0xFE55, 0xFE30, 0xFE10, 0xFE11, 0xFE12, 0xFE13, 0xFE14,
+    0xFE50, 0xFE52, 0xFE54, 0xFE55, 0xFE10, 0xFE11, 0xFE12, 0xFE13, 0xFE14,
     // SY
-    0x002F, 0xFF0F,
-    // CJ (fullwidth small hiragana & katakana)
-    0x3041, 0x3043, 0x3045, 0x3047, 0x3049, 0x3063, 0x3083, 0x3085, 0x3087, 0x308E, 0x3095, 0x3096,
-    0x30A1, 0x30A3, 0x30A5, 0x30A7, 0x30A9, 0x30C3, 0x30E3, 0x30E5, 0x30E7, 0x30EE, 0x30F5, 0x30F6,
+    0x002F,
     // Halfwidth voiced marks + NS / BA / HY / PO
     0xFF9E, 0xFF9F,
-    0x30FC, 0x30FB, 0xFF65, 0x3005, 0x303B, 0x303C, 0x309D, 0x309E, 0x30FD, 0x30FE, 0x30A0,
-    0x2025, 0x2026, 0x2010, 0x2012, 0x2013, 0x2014, 0x301C, 0xFF5E,
-    0x0025, 0xFF05, 0x00B0, 0x2103, 0x2109, 0x2030, 0x2031, 0x2032, 0x2033,
-    0x002D, 0xFF0D,
+    0x30FB, 0xFF65, 0x3005, 0x303B, 0x303C, 0x309D, 0x309E, 0x30FD, 0x30FE, 0x30A0,
+    0x2025, 0x2026, 0x2010, 0x2012, 0x2013, 0x301C,
+    0x0025, 0xFF05, 0x00A2, 0x00B0, 0x2103, 0x2109, 0x2030, 0x2031, 0x2032, 0x2033,
+    0x002D,
   };
 
-  // UAX #14 LB15 (OP extras) + PR currency prefixes.
+  // UAX #14 LB15 (OP extras) + PR currency prefixes, empirically aligned to
+  // Flutter 3.50 / Skia / css_box 0.1.7 FloatText.
   static const Set<int> _noBreakAfterCps = {
     0x301D, 0x201B, 0x201F,
-    0x0024, 0x00A5, 0xFFE5, 0x20AC, 0x00A3, 0x20A9, 0xFFE6, 0x00A2, 0xFF04,
+    0x0024, 0x00A5, 0xFFE5, 0x20AC, 0x00A3, 0x20A9, 0xFFE6, 0xFF04,
   };
 
   static bool _isNoBreakEitherSide(int cp) => _noBreakEitherSideCps.contains(cp);
 
   static bool _isNoBreakBefore(String cluster, int cp) =>
-      _noBreakBeforeCps.contains(cp) ||
-      (cp >= 0x31F0 && cp <= 0x31FF) ||
-      (cp >= 0xFF67 && cp <= 0xFF70) ||
-      _closeOrFinalPunct.hasMatch(cluster);
+      _noBreakBeforeCps.contains(cp) || _closeOrFinalPunct.hasMatch(cluster);
 
   static bool _isNoBreakAfter(String cluster, int cp) =>
       _noBreakAfterCps.contains(cp) || _openOrInitialPunct.hasMatch(cluster);
 
-  /// Splits a wrappable text-clipped `FloatText` run into grapheme-safe
-  /// breakable tokens matching the intersection of Skia (UAX #14) and
-  /// `css_box` `FloatText._breaksAt` (ASCII whitespace, explicit `\u200B`,
-  /// intra-word ASCII `0x2D` hyphens, and Kinsoku-aware CJK boundaries).
-  static List<String> _splitClippedFloatTokens(String part) {
+  /// Splits a text-clipped `FloatText` run into grapheme-safe breakable tokens
+  /// matching the intersection of Skia (UAX #14) and `css_box` `FloatText._breaksAt`
+  /// (forced `U+2028`/`U+2029` always; ASCII whitespace, explicit `\u200B`,
+  /// intra-word ASCII `0x2D` hyphens, and CJK boundaries when [allowSoftWrap]).
+  static List<String> _splitClippedFloatTokens(String part, {bool allowSoftWrap = true}) {
     if (part.isEmpty) return const [];
     final clusters = <({String text, int baseCp})>[
       for (final ch in part.characters) (text: ch, baseCp: ch.runes.first),
@@ -2788,7 +2788,13 @@ extension _Flow on Emitter {
     var ci = 0;
     while (ci < clusters.length) {
       final c = clusters[ci];
-      if (_isAsciiWsCp(c.baseCp)) {
+      if (_isForcedSepCp(c.baseCp)) {
+        flushCur();
+        out.add(c.text);
+        ci++;
+        continue;
+      }
+      if (allowSoftWrap && _isAsciiWsCp(c.baseCp)) {
         flushCur();
         final wsBuf = StringBuffer();
         while (ci < clusters.length && _isAsciiWsCp(clusters[ci].baseCp)) {
@@ -2798,27 +2804,25 @@ extension _Flow on Emitter {
         out.add(wsBuf.toString());
         continue;
       }
-      if (c.baseCp == 0x200B) {
+      if (allowSoftWrap && c.baseCp == 0x200B) {
         flushCur();
         ci++;
         continue;
       }
       cur.write(c.text);
       if (_unicodeWordChar.hasMatch(c.text)) curHasWord = true;
-      if (ci + 1 < clusters.length) {
+      if (allowSoftWrap && ci + 1 < clusters.length) {
         final next = clusters[ci + 1];
-        if (!_isAsciiWsCp(next.baseCp) && next.baseCp != 0x200B) {
+        if (!_isAsciiWsCp(next.baseCp) && !_isForcedSepCp(next.baseCp) && next.baseCp != 0x200B) {
+          final doubleHyphenBreak = c.baseCp == 0x2D && curHasWord && next.baseCp == 0x2D;
           final forbidBreak =
               _isNoBreakEitherSide(c.baseCp) ||
               _isNoBreakEitherSide(next.baseCp) ||
               _isNoBreakAfter(c.text, c.baseCp) ||
               _isNoBreakBefore(next.text, next.baseCp);
-          if (!forbidBreak) {
-            final hyphenBreak =
-                c.baseCp == 0x2D &&
-                curHasWord &&
-                (_unicodeWordChar.hasMatch(next.text) || _isNoBreakAfter(next.text, next.baseCp));
-            final cjkBreak = _isCjkCp(c.baseCp) || _isCjkCp(next.baseCp);
+          if (doubleHyphenBreak || !forbidBreak) {
+            final hyphenBreak = c.baseCp == 0x2D && curHasWord;
+            final cjkBreak = !forbidBreak && (_isCjkCp(c.baseCp) || _isCjkCp(next.baseCp));
             if (hyphenBreak || cjkBreak) {
               flushCur();
             }
@@ -2898,8 +2902,22 @@ extension _Flow on Emitter {
                 final ownerTotal = ownerSlices.totalAdv > 0 ? ownerSlices.totalAdv : fallbackAdv;
                 final runVisStart = ownerSlices.runVisStart[k] ?? 0.0;
                 final stripClipLh = _lineHeightPx(parentT) <= line + 0.01;
-                final clipTokens = canWrap ? _splitClippedFloatTokens(part) : const <String>[];
-                if (canWrap && (clipTokens.length > 1 || (clipTokens.length == 1 && clipTokens.first != part))) {
+                X wrapOverflow(X child) => Call(
+                  'OverflowBox',
+                  named: {
+                    'alignment': _rtl(parentNode) ? const Lit('Alignment.topRight') : const Lit('Alignment.topLeft'),
+                    'minWidth': const Lit('0'),
+                    'maxWidth': const Lit('double.infinity'),
+                    'fit': const Lit('.deferToChild'),
+                    'child': child,
+                  },
+                );
+                final hasForcedSep = part.contains('\u2028') || part.contains('\u2029');
+                final clipTokens = (canWrap || hasForcedSep)
+                    ? _splitClippedFloatTokens(part, allowSoftWrap: canWrap)
+                    : const <String>[];
+                if ((canWrap || hasForcedSep) &&
+                    (clipTokens.length > 1 || (clipTokens.length == 1 && clipTokens.first != part))) {
                   var advOffset = 0.0;
                   for (final tok in clipTokens) {
                     final tokStartAdv = advOffset;
@@ -2959,19 +2977,21 @@ extension _Flow on Emitter {
                     final absStart = runVisStart + (tokStartAdv - partLeadAdv);
                     final sa = ownerTotal > 0 ? (absStart / ownerTotal).clamp(0.0, 1.0) : 0.0;
                     final sb = ownerTotal > 0 ? ((absStart + tokAdv) / ownerTotal).clamp(0.0, 1.0) : 1.0;
-                    X masked = _buildClippedRunWidget(
-                      runClip.owner,
-                      grads,
-                      runParts,
-                      parentT,
-                      emoji: partHasEmoji,
-                      runNodes: runNodes,
-                      parentNode: parentNode,
-                      wraps: false,
-                      sliceStart: sa,
-                      sliceEnd: sb,
-                      stripLineHeight: stripClipLh,
-                      rawLayers: runClip.layers,
+                    X masked = wrapOverflow(
+                      _buildClippedRunWidget(
+                        runClip.owner,
+                        grads,
+                        runParts,
+                        parentT,
+                        emoji: partHasEmoji,
+                        runNodes: runNodes,
+                        parentNode: parentNode,
+                        wraps: false,
+                        sliceStart: sa,
+                        sliceEnd: sb,
+                        stripLineHeight: stripClipLh,
+                        rawLayers: runClip.layers,
+                      ),
                     );
                     if (activeLink != null) masked = _ownerOf(activeLink, _tapOf(activeLink, masked));
                     out.add(
@@ -2997,19 +3017,21 @@ extension _Flow on Emitter {
                 final visAdv = _runAdvance(part.trim(), parentT, node: parentNode);
                 final sa = ownerTotal > 0 ? (runVisStart / ownerTotal).clamp(0.0, 1.0) : 0.0;
                 final sb = ownerTotal > 0 ? ((runVisStart + visAdv) / ownerTotal).clamp(0.0, 1.0) : 1.0;
-                X masked = _buildClippedRunWidget(
-                  runClip.owner,
-                  grads,
-                  runParts,
-                  parentT,
-                  emoji: partHasEmoji,
-                  runNodes: runNodes,
-                  parentNode: parentNode,
-                  wraps: false,
-                  sliceStart: sa,
-                  sliceEnd: sb,
-                  stripLineHeight: stripClipLh,
-                  rawLayers: runClip.layers,
+                X masked = wrapOverflow(
+                  _buildClippedRunWidget(
+                    runClip.owner,
+                    grads,
+                    runParts,
+                    parentT,
+                    emoji: partHasEmoji,
+                    runNodes: runNodes,
+                    parentNode: parentNode,
+                    wraps: false,
+                    sliceStart: sa,
+                    sliceEnd: sb,
+                    stripLineHeight: stripClipLh,
+                    rawLayers: runClip.layers,
+                  ),
                 );
                 if (activeLink != null) masked = _ownerOf(activeLink, _tapOf(activeLink, masked));
                 out.add(

@@ -3274,11 +3274,39 @@ void main() {
       expect(dakutenClip, contains("Text('か\u3099'"));
       expect(dakutenClip, contains("Text('き\u3099'"));
 
-      // (h) Small kana glued (`ちょっと` -> `ちょっ`, `と`).
+      // (h) Small kana & CJ / B2 / fullwidth ID characters resolve as breakable matching Flutter 3.50 / bfde913!
       final smallKana = emitClippedFloat('ちょっと');
-      expect(RegExp(r'WidgetSpan\(').allMatches(smallKana).length, 2);
-      expect(smallKana, contains("Text('ちょっ'"));
-      expect(smallKana, contains("Text('と'"));
+      expect(RegExp(r'WidgetSpan\(').allMatches(smallKana).length, 4);
+      for (final ch in ['\uFF0F', '\uFF67', '\u2014', '\uFF5E', '\u3041', '\u30FC']) {
+        final code = emitClippedFloat('中文中文中文$ch中文中文');
+        expect(code, isNot(contains("Text('文$ch'")), reason: 'Must allow break before U+${ch.codeUnitAt(0).toRadixString(16)} matching bfde913');
+      }
+
+      // (h2) ASCII 0x2D hyphen before non-forbidden chars (`#`, `_`, emoji, `--`) + OverflowBox for overlong runs.
+      for (final (src, first, second) in [
+        ('AAAABBBB-#foo', 'AAAABBBB-', '#foo'),
+        ('AAAABBBB-_foo', 'AAAABBBB-', '_foo'),
+        ('AAAABBBB-\u{1F34B}', 'AAAABBBB-', '\u{1F34B}'),
+        ('AAAABBBB--CCCC', 'AAAABBBB-', '-CCCC'),
+        ('AAAABBBB---CCCC', 'AAAABBBB-', '--CCCC'),
+      ]) {
+        final code = emitClippedFloat(src);
+        expect(RegExp(r'WidgetSpan\(').allMatches(code).length, 2, reason: '$src must split into 2 WidgetSpans');
+        expect(code, contains("Text('$first'"));
+        expect(code, contains("Text('$second'"));
+      }
+      final overlongCode = emitClippedFloat('ABCDEFGHIJKLMNOPQR');
+      expect(overlongCode, contains('OverflowBox('));
+      expect(overlongCode, contains('maxWidth: double.infinity'));
+
+      // (h3) Forced Unicode line/paragraph separators U+2028 / U+2029 always split into TextSpan breaks.
+      for (final sep in ['\u2028', '\u2029']) {
+        final code = emitClippedFloat('AAAABBBB${sep}CCCC');
+        expect(RegExp(r'WidgetSpan\(').allMatches(code).length, 2);
+        expect(code, contains("Text('AAAABBBB'"));
+        expect(code, contains("Text('CCCC'"));
+        expect(code, contains("TextSpan(text: '$sep')"));
+      }
 
       // (i) Explicit ZWSP (`AAAABBBB\u200BCCCC` -> 2 WidgetSpans, ZERO stray `\u200B` TextSpan!).
       final zwspClip = emitClippedFloat('AAAABBBB\u200BCCCC');
@@ -7268,7 +7296,7 @@ void main() {
           ],
         };
         final clippedFloatPage = Page.fromJson({
-          'viewport': {'width': 390, 'height': 2400},
+          'viewport': {'width': 390, 'height': 3600},
           'root': {
             'id': 'cf_root',
             'tag': 'div',
@@ -7304,12 +7332,46 @@ void main() {
               clippedFloatBox('cf_wj', '#go18', '中文中文中文\u2060中文中文', '60px'),
               clippedFloatBox('cf_ff0e', '#go19', '中文中文中文\uFF0E中文中文', '60px'),
               clippedFloatBox('cf_ff3d', '#go20', '中文中文中文\uFF3D中文中文', '60px'),
+              clippedFloatBox('cf_ff0f', '#go21', '中文中文中文\uFF0F中文中文', '60px'),
+              clippedFloatBox('cf_ff67', '#go22', '中文中文中文\uFF67中文中文', '60px'),
+              clippedFloatBox('cf_2014', '#go23', '中文中文中文\u2014中文中文', '60px'),
+              clippedFloatBox('cf_ff5e', '#go24', '中文中文中文\uFF5E中文中文', '60px'),
+              clippedFloatBox('cf_3041', '#go25', '中文中文中文\u3041中文中文', '60px'),
+              clippedFloatBox('cf_30fc', '#go26', '中文中文中文\u30FC中文中文', '60px'),
+              clippedFloatBox('cf_h_hash', '#go27', 'AAAABBBB-#foo', '60px'),
+              clippedFloatBox('cf_h_under', '#go28', 'AAAABBBB-_foo', '60px'),
+              clippedFloatBox('cf_h_lemon', '#go29', 'AAAABBBB-\u{1F34B}', '60px'),
+              clippedFloatBox('cf_h_dd', '#go30', 'AAAABBBB--CCCC', '60px'),
+              clippedFloatBox('cf_u2028', '#go31', 'AAAABBBB\u2028CCCC', '60px'),
+              clippedFloatBox('cf_u2029', '#go32', 'AAAABBBB\u2029CCCC', '60px'),
             ],
           },
         }, id: 'clipped_float_screen');
 
+        // Dedicated unobstructed 390x600 screen for overlong clipped FloatText pixel checks (x >= 180 & final glyph!).
+        final clippedOverflowPage = Page.fromJson({
+          'viewport': {'width': 390, 'height': 600},
+          'root': {
+            'id': 'co_root',
+            'tag': 'div',
+            'style': {
+              'display': 'flex',
+              'flex-direction': 'column',
+              'row-gap': '16px',
+              'width': '390px',
+              'padding-left': '10px',
+              'padding-top': '10px',
+              'background-color': '#ffffff',
+            },
+            'children': [
+              clippedFloatBox('co_u2010', '#ov1', 'AAAABBBB\u2010CCCC\u2010DDDD', '60px'),
+              clippedFloatBox('co_long', '#ov2', 'ABCDEFGHIJKLMNOPQR', '60px'),
+            ],
+          },
+        }, id: 'clipped_overflow_screen');
+
         writePackage(
-          [page, alphaPage, propPage, clippedFloatPage],
+          [page, alphaPage, propPage, clippedFloatPage, clippedOverflowPage],
           outDir.path,
           name: 'parity_pkg',
           options: const Options(
@@ -7406,7 +7468,7 @@ void main() {
           return true;
         });
       }
-      walk(tester.binding.pipelineOwner.semanticsOwner!.rootSemanticsNode!);
+      walk(tester.renderObject(find.byType(ParityScreen)).owner!.semanticsOwner!.rootSemanticsNode!);
       expect(shadowSemCount, 1, reason: 'Drop-shadow clone must be excluded from semantics tree');
       expect(stackedSemCount, 1, reason: 'Multi-layer translucent text-clip lower layers must exclude semantics');
     } finally {
@@ -8327,18 +8389,18 @@ void main() {
       }
     }
 
-    // Re-Audit #21 + #22 P2: live Flutter geometry + trailing `End` placement + `#goN` tap dispatch at 390x2400 DPR 1!
+    // Re-Audit #21 + #22 + #23: live Flutter geometry + trailing `End` placement + `#goN` tap dispatch at 390x3600 DPR 1!
     final tappedUris = <String>[];
     tester.view.devicePixelRatio = 1.0;
-    tester.view.physicalSize = const Size(390, 2400);
+    tester.view.physicalSize = const Size(390, 3600);
     await tester.pumpWidget(
       Directionality(
         textDirection: TextDirection.ltr,
         child: MediaQuery(
-          data: const MediaQueryData(size: Size(390, 2400)),
+          data: const MediaQueryData(size: Size(390, 3600)),
           child: ClippedFloatScreen(
             onRequest: (req) {
-              if (req.uri != null) tappedUris.add(req.uri!);
+              tappedUris.add(req.uri);
             },
           ),
         ),
@@ -8346,7 +8408,7 @@ void main() {
     );
     expect(tester.takeException(), isNull);
     final cfFloats = find.byType(FloatText);
-    expect(cfFloats, findsNWidgets(20));
+    expect(cfFloats, findsNWidgets(32));
 
     Future<void> checkClippedFloat(
       int idx,
@@ -8395,6 +8457,25 @@ void main() {
     await checkClippedFloat(17, 120.0, 60.0, '文\u2060中', '#go18', 'CJK word joiner U+2060 right-edge glue');
     await checkClippedFloat(18, 142.0, 120.0, '文\uFF0E', '#go19', 'CJK fullwidth period U+FF0E right-edge glue');
     await checkClippedFloat(19, 142.0, 120.0, '文\uFF3D', '#go20', 'CJK fullwidth right bracket U+FF3D right-edge glue');
+    await checkClippedFloat(20, 120.0, 60.0, '\uFF0F', '#go21', 'Fullwidth solidus U+FF0F breakable before');
+    await checkClippedFloat(21, 120.0, 60.0, '\uFF67', '#go22', 'Halfwidth small a U+FF67 breakable before');
+    await checkClippedFloat(22, 120.0, 60.0, '\u2014', '#go23', 'Em dash U+2014 breakable before');
+    await checkClippedFloat(23, 120.0, 60.0, '\uFF5E', '#go24', 'Fullwidth tilde U+FF5E breakable before');
+    await checkClippedFloat(24, 120.0, 60.0, '\u3041', '#go25', 'Small hiragana a U+3041 breakable before');
+    await checkClippedFloat(25, 120.0, 60.0, '\u30FC', '#go26', 'Prolonged sound U+30FC breakable before');
+    await checkClippedFloat(26, 142.0, 82.0, '#foo', '#go27', 'Hyphen before #foo');
+    await checkClippedFloat(27, 142.0, 82.0, '_foo', '#go28', 'Hyphen before _foo');
+    await checkClippedFloat(28, 142.0, 82.0, '\u{1F34B}', '#go29', 'Hyphen before emoji');
+    await checkClippedFloat(29, 142.0, 82.0, '-CCCC', '#go30', 'Double hyphen AAAABBBB--CCCC');
+    await checkClippedFloat(30, 142.0, 82.0, 'AAAABBBB', '#go31', 'Forced U+2028 line separator');
+    await checkClippedFloat(31, 142.0, 82.0, 'AAAABBBB', '#go32', 'Forced U+2029 paragraph separator');
+    // Also verify tapping the second segment after U+2028 / U+2029 dispatches the link!
+    for (final (idx, uri) in [(30, '#go31'), (31, '#go32')]) {
+      tappedUris.clear();
+      await tester.tap(find.descendant(of: cfFloats.at(idx), matching: find.text('CCCC')).first);
+      await tester.pump();
+      expect(tappedUris, [uri], reason: 'Tapping CCCC after forced separator in fixture \$idx must dispatch \$uri');
+    }
 
     // Verify exact grapheme widget counts & line-2 coordinates without stranding marks/punctuation!
     final hwFt = cfFloats.at(13);
@@ -8415,9 +8496,99 @@ void main() {
     final ff3dFt = cfFloats.at(19);
     expect(find.descendant(of: ff3dFt, matching: find.text('\uFF3D')), findsNothing);
     expect(tester.getTopLeft(find.descendant(of: ff3dFt, matching: find.text('文\uFF3D'))).dy - tester.getTopLeft(ff3dFt).dy, closeTo(60.0, 0.01));
+
+    // Re-Audit #23 P1: live pixel test confirming overlong clipped FloatText spans paint past x >= 180
+    // all the way through their final glyph (x in 272..287) with full #ff0000 -> #0000ff gradient!
+    final ovKey = GlobalKey();
+    tester.view.devicePixelRatio = 1.0;
+    tester.view.physicalSize = const Size(390, 600);
+    await tester.pumpWidget(
+      Directionality(
+        textDirection: TextDirection.ltr,
+        child: MediaQuery(
+          data: const MediaQueryData(size: Size(390, 600)),
+          child: RepaintBoundary(
+            key: ovKey,
+            child: ClippedOverflowScreen(
+              onRequest: (req) {
+                tappedUris.add(req.uri);
+              },
+            ),
+          ),
+        ),
+      ),
+    );
+    expect(tester.takeException(), isNull);
+    final ovFloats = find.byType(FloatText);
+    expect(ovFloats, findsNWidgets(2));
+    final ovBoundary = ovKey.currentContext!.findRenderObject()! as RenderRepaintBoundary;
+    final ovBytes = await tester.runAsync(() async {
+      final img = await ovBoundary.toImage(pixelRatio: 1.0);
+      final data = await img.toByteData(format: ui.ImageByteFormat.rawRgba);
+      return (w: img.width, h: img.height, buf: data!.buffer.asUint8List());
+    });
+    expect(ovBytes, isNotNull);
+    final ow = ovBytes!.w, oh = ovBytes.h, obuf = ovBytes.buf;
+    int countOvPixels(Rect rect, bool Function(int r, int g, int b, int a) pred) {
+      final x0 = rect.left.floor().clamp(0, ow - 1);
+      final x1 = rect.right.ceil().clamp(0, ow);
+      final y0 = rect.top.floor().clamp(0, oh - 1);
+      final y1 = rect.bottom.ceil().clamp(0, oh);
+      var n = 0;
+      for (var y = y0; y < y1; y++) {
+        for (var x = x0; x < x1; x++) {
+          final off = (y * ow + x) * 4;
+          if (pred(obuf[off], obuf[off + 1], obuf[off + 2], obuf[off + 3])) n++;
+        }
+      }
+      return n;
+    }
+    for (final (idx, label, uri) in [
+      (0, 'AAAABBBB\u2010CCCC\u2010DDDD', '#ov1'),
+      (1, 'ABCDEFGHIJKLMNOPQR', '#ov2'),
+    ]) {
+      final ft = ovFloats.at(idx);
+      final sz = tester.getSize(ft);
+      expect(sz.height, closeTo(242.0, 0.01), reason: '\$label height must be 242.0 (got \${sz.height})');
+      final rft = tester.renderObject<RenderFloatText>(ft);
+      expect(rft.debugLines.last.y, closeTo(220.0, 0.01));
+      final orig = tester.getTopLeft(ft);
+      // First glyph (x in 0..16, y in 160..220): red-dominant!
+      final firstGlyph = Rect.fromLTWH(orig.dx, orig.dy + 160, 16, 60);
+      expect(
+        countOvPixels(firstGlyph, (R, G, B, A) => R > 200 && R > B + 120 && A > 200),
+        greaterThan(20),
+        reason: '\$label first glyph must paint red-dominant gradient pixels',
+      );
+      // Overflow band past 180px (x in 180..288, y in 160..220): non-zero colored pixels!
+      final overflowBand = Rect.fromLTWH(orig.dx + 180, orig.dy + 160, 108, 60);
+      expect(
+        countOvPixels(overflowBand, (R, G, B, A) => B > 120 && G < 40 && A > 200),
+        greaterThan(200),
+        reason: '\$label must paint unclipped colored pixels past x >= 180',
+      );
+      // Final glyph (x in 272..287, y in 160..220): blue-dominant!
+      final finalGlyph = Rect.fromLTWH(orig.dx + 272, orig.dy + 160, 16, 60);
+      expect(
+        countOvPixels(finalGlyph, (R, G, B, A) => B > 200 && B > R + 120 && A > 200),
+        greaterThan(20),
+        reason: '\$label final glyph (x in 272..287) must paint blue-dominant gradient pixels',
+      );
+      tappedUris.clear();
+      await tester.tap(find.descendant(of: ft, matching: find.text(label)).first);
+      await tester.pump();
+      expect(tappedUris, [uri], reason: 'Tapping overlong \$label must dispatch \$uri');
+    }
   });
 }
 ''');
+
+        final analyzeAll = await Process.run(
+          'flutter',
+          ['analyze', '--no-pub', '--fatal-infos', '--fatal-warnings'],
+          workingDirectory: outDir.path,
+        );
+        expect(analyzeAll.exitCode, 0, reason: 'flutter analyze (incl. parity_runtime_test.dart) failed:\n${analyzeAll.stdout}\n${analyzeAll.stderr}');
 
         final testRes = await Process.run(
           'flutter',
