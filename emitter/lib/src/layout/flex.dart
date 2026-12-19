@@ -402,7 +402,7 @@ extension _Flex on Emitter {
   /// position and z-index: an opacity under 1, a blend, isolation, a
   /// transform, a filter, a mask, a clip path, perspective or containment.
   bool _stacks(Node n) =>
-      (n['opacity'] ?? '1') != '1' ||
+      (_opacity(n['opacity']) ?? 1) < 1 ||
       (n['mix-blend-mode'] ?? 'normal') != 'normal' ||
       (n['isolation'] ?? 'auto') != 'auto' ||
       const [

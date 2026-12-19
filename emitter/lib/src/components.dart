@@ -728,6 +728,11 @@ class SharedComponents {
     final usesMath = codeOnly.contains('math.min<double>(') || codeOnly.contains('math.max<double>(');
     final usesUi = RegExp(r'(?<![.\w])ImageFilter\.').hasMatch(codeOnly);
     final usesCssBox = usesCssBoxCode(codeOnly);
+    final foundationSymbols = <String>[
+      if (RegExp(r'(?<![.\w])TargetPlatform\.').hasMatch(codeOnly)) 'TargetPlatform',
+      if (RegExp(r'(?<![.\w])defaultTargetPlatform\b').hasMatch(codeOnly)) 'defaultTargetPlatform',
+      if (RegExp(r'(?<![.\w])kIsWeb\b').hasMatch(codeOnly)) 'kIsWeb',
+    ];
     final materialSymbols = <String>[
       if (RegExp(r'(?<![.\w])Checkbox\s*\(').hasMatch(codeOnly)) 'Checkbox',
       if (RegExp(r'(?<![.\w])Icons\.').hasMatch(codeOnly)) 'Icons',
@@ -768,6 +773,8 @@ class SharedComponents {
       if (usesUi) "import 'dart:ui' show ImageFilter;",
       if (usesAsync || usesMath || usesUi) '',
       if (usesCssBox) "import 'package:css_box/css_box.dart';",
+      if (foundationSymbols.isNotEmpty)
+        "import 'package:flutter/foundation.dart' show ${foundationSymbols.join(', ')};",
       if (materialSymbols.isNotEmpty) '// ignore: deprecated_member_use',
       if (materialSymbols.isNotEmpty) "import 'package:flutter/material.dart' show ${materialSymbols.join(', ')};",
       if (usesServices) "import 'package:flutter/services.dart' show LogicalKeyboardKey;",

@@ -2741,7 +2741,7 @@ extension _Flow on Emitter {
     } else {
       var spaced = true;
       var foundEmoji = false;
-      List<X> buildSpans(List<Kid> items, Map<String, String> parentT, Node parentNode) {
+      List<X> buildSpans(List<Kid> items, Map<String, String> parentT, Node parentNode, {Node? activeLink}) {
         final out = <X>[];
         for (final k in items) {
           if (k is Run) {
@@ -2772,6 +2772,11 @@ extension _Flow on Emitter {
             if (!_contentWide(child)) child = Call('IntrinsicWidth', named: {'child': child});
             final m = _marginEdges(kn);
             if (!m.isZero) child = _pad(m, child);
+            if (activeLink != null &&
+                !(kn.tag == 'a' && kn.attrs.containsKey('href')) &&
+                (kn.callback == null || kn.callback!.isEmpty)) {
+              child = _ownerOf(activeLink, _tapOf(activeLink, child));
+            }
             final va = kn['vertical-align'] ?? 'baseline';
             final (pa, _, _, pxh) = _fontBox(parentT);
             var align = (_baselineAtBottom(kn) || kn.tag == 'img')
@@ -2808,58 +2813,80 @@ extension _Flow on Emitter {
           // style deltas and box frames (`InlineFrameSpan` + `edgeSpan`) across
           // wrapped lines.
           final kt = kn.text ?? parentT;
-          final kidsOut = buildSpans(_inFlow(kn), kt, kn);
+          final nextLink = (!options.referenceOnly && kn.tag == 'a' && kn.attrs.containsKey('href')) ? kn : activeLink;
+          final kidsOut = buildSpans(_inFlow(kn), kt, kn, activeLink: nextLink);
           if (kidsOut.isEmpty) continue;
+          final Edges pad = _padding(kn), bor = _border(kn), mar = _marginEdges(kn);
           final prevUse = _useNode;
           _useNode = kn;
           final Tok? styleTok;
-          final Call? dec;
-          final Edges pad = _padding(kn), bor = _border(kn), mar = _marginEdges(kn);
+          final List<({Call dec, Edges? clip, bool hasBorder})> decs;
           try {
             styleTok = _spanStyle(kt, parentT, foundEmoji, node: kn, parentNode: parentNode);
             final bgRaw = kn['background-color'];
-            final bgArgb = bgRaw == null ? null : cssColor(bgRaw);
-            final hasBg = bgArgb != null && (bgArgb >>> 24) > 0;
+            final bgArgb = bgRaw == null ? null : _paintColorArgb(kn, bgRaw);
+            final hasBg = !_bgColorClippedToText(kn) && bgArgb != null && (bgArgb >>> 24) > 0;
             final (radius, rounded) = _radius(kn);
             final border = bor.isZero ? null : _borderX(kn, bor, rounded);
-            dec = hasBg || border != null
-                ? Call(
-                    'BoxDecoration',
-                    named: {
-                      'color': hasBg ? _asProp('background-color', () => _paintColor(kn, bgRaw!)) : null,
-                      'border': border,
-                      'borderRadius': radius,
-                    },
-                  )
-                : null;
+            decs = _inlineFrameDecorations(
+              kn,
+              paintColor: hasBg,
+              bgRaw: bgRaw,
+              border: border,
+              radius: radius,
+              asPropColor: true,
+            );
           } finally {
             _useNode = prevUse;
           }
           final leadEdge = mar.l + bor.l + pad.l;
           final trailEdge = mar.r + bor.r + pad.r;
-          if (dec != null) {
+          if (decs.isNotEmpty) {
             final (ka, kd, _, _) = _fontBox(kt);
             final vert = Edges(0, pad.t + bor.t, 0, pad.b + bor.b);
             final horizMar = Edges(mar.l, 0, mar.r, 0);
+            (Edges, Edges) frameEdges(Edges? layerClip) {
+              if (layerClip == null) return (vert, horizMar);
+              return (
+                Edges(0, math.max(0.0, pad.t + bor.t - layerClip.t), 0, math.max(0.0, pad.b + bor.b - layerClip.b)),
+                Edges(mar.l + layerClip.l, 0, mar.r + layerClip.r, 0),
+              );
+            }
+
             final frameKids = <X>[
               if (leadEdge > 0) Call('edgeSpan', pos: [nx(leadEdge)], ctorConst: false),
               ...kidsOut,
               if (trailEdge > 0) Call('edgeSpan', pos: [nx(trailEdge)], ctorConst: false),
             ];
-            out.add(
-              Call(
+            final (lastVert, lastMar) = frameEdges(decs.last.clip);
+            Call frameSpan = Call(
+              'InlineFrameSpan',
+              named: {
+                'decoration': decs.last.dec,
+                'insets': lastVert.isZero ? null : _insets(lastVert, of: kn),
+                'margin': lastMar.isZero ? null : _insets(lastMar, prop: 'margin', of: kn),
+                'ascent': nx(ka),
+                'descent': nx(kd),
+                'style': styleTok,
+                'children': ListX(frameKids),
+              },
+            );
+            for (var j = decs.length - 2; j >= 0; j--) {
+              final (layerVert, layerMar) = frameEdges(decs[j].clip);
+              frameSpan = Call(
                 'InlineFrameSpan',
                 named: {
-                  'decoration': dec,
-                  'insets': vert.isZero ? null : _insets(vert, of: kn),
-                  'margin': horizMar.isZero ? null : _insets(horizMar, prop: 'margin', of: kn),
+                  'decoration': decs[j].dec,
+                  'insets': layerVert.isZero ? null : _insets(layerVert, of: kn),
+                  'margin': layerMar.isZero ? null : _insets(layerMar, prop: 'margin', of: kn),
                   'ascent': nx(ka),
                   'descent': nx(kd),
-                  'style': styleTok,
-                  'children': ListX(frameKids),
+                  'children': ListX([frameSpan]),
                 },
-              )..sourceNode = kn,
-            );
+              );
+            }
+            frameSpan.sourceNode = kn;
+            out.add(frameSpan);
           } else if (leadEdge > 0 || trailEdge > 0) {
             out.add(
               Call(

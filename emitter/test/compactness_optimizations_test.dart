@@ -562,7 +562,7 @@ void main() {
             'text': {
               'font-size': '12px',
               'line-height': '16px',
-              'letter-spacing': '0.5px',
+              'letter-spacing': '0.25px',
               'white-space': 'nowrap',
               'color': 'rgb(20, 20, 20)',
             },

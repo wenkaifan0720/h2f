@@ -242,6 +242,11 @@ class SharedStyleSheet {
         usesBp ||
         words.any(_StyleSheet._widgetTypeNames.contains);
 
+    final foundationSymbols = <String>[
+      if (RegExp(r'(?<![.\w])TargetPlatform\.').hasMatch(stripped)) 'TargetPlatform',
+      if (RegExp(r'(?<![.\w])defaultTargetPlatform\b').hasMatch(stripped)) 'defaultTargetPlatform',
+      if (RegExp(r'(?<![.\w])kIsWeb\b').hasMatch(stripped)) 'kIsWeb',
+    ];
     final relImports = <String>[
       if (usesStates) "import '${SrcPaths.relativeUri(paths.sharedStyles, paths.cssStates)}';",
       if (usesTokens) "import '${SrcPaths.relativeUri(paths.sharedStyles, paths.tokens)}';",
@@ -253,6 +258,8 @@ class SharedStyleSheet {
       if (usesUi) "import 'dart:ui' show ImageFilter;",
       if (usesMath || usesUi) '',
       if (usesCssBox) "import 'package:css_box/css_box.dart';",
+      if (foundationSymbols.isNotEmpty)
+        "import 'package:flutter/foundation.dart' show ${foundationSymbols.join(', ')};",
       if (usesWidgets) "import 'package:flutter/widgets.dart';",
       if (relImports.isNotEmpty) '',
       ...relImports,
@@ -1866,7 +1873,7 @@ class _StyleSheet {
   }
 
   static final _nonConstStyleValueRx = RegExp(
-    r'\b(?:context|colors|AppColors|CssStates|width|height|size|owner|base64Decode)\b|\bmath\.|\?',
+    r'\b(?:context|colors|AppColors|CssStates|width|height|size|owner|base64Decode|defaultTargetPlatform|kIsWeb)\b|\bmath\.|\?',
   );
 
   /// Factors shared invariant `TextStyle` / `BoxDecoration` base properties
@@ -2340,6 +2347,11 @@ class _StyleSheet {
     final statesUri = SrcPaths.relativeUri(selfPath, paths.cssStates);
     final sharedUri = SrcPaths.relativeUri(selfPath, paths.sharedStyles);
     final tokensUri = SrcPaths.relativeUri(selfPath, paths.tokens);
+    final foundationSymbols = <String>[
+      if (RegExp(r'(?<![.\w])TargetPlatform\.').hasMatch(stripped)) 'TargetPlatform',
+      if (RegExp(r'(?<![.\w])defaultTargetPlatform\b').hasMatch(stripped)) 'defaultTargetPlatform',
+      if (RegExp(r'(?<![.\w])kIsWeb\b').hasMatch(stripped)) 'kIsWeb',
+    ];
     final relImports = <String>[
       if (usesStates) "import '$statesUri';",
       if (importedSharedInBody) "import '$sharedUri';",
@@ -2353,6 +2365,8 @@ class _StyleSheet {
       if (usesUi) "import 'dart:ui' show ImageFilter;",
       if (usesBase64 || usesMath || usesUi) '',
       if (usesCssBox) "import 'package:css_box/css_box.dart';",
+      if (foundationSymbols.isNotEmpty)
+        "import 'package:flutter/foundation.dart' show ${foundationSymbols.join(', ')};",
       if (usesWidgets) "import 'package:flutter/widgets.dart';",
       if (relImports.isNotEmpty) '',
       ...relImports,
@@ -2388,6 +2402,8 @@ class _StyleSheet {
     'Decoration',
     'DecorationImage',
     'EdgeInsets',
+    'EdgeInsetsDirectional',
+    'EdgeInsetsGeometry',
     'FilterQuality',
     'FontFeature',
     'FontStyle',
@@ -2437,6 +2453,7 @@ class _StyleSheet {
     'String', 'int', 'double', 'bool', 'num', 'Object', 'List', 'Map', 'Set',
     'BuildContext', 'MediaQuery', 'WidgetState', 'CssState', 'Timing', 'Steps', 'CssAnimation',
     'focusVisible', 'focusWithin', 'BoxDecoration', 'Decoration', 'TextStyle', 'Color', 'EdgeInsets',
+    'EdgeInsetsDirectional', 'EdgeInsetsGeometry', 'TargetPlatform', 'defaultTargetPlatform', 'kIsWeb',
     'FaceMetrics', 'InlineFont', 'ColorFilter', 'GradientBand', 'InnerShadow',
   };
 }

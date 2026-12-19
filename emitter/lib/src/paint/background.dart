@@ -20,16 +20,14 @@ extension _Backgrounds on Emitter {
 
   String _resolveStopColor(Node n, String color) {
     if (!color.toLowerCase().contains('currentcolor')) return color;
-    for (Node? cur = n; cur != null; cur = cur.parent) {
-      final ink = cur['color'] ?? cur.text?['color'];
-      if (ink != null && !ink.toLowerCase().contains('currentcolor')) {
-        return color.replaceAll(RegExp('currentcolor', caseSensitive: false), ink);
-      }
-    }
-    return color.replaceAll(RegExp('currentcolor', caseSensitive: false), '#000000');
+    final argb = _paintColorArgb(n, color);
+    if (argb != null) return _hex(argb);
+    final fg = _paintColorArgb(n, 'currentcolor');
+    final rep = fg == null ? '#000000' : _hex(fg);
+    return color.replaceAll(RegExp('currentcolor', caseSensitive: false), rep);
   }
 
-  List<(String, X)> _backgroundLayers(Node n) {
+  List<(String, X)> _backgroundLayers(Node n, {int minIndex = 0, int? maxIndex}) {
     final v = n['background-image'];
     if (v == null || v == 'none') return const [];
     final out = <(String, X)>[];
@@ -39,7 +37,8 @@ extension _Backgrounds on Emitter {
       return all.isEmpty ? initial : all[i % all.length];
     }
 
-    for (var i = 0; i < layers.length; i++) {
+    final hi = maxIndex == null ? layers.length : math.min(maxIndex, layers.length);
+    for (var i = minIndex; i < hi; i++) {
       final layer = layers[i];
       if (layer == 'none') continue;
       // Cut to the text, not the box: [_textClip].
@@ -124,14 +123,21 @@ extension _Backgrounds on Emitter {
         final size = nth('background-size', i, 'auto');
         // CSS Backgrounds 3 §3.9: a zero width or height background image paints nothing.
         if (_zeroSize(size)) continue;
+        final x = nth('background-position-x', i, '0%');
+        final y = nth('background-position-y', i, '0%');
+        final repeat = nth('background-repeat', i, 'repeat');
+        final origin = nth('background-origin', i, 'padding-box');
+        final clip = nth('background-clip', i, 'border-box');
+        final info = _clipOriginInfo(n, repeat: repeat, origin: origin, clip: clip);
         final band = _band(
           n,
           size: _noPixel(size) ? 'auto' : size,
-          x: nth('background-position-x', i, '0%'),
-          y: nth('background-position-y', i, '0%'),
-          repeat: nth('background-repeat', i, 'repeat'),
-          origin: nth('background-origin', i, 'padding-box'),
-          clip: nth('background-clip', i, 'border-box'),
+          x: x,
+          y: y,
+          repeat: repeat,
+          origin: origin,
+          clip: clip,
+          omitBorderRadius: info.spacedClipMismatch,
         );
         final g = layer.contains('linear-gradient(')
             ? _linearGradient(n, layer, tile: band != null)
@@ -141,6 +147,35 @@ extension _Backgrounds on Emitter {
         if (g != null) {
           if (band == null) {
             out.add(('gradient', g));
+          } else if (info.spacedClipMismatch) {
+            _usesCssBox = true;
+            final decBox = Call(
+              'DecoratedBox',
+              named: {'decoration': Call('GradientBand', named: {'gradient': g, ...band})},
+            );
+            final (_, rounded) = _radius(n);
+            final X clipped = rounded
+                ? Call(
+                    'ClipRRect',
+                    named: {
+                      'clipper': Call(
+                        'RoundInsetClip',
+                        named: {
+                          'px': _insets(info.clipEdges),
+                          'borderRadius': _innerRadius(n, info.clipEdges) ?? const Lit('BorderRadius.zero'),
+                        },
+                      ),
+                      'child': decBox,
+                    },
+                  )
+                : Call(
+                    'ClipRect',
+                    named: {
+                      'clipper': Call('InsetClip', named: {'px': _insets(info.clipEdges)}),
+                      'child': decBox,
+                    },
+                  );
+            out.add(('tile', Call('Positioned.fill', named: {'child': clipped})));
           } else {
             _usesCssBox = true;
             out.add(('band', Call('GradientBand', named: {'gradient': g, ...band})));
@@ -153,41 +188,1251 @@ extension _Backgrounds on Emitter {
     return out;
   }
 
-  /// `background-clip: text` (css-backgrounds-4 4.2.1): a layer cut to the
-  /// box's text, painted under it. Where the text's fill is clear
-  /// (`-webkit-text-fill-color: transparent`) the layer is what the text
-  /// shows: [body], the content, drawn in the top such gradient
-  /// ([ShaderMask], srcIn: the gradient where the glyphs are), as
-  /// scorebug's two-tone digits are. An opaque fill covers the layer.
-  X? _textClip(Node n, X? body) {
-    final v = n['background-image'];
-    if (body == null || v == null || v == 'none') return body;
+  static bool _isResetTextFill(String? v) {
+    if (v == null) return false;
+    final low = v.trim().toLowerCase();
+    return low == 'initial' || low == 'revert' || low == 'revert-layer' || low == 'currentcolor';
+  }
+
+  static bool _isExplicitTextFill(String? v) {
+    if (v == null) return false;
+    final low = v.trim().toLowerCase();
+    return low.isNotEmpty && low != 'inherit' && low != 'unset' && !_isResetTextFill(low);
+  }
+
+  /// Resolves the effective CSS glyph fill declaration for text run [t] at [node],
+  /// honoring `-webkit-text-fill-color` inheritance, reset keywords (`initial` /
+  /// `revert` / `currentcolor`), and precedence over `color`.
+  ({String value, bool fromColor}) _effectiveTextFill(Map<String, String> t, {Node? node}) {
+    if (t['_raw-fill'] == '1') return (value: t['color'] ?? '#000000', fromColor: true);
+    final fromRun = t['-webkit-text-fill-color'];
+    if (_isExplicitTextFill(fromRun)) return (value: fromRun!, fromColor: false);
+    if (!_isResetTextFill(fromRun)) {
+      for (Node? cur = node; cur != null; cur = cur.parent) {
+        final styleFill = cur['-webkit-text-fill-color'];
+        if (_isExplicitTextFill(styleFill)) return (value: styleFill!, fromColor: false);
+        if (_isResetTextFill(styleFill)) break;
+        final textFill = cur.text?['-webkit-text-fill-color'];
+        if (_isExplicitTextFill(textFill)) return (value: textFill!, fromColor: false);
+        if (_isResetTextFill(textFill)) break;
+      }
+    }
+    return (value: t['color'] ?? node?['color'] ?? '#000000', fromColor: true);
+  }
+
+  /// Resolves the effective glyph fill ARGB for [t] at [node] without double-resolving
+  /// `color-mix(..., currentcolor, ...)` declared on the `color` property itself.
+  int? _effectiveTextFillArgb(Map<String, String> t, {Node? node}) {
+    final fill = _effectiveTextFill(t, node: node);
+    if (node == null) return cssColor(fill.value);
+    if (fill.fromColor) {
+      if (!fill.value.toLowerCase().contains('currentcolor')) return cssColor(fill.value);
+      // On `color`, `currentcolor` refers to the parent's computed color; passing
+      // `'currentcolor'` with `style: t` evaluates `t['color']` against `node.parent` once.
+      return _paintColorArgb(node, 'currentcolor', style: t);
+    }
+    return _paintColorArgb(node, fill.value, style: t);
+  }
+
+  static const _solidTextClipLayer = '__bg_color_clip__';
+  static const _upperOverlayPrefix = '__upper_overlay__:';
+  static const _partialUpperPrefix = '__partial_upper__:';
+
+  /// CSS Backgrounds 4: `background-color` is clipped by the final background
+  /// layer's `background-clip` value (`clips[(imageCount - 1) % clips.length]`,
+  /// where `imageCount` is the number of declared `background-image` layers, or
+  /// `1` when none is declared).
+  bool _bgColorClippedToText(Node n) {
+    final rawClip = n['background-clip'];
+    if (rawClip == null) return false;
+    final clips = splitCommas(rawClip).map((s) => s.trim().toLowerCase()).where((s) => s.isNotEmpty).toList();
+    if (clips.isEmpty) return false;
+    final v = n['background-image']?.trim();
+    final layerCount = (v == null || v.isEmpty) ? 1 : splitCommas(v).length;
+    return clips[(layerCount - 1) % clips.length] == 'text';
+  }
+
+  /// Summarizes stop opacities (and uniform constant ARGB if all stops are
+  /// identical) for a supported CSS gradient [layer] on [n].
+  /// Conservative on unresolvable stops (returns neither allTransparent nor allOpaque).
+  ({bool allTransparent, bool allOpaque, int? uniformArgb}) _gradientAlphaSummary(Node n, String layer) {
+    final open = layer.indexOf('(');
+    if (open < 0 || !layer.endsWith(')')) return (allTransparent: false, allOpaque: false, uniformArgb: null);
+    final args = splitCommas(layer.substring(open + 1, layer.length - 1)).map((s) => s.trim()).toList();
+    if (args.isEmpty) return (allTransparent: false, allOpaque: false, uniformArgb: null);
+    final isConic = layer.contains('conic-gradient(');
+    final isRadial = !isConic && layer.contains('radial-gradient(');
+    final (tokens, method) = _gradientPrelude(args.first);
+    final head = tokens.join(' ');
+    bool isHead;
+    if (isConic) {
+      isHead = method != null ||
+          (tokens.isNotEmpty &&
+              (tokens.first == 'from' || tokens.first == 'at') &&
+              tokens.every((t) => cssColor(_resolveStopColor(n, t)) == null));
+    } else if (isRadial) {
+      isHead = method != null || tokens.every((t) => cssColor(_resolveStopColor(n, t)) == null);
+    } else {
+      isHead = method != null ||
+          head.startsWith('to ') ||
+          RegExp(r'^-?[\d.]+(deg|rad|turn|grad)$').hasMatch(head) ||
+          head.isEmpty;
+    }
+    final stopArgs = isHead ? args.sublist(1) : args;
+    final angleRe = RegExp(r'^-?(?:\d+\.?\d*|\.\d+)(?:deg|rad|grad|turn)$');
+    var allTransparent = true;
+    var allOpaque = true;
+    var uniform = true;
+    int? firstArgb;
+    var stopCount = 0;
+    for (final s in stopArgs) {
+      final parts = splitSpaces(s);
+      String? color;
+      for (final p in parts) {
+        if (isConic) {
+          if (p.endsWith('%') || angleRe.hasMatch(p) || p == '0' || p == '0px') continue;
+          color = p;
+        } else {
+          final l = parseLen(p);
+          if (l != null && l.keyword == null) continue;
+          color = p;
+        }
+      }
+      if (color == null) continue;
+      final argb = cssColor(_resolveStopColor(n, color));
+      if (argb == null) return (allTransparent: false, allOpaque: false, uniformArgb: null);
+      final a = (argb >>> 24) & 0xFF;
+      if (a != 0) allTransparent = false;
+      if (a != 0xFF) allOpaque = false;
+      if (firstArgb == null) {
+        firstArgb = argb;
+      } else if (firstArgb != argb) {
+        uniform = false;
+      }
+      stopCount++;
+    }
+    if (stopCount < 2) return (allTransparent: false, allOpaque: false, uniformArgb: null);
+    return (allTransparent: allTransparent, allOpaque: allOpaque, uniformArgb: uniform ? firstArgb : null);
+  }
+
+  static bool _isSupportedGradientLayer(String layer) =>
+      layer.contains('linear-gradient(') || layer.contains('radial-gradient(') || layer.contains('conic-gradient(');
+
+  /// Whether a gradient layer covers 100% of its positioning area, accounting
+  /// for `background-size`, `background-repeat`, and `background-position`
+  /// (gradients have no intrinsic aspect ratio, so `auto`, `cover`, `contain`,
+  /// and `>= 100%` all fill the box; repeating non-zero tiles also fill it).
+  static bool _isFullBoxGradientCoverage({
+    required String size,
+    required String repeat,
+    required String posX,
+    required String posY,
+  }) {
+    final reps = splitSpaces(repeat.trim().toLowerCase());
+    final (rx, ry) = switch (reps) {
+      ['repeat-x'] => ('repeat', 'no-repeat'),
+      ['repeat-y'] => ('no-repeat', 'repeat'),
+      [final one] => (one, one),
+      [final a, final b, ...] => (a, b),
+      _ => ('repeat', 'repeat'),
+    };
+    final tokens = splitSpaces(size.trim().toLowerCase());
+    final sx = tokens.isEmpty ? 'auto' : tokens[0];
+    final sy = tokens.length > 1 ? tokens[1] : (sx == 'cover' || sx == 'contain' ? sx : 'auto');
+    bool axisCovers(String s, String r, String pos, String near) {
+      if (r == 'repeat' || r == 'round') return true;
+      final sl = parseLen(s);
+      final full = s == 'auto' || s == 'cover' || s == 'contain' || (sl != null && (sl.share ?? 0) >= 1.0 && sl.px >= 0);
+      if (!full) return false;
+      final p = pos.trim().toLowerCase();
+      if (p.isEmpty || p == near || p == '0' || p == '0px' || p == '0%') return true;
+      final exact100 = s == 'auto' || s == 'cover' || s == 'contain' || (sl != null && sl.share == 1.0 && sl.px == 0);
+      if (exact100) {
+        final pl = parseLen(p);
+        if (p == 'center' || p == 'right' || p == 'bottom' || (pl != null && pl.share != null && pl.px == 0)) {
+          return true;
+        }
+      }
+      return false;
+    }
+
+    return axisCovers(sx, rx, posX, 'left') && axisCovers(sy, ry, posY, 'top');
+  }
+
+  /// Whether [cur] paints a fully opaque non-`text` box background (either an
+  /// unclipped opaque `background-color` or an opaque full-box gradient) that
+  /// occludes ancestor backgrounds behind it.
+  bool _hasOpaqueBoxBackground(Node cur) {
+    if (!_bgColorClippedToText(cur) && ((_paintColorArgb(cur, cur['background-color']) ?? 0) >>> 24) == 0xFF) {
+      return true;
+    }
+    final v = cur['background-image']?.trim();
+    if (v == null || v.isEmpty || v == 'none') return false;
     final layers = splitCommas(v).map((s) => s.trim()).toList();
-    final clips = splitCommas(n['background-clip'] ?? 'border-box').map((s) => s.trim()).toList();
-    final i = [
-      for (var i = 0; i < layers.length; i++) i,
-    ].firstWhere((i) => clips[i % clips.length] == 'text', orElse: () => -1);
-    if (i < 0) return body;
-    final fill = cssColor(n['-webkit-text-fill-color'] ?? n.text?['-webkit-text-fill-color'] ?? n['color']);
-    if (fill == null || (fill >>> 24) == 0xFF) return body;
-    if ((fill >>> 24) != 0) stats.gap('background-clip: text under a fill not clear');
-    final layer = layers[i];
+    final clips = splitCommas(cur['background-clip'] ?? 'border-box').map((s) => s.trim().toLowerCase()).toList();
+    final sizes = splitCommas(cur['background-size'] ?? 'auto').map((s) => s.trim().toLowerCase()).toList();
+    final repeats = splitCommas(cur['background-repeat'] ?? 'repeat').map((s) => s.trim().toLowerCase()).toList();
+    final posXs = splitCommas(cur['background-position-x'] ?? '0%').map((s) => s.trim().toLowerCase()).toList();
+    final posYs = splitCommas(cur['background-position-y'] ?? '0%').map((s) => s.trim().toLowerCase()).toList();
+    for (var i = 0; i < layers.length; i++) {
+      final layer = layers[i];
+      if (layer == 'none' || !_isSupportedGradientLayer(layer)) continue;
+      final size = sizes.isEmpty ? 'auto' : sizes[i % sizes.length];
+      if (_zeroSize(size)) continue;
+      final repeat = repeats.isEmpty ? 'repeat' : repeats[i % repeats.length];
+      final posX = posXs.isEmpty ? '0%' : posXs[i % posXs.length];
+      final posY = posYs.isEmpty ? '0%' : posYs[i % posYs.length];
+      if (!_isFullBoxGradientCoverage(size: size, repeat: repeat, posX: posX, posY: posY)) continue;
+      final clip = clips.isEmpty ? 'border-box' : clips[i % clips.length];
+      if (clip == 'text') continue;
+      if (_gradientAlphaSummary(cur, layer).allOpaque) return true;
+    }
+    return false;
+  }
+
+  /// Returns the index in `background-image` of the topmost unoccluded visible
+  /// `background-clip: text` layer (or `layers.length` when only
+  /// `background-color` is clipped to text and unoccluded), or `null` if none
+  /// exists or an opaque full-box non-`text` layer occludes it.
+  int? _firstUnoccludedTextLayerIndex(Node n) {
+    final v = n['background-image']?.trim();
+    final layers = (v == null || v.isEmpty || v == 'none') ? const <String>[] : splitCommas(v).map((s) => s.trim()).toList();
+    final clips = splitCommas(n['background-clip'] ?? 'border-box').map((s) => s.trim().toLowerCase()).toList();
+    final sizes = splitCommas(n['background-size'] ?? 'auto').map((s) => s.trim().toLowerCase()).toList();
+    final repeats = splitCommas(n['background-repeat'] ?? 'repeat').map((s) => s.trim().toLowerCase()).toList();
+    final posXs = splitCommas(n['background-position-x'] ?? '0%').map((s) => s.trim().toLowerCase()).toList();
+    final posYs = splitCommas(n['background-position-y'] ?? '0%').map((s) => s.trim().toLowerCase()).toList();
+    for (var i = 0; i < layers.length; i++) {
+      final layer = layers[i];
+      if (layer == 'none') continue;
+      final size = sizes.isEmpty ? 'auto' : sizes[i % sizes.length];
+      if (_zeroSize(size)) continue;
+      final clip = clips.isEmpty ? 'border-box' : clips[i % clips.length];
+      if (clip != 'text') {
+        final repeat = repeats.isEmpty ? 'repeat' : repeats[i % repeats.length];
+        final posX = posXs.isEmpty ? '0%' : posXs[i % posXs.length];
+        final posY = posYs.isEmpty ? '0%' : posYs[i % posYs.length];
+        if (_isSupportedGradientLayer(layer) &&
+            _isFullBoxGradientCoverage(size: size, repeat: repeat, posX: posX, posY: posY) &&
+            _gradientAlphaSummary(n, layer).allOpaque) {
+          return null;
+        }
+        continue;
+      }
+      if (!_isSupportedGradientLayer(layer)) return null;
+      if (_gradientAlphaSummary(n, layer).allTransparent) continue;
+      return i;
+    }
+    if (_bgColorClippedToText(n) && ((_paintColorArgb(n, n['background-color']) ?? 0) >>> 24) > 0) {
+      return layers.length;
+    }
+    return null;
+  }
+
+  /// Whether [n] is a whole-box text-clipped element that also has non-`text`
+  /// background layers painted ABOVE its text-clipped layer(s). Those upper box
+  /// layers are emitted once on foreground `DecoratedBox`es in `_decorated`
+  /// instead of being baked into `_textClip` (which would double-apply alpha!).
+  bool _hasUpperBoxOverWholeBoxText(Node n) {
+    if (identical(_canvasLayers[this], n)) return false;
+    final firstIdx = _firstUnoccludedTextLayerIndex(n);
+    if (firstIdx == null || firstIdx <= 0) return false;
+    if (!_canWholeBoxTextClip(n)) return false;
+    return _backgroundLayers(n, maxIndex: firstIdx).isNotEmpty;
+  }
+
+  /// Builds ALL visible non-`text` `Decoration`s (`BoxDecoration` /
+  /// `GradientBand`) for an inline box (`InlineBox` / `InlineFrameSpan`) in
+  /// **bottom-to-top** paint order:
+  /// 1. Bottom solid `background-color` (if [paintColor] and not occluded by an
+  ///    opaque full-box gradient above it),
+  /// 2. Every visible non-`text` gradient layer in `[minIndex, maxIndex)` from
+  ///    bottom to top (using `GradientBand` for partial/shifted/origin-inset
+  ///    layers and `BoxDecoration` for full border-box layers),
+  /// 3. Top [border] (merged onto the topmost unclipped `BoxDecoration` when
+  ///    possible, or appended as a separate `BoxDecoration(border: ...)` above
+  ///    `GradientBand`s), tagged with `hasBorder: true`.
+  ///
+  /// When a `background-repeat: space` gradient has `background-clip` differing
+  /// from `background-origin`, tags that layer with its `clip` inset:
+  /// - When [useFrameClip] is true (`InlineFrameSpan` / `InlineBox` telescoping),
+  ///   passes `frameClip: clip` to `_band` so `GradientBand` spaces tiles over
+  ///   `originInset - clip` while the frame box clips to `clip`.
+  /// - When [useFrameClip] is false (foreground overlay widget stack), keeps
+  ///   `bandInset = originInset` and omits `borderRadius` so the caller can clip
+  ///   independently via `InsetClip` / `RoundInsetClip`.
+  List<({Call dec, Edges? clip, bool hasBorder})> _inlineFrameDecorations(
+    Node kn, {
+    required bool paintColor,
+    required String? bgRaw,
+    required X? border,
+    required X? radius,
+    bool asPropColor = false,
+    int minIndex = 0,
+    int? maxIndex,
+    bool useFrameClip = true,
+  }) {
+    final topDownGrads = <({X grad, Map<String, X?>? band, Edges? clip})>[];
+    var occludedBelow = false;
+    final v = kn['background-image']?.trim();
+    if (v != null && v.isNotEmpty && v != 'none') {
+      final layers = splitCommas(v).map((s) => s.trim()).toList();
+      String nth(String prop, int i, String initial) {
+        final raw = kn[prop];
+        if (raw == null || raw.isEmpty) return initial;
+        final all = splitCommas(raw).map((s) => s.trim().toLowerCase()).toList();
+        return all.isEmpty ? initial : all[i % all.length];
+      }
+
+      final bor = _border(kn);
+      final pad = _padding(kn);
+      final hi = maxIndex == null ? layers.length : math.min(maxIndex, layers.length);
+      for (var i = minIndex; i < hi; i++) {
+        final layer = layers[i];
+        if (layer == 'none' || !_isSupportedGradientLayer(layer)) continue;
+        final size = nth('background-size', i, 'auto');
+        if (_zeroSize(size)) continue;
+        final clip = nth('background-clip', i, 'border-box');
+        if (clip == 'text') continue;
+        final alpha = _gradientAlphaSummary(kn, layer);
+        if (alpha.allTransparent) continue;
+        final repeat = nth('background-repeat', i, 'repeat');
+        final posX = nth('background-position-x', i, '0%');
+        final posY = nth('background-position-y', i, '0%');
+        final origin = nth('background-origin', i, 'padding-box');
+        final info = _clipOriginInfo(kn, repeat: repeat, origin: origin, clip: clip);
+        final Edges? mismatchClip = info.spacedClipMismatch ? info.clipEdges : null;
+        final Edges? frameClip = useFrameClip ? mismatchClip : null;
+        final layerBand = _band(
+          kn,
+          size: _noPixel(size) ? 'auto' : size,
+          x: posX,
+          y: posY,
+          repeat: repeat,
+          origin: origin,
+          clip: clip,
+          frameClip: frameClip,
+          omitBorderRadius: !useFrameClip && mismatchClip != null,
+        );
+        final g = layer.contains('linear-gradient(')
+            ? _linearGradient(kn, layer, tile: layerBand != null)
+            : layer.contains('radial-gradient(')
+            ? _radialGradient(kn, layer, tile: layerBand != null)
+            : _conicGradient(kn, layer);
+        if (g == null) continue;
+        topDownGrads.add((grad: g, band: layerBand, clip: mismatchClip));
+        final fullBox = _isFullBoxGradientCoverage(size: size, repeat: repeat, posX: posX, posY: posY);
+        final originInset = info.originInset;
+        final reps = splitSpaces(repeat);
+        final (rx, ry) = switch (reps) {
+          ['repeat-x'] => ('repeat', 'no-repeat'),
+          ['repeat-y'] => ('no-repeat', 'repeat'),
+          [final one] => (one, one),
+          [final a, final b, ...] => (a, b),
+          _ => ('repeat', 'repeat'),
+        };
+        final coversOriginInset =
+            ((originInset.l == 0 && originInset.r == 0) || rx == 'repeat' || rx == 'round') &&
+            ((originInset.t == 0 && originInset.b == 0) || ry == 'repeat' || ry == 'round');
+        final coversBorderBox =
+            clip == 'border-box' || (clip == 'padding-box' && bor.isZero) || (clip == 'content-box' && bor.isZero && pad.isZero);
+        if (alpha.allOpaque && fullBox && coversBorderBox && coversOriginInset) {
+          occludedBelow = true;
+          break;
+        }
+      }
+    }
+    final out = <({Call dec, Edges? clip, bool hasBorder})>[];
+    if (!occludedBelow && paintColor && bgRaw != null) {
+      final colorX = asPropColor ? _asProp('background-color', () => _paintColor(kn, bgRaw)) : _paintColor(kn, bgRaw);
+      if (topDownGrads.isEmpty) {
+        return [
+          (
+            dec: Call('BoxDecoration', named: {'color': colorX, 'border': border, 'borderRadius': radius}),
+            clip: null,
+            hasBorder: border != null,
+          ),
+        ];
+      }
+      out.add((dec: Call('BoxDecoration', named: {'color': colorX, 'borderRadius': radius}), clip: null, hasBorder: false));
+    }
+    for (final item in topDownGrads.reversed) {
+      if (item.band != null) {
+        _usesCssBox = true;
+        out.add((
+          dec: Call('GradientBand', named: {'gradient': item.grad, ...item.band!}),
+          clip: item.clip,
+          hasBorder: false,
+        ));
+      } else {
+        out.add((dec: Call('BoxDecoration', named: {'gradient': item.grad, 'borderRadius': radius}), clip: null, hasBorder: false));
+      }
+    }
+    if (border != null) {
+      if (out.isNotEmpty &&
+          out.last.clip == null &&
+          out.last.dec.name == 'BoxDecoration' &&
+          out.last.dec.named['border'] == null) {
+        out[out.length - 1] = (
+          dec: Call('BoxDecoration', named: {...out.last.dec.named, 'border': border}),
+          clip: null,
+          hasBorder: true,
+        );
+      } else {
+        out.add((dec: Call('BoxDecoration', named: {'border': border, 'borderRadius': radius}), clip: null, hasBorder: true));
+      }
+    }
+    return out;
+  }
+
+  /// Returns the visible top-to-bottom stack of `background-clip: text` layers
+  /// on [n], respecting CSS Backgrounds 4 painting order across mixed
+  /// `background-clip` values and skipping zero-size (`background-size: 0px`)
+  /// and fully transparent layers:
+  /// - An opaque full-box non-`text` layer (e.g. `border-box`) above a `text`
+  ///   layer occludes every lower layer (returning `null` if no `text` layer
+  ///   sat above it).
+  /// - When [includeUpper] is true (non-whole-box fallback), any translucent
+  ///   full-box non-`text` layer(s) above the text-clipped layer(s) are tagged
+  ///   with [_upperOverlayPrefix] so [_textClipGradients] applies exact
+  ///   Porter-Duff upper-overlay compensation (avoiding reversed z-order or
+  ///   double-applied alpha for both opaque and translucent text layers).
+  /// - When [includeUpper] is false (whole-box split path), upper non-`text`
+  ///   layers are omitted here because `_decorated` paints them once on top.
+  List<String>? _textClipLayers(Node n, {bool includeUpper = true}) {
+    final topDown = <String>[];
+    final pendingUpper = <String>[];
+    var hasTextLayer = false;
+    var occluded = false;
+    final v = n['background-image']?.trim();
+    if (v != null && v.isNotEmpty && v != 'none') {
+      final layers = splitCommas(v).map((s) => s.trim()).toList();
+      final clips = splitCommas(n['background-clip'] ?? 'border-box').map((s) => s.trim().toLowerCase()).toList();
+      final sizes = splitCommas(n['background-size'] ?? 'auto').map((s) => s.trim().toLowerCase()).toList();
+      final repeats = splitCommas(n['background-repeat'] ?? 'repeat').map((s) => s.trim().toLowerCase()).toList();
+      final posXs = splitCommas(n['background-position-x'] ?? '0%').map((s) => s.trim().toLowerCase()).toList();
+      final posYs = splitCommas(n['background-position-y'] ?? '0%').map((s) => s.trim().toLowerCase()).toList();
+      for (var i = 0; i < layers.length; i++) {
+        final layer = layers[i];
+        if (layer == 'none') continue;
+        final size = sizes.isEmpty ? 'auto' : sizes[i % sizes.length];
+        if (_zeroSize(size)) continue;
+        final clip = clips.isEmpty ? 'border-box' : clips[i % clips.length];
+        if (clip != 'text') {
+          if (_isSupportedGradientLayer(layer)) {
+            final alpha = _gradientAlphaSummary(n, layer);
+            if (alpha.allTransparent) continue;
+            final repeat = repeats.isEmpty ? 'repeat' : repeats[i % repeats.length];
+            final posX = posXs.isEmpty ? '0%' : posXs[i % posXs.length];
+            final posY = posYs.isEmpty ? '0%' : posYs[i % posYs.length];
+            final fullBox = _isFullBoxGradientCoverage(size: size, repeat: repeat, posX: posX, posY: posY);
+            if (alpha.allOpaque && fullBox) {
+              occluded = true;
+              break;
+            }
+            if (includeUpper || hasTextLayer) {
+              if (fullBox) {
+                pendingUpper.add('$_upperOverlayPrefix$layer');
+              } else {
+                pendingUpper.add('$_partialUpperPrefix$i');
+              }
+            }
+          }
+          continue;
+        }
+        if (!_isSupportedGradientLayer(layer)) return null;
+        final alpha = _gradientAlphaSummary(n, layer);
+        if (alpha.allTransparent) continue;
+        if (pendingUpper.isNotEmpty) {
+          topDown.addAll(pendingUpper);
+          pendingUpper.clear();
+        }
+        hasTextLayer = true;
+        topDown.add(layer);
+        if (alpha.allOpaque) {
+          occluded = true;
+          break;
+        }
+      }
+    }
+    final bgArgb = _bgColorClippedToText(n) ? (_paintColorArgb(n, n['background-color']) ?? 0) : 0;
+    if (!occluded && (bgArgb >>> 24) > 0) {
+      if (pendingUpper.isNotEmpty) {
+        topDown.addAll(pendingUpper);
+        pendingUpper.clear();
+      }
+      hasTextLayer = true;
+      topDown.add(_solidTextClipLayer);
+    }
+    if (!hasTextLayer || topDown.isEmpty) return null;
+    // Keep `_partialUpperPrefix` entries only when an opaque text layer sits
+    // somewhere BELOW them (so an offscreen `Blend(srcOver)` + `Blend(dstIn)`
+    // glyph composite has alpha == 1.0 with zero double alpha over InlineBox).
+    if (topDown.any((l) => l.startsWith(_partialUpperPrefix))) {
+      var seenOpaqueTextBelow = false;
+      final filtered = <String>[];
+      for (var i = topDown.length - 1; i >= 0; i--) {
+        final l = topDown[i];
+        if (l.startsWith(_partialUpperPrefix)) {
+          if (seenOpaqueTextBelow) filtered.add(l);
+          continue;
+        }
+        filtered.add(l);
+        if (l == _solidTextClipLayer) {
+          if ((bgArgb >>> 24) == 0xFF) seenOpaqueTextBelow = true;
+        } else if (!l.startsWith(_upperOverlayPrefix)) {
+          if (_gradientAlphaSummary(n, l).allOpaque) seenOpaqueTextBelow = true;
+        }
+      }
+      return filtered.reversed.toList();
+    }
+    return topDown;
+  }
+
+  /// Whether every painted background layer on [n] clips strictly to `text`
+  /// with supported gradients / solid `background-color` (so a plain inline
+  /// `<span>` can stay in `Text.rich` without dropping into `InlineFlow`).
+  bool _isPureTextClipBg(Node n) {
+    final v = n['background-image']?.trim();
+    if (v != null && v.isNotEmpty && v != 'none') {
+      final layers = splitCommas(v).map((s) => s.trim()).toList();
+      final clips = splitCommas(n['background-clip'] ?? 'border-box').map((s) => s.trim().toLowerCase()).toList();
+      final sizes = splitCommas(n['background-size'] ?? 'auto').map((s) => s.trim().toLowerCase()).toList();
+      for (var i = 0; i < layers.length; i++) {
+        final layer = layers[i];
+        if (layer == 'none') continue;
+        final size = sizes.isEmpty ? 'auto' : sizes[i % sizes.length];
+        if (_zeroSize(size)) continue;
+        if (clips[i % clips.length] != 'text') return false;
+        if (!_isSupportedGradientLayer(layer)) return false;
+      }
+    }
+    if (((_paintColorArgb(n, n['background-color']) ?? 0) >>> 24) > 0 && !_bgColorClippedToText(n)) {
+      return false;
+    }
+    return _textClipLayers(n) != null;
+  }
+
+  static bool _hasPartialUpperLayers(List<String> layers) =>
+      layers.any((l) => l.startsWith(_partialUpperPrefix));
+
+  /// Parses a non-repeating `linear-gradient(...)` with percentage stops into
+  /// normalized `(head, angle, stops)` for exact multi-layer stop compensation.
+  ({String head, double angle, List<(double pos, int argb)> stops})? _parseLinearGradientStops(Node n, String v) {
+    if (!v.startsWith('linear-gradient(') || !v.endsWith(')')) return null;
+    final args = splitCommas(v.substring(v.indexOf('(') + 1, v.length - 1)).map((s) => s.trim()).toList();
+    if (args.isEmpty) return null;
+    var angle = 180.0;
+    var headStr = 'to bottom';
+    final (tokens, method) = _gradientPrelude(args.first);
+    if (method != null && _polar(method)) return null;
+    final head = tokens.join(' ');
+    var isHead = method != null;
+    if (head.startsWith('to ')) {
+      final sides = head.substring(3).split(RegExp(r'\s+')).toSet();
+      final dx = sides.contains('left') ? -1.0 : (sides.contains('right') ? 1.0 : 0.0);
+      final dy = sides.contains('top') ? -1.0 : (sides.contains('bottom') ? 1.0 : 0.0);
+      angle = switch ((dx, dy)) {
+        (0.0, -1.0) => 0,
+        (1.0, 0.0) => 90,
+        (0.0, 1.0) => 180,
+        (-1.0, 0.0) => 270,
+        (1.0, -1.0) => 45,
+        (1.0, 1.0) => 135,
+        (-1.0, 1.0) => 225,
+        _ => 315,
+      };
+      headStr = head;
+      isHead = true;
+    } else if (RegExp(r'^-?[\d.]+(deg|rad|turn|grad)$').hasMatch(head)) {
+      final d = double.parse(head.replaceAll(RegExp(r'[a-z]+$'), ''));
+      angle = head.endsWith('grad')
+          ? d * 0.9
+          : head.endsWith('rad') && !head.endsWith('grad')
+          ? d * 180 / 3.141592653589793
+          : head.endsWith('turn')
+          ? d * 360
+          : d;
+      headStr = head;
+      isHead = true;
+    } else if (head.isEmpty) {
+      isHead = true;
+    }
+    angle = ((angle % 360) + 360) % 360;
+    final stopArgs = isHead ? args.sublist(1) : args;
+    final colors = <int>[];
+    final given = <(double, double)?>[];
+    for (final s in stopArgs) {
+      final parts = splitSpaces(s);
+      final lens = <Len>[];
+      String? color;
+      for (final p in parts) {
+        final l = parseLen(p);
+        if (l != null && l.keyword == null) {
+          lens.add(l);
+        } else {
+          color = p;
+        }
+      }
+      if (color == null) return null;
+      final argb = cssColor(_resolveStopColor(n, color));
+      if (argb == null) return null;
+      if (lens.isEmpty) {
+        colors.add(argb);
+        given.add(null);
+      } else {
+        for (final l in lens.take(2)) {
+          if (l.viewport || l.px != 0) return null;
+          colors.add(argb);
+          given.add((l.share ?? 0.0, 0.0));
+        }
+      }
+    }
+    if (colors.length < 2) return null;
+    final filled = _fillStopsAt(given);
+    return (
+      head: headStr,
+      angle: angle,
+      stops: [for (var i = 0; i < colors.length; i++) (filled[i].$1, colors[i])],
+    );
+  }
+
+  /// Evaluates premultiplied sRGB color along normalized linear stops at [t].
+  /// When multiple stops coincide at [t] (CSS hard transition), returns the
+  /// left-side color (`firstMatch`) when [fromRight] is `false` and the
+  /// right-side color (`lastMatch`) when [fromRight] is `true`.
+  static int _evalLinearStopsAt(List<(double pos, int argb)> stops, double t, {bool fromRight = false}) {
+    int? firstMatch;
+    int? lastMatch;
+    for (final (p, c) in stops) {
+      if ((p - t).abs() <= 1e-6) {
+        firstMatch ??= c;
+        lastMatch = c;
+      }
+    }
+    if (firstMatch != null) return fromRight ? lastMatch! : firstMatch;
+    if (t < stops.first.$1) return stops.first.$2;
+    if (t > stops.last.$1) return stops.last.$2;
+
+    var leftIdx = 0;
+    for (var i = 0; i < stops.length; i++) {
+      if (stops[i].$1 < t) {
+        leftIdx = i;
+      } else {
+        break;
+      }
+    }
+    final rightIdx = (leftIdx + 1).clamp(0, stops.length - 1);
+    final (p0, c0) = stops[leftIdx];
+    final (p1, c1) = stops[rightIdx];
+    final span = p1 - p0;
+    if (span <= 1e-6) return fromRight ? c1 : c0;
+    final u = ((t - p0) / span).clamp(0.0, 1.0);
+    final a0 = ((c0 >>> 24) & 0xFF) / 255.0;
+    final a1 = ((c1 >>> 24) & 0xFF) / 255.0;
+    final a = a0 + (a1 - a0) * u;
+    if (a <= 1e-6) return 0;
+    int ch(int shift) {
+      final v0 = ((c0 >>> shift) & 0xFF) / 255.0;
+      final v1 = ((c1 >>> shift) & 0xFF) / 255.0;
+      return (((v0 * a0 * (1.0 - u) + v1 * a1 * u) / a) * 255.0).round().clamp(0, 255);
+    }
+
+    return ((a * 255.0).round().clamp(0, 255) << 24) | (ch(16) << 16) | (ch(8) << 8) | ch(0);
+  }
+
+  /// Algebraically compensates a bottom text layer (solid color, uniform
+  /// gradient, or co-axial `linear-gradient`) under one or more full-box upper
+  /// layers (containing at least one non-uniform `linear-gradient`), emitting
+  /// one exact `LinearGradient` over the union of all stop positions.
+  X? _compensateLinearGradientStack(
+    Node n, {
+    required String bottomLayer,
+    int? bottomSolidArgb,
+    required List<String> upperLayers,
+  }) {
+    double? refAngle;
+    String? refHead;
+    final parsedUppers = <({int? uniform, List<(double pos, int argb)>? stops})>[];
+    for (final u in upperLayers) {
+      final sum = _gradientAlphaSummary(n, u);
+      if (sum.uniformArgb != null) {
+        parsedUppers.add((uniform: sum.uniformArgb, stops: null));
+        continue;
+      }
+      final parsed = _parseLinearGradientStops(n, u);
+      if (parsed == null) return null;
+      if (refAngle == null) {
+        refAngle = parsed.angle;
+        refHead = parsed.head;
+        parsedUppers.add((uniform: null, stops: parsed.stops));
+      } else if ((parsed.angle - refAngle).abs() <= 1e-3) {
+        parsedUppers.add((uniform: null, stops: parsed.stops));
+      } else if (((parsed.angle - refAngle).abs() - 180.0).abs() <= 1e-3) {
+        parsedUppers.add((
+          uniform: null,
+          stops: [for (final s in parsed.stops.reversed) (1.0 - s.$1, s.$2)],
+        ));
+      } else {
+        return null;
+      }
+    }
+    if (refAngle == null || refHead == null) return null;
+
+    int? bottomUniform;
+    List<(double pos, int argb)>? bottomStops;
+    if (bottomLayer == _solidTextClipLayer) {
+      if (bottomSolidArgb == null || (bottomSolidArgb >>> 24) == 0) return null;
+      bottomUniform = bottomSolidArgb;
+    } else {
+      final sum = _gradientAlphaSummary(n, bottomLayer);
+      if (sum.uniformArgb != null) {
+        bottomUniform = (bottomSolidArgb != null && (bottomSolidArgb >>> 24) > 0)
+            ? _srcOverArgb(sum.uniformArgb!, bottomSolidArgb)
+            : sum.uniformArgb!;
+      } else {
+        final parsed = _parseLinearGradientStops(n, bottomLayer);
+        if (parsed == null) return null;
+        if ((parsed.angle - refAngle).abs() <= 1e-3) {
+          bottomStops = parsed.stops;
+        } else if (((parsed.angle - refAngle).abs() - 180.0).abs() <= 1e-3) {
+          bottomStops = [for (final s in parsed.stops.reversed) (1.0 - s.$1, s.$2)];
+        } else {
+          return null;
+        }
+      }
+    }
+
+    // Collect sorted stop positions across all layers (including 0.0 and 1.0,
+    // plus midpoints of intervals where alpha changes so linear interpolation stays tight).
+    final posSet = <double>[0.0, 1.0];
+    void addPos(double p) {
+      final clamped = p.clamp(0.0, 1.0);
+      if (posSet.every((e) => (e - clamped).abs() > 1e-5)) posSet.add(clamped);
+    }
+
+    for (final u in parsedUppers) {
+      if (u.stops case final st?) {
+        for (final (p, _) in st) {
+          addPos(p);
+        }
+      }
+    }
+    if (bottomStops != null) {
+      for (final (p, _) in bottomStops) {
+        addPos(p);
+      }
+    }
+    posSet.sort();
+
+    int evalUpper(double t, {bool fromRight = false}) {
+      var acc = 0;
+      for (var i = parsedUppers.length - 1; i >= 0; i--) {
+        final u = parsedUppers[i];
+        final c = u.uniform ?? _evalLinearStopsAt(u.stops!, t, fromRight: fromRight);
+        acc = acc == 0 ? c : _srcOverArgb(c, acc);
+      }
+      return acc;
+    }
+
+    int evalBottom(double t, {bool fromRight = false}) {
+      if (bottomUniform != null) return bottomUniform;
+      final c = _evalLinearStopsAt(bottomStops!, t, fromRight: fromRight);
+      return (bottomSolidArgb != null && (bottomSolidArgb >>> 24) > 0) ? _srcOverArgb(c, bottomSolidArgb) : c;
+    }
+
+    final synthStops = <String>[];
+    for (var i = 0; i < posSet.length; i++) {
+      final t = posSet[i];
+      final xL = _compensateUpperOverlayArgb(evalBottom(t, fromRight: false), evalUpper(t, fromRight: false));
+      final xR = _compensateUpperOverlayArgb(evalBottom(t, fromRight: true), evalUpper(t, fromRight: true));
+      final pct = '${double.parse((t * 100.0).toStringAsFixed(4))}%';
+      synthStops.add('${_argbToCssRgba(xL)} $pct');
+      if (xR != xL) {
+        synthStops.add('${_argbToCssRgba(xR)} $pct');
+      }
+      if (i + 1 < posSet.length) {
+        final tNext = posSet[i + 1];
+        final a0 = (evalUpper(t, fromRight: true) >>> 24) & 0xFF;
+        final a1 = (evalUpper(tNext, fromRight: false) >>> 24) & 0xFF;
+        if ((a0 - a1).abs() > 2 && (tNext - t) > 0.05) {
+          final mid = (t + tNext) * 0.5;
+          final xMid = _compensateUpperOverlayArgb(evalBottom(mid), evalUpper(mid));
+          synthStops.add('${_argbToCssRgba(xMid)} ${double.parse((mid * 100.0).toStringAsFixed(4))}%');
+        }
+      }
+    }
+    return _linearGradient(n, 'linear-gradient($refHead, ${synthStops.join(', ')})');
+  }
+
+  /// Builds a word-sliced `Decoration` (`BoxDecoration` or `GradientBand`) for
+  /// partial non-`text` background-image layer [layerIdx] on [owner], mapped
+  /// onto the word's horizontal range `[sliceStart, sliceEnd]` (returns `null`
+  /// when a non-repeating partial tile does not overlap this word at all).
+  Call? _slicedPartialLayerDecoration(
+    Node owner,
+    int layerIdx, {
+    required double sliceStart,
+    required double sliceEnd,
+    required bool rtl,
+  }) {
+    final v = owner['background-image']?.trim();
+    if (v == null || v.isEmpty || v == 'none') return null;
+    final layers = splitCommas(v).map((s) => s.trim()).toList();
+    if (layerIdx < 0 || layerIdx >= layers.length) return null;
+    final layer = layers[layerIdx];
+    if (layer == 'none' || !_isSupportedGradientLayer(layer)) return null;
+    String nth(String prop, String initial) {
+      final raw = owner[prop];
+      if (raw == null || raw.isEmpty) return initial;
+      final all = splitCommas(raw).map((s) => s.trim().toLowerCase()).toList();
+      return all.isEmpty ? initial : all[layerIdx % all.length];
+    }
+
+    final size = nth('background-size', 'auto');
+    if (_zeroSize(size)) return null;
+    final repeat = nth('background-repeat', 'repeat');
+    final posX = nth('background-position-x', '0%');
+    final posY = nth('background-position-y', '0%');
+    final origin = nth('background-origin', 'padding-box');
+    final clip = nth('background-clip', 'border-box');
+    final pad = _padding(owner), bor = _border(owner);
+    final reps = splitSpaces(repeat);
+    final (rx, ry) = switch (reps) {
+      ['repeat-x'] => ('repeat', 'no-repeat'),
+      ['repeat-y'] => ('no-repeat', 'repeat'),
+      [final one] => (one, one),
+      [final a, final b, ...] => (a, b),
+      _ => ('repeat', 'repeat'),
+    };
+    final tokens = splitSpaces(size);
+    final sx = tokens.isEmpty ? 'auto' : tokens[0];
+    final sy = tokens.length > 1 ? tokens[1] : (sx == 'cover' || sx == 'contain' ? sx : 'auto');
+    (double?, double?) parseSide(String s) {
+      if (s == 'auto' || s == 'cover' || s == 'contain') return (null, 1.0);
+      final l = parseLen(s);
+      if (l == null || l.keyword != null) return (null, null);
+      return (l.share == null || l.px != 0 ? l.px : null, l.share);
+    }
+
+    final wSpec = parseSide(sx);
+    final hSpec = (sy == 'auto' || sy == 'cover' || sy == 'contain') ? (null, 1.0) : parseSide(sy);
+    final px = _tilePlace(posX, 'left', 'right') ?? (0.0, 0.0);
+    final py = _tilePlace(posY, 'top', 'bottom') ?? (0.0, 0.0);
+    final isSlice = (sliceStart > 1e-4 || sliceEnd < 1.0 - 1e-4) && (sliceEnd - sliceStart) > 1e-4;
+    final sa = isSlice ? (rtl ? (1.0 - sliceEnd) : sliceStart) : 0.0;
+    final sb = isSlice ? (rtl ? (1.0 - sliceStart) : sliceEnd) : 1.0;
+    final sliceW = sb - sa;
     final g = layer.contains('linear-gradient(')
-        ? _linearGradient(n, layer)
+        ? _linearGradient(owner, layer, tile: true)
         : layer.contains('radial-gradient(')
-        ? _radialGradient(n, layer)
-        : layer.contains('conic-gradient(')
-        ? _conicGradient(n, layer)
-        : null;
-    if (g == null) {
-      stats.gap('background-clip: text of ${layer.split('(').first}');
+        ? _radialGradient(owner, layer, tile: true)
+        : _conicGradient(owner, layer);
+    if (g == null) return null;
+
+    X? b(bool flag) => flag ? const Lit('true') : null;
+    final originInset = switch (origin) {
+      'border-box' => Edges.zero,
+      'content-box' => bor + pad,
+      _ => bor,
+    };
+
+    // Universal exact owner-to-word `GradientBand` coordinate transform matching
+    // `css_box`'s `GradientBand.bandOf`: maps the owner's positioning area
+    // `(W_content + extraW, H_content + extraH)` (offset `(-leadX, -leadY)`
+    // from content-box origin) directly onto word slice `[sa, sb]` of width
+    // `W_word = sliceW * W_content` for any combination of fixed-px / percentage
+    // sizes, positions, padding, borders, origins, and repeat modes.
+    if ((wSpec.$1 != null || wSpec.$2 != null) && (hSpec.$1 != null || hSpec.$2 != null)) {
+      final leadX = (pad.l + bor.l) - originInset.l;
+      final extraW = (pad.h + bor.h) - originInset.h;
+      final leadY = (pad.t + bor.t) - originInset.t;
+      final extraH = (pad.v + bor.v) - originInset.v;
+
+      final wf = wSpec.$2 ?? 0.0;
+      final pxW = wSpec.$1 ?? 0.0;
+      final x0 = px.$1;
+      final dx0 = px.$2;
+
+      final hf = hSpec.$2 ?? 0.0;
+      final pxH = hSpec.$1 ?? 0.0;
+      final y0 = py.$1;
+      final dy0 = py.$2;
+
+      // Exact conservative disjointness short-circuit for pure-percentage
+      // `no-repeat` tiles so non-overlapping words stay on lightweight ShaderMask.
+      if (isSlice && rx == 'no-repeat' && wf > 0 && pxW == 0 && dx0 == 0) {
+        final origLeft = (1.0 - wf) * x0;
+        final origRight = origLeft + wf;
+        if (origRight <= sa + 1e-4 && origRight * extraW - leadX <= 1e-4) return null;
+        if (origLeft >= sb - 1e-4 && origLeft * extraW - leadX >= -1e-4) return null;
+        final fullVert = hf >= 1.0 && pxH == 0 && dy0 == 0 && leadY == 0 && extraH == 0;
+        final isUniform = _gradientAlphaSummary(owner, layer).uniformArgb != null;
+        if (origLeft <= sa + 1e-4 &&
+            origRight >= sb - 1e-4 &&
+            extraW == 0 &&
+            leadX == 0 &&
+            fullVert &&
+            isUniform) {
+          return Call('BoxDecoration', named: {'gradient': g});
+        }
+      }
+
+      double? newWf = wf == 0.0 ? null : wf / sliceW;
+      final newPxW = extraW * wf + pxW;
+      final double xNew;
+      final double dxNew;
+      if ((sliceW - wf).abs() > 1e-4) {
+        xNew = ((1.0 - wf) * x0 - sa) / (sliceW - wf);
+        dxNew = dx0 - leadX + (extraW * (1.0 - wf) - pxW) * x0 + newPxW * xNew;
+      } else if (((1.0 - wf) * x0 - sa).abs() < 1e-4) {
+        // Exact percentage alignment (`origLeft == sa` with `wf == sliceW`):
+        // the `W_word` linear term vanishes identically.
+        newWf = 1.0;
+        xNew = 0.0;
+        dxNew = dx0 - leadX + (extraW * (1.0 - wf) - pxW) * x0;
+      } else {
+        // Equal-width tile (`sliceW == wf`) with non-zero proportional shift
+        // (`origLeft != sa`, for ANY `dx0`, `pxW`, `extraW`, `leadX`): nudge
+        // `newWf = 0.999` so `1 - newWf = 0.001` cleanly carries both the
+        // exact `W_word` linear shift and constant pixel offset via `GradientBand`.
+        newWf = 0.999;
+        xNew = ((1.0 - wf) * x0 - sa) / (sliceW * 0.001);
+        dxNew = dx0 - leadX + (extraW * (1.0 - wf) - pxW) * x0 + newPxW * xNew;
+      }
+
+      final double? newHf = hf == 0.0 ? null : hf;
+      final newPxH = extraH * hf + pxH;
+      final double yNew;
+      final double dyNew;
+      if ((1.0 - hf).abs() > 1e-4) {
+        yNew = y0;
+        dyNew = dy0 - leadY + (extraH * (1.0 - hf) - pxH) * y0 + newPxH * yNew;
+      } else {
+        yNew = 0.0;
+        dyNew = dy0 - leadY - pxH * y0;
+      }
+
+      _usesCssBox = true;
+      return Call(
+        'GradientBand',
+        named: {
+          'gradient': g,
+          'width': newPxW == 0 && newWf != null ? null : nx(_round6(newPxW)),
+          'height': newPxH == 0 && newHf != null ? null : nx(_round6(newPxH)),
+          'widthFactor': newWf == null ? null : nx(_round6(newWf)),
+          'heightFactor': newHf == null ? null : nx(_round6(newHf)),
+          'x': nx(_round6(xNew)),
+          'y': nx(_round6(yNew)),
+          'dx': nx(_round6(dxNew)),
+          'dy': nx(_round6(dyNew)),
+          'repeatX': b(rx == 'repeat' || rx == 'round'),
+          'repeatY': b(ry == 'repeat' || ry == 'round'),
+          'spaceX': b(rx == 'space'),
+          'spaceY': b(ry == 'space'),
+        },
+      );
+    }
+
+    final band = _band(
+      owner,
+      size: _noPixel(size) ? 'auto' : size,
+      x: posX,
+      y: posY,
+      repeat: repeat,
+      origin: origin,
+      clip: clip,
+    );
+    if (band == null) return Call('BoxDecoration', named: {'gradient': g});
+    _usesCssBox = true;
+    return Call('GradientBand', named: {'gradient': g, ...band});
+  }
+
+  /// Lowers a top-to-bottom [layers] list from [_textClipLayers] into Flutter
+  /// `Gradient` expressions in **bottom-to-top** paint order, preserving exact
+  /// per-layer CSS interleaving across arbitrary `text` and non-`text` box
+  /// overlays:
+  /// - Each `text` layer is compensated via [_compensateUpperOverlayArgb] ONLY
+  ///   against the non-`text` box overlays sitting strictly ABOVE it in the
+  ///   background stack (never against box overlays sitting below it).
+  /// - When [_solidTextClipLayer] sits immediately below a `text` gradient with
+  ///   no intervening box overlay, its ARGB is folded into that gradient's stops.
+  /// - When one or more non-uniform translucent upper `linear-gradient`s sit
+  ///   above a solid, uniform, or co-axial `linear-gradient` text layer,
+  ///   [_compensateLinearGradientStack] evaluates exact compensated stops across
+  ///   the union of all stop positions.
+  List<X> _textClipGradients(Node n, List<String> layers) {
+    if (layers.isEmpty) return const [];
+    final runningUpper = <String>[];
+    final entries = <({String layer, List<String> upperAbove})>[];
+    for (final l in layers) {
+      if (l.startsWith(_partialUpperPrefix)) {
+        continue;
+      }
+      if (l.startsWith(_upperOverlayPrefix)) {
+        runningUpper.add(l.substring(_upperOverlayPrefix.length));
+      } else {
+        entries.add((layer: l, upperAbove: List<String>.of(runningUpper)));
+      }
+    }
+    if (entries.isEmpty) return const [];
+
+    // Fold trailing `_solidTextClipLayer` into the preceding text gradient only
+    // when no box overlay sits between them (`upperAbove.length` matches).
+    int? foldedSolidUnderlay;
+    if (entries.length >= 2 &&
+        entries.last.layer == _solidTextClipLayer &&
+        entries[entries.length - 2].upperAbove.length == entries.last.upperAbove.length) {
+      foldedSolidUnderlay = _paintColorArgb(n, n['background-color']);
+      entries.removeLast();
+    }
+
+    int? uniformUpperArgb(List<String> uppers) {
+      if (uppers.isEmpty) return null;
+      int? acc;
+      for (var i = uppers.length - 1; i >= 0; i--) {
+        final u = _gradientAlphaSummary(n, uppers[i]).uniformArgb;
+        if (u == null) return null;
+        acc = acc == null ? u : _srcOverArgb(u, acc);
+      }
+      return acc;
+    }
+
+    X? emitGradLayer(
+      String layer, {
+      int? underlayArgb,
+      int? overlayArgb,
+      int? solidBottomArgb,
+    }) =>
+        layer.contains('linear-gradient(')
+            ? _linearGradient(
+                n,
+                layer,
+                underlayArgb: underlayArgb,
+                overlayArgb: overlayArgb,
+                solidBottomArgb: solidBottomArgb,
+              )
+            : layer.contains('radial-gradient(')
+            ? _radialGradient(
+                n,
+                layer,
+                underlayArgb: underlayArgb,
+                overlayArgb: overlayArgb,
+                solidBottomArgb: solidBottomArgb,
+              )
+            : layer.contains('conic-gradient(')
+            ? _conicGradient(
+                n,
+                layer,
+                underlayArgb: underlayArgb,
+                overlayArgb: overlayArgb,
+                solidBottomArgb: solidBottomArgb,
+              )
+            : null;
+
+    final bottomUp = <X>[];
+    for (var i = entries.length - 1; i >= 0; i--) {
+      final entry = entries[i];
+      final uppers = entry.upperAbove;
+      final overlayArgb = uniformUpperArgb(uppers);
+      if (entry.layer == _solidTextClipLayer) {
+        final underlay = _paintColorArgb(n, n['background-color']);
+        if (underlay == null || (underlay >>> 24) == 0) continue;
+        if (uppers.isNotEmpty && overlayArgb == null) {
+          if (_compensateLinearGradientStack(n, bottomLayer: _solidTextClipLayer, bottomSolidArgb: underlay, upperLayers: uppers)
+              case final g?) {
+            bottomUp.add(g);
+            continue;
+          }
+          if (uppers.length == 1) {
+            final g = emitGradLayer(uppers.single, solidBottomArgb: underlay);
+            if (g != null) {
+              bottomUp.add(g);
+              continue;
+            }
+          }
+          if ((underlay >>> 24) == 0xFF) {
+            final c = _color(_argbToCssRgba(underlay)) ??
+                Lit('Color(0x${underlay.toRadixString(16).padLeft(8, '0').toUpperCase()})');
+            bottomUp.add(Call('LinearGradient', named: {'colors': ListX([c, c])}));
+            for (var j = uppers.length - 1; j >= 0; j--) {
+              final g = emitGradLayer(uppers[j]);
+              if (g != null) bottomUp.add(g);
+            }
+            continue;
+          }
+        }
+        final eff = overlayArgb != null ? _compensateUpperOverlayArgb(underlay, overlayArgb) : underlay;
+        final c = _color(_argbToCssRgba(eff)) ??
+            Lit('Color(0x${eff.toRadixString(16).padLeft(8, '0').toUpperCase()})');
+        bottomUp.add(Call('LinearGradient', named: {'colors': ListX([c, c])}));
+        continue;
+      }
+
+      final bg = i == entries.length - 1 ? foldedSolidUnderlay : null;
+      if (uppers.isNotEmpty && overlayArgb == null) {
+        if (_compensateLinearGradientStack(n, bottomLayer: entry.layer, bottomSolidArgb: bg, upperLayers: uppers)
+            case final g?) {
+          bottomUp.add(g);
+          continue;
+        }
+        final summary = _gradientAlphaSummary(n, entry.layer);
+        int? entryUniform = summary.uniformArgb;
+        if (entryUniform != null && bg != null && (bg >>> 24) > 0) {
+          entryUniform = _srcOverArgb(entryUniform, bg);
+        }
+        if (entryUniform != null && uppers.length == 1) {
+          final g = emitGradLayer(uppers.single, solidBottomArgb: entryUniform);
+          if (g != null) {
+            bottomUp.add(g);
+            continue;
+          }
+        }
+        final g = emitGradLayer(entry.layer, underlayArgb: bg);
+        if (g != null) bottomUp.add(g);
+        if (summary.allOpaque || (bg != null && (bg >>> 24) == 0xFF)) {
+          for (var j = uppers.length - 1; j >= 0; j--) {
+            final ug = emitGradLayer(uppers[j]);
+            if (ug != null) bottomUp.add(ug);
+          }
+        }
+        continue;
+      }
+
+      final g = emitGradLayer(entry.layer, underlayArgb: bg, overlayArgb: overlayArgb);
+      if (g != null) bottomUp.add(g);
+    }
+    return bottomUp;
+  }
+
+  /// Whether [n]'s entire content body can safely be wrapped in a single
+  /// whole-box `ShaderMask(BlendMode.srcIn)`: true only when [n] declares a
+  /// single-layer `background-clip: text` gradient, contains transparent-fill
+  /// text, and has zero child boxes/backgrounds/text-clips, replaced elements,
+  /// color emoji runs, or non-transparent text runs that a whole-box
+  /// `ShaderMask` would erroneously tint.
+  bool _canWholeBoxTextClip(Node n) {
+    final layers = _textClipLayers(n, includeUpper: false);
+    if (layers == null || _hasPartialUpperLayers(layers) || _textClipGradients(n, layers).length != 1) return false;
+    if (_display(n) == 'inline') return false;
+    var hasTransparentText = false;
+
+    bool checkSubtree(Node cur, {required bool isRoot}) {
+      if (!isRoot) {
+        if (_display(cur) == 'none') return true;
+        if (cur.control != null ||
+            const {'img', 'svg', 'canvas', 'video', 'hr', 'input', 'select', 'textarea', 'meter', 'progress'}
+                .contains(cur.tag)) {
+          return false;
+        }
+        // Any visible background-color or nested text-clip on a descendant
+        // (including its own solid `background-clip: text`!) must NOT be
+        // overwritten by an ancestor's whole-box ShaderMask.
+        if ((_paintColorArgb(cur, cur['background-color']) ?? 0) >>> 24 != 0) {
+          return false;
+        }
+        if (_textClipLayers(cur) != null) return false;
+        final bgImg = cur['background-image'];
+        if (bgImg != null && bgImg != 'none') return false;
+        if (!_border(cur).isZero) return false;
+        if (_drawsShadow(cur['box-shadow'], inset: false) || _drawsShadow(cur['box-shadow'], inset: true)) {
+          return false;
+        }
+        final outStyle = cur['outline-style'];
+        if (outStyle != null && outStyle != 'none' && outStyle != 'hidden' && outStyle != 'auto') return false;
+      }
+      var hasDirectText = false;
+      for (final kid in cur.kids) {
+        if (kid is Run) {
+          if (_Text._emoji.hasMatch(kid.text)) return false;
+          if (kid.text.trim().isNotEmpty) hasDirectText = true;
+        } else if (kid is Node) {
+          if (!checkSubtree(kid, isRoot: false)) return false;
+        }
+      }
+      if (hasDirectText) {
+        final argb = _effectiveTextFillArgb(cur.text ?? _inheritedText(cur), node: cur);
+        if (argb == null || (argb >>> 24) != 0) return false;
+        hasTransparentText = true;
+      }
+      return true;
+    }
+
+    final rootFill = _effectiveTextFillArgb(n.text ?? _inheritedText(n), node: n);
+    final rootTransparent = rootFill != null && (rootFill >>> 24) == 0;
+    return checkSubtree(n, isRoot: true) && (hasTransparentText || rootTransparent);
+  }
+
+  /// Nearest ancestor (or self) declaring visible supported `background-clip: text`
+  /// layers, and whether that ancestor applies a whole-box `ShaderMask`.
+  ({Node owner, List<String> layers, bool wholeBox})? _nearestTextClip(Node? node) {
+    for (Node? cur = node; cur != null; cur = cur.parent) {
+      if (_textClipLayers(cur) case final layers?) {
+        return (owner: cur, layers: layers, wholeBox: _canWholeBoxTextClip(cur));
+      }
+      // An opaque intermediate box background (solid color or opaque full-box
+      // gradient) paints over ancestor backgrounds.
+      if (_hasOpaqueBoxBackground(cur)) {
+        return null;
+      }
+    }
+    return null;
+  }
+
+  /// `background-clip: text` (css-backgrounds-4 4.2.1): a layer cut to the
+  /// box's text, painted under it. Where every painted descendant is
+  /// transparent-fill text ([_canWholeBoxTextClip]), wrap [body] in a single
+  /// `ClipRect(ShaderMask(srcIn))`. Where opaque child spans, nested
+  /// text-clips, multi-layer translucent stacks, or opaque child boxes coexist
+  /// with transparent text, leave [body] unmasked here so opaque descendants
+  /// keep their real colors while `_buildPlainText` / `_inlineFlow` masks only
+  /// the transparent text runs.
+  X? _textClip(Node n, X? body) {
+    if (body == null) return body;
+    final splitUpper = _hasUpperBoxOverWholeBoxText(n);
+    final layers = _textClipLayers(n, includeUpper: !splitUpper);
+    if (layers == null) {
+      final v = n['background-image'];
+      if (v != null && v != 'none') {
+        final imgLayers = splitCommas(v).map((s) => s.trim()).toList();
+        final clips = splitCommas(n['background-clip'] ?? 'border-box').map((s) => s.trim().toLowerCase()).toList();
+        final sizes = splitCommas(n['background-size'] ?? 'auto').map((s) => s.trim().toLowerCase()).toList();
+        final i = [
+          for (var i = 0; i < imgLayers.length; i++) i,
+        ].firstWhere(
+          (i) =>
+              imgLayers[i] != 'none' &&
+              !_zeroSize(sizes.isEmpty ? 'auto' : sizes[i % sizes.length]) &&
+              clips[i % clips.length] == 'text' &&
+              !_isSupportedGradientLayer(imgLayers[i]),
+          orElse: () => -1,
+        );
+        if (i >= 0) {
+          final fill = _effectiveTextFillArgb(n.text ?? _inheritedText(n), node: n);
+          if (fill != null && (fill >>> 24) != 0xFF) {
+            stats.gap('background-clip: text of ${imgLayers[i].split('(').first}');
+          }
+        }
+      }
       return body;
     }
+    final fill = _effectiveTextFillArgb(n.text ?? _inheritedText(n), node: n);
+    if (fill != null && (fill >>> 24) != 0 && (fill >>> 24) != 0xFF) {
+      stats.gap('background-clip: text under a fill not clear');
+    }
+    final grads = _textClipGradients(n, layers);
+    if (grads.isEmpty) {
+      if (fill != null && (fill >>> 24) != 0xFF) {
+        stats.gap('background-clip: text of ${layers.first.split('(').first}');
+      }
+      return body;
+    }
+    if (!_canWholeBoxTextClip(n)) return body;
     final glyphs = Call(
       'ShaderMask',
       named: {
         'blendMode': const Lit('BlendMode.srcIn'),
-        'shaderCallback': Fn('rect', Then(g, '.createShader(rect)')),
+        'shaderCallback': Fn('rect', Then(grads.single, '.createShader(rect)')),
         'child': body,
       },
       ctorConst: false,
@@ -205,6 +1450,50 @@ extension _Backgrounds on Emitter {
   /// does (3.8). Null where the tile is the box: a gradient has no size of
   /// its own, so `auto`, `cover` and `contain` are the positioning area,
   /// which a [BoxDecoration] gradient covers already.
+  ({Edges originInset, Edges clipEdges, bool needClip, bool spacedClipMismatch}) _clipOriginInfo(
+    Node n, {
+    required String repeat,
+    required String origin,
+    required String clip,
+  }) {
+    final bor = _border(n);
+    final pad = _padding(n);
+    final o = origin.toLowerCase();
+    final c = clip.toLowerCase();
+    final originInset = switch (o) {
+      'border-box' => Edges.zero,
+      'content-box' => bor + pad,
+      _ => bor,
+    };
+    final clipEdges = switch (c) {
+      'border-box' => Edges.zero,
+      'content-box' => bor + pad,
+      'padding-box' => bor,
+      _ => Edges.zero,
+    };
+    final needClip = (c == 'padding-box' || c == 'content-box') && !clipEdges.isZero;
+    final reps = splitSpaces(repeat.toLowerCase());
+    final (rx, ry) = switch (reps) {
+      ['repeat-x'] => ('repeat', 'no-repeat'),
+      ['repeat-y'] => ('no-repeat', 'repeat'),
+      [final one] => (one, one),
+      [final a, final b, ...] => (a, b),
+      _ => ('repeat', 'repeat'),
+    };
+    final clipDiffers =
+        clipEdges.l != originInset.l ||
+        clipEdges.t != originInset.t ||
+        clipEdges.r != originInset.r ||
+        clipEdges.b != originInset.b;
+    final spacedClipMismatch = needClip && (rx == 'space' || ry == 'space') && clipDiffers;
+    return (
+      originInset: originInset,
+      clipEdges: clipEdges,
+      needClip: needClip,
+      spacedClipMismatch: spacedClipMismatch,
+    );
+  }
+
   /// `background-size: 100% 1px; background-repeat: no-repeat` is a
   /// hairline along the top of a card, not the whole card in its colours.
   Map<String, X?>? _band(
@@ -215,20 +1504,26 @@ extension _Backgrounds on Emitter {
     required String repeat,
     required String origin,
     required String clip,
+    Edges? frameClip,
+    bool omitBorderRadius = false,
   }) {
     var sizes = splitSpaces(size);
     bool fills(String s) => s == 'auto' || s == 'cover' || s == 'contain';
-    final bor = _border(n);
-    final inset = switch (origin) {
-      'border-box' => Edges.zero,
-      'content-box' => bor + _padding(n),
-      _ => bor,
-    };
+    final info = _clipOriginInfo(n, repeat: repeat, origin: origin, clip: clip);
+    final originInset = info.originInset;
+    final clipEdges = info.clipEdges;
+    final needClip = info.needClip;
+    final spacedClipMismatch = info.spacedClipMismatch;
     if (sizes.every(fills)) {
       // A gradient fills the positioning area. Where that area is smaller
-      // than the painting area, the adjacent tile shows under a clear
-      // border. A shader clamped to the border box cannot paint that strip.
-      if (inset.isZero) return null;
+      // than the painting area, clipped to a smaller box (e.g. `background-clip:
+      // content-box`), or displaced by a non-zero px background-position
+      // (e.g. `background-size: contain; background-position: 100px 0`), a
+      // full-box BoxDecoration shader cannot represent the offset/clipped tile.
+      final pxCheck = _tilePlace(x, 'left', 'right');
+      final pyCheck = _tilePlace(y, 'top', 'bottom');
+      final shifted = (pxCheck != null && pxCheck.$2 != 0) || (pyCheck != null && pyCheck.$2 != 0);
+      if (originInset.isZero && !needClip && !shifted) return null;
       sizes = ['auto'];
     }
     // One value: the height is `auto`, which for a gradient is the area's.
@@ -258,30 +1553,83 @@ extension _Backgrounds on Emitter {
       _ => ('repeat', 'repeat'),
     };
     if (rx == 'round' || ry == 'round') stats.gap('background-repeat: round on a gradient');
+    var (wPx, wShare) = w;
+    var (hPx, hShare) = h;
+    var (xFrac, dxVal) = px;
+    var (yFrac, dyVal) = py;
+    var bandInset = originInset;
     var clipInset = false;
-    switch (clip) {
-      case 'border-box':
-        break;
-      case 'padding-box' when origin == 'padding-box' || bor.isZero:
-        clipInset = !bor.isZero;
-      case 'content-box' when origin == 'content-box':
-        clipInset = !inset.isZero;
-      default:
+    X? bandRadius;
+    if (frameClip != null) {
+      // InlineFrameSpan already insets the painted frame box to `frameClip`,
+      // so expressing `originInset` relative to `frameClip` gives the exact
+      // positioning area (including negative edges when origin is larger than
+      // clip) while the frame box and GradientBand clip to `frameClip`.
+      bandInset = Edges(
+        originInset.l - frameClip.l,
+        originInset.t - frameClip.t,
+        originInset.r - frameClip.r,
+        originInset.b - frameClip.b,
+      );
+      clipInset = false;
+      bandRadius = omitBorderRadius ? null : _innerRadius(n, frameClip);
+    } else if (spacedClipMismatch) {
+      // Keep `bandInset = originInset` and `clipInset = false` so
+      // `GradientBand.copies` distributes spaced tiles across `originInset`;
+      // the caller clips the painted band independently to `clipEdges`.
+      bandInset = originInset;
+      clipInset = false;
+      bandRadius = omitBorderRadius ? null : _radius(n).$1;
+    } else if (needClip) {
+      clipInset = true;
+      bandInset = clipEdges;
+      final dL = clipEdges.l - originInset.l;
+      final dR = clipEdges.r - originInset.r;
+      final dH = dL + dR;
+      final dT = clipEdges.t - originInset.t;
+      final dB = clipEdges.b - originInset.b;
+      final dV = dT + dB;
+      if (dL != 0 || dR != 0 || dT != 0 || dB != 0) {
+        if (dH != 0) {
+          if (wPx == null && wShare == null) {
+            wShare = 1.0;
+            wPx = dH;
+          } else if (wShare != null) {
+            final nextW = (wPx ?? 0.0) + wShare * dH;
+            wPx = nextW.abs() < 1e-6 ? null : nextW;
+          }
+        }
+        if (dV != 0) {
+          if (hPx == null && hShare == null) {
+            hShare = 1.0;
+            hPx = dV;
+          } else if (hShare != null) {
+            final nextH = (hPx ?? 0.0) + hShare * dV;
+            hPx = nextH.abs() < 1e-6 ? null : nextH;
+          }
+        }
+        dxVal = dxVal + dH * xFrac - dL;
+        dyVal = dyVal + dV * yFrac - dT;
+      }
+      bandRadius = omitBorderRadius ? null : _radius(n).$1;
+    } else {
+      if (clip != 'border-box' && clip != 'padding-box' && clip != 'content-box') {
         stats.gap('background-clip: $clip over background-origin: $origin');
+      }
+      bandRadius = omitBorderRadius ? null : _radius(n).$1;
     }
-    final (radius, _) = _radius(n);
     X? b(bool v) => v ? const Lit('true') : null;
     return {
-      'width': w.$1 == null ? null : nx(w.$1!),
-      'height': h.$1 == null ? null : nx(h.$1!),
-      'widthFactor': w.$2 == null ? null : nx(w.$2!),
-      'heightFactor': h.$2 == null ? null : nx(h.$2!),
-      'x': nx(px.$1),
-      'y': nx(py.$1),
-      'dx': nx(px.$2),
-      'dy': nx(py.$2),
-      'inset': inset.isZero ? null : _insets(inset),
-      'borderRadius': radius,
+      'width': wPx == null ? null : nx(_round6(wPx)),
+      'height': hPx == null ? null : nx(_round6(hPx)),
+      'widthFactor': wShare == null ? null : nx(_round6(wShare)),
+      'heightFactor': hShare == null ? null : nx(_round6(hShare)),
+      'x': nx(_round6(xFrac)),
+      'y': nx(_round6(yFrac)),
+      'dx': nx(_round6(dxVal)),
+      'dy': nx(_round6(dyVal)),
+      'inset': bandInset.isZero ? null : _insets(bandInset),
+      'borderRadius': bandRadius,
       'repeatX': b(rx == 'repeat' || rx == 'round'),
       'repeatY': b(ry == 'repeat' || ry == 'round'),
       'spaceX': b(rx == 'space'),
@@ -676,7 +2024,7 @@ extension _Backgrounds on Emitter {
   /// line is begin to end in the box's own units, which is the same line
   /// where the box's size is known (and a right angle on any box), and the
   /// one for a square box elsewhere.
-  X? _linearGradient(Node n, String v, {bool tile = false}) {
+  X? _linearGradient(Node n, String v, {bool tile = false, int? underlayArgb, int? overlayArgb, int? solidBottomArgb}) {
     final repeating = v.startsWith('repeating-');
     final args = splitCommas(v.substring(v.indexOf('(') + 1, v.length - 1)).map((s) => s.trim()).toList();
     if (args.isEmpty) return null;
@@ -754,7 +2102,14 @@ extension _Backgrounds on Emitter {
     }
     if (colors.length < 2) return null;
     final clear = _premultiplied(
-      _inSpace([for (final (i, p) in _fillStopsAt(given).indexed) (colors[i], p)], method),
+      _compensateStops(
+        _compositeStopsOverBg(
+          _inSpace([for (final (i, p) in _fillStopsAt(given).indexed) (colors[i], p)], method),
+          underlayArgb,
+        ),
+        overlayArgb: overlayArgb,
+        solidBottomArgb: solidBottomArgb,
+      ),
       polar: _polar(method),
     );
     colors
@@ -854,7 +2209,7 @@ extension _Backgrounds on Emitter {
   /// `radial-gradient()` (css-images-3 3.2) as a [RadialGradient] css_box's
   /// [GradientOval] maps onto the ending shape the box says, at paint time;
   /// stops in px through [LengthStopsRadialGradient].
-  X? _radialGradient(Node n, String v, {bool tile = false}) {
+  X? _radialGradient(Node n, String v, {bool tile = false, int? underlayArgb, int? overlayArgb, int? solidBottomArgb}) {
     final repeating = v.startsWith('repeating-');
     if (repeating) stats.gap('repeating-radial-gradient');
     final args = splitCommas(v.substring(v.indexOf('(') + 1, v.length - 1)).map((s) => s.trim()).toList();
@@ -941,7 +2296,14 @@ extension _Backgrounds on Emitter {
     }
     if (colors.length < 2) return null;
     final clear = _premultiplied(
-      _inSpace([for (final (i, p) in _fillStops(shares).indexed) (colors[i], (p, lengths[i]))], method),
+      _compensateStops(
+        _compositeStopsOverBg(
+          _inSpace([for (final (i, p) in _fillStops(shares).indexed) (colors[i], (p, lengths[i]))], method),
+          underlayArgb,
+        ),
+        overlayArgb: overlayArgb,
+        solidBottomArgb: solidBottomArgb,
+      ),
       polar: _polar(method),
     );
     colors
@@ -998,7 +2360,7 @@ extension _Backgrounds on Emitter {
   /// CSS starts at 12 o'clock (`0deg`) clockwise whereas Flutter's
   /// [SweepGradient] starts at 3 o'clock (`0 rad`), so `from <angle>` maps to
   /// `GradientRotation(fromRad - pi / 2)`.
-  X? _conicGradient(Node n, String v) {
+  X? _conicGradient(Node n, String v, {int? underlayArgb, int? overlayArgb, int? solidBottomArgb}) {
     final repeating = v.startsWith('repeating-');
     if (repeating) stats.gap('repeating-conic-gradient');
     final args = splitCommas(v.substring(v.indexOf('(') + 1, v.length - 1)).map((s) => s.trim()).toList();
@@ -1076,7 +2438,14 @@ extension _Backgrounds on Emitter {
     }
     if (colors.length < 2) return null;
     final clear = _premultiplied(
-      _inSpace([for (final (i, p) in _fillStops(shares).indexed) (colors[i], (p, 0.0))], method),
+      _compensateStops(
+        _compositeStopsOverBg(
+          _inSpace([for (final (i, p) in _fillStops(shares).indexed) (colors[i], (p, 0.0))], method),
+          underlayArgb,
+        ),
+        overlayArgb: overlayArgb,
+        solidBottomArgb: solidBottomArgb,
+      ),
       polar: _polar(method),
     );
     final pos = [for (final s in clear) s.$2.$1];
@@ -1171,6 +2540,84 @@ bool _polar(String? space) => space != null && RegExp(r'\bin\s+(hsl|hwb|lch|oklc
 double _sin(double r) => math.sin(r);
 
 double _cos(double r) => math.cos(r);
+
+/// Porter-Duff `srcOver` of [fg] over [bg] in sRGB ARGB.
+int _srcOverArgb(int fg, int bg) {
+  final fa = ((fg >>> 24) & 0xFF) / 255.0;
+  if (fa >= 1.0) return fg;
+  final ba = ((bg >>> 24) & 0xFF) / 255.0;
+  if (ba <= 0.0) return fg;
+  if (fa <= 0.0) return bg;
+  final invFa = 1.0 - fa;
+  final outA = fa + ba * invFa;
+  if (outA <= 0.0) return 0;
+  int ch(int shift) {
+    final fc = ((fg >>> shift) & 0xFF) / 255.0;
+    final bc = ((bg >>> shift) & 0xFF) / 255.0;
+    return (((fc * fa + bc * ba * invFa) / outA) * 255.0).round().clamp(0, 255);
+  }
+
+  return ((outA * 255.0).round().clamp(0, 255) << 24) | (ch(16) << 16) | (ch(8) << 8) | ch(0);
+}
+
+String _argbToCssRgba(int c) {
+  final a = ((c >>> 24) & 0xFF) / 255.0;
+  final r = (c >>> 16) & 0xFF;
+  final g = (c >>> 8) & 0xFF;
+  final b = c & 0xFF;
+  return a >= 1.0 ? 'rgb($r, $g, $b)' : 'rgba($r, $g, $b, ${a.toStringAsFixed(4)})';
+}
+
+/// Composites each gradient stop over [bgArgb] when `background-color` is
+/// clipped into the same `background-clip: text` foreground layer.
+List<(String, P)> _compositeStopsOverBg<P>(List<(String, P)> stops, int? bgArgb) {
+  if (bgArgb == null || (bgArgb >>> 24) == 0) return stops;
+  return [
+    for (final (c, p) in stops)
+      if (cssColor(c) case final fg?) (_argbToCssRgba(_srcOverArgb(fg, bgArgb)), p) else (c, p),
+  ];
+}
+
+/// Exact Porter-Duff compensation when a full-box translucent upper layer
+/// [upperArgb] is already painted behind the glyphs on `DecoratedBox` /
+/// `InlineBox` / `InlineFrameSpan`. Painting the returned ARGB with `srcOver`
+/// inside glyphs yields exact CSS `upper srcOver (bottom srcOver backdrop)`
+/// for every backdrop color, transparent canvas, and anti-aliased glyph edge:
+///   alpha = bottom.alpha
+///   rgb   = upper.alpha * upper.rgb + (1 - upper.alpha) * bottom.rgb
+int _compensateUpperOverlayArgb(int bottomArgb, int upperArgb) {
+  final ba = (bottomArgb >>> 24) & 0xFF;
+  if (ba == 0) return 0;
+  final uaf = ((upperArgb >>> 24) & 0xFF) / 255.0;
+  if (uaf <= 0.0) return bottomArgb;
+  final invUa = 1.0 - uaf;
+  int ch(int shift) {
+    final uc = (upperArgb >>> shift) & 0xFF;
+    final bc = (bottomArgb >>> shift) & 0xFF;
+    return (uaf * uc + invUa * bc).round().clamp(0, 255);
+  }
+
+  return (ba << 24) | (ch(16) << 16) | (ch(8) << 8) | ch(0);
+}
+
+/// Applies [_compensateUpperOverlayArgb] to gradient stops under a uniform
+/// upper box layer [overlayArgb], or to stops of an upper gradient over a solid
+/// text-clipped color [solidBottomArgb].
+List<(String, P)> _compensateStops<P>(List<(String, P)> stops, {int? overlayArgb, int? solidBottomArgb}) {
+  if (overlayArgb != null && (overlayArgb >>> 24) > 0) {
+    return [
+      for (final (c, p) in stops)
+        if (cssColor(c) case final b?) (_argbToCssRgba(_compensateUpperOverlayArgb(b, overlayArgb)), p) else (c, p),
+    ];
+  }
+  if (solidBottomArgb != null && (solidBottomArgb >>> 24) > 0) {
+    return [
+      for (final (c, p) in stops)
+        if (cssColor(c) case final u?) (_argbToCssRgba(_compensateUpperOverlayArgb(solidBottomArgb, u)), p) else (c, p),
+    ];
+  }
+  return stops;
+}
 
 /// Stops as CSS blends them, premultiplied (css-images-3 3.5.2): toward a
 /// clear stop a colour keeps its hue and only fades. Flutter blends the
