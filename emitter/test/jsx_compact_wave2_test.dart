@@ -1946,5 +1946,119 @@ void main() {
       expect(code, isNot(contains('children: (alt ?')));
       expect(code, isNot(contains('children: (data.alt ?')));
     });
+
+    test('paletteColorCall never merges CSS var key across states, width bands, or repeats', () {
+      // Regression for live Alpha crash:
+      //   type 'Sel' is not a subtype of type 'Lit' in type cast at Call.renderTyped (code.dart:1018)
+      // when dual-scheme themed CSS vars (--surface vs --accent) differ across interactive states
+      // (_unite), responsive width bands (_merge), or repeated sibling items.
+      Map<String, dynamic> pill(int i, {required bool active}) => {
+        'tag': 'button',
+        'id': 'pill_$i',
+        'component': {'name': 'FilterPill', 'props': {'active': active}},
+        'style': {
+          'display': 'flex',
+          'padding-top': '8px',
+          'padding-bottom': '8px',
+          'padding-left': '14px',
+          'padding-right': '14px',
+          'border-top-left-radius': '999px',
+          'border-top-right-radius': '999px',
+          'border-bottom-right-radius': '999px',
+          'border-bottom-left-radius': '999px',
+          'background-color': active ? 'rgb(180, 83, 9)' : 'rgb(245, 240, 235)',
+        },
+        'text': {
+          'font-size': '13px',
+          'font-weight': '600',
+          'color': active ? 'rgb(255, 255, 255)' : 'rgb(30, 27, 24)',
+        },
+        'states': {
+          'scheme:dark': {
+            'style': {
+              'background-color': active ? 'rgb(245, 158, 11)' : 'rgb(41, 37, 36)',
+            },
+            'text': {
+              'color': active ? 'rgb(20, 18, 16)' : 'rgb(245, 240, 235)',
+            },
+          },
+          'pill_$i:hover': {
+            'style': {
+              'background-color': active ? 'rgb(245, 240, 235)' : 'rgb(180, 83, 9)',
+            },
+          },
+          'scheme:dark+pill_$i:hover': {
+            'style': {
+              'background-color': active ? 'rgb(41, 37, 36)' : 'rgb(245, 158, 11)',
+            },
+          },
+        },
+        'ranges': [
+          {
+            'min': 768,
+            'max': null,
+            'style': {
+              'background-color': active ? 'rgb(245, 240, 235)' : 'rgb(180, 83, 9)',
+            },
+            'states': {
+              'scheme:dark': {
+                'style': {
+                  'background-color': active ? 'rgb(41, 37, 36)' : 'rgb(245, 158, 11)',
+                },
+              },
+            },
+          },
+        ],
+        'children': [
+          {'text': 'Tab $i'},
+        ],
+      };
+
+      final pageJson = <String, dynamic>{
+        'format': 'h2f.page/2',
+        'viewport': {'width': 390, 'height': 844},
+        'tokens': {
+          '--surface': 'rgb(245, 240, 235)',
+          '--accent': 'rgb(180, 83, 9)',
+          '--ink': 'rgb(30, 27, 24)',
+          '--on-accent': 'rgb(255, 255, 255)',
+        },
+        'darkTokens': {
+          '--surface': 'rgb(41, 37, 36)',
+          '--accent': 'rgb(245, 158, 11)',
+          '--ink': 'rgb(245, 240, 235)',
+          '--on-accent': 'rgb(20, 18, 16)',
+        },
+        'stateIndex': {
+          for (var i = 0; i < 4; i++) 'pill_$i:hover': ['pill_$i'],
+          for (var i = 0; i < 4; i++) 'scheme:dark+pill_$i:hover': ['pill_$i'],
+        },
+        'root': {
+          'tag': 'div',
+          'id': 'root',
+          'style': {'display': 'flex', 'flex-direction': 'row', 'column-gap': '8px', 'width': '390px'},
+          'children': [
+            pill(0, active: true),
+            pill(1, active: false),
+            pill(2, active: false),
+            pill(3, active: false),
+          ],
+        },
+      };
+      final page = Page.fromJson(pageJson, id: 'palette_merge_screen');
+      final tmp = Directory.systemTemp.createTempSync('h2f_palette_merge_');
+      try {
+        emitPages(
+          [page],
+          tmp.path,
+          const Options(plain: true, states: true, splitStyles: true, foldRepeats: true, sourceShapeOnly: true),
+        );
+        final outDart = File('${tmp.path}/palette_merge_screen.dart').readAsStringSync();
+        expect(outDart, isNotEmpty);
+        expect(outDart, isNot(contains('__paletteColor')));
+      } finally {
+        if (tmp.existsSync()) tmp.deleteSync(recursive: true);
+      }
+    });
   });
 }

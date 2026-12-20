@@ -1473,7 +1473,7 @@ class CrossScreenFactorer {
           inDynamicStyle = prevDyn;
           sig.write(')');
         case Call c when c.name == paletteColorCall:
-          if (exParam != null) {
+          if (exParam != null || c.pos.length < 3 || c.pos[0] is! Lit) {
             ok = false;
             return;
           }
@@ -2016,8 +2016,9 @@ class CrossScreenFactorer {
       switch (x) {
         case Call c when c.name == paletteColorCall:
           final idx = palIdx++;
-          final cssVar = (c.pos[0] as Lit).code;
+          final cssVar = c.pos.length >= 3 && c.pos[0] is Lit ? (c.pos[0] as Lit).code : null;
           final keyShared =
+              cssVar != null &&
               idx < firstKeys.length &&
               group.every((m) => idx < m.paletteKeys.length && m.paletteKeys[idx] == cssVar) &&
               sharedVars != null &&
@@ -2447,9 +2448,9 @@ class CrossScreenFactorer {
             out = _RepeatLoops._compactDigest('Sel($fk?${rec(s.on)}:${rec(s.off)})');
           }
         case Call c when c.name == paletteColorCall:
-          final cssVar = (c.pos[0] as Lit).code;
+          final cssVar = c.pos.length >= 3 && c.pos[0] is Lit ? (c.pos[0] as Lit).code : null;
           final usesSub = activeSubst != null && (touches(c.pos[1], activeSubst) || touches(c.pos[2], activeSubst));
-          if (sharedCtx && !usesSub && sharedVars != null && sharedVars!.themedColors.containsKey(cssVar)) {
+          if (cssVar != null && sharedCtx && !usesSub && sharedVars != null && sharedVars!.themedColors.containsKey(cssVar)) {
             final sh = sharedVars!.themedColors[cssVar]!;
             out = _RepeatLoops._compactDigest(
               'C($darkScheme|${_argbColorOracleKey(sh.light)},${_argbColorOracleKey(sh.dark)}|)',

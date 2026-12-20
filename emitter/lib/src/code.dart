@@ -1014,10 +1014,11 @@ class Call extends X {
     if (name.isEmpty && pos.length == 1 && named.isEmpty) {
       return '(${pos.single.render(inConst)})';
     }
-    if (name == paletteColorCall) {
-      final cssVar = (pos[0] as Lit).code;
+    if (name == paletteColorCall && pos.length >= 3) {
+      final cssVar = pos[0] is Lit ? (pos[0] as Lit).code : null;
       final sv = ScreenVars.active;
-      if (sv != null &&
+      if (cssVar != null &&
+          sv != null &&
           sv.themedColors.containsKey(cssVar) &&
           !_hasActiveSubst(pos[1]) &&
           !_hasActiveSubst(pos[2])) {
