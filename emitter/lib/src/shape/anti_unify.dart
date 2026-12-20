@@ -115,7 +115,10 @@ bool _isUiWidgetCall(Call c) {
   final isTypeName =
       (ch0 >= 65 && ch0 <= 90) ||
       (ch0 == 95 && base.length > 1 && base.codeUnitAt(1) >= 65 && base.codeUnitAt(1) <= 90);
-  return isTypeName && !_nonWidgetCalls.contains(base) && !_extractedRootParentDataWidgets.contains(c.name);
+  return isTypeName &&
+      !_nonWidgetCalls.contains(base) &&
+      !RegExp(r'^_Sk\d*$').hasMatch(base) &&
+      !_extractedRootParentDataWidgets.contains(c.name);
 }
 
 /// Counts real UI widgets in [x] (excluding value/style constructors like

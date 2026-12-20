@@ -16,13 +16,7 @@ import 'package:analyzer/dart/ast/visitor.dart';
 /// If [code] fails to parse as an expression, falls back to parsing it as a
 /// collection element (`[...]`). Returns [code] unchanged when [oldId] does not
 /// appear or produces no free-reference edits.
-String renameDartExpression(
-  String code,
-  String oldId,
-  String newId, {
-  bool preserveEmitterRefs = false,
-  bool preserveSdkContextCalls = false,
-}) {
+String renameDartExpression(String code, String oldId, String newId) {
   if (oldId.isEmpty || oldId == newId || !code.contains(oldId)) return code;
   final fnName = oldId == '__h2f_expr__' ? '__h2f_expr2__' : '__h2f_expr__';
   final exprPrefix = 'Object? $fnName() => (\n';
@@ -37,8 +31,6 @@ String renameDartExpression(
       endOffset: exprPrefix.length + code.length,
       oldId: oldId,
       newId: newId,
-      preserveEmitterRefs: preserveEmitterRefs,
-      preserveSdkContextCalls: preserveSdkContextCalls,
     );
   }
   final elemPrefix = 'Object? $fnName() => [\n';
@@ -53,8 +45,6 @@ String renameDartExpression(
       endOffset: elemPrefix.length + code.length,
       oldId: oldId,
       newId: newId,
-      preserveEmitterRefs: preserveEmitterRefs,
-      preserveSdkContextCalls: preserveSdkContextCalls,
     );
   }
   // Best-effort even on partial syntax using the expression parse tree.
@@ -65,8 +55,6 @@ String renameDartExpression(
     endOffset: exprPrefix.length + code.length,
     oldId: oldId,
     newId: newId,
-    preserveEmitterRefs: preserveEmitterRefs,
-    preserveSdkContextCalls: preserveSdkContextCalls,
   );
 }
 
@@ -93,6 +81,34 @@ bool dartExprRefsIdentifier(String code, String name) {
         newId: name,
         baseOffset: prefix.length,
         endOffset: prefix.length + code.length,
+      );
+      parsed.unit.accept(collector);
+      return collector.edits.isNotEmpty;
+    }
+  }
+  return true;
+}
+
+/// Returns whether Dart snippet [code] (unit, expression, or statements) has an
+/// unshadowed `context.<prop>` property read for any name in [props] (ignoring
+/// accesses where a local declaration such as `for (var context = 0; ...)`
+/// shadows `BuildContext context`).
+bool dartCodeRefsUnshadowedContextProp(String code, Set<String> props) {
+  if (props.isEmpty || !code.contains('context')) return false;
+  if (!props.any((p) => code.contains('.$p'))) return false;
+  for (final (prefix, suffix) in const [
+    ('', ''),
+    ('Object? __h2f_ctx__() => (\n', '\n);'),
+    ('void __h2f_ctx__() {\n', '\n}'),
+  ]) {
+    final parsed = parseString(content: '$prefix$code$suffix', throwIfDiagnostics: false);
+    if (parsed.errors.isEmpty) {
+      final collector = _FreeVarRenamer(
+        oldId: 'context',
+        newId: 'context',
+        baseOffset: prefix.length,
+        endOffset: prefix.length + code.length,
+        onlyPropTargets: props,
       );
       parsed.unit.accept(collector);
       return collector.edits.isNotEmpty;
@@ -716,16 +732,12 @@ String _applyRenames({
   required int endOffset,
   required String oldId,
   required String newId,
-  bool preserveEmitterRefs = false,
-  bool preserveSdkContextCalls = false,
 }) {
   final visitor = _FreeVarRenamer(
     oldId: oldId,
     newId: newId,
     baseOffset: baseOffset,
     endOffset: endOffset,
-    preserveEmitterRefs: preserveEmitterRefs,
-    preserveSdkContextCalls: preserveSdkContextCalls,
   );
   unit.accept(visitor);
   final edits = visitor.edits;
@@ -792,120 +804,31 @@ final class _FreeVarRenamer extends RecursiveAstVisitor<void> {
     required this.newId,
     required this.baseOffset,
     required this.endOffset,
-    this.preserveEmitterRefs = false,
-    this.preserveSdkContextCalls = false,
+    this.onlyPropTargets,
   });
 
   final String oldId;
   final String newId;
   final int baseOffset;
   final int endOffset;
-  final bool preserveEmitterRefs;
-  final bool preserveSdkContextCalls;
+  final Set<String>? onlyPropTargets;
   final List<_TextEdit> edits = [];
 
-  static Expression? _unwrapParens(Expression? e) {
-    var cur = e;
-    while (cur is ParenthesizedExpression) {
-      cur = cur.expression;
-    }
-    return cur;
-  }
-
-  static bool _isPascalName(String s) => s.isNotEmpty && s.codeUnitAt(0) >= 65 && s.codeUnitAt(0) <= 90;
-
-  static bool _isSdkContextMethod(String m) {
-    if (m == 'of') return true;
-    if (m == 'indexOf' || m == 'lastIndexOf') return false;
-    return m.length >= 3 && m.endsWith('Of') && m.codeUnitAt(0) >= 97 && m.codeUnitAt(0) <= 122;
-  }
-
-  static bool _isPascalTypeTarget(Expression? raw) {
-    final e = _unwrapParens(raw);
-    return switch (e) {
-      SimpleIdentifier id => _isPascalName(id.name),
-      PrefixedIdentifier p => _isPascalName(p.identifier.name),
-      PropertyAccess p => !p.isCascaded && _isPascalName(p.propertyName.name),
-      _ => false,
-    };
-  }
-
-  static bool _isContextIdent(Expression? raw) {
-    final e = _unwrapParens(raw);
-    return e is SimpleIdentifier && e.name == 'context';
-  }
-
-  bool _isProtectedRef(SimpleIdentifier node) {
-    final protectSdk = preserveEmitterRefs || preserveSdkContextCalls;
-    if (!protectSdk) return false;
+  bool _matchesOnlyPropTargets(SimpleIdentifier node) {
+    final targets = onlyPropTargets;
+    if (targets == null) return true;
     AstNode inner = node;
     AstNode? p = node.parent;
     while (p is ParenthesizedExpression) {
       inner = p;
       p = p.parent;
     }
-
-    if (node.name == 'context') {
-      if (preserveEmitterRefs) {
-        if (p is PrefixedIdentifier && identical(p.prefix, inner)) {
-          final prop = p.identifier.name;
-          if (prop == 'isDark' || prop == 'w' || prop == 'h') return true;
-        }
-        if (p is PropertyAccess && !p.isCascaded && identical(p.target, inner)) {
-          final prop = p.propertyName.name;
-          if (prop == 'isDark' || prop == 'w' || prop == 'h') return true;
-        }
-        if (p is MethodInvocation && !p.isCascaded && identical(p.target, inner)) {
-          final m = p.methodName.name;
-          if (m == 'isOn' || m == 'stateOf' || m == 'state') return true;
-        }
-      }
-      if (p is ArgumentList && p.arguments.isNotEmpty && identical(p.arguments.first, inner)) {
-        final call = p.parent;
-        if (call is MethodInvocation &&
-            !call.isCascaded &&
-            _isSdkContextMethod(call.methodName.name) &&
-            _isPascalTypeTarget(call.target)) {
-          return true;
-        }
-      }
-      return false;
+    if (p is PrefixedIdentifier && identical(p.prefix, inner)) {
+      return targets.contains(p.identifier.name);
     }
-
-    // Protect Flutter SDK InheritedWidget receiver in `<PascalCase>.*Of(context)`
-    // (e.g. `MediaQuery.sizeOf(context)`, `(MediaQuery).sizeOf((context))`).
-    if (_isPascalName(node.name) &&
-        p is MethodInvocation &&
-        !p.isCascaded &&
-        identical(p.target, inner) &&
-        _isSdkContextMethod(p.methodName.name) &&
-        p.argumentList.arguments.isNotEmpty) {
-      final firstArg = p.argumentList.arguments.first;
-      if (firstArg is Expression && _isContextIdent(firstArg)) return true;
+    if (p is PropertyAccess && !p.isCascaded && identical(p.target, inner)) {
+      return targets.contains(p.propertyName.name);
     }
-
-    // Protect `WidgetState.<member>` passed to emitter-owned `context.isOn(...)`.
-    if (preserveEmitterRefs &&
-        node.name == 'WidgetState' &&
-        ((p is PrefixedIdentifier && identical(p.prefix, inner)) ||
-            (p is PropertyAccess && !p.isCascaded && identical(p.target, inner)))) {
-      AstNode? arg = p;
-      AstNode? ap = p!.parent;
-      while (ap is ParenthesizedExpression) {
-        arg = ap;
-        ap = ap.parent;
-      }
-      if (ap is ArgumentList && ap.arguments.any((a) => identical(a, arg))) {
-        final call = ap.parent;
-        if (call is MethodInvocation &&
-            !call.isCascaded &&
-            _isContextIdent(call.target) &&
-            (call.methodName.name == 'isOn' || call.methodName.name == 'stateOf' || call.methodName.name == 'state')) {
-          return true;
-        }
-      }
-    }
-
     return false;
   }
 
@@ -917,7 +840,7 @@ final class _FreeVarRenamer extends RecursiveAstVisitor<void> {
 
   @override
   void visitSimpleIdentifier(SimpleIdentifier node) {
-    if (node.name == oldId && !_isProtectedRef(node)) {
+    if (node.name == oldId && _matchesOnlyPropTargets(node)) {
       _record(node.offset, node.end, newId);
     }
   }
@@ -1052,7 +975,7 @@ final class _FreeVarRenamer extends RecursiveAstVisitor<void> {
       for (final p in params) {
         p.defaultClause?.accept(this);
       }
-      if (params.any((p) => p.name?.lexeme == oldId)) return;
+      if (onlyPropTargets == null && params.any((p) => p.name?.lexeme == oldId)) return;
     }
     node.body.accept(this);
   }

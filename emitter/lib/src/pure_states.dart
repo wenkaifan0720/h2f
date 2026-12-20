@@ -213,7 +213,7 @@ extension _PureStates on Emitter {
         c.name.contains('(')) {
       return false;
     }
-    if (_nonWrapWidgets.contains(c.name)) return false;
+    if (_nonWrapWidgets.contains(c.name) || RegExp(r'^_Sk\d*$').hasMatch(c.name)) return false;
     if (defNames.contains(c.name)) return true;
     // Standard Flutter / css_box widgets start with an uppercase identifier.
     if (c.name.isEmpty) return false;
@@ -734,6 +734,7 @@ extension _PureStates on Emitter {
             case ForX f:
               final b = f.countExpr != null ? f.binder : (f.count != null ? 'i' : f.binder);
               if (b.isNotEmpty) staticReserved.add(b);
+              if (f.indexBinder case final ib? when ib.isNotEmpty) staticReserved.add(ib);
               if (f.countExpr != null) scanCode(f.countExpr!);
               if (f.data != null) walk(f.data!);
               walk(f.body);
@@ -898,10 +899,11 @@ extension _PureStates on Emitter {
             case ForX f:
               final nd = f.data == null ? null : visit(f.data!);
               final curB = f.countExpr != null ? f.binder : (f.count != null ? 'i' : f.binder);
-              final nextCount = f.countExpr == null || curB == oldId
+              final shadows = curB == oldId || f.indexBinder == oldId;
+              final nextCount = f.countExpr == null || shadows
                   ? f.countExpr
                   : renameDartExpression(f.countExpr!, oldId, newId);
-              final nb = curB == oldId ? f.body : visit(f.body);
+              final nb = shadows ? f.body : visit(f.body);
               if (identical(nd, f.data) && nextCount == f.countExpr && identical(nb, f.body)) {
                 return memo[f] = f;
               }
@@ -909,7 +911,7 @@ extension _PureStates on Emitter {
                   ? ForX.indexed(f.binder, nextCount!, nb)
                   : f.count != null
                   ? ForX.repeat(f.count, nb)
-                  : ForX(f.binder, nd, nb);
+                  : ForX(f.binder, nd, nb, indexBinder: f.indexBinder);
             case RecordX r:
               var changed = false;
               final fields = [
@@ -998,6 +1000,14 @@ extension _PureStates on Emitter {
       };
       final initialLoopReserved = <String>{
         ...reservedLoopBinders,
+        _skClassName,
+        'MediaQuery',
+        'box',
+        'KeyedSubtree',
+        'TableRow',
+        'TableSlot',
+        'TableBox',
+        'TrackCell',
         for (final d in _defs) d.name,
       };
 
@@ -1192,9 +1202,13 @@ extension _PureStates on Emitter {
                     ? ForX.indexed(newB, renamedCount!, nb)
                     : f.count != null
                     ? ForX.indexed(newB, '${f.count}', nb)
-                    : ForX(newB, nd, nb);
+                    : ForX(newB, nd, nb, indexBinder: f.indexBinder);
               }
-              final nextActive = curB.isEmpty ? active : {...active, curB};
+              final nextActive = <String>{
+                ...active,
+                if (curB.isNotEmpty) curB,
+                if (f.indexBinder case final ib? when ib.isNotEmpty) ib,
+              };
               final nb = visit(f.body, nextActive);
               return identical(nd, f.data) && identical(nb, f.body) ? f : f.withParts(nd, nb);
             case RecordX r:

@@ -416,7 +416,7 @@ class Emitter {
 
   /// All top-level private and public identifiers reserved or already claimed
   /// within this screen library (`part` files share one library scope).
-  Set<String> _libraryReservedNames({_Def? excludeStateOf}) => <String>{
+  Set<String> _libraryReservedNames({_Def? excludeStateOf, bool excludeSk = false}) => <String>{
     ...options.reservedNames,
     screenClass,
     '_${screenClass}State',
@@ -434,7 +434,7 @@ class Emitter {
     screenVars.colorsClass,
     '_wordJoiner',
     '_unfocus',
-    '_Sk',
+    if (!excludeSk) _skClassName,
     '_KeyframeDriver',
     '_KeyframeDriverState',
     '_Interact',
@@ -514,9 +514,255 @@ class Emitter {
   /// Variant-invariant DOM pre-order index for every [Kid] in [page.root].
   Map<Kid, int>? _domOrder;
 
+  /// Collision-free private `ValueKey<Object>` subclass name for this screen
+  /// (`_Sk`, `_Sk2`, `_Sk3`, ...), chosen to never collide with host loop
+  /// variables, host slots/expressions, or screen definitions.
+  String _skClassName = '_Sk';
+
   /// Emitter-wide monotonic base-ID counter for collision-free private `_Sk`
   /// identity keys shared between `_mergeList` and `_keyDynamicStatefulBoundaries`.
   int _nextSkId = 0;
+
+  /// Picks a collision-free private key class name (`_Sk`, `_Sk2`, ...) that
+  /// does not collide with any host identifier in [pages], `_tree`, `_defs`, or
+  /// reserved screen names. Rewrites any already-emitted deferred key calls in
+  /// `_tree` when the chosen name changes.
+  void _pickSkClassName([Iterable<Page> pages = const []]) {
+    final used = <String>{..._libraryReservedNames(excludeSk: true)};
+    final wordRx = RegExp(r'\b[A-Za-z_]\w*\b');
+    void addWords(String? s) {
+      if (s == null || s.isEmpty) return;
+      for (final m in wordRx.allMatches(s)) {
+        used.add(m[0]!);
+      }
+    }
+
+    void scanParamValue(Object? v) {
+      switch (v) {
+        case {'ref': final String ref}:
+          addWords(ref);
+        case List values:
+          for (final item in values) {
+            scanParamValue(item);
+          }
+        default:
+          break;
+      }
+    }
+
+    for (final p in pages) {
+      for (final n in p.elements) {
+        if (n.slotLoop case final sl?) {
+          addWords(sl.varName);
+          addWords(stripDartStringsAndComments(sl.countExpr));
+        }
+        if (n.hostRepeat case final hr?) {
+          addWords(hr.itemVar);
+          addWords(hr.collection);
+          addWords(hr.countExpr == null ? null : stripDartStringsAndComments(hr.countExpr!));
+          addWords(hr.templateRef);
+        }
+        if (n.hostSlot case final hs?) {
+          addWords(hs.role);
+          addWords(hs.owner);
+          hs.params.values.forEach(scanParamValue);
+        }
+        if (n.slotExpr case final se?) {
+          addWords(stripDartStringsAndComments(se));
+        }
+      }
+    }
+
+    final seen = Set<X>.identity();
+    void scanX(X x) {
+      if (!seen.add(x)) return;
+      switch (x) {
+        case Lit l:
+          addWords(stripDartStringsAndComments(l.code));
+        case Param p:
+          addWords(p.name);
+        case Cond c:
+          addWords(stripDartStringsAndComments(c.test));
+          scanX(c.item);
+        case Named nm:
+          scanX(nm.inner);
+        case ForX f:
+          addWords(f.binder);
+          addWords(f.indexBinder);
+          if (f.countExpr case final ce?) addWords(stripDartStringsAndComments(ce));
+          if (f.data case final d?) scanX(d);
+          scanX(f.body);
+        case Fn f:
+          addWords(f.params);
+          scanX(f.body);
+        case Then t:
+          scanX(t.target);
+          addWords(stripDartStringsAndComments(t.suffix));
+        case Ref r:
+          scanX(r.call ?? r.body);
+        case Sel s:
+          scanX(s.flag);
+          scanX(s.on);
+          scanX(s.off);
+        case Call c:
+          if (c.hostCall || c.name != _skClassName) addWords(c.name);
+          for (final a in c.pos) {
+            scanX(a);
+          }
+          for (final v in c.named.values) {
+            scanX(v);
+          }
+        case MapX m:
+          for (final it in m.items) {
+            scanX(it);
+          }
+        case ListX l:
+          for (final it in l.items) {
+            scanX(it);
+          }
+        case Pick p:
+          for (final (_, v) in p.runs) {
+            scanX(v);
+          }
+        case RecordX r:
+          for (final (_, v) in r.fields) {
+            scanX(v);
+          }
+        default:
+          break;
+      }
+    }
+
+    if (_tree != null) scanX(_tree!);
+    for (final d in _defs) {
+      used.add(d.name);
+      for (final p in d.params) {
+        used.add(p.$1);
+      }
+      scanX(d.body);
+    }
+
+    var cand = '_Sk';
+    var n = 2;
+    while (used.contains(cand)) {
+      cand = '_Sk$n';
+      n++;
+    }
+    if (cand == _skClassName) return;
+    final oldSk = _skClassName;
+    _skClassName = cand;
+    if (_tree != null) {
+      final memo = Map<X, X>.identity();
+      X rewriteSk(X x) {
+        if (memo[x] case final prev?) return prev;
+        memo[x] = x;
+        final X out;
+        switch (x) {
+          case Ref r:
+            if (r.call != null) {
+              out = r;
+            } else {
+              final nb = rewriteSk(r.body);
+              if (!identical(nb, r.body)) r.body = nb;
+              out = r;
+            }
+          case Sel s:
+            final nf = rewriteSk(s.flag);
+            final non = rewriteSk(s.on);
+            final noff = rewriteSk(s.off);
+            out = identical(nf, s.flag) && identical(non, s.on) && identical(noff, s.off)
+                ? s
+                : Sel(s.attr, nf, non, noff, renames: s.renames, otherOn: s.otherOn);
+          case Call c:
+            final nextName = !c.hostCall && c.name == oldSk ? cand : c.name;
+            var diff = nextName != c.name;
+            final pos = <X>[];
+            for (final a in c.pos) {
+              final na = rewriteSk(a);
+              if (!identical(na, a)) diff = true;
+              pos.add(na);
+            }
+            final named = <String, X>{};
+            for (final e in c.named.entries) {
+              final nv = rewriteSk(e.value);
+              if (!identical(nv, e.value)) diff = true;
+              named[e.key] = nv;
+            }
+            out = diff
+                ? (Call(nextName, pos: pos, named: named, ctorConst: c.ctorConst, hostCall: c.hostCall)
+                    ..why = c.why
+                    ..sourceNode = c.sourceNode)
+                : c;
+          case MapX m:
+            var diff = false;
+            final items = <X>[];
+            for (final it in m.items) {
+              final ni = rewriteSk(it);
+              if (!identical(ni, it)) diff = true;
+              items.add(ni);
+            }
+            out = diff ? MapX(m.keys, items) : m;
+          case TypedListX tl:
+            var diff = false;
+            final items = <X>[];
+            for (final it in tl.items) {
+              final ni = rewriteSk(it);
+              if (!identical(ni, it)) diff = true;
+              items.add(ni);
+            }
+            out = diff ? TypedListX(tl.elementType, items) : tl;
+          case ListX l:
+            var diff = false;
+            final items = <X>[];
+            for (final it in l.items) {
+              final ni = rewriteSk(it);
+              if (!identical(ni, it)) diff = true;
+              items.add(ni);
+            }
+            out = diff ? ListX(items, flexOrder: l.flexOrder) : l;
+          case Pick p:
+            var diff = false;
+            final runs = <(int, X)>[];
+            for (final (bp, v) in p.runs) {
+              final nv = rewriteSk(v);
+              if (!identical(nv, v)) diff = true;
+              runs.add((bp, nv));
+            }
+            out = diff ? Pick(runs, p.tokens) : p;
+          case Cond c:
+            final ni = rewriteSk(c.item);
+            out = identical(ni, c.item) ? c : c.withItem(ni);
+          case Named nm:
+            final ni = rewriteSk(nm.inner);
+            out = identical(ni, nm.inner) ? nm : Named(nm.name, ni);
+          case ForX f:
+            final nd = f.data == null ? null : rewriteSk(f.data!);
+            final nb = rewriteSk(f.body);
+            out = identical(nd, f.data) && identical(nb, f.body) ? f : f.withParts(nd, nb);
+          case Fn f:
+            final nb = rewriteSk(f.body);
+            out = identical(nb, f.body) ? f : Fn(f.params, nb);
+          case Then t:
+            final nt = rewriteSk(t.target);
+            out = identical(nt, t.target) ? t : Then(nt, t.suffix);
+          case RecordX r:
+            var diff = false;
+            final fields = <(String, X)>[];
+            for (final (k, v) in r.fields) {
+              final nv = rewriteSk(v);
+              if (!identical(nv, v)) diff = true;
+              fields.add((k, nv));
+            }
+            out = diff ? RecordX(fields) : r;
+          default:
+            out = x;
+        }
+        return memo[x] = out;
+      }
+
+      _tree = rewriteSk(_tree!);
+    }
+  }
 
   /// Element ids whose interactive states change `order` or `z-index`.
   late final Set<String> _stateReorderIds = {
@@ -557,6 +803,7 @@ class Emitter {
       // into the base elements' styles.
       if (options.sourceShapeOnly) tokens.sourceOnly = true;
       final pages = _otherBandPages(page, bands);
+      _pickSkClassName([page, ...pages.values]);
       if (_textBase == null) {
         if (_pickTextBasePair() case (final light, final dark)) {
           _textBase = light;
@@ -1254,7 +1501,7 @@ class Emitter {
       ...animDefs,
       ..._pureStateDecls,
       ...dataDecls,
-    ].any((s) => RegExp(r'\b_Sk\s*\(').hasMatch(stripDartStringsAndComments(s)));
+    ].any((s) => RegExp('\\b${RegExp.escape(_skClassName)}\\s*\\(').hasMatch(stripDartStringsAndComments(s)));
     final hasHelperParts =
         (_usesInteractHelper && !shareInteract) ||
         (_usesFocusWithinHelper && !shareFocusWithin) ||
@@ -1319,12 +1566,14 @@ class Emitter {
     final screenUsesAppVars = allParts.any(appVarsRx.hasMatch);
     final screenUsesTokens = screenTokensUsed.isNotEmpty || screenUsesAppVars;
     usesPlaceholders = allParts.any(_slotUse.hasMatch);
-    final screenUsesDark = allParts.any((s) => s.contains('context.isDark'));
-    usesDark = combinedParts.any((s) => s.contains('context.isDark'));
     final viewportRx = RegExp(r'\bcontext\.[wh]\b');
+    bool usesDarkIn(String s) => s.contains('context.isDark') && dartCodeRefsUnshadowedContextProp(s, const {'isDark'});
+    bool usesViewportIn(String s) => viewportRx.hasMatch(s) && dartCodeRefsUnshadowedContextProp(s, const {'w', 'h'});
+    final screenUsesDark = allParts.any(usesDarkIn);
+    usesDark = combinedParts.any(usesDarkIn);
     final bpRx = RegExp(r'\.bp(?:<[^>]+>)?\(');
-    final screenUsesViewport = allParts.any(viewportRx.hasMatch);
-    usesViewport = combinedParts.any(viewportRx.hasMatch);
+    final screenUsesViewport = allParts.any(usesViewportIn);
+    usesViewport = combinedParts.any(usesViewportIn);
     final screenUsesBp = allParts.any(bpRx.hasMatch);
     usesBp = combinedParts.any(bpRx.hasMatch);
     final screenCodeOnly = stripDartStringsAndComments(allParts.join('\n'));
@@ -1434,7 +1683,7 @@ class Emitter {
       if (_usesFocusWithinHelper && !shareFocusWithin) _focusWithinHelperSource,
       if (_usesFocusStateHelper && !shareFocusState) _focusStateHelperSource,
       if (useUnfocusHelper && !shareUnfocus) 'void _unfocus() => FocusManager.instance.primaryFocus?.unfocus();',
-      if (usesSkKey) 'final class _Sk extends ValueKey<Object> {\n  const _Sk(super.value);\n}',
+      if (usesSkKey) 'final class $_skClassName extends ValueKey<Object> {\n  const $_skClassName(super.value);\n}',
       if (allParts.any(usesWordJoinerInterpolation))
         "/// Keeps a slash and the next letter together at a line break.\nconst _wordJoiner = r'\\u2060';".replaceAll(
           r"r'\u2060'",
@@ -1450,7 +1699,7 @@ class Emitter {
         if (_usesFocusWithinHelper && !shareFocusWithin) '_FocusWithin',
         if (_usesFocusStateHelper && !shareFocusState) '_FocusState',
         if (useUnfocusHelper && !shareUnfocus) '_unfocus',
-        if (usesSkKey) '_Sk',
+        if (usesSkKey) _skClassName,
         if (allParts.any(usesWordJoinerInterpolation)) '_wordJoiner',
       ]);
     for (final (i, name) in _screenHelpers.indexed) {
@@ -12623,7 +12872,7 @@ class Emitter {
           if (f.countExpr == null && f.count == null) return f;
           return f.withParts(f.data, attachSiblingKey(f.body, skSlot));
         }
-        final keyExpr = Call('_Sk', pos: [Lit('$skSlot')], ctorConst: true);
+        final keyExpr = Call(_skClassName, pos: [Lit('$skSlot')], ctorConst: true);
         return attachKeyToWidget(x, keyExpr);
       }
 
@@ -18189,7 +18438,7 @@ class Emitter {
         'SvgTheme', 'SingleActivator', 'Listenable', 'Timing', 'Steps', 'CssState',
         'StateOwner', 'StateToggle', 'CssStates', 'MediaQueryData',
       };
-      if (nonWidgets.contains(base)) return false;
+      if (nonWidgets.contains(base) || base == _skClassName) return false;
       return true;
     }
 
@@ -18229,7 +18478,7 @@ class Emitter {
       bool hasUnsafeKey(String code) =>
           code.contains('GlobalKey(') ||
           code.contains('ValueKey(') ||
-          code.contains('_Sk(') ||
+          code.contains('$_skClassName(') ||
           code.contains('Key(');
 
       void collect(X x) {
@@ -21271,6 +21520,7 @@ class _FocusStateState extends State<_FocusState> {
     bool onlyUpgradeExistingSk = false,
   }) {
     if (_tree == null) return;
+    _pickSkClassName();
 
     const multiChildWidgets = {
       'Row',
@@ -21355,7 +21605,7 @@ class _FocusStateState extends State<_FocusState> {
             visit(s.on);
             visit(s.off);
           case Call c:
-            if (c.name == '_Sk' && c.pos.length == 1 && c.pos.first is Lit) {
+            if (c.name == _skClassName && c.pos.length == 1 && c.pos.first is Lit) {
               final code = (c.pos.first as Lit).code.trim();
               if (skScalarRx.firstMatch(code) case final m?) {
                 final id = int.parse(m[1]!);
@@ -21437,9 +21687,9 @@ class _FocusStateState extends State<_FocusState> {
     Call makeKeyCall(int baseId, List<String> binders) {
       final Call k;
       if (binders.isEmpty) {
-        k = Call('_Sk', pos: [Lit('$baseId')], ctorConst: true);
+        k = Call(_skClassName, pos: [Lit('$baseId')], ctorConst: true);
       } else {
-        k = Call('_Sk', pos: [Lit('($baseId, ${binders.join(', ')})', k: false, hostExpr: true)], ctorConst: true);
+        k = Call(_skClassName, pos: [Lit('($baseId, ${binders.join(', ')})', k: false, hostExpr: true)], ctorConst: true);
       }
       generatedKeyBase[k] = baseId;
       generatedKeyBinders[k] = List<String>.unmodifiable(binders);
@@ -21574,143 +21824,34 @@ class _FocusStateState extends State<_FocusState> {
       }
     }
 
-    final reservedLoopBinders = <String>{
-      'int',
-      'bool',
-      'double',
-      'num',
-      'String',
-      'Object',
-      'Set',
-      'List',
-      'Map',
-      'Widget',
-      'BuildContext',
-      'Color',
-      'Colors',
-      'EdgeInsets',
-      'TextStyle',
-      'ValueNotifier',
-      'Listenable',
-      'ListenableBuilder',
-      'FocusManager',
-      'FocusHighlightMode',
-      'Focus',
-      'FocusNode',
-      'Listener',
-      'MouseRegion',
-      'MouseCursor',
-      'HitTestBehavior',
-      'SystemMouseCursors',
-      'Key',
-      'ValueKey',
-      '_Sk',
-      'KeyedSubtree',
-      'TableRow',
-      'TableSlot',
-      'TableBox',
-      'State',
-      'StatefulWidget',
-      'StatelessWidget',
-      'Expando',
-      'Future',
-      'PointerEvent',
-      'WidgetsBinding',
-      'Container',
-      'ColoredBox',
-      'Text',
-      'FlexLine',
-      'FlexCell',
-      'Tracks',
-      'TrackCell',
-      'GridCell',
-      'MediaQuery',
-      'context',
-      'width',
-      'box',
-      'widget',
-      'styles',
-      'tokens',
-      'super',
-      'this',
-      'null',
-      'true',
-      'false',
-      '_LocalNotifier',
-      '_LocalHoverRegion',
-      '_LocalPressRegion',
-      '_SetHoverRegion',
-      '_SetPressRegion',
-      '_SetFocusRegion',
-      for (final d in _defs) d.name,
-    };
-
-    bool isReservedOrNonCamelBinder(String name) {
-      if (name.isEmpty || name == '_') return false;
-      if (reservedLoopBinders.contains(name)) return true;
-      if (name.startsWith('_') || name.startsWith(r'$')) return true;
-      final first = name.codeUnitAt(0);
-      return first >= 65 && first <= 90;
-    }
-
-    String normalizeLoopBase(String raw) {
-      final stripped = raw.replaceFirst(RegExp(r'^[_$]+'), '').replaceAll(r'$', '');
-      final first = stripped.isEmpty ? 0 : stripped.codeUnitAt(0);
-      final isLetter = (first >= 65 && first <= 90) || (first >= 97 && first <= 122);
-      final rawBase = stripped.isEmpty
-          ? 'idx'
-          : isLetter
-          ? stripped
-          : 'idx$stripped';
-      return rawBase.codeUnitAt(0) >= 65 && rawBase.codeUnitAt(0) <= 90
-          ? '${rawBase[0].toLowerCase()}${rawBase.substring(1)}'
-          : rawBase;
-    }
-
     final bracketIdxRx = RegExp(r'\[([A-Za-z_$][A-Za-z0-9_$]*)\]');
 
-    X renameBinderInX(X root, String oldId, String newId, {bool hostOnly = false}) {
+    X renameBinderInX(X root, String oldId, String newId) {
       final memo = Map<X, X>.identity();
-      final dataMemo = Map<X, X>.identity();
-      X visit(X x, {bool inData = false}) {
-        final cache = inData ? dataMemo : memo;
-        if (cache[x] case final cached?) return cached;
-        cache[x] = x;
+      X visit(X x) {
+        if (memo[x] case final cached?) return cached;
+        memo[x] = x;
         final X out;
         switch (x) {
           case Lit l:
-            if (l.k || (hostOnly && !inData && !l.hostExpr) || !l.code.contains(oldId)) {
+            if (l.k || !l.code.contains(oldId)) {
               out = l;
             } else {
-              final nc = renameDartExpression(
-                l.code,
-                oldId,
-                newId,
-                preserveEmitterRefs: hostOnly && inData,
-                preserveSdkContextCalls: hostOnly && !inData,
-              );
+              final nc = renameDartExpression(l.code, oldId, newId);
               out = nc == l.code ? l : Lit(nc, k: false, hostExpr: l.hostExpr);
             }
           case Param p:
-            if (!p.name.contains(oldId) ||
-                (hostOnly &&
-                    (p.name == 'context' ||
-                        p.name == 'styles' ||
-                        p.name == 'tokens' ||
-                        p.name.startsWith('context.') ||
-                        p.name.startsWith('styles.') ||
-                        p.name.startsWith('tokens.')))) {
+            if (!p.name.contains(oldId)) {
               out = p;
             } else {
               final nn = renameDartExpression(p.name, oldId, newId);
               out = nn == p.name ? p : Param(nn);
             }
           case Cond c:
-            final shouldRenameTest = !hostOnly || !c.emitterOwned;
-            final nt = shouldRenameTest && c.test.contains(oldId)
-                ? renameDartExpression(c.test, oldId, newId, preserveEmitterRefs: hostOnly)
+            final nt = !c.emitterOwned && c.test.contains(oldId)
+                ? renameDartExpression(c.test, oldId, newId)
                 : c.test;
-            final ni = visit(c.item, inData: inData);
+            final ni = visit(c.item);
             final keepTags = (nt == c.test || (isValidDartExpr(c.test) && isValidDartExpr(nt)))
                 ? c.disjointTags
                 : const <(Object, int)>[];
@@ -21718,15 +21859,15 @@ class _FocusStateState extends State<_FocusState> {
                 ? c
                 : c.withParts(nt, ni, disjointTags: keepTags, emitterOwned: c.emitterOwned);
           case Named nm:
-            final ni = visit(nm.inner, inData: inData);
+            final ni = visit(nm.inner);
             out = identical(ni, nm.inner) ? nm : Named(nm.name, ni);
           case ForX f:
-            final nd = f.data == null ? null : visit(f.data!, inData: true);
+            final nd = f.data == null ? null : visit(f.data!);
             final curB = loopBinderOf(f);
             final shadows = curB == oldId || f.indexBinder == oldId;
             final nc =
                 f.countExpr != null && !shadows && f.countExpr!.contains(oldId)
-                ? renameDartExpression(f.countExpr!, oldId, newId, preserveSdkContextCalls: hostOnly)
+                ? renameDartExpression(f.countExpr!, oldId, newId)
                 : f.countExpr;
             final nb = shadows ? f.body : visit(f.body);
             if (identical(nd, f.data) && nc == f.countExpr && identical(nb, f.body)) {
@@ -21743,12 +21884,12 @@ class _FocusStateState extends State<_FocusState> {
             if (bound.contains(oldId)) {
               out = f;
             } else {
-              final nb = visit(f.body, inData: inData);
+              final nb = visit(f.body);
               out = identical(nb, f.body) ? f : Fn(f.params, nb);
             }
           case Then t:
-            final nt = visit(t.target, inData: inData);
-            final ns = (!hostOnly && t.suffix.contains(oldId)) ? renameDartSuffix(t.suffix, oldId, newId) : t.suffix;
+            final nt = visit(t.target);
+            final ns = t.suffix.contains(oldId) ? renameDartSuffix(t.suffix, oldId, newId) : t.suffix;
             out = identical(nt, t.target) && ns == t.suffix ? t : Then(nt, ns);
           case Ref r:
             if (r.call != null) {
@@ -21774,9 +21915,9 @@ class _FocusStateState extends State<_FocusState> {
               }
             }
           case Sel s:
-            final nf = visit(s.flag, inData: inData);
-            final non = visit(s.on, inData: inData);
-            final noff = visit(s.off, inData: inData);
+            final nf = visit(s.flag);
+            final non = visit(s.on);
+            final noff = visit(s.off);
             out = identical(nf, s.flag) && identical(non, s.on) && identical(noff, s.off)
                 ? s
                 : Sel(s.attr, nf, non, noff, renames: s.renames, otherOn: s.otherOn);
@@ -21785,19 +21926,14 @@ class _FocusStateState extends State<_FocusState> {
             var nextName = c.name;
             if (c.hostCall && c.name.contains(oldId)) {
               nextName = nextName.replaceAllMapped(bracketIdxRx, (m) => m[1] == oldId ? '[$newId]' : m[0]!);
-              if (oldId != 'context' &&
-                  (nextName == oldId || nextName.startsWith('$oldId.') || nextName.startsWith('$oldId['))) {
+              if (nextName == oldId || nextName.startsWith('$oldId.') || nextName.startsWith('$oldId[')) {
                 nextName = '$newId${nextName.substring(oldId.length)}';
               }
               if (nextName != c.name) diff = true;
             }
             final pos = <X>[];
             for (final a in c.pos) {
-              if (hostOnly && c.hostCall && !inData && a is Lit && !a.hostExpr) {
-                pos.add(a);
-                continue;
-              }
-              final na = visit(a, inData: inData);
+              final na = visit(a);
               if (!identical(na, a)) diff = true;
               pos.add(na);
             }
@@ -21809,7 +21945,7 @@ class _FocusStateState extends State<_FocusState> {
                 final nb = visit(fn.body);
                 nv = identical(nb, fn.body) ? fn : Fn(fn.params, nb);
               } else {
-                nv = visit(e.value, inData: inData);
+                nv = visit(e.value);
               }
               if (!identical(nv, e.value)) diff = true;
               named[e.key] = nv;
@@ -21833,7 +21969,7 @@ class _FocusStateState extends State<_FocusState> {
             var diff = false;
             final items = <X>[];
             for (final it in m.items) {
-              final ni = visit(it, inData: inData);
+              final ni = visit(it);
               if (!identical(ni, it)) diff = true;
               items.add(ni);
             }
@@ -21842,7 +21978,7 @@ class _FocusStateState extends State<_FocusState> {
             var diff = false;
             final items = <X>[];
             for (final it in tl.items) {
-              final ni = visit(it, inData: inData);
+              final ni = visit(it);
               if (!identical(ni, it)) diff = true;
               items.add(ni);
             }
@@ -21851,7 +21987,7 @@ class _FocusStateState extends State<_FocusState> {
             var diff = false;
             final items = <X>[];
             for (final it in l.items) {
-              final ni = visit(it, inData: inData);
+              final ni = visit(it);
               if (!identical(ni, it)) diff = true;
               items.add(ni);
             }
@@ -21860,7 +21996,7 @@ class _FocusStateState extends State<_FocusState> {
             var diff = false;
             final runs = <(int, X)>[];
             for (final (bp, v) in p.runs) {
-              final nv = visit(v, inData: inData);
+              final nv = visit(v);
               if (!identical(nv, v)) diff = true;
               runs.add((bp, nv));
             }
@@ -21869,7 +22005,7 @@ class _FocusStateState extends State<_FocusState> {
             var diff = false;
             final fields = <(String, X)>[];
             for (final (k, v) in r.fields) {
-              final nv = visit(v, inData: inData);
+              final nv = visit(v);
               if (!identical(nv, v)) diff = true;
               fields.add((k, nv));
             }
@@ -21877,7 +22013,7 @@ class _FocusStateState extends State<_FocusState> {
           default:
             out = x;
         }
-        return cache[x] = out;
+        return memo[x] = out;
       }
 
       return visit(root);
@@ -21886,10 +22022,8 @@ class _FocusStateState extends State<_FocusState> {
     ForX alphaRenameShadowingForX(ForX f, List<String> activeBinders, {bool needOrdinal = false}) {
       var cur = f;
       final lb = loopBinderOf(cur);
-      final isShadow = lb != null && activeBinders.contains(lb);
-      final isReserved = lb != null && isReservedOrNonCamelBinder(lb);
-      if (isShadow || isReserved) {
-        final avoid = <String>{...activeBinders, ...reservedLoopBinders, 'i'};
+      if (lb != null && activeBinders.contains(lb)) {
+        final avoid = <String>{...activeBinders, _skClassName, 'i'};
         if (cur.indexBinder case final ib?) avoid.add(ib);
         if (cur.countExpr case final ce?) {
           for (final m in identWordRx.allMatches(ce)) {
@@ -21898,16 +22032,13 @@ class _FocusStateState extends State<_FocusState> {
         }
         if (cur.data case final d?) collectBodyWords(d, avoid, Set<X>.identity());
         collectBodyWords(cur.body, avoid, Set<X>.identity());
-        final base = isReserved ? normalizeLoopBase(lb) : lb;
-        var suffix = isReserved ? 2 : 1;
-        while (avoid.contains('$base$suffix')) {
+        var suffix = 1;
+        while (avoid.contains('$lb$suffix')) {
           suffix++;
         }
-        final fresh = '$base$suffix';
-        final nextCount = isReserved && cur.countExpr != null
-            ? renameDartExpression(cur.countExpr!, lb, fresh, preserveSdkContextCalls: true)
-            : cur.countExpr;
-        final renamedBody = renameBinderInX(cur.body, lb, fresh, hostOnly: isReserved);
+        final fresh = '$lb$suffix';
+        final nextCount = cur.countExpr != null ? renameDartExpression(cur.countExpr!, lb, fresh) : null;
+        final renamedBody = renameBinderInX(cur.body, lb, fresh);
         cur = nextCount != null
             ? ForX.indexed(fresh, nextCount, renamedBody)
             : cur.count != null
@@ -21923,9 +22054,20 @@ class _FocusStateState extends State<_FocusState> {
             curIdx == null ||
             curIdx == cur.binder ||
             activeBinders.contains(curIdx) ||
-            isReservedOrNonCamelBinder(curIdx);
+            curIdx == _skClassName ||
+            curIdx.startsWith('_');
         if (badIdx) {
-          final avoid = <String>{...activeBinders, ...reservedLoopBinders, cur.binder, 'i'};
+          final avoid = <String>{
+            ...activeBinders,
+            cur.binder,
+            _skClassName,
+            'i',
+            'context',
+            'width',
+            'box',
+            'styles',
+            'tokens',
+          };
           collectBodyWords(cur.data!, avoid, Set<X>.identity());
           collectBodyWords(cur.body, avoid, Set<X>.identity());
           var freshIdx = 'idx';
@@ -21937,7 +22079,7 @@ class _FocusStateState extends State<_FocusState> {
             freshIdx = 'idx$n';
           }
           final nextBody = curIdx != null && curIdx != cur.binder
-              ? renameBinderInX(cur.body, curIdx, freshIdx, hostOnly: isReservedOrNonCamelBinder(curIdx))
+              ? renameBinderInX(cur.body, curIdx, freshIdx)
               : cur.body;
           cur = ForX(cur.binder, cur.data, nextBody, indexBinder: freshIdx);
         }
@@ -22742,9 +22884,7 @@ class _FocusStateState extends State<_FocusState> {
           final nd = f.data == null ? null : walk(f.data!, enclosingBinders: enclosingBinders);
           final bodyHasSk = hasEmitterSk(f.body);
           final needOrd = f.data != null && ((!onlyUpgradeExistingSk && hasPersistentState(f.body)) || bodyHasSk);
-          final scopeBinders = (bodyHasSk || isReservedOrNonCamelBinder(loopBinderOf(f) ?? ''))
-              ? enclosingBinders
-              : directBinders;
+          final scopeBinders = bodyHasSk ? enclosingBinders : directBinders;
           final rf = alphaRenameShadowingForX(f, scopeBinders, needOrdinal: needOrd);
           final kb = keyBinderOf(rf);
           final nextDirect = kb != null ? [...directBinders, kb] : directBinders;
@@ -22820,7 +22960,9 @@ class _FocusStateState extends State<_FocusState> {
     bool onlyUpgradeExistingSk = false,
   }) {
     final prev = _tree;
+    final prevSk = _skClassName;
     _tree = root;
+    _skClassName = '_Sk';
     try {
       _keyDynamicStatefulBoundaries(
         onlyUpgradeExistingSk: onlyUpgradeExistingSk,
@@ -22831,6 +22973,7 @@ class _FocusStateState extends State<_FocusState> {
       return _tree!;
     } finally {
       _tree = prev;
+      _skClassName = prevSk;
     }
   }
 
@@ -23202,8 +23345,8 @@ class _FocusStateState extends State<_FocusState> {
           if (initParamName != null) (initParamName, 'bool'),
           for (final p in paramList) (p.name, p.type),
         ];
-        final key1 = isDisc ? Call('_Sk', pos: [Lit("'u_${d1.name}'")], ctorConst: true) : null;
-        final key2 = isDisc ? Call('_Sk', pos: [Lit("'u_${d2.name}'")], ctorConst: true) : null;
+        final key1 = isDisc ? Call(_skClassName, pos: [Lit("'u_${d1.name}'")], ctorConst: true) : null;
+        final key2 = isDisc ? Call(_skClassName, pos: [Lit("'u_${d2.name}'")], ctorConst: true) : null;
         if (isDisc) d1.acceptKey = true;
         final callArgs1 = <String, X>{
           if (key1 != null) 'key': key1,

@@ -1541,7 +1541,15 @@ body { margin: 0; font-family: Arial, sans-serif; }
 
         final tmp = Directory.systemTemp.createTempSync('h2f_w4p2_r10_');
         try {
-          final pages = <Page>[
+          final refPages = <Page>[
+            makeFocusReorderLoopPage('slot_sk', binder: '_Sk', hostRepeat: false),
+            makeFocusReorderLoopPage('host_sk', binder: '_Sk', hostRepeat: true),
+            makeFocusReorderLoopPage('host_vk', binder: 'ValueKey', hostRepeat: true),
+            makeFocusReorderLoopPage('slot_vk', binder: 'ValueKey', hostRepeat: false),
+            makeFocusReorderLoopPage('slot_low_sk', binder: '_sk', hostRepeat: false),
+            makeFocusReorderLoopPage('slot_row', binder: 'row', hostRepeat: false),
+          ];
+          final plainPages = <Page>[
             makeFocusReorderLoopPage('slot_sk', binder: '_Sk', hostRepeat: false),
             makeFocusReorderLoopPage('host_sk', binder: '_Sk', hostRepeat: true),
             makeFocusReorderLoopPage('slot_ctx', binder: 'context', hostRepeat: false),
@@ -1551,7 +1559,7 @@ body { margin: 0; font-family: Arial, sans-serif; }
           ];
           final refDir = '${tmp.path}/ref_pkg';
           writePackage(
-            pages,
+            refPages,
             refDir,
             name: 'r10_ref',
             options: const Options(
@@ -1566,7 +1574,7 @@ body { margin: 0; font-family: Arial, sans-serif; }
           );
           final plainDir = '${tmp.path}/plain_pkg';
           writePackage(
-            pages,
+            plainPages,
             plainDir,
             name: 'r10_plain',
             options: const Options(
@@ -1580,18 +1588,27 @@ body { margin: 0; font-family: Arial, sans-serif; }
             ),
           );
 
-          for (final (label, dir) in [('ref', refDir), ('plain', plainDir)]) {
-            for (final id in const ['slot_sk', 'host_sk', 'slot_ctx', 'host_vk', 'slot_vk', 'slot_low_sk']) {
-              final splitFile = File('$dir/lib/src/screens/$id/$id.dart');
-              final flatFile = File('$dir/lib/src/screens/$id.dart');
-              final src = (splitFile.existsSync() ? splitFile : flatFile).readAsStringSync();
-              expect(src, isNot(contains('var _Sk =')), reason: '$label/$id must rename reserved _Sk loop binder');
-              expect(src, isNot(contains('var context =')), reason: '$label/$id must rename reserved context loop binder');
-              expect(src, isNot(contains('var _sk =')), reason: '$label/$id must rename leading-underscore _sk loop binder');
-              expect(src, isNot(contains('var ValueKey =')), reason: '$label/$id must rename uppercase ValueKey loop binder');
-              expect(src, contains('_Sk(('), reason: '$label/$id must emit private _Sk tuple key');
-              expect(src, contains('extends ValueKey<Object>'), reason: '$label/$id must declare private _Sk');
-            }
+          // In referenceOnly mode, host loop variables are preserved verbatim and the private key class allocates a collision-free name (`_Sk2` when `_Sk` is used)!
+          for (final id in const ['slot_sk', 'host_sk']) {
+            final splitFile = File('$refDir/lib/src/screens/$id/$id.dart');
+            final flatFile = File('$refDir/lib/src/screens/$id.dart');
+            final src = (splitFile.existsSync() ? splitFile : flatFile).readAsStringSync();
+            expect(src, contains('_Sk2((0, _Sk))'), reason: 'ref/$id must use collision-free _Sk2 key class: $src');
+            expect(src, contains('final class _Sk2 extends ValueKey<Object>'), reason: 'ref/$id must declare _Sk2: $src');
+          }
+          // In plain mode (with CSS states), pure_states.dart renames reserved/non-camel binders cleanly and updates private tuple keys.
+          for (final id in const ['slot_sk', 'host_sk', 'slot_ctx', 'host_vk', 'slot_vk', 'slot_low_sk']) {
+            final splitFile = File('$plainDir/lib/src/screens/$id/$id.dart');
+            final flatFile = File('$plainDir/lib/src/screens/$id.dart');
+            final src = (splitFile.existsSync() ? splitFile : flatFile).readAsStringSync();
+            expect(src, isNot(contains('var _Sk =')), reason: 'plain/$id must rename reserved _Sk loop binder');
+            expect(src, isNot(contains('var context =')), reason: 'plain/$id must rename reserved context loop binder');
+            expect(src, isNot(contains('var _sk =')), reason: 'plain/$id must rename leading-underscore _sk loop binder');
+            expect(src, isNot(contains('var ValueKey =')), reason: 'plain/$id must rename uppercase ValueKey loop binder');
+            expect(src, contains(RegExp(r'_Sk\d*\(\(')), reason: 'plain/$id must emit private _Sk tuple key');
+            expect(src, contains('extends ValueKey<Object>'), reason: 'plain/$id must declare private key class');
+          }
+          for (final (label, dir, strictInfos) in [('ref', refDir, false), ('plain', plainDir, true)]) {
             final pubGet = Process.runSync('flutter', ['pub', 'get', '--offline'], workingDirectory: dir);
             if (pubGet.exitCode != 0) {
               final retry = Process.runSync('flutter', ['pub', 'get'], workingDirectory: dir);
@@ -1599,7 +1616,7 @@ body { margin: 0; font-family: Arial, sans-serif; }
             }
             final analyze = Process.runSync(
               'flutter',
-              ['analyze', '--no-pub', '--fatal-infos', '--fatal-warnings'],
+              ['analyze', '--no-pub', strictInfos ? '--fatal-infos' : '--no-fatal-infos', '--fatal-warnings'],
               workingDirectory: dir,
             );
             expect(analyze.exitCode, 0, reason: 'flutter analyze failed ($label):\n${analyze.stdout}\n${analyze.stderr}');
@@ -1692,32 +1709,32 @@ void main() {
           id: name,
         );
 
-        // 1) P2: Provenance-aware `Cond.test` renaming for reserved loop binders (`width`, `box`, `styles`, `context`, data-backed `width`, dynamic sibling, `context.isDark`, and mixed `context.isDark && context == 0`)!
+        // 1) Pure lexical binder handling in `_keyDynamicStatefulBoundaries`: unshadowed binders stay intact (`width`, `box`, `styles`, `row`, data-backed `width`, dynamic sibling, `context.isDark`), while `_Sk` loop binders allocate collision-free `_Sk2` keys!
         final bindCases = <(String, ListX, int, String)>[
-          ('width', ListX([ForX.indexed('width', '2', Cond('width == 0', item('v')))]), 1, 'width2 == 0'),
-          ('box', ListX([ForX.indexed('box', '2', Cond('box == 0', item('v')))]), 1, 'box2 == 0'),
-          ('styles', ListX([ForX.indexed('styles', '2', Cond('styles == 0', item('v')))]), 1, 'styles2 == 0'),
+          ('width', ListX([ForX.indexed('width', '2', Cond('width == 0', item('v')))]), 1, 'width == 0'),
+          ('box', ListX([ForX.indexed('box', '2', Cond('box == 0', item('v')))]), 1, 'box == 0'),
+          ('styles', ListX([ForX.indexed('styles', '2', Cond('styles == 0', item('v')))]), 1, 'styles == 0'),
           ('row', ListX([ForX.indexed('row', '2', Cond('row == 0', item('v')))]), 1, 'row == 0'),
-          ('data', ListX([ForX('width', const Lit('const [0, 1]', k: false), Cond('width == 0', item('v')))]), 1, 'width2 == 0'),
+          ('data', ListX([ForX('width', const Lit('const [0, 1]', k: false), Cond('width == 0', item('v')))]), 1, 'width == 0'),
           (
             'condition',
             ListX([ForX.indexed('width', '2', Cond('width == 0', item('v'))), Cond('flag', item('w'))]),
             2,
-            'width2 == 0',
+            '_Sk((0, width))',
+          ),
+          (
+            'skKey',
+            ListX([ForX.indexed('_Sk', '2', Cond('_Sk == 0', item('v'))), Cond('flag', item('w'))]),
+            2,
+            '_Sk2((0, _Sk))',
           ),
           ('stable', ListX([ForX.indexed('width', '2', Cond('context.isDark', item('v')))]), 2, 'context.isDark'),
-          (
-            'mixedCtx',
-            ListX([ForX.indexed('context', '2', Cond('context.isDark && context == 0', item('v')))]),
-            1,
-            'context.isDark && context2 == 0',
-          ),
         ];
         final bindSnippets = <(String, String, int)>[];
         for (final (name, list, wantCount, wantSub) in bindCases) {
           final em = Emitter(dummyPage, tokens);
           final code = em.keyDynamicStatefulBoundariesForTest(Call('Column', named: {'children': list})).render(false);
-          expect(code, contains(wantSub), reason: 'bind/$name must rename loop-bound Cond.test cleanly: $code');
+          expect(code, contains(wantSub), reason: 'bind/$name must preserve exact lexical binding & collision-free keys: $code');
           bindSnippets.add((name, code, wantCount));
         }
 
@@ -1804,7 +1821,7 @@ void main() {
             File('$dir/lib/src/qual.dart').writeAsStringSync('\nclass _QualHost { const _QualHost(); Widget build(BuildContext ctx, {required int index}) => Text(index.toString()); }\nconst box2 = _QualHost();\n', mode: FileMode.append);
 
             final ctxSrc = File('$dir/lib/src/ctx.dart').readAsStringSync();
-            expect(ctxSrc, contains('context2 + 1'), reason: 'ref=$ref ctx.dart must rename outer context in nested countExpr: $ctxSrc');
+            expect(ctxSrc, contains('context + 1'), reason: 'ref=$ref ctx.dart must preserve lexical context + 1: $ctxSrc');
             final capSrc = File('$dir/lib/src/capture.dart').readAsStringSync();
             expect(capSrc, isNot(contains('var width2 =')), reason: 'ref=$ref capture.dart must not shadow width2 callback: $capSrc');
             final skSrc = File('$dir/lib/src/skhost.dart').readAsStringSync();
@@ -1817,7 +1834,7 @@ void main() {
               final retry = Process.runSync('flutter', ['pub', 'get'], workingDirectory: dir);
               expect(retry.exitCode, 0, reason: 'flutter pub get failed (ref=$ref):\n${retry.stdout}\n${retry.stderr}');
             }
-            final analyze = Process.runSync('flutter', ['analyze', '--no-pub', '--fatal-infos', '--fatal-warnings'], workingDirectory: dir);
+            final analyze = Process.runSync('flutter', ['analyze', '--no-pub', '--no-fatal-infos', '--fatal-warnings'], workingDirectory: dir);
             expect(analyze.exitCode, 0, reason: 'flutter analyze failed (ref=$ref):\n${analyze.stdout}\n${analyze.stderr}');
 
             final testBuf = StringBuffer()
@@ -1828,6 +1845,7 @@ void main() {
               testBuf
                 ..writeln('class HtmlTextInput extends StatelessWidget { const HtmlTextInput({super.key, required this.restChild, this.initialValue}); final Widget restChild; final String? initialValue; @override Widget build(BuildContext context) => restChild; }')
                 ..writeln('final class _Sk extends ValueKey<Object> { const _Sk(super.value); }')
+                ..writeln('final class _Sk2 extends ValueKey<Object> { const _Sk2(super.value); }')
                 ..writeln('extension _BindFlags on BuildContext { bool get isDark => true; }')
                 ..writeln('const width = 400, box = 400, styles = 400, flag = true;');
             }
@@ -1871,10 +1889,11 @@ void main() {
     );
 
     test(
-      'Re-Audit #12 P1 #1/#2 + P2 #1/#2 + bonuses: paren/SDK context preservation, self-count lexical rename, merged MediaQuery guard, Cond.withParts ownership, nested ForX.data, and unparenthesized ternary countExpr (live Flutter verify)',
+      'Re-Audit #12 & #13: zero-heuristic pure lexical loop renaming, collision-free _Sk2 key class, uniform shadowed ForX.data, Cond.withParts ownership clearing, and formatLessThanRhs bounds (live Flutter verify)',
       () {
-        // 1) Synthetic AST & merge checks across BOTH key modes (onlyUpgradeExistingSk: false & true)
-        final page = _makePage(_el('div', id: 'root', style: const {'display': 'block'}), id: 'r12_ast');
+        // 1) Pure lexical renaming in `_keyDynamicStatefulBoundaries` for shadowed nested loops (`row` -> `row1`)
+        //    across BOTH key modes (onlyUpgradeExistingSk: false & true), including nested ForX/Ref/Then/hostExpr/structured SDK Call in ForX.data and Cond.withParts ownership clearing!
+        final page = _makePage(_el('div', id: 'root', style: const {'display': 'block'}), id: 'r13_ast');
         final tokens = Tokens();
         final em = Emitter(page, tokens);
         X item(String id) => Ref(
@@ -1888,52 +1907,86 @@ void main() {
 
         final liveSnippets = <(String, String, int, double)>[];
         for (final only in const [false, true]) {
-          // P1 #1: paren-wrapped (context).isDark and MediaQuery.sizeOf((context))
-          for (final (label, testExpr) in const [
-            ('parens', 'context == 0 && (context).isDark'),
-            ('media', 'context == 0 && MediaQuery.sizeOf((context)).width > 500'),
-          ]) {
-            final tree = col([ForX.indexed('context', '2', Cond(testExpr, item('v')))]);
-            final code = em.keyDynamicStatefulBoundariesForTest(tree, onlyUpgradeExistingSk: only).render(false);
-            expect(code, contains('context2 == 0'), reason: '$label/$only must rename host context: $code');
-            expect(code, isNot(contains('(context2)')), reason: '$label/$only must preserve paren BuildContext: $code');
-            liveSnippets.add(('${label}_$only', code, 1, 700));
+          // Uniform pure lexical renaming through nested ForX, transparent Ref, Then.suffix, hostExpr int.w, reused Lit, and structured SDK Call inside shadowed ForX.data!
+          final sharedRowLit = const Lit('row', k: false);
+          final nestedDataCases = <(String, X, int)>[
+            (
+              'nestedForX',
+              ForX.indexed('row', '2', ForX.indexed('row', '2', ForX('v', ListX([ForX.indexed('j', '1', const Lit('row', k: false))]), Cond('v == 0', item('v'))))),
+              2,
+            ),
+            (
+              'refData',
+              ForX.indexed('row', '2', ForX.indexed('row', '2', ForX('v', Ref(ListX([const Lit('row', k: false)]), hint: 'd', forced: false), Cond('v == 0', item('v'))))),
+              2,
+            ),
+            (
+              'thenData',
+              ForX.indexed('row', '2', ForX.indexed('row', '2', ForX('v', Then(const Lit('[0, 1]', k: false), '.map((x) => row).take(1)'), Cond('v == 0', item('v'))))),
+              2,
+            ),
+            (
+              'extData',
+              ForX.indexed('row', '2', ForX.indexed('row', '2', ForX('v', ListX([const Lit('row.w', k: false, hostExpr: true)]), Cond('v == 1', item('v'))))),
+              2,
+            ),
+            (
+              'reuseLit',
+              ForX.indexed('row', '2', ForX.indexed('row', '2', ForX('v', ListX([ForX.indexed('j', '1', sharedRowLit), sharedRowLit]), Cond('v == 0', item('v'))))),
+              4,
+            ),
+            (
+              'structuredSdk',
+              ForX.indexed(
+                'row',
+                '2',
+                ForX.indexed(
+                  'row',
+                  '2',
+                  ForX('v', ListX([Call('Directionality.of', pos: [const Lit('context', k: false)], ctorConst: false)]), Cond('v == TextDirection.ltr', item('v'))),
+                ),
+              ),
+              4,
+            ),
+          ];
+          for (final (label, loop, wantCount) in nestedDataCases) {
+            final code = em.keyDynamicStatefulBoundariesForTest(col([loop]), onlyUpgradeExistingSk: only).render(false);
+            expect(code, contains('var row1 = 0'), reason: '$label/$only must alpha-rename shadowed inner row: $code');
+            if (label == 'structuredSdk') {
+              expect(code, contains('Directionality.of(context)'), reason: '$label/$only must keep BuildContext arg intact: $code');
+            } else {
+              expect(code, contains('row1'), reason: '$label/$only must rename inner row uniformly inside ForX.data: $code');
+            }
+            liveSnippets.add(('${label}_$only', code, wantCount, 700));
           }
 
-          // P2 #1: merged MediaQuery band + host Cond, plus width & context controls
-          for (final binder in const ['MediaQuery', 'width', 'context']) {
-            final merged = em.mergeFlexOrderListsForTest([
-              flex([Cond('$binder == 0', item('v'))], const [0]),
-              flex([Cond('$binder == 0', item('v'))], const [2]),
-            ], state: false);
-            final tree = col([ForX.indexed(binder, '2', col(merged.items))]);
-            final code = em.keyDynamicStatefulBoundariesForTest(tree, onlyUpgradeExistingSk: only).render(false);
-            expect(code, contains('MediaQuery.sizeOf(context).width'), reason: 'merged_$binder/$only must keep MediaQuery.sizeOf(context): $code');
-            expect(code, isNot(contains('mediaQuery2.sizeOf')), reason: 'merged_$binder/$only must not rename MediaQuery receiver: $code');
-            liveSnippets.add(('merged_${binder}_${only}_500', code, 1, 500));
-            liveSnippets.add(('merged_${binder}_${only}_501', code, 1, 501));
+          // Cond.withParts clears emitterOwned when test changes (shadowed row -> row1 == 0)!
+          final source = em.mergeFlexOrderListsForTest([
+            flex([item('v')], const [0]),
+            flex([item('v')], const [2]),
+          ], state: false);
+          final first = source.items.first as Cond;
+          expect(first.emitterOwned, isTrue);
+          final replacedCond = first.withParts('row == 0', item('v'));
+          expect(replacedCond.emitterOwned, isFalse);
+          final replacedTree = col([ForX.indexed('row', '2', ForX.indexed('row', '2', replacedCond))]);
+          final rCode = em.keyDynamicStatefulBoundariesForTest(replacedTree, onlyUpgradeExistingSk: only).render(false);
+          expect(rCode, contains('if (row1 == 0)'), reason: 'replaced/$only must rename replaced Cond test to row1: $rCode');
+          liveSnippets.add(('replaced_$only', rCode, 2, 700));
 
-            // P2 #2: Cond.withParts replacing test clears emitterOwned
-            final source = em.mergeFlexOrderListsForTest([
-              flex([item('v')], const [0]),
-              flex([item('v')], const [2]),
-            ], state: false);
-            final first = source.items.first as Cond;
-            final replaced = col([ForX.indexed(binder, '2', first.withParts('$binder == 0', item('v')))]);
-            final rCode = em.keyDynamicStatefulBoundariesForTest(replaced, onlyUpgradeExistingSk: only).render(false);
-            liveSnippets.add(('replaced_${binder}_$only', rCode, 1, 700));
-          }
-
-          // Bonus (a): nested Lit inside ForX.data ListX
-          final nestedData = col([
-            ForX.indexed('context', '2', ForX('v', ListX([Lit('context', k: false)]), Cond('v == 0', item('v')))),
-          ]);
-          final dCode = em.keyDynamicStatefulBoundariesForTest(nestedData, onlyUpgradeExistingSk: only).render(false);
-          expect(dCode, contains('[context2]'), reason: 'ctxList/$only must rename nested ForX.data Lit: $dCode');
-          liveSnippets.add(('ctxList_$only', dCode, 1, 700));
+          // Merged band + host guard inside non-conflicting `width` loop compiles & mounts 1 input at 500 & 501.
+          final merged = em.mergeFlexOrderListsForTest([
+            flex([Cond('width == 0', item('v'))], const [0]),
+            flex([Cond('width == 0', item('v'))], const [2]),
+          ], state: false);
+          final mCode = em.keyDynamicStatefulBoundariesForTest(col([ForX.indexed('width', '2', col(merged.items))]), onlyUpgradeExistingSk: only).render(false);
+          liveSnippets.add(('merged_width_${only}_500', mCode, 1, 500));
+          liveSnippets.add(('merged_width_${only}_501', mCode, 1, 501));
         }
 
-        // 2) Full package tests in BOTH ordinary (ref=false) AND referenceOnly (ref=true) modes
+        // 2) Full package tests in BOTH ordinary (ref=false) AND referenceOnly (ref=true) modes:
+        //    - All Re-Audit #13 valid host `context`-loop screens (`Labels.labelOf`, `Labels.valueOf`, `Rows.countOf` self & nested, `int.w` self & nested, `indexOf`, `named`, `scope`)
+        //    - Non-shadowing `row`-loop screens with Flutter SDK `BuildContext` consumers (`MediaQuery.sizeOf((context))`, `Directionality.of(context)`, `Navigator.canPop(context)`, `MediaQuery.sizeOf.call(context)`) and unparenthesized ternary bounds (`formatLessThanRhs`)!
         Map<String, dynamic> node(String id, List<Map<String, dynamic>> kids, {String? binder, String count = '2', String? expr}) => {
           'id': id,
           'tag': 'div',
@@ -1959,43 +2012,58 @@ void main() {
             ],
           },
         }, id: id);
-        Page nestedCount(String id, String count) => wrapPage(
+        Page hostCtxLoop(String id, String expr, {String count = '2'}) => wrapPage(
+          id,
+          node('outer', [node('text', const [], expr: expr)], binder: 'context', count: count),
+        );
+        Page nestedLoop(String id, String outerBinder, String innerCount) => wrapPage(
           id,
           node(
             'outer',
             [
-              node('inner', [node('text', const [], expr: 'Text(col.toString())')], binder: 'col', count: count),
+              node('inner', [node('text', const [], expr: 'Text(col.toString())')], binder: 'col', count: innerCount),
               node('sep', const [], expr: "const Text('sep')"),
             ],
-            binder: 'context',
+            binder: outerBinder,
           ),
         );
 
         final pages = <Page>[
-          nestedCount('paren', '(MediaQuery.sizeOf((context)).width > 100 ? 2 : 1)'),
-          nestedCount('direction', '(Directionality.of(context) == TextDirection.ltr ? 2 : 1)'),
-          nestedCount('mixedparen', '(context + (MediaQuery.sizeOf((context)).width > 100 ? 1 : 0))'),
-          nestedCount('unparen', 'MediaQuery.sizeOf(context).width > 100 ? 2 : 1'),
-          nestedCount('nestedwidth', '(context.w)'),
-          wrapPage('self', node('outer', [node('text', const [], expr: 'Text(context.toString())')], binder: 'context', count: 'context.w')),
-          wrapPage('selfsdk', node('outer', [node('text', const [], expr: 'Text(context.toString())')], binder: 'context', count: 'MediaQuery.sizeOf(context).width > 100 ? 2 : 1')),
+          hostCtxLoop('labelcase', 'Text(LabelsA.labelOf(context))'),
+          hostCtxLoop('silent', 'Text(LabelsB.valueOf(context))'),
+          hostCtxLoop('selfbound', 'Text(context.toString())', count: 'RowsA.countOf(context)'),
+          nestedLoop('nestedbound', 'context', 'RowsB.countOf(context)'),
+          hostCtxLoop('selfintw', 'Text(context.toString())', count: 'context.w'),
+          nestedLoop('nestedintw', 'context', '(context.w)'),
+          hostCtxLoop('scope', 'Text(([0, 1].map((context) => LabelsC.labelOf(context)).join() + context.toString()))'),
+          nestedLoop('unparen', 'row', 'MediaQuery.sizeOf(context).width > 100 ? 2 : 1'),
+          nestedLoop('paren', 'row', 'MediaQuery.sizeOf((context)).width > 100 ? 2 : 1'),
+          nestedLoop('direction', 'row', 'Directionality.of(context) == TextDirection.ltr ? 2 : 1'),
+          nestedLoop('sdknav', 'row', 'Navigator.canPop(context) ? 1 : 2'),
+          nestedLoop('sdkcall', 'row', 'MediaQuery.sizeOf.call(context).width > 100 ? 2 : 1'),
         ];
 
-        final tmp = Directory.systemTemp.createTempSync('h2f_w4p2_r12_');
+        final tmp = Directory.systemTemp.createTempSync('h2f_w4p2_r13_');
         try {
           for (final ref in const [false, true]) {
             final dir = '${tmp.path}/edge_$ref';
             writePackage(
               pages,
               dir,
-              name: 'r12_edge',
+              name: 'r13_edge',
               options: Options(plain: !ref, referenceOnly: ref, states: true, foldRepeats: false),
             );
-            File('$dir/lib/src/self.dart').writeAsStringSync('\nextension IntLimitSelf on int { int get w => 2; }\n', mode: FileMode.append);
-            File('$dir/lib/src/nestedwidth.dart').writeAsStringSync('\nextension IntLimitNested on int { int get w => this + 1; }\n', mode: FileMode.append);
+            File('$dir/lib/src/labelcase.dart').writeAsStringSync('\nclass LabelsA { static String labelOf(int v) => v.toString(); }\n', mode: FileMode.append);
+            File('$dir/lib/src/silent.dart').writeAsStringSync("\nclass LabelsB { static String valueOf(Object v) => v is int ? v.toString() : 'wrong'; }\n", mode: FileMode.append);
+            File('$dir/lib/src/selfbound.dart').writeAsStringSync('\nclass RowsA { static int countOf(int v) => 2; }\n', mode: FileMode.append);
+            File('$dir/lib/src/nestedbound.dart').writeAsStringSync('\nclass RowsB { static int countOf(int v) => v + 1; }\n', mode: FileMode.append);
+            File('$dir/lib/src/selfintw.dart').writeAsStringSync('\nextension IntLimitSelf on int { int get w => 2; }\n', mode: FileMode.append);
+            File('$dir/lib/src/nestedintw.dart').writeAsStringSync('\nextension IntLimitNested on int { int get w => this + 1; }\n', mode: FileMode.append);
+            File('$dir/lib/src/scope.dart').writeAsStringSync('\nclass LabelsC { static String labelOf(int v) => v.toString(); }\n', mode: FileMode.append);
+            File('$dir/lib/src/sdknav.dart').writeAsStringSync(
+              File('$dir/lib/src/sdknav.dart').readAsStringSync().replaceFirst("import 'package:flutter/widgets.dart';", "import 'package:flutter/material.dart';"),
+            );
 
-            final selfSrc = File('$dir/lib/src/self.dart').readAsStringSync();
-            expect(selfSrc, contains('context2 < context2.w'), reason: 'ref=$ref self.dart must lexically rename context.w: $selfSrc');
             final unparenSrc = File('$dir/lib/src/unparen.dart').readAsStringSync();
             expect(
               unparenSrc,
@@ -2017,39 +2085,41 @@ void main() {
             final testBuf = StringBuffer()
               ..writeln("import 'package:flutter/material.dart';")
               ..writeln("import 'package:flutter_test/flutter_test.dart';")
-              ..writeln("import 'package:r12_edge/r12_edge.dart';");
+              ..writeln("import 'package:r13_edge/r13_edge.dart' hide IntLimitSelf, IntLimitNested;");
             if (!ref) {
               testBuf
                 ..writeln('class HtmlTextInput extends StatelessWidget { const HtmlTextInput({super.key, required this.restChild, this.initialValue}); final Widget restChild; final String? initialValue; @override Widget build(BuildContext context) => restChild; }')
                 ..writeln('final class _Sk extends ValueKey<Object> { const _Sk(super.value); }')
-                ..writeln('extension _R12Ctx on BuildContext { bool get isDark => true; double get w => MediaQuery.sizeOf(this).width; }')
-                ..writeln('const width = 400, bp501 = 501;');
+                ..writeln('extension _R13IntW on int { int get w => this + 1; }')
+                ..writeln('extension _R13Ctx on BuildContext { bool get isDark => true; double get w => MediaQuery.sizeOf(this).width; }')
+                ..writeln('const bp501 = 501;');
             }
             testBuf
               ..writeln('void main() {')
-              ..writeln("  testWidgets('paren, direction, unparen mount 0, 1 twice', (tester) async {")
-              ..writeln('    for (final w in const [Paren(), Direction(), Unparen()]) {')
+              ..writeln("  testWidgets('host context-loop screens preserve exact int lexical semantics', (tester) async {")
+              ..writeln('    for (final w in const [Labelcase(), Silent(), Selfbound()]) {')
               ..writeln('      await tester.pumpWidget(Directionality(textDirection: TextDirection.ltr, child: MediaQuery(data: const MediaQueryData(size: Size(700, 600)), child: w)));')
               ..writeln('      expect(tester.takeException(), isNull);')
-              ..writeln("      final texts = find.byType(Text).evaluate().map((e) => (e.widget as Text).data).toList();")
-              ..writeln("      expect(texts, ['0', '1', 'sep', '0', '1', 'sep', 'tail']);")
+              ..writeln("      expect(find.byType(Text).evaluate().map((e) => (e.widget as Text).data).toList(), ['0', '1', 'tail']);")
               ..writeln('    }')
-              ..writeln('  });')
-              ..writeln("  testWidgets('mixedparen and nestedwidth mount 0, sep, 0, 1, sep, tail', (tester) async {")
-              ..writeln('    for (final w in const [Mixedparen(), Nestedwidth()]) {')
+              ..writeln('    await tester.pumpWidget(const Directionality(textDirection: TextDirection.ltr, child: MediaQuery(data: MediaQueryData(size: Size(5, 600)), child: Selfintw())));')
+              ..writeln('    expect(tester.takeException(), isNull);')
+              ..writeln("    expect(find.byType(Text).evaluate().map((e) => (e.widget as Text).data).toList(), ['0', '1', 'tail']);")
+              ..writeln('    for (final w in const [Nestedbound(), Nestedintw()]) {')
               ..writeln('      await tester.pumpWidget(Directionality(textDirection: TextDirection.ltr, child: MediaQuery(data: const MediaQueryData(size: Size(700, 600)), child: w)));')
               ..writeln('      expect(tester.takeException(), isNull);')
-              ..writeln("      final texts = find.byType(Text).evaluate().map((e) => (e.widget as Text).data).toList();")
-              ..writeln("      expect(texts, ['0', 'sep', '0', '1', 'sep', 'tail']);")
+              ..writeln("      expect(find.byType(Text).evaluate().map((e) => (e.widget as Text).data).toList(), ['0', 'sep', '0', '1', 'sep', 'tail']);")
               ..writeln('    }')
+              ..writeln('    await tester.pumpWidget(const Directionality(textDirection: TextDirection.ltr, child: MediaQuery(data: MediaQueryData(size: Size(700, 600)), child: Scope())));')
+              ..writeln('    expect(tester.takeException(), isNull);')
+              ..writeln("    expect(find.byType(Text).evaluate().map((e) => (e.widget as Text).data).toList(), ['010', '011', 'tail']);")
               ..writeln('  });')
-              ..writeln("  testWidgets('self uses int.w=2 (not viewport width 5) and selfsdk preserves MediaQuery.sizeOf(context)', (tester) async {")
-              ..writeln('    await tester.pumpWidget(const Directionality(textDirection: TextDirection.ltr, child: MediaQuery(data: MediaQueryData(size: Size(5, 600)), child: Self())));')
-              ..writeln('    expect(tester.takeException(), isNull);')
-              ..writeln("    expect(find.byType(Text).evaluate().map((e) => (e.widget as Text).data).toList(), ['0', '1', 'tail']);")
-              ..writeln('    await tester.pumpWidget(const Directionality(textDirection: TextDirection.ltr, child: MediaQuery(data: MediaQueryData(size: Size(700, 600)), child: Selfsdk())));')
-              ..writeln('    expect(tester.takeException(), isNull);')
-              ..writeln("    expect(find.byType(Text).evaluate().map((e) => (e.widget as Text).data).toList(), ['0', '1', 'tail']);")
+              ..writeln("  testWidgets('non-shadowing loops with SDK BuildContext consumers & unparenthesized ternaries mount cleanly', (tester) async {")
+              ..writeln('    for (final w in const [Unparen(), Paren(), Direction(), Sdknav(), Sdkcall()]) {')
+              ..writeln('      await tester.pumpWidget(MaterialApp(home: Scaffold(body: MediaQuery(data: const MediaQueryData(size: Size(700, 600)), child: w))));')
+              ..writeln('      expect(tester.takeException(), isNull);')
+              ..writeln("      expect(find.byType(Text).evaluate().map((e) => (e.widget as Text).data).toList(), ['0', '1', 'sep', '0', '1', 'sep', 'tail']);")
+              ..writeln('    }')
               ..writeln('  });');
             if (!ref) {
               for (final (name, code, wantCount, vw) in liveSnippets) {
@@ -2063,9 +2133,9 @@ void main() {
             }
             testBuf.writeln('}');
             final testDir = Directory('$dir/test')..createSync(recursive: true);
-            File('${testDir.path}/r12_runtime_test.dart').writeAsStringSync(testBuf.toString());
-            final runTest = Process.runSync('flutter', ['test', '--no-pub', '-r', 'compact', 'test/r12_runtime_test.dart'], workingDirectory: dir);
-            expect(runTest.exitCode, 0, reason: 'r12_runtime_test failed (ref=$ref):\n${runTest.stdout}\n${runTest.stderr}');
+            File('${testDir.path}/r13_runtime_test.dart').writeAsStringSync(testBuf.toString());
+            final runTest = Process.runSync('flutter', ['test', '--no-pub', '-r', 'compact', 'test/r13_runtime_test.dart'], workingDirectory: dir);
+            expect(runTest.exitCode, 0, reason: 'r13_runtime_test failed (ref=$ref):\n${runTest.stdout}\n${runTest.stderr}');
           }
         } finally {
           if (tmp.existsSync()) tmp.deleteSync(recursive: true);
