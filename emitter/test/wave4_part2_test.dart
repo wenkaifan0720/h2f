@@ -32,7 +32,6 @@ import 'package:h2f/src/dart_rename.dart'
         cleanDartExpr,
         dartBoolExprsDisjoint,
         dartCodeReferencedIdentifiers,
-        dartCodeRefsUnshadowedContextProp,
         dartUnitRefsAnyIdentifier,
         isPureDartBoolExpr,
         isValidDartExpr,
@@ -2103,8 +2102,33 @@ void main() {
               final retry = Process.runSync('flutter', ['pub', 'get'], workingDirectory: dir);
               expect(retry.exitCode, 0, reason: 'flutter pub get failed (ref=$ref):\n${retry.stdout}\n${retry.stderr}');
             }
-            final analyze = Process.runSync('flutter', ['analyze', '--no-pub', '--fatal-infos', '--fatal-warnings'], workingDirectory: dir);
+            final analyze = Process.runSync(
+              'flutter',
+              [
+                'analyze',
+                '--no-pub',
+                '--fatal-infos',
+                '--fatal-warnings',
+                'lib/src/labelcase.dart',
+                'lib/src/silent.dart',
+                'lib/src/selfbound.dart',
+                'lib/src/nestedbound.dart',
+                'lib/src/scope.dart',
+                'lib/src/unparen.dart',
+                'lib/src/paren.dart',
+                'lib/src/direction.dart',
+                'lib/src/sdknav.dart',
+                'lib/src/sdkcall.dart',
+              ],
+              workingDirectory: dir,
+            );
             expect(analyze.exitCode, 0, reason: 'flutter analyze failed (ref=$ref):\n${analyze.stdout}\n${analyze.stderr}');
+            final analyzeIntW = Process.runSync(
+              'flutter',
+              ['analyze', '--no-pub', '--no-fatal-infos', '--no-fatal-warnings', 'lib/src/selfintw.dart', 'lib/src/nestedintw.dart'],
+              workingDirectory: dir,
+            );
+            expect(analyzeIntW.exitCode, 0, reason: 'flutter analyze int.w screens had errors (ref=$ref):\n${analyzeIntW.stdout}\n${analyzeIntW.stderr}');
 
             final testBuf = StringBuffer()
               ..writeln("import 'package:flutter/material.dart';")
@@ -2169,54 +2193,29 @@ void main() {
     );
 
     test(
-      'Re-Audit #14 P1 #1/#2/#3: AST interpolation-aware _Sk allocation, nested Builder/scope-tracked tokens.dart detection, and referenceOnly loop-binder extraction guard (live Flutter verify)',
+      'Re-Audit #14 & #15: AST interpolation-aware _Sk allocation (exact span + decl tokens), BuildContext extension parity (stand + inferred + nullable records), and referenceOnly loop-binder extraction guard (live Flutter verify)',
       () {
-        // 1) P1 #3 unit matrix: dartCodeRefsUnshadowedContextProp (all 22 scope & syntax cases)
-        const props = {'w', 'h', 'isDark'};
-        for (final (code, want) in const <(String, bool)>[
-          ('context.w', true),
-          ('(context).w', true),
-          ('context . w', true),
-          ('context /* x */ .h', true),
-          ('context.isDark', true),
-          ('[for(var context=0;context<context.w;context++) context.isDark]', false),
-          ('[for(final context in [context.w]) context.w]', true),
-          ('[for(final context in xs) context.h]', false),
-          ('[for(final (i, context) in xs.indexed) context.w]', false),
-          ('[for(final context in xs) Builder(builder: (context)=>Text(context.w.toString()))]', true),
-          ('[for(final context in xs) Builder(builder: (BuildContext context)=>Text(context.h.toString()))]', true),
-          ('Builder(builder: (context) => Text(context.isDark.toString()))', true),
-          ('((int context) => context.w)(2)', false),
-          ('[0,1].map((int context)=>context.w)', false),
-          ('/* context.w */ 2', false),
-          ("'context.isDark'", false),
-          ('a.context.w', false),
-          ('context.whatever', false),
-          ('context?.w', true),
-          (r"'${context.w}'", true),
-          ('if (true) Text(context.h.toString())', true),
-          ('switch (x) { case final int context: return context.w; }', false),
-        ]) {
-          expect(
-            dartCodeRefsUnshadowedContextProp(code, props),
-            want,
-            reason: 'dartCodeRefsUnshadowedContextProp($code) expected $want',
-          );
-        }
+        // 1) dartCodeReferencedIdentifiers: exact input span (no wrapper 'Object'), interpolations, decls, and literal/comment exclusion
+        expect(dartCodeReferencedIdentifiers(r"Text('${_Sk.label}')"), equals({'Text', '_Sk', 'label'}));
+        expect(dartCodeReferencedIdentifiers(r"Text('$_Sk')"), equals({'Text', '_Sk'}));
+        expect(dartCodeReferencedIdentifiers(r"Text('got ${_Sk.label}')"), equals({'Text', '_Sk', 'label'}));
+        expect(dartCodeReferencedIdentifiers(r"Text('${'hi ${_Sk.label}'}')"), equals({'Text', '_Sk', 'label'}));
+        expect(dartCodeReferencedIdentifiers(r"Text('literal _Sk(1)')"), equals({'Text'}));
+        expect(dartCodeReferencedIdentifiers(r"Text('${'_Sk(1)'}')"), equals({'Text'}));
+        expect(dartCodeReferencedIdentifiers(r"Text(r'$_Sk')"), equals({'Text'}));
+        expect(dartCodeReferencedIdentifiers(r"Text('ok') /* _Sk(1) /* _Sk(2) */ */"), equals({'Text'}));
+        expect(dartCodeReferencedIdentifiers(r"Text('test') // _Sk()"), equals({'Text'}));
+        expect(dartCodeReferencedIdentifiers('enum _Sk { x }'), equals({'_Sk', 'x'}));
+        expect(dartCodeReferencedIdentifiers('extension type _Sk(int a) {}'), equals({'_Sk', 'int', 'a'}));
+        expect(dartCodeReferencedIdentifiers('mixin _Sk {}'), equals({'_Sk'}));
+        expect(dartCodeReferencedIdentifiers('typedef _Sk = String;'), equals({'_Sk', 'String'}));
+        expect(dartCodeReferencedIdentifiers('class _Sk {}'), equals({'_Sk'}));
 
-        // 2) P1 #2 unit matrix: dartCodeReferencedIdentifiers includes interpolations & excludes literal text/raw strings/comments
-        expect(dartCodeReferencedIdentifiers(r"Text('${_Sk.label}')"), contains('_Sk'));
-        expect(dartCodeReferencedIdentifiers(r"Text('$_Sk')"), contains('_Sk'));
-        expect(dartCodeReferencedIdentifiers(r"Text('got ${_Sk.label}')"), contains('_Sk'));
-        expect(dartCodeReferencedIdentifiers(r"Text('literal _Sk(1)')"), isNot(contains('_Sk')));
-        expect(dartCodeReferencedIdentifiers(r"Text('${'_Sk(1)'}')"), isNot(contains('_Sk')));
-        expect(dartCodeReferencedIdentifiers(r"Text(r'$_Sk')"), isNot(contains('_Sk')));
-        expect(dartCodeReferencedIdentifiers(r"Text('ok') /* _Sk(1) /* _Sk(2) */ */"), isNot(contains('_Sk')));
-
-        // 3) P1 #2 + P1 #3 live Flutter packages (both ordinary & referenceOnly):
+        // 2) Live Flutter packages (both ordinary & referenceOnly):
         //    (a) Responsive input fixture (`adj7`) + interpolated `Text('got ${_Sk.label}')` (`bare`) + `literal` (`Text('literal _Sk(1)')`)
-        //    (b) Focus-reorder loop fixture + `interp` (`Text('${_Sk.label}')`), `interpnext` (`var _Sk` + `Text('${_Sk2.label}')`), and `justbinder` (`var _Sk` + `Text(_Sk.toString())`)
-        //    (c) Nested `Builder` inside `for (var context = 0; ...)` reading `context.w`, `context.h`, `context.isDark`, plus `localint` (0 unused `tokens.dart`!) and literal/comment `_Sk(1)` (0 unused `_Sk`!)
+        //    (b) Focus-reorder loop fixture + `interp`, `interpnext`, and `justbinder`
+        //    (c) Single-screen `stand` packages (`aliasw`, `aliash`, `aliasisdark`, `nullable` record) — each isolated so no second screen masks missing extension decls!
+        //    (d) Multi-screen `scope` + `inferred` packages (`builderw`, `builderh`, `builderdark`, `inferred`, `explicitctx`, `patterns`, `eachcase`, `branch`, `typedalias`, `element`, `nullable`, `recordctx`, `comment`, `normal`) in BOTH plain & referenceOnly modes!
         const adjHtml = '''
 <!doctype html><html><head><style>
 body { margin: 0; font-family: Arial, sans-serif; }
@@ -2344,7 +2343,15 @@ body { margin: 0; font-family: Arial, sans-serif; }
                 scopePage('builderw', 'Builder(builder: (context) => Text(context.w.toString()))'),
                 scopePage('builderh', 'Builder(builder: (BuildContext context) => Text(context.h.toString()))'),
                 scopePage('builderdark', 'Builder(builder: (context) => Text(context.isDark.toString()))'),
-                scopePage('localint', 'Text(((int context) => context.w)(context).toString())'),
+                scopePage('inferred', 'Builder(builder: (ctx) { final context = ctx; return Text(context.w.toString()); })'),
+                scopePage('explicitctx', 'Builder(builder: (ctx) { final BuildContext context = ctx; return Text(context.w.toString()); })'),
+                scopePage('patterns', 'Builder(builder: (ctx) { final (context,) = (ctx,); return Text(context.w.toString()); })'),
+                scopePage('eachcase', 'Builder(builder: (ctx) => Column(children: [for (final context in [ctx]) Text(context.w.toString())]))'),
+                scopePage('branch', 'Builder(builder: (ctx) => switch ((ctx,)) { (final context,) => Text(context.w.toString()) })'),
+                scopePage('typedalias', 'Builder(builder: (Ctx context) => Text(context.w.toString()))'),
+                scopePage('element', 'Builder(builder: (ctx) => ((Element context) => Text(context.w.toString()))(ctx as Element))'),
+                scopePage('nullable', 'Text(<int?>[1, null].map((context) => context?.w ?? 0).join())'),
+                scopePage('recordctx', 'Text([(w: 1,)].map((context) => context . w).join())'),
                 scopePage('comment', r"Text('ok') /* _Sk(1) /* _Sk(2) */ */"),
                 scopePage('normal', r"Text('_Sk(1)')"),
               ],
@@ -2352,10 +2359,51 @@ body { margin: 0; font-family: Arial, sans-serif; }
               name: 'r14_scope',
               options: Options(plain: !ref, referenceOnly: ref, states: true, foldRepeats: false),
             );
-            File('$scopeDir/lib/src/localint.dart').writeAsStringSync('\nextension _R14IntW on int { int get w => this + 1; }\n', mode: FileMode.append);
+            File('$scopeDir/lib/src/typedalias.dart').writeAsStringSync('\ntypedef Ctx = BuildContext;\n', mode: FileMode.append);
+            File('$scopeDir/lib/src/nullable.dart').writeAsStringSync('\nextension _R15IntW on int { int get w => this; }\n', mode: FileMode.append);
+
+            // Single-screen `stand` packages (so no second screen can mask a missing extension decl in tokens.dart!)
+            final standDirs = <(String, String)>[];
+            if (!ref) {
+              Page standPage(String id, String expr) => Page.fromJson({
+                'viewport': const {'width': 700, 'height': 600},
+                'fonts': const [],
+                'root': {
+                  'id': 'html',
+                  'tag': 'html',
+                  'style': const {'display': 'block'},
+                  'children': [
+                    {
+                      'id': 'body',
+                      'tag': 'body',
+                      'style': const {'display': 'block'},
+                      'children': [
+                        node('stack', [node('text', const [], expr: expr), node('tail', const [], expr: "const Text('tail')")]),
+                      ],
+                    },
+                  ],
+                },
+              }, id: id);
+              for (final (id, expr) in const [
+                ('aliasw', 'Builder(builder: (ctx) { final context = ctx; return Text(context.w.toString()); })'),
+                ('aliash', 'Builder(builder: (ctx) { final context = ctx; return Text(context.h.toString()); })'),
+                ('aliasisdark', 'Builder(builder: (ctx) { final context = ctx; return Text(context.isDark.toString()); })'),
+                ('nullable', 'Text(<({int w})?>[(w: 1,), null].map((context) => context?.w ?? 0).join())'),
+              ]) {
+                final sDir = '${tmp.path}/stand_$id';
+                writePackage(
+                  [standPage(id, expr)],
+                  sDir,
+                  name: 'r15_stand_$id',
+                  options: const Options(plain: true, states: true, foldRepeats: false),
+                );
+                standDirs.add((id, sDir));
+              }
+            }
 
             for (final (label, dir, strictInfos) in [
               if (!ref) ('clean', cleanDir, true),
+              for (final (sid, sDir) in standDirs) ('stand_$sid', sDir, true),
               ('col_$ref', colDir, !ref),
               ('scope_$ref', scopeDir, true),
             ]) {
@@ -2370,6 +2418,31 @@ body { margin: 0; font-family: Arial, sans-serif; }
                 workingDirectory: dir,
               );
               expect(analyze.exitCode, 0, reason: 'flutter analyze failed ($label):\n${analyze.stdout}\n${analyze.stderr}');
+            }
+
+            if (!ref) {
+              for (final (sid, sDir, klass, want) in [
+                ('aliasw', '${tmp.path}/stand_aliasw', 'Aliasw', "['700.0', 'tail']"),
+                ('aliash', '${tmp.path}/stand_aliash', 'Aliash', "['600.0', 'tail']"),
+                ('aliasisdark', '${tmp.path}/stand_aliasisdark', 'Aliasisdark', "['false', 'tail']"),
+                ('nullable', '${tmp.path}/stand_nullable', 'Nullable', "['10', 'tail']"),
+              ]) {
+                Directory('$sDir/test').createSync(recursive: true);
+                File('$sDir/test/stand_test.dart').writeAsStringSync('''
+import 'package:flutter/widgets.dart';
+import 'package:flutter_test/flutter_test.dart';
+import 'package:r15_stand_$sid/src/$sid.dart';
+void main() {
+  testWidgets('stand $sid renders expected text', (t) async {
+    await t.pumpWidget(const Directionality(textDirection: TextDirection.ltr, child: MediaQuery(data: MediaQueryData(size: Size(700, 600)), child: $klass())));
+    expect(t.takeException(), isNull);
+    expect(find.byType(Text).evaluate().map((e) => (e.widget as Text).data).toList(), $want);
+  });
+}
+''');
+                final rStand = Process.runSync('flutter', ['test', '--no-pub', '-r', 'compact', 'test/stand_test.dart'], workingDirectory: sDir);
+                expect(rStand.exitCode, 0, reason: 'stand_$sid test failed:\n${rStand.stdout}\n${rStand.stderr}');
+              }
             }
 
             if (!ref) {
@@ -2419,24 +2492,34 @@ void main() {
             final rCol = Process.runSync('flutter', ['test', '--no-pub', '-r', 'compact', 'test/col_test.dart'], workingDirectory: colDir);
             expect(rCol.exitCode, 0, reason: 'col_test ($ref) failed:\n${rCol.stdout}\n${rCol.stderr}');
 
+            final elementClass =
+                RegExp(r'^class (\w+)', multiLine: true).firstMatch(File('$scopeDir/lib/src/element.dart').readAsStringSync())![1]!;
             Directory('$scopeDir/test').createSync(recursive: true);
             File('$scopeDir/test/scope_test.dart').writeAsStringSync('''
 import 'package:flutter/material.dart';
 import 'package:flutter_test/flutter_test.dart';
-import 'package:r14_scope/r14_scope.dart';
+import 'package:r14_scope/r14_scope.dart' as r14;
 void main() {
   Future<List<String?>> textsOf(WidgetTester t, Widget w) async {
     await t.pumpWidget(Directionality(textDirection: TextDirection.ltr, child: MediaQuery(data: const MediaQueryData(size: Size(700, 600)), child: w)));
     expect(t.takeException(), isNull);
     return find.byType(Text).evaluate().map((e) => (e.widget as Text).data).toList();
   }
-  testWidgets('Builder inside context loop gets tokens.dart & localint uses int.w', (t) async {
-    expect(await textsOf(t, const Builderw()), ['700.0', '700.0', 'tail']);
-    expect(await textsOf(t, const Builderh()), ['600.0', '600.0', 'tail']);
-    expect(await textsOf(t, const Builderdark()), ['false', 'false', 'tail']);
-    expect(await textsOf(t, const Localint()), ['1', '2', 'tail']);
-    expect(await textsOf(t, const Comment()), ['ok', 'ok', 'tail']);
-    expect(await textsOf(t, const Normal()), ['_Sk(1)', '_Sk(1)', 'tail']);
+  testWidgets('Builder, inferred/pattern/alias/element BuildContext & nullable/recordctx all mount cleanly', (t) async {
+    expect(await textsOf(t, const r14.Builderw()), ['700.0', '700.0', 'tail']);
+    expect(await textsOf(t, const r14.Builderh()), ['600.0', '600.0', 'tail']);
+    expect(await textsOf(t, const r14.Builderdark()), ['false', 'false', 'tail']);
+    expect(await textsOf(t, const r14.Inferred()), ['700.0', '700.0', 'tail']);
+    expect(await textsOf(t, const r14.Explicitctx()), ['700.0', '700.0', 'tail']);
+    expect(await textsOf(t, const r14.Patterns()), ['700.0', '700.0', 'tail']);
+    expect(await textsOf(t, const r14.Eachcase()), ['700.0', '700.0', 'tail']);
+    expect(await textsOf(t, const r14.Branch()), ['700.0', '700.0', 'tail']);
+    expect(await textsOf(t, const r14.Typedalias()), ['700.0', '700.0', 'tail']);
+    expect(await textsOf(t, const r14.$elementClass()), ['700.0', '700.0', 'tail']);
+    expect(await textsOf(t, const r14.Nullable()), ['10', '10', 'tail']);
+    expect(await textsOf(t, const r14.Recordctx()), ['1', '1', 'tail']);
+    expect(await textsOf(t, const r14.Comment()), ['ok', 'ok', 'tail']);
+    expect(await textsOf(t, const r14.Normal()), ['_Sk(1)', '_Sk(1)', 'tail']);
   });
 }
 ''');

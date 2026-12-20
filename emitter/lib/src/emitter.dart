@@ -1578,17 +1578,12 @@ class Emitter {
     final screenUsesAppVars = allParts.any(appVarsRx.hasMatch);
     final screenUsesTokens = screenTokensUsed.isNotEmpty || screenUsesAppVars;
     usesPlaceholders = allParts.any(_slotUse.hasMatch);
-    bool usesDarkIn(String s) =>
-        s.contains('context') && s.contains('isDark') && dartCodeRefsUnshadowedContextProp(s, const {'isDark'});
-    bool usesViewportIn(String s) =>
-        s.contains('context') &&
-        (s.contains('w') || s.contains('h')) &&
-        dartCodeRefsUnshadowedContextProp(s, const {'w', 'h'});
-    final screenUsesDark = allParts.any(usesDarkIn);
-    usesDark = combinedParts.any(usesDarkIn);
+    final screenUsesDark = allParts.any((s) => s.contains('context.isDark'));
+    usesDark = combinedParts.any((s) => s.contains('context.isDark'));
+    final viewportRx = RegExp(r'\bcontext\.[wh]\b');
     final bpRx = RegExp(r'\.bp(?:<[^>]+>)?\(');
-    final screenUsesViewport = allParts.any(usesViewportIn);
-    usesViewport = combinedParts.any(usesViewportIn);
+    final screenUsesViewport = allParts.any(viewportRx.hasMatch);
+    usesViewport = combinedParts.any(viewportRx.hasMatch);
     final screenUsesBp = allParts.any(bpRx.hasMatch);
     usesBp = combinedParts.any(bpRx.hasMatch);
     final screenCodeOnly = stripDartStringsAndComments(allParts.join('\n'));
