@@ -89,29 +89,57 @@ bool dartExprRefsIdentifier(String code, String name) {
   return true;
 }
 
-/// Returns whether Dart snippet [code] (unit, expression, or statements) has an
-/// unshadowed `context.<prop>` property read for any name in [props] (ignoring
-/// accesses where a local declaration such as `for (var context = 0; ...)`
-/// shadows `BuildContext context`).
-bool dartCodeRefsUnshadowedContextProp(String code, Set<String> props) {
-  if (props.isEmpty || !code.contains('context')) return false;
-  if (!props.any((p) => code.contains('.$p'))) return false;
-  for (final (prefix, suffix) in const [
+/// Collects all Dart identifiers referenced in executable code inside [code]
+/// (including string interpolations such as `'${_Sk.label}'` and `'$_Sk'`, type
+/// annotations, variable/class/function declarations, and expressions), while
+/// excluding plain string literal text, raw strings (`r'$_Sk'`), and comments.
+///
+/// Falls back conservatively to a word scan if [code] fails to parse cleanly in
+/// all modes so callers never miss a conflicting identifier.
+Set<String> dartCodeReferencedIdentifiers(String code) {
+  if (code.trim().isEmpty) return const {};
+  final fnName = code.contains('__h2f_id__') ? '__h2f_id2__' : '__h2f_id__';
+  for (final (prefix, suffix) in [
+    ('Object? $fnName() => (\n', '\n);'),
+    ('Object? $fnName() => [\n', '\n];'),
+    ('void $fnName() {\n', '\n}'),
     ('', ''),
-    ('Object? __h2f_ctx__() => (\n', '\n);'),
-    ('void __h2f_ctx__() {\n', '\n}'),
   ]) {
     final parsed = parseString(content: '$prefix$code$suffix', throwIfDiagnostics: false);
     if (parsed.errors.isEmpty) {
-      final collector = _FreeVarRenamer(
-        oldId: 'context',
-        newId: 'context',
-        baseOffset: prefix.length,
-        endOffset: prefix.length + code.length,
-        onlyPropTargets: props,
-      );
-      parsed.unit.accept(collector);
-      return collector.edits.isNotEmpty;
+      final out = <String>{};
+      parsed.unit.accept(_AllIdentCollector(out));
+      out.remove(fnName);
+      return out;
+    }
+  }
+  return {for (final m in RegExp(r'\b[A-Za-z_]\w*\b').allMatches(code)) m[0]!};
+}
+
+/// Returns whether Dart snippet [code] (unit, expression, collection element,
+/// or statements) has an unshadowed `BuildContext` property read `context.<prop>`
+/// for any name in [props].
+///
+/// Uses a scoped AST visitor that keeps walking inside shadowed subtrees so a
+/// nested `Builder(builder: (context) => context.w)` or `(BuildContext context)`
+/// inside `for (var context = 0; ...)` is still detected, while `(int context) =>
+/// context.w`, `for (var context = 0; context < context.w; ...)`, comments, and
+/// plain string literals are not misclassified.
+bool dartCodeRefsUnshadowedContextProp(String code, Set<String> props) {
+  if (props.isEmpty || !code.contains('context')) return false;
+  if (!props.any(code.contains)) return false;
+  final fnName = code.contains('__h2f_ctx__') ? '__h2f_ctx2__' : '__h2f_ctx__';
+  for (final (prefix, suffix) in [
+    ('', ''),
+    ('Object? $fnName() => (\n', '\n);'),
+    ('Object? $fnName() => [\n', '\n];'),
+    ('void $fnName() {\n', '\n}'),
+  ]) {
+    final parsed = parseString(content: '$prefix$code$suffix', throwIfDiagnostics: false);
+    if (parsed.errors.isEmpty) {
+      final finder = _ContextPropRefFinder(props);
+      parsed.unit.accept(finder);
+      return finder.found;
     }
   }
   return true;
@@ -804,33 +832,13 @@ final class _FreeVarRenamer extends RecursiveAstVisitor<void> {
     required this.newId,
     required this.baseOffset,
     required this.endOffset,
-    this.onlyPropTargets,
   });
 
   final String oldId;
   final String newId;
   final int baseOffset;
   final int endOffset;
-  final Set<String>? onlyPropTargets;
   final List<_TextEdit> edits = [];
-
-  bool _matchesOnlyPropTargets(SimpleIdentifier node) {
-    final targets = onlyPropTargets;
-    if (targets == null) return true;
-    AstNode inner = node;
-    AstNode? p = node.parent;
-    while (p is ParenthesizedExpression) {
-      inner = p;
-      p = p.parent;
-    }
-    if (p is PrefixedIdentifier && identical(p.prefix, inner)) {
-      return targets.contains(p.identifier.name);
-    }
-    if (p is PropertyAccess && !p.isCascaded && identical(p.target, inner)) {
-      return targets.contains(p.propertyName.name);
-    }
-    return false;
-  }
 
   void _record(int start, int end, String replacement) {
     if (start >= baseOffset && end <= endOffset) {
@@ -840,7 +848,7 @@ final class _FreeVarRenamer extends RecursiveAstVisitor<void> {
 
   @override
   void visitSimpleIdentifier(SimpleIdentifier node) {
-    if (node.name == oldId && _matchesOnlyPropTargets(node)) {
+    if (node.name == oldId) {
       _record(node.offset, node.end, newId);
     }
   }
@@ -975,7 +983,7 @@ final class _FreeVarRenamer extends RecursiveAstVisitor<void> {
       for (final p in params) {
         p.defaultClause?.accept(this);
       }
-      if (onlyPropTargets == null && params.any((p) => p.name?.lexeme == oldId)) return;
+      if (params.any((p) => p.name?.lexeme == oldId)) return;
     }
     node.body.accept(this);
   }
@@ -1798,4 +1806,468 @@ final class _UnitFreeRefFinder extends RecursiveAstVisitor<void> {
 
   @override
   void visitCommentReference(CommentReference node) {}
+}
+
+final class _AllIdentCollector extends RecursiveAstVisitor<void> {
+  _AllIdentCollector(this.out);
+
+  final Set<String> out;
+
+  @override
+  void visitSimpleIdentifier(SimpleIdentifier node) {
+    out.add(node.name);
+    super.visitSimpleIdentifier(node);
+  }
+
+  @override
+  void visitNamedType(NamedType node) {
+    out.add(node.name.lexeme);
+    super.visitNamedType(node);
+  }
+
+  @override
+  void visitVariableDeclaration(VariableDeclaration node) {
+    out.add(node.name.lexeme);
+    super.visitVariableDeclaration(node);
+  }
+
+  @override
+  void visitDeclaredIdentifier(DeclaredIdentifier node) {
+    out.add(node.name.lexeme);
+    super.visitDeclaredIdentifier(node);
+  }
+
+  @override
+  void visitDeclaredVariablePattern(DeclaredVariablePattern node) {
+    out.add(node.name.lexeme);
+    super.visitDeclaredVariablePattern(node);
+  }
+
+  @override
+  void visitAssignedVariablePattern(AssignedVariablePattern node) {
+    out.add(node.name.lexeme);
+    super.visitAssignedVariablePattern(node);
+  }
+
+  @override
+  void visitFormalParameterList(FormalParameterList node) {
+    for (final p in node.parameters) {
+      if (p.name case final tok?) out.add(tok.lexeme);
+    }
+    super.visitFormalParameterList(node);
+  }
+
+  @override
+  void visitFunctionDeclaration(FunctionDeclaration node) {
+    out.add(node.name.lexeme);
+    super.visitFunctionDeclaration(node);
+  }
+
+  @override
+  void visitMethodDeclaration(MethodDeclaration node) {
+    out.add(node.name.lexeme);
+    super.visitMethodDeclaration(node);
+  }
+
+  @override
+  void visitClassDeclaration(ClassDeclaration node) {
+    out.add(node.namePart.typeName.lexeme);
+    super.visitClassDeclaration(node);
+  }
+
+  @override
+  void visitCatchClauseParameter(CatchClauseParameter node) {
+    out.add(node.name.lexeme);
+    super.visitCatchClauseParameter(node);
+  }
+
+  @override
+  void visitTypeParameter(TypeParameter node) {
+    out.add(node.name.lexeme);
+    super.visitTypeParameter(node);
+  }
+
+  @override
+  void visitImportPrefixReference(ImportPrefixReference node) {
+    out.add(node.name.lexeme);
+    super.visitImportPrefixReference(node);
+  }
+
+  @override
+  void visitComment(Comment node) {}
+
+  @override
+  void visitCommentReference(CommentReference node) {}
+}
+
+final class _ContextPropRefFinder extends RecursiveAstVisitor<void> {
+  _ContextPropRefFinder(this.targets);
+
+  final Set<String> targets;
+  final List<bool> _ctxIsBuildContext = [true];
+  bool found = false;
+
+  bool get _isBuildContext => _ctxIsBuildContext.last;
+
+  void _withCtx(bool isBuildCtx, void Function() fn) {
+    _ctxIsBuildContext.add(isBuildCtx);
+    try {
+      fn();
+    } finally {
+      _ctxIsBuildContext.removeLast();
+    }
+  }
+
+  static bool _typeIsBuildContext(TypeAnnotation? type, {required bool untypedValue}) {
+    if (type == null) return untypedValue;
+    if (type is NamedType) return type.name.lexeme == 'BuildContext';
+    return false;
+  }
+
+  static bool? _formalParamContextState(FormalParameterList? params) {
+    if (params == null) return null;
+    for (final p in params.parameters) {
+      if (p.name?.lexeme != 'context') continue;
+      TypeAnnotation? type;
+      for (final child in p.childEntities) {
+        if (child is FormalParameterList || child is FunctionTypedFormalParameterSuffix) {
+          return false;
+        }
+        if (child is TypeAnnotation && type == null) {
+          type = child;
+        }
+      }
+      return _typeIsBuildContext(type, untypedValue: true);
+    }
+    return null;
+  }
+
+  static bool? _patternContextState(DartPattern pattern) {
+    bool? state;
+    void scan(AstNode n) {
+      if (n is DeclaredVariablePattern && n.name.lexeme == 'context') {
+        state = _typeIsBuildContext(n.type, untypedValue: false);
+        return;
+      }
+      for (final child in n.childEntities) {
+        if (child is AstNode) scan(child);
+      }
+    }
+
+    scan(pattern);
+    return state;
+  }
+
+  static Expression? _unwrapParens(Expression? e) {
+    var cur = e;
+    while (cur is ParenthesizedExpression) {
+      cur = cur.expression;
+    }
+    return cur;
+  }
+
+  @override
+  void visitPrefixedIdentifier(PrefixedIdentifier node) {
+    if (found) return;
+    if (_isBuildContext && node.prefix.name == 'context' && targets.contains(node.identifier.name)) {
+      found = true;
+      return;
+    }
+  }
+
+  @override
+  void visitPropertyAccess(PropertyAccess node) {
+    if (found) return;
+    if (!node.isCascaded && _isBuildContext && targets.contains(node.propertyName.name)) {
+      final t = _unwrapParens(node.target);
+      if (t is SimpleIdentifier && t.name == 'context') {
+        found = true;
+        return;
+      }
+    }
+    node.target?.accept(this);
+  }
+
+  @override
+  void visitCascadeExpression(CascadeExpression node) {
+    if (found) return;
+    final t = _unwrapParens(node.target);
+    if (_isBuildContext && t is SimpleIdentifier && t.name == 'context') {
+      for (final sec in node.cascadeSections) {
+        if (sec is PropertyAccess && sec.isCascaded && targets.contains(sec.propertyName.name)) {
+          found = true;
+          return;
+        }
+      }
+    }
+    super.visitCascadeExpression(node);
+  }
+
+  @override
+  void visitMethodDeclaration(MethodDeclaration node) {
+    if (found) return;
+    if (node.parameters case final pl?) {
+      for (final p in pl.parameters) {
+        p.defaultClause?.accept(this);
+        if (found) return;
+      }
+    }
+    final next = _formalParamContextState(node.parameters);
+    if (next != null) {
+      _withCtx(next, () => node.body.accept(this));
+    } else {
+      node.body.accept(this);
+    }
+  }
+
+  @override
+  void visitFunctionExpression(FunctionExpression node) {
+    if (found) return;
+    if (node.parameters case final pl?) {
+      for (final p in pl.parameters) {
+        p.defaultClause?.accept(this);
+        if (found) return;
+      }
+    }
+    final next = _formalParamContextState(node.parameters);
+    if (next != null) {
+      _withCtx(next, () => node.body.accept(this));
+    } else {
+      node.body.accept(this);
+    }
+  }
+
+  void _visitStatements(NodeList<Statement> statements) {
+    _withCtx(_isBuildContext, () {
+      for (final stmt in statements) {
+        if (found) return;
+        if (stmt is VariableDeclarationStatement) {
+          for (final v in stmt.variables.variables) {
+            v.initializer?.accept(this);
+            if (found) return;
+            if (v.name.lexeme == 'context') {
+              _ctxIsBuildContext[_ctxIsBuildContext.length - 1] = _typeIsBuildContext(
+                stmt.variables.type,
+                untypedValue: false,
+              );
+            }
+          }
+        } else if (stmt is PatternVariableDeclarationStatement) {
+          stmt.declaration.expression.accept(this);
+          if (found) return;
+          if (_patternContextState(stmt.declaration.pattern) case final next?) {
+            _ctxIsBuildContext[_ctxIsBuildContext.length - 1] = next;
+          }
+        } else if (stmt is FunctionDeclarationStatement && stmt.functionDeclaration.name.lexeme == 'context') {
+          _ctxIsBuildContext[_ctxIsBuildContext.length - 1] = false;
+          stmt.accept(this);
+        } else {
+          stmt.accept(this);
+        }
+      }
+    });
+  }
+
+  @override
+  void visitBlock(Block node) {
+    if (found) return;
+    _visitStatements(node.statements);
+  }
+
+  @override
+  void visitSwitchStatement(SwitchStatement node) {
+    if (found) return;
+    node.expression.accept(this);
+    if (found) return;
+    bool? sharedNext;
+    for (final member in node.members) {
+      if (found) return;
+      switch (member) {
+        case SwitchPatternCase c:
+          final next = _patternContextState(c.guardedPattern.pattern);
+          if (next != null) {
+            _withCtx(next, () => c.guardedPattern.whenClause?.accept(this));
+            sharedNext = next;
+          } else {
+            c.guardedPattern.whenClause?.accept(this);
+          }
+        case SwitchCase c:
+          c.expression.accept(this);
+        case SwitchDefault _:
+          break;
+      }
+      if (found) return;
+      if (member.statements.isNotEmpty) {
+        if (sharedNext != null) {
+          _withCtx(sharedNext, () => _visitStatements(member.statements));
+        } else {
+          _visitStatements(member.statements);
+        }
+        sharedNext = null;
+      }
+    }
+  }
+
+  void _visitForLoop(ForLoopParts parts, AstNode body) {
+    if (found) return;
+    switch (parts) {
+      case ForPartsWithDeclarations p:
+        bool? next;
+        for (final v in p.variables.variables) {
+          if (next != null) {
+            _withCtx(next, () => v.initializer?.accept(this));
+          } else {
+            v.initializer?.accept(this);
+          }
+          if (found) return;
+          if (v.name.lexeme == 'context') {
+            next = _typeIsBuildContext(p.variables.type, untypedValue: false);
+          }
+        }
+        void visitRest() {
+          p.condition?.accept(this);
+          if (found) return;
+          for (final u in p.updaters) {
+            u.accept(this);
+            if (found) return;
+          }
+          body.accept(this);
+        }
+
+        if (next != null) {
+          _withCtx(next, visitRest);
+        } else {
+          visitRest();
+        }
+      case ForPartsWithPattern p:
+        p.variables.expression.accept(this);
+        if (found) return;
+        final next = _patternContextState(p.variables.pattern);
+        void visitRest() {
+          p.condition?.accept(this);
+          if (found) return;
+          for (final u in p.updaters) {
+            u.accept(this);
+            if (found) return;
+          }
+          body.accept(this);
+        }
+
+        if (next != null) {
+          _withCtx(next, visitRest);
+        } else {
+          visitRest();
+        }
+      case ForEachPartsWithDeclaration p:
+        p.iterable.accept(this);
+        if (found) return;
+        if (p.loopVariable.name.lexeme == 'context') {
+          _withCtx(_typeIsBuildContext(p.loopVariable.type, untypedValue: false), () => body.accept(this));
+        } else {
+          body.accept(this);
+        }
+      case ForEachPartsWithPattern p:
+        p.iterable.accept(this);
+        if (found) return;
+        final next = _patternContextState(p.pattern);
+        if (next != null) {
+          _withCtx(next, () => body.accept(this));
+        } else {
+          body.accept(this);
+        }
+      case ForPartsWithExpression p:
+        p.accept(this);
+        if (!found) body.accept(this);
+      case ForEachPartsWithIdentifier p:
+        p.iterable.accept(this);
+        if (!found) body.accept(this);
+    }
+  }
+
+  @override
+  void visitForStatement(ForStatement node) => _visitForLoop(node.forLoopParts, node.body);
+
+  @override
+  void visitForElement(ForElement node) => _visitForLoop(node.forLoopParts, node.body);
+
+  @override
+  void visitIfStatement(IfStatement node) {
+    if (found) return;
+    node.expression.accept(this);
+    if (found) return;
+    final cc = node.caseClause;
+    final next = cc == null ? null : _patternContextState(cc.guardedPattern.pattern);
+    void visitThen() {
+      cc?.guardedPattern.whenClause?.accept(this);
+      if (!found) node.thenStatement.accept(this);
+    }
+
+    if (next != null) {
+      _withCtx(next, visitThen);
+    } else {
+      visitThen();
+    }
+    if (!found) node.elseStatement?.accept(this);
+  }
+
+  @override
+  void visitIfElement(IfElement node) {
+    if (found) return;
+    node.expression.accept(this);
+    if (found) return;
+    final cc = node.caseClause;
+    final next = cc == null ? null : _patternContextState(cc.guardedPattern.pattern);
+    void visitThen() {
+      cc?.guardedPattern.whenClause?.accept(this);
+      if (!found) node.thenElement.accept(this);
+    }
+
+    if (next != null) {
+      _withCtx(next, visitThen);
+    } else {
+      visitThen();
+    }
+    if (!found) node.elseElement?.accept(this);
+  }
+
+  @override
+  void visitSwitchExpression(SwitchExpression node) {
+    if (found) return;
+    node.expression.accept(this);
+    for (final c in node.cases) {
+      if (found) return;
+      final next = _patternContextState(c.guardedPattern.pattern);
+      void visitArm() {
+        c.guardedPattern.whenClause?.accept(this);
+        if (!found) c.expression.accept(this);
+      }
+
+      if (next != null) {
+        _withCtx(next, visitArm);
+      } else {
+        visitArm();
+      }
+    }
+  }
+
+  @override
+  void visitCatchClause(CatchClause node) {
+    if (found) return;
+    final shadows =
+        node.exceptionParameter?.name.lexeme == 'context' || node.stackTraceParameter?.name.lexeme == 'context';
+    if (shadows) {
+      _withCtx(false, () => node.body.accept(this));
+    } else {
+      node.body.accept(this);
+    }
+  }
+
+  @override
+  void visitComment(Comment node) {}
+
+  @override
+  void visitCommentReference(CommentReference node) {}
+
+  @override
+  void visitAnnotation(Annotation node) {}
 }

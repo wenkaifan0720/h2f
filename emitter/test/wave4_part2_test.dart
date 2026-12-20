@@ -31,6 +31,8 @@ import 'package:h2f/src/dart_rename.dart'
     show
         cleanDartExpr,
         dartBoolExprsDisjoint,
+        dartCodeReferencedIdentifiers,
+        dartCodeRefsUnshadowedContextProp,
         dartUnitRefsAnyIdentifier,
         isPureDartBoolExpr,
         isValidDartExpr,
@@ -1544,6 +1546,7 @@ body { margin: 0; font-family: Arial, sans-serif; }
           final refPages = <Page>[
             makeFocusReorderLoopPage('slot_sk', binder: '_Sk', hostRepeat: false),
             makeFocusReorderLoopPage('host_sk', binder: '_Sk', hostRepeat: true),
+            makeFocusReorderLoopPage('slot_ctx', binder: 'context', hostRepeat: false),
             makeFocusReorderLoopPage('host_vk', binder: 'ValueKey', hostRepeat: true),
             makeFocusReorderLoopPage('slot_vk', binder: 'ValueKey', hostRepeat: false),
             makeFocusReorderLoopPage('slot_low_sk', binder: '_sk', hostRepeat: false),
@@ -1589,12 +1592,33 @@ body { margin: 0; font-family: Arial, sans-serif; }
           );
 
           // In referenceOnly mode, host loop variables are preserved verbatim and the private key class allocates a collision-free name (`_Sk2` when `_Sk` is used)!
+          // And `slot_ctx` keeps `context.isOn(...)` OUTSIDE `for (var context = 0; ...)` so BuildContext is never shadowed by the int loop binder.
           for (final id in const ['slot_sk', 'host_sk']) {
-            final splitFile = File('$refDir/lib/src/screens/$id/$id.dart');
+            final splitDir = Directory('$refDir/lib/src/screens/$id');
             final flatFile = File('$refDir/lib/src/screens/$id.dart');
-            final src = (splitFile.existsSync() ? splitFile : flatFile).readAsStringSync();
+            final mainFile = splitDir.existsSync() ? File('${splitDir.path}/$id.dart') : flatFile;
+            final src = mainFile.readAsStringSync();
+            final libSrc = splitDir.existsSync()
+                ? splitDir
+                    .listSync()
+                    .whereType<File>()
+                    .where((f) => f.path.endsWith('.dart'))
+                    .map((f) => f.readAsStringSync())
+                    .join('\n')
+                : src;
             expect(src, contains('_Sk2((0, _Sk))'), reason: 'ref/$id must use collision-free _Sk2 key class: $src');
-            expect(src, contains('final class _Sk2 extends ValueKey<Object>'), reason: 'ref/$id must declare _Sk2: $src');
+            expect(libSrc, contains('final class _Sk2 extends ValueKey<Object>'), reason: 'ref/$id library must declare _Sk2: $libSrc');
+          }
+          {
+            final splitFile = File('$refDir/lib/src/screens/slot_ctx/slot_ctx.dart');
+            final flatFile = File('$refDir/lib/src/screens/slot_ctx.dart');
+            final ctxSrc = (splitFile.existsSync() ? splitFile : flatFile).readAsStringSync();
+            expect(ctxSrc, contains('for (var context = 0; context < 2; context++)'), reason: 'ref/slot_ctx keeps host context loop');
+            expect(
+              RegExp(r'if\s*\([^\n]*context\.isOn[^\n]*\)\s*for\s*\(\s*var\s+context\s*=').hasMatch(ctxSrc),
+              isTrue,
+              reason: 'ref/slot_ctx must keep context.isOn guard OUTSIDE for (var context = ...): $ctxSrc',
+            );
           }
           // In plain mode (with CSS states), pure_states.dart renames reserved/non-camel binders cleanly and updates private tuple keys.
           for (final id in const ['slot_sk', 'host_sk', 'slot_ctx', 'host_vk', 'slot_vk', 'slot_low_sk']) {
@@ -2142,6 +2166,288 @@ void main() {
         }
       },
       timeout: const Timeout(Duration(minutes: 2)),
+    );
+
+    test(
+      'Re-Audit #14 P1 #1/#2/#3: AST interpolation-aware _Sk allocation, nested Builder/scope-tracked tokens.dart detection, and referenceOnly loop-binder extraction guard (live Flutter verify)',
+      () {
+        // 1) P1 #3 unit matrix: dartCodeRefsUnshadowedContextProp (all 22 scope & syntax cases)
+        const props = {'w', 'h', 'isDark'};
+        for (final (code, want) in const <(String, bool)>[
+          ('context.w', true),
+          ('(context).w', true),
+          ('context . w', true),
+          ('context /* x */ .h', true),
+          ('context.isDark', true),
+          ('[for(var context=0;context<context.w;context++) context.isDark]', false),
+          ('[for(final context in [context.w]) context.w]', true),
+          ('[for(final context in xs) context.h]', false),
+          ('[for(final (i, context) in xs.indexed) context.w]', false),
+          ('[for(final context in xs) Builder(builder: (context)=>Text(context.w.toString()))]', true),
+          ('[for(final context in xs) Builder(builder: (BuildContext context)=>Text(context.h.toString()))]', true),
+          ('Builder(builder: (context) => Text(context.isDark.toString()))', true),
+          ('((int context) => context.w)(2)', false),
+          ('[0,1].map((int context)=>context.w)', false),
+          ('/* context.w */ 2', false),
+          ("'context.isDark'", false),
+          ('a.context.w', false),
+          ('context.whatever', false),
+          ('context?.w', true),
+          (r"'${context.w}'", true),
+          ('if (true) Text(context.h.toString())', true),
+          ('switch (x) { case final int context: return context.w; }', false),
+        ]) {
+          expect(
+            dartCodeRefsUnshadowedContextProp(code, props),
+            want,
+            reason: 'dartCodeRefsUnshadowedContextProp($code) expected $want',
+          );
+        }
+
+        // 2) P1 #2 unit matrix: dartCodeReferencedIdentifiers includes interpolations & excludes literal text/raw strings/comments
+        expect(dartCodeReferencedIdentifiers(r"Text('${_Sk.label}')"), contains('_Sk'));
+        expect(dartCodeReferencedIdentifiers(r"Text('$_Sk')"), contains('_Sk'));
+        expect(dartCodeReferencedIdentifiers(r"Text('got ${_Sk.label}')"), contains('_Sk'));
+        expect(dartCodeReferencedIdentifiers(r"Text('literal _Sk(1)')"), isNot(contains('_Sk')));
+        expect(dartCodeReferencedIdentifiers(r"Text('${'_Sk(1)'}')"), isNot(contains('_Sk')));
+        expect(dartCodeReferencedIdentifiers(r"Text(r'$_Sk')"), isNot(contains('_Sk')));
+        expect(dartCodeReferencedIdentifiers(r"Text('ok') /* _Sk(1) /* _Sk(2) */ */"), isNot(contains('_Sk')));
+
+        // 3) P1 #2 + P1 #3 live Flutter packages (both ordinary & referenceOnly):
+        //    (a) Responsive input fixture (`adj7`) + interpolated `Text('got ${_Sk.label}')` (`bare`) + `literal` (`Text('literal _Sk(1)')`)
+        //    (b) Focus-reorder loop fixture + `interp` (`Text('${_Sk.label}')`), `interpnext` (`var _Sk` + `Text('${_Sk2.label}')`), and `justbinder` (`var _Sk` + `Text(_Sk.toString())`)
+        //    (c) Nested `Builder` inside `for (var context = 0; ...)` reading `context.w`, `context.h`, `context.isDark`, plus `localint` (0 unused `tokens.dart`!) and literal/comment `_Sk(1)` (0 unused `_Sk`!)
+        const adjHtml = '''
+<!doctype html><html><head><style>
+body { margin: 0; font-family: Arial, sans-serif; }
+.a { display: block; } .b { display: none; }
+@media (min-width: 501px) { .a { display: none; } .b { display: block; } }
+</style></head><body><div class="wrap"><div class="box"><input class="a" value="A1"><input class="b" value="B1"></div><div class="box"><input class="a" value="A2"><input class="b" value="B2"></div></div></body></html>
+''';
+        const loopHtml = '''
+<!doctype html><html><head><style>
+body { margin: 0; font-family: Arial, sans-serif; }
+.col { display: flex; flex-direction: column; gap: 6px; width: 360px; }
+.box { display: block; width: 160px; padding: 4px; background: #eee; }
+.box:focus-within { order: -1; background: #dcebff; }
+</style></head><body><div class="col"><div class="box"><div class="lbl">Head</div><input value="V0"></div><div class="tail">Tail</div></div></body></html>
+''';
+        Page makeAdjPage(String id, String expr) => _readHtmlPage(
+          adjHtml,
+          id: id,
+          widths: const [390, 600],
+          mutateJson: (j) {
+            final kids = j['root']['children'][0]['children'][0]['children'] as List;
+            kids.add({'id': 'e9', 'tag': 'div', 'style': const {'display': 'block'}, 'slotExpr': expr});
+          },
+        );
+        Page makeCollideLoopPage(String id, String binder, String expr) => _readHtmlPage(
+          loopHtml,
+          id: id,
+          mutateJson: (j) {
+            void walk(dynamic n) {
+              if (n is List) {
+                n.forEach(walk);
+              } else if (n is Map<String, dynamic>) {
+                final attrs = n['attrs'];
+                if (attrs is Map && attrs['class'] == 'box') {
+                  n['slotLoop'] = {'var': binder, 'count': '2'};
+                }
+                if (attrs is Map && attrs['class'] == 'lbl') {
+                  n['slotExpr'] = expr;
+                }
+                n.values.forEach(walk);
+              }
+            }
+
+            walk(j['root']);
+          },
+        );
+        Map<String, dynamic> node(String id, List<Map<String, dynamic>> kids, {String? binder, String count = '2', String? expr}) => {
+          'id': id,
+          'tag': 'div',
+          'style': expr != null ? const {'display': 'block'} : const {'display': 'flex', 'flex-direction': 'column', 'row-gap': '2px'},
+          if (kids.isNotEmpty) 'children': kids,
+          if (binder != null) 'slotLoop': {'var': binder, 'count': count},
+          if (expr != null) 'slotExpr': expr,
+        };
+        Page scopePage(String id, String expr, {String count = '2'}) => Page.fromJson({
+          'viewport': const {'width': 700, 'height': 600},
+          'fonts': const [],
+          'root': {
+            'id': 'html',
+            'tag': 'html',
+            'style': const {'display': 'block'},
+            'children': [
+              {
+                'id': 'body',
+                'tag': 'body',
+                'style': const {'display': 'block'},
+                'children': [
+                  node('stack', [
+                    node('outer', [node('text', const [], expr: expr)], binder: 'context', count: count),
+                    node('tail', const [], expr: "const Text('tail')"),
+                  ]),
+                ],
+              },
+            ],
+          },
+        }, id: id);
+
+        final tmp = Directory.systemTemp.createTempSync('h2f_w4p2_r14_');
+        try {
+          // (a) Clean responsive adj7 + interpolated _Sk
+          final cleanDir = '${tmp.path}/clean_pkg';
+          writePackage(
+            [
+              makeAdjPage('bare', r"Text('got ${_Sk.label}')"),
+              makeAdjPage('literal', r"Text('literal _Sk(1)')"),
+            ],
+            cleanDir,
+            name: 'r14_clean',
+            options: const Options(plain: true, states: true, foldRepeats: false),
+          );
+          File('$cleanDir/lib/src/bare.dart').writeAsStringSync("\nclass _Sk { static String get label => 'host'; }\n", mode: FileMode.append);
+          expect(File('$cleanDir/lib/src/bare.dart').readAsStringSync(), contains('final class _Sk2 extends ValueKey<Object>'));
+
+          // (b) Collide + Scope packages in BOTH ordinary (ref=false) AND referenceOnly (ref=true)
+          for (final ref in const [false, true]) {
+            final colDir = '${tmp.path}/col_$ref';
+            writePackage(
+              [
+                makeCollideLoopPage('interp', 'row', r"Text('v:${_Sk.label}')"),
+                makeCollideLoopPage('interpnext', '_Sk', r"Text('v:${_Sk2.label}')"),
+                makeCollideLoopPage('justbinder', '_Sk', r'Text(_Sk.toString())'),
+              ],
+              colDir,
+              name: 'r14_col',
+              options: Options(
+                plain: !ref,
+                referenceOnly: ref,
+                splitStyles: true,
+                states: true,
+                foldRepeats: true,
+                splitSections: ref,
+                layout: ref ? PackageLayout.modular : PackageLayout.flat,
+              ),
+            );
+            File findFile(String dir, String id) => Directory('$dir/lib')
+                .listSync(recursive: true)
+                .whereType<File>()
+                .singleWhere((f) => f.path.endsWith('/$id.dart'));
+            findFile(colDir, 'interp').writeAsStringSync("\nclass _Sk { static String get label => 'host'; }\n", mode: FileMode.append);
+            findFile(colDir, 'interpnext').writeAsStringSync("\nclass _Sk2 { static String get label => 'host2'; }\n", mode: FileMode.append);
+
+            final scopeDir = '${tmp.path}/scope_$ref';
+            writePackage(
+              [
+                scopePage('builderw', 'Builder(builder: (context) => Text(context.w.toString()))'),
+                scopePage('builderh', 'Builder(builder: (BuildContext context) => Text(context.h.toString()))'),
+                scopePage('builderdark', 'Builder(builder: (context) => Text(context.isDark.toString()))'),
+                scopePage('localint', 'Text(((int context) => context.w)(context).toString())'),
+                scopePage('comment', r"Text('ok') /* _Sk(1) /* _Sk(2) */ */"),
+                scopePage('normal', r"Text('_Sk(1)')"),
+              ],
+              scopeDir,
+              name: 'r14_scope',
+              options: Options(plain: !ref, referenceOnly: ref, states: true, foldRepeats: false),
+            );
+            File('$scopeDir/lib/src/localint.dart').writeAsStringSync('\nextension _R14IntW on int { int get w => this + 1; }\n', mode: FileMode.append);
+
+            for (final (label, dir, strictInfos) in [
+              if (!ref) ('clean', cleanDir, true),
+              ('col_$ref', colDir, !ref),
+              ('scope_$ref', scopeDir, true),
+            ]) {
+              final pubGet = Process.runSync('flutter', ['pub', 'get', '--offline'], workingDirectory: dir);
+              if (pubGet.exitCode != 0) {
+                final retry = Process.runSync('flutter', ['pub', 'get'], workingDirectory: dir);
+                expect(retry.exitCode, 0, reason: 'flutter pub get failed ($label):\n${retry.stdout}\n${retry.stderr}');
+              }
+              final analyze = Process.runSync(
+                'flutter',
+                ['analyze', '--no-pub', strictInfos ? '--fatal-infos' : '--no-fatal-infos', '--fatal-warnings'],
+                workingDirectory: dir,
+              );
+              expect(analyze.exitCode, 0, reason: 'flutter analyze failed ($label):\n${analyze.stdout}\n${analyze.stderr}');
+            }
+
+            if (!ref) {
+              Directory('$cleanDir/test').createSync(recursive: true);
+              File('$cleanDir/test/clean_test.dart').writeAsStringSync('''
+import 'package:flutter/material.dart';
+import 'package:flutter_test/flutter_test.dart';
+import 'package:r14_clean/src/bare.dart';
+import 'package:r14_clean/src/literal.dart';
+void main() {
+  testWidgets('bare renders got host and literal renders literal _Sk(1) across widths', (t) async {
+    for (final w in const [390.0, 500.0, 501.0, 700.0]) {
+      await t.pumpWidget(MaterialApp(home: MediaQuery(data: MediaQueryData(size: Size(w, 600)), child: const Scaffold(body: Bare()))));
+      expect(t.takeException(), isNull);
+      expect(find.text('got host'), findsOneWidget);
+    }
+    await t.pumpWidget(const MaterialApp(home: Scaffold(body: Literal())));
+    expect(t.takeException(), isNull);
+    expect(find.text('literal _Sk(1)'), findsOneWidget);
+  });
+}
+''');
+              final rClean = Process.runSync('flutter', ['test', '--no-pub', '-r', 'compact', 'test/clean_test.dart'], workingDirectory: cleanDir);
+              expect(rClean.exitCode, 0, reason: 'clean_test failed:\n${rClean.stdout}\n${rClean.stderr}');
+            }
+
+            Directory('$colDir/test').createSync(recursive: true);
+            File('$colDir/test/col_test.dart').writeAsStringSync('''
+import 'package:flutter/material.dart';
+import 'package:flutter_test/flutter_test.dart';
+import 'package:r14_col/r14_col.dart';
+void main() {
+  testWidgets('interp, interpnext, justbinder mount & render exact labels', (t) async {
+    await t.pumpWidget(const MaterialApp(home: Scaffold(body: Interp())));
+    expect(t.takeException(), isNull);
+    expect(find.text('v:host'), findsNWidgets(2));
+    await t.pumpWidget(const MaterialApp(home: Scaffold(body: Interpnext())));
+    expect(t.takeException(), isNull);
+    expect(find.text('v:host2'), findsNWidgets(2));
+    await t.pumpWidget(const MaterialApp(home: Scaffold(body: Justbinder())));
+    expect(t.takeException(), isNull);
+    expect(find.text('0'), findsOneWidget);
+    expect(find.text('1'), findsOneWidget);
+  });
+}
+''');
+            final rCol = Process.runSync('flutter', ['test', '--no-pub', '-r', 'compact', 'test/col_test.dart'], workingDirectory: colDir);
+            expect(rCol.exitCode, 0, reason: 'col_test ($ref) failed:\n${rCol.stdout}\n${rCol.stderr}');
+
+            Directory('$scopeDir/test').createSync(recursive: true);
+            File('$scopeDir/test/scope_test.dart').writeAsStringSync('''
+import 'package:flutter/material.dart';
+import 'package:flutter_test/flutter_test.dart';
+import 'package:r14_scope/r14_scope.dart';
+void main() {
+  Future<List<String?>> textsOf(WidgetTester t, Widget w) async {
+    await t.pumpWidget(Directionality(textDirection: TextDirection.ltr, child: MediaQuery(data: const MediaQueryData(size: Size(700, 600)), child: w)));
+    expect(t.takeException(), isNull);
+    return find.byType(Text).evaluate().map((e) => (e.widget as Text).data).toList();
+  }
+  testWidgets('Builder inside context loop gets tokens.dart & localint uses int.w', (t) async {
+    expect(await textsOf(t, const Builderw()), ['700.0', '700.0', 'tail']);
+    expect(await textsOf(t, const Builderh()), ['600.0', '600.0', 'tail']);
+    expect(await textsOf(t, const Builderdark()), ['false', 'false', 'tail']);
+    expect(await textsOf(t, const Localint()), ['1', '2', 'tail']);
+    expect(await textsOf(t, const Comment()), ['ok', 'ok', 'tail']);
+    expect(await textsOf(t, const Normal()), ['_Sk(1)', '_Sk(1)', 'tail']);
+  });
+}
+''');
+            final rScope = Process.runSync('flutter', ['test', '--no-pub', '-r', 'compact', 'test/scope_test.dart'], workingDirectory: scopeDir);
+            expect(rScope.exitCode, 0, reason: 'scope_test ($ref) failed:\n${rScope.stdout}\n${rScope.stderr}');
+          }
+        } finally {
+          if (tmp.existsSync()) tmp.deleteSync(recursive: true);
+        }
+      },
+      timeout: const Timeout(Duration(minutes: 5)),
     );
   });
 

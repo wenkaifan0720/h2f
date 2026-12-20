@@ -519,6 +519,11 @@ class Emitter {
   /// variables, host slots/expressions, or screen definitions.
   String _skClassName = '_Sk';
 
+  /// Host identifiers discovered from source pages (`slotLoop`, `hostRepeat`,
+  /// `hostSlot`, `slotExpr`), preserved across subsequent `_pickSkClassName`
+  /// calls so the chosen key class name never shrinks back to a colliding name.
+  final Set<String> _hostPageIds = {};
+
   /// Emitter-wide monotonic base-ID counter for collision-free private `_Sk`
   /// identity keys shared between `_mergeList` and `_keyDynamicStatefulBoundaries`.
   int _nextSkId = 0;
@@ -528,22 +533,28 @@ class Emitter {
   /// reserved screen names. Rewrites any already-emitted deferred key calls in
   /// `_tree` when the chosen name changes.
   void _pickSkClassName([Iterable<Page> pages = const []]) {
-    final used = <String>{..._libraryReservedNames(excludeSk: true)};
+    final used = <String>{..._libraryReservedNames(excludeSk: true), ..._hostPageIds};
     final wordRx = RegExp(r'\b[A-Za-z_]\w*\b');
-    void addWords(String? s) {
+    void addWords(String? s, {Set<String>? target}) {
       if (s == null || s.isEmpty) return;
+      final out = target ?? used;
       for (final m in wordRx.allMatches(s)) {
-        used.add(m[0]!);
+        out.add(m[0]!);
       }
     }
 
-    void scanParamValue(Object? v) {
+    void addCodeIds(String? s, {Set<String>? target}) {
+      if (s == null || s.isEmpty) return;
+      (target ?? used).addAll(dartCodeReferencedIdentifiers(s));
+    }
+
+    void scanParamValue(Object? v, Set<String> target) {
       switch (v) {
         case {'ref': final String ref}:
-          addWords(ref);
+          addCodeIds(ref, target: target);
         case List values:
           for (final item in values) {
-            scanParamValue(item);
+            scanParamValue(item, target);
           }
         default:
           break;
@@ -553,43 +564,44 @@ class Emitter {
     for (final p in pages) {
       for (final n in p.elements) {
         if (n.slotLoop case final sl?) {
-          addWords(sl.varName);
-          addWords(stripDartStringsAndComments(sl.countExpr));
+          addWords(sl.varName, target: _hostPageIds);
+          addCodeIds(sl.countExpr, target: _hostPageIds);
         }
         if (n.hostRepeat case final hr?) {
-          addWords(hr.itemVar);
-          addWords(hr.collection);
-          addWords(hr.countExpr == null ? null : stripDartStringsAndComments(hr.countExpr!));
-          addWords(hr.templateRef);
+          addWords(hr.itemVar, target: _hostPageIds);
+          addWords(hr.collection, target: _hostPageIds);
+          addCodeIds(hr.countExpr, target: _hostPageIds);
+          addWords(hr.templateRef, target: _hostPageIds);
         }
         if (n.hostSlot case final hs?) {
-          addWords(hs.role);
-          addWords(hs.owner);
-          hs.params.values.forEach(scanParamValue);
+          addWords(hs.role, target: _hostPageIds);
+          addWords(hs.owner, target: _hostPageIds);
+          for (final val in hs.params.values) {
+            scanParamValue(val, _hostPageIds);
+          }
         }
-        if (n.slotExpr case final se?) {
-          addWords(stripDartStringsAndComments(se));
-        }
+        addCodeIds(n.slotExpr, target: _hostPageIds);
       }
     }
+    used.addAll(_hostPageIds);
 
     final seen = Set<X>.identity();
     void scanX(X x) {
       if (!seen.add(x)) return;
       switch (x) {
         case Lit l:
-          addWords(stripDartStringsAndComments(l.code));
+          addCodeIds(l.code);
         case Param p:
           addWords(p.name);
         case Cond c:
-          addWords(stripDartStringsAndComments(c.test));
+          addCodeIds(c.test);
           scanX(c.item);
         case Named nm:
           scanX(nm.inner);
         case ForX f:
           addWords(f.binder);
           addWords(f.indexBinder);
-          if (f.countExpr case final ce?) addWords(stripDartStringsAndComments(ce));
+          addCodeIds(f.countExpr);
           if (f.data case final d?) scanX(d);
           scanX(f.body);
         case Fn f:
@@ -597,7 +609,7 @@ class Emitter {
           scanX(f.body);
         case Then t:
           scanX(t.target);
-          addWords(stripDartStringsAndComments(t.suffix));
+          addCodeIds(t.suffix);
         case Ref r:
           scanX(r.call ?? r.body);
         case Sel s:
@@ -1501,7 +1513,7 @@ class Emitter {
       ...animDefs,
       ..._pureStateDecls,
       ...dataDecls,
-    ].any((s) => RegExp('\\b${RegExp.escape(_skClassName)}\\s*\\(').hasMatch(stripDartStringsAndComments(s)));
+    ].any((s) => s.contains(_skClassName) && dartCodeReferencedIdentifiers(s).contains(_skClassName));
     final hasHelperParts =
         (_usesInteractHelper && !shareInteract) ||
         (_usesFocusWithinHelper && !shareFocusWithin) ||
@@ -1566,9 +1578,12 @@ class Emitter {
     final screenUsesAppVars = allParts.any(appVarsRx.hasMatch);
     final screenUsesTokens = screenTokensUsed.isNotEmpty || screenUsesAppVars;
     usesPlaceholders = allParts.any(_slotUse.hasMatch);
-    final viewportRx = RegExp(r'\bcontext\.[wh]\b');
-    bool usesDarkIn(String s) => s.contains('context.isDark') && dartCodeRefsUnshadowedContextProp(s, const {'isDark'});
-    bool usesViewportIn(String s) => viewportRx.hasMatch(s) && dartCodeRefsUnshadowedContextProp(s, const {'w', 'h'});
+    bool usesDarkIn(String s) =>
+        s.contains('context') && s.contains('isDark') && dartCodeRefsUnshadowedContextProp(s, const {'isDark'});
+    bool usesViewportIn(String s) =>
+        s.contains('context') &&
+        (s.contains('w') || s.contains('h')) &&
+        dartCodeRefsUnshadowedContextProp(s, const {'w', 'h'});
     final screenUsesDark = allParts.any(usesDarkIn);
     usesDark = combinedParts.any(usesDarkIn);
     final bpRx = RegExp(r'\.bp(?:<[^>]+>)?\(');
@@ -13379,10 +13394,12 @@ class Emitter {
             emitterOwned && inner.emitterOwned,
           );
         }
-        if (item case final ForX f when f.countExpr != null || f.count != null) {
-          final owners = {for (final m in guardOwnerRx.allMatches(cleanGuard)) m[1]!};
-          if (owners.isNotEmpty && disableEnclosingOwnerRefs(f.body, owners, Set<X>.identity())) {
-            return f.withParts(f.data, wrapGuardOnForX(cleanGuard, f.body, tags, emitterOwned));
+        if (!options.referenceOnly && item is ForX && (item.countExpr != null || item.count != null)) {
+          final lb = item.countExpr != null ? item.binder : 'i';
+          final canPush = (!options.keys && options.states) || !dartExprRefsIdentifier(cleanGuard, lb);
+          final owners = canPush ? {for (final m in guardOwnerRx.allMatches(cleanGuard)) m[1]!} : const <String>{};
+          if (owners.isNotEmpty && disableEnclosingOwnerRefs(item.body, owners, Set<X>.identity())) {
+            return item.withParts(item.data, wrapGuardOnForX(cleanGuard, item.body, tags, emitterOwned));
           }
         }
         return Cond(cleanGuard, item, disjointTags: tags, emitterOwned: emitterOwned);
@@ -21698,23 +21715,30 @@ class _FocusStateState extends State<_FocusState> {
 
     bool subtreeUsesAnyBinder(X root, Set<String> targetBinders) {
       if (targetBinders.isEmpty) return false;
+      bool codeUses(String code) => targetBinders.any((b) => code.contains(b) && dartExprRefsIdentifier(code, b));
       final seen = Set<X>.identity();
       bool go(X x) {
         if (!seen.add(x)) return false;
         return switch (x) {
+          Lit l => !l.k && codeUses(l.code),
+          Param p => codeUses(p.name),
           Sel s => go(s.flag) || go(s.on) || go(s.off),
           Ref r => go(r.call ?? r.body),
           Call c =>
             (generatedKeyBinders[c]?.any(targetBinders.contains) ?? false) ||
+                (c.hostCall && codeUses(c.name)) ||
                 c.pos.any(go) ||
                 c.named.values.any(go),
           ListX l => l.items.any(go),
           Pick p => p.runs.any((r) => go(r.$2)),
-          Cond c => go(c.item),
+          Cond c => codeUses(c.test) || go(c.item),
           Named nm => go(nm.inner),
-          ForX f => (f.data != null && go(f.data!)) || go(f.body),
+          ForX f =>
+            (f.data != null && go(f.data!)) ||
+                (f.countExpr != null && codeUses(f.countExpr!)) ||
+                go(f.body),
           Fn f => go(f.body),
-          Then t => go(t.target),
+          Then t => go(t.target) || codeUses(t.suffix),
           RecordX r => r.fields.any((e) => go(e.$2)),
           _ => false,
         };
@@ -22961,8 +22985,10 @@ class _FocusStateState extends State<_FocusState> {
   }) {
     final prev = _tree;
     final prevSk = _skClassName;
+    final prevHostIds = Set<String>.from(_hostPageIds);
     _tree = root;
     _skClassName = '_Sk';
+    _hostPageIds.clear();
     try {
       _keyDynamicStatefulBoundaries(
         onlyUpgradeExistingSk: onlyUpgradeExistingSk,
@@ -22974,6 +23000,9 @@ class _FocusStateState extends State<_FocusState> {
     } finally {
       _tree = prev;
       _skClassName = prevSk;
+      _hostPageIds
+        ..clear()
+        ..addAll(prevHostIds);
     }
   }
 
