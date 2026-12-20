@@ -1679,6 +1679,196 @@ void main() {
       },
       timeout: const Timeout(Duration(minutes: 2)),
     );
+
+    test(
+      'Re-Audit #11 P1 #1/#2 + P2: nested context countExpr, host callee/receiver collision avoidance, and provenance-aware Cond loop renaming (live Flutter verify)',
+      () {
+        final dummyPage = _makePage(_el('div', id: 'r', kids: const ['x']), id: 'r11_ast');
+        final tokens = Tokens();
+        X item(String name) => Ref(
+          Call('HtmlTextInput', named: {'restChild': Call('SizedBox'), 'initialValue': Lit("'$name'")}),
+          hint: 'item',
+          forced: false,
+          id: name,
+        );
+
+        // 1) P2: Provenance-aware `Cond.test` renaming for reserved loop binders (`width`, `box`, `styles`, `context`, data-backed `width`, dynamic sibling, `context.isDark`, and mixed `context.isDark && context == 0`)!
+        final bindCases = <(String, ListX, int, String)>[
+          ('width', ListX([ForX.indexed('width', '2', Cond('width == 0', item('v')))]), 1, 'width2 == 0'),
+          ('box', ListX([ForX.indexed('box', '2', Cond('box == 0', item('v')))]), 1, 'box2 == 0'),
+          ('styles', ListX([ForX.indexed('styles', '2', Cond('styles == 0', item('v')))]), 1, 'styles2 == 0'),
+          ('row', ListX([ForX.indexed('row', '2', Cond('row == 0', item('v')))]), 1, 'row == 0'),
+          ('data', ListX([ForX('width', const Lit('const [0, 1]', k: false), Cond('width == 0', item('v')))]), 1, 'width2 == 0'),
+          (
+            'condition',
+            ListX([ForX.indexed('width', '2', Cond('width == 0', item('v'))), Cond('flag', item('w'))]),
+            2,
+            'width2 == 0',
+          ),
+          ('stable', ListX([ForX.indexed('width', '2', Cond('context.isDark', item('v')))]), 2, 'context.isDark'),
+          (
+            'mixedCtx',
+            ListX([ForX.indexed('context', '2', Cond('context.isDark && context == 0', item('v')))]),
+            1,
+            'context.isDark && context2 == 0',
+          ),
+        ];
+        final bindSnippets = <(String, String, int)>[];
+        for (final (name, list, wantCount, wantSub) in bindCases) {
+          final em = Emitter(dummyPage, tokens);
+          final code = em.keyDynamicStatefulBoundariesForTest(Call('Column', named: {'children': list})).render(false);
+          expect(code, contains(wantSub), reason: 'bind/$name must rename loop-bound Cond.test cleanly: $code');
+          bindSnippets.add((name, code, wantCount));
+        }
+
+        // Ordinal allocation must ALSO avoid host `Call.name` (`idx(...)` callee -> picks `idx1`)!
+        {
+          final em = Emitter(dummyPage, tokens);
+          final ordinalCallee = Call(
+            'Column',
+            named: {
+              'children': ListX([
+                ForX(
+                  'item',
+                  const Lit('items', k: false),
+                  Pick([
+                    (0, Call('idx', pos: [item('a')], hostCall: true)),
+                    (501, Call('idx', pos: [item('b')], hostCall: true)),
+                  ], tokens),
+                ),
+              ]),
+            },
+          );
+          final code = em.keyDynamicStatefulBoundariesForTest(ordinalCallee).render(false);
+          expect(code, contains('for (final (idx1, _) in items.indexed)'), reason: 'Ordinal must avoid Call.name idx: $code');
+        }
+
+        // 2) P1 #1 + P1 #2: Nested `slotLoop` `context` -> `col: context + 1`, plus `hostRepeat` callbacks `width2`, `sk2`, and qualified receiver `width2.build`
+        //    in BOTH ordinary (`plain: true, referenceOnly: false`) AND `referenceOnly: true` packages!
+        Map<String, dynamic> node(String id, List<Map<String, dynamic>> kids, {String? binder, String count = '2', Map<String, dynamic>? host, String? expr}) => {
+          'id': id,
+          'tag': 'div',
+          'style': expr != null || host != null ? const {'display': 'block'} : const {'display': 'flex', 'flex-direction': 'column', 'row-gap': '2px'},
+          if (kids.isNotEmpty) 'children': kids,
+          if (binder != null) 'slotLoop': {'var': binder, 'count': count},
+          if (host != null) 'hostRepeat': host,
+          if (expr != null) 'slotExpr': expr,
+        };
+        Page wrapPage(String id, Map<String, dynamic> child) => Page.fromJson({
+          'viewport': const {'width': 700, 'height': 600},
+          'fonts': const [],
+          'root': {
+            'id': 'html',
+            'tag': 'html',
+            'style': const {'display': 'block'},
+            'children': [
+              {
+                'id': 'body',
+                'tag': 'body',
+                'style': const {'display': 'block'},
+                'children': [node('stack', [child, node('tail', const [], expr: "const Text('tail')")])],
+              },
+            ],
+          },
+        }, id: id);
+
+        final pages = <Page>[
+          wrapPage(
+            'ctx',
+            node(
+              'outer',
+              [
+                node('inner', [node('text', const [], expr: 'Text(col.toString())')], binder: 'col', count: 'context + 1'),
+                node('sep', const [], expr: "const Text('sep')"),
+              ],
+              binder: 'context',
+            ),
+          ),
+          wrapPage('capture', node('tile', const [], host: const {'collection': 'items', 'countExpr': '2', 'itemVar': 'width', 'templateRef': 'width2'})),
+          wrapPage('skhost', node('tile', const [], host: const {'collection': 'items', 'countExpr': '2', 'itemVar': '_Sk', 'templateRef': 'sk2'})),
+          wrapPage('qual', node('tile', const [], host: const {'collection': 'items', 'countExpr': '2', 'itemVar': 'box', 'templateRef': 'box2.build'})),
+        ];
+
+        final tmp = Directory.systemTemp.createTempSync('h2f_w4p2_r11_');
+        try {
+          for (final ref in const [false, true]) {
+            final dir = '${tmp.path}/nest_$ref';
+            writePackage(
+              pages,
+              dir,
+              name: 'r11_nest',
+              options: Options(plain: !ref, referenceOnly: ref, states: true, foldRepeats: false),
+            );
+            File('$dir/lib/src/capture.dart').writeAsStringSync('\nWidget width2(BuildContext ctx, {required int index}) => Text(index.toString());\n', mode: FileMode.append);
+            File('$dir/lib/src/skhost.dart').writeAsStringSync('\nWidget sk2(BuildContext ctx, {required int index}) => Text(index.toString());\n', mode: FileMode.append);
+            File('$dir/lib/src/qual.dart').writeAsStringSync('\nclass _QualHost { const _QualHost(); Widget build(BuildContext ctx, {required int index}) => Text(index.toString()); }\nconst box2 = _QualHost();\n', mode: FileMode.append);
+
+            final ctxSrc = File('$dir/lib/src/ctx.dart').readAsStringSync();
+            expect(ctxSrc, contains('context2 + 1'), reason: 'ref=$ref ctx.dart must rename outer context in nested countExpr: $ctxSrc');
+            final capSrc = File('$dir/lib/src/capture.dart').readAsStringSync();
+            expect(capSrc, isNot(contains('var width2 =')), reason: 'ref=$ref capture.dart must not shadow width2 callback: $capSrc');
+            final skSrc = File('$dir/lib/src/skhost.dart').readAsStringSync();
+            expect(skSrc, isNot(contains('var sk2 =')), reason: 'ref=$ref skhost.dart must not shadow sk2 callback: $skSrc');
+            final qualSrc = File('$dir/lib/src/qual.dart').readAsStringSync();
+            expect(qualSrc, isNot(contains('var box2 =')), reason: 'ref=$ref qual.dart must not shadow qualified box2.build receiver: $qualSrc');
+
+            final pubGet = Process.runSync('flutter', ['pub', 'get', '--offline'], workingDirectory: dir);
+            if (pubGet.exitCode != 0) {
+              final retry = Process.runSync('flutter', ['pub', 'get'], workingDirectory: dir);
+              expect(retry.exitCode, 0, reason: 'flutter pub get failed (ref=$ref):\n${retry.stdout}\n${retry.stderr}');
+            }
+            final analyze = Process.runSync('flutter', ['analyze', '--no-pub', '--fatal-infos', '--fatal-warnings'], workingDirectory: dir);
+            expect(analyze.exitCode, 0, reason: 'flutter analyze failed (ref=$ref):\n${analyze.stdout}\n${analyze.stderr}');
+
+            final testBuf = StringBuffer()
+              ..writeln("import 'package:flutter/material.dart';")
+              ..writeln("import 'package:flutter_test/flutter_test.dart';")
+              ..writeln("import 'package:r11_nest/r11_nest.dart';");
+            if (!ref) {
+              testBuf
+                ..writeln('class HtmlTextInput extends StatelessWidget { const HtmlTextInput({super.key, required this.restChild, this.initialValue}); final Widget restChild; final String? initialValue; @override Widget build(BuildContext context) => restChild; }')
+                ..writeln('final class _Sk extends ValueKey<Object> { const _Sk(super.value); }')
+                ..writeln('extension _BindFlags on BuildContext { bool get isDark => true; }')
+                ..writeln('const width = 400, box = 400, styles = 400, flag = true;');
+            }
+            testBuf
+              ..writeln('void main() {')
+              ..writeln("  testWidgets('ctx renders 0, sep, 0, 1, sep, tail', (tester) async {")
+              ..writeln('    await tester.pumpWidget(const MaterialApp(home: Scaffold(body: Ctx())));')
+              ..writeln('    expect(tester.takeException(), isNull);')
+              ..writeln("    final texts = find.byType(Text).evaluate().map((e) => (e.widget as Text).data).toList();")
+              ..writeln("    expect(texts, ['0', 'sep', '0', '1', 'sep', 'tail']);")
+              ..writeln('  });')
+              ..writeln("  testWidgets('host callbacks capture, skhost, qual render 0, 1, tail', (tester) async {")
+              ..writeln('    for (final w in const [Capture(), Skhost(), Qual()]) {')
+              ..writeln('      await tester.pumpWidget(MaterialApp(home: Scaffold(body: w)));')
+              ..writeln('      expect(tester.takeException(), isNull);')
+              ..writeln("      final texts = find.byType(Text).evaluate().map((e) => (e.widget as Text).data).toList();")
+              ..writeln("      expect(texts, ['0', '1', 'tail']);")
+              ..writeln('    }')
+              ..writeln('  });');
+            if (!ref) {
+              for (final (name, code, wantCount) in bindSnippets) {
+                testBuf
+                  ..writeln("  testWidgets('bind_$name mounts $wantCount input(s)', (tester) async {")
+                  ..writeln('    await tester.pumpWidget(Directionality(textDirection: TextDirection.ltr, child: Builder(builder: (context) => $code)));')
+                  ..writeln('    expect(tester.takeException(), isNull);')
+                  ..writeln('    expect(find.byType(HtmlTextInput), findsNWidgets($wantCount));')
+                  ..writeln('  });');
+              }
+            }
+            testBuf.writeln('}');
+            final testDir = Directory('$dir/test')..createSync(recursive: true);
+            File('${testDir.path}/r11_runtime_test.dart').writeAsStringSync(testBuf.toString());
+            final runTest = Process.runSync('flutter', ['test', '--no-pub', '-r', 'compact', 'test/r11_runtime_test.dart'], workingDirectory: dir);
+            expect(runTest.exitCode, 0, reason: 'r11_runtime_test failed (ref=$ref):\n${runTest.stdout}\n${runTest.stderr}');
+          }
+        } finally {
+          if (tmp.existsSync()) tmp.deleteSync(recursive: true);
+        }
+      },
+      timeout: const Timeout(Duration(minutes: 2)),
+    );
   });
 
   group('W4.2: Structural unification & multi-level loop folding', () {

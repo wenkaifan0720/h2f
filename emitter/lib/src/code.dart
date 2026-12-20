@@ -654,7 +654,7 @@ class Pick extends X {
 
 /// An item of a list that is only there over some widths: `if (cond) item`.
 class Cond extends X {
-  Cond(this.test, this.item, {this.disjointTags = const []});
+  Cond(this.test, this.item, {this.disjointTags = const [], this.emitterOwned = false});
   final String test;
   final X item;
 
@@ -662,23 +662,28 @@ class Cond extends X {
   /// mutually exclusive order/band alternatives for the same DOM item.
   final List<(Object, int)> disjointTags;
 
+  /// `true` when [test] was constructed strictly by `h2f` (band width / dark /
+  /// CSS-state guards) rather than a host/user condition.
+  final bool emitterOwned;
+
   static List<(Object, int)> mergeTags(List<(Object, int)> a, List<(Object, int)> b) {
     if (a.isEmpty) return b;
     if (b.isEmpty) return a;
     return [...a, ...b];
   }
 
-  Cond withItem(X nextItem) => Cond(test, nextItem, disjointTags: disjointTags);
+  Cond withItem(X nextItem) => Cond(test, nextItem, disjointTags: disjointTags, emitterOwned: emitterOwned);
 
   /// Rebuilds this `Cond` with a new [nextTest] and [nextItem].
   ///
   /// Clears [disjointTags] whenever [nextTest] differs from [test] unless the
   /// caller explicitly passes [disjointTags] (verified rename, equivalent
   /// transform, or guard strengthening).
-  Cond withParts(String nextTest, X nextItem, {List<(Object, int)>? disjointTags}) => Cond(
+  Cond withParts(String nextTest, X nextItem, {List<(Object, int)>? disjointTags, bool? emitterOwned}) => Cond(
     nextTest,
     nextItem,
     disjointTags: disjointTags ?? (nextTest == test ? this.disjointTags : const []),
+    emitterOwned: emitterOwned ?? this.emitterOwned,
   );
 
   @override

@@ -16,7 +16,7 @@ import 'package:analyzer/dart/ast/visitor.dart';
 /// If [code] fails to parse as an expression, falls back to parsing it as a
 /// collection element (`[...]`). Returns [code] unchanged when [oldId] does not
 /// appear or produces no free-reference edits.
-String renameDartExpression(String code, String oldId, String newId) {
+String renameDartExpression(String code, String oldId, String newId, {bool preserveEmitterContext = false}) {
   if (oldId.isEmpty || oldId == newId || !code.contains(oldId)) return code;
   final fnName = oldId == '__h2f_expr__' ? '__h2f_expr2__' : '__h2f_expr__';
   final exprPrefix = 'Object? $fnName() => (\n';
@@ -31,6 +31,7 @@ String renameDartExpression(String code, String oldId, String newId) {
       endOffset: exprPrefix.length + code.length,
       oldId: oldId,
       newId: newId,
+      preserveEmitterContext: preserveEmitterContext,
     );
   }
   final elemPrefix = 'Object? $fnName() => [\n';
@@ -45,6 +46,7 @@ String renameDartExpression(String code, String oldId, String newId) {
       endOffset: elemPrefix.length + code.length,
       oldId: oldId,
       newId: newId,
+      preserveEmitterContext: preserveEmitterContext,
     );
   }
   // Best-effort even on partial syntax using the expression parse tree.
@@ -55,6 +57,7 @@ String renameDartExpression(String code, String oldId, String newId) {
     endOffset: exprPrefix.length + code.length,
     oldId: oldId,
     newId: newId,
+    preserveEmitterContext: preserveEmitterContext,
   );
 }
 
@@ -662,12 +665,14 @@ String _applyRenames({
   required int endOffset,
   required String oldId,
   required String newId,
+  bool preserveEmitterContext = false,
 }) {
   final visitor = _FreeVarRenamer(
     oldId: oldId,
     newId: newId,
     baseOffset: baseOffset,
     endOffset: endOffset,
+    preserveEmitterContext: preserveEmitterContext,
   );
   unit.accept(visitor);
   final edits = visitor.edits;
@@ -734,13 +739,40 @@ final class _FreeVarRenamer extends RecursiveAstVisitor<void> {
     required this.newId,
     required this.baseOffset,
     required this.endOffset,
+    this.preserveEmitterContext = false,
   });
 
   final String oldId;
   final String newId;
   final int baseOffset;
   final int endOffset;
+  final bool preserveEmitterContext;
   final List<_TextEdit> edits = [];
+
+  bool _isEmitterContextUse(SimpleIdentifier node) {
+    if (!preserveEmitterContext || node.name != 'context') return false;
+    final p = node.parent;
+    if (p is PrefixedIdentifier && identical(p.prefix, node)) {
+      final prop = p.identifier.name;
+      return prop == 'isDark' || prop == 'w' || prop == 'h';
+    }
+    if (p is PropertyAccess && !p.isCascaded && identical(p.target, node)) {
+      final prop = p.propertyName.name;
+      return prop == 'isDark' || prop == 'w' || prop == 'h';
+    }
+    if (p is MethodInvocation && !p.isCascaded && identical(p.target, node)) {
+      final m = p.methodName.name;
+      return m == 'isOn' || m == 'stateOf' || m == 'state';
+    }
+    if (p is ArgumentList && p.arguments.length == 1 && identical(p.arguments.single, node)) {
+      final call = p.parent;
+      if (call is MethodInvocation && !call.isCascaded && call.methodName.name == 'sizeOf') {
+        final t = call.target;
+        return t is SimpleIdentifier && t.name == 'MediaQuery';
+      }
+    }
+    return false;
+  }
 
   void _record(int start, int end, String replacement) {
     if (start >= baseOffset && end <= endOffset) {
@@ -750,7 +782,7 @@ final class _FreeVarRenamer extends RecursiveAstVisitor<void> {
 
   @override
   void visitSimpleIdentifier(SimpleIdentifier node) {
-    if (node.name == oldId) {
+    if (node.name == oldId && !_isEmitterContextUse(node)) {
       _record(node.offset, node.end, newId);
     }
   }

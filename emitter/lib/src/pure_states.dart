@@ -1123,9 +1123,59 @@ extension _PureStates on Emitter {
                 final baseB = rawBase.codeUnitAt(0) >= 65 && rawBase.codeUnitAt(0) <= 90
                     ? '${rawBase[0].toLowerCase()}${rawBase.substring(1)}'
                     : rawBase;
+                final bodyCalleeWords = <String>{};
+                final identRx = RegExp(r'\b[A-Za-z_]\w*\b');
+                void collectCalleeWords(X node, Set<X> seen) {
+                  if (!seen.add(node)) return;
+                  switch (node) {
+                    case Sel s:
+                      collectCalleeWords(s.flag, seen);
+                      collectCalleeWords(s.on, seen);
+                      collectCalleeWords(s.off, seen);
+                    case Call c:
+                      for (final m in identRx.allMatches(c.name)) {
+                        bodyCalleeWords.add(m[0]!);
+                      }
+                      for (final a in c.pos) {
+                        collectCalleeWords(a, seen);
+                      }
+                      for (final v in c.named.values) {
+                        collectCalleeWords(v, seen);
+                      }
+                    case Ref r:
+                      collectCalleeWords(r.call ?? r.body, seen);
+                    case ListX l:
+                      for (final it in l.items) {
+                        collectCalleeWords(it, seen);
+                      }
+                    case Pick p:
+                      for (final (_, v) in p.runs) {
+                        collectCalleeWords(v, seen);
+                      }
+                    case Cond c:
+                      collectCalleeWords(c.item, seen);
+                    case Named nm:
+                      collectCalleeWords(nm.inner, seen);
+                    case ForX fx:
+                      if (fx.data case final d?) collectCalleeWords(d, seen);
+                      collectCalleeWords(fx.body, seen);
+                    case Fn fn:
+                      collectCalleeWords(fn.body, seen);
+                    case Then t:
+                      collectCalleeWords(t.target, seen);
+                    case RecordX rec:
+                      for (final (_, v) in rec.fields) {
+                        collectCalleeWords(v, seen);
+                      }
+                    default:
+                      break;
+                  }
+                }
+
+                collectCalleeWords(f.body, Set<X>.identity());
                 var suffix = 2;
                 var newB = '$baseB$suffix';
-                while (active.contains(newB) || staticReserved.contains(newB)) {
+                while (active.contains(newB) || staticReserved.contains(newB) || bodyCalleeWords.contains(newB)) {
                   suffix++;
                   newB = '$baseB$suffix';
                 }
@@ -1298,6 +1348,7 @@ extension _PureStates on Emitter {
               Emitter._andBool(test, innerC.test),
               innerC.item,
               disjointTags: Cond.mergeTags(tags, innerC.disjointTags),
+              emitterOwned: innerC.emitterOwned,
             );
           } else if (fx.body case final ListX innerL) {
             nextBody = ListX([
@@ -1307,11 +1358,12 @@ extension _PureStates on Emitter {
                         Emitter._andBool(test, it.test),
                         it.item,
                         disjointTags: Cond.mergeTags(tags, it.disjointTags),
+                        emitterOwned: it.emitterOwned,
                       )
-                    : Cond(test, it, disjointTags: tags),
+                    : Cond(test, it, disjointTags: tags, emitterOwned: true),
             ]);
           } else {
-            nextBody = Cond(test, fx.body, disjointTags: tags);
+            nextBody = Cond(test, fx.body, disjointTags: tags, emitterOwned: true);
           }
           final rebuilt = fx.withParts(fx.data, nextBody);
           if (owners != null) forXWritesOwners[rebuilt] = owners;
@@ -5261,7 +5313,7 @@ extension _PureStates on Emitter {
             if (bodyNode case final Cond cc when cc.test == 'true') {
               bodyNode = cc.item;
             } else if (bodyNode case final Cond cc when cc.test == 'false') {
-              return (node: Cond('false', f), deps: const {}, timing: null);
+              return (node: Cond('false', f, emitterOwned: true), deps: const {}, timing: null);
             }
             deps.addAll(bodyRes.deps);
             return (
