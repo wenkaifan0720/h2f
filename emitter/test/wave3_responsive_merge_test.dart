@@ -332,7 +332,7 @@ void main() {
                 'text': {'white-space': 'nowrap', 'line-height': 'normal'},
               },
             ],
-            kids: ['Nowrap guarded heading'],
+            kids: ['Nowrap guarded heading that wraps onto two lines on narrow viewports'],
           ),
         ],
       );
@@ -346,7 +346,7 @@ void main() {
       expect(code, isNot(contains('? false : true')));
       // `p_nowrap` has `softWrap: false` in the wide band, so it must NOT wrap
       // `softWrap: false` inside a neutral `LineBox`.
-      expect(_occurrences(code, 'Nowrap guarded heading'), 2);
+      expect(_occurrences(code, 'Nowrap guarded heading that wraps onto two lines on narrow viewports'), 2);
     });
 
     test('ClipRect neutral wrapper merges overflow: hidden and overflow: visible via Clip.none', () {

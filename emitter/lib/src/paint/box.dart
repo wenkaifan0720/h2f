@@ -142,6 +142,7 @@ extension _BoxPaint on Emitter {
         _usesCssBox = true;
         return _cssBox(Call('ClipBox', named: {'floors': const Lit('false'), 'child': child}), 'reference path: rectangular clip');
       }
+      if (!options.referenceOnly && _isSelfClippingText(n, child)) return child;
       return Call('ClipRect', named: {'child': child});
     }
     if (options.referenceOnly &&
@@ -154,6 +155,37 @@ extension _BoxPaint on Emitter {
       );
     }
     return Call('ClipRRect', named: {'borderRadius': r, 'child': child});
+  }
+
+  /// Whether [child] is a single-line or line-clamped `Text` / `Text.rich` that
+  /// already clips horizontally via `TextOverflow.ellipsis` or `TextOverflow.clip`
+  /// and needs no vertical box clipping on [n] (`height`/`max-height` unconstrained),
+  /// making a surrounding `ClipRect` redundant.
+  bool _isSelfClippingText(Node n, X child) {
+    final ox = n['overflow-x'] ?? n['overflow'];
+    final oy = n['overflow-y'] ?? n['overflow'];
+    if (ox != 'hidden' && ox != 'clip' && oy != 'hidden' && oy != 'clip') return false;
+    if (const {'auto', 'scroll'}.contains(ox) || const {'auto', 'scroll'}.contains(oy)) return false;
+    final h = _bb(n, 'height', horizontal: false);
+    final mh = parseLen(n['max-height']);
+    if ((h != null && !h.isAuto) || (mh != null && mh.keyword != 'none')) return false;
+    if (n.ranges.any((r) => r.style.containsKey('height') || r.style.containsKey('max-height'))) return false;
+    // Peel at most one tiny sub-pixel paint-only `Transform.translate` (tracking/baseline nudge).
+    var cur = child;
+    if (cur is Call && cur.name == 'Transform.translate' && cur.named['child'] != null) {
+      final off = cur.named['offset'];
+      if (off is! Call || off.name != 'Offset' || off.pos.length != 2) return false;
+      final dx = off.pos[0] is Lit ? double.tryParse((off.pos[0] as Lit).code) : null;
+      final dy = off.pos[1] is Lit ? double.tryParse((off.pos[1] as Lit).code) : null;
+      if (dx == null || dy == null || dx.abs() > 1.0 || dy.abs() > 1.5) return false;
+      cur = cur.named['child']!;
+    }
+    if (cur is! Call || (cur.name != 'Text' && cur.name != 'Text.rich')) return false;
+    final ov = cur.named['overflow']?.render(true);
+    if (ov != 'TextOverflow.ellipsis' && ov != 'TextOverflow.clip') return false;
+    final sw = cur.named['softWrap']?.render(true);
+    final ml = cur.named['maxLines'];
+    return sw == 'false' || ml != null;
   }
 
   /// The element whose background is the canvas's (css-backgrounds-3
