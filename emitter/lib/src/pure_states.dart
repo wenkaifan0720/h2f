@@ -157,6 +157,7 @@ extension _PureStates on Emitter {
     'HtmlRequest',
     'Key',
     'ValueKey',
+    '_Sk',
     'Cubic',
     'Duration',
     // Non-widget css_box / Flutter decorations, clippers, borders, table widths, tweens
@@ -212,7 +213,7 @@ extension _PureStates on Emitter {
         c.name.contains('(')) {
       return false;
     }
-    if (_nonWrapWidgets.contains(c.name)) return false;
+    if (_nonWrapWidgets.contains(c.name) || RegExp(r'^_Sk\d*$').hasMatch(c.name)) return false;
     if (defNames.contains(c.name)) return true;
     // Standard Flutter / css_box widgets start with an uppercase identifier.
     if (c.name.isEmpty) return false;
@@ -340,7 +341,7 @@ extension _PureStates on Emitter {
         case Pick p:
           return Pick([for (final (w, v) in p.runs) (w, distributeSelStateMaps(v))], p.tokens);
         case Cond c:
-          return Cond(c.test, distributeSelStateMaps(c.item));
+          return c.withItem(distributeSelStateMaps(c.item));
         case ForX f:
           return f.withParts(f.data == null ? null : distributeSelStateMaps(f.data!), distributeSelStateMaps(f.body));
         case RecordX r:
@@ -733,6 +734,7 @@ extension _PureStates on Emitter {
             case ForX f:
               final b = f.countExpr != null ? f.binder : (f.count != null ? 'i' : f.binder);
               if (b.isNotEmpty) staticReserved.add(b);
+              if (f.indexBinder case final ib? when ib.isNotEmpty) staticReserved.add(ib);
               if (f.countExpr != null) scanCode(f.countExpr!);
               if (f.data != null) walk(f.data!);
               walk(f.body);
@@ -893,14 +895,15 @@ extension _PureStates on Emitter {
               return memo[p] = changed ? Pick(runs, p.tokens) : p;
             case Cond c:
               final ni = visit(c.item);
-              return memo[c] = identical(ni, c.item) ? c : Cond(c.test, ni);
+              return memo[c] = identical(ni, c.item) ? c : c.withItem(ni);
             case ForX f:
               final nd = f.data == null ? null : visit(f.data!);
               final curB = f.countExpr != null ? f.binder : (f.count != null ? 'i' : f.binder);
-              final nextCount = f.countExpr == null || curB == oldId
+              final shadows = curB == oldId || f.indexBinder == oldId;
+              final nextCount = f.countExpr == null || shadows
                   ? f.countExpr
                   : renameDartExpression(f.countExpr!, oldId, newId);
-              final nb = curB == oldId ? f.body : visit(f.body);
+              final nb = shadows ? f.body : visit(f.body);
               if (identical(nd, f.data) && nextCount == f.countExpr && identical(nb, f.body)) {
                 return memo[f] = f;
               }
@@ -908,7 +911,7 @@ extension _PureStates on Emitter {
                   ? ForX.indexed(f.binder, nextCount!, nb)
                   : f.count != null
                   ? ForX.repeat(f.count, nb)
-                  : ForX(f.binder, nd, nb);
+                  : ForX(f.binder, nd, nb, indexBinder: f.indexBinder);
             case RecordX r:
               var changed = false;
               final fields = [
@@ -969,6 +972,7 @@ extension _PureStates on Emitter {
         'SystemMouseCursors',
         'Key',
         'ValueKey',
+        '_Sk',
         'State',
         'StatefulWidget',
         'StatelessWidget',
@@ -996,6 +1000,14 @@ extension _PureStates on Emitter {
       };
       final initialLoopReserved = <String>{
         ...reservedLoopBinders,
+        _skClassName,
+        'MediaQuery',
+        'box',
+        'KeyedSubtree',
+        'TableRow',
+        'TableSlot',
+        'TableBox',
+        'TrackCell',
         for (final d in _defs) d.name,
       };
 
@@ -1103,7 +1115,7 @@ extension _PureStates on Emitter {
               return changed ? Pick(runs, p.tokens) : p;
             case Cond c:
               final ni = visit(c.item, active);
-              return identical(ni, c.item) ? c : Cond(c.test, ni);
+              return identical(ni, c.item) ? c : c.withItem(ni);
             case ForX f:
               final nd = f.data == null ? null : visit(f.data!, active);
               final curB = f.countExpr != null ? f.binder : (f.count != null ? 'i' : f.binder);
@@ -1121,9 +1133,59 @@ extension _PureStates on Emitter {
                 final baseB = rawBase.codeUnitAt(0) >= 65 && rawBase.codeUnitAt(0) <= 90
                     ? '${rawBase[0].toLowerCase()}${rawBase.substring(1)}'
                     : rawBase;
+                final bodyCalleeWords = <String>{};
+                final identRx = RegExp(r'\b[A-Za-z_]\w*\b');
+                void collectCalleeWords(X node, Set<X> seen) {
+                  if (!seen.add(node)) return;
+                  switch (node) {
+                    case Sel s:
+                      collectCalleeWords(s.flag, seen);
+                      collectCalleeWords(s.on, seen);
+                      collectCalleeWords(s.off, seen);
+                    case Call c:
+                      for (final m in identRx.allMatches(c.name)) {
+                        bodyCalleeWords.add(m[0]!);
+                      }
+                      for (final a in c.pos) {
+                        collectCalleeWords(a, seen);
+                      }
+                      for (final v in c.named.values) {
+                        collectCalleeWords(v, seen);
+                      }
+                    case Ref r:
+                      collectCalleeWords(r.call ?? r.body, seen);
+                    case ListX l:
+                      for (final it in l.items) {
+                        collectCalleeWords(it, seen);
+                      }
+                    case Pick p:
+                      for (final (_, v) in p.runs) {
+                        collectCalleeWords(v, seen);
+                      }
+                    case Cond c:
+                      collectCalleeWords(c.item, seen);
+                    case Named nm:
+                      collectCalleeWords(nm.inner, seen);
+                    case ForX fx:
+                      if (fx.data case final d?) collectCalleeWords(d, seen);
+                      collectCalleeWords(fx.body, seen);
+                    case Fn fn:
+                      collectCalleeWords(fn.body, seen);
+                    case Then t:
+                      collectCalleeWords(t.target, seen);
+                    case RecordX rec:
+                      for (final (_, v) in rec.fields) {
+                        collectCalleeWords(v, seen);
+                      }
+                    default:
+                      break;
+                  }
+                }
+
+                collectCalleeWords(f.body, Set<X>.identity());
                 var suffix = 2;
                 var newB = '$baseB$suffix';
-                while (active.contains(newB) || staticReserved.contains(newB)) {
+                while (active.contains(newB) || staticReserved.contains(newB) || bodyCalleeWords.contains(newB)) {
                   suffix++;
                   newB = '$baseB$suffix';
                 }
@@ -1140,9 +1202,13 @@ extension _PureStates on Emitter {
                     ? ForX.indexed(newB, renamedCount!, nb)
                     : f.count != null
                     ? ForX.indexed(newB, '${f.count}', nb)
-                    : ForX(newB, nd, nb);
+                    : ForX(newB, nd, nb, indexBinder: f.indexBinder);
               }
-              final nextActive = curB.isEmpty ? active : {...active, curB};
+              final nextActive = <String>{
+                ...active,
+                if (curB.isNotEmpty) curB,
+                if (f.indexBinder case final ib? when ib.isNotEmpty) ib,
+              };
               final nb = visit(f.body, nextActive);
               return identical(nd, f.data) && identical(nb, f.body) ? f : f.withParts(nd, nb);
             case RecordX r:
@@ -1285,21 +1351,33 @@ extension _PureStates on Emitter {
           return out;
         }
 
-        ForX pushCondIntoForX(String test, Set<String> testOwners, ForX fx) {
+        ForX pushCondIntoForX(String test, Set<String> testOwners, ForX fx, List<(Object, int)> tags) {
           final owners = forXWritesOwners[fx];
           X nextBody;
           if (fx.body case final ForX innerFx
               when (forXWritesOwners[innerFx] ?? const <String>{}).any(testOwners.contains)) {
-            nextBody = pushCondIntoForX(test, testOwners, innerFx);
+            nextBody = pushCondIntoForX(test, testOwners, innerFx, tags);
           } else if (fx.body case final Cond innerC) {
-            nextBody = Cond(Emitter._andBool(test, innerC.test), innerC.item);
+            nextBody = Cond(
+              Emitter._andBool(test, innerC.test),
+              innerC.item,
+              disjointTags: Cond.mergeTags(tags, innerC.disjointTags),
+              emitterOwned: innerC.emitterOwned,
+            );
           } else if (fx.body case final ListX innerL) {
             nextBody = ListX([
               for (final it in innerL.items)
-                it is Cond ? Cond(Emitter._andBool(test, it.test), it.item) : Cond(test, it),
+                it is Cond
+                    ? Cond(
+                        Emitter._andBool(test, it.test),
+                        it.item,
+                        disjointTags: Cond.mergeTags(tags, it.disjointTags),
+                        emitterOwned: it.emitterOwned,
+                      )
+                    : Cond(test, it, disjointTags: tags, emitterOwned: true),
             ]);
           } else {
-            nextBody = Cond(test, fx.body);
+            nextBody = Cond(test, fx.body, disjointTags: tags, emitterOwned: true);
           }
           final rebuilt = fx.withParts(fx.data, nextBody);
           if (owners != null) forXWritesOwners[rebuilt] = owners;
@@ -1410,16 +1488,21 @@ extension _PureStates on Emitter {
                 final tOwners = condTestOwners(c.test);
                 if (tOwners.any(allLoopWrittenOwners.contains)) {
                   if (nextItem is ForX && (forXWritesOwners[nextItem] ?? const <String>{}).any(tOwners.contains)) {
-                    return memo[c] = pushCondIntoForX(c.test, tOwners, nextItem);
+                    return memo[c] = pushCondIntoForX(c.test, tOwners, nextItem, c.disjointTags);
                   }
                   if (nextItem is Cond &&
                       nextItem.item is ForX &&
                       (forXWritesOwners[nextItem.item as ForX] ?? const <String>{}).any(tOwners.contains)) {
                     final combined = Emitter._andBool(c.test, nextItem.test);
-                    return memo[c] = pushCondIntoForX(combined, tOwners, nextItem.item as ForX);
+                    return memo[c] = pushCondIntoForX(
+                      combined,
+                      tOwners,
+                      nextItem.item as ForX,
+                      Cond.mergeTags(c.disjointTags, nextItem.disjointTags),
+                    );
                   }
                 }
-                return memo[c] = identical(nextItem, c.item) ? c : Cond(c.test, nextItem);
+                return memo[c] = identical(nextItem, c.item) ? c : c.withItem(nextItem);
               case ForX f:
                 final nd = f.data == null ? null : visit(f.data!);
                 final nb = visit(f.body);
@@ -1670,8 +1753,12 @@ extension _PureStates on Emitter {
         }
         recordOwnerScope(owner, isWrite: true);
         writtenBoolKeys.add((owner, atom));
-        if (curDef != null && defOwners.containsKey(owner)) {
-          defOwnerWrittenAtoms.putIfAbsent((curDef, owner), () => <String>{}).add(atom);
+        if (curDef != null) {
+          if (defOwners.containsKey(owner)) {
+            defOwnerWrittenAtoms.putIfAbsent((curDef, owner), () => <String>{}).add(atom);
+          } else {
+            slotUsageInDefs.add('b:$owner:$atom');
+          }
         }
       }
 
@@ -2011,16 +2098,39 @@ extension _PureStates on Emitter {
           }
         }
       }
+      final anyReadConcreteAtoms = <(String, String)>{...readBoolKeys};
       for (final e in defOwnerReadAtoms.entries) {
         final (d, repOwner) = e.key;
         final paramName = d.owners[repOwner];
         if (paramName == null) continue;
         final passed = passedOwnersByDefParam[(d, paramName)];
+        for (final atom in e.value) {
+          anyReadConcreteAtoms.add((repOwner, atom));
+        }
         if (passed == null) continue;
         for (final concrete in passed) {
           ownerDefs.putIfAbsent(concrete, () => <_Def?>{}).add(d);
           for (final atom in e.value) {
             atomDefs.putIfAbsent((concrete, atom), () => <_Def?>{}).add(d);
+            anyReadConcreteAtoms.add((concrete, atom));
+          }
+        }
+      }
+      // Write-only parameterized owners inside a `_Def` (e.g. `.box:hover` /
+      // `.box:active` / `.box:focus-within { order: -1 }` where the read lives
+      // only in the parent's order condition) MUST be marked dynamic so Phase
+      // 6c wires a per-call `ValueNotifier<bool>` parameter (or `.flag(...)`)
+      // instead of dropping the writer or emitting an out-of-scope parent field!
+      for (final e in defOwnerWrittenAtoms.entries) {
+        final (d, repOwner) = e.key;
+        final paramName = d.owners[repOwner];
+        if (paramName == null) continue;
+        final passed = passedOwnersByDefParam[(d, paramName)];
+        final allConcrete = <String>{repOwner, ...?passed};
+        for (final atom in e.value) {
+          if (allConcrete.any((o) => anyReadConcreteAtoms.contains((o, atom)))) {
+            dynamicOwners.add('$repOwner:$atom');
+            slotUsageInDefs.add('__dyn__');
           }
         }
       }
@@ -2302,7 +2412,7 @@ extension _PureStates on Emitter {
             concreteOwners.any(groupSlotsByOwner.containsKey) ||
             forwardedEdges.any((edge) => identical(edge.$1.$1, d) && edge.$1.$2 == paramName) ||
             readA.any((a) => !locAtoms.contains(a)) ||
-            writeA.any((a) => !locAtoms.contains(a) && !localPointerAtoms.contains(a));
+            writeA.any((a) => !locAtoms.contains(a) && (!localPointerAtoms.contains(a) || dynamicOwners.contains('$repOwner:$a')));
 
         if (!stillNeedsParam && (loopDirectCalls.isNotEmpty || loopRecordCalls.isNotEmpty)) {
           final dataUseCount = <_DataDecl, int>{};
@@ -2468,7 +2578,7 @@ extension _PureStates on Emitter {
                     Fn fn => Fn(fn.params, swapFx(fn.body)),
                     Then t => Then(swapFx(t.target), t.suffix),
                     Pick p => Pick([for (final (bp, v) in p.runs) (bp, swapFx(v))], p.tokens),
-                    Cond cd => Cond(cd.test, swapFx(cd.item)),
+                    Cond cd => cd.withItem(swapFx(cd.item)),
                     ForX f2 => f2.withParts(f2.data == null ? null : swapFx(f2.data!), swapFx(f2.body)),
                     RecordX r => RecordX([for (final (k, v) in r.fields) (k, swapFx(v))]),
                     _ => x,
@@ -4461,9 +4571,11 @@ extension _PureStates on Emitter {
                 if (curDef != null && typedNotifierParam[(curDef, owner, 'active')] != null) {
                   final np = typedNotifierParam[(curDef, owner, 'active')]!;
                   nf = defIsStateful ? 'widget.$np' : np;
-                } else if (defOwners[owner] case final paramName? when dynamicOwners.contains('$owner:active')) {
-                  final refParam = defIsStateful ? 'widget.$paramName' : paramName;
-                  nf = dynamicFlagExpr(refParam, 'active', inDef: inDef);
+                } else if (defOwners[owner] case final paramName?) {
+                  if (dynamicOwners.contains('$owner:active')) {
+                    final refParam = defIsStateful ? 'widget.$paramName' : paramName;
+                    nf = dynamicFlagExpr(refParam, 'active', inDef: inDef);
+                  }
                 } else if (boolSlots[(owner, 'active')] case final b?) {
                   nf = notifierExpr(b.fieldName, inDef: inDef);
                 }
@@ -4555,9 +4667,11 @@ extension _PureStates on Emitter {
                   if (curDef != null && typedNotifierParam[(curDef, owner, 'hover')] != null) {
                     final np = typedNotifierParam[(curDef, owner, 'hover')]!;
                     nf = defIsStateful ? 'widget.$np' : np;
-                  } else if (defOwners[owner] case final paramName? when dynamicOwners.contains('$owner:hover')) {
-                    final refParam = defIsStateful ? 'widget.$paramName' : paramName;
-                    nf = dynamicFlagExpr(refParam, 'hover', inDef: inDef);
+                  } else if (defOwners[owner] case final paramName?) {
+                    if (dynamicOwners.contains('$owner:hover')) {
+                      final refParam = defIsStateful ? 'widget.$paramName' : paramName;
+                      nf = dynamicFlagExpr(refParam, 'hover', inDef: inDef);
+                    }
                   } else if (boolSlots[(owner, 'hover')] case final b?) {
                     nf = notifierExpr(b.fieldName, inDef: inDef);
                   }
@@ -4796,8 +4910,23 @@ extension _PureStates on Emitter {
               baseOut = _dark(baseOut, pruned.removeLast().$2);
             }
             var out = baseOut;
-            for (var i = pruned.length - 1; i >= 0; i--) {
-              out = Sel('', Param(pruned[i].$1), pruned[i].$2, out);
+            // Canonicalize a single-arm negated equality `x.value != k ? B : A`
+            // into `x.value == k ? A : B` (strictly atomic `lhs != rhs`, no
+            // compound `&&`/`||`) so initially-checked radios/toggles match
+            // unchecked siblings identically and `!(x != k)` becomes `x == k`.
+            if (pruned.length == 1) {
+              final m = RegExp(
+                r"^([A-Za-z_][A-Za-z0-9_.]*)\s*!=\s*(-?\d+|'[^']*'|[A-Za-z_][A-Za-z0-9_.]*)$",
+              ).firstMatch(pruned.single.$1.trim());
+              if (m != null) {
+                out = Sel('', Param('${m[1]!} == ${m[2]!}'), out, pruned.single.$2);
+              } else {
+                out = Sel('', Param(pruned.single.$1), pruned.single.$2, out);
+              }
+            } else {
+              for (var i = pruned.length - 1; i >= 0; i--) {
+                out = Sel('', Param(pruned[i].$1), pruned[i].$2, out);
+              }
             }
             return (node: out, deps: deps, timing: pruned.isEmpty ? baseRes.timing : (timing ?? baseRes.timing));
 
@@ -5123,7 +5252,11 @@ extension _PureStates on Emitter {
 
             final newTest = simplifyTest(replaced);
             if (newTest == 'false') {
-              return (node: Cond('false', c.item), deps: const {}, timing: null);
+              return (
+                node: c.withParts('false', c.item, disjointTags: c.disjointTags, emitterOwned: c.emitterOwned),
+                deps: const {},
+                timing: null,
+              );
             }
             final itemRes = walk(c.item, curOwner, ownerMotion);
             var item = itemRes.node;
@@ -5134,7 +5267,7 @@ extension _PureStates on Emitter {
               // Wrap popover content (inside Positioned/FixedLayer/Cond if needed) in TapRegion + Escape shortcut.
               X wrapPop(X target) {
                 if (target is Cond) {
-                  return Cond(target.test, wrapPop(target.item));
+                  return target.withItem(wrapPop(target.item));
                 }
                 if (target is Pick) {
                   return Pick([for (final (bp, v) in target.runs) (bp, wrapPop(v))], target.tokens);
@@ -5187,7 +5320,11 @@ extension _PureStates on Emitter {
 
               item = wrapPop(item);
             }
-            return (node: Cond(newTest, item), deps: deps, timing: null);
+            return (
+              node: c.withParts(newTest, item, disjointTags: c.disjointTags, emitterOwned: c.emitterOwned),
+              deps: deps,
+              timing: null,
+            );
 
           case ForX f:
             final deps = <String>{};
@@ -5198,7 +5335,7 @@ extension _PureStates on Emitter {
             if (bodyNode case final Cond cc when cc.test == 'true') {
               bodyNode = cc.item;
             } else if (bodyNode case final Cond cc when cc.test == 'false') {
-              return (node: Cond('false', f), deps: const {}, timing: null);
+              return (node: Cond('false', f, emitterOwned: true), deps: const {}, timing: null);
             }
             deps.addAll(bodyRes.deps);
             return (
@@ -5548,6 +5685,9 @@ extension _PureStates on Emitter {
         _screenControllerClass = controllerClass;
         _screenScopeClass = scopeClass;
         _screenUsesScope = true;
+        _controllerBoolNotifierFields
+          ..clear()
+          ..addAll([for (final s in boolSlots.values) s.fieldName]);
         final dynamicGroupSlotDecls = <String>[];
         for (final gName in dynamicGroupNames) {
           final slot = groupSlots[gName];
@@ -7265,7 +7405,7 @@ extension _PureStates on Emitter {
             return Pick([for (final (bp, v) in p.runs) (bp, rewrite(v))], p.tokens);
           case Cond c:
             final nextTest = c.test.replaceAll("context.isOn(${str(matchKey)})", condCode);
-            return Cond(nextTest, rewrite(c.item));
+            return c.withParts(nextTest, rewrite(c.item), disjointTags: c.disjointTags, emitterOwned: c.emitterOwned);
           case ForX f:
             return f.withParts(f.data == null ? null : rewrite(f.data!), rewrite(f.body));
           case RecordX r:
@@ -7333,7 +7473,12 @@ extension _PureStates on Emitter {
         Fn f => Fn(f.params, rewriteRootStateToScope(f.body)),
         Then t => Then(rewriteRootStateToScope(t.target), t.suffix),
         Pick p => Pick([for (final (bp, v) in p.runs) (bp, rewriteRootStateToScope(v))], p.tokens),
-        Cond c => Cond(fix(c.test), rewriteRootStateToScope(c.item)),
+        Cond c => c.withParts(
+          fix(c.test),
+          rewriteRootStateToScope(c.item),
+          disjointTags: c.disjointTags,
+          emitterOwned: c.emitterOwned,
+        ),
         ForX f => f.withParts(
           f.data == null ? null : rewriteRootStateToScope(f.data!),
           rewriteRootStateToScope(f.body),
@@ -7606,7 +7751,7 @@ extension _PureStates on Emitter {
           case Pick p:
             return Pick([for (final (bp, v) in p.runs) (bp, replaceKf(v))], p.tokens);
           case Cond c:
-            return Cond(c.test, replaceKf(c.item));
+            return c.withItem(replaceKf(c.item));
           case ForX f:
             return f.withParts(f.data == null ? null : replaceKf(f.data!), replaceKf(f.body));
           case RecordX r:
@@ -7837,7 +7982,7 @@ extension _PureStates on Emitter {
         case Pick p:
           return Pick([for (final (bp, v) in p.runs) (bp, rec(v))], p.tokens);
         case Cond c:
-          return Cond(c.test, rec(c.item));
+          return c.withItem(rec(c.item));
         case ForX f:
           return f.withParts(f.data == null ? null : rec(f.data!), rec(f.body));
         case RecordX r:

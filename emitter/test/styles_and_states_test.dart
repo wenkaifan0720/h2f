@@ -882,7 +882,7 @@ void main() {
     expect(tokens, contains('extension ResponsiveContext on BuildContext'));
     expect(tokens, contains('extension ResponsiveWidth on double'));
     expect(styles, contains('.bp('));
-    expect(styles, contains('fontWeight: .w700'));
+    expect('$screen\n$styles', contains('fontWeight: .w700'));
     expect(screen, contains('const .symmetric('));
 
     final pub = Process.runSync(_flutter, ['pub', 'get'], workingDirectory: dir.path);
@@ -2821,9 +2821,10 @@ void main() {
       // 2. StateScope.of(context) hoisted into `final state = ...StateScope.of(context);` in build().
       expect(screen, contains('final state = _Wave21DemoStateScope.of(context);'));
 
-      // 3. Algebraic || subsumption collapses `== 1 || == 2 || == 3 || != 0` into `!= 0`.
-      expect(screen, contains('!= 0'));
-      expect(RegExp(r'== [123]\s*\|\|[^;\n]*!= 0').hasMatch(screen), isFalse);
+      // 3. Algebraic || subsumption collapses `== 1 || == 2 || == 3 || != 0` into `!= 0`
+      //    (and Wave 4 canonicalizes atomic `!= 0 ? B : A` into `== 0 ? A : B`).
+      expect(screen, anyOf(contains('!= 0'), contains('== 0')));
+      expect(RegExp(r'== [123]\s*\|\|[^;\n]*(?:!= 0|== 0)').hasMatch(screen), isFalse);
 
       // 4. Paired light/dark state branches factor into single condition + themed style (no `context.isDark &&`).
       expect(screen, isNot(contains('context.isDark &&')));

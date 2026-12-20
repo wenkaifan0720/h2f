@@ -187,6 +187,7 @@ Emitted emitPagesDetailed(List<Page> pages, String dir, Options options) {
     for (final e in emitters) {
       e.render();
     }
+    sharedComponents.tokenNames = {...tokens.declaredNames, ...tokens.colorRoles.values};
     sharedComponents.freeze(names);
     sharedComponents.useRequestRuntimeForForms =
         options.webLinks || sharedComponents.anyComponentUsesRequests || emitters.any((e) => e.usesRequests);
@@ -222,6 +223,9 @@ Emitted emitPagesDetailed(List<Page> pages, String dir, Options options) {
   final sharedStylesCode = sharedStyles?.renderFile(paths: paths);
   if (sharedStylesCode != null) {
     writeSrc(paths.sharedStyles, sharedStylesCode);
+  }
+  if (sharedComponents != null) {
+    sharedComponents.tokenNames = {...tokens.declaredNames, ...tokens.colorRoles.values};
   }
   final componentsCode = sharedComponents?.renderFile(paths: paths);
   if (componentsCode != null) {

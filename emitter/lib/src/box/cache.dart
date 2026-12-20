@@ -46,6 +46,7 @@ class _LoweringCache {
   final bands = <double, _BoxCache>{};
   final forceFlexLineIds = <String>{};
   final forceTracksIds = <String>{};
+  final forceTableBoxIds = <String>{};
   final ids = Expando<int>();
   final shapes = <String, int>{};
   final inputIds = Expando<int>();
@@ -70,6 +71,8 @@ class _BoxCache {
   final plainFlexLog = <String>[];
   final tracksLog = <String>[];
   final plainGridLog = <String>[];
+  final tableBoxLog = <String>[];
+  final plainTableLog = <String>[];
   late final Emitter reference;
   X? rootTree;
   Map<X, List<X>>? _parentMap;
@@ -644,6 +647,8 @@ class _SavedBox {
     this.plainFlexIds = const [],
     this.tracksIds = const [],
     this.plainGridIds = const [],
+    this.tableBoxIds = const [],
+    this.plainTableIds = const [],
     this.boxCtx,
     this.boxFrame = false,
     this.boxNestedFlow = false,
@@ -656,6 +661,8 @@ class _SavedBox {
   final List<String> plainFlexIds;
   final List<String> tracksIds;
   final List<String> plainGridIds;
+  final List<String> tableBoxIds;
+  final List<String> plainTableIds;
   final X tree;
   final List<Tok> log;
   final int start, end;
@@ -718,7 +725,7 @@ X _mapChildren(X x, X Function(X) visit) {
       return changed ? Then(target, t.suffix) : t;
     case Cond c:
       final item = child(c.item);
-      return changed ? Cond(c.test, item) : c;
+      return changed ? c.withItem(item) : c;
     case ForX f:
       final data = f.data == null ? null : child(f.data!);
       final body = child(f.body);
@@ -794,6 +801,12 @@ extension _CachedLowering on Emitter {
       for (final cid in box.plainGridIds) {
         _notePlainGrid(cid);
       }
+      for (final cid in box.tableBoxIds) {
+        _noteTableBox(cid);
+      }
+      for (final cid in box.plainTableIds) {
+        _notePlainTable(cid);
+      }
       return box.tree;
     }
     if (record == null) return build();
@@ -802,6 +815,8 @@ extension _CachedLowering on Emitter {
     final pfStart = record.plainFlexLog.length;
     final trStart = record.tracksLog.length;
     final pgStart = record.plainGridLog.length;
+    final tbStart = record.tableBoxLog.length;
+    final ptStart = record.plainTableLog.length;
     final x = tokens.sourceOnly ? build() : TokenTrace.record(record.log, build);
     final saved = _SavedBox(
       x,
@@ -813,6 +828,8 @@ extension _CachedLowering on Emitter {
       plainFlexIds: record.plainFlexLog.length == pfStart ? const [] : record.plainFlexLog.sublist(pfStart),
       tracksIds: record.tracksLog.length == trStart ? const [] : record.tracksLog.sublist(trStart),
       plainGridIds: record.plainGridLog.length == pgStart ? const [] : record.plainGridLog.sublist(pgStart),
+      tableBoxIds: record.tableBoxLog.length == tbStart ? const [] : record.tableBoxLog.sublist(tbStart),
+      plainTableIds: record.plainTableLog.length == ptStart ? const [] : record.plainTableLog.sublist(ptStart),
       boxCtx: boxCtx,
       boxFrame: boxFrame,
       boxNestedFlow: nestedFlow,

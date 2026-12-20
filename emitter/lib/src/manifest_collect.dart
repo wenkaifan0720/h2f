@@ -325,7 +325,14 @@ EmittedManifest collectManifest(
   void vars(ScreenVars? sv, String module) {
     if (sv == null) return;
     if (sv.usedConst.isNotEmpty) {
-      declare(module, sv.tokensClass, 'helper', color: sv.usedConst.any(sv.constColors.containsKey));
+      if (sv.emitInStyles && sv.flatConstInStyles) {
+        for (final k in sv.usedConst) {
+          final isColor = sv.constColors.containsKey(k);
+          declare(module, sv.flatConstNameOf(k), isColor ? 'color' : 'style', constant: true, color: isColor);
+        }
+      } else {
+        declare(module, sv.tokensClass, 'helper', color: sv.usedConst.any(sv.constColors.containsKey));
+      }
     }
     if (sv.usedThemed.isNotEmpty) {
       declare(module, sv.colorsClass, 'color', color: true, context: true);

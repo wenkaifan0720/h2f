@@ -2357,7 +2357,9 @@ extension _Flex on Emitter {
         rowAlign = 'CrossAxisAlignment.start';
       } else if (!options.referenceOnly && items.length >= 2) {
         final nBox = _bb(n, 'width', horizontal: true);
-        final roomW = (nBox != null && nBox.isPx) ? nBox.px : _ancestorRoomW(n, allowRootFloor: true, bandFloor: true);
+        final roomW = (nBox != null && nBox.isPx)
+            ? nBox.px
+            : _ancestorRoomW(n, allowRootFloor: true, bandFloor: page.bands.length <= 1);
         final rowFitsOneLine = !gapViewport &&
             roomW != null &&
             _estimatedRigidFit(n, items, gap, maxLimit: roomW - (_padding(n) + _border(n)).h - 8);
@@ -4052,17 +4054,19 @@ extension _Flex on Emitter {
   };
 
   static const _widthThrough = {
-    'Padding', 'DecoratedBox', 'ClipRect', 'ClipRRect', 'ClipPath', 'Opacity', 'Semantics', 'KeyedSubtree', 'DefaultTextStyle', 'DefaultTextStyle.merge', //
-    'ColoredBox', 'MouseRegion', 'Transform', 'Transform.translate', 'Transform.scale', 'FractionalTranslation',
-    'SnappedPicture', 'StateOwner', 'StateToggle', 'HtmlLink', 'HtmlAnchorTarget', 'AnimatedScale', 'AnimatedOpacity',
-    'IntrinsicHeight', 'LineBox', 'GestureDetector',
+    'Padding', 'DecoratedBox', 'ClipRect', 'ClipRRect', 'ClipPath', 'Opacity', 'Semantics', 'ExcludeSemantics', //
+    'KeyedSubtree', 'DefaultTextStyle', 'DefaultTextStyle.merge', 'ColoredBox', 'MouseRegion', 'Transform', //
+    'Transform.translate', 'Transform.scale', 'Transform.rotate', 'FractionalTranslation', 'SnappedPicture', //
+    'StateOwner', 'StateToggle', 'HtmlLink', 'HtmlAnchorTarget', 'AnimatedScale', 'AnimatedOpacity', 'IntrinsicHeight', //
+    'LineBox', 'GestureDetector',
   };
 
   static const _heightThrough = {
-    'Padding', 'DecoratedBox', 'ClipRect', 'ClipRRect', 'ClipPath', 'Opacity', 'Semantics', 'KeyedSubtree', //
-    'Transform', 'Transform.translate', 'Transform.scale', 'FractionalTranslation', 'ConstrainedBox', //
-    'IntrinsicWidth', 'ShrinkWidth', 'Spill', 'DefaultTextStyle', 'DefaultTextStyle.merge', 'ColoredBox', 'MouseRegion', 'SnappedPicture', //
-    'StateOwner', 'StateToggle', 'HtmlLink', 'HtmlAnchorTarget', 'AnimatedScale', 'AnimatedOpacity', 'GestureDetector',
+    'Padding', 'DecoratedBox', 'ClipRect', 'ClipRRect', 'ClipPath', 'Opacity', 'Semantics', 'ExcludeSemantics', //
+    'KeyedSubtree', 'Transform', 'Transform.translate', 'Transform.scale', 'Transform.rotate', 'FractionalTranslation', //
+    'ConstrainedBox', 'IntrinsicWidth', 'ShrinkWidth', 'Spill', 'DefaultTextStyle', 'DefaultTextStyle.merge', //
+    'ColoredBox', 'MouseRegion', 'SnappedPicture', 'StateOwner', 'StateToggle', 'HtmlLink', 'HtmlAnchorTarget', //
+    'AnimatedScale', 'AnimatedOpacity', 'GestureDetector',
   };
   static const _contentTallWidgets = {
     'Text', 'Text.rich', 'RichText', 'InlineFlow', 'FlexLine', 'Row', 'Wrap', 'IntrinsicHeight', 'Tracks', 'LineBox', //

@@ -52,6 +52,7 @@ const _nonWidgetCalls = {
   'HtmlRequest',
   'Key',
   'ValueKey',
+  '_Sk',
   'GlobalKey',
   'ObjectKey',
   'UniqueKey',
@@ -114,7 +115,10 @@ bool _isUiWidgetCall(Call c) {
   final isTypeName =
       (ch0 >= 65 && ch0 <= 90) ||
       (ch0 == 95 && base.length > 1 && base.codeUnitAt(1) >= 65 && base.codeUnitAt(1) <= 90);
-  return isTypeName && !_nonWidgetCalls.contains(base) && !_extractedRootParentDataWidgets.contains(c.name);
+  return isTypeName &&
+      !_nonWidgetCalls.contains(base) &&
+      !RegExp(r'^_Sk\d*$').hasMatch(base) &&
+      !_extractedRootParentDataWidgets.contains(c.name);
 }
 
 /// Counts real UI widgets in [x] (excluding value/style constructors like
@@ -780,7 +784,7 @@ class CrossScreenFactorer {
           return diff ? Pick(runs, p.tokens) : p;
         case Cond c:
           final ni = walk(c.item);
-          return identical(ni, c.item) ? c : Cond(c.test, ni);
+          return identical(ni, c.item) ? c : c.withItem(ni);
         case ForX f:
           final nd = f.data == null ? null : walk(f.data!);
           final nb = walk(f.body);
@@ -952,7 +956,7 @@ class CrossScreenFactorer {
     // 1. Stateless, ownerless screen-local `_Def`s.
     for (final d in e._defs) {
       if (d.isStateful || d.owners.isNotEmpty) continue;
-      if (d.subst.values.any((v) => v is Param && v.name.contains('.'))) continue;
+      if (d.subst.values.any((v) => v is! Param || v.name.contains('.'))) continue;
       if (!e.options.factorInteractiveComponents && d.sources.any((n) => n.controlTags.isNotEmpty)) continue;
       if (_hasParentDataRoot(d.body)) continue;
       final uiCount = _uiWidgetCount(d.body);
@@ -2143,7 +2147,7 @@ class CrossScreenFactorer {
           return diff ? Pick(runs, p.tokens) : p;
         case Cond c:
           final ni = walk(c.item);
-          return identical(ni, c.item) ? c : Cond(c.test, ni);
+          return identical(ni, c.item) ? c : c.withItem(ni);
         case ForX f:
           final nd = f.data == null ? null : walk(f.data!);
           final nb = walk(f.body);
@@ -2338,7 +2342,7 @@ class CrossScreenFactorer {
           out = diff ? Pick(runs, p.tokens) : p;
         case Cond c:
           final ni = rw(c.item);
-          out = identical(ni, c.item) ? c : Cond(c.test, ni);
+          out = identical(ni, c.item) ? c : c.withItem(ni);
         case ForX f:
           final nd = f.data == null ? null : rw(f.data!);
           final nb = rw(f.body);

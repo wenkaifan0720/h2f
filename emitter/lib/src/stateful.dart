@@ -1494,7 +1494,7 @@ extension _LocalStatefulWidgets on Emitter {
             case Pick p:
               return Pick([for (final (w, v) in p.runs) (w, descend(v))], p.tokens);
             case Cond c:
-              return insideAnimated ? Cond(c.test, descend(c.item)) : rewriteGroup(c, curOwner, curMotion, outerHasClick);
+              return insideAnimated ? c.withItem(descend(c.item)) : rewriteGroup(c, curOwner, curMotion, outerHasClick);
             case ForX f:
               return f.withParts(f.data == null ? null : descend(f.data!), descend(f.body));
             case RecordX r:
@@ -1654,7 +1654,12 @@ extension _LocalStatefulWidgets on Emitter {
                 return cls != null && cls.ok ? condCodeForSlot(cls.index, cls.dark) : m[0]!;
               },
             );
-            return Cond(nextTest, rewriteGroup(c.item, curOwner, curMotion, outerHasClick));
+            return c.withParts(
+              nextTest,
+              rewriteGroup(c.item, curOwner, curMotion, outerHasClick),
+              disjointTags: c.disjointTags,
+              emitterOwned: c.emitterOwned,
+            );
           case ForX f:
             return f.withParts(
               f.data == null ? null : rewriteGroup(f.data!, curOwner, curMotion, outerHasClick),
@@ -1939,7 +1944,7 @@ extension _LocalStatefulWidgets on Emitter {
           case Pick p:
             return Pick([for (final (w, v) in p.runs) (w, cleanupGroupOwners(v))], p.tokens);
           case Cond c:
-            return Cond(c.test, cleanupGroupOwners(c.item));
+            return c.withItem(cleanupGroupOwners(c.item));
           case ForX f:
             return f.withParts(f.data == null ? null : cleanupGroupOwners(f.data!), cleanupGroupOwners(f.body));
           case RecordX r:
@@ -2835,7 +2840,7 @@ extension _LocalStatefulWidgets on Emitter {
           return diff ? Pick(runs, p.tokens) : p;
         case Cond c:
           final ni = visit(c.item, inLoop: inLoop);
-          return identical(ni, c.item) ? c : Cond(c.test, ni);
+          return identical(ni, c.item) ? c : c.withItem(ni);
         case RecordX r:
           var diff = false;
           final fields = [
@@ -3216,7 +3221,7 @@ extension _LocalStatefulWidgets on Emitter {
       case Pick p:
         return Pick([for (final (w, v) in p.runs) (w, _replaceScopeStates(v, d, condExprForKey))], p.tokens);
       case Cond c:
-        return Cond(c.test, _replaceScopeStates(c.item, d, condExprForKey));
+        return c.withItem(_replaceScopeStates(c.item, d, condExprForKey));
       case ForX f:
         return f.withParts(
           f.data == null ? null : _replaceScopeStates(f.data!, d, condExprForKey),
@@ -3465,7 +3470,7 @@ extension _LocalStatefulWidgets on Emitter {
               return (k.startsWith(':') || k.contains(' :')) ? condCodeForKey(k) : m[0]!;
             },
           );
-          return Cond(test, rewriteBody(c.item));
+          return c.withParts(test, rewriteBody(c.item), disjointTags: c.disjointTags, emitterOwned: c.emitterOwned);
         case ForX f:
           return f.withParts(f.data == null ? null : rewriteBody(f.data!), rewriteBody(f.body));
         case RecordX r:
@@ -5600,7 +5605,7 @@ extension _LocalStatefulWidgets on Emitter {
               case Pick p:
                 return Pick([for (final (w, v) in p.runs) (w, replaceDisInExpr(v, ren, activeIdx, curScoped, outerAnimates: outerAnimates))], p.tokens);
               case Cond c:
-                return Cond(c.test, replaceDisInExpr(c.item, ren, activeIdx, curScoped, outerAnimates: outerAnimates));
+                return c.withItem(replaceDisInExpr(c.item, ren, activeIdx, curScoped, outerAnimates: outerAnimates));
               case ForX f:
                 return f.withParts(
                   f.data == null ? null : replaceDisInExpr(f.data!, ren, activeIdx, curScoped, outerAnimates: outerAnimates),
@@ -5801,7 +5806,12 @@ extension _LocalStatefulWidgets on Emitter {
                     return cl.dark ? '($darkScheme && $base)' : base;
                   });
                 }
-                return Cond(nextTest, walkBody(c.item, ren, activeIdx, curScoped, hasClick));
+                return c.withParts(
+                  nextTest,
+                  walkBody(c.item, ren, activeIdx, curScoped, hasClick),
+                  disjointTags: c.disjointTags,
+                  emitterOwned: c.emitterOwned,
+                );
               case ForX f:
                 return f.withParts(
                   f.data == null ? null : walkBody(f.data!, ren, activeIdx, curScoped, hasClick),
@@ -5949,7 +5959,7 @@ extension _LocalStatefulWidgets on Emitter {
               case Pick p:
                 return Pick([for (final (w, v) in p.runs) (w, dropId(v))], p.tokens);
               case Cond c:
-                return Cond(c.test, dropId(c.item));
+                return c.withItem(dropId(c.item));
               case ForX f:
                 return f.withParts(f.data == null ? null : dropId(f.data!), dropId(f.body));
               case RecordX r:
@@ -6264,7 +6274,7 @@ extension _LocalStatefulWidgets on Emitter {
             case Pick p:
               return Pick([for (final (w, v) in p.runs) (w, stripCalls(v, curLoop, inlineDrop))], p.tokens);
             case Cond c:
-              return Cond(c.test, stripCalls(c.item, curLoop, inlineDrop));
+              return c.withItem(stripCalls(c.item, curLoop, inlineDrop));
             case RecordX r:
               return RecordX([for (final (k, v) in r.fields) (k, stripCalls(v, curLoop, inlineDrop))]);
             default:

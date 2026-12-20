@@ -197,8 +197,19 @@ extension _RepeatLoops on Emitter {
       case Call c:
         final pos = c.pos.map(rec).join(',');
         final keys = c.named.keys.toList()..sort();
-        final named = [for (final k in keys) '$k:${rec(c.named[k]!)}'].join(',');
-        out = _compactDigest('C(${c.name}|$pos|$named)');
+        final namedParts = <String>[];
+        for (final k in keys) {
+          namedParts.add('$k:${rec(c.named[k]!)}');
+        }
+        if (_expandedDefsByName?[c.name] case final d?) {
+          for (final (pName, pType) in d.params) {
+            if (pType.endsWith('?') && !c.named.containsKey(pName)) {
+              namedParts.add('$pName:L(null)');
+            }
+          }
+          namedParts.sort();
+        }
+        out = _compactDigest('C(${c.name}|$pos|${namedParts.join(',')})');
       case MapX m:
         out = _compactDigest(
           'M(${[for (var i = 0; i < m.items.length; i++) '${_rewriteOwners("'${m.keys[i]}'", owners)}:${rec(m.items[i])}'].join(',')})',
@@ -332,6 +343,7 @@ extension _RepeatLoops on Emitter {
       X x, {
       Map<X, String>? substVal,
       Map<String, String>? envVal,
+      Map<String, List<X>>? envLists,
       Map<String, String>? owners,
       Map<String, String>? renames,
       Map<X, String>? localMemo,
@@ -345,6 +357,7 @@ extension _RepeatLoops on Emitter {
         n,
         substVal: substVal,
         envVal: envVal,
+        envLists: envLists,
         owners: owners,
         renames: renames,
         localMemo: activeMemo,
@@ -403,6 +416,7 @@ extension _RepeatLoops on Emitter {
               s.on,
               substVal: substVal,
               envVal: envVal,
+              envLists: envLists,
               owners: owners,
               renames: mr,
               localMemo: identical(mr, renames) ? activeMemo : Map<X, String>.identity(),
@@ -413,6 +427,7 @@ extension _RepeatLoops on Emitter {
               s.off,
               substVal: substVal,
               envVal: envVal,
+              envLists: envLists,
               owners: owners,
               renames: mr,
               localMemo: identical(mr, renames) ? activeMemo : Map<X, String>.identity(),
@@ -424,6 +439,7 @@ extension _RepeatLoops on Emitter {
               s.on,
               substVal: substVal,
               envVal: envVal,
+              envLists: envLists,
               owners: owners,
               renames: mrOn,
               localMemo: identical(mrOn, renames) ? activeMemo : Map<X, String>.identity(),
@@ -432,6 +448,7 @@ extension _RepeatLoops on Emitter {
               s.off,
               substVal: substVal,
               envVal: envVal,
+              envLists: envLists,
               owners: owners,
               renames: mrOff,
               localMemo: identical(mrOff, renames) ? activeMemo : Map<X, String>.identity(),
@@ -462,12 +479,19 @@ extension _RepeatLoops on Emitter {
               }
             }
 
+            for (final (pName, pType) in d.params) {
+              if (pType.endsWith('?') && !c.named.containsKey(pName)) {
+                argVals[pName] = 'L(null)';
+              }
+            }
             for (final e in c.named.entries) {
               unpackArg(e.key, e.value);
             }
             final nextSubst = Map<X, String>.identity();
             for (final e in d.subst.entries) {
               if (e.value case final Param p) {
+                nextSubst[e.key] = argVals[p.name] ?? 'MISSING(${p.name})';
+              } else if (e.value case Then(target: final Param p, suffix: '!')) {
                 nextSubst[e.key] = argVals[p.name] ?? 'MISSING(${p.name})';
               }
             }
@@ -506,6 +530,12 @@ extension _RepeatLoops on Emitter {
                   (e) => e.key == 'child' || ((e.key == 'width' || e.key == 'height') && e.value == 'L(null)'),
                 )) {
               unwrappedNeutral = evalNamed['child'];
+            } else if (c.name == 'Inset' &&
+                c.pos.isEmpty &&
+                evalNamed.length == 2 &&
+                evalNamed.containsKey('child') &&
+                evalNamed['insets'] == 'L(EdgeInsets.zero)') {
+              unwrappedNeutral = evalNamed['child'];
             } else if (Emitter._neutralWrappers[c.name] case (final prop, final def)?
                 when c.pos.isEmpty && evalNamed.length == 2 && evalNamed.containsKey('child')) {
               final pv = evalNamed[prop];
@@ -532,75 +562,96 @@ extension _RepeatLoops on Emitter {
           );
         case ListX l:
           final expandedItems = <String>[];
-          void emitForBody(X body, Map<String, String>? bodyEnv) {
-            final localMemo = identical(bodyEnv, envVal) ? activeMemo : Map<X, String>.identity();
-            if (body is ListX && body is! MapX) {
-              for (final part in body.items) {
+          void emitItem(X item, Map<String, String>? curEnv, Map<String, List<X>>? curLists) {
+            final localMemo = identical(curEnv, envVal) && identical(curLists, envLists)
+                ? activeMemo
+                : Map<X, String>.identity();
+            if (item is ForX) {
+              void emitBody(X body, Map<String, String>? bodyEnv, Map<String, List<X>>? bodyLists) {
+                if (body is ListX && body is! MapX) {
+                  for (final part in body.items) {
+                    emitItem(part, bodyEnv, bodyLists);
+                  }
+                } else {
+                  emitItem(body, bodyEnv, bodyLists);
+                }
+              }
+
+              if (item.count != null) {
+                for (var i = 0; i < item.count!; i++) {
+                  emitBody(item.body, curEnv, curLists);
+                }
+                return;
+              }
+              List<X>? rows;
+              if (item.data case final ListX dl) {
+                rows = dl.items;
+              } else if (item.data case final Lit lit when dataDecls != null && dataDecls.containsKey(lit.code)) {
+                rows = dataDecls[lit.code]!;
+              } else if (item.data case final Param p when curLists != null && curLists.containsKey(p.name)) {
+                rows = curLists[p.name]!;
+              }
+              if (rows == null) {
                 expandedItems.add(
                   eval(
-                    part,
+                    item,
                     substVal: substVal,
-                    envVal: bodyEnv,
+                    envVal: curEnv,
+                    envLists: curLists,
                     owners: owners,
                     renames: renames,
                     localMemo: localMemo,
                   ),
                 );
+                return;
               }
-            } else {
-              expandedItems.add(
-                eval(
-                  body,
-                  substVal: substVal,
-                  envVal: bodyEnv,
-                  owners: owners,
-                  renames: renames,
-                  localMemo: localMemo,
-                ),
-              );
+              for (final row in rows) {
+                final nextEnv = <String, String>{...?curEnv};
+                final nextLists = <String, List<X>>{...?curLists};
+                void unpackRow(String prefix, X val) {
+                  nextEnv[prefix] = eval(
+                    val,
+                    substVal: substVal,
+                    envVal: curEnv,
+                    envLists: curLists,
+                    owners: owners,
+                    renames: renames,
+                    localMemo: localMemo,
+                  );
+                  if (val is ListX && val is! MapX) {
+                    nextLists[prefix] = val.items;
+                  } else if (val case final RecordX rx) {
+                    for (final (fn, fv) in rx.fields) {
+                      unpackRow('$prefix.$fn', fv);
+                    }
+                  } else if (val case final Lit lit when toneDecls != null && toneDecls.containsKey(lit.code)) {
+                    final rx = toneDecls[lit.code]!;
+                    for (final (fn, fv) in rx.fields) {
+                      unpackRow('$prefix.$fn', fv);
+                    }
+                  }
+                }
+
+                unpackRow(item.binder, row);
+                emitBody(item.body, nextEnv, nextLists);
+              }
+              return;
             }
+            expandedItems.add(
+              eval(
+                item,
+                substVal: substVal,
+                envVal: curEnv,
+                envLists: curLists,
+                owners: owners,
+                renames: renames,
+                localMemo: localMemo,
+              ),
+            );
           }
 
           for (final item in l.items) {
-            if (item is ForX) {
-              if (item.count != null) {
-                for (var i = 0; i < item.count!; i++) {
-                  emitForBody(item.body, envVal);
-                }
-              } else {
-                List<X>? rows;
-                if (item.data case final ListX dl) {
-                  rows = dl.items;
-                } else if (item.data case final Lit lit when dataDecls != null && dataDecls.containsKey(lit.code)) {
-                  rows = dataDecls[lit.code]!;
-                }
-                if (rows == null) {
-                  expandedItems.add(rec(item));
-                } else {
-                  for (final row in rows) {
-                    final nextEnv = <String, String>{...?envVal};
-                    void unpackRow(String prefix, X val) {
-                      nextEnv[prefix] = rec(val);
-                      if (val case final RecordX rx) {
-                        for (final (fn, fv) in rx.fields) {
-                          unpackRow('$prefix.$fn', fv);
-                        }
-                      } else if (val case final Lit lit when toneDecls != null && toneDecls.containsKey(lit.code)) {
-                        final rx = toneDecls[lit.code]!;
-                        for (final (fn, fv) in rx.fields) {
-                          unpackRow('$prefix.$fn', fv);
-                        }
-                      }
-                    }
-
-                    unpackRow(item.binder, row);
-                    emitForBody(item.body, nextEnv);
-                  }
-                }
-              }
-            } else {
-              expandedItems.add(rec(item));
-            }
+            emitItem(item, envVal, envLists);
           }
           out = wrap('A(${expandedItems.join(',')})');
         case RecordX r:
@@ -928,7 +979,7 @@ extension _RepeatLoops on Emitter {
         return changed ? Pick(runs, p.tokens) : p;
       case Cond c:
         final ni = _substCopy(c.item, repl);
-        return identical(ni, c.item) ? c : Cond(c.test, ni);
+        return identical(ni, c.item) ? c : c.withItem(ni);
       case ForX f:
         final nd = f.data == null ? null : _substCopy(f.data!, repl);
         final nb = _substCopy(f.body, repl);
@@ -1165,10 +1216,16 @@ extension _RepeatLoops on Emitter {
       }
     }
 
-    visit(_tree!, null, const {}, null);
-    for (final d in _defs) {
-      final paramBound = {for (final (p, _) in d.params) p};
-      visit(d.body, d, paramBound, null);
+    final prevExpandedDefs = _expandedDefsByName;
+    _expandedDefsByName = byName;
+    try {
+      visit(_tree!, null, const {}, null);
+      for (final d in _defs) {
+        final paramBound = {for (final (p, _) in d.params) p};
+        visit(d.body, d, paramBound, null);
+      }
+    } finally {
+      _expandedDefsByName = prevExpandedDefs;
     }
 
     _resetConstCaches(_tree!);
@@ -1229,12 +1286,14 @@ extension _RepeatLoops on Emitter {
             i = j;
             continue;
           }
+          for (var k = i; k < j; k++) {
+            out.add(items[k]);
+          }
+          i = j;
+          continue;
         }
-        for (var k = i; k < j; k++) {
-          out.add(items[k]);
-        }
-        i = j;
-        continue;
+        // Single wrapped `_Def` call (e.g. `Positioned(top: 76, child: _Hour(...))`):
+        // fall through to Priority 2 so runs with varying wrapper properties fold cleanly.
       }
 
       // Priority 1b: interleaved divider + extracted `_Def` pairs (`[D, A1, D, A2, ...]`)
@@ -1290,7 +1349,7 @@ extension _RepeatLoops on Emitter {
       }
 
       // Priority 2: contiguous run of unextracted sibling subtrees with identical skeleton.
-      final foldedAnon = _tryFoldAnonymousRun(items, i, enclosingDef, bound, expandedMemo, postState: postState);
+      final foldedAnon = _tryFoldAnonymousRun(items, i, byName, enclosingDef, bound, expandedMemo, postState: postState);
       if (foldedAnon != null) {
         out.add(foldedAnon.loop);
         changed = true;
@@ -1313,7 +1372,15 @@ extension _RepeatLoops on Emitter {
               j += 2;
             }
             if (oddItems.length >= 2) {
-              final foldedOdd = _tryFoldAnonymousRun(oddItems, 0, enclosingDef, bound, expandedMemo, postState: postState);
+              final foldedOdd = _tryFoldAnonymousRun(
+                oddItems,
+                0,
+                byName,
+                enclosingDef,
+                bound,
+                expandedMemo,
+                postState: postState,
+              );
               if (foldedOdd != null && foldedOdd.nextIndex >= 2) {
                 out.add(foldedOdd.loop.withParts(foldedOdd.loop.data, ListX([sep, foldedOdd.loop.body])));
                 changed = true;
@@ -1327,7 +1394,15 @@ extension _RepeatLoops on Emitter {
 
       // Priority 2c: stride-k contiguous `TableBox` row tuples (`[TableBand(row: r), TableSlot(row: r, ...), ...]`).
       if (parentCallName == 'TableBox') {
-        final foldedRows = _tryFoldTableBoxRows(items, i, enclosingDef, bound, expandedMemo, postState: postState);
+        final foldedRows = _tryFoldTableBoxRows(
+          items,
+          i,
+          byName,
+          enclosingDef,
+          bound,
+          expandedMemo,
+          postState: postState,
+        );
         if (foldedRows != null) {
           out.add(foldedRows.loop);
           changed = true;
@@ -1340,11 +1415,293 @@ extension _RepeatLoops on Emitter {
       i++;
     }
 
+    // Second pass: fold contiguous stride-2 `[A_i, ForX_i]` pairs (e.g. row
+    // headers paired with folded row cell loops) into a nested `for` loop.
+    if (out.length >= 4 && out.any((x) => x is ForX && x.count == null && x.countExpr == null && x.data is TypedListX)) {
+      if (_foldStride2ForPairs(out, enclosingDef, bound, expandedMemo, postState: postState)) {
+        changed = true;
+      }
+    }
+
     if (changed) {
       items
         ..clear()
         ..addAll(out);
     }
+  }
+
+  /// Second-pass stride-2 `[A_i, ForX_i]` folder: collapses `>= 3` contiguous
+  /// pairs of a repeating header widget `A_i` followed by an identical-template
+  /// `ForX_i` into a single nested `for (final row in ...) ...[A(row), for (final cell in row.items) B(cell)]`.
+  bool _foldStride2ForPairs(
+    List<X> items,
+    _Def? enclosingDef,
+    Set<String> bound,
+    Expando<int> expandedMemo, {
+    bool postState = false,
+  }) {
+    final subst = enclosingDef != null && enclosingDef.subst.isNotEmpty ? enclosingDef.subst : null;
+    final owners = enclosingDef != null && enclosingDef.owners.isNotEmpty ? enclosingDef.owners : null;
+    final out = <X>[];
+    var changed = false;
+    var i = 0;
+
+    ({String sig, List<_Leaf> leaves, List<String?> innerCalls})? measureHeader(X item) {
+      if (item is Cond || item is ForX || item is Pick || item is Lit || item is Param || item is Tap) {
+        return null;
+      }
+      if (_expanded(item, expandedMemo) > 2000 || _containsForX(item) || _hasUniqueIdentity(item)) return null;
+      final prevSlots = _slots, prevRenames = _renames;
+      final prevWalkLen = _walkIn.length;
+      _slots = {};
+      _renames = null;
+      final sig = StringBuffer();
+      final leaves = <_Leaf>[];
+      try {
+        _walk(item, sig, leaves, '');
+        if (_slots!.isNotEmpty) return null;
+      } finally {
+        _slots = prevSlots;
+        _renames = prevRenames;
+        while (_walkIn.length > prevWalkLen) {
+          _walkIn.removeLast();
+        }
+      }
+      return (sig: sig.toString(), leaves: leaves, innerCalls: _innerRefCalls(item));
+    }
+
+    bool eligibleInnerLoop(X x) =>
+        x is ForX &&
+        x.count == null &&
+        x.countExpr == null &&
+        x.binder.isNotEmpty &&
+        x.data is TypedListX &&
+        !_hasUniqueIdentity(x) &&
+        !(postState && _hasUniqueIdentity(x.body));
+
+    while (i < items.length) {
+      if (i + 3 < items.length && eligibleInnerLoop(items[i + 1])) {
+        final f0 = items[i + 1] as ForX;
+        final d0 = f0.data! as TypedListX;
+        final bodyKey0 = _exprKey(f0.body, subst: subst, owners: owners);
+        final h0 = measureHeader(items[i]);
+        if (h0 != null) {
+          final headers = <X>[items[i]];
+          final loops = <ForX>[f0];
+          final headerLeaves = <List<_Leaf>>[h0.leaves];
+          var j = i + 2;
+          while (j + 1 < items.length) {
+            final candF = items[j + 1];
+            if (!eligibleInnerLoop(candF)) break;
+            final fk = candF as ForX;
+            final dk = fk.data! as TypedListX;
+            if (fk.binder != f0.binder ||
+                dk.elementType != d0.elementType ||
+                _exprKey(fk.body, subst: subst, owners: owners) != bodyKey0) {
+              break;
+            }
+            final hk = measureHeader(items[j]);
+            if (hk == null || hk.sig != h0.sig || hk.leaves.length != h0.leaves.length) break;
+            if (hk.innerCalls.length != h0.innerCalls.length) break;
+            var sameCalls = true;
+            for (var c = 0; c < h0.innerCalls.length; c++) {
+              if (hk.innerCalls[c] != h0.innerCalls[c]) {
+                sameCalls = false;
+                break;
+              }
+            }
+            if (!sameCalls) break;
+            var sameMeta = true;
+            for (var k = 0; k < h0.leaves.length; k++) {
+              if (hk.leaves[k].type != h0.leaves[k].type || hk.leaves[k].role != h0.leaves[k].role) {
+                sameMeta = false;
+                break;
+              }
+            }
+            if (!sameMeta) break;
+            headers.add(items[j]);
+            loops.add(fk);
+            headerLeaves.add(hk.leaves);
+            j += 2;
+          }
+
+          if (headers.length >= 3 || (headers.length >= 2 && _uiWidgetCount(f0.body) >= 3)) {
+            final folded = _buildStride2NestedLoop(
+              headers,
+              loops,
+              headerLeaves,
+              enclosingDef,
+              bound,
+            );
+            if (folded != null) {
+              out.add(folded);
+              changed = true;
+              i = j;
+              continue;
+            }
+          }
+        }
+      }
+      out.add(items[i]);
+      i++;
+    }
+
+    if (changed) {
+      items
+        ..clear()
+        ..addAll(out);
+    }
+    return changed;
+  }
+
+  ForX? _buildStride2NestedLoop(
+    List<X> headers,
+    List<ForX> loops,
+    List<List<_Leaf>> headerLeaves,
+    _Def? enclosingDef,
+    Set<String> bound,
+  ) {
+    const scalarTypes = {'String', 'Color', 'TextStyle', 'bool', 'double', 'int', 'Size', 'IconData', 'EdgeInsets'};
+    final subst = enclosingDef != null && enclosingDef.subst.isNotEmpty ? enclosingDef.subst : null;
+    final owners = enclosingDef != null && enclosingDef.owners.isNotEmpty ? enclosingDef.owners : null;
+    final firstH = headers.first;
+    final f0 = loops.first;
+    final d0 = f0.data! as TypedListX;
+    final l0List = headerLeaves.first;
+
+    final differ = <int>[];
+    for (var k = 0; k < l0List.length; k++) {
+      final l0 = l0List[k];
+      final k0 = _exprKey(l0.x, subst: subst, owners: owners);
+      var varies = false;
+      for (var r = 1; r < headerLeaves.length; r++) {
+        if (_exprKey(headerLeaves[r][k].x, subst: subst, owners: owners) != k0) {
+          varies = true;
+          break;
+        }
+      }
+      if (!varies) continue;
+      if (!scalarTypes.contains(l0.type) || l0.role == 'id') return null;
+      if (enclosingDef != null && touches(l0.x, enclosingDef.subst)) return null;
+      if (!touches(firstH, {l0.x: const Param('_')})) return null;
+      differ.add(k);
+    }
+
+    final seriesGroups = <List<int>>[];
+    final seriesIdx = <String, int>{};
+    for (final k in differ) {
+      final l0 = l0List[k];
+      final sk =
+          '${l0.type}::${[for (final ls in headerLeaves) _exprKey(ls[k].x, subst: subst, owners: owners)].join('|||')}';
+      if (seriesIdx[sk] case final gi?) {
+        seriesGroups[gi].add(k);
+      } else {
+        seriesIdx[sk] = seriesGroups.length;
+        seriesGroups.add([k]);
+      }
+    }
+    if (seriesGroups.length > 3) return null;
+
+    final colNames = <int, String>{};
+    final usedCols = <String>{};
+    final roleCounts = <String, int>{};
+    for (var gi = 0; gi < seriesGroups.length; gi++) {
+      final r = l0List[seriesGroups[gi].first].role;
+      roleCounts[r] = (roleCounts[r] ?? 0) + 1;
+    }
+    for (var gi = 0; gi < seriesGroups.length; gi++) {
+      final k = seriesGroups[gi].first;
+      final role = l0List[k].role;
+      String? chosen;
+      if (roleCounts[role]! > 1 || !_isLegalRecordField(role) || usedCols.contains(role)) {
+        for (final c in _paramNames([for (final ls in headerLeaves) ls[k]], role)) {
+          if (c.length <= 28 &&
+              _isLegalRecordField(c) &&
+              !usedCols.contains(c) &&
+              !RegExp(r'\d+$').hasMatch(c)) {
+            chosen = c;
+            break;
+          }
+        }
+      }
+      var fieldName = chosen ?? role;
+      if (!_isLegalRecordField(fieldName) || usedCols.contains(fieldName) || RegExp(r'\d+$').hasMatch(fieldName)) {
+        final baseField = fieldName.replaceFirst(RegExp(r'\d+$'), '');
+        if (_isLegalRecordField(baseField)) {
+          for (var s = 1; s <= 52; s++) {
+            final cand = '$baseField${Emitter._alphaSuffix(s)}';
+            if (cand.length <= 28 && _isLegalRecordField(cand) && !usedCols.contains(cand)) {
+              fieldName = cand;
+              break;
+            }
+          }
+        }
+      }
+      if (!_isLegalRecordField(fieldName) || usedCols.contains(fieldName) || RegExp(r'\d+$').hasMatch(fieldName)) {
+        return null;
+      }
+      usedCols.add(fieldName);
+      colNames[gi] = fieldName;
+    }
+
+    String? itemsField;
+    for (final cand in const ['items', 'cells', 'values', 'entries', 'rows']) {
+      if (!usedCols.contains(cand) && _isLegalRecordField(cand)) {
+        itemsField = cand;
+        break;
+      }
+    }
+    if (itemsField == null) return null;
+
+    final forbiddenBinders = {
+      ...bound,
+      f0.binder,
+      ..._descendantBinders(firstH),
+      ..._descendantBinders(f0.body),
+    };
+    final rowBinder = _pickBinder('row', forbiddenBinders);
+    if (rowBinder == null) return null;
+
+    final repl = Map<X, X>.identity();
+    for (var gi = 0; gi < seriesGroups.length; gi++) {
+      final param = Param('$rowBinder.${colNames[gi]!}');
+      for (final k in seriesGroups[gi]) {
+        repl[l0List[k].x] = param;
+      }
+    }
+    final headerTemplate = _substCopy(firstH, repl);
+    final innerLoop = ForX(f0.binder, Param('$rowBinder.$itemsField'), f0.body);
+    final bodyList = ListX([headerTemplate, innerLoop]);
+    final innerListType = 'List<${d0.elementType}>';
+    final recordParts = [
+      for (var gi = 0; gi < seriesGroups.length; gi++) '${l0List[seriesGroups[gi].first].type} ${colNames[gi]!}',
+      '$innerListType $itemsField',
+    ];
+    final outerRecordType = '({${recordParts.join(', ')}})';
+    final outerRows = <X>[
+      for (var r = 0; r < headers.length; r++)
+        RecordX([
+          for (var gi = 0; gi < seriesGroups.length; gi++) (colNames[gi]!, headerLeaves[r][seriesGroups[gi].first].x),
+          (itemsField, ListX((loops[r].data! as TypedListX).items)),
+        ]),
+    ];
+    final nestedLoop = ForX(rowBinder, TypedListX(outerRecordType, outerRows), bodyList);
+
+    // Symbolic Expansion Oracle verification for every (header_r, loop_r) pair.
+    for (var r = 0; r < headers.length; r++) {
+      final env = <String, X>{
+        for (var gi = 0; gi < seriesGroups.length; gi++)
+          '$rowBinder.${colNames[gi]!}': headerLeaves[r][seriesGroups[gi].first].x,
+        '$rowBinder.$itemsField': loops[r].data!,
+      };
+      final gotH = _expandedKey(headerTemplate, subst: subst, env: env, owners: owners);
+      final expH = _expandedKey(headers[r], subst: subst, owners: owners);
+      if (gotH != expH) return null;
+      final gotF = _expandedKey(innerLoop, subst: subst, env: env, owners: owners);
+      final expF = _expandedKey(loops[r], subst: subst, owners: owners);
+      if (gotF != expF) return null;
+    }
+    return nestedLoop;
   }
 
   /// Folds a contiguous run of `>= 2` calls to [def] (wrapped in [wrap]).
@@ -1366,17 +1723,18 @@ extension _RepeatLoops on Emitter {
     hoistData,
   ) {
     final firstItem = originalItems.first;
-    // Only consider params that actually appear on every call in the run.
-    for (final (pName, _) in def.params) {
-      if (runCalls.any((c) => !c.named.containsKey(pName))) return null;
+    // Required params must appear on every call; optional nullable params default to `null`.
+    X callArg(Call c, String pName) => c.named[pName] ?? const Lit('null');
+    for (final (pName, pType) in def.params) {
+      if (!pType.endsWith('?') && runCalls.any((c) => !c.named.containsKey(pName))) return null;
     }
 
     final subst = enclosingDef != null && enclosingDef.subst.isNotEmpty ? enclosingDef.subst : null;
     final owners = enclosingDef != null && enclosingDef.owners.isNotEmpty ? enclosingDef.owners : null;
     final varying = <(String, String)>[];
     for (final (pName, pType) in def.params) {
-      final firstKey = _exprKey(runCalls.first.named[pName]!, subst: subst, owners: owners);
-      if (runCalls.skip(1).any((c) => _exprKey(c.named[pName]!, subst: subst, owners: owners) != firstKey)) {
+      final firstKey = _exprKey(callArg(runCalls.first, pName), subst: subst, owners: owners);
+      if (runCalls.skip(1).any((c) => _exprKey(callArg(c, pName), subst: subst, owners: owners) != firstKey)) {
         varying.add((pName, pType));
       }
     }
@@ -1407,11 +1765,13 @@ extension _RepeatLoops on Emitter {
       final (pName, pType) = varying.single;
       final binder = _pickBinder(pName, allBound);
       if (binder == null) return null;
-      final rows = [for (final c in runCalls) c.named[pName]!];
+      final rows = [for (final c in runCalls) callArg(c, pName)];
       final call = Call(
         def.name,
         named: {
-          for (final (k, _) in def.params) k: k == pName ? Param(binder) : runCalls.first.named[k]!,
+          for (final (k, kt) in def.params)
+            if (k == pName || !(kt.endsWith('?') && !runCalls.first.named.containsKey(k)))
+              k: k == pName ? Param(binder) : callArg(runCalls.first, k),
         },
       );
       final body = wrap.wrap(call);
@@ -1443,19 +1803,20 @@ extension _RepeatLoops on Emitter {
     if (binder == null) return null;
     final recordType = '({${varying.map((p) => '${p.$2} ${p.$1}').join(', ')}})';
     final rows = <X>[
-      for (final c in runCalls) RecordX([for (final (pName, _) in varying) (pName, c.named[pName]!)]),
+      for (final c in runCalls) RecordX([for (final (pName, _) in varying) (pName, callArg(c, pName))]),
     ];
     final varyingNames = {for (final (pName, _) in varying) pName};
     final call = Call(
       def.name,
       named: {
-        for (final (k, _) in def.params)
-          k: varyingNames.contains(k) ? Param('$binder.$k') : runCalls.first.named[k]!,
+        for (final (k, kt) in def.params)
+          if (varyingNames.contains(k) || !(kt.endsWith('?') && !runCalls.first.named.containsKey(k)))
+            k: varyingNames.contains(k) ? Param('$binder.$k') : callArg(runCalls.first, k),
       },
     );
     final body = wrap.wrap(call);
     final envs = [
-      for (final c in runCalls) {for (final (pName, _) in varying) '$binder.$pName': c.named[pName]!},
+      for (final c in runCalls) {for (final (pName, _) in varying) '$binder.$pName': callArg(c, pName)},
     ];
     final probe = ForX(binder, TypedListX(recordType, rows), body);
     if (!_verifyForExpansion(probe, originalItems, envs, enclosingDef: enclosingDef)) {
@@ -1480,6 +1841,7 @@ extension _RepeatLoops on Emitter {
   ({ForX loop, int nextIndex})? _tryFoldAnonymousRun(
     List<X> items,
     int start,
+    Map<String, _Def> byName,
     _Def? enclosingDef,
     Set<String> bound,
     Expando<int> expandedMemo, {
@@ -1496,10 +1858,11 @@ extension _RepeatLoops on Emitter {
       if (item is Cond || item is ForX || item is Pick || item is Lit || item is Param || item is Tap) {
         return null;
       }
-      final prevSlots = _slots, prevRenames = _renames;
+      final prevSlots = _slots, prevRenames = _renames, prevWalkDefs = _walkDefsByName;
       final prevWalkLen = _walkIn.length;
       _slots = {};
       _renames = null;
+      _walkDefsByName = {for (final d in _defs) d.name: d};
       final sig = StringBuffer();
       final leaves = <_Leaf>[];
       try {
@@ -1508,6 +1871,7 @@ extension _RepeatLoops on Emitter {
       } finally {
         _slots = prevSlots;
         _renames = prevRenames;
+        _walkDefsByName = prevWalkDefs;
         while (_walkIn.length > prevWalkLen) {
           _walkIn.removeLast();
         }
@@ -1579,17 +1943,86 @@ extension _RepeatLoops on Emitter {
       }
     }
 
+    // Detect correlated 2-value style partitions across >= 4 rows (e.g. paired
+    // responsive TextStyles or color+style pairs taking only 2 combinations)
+    // and hoist each >= 2-column partition into a single canonical `bool` flag
+    // with `Sel('', Param(flag), trueVal, falseVal)` in the loop body.
+    const styleColTypes = {'TextStyle', 'Color', 'BoxDecoration', 'Decoration', 'EdgeInsets'};
+    final partBuckets = <String, List<({int gi, String bits, X loX, X hiX})>>{};
+    if (len >= 4) {
+      for (var gi = 0; gi < seriesGroups.length; gi++) {
+        final k0 = seriesGroups[gi].first;
+        if (!styleColTypes.contains(m0.leaves[k0].type)) continue;
+        final rowKeys = <String>[];
+        final firstIdxOf = <String, int>{};
+        for (var r = 0; r < len; r++) {
+          final rk = _exprKey(runLeaves[r][k0].x, subst: subst, owners: owners);
+          rowKeys.add(rk);
+          firstIdxOf[rk] ??= r;
+        }
+        if (firstIdxOf.length != 2) continue;
+        final keys2 = firstIdxOf.keys.toList()..sort();
+        final loKey = keys2[0];
+        final hiKey = keys2[1];
+        final loX = runLeaves[firstIdxOf[loKey]!][k0].x;
+        final hiX = runLeaves[firstIdxOf[hiKey]!][k0].x;
+        if (enclosingDef != null && (touches(loX, enclosingDef.subst) || touches(hiX, enclosingDef.subst))) {
+          continue;
+        }
+        final bitsBuf = StringBuffer();
+        final invBuf = StringBuffer();
+        for (var r = 0; r < len; r++) {
+          if (rowKeys[r] == loKey) {
+            bitsBuf.write('1');
+            invBuf.write('0');
+          } else {
+            bitsBuf.write('0');
+            invBuf.write('1');
+          }
+        }
+        final bits = bitsBuf.toString();
+        final invBits = invBuf.toString();
+        final canon = bits.compareTo(invBits) <= 0 ? bits : invBits;
+        partBuckets.putIfAbsent(canon, () => []).add((gi: gi, bits: bits, loX: loX, hiX: hiX));
+      }
+    }
+
+    final collapsedStyleGis = <int>{};
+    final boolPartitions = <({String bits, List<({int gi, X trueX, X falseX})> cols})>[];
+    for (final bucket in partBuckets.values) {
+      if (bucket.length < 2) continue;
+      final leadBits = bucket.first.bits;
+      final cols = <({int gi, X trueX, X falseX})>[];
+      for (final entry in bucket) {
+        final samePol = entry.bits == leadBits;
+        cols.add((gi: entry.gi, trueX: samePol ? entry.loX : entry.hiX, falseX: samePol ? entry.hiX : entry.loX));
+        collapsedStyleGis.add(entry.gi);
+      }
+      boolPartitions.add((bits: leadBits, cols: cols));
+    }
+    final plainGroupIndices = [
+      for (var gi = 0; gi < seriesGroups.length; gi++)
+        if (!collapsedStyleGis.contains(gi)) gi,
+    ];
+    final effectiveColCount = plainGroupIndices.length + boolPartitions.length;
+
     final uiWidgets = _uiWidgetCount(first);
-    final maxCols = (len >= 4 && uiWidgets >= 4) ? 8 : _maxExtractedParams;
-    if (seriesGroups.length > maxCols) return null;
+    final isWrappedDef = () {
+      final uw = _unwrapDefCall(first, byName, enclosingDef: enclosingDef);
+      return uw != null && uw.wrap.wrappers.isNotEmpty;
+    }();
+    final maxCols = (len >= 4 && (uiWidgets >= 4 || isWrappedDef)) ? 8 : _maxExtractedParams;
+    if (effectiveColCount > maxCols) return null;
     // Never fold bare 1-widget leaves (e.g. standalone `Text`s with differing
-    // text + TextStyle) into bloated multi-column record loops.
-    if (seriesGroups.length >= 2 && uiWidgets < 2) return null;
+    // text + TextStyle) into bloated multi-column record loops; wrapped `_Def`
+    // calls (e.g. `Positioned(top: ..., child: _Hour(text: ...))` over >= 4
+    // rows) are genuine multi-widget structures.
+    if (effectiveColCount >= 2 && uiWidgets < 2 && !(isWrappedDef && len >= 4)) return null;
 
     final original = items.sublist(start, j);
 
     // 0 varying leaves: exact-count repetition when safe.
-    if (seriesGroups.isEmpty) {
+    if (effectiveColCount == 0) {
       if (_hasUniqueIdentity(first)) return null;
       final loop = ForX.repeat(len, first);
       final envs = List<Map<String, X>>.filled(len, const {});
@@ -1602,39 +2035,59 @@ extension _RepeatLoops on Emitter {
       return (loop: loop, nextIndex: j);
     }
 
-    // 1 distinct varying scalar series: inline typed scalar list.
-    if (seriesGroups.length == 1) {
-      final grp = seriesGroups.single;
-      final idx = grp.first;
-      final l0 = m0.leaves[idx];
-      final binder = _pickBinder(l0.role, bound);
-      if (binder == null) return null;
-      final repl = Map<X, X>.identity();
-      for (final k in grp) {
-        repl[m0.leaves[k].x] = Param(binder);
-      }
-      final template = _substCopy(first, repl);
-      final rows = [for (final ls in runLeaves) ls[idx].x];
-      final loop = ForX(binder, TypedListX(l0.type, rows), template);
-      final envs = [for (final r in rows) {binder: r}];
-      if (!_verifyForExpansion(loop, original, envs, enclosingDef: enclosingDef)) {
-        if (Platform.environment.containsKey('H2F_DEBUG_ORACLE')) {
-          stderr.writeln('ORACLE DECLINED anon-for(1) ${page.id} (len=$len, role=${l0.role})');
+    // 1 distinct varying series (scalar or collapsed 2-value style flag): inline typed scalar list.
+    if (effectiveColCount == 1) {
+      if (plainGroupIndices.length == 1) {
+        final grp = seriesGroups[plainGroupIndices.single];
+        final idx = grp.first;
+        final l0 = m0.leaves[idx];
+        final binder = _pickBinder(l0.role, bound);
+        if (binder == null) return null;
+        final repl = Map<X, X>.identity();
+        for (final k in grp) {
+          repl[m0.leaves[k].x] = Param(binder);
         }
-        return null;
+        final template = _substCopy(first, repl);
+        final rows = [for (final ls in runLeaves) ls[idx].x];
+        final loop = ForX(binder, TypedListX(l0.type, rows), template);
+        final envs = [for (final r in rows) {binder: r}];
+        if (!_verifyForExpansion(loop, original, envs, enclosingDef: enclosingDef)) {
+          if (Platform.environment.containsKey('H2F_DEBUG_ORACLE')) {
+            stderr.writeln('ORACLE DECLINED anon-for(1) ${page.id} (len=$len, role=${l0.role})');
+          }
+          return null;
+        }
+        return (loop: loop, nextIndex: j);
+      } else {
+        final part = boolPartitions.single;
+        final binder = _pickBinder('alt', bound);
+        if (binder == null) return null;
+        final repl = Map<X, X>.identity();
+        for (final col in part.cols) {
+          for (final k in seriesGroups[col.gi]) {
+            repl[m0.leaves[k].x] = Sel('', Param(binder), col.trueX, col.falseX);
+          }
+        }
+        final template = _substCopy(first, repl);
+        final rows = [for (var r = 0; r < len; r++) Lit(part.bits[r] == '1' ? 'true' : 'false')];
+        final loop = ForX(binder, TypedListX('bool', rows), template);
+        final envs = [for (final r in rows) {binder: r}];
+        if (!_verifyForExpansion(loop, original, envs, enclosingDef: enclosingDef)) {
+          return null;
+        }
+        return (loop: loop, nextIndex: j);
       }
-      return (loop: loop, nextIndex: j);
     }
 
     // 2+ distinct varying series: require unambiguous unnumbered field names.
     final colNames = <int, String>{};
     final usedCols = <String>{};
     final roleCounts = <String, int>{};
-    for (var gi = 0; gi < seriesGroups.length; gi++) {
+    for (final gi in plainGroupIndices) {
       final r = m0.leaves[seriesGroups[gi].first].role;
       roleCounts[r] = (roleCounts[r] ?? 0) + 1;
     }
-    for (var gi = 0; gi < seriesGroups.length; gi++) {
+    for (final gi in plainGroupIndices) {
       final k = seriesGroups[gi].first;
       final role = m0.leaves[k].role;
       String? chosen;
@@ -1669,30 +2122,64 @@ extension _RepeatLoops on Emitter {
       colNames[gi] = fieldName;
     }
 
+    final partFlagNames = <String>[];
+    for (var pi = 0; pi < boolPartitions.length; pi++) {
+      String? flagName;
+      for (final cand in const ['alt', 'accent', 'primary', 'active', 'highlighted']) {
+        if (!usedCols.contains(cand) && _isLegalRecordField(cand)) {
+          flagName = cand;
+          break;
+        }
+      }
+      if (flagName == null) return null;
+      usedCols.add(flagName);
+      partFlagNames.add(flagName);
+    }
+
     final binder = _pickBinder(null, bound);
     if (binder == null) return null;
     final repl = Map<X, X>.identity();
-    for (var gi = 0; gi < seriesGroups.length; gi++) {
+    for (final gi in plainGroupIndices) {
       final param = Param('$binder.${colNames[gi]!}');
       for (final k in seriesGroups[gi]) {
         repl[m0.leaves[k].x] = param;
       }
     }
+    for (var pi = 0; pi < boolPartitions.length; pi++) {
+      final part = boolPartitions[pi];
+      final flagParam = Param('$binder.${partFlagNames[pi]}');
+      for (final col in part.cols) {
+        for (final k in seriesGroups[col.gi]) {
+          repl[m0.leaves[k].x] = Sel('', flagParam, col.trueX, col.falseX);
+        }
+      }
+    }
     final template = _substCopy(first, repl);
-    final recordType =
-        '({${[for (var gi = 0; gi < seriesGroups.length; gi++) '${m0.leaves[seriesGroups[gi].first].type} ${colNames[gi]!}'].join(', ')}})';
+    final recordTypeParts = [
+      for (final gi in plainGroupIndices) '${m0.leaves[seriesGroups[gi].first].type} ${colNames[gi]!}',
+      for (var pi = 0; pi < boolPartitions.length; pi++) 'bool ${partFlagNames[pi]}',
+    ];
+    final recordType = '({${recordTypeParts.join(', ')}})';
     final rows = <X>[
-      for (final ls in runLeaves)
-        RecordX([for (var gi = 0; gi < seriesGroups.length; gi++) (colNames[gi]!, ls[seriesGroups[gi].first].x)]),
+      for (var r = 0; r < len; r++)
+        RecordX([
+          for (final gi in plainGroupIndices) (colNames[gi]!, runLeaves[r][seriesGroups[gi].first].x),
+          for (var pi = 0; pi < boolPartitions.length; pi++)
+            (partFlagNames[pi], Lit(boolPartitions[pi].bits[r] == '1' ? 'true' : 'false')),
+        ]),
     ];
     final loop = ForX(binder, TypedListX(recordType, rows), template);
     final envs = [
-      for (final ls in runLeaves)
-        {for (var gi = 0; gi < seriesGroups.length; gi++) '$binder.${colNames[gi]!}': ls[seriesGroups[gi].first].x},
+      for (var r = 0; r < len; r++)
+        {
+          for (final gi in plainGroupIndices) '$binder.${colNames[gi]!}': runLeaves[r][seriesGroups[gi].first].x,
+          for (var pi = 0; pi < boolPartitions.length; pi++)
+            '$binder.${partFlagNames[pi]}': Lit(boolPartitions[pi].bits[r] == '1' ? 'true' : 'false'),
+        },
     ];
     if (!_verifyForExpansion(loop, original, envs, enclosingDef: enclosingDef)) {
       if (Platform.environment.containsKey('H2F_DEBUG_ORACLE')) {
-        stderr.writeln('ORACLE DECLINED anon-for(${seriesGroups.length}) ${page.id} (len=$len)');
+        stderr.writeln('ORACLE DECLINED anon-for($effectiveColCount) ${page.id} (len=$len)');
       }
       return null;
     }
@@ -1705,6 +2192,7 @@ extension _RepeatLoops on Emitter {
   ({ForX loop, int nextIndex})? _tryFoldTableBoxRows(
     List<X> items,
     int start,
+    Map<String, _Def> byName,
     _Def? enclosingDef,
     Set<String> bound,
     Expando<int> expandedMemo, {
@@ -1748,7 +2236,7 @@ extension _RepeatLoops on Emitter {
     }
     if (tuples.length < 3) return null;
 
-    final folded = _tryFoldAnonymousRun(tuples, 0, enclosingDef, bound, expandedMemo, postState: postState);
+    final folded = _tryFoldAnonymousRun(tuples, 0, byName, enclosingDef, bound, expandedMemo, postState: postState);
     if (folded == null || folded.nextIndex < 3) return null;
     return (loop: folded.loop, nextIndex: start + folded.nextIndex * stride);
   }

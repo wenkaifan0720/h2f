@@ -184,11 +184,11 @@ void main() {
       expect(screenSrc, isNot(contains(banned)), reason: 'screen leaked $banned');
       expect(stylesSrc, isNot(contains(banned)), reason: 'styles leaked $banned');
     }
-    expect(stylesSrc, contains('abstract final class PureDemoTokens'));
+    expect(stylesSrc, isNot(contains('abstract final class PureDemoTokens')));
     expect(stylesSrc, contains('final class PureDemoColors'));
-    expect(stylesSrc, contains('static const double gap = 10;'));
-    expect(stylesSrc, contains('static const double radius = 8;'));
-    expect(stylesSrc, contains('static const accent = Color(0xFFD9420B);'));
+    expect(stylesSrc, contains('const double gap = 10;'));
+    expect(stylesSrc, contains('const double radius = 8;'));
+    expect(stylesSrc, contains('const accent = Color(0xFFD9420B);'));
     expect(tokensSrc, isNot(contains('const bg =')));
     expect(tokensSrc, isNot(contains('const ink =')));
 
