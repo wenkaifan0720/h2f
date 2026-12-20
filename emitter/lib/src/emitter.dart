@@ -7707,7 +7707,7 @@ class Emitter {
                 RegExp(r"context\.isOn\('([^']*)'\)"),
                 (m) => "context.isOn('${remapMergedKey(m[1]!)}')",
               );
-              return c.withParts(nextTest, rewriteMerged(c.item), disjointTags: c.disjointTags);
+              return c.withParts(nextTest, rewriteMerged(c.item), disjointTags: c.disjointTags, emitterOwned: c.emitterOwned);
             case ForX f:
               return f.withParts(f.data == null ? null : rewriteMerged(f.data!), rewriteMerged(f.body));
             default:
@@ -7896,7 +7896,7 @@ class Emitter {
                   RegExp(r"context\.isOn\('([^']*)'\)"),
                   (m) => "context.isOn('${_motionKey(owner, m[1]!)}')",
                 );
-          return c.withParts(test, walk(c.item, owner), disjointTags: c.disjointTags);
+          return c.withParts(test, walk(c.item, owner), disjointTags: c.disjointTags, emitterOwned: c.emitterOwned);
         case ForX f:
           return f.withParts(f.data == null ? null : walk(f.data!, owner), walk(f.body, owner));
         default:
@@ -9251,6 +9251,7 @@ class Emitter {
                   nextTest,
                   rewriteSubtree(c.item, toggleOwner, groupSlotByOwner),
                   disjointTags: c.disjointTags,
+                  emitterOwned: c.emitterOwned,
                 );
               case ForX f:
                 return f.withParts(
@@ -19180,7 +19181,9 @@ class _FocusStateState extends State<_FocusState> {
         case Cond c:
           final nt = ren(c.test);
           final ni = renameRegex(c.item, replacements, protected);
-          return nt == c.test && identical(ni, c.item) ? c : c.withParts(nt, ni, disjointTags: c.disjointTags);
+          return nt == c.test && identical(ni, c.item)
+              ? c
+              : c.withParts(nt, ni, disjointTags: c.disjointTags, emitterOwned: c.emitterOwned);
         case ForX f:
           final nd = f.data == null ? null : renameRegex(f.data!, replacements, protected);
           final nb = renameRegex(f.body, replacements, protected);
@@ -21668,16 +21671,24 @@ class _FocusStateState extends State<_FocusState> {
 
     X renameBinderInX(X root, String oldId, String newId, {bool hostOnly = false}) {
       final memo = Map<X, X>.identity();
-      X visit(X x) {
-        if (memo[x] case final cached?) return cached;
-        memo[x] = x;
+      final dataMemo = Map<X, X>.identity();
+      X visit(X x, {bool inData = false}) {
+        final cache = inData ? dataMemo : memo;
+        if (cache[x] case final cached?) return cached;
+        cache[x] = x;
         final X out;
         switch (x) {
           case Lit l:
-            if (l.k || (hostOnly && !l.hostExpr) || !l.code.contains(oldId)) {
+            if (l.k || (hostOnly && !inData && !l.hostExpr) || !l.code.contains(oldId)) {
               out = l;
             } else {
-              final nc = renameDartExpression(l.code, oldId, newId);
+              final nc = renameDartExpression(
+                l.code,
+                oldId,
+                newId,
+                preserveEmitterRefs: hostOnly && inData,
+                preserveSdkContextCalls: hostOnly && !inData,
+              );
               out = nc == l.code ? l : Lit(nc, k: false, hostExpr: l.hostExpr);
             }
           case Param p:
@@ -21697,29 +21708,25 @@ class _FocusStateState extends State<_FocusState> {
           case Cond c:
             final shouldRenameTest = !hostOnly || !c.emitterOwned;
             final nt = shouldRenameTest && c.test.contains(oldId)
-                ? renameDartExpression(c.test, oldId, newId, preserveEmitterContext: hostOnly)
+                ? renameDartExpression(c.test, oldId, newId, preserveEmitterRefs: hostOnly)
                 : c.test;
-            final ni = visit(c.item);
+            final ni = visit(c.item, inData: inData);
             final keepTags = (nt == c.test || (isValidDartExpr(c.test) && isValidDartExpr(nt)))
                 ? c.disjointTags
                 : const <(Object, int)>[];
-            out = nt == c.test && identical(ni, c.item) ? c : c.withParts(nt, ni, disjointTags: keepTags);
+            out = nt == c.test && identical(ni, c.item)
+                ? c
+                : c.withParts(nt, ni, disjointTags: keepTags, emitterOwned: c.emitterOwned);
           case Named nm:
-            final ni = visit(nm.inner);
+            final ni = visit(nm.inner, inData: inData);
             out = identical(ni, nm.inner) ? nm : Named(nm.name, ni);
           case ForX f:
-            final X? nd;
-            if (f.data case final Lit dl when !dl.k && dl.code.contains(oldId)) {
-              final ndc = renameDartExpression(dl.code, oldId, newId, preserveEmitterContext: hostOnly);
-              nd = ndc == dl.code ? dl : Lit(ndc, k: false, hostExpr: dl.hostExpr);
-            } else {
-              nd = f.data == null ? null : visit(f.data!);
-            }
+            final nd = f.data == null ? null : visit(f.data!, inData: true);
             final curB = loopBinderOf(f);
             final shadows = curB == oldId || f.indexBinder == oldId;
             final nc =
                 f.countExpr != null && !shadows && f.countExpr!.contains(oldId)
-                ? renameDartExpression(f.countExpr!, oldId, newId, preserveEmitterContext: hostOnly)
+                ? renameDartExpression(f.countExpr!, oldId, newId, preserveSdkContextCalls: hostOnly)
                 : f.countExpr;
             final nb = shadows ? f.body : visit(f.body);
             if (identical(nd, f.data) && nc == f.countExpr && identical(nb, f.body)) {
@@ -21736,11 +21743,11 @@ class _FocusStateState extends State<_FocusState> {
             if (bound.contains(oldId)) {
               out = f;
             } else {
-              final nb = visit(f.body);
+              final nb = visit(f.body, inData: inData);
               out = identical(nb, f.body) ? f : Fn(f.params, nb);
             }
           case Then t:
-            final nt = visit(t.target);
+            final nt = visit(t.target, inData: inData);
             final ns = (!hostOnly && t.suffix.contains(oldId)) ? renameDartSuffix(t.suffix, oldId, newId) : t.suffix;
             out = identical(nt, t.target) && ns == t.suffix ? t : Then(nt, ns);
           case Ref r:
@@ -21767,9 +21774,9 @@ class _FocusStateState extends State<_FocusState> {
               }
             }
           case Sel s:
-            final nf = visit(s.flag);
-            final non = visit(s.on);
-            final noff = visit(s.off);
+            final nf = visit(s.flag, inData: inData);
+            final non = visit(s.on, inData: inData);
+            final noff = visit(s.off, inData: inData);
             out = identical(nf, s.flag) && identical(non, s.on) && identical(noff, s.off)
                 ? s
                 : Sel(s.attr, nf, non, noff, renames: s.renames, otherOn: s.otherOn);
@@ -21786,11 +21793,11 @@ class _FocusStateState extends State<_FocusState> {
             }
             final pos = <X>[];
             for (final a in c.pos) {
-              if (hostOnly && c.hostCall && a is Lit && !a.hostExpr) {
+              if (hostOnly && c.hostCall && !inData && a is Lit && !a.hostExpr) {
                 pos.add(a);
                 continue;
               }
-              final na = visit(a);
+              final na = visit(a, inData: inData);
               if (!identical(na, a)) diff = true;
               pos.add(na);
             }
@@ -21802,7 +21809,7 @@ class _FocusStateState extends State<_FocusState> {
                 final nb = visit(fn.body);
                 nv = identical(nb, fn.body) ? fn : Fn(fn.params, nb);
               } else {
-                nv = visit(e.value);
+                nv = visit(e.value, inData: inData);
               }
               if (!identical(nv, e.value)) diff = true;
               named[e.key] = nv;
@@ -21826,7 +21833,7 @@ class _FocusStateState extends State<_FocusState> {
             var diff = false;
             final items = <X>[];
             for (final it in m.items) {
-              final ni = visit(it);
+              final ni = visit(it, inData: inData);
               if (!identical(ni, it)) diff = true;
               items.add(ni);
             }
@@ -21835,7 +21842,7 @@ class _FocusStateState extends State<_FocusState> {
             var diff = false;
             final items = <X>[];
             for (final it in tl.items) {
-              final ni = visit(it);
+              final ni = visit(it, inData: inData);
               if (!identical(ni, it)) diff = true;
               items.add(ni);
             }
@@ -21844,7 +21851,7 @@ class _FocusStateState extends State<_FocusState> {
             var diff = false;
             final items = <X>[];
             for (final it in l.items) {
-              final ni = visit(it);
+              final ni = visit(it, inData: inData);
               if (!identical(ni, it)) diff = true;
               items.add(ni);
             }
@@ -21853,7 +21860,7 @@ class _FocusStateState extends State<_FocusState> {
             var diff = false;
             final runs = <(int, X)>[];
             for (final (bp, v) in p.runs) {
-              final nv = visit(v);
+              final nv = visit(v, inData: inData);
               if (!identical(nv, v)) diff = true;
               runs.add((bp, nv));
             }
@@ -21862,7 +21869,7 @@ class _FocusStateState extends State<_FocusState> {
             var diff = false;
             final fields = <(String, X)>[];
             for (final (k, v) in r.fields) {
-              final nv = visit(v);
+              final nv = visit(v, inData: inData);
               if (!identical(nv, v)) diff = true;
               fields.add((k, nv));
             }
@@ -21870,7 +21877,7 @@ class _FocusStateState extends State<_FocusState> {
           default:
             out = x;
         }
-        return memo[x] = out;
+        return cache[x] = out;
       }
 
       return visit(root);
@@ -21898,7 +21905,7 @@ class _FocusStateState extends State<_FocusState> {
         }
         final fresh = '$base$suffix';
         final nextCount = isReserved && cur.countExpr != null
-            ? renameDartExpression(cur.countExpr!, lb, fresh, preserveEmitterContext: true)
+            ? renameDartExpression(cur.countExpr!, lb, fresh, preserveSdkContextCalls: true)
             : cur.countExpr;
         final renamedBody = renameBinderInX(cur.body, lb, fresh, hostOnly: isReserved);
         cur = nextCount != null
@@ -22810,11 +22817,13 @@ class _FocusStateState extends State<_FocusState> {
     Set<String> knownStableVars = const {},
     Set<String> knownWidthVars = const {},
     Set<String> knownFiniteWidthVars = const {},
+    bool onlyUpgradeExistingSk = false,
   }) {
     final prev = _tree;
     _tree = root;
     try {
       _keyDynamicStatefulBoundaries(
+        onlyUpgradeExistingSk: onlyUpgradeExistingSk,
         knownStableVars: knownStableVars,
         knownWidthVars: knownWidthVars,
         knownFiniteWidthVars: knownFiniteWidthVars,

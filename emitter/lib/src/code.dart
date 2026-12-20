@@ -1,7 +1,7 @@
 /// A small Dart expression tree that knows where `const` goes.
 library;
 
-import 'dart_rename.dart' show dartExprRefsIdentifier, isSimplePostfixReceiver;
+import 'dart_rename.dart' show dartExprRefsIdentifier, formatLessThanRhs, isSimplePostfixReceiver;
 import 'names.dart';
 
 /// A Dart expression being built.
@@ -676,14 +676,14 @@ class Cond extends X {
 
   /// Rebuilds this `Cond` with a new [nextTest] and [nextItem].
   ///
-  /// Clears [disjointTags] whenever [nextTest] differs from [test] unless the
-  /// caller explicitly passes [disjointTags] (verified rename, equivalent
-  /// transform, or guard strengthening).
+  /// Clears [disjointTags] and [emitterOwned] whenever [nextTest] differs from
+  /// [test] unless the caller explicitly passes them (verified rename,
+  /// equivalent transform, or guard strengthening).
   Cond withParts(String nextTest, X nextItem, {List<(Object, int)>? disjointTags, bool? emitterOwned}) => Cond(
     nextTest,
     nextItem,
     disjointTags: disjointTags ?? (nextTest == test ? this.disjointTags : const []),
-    emitterOwned: emitterOwned ?? this.emitterOwned,
+    emitterOwned: emitterOwned ?? (nextTest == test && this.emitterOwned),
   );
 
   @override
@@ -722,7 +722,9 @@ class ForX extends X {
     final bodyCode = body is ListX
         ? '...[${(body as ListX).items.map((x) => x.render(false)).join(', ')}]'
         : body.render(false);
-    if (countExpr != null) return 'for (var $binder = 0; $binder < $countExpr; $binder++) $bodyCode';
+    if (countExpr != null) {
+      return 'for (var $binder = 0; $binder < ${formatLessThanRhs(countExpr!)}; $binder++) $bodyCode';
+    }
     if (count != null) return 'for (var i = 0; i < $count; i++) $bodyCode';
     final dataCode = data!.render(false);
     if (indexBinder case final idx?) {

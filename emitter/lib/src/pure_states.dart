@@ -5238,7 +5238,11 @@ extension _PureStates on Emitter {
 
             final newTest = simplifyTest(replaced);
             if (newTest == 'false') {
-              return (node: c.withParts('false', c.item, disjointTags: c.disjointTags), deps: const {}, timing: null);
+              return (
+                node: c.withParts('false', c.item, disjointTags: c.disjointTags, emitterOwned: c.emitterOwned),
+                deps: const {},
+                timing: null,
+              );
             }
             final itemRes = walk(c.item, curOwner, ownerMotion);
             var item = itemRes.node;
@@ -5302,7 +5306,11 @@ extension _PureStates on Emitter {
 
               item = wrapPop(item);
             }
-            return (node: c.withParts(newTest, item, disjointTags: c.disjointTags), deps: deps, timing: null);
+            return (
+              node: c.withParts(newTest, item, disjointTags: c.disjointTags, emitterOwned: c.emitterOwned),
+              deps: deps,
+              timing: null,
+            );
 
           case ForX f:
             final deps = <String>{};
@@ -7383,7 +7391,7 @@ extension _PureStates on Emitter {
             return Pick([for (final (bp, v) in p.runs) (bp, rewrite(v))], p.tokens);
           case Cond c:
             final nextTest = c.test.replaceAll("context.isOn(${str(matchKey)})", condCode);
-            return c.withParts(nextTest, rewrite(c.item), disjointTags: c.disjointTags);
+            return c.withParts(nextTest, rewrite(c.item), disjointTags: c.disjointTags, emitterOwned: c.emitterOwned);
           case ForX f:
             return f.withParts(f.data == null ? null : rewrite(f.data!), rewrite(f.body));
           case RecordX r:
@@ -7451,7 +7459,12 @@ extension _PureStates on Emitter {
         Fn f => Fn(f.params, rewriteRootStateToScope(f.body)),
         Then t => Then(rewriteRootStateToScope(t.target), t.suffix),
         Pick p => Pick([for (final (bp, v) in p.runs) (bp, rewriteRootStateToScope(v))], p.tokens),
-        Cond c => c.withParts(fix(c.test), rewriteRootStateToScope(c.item), disjointTags: c.disjointTags),
+        Cond c => c.withParts(
+          fix(c.test),
+          rewriteRootStateToScope(c.item),
+          disjointTags: c.disjointTags,
+          emitterOwned: c.emitterOwned,
+        ),
         ForX f => f.withParts(
           f.data == null ? null : rewriteRootStateToScope(f.data!),
           rewriteRootStateToScope(f.body),

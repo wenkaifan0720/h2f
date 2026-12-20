@@ -1869,6 +1869,210 @@ void main() {
       },
       timeout: const Timeout(Duration(minutes: 2)),
     );
+
+    test(
+      'Re-Audit #12 P1 #1/#2 + P2 #1/#2 + bonuses: paren/SDK context preservation, self-count lexical rename, merged MediaQuery guard, Cond.withParts ownership, nested ForX.data, and unparenthesized ternary countExpr (live Flutter verify)',
+      () {
+        // 1) Synthetic AST & merge checks across BOTH key modes (onlyUpgradeExistingSk: false & true)
+        final page = _makePage(_el('div', id: 'root', style: const {'display': 'block'}), id: 'r12_ast');
+        final tokens = Tokens();
+        final em = Emitter(page, tokens);
+        X item(String id) => Ref(
+          Call('HtmlTextInput', named: {'restChild': Call('SizedBox'), 'initialValue': Lit("'$id'")}),
+          hint: 'item',
+          id: id,
+          forced: false,
+        );
+        X col(List<X> kids) => Call('Column', named: {'children': ListX(kids)});
+        ListX flex(List<X> items, List<int> ord) => ListX(items, flexOrder: [for (final o in ord) (o, 0)]);
+
+        final liveSnippets = <(String, String, int, double)>[];
+        for (final only in const [false, true]) {
+          // P1 #1: paren-wrapped (context).isDark and MediaQuery.sizeOf((context))
+          for (final (label, testExpr) in const [
+            ('parens', 'context == 0 && (context).isDark'),
+            ('media', 'context == 0 && MediaQuery.sizeOf((context)).width > 500'),
+          ]) {
+            final tree = col([ForX.indexed('context', '2', Cond(testExpr, item('v')))]);
+            final code = em.keyDynamicStatefulBoundariesForTest(tree, onlyUpgradeExistingSk: only).render(false);
+            expect(code, contains('context2 == 0'), reason: '$label/$only must rename host context: $code');
+            expect(code, isNot(contains('(context2)')), reason: '$label/$only must preserve paren BuildContext: $code');
+            liveSnippets.add(('${label}_$only', code, 1, 700));
+          }
+
+          // P2 #1: merged MediaQuery band + host Cond, plus width & context controls
+          for (final binder in const ['MediaQuery', 'width', 'context']) {
+            final merged = em.mergeFlexOrderListsForTest([
+              flex([Cond('$binder == 0', item('v'))], const [0]),
+              flex([Cond('$binder == 0', item('v'))], const [2]),
+            ], state: false);
+            final tree = col([ForX.indexed(binder, '2', col(merged.items))]);
+            final code = em.keyDynamicStatefulBoundariesForTest(tree, onlyUpgradeExistingSk: only).render(false);
+            expect(code, contains('MediaQuery.sizeOf(context).width'), reason: 'merged_$binder/$only must keep MediaQuery.sizeOf(context): $code');
+            expect(code, isNot(contains('mediaQuery2.sizeOf')), reason: 'merged_$binder/$only must not rename MediaQuery receiver: $code');
+            liveSnippets.add(('merged_${binder}_${only}_500', code, 1, 500));
+            liveSnippets.add(('merged_${binder}_${only}_501', code, 1, 501));
+
+            // P2 #2: Cond.withParts replacing test clears emitterOwned
+            final source = em.mergeFlexOrderListsForTest([
+              flex([item('v')], const [0]),
+              flex([item('v')], const [2]),
+            ], state: false);
+            final first = source.items.first as Cond;
+            final replaced = col([ForX.indexed(binder, '2', first.withParts('$binder == 0', item('v')))]);
+            final rCode = em.keyDynamicStatefulBoundariesForTest(replaced, onlyUpgradeExistingSk: only).render(false);
+            liveSnippets.add(('replaced_${binder}_$only', rCode, 1, 700));
+          }
+
+          // Bonus (a): nested Lit inside ForX.data ListX
+          final nestedData = col([
+            ForX.indexed('context', '2', ForX('v', ListX([Lit('context', k: false)]), Cond('v == 0', item('v')))),
+          ]);
+          final dCode = em.keyDynamicStatefulBoundariesForTest(nestedData, onlyUpgradeExistingSk: only).render(false);
+          expect(dCode, contains('[context2]'), reason: 'ctxList/$only must rename nested ForX.data Lit: $dCode');
+          liveSnippets.add(('ctxList_$only', dCode, 1, 700));
+        }
+
+        // 2) Full package tests in BOTH ordinary (ref=false) AND referenceOnly (ref=true) modes
+        Map<String, dynamic> node(String id, List<Map<String, dynamic>> kids, {String? binder, String count = '2', String? expr}) => {
+          'id': id,
+          'tag': 'div',
+          'style': expr != null ? const {'display': 'block'} : const {'display': 'flex', 'flex-direction': 'column', 'row-gap': '2px'},
+          if (kids.isNotEmpty) 'children': kids,
+          if (binder != null) 'slotLoop': {'var': binder, 'count': count},
+          if (expr != null) 'slotExpr': expr,
+        };
+        Page wrapPage(String id, Map<String, dynamic> child) => Page.fromJson({
+          'viewport': const {'width': 700, 'height': 600},
+          'fonts': const [],
+          'root': {
+            'id': 'html',
+            'tag': 'html',
+            'style': const {'display': 'block'},
+            'children': [
+              {
+                'id': 'body',
+                'tag': 'body',
+                'style': const {'display': 'block'},
+                'children': [node('stack', [child, node('tail', const [], expr: "const Text('tail')")])],
+              },
+            ],
+          },
+        }, id: id);
+        Page nestedCount(String id, String count) => wrapPage(
+          id,
+          node(
+            'outer',
+            [
+              node('inner', [node('text', const [], expr: 'Text(col.toString())')], binder: 'col', count: count),
+              node('sep', const [], expr: "const Text('sep')"),
+            ],
+            binder: 'context',
+          ),
+        );
+
+        final pages = <Page>[
+          nestedCount('paren', '(MediaQuery.sizeOf((context)).width > 100 ? 2 : 1)'),
+          nestedCount('direction', '(Directionality.of(context) == TextDirection.ltr ? 2 : 1)'),
+          nestedCount('mixedparen', '(context + (MediaQuery.sizeOf((context)).width > 100 ? 1 : 0))'),
+          nestedCount('unparen', 'MediaQuery.sizeOf(context).width > 100 ? 2 : 1'),
+          nestedCount('nestedwidth', '(context.w)'),
+          wrapPage('self', node('outer', [node('text', const [], expr: 'Text(context.toString())')], binder: 'context', count: 'context.w')),
+          wrapPage('selfsdk', node('outer', [node('text', const [], expr: 'Text(context.toString())')], binder: 'context', count: 'MediaQuery.sizeOf(context).width > 100 ? 2 : 1')),
+        ];
+
+        final tmp = Directory.systemTemp.createTempSync('h2f_w4p2_r12_');
+        try {
+          for (final ref in const [false, true]) {
+            final dir = '${tmp.path}/edge_$ref';
+            writePackage(
+              pages,
+              dir,
+              name: 'r12_edge',
+              options: Options(plain: !ref, referenceOnly: ref, states: true, foldRepeats: false),
+            );
+            File('$dir/lib/src/self.dart').writeAsStringSync('\nextension IntLimitSelf on int { int get w => 2; }\n', mode: FileMode.append);
+            File('$dir/lib/src/nestedwidth.dart').writeAsStringSync('\nextension IntLimitNested on int { int get w => this + 1; }\n', mode: FileMode.append);
+
+            final selfSrc = File('$dir/lib/src/self.dart').readAsStringSync();
+            expect(selfSrc, contains('context2 < context2.w'), reason: 'ref=$ref self.dart must lexically rename context.w: $selfSrc');
+            final unparenSrc = File('$dir/lib/src/unparen.dart').readAsStringSync();
+            expect(
+              unparenSrc,
+              anyOf(
+                contains('< (context.w > 100 ? 2 : 1)'),
+                contains('< (MediaQuery.sizeOf(context).width > 100 ? 2 : 1)'),
+              ),
+              reason: 'ref=$ref unparen.dart must parenthesize ternary bound: $unparenSrc',
+            );
+
+            final pubGet = Process.runSync('flutter', ['pub', 'get', '--offline'], workingDirectory: dir);
+            if (pubGet.exitCode != 0) {
+              final retry = Process.runSync('flutter', ['pub', 'get'], workingDirectory: dir);
+              expect(retry.exitCode, 0, reason: 'flutter pub get failed (ref=$ref):\n${retry.stdout}\n${retry.stderr}');
+            }
+            final analyze = Process.runSync('flutter', ['analyze', '--no-pub', '--fatal-infos', '--fatal-warnings'], workingDirectory: dir);
+            expect(analyze.exitCode, 0, reason: 'flutter analyze failed (ref=$ref):\n${analyze.stdout}\n${analyze.stderr}');
+
+            final testBuf = StringBuffer()
+              ..writeln("import 'package:flutter/material.dart';")
+              ..writeln("import 'package:flutter_test/flutter_test.dart';")
+              ..writeln("import 'package:r12_edge/r12_edge.dart';");
+            if (!ref) {
+              testBuf
+                ..writeln('class HtmlTextInput extends StatelessWidget { const HtmlTextInput({super.key, required this.restChild, this.initialValue}); final Widget restChild; final String? initialValue; @override Widget build(BuildContext context) => restChild; }')
+                ..writeln('final class _Sk extends ValueKey<Object> { const _Sk(super.value); }')
+                ..writeln('extension _R12Ctx on BuildContext { bool get isDark => true; double get w => MediaQuery.sizeOf(this).width; }')
+                ..writeln('const width = 400, bp501 = 501;');
+            }
+            testBuf
+              ..writeln('void main() {')
+              ..writeln("  testWidgets('paren, direction, unparen mount 0, 1 twice', (tester) async {")
+              ..writeln('    for (final w in const [Paren(), Direction(), Unparen()]) {')
+              ..writeln('      await tester.pumpWidget(Directionality(textDirection: TextDirection.ltr, child: MediaQuery(data: const MediaQueryData(size: Size(700, 600)), child: w)));')
+              ..writeln('      expect(tester.takeException(), isNull);')
+              ..writeln("      final texts = find.byType(Text).evaluate().map((e) => (e.widget as Text).data).toList();")
+              ..writeln("      expect(texts, ['0', '1', 'sep', '0', '1', 'sep', 'tail']);")
+              ..writeln('    }')
+              ..writeln('  });')
+              ..writeln("  testWidgets('mixedparen and nestedwidth mount 0, sep, 0, 1, sep, tail', (tester) async {")
+              ..writeln('    for (final w in const [Mixedparen(), Nestedwidth()]) {')
+              ..writeln('      await tester.pumpWidget(Directionality(textDirection: TextDirection.ltr, child: MediaQuery(data: const MediaQueryData(size: Size(700, 600)), child: w)));')
+              ..writeln('      expect(tester.takeException(), isNull);')
+              ..writeln("      final texts = find.byType(Text).evaluate().map((e) => (e.widget as Text).data).toList();")
+              ..writeln("      expect(texts, ['0', 'sep', '0', '1', 'sep', 'tail']);")
+              ..writeln('    }')
+              ..writeln('  });')
+              ..writeln("  testWidgets('self uses int.w=2 (not viewport width 5) and selfsdk preserves MediaQuery.sizeOf(context)', (tester) async {")
+              ..writeln('    await tester.pumpWidget(const Directionality(textDirection: TextDirection.ltr, child: MediaQuery(data: MediaQueryData(size: Size(5, 600)), child: Self())));')
+              ..writeln('    expect(tester.takeException(), isNull);')
+              ..writeln("    expect(find.byType(Text).evaluate().map((e) => (e.widget as Text).data).toList(), ['0', '1', 'tail']);")
+              ..writeln('    await tester.pumpWidget(const Directionality(textDirection: TextDirection.ltr, child: MediaQuery(data: MediaQueryData(size: Size(700, 600)), child: Selfsdk())));')
+              ..writeln('    expect(tester.takeException(), isNull);')
+              ..writeln("    expect(find.byType(Text).evaluate().map((e) => (e.widget as Text).data).toList(), ['0', '1', 'tail']);")
+              ..writeln('  });');
+            if (!ref) {
+              for (final (name, code, wantCount, vw) in liveSnippets) {
+                testBuf
+                  ..writeln("  testWidgets('ast_$name mounts $wantCount input(s) at $vw', (tester) async {")
+                  ..writeln('    await tester.pumpWidget(Directionality(textDirection: TextDirection.ltr, child: MediaQuery(data: const MediaQueryData(size: Size($vw, 600)), child: Builder(builder: (context) => $code))));')
+                  ..writeln('    expect(tester.takeException(), isNull);')
+                  ..writeln('    expect(find.byType(HtmlTextInput), findsNWidgets($wantCount));')
+                  ..writeln('  });');
+              }
+            }
+            testBuf.writeln('}');
+            final testDir = Directory('$dir/test')..createSync(recursive: true);
+            File('${testDir.path}/r12_runtime_test.dart').writeAsStringSync(testBuf.toString());
+            final runTest = Process.runSync('flutter', ['test', '--no-pub', '-r', 'compact', 'test/r12_runtime_test.dart'], workingDirectory: dir);
+            expect(runTest.exitCode, 0, reason: 'r12_runtime_test failed (ref=$ref):\n${runTest.stdout}\n${runTest.stderr}');
+          }
+        } finally {
+          if (tmp.existsSync()) tmp.deleteSync(recursive: true);
+        }
+      },
+      timeout: const Timeout(Duration(minutes: 2)),
+    );
   });
 
   group('W4.2: Structural unification & multi-level loop folding', () {

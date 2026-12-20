@@ -1658,6 +1658,7 @@ extension _LocalStatefulWidgets on Emitter {
               nextTest,
               rewriteGroup(c.item, curOwner, curMotion, outerHasClick),
               disjointTags: c.disjointTags,
+              emitterOwned: c.emitterOwned,
             );
           case ForX f:
             return f.withParts(
@@ -3469,7 +3470,7 @@ extension _LocalStatefulWidgets on Emitter {
               return (k.startsWith(':') || k.contains(' :')) ? condCodeForKey(k) : m[0]!;
             },
           );
-          return c.withParts(test, rewriteBody(c.item), disjointTags: c.disjointTags);
+          return c.withParts(test, rewriteBody(c.item), disjointTags: c.disjointTags, emitterOwned: c.emitterOwned);
         case ForX f:
           return f.withParts(f.data == null ? null : rewriteBody(f.data!), rewriteBody(f.body));
         case RecordX r:
@@ -5809,6 +5810,7 @@ extension _LocalStatefulWidgets on Emitter {
                   nextTest,
                   walkBody(c.item, ren, activeIdx, curScoped, hasClick),
                   disjointTags: c.disjointTags,
+                  emitterOwned: c.emitterOwned,
                 );
               case ForX f:
                 return f.withParts(
