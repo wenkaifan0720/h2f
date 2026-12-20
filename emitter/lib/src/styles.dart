@@ -409,6 +409,12 @@ class _StyleSheet {
             _fnStyleCounts[body] = (_fnStyleCounts[body] ?? 0) + 1;
           }
         }
+      } else if (collapsed is Sel) {
+        considerStyle(collapsed.on, subst, owners);
+        considerStyle(collapsed.off, subst, owners);
+      } else if (collapsed is Call && collapsed.name == darkScheme && collapsed.pos.length == 2) {
+        considerStyle(collapsed.pos[0], subst, owners);
+        considerStyle(collapsed.pos[1], subst, owners);
       }
     }
 
@@ -926,6 +932,7 @@ class _StyleSheet {
     String? explicitType,
     Map<String, String>? renames,
     bool skipSingleUseShort = false,
+    bool skipSingleUseInside = false,
   }) {
     final prevUsed = Set<String>.from(_emitter.tokens.used);
     final prevOwners = X.owners;
@@ -999,6 +1006,15 @@ class _StyleSheet {
         return null;
       }
     } else if (sharedOnly) {
+      restoreSvUsed();
+      return null;
+    }
+    if (skipSingleUseInside &&
+        !_emitter.options.referenceOnly &&
+        !_constByCode.containsKey(key) &&
+        explicitType == null &&
+        (kind == 'textStyle' || kind == 'decoration') &&
+        (_constStyleCounts[rendered] ?? 0) <= 1) {
       restoreSvUsed();
       return null;
     }
@@ -1449,8 +1465,9 @@ class _StyleSheet {
           renames: renames,
           insideStyles: true,
         );
-        final name = _hoistConst(innerKind, ctx, inner, renames: renames);
+        final name = _hoistConst(innerKind, ctx, inner, renames: renames, skipSingleUseInside: true);
         if (name != null) return Lit(name, k: true);
+        return inner;
       }
     }
 

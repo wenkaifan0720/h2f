@@ -762,8 +762,8 @@ extension _Text on Emitter {
         fluidFs == null &&
         !inFixedSingleLine &&
         (hasHardBreak ||
-            (!hasGapSpan && lhFrac >= 0.25) ||
-            (lhFrac >= 0.15 && (estTextW > 320 || (wraps && lhFrac >= 0.19 && estTextW > 80))));
+            (mayWrapMultiLine && !hasGapSpan && lhFrac >= 0.25) ||
+            (mayWrapMultiLine && lhFrac >= 0.15 && (estTextW > 320 || (wraps && lhFrac >= 0.19 && estTextW > 80))));
     final emitOffGrid = (options.referenceOnly && offGrid) || multiLineOffGrid;
     // When Skia rounds a fractional line-height UP (e.g. 22.5 -> 23, 20.7 -> 21,
     // 25.5 -> 26), Skia adds `round(lh) - lh` onto the ascent, pushing the
@@ -1839,7 +1839,18 @@ extension _Text on Emitter {
       if (st == null) continue;
       if (_cssBaselineOffset(st) != 0) return true;
       final slh = _lineHeightPx(st);
-      if ((slh - slh.roundToDouble()).abs() >= 0.25) return true;
+      if ((slh - slh.roundToDouble()).abs() >= 0.25) {
+        // Single-line siblings emit plain Flutter `Text` (no `LineBox`), so they
+        // already share Skia's native baseline unless they may wrap multi-line.
+        final sRaw = Emitter._textOf(k);
+        final sWs = st['white-space'] ?? k['white-space'] ?? 'normal';
+        final sWraps = sWs != 'nowrap' && st['text-wrap-mode'] != 'nowrap';
+        final sEstW = sRaw.length * (px(st['font-size']) ?? 16.0) * 0.55;
+        final sBoxW = _bb(k, 'width', horizontal: true);
+        final sAncW = (sBoxW != null && sBoxW.isPx) ? sBoxW.px : _ancestorRoomW(k, allowRootFloor: true, bandFloor: true);
+        final sAvailW = math.max(90.0, (sAncW ?? 320.0) - (_padding(k) + _border(k)).h);
+        if (sRaw.contains('\n') || (sWraps && sEstW > sAvailW * 0.78)) return true;
+      }
     }
     return false;
   }

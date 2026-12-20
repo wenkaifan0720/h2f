@@ -793,7 +793,7 @@ void main() {
       expect(code, contains('FlexLine('));
     });
 
-    test('CSS Line Height: fractional nowrap label and multi-line <pre> emit LineBox', () {
+    test('CSS Line Height: single-line nowrap label emits plain Text while multi-line <pre> emits LineBox', () {
       final code = _emit(
         {
           'id': 'root',
@@ -818,7 +818,7 @@ void main() {
         },
         referenceOnly: false,
       );
-      expect(code, contains('lineHeight: 14.4'));
+      expect(code, isNot(contains('lineHeight: 14.4')));
       expect(code, contains('lineHeight: 22.75'));
     });
 

@@ -361,15 +361,24 @@ extension _Sizing on Emitter {
       // CSS Sizing 3 / Values 4: percentage or `calc(P% ± Xpx)` `max-width` /
       // `min-width` (e.g. `max-width: calc(50% - 10px)` or `min(88%, 640px)`).
       final swUnfixed = sw == null || sw.render(true) == 'double.infinity';
+      final swFixedPx = (w != null && w.isPx) ? w.px : (sw is Lit ? double.tryParse(sw.code) : null);
+      final ancRoomW = swFixedPx != null && !n.ranges.any((r) => r.style.containsKey('width'))
+          ? _ancestorRoomW(n, allowRootFloor: false, bandFloor: true)
+          : null;
+      final replacedSafeFullMaxW =
+          _Flow._replacedTags.contains(n.tag) &&
+          (((fracFillW || _isFullWidthShare(n)) && (ctx.tightW || ctx.fillW || _widthFromAbove(n, forLayout: true))) ||
+              (swFixedPx != null && ancRoomW != null && ancRoomW >= swFixedPx + 0.5));
       final redundantFullMaxW = !options.referenceOnly &&
           shareMaxW &&
           !shareMinW &&
           maxW.share == 1 &&
           maxW.px == 0 &&
-          swUnfixed &&
-          !_Flow._replacedTags.contains(n.tag) &&
           !_display(n).startsWith('table') &&
-          (fracFillW || ctx.tightW || ctx.fillW || _widthFromAbove(n, forLayout: true));
+          ((swUnfixed &&
+                  !_Flow._replacedTags.contains(n.tag) &&
+                  (fracFillW || ctx.tightW || ctx.fillW || _widthFromAbove(n, forLayout: true))) ||
+              replacedSafeFullMaxW);
       if ((shareMaxW || shareMinW) && !redundantFullMaxW) {
         if (!options.referenceOnly &&
             shareMaxW &&
@@ -766,7 +775,7 @@ extension _Sizing on Emitter {
       final p = c.parent;
       if (p == null) return false;
       if (_isAbs(c)) return false;
-      if (_isPlainExpandedSlot(c, p)) {
+      if (_isPlainExpandedSlot(c, p) || _isPlainRowParent(p)) {
         c = p;
         continue;
       }
@@ -790,7 +799,7 @@ extension _Sizing on Emitter {
       }
       final p = c.parent;
       if (p == null || _isAbs(c)) return false;
-      if (_isPlainExpandedSlot(c, p)) {
+      if (_isPlainExpandedSlot(c, p) || _isPlainRowParent(p)) {
         c = p;
         continue;
       }

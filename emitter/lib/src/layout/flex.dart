@@ -850,7 +850,7 @@ extension _Flex on Emitter {
     required String align,
   }) {
     if (identical(n, page.root) || _rtl(n) || _childShares(n)) return null;
-    if (_inClosedDetails(k) || _compressible(k) || k['position'] == 'sticky') return null;
+    if (_inClosedDetails(k) || k['position'] == 'sticky') return null;
     if (_isPositioned(k) && _z(k) != 0) return null;
     if (k['aspect-ratio'] != null && k['aspect-ratio'] != 'auto') return null;
     if (_hasControlLine(k) || _formTags.contains(k.tag) || _embedTags.contains(k.tag)) return null;
@@ -894,7 +894,9 @@ extension _Flex on Emitter {
       return _box(k, const Ctx(Parent.column, tightW: true, tightH: true));
     }
     if (h != null && !h.isAuto && !h.isFixed) return null;
-    if (maxW != null && maxW.keyword != 'none' && !maxW.isFixed) return null;
+    final fullMaxW = maxW != null && maxW.share == 1 && maxW.px == 0 && !maxW.viewport;
+    if (_compressible(k) && !(fullW && h != null && h.isFixed)) return null;
+    if (maxW != null && maxW.keyword != 'none' && !maxW.isFixed && !fullMaxW) return null;
     if (minW != null && !minW.isZero && !minW.isAuto && !minW.isFixed) return null;
     if (maxH != null && maxH.keyword != 'none' && !maxH.isFixed) return null;
     if (minH != null && !minH.isZero && !minH.isAuto && !minH.isFixed) return null;
@@ -946,14 +948,20 @@ extension _Flex on Emitter {
 
     final hasCapW = maxW != null && maxW.isFixed;
     final childTightW = !hasCapW && alignment == 'Alignment.topLeft';
-    X child = _box(
-      k,
-      Ctx(
-        Parent.column,
-        tightW: childTightW,
-        fillW: !childTightW,
-      ),
-    );
+    _plainRowNodes.add(n);
+    X child;
+    try {
+      child = _box(
+        k,
+        Ctx(
+          Parent.column,
+          tightW: childTightW,
+          fillW: !childTightW,
+        ),
+      );
+    } finally {
+      _plainRowNodes.remove(n);
+    }
     final m = _marginEdges(k);
     if (!m.isZero) {
       child = Call('Padding', named: {'padding': _insets(m, prop: 'margin', of: k), 'child': child});
