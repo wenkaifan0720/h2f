@@ -7259,6 +7259,7 @@ class Emitter {
         d is Call &&
         l.name == d.name &&
         l.name != darkScheme &&
+        l.name != paletteColorCall &&
         l.pos.length == d.pos.length &&
         l.named.length == d.named.length &&
         l.named.keys.every(d.named.containsKey)) {
@@ -11761,10 +11762,11 @@ class Emitter {
       case Named b when xs.every((x) => x is Named && x.name == b.name):
         return Named(b.name, _merge([for (final x in xs) (x as Named).inner]));
       case Call b
-          when xs.every(
-            (x) =>
-                x is Call &&
-                x.name == b.name &&
+          when b.name != paletteColorCall &&
+              xs.every(
+                (x) =>
+                    x is Call &&
+                    x.name == b.name &&
                 x.pos.length == b.pos.length &&
                 x.ctorConst == b.ctorConst &&
                 (b.name != 'StateOwner' || _same(b.named['id'], x.named['id'])) &&
@@ -15499,7 +15501,11 @@ class Emitter {
         return Named(a.name, go(a.inner, b.inner, ctx));
       case (Sel _, _) || (_, Sel _):
         return apart();
-      case (Call a, Call b) when a.name == b.name && a.pos.length == b.pos.length && a.ctorConst == b.ctorConst:
+      case (Call a, Call b)
+          when a.name == b.name &&
+              a.name != paletteColorCall &&
+              a.pos.length == b.pos.length &&
+              a.ctorConst == b.ctorConst:
         final named = <String, X>{};
         // In one order whichever side is this use's, so the uses are one shape.
         final (first, second) = ownOn ? (a, b) : (b, a);
@@ -17946,6 +17952,17 @@ class Emitter {
         final prev = _darkSide;
         _darkSide = true;
         _walk(c.pos[1], sig, leaves, ctx, names);
+        _darkSide = prev;
+        sig.write(')');
+      case Call c when c.name == paletteColorCall && c.pos.length >= 3:
+        // Keep the CSS var key in `pos[0]` opaque (never parameterize it);
+        // compare and walk only the light/dark color arms.
+        sig.write('pal(');
+        _walk(c.pos[1], sig, leaves, ctx, names);
+        sig.write(':');
+        final prev = _darkSide;
+        _darkSide = true;
+        _walk(c.pos[2], sig, leaves, ctx, names);
         _darkSide = prev;
         sig.write(')');
       case Call c when (c.name == 'context.state' || c.name == 'context.stateOf') && c.pos.length >= 2 && c.pos.last is MapX:
@@ -23266,6 +23283,7 @@ class _FocusStateState extends State<_FocusState> {
               return Sel(s1.attr, nf, no, noff);
             case (Call c1, Call c2)
                 when c1.name == c2.name &&
+                    c1.name != paletteColorCall &&
                     c1.ctorConst == c2.ctorConst &&
                     c1.hostCall == c2.hostCall &&
                     c1.pos.length == c2.pos.length &&
