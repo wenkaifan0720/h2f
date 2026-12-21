@@ -55,9 +55,16 @@ export function svgMarkup(svg: Element, ctx: SvgCtx): string {
     return new Set(TRACKED.filter((t) => p!.resolved(t) === PROBE));
   });
   const inSymbol = new Set<Element>();
+  const inDefs = new Set<Element>();
   for (let i = 0; i < src.length; i++) {
     const s = src[i]!;
-    if (s.name.toLowerCase() === "symbol" || (s.parent && inSymbol.has(s.parent as Element))) {
+    const sTag = s.name.toLowerCase();
+    if (sTag === "defs" || (s.parent && inDefs.has(s.parent as Element))) inDefs.add(s);
+    if (
+      sTag === "symbol" ||
+      (s !== svg && sTag === "svg" && inDefs.has(s)) ||
+      (s.parent && inSymbol.has(s.parent as Element))
+    ) {
       inSymbol.add(s);
     }
   }
@@ -425,10 +432,31 @@ function svgCollapsedByCss(cs: Style): boolean {
       if (n !== null && Math.abs(n) <= 1e-6) return true;
     }
   }
+  const rotProp = cs.resolved("rotate").trim().toLowerCase();
+  if (rotProp && rotProp !== "none") {
+    const rotToks = svgSplitTopLevel(rotProp, " ");
+    if (rotToks.length === 2 && (rotToks[0] === "x" || rotToks[0] === "y")) {
+      const deg = svgParseAngleDeg(rotToks[1]!);
+      if (deg !== null && Math.abs(Math.cos((deg * Math.PI) / 180)) <= 1e-6) return true;
+    } else if (rotToks.length === 4) {
+      const ax = svgParseScalar(rotToks[0]!);
+      const ay = svgParseScalar(rotToks[1]!);
+      const az = svgParseScalar(rotToks[2]!);
+      const deg = svgParseAngleDeg(rotToks[3]!);
+      if (ax !== null && ay !== null && az !== null && deg !== null && Math.abs(az) <= 1e-6 && (Math.abs(ax) > 1e-6 || Math.abs(ay) > 1e-6)) {
+        if (Math.abs(Math.cos((deg * Math.PI) / 180)) <= 1e-6) return true;
+      }
+    }
+  }
   const tf = cs.resolved("transform").trim();
   if (tf && tf.toLowerCase() !== "none") {
-    const fnRe = /\b(scale3d|scalex|scaley|scalez|scale|matrix3d|matrix|rotatex|rotatey)\s*\(/gi;
+    const fnRe = /\b([a-z][a-z0-9]*)\s*\(/gi;
     let m: RegExpExecArray | null;
+    let netRotX = 0;
+    let netRotY = 0;
+    let hasRotX = false;
+    let hasRotY = false;
+    let mixed3d = false;
     while ((m = fnRe.exec(tf)) !== null) {
       const fn = m[1]!.toLowerCase();
       const open = m.index + m[0].length - 1;
@@ -457,10 +485,28 @@ function svgCollapsedByCss(cs: Style): boolean {
             vals[2]! * (vals[4]! * vals[9]! - vals[5]! * vals[8]!);
           if (Math.abs(det3) <= 1e-6) return true;
         }
-      } else if ((fn === "rotatex" || fn === "rotatey") && args.length >= 1) {
+        mixed3d = true;
+      } else if (fn === "rotatex" && args.length >= 1) {
         const deg = svgParseAngleDeg(args[0]!);
-        if (deg !== null && Math.abs(Math.cos((deg * Math.PI) / 180)) <= 1e-6) return true;
+        if (deg !== null) {
+          if (hasRotY) mixed3d = true;
+          hasRotX = true;
+          netRotX += deg;
+        }
+      } else if (fn === "rotatey" && args.length >= 1) {
+        const deg = svgParseAngleDeg(args[0]!);
+        if (deg !== null) {
+          if (hasRotX) mixed3d = true;
+          hasRotY = true;
+          netRotY += deg;
+        }
+      } else if (fn === "rotate3d" || fn === "perspective") {
+        mixed3d = true;
       }
+    }
+    if (!mixed3d) {
+      if (hasRotX && Math.abs(Math.cos((netRotX * Math.PI) / 180)) <= 1e-6) return true;
+      if (hasRotY && Math.abs(Math.cos((netRotY * Math.PI) / 180)) <= 1e-6) return true;
     }
   }
   const filter = cs.resolved("filter").trim();
@@ -470,13 +516,15 @@ function svgCollapsedByCss(cs: Style): boolean {
     if (/^(?:circle\(\s*(?:calc\(\s*)?(?:0(?:\.0+)?|\.0+)(?:px|%)?(?:\s*\))?\s*(?:at\b[^)]*)?\)|ellipse\(\s*(?:(?:calc\(\s*)?(?:0(?:\.0+)?|\.0+)(?:px|%)?(?:\s*\))?\s+[^\s)]+|[^\s)]+\s+(?:calc\(\s*)?(?:0(?:\.0+)?|\.0+)(?:px|%)?(?:\s*\))?)\s*(?:at\b[^)]*)?\)|polygon\(\s*\))$/i.test(clip)) {
       return true;
     }
-    const insetMatch = /^inset\(\s*([^)]+)\)$/i.exec(clip);
+    const insetMatch = /^inset\(\s*([\s\S]+)\)$/i.exec(clip);
     if (insetMatch) {
       const beforeRound = insetMatch[1]!.split(/\bround\b/i)[0]!.trim();
       const toks = svgSplitTopLevel(beforeRound, " ");
       if (toks.length >= 1 && toks.length <= 4) {
         const pct = (t: string): number | null => {
-          const pm = /^(?:calc\(\s*)?([+-]?(?:\d+\.?\d*|\.\d+)(?:e[+-]?\d+)?)%(?:\s*\))?$/i.exec(t.trim());
+          const s = t.trim();
+          if (/^(?:calc\(\s*)?0(?:\.0+)?(?:px)?(?:\s*\))?$/i.test(s)) return 0;
+          const pm = /^(?:calc\(\s*)?([+-]?(?:\d+\.?\d*|\.\d+)(?:e[+-]?\d+)?)%(?:\s*\))?$/i.exec(s);
           return pm ? Number.parseFloat(pm[1]!) : null;
         };
         const t = pct(toks[0]!);
@@ -574,9 +622,19 @@ function svgAuthor(src: Element[], clone: Element, dst: Element[], tracks: Set<s
     }
   }
   for (let i = 0; i < src.length; i++) {
+    if (!hasVisibleDescendant.has(src[i]!)) continue;
     const vis = (dst[i]!.attribs.visibility ?? "").trim().toLowerCase();
-    if ((vis === "hidden" || vis === "collapse") && hasVisibleDescendant.has(src[i]!)) {
+    if (vis === "hidden" || vis === "collapse") {
       delete dst[i]!.attribs.visibility;
+    }
+    const st = dst[i]!.attribs.style;
+    if (st && /\bvisibility\s*:/i.test(st)) {
+      const kept = st
+        .split(";")
+        .map((p) => p.trim())
+        .filter((p) => p.length > 0 && p.split(":")[0]!.trim().toLowerCase() !== "visibility");
+      if (kept.length) dst[i]!.attribs.style = kept.join("; ");
+      else delete dst[i]!.attribs.style;
     }
   }
 }
