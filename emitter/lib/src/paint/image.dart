@@ -1485,6 +1485,7 @@ extension _SvgSpritesAndTextPath on Emitter {
     final globalTargets = _svgRefTargets();
     var out = markup;
     var useClipSeq = 0;
+    final inlinedSvgTargets = <String, String>{};
     for (var pass = 0; pass < 4; pass++) {
       if (!_svgUseRe.hasMatch(out)) break;
       final localSymbols = <String, _SvgRefTarget>{};
@@ -1558,6 +1559,9 @@ extension _SvgSpritesAndTextPath on Emitter {
         final target = localSymbols[id] ?? globalTargets[id];
         if (target == null) return m[0]!;
         changed = true;
+        if (target.tag == 'svg' && localSymbols.containsKey(id)) {
+          inlinedSvgTargets.putIfAbsent(id, () => target.full);
+        }
 
         // Honor display/opacity/visibility hiding on BOTH the `<use>` instance and its target.
         if (isHiddenByAttrs(attrs, target.inner) || isHiddenByAttrs(target.attrs, target.inner)) {
@@ -1748,6 +1752,13 @@ extension _SvgSpritesAndTextPath on Emitter {
       }
 
       if (!changed) break;
+    }
+    // Strip now-unused inlined `<defs><svg id="...">...</svg></defs>` targets so
+    // `flutter_svg`'s `vector_graphics_compiler` never aborts on a viewBox-less nested `<svg>` inside `<defs>`.
+    for (final entry in inlinedSvgTargets.entries) {
+      if (!RegExp('''href\\s*=\\s*["']#${RegExp.escape(entry.key)}["']''', caseSensitive: false).hasMatch(out)) {
+        out = out.replaceFirst(entry.value, '');
+      }
     }
     return out;
   }
