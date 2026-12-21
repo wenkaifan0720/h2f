@@ -359,6 +359,7 @@ EmittedManifest collectManifest(
       if (components.shareFocusState) 'FocusState',
       if (components.shareFocusWithin) 'FocusWithin',
       if (components.shareKeyframeDriver) 'KeyframeDriver',
+      if (components.shareLocalHover) 'HoverRegion',
       if (components.shareUnfocus) 'unfocus',
     ]) {
       declare(paths.components, name, 'helper', context: name != 'unfocus');

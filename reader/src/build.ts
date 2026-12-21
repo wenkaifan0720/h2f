@@ -81,6 +81,7 @@ type Once = { page: any; messages: Messages; media: string[]; mediaRules: string
   /** every node of the read (a whole-page condition: the dark scheme), svgs with their inside transition */
   everything: () => ProbeOut;
   hasContainer: boolean;
+  containerThresholds: number[];
   containerSig: string };
 /** (step 4) a condition's truth: node outputs of what was built again, the elements whose style is taken (built), and
  *  those the condition reaches (affected: the text under them and their svgs are taken) */
@@ -462,6 +463,38 @@ function readOnce(site: Site, opts: ReadOpts, x: OnceOpts = {}, cache?: PageCach
     }
     return bits.join("|");
   };
+  const collectContainerThresholds = (): number[] => {
+    if (!author.hasContainer) return [];
+    const rootFs = rootState ? rootState.cs.fontSize() : 16;
+    const out = new Set<number>();
+    const re = /(\d+(?:\.\d+)?|\.\d+)\s*(px|em|rem|in|cm|mm|pt|pc|q)\b/gi;
+    for (const r of author.rules) {
+      if (!r.containers?.length) continue;
+      for (const cq of r.containers) {
+        let m: RegExpExecArray | null;
+        re.lastIndex = 0;
+        while ((m = re.exec(cq.raw))) {
+          const v = Number.parseFloat(m[1]!);
+          if (!Number.isFinite(v) || v <= 0) continue;
+          const u = m[2]!.toLowerCase();
+          const pxVal =
+            u === "px" ? v :
+            u === "em" || u === "rem" ? v * rootFs :
+            u === "in" ? v * 96 :
+            u === "cm" ? (v * 96) / 2.54 :
+            u === "mm" ? (v * 96) / 25.4 :
+            u === "pt" ? (v * 96) / 72 :
+            u === "pc" ? v * 16 :
+            (v * 96) / 101.6;
+          if (pxVal >= 1 && pxVal <= 2400) {
+            out.add(Math.floor(pxVal));
+            out.add(Math.ceil(pxVal));
+          }
+        }
+      }
+    }
+    return [...out].sort((a, b) => a - b);
+  };
   if (x.containerSigOnly) {
     const containerSig = computeContainerSig();
     setFaceMetrics(null);
@@ -471,7 +504,7 @@ function readOnce(site: Site, opts: ReadOpts, x: OnceOpts = {}, cache?: PageCach
       probe: () => ({ out: new Map(), built: new Set(), affected: new Set() }),
       plan: () => [], condOf: () => null, declaredOpeners: () => ({}), declaredClosers: () => [],
       everything: () => ({ out: new Map(), built: new Set(), affected: new Set() }),
-      hasContainer: !!author.hasContainer, containerSig,
+      hasContainer: !!author.hasContainer, containerThresholds: [], containerSig,
     };
   }
 
@@ -1009,7 +1042,7 @@ function readOnce(site: Site, opts: ReadOpts, x: OnceOpts = {}, cache?: PageCach
       if (pic) { attrs[picAttr] = pic.ref; natural = pic.natural; }
       else {
         msgs.add(where(el), id + ": " + picAttr + " not read as a picture: " + raw.slice(0, 120));
-        if (/^data:/i.test(raw.trim())) delete attrs[picAttr];
+        delete attrs[picAttr];
       }
     } else if (picAttr && attrs[picAttr]?.startsWith("picture:")) {
         natural = site.pics.named(attrs[picAttr]!.slice(8));
@@ -2257,11 +2290,12 @@ function readOnce(site: Site, opts: ReadOpts, x: OnceOpts = {}, cache?: PageCach
     return { out, built: every, affected: every };
   });
   const containerSig = computeContainerSig();
-  return { page, messages: msgs, media: [...sources, ...seen], mediaRules, wsKeys, probe, plan: (d: Set<string>) => withGlobals(() => plan(d)), condOf, declaredOpeners, declaredClosers, everything, faces: fonts.map((f) => ({ f, order: fontOrder.get(f) ?? null })), hasContainer: !!author.hasContainer, containerSig };
+  const containerThresholds = collectContainerThresholds();
+  return { page, messages: msgs, media: [...sources, ...seen], mediaRules, wsKeys, probe, plan: (d: Set<string>) => withGlobals(() => plan(d)), condOf, declaredOpeners, declaredClosers, everything, faces: fonts.map((f) => ({ f, order: fontOrder.get(f) ?? null })), hasContainer: !!author.hasContainer, containerThresholds, containerSig };
 }
 
 /** Discover integer viewport widths where any `@container` query flips truth value across [320, 1920]. */
-function containerWidthBounds(site: Site, opts: ReadOpts, media: string[], cache: PageCache): number[] {
+function containerWidthBounds(site: Site, opts: ReadOpts, media: string[], cache: PageCache, thresholds: number[] = []): number[] {
   const sigCache = new Map<number, string>();
   const sigAt = (w: number): string => {
     const hit = sigCache.get(w);
@@ -2270,20 +2304,44 @@ function containerWidthBounds(site: Site, opts: ReadOpts, media: string[], cache
     sigCache.set(w, s);
     return s;
   };
-  const seeds = [...new Set([320, 390, 480, 560, 640, 768, 900, 1024, 1200, 1280, 1440, 1680, 1920, opts.viewport.width, ...widthRanges(media, opts.viewport.width, [], [], opts.viewport.height).map((r) => r.min).filter((w) => w >= 320 && w <= 1920)])].sort((a, b) => a - b);
-  const bounds: number[] = [];
-  for (let i = 0; i + 1 < seeds.length; i++) {
-    let lo = seeds[i]!, hi = seeds[i + 1]!;
-    const sLo = sigAt(lo), sHi = sigAt(hi);
-    if (sLo === sHi) continue;
+  const extraSeeds: number[] = [];
+  for (const w of opts.widths ?? []) {
+    if (w >= 1 && w <= 2400) extraSeeds.push(Math.round(w));
+  }
+  for (const t of thresholds) {
+    for (const d of [-1, 0, 1]) {
+      const w = t + d;
+      if (w >= 1 && w <= 2400) extraSeeds.push(w);
+    }
+  }
+  const seeds = [
+    ...new Set([
+      320, 390, 480, 560, 640, 768, 900, 1024, 1200, 1280, 1440, 1680, 1920,
+      opts.viewport.width,
+      ...extraSeeds,
+      ...widthRanges(media, opts.viewport.width, opts.widths ?? [], [], opts.viewport.height).map((r) => r.min).filter((w) => w >= 1 && w <= 2400),
+    ]),
+  ].sort((a, b) => a - b);
+  const bounds = new Set<number>();
+  const findTransitions = (start: number, end: number, sStart: string, sEnd: string) => {
+    if (sStart === sEnd || end - start < 1) return;
+    let lo = start, hi = end;
     while (hi - lo > 1) {
       const mid = (lo + hi) >> 1;
-      if (sigAt(mid) === sLo) lo = mid;
+      if (sigAt(mid) === sStart) lo = mid;
       else hi = mid;
     }
-    bounds.push(hi);
+    bounds.add(hi);
+    const sCut = sigAt(hi);
+    if (sCut !== sEnd && hi < end) {
+      findTransitions(hi, end, sCut, sEnd);
+    }
+  };
+  for (let i = 0; i + 1 < seeds.length; i++) {
+    const a = seeds[i]!, b = seeds[i + 1]!;
+    findTransitions(a, b, sigAt(a), sigAt(b));
   }
-  return bounds;
+  return [...bounds].sort((a, b) => a - b);
 }
 
 /** page.json for one HTML page: the base width, then (M2) each media range the page's width queries make, read again at
@@ -2325,7 +2383,7 @@ export function readHtml(html: string, opts: ReadOpts): { page: any; messages: M
 function readPageWithCache(site: Site, cache: PageCache, opts: ReadOpts): { page: any; messages: Messages } {
   site.setBaseHref(cache.baseHref);
   const base0 = readOnce(site, opts, {}, cache);
-  const extraContainerBounds = opts.ranges !== false && base0.hasContainer ? containerWidthBounds(site, opts, base0.media, cache) : [];
+  const extraContainerBounds = opts.ranges !== false && base0.hasContainer ? containerWidthBounds(site, opts, base0.media, cache, base0.containerThresholds) : [];
   const list = opts.ranges === false ? [] : widthRanges(base0.media, opts.viewport.width, opts.widths ?? [390, 768, 1440], extraContainerBounds, opts.viewport.height);
   const others = list.filter((r) => !r.base);
   const reads = others.map((r) => ({ r, got: readOnce(site, { ...opts, viewport: { width: r.at, height: opts.viewport.height } }, { allText: true }, cache) }));

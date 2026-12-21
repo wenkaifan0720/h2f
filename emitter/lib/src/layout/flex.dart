@@ -4068,8 +4068,8 @@ extension _Flex on Emitter {
     'Padding', 'DecoratedBox', 'ClipRect', 'ClipRRect', 'ClipPath', 'Opacity', 'Semantics', 'ExcludeSemantics', //
     'KeyedSubtree', 'DefaultTextStyle', 'DefaultTextStyle.merge', 'ColoredBox', 'MouseRegion', 'Transform', //
     'Transform.translate', 'Transform.scale', 'Transform.rotate', 'FractionalTranslation', 'SnappedPicture', //
-    'StateOwner', 'StateToggle', 'HtmlLink', 'HtmlAnchorTarget', 'AnimatedScale', 'AnimatedOpacity', 'IntrinsicHeight', //
-    'LineBox', 'GestureDetector',
+    'StateOwner', 'StateToggle', 'HtmlLink', 'HtmlAnchorTarget', 'HtmlFormScope', 'HtmlFormField', //
+    'FocusableActionDetector', 'AnimatedScale', 'AnimatedOpacity', 'IntrinsicHeight', 'LineBox', 'GestureDetector',
   };
 
   static const _heightThrough = {
@@ -4077,7 +4077,7 @@ extension _Flex on Emitter {
     'KeyedSubtree', 'Transform', 'Transform.translate', 'Transform.scale', 'Transform.rotate', 'FractionalTranslation', //
     'ConstrainedBox', 'IntrinsicWidth', 'ShrinkWidth', 'Spill', 'DefaultTextStyle', 'DefaultTextStyle.merge', //
     'ColoredBox', 'MouseRegion', 'SnappedPicture', 'StateOwner', 'StateToggle', 'HtmlLink', 'HtmlAnchorTarget', //
-    'AnimatedScale', 'AnimatedOpacity', 'GestureDetector',
+    'HtmlFormScope', 'HtmlFormField', 'FocusableActionDetector', 'AnimatedScale', 'AnimatedOpacity', 'GestureDetector',
   };
   static const _contentTallWidgets = {
     'Text', 'Text.rich', 'RichText', 'InlineFlow', 'FlexLine', 'Row', 'Wrap', 'IntrinsicHeight', 'Tracks', 'LineBox', //

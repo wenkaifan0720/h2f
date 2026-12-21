@@ -490,8 +490,15 @@ Future<void> main(List<String> args) async {
         exitCode = 1;
         return;
       }
-      final stem = File(absHtml).uri.pathSegments.last.replaceAll(RegExp(r'\.html?$'), '');
+      final stem = File(absHtml).uri.pathSegments.last.replaceAll(RegExp(r'\.(?:html?|jsx|tsx|svg)$', caseSensitive: false), '');
       pageJsonPath = '$readOut/$stem/page.json';
+      if (!File(pageJsonPath).existsSync() && Directory(readOut).existsSync()) {
+        final found = [
+          for (final d in Directory(readOut).listSync().whereType<Directory>())
+            if (File('${d.path}/page.json').existsSync()) '${d.path}/page.json',
+        ];
+        if (found.length == 1) pageJsonPath = found.single;
+      }
     }
 
     final page = Page.read(pageJsonPath);

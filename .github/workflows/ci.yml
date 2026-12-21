@@ -54,6 +54,7 @@ jobs:
           test/polygon_math_test.dart
           test/visual_fidelity_fixes_test.dart
           test/audit_wave1_test.dart
+          test/audit_wave2_test.dart
 
   reader:
     runs-on: ubuntu-latest
@@ -94,6 +95,7 @@ jobs:
           test/states.test.ts
           test/xhtml.test.ts
           test/audit_wave1.test.ts
+          test/audit_wave2.test.ts
 
   resolver:
     runs-on: ubuntu-latest

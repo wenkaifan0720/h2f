@@ -197,6 +197,7 @@ Future<void> main(List<String> args) async {
       splitSections = false,
       webLinks = true,
       foldRepeats = true,
+      strict = false,
       verify = false;
   var layout = PackageLayout.flat;
   var tolerance = '0.5';
@@ -267,6 +268,8 @@ Future<void> main(List<String> args) async {
         htmlOnly = true;
       case '--no-web-links':
         webLinks = false;
+      case '--strict':
+        strict = true;
       // Advanced & legacy/compatibility aliases (accepted silently; omitted from public --help).
       case '--reader':
         reader = needVal();
@@ -498,18 +501,33 @@ Future<void> main(List<String> args) async {
       // Always restore the preview app's main.dart and pubspec.yaml.
       File('$out/example/lib/main.dart').writeAsStringSync(savedMain);
       File('$out/example/pubspec.yaml').writeAsStringSync(savedPubspec);
-      final t = File('$out/example/test/widget_test.dart');
-      if (t.existsSync()) t.deleteSync();
       if (r.exitCode != 0) {
         stderr.writeln('flutter create failed (exit ${r.exitCode}): ${r.stderr}');
         exitCode = r.exitCode;
         return;
       }
+      final t = File('$out/example/test/widget_test.dart');
+      if (t.existsSync()) t.deleteSync();
     }
     stdout.writeln(
       'package:${c.name} in $out: ${c.emitted.emitters.length} screens, ${c.fonts} font files, '
       '${c.pictures} pictures; read $read ms, written ${watch.elapsedMilliseconds - read} ms',
     );
+    final allGaps = <String, int>{};
+    for (final e in c.emitted.emitters) {
+      for (final g in e.stats.gaps.entries) {
+        allGaps[g.key] = (allGaps[g.key] ?? 0) + g.value;
+      }
+    }
+    if (allGaps.isNotEmpty) {
+      final sorted = allGaps.entries.toList()..sort((a, b) => b.value.compareTo(a.value));
+      final summary = sorted.take(12).map((e) => '${e.key} (${e.value})').join(', ');
+      final more = sorted.length > 12 ? ' (+${sorted.length - 12} more)' : '';
+      stderr.writeln('diagnostics: ${allGaps.length} lowering gap kind(s): $summary$more');
+      if (strict) {
+        exitCode = 2;
+      }
+    }
   } finally {
     if (tmp.existsSync()) tmp.deleteSync(recursive: true);
   }
@@ -565,9 +583,9 @@ Future<({List<_InputJob> jobs, List<String> extraCss})?> _discoverInputs(
         stderr.writeln('$input: outside --site-root $confineRoot');
         return null;
       }
-      // Preserve JSON-folder precedence: a folder holding page.json is a single pre-resolved page.
+      // Preserve JSON-folder precedence unless `--html-only` explicitly restricts discovery to HTML sources.
       final jsonFile = File('$dirReal${Platform.pathSeparator}page.json');
-      if (jsonFile.existsSync()) {
+      if (!htmlOnly && jsonFile.existsSync()) {
         final realJson = _canonicalPath(jsonFile.path);
         if (FileSystemEntity.typeSync(realJson, followLinks: false) != FileSystemEntityType.file ||
             !_isInsideDir(realJson, confineRoot)) {

@@ -325,6 +325,8 @@ extension _Filters on Emitter {
     'CssStates',
     'HtmlLink',
     'HtmlAnchorTarget',
+    'HtmlFormScope',
+    'HtmlFormField',
     'HtmlRequestScope',
     'RouteScope',
     'HtmlTextInput',

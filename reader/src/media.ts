@@ -317,8 +317,13 @@ function feature(f: string, env: Env, msgs?: Messages, at = ""): boolean {
   }
   if (name === "orientation") return v === (env.height >= env.width ? "portrait" : "landscape");
   if (/^(min-|max-)?(-webkit-)?(device-pixel-ratio|resolution)$/.test(name) || name === "-webkit-min-device-pixel-ratio" || name === "-webkit-max-device-pixel-ratio") {
-    const n = parseFloat(v);
-    return /min/.test(name) ? 1 >= n : /max/.test(name) ? 1 <= n : 1 === n;
+    const rm = /^([+-]?(?:\d+\.?\d*|\.\d+))\s*(dpi|dpcm|dppx|x)?$/i.exec(v);
+    if (!rm) return false;
+    let n = parseFloat(rm[1]!);
+    const u = (rm[2] ?? "").toLowerCase();
+    if (u === "dpi") n /= 96;
+    else if (u === "dpcm") n = (n * 2.54) / 96;
+    return /min/.test(name) ? 1 >= n - 1e-6 : /max/.test(name) ? 1 <= n + 1e-6 : Math.abs(1 - n) < 1e-6;
   }
   if (name === "color") return v ? 8 >= parseFloat(v) : true;
   if (name in FIXED) {
@@ -392,7 +397,7 @@ export function widthBounds(media: string[], envHeight = 844): number[] {
   for (const text of media) {
     const cleaned = stripComments(text).toLowerCase();
     scanParens(cleaned);
-    if (/(?:s|l|d)?(?:vw|vi|vmin|vmax)\b/i.test(cleaned)) {
+    if (/(?:s|l|d)?(?:vw|vi|vmin|vmax)\b|\borientation\b|\baspect-ratio\b/i.test(cleaned)) {
       vwQueries.add(cleaned);
     }
   }

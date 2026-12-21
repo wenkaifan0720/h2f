@@ -15,6 +15,7 @@ const sharedComponentHelperNames = {
   'FocusWithin',
   'FocusState',
   'KeyframeDriver',
+  'HoverRegion',
   'unfocus',
 };
 
@@ -22,7 +23,9 @@ const sharedComponentHelperNames = {
 /// comment/string-stripped Dart code so CSS-derived component names like
 /// `PromoHtmlLink` or `CustomHtmlTextInput` never false-match).
 final routeScopeGoRx = RegExp(r'(?<![.\w])RouteScope\.go\s*\(');
-final htmlRequestRuntimeRx = RegExp(r'(?<![.\w])(?:HtmlLink\s*\(|HtmlAnchorTarget\s*\(|HtmlRequestScope\.)');
+final htmlRequestRuntimeRx = RegExp(
+  r'(?<![.\w])(?:HtmlLink\s*\(|HtmlAnchorTarget\s*\(|HtmlFormScope\s*\(|HtmlFormField\s*\(|HtmlRequestScope\.)',
+);
 final htmlSelectCallRx = RegExp(r'(?<![.\w])HtmlSelect\s*\(');
 final htmlFormControlCallRx = RegExp(
   r'(?<![.\w])(?:HtmlTextInput|HtmlRangeInput|HtmlSelect|HtmlSelectValue|HtmlCheckbox|HtmlRadio|HtmlDatePickerIcon|HtmlDateField)\s*\(',
@@ -126,6 +129,9 @@ class SharedComponents {
   bool shareFocusWithin = false;
   bool shareFocusState = false;
   bool shareKeyframeDriver = false;
+  bool shareLocalHover = false;
+  bool shareLocalHoverNotifier = false;
+  bool shareLocalHoverCursor = false;
   bool shareUnfocus = false;
 
   /// Candidate declarations collected across screens before iterative bottom-up
@@ -239,7 +245,13 @@ class SharedComponents {
   static final _screenVarClassRx = RegExp(r'\b(?:[A-Z][A-Za-z0-9]*Tokens|[A-Z][A-Za-z0-9]*Colors|_Tokens|_Colors)\.');
 
   bool get isEmpty =>
-      !shareInteract && !shareFocusWithin && !shareFocusState && !shareKeyframeDriver && !shareUnfocus && _promoted.isEmpty;
+      !shareInteract &&
+      !shareFocusWithin &&
+      !shareFocusState &&
+      !shareKeyframeDriver &&
+      !shareLocalHover &&
+      !shareUnfocus &&
+      _promoted.isEmpty;
 
   /// Records a rendered widget declaration [decl] from [screenId] if it has no
   /// screen-local state/token dependencies (screen-local `styles.*` refs on
@@ -714,6 +726,8 @@ class SharedComponents {
       if (shareFocusWithin) _publicFocusWithinSource,
       if (shareFocusState) _publicFocusStateSource,
       if (shareKeyframeDriver) _publicKeyframeDriverSource,
+      if (shareLocalHover)
+        _publicLocalHoverSource(withNotifier: shareLocalHoverNotifier, withCursor: shareLocalHoverCursor),
       if (shareUnfocus) '/// Dismisses the active focus node.\nvoid unfocus() => FocusManager.instance.primaryFocus?.unfocus();',
       for (final p in _promoted) p.decl,
       for (final e in _privateSvgs.entries) "const ${e.value} = ${_rawLiteral(e.key)};",
@@ -1025,4 +1039,171 @@ class _KeyframeDriverState extends State<KeyframeDriver> with SingleTickerProvid
     );
   }
 }''';
+
+  static String _publicLocalHoverSource({required bool withNotifier, required bool withCursor}) {
+    final params = [
+      'super.key',
+      if (withNotifier) 'this.notifier',
+      'required this.onChanged',
+      if (withCursor) 'this.cursor = MouseCursor.defer',
+      'required this.child',
+    ].join(', ');
+    if (withNotifier) {
+      return [
+        '/// Tracks pointer hover state per device across rebuilds.',
+        'class HoverRegion extends StatefulWidget {',
+        '  const HoverRegion({$params});',
+        '',
+        '  final ValueNotifier<Object?>? notifier;',
+        '  final void Function(bool) onChanged;',
+        if (withCursor) '  final MouseCursor cursor;',
+        '  final Widget child;',
+        '',
+        '  static final _active = Expando<Set<Object>>();',
+        '  static final _pending = Expando<Set<void Function(PointerEvent)>>();',
+        '  static final _disposed = Expando<bool>();',
+        '',
+        '  static void cancel(ValueNotifier<Object?> notifier) {',
+        '    _disposed[notifier] = true;',
+        '    final routes = _pending[notifier];',
+        '    if (routes != null) {',
+        '      for (final r in routes.toList()) {',
+        '        WidgetsBinding.instance.pointerRouter.removeGlobalRoute(r);',
+        '      }',
+        '      routes.clear();',
+        '    }',
+        '    _active[notifier]?.clear();',
+        '  }',
+        '',
+        '  @override',
+        '  State<HoverRegion> createState() => _HoverRegionState();',
+        '}',
+        '',
+        'class _HoverRegionState extends State<HoverRegion> {',
+        '  final _devices = <int, (ValueNotifier<Object?>?, void Function(bool))>{};',
+        '  var _stateDisposed = false;',
+        '',
+        '  void _releaseDevice(int device) {',
+        '    final prev = _devices.remove(device);',
+        '    if (prev == null) return;',
+        '    final (notifier, onChanged) = prev;',
+        '    if (notifier != null) {',
+        '      if (HoverRegion._disposed[notifier] == true) return;',
+        '      final active = HoverRegion._active[notifier];',
+        '      active?.remove((this, device));',
+        '      if (active == null || active.isEmpty) onChanged(false);',
+        '      return;',
+        '    }',
+        '    if (_stateDisposed || !mounted) return;',
+        '    if (_devices.isEmpty) onChanged(false);',
+        '  }',
+        '',
+        '  @override',
+        '  void dispose() {',
+        '    _stateDisposed = true;',
+        '    final entries = _devices.entries.toList();',
+        '    _devices.clear();',
+        '    for (final entry in entries) {',
+        '      final device = entry.key;',
+        '      final (notifier, onChanged) = entry.value;',
+        '      if (notifier == null) continue;',
+        '      final token = (this, device);',
+        '      if (HoverRegion._disposed[notifier] == true) {',
+        '        HoverRegion._active[notifier]?.remove(token);',
+        '        continue;',
+        '      }',
+        '      final routes = HoverRegion._pending[notifier] ??= <void Function(PointerEvent)>{};',
+        '      late final void Function(PointerEvent) route;',
+        '      route = (event) {',
+        '        if (event.device != device) return;',
+        '        WidgetsBinding.instance.pointerRouter.removeGlobalRoute(route);',
+        '        routes.remove(route);',
+        '        Future<void>.microtask(() {',
+        '          if (HoverRegion._disposed[notifier] == true) return;',
+        '          final active = HoverRegion._active[notifier];',
+        '          active?.remove(token);',
+        '          if (active == null || active.isEmpty) onChanged(false);',
+        '        });',
+        '      };',
+        '      routes.add(route);',
+        '      WidgetsBinding.instance.pointerRouter.addGlobalRoute(route);',
+        '    }',
+        '    super.dispose();',
+        '  }',
+        '',
+        '  @override',
+        '  Widget build(BuildContext context) {',
+        '    return MouseRegion(',
+        if (withCursor) '      cursor: widget.cursor,',
+        '      opaque: false,',
+        '      onEnter: (event) {',
+        '        if (_stateDisposed || !mounted) return;',
+        '        final device = event.device;',
+        '        if (_devices.containsKey(device)) _releaseDevice(device);',
+        '        final notifier = widget.notifier;',
+        '        if (notifier != null) {',
+        '          if (HoverRegion._disposed[notifier] == true) return;',
+        '          final active = HoverRegion._active[notifier] ??= <Object>{};',
+        '          final wasEmpty = active.isEmpty;',
+        '          active.add((this, device));',
+        '          _devices[device] = (notifier, widget.onChanged);',
+        '          if (wasEmpty) widget.onChanged(true);',
+        '          return;',
+        '        }',
+        '        final wasEmpty = _devices.isEmpty;',
+        '        _devices[device] = (null, widget.onChanged);',
+        '        if (wasEmpty) widget.onChanged(true);',
+        '      },',
+        '      onExit: (event) => _releaseDevice(event.device),',
+        '      child: widget.child,',
+        '    );',
+        '  }',
+        '}',
+      ].join('\n');
+    }
+    return [
+      '/// Tracks pointer hover state per device.',
+      'class HoverRegion extends StatefulWidget {',
+      '  const HoverRegion({$params});',
+      '',
+      '  final void Function(bool) onChanged;',
+      if (withCursor) '  final MouseCursor cursor;',
+      '  final Widget child;',
+      '',
+      '  @override',
+      '  State<HoverRegion> createState() => _HoverRegionState();',
+      '}',
+      '',
+      'class _HoverRegionState extends State<HoverRegion> {',
+      '  final _devices = <int>{};',
+      '  var _disposed = false;',
+      '',
+      '  @override',
+      '  void dispose() {',
+      '    _disposed = true;',
+      '    _devices.clear();',
+      '    super.dispose();',
+      '  }',
+      '',
+      '  @override',
+      '  Widget build(BuildContext context) {',
+      '    return MouseRegion(',
+      if (withCursor) '      cursor: widget.cursor,',
+      '      opaque: false,',
+      '      onEnter: (event) {',
+      '        if (_disposed || !mounted) return;',
+      '        final wasEmpty = _devices.isEmpty;',
+      '        _devices.add(event.device);',
+      '        if (wasEmpty) widget.onChanged(true);',
+      '      },',
+      '      onExit: (event) {',
+      '        if (!_devices.remove(event.device) || _disposed || !mounted) return;',
+      '        if (_devices.isEmpty) widget.onChanged(false);',
+      '      },',
+      '      child: widget.child,',
+      '    );',
+      '  }',
+      '}',
+    ].join('\n');
+  }
 }

@@ -1932,11 +1932,14 @@ Lit nx(double v) => Lit(fmt(v));
 /// (`onTap: () {}`). Each control's is its own, so the uses of one widget
 /// take theirs as a parameter ([role] its name there).
 class Tap extends X {
-  const Tap(this.id, this.role, {this.args = '', this.type = 'VoidCallback?'});
+  const Tap(this.id, this.role, {this.args = '', this.type = 'VoidCallback?', this.explicit = false});
   final String id, role;
 
   /// What it is called with (`checked`), and the parameter's type.
   final String args, type;
+
+  /// True when the tap originated from an explicit authored JSX callback (e.g. `onClick={onSave}`).
+  final bool explicit;
   @override
   bool get k => false;
   @override

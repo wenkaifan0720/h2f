@@ -96,10 +96,25 @@ function svgMarkupInner(svg: Element, ctx: SvgCtx): string {
   });
   const inSymbol = new Set<Element>();
   const inDefs = new Set<Element>();
+  const useTargetIds = new Set<string>();
+  for (let i = 0; i < src.length; i++) {
+    const s = src[i]!;
+    if (s.name.toLowerCase() === "use") {
+      const href = (s.attribs.href ?? s.attribs["xlink:href"] ?? "").trim();
+      if (href.startsWith("#") && href.length > 1) useTargetIds.add(href.slice(1));
+    }
+  }
+  const inUseTarget = new Set<Element>();
   for (let i = 0; i < src.length; i++) {
     const s = src[i]!;
     const sTag = s.name.toLowerCase();
     if (sTag === "defs" || (s.parent && inDefs.has(s.parent as Element))) inDefs.add(s);
+    if (
+      (s.attribs.id && useTargetIds.has(s.attribs.id)) ||
+      (s.parent && inUseTarget.has(s.parent as Element))
+    ) {
+      inUseTarget.add(s);
+    }
     if (
       sTag === "symbol" ||
       (s !== svg && sTag === "svg" && inDefs.has(s)) ||
@@ -114,13 +129,13 @@ function svgMarkupInner(svg: Element, ctx: SvgCtx): string {
     const cs = ctx.cs(s);
     const tag = s.name.toLowerCase();
     const track = tracks[i]!;
-    const cur = track.has("color") ? "currentColor" : cs.resolved("color");
+    const useTemplate = inSymbol.has(s) || inDefs.has(s) || inUseTarget.has(s);
+    const cur = (track.has("color") || (useTemplate && !cs.winners.has("color"))) ? "currentColor" : cs.resolved("color");
     for (const [k, v] of Object.entries(d.attribs)) if (/currentcolor/i.test(v)) d.attribs[k] = v.replace(/currentcolor/gi, cur);
     if (tag === "use" && cur && cur !== "currentColor" && cur !== svgColor && !("color" in d.attribs)) {
       setAttr(d, "color", cur);
     }
     if (SVG_SHAPES.has(tag)) {
-      const symChild = inSymbol.has(s);
       for (const p of SVG_PAINT) {
         let v = cs.resolved(p);
         if (!v) continue;
@@ -134,8 +149,9 @@ function svgMarkupInner(svg: Element, ctx: SvgCtx): string {
         if (p === "stroke-dasharray" && v === "none") continue;
         if (p === "stroke-dashoffset" && v === "0px") continue;
         if ((p === "clip-rule" || p === "fill-rule") && v === "nonzero" && !(p in d.attribs)) continue;
-        // SVG 2 §5.6: shapes inside <symbol> inherit paint from <use>; do not freeze initial defaults.
-        if (symChild && !(p in d.attribs)) {
+        // SVG 2 §5.6: shapes inside <symbol>, <defs>, or <use>-referenced targets inherit
+        // paint from <use>; do not freeze initial defaults unless explicitly authored.
+        if (useTemplate && !(p in d.attribs) && !cs.winners.has(p)) {
           if (p === "fill" && v === "rgb(0, 0, 0)") continue;
           if (p === "stroke" && v === "none") continue;
           if (p === "stroke-width" && (v === "1px" || v === "1")) continue;
@@ -155,7 +171,7 @@ function svgMarkupInner(svg: Element, ctx: SvgCtx): string {
         }
         if (p === "stroke-width" || p === "stroke-dashoffset") v = v.replace(/px$/, "");
         if (p === "stroke-dasharray") v = v.replace(/px/g, "");
-        if ((p === "fill" || p === "stroke") && track.has(p)) v = "currentColor";
+        if ((p === "fill" || p === "stroke") && (track.has(p) || (useTemplate && /^currentcolor$/i.test((d.attribs[p] ?? "").trim())))) v = "currentColor";
         setAttr(d, p, v);
       }
       if (tag === "text" || tag === "tspan" || tag === "textpath") {
@@ -394,7 +410,7 @@ function resolveExternalUses(rootSvg: Element, ctx: SvgCtx) {
 // display (stop-color, stop-opacity on stops) on every element, geometry on the elements it belongs to.
 const SVG_INHERITED = ["fill", "fill-opacity", "fill-rule", "stroke", "stroke-width", "stroke-opacity", "stroke-dasharray",
   "stroke-dashoffset", "stroke-linecap", "stroke-linejoin", "stroke-miterlimit", "visibility"];
-const SVG_OWN = ["opacity", "display", "stop-color", "stop-opacity"];
+const SVG_OWN = ["opacity", "display", "stop-color", "stop-opacity", "clip-path"];
 export const SVG_GEOMETRY: Record<string, string[]> = { cx: ["circle", "ellipse"], cy: ["circle", "ellipse"], r: ["circle"], rx: ["ellipse", "rect"], ry: ["ellipse", "rect"],
   x: ["rect", "image", "svg", "foreignobject", "use"], y: ["rect", "image", "svg", "foreignobject", "use"],
   width: ["rect", "image", "foreignobject", "use"], height: ["rect", "image", "foreignobject", "use"] };
