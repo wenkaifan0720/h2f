@@ -8,7 +8,7 @@ import { coverageOf, fontInfo } from "./cmap.ts";
 import { fallbackClass, sysCoverage, systemFallback } from "./fallback.ts";
 import { authorSheets, inlineDecls, nonWs, uaSheets } from "./sheets.ts";
 import { candsFor, customProps, hintsOf, resolveVars, varSource, subst, physical, setRegistered, winners, type Cand, type ContainerCtx, type WinnerOut } from "./cascade.ts";
-import { containerQueriesMatch, estimateBox, type BoxEst } from "./container.ts";
+import { containerQueriesMatch, estimateBox, resolveContainerUnits, type BoxEst } from "./container.ts";
 import { clearFontPending, fontPending } from "./registered.ts";
 import { compileList, disabledEl as isEffectivelyDisabled, menuSelect, selectSize, setForce, type Compiled, type Force } from "./selectors.ts";
 import type { Rule } from "./sheets.ts";
@@ -305,6 +305,7 @@ function readOnce(site: Site, opts: ReadOpts, x: OnceOpts = {}, cache?: PageCach
   // the cascade, parents first
   let states = new Map<Element, ElState>();
   let boxMemo = new Map<Element, BoxEst>();
+  const boxInFlight = new Set<Element>();
   let rootState: ElState | null = null;
   let pseudoMemo = new Map<Element, Map<string, WinnerOut | null>>();
   // (step 4) a probe's cascade: an element it does not reach keeps the base's state; one whose matched rules are the
@@ -334,18 +335,27 @@ function readOnce(site: Site, opts: ReadOpts, x: OnceOpts = {}, cache?: PageCach
       const b = baseBoxMemo.get(el);
       if (b) return b;
     }
-    const dp = displayParent(el);
-    let pBox = dp ? boxOf(dp) : null;
-    // Do not mutate a cached base BoxEst's gridChildW map when computing a dirty child.
-    if (pBox && baseBoxMemo && dp && pBox === baseBoxMemo.get(dp)) {
-      pBox = { contentW: pBox.contentW, contentH: pBox.contentH, containers: pBox.containers };
+    if (boxInFlight.has(el)) {
+      const dp = displayParent(el);
+      return dp ? boxOf(dp) : { contentW: opts.viewport.width, contentH: opts.viewport.height, containers: [], cbW: opts.viewport.width, cbH: opts.viewport.height };
     }
-    const pCs = dp ? stateOf(dp).cs : null;
-    const st = stateOf(el);
-    const rootFs = rootState ? rootState.cs.fontSize() : (st.cs.fontSize() || 16);
-    const b = estimateBox(el, st.cs, dp, pBox, pCs, (sib) => stateOf(sib).cs, rootFs, opts.viewport.width, opts.viewport.height);
-    boxMemo.set(el, b);
-    return b;
+    boxInFlight.add(el);
+    try {
+      const dp = displayParent(el);
+      let pBox = dp ? boxOf(dp) : null;
+      // Do not mutate a cached base BoxEst's gridChildW map when computing a dirty child.
+      if (pBox && baseBoxMemo && dp && pBox === baseBoxMemo.get(dp)) {
+        pBox = { contentW: pBox.contentW, contentH: pBox.contentH, containers: pBox.containers, cbW: pBox.cbW, cbH: pBox.cbH };
+      }
+      const pCs = dp ? stateOf(dp).cs : null;
+      const st = stateOf(el);
+      const rootFs = rootState ? rootState.cs.fontSize() : (st.cs.fontSize() || 16);
+      const b = estimateBox(el, st.cs, dp, pBox, pCs, (sib) => stateOf(sib).cs, rootFs, opts.viewport.width, opts.viewport.height);
+      boxMemo.set(el, b);
+      return b;
+    } finally {
+      boxInFlight.delete(el);
+    }
   };
   const containerCtxFor = (el: Element | null): ContainerCtx | undefined => {
     if (!author.hasContainer || !el) return undefined;
@@ -409,8 +419,8 @@ function readOnce(site: Site, opts: ReadOpts, x: OnceOpts = {}, cache?: PageCach
     const dp = parent ? displayParent(el) : null;
     const flexParent = !!dp && /^(inline-)?(flex|grid)$/.test(stateOf(dp).cs.get("display"));
     const containerSize = () => {
-      const c = dp ? boxOf(dp).containers.at(-1) : undefined;
-      return c ? { w: c.inlineSize, h: c.blockSize ?? opts.viewport.height } : null;
+      const stack = dp ? boxOf(dp).containers : [];
+      return stack.length ? resolveContainerUnits(stack, opts.viewport.width, opts.viewport.height) : null;
     };
     const { customs, w } = styled(cands, ps ? ps.customs : null, { parent: ps ? ps.cs : null, root: rootState ? rootState.cs : null, isRoot: el === docEl, pseudo: null, tag: tagOf(el), menuSelect: menuSelect(el), flexParent, containerSize, note: (m) => msgs.add(at, m) });
     const st: ElState = { cands, customs, w, cs: w.cs };
@@ -2236,7 +2246,7 @@ function containerWidthBounds(site: Site, opts: ReadOpts, media: string[], cache
     sigCache.set(w, s);
     return s;
   };
-  const seeds = [...new Set([320, 390, 480, 560, 640, 768, 900, 1024, 1200, 1280, 1440, 1680, 1920, opts.viewport.width, ...widthRanges(media, opts.viewport.width, []).map((r) => r.min).filter((w) => w >= 320 && w <= 1920)])].sort((a, b) => a - b);
+  const seeds = [...new Set([320, 390, 480, 560, 640, 768, 900, 1024, 1200, 1280, 1440, 1680, 1920, opts.viewport.width, ...widthRanges(media, opts.viewport.width, [], [], opts.viewport.height).map((r) => r.min).filter((w) => w >= 320 && w <= 1920)])].sort((a, b) => a - b);
   const bounds: number[] = [];
   for (let i = 0; i + 1 < seeds.length; i++) {
     let lo = seeds[i]!, hi = seeds[i + 1]!;
@@ -2292,7 +2302,7 @@ function readPageWithCache(site: Site, cache: PageCache, opts: ReadOpts): { page
   site.setBaseHref(cache.baseHref);
   const base0 = readOnce(site, opts, {}, cache);
   const extraContainerBounds = opts.ranges !== false && base0.hasContainer ? containerWidthBounds(site, opts, base0.media, cache) : [];
-  const list = opts.ranges === false ? [] : widthRanges(base0.media, opts.viewport.width, opts.widths ?? [390, 768, 1440], extraContainerBounds);
+  const list = opts.ranges === false ? [] : widthRanges(base0.media, opts.viewport.width, opts.widths ?? [390, 768, 1440], extraContainerBounds, opts.viewport.height);
   const others = list.filter((r) => !r.base);
   const reads = others.map((r) => ({ r, got: readOnce(site, { ...opts, viewport: { width: r.at, height: opts.viewport.height } }, { allText: true }, cache) }));
   // a whitespace run another range keeps (between children that are blocks here and inline there) is in the base tree

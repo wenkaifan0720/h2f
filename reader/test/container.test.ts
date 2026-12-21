@@ -148,4 +148,43 @@ describe("CSS Containment Level 3: @container size queries", () => {
       expect(findByClass(wide.root, cls).style.display).toBe("none");
     }
   });
+
+  test("resolves Round 22 grid/flex/abs/axis container sizing and @container/@media arithmetic crossings", () => {
+    const html = `<!doctype html><html><head><style>
+      body{margin:0;}
+      .qcalc, .qmax, .minf, .mvw, .mvh { display: block; }
+      @container (width < calc(20rem + 140px)) { .qcalc { display: none; } }
+      @container (width < max(24rem, 400px)) { .qmax { display: none; } }
+      @media (width < clamp(none, 410px, 600px)) { .minf { display: none; } }
+      @media (width < calc(50vw + 200px)) { .mvw { display: none; } }
+      @media (width < calc(50vh - 20px)) { .mvh { display: none; } }
+    </style></head><body>
+      <div style="display:grid;grid-template-columns:1fr auto"><div style="container-type:inline-size"><div class="g-auto" style="opacity:clamp(0, (250px - 100cqw) / 10px, 1)">A</div></div><div style="width:64px"></div></div>
+      <div style="display:grid;grid-template-columns:minmax(0,1fr) max-content"><div style="container-type:inline-size"><div class="g-res" style="opacity:clamp(0, (240px - 100cqw) / 10px, 1)">B</div></div><div style="width:64px"></div></div>
+      <div style="display:grid;grid-template-columns:repeat(auto-fit,minmax(140px,1fr))"><div style="container-type:inline-size"><div class="g-fit" style="opacity:clamp(0, (240px - 100cqw) / 10px, 1)">C</div></div></div>
+      <div style="display:grid;grid-template-columns:minmax(90px,240px) 1fr"><div style="container-type:inline-size"><div class="g-fixed" style="opacity:clamp(0, (140px - 100cqw) / 10px, 1)">D</div></div></div>
+      <div style="display:grid;grid-template-columns:1fr minmax(280px,1fr)"><div style="container-type:inline-size"><div class="g-min" style="opacity:clamp(0, (100cqw - 145px) / 10px, 1)">E</div></div></div>
+      <div style="display:grid;grid-template-columns:0.5fr"><div style="container-type:inline-size"><div class="g-frac" style="opacity:clamp(0, (100cqw - 255px) / 10px, 1)">F</div></div></div>
+      <div style="display:flex;width:390px"><div style="container-type:inline-size;flex:1"><div class="f-auto" style="opacity:clamp(0, (100cqw - 260px) / 10px, 1)">G</div></div><div style="display:flex"><div style="width:175px"></div></div></div>
+      <div style="display:flex;width:390px"><div style="container-type:inline-size;width:250px"><div class="f-automin" style="opacity:clamp(0, (100cqw - 200px) / 10px, 1)">H</div></div><div style="width:210px"><div style="width:205px"></div></div></div>
+      <div style="display:flex;width:390px"><div style="container-type:inline-size;flex:1"><div class="f-content" style="opacity:clamp(0, (100cqw - 245px) / 10px, 1)">I</div></div><div style="flex:0 0 auto"><div style="width:180px"></div></div></div>
+      <div style="position:relative;width:360px"><div style="container-type:inline-size;position:absolute;right:0px"><div class="abs-auto" style="opacity:clamp(0, (100cqw - 200px) / 10px, 1)">J</div></div></div>
+      <div style="height:200px"><div style="container-type:inline-size;width:180px;height:120px"><div class="h-only" style="opacity:clamp(0, (240px - 100cqh) / 10px, 1)">K</div></div></div>
+      <div style="container-type:inline-size"><div class="qcalc">Q1</div><div class="qmax">Q2</div></div>
+      <div class="minf">M1</div><div class="mvw">M2</div><div class="mvh">M3</div>
+    </body></html>`;
+    const { page } = runHtml(html, 390, true);
+    for (const cls of ["g-auto", "g-res", "g-fit", "g-fixed", "g-min", "g-frac", "f-auto", "f-automin", "f-content", "abs-auto", "h-only"]) {
+      expect(findByClass(page.root, cls).style.opacity).toBe("0");
+    }
+    expect(findByClass(page.root, "qcalc").style.display).toBe("none");
+    expect(findByClass(page.root, "qmax").style.display).toBe("none");
+    expect(findByClass(page.root, "minf").style.display).toBe("none");
+    expect(findByClass(page.root, "mvw").style.display).toBe("none");
+    expect(findByClass(page.root, "mvh").style.display).toBe("none");
+    // Verify exact responsive range boundaries at height=900: 400 (50vw+200), 430 (50vh-20 @ 900), 410 (clamp(none,410px,600px)).
+    expect((findByClass(page.root, "mvw").ranges as { min: number }[]).some((r) => r.min === 400)).toBe(true);
+    expect((findByClass(page.root, "mvh").ranges as { min: number }[]).some((r) => r.min === 430)).toBe(true);
+    expect((findByClass(page.root, "minf").ranges as { min: number }[]).some((r) => r.min === 410)).toBe(true);
+  });
 });

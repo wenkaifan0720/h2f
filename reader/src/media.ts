@@ -85,10 +85,10 @@ function parseMediaLeaf(tok: string, env: { width: number; height: number }): Me
   if (u === "pt") return { v: (n * 96) / 72, dim: 1 };
   if (u === "pc") return { v: n * 16, dim: 1 };
   if (u === "q") return { v: (n * 96) / 101.6, dim: 1 };
-  if (!Number.isFinite(env.width) || !Number.isFinite(env.height)) return null;
   const base = u.replace(/^[sld]/, "");
-  if (base === "vw" || base === "vi") return { v: (n * env.width) / 100, dim: 1 };
-  if (base === "vh" || base === "vb") return { v: (n * env.height) / 100, dim: 1 };
+  if (base === "vw" || base === "vi") return Number.isFinite(env.width) ? { v: (n * env.width) / 100, dim: 1 } : null;
+  if (base === "vh" || base === "vb") return Number.isFinite(env.height) ? { v: (n * env.height) / 100, dim: 1 } : null;
+  if (!Number.isFinite(env.width) || !Number.isFinite(env.height)) return null;
   if (base === "vmin") return { v: (n * Math.min(env.width, env.height)) / 100, dim: 1 };
   if (base === "vmax") return { v: (n * Math.max(env.width, env.height)) / 100, dim: 1 };
   return null;
@@ -139,27 +139,44 @@ function evalMediaExpr(raw: string, env: { width: number; height: number }): Med
     return left;
   };
   const parseMathFn = (fn: "calc" | "min" | "max" | "clamp" | "abs"): MediaCalcVal | null => {
-    const args: MediaCalcVal[] = [];
+    const args: (MediaCalcVal | { none: true })[] = [];
     while (true) {
-      const arg = parseExpr();
-      if (!arg) return null;
-      args.push(arg);
+      skipWs();
+      if (fn === "clamp" && (args.length === 0 || args.length === 2) && /^none(?![a-z0-9_-])/i.test(s.slice(pos))) {
+        pos += 4;
+        args.push({ none: true });
+      } else {
+        const arg = parseExpr();
+        if (!arg) return null;
+        args.push(arg);
+      }
       skipWs();
       if (s[pos] === ",") { pos++; continue; }
       if (s[pos] === ")") { pos++; break; }
       return null;
     }
-    if (fn === "calc") return args.length === 1 ? args[0]! : null;
-    if (fn === "abs") return args.length === 1 ? { v: Math.abs(args[0]!.v), dim: args[0]!.dim } : null;
-    if (fn === "clamp" && args.length !== 3) return null;
-    if (!args.length) return null;
-    const commonDim: 0 | 1 = args.some((a) => a.dim === 1) ? 1 : 0;
-    for (const a of args) {
+    if (fn === "calc") return args.length === 1 && !("none" in args[0]!) ? args[0]! : null;
+    if (fn === "abs") return args.length === 1 && !("none" in args[0]!) ? { v: Math.abs(args[0]!.v), dim: args[0]!.dim } : null;
+    if (fn === "clamp") {
+      if (args.length !== 3 || "none" in args[1]!) return null;
+      const present = args.filter((a): a is MediaCalcVal => !("none" in a));
+      const commonDim: 0 | 1 = present.some((a) => a.dim === 1) ? 1 : 0;
+      for (const a of present) {
+        if (a.dim !== commonDim && !(a.dim === 0 && Math.abs(a.v) <= 1e-12)) return null;
+      }
+      const lo = "none" in args[0]! ? -Infinity : args[0]!.v;
+      const mid = args[1]!.v;
+      const hi = "none" in args[2]! ? Infinity : args[2]!.v;
+      return { v: Math.max(lo, Math.min(mid, hi)), dim: commonDim };
+    }
+    if (!args.length || args.some((a) => "none" in a)) return null;
+    const vals = args as MediaCalcVal[];
+    const commonDim: 0 | 1 = vals.some((a) => a.dim === 1) ? 1 : 0;
+    for (const a of vals) {
       if (a.dim !== commonDim && !(a.dim === 0 && Math.abs(a.v) <= 1e-12)) return null;
     }
-    if (fn === "min") return { v: Math.min(...args.map((a) => a.v)), dim: commonDim };
-    if (fn === "max") return { v: Math.max(...args.map((a) => a.v)), dim: commonDim };
-    return { v: Math.max(args[0]!.v, Math.min(args[1]!.v, args[2]!.v)), dim: commonDim };
+    if (fn === "min") return { v: Math.min(...vals.map((a) => a.v)), dim: commonDim };
+    return { v: Math.max(...vals.map((a) => a.v)), dim: commonDim };
   };
   const parseUnary = (): MediaCalcVal | null => {
     skipWs();
@@ -316,7 +333,7 @@ function feature(f: string, env: Env, msgs?: Messages, at = ""): boolean {
  *  max-width or range-syntax width bound an integer boundary b (the predicate changes between b-1 and b); em and rem
  *  count 16px. Each range is resolved at the first of the widths inside it, else at its lower bound (upper for the first). */
 export type WidthRange = { min: number; max: number | null; at: number; base: boolean };
-export function widthBounds(media: string[]): number[] {
+export function widthBounds(media: string[], envHeight = 844): number[] {
   const bounds = new Set<number>();
   const addBound = (v: number | null, op: "min" | "max" | RangeOp, widthOnRight: boolean) => {
     if (v === null || !Number.isFinite(v)) return;
@@ -329,17 +346,18 @@ export function widthBounds(media: string[]): number[] {
       bounds.add(op === ">=" || op === "<" ? Math.ceil(v) : Math.floor(v) + 1);
     }
   };
+  const evalEnv = { width: NaN, height: envHeight };
   const addStaticSubBounds = (expr: string, op: "min" | "max" | RangeOp, widthOnRight: boolean) => {
-    const direct = px(expr);
+    const direct = px(expr, evalEnv);
     if (direct !== null) {
       addBound(direct, op, widthOnRight);
       return;
     }
-    // Viewport-dependent bounds (e.g. `clamp(400px, 70vw, 600px)`): seed static numeric sub-bounds so range discovery visits them.
+    // Viewport-width-dependent bounds (e.g. `clamp(400px, 70vw, 600px)`): seed static numeric sub-bounds.
     const re = /\b(\d+(?:\.\d+)?|\.\d+)(px|em|rem|in|cm|mm|pt|pc|q)\b/gi;
     let m: RegExpExecArray | null;
     while ((m = re.exec(expr))) {
-      const v = px(m[0]!);
+      const v = px(m[0]!, evalEnv);
       if (v !== null) addBound(v, op, widthOnRight);
     }
   };
@@ -370,12 +388,48 @@ export function widthBounds(media: string[]): number[] {
       }
     }
   };
-  for (const text of media) scanParens(stripComments(text).toLowerCase());
+  const vwQueries = new Set<string>();
+  for (const text of media) {
+    const cleaned = stripComments(text).toLowerCase();
+    scanParens(cleaned);
+    if (/(?:s|l|d)?(?:vw|vi|vmin|vmax)\b/i.test(cleaned)) {
+      vwQueries.add(cleaned);
+    }
+  }
+  if (vwQueries.size > 0) {
+    // Exact integer crossing discovery for viewport-width-dependent queries (e.g. `width < calc(50vw + 200px)` -> 400).
+    const samples: number[] = [];
+    for (let w = 1; w <= 2000; w += 4) samples.push(w);
+    for (const b of bounds) {
+      if (b > 1 && b <= 2000) samples.push(b - 1, b);
+    }
+    const sortedSamples = [...new Set(samples)].sort((a, b) => a - b);
+    for (const q of vwQueries) {
+      const evalAt = (w: number) => mediaMatches(q, { width: w, height: envHeight });
+      let prevW = sortedSamples[0]!;
+      let prevVal = evalAt(prevW);
+      for (let i = 1; i < sortedSamples.length; i++) {
+        const curW = sortedSamples[i]!;
+        const curVal = evalAt(curW);
+        if (curVal !== prevVal) {
+          let lo = prevW, hi = curW;
+          while (hi - lo > 1) {
+            const mid = (lo + hi) >> 1;
+            if (evalAt(mid) === prevVal) lo = mid;
+            else hi = mid;
+          }
+          bounds.add(hi);
+        }
+        prevW = curW;
+        prevVal = curVal;
+      }
+    }
+  }
   return [...bounds].filter((b) => b > 0).sort((a, b) => a - b);
 }
-export function widthRanges(media: string[], base: number, widths: number[], extraBounds: number[] = []): WidthRange[] {
+export function widthRanges(media: string[], base: number, widths: number[], extraBounds: number[] = [], envHeight = 844): WidthRange[] {
   const list: WidthRange[] = [];
-  const allBounds = [...new Set([...widthBounds(media), ...extraBounds])].filter((b) => b > 0).sort((a, b) => a - b);
+  const allBounds = [...new Set([...widthBounds(media, envHeight), ...extraBounds])].filter((b) => b > 0).sort((a, b) => a - b);
   let lo = 0;
   for (const b of allBounds) {
     if (b <= lo) continue;

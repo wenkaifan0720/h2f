@@ -592,5 +592,175 @@ void main() {
       expect(dart, contains('Expanded('));
       expect(dart, contains("'Morning Run'"));
     });
+
+    test('negative viewBox origin avoids -- unary token and overflow="visible" slice expands', () {
+      final dart = _emit(
+        _el(
+          'body',
+          id: 'e0',
+          style: const {'display': 'flex', 'flex-direction': 'column'},
+          kids: [
+            _el(
+              'svg',
+              id: 'neg',
+              style: const {'display': 'block', 'width': '50%', 'height': '24px', 'overflow': 'visible'},
+              svg: '<svg width="50%" height="24" viewBox="-12 -12 24 24" overflow="visible" preserveAspectRatio="none" xmlns="http://www.w3.org/2000/svg">'
+                  '<rect x="4" y="-4" width="10" height="12" fill="red"/></svg>',
+            ),
+            _el(
+              'svg',
+              id: 'slice',
+              style: const {'display': 'block', 'width': '100%', 'height': '24px', 'overflow': 'visible'},
+              svg: '<svg width="100%" height="24" viewBox="0 0 24 24" overflow="visible" preserveAspectRatio="xMidYMid slice" xmlns="http://www.w3.org/2000/svg">'
+                  '<rect x="4" y="7" width="10" height="12" fill="red"/></svg>',
+            ),
+          ],
+        ),
+      );
+      expect(dart, isNot(contains('--12')));
+      expect(dart, contains('12 * sx'));
+      expect(dart, contains('clipBehavior: .none'));
+      expect(dart, contains('exMinY'));
+    });
+
+    test('CSS height/max-height override and nested SVG height="100%" do not expand auto-height columns', () {
+      final dart = _emit(
+        _el(
+          'body',
+          id: 'e0',
+          style: const {'display': 'flex', 'flex-direction': 'column'},
+          kids: [
+            _el(
+              'div',
+              id: 'wrapFixed',
+              style: const {'display': 'flex', 'flex-direction': 'column'},
+              kids: [
+                _el(
+                  'svg',
+                  id: 's1',
+                  style: const {'display': 'block', 'width': '24px', 'height': '24px'},
+                  svg: '<svg width="24" height="100%" viewBox="0 0 24 24" xmlns="http://www.w3.org/2000/svg">'
+                      '<rect x="3" y="5" width="10" height="12" fill="none"/></svg>',
+                ),
+                _el('div', id: 'sp1', style: const {'display': 'block', 'height': '20px'}),
+              ],
+            ),
+            _el(
+              'div',
+              id: 'wrapNest',
+              style: const {'display': 'flex', 'flex-direction': 'column'},
+              kids: [
+                _el(
+                  'svg',
+                  id: 's2',
+                  style: const {'display': 'block', 'width': '24px'},
+                  svg: '<svg width="24" height="24" viewBox="0 0 24 24" xmlns="http://www.w3.org/2000/svg">'
+                      '<svg width="24" height="100%" viewBox="0 0 24 24"><rect x="3" y="5" width="10" height="12" fill="none"/></svg></svg>',
+                ),
+                _el('div', id: 'sp2', style: const {'display': 'block', 'height': '20px'}),
+              ],
+            ),
+            _el(
+              'svg',
+              id: 'sMax',
+              style: const {'display': 'block', 'width': '24px', 'height': '100%', 'max-height': '160px'},
+              svg: '<svg width="24" height="100%" viewBox="0 0 24 24" xmlns="http://www.w3.org/2000/svg">'
+                  '<rect x="32" y="5" width="10" height="12" fill="red"/></svg>',
+            ),
+            _el(
+              'svg',
+              id: 'blue',
+              style: const {'display': 'block', 'width': '24px', 'height': '24px'},
+              svg: '<svg width="24" height="24" viewBox="0 0 24 24" xmlns="http://www.w3.org/2000/svg">'
+                  '<rect x="3" y="5" width="10" height="12" fill="blue"/></svg>',
+            ),
+          ],
+        ),
+        options: const Options(states: false),
+      );
+      expect(dart, isNot(contains('Expanded(')));
+    });
+
+    test('SibCenter and SibPaddedParent with sibling shrink height="100%" items without viewport fallback', () {
+      final centerDart = _emit(
+        _el(
+          'body',
+          id: 'e0',
+          style: const {'display': 'block'},
+          kids: [
+            _el(
+              'div',
+              id: 'sb',
+              style: const {'display': 'flex', 'flex-direction': 'column'},
+              kids: [
+                _el(
+                  'div',
+                  id: 'c1',
+                  style: const {'display': 'flex', 'flex-direction': 'column', 'justify-content': 'center', 'height': '100%'},
+                  kids: [
+                    _el(
+                      'svg',
+                      id: 's1',
+                      style: const {'display': 'block', 'width': '24px', 'height': '100%'},
+                      svg: '<svg width="24" height="100%" viewBox="0 0 24 24" xmlns="http://www.w3.org/2000/svg">'
+                          '<rect x="32" y="5" width="10" height="12" fill="red"/></svg>',
+                    ),
+                    _el('span', id: 't1', style: const {'display': 'block'}, kids: [{'text': 'Today'}]),
+                  ],
+                ),
+              ],
+            ),
+          ],
+        ),
+        options: const Options(states: false),
+      );
+      expect(centerDart, contains('Expanded('));
+      expect(centerDart, isNot(contains('constraints.minHeight > 0 ? constraints.minHeight : context.h')));
+
+      final paddedDart = _emit(
+        _el(
+          'body',
+          id: 'e0',
+          style: const {'display': 'block'},
+          kids: [
+            _el(
+              'div',
+              id: 'sb',
+              style: const {'display': 'flex', 'flex-direction': 'column'},
+              kids: [
+                _el(
+                  'div',
+                  id: 'pad',
+                  style: const {
+                    'display': 'flex',
+                    'flex-direction': 'column',
+                    'height': '100%',
+                    'padding-top': '20px',
+                    'padding-bottom': '20px',
+                    'padding-left': '20px',
+                    'padding-right': '20px',
+                  },
+                  kids: [
+                    _el(
+                      'svg',
+                      id: 's1',
+                      style: const {'display': 'block', 'width': '24px', 'height': '100%'},
+                      svg: '<svg width="24" height="100%" viewBox="0 0 24 24" xmlns="http://www.w3.org/2000/svg">'
+                          '<rect x="32" y="5" width="10" height="12" fill="red"/></svg>',
+                    ),
+                    _el('span', id: 't1', style: const {'display': 'block'}, kids: [{'text': 'Today'}]),
+                  ],
+                ),
+                _el('span', id: 't2', style: const {'display': 'block'}, kids: [{'text': 'Morning Run'}]),
+              ],
+            ),
+          ],
+        ),
+        options: const Options(states: false),
+      );
+      expect(paddedDart, contains('Expanded('));
+      expect(paddedDart, contains("'Today'"));
+      expect(paddedDart, contains("'Morning Run'"));
+    });
   });
 }

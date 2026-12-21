@@ -1458,15 +1458,12 @@ extension _Flow on Emitter {
         !hasAutoBottom &&
         !canOverflowCol &&
         !canOverflowUnstretchedRow &&
-        justify == 'MainAxisAlignment.start' &&
         kids.length >= 2) {
       final candidates = <Node>[];
       for (final k in kids) {
         if (k is Node &&
             !k.hasRepeat &&
-            _isFullHeightShareSvg(k) &&
-            (_num(k['flex-shrink']) ?? 1) > 0 &&
-            ((parseLen(k['min-height'])?.isAuto ?? true) || (parseLen(k['min-height'])?.isZero ?? false))) {
+            _isShrinkableFullHeightItem(k)) {
           candidates.add(k);
         }
       }
@@ -1488,29 +1485,53 @@ extension _Flow on Emitter {
           }
         }
         if (otherOk && otherH <= mathViewportHeight - 48.0) {
-          shrinkFullSvgNodes.addAll(candidates);
+          var candMinH = 0.0;
+          var candOk = true;
+          for (final c in candidates) {
+            if (c.tag == 'svg') continue;
+            final mh = _estShrinkableContainerMinHeight(c);
+            if (mh == null) {
+              candOk = false;
+              break;
+            }
+            candMinH += mh + _pxOf(c, 'margin-top') + _pxOf(c, 'margin-bottom');
+          }
+          if (candOk && otherH + candMinH <= mathViewportHeight - 48.0) {
+            shrinkFullSvgNodes.addAll(candidates);
+          }
         }
       }
     }
+    final autoChildren = shrinkFullSvgNodes.isNotEmpty && !(tightH && boundedH) ? <X>[] : null;
     for (var i = 0; i < kids.length; i++) {
       final k = kids[i];
       if (explicitGap && i > 0) {
+        final X? gapWidget;
         if (hasCompensatedNegMargin) {
           final g = netGaps[i - 1];
-          if (g > 0.01) children.add(Call('SizedBox', named: {'height': nx(g)}));
+          gapWidget = g > 0.01 ? Call('SizedBox', named: {'height': nx(g)}) : null;
         } else {
-          children.add(Call('SizedBox', named: {'height': gapX ?? nx(gap)}));
+          gapWidget = Call('SizedBox', named: {'height': gapX ?? nx(gap)});
+        }
+        if (gapWidget != null) {
+          children.add(gapWidget);
+          autoChildren?.add(gapWidget);
         }
       }
       if (k is Run) {
-        children.add(_text(n, [k]));
+        final tx = _text(n, [k]);
+        children.add(tx);
+        autoChildren?.add(tx);
         continue;
       }
       final kn = k as Node;
       final grow = _num(kn['flex-grow']) ?? 0;
       final autoTop = !options.referenceOnly && safeFlexH && !hasActiveGrow && !noFreeSpaceGrow && kn['margin-top'] == 'auto';
       final autoBottom = !options.referenceOnly && safeFlexH && !hasActiveGrow && !noFreeSpaceGrow && kn['margin-bottom'] == 'auto';
-      if (autoTop) children.add(Call('Spacer'));
+      if (autoTop) {
+        children.add(Call('Spacer'));
+        autoChildren?.add(Call('Spacer'));
+      }
       final mt = (autoTop || (noFreeSpaceGrow && kn['margin-top'] == 'auto') || (hasCompensatedNegMargin && i > 0))
           ? 0.0
           : _pxOf(kn, 'margin-top');
@@ -1571,6 +1592,7 @@ extension _Flow on Emitter {
       } else {
         item = stretch ? _plainChild(kn, mt, mb, tightH: growsTightH) : _fitChild(kn, top: mt, bottom: mb);
       }
+      final baseItem = item;
       if (growsTightH) {
         final f = colGrowFlex[kn] ?? grow.round();
         final overflowChild = overflowGrowNodes.contains(kn)
@@ -1589,7 +1611,11 @@ extension _Flow on Emitter {
         item = Call('Expanded', named: {'child': item});
       }
       children.add(_wrapSlotLoop(kn, item));
-      if (autoBottom) children.add(Call('Spacer'));
+      autoChildren?.add(_wrapSlotLoop(kn, growsTightH ? item : baseItem));
+      if (autoBottom) {
+        children.add(Call('Spacer'));
+        autoChildren?.add(Call('Spacer'));
+      }
     }
     final singleMatchesH = !options.referenceOnly &&
         tightH &&
@@ -1640,21 +1666,38 @@ extension _Flow on Emitter {
       },
     );
     if (shrinkFullSvgNodes.isNotEmpty && !(tightH && boundedH)) {
+      final autoCol = Call(
+        'Column',
+        named: {
+          'mainAxisSize': (aligned || shrinkWrapH || canMinHJustify || canOverflowCol || canOverflowUnstretchedRow || inUnstretchedRowFlex)
+              ? const Lit('MainAxisSize.min')
+              : null,
+          'mainAxisAlignment': (justify == 'MainAxisAlignment.start' || aligned || canOverflowCol) ? null : Lit(justify),
+          'crossAxisAlignment': Lit(promoteColStretch ? 'CrossAxisAlignment.stretch' : align),
+          'verticalDirection': reverse ? const Lit('VerticalDirection.up') : null,
+          'spacing': explicitGap ? null : (gapX ?? (gap == 0 ? null : nx(gap))),
+          'children': ListX(autoChildren!, flexOrder: _flexOrderFor(n, autoChildren.length)),
+        },
+      );
+      final boundedBox = Call(
+        'SizedBox',
+        named: {
+          'height': const Lit(
+            'constraints.maxHeight.isFinite ? constraints.maxHeight : constraints.minHeight',
+            k: false,
+          ),
+          'child': col,
+        },
+        ctorConst: false,
+      );
       col = Call(
         'LayoutBuilder',
         named: {
           'builder': Fn(
             'context, constraints',
-            Call(
-              'SizedBox',
-              named: {
-                'height': const Lit(
-                  'constraints.maxHeight.isFinite ? constraints.maxHeight : (constraints.minHeight > 0 ? constraints.minHeight : MediaQuery.sizeOf(context).height)',
-                  k: false,
-                ),
-                'child': col,
-              },
-              ctorConst: false,
+            Lit(
+              '(constraints.maxHeight.isFinite || constraints.minHeight > 0) ? ${boundedBox.render(false)} : ${autoCol.render(false)}',
+              k: false,
             ),
           ),
         },
@@ -1683,10 +1726,50 @@ extension _Flow on Emitter {
     return col;
   }
 
-  static final _fullHeightSvgAttrRx = RegExp(r'''<svg\b[^>]*\sheight\s*=\s*["']\s*100%\s*["']''', caseSensitive: false);
+  bool _isShrinkableFullHeightItem(Node k) {
+    if (!_isFullHeightShare(k)) return false;
+    if ((parseLen(k['max-height'])?.keyword ?? 'none') != 'none') return false;
+    if ((_num(k['flex-shrink']) ?? 1) <= 0) return false;
+    final mh = parseLen(k['min-height']);
+    if (mh != null && !mh.isAuto && !mh.isZero) return false;
+    if (k.tag == 'svg') return true;
+    final d = _display(k);
+    if (!const {'flex', 'block', 'flow-root'}.contains(d)) return false;
+    if (_scrollsOn(k, 'y')) return false;
+    if (k['aspect-ratio'] != null && k['aspect-ratio'] != 'auto') return false;
+    return true;
+  }
 
-  bool _isFullHeightShareSvg(Node k) =>
-      k.tag == 'svg' && (_isFullHeightShare(k) || (k.svg != null && _fullHeightSvgAttrRx.hasMatch(k.svg!)));
+  double? _estShrinkableContainerMinHeight(Node k, {int depth = 0}) {
+    if (depth > 6) return null;
+    final frameV = (_padding(k) + _border(k)).v;
+    final d = _display(k);
+    final kids = [
+      for (final c in _inFlow(k))
+        if (c is Node || (c as Run).text.trim().isNotEmpty) c,
+    ];
+    if (kids.isEmpty) return frameV;
+    final isCol = d == 'block' || d == 'flow-root' || (d == 'flex' && _columnFlex(k));
+    final g = isCol && d == 'flex' ? _gap(k['row-gap']) : 0.0;
+    var total = frameV + (isCol ? g * (kids.length - 1) : 0.0);
+    for (final c in kids) {
+      double ch;
+      if (c is Run) {
+        ch = _lineHeightPx(k.text ?? _inheritedText(k));
+      } else {
+        final cn = c as Node;
+        if (cn.tag == 'svg' && _isShrinkableFullHeightItem(cn)) {
+          ch = 0.0;
+        } else {
+          final eh = _estColumnItemHeight(cn, depth: depth + 1);
+          if (eh == null) return null;
+          ch = eh + _pxOf(cn, 'margin-top') + _pxOf(cn, 'margin-bottom');
+        }
+      }
+      total = isCol ? total + ch : math.max(total, frameV + ch);
+    }
+    return total;
+  }
 
   static const _columnAligns = {'CrossAxisAlignment.start', 'CrossAxisAlignment.center', 'CrossAxisAlignment.end'};
 

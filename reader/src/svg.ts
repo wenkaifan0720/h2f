@@ -9,7 +9,7 @@ import { serializeOuter } from "parse5";
 import { adapter } from "parse5-htmlparser2-tree-adapter";
 import { parseHtml, parseXhtml } from "./parse.ts";
 import { viewport, type Style } from "./computed";
-import { estimateBox, type BoxEst } from "./container.ts";
+import { estimateBox, resolveContainerUnits, type BoxEst } from "./container.ts";
 
 export const SVG_NS = "http://www.w3.org/2000/svg";
 const PROBE = "rgb(1, 2, 3)";
@@ -70,8 +70,7 @@ function svgResolveContainerSize(svg: Element, ctx: SvgCtx): SvgContainerSize | 
     prevCs = pcs;
     prevBox = box;
   }
-  const active = prevBox?.containers.at(-1);
-  return { w: active?.inlineSize ?? vp.width, h: active?.blockSize ?? vp.height };
+  return resolveContainerUnits(prevBox?.containers ?? [], vp.width, vp.height);
 }
 
 export function svgMarkup(svg: Element, ctx: SvgCtx): string {
@@ -640,30 +639,50 @@ function svgEvalCalc(raw: string, mode: "angle" | "px" | "svgLen" | "scalar", re
     return left;
   };
   const parseMathFn = (fn: "calc" | "min" | "max" | "clamp" | "abs"): SvgCalcVal | null => {
-    const args: SvgCalcVal[] = [];
+    const args: (SvgCalcVal | { none: true })[] = [];
     while (true) {
-      const arg = parseExpr();
-      if (!arg) return null;
-      args.push(arg);
+      skipWs();
+      if (fn === "clamp" && (args.length === 0 || args.length === 2) && /^none(?![a-z0-9_-])/i.test(s.slice(pos))) {
+        pos += 4;
+        args.push({ none: true });
+      } else {
+        const arg = parseExpr();
+        if (!arg) return null;
+        args.push(arg);
+      }
       skipWs();
       if (s[pos] === ",") { pos++; continue; }
       if (s[pos] === ")") { pos++; break; }
       return null;
     }
-    if (fn === "calc") return args.length === 1 ? args[0]! : null;
-    if (fn === "abs") return args.length === 1 ? { v: Math.abs(args[0]!.v), dims: args[0]!.dims } : null;
-    if (fn === "clamp" && args.length !== 3) return null;
-    if (args.length < 1) return null;
-    let commonDims = args[0]!.dims;
-    for (const a of args) {
+    if (fn === "calc") return args.length === 1 && !("none" in args[0]!) ? args[0]! : null;
+    if (fn === "abs") return args.length === 1 && !("none" in args[0]!) ? { v: Math.abs(args[0]!.v), dims: args[0]!.dims } : null;
+    if (fn === "clamp") {
+      if (args.length !== 3 || "none" in args[1]!) return null;
+      const present = args.filter((a): a is SvgCalcVal => !("none" in a));
+      let commonDims = present[0]!.dims;
+      for (const a of present) {
+        if (a.dims.size > 0) { commonDims = a.dims; break; }
+      }
+      for (const a of present) {
+        if (!svgDimsEqual(a.dims, commonDims) && !(a.dims.size === 0 && Math.abs(a.v) <= 1e-12)) return null;
+      }
+      const lo = "none" in args[0]! ? -Infinity : args[0]!.v;
+      const mid = args[1]!.v;
+      const hi = "none" in args[2]! ? Infinity : args[2]!.v;
+      return { v: Math.max(lo, Math.min(mid, hi)), dims: commonDims };
+    }
+    if (args.length < 1 || args.some((a) => "none" in a)) return null;
+    const vals = args as SvgCalcVal[];
+    let commonDims = vals[0]!.dims;
+    for (const a of vals) {
       if (a.dims.size > 0) { commonDims = a.dims; break; }
     }
-    for (const a of args) {
+    for (const a of vals) {
       if (!svgDimsEqual(a.dims, commonDims) && !(a.dims.size === 0 && Math.abs(a.v) <= 1e-12)) return null;
     }
-    if (fn === "min") return { v: Math.min(...args.map((a) => a.v)), dims: commonDims };
-    if (fn === "max") return { v: Math.max(...args.map((a) => a.v)), dims: commonDims };
-    return { v: Math.max(args[0]!.v, Math.min(args[1]!.v, args[2]!.v)), dims: commonDims };
+    if (fn === "min") return { v: Math.min(...vals.map((a) => a.v)), dims: commonDims };
+    return { v: Math.max(...vals.map((a) => a.v)), dims: commonDims };
   };
   const parseUnary = (): SvgCalcVal | null => {
     skipWs();

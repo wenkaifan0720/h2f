@@ -355,12 +355,22 @@ export class Style {
   private evalCalc(t: Tok & { t: "fn" }, emBase: number, pctBase?: number): number | null {
     const name = t.name.toLowerCase();
     if (name !== "calc") {
-      const args = splitComma(t.args).map((a) => this.evalExpr(parts(a), emBase, pctBase));
+      const rawArgs = splitComma(t.args);
+      if (name === "clamp" && rawArgs.length === 3) {
+        const isNone = (ts: Tok[]) => ts.length === 1 && ts[0]!.t === "ident" && (ts[0] as any).v.toLowerCase() === "none";
+        const a0 = parts(rawArgs[0]!), a1 = parts(rawArgs[1]!), a2 = parts(rawArgs[2]!);
+        const mid = this.evalExpr(a1, emBase, pctBase);
+        if (mid === null) return null;
+        const lo = isNone(a0) ? -Infinity : this.evalExpr(a0, emBase, pctBase);
+        const hi = isNone(a2) ? Infinity : this.evalExpr(a2, emBase, pctBase);
+        if (lo === null || hi === null) return null;
+        return Math.max(lo, Math.min(mid, hi));
+      }
+      const args = rawArgs.map((a) => this.evalExpr(parts(a), emBase, pctBase));
       if (args.some((a) => a === null)) return null;
       const n = args as number[];
       if (name === "min") return Math.min(...n);
       if (name === "max") return Math.max(...n);
-      if (name === "clamp" && n.length === 3) return Math.max(n[0]!, Math.min(n[1]!, n[2]!));
       return null;
     }
     return this.evalExpr(parts(t.args), emBase, pctBase);
@@ -436,7 +446,21 @@ export class Style {
   private evalDimCalc(t: Tok & { t: "fn" }, emBase: number, pctBase?: number): { v: number; dim: 0 | 1 } | null {
     const name = t.name.toLowerCase();
     if (name !== "calc") {
-      const args = splitComma(t.args).map((a) => this.evalDimExpr(parts(a), emBase, pctBase));
+      const rawArgs = splitComma(t.args);
+      if (name === "clamp" && rawArgs.length === 3) {
+        const isNone = (ts: Tok[]) => ts.length === 1 && ts[0]!.t === "ident" && (ts[0] as any).v.toLowerCase() === "none";
+        const a0 = parts(rawArgs[0]!), a1 = parts(rawArgs[1]!), a2 = parts(rawArgs[2]!);
+        const mid = this.evalDimExpr(a1, emBase, pctBase);
+        if (!mid) return null;
+        const lo = isNone(a0) ? null : this.evalDimExpr(a0, emBase, pctBase);
+        const hi = isNone(a2) ? null : this.evalDimExpr(a2, emBase, pctBase);
+        if ((!isNone(a0) && !lo) || (!isNone(a2) && !hi)) return null;
+        const present = [lo, mid, hi].filter((x): x is { v: number; dim: 0 | 1 } => x !== null);
+        const dim: 0 | 1 = present.some((a) => a.dim === 1) ? 1 : 0;
+        if (present.some((a) => a.dim !== dim && !(a.dim === 0 && Math.abs(a.v) <= 1e-12))) return null;
+        return { v: Math.max(lo ? lo.v : -Infinity, Math.min(mid.v, hi ? hi.v : Infinity)), dim };
+      }
+      const args = rawArgs.map((a) => this.evalDimExpr(parts(a), emBase, pctBase));
       if (args.length === 0 || args.some((a) => a === null)) return null;
       const items = args as { v: number; dim: 0 | 1 }[];
       const dim = items[0]!.dim;
@@ -445,7 +469,6 @@ export class Style {
       if (name === "abs" && ns.length === 1) return { v: Math.abs(ns[0]!), dim };
       if (name === "min") return { v: Math.min(...ns), dim };
       if (name === "max") return { v: Math.max(...ns), dim };
-      if (name === "clamp" && ns.length === 3) return { v: Math.max(ns[0]!, Math.min(ns[1]!, ns[2]!)), dim };
       return null;
     }
     return this.evalDimExpr(parts(t.args), emBase, pctBase);

@@ -3109,9 +3109,6 @@ extension _ResponsiveSvg on Emitter {
     final inner = markup.substring(openMatch.end, closeIdx);
     final bounds = _svgContentBounds(inner);
     if (bounds == null) return null;
-    final outOfVb = bounds.$1 < vx - 0.5 || bounds.$2 < vy - 0.5 || bounds.$3 > vx + vw + 0.5 || bounds.$4 > vy + vh + 0.5;
-    if (!outOfVb) return null;
-
     final openAttrs = _parseXmlAttrs(open.substring(4, open.length - 1));
     final par = (openAttrs['preserveAspectRatio'] ?? openAttrs['preserveaspectratio'] ?? 'xMidYMid meet').trim();
     final isParNone = par.toLowerCase() == 'none';
@@ -3125,14 +3122,18 @@ extension _ResponsiveSvg on Emitter {
         (srcNode?['overflow']?.trim().toLowerCase() == 'visible') ||
         (srcNode?['overflow-x']?.trim().toLowerCase() == 'visible') ||
         (srcNode?['overflow-y']?.trim().toLowerCase() == 'visible');
+    final outOfVb = bounds.$1 < vx - 0.5 || bounds.$2 < vy - 0.5 || bounds.$3 > vx + vw + 0.5 || bounds.$4 > vy + vh + 0.5;
+    if (!outOfVb && !(overflowVisible && isSlice)) return null;
 
     final dims = _svgDims(markup);
-    final cssW = srcNode == null ? null : px(srcNode['width']);
-    final cssH = srcNode == null ? null : px(srcNode['height']);
-    final wAttrRaw = openAttrs['width']?.trim() ?? srcNode?['width']?.trim();
-    final hAttrRaw = openAttrs['height']?.trim() ?? srcNode?['height']?.trim();
-    final wIsPct = wAttrRaw != null && wAttrRaw.endsWith('%');
-    final hIsPct = hAttrRaw != null && hAttrRaw.endsWith('%');
+    final cssWStr = srcNode?['width']?.trim();
+    final cssHStr = srcNode?['height']?.trim();
+    final cssW = cssWStr == null ? null : px(cssWStr);
+    final cssH = cssHStr == null ? null : px(cssHStr);
+    final wAttrRaw = (cssWStr != null && cssWStr.isNotEmpty) ? cssWStr : openAttrs['width']?.trim();
+    final hAttrRaw = (cssHStr != null && cssHStr.isNotEmpty) ? cssHStr : openAttrs['height']?.trim();
+    final wIsPct = cssW == null && wAttrRaw != null && wAttrRaw.endsWith('%');
+    final hIsPct = cssH == null && hAttrRaw != null && hAttrRaw.endsWith('%');
     final staticW = cssW != null && cssW > 0 ? cssW : dims.$1;
     final staticH = cssH != null && cssH > 0 ? cssH : dims.$2;
 
@@ -3236,23 +3237,42 @@ extension _ResponsiveSvg on Emitter {
       final hFactor = hIsPct ? ((double.tryParse(hAttrRaw.substring(0, hAttrRaw.length - 1).trim()) ?? 100.0) / 100.0) : null;
       // When the parent constraint is finite (`FlexCell(crossSizeFraction:)` or `FractionallySizedBox`),
       // it already applied the percentage share; only apply `wFactor`/`hFactor` on the unbounded fallback.
+      // When an SVG with percentage height sits inside an indefinite auto-height container, CSS resolves `%` to `auto`.
+      bool hasDefiniteHeightParent = true;
+      if (hFactor != null && srcNode != null) {
+        for (var p = srcNode.parent; p != null && !identical(p, page.root); p = p.parent) {
+          if (p.name == 'Body' || p.name == 'Head' || p.name == 'Dock' || p.name == 'Layer') break;
+          final ph = _bb(p, 'height', horizontal: false);
+          if (ph != null && ph.isFixed) break;
+          final pmh = _bb(p, 'min-height', horizontal: false);
+          if (pmh != null && pmh.isFixed && pmh.px > 0) break;
+          if (_isFullHeightShare(p)) continue;
+          if ((_num(p['flex-grow']) ?? 0) > 0 && p.parent != null && _columnFlex(p.parent!)) continue;
+          hasDefiniteHeightParent = false;
+          break;
+        }
+      }
       final wExpr = wFactor != null
           ? '(box.maxWidth.isFinite && box.maxWidth > 0 ? box.maxWidth : MediaQuery.sizeOf(context).width${wFactor == 1.0 ? '' : ' * ${_fmtSvgNum(wFactor)}'})'
           : (staticW != null && staticW > 0 ? _fmtSvgNum(staticW) : _fmtSvgNum(vw));
       final hExpr = hFactor != null
-          ? '(box.maxHeight.isFinite && box.maxHeight > 0 ? box.maxHeight : MediaQuery.sizeOf(context).height${hFactor == 1.0 ? '' : ' * ${_fmtSvgNum(hFactor)}'})'
+          ? '(box.maxHeight.isFinite && box.maxHeight > 0 ? box.maxHeight : ${hasDefiniteHeightParent ? 'MediaQuery.sizeOf(context).height${hFactor == 1.0 ? '' : ' * ${_fmtSvgNum(hFactor)}'}' : _fmtSvgNum(staticH != null && staticH > 0 ? staticH : vh)})'
           : (staticH != null && staticH > 0 ? _fmtSvgNum(staticH) : _fmtSvgNum(vh));
       final escKept = _escapeDartTemplateLiteral(keptAttrs);
       final escDefs = _escapeDartTemplateLiteral(defsPart);
       final escBody = _escapeDartTemplateLiteral(bodyPart);
+      String negOriginTerm(double origin, String scaleVar) {
+        if (origin == 0) return '';
+        return origin < 0 ? ' + ${_fmtSvgNum(-origin)} * $scaleVar' : ' - ${_fmtSvgNum(origin)} * $scaleVar';
+      }
       if (overflowVisible) {
         final scaleSetup = isParNone
             ? 'final sx = w / ${_fmtSvgNum(vw)}; final sy = h / ${_fmtSvgNum(vh)}; '
-              'final tx = -${_fmtSvgNum(vx)} * sx; final ty = -${_fmtSvgNum(vy)} * sy; '
+              'final tx = ${_fmtSvgNum(-vx)} * sx; final ty = ${_fmtSvgNum(-vy)} * sy; '
             : 'final sx = (w / ${_fmtSvgNum(vw)}) ${isSlice ? '>' : '<'} (h / ${_fmtSvgNum(vh)}) ? (w / ${_fmtSvgNum(vw)}) : (h / ${_fmtSvgNum(vh)}); '
               'final sy = sx; '
-              'final tx = (w - ${_fmtSvgNum(vw)} * sx) * ${_fmtSvgNum(ax)} - ${_fmtSvgNum(vx)} * sx; '
-              'final ty = (h - ${_fmtSvgNum(vh)} * sy) * ${_fmtSvgNum(ay)} - ${_fmtSvgNum(vy)} * sy; ';
+              'final tx = (w - ${_fmtSvgNum(vw)} * sx) * ${_fmtSvgNum(ax)}${negOriginTerm(vx, 'sx')}; '
+              'final ty = (h - ${_fmtSvgNum(vh)} * sy) * ${_fmtSvgNum(ay)}${negOriginTerm(vy, 'sy')}; ';
         final scaleAttr = isParNone ? r'scale(${sx.toStringAsFixed(6)}, ${sy.toStringAsFixed(6)})' : r'scale(${sx.toStringAsFixed(6)})';
         final tpl =
             "'<svg$escKept width=\"\${exW.toStringAsFixed(2)}\" height=\"\${exH.toStringAsFixed(2)}\" viewBox=\"\${exMinX.toStringAsFixed(2)} \${exMinY.toStringAsFixed(2)} \${exW.toStringAsFixed(2)} \${exH.toStringAsFixed(2)}\">$escDefs<g transform=\"translate(\${tx.toStringAsFixed(3)}, \${ty.toStringAsFixed(3)}) $scaleAttr\">$escBody</g></svg>'";
@@ -3332,8 +3352,8 @@ extension _ResponsiveSvg on Emitter {
       final bodyCode =
           '((double w, double h) { '
           'final s = (w / ${_fmtSvgNum(vw)}) < (h / ${_fmtSvgNum(vh)}) ? (w / ${_fmtSvgNum(vw)}) : (h / ${_fmtSvgNum(vh)}); '
-          'final tx = (w - ${_fmtSvgNum(vw)} * s) * ${_fmtSvgNum(ax)} - ${_fmtSvgNum(vx)} * s; '
-          'final ty = (h - ${_fmtSvgNum(vh)} * s) * ${_fmtSvgNum(ay)} - ${_fmtSvgNum(vy)} * s; '
+          'final tx = (w - ${_fmtSvgNum(vw)} * s) * ${_fmtSvgNum(ax)}${negOriginTerm(vx, 's')}; '
+          'final ty = (h - ${_fmtSvgNum(vh)} * s) * ${_fmtSvgNum(ay)}${negOriginTerm(vy, 's')}; '
           'return ${svgCall.render(false)}; '
           '})($wExpr, $hExpr)';
       return (
