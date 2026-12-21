@@ -452,11 +452,8 @@ function svgCollapsedByCss(cs: Style): boolean {
   if (tf && tf.toLowerCase() !== "none") {
     const fnRe = /\b([a-z][a-z0-9]*)\s*\(/gi;
     let m: RegExpExecArray | null;
-    let netRotX = 0;
-    let netRotY = 0;
-    let hasRotX = false;
-    let hasRotY = false;
-    let mixed3d = false;
+    let runAxis: "x" | "y" | null = null;
+    let runSum = 0;
     while ((m = fnRe.exec(tf)) !== null) {
       const fn = m[1]!.toLowerCase();
       const open = m.index + m[0].length - 1;
@@ -473,9 +470,13 @@ function svgCollapsedByCss(cs: Style): boolean {
       const args = commaArgs.length > 1 ? commaArgs : svgSplitTopLevel(inner, " ");
       if (fn === "scale" || fn === "scalex" || fn === "scaley" || fn === "scalez" || fn === "scale3d") {
         if (args.some((a) => { const n = svgParseScalar(a); return n !== null && Math.abs(n) <= 1e-6; })) return true;
+        runAxis = null;
+        runSum = 0;
       } else if (fn === "matrix" && args.length >= 4) {
         const vals = args.slice(0, 4).map(svgParseScalar);
         if (vals.every((v): v is number => v !== null) && Math.abs(vals[0]! * vals[3]! - vals[1]! * vals[2]!) <= 1e-6) return true;
+        runAxis = null;
+        runSum = 0;
       } else if (fn === "matrix3d" && args.length >= 16) {
         const vals = args.slice(0, 16).map(svgParseScalar);
         if (vals.every((v): v is number => v !== null)) {
@@ -485,28 +486,34 @@ function svgCollapsedByCss(cs: Style): boolean {
             vals[2]! * (vals[4]! * vals[9]! - vals[5]! * vals[8]!);
           if (Math.abs(det3) <= 1e-6) return true;
         }
-        mixed3d = true;
+        runAxis = null;
+        runSum = 0;
       } else if (fn === "rotatex" && args.length >= 1) {
         const deg = svgParseAngleDeg(args[0]!);
         if (deg !== null) {
-          if (hasRotY) mixed3d = true;
-          hasRotX = true;
-          netRotX += deg;
+          if (Math.abs(Math.cos((deg * Math.PI) / 180)) <= 1e-6) return true;
+          if (runAxis === "x") runSum += deg;
+          else { runAxis = "x"; runSum = deg; }
+          if (Math.abs(Math.cos((runSum * Math.PI) / 180)) <= 1e-6) return true;
+        } else {
+          runAxis = null;
+          runSum = 0;
         }
       } else if (fn === "rotatey" && args.length >= 1) {
         const deg = svgParseAngleDeg(args[0]!);
         if (deg !== null) {
-          if (hasRotX) mixed3d = true;
-          hasRotY = true;
-          netRotY += deg;
+          if (Math.abs(Math.cos((deg * Math.PI) / 180)) <= 1e-6) return true;
+          if (runAxis === "y") runSum += deg;
+          else { runAxis = "y"; runSum = deg; }
+          if (Math.abs(Math.cos((runSum * Math.PI) / 180)) <= 1e-6) return true;
+        } else {
+          runAxis = null;
+          runSum = 0;
         }
-      } else if (fn === "rotate3d" || fn === "perspective") {
-        mixed3d = true;
+      } else {
+        runAxis = null;
+        runSum = 0;
       }
-    }
-    if (!mixed3d) {
-      if (hasRotX && Math.abs(Math.cos((netRotX * Math.PI) / 180)) <= 1e-6) return true;
-      if (hasRotY && Math.abs(Math.cos((netRotY * Math.PI) / 180)) <= 1e-6) return true;
     }
   }
   const filter = cs.resolved("filter").trim();

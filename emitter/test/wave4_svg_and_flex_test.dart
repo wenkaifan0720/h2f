@@ -3166,5 +3166,74 @@ void main() {
         if (tmp.existsSync()) tmp.deleteSync(recursive: true);
       }
     });
+
+    test('resolves <use> in outer viewBox user units, preserves direct nested <svg>, enforces per-node visibility, and forwards target paint', () {
+      final tmp = Directory.systemTemp.createTempSync('h2f_svg_r14_');
+      try {
+        final root = _el(
+          'div',
+          id: 'root',
+          style: const {'display': 'block', 'width': '390px', 'height': '600px'},
+          kids: [
+            _el(
+              'svg',
+              id: 'vbSmallPct',
+              style: const {'display': 'block', 'width': '180px', 'height': '180px'},
+              svg:
+                  '<svg xmlns="http://www.w3.org/2000/svg" width="180" height="180" viewBox="0 0 45 45"><defs><svg id="gem1" viewBox="0 0 45 45"><rect x="15" y="15" width="25" height="25" fill="red"/></svg></defs><use href="#gem1" width="100%" height="100%"/></svg>',
+            ),
+            _el(
+              'svg',
+              id: 'directHidden',
+              style: const {'display': 'block', 'width': '45px', 'height': '45px'},
+              svg:
+                  '<svg xmlns="http://www.w3.org/2000/svg" width="45" height="45"><svg id="gem2" viewBox="0 0 45 45"><rect width="25" height="25" fill="red"/></svg><use href="#gem2" display="none"/></svg>',
+            ),
+            _el(
+              'svg',
+              id: 'visTgtOverride',
+              style: const {'display': 'block', 'width': '45px', 'height': '45px'},
+              svg:
+                  '<svg xmlns="http://www.w3.org/2000/svg" width="45" height="45"><defs><svg id="gem3" viewBox="0 0 45 45" visibility="visible"><rect width="25" height="25" fill="red"/></svg></defs><use href="#gem3" visibility="hidden"/></svg>',
+            ),
+            _el(
+              'svg',
+              id: 'visMixedStyle',
+              style: const {'display': 'block', 'width': '45px', 'height': '45px'},
+              svg:
+                  '<svg xmlns="http://www.w3.org/2000/svg" width="45" height="45"><defs><svg id="gem4" viewBox="0 0 45 45"><rect width="25" height="25" fill="red"/><g style="visibility:visible"><rect x="30" y="10" width="8" height="11" fill="blue"/></g></svg></defs><use href="#gem4" visibility="hidden"/></svg>',
+            ),
+            _el(
+              'svg',
+              id: 'targetBlack',
+              style: const {'display': 'block', 'width': '45px', 'height': '45px'},
+              svg:
+                  '<svg xmlns="http://www.w3.org/2000/svg" width="45" height="45"><defs><svg id="gem5" viewBox="0 0 45 45" style="fill:black"><rect width="25" height="25"/></svg></defs><use href="#gem5" fill="none"/></svg>',
+            ),
+          ],
+        );
+        final emitted = emitPages(
+          [_makePage(root, id: 'r14_svg')],
+          tmp.path,
+          const Options(plain: true, states: false),
+        );
+        final code = emitted.files.map((p) => File(p).readAsStringSync()).join('\n');
+        // vbSmallPct: clip in user units (45x45), NOT physical 180x180 and no bogus scale(4).
+        expect(code, isNot(contains('scale(4)')));
+        expect(code, isNot(contains('<rect width="180" height="180"/>')));
+        // directHidden: direct nested <svg> outside <defs> is preserved and flattened into a clipped <g> (not dropped).
+        expect(code, isNot(contains('<svg viewBox="0 0 45 45">')));
+        expect(code, contains('<g clip-path="url(#a)"><rect width="25" height="25" fill="red"/></g>'));
+        // visTgtOverride: target visibility="visible" survives <use visibility="hidden">.
+        expect(code, contains('<rect width="25" height="25" fill="red"/>'));
+        // visMixedStyle: unstyled red sibling gets visibility="hidden", blue inside style="visibility:visible" stays visible.
+        expect(code, contains('<rect width="25" height="25" fill="red" visibility="hidden"/>'));
+        expect(code, contains('<rect x="30" y="10" width="8" height="11" fill="blue"/>'));
+        // targetBlack: target's fill="black" wraps inner rect inside <use fill="none">.
+        expect(code, contains('<g fill="none"><g fill="black"><rect width="25" height="25"/></g></g>'));
+      } finally {
+        if (tmp.existsSync()) tmp.deleteSync(recursive: true);
+      }
+    });
   });
 }
