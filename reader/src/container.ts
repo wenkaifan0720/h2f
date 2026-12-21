@@ -2,7 +2,7 @@
 // top-down box-model container inline/block size estimation).
 import type { Messages } from "./messages.ts";
 import type { Style } from "./computed.ts";
-import { type Element, elementChildren } from "./parse.ts";
+import { type Element, attr, elementChildren, isElement, isText } from "./parse.ts";
 
 export type ContainerExpr =
   | { k: "not"; a: ContainerExpr }
@@ -96,75 +96,313 @@ function parseCond(s0: string, msgs?: Messages, at = ""): ContainerExpr | null {
   return ops.includes("or") ? { k: "or", xs: parsed } : { k: "and", xs: parsed };
 }
 
-function resolveQueryPx(v: string, fontSize: number, rootFontSize: number, vw: number, vh: number, cq?: { w: number; h: number }): number | null {
-  const m = /^([+-]?(?:\d+\.?\d*|\.\d+)(?:e[+-]?\d+)?)(px|em|rem|ch|pt|pc|in|cm|mm|q|(?:s|l|d)?(?:vw|vh|vi|vb|vmin|vmax)|cqw|cqh|cqi|cqb|cqmin|cqmax)?$/i.exec(v.trim());
+/** CSS Containment 3 §4 & CSS Values 4 §6.1.2: select axis-eligible ancestor query containers.
+ *  Inline-axis units (`cqw`/`cqi`) use the nearest `inline-size` or `size` container;
+ *  block-axis units (`cqh`/`cqb`) require a `size` container with a definite block size,
+ *  falling back to viewport dimensions when no eligible container exists. */
+export function resolveContainerUnits(
+  stack: readonly QueryContainer[],
+  vw: number,
+  vh: number,
+): { w: number; h: number } {
+  let w = vw;
+  let h = vh;
+  let foundW = false;
+  let foundH = false;
+  for (let i = stack.length - 1; i >= 0; i--) {
+    const c = stack[i]!;
+    if (!foundW) {
+      w = c.inlineSize;
+      foundW = true;
+    }
+    if (!foundH && c.type === "size" && c.blockSize !== null) {
+      h = c.blockSize;
+      foundH = true;
+    }
+    if (foundW && foundH) break;
+  }
+  return { w, h };
+}
+
+type CqCalcVal = { v: number; dim: 0 | 1 };
+
+function parseQueryLeaf(
+  tok: string,
+  pctBase: number | null,
+  fontSize: number,
+  rootFontSize: number,
+  vw: number,
+  vh: number,
+  cq?: { w: number; h: number },
+): CqCalcVal | null {
+  const numM = /^[+-]?(?:\d+\.?\d*|\.\d+)(?:e[+-]?\d+)?$/i.exec(tok);
+  if (numM) {
+    const n = parseFloat(tok);
+    return Number.isFinite(n) ? { v: n, dim: 0 } : null;
+  }
+  if (tok.endsWith("%")) {
+    if (pctBase === null) return null;
+    const n = parseFloat(tok.slice(0, -1));
+    return Number.isFinite(n) ? { v: (n * pctBase) / 100, dim: 1 } : null;
+  }
+  const m = /^([+-]?(?:\d+\.?\d*|\.\d+)(?:e[+-]?\d+)?)(px|em|rem|ch|pt|pc|in|cm|mm|q|(?:s|l|d)?(?:vw|vh|vi|vb|vmin|vmax)|cqw|cqh|cqi|cqb|cqmin|cqmax)$/i.exec(tok);
   if (!m) return null;
   const n = parseFloat(m[1]!);
   if (!Number.isFinite(n)) return null;
-  const u = (m[2] ?? "px").toLowerCase();
+  const u = m[2]!.toLowerCase();
   switch (u) {
-    case "px": return n;
-    case "em": return n * fontSize;
-    case "rem": return n * rootFontSize;
-    case "ch": return n * fontSize * 0.5;
-    case "pt": return (n * 96) / 72;
-    case "pc": return (n * 96) / 6;
-    case "in": return n * 96;
-    case "cm": return (n * 96) / 2.54;
-    case "mm": return (n * 96) / 25.4;
-    case "q": return (n * 96) / 101.6;
-    case "cqw": case "cqi": return (n * (cq?.w ?? vw)) / 100;
-    case "cqh": case "cqb": return (n * (cq?.h ?? vh)) / 100;
-    case "cqmin": return (n * Math.min(cq?.w ?? vw, cq?.h ?? vh)) / 100;
-    case "cqmax": return (n * Math.max(cq?.w ?? vw, cq?.h ?? vh)) / 100;
+    case "px": return { v: n, dim: 1 };
+    case "em": return { v: n * fontSize, dim: 1 };
+    case "rem": return { v: n * rootFontSize, dim: 1 };
+    case "ch": return { v: n * fontSize * 0.5, dim: 1 };
+    case "pt": return { v: (n * 96) / 72, dim: 1 };
+    case "pc": return { v: (n * 96) / 6, dim: 1 };
+    case "in": return { v: n * 96, dim: 1 };
+    case "cm": return { v: (n * 96) / 2.54, dim: 1 };
+    case "mm": return { v: (n * 96) / 25.4, dim: 1 };
+    case "q": return { v: (n * 96) / 101.6, dim: 1 };
+    case "cqw": case "cqi": return { v: (n * (cq?.w ?? vw)) / 100, dim: 1 };
+    case "cqh": case "cqb": return { v: (n * (cq?.h ?? vh)) / 100, dim: 1 };
+    case "cqmin": return { v: (n * Math.min(cq?.w ?? vw, cq?.h ?? vh)) / 100, dim: 1 };
+    case "cqmax": return { v: (n * Math.max(cq?.w ?? vw, cq?.h ?? vh)) / 100, dim: 1 };
     default: {
       const base = u.replace(/^[sld]/, "");
-      if (base === "vw" || base === "vi") return (n * vw) / 100;
-      if (base === "vh" || base === "vb") return (n * vh) / 100;
-      if (base === "vmin") return (n * Math.min(vw, vh)) / 100;
-      if (base === "vmax") return (n * Math.max(vw, vh)) / 100;
+      if (base === "vw" || base === "vi") return { v: (n * vw) / 100, dim: 1 };
+      if (base === "vh" || base === "vb") return { v: (n * vh) / 100, dim: 1 };
+      if (base === "vmin") return { v: (n * Math.min(vw, vh)) / 100, dim: 1 };
+      if (base === "vmax") return { v: (n * Math.max(vw, vh)) / 100, dim: 1 };
       return null;
     }
   }
 }
 
-function parseRatio(v: string): number | null {
-  const m = /^([\d.]+)\s*(?:\/\s*([\d.]+))?$/.exec(v.trim());
-  if (!m) return null;
-  const a = parseFloat(m[1]!);
-  const b = m[2] ? parseFloat(m[2]) : 1;
-  return Number.isFinite(a) && Number.isFinite(b) && b > 0 ? a / b : null;
+function evalContainerExpr(
+  raw: string,
+  pctBase: number | null,
+  fontSize: number,
+  rootFontSize: number,
+  vw: number,
+  vh: number,
+  cq?: { w: number; h: number },
+): CqCalcVal | null {
+  const s = raw.replace(/\/\*[\s\S]*?\*\//g, " ").trim();
+  if (!s) return null;
+  let pos = 0;
+  const skipWs = () => { while (pos < s.length && /\s/.test(s[pos]!)) pos++; };
+  const addSub = (a: CqCalcVal, b: CqCalcVal, op: "+" | "-"): CqCalcVal | null => {
+    if (a.dim === b.dim) return { v: op === "+" ? a.v + b.v : a.v - b.v, dim: a.dim };
+    if (a.dim === 0 && Math.abs(a.v) <= 1e-12) return { v: op === "+" ? b.v : -b.v, dim: b.dim };
+    if (b.dim === 0 && Math.abs(b.v) <= 1e-12) return { v: a.v, dim: a.dim };
+    return null;
+  };
+  const parseExpr = (): CqCalcVal | null => {
+    let left = parseTerm();
+    if (!left) return null;
+    while (true) {
+      skipWs();
+      const ch = s[pos];
+      if (ch !== "+" && ch !== "-") break;
+      pos++;
+      const right = parseTerm();
+      if (!right) return null;
+      const next = addSub(left, right, ch);
+      if (!next) return null;
+      left = next;
+    }
+    return left;
+  };
+  const parseTerm = (): CqCalcVal | null => {
+    let left = parseUnary();
+    if (!left) return null;
+    while (true) {
+      skipWs();
+      const ch = s[pos];
+      if (ch !== "*" && ch !== "/") break;
+      pos++;
+      const right = parseUnary();
+      if (!right) return null;
+      const nextDim = ch === "*" ? left.dim + right.dim : left.dim - right.dim;
+      if (nextDim !== 0 && nextDim !== 1) return null;
+      if (ch === "/" && Math.abs(right.v) <= 1e-12) return null;
+      left = { v: ch === "*" ? left.v * right.v : left.v / right.v, dim: nextDim };
+    }
+    return left;
+  };
+  const parseMathFn = (fn: "calc" | "min" | "max" | "clamp" | "abs"): CqCalcVal | null => {
+    const args: (CqCalcVal | { none: true })[] = [];
+    while (true) {
+      skipWs();
+      if (fn === "clamp" && (args.length === 0 || args.length === 2) && /^none(?![a-z0-9_-])/i.test(s.slice(pos))) {
+        pos += 4;
+        args.push({ none: true });
+      } else {
+        const arg = parseExpr();
+        if (!arg) return null;
+        args.push(arg);
+      }
+      skipWs();
+      if (s[pos] === ",") { pos++; continue; }
+      if (s[pos] === ")") { pos++; break; }
+      return null;
+    }
+    if (fn === "calc") return args.length === 1 && !("none" in args[0]!) ? args[0]! : null;
+    if (fn === "abs") return args.length === 1 && !("none" in args[0]!) ? { v: Math.abs(args[0]!.v), dim: args[0]!.dim } : null;
+    if (fn === "clamp") {
+      if (args.length !== 3 || "none" in args[1]!) return null;
+      const present = args.filter((a): a is CqCalcVal => !("none" in a));
+      const commonDim: 0 | 1 = present.some((a) => a.dim === 1) ? 1 : 0;
+      for (const a of present) {
+        if (a.dim !== commonDim && !(a.dim === 0 && Math.abs(a.v) <= 1e-12)) return null;
+      }
+      const lo = "none" in args[0]! ? -Infinity : args[0]!.v;
+      const mid = args[1]!.v;
+      const hi = "none" in args[2]! ? Infinity : args[2]!.v;
+      return { v: Math.max(lo, Math.min(mid, hi)), dim: commonDim };
+    }
+    if (!args.length || args.some((a) => "none" in a)) return null;
+    const vals = args as CqCalcVal[];
+    const commonDim: 0 | 1 = vals.some((a) => a.dim === 1) ? 1 : 0;
+    for (const a of vals) {
+      if (a.dim !== commonDim && !(a.dim === 0 && Math.abs(a.v) <= 1e-12)) return null;
+    }
+    if (fn === "min") return { v: Math.min(...vals.map((a) => a.v)), dim: commonDim };
+    return { v: Math.max(...vals.map((a) => a.v)), dim: commonDim };
+  };
+  const parseUnary = (): CqCalcVal | null => {
+    skipWs();
+    if (s[pos] === "+") { pos++; return parseUnary(); }
+    if (s[pos] === "-") { pos++; const inner = parseUnary(); return inner ? { v: -inner.v, dim: inner.dim } : null; }
+    const fnM = /^(calc|min|max|clamp|abs)\s*\(/i.exec(s.slice(pos));
+    if (fnM) {
+      pos += fnM[0].length;
+      return parseMathFn(fnM[1]!.toLowerCase() as "calc" | "min" | "max" | "clamp" | "abs");
+    }
+    if (s[pos] === "(") {
+      pos++;
+      const inner = parseExpr();
+      skipWs();
+      if (!inner || s[pos] !== ")") return null;
+      pos++;
+      return inner;
+    }
+    const start = pos;
+    while (pos < s.length && /[0-9a-zA-Z.%_+-]/.test(s[pos]!)) {
+      if (
+        (s[pos] === "+" || s[pos] === "-") &&
+        !(pos >= start + 2 && (s[pos - 1] === "e" || s[pos - 1] === "E") && /[0-9.]/.test(s[pos - 2]!))
+      ) {
+        break;
+      }
+      pos++;
+    }
+    const tok = s.slice(start, pos);
+    if (!tok) return null;
+    return parseQueryLeaf(tok, pctBase, fontSize, rootFontSize, vw, vh, cq);
+  };
+  const res = parseExpr();
+  skipWs();
+  if (!res || pos !== s.length || !Number.isFinite(res.v)) return null;
+  return res;
+}
+
+function resolveQueryPx(v: string, fontSize: number, rootFontSize: number, vw: number, vh: number, cq?: { w: number; h: number }): number | null {
+  const res = evalContainerExpr(v, null, fontSize, rootFontSize, vw, vh, cq);
+  if (!res) return null;
+  if (res.dim === 1) return res.v;
+  return Math.abs(res.v) <= 1e-12 ? 0 : null;
+}
+
+function parseRatio(v: string, fontSize = 16, rootFontSize = 16, vw = 390, vh = 844): number | null {
+  const s = v.replace(/\/\*[\s\S]*?\*\//g, " ").trim();
+  const m = /^([\d.]+)\s*(?:\/\s*([\d.]+))?$/.exec(s);
+  if (m) {
+    const a = parseFloat(m[1]!);
+    const b = m[2] ? parseFloat(m[2]) : 1;
+    return Number.isFinite(a) && Number.isFinite(b) && b > 0 ? a / b : null;
+  }
+  const ev = evalContainerExpr(s, null, fontSize, rootFontSize, vw, vh);
+  return ev && ev.dim === 0 && ev.v > 0 ? ev.v : null;
 }
 
 function cmp(a: number, op: string, b: number): boolean {
   return op === "<" ? a < b : op === "<=" ? a <= b : op === ">" ? a > b : op === ">=" ? a >= b : Math.abs(a - b) < 1e-6;
 }
 
+type CqRangeOp = "<=" | ">=" | "<" | ">" | "=";
+function parseContainerRangeFeature(f: string): {
+  left?: string;
+  op1?: CqRangeOp;
+  name: "width" | "inline-size" | "height" | "block-size" | "aspect-ratio";
+  op2?: CqRangeOp;
+  right?: string;
+} | null {
+  const ops: { pos: number; len: number; op: CqRangeOp }[] = [];
+  let depth = 0;
+  for (let i = 0; i < f.length; i++) {
+    const c = f[i]!;
+    if (c === "(") depth++;
+    else if (c === ")") depth = Math.max(0, depth - 1);
+    else if (depth === 0) {
+      if ((c === "<" || c === ">") && f[i + 1] === "=") {
+        ops.push({ pos: i, len: 2, op: (c + "=") as CqRangeOp });
+        i++;
+      } else if (c === "<" || c === ">" || c === "=") {
+        ops.push({ pos: i, len: 1, op: c as CqRangeOp });
+      }
+    }
+  }
+  const isName = (s: string): s is "width" | "inline-size" | "height" | "block-size" | "aspect-ratio" =>
+    s === "width" || s === "inline-size" || s === "height" || s === "block-size" || s === "aspect-ratio";
+  if (ops.length === 1) {
+    const o = ops[0]!;
+    const a = f.slice(0, o.pos).trim();
+    const b = f.slice(o.pos + o.len).trim();
+    if (!a || !b) return null;
+    if (isName(a)) return { name: a, op2: o.op, right: b };
+    if (isName(b)) return { left: a, op1: o.op, name: b };
+    return null;
+  }
+  if (ops.length === 2) {
+    const o1 = ops[0]!, o2 = ops[1]!;
+    const a = f.slice(0, o1.pos).trim();
+    const mid = f.slice(o1.pos + o1.len, o2.pos).trim();
+    const b = f.slice(o2.pos + o2.len).trim();
+    if (!a || !b || !isName(mid)) return null;
+    const lt1 = o1.op === "<" || o1.op === "<=", lt2 = o2.op === "<" || o2.op === "<=";
+    const gt1 = o1.op === ">" || o1.op === ">=", gt2 = o2.op === ">" || o2.op === ">=";
+    if (!((lt1 && lt2) || (gt1 && gt2))) return null;
+    return { left: a, op1: o1.op, name: mid, op2: o2.op, right: b };
+  }
+  return null;
+}
+
 function evalFeature(raw: string, c: QueryContainer, rootFontSize: number, vw: number, vh: number): boolean {
-  const f = raw.toLowerCase().trim();
+  const f = raw.replace(/\/\*[\s\S]*?\*\//g, " ").toLowerCase().trim();
   const dimVal = (name: string): number | null => {
     if (name === "width" || name === "inline-size") return c.inlineSize;
     if (name === "height" || name === "block-size") return c.type === "size" ? c.blockSize : null;
     if (name === "aspect-ratio") return c.type === "size" && c.blockSize && c.blockSize > 0 ? c.inlineSize / c.blockSize : null;
     return null;
   };
-  // Range syntax: `width >= 600px`, `400px <= inline-size <= 800px`
-  const r = /^(?:([\d.]+(?:px|em|rem|vw|vh|ch|pt|pc|in|cm|mm|\/[\d.]+)?)\s*(<=|<|>=|>)\s*)?(width|inline-size|height|block-size|aspect-ratio)\s*(?:(<=|<|>=|>|=)\s*([\d.]+(?:px|em|rem|vw|vh|ch|pt|pc|in|cm|mm|\/[\d.]+)?))?$/.exec(f);
-  if (r && (r[1] || r[5])) {
-    const feat = r[3]!;
-    const val = dimVal(feat);
+  // Range syntax: `width >= 600px`, `width < calc(20rem + 140px)`, `400px <= inline-size <= 800px`
+  const r = parseContainerRangeFeature(f);
+  if (r) {
+    const val = dimVal(r.name);
     if (val === null) return false;
-    const toNum = (tok: string) => (feat === "aspect-ratio" ? parseRatio(tok) : resolveQueryPx(tok, c.fontSize, rootFontSize, vw, vh));
+    const toNum = (tok: string) =>
+      r.name === "aspect-ratio"
+        ? parseRatio(tok, c.fontSize, rootFontSize, vw, vh)
+        : resolveQueryPx(tok, c.fontSize, rootFontSize, vw, vh);
     let ok = true;
-    if (r[1]) {
-      const a = toNum(r[1]);
+    if (r.left !== undefined) {
+      const a = toNum(r.left);
       if (a === null) return false;
-      ok = ok && cmp(a, r[2]!, val);
+      ok = ok && cmp(a, r.op1!, val);
     }
-    if (r[5]) {
-      const b = toNum(r[5]);
+    if (r.right !== undefined) {
+      const b = toNum(r.right);
       if (b === null) return false;
-      ok = ok && cmp(val, r[4]!, b);
+      ok = ok && cmp(val, r.op2!, b);
     }
     return ok;
   }
@@ -186,7 +424,7 @@ function evalFeature(raw: string, c: QueryContainer, rootFontSize: number, vw: n
     const val = dimVal("aspect-ratio");
     if (val === null) return false;
     if (!v) return val > 0;
-    const n = parseRatio(v);
+    const n = parseRatio(v, c.fontSize, rootFontSize, vw, vh);
     if (n === null) return false;
     return ar[1] === "min-" ? val >= n - 1e-6 : ar[1] === "max-" ? val <= n + 1e-6 : Math.abs(val - n) < 1e-6;
   }
@@ -235,30 +473,16 @@ export function containerQueriesMatch(
 // Top-down CSS box-model container size estimation (pure static, no browser)
 // ---------------------------------------------------------------------------
 
-/** Resolve a CSS length/percentage/calc/min/max/clamp against a reference size `pctBase`. */
+/** Resolve a CSS length/percentage/calc/min/max/clamp/abs against a reference size `pctBase`. */
 function evalLength(raw: string | undefined, pctBase: number, fontSize: number, rootFontSize: number, vw: number, vh: number, cq?: { w: number; h: number }): number | null {
   if (!raw) return null;
   const s = raw.trim().toLowerCase();
   if (!s || s === "auto" || s === "none" || s === "min-content" || s === "max-content" || s === "fit-content") return null;
   if (s === "0") return 0;
-  if (s.endsWith("%")) {
-    const n = parseFloat(s.slice(0, -1));
-    return Number.isFinite(n) ? (n * pctBase) / 100 : null;
-  }
-  const simple = resolveQueryPx(s, fontSize, rootFontSize, vw, vh, cq);
-  if (simple !== null) return simple;
-  const fn = /^(calc|min|max|clamp)\((.*)\)$/.exec(s);
-  if (!fn) return null;
-  const kind = fn[1]!;
-  const inner = fn[2]!;
-  if (kind === "calc") return evalCalc(inner, pctBase, fontSize, rootFontSize, vw, vh, cq);
-  const args = splitTopComma(inner).map((a) => evalCalc(a, pctBase, fontSize, rootFontSize, vw, vh, cq));
-  if (args.some((x) => x === null)) return null;
-  const nums = args as number[];
-  if (kind === "min") return Math.min(...nums);
-  if (kind === "max") return Math.max(...nums);
-  if (kind === "clamp" && nums.length === 3) return Math.min(nums[2]!, Math.max(nums[0]!, nums[1]!));
-  return null;
+  const res = evalContainerExpr(s, pctBase, fontSize, rootFontSize, vw, vh, cq);
+  if (!res) return null;
+  if (res.dim === 1) return res.v;
+  return Math.abs(res.v) <= 1e-12 ? 0 : null;
 }
 
 function splitTopComma(s: string): string[] {
@@ -278,61 +502,7 @@ function splitTopComma(s: string): string[] {
   return out;
 }
 
-function evalCalc(expr: string, pctBase: number, fontSize: number, rootFontSize: number, vw: number, vh: number, cq?: { w: number; h: number }): number | null {
-  const s = expr.trim();
-  if (!s) return null;
-  // Split top-level + and - (with surrounding spaces as CSS calc requires).
-  const terms: { sign: number; text: string }[] = [];
-  let d = 0;
-  let start = 0;
-  let sign = 1;
-  for (let i = 0; i < s.length; i++) {
-    const c = s[i];
-    if (c === "(") d++;
-    else if (c === ")") d--;
-    else if (d === 0 && (c === "+" || c === "-") && i > 0 && /\s/.test(s[i - 1]!) && i + 1 < s.length && /\s/.test(s[i + 1]!)) {
-      terms.push({ sign, text: s.slice(start, i).trim() });
-      sign = c === "+" ? 1 : -1;
-      start = i + 1;
-    }
-  }
-  terms.push({ sign, text: s.slice(start).trim() });
-  if (terms.length > 1) {
-    let total = 0;
-    for (const t of terms) {
-      const v = evalCalc(t.text, pctBase, fontSize, rootFontSize, vw, vh, cq);
-      if (v === null) return null;
-      total += t.sign * v;
-    }
-    return total;
-  }
-  // Top-level * and /
-  let mulAt = -1;
-  let mulOp = "";
-  d = 0;
-  for (let i = 0; i < s.length; i++) {
-    const c = s[i];
-    if (c === "(") d++;
-    else if (c === ")") d--;
-    else if (d === 0 && (c === "*" || c === "/")) {
-      mulAt = i;
-      mulOp = c;
-    }
-  }
-  if (mulAt > 0) {
-    const a = evalCalc(s.slice(0, mulAt), pctBase, fontSize, rootFontSize, vw, vh, cq);
-    const b = evalCalc(s.slice(mulAt + 1), pctBase, fontSize, rootFontSize, vw, vh, cq);
-    if (a === null || b === null) return null;
-    if (mulOp === "*") return a * b;
-    return b === 0 ? null : a / b;
-  }
-  if (s.startsWith("(") && s.endsWith(")")) return evalCalc(s.slice(1, -1), pctBase, fontSize, rootFontSize, vw, vh, cq);
-  const numOnly = /^-?[\d.]+$/.exec(s);
-  if (numOnly) return parseFloat(s);
-  return evalLength(s, pctBase, fontSize, rootFontSize, vw, vh, cq);
-}
-
-type GridTrack = { min: number; max: number; fr: number };
+type GridTrack = { min: number; max: number; fr: number; intrinsic: "none" | "auto" | "min-content" | "max-content"; autoFit: boolean };
 
 function splitTracks(s: string): string[] {
   const out: string[] = [];
@@ -356,35 +526,38 @@ function splitTracks(s: string): string[] {
   return out;
 }
 
-function parseTrackToken(tok: string, avail: number, fs: number, rfs: number, vw: number, vh: number): GridTrack | null {
+function parseTrackToken(tok: string, avail: number, fs: number, rfs: number, vw: number, vh: number, cq?: { w: number; h: number }): GridTrack | null {
   const t = tok.trim().toLowerCase();
   if (!t || t === "none") return null;
   if (t.endsWith("fr")) {
     const fr = parseFloat(t.slice(0, -2));
-    return Number.isFinite(fr) ? { min: 0, max: Infinity, fr } : null;
+    return Number.isFinite(fr) ? { min: 0, max: Infinity, fr, intrinsic: "none", autoFit: false } : null;
   }
   if (t === "auto" || t === "min-content" || t === "max-content") {
-    return { min: 0, max: Infinity, fr: 1 };
+    return { min: 0, max: Infinity, fr: 0, intrinsic: t, autoFit: false };
   }
   const mm = /^minmax\((.*)\)$/.exec(t);
   if (mm) {
     const parts = splitTopComma(mm[1]!);
     if (parts.length !== 2) return null;
-    const lo = evalLength(parts[0], avail, fs, rfs, vw, vh) ?? 0;
+    const lo = evalLength(parts[0], avail, fs, rfs, vw, vh, cq) ?? 0;
     const hiStr = parts[1]!.trim();
     if (hiStr.endsWith("fr")) {
       const fr = parseFloat(hiStr.slice(0, -2));
-      return { min: lo, max: Infinity, fr: Number.isFinite(fr) ? fr : 1 };
+      return { min: lo, max: Infinity, fr: Number.isFinite(fr) ? fr : 1, intrinsic: "none", autoFit: false };
     }
-    const hi = evalLength(hiStr, avail, fs, rfs, vw, vh);
-    return { min: lo, max: hi ?? Infinity, fr: hi === null ? 1 : 0 };
+    if (hiStr === "auto" || hiStr === "min-content" || hiStr === "max-content") {
+      return { min: lo, max: Infinity, fr: 0, intrinsic: hiStr, autoFit: false };
+    }
+    const hi = evalLength(hiStr, avail, fs, rfs, vw, vh, cq);
+    if (hi === null) return null;
+    return { min: lo, max: Math.max(lo, hi), fr: 0, intrinsic: "none", autoFit: false };
   }
-  const len = evalLength(t, avail, fs, rfs, vw, vh);
-  return len !== null ? { min: len, max: len, fr: 0 } : null;
+  const len = evalLength(t, avail, fs, rfs, vw, vh, cq);
+  return len !== null ? { min: len, max: len, fr: 0, intrinsic: "none", autoFit: false } : null;
 }
 
-/** Resolve grid column track widths in px for a grid container of content width `avail`. */
-export function resolveGridColumns(
+function expandGridTemplateTracks(
   template: string,
   gap: number,
   avail: number,
@@ -392,7 +565,8 @@ export function resolveGridColumns(
   rfs: number,
   vw: number,
   vh: number,
-): number[] | null {
+  cq?: { w: number; h: number },
+): GridTrack[] | null {
   const raw = template.trim();
   if (!raw || raw === "none") return null;
   const tokens = splitTracks(raw);
@@ -404,37 +578,146 @@ export function resolveGridColumns(
       if (parts.length !== 2) return null;
       const cntStr = parts[0]!.trim().toLowerCase();
       const innerToks = splitTracks(parts[1]!);
-      const parsedInner = innerToks.map((x) => parseTrackToken(x, avail, fs, rfs, vw, vh));
+      const parsedInner = innerToks.map((x) => parseTrackToken(x, avail, fs, rfs, vw, vh, cq));
       if (parsedInner.some((x) => x === null)) return null;
       const inner = parsedInner as GridTrack[];
       if (cntStr === "auto-fit" || cntStr === "auto-fill") {
-        const repMin = inner.reduce((a, b) => a + Math.max(b.min, b.fr === 0 && Number.isFinite(b.max) ? b.max : 0), 0) + Math.max(0, inner.length - 1) * gap;
+        const isAutoFit = cntStr === "auto-fit";
+        const repMin = inner.reduce((a, b) => a + Math.max(b.min, b.fr === 0 && b.intrinsic === "none" && Number.isFinite(b.max) ? b.max : 0), 0) + Math.max(0, inner.length - 1) * gap;
         const unit = Math.max(1, repMin);
         const count = Math.max(1, Math.floor((avail + gap) / (unit + gap)));
-        for (let k = 0; k < count; k++) tracks.push(...inner.map((x) => ({ ...x })));
+        for (let k = 0; k < count; k++) tracks.push(...inner.map((x) => ({ ...x, autoFit: isAutoFit })));
       } else {
         const count = parseInt(cntStr, 10);
         if (!Number.isFinite(count) || count <= 0 || count > 200) return null;
         for (let k = 0; k < count; k++) tracks.push(...inner.map((x) => ({ ...x })));
       }
     } else {
-      const tr = parseTrackToken(tok, avail, fs, rfs, vw, vh);
+      const tr = parseTrackToken(tok, avail, fs, rfs, vw, vh, cq);
       if (!tr) return null;
       tracks.push(tr);
     }
   }
-  if (!tracks.length) return null;
-  const totalGap = Math.max(0, tracks.length - 1) * gap;
-  const fixedSum = tracks.reduce((s, tr) => s + (tr.fr > 0 ? 0 : tr.min), 0);
-  const frSum = tracks.reduce((s, tr) => s + tr.fr, 0);
-  const free = Math.max(0, avail - totalGap - fixedSum);
-  return tracks.map((tr) => {
-    if (tr.fr > 0 && frSum > 0) {
-      const share = (free * tr.fr) / frSum;
-      return Math.min(tr.max, Math.max(tr.min, share));
+  return tracks.length ? tracks : null;
+}
+
+/** CSS Grid §11 track-sizing solver supporting intrinsic tracks, `auto-fit` collapse,
+ *  `minmax(min, max)` maximization, iterative `fr` min-freezing, and `<1fr` flex sums. */
+function sizeGridTracks(
+  tracks: GridTrack[],
+  gap: number,
+  avail: number,
+  occupied?: boolean[],
+  intrinsicSizes?: { min: number; max: number }[],
+): number[] {
+  const n = tracks.length;
+  const active = tracks.map((tr, i) => !(tr.autoFit && occupied && !occupied[i]));
+  const activeIdx: number[] = [];
+  for (let i = 0; i < n; i++) if (active[i]) activeIdx.push(i);
+  if (!activeIdx.length) return new Array(n).fill(0);
+  const totalGap = Math.max(0, activeIdx.length - 1) * gap;
+
+  const base = new Array<number>(n).fill(0);
+  const limit = new Array<number>(n).fill(0);
+  for (const i of activeIdx) {
+    const tr = tracks[i]!;
+    if (tr.fr > 0) {
+      base[i] = tr.min;
+      limit[i] = tr.max;
+    } else if (tr.intrinsic !== "none") {
+      const intr = intrinsicSizes?.[i];
+      const val = intr ? (tr.intrinsic === "min-content" ? intr.min : intr.max) : 0;
+      base[i] = Math.max(tr.min, val);
+      limit[i] = tr.intrinsic === "auto" ? Infinity : base[i]!;
+    } else {
+      base[i] = tr.min;
+      limit[i] = tr.max;
     }
-    return tr.min;
-  });
+  }
+
+  // Step 1 (CSS Grid §11.6): Maximize non-flexible tracks with finite growth limits (e.g. `minmax(90px, 240px)`).
+  const growable = activeIdx.filter((i) => tracks[i]!.fr === 0 && Number.isFinite(limit[i]!) && limit[i]! > base[i]! + 1e-6);
+  if (growable.length > 0) {
+    const fixedDone = new Set<number>();
+    for (let iter = 0; iter <= growable.length; iter++) {
+      const rem = growable.filter((i) => !fixedDone.has(i));
+      if (!rem.length) break;
+      const used = activeIdx.reduce((acc, i) => acc + base[i]!, 0);
+      const free = Math.max(0, avail - totalGap - used);
+      if (free <= 1e-6) break;
+      const share = free / rem.length;
+      let frozeAny = false;
+      for (const i of rem) {
+        if (base[i]! + share >= limit[i]! - 1e-6) {
+          base[i] = limit[i]!;
+          fixedDone.add(i);
+          frozeAny = true;
+        }
+      }
+      if (!frozeAny) {
+        for (const i of rem) base[i] = base[i]! + share;
+        break;
+      }
+    }
+  }
+
+  // Step 2 (CSS Grid §11.7.1): Expand flexible (`fr`) tracks with iterative min-freezing and `max(1, frSum)` divisor.
+  const frTracks = activeIdx.filter((i) => tracks[i]!.fr > 0);
+  if (frTracks.length > 0) {
+    const fixedNonFr = activeIdx.reduce((acc, i) => acc + (tracks[i]!.fr > 0 ? 0 : base[i]!), 0);
+    const frozen = new Set<number>();
+    for (let iter = 0; iter <= frTracks.length + 1; iter++) {
+      const unfrozen = frTracks.filter((i) => !frozen.has(i));
+      if (!unfrozen.length) break;
+      const frozenSum = [...frozen].reduce((acc, i) => acc + base[i]!, 0);
+      const freeSpace = Math.max(0, avail - totalGap - fixedNonFr - frozenSum);
+      const frSum = unfrozen.reduce((acc, i) => acc + tracks[i]!.fr, 0);
+      const unit = freeSpace / Math.max(1, frSum);
+      let frozeAny = false;
+      for (const i of unfrozen) {
+        const share = unit * tracks[i]!.fr;
+        if (share < base[i]! - 1e-6) {
+          frozen.add(i);
+          frozeAny = true;
+        }
+      }
+      if (!frozeAny) {
+        for (const i of unfrozen) {
+          base[i] = Math.min(limit[i]!, Math.max(base[i]!, unit * tracks[i]!.fr));
+        }
+        break;
+      }
+    }
+  } else {
+    // Step 3 (CSS Grid §11.8): Stretch `auto` tracks evenly when no `fr` tracks exist.
+    const autoTracks = activeIdx.filter((i) => tracks[i]!.intrinsic === "auto");
+    if (autoTracks.length > 0) {
+      const used = activeIdx.reduce((acc, i) => acc + base[i]!, 0);
+      const free = Math.max(0, avail - totalGap - used);
+      if (free > 1e-6) {
+        const add = free / autoTracks.length;
+        for (const i of autoTracks) base[i] = base[i]! + add;
+      }
+    }
+  }
+
+  return base;
+}
+
+/** Resolve grid column track widths in px for a grid container of content width `avail`. */
+export function resolveGridColumns(
+  template: string,
+  gap: number,
+  avail: number,
+  fs: number,
+  rfs: number,
+  vw: number,
+  vh: number,
+  cq?: { w: number; h: number },
+): number[] | null {
+  const tracks = expandGridTemplateTracks(template, gap, avail, fs, rfs, vw, vh, cq);
+  if (!tracks) return null;
+  return sizeGridTracks(tracks, gap, avail);
 }
 
 function parseGridSpan(startRaw: string, endRaw: string, numCols: number, cursor: number): { col: number; span: number } {
@@ -603,6 +886,123 @@ function solveFlexRowWidths(items: FlexRowItem[], parentW: number, gap: number, 
   return out;
 }
 
+/** Estimate intrinsic border-box `(minContentW, maxContentW)` and pure content `(contentMinW)`
+ *  for auto-sized grid tracks, auto flex bases, and CSS Flexbox §4.5 automatic minimum widths. */
+function estimateIntrinsicWidth(
+  el: Element,
+  cs: Style,
+  styleOf: (node: Element) => Style,
+  rootFontSize: number,
+  vw: number,
+  vh: number,
+  cq: { w: number; h: number },
+  depth = 0,
+): { min: number; max: number; contentMin: number; definite: boolean } {
+  const disp = cs.get("display").trim().toLowerCase();
+  if (disp === "none") return { min: 0, max: 0, contentMin: 0, definite: true };
+  const fs = cs.fontSize() || 16;
+  const borderBox = cs.get("box-sizing") === "border-box";
+  const bl = /^(?:none|hidden)$/i.test(cs.get("border-left-style")) ? 0 : (resolveQueryPx(cs.get("border-left-width"), fs, rootFontSize, vw, vh, cq) ?? 0);
+  const br = /^(?:none|hidden)$/i.test(cs.get("border-right-style")) ? 0 : (resolveQueryPx(cs.get("border-right-width"), fs, rootFontSize, vw, vh, cq) ?? 0);
+  const pl = resolveQueryPx(cs.get("padding-left"), fs, rootFontSize, vw, vh, cq) ?? 0;
+  const pr = resolveQueryPx(cs.get("padding-right"), fs, rootFontSize, vw, vh, cq) ?? 0;
+  const pb = Math.max(0, bl) + Math.max(0, br) + Math.max(0, pl) + Math.max(0, pr);
+
+  const ctype = cs.get("container-type").trim().toLowerCase();
+  const inlineContained = ctype.includes("inline-size") || /\bsize\b/.test(ctype.replace(/inline-size/g, ""));
+
+  let contentMin = 0;
+  let contentMax = 0;
+  let definite = true;
+
+  if (!inlineContained && depth < 8) {
+    const tag = el.name.toLowerCase();
+    if (tag === "svg" || tag === "img") {
+      const aw = attr(el, "width")?.trim();
+      const awPx = aw && !aw.endsWith("%") ? (resolveQueryPx(/^-?[\d.]+$/.test(aw) ? aw + "px" : aw, fs, rootFontSize, vw, vh, cq) ?? 0) : 0;
+      contentMin = awPx;
+      contentMax = awPx;
+    } else {
+      const isRowFlex = (disp === "flex" || disp === "inline-flex") && !cs.get("flex-direction").startsWith("column");
+      const wraps = isRowFlex && /^(?:wrap|wrap-reverse)$/i.test(cs.get("flex-wrap").trim());
+      const colGap = isRowFlex ? (resolveQueryPx(cs.get("column-gap"), fs, rootFontSize, vw, vh, cq) ?? 0) : 0;
+      let rowCount = 0;
+      let rowMinSum = 0;
+      let rowMaxSum = 0;
+      let maxChildMin = 0;
+      let maxChildMax = 0;
+      for (const node of el.children) {
+        if (isText(node)) {
+          const txt = node.data.replace(/\s+/g, " ").trim();
+          if (!txt) continue;
+          const words = txt.split(" ");
+          const longest = words.reduce((m, w) => Math.max(m, w.length), 0);
+          const tMin = longest * fs * 0.55;
+          const tMax = txt.length * fs * 0.55;
+          if (isRowFlex) {
+            rowCount++;
+            rowMinSum += tMin;
+            rowMaxSum += tMax;
+          }
+          maxChildMin = Math.max(maxChildMin, tMin);
+          maxChildMax = Math.max(maxChildMax, tMax);
+        } else if (isElement(node)) {
+          const kcs = styleOf(node);
+          const kd = kcs.get("display").trim().toLowerCase();
+          const kp = kcs.get("position").trim().toLowerCase();
+          if (kd === "none" || kp === "absolute" || kp === "fixed") continue;
+          const kfs = kcs.fontSize() || 16;
+          const kMl = resolveQueryPx(kcs.get("margin-left"), kfs, rootFontSize, vw, vh, cq) ?? 0;
+          const kMr = resolveQueryPx(kcs.get("margin-right"), kfs, rootFontSize, vw, vh, cq) ?? 0;
+          const kMarg = kMl + kMr;
+          const childEst = estimateIntrinsicWidth(node, kcs, styleOf, rootFontSize, vw, vh, cq, depth + 1);
+          if (!childEst.definite) definite = false;
+          const cMin = Math.max(0, childEst.min + kMarg);
+          const cMax = Math.max(0, childEst.max + kMarg);
+          if (isRowFlex) {
+            rowCount++;
+            rowMinSum += cMin;
+            rowMaxSum += cMax;
+          }
+          maxChildMin = Math.max(maxChildMin, cMin);
+          maxChildMax = Math.max(maxChildMax, cMax);
+        }
+      }
+      if (isRowFlex) {
+        const gaps = Math.max(0, rowCount - 1) * Math.max(0, colGap);
+        contentMin = wraps ? maxChildMin : rowMinSum + gaps;
+        contentMax = rowMaxSum + gaps;
+      } else {
+        contentMin = maxChildMin;
+        contentMax = maxChildMax;
+      }
+    }
+  }
+
+  const rawW = cs.get("width").trim();
+  const isPctW = rawW.includes("%");
+  const wPx = isPctW ? null : resolveQueryPx(rawW, fs, rootFontSize, vw, vh, cq);
+  if (isPctW) definite = false;
+  const rawMinW = cs.get("min-width").trim();
+  const minPx = rawMinW.includes("%") ? null : resolveQueryPx(rawMinW, fs, rootFontSize, vw, vh, cq);
+  const rawMaxW = cs.get("max-width").trim();
+  const maxPx = rawMaxW.includes("%") ? null : resolveQueryPx(rawMaxW, fs, rootFontSize, vw, vh, cq);
+
+  let minBorder = wPx !== null ? (borderBox ? Math.max(wPx, pb) : wPx + pb) : contentMin + pb;
+  let maxBorder = wPx !== null ? (borderBox ? Math.max(wPx, pb) : wPx + pb) : contentMax + pb;
+  if (maxPx !== null) {
+    const cap = borderBox ? Math.max(maxPx, pb) : maxPx + pb;
+    minBorder = Math.min(minBorder, cap);
+    maxBorder = Math.min(maxBorder, cap);
+  }
+  if (minPx !== null) {
+    const floor = borderBox ? Math.max(minPx, pb) : minPx + pb;
+    minBorder = Math.max(minBorder, floor);
+    maxBorder = Math.max(maxBorder, floor);
+  }
+  return { min: minBorder, max: maxBorder, contentMin: contentMin + pb, definite };
+}
+
 /** Compute an element's estimated content width and active `@container` stack top-down. */
 export function estimateBox(
   el: Element,
@@ -618,13 +1018,13 @@ export function estimateBox(
   const fs = cs.fontSize() || 16;
   const parentW = parentBox ? parentBox.contentW : vw;
   const parentH = parentBox?.contentH ?? vh;
-  const lastParentCq = parentBox?.containers.at(-1);
-  const cq = { w: lastParentCq?.inlineSize ?? vw, h: lastParentCq?.blockSize ?? vh };
+  const cq = resolveContainerUnits(parentBox?.containers ?? [], vw, vh);
 
   // Determine the containing block inline width available to `el`.
   let availW = parentW;
   let flexAllocatedW: number | undefined;
   const pos = cs.get("position");
+  const styleOf = (node: Element) => (node === el ? cs : siblingStyle(node));
   if (pos === "fixed") {
     availW = vw;
   } else if (pos === "absolute") {
@@ -637,20 +1037,44 @@ export function estimateBox(
         parentBox.gridChildW = map;
         const pFs = parentCs.fontSize() || 16;
         const gap = evalLength(parentCs.get("column-gap"), parentW, pFs, rootFontSize, vw, vh, cq) ?? 0;
-        const cols = resolveGridColumns(parentCs.get("grid-template-columns"), gap, parentW, pFs, rootFontSize, vw, vh);
-        if (cols && cols.length) {
+        const tracks = expandGridTemplateTracks(parentCs.get("grid-template-columns"), gap, parentW, pFs, rootFontSize, vw, vh, cq);
+        if (tracks && tracks.length) {
+          const occupied = new Array<boolean>(tracks.length).fill(false);
+          const intrSizes = tracks.map(() => ({ min: 0, max: 0 }));
+          const placements: { kid: Element; col: number; span: number }[] = [];
           let cursor = 0;
           for (const kid of elementChildren(parent)) {
-            const kcs = kid === el ? cs : siblingStyle(kid);
+            const kcs = styleOf(kid);
             const kd = kcs.get("display");
             const kp = kcs.get("position");
             if (kd === "none" || kp === "absolute" || kp === "fixed") continue;
-            const placed = parseGridSpan(kcs.get("grid-column-start"), kcs.get("grid-column-end"), cols.length, cursor);
+            const placed = parseGridSpan(kcs.get("grid-column-start"), kcs.get("grid-column-end"), tracks.length, cursor);
+            placements.push({ kid, col: placed.col, span: placed.span });
+            for (let i = placed.col; i < Math.min(tracks.length, placed.col + placed.span); i++) {
+              occupied[i] = true;
+            }
+            if (placed.span === 1 && tracks[placed.col]!.intrinsic !== "none") {
+              const kFs = kcs.fontSize() || 16;
+              const kMl = evalLength(kcs.get("margin-left"), parentW, kFs, rootFontSize, vw, vh, cq) ?? 0;
+              const kMr = evalLength(kcs.get("margin-right"), parentW, kFs, rootFontSize, vw, vh, cq) ?? 0;
+              const est = estimateIntrinsicWidth(kid, kcs, styleOf, rootFontSize, vw, vh, cq);
+              intrSizes[placed.col]!.min = Math.max(intrSizes[placed.col]!.min, est.min + kMl + kMr);
+              intrSizes[placed.col]!.max = Math.max(intrSizes[placed.col]!.max, est.max + kMl + kMr);
+            }
+            cursor = (placed.col + placed.span) % tracks.length;
+          }
+          const cols = sizeGridTracks(tracks, gap, parentW, occupied, intrSizes);
+          for (const placed of placements) {
             let w = 0;
-            for (let i = placed.col; i < Math.min(cols.length, placed.col + placed.span); i++) w += cols[i]!;
-            w += Math.max(0, placed.span - 1) * gap;
-            map.set(kid, w);
-            cursor = (placed.col + placed.span) % cols.length;
+            let activeSpan = 0;
+            for (let i = placed.col; i < Math.min(cols.length, placed.col + placed.span); i++) {
+              if (cols[i]! > 0 || !(tracks[i]!.autoFit && !occupied[i])) {
+                w += cols[i]!;
+                activeSpan++;
+              }
+            }
+            w += Math.max(0, activeSpan - 1) * gap;
+            map.set(placed.kid, w);
           }
         }
       }
@@ -658,12 +1082,13 @@ export function estimateBox(
       if (cellW !== undefined) availW = cellW;
     } else if ((pDisp === "flex" || pDisp === "inline-flex") && !parentCs.get("flex-direction").startsWith("column")) {
       if (!parentBox.flexChildW) {
+        parentBox.flexChildW = new Map();
         const pFs = parentCs.fontSize() || 16;
         const gap = evalLength(parentCs.get("column-gap"), parentW, pFs, rootFontSize, vw, vh, cq) ?? 0;
         const wraps = /^(?:wrap|wrap-reverse)$/i.test(parentCs.get("flex-wrap").trim());
         const items: FlexRowItem[] = [];
         for (const kid of elementChildren(parent)) {
-          const kcs = kid === el ? cs : siblingStyle(kid);
+          const kcs = styleOf(kid);
           const kd = kcs.get("display");
           const kp = kcs.get("position");
           if (kd === "none" || kp === "absolute" || kp === "fixed") continue;
@@ -680,18 +1105,28 @@ export function estimateBox(
           const bLen = fb && fb !== "auto" && fb !== "content"
             ? evalLength(fb, parentW, kFs, rootFontSize, vw, vh, cq)
             : evalLength(kcs.get("width"), parentW, kFs, rootFontSize, vw, vh, cq);
-          const basisBorder = bLen !== null ? (kBorderBox ? bLen : bLen + kPb) : 0;
-          const basisInner = bLen !== null ? (kBorderBox ? Math.max(0, bLen - kPb) : bLen) : 0;
+          const intr = estimateIntrinsicWidth(kid, kcs, styleOf, rootFontSize, vw, vh, cq);
+          const basisBorder = bLen !== null ? (kBorderBox ? bLen : bLen + kPb) : intr.max;
+          const basisInner = bLen !== null ? (kBorderBox ? Math.max(0, bLen - kPb) : bLen) : Math.max(0, intr.max - kPb);
           const growRaw = parseFloat(kcs.get("flex-grow"));
           const shrinkRaw = parseFloat(kcs.get("flex-shrink"));
           const grow = Number.isFinite(growRaw) ? Math.max(0, growRaw) : 0;
           const shrink = Number.isFinite(shrinkRaw) ? Math.max(0, shrinkRaw) : 1;
-          const kMinRaw = evalLength(kcs.get("min-width"), parentW, kFs, rootFontSize, vw, vh, cq);
+          const kMinWin = kcs.winners.get("min-width");
+          const kMinStr = kMinWin ? kcs.get("min-width").trim().toLowerCase() : "auto";
+          const kMinRaw = kMinStr === "auto" ? null : evalLength(kMinStr, parentW, kFs, rootFontSize, vw, vh, cq);
           const kMaxRaw = evalLength(kcs.get("max-width"), parentW, kFs, rootFontSize, vw, vh, cq);
-          const minBorder = kMinRaw !== null ? Math.max(kPb, kBorderBox ? kMinRaw : kMinRaw + kPb) : kPb;
+          const kCtype = kcs.get("container-type").trim().toLowerCase();
+          const kContained = kCtype.includes("inline-size") || /\bsize\b/.test(kCtype.replace(/inline-size/g, ""));
+          const kOvX = kcs.get("overflow-x").trim().toLowerCase();
+          const kAutoMinEligible = kMinStr === "auto" && kMinRaw === null && kOvX === "visible" && !kContained;
+          const kSpecW = evalLength(kcs.get("width"), parentW, kFs, rootFontSize, vw, vh, cq);
+          const kSpecBorder = kSpecW !== null ? (kBorderBox ? Math.max(kSpecW, kPb) : kSpecW + kPb) : Infinity;
+          const autoMinBorder = kAutoMinEligible ? Math.max(kPb, Math.min(kSpecBorder, intr.contentMin)) : kPb;
+          const minBorder = kMinRaw !== null ? Math.max(kPb, kBorderBox ? kMinRaw : kMinRaw + kPb) : autoMinBorder;
           const maxBorder = kMaxRaw !== null ? Math.max(minBorder, kBorderBox ? kMaxRaw : kMaxRaw + kPb) : Infinity;
           const hypBorder = Math.max(minBorder, Math.min(maxBorder, basisBorder));
-          items.push({ kid, basisBorder, basisInner, marginH: kMl + kMr, grow, shrink, minBorder, maxBorder, hypBorder, definite: bLen !== null });
+          items.push({ kid, basisBorder, basisInner, marginH: kMl + kMr, grow, shrink, minBorder, maxBorder, hypBorder, definite: bLen !== null || intr.definite });
         }
         parentBox.flexChildW = solveFlexRowWidths(items, parentW, gap, wraps);
       }
@@ -707,6 +1142,9 @@ export function estimateBox(
   const pr = evalLength(cs.get("padding-right"), availW, fs, rootFontSize, vw, vh, cq) ?? 0;
   const padBorderH = bl + br + pl + pr;
   const borderBox = cs.get("box-sizing") === "border-box";
+  const ctype = cs.get("container-type").trim().toLowerCase();
+  const isInline = ctype.includes("inline-size");
+  const isSize = /\bsize\b/.test(ctype.replace(/inline-size/g, ""));
 
   let borderW: number;
   if (flexAllocatedW !== undefined) {
@@ -721,6 +1159,9 @@ export function estimateBox(
       const rightPx = evalLength(cs.get("right"), availW, fs, rootFontSize, vw, vh, cq);
       if (leftPx !== null && rightPx !== null) {
         borderW = Math.max(0, availW - leftPx - rightPx - ml - mr);
+      } else if (isInline || isSize) {
+        // CSS Containment 3 §3.1: shrink-to-fit inline-size container has zero intrinsic content width.
+        borderW = padBorderH;
       } else {
         borderW = Math.max(0, availW - ml - mr);
       }
@@ -773,9 +1214,6 @@ export function estimateBox(
   const cbH = isPositioned ? (borderH !== null ? Math.max(0, borderH - bt - bb) : null) : (parentBox?.cbH ?? vh);
 
   const baseStack = parentBox ? parentBox.containers : [];
-  const ctype = cs.get("container-type").trim().toLowerCase();
-  const isInline = ctype.includes("inline-size");
-  const isSize = /\bsize\b/.test(ctype.replace(/inline-size/g, ""));
   let containers = baseStack;
   if (isInline || isSize) {
     const rawName = cs.get("container-name").trim();
@@ -786,7 +1224,7 @@ export function estimateBox(
         names,
         type: isSize ? "size" : "inline-size",
         inlineSize: contentW,
-        blockSize: contentH,
+        blockSize: isSize ? contentH : null,
         fontSize: fs,
       },
     ];
