@@ -275,15 +275,16 @@ export function subst(value: string, get: (name: string) => string | null, depth
   if (value.length > MAX_SUBST_LEN) return null;
   if (!/(?:var|env)\(/i.test(value) || depth > 20) return value;
   let out = "", i = 0;
+  let invalid = false;
   const lower = value.toLowerCase();
   while (i < value.length) {
     const atVar = lower.indexOf("var(", i);
     const atEnv = lower.indexOf("env(", i);
     const at = atVar < 0 ? atEnv : atEnv < 0 ? atVar : Math.min(atVar, atEnv);
-    if (at < 0) { out += value.slice(i); break; }
+    if (at < 0) { if (!invalid) out += value.slice(i); break; }
     const isEnv = at === atEnv;
-    if (at > 0 && /[\w-]/.test(value[at - 1]!)) { out += value.slice(i, at + 4); i = at + 4; continue; }
-    out += value.slice(i, at);
+    if (at > 0 && /[\w-]/.test(value[at - 1]!)) { if (!invalid) out += value.slice(i, at + 4); i = at + 4; continue; }
+    if (!invalid) out += value.slice(i, at);
     let d = 0, j = at + 3;
     for (; j < value.length; j++) {
       if (value[j] === "(") d++;
@@ -296,15 +297,26 @@ export function subst(value: string, get: (name: string) => string | null, depth
     const fallback = comma < 0 ? null : inner.slice(comma + 1).trim();
     let got = isEnv ? (UA_ENV.has(name) ? "0px" : null) : get(name);
     if (got === null) {
-      if (fallback === null) return null;
+      if (fallback === null) {
+        // Keep scanning remaining top-level var() references so cyclic dependencies after a missing var() are still detected.
+        invalid = true;
+        i = j + 1;
+        continue;
+      }
       got = subst(fallback, get, depth + 1);
-      if (got === null) return null;
+      if (got === null) {
+        invalid = true;
+        i = j + 1;
+        continue;
+      }
     }
-    out += got.trim();
-    if (out.length > MAX_SUBST_LEN) return null;
+    if (!invalid) {
+      out += got.trim();
+      if (out.length > MAX_SUBST_LEN) return null;
+    }
     i = j + 1;
   }
-  if (out.length > MAX_SUBST_LEN) return null;
+  if (invalid || out.length > MAX_SUBST_LEN) return null;
   return subst(out, get, depth + 1);
 }
 function resolveVars(value: string, customs: Map<string, string>): string {

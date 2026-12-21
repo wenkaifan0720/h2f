@@ -3114,5 +3114,49 @@ void main() {
         if (tmp.existsSync()) tmp.deleteSync(recursive: true);
       }
     });
+
+    test('normalizes width="auto" on viewBox-less <svg>, drops hidden <use>/target, and clips nested <svg> viewport', () {
+      final tmp = Directory.systemTemp.createTempSync('h2f_svg_r13_');
+      try {
+        final root = _el(
+          'div',
+          id: 'root',
+          style: const {'display': 'block', 'width': '390px', 'height': '200px'},
+          kids: [
+            _el(
+              'svg',
+              id: 'autoW',
+              style: const {'display': 'block'},
+              svg: '<svg xmlns="http://www.w3.org/2000/svg" width="auto" height="45"><rect width="25" height="25" fill="#f00"/></svg>',
+            ),
+            _el(
+              'svg',
+              id: 'hiddenUse',
+              style: const {'display': 'block', 'width': '45px', 'height': '45px'},
+              svg:
+                  '<svg xmlns="http://www.w3.org/2000/svg" width="45" height="45"><defs><svg id="gem" viewBox="0 0 45 45"><rect width="25" height="25" fill="red"/></svg></defs><use href="#gem" width="45" height="45" display="none"/><rect x="30" y="10" width="8" height="11" fill="blue"/></svg>',
+            ),
+            _el(
+              'svg',
+              id: 'clippedUse',
+              style: const {'display': 'block', 'width': '100px', 'height': '45px'},
+              svg:
+                  '<svg xmlns="http://www.w3.org/2000/svg" width="100" height="45"><defs><svg id="gem2" viewBox="0 0 45 45"><rect x="48" width="25" height="25" fill="red"/></svg></defs><use href="#gem2" width="45" height="45"/><rect x="30" y="10" width="8" height="11" fill="blue"/></svg>',
+            ),
+          ],
+        );
+        final emitted = emitPages(
+          [_makePage(root, id: 'r13_svg')],
+          tmp.path,
+          const Options(plain: true, states: false),
+        );
+        final code = emitted.files.map((p) => File(p).readAsStringSync()).join('\n');
+        expect(code, isNot(contains('width="auto"')));
+        expect(code, contains('width="300" height="45"'));
+        expect(code, contains('clip-path="url(#'));
+      } finally {
+        if (tmp.existsSync()) tmp.deleteSync(recursive: true);
+      }
+    });
   });
 }

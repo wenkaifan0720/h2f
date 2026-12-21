@@ -157,8 +157,20 @@ test("readHtml drops overridden root svg opacity attr and clears unused/transpar
   expect(findSvg(readHtml(nestedCssHtml, { viewport: { width: 390, height: 844 }, ranges: false, states: false, scheme: "light" }).page.root).svg).not.toContain('width="0"');
 
   // CSS Variables Level 1 §3: cyclic custom properties become guaranteed-invalid (ignoring internal fallback).
-  const cycHtml = '<!doctype html><html><body><div id="a" style="--foo:var(--foo, transparent);color:var(--foo, red)">A</div><div id="b" style="--foo:var(--foo, blue);color:var(--foo, transparent)">B</div><div id="c" style="--x:var(--y, red);--y:var(--x, red);color:var(--x, transparent)">C</div></body></html>';
+  const cycHtml = '<!doctype html><html><body><div id="a" style="--foo:var(--foo, transparent);color:var(--foo, red)">A</div><div id="b" style="--foo:var(--foo, blue);color:var(--foo, transparent)">B</div><div id="c" style="--x:var(--y, red);--y:var(--x, red);color:var(--x, transparent)">C</div><div id="d" style="--g:red;--a:var(--b,var(--g));--b:var(--missing) var(--a);color:var(--a,transparent)">D</div><div id="e" style="--b:red;--a:var(--b,var(--a));color:var(--a,transparent)">E</div></body></html>';
   const cycPage = readHtml(cycHtml, { viewport: { width: 390, height: 844 }, ranges: false, states: false, scheme: "light" }).page;
   const divs = walk(cycPage.root).filter((n: any) => n.tag === "div");
-  expect(divs.map((d: any) => d.text.color)).toEqual(["rgb(255, 0, 0)", "rgba(0, 0, 0, 0)", "rgba(0, 0, 0, 0)"]);
+  expect(divs.map((d: any) => d.text.color)).toEqual(["rgb(255, 0, 0)", "rgba(0, 0, 0, 0)", "rgba(0, 0, 0, 0)", "rgba(0, 0, 0, 0)", "rgb(255, 0, 0)"]);
+
+  // Inner SVG clip-path inset(100% 0 0) / inset(calc(50%)) / rotate:x 90deg collapse, while cancelling rotateX(90deg) rotateX(-90deg) stays visible.
+  for (const css of [".h{clip-path:inset(100% 0 0)}", ".h{clip-path:inset(calc(50%))}", ".h{rotate:x 90deg}"]) {
+    const h = `<!doctype html><html><head><style>${css}</style></head><body><svg width="45" height="45"><g class="h"><rect width="25" height="25" fill="red"/></g></svg></body></html>`;
+    expect(findSvg(readHtml(h, { viewport: { width: 390, height: 844 }, ranges: false, states: false, scheme: "light" }).page.root).svg).toContain('display="none"');
+  }
+  const rotCancelHtml = '<!doctype html><html><body><svg width="45" height="45"><g style="transform:rotateX(90deg) rotateX(-90deg)"><rect width="25" height="25" fill="red"/></g></svg></body></html>';
+  expect(findSvg(readHtml(rotCancelHtml, { viewport: { width: 390, height: 844 }, ranges: false, states: false, scheme: "light" }).page.root).svg).not.toContain('display="none"');
+
+  // Inline style="visibility:hidden" on root <svg> with a visible child strips visibility from inline style too.
+  const visInlineHtml = '<!doctype html><html><body><svg width="45" height="45" style="visibility:hidden"><rect width="25" height="25" fill="red"/><g visibility="visible"><rect x="30" y="10" width="8" height="11" fill="blue"/></g></svg></body></html>';
+  expect(findSvg(readHtml(visInlineHtml, { viewport: { width: 390, height: 844 }, ranges: false, states: false, scheme: "light" }).page.root).svg).not.toMatch(/<svg[^>]*visibility\s*:\s*hidden/i);
 });
