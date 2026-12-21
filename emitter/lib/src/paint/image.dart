@@ -1797,13 +1797,19 @@ extension _SvgSpritesAndTextPath on Emitter {
               target.attrs['x'] != null ||
               target.attrs['y'] != null ||
               targetTransform != null;
+          final targetClip = _inlineStyleProp(target.attrs['style'], 'clip-path') ?? target.attrs['clip-path'];
           if (target.tag == 'symbol' && singleUse && !outerHasViewBox && !hasPosOrSize && target.viewBox != null) {
             hoistedViewBox = target.viewBox;
             hoistedPar = target.preserveAspectRatio;
             var res = targetPresEntries.isEmpty ? inner : '<g ${targetPresEntries.join(' ')}>$inner</g>';
+            if (targetClip != null && targetClip.trim().toLowerCase() != 'none') {
+              res = '<g clip-path="${targetClip.replaceAll('"', "'")}">$res</g>';
+            }
+            final useClip = _inlineStyleProp(attrs['style'], 'clip-path') ?? attrs['clip-path'];
             final gAttrs = [
               if (transform != null) 'transform="$transform"',
               if (opacity != null) 'opacity="$opacity"',
+              if (useClip != null && useClip.trim().toLowerCase() != 'none') 'clip-path="${useClip.replaceAll('"', "'")}"',
               ...presEntries,
             ].join(' ');
             if (gAttrs.isNotEmpty) res = '<g $gAttrs>$res</g>';
@@ -1835,6 +1841,11 @@ extension _SvgSpritesAndTextPath on Emitter {
           final targetH = effHVal ?? outerVpH ?? (hasValidVb ? vbParts[3]! : null);
 
           String instanceBody = wrappedInner;
+          // SVG 2 §5.6 & CSS Masking 1: `clip-path` on the referenced `<svg>` / `<symbol>`
+          // is evaluated in the target's own inner `viewBox` user coordinate space (inside the viewBox transform).
+          if (targetClip != null && targetClip.trim().toLowerCase() != 'none') {
+            instanceBody = '<g clip-path="${targetClip.replaceAll('"', "'")}">$instanceBody</g>';
+          }
           if (hasValidVb && targetW != null && targetH != null) {
             final vx = vbParts[0]!, vy = vbParts[1]!, vw = vbParts[2]!, vh = vbParts[3]!;
             final par = (target.preserveAspectRatio ?? 'xMidYMid meet').trim();
@@ -1868,10 +1879,6 @@ extension _SvgSpritesAndTextPath on Emitter {
             final clipId = '__h2f_uc_${useClipSeq++}';
             addedClipDefs.add('<clipPath id="$clipId"><rect width="${fmt(targetW)}" height="${fmt(targetH)}"/></clipPath>');
             instanceBody = '<g clip-path="url(#$clipId)">$instanceBody</g>';
-          }
-          final targetClip = _inlineStyleProp(target.attrs['style'], 'clip-path') ?? target.attrs['clip-path'];
-          if (targetClip != null && targetClip.trim().toLowerCase() != 'none') {
-            instanceBody = '<g clip-path="${targetClip.replaceAll('"', "'")}">$instanceBody</g>';
           }
           if (targetOpacity != null) {
             instanceBody = '<g opacity="$targetOpacity">$instanceBody</g>';
@@ -2597,9 +2604,11 @@ extension _ResponsiveSvg on Emitter {
         var nh = parentVp.$2;
         String? existingTransform;
         var overflowVisible = false;
-        final keptAttrs = <RegExpMatch>[];
+        final keptAttrs = <String>[];
         String? nestedVb;
         String? nestedPar;
+        String? nestedClipAttr;
+        String? nestedClipStyle;
         for (final am in _svgAttrRx.allMatches(attrPart)) {
           final an = am[2]!.toLowerCase();
           final av = am[5]!;
@@ -2619,15 +2628,32 @@ extension _ResponsiveSvg on Emitter {
             existingTransform = av;
           } else if (an == 'overflow') {
             overflowVisible = av.trim().toLowerCase() == 'visible';
+          } else if (an == 'clip-path') {
+            nestedClipAttr = av;
           } else if (an == 'style') {
             if (RegExp(r'\boverflow\s*:\s*visible\b', caseSensitive: false).hasMatch(av)) {
               overflowVisible = true;
             }
-            keptAttrs.add(am);
+            final stClip = _inlineStyleProp(av, 'clip-path');
+            if (stClip != null) {
+              nestedClipStyle = stClip;
+              final restStyle = av
+                  .split(';')
+                  .map((p) => p.trim())
+                  .where((p) => p.isNotEmpty && p.split(':')[0].trim().toLowerCase() != 'clip-path')
+                  .join('; ');
+              if (restStyle.isNotEmpty) {
+                keptAttrs.add('${am[1]}${am[2]}${am[3]}${am[4]}$restStyle${am[4]}');
+              }
+            } else {
+              keptAttrs.add(am[0]!);
+            }
           } else if (an != 'xmlns') {
-            keptAttrs.add(am);
+            keptAttrs.add(am[0]!);
           }
         }
+        final nestedClip = nestedClipStyle ?? nestedClipAttr;
+        final hasNestedClip = !isSelfClosing && nestedClip != null && nestedClip.trim().toLowerCase() != 'none';
         var childVp = (nw, nh);
         String? vbTransform;
         if (nestedVb != null) {
@@ -2668,7 +2694,7 @@ extension _ResponsiveSvg on Emitter {
           childVp = (_SvgAffine(0, 0, vw), _SvgAffine(0, 0, vh));
         }
         final shouldClip = !isSelfClosing && !overflowVisible;
-        final closeCount = 1 + (shouldClip ? 1 : 0) + (!isSelfClosing && vbTransform != null ? 1 : 0);
+        final closeCount = 1 + (shouldClip ? 1 : 0) + (!isSelfClosing && vbTransform != null ? 1 : 0) + (hasNestedClip ? 1 : 0);
         if (!isSelfClosing) {
           vpStack.add(childVp);
           svgTagStack.add((flattened: true, closeCount: closeCount));
@@ -2691,8 +2717,8 @@ extension _ResponsiveSvg on Emitter {
           }
           addLit('"');
         }
-        for (final am in keptAttrs) {
-          addLit(am[0]!);
+        for (final attrText in keptAttrs) {
+          addLit(attrText);
         }
         if (shouldClip) {
           final clipId = allocClipId();
@@ -2706,6 +2732,9 @@ extension _ResponsiveSvg on Emitter {
         }
         if (!isSelfClosing && vbTransform != null) {
           addLit('<g transform="$vbTransform">');
+        }
+        if (hasNestedClip) {
+          addLit('<g clip-path="${nestedClip.replaceAll('"', "'")}">');
         }
         continue;
       }

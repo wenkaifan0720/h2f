@@ -450,10 +450,22 @@ function svgCollapsedByCss(cs: Style): boolean {
   }
   const tf = cs.resolved("transform").trim();
   if (tf && tf.toLowerCase() !== "none") {
+    type Mat3 = [number, number, number, number, number, number, number, number, number];
+    const mul3 = (a: Mat3, b: Mat3): Mat3 => [
+      a[0] * b[0] + a[1] * b[3] + a[2] * b[6],
+      a[0] * b[1] + a[1] * b[4] + a[2] * b[7],
+      a[0] * b[2] + a[1] * b[5] + a[2] * b[8],
+      a[3] * b[0] + a[4] * b[3] + a[5] * b[6],
+      a[3] * b[1] + a[4] * b[4] + a[5] * b[7],
+      a[3] * b[2] + a[4] * b[5] + a[5] * b[8],
+      a[6] * b[0] + a[7] * b[3] + a[8] * b[6],
+      a[6] * b[1] + a[7] * b[4] + a[8] * b[7],
+      a[6] * b[2] + a[7] * b[5] + a[8] * b[8],
+    ];
+    let mat: Mat3 = [1, 0, 0, 0, 1, 0, 0, 0, 1];
+    let exact = true;
     const fnRe = /\b([a-z][a-z0-9]*)\s*\(/gi;
     let m: RegExpExecArray | null;
-    let runAxis: "x" | "y" | null = null;
-    let runSum = 0;
     while ((m = fnRe.exec(tf)) !== null) {
       const fn = m[1]!.toLowerCase();
       const open = m.index + m[0].length - 1;
@@ -464,56 +476,103 @@ function svgCollapsedByCss(cs: Style): boolean {
         else if (tf[j] === ")") depth--;
         j++;
       }
-      if (depth !== 0) continue;
+      if (depth !== 0) { exact = false; continue; }
       const inner = tf.slice(open + 1, j - 1).trim();
       const commaArgs = svgSplitTopLevel(inner, ",");
       const args = commaArgs.length > 1 ? commaArgs : svgSplitTopLevel(inner, " ");
-      if (fn === "scale" || fn === "scalex" || fn === "scaley" || fn === "scalez" || fn === "scale3d") {
-        if (args.some((a) => { const n = svgParseScalar(a); return n !== null && Math.abs(n) <= 1e-6; })) return true;
-        runAxis = null;
-        runSum = 0;
+      if (fn === "translate" || fn === "translatex" || fn === "translatey" || fn === "translatez" || fn === "translate3d" || fn === "perspective") {
+        // Linear 3x3 part is identity.
+      } else if (fn === "scale" || fn === "scalex" || fn === "scaley" || fn === "scalez" || fn === "scale3d") {
+        const nums = args.map(svgParseScalar);
+        if (nums.some((n) => n !== null && Math.abs(n) <= 1e-6)) return true;
+        if (nums.length >= 1 && nums.every((n): n is number => n !== null)) {
+          const sx = fn === "scaley" || fn === "scalez" ? 1 : nums[0]!;
+          const sy = fn === "scalex" || fn === "scalez" ? 1 : fn === "scaley" ? nums[0]! : (nums[1] ?? nums[0]!);
+          const sz = fn === "scalez" ? nums[0]! : fn === "scale3d" ? (nums[2] ?? 1) : 1;
+          mat = mul3(mat, [sx, 0, 0, 0, sy, 0, 0, 0, sz]);
+        } else {
+          exact = false;
+        }
       } else if (fn === "matrix" && args.length >= 4) {
         const vals = args.slice(0, 4).map(svgParseScalar);
-        if (vals.every((v): v is number => v !== null) && Math.abs(vals[0]! * vals[3]! - vals[1]! * vals[2]!) <= 1e-6) return true;
-        runAxis = null;
-        runSum = 0;
+        if (vals.every((v): v is number => v !== null)) {
+          if (Math.abs(vals[0]! * vals[3]! - vals[1]! * vals[2]!) <= 1e-6) return true;
+          mat = mul3(mat, [vals[0]!, vals[2]!, 0, vals[1]!, vals[3]!, 0, 0, 0, 1]);
+        } else {
+          exact = false;
+        }
       } else if (fn === "matrix3d" && args.length >= 16) {
         const vals = args.slice(0, 16).map(svgParseScalar);
         if (vals.every((v): v is number => v !== null)) {
-          const det3 =
-            vals[0]! * (vals[5]! * vals[10]! - vals[6]! * vals[9]!) -
-            vals[1]! * (vals[4]! * vals[10]! - vals[6]! * vals[8]!) +
-            vals[2]! * (vals[4]! * vals[9]! - vals[5]! * vals[8]!);
+          const m3: Mat3 = [vals[0]!, vals[4]!, vals[8]!, vals[1]!, vals[5]!, vals[9]!, vals[2]!, vals[6]!, vals[10]!];
+          const det3 = m3[0] * (m3[4] * m3[8] - m3[5] * m3[7]) - m3[1] * (m3[3] * m3[8] - m3[5] * m3[6]) + m3[2] * (m3[3] * m3[7] - m3[4] * m3[6]);
           if (Math.abs(det3) <= 1e-6) return true;
+          mat = mul3(mat, m3);
+        } else {
+          exact = false;
         }
-        runAxis = null;
-        runSum = 0;
+      } else if ((fn === "rotate" || fn === "rotatez") && args.length >= 1) {
+        const deg = svgParseAngleDeg(args[0]!);
+        if (deg !== null) {
+          const r = (deg * Math.PI) / 180, c = Math.cos(r), s = Math.sin(r);
+          mat = mul3(mat, [c, -s, 0, s, c, 0, 0, 0, 1]);
+        } else {
+          exact = false;
+        }
       } else if (fn === "rotatex" && args.length >= 1) {
         const deg = svgParseAngleDeg(args[0]!);
         if (deg !== null) {
-          if (Math.abs(Math.cos((deg * Math.PI) / 180)) <= 1e-6) return true;
-          if (runAxis === "x") runSum += deg;
-          else { runAxis = "x"; runSum = deg; }
-          if (Math.abs(Math.cos((runSum * Math.PI) / 180)) <= 1e-6) return true;
+          const r = (deg * Math.PI) / 180, c = Math.cos(r), s = Math.sin(r);
+          if (Math.abs(c) <= 1e-6) return true;
+          mat = mul3(mat, [1, 0, 0, 0, c, -s, 0, s, c]);
         } else {
-          runAxis = null;
-          runSum = 0;
+          exact = false;
         }
       } else if (fn === "rotatey" && args.length >= 1) {
         const deg = svgParseAngleDeg(args[0]!);
         if (deg !== null) {
-          if (Math.abs(Math.cos((deg * Math.PI) / 180)) <= 1e-6) return true;
-          if (runAxis === "y") runSum += deg;
-          else { runAxis = "y"; runSum = deg; }
-          if (Math.abs(Math.cos((runSum * Math.PI) / 180)) <= 1e-6) return true;
+          const r = (deg * Math.PI) / 180, c = Math.cos(r), s = Math.sin(r);
+          if (Math.abs(c) <= 1e-6) return true;
+          mat = mul3(mat, [c, 0, s, 0, 1, 0, -s, 0, c]);
         } else {
-          runAxis = null;
-          runSum = 0;
+          exact = false;
+        }
+      } else if (fn === "rotate3d" && args.length >= 4) {
+        const ux = svgParseScalar(args[0]!), uy = svgParseScalar(args[1]!), uz = svgParseScalar(args[2]!);
+        const deg = svgParseAngleDeg(args[3]!);
+        if (ux !== null && uy !== null && uz !== null && deg !== null) {
+          const len = Math.hypot(ux, uy, uz);
+          if (len > 1e-9) {
+            const nx = ux / len, ny = uy / len, nz = uz / len;
+            const r = (deg * Math.PI) / 180, c = Math.cos(r), s = Math.sin(r), t = 1 - c;
+            mat = mul3(mat, [
+              t * nx * nx + c, t * nx * ny - s * nz, t * nx * nz + s * ny,
+              t * nx * ny + s * nz, t * ny * ny + c, t * ny * nz - s * nx,
+              t * nx * nz - s * ny, t * ny * nz + s * nx, t * nz * nz + c,
+            ]);
+          }
+        } else {
+          exact = false;
+        }
+      } else if ((fn === "skew" || fn === "skewx" || fn === "skewy") && args.length >= 1) {
+        const ax = fn === "skewy" ? 0 : svgParseAngleDeg(args[0]!);
+        const ay = fn === "skewx" ? 0 : fn === "skewy" ? svgParseAngleDeg(args[0]!) : (args[1] ? svgParseAngleDeg(args[1]!) : 0);
+        if (ax !== null && ay !== null) {
+          const rx = (ax * Math.PI) / 180, ry = (ay * Math.PI) / 180;
+          if (Math.abs(Math.cos(rx)) <= 1e-6 || Math.abs(Math.cos(ry)) <= 1e-6) return true;
+          mat = mul3(mat, [1, Math.tan(rx), 0, Math.tan(ry), 1, 0, 0, 0, 1]);
+        } else {
+          exact = false;
         }
       } else {
-        runAxis = null;
-        runSum = 0;
+        exact = false;
       }
+    }
+    if (exact) {
+      const det2 = mat[0] * mat[4] - mat[1] * mat[3];
+      if (Math.abs(det2) <= 1e-6) return true;
+      const det3 = mat[0] * (mat[4] * mat[8] - mat[5] * mat[7]) - mat[1] * (mat[3] * mat[8] - mat[5] * mat[6]) + mat[2] * (mat[3] * mat[7] - mat[4] * mat[6]);
+      if (Math.abs(det3) <= 1e-6) return true;
     }
   }
   const filter = cs.resolved("filter").trim();
