@@ -158,7 +158,7 @@ export class Style {
   constructor(
     readonly parent: Style | null,
     readonly winners: Map<string, Winner>,
-    readonly opts: { root: Style | null; isRoot: boolean; pseudo: string | null; tag: string; menuSelect?: boolean; note: Note; flexParent?: boolean; markerOutside?: boolean },
+    readonly opts: { root: Style | null; isRoot: boolean; pseudo: string | null; tag: string; menuSelect?: boolean; note: Note; flexParent?: boolean; markerOutside?: boolean; containerSize?: () => { w: number; h: number } | null },
   ) {}
 
   fontSize(): number {
@@ -338,6 +338,8 @@ export class Style {
       // viewport units against the page's viewport (static: small, large and dynamic are the same)
       const vu = /^(s|l|d)?(vw|vh|vi|vb|vmin|vmax)$/.exec(u);
       if (vu) { const w = VIEWPORT.width / 100, h = VIEWPORT.height / 100; const k = vu[2]; return t.n * (k === "vw" || k === "vi" ? w : k === "vh" || k === "vb" ? h : k === "vmin" ? Math.min(w, h) : Math.max(w, h)); }
+      const cqu = /^(cqw|cqh|cqi|cqb|cqmin|cqmax)$/.exec(u);
+      if (cqu) { const c = this.opts.containerSize?.() ?? { w: VIEWPORT.width, h: VIEWPORT.height }; const k = cqu[1]; return (t.n / 100) * (k === "cqw" || k === "cqi" ? c.w : k === "cqh" || k === "cqb" ? c.h : k === "cqmin" ? Math.min(c.w, c.h) : Math.max(c.w, c.h)); }
       return null;
     }
     if (t.t === "fn" && /^(calc|min|max|clamp)$/i.test(t.name)) return this.evalCalc(t, emBase, pctBase);
@@ -417,11 +419,13 @@ export class Style {
       if (u === "%" && pctBase !== undefined) return { v: (t.n / 100) * pctBase, dim: 1 };
       const vu = /^(s|l|d)?(vw|vh|vi|vb|vmin|vmax)$/.exec(u);
       if (vu) { const w = VIEWPORT.width / 100, h = VIEWPORT.height / 100; const k = vu[2]; return { v: t.n * (k === "vw" || k === "vi" ? w : k === "vh" || k === "vb" ? h : k === "vmin" ? Math.min(w, h) : Math.max(w, h)), dim: 1 }; }
+      const cqu = /^(cqw|cqh|cqi|cqb|cqmin|cqmax)$/.exec(u);
+      if (cqu) { const c = this.opts.containerSize?.() ?? { w: VIEWPORT.width, h: VIEWPORT.height }; const k = cqu[1]; return { v: (t.n / 100) * (k === "cqw" || k === "cqi" ? c.w : k === "cqh" || k === "cqb" ? c.h : k === "cqmin" ? Math.min(c.w, c.h) : Math.max(c.w, c.h)), dim: 1 }; }
       return null;
     }
     const mc = evalMathConst(t);
     if (mc !== null) return { v: mc, dim: 0 };
-    if (t.t === "fn" && /^(calc|min|max|clamp)$/i.test(t.name)) return this.evalDimCalc(t, emBase, pctBase);
+    if (t.t === "fn" && /^(calc|min|max|clamp|abs)$/i.test(t.name)) return this.evalDimCalc(t, emBase, pctBase);
     if (t.t === "fn" && t.name.toLowerCase() === "env") {
       const args = splitComma(t.args);
       if (args.length < 2) return { v: 0, dim: 1 };
@@ -438,6 +442,7 @@ export class Style {
       const dim = items[0]!.dim;
       if (items.some((a) => a.dim !== dim)) return null;
       const ns = items.map((a) => a.v);
+      if (name === "abs" && ns.length === 1) return { v: Math.abs(ns[0]!), dim };
       if (name === "min") return { v: Math.min(...ns), dim };
       if (name === "max") return { v: Math.max(...ns), dim };
       if (name === "clamp" && ns.length === 3) return { v: Math.max(ns[0]!, Math.min(ns[1]!, ns[2]!)), dim };
@@ -490,13 +495,18 @@ export class Style {
 
   /** em, rem and absolute units in px, the rest as written (the resolver's absolutize). */
   absolutize(value: string, emBase: number): string {
-    if (!/\d(?:r?em|in|cm|mm|q|pt|pc|r?ex|r?ch|r?cap|r?ic|r?lh)\b/i.test(value)) return value;
-    const re = /(?<![\w.-])(-?(?:\d+\.?\d*|\.\d+)(?:e[+-]?\d+)?)(rem|em|in|cm|mm|q|pt|pc|rex|ex|rch|ch|rcap|cap|ric|ic|rlh|lh)\b/gi;
+    if (!/\d(?:r?em|in|cm|mm|q|pt|pc|r?ex|r?ch|r?cap|r?ic|r?lh|cq(?:w|h|i|b|min|max))\b/i.test(value)) return value;
+    const re = /(?<![\w.-])(-?(?:\d+\.?\d*|\.\d+)(?:e[+-]?\d+)?)(rem|em|in|cm|mm|q|pt|pc|rex|ex|rch|ch|rcap|cap|ric|ic|rlh|lh|cqw|cqh|cqi|cqb|cqmin|cqmax)\b/gi;
     return outsideQuotedAndUrls(value, (s) => s.replace(re, (all, num, unit) => {
       const u = unit.toLowerCase(), n = parseFloat(num);
       if (u === "rem") return fmt(n * this.rootFontSize()) + "px";
       if (u === "em") return fmt(n * emBase) + "px";
       if (u in ABS_UNIT) return fmt(n * ABS_UNIT[u]!) + "px";
+      if (u.startsWith("cq")) {
+        const c = this.opts.containerSize?.() ?? { w: VIEWPORT.width, h: VIEWPORT.height };
+        const base = u === "cqw" || u === "cqi" ? c.w : u === "cqh" || u === "cqb" ? c.h : u === "cqmin" ? Math.min(c.w, c.h) : Math.max(c.w, c.h);
+        return fmt((n / 100) * base) + "px";
+      }
       const laidOut = !this.inNoneTree();
       if (u === "lh") { const lh = this.resolved("line-height"); if (/px$/.test(lh)) return fmt(n * probeUnit(parseFloat(lh), laidOut)) + "px"; }
       if (u === "rlh" && this.opts.root) { const lh = this.opts.root.resolved("line-height"); if (/px$/.test(lh)) return fmt(n * probeUnit(parseFloat(lh), laidOut)) + "px"; }
@@ -581,6 +591,18 @@ export class Style {
       // -webkit-flex and -webkit-inline-flex are aliases Chrome computes as flex and inline-flex (the matched rule, the
       // node's style, keeps the prefixed word); -webkit-box stays a value of its own
       case "display": { const k = v.trim().toLowerCase(); return k === "-webkit-flex" ? "flex" : k === "-webkit-inline-flex" ? "inline-flex" : v; }
+      case "opacity": case "fill-opacity": case "stroke-opacity": case "stop-opacity": {
+        if (v.includes("(")) {
+          const toks = parts(tokenize(v));
+          if (toks.length === 1 && toks[0]!.t === "fn" && /^(calc|min|max|clamp|abs)$/i.test(toks[0]!.name)) {
+            const res = this.evalDimCalc(toks[0]!, fs());
+            if (res !== null && res.dim === 0 && Number.isFinite(res.v)) {
+              return fmtNum(Math.max(0, Math.min(1, res.v)));
+            }
+          }
+        }
+        return v;
+      }
     }
     // stroke-dasharray: a comma list, lengths in px (a bare number is px), as getComputedStyle writes it
     if (prop === "stroke-dasharray" && v !== "none") return v.trim().split(/[\s,]+/).filter(Boolean).map((t) => (/^-?[\d.]+(e[+-]?\d+)?$/i.test(t) ? fmtNum(parseFloat(t)) + "px" : t)).join(", ");

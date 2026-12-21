@@ -1450,6 +1450,48 @@ extension _Flow on Emitter {
     final explicitGap =
         !options.referenceOnly &&
         (hasCompensatedNegMargin || ((hasAutoTop || hasAutoBottom) && (gapX != null || gap != 0)));
+    final shrinkFullSvgNodes = <Node>{};
+    if (!options.referenceOnly &&
+        !reverse &&
+        !hasActiveGrow &&
+        !hasAutoTop &&
+        !hasAutoBottom &&
+        !canOverflowCol &&
+        !canOverflowUnstretchedRow &&
+        justify == 'MainAxisAlignment.start' &&
+        kids.length >= 2) {
+      final candidates = <Node>[];
+      for (final k in kids) {
+        if (k is Node &&
+            !k.hasRepeat &&
+            _isFullHeightShareSvg(k) &&
+            (_num(k['flex-shrink']) ?? 1) > 0 &&
+            ((parseLen(k['min-height'])?.isAuto ?? true) || (parseLen(k['min-height'])?.isZero ?? false))) {
+          candidates.add(k);
+        }
+      }
+      if (candidates.isNotEmpty && candidates.length < kids.length) {
+        var otherH = gap * (kids.length - 1);
+        var otherOk = true;
+        for (final k in kids) {
+          if (k is Node && candidates.contains(k)) continue;
+          if (k is Run) {
+            otherH += _lineHeightPx(n.text ?? _inheritedText(n));
+          } else {
+            final kn = k as Node;
+            final eh = _estColumnItemHeight(kn);
+            if (eh == null) {
+              otherOk = false;
+              break;
+            }
+            otherH += eh + _pxOf(kn, 'margin-top') + _pxOf(kn, 'margin-bottom');
+          }
+        }
+        if (otherOk && otherH <= mathViewportHeight - 48.0) {
+          shrinkFullSvgNodes.addAll(candidates);
+        }
+      }
+    }
     for (var i = 0; i < kids.length; i++) {
       final k = kids[i];
       if (explicitGap && i > 0) {
@@ -1543,6 +1585,8 @@ extension _Flow on Emitter {
               )
             : item;
         item = Call('Expanded', named: {'flex': f == 1 ? null : Lit('$f'), 'child': overflowChild});
+      } else if (shrinkFullSvgNodes.contains(kn)) {
+        item = Call('Expanded', named: {'child': item});
       }
       children.add(_wrapSlotLoop(kn, item));
       if (autoBottom) children.add(Call('Spacer'));
@@ -1584,7 +1628,8 @@ extension _Flow on Emitter {
       'Column',
       named: {
         // Not stretched, it is as tall as its items, in more room.
-        'mainAxisSize': (aligned || shrinkWrapH || canMinHJustify || canOverflowCol || canOverflowUnstretchedRow || inUnstretchedRowFlex)
+        'mainAxisSize': shrinkFullSvgNodes.isEmpty &&
+                (aligned || shrinkWrapH || canMinHJustify || canOverflowCol || canOverflowUnstretchedRow || inUnstretchedRowFlex)
             ? const Lit('MainAxisSize.min')
             : null,
         'mainAxisAlignment': (justify == 'MainAxisAlignment.start' || aligned || canOverflowCol) ? null : Lit(justify),
@@ -1594,6 +1639,28 @@ extension _Flow on Emitter {
         'children': ListX(children, flexOrder: _flexOrderFor(n, children.length)),
       },
     );
+    if (shrinkFullSvgNodes.isNotEmpty && !(tightH && boundedH)) {
+      col = Call(
+        'LayoutBuilder',
+        named: {
+          'builder': Fn(
+            'context, constraints',
+            Call(
+              'SizedBox',
+              named: {
+                'height': const Lit(
+                  'constraints.maxHeight.isFinite ? constraints.maxHeight : (constraints.minHeight > 0 ? constraints.minHeight : MediaQuery.sizeOf(context).height)',
+                  k: false,
+                ),
+                'child': col,
+              },
+              ctorConst: false,
+            ),
+          ),
+        },
+        ctorConst: false,
+      );
+    }
     if (canOverflowCol || canOverflowUnstretchedRow) {
       final vAl = canOverflowCol
           ? switch (justify) {
@@ -1615,6 +1682,11 @@ extension _Flow on Emitter {
     }
     return col;
   }
+
+  static final _fullHeightSvgAttrRx = RegExp(r'''<svg\b[^>]*\sheight\s*=\s*["']\s*100%\s*["']''', caseSensitive: false);
+
+  bool _isFullHeightShareSvg(Node k) =>
+      k.tag == 'svg' && (_isFullHeightShare(k) || (k.svg != null && _fullHeightSvgAttrRx.hasMatch(k.svg!)));
 
   static const _columnAligns = {'CrossAxisAlignment.start', 'CrossAxisAlignment.center', 'CrossAxisAlignment.end'};
 

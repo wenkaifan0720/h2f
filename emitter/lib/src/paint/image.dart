@@ -3144,7 +3144,7 @@ extension _ResponsiveSvg on Emitter {
     final keptAttrs = cleanRootAttrs(open);
 
     // Case 1: `overflow="visible"` on root `<svg>` -> expand SVG canvas to content union & paint via Clip.none Stack.
-    if (overflowVisible && staticW != null && staticH != null && staticW > 0 && staticH > 0) {
+    if (overflowVisible && !wIsPct && !hIsPct && staticW != null && staticH != null && staticW > 0 && staticH > 0) {
       final double sx, sy, tx, ty;
       if (isParNone) {
         sx = staticW / vw;
@@ -3213,7 +3213,7 @@ extension _ResponsiveSvg on Emitter {
       }
     }
 
-    if (isParNone || isSlice) return null;
+    if (!overflowVisible && (isParNone || isSlice)) return null;
 
     // Case 2a: Static non-matching aspect ratio (`OffBoxLetter` 48x24 with viewBox 0 0 24 24).
     if (!wIsPct && !hIsPct && staticW != null && staticH != null && staticW > 0 && staticH > 0) {
@@ -3230,19 +3230,92 @@ extension _ResponsiveSvg on Emitter {
       return (staticMarkup: rewritten, widget: null);
     }
 
-    // Case 2b: Dynamic percentage root dimension (`FluidRow` width="100%" height="24", `TallClip` width="24" height="100%").
+    // Case 2b: Dynamic percentage root dimension (`FluidRow` width="100%" height="24", `DrawHalfWide` width="50%", `DrawFluidBox` overflow="visible", `TallClip` width="24" height="100%").
     if (wIsPct || hIsPct) {
       final wFactor = wIsPct ? ((double.tryParse(wAttrRaw.substring(0, wAttrRaw.length - 1).trim()) ?? 100.0) / 100.0) : null;
       final hFactor = hIsPct ? ((double.tryParse(hAttrRaw.substring(0, hAttrRaw.length - 1).trim()) ?? 100.0) / 100.0) : null;
+      // When the parent constraint is finite (`FlexCell(crossSizeFraction:)` or `FractionallySizedBox`),
+      // it already applied the percentage share; only apply `wFactor`/`hFactor` on the unbounded fallback.
       final wExpr = wFactor != null
-          ? '(box.maxWidth.isFinite && box.maxWidth > 0 ? box.maxWidth : MediaQuery.sizeOf(context).width)${wFactor == 1.0 ? '' : ' * ${_fmtSvgNum(wFactor)}'}'
+          ? '(box.maxWidth.isFinite && box.maxWidth > 0 ? box.maxWidth : MediaQuery.sizeOf(context).width${wFactor == 1.0 ? '' : ' * ${_fmtSvgNum(wFactor)}'})'
           : (staticW != null && staticW > 0 ? _fmtSvgNum(staticW) : _fmtSvgNum(vw));
       final hExpr = hFactor != null
-          ? '(box.maxHeight.isFinite && box.maxHeight > 0 ? box.maxHeight : MediaQuery.sizeOf(context).height)${hFactor == 1.0 ? '' : ' * ${_fmtSvgNum(hFactor)}'}'
+          ? '(box.maxHeight.isFinite && box.maxHeight > 0 ? box.maxHeight : MediaQuery.sizeOf(context).height${hFactor == 1.0 ? '' : ' * ${_fmtSvgNum(hFactor)}'})'
           : (staticH != null && staticH > 0 ? _fmtSvgNum(staticH) : _fmtSvgNum(vh));
       final escKept = _escapeDartTemplateLiteral(keptAttrs);
       final escDefs = _escapeDartTemplateLiteral(defsPart);
       final escBody = _escapeDartTemplateLiteral(bodyPart);
+      if (overflowVisible) {
+        final scaleSetup = isParNone
+            ? 'final sx = w / ${_fmtSvgNum(vw)}; final sy = h / ${_fmtSvgNum(vh)}; '
+              'final tx = -${_fmtSvgNum(vx)} * sx; final ty = -${_fmtSvgNum(vy)} * sy; '
+            : 'final sx = (w / ${_fmtSvgNum(vw)}) ${isSlice ? '>' : '<'} (h / ${_fmtSvgNum(vh)}) ? (w / ${_fmtSvgNum(vw)}) : (h / ${_fmtSvgNum(vh)}); '
+              'final sy = sx; '
+              'final tx = (w - ${_fmtSvgNum(vw)} * sx) * ${_fmtSvgNum(ax)} - ${_fmtSvgNum(vx)} * sx; '
+              'final ty = (h - ${_fmtSvgNum(vh)} * sy) * ${_fmtSvgNum(ay)} - ${_fmtSvgNum(vy)} * sy; ';
+        final scaleAttr = isParNone ? r'scale(${sx.toStringAsFixed(6)}, ${sy.toStringAsFixed(6)})' : r'scale(${sx.toStringAsFixed(6)})';
+        final tpl =
+            "'<svg$escKept width=\"\${exW.toStringAsFixed(2)}\" height=\"\${exH.toStringAsFixed(2)}\" viewBox=\"\${exMinX.toStringAsFixed(2)} \${exMinY.toStringAsFixed(2)} \${exW.toStringAsFixed(2)} \${exH.toStringAsFixed(2)}\">$escDefs<g transform=\"translate(\${tx.toStringAsFixed(3)}, \${ty.toStringAsFixed(3)}) $scaleAttr\">$escBody</g></svg>'";
+        final svgCall = Call(
+          'SvgPicture.string',
+          pos: [Lit(tpl, k: false)],
+          named: {
+            'width': const Lit('exW', k: false),
+            'height': const Lit('exH', k: false),
+            'fit': const Lit('BoxFit.fill'),
+            'theme': currentColor == null ? null : Call('SvgTheme', named: {'currentColor': currentColor}),
+          },
+          ctorConst: false,
+        );
+        final stackWidget = Call(
+          'SizedBox',
+          named: {
+            'width': const Lit('w', k: false),
+            'height': const Lit('h', k: false),
+            'child': Call(
+              'Stack',
+              named: {
+                'clipBehavior': const Lit('Clip.none'),
+                'children': ListX([
+                  Call('SizedBox.shrink'),
+                  Call(
+                    'Positioned',
+                    named: {
+                      'left': const Lit('exMinX', k: false),
+                      'top': const Lit('exMinY', k: false),
+                      'width': const Lit('exW', k: false),
+                      'height': const Lit('exH', k: false),
+                      'child': svgCall,
+                    },
+                    ctorConst: false,
+                  ),
+                ]),
+              },
+              ctorConst: false,
+            ),
+          },
+          ctorConst: false,
+        );
+        final bodyCode =
+            '((double w, double h) { '
+            '$scaleSetup'
+            'final cMinX = ${_fmtSvgNum(bounds.$1)} * sx + tx; '
+            'final cMaxX = ${_fmtSvgNum(bounds.$3)} * sx + tx; '
+            'final cMinY = ${_fmtSvgNum(bounds.$2)} * sy + ty; '
+            'final cMaxY = ${_fmtSvgNum(bounds.$4)} * sy + ty; '
+            'final exMinX = (0.0 < cMinX ? 0.0 : cMinX).floorToDouble(); '
+            'final exMinY = (0.0 < cMinY ? 0.0 : cMinY).floorToDouble(); '
+            'final exMaxX = (w > cMaxX ? w : cMaxX).ceilToDouble(); '
+            'final exMaxY = (h > cMaxY ? h : cMaxY).ceilToDouble(); '
+            'final exW = exMaxX - exMinX; '
+            'final exH = exMaxY - exMinY; '
+            'return ${stackWidget.render(false)}; '
+            '})($wExpr, $hExpr)';
+        return (
+          staticMarkup: null,
+          widget: Call('LayoutBuilder', named: {'builder': Fn('context, box', Lit(bodyCode, k: false))}, ctorConst: false),
+        );
+      }
       final tpl =
           "'<svg$escKept width=\"\${w.toStringAsFixed(2)}\" height=\"\${h.toStringAsFixed(2)}\" viewBox=\"0 0 \${w.toStringAsFixed(2)} \${h.toStringAsFixed(2)}\">$escDefs<g transform=\"translate(\${tx.toStringAsFixed(3)}, \${ty.toStringAsFixed(3)}) scale(\${s.toStringAsFixed(6)})\">$escBody</g></svg>'";
       final svgCall = Call(

@@ -480,7 +480,7 @@ function hasImplicitBorderImage(c: Cand): boolean {
 export function winners(
   cands0: Cand[],
   customs: Map<string, string>,
-  ctx: { parent: Style | null; root: Style | null; isRoot: boolean; pseudo: string | null; tag: string; menuSelect?: boolean; flexParent: boolean; note: (w: string) => void; markerOutside?: boolean },
+  ctx: { parent: Style | null; root: Style | null; isRoot: boolean; pseudo: string | null; tag: string; menuSelect?: boolean; flexParent: boolean; note: (w: string) => void; markerOutside?: boolean; containerSize?: () => { w: number; h: number } | null },
 ): WinnerOut {
   let cands = cands0;
   // all: <keyword>: every candidate it beats is gone (direction, unicode-bidi and custom properties excepted)
@@ -602,7 +602,7 @@ export function winners(
     if (!b) continue;
     wmap.set(lh, { value: lh === "font-family" ? familyAliases(b.value) : b.value, computed: b.computed, authored: b.origin === "author" });
   }
-  const cs = new Style(ctx.parent, wmap, { root: ctx.root, isRoot: ctx.isRoot, pseudo: ctx.pseudo, tag: ctx.tag, menuSelect: ctx.menuSelect, note: ctx.note, flexParent: ctx.flexParent, markerOutside: ctx.markerOutside });
+  const cs = new Style(ctx.parent, wmap, { root: ctx.root, isRoot: ctx.isRoot, pseudo: ctx.pseudo, tag: ctx.tag, menuSelect: ctx.menuSelect, note: ctx.note, flexParent: ctx.flexParent, markerOutside: ctx.markerOutside, containerSize: ctx.containerSize });
   const parentCs = ctx.parent;
   const style: Record<string, string> = {};
   const vars: Record<string, string> = {};
@@ -620,7 +620,7 @@ export function winners(
     if (w.implicit && RESET[lh] === w.value && !nonReset.get(lh)) continue;
     if (w.implicit && !nonReset.get(lh) && keyword && w.value.toLowerCase() === "initial" && cs.resolved(lh) === (parentCs ? parentCs.resolved(lh) : cs.resolved(lh))) continue; // getComputedStyle's values: currentcolor resolved
     let v: string;
-    if (keyword || w.computed) v = cs.resolved(lh);
+    if (keyword || w.computed || ((lh === "opacity" || lh === "fill-opacity" || lh === "stroke-opacity" || lh === "stop-opacity") && w.value.includes("("))) v = cs.resolved(lh);
     else v = cs.absolutize(w.value, lh === "font-size" ? cs.parentFontSize() : cs.fontSize());
     // Physical longhands are the layout contract, including for host adapters.
     // Retain the winning logical spelling separately for directional targets.

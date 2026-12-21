@@ -408,7 +408,11 @@ function readOnce(site: Site, opts: ReadOpts, x: OnceOpts = {}, cache?: PageCach
     const cands = prev ? prev.cands : candsFor(el, null, ua, author, inlineDecls(el, htmlPath, msgs, site), hintsOf(el, at), containerCtxFor(parent));
     const dp = parent ? displayParent(el) : null;
     const flexParent = !!dp && /^(inline-)?(flex|grid)$/.test(stateOf(dp).cs.get("display"));
-    const { customs, w } = styled(cands, ps ? ps.customs : null, { parent: ps ? ps.cs : null, root: rootState ? rootState.cs : null, isRoot: el === docEl, pseudo: null, tag: tagOf(el), menuSelect: menuSelect(el), flexParent, note: (m) => msgs.add(at, m) });
+    const containerSize = () => {
+      const c = dp ? boxOf(dp).containers.at(-1) : undefined;
+      return c ? { w: c.inlineSize, h: c.blockSize ?? opts.viewport.height } : null;
+    };
+    const { customs, w } = styled(cands, ps ? ps.customs : null, { parent: ps ? ps.cs : null, root: rootState ? rootState.cs : null, isRoot: el === docEl, pseudo: null, tag: tagOf(el), menuSelect: menuSelect(el), flexParent, containerSize, note: (m) => msgs.add(at, m) });
     const st: ElState = { cands, customs, w, cs: w.cs };
     states.set(el, st);
     if (el === docEl) rootState = st;
