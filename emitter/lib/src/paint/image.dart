@@ -1903,8 +1903,8 @@ extension _SvgSpritesAndTextPath on Emitter {
           stripped = _applyInheritedSvgVisibility(stripped, inheritedHidden: true);
         }
         final tx = [
-          if (x != null || y != null) 'translate(${x ?? '0'}, ${y ?? '0'})',
           if (transform != null) transform,
+          if (x != null || y != null) 'translate(${x ?? '0'}, ${y ?? '0'})',
         ].join(' ');
         final gAttrs = [
           if (tx.isNotEmpty) 'transform="$tx"',
