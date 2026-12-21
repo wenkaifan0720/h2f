@@ -1695,9 +1695,11 @@ extension _Flow on Emitter {
         named: {
           'builder': Fn(
             'context, constraints',
-            Lit(
-              '(constraints.maxHeight.isFinite || constraints.minHeight > 0) ? ${boundedBox.render(false)} : ${autoCol.render(false)}',
-              k: false,
+            Sel(
+              '',
+              const Lit('(constraints.maxHeight.isFinite || constraints.minHeight > 0)', k: false),
+              boundedBox,
+              autoCol,
             ),
           ),
         },
