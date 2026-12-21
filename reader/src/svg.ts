@@ -379,6 +379,15 @@ function svgAuthor(src: Element[], clone: Element, dst: Element[], tracks: Set<s
   if ("opacity" in dst[0]!.attribs && ctx.cs(src[0]!).resolved("opacity") !== bareCs.get(bs[0]!)!.resolved("opacity")) {
     delete dst[0]!.attribs.opacity;
   }
+  // If author CSS overrode a zero root `<svg width="0" height="0">` attribute to a positive size (e.g. Tailwind `size-10`),
+  // replace the stale zero attribute so flutter_svg does not clip the glyph to 0x0.
+  for (const dim of ["width", "height"] as const) {
+    const rawAttr = dst[0]!.attribs[dim];
+    if (rawAttr === undefined || parseFloat(rawAttr) > 0) continue;
+    const v = ctx.cs(src[0]!).resolved(dim);
+    const m = /^(?:calc\(\s*)?([+-]?(?:\d+\.?\d*|\.\d+)(?:e[+-]?\d+)?)px(?:\s*\))?$/i.exec(v.trim());
+    if (m && parseFloat(m[1]!) > 0) dst[0]!.attribs[dim] = m[1]!;
+  }
   for (let i = 1; i < src.length; i++) {
     const s = src[i]!, d = dst[i]!, b = bs[i]!;
     const tag = s.name.toLowerCase();

@@ -4,7 +4,10 @@
   "description": "Deterministic HTML/CSS to Flutter compiler (Chrome resolver, Dart emitter, css_box runtime, and conformance suites).",
   "type": "module",
   "exports": {
-    "./reader": "./reader/src/build.ts",
+    "./reader": {
+      "types": "./reader/src/reader.d.ts",
+      "default": "./reader/src/build.ts"
+    },
     "./jsx": "./reader/src/jsx/index.ts",
     "./resolver": "./resolver/src/resolve.ts",
     "./resolver/bench": "./resolver/src/bench.ts"
