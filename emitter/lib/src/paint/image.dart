@@ -849,6 +849,27 @@ extension _Images on Emitter {
           .replaceAll(RegExp(r'\s+>'), '>');
       markup = markup.replaceRange(openMatch.start, openMatch.end, cleanOpen);
     }
+    // `flutter_svg`'s `vector_graphics_compiler` compiles a viewBox-less `<svg>`
+    // with missing `width` or `height` to an infinite/zero intrinsic size, causing
+    // `BoxConstraints forces an infinite width` crashes or blank rendering under
+    // `BoxFit.none`. Materialize the CSS/SVG default replaced object size (300×150,
+    // or the element's explicit CSS px dimension) on the root `<svg>`.
+    if (!hasBox && openMatch != null && (dims.$1 == null || dims.$2 == null)) {
+      final hasWAttr = RegExp(r'\swidth\s*=', caseSensitive: false).hasMatch(open);
+      final hasHAttr = RegExp(r'\sheight\s*=', caseSensitive: false).hasMatch(open);
+      final srcNode = img ?? _useNode;
+      final cssW = srcNode == null ? null : px(srcNode['width']);
+      final cssH = srcNode == null ? null : px(srcNode['height']);
+      final fillW = cssW != null && cssW > 0 ? cssW : (srcNode?['width']?.trim() == '100%' ? 390.0 : 300.0);
+      final fillH = cssH != null && cssH > 0 ? cssH : 150.0;
+      final inject = [
+        if (!hasWAttr) ' width="${fmt(fillW)}"',
+        if (!hasHAttr) ' height="${fmt(fillH)}"',
+      ].join();
+      if (inject.isNotEmpty) {
+        markup = markup.replaceRange(openMatch.start + 4, openMatch.start + 4, inject);
+      }
+    }
     if ((img ?? _useNode) case final source?) {
       _assetsOf(source).glyphs[markup] = source.active.contains('scheme:dark');
     }

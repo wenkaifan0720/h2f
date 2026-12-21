@@ -3079,5 +3079,40 @@ void main() {
         if (tmp.existsSync()) tmp.deleteSync(recursive: true);
       }
     });
+
+    test('materializes default 300x150 dimensions on viewBox-less <svg> missing width/height', () {
+      final tmp = Directory.systemTemp.createTempSync('h2f_svg_default_dims_');
+      try {
+        final root = _el(
+          'div',
+          id: 'root',
+          style: const {'display': 'block', 'width': '390px', 'height': '200px'},
+          kids: [
+            _el(
+              'svg',
+              id: 'unsized',
+              style: const {'display': 'block'},
+              svg: '<svg xmlns="http://www.w3.org/2000/svg"><rect width="25" height="25" fill="#f00"/></svg>',
+            ),
+            _el(
+              'svg',
+              id: 'wfull',
+              style: const {'display': 'block', 'width': '100%'},
+              svg: '<svg height="45" xmlns="http://www.w3.org/2000/svg"><rect width="25" height="25" fill="#f00"/></svg>',
+            ),
+          ],
+        );
+        final emitted = emitPages(
+          [_makePage(root, id: 'default_dims')],
+          tmp.path,
+          const Options(plain: true, states: false),
+        );
+        final code = emitted.files.map((p) => File(p).readAsStringSync()).join('\n');
+        expect(code, contains('width="300" height="150"'));
+        expect(code, contains('width="390" height="45"'));
+      } finally {
+        if (tmp.existsSync()) tmp.deleteSync(recursive: true);
+      }
+    });
   });
 }
