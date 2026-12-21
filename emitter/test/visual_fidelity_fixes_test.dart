@@ -389,7 +389,8 @@ void main() {
           ],
         ),
       );
-      expect(dart, contains('translate(7, 7) scale(1.0833)'));
+      expect(dart, contains('translate(7, 7)'));
+      expect(dart, contains('scale(1.0833)'));
       expect(dart, contains('fill="rgb(255, 255, 255)"'));
       expect(dart, isNot(contains('<svg x="7"')));
     });

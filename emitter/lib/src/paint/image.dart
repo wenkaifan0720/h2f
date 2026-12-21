@@ -1902,9 +1902,14 @@ extension _SvgSpritesAndTextPath on Emitter {
         if (inheritedVisHidden) {
           stripped = _applyInheritedSvgVisibility(stripped, inheritedHidden: true);
         }
+        final useXVal = x == null ? 0.0 : resolveUseLen(x, outerVpW);
+        final useYVal = y == null ? 0.0 : resolveUseLen(y, outerVpH);
+        final txX = useXVal != null ? fmt(useXVal) : (x ?? '0');
+        final txY = useYVal != null ? fmt(useYVal) : (y ?? '0');
+        final hasOffset = (useXVal != null && useXVal != 0) || (useYVal != null && useYVal != 0) || (x != null && useXVal == null) || (y != null && useYVal == null);
         final tx = [
           if (transform != null) transform,
-          if (x != null || y != null) 'translate(${x ?? '0'}, ${y ?? '0'})',
+          if (hasOffset) 'translate($txX, $txY)',
         ].join(' ');
         final gAttrs = [
           if (tx.isNotEmpty) 'transform="$tx"',
