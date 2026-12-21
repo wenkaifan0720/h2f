@@ -14308,7 +14308,7 @@ class Emitter {
   /// its role ([_role]).
   static const _generic = {'div', 'span', 'img', 'svg', 'picture'};
 
-  static String _cap(String w) => w[0].toUpperCase() + w.substring(1);
+  static String _cap(String w) => w.isEmpty ? '' : w[0].toUpperCase() + w.substring(1);
 
   /// The class name of uses named apart that are all one [_role]: `_Pill`.
   String? _roleOfAll(List<Ref> g) {
