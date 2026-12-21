@@ -268,5 +268,81 @@ void main() {
         tmp.deleteSync(recursive: true);
       }
     });
+
+    test('W5.4 regression: repeated dark-mode cards with interactive hover/focus Sel never crash with empty role RangeError', () {
+      Map<String, Object?> card(String id, String title) => {
+        'id': id,
+        'tag': 'button',
+        'attrs': {'class': 'drop-card'},
+        'style': {
+          'display': 'flex',
+          'flex-direction': 'column',
+          'padding': '12px',
+          'background-color': 'rgb(255, 255, 255)',
+          'border-top-width': '1px',
+          'border-top-style': 'solid',
+          'border-top-color': 'rgb(228, 228, 231)',
+          'border-radius': '12px',
+        },
+        'states': {
+          'scheme:dark': {
+            'style': {
+              'background-color': 'rgb(24, 24, 27)',
+              'border-top-color': 'rgb(63, 63, 70)',
+            },
+          },
+          'hover': {
+            'style': {
+              'background-color': 'rgb(244, 244, 245)',
+            },
+          },
+          'hover+scheme:dark': {
+            'style': {
+              'background-color': 'rgb(39, 39, 42)',
+            },
+          },
+        },
+        'children': [
+          {
+            'id': '${id}_t',
+            'tag': 'span',
+            'style': {'display': 'block', 'font-size': '15px', 'line-height': '20px'},
+            'text': {'font-size': '15px', 'line-height': '20px', 'color': 'rgb(20, 20, 20)'},
+            'states': {
+              'scheme:dark': {
+                'text': {'color': 'rgb(245, 245, 245)'},
+              },
+            },
+            'children': [
+              {'text': title},
+            ],
+          },
+        ],
+      };
+
+      final page = Page.fromJson({
+        'width': 390,
+        'height': 844,
+        'stateIndex': {
+          'scheme:dark': ['c1', 'c2', 'c3', 'c1_t', 'c2_t', 'c3_t'],
+          'hover': ['c1', 'c2', 'c3'],
+          'hover+scheme:dark': ['c1', 'c2', 'c3'],
+        },
+        'root': {
+          'id': 'body',
+          'tag': 'body',
+          'style': {'display': 'flex', 'flex-direction': 'column', 'row-gap': '8px'},
+          'children': [
+            card('c1', 'Air Pulse 01'),
+            card('c2', 'Air Pulse 02'),
+            card('c3', 'Air Pulse 03'),
+          ],
+        },
+      }, id: 'drops');
+
+      final code = (Emitter(page, Tokens(), options: const Options(plain: true, states: true))..lower()).render();
+      expect(code, contains('Air Pulse 01'));
+      expect(code, contains('Air Pulse 03'));
+    });
   });
 }
