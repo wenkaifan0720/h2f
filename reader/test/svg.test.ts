@@ -174,6 +174,10 @@ test("readHtml drops overridden root svg opacity attr and clears unused/transpar
     ".h{transform:rotateX(45deg) rotateX(calc(45deg))}",
     ".h{transform:translateX(calc(4px + 4px)) rotateX(45deg) rotateX(45deg)}",
     ".h{transform:scale(calc(1)) rotateY(45deg) rotateY(45deg)}",
+    ".h{transform:rotateY(45deg) scale(calc(20px / 20px)) rotateY(45deg)}",
+    ".h{transform:rotateX(45deg) rotateX(calc(90deg / (4px / 2px)))}",
+    ".h{transform:rotateX(4.5e+1deg) rotateX(45deg)}",
+    ".h{rotate:x 45deg;transform:rotateX(45deg)}",
     ".h{transform:rotateY(45deg) scaleY(0.8) rotateY(45deg)}",
     ".h{transform:rotateX(30deg) rotateY(0deg) rotateX(60deg)}",
     ".h{transform:rotateX(90deg) rotateX(-90deg)}",
@@ -192,6 +196,28 @@ test("readHtml drops overridden root svg opacity attr and clears unused/transpar
   expect(unrotateSvg).not.toContain('display="none"');
   expect(unrotateSvg).not.toContain("transform");
   expect(unrotateSvg).not.toContain("style=");
+
+  // Percentage & keyword transform-origin, 1-arg implicit 50% Y, transform-box: fill-box, individual CSS transforms, and % translate resolve against the SVG reference box.
+  for (const st of [
+    "transform:rotate(180deg);transform-origin:50% 50%",
+    "transform:rotate(180deg);transform-origin:25px",
+    "transform:rotate(180deg);transform-origin:center",
+    "transform:rotate(180deg);transform-origin:50%",
+    "rotate:180deg;transform-origin:center",
+  ]) {
+    const h = `<!doctype html><html><body><svg width="50" height="50"><g style="${st}"><rect x="15" y="15" width="20" height="20" fill="red"/></g></svg></body></html>`;
+    const s = findSvg(readHtml(h, { viewport: { width: 390, height: 844 }, ranges: false, states: false, scheme: "light" }).page.root).svg;
+    expect(s).toContain('transform="matrix(-1 0 0 -1 50 50)"');
+    expect(s).not.toContain("style=");
+  }
+  const indivScaleHtml = '<!doctype html><html><body><svg width="50" height="50"><g style="scale:calc(100% * -1) 1;transform-origin:center"><rect x="10" y="10" width="20" height="20" fill="red"/></g></svg></body></html>';
+  expect(findSvg(readHtml(indivScaleHtml, { viewport: { width: 390, height: 844 }, ranges: false, states: false, scheme: "light" }).page.root).svg).toContain('transform="matrix(-1 0 0 1 50 0)"');
+  const attrOriginHtml = '<!doctype html><html><body><svg width="50" height="50"><g transform-origin="50% 50%" transform="scale(-1 1)"><rect x="10" y="10" width="20" height="20" fill="red"/></g></svg></body></html>';
+  expect(findSvg(readHtml(attrOriginHtml, { viewport: { width: 390, height: 844 }, ranges: false, states: false, scheme: "light" }).page.root).svg).toContain('transform="matrix(-1 0 0 1 50 0)"');
+  const fillBoxHtml = '<!doctype html><html><body><svg width="50" height="50"><g style="transform:rotate(180deg);transform-origin:10px 10px;transform-box:fill-box"><rect x="25" y="25" width="20" height="20" fill="red"/></g></svg></body></html>';
+  expect(findSvg(readHtml(fillBoxHtml, { viewport: { width: 390, height: 844 }, ranges: false, states: false, scheme: "light" }).page.root).svg).toContain('transform="matrix(-1 0 0 -1 70 70)"');
+  const movePctHtml = '<!doctype html><html><body><svg width="50" height="50"><g style="transform:translate(50%, 50%)"><rect x="-25" y="0" width="20" height="20" fill="red"/></g></svg></body></html>';
+  expect(findSvg(readHtml(movePctHtml, { viewport: { width: 390, height: 844 }, ranges: false, states: false, scheme: "light" }).page.root).svg).toContain('transform="matrix(1 0 0 1 25 25)"');
 
   // Inline style="visibility:hidden" on root <svg> with a visible child strips visibility from inline style too.
   const visInlineHtml = '<!doctype html><html><body><svg width="45" height="45" style="visibility:hidden"><rect width="25" height="25" fill="red"/><g visibility="visible"><rect x="30" y="10" width="8" height="11" fill="blue"/></g></svg></body></html>';
