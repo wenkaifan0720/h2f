@@ -6,18 +6,25 @@ import 'dart:math' as math;
 /// A length as pixels plus a share of a reference length (`calc(50% - 20px)`
 /// is a share of 0.5 and -20 px), or a keyword.
 class Len {
-  const Len(this.px, [this.share, this.vw = 0, this.vh = 0]) : keyword = null, dart = null;
-  const Len.keyword(this.keyword) : px = 0, share = null, vw = 0, vh = 0, dart = null;
+  const Len(this.px, [this.share, this.vw = 0, this.vh = 0]) : keyword = null, dart = null, _exprNonNeg = false;
+  const Len.keyword(this.keyword) : px = 0, share = null, vw = 0, vh = 0, dart = null, _exprNonNeg = false;
 
   /// A length that reads the viewport through `min()`, `max()` or
   /// `clamp()`: [px] at the viewport the page is lowered at, [dart] the
   /// same where the widget is built. When [share] is non-null, [dart] is the
   /// fixed/viewport offset added to [share] of the containing block.
-  const Len.expr(this.px, this.dart, [this.share]) : vw = 0, vh = 0, keyword = null;
+  const Len.expr(this.px, this.dart, [this.share, bool nonNeg = false])
+      : vw = 0,
+        vh = 0,
+        keyword = null,
+        _exprNonNeg = nonNeg;
 
   /// Dart for the length at the viewport the widget is built in, where it is
   /// more than px and shares of the viewport.
   final String? dart;
+
+  /// Whether [dart] is statically provable `>= 0` for all non-negative viewports.
+  final bool _exprNonNeg;
 
   final double px;
   final double? share;
@@ -30,6 +37,9 @@ class Len {
 
   /// Whether it reads the viewport.
   bool get viewport => vw != 0 || vh != 0 || dart != null;
+
+  /// Whether this fixed/viewport length is provably `>= 0` at every viewport.
+  bool get isNonNeg => dart != null ? _exprNonNeg : (px >= 0 && vw >= 0 && vh >= 0);
 
   /// `auto`, `min-content`, `max-content`, `fit-content`, `none`, ...
   final String? keyword;
@@ -162,11 +172,21 @@ Len? _parseLenUncached(String v, {double? infinitePx}) {
     if (m[2] != null && m[2]!.endsWith('vh')) return Len(0, null, 0, n / 100);
     if (m[2] != null && m[2]!.endsWith('vmin')) {
       final v = n * math.min(mathViewportWidth, mathViewportHeight) / 100;
-      return Len.expr(v, '(math.min<double>(MediaQuery.sizeOf(context).width, MediaQuery.sizeOf(context).height) * ${_M._n(n / 100)})');
+      return Len.expr(
+        v,
+        '(math.min<double>(MediaQuery.sizeOf(context).width, MediaQuery.sizeOf(context).height) * ${_M._n(n / 100)})',
+        null,
+        n >= 0,
+      );
     }
     if (m[2] != null && m[2]!.endsWith('vmax')) {
       final v = n * math.max(mathViewportWidth, mathViewportHeight) / 100;
-      return Len.expr(v, '(math.max<double>(MediaQuery.sizeOf(context).width, MediaQuery.sizeOf(context).height) * ${_M._n(n / 100)})');
+      return Len.expr(
+        v,
+        '(math.max<double>(MediaQuery.sizeOf(context).width, MediaQuery.sizeOf(context).height) * ${_M._n(n / 100)})',
+        null,
+        n >= 0,
+      );
     }
     if (m[2] == null && n != 0) return null;
     return Len(n);
@@ -182,7 +202,7 @@ Len? _parseLenUncached(String v, {double? infinitePx}) {
       final v = e.at(mathViewportWidth, mathViewportHeight);
       if (v.isNaN) return null;
       if (v.isInfinite) return infinitePx == null ? null : Len(v > 0 ? infinitePx : 0);
-      return e.viewport ? Len.expr(v, e.dart()) : Len(v);
+      return e.viewport ? Len.expr(v, e.dart(), null, e.nonNeg) : Len(v);
     }
     // Linear percentage calc() with * / and nested parens, e.g. calc(0.465 * (100% - 28px)).
     if (s.contains('%')) {
@@ -361,6 +381,18 @@ class _M {
     null => unit == '',
     '*' => args[0].number && args[1].number,
     _ => args[0].number,
+  };
+
+  /// Whether this expression is provably `>= 0` for all non-negative viewports.
+  bool get nonNeg => switch (op) {
+    null => unit != '%' && value >= 0,
+    '+' => args[0].nonNeg && args[1].nonNeg,
+    '*' => args[0].nonNeg && args[1].nonNeg,
+    '/' => args[0].nonNeg && args[1].op == null && args[1].value > 0,
+    'min' => args.every((a) => a.nonNeg),
+    'max' => args.any((a) => a.nonNeg),
+    'clamp' => args.length == 3 && args[0].nonNeg,
+    _ => false,
   };
 
   double at(double w, double h) {

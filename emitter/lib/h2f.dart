@@ -118,8 +118,17 @@ Emitted emitPagesDetailed(List<Page> pages, String dir, Options options) {
     final screen = names.claim(preferred, alternative: '${preferred}Screen');
     final stem = fileNameOf(p.id).replaceFirst(RegExp(r'\.dart$'), '');
     final file = filesByStem.claim(stem, alternative: '${stem}_screen');
-    if (options.splitStyles) filesByStem.claim('${file}_styles');
-    emitters.add(Emitter(p, tokens, options: options, screenClass: screen, fileName: '$file.dart'));
+    final stylesStem = options.splitStyles ? filesByStem.claim('${file}_styles') : null;
+    emitters.add(
+      Emitter(
+        p,
+        tokens,
+        options: options,
+        screenClass: screen,
+        fileName: '$file.dart',
+        stylesFileName: stylesStem == null ? null : '$stylesStem.dart',
+      ),
+    );
   }
   final darkExtension = names.claim('DarkScheme', alternative: 'DarkSchemeContext');
   final viewportExtension = names.claim('ResponsiveContext', alternative: 'ViewportContext');
@@ -198,7 +207,12 @@ Emitted emitPagesDetailed(List<Page> pages, String dir, Options options) {
   final paths = SrcPaths(options.layout);
   final files = <String>[];
   final modules = <String>{};
+  final writtenNormalized = <String>{};
   void writeSrc(String relPath, String contents) {
+    final norm = relPath.replaceAll('\\', '/').toLowerCase();
+    if (!writtenNormalized.add(norm)) {
+      throw StateError('Duplicate emitted source file path: $relPath');
+    }
     final full = '$dir/$relPath';
     File(full)
       ..parent.createSync(recursive: true)

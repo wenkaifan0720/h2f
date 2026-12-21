@@ -7,6 +7,7 @@ import { existsSync, readFileSync, realpathSync, statSync } from "node:fs";
 import { dirname, relative, resolve, sep } from "node:path";
 import {
   ALLOWED_GLOBAL_FUNCTIONS,
+  ALLOWED_NAMESPACE_CONSTANTS,
   ALLOWED_NAMESPACE_METHODS,
   ALLOWED_PURE_METHODS,
   extractRuntimeRelativeImports,
@@ -146,7 +147,68 @@ type VFragment = {
 
 type VNode = VElement | VText | VFragment;
 
+const BREAK_SIGNAL = Symbol("BreakSignal");
+const BUILTIN_NS = Symbol("BuiltinNs");
+const INTL_FORMATTER = Symbol("IntlFormatter");
+
 type ReturnSignal = { readonly [RETURN_SIGNAL]: true; value: unknown };
+type BreakSignal = { readonly [BREAK_SIGNAL]: true };
+type BuiltinNs = { readonly [BUILTIN_NS]: string };
+type IntlFormatterObj = { readonly [INTL_FORMATTER]: Intl.NumberFormat };
+
+function isBreakSignal(v: unknown): v is BreakSignal {
+  return typeof v === "object" && v !== null && (v as any)[BREAK_SIGNAL] === true;
+}
+
+function isBuiltinNs(v: unknown): v is BuiltinNs {
+  return typeof v === "object" && v !== null && typeof (v as any)[BUILTIN_NS] === "string";
+}
+
+function isIntlFormatter(v: unknown): v is IntlFormatterObj {
+  return typeof v === "object" && v !== null && (v as any)[INTL_FORMATTER] instanceof Intl.NumberFormat;
+}
+
+function evalFail(file: string, node: any, message: string): never {
+  const start = node?.loc?.start;
+  throw new JsxValidationError("FORBIDDEN_EXPRESSION", message, file, start?.line ?? 1, (start?.column ?? 0) + 1);
+}
+
+const ALLOWED_NUMBER_FORMAT_OPTS = new Set([
+  "style",
+  "currency",
+  "currencyDisplay",
+  "currencySign",
+  "unit",
+  "unitDisplay",
+  "notation",
+  "compactDisplay",
+  "signDisplay",
+  "useGrouping",
+  "minimumIntegerDigits",
+  "minimumFractionDigits",
+  "maximumFractionDigits",
+  "minimumSignificantDigits",
+  "maximumSignificantDigits",
+]);
+
+function makeNumberFormatter(args: unknown[], file: string, node: any): IntlFormatterObj {
+  const rawLocale = args[0];
+  const locale = typeof rawLocale === "string" && rawLocale.trim() ? rawLocale.trim() : "en-US";
+  const rawOpts = args[1];
+  const safeOpts: Record<string, unknown> = {};
+  if (rawOpts && typeof rawOpts === "object" && !Array.isArray(rawOpts)) {
+    for (const k of Object.keys(rawOpts as Record<string, unknown>)) {
+      if (!ALLOWED_NUMBER_FORMAT_OPTS.has(k)) continue;
+      const v = (rawOpts as Record<string, unknown>)[k];
+      if (typeof v === "string" || typeof v === "number" || typeof v === "boolean") safeOpts[k] = v;
+    }
+  }
+  try {
+    return { [INTL_FORMATTER]: new Intl.NumberFormat(locale, safeOpts as Intl.NumberFormatOptions) };
+  } catch (err) {
+    evalFail(file, node, `invalid Intl.NumberFormat options: ${(err as Error).message}`);
+  }
+}
 
 function isPureFn(v: unknown): v is PureFn {
   return typeof v === "object" && v !== null && (v as any)[PURE_FN] === true;
@@ -705,6 +767,11 @@ class Evaluator {
       switch (stmt.type) {
         case "EmptyStatement":
           continue;
+        case "BlockStatement": {
+          const res = this.evalBlock(stmt.body ?? [], new Scope(env), file);
+          if (isReturnSignal(res) || isBreakSignal(res)) return res;
+          break;
+        }
         case "VariableDeclaration":
           this.evalVarDecl(stmt, env, file);
           break;
@@ -713,6 +780,8 @@ class Evaluator {
             [RETURN_SIGNAL]: true,
             value: stmt.argument ? this.evalExpr(stmt.argument, env, file) : undefined,
           } satisfies ReturnSignal;
+        case "BreakStatement":
+          return { [BREAK_SIGNAL]: true } satisfies BreakSignal;
         case "IfStatement": {
           const cond = this.evalExpr(stmt.test, env, file);
           const branch = cond ? stmt.consequent : stmt.alternate;
@@ -721,7 +790,35 @@ class Evaluator {
             branch.type === "BlockStatement"
               ? this.evalBlock(branch.body, new Scope(env), file)
               : this.evalBlock([branch], new Scope(env), file);
-          if (isReturnSignal(res)) return res;
+          if (isReturnSignal(res) || isBreakSignal(res)) return res;
+          break;
+        }
+        case "SwitchStatement": {
+          const disc = this.evalExpr(stmt.discriminant, env, file);
+          const cases: any[] = stmt.cases ?? [];
+          let startIdx = -1;
+          let defaultIdx = -1;
+          for (let i = 0; i < cases.length; i++) {
+            this.budget.step(file, cases[i]);
+            if (cases[i].test === null || cases[i].test === undefined) {
+              if (defaultIdx < 0) defaultIdx = i;
+            } else {
+              const testVal = this.evalExpr(cases[i].test, env, file);
+              if (testVal === disc) {
+                startIdx = i;
+                break;
+              }
+            }
+          }
+          if (startIdx < 0) startIdx = defaultIdx;
+          if (startIdx >= 0) {
+            const switchEnv = new Scope(env);
+            for (let i = startIdx; i < cases.length; i++) {
+              const res = this.evalBlock(cases[i].consequent ?? [], switchEnv, file);
+              if (isReturnSignal(res)) return res;
+              if (isBreakSignal(res)) break;
+            }
+          }
           break;
         }
       }
@@ -924,12 +1021,28 @@ class Evaluator {
       }
       case "Number":
         return this.toBoundedNumber(args[0], file);
+      case "Array": {
+        if (args.length === 1 && typeof args[0] === "number") {
+          const len = args[0];
+          if (!Number.isInteger(len) || len < 0) {
+            throw new JsxValidationError("FORBIDDEN_EXPRESSION", `invalid Array(${len}) length in Pure UI-JSX`, file);
+          }
+          this.budget.chargeArray(len, file);
+          return Array.from({ length: len }, () => undefined);
+        }
+        this.budget.chargeArray(args.length, file);
+        return [...args];
+      }
       case "parseInt":
         return parseInt(this.toBoundedString(args[0] ?? "", file), args[1] === undefined ? undefined : this.toBoundedNumber(args[1], file));
       case "parseFloat":
         return parseFloat(this.toBoundedString(args[0] ?? "", file));
+      case "isNaN":
+        return Number.isNaN(this.toBoundedNumber(args[0], file));
+      case "isFinite":
+        return Number.isFinite(this.toBoundedNumber(args[0], file));
       default:
-        return undefined;
+        throw new JsxValidationError("FORBIDDEN_CALL", `unsupported builtin function "${name}()" in Pure UI-JSX`, file);
     }
   }
 
@@ -1066,11 +1179,16 @@ class Evaluator {
         return undefined;
       case "Identifier":
         if (expr.name === "undefined") return undefined;
+        if (expr.name === "NaN") return NaN;
+        if (expr.name === "Infinity") return Infinity;
         if (env.has(expr.name)) return env.get(expr.name);
         if (ALLOWED_GLOBAL_FUNCTIONS.has(expr.name)) {
           return { [BUILTIN_FN]: expr.name } satisfies BuiltinFn;
         }
-        return undefined;
+        if (expr.name in ALLOWED_NAMESPACE_METHODS || expr.name in ALLOWED_NAMESPACE_CONSTANTS) {
+          return { [BUILTIN_NS]: expr.name } satisfies BuiltinNs;
+        }
+        evalFail(file, expr, `identifier "${expr.name}" is not defined in Pure UI-JSX`);
       case "TemplateLiteral": {
         let out = "";
         const quasis: any[] = expr.quasis ?? [];
@@ -1099,6 +1217,13 @@ class Evaluator {
             if (Array.isArray(iter)) {
               this.budget.chargeArray(iter.length, file);
               out.push(...iter);
+            } else if (typeof iter === "string") {
+              const chars = [...iter];
+              this.budget.chargeArray(chars.length, file);
+              this.budget.chargeString(iter.length, file);
+              out.push(...chars);
+            } else {
+              evalFail(file, el, `cannot spread non-iterable value (${iter === null ? "null" : typeof iter}) into array in Pure UI-JSX`);
             }
           } else {
             this.budget.chargeArray(1, file);
@@ -1139,6 +1264,14 @@ class Evaluator {
           ? this.toBoundedString(this.evalExpr(expr.property, env, file), file)
           : expr.property.name;
         if (FORBIDDEN_KEYS.has(key)) return undefined;
+        if (isBuiltinNs(obj) || isBuiltinFn(obj)) {
+          const nsKey = isBuiltinNs(obj) ? obj[BUILTIN_NS] : obj[BUILTIN_FN];
+          const constants = ALLOWED_NAMESPACE_CONSTANTS[nsKey];
+          if (constants && Object.prototype.hasOwnProperty.call(constants, key)) {
+            return constants[key];
+          }
+          return undefined;
+        }
         if (Array.isArray(obj) || typeof obj === "string") {
           if (key === "length") return obj.length;
           const idx = Number(key);
@@ -1151,14 +1284,21 @@ class Evaluator {
         return undefined;
       }
       case "UnaryExpression": {
+        if (expr.operator === "typeof" && expr.argument?.type === "Identifier") {
+          const nm: string = expr.argument.name;
+          if (!env.has(nm) && nm !== "undefined" && nm !== "NaN" && nm !== "Infinity" && !ALLOWED_GLOBAL_FUNCTIONS.has(nm) && !(nm in ALLOWED_NAMESPACE_METHODS) && !(nm in ALLOWED_NAMESPACE_CONSTANTS)) {
+            return "undefined";
+          }
+        }
         const v = this.evalExpr(expr.argument, env, file);
         switch (expr.operator) {
           case "!": return !v;
           case "+": return this.toBoundedNumber(v, file);
           case "-": return -this.toBoundedNumber(v, file);
-          case "typeof": return typeof v;
+          case "~": return ~this.toBoundedNumber(v, file);
+          case "typeof": return isPureFn(v) || isBuiltinFn(v) ? "function" : typeof v;
           case "void": return undefined;
-          default: return undefined;
+          default: evalFail(file, expr, `unsupported unary operator "${expr.operator}" in Pure UI-JSX`);
         }
       }
       case "BinaryExpression": {
@@ -1223,8 +1363,14 @@ class Evaluator {
               ? lp >= rp
               : this.toBoundedNumber(lp, file) >= this.toBoundedNumber(rp, file);
           }
+          case "|": return this.toBoundedNumber(l, file) | this.toBoundedNumber(r, file);
+          case "&": return this.toBoundedNumber(l, file) & this.toBoundedNumber(r, file);
+          case "^": return this.toBoundedNumber(l, file) ^ this.toBoundedNumber(r, file);
+          case "<<": return this.toBoundedNumber(l, file) << this.toBoundedNumber(r, file);
+          case ">>": return this.toBoundedNumber(l, file) >> this.toBoundedNumber(r, file);
+          case ">>>": return this.toBoundedNumber(l, file) >>> this.toBoundedNumber(r, file);
           case "in": return l != null && r != null && typeof r === "object" && Object.prototype.hasOwnProperty.call(r, this.toBoundedString(l, file));
-          default: return undefined;
+          default: evalFail(file, expr, `unsupported binary operator "${expr.operator}" in Pure UI-JSX`);
         }
       }
       case "LogicalExpression": {
@@ -1262,6 +1408,37 @@ class Evaluator {
         this.budget.chargeNodes(1, file);
         return { [VNODE]: "fragment", children: normalized } satisfies VFragment;
       }
+      case "NewExpression": {
+        const callee = expr.callee;
+        const evalNewArgs = () => {
+          const out: unknown[] = [];
+          for (const a of expr.arguments ?? []) {
+            if (a.type === "SpreadElement") {
+              const v = this.evalExpr(a.argument, env, file);
+              if (Array.isArray(v)) { this.budget.chargeArray(v.length, file); out.push(...v); }
+              else if (typeof v === "string") { const ch = [...v]; this.budget.chargeArray(ch.length, file); out.push(...ch); }
+              else evalFail(file, a, `cannot spread non-iterable value in new expression`);
+            } else {
+              out.push(this.evalExpr(a, env, file));
+            }
+          }
+          return out;
+        };
+        if (
+          callee?.type === "MemberExpression" &&
+          !callee.computed &&
+          callee.object?.type === "Identifier" &&
+          callee.object.name === "Intl" &&
+          callee.property?.type === "Identifier" &&
+          callee.property.name === "NumberFormat"
+        ) {
+          return makeNumberFormatter(evalNewArgs(), file, expr);
+        }
+        if (callee?.type === "Identifier" && callee.name === "Array") {
+          return this.invokeBuiltin("Array", evalNewArgs(), file);
+        }
+        evalFail(file, expr, `unsupported "new" expression in Pure UI-JSX`);
+      }
       case "TSAsExpression":
       case "TSSatisfiesExpression":
       case "TSNonNullExpression":
@@ -1269,7 +1446,7 @@ class Evaluator {
       case "ParenthesizedExpression":
         return this.evalExpr(expr.expression, env, file);
       default:
-        return undefined;
+        evalFail(file, expr, `unsupported expression "${expr.type}" in Pure UI-JSX`);
     }
   }
 
@@ -1283,6 +1460,13 @@ class Evaluator {
           if (Array.isArray(v)) {
             this.budget.chargeArray(v.length, file);
             out.push(...v);
+          } else if (typeof v === "string") {
+            const chars = [...v];
+            this.budget.chargeArray(chars.length, file);
+            this.budget.chargeString(v.length, file);
+            out.push(...chars);
+          } else {
+            evalFail(file, a, `cannot spread non-iterable value (${v === null ? "null" : typeof v}) into call arguments in Pure UI-JSX`);
           }
         } else {
           out.push(this.evalExpr(a, env, file));
@@ -1292,16 +1476,49 @@ class Evaluator {
     };
 
     if (callee.type === "MemberExpression" || callee.type === "OptionalMemberExpression") {
-      const method = !callee.computed && callee.property?.type === "Identifier" ? callee.property.name : null;
-      if (!method) return undefined;
-      // Built-in namespace calls: Math.*, Object.*, Array.isArray
+      const method = callee.computed
+        ? this.toBoundedString(this.evalExpr(callee.property, env, file), file)
+        : callee.property?.type === "Identifier"
+          ? callee.property.name
+          : null;
+      if (!method || FORBIDDEN_KEYS.has(method)) {
+        evalFail(file, callee, `cannot call disallowed or invalid member "${method ?? ""}" in Pure UI-JSX`);
+      }
+      // Built-in namespace calls: Math.*, Object.*, Array.*, Number.*, Intl.NumberFormat
       if (callee.object?.type === "Identifier" && callee.object.name in ALLOWED_NAMESPACE_METHODS && !env.has(callee.object.name)) {
         const nsName = callee.object.name;
         const allowed = ALLOWED_NAMESPACE_METHODS[nsName]!;
-        if (!allowed.has(method)) return undefined;
+        if (!allowed.has(method)) {
+          evalFail(file, callee, `method "${nsName}.${method}()" is not allowed in Pure UI-JSX`);
+        }
         const args = evalArgs();
         if (nsName === "Math") return (Math as any)[method](...args.map((a) => this.toBoundedNumber(a, file)));
+        if (nsName === "Number") {
+          if (method === "isFinite") return Number.isFinite(args[0]);
+          if (method === "isNaN") return Number.isNaN(args[0]);
+          if (method === "isInteger") return Number.isInteger(args[0]);
+          if (method === "parseInt") return Number.parseInt(this.toBoundedString(args[0] ?? "", file), args[1] === undefined ? undefined : this.toBoundedNumber(args[1], file));
+          if (method === "parseFloat") return Number.parseFloat(this.toBoundedString(args[0] ?? "", file));
+        }
+        if (nsName === "Intl" && method === "NumberFormat") {
+          return makeNumberFormatter(args, file, expr);
+        }
         if (nsName === "Object") {
+          if (method === "fromEntries") {
+            const src = args[0];
+            if (!Array.isArray(src)) evalFail(file, expr, `Object.fromEntries() expects an array of [key, value] pairs`);
+            const obj: Record<string, unknown> = Object.create(null);
+            for (const pair of src) {
+              this.budget.step(file, expr);
+              if (!Array.isArray(pair) || pair.length < 2) continue;
+              const k = this.toBoundedString(pair[0], file);
+              if (!FORBIDDEN_KEYS.has(k)) {
+                this.budget.chargeArray(1, file);
+                obj[k] = pair[1];
+              }
+            }
+            return obj;
+          }
           const target = args[0];
           if (!target || typeof target !== "object" || isVNode(target) || isPureFn(target) || isCallbackSlot(target) || isBuiltinFn(target)) return [];
           const out: unknown[] = [];
@@ -1316,19 +1533,65 @@ class Evaluator {
           }
           return out;
         }
-        if (nsName === "Array" && method === "isArray") return Array.isArray(args[0]);
-        return undefined;
+        if (nsName === "Array") {
+          if (method === "isArray") return Array.isArray(args[0]);
+          if (method === "from") {
+            const src = args[0];
+            const mapFn = args[1];
+            let items: unknown[];
+            if (Array.isArray(src)) {
+              this.budget.chargeArray(src.length, file);
+              items = [...src];
+            } else if (typeof src === "string") {
+              items = [...src];
+              this.budget.chargeArray(items.length, file);
+              this.budget.chargeString(src.length, file);
+            } else if (src && typeof src === "object" && Object.prototype.hasOwnProperty.call(src, "length")) {
+              const rawLen = this.toBoundedNumber((src as Record<string, unknown>).length, file);
+              const len = Number.isFinite(rawLen) && rawLen > 0 ? Math.floor(rawLen) : 0;
+              this.budget.chargeArray(len, file);
+              items = new Array<unknown>(len);
+              for (let i = 0; i < len; i++) {
+                this.budget.step(file, expr);
+                items[i] = Object.prototype.hasOwnProperty.call(src, String(i)) ? (src as Record<string, unknown>)[String(i)] : undefined;
+              }
+            } else {
+              evalFail(file, expr, `Array.from() expects an array, string, or { length } object`);
+            }
+            if (mapFn !== undefined) {
+              return items.map((item, idx) => this.invokeCallable(mapFn, [item, idx], file, "Array.from"));
+            }
+            return items;
+          }
+        }
+        evalFail(file, callee, `unsupported namespace call "${nsName}.${method}()" in Pure UI-JSX`);
       }
 
       const target = this.evalExpr(callee.object, env, file);
-      if (target === null || target === undefined) return undefined;
+      if (target === null || target === undefined) {
+        if (expr.optional || callee.optional) return undefined;
+        evalFail(file, callee, `cannot call ".${method}()" on ${target}`);
+      }
+      if (isIntlFormatter(target)) {
+        if (method === "format") {
+          const args = evalArgs();
+          const formatted = target[INTL_FORMATTER].format(this.toBoundedNumber(args[0], file));
+          this.budget.chargeString(formatted.length, file);
+          return formatted;
+        }
+        evalFail(file, callee, `unsupported method ".${method}()" on Intl.NumberFormat`);
+      }
       // Calling a namespaced component function (e.g. Components.Card(props))
       if (typeof target === "object" && !Array.isArray(target) && Object.prototype.hasOwnProperty.call(target, method)) {
         const member = (target as Record<string, unknown>)[method];
         if (isPureFn(member)) return this.callPureFn(member, evalArgs(), file);
+        if (isBuiltinFn(member)) return this.invokeBuiltin(member[BUILTIN_FN], evalArgs(), file);
+        if ((member === null || member === undefined) && expr.optional) return undefined;
       }
 
-      if (!ALLOWED_PURE_METHODS.has(method)) return undefined;
+      if (!ALLOWED_PURE_METHODS.has(method)) {
+        evalFail(file, callee, `method ".${method}()" is not allowed in Pure UI-JSX`);
+      }
       const args = evalArgs();
 
       if (Array.isArray(target)) {
@@ -1361,8 +1624,103 @@ class Evaluator {
             }
             return out;
           }
+          case "reduce":
+          case "reduceRight": {
+            const hasInit = args.length >= 2;
+            if (!hasInit && target.length === 0) {
+              evalFail(file, expr, `cannot call .${method}() on empty array without initial value`);
+            }
+            const right = method === "reduceRight";
+            let acc = hasInit ? args[1] : (right ? target[target.length - 1] : target[0]);
+            if (right) {
+              for (let idx = hasInit ? target.length - 1 : target.length - 2; idx >= 0; idx--) {
+                this.budget.step(file, expr);
+                acc = this.invokeCallable(args[0], [acc, target[idx], idx, target], file, method);
+              }
+            } else {
+              for (let idx = hasInit ? 0 : 1; idx < target.length; idx++) {
+                this.budget.step(file, expr);
+                acc = this.invokeCallable(args[0], [acc, target[idx], idx, target], file, method);
+              }
+            }
+            return acc;
+          }
+          case "sort":
+          case "toSorted": {
+            this.budget.chargeArray(target.length, file);
+            const copy = [...target];
+            const cmp = args[0];
+            if (cmp !== undefined) {
+              copy.sort((a, b) => {
+                this.budget.step(file, expr);
+                return this.toBoundedNumber(this.invokeCallable(cmp, [a, b], file, method), file);
+              });
+            } else {
+              copy.sort((a, b) => {
+                this.budget.step(file, expr);
+                const sa = this.toBoundedString(a, file);
+                const sb = this.toBoundedString(b, file);
+                return sa < sb ? -1 : sa > sb ? 1 : 0;
+              });
+            }
+            return copy;
+          }
+          case "reverse":
+          case "toReversed": {
+            this.budget.chargeArray(target.length, file);
+            return [...target].reverse();
+          }
+          case "fill": {
+            this.budget.chargeArray(target.length, file);
+            const start = args[1] === undefined ? undefined : this.toBoundedNumber(args[1], file);
+            const end = args[2] === undefined ? undefined : this.toBoundedNumber(args[2], file);
+            return [...target].fill(args[0], start, end);
+          }
+          case "flat": {
+            const rawDepth = args[0] === undefined ? 1 : this.toBoundedNumber(args[0], file);
+            const depth = Number.isFinite(rawDepth) ? Math.min(16, Math.max(0, Math.floor(rawDepth))) : (rawDepth === Infinity ? 16 : 0);
+            const out: unknown[] = [];
+            const flatten = (arr: unknown[], d: number) => {
+              for (const item of arr) {
+                this.budget.step(file, expr);
+                if (d > 0 && Array.isArray(item)) flatten(item, d - 1);
+                else {
+                  this.budget.chargeArray(1, file);
+                  out.push(item);
+                }
+              }
+            };
+            flatten(target, depth);
+            return out;
+          }
+          case "keys": {
+            this.budget.chargeArray(target.length, file);
+            return Array.from({ length: target.length }, (_, i) => i);
+          }
+          case "values": {
+            this.budget.chargeArray(target.length, file);
+            return [...target];
+          }
+          case "entries": {
+            this.budget.chargeArray(target.length, file);
+            return target.map((v, i) => [i, v]);
+          }
           case "find":
             return target.find((item, idx) => Boolean(this.invokeCallable(args[0], [item, idx, target], file, "find")));
+          case "findIndex":
+            return target.findIndex((item, idx) => Boolean(this.invokeCallable(args[0], [item, idx, target], file, "findIndex")));
+          case "findLast": {
+            for (let idx = target.length - 1; idx >= 0; idx--) {
+              if (Boolean(this.invokeCallable(args[0], [target[idx], idx, target], file, "findLast"))) return target[idx];
+            }
+            return undefined;
+          }
+          case "findLastIndex": {
+            for (let idx = target.length - 1; idx >= 0; idx--) {
+              if (Boolean(this.invokeCallable(args[0], [target[idx], idx, target], file, "findLastIndex"))) return idx;
+            }
+            return -1;
+          }
           case "some":
             return target.some((item, idx) => Boolean(this.invokeCallable(args[0], [item, idx, target], file, "some")));
           case "every":
@@ -1389,6 +1747,7 @@ class Evaluator {
           }
           case "includes": return target.includes(args[0]);
           case "indexOf": return target.indexOf(args[0]);
+          case "lastIndexOf": return target.lastIndexOf(args[0]);
           case "at": return target.at(args[0] === undefined ? 0 : this.toBoundedNumber(args[0], file));
           case "concat": {
             let addCount = target.length;
@@ -1396,12 +1755,16 @@ class Evaluator {
             this.budget.chargeArray(addCount, file);
             return target.concat(...args);
           }
-          default: return undefined;
+          case "toString": return this.toBoundedString(target, file);
+          default:
+            evalFail(file, callee, `method ".${method}()" is not supported on Array in Pure UI-JSX`);
         }
       }
       if (typeof target === "string") {
         switch (method) {
           case "trim": return target.trim();
+          case "trimStart": return target.trimStart();
+          case "trimEnd": return target.trimEnd();
           case "toUpperCase": {
             this.budget.chargeString(target.length, file);
             return target.toUpperCase();
@@ -1414,6 +1777,17 @@ class Evaluator {
           case "endsWith": return target.endsWith(this.toBoundedString(args[0] ?? "", file));
           case "includes": return target.includes(this.toBoundedString(args[0] ?? "", file));
           case "indexOf": return target.indexOf(this.toBoundedString(args[0] ?? "", file));
+          case "lastIndexOf": return target.lastIndexOf(this.toBoundedString(args[0] ?? "", file));
+          case "at": return target.at(args[0] === undefined ? 0 : this.toBoundedNumber(args[0], file));
+          case "charAt": return target.charAt(args[0] === undefined ? 0 : this.toBoundedNumber(args[0], file));
+          case "charCodeAt": return target.charCodeAt(args[0] === undefined ? 0 : this.toBoundedNumber(args[0], file));
+          case "substring": {
+            const start = args[0] === undefined ? 0 : this.toBoundedNumber(args[0], file);
+            const end = args[1] === undefined ? undefined : this.toBoundedNumber(args[1], file);
+            const res = target.substring(start, end);
+            this.budget.chargeString(res.length, file);
+            return res;
+          }
           case "slice": {
             const start = args[0] === undefined ? undefined : this.toBoundedNumber(args[0], file);
             const end = args[1] === undefined ? undefined : this.toBoundedNumber(args[1], file);
@@ -1450,14 +1824,23 @@ class Evaluator {
             return target.repeat(count);
           }
           case "toString": return target;
-          default: return undefined;
+          default:
+            evalFail(file, callee, `method ".${method}()" is not supported on string in Pure UI-JSX`);
         }
       }
       if (typeof target === "number") {
         if (method === "toFixed") return target.toFixed(args[0] === undefined ? undefined : this.toBoundedNumber(args[0], file));
+        if (method === "toLocaleString") {
+          const fmtObj = makeNumberFormatter(args, file, expr);
+          const s = fmtObj[INTL_FORMATTER].format(target);
+          this.budget.chargeString(s.length, file);
+          return s;
+        }
         if (method === "toString") return target.toString(args[0] === undefined ? undefined : this.toBoundedNumber(args[0], file));
+        evalFail(file, callee, `method ".${method}()" is not supported on number in Pure UI-JSX`);
       }
-      return undefined;
+      if (typeof target === "boolean" && method === "toString") return String(target);
+      evalFail(file, callee, `method ".${method}()" is not supported on receiver of type "${typeof target}" in Pure UI-JSX`);
     }
 
     if (callee.type === "Identifier" && ALLOWED_GLOBAL_FUNCTIONS.has(callee.name) && !env.has(callee.name)) {
@@ -1466,7 +1849,8 @@ class Evaluator {
 
     const fn = this.evalExpr(callee, env, file);
     if (isPureFn(fn) || isBuiltinFn(fn)) return this.invokeCallable(fn, evalArgs(), file);
-    return undefined;
+    if ((fn === null || fn === undefined) && expr.optional) return undefined;
+    evalFail(file, expr, `value is not callable in Pure UI-JSX`);
   }
 
   private resolveJsxTagName(nameNode: any, env: Scope): { kind: "intrinsic"; tag: string } | { kind: "component"; name: string; fn: PureFn } {

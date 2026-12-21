@@ -52,6 +52,8 @@ jobs:
           test/gradient_origin_test.dart
           test/gradient_space_test.dart
           test/polygon_math_test.dart
+          test/visual_fidelity_fixes_test.dart
+          test/audit_wave1_test.dart
 
   reader:
     runs-on: ubuntu-latest
@@ -91,6 +93,7 @@ jobs:
           test/stage2.test.ts
           test/states.test.ts
           test/xhtml.test.ts
+          test/audit_wave1.test.ts
 
   resolver:
     runs-on: ubuntu-latest

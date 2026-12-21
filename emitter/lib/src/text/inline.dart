@@ -2070,7 +2070,7 @@ extension _Inline on Emitter {
   Len? _fluidFontSize(Node? node, Map<String, String> t) {
     if (node == null) return null;
     final targetPx = px(t['font-size']);
-    if (targetPx == null || targetPx <= 0) return null;
+    if (targetPx == null || targetPx < 0) return null;
     for (Node? cur = node; cur != null; cur = cur.parent) {
       final raw = cur['font-size'];
       if (raw == null) continue;
@@ -2176,9 +2176,9 @@ extension _Inline on Emitter {
       }
     }
     final res = _resolveFamily(t['font-family']);
-    final size = px(t['font-size']) ?? 16;
+    final size = math.max(0.0, px(t['font-size']) ?? 16.0);
     final fluidFs = _fluidFontSize(node, t);
-    final fluidFsX = fluidFs == null ? null : _lenX(fluidFs);
+    final fluidFsX = fluidFs == null ? null : _nonNegLenX(fluidFs);
     final weight = parseFontWeight(t['font-weight'] ?? '400').toDouble();
     final stretch = stretchOf(t['font-stretch']);
     final faces = _stretched(res.family, stretch, systemOnly: res.systemOnly);
@@ -2186,7 +2186,13 @@ extension _Inline on Emitter {
     // A face the package bundles is named in it; the system's are not.
     final bundled = options.package != null && faces.isNotEmpty && !faces.first.system;
     final variable = faces.any((f) => f.variable);
-    final faceWeight = variable ? weight : _matchWeight(faces, weight);
+    // For unbundled system fonts in production output, preserve the requested CSS
+    // weight so the platform font matcher resolves Bold/Semibold instead of snapping
+    // to whichever single index-0 face a macOS .ttc collection happened to list.
+    final faceWeight =
+        (variable || (!options.referenceOnly && (faces.isEmpty || faces.first.system)))
+            ? weight
+            : _matchWeight(faces, weight);
     final step = ((faceWeight / 100).round() * 100).clamp(100, 900);
     final variations = <String, double>{
       for (final (tag, v) in parseFontVariations(t['font-variation-settings'] ?? 'normal')) tag: v,
@@ -2242,10 +2248,10 @@ extension _Inline on Emitter {
     final platformEmoji = lhRaw == 'normal' && _family(t['font-family']) == options.emojiFamily;
     if (lhRaw != 'normal') {
       final l = px(lhRaw);
-      height = l != null ? l / size : double.tryParse(lhRaw);
+      height = l != null ? (size > 0 ? l / size : null) : double.tryParse(lhRaw);
     } else if (platformEmoji && !options.referenceOnly) {
-      height = _emojiNormalLineHeight(size) / size;
-    } else if (_face(t) case final face? when !platformEmoji && _needsNormalHeight(face, size)) {
+      height = size > 0 ? _emojiNormalLineHeight(size) / size : null;
+    } else if (_face(t) case final face? when !platformEmoji && size > 0 && _needsNormalHeight(face, size)) {
       // `normal` is the face's ascent, descent and line gap, each rounded
       // (Blink's SimpleFontData), whereas Skia sums the three before rounding
       // (e.g. 11px Arial rounds to 12px in Chrome vs 13px in Skia).

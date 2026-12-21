@@ -1103,7 +1103,7 @@ void main() {
         },
       ],
     }, width: 390);
-    expect(code, contains('basis: context.w - 52'));
+    expect(code, contains('basis: math.max<double>(0.0, context.w - 52)'));
     expect(code, isNot(contains('basis: -52,')));
   });
 

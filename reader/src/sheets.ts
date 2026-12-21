@@ -81,6 +81,7 @@ type Ctx = {
 };
 
 const MAX_IMPORT_CSS_BYTES = 16 * 1024 * 1024;
+const MAX_NESTED_SEL_LEN = 65_536;
 
 /** url() images in a value as picture:<id> (local files of the site); other addresses stay, with a message. */
 export function picUrls(value: string, base: string, site: Site | null, msgs: Messages, where: string): string {
@@ -104,9 +105,63 @@ function layerIndex(out: Sheets, name: string): number {
   return i;
 }
 
-function nestSel(sel: string, parent: string | null): string {
-  if (!parent) return sel;
-  return splitTop(sel).map((x) => (x.includes("&") ? x.replace(/&/g, ":is(" + parent + ")") : ":is(" + parent + ") " + x)).join(", ");
+/** CSS Cascade 5 §6.4.2: order layers by hierarchy tree post-order so sublayers
+ *  come before their parent's own rules and sublayers declared later under an
+ *  earlier parent (`@layer a.b, c, a.d`) stay inside parent `a` before `c`. */
+function finalizeLayers(out: Sheets): void {
+  if (out.layers.length < 2) return;
+  type Node = { full: string; children: Map<string, Node>; order: string[] };
+  const root: Node = { full: "", children: new Map(), order: [] };
+  for (const full of out.layers) {
+    let cur = root;
+    let prefix = "";
+    for (const seg of full.split(".")) {
+      prefix = prefix ? prefix + "." + seg : seg;
+      let child = cur.children.get(seg);
+      if (!child) {
+        child = { full: prefix, children: new Map(), order: [] };
+        cur.children.set(seg, child);
+        cur.order.push(seg);
+      }
+      cur = child;
+    }
+  }
+  const ordered: string[] = [];
+  const visit = (n: Node) => {
+    for (const seg of n.order) visit(n.children.get(seg)!);
+    if (n.full) ordered.push(n.full);
+  };
+  visit(root);
+  const newIndex = new Map<string, number>();
+  ordered.forEach((nm, idx) => newIndex.set(nm, idx));
+  const remap = out.layers.map((nm) => newIndex.get(nm)!);
+  for (const r of out.rules) if (r.layer !== LAYER_NONE) r.layer = remap[r.layer]!;
+  if (out.starting) for (const r of out.starting) if (r.layer !== LAYER_NONE) r.layer = remap[r.layer]!;
+  out.layers = ordered;
+}
+
+function nestSel(sel: string, parent: string | null): string | null {
+  if (!parent) return sel.length > MAX_NESTED_SEL_LEN ? null : sel;
+  if (parent.length > MAX_NESTED_SEL_LEN) return null;
+  const wrap = ":is(" + parent + ")";
+  const parts = splitTop(sel);
+  const out: string[] = [];
+  let total = 0;
+  for (const x of parts) {
+    let expanded: string;
+    if (x.includes("&")) {
+      const ampCount = x.split("&").length - 1;
+      if (total + x.length + ampCount * wrap.length > MAX_NESTED_SEL_LEN) return null;
+      expanded = x.replace(/&/g, wrap);
+    } else {
+      if (total + wrap.length + 1 + x.length > MAX_NESTED_SEL_LEN) return null;
+      expanded = wrap + " " + x;
+    }
+    total += expanded.length + 2;
+    if (total > MAX_NESTED_SEL_LEN) return null;
+    out.push(expanded);
+  }
+  return out.join(", ");
 }
 export function splitTop(value: string): string[] {
   const out: string[] = [];
@@ -143,26 +198,42 @@ const BLINK_FEATURES = new Set(["TableDefaultBorderColorCurrentColor", "HTMLArea
 /** @supports: a declaration Chrome accepts, selector(), not / and / or; blink-feature() in the UA sheet only. */
 function supports(cond: string, ua = false): boolean {
   const s = cond.trim();
-  if (/^not\s/i.test(s)) return !supports(s.slice(4), ua);
-  const bf = /^blink-feature\(\s*([A-Za-z0-9]+)\s*\)$/.exec(s);
-  if (bf) return ua && BLINK_FEATURES.has(bf[1]!);
+  if (/^not\s*(?=\(|selector\(|font-tech\(|font-format\(|blink-feature\()/i.test(s)) {
+    return !supports(s.replace(/^not\s*/i, ""), ua);
+  }
+  const bfTop = /^blink-feature\(\s*([A-Za-z0-9]+)\s*\)$/i.exec(s);
+  if (bfTop) return ua && BLINK_FEATURES.has(bfTop[1]!);
   const parts: string[] = [];
   const ops: string[] = [];
   let d = 0, start = -1;
   for (let i = 0; i < s.length; i++) {
     const c = s[i];
+    if (d === 0) {
+      const fnStart = /^(?:selector|font-tech|font-format|blink-feature)\(/i.exec(s.slice(i));
+      if (fnStart) {
+        start = i;
+        i += fnStart[0].length - 1;
+        d = 1;
+        continue;
+      }
+    }
     if (c === "(") { if (d === 0) start = i; d++; }
-    else if (c === ")") { d--; if (d === 0) parts.push(s.slice(start, i + 1)); }
+    else if (c === ")") { d--; if (d === 0 && start >= 0) { parts.push(s.slice(start, i + 1)); start = -1; } }
     else if (d === 0) { const o = /^\s*(and|or)\s+/i.exec(s.slice(i)); if (o) { ops.push(o[1]!.toLowerCase()); i += o[0].length - 1; } }
   }
   if (!parts.length) return false;
   const one = (p: string): boolean => {
+    const selDirect = /^selector\((.*)\)$/is.exec(p);
+    if (selDirect) {
+      const res = compileList(selDirect[1]!);
+      return res.dropped.length === 0 && res.ok.length > 0;
+    }
+    const bfDirect = /^blink-feature\(\s*([A-Za-z0-9]+)\s*\)$/i.exec(p);
+    if (bfDirect) return ua && BLINK_FEATURES.has(bfDirect[1]!);
+    if (/^(?:font-tech|font-format)\(/i.test(p)) return true;
+    if (!p.startsWith("(") || !p.endsWith(")")) return false;
     const inner = p.slice(1, -1).trim();
-    if (inner.startsWith("(") || /^not\s/i.test(inner) || /^blink-feature\(/i.test(inner)) return supports(inner, ua);
-    const sel = /^selector\((.*)\)$/is.exec(inner);
-    if (sel) return compileList(sel[1]!).dropped.length === 0;
-    const fn = /^selector\(|^font-tech\(|^font-format\(/i.exec(p);
-    if (fn) return true;
+    if (inner.startsWith("(") || /^not\s/i.test(inner) || /^(?:blink-feature|selector|font-tech|font-format)\(/i.test(inner)) return supports(inner, ua);
     const k = inner.indexOf(":");
     if (k < 0) return false;
     const name = inner.slice(0, k).trim(), value = inner.slice(k + 1).trim();
@@ -173,32 +244,73 @@ function supports(cond: string, ua = false): boolean {
   return ops.includes("or") ? vals.some(Boolean) : vals.every(Boolean);
 }
 
+function emitDeclBatch(batch: Declaration[], selText: string, comp: ReturnType<typeof compileList>, c: Ctx, fallbackWhere: string) {
+  if (!batch.length || !comp.ok.length) return;
+  const decls = declsOf(batch, c);
+  if (!decls.length) return;
+  const layer = c.layerPrefix ? layerIndex(c.out, c.layerPrefix) : LAYER_NONE;
+  const into = c.starting ? (c.out.starting ??= []) : c.out.rules;
+  into.push({
+    sels: comp.ok,
+    decls,
+    origin: c.origin,
+    layer,
+    src: into.length,
+    at: fallbackWhere || at(c.where, batch[0]!),
+    ...(c.containers?.length ? { containers: c.containers } : {}),
+  });
+}
+
 function walk(nodes: CssNode[] | undefined, c: Ctx) {
-  // declarations right inside a group rule nested in a style rule (@supports, @media) style the parent's elements
-  // (css-nesting: a nested declarations rule, the parent's selector and specificity)
-  if (c.parentSel !== null && (nodes ?? []).some((n) => n.type === "decl")) {
-    const decls = declsOf(nodes, c);
-    const comp = compileList(c.parentSel, c.ns?.v ?? null);
-    const first = (nodes ?? []).find((n) => n.type === "decl")!;
-    const into = c.starting ? (c.out.starting ??= []) : c.out.rules;
-    if (comp.ok.length && decls.length) into.push({ sels: comp.ok, decls, origin: c.origin, layer: c.layerPrefix ? layerIndex(c.out, c.layerPrefix) : LAYER_NONE, src: into.length, at: at(c.where, first), ...(c.containers?.length ? { containers: c.containers } : {}) });
-  }
+  // Emit declarations interleaved with nested rules in exact CSS Nesting 1 source order.
+  const parentComp = c.parentSel !== null && (nodes ?? []).some((n) => n.type === "decl")
+    ? compileList(c.parentSel, c.ns?.v ?? null)
+    : null;
+  let pendingParentDecls: Declaration[] = [];
+  const flushParentDecls = () => {
+    if (pendingParentDecls.length && parentComp && c.parentSel !== null) {
+      emitDeclBatch(pendingParentDecls, c.parentSel, parentComp, c, at(c.where, pendingParentDecls[0]!));
+    }
+    pendingParentDecls = [];
+  };
   for (const n of nodes ?? []) {
+    if (n.type === "comment") continue;
+    if (n.type === "decl") {
+      if (parentComp) pendingParentDecls.push(n as Declaration);
+      continue;
+    }
+    flushParentDecls();
     if (n.type === "rule") {
       if (c.seenRule) c.seenRule.v = true;
       const r = n as CssRule;
-      const selText = nestSel(r.selector, c.parentSel);
       const where = at(c.where, r);
+      const selText = nestSel(r.selector, c.parentSel);
+      if (selText === null) {
+        if (c.origin === "author") c.msgs.add(where, "nested selector exceeded maximum length (" + MAX_NESTED_SEL_LEN + " chars); skipped");
+        continue;
+      }
       const comp = compileList(selText, c.ns?.v ?? null);
       if (c.origin === "author") for (const d of comp.dropped) c.msgs.add(where, "selector not matched: " + d.text + " (" + d.why + ")");
-      const decls = declsOf(r.nodes, c);
-      if (comp.ok.length && decls.length) {
-        const layer = c.layerPrefix ? layerIndex(c.out, c.layerPrefix) : LAYER_NONE;
-        const into = c.starting ? (c.out.starting ??= []) : c.out.rules;
-        into.push({ sels: comp.ok, decls, origin: c.origin, layer, src: into.length, at: where, ...(c.containers?.length ? { containers: c.containers } : {}) });
+      const children = r.nodes ?? [];
+      let declBatch: Declaration[] = [];
+      let emittedFirst = false;
+      const flushRuleDecls = () => {
+        if (declBatch.length) {
+          emitDeclBatch(declBatch, selText, comp, c, emittedFirst ? at(c.where, declBatch[0]!) : where);
+          emittedFirst = true;
+          declBatch = [];
+        }
+      };
+      for (const ch of children) {
+        if (ch.type === "comment") continue;
+        if (ch.type === "decl") {
+          declBatch.push(ch as Declaration);
+        } else {
+          flushRuleDecls();
+          walk([ch], { ...c, parentSel: selText });
+        }
       }
-      const nested = (r.nodes ?? []).filter((x) => x.type !== "decl" && x.type !== "comment");
-      if (nested.length) walk(nested, { ...c, parentSel: selText });
+      flushRuleDecls();
       continue;
     }
     if (n.type !== "atrule") continue;
@@ -280,6 +392,7 @@ function walk(nodes: CssNode[] | undefined, c: Ctx) {
     }
     if (c.origin === "author") c.msgs.add(where, "@" + name + " not read (rules inside left out)");
   }
+  flushParentDecls();
 }
 
 /** The media texts inside a group rule that does not hold: the CSSOM keeps its rules, so the width ranges count them. */
@@ -360,6 +473,7 @@ export function uaSheets(env: Env, msgs: Messages): Sheets {
   walk(uaSvgRoot.nodes, { origin: "ua", where: { file: "ua-svg.css", line0: 1, col0: 1 }, env, msgs, out, layerPrefix: "", parentSel: null, base, site: null, anon: { n: 0 }, ns: { v: null } });
   walk(uaMarkerRoot.nodes, { origin: "ua", where: { file: "ua-marker.css", line0: 1, col0: 1 }, env, msgs, out, layerPrefix: "", parentSel: null, base, site: null, anon: { n: 0 }, ns: { v: null } });
   walk(postcss.parse(dateCursor).nodes, { origin: "ua", where: { file: "multi-field date/time controls", line0: 1, col0: 1 }, env, msgs, out, layerPrefix: "", parentSel: null, base, site: null, anon: { n: 0 }, ns: { v: null } });
+  finalizeLayers(out);
   uaCache.set(key, out);
   return out;
 }
@@ -444,6 +558,7 @@ export function authorSheets(doc: Document, file: string, env: Env, msgs: Messag
       { origin: "author", where: { file: absPath, line0: 1, col0: 1 }, env, msgs, out, layerPrefix: "", parentSel: null, base: cssUrl, anon, site, astCache },
     );
   }
+  finalizeLayers(out);
   return out;
 }
 

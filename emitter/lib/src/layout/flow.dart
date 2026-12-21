@@ -2395,7 +2395,7 @@ extension _Flow on Emitter {
     if (pref.dart != null) {
       final raw = pref.dart!.trim();
       final posExpr = raw.startsWith('-(') && raw.endsWith(')') ? raw.substring(2, raw.length - 1) : '-($raw)';
-      halfGutter = Len.expr(math.max(0.0, -pref.px / 2), 'math.max<double>(0, ($posExpr) / 2)');
+      halfGutter = Len.expr(math.max(0.0, -pref.px / 2), 'math.max<double>(0, ($posExpr) / 2)', null, true);
     } else if (pref.vw != 0 || pref.vh != 0) {
       if (pref.vw > 0 || pref.vh > 0) return null;
       halfGutter = Len(-pref.px / 2, null, -pref.vw / 2, -pref.vh / 2);

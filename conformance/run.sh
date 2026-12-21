@@ -11,10 +11,14 @@ FX="${H2F_FIXTURES:-scratch/fixtures/v2}"
 DART="${H2F_DART:-dart}"
 HARNESS="${H2F_HARNESS:-scratch/I/harness}"
 mkdir -p "$RUN"
-# temp on the SSD (lane I's folder): flutter's temp dirs, Dart's systemTemp, Chrome's profiles; cleared after each step
-export TMPDIR="${H2F_TMPDIR:-/tmp/h2f-conformance/}"
-mkdir -p "$TMPDIR"
-clean() { rm -rf "${TMPDIR:?}"/* 2>/dev/null; }
+# temp on the SSD (lane I's folder): flutter's temp dirs, Dart's systemTemp, Chrome's profiles;
+# isolate each run inside a private mktemp subdirectory so sibling workloads are never deleted.
+BASE_TMP="${H2F_TMPDIR:-/tmp/h2f-conformance}"
+mkdir -p "$BASE_TMP"
+RUN_TMP=$(mktemp -d "${BASE_TMP%/}/run.XXXXXX") || exit 1
+export TMPDIR="$RUN_TMP"
+trap 'rm -rf "$RUN_TMP"' EXIT INT TERM
+clean() { find "$RUN_TMP" -mindepth 1 -maxdepth 1 -exec rm -rf -- {} + 2>/dev/null || true; }
 date +"start %s" >> "$RUN/times.txt"
 for c in ${CORPORA:-wpt taffy}; do
   nice -n 19 bun "$CF/resolve.ts" --corpus $c ${RESOLVE_ARGS:-} --log "$RUN/resolve.$c.jsonl" > "$RUN/resolve.$c.out" 2>&1

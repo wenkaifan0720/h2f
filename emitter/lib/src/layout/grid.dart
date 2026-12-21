@@ -1859,8 +1859,8 @@ extension _Grid on Emitter {
     if (t.startsWith('fit-content(') && t.endsWith(')')) {
       final l = parseLen(inner('fit-content'));
       if (l == null || l.keyword != null) return null;
-      if (l.share == null) return Call('TrackSize.upTo', pos: [_lenX(l)]);
-      return l.px == 0 && !l.viewport ? Call('TrackSize.upToFraction', pos: [nx(l.share!)]) : null;
+      if (l.share == null) return Call('TrackSize.upTo', pos: [_nonNegLenX(l)]);
+      return l.px == 0 && !l.viewport ? Call('TrackSize.upToFraction', pos: [nx(math.max(0.0, l.share!))]) : null;
     }
     if (t.startsWith('repeat(') && t.endsWith(')')) {
       final args = splitCommas(inner('repeat'));
@@ -1879,11 +1879,11 @@ extension _Grid on Emitter {
     }
     final l = parseLen(t);
     if (l == null || l.keyword != null) return null;
-    if (l.isPx) return Call('TrackSize.fixed', pos: [nx(l.px)]);
+    if (l.isPx) return Call('TrackSize.fixed', pos: [nx(math.max(0.0, l.px))]);
     // Viewport units, a clamp() of them: a length where the widget is built.
-    if (l.share == null) return Call('TrackSize.fixed', pos: [_lenX(l)]);
+    if (l.share == null) return Call('TrackSize.fixed', pos: [_nonNegLenX(l)]);
     if (l.viewport) return null;
-    if (l.px == 0) return Call('TrackSize.fraction', pos: [nx(l.share!)]);
+    if (l.px == 0) return Call('TrackSize.fraction', pos: [nx(math.max(0.0, l.share!))]);
     return Call('TrackSize.affine', pos: [nx(l.px), nx(l.share!)]);
   }
 

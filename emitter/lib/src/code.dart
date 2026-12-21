@@ -826,6 +826,16 @@ class Sel extends Call {
   }
 
   @override
+  Call withFirst(String key, X arg) {
+    if (key == 'key') {
+      return Call('KeyedSubtree', named: {'key': arg, 'child': this})
+        ..why = why
+        ..sourceNode = sourceNode;
+    }
+    throw UnsupportedError('Cannot attach named argument "$key" directly to Sel ternary');
+  }
+
+  @override
   String renderTyped(bool inConst, String? expectedType) {
     final f = flag.render(false);
     if (f == 'true') return _side(on, otherOn, inConst, expectedType);
@@ -999,8 +1009,7 @@ class Call extends X {
         ..sourceNode = sourceNode;
 
   /// The same call with [arg] added first among the named arguments.
-  Call withFirst(String key, X arg) =>
-      Call(name, pos: pos, named: {key: arg, ...named}, ctorConst: ctorConst)..why = why;
+  Call withFirst(String key, X arg) => rebuild(named: {key: arg, ...named});
 
   @override
   String render(bool inConst) => renderTyped(inConst, null);
