@@ -1137,12 +1137,44 @@ extension _Images on Emitter {
     return _cssBox(snapped, 'a raster image snapped to whole CSS pixels');
   }
 
+  bool _isConfinedLocalFile(String src) {
+    final f = File(src);
+    if (!f.existsSync()) return false;
+    final String real;
+    try {
+      real = f.resolveSymbolicLinksSync();
+    } catch (_) {
+      return false;
+    }
+    final sep = Platform.pathSeparator;
+    final roots = <String>[
+      if (page.picsDir case final d? when d.isNotEmpty) d,
+      if (page.source.isNotEmpty)
+        FileSystemEntity.isDirectorySync(page.source) ? page.source : File(page.source).parent.path,
+    ];
+    for (final rawRoot in roots) {
+      final dir = Directory(rawRoot);
+      if (!dir.existsSync()) continue;
+      final String rootReal;
+      try {
+        rootReal = dir.resolveSymbolicLinksSync();
+      } catch (_) {
+        continue;
+      }
+      final clean = rootReal.endsWith(sep) && rootReal.length > 1
+          ? rootReal.substring(0, rootReal.length - 1)
+          : rootReal;
+      if (real == clean || real.startsWith('$clean$sep')) return true;
+    }
+    return false;
+  }
+
   X? _image(Node n) {
     final src = n.attrs['src'] ?? '';
     if (src.toLowerCase().endsWith('.svg')) {
       final markup = _svgFiles.putIfAbsent(src, () {
-        final f = File(src);
-        return f.existsSync() ? f.readAsStringSync() : null;
+        if (!_isConfinedLocalFile(src)) return null;
+        return File(src).readAsStringSync();
       });
       if (markup != null) {
         _natural[n] = _svgDims(markup);
@@ -1151,10 +1183,13 @@ extension _Images on Emitter {
     }
     if (src.startsWith('data:')) return _dataImage(n, src);
     if (!src.startsWith('picture:')) {
-      // Not drawn, but sized: a file the page names gives its natural size
-      // off its header, which the box's ratio and floor read (e.g. a 16/10
-      // card link held open by its image's intrinsic aspect ratio).
-      final size = n.natural ?? (src.startsWith('/') ? _rasterFiles.putIfAbsent(src, () => _readRaster(src)) : null);
+      // Not drawn, but sized: a file inside the page's own directory gives its
+      // natural size off its header without reading arbitrary host paths.
+      final size =
+          n.natural ??
+          (src.startsWith('/') && _isConfinedLocalFile(src)
+              ? _rasterFiles.putIfAbsent(src, () => _readRaster(src))
+              : null);
       if (size != null) _natural[n] = (size.$1, size.$2, size.$2 > 0 ? size.$1 / size.$2 : null);
       stats.gap('img src not a picture');
       stats.placeholders++;
@@ -1176,6 +1211,11 @@ extension _Images on Emitter {
       _natural[n] = (w, h, h > 0 ? w / h : null);
     } else if (page.pictureResources[id]?.aspectRatio case final ratio? when ratio > 0) {
       _natural[n] = (null, null, ratio);
+    }
+    if (options.package != null && path == null && !page.pictureResources.containsKey(id)) {
+      stats.gap('missing picture: $id');
+      stats.placeholders++;
+      return null;
     }
     pictureIds.add(id);
     _usesPictures = true;
@@ -1999,6 +2039,14 @@ extension _SvgSpritesAndTextPath on Emitter {
 
         // Non-symbol element reference (`<g>`, `<path>`, etc.): inline without duplicate id.
         var stripped = target.full.replaceFirst(RegExp(r'''\sid\s*=\s*(["']).*?\1'''), '');
+        final resolvedColor =
+            _inlineStyleProp(target.attrs['style'], 'color') ??
+            target.attrs['color'] ??
+            _inlineStyleProp(attrs['style'], 'color') ??
+            attrs['color'];
+        if (resolvedColor != null && resolvedColor.toLowerCase() != 'currentcolor') {
+          stripped = stripped.replaceAll(RegExp('currentcolor', caseSensitive: false), resolvedColor);
+        }
         if (inheritedVisHidden) {
           stripped = _applyInheritedSvgVisibility(stripped, inheritedHidden: true);
         }

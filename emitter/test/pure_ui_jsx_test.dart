@@ -68,7 +68,8 @@ void main() {
     }, id: 'action_page');
     final dart = (Emitter(page, Tokens())..lower()).render();
     expect(dart, contains('GestureDetector('));
-    expect(dart, contains('onTap: () {}'));
+    expect(dart, contains('final VoidCallback? onSelect;'));
+    expect(dart, contains('onTap: onSelect'));
   });
 
   test('h2f convert lowers multi-screen Pure UI-JSX + Paper snippet into clean Flutter package', () async {

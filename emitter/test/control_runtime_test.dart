@@ -53,6 +53,50 @@ dev_dependencies:
               'attrs': {'type': 'email'},
               'control': {'kind': 'email'},
             },
+            {
+              'id': 'rng',
+              'tag': 'input',
+              'style': {'display': 'block'},
+              'attrs': {'type': 'range', 'value': '20'},
+              'control': {'kind': 'range', 'value': '20'},
+            },
+            {
+              'id': 'chk',
+              'tag': 'input',
+              'style': {'display': 'block', 'width': '16px', 'height': '16px'},
+              'attrs': {'type': 'checkbox'},
+              'control': {'kind': 'checkbox', 'checked': false},
+            },
+            {
+              'id': 'rad',
+              'tag': 'input',
+              'style': {'display': 'block', 'width': '16px', 'height': '16px'},
+              'attrs': {'type': 'radio'},
+              'control': {'kind': 'radio', 'checked': false},
+            },
+            {
+              'id': 'dt',
+              'tag': 'input',
+              'style': {'display': 'block'},
+              'attrs': {'type': 'date', 'value': '2026-12-21'},
+              'control': {'kind': 'date', 'value': '2026-12-21'},
+            },
+            {
+              'id': 'sel',
+              'tag': 'select',
+              'style': {'display': 'block'},
+              'control': {
+                'kind': 'select',
+                'options': [
+                  {'label': 'Choose', 'value': 'choose'},
+                  {'label': 'Next', 'value': 'next'},
+                ],
+              },
+              'children': [
+                {'id': 'o1', 'tag': 'option', 'style': {}, 'children': [{'text': 'Choose'}]},
+                {'id': 'o2', 'tag': 'option', 'style': {}, 'children': [{'text': 'Next'}]},
+              ],
+            },
           ],
         },
       }, id: 'sample');

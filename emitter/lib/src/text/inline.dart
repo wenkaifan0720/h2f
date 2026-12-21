@@ -833,11 +833,21 @@ extension _Inline on Emitter {
         if (canWrap && out.isNotEmpty && !prevEndedBreakOrOpen && !prevWasAtom) {
           out.add(Call('InlineText', pos: [Lit(str(_Text._zwsp))]));
         }
+        double marginPx(String side) {
+          final l = parseLen(kn[side]);
+          if (l == null) return 0;
+          if (l.share != null) {
+            final room = _ancestorRoomW(kn, allowRootFloor: true);
+            final cbW = room != null ? room + _pxOf(kn, 'margin-left') + _pxOf(kn, 'margin-right') : page.width;
+            return l.px + cbW * l.share!;
+          }
+          return l.px;
+        }
         final m = Edges(
-          _pxOf(kn, 'margin-left'),
-          _pxOf(kn, 'margin-top'),
-          _pxOf(kn, 'margin-right'),
-          _pxOf(kn, 'margin-bottom'),
+          marginPx('margin-left'),
+          marginPx('margin-top'),
+          marginPx('margin-right'),
+          marginPx('margin-bottom'),
         );
         var child = _box(kn, const Ctx(Parent.root));
         final iw = _bb(kn, 'width', horizontal: true);

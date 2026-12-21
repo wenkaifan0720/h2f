@@ -2252,8 +2252,15 @@ extension _Flow on Emitter {
     final fitW =
         legendFit ||
         (!options.referenceOnly && w != null && (w.keyword == 'fit-content' || w.keyword == '-webkit-fit-content'));
-    final hasMaxW =
-        maxW != null && (maxW.isFixed || (maxW.keyword == null && maxW.share != null && !maxW.viewport));
+    final hasRatioMaxW = (w == null || w.isAuto) &&
+        Emitter._aspectRatio(k['aspect-ratio']) != null &&
+        (() {
+          final mh = parseLen(k['max-height']);
+          final fh = parseLen(k['height']);
+          return (mh != null && mh.isFixed) || (fh != null && fh.isFixed);
+        })();
+    final hasMaxW = hasRatioMaxW ||
+        (maxW != null && (maxW.isFixed || (maxW.keyword == null && maxW.share != null && !maxW.viewport)));
     final intrinsicReplacedW =
         !options.referenceOnly &&
         (k.tag == 'icon' ||

@@ -466,6 +466,10 @@ class Emitter {
   bool usesNavigation = false;
   bool usesFormControls = false;
   bool usesUnfocusHelper = false;
+  bool _usesLocalHoverHelper = false;
+  bool _localHoverHasNotifier = false;
+  bool _localHoverHasCursor = false;
+  String? _localHoverHelperSource;
 
   /// Optional cross-page shared stylesheet & components registries set by
   /// `emitPages` when lowering `>= 2` pages together.
@@ -483,6 +487,9 @@ class Emitter {
   bool get usesFocusWithinHelper => _usesFocusWithinHelper;
   bool get usesFocusStateHelper => _usesFocusStateHelper;
   bool get usesKeyframeDriverHelper => _animWidgetDefs.isNotEmpty;
+  bool get usesLocalHoverHelper => _usesLocalHoverHelper;
+  bool get localHoverHasNotifier => _localHoverHasNotifier;
+  bool get localHoverHasCursor => _localHoverHasCursor;
 
   /// The page's svg markup, each once, as `const _svg<n>` at the end of
   /// the file.
@@ -1356,10 +1363,103 @@ class Emitter {
 
     final base = _textBase;
     final baseStyle = (base != null && _textBaseDark != null) ? _dark(base, _textBaseDark!) : base;
+    final screenIsStateful = _screenControllerClass != null || _screenStateFields.isNotEmpty;
+    // Collect explicit authored JSX callbacks (e.g. `onClick={onSave}`) reachable
+    // in the lowered screen tree and lift them to optional named screen parameters.
+    final explicitTaps = <Tap>[];
+    {
+      final seen = <X>{};
+      void scanTaps(X? x) {
+        if (x == null || !seen.add(x)) return;
+        switch (x) {
+          case Tap t:
+            if (t.explicit) explicitTaps.add(t);
+          case Call c:
+            c.pos.forEach(scanTaps);
+            c.named.values.forEach(scanTaps);
+          case ListX l:
+            l.items.forEach(scanTaps);
+          case Ref r:
+            if (r.call != null) {
+              scanTaps(r.call);
+            } else {
+              scanTaps(r.body);
+            }
+          case Named nm:
+            scanTaps(nm.inner);
+          case Fn f:
+            scanTaps(f.body);
+          case Then t:
+            scanTaps(t.target);
+          case Pick p:
+            for (final (_, v) in p.runs) {
+              scanTaps(v);
+            }
+          case Cond c:
+            scanTaps(c.item);
+          case ForX f:
+            scanTaps(f.data);
+            scanTaps(f.body);
+          case RecordX r:
+            for (final (_, v) in r.fields) {
+              scanTaps(v);
+            }
+          case Tok t:
+            scanTaps(t.value);
+          default:
+        }
+      }
+
+      scanTaps(_tree);
+    }
+    final screenCallbacks = <(String, String)>[];
+    final tapSubst = Map<X, X>.identity();
+    if (explicitTaps.isNotEmpty) {
+      final takenCb = <String>{
+        'key',
+        'context',
+        'width',
+        'height',
+        'size',
+        'styles',
+        'pictures',
+        'onRequest',
+        'onNavigate',
+        'widget',
+        ..._reservedParams,
+      };
+      final byKey = <(String, String), String>{};
+      for (final t in explicitTaps) {
+        final key = (t.role, t.type);
+        final param = byKey.putIfAbsent(key, () {
+          var cand = t.role;
+          if (!RegExp(r'^[a-zA-Z_][a-zA-Z0-9_]*$').hasMatch(cand)) cand = 'onTap';
+          var out = cand;
+          var n = 2;
+          while (!takenCb.add(out)) {
+            out = '$cand${n++}';
+          }
+          screenCallbacks.add((out, t.type));
+          return out;
+        });
+        tapSubst[t] = Lit(screenIsStateful ? 'widget.$param' : param, k: false);
+      }
+    }
     final (rootLocals, tree) = _renderWithHoistedLocals(
       _tree!,
       sheet: sheet,
-      reserved: const {'context', 'width', 'height', 'size', 'styles', 'pictures', 'onRequest', 'onNavigate'},
+      subst: tapSubst.isEmpty ? null : tapSubst,
+      reserved: {
+        'context',
+        'width',
+        'height',
+        'size',
+        'styles',
+        'pictures',
+        'onRequest',
+        'onNavigate',
+        for (final (nm, _) in screenCallbacks) nm,
+      },
     );
     final treeChildLit = tree.startsWith('const ') ? Lit(tree.substring(6), k: true) : Lit(tree, k: false);
     // The page's text style, which each text is stated over.
@@ -1396,6 +1496,7 @@ class Emitter {
     final shareFocusWithin = sc != null && sc.shareFocusWithin && _usesFocusWithinHelper;
     final shareFocusState = sc != null && sc.shareFocusState && _usesFocusStateHelper;
     final shareKeyframeDriver = sc != null && sc.shareKeyframeDriver && animDefs.isNotEmpty;
+    final shareLocalHover = sc != null && sc.shareLocalHover && _usesLocalHoverHelper;
     final shareUnfocus = sc != null && sc.shareUnfocus && useUnfocusHelper;
     String rewriteSharedHelpers(String s) {
       var out = s;
@@ -1404,14 +1505,25 @@ class Emitter {
       if (shareFocusWithin) out = out.replaceAll('_FocusWithin(', 'FocusWithin(');
       if (shareFocusState) out = out.replaceAll('_FocusState(', 'FocusState(');
       if (shareKeyframeDriver) out = out.replaceAll('_KeyframeDriver(', 'KeyframeDriver(');
+      if (shareLocalHover) {
+        out = out
+            .replaceAll('_LocalHoverRegion(', 'HoverRegion(')
+            .replaceAll('_LocalHoverRegion.cancel(', 'HoverRegion.cancel(');
+      }
       return out;
     }
 
-    if (useUnfocusHelper || shareInteract || shareFocusWithin || shareFocusState || shareKeyframeDriver) {
+    var stateDecls = List<String>.of(_pureStateDecls);
+    var screenStateFields = List<String>.of(_screenStateFields);
+    var screenStateDisposes = List<String>.of(_screenStateDisposes);
+    if (useUnfocusHelper || shareInteract || shareFocusWithin || shareFocusState || shareKeyframeDriver || shareLocalHover) {
       body = rewriteSharedHelpers(body);
       hoistedWithSize = [for (final s in hoistedWithSize) rewriteSharedHelpers(s)];
       defs = [for (final s in defs) rewriteSharedHelpers(s)];
       animDefs = [for (final s in animDefs) rewriteSharedHelpers(s)];
+      stateDecls = [for (final s in stateDecls) rewriteSharedHelpers(s)];
+      screenStateFields = [for (final s in screenStateFields) rewriteSharedHelpers(s)];
+      screenStateDisposes = [for (final s in screenStateDisposes) rewriteSharedHelpers(s)];
       dataDecls = [for (final s in dataDecls) rewriteSharedHelpers(s)];
     }
 
@@ -1467,7 +1579,7 @@ class Emitter {
       ];
       final dataEntries = [for (final (i, d) in dataDecls.indexed) (dataDeclNames[i], d)];
       final reachable = <String>{};
-      final queue = <String>[...sizeLocals, ...hoistedWithSize, body, ..._pureStateDecls];
+      final queue = <String>[...sizeLocals, ...hoistedWithSize, body, ...stateDecls];
       void scanSource(String src, List<(String?, String)> pool, Set<String> seen) {
         for (final (name, code) in pool) {
           if (name == null || seen.contains(name)) continue;
@@ -1500,12 +1612,12 @@ class Emitter {
     }
 
     final screenTokensUsed = Set<String>.from(tokens.used);
-    final totalSplitItems = defs.length + animDefs.length + _pureStateDecls.length + dataDecls.length;
+    final totalSplitItems = defs.length + animDefs.length + stateDecls.length + dataDecls.length;
     final estLines = [
       body,
       ...defs,
       ...animDefs,
-      ..._pureStateDecls,
+      ...stateDecls,
       ...dataDecls,
     ].fold<int>(0, (acc, s) => acc + _estDeclLines(s));
     final usesSkKey = [
@@ -1514,13 +1626,14 @@ class Emitter {
       body,
       ...defs,
       ...animDefs,
-      ..._pureStateDecls,
+      ...stateDecls,
       ...dataDecls,
     ].any((s) => s.contains(_skClassName) && dartCodeReferencedIdentifiers(s).contains(_skClassName));
     final hasHelperParts =
         (_usesInteractHelper && !shareInteract) ||
         (_usesFocusWithinHelper && !shareFocusWithin) ||
         (_usesFocusStateHelper && !shareFocusState) ||
+        (_usesLocalHoverHelper && !shareLocalHover) ||
         (animDefs.isNotEmpty && !shareKeyframeDriver) ||
         (useUnfocusHelper && !shareUnfocus) ||
         usesSkKey;
@@ -1532,12 +1645,22 @@ class Emitter {
         ((options.splitSections &&
                 (defs.length >= 2 ||
                     (defs.isNotEmpty &&
-                        (animDefs.isNotEmpty || _pureStateDecls.isNotEmpty || dataDecls.isNotEmpty || hasHelperParts)) ||
+                        (animDefs.isNotEmpty || stateDecls.isNotEmpty || dataDecls.isNotEmpty || hasHelperParts)) ||
                     (totalSplitItems >= 2 && estLines >= 120))) ||
             autoSplitModular);
     final entryRelPath = paths.screenEntry(stem, fileName, splitIntoDir: splitIntoDir);
     final stylesRelPath = paths.screenStyles(stem, stylesFileName, splitIntoDir: splitIntoDir);
-    final allParts = [...sizeLocals, ...hoistedWithSize, body, ...defs, ...animDefs, ..._pureStateDecls, ...dataDecls];
+    final allParts = [
+      ...sizeLocals,
+      ...hoistedWithSize,
+      body,
+      ...defs,
+      ...animDefs,
+      ...stateDecls,
+      ...screenStateFields,
+      ...screenStateDisposes,
+      ...dataDecls,
+    ];
     final constRequiredSvgs = sheet == null
         ? const <String>{}
         : _StyleSheet._findConstReferencedIds(
@@ -1605,6 +1728,7 @@ class Emitter {
                 (shareFocusWithin && RegExp(r'(?<![.\w])FocusWithin\s*\(').hasMatch(screenCodeOnly)) ||
                 (shareFocusState && RegExp(r'(?<![.\w])FocusState\s*\(').hasMatch(screenCodeOnly)) ||
                 (shareKeyframeDriver && RegExp(r'(?<![.\w])KeyframeDriver\s*\(').hasMatch(screenCodeOnly)) ||
+                (shareLocalHover && RegExp(r'(?<![.\w])HoverRegion(?:\s*\(|\.cancel\s*\()').hasMatch(screenCodeOnly)) ||
                 (shareUnfocus && RegExp(r'(?<![.\w])unfocus\s*\(\s*\)\s*;').hasMatch(screenCodeOnly)) ||
                 usedPublicNames.isNotEmpty));
     final hasPromotedForms = sc != null && usedPublicNames.any(sc.componentUsesFormControls);
@@ -1660,7 +1784,6 @@ class Emitter {
         : _statesNeeded
         ? 'CssStates($motionArg$animsArg${groupsArg}child: $body)'
         : body;
-    final screenIsStateful = _screenControllerClass != null || _screenStateFields.isNotEmpty;
     final scopedReturn = _screenUsesScope
         ? '$_screenScopeClass(controller: _state, child: $innerReturn)'
         : innerReturn;
@@ -1695,6 +1818,7 @@ class Emitter {
       if (_usesInteractHelper && !shareInteract) _interactHelperSource,
       if (_usesFocusWithinHelper && !shareFocusWithin) _focusWithinHelperSource,
       if (_usesFocusStateHelper && !shareFocusState) _focusStateHelperSource,
+      if (_usesLocalHoverHelper && !shareLocalHover && _localHoverHelperSource != null) _localHoverHelperSource!,
       if (useUnfocusHelper && !shareUnfocus) 'void _unfocus() => FocusManager.instance.primaryFocus?.unfocus();',
       if (usesSkKey) 'final class $_skClassName extends ValueKey<Object> {\n  const $_skClassName(super.value);\n}',
       if (allParts.any(usesWordJoinerInterpolation))
@@ -1711,6 +1835,7 @@ class Emitter {
         if (_usesInteractHelper && !shareInteract) '_Interact',
         if (_usesFocusWithinHelper && !shareFocusWithin) '_FocusWithin',
         if (_usesFocusStateHelper && !shareFocusState) '_FocusState',
+        if (_usesLocalHoverHelper && !shareLocalHover) '_LocalHoverRegion',
         if (useUnfocusHelper && !shareUnfocus) '_unfocus',
         if (usesSkKey) _skClassName,
         if (allParts.any(usesWordJoinerInterpolation)) '_wordJoiner',
@@ -1730,7 +1855,7 @@ class Emitter {
         stem: stem,
         defs: defs,
         animDefs: animDefs,
-        stateDecls: _pureStateDecls,
+        stateDecls: stateDecls,
         dataDecls: dataDecls,
         helperDecls: helperDecls,
       );
@@ -1752,6 +1877,7 @@ class Emitter {
       'super.key',
       if (usesRequests) 'this.onRequest',
       if (usesNavigation) 'this.onNavigate',
+      for (final (nm, _) in screenCallbacks) 'this.$nm',
     ].join(', ');
     String imp(String to) => "import '${SrcPaths.relativeUri(entryRelPath, to)}';";
     final relImports = <String>[
@@ -1802,9 +1928,10 @@ class Emitter {
       if (!screenIsStateful) ...[
         'class $screenClass extends StatelessWidget {',
         '  const $screenClass({$ctorParams});',
-        if (usesRequests || usesNavigation) '',
+        if (usesRequests || usesNavigation || screenCallbacks.isNotEmpty) '',
         if (usesRequests) '  final HtmlRequestHandler? onRequest;',
         if (usesNavigation) '  final RouteHandler? onNavigate;',
+        for (final (nm, ty) in screenCallbacks) '  final $ty $nm;',
         '',
         '  @override',
         '  Widget build(BuildContext context) {',
@@ -1815,9 +1942,10 @@ class Emitter {
       ] else ...[
         'class $screenClass extends StatefulWidget {',
         '  const $screenClass({$ctorParams});',
-        if (usesRequests || usesNavigation) '',
+        if (usesRequests || usesNavigation || screenCallbacks.isNotEmpty) '',
         if (usesRequests) '  final HtmlRequestHandler? onRequest;',
         if (usesNavigation) '  final RouteHandler? onNavigate;',
+        for (final (nm, ty) in screenCallbacks) '  final $ty $nm;',
         '',
         '  @override',
         '  State<$screenClass> createState() => $screenStateClass();',
@@ -1825,12 +1953,12 @@ class Emitter {
         '',
         'class $screenStateClass extends State<$screenClass> {',
         if (_screenControllerClass != null) '  late final _state = $_screenControllerClass();',
-        for (final f in _screenStateFields) '  $f',
+        for (final f in screenStateFields) '  $f',
         '',
         '  @override',
         '  void dispose() {',
         if (_screenControllerClass != null) '    _state.dispose();',
-        for (final d in _screenStateDisposes) '    $d',
+        for (final d in screenStateDisposes) '    $d',
         '    super.dispose();',
         '  }',
         '',
@@ -1845,7 +1973,7 @@ class Emitter {
         for (final d in defs) ...['', d],
         for (final h in helperDecls) ...['', h],
         for (final d in animDefs) ...['', d],
-        for (final d in _pureStateDecls) ...['', d],
+        for (final d in stateDecls) ...['', d],
         for (final d in dataDecls) ...['', d],
       ],
       if (!hasStyles) ...[
@@ -3086,6 +3214,47 @@ class Emitter {
       out = Named(n.name!, out);
     }
     var wrapped = _ownerOf(n, _tapOf(n, out));
+    if (options.webLinks && !options.referenceOnly && n.tag == 'form' && _formHasSubmit(n)) {
+      wrapped = Call('HtmlFormScope', named: {'child': wrapped}, ctorConst: false);
+    }
+    if (options.webLinks &&
+        !options.referenceOnly &&
+        n.tag == 'input' &&
+        const {'checkbox', 'radio'}.contains(_controlKind(n))) {
+      if (_formFieldMeta(n) case final meta?) {
+        final c = n.control;
+        final initChecked = c?['checked'] == true || n.attrs.containsKey('checked');
+        final X activeExpr;
+        if (options.states && !options.keys && n.id != null) {
+          final flipKey = initChecked ? '${n.id}:not(:checked)' : '${n.id}:checked';
+          final holder = _so(n.id!);
+          _stateHolders.add(holder);
+          _usesStates = true;
+          activeExpr = Call(
+            'context.stateOf',
+            pos: [
+              Lit.string(holder),
+              Lit('$initChecked'),
+              MapX([_sk(flipKey)], [Lit('${!initChecked}')]),
+            ],
+            ctorConst: false,
+          );
+        } else {
+          activeExpr = Lit('$initChecked');
+        }
+        wrapped = Call(
+          'HtmlFormField',
+          named: {
+            'name': Lit.string(meta.name),
+            'value': Lit.string(n.attrs['value'] ?? 'on'),
+            if (meta.order != 0) 'order': Lit('${meta.order}'),
+            'active': activeExpr,
+            'child': wrapped,
+          },
+          ctorConst: false,
+        );
+      }
+    }
     if ((options.webLinks || _hasTargetPseudo) &&
         n.attrs['id'] != null &&
         n.attrs['id']!.isNotEmpty &&
@@ -3195,6 +3364,62 @@ class Emitter {
     }
     return null;
   }
+
+  final Map<Node, Map<Node, int>> _formFieldOrders = {};
+
+  bool _formHasSubmit(Node form) {
+    bool scan(Node cur) {
+      final isSub =
+          (cur.tag == 'input' && const {'submit', 'image'}.contains((cur.attrs['type'] ?? '').toLowerCase())) ||
+          (cur.tag == 'button' && (cur.attrs['type'] == null || cur.attrs['type']!.toLowerCase() == 'submit'));
+      if (isSub && !_isDisabled(cur) && identical(_enclosingForm(cur), form)) return true;
+      for (final k in cur.elementKids) {
+        if (scan(k)) return true;
+      }
+      return false;
+    }
+
+    if (scan(form)) return true;
+    final id = form.attrs['id'];
+    if (id != null && id.isNotEmpty) {
+      for (final e in _elements) {
+        if (e.attrs['form'] == id &&
+            !_isDisabled(e) &&
+            ((e.tag == 'input' && const {'submit', 'image'}.contains((e.attrs['type'] ?? '').toLowerCase())) ||
+                (e.tag == 'button' && (e.attrs['type'] == null || e.attrs['type']!.toLowerCase() == 'submit')))) {
+          return true;
+        }
+      }
+    }
+    return false;
+  }
+
+  ({String name, int order})? _formFieldMeta(Node n) {
+    if (!options.webLinks || options.referenceOnly || _isDisabled(n)) return null;
+    final name = n.attrs['name']?.trim();
+    if (name == null || name.isEmpty) return null;
+    final form = _enclosingForm(n);
+    if (form == null || !_formHasSubmit(form)) return null;
+    final map = _formFieldOrders.putIfAbsent(form, () {
+      final out = <Node, int>{};
+      var idx = 0;
+      void walk(Node cur) {
+        if (cur.tag == 'input' || cur.tag == 'textarea' || cur.tag == 'select') {
+          out[cur] = idx++;
+        }
+        for (final k in cur.elementKids) {
+          walk(k);
+        }
+      }
+
+      walk(form);
+      return out;
+    });
+    return (name: name, order: map[n] ?? 0);
+  }
+
+  bool _hasExplicitCallback(Node n) =>
+      n.callback != null && RegExp(r'^[a-zA-Z_][a-zA-Z0-9_]*$').hasMatch(n.callback!);
 
   Map<String, String> _staticFormFields(Node form, Node submitter) {
     final fields = <String, String>{};
@@ -3313,7 +3538,7 @@ class Emitter {
         } else if (toggleCall != null) {
           tapAction = Fn('', toggleCall);
         } else {
-          tapAction = Tap(n.id ?? '', _tapName(n));
+          tapAction = Tap(n.id ?? '', _tapName(n), explicit: _hasExplicitCallback(n));
         }
         final visualChild = labelArg != null ? Call('ExcludeSemantics', named: {'child': out}) : out;
         X interactive = Call(
@@ -3401,7 +3626,11 @@ class Emitter {
               ctorConst: false,
             );
           } else {
-            interactive = Call('GestureDetector', named: {'onTap': Tap(n.id ?? '', _tapName(n)), 'child': visualChild}, ctorConst: false);
+            interactive = Call(
+              'GestureDetector',
+              named: {'onTap': Tap(n.id ?? '', _tapName(n), explicit: _hasExplicitCallback(n)), 'child': visualChild},
+              ctorConst: false,
+            );
           }
           if (labelArg != null) {
             interactive = Call(
@@ -3435,6 +3664,7 @@ class Emitter {
 
     if (n.tag == 'select' && !options.referenceOnly && !_isDisabled(n)) {
       if (_selectOptions(n) case (final opts, final initIdx)) {
+        final meta = _formFieldMeta(n);
         return Call(
           'HtmlSelect',
           named: {
@@ -3450,6 +3680,9 @@ class Emitter {
                 ),
             ]),
             if (initIdx != 0 || opts.first.disabled) 'initialIndex': Lit('$initIdx'),
+            if (meta != null) 'fieldName': Lit.string(meta.name),
+            if (meta != null && meta.order != 0) 'fieldOrder': Lit('${meta.order}'),
+            if (labelArg != null) 'label': labelArg,
             'child': out,
           },
           ctorConst: false,
@@ -3462,16 +3695,30 @@ class Emitter {
         switch (n.tag) {
           'button' || 'summary' => true,
           'input' => const {'button', 'submit', 'reset', 'image'}.contains(n.attrs['type']),
-          _ => const {'button', 'link', 'tab', 'menuitem', 'option'}.contains(n.attrs['role']),
+          _ => const {'button', 'link', 'tab', 'menuitem', 'option', 'switch'}.contains(n.attrs['role']),
         };
     if (!taps) return out;
-    final hasBtnLabel = labelArg != null && (n.tag == 'button' || n.tag == 'summary' || n.tag == 'input');
+    final isBtnRole =
+        n.tag == 'button' ||
+        n.tag == 'summary' ||
+        n.tag == 'input' ||
+        n.attrs['role'] == 'button' ||
+        n.attrs['role'] == 'switch';
+    final hasBtnLabel = labelArg != null && isBtnRole;
     final visualChild = hasBtnLabel ? Call('ExcludeSemantics', named: {'child': out}) : out;
-    X interactive = Call('GestureDetector', named: {'onTap': Tap(n.id ?? '', _tapName(n)), 'child': visualChild}, ctorConst: false);
-    if (hasBtnLabel) {
+    final tap = Tap(n.id ?? '', _tapName(n), explicit: _hasExplicitCallback(n));
+    X interactive = Call('GestureDetector', named: {'onTap': tap, 'child': visualChild}, ctorConst: false);
+    if (isBtnRole) {
+      final ariaChecked = n.attrs['aria-checked'];
       interactive = Call(
         'Semantics',
-        named: {'button': const Lit('true'), 'label': labelArg, 'child': interactive},
+        named: {
+          'button': const Lit('true'),
+          if (labelArg != null) 'label': labelArg,
+          if (n.attrs['role'] == 'switch' && (ariaChecked == 'true' || ariaChecked == 'false'))
+            'toggled': Lit(ariaChecked!),
+          'child': interactive,
+        },
         ctorConst: false,
       );
     }
@@ -3703,6 +3950,67 @@ class Emitter {
             named: {'scaleX': nx(sx), 'scaleY': nx(sy), 'alignment': alignment, 'origin': origin, 'child': out},
             ctorConst: false,
           );
+        case 'skew' || 'skewX' || 'skewY':
+          final ax = name == 'skewY' ? 0.0 : angle(arg(0, '0'));
+          final ay = name == 'skewX' ? 0.0 : (name == 'skewY' ? angle(arg(0, '0')) : angle(arg(1, '0')));
+          final mat = name == 'skewX'
+              ? Call('Matrix4.skewX', pos: [nx(ax)], ctorConst: false)
+              : name == 'skewY'
+              ? Call('Matrix4.skewY', pos: [nx(ay)], ctorConst: false)
+              : Call('Matrix4.skew', pos: [nx(ax), nx(ay)], ctorConst: false);
+          out = Call(
+            'Transform',
+            named: {'transform': mat, 'alignment': alignment, 'origin': origin, 'child': out},
+            ctorConst: false,
+          );
+        case 'matrix':
+          final vals = args.length == 6 ? [for (final s in args) double.tryParse(s.trim())] : null;
+          if (vals != null && vals.every((v) => v != null)) {
+            final [m0, m1, m2, m3, m4, m5] = [for (final v in vals) v!];
+            final pureRot =
+                (m0 - m3).abs() < 1e-4 &&
+                (m1 + m2).abs() < 1e-4 &&
+                (m0 * m0 + m1 * m1 - 1.0).abs() < 1e-3 &&
+                m4.abs() < 1e-4 &&
+                m5.abs() < 1e-4;
+            if (pureRot) {
+              final rad = math.atan2(m1, m0);
+              if (rad.abs() >= 1e-5 || moving) {
+                out = Call(
+                  'Transform.rotate',
+                  named: {
+                    'angle': nx(double.parse(rad.toStringAsFixed(5))),
+                    'alignment': alignment,
+                    'origin': origin,
+                    'child': out,
+                  },
+                  ctorConst: false,
+                );
+              }
+            } else {
+              out = Call(
+                'Transform',
+                named: {
+                  'transform': Call(
+                    'Matrix4',
+                    pos: [
+                      nx(m0), nx(m1), nx(0), nx(0),
+                      nx(m2), nx(m3), nx(0), nx(0),
+                      nx(0), nx(0), nx(1), nx(0),
+                      nx(m4), nx(m5), nx(0), nx(1),
+                    ],
+                    ctorConst: false,
+                  ),
+                  'alignment': alignment,
+                  'origin': origin,
+                  'child': out,
+                },
+                ctorConst: false,
+              );
+            }
+          } else {
+            stats.gap('transform: $name');
+          }
         default:
           stats.gap('transform: $name');
       }
@@ -5573,6 +5881,7 @@ class Emitter {
           _variesProp(n, 'background-image');
       final hasSolidCustomTrack = !isNative && !hasGradientBg && trackBg != null;
       final showTrackColor = isNative && trackBg != null && !isDefaultNativeBg;
+      final rangeMeta = _formFieldMeta(n);
       return Call(
         'HtmlRangeInput',
         named: {
@@ -5591,6 +5900,8 @@ class Emitter {
                 : const Lit('false'),
           if (hasRangeVariant || hasSolidCustomTrack)
             'paintTrackOnDrag': hasSolidCustomTrack ? const Lit('false') : const Lit('true'),
+          if (rangeMeta != null) 'fieldName': Lit.string(rangeMeta.name),
+          if (rangeMeta != null && rangeMeta.order != 0) 'fieldOrder': Lit('${rangeMeta.order}'),
         },
       );
     }
@@ -5853,6 +6164,15 @@ class Emitter {
           ),
         );
       }
+      final kbType = switch (kind) {
+        'email' => 'TextInputType.emailAddress',
+        'number' => 'TextInputType.number',
+        'tel' => 'TextInputType.phone',
+        'url' => 'TextInputType.url',
+        _ => null,
+      };
+      final textMeta = _formFieldMeta(n);
+      final textLabel = n.label?.trim();
       text = Call(
         'HtmlTextInput',
         named: {
@@ -5863,6 +6183,10 @@ class Emitter {
           if (align != null) 'textAlign': Lit(align),
           if (kind == 'password') 'obscureText': const Lit('true'),
           if (area) 'multiline': const Lit('true'),
+          if (kbType != null) 'keyboardType': Lit(kbType),
+          if (textMeta != null) 'fieldName': Lit.string(textMeta.name),
+          if (textMeta != null && textMeta.order != 0) 'fieldOrder': Lit('${textMeta.order}'),
+          if (textLabel != null && textLabel.isNotEmpty) 'label': Lit.string(textLabel),
           if (onFocusChanged != null) 'onFocusChanged': onFocusChanged,
           if (onEmptyChanged != null) 'onEmptyChanged': onEmptyChanged,
         },
@@ -23106,7 +23430,10 @@ class _FocusStateState extends State<_FocusState> {
     }
 
     final removed = <String>{};
-    final intSlotRx = RegExp(r'^(.+\.value\s*(?:==|=)\s*)(-?\d+)((?:;\s*\}?)?)$', dotAll: true);
+    final intSlotRx = RegExp(
+      r'^(.+\.value\s*(?:==|=)\s*)(-?\d+)((?:;\s*(?:return null;\s*\}\)\}|\}?))?)$',
+      dotAll: true,
+    );
 
     for (var i = 0; i < _defs.length; i++) {
       final d1 = _defs[i];

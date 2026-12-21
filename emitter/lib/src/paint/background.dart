@@ -2453,6 +2453,58 @@ extension _Backgrounds on Emitter {
     final even = [for (var i = 0; i < pos.length; i++) i / (pos.length - 1)];
     final plain = [for (var i = 0; i < pos.length; i++) (pos[i] - even[i]).abs() < 1e-9].every((s) => s);
     final rot = fromRad - math.pi / 2;
+    final offCenter = (xShare - 0.5).abs() > 1e-6 || (yShare - 0.5).abs() > 1e-6;
+    if (!repeating && offCenter && rot.abs() >= 1e-9 && clear.length >= 2) {
+      // Flutter's `GradientRotation` rotates around the box center rather than
+      // `SweepGradient.center`, which displaces off-center conic gradients.
+      // Cyclically shift stops in [0, 1] around `center` so `transform` is null.
+      final shift = ((rot / (2 * math.pi)) % 1.0 + 1.0) % 1.0;
+      if (shift > 1e-9 && (1.0 - shift) > 1e-9) {
+        final seam = 1.0 - shift;
+        String lerpColorAt(double t) {
+          for (var i = 0; i + 1 < clear.length; i++) {
+            final t0 = clear[i].$2.$1, t1 = clear[i + 1].$2.$1;
+            if (t >= t0 - 1e-9 && t <= t1 + 1e-9) {
+              if ((t1 - t0).abs() < 1e-9) return clear[i].$1;
+              final f = ((t - t0) / (t1 - t0)).clamp(0.0, 1.0);
+              final c0 = cssColor(clear[i].$1), c1 = cssColor(clear[i + 1].$1);
+              if (c0 != null && c1 != null) {
+                final a0 = ((c0 >> 24) & 0xFF) / 255.0, a1 = ((c1 >> 24) & 0xFF) / 255.0;
+                final r0 = (c0 >> 16) & 0xFF, g0 = (c0 >> 8) & 0xFF, b0 = c0 & 0xFF;
+                final r1 = (c1 >> 16) & 0xFF, g1 = (c1 >> 8) & 0xFF, b1 = c1 & 0xFF;
+                final al = a0 + (a1 - a0) * f;
+                final r = (r0 + (r1 - r0) * f).round().clamp(0, 255);
+                final g = (g0 + (g1 - g0) * f).round().clamp(0, 255);
+                final b = (b0 + (b1 - b0) * f).round().clamp(0, 255);
+                return al >= 0.999 ? 'rgb($r, $g, $b)' : 'rgba($r, $g, $b, ${fmt(al)})';
+              }
+              return f < 0.5 ? clear[i].$1 : clear[i + 1].$1;
+            }
+          }
+          return t <= clear.first.$2.$1 ? clear.first.$1 : clear.last.$1;
+        }
+
+        final seamColor = lerpColorAt(seam);
+        final rotated = <(String, double)>[
+          (seamColor, 0.0),
+          for (final s in clear)
+            if (s.$2.$1 > seam + 1e-9) (s.$1, (s.$2.$1 - seam).clamp(0.0, 1.0)),
+          for (final s in clear)
+            if (s.$2.$1 < seam - 1e-9) (s.$1, (s.$2.$1 + shift).clamp(0.0, 1.0)),
+          (seamColor, 1.0),
+        ];
+        final rPos = [for (final s in rotated) s.$2];
+        final rInks = ListX([for (final s in rotated) _color(s.$1) ?? Lit('Color(0x00000000)')]);
+        return Call(
+          'SweepGradient',
+          named: {
+            'center': _alignment(2 * xShare - 1, 2 * yShare - 1, center: true),
+            'colors': rInks,
+            'stops': ListX([for (final p in rPos) nx(double.parse(p.toStringAsFixed(5)))]),
+          },
+        );
+      }
+    }
     return Call(
       'SweepGradient',
       named: {

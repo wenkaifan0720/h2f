@@ -55,10 +55,18 @@ File? pictureFile(String? picsDir, String id, {String? sourcePath}) {
 
 /// What [emitPages] wrote.
 class Emitted {
-  Emitted(this.files, this.emitters, [EmittedManifest? manifest]) : manifest = manifest ?? EmittedManifest.empty;
+  Emitted(
+    this.files,
+    this.emitters, [
+    EmittedManifest? manifest,
+    this.pictureAssets = const {},
+  ]) : manifest = manifest ?? EmittedManifest.empty;
   final EmittedManifest manifest;
   final List<String> files;
   final List<Emitter> emitters;
+
+  /// Deterministic collision-free picture asset mapping (`pictureId -> (source file, asset filename)`).
+  final Map<String, ({File file, String assetName})> pictureAssets;
 }
 
 /// Lowers [pages] together, so they share `tokens.dart`, and writes them to
@@ -175,12 +183,23 @@ Emitted emitPagesDetailed(List<Page> pages, String dir, Options options) {
       tokenNames: {...tokens.declaredNames, ...tokens.colorRoles.values},
       webLinks: options.webLinks,
     );
-    var interactCount = 0, focusWithinCount = 0, focusStateCount = 0, keyframeDriverCount = 0, unfocusCount = 0;
+    var interactCount = 0,
+        focusWithinCount = 0,
+        focusStateCount = 0,
+        keyframeDriverCount = 0,
+        localHoverCount = 0,
+        unfocusCount = 0;
+    var localHoverNotifier = false, localHoverCursor = false;
     for (final e in emitters) {
       if (e.usesInteractHelper) interactCount++;
       if (e.usesFocusWithinHelper) focusWithinCount++;
       if (e.usesFocusStateHelper) focusStateCount++;
       if (e.usesKeyframeDriverHelper) keyframeDriverCount++;
+      if (e.usesLocalHoverHelper) {
+        localHoverCount++;
+        if (e.localHoverHasNotifier) localHoverNotifier = true;
+        if (e.localHoverHasCursor) localHoverCursor = true;
+      }
       if (e.usesUnfocusHelper) unfocusCount++;
     }
     sharedComponents
@@ -188,6 +207,9 @@ Emitted emitPagesDetailed(List<Page> pages, String dir, Options options) {
       ..shareFocusWithin = focusWithinCount >= 2
       ..shareFocusState = focusStateCount >= 2
       ..shareKeyframeDriver = keyframeDriverCount >= 1
+      ..shareLocalHover = localHoverCount >= 2
+      ..shareLocalHoverNotifier = localHoverNotifier
+      ..shareLocalHoverCursor = localHoverCursor
       ..shareUnfocus = unfocusCount >= 2;
     crossFactorer?.emitInto(sharedComponents, sharedStyles);
     for (final e in emitters) {
@@ -208,6 +230,7 @@ Emitted emitPagesDetailed(List<Page> pages, String dir, Options options) {
   final files = <String>[];
   final modules = <String>{};
   final writtenNormalized = <String>{};
+  final emittedSources = <String>[];
   void writeSrc(String relPath, String contents) {
     final norm = relPath.replaceAll('\\', '/').toLowerCase();
     if (!writtenNormalized.add(norm)) {
@@ -219,6 +242,7 @@ Emitted emitPagesDetailed(List<Page> pages, String dir, Options options) {
       ..writeAsStringSync(contents);
     files.add(full);
     modules.add(relPath);
+    emittedSources.add(contents);
   }
 
   var pictures = false;
@@ -295,12 +319,50 @@ Emitted emitPagesDetailed(List<Page> pages, String dir, Options options) {
       emitters.any((e) => e.usesBp) ||
       decls.any((d) => RegExp(r'\.bp(?:<[^>]+>)?\(').hasMatch(d)) ||
       RegExp(r'\.bp(?:<[^>]+>)?\(').hasMatch(sharedJoined);
-  final picEntries = {
-    for (final e in emitters)
-      for (final id in e.pictureIds)
-        if (pictureFile(e.page.picsDir, id, sourcePath: e.page.pictureResources[id]?.sourcePath) case final f?)
-          id: f.uri.pathSegments.last,
-  }.entries.toList()..sort((a, b) => a.key.compareTo(b.key));
+  final rawPicFiles = <String, File>{};
+  for (final e in emitters) {
+    for (final id in e.pictureIds) {
+      if (rawPicFiles.containsKey(id)) continue;
+      if (pictureFile(e.page.picsDir, id, sourcePath: e.page.pictureResources[id]?.sourcePath) case final f?) {
+        rawPicFiles[id] = f;
+      }
+    }
+  }
+  final sortedPicIds = rawPicFiles.keys.toList()..sort();
+  final pictureAssets = <String, ({File file, String assetName})>{};
+  final assetByCanonical = <String, String>{};
+  final usedAssetNames = <String>{};
+  for (final id in sortedPicIds) {
+    final f = rawPicFiles[id]!;
+    String canonical;
+    try {
+      canonical = f.resolveSymbolicLinksSync();
+    } catch (_) {
+      canonical = f.absolute.path;
+    }
+    final existing = assetByCanonical[canonical];
+    if (existing != null) {
+      pictureAssets[id] = (file: f, assetName: existing);
+      continue;
+    }
+    final base = f.uri.pathSegments.last;
+    var chosen = base;
+    if (usedAssetNames.contains(chosen.toLowerCase())) {
+      final slug = id.replaceAll(RegExp(r'[^A-Za-z0-9]+'), '_').replaceAll(RegExp(r'^_+|_+$'), '').toLowerCase();
+      final prefix = slug.isEmpty ? 'pic' : slug;
+      chosen = '${prefix}_$base';
+      var n = 2;
+      while (usedAssetNames.contains(chosen.toLowerCase())) {
+        chosen = '${prefix}_${n++}_$base';
+      }
+    }
+    usedAssetNames.add(chosen.toLowerCase());
+    assetByCanonical[canonical] = chosen;
+    pictureAssets[id] = (file: f, assetName: chosen);
+  }
+  final picEntries = [
+    for (final id in sortedPicIds) MapEntry(id, pictureAssets[id]!.assetName),
+  ];
   final needsPictureTable = options.package != null || picEntries.any((e) => e.value != '${e.key}.jpg');
   final tokensCode = [
     '// Generated by h2f: what the screens in this folder share.',
@@ -405,17 +467,35 @@ Emitted emitPagesDetailed(List<Page> pages, String dir, Options options) {
     writeSrc(paths.cssStates, cssStatesSource);
   }
   // Both control runtimes are shared by the package. Only follow device
-  // brightness if a screen can also switch to a dark color scheme.
+  // brightness if a screen can also switch to a dark color scheme, and only
+  // emit the control widgets actually referenced across screens/components.
   final hasDarkStyles = emitters.any((e) => e.hasDarkScheme);
-  String controls(String source) => source.replaceFirst('_hasDarkStyles = true', '_hasDarkStyles = $hasDarkStyles');
+  final allEmittedCodeOnly = stripDartStringsAndComments(emittedSources.join('\n'));
+  final usedControls = detectFormControlGroups(allEmittedCodeOnly);
+  final usesForms = RegExp(r'(?<![.\w])(?:HtmlFormScope|HtmlFormField)\s*\(|HtmlRequest\.form\s*\(').hasMatch(allEmittedCodeOnly);
+  final usesFormOverlay = RegExp(r'(?<![.\w])FormOverlay\s*\(').hasMatch(allEmittedCodeOnly);
   if (emitters.any((e) => e.usesRequests) || sharedNeedsReq) {
-    writeSrc(paths.htmlRequest, controls(htmlRequestSource));
+    writeSrc(
+      paths.htmlRequest,
+      buildHtmlRequestSource(
+        usedControls: usedControls,
+        hasDarkStyles: hasDarkStyles,
+        usesForms: usesForms,
+      ),
+    );
   }
   if (emitters.any((e) => e.usesNavigation) || sharedNeedsNav) {
     writeSrc(paths.navigation, navigationSource);
   }
   if (emitters.any((e) => e.usesFormControls) || sharedNeedsForms) {
-    writeSrc(paths.formControls, controls(formControlsSource));
+    writeSrc(
+      paths.formControls,
+      buildFormControlsSource(
+        usedControls: usedControls,
+        hasDarkStyles: hasDarkStyles,
+        usesFormOverlay: usesFormOverlay,
+      ),
+    );
   }
   final manifest = collectManifest(
     emitters,
@@ -442,7 +522,7 @@ Emitted emitPagesDetailed(List<Page> pages, String dir, Options options) {
       if (modules.contains(paths.cssStates)) paths.cssStates: cssStateNames,
     },
   );
-  return Emitted(files, emitters, manifest);
+  return Emitted(files, emitters, manifest, pictureAssets);
 }
 
 /// Builds the cross-page `AppTokens` / `AppColors` table for CSS custom
