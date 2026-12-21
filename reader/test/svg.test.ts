@@ -285,6 +285,26 @@ test("readHtml drops overridden root svg opacity attr and clears unused/transpar
   expect(findSvg(readHtml(cqwShrink, { viewport: { width: 390, height: 844 }, ranges: false, states: false, scheme: "light" }).page.root).svg).toContain('opacity="0"');
   const cqwGrow = '<!doctype html><html><body><div style="container-type:inline-size;width:320px"><svg width="24" height="24"><g style="opacity:clamp(0, (100cqw - 256px) / 64px, 1)"><rect x="4" y="4" width="12" height="12" fill="red"/></g></svg></div></body></html>';
   expect(findSvg(readHtml(cqwGrow, { viewport: { width: 390, height: 844 }, ranges: false, states: false, scheme: "light" }).page.root).svg).toContain('opacity="1"');
+  // Round 20 parity: max-width/pct/clamp container sizes, positioned <svg>/<symbol> fill-box pivots,
+  // collapsed & move-only sibling pivots, root opacity math without double-apply, and unit/% stroke normalization.
+  const cqwMax = '<!doctype html><html><body><div style="container-type:inline-size;width:320px;max-width:240px"><svg width="24" height="24"><g style="opacity:clamp(0, (100cqw - 256px) / 40px, 1)"><rect x="4" y="4" width="12" height="12" fill="red"/></g></svg></div></body></html>';
+  expect(findSvg(readHtml(cqwMax, { viewport: { width: 390, height: 844 }, ranges: false, states: false, scheme: "light" }).page.root).svg).toContain('opacity="0"');
+  const svgPlusRev = '<!doctype html><html><body><svg width="24" height="24" viewBox="0 0 24 24"><defs><svg id="i" x="12" width="16" height="20" viewBox="0 0 16 20"><rect x="3" y="5" width="10" height="12" fill="red"/></svg></defs><use href="#i" x="0" style="transform-box:fill-box;transform-origin:center;scale:-1 1"/></svg></body></html>';
+  expect(findSvg(readHtml(svgPlusRev, { viewport: { width: 390, height: 844 }, ranges: false, states: false, scheme: "light" }).page.root).svg).toContain('transform="matrix(-1 0 0 1 40 0)"');
+  const symRightMirror = '<!doctype html><html><body><svg width="48" height="48" viewBox="0 0 48 48"><defs><symbol id="i" x="24" width="16" height="16" viewBox="0 0 16 16"><rect x="4" y="4" width="8" height="8" fill="red"/></symbol></defs><use href="#i" x="0" style="transform-box:fill-box;transform-origin:center;scale:-1 1"/></svg></body></html>';
+  expect(findSvg(readHtml(symRightMirror, { viewport: { width: 390, height: 844 }, ranges: false, states: false, scheme: "light" }).page.root).svg).toContain('transform="matrix(-1 0 0 1 64 0)"');
+  const hideCollapsed = '<!doctype html><html><body><svg width="24" height="24" viewBox="0 0 24 24"><g transform="scale(-1 1)" style="transform-box:fill-box;transform-origin:center"><rect x="4" y="6" width="12" height="12" fill="red"/><rect x="25" y="5" width="12" height="12" fill="red" transform="scale(0)"/></g></svg></body></html>';
+  expect(findSvg(readHtml(hideCollapsed, { viewport: { width: 390, height: 844 }, ranges: false, states: false, scheme: "light" }).page.root).svg).toContain('transform="matrix(-1 0 0 1 16 0)"');
+  const pathRevMove = '<!doctype html><html><body><svg width="24" height="24" viewBox="0 0 24 24"><g style="transform-box:fill-box;transform-origin:center;scale:-1 1"><path d="M3 5H13V17H3Z" fill="red"/><path d="M44 6"/></g></svg></body></html>';
+  expect(findSvg(readHtml(pathRevMove, { viewport: { width: 390, height: 844 }, ranges: false, states: false, scheme: "light" }).page.root).svg).toContain('transform="matrix(-1 0 0 1 47 0)"');
+  const rootOpHalf = '<!doctype html><html><body><svg width="24" height="24" fill-opacity="calc(50% + 0%)"><rect x="3" y="5" width="10" height="12" fill="red"/></svg></body></html>';
+  const rootOpHalfSvg = findSvg(readHtml(rootOpHalf, { viewport: { width: 390, height: 844 }, ranges: false, states: false, scheme: "light" }).page.root).svg;
+  expect(rootOpHalfSvg).toContain('fill-opacity="0.5"');
+  expect(rootOpHalfSvg).not.toContain("calc(");
+  const strokePerc = '<!doctype html><html><body><svg width="24" height="24" viewBox="0 0 24 24"><g fill="none" stroke="red" stroke-width="50%"><path d="M29 3V18"/></g></svg></body></html>';
+  expect(findSvg(readHtml(strokePerc, { viewport: { width: 390, height: 844 }, ranges: false, states: false, scheme: "light" }).page.root).svg).toContain('stroke-width="12"');
+  const unitRem = '<!doctype html><html><body><svg width="24" height="24" viewBox="0 0 24 24"><defs><rect id="q" x="-16" width="12" y="4" height="10" fill="red"/></defs><use x="1rem" href="#q"/></svg></body></html>';
+  expect(findSvg(readHtml(unitRem, { viewport: { width: 390, height: 844 }, ranges: false, states: false, scheme: "light" }).page.root).svg).toContain('x="16"');
   const fillBoxHtml = '<!doctype html><html><body><svg width="50" height="50"><g style="transform:rotate(180deg);transform-origin:10px 10px;transform-box:fill-box"><rect x="25" y="25" width="20" height="20" fill="red"/></g></svg></body></html>';
   expect(findSvg(readHtml(fillBoxHtml, { viewport: { width: 390, height: 844 }, ranges: false, states: false, scheme: "light" }).page.root).svg).toContain('transform="matrix(-1 0 0 -1 70 70)"');
   const movePctHtml = '<!doctype html><html><body><svg width="50" height="50"><g style="transform:translate(50%, 50%)"><rect x="-25" y="0" width="20" height="20" fill="red"/></g></svg></body></html>';

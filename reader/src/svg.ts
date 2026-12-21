@@ -56,38 +56,122 @@ function svgResolveContainerSize(svg: Element, ctx: SvgCtx): SvgContainerSize | 
     const n = Number.parseFloat(m[1]!);
     return Number.isFinite(n) ? n : null;
   };
-  let w = vp.width;
-  let h = vp.height;
-  let foundW = false;
-  let foundH = false;
+  const evalLen = (raw: string | undefined, avail: number, cs: Style, cq: SvgContainerSize): number | null => {
+    if (!raw) return null;
+    const s = raw.trim();
+    if (!s || /^(?:auto|none|normal|max-content|min-content|fit-content|stretch)$/i.test(s)) return null;
+    const direct = px(s);
+    if (direct !== null) return direct;
+    const prev = activeSvgContainer;
+    activeSvgContainer = cq;
+    try {
+      return svgEvalCalc(s, "px", avail, cs);
+    } finally {
+      activeSvgContainer = prev;
+    }
+  };
+  const ancestors: Element[] = [];
   for (let p = svg.parent; p && isEl(p); p = p.parent) {
-    const pcs = ctx.cs(p);
-    const ct = pcs.resolved("container-type").trim().toLowerCase();
-    if (!ct || ct === "normal") continue;
-    const isContentBox = pcs.resolved("box-sizing").trim().toLowerCase() === "content-box";
-    if (!foundW && (ct.includes("inline-size") || ct === "size")) {
-      const padX = (px(pcs.resolved("padding-left")) ?? 0) + (px(pcs.resolved("padding-right")) ?? 0);
-      const bL = /^(?:none|hidden)$/i.test(pcs.resolved("border-left-style")) ? 0 : (px(pcs.resolved("border-left-width")) ?? 0);
-      const bR = /^(?:none|hidden)$/i.test(pcs.resolved("border-right-style")) ? 0 : (px(pcs.resolved("border-right-width")) ?? 0);
-      const rawW = px(pcs.resolved("width"));
-      if (rawW !== null) {
-        w = Math.max(0, isContentBox ? rawW : rawW - padX - bL - bR);
-        foundW = true;
-      }
-    }
-    if (!foundH && ct === "size") {
-      const padY = (px(pcs.resolved("padding-top")) ?? 0) + (px(pcs.resolved("padding-bottom")) ?? 0);
-      const bT = /^(?:none|hidden)$/i.test(pcs.resolved("border-top-style")) ? 0 : (px(pcs.resolved("border-top-width")) ?? 0);
-      const bB = /^(?:none|hidden)$/i.test(pcs.resolved("border-bottom-style")) ? 0 : (px(pcs.resolved("border-bottom-width")) ?? 0);
-      const rawH = px(pcs.resolved("height"));
-      if (rawH !== null) {
-        h = Math.max(0, isContentBox ? rawH : rawH - padY - bT - bB);
-        foundH = true;
-      }
-    }
-    if (foundW && foundH) break;
+    ancestors.push(p);
   }
-  return { w, h };
+  ancestors.reverse();
+  let availW = vp.width;
+  let availH = vp.height;
+  let cqW = vp.width;
+  let cqH = vp.height;
+  for (const anc of ancestors) {
+    const tag = anc.name.toLowerCase();
+    if (tag === "html" || tag === "body") continue;
+    const pcs = ctx.cs(anc);
+    const disp = pcs.resolved("display").trim().toLowerCase();
+    if (disp === "contents") continue;
+    const cq: SvgContainerSize = { w: cqW, h: cqH };
+    const isContentBox = pcs.resolved("box-sizing").trim().toLowerCase() === "content-box";
+    const padX = (evalLen(pcs.resolved("padding-left"), availW, pcs, cq) ?? 0) + (evalLen(pcs.resolved("padding-right"), availW, pcs, cq) ?? 0);
+    const bL = /^(?:none|hidden)$/i.test(pcs.resolved("border-left-style")) ? 0 : (px(pcs.resolved("border-left-width")) ?? 0);
+    const bR = /^(?:none|hidden)$/i.test(pcs.resolved("border-right-style")) ? 0 : (px(pcs.resolved("border-right-width")) ?? 0);
+    const edgeX = padX + bL + bR;
+    const mL = evalLen(pcs.resolved("margin-left"), availW, pcs, cq) ?? 0;
+    const mR = evalLen(pcs.resolved("margin-right"), availW, pcs, cq) ?? 0;
+    const toOuterW = (v: number): number => (isContentBox ? v + edgeX : v);
+    const declW = evalLen(pcs.resolved("width"), availW, pcs, cq);
+    let outerW: number | null = declW !== null ? toOuterW(declW) : null;
+    if (outerW === null) {
+      const parentEl = anc.parent && isEl(anc.parent) ? anc.parent : null;
+      const parentCs = parentEl ? ctx.cs(parentEl) : null;
+      const parentDisp = parentCs?.resolved("display").trim().toLowerCase() ?? "";
+      const parentDir = parentCs?.resolved("flex-direction").trim().toLowerCase() ?? "row";
+      const isFlexRow = (parentDisp === "flex" || parentDisp === "inline-flex") && !parentDir.startsWith("column");
+      if (isFlexRow && parentEl) {
+        const myGrow = Number.parseFloat(pcs.resolved("flex-grow")) || 0;
+        if (myGrow > 0) {
+          const gap = evalLen(parentCs!.resolved("column-gap"), availW, parentCs!, cq) ?? evalLen(parentCs!.resolved("gap"), availW, parentCs!, cq) ?? 0;
+          const sibs = parentEl.children.filter((c): c is Element => isEl(c) && ctx.cs(c).resolved("display").trim().toLowerCase() !== "none");
+          let fixedSum = Math.max(0, sibs.length - 1) * gap;
+          let growSum = 0;
+          let ok = true;
+          for (const sib of sibs) {
+            const scs = ctx.cs(sib);
+            const g = Number.parseFloat(scs.resolved("flex-grow")) || 0;
+            const sw = evalLen(scs.resolved("width"), availW, scs, cq);
+            const sb = evalLen(scs.resolved("flex-basis"), availW, scs, cq);
+            if (g > 0) {
+              growSum += g;
+              if (sb !== null && sb > 0) fixedSum += sb;
+            } else if (sw !== null) {
+              const sIsCb = scs.resolved("box-sizing").trim().toLowerCase() === "content-box";
+              const sEdge = sIsCb
+                ? (px(scs.resolved("padding-left")) ?? 0) + (px(scs.resolved("padding-right")) ?? 0) +
+                  (/^(?:none|hidden)$/i.test(scs.resolved("border-left-style")) ? 0 : (px(scs.resolved("border-left-width")) ?? 0)) +
+                  (/^(?:none|hidden)$/i.test(scs.resolved("border-right-style")) ? 0 : (px(scs.resolved("border-right-width")) ?? 0))
+                : 0;
+              fixedSum += sw + sEdge;
+            } else {
+              ok = false;
+              break;
+            }
+          }
+          if (ok && growSum > 0) {
+            const myBasis = evalLen(pcs.resolved("flex-basis"), availW, pcs, cq) ?? 0;
+            outerW = Math.max(0, myBasis + ((availW - fixedSum) * myGrow) / growSum - mL - mR);
+          }
+        }
+      } else if (disp !== "inline" && disp !== "inline-block" && disp !== "inline-flex" && disp !== "inline-grid") {
+        outerW = Math.max(0, availW - mL - mR);
+      }
+    }
+    if (outerW !== null) {
+      const maxW = evalLen(pcs.resolved("max-width"), availW, pcs, cq);
+      const minW = evalLen(pcs.resolved("min-width"), availW, pcs, cq);
+      if (maxW !== null) outerW = Math.min(outerW, toOuterW(maxW));
+      if (minW !== null) outerW = Math.max(outerW, toOuterW(minW));
+    }
+    const contentW = outerW !== null ? Math.max(0, outerW - edgeX) : availW;
+
+    const padY = (evalLen(pcs.resolved("padding-top"), availW, pcs, cq) ?? 0) + (evalLen(pcs.resolved("padding-bottom"), availW, pcs, cq) ?? 0);
+    const bT = /^(?:none|hidden)$/i.test(pcs.resolved("border-top-style")) ? 0 : (px(pcs.resolved("border-top-width")) ?? 0);
+    const bB = /^(?:none|hidden)$/i.test(pcs.resolved("border-bottom-style")) ? 0 : (px(pcs.resolved("border-bottom-width")) ?? 0);
+    const edgeY = padY + bT + bB;
+    const toOuterH = (v: number): number => (isContentBox ? v + edgeY : v);
+    const declH = evalLen(pcs.resolved("height"), availH, pcs, cq);
+    let outerH: number | null = declH !== null ? toOuterH(declH) : null;
+    if (outerH !== null) {
+      const maxH = evalLen(pcs.resolved("max-height"), availH, pcs, cq);
+      const minH = evalLen(pcs.resolved("min-height"), availH, pcs, cq);
+      if (maxH !== null) outerH = Math.min(outerH, toOuterH(maxH));
+      if (minH !== null) outerH = Math.max(outerH, toOuterH(minH));
+    }
+    const contentH = outerH !== null ? Math.max(0, outerH - edgeY) : null;
+
+    availW = contentW;
+    if (contentH !== null) availH = contentH;
+    const ct = pcs.resolved("container-type").trim().toLowerCase();
+    if (ct && ct !== "normal") {
+      if (ct.includes("inline-size") || ct === "size") cqW = contentW;
+      if (ct === "size" && contentH !== null) cqH = contentH;
+    }
+  }
+  return { w: cqW, h: cqH };
 }
 
 export function svgMarkup(svg: Element, ctx: SvgCtx): string {
@@ -162,6 +246,13 @@ function svgMarkupInner(svg: Element, ctx: SvgCtx): string {
         v = v.replace(/url\("([^"]*)"\)/g, "url($1)");
         if (p === "stroke-width" || p === "stroke-dashoffset" || p === "stroke-dasharray") {
           v = v.replace(/calc\(\s*([+-]?(?:\d+\.?\d*|\.\d+)(?:[eE][+-]?\d+)?)(?:px)?\s*\)/gi, "$1");
+        }
+        if (p === "stroke-width" && v.trim().endsWith("%")) {
+          const vb = svgNearestViewBox(s, svg, ctx as Required<SvgCtx>);
+          if (vb) {
+            const resolvedSw = svgParseSvgLen(v, Math.hypot(vb.w, vb.h) / Math.SQRT2, cs);
+            if (resolvedSw !== null) v = svgFmtMatNum(resolvedSw);
+          }
         }
         if (p === "stroke-width" || p === "stroke-dashoffset") v = v.replace(/px$/, "");
         if (p === "stroke-dasharray") v = v.replace(/px/g, "");
@@ -784,6 +875,8 @@ function svgPathBBox(d: string): SvgRefBox | null {
   };
   let minX = Infinity, minY = Infinity, maxX = -Infinity, maxY = -Infinity;
   let hasPt = false;
+  let moveMinX = Infinity, moveMinY = Infinity, moveMaxX = -Infinity, moveMaxY = -Infinity;
+  let hasMovePt = false;
   const addPt = (x: number, y: number) => {
     if (!Number.isFinite(x) || !Number.isFinite(y)) return;
     hasPt = true;
@@ -791,6 +884,14 @@ function svgPathBBox(d: string): SvgRefBox | null {
     if (x > maxX) maxX = x;
     if (y < minY) minY = y;
     if (y > maxY) maxY = y;
+  };
+  const addMovePt = (x: number, y: number) => {
+    if (!Number.isFinite(x) || !Number.isFinite(y)) return;
+    hasMovePt = true;
+    if (x < moveMinX) moveMinX = x;
+    if (x > moveMaxX) moveMaxX = x;
+    if (y < moveMinY) moveMinY = y;
+    if (y > moveMaxY) moveMaxY = y;
   };
   const addQuad = (x0: number, y0: number, x1: number, y1: number, x2: number, y2: number) => {
     addPt(x0, y0);
@@ -920,6 +1021,7 @@ function svgPathBBox(d: string): SvgRefBox | null {
       cx = rel ? cx + x : x;
       cy = rel ? cy + y : y;
       sx = cx; sy = cy;
+      addMovePt(cx, cy);
       hasSubpath = true;
       subpathStarted = false;
       prevCmd = cmd;
@@ -1004,7 +1106,8 @@ function svgPathBBox(d: string): SvgRefBox | null {
       return null;
     }
   }
-  return hasPt ? { x: minX, y: minY, w: maxX - minX, h: maxY - minY } : null;
+  if (hasPt) return { x: minX, y: minY, w: maxX - minX, h: maxY - minY };
+  return hasMovePt ? { x: moveMinX, y: moveMinY, w: moveMaxX - moveMinX, h: moveMaxY - moveMinY } : null;
 }
 
 function svgTransformBBox(b: SvgRefBox, m: [number, number, number, number, number, number]): SvgRefBox {
@@ -1054,13 +1157,20 @@ function svgNearestViewBox(s: Element, rootSvg: Element, ctx: Required<SvgCtx>):
 }
 
 function svgGeomLen(el: Element, prop: string, cs: Style, basis: number | undefined, fallbackZero: boolean): number | null {
+  if (cs.winners.get(prop)?.authored) {
+    const raw = cs.resolved(prop).trim();
+    if (raw && raw.toLowerCase() !== "auto") {
+      const n = svgParseSvgLen(raw, basis, cs);
+      if (n !== null) return n;
+    }
+  }
+  const attrVal = el.attribs[prop];
+  if (attrVal !== undefined) return svgParseSvgLen(attrVal, basis, cs);
   const raw = cs.resolved(prop).trim();
   if (raw && raw.toLowerCase() !== "auto") {
     const n = svgParseSvgLen(raw, basis, cs);
     if (n !== null) return n;
   }
-  const attrVal = el.attribs[prop];
-  if (attrVal !== undefined) return svgParseSvgLen(attrVal, basis, cs);
   return fallbackZero ? 0 : null;
 }
 
@@ -1068,7 +1178,6 @@ function svgIsElementSuppressed(el: Element, ctx: Required<SvgCtx>): boolean {
   const cs = ctx.cs(el);
   if (cs.resolved("display").trim().toLowerCase() === "none") return true;
   if ((el.attribs.display ?? "").trim().toLowerCase() === "none" && !cs.winners.get("display")?.authored) return true;
-  if (svgCollapsedByCss(cs)) return true;
   return false;
 }
 
@@ -1079,9 +1188,10 @@ function svgComputeElementMatrix2d(
   rootSvg: Element,
   ctx: Required<SvgCtx>,
   seen: Set<string>,
-): [number, number, number, number, number, number] | null | "collapsed" | "unresolvable" {
+  isUseShadowSvg = false,
+): [number, number, number, number, number, number] | null | "unresolvable" {
   const tag = el.name.toLowerCase();
-  if (SVG_NO_TRANSFORM.has(tag)) return null;
+  if (SVG_NO_TRANSFORM.has(tag) && !(isUseShadowSvg && tag === "svg")) return null;
   const cs = ctx.cs(el);
   const hasAuthorCssTf = Boolean(cs.winners.get("transform")?.authored);
   const hasAuthorIndivTf = (["translate", "rotate", "scale"] as const).some((p) => Boolean(cs.winners.get(p)?.authored));
@@ -1090,8 +1200,12 @@ function svgComputeElementMatrix2d(
   if (!hasEffectiveTf) return null;
   const cssTf = cs.resolved("transform").trim();
   const tbox = cs.resolved("transform-box").trim().toLowerCase() || "view-box";
-  const rawOrigin = cs.resolved("transform-origin").trim();
-  const originFromAttr = !cs.winners.get("transform-origin")?.authored && el.attribs["transform-origin"] !== undefined;
+  const hasAuthoredOrigin = Boolean(cs.winners.get("transform-origin")?.authored);
+  const hasAttrOrigin = el.attribs["transform-origin"] !== undefined;
+  const rawOrigin = isUseShadowSvg && tag === "svg" && !hasAuthoredOrigin && !hasAttrOrigin
+    ? "50% 50%"
+    : cs.resolved("transform-origin").trim();
+  const originFromAttr = !hasAuthoredOrigin && hasAttrOrigin;
   const refBox = svgElementRefBox(el, rootSvg, cs, ctx, seen);
   const analyzed = svgAnalyzeCssTransform(
     hasAuthorCssTf ? cssTf : "none",
@@ -1105,7 +1219,6 @@ function svgComputeElementMatrix2d(
     cs,
     hasAuthorCssTf,
   );
-  if (analyzed.collapsed) return "collapsed";
   if (!analyzed.matrix2d) return "unresolvable";
   let [a, b2, c, d2, e, f] = analyzed.matrix2d;
   const linearIsIdentity =
@@ -1137,7 +1250,6 @@ function svgChildrenFillBox(
     if (SVG_UNDRAWN.has(kt) || kt === "style" || kt === "title" || kt === "desc") continue;
     if (svgIsElementSuppressed(k, ctx)) continue;
     const km = svgComputeElementMatrix2d(k, rootSvg, ctx, seen);
-    if (km === "collapsed") continue;
     if (km === "unresolvable") return { kind: "unknown" };
     const r = svgElementFillBox(k, rootSvg, ctx, seen);
     if (r.kind === "empty") continue;
@@ -1250,10 +1362,11 @@ function svgElementFillBox(
         res = inner;
       } else {
         let tb = inner.box;
+        const tcs = ctx.cs(target);
         const tvbRaw = target.attribs.viewBox ?? target.attribs.viewbox;
+        let ok = true;
         if (tvbRaw) {
           const parts = tvbRaw.trim().split(/[\s,]+/).map(Number.parseFloat);
-          const tcs = ctx.cs(target);
           // Match emitter & SVG 2 §5.6 precedence: `<use>` width/height > target width/height > outer SVG viewport.
           const useW = svgGeomLen(el, "width", cs, vb?.w, false);
           const useH = svgGeomLen(el, "height", cs, vb?.h, false);
@@ -1263,6 +1376,7 @@ function svgElementFillBox(
           const uh = useH ?? tgtH ?? vb?.h ?? null;
           if ((uw !== null && uw <= 0) || (uh !== null && uh <= 0)) {
             res = { kind: "empty" };
+            ok = false;
           } else if (parts.length === 4 && parts.every(Number.isFinite) && parts[2]! > 0 && parts[3]! > 0 && uw !== null && uh !== null) {
             const [vx, vy, vw, vh] = parts as [number, number, number, number];
             const par = (target.attribs.preserveAspectRatio ?? target.attribs.preserveaspectratio ?? "xMidYMid meet").trim();
@@ -1278,19 +1392,33 @@ function svgElementFillBox(
               const ty = (uh - vh * sc) * ay - vy * sc;
               tb = svgTransformBBox(tb, [sc, 0, 0, sc, tx, ty]);
             }
-            res = { kind: "box", box: tb };
           } else {
             res = { kind: "unknown" };
+            ok = false;
           }
-        } else {
-          res = { kind: "box", box: tb };
+        }
+        if (ok) {
+          // SVG 2 §5.6 & §8.2: target's own `x`/`y` positions the viewport inside target's own `transform`.
+          const tgtX = svgGeomLen(target, "x", tcs, vb?.w, true);
+          const tgtY = svgGeomLen(target, "y", tcs, vb?.h, true);
+          if (tgtX === null || tgtY === null) {
+            res = { kind: "unknown" };
+          } else {
+            if (tgtX !== 0 || tgtY !== 0) {
+              tb = { x: tb.x + tgtX, y: tb.y + tgtY, w: tb.w, h: tb.h };
+            }
+            const tm = svgComputeElementMatrix2d(target, rootSvg, ctx, seen, tt === "svg");
+            if (tm === "unresolvable") {
+              res = { kind: "unknown" };
+            } else {
+              res = { kind: "box", box: tm ? svgTransformBBox(tb, tm) : tb };
+            }
+          }
         }
       }
     } else {
       const tm = svgComputeElementMatrix2d(target, rootSvg, ctx, seen);
-      if (tm === "collapsed") {
-        res = { kind: "empty" };
-      } else if (tm === "unresolvable") {
+      if (tm === "unresolvable") {
         res = { kind: "unknown" };
       } else {
         const inner = svgElementFillBox(target, rootSvg, ctx, seen);
@@ -1486,6 +1614,7 @@ function svgAnalyzeCssTransform(
       affineExact = false;
     }
   }
+  let collapsed = false;
   if (hasRot) {
     const toks = svgSplitTopLevel(rotRaw, " ");
     let parsedRot = false;
@@ -1503,10 +1632,10 @@ function svgAnalyzeCssTransform(
       if (axis && deg !== null) {
         const r = (deg * Math.PI) / 180, c = Math.cos(r), sn = Math.sin(r);
         if (axis === "x") {
-          if (Math.abs(c) <= 1e-6) return { collapsed: true, matrix2d: null };
+          if (Math.abs(c) <= 1e-6) collapsed = true;
           mat = mulAff(mat, [1, 0, 0, 0, 0, c, -sn, 0, 0, sn, c, 0]);
         } else if (axis === "y") {
-          if (Math.abs(c) <= 1e-6) return { collapsed: true, matrix2d: null };
+          if (Math.abs(c) <= 1e-6) collapsed = true;
           mat = mulAff(mat, [c, 0, sn, 0, 0, 1, 0, 0, -sn, 0, c, 0]);
         } else {
           mat = mulAff(mat, [c, -sn, 0, 0, sn, c, 0, 0, 0, 0, 1, 0]);
@@ -1531,7 +1660,7 @@ function svgAnalyzeCssTransform(
         if (len > 1e-9) {
           const nx = ux / len, ny = uy / len, nz = uz / len;
           const r = (deg * Math.PI) / 180, c = Math.cos(r), sn = Math.sin(r), t = 1 - c;
-          if (Math.abs(nz) <= 1e-6 && Math.abs(c) <= 1e-6) return { collapsed: true, matrix2d: null };
+          if (Math.abs(nz) <= 1e-6 && Math.abs(c) <= 1e-6) collapsed = true;
           mat = mulAff(mat, [
             t * nx * nx + c, t * nx * ny - sn * nz, t * nx * nz + sn * ny, 0,
             t * nx * ny + sn * nz, t * ny * ny + c, t * ny * nz - sn * nx, 0,
@@ -1549,7 +1678,7 @@ function svgAnalyzeCssTransform(
   if (hasSc) {
     const toks = svgSplitTopLevel(scRaw, " ");
     const nums = toks.map((t) => svgParseScalarExpr(t, cs));
-    if (nums.some((n) => n !== null && Math.abs(n) <= 1e-6)) return { collapsed: true, matrix2d: null };
+    if (nums.some((n) => n !== null && Math.abs(n) <= 1e-6)) collapsed = true;
     if (nums.length >= 1 && nums.length <= 3 && nums.every((n): n is number => n !== null)) {
       const sx = nums[0]!, sy = nums[1] ?? nums[0]!, sz = nums[2] ?? 1;
       mat = mulAff(mat, [sx, 0, 0, 0, 0, sy, 0, 0, 0, 0, sz, 0]);
@@ -1598,7 +1727,7 @@ function svgAnalyzeCssTransform(
       }
     } else if (fn === "scale" || fn === "scalex" || fn === "scaley" || fn === "scalez" || fn === "scale3d") {
       const nums = args.map((t) => svgParseScalarExpr(t, cs));
-      if (nums.some((n) => n !== null && Math.abs(n) <= 1e-6)) return { collapsed: true, matrix2d: null };
+      if (nums.some((n) => n !== null && Math.abs(n) <= 1e-6)) collapsed = true;
       if (nums.length >= 1 && nums.every((n): n is number => n !== null)) {
         const sx = fn === "scaley" || fn === "scalez" ? 1 : nums[0]!;
         const sy = fn === "scalex" || fn === "scalez" ? 1 : fn === "scaley" ? nums[0]! : (nums[1] ?? nums[0]!);
@@ -1611,7 +1740,7 @@ function svgAnalyzeCssTransform(
     } else if (fn === "matrix" && args.length >= 6) {
       const vals = args.slice(0, 6).map((t) => svgParseScalarExpr(t, cs));
       if (vals.every((v): v is number => v !== null)) {
-        if (Math.abs(vals[0]! * vals[3]! - vals[1]! * vals[2]!) <= 1e-6) return { collapsed: true, matrix2d: null };
+        if (Math.abs(vals[0]! * vals[3]! - vals[1]! * vals[2]!) <= 1e-6) collapsed = true;
         mat = mulAff(mat, [vals[0]!, vals[2]!, 0, vals[4]!, vals[1]!, vals[3]!, 0, vals[5]!, 0, 0, 1, 0]);
       } else {
         linearExact = false;
@@ -1620,7 +1749,7 @@ function svgAnalyzeCssTransform(
     } else if (fn === "matrix" && args.length >= 4) {
       const vals = args.slice(0, 4).map((t) => svgParseScalarExpr(t, cs));
       if (vals.every((v): v is number => v !== null)) {
-        if (Math.abs(vals[0]! * vals[3]! - vals[1]! * vals[2]!) <= 1e-6) return { collapsed: true, matrix2d: null };
+        if (Math.abs(vals[0]! * vals[3]! - vals[1]! * vals[2]!) <= 1e-6) collapsed = true;
         mat = mulAff(mat, [vals[0]!, vals[2]!, 0, 0, vals[1]!, vals[3]!, 0, 0, 0, 0, 1, 0]);
         affineExact = false;
       } else {
@@ -1634,7 +1763,7 @@ function svgAnalyzeCssTransform(
           vals[0]! * (vals[5]! * vals[10]! - vals[9]! * vals[6]!) -
           vals[4]! * (vals[1]! * vals[10]! - vals[9]! * vals[2]!) +
           vals[8]! * (vals[1]! * vals[6]! - vals[5]! * vals[2]!);
-        if (Math.abs(det3) <= 1e-6) return { collapsed: true, matrix2d: null };
+        if (Math.abs(det3) <= 1e-6) collapsed = true;
         const isAffine = Math.abs(vals[3]!) <= 1e-6 && Math.abs(vals[7]!) <= 1e-6 && Math.abs(vals[11]!) <= 1e-6 && Math.abs(vals[15]! - 1) <= 1e-6;
         if (!isAffine) affineExact = false;
         mat = mulAff(mat, [vals[0]!, vals[4]!, vals[8]!, vals[12]!, vals[1]!, vals[5]!, vals[9]!, vals[13]!, vals[2]!, vals[6]!, vals[10]!, vals[14]!]);
@@ -1656,7 +1785,7 @@ function svgAnalyzeCssTransform(
       const deg = svgParseAngleDeg(args[0]!, cs);
       if (deg !== null) {
         const r = (deg * Math.PI) / 180, c = Math.cos(r), s = Math.sin(r);
-        if (Math.abs(c) <= 1e-6) return { collapsed: true, matrix2d: null };
+        if (Math.abs(c) <= 1e-6) collapsed = true;
         mat = mulAff(mat, [1, 0, 0, 0, 0, c, -s, 0, 0, s, c, 0]);
       } else {
         linearExact = false;
@@ -1666,7 +1795,7 @@ function svgAnalyzeCssTransform(
       const deg = svgParseAngleDeg(args[0]!, cs);
       if (deg !== null) {
         const r = (deg * Math.PI) / 180, c = Math.cos(r), s = Math.sin(r);
-        if (Math.abs(c) <= 1e-6) return { collapsed: true, matrix2d: null };
+        if (Math.abs(c) <= 1e-6) collapsed = true;
         mat = mulAff(mat, [c, 0, s, 0, 0, 1, 0, 0, -s, 0, c, 0]);
       } else {
         linearExact = false;
@@ -1708,10 +1837,10 @@ function svgAnalyzeCssTransform(
   }
   if (linearExact) {
     const det2 = mat[0] * mat[5] - mat[1] * mat[4];
-    if (Math.abs(det2) <= 1e-6) return { collapsed: true, matrix2d: null };
+    if (Math.abs(det2) <= 1e-6) collapsed = true;
   }
   return {
-    collapsed: false,
+    collapsed,
     matrix2d: affineExact ? [mat[0], mat[4], mat[1], mat[5], mat[3], mat[7]] : null,
   };
 }
@@ -1796,11 +1925,68 @@ function svgAuthor(src: Element[], clone: Element, dst: Element[], tracks: Set<s
       if (minPx) dst[0]!.attribs[dim] = minPx;
     }
   }
+  const stripStyleProp = (el: Element, prop: string) => {
+    const st = el.attribs.style;
+    if (!st) return;
+    const kept = st
+      .split(";")
+      .map((x) => x.trim())
+      .filter((x) => x.length > 0 && x.split(":")[0]!.trim().toLowerCase() !== prop);
+    if (kept.length) el.attribs.style = kept.join("; ");
+    else delete el.attribs.style;
+  };
+  // Normalize root `<svg>` opacity math expressions (attribute & inline style), and strip inherited
+  // `fill-opacity` / `stroke-opacity` from root `<svg>` when raw math or already propagated onto shapes
+  // so flutter_svg never aborts on calc() or double-multiplies inherited half-alpha values.
+  const rootCs = ctx.cs(src[0]!);
+  {
+    const hasRootOpMath =
+      Boolean(dst[0]!.attribs.opacity?.includes("(")) ||
+      Boolean(dst[0]!.attribs.style && /(?:^|;)\s*opacity\s*:[^;]*\(/i.test(dst[0]!.attribs.style));
+    if (hasRootOpMath) {
+      const resolvedOp = rootCs.resolved("opacity");
+      const ev = resolvedOp ? svgEvalCalc(resolvedOp, "scalar", undefined, rootCs) : null;
+      if (ev !== null) {
+        setAttr(dst[0]!, "opacity", svgFmtMatNum(Math.max(0, Math.min(1, ev))));
+        stripStyleProp(dst[0]!, "opacity");
+      }
+    }
+    for (const inhOp of ["fill-opacity", "stroke-opacity"] as const) {
+      const hasAttr = inhOp in dst[0]!.attribs;
+      const hasStyle = Boolean(dst[0]!.attribs.style && new RegExp(`(?:^|;)\\s*${inhOp}\\s*:`, "i").test(dst[0]!.attribs.style));
+      if (!hasAttr && !hasStyle) continue;
+      delete dst[0]!.attribs[inhOp];
+      stripStyleProp(dst[0]!, inhOp);
+    }
+    if (dst[0]!.attribs["stroke-width"]?.trim().endsWith("%")) {
+      const vbRaw = src[0]!.attribs.viewBox ?? src[0]!.attribs.viewbox;
+      let vbW: number | null = null, vbH: number | null = null;
+      if (vbRaw) {
+        const parts = vbRaw.trim().split(/[\s,]+/).map(Number.parseFloat);
+        if (parts.length === 4 && parts.every(Number.isFinite) && parts[2]! > 0 && parts[3]! > 0) { vbW = parts[2]!; vbH = parts[3]!; }
+      }
+      if (vbW === null || vbH === null) {
+        vbW = svgParsePxLen(rootCs.resolved("width"), undefined, rootCs) ?? svgParsePlainDim(src[0]!.attribs.width);
+        vbH = svgParsePxLen(rootCs.resolved("height"), undefined, rootCs) ?? svgParsePlainDim(src[0]!.attribs.height);
+      }
+      if (vbW !== null && vbH !== null && vbW > 0 && vbH > 0) {
+        const resolvedSw = svgParseSvgLen(dst[0]!.attribs["stroke-width"]!, Math.hypot(vbW, vbH) / Math.SQRT2, rootCs);
+        if (resolvedSw !== null) setAttr(dst[0]!, "stroke-width", svgFmtMatNum(resolvedSw));
+      }
+    }
+  }
+  const GEOM_UNIT_ATTRS = ["x", "y", "width", "height", "cx", "cy", "r", "rx", "ry", "x1", "y1", "x2", "y2"] as const;
+  const UNIT_LEN_RE = /^[+-]?(?:\d+\.?\d*|\.\d+)(?:e[+-]?\d+)?(?:rem|em|pt|pc|in|cm|mm|q)$/i;
   for (let i = 1; i < src.length; i++) {
     const s = src[i]!, d = dst[i]!, b = bs[i]!;
     const tag = s.name.toLowerCase();
     let undrawn = false;
-    for (let a: Element | null = s; a && a !== src[0]; a = a.parent as Element | null) if (SVG_UNDRAWN.has(a.name.toLowerCase())) { undrawn = true; break; }
+    let inDefs = false;
+    for (let a: Element | null = s; a && a !== src[0]; a = a.parent as Element | null) {
+      const at = a.name.toLowerCase();
+      if (SVG_UNDRAWN.has(at)) undrawn = true;
+      if (at === "defs") inDefs = true;
+    }
     const cs = ctx.cs(s), bcs = bareCs.get(b)!;
     const props = [...(SVG_SHAPES.has(tag) ? SVG_INHERITED : []), ...SVG_OWN.filter((p) => tag === "stop" || !p.startsWith("stop-")), ...Object.keys(SVG_GEOMETRY).filter((p) => SVG_GEOMETRY[p]!.includes(tag))];
     for (const p of props) {
@@ -1811,13 +1997,23 @@ function svgAuthor(src: Element[], clone: Element, dst: Element[], tracks: Set<s
       if ((p === "fill" || p === "stroke") && tracks[i]!.has(p) && d.attribs[p] === "currentColor") continue;
       const w = svgValue(p, v, tracks[i]!, cs);
       if (d.attribs[p] !== w) setAttr(d, p, w);
-      if ((p === "opacity" || p === "fill-opacity" || p === "stroke-opacity" || p === "stop-opacity") && w !== v && d.attribs.style) {
-        const kept = d.attribs.style
-          .split(";")
-          .map((x) => x.trim())
-          .filter((x) => x.length > 0 && x.split(":")[0]!.trim().toLowerCase() !== p);
-        if (kept.length) d.attribs.style = kept.join("; ");
-        else delete d.attribs.style;
+      if ((p === "opacity" || p === "fill-opacity" || p === "stroke-opacity" || p === "stop-opacity") && w !== v) {
+        stripStyleProp(d, p);
+      }
+    }
+    // Normalize CSS absolute/font length units (`rem`, `em`, `pt`, `pc`, `in`, `cm`, `mm`, `q`) on
+    // non-root SVG geometry attributes and `%` `stroke-width` so downstream flutter_svg & validators see user units.
+    for (const ga of GEOM_UNIT_ATTRS) {
+      const raw = d.attribs[ga];
+      if (!raw || !UNIT_LEN_RE.test(raw.trim())) continue;
+      const resolved = svgParseSvgLen(raw, undefined, cs);
+      if (resolved !== null) setAttr(d, ga, svgFmtMatNum(resolved));
+    }
+    if (d.attribs["stroke-width"]?.trim().endsWith("%")) {
+      const vb = svgNearestViewBox(s, src[0]!, ctx);
+      if (vb) {
+        const resolvedSw = svgParseSvgLen(d.attribs["stroke-width"]!, Math.hypot(vb.w, vb.h) / Math.SQRT2, cs);
+        if (resolvedSw !== null) setAttr(d, "stroke-width", svgFmtMatNum(resolvedSw));
       }
     }
     // Also normalize raw math expressions on container presentation attrs/inline styles (`fill-opacity`, `stroke-opacity`, `opacity`).
@@ -1830,28 +2026,26 @@ function svgAuthor(src: Element[], clone: Element, dst: Element[], tracks: Set<s
       const ev = svgEvalCalc(resolvedOp, "scalar", undefined, cs);
       if (ev === null) continue;
       setAttr(d, opProp, svgFmtMatNum(Math.max(0, Math.min(1, ev))));
-      if (d.attribs.style) {
-        const kept = d.attribs.style
-          .split(";")
-          .map((x) => x.trim())
-          .filter((x) => x.length > 0 && x.split(":")[0]!.trim().toLowerCase() !== opProp);
-        if (kept.length) d.attribs.style = kept.join("; ");
-        else delete d.attribs.style;
-      }
+      stripStyleProp(d, opProp);
     }
     if (!SVG_UNDRAWN.has(tag) && svgCollapsedByCss(cs)) {
       setAttr(d, "display", "none");
       continue;
     }
-    if (!SVG_NO_TRANSFORM.has(tag)) {
+    const isDefsSvg = tag === "svg" && inDefs;
+    if (!SVG_NO_TRANSFORM.has(tag) || isDefsSvg) {
       const cssTf = cs.resolved("transform").trim();
       const hasAuthorCssTf = Boolean(cs.winners.get("transform")?.authored);
       const hasAuthorIndivTf = (["translate", "rotate", "scale"] as const).some((p) => Boolean(cs.winners.get(p)?.authored));
       const tbox = cs.resolved("transform-box").trim().toLowerCase() || "view-box";
-      const rawOrigin = cs.resolved("transform-origin").trim();
-      const originFromAttr = !cs.winners.get("transform-origin")?.authored && s.attribs["transform-origin"] !== undefined;
+      const hasAuthoredOrigin = Boolean(cs.winners.get("transform-origin")?.authored);
+      const hasAttrOrigin = s.attribs["transform-origin"] !== undefined;
+      const rawOrigin = isDefsSvg && !hasAuthoredOrigin && !hasAttrOrigin
+        ? "50% 50%"
+        : cs.resolved("transform-origin").trim();
+      const originFromAttr = !hasAuthoredOrigin && hasAttrOrigin;
       const isDefaultOrigin = !rawOrigin || rawOrigin === "0px 0px" || rawOrigin === "0px 0px 0px" || rawOrigin === "0 0";
-      const hasAttrTfWithOrigin = Boolean(d.attribs.transform) && (!isDefaultOrigin || tbox !== "view-box");
+      const hasAttrTfWithOrigin = Boolean(d.attribs.transform) && (!isDefaultOrigin || tbox !== "view-box" || isDefsSvg);
       if (hasAuthorCssTf || hasAuthorIndivTf || hasAttrTfWithOrigin) {
         const refBox = svgElementRefBox(s, src[0]!, cs, ctx);
         const analyzed = svgAnalyzeCssTransform(
@@ -1866,7 +2060,7 @@ function svgAuthor(src: Element[], clone: Element, dst: Element[], tracks: Set<s
           cs,
           hasAuthorCssTf,
         );
-        if (analyzed.matrix2d) {
+        if (!analyzed.collapsed && analyzed.matrix2d) {
           let [a, b2, c, d2, e, f] = analyzed.matrix2d;
           // Identity and pure translation do not depend on transform-origin, so explicit resets
           // (`transform: none`) and pure shifts still canonicalize even when origin/box is unresolved.

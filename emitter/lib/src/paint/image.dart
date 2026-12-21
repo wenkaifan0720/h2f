@@ -779,6 +779,10 @@ extension _Images on Emitter {
       markup = resolved.staticMarkup!;
     }
     markup = _ResponsiveSvg._normalizeDiagonalSvgGradients(markup);
+    if (_expandRootSvgOverflowOrLetterbox(markup, currentColor: currentColor, img: img) case final expanded?) {
+      if (expanded.widget != null) return expanded.widget;
+      markup = expanded.staticMarkup!;
+    }
     final openMatch = RegExp(r'<svg\b[^>]*>').firstMatch(markup);
     final open = openMatch?[0] ?? '';
     final hasBox = RegExp(r'\sviewBox\s*=').hasMatch(open);
@@ -1641,80 +1645,156 @@ extension _SvgSpritesAndTextPath on Emitter {
     var out = markup;
     var useClipSeq = 0;
     final inlinedSvgTargets = <String, String>{};
-    for (var pass = 0; pass < 4; pass++) {
-      if (!_svgUseRe.hasMatch(out)) break;
-      final localSymbols = <String, _SvgRefTarget>{};
-      for (final m in _svgSymbolRe.allMatches(out)) {
-        final a = _parseXmlAttrs(m[1]!);
-        final id = a['id'];
-        if (id != null && id.isNotEmpty) {
-          localSymbols[id] = _SvgRefTarget(
-            tag: 'symbol',
-            inner: m[2]!,
-            full: m[0]!,
-            viewBox: a['viewBox'],
-            preserveAspectRatio: a['preserveAspectRatio'],
-            width: a['width'],
-            height: a['height'],
-            attrs: a,
-          );
-        }
+    final localSymbols = <String, _SvgRefTarget>{};
+    for (final m in _svgSymbolRe.allMatches(out)) {
+      final a = _parseXmlAttrs(m[1]!);
+      final id = a['id'];
+      if (id != null && id.isNotEmpty) {
+        localSymbols[id] = _SvgRefTarget(
+          tag: 'symbol',
+          inner: m[2]!,
+          full: m[0]!,
+          viewBox: a['viewBox'],
+          preserveAspectRatio: a['preserveAspectRatio'],
+          width: a['width'],
+          height: a['height'],
+          attrs: a,
+        );
       }
-      for (final entry in _findNestedSvgTargets(out).entries) {
-        localSymbols.putIfAbsent(entry.key, () => entry.value);
-      }
-      final openMatch = _svgOpenRe.firstMatch(out);
-      final outerOpen = openMatch?[0] ?? '';
-      final outerHasViewBox = openMatch != null && RegExp(r'\sviewBox\s*=').hasMatch(outerOpen);
-      final outerDims = _svgDims(out);
-      final outerVbParts = RegExp(r'''\sviewBox\s*=\s*["']([^"']*)["']''', caseSensitive: false)
-          .firstMatch(outerOpen)?[1]
-          ?.trim()
-          .split(RegExp(r'[\s,]+'))
-          .map(double.tryParse)
-          .toList();
-      // SVG 2 §7.10: percentage lengths and omitted `<use>` viewport dimensions resolve
-      // against the current viewport's user-coordinate `viewBox` before physical width/height.
-      final outerHasValidVb =
-          outerVbParts != null &&
-          outerVbParts.length == 4 &&
-          outerVbParts.every((v) => v != null) &&
-          outerVbParts[2]! > 0 &&
-          outerVbParts[3]! > 0;
-      final outerVpW = outerHasValidVb ? outerVbParts[2] : outerDims.$1;
-      final outerVpH = outerHasValidVb ? outerVbParts[3] : outerDims.$2;
-      final useMatches = _svgUseRe.allMatches(out).toList();
-      final singleUse = useMatches.length == 1;
-      String? hoistedViewBox;
-      String? hoistedPar;
-      final addedClipDefs = <String>[];
-      var changed = false;
+    }
+    for (final entry in _findNestedSvgTargets(out).entries) {
+      localSymbols.putIfAbsent(entry.key, () => entry.value);
+    }
+    final openMatch = _svgOpenRe.firstMatch(out);
+    if (openMatch == null) return out;
+    final outerOpen = openMatch[0]!;
+    final outerHasViewBox = RegExp(r'\sviewBox\s*=').hasMatch(outerOpen);
+    final outerDims = _svgDims(out);
+    final outerVbParts = RegExp(r'''\sviewBox\s*=\s*["']([^"']*)["']''', caseSensitive: false)
+        .firstMatch(outerOpen)?[1]
+        ?.trim()
+        .split(RegExp(r'[\s,]+'))
+        .map(double.tryParse)
+        .toList();
+    // SVG 2 §7.10: percentage lengths and omitted `<use>` viewport dimensions resolve
+    // against the current viewport's user-coordinate `viewBox` before physical width/height.
+    final outerHasValidVb =
+        outerVbParts != null &&
+        outerVbParts.length == 4 &&
+        outerVbParts.every((v) => v != null) &&
+        outerVbParts[2]! > 0 &&
+        outerVbParts[3]! > 0;
+    final outerVpW = outerHasValidVb ? outerVbParts[2] : outerDims.$1;
+    final outerVpH = outerHasValidVb ? outerVbParts[3] : outerDims.$2;
+    final singleUse = _svgUseRe.allMatches(out).length == 1;
+    String? hoistedViewBox;
+    String? hoistedPar;
+    final addedClipDefs = <String>[];
 
-      double? resolveUseLen(String? raw, double? basis) {
-        if (raw == null) return null;
-        final s = raw.trim();
-        if (s.endsWith('%')) {
-          final p = double.tryParse(s.substring(0, s.length - 1).trim());
-          return (p == null || !p.isFinite || basis == null) ? null : basis * p / 100.0;
-        }
-        return _svgCoord(s);
+    double? resolveUseLen(String? raw, double? basis) {
+      if (raw == null) return null;
+      final s = raw.trim();
+      if (s.endsWith('%')) {
+        final p = double.tryParse(s.substring(0, s.length - 1).trim());
+        return (p == null || !p.isFinite || basis == null) ? null : basis * p / 100.0;
       }
+      return _svgCoord(s);
+    }
 
-      out = out.replaceAllMapped(_svgUseRe, (m) {
+    final tokenRx = RegExp(
+      r'''<use\b((?:[^>"']|"[^"]*"|'[^']*')*?)(?:/\s*>|>\s*</use\s*>)|</?(?:defs|symbol|svg)\b(?:[^>"']|"[^"]*"|'[^']*')*>''',
+      caseSensitive: false,
+    );
+
+    String expandScope(String body, double? scopeVpW, double? scopeVpH, int depth, Set<String> activeIds) {
+      if (depth > 8 || (!body.contains('<use') && !body.contains('<USE'))) return body;
+      final vpStack = <(double?, double?)>[(scopeVpW, scopeVpH)];
+      var defsDepth = 0;
+      var symbolDepth = 0;
+      final buf = StringBuffer();
+      var cursor = 0;
+
+      for (final m in tokenRx.allMatches(body)) {
+        if (m.start > cursor) buf.write(body.substring(cursor, m.start));
+        cursor = m.end;
+        final tok = m[0]!;
+        final lower = tok.toLowerCase();
+
+        if (lower.startsWith('<defs')) {
+          if (!tok.endsWith('/>')) defsDepth++;
+          buf.write(tok);
+          continue;
+        }
+        if (lower.startsWith('</defs')) {
+          if (defsDepth > 0) defsDepth--;
+          buf.write(tok);
+          continue;
+        }
+        if (lower.startsWith('<symbol')) {
+          if (!tok.endsWith('/>')) symbolDepth++;
+          buf.write(tok);
+          continue;
+        }
+        if (lower.startsWith('</symbol')) {
+          if (symbolDepth > 0) symbolDepth--;
+          buf.write(tok);
+          continue;
+        }
+        if (lower.startsWith('<svg')) {
+          buf.write(tok);
+          if (!tok.endsWith('/>')) {
+            if (defsDepth > 0 || symbolDepth > 0) {
+              vpStack.add(vpStack.last);
+            } else {
+              final cur = vpStack.last;
+              final a = _parseXmlAttrs(tok.substring(4, tok.length - 1));
+              final vbStr = a['viewBox'] ?? a['viewbox'];
+              final vbP = vbStr?.trim().split(RegExp(r'[\s,]+')).map(double.tryParse).toList();
+              final hasVb = vbP != null && vbP.length == 4 && vbP.every((v) => v != null) && vbP[2]! > 0 && vbP[3]! > 0;
+              final nw = hasVb ? vbP[2] : (resolveUseLen(a['width'], cur.$1) ?? cur.$1);
+              final nh = hasVb ? vbP[3] : (resolveUseLen(a['height'], cur.$2) ?? cur.$2);
+              vpStack.add((nw, nh));
+            }
+          }
+          continue;
+        }
+        if (lower.startsWith('</svg')) {
+          if (vpStack.length > 1) vpStack.removeLast();
+          buf.write(tok);
+          continue;
+        }
+
+        // `<use ...>` token.
+        if (defsDepth > 0 || symbolDepth > 0) {
+          buf.write(tok);
+          continue;
+        }
+        final curVp = vpStack.last;
+        final curVpW = curVp.$1;
+        final curVpH = curVp.$2;
         final attrs = _parseXmlAttrs(m[1]!);
         final rawHref = attrs['href'] ?? attrs['xlink:href'] ?? '';
-        if (!rawHref.startsWith('#')) return m[0]!;
+        if (!rawHref.startsWith('#')) {
+          buf.write(tok);
+          continue;
+        }
         final id = rawHref.substring(1);
+        if (activeIds.contains(id)) {
+          buf.write(tok);
+          continue;
+        }
         final target = localSymbols[id] ?? globalTargets[id];
-        if (target == null) return m[0]!;
-        changed = true;
+        if (target == null) {
+          buf.write(tok);
+          continue;
+        }
         if (target.tag == 'svg' && target.insideDefs && localSymbols.containsKey(id)) {
           inlinedSvgTargets.putIfAbsent(id, () => target.full);
         }
 
         // Honor non-overridable hiding (`display:none`, `opacity:0`) on both `<use>` and target.
         if (_svgAttrHardHidden(attrs) || _svgAttrHardHidden(target.attrs)) {
-          return '';
+          continue;
         }
 
         // Honor inherited `visibility` (`<use>` -> target -> target descendants per SVG 2 §5.6).
@@ -1726,7 +1806,7 @@ extension _SvgSpritesAndTextPath on Emitter {
             RegExp(r'''\bvisibility\s*=\s*["']visible["']''', caseSensitive: false).hasMatch(target.inner) ||
             RegExp(r'''\bvisibility\s*:\s*visible\b''', caseSensitive: false).hasMatch(target.inner);
         if (inheritedVisHidden && !hasVisibleDescendant) {
-          return '';
+          continue;
         }
 
         final x = attrs['x'];
@@ -1767,6 +1847,8 @@ extension _SvgSpritesAndTextPath on Emitter {
             (useStroke != null && useStroke != 'none') ||
             (useFill != null && useFill != 'rgb(0, 0, 0)' && useFill != '#000' && useFill != '#000000' && useFill != 'black');
 
+        final nextActive = {...activeIds, id};
+
         if (target.tag == 'symbol' || target.tag == 'svg') {
           var inner = (target.tag == 'symbol' && useOverridesPaint) ? _stripFrozenSymbolDefaults(target.inner) : target.inner;
           if (inheritedVisHidden ||
@@ -1784,11 +1866,24 @@ extension _SvgSpritesAndTextPath on Emitter {
           }
           final effW = w ?? target.width;
           final effH = h ?? target.height;
-          final effWVal = resolveUseLen(effW, outerVpW);
-          final effHVal = resolveUseLen(effH, outerVpH);
+          final effWVal = resolveUseLen(effW, curVpW);
+          final effHVal = resolveUseLen(effH, curVpH);
           if ((effWVal != null && effWVal <= 0) || (effHVal != null && effHVal <= 0)) {
-            return '';
+            continue;
           }
+          final vbParts = target.viewBox
+              ?.trim()
+              .split(RegExp(r'[\s,]+'))
+              .map(double.tryParse)
+              .toList();
+          final hasValidVb = vbParts != null && vbParts.length == 4 && vbParts.every((v) => v != null) && vbParts[2]! > 0 && vbParts[3]! > 0;
+          // Resolve viewport dimensions: `<use>` width/height > target width/height > current SVG viewport > viewBox.
+          final targetW = effWVal ?? curVpW ?? (hasValidVb ? vbParts[2]! : null);
+          final targetH = effHVal ?? curVpH ?? (hasValidVb ? vbParts[3]! : null);
+          final innerVpW = hasValidVb ? vbParts[2]! : targetW;
+          final innerVpH = hasValidVb ? vbParts[3]! : targetH;
+          inner = expandScope(inner, innerVpW, innerVpH, depth + 1, nextActive);
+
           final useClip = _inlineStyleProp(attrs['style'], 'clip-path') ?? attrs['clip-path'];
           final hasUseClip = useClip != null && useClip.trim().toLowerCase() != 'none';
           final hasPosOrSize =
@@ -1802,7 +1897,7 @@ extension _SvgSpritesAndTextPath on Emitter {
               transform != null ||
               hasUseClip;
           final targetClip = _inlineStyleProp(target.attrs['style'], 'clip-path') ?? target.attrs['clip-path'];
-          if (target.tag == 'symbol' && singleUse && !outerHasViewBox && !hasPosOrSize && target.viewBox != null) {
+          if (depth == 0 && vpStack.length == 1 && target.tag == 'symbol' && singleUse && !outerHasViewBox && !hasPosOrSize && target.viewBox != null) {
             hoistedViewBox = target.viewBox;
             hoistedPar = target.preserveAspectRatio;
             var res = targetPresEntries.isEmpty ? inner : '<g ${targetPresEntries.join(' ')}>$inner</g>';
@@ -1815,31 +1910,21 @@ extension _SvgSpritesAndTextPath on Emitter {
             ].join(' ');
             if (gAttrs.isNotEmpty) res = '<g $gAttrs>$res</g>';
             if (targetOpacity != null) res = '<g opacity="$targetOpacity">$res</g>';
-            return res;
+            buf.write(res);
+            continue;
           }
           var wrappedInner = targetPresEntries.isEmpty ? inner : '<g ${targetPresEntries.join(' ')}>$inner</g>';
           if (presEntries.isNotEmpty) {
             wrappedInner = '<g ${presEntries.join(' ')}>$wrappedInner</g>';
           }
-          final useX = x == null ? 0.0 : (resolveUseLen(x, outerVpW) ?? 0.0);
-          final useY = y == null ? 0.0 : (resolveUseLen(y, outerVpH) ?? 0.0);
-          final tgtX = target.tag == 'svg' ? (resolveUseLen(target.attrs['x'], outerVpW) ?? 0.0) : 0.0;
-          final tgtY = target.tag == 'svg' ? (resolveUseLen(target.attrs['y'], outerVpH) ?? 0.0) : 0.0;
-          final xVal = useX + tgtX;
-          final yVal = useY + tgtY;
-          final vbParts = target.viewBox
-              ?.trim()
-              .split(RegExp(r'[\s,]+'))
-              .map(double.tryParse)
-              .toList();
-          final hasValidVb = vbParts != null && vbParts.length == 4 && vbParts.every((v) => v != null) && vbParts[2]! > 0 && vbParts[3]! > 0;
+          final useX = x == null ? 0.0 : (resolveUseLen(x, curVpW) ?? 0.0);
+          final useY = y == null ? 0.0 : (resolveUseLen(y, curVpH) ?? 0.0);
+          // SVG 2 §5.6 & §8.2: BOTH `<symbol>` and `<svg>` targets apply their own `x`/`y` inside `targetTransform`.
+          final tgtX = resolveUseLen(target.attrs['x'], curVpW) ?? 0.0;
+          final tgtY = resolveUseLen(target.attrs['y'], curVpH) ?? 0.0;
           final overflowVisible =
               target.attrs['overflow']?.trim().toLowerCase() == 'visible' ||
               RegExp(r'\boverflow\s*:\s*visible\b', caseSensitive: false).hasMatch(target.attrs['style'] ?? '');
-
-          // Resolve viewport dimensions: `<use>` width/height > target width/height > outer SVG viewport > viewBox.
-          final targetW = effWVal ?? outerVpW ?? (hasValidVb ? vbParts[2]! : null);
-          final targetH = effHVal ?? outerVpH ?? (hasValidVb ? vbParts[3]! : null);
 
           String instanceBody = wrappedInner;
           // SVG 2 §5.6 & CSS Masking 1: `clip-path` on the referenced `<svg>` / `<symbol>`
@@ -1886,15 +1971,17 @@ extension _SvgSpritesAndTextPath on Emitter {
           }
           final outerTransforms = <String>[
             if (transform != null) transform,
-            if (xVal != 0 || yVal != 0) 'translate(${fmt(xVal)}, ${fmt(yVal)})',
+            if (useX != 0 || useY != 0) 'translate(${fmt(useX)}, ${fmt(useY)})',
             if (targetTransform != null) targetTransform,
+            if (tgtX != 0 || tgtY != 0) 'translate(${fmt(tgtX)}, ${fmt(tgtY)})',
           ];
           final outerGAttrs = <String>[
             if (outerTransforms.isNotEmpty) 'transform="${outerTransforms.join(' ')}"',
             if (opacity != null) 'opacity="$opacity"',
             if (hasUseClip) 'clip-path="${useClip.replaceAll('"', "'")}"',
           ].join(' ');
-          return outerGAttrs.isEmpty ? instanceBody : '<g $outerGAttrs>$instanceBody</g>';
+          buf.write(outerGAttrs.isEmpty ? instanceBody : '<g $outerGAttrs>$instanceBody</g>');
+          continue;
         }
 
         // Non-symbol element reference (`<g>`, `<path>`, etc.): inline without duplicate id.
@@ -1902,8 +1989,9 @@ extension _SvgSpritesAndTextPath on Emitter {
         if (inheritedVisHidden) {
           stripped = _applyInheritedSvgVisibility(stripped, inheritedHidden: true);
         }
-        final useXVal = x == null ? 0.0 : resolveUseLen(x, outerVpW);
-        final useYVal = y == null ? 0.0 : resolveUseLen(y, outerVpH);
+        stripped = expandScope(stripped, curVpW, curVpH, depth + 1, nextActive);
+        final useXVal = x == null ? 0.0 : resolveUseLen(x, curVpW);
+        final useYVal = y == null ? 0.0 : resolveUseLen(y, curVpH);
         final txX = useXVal != null ? fmt(useXVal) : (x ?? '0');
         final txY = useYVal != null ? fmt(useYVal) : (y ?? '0');
         final hasOffset = (useXVal != null && useXVal != 0) || (useYVal != null && useYVal != 0) || (x != null && useXVal == null) || (y != null && useYVal == null);
@@ -1916,43 +2004,49 @@ extension _SvgSpritesAndTextPath on Emitter {
           if (opacity != null) 'opacity="$opacity"',
           ...presEntries,
         ].join(' ');
-        return gAttrs.isEmpty ? stripped : '<g $gAttrs>$stripped</g>';
-      });
+        buf.write(gAttrs.isEmpty ? stripped : '<g $gAttrs>$stripped</g>');
+      }
+      if (cursor < body.length) buf.write(body.substring(cursor));
+      return buf.toString();
+    }
 
-      if (hoistedViewBox != null) {
-        final om = _svgOpenRe.firstMatch(out);
-        if (om != null) {
-          final inject =
-              ' viewBox="$hoistedViewBox"${hoistedPar == null ? '' : ' preserveAspectRatio="$hoistedPar"'}';
-          out = out.replaceRange(om.start + 4, om.start + 4, inject);
-        }
-      }
-      if (addedClipDefs.isNotEmpty) {
-        final om = _svgOpenRe.firstMatch(out);
-        if (om != null) {
-          out = out.replaceRange(om.end, om.end, '<defs>${addedClipDefs.join()}</defs>');
-        }
-      }
+    final closeIdx = out.lastIndexOf(RegExp(r'</svg\s*>', caseSensitive: false));
+    if (closeIdx > openMatch.end) {
+      final expandedInner = expandScope(out.substring(openMatch.end, closeIdx), outerVpW, outerVpH, 0, const {});
+      out = '${out.substring(0, openMatch.end)}$expandedInner${out.substring(closeIdx)}';
+    }
 
-      // If any inlined symbol references `url(#defId)` from the sprite sheet's
-      // `<defs>`, copy those paint servers into a local `<defs>`.
-      final neededDefs = <String>[];
-      for (final um in RegExp(r'url\(#([^)\s]+)\)').allMatches(out)) {
-        final defId = um[1]!;
-        if (!RegExp('''\\bid\\s*=\\s*["']${RegExp.escape(defId)}["']''').hasMatch(out)) {
-          if (globalTargets[defId] case final t?) {
-            neededDefs.add(t.full);
-          }
-        }
+    if (hoistedViewBox != null) {
+      final om = _svgOpenRe.firstMatch(out);
+      if (om != null) {
+        final inject =
+            ' viewBox="$hoistedViewBox"${hoistedPar == null ? '' : ' preserveAspectRatio="$hoistedPar"'}';
+        out = out.replaceRange(om.start + 4, om.start + 4, inject);
       }
-      if (neededDefs.isNotEmpty) {
-        final om = _svgOpenRe.firstMatch(out);
-        if (om != null) {
-          out = out.replaceRange(om.end, om.end, '<defs>${neededDefs.join()}</defs>');
-        }
+    }
+    if (addedClipDefs.isNotEmpty) {
+      final om = _svgOpenRe.firstMatch(out);
+      if (om != null) {
+        out = out.replaceRange(om.end, om.end, '<defs>${addedClipDefs.join()}</defs>');
       }
+    }
 
-      if (!changed) break;
+    // If any inlined symbol references `url(#defId)` from the sprite sheet's
+    // `<defs>`, copy those paint servers into a local `<defs>`.
+    final neededDefs = <String>[];
+    for (final um in RegExp(r'url\(#([^)\s]+)\)').allMatches(out)) {
+      final defId = um[1]!;
+      if (!RegExp('''\\bid\\s*=\\s*["']${RegExp.escape(defId)}["']''').hasMatch(out)) {
+        if (globalTargets[defId] case final t?) {
+          neededDefs.add(t.full);
+        }
+      }
+    }
+    if (neededDefs.isNotEmpty) {
+      final om = _svgOpenRe.firstMatch(out);
+      if (om != null) {
+        out = out.replaceRange(om.end, om.end, '<defs>${neededDefs.join()}</defs>');
+      }
     }
     // Strip now-unused inlined `<defs><svg id="...">...</svg></defs>` targets so
     // `flutter_svg`'s `vector_graphics_compiler` never aborts on a viewBox-less nested `<svg>` inside `<defs>`.
@@ -1964,14 +2058,26 @@ extension _SvgSpritesAndTextPath on Emitter {
     return out;
   }
 
-  /// Parses an SVG length/coordinate attribute (`7`, `26`, `26px`) as a finite
-  /// number, or null for percentages or non-numeric strings.
+  /// Parses an SVG length/coordinate attribute (`7`, `26`, `26px`, `12pt`, `1rem`, `0.166in`)
+  /// as a finite user-unit number, or null for percentages or non-numeric strings.
   static double? _svgCoord(String raw) {
     final s = raw.trim();
-    if (s.endsWith('%')) return null;
-    final cleaned = s.endsWith('px') ? s.substring(0, s.length - 2).trim() : s;
-    final v = double.tryParse(cleaned);
-    return (v != null && v.isFinite) ? v : null;
+    if (s.isEmpty || s.endsWith('%')) return null;
+    final m = RegExp(r'^([+-]?(?:\d+\.?\d*|\.\d+)(?:e[+-]?\d+)?)(px|pt|pc|in|cm|mm|q|rem|em)?$', caseSensitive: false).firstMatch(s);
+    if (m == null) return null;
+    final v = double.tryParse(m[1]!);
+    if (v == null || !v.isFinite) return null;
+    return switch ((m[2] ?? '').toLowerCase()) {
+      '' || 'px' => v,
+      'pt' => v * 96.0 / 72.0,
+      'pc' => v * 16.0,
+      'in' => v * 96.0,
+      'cm' => v * 96.0 / 2.54,
+      'mm' => v * 96.0 / 25.4,
+      'q' => v * 96.0 / 101.6,
+      'rem' || 'em' => v * 16.0,
+      _ => null,
+    };
   }
 
   /// SVG 2 §11.5: expands `<text>...<textPath href="#id">...</textPath>...</text>`
@@ -2828,6 +2934,342 @@ extension _ResponsiveSvg on Emitter {
         ctorConst: false,
       ),
     );
+  }
+
+  /// Parses a 2D SVG `transform` attribute into `[a, b, c, d, e, f]`, or null if unsupported.
+  static List<double>? _parseSvgMat2d(String? raw) {
+    if (raw == null || raw.trim().isEmpty) return const [1, 0, 0, 1, 0, 0];
+    var m = <double>[1, 0, 0, 1, 0, 0];
+    List<double> mul(List<double> p, List<double> q) => [
+      p[0] * q[0] + p[2] * q[1],
+      p[1] * q[0] + p[3] * q[1],
+      p[0] * q[2] + p[2] * q[3],
+      p[1] * q[2] + p[3] * q[3],
+      p[0] * q[4] + p[2] * q[5] + p[4],
+      p[1] * q[4] + p[3] * q[5] + p[5],
+    ];
+    final fnRx = RegExp(r'\b([a-z][a-z0-9]*)\s*\(([^)]*)\)', caseSensitive: false);
+    final numRx = RegExp(r'[+-]?(?:\d+\.?\d*|\.\d+)(?:e[+-]?\d+)?', caseSensitive: false);
+    var last = 0;
+    for (final fm in fnRx.allMatches(raw)) {
+      if (RegExp(r'[^\s,]').hasMatch(raw.substring(last, fm.start))) return null;
+      last = fm.end;
+      final fn = fm[1]!.toLowerCase();
+      final nums = [for (final nm in numRx.allMatches(fm[2]!)) double.tryParse(nm[0]!)];
+      if (nums.any((v) => v == null || !v.isFinite)) return null;
+      final ns = nums.cast<double>();
+      if (fn == 'translate' && (ns.length == 1 || ns.length == 2)) {
+        m = mul(m, [1, 0, 0, 1, ns[0], ns.length > 1 ? ns[1] : 0]);
+      } else if (fn == 'scale' && (ns.length == 1 || ns.length == 2)) {
+        m = mul(m, [ns[0], 0, 0, ns.length > 1 ? ns[1] : ns[0], 0, 0]);
+      } else if (fn == 'rotate' && (ns.length == 1 || ns.length == 3)) {
+        final r = ns[0] * math.pi / 180.0;
+        final c = math.cos(r), s = math.sin(r);
+        final cx = ns.length == 3 ? ns[1] : 0.0, cy = ns.length == 3 ? ns[2] : 0.0;
+        m = mul(m, [c, s, -s, c, cx - c * cx + s * cy, cy - s * cx - c * cy]);
+      } else if (fn == 'skewx' && ns.length == 1) {
+        final r = ns[0] * math.pi / 180.0;
+        if (math.cos(r).abs() <= 1e-6) return null;
+        m = mul(m, [1, 0, math.tan(r), 1, 0, 0]);
+      } else if (fn == 'skewy' && ns.length == 1) {
+        final r = ns[0] * math.pi / 180.0;
+        if (math.cos(r).abs() <= 1e-6) return null;
+        m = mul(m, [1, math.tan(r), 0, 1, 0, 0]);
+      } else if (fn == 'matrix' && ns.length == 6) {
+        m = mul(m, ns);
+      } else {
+        return null;
+      }
+    }
+    if (RegExp(r'[^\s,]').hasMatch(raw.substring(last))) return null;
+    return m;
+  }
+
+  /// Computes the transformed bounding box `(minX, minY, maxX, maxY)` of all
+  /// drawn shapes inside [inner] in the root SVG's `viewBox` user space.
+  static (double, double, double, double)? _svgContentBounds(String inner) {
+    final matStack = <List<double>>[
+      const [1, 0, 0, 1, 0, 0],
+    ];
+    final skipStack = <String>[];
+    const skipTags = {'defs', 'symbol', 'clippath', 'mask', 'pattern', 'marker', 'filter', 'lineargradient', 'radialgradient', 'style'};
+    List<double> mul(List<double> p, List<double> q) => [
+      p[0] * q[0] + p[2] * q[1],
+      p[1] * q[0] + p[3] * q[1],
+      p[0] * q[2] + p[2] * q[3],
+      p[1] * q[2] + p[3] * q[3],
+      p[0] * q[4] + p[2] * q[5] + p[4],
+      p[1] * q[4] + p[3] * q[5] + p[5],
+    ];
+    var minX = double.infinity, minY = double.infinity;
+    var maxX = -double.infinity, maxY = -double.infinity;
+    var found = false;
+
+    for (final m in _svgTagTokenRx.allMatches(inner)) {
+      final tok = m[0]!;
+      final isClose = tok.startsWith('</');
+      final isSelf = !isClose && tok.endsWith('/>');
+      final nm = RegExp(r'^</?([a-zA-Z][\w:.-]*)').firstMatch(tok);
+      if (nm == null) continue;
+      final tag = nm[1]!.toLowerCase();
+      if (isClose) {
+        if (skipStack.isNotEmpty && skipStack.last == tag) {
+          skipStack.removeLast();
+        } else if (skipStack.isEmpty && matStack.length > 1) {
+          matStack.removeLast();
+        }
+        continue;
+      }
+      if (skipStack.isNotEmpty) {
+        if (!isSelf && skipStack.last == tag) skipStack.add(tag);
+        continue;
+      }
+      if (skipTags.contains(tag)) {
+        if (!isSelf) skipStack.add(tag);
+        continue;
+      }
+      final attrPart = tok.substring(nm.end, tok.length - (isSelf ? 2 : 1));
+      final attrs = <String, String>{};
+      for (final am in _svgAttrRx.allMatches(attrPart)) {
+        attrs[am[2]!.toLowerCase()] = am[5]!;
+      }
+      final ownMat = _parseSvgMat2d(attrs['transform']);
+      final curMat = ownMat == null ? matStack.last : mul(matStack.last, ownMat);
+      if (!isSelf) matStack.add(curMat);
+      if (_svgBoundShapeTags.contains(tag) || tag == 'line') {
+        (double, double, double, double)? b;
+        if (tag == 'line') {
+          final x1 = _parseSvgPlainNum(attrs['x1'], fallback: 0.0);
+          final y1 = _parseSvgPlainNum(attrs['y1'], fallback: 0.0);
+          final x2 = _parseSvgPlainNum(attrs['x2'], fallback: 0.0);
+          final y2 = _parseSvgPlainNum(attrs['y2'], fallback: 0.0);
+          if (x1 != null && y1 != null && x2 != null && y2 != null) {
+            b = (math.min(x1, x2), math.min(y1, y2), (x2 - x1).abs(), (y2 - y1).abs());
+          }
+        } else {
+          b = _svgShapeBounds(tag, attrs);
+        }
+        if (b != null) {
+          final sw = _parseSvgPlainNum(attrs['stroke-width']);
+          final pad = (attrs['stroke'] != null && attrs['stroke']!.trim().toLowerCase() != 'none') ? ((sw ?? 1.0) / 2.0) : 0.0;
+          final x0 = b.$1 - pad, y0 = b.$2 - pad, x1 = b.$1 + b.$3 + pad, y1 = b.$2 + b.$4 + pad;
+          for (final x in [x0, x1]) {
+            for (final y in [y0, y1]) {
+              final nx = curMat[0] * x + curMat[2] * y + curMat[4];
+              final ny = curMat[1] * x + curMat[3] * y + curMat[5];
+              if (nx < minX) minX = nx;
+              if (nx > maxX) maxX = nx;
+              if (ny < minY) minY = ny;
+              if (ny > maxY) maxY = ny;
+              found = true;
+            }
+          }
+        }
+      }
+    }
+    return found ? (minX, minY, maxX, maxY) : null;
+  }
+
+  /// Splits root `<svg>` inner markup into `(defsAndStyles, drawableBody)` so
+  /// top-level `<defs>`/`<style>` stay outside a viewBox mapping `<g>`.
+  static (String, String) _splitSvgDefsAndBody(String inner) {
+    final defsBuf = StringBuffer();
+    final bodyBuf = StringBuffer();
+    final rx = RegExp(r'<(defs|style)\b[^>]*>[\s\S]*?</\1\s*>', caseSensitive: false);
+    var cursor = 0;
+    for (final m in rx.allMatches(inner)) {
+      if (m.start > cursor) bodyBuf.write(inner.substring(cursor, m.start));
+      defsBuf.write(m[0]!);
+      cursor = m.end;
+    }
+    if (cursor < inner.length) bodyBuf.write(inner.substring(cursor));
+    return (defsBuf.toString(), bodyBuf.toString());
+  }
+
+  /// `flutter_svg`'s `vector_graphics_compiler` always clips to the root `viewBox`,
+  /// dropping content drawn in letterbox margins (`OffBoxLetter`, `FluidRow`, `TallClip`)
+  /// or outside an `overflow="visible"` root viewport (`OffArrowVisible`, `OffBoxVisible`).
+  /// When drawn geometry extends outside `viewBox`, expand the serialized `viewBox` to the
+  /// actual viewport (statically or via `LayoutBuilder`) or an overflowing `Stack` canvas.
+  ({String? staticMarkup, X? widget})? _expandRootSvgOverflowOrLetterbox(
+    String markup, {
+    X? currentColor,
+    Node? img,
+  }) {
+    final openMatch = RegExp(r'<svg\b[^>]*>', caseSensitive: false).firstMatch(markup);
+    if (openMatch == null) return null;
+    final closeIdx = markup.lastIndexOf(RegExp(r'</svg\s*>', caseSensitive: false));
+    if (closeIdx <= openMatch.end) return null;
+    final open = openMatch[0]!;
+    final vbMatch = RegExp(r'''\sviewBox\s*=\s*["']([^"']*)["']''', caseSensitive: false).firstMatch(open);
+    if (vbMatch == null) return null;
+    final vbParts = vbMatch[1]!.trim().split(RegExp(r'[\s,]+')).map(double.tryParse).toList();
+    if (vbParts.length != 4 || vbParts.any((v) => v == null) || vbParts[2]! <= 0 || vbParts[3]! <= 0) return null;
+    final vx = vbParts[0]!, vy = vbParts[1]!, vw = vbParts[2]!, vh = vbParts[3]!;
+    final inner = markup.substring(openMatch.end, closeIdx);
+    final bounds = _svgContentBounds(inner);
+    if (bounds == null) return null;
+    final outOfVb = bounds.$1 < vx - 0.5 || bounds.$2 < vy - 0.5 || bounds.$3 > vx + vw + 0.5 || bounds.$4 > vy + vh + 0.5;
+    if (!outOfVb) return null;
+
+    final openAttrs = _parseXmlAttrs(open.substring(4, open.length - 1));
+    final par = (openAttrs['preserveAspectRatio'] ?? openAttrs['preserveaspectratio'] ?? 'xMidYMid meet').trim();
+    final isParNone = par.toLowerCase() == 'none';
+    final isSlice = par.contains('slice');
+    final ax = par.contains('xMin') ? 0.0 : (par.contains('xMax') ? 1.0 : 0.5);
+    final ay = par.contains('YMin') ? 0.0 : (par.contains('YMax') ? 1.0 : 0.5);
+    final srcNode = img ?? _useNode;
+    final overflowVisible =
+        (openAttrs['overflow']?.trim().toLowerCase() == 'visible') ||
+        RegExp(r'\boverflow\s*:\s*visible\b', caseSensitive: false).hasMatch(openAttrs['style'] ?? '') ||
+        (srcNode?['overflow']?.trim().toLowerCase() == 'visible') ||
+        (srcNode?['overflow-x']?.trim().toLowerCase() == 'visible') ||
+        (srcNode?['overflow-y']?.trim().toLowerCase() == 'visible');
+
+    final dims = _svgDims(markup);
+    final cssW = srcNode == null ? null : px(srcNode['width']);
+    final cssH = srcNode == null ? null : px(srcNode['height']);
+    final wAttrRaw = openAttrs['width']?.trim() ?? srcNode?['width']?.trim();
+    final hAttrRaw = openAttrs['height']?.trim() ?? srcNode?['height']?.trim();
+    final wIsPct = wAttrRaw != null && wAttrRaw.endsWith('%');
+    final hIsPct = hAttrRaw != null && hAttrRaw.endsWith('%');
+    final staticW = cssW != null && cssW > 0 ? cssW : dims.$1;
+    final staticH = cssH != null && cssH > 0 ? cssH : dims.$2;
+
+    String cleanRootAttrs(String rawOpen) => rawOpen
+        .substring(4, rawOpen.length - 1)
+        .replaceAll(RegExp(r'''\s+(?:width|height|viewBox|preserveAspectRatio|overflow)\s*=\s*(?:"[^"]*"|'[^']*')''', caseSensitive: false), '');
+
+    final (defsPart, bodyPart) = _splitSvgDefsAndBody(inner);
+    final keptAttrs = cleanRootAttrs(open);
+
+    // Case 1: `overflow="visible"` on root `<svg>` -> expand SVG canvas to content union & paint via Clip.none Stack.
+    if (overflowVisible && staticW != null && staticH != null && staticW > 0 && staticH > 0) {
+      final double sx, sy, tx, ty;
+      if (isParNone) {
+        sx = staticW / vw;
+        sy = staticH / vh;
+        tx = -vx * sx;
+        ty = -vy * sy;
+      } else {
+        final s = isSlice ? math.max(staticW / vw, staticH / vh) : math.min(staticW / vw, staticH / vh);
+        sx = s;
+        sy = s;
+        tx = (staticW - vw * s) * ax - vx * s;
+        ty = (staticH - vh * s) * ay - vy * s;
+      }
+      final cMinX = bounds.$1 * sx + tx, cMaxX = bounds.$3 * sx + tx;
+      final cMinY = bounds.$2 * sy + ty, cMaxY = bounds.$4 * sy + ty;
+      final exMinX = math.min(0.0, cMinX).floorToDouble();
+      final exMinY = math.min(0.0, cMinY).floorToDouble();
+      final exMaxX = math.max(staticW, cMaxX).ceilToDouble();
+      final exMaxY = math.max(staticH, cMaxY).ceilToDouble();
+      final exW = exMaxX - exMinX;
+      final exH = exMaxY - exMinY;
+      if (exW > 0 && exH > 0 && (exW != staticW || exH != staticH || exMinX != 0 || exMinY != 0)) {
+        final tfParts = <String>[
+          if (tx != 0 || ty != 0) 'translate(${fmt(tx)}, ${fmt(ty)})',
+          if (sx != 1 || sy != 1) (sx == sy ? 'scale(${fmt(sx)})' : 'scale(${fmt(sx)}, ${fmt(sy)})'),
+        ];
+        final wrappedBody = tfParts.isEmpty ? bodyPart : '<g transform="${tfParts.join(' ')}">$bodyPart</g>';
+        final expandedMarkup = '<svg$keptAttrs width="${fmt(exW)}" height="${fmt(exH)}" viewBox="${fmt(exMinX)} ${fmt(exMinY)} ${fmt(exW)} ${fmt(exH)}">$defsPart$wrappedBody</svg>';
+        if (srcNode != null) {
+          _assetsOf(srcNode).glyphs[expandedMarkup] = srcNode.active.contains('scheme:dark');
+        }
+        final name = _svgs.putIfAbsent(expandedMarkup, () => '_svg${_svgs.length}');
+        final svgCall = Call(
+          'SvgPicture.string',
+          pos: [Lit(name)],
+          named: {
+            'fit': const Lit('BoxFit.fill'),
+            'theme': currentColor == null ? null : Call('SvgTheme', named: {'currentColor': currentColor}),
+          },
+          ctorConst: false,
+        );
+        return (
+          staticMarkup: null,
+          widget: Call(
+            'Stack',
+            named: {
+              'clipBehavior': const Lit('Clip.none'),
+              'children': ListX([
+                Call('SizedBox.shrink'),
+                Call(
+                  'Positioned',
+                  named: {
+                    'left': Lit(fmt(exMinX)),
+                    'top': Lit(fmt(exMinY)),
+                    'width': Lit(fmt(exW)),
+                    'height': Lit(fmt(exH)),
+                    'child': svgCall,
+                  },
+                  ctorConst: false,
+                ),
+              ]),
+            },
+            ctorConst: false,
+          ),
+        );
+      }
+    }
+
+    if (isParNone || isSlice) return null;
+
+    // Case 2a: Static non-matching aspect ratio (`OffBoxLetter` 48x24 with viewBox 0 0 24 24).
+    if (!wIsPct && !hIsPct && staticW != null && staticH != null && staticW > 0 && staticH > 0) {
+      if ((staticW / staticH - vw / vh).abs() <= 1e-4) return null;
+      final s = math.min(staticW / vw, staticH / vh);
+      final tx = (staticW - vw * s) * ax - vx * s;
+      final ty = (staticH - vh * s) * ay - vy * s;
+      final tfParts = <String>[
+        if (tx != 0 || ty != 0) 'translate(${fmt(tx)}, ${fmt(ty)})',
+        if (s != 1) 'scale(${fmt(s)})',
+      ];
+      final wrappedBody = tfParts.isEmpty ? bodyPart : '<g transform="${tfParts.join(' ')}">$bodyPart</g>';
+      final rewritten = '<svg$keptAttrs width="${fmt(staticW)}" height="${fmt(staticH)}" viewBox="0 0 ${fmt(staticW)} ${fmt(staticH)}">$defsPart$wrappedBody</svg>';
+      return (staticMarkup: rewritten, widget: null);
+    }
+
+    // Case 2b: Dynamic percentage root dimension (`FluidRow` width="100%" height="24", `TallClip` width="24" height="100%").
+    if (wIsPct || hIsPct) {
+      final wFactor = wIsPct ? ((double.tryParse(wAttrRaw.substring(0, wAttrRaw.length - 1).trim()) ?? 100.0) / 100.0) : null;
+      final hFactor = hIsPct ? ((double.tryParse(hAttrRaw.substring(0, hAttrRaw.length - 1).trim()) ?? 100.0) / 100.0) : null;
+      final wExpr = wFactor != null
+          ? '(box.maxWidth.isFinite && box.maxWidth > 0 ? box.maxWidth : MediaQuery.sizeOf(context).width)${wFactor == 1.0 ? '' : ' * ${_fmtSvgNum(wFactor)}'}'
+          : (staticW != null && staticW > 0 ? _fmtSvgNum(staticW) : _fmtSvgNum(vw));
+      final hExpr = hFactor != null
+          ? '(box.maxHeight.isFinite && box.maxHeight > 0 ? box.maxHeight : MediaQuery.sizeOf(context).height)${hFactor == 1.0 ? '' : ' * ${_fmtSvgNum(hFactor)}'}'
+          : (staticH != null && staticH > 0 ? _fmtSvgNum(staticH) : _fmtSvgNum(vh));
+      final escKept = _escapeDartTemplateLiteral(keptAttrs);
+      final escDefs = _escapeDartTemplateLiteral(defsPart);
+      final escBody = _escapeDartTemplateLiteral(bodyPart);
+      final tpl =
+          "'<svg$escKept width=\"\${w.toStringAsFixed(2)}\" height=\"\${h.toStringAsFixed(2)}\" viewBox=\"0 0 \${w.toStringAsFixed(2)} \${h.toStringAsFixed(2)}\">$escDefs<g transform=\"translate(\${tx.toStringAsFixed(3)}, \${ty.toStringAsFixed(3)}) scale(\${s.toStringAsFixed(6)})\">$escBody</g></svg>'";
+      final svgCall = Call(
+        'SvgPicture.string',
+        pos: [Lit(tpl, k: false)],
+        named: {
+          'width': const Lit('w', k: false),
+          'height': const Lit('h', k: false),
+          'fit': const Lit('BoxFit.fill'),
+          'theme': currentColor == null ? null : Call('SvgTheme', named: {'currentColor': currentColor}),
+        },
+        ctorConst: false,
+      );
+      final bodyCode =
+          '((double w, double h) { '
+          'final s = (w / ${_fmtSvgNum(vw)}) < (h / ${_fmtSvgNum(vh)}) ? (w / ${_fmtSvgNum(vw)}) : (h / ${_fmtSvgNum(vh)}); '
+          'final tx = (w - ${_fmtSvgNum(vw)} * s) * ${_fmtSvgNum(ax)} - ${_fmtSvgNum(vx)} * s; '
+          'final ty = (h - ${_fmtSvgNum(vh)} * s) * ${_fmtSvgNum(ay)} - ${_fmtSvgNum(vy)} * s; '
+          'return ${svgCall.render(false)}; '
+          '})($wExpr, $hExpr)';
+      return (
+        staticMarkup: null,
+        widget: Call('LayoutBuilder', named: {'builder': Fn('context, box', Lit(bodyCode, k: false))}, ctorConst: false),
+      );
+    }
+
+    return null;
   }
 
   static final _svgLinearGradOpenRx = RegExp(
