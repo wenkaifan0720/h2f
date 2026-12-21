@@ -761,6 +761,49 @@ void main() {
       expect(paddedDart, contains('Expanded('));
       expect(paddedDart, contains("'Today'"));
       expect(paddedDart, contains("'Morning Run'"));
+
+      // CSE hoisting out of Sel branches must preserve Sel ternary syntax (never emit `?(...)`).
+      final cseDart = _emit(
+        _el(
+          'body',
+          id: 'e0',
+          style: const {'display': 'block'},
+          kids: [
+            _el(
+              'div',
+              id: 'sb',
+              style: const {'display': 'flex', 'flex-direction': 'column'},
+              kids: [
+                _el(
+                  'div',
+                  id: 'w1',
+                  style: const {'display': 'flex', 'flex-direction': 'column', 'height': '100%'},
+                  kids: [
+                    _el(
+                      'svg',
+                      id: 's1',
+                      style: const {'display': 'block', 'width': '24px', 'height': '24px'},
+                      svg: '<svg width="24" height="100%" viewBox="0 0 24 24" xmlns="http://www.w3.org/2000/svg">'
+                          '<rect x="3" y="5" width="10" height="12" fill="none"/></svg>',
+                    ),
+                    _el('div', id: 'sp', style: const {'display': 'block', 'height': '20px'}),
+                  ],
+                ),
+                _el(
+                  'svg',
+                  id: 's2',
+                  style: const {'display': 'block', 'width': '24px', 'height': '24px'},
+                  svg: '<svg width="24" height="24" viewBox="0 0 24 24" xmlns="http://www.w3.org/2000/svg">'
+                      '<rect x="3" y="5" width="10" height="12" fill="blue"/></svg>',
+                ),
+              ],
+            ),
+          ],
+        ),
+        options: const Options(states: false),
+      );
+      expect(cseDart, isNot(contains('?(')));
+      expect(cseDart, contains('constraints.maxHeight.isFinite || constraints.minHeight > 0'));
     });
   });
 }
