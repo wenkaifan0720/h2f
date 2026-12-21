@@ -3143,6 +3143,13 @@ void main() {
               svg:
                   '<svg xmlns="http://www.w3.org/2000/svg" width="100" height="45"><defs><svg id="gem2" viewBox="0 0 45 45"><rect x="48" width="25" height="25" fill="red"/></svg></defs><use href="#gem2" width="45" height="45"/><rect x="30" y="10" width="8" height="11" fill="blue"/></svg>',
             ),
+            _el(
+              'svg',
+              id: 'bareUse',
+              style: const {'display': 'block', 'width': '45px', 'height': '45px'},
+              svg:
+                  '<svg xmlns="http://www.w3.org/2000/svg" width="45" height="45"><defs><svg id="bare"><rect width="25" height="25" fill="red"/></svg></defs><use href="#bare" width="45" height="45"/></svg>',
+            ),
           ],
         );
         final emitted = emitPages(
@@ -3154,6 +3161,7 @@ void main() {
         expect(code, isNot(contains('width="auto"')));
         expect(code, contains('width="300" height="45"'));
         expect(code, contains('clip-path="url(#'));
+        expect(code, isNot(contains('<defs><svg')));
       } finally {
         if (tmp.existsSync()) tmp.deleteSync(recursive: true);
       }
