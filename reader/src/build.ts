@@ -119,22 +119,9 @@ function mapsDiffer(a: Map<string, string> | undefined, b: Map<string, string> |
   return false;
 }
 
-function buildPageCache(htmlPath: string, boardId?: string, siteRoot?: string, jsxOpts?: { tailwind?: boolean; componentName?: string }): PageCache {
-  let buf: Buffer;
-  let html: string;
-  if (isJsxPath(htmlPath)) {
-    const lowered = lowerJsxFile(htmlPath, {
-      siteRoot: siteRoot ?? dirname(htmlPath),
-      tailwind: jsxOpts?.tailwind,
-      componentName: jsxOpts?.componentName,
-    });
-    html = lowered.html;
-    buf = Buffer.from(html, "utf8");
-  } else {
-    buf = readFileSync(htmlPath);
-    html = buf.toString("utf8");
-  }
-  const doc = !isJsxPath(htmlPath) && isXhtmlPath(htmlPath) ? parseXhtml(html) : parseHtml(html);
+function buildPageCacheFromHtml(html: string, isXhtml: boolean, boardId?: string): PageCache {
+  const buf = Buffer.from(html, "utf8");
+  const doc = isXhtml ? parseXhtml(html) : parseHtml(html);
   const docEl = documentElement(doc);
   if (!docEl) throw new Error("no html element");
   const board = getById(doc, boardId ?? "h2f-board");
@@ -2264,11 +2251,40 @@ function containerWidthBounds(site: Site, opts: ReadOpts, media: string[], cache
 /** page.json for one HTML page: the base width, then (M2) each media range the page's width queries make, read again at
  *  its width; each element keeps what differs there (the resolver's range pass, FORMAT ranges). Then (step 3, step 4)
  *  the states and the dark scheme, at the base width and in each range (pageStates). */
+function buildPageCache(htmlPath: string, boardId?: string, siteRoot?: string, jsxOpts?: { tailwind?: boolean; componentName?: string }): PageCache {
+  let html: string;
+  if (isJsxPath(htmlPath)) {
+    const lowered = lowerJsxFile(htmlPath, {
+      siteRoot: siteRoot ?? dirname(htmlPath),
+      tailwind: jsxOpts?.tailwind,
+      componentName: jsxOpts?.componentName,
+    });
+    html = lowered.html;
+  } else {
+    html = readFileSync(htmlPath, "utf8");
+  }
+  return buildPageCacheFromHtml(html, !isJsxPath(htmlPath) && isXhtmlPath(htmlPath), boardId);
+}
+
 export function readPage(htmlPath: string, opts: ReadOpts): { page: any; messages: Messages } {
   const extraDirs = (opts.extraCss ?? []).map((p) => dirname(resolve(p)));
   const resolvedSiteRoot = opts.siteRoot ?? dirname(htmlPath);
   const site = new Site(resolvedSiteRoot, htmlPath, opts.fontsDir ?? null, opts.picsDir ?? null, opts.standIns ?? null, extraDirs);
   const cache = buildPageCache(htmlPath, opts.boardId, resolvedSiteRoot, { tailwind: opts.tailwind, componentName: opts.componentName });
+  return readPageWithCache(site, cache, opts);
+}
+
+/** Reads an in-memory HTML document directly through `h2f/reader` without writing a temp file. */
+export function readHtml(html: string, opts: ReadOpts): { page: any; messages: Messages } {
+  const extraDirs = (opts.extraCss ?? []).map((p) => dirname(resolve(p)));
+  const resolvedSiteRoot = opts.siteRoot ?? "/__h2f__";
+  const virtualPath = resolve(resolvedSiteRoot, "__inline__.html");
+  const site = new Site(resolvedSiteRoot, virtualPath, opts.fontsDir ?? null, opts.picsDir ?? null, opts.standIns ?? null, extraDirs);
+  const cache = buildPageCacheFromHtml(html, false, opts.boardId);
+  return readPageWithCache(site, cache, opts);
+}
+
+function readPageWithCache(site: Site, cache: PageCache, opts: ReadOpts): { page: any; messages: Messages } {
   site.setBaseHref(cache.baseHref);
   const base0 = readOnce(site, opts, {}, cache);
   const extraContainerBounds = opts.ranges !== false && base0.hasContainer ? containerWidthBounds(site, opts, base0.media, cache) : [];

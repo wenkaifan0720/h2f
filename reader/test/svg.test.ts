@@ -2,7 +2,7 @@ import { expect, test } from "bun:test";
 import { mkdtempSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
-import { readPage } from "../src/build.ts";
+import { readHtml, readPage } from "../src/build.ts";
 
 // expected: the resolver's svgMarkup run in Chrome 156 (headless shell 156.0.8078.4) on the same documents
 function svgOf(html: string): string {
@@ -81,5 +81,30 @@ test("SVG text keeps its glyphs and registers the inherited, tspan and fallback 
     expect(svg).toContain(">✍ A</tspan>");
   } finally {
     rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test("readHtml drops overridden root svg opacity attr and clears unused/transparent root fill=currentColor", () => {
+  const opHtml = '<!doctype html><html><body><svg opacity="0" style="opacity:1" width="60" height="60"><rect width="60" height="60" fill="red"/></svg></body></html>';
+  const { page: opPage } = readHtml(opHtml, { viewport: { width: 390, height: 844 }, ranges: false, states: false, scheme: "light" });
+  const findSvg = (n: any): any => (n.svg ? n : (n.children ?? []).map(findSvg).find(Boolean));
+  const opSvg = findSvg(opPage.root);
+  expect(opSvg.style.opacity).toBe("1");
+  expect(opSvg.svg).not.toContain('opacity="0"');
+
+  for (const body of [
+    '<div style="color:transparent"><svg fill="currentColor" width="50" height="50"><circle cx="25" cy="25" r="20" color="red"/></svg></div>',
+    '<div style="color:transparent"><svg fill="currentColor" width="50" height="50"><g color="teal"><circle cx="25" cy="25" r="20"/></g></svg></div>',
+  ]) {
+    const { page } = readHtml(`<!doctype html><html><body>${body}</body></html>`, {
+      viewport: { width: 390, height: 844 },
+      ranges: false,
+      states: false,
+      scheme: "light",
+    });
+    const node = findSvg(page.root);
+    expect(node.svg).toContain('fill="none"');
+    expect(node.svg).not.toContain("currentColor");
+    expect(node.svg).toMatch(/fill="rgb\(/);
   }
 });
