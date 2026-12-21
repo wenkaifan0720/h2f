@@ -7456,15 +7456,13 @@ extension _PureStates on Emitter {
           renames: s.renames,
           otherOn: s.otherOn,
         ),
-        Call c => Call(
-          c.name,
+        Call c => c.rebuild(
           pos: [for (final p in c.pos) rewriteRootStateToScope(p)],
           named: {for (final e in c.named.entries) e.key: rewriteRootStateToScope(e.value)},
-          ctorConst: c.ctorConst,
-        )..why = c.why,
+        ),
         MapX m => MapX(m.keys, [for (final i in m.items) rewriteRootStateToScope(i)]),
         TypedListX l => TypedListX(l.elementType, [for (final i in l.items) rewriteRootStateToScope(i)]),
-        ListX l => ListX([for (final i in l.items) rewriteRootStateToScope(i)]),
+        ListX l => ListX([for (final i in l.items) rewriteRootStateToScope(i)], flexOrder: l.flexOrder),
         Named nm => Named(nm.name, rewriteRootStateToScope(nm.inner)),
         Fn f => Fn(f.params, rewriteRootStateToScope(f.body)),
         Then t => Then(rewriteRootStateToScope(t.target), t.suffix),
@@ -8062,15 +8060,13 @@ extension _PureStates on Emitter {
       Sel s => Sel(s.attr, resolveKfColors(s.flag), resolveKfColors(s.on), resolveKfColors(s.off), renames: s.renames, otherOn: s.otherOn),
       Call c when c.name == '__kfColor' && c.pos.length == 2 =>
         Lit('(${(c.pos[0] as Lit).code}.evaluate(_controller) ?? ${renderVal(c.pos[1])})', k: false),
-      Call c => Call(
-        c.name,
+      Call c => c.rebuild(
         pos: [for (final p in c.pos) resolveKfColors(p)],
         named: {for (final e in c.named.entries) e.key: resolveKfColors(e.value)},
-        ctorConst: c.ctorConst,
-      )..why = c.why,
+      ),
       MapX m => MapX(m.keys, [for (final i in m.items) resolveKfColors(i)]),
       TypedListX l => TypedListX(l.elementType, [for (final i in l.items) resolveKfColors(i)]),
-      ListX l => ListX([for (final i in l.items) resolveKfColors(i)]),
+      ListX l => ListX([for (final i in l.items) resolveKfColors(i)], flexOrder: l.flexOrder),
       Named nm => Named(nm.name, resolveKfColors(nm.inner)),
       Then t => Then(resolveKfColors(t.target), t.suffix),
       Pick p => Pick([for (final (bp, v) in p.runs) (bp, resolveKfColors(v))], p.tokens),

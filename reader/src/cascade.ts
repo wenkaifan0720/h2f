@@ -11,7 +11,34 @@ import { type Element, attr, isElement, isText, ownLang, tagOf } from "./parse.t
 import { adapter } from "parse5-htmlparser2-tree-adapter";
 
 export type Origin = "ua" | "attr" | "author";
-export type Cand = { name: string; value: string; important: boolean; origin: Origin; order: number; at: string; unlisted?: boolean };
+export type Cand = {
+  name: string;
+  value: string;
+  important: boolean;
+  origin: Origin;
+  order: number;
+  at: string;
+  unlisted?: boolean;
+  group?: number;
+  ruleIdx?: number;
+  declIdx?: number;
+  allReset?: boolean;
+};
+
+function candGroup(c: { origin: Origin; order: number; group?: number }): number {
+  if (c.group !== undefined) return c.group;
+  return c.origin === "ua" ? 0 : Math.floor(c.order / 1e7);
+}
+
+function compareCandOrder(
+  a: { order: number; origin: Origin; group?: number; ruleIdx?: number; declIdx?: number },
+  b: { order: number; origin: Origin; group?: number; ruleIdx?: number; declIdx?: number },
+): number {
+  if (a.group !== undefined && b.group !== undefined) {
+    return a.group - b.group || (a.ruleIdx ?? 0) - (b.ruleIdx ?? 0) || (a.declIdx ?? 0) - (b.declIdx ?? 0);
+  }
+  return a.order - b.order;
+}
 
 export type ContainerCtx = { stack: QueryContainer[]; rootFontSize: number; vw: number; vh: number };
 
@@ -154,10 +181,10 @@ function matched(el: Element, rules: Rule[], pseudo: string | null, containerCtx
 /** Candidates in cascade order (the resolver's candsOf). */
 export function candsFor(el: Element, pseudo: string | null, ua: Sheets, author: Sheets, inline: Decl[], hints: Decl[], containerCtx?: ContainerCtx): Cand[] {
   const cands: Cand[] = [];
-  if (!pseudo) hints.forEach((d, j) => cands.push({ name: d.name, value: d.value, important: false, origin: "attr", order: -1e6 + j, at: d.at, ...(d.unlisted ? { unlisted: true } : {}) }));
+  if (!pseudo) hints.forEach((d, j) => cands.push({ name: d.name, value: d.value, important: false, origin: "attr", order: -1e6 + j, group: -1, ruleIdx: 0, declIdx: j, at: d.at, ...(d.unlisted ? { unlisted: true } : {}) }));
   const u = matched(el, ua.rules, pseudo);
   const a = matched(el, author.rules, pseudo, containerCtx);
-  u.forEach((m, i) => m.rule.decls.forEach((d, j) => cands.push({ ...d, origin: "ua", order: i * 1000 + j })));
+  u.forEach((m, i) => m.rule.decls.forEach((d, j) => cands.push({ ...d, origin: "ua", order: i * 1000 + j, group: 0, ruleIdx: i, declIdx: j })));
   const groups: number[] = [];
   for (const m of a) if (groups[groups.length - 1] !== m.rule.layer) groups.push(m.rule.layer);
   let g = -1, last: number | null = null;
@@ -166,10 +193,11 @@ export function candsFor(el: Element, pseudo: string | null, ua: Sheets, author:
     if (m.rule.layer !== last) { g++; last = m.rule.layer; }
     m.rule.decls.forEach((d, j) => {
       const group = d.important ? groups.length - 1 - g : g;
-      cands.push({ ...d, origin: "author", order: group * 1e7 + i * 1000 + j });
+      cands.push({ ...d, origin: "author", order: group * 1e7 + i * 1000 + j, group, ruleIdx: i, declIdx: j });
     });
   });
-  if (!pseudo) inline.forEach((d, j) => cands.push({ ...d, origin: "author", order: 1e9 + j }));
+  const inlineGroup = groups.length + 1;
+  if (!pseudo) inline.forEach((d, j) => cands.push({ ...d, origin: "author", order: 1e9 + j, group: inlineGroup, ruleIdx: u.length + a.length, declIdx: j }));
   return cands;
 }
 export { LAYER_NONE };
@@ -198,12 +226,16 @@ export function customProps(cands: Cand[], parent: Map<string, string> | null, f
     if (nm.charCodeAt(0) === 45 && nm.charCodeAt(1) === 45) { hasCustom = true; break; }
   }
   if (!hasCustom && parent !== null && !HAS_NON_INHERITING) return parent;
+  const byName = new Map<string, Cand[]>();
   const best = new Map<string, Cand>();
   if (hasCustom) {
     for (const c of cands) {
       if (c.name.charCodeAt(0) !== 45 || c.name.charCodeAt(1) !== 45) continue;
+      let list = byName.get(c.name);
+      if (!list) { list = []; byName.set(c.name, list); }
+      list.push(c);
       const p = best.get(c.name);
-      if (p && (rankOf(p) > rankOf(c) || (rankOf(p) === rankOf(c) && p.order > c.order))) continue;
+      if (p && (rankOf(p) > rankOf(c) || (rankOf(p) === rankOf(c) && compareCandOrder(p, c) > 0))) continue;
       best.set(c.name, c);
     }
   }
@@ -213,12 +245,31 @@ export function customProps(cands: Cand[], parent: Map<string, string> | null, f
   const initialOf = (r: Registered, n: string) => (r.initial === null ? null : typed(n, r.initial) ?? r.initial);
   for (const [n, r] of REGISTERED) if (!parent || !r.inherits) { const iv = initialOf(r, n); if (iv !== null) out.set(n, iv); else out.delete(n); }
   const raw = new Map<string, string>();
-  for (const [n, c] of best) {
+  for (const [n, c0] of best) {
+    let c: Cand | null = c0;
+    const list = byName.get(n)!;
+    for (let step = 0; c && step < 16; step++) {
+      const kw = c.value.trim().toLowerCase();
+      if (kw !== "revert" && kw !== "revert-layer") break;
+      if (c.origin === "ua") { c = null; break; }
+      const curRank = rankOf(c);
+      const curGroup = candGroup(c);
+      let next: Cand | null = null;
+      for (const e of list) {
+        if (e === c) continue;
+        const er = rankOf(e);
+        const ok = kw === "revert"
+          ? e.origin === "ua"
+          : er < curRank || (er === curRank && e.origin !== "ua" && candGroup(e) < curGroup);
+        if (ok && (!next || er > rankOf(next) || (er === rankOf(next) && compareCandOrder(e, next) > 0))) next = e;
+      }
+      c = next;
+    }
+    if (!c) continue;
     const kw = c.value.trim().toLowerCase();
     const reg = REGISTERED.get(n);
     if (kw === "inherit" || (kw === "unset" && (!reg || reg.inherits))) { const pv = parent?.get(n); if (pv !== undefined) out.set(n, pv); else out.delete(n); continue; }
     if (kw === "initial" || kw === "unset") { const iv = reg ? initialOf(reg, n) : null; if (iv !== null) out.set(n, iv); else out.delete(n); continue; }
-    if (kw === "revert" || kw === "revert-layer") continue;
     raw.set(n, c.value);
   }
   // substitute in an order that follows references (CSS Variables Level 1 §3: any cycle invalidates every
@@ -269,30 +320,65 @@ const UA_ENV = new Set([
 ]);
 
 const MAX_SUBST_LEN = 32_768;
+const MAX_SUBST_CALLS = 2_000;
 
 /** var() and env() substituted; null when one has no value and no usable fallback (invalid at computed-value time). */
-export function subst(value: string, get: (name: string) => string | null, depth = 0): string | null {
+export function subst(value: string, get: (name: string) => string | null, depth = 0, budget: { calls: number } = { calls: 0 }): string | null {
   if (value.length > MAX_SUBST_LEN) return null;
+  if (++budget.calls > MAX_SUBST_CALLS) return null;
   if (!/(?:var|env)\(/i.test(value) || depth > 20) return value;
   let out = "", i = 0;
   let invalid = false;
   const lower = value.toLowerCase();
   while (i < value.length) {
+    // Skip CSS string literals so `content: "var(--x)"` preserves literal text.
+    const ch = value[i];
+    if (ch === '"' || ch === "'") {
+      const start = i++;
+      while (i < value.length) {
+        if (value[i] === "\\") i += 2;
+        else if (value[i] === ch) { i++; break; }
+        else i++;
+      }
+      if (!invalid) out += value.slice(start, i);
+      continue;
+    }
     const atVar = lower.indexOf("var(", i);
     const atEnv = lower.indexOf("env(", i);
     const at = atVar < 0 ? atEnv : atEnv < 0 ? atVar : Math.min(atVar, atEnv);
     if (at < 0) { if (!invalid) out += value.slice(i); break; }
+    // Stop before any quote that precedes `at` so strings are skipped cleanly.
+    const qD = value.indexOf('"', i);
+    const qS = value.indexOf("'", i);
+    const nextQ = qD < 0 ? qS : qS < 0 ? qD : Math.min(qD, qS);
+    if (nextQ >= 0 && nextQ < at) {
+      if (!invalid) out += value.slice(i, nextQ);
+      i = nextQ;
+      continue;
+    }
     const isEnv = at === atEnv;
     if (at > 0 && /[\w-]/.test(value[at - 1]!)) { if (!invalid) out += value.slice(i, at + 4); i = at + 4; continue; }
     if (!invalid) out += value.slice(i, at);
     let d = 0, j = at + 3;
+    let q: string | null = null;
     for (; j < value.length; j++) {
-      if (value[j] === "(") d++;
-      else if (value[j] === ")") { d--; if (d === 0) break; }
+      const cj = value[j];
+      if (q) { if (cj === "\\") j++; else if (cj === q) q = null; continue; }
+      if (cj === '"' || cj === "'") q = cj;
+      else if (cj === "(") d++;
+      else if (cj === ")") { d--; if (d === 0) break; }
     }
     const inner = value.slice(at + 4, j);
     let comma = -1;
-    for (let k = 0, dd = 0; k < inner.length; k++) { const c = inner[k]; if (c === "(") dd++; else if (c === ")") dd--; else if (c === "," && dd === 0) { comma = k; break; } }
+    let q2: string | null = null;
+    for (let k = 0, dd = 0; k < inner.length; k++) {
+      const c = inner[k];
+      if (q2) { if (c === "\\") k++; else if (c === q2) q2 = null; continue; }
+      if (c === '"' || c === "'") q2 = c;
+      else if (c === "(") dd++;
+      else if (c === ")") dd--;
+      else if (c === "," && dd === 0) { comma = k; break; }
+    }
     const name = (comma < 0 ? inner : inner.slice(0, comma)).trim();
     const fallback = comma < 0 ? null : inner.slice(comma + 1).trim();
     let got = isEnv ? (UA_ENV.has(name) ? "0px" : null) : get(name);
@@ -303,7 +389,7 @@ export function subst(value: string, get: (name: string) => string | null, depth
         i = j + 1;
         continue;
       }
-      got = subst(fallback, get, depth + 1);
+      got = subst(fallback, get, depth + 1, budget);
       if (got === null) {
         invalid = true;
         i = j + 1;
@@ -317,7 +403,7 @@ export function subst(value: string, get: (name: string) => string | null, depth
     i = j + 1;
   }
   if (invalid || out.length > MAX_SUBST_LEN) return null;
-  return subst(out, get, depth + 1);
+  return subst(out, get, depth + 1, budget);
 }
 function resolveVars(value: string, customs: Map<string, string>): string {
   const r = subst(value, (n) => customs.get(n) ?? null);
@@ -419,23 +505,22 @@ function uaValue(v: string): string | null {
 }
 
 export type WinnerOut = { style: Record<string, string>; logicalStyle?: Record<string, string>; uaProperties?: string[]; vars: Record<string, string>; unresolved: string[]; cs: Style; readsNonInheritedParent?: boolean };
-type Best = { authoredName?: string; value: string; rank: number; order: number; origin: Origin; implicit: boolean; computed: boolean; src: string | null; unlisted?: boolean };
+type Best = { authoredName?: string; value: string; rank: number; order: number; group?: number; ruleIdx?: number; declIdx?: number; origin: Origin; implicit: boolean; computed: boolean; src: string | null; unlisted?: boolean };
 
 /** (CSS Cascade 5) revert and revert-layer, as Blink's StyleCascade resolves them: the cascaded value of an earlier
  *  origin or layer stands in. revert from the author origin (presentational hints included) goes back to the browser's
  *  declarations (the user origin is empty), normal or important; from the browser's own, nothing is left (unset).
  *  revert-layer goes back to the best declaration below the declaration's layer: a lower origin or importance tier, or
- *  an earlier layer of its own tier (FindRevertLayer); with none, unset. Candidate order holds the layer group above
- *  1e7 (presentational hints -1, the style attribute last). */
+ *  an earlier layer of its own tier (FindRevertLayer); with none, unset. */
 function rollBack(list: Best[], cur: Best): Best | null {
   const kw = cur.value.trim().toLowerCase();
   if (cur.origin === "ua") return null;
-  const groupOf = (e: Best) => (e.origin === "ua" ? 0 : Math.floor(e.order / 1e7));
+  const curGroup = candGroup(cur);
   let out: Best | null = null;
   for (const e of list) {
     if (e === cur) continue;
-    const ok = kw === "revert" ? e.origin === "ua" : e.rank < cur.rank || (e.rank === cur.rank && e.origin !== "ua" && groupOf(e) < groupOf(cur));
-    if (ok && (!out || e.rank > out.rank || (e.rank === out.rank && e.order > out.order))) out = e;
+    const ok = kw === "revert" ? e.origin === "ua" : e.rank < cur.rank || (e.rank === cur.rank && e.origin !== "ua" && candGroup(e) < curGroup);
+    if (ok && (!out || e.rank > out.rank || (e.rank === out.rank && compareCandOrder(e, out) > 0))) out = e;
   }
   return out;
 }
@@ -486,15 +571,21 @@ export function winners(
   // all: <keyword>: every candidate it beats is gone (direction, unicode-bidi and custom properties excepted)
   const allDecls = cands.filter((c) => c.name === "all");
   if (allDecls.length) {
-    const top = allDecls.reduce((a, b) => (rankOf(b) > rankOf(a) || (rankOf(b) === rankOf(a) && b.order > a.order) ? b : a));
+    const top = allDecls.reduce((a, b) => (rankOf(b) > rankOf(a) || (rankOf(b) === rankOf(a) && compareCandOrder(b, a) > 0) ? b : a));
     const kw = top.value.trim().toLowerCase();
     const r = rankOf(top);
+    const topGroup = candGroup(top);
     const reset = new Set<string>();
     cands = cands.filter((c) => {
       if (c === top || c.name.startsWith("--") || c.name === "direction" || c.name === "unicode-bidi") return c !== top;
-      const beaten = rankOf(c) < r || (rankOf(c) === r && c.order < top.order);
+      const cr = rankOf(c);
+      const beaten = cr < r || (cr === r && compareCandOrder(c, top) < 0);
       if (!beaten) return c.name !== "all";
-      if (/^revert/.test(kw)) return c.origin === "ua";
+      if (kw === "revert") return c.origin === "ua";
+      if (kw === "revert-layer") {
+        if (top.origin === "ua") return false;
+        return cr < r || (cr === r && c.origin !== "ua" && candGroup(c) < topGroup);
+      }
       if (c.name !== "all") {
         const implicitBorderImage = hasImplicitBorderImage(c);
         for (const [lh] of expand(c.name, "initial")) {
@@ -504,12 +595,23 @@ export function winners(
       }
       return false;
     });
-    if (/^(initial|inherit|unset)$/.test(kw)) for (const lh of reset) cands.push({ name: lh, value: kw, important: top.important, origin: top.origin, order: top.order, at: top.at });
+    if (/^(initial|inherit|unset)$/.test(kw)) {
+      // `all: initial` must also reset inherited properties that have no local candidate on this element.
+      const implicitResets = new Set<string>();
+      if (kw === "initial" && ctx.parent) {
+        for (const lh of INHERITED) {
+          if (lh === "direction" || lh === "unicode-bidi" || reset.has(lh)) continue;
+          implicitResets.add(lh);
+        }
+      }
+      for (const lh of reset) cands.push({ name: lh, value: kw, important: top.important, origin: top.origin, order: top.order, group: top.group, ruleIdx: top.ruleIdx, declIdx: top.declIdx, at: top.at });
+      for (const lh of implicitResets) cands.push({ name: lh, value: kw, important: top.important, origin: top.origin, order: top.order, group: top.group, ruleIdx: top.ruleIdx, declIdx: top.declIdx, at: top.at, allReset: true });
+    }
   }
   // writing-mode and direction first: the logical longhands map to physical ones by them
   const pre = (name: string, initial: string): string => {
     let best: Cand | null = null;
-    for (const c of cands) if (c.name === name && (!best || rankOf(c) > rankOf(best) || (rankOf(c) === rankOf(best) && c.order > best.order))) best = c;
+    for (const c of cands) if (c.name === name && (!best || rankOf(c) > rankOf(best) || (rankOf(c) === rankOf(best) && compareCandOrder(c, best) > 0))) best = c;
     const pv = ctx.parent ? ctx.parent.get(name) : initial;
     if (!best) return pv;
     const v = resolveVars(best.value, customs).trim().toLowerCase();
@@ -559,7 +661,7 @@ export function winners(
       if (uaBorderReset && lh0.startsWith("border-image-")) continue;
       const lh = physical(lh0, wm, rtl);
       const computed = opaque || (c.origin === "ua" && (UA_OPAQUE.test(v0) || v0 === ""));
-      if (!(shorthand && !computed && !invalidAtComputed && (RESET[lh] === v0 || (v0.length === 7 && v0.toLowerCase() === "initial")))) nonReset.set(lh, (nonReset.get(lh) || 0) + 1);
+      if (!c.allReset && !(shorthand && !computed && !invalidAtComputed && (RESET[lh] === v0 || (v0.length === 7 && v0.toLowerCase() === "initial")))) nonReset.set(lh, (nonReset.get(lh) || 0) + 1);
       const schemed = v0.includes("(") && /\blight-dark\(/i.test(v0);
       const matchesVal = (rv: string): boolean => {
         const vl = v0.trim().toLowerCase(), rvl = rv.trim().toLowerCase();
@@ -579,12 +681,12 @@ export function winners(
           }
         }
       }
-      const entry: Best = { authoredName: c.origin === "author" ? lh0 : lh, value: v0, rank, order: c.order, origin: c.origin, implicit: shorthand && !computed && !schemed && !invalidAtComputed, computed: computed || schemed, src: from, unlisted: !!c.unlisted };
+      const entry: Best = { authoredName: c.origin === "author" ? lh0 : lh, value: v0, rank, order: c.order, group: c.group, ruleIdx: c.ruleIdx, declIdx: c.declIdx, origin: c.origin, implicit: !!c.allReset || (shorthand && !computed && !schemed && !invalidAtComputed), computed: computed || schemed, src: from, unlisted: !!c.unlisted };
       let st = stack.get(lh);
       if (!st) stack.set(lh, (st = []));
       st.push(entry);
       const prev = best.get(lh);
-      if (prev && (prev.rank > rank || (prev.rank === rank && prev.order > c.order))) continue;
+      if (prev && (prev.rank > rank || (prev.rank === rank && compareCandOrder(prev, entry) > 0))) continue;
       best.set(lh, entry);
     }
   }
@@ -609,7 +711,7 @@ export function winners(
   const logicalStyle: Record<string, string> = {};
   const uaProperties: string[] = [];
   let readsNonInheritedParent = allDecls.length > 0;
-  const sorted = [...best.entries()].sort((a, b) => a[1].order - b[1].order);
+  const sorted = [...best.entries()].sort((a, b) => compareCandOrder(a[1], b[1]));
   for (const [lh, w] of sorted) {
     if (w.value === "" || w.unlisted) continue;
     const keyword = isKeyword(w.value);
@@ -670,7 +772,7 @@ const dimension = (v: string): string | null => {
 };
 // Resolve dir=auto from the first strong character. Nested direction
 // isolates and non-rendered script/style content do not determine the outer direction.
-function autoDirection(el: Element): string | null {
+export function autoDirection(el: Element): string | null {
   const first = (text: string) => {
     const strong = /[\p{L}\u200e\u200f]/u.exec(text)?.[0];
     if (!strong) return null;

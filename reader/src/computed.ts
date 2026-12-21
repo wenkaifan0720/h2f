@@ -654,7 +654,7 @@ export class Style {
     const toks = parts(tokenize(v));
     if (toks.length === 1) {
       const n = this.evalLen(toks[0]!, p, p);
-      if (n !== null && Number.isFinite(n)) return n;
+      if (n !== null && Number.isFinite(n)) return Math.max(0, n);
     }
     this.opts.note("font-size not computed here: " + v + " (the parent's size used)");
     return p;

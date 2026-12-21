@@ -128,20 +128,40 @@ export const ALLOWED_PURE_METHODS = new Set([
   "map",
   "filter",
   "flatMap",
+  "reduce",
+  "reduceRight",
+  "sort",
+  "toSorted",
+  "reverse",
+  "toReversed",
+  "fill",
+  "flat",
   "slice",
   "join",
   "includes",
   "concat",
   "find",
+  "findIndex",
+  "findLast",
+  "findLastIndex",
   "some",
   "every",
   "indexOf",
+  "lastIndexOf",
   "at",
+  "keys",
+  "values",
+  "entries",
   "trim",
+  "trimStart",
+  "trimEnd",
   "toUpperCase",
   "toLowerCase",
   "startsWith",
   "endsWith",
+  "substring",
+  "charAt",
+  "charCodeAt",
   "split",
   "replace",
   "replaceAll",
@@ -149,16 +169,101 @@ export const ALLOWED_PURE_METHODS = new Set([
   "padEnd",
   "repeat",
   "toFixed",
+  "toLocaleString",
   "toString",
+  "format",
 ]);
 
-export const ALLOWED_GLOBAL_FUNCTIONS = new Set(["Boolean", "String", "Number", "parseInt", "parseFloat"]);
+export const ALLOWED_GLOBAL_FUNCTIONS = new Set([
+  "Boolean",
+  "String",
+  "Number",
+  "Array",
+  "parseInt",
+  "parseFloat",
+  "isNaN",
+  "isFinite",
+]);
+
+export const ALLOWED_GLOBAL_VALUES = new Set(["undefined", "Infinity", "NaN"]);
 
 export const ALLOWED_NAMESPACE_METHODS: Record<string, Set<string>> = {
-  Math: new Set(["min", "max", "round", "floor", "ceil", "abs", "trunc"]),
-  Object: new Set(["keys", "values", "entries"]),
-  Array: new Set(["isArray"]),
+  Math: new Set([
+    "min",
+    "max",
+    "round",
+    "floor",
+    "ceil",
+    "abs",
+    "trunc",
+    "sin",
+    "cos",
+    "tan",
+    "asin",
+    "acos",
+    "atan",
+    "atan2",
+    "sqrt",
+    "cbrt",
+    "pow",
+    "log",
+    "log10",
+    "log2",
+    "exp",
+    "sign",
+    "hypot",
+  ]),
+  Object: new Set(["keys", "values", "entries", "fromEntries"]),
+  Array: new Set(["isArray", "from"]),
+  Number: new Set(["isFinite", "isNaN", "isInteger", "parseInt", "parseFloat"]),
+  Intl: new Set(["NumberFormat"]),
 };
+
+export const ALLOWED_NAMESPACE_CONSTANTS: Record<string, Record<string, number>> = {
+  Math: {
+    PI: Math.PI,
+    E: Math.E,
+    LN2: Math.LN2,
+    LN10: Math.LN10,
+    LOG2E: Math.LOG2E,
+    LOG10E: Math.LOG10E,
+    SQRT2: Math.SQRT2,
+    SQRT1_2: Math.SQRT1_2,
+  },
+  Number: {
+    MAX_SAFE_INTEGER: Number.MAX_SAFE_INTEGER,
+    MIN_SAFE_INTEGER: Number.MIN_SAFE_INTEGER,
+    EPSILON: Number.EPSILON,
+    POSITIVE_INFINITY: Number.POSITIVE_INFINITY,
+    NEGATIVE_INFINITY: Number.NEGATIVE_INFINITY,
+    NaN: Number.NaN,
+  },
+};
+
+const ALLOWED_UNARY_OPS = new Set(["!", "+", "-", "~", "typeof", "void"]);
+const ALLOWED_BINARY_OPS = new Set([
+  "+",
+  "-",
+  "*",
+  "/",
+  "%",
+  "**",
+  "===",
+  "!==",
+  "==",
+  "!=",
+  "<",
+  "<=",
+  ">",
+  ">=",
+  "in",
+  "|",
+  "&",
+  "^",
+  "<<",
+  ">>",
+  ">>>",
+]);
 
 const HOOK_RX = /^use[A-Z]/;
 const EVENT_PROP_RX = /^on[A-Z]/;
@@ -565,9 +670,12 @@ export function parseAndValidateJsx(source: string, filePath: string, opts?: Val
     }
   };
 
-  const validateBlockStmt = (stmt: any, inCallbackSlot: boolean): void => {
+  const validateBlockStmt = (stmt: any, inCallbackSlot: boolean, inSwitch = false): void => {
     switch (stmt.type) {
       case "EmptyStatement":
+        return;
+      case "BlockStatement":
+        for (const s of stmt.body ?? []) validateBlockStmt(s, inCallbackSlot, inSwitch);
         return;
       case "VariableDeclaration":
         if (stmt.kind !== "const") {
@@ -582,13 +690,25 @@ export function parseAndValidateJsx(source: string, filePath: string, opts?: Val
       case "ReturnStatement":
         if (stmt.argument) validateExpr(stmt.argument, inCallbackSlot);
         return;
+      case "BreakStatement":
+        if (inSwitch && !stmt.label) return;
+        fail(filePath, stmt, "FORBIDDEN_STATEMENT", `statement "${stmt.type}" is not allowed outside switch in Pure UI-JSX`);
       case "IfStatement":
         validateExpr(stmt.test, inCallbackSlot);
-        if (stmt.consequent.type === "BlockStatement") validatePureBody(stmt.consequent, inCallbackSlot);
-        else validateBlockStmt(stmt.consequent, inCallbackSlot);
+        if (stmt.consequent.type === "BlockStatement") {
+          for (const s of stmt.consequent.body ?? []) validateBlockStmt(s, inCallbackSlot, inSwitch);
+        } else validateBlockStmt(stmt.consequent, inCallbackSlot, inSwitch);
         if (stmt.alternate) {
-          if (stmt.alternate.type === "BlockStatement") validatePureBody(stmt.alternate, inCallbackSlot);
-          else validateBlockStmt(stmt.alternate, inCallbackSlot);
+          if (stmt.alternate.type === "BlockStatement") {
+            for (const s of stmt.alternate.body ?? []) validateBlockStmt(s, inCallbackSlot, inSwitch);
+          } else validateBlockStmt(stmt.alternate, inCallbackSlot, inSwitch);
+        }
+        return;
+      case "SwitchStatement":
+        validateExpr(stmt.discriminant, inCallbackSlot);
+        for (const c of stmt.cases ?? []) {
+          if (c.test) validateExpr(c.test, inCallbackSlot);
+          for (const s of c.consequent ?? []) validateBlockStmt(s, inCallbackSlot, true);
         }
         return;
       case "ExpressionStatement":
@@ -666,9 +786,18 @@ export function parseAndValidateJsx(source: string, filePath: string, opts?: Val
         if (expr.operator === "delete") {
           fail(filePath, expr, "FORBIDDEN_MUTATION", `"delete" operator is not allowed in Pure UI-JSX`);
         }
+        if (!ALLOWED_UNARY_OPS.has(expr.operator)) {
+          fail(filePath, expr, "FORBIDDEN_EXPRESSION", `unary operator "${expr.operator}" is not allowed in Pure UI-JSX`);
+        }
         validateExpr(expr.argument, inCallbackSlot);
         return;
       case "BinaryExpression":
+        if (!ALLOWED_BINARY_OPS.has(expr.operator)) {
+          fail(filePath, expr, "FORBIDDEN_EXPRESSION", `binary operator "${expr.operator}" is not allowed in Pure UI-JSX`);
+        }
+        validateExpr(expr.left, inCallbackSlot);
+        validateExpr(expr.right, inCallbackSlot);
+        return;
       case "LogicalExpression":
         validateExpr(expr.left, inCallbackSlot);
         validateExpr(expr.right, inCallbackSlot);
@@ -698,8 +827,17 @@ export function parseAndValidateJsx(source: string, filePath: string, opts?: Val
           if (callee.object?.type === "Identifier" && FORBIDDEN_GLOBALS.has(callee.object.name)) {
             fail(filePath, callee, "FORBIDDEN_GLOBAL", `calling "${callee.object.name}.*()" is forbidden in Pure UI-JSX`);
           }
-          if (!callee.computed && callee.property?.type === "Identifier") {
-            const method = callee.property.name;
+          const staticMethod =
+            !callee.computed && callee.property?.type === "Identifier"
+              ? callee.property.name
+              : callee.computed && callee.property?.type === "StringLiteral"
+                ? callee.property.value
+                : null;
+          if (staticMethod !== null) {
+            const method = staticMethod;
+            if (FORBIDDEN_MEMBERS.has(method)) {
+              fail(filePath, callee.property, "FORBIDDEN_PROTOTYPE_ACCESS", `calling ".${method}()" is forbidden in Pure UI-JSX`);
+            }
             if (HOOK_RX.test(method)) {
               fail(filePath, callee.property, "FORBIDDEN_HOOK", `React hook "${method}()" is not allowed in Pure UI-JSX`);
             }
@@ -714,6 +852,8 @@ export function parseAndValidateJsx(source: string, filePath: string, opts?: Val
                 fail(filePath, callee.property, "FORBIDDEN_CALL", `method ".${method}()" is not in the Pure UI-JSX allowlist`);
               }
             }
+          } else if (callee.computed && !inCallbackSlot) {
+            fail(filePath, callee.property, "FORBIDDEN_CALL", `dynamic computed method calls are not allowed in Pure UI-JSX`);
           }
           validateExpr(callee.object, inCallbackSlot);
           if (callee.computed) validateExpr(callee.property, inCallbackSlot);
@@ -786,6 +926,25 @@ export function parseAndValidateJsx(source: string, filePath: string, opts?: Val
           else fail(filePath, child, "FORBIDDEN_EXPRESSION", `unsupported JSX child node "${child.type}" in Pure UI-JSX`);
         }
         return;
+      case "NewExpression": {
+        const callee = expr.callee;
+        const isIntlNumberFormat =
+          callee?.type === "MemberExpression" &&
+          !callee.computed &&
+          callee.object?.type === "Identifier" &&
+          callee.object.name === "Intl" &&
+          callee.property?.type === "Identifier" &&
+          callee.property.name === "NumberFormat";
+        const isArrayCtor = callee?.type === "Identifier" && callee.name === "Array";
+        if (!isIntlNumberFormat && !isArrayCtor) {
+          fail(filePath, expr, "FORBIDDEN_EXPRESSION", `expression "NewExpression" is only allowed for Intl.NumberFormat and Array in Pure UI-JSX`);
+        }
+        for (const arg of expr.arguments ?? []) {
+          if (arg.type === "SpreadElement") validateExpr(arg.argument, inCallbackSlot);
+          else validateExpr(arg, inCallbackSlot);
+        }
+        return;
+      }
       case "TSAsExpression":
       case "TSSatisfiesExpression":
       case "TSNonNullExpression":

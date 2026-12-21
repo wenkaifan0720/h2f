@@ -294,6 +294,7 @@ class Emitter {
     this.options = const Options(),
     String? screenClass,
     String? fileName,
+    String? stylesFileName,
     Map<String, String>? svgs,
     Map<String, Node>? origin,
     ScreenVars? screenVars,
@@ -304,6 +305,7 @@ class Emitter {
     Set<String>? labelForIds,
   }) : screenClass = screenClass ?? screenClassOf(page.id),
        fileName = fileName ?? fileNameOf(page.id),
+       stylesFileName = stylesFileName ?? (fileName ?? fileNameOf(page.id)).replaceFirst(RegExp(r'\.dart$'), '_styles.dart'),
        _svgs = svgs ?? {},
        _originGiven = origin,
        _screenVarsGiven = screenVars,
@@ -330,6 +332,7 @@ class Emitter {
        options = ref.options,
        screenClass = ref.screenClass,
        fileName = ref.fileName,
+       stylesFileName = ref.stylesFileName,
        _svgs = ref._svgs,
        _originGiven = ref._origin,
        _screenVarsGiven = ref.screenVars,
@@ -490,6 +493,9 @@ class Emitter {
   final String screenClass;
   final String fileName;
 
+  /// The sibling stylesheet file name (`home_styles.dart`) when `options.splitStyles` is on.
+  final String stylesFileName;
+
   /// Path of the screen's entry library relative to `lib/src/` (`home.dart` or
   /// `home/home.dart` when [Options.splitSections] splits the screen).
   late String relativePath = fileName;
@@ -500,9 +506,6 @@ class Emitter {
   /// Modular `part` files emitted alongside [relativePath] (relative to
   /// `lib/src/` -> Dart source starting with `part of '<fileName>';`).
   final Map<String, String> partFiles = {};
-
-  /// The sibling stylesheet file name (`home_styles.dart`) when `options.splitStyles` is on.
-  String get stylesFileName => fileName.replaceFirst(RegExp(r'\.dart$'), '_styles.dart');
 
   /// The sibling stylesheet Dart source written by the last [render] call, or null.
   String? stylesSource;
@@ -2112,11 +2115,16 @@ class Emitter {
 
   Edges _padding(Node n) {
     final stripH = _hoistedHorizPadNodes.contains(n);
-    final x = <String, String>{
-      for (final s in const ['left', 'top', 'right', 'bottom'])
-        if ((!stripH || (s != 'left' && s != 'right')) && parseLen(n['padding-$s'])?.dart != null)
-          s: parseLen(n['padding-$s'])!.dart!,
-    };
+    final x = <String, String>{};
+    for (final s in const ['left', 'top', 'right', 'bottom']) {
+      if (stripH && (s == 'left' || s == 'right')) continue;
+      final raw = n['padding-$s'];
+      if (raw == null) continue;
+      final l = parseLen(_resolveCh(n, raw));
+      if (l != null && l.isFixed && l.viewport) {
+        x[s] = _nonNegLenX(l).render(false);
+      }
+    }
     return Edges(
       stripH ? 0 : math.max(0, _pxOf(n, 'padding-left')),
       math.max(0, _pxOf(n, 'padding-top')),
@@ -2368,7 +2376,7 @@ class Emitter {
     // box under it floors at zero (css-sizing-3 3.1; an sr-only link's 1px
     // with 16px of padding a side is 32px).
     if (_borderBox(n)) return l.isPx && l.px < f ? Len(f) : l;
-    if (l.dart case final d?) return Len.expr(l.px + f, f == 0 ? d : '$d + ${fmt(f)}');
+    if (l.dart case final d?) return Len.expr(l.px + f, f == 0 ? d : '$d + ${fmt(f)}', null, l.isNonNeg && f >= 0);
     return Len(l.px + f, l.share, l.vw, l.vh);
   }
 
@@ -2382,7 +2390,7 @@ class Emitter {
     final f = horizontal ? (_padding(n) + _border(n)).h : (_padding(n) + _border(n)).v;
     Len adjust(Len l) {
       if (_borderBox(n)) return l.isPx && l.px < f ? Len(f) : l;
-      if (l.dart case final d?) return Len.expr(l.px + f, f == 0 ? d : '($d + ${fmt(f)})', l.share);
+      if (l.dart case final d?) return Len.expr(l.px + f, f == 0 ? d : '($d + ${fmt(f)})', l.share, l.isNonNeg && f >= 0);
       return Len(l.px + f, l.share, l.vw, l.vh);
     }
 
@@ -3051,7 +3059,7 @@ class Emitter {
       out = _wrapOutsideMarker(n, outsideMarker, out, topOffset: bor.t + pad.t + markerTopOffset);
     }
     if (options.keys && n.id != null) {
-      if (out case final Call c when !c.named.containsKey('key')) {
+      if (out case final Call c when c is! Sel && !c.named.containsKey('key')) {
         out = c.withFirst('key', Call('Key', pos: [Lit(str(n.id!))]));
       } else {
         out = Call('KeyedSubtree', named: {'key': Call('Key', pos: [Lit(str(n.id!))]), 'child': out});
@@ -4891,6 +4899,17 @@ class Emitter {
       if (l.px != 0) fmt(l.px),
     ];
     return Lit(terms.join(' + ').replaceAll('+ -', '- '), k: false);
+  }
+
+  /// Like [_lenX], clamped to `>= 0` for non-negative CSS length domains
+  /// (widths, heights, min/max bounds, padding, gap, font-size, grid tracks)
+  /// so dynamic viewport expressions never violate Flutter's non-negative
+  /// constraint/spacing/fontSize assertions at smaller viewports.
+  X _nonNegLenX(Len l) {
+    if (!l.viewport) return nx(math.max(0.0, l.px));
+    if (l.isNonNeg) return _lenX(l);
+    final raw = _lenX(l).render(false);
+    return Lit('math.max<double>(0.0, $raw)', k: false);
   }
 
   /// Returns a `const` per-screen length token (`<Screen>Tokens.<field>`) when
@@ -7943,17 +7962,14 @@ class Emitter {
                 ctorConst: c.ctorConst,
               )..why = c.why;
             case Call c:
-              return Call(
-                c.name,
+              return c.rebuild(
                 pos: [for (final p in c.pos) rewriteMerged(p)],
                 named: {for (final e in c.named.entries) e.key: rewriteMerged(e.value)},
-                ctorConst: c.ctorConst,
-                hostCall: c.hostCall,
-              )..why = c.why;
+              );
             case MapX m:
               return MapX(m.keys, [for (final i in m.items) rewriteMerged(i)]);
             case ListX l:
-              return ListX([for (final i in l.items) rewriteMerged(i)]);
+              return ListX([for (final i in l.items) rewriteMerged(i)], flexOrder: l.flexOrder);
             case Named nm:
               return Named(nm.name, rewriteMerged(nm.inner));
             case Fn f:
@@ -8130,17 +8146,14 @@ class Emitter {
             hostCall: c.hostCall,
           )..why = c.why;
         case Call c:
-          return Call(
-            c.name,
+          return c.rebuild(
             pos: [for (final p in c.pos) walk(p, owner)],
             named: {for (final e in c.named.entries) e.key: walk(e.value, owner)},
-            ctorConst: c.ctorConst,
-            hostCall: c.hostCall,
-          )..why = c.why;
+          );
         case MapX m:
           return MapX(m.keys, [for (final i in m.items) walk(i, owner)]);
         case ListX l:
-          return ListX([for (final i in l.items) walk(i, owner)]);
+          return ListX([for (final i in l.items) walk(i, owner)], flexOrder: l.flexOrder);
         case Named nm:
           return Named(nm.name, walk(nm.inner, owner));
         case Fn f:
@@ -8409,17 +8422,14 @@ class Emitter {
             }
             return Call(c.name, pos: [...lead, base, MapX(keptK, keptV)], named: newNamed, ctorConst: false);
           case Call c:
-            return Call(
-              c.name,
+            return c.rebuild(
               pos: [for (final p in c.pos) pruneUnmounted(p)],
               named: {for (final e in c.named.entries) e.key: pruneUnmounted(e.value)},
-              ctorConst: c.ctorConst,
-              hostCall: c.hostCall,
-            )..why = c.why;
+            );
           case MapX m:
             return MapX(m.keys, [for (final i in m.items) pruneUnmounted(i)]);
           case ListX l:
-            return ListX([for (final i in l.items) pruneUnmounted(i)]);
+            return ListX([for (final i in l.items) pruneUnmounted(i)], flexOrder: l.flexOrder);
           case Named nm:
             return Named(nm.name, pruneUnmounted(nm.inner));
           case Fn f:
@@ -8677,17 +8687,15 @@ class Emitter {
             }
             return Call('context.state', pos: [base, MapX(keptK, keptV)], named: newNamed, ctorConst: false);
           case Call c:
-            final rebuilt = Call(
-              c.name,
+            final rebuilt = c.rebuild(
               pos: [for (final p in c.pos) pruneOwnScope(p, producible, activeToggle: activeToggle)],
               named: {
                 for (final e in c.named.entries)
                   e.key: pruneOwnScope(e.value, producible, activeToggle: activeToggle),
               },
-              ctorConst: c.ctorConst,
-              hostCall: c.hostCall,
-            )..why = c.why;
-            if (rebuilt.name == 'MouseRegion' &&
+            );
+            if (rebuilt is! Sel &&
+                rebuilt.name == 'MouseRegion' &&
                 rebuilt.pos.isEmpty &&
                 rebuilt.named.length == 3 &&
                 rebuilt.named['cursor'] is Lit &&
@@ -8701,7 +8709,7 @@ class Emitter {
           case MapX m:
             return MapX(m.keys, [for (final i in m.items) pruneOwnScope(i, producible, activeToggle: activeToggle)]);
           case ListX l:
-            return ListX([for (final i in l.items) pruneOwnScope(i, producible, activeToggle: activeToggle)]);
+            return ListX([for (final i in l.items) pruneOwnScope(i, producible, activeToggle: activeToggle)], flexOrder: l.flexOrder);
           case Named nm:
             return Named(nm.name, pruneOwnScope(nm.inner, producible, activeToggle: activeToggle));
           case Fn f:
@@ -8935,17 +8943,14 @@ class Emitter {
             named['child'] = child;
             return Call('StateOwner', named: named, ctorConst: c.ctorConst);
           case Call c:
-            return Call(
-              c.name,
+            return c.rebuild(
               pos: [for (final p in c.pos) cleanLocalOwners(p)],
               named: {for (final e in c.named.entries) e.key: cleanLocalOwners(e.value)},
-              ctorConst: c.ctorConst,
-              hostCall: c.hostCall,
-            )..why = c.why;
+            );
           case MapX m:
             return MapX(m.keys, [for (final i in m.items) cleanLocalOwners(i)]);
           case ListX l:
-            return ListX([for (final i in l.items) cleanLocalOwners(i)]);
+            return ListX([for (final i in l.items) cleanLocalOwners(i)], flexOrder: l.flexOrder);
           case Named nm:
             return Named(nm.name, cleanLocalOwners(nm.inner));
           case Fn f:

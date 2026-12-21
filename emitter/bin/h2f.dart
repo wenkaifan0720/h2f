@@ -4,6 +4,7 @@
 /// `page.json` outputs into an importable Flutter package in `<dir>`.
 library;
 
+import 'dart:async';
 import 'dart:convert';
 import 'dart:io';
 import 'dart:isolate';
@@ -11,6 +12,36 @@ import 'dart:isolate';
 import 'package:h2f/h2f.dart';
 
 const _version = '0.1.0';
+const _defaultReaderTimeoutSeconds = 120;
+
+Duration _readerTimeout() {
+  final raw = Platform.environment['H2F_TIMEOUT_SECONDS'];
+  final parsed = raw == null ? null : int.tryParse(raw.trim());
+  return Duration(seconds: (parsed != null && parsed > 0) ? parsed : _defaultReaderTimeoutSeconds);
+}
+
+Future<({int exitCode, String stdout, String stderr, bool timedOut})> _runProcessWithTimeout(
+  String executable,
+  List<String> args,
+  Duration timeout,
+) async {
+  final proc = await Process.start(executable, args);
+  final outFuture = proc.stdout.transform(utf8.decoder).join();
+  final errFuture = proc.stderr.transform(utf8.decoder).join();
+  try {
+    final code = await proc.exitCode.timeout(timeout);
+    final results = await Future.wait([outFuture, errFuture]);
+    return (exitCode: code, stdout: results[0], stderr: results[1], timedOut: false);
+  } on TimeoutException {
+    proc.kill(ProcessSignal.sigkill);
+    await proc.exitCode.catchError((_) => -9);
+    final results = await Future.wait([
+      outFuture.catchError((_) => ''),
+      errFuture.catchError((_) => ''),
+    ]);
+    return (exitCode: 124, stdout: results[0], stderr: results[1], timedOut: true);
+  }
+}
 
 String get _flutter {
   final env = Platform.environment['H2F_FLUTTER'];
@@ -634,19 +665,24 @@ Future<({List<_InputJob> jobs, List<String> extraCss})?> _discoverInputs(
           return null;
         }
         final command = _command(reader);
-        final r = await Process.run(command.first, [
+        final timeout = _readerTimeout();
+        final r = await _runProcessWithTimeout(command.first, [
           ...command.skip(1),
           '--jsx-roots',
           '--site-root',
           confineRoot,
           ...jsxFound,
-        ]);
+        ], timeout);
+        if (r.timedOut) {
+          stderr.writeln('$input: JSX root discovery timed out after ${timeout.inSeconds}s');
+          return null;
+        }
         if (r.exitCode != 0) {
           stderr.write(r.stderr);
           return null;
         }
         try {
-          final parsed = jsonDecode(r.stdout as String) as Map<String, dynamic>;
+          final parsed = jsonDecode(r.stdout) as Map<String, dynamic>;
           for (final h in (parsed['helpers'] as List<dynamic>? ?? const [])) {
             importedHelpers.add(_canonicalPath(h as String));
           }
@@ -846,7 +882,8 @@ Future<int> _resolveHtmlJobs(
     ].join());
   final dir = '${tmp.path}/read';
   final command = _command(reader);
-  final r = await Process.run(command.first, [
+  final timeout = _readerTimeout();
+  final r = await _runProcessWithTimeout(command.first, [
     ...command.skip(1),
     '--pages',
     rawList.path,
@@ -860,8 +897,12 @@ Future<int> _resolveHtmlJobs(
     if (!tailwind) '--no-tailwind',
     if (fontsDir != null) ...['--fonts-dir', fontsDir],
     for (final css in extraCss) ...['--extra-css', css],
-  ]);
+  ], timeout);
   stderr.write(r.stderr);
+  if (r.timedOut) {
+    stderr.writeln('${htmlJobs.first.path}: reader timed out after ${timeout.inSeconds}s');
+    return 124;
+  }
   var missing = false, messages = 0;
   for (final j in htmlJobs) {
     final json = '$dir/${j.id}/page.json';

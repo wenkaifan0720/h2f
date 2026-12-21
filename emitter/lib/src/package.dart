@@ -262,7 +262,23 @@ String packageNameOf(String dir) {
   return _reserved.contains(s) ? '${s}_screens' : s;
 }
 
-const _reserved = {'flutter', 'css_box', 'flutter_svg', 'test', 'h2f', 'dart', 'main'};
+const _reserved = {
+  'flutter',
+  'flutter_test',
+  'flutter_lints',
+  'flutter_localizations',
+  'css_box',
+  'flutter_svg',
+  'test',
+  'h2f',
+  'dart',
+  'main',
+  'meta',
+  'collection',
+  'vector_math',
+  'characters',
+  'material_color_utilities',
+};
 
 final _validPackageName = RegExp(r'^[a-z][a-z0-9_]*$');
 

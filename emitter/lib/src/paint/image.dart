@@ -1706,8 +1706,14 @@ extension _SvgSpritesAndTextPath on Emitter {
       caseSensitive: false,
     );
 
+    const maxUseExpansions = 2000;
+    const maxExpandedChars = 2 * 1024 * 1024;
+    var useExpansions = 0;
+    var expandedChars = 0;
+    var hitUseLimit = false;
+
     String expandScope(String body, double? scopeVpW, double? scopeVpH, int depth, Set<String> activeIds) {
-      if (depth > 8 || (!body.contains('<use') && !body.contains('<USE'))) return body;
+      if (depth > 8 || hitUseLimit || (!body.contains('<use') && !body.contains('<USE'))) return body;
       final vpStack = <(double?, double?)>[(scopeVpW, scopeVpH)];
       var defsDepth = 0;
       var symbolDepth = 0;
@@ -1788,6 +1794,13 @@ extension _SvgSpritesAndTextPath on Emitter {
           buf.write(tok);
           continue;
         }
+        if (++useExpansions > maxUseExpansions || expandedChars + target.full.length > maxExpandedChars) {
+          hitUseLimit = true;
+          stats.gap('svg <use> expansion limit');
+          buf.write(tok);
+          continue;
+        }
+        expandedChars += target.full.length;
         if (target.tag == 'svg' && target.insideDefs && localSymbols.containsKey(id)) {
           inlinedSvgTargets.putIfAbsent(id, () => target.full);
         }

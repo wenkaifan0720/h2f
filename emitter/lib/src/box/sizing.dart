@@ -259,8 +259,8 @@ extension _Sizing on Emitter {
       final minW = _bb(n, 'min-width', horizontal: true), maxW = _bb(n, 'max-width', horizontal: true);
       final minH = _hoistedTableCellHeight.contains(n) ? null : _bb(n, 'min-height', horizontal: false);
       final maxH = _bb(n, 'max-height', horizontal: false);
-      X? floor(Len? l) => l != null && l.isFixed && (l.px > 0 || l.viewport) ? _lenX(l) : null;
-      X? ceil(Len? l) => l != null && l.isFixed ? _lenX(l) : null;
+      X? floor(Len? l) => l != null && l.isFixed && (l.px > 0 || l.viewport) ? _nonNegLenX(l) : null;
+      X? ceil(Len? l) => l != null && l.isFixed ? _nonNegLenX(l) : null;
       final cons = <String, X?>{
         'minWidth': floor(minW),
         'maxWidth': ceil(maxW),
@@ -271,14 +271,26 @@ extension _Sizing on Emitter {
       // 10.4, 10.7), and no border box is smaller than its padding and border
       // (css-sizing-3 3.1, `box-sizing`). Flutter asserts on the first and
       // squeezes the padding on the second.
-      X? atLeast(Len? hi, Len? lo, double frame) {
-        if (hi == null || !hi.isPx) return null;
-        var v = math.max(hi.px, frame);
-        if (lo != null && lo.isPx) v = math.max(v, lo.px);
-        return v == hi.px ? null : nx(v);
+      X? atLeast(Len? hi, Len? lo, double frame, X? curHi, X? curLo) {
+        if (hi == null || !hi.isFixed || curHi == null) return null;
+        if (hi.isPx && (lo == null || lo.isPx)) {
+          var v = math.max(math.max(0.0, hi.px), frame);
+          if (lo != null && lo.isPx) v = math.max(v, math.max(0.0, lo.px));
+          return v == math.max(0.0, hi.px) ? null : nx(v);
+        }
+        // Dynamic viewport min/max: ensure maxWidth >= max(minWidth, frame, 0) at every viewport.
+        var res = curHi;
+        if (frame > 0) {
+          res = Lit('math.max<double>(${res.render(false)}, ${fmt(frame)})', k: false);
+        }
+        if (curLo != null) {
+          res = Lit('math.max<double>(${res.render(false)}, ${curLo.render(false)})', k: false);
+        }
+        return identical(res, curHi) ? null : res;
       }
 
-      final fixW = atLeast(maxW, minW, inset.h), fixH = atLeast(maxH, minH, inset.v);
+      final fixW = atLeast(maxW, minW, inset.h, cons['maxWidth'], cons['minWidth']);
+      final fixH = atLeast(maxH, minH, inset.v, cons['maxHeight'], cons['minHeight']);
       if (fixW != null) cons['maxWidth'] = fixW;
       if (fixH != null) cons['maxHeight'] = fixH;
       // An auto width with a ratio is bounded by the height's bounds carried
@@ -292,7 +304,7 @@ extension _Sizing on Emitter {
         if (hi != null && cons['maxWidth'] == null && hi >= curLo) cons['maxWidth'] = nx(hi);
       }
       final sw = w != null && w.isFixed
-          ? _lenX(w)
+          ? _nonNegLenX(w)
           : naturalBox
           ? null
           : ((replaced || ratioWidth) && wAuto && natW != null
@@ -320,7 +332,7 @@ extension _Sizing on Emitter {
         }
       }
       final sh = h != null && h.isFixed
-          ? _lenX(h)
+          ? _nonNegLenX(h)
           : resolvedShareH != null
           ? nx(resolvedShareH)
           : (replaced && hAuto && natH != null && !naturalBox ? nx(natH) : null);

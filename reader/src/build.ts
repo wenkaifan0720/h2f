@@ -2025,13 +2025,14 @@ function readOnce(site: Site, opts: ReadOpts, x: OnceOpts = {}, cache?: PageCach
     const elId = attr(e, "id");
     return !!elId && (fragmentTargets.size === 0 || fragmentTargets.has(elId));
   };
-  type Owner = { id: string; states: string[]; base: { checked: boolean | null; disabled: boolean | null; placeholderShown: boolean | null; open: boolean | null; modal: boolean | null; popoverOpen: boolean | null; indeterminate: boolean | null } };
+  type Owner = { id: string; states: string[]; pairs?: [string, string][]; base: { checked: boolean | null; disabled: boolean | null; placeholderShown: boolean | null; open: boolean | null; modal: boolean | null; popoverOpen: boolean | null; indeterminate: boolean | null } };
   // (the resolver's partsOf) each owner's state rules: "id|state" -> the author selectors whose state there is that
   // owner's; fwParts: those with a :focus-within (a forced :focus can start them reaching)
   let stateParts: Map<string, Set<Compiled>> | null = null;
   let fwParts = new Set<Compiled>();
   const plan = (declared: Set<string>): Owner[] => {
     const owners = new Map<Element, Set<string>>();
+    const ownerPairs = new Map<Element, Set<string>>();
     stateParts = new Map();
     fwParts = new Set();
     const focusableSet = new Set<Element>();
@@ -2070,6 +2071,7 @@ function readOnce(site: Site, opts: ReadOpts, x: OnceOpts = {}, cache?: PageCach
       if (a.occ!.some((o) => o.state.toLowerCase() === "focus-within")) fwParts.add(s);
       const rel = compileOne(a.relaxed!);
       const subj = rel ? allEls.filter((e) => rel.test(e)) : [];
+      const perElInSel = new Map<Element, Set<string>>();
       for (const o of a.occ!) {
         const st = o.state.toLowerCase() === "enabled" ? "disabled" : o.state.toLowerCase();
         let hosts: Element[];
@@ -2123,7 +2125,24 @@ function readOnce(site: Site, opts: ReadOpts, x: OnceOpts = {}, cache?: PageCach
           if (st === "target" && !targetHostSet.has(h)) continue;
           if (st === "target-within" && !(targetHostSet.has(h) || hasTargetDesc.has(h))) continue;
           const k = openKind(h, st);
-          if (k) add(h, k, s);
+          if (k) {
+            add(h, k, s);
+            let elSts = perElInSel.get(h);
+            if (!elSts) { elSts = new Set(); perElInSel.set(h, elSts); }
+            elSts.add(k);
+          }
+        }
+      }
+      for (const [h, elSts] of perElInSel) {
+        if (elSts.size < 2) continue;
+        const ordered = ORDER.filter((st) => elSts.has(st));
+        if (ordered.length < 2) continue;
+        let ps = ownerPairs.get(h);
+        if (!ps) { ps = new Set(); ownerPairs.set(h, ps); }
+        for (let i = 0; i < ordered.length; i++) {
+          for (let j = i + 1; j < ordered.length; j++) {
+            ps.add(ordered[i]! + "|" + ordered[j]!);
+          }
         }
       }
     }
@@ -2136,19 +2155,24 @@ function readOnce(site: Site, opts: ReadOpts, x: OnceOpts = {}, cache?: PageCach
       if (tagOf(e) === "dialog") add(e, attr(e, "open") !== null ? "open" : "modal");
       if (POPOVER(e)) add(e, "popover-open");
     }
-    return [...owners].map(([e, set]) => ({
-      id: ids.get(e)!,
-      states: ORDER.filter((s) => set.has(s)),
-      base: {
-        checked: CHECKABLE(e) ? CHECKED_SEL.test(e) : null,
-        disabled: DISABLEABLE(e) ? DISABLED_SEL.test(e) : null,
-        placeholderShown: HAS_PLACEHOLDER(e) ? PLACEHOLDER_SEL.test(e) : null,
-        open: tagOf(e) === "details" || tagOf(e) === "dialog" ? attr(e, "open") !== null : null,
-        modal: tagOf(e) === "dialog" ? false : null,
-        popoverOpen: POPOVER(e) ? false : null,
-        indeterminate: CHECKBOX(e) ? false : null,
-      },
-    }));
+    return [...owners].map(([e, set]) => {
+      const ps = ownerPairs.get(e);
+      const pairs = ps ? [...ps].map((p) => p.split("|") as [string, string]) : undefined;
+      return {
+        id: ids.get(e)!,
+        states: ORDER.filter((s) => set.has(s)),
+        ...(pairs?.length ? { pairs } : {}),
+        base: {
+          checked: CHECKABLE(e) ? CHECKED_SEL.test(e) : null,
+          disabled: DISABLEABLE(e) ? DISABLED_SEL.test(e) : null,
+          placeholderShown: HAS_PLACEHOLDER(e) ? PLACEHOLDER_SEL.test(e) : null,
+          open: tagOf(e) === "details" || tagOf(e) === "dialog" ? attr(e, "open") !== null : null,
+          modal: tagOf(e) === "dialog" ? false : null,
+          popoverOpen: POPOVER(e) ? false : null,
+          indeterminate: CHECKBOX(e) ? false : null,
+        },
+      };
+    });
   };
   const contains = (a: Element, d: Element) => { for (let p: Element | null = d; p; p = parentElement(p)) if (p === a) return true; return false; };
   /** A condition's force: owners and their state tokens (e7:not(:checked) ...), as the resolver applies them. */
@@ -2594,12 +2618,18 @@ function pageStates(site: Site, opts: ReadOpts, base: Once, index: Map<string, a
     }
   }
   const owns = new Map(owners.map((o: any) => [o.id, new Set<string>(o.states)]));
-  // 2. one owner, the states that come together
+  // 2. one owner, the states that come together (built-in pairs + compound same-owner pairs like :checked:hover)
   for (const o of owners) {
-    for (const pair of [["hover", "active"], ["focus", "focus-visible"]]) {
+    const pairList: [string, string][] = [["hover", "active"], ["focus", "focus-visible"], ...(o.pairs ?? [])];
+    const seenPair = new Set<string>();
+    for (const pair of pairList) {
       if (!pair.every((s) => owns.get(o.id)!.has(s))) continue;
-      const os = [{ id: o.id, states: pair }];
-      combine({ key: condKey(os, false), owners: os, dark: false }, pair.map((s) => `${o.id}:${s}`));
+      const toks = pair.map((s) => tokenOf(o, s));
+      const os = [{ id: o.id, states: toks }];
+      const key = condKey(os, false);
+      if (seenPair.has(key) || conds.has(key)) continue;
+      seenPair.add(key);
+      combine({ key, owners: os, dark: false }, toks.map((t) => `${o.id}:${t}`));
     }
   }
   // 3. nested owners: a pointer hovers (presses) the owner and its ancestors
@@ -2653,7 +2683,9 @@ function pageStates(site: Site, opts: ReadOpts, base: Once, index: Map<string, a
       const ownsR = new Map(planR.map((o: any) => [o.id, new Set<string>(o.states)]));
       for (const o of planR) for (const s of o.states) want([{ id: o.id, states: [tokenOf(o, s)] }]);
       for (const o of planR) {
-        for (const pair of [["hover", "active"], ["focus", "focus-visible"]]) if (pair.every((s) => ownsR.get(o.id)!.has(s))) want([{ id: o.id, states: pair }]);
+        for (const pair of [["hover", "active"], ["focus", "focus-visible"], ...(o.pairs ?? [])]) {
+          if (pair.every((s) => ownsR.get(o.id)!.has(s))) want([{ id: o.id, states: pair.map((s) => tokenOf(o, s)) }]);
+        }
         for (const press of [false, true]) {
           const st2 = press ? ["hover", "active"] : ["hover"];
           if (!ownsR.get(o.id)!.has(press ? "active" : "hover")) continue;

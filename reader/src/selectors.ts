@@ -6,7 +6,7 @@ import { compile } from "css-select";
 import * as DomUtils from "domutils";
 import { isTag } from "domhandler";
 import type { Element } from "./parse.ts";
-import { attr, elementChildren, isElement, ownLang, parentElement, tagOf } from "./parse.ts";
+import { type Element, attr, elementChildren, isElement, isText, ownLang, parentElement, tagOf } from "./parse.ts";
 
 /** The pseudo-elements page.json keeps (FORMAT: ::before, ::after, ::marker, ::placeholder, ::backdrop). */
 export const KEPT_PSEUDO = new Set(["before", "after", "marker", "placeholder", "backdrop"]);
@@ -95,6 +95,7 @@ const DOM_PSEUDOS: Record<string, ((el: Element, arg?: string | null) => boolean
   "dir": (el, arg) => (String(arg ?? "").trim().toLowerCase() === "rtl") === dirRtl(el),
   "state": () => false,
   "host": () => false,
+  "-h2f-never": () => false,
   "-internal-shadow-host-has-appearance": () => false,
 };
 /** (HTML 4.10.18.5, Selectors 4 :disabled) a button, input, select, textarea or fieldset with the disabled attribute, or
@@ -154,8 +155,28 @@ export function langOf(el: Element): string | null {
   for (let e: Element | null = el; e; e = parentElement(e)) { const l = ownLang(e); if (l !== null) return l.toLowerCase(); }
   return null;
 }
+function firstStrongDir(el: Element): "rtl" | "ltr" | null {
+  const first = (text: string): "rtl" | "ltr" | null => {
+    const strong = /[\p{L}\u200e\u200f]/u.exec(text)?.[0];
+    if (!strong) return null;
+    return /[\u0590-\u08ff\u200f\ufb1d-\ufdff\ufe70-\ufeff\u{10800}-\u{10fff}\u{1e800}-\u{1efff}]/u.test(strong) ? "rtl" : "ltr";
+  };
+  if (tagOf(el) === "input") return first(attr(el, "value") ?? "");
+  for (const child of el.children) {
+    if (isElement(child) && (attr(child, "dir") !== null || /^(bdi|script|style|textarea)$/.test(tagOf(child)))) continue;
+    const dir = isText(child) ? first(child.data) : isElement(child) ? firstStrongDir(child) : null;
+    if (dir) return dir;
+  }
+  return null;
+}
+
 export function dirRtl(el: Element): boolean {
-  for (let e: Element | null = el; e; e = parentElement(e)) { const d = attr(e, "dir"); if (d !== null && /^(rtl|ltr)$/i.test(d)) return d.toLowerCase() === "rtl"; }
+  for (let e: Element | null = el; e; e = parentElement(e)) {
+    const d = attr(e, "dir")?.trim().toLowerCase();
+    if (d === "rtl") return true;
+    if (d === "ltr") return false;
+    if (d === "auto") return firstStrongDir(e) === "rtl";
+  }
   return false;
 }
 
@@ -175,13 +196,47 @@ function specOf(sel: Selector[]): number {
   return a * 1e6 + b * 1e3 + c;
 }
 
-/** Rewrites a parsed selector for css-select; throws with the reason when it can't be matched here. */
+/** Whether every pseudo-class/element in a rewritten branch is supported. */
+function branchSupported(sel: Selector[]): boolean {
+  for (const t of sel) {
+    if (t.type === "pseudo-element") return false;
+    if (t.type !== "pseudo") continue;
+    if (Array.isArray(t.data)) {
+      if (t.name === "is" || t.name === "where") continue;
+      if (!t.data.every(branchSupported)) return false;
+      continue;
+    }
+    if (BUILTIN.has(t.name) && !DOM_PSEUDOS[t.name]) continue;
+    if (!pseudoFor(t.name, t.data !== null && t.data !== undefined)) return false;
+  }
+  return true;
+}
+
+/** Rewrites a parsed selector for css-select; drops unsupported branches inside forgiving :is()/:where(). */
 function rewrite(sel: Selector[], names: Set<string>): Selector[] {
   return sel.map((t) => {
     if (t.type === "pseudo") {
-      if (t.name === "-webkit-any") {
-        const data = typeof t.data === "string" ? cssWhatParse(t.data) : (t.data as Selector[][]);
-        return { ...t, name: "is", data: data.map((s) => rewrite(s, names)) } as Selector;
+      if (t.name === "-webkit-any" || t.name === "is" || t.name === "where") {
+        const rawList = typeof t.data === "string" ? cssWhatParse(t.data) : (t.data as Selector[][]);
+        const targetName = t.name === "-webkit-any" ? "is" : t.name;
+        const kept: Selector[][] = [];
+        for (const branch of rawList) {
+          try {
+            const subNames = new Set<string>();
+            const rwBranch = rewrite(branch, subNames);
+            if (branchSupported(rwBranch)) {
+              kept.push(rwBranch);
+              for (const n of subNames) names.add(n);
+            }
+          } catch {
+            // Forgiving selector list: ignore unparseable/unsupported branch.
+          }
+        }
+        if (kept.length === 0) {
+          names.add("-h2f-never");
+          return { type: "pseudo", name: "-h2f-never", data: null } as unknown as Selector;
+        }
+        return { ...t, name: targetName, data: kept } as Selector;
       }
       if (Array.isArray(t.data)) return { ...t, data: t.data.map((s) => rewrite(s, names)) } as Selector;
       // css-select's alias for :checked wins over a pseudo function of that name: a state probe forces checkedness, so
@@ -318,10 +373,11 @@ export function compileList(text: string, ns: string | null = null): CompileResu
     }
     if (sel.some((t) => t.type === "pseudo-element")) { out.dropped.push({ text: one, why: "pseudo-element inside a selector" }); continue; }
     if (pseudo && !KEPT_PSEUDO.has(pseudo) && !pseudo.startsWith("part:")) { out.dropped.push({ text: one, why: "::" + pseudo + " is not a part page.json keeps" }); continue; }
-    const spec = specOf(sel0);
     const names = new Set<string>();
     let rw: Selector[];
     try { rw = rewrite(sel, names); } catch (e) { out.dropped.push({ text: one, why: "selector not parsed: " + (e as Error).message }); continue; }
+    // Compute specificity after forgiving :is()/:where() filtering so dropped branches do not inflate specificity.
+    const spec = specOf(pseudo ? [...rw, { type: "pseudo-element", name: pseudo } as unknown as Selector] : rw);
     if (ns) rw = withNamespace(rw, NS_KEY[ns] ?? ns);
     const pseudos: Record<string, any> = {};
     let unknown: string | null = null;

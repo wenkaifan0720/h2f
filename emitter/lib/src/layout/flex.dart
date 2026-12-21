@@ -42,13 +42,16 @@ extension _Flex on Emitter {
 
   double _gap(String? v) {
     final length = parseLen(v);
-    return px(v) ?? (length?.share == null ? 0 : length!.px);
+    final raw = px(v) ?? (length?.share == null ? 0.0 : length!.px);
+    return math.max(0.0, raw);
   }
 
   X? _gapX(String? v) {
     final length = parseLen(v);
     if (length == null || length.keyword != null || length.share != null) return null;
-    return length.viewport ? _lenX(length) : (length.px == 0 ? null : nx(length.px));
+    if (length.viewport) return _nonNegLenX(length);
+    final clamped = math.max(0.0, length.px);
+    return clamped == 0 ? null : nx(clamped);
   }
 
   X _flex(Node n, Ctx inner) {
@@ -493,7 +496,7 @@ extension _Flex on Emitter {
       final sumPx = basis.px + pad;
       if (basisShare == null || sumPx != 0 || basis.viewport || basis.dart != null) {
         basisLen = basis.dart != null
-            ? Len.expr(sumPx, pad == 0 ? basis.dart! : '(${basis.dart}) + ${nx(pad).render(false)}')
+            ? Len.expr(sumPx, pad == 0 ? basis.dart! : '(${basis.dart}) + ${nx(pad).render(false)}', null, basis.isNonNeg && pad >= 0)
             : Len(sumPx, null, basis.vw, basis.vh);
       }
     } else if (basis != null && basis.keyword != 'auto' && _flexKeyword(basis.keyword!) == null) {
@@ -827,7 +830,7 @@ extension _Flex on Emitter {
   /// (`calc(50% - 6px)`), which the line adds to the share of its room.
   X? _cellPx(Len? l) {
     if (l == null || l.keyword != null) return null;
-    if (l.isFixed) return _lenX(l);
+    if (l.isFixed) return _nonNegLenX(l);
     if (l.dart != null || l.vw != 0 || l.vh != 0) return _lenX(l);
     return l.px != 0 ? nx(l.px) : null;
   }
@@ -3937,6 +3940,8 @@ extension _Flex on Emitter {
   /// and that does not shrink or lies in such a line itself (css-flexbox-1
   /// 9.2 step 3; 9.7: a line with no negative free space shrinks nothing).
   bool _atMaxContent(Node n) {
+    final mx = n['max-width'];
+    if (mx != null && mx != 'none') return false;
     if (n['width'] == 'max-content') return true;
     final p = n.parent;
     if (p == null || _isAbs(n)) return false;
@@ -3946,8 +3951,6 @@ extension _Flex on Emitter {
     if ((_num(n['flex-grow']) ?? 0) != 0) return false;
     final b = parseLen(n['flex-basis']), w = parseLen(n['width']);
     if ((b != null && !b.isAuto) || (w != null && !w.isAuto)) return false;
-    final mx = n['max-width'];
-    if (mx != null && mx != 'none') return false;
     return (_num(n['flex-shrink']) ?? 1) == 0 || _atMaxContent(p);
   }
 

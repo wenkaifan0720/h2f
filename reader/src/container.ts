@@ -585,14 +585,15 @@ function expandGridTemplateTracks(
         const isAutoFit = cntStr === "auto-fit";
         const repMin = inner.reduce((a, b) => a + Math.max(b.min, b.fr === 0 && b.intrinsic === "none" && Number.isFinite(b.max) ? b.max : 0), 0) + Math.max(0, inner.length - 1) * gap;
         const unit = Math.max(1, repMin);
-        const count = Math.max(1, Math.floor((avail + gap) / (unit + gap)));
-        for (let k = 0; k < count; k++) tracks.push(...inner.map((x) => ({ ...x, autoFit: isAutoFit })));
+        const count = Math.min(200, Math.max(1, Math.floor((avail + gap) / (unit + gap))));
+        for (let k = 0; k < count && tracks.length < 200; k++) tracks.push(...inner.map((x) => ({ ...x, autoFit: isAutoFit })));
       } else {
         const count = parseInt(cntStr, 10);
         if (!Number.isFinite(count) || count <= 0 || count > 200) return null;
-        for (let k = 0; k < count; k++) tracks.push(...inner.map((x) => ({ ...x })));
+        for (let k = 0; k < count && tracks.length < 200; k++) tracks.push(...inner.map((x) => ({ ...x })));
       }
     } else {
+      if (tracks.length >= 200) break;
       const tr = parseTrackToken(tok, avail, fs, rfs, vw, vh, cq);
       if (!tr) return null;
       tracks.push(tr);

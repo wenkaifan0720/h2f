@@ -31,14 +31,17 @@ EOF
 while [[ $# -gt 0 ]]; do
   case "$1" in
     --out)
+      if [[ $# -lt 2 ]]; then echo "error: --out requires a directory argument" >&2; usage >&2; exit 64; fi
       OUT_DIR="$2"
       shift 2
       ;;
     --install)
+      if [[ $# -lt 2 ]]; then echo "error: --install requires a prefix argument" >&2; usage >&2; exit 64; fi
       INSTALL_PREFIX="$2"
       shift 2
       ;;
     --archive)
+      if [[ $# -lt 2 ]]; then echo "error: --archive requires a file path argument" >&2; usage >&2; exit 64; fi
       ARCHIVE_PATH="$2"
       shift 2
       ;;
@@ -78,18 +81,14 @@ OUT_DIR="$(cd "$OUT_DIR" && pwd)"
 echo "Building h2f-reader ($BUN_BIN)..."
 (
   cd "$REPO_ROOT/reader"
-  if [[ ! -d node_modules ]]; then
-    "$BUN_BIN" install --frozen-lockfile
-  fi
+  "$BUN_BIN" install --frozen-lockfile
   "$BUN_BIN" build --compile src/cli.ts --outfile "$OUT_DIR/h2f-reader"
 )
 
 echo "Building h2f ($DART_BIN)..."
 (
   cd "$REPO_ROOT/emitter"
-  if [[ ! -f .dart_tool/package_config.json ]]; then
-    "$DART_BIN" pub get --enforce-lockfile
-  fi
+  "$DART_BIN" pub get --enforce-lockfile
   "$DART_BIN" compile exe bin/h2f.dart -o "$OUT_DIR/h2f"
 )
 
@@ -100,6 +99,8 @@ echo "Built $VERSION_OUT:"
 ls -lh "$OUT_DIR/h2f" "$OUT_DIR/h2f-reader"
 
 if [[ -n "$INSTALL_PREFIX" ]]; then
+  mkdir -p "$INSTALL_PREFIX"
+  INSTALL_PREFIX="$(cd "$INSTALL_PREFIX" && pwd)"
   LIBEXEC_DIR="$INSTALL_PREFIX/libexec/h2f"
   BIN_DIR="$INSTALL_PREFIX/bin"
   mkdir -p "$LIBEXEC_DIR" "$BIN_DIR"
