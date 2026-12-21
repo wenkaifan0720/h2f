@@ -85,6 +85,10 @@ export function svgMarkup(svg: Element, ctx: SvgCtx): string {
         let v = cs.resolved(p);
         if (!v) continue;
         if (p === "visibility" && v === "visible") continue;
+        if ((p === "fill-opacity" || p === "stroke-opacity") && v.includes("(")) {
+          const ev = svgEvalCalc(v, "scalar", undefined, cs);
+          if (ev !== null) v = svgFmtMatNum(Math.max(0, Math.min(1, ev)));
+        }
         if ((p === "fill-opacity" || p === "stroke-opacity") && v === "1") continue;
         if (p === "stroke-miterlimit" && v === "4") continue;
         if (p === "stroke-dasharray" && v === "none") continue;
@@ -503,16 +507,16 @@ function svgParseCalcLeaf(tok: string, refBasis?: number, cs?: Style): SvgCalcVa
       if (u === "em" && cs.fontSize() > 0) return { v: n * cs.fontSize(), dims: svgDimsOne("len") };
       const vp = viewport();
       if (vp.width > 0 && vp.height > 0) {
-        if (u === "vw" || u === "svw" || u === "lvw" || u === "dvw" || u === "vi" || u === "svi" || u === "lvi" || u === "dvi") {
+        if (u === "vw" || u === "svw" || u === "lvw" || u === "dvw" || u === "vi" || u === "svi" || u === "lvi" || u === "dvi" || u === "cqw" || u === "cqi") {
           return { v: (n * vp.width) / 100, dims: svgDimsOne("len") };
         }
-        if (u === "vh" || u === "svh" || u === "lvh" || u === "dvh" || u === "vb" || u === "svb" || u === "lvb" || u === "dvb") {
+        if (u === "vh" || u === "svh" || u === "lvh" || u === "dvh" || u === "vb" || u === "svb" || u === "lvb" || u === "dvb" || u === "cqh" || u === "cqb") {
           return { v: (n * vp.height) / 100, dims: svgDimsOne("len") };
         }
-        if (u === "vmin" || u === "svmin" || u === "lvmin" || u === "dvmin") {
+        if (u === "vmin" || u === "svmin" || u === "lvmin" || u === "dvmin" || u === "cqmin") {
           return { v: (n * Math.min(vp.width, vp.height)) / 100, dims: svgDimsOne("len") };
         }
-        if (u === "vmax" || u === "svmax" || u === "lvmax" || u === "dvmax") {
+        if (u === "vmax" || u === "svmax" || u === "lvmax" || u === "dvmax" || u === "cqmax") {
           return { v: (n * Math.max(vp.width, vp.height)) / 100, dims: svgDimsOne("len") };
         }
       }
@@ -812,6 +816,14 @@ function svgPathBBox(d: string): SvgRefBox | null {
   let cx = 0, cy = 0, sx = 0, sy = 0, lastCtrlX = 0, lastCtrlY = 0;
   let cmd = "";
   let prevCmd = "";
+  let hasSubpath = false;
+  let subpathStarted = false;
+  const ensureStart = () => {
+    if (hasSubpath && !subpathStarted) {
+      addPt(sx, sy);
+      subpathStarted = true;
+    }
+  };
   while (true) {
     skipSep();
     if (pos >= len) break;
@@ -825,7 +837,8 @@ function svgPathBBox(d: string): SvgRefBox | null {
     const rel = cmd === cmd.toLowerCase();
     const u = cmd.toUpperCase();
     if (u === "Z") {
-      addPt(sx, sy);
+      ensureStart();
+      if (hasSubpath) addPt(sx, sy);
       cx = sx; cy = sy;
       prevCmd = cmd;
       cmd = "";
@@ -837,12 +850,14 @@ function svgPathBBox(d: string): SvgRefBox | null {
       cx = rel ? cx + x : x;
       cy = rel ? cy + y : y;
       sx = cx; sy = cy;
-      addPt(cx, cy);
+      hasSubpath = true;
+      subpathStarted = false;
       prevCmd = cmd;
       cmd = rel ? "l" : "L";
     } else if (u === "L") {
       const x = readNum(), y = readNum();
       if (x === null || y === null) return null;
+      ensureStart();
       cx = rel ? cx + x : x;
       cy = rel ? cy + y : y;
       addPt(cx, cy);
@@ -850,18 +865,21 @@ function svgPathBBox(d: string): SvgRefBox | null {
     } else if (u === "H") {
       const x = readNum();
       if (x === null) return null;
+      ensureStart();
       cx = rel ? cx + x : x;
       addPt(cx, cy);
       prevCmd = cmd;
     } else if (u === "V") {
       const y = readNum();
       if (y === null) return null;
+      ensureStart();
       cy = rel ? cy + y : y;
       addPt(cx, cy);
       prevCmd = cmd;
     } else if (u === "Q") {
       const x1 = readNum(), y1 = readNum(), x = readNum(), y = readNum();
       if (x1 === null || y1 === null || x === null || y === null) return null;
+      ensureStart();
       const ax1 = rel ? cx + x1 : x1, ay1 = rel ? cy + y1 : y1;
       const ax = rel ? cx + x : x, ay = rel ? cy + y : y;
       addQuad(cx, cy, ax1, ay1, ax, ay);
@@ -871,6 +889,7 @@ function svgPathBBox(d: string): SvgRefBox | null {
     } else if (u === "T") {
       const x = readNum(), y = readNum();
       if (x === null || y === null) return null;
+      ensureStart();
       const pu = prevCmd.toUpperCase();
       const ax1 = pu === "Q" || pu === "T" ? 2 * cx - lastCtrlX : cx;
       const ay1 = pu === "Q" || pu === "T" ? 2 * cy - lastCtrlY : cy;
@@ -882,6 +901,7 @@ function svgPathBBox(d: string): SvgRefBox | null {
     } else if (u === "C") {
       const x1 = readNum(), y1 = readNum(), x2 = readNum(), y2 = readNum(), x = readNum(), y = readNum();
       if (x1 === null || y1 === null || x2 === null || y2 === null || x === null || y === null) return null;
+      ensureStart();
       const ax1 = rel ? cx + x1 : x1, ay1 = rel ? cy + y1 : y1;
       const ax2 = rel ? cx + x2 : x2, ay2 = rel ? cy + y2 : y2;
       const ax = rel ? cx + x : x, ay = rel ? cy + y : y;
@@ -892,6 +912,7 @@ function svgPathBBox(d: string): SvgRefBox | null {
     } else if (u === "S") {
       const x2 = readNum(), y2 = readNum(), x = readNum(), y = readNum();
       if (x2 === null || y2 === null || x === null || y === null) return null;
+      ensureStart();
       const pu = prevCmd.toUpperCase();
       const ax1 = pu === "C" || pu === "S" ? 2 * cx - lastCtrlX : cx;
       const ay1 = pu === "C" || pu === "S" ? 2 * cy - lastCtrlY : cy;
@@ -904,6 +925,7 @@ function svgPathBBox(d: string): SvgRefBox | null {
     } else if (u === "A") {
       const rx = readNum(), ry = readNum(), rot = readNum(), la = readFlag(), sw = readFlag(), x = readNum(), y = readNum();
       if (rx === null || ry === null || rot === null || la === null || sw === null || x === null || y === null) return null;
+      ensureStart();
       const ax = rel ? cx + x : x, ay = rel ? cy + y : y;
       addArc(cx, cy, rx, ry, rot, la, sw, ax, ay);
       cx = ax; cy = ay;
@@ -980,12 +1002,14 @@ function svgIsElementSuppressed(el: Element, ctx: Required<SvgCtx>): boolean {
   return false;
 }
 
+type SvgFillBoxRes = { kind: "box"; box: SvgRefBox } | { kind: "empty" } | { kind: "unknown" };
+
 function svgComputeElementMatrix2d(
   el: Element,
   rootSvg: Element,
   ctx: Required<SvgCtx>,
   seen: Set<string>,
-): [number, number, number, number, number, number] | null | "unresolvable" {
+): [number, number, number, number, number, number] | null | "collapsed" | "unresolvable" {
   const tag = el.name.toLowerCase();
   if (SVG_NO_TRANSFORM.has(tag)) return null;
   const cs = ctx.cs(el);
@@ -1011,13 +1035,21 @@ function svgComputeElementMatrix2d(
     cs,
     hasAuthorCssTf,
   );
-  if (analyzed.collapsed || !analyzed.matrix2d) return "unresolvable";
-  const resolvedOrigin = svgResolveTransformOrigin(rawOrigin || "0px 0px", refBox, tbox, cs, originFromAttr);
-  if (!resolvedOrigin) return "unresolvable";
+  if (analyzed.collapsed) return "collapsed";
+  if (!analyzed.matrix2d) return "unresolvable";
   let [a, b2, c, d2, e, f] = analyzed.matrix2d;
-  const { ox, oy } = resolvedOrigin;
-  e = e + ox - (a * ox + c * oy);
-  f = f + oy - (b2 * ox + d2 * oy);
+  const linearIsIdentity =
+    Math.abs(a - 1) <= 1e-6 &&
+    Math.abs(b2) <= 1e-6 &&
+    Math.abs(c) <= 1e-6 &&
+    Math.abs(d2 - 1) <= 1e-6;
+  if (!linearIsIdentity) {
+    const resolvedOrigin = svgResolveTransformOrigin(rawOrigin || "0px 0px", refBox, tbox, cs, originFromAttr);
+    if (!resolvedOrigin) return "unresolvable";
+    const { ox, oy } = resolvedOrigin;
+    e = e + ox - (a * ox + c * oy);
+    f = f + oy - (b2 * ox + d2 * oy);
+  }
   return [a, b2, c, d2, e, f];
 }
 
@@ -1026,7 +1058,7 @@ function svgChildrenFillBox(
   rootSvg: Element,
   ctx: Required<SvgCtx>,
   seen: Set<string>,
-): SvgRefBox | null {
+): SvgFillBoxRes {
   let minX = Infinity, minY = Infinity, maxX = -Infinity, maxY = -Infinity;
   let found = false;
   for (const k of container.children) {
@@ -1034,19 +1066,22 @@ function svgChildrenFillBox(
     const kt = k.name.toLowerCase();
     if (SVG_UNDRAWN.has(kt) || kt === "style" || kt === "title" || kt === "desc") continue;
     if (svgIsElementSuppressed(k, ctx)) continue;
-    let b = svgElementFillBox(k, rootSvg, ctx, seen);
-    if (!b) return null;
+    const km = svgComputeElementMatrix2d(k, rootSvg, ctx, seen);
+    if (km === "collapsed") continue;
+    if (km === "unresolvable") return { kind: "unknown" };
+    const r = svgElementFillBox(k, rootSvg, ctx, seen);
+    if (r.kind === "empty") continue;
+    if (r.kind === "unknown") return r;
+    let b = r.box;
     if (kt === "use") {
       // SVG 2 §5.6: `<use x y>` adds an inner `translate(x, y)` inside `<use>`'s own transform.
       const vb = svgNearestViewBox(k, rootSvg, ctx);
       const kcs = ctx.cs(k);
       const ux = svgGeomLen(k, "x", kcs, vb?.w, true);
       const uy = svgGeomLen(k, "y", kcs, vb?.h, true);
-      if (ux === null || uy === null) return null;
+      if (ux === null || uy === null) return { kind: "unknown" };
       b = { x: b.x + ux, y: b.y + uy, w: b.w, h: b.h };
     }
-    const km = svgComputeElementMatrix2d(k, rootSvg, ctx, seen);
-    if (km === "unresolvable") return null;
     const tb = km ? svgTransformBBox(b, km) : b;
     found = true;
     if (tb.x < minX) minX = tb.x;
@@ -1054,7 +1089,7 @@ function svgChildrenFillBox(
     if (tb.x + tb.w > maxX) maxX = tb.x + tb.w;
     if (tb.y + tb.h > maxY) maxY = tb.y + tb.h;
   }
-  return found ? { x: minX, y: minY, w: maxX - minX, h: maxY - minY } : null;
+  return found ? { kind: "box", box: { x: minX, y: minY, w: maxX - minX, h: maxY - minY } } : { kind: "empty" };
 }
 
 function svgElementFillBox(
@@ -1062,7 +1097,7 @@ function svgElementFillBox(
   rootSvg: Element,
   ctx: Required<SvgCtx>,
   seen = new Set<string>(),
-): SvgRefBox | null {
+): SvgFillBoxRes {
   const tag = el.name.toLowerCase();
   const a = el.attribs;
   const cs = ctx.cs(el);
@@ -1072,8 +1107,9 @@ function svgElementFillBox(
     const y = svgGeomLen(el, "y", cs, vb?.h, true);
     const w = svgGeomLen(el, "width", cs, vb?.w, false);
     const h = svgGeomLen(el, "height", cs, vb?.h, false);
-    if (x === null || y === null || w === null || h === null || w < 0 || h < 0) return null;
-    return { x, y, w, h };
+    if (x === null || y === null || w === null || h === null || w < 0 || h < 0) return { kind: "unknown" };
+    if (w <= 0 || h <= 0) return { kind: "empty" };
+    return { kind: "box", box: { x, y, w, h } };
   }
   if (tag === "circle") {
     const vb = svgNearestViewBox(el, rootSvg, ctx);
@@ -1081,8 +1117,9 @@ function svgElementFillBox(
     const cx = svgGeomLen(el, "cx", cs, vb?.w, true);
     const cy = svgGeomLen(el, "cy", cs, vb?.h, true);
     const r = svgGeomLen(el, "r", cs, diag, false);
-    if (cx === null || cy === null || r === null || r < 0) return null;
-    return { x: cx - r, y: cy - r, w: 2 * r, h: 2 * r };
+    if (cx === null || cy === null || r === null || r < 0) return { kind: "unknown" };
+    if (r <= 0) return { kind: "empty" };
+    return { kind: "box", box: { x: cx - r, y: cy - r, w: 2 * r, h: 2 * r } };
   }
   if (tag === "ellipse") {
     const vb = svgNearestViewBox(el, rootSvg, ctx);
@@ -1090,86 +1127,117 @@ function svgElementFillBox(
     const cy = svgGeomLen(el, "cy", cs, vb?.h, true);
     const rx = svgGeomLen(el, "rx", cs, vb?.w, false);
     const ry = svgGeomLen(el, "ry", cs, vb?.h, false);
-    if (cx === null || cy === null || rx === null || ry === null || rx < 0 || ry < 0) return null;
-    return { x: cx - rx, y: cy - ry, w: 2 * rx, h: 2 * ry };
+    if (cx === null || cy === null || rx === null || ry === null || rx < 0 || ry < 0) return { kind: "unknown" };
+    if (rx <= 0 || ry <= 0) return { kind: "empty" };
+    return { kind: "box", box: { x: cx - rx, y: cy - ry, w: 2 * rx, h: 2 * ry } };
   }
   if (tag === "line") {
-    const x1 = a.x1 !== undefined ? svgParsePlainDim(a.x1) : 0;
-    const y1 = a.y1 !== undefined ? svgParsePlainDim(a.y1) : 0;
-    const x2 = a.x2 !== undefined ? svgParsePlainDim(a.x2) : 0;
-    const y2 = a.y2 !== undefined ? svgParsePlainDim(a.y2) : 0;
-    if (x1 === null || y1 === null || x2 === null || y2 === null) return null;
-    return { x: Math.min(x1, x2), y: Math.min(y1, y2), w: Math.abs(x2 - x1), h: Math.abs(y2 - y1) };
+    const vb = svgNearestViewBox(el, rootSvg, ctx);
+    const x1 = a.x1 !== undefined ? svgParseSvgLen(a.x1, vb?.w, cs) : 0;
+    const y1 = a.y1 !== undefined ? svgParseSvgLen(a.y1, vb?.h, cs) : 0;
+    const x2 = a.x2 !== undefined ? svgParseSvgLen(a.x2, vb?.w, cs) : 0;
+    const y2 = a.y2 !== undefined ? svgParseSvgLen(a.y2, vb?.h, cs) : 0;
+    if (x1 === null || y1 === null || x2 === null || y2 === null) return { kind: "unknown" };
+    return { kind: "box", box: { x: Math.min(x1, x2), y: Math.min(y1, y2), w: Math.abs(x2 - x1), h: Math.abs(y2 - y1) } };
   }
   if (tag === "polygon" || tag === "polyline") {
-    const nums = (a.points ?? "").trim().match(/[+-]?(?:\d+\.?\d*|\.\d+)(?:e[+-]?\d+)?/gi);
-    if (!nums || nums.length < 2) return null;
+    const rawPts = (a.points ?? "").trim();
+    if (!rawPts) return { kind: "empty" };
+    const nums = rawPts.match(/[+-]?(?:\d+\.?\d*|\.\d+)(?:e[+-]?\d+)?/gi);
+    if (!nums || nums.length < 2) return { kind: "empty" };
     let minX = Infinity, minY = Infinity, maxX = -Infinity, maxY = -Infinity;
     for (let k = 0; k + 1 < nums.length; k += 2) {
       const px = Number.parseFloat(nums[k]!), py = Number.parseFloat(nums[k + 1]!);
-      if (!Number.isFinite(px) || !Number.isFinite(py)) return null;
+      if (!Number.isFinite(px) || !Number.isFinite(py)) return { kind: "unknown" };
       if (px < minX) minX = px;
       if (px > maxX) maxX = px;
       if (py < minY) minY = py;
       if (py > maxY) maxY = py;
     }
-    return { x: minX, y: minY, w: maxX - minX, h: maxY - minY };
+    return { kind: "box", box: { x: minX, y: minY, w: maxX - minX, h: maxY - minY } };
   }
   if (tag === "path") {
-    return svgPathBBox(a.d ?? "");
+    const rawD = (a.d ?? "").trim();
+    if (!rawD) return { kind: "empty" };
+    const b = svgPathBBox(rawD);
+    return b ? { kind: "box", box: b } : { kind: "empty" };
   }
   if (tag === "use") {
     const href = (a.href ?? a["xlink:href"] ?? "").trim();
-    if (!href.startsWith("#") || href.length <= 1) return null;
+    if (!href.startsWith("#") || href.length <= 1) return { kind: "empty" };
     const refId = href.slice(1);
-    if (seen.has(refId)) return null;
+    if (seen.has(refId)) return { kind: "empty" };
     const target = svgFindById(rootSvg, refId);
-    if (!target) return null;
-    if (svgIsElementSuppressed(target, ctx)) return null;
+    if (!target) return { kind: "empty" };
+    if (svgIsElementSuppressed(target, ctx)) return { kind: "empty" };
     const tt = target.name.toLowerCase();
     const vb = svgNearestViewBox(el, rootSvg, ctx);
     seen.add(refId);
-    let tb: SvgRefBox | null;
+    let res: SvgFillBoxRes;
     if (tt === "symbol" || tt === "svg") {
-      tb = svgChildrenFillBox(target, rootSvg, ctx, seen);
-      if (tb) {
+      const inner = svgChildrenFillBox(target, rootSvg, ctx, seen);
+      if (inner.kind !== "box") {
+        res = inner;
+      } else {
+        let tb = inner.box;
         const tvbRaw = target.attribs.viewBox ?? target.attribs.viewbox;
         if (tvbRaw) {
           const parts = tvbRaw.trim().split(/[\s,]+/).map(Number.parseFloat);
-          const uw = svgGeomLen(el, "width", cs, vb?.w, false) ?? vb?.w ?? null;
-          const uh = svgGeomLen(el, "height", cs, vb?.h, false) ?? vb?.h ?? null;
-          if (parts.length === 4 && parts.every(Number.isFinite) && parts[2]! > 0 && parts[3]! > 0 && uw !== null && uh !== null && uw > 0 && uh > 0) {
+          const tcs = ctx.cs(target);
+          // Match emitter & SVG 2 §5.6 precedence: `<use>` width/height > target width/height > outer SVG viewport.
+          const useW = svgGeomLen(el, "width", cs, vb?.w, false);
+          const useH = svgGeomLen(el, "height", cs, vb?.h, false);
+          const tgtW = svgGeomLen(target, "width", tcs, vb?.w, false);
+          const tgtH = svgGeomLen(target, "height", tcs, vb?.h, false);
+          const uw = useW ?? tgtW ?? vb?.w ?? null;
+          const uh = useH ?? tgtH ?? vb?.h ?? null;
+          if ((uw !== null && uw <= 0) || (uh !== null && uh <= 0)) {
+            res = { kind: "empty" };
+          } else if (parts.length === 4 && parts.every(Number.isFinite) && parts[2]! > 0 && parts[3]! > 0 && uw !== null && uh !== null) {
             const [vx, vy, vw, vh] = parts as [number, number, number, number];
-            const par = (target.attribs.preserveAspectRatio ?? target.attribs.preserveaspectratio ?? "").trim().toLowerCase();
-            if (par === "none") {
+            const par = (target.attribs.preserveAspectRatio ?? target.attribs.preserveaspectratio ?? "xMidYMid meet").trim();
+            if (par.toLowerCase() === "none") {
               const sx = uw / vw, sy = uh / vh;
               tb = svgTransformBBox(tb, [sx, 0, 0, sy, -vx * sx, -vy * sy]);
             } else {
-              const sc = Math.min(uw / vw, uh / vh);
-              const tx = (uw - vw * sc) / 2 - vx * sc;
-              const ty = (uh - vh * sc) / 2 - vy * sc;
+              const slice = /\bslice\b/i.test(par);
+              const sc = slice ? Math.max(uw / vw, uh / vh) : Math.min(uw / vw, uh / vh);
+              const ax = /xmin/i.test(par) ? 0 : /xmax/i.test(par) ? 1 : 0.5;
+              const ay = /ymin/i.test(par) ? 0 : /ymax/i.test(par) ? 1 : 0.5;
+              const tx = (uw - vw * sc) * ax - vx * sc;
+              const ty = (uh - vh * sc) * ay - vy * sc;
               tb = svgTransformBBox(tb, [sc, 0, 0, sc, tx, ty]);
             }
+            res = { kind: "box", box: tb };
           } else {
-            tb = null;
+            res = { kind: "unknown" };
           }
+        } else {
+          res = { kind: "box", box: tb };
         }
       }
     } else {
-      tb = svgElementFillBox(target, rootSvg, ctx, seen);
-      if (tb) {
-        const tm = svgComputeElementMatrix2d(target, rootSvg, ctx, seen);
-        if (tm === "unresolvable") tb = null;
-        else if (tm) tb = svgTransformBBox(tb, tm);
+      const tm = svgComputeElementMatrix2d(target, rootSvg, ctx, seen);
+      if (tm === "collapsed") {
+        res = { kind: "empty" };
+      } else if (tm === "unresolvable") {
+        res = { kind: "unknown" };
+      } else {
+        const inner = svgElementFillBox(target, rootSvg, ctx, seen);
+        if (inner.kind === "box") {
+          res = { kind: "box", box: tm ? svgTransformBBox(inner.box, tm) : inner.box };
+        } else {
+          res = inner;
+        }
       }
     }
     seen.delete(refId);
-    return tb;
+    return res;
   }
   if (tag === "g" || tag === "a") {
     return svgChildrenFillBox(el, rootSvg, ctx, seen);
   }
-  return null;
+  return { kind: "unknown" };
 }
 
 function svgElementRefBox(
@@ -1180,7 +1248,10 @@ function svgElementRefBox(
   seen = new Set<string>(),
 ): SvgRefBox | null {
   const tbox = cs.resolved("transform-box").trim().toLowerCase();
-  if (tbox === "fill-box") return svgElementFillBox(s, rootSvg, ctx, seen);
+  if (tbox === "fill-box") {
+    const r = svgElementFillBox(s, rootSvg, ctx, seen);
+    return r.kind === "box" ? r.box : null;
+  }
   if (tbox && tbox !== "view-box") return null;
   // CSS Transforms 1 §7.1: `view-box` uses the nearest ancestor SVG viewport with origin (0, 0).
   return svgNearestViewBox(s, rootSvg, ctx);
@@ -1664,17 +1735,36 @@ function svgAuthor(src: Element[], clone: Element, dst: Element[], tracks: Set<s
     const props = [...(SVG_SHAPES.has(tag) ? SVG_INHERITED : []), ...SVG_OWN.filter((p) => tag === "stop" || !p.startsWith("stop-")), ...Object.keys(SVG_GEOMETRY).filter((p) => SVG_GEOMETRY[p]!.includes(tag))];
     for (const p of props) {
       const v = cs.resolved(p), bv = bcs.resolved(p);
-      if (!v || v === bv) continue;
+      const isOpMath = (p === "opacity" || p === "fill-opacity" || p === "stroke-opacity" || p === "stop-opacity") && v.includes("(");
+      if (!v || (v === bv && !isOpMath)) continue;
       if ((p === "display" || p === "visibility") && (v === "none") === (bv === "none") && (v === "visible") === (bv === "visible")) continue;
       if ((p === "fill" || p === "stroke") && tracks[i]!.has(p) && d.attribs[p] === "currentColor") continue;
       const w = svgValue(p, v, tracks[i]!, cs);
-      if (d.attribs[p] === w) continue;
-      setAttr(d, p, w);
-      if ((p === "opacity" || p === "fill-opacity" || p === "stroke-opacity") && w !== v && d.attribs.style) {
+      if (d.attribs[p] !== w) setAttr(d, p, w);
+      if ((p === "opacity" || p === "fill-opacity" || p === "stroke-opacity" || p === "stop-opacity") && w !== v && d.attribs.style) {
         const kept = d.attribs.style
           .split(";")
           .map((x) => x.trim())
           .filter((x) => x.length > 0 && x.split(":")[0]!.trim().toLowerCase() !== p);
+        if (kept.length) d.attribs.style = kept.join("; ");
+        else delete d.attribs.style;
+      }
+    }
+    // Also normalize raw math expressions on container presentation attrs/inline styles (`fill-opacity`, `stroke-opacity`, `opacity`).
+    for (const opProp of ["opacity", "fill-opacity", "stroke-opacity", "stop-opacity"] as const) {
+      const hasAttrMath = Boolean(d.attribs[opProp]?.includes("("));
+      const hasStyleMath = Boolean(d.attribs.style && new RegExp(`(?:^|;)\\s*${opProp}\\s*:[^;]*\\(`, "i").test(d.attribs.style));
+      if (!hasAttrMath && !hasStyleMath) continue;
+      const resolvedOp = cs.resolved(opProp);
+      if (!resolvedOp) continue;
+      const ev = svgEvalCalc(resolvedOp, "scalar", undefined, cs);
+      if (ev === null) continue;
+      setAttr(d, opProp, svgFmtMatNum(Math.max(0, Math.min(1, ev))));
+      if (d.attribs.style) {
+        const kept = d.attribs.style
+          .split(";")
+          .map((x) => x.trim())
+          .filter((x) => x.length > 0 && x.split(":")[0]!.trim().toLowerCase() !== opProp);
         if (kept.length) d.attribs.style = kept.join("; ");
         else delete d.attribs.style;
       }
@@ -1708,16 +1798,22 @@ function svgAuthor(src: Element[], clone: Element, dst: Element[], tracks: Set<s
         );
         if (analyzed.matrix2d) {
           let [a, b2, c, d2, e, f] = analyzed.matrix2d;
-          const resolvedOrigin = svgResolveTransformOrigin(rawOrigin || "0px 0px", refBox, tbox, cs, originFromAttr);
+          // Identity and pure translation do not depend on transform-origin, so explicit resets
+          // (`transform: none`) and pure shifts still canonicalize even when origin/box is unresolved.
+          const linearIsIdentity =
+            Math.abs(a - 1) <= 1e-6 &&
+            Math.abs(b2) <= 1e-6 &&
+            Math.abs(c) <= 1e-6 &&
+            Math.abs(d2 - 1) <= 1e-6;
+          const resolvedOrigin = linearIsIdentity
+            ? { ox: 0, oy: 0 }
+            : svgResolveTransformOrigin(rawOrigin || "0px 0px", refBox, tbox, cs, originFromAttr);
           if (resolvedOrigin) {
             const { ox, oy } = resolvedOrigin;
             e = e + ox - (a * ox + c * oy);
             f = f + oy - (b2 * ox + d2 * oy);
             const isIdentity =
-              Math.abs(a - 1) <= 1e-6 &&
-              Math.abs(b2) <= 1e-6 &&
-              Math.abs(c) <= 1e-6 &&
-              Math.abs(d2 - 1) <= 1e-6 &&
+              linearIsIdentity &&
               Math.abs(e) <= 1e-6 &&
               Math.abs(f) <= 1e-6;
             if (isIdentity) {

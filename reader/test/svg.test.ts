@@ -253,6 +253,34 @@ test("readHtml drops overridden root svg opacity attr and clears unused/transpar
   expect(findSvg(readHtml(useOwnBox, { viewport: { width: 390, height: 844 }, ranges: false, states: false, scheme: "light" }).page.root).svg).toContain('transform="matrix(-1 0 0 1 25 0)"');
   const useParentBox = '<!doctype html><html><body><svg width="50" height="50"><defs><rect id="q" x="5" y="5" width="15" height="15" fill="red"/></defs><g style="transform-box:fill-box;transform-origin:center;scale:-1 1"><use href="#q" x="25"/></g></svg></body></html>';
   expect(findSvg(readHtml(useParentBox, { viewport: { width: 390, height: 844 }, ranges: false, states: false, scheme: "light" }).page.root).svg).toContain('transform="matrix(-1 0 0 1 75 0)"');
+  // Symbol fill-box follows target width/height precedence and preserveAspectRatio alignment/slice.
+  const symDefault = '<!doctype html><html><body><svg width="48" height="48" viewBox="0 0 48 48"><defs><symbol id="s" width="16" height="16" viewBox="0 0 16 16"><rect x="9" y="6" width="6" height="4" fill="red"/></symbol></defs><use href="#s" style="transform-box:fill-box;transform-origin:center;scale:-1 1"/></svg></body></html>';
+  expect(findSvg(readHtml(symDefault, { viewport: { width: 390, height: 844 }, ranges: false, states: false, scheme: "light" }).page.root).svg).toContain('transform="matrix(-1 0 0 1 24 0)"');
+  const symMax = '<!doctype html><html><body><svg width="48" height="48" viewBox="0 0 48 48"><defs><symbol id="s" preserveAspectRatio="xMaxYMin meet" viewBox="0 0 16 16"><rect x="9" y="6" width="6" height="4" fill="red"/></symbol></defs><use href="#s" width="48" height="16" style="transform-box:fill-box;transform-origin:center;scale:-1 1"/></svg></body></html>';
+  expect(findSvg(readHtml(symMax, { viewport: { width: 390, height: 844 }, ranges: false, states: false, scheme: "light" }).page.root).svg).toContain('transform="matrix(-1 0 0 1 88 0)"');
+  const symSlice = '<!doctype html><html><body><svg width="48" height="48" viewBox="0 0 48 48"><defs><symbol id="s" preserveAspectRatio="xMidYMid slice" viewBox="0 0 16 16"><rect x="9" y="6" width="6" height="4" fill="red"/></symbol></defs><use href="#s" width="48" height="16" style="transform-box:fill-box;transform-origin:center;scale:-1 1"/></svg></body></html>';
+  expect(findSvg(readHtml(symSlice, { viewport: { width: 390, height: 844 }, ranges: false, states: false, scheme: "light" }).page.root).svg).toContain('transform="matrix(-1 0 0 1 72 0)"');
+  // Explicit transform:none resets and pure translations work even with unresolved transform-box:stroke-box.
+  const resetStroke = '<!doctype html><html><body><svg width="24" height="24" viewBox="0 0 24 24"><g transform="scale(0)" style="transform:none;transform-origin:center;transform-box:stroke-box"><rect x="4" y="6" width="12" height="12" fill="red"/></g></svg></body></html>';
+  const resetStrokeSvg = findSvg(readHtml(resetStroke, { viewport: { width: 390, height: 844 }, ranges: false, states: false, scheme: "light" }).page.root).svg;
+  expect(resetStrokeSvg).not.toContain("scale(0)");
+  expect(resetStrokeSvg).not.toContain("transform");
+  const resetStrokeTr = '<!doctype html><html><body><svg width="24" height="24" viewBox="0 0 24 24"><g transform="translate(40 0)" style="transform:none;translate:2px;transform-origin:center;transform-box:stroke-box"><rect x="4" y="6" width="12" height="12" fill="red"/></g></svg></body></html>';
+  expect(findSvg(readHtml(resetStrokeTr, { viewport: { width: 390, height: 844 }, ranges: false, states: false, scheme: "light" }).page.root).svg).toContain('transform="matrix(1 0 0 1 2 0)"');
+  // Empty/suppressed descendants and trailing/leading stray M moves do not corrupt fill-box.
+  const useHide = '<!doctype html><html><body><svg width="24" height="24" viewBox="0 0 24 24"><defs><rect id="q" x="25" y="5" width="12" height="12" display="none" fill="red"/></defs><g transform="scale(-1 1)" style="transform-box:fill-box;transform-origin:center"><rect x="4" y="6" width="12" height="12" fill="red"/><use href="#q"/></g></svg></body></html>';
+  expect(findSvg(readHtml(useHide, { viewport: { width: 390, height: 844 }, ranges: false, states: false, scheme: "light" }).page.root).svg).toContain('transform="matrix(-1 0 0 1 20 0)"');
+  const pathTailMove = '<!doctype html><html><body><svg width="24" height="24" viewBox="0 0 24 24"><path d="M4 6H16V18H4Z M36 6" fill="red" transform="scale(-1 1)" style="transform-box:fill-box;transform-origin:center"/></svg></body></html>';
+  expect(findSvg(readHtml(pathTailMove, { viewport: { width: 390, height: 844 }, ranges: false, states: false, scheme: "light" }).page.root).svg).toContain('transform="matrix(-1 0 0 1 20 0)"');
+  // Attribute opacity/fill-opacity/stroke-opacity math expressions normalize to numeric SVG attributes.
+  const attrOpVis = '<!doctype html><html><body><svg width="24" height="24" viewBox="0 0 24 24"><g opacity="clamp(0, (100vw - 300px) / 80px, 1)" fill-opacity="calc(1 - 0)"><rect x="4" y="6" width="12" height="12" fill="red"/></g></svg></body></html>';
+  const attrOpSvg = findSvg(readHtml(attrOpVis, { viewport: { width: 390, height: 844 }, ranges: false, states: false, scheme: "light" }).page.root).svg;
+  expect(attrOpSvg).toContain('opacity="1"');
+  expect(attrOpSvg).not.toContain("clamp(");
+  expect(attrOpSvg).not.toContain("calc(");
+  // Fallback 100cqw resolves to viewport width when no query container exists.
+  const cqwEq = '<!doctype html><html><body><svg width="24" height="24"><g style="transform:rotateX(calc(90deg * 100cqw / 100vw))"><rect x="4" y="6" width="12" height="12" fill="red"/></g></svg></body></html>';
+  expect(findSvg(readHtml(cqwEq, { viewport: { width: 390, height: 844 }, ranges: false, states: false, scheme: "light" }).page.root).svg).toContain('display="none"');
   const fillBoxHtml = '<!doctype html><html><body><svg width="50" height="50"><g style="transform:rotate(180deg);transform-origin:10px 10px;transform-box:fill-box"><rect x="25" y="25" width="20" height="20" fill="red"/></g></svg></body></html>';
   expect(findSvg(readHtml(fillBoxHtml, { viewport: { width: 390, height: 844 }, ranges: false, states: false, scheme: "light" }).page.root).svg).toContain('transform="matrix(-1 0 0 -1 70 70)"');
   const movePctHtml = '<!doctype html><html><body><svg width="50" height="50"><g style="transform:translate(50%, 50%)"><rect x="-25" y="0" width="20" height="20" fill="red"/></g></svg></body></html>';
