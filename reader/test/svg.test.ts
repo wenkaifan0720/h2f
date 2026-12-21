@@ -278,9 +278,13 @@ test("readHtml drops overridden root svg opacity attr and clears unused/transpar
   expect(attrOpSvg).toContain('opacity="1"');
   expect(attrOpSvg).not.toContain("clamp(");
   expect(attrOpSvg).not.toContain("calc(");
-  // Fallback 100cqw resolves to viewport width when no query container exists.
+  // Fallback 100cqw resolves to viewport width when no query container exists, and uses enclosing container-type width when one does.
   const cqwEq = '<!doctype html><html><body><svg width="24" height="24"><g style="transform:rotateX(calc(90deg * 100cqw / 100vw))"><rect x="4" y="6" width="12" height="12" fill="red"/></g></svg></body></html>';
   expect(findSvg(readHtml(cqwEq, { viewport: { width: 390, height: 844 }, ranges: false, states: false, scheme: "light" }).page.root).svg).toContain('display="none"');
+  const cqwShrink = '<!doctype html><html><body><div style="container-type:inline-size;width:240px"><svg width="24" height="24"><g style="opacity:clamp(0, (100cqw - 256px) / 64px, 1)"><rect x="4" y="4" width="12" height="12" fill="red"/></g></svg></div></body></html>';
+  expect(findSvg(readHtml(cqwShrink, { viewport: { width: 390, height: 844 }, ranges: false, states: false, scheme: "light" }).page.root).svg).toContain('opacity="0"');
+  const cqwGrow = '<!doctype html><html><body><div style="container-type:inline-size;width:320px"><svg width="24" height="24"><g style="opacity:clamp(0, (100cqw - 256px) / 64px, 1)"><rect x="4" y="4" width="12" height="12" fill="red"/></g></svg></div></body></html>';
+  expect(findSvg(readHtml(cqwGrow, { viewport: { width: 390, height: 844 }, ranges: false, states: false, scheme: "light" }).page.root).svg).toContain('opacity="1"');
   const fillBoxHtml = '<!doctype html><html><body><svg width="50" height="50"><g style="transform:rotate(180deg);transform-origin:10px 10px;transform-box:fill-box"><rect x="25" y="25" width="20" height="20" fill="red"/></g></svg></body></html>';
   expect(findSvg(readHtml(fillBoxHtml, { viewport: { width: 390, height: 844 }, ranges: false, states: false, scheme: "light" }).page.root).svg).toContain('transform="matrix(-1 0 0 -1 70 70)"');
   const movePctHtml = '<!doctype html><html><body><svg width="50" height="50"><g style="transform:translate(50%, 50%)"><rect x="-25" y="0" width="20" height="20" fill="red"/></g></svg></body></html>';

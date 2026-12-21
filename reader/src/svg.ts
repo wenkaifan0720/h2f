@@ -43,7 +43,64 @@ function inOrder(el: Element, out: Element[] = []): Element[] {
 // setAttribute: an attribute already there keeps its place, a new one goes last
 const setAttr = (el: Element, name: string, value: string) => { el.attribs[name] = value; };
 
+type SvgContainerSize = { w: number; h: number };
+let activeSvgContainer: SvgContainerSize | null = null;
+
+function svgResolveContainerSize(svg: Element, ctx: SvgCtx): SvgContainerSize | null {
+  const vp = viewport();
+  if (!(vp.width > 0 && vp.height > 0)) return null;
+  const px = (raw: string | undefined): number | null => {
+    if (!raw) return null;
+    const m = /^([+-]?(?:\d+\.?\d*|\.\d+)(?:e[+-]?\d+)?)px$/i.exec(raw.trim());
+    if (!m) return null;
+    const n = Number.parseFloat(m[1]!);
+    return Number.isFinite(n) ? n : null;
+  };
+  let w = vp.width;
+  let h = vp.height;
+  let foundW = false;
+  let foundH = false;
+  for (let p = svg.parent; p && isEl(p); p = p.parent) {
+    const pcs = ctx.cs(p);
+    const ct = pcs.resolved("container-type").trim().toLowerCase();
+    if (!ct || ct === "normal") continue;
+    const isContentBox = pcs.resolved("box-sizing").trim().toLowerCase() === "content-box";
+    if (!foundW && (ct.includes("inline-size") || ct === "size")) {
+      const padX = (px(pcs.resolved("padding-left")) ?? 0) + (px(pcs.resolved("padding-right")) ?? 0);
+      const bL = /^(?:none|hidden)$/i.test(pcs.resolved("border-left-style")) ? 0 : (px(pcs.resolved("border-left-width")) ?? 0);
+      const bR = /^(?:none|hidden)$/i.test(pcs.resolved("border-right-style")) ? 0 : (px(pcs.resolved("border-right-width")) ?? 0);
+      const rawW = px(pcs.resolved("width"));
+      if (rawW !== null) {
+        w = Math.max(0, isContentBox ? rawW : rawW - padX - bL - bR);
+        foundW = true;
+      }
+    }
+    if (!foundH && ct === "size") {
+      const padY = (px(pcs.resolved("padding-top")) ?? 0) + (px(pcs.resolved("padding-bottom")) ?? 0);
+      const bT = /^(?:none|hidden)$/i.test(pcs.resolved("border-top-style")) ? 0 : (px(pcs.resolved("border-top-width")) ?? 0);
+      const bB = /^(?:none|hidden)$/i.test(pcs.resolved("border-bottom-style")) ? 0 : (px(pcs.resolved("border-bottom-width")) ?? 0);
+      const rawH = px(pcs.resolved("height"));
+      if (rawH !== null) {
+        h = Math.max(0, isContentBox ? rawH : rawH - padY - bT - bB);
+        foundH = true;
+      }
+    }
+    if (foundW && foundH) break;
+  }
+  return { w, h };
+}
+
 export function svgMarkup(svg: Element, ctx: SvgCtx): string {
+  const prevContainer = activeSvgContainer;
+  activeSvgContainer = svgResolveContainerSize(svg, ctx);
+  try {
+    return svgMarkupInner(svg, ctx);
+  } finally {
+    activeSvgContainer = prevContainer;
+  }
+}
+
+function svgMarkupInner(svg: Element, ctx: SvgCtx): string {
   const src = inOrder(svg);
   const clone = svg.cloneNode(true) as Element;
   const dst = inOrder(clone);
@@ -507,17 +564,30 @@ function svgParseCalcLeaf(tok: string, refBasis?: number, cs?: Style): SvgCalcVa
       if (u === "em" && cs.fontSize() > 0) return { v: n * cs.fontSize(), dims: svgDimsOne("len") };
       const vp = viewport();
       if (vp.width > 0 && vp.height > 0) {
-        if (u === "vw" || u === "svw" || u === "lvw" || u === "dvw" || u === "vi" || u === "svi" || u === "lvi" || u === "dvi" || u === "cqw" || u === "cqi") {
+        if (u === "vw" || u === "svw" || u === "lvw" || u === "dvw" || u === "vi" || u === "svi" || u === "lvi" || u === "dvi") {
           return { v: (n * vp.width) / 100, dims: svgDimsOne("len") };
         }
-        if (u === "vh" || u === "svh" || u === "lvh" || u === "dvh" || u === "vb" || u === "svb" || u === "lvb" || u === "dvb" || u === "cqh" || u === "cqb") {
+        if (u === "vh" || u === "svh" || u === "lvh" || u === "dvh" || u === "vb" || u === "svb" || u === "lvb" || u === "dvb") {
           return { v: (n * vp.height) / 100, dims: svgDimsOne("len") };
         }
-        if (u === "vmin" || u === "svmin" || u === "lvmin" || u === "dvmin" || u === "cqmin") {
+        if (u === "vmin" || u === "svmin" || u === "lvmin" || u === "dvmin") {
           return { v: (n * Math.min(vp.width, vp.height)) / 100, dims: svgDimsOne("len") };
         }
-        if (u === "vmax" || u === "svmax" || u === "lvmax" || u === "dvmax" || u === "cqmax") {
+        if (u === "vmax" || u === "svmax" || u === "lvmax" || u === "dvmax") {
           return { v: (n * Math.max(vp.width, vp.height)) / 100, dims: svgDimsOne("len") };
+        }
+        const cq = activeSvgContainer ?? { w: vp.width, h: vp.height };
+        if (u === "cqw" || u === "cqi") {
+          return { v: (n * cq.w) / 100, dims: svgDimsOne("len") };
+        }
+        if (u === "cqh" || u === "cqb") {
+          return { v: (n * cq.h) / 100, dims: svgDimsOne("len") };
+        }
+        if (u === "cqmin") {
+          return { v: (n * Math.min(cq.w, cq.h)) / 100, dims: svgDimsOne("len") };
+        }
+        if (u === "cqmax") {
+          return { v: (n * Math.max(cq.w, cq.h)) / 100, dims: svgDimsOne("len") };
         }
       }
     }
