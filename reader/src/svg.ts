@@ -119,6 +119,20 @@ export function svgMarkup(svg: Element, ctx: SvgCtx): string {
     if (d.attribs.style === "") delete d.attribs.style;
   }
   if (ctx.bare) svgAuthor(src, clone, dst, tracks, ctx as Required<SvgCtx>);
+  // Clear root `<svg fill/stroke="currentColor">` to `"none"` when the SVG's own color is transparent or no
+  // descendant shape/stop retained `currentColor`, so downstream Flutter `SvgTheme(currentColor: ...)` does not
+  // hide explicitly colored descendants under a transparent ancestor.
+  const rootTransparent = /^rgba?\([^)]*,\s*0(?:\.0+)?\s*\)$/i.test(svgColor.trim());
+  const descendantUsesCurrentColor = dst.slice(1).some((el) =>
+    Object.values(el.attribs).some((v) => /currentcolor/i.test(v)),
+  );
+  if (rootTransparent || !descendantUsesCurrentColor) {
+    for (const attrName of ["fill", "stroke"] as const) {
+      if (clone.attribs[attrName] && /^currentcolor$/i.test(clone.attribs[attrName]!.trim())) {
+        clone.attribs[attrName] = "none";
+      }
+    }
+  }
   // Strip CSS custom property declarations (`--foo: ...`) from inline style
   // attributes once computed paints/geometry have been materialized on the SVG
   // elements: Flutter's SVG renderer does not evaluate CSS variables.
@@ -360,6 +374,11 @@ function svgAuthor(src: Element[], clone: Element, dst: Element[], tracks: Set<s
   }
   const bareCs = new Map<Element, Style>();
   for (const b of bs) bareCs.set(b, ctx.bare(b, b === bare ? null : bareCs.get(b.parent as Element) ?? null));
+  // If author CSS overrode the root `<svg>`'s `opacity` presentation attribute (e.g. `<svg opacity="0" style="opacity:1">`),
+  // drop the stale attribute so flutter_svg does not hide or double-dim a glyph whose opacity is applied on the outer widget.
+  if ("opacity" in dst[0]!.attribs && ctx.cs(src[0]!).resolved("opacity") !== bareCs.get(bs[0]!)!.resolved("opacity")) {
+    delete dst[0]!.attribs.opacity;
+  }
   for (let i = 1; i < src.length; i++) {
     const s = src[i]!, d = dst[i]!, b = bs[i]!;
     const tag = s.name.toLowerCase();
