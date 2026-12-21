@@ -109,4 +109,43 @@ describe("CSS Containment Level 3: @container size queries", () => {
     expect(label.text.color).toBe("rgb(0, 0, 0)");
     expect(messages.list.some((m) => m.what.includes("@container non-size query"))).toBe(true);
   });
+
+  test("resolves 100cqw opacity across grid tracks, flex shrink/grow+width/minWidth/margins, and opposing abs insets", () => {
+    const html = `<!doctype html><html><head><style>body{margin:0;}</style></head><body>
+      <div style="display:grid;grid-template-columns:1fr 1fr"><div style="container-type:inline-size"><div class="cq-grid-large" style="opacity:clamp(0, (100cqw - 246px) / 30px, 1)">A</div></div></div>
+      <div style="display:grid;grid-template-columns:200px 1fr"><div style="container-type:inline-size"><div class="cq-grid-fixed" style="opacity:clamp(0, (100cqw - 246px) / 30px, 1)">B</div></div></div>
+      <div style="display:flex;width:300px"><div style="container-type:inline-size;width:100%;flex:1"><div class="cq-grow" style="opacity:clamp(0, (100cqw - 246px) / 30px, 1)">C</div></div><div style="width:100px"></div></div>
+      <div style="display:flex;width:320px"><div style="container-type:inline-size;width:250px"><div class="cq-shrink" style="opacity:clamp(0, (100cqw - 246px) / 30px, 1)">D</div></div><div style="width:200px"></div></div>
+      <div style="display:flex;width:390px"><div style="container-type:inline-size;flex:1"><div class="cq-flex-min" style="opacity:clamp(0, (100cqw - 246px) / 30px, 1)">E</div></div><div style="flex:1;min-width:260px"></div></div>
+      <div style="display:flex;width:300px"><div style="container-type:inline-size;flex:1;margin-left:100px"><div class="cq-margin" style="opacity:clamp(0, (100cqw - 246px) / 30px, 1)">F</div></div></div>
+      <div style="position:relative;width:360px"><div style="container-type:inline-size;position:absolute;left:0px;right:160px"><div class="cq-abs" style="opacity:clamp(0, (100cqw - 246px) / 30px, 1)">G</div></div></div>
+      <div style="display:grid;grid-template-columns:1fr 1fr"><div style="container-type:inline-size"><div class="cq-grid-small" style="opacity:clamp(0, (288px - 100cqw) / 30px, 1)">H</div></div></div>
+    </body></html>`;
+    const { page } = runHtml(html, 390, false);
+    for (const cls of ["cq-grid-large", "cq-grid-fixed", "cq-grow", "cq-shrink", "cq-flex-min", "cq-margin", "cq-abs"]) {
+      expect(findByClass(page.root, cls).style.opacity).toBe("0");
+    }
+    expect(findByClass(page.root, "cq-grid-small").style.opacity).toBe("1");
+  });
+
+  test("evaluates arithmetic @media calc/min/max/clamp/vw bounds and comments", () => {
+    const html = `<!doctype html><html><head><style>
+      .a, .b, .c, .d, .e { display: none; }
+      @media (width < calc(20rem + 140px)) { .a { display: block; } }
+      @media (width < min(450px, 40rem)) { .b { display: block; } }
+      @media (width < max(410px, 40rem)) { .c { display: block; } }
+      @media (width < clamp(400px, 70vw, 600px)) { .d { display: block; } }
+      @media (width/*c*/< 40rem) { .e { display: block; } }
+    </style></head><body>
+      <div class="a">A</div><div class="b">B</div><div class="c">C</div><div class="d">D</div><div class="e">E</div>
+    </body></html>`;
+    const narrow = runHtml(html, 390, false).page;
+    for (const cls of ["a", "b", "c", "d", "e"]) {
+      expect(findByClass(narrow.root, cls).style.display).toBe("block");
+    }
+    const wide = runHtml(html, 700, false).page;
+    for (const cls of ["a", "b", "c", "d", "e"]) {
+      expect(findByClass(wide.root, cls).style.display).toBe("none");
+    }
+  });
 });

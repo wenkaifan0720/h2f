@@ -9,6 +9,7 @@ import { serializeOuter } from "parse5";
 import { adapter } from "parse5-htmlparser2-tree-adapter";
 import { parseHtml, parseXhtml } from "./parse.ts";
 import { viewport, type Style } from "./computed";
+import { estimateBox, type BoxEst } from "./container.ts";
 
 export const SVG_NS = "http://www.w3.org/2000/svg";
 const PROBE = "rgb(1, 2, 3)";
@@ -49,129 +50,28 @@ let activeSvgContainer: SvgContainerSize | null = null;
 function svgResolveContainerSize(svg: Element, ctx: SvgCtx): SvgContainerSize | null {
   const vp = viewport();
   if (!(vp.width > 0 && vp.height > 0)) return null;
-  const px = (raw: string | undefined): number | null => {
-    if (!raw) return null;
-    const m = /^([+-]?(?:\d+\.?\d*|\.\d+)(?:e[+-]?\d+)?)px$/i.exec(raw.trim());
-    if (!m) return null;
-    const n = Number.parseFloat(m[1]!);
-    return Number.isFinite(n) ? n : null;
-  };
-  const evalLen = (raw: string | undefined, avail: number, cs: Style, cq: SvgContainerSize): number | null => {
-    if (!raw) return null;
-    const s = raw.trim();
-    if (!s || /^(?:auto|none|normal|max-content|min-content|fit-content|stretch)$/i.test(s)) return null;
-    const direct = px(s);
-    if (direct !== null) return direct;
-    const prev = activeSvgContainer;
-    activeSvgContainer = cq;
-    try {
-      return svgEvalCalc(s, "px", avail, cs);
-    } finally {
-      activeSvgContainer = prev;
-    }
-  };
   const ancestors: Element[] = [];
   for (let p = svg.parent; p && isEl(p); p = p.parent) {
     ancestors.push(p);
   }
   ancestors.reverse();
-  let availW = vp.width;
-  let availH = vp.height;
-  let cqW = vp.width;
-  let cqH = vp.height;
+  const rootFs = ancestors.length ? (ctx.cs(ancestors[0]!).rootFontSize() || 16) : 16;
+  let prevEl: Element | null = null;
+  let prevCs: Style | null = null;
+  let prevBox: BoxEst | null = null;
   for (const anc of ancestors) {
     const tag = anc.name.toLowerCase();
     if (tag === "html" || tag === "body") continue;
     const pcs = ctx.cs(anc);
     const disp = pcs.resolved("display").trim().toLowerCase();
     if (disp === "contents") continue;
-    const cq: SvgContainerSize = { w: cqW, h: cqH };
-    const isContentBox = pcs.resolved("box-sizing").trim().toLowerCase() === "content-box";
-    const padX = (evalLen(pcs.resolved("padding-left"), availW, pcs, cq) ?? 0) + (evalLen(pcs.resolved("padding-right"), availW, pcs, cq) ?? 0);
-    const bL = /^(?:none|hidden)$/i.test(pcs.resolved("border-left-style")) ? 0 : (px(pcs.resolved("border-left-width")) ?? 0);
-    const bR = /^(?:none|hidden)$/i.test(pcs.resolved("border-right-style")) ? 0 : (px(pcs.resolved("border-right-width")) ?? 0);
-    const edgeX = padX + bL + bR;
-    const mL = evalLen(pcs.resolved("margin-left"), availW, pcs, cq) ?? 0;
-    const mR = evalLen(pcs.resolved("margin-right"), availW, pcs, cq) ?? 0;
-    const toOuterW = (v: number): number => (isContentBox ? v + edgeX : v);
-    const declW = evalLen(pcs.resolved("width"), availW, pcs, cq);
-    let outerW: number | null = declW !== null ? toOuterW(declW) : null;
-    if (outerW === null) {
-      const parentEl = anc.parent && isEl(anc.parent) ? anc.parent : null;
-      const parentCs = parentEl ? ctx.cs(parentEl) : null;
-      const parentDisp = parentCs?.resolved("display").trim().toLowerCase() ?? "";
-      const parentDir = parentCs?.resolved("flex-direction").trim().toLowerCase() ?? "row";
-      const isFlexRow = (parentDisp === "flex" || parentDisp === "inline-flex") && !parentDir.startsWith("column");
-      if (isFlexRow && parentEl) {
-        const myGrow = Number.parseFloat(pcs.resolved("flex-grow")) || 0;
-        if (myGrow > 0) {
-          const gap = evalLen(parentCs!.resolved("column-gap"), availW, parentCs!, cq) ?? evalLen(parentCs!.resolved("gap"), availW, parentCs!, cq) ?? 0;
-          const sibs = parentEl.children.filter((c): c is Element => isEl(c) && ctx.cs(c).resolved("display").trim().toLowerCase() !== "none");
-          let fixedSum = Math.max(0, sibs.length - 1) * gap;
-          let growSum = 0;
-          let ok = true;
-          for (const sib of sibs) {
-            const scs = ctx.cs(sib);
-            const g = Number.parseFloat(scs.resolved("flex-grow")) || 0;
-            const sw = evalLen(scs.resolved("width"), availW, scs, cq);
-            const sb = evalLen(scs.resolved("flex-basis"), availW, scs, cq);
-            if (g > 0) {
-              growSum += g;
-              if (sb !== null && sb > 0) fixedSum += sb;
-            } else if (sw !== null) {
-              const sIsCb = scs.resolved("box-sizing").trim().toLowerCase() === "content-box";
-              const sEdge = sIsCb
-                ? (px(scs.resolved("padding-left")) ?? 0) + (px(scs.resolved("padding-right")) ?? 0) +
-                  (/^(?:none|hidden)$/i.test(scs.resolved("border-left-style")) ? 0 : (px(scs.resolved("border-left-width")) ?? 0)) +
-                  (/^(?:none|hidden)$/i.test(scs.resolved("border-right-style")) ? 0 : (px(scs.resolved("border-right-width")) ?? 0))
-                : 0;
-              fixedSum += sw + sEdge;
-            } else {
-              ok = false;
-              break;
-            }
-          }
-          if (ok && growSum > 0) {
-            const myBasis = evalLen(pcs.resolved("flex-basis"), availW, pcs, cq) ?? 0;
-            outerW = Math.max(0, myBasis + ((availW - fixedSum) * myGrow) / growSum - mL - mR);
-          }
-        }
-      } else if (disp !== "inline" && disp !== "inline-block" && disp !== "inline-flex" && disp !== "inline-grid") {
-        outerW = Math.max(0, availW - mL - mR);
-      }
-    }
-    if (outerW !== null) {
-      const maxW = evalLen(pcs.resolved("max-width"), availW, pcs, cq);
-      const minW = evalLen(pcs.resolved("min-width"), availW, pcs, cq);
-      if (maxW !== null) outerW = Math.min(outerW, toOuterW(maxW));
-      if (minW !== null) outerW = Math.max(outerW, toOuterW(minW));
-    }
-    const contentW = outerW !== null ? Math.max(0, outerW - edgeX) : availW;
-
-    const padY = (evalLen(pcs.resolved("padding-top"), availW, pcs, cq) ?? 0) + (evalLen(pcs.resolved("padding-bottom"), availW, pcs, cq) ?? 0);
-    const bT = /^(?:none|hidden)$/i.test(pcs.resolved("border-top-style")) ? 0 : (px(pcs.resolved("border-top-width")) ?? 0);
-    const bB = /^(?:none|hidden)$/i.test(pcs.resolved("border-bottom-style")) ? 0 : (px(pcs.resolved("border-bottom-width")) ?? 0);
-    const edgeY = padY + bT + bB;
-    const toOuterH = (v: number): number => (isContentBox ? v + edgeY : v);
-    const declH = evalLen(pcs.resolved("height"), availH, pcs, cq);
-    let outerH: number | null = declH !== null ? toOuterH(declH) : null;
-    if (outerH !== null) {
-      const maxH = evalLen(pcs.resolved("max-height"), availH, pcs, cq);
-      const minH = evalLen(pcs.resolved("min-height"), availH, pcs, cq);
-      if (maxH !== null) outerH = Math.min(outerH, toOuterH(maxH));
-      if (minH !== null) outerH = Math.max(outerH, toOuterH(minH));
-    }
-    const contentH = outerH !== null ? Math.max(0, outerH - edgeY) : null;
-
-    availW = contentW;
-    if (contentH !== null) availH = contentH;
-    const ct = pcs.resolved("container-type").trim().toLowerCase();
-    if (ct && ct !== "normal") {
-      if (ct.includes("inline-size") || ct === "size") cqW = contentW;
-      if (ct === "size" && contentH !== null) cqH = contentH;
-    }
+    const box = estimateBox(anc, pcs, prevEl, prevBox, prevCs, (sib) => ctx.cs(sib), rootFs, vp.width, vp.height);
+    prevEl = anc;
+    prevCs = pcs;
+    prevBox = box;
   }
-  return { w: cqW, h: cqH };
+  const active = prevBox?.containers.at(-1);
+  return { w: active?.inlineSize ?? vp.width, h: active?.blockSize ?? vp.height };
 }
 
 export function svgMarkup(svg: Element, ctx: SvgCtx): string {

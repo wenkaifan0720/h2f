@@ -96,24 +96,35 @@ function parseCond(s0: string, msgs?: Messages, at = ""): ContainerExpr | null {
   return ops.includes("or") ? { k: "or", xs: parsed } : { k: "and", xs: parsed };
 }
 
-function resolveQueryPx(v: string, fontSize: number, rootFontSize: number, vw: number, vh: number): number | null {
-  const m = /^(-?[\d.]+)(px|em|rem|vw|vh|ch|pt|pc|in|cm|mm)?$/i.exec(v.trim());
+function resolveQueryPx(v: string, fontSize: number, rootFontSize: number, vw: number, vh: number, cq?: { w: number; h: number }): number | null {
+  const m = /^([+-]?(?:\d+\.?\d*|\.\d+)(?:e[+-]?\d+)?)(px|em|rem|ch|pt|pc|in|cm|mm|q|(?:s|l|d)?(?:vw|vh|vi|vb|vmin|vmax)|cqw|cqh|cqi|cqb|cqmin|cqmax)?$/i.exec(v.trim());
   if (!m) return null;
   const n = parseFloat(m[1]!);
   if (!Number.isFinite(n)) return null;
-  switch ((m[2] ?? "px").toLowerCase()) {
+  const u = (m[2] ?? "px").toLowerCase();
+  switch (u) {
     case "px": return n;
     case "em": return n * fontSize;
     case "rem": return n * rootFontSize;
-    case "vw": return (n * vw) / 100;
-    case "vh": return (n * vh) / 100;
     case "ch": return n * fontSize * 0.5;
     case "pt": return (n * 96) / 72;
     case "pc": return (n * 96) / 6;
     case "in": return n * 96;
     case "cm": return (n * 96) / 2.54;
     case "mm": return (n * 96) / 25.4;
-    default: return null;
+    case "q": return (n * 96) / 101.6;
+    case "cqw": case "cqi": return (n * (cq?.w ?? vw)) / 100;
+    case "cqh": case "cqb": return (n * (cq?.h ?? vh)) / 100;
+    case "cqmin": return (n * Math.min(cq?.w ?? vw, cq?.h ?? vh)) / 100;
+    case "cqmax": return (n * Math.max(cq?.w ?? vw, cq?.h ?? vh)) / 100;
+    default: {
+      const base = u.replace(/^[sld]/, "");
+      if (base === "vw" || base === "vi") return (n * vw) / 100;
+      if (base === "vh" || base === "vb") return (n * vh) / 100;
+      if (base === "vmin") return (n * Math.min(vw, vh)) / 100;
+      if (base === "vmax") return (n * Math.max(vw, vh)) / 100;
+      return null;
+    }
   }
 }
 
@@ -225,7 +236,7 @@ export function containerQueriesMatch(
 // ---------------------------------------------------------------------------
 
 /** Resolve a CSS length/percentage/calc/min/max/clamp against a reference size `pctBase`. */
-function evalLength(raw: string | undefined, pctBase: number, fontSize: number, rootFontSize: number, vw: number, vh: number): number | null {
+function evalLength(raw: string | undefined, pctBase: number, fontSize: number, rootFontSize: number, vw: number, vh: number, cq?: { w: number; h: number }): number | null {
   if (!raw) return null;
   const s = raw.trim().toLowerCase();
   if (!s || s === "auto" || s === "none" || s === "min-content" || s === "max-content" || s === "fit-content") return null;
@@ -234,14 +245,14 @@ function evalLength(raw: string | undefined, pctBase: number, fontSize: number, 
     const n = parseFloat(s.slice(0, -1));
     return Number.isFinite(n) ? (n * pctBase) / 100 : null;
   }
-  const simple = resolveQueryPx(s, fontSize, rootFontSize, vw, vh);
+  const simple = resolveQueryPx(s, fontSize, rootFontSize, vw, vh, cq);
   if (simple !== null) return simple;
   const fn = /^(calc|min|max|clamp)\((.*)\)$/.exec(s);
   if (!fn) return null;
   const kind = fn[1]!;
   const inner = fn[2]!;
-  if (kind === "calc") return evalCalc(inner, pctBase, fontSize, rootFontSize, vw, vh);
-  const args = splitTopComma(inner).map((a) => evalCalc(a, pctBase, fontSize, rootFontSize, vw, vh));
+  if (kind === "calc") return evalCalc(inner, pctBase, fontSize, rootFontSize, vw, vh, cq);
+  const args = splitTopComma(inner).map((a) => evalCalc(a, pctBase, fontSize, rootFontSize, vw, vh, cq));
   if (args.some((x) => x === null)) return null;
   const nums = args as number[];
   if (kind === "min") return Math.min(...nums);
@@ -267,7 +278,7 @@ function splitTopComma(s: string): string[] {
   return out;
 }
 
-function evalCalc(expr: string, pctBase: number, fontSize: number, rootFontSize: number, vw: number, vh: number): number | null {
+function evalCalc(expr: string, pctBase: number, fontSize: number, rootFontSize: number, vw: number, vh: number, cq?: { w: number; h: number }): number | null {
   const s = expr.trim();
   if (!s) return null;
   // Split top-level + and - (with surrounding spaces as CSS calc requires).
@@ -289,7 +300,7 @@ function evalCalc(expr: string, pctBase: number, fontSize: number, rootFontSize:
   if (terms.length > 1) {
     let total = 0;
     for (const t of terms) {
-      const v = evalCalc(t.text, pctBase, fontSize, rootFontSize, vw, vh);
+      const v = evalCalc(t.text, pctBase, fontSize, rootFontSize, vw, vh, cq);
       if (v === null) return null;
       total += t.sign * v;
     }
@@ -309,16 +320,16 @@ function evalCalc(expr: string, pctBase: number, fontSize: number, rootFontSize:
     }
   }
   if (mulAt > 0) {
-    const a = evalCalc(s.slice(0, mulAt), pctBase, fontSize, rootFontSize, vw, vh);
-    const b = evalCalc(s.slice(mulAt + 1), pctBase, fontSize, rootFontSize, vw, vh);
+    const a = evalCalc(s.slice(0, mulAt), pctBase, fontSize, rootFontSize, vw, vh, cq);
+    const b = evalCalc(s.slice(mulAt + 1), pctBase, fontSize, rootFontSize, vw, vh, cq);
     if (a === null || b === null) return null;
     if (mulOp === "*") return a * b;
     return b === 0 ? null : a / b;
   }
-  if (s.startsWith("(") && s.endsWith(")")) return evalCalc(s.slice(1, -1), pctBase, fontSize, rootFontSize, vw, vh);
+  if (s.startsWith("(") && s.endsWith(")")) return evalCalc(s.slice(1, -1), pctBase, fontSize, rootFontSize, vw, vh, cq);
   const numOnly = /^-?[\d.]+$/.exec(s);
   if (numOnly) return parseFloat(s);
-  return evalLength(s, pctBase, fontSize, rootFontSize, vw, vh);
+  return evalLength(s, pctBase, fontSize, rootFontSize, vw, vh, cq);
 }
 
 type GridTrack = { min: number; max: number; fr: number };
@@ -465,9 +476,132 @@ export type BoxEst = {
   contentW: number;
   contentH: number | null;
   containers: QueryContainer[];
-  /** For grid/flex containers: precomputed child -> allocated cell width map. */
+  /** Containing block width/height for absolutely positioned descendants (nearest positioned ancestor's padding box). */
+  cbW?: number;
+  cbH?: number | null;
+  /** For grid containers: precomputed child -> allocated cell width map. */
   gridChildW?: Map<Element, number>;
+  /** For flex-row containers: precomputed child -> resolved border-box width map (CSS Flexbox §9.7). */
+  flexChildW?: Map<Element, number>;
 };
+
+type FlexRowItem = {
+  kid: Element;
+  basisBorder: number;
+  basisInner: number;
+  marginH: number;
+  grow: number;
+  shrink: number;
+  minBorder: number;
+  maxBorder: number;
+  hypBorder: number;
+  definite: boolean;
+};
+
+/** CSS Flexbox §9.3 / §9.7 single- & multi-line row width solver returning border-box width per child. */
+function solveFlexRowWidths(items: FlexRowItem[], parentW: number, gap: number, wraps: boolean): Map<Element, number> {
+  const out = new Map<Element, number>();
+  if (!items.length || !items.every((it) => it.definite || it.grow > 0)) return out;
+  const lines: FlexRowItem[][] = [];
+  if (wraps) {
+    let cur: FlexRowItem[] = [];
+    let curOuter = 0;
+    for (const it of items) {
+      const outer = it.hypBorder + it.marginH;
+      if (cur.length > 0 && curOuter + gap + outer > parentW + 0.01) {
+        lines.push(cur);
+        cur = [it];
+        curOuter = outer;
+      } else {
+        curOuter += (cur.length > 0 ? gap : 0) + outer;
+        cur.push(it);
+      }
+    }
+    if (cur.length) lines.push(cur);
+  } else {
+    lines.push(items);
+  }
+
+  for (const line of lines) {
+    const totalGap = Math.max(0, line.length - 1) * gap;
+    const hypTotal = totalGap + line.reduce((acc, it) => acc + it.hypBorder + it.marginH, 0);
+    const growing = hypTotal < parentW;
+    const frozen = line.map((it) => (growing ? it.grow <= 0 : it.shrink <= 0));
+    const target = line.map((it, idx) => (frozen[idx] ? it.hypBorder : it.basisBorder));
+    for (let idx = 0; idx < line.length; idx++) {
+      if (frozen[idx]) continue;
+      const it = line[idx]!;
+      if ((growing && it.basisBorder > it.hypBorder) || (!growing && it.basisBorder < it.hypBorder)) {
+        target[idx] = it.hypBorder;
+        frozen[idx] = true;
+      }
+    }
+    const initialFree = parentW - totalGap - line.reduce((acc, it, idx) => acc + (frozen[idx] ? target[idx]! : it.basisBorder) + it.marginH, 0);
+    for (let iter = 0; iter <= line.length + 1; iter++) {
+      if (frozen.every(Boolean)) break;
+      let remFree = parentW - totalGap - line.reduce((acc, it, idx) => acc + (frozen[idx] ? target[idx]! : it.basisBorder) + it.marginH, 0);
+      const sumFlex = line.reduce((acc, it, idx) => acc + (frozen[idx] ? 0 : growing ? it.grow : it.shrink), 0);
+      if (sumFlex < 1) {
+        const cap = initialFree * sumFlex;
+        if (Math.abs(cap) < Math.abs(remFree)) remFree = cap;
+      }
+      if (remFree !== 0) {
+        if (growing) {
+          if (sumFlex > 0) {
+            for (let idx = 0; idx < line.length; idx++) {
+              if (!frozen[idx]) target[idx] = line[idx]!.basisBorder + (remFree * line[idx]!.grow) / sumFlex;
+            }
+          }
+        } else {
+          const scaledSum = line.reduce((acc, it, idx) => acc + (frozen[idx] ? 0 : it.shrink * Math.max(0, it.basisInner)), 0);
+          if (scaledSum > 0) {
+            for (let idx = 0; idx < line.length; idx++) {
+              if (!frozen[idx]) {
+                const w = line[idx]!.shrink * Math.max(0, line[idx]!.basisInner);
+                target[idx] = line[idx]!.basisBorder + (remFree * w) / scaledSum;
+              }
+            }
+          } else if (sumFlex > 0) {
+            for (let idx = 0; idx < line.length; idx++) {
+              if (!frozen[idx]) target[idx] = line[idx]!.basisBorder + (remFree * line[idx]!.shrink) / sumFlex;
+            }
+          }
+        }
+      } else {
+        for (let idx = 0; idx < line.length; idx++) {
+          if (!frozen[idx]) target[idx] = line[idx]!.basisBorder;
+        }
+      }
+      let totalViolation = 0;
+      const clamped: number[] = [];
+      for (let idx = 0; idx < line.length; idx++) {
+        if (frozen[idx]) { clamped.push(target[idx]!); continue; }
+        const it = line[idx]!;
+        const c = Math.max(it.minBorder, Math.min(it.maxBorder, Math.max(0, target[idx]!)));
+        totalViolation += c - target[idx]!;
+        clamped.push(c);
+      }
+      if (Math.abs(totalViolation) <= 1e-6) {
+        for (let idx = 0; idx < line.length; idx++) {
+          if (!frozen[idx]) { target[idx] = clamped[idx]!; frozen[idx] = true; }
+        }
+        break;
+      }
+      for (let idx = 0; idx < line.length; idx++) {
+        if (frozen[idx]) continue;
+        const diff = clamped[idx]! - target[idx]!;
+        if ((totalViolation > 0 && diff > 1e-6) || (totalViolation < 0 && diff < -1e-6)) {
+          target[idx] = clamped[idx]!;
+          frozen[idx] = true;
+        }
+      }
+    }
+    for (let idx = 0; idx < line.length; idx++) {
+      out.set(line[idx]!.kid, Math.max(0, target[idx]!));
+    }
+  }
+  return out;
+}
 
 /** Compute an element's estimated content width and active `@container` stack top-down. */
 export function estimateBox(
@@ -484,12 +618,17 @@ export function estimateBox(
   const fs = cs.fontSize() || 16;
   const parentW = parentBox ? parentBox.contentW : vw;
   const parentH = parentBox?.contentH ?? vh;
+  const lastParentCq = parentBox?.containers.at(-1);
+  const cq = { w: lastParentCq?.inlineSize ?? vw, h: lastParentCq?.blockSize ?? vh };
 
   // Determine the containing block inline width available to `el`.
   let availW = parentW;
+  let flexAllocatedW: number | undefined;
   const pos = cs.get("position");
   if (pos === "fixed") {
     availW = vw;
+  } else if (pos === "absolute") {
+    availW = parentBox?.cbW ?? vw;
   } else if (parent && parentBox && parentCs) {
     const pDisp = parentCs.get("display");
     if (pDisp === "grid" || pDisp === "inline-grid") {
@@ -497,7 +636,7 @@ export function estimateBox(
         const map = new Map<Element, number>();
         parentBox.gridChildW = map;
         const pFs = parentCs.fontSize() || 16;
-        const gap = evalLength(parentCs.get("column-gap"), parentW, pFs, rootFontSize, vw, vh) ?? 0;
+        const gap = evalLength(parentCs.get("column-gap"), parentW, pFs, rootFontSize, vw, vh, cq) ?? 0;
         const cols = resolveGridColumns(parentCs.get("grid-template-columns"), gap, parentW, pFs, rootFontSize, vw, vh);
         if (cols && cols.length) {
           let cursor = 0;
@@ -515,84 +654,123 @@ export function estimateBox(
           }
         }
       }
-      if (pos !== "absolute") {
-        const cellW = parentBox.gridChildW.get(el);
-        if (cellW !== undefined) availW = cellW;
-      }
+      const cellW = parentBox.gridChildW.get(el);
+      if (cellW !== undefined) availW = cellW;
     } else if ((pDisp === "flex" || pDisp === "inline-flex") && !parentCs.get("flex-direction").startsWith("column")) {
-      if (!parentBox.gridChildW) {
-        const map = new Map<Element, number>();
-        parentBox.gridChildW = map;
+      if (!parentBox.flexChildW) {
         const pFs = parentCs.fontSize() || 16;
-        const gap = evalLength(parentCs.get("column-gap"), parentW, pFs, rootFontSize, vw, vh) ?? 0;
-        const items: { kid: Element; basis: number; grow: number; definite: boolean }[] = [];
+        const gap = evalLength(parentCs.get("column-gap"), parentW, pFs, rootFontSize, vw, vh, cq) ?? 0;
+        const wraps = /^(?:wrap|wrap-reverse)$/i.test(parentCs.get("flex-wrap").trim());
+        const items: FlexRowItem[] = [];
         for (const kid of elementChildren(parent)) {
           const kcs = kid === el ? cs : siblingStyle(kid);
           const kd = kcs.get("display");
           const kp = kcs.get("position");
           if (kd === "none" || kp === "absolute" || kp === "fixed") continue;
           const kFs = kcs.fontSize() || 16;
-          const fb = kcs.get("flex-basis");
-          const bLen = fb && fb !== "auto" ? evalLength(fb, parentW, kFs, rootFontSize, vw, vh) : evalLength(kcs.get("width"), parentW, kFs, rootFontSize, vw, vh);
-          const grow = Math.max(0, parseFloat(kcs.get("flex-grow")) || 0);
-          items.push({ kid, basis: bLen ?? 0, grow, definite: bLen !== null });
+          const kBorderBox = kcs.get("box-sizing") === "border-box";
+          const kBl = /^(?:none|hidden)$/i.test(kcs.get("border-left-style")) ? 0 : (evalLength(kcs.get("border-left-width"), parentW, kFs, rootFontSize, vw, vh, cq) ?? 0);
+          const kBr = /^(?:none|hidden)$/i.test(kcs.get("border-right-style")) ? 0 : (evalLength(kcs.get("border-right-width"), parentW, kFs, rootFontSize, vw, vh, cq) ?? 0);
+          const kPl = evalLength(kcs.get("padding-left"), parentW, kFs, rootFontSize, vw, vh, cq) ?? 0;
+          const kPr = evalLength(kcs.get("padding-right"), parentW, kFs, rootFontSize, vw, vh, cq) ?? 0;
+          const kPb = kBl + kBr + kPl + kPr;
+          const kMl = evalLength(kcs.get("margin-left"), parentW, kFs, rootFontSize, vw, vh, cq) ?? 0;
+          const kMr = evalLength(kcs.get("margin-right"), parentW, kFs, rootFontSize, vw, vh, cq) ?? 0;
+          const fb = kcs.get("flex-basis").trim();
+          const bLen = fb && fb !== "auto" && fb !== "content"
+            ? evalLength(fb, parentW, kFs, rootFontSize, vw, vh, cq)
+            : evalLength(kcs.get("width"), parentW, kFs, rootFontSize, vw, vh, cq);
+          const basisBorder = bLen !== null ? (kBorderBox ? bLen : bLen + kPb) : 0;
+          const basisInner = bLen !== null ? (kBorderBox ? Math.max(0, bLen - kPb) : bLen) : 0;
+          const growRaw = parseFloat(kcs.get("flex-grow"));
+          const shrinkRaw = parseFloat(kcs.get("flex-shrink"));
+          const grow = Number.isFinite(growRaw) ? Math.max(0, growRaw) : 0;
+          const shrink = Number.isFinite(shrinkRaw) ? Math.max(0, shrinkRaw) : 1;
+          const kMinRaw = evalLength(kcs.get("min-width"), parentW, kFs, rootFontSize, vw, vh, cq);
+          const kMaxRaw = evalLength(kcs.get("max-width"), parentW, kFs, rootFontSize, vw, vh, cq);
+          const minBorder = kMinRaw !== null ? Math.max(kPb, kBorderBox ? kMinRaw : kMinRaw + kPb) : kPb;
+          const maxBorder = kMaxRaw !== null ? Math.max(minBorder, kBorderBox ? kMaxRaw : kMaxRaw + kPb) : Infinity;
+          const hypBorder = Math.max(minBorder, Math.min(maxBorder, basisBorder));
+          items.push({ kid, basisBorder, basisInner, marginH: kMl + kMr, grow, shrink, minBorder, maxBorder, hypBorder, definite: bLen !== null });
         }
-        if (items.length && items.every((it) => it.definite || it.grow > 0)) {
-          const totalGap = Math.max(0, items.length - 1) * gap;
-          const sumBasis = items.reduce((a, b) => a + b.basis, 0);
-          const sumGrow = items.reduce((a, b) => a + b.grow, 0);
-          const free = Math.max(0, parentW - totalGap - sumBasis);
-          for (const it of items) {
-            const share = it.basis + (sumGrow > 0 ? (free * it.grow) / sumGrow : 0);
-            if (share > 0) map.set(it.kid, share);
-          }
-        }
+        parentBox.flexChildW = solveFlexRowWidths(items, parentW, gap, wraps);
       }
-      if (pos !== "absolute") {
-        const cellW = parentBox.gridChildW.get(el);
-        if (cellW !== undefined) availW = cellW;
-      }
+      flexAllocatedW = parentBox.flexChildW.get(el);
     }
   }
 
-  const ml = evalLength(cs.get("margin-left"), availW, fs, rootFontSize, vw, vh) ?? 0;
-  const mr = evalLength(cs.get("margin-right"), availW, fs, rootFontSize, vw, vh) ?? 0;
-  const bl = evalLength(cs.get("border-left-width"), availW, fs, rootFontSize, vw, vh) ?? 0;
-  const br = evalLength(cs.get("border-right-width"), availW, fs, rootFontSize, vw, vh) ?? 0;
-  const pl = evalLength(cs.get("padding-left"), availW, fs, rootFontSize, vw, vh) ?? 0;
-  const pr = evalLength(cs.get("padding-right"), availW, fs, rootFontSize, vw, vh) ?? 0;
+  const ml = evalLength(cs.get("margin-left"), availW, fs, rootFontSize, vw, vh, cq) ?? 0;
+  const mr = evalLength(cs.get("margin-right"), availW, fs, rootFontSize, vw, vh, cq) ?? 0;
+  const bl = /^(?:none|hidden)$/i.test(cs.get("border-left-style")) ? 0 : (evalLength(cs.get("border-left-width"), availW, fs, rootFontSize, vw, vh, cq) ?? 0);
+  const br = /^(?:none|hidden)$/i.test(cs.get("border-right-style")) ? 0 : (evalLength(cs.get("border-right-width"), availW, fs, rootFontSize, vw, vh, cq) ?? 0);
+  const pl = evalLength(cs.get("padding-left"), availW, fs, rootFontSize, vw, vh, cq) ?? 0;
+  const pr = evalLength(cs.get("padding-right"), availW, fs, rootFontSize, vw, vh, cq) ?? 0;
   const padBorderH = bl + br + pl + pr;
   const borderBox = cs.get("box-sizing") === "border-box";
 
-  let w = evalLength(cs.get("width"), availW, fs, rootFontSize, vw, vh);
   let borderW: number;
-  if (w !== null) {
-    borderW = borderBox ? w : w + padBorderH;
+  if (flexAllocatedW !== undefined) {
+    // Flex-row used main size (CSS Flexbox §9.7) already incorporates flex-basis, width, min/max, and margins.
+    borderW = flexAllocatedW;
   } else {
-    borderW = Math.max(0, availW - ml - mr);
-  }
-  const maxW = evalLength(cs.get("max-width"), availW, fs, rootFontSize, vw, vh);
-  if (maxW !== null) {
-    const cap = borderBox ? maxW : maxW + padBorderH;
-    borderW = Math.min(borderW, cap);
-  }
-  const minW = evalLength(cs.get("min-width"), availW, fs, rootFontSize, vw, vh);
-  if (minW !== null) {
-    const floor = borderBox ? minW : minW + padBorderH;
-    borderW = Math.max(borderW, floor);
+    const w = evalLength(cs.get("width"), availW, fs, rootFontSize, vw, vh, cq);
+    if (w !== null) {
+      borderW = borderBox ? w : w + padBorderH;
+    } else if (pos === "absolute" || pos === "fixed") {
+      const leftPx = evalLength(cs.get("left"), availW, fs, rootFontSize, vw, vh, cq);
+      const rightPx = evalLength(cs.get("right"), availW, fs, rootFontSize, vw, vh, cq);
+      if (leftPx !== null && rightPx !== null) {
+        borderW = Math.max(0, availW - leftPx - rightPx - ml - mr);
+      } else {
+        borderW = Math.max(0, availW - ml - mr);
+      }
+    } else {
+      borderW = Math.max(0, availW - ml - mr);
+    }
+    const maxW = evalLength(cs.get("max-width"), availW, fs, rootFontSize, vw, vh, cq);
+    if (maxW !== null) {
+      const cap = borderBox ? maxW : maxW + padBorderH;
+      borderW = Math.min(borderW, cap);
+    }
+    const minW = evalLength(cs.get("min-width"), availW, fs, rootFontSize, vw, vh, cq);
+    if (minW !== null) {
+      const floor = borderBox ? minW : minW + padBorderH;
+      borderW = Math.max(borderW, floor);
+    }
   }
   const contentW = Math.max(0, borderW - padBorderH);
 
-  // Block size (only definite when explicitly specified).
+  // Block size (only definite when explicitly specified or opposing top+bottom on abs/fixed).
   let contentH: number | null = null;
-  const h = evalLength(cs.get("height"), parentH, fs, rootFontSize, vw, vh);
+  const hRef = pos === "fixed" ? vh : pos === "absolute" ? (parentBox?.cbH ?? vh) : parentH;
+  const bt = /^(?:none|hidden)$/i.test(cs.get("border-top-style")) ? 0 : (evalLength(cs.get("border-top-width"), availW, fs, rootFontSize, vw, vh, cq) ?? 0);
+  const bb = /^(?:none|hidden)$/i.test(cs.get("border-bottom-style")) ? 0 : (evalLength(cs.get("border-bottom-width"), availW, fs, rootFontSize, vw, vh, cq) ?? 0);
+  const pt = evalLength(cs.get("padding-top"), availW, fs, rootFontSize, vw, vh, cq) ?? 0;
+  const pb = evalLength(cs.get("padding-bottom"), availW, fs, rootFontSize, vw, vh, cq) ?? 0;
+  let borderH: number | null = null;
+  const h = evalLength(cs.get("height"), hRef, fs, rootFontSize, vw, vh, cq);
   if (h !== null) {
-    const bt = evalLength(cs.get("border-top-width"), availW, fs, rootFontSize, vw, vh) ?? 0;
-    const bb = evalLength(cs.get("border-bottom-width"), availW, fs, rootFontSize, vw, vh) ?? 0;
-    const pt = evalLength(cs.get("padding-top"), availW, fs, rootFontSize, vw, vh) ?? 0;
-    const pb = evalLength(cs.get("padding-bottom"), availW, fs, rootFontSize, vw, vh) ?? 0;
-    contentH = Math.max(0, borderBox ? h - bt - bb - pt - pb : h);
+    borderH = borderBox ? h : h + bt + bb + pt + pb;
+  } else if (pos === "absolute" || pos === "fixed") {
+    const topPx = evalLength(cs.get("top"), hRef, fs, rootFontSize, vw, vh, cq);
+    const botPx = evalLength(cs.get("bottom"), hRef, fs, rootFontSize, vw, vh, cq);
+    if (topPx !== null && botPx !== null) {
+      const mt = evalLength(cs.get("margin-top"), availW, fs, rootFontSize, vw, vh, cq) ?? 0;
+      const mb = evalLength(cs.get("margin-bottom"), availW, fs, rootFontSize, vw, vh, cq) ?? 0;
+      borderH = Math.max(0, hRef - topPx - botPx - mt - mb);
+    }
   }
+  if (borderH !== null) {
+    const maxH = evalLength(cs.get("max-height"), hRef, fs, rootFontSize, vw, vh, cq);
+    if (maxH !== null) borderH = Math.min(borderH, borderBox ? maxH : maxH + bt + bb + pt + pb);
+    const minH = evalLength(cs.get("min-height"), hRef, fs, rootFontSize, vw, vh, cq);
+    if (minH !== null) borderH = Math.max(borderH, borderBox ? minH : minH + bt + bb + pt + pb);
+    contentH = Math.max(0, borderH - bt - bb - pt - pb);
+  }
+
+  const isPositioned = pos !== "static" && pos !== "";
+  const cbW = isPositioned ? Math.max(0, borderW - bl - br) : (parentBox?.cbW ?? vw);
+  const cbH = isPositioned ? (borderH !== null ? Math.max(0, borderH - bt - bb) : null) : (parentBox?.cbH ?? vh);
 
   const baseStack = parentBox ? parentBox.containers : [];
   const ctype = cs.get("container-type").trim().toLowerCase();
@@ -613,5 +791,5 @@ export function estimateBox(
       },
     ];
   }
-  return { contentW, contentH, containers };
+  return { contentW, contentH, containers, cbW, cbH };
 }

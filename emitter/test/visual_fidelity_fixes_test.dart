@@ -509,5 +509,88 @@ void main() {
       tokens.frozen = true;
       expect(em.render(), contains("'12/12/2026'"));
     });
+
+    test('percentage SVG inside finite FlexCell does not double-multiply widthFactor', () {
+      final dart = _emit(
+        _el(
+          'body',
+          id: 'e0',
+          style: const {'display': 'flex', 'flex-direction': 'column'},
+          kids: [
+            _el(
+              'svg',
+              id: 'e1',
+              style: const {'display': 'block', 'width': '50%', 'height': '24px'},
+              svg: '<svg width="50%" height="24" viewBox="0 0 24 24" xmlns="http://www.w3.org/2000/svg">'
+                  '<rect x="78" y="5" width="10" height="12" fill="red"/></svg>',
+            ),
+          ],
+        ),
+      );
+      expect(dart, contains('crossSizeFraction: 0.5'));
+      expect(dart, contains('box.maxWidth.isFinite && box.maxWidth > 0 ? box.maxWidth : context.w * 0.5'));
+      expect(dart, isNot(contains('? box.maxWidth : context.w) * 0.5')));
+    });
+
+    test('fluid 100% overflow="visible" SVG computes dynamic letterbox centering offset', () {
+      final dart = _emit(
+        _el(
+          'body',
+          id: 'e0',
+          style: const {'display': 'flex', 'flex-direction': 'column'},
+          kids: [
+            _el(
+              'svg',
+              id: 'e1',
+              style: const {'display': 'block', 'width': '100%', 'height': '24px', 'overflow': 'visible'},
+              svg: '<svg width="100%" height="24" overflow="visible" viewBox="0 0 24 24" xmlns="http://www.w3.org/2000/svg">'
+                  '<rect x="28" y="5" width="10" height="12" fill="red"/></svg>',
+            ),
+          ],
+        ),
+      );
+      expect(dart, contains('LayoutBuilder'));
+      expect(dart, contains('clipBehavior: .none'));
+      expect(dart, contains('exMinX'));
+      expect(dart, contains('exW'));
+    });
+
+    test('shrinkable height="100%" SVG with flow sibling shrinks inside viewport column so sibling stays visible', () {
+      final dart = _emit(
+        _el(
+          'body',
+          id: 'e0',
+          style: const {'display': 'block'},
+          kids: [
+            _el(
+              'div',
+              id: 'e1',
+              style: const {'display': 'flex', 'flex-direction': 'column'},
+              kids: [
+                _el(
+                  'svg',
+                  id: 'e2',
+                  style: const {'display': 'block', 'width': '24px', 'height': '100%'},
+                  svg: '<svg width="24" height="100%" viewBox="0 0 24 24" xmlns="http://www.w3.org/2000/svg">'
+                      '<rect x="3" y="60" width="10" height="12" fill="red"/></svg>',
+                ),
+                _el(
+                  'span',
+                  id: 'e3',
+                  style: const {'display': 'block'},
+                  kids: [
+                    {'text': 'Morning Run'},
+                  ],
+                ),
+              ],
+            ),
+          ],
+        ),
+        options: const Options(states: false),
+      );
+      expect(dart, contains('constraints.minHeight'));
+      expect(dart, contains('Expanded('));
+      expect(dart, contains("'Morning Run'"));
+    });
   });
 }
