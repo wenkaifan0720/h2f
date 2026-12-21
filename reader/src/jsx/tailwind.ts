@@ -104,7 +104,10 @@ async function loadDesignSystem(): Promise<DesignSystem> {
  *  calls can compile utility classes for `.jsx`/`.tsx` inputs with zero leakage. */
 export async function prepareTailwind(): Promise<void> {
   if (cachedDesignSystem) return;
-  initPromise ??= loadDesignSystem();
+  initPromise ??= loadDesignSystem().catch((err) => {
+    initPromise = null;
+    throw err;
+  });
   await initPromise;
 }
 
