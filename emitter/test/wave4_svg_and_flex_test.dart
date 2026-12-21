@@ -3235,5 +3235,42 @@ void main() {
         if (tmp.existsSync()) tmp.deleteSync(recursive: true);
       }
     });
+
+    test('applies target clip-path inside the viewBox transform for <use> and direct nested <svg>', () {
+      final tmp = Directory.systemTemp.createTempSync('h2f_svg_r15_');
+      try {
+        final root = _el(
+          'div',
+          id: 'root',
+          style: const {'display': 'block', 'width': '390px', 'height': '300px'},
+          kids: [
+            _el(
+              'svg',
+              id: 'useScaledClip',
+              style: const {'display': 'block', 'width': '90px', 'height': '90px'},
+              svg:
+                  '<svg xmlns="http://www.w3.org/2000/svg" width="90" height="90"><defs><clipPath id="cp"><rect x="15" y="15" width="10" height="10"/></clipPath><svg id="gem" viewBox="0 0 45 45" clip-path="url(#cp)"><rect x="15" y="15" width="10" height="10" fill="red"/></svg></defs><use href="#gem" width="90" height="90"/></svg>',
+            ),
+            _el(
+              'svg',
+              id: 'directScaledClip',
+              style: const {'display': 'block', 'width': '90px', 'height': '90px'},
+              svg:
+                  '<svg xmlns="http://www.w3.org/2000/svg" width="90" height="90"><defs><clipPath id="cp2"><rect x="15" y="15" width="10" height="10"/></clipPath></defs><svg viewBox="0 0 45 45" clip-path="url(#cp2)"><rect x="15" y="15" width="10" height="10" fill="red"/></svg></svg>',
+            ),
+          ],
+        );
+        final emitted = emitPages(
+          [_makePage(root, id: 'r15_svg')],
+          tmp.path,
+          const Options(plain: true, states: false),
+        );
+        final code = emitted.files.map((p) => File(p).readAsStringSync()).join('\n');
+        // Both <use> target clip and direct nested <svg> clip MUST nest INSIDE `transform="scale(2)"`.
+        expect(code, contains('<g transform="scale(2)"><g clip-path="url(#'));
+      } finally {
+        if (tmp.existsSync()) tmp.deleteSync(recursive: true);
+      }
+    });
   });
 }
