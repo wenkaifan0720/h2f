@@ -5024,9 +5024,7 @@ extension _PureStates on Emitter {
                     (v.body as Lit).code == 'null',
               );
             }
-            X rebuilt = Call(c.name, pos: newPos, named: newNamed, ctorConst: c.ctorConst)
-              ..why = c.why
-              ..sourceNode = c.sourceNode;
+            X rebuilt = c.rebuild(pos: newPos, named: newNamed);
 
             // Upgrade animated property widgets to standard Flutter implicit animations.
             if (propTiming != null && !propTiming.isInstant && _isWrapSafeWidget(c, defNames)) {
@@ -7367,9 +7365,7 @@ extension _PureStates on Emitter {
                 : null;
             final newPos = [for (final p in c.pos) rewrite(p)];
             final newNamed = {for (final e in c.named.entries) e.key: rewrite(e.value)};
-            var out = Call(c.name, pos: newPos, named: newNamed, ctorConst: c.ctorConst)
-              ..why = c.why
-              ..sourceNode = c.sourceNode;
+            var out = c.rebuild(pos: newPos, named: newNamed);
             if (holder == null && _isWrapSafeWidget(c, defNames)) {
               // Check if any direct child property was a transitioned `matchKey` read.
               _SimpleTiming? t;

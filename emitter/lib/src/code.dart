@@ -818,6 +818,14 @@ class Sel extends Call {
   }
 
   @override
+  Sel rebuild({List<X>? pos, Map<String, X?>? named, bool? ctorConst, bool? hostCall}) {
+    final nextPos = pos ?? this.pos;
+    return Sel(attr, nextPos[0], nextPos[1], nextPos[2], renames: renames, otherOn: otherOn)
+      ..why = why
+      ..sourceNode = sourceNode;
+  }
+
+  @override
   String renderTyped(bool inConst, String? expectedType) {
     final f = flag.render(false);
     if (f == 'true') return _side(on, otherOn, inConst, expectedType);
@@ -977,6 +985,19 @@ class Call extends X {
     _k = null;
   }
 
+  /// Rebuilds this call with replaced arguments while preserving subclasses
+  /// such as [Sel] and metadata ([why], [sourceNode]).
+  Call rebuild({List<X>? pos, Map<String, X?>? named, bool? ctorConst, bool? hostCall}) =>
+      Call(
+          name,
+          pos: pos ?? this.pos,
+          named: named ?? this.named,
+          ctorConst: ctorConst ?? this.ctorConst,
+          hostCall: hostCall ?? this.hostCall,
+        )
+        ..why = why
+        ..sourceNode = sourceNode;
+
   /// The same call with [arg] added first among the named arguments.
   Call withFirst(String key, X arg) =>
       Call(name, pos: pos, named: {key: arg, ...named}, ctorConst: ctorConst)..why = why;
@@ -1030,6 +1051,9 @@ class Call extends X {
     if (name == darkScheme) {
       final armType = _isNullExpr(pos[0]) || _isNullExpr(pos[1]) ? null : expectedType;
       return '(context.isDark ? ${_renderWithType(pos[1], false, armType)} : ${_renderWithType(pos[0], false, armType)})';
+    }
+    if (name == '?' && pos.length == 3 && named.isEmpty) {
+      return Sel('', pos[0], pos[1], pos[2]).renderTyped(inConst, expectedType);
     }
     if ((name == 'context.state' || name == 'context.stateOf') &&
         pos.length >= 2 &&

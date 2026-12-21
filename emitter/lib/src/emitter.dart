@@ -9478,13 +9478,10 @@ class Emitter {
                 }
                 return Call(c.name, pos: newPos, named: newNamed, ctorConst: c.ctorConst)..why = c.why;
               case Call c:
-                return Call(
-                  c.name,
+                return c.rebuild(
                   pos: [for (final p in c.pos) rewriteSubtree(p, toggleOwner, groupSlotByOwner)],
                   named: {for (final e in c.named.entries) e.key: rewriteSubtree(e.value, toggleOwner, groupSlotByOwner)},
-                  ctorConst: c.ctorConst,
-                  hostCall: c.hostCall,
-                )..why = c.why;
+                );
               case MapX m:
                 return MapX(m.keys, [for (final i in m.items) rewriteSubtree(i, toggleOwner, groupSlotByOwner)]);
               case ListX l:
@@ -18373,7 +18370,7 @@ class Emitter {
             if (!identical(nv, v)) diff = true;
             named[e.key] = nv;
           }
-          return diff ? (Call(c.name, pos: pos, named: named, ctorConst: c.ctorConst)..why = c.why) : c;
+          return diff ? c.rebuild(pos: pos, named: named) : c;
         case MapX m:
           var diff = false;
           final items = [
@@ -18851,7 +18848,7 @@ class Emitter {
             if (!identical(nv, e.value)) diff = true;
             named[e.key] = nv;
           }
-          return diff ? (Call(c.name, pos: pos, named: named, ctorConst: c.ctorConst)..why = c.why) : c;
+          return diff ? c.rebuild(pos: pos, named: named) : c;
         case MapX m:
           var diff = false;
           final items = [
@@ -20707,9 +20704,7 @@ class _FocusStateState extends State<_FocusState> {
             if (!identical(nv, v)) diff = true;
             named[e.key] = nv;
           }
-          var cur = diff
-              ? (Call(c.name, pos: pos, named: named, ctorConst: c.ctorConst)..why = c.why)
-              : c;
+          var cur = diff ? c.rebuild(pos: pos, named: named) : c;
           final rawChild = cur.named['child'];
           if (rawChild != null && !protected.contains(rawChild)) {
             var peeled = rawChild;
@@ -21178,11 +21173,7 @@ class _FocusStateState extends State<_FocusState> {
                   return activeKids.single;
                 }
               }
-              return diff
-                  ? (Call(c.name, pos: pos, named: named, ctorConst: c.ctorConst)
-                      ..why = c.why
-                      ..sourceNode = c.sourceNode)
-                  : c;
+              return diff ? c.rebuild(pos: pos, named: named) : c;
             case MapX m:
               var diff = false;
               final items = [
@@ -22857,11 +22848,7 @@ class _FocusStateState extends State<_FocusState> {
             if (!identical(nv, e.value)) diff = true;
             named[e.key] = nv;
           }
-          result = diff
-              ? (Call(c.name, pos: pos, named: named, ctorConst: c.ctorConst, hostCall: c.hostCall)
-                  ..why = c.why
-                  ..sourceNode = c.sourceNode)
-              : c;
+          result = diff ? c.rebuild(pos: pos, named: named) : c;
         case Pick p:
           var diff = false;
           final runs = <(int, X)>[];
