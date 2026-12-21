@@ -107,4 +107,18 @@ test("readHtml drops overridden root svg opacity attr and clears unused/transpar
     expect(node.svg).not.toContain("currentColor");
     expect(node.svg).toMatch(/fill="rgb\(/);
   }
+
+  // Zero root <svg width="0" height="0"> overridden by CSS updates the serialized width/height attributes.
+  const cssSizeHtml = '<!doctype html><html><head><style>.s{width:40px;height:40px}</style></head><body><svg width="0" height="0" class="s"><rect width="20" height="20"/></svg></body></html>';
+  const { page: cssSizePage } = readHtml(cssSizeHtml, { viewport: { width: 390, height: 844 }, ranges: false, states: false, scheme: "light" });
+  const cssSizeSvg = findSvg(cssSizePage.root);
+  expect(cssSizeSvg.svg).toContain('width="40"');
+  expect(cssSizeSvg.svg).toContain('height="40"');
+
+  // Relative font-size (1em / 100%) inside a font-size:0 parent stays 0px rather than falling back to 16px.
+  const zeroFontHtml = '<!doctype html><html><body><div style="font-size:0"><span id="a" style="font-size:1em">A</span><span id="b" style="font-size:100%">B</span></div></body></html>';
+  const { page: zfPage } = readHtml(zeroFontHtml, { viewport: { width: 390, height: 844 }, ranges: false, states: false, scheme: "light" });
+  const walk = (n: any): any[] => [n, ...(n.children ?? []).flatMap(walk)];
+  const spans = walk(zfPage.root).filter((n: any) => n.tag === "span");
+  expect(spans.map((s: any) => s.text["font-size"])).toEqual(["0px", "0px"]);
 });

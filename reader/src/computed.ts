@@ -162,7 +162,8 @@ export class Style {
   ) {}
 
   fontSize(): number {
-    return parseFloat(this.get("font-size")) || 16;
+    const n = parseFloat(this.get("font-size"));
+    return Number.isFinite(n) ? n : 16;
   }
 
   /** font-family is the one generic family monospace (Chrome's FontDescription::IsMonospace). */
