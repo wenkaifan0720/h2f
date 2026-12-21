@@ -395,6 +395,51 @@ void main() {
       expect(dart, isNot(contains('<svg x="7"')));
     });
 
+    test('applies <symbol> target x/y inside target transform, resolves nested <use> % viewport, and expands overflow/letterbox root viewBox', () {
+      final dart = _emit(
+        _el(
+          'body',
+          id: 'e0',
+          kids: [
+            _el(
+              'svg',
+              id: 'symIn',
+              style: const {'display': 'block', 'width': '24px', 'height': '24px'},
+              svg: '<svg width="24" height="24" viewBox="0 0 24 24" xmlns="http://www.w3.org/2000/svg">'
+                  '<defs><symbol id="i" x="24" width="16" height="20" viewBox="0 0 16 20" transform="translate(-24 0)">'
+                  '<rect x="3" y="5" width="10" height="12" fill="red"/></symbol></defs><use href="#i" x="0"/></svg>',
+            ),
+            _el(
+              'svg',
+              id: 'uLocal',
+              style: const {'display': 'block', 'width': '64px', 'height': '64px'},
+              svg: '<svg width="64" height="64" viewBox="0 0 64 64" xmlns="http://www.w3.org/2000/svg">'
+                  '<defs><rect id="q" width="8" height="8" fill="red"/></defs>'
+                  '<svg x="8" y="8" width="16" height="16" viewBox="0 0 16 16"><use href="#q" x="50%" y="50%"/></svg></svg>',
+            ),
+            _el(
+              'svg',
+              id: 'letter',
+              style: const {'display': 'block', 'width': '48px', 'height': '24px'},
+              svg: '<svg width="48" height="24" viewBox="0 0 24 24" xmlns="http://www.w3.org/2000/svg">'
+                  '<rect x="26" y="5" width="8" height="13" fill="red"/></svg>',
+            ),
+            _el(
+              'svg',
+              id: 'ovVis',
+              style: const {'display': 'block', 'width': '24px', 'height': '24px'},
+              svg: '<svg width="24" height="24" viewBox="0 0 24 24" overflow="visible" xmlns="http://www.w3.org/2000/svg">'
+                  '<g transform="translate(24 0)"><rect x="4" y="6" width="12" height="12" fill="red"/></g></svg>',
+            ),
+          ],
+        ),
+      );
+      expect(dart, contains('translate(-24 0) translate(24, 0)'));
+      expect(dart, contains('translate(8, 8)'));
+      expect(dart, contains('viewBox="0 0 48 24"'));
+      expect(dart, contains('clipBehavior: .none'));
+    });
+
     test('evaluates CSS calc() angles and scales inside transform functions', () {
       final dart = _emit(
         _el(
