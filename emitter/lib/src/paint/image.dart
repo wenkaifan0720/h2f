@@ -1789,6 +1789,8 @@ extension _SvgSpritesAndTextPath on Emitter {
           if ((effWVal != null && effWVal <= 0) || (effHVal != null && effHVal <= 0)) {
             return '';
           }
+          final useClip = _inlineStyleProp(attrs['style'], 'clip-path') ?? attrs['clip-path'];
+          final hasUseClip = useClip != null && useClip.trim().toLowerCase() != 'none';
           final hasPosOrSize =
               x != null ||
               y != null ||
@@ -1796,7 +1798,9 @@ extension _SvgSpritesAndTextPath on Emitter {
               effH != null ||
               target.attrs['x'] != null ||
               target.attrs['y'] != null ||
-              targetTransform != null;
+              targetTransform != null ||
+              transform != null ||
+              hasUseClip;
           final targetClip = _inlineStyleProp(target.attrs['style'], 'clip-path') ?? target.attrs['clip-path'];
           if (target.tag == 'symbol' && singleUse && !outerHasViewBox && !hasPosOrSize && target.viewBox != null) {
             hoistedViewBox = target.viewBox;
@@ -1805,11 +1809,8 @@ extension _SvgSpritesAndTextPath on Emitter {
             if (targetClip != null && targetClip.trim().toLowerCase() != 'none') {
               res = '<g clip-path="${targetClip.replaceAll('"', "'")}">$res</g>';
             }
-            final useClip = _inlineStyleProp(attrs['style'], 'clip-path') ?? attrs['clip-path'];
             final gAttrs = [
-              if (transform != null) 'transform="$transform"',
               if (opacity != null) 'opacity="$opacity"',
-              if (useClip != null && useClip.trim().toLowerCase() != 'none') 'clip-path="${useClip.replaceAll('"', "'")}"',
               ...presEntries,
             ].join(' ');
             if (gAttrs.isNotEmpty) res = '<g $gAttrs>$res</g>';
@@ -1883,7 +1884,6 @@ extension _SvgSpritesAndTextPath on Emitter {
           if (targetOpacity != null) {
             instanceBody = '<g opacity="$targetOpacity">$instanceBody</g>';
           }
-          final useClip = _inlineStyleProp(attrs['style'], 'clip-path') ?? attrs['clip-path'];
           final outerTransforms = <String>[
             if (transform != null) transform,
             if (xVal != 0 || yVal != 0) 'translate(${fmt(xVal)}, ${fmt(yVal)})',
@@ -1892,7 +1892,7 @@ extension _SvgSpritesAndTextPath on Emitter {
           final outerGAttrs = <String>[
             if (outerTransforms.isNotEmpty) 'transform="${outerTransforms.join(' ')}"',
             if (opacity != null) 'opacity="$opacity"',
-            if (useClip != null && useClip.trim().toLowerCase() != 'none') 'clip-path="${useClip.replaceAll('"', "'")}"',
+            if (hasUseClip) 'clip-path="${useClip.replaceAll('"', "'")}"',
           ].join(' ');
           return outerGAttrs.isEmpty ? instanceBody : '<g $outerGAttrs>$instanceBody</g>';
         }

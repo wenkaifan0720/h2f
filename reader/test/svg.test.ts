@@ -171,6 +171,9 @@ test("readHtml drops overridden root svg opacity attr and clears unused/transpar
     ".h{transform:rotateX(90deg) rotateY(0deg)}",
     ".h{transform:rotateX(45deg) rotateX(45deg)}",
     ".h{transform:rotateX(45deg) translateX(8px) rotateX(45deg)}",
+    ".h{transform:rotateX(45deg) rotateX(calc(45deg))}",
+    ".h{transform:translateX(calc(4px + 4px)) rotateX(45deg) rotateX(45deg)}",
+    ".h{transform:scale(calc(1)) rotateY(45deg) rotateY(45deg)}",
     ".h{transform:rotateY(45deg) scaleY(0.8) rotateY(45deg)}",
     ".h{transform:rotateX(30deg) rotateY(0deg) rotateX(60deg)}",
     ".h{transform:rotateX(90deg) rotateX(-90deg)}",
@@ -179,7 +182,16 @@ test("readHtml drops overridden root svg opacity attr and clears unused/transpar
     expect(findSvg(readHtml(h, { viewport: { width: 390, height: 844 }, ranges: false, states: false, scheme: "light" }).page.root).svg).toContain('display="none"');
   }
   const rotVisibleHtml = '<!doctype html><html><body><svg width="45" height="45"><g style="transform:rotateX(30deg) translateX(8px) rotateX(30deg)"><rect width="25" height="25" fill="red"/></g></svg></body></html>';
-  expect(findSvg(readHtml(rotVisibleHtml, { viewport: { width: 390, height: 844 }, ranges: false, states: false, scheme: "light" }).page.root).svg).not.toContain('display="none"');
+  const rotVisibleSvg = findSvg(readHtml(rotVisibleHtml, { viewport: { width: 390, height: 844 }, ranges: false, states: false, scheme: "light" }).page.root).svg;
+  expect(rotVisibleSvg).not.toContain('display="none"');
+  expect(rotVisibleSvg).toContain('transform="matrix(1 0 0 0.5 8 0)"');
+  expect(rotVisibleSvg).not.toContain("style=");
+
+  const unrotateHtml = '<!doctype html><html><body><svg width="45" height="45"><g style="transform:rotateX(45deg) rotateX(45deg) rotateX(-45deg) rotateX(-45deg)"><rect width="25" height="25" fill="red"/></g></svg></body></html>';
+  const unrotateSvg = findSvg(readHtml(unrotateHtml, { viewport: { width: 390, height: 844 }, ranges: false, states: false, scheme: "light" }).page.root).svg;
+  expect(unrotateSvg).not.toContain('display="none"');
+  expect(unrotateSvg).not.toContain("transform");
+  expect(unrotateSvg).not.toContain("style=");
 
   // Inline style="visibility:hidden" on root <svg> with a visible child strips visibility from inline style too.
   const visInlineHtml = '<!doctype html><html><body><svg width="45" height="45" style="visibility:hidden"><rect width="25" height="25" fill="red"/><g visibility="visible"><rect x="30" y="10" width="8" height="11" fill="blue"/></g></svg></body></html>';
