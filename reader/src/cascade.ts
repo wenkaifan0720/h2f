@@ -221,16 +221,26 @@ export function customProps(cands: Cand[], parent: Map<string, string> | null, f
     if (kw === "revert" || kw === "revert-layer") continue;
     raw.set(n, c.value);
   }
-  // substitute in an order that follows references (cycles make the property invalid: absent)
+  // substitute in an order that follows references (CSS Variables Level 1 §3: any cycle invalidates every
+  // custom property in the cycle to guaranteed-invalid, ignoring fallbacks inside the cycle)
   const state = new Map<string, number>();
+  const stack: string[] = [];
+  const cyclic = new Set<string>();
   const resolveOne = (n: string): string | null => {
     if (!raw.has(n)) return out.get(n) ?? null;
     const st = state.get(n);
     if (st === 2) return out.get(n) ?? null;
-    if (st === 1) return null;
+    if (st === 1) {
+      const idx = stack.indexOf(n);
+      if (idx >= 0) for (let i = idx; i < stack.length; i++) cyclic.add(stack[i]!);
+      return null;
+    }
     state.set(n, 1);
+    stack.push(n);
     let v = subst(raw.get(n)!, (m) => (raw.has(m) ? resolveOne(m) : out.get(m) ?? null));
+    stack.pop();
     state.set(n, 2);
+    if (cyclic.has(n)) v = null;
     const reg = REGISTERED.get(n);
     if (reg) {
       // invalid at computed-value time (a var() with no value, or a value off the syntax): unset, the parent's value
@@ -258,8 +268,11 @@ const UA_ENV = new Set([
   "safe-area-max-inset-left",
 ]);
 
+const MAX_SUBST_LEN = 32_768;
+
 /** var() and env() substituted; null when one has no value and no usable fallback (invalid at computed-value time). */
 export function subst(value: string, get: (name: string) => string | null, depth = 0): string | null {
+  if (value.length > MAX_SUBST_LEN) return null;
   if (!/(?:var|env)\(/i.test(value) || depth > 20) return value;
   let out = "", i = 0;
   const lower = value.toLowerCase();
@@ -288,8 +301,10 @@ export function subst(value: string, get: (name: string) => string | null, depth
       if (got === null) return null;
     }
     out += got.trim();
+    if (out.length > MAX_SUBST_LEN) return null;
     i = j + 1;
   }
+  if (out.length > MAX_SUBST_LEN) return null;
   return subst(out, get, depth + 1);
 }
 function resolveVars(value: string, customs: Map<string, string>): string {

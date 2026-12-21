@@ -1288,7 +1288,7 @@ String _dashedCircles(String markup) {
   );
 }
 
-/// An indexed `<symbol>` or `<defs>` target from a page-level SVG sprite sheet.
+/// An indexed `<symbol>`, nested `<svg>`, or `<defs>` target from a page-level SVG sprite sheet.
 class _SvgRefTarget {
   const _SvgRefTarget({
     required this.tag,
@@ -1296,12 +1296,16 @@ class _SvgRefTarget {
     required this.full,
     this.viewBox,
     this.preserveAspectRatio,
+    this.width,
+    this.height,
   });
   final String tag;
   final String inner;
   final String full;
   final String? viewBox;
   final String? preserveAspectRatio;
+  final String? width;
+  final String? height;
 }
 
 final _svgAttrRe = RegExp(r'''\s+([\w:.-]+)\s*=\s*(["'])(.*?)\2''', dotAll: true);
@@ -1312,6 +1316,45 @@ final _svgDefElRe = RegExp(
   caseSensitive: false,
 );
 final _svgOpenRe = RegExp(r'''<svg\b(?:[^>"']|"[^"]*"|'[^']*')*>''', caseSensitive: false);
+final _svgTagTokenRe = RegExp(r'''<(/?)svg\b((?:[^>"']|"[^"]*"|'[^']*')*?)(/?)>''', caseSensitive: false);
+
+/// Scans balanced nested `<svg id="...">...</svg>` elements inside [markup]
+/// (skipping the outer root `<svg>` element) so `<use href="#svgId">` can be
+/// inlined identically to `<symbol>` (SVG 2 §5.6).
+Map<String, _SvgRefTarget> _findNestedSvgTargets(String markup) {
+  final found = <String, _SvgRefTarget>{};
+  final rootOpen = _svgOpenRe.firstMatch(markup);
+  if (rootOpen == null) return found;
+  final stack = <({int start, int bodyStart, String attrs})>[];
+  for (final m in _svgTagTokenRe.allMatches(markup, rootOpen.end)) {
+    final closing = m[1] == '/';
+    final attrs = m[2] ?? '';
+    final selfClosing = m[3] == '/';
+    if (closing) {
+      if (stack.isEmpty) continue;
+      final open = stack.removeLast();
+      final a = _parseXmlAttrs(open.attrs);
+      final id = a['id'];
+      if (id != null && id.isNotEmpty) {
+        found.putIfAbsent(
+          id,
+          () => _SvgRefTarget(
+            tag: 'svg',
+            inner: markup.substring(open.bodyStart, m.start),
+            full: markup.substring(open.start, m.end),
+            viewBox: a['viewBox'],
+            preserveAspectRatio: a['preserveAspectRatio'],
+            width: a['width'],
+            height: a['height'],
+          ),
+        );
+      }
+    } else if (!selfClosing) {
+      stack.add((start: m.start, bodyStart: m.end, attrs: attrs));
+    }
+  }
+  return found;
+}
 
 Map<String, String> _parseXmlAttrs(String attrs) => {
   for (final m in _svgAttrRe.allMatches(attrs)) m[1]!: m[3]!,
@@ -1366,8 +1409,13 @@ extension _SvgSpritesAndTextPath on Emitter {
             full: m[0]!,
             viewBox: a['viewBox'],
             preserveAspectRatio: a['preserveAspectRatio'],
+            width: a['width'],
+            height: a['height'],
           ),
         );
+      }
+      for (final entry in _findNestedSvgTargets(s).entries) {
+        map.putIfAbsent(entry.key, () => entry.value);
       }
       for (final m in _svgDefElRe.allMatches(s)) {
         final a = _parseXmlAttrs(m[2]!);
@@ -1408,8 +1456,13 @@ extension _SvgSpritesAndTextPath on Emitter {
             full: m[0]!,
             viewBox: a['viewBox'],
             preserveAspectRatio: a['preserveAspectRatio'],
+            width: a['width'],
+            height: a['height'],
           );
         }
+      }
+      for (final entry in _findNestedSvgTargets(out).entries) {
+        localSymbols.putIfAbsent(entry.key, () => entry.value);
       }
       final openMatch = _svgOpenRe.firstMatch(out);
       final outerHasViewBox = openMatch != null && RegExp(r'\sviewBox\s*=').hasMatch(openMatch[0]!);
@@ -1459,12 +1512,19 @@ extension _SvgSpritesAndTextPath on Emitter {
             (useStroke != null && useStroke != 'none') ||
             (useFill != null && useFill != 'rgb(0, 0, 0)' && useFill != '#000' && useFill != '#000000' && useFill != 'black');
 
-        if (target.tag == 'symbol') {
+        if (target.tag == 'symbol' || target.tag == 'svg') {
           var inner = useOverridesPaint ? _stripFrozenSymbolDefaults(target.inner) : target.inner;
           if (attrs['color'] case final useColor? when useColor.toLowerCase() != 'currentcolor') {
             inner = inner.replaceAll(RegExp('currentcolor', caseSensitive: false), useColor);
           }
-          final hasPosOrSize = x != null || y != null || w != null || h != null;
+          final effW = w ?? target.width;
+          final effH = h ?? target.height;
+          final effWVal = effW == null ? null : _svgCoord(effW);
+          final effHVal = effH == null ? null : _svgCoord(effH);
+          if ((effWVal != null && effWVal <= 0) || (effHVal != null && effHVal <= 0)) {
+            return '';
+          }
+          final hasPosOrSize = x != null || y != null || effW != null || effH != null;
           if (singleUse && !outerHasViewBox && !hasPosOrSize && target.viewBox != null) {
             hoistedViewBox = target.viewBox;
             hoistedPar = target.preserveAspectRatio;
@@ -1476,7 +1536,7 @@ extension _SvgSpritesAndTextPath on Emitter {
             return gAttrs.isEmpty ? inner : '<g $gAttrs>$inner</g>';
           }
           final wrappedInner = presEntries.isEmpty ? inner : '<g ${presEntries.join(' ')}>$inner</g>';
-          // SVG 2 §5.6 + §8.2: convert a positioned/sized `<symbol>` instance with a
+          // SVG 2 §5.6 + §8.2: convert a positioned/sized `<symbol>` or `<svg>` instance with a
           // numeric `viewBox` into an explicit `<g transform="translate(...) scale(...)">`
           // group because `flutter_svg`'s `vector_graphics_compiler` drops nested
           // `<svg x="..." y="..." width="..." height="..." viewBox="...">` elements.
@@ -1487,8 +1547,8 @@ extension _SvgSpritesAndTextPath on Emitter {
               .toList();
           final xVal = x == null ? 0.0 : _svgCoord(x);
           final yVal = y == null ? 0.0 : _svgCoord(y);
-          final wVal = w == null ? null : _svgCoord(w);
-          final hVal = h == null ? null : _svgCoord(h);
+          final wVal = effWVal;
+          final hVal = effHVal;
           if (vbParts != null &&
               vbParts.length == 4 &&
               vbParts.every((v) => v != null) &&
@@ -1531,8 +1591,8 @@ extension _SvgSpritesAndTextPath on Emitter {
           final nestedAttrs = <String>[
             if (x != null) 'x="$x"',
             if (y != null) 'y="$y"',
-            if (w != null) 'width="$w"',
-            if (h != null) 'height="$h"',
+            if (effW != null) 'width="$effW"',
+            if (effH != null) 'height="$effH"',
             if (target.viewBox != null) 'viewBox="${target.viewBox}"',
             if (target.preserveAspectRatio != null) 'preserveAspectRatio="${target.preserveAspectRatio}"',
             if (opacity != null) 'opacity="$opacity"',

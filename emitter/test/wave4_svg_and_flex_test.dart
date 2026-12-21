@@ -3050,5 +3050,34 @@ void main() {
         if (outDir.existsSync()) outDir.deleteSync(recursive: true);
       }
     });
+
+    test('resolves <use href="#id"> pointing to nested <defs><svg id="..."> with viewBox scaling', () {
+      final tmp = Directory.systemTemp.createTempSync('h2f_use_svg_');
+      try {
+        for (final targetAttrs in ['width="0" height="0" viewBox="0 0 30 30"', 'viewBox="0 0 30 30"', 'width="45" height="45" viewBox="0 0 30 30"']) {
+          final svg =
+              '<svg xmlns="http://www.w3.org/2000/svg" width="45" height="45"><defs><svg id="gem" $targetAttrs><rect width="25" height="25" fill="rgb(0, 0, 0)"/></svg></defs><use href="#gem" width="45" height="45"/></svg>';
+          final root = _el(
+            'div',
+            id: 'root',
+            style: const {'display': 'block', 'width': '100px', 'height': '100px'},
+            kids: [
+              _el('svg', id: 'pic', style: const {'display': 'block', 'width': '45px', 'height': '45px'}, svg: svg),
+            ],
+          );
+          final emitted = emitPages(
+            [_makePage(root, id: 'use_svg')],
+            tmp.path,
+            const Options(plain: true, states: false),
+          );
+          final code = emitted.files.map((p) => File(p).readAsStringSync()).join('\n');
+          expect(code, isNot(contains('<use ')));
+          expect(code, contains('scale(1.5)'));
+          expect(code, contains('<rect'));
+        }
+      } finally {
+        if (tmp.existsSync()) tmp.deleteSync(recursive: true);
+      }
+    });
   });
 }

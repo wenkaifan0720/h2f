@@ -339,7 +339,7 @@ const SVG_INHERITED = ["fill", "fill-opacity", "fill-rule", "stroke", "stroke-wi
 const SVG_OWN = ["opacity", "display", "stop-color", "stop-opacity"];
 export const SVG_GEOMETRY: Record<string, string[]> = { cx: ["circle", "ellipse"], cy: ["circle", "ellipse"], r: ["circle"], rx: ["ellipse", "rect"], ry: ["ellipse", "rect"],
   x: ["rect", "image", "svg", "foreignobject", "use"], y: ["rect", "image", "svg", "foreignobject", "use"],
-  width: ["rect", "image", "svg", "foreignobject", "use"], height: ["rect", "image", "svg", "foreignobject", "use"] };
+  width: ["rect", "image", "foreignobject", "use"], height: ["rect", "image", "foreignobject", "use"] };
 const SVG_UNDRAWN = new Set(["defs", "symbol", "clippath", "mask", "pattern", "marker", "lineargradient", "radialgradient", "filter"]);
 /** Text runs drawn directly inside an inline SVG. Definitions and descriptive markup do not draw in place. */
 export function* svgTextRuns(el: Element, cs: (el: Element) => Style, inText = false): Generator<[Style, string]> {
@@ -365,6 +365,133 @@ function svgValue(p: string, v: string, track: Set<string>): string {
   if (p in SVG_GEOMETRY) return /^-?[\d.e+-]+px$/.test(v) ? v.replace(/px$/, "") : v;
   return v;
 }
+function svgParseScalar(raw: string): number | null {
+  const s = raw.trim();
+  const m = /^(?:calc\(\s*)?([+-]?(?:\d+\.?\d*|\.\d+)(?:e[+-]?\d+)?)(%)?(?:\s*\))?$/i.exec(s);
+  if (!m) return null;
+  const n = Number.parseFloat(m[1]!);
+  if (!Number.isFinite(n)) return null;
+  return m[2] ? n / 100 : n;
+}
+
+function svgSplitTopLevel(s: string, sep: "," | " "): string[] {
+  const parts: string[] = [];
+  let depth = 0;
+  let start = -1;
+  for (let i = 0; i < s.length; i++) {
+    const c = s[i]!;
+    if (c === "(") {
+      if (start < 0) start = i;
+      depth++;
+    } else if (c === ")") {
+      depth = Math.max(0, depth - 1);
+    } else if (depth === 0 && (sep === "," ? c === "," : /\s/.test(c))) {
+      if (start >= 0) {
+        const piece = s.slice(start, i).trim();
+        if (piece) parts.push(piece);
+        start = -1;
+      }
+    } else if (start < 0 && !/\s/.test(c)) {
+      start = i;
+    }
+  }
+  if (start >= 0) {
+    const piece = s.slice(start).trim();
+    if (piece) parts.push(piece);
+  }
+  return parts;
+}
+
+function svgParseAngleDeg(raw: string): number | null {
+  const s = raw.trim();
+  const m = /^(?:calc\(\s*)?([+-]?(?:\d+\.?\d*|\.\d+)(?:e[+-]?\d+)?)(deg|rad|grad|turn)(?:\s*\))?$/i.exec(s);
+  if (!m) return null;
+  const n = Number.parseFloat(m[1]!);
+  if (!Number.isFinite(n)) return null;
+  switch (m[2]!.toLowerCase()) {
+    case "deg": return n;
+    case "turn": return n * 360;
+    case "grad": return n * 0.9;
+    case "rad": return (n * 180) / Math.PI;
+    default: return null;
+  }
+}
+
+function svgCollapsedByCss(cs: Style): boolean {
+  const scale = cs.resolved("scale").trim().toLowerCase();
+  if (scale && scale !== "none") {
+    for (const tok of svgSplitTopLevel(scale, " ")) {
+      const n = svgParseScalar(tok);
+      if (n !== null && Math.abs(n) <= 1e-6) return true;
+    }
+  }
+  const tf = cs.resolved("transform").trim();
+  if (tf && tf.toLowerCase() !== "none") {
+    const fnRe = /\b(scale3d|scalex|scaley|scalez|scale|matrix3d|matrix|rotatex|rotatey)\s*\(/gi;
+    let m: RegExpExecArray | null;
+    while ((m = fnRe.exec(tf)) !== null) {
+      const fn = m[1]!.toLowerCase();
+      const open = m.index + m[0].length - 1;
+      let depth = 1;
+      let j = open + 1;
+      while (j < tf.length && depth > 0) {
+        if (tf[j] === "(") depth++;
+        else if (tf[j] === ")") depth--;
+        j++;
+      }
+      if (depth !== 0) continue;
+      const inner = tf.slice(open + 1, j - 1).trim();
+      const commaArgs = svgSplitTopLevel(inner, ",");
+      const args = commaArgs.length > 1 ? commaArgs : svgSplitTopLevel(inner, " ");
+      if (fn === "scale" || fn === "scalex" || fn === "scaley" || fn === "scalez" || fn === "scale3d") {
+        if (args.some((a) => { const n = svgParseScalar(a); return n !== null && Math.abs(n) <= 1e-6; })) return true;
+      } else if (fn === "matrix" && args.length >= 4) {
+        const vals = args.slice(0, 4).map(svgParseScalar);
+        if (vals.every((v): v is number => v !== null) && Math.abs(vals[0]! * vals[3]! - vals[1]! * vals[2]!) <= 1e-6) return true;
+      } else if (fn === "matrix3d" && args.length >= 16) {
+        const vals = args.slice(0, 16).map(svgParseScalar);
+        if (vals.every((v): v is number => v !== null)) {
+          const det3 =
+            vals[0]! * (vals[5]! * vals[10]! - vals[6]! * vals[9]!) -
+            vals[1]! * (vals[4]! * vals[10]! - vals[6]! * vals[8]!) +
+            vals[2]! * (vals[4]! * vals[9]! - vals[5]! * vals[8]!);
+          if (Math.abs(det3) <= 1e-6) return true;
+        }
+      } else if ((fn === "rotatex" || fn === "rotatey") && args.length >= 1) {
+        const deg = svgParseAngleDeg(args[0]!);
+        if (deg !== null && Math.abs(Math.cos((deg * Math.PI) / 180)) <= 1e-6) return true;
+      }
+    }
+  }
+  const filter = cs.resolved("filter").trim();
+  if (filter && /\bopacity\(\s*(?:calc\(\s*)?(?:0(?:\.0+)?|\.0+)%?(?:\s*\))?\s*\)/i.test(filter)) return true;
+  const clip = cs.resolved("clip-path").trim();
+  if (clip && clip.toLowerCase() !== "none") {
+    if (/^(?:circle\(\s*(?:calc\(\s*)?(?:0(?:\.0+)?|\.0+)(?:px|%)?(?:\s*\))?\s*(?:at\b[^)]*)?\)|ellipse\(\s*(?:(?:calc\(\s*)?(?:0(?:\.0+)?|\.0+)(?:px|%)?(?:\s*\))?\s+[^\s)]+|[^\s)]+\s+(?:calc\(\s*)?(?:0(?:\.0+)?|\.0+)(?:px|%)?(?:\s*\))?)\s*(?:at\b[^)]*)?\)|polygon\(\s*\))$/i.test(clip)) {
+      return true;
+    }
+    const insetMatch = /^inset\(\s*([^)]+)\)$/i.exec(clip);
+    if (insetMatch) {
+      const beforeRound = insetMatch[1]!.split(/\bround\b/i)[0]!.trim();
+      const toks = svgSplitTopLevel(beforeRound, " ");
+      if (toks.length >= 1 && toks.length <= 4) {
+        const pct = (t: string): number | null => {
+          const pm = /^(?:calc\(\s*)?([+-]?(?:\d+\.?\d*|\.\d+)(?:e[+-]?\d+)?)%(?:\s*\))?$/i.exec(t.trim());
+          return pm ? Number.parseFloat(pm[1]!) : null;
+        };
+        const t = pct(toks[0]!);
+        const r = pct(toks[1] ?? toks[0]!);
+        const b = pct(toks[2] ?? toks[0]!);
+        const l = pct(toks[3] ?? toks[1] ?? toks[0]!);
+        if ((t !== null && b !== null && t + b >= 100 - 1e-6) || (l !== null && r !== null && l + r >= 100 - 1e-6)) {
+          return true;
+        }
+      }
+    }
+  }
+  return false;
+}
+
 function svgAuthor(src: Element[], clone: Element, dst: Element[], tracks: Set<string>[], ctx: Required<SvgCtx>) {
   const bare = clone.cloneNode(true) as Element;
   const bs = inOrder(bare);
@@ -374,19 +501,33 @@ function svgAuthor(src: Element[], clone: Element, dst: Element[], tracks: Set<s
   }
   const bareCs = new Map<Element, Style>();
   for (const b of bs) bareCs.set(b, ctx.bare(b, b === bare ? null : bareCs.get(b.parent as Element) ?? null));
-  // If author CSS overrode the root `<svg>`'s `opacity` presentation attribute (e.g. `<svg opacity="0" style="opacity:1">`),
-  // drop the stale attribute so flutter_svg does not hide or double-dim a glyph whose opacity is applied on the outer widget.
-  if ("opacity" in dst[0]!.attribs && ctx.cs(src[0]!).resolved("opacity") !== bareCs.get(bs[0]!)!.resolved("opacity")) {
-    delete dst[0]!.attribs.opacity;
+  // If author CSS overrode the root `<svg>`'s `opacity`, `display`, or `visibility` presentation attribute,
+  // drop the stale attribute so flutter_svg and downstream consumers observe the author CSS outcome.
+  for (const rootAttr of ["opacity", "display", "visibility"] as const) {
+    if (rootAttr in dst[0]!.attribs && ctx.cs(src[0]!).resolved(rootAttr) !== bareCs.get(bs[0]!)!.resolved(rootAttr)) {
+      delete dst[0]!.attribs[rootAttr];
+    }
   }
-  // If author CSS overrode a zero root `<svg width="0" height="0">` attribute to a positive size (e.g. Tailwind `size-10`),
-  // replace the stale zero attribute so flutter_svg does not clip the glyph to 0x0.
+  // If author CSS overrode a zero root `<svg width="0" height="0">` attribute (e.g. Tailwind `size-10`, `size-auto`,
+  // `w-full`, or `min-w-10 min-h-10`), update or drop the stale zero attribute so flutter_svg does not clip to 0x0.
+  const posPx = (s: string): string | null => {
+    const m = /^(?:calc\(\s*)?([+-]?(?:\d+\.?\d*|\.\d+)(?:e[+-]?\d+)?)px(?:\s*\))?$/i.exec(s.trim());
+    return m && parseFloat(m[1]!) > 0 ? m[1]! : null;
+  };
   for (const dim of ["width", "height"] as const) {
     const rawAttr = dst[0]!.attribs[dim];
     if (rawAttr === undefined || parseFloat(rawAttr) > 0) continue;
-    const v = ctx.cs(src[0]!).resolved(dim);
-    const m = /^(?:calc\(\s*)?([+-]?(?:\d+\.?\d*|\.\d+)(?:e[+-]?\d+)?)px(?:\s*\))?$/i.exec(v.trim());
-    if (m && parseFloat(m[1]!) > 0) dst[0]!.attribs[dim] = m[1]!;
+    const v = ctx.cs(src[0]!).resolved(dim).trim();
+    const bv = bareCs.get(bs[0]!)!.resolved(dim).trim();
+    const pPx = posPx(v);
+    if (pPx) {
+      dst[0]!.attribs[dim] = pPx;
+    } else if (v && v !== bv && !/^(?:calc\(\s*)?0(?:\.0+)?(?:px|%)?(?:\s*\))?$/i.test(v)) {
+      delete dst[0]!.attribs[dim];
+    } else {
+      const minPx = posPx(ctx.cs(src[0]!).resolved("min-" + dim));
+      if (minPx) dst[0]!.attribs[dim] = minPx;
+    }
   }
   for (let i = 1; i < src.length; i++) {
     const s = src[i]!, d = dst[i]!, b = bs[i]!;
@@ -404,8 +545,38 @@ function svgAuthor(src: Element[], clone: Element, dst: Element[], tracks: Set<s
       if (d.attribs[p] === w) continue;
       setAttr(d, p, w);
     }
+    if (!SVG_UNDRAWN.has(tag) && svgCollapsedByCss(cs)) {
+      setAttr(d, "display", "none");
+      continue;
+    }
     if (undrawn || SVG_NO_TRANSFORM.has(tag)) continue;
     const moved = ["transform", "translate", "rotate", "scale"].some((p) => cs.get(p) !== "none" && cs.get(p) !== bcs.get(p));
     if (moved) ctx.note("svg <" + tag + ">: a CSS transform is not written into the markup yet (the resolver writes it as a matrix)");
+  }
+  // flutter_svg treats `visibility="hidden"` on an ancestor `<svg>` or `<g>` as hiding its entire subtree even when
+  // a descendant restores `visibility="visible"`. Because every hidden shape already carries `visibility="hidden"`
+  // directly, drop `visibility="hidden"` from any container that has a visible non-undrawn descendant shape.
+  const hasVisibleDescendant = new Set<Element>();
+  for (let i = 1; i < src.length; i++) {
+    const s = src[i]!;
+    const tag = s.name.toLowerCase();
+    if (!SVG_SHAPES.has(tag)) continue;
+    let undrawn = false;
+    for (let a: Element | null = s; a && a !== src[0]; a = a.parent as Element | null) {
+      if (SVG_UNDRAWN.has(a.name.toLowerCase())) { undrawn = true; break; }
+    }
+    if (undrawn) continue;
+    if (ctx.cs(s).resolved("visibility") === "visible" && ctx.cs(s).resolved("display") !== "none") {
+      for (let a: Element | null = s.parent as Element | null; a; a = a.parent as Element | null) {
+        hasVisibleDescendant.add(a);
+        if (a === src[0]) break;
+      }
+    }
+  }
+  for (let i = 0; i < src.length; i++) {
+    const vis = (dst[i]!.attribs.visibility ?? "").trim().toLowerCase();
+    if ((vis === "hidden" || vis === "collapse") && hasVisibleDescendant.has(src[i]!)) {
+      delete dst[i]!.attribs.visibility;
+    }
   }
 }
