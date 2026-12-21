@@ -17842,7 +17842,9 @@ class Emitter {
           x,
           key,
           type,
-          _darkSide ? 'dark${role[0].toUpperCase()}${role.substring(1)}' : role,
+          _darkSide
+              ? (role.isEmpty ? 'darkFlag' : 'dark${role[0].toUpperCase()}${role.substring(1)}')
+              : role,
           at: _leafAt(),
           kind: _kindOf(ctx),
           label: label,

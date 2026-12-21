@@ -1318,7 +1318,9 @@ class CrossScreenFactorer {
           node,
           ex != null ? 'PARAM:$ex' : key,
           type,
-          darkSide ? 'dark${role[0].toUpperCase()}${role.substring(1)}' : role,
+          darkSide
+              ? (role.isEmpty ? 'darkFlag' : 'dark${role[0].toUpperCase()}${role.substring(1)}')
+              : role,
           existingParam: ex,
           inDynamicStyle: inDynamicStyle,
           at: e._leafAt(),
