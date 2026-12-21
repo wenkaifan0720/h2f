@@ -176,6 +176,14 @@ test("readHtml drops overridden root svg opacity attr and clears unused/transpar
     ".h{transform:scale(calc(1)) rotateY(45deg) rotateY(45deg)}",
     ".h{transform:rotateY(45deg) scale(calc(20px / 20px)) rotateY(45deg)}",
     ".h{transform:rotateX(45deg) rotateX(calc(90deg / (4px / 2px)))}",
+    ".h{transform:rotateX(calc(90deg * 4px / 4px))}",
+    ".h{transform:rotateX(calc(90deg * 1px / 2px)) rotateX(45deg)}",
+    ".h{transform:rotateY(45deg) rotateY(calc(1turn * 10px / 80px))}",
+    ".h{transform:rotateY(45deg) scale(calc(2px * 1px / 1px / 2px)) rotateY(45deg)}",
+    ".h{transform:rotateY(45deg) scale(calc(20cqw / 20cqw)) rotateY(45deg)}",
+    ".h{transform:rotateY(45deg) scale(calc(96dpi / 1dppx)) rotateY(45deg)}",
+    ".h{rotate:90deg 1 0 0}",
+    ".h{rotate:45deg 1 0 0;transform:rotateX(45deg)}",
     ".h{transform:rotateX(4.5e+1deg) rotateX(45deg)}",
     ".h{rotate:x 45deg;transform:rotateX(45deg)}",
     ".h{transform:rotateY(45deg) scaleY(0.8) rotateY(45deg)}",
@@ -214,6 +222,37 @@ test("readHtml drops overridden root svg opacity attr and clears unused/transpar
   expect(findSvg(readHtml(indivScaleHtml, { viewport: { width: 390, height: 844 }, ranges: false, states: false, scheme: "light" }).page.root).svg).toContain('transform="matrix(-1 0 0 1 50 0)"');
   const attrOriginHtml = '<!doctype html><html><body><svg width="50" height="50"><g transform-origin="50% 50%" transform="scale(-1 1)"><rect x="10" y="10" width="20" height="20" fill="red"/></g></svg></body></html>';
   expect(findSvg(readHtml(attrOriginHtml, { viewport: { width: 390, height: 844 }, ranges: false, states: false, scheme: "light" }).page.root).svg).toContain('transform="matrix(-1 0 0 1 50 0)"');
+  // Unitless SVG presentation transform-origin="25 25" resolves as user units.
+  const attrUnitlessOrigin = '<!doctype html><html><body><svg width="50" height="50"><g transform-origin="25 25" transform="scale(-1 1)"><rect x="5" y="5" width="15" height="15" fill="red"/></g></svg></body></html>';
+  expect(findSvg(readHtml(attrUnitlessOrigin, { viewport: { width: 390, height: 844 }, ranges: false, states: false, scheme: "light" }).page.root).svg).toContain('transform="matrix(-1 0 0 1 50 0)"');
+  // Fill-box respects descendant transforms, winning CSS geometry, display:none children, <path> bounds, and CSS viewport width override.
+  const fillChildMove = '<!doctype html><html><body><svg width="48" height="48" viewBox="0 0 48 48"><g style="transform-box:fill-box;transform-origin:center;scale:-1 1"><rect x="4" y="8" width="16" height="16" fill="red" style="transform:translateX(24px)"/></g></svg></body></html>';
+  expect(findSvg(readHtml(fillChildMove, { viewport: { width: 390, height: 844 }, ranges: false, states: false, scheme: "light" }).page.root).svg).toContain('transform="matrix(-1 0 0 1 72 0)"');
+  const fillChildHidden = '<!doctype html><html><body><svg width="50" height="50"><g style="transform-box:fill-box;transform-origin:center;scale:-1 1"><rect x="5" y="5" width="15" height="15" fill="red"/><rect x="60" y="5" width="15" height="15" fill="red" display="none"/></g></svg></body></html>';
+  expect(findSvg(readHtml(fillChildHidden, { viewport: { width: 390, height: 844 }, ranges: false, states: false, scheme: "light" }).page.root).svg).toContain('transform="matrix(-1 0 0 1 25 0)"');
+  const fillPathHtml = '<!doctype html><html><body><svg width="50" height="50"><path d="M5 5H20V20H5Z" fill="red" transform="scale(-1 1)" style="transform-box:fill-box;transform-origin:center"/></svg></body></html>';
+  expect(findSvg(readHtml(fillPathHtml, { viewport: { width: 390, height: 844 }, ranges: false, states: false, scheme: "light" }).page.root).svg).toContain('transform="matrix(-1 0 0 1 25 0)"');
+  const vpOverride = '<!doctype html><html><body><svg width="100" height="100" style="width:50px;height:50px"><g style="transform-origin:center;scale:-1 1"><rect x="5" y="5" width="15" height="15" fill="red"/></g></svg></body></html>';
+  expect(findSvg(readHtml(vpOverride, { viewport: { width: 390, height: 844 }, ranges: false, states: false, scheme: "light" }).page.root).svg).toContain('transform="matrix(-1 0 0 1 50 0)"');
+  // Explicit CSS transform:none resets an SVG transform attribute (including alongside individual transforms and inside <clipPath>).
+  const resetPlain = '<!doctype html><html><body><svg width="50" height="50"><g transform="scale(0)" style="transform:none"><rect x="5" y="5" width="15" height="15" fill="red"/></g></svg></body></html>';
+  const resetPlainSvg = findSvg(readHtml(resetPlain, { viewport: { width: 390, height: 844 }, ranges: false, states: false, scheme: "light" }).page.root).svg;
+  expect(resetPlainSvg).not.toContain("scale(0)");
+  expect(resetPlainSvg).not.toContain("transform");
+  const resetIndiv = '<!doctype html><html><body><svg width="50" height="50"><g transform="translate(55 0)" style="transform:none;translate:2px"><rect x="5" y="5" width="15" height="15" fill="red"/></g></svg></body></html>';
+  expect(findSvg(readHtml(resetIndiv, { viewport: { width: 390, height: 844 }, ranges: false, states: false, scheme: "light" }).page.root).svg).toContain('transform="matrix(1 0 0 1 2 0)"');
+  const resetClip = '<!doctype html><html><body><svg width="50" height="50"><defs><clipPath id="c"><rect x="5" y="5" width="15" height="15" transform="scale(0)" style="transform:none"/></clipPath></defs><rect width="50" height="50" fill="red" clip-path="url(#c)"/></svg></body></html>';
+  expect(findSvg(readHtml(resetClip, { viewport: { width: 390, height: 844 }, ranges: false, states: false, scheme: "light" }).page.root).svg).not.toContain("scale(0)");
+  // CSS clamp() opacity evaluates cleanly for SVG presentation attribute serialization.
+  const clampOp = '<!doctype html><html><body><svg width="48" height="48"><g style="opacity:clamp(0, (100vw - 300px) / 80px, 1)"><rect x="4" y="8" width="16" height="16" fill="red"/></g></svg></body></html>';
+  const clampOpSvg = findSvg(readHtml(clampOp, { viewport: { width: 390, height: 844 }, ranges: false, states: false, scheme: "light" }).page.root).svg;
+  expect(clampOpSvg).toContain('opacity="1"');
+  expect(clampOpSvg).not.toContain("clamp(");
+  // <use x="25">'s own fill-box excludes x/y (SVG 2 §5.6), while a parent <g>'s fill-box includes it.
+  const useOwnBox = '<!doctype html><html><body><svg width="50" height="50"><defs><rect id="q" x="5" y="5" width="15" height="15" fill="red"/></defs><use href="#q" x="25" style="transform-box:fill-box;transform-origin:center;scale:-1 1"/></svg></body></html>';
+  expect(findSvg(readHtml(useOwnBox, { viewport: { width: 390, height: 844 }, ranges: false, states: false, scheme: "light" }).page.root).svg).toContain('transform="matrix(-1 0 0 1 25 0)"');
+  const useParentBox = '<!doctype html><html><body><svg width="50" height="50"><defs><rect id="q" x="5" y="5" width="15" height="15" fill="red"/></defs><g style="transform-box:fill-box;transform-origin:center;scale:-1 1"><use href="#q" x="25"/></g></svg></body></html>';
+  expect(findSvg(readHtml(useParentBox, { viewport: { width: 390, height: 844 }, ranges: false, states: false, scheme: "light" }).page.root).svg).toContain('transform="matrix(-1 0 0 1 75 0)"');
   const fillBoxHtml = '<!doctype html><html><body><svg width="50" height="50"><g style="transform:rotate(180deg);transform-origin:10px 10px;transform-box:fill-box"><rect x="25" y="25" width="20" height="20" fill="red"/></g></svg></body></html>';
   expect(findSvg(readHtml(fillBoxHtml, { viewport: { width: 390, height: 844 }, ranges: false, states: false, scheme: "light" }).page.root).svg).toContain('transform="matrix(-1 0 0 -1 70 70)"');
   const movePctHtml = '<!doctype html><html><body><svg width="50" height="50"><g style="transform:translate(50%, 50%)"><rect x="-25" y="0" width="20" height="20" fill="red"/></g></svg></body></html>';
