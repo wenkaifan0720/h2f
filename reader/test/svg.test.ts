@@ -121,4 +121,44 @@ test("readHtml drops overridden root svg opacity attr and clears unused/transpar
   const walk = (n: any): any[] => [n, ...(n.children ?? []).flatMap(walk)];
   const spans = walk(zfPage.root).filter((n: any) => n.tag === "span");
   expect(spans.map((s: any) => s.text["font-size"])).toEqual(["0px", "0px"]);
+
+  // Root <svg> stale display/visibility/size-auto/w-full/min-size overrides + descendant visibility restoration.
+  const dispHtml = '<!doctype html><html><head><style>.b{display:block}</style></head><body><svg display="none" class="b"><rect width="25" height="25" fill="red"/></svg></body></html>';
+  expect(findSvg(readHtml(dispHtml, { viewport: { width: 390, height: 844 }, ranges: false, states: false, scheme: "light" }).page.root).svg).not.toContain('display="none"');
+
+  const autoHtml = '<!doctype html><html><head><style>.a{width:auto;height:auto}</style></head><body><svg width="0" height="0" class="a" viewBox="0 0 45 45"><rect width="25" height="25" fill="red"/></svg></body></html>';
+  const autoSvg = findSvg(readHtml(autoHtml, { viewport: { width: 390, height: 844 }, ranges: false, states: false, scheme: "light" }).page.root).svg;
+  expect(autoSvg).not.toContain('width="0"');
+  expect(autoSvg).not.toContain('height="0"');
+
+  const minHtml = '<!doctype html><html><head><style>.m{min-width:40px;min-height:40px}</style></head><body><svg width="0" height="0" class="m"><rect width="25" height="25" fill="red"/></svg></body></html>';
+  const minSvg = findSvg(readHtml(minHtml, { viewport: { width: 390, height: 844 }, ranges: false, states: false, scheme: "light" }).page.root).svg;
+  expect(minSvg).toContain('width="40"');
+  expect(minSvg).toContain('height="40"');
+
+  const visGroupHtml = '<!doctype html><html><body><svg visibility="hidden" width="45" height="45"><g visibility="visible"><rect width="25" height="25" fill="red"/></g></svg></body></html>';
+  expect(findSvg(readHtml(visGroupHtml, { viewport: { width: 390, height: 844 }, ranges: false, states: false, scheme: "light" }).page.root).svg).not.toContain('visibility="hidden"');
+
+  // Inner SVG elements collapsed by CSS scale / transform / filter / clip-path materialize display="none".
+  for (const css of [
+    ".h{scale:0}",
+    ".h{scale:0% 1}",
+    ".h{transform:scale(0)}",
+    ".h{filter:opacity(0)}",
+    ".h{clip-path:inset(50%)}",
+  ]) {
+    const h = `<!doctype html><html><head><style>${css}</style></head><body><svg width="45" height="45"><g class="h"><rect width="25" height="25" fill="red"/></g></svg></body></html>`;
+    const s = findSvg(readHtml(h, { viewport: { width: 390, height: 844 }, ranges: false, states: false, scheme: "light" }).page.root).svg;
+    expect(s).toContain('display="none"');
+  }
+
+  // Nested <svg class="z"> does NOT get fake width="0" height="0" written by CSS (matching Chromium).
+  const nestedCssHtml = '<!doctype html><html><head><style>.z{width:0px;height:0px}</style></head><body><svg width="45" height="45"><svg class="z"><rect width="25" height="25" fill="red"/></svg></svg></body></html>';
+  expect(findSvg(readHtml(nestedCssHtml, { viewport: { width: 390, height: 844 }, ranges: false, states: false, scheme: "light" }).page.root).svg).not.toContain('width="0"');
+
+  // CSS Variables Level 1 §3: cyclic custom properties become guaranteed-invalid (ignoring internal fallback).
+  const cycHtml = '<!doctype html><html><body><div id="a" style="--foo:var(--foo, transparent);color:var(--foo, red)">A</div><div id="b" style="--foo:var(--foo, blue);color:var(--foo, transparent)">B</div><div id="c" style="--x:var(--y, red);--y:var(--x, red);color:var(--x, transparent)">C</div></body></html>';
+  const cycPage = readHtml(cycHtml, { viewport: { width: 390, height: 844 }, ranges: false, states: false, scheme: "light" }).page;
+  const divs = walk(cycPage.root).filter((n: any) => n.tag === "div");
+  expect(divs.map((d: any) => d.text.color)).toEqual(["rgb(255, 0, 0)", "rgba(0, 0, 0, 0)", "rgba(0, 0, 0, 0)"]);
 });
