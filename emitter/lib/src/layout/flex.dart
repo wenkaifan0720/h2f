@@ -156,20 +156,22 @@ extension _Flex on Emitter {
     }
     final room = _roomOfWindow(n);
     if (room == null) return null;
-    final was = [for (final (e, p) in stated) e.style[p]!];
-    for (final (e, p) in stated) {
-      final l = parseLen(e[p])!;
+    // Under the name it is declared by, which may be a logical one.
+    final keys = [for (final (e, p) in stated) e.sourceKey(p)];
+    final was = [for (final (i, (e, _)) in stated.indexed) e.style[keys[i]]!];
+    for (final (i, (e, _)) in stated.indexed) {
+      final l = parseLen(was[i])!;
       String px(double of) => '${double.parse((of * l.share! + l.px).toStringAsFixed(4))}px';
       final wide = '${double.parse((room.share * l.share! * 100).toStringAsFixed(6))}vw + ${px(room.px)}';
-      e.style[p] = room.share == 0
+      e.style[keys[i]] = room.share == 0
           ? px(room.px)
           : room.most == null
           ? 'calc($wide)'
           : 'min($wide, ${px(room.most!)})';
     }
     return () {
-      for (final (i, (e, p)) in stated.indexed) {
-        e.style[p] = was[i];
+      for (final (i, (e, _)) in stated.indexed) {
+        e.style[keys[i]] = was[i];
       }
     };
   }
@@ -3127,9 +3129,11 @@ extension _Flex on Emitter {
       } else if (kinds[i] == _Along.shrinks || slack.containsKey(i)) {
         child = _flexible(child, slack[i]);
       }
-      if (hoistHPad && hoistedPad.l > 0) children.add(Call('SizedBox', named: {'width': nx(hoistedPad.l)}));
+      // The line's own order: from the right in a reversed one.
+      final (before, after) = reverse ? (hoistedPad.r, hoistedPad.l) : (hoistedPad.l, hoistedPad.r);
+      if (before > 0) children.add(Call('SizedBox', named: {'width': nx(before)}));
       children.add(_wrapSlotLoop(kn, child));
-      if (hoistHPad && hoistedPad.r > 0) children.add(Call('SizedBox', named: {'width': nx(hoistedPad.r)}));
+      if (after > 0) children.add(Call('SizedBox', named: {'width': nx(after)}));
       if (autoR && autoSplit == null) children.add(Call('Spacer'));
     }
     if (!options.referenceOnly && n.id != null && growing == 0) {

@@ -93,10 +93,57 @@ const _card = {
   'padding-bottom': '12px',
 };
 
-Page _page(String id, List<Object> kids, {int width = 390}) => Page.fromJson({
-  'viewport': {'width': width, 'height': 844},
-  'root': _el('body', {'padding-left': '16px', 'padding-right': '16px'}, tag: 'body', kids: kids),
-}, id: id);
+Page _page(String id, List<Object> kids, {int width = 390}) {
+  final states = <String, List<Object?>>{};
+  void index(Object? k) {
+    if (k is! Map) return;
+    for (final key in (k['states'] as Map? ?? const {}).keys) {
+      (states[key as String] ??= []).add(k['id']);
+    }
+    (k['children'] as List? ?? const []).forEach(index);
+  }
+
+  kids.forEach(index);
+  return Page.fromJson({
+    'viewport': {'width': width, 'height': 844},
+    if (states.isNotEmpty) 'stateIndex': states,
+    'root': _el('body', {'padding-left': '16px', 'padding-right': '16px'}, tag: 'body', kids: kids),
+  }, id: id);
+}
+
+/// What scrolls in the rest of a column of a stated height, no less deep than
+/// that: its lines have [style], and [hover] while the pointer is over them.
+List<Object> _chat({
+  Map<String, String> style = const {},
+  Map<String, String>? hover,
+  Map<int, Map<String, String>> from = const {},
+}) => [
+  _el(
+    'shell',
+    {..._column, 'height': '400px'},
+    kids: [
+      _box('head', 200, 40),
+      _el(
+        'log',
+        {'flex-grow': '1', 'flex-basis': '0px', 'min-height': '0px', 'overflow-y': 'auto'},
+        from: from,
+        kids: [
+          {
+            ..._el(
+              'lines',
+              {..._column, 'min-height': '100%', 'justify-content': 'space-evenly', 'row-gap': '16px', ...style},
+              kids: [_text('a', 'Hello'), _text('b', 'Hi')],
+            ),
+            if (hover != null)
+              'states': {
+                'lines:hover': {'style': hover},
+              },
+          },
+        ],
+      ),
+    ],
+  ),
+];
 
 /// A grid of [cells] cards: one column, then [columns] from 768px on.
 List<Object> _grid(String columns, List<Map<String, Object?>> cells) => [
@@ -240,6 +287,20 @@ final Map<String, List<Object>> _layouts = {
       kids: [_text('a', 'You'), _text('b', 'And me')],
     ),
   ],
+  'reversed-pads': [
+    _el(
+      'row',
+      {..._row, 'flex-direction': 'row-reverse'},
+      kids: [
+        for (final id in const ['a', 'b'])
+          _el(
+            id,
+            {'flex-grow': '1', 'flex-basis': '0%', 'padding-left': '4px', 'padding-right': '30px'},
+            kids: [_text('${id}t', id.toUpperCase())],
+          ),
+      ],
+    ),
+  ],
   'avatars': [
     _el(
       'row',
@@ -281,26 +342,24 @@ final Map<String, List<Object>> _layouts = {
       ],
     ),
   ],
-  'chat': [
-    _el(
-      'shell',
-      {..._column, 'height': '400px'},
-      kids: [
-        _box('head', 200, 40),
-        _el(
-          'log',
-          {'flex-grow': '1', 'flex-basis': '0px', 'min-height': '0px', 'overflow-y': 'auto'},
-          kids: [
-            _el(
-              'lines',
-              {..._column, 'min-height': '100%', 'justify-content': 'space-evenly', 'row-gap': '16px'},
-              kids: [_text('a', 'Hello'), _text('b', 'Hi')],
-            ),
-          ],
-        ),
-      ],
-    ),
-  ],
+  'chat': _chat(),
+  'chat-centred': _chat(style: {'max-width': '300px', 'margin-left': 'auto', 'margin-right': 'auto'}),
+  'chat-narrow': _chat(style: {'width': '200px'}),
+  'chat-capped': _chat(style: {'width': 'min(100% - 36px, 600px)', 'margin-left': 'auto', 'margin-right': 'auto'}),
+  'chat-tint-hover': _chat(hover: {'background-color': 'rgb(200, 220, 240)'}),
+  'chat-hover': _chat(hover: {'padding-top': '40px'}),
+  'chat-low-hover': _chat(hover: {'min-height': '50%'}),
+  'chat-free-hover': _chat(hover: {'min-height': '0px'}),
+  'chat-padded': _chat(
+    from: {
+      768: {'padding-top': '24px'},
+    },
+  ),
+  'chat-whole': _chat(
+    from: {
+      768: {'overflow-y': 'visible'},
+    },
+  ),
   'bubble': [
     _el(
       'row',
@@ -493,6 +552,12 @@ void main() {
 
     test('from right to left with items as tall as the line', () => stock('reversed-words'));
 
+    test('from right to left with the padding of its items on their own sides', () {
+      stock('reversed-pads');
+      final code = _code('reversed-pads').replaceAll(RegExp(r'\s+'), ' ');
+      expect(code, matches(RegExp(r"SizedBox\(width: 30\).*'A'.*SizedBox\(width: 4\).*SizedBox\(width: 30\).*'B'")));
+    });
+
     test('where boxes lie over one another', () {
       stock('avatars');
       expect(_code('avatars'), contains('widthFactor: 20 / 28'));
@@ -506,8 +571,40 @@ void main() {
     test('where an item is as tall as the line', () => stock('whole-height'));
 
     test('where it is at least as deep as what it scrolls in', () {
-      stock('chat');
-      expect(_code('chat'), contains('minHeight: box.maxHeight'));
+      for (final name in const ['chat', 'chat-centred', 'chat-narrow', 'chat-capped']) {
+        stock(name);
+        expect(_code(name), contains('minHeight: box.maxHeight'));
+      }
+    });
+
+    test('and stays as deep while a state changes something else of it', () {
+      for (final name in const ['chat-tint-hover', 'chat-hover']) {
+        stock(name);
+        final code = _code(name);
+        expect(code, contains('Hovered.value'));
+        expect(_count(code, 'LayoutBuilder'), 1);
+        expect('box.maxHeight'.allMatches(code), hasLength(1));
+      }
+    });
+
+    test('where a share is stated under its logical name', () {
+      for (final (logical, physical) in const [('max-inline-size', 'max-width'), ('inline-size', 'width')]) {
+        String line(Map<String, String> share) => _emit('logical', [
+          _el(
+            'row',
+            {..._row, 'align-items': 'flex-end', 'column-gap': '8px'},
+            kids: [
+              _box('dot', 32, 32),
+              _el('say', share, kids: [_text('a', 'I updated the cover')]),
+            ],
+          ),
+        ]);
+        final code = line({logical: '60%'});
+        expect(code, isNot(contains(_cssBox)));
+        expect(code, line({physical: '60%'}));
+        // The later of two declarations counts, by whichever name.
+        expect(line({physical: '20%', logical: '60%'}), code);
+      }
     });
 
     test('where an item is no wider than a share of it', () {
@@ -610,6 +707,7 @@ void main() {
 import 'dart:convert';
 import 'dart:io';
 
+import 'package:flutter/gestures.dart';
 import 'package:flutter/rendering.dart';
 import 'package:flutter/widgets.dart';
 import 'package:flutter_test/flutter_test.dart';
@@ -629,6 +727,13 @@ ${[for (final id in _layouts.keys) "    '$id': ${_className(id)}.new,"].join('\n
         addTearDown(tester.view.reset);
         await tester.pumpWidget(WidgetsApp(color: const Color(0xFFFFFFFF), builder: (context, _) => build()));
         await tester.pump();
+        if (id.endsWith('-hover')) {
+          final mouse = await tester.createGesture(kind: PointerDeviceKind.mouse);
+          await mouse.addPointer(location: Offset.zero);
+          // At the top of what scrolls, under a head of 40px.
+          await mouse.moveTo(const Offset(100, 45));
+          await tester.pumpAndSettle();
+        }
         final error = tester.takeException();
         final boxes = <Object>[];
         void visit(RenderObject o) {
@@ -670,6 +775,10 @@ ${[for (final id in _layouts.keys) "    '$id': ${_className(id)}.new,"].join('\n
           expect(box[j] as num, closeTo(want[i][j] as num, 0.01), reason: '$at: ${box[0]}');
         }
       }
+    }
+    // The pointer was over the lines.
+    for (final name in const ['chat-hover', 'chat-low-hover', 'chat-free-hover']) {
+      expect(stock['$name 390']['boxes'], isNot(stock['chat 390']['boxes']), reason: name);
     }
     // The photo is 40px tall in a card padded by 12, over a line of 20.
     for (final width in _widths) {

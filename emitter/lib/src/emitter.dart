@@ -864,6 +864,8 @@ class Emitter {
         _emittedPlainGridIds.clear();
         _emittedTableBoxIds.clear();
         _emittedPlainTableIds.clear();
+        _portFillers.clear();
+        _plainGridNodes.clear();
         if (_bandCaches != null) {
           _bandCaches = _LoweringCache(_owned, this)
             ..forceFlexLineIds.addAll(_forceFlexLineIds)
@@ -2507,7 +2509,6 @@ class Emitter {
   /// the border are added (CSS 2.1 10.2, css-sizing-3 3.1).
   Len? _bb(Node n, String prop, {required bool horizontal}) {
     if (_isSplitInline(n)) return null;
-    if (prop == 'min-height' && _portFillers.contains(n)) return const Len.expr(0, 'box.maxHeight', null, true);
     final l = parseLen(n[prop] == null ? null : _resolveCh(n, n[prop]!));
     if (l == null) {
       if (n[prop] != null) stats.gap('$prop: ${n[prop]}'.split('(').first);
@@ -24354,8 +24355,9 @@ class _FocusStateState extends State<_FocusState> {
     _ => x,
   };
 
-  /// The boxes as deep at least as what they scroll in (`min-height: 100%`),
-  /// which a `LayoutBuilder` round the scroll view tells them.
+  /// The boxes as deep at least as what they scroll in (`min-height: 100%`).
+  /// The scroller ([_scroller]) sees to it, which alone can name that depth: the
+  /// box may also stand in a state or a band where it is another.
   final Set<Node> _portFillers = Set.identity();
 
   /// Whether [k] is all that scrolls down in [n], of the depth [n] is given,
@@ -24414,11 +24416,17 @@ class _FocusStateState extends State<_FocusState> {
         if (!identical(bare, child) && _canNativeScroll(n, bare, horizontal: false)) child = bare;
       }
       if (sy && _inFlow(n).any(_portFillers.contains)) {
-        final inner = _withoutTallBox(child);
+        final filler = Call(
+          'ConstrainedBox',
+          named: {
+            'constraints': Call('BoxConstraints', named: {'minHeight': const Lit('box.maxHeight', k: false)}),
+            'child': _withoutTallBox(child),
+          },
+        );
         return Call(
           'LayoutBuilder',
           named: {
-            'builder': Fn('context, box', Call('SingleChildScrollView', named: {'child': inner})),
+            'builder': Fn('context, box', Call('SingleChildScrollView', named: {'child': filler})),
           },
         );
       }

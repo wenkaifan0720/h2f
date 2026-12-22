@@ -705,17 +705,22 @@ extension _CachedLowering on Emitter {
     _contentFlexSlotNodes,
     _plainExpandedNodes,
     _slackSlotNodes,
+    _portFillers,
   ];
 
-  /// The slot a stock `Row` lowers [n] into, as bits: one for each of
-  /// [_slotSets], one for the `Row` round it, and the room there from bit 8 on.
+  /// The slot [n] is lowered into, as bits: one for the stock `Row` round it,
+  /// one for each of [_slotSets], and the room there, 16 bits each from bit 12
+  /// and from bit 28 on.
   int _slotsOf(Node n) {
     if (options.referenceOnly) return 0;
     var bits = _plainRowNodes.contains(n.parent) ? 1 : 0;
     for (final (i, slot) in _slotSets.indexed) {
       if (slot.contains(n)) bits |= 2 << i;
     }
-    if (_slotRooms[n] case final room?) bits |= (room.any.floor() + 1) << 8 | (room.own.floor() + 1) << 24;
+    if (_slotRooms[n] case final room?) {
+      int px(double w) => w.clamp(0, 65534).floor() + 1;
+      bits |= px(room.any) << 12 | px(room.own) << 28;
+    }
     return bits;
   }
 
@@ -727,7 +732,7 @@ extension _CachedLowering on Emitter {
     for (final (i, slot) in _slotSets.indexed) {
       bits & (2 << i) != 0 ? slot.add(n) : slot.remove(n);
     }
-    final any = bits >> 8 & 0xffff, own = bits >> 24;
+    final any = bits >> 12 & 0xffff, own = bits >> 28 & 0xffff;
     any > 0 ? _slotRooms[n] = (any: any - 1.0, own: own - 1.0) : _slotRooms.remove(n);
   }
 

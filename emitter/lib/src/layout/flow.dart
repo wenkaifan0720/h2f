@@ -280,6 +280,8 @@ extension _Flow on Emitter {
 
   /// A block container: its text, or its block children stacked.
   X? _flow(Node n, {bool tightW = false, bool tightH = false}) {
+    // Told again below, where [n] is lowered into another slot than before.
+    if (_portFillers.isNotEmpty) n.kids.forEach(_portFillers.remove);
     // The boxes at their static position, in the document's order among the rest.
     final statics = <Node>{};
     void collectStatics(Node parent) {
@@ -1001,7 +1003,10 @@ extension _Flow on Emitter {
     final contentTall = _contentTall(n, flex: true);
     final aligned = !contentTall && _alignedItem(n);
     final shrinkWrapH = !options.referenceOnly && (_isAbs(n) || n['position'] == 'sticky');
-    final minH = _portFillers.contains(n) ? _bb(n, 'min-height', horizontal: false) : parseLen(n['min-height']);
+    // The depth of what [n] scrolls in is known where it is built.
+    final minH = _portFillers.contains(n)
+        ? const Len.expr(0, 'box.maxHeight', null, true)
+        : parseLen(n['min-height']);
     final noFreeSpaceGrow = !options.referenceOnly &&
         contentTall &&
         !tightH &&
@@ -2418,6 +2423,19 @@ extension _Flow on Emitter {
           final room = pRoomW ?? _ancestorRoomW(k, allowRootFloor: true);
           return room == null ? fixedCheckW > 240 : fixedCheckW > room + 0.01;
         })();
+    // [x] at a side of the room, its own width. An `Align` would also let go of
+    // the least height the scroller holds it to ([_portFillers]).
+    X beside(String side, X x) => _portFillers.contains(k)
+        ? Call(
+            'OverflowBox',
+            named: {
+              'alignment': Lit(side),
+              'minWidth': const Lit('0'),
+              'fit': const Lit('.deferToChild'),
+              'child': x,
+            },
+          )
+        : Call('Align', named: {'alignment': Lit(side), 'child': x});
     X child = _box(
       k,
       Ctx(
@@ -2434,20 +2452,14 @@ extension _Flow on Emitter {
       child = _shrinkWidth(child, node: k);
     }
     if (pctShare) {
-      final alignLit = Lit(alignCenter ? 'Alignment.topCenter' : (alignRight ? 'Alignment.topRight' : defaultAlign));
+      final side = alignCenter ? 'Alignment.topCenter' : (alignRight ? 'Alignment.topRight' : defaultAlign);
       if (w.share! == 0.0) {
-        child = Call(
-          'Align',
-          named: {
-            'alignment': alignLit,
-            'child': Call('SizedBox', named: {'width': const Lit('0'), 'child': child}),
-          },
-        );
+        child = beside(side, Call('SizedBox', named: {'width': const Lit('0'), 'child': child}));
       } else {
         child = Call(
           'FractionallySizedBox',
           named: {
-            'alignment': alignLit,
+            'alignment': Lit(side),
             'widthFactor': nx(w.share!),
             'child': child,
           },
@@ -2473,7 +2485,7 @@ extension _Flow on Emitter {
         },
         ctorConst: false,
       );
-      child = Call('Align', named: {'alignment': const Lit('Alignment.topCenter'), 'child': child});
+      child = beside('Alignment.topCenter', child);
       if (boundedMax.halfGutter case final hg?) {
         child = Call(
           'Padding',
@@ -2484,12 +2496,9 @@ extension _Flow on Emitter {
         );
       }
     } else if (centred || alignCenter) {
-      child = Call('Align', named: {'alignment': const Lit('Alignment.topCenter'), 'child': child});
+      child = beside('Alignment.topCenter', child);
     } else if (hasFixedW) {
-      child = Call(
-        'Align',
-        named: {'alignment': Lit(alignRight ? 'Alignment.topRight' : defaultAlign), 'child': child},
-      );
+      child = beside(alignRight ? 'Alignment.topRight' : defaultAlign, child);
     }
     final m = (!options.referenceOnly && _inClosedDetails(k))
         ? Edges.zero
@@ -2692,6 +2701,7 @@ extension _Flow on Emitter {
         (!options.referenceOnly && h.isFixed && h.viewport);
     if (!okHeight) return 'an item of a height not in px';
     for (final p in ['min-height', 'max-height']) {
+      if (p == 'min-height' && _portFillers.contains(k)) continue;
       final l = _bb(k, p, horizontal: false);
       if (l != null && l.keyword == null && !l.isFixed) return 'an item with a least or greatest height not fixed';
     }

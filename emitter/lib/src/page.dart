@@ -1587,8 +1587,12 @@ class Node extends Kid {
     _sourceKeys?[property] = property;
   }
 
+  /// The name [property] is declared by in [style]: its own, or the logical one
+  /// that counts here.
+  String sourceKey(String property) => _sourceKeys?[property] ?? property;
+
   String? operator [](String property) {
-    final value = style[_sourceKeys?[property] ?? property];
+    final value = style[sourceKey(property)];
     if (value != null) readProperties.add(property);
     return value;
   }
