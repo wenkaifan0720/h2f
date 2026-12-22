@@ -573,6 +573,10 @@ extension _Flow on Emitter {
         parts.add((null, kn, top, bottom, false));
         continue;
       }
+      if (!options.referenceOnly && normalTall && _srOnly(kn)) {
+        parts.add((null, kn, 0, 0, true));
+        continue;
+      }
       // CSS 2.1 §9.2.1.1: a standalone inline-level box on its own line in a
       // block flow is aligned horizontally by the parent's `text-align`.
       final standaloneInline = !options.referenceOnly &&
@@ -718,7 +722,17 @@ extension _Flow on Emitter {
       }
     }
 
-    if (!normalTall) {
+    // A box as wide and as deep as the text in it: a column that stretches
+    // nothing.
+    final shrinksInRow = _boundedFlexSlotNodes.contains(n);
+    final shrinkWrapped = !options.referenceOnly &&
+        (shrinksInRow || (!normalTall && !tightH)) &&
+        blockAlign == null &&
+        !tightW &&
+        parts.length > 1 &&
+        _shrinkWrapped(n) &&
+        parts.every((p) => p.$2 != null && !p.$5 && _fillsAsText(p.$2!, n));
+    if (!normalTall && !shrinkWrapped) {
       // Single-child block container (e.g. aspect-ratio photo wrapper or
       // fixed-height card): avoids FlexLine/FlexCell with zero RenderFlex
       // overflow risk. Never rewrite the page root itself.
@@ -876,6 +890,24 @@ extension _Flow on Emitter {
     X buildPart((List<Kid>?, Node?, double, double, bool) p) {
       final (partRun, kn, top, bottom, isInline) = p;
       if (partRun != null) return _text(n, partRun);
+      if (isInline && _srOnly(kn!)) {
+        return Call(
+          'SizedBox',
+          named: {
+            'height': const Lit('0'),
+            'child': Call(
+              'OverflowBox',
+              named: {
+                'alignment': const Lit('Alignment.topLeft'),
+                'minWidth': const Lit('0'),
+                'minHeight': const Lit('0'),
+                'maxHeight': const Lit('double.infinity'),
+                'child': _box(kn, const Ctx(Parent.stack, tightW: true, tightH: true)),
+              },
+            ),
+          },
+        );
+      }
       if (isInline) {
         return Call('Align', named: {'alignment': Lit(inlineAlign), 'child': _fitChild(kn!)});
       }
@@ -905,10 +937,25 @@ extension _Flow on Emitter {
       'Column',
       named: {
         'mainAxisSize': (aligned || shrinkWrapH || alignedInBoundedParent) ? const Lit('MainAxisSize.min') : null,
-        'crossAxisAlignment': const Lit('CrossAxisAlignment.stretch'),
+        'crossAxisAlignment': Lit(shrinkWrapped ? 'CrossAxisAlignment.start' : 'CrossAxisAlignment.stretch'),
         'children': ListX([for (final p in parts) buildPart(p)]),
       },
     );
+  }
+
+  /// Whether [n] is a box of `auto` size as wide and as deep as its content:
+  /// an absolute one held at one edge or none on each axis (css-position-3
+  /// 4.1), or one that shrinks in a `Row` (css-flexbox-1 9.7).
+  bool _shrinkWrapped(Node n) {
+    bool unset(String p, String none) => (n[p] ?? none) == none;
+    if (!const ['width', 'height', 'min-width', 'min-height', 'aspect-ratio'].every((p) => unset(p, 'auto')) ||
+        !unset('max-width', 'none') ||
+        !unset('max-height', 'none')) {
+      return false;
+    }
+    return _isAbs(n)
+        ? (unset('left', 'auto') || unset('right', 'auto')) && (unset('top', 'auto') || unset('bottom', 'auto'))
+        : _boundedFlexSlotNodes.contains(n);
   }
 
   /// A flex column as tall as its items, or one that puts nothing in the
@@ -2072,7 +2119,10 @@ extension _Flow on Emitter {
         ? const {'flex'}
         : grid
         ? const {'grid'}
-        : const {'block', 'flow-root', 'list-item'};
+        // An item's display is blockified (css-display-3 2.7): a `<button>`.
+        : options.referenceOnly
+        ? const {'block', 'flow-root', 'list-item'}
+        : const {'block', 'flow-root', 'list-item', 'inline-block'};
     if (!shapes.contains(_display(n))) return false;
     if (!_blockInFlowItem(n) || _inClosedDetails(n)) return false;
     final self = n['align-self'];
@@ -2510,7 +2560,9 @@ extension _Flow on Emitter {
       final fullMaxShare = maxW != null && maxW.share == 1 && maxW.px == 0 && !maxW.viewport;
       final okMaxW = !options.referenceOnly && maxW != null && (maxW.isFixed || fullMaxShare);
       if (w != null && !w.isAuto && !okFixedW) return 'an item of a stated width';
-      if (minW != null && !minW.isZero && !minW.isAuto) return 'an item with a least width';
+      final minRoom = !options.referenceOnly && minW?.keyword == 'min-content' ? _naturalRoom(k.parent!) : null;
+      final idleMinW = minRoom != null && (_contentLeastWidth(k) ?? double.infinity) <= minRoom;
+      if (minW != null && !minW.isZero && !minW.isAuto && !idleMinW) return 'an item with a least width';
       if (maxW != null && maxW.keyword != 'none' && !okMaxW) return 'an item with a greatest width';
       final hasW = okFixedW || (maxW != null && maxW.isFixed) || svgAttrW != null;
       final autoCenterFlex = !options.referenceOnly &&

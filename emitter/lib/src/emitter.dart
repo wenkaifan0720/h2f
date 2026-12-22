@@ -4631,6 +4631,10 @@ class Emitter {
   final Set<Node> _plainRowNodes = {};
   final Set<Node> _fitRigidSlotNodes = {};
 
+  /// Items a stock `Row` lays out in unbounded width: neither `Flexible` nor
+  /// `Expanded`, so as wide as their content.
+  final Set<Node> _naturalSlotNodes = {};
+
   static bool _hasStatefulTableControl(Node n) {
     if (n.tag == 'input' || n.tag == 'select' || n.tag == 'textarea' || n.tag == 'details') return true;
     for (final k in n.kids) {
@@ -6802,6 +6806,7 @@ class Emitter {
               _Flex._lifts[patchedSubtree] = saved.boxLifted;
               _Positioned._inParentLayout[patchedSubtree] = saved.boxInParentLayout;
               patcher._textBase = saved.boxTextBase;
+              patcher._restoreSlots(patchedSubtree, saved.boxSlots);
               replacements[saved.tree] = patcher._buildBox(patchedSubtree, saved.boxCtx!, saved.boxFrame);
             }
           } finally {
@@ -6991,6 +6996,7 @@ class Emitter {
           _Flex._lifts[patchedSubtree] = saved.boxLifted;
           _Positioned._inParentLayout[patchedSubtree] = saved.boxInParentLayout;
           patcher._textBase = saved.boxTextBase;
+          patcher._restoreSlots(patchedSubtree, saved.boxSlots);
           replacements[saved.tree] = patcher._buildBox(patchedSubtree, saved.boxCtx!, saved.boxFrame);
         }
       } finally {
@@ -24236,6 +24242,21 @@ class _FocusStateState extends State<_FocusState> {
     return false;
   }
 
+  /// [x] without the box that lets a column run past a stated height: a
+  /// vertical scroll view asks for no height.
+  static X _withoutTallBox(X x) => switch (x) {
+    Call(name: 'OverflowBox', :final named)
+        when named['maxWidth'] == null &&
+            named['maxHeight']?.render(true) == 'double.infinity' &&
+            named['alignment']?.render(true) == 'Alignment.topLeft' =>
+      named['child'] ?? x,
+    Call(name: 'Padding', :final named) when named['child'] != null => Call(
+      'Padding',
+      named: {...named, 'child': _withoutTallBox(named['child']!)},
+    ),
+    _ => x,
+  };
+
   bool _canNativeScroll(Node n, X child, {required bool horizontal}) {
     if (options.referenceOnly || _holdsSticky(n) || n['pointer-events'] == 'none') return false;
     if (n.elementKids.any(_Grid._hasStickyOrScroll)) return false;
@@ -24249,8 +24270,9 @@ class _FocusStateState extends State<_FocusState> {
       final fixedInsetH = n['position'] == 'fixed' &&
           (parseLen(n['top'])?.isFixed ?? false) &&
           (parseLen(n['bottom'])?.isFixed ?? false);
-      if ((h == null || !h.isFixed) && (mh == null || !mh.isFixed) && !fixedInsetH) return false;
-      if (_isNonFlexingAxis(child, horizontal: false)) return true;
+      final boundedH = (h != null && h.isFixed) || (mh != null && mh.isFixed) || fixedInsetH;
+      if ((boundedH || !_scrollsOn(n, 'x')) && _isNonFlexingAxis(child, horizontal: false)) return true;
+      if (!boundedH) return false;
       return inner is Call && const {'Wrap', 'Text', 'Text.rich'}.contains(inner.name);
     }
   }
@@ -24264,6 +24286,10 @@ class _FocusStateState extends State<_FocusState> {
     bool scrolls(String side) => _scrollsOn(n, side);
     final sx = scrolls('x'), sy = scrolls('y');
     if (sx || sy) {
+      if (sy && !sx && !options.referenceOnly) {
+        final bare = _withoutTallBox(child);
+        if (!identical(bare, child) && _canNativeScroll(n, bare, horizontal: false)) child = bare;
+      }
       if ((sx != sy && _canNativeScroll(n, child, horizontal: sx)) ||
           (sx && sy && !options.referenceOnly && _canNativeScroll(n, child, horizontal: false))) {
         return Call(

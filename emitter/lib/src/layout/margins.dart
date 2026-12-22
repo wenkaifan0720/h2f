@@ -47,7 +47,9 @@ extension _Margins on Emitter {
   bool _blockInFlow(Node k) =>
       !_isAbs(k) &&
       (k['float'] ?? 'none') == 'none' &&
-      const {'block', 'list-item', 'flex', 'grid', 'table', 'flow-root'}.contains(_display(k));
+      (const {'block', 'list-item', 'flex', 'grid', 'table', 'flow-root'}.contains(_display(k)) ||
+          // A line-clamped block, whose text ends in an ellipsis.
+          (!options.referenceOnly && _display(k) == '-webkit-box' && _lineClamp(k) != null));
 
   double _vMargin(Node n, String side) {
     final l = parseLen(n['margin-$side']);

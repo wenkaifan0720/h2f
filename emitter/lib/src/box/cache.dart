@@ -629,6 +629,7 @@ class _SavedBox {
     this.boxLifted = false,
     this.boxInParentLayout = false,
     this.boxTextBase,
+    this.boxSlots = 0,
   });
   final List<String> placed;
   final List<String> flexLineIds;
@@ -646,6 +647,9 @@ class _SavedBox {
   final bool boxLifted;
   final bool boxInParentLayout;
   final Call? boxTextBase;
+
+  /// What the box was told of the slot it stands in ([_CachedLowering._slotsOf]).
+  final int boxSlots;
   Iterable<Tok> get votes => log.getRange(start, end);
 }
 
@@ -694,6 +698,29 @@ extension _CachedLowering on Emitter {
     return best;
   }
 
+  List<Set<Node>> get _slotSets => [_fitRigidSlotNodes, _naturalSlotNodes, _boundedFlexSlotNodes, _plainExpandedNodes];
+
+  /// The slot a stock `Row` lowers [n] into, as bits: one for each of
+  /// [_slotSets], and one for the `Row` round it.
+  int _slotsOf(Node n) {
+    if (options.referenceOnly) return 0;
+    var bits = _plainRowNodes.contains(n.parent) ? 1 : 0;
+    for (final (i, slot) in _slotSets.indexed) {
+      if (slot.contains(n)) bits |= 2 << i;
+    }
+    return bits;
+  }
+
+  /// Puts [n], lowered again apart from its parent, back in the slot
+  /// [_slotsOf] told of.
+  void _restoreSlots(Node n, int bits) {
+    if (options.referenceOnly) return;
+    if (n.parent case final p?) bits & 1 != 0 ? _plainRowNodes.add(p) : _plainRowNodes.remove(p);
+    for (final (i, slot) in _slotSets.indexed) {
+      bits & (2 << i) != 0 ? slot.add(n) : slot.remove(n);
+    }
+  }
+
   X _cachedBox(
     Node n,
     Object context,
@@ -705,7 +732,8 @@ extension _CachedLowering on Emitter {
     final record = _recordBoxes, reuse = _reuseBoxes;
     if (id == null || (record == null && reuse == null)) return build();
     final nestedFlow = _Flow._nestedFlows[n] ?? false;
-    final key = (id, context, nestedFlow, _textBaseKey);
+    final slots = _slotsOf(n);
+    final key = (id, slots == 0 ? context : (context, slots), nestedFlow, _textBaseKey);
     final box = _dirtyBoxes.contains(id) ? null : reuse?.boxes[key];
     if (box != null) {
       if (record != null) {
@@ -764,6 +792,7 @@ extension _CachedLowering on Emitter {
       boxCtx: boxCtx,
       boxFrame: boxFrame,
       boxNestedFlow: nestedFlow,
+      boxSlots: slots,
       boxLifted: _Flex._lifts[n] ?? false,
       boxInParentLayout: _Positioned._inParentLayout[n] ?? false,
       boxTextBase: _textBase,

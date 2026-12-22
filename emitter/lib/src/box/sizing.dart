@@ -140,7 +140,7 @@ extension _Sizing on Emitter {
       final canNativeAspect = !options.referenceOnly &&
           (replaced || _clips(n)) &&
           _ratioOneLine(n) == null &&
-          (hasFixedAxis || ((ctx.tightW || ctx.fillW) && !_hasIntrinsicWidthAncestor(n)));
+          (hasFixedAxis || ((ctx.tightW || ctx.fillW) && _ratioUnasked(n, ctx, replaced: replaced)));
       if (canNativeAspect) {
         content = Call('AspectRatio', named: {'aspectRatio': _aspectRatioExpr(n, ratio!), 'child': content ?? Call('SizedBox')});
         if (!hasFixedAxis && h == null) {
@@ -219,10 +219,16 @@ extension _Sizing on Emitter {
       final canNativeAspect = !options.referenceOnly &&
           (replaced || _clips(n) || singleReplacedKid || emptyBox) &&
           _ratioOneLine(n) == null &&
-          (hasFixedAxis || ((ctx.tightW || ctx.fillW) && !_hasIntrinsicWidthAncestor(n)));
+          (hasFixedAxis || ((ctx.tightW || ctx.fillW) && _ratioUnasked(n, ctx, replaced: replaced)));
       if (canNativeAspect) {
         body = Call('AspectRatio', named: {'aspectRatio': _aspectRatioExpr(n, ratio!), 'child': body ?? Call('SizedBox')});
-        if (!hasFixedAxis && h == null) {
+        // A TrackCell works both lengths out itself (`TrackCell.ratio`).
+        final celled = !options.referenceOnly &&
+            ctx.parent == Parent.flexLine &&
+            ctx.tightH &&
+            n.parent != null &&
+            _display(n.parent!).contains('grid');
+        if (!hasFixedAxis && h == null && !celled) {
           if (_effectiveMaxWidthPx(n) case final maxW? when maxW > 0) {
             body = Call(
               'ConstrainedBox',
@@ -478,32 +484,18 @@ extension _Sizing on Emitter {
     // Keep `Compressible` whenever an ancestor is a row flex item with
     // `min-width: auto` (`!_leastZero`), because `FlexLine` queries its
     // `minIntrinsicWidth` to compute automatic minimum width.
-    final autoMinFlex = _hasAutoMinRowFlexAncestor(n);
-    final autoMinGrid = !autoMinFlex && _hasAutoMinGridAncestor(n);
-    final ratioFixedW =
-        !autoMinFlex &&
-        (_statedRatio(n) != null || (n.parent != null && _statedRatio(n.parent!) != null)) &&
-        _widthFromAbove(n, forLayout: true);
-    final stackFixedW = !options.referenceOnly && !autoMinFlex && ctx.parent == Parent.stack && ctx.tightW;
     final formPctControl =
         !options.referenceOnly &&
-        (autoMinFlex || autoMinGrid) &&
         (tag == 'input' || tag == 'select' || tag == 'textarea') &&
-        (parseLen(n['width'])?.share ?? 0) != 0;
+        (parseLen(n['width'])?.share ?? 0) != 0 &&
+        (_hasAutoMinRowFlexAncestor(n) || _hasAutoMinGridAncestor(n));
     if (formPctControl) {
       _usesCssBox = true;
       drawn = Call(
         'Compressible',
         named: {'natural': nx(200), 'child': drawn},
       );
-    } else if (_compressible(n) &&
-        !stackFixedW &&
-        (options.referenceOnly ||
-            autoMinFlex ||
-            (!ctx.tightW && !ctx.fillW) ||
-            !_isFullWidthShare(n) ||
-            (!_widthFromAbove(n, forLayout: true) && !ratioFixedW) ||
-            (autoMinGrid && !ratioFixedW))) {
+    } else if (_answersCompressible(n, ctx)) {
       final natural = (tag == 'svg' ? _svgDims(n.svg ?? '').$1 : _natural[n]?.$1) ?? 300.0;
       _usesCssBox = true;
       drawn = Call(
@@ -521,6 +513,25 @@ extension _Sizing on Emitter {
     }
     return drawn;
   }
+
+  /// Whether [n] is a picture at a share of its container that something may
+  /// ask how wide it wants to be: drawn in a [Compressible].
+  bool _answersCompressible(Node n, Ctx ctx) {
+    if (!_compressible(n)) return false;
+    if (options.referenceOnly || _hasAutoMinRowFlexAncestor(n)) return true;
+    if (ctx.parent == Parent.stack && ctx.tightW) return false;
+    if ((!ctx.tightW && !ctx.fillW) || !_isFullWidthShare(n) || !_widthFromAbove(n, forLayout: true)) return true;
+    final ratioFixedW = _statedRatio(n) != null || (n.parent != null && _statedRatio(n.parent!) != null);
+    return !ratioFixedW && _hasAutoMinGridAncestor(n);
+  }
+
+  /// Whether no question of how wide [n] wants to be reaches its ratio, where
+  /// Flutter's `AspectRatio` answers it unlike CSS ([_hasIntrinsicWidthAncestor]):
+  /// nothing asks, a picture's [Compressible] answers, or the box holds nothing
+  /// in flow and wants no width either way.
+  bool _ratioUnasked(Node n, Ctx ctx, {required bool replaced}) =>
+      !_hasIntrinsicWidthAncestor(n) ||
+      (replaced ? _answersCompressible(n, ctx) : _inFlow(n).every((k) => k is Run && k.text.trim().isEmpty));
 
   /// A table's width: a share of its box that its columns may run past, or
   /// shrink-to-fit in a block flow.
