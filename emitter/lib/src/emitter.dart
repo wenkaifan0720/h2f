@@ -945,6 +945,7 @@ class Emitter {
           }
         }
       }
+      _enforceSafeBuildDepth();
       _countCssBox();
     } finally {
       mathViewportWidth = was.$1;
@@ -6616,6 +6617,7 @@ class Emitter {
       Set<String> effHints,
       X? expectedTextBase, {
       ({
+        Set<String> patchedIds,
         Set<String> flexLine,
         Set<String> plainFlex,
         Set<String> tracks,
@@ -6675,14 +6677,6 @@ class Emitter {
         if (match.dirtyDescendants) dirtyDescIds.add(id);
       }
       if (changedIds.isEmpty) {
-        if (kinds != null) {
-          kinds.flexLine.addAll(ref._emittedFlexLineIds);
-          kinds.plainFlex.addAll(ref._emittedPlainFlexIds);
-          kinds.tracks.addAll(ref._emittedTracksIds);
-          kinds.plainGrid.addAll(ref._emittedPlainGridIds);
-          kinds.tableBox.addAll(ref._emittedTableBoxIds);
-          kinds.plainTable.addAll(ref._emittedPlainTableIds);
-        }
         return reuse.rootTree!;
       }
 
@@ -6823,25 +6817,8 @@ class Emitter {
         mathViewportWidth = wasVp.$1;
         mathViewportHeight = wasVp.$2;
       }
-      if (kinds != null) {
-        for (final id in ref._emittedFlexLineIds) {
-          if (!patchedAllIds.contains(id)) kinds.flexLine.add(id);
-        }
-        for (final id in ref._emittedPlainFlexIds) {
-          if (!patchedAllIds.contains(id)) kinds.plainFlex.add(id);
-        }
-        for (final id in ref._emittedTracksIds) {
-          if (!patchedAllIds.contains(id)) kinds.tracks.add(id);
-        }
-        for (final id in ref._emittedPlainGridIds) {
-          if (!patchedAllIds.contains(id)) kinds.plainGrid.add(id);
-        }
-        for (final id in ref._emittedTableBoxIds) {
-          if (!patchedAllIds.contains(id)) kinds.tableBox.add(id);
-        }
-        for (final id in ref._emittedPlainTableIds) {
-          if (!patchedAllIds.contains(id)) kinds.plainTable.add(id);
-        }
+      if (kinds != null && patchedAllIds.isNotEmpty) {
+        kinds.patchedIds.addAll(patchedAllIds);
         kinds.flexLine.addAll(patchFlexLine);
         kinds.plainFlex.addAll(patchPlainFlex);
         kinds.tracks.addAll(patchTracks);
@@ -7054,6 +7031,7 @@ class Emitter {
       Call? expectedTextBase,
       bool hasSvgDefChange, {
       ({
+        Set<String> patchedIds,
         Set<String> flexLine,
         Set<String> plainFlex,
         Set<String> tracks,
@@ -7300,6 +7278,7 @@ class Emitter {
           final baseBoxCache = cache.bands[refBase.width];
           final kinds = bands.length > 1 && !options.referenceOnly
               ? (
+                  patchedIds: <String>{},
                   flexLine: <String>{},
                   plainFlex: <String>{},
                   tracks: <String>{},
@@ -7324,10 +7303,12 @@ class Emitter {
             // that qualifies and fall back to single-band lowering only for
             // bands that actually have layout/structural changes.
             final bandTrees = <X>[];
+            final patchedRefs = <Emitter>[];
             var allUnchanged = refMergedTree != null;
             final baseBandIdx = bands.lastIndexWhere((b) => b <= refBase.width);
             for (final (bi, from) in bands.indexed) {
               if (bi == baseBandIdx) {
+                if (basePatched != null && baseBoxCache != null) patchedRefs.add(baseBoxCache.reference);
                 final bt =
                     basePatched ??
                     lowerSingleBandFallback(
@@ -7353,6 +7334,7 @@ class Emitter {
                 expectedTextBase,
                 kinds: kinds,
               );
+              if (bp != null && bCache != null) patchedRefs.add(bCache.reference);
               final bt =
                   bp ??
                   lowerSingleBandFallback(
@@ -7367,11 +7349,38 @@ class Emitter {
               if (allUnchanged && !identical(bt, bCache?.rootTree)) allUnchanged = false;
               bandTrees.add(bt);
             }
-            final hasContainerConflict =
-                kinds != null &&
-                (kinds.flexLine.intersection(kinds.plainFlex).isNotEmpty ||
-                    kinds.tracks.intersection(kinds.plainGrid).isNotEmpty ||
-                    kinds.tableBox.intersection(kinds.plainTable).isNotEmpty);
+            // Check container-kind conflicts in O(patchedIds) instead of copying
+            // every untouched element ID across every band on every variant.
+            var hasContainerConflict = false;
+            if (kinds != null) {
+              for (final id in kinds.patchedIds) {
+                for (final r in patchedRefs) {
+                  if (r._emittedFlexLineIds.contains(id)) kinds.flexLine.add(id);
+                  if (r._emittedPlainFlexIds.contains(id)) kinds.plainFlex.add(id);
+                  if (r._emittedTracksIds.contains(id)) kinds.tracks.add(id);
+                  if (r._emittedPlainGridIds.contains(id)) kinds.plainGrid.add(id);
+                  if (r._emittedTableBoxIds.contains(id)) kinds.tableBox.add(id);
+                  if (r._emittedPlainTableIds.contains(id)) kinds.plainTable.add(id);
+                }
+              }
+              hasContainerConflict =
+                  kinds.flexLine.intersection(kinds.plainFlex).isNotEmpty ||
+                  kinds.tracks.intersection(kinds.plainGrid).isNotEmpty ||
+                  kinds.tableBox.intersection(kinds.plainTable).isNotEmpty;
+              if (!hasContainerConflict && patchedRefs.length < bands.length) {
+                for (final r in patchedRefs) {
+                  if (kinds.flexLine.any(r._emittedPlainFlexIds.contains) ||
+                      kinds.plainFlex.any(r._emittedFlexLineIds.contains) ||
+                      kinds.tracks.any(r._emittedPlainGridIds.contains) ||
+                      kinds.plainGrid.any(r._emittedTracksIds.contains) ||
+                      kinds.tableBox.any(r._emittedPlainTableIds.contains) ||
+                      kinds.plainTable.any(r._emittedTableBoxIds.contains)) {
+                    hasContainerConflict = true;
+                    break;
+                  }
+                }
+              }
+            }
             if (allUnchanged) {
               patchedMerged = refMergedTree;
             } else if (!hasContainerConflict) {
@@ -7385,7 +7394,8 @@ class Emitter {
               _baseBand = baseBandIdx;
               _mergingBands = true;
               try {
-                patchedMerged = _fitMerged(_mergeAll(bandTrees));
+                final merged = _mergeAll(bandTrees);
+                patchedMerged = options.sourceShapeOnly ? merged : _fitMerged(merged);
               } finally {
                 _mergingBands = false;
                 _bandCaches = prevCaches;
@@ -7663,15 +7673,22 @@ class Emitter {
   }
 
   static bool _containsDarkTernary(Iterable<X> xs) {
-    bool has(X x) => switch (x) {
-      Sel s => has(s.on) || has(s.off),
-      Call c => c.name == darkScheme || c.pos.any(has) || c.named.values.any(has),
-      ListX l => l.items.any(has),
-      Tok t => has(t.value),
-      Pick p => p.runs.any((r) => has(r.$2)),
-      _ => false,
-    };
-    return xs.any(has);
+    var found = false;
+    final seen = Set<X>.identity();
+    void walk(X x) {
+      if (found || !seen.add(x)) return;
+      if (x is Call && x.name == darkScheme) {
+        found = true;
+        return;
+      }
+      x.visitChildren(walk);
+    }
+
+    for (final x in xs) {
+      walk(x);
+      if (found) return true;
+    }
+    return false;
   }
 
   String? _matchThemedColor(X light, X dark) {
@@ -8279,21 +8296,17 @@ class Emitter {
                   remapMergedKey(holder != null && mergeTo.containsKey(holder) ? _expandShortKey(holder, k) : k),
               ];
               final nextItems = [for (final item in map.items) rewriteMerged(item)];
-              return Call(
-                c.name,
+              return c.rebuild(
                 pos: [for (var i = 0; i < c.pos.length - 1; i++) rewriteMerged(c.pos[i]), MapX(nextKeys, nextItems)],
                 named: {for (final e in c.named.entries) e.key: rewriteMerged(e.value)},
-                ctorConst: c.ctorConst,
-              )..why = c.why;
+              );
             case Call c:
               return c.rebuild(
                 pos: [for (final p in c.pos) rewriteMerged(p)],
                 named: {for (final e in c.named.entries) e.key: rewriteMerged(e.value)},
               );
-            case MapX m:
-              return MapX(m.keys, [for (final i in m.items) rewriteMerged(i)]);
             case ListX l:
-              return ListX([for (final i in l.items) rewriteMerged(i)], flexOrder: l.flexOrder);
+              return l.rebuild([for (final i in l.items) rewriteMerged(i)]);
             case Named nm:
               return Named(nm.name, rewriteMerged(nm.inner));
             case Fn f:
@@ -8462,22 +8475,17 @@ class Emitter {
               );
             }
           }
-          return Call(
-            c.name,
+          return c.rebuild(
             pos: [for (final p in c.pos) walk(p, owner)],
             named: {for (final e in c.named.entries) e.key: walk(e.value, owner)},
-            ctorConst: c.ctorConst,
-            hostCall: c.hostCall,
-          )..why = c.why;
+          );
         case Call c:
           return c.rebuild(
             pos: [for (final p in c.pos) walk(p, owner)],
             named: {for (final e in c.named.entries) e.key: walk(e.value, owner)},
           );
-        case MapX m:
-          return MapX(m.keys, [for (final i in m.items) walk(i, owner)]);
         case ListX l:
-          return ListX([for (final i in l.items) walk(i, owner)], flexOrder: l.flexOrder);
+          return l.rebuild([for (final i in l.items) walk(i, owner)]);
         case Named nm:
           return Named(nm.name, walk(nm.inner, owner));
         case Fn f:
@@ -8744,16 +8752,14 @@ class Emitter {
                 newNamed[e.key] = pruneUnmounted(e.value);
               }
             }
-            return Call(c.name, pos: [...lead, base, MapX(keptK, keptV)], named: newNamed, ctorConst: false);
+            return c.rebuild(pos: [...lead, base, MapX(keptK, keptV)], named: newNamed, ctorConst: false);
           case Call c:
             return c.rebuild(
               pos: [for (final p in c.pos) pruneUnmounted(p)],
               named: {for (final e in c.named.entries) e.key: pruneUnmounted(e.value)},
             );
-          case MapX m:
-            return MapX(m.keys, [for (final i in m.items) pruneUnmounted(i)]);
           case ListX l:
-            return ListX([for (final i in l.items) pruneUnmounted(i)], flexOrder: l.flexOrder);
+            return l.rebuild([for (final i in l.items) pruneUnmounted(i)]);
           case Named nm:
             return Named(nm.name, pruneUnmounted(nm.inner));
           case Fn f:
@@ -9030,10 +9036,8 @@ class Emitter {
               return rebuilt.named['child']!;
             }
             return rebuilt;
-          case MapX m:
-            return MapX(m.keys, [for (final i in m.items) pruneOwnScope(i, producible, activeToggle: activeToggle)]);
           case ListX l:
-            return ListX([for (final i in l.items) pruneOwnScope(i, producible, activeToggle: activeToggle)], flexOrder: l.flexOrder);
+            return l.rebuild([for (final i in l.items) pruneOwnScope(i, producible, activeToggle: activeToggle)]);
           case Named nm:
             return Named(nm.name, pruneOwnScope(nm.inner, producible, activeToggle: activeToggle));
           case Fn f:
@@ -9271,10 +9275,8 @@ class Emitter {
               pos: [for (final p in c.pos) cleanLocalOwners(p)],
               named: {for (final e in c.named.entries) e.key: cleanLocalOwners(e.value)},
             );
-          case MapX m:
-            return MapX(m.keys, [for (final i in m.items) cleanLocalOwners(i)]);
           case ListX l:
-            return ListX([for (final i in l.items) cleanLocalOwners(i)], flexOrder: l.flexOrder);
+            return l.rebuild([for (final i in l.items) cleanLocalOwners(i)]);
           case Named nm:
             return Named(nm.name, cleanLocalOwners(nm.inner));
           case Fn f:
@@ -9735,15 +9737,13 @@ class Emitter {
                         newNamed[e.key] = rewriteSubtree(e.value, toggleOwner, groupSlotByOwner);
                       }
                     }
-                    return Call(c.name, pos: c.pos, named: newNamed, ctorConst: c.ctorConst)..why = c.why;
+                    return c.rebuild(named: newNamed);
                   }
                 }
-                return Call(
-                  c.name,
+                return c.rebuild(
                   pos: [for (final p in c.pos) rewriteSubtree(p, toggleOwner, groupSlotByOwner)],
                   named: {for (final e in c.named.entries) e.key: rewriteSubtree(e.value, toggleOwner, groupSlotByOwner)},
-                  ctorConst: c.ctorConst,
-                )..why = c.why;
+                );
               case Call c when (c.name == 'context.state' || c.name == 'context.stateOf') &&
                   c.pos.length >= 2 &&
                   c.pos.last is MapX &&
@@ -9805,16 +9805,14 @@ class Emitter {
                     newNamed[e.key] = rewriteSubtree(e.value, toggleOwner, groupSlotByOwner);
                   }
                 }
-                return Call(c.name, pos: newPos, named: newNamed, ctorConst: c.ctorConst)..why = c.why;
+                return c.rebuild(pos: newPos, named: newNamed);
               case Call c:
                 return c.rebuild(
                   pos: [for (final p in c.pos) rewriteSubtree(p, toggleOwner, groupSlotByOwner)],
                   named: {for (final e in c.named.entries) e.key: rewriteSubtree(e.value, toggleOwner, groupSlotByOwner)},
                 );
-              case MapX m:
-                return MapX(m.keys, [for (final i in m.items) rewriteSubtree(i, toggleOwner, groupSlotByOwner)]);
               case ListX l:
-                return ListX([for (final i in l.items) rewriteSubtree(i, toggleOwner, groupSlotByOwner)]);
+                return l.rebuild([for (final i in l.items) rewriteSubtree(i, toggleOwner, groupSlotByOwner)]);
               case Named nm:
                 return Named(nm.name, rewriteSubtree(nm.inner, toggleOwner, groupSlotByOwner));
               case Fn f:
@@ -10132,33 +10130,48 @@ class Emitter {
     _ => false,
   };
 
-  static bool _containsBackdropFilter(X? x) => switch (x) {
-    null => false,
-    Ref r => r.call == null && _containsBackdropFilter(r.body),
-    Call c =>
-      c.name == 'BackdropFilter' ||
-          c.name == 'ClippedBackdropBlur' ||
-          c.pos.any(_containsBackdropFilter) ||
-          c.named.values.any(_containsBackdropFilter),
-    ListX l => l.items.any(_containsBackdropFilter),
-    Pick p => p.runs.any((r) => _containsBackdropFilter(r.$2)),
-    _ => false,
-  };
+  static bool _containsBackdropFilter(X? x) {
+    if (x == null) return false;
+    var found = false;
+    final seen = Set<X>.identity();
+    void walk(X cur) {
+      if (found || !seen.add(cur)) return;
+      if (cur is Ref) {
+        if (cur.call == null) walk(cur.body);
+        return;
+      }
+      if (cur is Call && (cur.name == 'BackdropFilter' || cur.name == 'ClippedBackdropBlur')) {
+        found = true;
+        return;
+      }
+      cur.visitChildren(walk);
+    }
 
-  static (double, double, double, double)? _staticBorderWidths(X? x) => switch (x) {
-    null => (0.0, 0.0, 0.0, 0.0),
-    Lit l when l.code == 'null' => (0.0, 0.0, 0.0, 0.0),
-    Tok t => _staticBorderWidths(t.value),
-    Call c when c.name == 'BoxDecoration' => _staticBorderExpr(c.named['border']),
-    Call c when c.name == darkScheme && c.pos.length == 2 => _allSameQuad(c.pos),
-    Call c when c.name == 'context.state' || c.name == 'context.stateOf' => () {
-      final vals = _stateValues(c);
-      return vals == null || vals.isEmpty ? null : _allSameQuad(vals);
-    }(),
-    Pick p when p.runs.isNotEmpty => _allSameQuad([for (final r in p.runs) r.$2]),
-    Sel s => _allSameQuad([s.on, s.off]),
-    _ => null,
-  };
+    walk(x);
+    return found;
+  }
+
+  static final _borderWidthCache = Expando<((double, double, double, double)?,)>();
+
+  static (double, double, double, double)? _staticBorderWidths(X? x) {
+    if (x == null) return (0.0, 0.0, 0.0, 0.0);
+    if (x is Lit) return x.code == 'null' ? (0.0, 0.0, 0.0, 0.0) : null;
+    if (_borderWidthCache[x] case final hit?) return hit.$1;
+    final res = switch (x) {
+      Tok t => _staticBorderWidths(t.value),
+      Call c when c.name == 'BoxDecoration' => _staticBorderExpr(c.named['border']),
+      Call c when c.name == darkScheme && c.pos.length == 2 => _allSameQuad(c.pos),
+      Call c when c.name == 'context.state' || c.name == 'context.stateOf' => () {
+        final vals = _stateValues(c);
+        return vals == null || vals.isEmpty ? null : _allSameQuad(vals);
+      }(),
+      Pick p when p.runs.isNotEmpty => _allSameQuad([for (final r in p.runs) r.$2]),
+      Sel s => _allSameQuad([s.on, s.off]),
+      _ => null,
+    };
+    _borderWidthCache[x] = (res,);
+    return res;
+  }
 
   static (double, double, double, double)? _staticEdgeInsets(X? x) {
     if (x == null) return null;
@@ -11038,9 +11051,7 @@ class Emitter {
           } else {
             final light = walk(c.pos[0], lo, hi, false);
             final dk = walk(c.pos[1], lo, hi, true);
-            out = _same(light, dk)
-                ? light
-                : (Call(c.name, pos: [light, dk], named: c.named, ctorConst: c.ctorConst)..why = c.why);
+            out = _same(light, dk) ? light : c.rebuild(pos: [light, dk]);
           }
         case Call c:
           var named = {for (final e in c.named.entries) e.key: walk(e.value, lo, hi, dark)};
@@ -11052,13 +11063,10 @@ class Emitter {
                 if (e.key != 'scaleX' && e.key != 'scaleY' && e.key != 'scale') e.key: e.value,
             };
           }
-          final rebuilt = Call(
-            c.name,
+          final rebuilt = c.rebuild(
             pos: [for (final p in c.pos) walk(p, lo, hi, dark)],
             named: named,
-            ctorConst: c.ctorConst,
-            hostCall: c.hostCall,
-          )..why = c.why;
+          );
           final pruned = _pruneIdentity(rebuilt);
           if (pruned is Call) {
             var cur = pruned;
@@ -11071,10 +11079,8 @@ class Emitter {
           } else {
             out = pruned;
           }
-        case MapX m:
-          out = MapX(m.keys, [for (final i in m.items) walk(i, lo, hi, dark)]);
         case ListX l:
-          out = ListX([for (final i in l.items) walk(i, lo, hi, dark)], flexOrder: l.flexOrder);
+          out = l.rebuild([for (final i in l.items) walk(i, lo, hi, dark)]);
         case Named nm:
           out = Named(nm.name, walk(nm.inner, lo, hi, dark));
         case Fn f:
@@ -12670,37 +12676,15 @@ class Emitter {
     final seen = Set<X>.identity();
     void walk(X x) {
       if (found || !seen.add(x)) return;
-      switch (x) {
-        case Call c when c.name == name:
-          found = true;
-        case Call c:
-          c.pos.forEach(walk);
-          c.named.values.forEach(walk);
-        case Ref r:
-          walk(r.body);
-        case ListX l:
-          l.items.forEach(walk);
-        case Named nm:
-          walk(nm.inner);
-        case Fn f:
-          walk(f.body);
-        case Then t:
-          walk(t.target);
-        case Pick p:
-          for (final (_, v) in p.runs) {
-            walk(v);
-          }
-        case Cond c:
-          walk(c.item);
-        case ForX f:
-          if (f.data != null) walk(f.data!);
-          walk(f.body);
-        case RecordX r:
-          for (final (_, v) in r.fields) {
-            walk(v);
-          }
-        default:
+      if (x is Call && x.name == name) {
+        found = true;
+        return;
       }
+      if (x is Ref) {
+        walk(x.body);
+        return;
+      }
+      x.visitChildren(walk);
     }
 
     walk(root);
@@ -13121,6 +13105,159 @@ class Emitter {
       final kind = x is Call ? x.name : x.runtimeType.toString();
       final n = seen['$fp#$kind'] = (seen['$fp#$kind'] ?? 0) + 1;
       return '$fp#$kind#$n';
+    }
+
+    // Fast path for position-aligned lists with no inserts, removals, or order
+    // changes (e.g., hundreds of sibling rows where each `:hover` variant only
+    // patches one row). Avoids O(N * V) map construction and full-variant scans
+    // while preserving exact subset/dark/anim semantics.
+    final baseList = ls[_baseIndex];
+    final itemCount = baseList.items.length;
+    if (itemCount >= 2 && ls.length >= 2) {
+      var sameLen = true;
+      final baseOrder = baseList.flexOrder;
+      final hasOrder = baseOrder != null && baseOrder.length == itemCount;
+      var sameOrder = true;
+      for (var i = 0; i < ls.length; i++) {
+        if (i == _baseIndex) continue;
+        final l = ls[i];
+        if (l.items.length != itemCount) {
+          sameLen = false;
+          break;
+        }
+        final fo = l.flexOrder;
+        if (hasOrder) {
+          if (fo == null || fo.length != itemCount) {
+            sameOrder = false;
+            break;
+          }
+          for (var j = 0; j < itemCount; j++) {
+            if (fo[j] != baseOrder[j]) {
+              sameOrder = false;
+              break;
+            }
+          }
+          if (!sameOrder) break;
+        } else if (fo != null) {
+          sameOrder = false;
+          break;
+        }
+      }
+      if (sameLen && sameOrder) {
+        final baseIds = List<String?>.filled(itemCount, null);
+        final seenBaseIds = <String>{};
+        var distinctBaseIds = true;
+        for (var j = 0; j < itemCount; j++) {
+          final item = baseList.items[j];
+          if (item is Cond || item is ForX) {
+            distinctBaseIds = false;
+            break;
+          }
+          final id = _idOf(item);
+          if (id == null || !seenBaseIds.add(id)) {
+            distinctBaseIds = false;
+            break;
+          }
+          baseIds[j] = id;
+        }
+        if (distinctBaseIds) {
+          final changedAt = List<List<int>?>.filled(itemCount, null);
+          var aligned = true;
+          for (var i = 0; i < ls.length && aligned; i++) {
+            if (i == _baseIndex) continue;
+            final items = ls[i].items;
+            for (var j = 0; j < itemCount; j++) {
+              final cur = items[j];
+              final baseItem = baseList.items[j];
+              if (identical(cur, baseItem)) continue;
+              if (cur is Cond || cur is ForX || _idOf(cur) != baseIds[j]) {
+                aligned = false;
+                break;
+              }
+              final oids = _outerIds(cur);
+              if (oids.length != 1 || oids.single != baseIds[j]) {
+                aligned = false;
+                break;
+              }
+              (changedAt[j] ??= <int>[]).add(i);
+            }
+          }
+          if (aligned) {
+            // Verify base items at changed positions also have single matching outerId
+            // so no cross-slot element hoisting (`across`) could ever be missed.
+            for (var j = 0; j < itemCount; j++) {
+              if (changedAt[j] == null) continue;
+              final boids = _outerIds(baseList.items[j]);
+              if (boids.length != 1 || boids.single != baseIds[j]) {
+                aligned = false;
+                break;
+              }
+            }
+          }
+          if (aligned) {
+            final variants = _variants;
+            if (variants == null) {
+              final out = List<X>.generate(itemCount, (j) {
+                if (changedAt[j] == null) return baseList.items[j];
+                return _merge([for (final l in ls) l.items[j]]);
+              });
+              return ListX(out, flexOrder: hasOrder ? baseOrder : null);
+            }
+            var darkIdx = -1;
+            final animIndices = <int>[];
+            final compoundByAtom = <String, List<int>>{};
+            for (var i = 1; i < ls.length; i++) {
+              final g = variants.groups[i - 1];
+              if (g.anim) {
+                animIndices.add(i);
+              } else if (g.key == 'scheme:dark') {
+                darkIdx = i;
+              } else if (g.atoms.length > 1 || g.isDark) {
+                for (final a in g.atoms) {
+                  (compoundByAtom[a] ??= <int>[]).add(i);
+                }
+              }
+            }
+            final simpleIndependent = darkIdx == -1 && animIndices.isEmpty && compoundByAtom.isEmpty;
+            final out = List<X>.generate(itemCount, (j) {
+              final changed = changedAt[j];
+              if (changed == null) return baseList.items[j];
+              if (simpleIndependent) {
+                final subVals = <X?>[baseList.items[j], for (final i in changed) ls[i].items[j]];
+                final subGroups = <_Group>[for (final i in changed) variants.groups[i - 1]];
+                _variants = _Variants(subGroups);
+                try {
+                  return _merge(subVals);
+                } finally {
+                  _variants = variants;
+                }
+              }
+              if (darkIdx > 0 && changed.contains(darkIdx)) {
+                return _merge([for (final l in ls) l.items[j]]);
+              }
+              final keepSet = <int>{...changed, ...animIndices};
+              for (final i in changed) {
+                for (final a in variants.groups[i - 1].atoms) {
+                  if (compoundByAtom[a] case final extra?) keepSet.addAll(extra);
+                }
+              }
+              if (keepSet.length * 2 >= ls.length) {
+                return _merge([for (final l in ls) l.items[j]]);
+              }
+              final keepList = keepSet.toList()..sort();
+              final subVals = <X?>[baseList.items[j], for (final i in keepList) ls[i].items[j]];
+              final subGroups = <_Group>[for (final i in keepList) variants.groups[i - 1]];
+              _variants = _Variants(subGroups);
+              try {
+                return _merge(subVals);
+              } finally {
+                _variants = variants;
+              }
+            });
+            return ListX(out, flexOrder: hasOrder ? baseOrder : null);
+          }
+        }
+      }
     }
 
     // When every input list carries CSS `(order, docIndex)` metadata from a
@@ -16432,35 +16569,7 @@ class Emitter {
             if (!identical(nv, e.value)) diff = true;
             named[e.key] = nv;
           }
-          return diff
-              ? (Call(c.name, pos: pos, named: named, ctorConst: c.ctorConst, hostCall: c.hostCall)
-                  ..why = c.why
-                  ..sourceNode = c.sourceNode)
-              : c;
-        }(),
-        MapX m => () {
-          var diff = false;
-          final items = [
-            for (final it in m.items)
-              () {
-                final ni = rewriteExpr(it, fn);
-                if (!identical(ni, it)) diff = true;
-                return ni;
-              }(),
-          ];
-          return diff ? MapX(m.keys, items) : m;
-        }(),
-        TypedListX tl => () {
-          var diff = false;
-          final items = [
-            for (final it in tl.items)
-              () {
-                final ni = rewriteExpr(it, fn);
-                if (!identical(ni, it)) diff = true;
-                return ni;
-              }(),
-          ];
-          return diff ? TypedListX(tl.elementType, items) : tl;
+          return diff ? c.rebuild(pos: pos, named: named) : c;
         }(),
         ListX l => () {
           var diff = false;
@@ -16472,7 +16581,7 @@ class Emitter {
                 return ni;
               }(),
           ];
-          return diff ? ListX(items) : l;
+          return diff ? l.rebuild(items) : l;
         }(),
         Named nm => () {
           final ni = rewriteExpr(nm.inner, fn);
@@ -16988,9 +17097,7 @@ class Emitter {
               }
             }
           }
-          return Call(c.name, pos: c.pos, named: nextNamed, ctorConst: c.ctorConst, hostCall: c.hostCall)
-            ..why = c.why
-            ..sourceNode = c.sourceNode;
+          return c.rebuild(named: nextNamed);
         }
 
         final updatedCalls = Set<Call>.identity();
@@ -17127,9 +17234,7 @@ class Emitter {
           for (final (fk, fv) in rx.fields)
             if (!(nullableFieldNames.contains(fk) && fv is Lit && fv.code == 'null')) fk: fv,
         };
-        final next = Call(c.name, pos: c.pos, named: nextNamed, ctorConst: c.ctorConst, hostCall: c.hostCall)
-          ..why = c.why
-          ..sourceNode = c.sourceNode;
+        final next = c.rebuild(named: nextNamed);
         unwrappedCalls.add(next);
         return next;
       }
@@ -17623,9 +17728,7 @@ class Emitter {
           } else {
             nextNamed[tp] = Lit(tn, k: true);
           }
-          final next = Call(c.name, pos: c.pos, named: nextNamed, ctorConst: c.ctorConst, hostCall: c.hostCall)
-            ..why = c.why
-            ..sourceNode = c.sourceNode;
+          final next = c.rebuild(named: nextNamed);
           rewrittenToneCalls.add(next);
           return next;
         }
@@ -17869,6 +17972,216 @@ class Emitter {
           ].fold(0, (m, i) => math.max(m, _buildDepth(i))),
     _ => 0,
   };
+
+  /// Safety ceiling on nested widget expressions in any single `build()` method
+  /// so pathological 100+ level DOM chains (e.g. deeply nested flex containers)
+  /// never exceed Dart's parser nesting limit (`too many nested expressions`),
+  /// while leaving all normal UI trees completely untouched.
+  void _enforceSafeBuildDepth({int maxDepth = 64}) {
+    if (_tree == null) return;
+    var exceeds = _buildDepth(_tree!) > maxDepth;
+    if (!exceeds) {
+      for (final d in _defs) {
+        if (_buildDepth(d.body) > maxDepth) {
+          exceeds = true;
+          break;
+        }
+      }
+    }
+    if (!exceeds) return;
+
+    const nonWidgetCalls = {
+      'TextSpan',
+      'WidgetSpan',
+      'TableRow',
+      'InlineSpan',
+      'BoxDecoration',
+      'TextStyle',
+      'StrutStyle',
+      'EdgeInsets',
+      'EdgeInsets.all',
+      'EdgeInsets.only',
+      'EdgeInsets.symmetric',
+      'EdgeInsets.fromLTRB',
+      'BoxConstraints',
+      'BoxConstraints.tightFor',
+      'BorderRadius.circular',
+      'BorderRadius.only',
+      'BorderRadius.all',
+      'Border',
+      'Border.all',
+      'BorderSide',
+      'BoxShadow',
+      'Color',
+      'LinearGradient',
+      'RadialGradient',
+      'SweepGradient',
+      'Matrix4',
+      'Offset',
+      'Size',
+    };
+    final localRefRx = RegExp(r'\bwidget\.|(?<![A-Za-z0-9_.])_[a-z][A-Za-z0-9_]*\b');
+    final taken = DartNames(_libraryReservedNames());
+    for (final d in _defs) {
+      taken.claim(d.name);
+    }
+
+    bool isSafeExtractableCall(Call c) {
+      if (c is Sel) return false;
+      if (_parentDataWidgets.contains(c.name) || nonWidgetCalls.contains(c.name)) return false;
+      if (c.name.startsWith('context.') || c.name.contains('(')) return false;
+      return c.named.containsKey('child') || c.named.containsKey('children');
+    }
+
+    X splitRoot(X root, Map<X, X> activeSubst, Set<String> forbiddenVars) {
+      final forbiddenRx = forbiddenVars.isEmpty
+          ? null
+          : RegExp('\\b(?:${forbiddenVars.map(RegExp.escape).join('|')})\\b');
+      var curRoot = root;
+      for (var guard = 0; guard < 256; guard++) {
+        final depthMemo = Map<X, int>.identity();
+        int depthOf(X x) {
+          if (depthMemo[x] case final hit?) return hit;
+          final int d = switch (x) {
+            Ref r => r.call != null ? 1 : depthOf(r.body),
+            Pick p => p.runs.fold(0, (m, r) => math.max(m, depthOf(r.$2))),
+            Cond c => depthOf(c.item),
+            ForX f => depthOf(f.body),
+            Named nm => depthOf(nm.inner),
+            ListX l => l.items.fold(0, (m, i) => math.max(m, depthOf(i))),
+            Fn f => depthOf(f.body),
+            Sel s => math.max(depthOf(s.on), depthOf(s.off)),
+            Call c =>
+              1 +
+                  [
+                    for (final e in c.named.entries)
+                      if (e.key == 'child' || e.key == 'children' || e.value is Fn) e.value,
+                  ].fold(0, (m, i) => math.max(m, depthOf(i))),
+            _ => 0,
+          };
+          return depthMemo[x] = d;
+        }
+
+        if (depthOf(curRoot) <= maxDepth) break;
+
+        final closedMemo = Map<X, bool>.identity();
+        bool isClosed(X x) {
+          if (closedMemo[x] case final hit?) return hit;
+          if (activeSubst.containsKey(x)) return closedMemo[x] = false;
+          bool ok = true;
+          switch (x) {
+            case Param _ || Tap _:
+              ok = false;
+            case Lit l:
+              if (!l.k) {
+                if (localRefRx.hasMatch(l.code)) ok = false;
+                if (ok && forbiddenRx != null && forbiddenRx.hasMatch(l.code)) ok = false;
+              }
+            case Cond c:
+              if (localRefRx.hasMatch(c.test) || (forbiddenRx != null && forbiddenRx.hasMatch(c.test))) {
+                ok = false;
+              } else {
+                ok = isClosed(c.item);
+              }
+            case ForX f:
+              if (f.countExpr != null &&
+                  (localRefRx.hasMatch(f.countExpr!) || (forbiddenRx != null && forbiddenRx.hasMatch(f.countExpr!)))) {
+                ok = false;
+              } else {
+                ok = (f.data == null || isClosed(f.data!)) && isClosed(f.body);
+              }
+            case Ref r:
+              ok = r.call != null ? isClosed(r.call!) : isClosed(r.body);
+            default:
+              x.visitChildren((child) {
+                if (ok && !isClosed(child)) ok = false;
+              });
+          }
+          return closedMemo[x] = ok;
+        }
+
+        // Walk down the deepest branch (without entering `ForX` or multi-param
+        // `Fn` closures that bind new locals) to find a closed non-parent-data
+        // widget `Call` whose subtree depth sits in `[12, maxDepth - 4]`.
+        Call? pickTarget(X x) {
+          if (x is Call && isSafeExtractableCall(x)) {
+            final d = depthOf(x);
+            if (d >= 12 && d <= maxDepth - 4 && isClosed(x)) return x;
+          }
+          X? deepestChild;
+          var bestD = -1;
+          void consider(X child) {
+            final d = depthOf(child);
+            if (d > bestD) {
+              bestD = d;
+              deepestChild = child;
+            }
+          }
+
+          switch (x) {
+            case Ref r:
+              if (r.call == null) consider(r.body);
+            case Sel s:
+              consider(s.on);
+              consider(s.off);
+            case Call c:
+              for (final e in c.named.entries) {
+                if (e.key == 'child' || e.key == 'children') consider(e.value);
+              }
+            case ListX l:
+              l.items.forEach(consider);
+            case Pick p:
+              for (final (_, v) in p.runs) {
+                consider(v);
+              }
+            case Cond c:
+              consider(c.item);
+            case Named nm:
+              consider(nm.inner);
+            case Fn f when f.params.trim() == 'context' || f.params.trim() == '_':
+              consider(f.body);
+            default:
+          }
+          if (deepestChild == null || bestD < 12) return null;
+          return pickTarget(deepestChild!);
+        }
+
+        final target = pickTarget(curRoot);
+        if (target == null) break;
+
+        final defName = taken.claim('_Section');
+        _defs.add(_Def(defName, const [], target, const {}, const {}));
+        final callExpr = Call(defName, ctorConst: target.k);
+
+        final replMemo = Map<X, X>.identity();
+        X replaceTarget(X x) {
+          if (identical(x, target)) return callExpr;
+          if (replMemo[x] case final hit?) return hit;
+          if (x is Ref) {
+            if (x.call != null) return replMemo[x] = x;
+            final nb = replaceTarget(x.body);
+            if (!identical(nb, x.body)) x.body = nb;
+            return replMemo[x] = x;
+          }
+          return replMemo[x] = x.mapChildren(replaceTarget);
+        }
+
+        curRoot = replaceTarget(curRoot);
+      }
+      return curRoot;
+    }
+
+    _tree = splitRoot(_tree!, const {}, const {});
+    for (var i = 0; i < _defs.length; i++) {
+      final d = _defs[i];
+      if (_buildDepth(d.body) <= maxDepth) continue;
+      final forbidden = <String>{
+        for (final (p, _) in d.params) p,
+        ...d.owners.values,
+      };
+      d.body = splitRoot(d.body, d.subst, forbidden);
+    }
+  }
 
   /// The most nodes a candidate's subtree may come to, spelled out as
   /// [_walk] reads it, for its shape to be compared with others'.
@@ -18978,29 +19291,7 @@ class Emitter {
               if (!identical(nv, e.value)) diff = true;
               named[e.key] = nv;
             }
-            return diff ? (Call(c.name, pos: pos, named: named, ctorConst: c.ctorConst)..why = c.why) : c;
-          case MapX m:
-            var diff = false;
-            final items = [
-              for (final i in m.items)
-                () {
-                  final ni = replaceDup(i);
-                  if (!identical(ni, i)) diff = true;
-                  return ni;
-                }(),
-            ];
-            return diff ? MapX(m.keys, items) : m;
-          case TypedListX tl:
-            var diff = false;
-            final items = [
-              for (final i in tl.items)
-                () {
-                  final ni = replaceDup(i);
-                  if (!identical(ni, i)) diff = true;
-                  return ni;
-                }(),
-            ];
-            return diff ? TypedListX(tl.elementType, items) : tl;
+            return diff ? c.rebuild(pos: pos, named: named) : c;
           case ListX l:
             var diff = false;
             final items = [
@@ -19011,7 +19302,7 @@ class Emitter {
                   return ni;
                 }(),
             ];
-            return diff ? ListX(items) : l;
+            return diff ? l.rebuild(items) : l;
           case Named nm:
             final ni = replaceDup(nm.inner);
             return identical(ni, nm.inner) ? nm : Named(nm.name, ni);
@@ -19178,28 +19469,6 @@ class Emitter {
             named[e.key] = nv;
           }
           return diff ? c.rebuild(pos: pos, named: named) : c;
-        case MapX m:
-          var diff = false;
-          final items = [
-            for (final i in m.items)
-              () {
-                final ni = mergeAdjacentPosBuilders(i, activeSubst);
-                if (!identical(ni, i)) diff = true;
-                return ni;
-              }(),
-          ];
-          return diff ? MapX(m.keys, items) : m;
-        case TypedListX tl:
-          var diff = false;
-          final items = [
-            for (final i in tl.items)
-              () {
-                final ni = mergeAdjacentPosBuilders(i, activeSubst);
-                if (!identical(ni, i)) diff = true;
-                return ni;
-              }(),
-          ];
-          return diff ? TypedListX(tl.elementType, items) : tl;
         case ListX l:
           var diff = false;
           final items = [
@@ -19210,7 +19479,7 @@ class Emitter {
                 return ni;
               }(),
           ];
-          return diff ? ListX(items) : l;
+          return diff ? l.rebuild(items) : l;
         case Named nm:
           final ni = mergeAdjacentPosBuilders(nm.inner, activeSubst);
           return identical(ni, nm.inner) ? nm : Named(nm.name, ni);
@@ -19729,29 +19998,7 @@ class _FocusStateState extends State<_FocusState> {
             if (!identical(nv, e.value)) diff = true;
             named[e.key] = nv;
           }
-          return diff ? (Call(c.name, pos: pos, named: named, ctorConst: c.ctorConst)..why = c.why) : c;
-        case MapX m:
-          var diff = false;
-          final items = [
-            for (final i in m.items)
-              () {
-                final ni = renameRegex(i, replacements, protected);
-                if (!identical(ni, i)) diff = true;
-                return ni;
-              }(),
-          ];
-          return diff ? MapX(m.keys, items) : m;
-        case TypedListX tl:
-          var diff = false;
-          final items = [
-            for (final i in tl.items)
-              () {
-                final ni = renameRegex(i, replacements, protected);
-                if (!identical(ni, i)) diff = true;
-                return ni;
-              }(),
-          ];
-          return diff ? TypedListX(tl.elementType, items) : tl;
+          return diff ? c.rebuild(pos: pos, named: named) : c;
         case ListX l:
           var diff = false;
           final items = [
@@ -19762,7 +20009,7 @@ class _FocusStateState extends State<_FocusState> {
                 return ni;
               }(),
           ];
-          return diff ? ListX(items) : l;
+          return diff ? l.rebuild(items) : l;
         case Named nm:
           final ni = renameRegex(nm.inner, replacements, protected);
           return identical(ni, nm.inner) ? nm : Named(nm.name, ni);
@@ -20052,29 +20299,7 @@ class _FocusStateState extends State<_FocusState> {
               if (!identical(nv, e.value)) diff = true;
               named[e.key] = nv;
             }
-            return diff ? (Call(c.name, pos: pos, named: named, ctorConst: c.ctorConst)..why = c.why) : c;
-          case MapX m:
-            var diff = false;
-            final items = [
-              for (final i in m.items)
-                () {
-                  final ni = rewrite(i);
-                  if (!identical(ni, i)) diff = true;
-                  return ni;
-                }(),
-            ];
-            return diff ? MapX(m.keys, items) : m;
-          case TypedListX tl:
-            var diff = false;
-            final items = [
-              for (final i in tl.items)
-                () {
-                  final ni = rewrite(i);
-                  if (!identical(ni, i)) diff = true;
-                  return ni;
-                }(),
-            ];
-            return diff ? TypedListX(tl.elementType, items) : tl;
+            return diff ? c.rebuild(pos: pos, named: named) : c;
           case ListX l:
             var diff = false;
             final items = [
@@ -20085,7 +20310,7 @@ class _FocusStateState extends State<_FocusState> {
                   return ni;
                 }(),
             ];
-            return diff ? ListX(items) : l;
+            return diff ? l.rebuild(items) : l;
           case Pick p:
             var diff = false;
             final runs = [
@@ -20270,29 +20495,7 @@ class _FocusStateState extends State<_FocusState> {
             if (!identical(nv, e.value)) diff = true;
             named[e.key] = nv;
           }
-          return diff ? (Call(c.name, pos: pos, named: named, ctorConst: c.ctorConst)..why = c.why) : c;
-        case MapX m:
-          var diff = false;
-          final items = [
-            for (final i in m.items)
-              () {
-                final ni = walk(i, subst, isStateful: isStateful);
-                if (!identical(ni, i)) diff = true;
-                return ni;
-              }(),
-          ];
-          return diff ? MapX(m.keys, items) : m;
-        case TypedListX tl:
-          var diff = false;
-          final items = [
-            for (final i in tl.items)
-              () {
-                final ni = walk(i, subst, isStateful: isStateful);
-                if (!identical(ni, i)) diff = true;
-                return ni;
-              }(),
-          ];
-          return diff ? TypedListX(tl.elementType, items) : tl;
+          return diff ? c.rebuild(pos: pos, named: named) : c;
         case ListX l:
           var diff = false;
           final items = [
@@ -20303,7 +20506,7 @@ class _FocusStateState extends State<_FocusState> {
                 return ni;
               }(),
           ];
-          return diff ? ListX(items) : l;
+          return diff ? l.rebuild(items) : l;
         case Named nm:
           final ni = walk(nm.inner, subst, isStateful: isStateful);
           return identical(ni, nm.inner) ? nm : Named(nm.name, ni);
@@ -20423,29 +20626,7 @@ class _FocusStateState extends State<_FocusState> {
             if (!identical(nv, e.value)) diff = true;
             named[e.key] = nv;
           }
-          out = diff ? (Call(c.name, pos: pos, named: named, ctorConst: c.ctorConst)..why = c.why) : c;
-        case MapX m:
-          var diff = false;
-          final items = [
-            for (final i in m.items)
-              () {
-                final ni = rewrite(i);
-                if (!identical(ni, i)) diff = true;
-                return ni;
-              }(),
-          ];
-          out = diff ? MapX(m.keys, items) : m;
-        case TypedListX tl:
-          var diff = false;
-          final items = [
-            for (final i in tl.items)
-              () {
-                final ni = rewrite(i);
-                if (!identical(ni, i)) diff = true;
-                return ni;
-              }(),
-          ];
-          out = diff ? TypedListX(tl.elementType, items) : tl;
+          out = diff ? c.rebuild(pos: pos, named: named) : c;
         case ListX l:
           var diff = false;
           final items = [
@@ -20456,7 +20637,7 @@ class _FocusStateState extends State<_FocusState> {
                 return ni;
               }(),
           ];
-          out = diff ? ListX(items) : l;
+          out = diff ? l.rebuild(items) : l;
         case Named nm:
           final ni = rewrite(nm.inner);
           out = identical(ni, nm.inner) ? nm : Named(nm.name, ni);
@@ -20839,17 +21020,11 @@ class _FocusStateState extends State<_FocusState> {
                     paintBoundary: r.paintBoundary,
                   ),
             Sel s => Sel(s.attr, sub(s.flag), sub(s.on), sub(s.off), renames: s.renames, otherOn: s.otherOn),
-            Call c => Call(
-              c.name,
+            Call c => c.rebuild(
               pos: [for (final p in c.pos) sub(p)],
               named: {for (final e in c.named.entries) e.key: sub(e.value)},
-              ctorConst: c.ctorConst,
-            )
-              ..why = c.why
-              ..sourceNode = c.sourceNode,
-            MapX m => MapX(m.keys, [for (final i in m.items) sub(i)]),
-            TypedListX l => TypedListX(l.elementType, [for (final i in l.items) sub(i)]),
-            ListX l => ListX([for (final i in l.items) sub(i)]),
+            ),
+            ListX l => l.rebuild([for (final i in l.items) sub(i)]),
             Named nm => Named(nm.name, sub(nm.inner)),
             Fn f => Fn(f.params, sub(f.body)),
             Then t => Then(sub(t.target), t.suffix),
@@ -20895,17 +21070,11 @@ class _FocusStateState extends State<_FocusState> {
             inlined.add(target.name);
             return instantiateDef(target, c);
           }(),
-          Call c => Call(
-            c.name,
+          Call c => c.rebuild(
             pos: [for (final p in c.pos) replace(p)],
             named: {for (final e in c.named.entries) e.key: replace(e.value)},
-            ctorConst: c.ctorConst,
-          )
-            ..why = c.why
-            ..sourceNode = c.sourceNode,
-          MapX m => MapX(m.keys, [for (final i in m.items) replace(i)]),
-          TypedListX l => TypedListX(l.elementType, [for (final i in l.items) replace(i)]),
-          ListX l => ListX([for (final i in l.items) replace(i)]),
+          ),
+          ListX l => l.rebuild([for (final i in l.items) replace(i)]),
           Named nm => Named(nm.name, replace(nm.inner)),
           Fn f => Fn(f.params, replace(f.body)),
           Then t => Then(replace(t.target), t.suffix),
@@ -21722,9 +21891,7 @@ class _FocusStateState extends State<_FocusState> {
           case Call c:
             final pos = [for (final p in c.pos) stripDeadWrappers(p)];
             final named = <String, X>{for (final e in c.named.entries) e.key: stripDeadWrappers(e.value)};
-            var cur = Call(c.name, pos: pos, named: named, ctorConst: c.ctorConst)
-              ..why = c.why
-              ..sourceNode = c.sourceNode;
+            var cur = c.rebuild(pos: pos, named: named);
             if (cur.name == 'Focus' && cur.named['child'] != null) {
               final cb = cur.named['onFocusChange'];
               final cbCode = cb?.render(false) ?? '';
@@ -21795,12 +21962,8 @@ class _FocusStateState extends State<_FocusState> {
               }
             }
             return cur;
-          case MapX m:
-            return MapX(m.keys, [for (final i in m.items) stripDeadWrappers(i)]);
-          case TypedListX tl:
-            return TypedListX(tl.elementType, [for (final i in tl.items) stripDeadWrappers(i)]);
           case ListX l:
-            return ListX([for (final i in l.items) stripDeadWrappers(i)]);
+            return l.rebuild([for (final i in l.items) stripDeadWrappers(i)]);
           case Named nm:
             return Named(nm.name, stripDeadWrappers(nm.inner));
           case Fn f:
@@ -23622,9 +23785,7 @@ class _FocusStateState extends State<_FocusState> {
                 if (!ok || m == null) return null;
                 named[k] = m;
               }
-              return Call(c1.name, pos: pos, named: named, ctorConst: c1.ctorConst, hostCall: c1.hostCall)
-                ..why = c1.why
-                ..sourceNode = c1.sourceNode;
+              return c1.rebuild(pos: pos, named: named);
             case (TypedListX l1, TypedListX l2)
                 when l1.elementType == l2.elementType && l1.items.length == l2.items.length:
               final items = <X>[];
@@ -23757,18 +23918,11 @@ class _FocusStateState extends State<_FocusState> {
             Call(d1.name, named: callArgs1, ctorConst: c.ctorConst)..why = c.why,
           Call c when c.name == d2.name && c.pos.isEmpty && c.named.isEmpty =>
             Call(d1.name, named: callArgs2, ctorConst: c.ctorConst)..why = c.why,
-          Call c => Call(
-            c.name,
+          Call c => c.rebuild(
             pos: [for (final p in c.pos) rewriteCalls(p)],
             named: {for (final e in c.named.entries) e.key: rewriteCalls(e.value)},
-            ctorConst: c.ctorConst,
-            hostCall: c.hostCall,
-          )
-            ..why = c.why
-            ..sourceNode = c.sourceNode,
-          MapX m => MapX(m.keys, [for (final it in m.items) rewriteCalls(it)]),
-          TypedListX tl => TypedListX(tl.elementType, [for (final it in tl.items) rewriteCalls(it)]),
-          ListX l => ListX([for (final it in l.items) rewriteCalls(it)]),
+          ),
+          ListX l => l.rebuild([for (final it in l.items) rewriteCalls(it)]),
           Named nm => Named(nm.name, rewriteCalls(nm.inner)),
           Fn f => Fn(f.params, rewriteCalls(f.body)),
           Then t => Then(rewriteCalls(t.target), t.suffix),

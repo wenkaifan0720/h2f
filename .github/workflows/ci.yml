@@ -8,6 +8,10 @@ on:
 jobs:
   emitter:
     runs-on: ubuntu-latest
+    strategy:
+      fail-fast: false
+      matrix:
+        shard: [0, 1, 2]
     steps:
       - uses: actions/checkout@v4
       - uses: subosito/flutter-action@v2
@@ -26,35 +30,17 @@ jobs:
         working-directory: emitter
         run: |
           dart pub get --enforce-lockfile
-          dart analyze
-          dart run tool/source_lint.dart
-      - name: Unit tests
+          if [ "${{ matrix.shard }}" = "0" ]; then
+            dart analyze
+            dart run tool/source_lint.dart
+          fi
+      - name: Unit tests (shard ${{ matrix.shard }}/3)
         working-directory: emitter
-        run: >-
-          dart test
-          test/ir_v3_test.dart
-          test/pure_ui_jsx_test.dart
-          test/jsx_compact_wave2_test.dart
-          test/control_runtime_test.dart
-          test/plain_column_test.dart
-          test/plain_grid_test.dart
-          test/css_layout_fixes_test.dart
-          test/css_color5_test.dart
-          test/package_names_test.dart
-          test/output_safety_and_contracts_test.dart
-          test/fidelity_and_lowering_test.dart
-          test/color_mix_weight_test.dart
-          test/border_paint_test.dart
-          test/rounded_border_color_test.dart
-          test/shadow_color_test.dart
-          test/solid_fill_test.dart
-          test/gradient_first_stop_test.dart
-          test/gradient_origin_test.dart
-          test/gradient_space_test.dart
-          test/polygon_math_test.dart
-          test/visual_fidelity_fixes_test.dart
-          test/audit_wave1_test.dart
-          test/audit_wave2_test.dart
+        run: |
+          mapfile -t files < <(ls test/*_test.dart | sort | awk -v s="${{ matrix.shard }}" '(NR - 1) % 3 == s')
+          echo "Running ${#files[@]} test files in shard ${{ matrix.shard }}:"
+          printf '  %s\n' "${files[@]}"
+          dart test "${files[@]}"
 
   reader:
     runs-on: ubuntu-latest
@@ -65,37 +51,18 @@ jobs:
           bun-version: 1.3.14
       - name: Install & unit tests
         working-directory: reader
-        run: >-
-          bun install --frozen-lockfile &&
-          bun test
-          test/ir-v3.test.ts
-          test/jsx.test.ts
-          test/aspect_ratio.test.ts
-          test/border-width.test.ts
-          test/container.test.ts
-          test/counters.test.ts
-          test/data-pictures.test.ts
-          test/env.test.ts
-          test/font-variant.test.ts
-          test/grid.test.ts
-          test/keywords.test.ts
-          test/motion.test.ts
-          test/nonneg.test.ts
-          test/project-layouts.test.ts
-          test/pseudo-ranges.test.ts
-          test/range-text.test.ts
-          test/registered.test.ts
-          test/revert.test.ts
-          test/scheme.test.ts
-          test/select-options.test.ts
-          test/selectors-case.test.ts
-          test/serialise.test.ts
-          test/site-confinement.test.ts
-          test/stage2.test.ts
-          test/states.test.ts
-          test/xhtml.test.ts
-          test/audit_wave1.test.ts
-          test/audit_wave2.test.ts
+        run: bun install --frozen-lockfile && bun test
+
+  guard:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: oven-sh/setup-bun@v2
+        with:
+          bun-version: 1.3.14
+      - name: Install & unit tests
+        working-directory: guard
+        run: bun install --frozen-lockfile && bun test
 
   resolver:
     runs-on: ubuntu-latest
@@ -104,6 +71,9 @@ jobs:
       - uses: oven-sh/setup-bun@v2
         with:
           bun-version: 1.3.14
+      - name: Install & unit tests
+        working-directory: resolver
+        run: bun install --frozen-lockfile && bun test offline-fonts.test.ts
       - name: Bundle check
         run: >-
           bun build resolver/src/resolve.ts resolver/src/bench.ts

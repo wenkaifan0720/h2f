@@ -889,11 +889,7 @@ extension _RepeatLoops on Emitter {
           if (!identical(nv, e.value)) changed = true;
           named[e.key] = nv;
         }
-        return changed
-            ? (Call(c.name, pos: pos, named: named, ctorConst: c.ctorConst, hostCall: c.hostCall)
-              ..why = c.why
-              ..sourceNode = c.sourceNode)
-            : c;
+        return changed ? c.rebuild(pos: pos, named: named) : c;
       case MapX m:
         var changed = false;
         final items = [

@@ -1247,7 +1247,7 @@ class _StyleSheet {
             rewrite(i, ctx: ctx, subst: subst, owners: owners, renames: renames, insideStyles: insideStyles),
         ],
       ),
-      ListX l => ListX([
+      ListX l => l.rebuild([
         for (final i in l.items)
           rewrite(i, ctx: ctx, subst: subst, owners: owners, renames: renames, insideStyles: insideStyles),
       ]),
@@ -1374,11 +1374,11 @@ class _StyleSheet {
             _usedSharedStyles.add(sharedName);
             return Lit(insideStyles ? sharedName : 'styles.$sharedName', k: true);
           }
-          if (sharedOnly) return ListX([for (final item in l.items) rec(item)]);
+          if (sharedOnly) return l.rebuild([for (final item in l.items) rec(item)]);
           final name = _featurePresetNames.putIfAbsent(presetKey, () => _claim(presetKey));
           return Lit(insideStyles ? name : 'styles.$name', k: true);
         }
-        return ListX([for (final item in l.items) rec(item)]);
+        return l.rebuild([for (final item in l.items) rec(item)]);
       case Call c:
         if (insideStyles && c.name == darkScheme) {
           final collapsed = _collapseStyleBranch(c);
@@ -1579,9 +1579,7 @@ class _StyleSheet {
       );
     }
 
-    return Call(c.name, pos: newPos, named: newNamed, ctorConst: c.ctorConst, hostCall: c.hostCall)
-      ..why = c.why
-      ..sourceNode = c.sourceNode;
+    return c.rebuild(pos: newPos, named: newNamed);
   }
 
   static (String kind, String returnType, bool nullable)? _styleSlot(String widget, String arg) {

@@ -1470,21 +1470,12 @@ extension _LocalStatefulWidgets on Emitter {
                 otherOn: s.otherOn,
               );
             case Call c:
-              return Call(
-                c.name,
+              return c.rebuild(
                 pos: [for (final p in c.pos) descend(p)],
                 named: {for (final e in c.named.entries) e.key: descend(e.value)},
-                ctorConst: c.ctorConst,
-                hostCall: c.hostCall,
-              )
-                ..why = c.why
-                ..sourceNode = c.sourceNode;
-            case MapX m:
-              return MapX(m.keys, [for (final i in m.items) descend(i)]);
-            case TypedListX l:
-              return TypedListX(l.elementType, [for (final i in l.items) descend(i)]);
+              );
             case ListX l:
-              return ListX([for (final i in l.items) descend(i)]);
+              return l.rebuild([for (final i in l.items) descend(i)]);
             case Named nm:
               return Named(nm.name, descend(nm.inner));
             case Fn f:
@@ -1587,13 +1578,10 @@ extension _LocalStatefulWidgets on Emitter {
             final map = c.pos.last as MapX;
             final hasGroup = map.keys.any((k) => classifyKey(k, curOwner, holder) != null);
             if (!hasGroup) {
-              return Call(
-                c.name,
+              return c.rebuild(
                 pos: [for (final p in c.pos) rewriteGroup(p, curOwner, curMotion, outerHasClick)],
                 named: {for (final e in c.named.entries) e.key: rewriteGroup(e.value, curOwner, curMotion, outerHasClick)},
-                ctorConst: c.ctorConst,
-                hostCall: c.hostCall,
-              )..why = c.why;
+              );
             }
             for (final k in map.keys) {
               if (classifyKey(k, curOwner, holder) != null) {
@@ -1623,21 +1611,12 @@ extension _LocalStatefulWidgets on Emitter {
               svgByName,
             );
             if (animated != null) return animated;
-            return Call(
-              c.name,
+            return c.rebuild(
               pos: [for (final p in c.pos) rewriteGroup(p, curOwner, curMotion, outerHasClick)],
               named: {for (final e in c.named.entries) e.key: rewriteGroup(e.value, curOwner, curMotion, outerHasClick)},
-              ctorConst: c.ctorConst,
-              hostCall: c.hostCall,
-            )
-              ..why = c.why
-              ..sourceNode = c.sourceNode;
-          case MapX m:
-            return MapX(m.keys, [for (final i in m.items) rewriteGroup(i, curOwner, curMotion, outerHasClick)]);
-          case TypedListX l:
-            return TypedListX(l.elementType, [for (final i in l.items) rewriteGroup(i, curOwner, curMotion, outerHasClick)]);
+            );
           case ListX l:
-            return ListX([for (final i in l.items) rewriteGroup(i, curOwner, curMotion, outerHasClick)]);
+            return l.rebuild([for (final i in l.items) rewriteGroup(i, curOwner, curMotion, outerHasClick)]);
           case Named nm:
             return Named(nm.name, rewriteGroup(nm.inner, curOwner, curMotion, outerHasClick));
           case Fn f:
@@ -1920,21 +1899,12 @@ extension _LocalStatefulWidgets on Emitter {
               otherOn: s.otherOn,
             );
           case Call c:
-            return Call(
-              c.name,
+            return c.rebuild(
               pos: [for (final p in c.pos) cleanupGroupOwners(p)],
               named: {for (final e in c.named.entries) e.key: cleanupGroupOwners(e.value)},
-              ctorConst: c.ctorConst,
-              hostCall: c.hostCall,
-            )
-              ..why = c.why
-              ..sourceNode = c.sourceNode;
-          case MapX m:
-            return MapX(m.keys, [for (final i in m.items) cleanupGroupOwners(i)]);
-          case TypedListX l:
-            return TypedListX(l.elementType, [for (final i in l.items) cleanupGroupOwners(i)]);
+            );
           case ListX l:
-            return ListX([for (final i in l.items) cleanupGroupOwners(i)]);
+            return l.rebuild([for (final i in l.items) cleanupGroupOwners(i)]);
           case Named nm:
             return Named(nm.name, cleanupGroupOwners(nm.inner));
           case Fn f:
@@ -2780,9 +2750,7 @@ extension _LocalStatefulWidgets on Emitter {
             named[e.key] = nv;
           }
           if (!diff) return c;
-          final rebuilt = Call(c.name, pos: pos, named: named, ctorConst: c.ctorConst, hostCall: c.hostCall)
-            ..why = c.why
-            ..sourceNode = c.sourceNode;
+          final rebuilt = c.rebuild(pos: pos, named: named);
           loweredByIdentity[c] = rebuilt;
           return rebuilt;
         case MapX m:
@@ -3197,21 +3165,12 @@ extension _LocalStatefulWidgets on Emitter {
           otherOn: s.otherOn,
         );
       case Call c:
-        return Call(
-          c.name,
+        return c.rebuild(
           pos: [for (final p in c.pos) _replaceScopeStates(p, d, condExprForKey)],
           named: {for (final e in c.named.entries) e.key: _replaceScopeStates(e.value, d, condExprForKey)},
-          ctorConst: c.ctorConst,
-          hostCall: c.hostCall,
-        )
-          ..why = c.why
-          ..sourceNode = c.sourceNode;
-      case MapX m:
-        return MapX(m.keys, [for (final i in m.items) _replaceScopeStates(i, d, condExprForKey)]);
-      case TypedListX l:
-        return TypedListX(l.elementType, [for (final i in l.items) _replaceScopeStates(i, d, condExprForKey)]);
+        );
       case ListX l:
-        return ListX([for (final i in l.items) _replaceScopeStates(i, d, condExprForKey)]);
+        return l.rebuild([for (final i in l.items) _replaceScopeStates(i, d, condExprForKey)]);
       case Named nm:
         return Named(nm.name, _replaceScopeStates(nm.inner, d, condExprForKey));
       case Fn f:
@@ -3378,15 +3337,10 @@ extension _LocalStatefulWidgets on Emitter {
             }
             return w;
           }
-          return Call(
-            c.name,
+          return c.rebuild(
             pos: [for (final p in c.pos) rewriteBody(p)],
             named: {for (final e in c.named.entries) e.key: rewriteBody(e.value)},
-            ctorConst: c.ctorConst,
-            hostCall: c.hostCall,
-          )
-            ..why = c.why
-            ..sourceNode = c.sourceNode;
+          );
         case Call c when c.name == 'context.state':
           final t = _effectiveStateTiming(c, ownerMotion, aliasToCode);
           if (t == null) {
@@ -3439,21 +3393,12 @@ extension _LocalStatefulWidgets on Emitter {
               }
             }
           }
-          return Call(
-            c.name,
+          return c.rebuild(
             pos: [for (final p in c.pos) rewriteBody(p)],
             named: named,
-            ctorConst: c.ctorConst,
-            hostCall: c.hostCall,
-          )
-            ..why = c.why
-            ..sourceNode = c.sourceNode;
-        case MapX m:
-          return MapX(m.keys, [for (final i in m.items) rewriteBody(i)]);
-        case TypedListX l:
-          return TypedListX(l.elementType, [for (final i in l.items) rewriteBody(i)]);
+          );
         case ListX l:
-          return ListX([for (final i in l.items) rewriteBody(i)]);
+          return l.rebuild([for (final i in l.items) rewriteBody(i)]);
         case Named nm:
           return Named(nm.name, rewriteBody(nm.inner));
         case Fn f:
@@ -5578,24 +5523,15 @@ extension _LocalStatefulWidgets on Emitter {
                   hostCall: c.hostCall,
                 )..why = c.why;
               case Call c:
-                return Call(
-                  c.name,
+                return c.rebuild(
                   pos: [for (final p in c.pos) replaceDisInExpr(p, ren, activeIdx, curScoped, outerAnimates: outerAnimates)],
                   named: {
                     for (final e in c.named.entries)
                       e.key: replaceDisInExpr(e.value, ren, activeIdx, curScoped, outerAnimates: outerAnimates),
                   },
-                  ctorConst: c.ctorConst,
-                  hostCall: c.hostCall,
-                )
-                  ..why = c.why
-                  ..sourceNode = c.sourceNode;
-              case MapX m:
-                return MapX(m.keys, [for (final i in m.items) replaceDisInExpr(i, ren, activeIdx, curScoped, outerAnimates: outerAnimates)]);
-              case TypedListX l:
-                return TypedListX(l.elementType, [for (final i in l.items) replaceDisInExpr(i, ren, activeIdx, curScoped, outerAnimates: outerAnimates)]);
+                );
               case ListX l:
-                return ListX([for (final i in l.items) replaceDisInExpr(i, ren, activeIdx, curScoped, outerAnimates: outerAnimates)]);
+                return l.rebuild([for (final i in l.items) replaceDisInExpr(i, ren, activeIdx, curScoped, outerAnimates: outerAnimates)]);
               case Named nm:
                 return Named(nm.name, replaceDisInExpr(nm.inner, ren, activeIdx, curScoped, outerAnimates: outerAnimates));
               case Fn f:
@@ -5706,12 +5642,9 @@ extension _LocalStatefulWidgets on Emitter {
                   }
                   return w;
                 }
-                return Call(
-                  c.name,
+                return c.rebuild(
                   named: {for (final e in c.named.entries) e.key: walkBody(e.value, ren, activeIdx, curScoped, hasClick)},
-                  ctorConst: c.ctorConst,
-                  hostCall: c.hostCall,
-                )..why = c.why;
+                );
               case Call c when (c.name == 'context.state' || c.name == 'context.stateOf') && c.pos.length >= 2 && disOwner != null:
                 final info = inspectExprTiming(c, ren, activeIdx, curScoped);
                 if (!info.ok) {
@@ -5762,24 +5695,16 @@ extension _LocalStatefulWidgets on Emitter {
                         : toggleExpr!;
                   }
                 }
-                return Call(
-                  c.name,
+                return c.rebuild(
                   pos: [for (final p in c.pos) walkBody(p, ren, activeIdx, curScoped, hasClick)],
                   named: {
                     for (final e in c.named.entries) e.key: walkBody(e.value, ren, activeIdx, curScoped, hasClick),
                     ...extraNamed,
                   },
                   ctorConst: extraNamed.isEmpty ? c.ctorConst : false,
-                  hostCall: c.hostCall,
-                )
-                  ..why = c.why
-                  ..sourceNode = c.sourceNode;
-              case MapX m:
-                return MapX(m.keys, [for (final i in m.items) walkBody(i, ren, activeIdx, curScoped, hasClick)]);
-              case TypedListX l:
-                return TypedListX(l.elementType, [for (final i in l.items) walkBody(i, ren, activeIdx, curScoped, hasClick)]);
+                );
               case ListX l:
-                return ListX([for (final i in l.items) walkBody(i, ren, activeIdx, curScoped, hasClick)]);
+                return l.rebuild([for (final i in l.items) walkBody(i, ren, activeIdx, curScoped, hasClick)]);
               case Named nm:
                 return Named(nm.name, walkBody(nm.inner, ren, activeIdx, curScoped, hasClick));
               case Fn f:
@@ -5935,21 +5860,12 @@ extension _LocalStatefulWidgets on Emitter {
               case Sel s:
                 return Sel(s.attr, s.flag, dropId(s.on), dropId(s.off), renames: s.renames, otherOn: s.otherOn);
               case Call c:
-                return Call(
-                  c.name,
+                return c.rebuild(
                   pos: [for (final p in c.pos) dropId(p)],
                   named: {for (final e in c.named.entries) e.key: dropId(e.value)},
-                  ctorConst: c.ctorConst,
-                  hostCall: c.hostCall,
-                )
-                  ..why = c.why
-                  ..sourceNode = c.sourceNode;
-              case MapX m:
-                return MapX(m.keys, [for (final i in m.items) dropId(i)]);
-              case TypedListX l:
-                return TypedListX(l.elementType, [for (final i in l.items) dropId(i)]);
+                );
               case ListX l:
-                return ListX([for (final i in l.items) dropId(i)]);
+                return l.rebuild([for (final i in l.items) dropId(i)]);
               case Named nm:
                 return Named(nm.name, dropId(nm.inner));
               case Fn f:
@@ -6240,31 +6156,17 @@ extension _LocalStatefulWidgets on Emitter {
                 }
                 nextNamed[e.key] = stripCalls(e.value, curLoop, inlineDrop);
               }
-              return Call(
-                c.name,
+              return c.rebuild(
                 pos: [for (final p in c.pos) stripCalls(p, curLoop, inlineDrop)],
                 named: nextNamed,
-                ctorConst: c.ctorConst,
-                hostCall: c.hostCall,
-              )
-                ..why = c.why
-                ..sourceNode = c.sourceNode;
+              );
             case Call c:
-              return Call(
-                c.name,
+              return c.rebuild(
                 pos: [for (final p in c.pos) stripCalls(p, curLoop, inlineDrop)],
                 named: {for (final e in c.named.entries) e.key: stripCalls(e.value, curLoop, inlineDrop)},
-                ctorConst: c.ctorConst,
-                hostCall: c.hostCall,
-              )
-                ..why = c.why
-                ..sourceNode = c.sourceNode;
-            case MapX m:
-              return MapX(m.keys, [for (final i in m.items) stripCalls(i, curLoop, inlineDrop)]);
-            case TypedListX l:
-              return TypedListX(l.elementType, [for (final i in l.items) stripCalls(i, curLoop, inlineDrop)]);
+              );
             case ListX l:
-              return ListX([for (final i in l.items) stripCalls(i, curLoop, inlineDrop)]);
+              return l.rebuild([for (final i in l.items) stripCalls(i, curLoop, inlineDrop)]);
             case Named nm:
               return Named(nm.name, stripCalls(nm.inner, curLoop, inlineDrop));
             case Fn f:
