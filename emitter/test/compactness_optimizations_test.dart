@@ -474,9 +474,9 @@ void main() {
     expect(code, contains("Text('Portfolio Overview'"));
 
     // At 220px (172px net inner room < ~239px unbundled 1.0*fontSize Ahem-safe
-    // width for 'Discover Rooms'), the >=960 band genuinely requires FlexLine;
-    // band-consistent lowering unifies both bands into one FlexLine instead of
-    // duplicating the row across breakpoints.
+    // width for 'Discover Rooms') the label may have to wrap: the side of the
+    // auto margin that holds it is one `Expanded`, the same in both bands, not
+    // a row for each breakpoint.
     final narrowPage = Page.fromJson({
       'viewport': {'width': 1280, 'height': 800},
       'root': {
@@ -543,7 +543,8 @@ void main() {
       },
     }, id: 'mixed_grid_flex_220');
     final narrowCode = (Emitter(narrowPage, Tokens(), options: const Options(plain: true))..lower()).render();
-    expect(narrowCode, contains('AutoEdges(left: true)'));
+    expect(narrowCode, isNot(contains('AutoEdges(')));
+    expect(narrowCode, contains('Expanded(child: Row('));
     expect("Text('Discover Rooms')".allMatches(narrowCode).length, 1);
   });
 

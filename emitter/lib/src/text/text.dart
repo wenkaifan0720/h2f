@@ -131,6 +131,71 @@ extension _Text on Emitter {
     return out;
   }
 
+  /// Whether the inline-level box [k], alone on a line of text in [t], covers
+  /// the line's strut above and below its baseline (CSS 2.1 §10.8.1), so that
+  /// the line is as deep as [k] is.
+  bool _coversStrut(Node k, Map<String, String> t) {
+    final parentFs = px(t['font-size']) ?? 16;
+    final plh = _lineHeightPx(t);
+    if (parentFs <= 0.5 || plh <= 0.5) return true;
+    final (pa, pd, _, _) = _fontBox(t);
+    final halfLead = (plh - pa - pd) / 2;
+    final strutAbove = pa + halfLead;
+    final strutBelow = pd + halfLead;
+    final pad = _padding(k), bor = _border(k), mar = _marginEdges(k);
+    Map<String, String>? firstTextOf(Node node) {
+      if (node.text != null) return node.text;
+      for (final c in _inFlow(node)) {
+        if (c is Node) {
+          final found = firstTextOf(c);
+          if (found != null) return found;
+        }
+      }
+      return null;
+    }
+    final kt = firstTextOf(k) ?? t;
+    final (ka, kd, _, _) = _fontBox(kt);
+    final klh = _lineHeightPx(kt);
+    final khl = (klh - ka - kd) / 2;
+    final atomAbove = mar.t + pad.t + bor.t + ka + khl;
+    // CSS Flexbox §9.9: a horizontal `inline-flex` without
+    // `align-items: baseline` whose first flex item is a replaced element
+    // (`<svg>`/`<img>`) synthesizes its baseline from that first item's
+    // bottom edge, leaving only the space below that item inside `k`.
+    double? flexReplacedBelow;
+    if (_display(k) == 'inline-flex' &&
+        !(k['flex-direction'] ?? 'row').startsWith('column') &&
+        k['align-items'] != 'baseline') {
+      final first = _inFlow(k).whereType<Node>().firstOrNull;
+      if (first != null && (first.tag == 'svg' || first.tag == 'img')) {
+        final fh = _bb(first, 'height', horizontal: false);
+        final firstH = (fh != null && fh.isPx)
+            ? fh.px
+            : (first.tag == 'svg' ? _svgAttrSize(first, attrsOnly: true).$2 : _natural[first]?.$2);
+        final kh = _bb(k, 'height', horizontal: false);
+        final innerBoxH = (kh != null && kh.isPx) ? math.max(0.0, kh.px - pad.v - bor.v) : klh;
+        if (firstH != null) {
+          final ai = k['align-items'] ?? 'stretch';
+          final belowFirst = ai == 'center'
+              ? math.max(0.0, (innerBoxH - firstH) / 2)
+              : (ai == 'flex-start' || ai == 'start' ? math.max(0.0, innerBoxH - firstH) : 0.0);
+          flexReplacedBelow = mar.b + pad.b + bor.b + belowFirst;
+        }
+      }
+    }
+    final isCheckboxOrRadio =
+        k.tag == 'input' && const {'checkbox', 'radio'}.contains(_controlKind(k));
+    final atomBelow = _baselineAtBottom(k)
+        ? mar.b
+        : (flexReplacedBelow ?? (mar.b + pad.b + bor.b + kd + khl));
+    if (isCheckboxOrRadio) {
+      final kh = _bb(k, 'height', horizontal: false);
+      final cbH = kh != null && kh.isPx ? kh.px : 13.0;
+      return mar.t + cbH >= strutAbove - 0.5;
+    }
+    return atomAbove >= strutAbove - 0.25 && atomBelow >= strutBelow - 0.25;
+  }
+
   /// A block whose inline children are purely atomic inline boxes (at most one
   /// per `<br>`-separated line, e.g. stacked `inline-flex` links or a single
   /// `inline-block` icon/badge), lowered to native `Align`/`Column`.
@@ -172,67 +237,7 @@ extension _Text on Emitter {
       // take the bare shortcut when the parent strut is zero or the atom's own
       // vertical box comfortably absorbs both strut ascent and descent.
       if (va == 'baseline' && const {'inline-flex', 'inline-block', 'inline-grid'}.contains(_display(k))) {
-        final parentFs = px(t['font-size']) ?? 16;
-        final plh = _lineHeightPx(t);
-        if (parentFs > 0.5 && plh > 0.5) {
-          final (pa, pd, _, _) = _fontBox(t);
-          final halfLead = (plh - pa - pd) / 2;
-          final strutAbove = pa + halfLead;
-          final strutBelow = pd + halfLead;
-          final pad = _padding(k), bor = _border(k), mar = _marginEdges(k);
-          Map<String, String>? firstTextOf(Node node) {
-            if (node.text != null) return node.text;
-            for (final c in _inFlow(node)) {
-              if (c is Node) {
-                final found = firstTextOf(c);
-                if (found != null) return found;
-              }
-            }
-            return null;
-          }
-          final kt = firstTextOf(k) ?? t;
-          final (ka, kd, _, _) = _fontBox(kt);
-          final klh = _lineHeightPx(kt);
-          final khl = (klh - ka - kd) / 2;
-          final atomAbove = mar.t + pad.t + bor.t + ka + khl;
-          // CSS Flexbox §9.9: a horizontal `inline-flex` without
-          // `align-items: baseline` whose first flex item is a replaced element
-          // (`<svg>`/`<img>`) synthesizes its baseline from that first item's
-          // bottom edge, leaving only the space below that item inside `k`.
-          double? flexReplacedBelow;
-          if (_display(k) == 'inline-flex' &&
-              !(k['flex-direction'] ?? 'row').startsWith('column') &&
-              k['align-items'] != 'baseline') {
-            final first = _inFlow(k).whereType<Node>().firstOrNull;
-            if (first != null && (first.tag == 'svg' || first.tag == 'img')) {
-              final fh = _bb(first, 'height', horizontal: false);
-              final firstH = (fh != null && fh.isPx)
-                  ? fh.px
-                  : (first.tag == 'svg' ? _svgAttrSize(first, attrsOnly: true).$2 : _natural[first]?.$2);
-              final kh = _bb(k, 'height', horizontal: false);
-              final innerBoxH = (kh != null && kh.isPx) ? math.max(0.0, kh.px - pad.v - bor.v) : klh;
-              if (firstH != null) {
-                final ai = k['align-items'] ?? 'stretch';
-                final belowFirst = ai == 'center'
-                    ? math.max(0.0, (innerBoxH - firstH) / 2)
-                    : (ai == 'flex-start' || ai == 'start' ? math.max(0.0, innerBoxH - firstH) : 0.0);
-                flexReplacedBelow = mar.b + pad.b + bor.b + belowFirst;
-              }
-            }
-          }
-          final isCheckboxOrRadio =
-              k.tag == 'input' && const {'checkbox', 'radio'}.contains(_controlKind(k));
-          final atomBelow = _baselineAtBottom(k)
-              ? mar.b
-              : (flexReplacedBelow ?? (mar.b + pad.b + bor.b + kd + khl));
-          if (isCheckboxOrRadio) {
-            final kh = _bb(k, 'height', horizontal: false);
-            final cbH = kh != null && kh.isPx ? kh.px : 13.0;
-            if (mar.t + cbH < strutAbove - 0.5) return null;
-          } else if (atomAbove < strutAbove - 0.25 || atomBelow < strutBelow - 0.25) {
-            return null;
-          }
-        }
+        if (!_coversStrut(k, t)) return null;
       } else if (va == 'baseline' && k.tag == 'img' && _display(k) == 'inline') {
         final nh = _bb(n, 'height', horizontal: false);
         final nMaxH = parseLen(n['max-height']);

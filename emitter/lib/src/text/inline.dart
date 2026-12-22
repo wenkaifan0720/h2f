@@ -849,9 +849,16 @@ extension _Inline on Emitter {
           marginPx('margin-right'),
           marginPx('margin-bottom'),
         );
-        var child = _box(kn, const Ctx(Parent.root));
+        final whole = !options.referenceOnly &&
+            (kn.tag == 'svg' || kn.tag == 'img') &&
+            _fillsWidth(kn) &&
+            m.h == 0 &&
+            _widthFromAbove(kn, forLayout: true);
+        var child = _box(kn, Ctx(Parent.root, fillW: whole));
         final iw = _bb(kn, 'width', horizontal: true);
-        if (iw != null && iw.keyword == null && iw.share != null) {
+        if (whole && _takesOffer(child)) {
+          // The line is as wide as its block, and a ratio fills it.
+        } else if (iw != null && iw.keyword == null && iw.share != null) {
           // A share of the line's containing block, standing on the line
           // as wide as that and no wider.
           _usesCssBox = true;
