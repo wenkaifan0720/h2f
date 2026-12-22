@@ -1624,12 +1624,12 @@ extension _Grid on Emitter {
         // its area to stretch on both axes: a 50px-wide `aspect-ratio: 2` item
         // is 25 tall in a 100px row, not stretched to 100.
         'ratio': _statedRatio(c) == null || _ratioIgnored(c, width: sw, height: sh) ? null : nx(_statedRatio(c)!),
-        'child': switch (_box(c, const Ctx(Parent.flexLine, tightW: true, tightH: true))) {
-          final child when _shrinksInArea(c) && (options.referenceOnly || atHeight || !_contentWide(child)) => Call(
+        'child': switch ((_shrinksInArea(c), _box(c, const Ctx(Parent.flexLine, tightW: true, tightH: true)))) {
+          (true, final child) when options.referenceOnly || atHeight || !_contentWide(child) => Call(
             'ShrinkWidth',
             named: {'atHeight': atHeight ? const Lit('true') : null, 'child': child},
           ),
-          final child => child,
+          (_, final child) => child,
         },
       },
     );

@@ -4628,6 +4628,9 @@ class Emitter {
   final Set<Node> _plainTables = {};
   final Set<Node> _plainExpandedNodes = {};
   final Set<Node> _boundedFlexSlotNodes = {};
+
+  /// Those of [_boundedFlexSlotNodes] in a row as wide as its content.
+  final Set<Node> _contentFlexSlotNodes = {};
   final Set<Node> _plainRowNodes = {};
   final Set<Node> _fitRigidSlotNodes = {};
 
@@ -24242,13 +24245,26 @@ class _FocusStateState extends State<_FocusState> {
     return false;
   }
 
+  /// Whether [x] is a `Column` whose children stand at its top, each as deep
+  /// as it likes: it looks the same however much deeper it is made.
+  static bool _restsAtTop(X? x) => switch (x) {
+    Ref r => _restsAtTop(r.body),
+    Call(name: 'Padding', :final named) => _restsAtTop(named['child']),
+    Call(name: 'Column', :final named) =>
+      const {null, 'MainAxisAlignment.start'}.contains(named['mainAxisAlignment']?.render(true)) &&
+          _isNonFlexingAxis(x, horizontal: false),
+    _ => false,
+  };
+
   /// [x] without the box that lets a column run past a stated height: a
-  /// vertical scroll view asks for no height.
+  /// vertical scroll view asks for no height. The box holds what is in it to
+  /// that height at least, which only a column that [_restsAtTop] can lose.
   static X _withoutTallBox(X x) => switch (x) {
     Call(name: 'OverflowBox', :final named)
         when named['maxWidth'] == null &&
             named['maxHeight']?.render(true) == 'double.infinity' &&
-            named['alignment']?.render(true) == 'Alignment.topLeft' =>
+            named['alignment']?.render(true) == 'Alignment.topLeft' &&
+            (named['minHeight']?.render(true) == '0' || _restsAtTop(named['child'])) =>
       named['child'] ?? x,
     Call(name: 'Padding', :final named) when named['child'] != null => Call(
       'Padding',
@@ -24271,8 +24287,9 @@ class _FocusStateState extends State<_FocusState> {
           (parseLen(n['top'])?.isFixed ?? false) &&
           (parseLen(n['bottom'])?.isFixed ?? false);
       final boundedH = (h != null && h.isFixed) || (mh != null && mh.isFixed) || fixedInsetH;
-      if ((boundedH || !_scrollsOn(n, 'x')) && _isNonFlexingAxis(child, horizontal: false)) return true;
-      if (!boundedH) return false;
+      // One whose height its parent gives, or its content, holds nothing to it.
+      if (!boundedH) return !_scrollsOn(n, 'x') && _restsAtTop(child);
+      if (_isNonFlexingAxis(child, horizontal: false)) return true;
       return inner is Call && const {'Wrap', 'Text', 'Text.rich'}.contains(inner.name);
     }
   }

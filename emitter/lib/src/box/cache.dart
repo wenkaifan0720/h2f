@@ -698,7 +698,13 @@ extension _CachedLowering on Emitter {
     return best;
   }
 
-  List<Set<Node>> get _slotSets => [_fitRigidSlotNodes, _naturalSlotNodes, _boundedFlexSlotNodes, _plainExpandedNodes];
+  List<Set<Node>> get _slotSets => [
+    _fitRigidSlotNodes,
+    _naturalSlotNodes,
+    _boundedFlexSlotNodes,
+    _contentFlexSlotNodes,
+    _plainExpandedNodes,
+  ];
 
   /// The slot a stock `Row` lowers [n] into, as bits: one for each of
   /// [_slotSets], and one for the `Row` round it.

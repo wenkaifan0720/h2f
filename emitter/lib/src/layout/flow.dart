@@ -937,6 +937,8 @@ extension _Flow on Emitter {
       'Column',
       named: {
         'mainAxisSize': (aligned || shrinkWrapH || alignedInBoundedParent) ? const Lit('MainAxisSize.min') : null,
+        // A button stretched past its lines sets them in the middle.
+        'mainAxisAlignment': !options.referenceOnly && _stretchedFlow(n) ? blockAlign : null,
         'crossAxisAlignment': Lit(shrinkWrapped ? 'CrossAxisAlignment.start' : 'CrossAxisAlignment.stretch'),
         'children': ListX([for (final p in parts) buildPart(p)]),
       },
@@ -965,6 +967,7 @@ extension _Flow on Emitter {
   /// plain column's child ([_plainBlockWhy]), with no auto margin, the column
   /// lays out as the FlexLine does: its items stretched, or each at its
   /// fit-content width where [align] does not stretch them ([_fitChild]).
+  /// [measured]: whether an `IntrinsicHeight` round it gives it its depth.
   X? _contentColumn(
     Node n,
     List<Kid> kids,
@@ -975,6 +978,7 @@ extension _Flow on Emitter {
     bool tightH = false,
     bool boundedH = true,
     bool reverse = false,
+    bool measured = false,
   }) {
     X? no(String why) {
       _Flex._lineWhy[n] = 'a column: $why';
@@ -1003,6 +1007,19 @@ extension _Flow on Emitter {
     // so when `tightH` is true the column's height is guaranteed finite and tight
     // (fixed height, page root, or stretched inside a native Row/IntrinsicHeight).
     final safeFlexH = tightH && (!options.referenceOnly || hasFixedH || identical(n, page.root));
+    if (measured) {
+      if (_ratioAtContent(n, kids, row: false, stretch: stretch) || kids.whereType<Node>().any(_ratioLineIn)) {
+        return no('a ratio in an item as wide as its content');
+      }
+      // Items stand out of a column narrower than they are, whole.
+      bool cuts(Node c) =>
+          (identical(c, n)
+              ? !stretch
+              : _columnFlex(c) && !const {'normal', 'stretch'}.contains(c['align-items'] ?? 'normal')) &&
+          !_minContentFits(c);
+      if ([n, ...kids.whereType<Node>()].any(cuts)) return no('items that may be wider than the column');
+      if (!_widthFromAbove(n, forLayout: true)) return no('a width its content gives');
+    }
     // CSS Flexbox §9.7 / §4.5: a single-child definite-height flex column whose
     // sole unshrinkable child grows (`flex-grow > 0`, `min-height: auto`) takes
     // `max(innerHeight, contentHeight)` starting at `topLeft`. Flutter's
@@ -1333,6 +1350,17 @@ extension _Flow on Emitter {
       if (k is! Node) {
         if (options.referenceOnly) return no('a run of text as an item');
         continue;
+      }
+      if (measured && parseLen(k['width'])?.share != null && (_isFullWidthShare(k) ? !_fillsWidth(k) : !stretch)) {
+        return no('a share of the width a column does not give');
+      }
+      final autoSides = [for (final side in const ['left', 'right']) if (k['margin-$side'] == 'auto') side];
+      if (!options.referenceOnly &&
+          !stretch &&
+          autoSides.isNotEmpty &&
+          !_isFullWidthShare(k) &&
+          !(autoSides.length == 2 && align == 'CrossAxisAlignment.center')) {
+        return no('an auto margin across a column');
       }
       final s = _Flex._bare(k['align-self']);
       // Where the column does not stretch, an item's own `normal` or
@@ -2561,7 +2589,8 @@ extension _Flow on Emitter {
       final okMaxW = !options.referenceOnly && maxW != null && (maxW.isFixed || fullMaxShare);
       if (w != null && !w.isAuto && !okFixedW) return 'an item of a stated width';
       final minRoom = !options.referenceOnly && minW?.keyword == 'min-content' ? _naturalRoom(k.parent!) : null;
-      final idleMinW = minRoom != null && (_contentLeastWidth(k) ?? double.infinity) <= minRoom;
+      final idleMinW = minRoom != null &&
+          (_contentLeastWidth(k) ?? double.infinity) <= minRoom - _pxOf(k, 'margin-left') - _pxOf(k, 'margin-right');
       if (minW != null && !minW.isZero && !minW.isAuto && !idleMinW) return 'an item with a least width';
       if (maxW != null && maxW.keyword != 'none' && !okMaxW) return 'an item with a greatest width';
       final hasW = okFixedW || (maxW != null && maxW.isFixed) || svgAttrW != null;

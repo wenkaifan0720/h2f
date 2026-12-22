@@ -607,4 +607,516 @@ void main() {
       expect(_emit(panel(const {}), options: _reference), contains('ScrollBox('));
     });
   });
+
+  // Layouts where a stock widget and CSS part ways: each was drawn wrong by a
+  // lowering that did not check for it.
+  group('where stock widgets and CSS differ', () {
+    Map<String, Object?> box(
+      String id,
+      Map<String, String> style, {
+      List<Object> kids = const [],
+      String tag = 'div',
+      String? svg,
+    }) => _el(id, {'background-color': 'rgb(9, 9, 9)', ...style}, kids: kids, tag: tag);
+
+    const square = {'width': '40px', 'height': '40px', 'flex-shrink': '0'};
+
+    Map<String, Object?> pill(String id, {String label = 'Order history', Map<String, String> style = const {}}) => _el(
+      id,
+      {..._row, 'align-items': 'center', 'column-gap': '8px', ...style},
+      kids: [
+        box('$id-dot', const {'width': '8px', 'height': '8px', 'flex-shrink': '0'}),
+        _text('$id-label', label),
+      ],
+    );
+
+    test('a button stretched past its lines keeps them in the middle', () {
+      List<Object> row(String tag) => [
+        _el(
+          'row',
+          {..._row, 'width': '360px', 'column-gap': '12px'},
+          kids: [
+            box(
+              'item',
+              const {'display': 'inline-block', 'padding-left': '8px', 'padding-right': '8px'},
+              tag: tag,
+              kids: [_text('a', 'Starter plan'), _text('b', 'For small teams')],
+            ),
+            box('tall', const {'width': '96px', 'height': '120px', 'flex-shrink': '0'}),
+          ],
+        ),
+      ];
+      expect(_emit(row('button')), contains('mainAxisAlignment: .center'));
+      expect(_emit(row('div')), isNot(contains('mainAxisAlignment: .center')));
+    });
+
+    test('a rigid cell of a Row has no Flexible in it', () {
+      final code = _emit([
+        _el(
+          'row',
+          {..._row, 'column-gap': '12px'},
+          kids: [
+            pill('pill', label: _wide, style: const {'flex-shrink': '0'}),
+            _text('plan', 'Pro'),
+          ],
+        ),
+      ]);
+      expect(code, isNot(contains('Flexible(')), reason: 'its width has no end, and a Row throws');
+    });
+
+    test('a pill in a column that gives up width can give it up too', () {
+      final code = _emit([
+        _el(
+          'row',
+          {..._row, 'column-gap': '8px'},
+          kids: [
+            _el('col', _column, kids: [pill('pill')]),
+            _text('w', _wide),
+          ],
+        ),
+      ]);
+      expect(code, contains('FlexCell('), reason: 'a rigid Row would overflow');
+    });
+
+    group('items drawn back over the one before', () {
+      List<Object> avatars(Map<String, String> style, {List<Object> more = const []}) => [
+        _el(
+          'row',
+          {..._row, 'width': '360px', 'column-gap': '16px', ...style},
+          kids: [
+            for (var i = 0; i < 3; i++) box('a$i', {...square, if (i > 0) 'margin-left': '-12px'}),
+            ...more,
+          ],
+        ),
+      ];
+
+      test('stand in a Row that puts the gaps in itself', () {
+        final code = _emit(avatars(const {}));
+        expect(code, isNot(contains(_flexBox)));
+        expect(_count(code, 'SizedBox'), greaterThanOrEqualTo(2));
+      });
+
+      test('keep the FlexLine where free room goes between the items', () {
+        for (final justify in const ['space-between', 'space-around', 'space-evenly']) {
+          final code = _emit(avatars({'justify-content': justify}));
+          expect(code, contains('FlexLine('), reason: justify);
+          expect(code, isNot(contains('SizedBox(width: 4)')), reason: justify);
+        }
+      });
+
+      test('keep the FlexLine from right to left', () {
+        expect(_emit(avatars(const {'direction': 'rtl'})), contains('FlexLine('));
+      });
+
+      test('keep the FlexLine beside an auto margin', () {
+        final code = _emit(
+          avatars(
+            const {'align-items': 'center'},
+            more: [
+              _text('t', _wide),
+              box('end', const {...square, 'margin-left': 'auto'}),
+            ],
+          ),
+        );
+        expect(code, contains('AutoEdges('));
+      });
+    });
+
+    group('shares of a row', () {
+      List<Object> shares(Map<String, String> first, Map<String, String> second) => [
+        _el(
+          'row',
+          {..._row, 'column-gap': '16px', 'height': '40px'},
+          kids: [
+            box('a', {'width': '50%', 'box-sizing': 'border-box', ...first}),
+            box('b', {'width': '50%', 'box-sizing': 'border-box', ...second}),
+          ],
+        ),
+      ];
+      const padded = {'padding-left': '24px', 'padding-right': '24px'};
+
+      test('padded alike are Expanded', () {
+        final code = _emit(shares(padded, padded));
+        expect(code, contains('Expanded('));
+        expect(code, isNot(contains(_flexBox)));
+      });
+
+      test('padded unlike shrink by what is inside the padding', () {
+        expect(_emit(shares(padded, const {})), contains('FlexLine('));
+      });
+    });
+
+    test('a text rigid in the wide band is no Flexible there', () {
+      final code = _emit(width: 1280, [
+        _el(
+          'row',
+          {..._row, 'width': '300px', 'column-gap': '12px', 'align-items': 'center'},
+          kids: [
+            _icon('i'),
+            {
+              ..._text('t', _wide, style: const {'flex-shrink': '0'}),
+              'ranges': [
+                {
+                  'min': 0,
+                  'max': 767,
+                  'style': {'flex-shrink': '1'},
+                },
+              ],
+            },
+          ],
+        ),
+      ]);
+      final flat = code.replaceAll(RegExp(r'\s+'), ' ');
+      final wide = flat.split('context.w >= 768 ? ').last.split(' : Row(').first;
+      expect(wide, contains('OverflowBox('));
+      expect(wide, isNot(contains('Flexible(')));
+      expect(flat, contains('Flexible('), reason: 'the narrow band wraps it');
+    });
+
+    test('the least width of a sibling takes room from a row', () {
+      final code = _emit([
+        _el(
+          'row',
+          {..._row, 'column-gap': '8px'},
+          kids: [
+            _el(
+              'pill',
+              {..._row, 'align-items': 'center', 'column-gap': '8px'},
+              kids: [
+                box('dot', const {'width': '8px', 'height': '8px'}),
+                _text('label', 'Order history'),
+              ],
+            ),
+            _text('w', 'Pro plan', style: const {'min-width': '330px'}),
+          ],
+        ),
+      ]);
+      expect(_count(code, 'FlexLine'), 2, reason: 'the dot shrinks with the label');
+      expect(code, isNot(contains('Flexible(')));
+    });
+
+    group('a text beside an item pushed to the end', () {
+      String person(int width, {Map<String, String> name = const {}}) => _emit([
+        _el(
+          'row',
+          {..._row, 'width': '${width}px', 'column-gap': '16px', 'align-items': 'center'},
+          kids: [
+            box('avatar', const {'width': '56px', 'height': '56px', 'flex-shrink': '0'}),
+            _text('name', 'Reorganization lead', style: name),
+            box('follow', const {'width': '76px', 'height': '32px', 'flex-shrink': '0', 'margin-left': 'auto'}),
+          ],
+        ),
+      ]);
+
+      test('is a Row where its longest word fits', () {
+        final code = person(360);
+        expect(code, contains('Flexible('));
+        expect(code, isNot(contains(_flexBox)));
+      });
+
+      test('keeps the FlexLine where the word would be broken', () {
+        expect(person(220), contains('AutoEdges('));
+      });
+
+      test('is a Row in any room where it is cut at its edge', () {
+        const cut = {'overflow-x': 'hidden', 'overflow-y': 'hidden', 'text-overflow': 'ellipsis', 'min-width': '0px'};
+        expect(person(220, name: cut), isNot(contains('AutoEdges(')));
+      });
+    });
+
+    test('a row whose depth is asked for at a greater width keeps the FlexLine', () {
+      // A box of a stated width in a stretched line answers for its texts at
+      // the width of the line: too few lines, which a Column would report.
+      final code = _emit(width: 1280, [
+        _el(
+          'grid',
+          const {'display': 'grid', 'grid-template-columns': 'minmax(0, 1fr) minmax(0, 1fr)', 'column-gap': '12px'},
+          kids: [
+            _el(
+              'side',
+              {..._row, 'align-items': 'flex-start', 'width': '240px'},
+              kids: [
+                _el(
+                  'line',
+                  {..._row, 'align-items': 'center', 'justify-content': 'flex-end', 'padding-left': '12px'},
+                  kids: [
+                    _el(
+                      'col',
+                      {..._column, 'align-items': 'flex-start'},
+                      kids: [_text('a', 'Order history'), _text('b', 'Riley Chen'), _text('c', _wide)],
+                    ),
+                  ],
+                ),
+              ],
+            ),
+          ],
+        ),
+      ]);
+      expect(code, contains('FlexLine('));
+    });
+
+    group('a full width with margins at the sides', () {
+      const sides = {'margin-left': '8px', 'margin-right': '8px'};
+
+      List<Object> chips(Map<String, String> style) => [
+        _el(
+          'row',
+          {..._row, 'flex-wrap': 'wrap', 'align-items': 'flex-start', 'column-gap': '8px'},
+          kids: [
+            _text('a', 'Pro'),
+            _el('b', {'width': '100%', ...style}, kids: [_text('c', 'Line')]),
+          ],
+        ),
+      ];
+
+      test('stands out of a wrapping row, so keeps the FlexLine', () {
+        expect(_emit(chips(const {})), contains('Wrap('));
+        expect(_emit(chips(sides)), contains('FlexLine('));
+      });
+
+      test('stands out of a line of text, so keeps the FractionalWidth', () {
+        List<Object> line(Map<String, String> style) => [
+          _el(
+            'p',
+            const {},
+            kids: [
+              'Look at ',
+              _picture('pic', style: {'display': 'inline', ...style}),
+              ' this',
+            ],
+          ),
+        ];
+        expect(_emit(line(const {})), isNot(contains('FractionalWidth(')));
+        expect(_emit(line(sides)), contains('FractionalWidth('));
+      });
+    });
+
+    test('a full-width line beside items that stretch keeps the FlexLine', () {
+      final code = _emit([
+        _el(
+          'row',
+          {..._row, 'flex-wrap': 'wrap', 'column-gap': '8px'},
+          kids: [
+            box('x', const {'width': '40px', 'height': '40px'}),
+            box('y', const {'display': 'inline-block'}, tag: 'button', kids: [_text('a', 'Save')]),
+            _el('b', const {'width': '100%'}, kids: [_text('c', 'Line')]),
+          ],
+        ),
+      ]);
+      expect(code, isNot(contains('Wrap(')));
+    });
+
+    test('the margins of an item count against its least width', () {
+      String column(int width) => _emit(width: 800, [
+        _el(
+          'col',
+          {..._column, 'width': '${width}px'},
+          kids: [
+            box(
+              't',
+              const {'min-width': 'min-content', 'margin-left': '40px', 'margin-right': '40px', 'height': '20px'},
+              kids: [
+                box('i', const {'width': '240px', 'height': '20px'}),
+              ],
+            ),
+          ],
+        ),
+      ]);
+      expect(column(300), contains('FlexLine('));
+      expect(column(340), isNot(contains('FlexLine(')));
+    });
+
+    group('a scroller', () {
+      test('whose child fills it keeps the depth it is given', () {
+        final code = _emit([
+          _el(
+            'port',
+            {..._column, 'height': '120px', 'overflow-x': 'hidden', 'overflow-y': 'auto'},
+            kids: [
+              box('grow', const {'flex-grow': '1'}, kids: [_text('a', 'First')]),
+            ],
+          ),
+        ]);
+        expect(code, contains('ScrollBox('));
+        expect(code, contains('maxHeight: double.infinity'));
+      });
+
+      test('stretched to its row keeps its lines in the middle', () {
+        final code = _emit([
+          _el(
+            'row',
+            {..._row, 'height': '200px'},
+            kids: [
+              _el(
+                'port',
+                {
+                  ..._column,
+                  'flex-grow': '1',
+                  'overflow-x': 'hidden',
+                  'overflow-y': 'auto',
+                  'justify-content': 'center',
+                },
+                kids: [_text('a', 'First')],
+              ),
+            ],
+          ),
+        ]);
+        expect(code, contains('ScrollBox('));
+      });
+    });
+
+    group('a card stretched to its row', () {
+      String cards(Object cover) => _emit(width: 1280, [
+        _el(
+          'grid',
+          const {'display': 'grid', 'grid-template-columns': '2fr minmax(0, 1fr)', 'column-gap': '24px'},
+          kids: [
+            _el(
+              'card',
+              _column,
+              kids: [
+                cover,
+                box('cta', const {'margin-top': 'auto', 'height': '40px'}),
+              ],
+            ),
+            box('tall', const {'height': '300px'}),
+          ],
+        ),
+      ]);
+
+      test('is asked for its depth where every part of it can answer', () {
+        final code = cards(_text('t', 'Title'));
+        expect(code, contains('IntrinsicHeight('));
+        expect(code, contains('Spacer()'));
+      });
+
+      test('is not where a part is as deep as a width it is not asked at', () {
+        for (final cover in [
+          box('cover', const {'width': '256px', 'aspect-ratio': '16 / 9'}),
+          _el('cover', const {'width': '100px'}, kids: [_text('t', _wide)]),
+        ]) {
+          final code = cards(cover);
+          expect(code, contains('AutoEdges('));
+          expect(code, isNot(contains('IntrinsicHeight(')));
+        }
+      });
+    });
+
+    test('a ratio box in an item as wide as its content keeps that width', () {
+      // A Flexible hands its room to a box of width 100%; CSS gives it the
+      // width of the item's content, which is nothing.
+      final code = _emit([
+        _el(
+          'outer',
+          {..._row, 'align-items': 'center', 'column-gap': '8px'},
+          kids: [
+            _el(
+              'inner',
+              {..._row, 'column-gap': '8px', 'padding-left': '12px', 'padding-right': '12px'},
+              kids: [
+                _el(
+                  'col',
+                  {..._column, 'align-items': 'flex-start'},
+                  kids: [
+                    box('art', const {'width': '100%', 'aspect-ratio': '1 / 1'}),
+                  ],
+                ),
+              ],
+            ),
+          ],
+        ),
+      ]);
+      expect(code, contains('IntrinsicWidth('));
+      expect(code, contains('FlexLine('));
+    });
+
+    test('a picture of a stated width keeps the box that asks for its depth at that width', () {
+      // Without it the grid row asks at the width of its column, and is as
+      // deep as a picture that wide.
+      String card(Object cover) => _emit(width: 1280, [
+        _el(
+          'grid',
+          const {'display': 'grid', 'grid-template-columns': 'minmax(0, 1fr) minmax(0, 1fr)', 'column-gap': '12px'},
+          kids: [
+            _el(
+              'card',
+              {..._column, 'align-items': 'center'},
+              kids: [
+                _el('body', {..._column, 'align-items': 'flex-start'}, kids: [cover, _text('t', 'Riley Chen')]),
+              ],
+            ),
+            box('tall', const {'height': '120px'}),
+          ],
+        ),
+      ]);
+      final wrapped = contains(RegExp(r'(IntrinsicWidth|ShrinkWidth)\('));
+      expect(card(box('cover', const {'width': '240px', 'aspect-ratio': '16 / 9'})), wrapped);
+      expect(card(box('cover', const {'width': '240px', 'height': '135px'})), isNot(wrapped));
+    });
+
+    test('a bar as wide as the texts beside it keeps their width', () {
+      final code = _emit([
+        _el(
+          'row',
+          {..._row, 'column-gap': '8px', 'justify-content': 'space-between'},
+          kids: [
+            _el(
+              'col',
+              {..._column, 'align-items': 'flex-start'},
+              kids: [
+                _text('a', 'Riley Chen'),
+                box('b', const {'width': '100%', 'height': '4px'}),
+              ],
+            ),
+            _text('w', 'Pro'),
+          ],
+        ),
+      ]);
+      expect(code, contains(RegExp(r'(IntrinsicWidth|ShrinkWidth)\(')));
+    });
+
+    test('an auto side margin in a centred column keeps its AutoEdges', () {
+      final code = _emit([
+        _el(
+          'col',
+          {..._column, 'align-items': 'center'},
+          kids: [
+            _text('a', 'Riley'),
+            box('b', const {'width': '32px', 'height': '32px', 'margin-left': 'auto'}),
+          ],
+        ),
+      ]);
+      expect(code, contains('AutoEdges('));
+    });
+
+    test('the reference lowering counts its gaps as it did', () {
+      final page = Page.fromJson({
+        'viewport': {'width': 1280, 'height': 844},
+        'root': _el(
+          'body',
+          const {},
+          tag: 'body',
+          kids: [
+            _el(
+              'grid',
+              const {'display': 'grid', 'grid-template-columns': 'auto minmax(0, 1fr)', 'justify-items': 'start'},
+              kids: [
+                box('card', const {'width': 'min(100%, 320px)', 'aspect-ratio': '2 / 1'}, kids: [_text('t', 'Title')]),
+                _el(
+                  'side',
+                  {..._column, 'width': '100%'},
+                  kids: [
+                    _picture('pic', style: const {'width': 'min(100%, 320px)'}),
+                  ],
+                ),
+              ],
+            ),
+          ],
+        ),
+      }, id: 'w6');
+      final emitter = Emitter(page, Tokens(), options: _reference)..lower();
+      emitter.render();
+      expect(emitter.stats.gaps, {'width: min': 8});
+    });
+  });
 }

@@ -851,7 +851,8 @@ extension _Inline on Emitter {
         );
         final whole = !options.referenceOnly &&
             (kn.tag == 'svg' || kn.tag == 'img') &&
-            _isFullWidthShare(kn) &&
+            _fillsWidth(kn) &&
+            m.h == 0 &&
             _widthFromAbove(kn, forLayout: true);
         var child = _box(kn, Ctx(Parent.root, fillW: whole));
         final iw = _bb(kn, 'width', horizontal: true);

@@ -221,8 +221,8 @@ extension _Flex on Emitter {
         }
         if (!options.referenceOnly && !reverse && !inner.tightH && _stretchedToRow(n, kids)) {
           final why = _lineWhy[n];
-          if (_contentColumn(n, kids, gap, gapX: gapX, align: align, justify: justify, tightH: true)
-              case final column?) {
+          if (_contentColumn(n, kids, gap, gapX: gapX, align: align, justify: justify, tightH: true, measured: true)
+              case final column? when _answersItsDepth(column)) {
             if (n.id != null) _notePlainFlex(n.id!);
             return Call('IntrinsicHeight', named: {'child': column});
           }
@@ -1136,6 +1136,9 @@ extension _Flex on Emitter {
       _ => null,
     };
     if (wrapCross == null) return null;
+    final heightStated = [
+      for (final k in kids) k is Node && (_bb(k, 'height', horizontal: false)?.isFixed ?? false),
+    ];
     final children = <X>[];
     for (final k in kids) {
       if (k is Run) {
@@ -1145,8 +1148,18 @@ extension _Flex on Emitter {
       }
       final kn = k as Node;
       // An item of the line's whole width has a line to itself.
-      final whole = !options.referenceOnly && knownW && _isFullWidthShare(kn) && !kn.hasRepeat && kn.slotExpr == null;
+      final whole = !options.referenceOnly &&
+          knownW &&
+          _fillsWidth(kn) &&
+          _pxOf(kn, 'margin-left') == 0 &&
+          _pxOf(kn, 'margin-right') == 0 &&
+          (kn['max-width'] ?? 'none') == 'none' &&
+          !kn.hasRepeat &&
+          kn.slotExpr == null;
       if (_itemApart(kn, allowWholeWidth: whole) != null) return null;
+      if (whole && align == 'CrossAxisAlignment.stretch' && !_stretchUnseen(n, kids, heightStated, tightH: false)) {
+        return null;
+      }
       if ((_num(kn['flex-grow']) ?? 0) != 0) return null;
       final basis = parseLen(kn['flex-basis']);
       if (basis != null && !basis.isAuto) return null;
@@ -1425,10 +1438,16 @@ extension _Flex on Emitter {
         return rootFloor == null ? null : rootFloor - nInsetH;
       }();
       // Shares that with the gaps come to more than the line give up what is
-      // over by their sizes (css-flexbox-1 9.7), and keep their proportions.
-      final squeezedShares = totalShare >= 1.0 - 1e-4 &&
-          shareNodes.every(
-            (k) => (_num(k['flex-shrink']) ?? 1) == 1 && (_leastZero(k, row: true) || _inFlow(k).isEmpty),
+      // over by their inner sizes (css-flexbox-1 9.7), and keep their
+      // proportions where their padding and borders are in proportion too.
+      double frameOf(int i) => (_padding(shareNodes[i]) + _border(shareNodes[i])).h / shares[i];
+      final squeezedShares = okShares &&
+          totalShare >= 1.0 - 1e-4 &&
+          shareNodes.indexed.every(
+            (e) =>
+                (_num(e.$2['flex-shrink']) ?? 1) == 1 &&
+                (_leastZero(e.$2, row: true) || _inFlow(e.$2).isEmpty) &&
+                (frameOf(e.$1) - frameOf(0)).abs() < 0.01,
           );
       final gappedFits = gap > 0 &&
           totalShare <= 0.90 &&
@@ -1599,8 +1618,10 @@ extension _Flex on Emitter {
                   maxLimit: _ancestorRoomW(n.parent!, allowRootFloor: true, bandFloor: true) ?? 320.0,
                 ))) ||
         (!options.referenceOnly && _fitRigidSlotNodes.contains(n));
+    final squeezedAbove = !options.referenceOnly && !knownW && _squeezedAbove(n) && !_naturalFit(n, kids, gap);
     final inlineFlexNatural = !options.referenceOnly &&
         !knownW &&
+        !squeezedAbove &&
         !hasGrowKid &&
         !parentIsGrid &&
         !inTableCell &&
@@ -1621,7 +1642,9 @@ extension _Flex on Emitter {
     final naturalSlot = !options.referenceOnly &&
         !knownW &&
         _naturalSlotNodes.contains(n) &&
-        (n['max-width'] ?? 'none') == 'none';
+        (n['max-width'] ?? 'none') == 'none' &&
+        !_ratioAtContent(n, kids, row: true, stretch: false) &&
+        (kids.every((k) => _contentRigid(k, n, asItem: true)) || _naturalFit(n, kids, gap));
     final squeezed =
         !horizScroll &&
         !inlineFlexNatural &&
@@ -1667,7 +1690,19 @@ extension _Flex on Emitter {
         kn,
         allowAutoH: !options.referenceOnly && knownW,
         allowUniformZ: !options.referenceOnly && kids.length == 1,
-        allowNegLeft: options.referenceOnly || gapViewport || horizScroll || items.isEmpty ? 0 : gap,
+        // The gap before it is a `SizedBox` then, one more child for
+        // `space-between` and its like to part.
+        allowNegLeft: options.referenceOnly ||
+                gapViewport ||
+                horizScroll ||
+                items.isEmpty ||
+                !const {
+                  'MainAxisAlignment.start',
+                  'MainAxisAlignment.center',
+                  'MainAxisAlignment.end',
+                }.contains(justify)
+            ? 0
+            : gap,
         allowCrossNegRoomH: allowCrossNegSide != null ? rowRoomH : null,
         allowCrossNegSide: allowCrossNegSide,
       );
@@ -1711,6 +1746,7 @@ extension _Flex on Emitter {
           }
         }
       } else if (!knownW &&
+          !squeezedAbove &&
           !hasGrow &&
           !hasAutoH &&
           !inTableCell &&
@@ -1950,6 +1986,7 @@ extension _Flex on Emitter {
     if (hasAutoH && growing > 0) return no('an auto margin beside a growing item');
     // A FlexLine row never makes this cell narrower than its min-content.
     final heldToContent = !options.referenceOnly && !knownW && inner.parent == Parent.flexLine && _heldToMinContent(n);
+    final couldShrink = kinds.where((k) => k == _Along.shrinks).length;
     if (!options.referenceOnly && !horizScroll && !gapViewport && growing == 0) {
       _settleShrinking(
         n,
@@ -1970,15 +2007,30 @@ extension _Flex on Emitter {
       if (squeezed && (knownW || heldToContent) && !kinds.contains(_Along.shrinks)) {
         // `Flexible` in another band: in all, so that the bands merge.
         final keep = items.indexWhere((k) => _forceFlexLineIds.contains(_flexibleNote(n, items, k)));
-        if (keep != -1) kinds[keep] = _Along.shrinks;
+        if (keep != -1 && declared[keep] == _Along.shrinks) kinds[keep] = _Along.shrinks;
       }
     }
     var shrinking = kinds.where((k) => k == _Along.shrinks).length;
-    final autoSplit = hasAutoH && shrinking == 1 && !options.referenceOnly && _loneShrinker(n, items, kinds)
+    final autoSplit = hasAutoH &&
+            shrinking == 1 &&
+            !options.referenceOnly &&
+            drawnBack.isEmpty &&
+            !items.any((k) => k is Node && (k.hasRepeat || k.slotExpr != null)) &&
+            _loneShrinker(n, items, kinds)
         ? _autoSplit(items, align)
         : null;
     if (hasAutoH && shrinking > 0 && autoSplit == null) return no('an auto margin beside a shrinking item');
-    if (shrinking > 1 && !evenShrink) return no('items that share the shrinking by their sizes');
+    final sharesShrinking = shrinking > 1
+        ? !evenShrink || !items.indexed.every((e) => kinds[e.$1] == _Along.shrinks || _keepsWidth(e.$2, n))
+        : (drawnBack.isNotEmpty || (shrinking == 1 && (couldShrink > 1 || autoSplit != null))) &&
+              !(_loneShrinker(n, items, kinds) && (_minContentFits(n) || _naturalFit(n, items, gap)));
+    if (options.referenceOnly ? shrinking > 1 : sharesShrinking) {
+      return no('items that share the shrinking by their sizes');
+    }
+    final ratioAtContent = !options.referenceOnly && _ratioAtContent(n, kids, row: true, stretch: false);
+    if (ratioAtContent && (couldShrink > 1 || hasAutoH || drawnBack.isNotEmpty)) {
+      return no('a ratio in an item as wide as its content');
+    }
     // A shrinking item held to a short least width ([_leastWidth]) is a
     // Flexible only where what else is on the line leaves that width in
     // any line: items of a stated width, which with it and the gaps come to
@@ -2180,6 +2232,7 @@ extension _Flex on Emitter {
     // (§9.2), so promote that item to rigid when the row fits comfortably.
     if (!options.referenceOnly &&
         !knownW &&
+        !squeezedAbove &&
         inner.parent != Parent.flexLine &&
         (!parentSqueezes || parentFitsNatural) &&
         growing == 0 &&
@@ -2194,7 +2247,8 @@ extension _Flex on Emitter {
       final short = sk is Run ? sk.text.trim().length <= 20 : _shortRigid(sk as Node);
       final fitLimit = fitParentSlot ? (_ancestorRoomW(n, allowRootFloor: true, bandFloor: true) ?? 320.0) : 260.0;
       if ((!explicit || (fitParentSlot && !hasEllipsis)) &&
-          (short || (!gapViewport && _estimatedRigidFit(n, items, gap, maxLimit: fitLimit)))) {
+          ((short && (couldShrink == 1 || _naturalFit(n, items, gap))) ||
+              (!gapViewport && _estimatedRigidFit(n, items, gap, maxLimit: fitLimit)))) {
         kinds[si] = _Along.rigid;
         shrinking = 0;
       }
@@ -2217,6 +2271,7 @@ extension _Flex on Emitter {
           // and the row can overflow, CSS shrinks that sibling proportionally
           // whereas `Row` keeps it fixed — keep `FlexLine` for exact shrink.
           if (!parentFitsNatural && !_loneShrinker(n, items, kinds)) {
+            if (_contentFlexSlotNodes.contains(n)) return false;
             for (var i = 0; i < items.length; i++) {
               if (kinds[i] != _Along.rigid) continue;
               final ok = items[i];
@@ -2253,8 +2308,19 @@ extension _Flex on Emitter {
         !horizScroll &&
         !gapViewport &&
         !inTableCell &&
+        !_naturalSlotNodes.contains(n) &&
+        !ratioAtContent &&
+        !kids.whereType<Node>().any(_ratioLineIn) &&
+        !_depthMisread(n) &&
+        (items.length == 1 || !_baselineUsed(n)) &&
         _loneShrinker(n, items, kinds) &&
-        (heldToContent ||
+        ((heldToContent &&
+                items.indexed.every(
+                  (e) =>
+                      kinds[e.$1] != _Along.rigid ||
+                      _contentRigid(e.$2, n, asItem: true) ||
+                      (e.$2 is Node && _oneWidth(e.$2 as Node)),
+                )) ||
             (inner.parent != Parent.flexLine &&
                 (!parentSqueezes || _boundedFlexSlotNodes.contains(n)) &&
                 _minContentFits(n)));
@@ -2642,6 +2708,7 @@ extension _Flex on Emitter {
       if (isNaturalSlot) _naturalSlotNodes.add(kn);
       if (isExpandedSlot) _plainExpandedNodes.add(kn);
       if (isBoundedFlexSlot) _boundedFlexSlotNodes.add(kn);
+      if (isBoundedFlexSlot && !knownW) _contentFlexSlotNodes.add(kn);
       if (isFitRigidSlot) _fitRigidSlotNodes.add(kn);
       if (hoistHPad) _hoistedHorizPadNodes.add(kn);
       _plainRowNodes.add(n);
@@ -2653,6 +2720,7 @@ extension _Flex on Emitter {
         if (hoistHPad) _hoistedHorizPadNodes.remove(kn);
         if (isExpandedSlot) _plainExpandedNodes.remove(kn);
         if (isBoundedFlexSlot) _boundedFlexSlotNodes.remove(kn);
+        _contentFlexSlotNodes.remove(kn);
         if (isFitRigidSlot) _fitRigidSlotNodes.remove(kn);
         if (isNaturalSlot) _naturalSlotNodes.remove(kn);
       }
@@ -2680,7 +2748,17 @@ extension _Flex on Emitter {
         }
       }
       final w = _bb(kn, 'width', horizontal: true);
-      if (kinds[i] != _Along.grows && kn.slotExpr == null && !(w != null && w.isFixed) && !_contentWide(child)) {
+      if (kinds[i] != _Along.grows &&
+          kn.slotExpr == null &&
+          !(w != null && w.isFixed) &&
+          (!_contentWide(child) ||
+              (isNaturalSlot && _partsWidth(child)) ||
+              // A rigid item takes its whole width, also at its least.
+              (!options.referenceOnly &&
+                  kinds[i] == _Along.rigid &&
+                  _columnFlex(kn) &&
+                  !_contentRigid(kn, n, asItem: true) &&
+                  _needsTrueMinIntrinsicWidth(n)))) {
         final useShrink =
             !options.referenceOnly && kinds[i] == _Along.shrinks && !_unbreakable(kn) && _needsTrueMinIntrinsicWidth(n);
         child = Emitter._wrapInsideSticky(
@@ -2738,6 +2816,12 @@ extension _Flex on Emitter {
       }
     }
     if (autoSplit != null) _expandAutoSide(n, items, kinds, children, autoSplit, align: rowAlign, gap: gap, gapX: gapX);
+    if (!options.referenceOnly &&
+        rowStretch &&
+        !hasOwnSizedH &&
+        children.any((c) => Emitter._containsCallNamed(c, 'LayoutBuilder'))) {
+      return no('an item built by its constraints, whose depth IntrinsicHeight cannot ask');
+    }
     stats.plainFlex++;
     X row = Call(
       'Row',
@@ -3268,6 +3352,7 @@ extension _Flex on Emitter {
     if (w != null && w.isPx) return !asItem || _pictureTags.contains(kn.tag);
     if (w != null && !w.isAuto) return false;
     if (kn.tag == 'svg') return _svgAttrSize(kn, attrsOnly: true).$1 != null;
+    if (_statedRatio(kn) != null) return false;
     if (_pictureTags.contains(kn.tag) || _formTags.contains(kn.tag) || _embedTags.contains(kn.tag)) return false;
     final least = parseLen(kn['min-width']), most = parseLen(kn['max-width']);
     if ((least != null && !least.isAuto) || (most != null && most.keyword != 'none') || _isScrollContainer(kn)) {
@@ -3333,13 +3418,11 @@ extension _Flex on Emitter {
     final w = _bb(n, 'width', horizontal: true);
     if (w != null && w.isPx) return w.px - frame;
     double? room;
-    if (w == null || w.isAuto || _isFullWidthShare(n)) {
+    if (w == null || w.isAuto || _fillsWidth(n)) {
       room = _ancestorRoomW(n, allowRootFloor: true, bandFloor: true);
       if (room == null) {
         room = _naturalRoomBeside(n, depth);
-      } else if (page.bands.length <= 1) {
-        room = math.min(room, 320);
-      } else if (page.bands.lastIndexWhere((b) => b <= page.width) <= 0) {
+      } else if (page.bands.length <= 1 || page.bands.lastIndexWhere((b) => b <= page.width) <= 0) {
         // The lowest band is reckoned at 375px, and a phone may be 320 wide.
         room -= 55;
       }
@@ -3398,7 +3481,7 @@ extension _Flex on Emitter {
       if (k is Node && (_num(k['flex-grow']) ?? 0) > 0 && (_num(n['flex-grow']) ?? 0) > 0) return null;
       final natural = k is Run
           ? _measureEstTextLine(k.text.trim(), p.text ?? _inheritedText(p), node: p, ahemSafe: false)
-          : _estNaturalNodeW(k as Node, ahemSafe: false);
+          : _naturalItemW(k as Node);
       if (natural == null) return null;
       room -= natural + _gap(p['column-gap']);
       if (k is Node) room -= _pxOf(k, 'margin-left') + _pxOf(k, 'margin-right');
@@ -3406,10 +3489,63 @@ extension _Flex on Emitter {
     return room;
   }
 
+  /// Whether an item of [n] as wide as its content holds a ratio box of no
+  /// stated size, which asks for no width (css-sizing-4 5.2.1): Flutter's
+  /// `AspectRatio` asks for its height's worth, and an `IntrinsicWidth` gives
+  /// it that.
+  bool _ratioAtContent(Node n, List<Kid> kids, {required bool row, required bool stretch}) {
+    bool contentSized(Node k) {
+      if (!(_bb(k, 'width', horizontal: true)?.isAuto ?? true)) return false;
+      if (row) return (_num(k['flex-grow']) ?? 0) == 0;
+      final self = _Flex._bare(k['align-self']);
+      return const {null, 'auto'}.contains(self) ? !stretch : !const {'stretch', 'normal'}.contains(self);
+    }
+
+    return kids.whereType<Node>().any((k) => contentSized(k) && _holdsRatio(k));
+  }
+
+  /// Whether [k] is or has a ratio box of no stated size.
+  bool _holdsRatio(Node k, [int depth = 0]) {
+    bool stated(String prop) => _bb(k, prop, horizontal: prop == 'width')?.isPx ?? false;
+    if (depth > 8 || stated('width')) return false;
+    if (_statedRatio(k) != null) return !stated('height');
+    return _inFlow(k).whereType<Node>().any((c) => _holdsRatio(c, depth + 1));
+  }
+
+  /// Whether a flex line in [n] has such an item ([_ratioAtContent]).
+  bool _ratioLineIn(Node n, [int depth = 0]) {
+    final kids = _inFlow(n);
+    if (depth > 8 || kids.isEmpty) return false;
+    return (_isFlexBox(n) && !_columnFlex(n) && kids.whereType<Node>().any(_holdsRatio)) ||
+        kids.whereType<Node>().any((k) => _ratioLineIn(k, depth + 1));
+  }
+
+  /// The width of [k]'s border box on a flex line with room for it
+  /// (css-flexbox-1 9.2): its content's, or its basis, and no less than its
+  /// least; null where that is not known.
+  double? _naturalItemW(Node k) {
+    var w = _estNaturalNodeW(k, ahemSafe: false);
+    if (_statedRatio(k) case final ratio? when !(_bb(k, 'width', horizontal: true)?.isPx ?? false)) {
+      final high = _bb(k, 'height', horizontal: false);
+      w = high != null && high.isPx ? high.px * ratio : null;
+    }
+    for (final p in const ['flex-basis', 'min-width']) {
+      final l = _bb(k, p, horizontal: true);
+      if (w == null || l == null || l.isAuto) continue;
+      w = l.isPx ? math.max(w, l.px) : (l.isZero ? w : null);
+    }
+    return w;
+  }
+
   /// Whether [items] take no more than their natural widths leave in [n]
   /// ([_naturalRoom]), reckoned from the font's own advances with a margin.
   bool _naturalFit(Node n, List<Kid> items, double gap, {double spare = 4, double scale = 1}) {
-    final room = _naturalRoom(n);
+    var room = _naturalRoom(n);
+    for (final k in items.whereType<Node>()) {
+      final own = _estNaturalNodeW(k, ahemSafe: false), held = _naturalItemW(k);
+      if (room == null || own == null || held == null) return false;
+      room -= held - own;
+    }
     return room != null && _estimatedRigidFit(n, items, gap, room: room / scale - spare, ahemSafe: false);
   }
 
@@ -3502,27 +3638,69 @@ extension _Flex on Emitter {
   }
 
   /// Whether the one item of [items] that shrinks gives up all the width the
-  /// line is short of: no other has a stated width that would give up its
-  /// share (css-flexbox-1 9.7), or the line is never short of any.
+  /// line is short of: every other has no narrower width to go to, or the line
+  /// is never short of any (css-flexbox-1 9.7).
   bool _loneShrinker(Node n, List<Kid> items, List<_Along> kinds) {
-    for (final (i, k) in items.indexed) {
-      if (k is! Node || (_num(k['flex-shrink']) ?? 1) == 0) continue;
-      final stated = _bb(k, 'width', horizontal: true);
-      final w = stated == null && k.tag == 'svg' ? _svgSize(k).$1 : (stated?.isPx ?? false ? stated!.px : 0);
-      if (w <= 12) continue;
-      if (kinds[i] == _Along.rigid && !_pictureTags.contains(k.tag) && (_contentLeastWidth(k) ?? 0) >= w - 0.5) {
-        continue;
-      }
-      if (!_naturalFit(n, items, _gap(n['column-gap']))) return false;
+    double stated(Kid k) {
+      final w = k is Node ? _bb(k, 'width', horizontal: true) : null;
+      return w?.isPx ?? false ? w!.px : 0;
     }
-    return true;
+
+    return items.indexed.every((e) => kinds[e.$1] == _Along.shrinks ? stated(e.$2) == 0 : _keepsWidth(e.$2, n)) ||
+        _naturalFit(n, items, _gap(n['column-gap']));
+  }
+
+  /// Whether a line further up may hand what [n] stands in, a box as wide as
+  /// its content, less than that (css-flexbox-1 9.7).
+  bool _squeezedAbove(Node n) {
+    for (var c = n.parent; c != null; c = c.parent) {
+      final p = c.parent;
+      if (p == null || _isAbs(c) || !(_bb(c, 'width', horizontal: true)?.isAuto ?? true)) return false;
+      if (_display(p).contains('grid')) return false;
+      if (_isFlexBox(p) && !_columnFlex(p)) {
+        return (p['flex-wrap'] ?? 'nowrap') == 'nowrap' &&
+            (_num(c['flex-shrink']) ?? 1) != 0 &&
+            (_num(c['flex-grow']) ?? 0) == 0;
+      }
+    }
+    return false;
+  }
+
+  /// Whether [k] gives up none of its width where [line] is short of room.
+  bool _keepsWidth(Kid k, Node line) {
+    if (k is! Node) return _contentRigid(k, line, asItem: true);
+    if ((_num(k['flex-shrink']) ?? 1) == 0) return true;
+    if (_pictureTags.contains(k.tag)) return false;
+    final w = _bb(k, 'width', horizontal: true);
+    return w != null && w.isPx && w.px > 0
+        ? (_contentLeastWidth(k) ?? 0) >= w.px - 0.5
+        : _contentRigid(k, line, asItem: true);
   }
 
   /// Whether [n]'s longest word, beside what does not shrink, fits the
   /// narrowest room round it.
   bool _minContentFits(Node n) {
-    final least = _leastWidth(n), room = _naturalRoom(n);
-    return least != null && room != null && least <= room + (_padding(n) + _border(n)).h - 4;
+    var least = _leastWidth(n, measured: true, inside: true);
+    final room = _naturalRoom(n);
+    if (least == null || room == null || _leastHidden(n)) return false;
+    if (_isFlexBox(n) && !_columnFlex(n)) {
+      // An item cut at its edge gives up all but its padding.
+      for (final k in _inFlow(n).whereType<Node>()) {
+        if ((_num(k['flex-shrink']) ?? 1) == 0 || !_leastZero(k, row: true)) continue;
+        least = least! - math.max(0, (_leastWidth(k, measured: true) ?? 0) - (_padding(k) + _border(k)).h);
+      }
+    }
+    return least! * 1.05 <= room + (_padding(n) + _border(n)).h - 4;
+  }
+
+  /// Whether [_leastWidth] of [n] leaves out an item of a column in it that
+  /// may be cut to nothing on a line, and still holds the column open.
+  bool _leastHidden(Node n, [int depth = 0]) {
+    final line = _isFlexBox(n) && !_columnFlex(n);
+    return depth < 8 &&
+        _inFlow(n).whereType<Node>().any(
+          (k) => (!line && _leastZero(k, row: true) && _inFlow(k).isNotEmpty) || _leastHidden(k, depth + 1),
+        );
   }
 
   /// What stands for "[k], of the [items] of [n], is `Flexible`" where the
@@ -3603,6 +3781,11 @@ extension _Flex on Emitter {
   bool _stretchUnseen(Node n, List<Kid> items, List<bool> stated, {required bool tightH}) {
     final high = _bb(n, 'height', horizontal: false);
     if (high != null && !high.isAuto) return false;
+    final nodes = items.whereType<Node>();
+    if (_ratioAtContent(n, items, row: true, stretch: false) || nodes.any(_ratioLineIn)) return false;
+    // A column with room to give out does so in the depth of the line.
+    bool parts(Node k) => (_num(k['flex-grow']) ?? 0) > 0 || k['margin-top'] == 'auto' || k['margin-bottom'] == 'auto';
+    if (nodes.any((k) => _columnFlex(k) && _inFlow(k).whereType<Node>().any(parts))) return false;
     if (items.length == 1) {
       return !tightH &&
           (parseLen(n['min-height'])?.isAuto ?? true) &&
@@ -3640,6 +3823,38 @@ extension _Flex on Emitter {
     }
     if (grows > 1 || (grows == 0 && !autos)) return false;
     return !_Grid._hasStickyOrScroll(n) && !_hasNarrowConstrainedText(n);
+  }
+
+  /// Whether [column] answers an `IntrinsicHeight` with the depth it is laid
+  /// out at: it builds nothing by its constraints, which cannot answer, and has
+  /// no box of a stated width, which asks its child at the width it is asked
+  /// at itself, over a child as deep as its width makes it.
+  static bool _answersItsDepth(X column) {
+    var ok = true;
+    final seen = <(X, bool)>{};
+    void walk(X x, bool narrowed) {
+      if (!ok || !seen.add((x, narrowed))) return;
+      if (x is Ref) return walk(x.body, narrowed);
+      var inside = narrowed;
+      if (x is Call) {
+        final width = x.named['width']?.render(true), most = x.named['constraints']?.render(true);
+        const byWidth = {'AspectRatio', 'RatioBox', 'Text', 'Text.rich', 'InlineFlow', 'Wrap'};
+        if (x.name == 'LayoutBuilder' || (narrowed && byWidth.contains(x.name))) {
+          ok = false;
+          return;
+        }
+        if (const {'SizedBox', 'Container', 'ConstrainedBox'}.contains(x.name)) {
+          inside = x.named['height'] == null &&
+              (narrowed ||
+                  (width != null && !width.contains('double.infinity')) ||
+                  (most != null && (most.contains('maxWidth') || most.contains('tightFor'))));
+        }
+      }
+      x.visitChildren((c) => walk(c, inside));
+    }
+
+    walk(column, false);
+    return ok;
   }
 
   /// Whether [k] holds runs of text alone, in a box that draws nothing and
@@ -4240,14 +4455,27 @@ extension _Flex on Emitter {
     return walk(root, true);
   }
 
+  /// The advance of [s] set in [t] on one line, about, from its words'.
+  double _lineAdvance(String s, Map<String, String> t, Node n) {
+    final words = s.split(RegExp(r'\s+'));
+    final space = (px(t['font-size']) ?? 14) * 0.3;
+    return words.fold(
+      space * (words.length - 1),
+      (sum, w) => sum + _longestWord(w, t, ignoreBreakAnywhere: true, node: n),
+    );
+  }
+
   /// [n]'s least content width (css-sizing-3 5.1), from its declarations:
   /// its widest word, a box of a stated width or a picture of a stated size
   /// (a flex row's items side by side, other boxes' one over another), in
   /// its padding, borders and its children's margins; null where text does
   /// not wrap or a box is sized by what is round it.
-  double? _leastWidth(Node n) {
+  ///
+  /// [measured]: text that does not wrap counts by its glyphs' advances.
+  /// [inside]: what is in [n], whatever width it states.
+  double? _leastWidth(Node n, {bool measured = false, bool inside = false}) {
     if (_display(n) == 'none' || _isAbs(n)) return 0;
-    final w = _bb(n, 'width', horizontal: true);
+    final w = inside ? null : _bb(n, 'width', horizontal: true);
     if (w != null && w.isPx) return w.px;
     if (!options.referenceOnly && _compressible(n)) return (_padding(n) + _border(n)).h;
     if (n.tag == 'svg') return _svgAttrSize(n, attrsOnly: true).$1 ?? (options.referenceOnly ? null : _svgSize(n).$1);
@@ -4269,6 +4497,7 @@ extension _Flex on Emitter {
     if (nowrap && (options.referenceOnly || !side)) {
       if (options.referenceOnly) return null;
       final txt = Emitter._textOf(n).trim();
+      if (measured && n.elementKids.isEmpty) return _lineAdvance(txt, t, n) + (_padding(n) + _border(n)).h;
       if (n.elementKids.isEmpty && txt.length <= 20) {
         final fs = px(t['font-size']) ?? 14;
         return txt.length * fs * 0.65 + (_padding(n) + _border(n)).h;
@@ -4281,12 +4510,14 @@ extension _Flex on Emitter {
       double? kw;
       if (k is Run) {
         if (k.text.trim().isEmpty) continue;
-        kw = nowrap
+        kw = nowrap && measured
+            ? _lineAdvance(k.text.trim(), t, n)
+            : nowrap
             ? k.text.trim().length * (px(t['font-size']) ?? 14) * 0.65
             : _longestWord(k.text, t, node: n);
       } else {
         final kn = k as Node;
-        final l = _leastWidth(kn);
+        final l = _leastWidth(kn, measured: measured);
         if (l == null) return null;
         kw = l + _pxOf(kn, 'margin-left') + _pxOf(kn, 'margin-right');
       }
@@ -4555,7 +4786,7 @@ extension _Flex on Emitter {
       // breaks sizing because Flutter's `RenderConstrainedBox.computeMaxIntrinsicHeight`
       // forwards `double.infinity` width without clamping to `W`, causing
       // `AspectRatio` to collapse to its child's natural SVG viewBox height.
-      Call c when c.name == 'AspectRatio' => boundedW,
+      Call c when c.name == 'AspectRatio' || (!options.referenceOnly && c.name == 'RatioBox') => boundedW,
       Call c when c.name == 'SizedBox' =>
         c.named['height'] != null || walk(c.named['child'], boundedW: boundedW || isFiniteWidth(c.named['width'])),
       Call c when !options.referenceOnly && c.name == 'Container' =>
@@ -4615,6 +4846,12 @@ extension _Flex on Emitter {
   bool _contentWide(X kid) => switch (kid) {
     Ref r => _contentWide(r.body),
     Call c when c.name == 'IntrinsicWidth' || c.name == 'ShrinkWidth' => true,
+    // As wide as it can be is as wide as the room.
+    Call c
+        when !options.referenceOnly &&
+            const {'SizedBox', 'Container'}.contains(c.name) &&
+            (c.named['width']?.render(true).contains('double.infinity') ?? false) =>
+      false,
     Call c when c.name == 'SizedBox' =>
       c.named['width'] != null || (!options.referenceOnly && c.named['child'] != null && _contentWide(c.named['child']!)),
     Call c when c.name == 'Container' =>
@@ -4636,7 +4873,8 @@ extension _Flex on Emitter {
             c.name == 'Column' &&
             c.named['crossAxisAlignment']?.render(true) == 'CrossAxisAlignment.start' &&
             c.named['children'] is ListX =>
-      (c.named['children'] as ListX).items.every(_contentWide),
+      // An `IntrinsicWidth` also asks for its depth at the width it takes.
+      (c.named['children'] as ListX).items.every(_contentWide) && _answersItsDepth(c),
     Call c when !options.referenceOnly && c.name == 'Stack' && c.named['children'] is ListX =>
       () {
         final nonPos = [
@@ -4648,6 +4886,34 @@ extension _Flex on Emitter {
     Call c when _widthThrough.contains(c.name) => c.named['child'] != null && _contentWide(c.named['child']!),
     _ => false,
   };
+
+  /// Whether [x] has a `Row` that parts the width it is handed, and so cannot
+  /// stand where that has no end, with nothing round it that gives it one.
+  bool _partsWidth(X x) {
+    if (x is Ref) return _partsWidth(x.body);
+    if (x is Call) {
+      if (const {'Flexible', 'Expanded', 'Spacer'}.contains(x.name)) return true;
+      final width = x.named['width']?.render(true);
+      if (const {'IntrinsicWidth', 'ShrinkWidth', 'FlexLine', 'Tracks', 'TableBox', 'InlineFlow', 'Positioned'}
+              .contains(x.name) ||
+          (width != null && !width.contains('double.infinity'))) {
+        return false;
+      }
+      if (x.name == 'Column') {
+        // What parts a column's height is one of its own children.
+        var found = false;
+        (x.named['children'] ?? const Lit('')).visitChildren((c) {
+          final own = c is Ref ? c.body : c;
+          final flexes = own is Call && const {'Flexible', 'Expanded', 'Spacer'}.contains(own.name);
+          found = found || (flexes ? own.named['child'] != null && _partsWidth(own.named['child']!) : _partsWidth(c));
+        });
+        return found;
+      }
+    }
+    var found = false;
+    x.visitChildren((c) => found = found || _partsWidth(c));
+    return found;
+  }
 
   /// Whether [kid] is as wide as the room it is offered: a ratio, under
   /// wrappers that pass the width through.
@@ -4716,6 +4982,13 @@ extension _Flex on Emitter {
                 c['align-items'] != 'baseline') {
               final first = _inFlow(c).whereType<Node>().firstOrNull;
               if (first != null && (first.tag == 'svg' || first.tag == 'img')) return true;
+              // So does one starting with a box that holds no text, a dot,
+              // where its line is an `InlineFlow`.
+              if (first != null &&
+                  Emitter._textOf(first).trim().isEmpty &&
+                  !_coversStrut(c, p.text ?? _inheritedText(p))) {
+                return true;
+              }
             }
             final pStrut = _lineHeightPx(p.text ?? _inheritedText(p));
             final cOwn = (_padding(c) + _border(c)).v + _lineHeightPx(c.text ?? _inheritedText(c));
@@ -4731,6 +5004,20 @@ extension _Flex on Emitter {
       if (!identical(inFlow.firstOrNull, c)) return false;
       c = p;
     }
+  }
+
+  /// Whether a box round [n] of a stated width stands where its depth is
+  /// asked for at a greater one (a `ConstrainedBox` passes the question on as
+  /// it is), so that it may be given less depth than its text takes.
+  bool _depthMisread(Node n) {
+    for (var c = n.parent; c != null; c = c.parent) {
+      if (_isAbs(c) || (_bb(c, 'height', horizontal: false)?.isPx ?? false)) return false;
+      final most = _bb(c, 'max-width', horizontal: true);
+      if ((_bb(c, 'width', horizontal: true)?.isPx ?? false) || (most?.isPx ?? false)) {
+        return _hasIntrinsicMeasuringAncestor(c);
+      }
+    }
+    return false;
   }
 
   /// Whether any ancestor of [n] may query intrinsic width or height (where
