@@ -2,7 +2,7 @@
 // (sysfonts.json name), not the family CSS matches by. Probed in Chrome 156 through the resolver and over every system
 // face Chrome loads (scripts/family-probe.ts).
 import { test, expect } from "bun:test";
-import { mkdtempSync, rmSync, writeFileSync } from "node:fs";
+import { existsSync, mkdtempSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { readPage } from "../src/build.ts";
@@ -36,7 +36,7 @@ test("CSS matches a face's legacy family name too", () => {
   }
 });
 
-test("the name rule: the Macintosh English record of name ID 1, after a +", () => {
+test.skipIf(!existsSync("/System/Library/Fonts/MuktaMahee.ttc"))("the name rule: the Macintosh English record of name ID 1, after a +", () => {
   expect(familyNameOf("/System/Library/Fonts/MuktaMahee.ttc", 0)).toBe("MuktaMahee Regular");
   expect(familyNameOf("/System/Library/Fonts/Helvetica.ttc", 0)).toBe("Helvetica");
 });

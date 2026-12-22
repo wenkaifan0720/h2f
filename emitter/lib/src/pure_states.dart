@@ -1055,11 +1055,7 @@ extension _PureStates on Emitter {
                 if (!identical(nv, e.value)) changed = true;
                 named[e.key] = nv;
               }
-              return changed
-                  ? (Call(c.name, pos: pos, named: named, ctorConst: c.ctorConst, hostCall: c.hostCall)
-                      ..why = c.why
-                      ..sourceNode = c.sourceNode)
-                  : c;
+              return changed ? c.rebuild(pos: pos, named: named) : c;
             case MapX m:
               var changed = false;
               final items = [
@@ -1424,11 +1420,7 @@ extension _PureStates on Emitter {
                   if (!identical(nv, e.value)) changed = true;
                   named[e.key] = nv;
                 }
-                final res = changed
-                    ? (Call(c.name, pos: pos, named: named, ctorConst: c.ctorConst)
-                        ..why = c.why
-                        ..sourceNode = c.sourceNode)
-                    : c;
+                final res = changed ? c.rebuild(pos: pos, named: named) : c;
                 return memo[c] = res;
               case MapX m:
                 var changed = false;
@@ -2565,15 +2557,11 @@ extension _PureStates on Emitter {
                       }
                       return r;
                     }(),
-                    Call cc => Call(
-                      cc.name,
+                    Call cc => cc.rebuild(
                       pos: [for (final p in cc.pos) swapFx(p)],
                       named: {for (final e in cc.named.entries) e.key: swapFx(e.value)},
-                      ctorConst: cc.ctorConst,
-                    )..why = cc.why,
-                    MapX m => MapX(m.keys, [for (final i in m.items) swapFx(i)]),
-                    TypedListX l => TypedListX(l.elementType, [for (final i in l.items) swapFx(i)]),
-                    ListX l => ListX([for (final i in l.items) swapFx(i)]),
+                    ),
+                    ListX l => l.rebuild([for (final i in l.items) swapFx(i)]),
                     Named nm => Named(nm.name, swapFx(nm.inner)),
                     Fn fn => Fn(fn.params, swapFx(fn.body)),
                     Then t => Then(swapFx(t.target), t.suffix),
@@ -4003,13 +3991,141 @@ extension _PureStates on Emitter {
       return (stmt: '', popoverGroupExpr: null, closeStmt: null);
     }
 
-    // Wrap a widget expression in `ListenableBuilder` for a set of notifier expressions.
+    // Single-child Flutter wrappers safe for `ListenableBuilder.child` hoisting
+    // so invariant subtrees are never rebuilt on every notifier tick.
+    const nullableChildWrappers = {
+      'Container',
+      'AnimatedContainer',
+      'DecoratedBox',
+      'ColoredBox',
+      'Padding',
+      'AnimatedPadding',
+      'Opacity',
+      'AnimatedOpacity',
+      'Transform',
+      'Transform.scale',
+      'Transform.rotate',
+      'Transform.translate',
+      'AnimatedScale',
+      'AnimatedRotation',
+      'SizedBox',
+      'ConstrainedBox',
+      'ClipRRect',
+      'ClipRect',
+      'ClipOval',
+      'ClipPath',
+      'Align',
+      'Center',
+      'FractionalTranslation',
+      'ColorFiltered',
+      'MouseRegion',
+      'GestureDetector',
+      'SnappedBackground',
+      'IgnorePointer',
+      'Semantics',
+      'ExcludeSemantics',
+      'IntrinsicWidth',
+      'IntrinsicHeight',
+      'FittedBox',
+      'OverflowBox',
+      'FractionallySizedBox',
+    };
+    const nonNullChildWrappers = {
+      'DefaultTextStyle',
+      'AnimatedDefaultTextStyle',
+      'Directionality',
+    };
+
+    bool exprMentionsAny(X root, List<RegExp> patterns) {
+      var hit = false;
+      final seen = Set<X>.identity();
+      bool checkStr(String s) => patterns.any((rx) => rx.hasMatch(s));
+      void scan(X node) {
+        if (hit || !seen.add(node)) return;
+        switch (node) {
+          case Lit l:
+            if (checkStr(l.code)) {
+              hit = true;
+              return;
+            }
+          case Param p:
+            if (checkStr(p.name)) {
+              hit = true;
+              return;
+            }
+          case Cond c:
+            if (checkStr(c.test)) {
+              hit = true;
+              return;
+            }
+          case Then t:
+            if (checkStr(t.suffix)) {
+              hit = true;
+              return;
+            }
+          case Call c:
+            if (checkStr(c.name)) {
+              hit = true;
+              return;
+            }
+          default:
+        }
+        node.visitChildren(scan);
+      }
+
+      scan(root);
+      return hit;
+    }
+
+    bool isHoistableChild(X childExpr) {
+      if (childExpr is Ref) return true;
+      if (childExpr is! Call || childExpr is Sel) return false;
+      if (childExpr.name == 'SizedBox.shrink' || childExpr.name == 'SizedBox.expand') return false;
+      if (childExpr.name == 'SizedBox' && !childExpr.named.containsKey('child')) return false;
+      return true;
+    }
+
+    // Wrap a widget expression in `ListenableBuilder` for a set of notifier expressions,
+    // hoisting an invariant `child:` subtree into `ListenableBuilder.child` when safe.
     X wrapListenable(X widget, Set<String> notifiers) {
       if (notifiers.isEmpty) return widget;
       final sorted = notifiers.toList()..sort();
       final listenable = sorted.length == 1
           ? Lit(sorted.single, k: false)
           : Call('Listenable.merge', pos: [ListX([for (final n in sorted) Lit(n, k: false)])], ctorConst: false);
+      if (widget is Call &&
+          widget is! Sel &&
+          (nullableChildWrappers.contains(widget.name) || nonNullChildWrappers.contains(widget.name))) {
+        final childExpr = widget.named['child'];
+        if (childExpr != null && isHoistableChild(childExpr)) {
+          final notifPatterns = <RegExp>[
+            for (final n in sorted) ...[
+              RegExp(RegExp.escape(n)),
+              if (n.contains('.')) RegExp('\\b${RegExp.escape(n.split('.').last)}\\b'),
+            ],
+          ];
+          final childParamRx = [RegExp(r'\bchild\b')];
+          final otherArgsMentionChild =
+              widget.pos.any((p) => exprMentionsAny(p, childParamRx)) ||
+              widget.named.entries.any((e) => e.key != 'child' && exprMentionsAny(e.value, childParamRx));
+          if (!otherArgsMentionChild && !exprMentionsAny(childExpr, notifPatterns)) {
+            final nonNull = nonNullChildWrappers.contains(widget.name);
+            final innerWidget = widget.rebuild(
+              named: {...widget.named, 'child': Lit(nonNull ? 'child!' : 'child', k: false)},
+              ctorConst: false,
+            );
+            return Call(
+              'ListenableBuilder',
+              named: {
+                'listenable': listenable,
+                'child': childExpr,
+                'builder': Fn('context, child', innerWidget),
+              },
+              ctorConst: false,
+            );
+          }
+        }
+      }
       return Call(
         'ListenableBuilder',
         named: {
@@ -7399,12 +7515,8 @@ extension _PureStates on Emitter {
               if (t != null && !t.isInstant) out = _upgradeToImplicitAnimated(out, t);
             }
             return out;
-          case MapX m:
-            return MapX(m.keys, [for (final i in m.items) rewrite(i)]);
-          case TypedListX l:
-            return TypedListX(l.elementType, [for (final i in l.items) rewrite(i)]);
           case ListX l:
-            return ListX([for (final i in l.items) rewrite(i)]);
+            return l.rebuild([for (final i in l.items) rewrite(i)]);
           case Named nm:
             return Named(nm.name, rewrite(nm.inner));
           case Fn f:
@@ -7474,9 +7586,7 @@ extension _PureStates on Emitter {
           pos: [for (final p in c.pos) rewriteRootStateToScope(p)],
           named: {for (final e in c.named.entries) e.key: rewriteRootStateToScope(e.value)},
         ),
-        MapX m => MapX(m.keys, [for (final i in m.items) rewriteRootStateToScope(i)]),
-        TypedListX l => TypedListX(l.elementType, [for (final i in l.items) rewriteRootStateToScope(i)]),
-        ListX l => ListX([for (final i in l.items) rewriteRootStateToScope(i)], flexOrder: l.flexOrder),
+        ListX l => l.rebuild([for (final i in l.items) rewriteRootStateToScope(i)]),
         Named nm => Named(nm.name, rewriteRootStateToScope(nm.inner)),
         Fn f => Fn(f.params, rewriteRootStateToScope(f.body)),
         Then t => Then(rewriteRootStateToScope(t.target), t.suffix),
@@ -7744,12 +7854,8 @@ extension _PureStates on Emitter {
               },
               ctorConst: c.ctorConst,
             )..why = c.why;
-          case MapX m:
-            return MapX(m.keys, [for (final i in m.items) replaceKf(i)]);
-          case TypedListX l:
-            return TypedListX(l.elementType, [for (final i in l.items) replaceKf(i)]);
           case ListX l:
-            return ListX([for (final i in l.items) replaceKf(i)]);
+            return l.rebuild([for (final i in l.items) replaceKf(i)]);
           case Named nm:
             return Named(nm.name, replaceKf(nm.inner));
           case Fn f:
@@ -7950,7 +8056,7 @@ extension _PureStates on Emitter {
                 for (final e in c.named.entries)
                   e.key: (e.key == 'child' || e.key == 'children') ? lowerOtherKfs(e.value) : e.value,
               };
-              final loweredChild = Call(c.name, pos: c.pos, named: nextNamed, ctorConst: c.ctorConst)..why = c.why;
+              final loweredChild = c.rebuild(named: nextNamed);
               return lowerWidgetWithKeyframes(
                 loweredChild,
                 directKey,
@@ -7962,25 +8068,17 @@ extension _PureStates on Emitter {
               );
             }
           }
-          return Call(
-            c.name,
+          return c.rebuild(
             pos: [for (final p in c.pos) rec(p)],
             named: {for (final e in c.named.entries) e.key: rec(e.value)},
-            ctorConst: c.ctorConst,
-          )..why = c.why;
+          );
         case Call c:
-          return Call(
-            c.name,
+          return c.rebuild(
             pos: [for (final p in c.pos) rec(p)],
             named: {for (final e in c.named.entries) e.key: rec(e.value)},
-            ctorConst: c.ctorConst,
-          )..why = c.why;
-        case MapX m:
-          return MapX(m.keys, [for (final i in m.items) rec(i)]);
-        case TypedListX l:
-          return TypedListX(l.elementType, [for (final i in l.items) rec(i)]);
+          );
         case ListX l:
-          return ListX([for (final i in l.items) rec(i)]);
+          return l.rebuild([for (final i in l.items) rec(i)]);
         case Named nm:
           return Named(nm.name, rec(nm.inner));
         case Fn f:
@@ -8078,9 +8176,7 @@ extension _PureStates on Emitter {
         pos: [for (final p in c.pos) resolveKfColors(p)],
         named: {for (final e in c.named.entries) e.key: resolveKfColors(e.value)},
       ),
-      MapX m => MapX(m.keys, [for (final i in m.items) resolveKfColors(i)]),
-      TypedListX l => TypedListX(l.elementType, [for (final i in l.items) resolveKfColors(i)]),
-      ListX l => ListX([for (final i in l.items) resolveKfColors(i)], flexOrder: l.flexOrder),
+      ListX l => l.rebuild([for (final i in l.items) resolveKfColors(i)]),
       Named nm => Named(nm.name, resolveKfColors(nm.inner)),
       Then t => Then(resolveKfColors(t.target), t.suffix),
       Pick p => Pick([for (final (bp, v) in p.runs) (bp, resolveKfColors(v))], p.tokens),

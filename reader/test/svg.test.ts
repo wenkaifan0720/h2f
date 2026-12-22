@@ -1,5 +1,5 @@
 import { expect, test } from "bun:test";
-import { mkdtempSync, rmSync, writeFileSync } from "node:fs";
+import { existsSync, mkdtempSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { readHtml, readPage } from "../src/build.ts";
@@ -62,7 +62,7 @@ test("(v2.5) author CSS the markup alone would lose is written as attributes: op
   }
 });
 
-test("SVG text keeps its glyphs and registers the inherited, tspan and fallback faces", () => {
+test.skipIf(!existsSync("/System/Library/Fonts/Helvetica.ttc"))("SVG text keeps its glyphs and registers the inherited, tspan and fallback faces", () => {
   const dir = mkdtempSync(join(tmpdir(), "h2f-svg-faces-"));
   try {
     const file = join(dir, "page.html");

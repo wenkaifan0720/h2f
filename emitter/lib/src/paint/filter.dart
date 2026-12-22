@@ -448,7 +448,7 @@ extension _Filters on Emitter {
           if (cv == null) return null;
           newNamed[e.key] = cv;
         }
-        return Call(c.name, pos: newPos, named: newNamed, ctorConst: c.ctorConst, hostCall: c.hostCall);
+        return c.rebuild(pos: newPos, named: newNamed);
       case MapX m:
         final items = <X>[];
         for (final i in m.items) {

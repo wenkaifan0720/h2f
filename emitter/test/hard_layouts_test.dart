@@ -453,7 +453,10 @@ void main() {
 }
 ''');
 
-    final pub = await Process.run(_flutter, ['pub', 'get', '--offline'], workingDirectory: tmp.path);
+    var pub = await Process.run(_flutter, ['pub', 'get', '--offline'], workingDirectory: tmp.path);
+    if (pub.exitCode != 0) {
+      pub = await Process.run(_flutter, ['pub', 'get'], workingDirectory: tmp.path);
+    }
     expect(pub.exitCode, 0, reason: '${pub.stdout}\n${pub.stderr}');
 
     final analyze = await Process.run(

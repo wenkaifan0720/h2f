@@ -38,14 +38,15 @@ for (const [name, f] of Object.entries(subsets)) {
     // pixels is a loss too
     const pb = (p: any) => p.pass_boxes ?? p.pass;
     const lostBoxes = ps.filter((p: any) => pb(p) && !pb(after.get(key(p))));
-    const px = (xs: any[]) => { const v = xs.filter((p) => p.pixels_ok != null); return v.length ? +(v.reduce((a, p) => a + p.pixels_ok, 0) / v.length).toFixed(4) : null; };
+    const px = (xs: any[]) => { const v = xs.filter((p) => typeof p.pixels_ok === "number" && Number.isFinite(p.pixels_ok)); return v.length ? +(v.reduce((a, p) => a + p.pixels_ok, 0) / v.length).toFixed(4) : null; };
+    const mae = (xs: any[]) => { const v = xs.filter((p) => typeof p.mae === "number" && Number.isFinite(p.mae)); return v.length ? +(v.reduce((a, p) => a + p.mae, 0) / v.length).toFixed(3) : null; };
     const pxWorse = ps.filter((p: any) => p.pixels_ok != null && after.get(key(p))!.pixels_ok != null && after.get(key(p))!.pixels_ok < p.pixels_ok - 1e-4);
     const tally = (xs: any[], side: (p: any) => any) => Object.entries(xs.reduce((m: any, p: any) => { const c = side(p)?.cause ?? "pass"; m[c] = (m[c] ?? 0) + 1; return m; }, {})).sort((a: any, b: any) => b[1] - a[1]).slice(0, 8);
     out.subsets[name + " " + split] = {
       pages: ps.length,
       pass_before: ps.filter((p: any) => p.pass).length, pass_after: bs.filter((p: any) => p.pass).length,
       edges_ok_before: cmpA ? +(okA / cmpA).toFixed(4) : null, edges_ok_after: cmpB ? +(okB / cmpB).toFixed(4) : null,
-      mae_before: +(sum(ps, "mae") / ps.length).toFixed(3), mae_after: +(sum(bs, "mae") / bs.length).toFixed(3),
+      mae_before: mae(ps), mae_after: mae(bs),
       pass_boxes_before: ps.filter(pb).length, pass_boxes_after: bs.filter(pb).length,
       pixels_ok_before: px(ps), pixels_ok_after: px(bs),
       gained: gained.length, lost: lost.length, lost_boxes: lostBoxes.length, pixels_worse: pxWorse.length,

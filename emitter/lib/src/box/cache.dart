@@ -101,36 +101,10 @@ class _BoxCache {
         visit(child);
       }
 
-      switch (x) {
-        case Ref r:
-          edge(r.body);
-        case Call c:
-          for (final a in c.pos) {
-            edge(a);
-          }
-          for (final v in c.named.values) {
-            edge(v);
-          }
-        case ListX l:
-          for (final item in l.items) {
-            edge(item);
-          }
-        case Named n:
-          edge(n.inner);
-        case Fn f:
-          edge(f.body);
-        case Then t:
-          edge(t.target);
-        case Cond c:
-          edge(c.item);
-        case ForX f:
-          if (f.data != null) edge(f.data!);
-          edge(f.body);
-        case Pick p:
-          for (final (_, v) in p.runs) {
-            edge(v);
-          }
-        default:
+      if (x is Ref) {
+        edge(x.body);
+      } else {
+        x.visitChildren(edge);
       }
     }
 
@@ -688,50 +662,11 @@ Ref _withBody(Ref ref, X body, {bool? forced}) => Ref(
 
 /// Copy paths to changed children, retaining identities everywhere else.
 X _mapChildren(X x, X Function(X) visit) {
-  var changed = false;
-  X child(X old) {
-    final value = visit(old);
-    changed |= !identical(old, value);
-    return value;
+  if (x is Ref) {
+    final body = visit(x.body);
+    return identical(body, x.body) ? x : _withBody(x, body);
   }
-
-  switch (x) {
-    case Ref r:
-      final body = child(r.body);
-      return changed ? _withBody(r, body) : r;
-    case Call c:
-      final pos = c.pos.map(child).toList();
-      final named = c.named.map((k, v) => MapEntry(k, child(v)));
-      return changed ? c.rebuild(pos: pos, named: named) : c;
-    case ListX l:
-      final items = l.items.map(child).toList();
-      return !changed
-          ? l
-          : l is MapX
-          ? MapX(l.keys, items)
-          : ListX(items, flexOrder: l.flexOrder);
-    case Named n:
-      final body = child(n.inner);
-      return changed ? Named(n.name, body) : n;
-    case Fn f:
-      final body = child(f.body);
-      return changed ? Fn(f.params, body) : f;
-    case Then t:
-      final target = child(t.target);
-      return changed ? Then(target, t.suffix) : t;
-    case Cond c:
-      final item = child(c.item);
-      return changed ? c.withItem(item) : c;
-    case ForX f:
-      final data = f.data == null ? null : child(f.data!);
-      final body = child(f.body);
-      return changed ? f.withParts(data, body) : f;
-    case Pick p:
-      final runs = [for (final (from, v) in p.runs) (from, child(v))];
-      return changed ? Pick(runs, p.tokens) : p;
-    default:
-      return x;
-  }
+  return x.mapChildren(visit);
 }
 
 extension _CachedLowering on Emitter {

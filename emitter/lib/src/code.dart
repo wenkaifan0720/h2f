@@ -14,6 +14,15 @@ sealed class X {
   /// The code, inside a constant context or not.
   String render(bool inConst);
 
+  /// Calls [f] for every direct child [X] expression of this node.
+  void visitChildren(void Function(X) f);
+
+  /// Rebuilds this node with each direct child mapped through [f], returning
+  /// `this` unchanged when every child is [identical] and preserving subclass
+  /// identity and metadata (`Sel`, `TypedListX`, `MapX`, `flexOrder`, `why`,
+  /// `sourceNode`, `hostCall`, `disjointTags`, `emitterOwned`, etc.).
+  X mapChildren(X Function(X) f);
+
   /// While a shared widget's body is written: the leaves of its first use
   /// that are parameters, by identity, and the parameter each one is.
   static Map<X, X>? subst;
@@ -106,6 +115,20 @@ class _StateMap extends Lit {
 
   @override
   bool get k => base.k && map.items.every((x) => x.k) && _keys.every((k) => k.$2);
+
+  @override
+  void visitChildren(void Function(X) f) {
+    f(base);
+    f(map);
+  }
+
+  @override
+  X mapChildren(X Function(X) f) {
+    final nb = f(base);
+    final nm = f(map);
+    if (identical(nb, base) && identical(nm, map)) return this;
+    return nm is MapX ? _StateMap(nm, nb) : this;
+  }
 
   @override
   String render(bool inConst) {
@@ -201,26 +224,30 @@ class Lit extends X {
   @override
   bool get k => _isConst && !(X.subst?.containsKey(this) ?? false) && !owned(code).$2;
   @override
+  void visitChildren(void Function(X) f) {}
+
+  @override
+  X mapChildren(X Function(X) f) => this;
+
+  @override
   String render(bool inConst) => X.subst?[this]?.render(inConst) ?? ownedCode(code);
 }
 
 /// Whether [x] holds any of [subst]'s keys.
 bool touches(X x, Map<X, X> subst) {
   if (subst.containsKey(x)) return true;
-  return switch (x) {
-    Tok t => touches(t.value, subst),
-    Call c => c.pos.any((p) => touches(p, subst)) || c.named.values.any((v) => touches(v, subst)),
-    ListX l => l.items.any((i) => touches(i, subst)),
-    Named n => touches(n.inner, subst),
-    Ref r => touches(r.call ?? r.body, subst),
-    Fn f => touches(f.body, subst),
-    Then t => touches(t.target, subst),
-    Pick p => p.runs.any((r) => touches(r.$2, subst)),
-    Cond c => touches(c.item, subst),
-    ForX f => (f.data != null && touches(f.data!, subst)) || touches(f.body, subst),
-    RecordX r => r.fields.any((f) => touches(f.$2, subst)),
-    _ => false,
-  };
+  var found = false;
+  void walk(X child) {
+    if (found) return;
+    if (subst.containsKey(child)) {
+      found = true;
+      return;
+    }
+    child.visitChildren(walk);
+  }
+
+  x.visitChildren(walk);
+  return found;
 }
 
 /// The viewport's width where a widget is built; a build reads it once
@@ -524,6 +551,25 @@ class Pick extends X {
   static final _numLit = RegExp(r'^-?(?:\d+(?:\.\d+)?|double\.infinity)$');
 
   @override
+  void visitChildren(void Function(X) f) {
+    for (final (_, v) in runs) {
+      f(v);
+    }
+  }
+
+  @override
+  X mapChildren(X Function(X) f) {
+    var changed = false;
+    final next = <(int, X)>[];
+    for (final (from, v) in runs) {
+      final nv = f(v);
+      if (!identical(nv, v)) changed = true;
+      next.add((from, nv));
+    }
+    return changed ? Pick(next, tokens) : this;
+  }
+
+  @override
   String render(bool inConst) => renderTyped(inConst, null);
 
   String renderTyped(bool inConst, String? expectedType) {
@@ -687,6 +733,15 @@ class Cond extends X {
   );
 
   @override
+  void visitChildren(void Function(X) f) => f(item);
+
+  @override
+  X mapChildren(X Function(X) f) {
+    final ni = f(item);
+    return identical(ni, item) ? this : withItem(ni);
+  }
+
+  @override
   bool get k => false;
   @override
   String render(bool inConst) => 'if (${ownedCode(typedIsOn(test))}) ${item.render(false)}';
@@ -713,6 +768,19 @@ class ForX extends X {
       : count != null
       ? ForX.repeat(count, nextBody)
       : ForX(binder, nextData, nextBody, indexBinder: indexBinder);
+
+  @override
+  void visitChildren(void Function(X) f) {
+    if (data case final d?) f(d);
+    f(body);
+  }
+
+  @override
+  X mapChildren(X Function(X) f) {
+    final nd = data == null ? null : f(data!);
+    final nb = f(body);
+    return identical(nd, data) && identical(nb, body) ? this : withParts(nd, nb);
+  }
 
   @override
   bool get k => false;
@@ -747,6 +815,25 @@ class ForX extends X {
 class RecordX extends X {
   RecordX(this.fields);
   final List<(String, X)> fields;
+
+  @override
+  void visitChildren(void Function(X) f) {
+    for (final (_, val) in fields) {
+      f(val);
+    }
+  }
+
+  @override
+  X mapChildren(X Function(X) f) {
+    var changed = false;
+    final next = <(String, X)>[];
+    for (final (name, val) in fields) {
+      final nv = f(val);
+      if (!identical(nv, val)) changed = true;
+      next.add((name, nv));
+    }
+    return changed ? RecordX(next) : this;
+  }
 
   @override
   bool get k => fields.every((f) => f.$2.k);
@@ -850,6 +937,12 @@ class Param extends X {
   const Param(this.name);
   final String name;
   @override
+  void visitChildren(void Function(X) f) {}
+
+  @override
+  X mapChildren(X Function(X) f) => this;
+
+  @override
   bool get k => false;
   @override
   String render(bool inConst) => name;
@@ -861,6 +954,13 @@ class Then extends X {
   final X target;
   final String suffix;
   @override
+  void visitChildren(void Function(X) f) => f(target);
+  @override
+  X mapChildren(X Function(X) f) {
+    final nt = f(target);
+    return identical(nt, target) ? this : Then(nt, suffix);
+  }
+  @override
   bool get k => false;
   @override
   String render(bool inConst) => '${target.render(false)}${ownedCode(suffix)}';
@@ -871,6 +971,13 @@ class Fn extends X {
   Fn(this.params, this.body);
   final String params;
   final X body;
+  @override
+  void visitChildren(void Function(X) f) => f(body);
+  @override
+  X mapChildren(X Function(X) f) {
+    final nb = f(body);
+    return identical(nb, body) ? this : Fn(params, nb);
+  }
   @override
   bool get k => false;
   @override
@@ -924,6 +1031,42 @@ class Ref extends X {
   final String? name;
 
   Call? call;
+
+  @override
+  void visitChildren(void Function(X) f) => f(call ?? body);
+
+  @override
+  X mapChildren(X Function(X) f) {
+    if (call case final c?) {
+      final nc = f(c);
+      if (identical(nc, c)) return this;
+      if (nc is Call) {
+        return Ref(
+          body,
+          hint: hint,
+          forced: forced,
+          name: name,
+          id: id,
+          extractable: extractable,
+          pinned: pinned,
+          paintBoundary: paintBoundary,
+        )..call = nc;
+      }
+      return nc;
+    }
+    final nb = f(body);
+    if (identical(nb, body)) return this;
+    return Ref(
+      nb,
+      hint: hint,
+      forced: forced,
+      name: name,
+      id: id,
+      extractable: extractable,
+      pinned: pinned,
+      paintBoundary: paintBoundary,
+    );
+  }
 
   @override
   bool get k => (X.subst?.containsKey(this) ?? false) ? X.subst![this]!.k : (call?.k ?? body.k);
@@ -1008,6 +1151,42 @@ class Call extends X {
         ..why = why
         ..sourceNode = sourceNode;
 
+  @override
+  void visitChildren(void Function(X) f) {
+    for (final p in pos) {
+      f(p);
+    }
+    for (final v in named.values) {
+      f(v);
+    }
+  }
+
+  @override
+  X mapChildren(X Function(X) f) {
+    var changed = false;
+    final nextPos = pos.isEmpty
+        ? pos
+        : [
+            for (final p in pos)
+              () {
+                final np = f(p);
+                if (!identical(np, p)) changed = true;
+                return np;
+              }(),
+          ];
+    final nextNamed = named.isEmpty
+        ? named
+        : {
+            for (final e in named.entries)
+              e.key: () {
+                final nv = f(e.value);
+                if (!identical(nv, e.value)) changed = true;
+                return nv;
+              }(),
+          };
+    return changed ? rebuild(pos: nextPos, named: nextNamed) : this;
+  }
+
   /// The same call with [arg] added first among the named arguments.
   Call withFirst(String key, X arg) => rebuild(named: {key: arg, ...named});
 
@@ -1017,26 +1196,7 @@ class Call extends X {
   static bool _hasActiveSubst(X x) {
     final sub = X.subst;
     if (sub == null || sub.isEmpty) return false;
-    bool hit(X n) {
-      if (sub.containsKey(n)) return true;
-      return switch (n) {
-        Tok t => hit(t.value),
-        Named nm => hit(nm.inner),
-        Ref r => hit(r.call ?? r.body),
-        Sel s => hit(s.flag) || hit(s.on) || hit(s.off),
-        Call c => c.pos.any(hit) || c.named.values.any(hit),
-        ListX l => l.items.any(hit),
-        RecordX r => r.fields.any((f) => hit(f.$2)),
-        Fn f => hit(f.body),
-        Then t => hit(t.target),
-        Pick p => p.runs.any((r) => hit(r.$2)),
-        Cond c => hit(c.item),
-        ForX f => (f.data != null && hit(f.data!)) || hit(f.body),
-        _ => false,
-      };
-    }
-
-    return hit(x);
+    return touches(x, sub);
   }
 
   String renderTyped(bool inConst, String? expectedType) {
@@ -1252,6 +1412,31 @@ class ListX extends X {
   /// Clears any cached const-ness result after in-place item folding.
   void resetConstCache() => _k = null;
 
+  /// Rebuilds this list with replaced [items], preserving [flexOrder] and
+  /// concrete subclasses ([TypedListX], [MapX]).
+  ListX rebuild(List<X> items) => ListX(items, flexOrder: flexOrder);
+
+  @override
+  void visitChildren(void Function(X) f) {
+    for (final i in items) {
+      f(i);
+    }
+  }
+
+  @override
+  X mapChildren(X Function(X) f) {
+    var changed = false;
+    final next = [
+      for (final i in items)
+        () {
+          final ni = f(i);
+          if (!identical(ni, i)) changed = true;
+          return ni;
+        }(),
+    ];
+    return changed ? rebuild(next) : this;
+  }
+
   @override
   bool get k => (X.subst == null && Pick.activeMinWidth == null && Pick.activeMaxWidth == null)
       ? (_k ??= items.every((x) => x.k))
@@ -1272,6 +1457,9 @@ class TypedListX extends ListX {
   final String elementType;
 
   @override
+  TypedListX rebuild(List<X> items) => TypedListX(elementType, items);
+
+  @override
   String render(bool inConst) {
     if (X.subst?[this] case final s?) return s.render(inConst);
     final c = k;
@@ -1285,6 +1473,10 @@ class TypedListX extends ListX {
 class MapX extends ListX {
   MapX(this.keys, super.items);
   final List<String> keys;
+
+  @override
+  MapX rebuild(List<X> items) => MapX(keys, items);
+
   @override
   bool get k => super.k && !keys.any((key) => owned(str(key)).$2);
   @override
@@ -1319,6 +1511,17 @@ class Tok extends X {
   final String kind;
   final X value;
   final String key;
+
+  @override
+  void visitChildren(void Function(X) f) => f(value);
+
+  @override
+  X mapChildren(X Function(X) f) {
+    final nv = f(value);
+    return identical(nv, value)
+        ? this
+        : Tok(tokens, kind, nv, use: use, cssVar: cssVar, screenVars: screenVars);
+  }
 
   @override
   bool get k => value.k && !(X.subst?.containsKey(this) ?? false) && (X.subst == null || !touches(value, X.subst!));
@@ -1941,6 +2144,12 @@ class Tap extends X {
   /// True when the tap originated from an explicit authored JSX callback (e.g. `onClick={onSave}`).
   final bool explicit;
   @override
+  void visitChildren(void Function(X) f) {}
+
+  @override
+  X mapChildren(X Function(X) f) => this;
+
+  @override
   bool get k => false;
   @override
   String render(bool inConst) => X.subst?[this]?.render(inConst) ?? '($args) {}';
@@ -1952,6 +2161,13 @@ class Named extends X {
   Named(this.name, this.inner);
   final String name;
   final X inner;
+  @override
+  void visitChildren(void Function(X) f) => f(inner);
+  @override
+  X mapChildren(X Function(X) f) {
+    final ni = f(inner);
+    return identical(ni, inner) ? this : Named(name, ni);
+  }
   @override
   bool get k => inner.k;
   @override

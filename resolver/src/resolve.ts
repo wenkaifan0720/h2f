@@ -5,9 +5,9 @@
 import { beat, progress } from "./progress.ts";
 import { spawnSync } from "node:child_process";
 import { createHash } from "node:crypto";
-import { copyFileSync, existsSync, linkSync, mkdirSync, readdirSync, readFileSync, renameSync, rmSync, statSync, unlinkSync, writeFileSync } from "node:fs";
+import { copyFileSync, existsSync, linkSync, mkdirSync, readdirSync, readFileSync, realpathSync, renameSync, rmSync, statSync, unlinkSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
-import { basename, dirname, extname, join, relative, resolve as resolvePath } from "node:path";
+import { basename, dirname, extname, join, relative, resolve as resolvePath, sep } from "node:path";
 import type { Browser, CDPSession, Page } from "playwright-core";
 import { probeOpeners, type OpenerProbe } from "./openers.ts";
 import { type Face, definedFamilies, loadFaces } from "./fontmap.ts";
@@ -434,12 +434,27 @@ function curl(url: string, dest: string, ua?: string) {
   spawnSync("mv", [dest + ".part", dest]);
 }
 
+/** Returns true iff [candidate] exists and its canonical realpath resides inside [siteRoot]. */
+export function isWithinSiteRoot(siteRoot: string, candidate: string): boolean {
+  if (!existsSync(candidate)) return false;
+  try {
+    const canonRoot = realpathSync(siteRoot);
+    const canonFile = realpathSync(candidate);
+    return canonFile === canonRoot || canonFile.startsWith(canonRoot + sep);
+  } catch {
+    return false;
+  }
+}
+
 /** A Google Fonts stylesheet with its files fetched once into <fontsDir>/gf/ and served from there. */
-function googleFontsCss(url: string, fontsDir: string): string {
+export function googleFontsCss(url: string, fontsDir: string, offline = false): string {
   const dir = join(fontsDir, "gf");
-  mkdirSync(dir, { recursive: true });
   const cssFile = join(dir, `css-${sha(url, 16)}.css`);
-  if (!existsSync(cssFile)) curl(url, cssFile, GF_UA);
+  if (!existsSync(cssFile)) {
+    if (offline) throw new Error(`offline, Google Fonts stylesheet not cached: ${url}`);
+    mkdirSync(dir, { recursive: true });
+    curl(url, cssFile, GF_UA);
+  }
   const css = readFileSync(cssFile, "utf8");
   return css.replace(/@font-face\s*{[^}]*}/g, (block) => {
     const fam = /font-family:\s*['"]?([^;'"]+)['"]?;/.exec(block)?.[1] ?? "font";
@@ -450,6 +465,8 @@ function googleFontsCss(url: string, fontsDir: string): string {
       const name = `${fam.replace(/[^A-Za-z0-9]+/g, "")}-${weight.replace(/\s+/g, "_")}${style === "normal" ? "" : "-" + style}${stretch === "normal" ? "" : "-" + stretch}-${sha(src)}${extname(new URL(src).pathname) || ".ttf"}`;
       const file = join(dir, name);
       if (!existsSync(file)) {
+        if (offline) throw new Error(`offline, Google Font file not cached: ${src}`);
+        mkdirSync(dir, { recursive: true });
         curl(src, file);
         const magic = readFileSync(file).subarray(0, 4).toString("latin1");
         if (!["\x00\x01\x00\x00", "true", "OTTO", "ttcf"].includes(magic)) throw new Error(`not a TrueType/OpenType file: ${src}`);
@@ -905,7 +922,7 @@ export async function resolvePage(browser: Browser, opts: ResolveOpts): Promise<
         if (path.startsWith("/__h2f/gfapi/")) {
           const real = "https://fonts.googleapis.com/" + url.pathname.slice("/__h2f/gfapi/".length) + url.search;
           try {
-            const gcss = googleFontsCss(real, fontsDir);
+            const gcss = googleFontsCss(real, fontsDir, !!opts.offline);
             cssSource.set(url.href, gcss);
             return route.fulfill({ status: 200, contentType: TYPES[".css"], body: gcss });
           } catch (e) {
@@ -936,8 +953,8 @@ export async function resolvePage(browser: Browser, opts: ResolveOpts): Promise<
           if (file) return route.fulfill({ status: 200, contentType: TYPES[extname(file)] ?? "image/jpeg", body: readFileSync(file) });
         } else {
           let file = join(siteRoot, path);
-          if ((file === siteRoot || file.startsWith(siteRoot + "/")) && existsSync(file) && statSync(file).isDirectory()) file = join(file, "index.html");
-          if (file.startsWith(siteRoot + "/") && existsSync(file)) {
+          if (isWithinSiteRoot(siteRoot, file) && statSync(file).isDirectory()) file = join(file, "index.html");
+          if (isWithinSiteRoot(siteRoot, file)) {
             const ext = extname(file).toLowerCase();
             if (ext === ".css") {
               const text = readFileSync(file, "utf8");
@@ -966,7 +983,7 @@ export async function resolvePage(browser: Browser, opts: ResolveOpts): Promise<
       }
       if (url.hostname === "fonts.googleapis.com") {
         try {
-          const gcss = googleFontsCss(url.href, fontsDir);
+          const gcss = googleFontsCss(url.href, fontsDir, !!opts.offline);
           cssSource.set(url.href, gcss);
           return route.fulfill({ status: 200, contentType: TYPES[".css"], body: gcss });
         } catch (e) {
@@ -1707,7 +1724,7 @@ export async function resolvePage(browser: Browser, opts: ResolveOpts): Promise<
             } else if (u.origin === ORIGIN) {
               const hostHit = host?.routes?.[u.pathname + u.search];
               const file = hostHit && existsSync(hostHit) ? hostHit : join(siteRoot, decodeURIComponent(u.pathname));
-              if (file === hostHit || (file.startsWith(siteRoot + "/") && existsSync(file) && statSync(file).isFile())) { bytes = readFileSync(file); hint = extname(file); }
+              if (file === hostHit || (isWithinSiteRoot(siteRoot, file) && statSync(file).isFile())) { bytes = readFileSync(file); hint = extname(file); }
               else why = "not a file of the site";
             } else if (/^https?:$/.test(u.protocol)) {
               const hit = netBody(u.href);

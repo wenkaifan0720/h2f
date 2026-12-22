@@ -15,6 +15,19 @@ final _forbiddenPatterns = <(String, RegExp)>[
   ('example-page-name', RegExp(r'\b(?:kitebase|skylark|harbor_gallery|streaks\.html|study3-try)\b', caseSensitive: false)),
 ];
 
+/// Structural AST safety checks for emitter Dart source files (excluding `code.dart`
+/// itself where `Call.rebuild` and `ListX.rebuild` are defined).
+final _emitterAstLintPatterns = <(String, RegExp)>[
+  (
+    'unsafe-listx-rebuild',
+    RegExp(r'\bListX\(\[\s*for\s*\([^)]*\bin\s+[a-zA-Z_]\w*\.items\b'),
+  ),
+  (
+    'unsafe-call-rebuild',
+    RegExp(r'\bCall\([a-zA-Z_]\w*\.name,\s*pos:\s*(?:pos|newPos|c\.pos),\s*named:\s*(?:named|newNamed|nextNamed)\b'),
+  ),
+];
+
 void main(List<String> args) {
   final emitterDir = File(Platform.script.toFilePath()).parent.parent;
   final targets = args.isNotEmpty
@@ -34,12 +47,20 @@ void main(List<String> args) {
       if (entity is! File) continue;
       if (!entity.path.endsWith('.dart') && !entity.path.endsWith('.ts')) continue;
       scanned++;
+      final isEmitterDart = entity.path.endsWith('.dart') && !entity.path.endsWith('/code.dart');
       final lines = entity.readAsLinesSync();
       for (var i = 0; i < lines.length; i++) {
         final line = lines[i];
         for (final (name, rx) in _forbiddenPatterns) {
           if (rx.hasMatch(line)) {
             violations.add('${entity.path}:${i + 1}: [$name] ${line.trim()}');
+          }
+        }
+        if (isEmitterDart) {
+          for (final (name, rx) in _emitterAstLintPatterns) {
+            if (rx.hasMatch(line)) {
+              violations.add('${entity.path}:${i + 1}: [$name] ${line.trim()}');
+            }
           }
         }
       }
