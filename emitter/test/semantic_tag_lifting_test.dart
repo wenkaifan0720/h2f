@@ -1198,7 +1198,10 @@ void main() {
 }
 ''');
 
-          final pubGet = Process.runSync(_flutter, ['pub', 'get', '--offline'], workingDirectory: pkgDir.path);
+          var pubGet = Process.runSync(_flutter, ['pub', 'get', '--offline'], workingDirectory: pkgDir.path);
+          if (pubGet.exitCode != 0) {
+            pubGet = Process.runSync(_flutter, ['pub', 'get'], workingDirectory: pkgDir.path);
+          }
           expect(pubGet.exitCode, 0, reason: 'flutter pub get failed:\n${pubGet.stdout}\n${pubGet.stderr}');
           final analyze = Process.runSync(
             _flutter,

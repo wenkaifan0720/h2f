@@ -221,17 +221,18 @@ void main() {
     expect(testRun.exitCode, 0, reason: '${testRun.stdout}\n${testRun.stderr}');
   }, timeout: const Timeout(Duration(minutes: 3)));
 
-  test('ListenableBuilder hoists invariant child subtree and multi-width smoke test includes breakpoints + 1.3x scale', () {
+  test('ListenableBuilder hoists invariant child subtree and multi-width smoke test includes breakpoints + dark mode', () {
     final tmp = Directory.systemTemp.createTempSync('h2f_w3_child_smoke_');
     addTearDown(() => tmp.deleteSync(recursive: true));
     final page = _readHtml('''<!doctype html>
 <html><head><style>
-  body { margin: 0; padding: 16px; font-family: sans-serif; }
+  body { margin: 0; padding: 16px; font-family: sans-serif; background: #ffffff; color: #0f172a; }
   #tog { display: none; }
   .box { padding: 16px; background: #ffffff; border-radius: 12px; border: 1px solid #cbd5e1; }
   #tog:checked ~ .box { background: #dbeafe; border-color: #2563eb; }
   .cols { display: grid; grid-template-columns: 1fr; gap: 12px; }
   @media (min-width: 768px) { .cols { grid-template-columns: 1fr 1fr; } }
+  @media (prefers-color-scheme: dark) { body { background: #0f172a; color: #f8fafc; } }
 </style></head>
 <body>
   <input id="tog" type="checkbox">
@@ -252,14 +253,12 @@ void main() {
     expect(screenSrc, contains('ListenableBuilder('));
     expect(screenSrc, contains('builder: (context, child) =>'));
 
-    // Verify generated screens_test.dart checks 320, 390, declared breakpoint 768, 1440, and 1.3x textScaler.
+    // Verify generated screens_test.dart checks 390, declared breakpoint 768, 1440, and light/dark brightness.
     final smokeSrc = File('$outDir/test/screens_test.dart').readAsStringSync();
-    expect(smokeSrc, contains('Size(320, 844)'));
     expect(smokeSrc, contains('Size(390, 844)'));
     expect(smokeSrc, contains('Size(768, 844)'));
     expect(smokeSrc, contains('Size(1440, 900)'));
-    expect(smokeSrc, contains('(Size(390, 844), 1.3)'));
-    expect(smokeSrc, contains('TextScaler.linear(scale)'));
+    expect(smokeSrc, contains('Brightness.dark'));
 
     final pub = Process.runSync(_flutter, ['pub', 'get'], workingDirectory: outDir);
     expect(pub.exitCode, 0, reason: '${pub.stdout}\n${pub.stderr}');

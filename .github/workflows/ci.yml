@@ -11,7 +11,7 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        shard: [0, 1, 2]
+        shard: [0, 1, 2, 3]
     steps:
       - uses: actions/checkout@v4
       - uses: subosito/flutter-action@v2
@@ -26,6 +26,25 @@ jobs:
       - name: Install reader dependencies
         working-directory: reader
         run: bun install --frozen-lockfile
+      - name: Warm Flutter pub cache
+        run: |
+          mkdir -p /tmp/h2f-pub-warm
+          cat > /tmp/h2f-pub-warm/pubspec.yaml <<'YAML'
+          name: h2f_pub_warm
+          environment:
+            sdk: ^3.10.0
+          dependencies:
+            flutter:
+              sdk: flutter
+            css_box: ^0.1.7
+            flutter_svg: ^2.0.10+1
+          dev_dependencies:
+            flutter_test:
+              sdk: flutter
+            flutter_lints: ^5.0.0
+          YAML
+          (cd /tmp/h2f-pub-warm && flutter pub get)
+          rm -rf /tmp/h2f-pub-warm
       - name: Pub get, analyze, and source lint
         working-directory: emitter
         run: |
@@ -34,10 +53,10 @@ jobs:
             dart analyze
             dart run tool/source_lint.dart
           fi
-      - name: Unit tests (shard ${{ matrix.shard }}/3)
+      - name: Unit tests (shard ${{ matrix.shard }}/4)
         working-directory: emitter
         run: |
-          mapfile -t files < <(ls test/*_test.dart | sort | awk -v s="${{ matrix.shard }}" '(NR - 1) % 3 == s')
+          mapfile -t files < <(ls test/*_test.dart | sort | awk -v s="${{ matrix.shard }}" '(NR - 1) % 4 == s')
           echo "Running ${#files[@]} test files in shard ${{ matrix.shard }}:"
           printf '  %s\n' "${files[@]}"
           dart test "${files[@]}"

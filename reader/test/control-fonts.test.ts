@@ -1,7 +1,7 @@
 // Text that draws outside an element's own text nodes, as CSS.getPlatformFontsForNode counts it (probed, Chrome 156):
 // ::before/::after content, an input's value or placeholder, a button input's label; never a textarea's text.
 import { test, expect } from "bun:test";
-import { mkdtempSync, rmSync, writeFileSync } from "node:fs";
+import { existsSync, mkdtempSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { readPage } from "../src/build.ts";
@@ -30,7 +30,7 @@ test("an input's value, else its placeholder, and a submit input's label draw; a
   expect(fonts("<textarea placeholder='ph'></textarea>")).toBe("Courier 400");
 });
 
-test("the textarea editor loads a web face even though its system glyphs are absent from CDP", () => {
+test.skipIf(!existsSync("/System/Library/Fonts/Helvetica.ttc"))("the textarea editor loads a web face even though its system glyphs are absent from CDP", () => {
   const face = "@font-face { font-family: Editor; src: url('file:///System/Library/Fonts/Helvetica.ttc') }";
   expect(fonts(`<style>${face} textarea { font-family: Editor }</style><textarea>abc</textarea>`)).toBe("Editor 400");
 });

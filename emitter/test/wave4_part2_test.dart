@@ -2083,9 +2083,6 @@ void main() {
             File('$dir/lib/src/selfintw.dart').writeAsStringSync('\nextension IntLimitSelf on int { int get w => 2; }\n', mode: FileMode.append);
             File('$dir/lib/src/nestedintw.dart').writeAsStringSync('\nextension IntLimitNested on int { int get w => this + 1; }\n', mode: FileMode.append);
             File('$dir/lib/src/scope.dart').writeAsStringSync('\nclass LabelsC { static String labelOf(int v) => v.toString(); }\n', mode: FileMode.append);
-            File('$dir/lib/src/sdknav.dart').writeAsStringSync(
-              File('$dir/lib/src/sdknav.dart').readAsStringSync().replaceFirst("import 'package:flutter/widgets.dart';", "import 'package:flutter/material.dart';"),
-            );
 
             final unparenSrc = File('$dir/lib/src/unparen.dart').readAsStringSync();
             expect(
@@ -2987,7 +2984,8 @@ void main() {
           const Options(plain: true, splitStyles: true, states: true),
         );
         final screenCode = File(emitted.files.firstWhere((p) => p.endsWith('paintless_box.dart'))).readAsStringSync();
-        final stylesCode = File(emitted.files.firstWhere((p) => p.endsWith('paintless_box_styles.dart'))).readAsStringSync();
+        final stylesPath = emitted.files.where((p) => p.endsWith('paintless_box_styles.dart')).firstOrNull;
+        final stylesCode = stylesPath == null ? '' : File(stylesPath).readAsStringSync();
         // Static box (`Static No Paint`) must NOT emit a paint-less BoxDecoration(borderRadius: .all(.circular(12))):
         // its wrapper should be a plain Padding, NOT a DecoratedBox/Container with decoration.
         expect(

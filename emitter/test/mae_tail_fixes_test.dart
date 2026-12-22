@@ -1,3 +1,5 @@
+import 'dart:io';
+
 import 'package:h2f/h2f.dart';
 import 'package:h2f/src/form_controls.dart';
 import 'package:h2f/src/html_request.dart';
@@ -102,6 +104,7 @@ void main() {
     });
 
     test('floors inner Text height inside LineBox when Skia round-up pushes baseline past -0.5px', () {
+      if (!File('/System/Library/Fonts/Supplemental/Arial.ttf').existsSync()) return;
       const arial = [
         {'family': 'Arial', 'file': '/System/Library/Fonts/Supplemental/Arial.ttf', 'weight': '400', 'style': 'normal'},
       ];
