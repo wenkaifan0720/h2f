@@ -293,6 +293,44 @@ final _advances = <String, (int, int)?>{};
   }
 }
 
+/// The advance of [codePoint], in ems, in a font whose file is not at hand (as
+/// of Arial on Linux): by classes of characters what Arial has, and what is
+/// drawn to its widths (Helvetica, Liberation Sans, Arimo), or a [mono] font;
+/// a whole em where the glyph may be as wide as it is high.
+double typicalAdvance(int codePoint, {bool mono = false}) {
+  if (codePoint >= 0x530 && !_typicalAdvances.containsKey(codePoint)) return 1;
+  if (mono) return 0.6;
+  final char = String.fromCharCode(codePoint);
+  return _typicalAdvances[codePoint] ?? (char == char.toLowerCase() ? 0.6 : 0.75);
+}
+
+final _typicalAdvances = <int, double>{
+  for (final (em, chars) in const [
+    (0.222, "'ijl\u{2018}\u{2019}"),
+    (0.278, ' \u{A0}!,./:;I[\\]ft|\u{B7}'),
+    (0.334, '()-`r{}\u{201C}\u{201D}'),
+    (0.39, '"*\u{2022}'),
+    (0.5, 'Jcksvxyz^'),
+    (0.556, '#\$0123456789?L_abdeghnopqu\u{2013}\u{20AC}'),
+    (0.584, '+<=>~'),
+    (0.611, 'FTZ'),
+    (0.667, '&ABEKPSVXY'),
+    (0.722, 'CDHNRUw'),
+    (0.778, 'GOQ'),
+    (0.833, 'Mm'),
+    (0.889, '%'),
+    (0.944, 'W'),
+    (1.015, '@'),
+  ])
+    for (final codePoint in chars.runes) codePoint: em,
+};
+
+/// Whether a CSS `font-family` list names a font whose glyphs all have one
+/// advance.
+bool isMonoFamily(String list) => _monoFamily.hasMatch(list);
+
+final _monoFamily = RegExp(r'mono(?!t)|courier|consol|menlo|\bcode\b', caseSensitive: false);
+
 /// The faces macOS has for a family a page names and does not load, which
 /// Chrome takes from the system: the core web fonts, and the generic
 /// families as Chrome on macOS resolves them (`monospace` is Courier: a

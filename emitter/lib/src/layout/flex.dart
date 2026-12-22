@@ -2946,9 +2946,11 @@ extension _Flex on Emitter {
         items.any((k) => k is Node && _hasNarrowConstrainedText(k))) {
       return no('max-width text inside IntrinsicHeight row');
     }
-    var slack = options.referenceOnly || growing > 0 || horizScroll || overflowRow || autoSplit != null
+    final gives = options.referenceOnly || growing > 0 || horizScroll || overflowRow || autoSplit != null
         ? const <int, int>{}
         : _slack(n, items, kinds, gap);
+    if (gives == null) return no('items that share the shrinking by their sizes');
+    var slack = gives;
     if (hasAutoH && slack.isNotEmpty) {
       autoSplit = parts ? _autoSplit(items, align) : null;
       final widest = slack.entries.reduce((a, b) => b.value > a.value ? b : a);
@@ -3480,7 +3482,10 @@ extension _Flex on Emitter {
   /// system fonts and `1.04x` for bundled fonts), and bold variable-font
   /// widening (since `hmtx` holds default-weight metrics). Falls back to
   /// `1.0 * fontSize` when no font file is available or under Ahem test mode so
-  /// headless Flutter widget tests never overflow a lowered `Row`.
+  /// headless Flutter widget tests never overflow a lowered `Row`. Where text is
+  /// reckoned in its own font ([_closeText]), one that is not at hand has the
+  /// advances most have ([typicalAdvance]), so that a page is lowered alike
+  /// whichever fonts the host has.
   double _measureEstTextLine(String raw, Map<String, String> st, {Node? node, bool ahemSafe = true}) {
     final s = switch (st['text-transform']) {
       'uppercase' => raw.toUpperCase(),
@@ -3497,8 +3502,12 @@ extension _Flex on Emitter {
         (st['font-family'] ?? '').toLowerCase().contains('ahem');
     final bundled = face != null && !isAhem && !face.file.startsWith(systemFontsDir);
     final useMetrics = face != null && !isAhem && (!ahemSafe || bundled);
+    final typical = _closeText && !isAhem && (face == null || fontMetrics(face.file) == null);
+    final mono = typical && isMonoFamily(st['font-family'] ?? '');
     final weight = parseFontWeight(st['font-weight'] ?? '400');
-    final boldScale = !useMetrics
+    final boldScale = typical
+        ? (!mono && weight > 450 ? 1.02 + ((weight - 400) / 500.0) * 0.14 : 1.02)
+        : !useMetrics
         ? 1.0
         : _closeText
             ? (face.variable && weight > 450 ? 1.02 + ((weight - 400) / 500.0) * 0.14 : 1.02)
@@ -3507,10 +3516,14 @@ extension _Flex on Emitter {
             : (face.variable && weight > 450 ? 1.12 + ((weight - 400) / 500.0) * 0.14 : 1.12);
     var lineW = 0.0;
     for (final cp in s.runes) {
+      if (typical) {
+        lineW += typicalAdvance(cp, mono: mono) * fs * boldScale + ls;
+        continue;
+      }
       final adv = useMetrics ? glyphAdvance(face.file, cp) : null;
       lineW += (adv == null ? fs * 1.0 : adv.$1 * fs / adv.$2 * boldScale) + ls;
     }
-    return lineW + (_closeText && useMetrics ? 1.0 : 4.0);
+    return lineW + (_closeText && (useMetrics || typical) ? 1.0 : 4.0);
   }
 
   /// Conservative natural border-box width of [kn] for horizontal flex-fit
@@ -4179,8 +4192,8 @@ extension _Flex on Emitter {
   /// (css-flexbox-1 9.7). A loose `Flexible` takes no more than its content, so
   /// that where the line holds them all, one looks as the item itself. Where
   /// one is not enough, all do, each with a share of the line no less than it
-  /// asks for in its own font.
-  Map<int, int> _slack(Node n, List<Kid> items, List<_Along> kinds, double gap) {
+  /// asks for in its own font. Null where no shares serve ([_shortShares]).
+  Map<int, int>? _slack(Node n, List<Kid> items, List<_Along> kinds, double gap) {
     final room = _lineRoom(n);
     if (room == double.infinity) return const {};
     final wide = [for (final k in items) _widestItem(k, n)];
@@ -4215,8 +4228,8 @@ extension _Flex on Emitter {
     // Items of one list give way alike, so that they stay one widget.
     if (able.length == items.length && _oneList(items)) {
       final each = (_lineRoom(n, own: true)! - gap * (items.length - 1)) / items.length;
-      // A font that is not known is reckoned no closer than in any font: it is
-      // taken to be no wider than most are.
+      // A font reckoned no closer than any (Ahem, or full-width glyphs) is taken
+      // to be no wider than most are.
       bool holds((int, Kid) e) {
         final own = _widestItem(e.$2, n, own: true) ?? double.infinity, any = wide[e.$1]!;
         return (own < any ? own : any * 0.7) <= each;
@@ -4233,8 +4246,32 @@ extension _Flex on Emitter {
     }
     final pair = _shareWithCut(items, able, own, keep, free);
     if (pair != null && pair.keys.fold(total, (a, i) => a - wide[i]! + _leastItem(items[i], n)) <= room) return pair;
-    final shares = _flexShares([for (final i in able) own[i]!], free);
-    return shares == null ? pair ?? one : {for (final (s, i) in able.indexed) i: shares[s]};
+    final widths = [for (final i in able) own[i]!];
+    var shares = _flexShares(widths, free);
+    if (shares == null && pair != null) {
+      // The text cut at its edge gives up all but its frame.
+      final cut = items[keep] as Node;
+      final frame = (_padding(cut) + _border(cut)).h + _pxOf(cut, 'margin-left') + _pxOf(cut, 'margin-right');
+      final other = pair.keys.firstWhere((i) => i != keep);
+      if (total - wide[keep]! + frame - wide[other]! + _leastItem(items[other], n) <= room) return pair;
+    }
+    shares ??= _shortShares(n, [for (final i in able) items[i]], widths, free);
+    return shares == null ? null : {for (final (s, i) in able.indexed) i: shares[s]};
+  }
+
+  /// The shares, by their [own] widths, of [able], items of [n] in the room
+  /// [free], too narrow for those: none stands out of the line, whatever the
+  /// font. Null where some items keep their width on a CSS line and leave the
+  /// others the rest (css-flexbox-1 9.7): shares that did so would break the
+  /// others' text in wider room too, which holds them all.
+  List<int>? _shortShares(Node n, List<Kid> able, List<double> own, double free) {
+    var gives = 0.0, left = free;
+    for (final (i, k) in able.indexed) {
+      _keepsWidth(k, n) ? left -= own[i] : gives += own[i];
+    }
+    if (gives > 0 && left > 0 && left < free) return null;
+    // The widths of [own] have a fiftieth to spare.
+    return _flexShares(own, own.fold(0.0, (a, w) => a + w) * 1.02);
   }
 
   /// Whether [items] are three or more of one kind, as the entries of a list.

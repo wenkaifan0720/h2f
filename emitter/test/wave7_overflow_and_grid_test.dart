@@ -7,6 +7,7 @@ import 'dart:convert';
 import 'dart:io';
 
 import 'package:h2f/h2f.dart';
+import 'package:h2f/src/fonts.dart' show isMonoFamily, typicalAdvance;
 import 'package:test/test.dart';
 
 final _flutter = Platform.environment['H2F_FLUTTER'] ?? 'flutter';
@@ -93,7 +94,17 @@ const _card = {
   'padding-bottom': '12px',
 };
 
-Page _page(String id, List<Object> kids, {int width = 390}) {
+/// [kids] with their text set in [family].
+List<Object> _inFont(List<Object> kids, String family) {
+  Object? set(Object? v) => switch (v) {
+    Map() => {for (final e in v.entries) '${e.key}': e.key == 'font-family' ? family : set(e.value)},
+    List() => [for (final k in v) set(k)],
+    _ => v,
+  };
+  return [for (final k in kids) set(k)!];
+}
+
+Page _page(String id, List<Object> kids, {int width = 390, List<Object> fonts = const []}) {
   final states = <String, List<Object?>>{};
   void index(Object? k) {
     if (k is! Map) return;
@@ -106,6 +117,7 @@ Page _page(String id, List<Object> kids, {int width = 390}) {
   kids.forEach(index);
   return Page.fromJson({
     'viewport': {'width': width, 'height': 844},
+    if (fonts.isNotEmpty) 'fonts': fonts,
     if (states.isNotEmpty) 'stateIndex': states,
     'root': _el('body', {'padding-left': '16px', 'padding-right': '16px'}, tag: 'body', kids: kids),
   }, id: id);
@@ -166,8 +178,18 @@ Map<String, Object?> _cell(
 
 const _photo = '<svg viewBox="0 0 200 100" xmlns="http://www.w3.org/2000/svg"><rect width="200" height="100"/></svg>';
 
-/// The layouts, by what they are named after.
+/// The layouts, by what they are named after: some also in a font no host has,
+/// as Arial is on Linux, and one in a font as wide as it is high.
 final Map<String, List<Object>> _layouts = {
+  ..._arial,
+  for (final name in _anyHost) '$name-unknown': _inFont(_arial[name]!, _unknown),
+  'cut-and-word-square': _inFont(_arial['cut-and-word']!, 'Ahem'),
+};
+
+const _unknown = 'NotInstalledSans';
+const _anyHost = ['label-value', 'pushed-to-the-end', 'cut-and-word', 'beside'];
+
+final Map<String, List<Object>> _arial = {
   // Rows that a font wider than the page's own would overflow.
   'label-value': [
     _el(
@@ -215,6 +237,24 @@ final Map<String, List<Object>> _layouts = {
           ],
         ),
         _box('new', 160, 34),
+      ],
+    ),
+  ],
+  // Words that keep their width leave the first text some in their own font.
+  'short-words': [
+    _el(
+      'row',
+      {..._row, 'column-gap': '8px'},
+      kids: [_text('a', 'Web platform'), _text('b', 'Issues'), _text('c', 'Settings'), _box('new', 90, 34)],
+    ),
+  ],
+  'beside': [
+    _el(
+      'row',
+      {..._row, 'align-items': 'normal', 'column-gap': '3px'},
+      kids: [
+        _el('a', {'width': '33%', 'height': '35px'}),
+        _text('b', 'Monthly recurring revenue'),
       ],
     ),
   ],
@@ -395,7 +435,16 @@ final Map<String, List<Object>> _layouts = {
 
 /// Lines whose items shrink less evenly than CSS shrinks them where the font is
 /// too wide for them, so that only what overflows is looked for there.
-const _loose = {'label-value', 'narrowest-window', 'pushed-to-the-end', 'capped-share', 'cut-and-word'};
+final _loose = {
+  'label-value',
+  'narrowest-window',
+  'pushed-to-the-end',
+  'capped-share',
+  'cut-and-word',
+  'cut-and-word-square',
+  'beside',
+  for (final name in _anyHost) '$name-unknown',
+};
 
 String _emit(String id, List<Object> kids, {Options options = _plain, int width = 390}) =>
     (Emitter(_page(id, kids, width: width), Tokens(), options: options)..lower()).render();
@@ -412,9 +461,44 @@ String _className(String id) => id.split('-').map((w) => w[0].toUpperCase() + w.
 void main() {
   group('a row with a font too wide for it', () {
     test('has a text that gives way where its texts fit in their own font alone', () {
-      final code = _code('label-value');
-      expect(code, isNot(contains(_cssBox)));
-      expect(code, contains('Flexible('));
+      for (final name in const ['label-value', 'label-value-unknown']) {
+        final code = _code(name);
+        expect(code, isNot(contains(_cssBox)), reason: name);
+        expect(code, contains('Flexible('), reason: name);
+      }
+    });
+
+    test('is lowered alike whether the host has the font or not', () {
+      for (final name in _anyHost) {
+        final code = _code(name);
+        expect(_emit(name, _inFont(_layouts[name]!, _unknown)).replaceAll(_unknown, 'Arial'), code, reason: name);
+        // Named by a page read elsewhere, with a file that is not here.
+        final page = _page(
+          name,
+          _layouts[name]!,
+          fonts: [
+            {'family': 'Arial', 'file': '/not/here/Arial.ttf', 'weight': '400', 'style': 'normal'},
+          ],
+        );
+        final elsewhere = (Emitter(page, Tokens(), options: _plain)..lower()).render();
+        expect(elsewhere, isNot(contains(_cssBox)), reason: name);
+        expect(_count(elsewhere, 'Flexible'), _count(code, 'Flexible'), reason: name);
+      }
+    });
+
+    test('is reckoned by classes of characters in a font that is not at hand', () {
+      double wide(String s, {bool mono = false}) =>
+          s.runes.fold(0.0, (a, codePoint) => a + typicalAdvance(codePoint, mono: mono));
+      expect(wide('Estimated delivery'), closeTo(8.17, 0.05), reason: "Arial's own, in ems");
+      expect(wide('ill'), lessThan(wide('mom')));
+      expect(wide('ill', mono: true), wide('mom', mono: true));
+      expect(wide('\u{4E2D}\u{6587}'), 2, reason: 'full-width glyphs');
+      for (final list in const ['JetBrains Mono', "'SFMono-Regular', Menlo, monospace", 'Courier New', 'Fira Code']) {
+        expect(isMonoFamily(list), isTrue, reason: list);
+      }
+      for (final list in const ['Arial, sans-serif', 'Monotype Corsiva', 'Encode Sans']) {
+        expect(isMonoFamily(list), isFalse, reason: list);
+      }
     });
 
     test('is reckoned at the narrowest window of its band', () {
@@ -423,9 +507,11 @@ void main() {
     });
 
     test('gives way beside an auto margin too', () {
-      final code = _code('pushed-to-the-end');
-      expect(code, isNot(contains(_cssBox)));
-      expect(code, contains('Expanded('));
+      for (final name in const ['pushed-to-the-end', 'pushed-to-the-end-unknown']) {
+        final code = _code(name);
+        expect(code, isNot(contains(_cssBox)), reason: name);
+        expect(code, contains('Expanded('), reason: name);
+      }
     });
 
     test('is reckoned in the room a width of min(100% - 36px, 1250px) leaves', () {
@@ -434,9 +520,21 @@ void main() {
     });
 
     test('gives way in a second item where cutting the first is not enough', () {
-      final code = _code('cut-and-word');
+      for (final name in const ['cut-and-word', 'cut-and-word-unknown']) {
+        final code = _code(name);
+        expect(code, isNot(contains(_cssBox)), reason: name);
+        expect(_count(code, 'Flexible'), 3, reason: '$name: the path, the text cut at its edge and the word after it');
+      }
+    });
+
+    test('gives way in every text where they do not fit in their own font either', () {
+      final code = _code('cut-and-word-square');
       expect(code, isNot(contains(_cssBox)));
-      expect(_count(code, 'Flexible'), 3, reason: 'the path, the text cut at its edge and the word after it');
+      expect(_count(code, 'Flexible'), 4, reason: 'the path and its three texts');
+    });
+
+    test('is a FlexLine where only its first text would have to be broken', () {
+      expect(_code('short-words'), contains('FlexLine('));
     });
   });
 
@@ -659,19 +757,12 @@ void main() {
     });
 
     test('and an item of a stated height is no wider than it is beside the next', () {
-      final code = _emit('beside', [
-        _el(
-          'row',
-          {..._row, 'align-items': 'normal', 'column-gap': '3px'},
-          kids: [
-            _el('a', {'width': '33%', 'height': '35px'}),
-            _text('b', 'Monthly recurring revenue'),
-          ],
-        ),
-      ]);
-      expect(code, isNot(contains('FlexLine(')));
-      expect(code, contains('widthFactor: 1'));
-      expect(RegExp(r'Align\(').allMatches(code).length, RegExp(r'widthFactor: 1').allMatches(code).length);
+      for (final name in const ['beside', 'beside-unknown']) {
+        final code = _code(name);
+        expect(code, isNot(contains('FlexLine(')), reason: name);
+        expect(code, contains('widthFactor: 1'), reason: name);
+        expect(RegExp(r'Align\(').allMatches(code).length, RegExp(r'widthFactor: 1').allMatches(code).length);
+      }
     });
 
     test('but not where a state may reorder its items', () {
