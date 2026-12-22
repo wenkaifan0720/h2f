@@ -864,6 +864,8 @@ class Emitter {
         _emittedPlainGridIds.clear();
         _emittedTableBoxIds.clear();
         _emittedPlainTableIds.clear();
+        _portFillers.clear();
+        _plainGridNodes.clear();
         if (_bandCaches != null) {
           _bandCaches = _LoweringCache(_owned, this)
             ..forceFlexLineIds.addAll(_forceFlexLineIds)
@@ -1231,7 +1233,10 @@ class Emitter {
     if (!_marginEdges(root).isZero) return false;
     final hasFixedH = h != null && h.isPx;
     final rootAbs = _absAt[root] ?? const <Node>[];
-    final hasNonFixedRootAbs = rootAbs.any((a) => a['position'] != 'fixed');
+    // What only a screen reader meets stays where it stands in the flow.
+    bool unseen(Node a) =>
+        _srOnly(a) && const ['left', 'top', 'right', 'bottom'].every((s) => (a[s] ?? 'auto') == 'auto');
+    final hasNonFixedRootAbs = rootAbs.any((a) => a['position'] != 'fixed' && !unseen(a));
     if (hasNonFixedRootAbs && !hasFixedH) return false;
     if (rootAbs.any((a) => a['position'] == 'fixed') && !allowFixed) return false;
     if (_floatsIn(root) || _scrolls(root)) return false;
@@ -1262,7 +1267,7 @@ class Emitter {
       final hasRootOrFixedState = _elements.any((e) {
         if (e == root || _isSrHiddenInput(e)) return false;
         if (e['position'] == 'fixed') return !allowFixed;
-        if (_isAbs(e) && atRootCb(e)) return !hasFixedH;
+        if (_isAbs(e) && atRootCb(e)) return !hasFixedH && !unseen(e);
         return e.states.values.any((d) {
           final p = d.style['position'];
           return (p == 'fixed' && !allowFixed) || (p == 'absolute' && atRootCb(e) && !hasFixedH);
@@ -2854,7 +2859,8 @@ class Emitter {
           // `inline-flex` box is shrink-to-fit, not stretched to a tight width.
           final finiteH =
               ctx.parent != Parent.flexLine &&
-              ((h != null && h.isFixed) || ((h == null || h.isAuto) && ctx.tightH)) &&
+              ((h != null && h.isFixed) ||
+                  ((h == null || h.isAuto || (!options.referenceOnly && _isFullHeightShare(n))) && ctx.tightH)) &&
               fsLegend == null;
           final boundedH = (h != null && h.isFixed) || ctx.boundedH;
           final flexTightW =
@@ -4632,11 +4638,25 @@ class Emitter {
   /// Those of [_boundedFlexSlotNodes] in a row as wide as its content.
   final Set<Node> _contentFlexSlotNodes = {};
   final Set<Node> _plainRowNodes = {};
+
+  /// Grids lowered to stock `Row`s and `Column`s, which give their cells their
+  /// widths without asking for the cells' own.
+  final Set<Node> _plainGridNodes = {};
   final Set<Node> _fitRigidSlotNodes = {};
 
   /// Items a stock `Row` lays out in unbounded width: neither `Flexible` nor
   /// `Expanded`, so as wide as their content.
   final Set<Node> _naturalSlotNodes = {};
+
+  /// Items a stock `Row` may hand less than their content asks for
+  /// ([_Flex._slack]), and the room left for each where it is known, by what
+  /// the others ask for in any font and in their own.
+  final Set<Node> _slackSlotNodes = {};
+
+  /// Whether text is reckoned close to its width in its own font, with no
+  /// margin to spare ([_Flex._widestItem]).
+  bool _closeText = false;
+  final Map<Node, ({double any, double own})> _slotRooms = {};
 
   static bool _hasStatefulTableControl(Node n) {
     if (n.tag == 'input' || n.tag == 'select' || n.tag == 'textarea' || n.tag == 'details') return true;
@@ -5075,7 +5095,7 @@ class Emitter {
     final tableRows = <X>[];
     for (final r in rows) {
       final rowCells = <X>[
-        for (final td in r.cells) _box(td, const Ctx(Parent.column, tightW: true)),
+        for (final td in r.cells) _cellBox(td),
       ];
       tableRows.add(
         Call(
@@ -5146,6 +5166,29 @@ class Emitter {
         ]),
       },
     );
+  }
+
+  /// The box of [td], a cell of a stock `Table`. Its height is the least its
+  /// row may be, which its content deepens (CSS 2.1 17.5.3).
+  X _cellBox(Node td) {
+    final box = _box(td, const Ctx(Parent.column, tightW: true));
+    final high = _bb(td, 'height', horizontal: false);
+    if (options.referenceOnly || high == null || !high.isPx) return box;
+    X deepened(X x) {
+      if (x is Ref) return _withBody(x, deepened(x.body));
+      if (x is! Call || x.named['constraints'] != null) return x;
+      final stated = x.named['height'];
+      if (stated == null || !(x.name == 'Container' || (x.name == 'SizedBox' && x.named['width'] == null))) return x;
+      return Call(
+        x.name == 'Container' ? 'Container' : 'ConstrainedBox',
+        named: {
+          for (final MapEntry(:key, :value) in x.named.entries)
+            if (key == 'height') 'constraints': Call('BoxConstraints', named: {'minHeight': value}) else key: value,
+        },
+      );
+    }
+
+    return deepened(box);
   }
 
   /// [n]'s key where the build asks for them (`--keys`).
@@ -12361,7 +12404,9 @@ class Emitter {
   /// their shared children merge in place instead of cloning entire subtrees:
   /// - `Row` <-> `Column` -> `Flex(direction: Axis.horizontal | Axis.vertical)`
   /// - `ClipRRect` <-> `ClipRect` -> `ClipRRect(borderRadius: ... | BorderRadius.zero)`
+  /// - `Expanded(child: x)` <-> `x` -> `Expanded(flex: 1 | 0, child: x)`
   List<X>? _unifyLayoutWrappers(List<X> xs) {
+    if (_unifyExpanded(xs) case final items?) return items;
     if (xs.every((x) => x is Call && x.pos.isEmpty && (x.name == 'Row' || x.name == 'Column'))) {
       final calls = xs.cast<Call>();
       if (calls.any((c) => c.name == 'Row') && calls.any((c) => c.name == 'Column')) {
@@ -12402,6 +12447,43 @@ class Emitter {
       }
     }
     return null;
+  }
+
+  /// An item of a line that is `Expanded` or `Flexible` in some bands and as
+  /// wide as its content, or of a stated width, in others: that widget in all of
+  /// them, with a flex of 0 where it is not, which a `Flex` lays out as it does
+  /// an item that is not flexible. Null where the bands do not share its content.
+  List<X>? _unifyExpanded(List<X> xs) {
+    if (options.referenceOnly || _variants != null) return null;
+    final name = xs.whereType<Call>().map((c) => c.name).where((s) => s == 'Expanded' || s == 'Flexible').firstOrNull;
+    if (name == null) return null;
+    bool flexible(X x) => x is Call && x.name == name && x.pos.isEmpty && x.named['key'] == null;
+    if (xs.every(flexible)) return null;
+    if (xs.any((x) => !flexible(x) && ((x is! Call && x is! Ref) || _isParentDataWidget(x)))) return null;
+    X content(X x) => flexible(x) ? (x as Call).named['child']! : x;
+    X held(X x) =>
+        x is Call && x.name == 'SizedBox' && x.pos.isEmpty && x.named['width'] != null && x.named['height'] == null
+        ? x.named['child'] ?? x
+        : x;
+    final first = held(content(xs.first)), ids = _outerIds(first);
+    for (final x in xs.skip(1)) {
+      final own = held(content(x));
+      if (!_same(own, first) && !_outerIds(own).any(ids.contains)) return null;
+    }
+    final sized = xs.any((x) => !flexible(x) && !identical(held(x), x));
+    return [
+      for (final x in xs)
+        Call(
+          name,
+          named: {
+            if (x case final Call c when flexible(x)) ...c.named else 'flex': const Lit('0'),
+            if (flexible(x) && (x as Call).named['flex'] == null) 'flex': const Lit('1'),
+            'child': sized && identical(held(content(x)), content(x))
+                ? Call('SizedBox', named: {'child': content(x)})
+                : content(x),
+          },
+        ),
+    ];
   }
 
   bool _sameForHeader(ForX a, ForX b) =>
@@ -24273,6 +24355,32 @@ class _FocusStateState extends State<_FocusState> {
     _ => x,
   };
 
+  /// The boxes as deep at least as what they scroll in (`min-height: 100%`).
+  /// The scroller ([_scroller]) sees to it, which alone can name that depth: the
+  /// box may also stand in a state or a band where it is another.
+  final Set<Node> _portFillers = Set.identity();
+
+  /// Whether [k] is all that scrolls down in [n], of the depth [n] is given,
+  /// and is no less deep than it.
+  bool _fillsPort(Node n, Node k) {
+    final least = parseLen(k['min-height']);
+    return !options.referenceOnly &&
+        _scrollsOn(n, 'y') &&
+        !_scrollsOn(n, 'x') &&
+        !_holdsSticky(n) &&
+        n['pointer-events'] != 'none' &&
+        !_Grid._hasStickyOrScroll(k) &&
+        (_padding(n) + _border(n)).v == 0 &&
+        least != null &&
+        least.share == 1 &&
+        least.px == 0 &&
+        !least.viewport &&
+        (_borderBox(k) || (_padding(k) + _border(k)).v == 0) &&
+        (_bb(k, 'height', horizontal: false)?.isAuto ?? true) &&
+        (k['max-height'] ?? 'none') == 'none' &&
+        !_hasIntrinsicMeasuringAncestor(n);
+  }
+
   bool _canNativeScroll(Node n, X child, {required bool horizontal}) {
     if (options.referenceOnly || _holdsSticky(n) || n['pointer-events'] == 'none') return false;
     if (n.elementKids.any(_Grid._hasStickyOrScroll)) return false;
@@ -24306,6 +24414,21 @@ class _FocusStateState extends State<_FocusState> {
       if (sy && !sx && !options.referenceOnly) {
         final bare = _withoutTallBox(child);
         if (!identical(bare, child) && _canNativeScroll(n, bare, horizontal: false)) child = bare;
+      }
+      if (sy && _inFlow(n).any(_portFillers.contains)) {
+        final filler = Call(
+          'ConstrainedBox',
+          named: {
+            'constraints': Call('BoxConstraints', named: {'minHeight': const Lit('box.maxHeight', k: false)}),
+            'child': _withoutTallBox(child),
+          },
+        );
+        return Call(
+          'LayoutBuilder',
+          named: {
+            'builder': Fn('context, box', Call('SingleChildScrollView', named: {'child': filler})),
+          },
+        );
       }
       if ((sx != sy && _canNativeScroll(n, child, horizontal: sx)) ||
           (sx && sy && !options.referenceOnly && _canNativeScroll(n, child, horizontal: false))) {

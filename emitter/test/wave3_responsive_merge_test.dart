@@ -451,7 +451,7 @@ void main() {
                 'max': 599,
                 'style': {
                   'display': 'grid',
-                  'grid-template-columns': '1fr 1fr',
+                  'grid-template-columns': 'repeat(auto-fit, minmax(90px, 1fr))',
                   'column-gap': '8px',
                   'padding-top': '8px',
                   'padding-bottom': '8px',

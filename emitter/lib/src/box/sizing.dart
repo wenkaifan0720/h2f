@@ -169,6 +169,44 @@ extension _Sizing on Emitter {
     return content;
   }
 
+  /// The height a ratio gives a box of a stated width, which is stated then
+  /// too: an `IntrinsicHeight` asks what is in a `SizedBox(width: ...)` for its
+  /// depth at the room round it, where an `AspectRatio` answers with that
+  /// room's. Null where something may lay it out narrower than it states.
+  double? _ratioHeight(Node n, Ctx ctx, _Sizes s, Edges inset) {
+    final w = s.w, ratio = s.ratio;
+    if (options.referenceOnly || !s.byRatio || w == null || !w.isPx || ctx.parent == Parent.flexLine) return null;
+    if (s.ratioOfContent && !inset.isZero) return null;
+    if (_boundedFlexSlotNodes.contains(n) || _slackSlotNodes.contains(n) || !_askedForDepth(n)) return null;
+    var wide = w.px;
+    final most = _bb(n, 'max-width', horizontal: true), least = _bb(n, 'min-width', horizontal: true);
+    if (most != null && !most.isAuto && most.keyword != 'none') {
+      if (!most.isPx) return null;
+      wide = math.min(wide, most.px);
+    }
+    if (least != null && !least.isAuto) {
+      if (!least.isPx) return null;
+      wide = math.max(wide, least.px);
+    }
+    return wide / ratio!;
+  }
+
+  /// Whether a stock `Row` round [n] stretches its cells to the deepest one, so
+  /// that an `IntrinsicHeight` asks for [n]'s depth.
+  bool _askedForDepth(Node n) {
+    for (var c = n, p = n.parent; p != null; c = p, p = p.parent) {
+      if (_isAbs(c)) return false;
+      final d = _display(p);
+      final line = d == 'grid' || d == 'inline-grid'
+          ? _plainGridNodes.contains(p)
+          : (d == 'flex' || d == 'inline-flex') && !_columnFlex(p);
+      final self = c['align-self'] ?? 'auto';
+      if (line && const {'normal', 'stretch'}.contains(self == 'auto' ? p['align-items'] ?? 'normal' : self)) return true;
+      if (_bb(p, 'height', horizontal: false)?.isPx ?? false) return false;
+    }
+    return false;
+  }
+
   X _aspectRatioExpr(Node n, double ratio) {
     if (!options.referenceOnly) {
       final nat = _natural[n];
@@ -220,7 +258,7 @@ extension _Sizing on Emitter {
           (replaced || _clips(n) || singleReplacedKid || emptyBox) &&
           _ratioOneLine(n) == null &&
           (hasFixedAxis || ((ctx.tightW || ctx.fillW) && _ratioUnasked(n, ctx, replaced: replaced)));
-      if (canNativeAspect) {
+      if (canNativeAspect && _ratioHeight(n, ctx, s, inset) == null) {
         body = Call('AspectRatio', named: {'aspectRatio': _aspectRatioExpr(n, ratio!), 'child': body ?? Call('SizedBox')});
         if (!hasFixedAxis && h == null) {
           if (_effectiveMaxWidthPx(n) case final maxW? when maxW > 0) {
@@ -231,7 +269,7 @@ extension _Sizing on Emitter {
             );
           }
         }
-      } else {
+      } else if (!canNativeAspect) {
         _usesCssBox = true;
         final fillReplacedOnly = _inFlow(n).isNotEmpty &&
             _inFlow(n).every(
@@ -331,10 +369,13 @@ extension _Sizing on Emitter {
           resolvedShareH = v;
         }
       }
+      final ratioH = body is Call && body.name == 'RatioBox' ? null : _ratioHeight(n, ctx, s, inset);
       final sh = h != null && h.isFixed
           ? _nonNegLenX(h)
           : resolvedShareH != null
           ? nx(resolvedShareH)
+          : ratioH != null
+          ? nx(ratioH)
           : (replaced && hAuto && natH != null && !naturalBox ? nx(natH) : null);
       if (((w?.share != null && !_plainExpandedNodes.contains(n)) || (h?.share != null && resolvedShareH == null)) &&
           ctx.parent != Parent.flexLine) {
@@ -790,6 +831,24 @@ extension _Sizing on Emitter {
       if (anc != null) return math.max(0.0, anc * ph.share! + ph.px - insetV);
     }
     return null;
+  }
+
+  /// The width of [p]'s content box where it is a stated length, or a share of
+  /// one, that no other declaration of [p]'s changes.
+  double? _definiteContentWidth(Node? p) {
+    if (p == null || p.ranges.any((r) => r.style.keys.any(const {'width', 'padding-left', 'padding-right'}.contains))) {
+      return null;
+    }
+    final w = _bb(p, 'width', horizontal: true);
+    if (w == null || w.keyword != null || w.viewport || w.dart != null) return null;
+    for (final bound in const ['min-width', 'max-width']) {
+      if (parseLen(p[bound]) case final l? when l.keyword == null && !l.isZero) return null;
+    }
+    final inset = (_padding(p) + _border(p)).h;
+    if (w.isPx) return math.max(0.0, w.px - inset);
+    if (w.share == null || _isAbs(p)) return null;
+    final above = _definiteContentWidth(p.parent);
+    return above == null ? null : math.max(0.0, above * w.share! + w.px - inset);
   }
 
   /// Whether [n] sits inside a horizontal flex item whose `min-width` is

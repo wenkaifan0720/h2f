@@ -1030,7 +1030,7 @@ void main() {
       expect(code, contains('FlexLine('));
     });
 
-    test('a picture of a stated width keeps the box that asks for its depth at that width', () {
+    test('a picture of a stated width has the depth its ratio gives it stated', () {
       // Without it the grid row asks at the width of its column, and is as
       // deep as a picture that wide.
       String card(Object cover) => _emit(width: 1280, [
@@ -1049,9 +1049,9 @@ void main() {
           ],
         ),
       ]);
-      final wrapped = contains(RegExp(r'(IntrinsicWidth|ShrinkWidth)\('));
-      expect(card(box('cover', const {'width': '240px', 'aspect-ratio': '16 / 9'})), wrapped);
-      expect(card(box('cover', const {'width': '240px', 'height': '135px'})), isNot(wrapped));
+      final byRatio = card(box('cover', const {'width': '240px', 'aspect-ratio': '16 / 9'}));
+      expect(byRatio, contains('width: 240, height: 135'));
+      expect(byRatio, card(box('cover', const {'width': '240px', 'height': '135px'})));
     });
 
     test('a bar as wide as the texts beside it keeps their width', () {
