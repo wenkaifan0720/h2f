@@ -772,6 +772,7 @@ extension _Text on Emitter {
     // line, at the whole pixel under its height so that it cannot grow the row.
     final rowHeldLine =
         !options.referenceOnly &&
+        lh >= 1.0 &&
         singleLineOffGrid &&
         offGrid &&
         fluidFs == null &&
@@ -1694,7 +1695,6 @@ extension _Text on Emitter {
 
     X? dyX;
     if (!options.referenceOnly &&
-        (emitOffGrid || rowHeldLine || fluidLhRatio != null) &&
         floorLineBoxLh == null &&
         pictured == null &&
         !hasGapSpan &&
@@ -1703,7 +1703,13 @@ extension _Text on Emitter {
       final face = _face(t);
       final m = face == null ? null : fontMetrics(face.file);
       final fs = px(t['font-size']) ?? 16.0;
-      if (m != null &&
+      // Compute baseline compensation when LineBox/rowHeldLine/fluid is active,
+      // when dxX already emits a Transform.translate (zero extra widgets), or
+      // on large display/editorial text (fs >= 18px) where a 1px Skia vs Blink
+      // baseline shift causes prominent visual drift.
+      final wantDy = emitOffGrid || rowHeldLine || fluidLhRatio != null || dxX != null || fs >= 18.0;
+      if (wantDy &&
+          m != null &&
           fs > 0 &&
           plainOut.every(
             (p) =>
@@ -1720,7 +1726,7 @@ extension _Text on Emitter {
               ? 'final a0 = (fs * ${fmt(ascR)}).roundToDouble(); final a = a0 + ((a0 + d) * 0.15 + 0.5).floorToDouble();'
               : 'final a = (fs * ${fmt(ascR)}).roundToDouble();';
           dyX = Lit(
-            '((double fs) { final lh = fs * ${fmt(lhR)}; final d = (fs * ${fmt(descR)}).roundToDouble(); $aExpr final delta = a + ((lh - a - d) / 2).floorToDouble() - (lh + fs * ${fmt(diffR)}) / 2 - (lh.roundToDouble() - lh); return delta < -0.52 ? delta.clamp(-1.5, -0.5).toDouble() : 0.0; })($fsExpr)',
+            '((double fs) { final lh = fs * ${fmt(lhR)}; final d = (fs * ${fmt(descR)}).roundToDouble(); $aExpr final delta = a + ((lh - a - d) / 2).floorToDouble() - ((lh + fs * ${fmt(diffR)}) / 2).roundToDouble(); return delta < -0.52 ? delta.clamp(-1.5, -0.5).toDouble() : 0.0; })($fsExpr)',
             k: false,
           );
         } else if (fluidFs == null &&
@@ -1728,9 +1734,42 @@ extension _Text on Emitter {
           final blinkAscent = pa0 + ((lh - pa0 - pd0) / 2).floorToDouble();
           final k = fs / m.upem;
           final metricDiff = (m.ascent + m.descent) * k;
-          final lhRound = lh.roundToDouble();
-          final skiaBase = (lh + metricDiff) / 2 + (lhRound - lh);
-          final delta = blinkAscent - skiaBase;
+          final effLh = floorLh ?? lh;
+          // Under TextLeadingDistribution.even, SkParagraph paints glyphs at
+          // round((effLh + metricDiff) / 2), while LineMetrics.baseline reports
+          // (effLh + metricDiff) / 2 + (round(effLh) - effLh). Account for any
+          // shift RenderLineBox._box applies using the reported baseline, and
+          // for cross-axis centering/end alignment when rowHeldLine floors the
+          // box height from `lh` down to `effLh`.
+          final asc = (effLh + metricDiff) / 2;
+          final skiaPainted = asc.roundToDouble();
+          final skiaReported = asc + (effLh.roundToDouble() - effLh);
+          final lineBoxShift = (emitOffGrid && (blinkAscent - skiaReported) >= -0.5 - 1e-4)
+              ? (blinkAscent - skiaReported)
+              : 0.0;
+          var rowAlignShift = 0.0;
+          if (rowHeldLine && effLh < lh) {
+            final runItem = _isFlexBox(n) && kids.length == 1 && kids.single is Run;
+            Node? cur = runItem ? null : n;
+            for (
+              var p = runItem ? n : _boxParent(n);
+              p != null && !identical(p, page.root);
+              cur = p, p = _boxParent(p)
+            ) {
+              if (_oneRow(p)) {
+                final selfAlign = cur == null ? 'auto' : (cur['align-self'] ?? 'auto');
+                final al = selfAlign == 'auto' ? (p['align-items'] ?? 'stretch') : selfAlign;
+                if (al == 'center') {
+                  rowAlignShift = (lh - effLh) / 2;
+                } else if (al == 'end' || al == 'flex-end') {
+                  rowAlignShift = lh - effLh;
+                }
+                break;
+              }
+              if (!_hasSingleInFlowKid(p)) break;
+            }
+          }
+          final delta = blinkAscent - (skiaPainted + lineBoxShift + rowAlignShift);
           if (delta < -0.52) {
             dyX = nx(double.parse(delta.clamp(-1.5, -0.5).toStringAsFixed(4)));
           }
