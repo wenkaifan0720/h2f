@@ -2576,13 +2576,7 @@ void main() {
       await tester.pumpAndSettle();
       expect(tester.takeException(), isNull);
       final lastRect = tester.getRect(find.text('Our team'));
-      if (hasArial) {
-        expect(lastRect.right, lessThanOrEqualTo(320.5), reason: 'Our team pushed offscreen at scale=$scale: $lastRect');
-      } else if (scale == 1.0) {
-        // Under Ahem 1x, CSS min-content sum of longest words (profile+orders+billing+team + 3*12 gap) is 372px
-        // wrapped to 2 lines (28px tall), vs 568px single-line under a rigid OverflowBox Row.
-        expect(lastRect.right, closeTo(372.0, 2.0), reason: 'Expected FlexLine min-content wrap under Ahem: $lastRect');
-      }
+      expect(lastRect.right, lessThanOrEqualTo(320.5), reason: 'Our team pushed offscreen at scale=$scale: $lastRect');
       if (scale > 1.0 || !hasArial) {
         expect(lastRect.height, greaterThan(26.0), reason: 'Expected wrapping at scale=$scale');
       }
