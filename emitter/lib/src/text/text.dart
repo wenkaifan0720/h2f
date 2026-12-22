@@ -738,10 +738,12 @@ extension _Text on Emitter {
     final allowGapSpanOffGrid = !hasGapSpan || !_inTightHeightAncestor(n);
     final fluidFs = _fluidFontSize(n, t);
     // In plain mode, Skia rounds fractional line-heights to whole pixels
-    // (<= 0.5px on a single line, zero accumulation). Keep `LineBox` for
-    // multi-line paragraphs / `<pre>` blocks where sub-pixel rounding
-    // accumulates across lines, while letting single-line labels and headings
-    // emit clean stock Flutter `Text`.
+    // (e.g. `12.6 -> 13`, `16.5 -> 17`, `34.5 -> 35`). Keep `LineBox` for
+    // multi-line paragraphs / `<pre>` blocks AND for single-line text whose
+    // enclosing vertical flow stacks enough fractional lines to accumulate
+    // >= 0.75px of vertical drift (e.g. mobile single-column card stacks).
+    // Isolated single-line labels, fixed-height controls, and labels dominated
+    // by a taller horizontal-row sibling emit clean stock Flutter `Text`.
     final nBoxW = _bb(n, 'width', horizontal: true);
     final ancLineW = (nBoxW != null && nBoxW.isPx)
         ? nBoxW.px
@@ -752,6 +754,8 @@ extension _Text on Emitter {
     // badges, fixed-height rows) absorbs ±0.5px of Skia line-height rounding
     // with zero cumulative vertical drift on surrounding siblings.
     final inFixedSingleLine = !mayWrapMultiLine && lhFrac <= 0.51 && _inFixedHeightBox(n);
+    final singleLineStackedOffGrid =
+        !mayWrapMultiLine && !hasGapSpan && lhFrac >= 0.25 && !inFixedSingleLine && _singleLineNeedsOffGrid(n, lh);
     final fluidLhRatio = (!options.referenceOnly && oneLine && !hasGapSpan && fluidFs != null && !inFixedSingleLine)
         ? _fluidNumberLineHeight(n, t)
         : null;
@@ -762,6 +766,7 @@ extension _Text on Emitter {
         fluidFs == null &&
         !inFixedSingleLine &&
         (hasHardBreak ||
+            singleLineStackedOffGrid ||
             (mayWrapMultiLine && !hasGapSpan && lhFrac >= 0.25) ||
             (mayWrapMultiLine && lhFrac >= 0.15 && (estTextW > 320 || (wraps && lhFrac >= 0.19 && estTextW > 80))));
     final emitOffGrid = (options.referenceOnly && offGrid) || multiLineOffGrid;
@@ -1783,9 +1788,22 @@ extension _Text on Emitter {
     return false;
   }
 
+  bool _hasSingleInFlowKid(Node p) {
+    var count = 0;
+    for (final k in p.kids) {
+      if (k is Node) {
+        if (_isAbs(k) || _hidden(k) || (k['float'] ?? 'none') != 'none') continue;
+        if (++count > 1) return false;
+      } else if ((k as Run).text.trim().isNotEmpty) {
+        if (++count > 1) return false;
+      }
+    }
+    return count == 1;
+  }
+
   bool _inFixedHeightBox(Node n) {
     var cur = n;
-    for (var depth = 0; depth < 2; depth++) {
+    for (var depth = 0; depth < 4; depth++) {
       final h = _bb(cur, 'height', horizontal: false);
       if (h != null && h.isPx && h.px <= 160 && !_scrollsOn(cur, 'y')) return true;
       final p = _boxParent(cur);
@@ -1793,11 +1811,223 @@ extension _Text on Emitter {
       if (_alignsBaseline(p)) return false;
       final pd = _display(p);
       final isHorizFlex = (pd == 'flex' || pd == 'inline-flex') && !(p['flex-direction'] ?? 'row').startsWith('column');
-      final soleKid = _inFlow(p).where((k) => k is Node || (k as Run).text.trim().isNotEmpty).length == 1;
-      if (!isHorizFlex && !soleKid) return false;
+      if (!isHorizFlex && !_hasSingleInFlowKid(p)) return false;
       cur = p;
     }
     return false;
+  }
+
+  bool _isInlineTextWrapper(Node k) {
+    if (_display(k) != 'inline') return false;
+    if (_Flow._replacedTags.contains(k.tag) || _Flex._formTags.contains(k.tag) || _Flex._embedTags.contains(k.tag)) {
+      return false;
+    }
+    for (final c in _inFlow(k)) {
+      if (c is Node && !_isInlineTextWrapper(c)) return false;
+    }
+    return true;
+  }
+
+  /// Whether [n] sits in a non-wrapping, non-baseline horizontal flex row
+  /// alongside another in-flow sibling whose guaranteed minimum height already
+  /// exceeds [n]'s Skia-rounded height, so rounding `lh` cannot shift the row's
+  /// height or any downstream vertical flow.
+  bool _dominatedByRowSibling(Node n, double lh) {
+    var cur = n;
+    var extraV = (_padding(cur) + _border(cur)).v;
+    for (var depth = 0; depth < 3; depth++) {
+      final p = _boxParent(cur);
+      if (p == null || identical(p, page.root)) return false;
+      final pd = _display(p);
+      final isHorizNoWrapFlex =
+          (pd == 'flex' || pd == 'inline-flex') &&
+          !(p['flex-direction'] ?? 'row').startsWith('column') &&
+          (p['flex-wrap'] ?? 'nowrap') == 'nowrap';
+      if (isHorizNoWrapFlex) {
+        if (_alignsBaseline(p) || (cur['align-self'] ?? '') == 'baseline') return false;
+        if (p.kids.length > 64) return false;
+        final needH = lh.roundToDouble() + 0.5 + extraV + _marginEdges(cur).v;
+        for (final k in _inFlow(p)) {
+          if (k is! Node || identical(k, cur)) continue;
+          final sMarginV = _marginEdges(k).v;
+          final kh = _bb(k, 'height', horizontal: false);
+          if (kh != null && kh.isPx && kh.px + sMarginV >= needH) return true;
+          final kMinH = _bb(k, 'min-height', horizontal: false);
+          if (kMinH != null && kMinH.isPx && kMinH.px + sMarginV >= needH) return true;
+          if (k.text != null && !_inFlow(k).any((c) => c is Node && !_isInlineTextWrapper(c))) {
+            final klh = _lineHeightPx(k.text!);
+            if (klh.floorToDouble() + (_padding(k) + _border(k)).v + sMarginV >= needH) return true;
+          }
+        }
+        return false;
+      }
+      if (!_hasSingleInFlowKid(p) || _scrollsOn(p, 'y')) return false;
+      extraV += _marginEdges(cur).v + (_padding(p) + _border(p)).v;
+      cur = p;
+    }
+    return false;
+  }
+
+  int _gridColSpan(Node k, int cols) {
+    final gc = k['grid-column'] ?? '';
+    final m = RegExp(r'span\s+(\d+)').firstMatch(gc);
+    if (m != null) {
+      final s = int.tryParse(m[1]!);
+      if (s != null && s >= 1) return math.min(s, cols);
+    }
+    final slash = RegExp(r'^(\d+)\s*/\s*(\d+)$').firstMatch(gc.trim());
+    if (slash != null) {
+      final a = int.tryParse(slash[1]!);
+      final b = int.tryParse(slash[2]!);
+      if (a != null && b != null && b > a) return math.min(b - a, cols);
+    }
+    return 1;
+  }
+
+  double _leafSingleLineFracDrift(Node x, {required bool wantUp}) {
+    final t = x.text;
+    if (t == null) return 0.0;
+    final lh = _lineHeightPx(t);
+    final lhRound = lh.roundToDouble();
+    final drift = wantUp ? (lhRound - lh) : (lh - lhRound);
+    if (drift < 0.25) return 0.0;
+    if (_fluidFontSize(x, t) != null) return 0.0;
+    final raw = Emitter._textOf(x);
+    if (raw.trim().isEmpty) return 0.0;
+    // Multi-line text already emits LineBox via mayWrapMultiLine, so only count
+    // single-line leaves that would otherwise drop LineBox and drift vertically.
+    final ws = t['white-space'] ?? x['white-space'] ?? 'normal';
+    final wraps = ws != 'nowrap' && ws != 'pre' && t['text-wrap-mode'] != 'nowrap';
+    final estW = raw.length * (px(t['font-size']) ?? 16.0) * 0.55;
+    final boxW = _bb(x, 'width', horizontal: true);
+    final ancW = (boxW != null && boxW.isPx) ? boxW.px : _ancestorRoomW(x, allowRootFloor: true, bandFloor: true);
+    final availW = math.max(90.0, (ancW ?? 320.0) - (_padding(x) + _border(x)).h);
+    if (raw.contains('\n') || (wraps && estW > availW * 0.78)) return 0.0;
+    if (_inFixedHeightBox(x) || _dominatedByRowSibling(x, lh)) return 0.0;
+    return drift;
+  }
+
+  double _runFracDrift(Node parent, Run r, {required bool wantUp}) {
+    if (r.text.trim().isEmpty) return 0.0;
+    final t = parent.text;
+    if (t == null) return 0.0;
+    final lh = _lineHeightPx(t);
+    final lhRound = lh.roundToDouble();
+    final drift = wantUp ? (lhRound - lh) : (lh - lhRound);
+    if (drift < 0.25 || _fluidFontSize(parent, t) != null) return 0.0;
+    return drift;
+  }
+
+  double _sumKidsVertFracDrift(Node x, List<Kid> inFlow, {required bool wantUp}) {
+    var sum = 0.0;
+    var sawAnonRun = false;
+    for (final k in inFlow) {
+      if (k is Node) {
+        sum += _vertFracDrift(k, wantUp: wantUp);
+      } else if (!sawAnonRun && (k as Run).text.trim().isNotEmpty) {
+        sawAnonRun = true;
+        sum += _runFracDrift(x, k, wantUp: wantUp);
+      }
+      if (sum >= 0.75) return sum;
+    }
+    return sum;
+  }
+
+  /// Worst-case cumulative vertical Skia integer line-height rounding drift
+  /// (capped/short-circuited at 0.75px) in direction [wantUp] across
+  /// single-line fractional-height leaves in [x].
+  double _vertFracDrift(Node x, {required bool wantUp, bool isScopeRoot = false}) {
+    final cache = isScopeRoot
+        ? (wantUp ? _vertFracScopeUpCache : _vertFracScopeDownCache)
+        : (wantUp ? _vertFracUpCache : _vertFracDownCache);
+    if (cache[x] case final cached?) return cached;
+    if (isScopeRoot) {
+      final ref = _vertFracRef;
+      if (ref != null && !(_vertFracPatched?.contains(x) ?? false)) {
+        return cache[x] = ref._vertFracDrift(x, wantUp: wantUp, isScopeRoot: true);
+      }
+    } else {
+      if (_isAbs(x) || _hidden(x)) return cache[x] = 0.0;
+      final h = _bb(x, 'height', horizontal: false);
+      if (h != null && h.isPx && h.px <= 160 && !_scrollsOn(x, 'y')) {
+        return cache[x] = 0.0;
+      }
+    }
+
+    final inFlow = _inFlow(x);
+    final hasBoxKid = inFlow.any((k) => k is Node && !_isInlineTextWrapper(k));
+    final double res;
+    if (!hasBoxKid) {
+      res = _leafSingleLineFracDrift(x, wantUp: wantUp);
+    } else {
+      final d = _display(x);
+      final isHorizNoWrapFlex =
+          (d == 'flex' || d == 'inline-flex') &&
+          !(x['flex-direction'] ?? 'row').startsWith('column') &&
+          (x['flex-wrap'] ?? 'nowrap') == 'nowrap';
+      if (isHorizNoWrapFlex || d == 'table-row') {
+        var best = 0.0;
+        for (final k in inFlow) {
+          final kd = k is Node ? _vertFracDrift(k, wantUp: wantUp) : _runFracDrift(x, k as Run, wantUp: wantUp);
+          if (kd > best) best = kd;
+          if (best >= 0.75) break;
+        }
+        res = best;
+      } else if (d == 'grid' || d == 'inline-grid') {
+        final cols = _Grid._plainGridTracks(x['grid-template-columns'])?.length ?? 1;
+        if (cols >= 2) {
+          var sum = 0.0;
+          var rowBest = 0.0;
+          var colPos = 0;
+          for (final k in inFlow) {
+            final span = k is Node ? _gridColSpan(k, cols) : 1;
+            if (colPos > 0 && colPos + span > cols) {
+              sum += rowBest;
+              if (sum >= 0.75) break;
+              rowBest = 0.0;
+              colPos = 0;
+            }
+            final kd = k is Node ? _vertFracDrift(k, wantUp: wantUp) : _runFracDrift(x, k as Run, wantUp: wantUp);
+            if (kd > rowBest) rowBest = kd;
+            colPos += span;
+            if (colPos >= cols) {
+              sum += rowBest;
+              if (sum >= 0.75) break;
+              rowBest = 0.0;
+              colPos = 0;
+            }
+          }
+          if (sum < 0.75) sum += rowBest;
+          res = sum;
+        } else {
+          res = _sumKidsVertFracDrift(x, inFlow, wantUp: wantUp);
+        }
+      } else {
+        res = _sumKidsVertFracDrift(x, inFlow, wantUp: wantUp);
+      }
+    }
+
+    return cache[x] = res;
+  }
+
+  /// Whether single-line fractional-height text [n] can participate in
+  /// cumulative vertical drift (>= 0.75px) within its enclosing vertical flow
+  /// scope, and therefore needs `LineBox` to preserve exact CSS line height.
+  bool _singleLineNeedsOffGrid(Node n, double lh) {
+    if (_inFixedHeightBox(n) || _dominatedByRowSibling(n, lh)) return false;
+    var scopeRoot = page.root;
+    for (var p = n.parent; p != null && !identical(p, page.root); p = p.parent) {
+      if (_isAbs(p)) {
+        scopeRoot = p;
+        break;
+      }
+      final h = _bb(p, 'height', horizontal: false);
+      if (h != null && h.isPx && !_scrollsOn(p, 'y')) {
+        scopeRoot = p;
+        break;
+      }
+    }
+    return _vertFracDrift(scopeRoot, wantUp: lh.roundToDouble() > lh, isScopeRoot: true) >= 0.75;
   }
 
   /// Whether [n] sits in an `align-items: baseline` flex/grid row where a
@@ -1822,8 +2052,8 @@ extension _Text on Emitter {
       if (!const {'block', 'flow-root', 'list-item'}.contains(pd)) break;
     }
     if (row == null) return false;
-    Map<String, String>? firstText(Node x) {
-      if (x.text != null) return x.text;
+    (Node, Map<String, String>)? firstText(Node x) {
+      if (x.text != null) return (x, x.text!);
       for (final k in _inFlow(x)) {
         if (k is Node) {
           final ft = firstText(k);
@@ -1835,21 +2065,24 @@ extension _Text on Emitter {
 
     for (final k in _inFlow(row)) {
       if (k is! Node || identical(k, cur)) continue;
-      final st = firstText(k);
-      if (st == null) continue;
+      final hit = firstText(k);
+      if (hit == null) continue;
+      final (sn, st) = hit;
       if (_cssBaselineOffset(st) != 0) return true;
       final slh = _lineHeightPx(st);
       if ((slh - slh.roundToDouble()).abs() >= 0.25) {
-        // Single-line siblings emit plain Flutter `Text` (no `LineBox`), so they
-        // already share Skia's native baseline unless they may wrap multi-line.
-        final sRaw = Emitter._textOf(k);
-        final sWs = st['white-space'] ?? k['white-space'] ?? 'normal';
+        final sRaw = Emitter._textOf(sn);
+        final sWs = st['white-space'] ?? sn['white-space'] ?? 'normal';
         final sWraps = sWs != 'nowrap' && st['text-wrap-mode'] != 'nowrap';
         final sEstW = sRaw.length * (px(st['font-size']) ?? 16.0) * 0.55;
-        final sBoxW = _bb(k, 'width', horizontal: true);
-        final sAncW = (sBoxW != null && sBoxW.isPx) ? sBoxW.px : _ancestorRoomW(k, allowRootFloor: true, bandFloor: true);
-        final sAvailW = math.max(90.0, (sAncW ?? 320.0) - (_padding(k) + _border(k)).h);
-        if (sRaw.contains('\n') || (sWraps && sEstW > sAvailW * 0.78)) return true;
+        final sBoxW = _bb(sn, 'width', horizontal: true);
+        final sAncW = (sBoxW != null && sBoxW.isPx) ? sBoxW.px : _ancestorRoomW(sn, allowRootFloor: true, bandFloor: true);
+        final sAvailW = math.max(90.0, (sAncW ?? 320.0) - (_padding(sn) + _border(sn)).h);
+        if (sRaw.contains('\n') ||
+            (sWraps && sEstW > sAvailW * 0.78) ||
+            _singleLineNeedsOffGrid(sn, slh)) {
+          return true;
+        }
       }
     }
     return false;

@@ -805,5 +805,53 @@ void main() {
       expect(cseDart, isNot(contains('?(')));
       expect(cseDart, contains('constraints.maxHeight.isFinite || constraints.minHeight > 0'));
     });
+
+    test('responsive width:100% height:auto SVG with out-of-viewBox path preserves aspect ratio without hardcoded vh', () {
+      // Default overflow: hidden with width: 100%; height: auto has zero letterbox margins
+      // (w/h == vw/vh), so stock SvgPicture.string renders and clips directly without LayoutBuilder.
+      final clippedDart = _emit(
+        _el(
+          'body',
+          id: 'e0',
+          style: const {'display': 'block', 'width': '358px'},
+          kids: [
+            _el(
+              'svg',
+              id: 'banner',
+              style: const {'display': 'block', 'width': '100%', 'height': 'auto'},
+              svg: '<svg width="380" height="132" viewBox="0 0 380 132" xmlns="http://www.w3.org/2000/svg">'
+                  '<path transform="translate(-22 0)" d="M0 132V72A32 32 0 0 1 64 72V132Z" fill="#783e2c"/></svg>',
+            ),
+          ],
+        ),
+        options: const Options(states: false),
+      );
+      expect(clippedDart, contains('SvgPicture.string('));
+      expect(clippedDart, isNot(contains('LayoutBuilder')));
+      expect(clippedDart, isNot(contains(', 132)')));
+
+      // When overflow="visible" IS set on width: 100%; height: auto, LayoutBuilder must
+      // derive height dynamically from box.maxHeight (or w * vh/vw), never hardcode vh (132).
+      final visibleDart = _emit(
+        _el(
+          'body',
+          id: 'e0',
+          style: const {'display': 'block', 'width': '358px'},
+          kids: [
+            _el(
+              'svg',
+              id: 'bannerVis',
+              style: const {'display': 'block', 'width': '100%', 'height': 'auto', 'overflow': 'visible'},
+              svg: '<svg viewBox="0 0 380 132" overflow="visible" xmlns="http://www.w3.org/2000/svg">'
+                  '<path transform="translate(-22 0)" d="M0 132V72A32 32 0 0 1 64 72V132Z" fill="#783e2c"/></svg>',
+            ),
+          ],
+        ),
+        options: const Options(states: false),
+      );
+      expect(visibleDart, contains('LayoutBuilder'));
+      expect(visibleDart, contains('box.maxHeight.isFinite'));
+      expect(visibleDart, isNot(contains(', 132)')));
+    });
   });
 }

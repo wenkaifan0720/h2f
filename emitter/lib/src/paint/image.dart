@@ -3191,12 +3191,28 @@ extension _ResponsiveSvg on Emitter {
     final cssHStr = srcNode?['height']?.trim();
     final cssW = cssWStr == null ? null : px(cssWStr);
     final cssH = cssHStr == null ? null : px(cssHStr);
+    final cssWAuto = cssWStr == 'auto';
+    final cssHAuto = cssHStr == 'auto';
     final wAttrRaw = (cssWStr != null && cssWStr.isNotEmpty) ? cssWStr : openAttrs['width']?.trim();
     final hAttrRaw = (cssHStr != null && cssHStr.isNotEmpty) ? cssHStr : openAttrs['height']?.trim();
     final wIsPct = cssW == null && wAttrRaw != null && wAttrRaw.endsWith('%');
     final hIsPct = cssH == null && hAttrRaw != null && hAttrRaw.endsWith('%');
-    final staticW = cssW != null && cssW > 0 ? cssW : dims.$1;
-    final staticH = cssH != null && cssH > 0 ? cssH : dims.$2;
+    final wIsAuto = cssWAuto || wAttrRaw == null || wAttrRaw.isEmpty || wAttrRaw == 'auto';
+    final hIsAuto = cssHAuto || hAttrRaw == null || hAttrRaw.isEmpty || hAttrRaw == 'auto';
+    final staticW = cssW != null && cssW > 0 ? cssW : (cssWAuto ? null : dims.$1);
+    final staticH = cssH != null && cssH > 0 ? cssH : (cssHAuto ? null : dims.$2);
+    final hasNonAutoCssAspect =
+        srcNode != null &&
+        (srcNode['aspect-ratio']?.trim() ?? 'auto') != 'auto' &&
+        (srcNode['aspect-ratio']?.trim() ?? '').isNotEmpty;
+    final hasCrossClampW =
+        srcNode != null &&
+        ((srcNode['min-width']?.trim() ?? '0px') != '0px' && (srcNode['min-width']?.trim() ?? 'auto') != 'auto' ||
+            (srcNode['max-width']?.trim() ?? 'none') != 'none');
+    final hasCrossClampH =
+        srcNode != null &&
+        ((srcNode['min-height']?.trim() ?? '0px') != '0px' && (srcNode['min-height']?.trim() ?? 'auto') != 'auto' ||
+            (srcNode['max-height']?.trim() ?? 'none') != 'none');
 
     String cleanRootAttrs(String rawOpen) => rawOpen
         .substring(4, rawOpen.length - 1)
@@ -3294,6 +3310,15 @@ extension _ResponsiveSvg on Emitter {
 
     // Case 2b: Dynamic percentage root dimension (`FluidRow` width="100%" height="24", `DrawHalfWide` width="50%", `DrawFluidBox` overflow="visible", `TallClip` width="24" height="100%").
     if (wIsPct || hIsPct) {
+      // When one axis is percentage and the other is unconstrained `auto` (with
+      // no overriding CSS `aspect-ratio` or cross-axis min/max clamp), CSS sizes
+      // the SVG at the exact `viewBox` aspect ratio (`vw / vh`), leaving zero
+      // letterbox margins. When `overflow` is clipped (default), stock
+      // `SvgPicture.string` already renders and clips to the exact `viewBox`.
+      if (!overflowVisible && !hasNonAutoCssAspect) {
+        if (wIsPct && !hIsPct && hIsAuto && staticH == null && !hasCrossClampH) return null;
+        if (hIsPct && !wIsPct && wIsAuto && staticW == null && !hasCrossClampW) return null;
+      }
       final wFactor = wIsPct ? ((double.tryParse(wAttrRaw.substring(0, wAttrRaw.length - 1).trim()) ?? 100.0) / 100.0) : null;
       final hFactor = hIsPct ? ((double.tryParse(hAttrRaw.substring(0, hAttrRaw.length - 1).trim()) ?? 100.0) / 100.0) : null;
       // When the parent constraint is finite (`FlexCell(crossSizeFraction:)` or `FractionallySizedBox`),
@@ -3313,12 +3338,26 @@ extension _ResponsiveSvg on Emitter {
           break;
         }
       }
-      final wExpr = wFactor != null
-          ? '(box.maxWidth.isFinite && box.maxWidth > 0 ? box.maxWidth : MediaQuery.sizeOf(context).width${wFactor == 1.0 ? '' : ' * ${_fmtSvgNum(wFactor)}'})'
-          : (staticW != null && staticW > 0 ? _fmtSvgNum(staticW) : _fmtSvgNum(vw));
-      final hExpr = hFactor != null
-          ? '(box.maxHeight.isFinite && box.maxHeight > 0 ? box.maxHeight : ${hasDefiniteHeightParent ? 'MediaQuery.sizeOf(context).height${hFactor == 1.0 ? '' : ' * ${_fmtSvgNum(hFactor)}'}' : _fmtSvgNum(staticH != null && staticH > 0 ? staticH : vh)})'
-          : (staticH != null && staticH > 0 ? _fmtSvgNum(staticH) : _fmtSvgNum(vh));
+      final dynamicW = wFactor != null || staticW == null || staticW <= 0;
+      final dynamicH = hFactor != null || staticH == null || staticH <= 0;
+      final wFallback = wFactor != null
+          ? 'MediaQuery.sizeOf(context).width${wFactor == 1.0 ? '' : ' * ${_fmtSvgNum(wFactor)}'}'
+          : (hFactor != null
+                ? '(${hasDefiniteHeightParent ? 'MediaQuery.sizeOf(context).height${hFactor == 1.0 ? '' : ' * ${_fmtSvgNum(hFactor)}'}' : _fmtSvgNum(vh)}) * ${_fmtSvgNum(vw / vh)}'
+                : _fmtSvgNum(staticW != null && staticW > 0 ? staticW : vw));
+      final hFallback = hFactor != null
+          ? (hasDefiniteHeightParent
+                ? 'MediaQuery.sizeOf(context).height${hFactor == 1.0 ? '' : ' * ${_fmtSvgNum(hFactor)}'}'
+                : _fmtSvgNum(staticH != null && staticH > 0 ? staticH : vh))
+          : (wFactor != null
+                ? '(box.maxWidth.isFinite && box.maxWidth > 0 ? box.maxWidth : $wFallback) * ${_fmtSvgNum(vh / vw)}'
+                : _fmtSvgNum(staticH != null && staticH > 0 ? staticH : vh));
+      final wExpr = dynamicW
+          ? '(box.maxWidth.isFinite && box.maxWidth > 0 ? box.maxWidth : $wFallback)'
+          : _fmtSvgNum(staticW);
+      final hExpr = dynamicH
+          ? '(box.maxHeight.isFinite && box.maxHeight > 0 ? box.maxHeight : $hFallback)'
+          : _fmtSvgNum(staticH);
       final escKept = _escapeDartTemplateLiteral(keptAttrs);
       final escDefs = _escapeDartTemplateLiteral(defsPart);
       final escBody = _escapeDartTemplateLiteral(bodyPart);
