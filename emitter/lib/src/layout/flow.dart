@@ -804,6 +804,14 @@ extension _Flow on Emitter {
             : txt;
       }
       final node = kn!;
+      if (tightH && tightW && top == 0 && bottom == 0 && _fillsPort(n, node)) {
+        _portFillers.add(node);
+        if (_plainBlockWhy(node, 0, 0) == null) {
+          stats.plainFlows++;
+          return _buildPlainChild(node, 0, 0);
+        }
+        _portFillers.remove(node);
+      }
       final nodeMaxW = parseLen(node['max-width']);
       final okNodeMaxW = nodeMaxW == null ||
           nodeMaxW.keyword == 'none' ||
@@ -811,7 +819,9 @@ extension _Flow on Emitter {
       if (top == 0 &&
           bottom == 0 &&
           _isFullHeightShare(node) &&
-          (tightH || _statedRatio(n) != null) &&
+          (tightH ||
+              _statedRatio(n) != null ||
+              (!options.referenceOnly && (_bb(n, 'height', horizontal: false)?.isFixed ?? false))) &&
           !_inClosedDetails(node) &&
           !_scrolls(node) &&
           node['position'] != 'sticky' &&
@@ -991,7 +1001,7 @@ extension _Flow on Emitter {
     final contentTall = _contentTall(n, flex: true);
     final aligned = !contentTall && _alignedItem(n);
     final shrinkWrapH = !options.referenceOnly && (_isAbs(n) || n['position'] == 'sticky');
-    final minH = parseLen(n['min-height']);
+    final minH = _portFillers.contains(n) ? _bb(n, 'min-height', horizontal: false) : parseLen(n['min-height']);
     final noFreeSpaceGrow = !options.referenceOnly &&
         contentTall &&
         !tightH &&
@@ -1204,7 +1214,8 @@ extension _Flow on Emitter {
         !tightH &&
         !hasFixedH &&
         (parseLen(n['max-height'])?.keyword ?? 'none') == 'none' &&
-        !_clips(n) &&
+        // Only a flex column makes an item that clips shorter than its content.
+        (!_clips(n) || (n.parent != null && !_columnFlex(n.parent!))) &&
         !hasGrow &&
         !hasAutoTop &&
         !hasAutoBottom &&
@@ -1230,6 +1241,38 @@ extension _Flow on Emitter {
       return (kn['max-height'] ?? 'none') == 'none';
     }
 
+    // The one item that may be shorter than its content, where all the others
+    // keep theirs: a list that scrolls under a heading. It gives up what the
+    // column is short of (css-flexbox-1 9.7), as a loose `Flexible` does.
+    bool givesWay(Node k) =>
+        !k.hasRepeat &&
+        (_num(k['flex-grow']) ?? 0) == 0 &&
+        (_num(k['flex-shrink']) ?? 1) > 0 &&
+        _scrollsOn(k, 'y') &&
+        _leastZero(k, row: false) &&
+        (parseLen(k['flex-basis'])?.isAuto ?? true) &&
+        (_bb(k, 'height', horizontal: false)?.isAuto ?? true) &&
+        (k['max-height'] ?? 'none') == 'none';
+    final shortened =
+        !options.referenceOnly &&
+            stretch &&
+            safeFlexH &&
+            boundedH &&
+            !reverse &&
+            !hasGrow &&
+            !hasAutoTop &&
+            !hasAutoBottom &&
+            justify == 'MainAxisAlignment.start'
+        ? kids.whereType<Node>().where(givesWay).firstOrNull
+        : null;
+    // An item of a stated height shrinks with it, down to its content (4.5).
+    bool keepsHeight(Kid k) =>
+        k is! Node ||
+        (_num(k['flex-shrink']) ?? 1) == 0 ||
+        (unshrinkableColKid(k) &&
+            (parseLen(k['flex-basis'])?.isAuto ?? true) &&
+            (_bb(k, 'height', horizontal: false)?.isAuto ?? true));
+    final shortens = shortened != null && kids.every((k) => identical(k, shortened) || keepsHeight(k));
     final canOverflowCol = !options.referenceOnly &&
         !contentTall &&
         !aligned &&
@@ -1284,7 +1327,8 @@ extension _Flow on Emitter {
         !canFixedJustify &&
         !canMinHJustify &&
         !canOverflowCol &&
-        !canOverflowUnstretchedRow) {
+        !canOverflowUnstretchedRow &&
+        !shortens) {
       if (startWhy != null) {
         return no(
           'not as tall as its content: ${_tallWhy(n)}${startWhy == 'not in a flex row or a grid' ? '' : ': $startWhy'}',
@@ -1467,7 +1511,7 @@ extension _Flow on Emitter {
             0,
             flex: true,
             hasNegMargin: hasNegMargin,
-            growsTightH: !options.referenceOnly && safeFlexH && grow > 0 && !inertGrow,
+            growsTightH: !options.referenceOnly && safeFlexH && ((grow > 0 && !inertGrow) || (shortens && identical(k, shortened))),
             allowAutoCenter: stretch || promoteColStretch,
           )
           case final why?) {
@@ -1665,7 +1709,9 @@ extension _Flow on Emitter {
           },
         );
       } else {
-        item = stretch ? _plainChild(kn, mt, mb, tightH: growsTightH) : _fitChild(kn, top: mt, bottom: mb);
+        item = stretch
+            ? _plainChild(kn, mt, mb, tightH: growsTightH || (shortens && identical(kn, shortened)))
+            : _fitChild(kn, top: mt, bottom: mb);
       }
       final baseItem = item;
       if (growsTightH) {
@@ -1684,6 +1730,8 @@ extension _Flow on Emitter {
         item = Call('Expanded', named: {'flex': f == 1 ? null : Lit('$f'), 'child': overflowChild});
       } else if (shrinkFullSvgNodes.contains(kn)) {
         item = Call('Expanded', named: {'child': item});
+      } else if (shortens && identical(kn, shortened)) {
+        item = Call('Flexible', named: {'child': item});
       }
       children.add(_wrapSlotLoop(kn, item));
       autoChildren?.add(_wrapSlotLoop(kn, growsTightH ? item : baseItem));
@@ -2550,9 +2598,21 @@ extension _Flow on Emitter {
     final repW = _bb(k, 'width', horizontal: true);
     final repMaxW = parseLen(k['max-width']);
     final svgAttrW = k.tag == 'svg' ? _svgAttrSize(k, attrsOnly: true).$1 : null;
+    // A block `<svg>` that states no width is as wide as what it is in
+    // (css-images-3 5.1).
+    final fillsLine = !options.referenceOnly &&
+        k.tag == 'svg' &&
+        !flex &&
+        _display(k) == 'block' &&
+        svgAttrW == null &&
+        (repW == null || repW.isAuto) &&
+        (repMaxW == null || repMaxW.keyword == 'none') &&
+        (_bb(k, 'height', horizontal: false)?.isAuto ?? true) &&
+        _svgDims(k.svg ?? '').$3 != null;
     final okPlainReplaced = tagHooks.contains(k.tag) ||
         ((k.tag == 'img' || k.tag == 'svg') &&
             (_isFullWidthShare(k) ||
+                fillsLine ||
                 (repW != null &&
                     repW.isFixed &&
                     (!repW.isPx ||
@@ -2690,9 +2750,11 @@ extension _Flow on Emitter {
         ? const {'flex'}
         : grid
         ? const {'grid'}
-        : const {'block', 'flow-root', 'list-item'};
+        : {'block', 'flow-root', 'list-item', if (!options.referenceOnly) 'table-cell'};
     if (!shapes.contains(_display(n))) return false;
     if (_inClosedDetails(n)) return false;
+    // A cell's content keeps its own depth: the cell places it in the row's.
+    if (_display(n) == 'table-cell') return true;
     final h = _bb(n, 'height', horizontal: false);
     final fitContentH = !options.referenceOnly &&
         h != null &&

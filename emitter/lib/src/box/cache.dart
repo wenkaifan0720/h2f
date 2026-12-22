@@ -704,16 +704,18 @@ extension _CachedLowering on Emitter {
     _boundedFlexSlotNodes,
     _contentFlexSlotNodes,
     _plainExpandedNodes,
+    _slackSlotNodes,
   ];
 
   /// The slot a stock `Row` lowers [n] into, as bits: one for each of
-  /// [_slotSets], and one for the `Row` round it.
+  /// [_slotSets], one for the `Row` round it, and the room there from bit 8 on.
   int _slotsOf(Node n) {
     if (options.referenceOnly) return 0;
     var bits = _plainRowNodes.contains(n.parent) ? 1 : 0;
     for (final (i, slot) in _slotSets.indexed) {
       if (slot.contains(n)) bits |= 2 << i;
     }
+    if (_slotRooms[n] case final room?) bits |= (room.any.floor() + 1) << 8 | (room.own.floor() + 1) << 24;
     return bits;
   }
 
@@ -725,6 +727,8 @@ extension _CachedLowering on Emitter {
     for (final (i, slot) in _slotSets.indexed) {
       bits & (2 << i) != 0 ? slot.add(n) : slot.remove(n);
     }
+    final any = bits >> 8 & 0xffff, own = bits >> 24;
+    any > 0 ? _slotRooms[n] = (any: any - 1.0, own: own - 1.0) : _slotRooms.remove(n);
   }
 
   X _cachedBox(

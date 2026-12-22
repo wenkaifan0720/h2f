@@ -364,7 +364,8 @@ void main() {
       ],
     }, width: 600);
     expect(gridCode, isNot(contains('IntrinsicHeight(')));
-    expect(gridCode, contains(RegExp(r"Tracks\(key: (?:const )?Key\('g'\)")));
+    // Nothing shows how deep the cells are, so they need not be stretched.
+    expect(gridCode, contains(RegExp(r"Row\(key: (?:const )?Key\('g'\), crossAxisAlignment: \.start")));
   });
 
   test('width: 0% never emits FractionallySizedBox(widthFactor: 0) (avoids 0/0 NaN)', () {

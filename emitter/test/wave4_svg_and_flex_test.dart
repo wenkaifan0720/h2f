@@ -602,11 +602,11 @@ void main() {
         id: 'root',
         style: const {'display': 'block', 'width': '400px'},
         kids: [
-          // Reversed flex row forces FlexLine; child 0 has no props (empty FlexCell), child 1 has padding (frame).
+          // Lines stacked upwards force FlexLine; child 0 has no props (empty FlexCell), child 1 has padding (frame).
           _el(
             'div',
             id: 'rev_flex',
-            style: const {'display': 'flex', 'flex-direction': 'row-reverse'},
+            style: const {'display': 'flex', 'flex-direction': 'row', 'flex-wrap': 'wrap-reverse'},
             kids: [
               _el(
                 'div',

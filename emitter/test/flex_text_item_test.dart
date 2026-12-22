@@ -40,9 +40,11 @@ void main() {
     expect(emit({'justify-content': 'flex-end'}), contains('alignment: .topRight,'));
   });
 
-  test('a reversed line stays a FlexLine', () {
+  test('a reversed line is a Row from right to left, its text no wider than it is', () {
     final code = emit({'flex-direction': 'row-reverse'});
-    expect(code, contains('FlexLine(reverse: true,'));
+    expect(code, contains('textDirection: .rtl'));
+    expect(code, contains('widthFactor: 1'));
+    expect(code, isNot(contains('FlexLine(')));
     expect(code, isNot(contains('alignment: .center')));
   });
 }

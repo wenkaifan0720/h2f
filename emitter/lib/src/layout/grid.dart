@@ -17,7 +17,7 @@ extension _Grid on Emitter {
     }
     final forcedTracks = n.id != null && _forceTracksIds.contains(n.id);
     if ((!options.referenceOnly || _allowChecked(n, 'grid', 'C-GRID', 'Tracks', 'Column')) && !forcedTracks) {
-      final condKids = _hasConditionalChildren(n);
+      final condKids = _hasConditionalChildren(n) && (options.referenceOnly || _hasStateToggledChildren(n));
       if ((condKids ? null : _gridColumn(n)) ??
               (condKids ? null : _gridCell(n)) ??
               (!options.referenceOnly && !condKids ? _gridRows(n) : null)
@@ -27,6 +27,7 @@ extension _Grid on Emitter {
       }
     }
     _usesCssBox = true;
+    _plainGridNodes.remove(n);
     final areas = _areas(n['grid-template-areas']);
     // The absolutely positioned boxes this grid is the containing block of
     // are its items too, out of the flow (css-grid-1 9.1): their containing
@@ -139,7 +140,8 @@ extension _Grid on Emitter {
     final display = _display(n);
     if (display != 'grid' && (options.referenceOnly || display != 'inline-grid')) return null;
     const fills = {'1fr', 'minmax(0px, 1fr)', 'minmax(0, 1fr)', '100%'};
-    final columns = (n['grid-template-columns'] ?? 'none').trim();
+    var columns = (n['grid-template-columns'] ?? 'none').trim();
+    if (!options.referenceOnly) columns = _repeatOnce.firstMatch(columns)?[1]?.trim() ?? columns;
     final implicit = (n['grid-auto-columns'] ?? 'auto').trim();
     if (columns != 'none' && columns != 'auto' && !fills.contains(columns)) return null;
     if (columns == 'none' && implicit != 'auto' && !fills.contains(implicit)) return null;
@@ -373,14 +375,26 @@ extension _Grid on Emitter {
         if (k is Node || (k as Run).text.trim().isNotEmpty) k,
     ];
     if (kids.length != 1) return null;
-    final h = _bb(n, 'height', horizontal: false);
+    // A share of a container of a stated size is a size too.
+    Len? given(String axis) {
+      final own = _bb(n, axis, horizontal: axis == 'width');
+      final share = own?.share;
+      if (options.referenceOnly || own == null || own.isPx || share == null || own.viewport || own.px != 0) return own;
+      final room = axis == 'width' ? _definiteContentWidth(n.parent) : _definiteContentHeight(n.parent);
+      return room == null ? own : Len(room * share);
+    }
+
+    final h = given('height');
     if (options.referenceOnly && (h == null || !h.isPx)) return null;
     if (h != null && !h.isAuto && !h.isPx) return null;
     for (final p in const ['min-height', 'max-height']) {
       final l = parseLen(n[p]);
+      // As tall as its item, an `Align` stands in a box held to a least height
+      // with the item placed in all of it.
+      if (!options.referenceOnly && p == 'min-height' && l != null && l.isPx && (h == null || h.isAuto)) continue;
       if (l != null && l.keyword == null && !l.isZero) return no('a least or greatest height');
     }
-    final w = _bb(n, 'width', horizontal: true);
+    final w = given('width');
     final p = n.parent;
     final blockWide =
         display == 'grid' &&
@@ -452,6 +466,20 @@ extension _Grid on Emitter {
         if (c['width'] == null && aw != null) cw = Len(aw);
         if (c['height'] == null && ah != null) ch = Len(ah);
       }
+      // Of the whole size of an area of a stated one, it is that size.
+      bool fills(Len? l) => l != null && l.keyword == null && !l.viewport && l.share == 1 && l.px == 0;
+      if (!options.referenceOnly &&
+          roomW != null &&
+          roomH != null &&
+          roomW > 0 &&
+          roomH > 0 &&
+          fills(cw) &&
+          fills(ch) &&
+          _marginEdges(c).isZero &&
+          (_absAt[n] ?? const []).isEmpty) {
+        stats.plainFlows++;
+        return _box(c, const Ctx(Parent.stack, tightW: true, tightH: true));
+      }
       if (cw == null || !cw.isPx || ch == null || !ch.isPx) {
         if (options.referenceOnly) return no('an item of no stated size');
         if ((cw != null && cw.share != null) || (ch != null && ch.share != null)) {
@@ -519,6 +547,87 @@ extension _Grid on Emitter {
         'child': child,
       },
     );
+  }
+
+  static final _repeatOnce = RegExp(r'^repeat\(\s*1\s*,\s*(.+)\)$');
+
+  /// Whether a state (a hover, an open panel) shows or hides a child of [n] at
+  /// this width, so that its items are not the same ones in every state.
+  bool _hasStateToggledChildren(Node n) {
+    for (final k in n.elementKids) {
+      if (_isAbs(k) || _isSrHiddenInput(k)) continue;
+      final shown = _display(k) != 'none';
+      for (final state in k.states.values) {
+        final d = state.style['display'];
+        if (d != null && (d != 'none') != shown) return true;
+      }
+    }
+    return false;
+  }
+
+  /// The columns of a grid whose tracks and gaps are all shares of its width,
+  /// as the weights of a `Row`: `20% 10% 1fr` with a gap of 5% is 20, 10 and
+  /// the 60 left, with 5 between them. Null where a length in px is among them
+  /// or the shares are not the whole width.
+  ({List<({String kind, double val, bool minZero})> tracks, double gap})? _weightedTracks(Node n) {
+    final raw = (n['grid-template-columns'] ?? 'none').trim();
+    if (!raw.contains('%') || raw.contains('(') || !_widthFromAbove(n, forLayout: true)) return null;
+    final gapLen = parseLen(n['column-gap']);
+    if (gapLen != null && gapLen.keyword == null && (gapLen.px != 0 || gapLen.viewport)) return null;
+    final gap = (gapLen?.share ?? 0) * 100;
+    final parts = <({bool share, double val})>[];
+    for (final t in raw.split(RegExp(r'\s+'))) {
+      final m = RegExp(r'^(\d+(?:\.\d+)?)(%|fr)$').firstMatch(t);
+      final v = m == null ? 0.0 : double.parse(m[1]!);
+      if (m == null || v <= 0) return null;
+      parts.add((share: m[2] == '%', val: v));
+    }
+    if (parts.length < 2) return null;
+    final fr = parts.where((p) => !p.share).fold(0.0, (sum, p) => sum + p.val);
+    final left = 100 - gap * (parts.length - 1) - parts.where((p) => p.share).fold(0.0, (sum, p) => sum + p.val);
+    if (fr > 0 ? left <= 0 || fr < 1 : left.abs() > 0.01) return null;
+    return (
+      tracks: [for (final p in parts) (kind: 'fr', val: p.share ? p.val : left * p.val / fr, minZero: p.share)],
+      gap: gap,
+    );
+  }
+
+  /// Where [k], a grid item that draws nothing, keeps its content when its
+  /// area is deeper than it: at the `start`, `center` or `end`, as an item not
+  /// stretched would stand. Null where its depth shows, or something in it is
+  /// sized or placed by that depth.
+  String? _restsAt(Node k) {
+    final high = _bb(k, 'height', horizontal: false);
+    if ((high != null && !high.isAuto) || _statedRatio(k) != null || _clips(k) || _holdsSticky(k)) return null;
+    if (const {'a', 'button', 'summary'}.contains(k.tag) || !_unseenBox(k, recolored: true)) return null;
+    for (final a in _absAt[k] ?? const <Node>[]) {
+      if ((a['bottom'] ?? 'auto') != 'auto' || (a['top'] ?? 'auto') == 'auto') return null;
+      if ((parseLen(a['top'])?.share ?? 0) != 0 || (parseLen(a['height'])?.share ?? 0) != 0) return null;
+    }
+    final kids = _inFlow(k);
+    final items = kids.whereType<Node>();
+    if (items.any((c) => (parseLen(c['height'])?.share ?? 0) != 0)) return null;
+    String? side(String? v) => switch (v ?? 'normal') {
+      'normal' || 'start' || 'flex-start' => 'start',
+      'center' => 'center',
+      'end' || 'flex-end' => 'end',
+      _ => null,
+    };
+    final d = _display(k);
+    if (const {'block', 'flow-root', 'list-item', 'inline', 'inline-block'}.contains(d)) return 'start';
+    if (d != 'flex' || (k['flex-wrap'] ?? 'nowrap') != 'nowrap') return null;
+    if (_columnFlex(k)) {
+      final parts = items.any(
+        (c) => (_num(c['flex-grow']) ?? 0) > 0 || c['margin-top'] == 'auto' || c['margin-bottom'] == 'auto',
+      );
+      return parts || (k['flex-direction'] ?? '').endsWith('reverse') ? null : side(k['justify-content']);
+    }
+    final across = k['align-items'];
+    if (across == null || across == 'normal' || across == 'stretch') return null;
+    if (items.any((c) => (c['align-self'] ?? 'auto') != 'auto' || c['margin-top'] == 'auto' || c['margin-bottom'] == 'auto')) {
+      return null;
+    }
+    return side(across);
   }
 
   /// Parses an explicit `grid-template-columns` list into native track specs
@@ -598,14 +707,15 @@ extension _Grid on Emitter {
     for (final b in page.bands) {
       if (b <= pwInt && b > bandFloor) bandFloor = b;
     }
-    final baseFloor = math.min(page.width, 360.0);
+    // The narrowest phone still in use, where a column is closest to its words.
+    final baseFloor = page.width > 0 ? math.min(page.width, 320.0) : 320.0;
     if (bandFloor > 0 && bandFloor.toDouble() != baseFloor && _recordBoxes != null) {
       _BoxCache._ancestors(n, _recordBoxes!.bandSensitive);
     }
     var avail = bandFloor > 0 ? bandFloor.toDouble() : baseFloor;
     final selfChrome = (_padding(n) + _border(n)).h + _pxOf(n, 'margin-left') + _pxOf(n, 'margin-right');
     var innerChrome = 0.0;
-    var divisor = 1;
+    var divisor = 1.0;
     for (var cur = n, p = n.parent; p != null; cur = p, p = p.parent) {
       final pw = identical(p, page.root) ? null : _bb(p, 'width', horizontal: true);
       final pFrame = (_padding(p) + _border(p)).h;
@@ -632,7 +742,7 @@ extension _Grid on Emitter {
             }
           }
           avail -= fixedPx;
-          if (frCount > 1) divisor *= frCount;
+          if (frCount > 1) divisor *= frCount / (options.referenceOnly ? 1 : _spanOf(cur, pTracks.length));
         }
       } else if ((pd == 'flex' || pd == 'inline-flex') && !(p['flex-direction'] ?? 'row').startsWith('column')) {
         for (final s in _inFlow(p)) {
@@ -649,6 +759,49 @@ extension _Grid on Emitter {
       innerChrome += pmH;
     }
     return math.max(0.0, avail / divisor - selfChrome);
+  }
+
+  /// How many of the [cols] columns of its grid [k] spans, by its lines.
+  static int _spanOf(Node k, int cols) {
+    final from = (k['grid-column-start'] ?? 'auto').trim(), to = (k['grid-column-end'] ?? 'auto').trim();
+    if (from == '1' && to == '-1') return cols;
+    int? spans(String v) => v.startsWith('span ') ? int.tryParse(v.substring(5).trim()) : null;
+    final a = int.tryParse(from), b = int.tryParse(to);
+    final span = spans(from) ?? spans(to) ?? (a != null && b != null && b > a ? b - a : 1);
+    return span.clamp(1, cols);
+  }
+
+  /// Where the cells of a row all rest ([_restsAt]) where it is deeper than
+  /// they are, as the `CrossAxisAlignment` that keeps them there.
+  String? _rowRestsAt(List<(Node?, String)> cells) {
+    String? all;
+    for (final (k, cross) in cells) {
+      if (k == null) continue;
+      final own = cross != 'CrossAxisAlignment.stretch'
+          ? cross
+          : (_bb(k, 'height', horizontal: false)?.isFixed ?? false)
+          ? 'CrossAxisAlignment.start'
+          : _restsAt(k) == null
+          ? null
+          : 'CrossAxisAlignment.${_restsAt(k)}';
+      if (own == null || (all != null && own != all)) return null;
+      all = own;
+    }
+    return all;
+  }
+
+  /// Whether the positioned boxes of [k] stay between its sides where it is
+  /// [wide] or wider.
+  bool _heldBetweenSides(Node k, double wide) {
+    for (final a in _absAt[k] ?? const <Node>[]) {
+      final left = parseLen(a['left']), width = parseLen(a['width']);
+      if (left == null || left.keyword != null || width == null || width.keyword != null) return false;
+      if (left.viewport || width.viewport || left.px < 0 || (left.share ?? 0) < 0) return false;
+      if (_drawsShadow(a['box-shadow'], inset: false) || (a['transform'] ?? 'none') != 'none') return false;
+      final share = (left.share ?? 0) + (width.share ?? 0);
+      if (share > 1 || left.px + width.px > (1 - share) * wide) return false;
+    }
+    return true;
   }
 
   static int _gcd(int a, int b) => b == 0 ? a : _gcd(b, a % b);
@@ -689,12 +842,16 @@ extension _Grid on Emitter {
     } else {
       rawTracks = _plainGridTracks(n['grid-template-columns']);
     }
-    if (rawTracks == null) return null;
-    final tracks = rawTracks;
+    // Columns that are all shares of the width are the weights of a `Row`,
+    // and so are the gaps between them.
+    final weighted = rawTracks == null && !options.referenceOnly && !isColFlow ? _weightedTracks(n) : null;
+    final tracks = rawTracks ?? weighted?.tracks;
+    if (tracks == null) return null;
+    final gapWeight = weighted?.gap ?? 0.0;
     final cols = tracks.length;
-    final (colGapX, colGapShare) = _gridGap(n, n['column-gap']);
+    final (colGapX, colGapShare) = weighted == null ? _gridGap(n, n['column-gap']) : (null, null);
     final (rowGapX, rowGapShare) = _gridGap(n, n['row-gap']);
-    if (colGapShare != null || rowGapShare != null) return null;
+    if (colGapShare != null) return null;
     final jc = n['justify-content'];
     if (jc != null && !const {'normal', 'stretch', 'start', 'flex-start', 'left'}.contains(jc)) return null;
     final ac = n['align-content'];
@@ -732,7 +889,8 @@ extension _Grid on Emitter {
       } else if (cs == '1' && ce == '-1') {
         fixedStart = 0;
         span = cols;
-      } else if (cs.startsWith('span ') && ce == 'auto') {
+      } else if (cs.startsWith('span ') && (ce == 'auto' || (!options.referenceOnly && ce.startsWith('span ')))) {
+        // Two spans: the end line's is dropped (css-grid-1 8.3.1).
         final kSpan = int.tryParse(cs.substring(5).trim());
         if (kSpan == null || kSpan < 1 || kSpan > cols) return null;
         span = kSpan;
@@ -790,7 +948,20 @@ extension _Grid on Emitter {
       maxPaintLevel = lvl;
     }
     if (paintReordered && items.any((it) => _paintLevel(it.node) != 0 && (_absAt[it.node] ?? const []).isNotEmpty)) {
-      return null;
+      // In one row, a cell's positioned boxes cover no other cell while they
+      // stay between its sides.
+      final oneRow = items.fold(0, (sum, it) => sum + it.span) <= cols && items.every((it) => it.fixedStart == null);
+      final weights = tracks.fold(gapWeight * (cols - 1), (sum, t) => sum + t.val);
+      final perWeight = _gridMinAvailW(n) / weights;
+      var at = 0;
+      for (final it in items) {
+        final own = tracks.skip(at).take(it.span).fold(0.0, (sum, t) => sum + t.val);
+        at += it.span;
+        if (_paintLevel(it.node) == 0 || (_absAt[it.node] ?? const []).isEmpty) continue;
+        if (options.referenceOnly || !oneRow || weighted == null || !_heldBetweenSides(it.node, own * perWeight)) {
+          return null;
+        }
+      }
     }
 
     // Pack items into rows (supporting explicit `grid-column: start / end`).
@@ -822,6 +993,7 @@ extension _Grid on Emitter {
       }
     }
     if (cur.isNotEmpty) rows.add(cur);
+    if (rowGapShare != null && rows.length > 1) return null;
 
     // Non-default `grid-template-rows` or sticky shell grids only apply cleanly
     // to single-row grids (e.g. sidebar + main shell).
@@ -839,6 +1011,28 @@ extension _Grid on Emitter {
     // independent Rows; allow `auto` tracks only in a single-row grid.
     final hasAuto = tracks.any((t) => t.kind == 'auto');
     if (rows.length > 1 && hasAuto) return null;
+    // A cell of an `auto` track is as wide as its content in a `Row`, where the
+    // track gives way in a grid short of room (css-grid-1 11.5).
+    if (hasAuto && !options.referenceOnly) {
+      if (_lineRoom(n) case final room?) {
+        // In any font the `auto` cells fit, and in their own so do the words
+        // beside them.
+        var rigid = _gap(n['column-gap']) * (cols - 1), words = rigid;
+        for (final cell in rows.single) {
+          final track = tracks[cell.start], c = cell.node;
+          if (track.kind == 'px') {
+            rigid += track.val;
+            words += track.val;
+          } else if (c != null && track.kind == 'auto') {
+            rigid += _widestItem(c, n) ?? 0;
+            words += _widestItem(c, n, own: true) ?? 0;
+          } else if (c != null && !track.minZero && !_leastZero(c, row: true)) {
+            words += _leastWidth(c) ?? 0;
+          }
+        }
+        if (rigid > room || words > room) return null;
+      }
+    }
     // Flutter's `Row` sums every `Expanded` child's `minIntrinsicWidth` (even
     // for `softWrap: false, overflow: ellipsis` text), violating CSS Grid's
     // `minmax(0, Nfr)` zero min-content contribution when an enclosing grid,
@@ -860,9 +1054,22 @@ extension _Grid on Emitter {
       }
 
       var hasIntrinsicAncestor = false;
-      for (var p = n.parent; p != null; p = p.parent) {
+      for (Node cur = n, p = n; ; cur = p) {
+        // Held to both sides of its containing block, it is as wide as that.
+        if (!options.referenceOnly &&
+            _isAbs(cur) &&
+            (cur['left'] ?? 'auto') != 'auto' &&
+            (cur['right'] ?? 'auto') != 'auto') {
+          break;
+        }
+        final up = cur.parent;
+        if (up == null) break;
+        p = up;
         final pd = _display(p);
-        if (pd == 'grid' || pd == 'inline-grid') {
+        // A `Row` of `Expanded` cells asks none of them for its least width.
+        if (_plainGridNodes.contains(p)) {
+          // Its own container may still ask it.
+        } else if (pd == 'grid' || pd == 'inline-grid') {
           // Only a grid with `auto` / `min-content` / `max-content` / non-minZero `fr`
           // tracks queries its children's min-content intrinsic width. A grid of all
           // `px` / `minmax(0, Nfr)` tracks never stretches past its track budget.
@@ -878,7 +1085,12 @@ extension _Grid on Emitter {
             pd == 'inline-block' ||
             pd == 'table' ||
             pd == 'table-cell' ||
-            (pd == 'flex' && !(p['flex-direction'] ?? 'row').startsWith('column'))) {
+            (pd == 'flex' &&
+                !(p['flex-direction'] ?? 'row').startsWith('column') &&
+                // An item of basis 0 that may be narrower than its content
+                // has its share of the line, whatever is in it.
+                (options.referenceOnly ||
+                    !(_basisZero(cur) && _leastZero(cur, row: true) && (_num(cur['flex-grow']) ?? 0) > 0)))) {
           hasIntrinsicAncestor = true;
           break;
         }
@@ -903,9 +1115,9 @@ extension _Grid on Emitter {
     // the active band's narrowest width. Keep `Tracks` in that case.
     if (tracks.any((t) => t.kind == 'fr' && !t.minZero)) {
       final availW = _gridMinAvailW(n);
-      final colGap = _gap(n['column-gap']);
+      final colGap = weighted == null ? _gap(n['column-gap']) : 0.0;
       var fixedPx = colGap * (cols - 1);
-      var totalFr = 0.0;
+      var totalFr = gapWeight * (cols - 1);
       for (final tr in tracks) {
         if (tr.kind == 'px') {
           fixedPx += tr.val;
@@ -954,12 +1166,15 @@ extension _Grid on Emitter {
     // `fr` and no `column-gap`: CSS Grid adds `(span - 1)` internal column gaps
     // to a spanning item's width, whereas `Expanded(flex: span)` in a `Row`
     // distributes only the post-gap width by flex ratio.
-    final colGapPx = _gap(n['column-gap']);
+    // Items of one span that fill the row are as wide as each other either way.
+    final colGapPx = weighted == null ? _gap(n['column-gap']) : 0.0;
+    final equalTracks = !options.referenceOnly && tracks.every((t) => t.kind == 'fr' && t.val == tracks.first.val);
     for (final r in rows) {
       if (r.length == 1 && r.single.span == cols) continue;
+      final alike = equalTracks && r.every((c) => c.span == r.first.span) && r.length * r.first.span == cols;
       for (final cell in r) {
         if (cell.span > 1) {
-          if (colGapPx > 0) return null;
+          if (gapWeight > 0 || (colGapPx > 0 && !alike)) return null;
           for (var j = cell.start; j < cell.start + cell.span; j++) {
             if (tracks[j].kind != 'fr') return null;
           }
@@ -970,11 +1185,16 @@ extension _Grid on Emitter {
     // Check whether stretched rows can safely use IntrinsicHeight (never wrap Sticky/Scroll
     // or auto-height max-width/fixed-width text boxes that Flutter's RenderConstrainedBox
     // mis-measures in computeMaxIntrinsicHeight).
-    for (final r in rows) {
+    for (final (at, r) in rows.indexed) {
       final rowHasStickyOrScroll = r.length > 1 && r.any((cell) => cell.node != null && _hasStickyOrScroll(cell.node!));
       final rowWantsStretch = r.any((cell) => cell.cellCross == 'CrossAxisAlignment.stretch');
       if (rowWantsStretch && r.length > 1 && r.any((cell) => cell.node != null && _hasNarrowConstrainedText(cell.node!))) {
-        return null;
+        // Cells that look the same at their own depth need no `IntrinsicHeight`
+        // to ask them for it.
+        final rest = options.referenceOnly ? null : _rowRestsAt([for (final cell in r) (cell.node, cell.cellCross)]);
+        if (rest == null) return null;
+        rows[at] = [for (final cell in r) (node: cell.node, start: cell.start, span: cell.span, cellCross: rest)];
+        continue;
       }
       if (rowWantsStretch && rowHasStickyOrScroll) {
         // Single-row sticky shell (e.g. `248px 1fr` with `height: 100vh` sticky
@@ -993,6 +1213,8 @@ extension _Grid on Emitter {
         if (!stickyShellOk) return null;
       }
     }
+
+    _plainGridNodes.add(n);
 
     X buildItem(
       Node c, {
@@ -1139,11 +1361,18 @@ extension _Grid on Emitter {
         trailing.add(tracks[j]);
         if (tracks[j].kind == 'fr') flexes.add((tracks[j].val * 100).round());
       }
-      final g = flexes.isEmpty ? 1 : flexes.reduce(_gcd);
+      final gapFlex = (gapWeight * 100).round();
+      final g = flexes.isEmpty ? 1 : [...flexes, if (gapFlex > 0) gapFlex].reduce(_gcd);
 
       final rowChildren = <X>[];
+      void gapBefore() {
+        if (gapFlex == 0 || rowChildren.isEmpty) return;
+        rowChildren.add(Call('Spacer', named: {'flex': gapFlex ~/ g == 1 ? null : Lit('${gapFlex ~/ g}')}));
+      }
+
       var frIdx = 0;
       for (final cell in r) {
+        gapBefore();
         final c = cell.node;
         final tr = tracks[cell.start];
         if (c == null) {
@@ -1165,7 +1394,7 @@ extension _Grid on Emitter {
           double? shareW;
           final availW = _gridMinAvailW(n);
           var fixedPx = colGapPx * (cols - 1);
-          var totalFr = 0.0;
+          var totalFr = gapWeight * (cols - 1);
           for (final t0 in tracks) {
             if (t0.kind == 'px') {
               fixedPx += t0.val;
@@ -1214,13 +1443,19 @@ extension _Grid on Emitter {
           rowChildren.add(child);
         } else {
           // `auto` track: size to item's intrinsic width.
-          var child = buildItem(
-            c,
-            tightW: false,
-            tightH: rowStretch,
-            alignJustify: false,
-            crossAlignInStretchedRow: cellAlign,
-          );
+          final natural = !options.referenceOnly && _naturalSlotNodes.add(c);
+          X child;
+          try {
+            child = buildItem(
+              c,
+              tightW: false,
+              tightH: rowStretch,
+              alignJustify: false,
+              crossAlignInStretchedRow: cellAlign,
+            );
+          } finally {
+            if (natural) _naturalSlotNodes.remove(c);
+          }
           final w = _bb(c, 'width', horizontal: true);
           if (!(w != null && w.isFixed) && !_contentWide(child)) {
             child = Emitter._wrapInsideSticky(child, (inner) => Call('IntrinsicWidth', named: {'child': inner}));
@@ -1229,6 +1464,7 @@ extension _Grid on Emitter {
         }
       }
       for (final tr in trailing) {
+        gapBefore();
         if (tr.kind == 'fr') {
           final f = flexes[frIdx++] ~/ g;
           rowChildren.add(

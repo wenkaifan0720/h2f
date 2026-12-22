@@ -653,6 +653,7 @@ void main() {
     test('skip promotion of interactive descendants by default including original click handlers', () {
       final tmp = Directory.systemTemp.createTempSync('interactive_');
       addTearDown(() => tmp.deleteSync(recursive: true));
+      // Titles alike in length, so that a narrow window wraps both or neither.
       for (final tag in ['button', 'input', 'textarea', 'select', 'a', 'div']) {
         Page page(String id) => Page.fromJson({
           'root': _el(
@@ -672,12 +673,12 @@ void main() {
             ],
           ),
         }, id: id);
-        final m = emitPages([page('home'), page('search')], tmp.path, const Options(states: false)).manifest;
+        final m = emitPages([page('home'), page('mail')], tmp.path, const Options(states: false)).manifest;
         expect(m.components.any((c) => c.hasInteractiveControls), isFalse, reason: tag);
         expect(m.components.map((c) => c.name), isNot(contains('TopHeader')), reason: tag);
         if (tag == 'div') {
           final shared = emitPages(
-            [page('home'), page('search')],
+            [page('home'), page('mail')],
             tmp.path,
             const Options(states: false, factorInteractiveComponents: true),
           ).manifest;
