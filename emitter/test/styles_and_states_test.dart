@@ -458,7 +458,7 @@ void main() {
     expect(analyze.exitCode, 0, reason: '${analyze.stdout}\n${analyze.stderr}');
   });
 
-  test('Wave 10: bandFork hoists shared subtrees into locals, merges OutlineRing/ConstrainedBox, compacts clamp, lowers inline links', () {
+  test('Wave 10: bandFork hoists shared subtrees into locals, merges the focus outline/ConstrainedBox, compacts clamp, lowers inline links', () {
     final page = Page.fromJson({
       'width': 1200,
       'height': 800,
@@ -579,7 +579,7 @@ void main() {
     final code = emitter.render();
     // 1. Shared child subtree across width >= 960 bandFork is emitted once, not duplicated.
     expect('Unique Heading'.allMatches(code).length, 1);
-    // 2. Foreground OutlineRing merges in place without duplicating card body.
+    // 2. The foreground focus outline merges in place without duplicating card body.
     expect('Single focusable card body'.allMatches(code).length, 1);
     // 3. Static-bound CSS clamp emits concise .clamp(..., ...).toDouble().
     expect(code, contains('.clamp(20, 56).toDouble()'));
@@ -3057,7 +3057,7 @@ void main() {
       final styles = File('${dir.path}/lib/src/wave25_shell_styles.dart').readAsStringSync();
 
       // 1. Zero css_box imports/widgets (pure Flutter SingleChildScrollView + fused Containers).
-      expect(screen, isNot(contains('package:css_box/css_box.dart')));
+      expect(screen, isNot(contains('package:css_box/')));
       expect(screen, isNot(contains('FlexLine(')));
       expect(screen, isNot(contains('ScrollBox(')));
       expect(screen, contains('SingleChildScrollView('));
@@ -3263,7 +3263,7 @@ void main() {
 
       final screen = File('${dir.path}/lib/src/wave29_polish.dart').readAsStringSync();
       // Zero css_box widgets/import: min-height space-between Column, rigid Row, and full-pill concentric BoxShadow all lower natively!
-      expect(screen, isNot(contains('package:css_box/css_box.dart')));
+      expect(screen, isNot(contains('package:css_box/')));
       expect(screen, isNot(contains('FlexLine(')));
       expect(screen, isNot(contains('OuterShadow(')));
       expect(screen, contains('mainAxisAlignment: .spaceBetween'));

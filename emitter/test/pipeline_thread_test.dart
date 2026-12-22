@@ -187,7 +187,7 @@ void main() {
       File('$pkgDirA/test/thread_widget_test.dart')
         ..parent.createSync(recursive: true)
         ..writeAsStringSync('''
-import 'package:css_box/css_box.dart';
+import 'package:css_box/legacy.dart';
 import 'package:flutter/widgets.dart';
 import 'package:flutter_test/flutter_test.dart';
 import 'package:thread_pkg/thread_pkg.dart';

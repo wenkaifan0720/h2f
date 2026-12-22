@@ -225,7 +225,7 @@ class SharedStyleSheet {
     final usesUi = joined.contains('ImageFilter.');
     final stripped = stripDartStringsAndComments(joined);
     final words = RegExp(r'[A-Z]\w*').allMatches(stripped).map((m) => m[0]).toSet();
-    final usesCssBox = usesCssBoxCode(joined);
+    final cssBoxImports = cssBoxImportsFor(joined);
     final usesStates =
         Emitter._statesUse.hasMatch(joined) ||
         joined.contains('CssState(') ||
@@ -263,7 +263,7 @@ class SharedStyleSheet {
       if (usesMath) "import 'dart:math' as math;",
       if (usesUi) "import 'dart:ui' show ImageFilter;",
       if (usesMath || usesUi) '',
-      if (usesCssBox) "import 'package:css_box/css_box.dart';",
+      ...cssBoxImports,
       if (foundationSymbols.isNotEmpty)
         "import 'package:flutter/foundation.dart' show ${foundationSymbols.join(', ')};",
       if (usesWidgets) "import 'package:flutter/widgets.dart';",
@@ -1406,7 +1406,7 @@ class _StyleSheet {
       final kind = switch (unwrapped.name) {
         'TextStyle' => 'textStyle',
         'StrutStyle' => 'strutStyle',
-        'BoxDecoration' || 'GradientBand' || 'InnerShadow' || 'OuterShadow' || 'OutlineRing' => 'decoration',
+        'BoxDecoration' || 'GradientBand' || 'InnerShadow' || 'OuterShadow' => 'decoration',
         'FaceMetrics' => 'face',
         'InlineFont' => 'font',
         'ColorFilter.matrix' || 'ColorFilter.mode' => 'filter',
@@ -1448,7 +1448,7 @@ class _StyleSheet {
     // so identical hover/dark/rest decorations share one `const`.
     if (insideStyles && c.k && _isClosed(c, subst, owners, renames: renames) && !_isTrivialStyle(c)) {
       final innerKind = switch (c.name) {
-        'BoxDecoration' || 'GradientBand' || 'InnerShadow' || 'OuterShadow' || 'OutlineRing' => 'decoration',
+        'BoxDecoration' || 'GradientBand' || 'InnerShadow' || 'OuterShadow' => 'decoration',
         'TextStyle' => 'textStyle',
         'StrutStyle' => 'strutStyle',
         'FaceMetrics' => 'face',
@@ -1590,7 +1590,6 @@ class _StyleSheet {
             'DecoratedBox' ||
             'Container' ||
             'AnimatedContainer' ||
-            'InlineFrame' ||
             'InlineFrameSpan',
         'decoration',
       ):
@@ -4205,7 +4204,7 @@ class _StyleSheet {
     final usesUi = joined.contains('ImageFilter.');
     final stripped = stripDartStringsAndComments(joined);
     final words = RegExp(r'[A-Z]\w*').allMatches(stripped).map((m) => m[0]).toSet();
-    final usesCssBox = usesCssBoxCode(joined);
+    final cssBoxImports = cssBoxImportsFor(joined);
     final usesStates =
         _emitter._motion.isNotEmpty ||
         _emitter._anims.isNotEmpty ||
@@ -4257,7 +4256,7 @@ class _StyleSheet {
       if (usesMath) "import 'dart:math' as math;",
       if (usesUi) "import 'dart:ui' show ImageFilter;",
       if (usesBase64 || usesMath || usesUi) '',
-      if (usesCssBox) "import 'package:css_box/css_box.dart';",
+      ...cssBoxImports,
       if (foundationSymbols.isNotEmpty)
         "import 'package:flutter/foundation.dart' show ${foundationSymbols.join(', ')};",
       if (usesWidgets) "import 'package:flutter/widgets.dart';",

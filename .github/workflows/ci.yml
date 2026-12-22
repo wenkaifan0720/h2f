@@ -36,7 +36,7 @@ jobs:
           dependencies:
             flutter:
               sdk: flutter
-            css_box: ^0.1.7
+            css_box: ^0.2.0
             flutter_svg: ^2.0.10+1
           dev_dependencies:
             flutter_test:

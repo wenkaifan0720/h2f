@@ -12,6 +12,8 @@ library;
 import 'dart:convert';
 import 'dart:io';
 
+import '../defaults.dart' show cssBoxImportsFor;
+import '../package.dart' show cssBoxVersion;
 import '../target_capabilities.dart';
 import 'stage2_ir.dart';
 import 'stage4_reference.dart';
@@ -133,11 +135,6 @@ bool _treeUsesMediaHeight(IrNode node) {
   if (node is SnappedBackgroundIr && colorUses(node.color)) return true;
   if (node is InlineFlowIr && colorUses(node.color)) return true;
   return node.children.any(_treeUsesMediaHeight);
-}
-
-bool _treeUsesCssBox(IrNode node) {
-  if (node.isCssBox) return true;
-  return node.children.any(_treeUsesCssBox);
 }
 
 (int cssBoxCount, int standardCount) _countWidgets(IrNode root, List<SectionDecl> sections) {
@@ -381,16 +378,7 @@ class Stage8Printer {
     }
 
     // Build screen file (zero local paths, zero timestamps, zero provenance comments).
-    final usesCssBox = _treeUsesCssBox(prog.root) || prog.sections.any((s) => _treeUsesCssBox(s.body));
     final screenBuf = StringBuffer();
-    if (usesCssBox) {
-      screenBuf.writeln("import 'package:css_box/css_box.dart';");
-    }
-    screenBuf.writeln("import 'package:flutter/widgets.dart';");
-    if (prog.tokens.isNotEmpty) {
-      screenBuf.writeln("import 'tokens.dart';");
-    }
-    screenBuf.writeln();
 
     // Emit typed data lists for any source-proven repeats.
     for (final rw in prog.repeatWitnesses) {
@@ -457,8 +445,16 @@ class Stage8Printer {
       screenBuf.writeln('}');
     }
 
+    // The imports follow the printed code, so none is unused.
+    final screenCode = screenBuf.toString();
+    final screenImports = [
+      ...cssBoxImportsFor(screenCode),
+      "import 'package:flutter/widgets.dart';",
+      if (prog.tokens.isNotEmpty) "import 'tokens.dart';",
+    ];
+
     final files = <String, String>{
-      screenFile: screenBuf.toString(),
+      screenFile: '${screenImports.join('\n')}\n\n$screenCode',
     };
 
     // Emit tokens.dart ONLY when used invariant CSS variables exist (`E/p0/SHAPE.md`).
@@ -488,7 +484,7 @@ class Stage8Printer {
     // pubspec.yaml (with path dependency to css_box when supplied, else pub.dev).
     final cssBoxDep = cssBoxPath != null
         ? '  css_box:\n    path: $cssBoxPath\n'
-        : '  css_box: ^0.1.7\n';
+        : '  css_box: $cssBoxVersion\n';
     files['pubspec.yaml'] = '''name: $packageName
 publish_to: none
 environment:

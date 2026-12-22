@@ -179,16 +179,7 @@ const Map<String, Map<String, String>> argDefaults = {
   'Image': {'alignment': 'Alignment.center'},
   'Transform.rotate': {'alignment': 'Alignment.center'},
   'Transform.scale': {'alignment': 'Alignment.center'},
-  'AlignBox': {
-    'alignment': 'Alignment.center',
-    'overflow': 'false',
-    'overflowHeight': 'false',
-    'safeX': 'false',
-    'safeY': 'false',
-  },
-  'EdgeBaseline': {'only': 'false'},
   'Blend': {'opacity': '1'},
-  'KeywordClamp': {'textDirection': 'TextDirection.ltr'},
   'InsetClip': {'px': 'EdgeInsets.zero'},
   'RoundInsetClip': {
     'px': 'EdgeInsets.zero',
@@ -204,7 +195,6 @@ const Map<String, Map<String, String>> argDefaults = {
     'scrollsVertically': 'false',
     'takesPointer': 'true',
   },
-  'CornerShapeBorder': {'borderRadius': 'BorderRadius.zero'},
   'DashedBorder': {
     'top': 'BorderSide.none',
     'right': 'BorderSide.none',
@@ -213,8 +203,6 @@ const Map<String, Map<String, String>> argDefaults = {
     'dotted': 'false',
   },
   'AutoEdges': {'left': 'false', 'right': 'false', 'top': 'false'},
-  'BlockEllipsis': {'textOverflow': 'false', 'textWrap': 'TextWrapStyle.auto'},
-  'ClampedBlock': {'bottom': '0'},
   'FloatFlow': {'nested': 'false', 'floatsOut': 'false'},
   'FloatSlot': {
     'float': 'FloatSide.none',
@@ -245,15 +233,6 @@ const Map<String, Map<String, String>> argDefaults = {
     'compressible': 'false',
     'textDirection': 'TextDirection.ltr',
   },
-  'FractionalHeight': {
-    'offset': '0',
-    'min': '0',
-    'max': 'double.infinity',
-    'maxOffset': '0',
-    'minOffset': '0',
-    'ofRoom': 'false',
-  },
-  'FractionalMinHeight': {'offset': '0'},
   'GlyphBackgroundSpan': {
     'widthFactor': '1',
     'heightFactor': '1',
@@ -290,7 +269,6 @@ const Map<String, Map<String, String>> argDefaults = {
     'extent': 'OvalExtent.farthestCorner',
     'circle': 'false',
   },
-  'InlineFrame': {'insets': 'EdgeInsets.zero', 'margin': 'EdgeInsets.zero'},
   'InlineFrameSpan': {'insets': 'EdgeInsets.zero', 'margin': 'EdgeInsets.zero'},
   'Inset': {
     'shares': 'EdgeInsets.zero',
@@ -301,22 +279,6 @@ const Map<String, Map<String, String>> argDefaults = {
     'keepsHeight': 'false',
   },
   'LineBox': {'keepWords': 'true', 'anywhere': 'false', 'reverseLines': 'false'},
-  'MaskLayer': {
-    'x': '0',
-    'y': '0',
-    'dx': '0',
-    'dy': '0',
-    'repeatX': 'true',
-    'repeatY': 'true',
-    'roundX': 'false',
-    'roundY': 'false',
-    'spaceX': 'false',
-    'spaceY': 'false',
-    'inset': 'EdgeInsets.zero',
-    'composite': 'BlendMode.srcOver',
-  },
-  'OffsetSpan': {'dx': '0', 'dy': '0'},
-  'OutlineRing': {'offset': '0'},
   'PictureTile': {
     'x': '0',
     'y': '0',
@@ -335,46 +297,21 @@ const Map<String, Map<String, String>> argDefaults = {
   'RatioBox': {'oneLine': 'false'},
   'ScrollBox': {'vertical': 'false', 'horizontal': 'false', 'takesPointer': 'true'},
   'ClipPoint': {'x': '0', 'xShare': '0', 'y': '0'},
-  'CircleClip': {'radius': '0', 'radiusShare': '0'},
-  'EllipseClip': {'radiusX': '0', 'radiusXShare': '0', 'radiusY': '0', 'radiusYShare': '0'},
-  'RingClip': {'borderRadius': 'BorderRadius.zero', 'outer': 'EdgeInsets.zero'},
   'ShrinkWidth': {'roomOffset': '0', 'capOffset': '0', 'spill': 'false', 'spillAlign': '-1', 'atHeight': 'false'},
-  'SmallCapsSpan': {'all': 'false'},
-  'Spill': {'fill': 'false', 'floor': 'false', 'room': 'false'},
-  'SpotMark': {'along': '0'},
-  'SpotShift': {
-    'across': 'false',
-    'down': 'true',
-    'safeX': 'false',
-    'safeY': 'false',
-    'margin': 'EdgeInsets.zero',
-    'fill': 'false',
-  },
+  'Spill': {'fill': 'false', 'floor': 'false'},
   'Sticky': {'margin': 'EdgeInsets.zero'},
   'TableBand': {'row': '0', 'column': '0'},
   'TableSlot': {'rowSpan': '1', 'colSpan': '1', 'align': 'TableAlign.baseline', 'z': '0'},
-  'StickyRows': {'row': '0', 'rows': '1'},
-  'TableBox': {'spacing': 'Size.zero', 'fixed': 'false', 'sticky': 'const []'},
-  'TileMask': {'x': '0', 'y': '0', 'dx': '0', 'dy': '0', 'roundX': 'false', 'roundY': 'false'},
+  'TableBox': {'spacing': 'Size.zero', 'fixed': 'false'},
 };
 
-/// What css_box exports, so tokens.dart imports it only when a shared value
-/// names one.
-const cssBoxNames = <String>{
-  'AlignBox',
+/// The `package:css_box/css_box.dart` exports (css_box 0.2): the widgets,
+/// values and enums of a responsive page.
+const cssBoxCoreNames = <String>{
   'FaceMetrics',
-  'Balance',
-  'PressWhereDrawn',
-  'Pretty',
   'Blend',
   'CanvasFiltered',
   'ClippedBackdropBlur',
-  'SnappedBackground',
-  'SnappedClipRRect',
-  'SnappedPicture',
-  'ContentWidth',
-  'KeywordClamp',
-  'EdgeBaseline',
   'LastBaseline',
   'MiddleBaseline',
   'TopBaseline',
@@ -382,48 +319,21 @@ const cssBoxNames = <String>{
   'InsetClip',
   'RoundInsetClip',
   'Compressible',
-  'FixedWidth',
   'MinContentWidth',
-  'CornerShapeBorder',
   'DashedBorder',
   'AutoEdges',
   'edgeSpan',
-  'indentSpan',
-  'BlockEllipsis',
-  'ClampedBlock',
-  'LineClamp',
-  'DocumentExtent',
   'FixedLayer',
   'NaturalSize',
-  'ColorMatrix',
   'Inset',
-  'Layers',
   'Lifted',
-  'OutlineRing',
-  'FractionalRadius',
-  'PaddingEdgeClip',
-  'PercentCornerBorder',
-  'GrownLine',
   'LineBox',
   'MiteredBorder',
-  'MultiColumn',
-  'OffsetSpan',
-  'OffsetSpans',
   'FlexCell',
   'FlexKeyword',
   'FlexLine',
-  'FloatClear',
-  'FloatFlow',
-  'FloatSide',
-  'FloatSlot',
-  'FloatText',
-  'FloatWidth',
-  'FloorBox',
   'FractionalConstraints',
-  'FractionalHeight',
-  'FractionalMinHeight',
   'FractionalWidth',
-  'LooseHeight',
   'GradientAngle',
   'GradientBand',
   'GradientOval',
@@ -431,20 +341,13 @@ const cssBoxNames = <String>{
   'LengthStopsGradient',
   'LengthStopsRadialGradient',
   'OvalExtent',
-  'GapWrap',
   'GlyphBackgroundSpan',
   'GlyphBackgrounds',
-  'han',
-  'IndentedText',
-  'InlineFrame',
-  'InlineFrameSpan',
-  'InlineFrames',
   'InlineAtom',
   'InlineBox',
   'InlineBreak',
   'InlineFlow',
   'InlineFont',
-  'InlineMark',
   'InlineNode',
   'InlineText',
   'OverflowWrap',
@@ -453,33 +356,17 @@ const cssBoxNames = <String>{
   'VerticalAlignKeyword',
   'WhiteSpace',
   'WordBreak',
-  'TileMask',
   'PictureTile',
-  'MaskLayer',
-  'MaskLayers',
   'RatioBox',
   'ScrollBox',
   'InnerShadow',
   'OuterShadow',
-  'CircleClip',
   'ClipPoint',
-  'EllipseClip',
   'PolygonClip',
-  'RingClip',
   'ShrinkWidth',
-  'SmallCapsSpan',
   'Spill',
-  'SpotArea',
-  'SpotMark',
-  'SpotScope',
-  'SpotShift',
-  'SpotSpan',
-  'SpotText',
-  'SectionPin',
   'Sticky',
   'StickyBlock',
-  'StickyPort',
-  'StickyRows',
   'TableAlign',
   'TableBand',
   'TableBox',
@@ -493,6 +380,26 @@ const cssBoxNames = <String>{
   'TrackSize',
   'Tracks',
 };
+
+/// The `package:css_box/legacy.dart` exports (css_box 0.2): floats, multi-column
+/// blocks and the pixel-snapped boxes of a reference print.
+const cssBoxLegacyNames = <String>{
+  'DocumentExtent',
+  'FloatClear',
+  'FloatFlow',
+  'FloatSide',
+  'FloatSlot',
+  'FloatText',
+  'FloatWidth',
+  'InlineFrameSpan',
+  'MultiColumn',
+  'SnappedBackground',
+  'SnappedClipRRect',
+  'SnappedPicture',
+};
+
+/// Everything the emitter may call from css_box, whichever library exports it.
+const cssBoxNames = <String>{...cssBoxCoreNames, ...cssBoxLegacyNames};
 
 final _dartIdentifier = RegExp(r'(?<!\.)\b[A-Za-z_]\w*\b');
 
@@ -571,12 +478,16 @@ String stripDartStringsAndComments(String source) {
   return out.toString();
 }
 
-/// Whether Dart [source] references any exported `css_box` symbol outside
-/// comments and string literals (preventing false-positive unused imports from
-/// text like `'Cash Balance'` or `'Latest 20 Tracks'`).
-bool usesCssBoxCode(String source) {
-  final stripped = stripDartStringsAndComments(source);
-  return _dartIdentifier.allMatches(stripped).any((m) => cssBoxNames.contains(m[0]));
+/// The `css_box` imports a Dart file of [source] needs, in directive order: each
+/// library only when the code names one of its symbols. Comments and string
+/// literals are skipped, so text like `'Latest 20 Tracks'` leaves no unused
+/// import.
+List<String> cssBoxImportsFor(String source) {
+  final used = {for (final m in _dartIdentifier.allMatches(stripDartStringsAndComments(source))) m[0]!};
+  return [
+    if (used.any(cssBoxCoreNames.contains)) "import 'package:css_box/css_box.dart';",
+    if (used.any(cssBoxLegacyNames.contains)) "import 'package:css_box/legacy.dart';",
+  ];
 }
 
 final _formControlCtorRx = RegExp(
