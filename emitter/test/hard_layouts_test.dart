@@ -351,6 +351,7 @@ void main() {
     // Add live layout verification widget test across 320px, 390px, and 1440px.
     File('${tmp.path}/test/hard_layouts_mount_test.dart').writeAsStringSync(r'''
 import 'package:css_box/css_box.dart';
+import 'package:css_box/legacy.dart';
 import 'package:flutter/widgets.dart';
 import 'package:flutter_test/flutter_test.dart';
 import 'package:h2f_hard_layouts_test/h2f_hard_layouts_test.dart';

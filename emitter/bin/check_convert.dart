@@ -32,19 +32,14 @@ String get _dart347 => Platform.resolvedExecutable;
 /// Count `css_box` vs standard Flutter widget constructor calls in generated Dart code.
 ({int cssBox, int standard, int total, double standardShare, int dartLines}) _countDartWidgets(String dartCode) {
   const cssBoxCtors = {
-    'AlignBox', 'Balance', 'Blend', 'BlockEllipsis', 'CanvasFiltered', 'CircleClip', 'ClampedBlock',
-    'ClipBox', 'ClippedBackdropBlur', 'Compressible', 'DocumentExtent', 'EdgeBaseline', 'EllipseClip',
-    'FixedLayer', 'FixedWidth', 'FlexCell', 'FlexLine', 'FloatFlow', 'FloatSlot', 'FloatText',
-    'FloorBox', 'FractionalConstraints', 'FractionalHeight', 'FractionalMinHeight', 'FractionalWidth',
-    'GapWrap', 'GlyphBackgrounds', 'GrownLine', 'IndentedText', 'InlineFlow', 'InlineFrame',
-    'InlineFrames', 'Inset', 'InsetClip', 'KeywordClamp', 'LastBaseline', 'Layers', 'Lifted',
-    'LineBox', 'LineClamp', 'LooseHeight', 'MaskLayers', 'MiddleBaseline', 'MinContentWidth',
-    'MultiColumn', 'NaturalSize', 'OffsetSpans', 'OutlineRing', 'PaddingEdgeClip', 'PictureTile',
-    'PolygonClip', 'PressWhereDrawn', 'Pretty', 'RatioBox', 'RingClip', 'RoundInsetClip',
-    'ScrollBox', 'SectionPin', 'ShrinkWidth', 'SnappedBackground', 'SnappedClipRRect',
-    'SnappedPicture', 'Spill', 'SpotArea', 'SpotMark', 'SpotScope', 'SpotShift', 'SpotText',
-    'Sticky', 'StickyBlock', 'StickyPort', 'TableBand', 'TableBox', 'TableCaptions', 'TableShift',
-    'TableSlot', 'TileMask', 'TopBaseline', 'TrackCell', 'Tracks',
+    'Blend', 'CanvasFiltered', 'ClipBox', 'ClippedBackdropBlur', 'Compressible', 'DocumentExtent',
+    'FixedLayer', 'FlexCell', 'FlexLine', 'FloatFlow', 'FloatSlot', 'FloatText',
+    'FractionalConstraints', 'FractionalWidth', 'GlyphBackgrounds', 'InlineFlow', 'Inset',
+    'InsetClip', 'LastBaseline', 'Lifted', 'LineBox', 'MiddleBaseline', 'MinContentWidth',
+    'MultiColumn', 'NaturalSize', 'PictureTile', 'PolygonClip', 'RatioBox', 'RoundInsetClip',
+    'ScrollBox', 'ShrinkWidth', 'SnappedBackground', 'SnappedClipRRect', 'SnappedPicture', 'Spill',
+    'Sticky', 'StickyBlock', 'TableBand', 'TableBox', 'TableCaptions', 'TableShift', 'TableSlot',
+    'TopBaseline', 'TrackCell', 'Tracks',
   };
   const standardCtors = {
     'Align', 'AspectRatio', 'Center', 'ClipOval', 'ClipPath', 'ClipRRect', 'ClipRect', 'ColoredBox',
@@ -529,7 +524,7 @@ environment:
 dependencies:
   flutter:
     sdk: flutter
-  css_box: ^0.1.7
+  css_box: $cssBoxVersion
   flutter_svg: ^2.2.0
 dev_dependencies:
   flutter_test:

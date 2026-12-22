@@ -527,7 +527,7 @@ void main() {
         {'text': 'Cash Balance · Latest 20 Tracks'},
       ],
     }));
-    expect(code, isNot(contains("import 'package:css_box/css_box.dart';")));
+    expect(code, isNot(contains('package:css_box/')));
   });
 
   test('R10: standalone display:inline img inside fixed-height parent stays in InlineFlow instead of shrinking', () {

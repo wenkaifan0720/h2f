@@ -4,7 +4,7 @@ library;
 
 import 'code.dart' show str;
 import 'dart_rename.dart' show dartUnitRefsAnyIdentifier;
-import 'defaults.dart' show stripDartStringsAndComments, usesCssBoxCode;
+import 'defaults.dart' show cssBoxImportsFor, stripDartStringsAndComments;
 import 'layout_paths.dart';
 import 'names.dart';
 import 'sdk_names.dart' show flutterSdkPublicNames;
@@ -742,7 +742,7 @@ class SharedComponents {
     final usesAsync = RegExp(r'(?<![.\w])Timer\s*\(').hasMatch(codeOnly);
     final usesMath = codeOnly.contains('math.min<double>(') || codeOnly.contains('math.max<double>(');
     final usesUi = RegExp(r'(?<![.\w])ImageFilter\.').hasMatch(codeOnly);
-    final usesCssBox = usesCssBoxCode(codeOnly);
+    final cssBoxImports = cssBoxImportsFor(codeOnly);
     final foundationSymbols = <String>[
       if (RegExp(r'(?<![.\w])TargetPlatform\.').hasMatch(codeOnly)) 'TargetPlatform',
       if (RegExp(r'(?<![.\w])defaultTargetPlatform\b').hasMatch(codeOnly)) 'defaultTargetPlatform',
@@ -755,7 +755,7 @@ class SharedComponents {
       if (RegExp(r'(?<![.\w])Radio\s*\(').hasMatch(codeOnly)) 'Radio',
     ];
     importsMaterial = materialSymbols.isNotEmpty;
-    importsCssBox = usesCssBox;
+    importsCssBox = cssBoxImports.isNotEmpty;
     final usesServices = RegExp(r'(?<![.\w])LogicalKeyboardKey\.').hasMatch(codeOnly);
     final usesSvg = RegExp(r'(?<![.\w])SvgPicture\.').hasMatch(codeOnly);
     final usesNav = routeScopeGoRx.hasMatch(codeOnly);
@@ -787,7 +787,7 @@ class SharedComponents {
       if (usesMath) "import 'dart:math' as math;",
       if (usesUi) "import 'dart:ui' show ImageFilter;",
       if (usesAsync || usesMath || usesUi) '',
-      if (usesCssBox) "import 'package:css_box/css_box.dart';",
+      ...cssBoxImports,
       if (foundationSymbols.isNotEmpty)
         "import 'package:flutter/foundation.dart' show ${foundationSymbols.join(', ')};",
       if (materialSymbols.isNotEmpty) '// ignore: deprecated_member_use',

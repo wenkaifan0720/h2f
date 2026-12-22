@@ -8058,6 +8058,7 @@ import 'dart:io';
 import 'dart:ui' as ui;
 
 import 'package:css_box/css_box.dart';
+import 'package:css_box/legacy.dart';
 import 'package:css_box/rendering.dart';
 import 'package:flutter/foundation.dart';
 import 'package:flutter/rendering.dart';

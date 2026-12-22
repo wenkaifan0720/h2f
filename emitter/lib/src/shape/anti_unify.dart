@@ -16,7 +16,6 @@ const _nonWidgetCalls = {
   'DecorationImage',
   'OuterShadow',
   'InnerShadow',
-  'OutlineRing',
   'GradientBand',
   'EdgeInsets',
   'EdgeInsetsDirectional',
