@@ -344,5 +344,115 @@ void main() {
       expect(code, contains('Air Pulse 01'));
       expect(code, contains('Air Pulse 03'));
     });
+
+    test('W5.1 stacking guard: preserves LineBox when vertical flow accumulates >= 0.75px fractional line-height drift', () {
+      // Stacked single-column cards with fractional line-heights (11px * 1.5 = 16.5px)
+      // accumulate +0.5px/item in Skia -> keep LineBox to prevent multi-pixel vertical drift.
+      final stacked = _emit({
+        'id': 'col',
+        'tag': 'div',
+        'style': {'display': 'flex', 'flex-direction': 'column', 'width': '358px'},
+        'children': [
+          for (var i = 0; i < 3; i++)
+            {
+              'id': 'row_$i',
+              'tag': 'p',
+              'style': {'display': 'block', 'font-size': '11px', 'line-height': '16.5px'},
+              'text': {'font-size': '11px', 'line-height': '16.5px', 'color': 'rgb(20, 20, 20)'},
+              'children': [
+                {'text': 'Metric $i'},
+              ],
+            },
+        ],
+      });
+      expect(stacked, contains('LineBox('));
+      expect(stacked, contains('lineHeight: 16.5'));
+
+      // Fixed-height bar (up to depth 4) absorbs ±0.5px internally -> still emits plain Text.
+      final fixedBar = _emit({
+        'id': 'page',
+        'tag': 'div',
+        'style': {'display': 'flex', 'flex-direction': 'column', 'width': '358px'},
+        'children': [
+          for (var i = 0; i < 3; i++)
+            {
+              'id': 'bar_$i',
+              'tag': 'header',
+              'style': {'display': 'flex', 'flex-direction': 'row', 'height': '60px', 'align-items': 'center'},
+              'children': [
+                {
+                  'id': 'inner_$i',
+                  'tag': 'div',
+                  'style': {'display': 'flex', 'flex-direction': 'row', 'align-items': 'center'},
+                  'children': [
+                    {
+                      'id': 'brand_$i',
+                      'tag': 'strong',
+                      'style': {'display': 'block', 'font-size': '23px', 'line-height': '34.5px'},
+                      'text': {'font-size': '23px', 'line-height': '34.5px', 'color': 'rgb(20, 20, 20)'},
+                      'children': [
+                        {'text': 'Brand $i'},
+                      ],
+                    },
+                  ],
+                },
+              ],
+            },
+        ],
+      });
+      expect(fixedBar, isNot(contains('LineBox(')));
+
+      // Horizontal non-wrapping row where taller icon/box dominates fractional label -> plain Text.
+      final dominated = _emit({
+        'id': 'list',
+        'tag': 'div',
+        'style': {'display': 'flex', 'flex-direction': 'column', 'width': '358px'},
+        'children': [
+          for (var i = 0; i < 3; i++)
+            {
+              'id': 'item_$i',
+              'tag': 'div',
+              'style': {'display': 'flex', 'flex-direction': 'row', 'align-items': 'center'},
+              'children': [
+                {
+                  'id': 'av_$i',
+                  'tag': 'div',
+                  'style': {'display': 'block', 'width': '40px', 'height': '40px'},
+                },
+                {
+                  'id': 'lbl_$i',
+                  'tag': 'span',
+                  'style': {'display': 'block', 'font-size': '11px', 'line-height': '16.5px'},
+                  'text': {'font-size': '11px', 'line-height': '16.5px', 'color': 'rgb(20, 20, 20)'},
+                  'children': [
+                    {'text': 'Row $i'},
+                  ],
+                },
+              ],
+            },
+        ],
+      });
+      expect(dominated, isNot(contains('LineBox(')));
+
+      // Single-row multi-column grid places siblings side-by-side (max, not sum) -> plain Text.
+      final gridRow = _emit({
+        'id': 'grid',
+        'tag': 'div',
+        'style': {'display': 'grid', 'grid-template-columns': 'repeat(3, 1fr)', 'width': '900px'},
+        'children': [
+          for (var i = 0; i < 3; i++)
+            {
+              'id': 'cell_$i',
+              'tag': 'div',
+              'style': {'display': 'block', 'font-size': '11px', 'line-height': '16.5px'},
+              'text': {'font-size': '11px', 'line-height': '16.5px', 'color': 'rgb(20, 20, 20)'},
+              'children': [
+                {'text': 'KPI $i'},
+              ],
+            },
+        ],
+      });
+      expect(gridRow, isNot(contains('LineBox(')));
+    });
   });
 }

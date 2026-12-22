@@ -317,7 +317,9 @@ class Emitter {
        _byIdBase = null,
        _hasFloatsGiven = null,
        _orderGiven = null,
-       _orderPatch = null {
+       _orderPatch = null,
+       _vertFracRef = null,
+       _vertFracPatched = null {
     _containingBlocks();
   }
 
@@ -343,7 +345,9 @@ class Emitter {
        _labelForIdsGiven = ref._labelForIds,
        _byIdBase = ref._byId,
        _hasFloatsGiven = ref._hasFloats,
-       _orderGiven = ref._order {
+       _orderGiven = ref._order,
+       _vertFracRef = ref,
+       _vertFracPatched = Set<Node>.identity()..addAll(oldToNew.values) {
     _isFrameRoot = ref._isFrameRoot;
     _svgRefCache = ref._svgRefCache;
     _bandCaches = ref._bandCaches;
@@ -396,6 +400,12 @@ class Emitter {
   late final bool _hasFloats = _hasFloatsGiven ?? _elements.any((n) => (n['float'] ?? 'none') != 'none');
   final Map<Node, List<Node>> _absAt = {};
   final Map<Node, String> _displays = {};
+  final Map<Node, double> _vertFracUpCache = Map.identity();
+  final Map<Node, double> _vertFracDownCache = Map.identity();
+  final Map<Node, double> _vertFracScopeUpCache = Map.identity();
+  final Map<Node, double> _vertFracScopeDownCache = Map.identity();
+  final Emitter? _vertFracRef;
+  final Set<Node>? _vertFracPatched;
   final Set<String> pictureIds = {};
   final _crossSources = <String, _ComponentSources>{};
   _StyleSheet? _emittedStyles;
