@@ -449,7 +449,9 @@ void main() {
         // lh=11.6 (lhFloor=11 < 12, lhRound=12):
         // blinkAscent = 9 + floor((11.6 - 13)/2) = 9 - 1 = 8.
         // metricDiff = (900 - 360)*10/1000 = 5.4.
-        // skiaBase = (11.6 + 5.4)/2 + (12 - 11.6) = 8.5 + 0.4 = 8.9 -> delta = -0.9!
+        // asc = (11.6 + 5.4)/2 = 8.5 -> skiaPainted = round(8.5) = 9.0;
+        // skiaReported = 8.5 + (12 - 11.6) = 8.9 -> RenderLineBox ignores -0.9 (< -0.5);
+        // residual = 8 - 9.0 = -1.0!
         final font = _writeMetricFont(tmp, 'MetricTest', upem: 1000, ascent: 900, descent: -360);
         final code = _emit(
           {
@@ -471,9 +473,9 @@ void main() {
           ],
         );
         expect(code, contains('LineBox('));
-        // Combined single Transform.translate with both dx=-0.5 and dy=-0.9!
+        // Combined single Transform.translate with both dx=-0.5 and dy=-1!
         expect(RegExp(r'Transform\.translate\(').allMatches(code).length, 1);
-        expect(code, contains(RegExp(r'Offset\(-0\.5, -0\.9,?\)' )));
+        expect(code, contains(RegExp(r'Offset\(-0\.5, -1(?:\.0)?,?\)')));
       } finally {
         tmp.deleteSync(recursive: true);
       }
