@@ -222,12 +222,14 @@ extension _Text on Emitter {
       if (iw != null && iw.keyword == null && iw.share != null && !fullWidthImg) return null;
       // An auto-width `inline-block` with wrappable text needs CSS shrink-to-fit
       // (wrapping at available width); Flutter's IntrinsicWidth would lock its
-      // minIntrinsicWidth to the unwrapped single-line width.
+      // minIntrinsicWidth to the unwrapped single-line width. Text that fits
+      // on one line wherever the box is sized without it has nothing to wrap.
       if (!(iw?.isPx ?? false) &&
           k.tag != 'svg' &&
           k.tag != 'img' &&
           _display(k) != 'inline-flex' &&
-          !_unbreakable(k)) {
+          !_unbreakable(k) &&
+          !_fitsOneLine(k, n)) {
         return null;
       }
       // CSS 2.1 §10.8.1: a baseline-aligned atomic inline box on its own line
@@ -523,7 +525,12 @@ extension _Text on Emitter {
           }
         }
       }
-      if (maxHyphenW > 0 && maxHyphenW >= maxPlainW * 0.85) {
+      if (maxHyphenW > 0 &&
+          maxHyphenW >= maxPlainW * 0.85 &&
+          !_wordFitsEveryBand(
+            n,
+            _widestToken([for (final p in out) if (p.$4 == null) (p.$1, p.$2)], styleNodes, n),
+          )) {
         for (var i = 0; i < out.length; i++) {
           final (s, style, gap, widget) = out[i];
           if (s.contains('-')) {
@@ -759,8 +766,20 @@ extension _Text on Emitter {
     // badges, fixed-height rows) absorbs ±0.5px of Skia line-height rounding
     // with zero cumulative vertical drift on surrounding siblings.
     final inFixedSingleLine = !mayWrapMultiLine && lhFrac <= 0.51 && _inFixedHeightBox(n);
-    final singleLineStackedOffGrid =
+    final singleLineOffGrid =
         !mayWrapMultiLine && !hasGapSpan && lhFrac >= 0.25 && !inFixedSingleLine && _singleLineNeedsOffGrid(n, lh);
+    // Another item of the line's row holds the row's height: `Text` sets the
+    // line, at the whole pixel under its height so that it cannot grow the row.
+    final rowHeldLine =
+        !options.referenceOnly &&
+        singleLineOffGrid &&
+        offGrid &&
+        fluidFs == null &&
+        pictured == null &&
+        named['strutStyle'] == null &&
+        plainOut.every((p) => (_lineHeightPx(p.$2) - lh).abs() <= 0.01) &&
+        _rowHoldsLine(n, lh, item: _isFlexBox(n) && kids.length == 1 && kids.single is Run ? kids.single : null);
+    final singleLineStackedOffGrid = singleLineOffGrid && !rowHeldLine;
     final fluidLhRatio = (!options.referenceOnly && oneLine && !hasGapSpan && fluidFs != null && !inFixedSingleLine)
         ? _fluidNumberLineHeight(n, t)
         : null;
@@ -784,7 +803,7 @@ extension _Text on Emitter {
     // exact ascent and re-pitches each line to CSS `lh` with zero extra widgets.
     double? floorLineBoxLh;
     if (!options.referenceOnly &&
-        emitOffGrid &&
+        (emitOffGrid || rowHeldLine) &&
         fluidLhRatio == null &&
         pictured == null &&
         !hasGapSpan &&
@@ -812,6 +831,7 @@ extension _Text on Emitter {
         }
       }
     }
+    final floorLh = floorLineBoxLh ?? (rowHeldLine ? lh.floorToDouble() : null);
     // Per-run `background-clip: text` handling:
     // - When `hasGapSpan` is true (margin gaps or inline callback/chip WidgetSpans),
     //   split emojis per text run in `out` and replace each contiguous clipped
@@ -1335,18 +1355,18 @@ extension _Text on Emitter {
     final topNamed = Map<String, X?>.of(named);
     if (pictured == null && sameStyle && !hasInlineGlyphBg && !emittedGapWidget && !rewroteOut) {
       // A block containing only a strong or emphasis span uses the span's style.
-      topNamed['style'] = floorLineBoxLh == null
+      topNamed['style'] = floorLh == null
           ? firstStyle
           : _textStyle(
-              Map<String, String>.of(plainOut.first.$2)..['line-height'] = '${fmt(floorLineBoxLh)}px',
+              Map<String, String>.of(plainOut.first.$2)..['line-height'] = '${fmt(floorLh)}px',
               emoji: emoji,
               node: styleNodes[plainOut.first.$2] ?? n,
             );
       text = Call('Text', pos: [_Text._paragraphLiteral(plainOut.map((p) => p.$1).join())], named: topNamed);
     } else if (emittedGapWidget || rewroteOut) {
       text = _richWithGaps(out, t, topNamed, emoji, styleNodes, n);
-    } else if (floorLineBoxLh != null) {
-      final effLhStr = '${fmt(floorLineBoxLh)}px';
+    } else if (floorLh != null) {
+      final effLhStr = '${fmt(floorLh)}px';
       final effT = Map<String, String>.of(t)..['line-height'] = effLhStr;
       topNamed['style'] = _textStyle(effT, emoji: emoji, node: n);
       final effStyleNodes = <Map<String, String>, Node>{};
@@ -1406,6 +1426,7 @@ extension _Text on Emitter {
           if (tracks == null || tracks.length < 2) return false;
           if (!gtc.contains('minmax(0') && tracks.length < 6) return false;
           if (lw <= (tracks.length >= 6 ? 20 : 50)) return false;
+          if (_wordFitsLines(n, _widestToken(plainOut, styleNodes, n))) return false;
           final avail = _gridMinAvailW(gridP);
           final share =
               (avail - _gap(gridP['column-gap']) * (tracks.length - 1)) / tracks.length -
@@ -1415,7 +1436,10 @@ extension _Text on Emitter {
         })();
     final hasBreakControl = wraps && !breaks && plainOut.any((p) => p.$1.contains(_zwsp) || p.$1.contains(_wordJoiner));
     final hasZwsp = wraps && !breaksMin && !hasGapSpan && plainOut.any((p) => p.$1.contains(_zwsp));
-    final needsZwspFloor = hasZwsp && needsMinW;
+    // A word that fits whole wherever the box is sized without it has no floor
+    // to lower.
+    final needsZwspFloor =
+        hasZwsp && needsMinW && !_wordFitsEveryBand(n, _widestToken(plainOut, styleNodes, n));
     // Emergency breaks in overflow-wrap:anywhere also count toward the
     // min-content width (css-text-3 §5.5). A native paragraph reports the
     // whole word even when it would wrap at a smaller assigned width. In plain
@@ -1473,7 +1497,7 @@ extension _Text on Emitter {
     }
     if (hasBlockClippedRun) {
       X buildMaskClip(X g, Node owner, {required bool singlePass}) {
-        final effLhStr = floorLineBoxLh == null ? null : '${fmt(floorLineBoxLh)}px';
+        final effLhStr = floorLh == null ? null : '${fmt(floorLh)}px';
         final maskT = Map<String, String>.of(t)
           ..remove('-webkit-text-fill-color')
           ..['_raw-fill'] = '1'
@@ -1670,7 +1694,7 @@ extension _Text on Emitter {
 
     X? dyX;
     if (!options.referenceOnly &&
-        (emitOffGrid || fluidLhRatio != null) &&
+        (emitOffGrid || rowHeldLine || fluidLhRatio != null) &&
         floorLineBoxLh == null &&
         pictured == null &&
         !hasGapSpan &&
@@ -1873,6 +1897,490 @@ extension _Text on Emitter {
     return false;
   }
 
+  /// Whether inline-block [k], alone on its line of [n], is one line of text
+  /// at every width of the active band.
+  bool _fitsOneLine(Node k, Node n) {
+    if (options.referenceOnly || _display(k) != 'inline-block' || !_isTextLeaf(k)) return false;
+    if (_Flex._formTags.contains(k.tag) && k.tag != 'button') return false;
+    bool fits(Node k, double? floor) {
+      final w = _mostOuterWidth(k), line = _boxParent(k);
+      return w != null && line != null && _fits(w, _lineRoomFloor(line, strict: true, floor: floor));
+    }
+
+    return identical(_boxParent(k), n) &&
+        fits(k, null) &&
+        _everyBand(k).every((at) => at != null && _display(at.$2) == 'inline-block' && fits(at.$2, at.$1));
+  }
+
+  /// The text [raw] of leaf [k], or of a [run] in it, on one line, in px at
+  /// most; null where it has a line break, a widget in it or a size that
+  /// follows the window.
+  double? _oneLineWidth(Node k, String raw, {bool run = false}) {
+    final t = k.text;
+    if (t == null || raw.contains('\n') || _fluidFontSize(k, t) != null) return null;
+    if (!run && _hasInlineWidgetSpan(k.kids, t)) return null;
+    var widest = 0.0;
+    void look(Node x) {
+      final line = Map<String, String>.of(x.text ?? t)..['white-space'] = 'nowrap';
+      widest = math.max(widest, _widestToken([(raw, line)], const {}, x));
+      if (!run) x.kids.whereType<Node>().forEach(look);
+    }
+
+    look(k);
+    return widest;
+  }
+
+  /// The width of [k]'s margin box with every text in it on one line, in px
+  /// at most; null where that is not known.
+  double? _mostOuterWidth(Node k, [int depth = 0]) {
+    if (depth > 4) return null;
+    final edges = _marginEdges(k).h;
+    if (_bb(k, 'width', horizontal: true) case final w?) return w.isPx ? w.px + edges : null;
+    if ((k['width'] ?? 'auto') != 'auto' || (_bb(k, 'min-width', horizontal: true)?.px ?? 0) > 0) return null;
+    final frame = edges + (_padding(k) + _border(k)).h;
+    if (k.tag == 'svg') {
+      final w = _svgAttrSize(k, attrsOnly: true).$1;
+      return w == null ? null : w + frame;
+    }
+    if (_isTextLeaf(k)) {
+      final w = _oneLineWidth(k, Emitter._textOf(k).trim());
+      return w == null ? null : w + frame;
+    }
+    final widths = [
+      for (final c in _inFlow(k))
+        if (c is Node) _mostOuterWidth(c, depth + 1) else if ((c as Run).text.trim().isNotEmpty) null,
+    ];
+    if (widths.contains(null)) return null;
+    if (_isFlexBox(k) && !(k['flex-direction'] ?? 'row').startsWith('column')) {
+      return widths.fold<double>(frame + _gap(k['column-gap']) * widths.length, (a, w) => a + w!);
+    }
+    if (!_columnFlex(k) && !const {'block', 'flow-root', 'list-item'}.contains(_display(k))) return null;
+    return frame + widths.fold<double>(0, (a, w) => math.max(a, w!));
+  }
+
+  /// Whether the text of item [cur] of the row [p] stays on one line at every
+  /// width of the active band: it has no place to break, or the row has room
+  /// for all of its items unwrapped.
+  bool _oneLineInRow(Kid cur, Node p, Node n, Map<String, String> t) {
+    final raw = (cur is Run ? cur.text : Emitter._textOf(n)).trim();
+    if (raw.contains('\n')) return false;
+    if (const {'nowrap', 'pre'}.contains(t['white-space'] ?? '') || t['text-wrap-mode'] == 'nowrap') return true;
+    if (!raw.contains(_breakOpportunity) && !raw.contains(_fallbackGlyph)) return true;
+    if (!_isFlexBox(p)) return false;
+    var sum = 0.0;
+    for (final k in _inFlow(p)) {
+      if (k is Run && k.text.trim().isEmpty) continue;
+      final w = k is Node ? _mostOuterWidth(k) : _oneLineWidth(p, (k as Run).text.trim(), run: true);
+      if (w == null) return false;
+      sum += w + _gap(p['column-gap']);
+    }
+    return _wordFitsLines(p, sum);
+  }
+
+  /// The widest stretch of [runs] a line cannot be broken in, in px: a word
+  /// carried over run boundaries and U+200B, and a `nowrap` run whole.
+  double _widestToken(List<(String, Map<String, String>)> runs, Map<Map<String, String>, Node> styleNodes, Node n) {
+    var widest = 0.0, open = 0.0;
+    for (final (s, style) in runs) {
+      final nowrap =
+          const {'nowrap', 'pre'}.contains(style['white-space'] ?? '') || style['text-wrap-mode'] == 'nowrap';
+      // An underscore stands for a space no line breaks at, which no face
+      // draws wider, and two Ms for a glyph that may come from another face.
+      final text = s
+          .replaceAll(_breakControlChars, '')
+          .replaceAll(_fallbackGlyph, 'MM')
+          .replaceAll(nowrap ? RegExp(r'\s') : '\xA0', '_');
+      for (final (i, piece) in text.split(RegExp(r'\s+')).indexed) {
+        if (i > 0) open = 0;
+        if (piece.isEmpty) continue;
+        open += _longestWord(piece, style, ignoreBreakAnywhere: true, node: styleNodes[style] ?? n);
+        widest = math.max(widest, open);
+      }
+    }
+    return widest;
+  }
+
+  static final _fallbackGlyph = RegExp(r'[\u{1100}-\u{1FFF}\u{2070}-\u{10FFFF}]', unicode: true);
+
+  /// Whether a word [w] px wide fits [n]'s lines at every width of the active
+  /// band, with room for kerning and hinting. False where no floor is known.
+  bool _wordFitsLines(Node n, double w) {
+    if (options.referenceOnly) return false;
+    return _fits(w, _lineRoomFloor(n));
+  }
+
+  bool _fits(double w, double? room) => room != null && w * 1.04 + 1 <= room;
+
+  /// [_wordFitsLines] in every band, whatever else is in the tracks: all the
+  /// bands then write one text.
+  bool _wordFitsEveryBand(Node n, double w) {
+    if (options.referenceOnly || !_fits(w, _lineRoomFloor(n, strict: true))) return false;
+    // The box a control's value is written in is the control's content box.
+    if (n.id == null && n.parent?.tag == 'textarea' && (_padding(n) + _border(n) + _marginEdges(n)).h == 0) {
+      return _wordFitsEveryBand(n.parent!, w);
+    }
+    final size = px(n.text?['font-size']);
+    if (size == null || size <= 0) return false;
+    const faces = ['font-family', 'font-weight', 'font-style', 'letter-spacing', 'text-transform', 'white-space'];
+    bool restyled(Node k) => k.ranges.any((r) => r.text != null) || k.elementKids.any(restyled);
+    if (n.elementKids.any(restyled)) return false;
+    return _everyBand(n).every((at) {
+      final t = at?.$2.text, other = px(t?['font-size']);
+      if (at == null || other == null || faces.any((p) => t![p] != n.text![p])) return false;
+      return _fits(w * math.max(1, other / size), _lineRoomFloor(at.$2, strict: true, floor: at.$1));
+    });
+  }
+
+  /// [n] as it is in each band of the page, with the least width of the band
+  /// from 320px up; a null where it cannot be found there.
+  Iterable<(double, Node)?> _everyBand(Node n) {
+    if (page.bands.isEmpty) return const [];
+    final origin = n.id == null ? null : _origin[n.id];
+    if (origin == null) return const [null];
+    var root = origin;
+    while (root.parent != null) {
+      root = root.parent!;
+    }
+    final bands = _bandNodes[root] ??= [
+      for (final (i, from) in page.bands.indexed)
+        if (i + 1 == page.bands.length || page.bands[i + 1] > 320)
+          (math.max(320.0, from.toDouble()), _byId(root.atWidth(math.max(320, from), null))),
+    ];
+    return bands.map((b) => b.$2[n.id] == null ? null : (b.$1, b.$2[n.id]!));
+  }
+
+  static final _bandNodes = Expando<List<(double, Map<String, Node>)>>();
+
+  Map<String, Node> _byId(Node root) {
+    final out = <String, Node>{};
+    void add(Node x) {
+      if (x.id != null) out[x.id!] = x;
+      x.elementKids.forEach(add);
+    }
+
+    add(root);
+    return out;
+  }
+
+  /// The least width [n]'s lines have over the active band, or from a window
+  /// [floor] px wide up: [n]'s content box, followed down from the viewport
+  /// through boxes sized by their container alone (block flow, flex columns,
+  /// and grid tracks in px, shares and `fr`). Null where a sibling's content,
+  /// shrink-to-fit sizing or an unresolved length has a say.
+  ///
+  /// An `fr` track with an automatic minimum is never under its items' own
+  /// words, so its share is the floor for them; with [strict] it has to be the
+  /// track's width whatever is in it.
+  double? _lineRoomFloor(Node n, {bool strict = false, double? floor}) {
+    if (_recordBoxes != null) _BoxCache._ancestors(n, _recordBoxes!.bandSensitive);
+    double? sides(Node b, String prop) {
+      var sum = 0.0;
+      for (final side in const ['left', 'right']) {
+        final raw = b['$prop-$side'];
+        if (raw == null) continue;
+        final l = parseLen(raw);
+        if (l == null || !(l.isPx || l.isAuto)) return null;
+        if (l.isPx) sum += l.px;
+      }
+      return sum;
+    }
+
+    double? content(Node b) {
+      if (sides(b, 'padding') == null) return null;
+      final frame = (_padding(b) + _border(b)).h;
+      final p = _boxParent(b);
+      if (p == null) {
+        final width = page.width.round();
+        var least = floor ?? math.min(page.width, 320.0);
+        if (floor == null) {
+          for (final s in page.bands) {
+            if (s <= width && s > least) least = s.toDouble();
+          }
+        }
+        return math.max(0, least - frame);
+      }
+      if (_isAbs(b) || (b['float'] ?? 'none') != 'none') return null;
+      // A flex or grid item is a block whatever its `display` says.
+      if (!const {'flex', 'grid'}.contains(_display(p)) &&
+          !const {'block', 'flow-root', 'list-item', 'flex', 'grid'}.contains(_display(b))) {
+        return null;
+      }
+      final slot = _slotFloor(b, p, content, strict: strict);
+      final margins = sides(b, 'margin');
+      if (slot == null || margins == null) return null;
+      double? of(Len l) => l.keyword != null || l.viewport ? null : (l.share ?? 0) * slot + l.px;
+      double outer;
+      if ((b['width'] ?? 'auto') == 'auto') {
+        outer = slot - math.max(0, margins);
+      } else if (_bbBounded(b, 'width', horizontal: true) case final w?) {
+        final v = of(w.preferred);
+        final lo = w.min == null ? 0.0 : of(w.min!);
+        final hi = w.max == null ? double.infinity : of(w.max!);
+        if (v == null || lo == null || hi == null) return null;
+        outer = math.max(lo, math.min(v, hi));
+      } else {
+        final w = _bb(b, 'width', horizontal: true);
+        final v = w == null ? null : of(w);
+        if (v == null) return null;
+        outer = v;
+      }
+      if ((b['max-width'] ?? 'none') != 'none') {
+        final m = _bb(b, 'max-width', horizontal: true);
+        final v = m == null ? null : of(m);
+        if (v == null) return null;
+        outer = math.min(outer, v);
+      }
+      return math.max(0, outer - frame);
+    }
+
+    return content(n);
+  }
+
+  /// The least width of the slot [p] lays [b] out in: [p]'s content box, or
+  /// [b]'s tracks of a grid's ([_lineRoomFloor]).
+  double? _slotFloor(Node b, Node p, double? Function(Node) content, {required bool strict}) {
+    final d = _display(p);
+    if (d == 'block' || d == 'flow-root' || d == 'list-item') return content(p);
+    if (d == 'flex') {
+      final wraps = (p['flex-wrap'] ?? 'nowrap') != 'nowrap';
+      if (_columnFlex(p)) return wraps ? null : content(p);
+      // A row that wraps starts a line before it narrows an item of its
+      // content's width.
+      final bare = const ['width', 'flex-basis'].every((s) => (b[s] ?? 'auto') == 'auto');
+      return wraps && bare && !(p['flex-direction'] ?? 'row').startsWith('column') ? content(p) : null;
+    }
+    if (d != 'grid') return null;
+    final raw = (p['grid-template-columns'] ?? 'none').trim();
+    if (raw == 'none' || raw == 'auto') {
+      return (p['grid-auto-flow'] ?? 'row').startsWith('column') ? null : content(p);
+    }
+    final tracks = _tracksOf(raw);
+    if (tracks == null || tracks.any((t) => t.kind == 'auto')) return null;
+    final gapRaw = p['column-gap'] ?? 'normal';
+    final gapLen = gapRaw == 'normal' ? const Len(0) : parseLen(gapRaw);
+    final span = _gridColumns(b, p, tracks.length);
+    if (gapLen == null || !gapLen.isPx || span == null) return null;
+    final gap = gapLen.px;
+    final room = content(p);
+    if (room == null) return null;
+    // The automatic minimum of an fr track is its widest item's.
+    bool freeMin(Kid k) {
+      if (k is! Node || (k['width'] ?? 'auto') != 'auto') return false;
+      final least = k['min-width'] ?? 'auto';
+      return least == 'auto' ? _clips(k) : (parseLen(least)?.isZero ?? false);
+    }
+
+    if (tracks.any((t) => t.kind == 'fr' && !t.minZero) &&
+        !_inFlow(p).where((k) => k is Node || (k as Run).text.trim().isNotEmpty).every(freeMin) &&
+        (strict || freeMin(b))) {
+      return null;
+    }
+    double of(({String kind, double val, bool minZero}) t) => t.kind == '%' ? t.val * room : t.val;
+    final fr = tracks.fold<double>(0, (a, t) => t.kind == 'fr' ? a + t.val : a);
+    final fixed = tracks.fold<double>(gap * (tracks.length - 1), (a, t) => t.kind == 'fr' ? a : a + of(t));
+    final perFr = math.max(0.0, room - fixed) / math.max(1.0, fr);
+    final sizes = [for (final t in tracks) t.kind == 'fr' ? perFr * t.val : of(t)];
+    final (start, count) = span;
+    double at(int s) => sizes.skip(s).take(count).fold(gap * (count - 1), (a, w) => a + w);
+    if (start != null) return at(start);
+    return [for (var s = 0; s + count <= sizes.length; s++) at(s)].reduce(math.min);
+  }
+
+  /// [_Grid._plainGridTracks] with shares of the grid's width as `%` tracks.
+  List<({String kind, double val, bool minZero})>? _tracksOf(String raw) {
+    final out = <({String kind, double val, bool minZero})>[];
+    for (final s in splitSpaces(raw.trim())) {
+      final l = parseLen(s);
+      if (l?.share case final share? when l!.px == 0 && !l.viewport) {
+        out.add((kind: '%', val: share, minZero: false));
+      } else if (_Grid._plainGridTracks(s, allowSingle: true) case final tracks?) {
+        out.addAll(tracks);
+      } else {
+        return null;
+      }
+    }
+    return out.isEmpty ? null : out;
+  }
+
+  /// The first of [cols] columns grid item [b] of [p] is in, null where
+  /// auto-placement decides it, and how many it spans.
+  (int?, int)? _gridColumns(Node b, Node p, int cols) {
+    int? spanOf(String v) => v.startsWith('span ') ? int.tryParse(v.substring(5).trim()) : null;
+    final s = (b['grid-column-start'] ?? 'auto').trim(), e = (b['grid-column-end'] ?? 'auto').trim();
+    final si = int.tryParse(s), ei = int.tryParse(e);
+    bool unread(String v, int? line) => v != 'auto' && line == null && spanOf(v) == null;
+    if (unread(s, si) || unread(e, ei)) return null;
+    final spans = spanOf(s) ?? spanOf(e) ?? 1;
+    if (si != null) {
+      final end = ei == null ? si + spans : (ei < 0 ? cols + 2 + ei : ei);
+      return si < 1 || end <= si || end > cols + 1 ? null : (si - 1, end - si);
+    }
+    if (ei != null || spans < 1 || spans > cols) return null;
+    // Plain cells fill the columns in turn.
+    if (s == 'auto' && e == 'auto' && (p['grid-auto-flow'] ?? 'row').trim() == 'row') {
+      final items = _inFlow(p).where((k) => k is Node || (k as Run).text.trim().isNotEmpty).toList();
+      const sides = ['grid-column-start', 'grid-column-end', 'grid-row-start', 'grid-row-end'];
+      if (items.every((k) => k is! Node || sides.every((side) => (k[side] ?? 'auto') == 'auto'))) {
+        final at = items.indexWhere((k) => identical(k, b));
+        if (at >= 0) return (at % cols, 1);
+      }
+    }
+    return (null, spans);
+  }
+
+  /// Whether [p]'s items stand in one row in every state and band: a flex row
+  /// that does not wrap, or a grid with a column for each.
+  bool _oneRow(Node p) {
+    final items = _inFlow(p).where((k) => k is Node || (k as Run).text.trim().isNotEmpty);
+    if (items.length > 64) return false;
+    bool row(Map<String, String> s) {
+      final d = s['display'];
+      if (d == 'flex' || d == 'inline-flex') {
+        return !(s['flex-direction'] ?? 'row').startsWith('column') && (s['flex-wrap'] ?? 'nowrap') == 'nowrap';
+      }
+      return d == 'grid' &&
+          (s['grid-auto-flow'] ?? 'row') == 'row' &&
+          const {'none', 'auto'}.contains(s['grid-template-rows'] ?? 'none') &&
+          (_tracksOf(s['grid-template-columns'] ?? 'none')?.length ?? 0) >= items.length;
+    }
+
+    if (!_everyStyle(p).where((s) => s['display'] != 'none').every(row)) return false;
+    if (_display(p) != 'grid') return true;
+    const sides = ['grid-column-start', 'grid-column-end', 'grid-row-start', 'grid-row-end'];
+    return items.every(
+      (k) => k is! Node || _everyStyle(k).every((s) => sides.every((x) => (s[x] ?? 'auto') == 'auto')),
+    );
+  }
+
+  /// Whether [k] is on the page in every state and band.
+  bool _alwaysShown(Node k) => !_everyStyle(k).any((s) => s['display'] == 'none');
+
+  /// Whether [k] holds text and inline wrappers of text alone.
+  bool _isTextLeaf(Node k) => k.text != null && !_inFlow(k).any((c) => c is Node && !_isInlineTextWrapper(c));
+
+  /// A height [k]'s margin box never comes under, whatever its text's lines
+  /// are rounded to; 0 where nothing is known.
+  double _leastOuterHeight(Node k, [int depth = 0]) {
+    if (depth > 4 || !_alwaysShown(k) || _bb(k, 'max-height', horizontal: false) != null) return 0;
+    final margins = _marginEdges(k).v, frame = (_padding(k) + _border(k)).v;
+    if (_bb(k, 'height', horizontal: false) case final h?) return h.isPx ? h.px + margins : 0;
+    var inner = 0.0;
+    if (k.tag == 'svg') {
+      // One resized by its width is as high as its ratio makes it.
+      final resized = (k['width'] ?? 'auto') != 'auto' || (k['max-width'] ?? 'none') != 'none';
+      inner = resized ? 0 : _svgAttrSize(k, attrsOnly: true).$2 ?? 0;
+    } else if (_Flow._replacedTags.contains(k.tag) ||
+        _Flex._formTags.contains(k.tag) ||
+        _Flex._embedTags.contains(k.tag)) {
+      return 0;
+    } else if (_isTextLeaf(k)) {
+      if (Emitter._textOf(k).trim().isNotEmpty) inner = _lineHeightPx(k.text!).floorToDouble();
+    } else {
+      final kids = _inFlow(k);
+      final heights = [for (final c in kids) c is Node ? _leastOuterHeight(c, depth + 1) : 0.0];
+      if (_columnFlex(k)) {
+        inner = heights.fold(0, (a, h) => a + h);
+      } else if (_oneRow(k)) {
+        inner = heights.fold(0, math.max);
+      } else if (const {'block', 'flow-root', 'list-item'}.contains(_display(k))) {
+        // Margins between blocks collapse: count none of them.
+        for (final (i, c) in kids.indexed) {
+          if (c is Node && heights[i] > 0) inner += heights[i] - math.max(0.0, _marginEdges(c).v);
+        }
+      }
+    }
+    final least = _bb(k, 'min-height', horizontal: false);
+    return math.max(inner + frame, least != null && least.isPx ? least.px : 0.0) + margins;
+  }
+
+  /// Items of one row that a list may have made: alike but for their text.
+  bool _rowTwins(Kid a, Kid b) {
+    if (a is! Node || b is! Node) return false;
+    String shape(Node k) => [k.tag, k.attrs['class'] ?? '', for (final c in k.kids) c is Node ? c.tag : ''].join('/');
+    return shape(a) == shape(b) && _alwaysShown(a) == _alwaysShown(b);
+  }
+
+  /// The margin-box height of row item [k] where all it holds is one text,
+  /// at one line of its CSS height; null for any other item.
+  double? _lineOuterHeight(Kid k, Node row) {
+    if (k is Run) {
+      final t = row.text;
+      return k.text.trim().isEmpty || t == null || _fluidFontSize(row, t) != null ? null : _lineHeightPx(t);
+    }
+    var c = k as Node;
+    var outer = 0.0;
+    for (var depth = 0; depth < 4; depth++) {
+      if (!_alwaysShown(c)) return null;
+      if (_bb(c, 'height', horizontal: false) != null || _bb(c, 'max-height', horizontal: false) != null) return null;
+      outer += (_marginEdges(c) + _padding(c) + _border(c)).v;
+      if (_isTextLeaf(c)) {
+        final t = c.text!;
+        if (_fluidFontSize(c, t) != null || _hasInlineWidgetSpan(c.kids, t)) return null;
+        return Emitter._textOf(c).trim().isEmpty ? null : outer + _lineHeightPx(t);
+      }
+      final only = [
+        for (final x in _inFlow(c))
+          if (x is Node || (x as Run).text.trim().isNotEmpty) x,
+      ];
+      if (only.length != 1 || only.single is! Node) return null;
+      c = only.single as Node;
+    }
+    return null;
+  }
+
+  /// Whether the row around [n] is as tall without [n]'s one line of [lh] px,
+  /// so that line can be set at the whole pixel under its height: another
+  /// item is never shorter, or is a line at least as tall that keeps its own
+  /// `LineBox`. Of equal lines the first keeps it, and one outside a list
+  /// before one of a list, whose items are to stay alike. [item] is a run that
+  /// is itself an item of the row [n].
+  bool _rowHoldsLine(Node n, double lh, {Kid? item}) {
+    Kid cur = item ?? n;
+    var outer = item == null ? lh + (_padding(n) + _border(n)).v : lh;
+    for (var depth = 0; depth < 3; depth++) {
+      final p = cur is Node ? _boxParent(cur) : n;
+      if (p == null || identical(p, page.root)) return false;
+      if (cur is Node) outer += _marginEdges(cur).v;
+      if (_oneRow(p)) {
+        final items = _inFlow(p);
+        if (_alignsBaseline(p) || !items.any((k) => identical(k, cur))) return false;
+        if (_recordBoxes != null) _BoxCache._ancestors(n, _recordBoxes!.bandSensitive);
+        if (!_oneLineInRow(cur, p, n, n.text ?? _inheritedText(n))) return false;
+        if (_bb(p, 'height', horizontal: false)?.isPx ?? false) return true;
+        if (items.any((k) => k is Node && !identical(k, cur) && _leastOuterHeight(k) >= outer)) return true;
+        final lines = [
+          for (final k in items)
+            if (_lineOuterHeight(k, p) case final h?) (k, h),
+        ];
+        final tallest = lines.fold<double>(0, (a, l) => math.max(a, l.$2));
+        if (tallest < outer - 0.01) return false;
+        final holders = [
+          for (final (k, h) in lines)
+            if (h >= tallest - 0.01) k,
+        ];
+        bool listed(Kid k) => items.any((o) => !identical(o, k) && _rowTwins(o, k));
+        final holder = holders.where((k) => !listed(k)).firstOrNull ?? holders.first;
+        return !identical(holder, cur) && !_rowTwins(holder, cur);
+      }
+      if (!_hasSingleInFlowKid(p) || _scrollsOn(p, 'y')) return false;
+      outer += (_padding(p) + _border(p)).v;
+      cur = p;
+    }
+    return false;
+  }
+
+  /// Whether the text [raw] of leaf [x] may take a second line at some width
+  /// of the active band.
+  bool _leafMayWrap(Node x, Map<String, String> t, String raw) {
+    final ws = t['white-space'] ?? x['white-space'] ?? 'normal';
+    final wraps = ws != 'nowrap' && ws != 'pre' && t['text-wrap-mode'] != 'nowrap';
+    final estW = raw.length * (px(t['font-size']) ?? 16.0) * 0.55;
+    final boxW = _bb(x, 'width', horizontal: true);
+    final ancW = (boxW != null && boxW.isPx) ? boxW.px : _ancestorRoomW(x, allowRootFloor: true, bandFloor: true);
+    final availW = math.max(90.0, (ancW ?? 320.0) - (_padding(x) + _border(x)).h);
+    return raw.contains('\n') || (wraps && estW > availW * 0.78);
+  }
+
   int _gridColSpan(Node k, int cols) {
     final gc = k['grid-column'] ?? '';
     final m = RegExp(r'span\s+(\d+)').firstMatch(gc);
@@ -1901,13 +2409,7 @@ extension _Text on Emitter {
     if (raw.trim().isEmpty) return 0.0;
     // Multi-line text already emits LineBox via mayWrapMultiLine, so only count
     // single-line leaves that would otherwise drop LineBox and drift vertically.
-    final ws = t['white-space'] ?? x['white-space'] ?? 'normal';
-    final wraps = ws != 'nowrap' && ws != 'pre' && t['text-wrap-mode'] != 'nowrap';
-    final estW = raw.length * (px(t['font-size']) ?? 16.0) * 0.55;
-    final boxW = _bb(x, 'width', horizontal: true);
-    final ancW = (boxW != null && boxW.isPx) ? boxW.px : _ancestorRoomW(x, allowRootFloor: true, bandFloor: true);
-    final availW = math.max(90.0, (ancW ?? 320.0) - (_padding(x) + _border(x)).h);
-    if (raw.contains('\n') || (wraps && estW > availW * 0.78)) return 0.0;
+    if (_leafMayWrap(x, t, raw)) return 0.0;
     if (_inFixedHeightBox(x) || _dominatedByRowSibling(x, lh)) return 0.0;
     return drift;
   }
