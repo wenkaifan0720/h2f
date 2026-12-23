@@ -3043,7 +3043,8 @@ const _pureLayoutProxyWrappers = {
 
 /// Whether [x] is a `SvgPicture.string` with explicit finite non-negative
 /// literal `width` and `height`, directly or through pure `RenderProxyBox`
-/// pass-through wrappers that never alter layout constraints or intrinsics.
+/// pass-through wrappers (or plain `Align(alignment: .topLeft)` without
+/// non-unit factors) that never alter layout constraints or intrinsics.
 bool _isFixedSizeSvgThroughProxy(X x) {
   X? cur = x;
   while (cur != null) {
@@ -3067,6 +3068,22 @@ bool _isFixedSizeSvgThroughProxy(X x) {
     if (_pureLayoutProxyWrappers.contains(cur.name) && cur.named['child'] != null) {
       cur = cur.named['child'];
       continue;
+    }
+    if (cur.name == 'Align' &&
+        cur.pos.isEmpty &&
+        cur.named['key'] == null &&
+        cur.named['child'] != null &&
+        cur.named.keys.every((k) => k == 'alignment' || k == 'widthFactor' || k == 'heightFactor' || k == 'child')) {
+      final alignX = cur.named['alignment'];
+      final alignCode = alignX is Lit ? alignX.code.trim() : null;
+      final wf = cur.named['widthFactor'];
+      final hf = cur.named['heightFactor'];
+      final wfOk = wf == null || Emitter._staticNum(wf) == 1.0;
+      final hfOk = hf == null || Emitter._staticNum(hf) == 1.0;
+      if ((alignCode == 'Alignment.topLeft' || alignCode == '.topLeft') && wfOk && hfOk) {
+        cur = cur.named['child'];
+        continue;
+      }
     }
     return false;
   }

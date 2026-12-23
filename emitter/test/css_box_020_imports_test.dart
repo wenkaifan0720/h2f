@@ -195,7 +195,8 @@ void main() {
         'SnappedClipRRect',
         'SnappedPicture',
       });
-      expect(cssBoxCoreNames, hasLength(71));
+      expect(cssBoxCoreNames, hasLength(73));
+      expect(cssBoxCoreNames, containsAll(const ['CssBackdropFilter', 'LayeredDecoration']));
       expect(cssBoxCoreNames.intersection(cssBoxLegacyNames), isEmpty);
       expect(cssBoxNames, {...cssBoxCoreNames, ...cssBoxLegacyNames});
     });
@@ -203,6 +204,8 @@ void main() {
     test('cssBoxImportsFor gives neither, either or both imports, css_box.dart first', () {
       expect(cssBoxImportsFor('Column(children: [Text(title)])'), isEmpty);
       expect(cssBoxImportsFor('FlexLine(children: [])'), [_core]);
+      expect(cssBoxImportsFor('CssBackdropFilter(sigma: 12, child: a)'), [_core]);
+      expect(cssBoxImportsFor('DecoratedBox(decoration: LayeredDecoration([]))'), [_core]);
       expect(cssBoxImportsFor('MultiColumn(children: [])'), [_legacy]);
       expect(cssBoxImportsFor('FloatFlow(children: [LineBox(child: a)])'), [_core, _legacy]);
     });

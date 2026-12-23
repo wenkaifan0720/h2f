@@ -233,7 +233,15 @@ extension _BoxPaint on Emitter {
       if ((n['filter'] ?? 'none') != 'none' || (n['backdrop-filter'] ?? 'none') != 'none') return false;
       if ((n['clip-path'] ?? 'none') != 'none' || (n['mask-image'] ?? 'none') != 'none') return false;
       if ((_opacity(n['opacity']) ?? 1) < 1) return false;
-      if (_clips(n)) return false;
+      if (_clips(n)) {
+        // An `html`/`body` root frame with rectangular `ClipRect` (no rounded
+        // corners, verified above) and a solid opaque or transparent canvas
+        // color paints identically behind its clip, so suppressing its duplicate
+        // solid background-color is exact.
+        final bgArgb = _paintColorArgb(n, n['background-color']) ?? 0;
+        final isRootSolidRectClip = (n.tag == 'html' || n.tag == 'body') && (bgArgb == 0 || (bgArgb >>> 24) == 0xFF);
+        if (!isRootSolidRectClip) return false;
+      }
       if (n['position'] == 'fixed' || n['position'] == 'absolute') return false;
       return true;
     }

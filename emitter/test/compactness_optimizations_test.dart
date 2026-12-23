@@ -116,8 +116,8 @@ void main() {
     expect(code, contains('bottom: 0'));
   });
 
-  test('BackdropFilter ColorFilter.matrix hoists into styles.dart', () {
-    final page = Page.fromJson({
+  test('BackdropFilter ColorFilter.matrix hoists into styles.dart, and blur+matrix emits CssBackdropFilter', () {
+    Map<String, Object> makeGlassPage(String backdropFilter) => {
       'width': 1200,
       'height': 800,
       'root': {
@@ -128,7 +128,7 @@ void main() {
           'width': '1200px',
           'height': '64px',
           'background-color': 'rgba(255, 255, 255, 0.8)',
-          'backdrop-filter': 'blur(16px) saturate(1.4)',
+          'backdrop-filter': backdropFilter,
         },
         'children': [
           {
@@ -142,16 +142,34 @@ void main() {
           },
         ],
       },
-    }, id: 'glass_bar');
+    };
 
-    final tokens = Tokens();
-    final emitter = Emitter(page, tokens, options: const Options(plain: true, splitStyles: true))..lower();
-    tokens.frozen = true;
-    final code = emitter.render();
-    final styles = emitter.stylesSource ?? '';
+    // 1) Pure color-matrix backdrop (no blur) keeps BackdropFilter and hoists
+    //    its ColorFilter.matrix(...) into styles.dart.
+    final matrixPage = Page.fromJson(makeGlassPage('saturate(1.4)'), id: 'glass_bar_matrix');
+    final matrixTokens = Tokens();
+    final matrixEmitter = Emitter(matrixPage, matrixTokens, options: const Options(plain: true, splitStyles: true))
+      ..lower();
+    matrixTokens.frozen = true;
+    final matrixCode = matrixEmitter.render();
+    final matrixStyles = matrixEmitter.stylesSource ?? '';
 
-    expect(code, isNot(contains('ColorFilter.matrix(')));
-    expect(styles, contains('ColorFilter.matrix('));
+    expect(matrixCode, isNot(contains('ColorFilter.matrix(')));
+    expect(matrixStyles, contains('ColorFilter.matrix('));
+
+    // 2) Blur + saturate backdrop collapses into a single CssBackdropFilter from css_box.
+    final blurPage = Page.fromJson(makeGlassPage('blur(16px) saturate(1.4)'), id: 'glass_bar');
+    final blurTokens = Tokens();
+    final blurEmitter = Emitter(blurPage, blurTokens, options: const Options(plain: true, splitStyles: true))..lower();
+    blurTokens.frozen = true;
+    final blurCode = blurEmitter.render();
+
+    expect(blurCode, contains("import 'package:css_box/css_box.dart';"));
+    expect(blurCode, contains('CssBackdropFilter('));
+    expect(blurCode, contains('sigma: 16'));
+    expect(blurCode, contains('matrix:'));
+    expect(blurCode, isNot(contains('ColorFilter.matrix(')));
+    expect(RegExp(r'(?<!Css)BackdropFilter\(').hasMatch(blurCode), isFalse);
   });
 
   test('structural duplicate hoisting deduplicates repeated extracted widget calls across responsive breakpoints', () {
