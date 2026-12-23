@@ -1,0 +1,1234 @@
+part of '../emitter.dart';
+
+/// Table lowering, collapsed border resolution, list markers, and ruby layout.
+extension _TableAndRuby on Emitter {
+  /// The resolved borders of a cell of a collapsed-border table, or of the
+  /// table itself, on each edge, with the box each is from (whose colour
+  /// and style it is drawn in). The table's are its outer cells' (CSS 2.1
+  /// 17.6.2: half of them is in its box).
+  (Edges, Map<String, (Node, String)>)? _collapsed(Node n) {
+    if (_collapsedOf.containsKey(n)) return _collapsedOf[n];
+    return _collapsedOf[n] = _resolveCollapsed(n);
+  }
+
+  (Edges, Map<String, (Node, String)>)? _resolveCollapsed(Node n) {
+    final d = _display(n);
+    final isTable = d == 'table' || d == 'inline-table';
+    if (isTable ? n['border-collapse'] != 'collapse' : (n.id == null || !_collapsedCells.contains(n.id))) return null;
+    Node? table;
+    if (isTable) {
+      table = n;
+    } else {
+      for (Node? p = n.parent; p != null && table == null; p = p.parent) {
+        final pd = _display(p);
+        if (pd == 'table' || pd == 'inline-table') table = p;
+      }
+    }
+    if (table == null) return null;
+    final rows = _tableRows(table);
+    List<Node> cells(Node tr) => [
+      for (final k in tr.kids)
+        if (k is Node && _display(k) == 'table-cell') k,
+    ];
+    (double, Node?, String) pick(List<(Node?, String)> from) {
+      var best = (0.0, null as Node?, '');
+      for (final (b, side) in from) {
+        if (b == null) continue;
+        final w = _borderSide(b, side);
+        if (w > best.$1) best = (w, b, side);
+      }
+      return best;
+    }
+
+    final src = <String, (Node, String)>{};
+    double put(String side, (double, Node?, String) r) {
+      if (r.$2 != null) src[side] = (r.$2!, r.$3);
+      return r.$1;
+    }
+
+    if (isTable) {
+      if (rows.isEmpty) return null;
+      final first = cells(rows.first), last = cells(rows.last);
+      (double, Node?, String) widest(List<Node> cs, String side) {
+        var best = (0.0, null as Node?, '');
+        for (final c in cs) {
+          final r = _collapsed(c);
+          final w = r?.$1.side(side) ?? 0;
+          final from = r?.$2[side];
+          if (w > best.$1 && from != null) best = (w, from.$1, from.$2);
+        }
+        return best;
+      }
+
+      final t = put('top', widest(first, 'top')), b = put('bottom', widest(last, 'bottom'));
+      final l = put('left', widest(first.take(1).toList(), 'left'));
+      final r = put('right', widest(first.isEmpty ? const [] : [first.last], 'right'));
+      return (Edges(l, t, r, b), src);
+    }
+    final tr = n.parent!;
+    final ri = rows.indexWhere((r) => identical(r, tr));
+    final mine = cells(tr);
+    final ci = mine.indexWhere((c) => identical(c, n));
+    Node? at(int r, int c) {
+      if (r < 0 || r >= rows.length) return null;
+      final cs = cells(rows[r]);
+      return c >= 0 && c < cs.length ? cs[c] : null;
+    }
+
+    Node? group(Node row) => identical(row.parent, table) ? null : row.parent;
+    final g = group(tr);
+    final firstInGroup = ri <= 0 || !identical(group(rows[ri - 1]), g);
+    final lastInGroup = ri < 0 || ri + 1 >= rows.length || !identical(group(rows[ri + 1]), g);
+    final up = ri > 0 ? rows[ri - 1] : null, down = ri >= 0 && ri + 1 < rows.length ? rows[ri + 1] : null;
+    final t = put(
+      'top',
+      pick([
+        (n, 'top'),
+        (at(ri - 1, ci), 'bottom'),
+        (tr, 'top'),
+        (up, 'bottom'),
+        if (firstInGroup) (g, 'top'),
+        if (firstInGroup && up != null) (group(up), 'bottom'),
+        if (ri == 0) (table, 'top'),
+      ]),
+    );
+    final b = put(
+      'bottom',
+      pick([
+        (n, 'bottom'),
+        (at(ri + 1, ci), 'top'),
+        (tr, 'bottom'),
+        (down, 'top'),
+        if (lastInGroup) (g, 'bottom'),
+        if (lastInGroup && down != null) (group(down), 'top'),
+        if (ri == rows.length - 1) (table, 'bottom'),
+      ]),
+    );
+    final l = put(
+      'left',
+      pick([
+        (n, 'left'),
+        (ci > 0 ? mine[ci - 1] : null, 'right'),
+        if (ci == 0) ...[(tr, 'left'), (g, 'left'), (table, 'left')],
+      ]),
+    );
+    final r = put(
+      'right',
+      pick([
+        (n, 'right'),
+        (ci + 1 < mine.length ? mine[ci + 1] : null, 'left'),
+        if (ci == mine.length - 1) ...[(tr, 'right'), (g, 'right'), (table, 'right')],
+      ]),
+    );
+    return (Edges(l, t, r, b), src);
+  }
+
+  /// A table's rows in the order it lays them out: its header group's
+  /// first, its footer group's last (CSS 2.1 17.2).
+  List<Node> _tableRows(Node table) => _rowsOf.putIfAbsent(table, () => _orderRows(table));
+
+  List<Node> _orderRows(Node table) {
+    final parts = [
+      for (final k in table.kids)
+        if (k is Node && _display(k) != 'none') k,
+    ];
+    final head = parts.where((g) => _display(g) == 'table-header-group').take(1).toList();
+    final foot = parts.where((g) => _display(g) == 'table-footer-group').take(1).toList();
+    final ordered = [
+      ...head,
+      for (final g in parts)
+        if (!head.contains(g) && !foot.contains(g)) g,
+      ...foot,
+    ];
+    return [
+      for (final g in ordered)
+        if (_display(g) == 'table-row')
+          g
+        else
+          for (final k in g.kids)
+            if (k is Node && _display(k) == 'table-row') k,
+    ];
+  }
+
+  /// CSS Ruby Layout 1: renders `<ruby>` base + `<rt>` annotation pairs inline
+  /// with each `<rt>` stacked over (or under, for `ruby-position: under`) its
+  /// base run, overlapping the base's half-leading on the annotation side
+  /// (§4.2) and stretching `<rt>` across its base column, skipping `<rp>`.
+  X? _ruby(Node n) {
+    final pairs = <(List<Kid>, Node?)>[];
+    var curBase = <Kid>[];
+    for (final k in n.kids) {
+      if (k is Node && _display(k) == 'none') continue;
+      if (k is Node && (k.tag == 'rt' || _display(k) == 'ruby-text')) {
+        pairs.add((curBase, k));
+        curBase = <Kid>[];
+      } else {
+        curBase.add(k);
+      }
+    }
+    if (curBase.isNotEmpty && curBase.any((k) => k is Node || (k as Run).text.trim().isNotEmpty)) {
+      pairs.add((curBase, null));
+    }
+    if (pairs.isEmpty) return null;
+    final under = (n['ruby-position'] ?? '').trim().contains('under');
+    final rAlign = (n['ruby-align'] ?? 'space-around').trim();
+    final centerRt = rAlign != 'start';
+    final baseT = n.text ?? _inheritedText(n);
+    final baseFs = px(baseT['font-size'] ?? '') ?? 16.0;
+    final baseLh = _lineHeightPx(baseT);
+    final (baseA, baseD, _, _) = _fontBox(baseT);
+    // CSS Ruby §4.2 / Blink RubyColumn: `<rt>` sits above the base's em-box
+    // top (`min(baseA, 0.88 * fs)`) for `ruby-position: over`, or below the
+    // base's em-box bottom (`min(baseD, 0.12 * fs)`) for `ruby-position: under`,
+    // and the line box grows only by the portion of `<rt>` extending past the
+    // base's half-leading.
+    final baseEmAscent = math.min(baseA, baseFs * 0.88);
+    final baseEmDescent = math.min(baseD, baseFs * 0.12);
+    final baseLineAscent = baseA + (baseLh - baseA - baseD) / 2;
+    final baseLineDescent = baseD + (baseLh - baseA - baseD) / 2;
+    final cells = <X>[];
+    for (final (baseKids, rtNode) in pairs) {
+      final hasBase = baseKids.any((k) => k is Node || (k as Run).text.trim().isNotEmpty);
+      X? baseW;
+      var extra = 0.0;
+      if (hasBase) {
+        if (rtNode != null) {
+          final rtT = rtNode.text ?? baseT;
+          final rtFs = px(rtT['font-size'] ?? '') ?? baseFs * 0.5;
+          final rtLh = _lineHeightPx(rtT);
+          final (rtA, rtD, _, _) = _fontBox(rtT);
+          final rtContent = rtA + rtD;
+          final rtEff =
+              math.max(rtContent, rtLh) - math.max(0.0, (rtLh - rtFs) / 2) - math.max(0.0, (rtContent - rtLh) / 2);
+          final targetH = math.max(
+            baseLh,
+            (under ? baseLineAscent + baseEmDescent : baseEmAscent + baseLineDescent) + rtEff,
+          );
+          extra = double.parse(math.max(0.0, targetH - baseLh).toStringAsFixed(2));
+        }
+        // Keep baseW at its full `baseLh` so its alphabetic baseline never
+        // shifts relative to baseline-aligned siblings; `<rt>` overlaps baseW's
+        // annotation-side half-leading via a `SizedBox(height: extra)` +
+        // `OverflowBox` slot.
+        final origBaseAlign = n.text?['text-align'];
+        if (centerRt && rtNode != null && (origBaseAlign == null || origBaseAlign == 'start')) {
+          n.text?['text-align'] = 'center';
+        }
+        baseW = _text(n, baseKids);
+        if (centerRt && rtNode != null && (origBaseAlign == null || origBaseAlign == 'start')) {
+          if (origBaseAlign == null) {
+            n.text?.remove('text-align');
+          } else {
+            n.text?['text-align'] = origBaseAlign;
+          }
+        }
+      }
+      X? rtW;
+      if (rtNode != null) {
+        final origAlign = rtNode.text?['text-align'];
+        if (centerRt && (origAlign == null || origAlign == 'start')) {
+          rtNode.text?['text-align'] = 'center';
+        }
+        rtW = _box(rtNode, const Ctx(Parent.column));
+        if (centerRt && (origAlign == null || origAlign == 'start')) {
+          if (origAlign == null) {
+            rtNode.text?.remove('text-align');
+          } else {
+            rtNode.text?['text-align'] = origAlign;
+          }
+        }
+      }
+      if (baseW != null && rtW != null) {
+        final rtSlot = Call(
+          'SizedBox',
+          named: {
+            'height': nx(extra),
+            'child': Call(
+              'OverflowBox',
+              named: {
+                'alignment': Lit(under ? 'Alignment.bottomCenter' : 'Alignment.topCenter'),
+                'minHeight': const Lit('0'),
+                'maxHeight': const Lit('double.infinity'),
+                if (!options.referenceOnly) 'fit': const Lit('.deferToChild'),
+                'child': rtW,
+              },
+            ),
+          },
+        );
+        final colKids = under ? [baseW, rtSlot] : [rtSlot, baseW];
+        cells.add(
+          Call(
+            'IntrinsicWidth',
+            named: {
+              'child': Call(
+                'Column',
+                named: {
+                  'mainAxisSize': const Lit('MainAxisSize.min'),
+                  'crossAxisAlignment': const Lit('CrossAxisAlignment.stretch'),
+                  'children': ListX(colKids),
+                },
+              ),
+            },
+          ),
+        );
+      } else if (baseW != null) {
+        cells.add(baseW);
+      } else if (rtW != null) {
+        cells.add(rtW);
+      }
+    }
+    if (cells.isEmpty) return null;
+    final X inner = cells.length == 1
+        ? cells.single
+        : Call(
+            'Row',
+            named: {
+              'mainAxisSize': const Lit('MainAxisSize.min'),
+              'crossAxisAlignment': Lit(under ? 'CrossAxisAlignment.start' : 'CrossAxisAlignment.end'),
+              'children': ListX(cells),
+            },
+          );
+    if (under) return inner;
+    // Align inline `<ruby>` on its base text's baseline (bottom child), not `<rt>`'s.
+    _usesCssBox = true;
+    return Call('LastBaseline', named: {'child': inner});
+  }
+
+  /// First-line baseline ascent of [n]'s in-flow content (for aligning an
+  /// outside `::marker` pseudo-element, CSS Lists 3 §3.1).
+  double? _firstLineAscent(Node n) {
+    final ownT = n.text ?? _inheritedText(n);
+    final ownLh = _lineHeightPx(ownT);
+    final (oa, od, _, _) = _fontBox(ownT);
+    final ownAscent = oa + (ownLh - oa - od) / 2;
+    final kids = _inFlow(n);
+    for (final k in kids) {
+      if (k is Run) {
+        if (k.text.trim().isEmpty) continue;
+        return ownAscent;
+      }
+      final kn = k as Node;
+      final kd = _display(kn);
+      if (kd == 'none' || _isAbs(kn)) continue;
+      if (_inlineLike(kn)) {
+        final t = kn.text ?? ownT;
+        final lh = _lineHeightPx(t);
+        final (a, d, _, _) = _fontBox(t);
+        // CSS 2.1 §10.8.1: every line box in `n` starts with `n`'s own strut.
+        return math.max(ownAscent, a + (lh - a - d) / 2);
+      }
+      final pad = _padding(kn), bor = _border(kn);
+      final inner = _firstLineAscent(kn);
+      if (inner != null) return math.max(0.0, _vMargin(kn, 'top')) + pad.t + bor.t + inner;
+    }
+    return null;
+  }
+
+  /// Returns `(contentShiftDown, markerTopOffset)` to baseline-align an
+  /// outside `::marker` with the first line of [li].
+  (double, double) _outsideMarkerOffsets(Node li, Node mk) {
+    // Painted symbol bullets (`disc`/`circle`/`square`/disclosure) center on
+    // the first line without pushing list item content down.
+    if (mk.markerSymbol != null) return (0, 0);
+    final liT = li.text ?? _inheritedText(li);
+    final liLh = _lineHeightPx(liT);
+    final (la, ld, _, _) = _fontBox(liT);
+    final liAscent = la + (liLh - la - ld) / 2;
+    final mt = mk.text ?? liT;
+    final mlh = _lineHeightPx(mt);
+    final (ma, md, _, _) = _fontBox(mt);
+    final markerAscent = ma + (mlh - ma - md) / 2;
+    final firstAscent = _firstLineAscent(li);
+    if (firstAscent == null) return (0, 0);
+    // Only push list-item content down when the marker itself has a taller
+    // ascent than both the list item's own strut and its first line.
+    if (markerAscent > liAscent + 0.25 && markerAscent > firstAscent + 0.25) {
+      return (markerAscent - firstAscent, 0);
+    }
+    return (0, math.max(0.0, firstAscent - markerAscent));
+  }
+
+  /// Builds the visual widget for a `::marker` pseudo-element (text counter,
+  /// custom string, or painted `disc`/`circle`/`square`/disclosure symbol).
+  X? _buildMarkerWidget(Node li, Node mk, {required bool outside}) {
+    final mt = mk.text ?? li.text ?? _inheritedText(li);
+    final fs = px(mt['font-size']) ?? 16.0;
+    final lh = _lineHeightPx(mt);
+    final col = _color(mt['color'] ?? 'rgb(0, 0, 0)');
+    final sym = switch (li['list-style-type']) {
+      final s? when const {'disc', 'circle', 'square', 'disclosure-open', 'disclosure-closed'}.contains(s) => s,
+      _ => mk.markerSymbol,
+    };
+    X? widget;
+    double outsideGap = 0;
+    if (sym != null) {
+      final symW = (fs * 0.45).roundToDouble().clamp(4.0, 14.0);
+      final dot = (fs * 0.36).roundToDouble().clamp(4.0, 12.0);
+      outsideGap = outside
+          ? (fs * 0.65).roundToDouble().clamp(6.0, 16.0)
+          : (fs * 0.35).roundToDouble().clamp(4.0, 10.0);
+      final X shape = switch (sym) {
+        'circle' => Call(
+          'SizedBox',
+          named: {
+            'width': nx(dot),
+            'height': nx(dot),
+            'child': Call(
+              'DecoratedBox',
+              named: {
+                'decoration': Call(
+                  'BoxDecoration',
+                  named: {
+                    'shape': const Lit('BoxShape.circle'),
+                    'border': Call(
+                      'Border.fromBorderSide',
+                      pos: [
+                        Call('BorderSide', named: {'color': col, 'width': const Lit('1')}),
+                      ],
+                    ),
+                  },
+                ),
+              },
+            ),
+          },
+        ),
+        'square' => Call(
+          'SizedBox',
+          named: {
+            'width': nx(dot),
+            'height': nx(dot),
+            'child': Call('ColoredBox', named: {'color': col}),
+          },
+        ),
+        'disclosure-open' || 'disclosure-closed' => Call(
+          'Text',
+          pos: [Lit(str(sym == 'disclosure-open' ? '▾' : '▸'))],
+          named: {
+            'softWrap': const Lit('false'),
+            'style': Call(
+              'TextStyle',
+              named: {
+                'color': col,
+                'fontSize': nx(double.parse((fs * 0.75).toStringAsFixed(2))),
+                'height': const Lit('1'),
+              },
+            ),
+          },
+        ),
+        _ => Call(
+          'SizedBox',
+          named: {
+            'width': nx(dot),
+            'height': nx(dot),
+            'child': Call(
+              'DecoratedBox',
+              named: {
+                'decoration': Call('BoxDecoration', named: {'color': col, 'shape': const Lit('BoxShape.circle')}),
+              },
+            ),
+          },
+        ),
+      };
+      widget = Call(
+        'SizedBox',
+        named: {
+          'key': options.keys && mk.id != null ? Call('Key', pos: [Lit(str(mk.id!))]) : null,
+          'width': nx(symW),
+          'height': nx(double.parse(lh.toStringAsFixed(2))),
+          'child': Call('Center', named: {'child': shape}),
+        },
+      );
+    } else {
+      final buf = StringBuffer();
+      for (final k in mk.kids) {
+        if (k is Run) buf.write(k.text);
+      }
+      final text = buf.toString();
+      if (text.isEmpty) return null;
+      final emoji = _Text._emoji.hasMatch(text);
+      widget = Call(
+        'Text',
+        pos: [Lit.string(text)],
+        named: {
+          'key': options.keys && mk.id != null ? Call('Key', pos: [Lit(str(mk.id!))]) : null,
+          'softWrap': const Lit('false'),
+          'overflow': const Lit('TextOverflow.visible'),
+          'style': _textStyle(mt, emoji: emoji, node: mk),
+        },
+      );
+    }
+    if (outsideGap > 0) {
+      final rtl = _rtl(li);
+      widget = Call(
+        'Padding',
+        named: {
+          'padding': Call('EdgeInsets.only', named: {rtl ? 'left' : 'right': nx(outsideGap)}),
+          'child': widget,
+        },
+      );
+    }
+    return widget;
+  }
+
+  /// Wraps a list item's border box with its outside `::marker` anchored to
+  /// its inline-start edge without affecting the list item's width.
+  X _wrapOutsideMarker(Node li, Node mk, X child, {required double topOffset}) {
+    final markerW = _buildMarkerWidget(li, mk, outside: true);
+    if (markerW == null) return child;
+    final rtl = _rtl(li);
+    return Call(
+      'Stack',
+      named: {
+        'clipBehavior': const Lit('Clip.none'),
+        'fit': const Lit('StackFit.passthrough'),
+        'children': ListX([
+          child,
+          Call(
+            'Positioned',
+            named: {
+              rtl ? 'right' : 'left': const Lit('0'),
+              'top': nx(double.parse(topOffset.toStringAsFixed(2))),
+              'child': Call(
+                'SizedBox',
+                named: {
+                  'width': const Lit('0'),
+                  'height': const Lit('0'),
+                  'child': Call(
+                    'OverflowBox',
+                    named: {
+                      'alignment': Lit(rtl ? 'Alignment.topLeft' : 'Alignment.topRight'),
+                      'minWidth': const Lit('0'),
+                      'maxWidth': const Lit('double.infinity'),
+                      'minHeight': const Lit('0'),
+                      'maxHeight': const Lit('double.infinity'),
+                      'child': markerW,
+                    },
+                  ),
+                },
+              ),
+            },
+          ),
+        ]),
+      },
+    );
+  }
+
+  X _table(Node n, {bool tightW = false}) {
+    _plainSpillTables.remove(n);
+    final trackStatefulTable = n.id != null && _hasStatefulTableControl(n);
+    if (!options.referenceOnly && (!trackStatefulTable || !_forceTableBoxIds.contains(n.id))) {
+      if (_plainTable(n, tightW: tightW) case final plain?) {
+        _plainTables.add(n);
+        if (trackStatefulTable) _notePlainTable(n.id!);
+        return plain;
+      }
+    }
+    if (trackStatefulTable) _noteTableBox(n.id!);
+    _usesCssBox = true;
+    final kids = <X>[];
+    final above = <X>[], below = <X>[];
+    var row = 0;
+    final parts = [
+      for (final k in n.kids)
+        if (k is Node && _display(k) != 'none') k,
+    ];
+    final head = parts.where((g) => _display(g) == 'table-header-group').take(1).toList();
+    final foot = parts.where((g) => _display(g) == 'table-footer-group').take(1).toList();
+    final ordered = [
+      ...head,
+      for (final g in parts)
+        if (!head.contains(g) && !foot.contains(g)) g,
+      ...foot,
+    ];
+    // Slots a cell spanning rows from above holds, by row.
+    final held = <int, Set<int>>{};
+    X? band(Node b, {bool over = false}) {
+      final bg = b['background-color'];
+      final fill = (!over && bg != null && bg != 'transparent' && bg != 'rgba(0, 0, 0, 0)')
+          ? Call('ColoredBox', named: {'color': _color(bg)})
+          : null;
+      final abs = [
+        for (final a in _absAt[b] ?? const <Node>[])
+          if (!_placedByParent(a) && a['position'] != 'fixed' && (over ? _z(a) > 0 : _z(a) <= 0)) a,
+      ];
+      if (abs.isEmpty) return fill;
+      final sorted = [...abs]
+        ..sort((a, b) {
+          final z = _z(a).compareTo(_z(b));
+          return z != 0 ? z : _orderOf(a).compareTo(_orderOf(b));
+        });
+      return Call(
+        'Stack',
+        named: {
+          'clipBehavior': const Lit('Clip.none'),
+          'fit': const Lit('StackFit.expand'),
+          'children': ListX([fill ?? Call('SizedBox.expand'), for (final a in sorted) _positioned(a, b)]),
+        },
+      );
+    }
+
+    final tableW = parseLen(n['width']);
+    final hasDefiniteTableW = tableW != null && tableW.keyword == null && (tableW.isFixed || (tableW.share ?? 0) > 0);
+    final fixedLayout = n['table-layout'] == 'fixed' && hasDefiniteTableW;
+
+    int cellRowSpan(Node td, int remainingRows) {
+      final parsed = int.tryParse(td.attrs['rowspan'] ?? '');
+      if (parsed == null || parsed < 0) return 1;
+      if (parsed == 0) return remainingRows;
+      return math.min(parsed, remainingRows);
+    }
+
+    void addRow(Node tr, int remainingRows) {
+      final h = _bb(tr, 'height', horizontal: false);
+      double? rowFloor = h != null && h.isPx && h.px > 0 ? h.px : null;
+      // CSS 2.1 §17.5.3: a single-row table cell's stated px `height` /
+      // `min-height` acts as a minimum height floor on the row while its
+      // content still vertically aligns (`top`/`middle`/`bottom`/`baseline`)
+      // inside the final row height via `TableShift`. Hoist the floor onto
+      // `TableBand.height` so `TableSlot` measures the cell's natural content
+      // height instead of clamping `shift` to 0.
+      final hoistedCells = <Node>[];
+      for (final td in tr.kids) {
+        if (td is! Node || _display(td) == 'none') continue;
+        final rowSpan = cellRowSpan(td, remainingRows);
+        if (rowSpan != 1) continue;
+        if ((td['max-height'] ?? 'none') != 'none') continue;
+        final ch = _bb(td, 'height', horizontal: false);
+        final cmin = _bb(td, 'min-height', horizontal: false);
+        final okH = ch == null || ch.isPx;
+        final okMin = cmin == null || cmin.isPx;
+        if (!okH || !okMin) continue;
+        final floorPx = math.max(ch?.px ?? 0.0, cmin?.px ?? 0.0);
+        if (floorPx > 0) {
+          rowFloor = rowFloor == null ? floorPx : math.max(rowFloor, floorPx);
+          hoistedCells.add(td);
+        }
+      }
+      kids.add(
+        Call(
+          'TableBand',
+          named: {
+            'key': _key(tr),
+            'row': row == 0 ? null : Lit('$row'),
+            'rows': const Lit('1'),
+            'height': rowFloor != null ? nx(rowFloor) : null,
+            'child': band(tr),
+          },
+        ),
+      );
+      var col = 0;
+      _hoistedTableCellHeight.addAll(hoistedCells);
+      try {
+        for (final td in tr.kids) {
+          if (td is! Node || _display(td) == 'none') continue;
+          while (held[row]?.contains(col) ?? false) {
+            col++;
+          }
+          final colSpan = math.max(1, int.tryParse(td.attrs['colspan'] ?? '') ?? 1);
+          final rowSpan = cellRowSpan(td, remainingRows);
+          for (var r = 1; r < rowSpan; r++) {
+            for (var c = 0; c < colSpan; c++) {
+              held.putIfAbsent(row + r, () => {}).add(col + c);
+            }
+          }
+          final emitColW = !(fixedLayout && row > 0);
+          final w = emitColW ? _bb(td, 'width', horizontal: true) : null;
+          final align = switch (td['vertical-align'] ?? 'middle') {
+            'top' => 'TableAlign.top',
+            'middle' => 'TableAlign.middle',
+            'bottom' => 'TableAlign.bottom',
+            _ => null,
+          };
+          kids.add(
+            Call(
+              'TableSlot',
+              named: {
+                'row': Lit('$row'),
+                'column': Lit('$col'),
+                'rowSpan': rowSpan == 1 ? null : Lit('$rowSpan'),
+                'colSpan': colSpan == 1 ? null : Lit('$colSpan'),
+                'align': align == null ? null : Lit(align),
+                'width': w != null && w.isPx && w.px > 0
+                    ? nx(w.px + (_borderBox(td) ? 0 : (_padding(td) + _border(td)).h))
+                    : null,
+                'widthFactor': w != null && w.share != null && w.px == 0 ? nx(w.share!) : null,
+                'child': _box(td, const Ctx(Parent.root)),
+              },
+            )..sourceNode = td,
+          );
+          col += colSpan;
+        }
+      } finally {
+        _hoistedTableCellHeight.removeAll(hoistedCells);
+      }
+      if (band(tr, over: true) case final overlay?) {
+        kids.add(
+          Call('TableBand', named: {'row': row == 0 ? null : Lit('$row'), 'rows': const Lit('1'), 'child': overlay}),
+        );
+      }
+      row++;
+    }
+
+    final colBands = <X>[];
+    var colCursor = 0;
+    void addColBand(Node colNode, int startCol, int span) {
+      final w = _bb(colNode, 'width', horizontal: true);
+      final wPx = w != null && w.isPx && w.px > 0 ? nx(w.px) : null;
+      final wShare = w != null && w.share != null && w.px == 0 && w.share! > 0 ? nx(w.share!) : null;
+      colBands.add(
+        Call(
+          'TableBand',
+          named: {
+            'key': _key(colNode),
+            'column': startCol == 0 ? null : Lit('$startCol'),
+            'columns': Lit('$span'),
+            'width': span == 1 ? wPx : null,
+            'widthFactor': span == 1 ? wShare : null,
+            'child': band(colNode),
+          },
+        ),
+      );
+      if (span > 1 && (wPx != null || wShare != null)) {
+        for (var i = 0; i < span; i++) {
+          final c = startCol + i;
+          colBands.add(
+            Call(
+              'TableBand',
+              named: {
+                'column': c == 0 ? null : Lit('$c'),
+                'columns': const Lit('1'),
+                'width': wPx,
+                'widthFactor': wShare,
+              },
+            ),
+          );
+        }
+      }
+    }
+
+    for (var idx = 0; idx < ordered.length; idx++) {
+      final g = ordered[idx];
+      if (_isAbs(g)) {
+        // CSS 2.1 §10.3.7 / §10.6.4: an absolutely positioned table child (e.g.
+        // `<caption class="sr-only">`) with all-auto insets sits at its static
+        // position at the table's start edge without occupying table height.
+        if (g['position'] == 'absolute' &&
+            (g['top'] ?? 'auto') == 'auto' &&
+            (g['bottom'] ?? 'auto') == 'auto' &&
+            (g['left'] ?? 'auto') == 'auto' &&
+            (g['right'] ?? 'auto') == 'auto') {
+          ((g['caption-side'] ?? 'top') == 'bottom' ? below : above).add(_staticBox(g));
+        }
+        continue;
+      }
+      switch (_display(g)) {
+        case 'table-row':
+          final run = <Node>[g];
+          while (idx + 1 < ordered.length && !_isAbs(ordered[idx + 1]) && _display(ordered[idx + 1]) == 'table-row') {
+            run.add(ordered[++idx]);
+          }
+          for (var i = 0; i < run.length; i++) {
+            addRow(run[i], run.length - i);
+          }
+        case 'table-caption':
+          var cap = _box(g, const Ctx(Parent.root));
+          final capM = _marginEdges(g);
+          if (!capM.isZero) {
+            cap = Call(
+              'Padding',
+              named: {
+                'padding': _insets(capM, prop: 'margin', of: g),
+                'child': cap,
+              },
+            );
+          }
+          ((g['caption-side'] ?? 'top') == 'bottom' ? below : above).add(cap);
+        case 'table-column-group':
+          final colsInGroup = [
+            for (final c in g.kids)
+              if (c is Node && _display(c) == 'table-column') c,
+          ];
+          if (colsInGroup.isEmpty) {
+            final span = math.max(1, int.tryParse(g.attrs['span'] ?? '') ?? 1);
+            addColBand(g, colCursor, span);
+            colCursor += span;
+          } else {
+            final start = colCursor;
+            final groupInsertAt = colBands.length;
+            var totalSpan = 0;
+            for (final col in colsInGroup) {
+              final span = math.max(1, int.tryParse(col.attrs['span'] ?? '') ?? 1);
+              addColBand(col, colCursor, span);
+              colCursor += span;
+              totalSpan += span;
+            }
+            colBands.insert(
+              groupInsertAt,
+              Call(
+                'TableBand',
+                named: {
+                  'key': _key(g),
+                  'column': start == 0 ? null : Lit('$start'),
+                  'columns': Lit('$totalSpan'),
+                  'child': band(g),
+                },
+              ),
+            );
+          }
+        case 'table-column':
+          final span = math.max(1, int.tryParse(g.attrs['span'] ?? '') ?? 1);
+          addColBand(g, colCursor, span);
+          colCursor += span;
+        case 'table-header-group' || 'table-row-group' || 'table-footer-group':
+          final at = kids.length, start = row;
+          final groupRows = [
+            for (final tr in g.kids)
+              if (tr is Node && _display(tr) == 'table-row') tr,
+          ];
+          for (var i = 0; i < groupRows.length; i++) {
+            addRow(groupRows[i], groupRows.length - i);
+          }
+          kids.insert(
+            at,
+            Call(
+              'TableBand',
+              named: {
+                'key': _key(g),
+                'row': start == 0 ? null : Lit('$start'),
+                'rows': Lit('${row - start}'),
+                'child': band(g),
+              },
+            ),
+          );
+          if (band(g, over: true) case final overlay?) {
+            kids.add(
+              Call(
+                'TableBand',
+                named: {'row': start == 0 ? null : Lit('$start'), 'rows': Lit('${row - start}'), 'child': overlay},
+              ),
+            );
+          }
+        default:
+          stats.gap('${_display(g)} in a table');
+      }
+    }
+    if (colBands.isNotEmpty) kids.insertAll(0, colBands);
+    final collapse = n['border-collapse'] == 'collapse';
+    final gaps = collapse ? const <String>[] : splitSpaces(n['border-spacing'] ?? '0px');
+    final sx = gaps.isEmpty ? 0.0 : (px(gaps[0]) ?? 0), sy = gaps.length > 1 ? (px(gaps[1]) ?? 0) : sx;
+    final table = Call(
+      'TableBox',
+      named: {
+        'spacing': sx == 0 && sy == 0 ? null : Call('Size', pos: [nx(sx), nx(sy)]),
+        'fixed': fixedLayout ? const Lit('true') : null,
+        'children': ListX(kids),
+      },
+    );
+    if (above.isEmpty && below.isEmpty) return table;
+    return Call(
+      'TableCaptions',
+      named: {
+        'above': above.isEmpty ? null : ListX(above),
+        'below': below.isEmpty ? null : ListX(below),
+        'table': table,
+      },
+      // css_box joins the lists in its constructor.
+      ctorConst: false,
+    );
+  }
+
+  /// Lowers a uniform HTML `<table>` (no colspan/rowspan, no cell spacing, no
+  /// RTL or baseline cell alignment) directly to Flutter's standard [Table] /
+  /// [TableRow].
+  X? _plainTable(Node n, {bool tightW = false}) {
+    if (_display(n) != 'table' || _rtl(n)) return null;
+    final collapse = n['border-collapse'] == 'collapse';
+    final gaps = collapse ? const <String>[] : splitSpaces(n['border-spacing'] ?? '0px');
+    final sx = gaps.isEmpty ? 0.0 : (px(gaps[0]) ?? 0), sy = gaps.length > 1 ? (px(gaps[1]) ?? 0) : sx;
+    if (sx != 0 || sy != 0) return null;
+    final parts = [
+      for (final k in n.kids)
+        if (k is Node && _display(k) != 'none') k,
+    ];
+    final head = parts.where((g) => _display(g) == 'table-header-group').take(1).toList();
+    final foot = parts.where((g) => _display(g) == 'table-footer-group').take(1).toList();
+    final ordered = [
+      ...head,
+      for (final g in parts)
+        if (!head.contains(g) && !foot.contains(g)) g,
+      ...foot,
+    ];
+    final rows = <({Node tr, String? bg, List<Node> cells})>[];
+    final above = <({Node node, bool abs})>[], below = <({Node node, bool abs})>[];
+    final colSpec = <int, Len>{};
+    var colCursor = 0;
+    String? bgOf(Node m) {
+      final bg = m['background-color'];
+      if (bg == null || bg == 'transparent' || bg == 'rgba(0, 0, 0, 0)') return null;
+      return bg;
+    }
+
+    bool hasUnsupportedRowDecor(Node m) {
+      if ((m['background-image'] ?? 'none') != 'none') return true;
+      if ((m['box-shadow'] ?? 'none') != 'none') return true;
+      if ((m['transform'] ?? 'none') != 'none') return true;
+      if ((m['filter'] ?? 'none') != 'none') return true;
+      if ((m['clip-path'] ?? 'none') != 'none') return true;
+      if ((m['mix-blend-mode'] ?? 'normal') != 'normal') return true;
+      final op = _opacity(m['opacity']);
+      if ((op != null && op < 1.0) || _changes(m, 'opacity')) return true;
+      return false;
+    }
+
+    bool collectCol(Node colNode, int span) {
+      if (bgOf(colNode) != null || _drawsBorder(colNode.style) || hasUnsupportedRowDecor(colNode)) return false;
+      if ((_absAt[colNode] ?? const []).any((a) => !_placedByParent(a) && a['position'] != 'fixed')) return false;
+      final w = _bb(colNode, 'width', horizontal: true);
+      if (w != null && !w.isAuto) {
+        final okPx = w.isPx && w.px > 0;
+        final okShare = w.share != null && w.px == 0 && !w.viewport && w.share! > 0 && w.share! <= 1;
+        if (!okPx && !okShare) return false;
+        for (var i = 0; i < span; i++) {
+          colSpec[colCursor + i] = w;
+        }
+      }
+      colCursor += span;
+      return true;
+    }
+
+    bool collectRow(Node tr, String? groupBg) {
+      // In `border-collapse: collapse`, `_resolveCollapsed` folds `tr`/`thead`/
+      // `tbody`/`tfoot` borders into `_cellBox(td)` exactly as `_tableBox` does.
+      // In `border-collapse: separate`, CSS 2.1 §17.6.1 ignores row/group borders.
+      if (options.referenceOnly && _drawsBorder(tr.style)) return false;
+      if (hasUnsupportedRowDecor(tr)) return false;
+      if ((_absAt[tr] ?? const []).any((a) => !_placedByParent(a) && a['position'] != 'fixed')) return false;
+      final h = _bb(tr, 'height', horizontal: false);
+      if (h != null && !h.isAuto) return false;
+      final cells = <Node>[];
+      for (final td in tr.kids) {
+        if (td is! Node || _display(td) == 'none') continue;
+        if (_isAbs(td)) return false;
+        if (td['vertical-align'] == 'baseline') return false;
+        final cs = int.tryParse(td.attrs['colspan'] ?? '') ?? 1;
+        final rs = int.tryParse(td.attrs['rowspan'] ?? '') ?? 1;
+        if (cs > 1 || rs == 0 || rs > 1) return false;
+        cells.add(td);
+      }
+      if (cells.isEmpty) return false;
+      rows.add((tr: tr, bg: bgOf(tr) ?? groupBg, cells: cells));
+      return true;
+    }
+
+    for (final g in ordered) {
+      if (_isAbs(g)) {
+        // CSS 2.1 §10.3.7 / §10.6.4: an absolutely positioned table child (e.g.
+        // `<caption class="sr-only">`) with all-auto insets sits at its static
+        // position without occupying table height.
+        if (g['position'] == 'absolute' &&
+            (g['top'] ?? 'auto') == 'auto' &&
+            (g['bottom'] ?? 'auto') == 'auto' &&
+            (g['left'] ?? 'auto') == 'auto' &&
+            (g['right'] ?? 'auto') == 'auto') {
+          ((g['caption-side'] ?? 'top') == 'bottom' ? below : above).add((node: g, abs: true));
+        }
+        continue;
+      }
+      switch (_display(g)) {
+        case 'table-row':
+          if (!collectRow(g, null)) return null;
+        case 'table-caption':
+          ((g['caption-side'] ?? 'top') == 'bottom' ? below : above).add((node: g, abs: false));
+        case 'table-column-group':
+          if (options.referenceOnly) return null;
+          if (bgOf(g) != null || _drawsBorder(g.style) || hasUnsupportedRowDecor(g)) return null;
+          if ((_absAt[g] ?? const []).any((a) => !_placedByParent(a) && a['position'] != 'fixed')) return null;
+          final colsInGroup = [
+            for (final c in g.kids)
+              if (c is Node && _display(c) == 'table-column') c,
+          ];
+          if (colsInGroup.isEmpty) {
+            final span = math.max(1, int.tryParse(g.attrs['span'] ?? '') ?? 1);
+            if (!collectCol(g, span)) return null;
+          } else {
+            for (final col in colsInGroup) {
+              final span = math.max(1, int.tryParse(col.attrs['span'] ?? '') ?? 1);
+              if (!collectCol(col, span)) return null;
+            }
+          }
+        case 'table-column':
+          if (options.referenceOnly) return null;
+          final span = math.max(1, int.tryParse(g.attrs['span'] ?? '') ?? 1);
+          if (!collectCol(g, span)) return null;
+        case 'table-header-group' || 'table-row-group' || 'table-footer-group':
+          if (options.referenceOnly && _drawsBorder(g.style)) return null;
+          if (hasUnsupportedRowDecor(g)) return null;
+          if ((_absAt[g] ?? const []).any((a) => !_placedByParent(a) && a['position'] != 'fixed')) return null;
+          final gBg = bgOf(g);
+          for (final tr in g.kids) {
+            if (tr is Node && _display(tr) != 'none') {
+              if (_display(tr) != 'table-row' || !collectRow(tr, gBg)) return null;
+            }
+          }
+        default:
+          return null;
+      }
+    }
+    if (rows.isEmpty) return null;
+    final cols = rows.first.cells.length;
+    if (rows.any((r) => r.cells.length != cols)) return null;
+
+    final tableW = parseLen(n['width']);
+    final hasDefiniteW = tableW != null && tableW.keyword == null && (tableW.isFixed || (tableW.share ?? 0) > 0);
+    final fixedLayout = n['table-layout'] == 'fixed';
+    final effectiveFixed = fixedLayout && hasDefiniteW;
+    final fillsWidth = (tableW?.share ?? 0) > 0;
+    final scanRows = effectiveFixed ? [rows.first] : rows;
+    var hasFixedCol = false;
+    var hasFracCol = false;
+    final fixedPxCols = <int, double>{};
+    final fracShareCols = <int, double>{};
+    for (var c = 0; c < cols; c++) {
+      if (colSpec[c] case final cw?) {
+        if (cw.isPx && cw.px > 0) {
+          fixedPxCols[c] = cw.px;
+          hasFixedCol = true;
+          continue;
+        }
+        if (cw.share != null && cw.px == 0 && !cw.viewport && cw.share! > 0 && cw.share! <= 1) {
+          fracShareCols[c] = cw.share!;
+          hasFracCol = true;
+          continue;
+        }
+      }
+      for (final r in scanRows) {
+        final td = r.cells[c];
+        final w = _bb(td, 'width', horizontal: true);
+        if (w != null && w.isPx && w.px > 0) {
+          final totalW = w.px + (_borderBox(td) ? 0 : (_padding(td) + _border(td)).h);
+          fixedPxCols[c] = totalW;
+          hasFixedCol = true;
+          break;
+        }
+        if (w != null && w.share != null && w.px == 0 && !w.viewport && w.share! > 0 && w.share! <= 1) {
+          fracShareCols[c] = w.share!;
+          hasFracCol = true;
+          break;
+        }
+        if (w != null && !w.isAuto && w.keyword == null) return null;
+      }
+    }
+    final sizedColCount = fixedPxCols.length + fracShareCols.length;
+    // CSS 2.1 §17.5.2.1: mixed fixed + percentage columns scale percentages
+    // into remaining space after fixed columns — keep on `TableBox`.
+    if (effectiveFixed && hasFixedCol && hasFracCol) return null;
+    final colWidths = <int, X>{};
+    double? minTableContentW;
+    var allFixedFlexCols = false;
+    if (effectiveFixed && cols >= 1 && sizedColCount == cols) {
+      if (options.referenceOnly) return null;
+      if (hasFracCol && !hasFixedCol) {
+        final sumShare = fracShareCols.values.fold<double>(0.0, (a, b) => a + b);
+        if ((sumShare - 1.0).abs() > 0.02) return null;
+        for (var c = 0; c < cols; c++) {
+          final s = fracShareCols[c]!;
+          // Under `fillsWidth` (including `Spill(fill: true)` with `min-width`),
+          // `FlexColumnWidth(s)` distributes width proportionally for both
+          // finite and infinite `maxWidth`, whereas `FractionColumnWidth` returns
+          // 0 when `maxWidth` is infinite.
+          colWidths[c] = Call(fillsWidth ? 'FlexColumnWidth' : 'FractionColumnWidth', pos: [nx(s)]);
+        }
+      } else if (hasFixedCol && !hasFracCol) {
+        final sumPx = fixedPxCols.values.fold<double>(0.0, (a, b) => a + b);
+        if (sumPx <= 0) return null;
+        if (!fillsWidth && tableW.isPx && tableW.px < sumPx - 0.5) return null;
+        for (var c = 0; c < cols; c++) {
+          colWidths[c] = Call('FlexColumnWidth', pos: [nx(fixedPxCols[c]!)]);
+        }
+        allFixedFlexCols = true;
+        if (fillsWidth) minTableContentW = sumPx;
+      } else {
+        return null;
+      }
+    } else {
+      if (effectiveFixed && hasFracCol && fracShareCols.values.fold<double>(0.0, (a, b) => a + b) > 1.0 + 1e-4) {
+        return null;
+      }
+      for (final e in fixedPxCols.entries) {
+        colWidths[e.key] = Call('FixedColumnWidth', pos: [nx(e.value)]);
+      }
+      for (final e in fracShareCols.entries) {
+        colWidths[e.key] = Call('FractionColumnWidth', pos: [nx(e.value)]);
+      }
+    }
+    // CSS Tables 3 §8.2: Flutter's `Table` with `IntrinsicColumnWidth` does not
+    // distribute a definite table width across unsized columns proportionally to
+    // each column's intrinsic max-content width. Keep `TableBox` for multi-column
+    // `table-layout: auto` tables with a definite width and unsized columns.
+    if (!effectiveFixed && (fillsWidth || hasDefiniteW) && cols >= 2 && colWidths.length < cols) {
+      return null;
+    }
+    final X? defaultColW = effectiveFixed
+        ? null // Flutter Table defaults to FlexColumnWidth()
+        : (fillsWidth ? Call('IntrinsicColumnWidth', named: {'flex': const Lit('1')}) : Call('IntrinsicColumnWidth'));
+
+    final tableRows = <X>[];
+    for (final r in rows) {
+      final rowCells = <X>[for (final td in r.cells) _cellBox(td, stripFixedW: allFixedFlexCols)];
+      tableRows.add(
+        Call(
+          'TableRow',
+          named: {
+            'decoration': r.bg == null ? null : Call('BoxDecoration', named: {'color': _color(r.bg)}),
+            'children': ListX(rowCells),
+          },
+        )..sourceNode = r.tr,
+      );
+    }
+
+    final X? colWidthsExpr = colWidths.isEmpty
+        ? null
+        : Lit('const {${[for (final e in colWidths.entries) '${e.key}: ${e.value.render(true)}'].join(', ')}}');
+    X table = Call(
+      'Table',
+      named: {
+        'columnWidths': colWidthsExpr,
+        'defaultColumnWidth': defaultColW,
+        'defaultVerticalAlignment': const Lit('TableCellVerticalAlignment.intrinsicHeight'),
+        'children': ListX(tableRows),
+      },
+      ctorConst: false,
+    );
+    // Match `RenderTableBox implements HoldsSticky`: wrap a stock `Table` with
+    // sticky cells in a single `StickyBlock` so `Sticky` cells stay bounded to
+    // the table box without falling back to 100+ `TableSlot`/`TableShift` nodes.
+    final hasStickyCell = !options.referenceOnly && rows.any((r) => r.cells.any((td) => _sticks(td) && !_hidden(td)));
+    if (hasStickyCell) {
+      _usesCssBox = true;
+      table = Call('StickyBlock', named: {'child': table});
+    }
+    final cssMinW = _bb(n, 'min-width', horizontal: true);
+    final cssMinInnerPx = cssMinW != null && cssMinW.isPx
+        ? math.max(0.0, cssMinW.px - (_padding(n) + _border(n)).h)
+        : 0.0;
+    if (minTableContentW != null && minTableContentW > cssMinInnerPx + 0.5) {
+      table = Call(
+        'ConstrainedBox',
+        named: {
+          'constraints': Call('BoxConstraints', named: {'minWidth': nx(minTableContentW)}),
+          'child': table,
+        },
+      );
+    }
+    final fixedColFloor = allFixedFlexCols
+        ? (minTableContentW ?? 0.0)
+        : fixedPxCols.values.fold<double>(0.0, (a, b) => a + b);
+    final outerFloorW = math.max(fixedColFloor, cssMinW != null && cssMinW.isPx ? cssMinW.px : 0.0);
+    if (!options.referenceOnly && fillsWidth && outerFloorW > 0) {
+      _plainSpillTables.add(n);
+    }
+    if (above.isEmpty && below.isEmpty) return table;
+    X buildCap(({Node node, bool abs}) cap) {
+      if (!cap.abs) {
+        var box = _box(cap.node, const Ctx(Parent.column, tightW: true));
+        final capM = _marginEdges(cap.node);
+        if (!capM.isZero) {
+          box = Call(
+            'Padding',
+            named: {
+              'padding': _insets(capM, prop: 'margin', of: cap.node),
+              'child': box,
+            },
+          );
+        }
+        return box;
+      }
+      if (_srOnly(cap.node)) {
+        _markPlaced(cap.node);
+        return Call(
+          'SizedBox',
+          named: {
+            'width': const Lit('0'),
+            'height': const Lit('0'),
+            'child': Call(
+              'OverflowBox',
+              named: {
+                'alignment': const Lit('Alignment.topLeft'),
+                'maxWidth': const Lit('double.infinity'),
+                'maxHeight': const Lit('double.infinity'),
+                'child': _box(cap.node, const Ctx(Parent.stack, tightW: true, tightH: true)),
+              },
+            ),
+          },
+        );
+      }
+      return _staticBox(cap.node);
+    }
+
+    final needsStretchCap = tightW && [...above, ...below].any((c) => !c.abs);
+    return Call(
+      'Column',
+      named: {
+        'mainAxisSize': const Lit('MainAxisSize.min'),
+        'crossAxisAlignment': Lit(needsStretchCap ? 'CrossAxisAlignment.stretch' : 'CrossAxisAlignment.start'),
+        'children': ListX([for (final cap in above) buildCap(cap), table, for (final cap in below) buildCap(cap)]),
+      },
+    );
+  }
+
+  /// The box of [td], a cell of a stock `Table`. Its height is the least its
+  /// row may be, which its content deepens (CSS 2.1 17.5.3).
+  X _cellBox(Node td, {bool stripFixedW = false}) {
+    var box = _box(td, const Ctx(Parent.column, tightW: true));
+    if (stripFixedW && !options.referenceOnly) {
+      X withoutOuterWidth(X x) {
+        if (x is Ref) return _withBody(x, withoutOuterWidth(x.body));
+        if (x is Call && x.name == 'Sticky' && x.named['child'] != null) {
+          return Call(
+            'Sticky',
+            pos: x.pos,
+            named: {...x.named, 'child': withoutOuterWidth(x.named['child']!)},
+            ctorConst: x.ctorConst,
+          )..why = x.why;
+        }
+        if (x is Call && x.name == 'SizedBox' && x.named['width'] != null && x.named['child'] != null) {
+          final rest = {...x.named}..remove('width');
+          if (rest.length == 1 && rest.containsKey('child')) return rest['child']!;
+          return Call('SizedBox', named: rest, ctorConst: x.ctorConst)..why = x.why;
+        }
+        if (x is Call && x.name == 'Container' && x.named['width'] != null && x.named['constraints'] == null) {
+          final rest = {...x.named}..remove('width');
+          return Call('Container', named: rest, ctorConst: x.ctorConst)..why = x.why;
+        }
+        return x;
+      }
+
+      box = withoutOuterWidth(box);
+    }
+    final high = _bb(td, 'height', horizontal: false);
+    if (options.referenceOnly || high == null || !high.isPx) return box;
+    X deepened(X x) {
+      if (x is Ref) return _withBody(x, deepened(x.body));
+      if (x is! Call || x.named['constraints'] != null) return x;
+      final stated = x.named['height'];
+      if (stated == null || !(x.name == 'Container' || (x.name == 'SizedBox' && x.named['width'] == null))) return x;
+      return Call(
+        x.name == 'Container' ? 'Container' : 'ConstrainedBox',
+        named: {
+          for (final MapEntry(:key, :value) in x.named.entries)
+            if (key == 'height') 'constraints': Call('BoxConstraints', named: {'minHeight': value}) else key: value,
+        },
+      );
+    }
+
+    return deepened(box);
+  }
+}
+
+bool _hasStatefulTableControl(Node n) {
+  if (n.tag == 'input' || n.tag == 'select' || n.tag == 'textarea' || n.tag == 'details') return true;
+  for (final k in n.kids) {
+    if (k is Node && _hasStatefulTableControl(k)) return true;
+  }
+  return false;
+}
