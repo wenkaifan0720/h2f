@@ -332,6 +332,50 @@ void main() {
       expect(cellCode, isNot(contains('LineBox(')));
       expect(cellCode, contains('minHeight: 16.5'));
     });
+
+    test('promoted ConstrainedBox(minHeight) stays content-wide (no bogus IntrinsicWidth) and narrow multi-child FlexLine siblings keep LineBox', () {
+      // 1. Vertical-only ConstrainedBox inside a crossAxisAlignment.end Column
+      // must NOT be wrapped in a bogus IntrinsicWidth around ConstrainedBox.
+      final endColPage = _makePage('w12_no_bogus_iw', [
+        _el(
+          'col',
+          {'display': 'flex', 'flex-direction': 'column', 'align-items': 'flex-end', 'width': '360px'},
+          kids: [
+            _p('a0', r'$12,849,301.40', size: 11, line: 16.5),
+            _p('a1', r'$04,192,880.25', size: 11, line: 16.5),
+            _p('a2', r'$08,610,445.90', size: 11, line: 16.5),
+          ],
+        ),
+      ]);
+      final endColCode = _emit(endColPage);
+      expect(endColCode, contains('minHeight: 16.5'));
+      expect(endColCode, isNot(contains('IntrinsicWidth(')));
+
+      // 2. Multi-word text inside a multi-child Column beside a wide fixed sibling
+      // in a narrow flex row can wrap to 2-3 lines -> must keep LineBox so each
+      // wrapped line preserves exact 16.5px pitch instead of losing 0.5px/line.
+      final narrowSiblingPage = _makePage('w12_narrow_sibling_wrap', [
+        _el(
+          'card',
+          {'display': 'flex', 'flex-direction': 'row', 'justify-content': 'space-between', 'width': '220px', 'column-gap': '8px'},
+          kids: [
+            _el('gauge', {'width': '160px', 'height': '80px', 'flex-shrink': '0'}),
+            _el(
+              'metrics',
+              {'display': 'block'},
+              kids: [
+                _p('m1', 'MOVE 840 kcal', size: 11, line: 16.5),
+                _p('m2', 'EXER 68 min', size: 11, line: 16.5),
+                _p('m3', 'STAND 11 hrs', size: 11, line: 16.5),
+              ],
+            ),
+          ],
+        ),
+      ]);
+      final narrowCode = _emit(narrowSiblingPage);
+      expect(narrowCode, contains('LineBox('));
+      expect(narrowCode, contains('lineHeight: 16.5'));
+    });
   });
 
   group('2. Fixed-layout definite-column tables in _plainTable', () {

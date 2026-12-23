@@ -6628,6 +6628,11 @@ extension _Flex on Emitter {
     return frameH + icons + txt.length * fs * 0.50 + mH;
   }
 
+  static bool _verticalOnlyConstraints(X? constraints) {
+    if (constraints is! Call || constraints.name != 'BoxConstraints' || constraints.pos.isNotEmpty) return false;
+    return !constraints.named.containsKey('minWidth') && !constraints.named.containsKey('maxWidth');
+  }
+
   /// Whether [kid] is as wide as its content whatever width it is offered:
   /// an [IntrinsicWidth], or a box of a stated width, under wrappers that
   /// pass the width through.
@@ -6642,6 +6647,12 @@ extension _Flex on Emitter {
       false,
     Call c when c.name == 'SizedBox' =>
       c.named['width'] != null || (!options.referenceOnly && c.named['child'] != null && _contentWide(c.named['child']!)),
+    Call c
+        when !options.referenceOnly &&
+            c.name == 'ConstrainedBox' &&
+            c.named['child'] != null &&
+            _verticalOnlyConstraints(c.named['constraints']) =>
+      _contentWide(c.named['child']!),
     Call c when c.name == 'Container' =>
       c.named['width'] != null ||
           (!options.referenceOnly &&
@@ -6727,6 +6738,12 @@ extension _Flex on Emitter {
     Ref r => _takesOffer(r.body),
     Call c when c.name == 'AspectRatio' => true,
     Call c when c.name == 'SizedBox' && c.named['width']?.render(true) == 'double.infinity' => true,
+    Call c
+        when !options.referenceOnly &&
+            c.name == 'ConstrainedBox' &&
+            c.named['child'] != null &&
+            _verticalOnlyConstraints(c.named['constraints']) =>
+      _takesOffer(c.named['child']!),
     Call c when c.name == 'Compressible' || _widthThrough.contains(c.name) =>
       c.named['child'] != null && _takesOffer(c.named['child']!),
     _ => false,
