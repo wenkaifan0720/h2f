@@ -270,32 +270,7 @@ extension _Flex on Emitter {
         align == 'CrossAxisAlignment.stretch' &&
         kids.length == 1 &&
         kids.first is Run) {
-      String? inherited(String property) {
-        for (Node? p = n; p != null; p = p.parent) {
-          if (p[property] case final value?) return value;
-        }
-        return null;
-      }
-
-      final mode = inherited('writing-mode');
-      final run = kids.first as Run;
-      // These scripts use sideways orientation in mixed vertical text.
-      if ((mode == 'vertical-lr' || mode == 'vertical-rl' || mode == 'sideways-rl') &&
-          !_rtl(n) &&
-          (inherited('text-orientation') ?? 'mixed') != 'upright' &&
-          RegExp(r'^[\u0000-\u024f\u2000-\u206f]+$').hasMatch(run.text)) {
-        X paragraph = _text(n, [run]);
-        if (mode == 'vertical-lr') {
-          _usesCssBox = true;
-          final line = paragraph is Call && paragraph.name == 'LineBox'
-              ? paragraph
-              : Call('LineBox', named: {'child': paragraph});
-          line.setNamed('lineHeight', nx(_lineHeightPx(n.text ?? _inheritedText(n))));
-          line.setNamed('reverseLines', const Lit('true'));
-          paragraph = line;
-        }
-        return Call('RotatedBox', named: {'quarterTurns': const Lit('1'), 'child': paragraph});
-      }
+      if (_textTurns(n, kids) != null) return _text(n, kids);
     }
     if (allowFlex && row && !reverse) {
       if (_flexText(n, kids, inner, justify: justify, align: align) case final text?) {
@@ -947,6 +922,26 @@ extension _Flex on Emitter {
         maxMain == null &&
         _contentRigid(c, p, asItem: true) &&
         _holdsPhrase(c);
+    // An item on a line that wraps is shorter than its content only where it
+    // is alone on it. A line squeezed by less than Blink's 1/64 px layout unit
+    // keeps its items together and takes the difference off each, which breaks
+    // the words of one that is as wide as they are.
+    final fitMin =
+        row &&
+        !block &&
+        !wholeMin &&
+        contentMin &&
+        grow == 0 &&
+        p != null &&
+        (p['flex-wrap'] ?? 'nowrap') != 'nowrap' &&
+        p.parent != null &&
+        _isFlexBox(p.parent!) &&
+        (basis == null || basis.isAuto) &&
+        main == null &&
+        minMain == null &&
+        maxMain == null &&
+        Emitter._textOf(c).trim().contains(RegExp(r'\s')) &&
+        !_contentRigid(c, p, asItem: true);
     final saidMain = contentMin ? null : mainX;
     child = _unsized(child, width: row ? saidMain : crossX, height: row ? crossX : saidMain);
     return Call(
@@ -975,6 +970,7 @@ extension _Flex on Emitter {
             : (block && cross == null && (autoM[0] || autoM[2]) ? const Lit('1') : null),
         'min': explicitZeroMin ? const Lit('0') : (_cellPx(minMain)),
         'minFraction': len(minMain?.share),
+        'minKeyword': fitMin ? const Lit('FlexKeyword.fitContent') : null,
         'max': _cellPx(maxMain),
         'maxFraction': len(maxMain?.share),
         'crossMin': minCross == null || minCross.isZero ? ratioMin : _cellPx(minCross),
@@ -1415,25 +1411,28 @@ extension _Flex on Emitter {
   X? _flexText(Node n, List<Kid> kids, Ctx inner, {required String justify, required String align}) {
     if (kids.length != 1 || kids.first is! Run) return null;
     if (identical(n, page.root) || _rtl(n)) return null;
-    for (Node? p = n; p != null; p = p.parent) {
-      if (p['writing-mode'] case final mode?) {
-        if (mode != 'horizontal-tb') return null;
-        break;
-      }
-    }
+    final turns = _textTurns(n, kids);
+    if (turns == null && _writingMode(n) != 'horizontal-tb') return null;
     final over = n['overflow-x'] ?? n['overflow'];
     if (over != null && !const {'visible', 'clip', 'hidden'}.contains(over)) return null;
     if (_isSafe(n['justify-content']) || _isSafe(n['align-items'])) return null;
-    final x = switch (justify) {
+    // A row runs along its lines of text, and its cross axis the way they
+    // follow one another (css-flexbox-1 5.1): down the page and to the left
+    // under `vertical-rl`, up it and to the right under `sideways-lr`.
+    final (mainStart, mainEnd) = turns == null ? ('left', 'right') : (turns == 3 ? ('bottom', 'top') : ('top', 'bottom'));
+    final (crossStart, crossEnd) =
+        turns == null ? ('top', 'bottom') : (_writingMode(n).endsWith('-lr') ? ('left', 'right') : ('right', 'left'));
+    final main = switch (justify) {
       'MainAxisAlignment.center' || 'MainAxisAlignment.spaceAround' || 'MainAxisAlignment.spaceEvenly' => 'center',
-      'MainAxisAlignment.end' => 'right',
-      _ => 'left',
+      'MainAxisAlignment.end' => mainEnd,
+      _ => mainStart,
     };
-    final y = switch (align) {
+    final cross = switch (align) {
       'CrossAxisAlignment.center' => 'center',
-      'CrossAxisAlignment.end' => 'bottom',
-      _ => 'top',
+      'CrossAxisAlignment.end' => crossEnd,
+      _ => crossStart,
     };
+    final (x, y) = turns == null ? (main, cross) : (cross, main);
     final name = y == 'center'
         ? (x == 'center' ? 'center' : 'center${x[0].toUpperCase()}${x.substring(1)}')
         : '$y${x[0].toUpperCase()}${x.substring(1)}';
@@ -3220,6 +3219,18 @@ extension _Flex on Emitter {
         children.any((c) => Emitter._containsCallNamed(c, 'LayoutBuilder'))) {
       return no('an item built by its constraints, whose depth IntrinsicHeight cannot ask');
     }
+    // A box as tall as its share of the line makes it, beside an item that
+    // takes its own width first: the line measures the share, and only then
+    // how deep it is (css-flexbox-1 9.4 step 7). A line of shares alone, each
+    // as wide as the next, stays a Row.
+    bool isShare(X c) => c is Call && (c.name == 'Expanded' || c.name == 'Flexible');
+    if (!options.referenceOnly &&
+        rowStretch &&
+        !hasOwnSizedH &&
+        children.any((c) => !isShare(c)) &&
+        children.any((c) => isShare(c) && _ratioByWidth(c))) {
+      return no('a ratio in a share of the line, whose depth follows the share');
+    }
     stats.plainFlex++;
     X row = Call(
       'Row',
@@ -3608,6 +3619,7 @@ extension _Flex on Emitter {
       final nw = kn.tag == 'img' ? _natural[kn]?.$1 : (px(kn.attrs['size']) ?? 24.0);
       return nw != null && nw <= 160 ? nw + padBor : null;
     }
+    if (_verticalLineWidth(kn) case final line?) return line;
     final kd = _display(kn);
     if (_formTags.contains(kn.tag) ||
         _embedTags.contains(kn.tag) ||
@@ -3776,7 +3788,7 @@ extension _Flex on Emitter {
       for (final c in _inFlow(kn))
         if (c is Node || (c as Run).text.trim().isNotEmpty) c,
     ];
-    if (kids.isEmpty) return true;
+    if (kids.isEmpty || _verticalLineWidth(kn) != null) return true;
     bool inside(Kid c) => _contentRigid(c, kn, depth: depth + 1);
     final d = _display(kn);
     if (_isFlexBox(kn)) {
@@ -3937,6 +3949,29 @@ extension _Flex on Emitter {
     if (depth > 8 || stated('width')) return false;
     if (_statedRatio(k) != null) return !stated('height');
     return _inFlow(k).whereType<Node>().any((c) => _holdsRatio(c, depth + 1));
+  }
+
+  /// Whether [x] draws a box of a ratio as wide as [x] lets it be, and so as
+  /// tall as that width makes it: not one under a stated width or height, nor
+  /// one placed over the rest.
+  bool _ratioByWidth(X x) {
+    var found = false;
+    final seen = Set<X>.identity();
+    void walk(X x) {
+      if (found || !seen.add(x)) return;
+      if (x is Ref) return walk(x.body);
+      if (x is Call) {
+        if (x.name == 'AspectRatio' || x.name == 'RatioBox') {
+          found = true;
+          return;
+        }
+        if (x.name.startsWith('Positioned') || x.named['width'] != null || x.named['height'] != null) return;
+      }
+      x.visitChildren(walk);
+    }
+
+    walk(x);
+    return found;
   }
 
   /// Whether a flex line in [n] has such an item ([_ratioAtContent]).
@@ -4956,7 +4991,7 @@ extension _Flex on Emitter {
     final w = _bb(k, 'width', horizontal: true);
     if (w != null && w.isPx) return true;
     if (k.tag == 'svg' || k.tag == 'img' || k.tag == 'icon') return true;
-    if (_unbreakable(k)) return true;
+    if (_unbreakable(k) || _verticalLineWidth(k) != null) return true;
     if (_minDescendantFixedW(k) > 180) return false;
     final txt = Emitter._textOf(k).trim();
     if (txt.isEmpty && k.elementKids.length <= 2) return true;
@@ -5621,6 +5656,7 @@ extension _Flex on Emitter {
             (w.keyword != 'fit-content' && w.keyword != '-webkit-fit-content' && !_isFullWidthShare(n)))) {
       return null;
     }
+    if (_verticalLineWidth(n) case final line?) return line;
     final t = n.text ?? _inheritedText(n);
     final ws = t['white-space'] ?? 'normal';
     final nowrap = ws == 'nowrap' || ws == 'pre' || t['text-wrap-mode'] == 'nowrap';
@@ -5706,6 +5742,7 @@ extension _Flex on Emitter {
       }
       return (_padding(n) + _border(n)).h;
     }
+    if (_verticalLineWidth(n) case final line?) return line;
     final t = n.text ?? _inheritedText(n);
     final ws = t['white-space'] ?? 'normal';
     if (ws == 'nowrap' || ws == 'pre' || t['text-wrap-mode'] == 'nowrap') {
@@ -5787,7 +5824,7 @@ extension _Flex on Emitter {
   double? _textHigh(Node k) {
     if (_bb(k, 'height', horizontal: false)?.isPx ?? false) return null;
     final kids = _inFlow(k);
-    if (kids.isEmpty || !kids.every((c) => c is Run)) return null;
+    if (kids.isEmpty || !kids.every((c) => c is Run) || _textTurns(k, kids) != null) return null;
     return _lineHeightPx(k.text ?? _inheritedText(k)) * _zoom + (_padding(k) + _border(k)).v;
   }
 
@@ -6029,6 +6066,7 @@ extension _Flex on Emitter {
       final sw = _svgAttrSize(o, attrsOnly: true).$1;
       if (sw != null) return sw + mH;
     }
+    if (_verticalLineWidth(o) case final line?) return line + mH;
     final frameH = (_padding(o) + _border(o)).h;
     final kids = _inFlow(o);
     if (kids.isEmpty) return frameH + mH;
@@ -6075,7 +6113,7 @@ extension _Flex on Emitter {
               _contentWide(c.named['child']!)),
     Call c when !options.referenceOnly && c.name == 'Align' =>
       c.named['widthFactor'] != null && c.named['child'] != null && _contentWide(c.named['child']!),
-    Call c when !options.referenceOnly && const {'Text', 'Text.rich', 'Image', 'Image.memory', 'SvgPicture.string'}.contains(c.name) =>
+    Call c when !options.referenceOnly && const {'Text', 'Text.rich', 'RotatedBox', 'Image', 'Image.memory', 'SvgPicture.string'}.contains(c.name) =>
       true,
     Call c when !options.referenceOnly && c.name == 'Row' && c.named['mainAxisSize']?.render(true) == 'MainAxisSize.min' =>
       true,
@@ -6172,7 +6210,7 @@ extension _Flex on Emitter {
   };
   static const _contentTallWidgets = {
     'Text', 'Text.rich', 'RichText', 'InlineFlow', 'FlexLine', 'Row', 'Wrap', 'IntrinsicHeight', 'Tracks', 'LineBox', //
-    'TableBox', 'TableCaptions', 'Table', 'SvgPicture.string', 'Image', 'Image.memory',
+    'TableBox', 'TableCaptions', 'Table', 'SvgPicture.string', 'Image', 'Image.memory', 'RotatedBox',
   };
 
   /// Whether anything lays [n] out on its first baseline: up from [n] while

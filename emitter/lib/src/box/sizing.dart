@@ -238,6 +238,7 @@ extension _Sizing on Emitter {
   /// their bounds where its parent does not hand it them. [inset] is its
   /// padding and border.
   X _sized(Node n, Ctx ctx, X? body, _Sizes s, {required bool replaced, required Edges inset}) {
+    body = _settleBackdrop(n, body);
     final w = s.w, h = s.h, wAuto = s.wAuto, hAuto = s.hAuto, ratio = s.ratio, ratioOfContent = s.ratioOfContent;
     final byRatio = s.byRatio, ratioWidth = s.ratioWidth, naturalBox = s.naturalBox, natW = s.natW, natH = s.natH;
     // What the content can hold a ratio box open to stops at its greatest

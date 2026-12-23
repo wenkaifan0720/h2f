@@ -173,12 +173,121 @@ extension _Filters on Emitter {
     ],
   );
 
+  /// Whether [n] is a Backdrop Root (Filter Effects 2 §2.2): a
+  /// `backdrop-filter` in it sees what is painted in [n] and nothing under it.
+  bool _isBackdropRoot(Node n) {
+    bool set(String p) => (n[p] ?? 'none') != 'none' && !n.uaProperties.contains(p);
+    return set('clip-path') ||
+        set('filter') ||
+        set('backdrop-filter') ||
+        set('mask-image') ||
+        set('-webkit-mask-image') ||
+        (_opacity(n['opacity']) ?? 1) < 1 ||
+        _mixMode(n['mix-blend-mode']) != null;
+  }
+
+  /// The nearest Backdrop Root round [n]; null where that is the page.
+  Node? _backdropRoot(Node n) {
+    for (var p = n.parent; p != null && !identical(p, page.root); p = p.parent) {
+      if (_isBackdropRoot(p)) return p;
+    }
+    return null;
+  }
+
+  /// Whether nothing is painted between [n] and its Backdrop Root, so that its
+  /// `backdrop-filter` has nothing to filter: each box from the root down to
+  /// [n] draws nothing itself and holds nothing else.
+  bool _nothingBehind(Node n) {
+    final root = _backdropRoot(n);
+    if (root == null) return false;
+    for (var c = n; !identical(c, root); c = c.parent!) {
+      final p = c.parent!;
+      if (!_unseenBox(p) || _display(p) == 'list-item') return false;
+      if (p.kids.any((k) => k is Run ? k.text.trim().isNotEmpty : !identical(k, c) && _display(k as Node) != 'none')) {
+        return false;
+      }
+    }
+    return true;
+  }
+
+  /// Whether a `backdrop-filter` in [n] is to see what [n] paints and no more,
+  /// and nothing else [n] is drawn in keeps the page out of it: an `Opacity`,
+  /// a filter and a mask are layers already.
+  bool _groupsBackdrop(Node n) {
+    if (identical(n, page.root) || !_isBackdropRoot(n)) return false;
+    if (_mixMode(n['mix-blend-mode']) == null &&
+        ((_opacity(n['opacity']) ?? 1) < 1 ||
+            (n['filter'] ?? 'none') != 'none' ||
+            (n['mask-image'] ?? n['-webkit-mask-image'] ?? 'none') != 'none')) {
+      return false;
+    }
+    bool sees(Node k) {
+      if (_display(k) == 'none') return false;
+      if (_filterParts(k['backdrop-filter']) != null && !_nothingBehind(k)) return true;
+      return !_isBackdropRoot(k) && k.elementKids.any(sees);
+    }
+
+    return n.elementKids.any(sees);
+  }
+
+  /// [body] painted in a layer of its own, which is all a `BackdropFilter` in
+  /// it reads. The engine draws an `Opacity` of 1 in none.
+  X _backdropGroup(X body) => Call(
+    'ColorFiltered',
+    named: {
+      'colorFilter': _matrix([1, 0, 0, 0, 0, 0, 1, 0, 0, 0, 0, 0, 1, 0, 0, 0, 0, 0, 1, 0]),
+      'child': body,
+    },
+  );
+
+  /// The layer that filters the backdrop of a box apart from its content, and
+  /// whether anything is behind it to filter.
+  static final _backdropLayers = Expando<bool>('backdrop layer');
+
+  /// [body] of [n] with its backdrop settled: the layer under it left out
+  /// where nothing is behind [n], and what [n] paints over it grouped where a
+  /// `backdrop-filter` in it sees only that.
+  X? _settleBackdrop(Node n, X? body) {
+    if (body == null) return null;
+    final own = (n['backdrop-filter'] ?? 'none') != 'none';
+    if (!own) return _groupsBackdrop(n) ? _backdropGroup(body) : body;
+    Call? round;
+    for (X? x = body; x is Call; x = x.named['child']) {
+      if (x.name == 'Stack' && x.named['children'] is ListX) {
+        final items = (x.named['children']! as ListX).items;
+        final under = items.first;
+        final clip = under is Call && under.name == 'Positioned.fill' ? under.named['child'] : null;
+        final layer = clip is Call ? clip.named['child'] : null;
+        final drawn = layer == null || items.length != 2 ? null : _backdropLayers[layer];
+        if (drawn == null) return body;
+        final content = _groupsBackdrop(n) ? _backdropGroup(items.last) : items.last;
+        if (drawn) {
+          items[1] = content;
+          return body;
+        }
+        if (round == null) return content;
+        round.setNamed('child', content);
+        return body;
+      }
+      round = x;
+    }
+    return body;
+  }
+
   /// Filter Effects 2 §2.1. A backdrop blur mirrors input at the edge of
   /// the border box. A clip alone restricts output, but Flutter's blur can
   /// still sample siblings outside it. Copy the clipped backdrop into a
   /// layer first. Keep the blur as a separate filter: Skia takes the edge
   /// mode from the backdrop blur itself, including when colors follow it.
   X _paintBackdrop(Node n, (double, List<double>?) parts, X? child) {
+    final empty = _nothingBehind(n);
+    if (child != null && _groupsBackdrop(n)) child = _backdropGroup(child);
+    final layer = empty ? child ?? Call('SizedBox') : _filterBackdrop(n, parts, child);
+    if (child == null) _backdropLayers[layer] = !empty;
+    return layer;
+  }
+
+  X _filterBackdrop(Node n, (double, List<double>?) parts, X? child) {
     final (blur, matrix) = parts;
     X layer(X filter, X body, {bool replace = false}) => Call(
       'BackdropFilter',

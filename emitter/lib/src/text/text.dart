@@ -3,7 +3,83 @@ part of '../emitter.dart';
 /// Text: a run as a Text with its TextStyle, the LineBox that holds its
 /// lines as Blink does, and white space (css-text-3).
 extension _Text on Emitter {
+  /// The text [kids] of [n], turned with its lines where they run down the
+  /// page: a `RotatedBox` lays a line out along its room's height, so its box
+  /// is as wide as the lines are high (css-writing-modes-4 5.1, 7.3).
   X _text(Node n, List<Kid> kids) {
+    final turns = _textTurns(n, kids);
+    var paragraph = _textAcross(n, kids);
+    if (turns == null) return paragraph;
+    if (_writingMode(n) == 'vertical-lr' && _mayTakeLines(n, kids)) paragraph = _linesReversed(n, paragraph);
+    return Call('RotatedBox', named: {'quarterTurns': Lit('$turns'), 'child': paragraph});
+  }
+
+  /// The `writing-mode` the text of [n] is set in.
+  String _writingMode(Node n) => n['writing-mode'] ?? n.text?['writing-mode'] ?? n.writingMode;
+
+  /// The quarter turns clockwise that set [kids], text of [n], along vertical
+  /// lines: `sideways-lr` reads up the page, the other modes down it
+  /// (css-writing-modes-4 3.2, 5.1). Null where lines run across, and where a
+  /// turn is not what the mode does: glyphs that stand upright on the line
+  /// (`text-orientation: upright`, or a script that does under `mixed`), or
+  /// a box among them, whose own edges stay where they are.
+  int? _textTurns(Node n, [List<Kid>? kids]) {
+    final mode = _writingMode(n);
+    final sideways = mode == 'sideways-rl' || mode == 'sideways-lr';
+    if (!sideways && mode != 'vertical-rl' && mode != 'vertical-lr') return null;
+    final line = kids ?? _inFlow(n);
+    if (!line.every((k) => k is Run || _isInlineTextWrapper(k as Node))) return null;
+    if (!sideways) {
+      String? orientation;
+      for (Node? p = n; p != null && orientation == null; p = p.parent) {
+        orientation = p['text-orientation'];
+      }
+      if (orientation == 'upright') return null;
+      final text = line.map((k) => k is Run ? k.text : Emitter._textOf(k as Node)).join();
+      if (orientation != 'sideways' && orientation != 'sideways-right' && !_turnsWithLine.hasMatch(text)) return null;
+    }
+    return mode == 'sideways-lr' ? 3 : 1;
+  }
+
+  /// Text whose glyphs lie on their side in a vertical line under
+  /// `text-orientation: mixed` (UAX #50): Latin and its punctuation.
+  static final _turnsWithLine = RegExp(r'^[\u0000-\u024f\u2000-\u206f]*$');
+
+  /// The border-box width of [n] where it holds one vertical line of text: the
+  /// line's height, whatever its words. Null for any other box.
+  double? _verticalLineWidth(Node n) {
+    if (!_isTextLeaf(n) || Emitter._textOf(n).trim().isEmpty || _textTurns(n) == null) return null;
+    return _lineHeightPx(n.text!) * _Flex._zoom + (_padding(n) + _border(n)).h;
+  }
+
+  /// Whether the text [kids] of [n] may stand on more than one line.
+  bool _mayTakeLines(Node n, List<Kid> kids) {
+    final t = n.text ?? _inheritedText(n);
+    final text = kids.map((k) => k is Run ? k.text : Emitter._textOf(k as Node)).join().trim();
+    if (kids.any((k) => k is Node && (k.tag == 'br' || k.elementKids.any((c) => c.tag == 'br')))) return true;
+    final ws = t['white-space'] ?? 'normal';
+    if (ws.startsWith('pre') && text.contains('\n')) return true;
+    return ws != 'nowrap' && ws != 'pre' && t['text-wrap-mode'] != 'nowrap' && text.contains(_breakOpportunity);
+  }
+
+  /// [paragraph] with its last line on top, which a turn clockwise sets
+  /// leftmost: the lines of `vertical-lr` follow one another to the right.
+  X _linesReversed(Node n, X paragraph) {
+    if (paragraph is Call && paragraph.name == 'Transform.translate' && paragraph.named['child'] != null) {
+      paragraph.setNamed('child', _linesReversed(n, paragraph.named['child']!));
+      return paragraph;
+    }
+    _usesCssBox = true;
+    final line = paragraph is Call && paragraph.name == 'LineBox'
+        ? paragraph
+        : Call('LineBox', named: {'child': paragraph});
+    if (line.named['height'] == null) line.setNamed('lineHeight', nx(_lineHeightPx(n.text ?? _inheritedText(n))));
+    line.setNamed('reverseLines', const Lit('true'));
+    return line;
+  }
+
+  /// The text [kids] of [n], its lines across the page.
+  X _textAcross(Node n, List<Kid> kids) {
     stats.texts++;
     final t = n.text ?? _inheritedText(n);
     final ws = t['white-space'] ?? n['white-space'] ?? 'normal';
@@ -1986,6 +2062,7 @@ extension _Text on Emitter {
       final w = _svgAttrSize(k, attrsOnly: true).$1;
       return w == null ? null : w + frame;
     }
+    if (_verticalLineWidth(k) case final w?) return w + edges;
     if (_isTextLeaf(k)) {
       final w = _oneLineWidth(k, Emitter._textOf(k).trim());
       return w == null ? null : w + frame;
@@ -2379,6 +2456,8 @@ extension _Text on Emitter {
   /// before one of a list, whose items are to stay alike. [item] is a run that
   /// is itself an item of the row [n].
   bool _rowHoldsLine(Node n, double lh, {Kid? item}) {
+    // A vertical line's height is its box's width.
+    if (_textTurns(n, item == null ? null : [item]) != null) return false;
     Kid cur = item ?? n;
     var outer = item == null ? lh + (_padding(n) + _border(n)).v : lh;
     for (var depth = 0; depth < 3; depth++) {
