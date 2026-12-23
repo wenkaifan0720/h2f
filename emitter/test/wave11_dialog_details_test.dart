@@ -158,8 +158,8 @@ void main() {
       ..createSync(recursive: true)
       ..writeAsStringSync(r'''
 import 'package:css_box/css_box.dart';
-import 'package:flutter/material.dart';
 import 'package:flutter/services.dart';
+import 'package:flutter/widgets.dart';
 import 'package:flutter_test/flutter_test.dart';
 import 'package:w11_demo_pkg/w11_demo_pkg.dart';
 
@@ -187,10 +187,9 @@ void main() {
     addTearDown(tester.view.reset);
 
     await tester.pumpWidget(
-      const MaterialApp(
-        home: Scaffold(
-          body: SizedBox(width: 390, height: 844, child: W11Demo()),
-        ),
+      WidgetsApp(
+        color: const Color(0xFFFFFFFF),
+        builder: (context, _) => const SizedBox(width: 390, height: 844, child: W11Demo()),
       ),
     );
     await tester.pump();
