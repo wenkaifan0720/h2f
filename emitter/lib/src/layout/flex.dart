@@ -2994,7 +2994,8 @@ extension _Flex on Emitter {
     if (!options.referenceOnly && growing > 0 && !horizScroll && _outgrowsGrowing(n, items, kinds, gap)) {
       return no('rigid items that larger text sets past the line');
     }
-    final gives = options.referenceOnly || growing > 0 || horizScroll || overflowRow || autoSplit != null
+    final gives =
+        options.referenceOnly || growing > 0 || horizScroll || overflowRow || autoSplit != null || wideAsItems || _atMaxContent(n)
         ? const <int, int>{}
         : _slack(n, items, kinds, gap);
     if (gives == null) {
@@ -5930,7 +5931,10 @@ extension _Flex on Emitter {
   /// (`min-width: max-content`), handed as much width as they ask for.
   bool _wideAsItems(Node n) {
     for (Node? c = n; c != null; c = c.parent) {
-      if (c['min-width'] == 'max-content' && _bb(c, 'max-width', horizontal: true) == null) return true;
+      if ((c['min-width'] == 'max-content' || (c['width'] == 'max-content' && _inHorizontalScroll(c))) &&
+          _bb(c, 'max-width', horizontal: true) == null) {
+        return true;
+      }
       if (_isAbs(c) || _isScrollContainer(c) || (_bb(c, 'width', horizontal: true)?.isPx ?? false)) return false;
     }
     return false;

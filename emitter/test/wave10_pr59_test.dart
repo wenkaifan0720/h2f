@@ -334,9 +334,12 @@ void main() {
       final plainCode = _emitCode(page, options: _plain);
       expect(plainCode, isNot(contains('scrollDirection:')));
       expect(plainCode, contains('ScrollBox(horizontal: true'));
-      // Never wrap a bare Row with Expanded directly in Spill without IntrinsicWidth.
+      // Never wrap a bare Row with Expanded directly in Spill without IntrinsicWidth:
+      // PR #60 cleanly lowers growing min-width: max-content rows to FlexLine (which handles
+      // unbounded maxWidth safely), so there must be zero Expanded/Row crash hazard.
       expect(plainCode, contains('Spill('));
-      expect(plainCode, contains('IntrinsicWidth('));
+      expect(plainCode, anyOf(contains('FlexLine('), contains('IntrinsicWidth(')));
+      expect(plainCode, isNot(contains('Expanded(')));
     });
 
     test('width: max-content with explicit max-width does not emit Spill', () {
