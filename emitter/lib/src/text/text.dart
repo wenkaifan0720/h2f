@@ -1403,25 +1403,30 @@ extension _Text on Emitter {
             0,
             (m, p) => math.max(m, _longestWord(p.$1, p.$2, node: styleNodes[p.$2] ?? n)),
           );
-          final p0 = _boxParent(n);
-          if (p0 == null) return false;
-          final d0 = _display(p0);
-          final Node? gridP;
-          final double extraPad;
-          if (d0 == 'grid' || d0 == 'inline-grid') {
-            gridP = p0;
-            extraPad = 0;
-          } else if (_columnFlex(p0)) {
-            final gp = _boxParent(p0);
-            if (gp != null && (_display(gp) == 'grid' || _display(gp) == 'inline-grid')) {
-              gridP = gp;
-              extraPad = (_padding(p0) + _border(p0)).h;
-            } else {
+          Node? gridP;
+          var extraPad = 0.0;
+          var prev = n;
+          var cur = _boxParent(n);
+          for (var hops = 0; cur != null && hops < 6; hops++) {
+            if (_isAbs(prev)) return false;
+            final dc = _display(cur);
+            if (dc == 'grid' || dc == 'inline-grid') {
+              gridP = cur;
+              break;
+            }
+            if (dc != 'block' && dc != 'flow-root' && !_columnFlex(cur)) {
               return false;
             }
-          } else {
-            return false;
+            final w = _bb(cur, 'width', horizontal: true);
+            if (w != null && !w.isAuto && !_isFullWidthShare(cur)) return false;
+            if (_clips(cur)) return false;
+            extraPad += (_padding(cur) + _border(cur)).h +
+                _pxOf(cur, 'margin-left') +
+                _pxOf(cur, 'margin-right');
+            prev = cur;
+            cur = _boxParent(cur);
           }
+          if (gridP == null) return false;
           final gtc = gridP['grid-template-columns'] ?? '';
           final tracks = _Grid._plainGridTracks(gtc);
           if (tracks == null || tracks.length < 2) return false;

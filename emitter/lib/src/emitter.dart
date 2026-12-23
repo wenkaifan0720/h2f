@@ -3280,12 +3280,12 @@ class Emitter {
 
     // `position: relative` moves what is painted, not the room (CSS 2.1 9.4.3).
     if (n['position'] == 'relative') {
-      final dx = _offset(n, 'left', 'right'), dy = _offset(n, 'top', 'bottom');
-      if (dx != 0 || dy != 0) {
+      final dx = _offsetX(n, 'left', 'right'), dy = _offsetX(n, 'top', 'bottom');
+      if (dx != null || dy != null) {
         out = Call(
           'Transform.translate',
           named: {
-            'offset': Call('Offset', pos: [nx(dx), nx(dy)]),
+            'offset': Call('Offset', pos: [dx ?? nx(0), dy ?? nx(0)]),
             'child': out,
           },
           ctorConst: false,
@@ -3371,7 +3371,9 @@ class Emitter {
     if (_sticks(n)) {
       X? inset(String side) {
         final l = parseLen(n[side]);
-        return l == null || l.keyword != null || l.share != null ? null : nx(l.px);
+        if (l == null || l.keyword != null) return null;
+        if (l.share != null) return (l.px != 0 || l.viewport) ? _lenX(l) : null;
+        return _lenX(l);
       }
 
       X? share(String side) {
@@ -3883,23 +3885,37 @@ class Emitter {
     return heights.fold<double>(0, (a, v) => a > v! ? a : v) + frame;
   }
 
-  double _offset(Node n, String a, String b) {
+  X? _offsetX(Node n, String a, String b) {
     // A share is of the containing block's content box: its width for
     // `left`/`right`, its height for `top`/`bottom`; of a height that is not
     // stated it is `auto` (CSS 2.1 9.3.2, 10.5), and the other side decides.
-    final cb = n.parent == null ? null : _cbContentPx(n.parent!, horizontal: a == 'left');
-    double? used(Len? l) {
+    // CSS 2.1 §9.4.3: when both `left` and `right` are non-auto, `left` wins
+    // in LTR and `right` wins in RTL; vertically, `top` always wins.
+    final horizontal = a == 'left';
+    final cb = n.parent == null ? null : _cbContentPx(n.parent!, horizontal: horizontal);
+    ({X expr, bool zero})? used(Len? l, {required bool negate}) {
       if (l == null || l.keyword != null) return null;
-      if (l.share == null) return l.px;
-      if (cb == null) return null;
-      return l.px + l.share! * cb;
+      if (l.share != null && cb == null) return null;
+      final sharePx = l.share == null ? 0.0 : l.share! * cb!;
+      if (!l.viewport) {
+        final v = negate ? -(l.px + sharePx) : (l.px + sharePx);
+        return (expr: nx(v), zero: v == 0);
+      }
+      if (l.dart case final d?) {
+        final raw = sharePx == 0 ? d : '($d) + ${fmt(sharePx)}';
+        return (expr: Lit(negate ? '-($raw)' : raw, k: false), zero: false);
+      }
+      final basePx = l.px + sharePx;
+      final signed = negate ? Len(-basePx, null, -l.vw, -l.vh) : Len(basePx, null, l.vw, l.vh);
+      return (expr: _lenX(signed), zero: false);
     }
 
-    final ua = used(parseLen(n[a]));
-    if (ua != null) return ua;
-    final ub = used(parseLen(n[b]));
-    if (ub != null) return -ub;
-    return 0;
+    final rtlHoriz = horizontal && _rtl(n.parent ?? n);
+    final first = rtlHoriz ? used(parseLen(n[b]), negate: true) : used(parseLen(n[a]), negate: false);
+    if (first != null) return first.zero ? null : first.expr;
+    final second = rtlHoriz ? used(parseLen(n[a]), negate: false) : used(parseLen(n[b]), negate: true);
+    if (second != null) return second.zero ? null : second.expr;
+    return null;
   }
 
   /// The width or height of [p]'s content box where [p] states it in px, so a
@@ -3912,7 +3928,23 @@ class Emitter {
     return math.max(0, l.px - (horizontal ? f.h : f.v));
   }
 
-  int _z(Node n) => int.tryParse(n['z-index'] ?? '') ?? 0;
+  /// Evaluates a CSS `<integer>` property value (`z-index`, `order`), folding
+  /// static `calc(...)`/`min(...)`/`max(...)`/`clamp(...)` expressions such as
+  /// Tailwind v4's `z-index: calc(-10)`.
+  static int _cssInt(String? raw) {
+    if (raw == null || raw.isEmpty) return 0;
+    final trimmed = raw.trim();
+    final direct = int.tryParse(trimmed);
+    if (direct != null) return direct;
+    final low = trimmed.toLowerCase();
+    if (low.startsWith('calc(') || low.startsWith('min(') || low.startsWith('max(') || low.startsWith('clamp(')) {
+      final v = _evalCssExpr(low, angle: false);
+      if (v != null && v.isFinite) return v.round();
+    }
+    return 0;
+  }
+
+  int _z(Node n) => _cssInt(n['z-index']);
 
   late final Map<Node, int> _order = _orderGiven ?? {for (final (i, e) in _elements.indexed) e: i};
   int _orderOf(Node n) => _orderPatch?[n] ?? _order[n]!;
@@ -4063,8 +4095,9 @@ class Emitter {
         case 'translate' || 'translateX' || 'translateY':
           final x = name == 'translateY' ? null : parseLen(arg(0, '0'));
           final y = name == 'translateX' ? null : parseLen(name == 'translateY' ? arg(0, '0') : arg(1, '0'));
-          final dx = x?.px ?? 0, dy = y?.px ?? 0;
           final fx = x?.share ?? 0, fy = y?.share ?? 0;
+          final hasX = x != null && x.keyword == null && (x.px != 0 || x.viewport);
+          final hasY = y != null && y.keyword == null && (y.px != 0 || y.viewport);
           if (fx != 0 || fy != 0 || (moving && (x?.share != null || y?.share != null))) {
             out = Call(
               'FractionalTranslation',
@@ -4074,11 +4107,11 @@ class Emitter {
               },
             );
           }
-          if (dx != 0 || dy != 0 || moving) {
+          if (hasX || hasY || moving) {
             out = Call(
               'Transform.translate',
               named: {
-                'offset': Call('Offset', pos: [nx(dx), nx(dy)]),
+                'offset': Call('Offset', pos: [hasX ? _lenX(x) : nx(0), hasY ? _lenX(y) : nx(0)]),
                 'child': out,
               },
               ctorConst: false,
@@ -4270,23 +4303,66 @@ class Emitter {
   /// Evaluates a CSS scale factor (`<number>`, `<percentage>`, or `calc(...)`).
   static double _evalCssScale(String raw) => _evalCssExpr(raw.trim(), angle: false) ?? 1;
 
+  static bool _isWrappedCssCall(String expr, int openParenIndex) {
+    if (!expr.endsWith(')')) return false;
+    var depth = 0;
+    for (var i = openParenIndex; i < expr.length - 1; i++) {
+      if (expr[i] == '(') depth++;
+      if (expr[i] == ')') depth--;
+      if (depth == 0) return false;
+    }
+    return depth == 1;
+  }
+
+  static List<String> _splitTopLevelComma(String s) {
+    final out = <String>[];
+    var depth = 0, start = 0;
+    for (var i = 0; i < s.length; i++) {
+      final ch = s[i];
+      if (ch == '(') {
+        depth++;
+      } else if (ch == ')') {
+        depth--;
+      } else if (ch == ',' && depth == 0) {
+        out.add(s.substring(start, i));
+        start = i + 1;
+      }
+    }
+    out.add(s.substring(start));
+    return out;
+  }
+
   static double? _evalCssExpr(String s, {required bool angle}) {
     final expr = s.trim();
     if (expr.isEmpty) return null;
-    if (expr.startsWith('calc(') && expr.endsWith(')')) {
+    if (expr.startsWith('calc(') && _isWrappedCssCall(expr, 4)) {
       return _evalCssExpr(expr.substring(5, expr.length - 1), angle: angle);
     }
-    if (expr.startsWith('(') && expr.endsWith(')')) {
-      var depth = 0, wrapped = true;
-      for (var i = 0; i < expr.length - 1; i++) {
-        if (expr[i] == '(') depth++;
-        if (expr[i] == ')') depth--;
-        if (depth == 0) {
-          wrapped = false;
-          break;
-        }
-      }
-      if (wrapped) return _evalCssExpr(expr.substring(1, expr.length - 1), angle: angle);
+    if (expr.startsWith('min(') && _isWrappedCssCall(expr, 3)) {
+      final vals = [for (final a in _splitTopLevelComma(expr.substring(4, expr.length - 1))) _evalCssExpr(a, angle: angle)];
+      if (vals.isEmpty || vals.any((v) => v == null)) return null;
+      return vals.cast<double>().reduce(math.min);
+    }
+    if (expr.startsWith('max(') && _isWrappedCssCall(expr, 3)) {
+      final vals = [for (final a in _splitTopLevelComma(expr.substring(4, expr.length - 1))) _evalCssExpr(a, angle: angle)];
+      if (vals.isEmpty || vals.any((v) => v == null)) return null;
+      return vals.cast<double>().reduce(math.max);
+    }
+    if (expr.startsWith('clamp(') && _isWrappedCssCall(expr, 5)) {
+      final args = _splitTopLevelComma(expr.substring(6, expr.length - 1));
+      if (args.length != 3) return null;
+      final lo = _evalCssExpr(args[0], angle: angle);
+      final mid = _evalCssExpr(args[1], angle: angle);
+      final hi = _evalCssExpr(args[2], angle: angle);
+      if (lo == null || mid == null || hi == null) return null;
+      return math.max(lo, math.min(mid, hi));
+    }
+    if (expr.startsWith('(') && _isWrappedCssCall(expr, 0)) {
+      return _evalCssExpr(expr.substring(1, expr.length - 1), angle: angle);
+    }
+    if (expr.startsWith('-') && expr.length > 1 && expr[1] == '(' && _isWrappedCssCall(expr, 1)) {
+      final inner = _evalCssExpr(expr.substring(2, expr.length - 1), angle: angle);
+      return inner == null ? null : -inner;
     }
     // Split on top-level ` + ` or ` - ` (right-to-left for left-associativity).
     var depth = 0;
@@ -4854,7 +4930,18 @@ class Emitter {
       );
     }
 
-    void addRow(Node tr) {
+    final tableW = parseLen(n['width']);
+    final hasDefiniteTableW = tableW != null && tableW.keyword == null && (tableW.isFixed || (tableW.share ?? 0) > 0);
+    final fixedLayout = n['table-layout'] == 'fixed' && hasDefiniteTableW;
+
+    int cellRowSpan(Node td, int remainingRows) {
+      final parsed = int.tryParse(td.attrs['rowspan'] ?? '');
+      if (parsed == null || parsed < 0) return 1;
+      if (parsed == 0) return remainingRows;
+      return math.min(parsed, remainingRows);
+    }
+
+    void addRow(Node tr, int remainingRows) {
       final h = _bb(tr, 'height', horizontal: false);
       double? rowFloor = h != null && h.isPx && h.px > 0 ? h.px : null;
       // CSS 2.1 §17.5.3: a single-row table cell's stated px `height` /
@@ -4866,7 +4953,7 @@ class Emitter {
       final hoistedCells = <Node>[];
       for (final td in tr.kids) {
         if (td is! Node || _display(td) == 'none') continue;
-        final rowSpan = math.max(1, int.tryParse(td.attrs['rowspan'] ?? '') ?? 1);
+        final rowSpan = cellRowSpan(td, remainingRows);
         if (rowSpan != 1) continue;
         if ((td['max-height'] ?? 'none') != 'none') continue;
         final ch = _bb(td, 'height', horizontal: false);
@@ -4901,13 +4988,14 @@ class Emitter {
             col++;
           }
           final colSpan = math.max(1, int.tryParse(td.attrs['colspan'] ?? '') ?? 1);
-          final rowSpan = math.max(1, int.tryParse(td.attrs['rowspan'] ?? '') ?? 1);
+          final rowSpan = cellRowSpan(td, remainingRows);
           for (var r = 1; r < rowSpan; r++) {
             for (var c = 0; c < colSpan; c++) {
               held.putIfAbsent(row + r, () => {}).add(col + c);
             }
           }
-          final w = _bb(td, 'width', horizontal: true);
+          final emitColW = !(fixedLayout && row > 0);
+          final w = emitColW ? _bb(td, 'width', horizontal: true) : null;
           final align = switch (td['vertical-align'] ?? 'middle') {
             'top' => 'TableAlign.top',
             'middle' => 'TableAlign.middle',
@@ -4988,7 +5076,8 @@ class Emitter {
       }
     }
 
-    for (final g in ordered) {
+    for (var idx = 0; idx < ordered.length; idx++) {
+      final g = ordered[idx];
       if (_isAbs(g)) {
         // CSS 2.1 §10.3.7 / §10.6.4: an absolutely positioned table child (e.g.
         // `<caption class="sr-only">`) with all-auto insets sits at its static
@@ -5004,7 +5093,13 @@ class Emitter {
       }
       switch (_display(g)) {
         case 'table-row':
-          addRow(g);
+          final run = <Node>[g];
+          while (idx + 1 < ordered.length && !_isAbs(ordered[idx + 1]) && _display(ordered[idx + 1]) == 'table-row') {
+            run.add(ordered[++idx]);
+          }
+          for (var i = 0; i < run.length; i++) {
+            addRow(run[i], run.length - i);
+          }
         case 'table-caption':
           var cap = _box(g, const Ctx(Parent.root));
           final capM = _marginEdges(g);
@@ -5050,8 +5145,12 @@ class Emitter {
           colCursor += span;
         case 'table-header-group' || 'table-row-group' || 'table-footer-group':
           final at = kids.length, start = row;
-          for (final tr in g.kids) {
-            if (tr is Node && _display(tr) == 'table-row') addRow(tr);
+          final groupRows = [
+            for (final tr in g.kids)
+              if (tr is Node && _display(tr) == 'table-row') tr,
+          ];
+          for (var i = 0; i < groupRows.length; i++) {
+            addRow(groupRows[i], groupRows.length - i);
           }
           kids.insert(
             at,
@@ -5089,7 +5188,7 @@ class Emitter {
       'TableBox',
       named: {
         'spacing': sx == 0 && sy == 0 ? null : Call('Size', pos: [nx(sx), nx(sy)]),
-        'fixed': n['table-layout'] == 'fixed' ? const Lit('true') : null,
+        'fixed': fixedLayout ? const Lit('true') : null,
         'children': ListX(kids),
       },
     );
@@ -5147,7 +5246,7 @@ class Emitter {
         if (td['vertical-align'] == 'baseline') return false;
         final cs = int.tryParse(td.attrs['colspan'] ?? '') ?? 1;
         final rs = int.tryParse(td.attrs['rowspan'] ?? '') ?? 1;
-        if (cs > 1 || rs > 1) return false;
+        if (cs > 1 || rs == 0 || rs > 1) return false;
         cells.add(td);
       }
       if (cells.isEmpty) return false;
@@ -5191,34 +5290,48 @@ class Emitter {
     final cols = rows.first.cells.length;
     if (rows.any((r) => r.cells.length != cols)) return null;
 
+    final tableW = parseLen(n['width']);
+    final hasDefiniteW = tableW != null && tableW.keyword == null && (tableW.isFixed || (tableW.share ?? 0) > 0);
     final fixedLayout = n['table-layout'] == 'fixed';
-    final fillsWidth = (parseLen(n['width'])?.share ?? 0) > 0;
+    final effectiveFixed = fixedLayout && hasDefiniteW;
+    final fillsWidth = (tableW?.share ?? 0) > 0;
+    final scanRows = effectiveFixed ? [rows.first] : rows;
+    var hasFixedCol = false;
+    var hasFracCol = false;
     final colWidths = <int, X>{};
     for (var c = 0; c < cols; c++) {
       X? cw;
-      for (final r in rows) {
+      for (final r in scanRows) {
         final td = r.cells[c];
         final w = _bb(td, 'width', horizontal: true);
         if (w != null && w.isPx && w.px > 0) {
           final totalW = w.px + (_borderBox(td) ? 0 : (_padding(td) + _border(td)).h);
           cw = Call('FixedColumnWidth', pos: [nx(totalW)]);
+          hasFixedCol = true;
           break;
         }
         if (w != null && w.share != null && w.px == 0 && w.share! > 0 && w.share! <= 1) {
           cw = Call('FractionColumnWidth', pos: [nx(w.share!)]);
+          hasFracCol = true;
           break;
         }
       }
       if (cw != null) colWidths[c] = cw;
     }
+    // CSS 2.1 §17.5.2.1: in fixed table layout, mixed fixed + percentage
+    // columns or all-sized columns scale proportionally to fill/fit the table
+    // width in ways Flutter's `Table` does not replicate — keep `TableBox`.
+    if (effectiveFixed && ((hasFixedCol && hasFracCol) || (cols >= 1 && colWidths.length == cols))) {
+      return null;
+    }
     // CSS Tables 3 §8.2: Flutter's `Table` with `IntrinsicColumnWidth(flex: 1)`
     // distributes width equally (`tableWidth / N`) instead of proportionally to
     // each column's intrinsic max-content width. Keep `TableBox` for multi-column
     // `table-layout: auto` tables filling a definite width with unsized columns.
-    if (!fixedLayout && fillsWidth && cols >= 2 && colWidths.length < cols) {
+    if (!effectiveFixed && fillsWidth && cols >= 2 && colWidths.length < cols) {
       return null;
     }
-    final X? defaultColW = fixedLayout
+    final X? defaultColW = effectiveFixed
         ? null // Flutter Table defaults to FlexColumnWidth()
         : (fillsWidth
               ? Call('IntrinsicColumnWidth', named: {'flex': const Lit('1')})
@@ -15425,6 +15538,157 @@ class Emitter {
     }
   }
 
+  /// When a shape group exceeds our parameter budget (`> _maxExtractedParams`
+  /// distinct non-Key varying leaves) or mixes many distinct TextStyle/Color
+  /// variants, split by look (`Color|TextStyle`) so cohesive visual subgroups
+  /// still extract cleanly instead of aborting on parameter bloat.
+  ///
+  /// Extracted out of `_finishWidgets` with plain `for` loops (avoiding
+  /// collection-`for` closures capturing loop counters, which trigger a
+  /// Dart 3.13 VM JIT bug once `_finishWidgets` warms up across batch jobs).
+  void _splitOversizedGroups(
+    Map<String, List<Ref>> groups,
+    Map<String, String> bucket,
+    Map<String, bool> isNamedBucket,
+    Map<Ref, List<_Leaf>> leavesOf,
+    Set<Ref> insideMultiGroup,
+    List<Ref> alone,
+  ) {
+    const styleTypes = {'Color', 'TextStyle', 'EdgeInsets', 'Decoration', 'BoxDecoration'};
+    final splitGroups = <String, List<Ref>>{};
+    final splitBucket = <String, String>{};
+    final splitNamed = <String, bool>{};
+    for (final MapEntry(key: k, value: g) in groups.entries) {
+      if (g.length >= 2) {
+        final first = leavesOf[g.first]!;
+        var styleDiffs = 0;
+        final varyingSeries = <String>{};
+        final distinctOwners = <String>{};
+        final styleSeries = <String>{};
+        final styleColIndices = <int>[];
+        for (var i = 0; i < first.length; i++) {
+          final firstLeaf = first[i];
+          final firstKey = firstLeaf.key;
+          var varies = false;
+          for (final r in g) {
+            final ls = leavesOf[r]!;
+            if (ls.length <= i || ls[i].key != firstKey) {
+              varies = true;
+              break;
+            }
+          }
+          if (!varies) continue;
+          if (firstLeaf.type == 'TextStyle') styleDiffs++;
+          final keysBuf = StringBuffer()
+            ..write(firstLeaf.type)
+            ..write('::');
+          for (var j = 0; j < g.length; j++) {
+            if (j > 0) keysBuf.write('|||');
+            final ls = leavesOf[g[j]]!;
+            if (i < ls.length) keysBuf.write(ls[i].key);
+          }
+          final seriesKey = keysBuf.toString();
+          if (firstLeaf.owner != null) {
+            distinctOwners.add(seriesKey);
+          } else {
+            final isGuardKey = options.keys && firstLeaf.role == 'id';
+            if (!isGuardKey) {
+              varyingSeries.add(seriesKey);
+              if (styleTypes.contains(firstLeaf.type) && styleSeries.add(seriesKey)) {
+                styleColIndices.add(i);
+              }
+            }
+          }
+        }
+        final forwardedEst = (options.states && _usesStates && !options.keys && !options.referenceOnly)
+            ? _estimatedForwardedStateParams(g.first.body, const {})
+            : 0;
+        final uiCount = _uiWidgetCount(g.first.body);
+        var effectiveVarying = varyingSeries.length;
+        var hasMultiDescendant = false;
+        for (final r in g) {
+          if (insideMultiGroup.contains(r)) {
+            hasMultiDescendant = true;
+            break;
+          }
+        }
+        if (!hasMultiDescendant &&
+            g.length >= 4 &&
+            (styleColIndices.length >= 3 ||
+                (styleColIndices.length >= 2 && varyingSeries.length + forwardedEst > _maxExtractedParams))) {
+          final tones = <String>{};
+          var allHoistable = true;
+          for (final r in g) {
+            final ls = leavesOf[r]!;
+            final toneBuf = StringBuffer();
+            for (var s = 0; s < styleColIndices.length; s++) {
+              final idx = styleColIndices[s];
+              if (s > 0) toneBuf.write('|||');
+              if (idx < ls.length) {
+                final x = ls[idx].x;
+                toneBuf.write(_exprKey(x));
+                if (allHoistable && !_isHoistableConst(x)) allHoistable = false;
+              } else {
+                allHoistable = false;
+              }
+            }
+            tones.add(toneBuf.toString());
+          }
+          if (allHoistable && tones.length >= 2 && tones.length * 2 <= g.length) {
+            effectiveVarying = varyingSeries.length - styleColIndices.length + 1;
+          }
+        }
+        final canBundleData =
+            effectiveVarying >= 2 &&
+            effectiveVarying <= 12 &&
+            1 + distinctOwners.length + forwardedEst <= _maxExtractedParams &&
+            uiCount >= 5 &&
+            (g.length - 1) * uiCount >= 12 + effectiveVarying &&
+            (isNamedBucket[k]! || g.length >= 3);
+        if (!canBundleData && (styleDiffs > 3 || effectiveVarying + forwardedEst > _maxExtractedParams)) {
+          final byLook = <String, List<Ref>>{};
+          for (final r in g) {
+            final lkBuf = StringBuffer();
+            var firstLook = true;
+            for (final l in leavesOf[r]!) {
+              if (l.type == 'Color' || l.type == 'TextStyle') {
+                if (!firstLook) lkBuf.write('|');
+                firstLook = false;
+                lkBuf.write(l.key);
+              }
+            }
+            byLook.putIfAbsent(lkBuf.toString(), () => []).add(r);
+          }
+          if (byLook.length > 1) {
+            for (final MapEntry(key: lk, value: sub) in byLook.entries) {
+              if (sub.length < 2) {
+                if (sub.single.forced) alone.add(sub.single);
+                continue;
+              }
+              final sk = '$k\n$lk';
+              splitGroups[sk] = sub;
+              splitBucket[sk] = bucket[k]!;
+              splitNamed[sk] = isNamedBucket[k]!;
+            }
+            continue;
+          }
+        }
+      }
+      splitGroups[k] = g;
+      splitBucket[k] = bucket[k]!;
+      splitNamed[k] = isNamedBucket[k]!;
+    }
+    groups
+      ..clear()
+      ..addAll(splitGroups);
+    bucket
+      ..clear()
+      ..addAll(splitBucket);
+    isNamedBucket
+      ..clear()
+      ..addAll(splitNamed);
+  }
+
   /// Gives out the private widgets once the page is lowered: every
   /// candidate's shape (its code with the text, ids, pictures and colours
   /// left out) is grouped with the same shapes on the page; a group of two
@@ -15571,108 +15835,7 @@ class Emitter {
         }
       }
     }
-    // When a shape group exceeds our parameter budget (`> 5` distinct non-Key
-    // varying leaves) or mixes many distinct TextStyle/Color variants, split by
-    // look (`Color|TextStyle`) so cohesive visual subgroups still extract cleanly
-    // with `<= 5` params instead of aborting on parameter bloat.
-    {
-      final splitGroups = <String, List<Ref>>{};
-      final splitBucket = <String, String>{};
-      final splitNamed = <String, bool>{};
-      for (final MapEntry(key: k, value: g) in groups.entries) {
-        if (g.length >= 2) {
-          final first = leavesOf[g.first]!;
-          var styleDiffs = 0;
-          final varyingSeries = <String>{};
-          for (var i = 0; i < first.length; i++) {
-            final varies = g.any((r) => leavesOf[r]!.length <= i || leavesOf[r]![i].key != first[i].key);
-            if (!varies) continue;
-            if (first[i].type == 'TextStyle') styleDiffs++;
-            final isGuardKey = options.keys && first[i].role == 'id' && first[i].owner == null;
-            if (!isGuardKey && first[i].owner == null) {
-              varyingSeries.add('${first[i].type}::${[for (final r in g) leavesOf[r]![i].key].join('|||')}');
-            }
-          }
-          final forwardedEst = (options.states && _usesStates && !options.keys && !options.referenceOnly)
-              ? _estimatedForwardedStateParams(g.first.body, const {})
-              : 0;
-          final uiCount = _uiWidgetCount(g.first.body);
-          final distinctOwners = {
-            for (var i = 0; i < first.length; i++)
-              if (first[i].owner != null && g.any((r) => leavesOf[r]!.length <= i || leavesOf[r]![i].key != first[i].key))
-                '${first[i].type}::${[for (final r in g) leavesOf[r]![i].key].join('|||')}',
-          };
-          final styleTypes = const {'Color', 'TextStyle', 'EdgeInsets', 'Decoration', 'BoxDecoration'};
-          final styleSeries = <String>{};
-          final styleColIndices = <int>[];
-          for (var i = 0; i < first.length; i++) {
-            final varies = g.any((r) => leavesOf[r]!.length <= i || leavesOf[r]![i].key != first[i].key);
-            if (!varies) continue;
-            final isGuardKey = options.keys && first[i].role == 'id' && first[i].owner == null;
-            if (!isGuardKey && first[i].owner == null && styleTypes.contains(first[i].type)) {
-              final sk = '${first[i].type}::${[for (final r in g) leavesOf[r]![i].key].join('|||')}';
-              if (styleSeries.add(sk)) styleColIndices.add(i);
-            }
-          }
-          var effectiveVarying = varyingSeries.length;
-          if (!g.any(insideMultiGroup.contains) &&
-              g.length >= 4 &&
-              (styleColIndices.length >= 3 ||
-                  (styleColIndices.length >= 2 && varyingSeries.length + forwardedEst > _maxExtractedParams))) {
-            final tones = <String>{
-              for (final r in g) [for (final i in styleColIndices) _exprKey(leavesOf[r]![i].x)].join('|||'),
-            };
-            if (tones.length >= 2 &&
-                tones.length * 2 <= g.length &&
-                g.every((r) => styleColIndices.every((i) => _isHoistableConst(leavesOf[r]![i].x)))) {
-              effectiveVarying = varyingSeries.length - styleColIndices.length + 1;
-            }
-          }
-          final canBundleData =
-              effectiveVarying >= 2 &&
-              effectiveVarying <= 12 &&
-              1 + distinctOwners.length + forwardedEst <= _maxExtractedParams &&
-              uiCount >= 5 &&
-              (g.length - 1) * uiCount >= 12 + effectiveVarying &&
-              (isNamedBucket[k]! || g.length >= 3);
-          if (!canBundleData && (styleDiffs > 3 || effectiveVarying + forwardedEst > _maxExtractedParams)) {
-            final byLook = <String, List<Ref>>{};
-            for (final r in g) {
-              final lk = [
-                for (final l in leavesOf[r]!)
-                  if (l.type == 'Color' || l.type == 'TextStyle') l.key,
-              ].join('|');
-              byLook.putIfAbsent(lk, () => []).add(r);
-            }
-            if (byLook.length > 1) {
-              for (final MapEntry(key: lk, value: sub) in byLook.entries) {
-                if (sub.length < 2) {
-                  if (sub.single.forced) alone.add(sub.single);
-                  continue;
-                }
-                final sk = '$k\n$lk';
-                splitGroups[sk] = sub;
-                splitBucket[sk] = bucket[k]!;
-                splitNamed[sk] = isNamedBucket[k]!;
-              }
-              continue;
-            }
-          }
-        }
-        splitGroups[k] = g;
-        splitBucket[k] = bucket[k]!;
-        splitNamed[k] = isNamedBucket[k]!;
-      }
-      groups
-        ..clear()
-        ..addAll(splitGroups);
-      bucket
-        ..clear()
-        ..addAll(splitBucket);
-      isNamedBucket
-        ..clear()
-        ..addAll(splitNamed);
-    }
+    _splitOversizedGroups(groups, bucket, isNamedBucket, leavesOf, insideMultiGroup, alone);
     final taken = _libraryReservedNames();
     // A name's classes are named in the order of their shapes, never of
     // their elements, the first plainly and the others apart
@@ -22275,7 +22438,9 @@ class _FocusStateState extends State<_FocusState> {
                 if (peeled.name == cur.name && peeled.pos.isEmpty && peeled.named.keys.every((k) => k == 'child')) {
                   return peeled;
                 }
-                if (cur.name == 'IntrinsicWidth' && (peeled.name == 'Text' || peeled.name == 'Text.rich')) {
+                if (cur.name == 'IntrinsicWidth' &&
+                    (peeled.name == 'Text' || peeled.name == 'Text.rich') &&
+                    (peeled.named['softWrap'] == null || peeled.named['softWrap']!.render(true) == 'true')) {
                   return peeled;
                 }
                 if (_isFixedSizeSvgThroughProxy(peeled)) {
@@ -25468,8 +25633,37 @@ class _FocusStateState extends State<_FocusState> {
     _ => false,
   };
 
-  static X? _unwrapScrollChild(X? x) => switch (x) {
-    Ref r => _unwrapScrollChild(r.body),
+  static bool _isLeftAlign(Call c) =>
+      c.name == 'Align' &&
+      const {
+        'Alignment.topLeft',
+        '.topLeft',
+        'Alignment.centerLeft',
+        '.centerLeft',
+        'Alignment.bottomLeft',
+        '.bottomLeft',
+      }.contains(c.named['alignment']?.render(true));
+
+  static X? _singleVerticalChild(Call c) {
+    if (c.name == 'Column') {
+      final kids = c.named['children'];
+      if (kids is ListX && kids.items.length == 1) return kids.items.single;
+    } else if (c.name == 'FlexLine') {
+      final dir = c.named['direction']?.render(true);
+      if (dir == 'Axis.vertical' || dir == '.vertical') {
+        final kids = c.named['children'];
+        if (kids is ListX && kids.items.length == 1) {
+          final only = kids.items.single;
+          if (only is Call && only.name == 'FlexCell') return only.named['child'];
+          return only;
+        }
+      }
+    }
+    return null;
+  }
+
+  static X? _unwrapScrollChild(X? x, {bool horizontal = false}) => switch (x) {
+    Ref r => _unwrapScrollChild(r.body, horizontal: horizontal),
     Call c
         when const {
           'Padding',
@@ -25485,7 +25679,24 @@ class _FocusStateState extends State<_FocusState> {
           'DefaultTextStyle',
           'DefaultTextStyle.merge',
         }.contains(c.name) =>
-      _unwrapScrollChild(c.named['child']),
+      _unwrapScrollChild(c.named['child'], horizontal: horizontal),
+    Call c when horizontal && _isLeftAlign(c) => _unwrapScrollChild(c.named['child'], horizontal: true),
+    Call c
+        when horizontal &&
+            c.name == 'Spill' &&
+            const {'Axis.horizontal', '.horizontal'}.contains(c.named['axis']?.render(true)) =>
+      _unwrapScrollChild(c.named['child'], horizontal: true),
+    Call c when horizontal && c.name == 'IntrinsicWidth' => _unwrapScrollChild(c.named['child'], horizontal: true),
+    Call c when horizontal && _singleVerticalChild(c) != null =>
+      _unwrapScrollChild(_singleVerticalChild(c), horizontal: true),
+    Call c when horizontal && c.name == 'Stack' && c.named['children'] is ListX => () {
+      final items = (c.named['children']! as ListX).items;
+      final flow = [
+        for (final item in items)
+          if (!(item is Call && item.name.startsWith('Positioned'))) item,
+      ];
+      return flow.length == 1 ? _unwrapScrollChild(flow.single, horizontal: true) : c;
+    }(),
     _ => x,
   };
 
@@ -25497,6 +25708,147 @@ class _FocusStateState extends State<_FocusState> {
       return kids is ListX && !kids.items.any(_hasScrollFlexChild);
     }
     return false;
+  }
+
+  /// Whether a block-level `min-width: max-content` child [k] inside horizontal
+  /// scroller [container] relies on stretching to [container]'s width when
+  /// narrower than the viewport (painting a box, non-start `justify-content`,
+  /// growing/auto-margin/percentage items, or RTL). When true, keep `ScrollBox`
+  /// + `Spill(fill: true)` so `minWidth: containerWidth` is preserved.
+  bool _needsHorizontalFill(Node container, Node k) {
+    if (_rtl(container) || _rtl(k)) return true;
+    if (_paintsBox(k) ||
+        (k['box-shadow'] ?? 'none') != 'none' ||
+        (k['backdrop-filter'] ?? 'none') != 'none') {
+      return true;
+    }
+    if (!_isFlexBox(k) || _columnFlex(k)) return true;
+    final jc = k['justify-content'];
+    if (jc != null && !const {'normal', 'flex-start', 'start', 'left'}.contains(jc)) return true;
+    for (final c in k.elementKids) {
+      if (_isAbs(c) || _display(c) == 'none') continue;
+      if ((_num(c['flex-grow']) ?? 0) > 0) return true;
+      if ((parseLen(c['margin-left'])?.isAuto ?? false) || (parseLen(c['margin-right'])?.isAuto ?? false)) {
+        return true;
+      }
+      if ((parseLen(c['width'])?.share ?? 0) != 0 || (parseLen(c['flex-basis'])?.share ?? 0) != 0) {
+        return true;
+      }
+    }
+    return false;
+  }
+
+  /// Strips redundant `Spill(axis: Axis.horizontal, ...)` (and directly nested
+  /// `IntrinsicWidth` around a safe horizontal flex row) directly inside a
+  /// horizontal `SingleChildScrollView(scrollDirection: Axis.horizontal)`.
+  X _withoutHorizontalSpill(X x) {
+    switch (x) {
+      case Ref r when !r.forced && r.call == null && (r.id.isEmpty || (_origin[r.id]?.states.isEmpty ?? true)):
+        final next = _withoutHorizontalSpill(r.body);
+        return identical(next, r.body) ? x : next;
+      case Call c
+          when c.name == 'Spill' &&
+              const {'Axis.horizontal', '.horizontal'}.contains(c.named['axis']?.render(true)) &&
+              c.named['child'] != null:
+        return _withoutHorizontalSpill(c.named['child']!);
+      case Call c when c.name == 'IntrinsicWidth' && c.named['child'] != null && c.named['key'] == null:
+        final inner = c.named['child']!;
+        final core = _unwrapScrollChild(inner, horizontal: true);
+        final isHorizRow = core is Call &&
+            ((core.name == 'Row' &&
+                    core.named['children'] is ListX &&
+                    !(core.named['children']! as ListX).items.any(_hasScrollFlexChild)) ||
+                (core.name == 'FlexLine' &&
+                    const {null, 'Axis.horizontal', '.horizontal'}.contains(core.named['direction']?.render(true))));
+        if (isHorizRow && !_Sizing._hasUnboundedHorizHazard(inner)) {
+          return inner;
+        }
+        return x;
+      case Call c
+          when (const {
+                'Padding',
+                'DecoratedBox',
+                'ColoredBox',
+                'Container',
+                'KeyedSubtree',
+                'MouseRegion',
+                'StateOwner',
+                'StateToggle',
+                'ConstrainedBox',
+                'DefaultTextStyle',
+                'DefaultTextStyle.merge',
+              }.contains(c.name) ||
+              _isLeftAlign(c)) &&
+              c.named['child'] != null:
+        final next = _withoutHorizontalSpill(c.named['child']!);
+        if (identical(next, c.named['child'])) return x;
+        return Call(c.name, pos: c.pos, named: {...c.named, 'child': next}, ctorConst: c.ctorConst)..why = c.why;
+      case Call c when c.name == 'FlexLine':
+        final dir = c.named['direction']?.render(true);
+        if ((dir == 'Axis.vertical' || dir == '.vertical') && c.named['children'] is ListX) {
+          final kids = (c.named['children']! as ListX).items;
+          if (kids.length == 1) {
+            final only = kids.single;
+            if (only is Call && only.name == 'FlexCell' && only.named['child'] != null) {
+              final next = _withoutHorizontalSpill(only.named['child']!);
+              if (!identical(next, only.named['child'])) {
+                final nextCell = Call('FlexCell', named: {...only.named, 'child': next}, ctorConst: only.ctorConst)
+                  ..why = only.why;
+                return Call('FlexLine', named: {...c.named, 'children': ListX([nextCell])}, ctorConst: c.ctorConst)
+                  ..why = c.why;
+              }
+            }
+          }
+        }
+        return x;
+      case Call c when c.name == 'Column' && c.named['children'] is ListX:
+        final kids = (c.named['children']! as ListX).items;
+        if (kids.length == 1) {
+          final next = _withoutHorizontalSpill(kids.single);
+          if (!identical(next, kids.single)) {
+            return Call('Column', named: {...c.named, 'children': ListX([next])}, ctorConst: c.ctorConst)..why = c.why;
+          }
+        }
+        return x;
+      default:
+        return x;
+    }
+  }
+
+  /// If horizontal-only scroller [n] wraps a single `min-width: max-content` or
+  /// `width: max-content` flex row that does not depend on stretching to the
+  /// container width and is safe under `maxWidth: double.infinity`, returns the
+  /// cleaned child for `SingleChildScrollView(scrollDirection: Axis.horizontal)`.
+  X? _nativeHorizontalMaxContentChild(Node n, X child) {
+    if (options.referenceOnly || !_scrollsOn(n, 'x') || _scrollsOn(n, 'y') || _rtl(n)) return null;
+    if (_holdsSticky(n) || n['pointer-events'] == 'none') return null;
+    if (n.elementKids.any(_Grid._hasStickyOrScroll)) return null;
+    final flow = _inFlow(n);
+    final elems = flow.whereType<Node>().toList();
+    if (elems.length != 1) return null;
+    if (flow.any((k) => k is Run && k.text.trim().isNotEmpty)) return null;
+    final k = elems.single;
+    final isWidthMax = k['width'] == 'max-content';
+    final isMinWidthMax = k['min-width'] == 'max-content';
+    if ((!isWidthMax && !isMinWidthMax) || _bb(k, 'max-width', horizontal: true) != null) return null;
+    final isInline = _display(k).startsWith('inline');
+    if (isInline) {
+      final ta = (n.text ?? _inheritedText(n))['text-align'] ?? n['text-align'] ?? 'start';
+      if (!const {'start', 'left', '-webkit-auto', 'match-parent'}.contains(ta)) return null;
+    } else if (!isWidthMax && _needsHorizontalFill(n, k)) {
+      return null;
+    }
+    final core = _unwrapScrollChild(child, horizontal: true);
+    final isHorizFlex = core is Call &&
+        ((core.name == 'Row' &&
+                core.named['children'] is ListX &&
+                !(core.named['children']! as ListX).items.any(_hasScrollFlexChild)) ||
+            (core.name == 'FlexLine' &&
+                const {null, 'Axis.horizontal', '.horizontal'}.contains(core.named['direction']?.render(true))));
+    if (!isHorizFlex) return null;
+    final stripped = _withoutHorizontalSpill(child);
+    if (_Sizing._hasUnboundedHorizHazard(stripped)) return null;
+    return stripped;
   }
 
   /// Whether [x] is a `Column` whose children stand at its top, each as deep
@@ -25558,7 +25910,7 @@ class _FocusStateState extends State<_FocusState> {
     if (n.elementKids.any(_Grid._hasStickyOrScroll)) return false;
     final inner = _unwrapScrollChild(child);
     if (horizontal) {
-      return _isNonFlexingAxis(child, horizontal: true);
+      return _isNonFlexingAxis(child, horizontal: true) || _nativeHorizontalMaxContentChild(n, child) != null;
     } else {
       // Vertical inner scroller needs a bounded height so SingleChildScrollView doesn't throw.
       final h = _bb(n, 'height', horizontal: false);
@@ -25604,11 +25956,12 @@ class _FocusStateState extends State<_FocusState> {
       }
       if ((sx != sy && _canNativeScroll(n, child, horizontal: sx)) ||
           (sx && sy && !options.referenceOnly && _canNativeScroll(n, child, horizontal: false))) {
+        final scrollChild = (sx && !sy) ? (_nativeHorizontalMaxContentChild(n, child) ?? child) : child;
         return Call(
           'SingleChildScrollView',
           named: {
             'scrollDirection': (sx && !sy) ? const Lit('Axis.horizontal') : null,
-            'child': child,
+            'child': scrollChild,
           },
         );
       }

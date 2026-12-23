@@ -481,10 +481,255 @@ extension _Sizing on Emitter {
     return body ?? Call('SizedBox');
   }
 
+  /// Whether [n] sits inside an ancestor horizontal scroll container
+  /// (`overflow-x: auto | scroll`) before any `position: fixed` break.
+  bool _inHorizontalScroll(Node n) {
+    for (var c = n, p = n.parent; p != null; c = p, p = p.parent) {
+      if (c['position'] == 'fixed') return false;
+      if (!identical(p, page.root) && _scrollsOn(p, 'x')) return true;
+    }
+    return false;
+  }
+
+  /// Strips an outer `SizedBox(width: double.infinity, ...)` emitted for block
+  /// fill before wrapping in `Spill(axis: Axis.horizontal, fill: true, ...)`,
+  /// since `Spill(fill: true)` already applies `minWidth: maxW` while relaxing
+  /// `maxWidth: double.infinity` (an inner `width: double.infinity` would force
+  /// infinite width and throw).
+  static X _stripOuterInfiniteWidth(X x) {
+    if (x case final Call c when c.name == 'SizedBox' && c.named['width']?.render(true) == 'double.infinity') {
+      final child = c.named['child'];
+      if (child == null) return x;
+      if (c.named['height'] == null && c.named['key'] == null) return child;
+      return Call('SizedBox', named: {...c.named}..remove('width'), ctorConst: c.ctorConst)..why = c.why;
+    }
+    if (x case final Call c
+        when c.name == 'ConstrainedBox' && c.named['child'] != null && c.named['key'] == null) {
+      final inner = _stripOuterInfiniteWidth(c.named['child']!);
+      if (!identical(inner, c.named['child'])) {
+        return Call('ConstrainedBox', named: {...c.named, 'child': inner}, ctorConst: c.ctorConst)..why = c.why;
+      }
+    }
+    return x;
+  }
+
+  static bool _isFiniteExtentX(X? v) {
+    if (v == null) return false;
+    final s = v.render(true);
+    return s != 'null' && s != 'double.infinity';
+  }
+
+  static bool _hasFiniteMaxWidthConstraints(X? cons) {
+    if (cons is! Call) return false;
+    if (cons.name == 'BoxConstraints') return _isFiniteExtentX(cons.named['maxWidth']);
+    if (cons.name == 'BoxConstraints.tightFor') return _isFiniteExtentX(cons.named['width']);
+    return false;
+  }
+
+  static bool _hasFlexItem(X? x) => switch (x) {
+    null => false,
+    Ref r => _hasFlexItem(r.body),
+    Named n => _hasFlexItem(n.inner),
+    Cond c => _hasFlexItem(c.item),
+    ForX f => _hasFlexItem(f.body),
+    Pick p => p.runs.any((r) => _hasFlexItem(r.$2)),
+    Sel s => _hasFlexItem(s.on) || _hasFlexItem(s.off),
+    ListX l => l.items.any(_hasFlexItem),
+    Call c when c.name == '?' && c.pos.length == 3 => _hasFlexItem(c.pos[1]) || _hasFlexItem(c.pos[2]),
+    Call c when const {'Expanded', 'Flexible', 'Spacer'}.contains(c.name) => true,
+    _ => false,
+  };
+
+  /// Whether [x] contains an unguarded horizontal layout hazard under
+  /// `maxWidth: double.infinity` (e.g. a horizontal `Row`/`Flex` with
+  /// `Expanded`/`Flexible`/`Spacer`, `Column(crossAxisAlignment: stretch)`,
+  /// `SizedBox(width: double.infinity)`, `SizedBox.expand`, `OverflowBox`
+  /// without `fit: .deferToChild`, or `LayoutBuilder`).
+  static bool _hasUnboundedHorizHazard(X? x) => _walkUnboundedHoriz(x, Set<X>.identity());
+
+  static bool _walkUnboundedHoriz(X? x, Set<X> seen) {
+    if (x == null || !seen.add(x)) return false;
+    switch (x) {
+      case Ref r:
+        return _walkUnboundedHoriz(r.body, seen);
+      case Named n:
+        return _walkUnboundedHoriz(n.inner, seen);
+      case Cond c:
+        return _walkUnboundedHoriz(c.item, seen);
+      case ForX f:
+        return _walkUnboundedHoriz(f.body, seen);
+      case Pick p:
+        return p.runs.any((r) => _walkUnboundedHoriz(r.$2, seen));
+      case Sel s:
+        return _walkUnboundedHoriz(s.on, seen) || _walkUnboundedHoriz(s.off, seen);
+      case ListX l:
+        return l.items.any((i) => _walkUnboundedHoriz(i, seen));
+      case Call c when c.name == '?' && c.pos.length == 3:
+        return _walkUnboundedHoriz(c.pos[1], seen) || _walkUnboundedHoriz(c.pos[2], seen);
+      case Call c:
+        switch (c.name) {
+          case 'SizedBox.expand':
+            return true;
+          case 'SizedBox.shrink' ||
+              'SizedBox.square' ||
+              'SizedBox.fromSize' ||
+              'AspectRatio' ||
+              'IntrinsicWidth' ||
+              'ShrinkWidth' ||
+              'MinContentWidth' ||
+              'FlexLine' ||
+              'Tracks' ||
+              'TableBox' ||
+              'Table' ||
+              'Positioned' ||
+              'Positioned.fill' ||
+              'Positioned.fromRect':
+            return false;
+          case 'LayoutBuilder':
+            return true;
+          case 'SizedBox' || 'Container' || 'AnimatedContainer':
+            final w = c.named['width'];
+            if (w != null && w.render(true) == 'double.infinity') return true;
+            if (_isFiniteExtentX(w) || _hasFiniteMaxWidthConstraints(c.named['constraints'])) return false;
+            return _walkUnboundedHoriz(c.named['child'], seen);
+          case 'ConstrainedBox':
+            if (_hasFiniteMaxWidthConstraints(c.named['constraints'])) return false;
+            return _walkUnboundedHoriz(c.named['child'], seen);
+          case 'LimitedBox':
+            if (_isFiniteExtentX(c.named['maxWidth'])) return false;
+            return _walkUnboundedHoriz(c.named['child'], seen);
+          case 'OverflowBox':
+            final fit = c.named['fit']?.render(true) ?? '';
+            if (!fit.endsWith('deferToChild')) return true;
+            if (_isFiniteExtentX(c.named['maxWidth'])) return false;
+            return _walkUnboundedHoriz(c.named['child'], seen);
+          case 'Row':
+            return _hasFlexItem(c.named['children']);
+          case 'Flex':
+            final dir = c.named['direction']?.render(true);
+            final isVert = dir == 'Axis.vertical' || dir == '.vertical';
+            if (!isVert) {
+              if (_hasFlexItem(c.named['children'])) return true;
+              if (dir == 'Axis.horizontal' || dir == '.horizontal') return false;
+            }
+            final ca = c.named['crossAxisAlignment']?.render(true) ?? '';
+            if (ca.endsWith('.stretch')) return true;
+            return _walkUnboundedHoriz(c.named['children'], seen);
+          case 'Column':
+            final ca = c.named['crossAxisAlignment']?.render(true) ?? '';
+            if (ca.endsWith('.stretch')) return true;
+            return _walkUnboundedHoriz(c.named['children'], seen);
+          case 'SingleChildScrollView':
+            final dir = c.named['scrollDirection']?.render(true);
+            if (dir == 'Axis.horizontal' || dir == '.horizontal') return false;
+            return _walkUnboundedHoriz(c.named['child'], seen);
+          case 'Stack':
+            final kids = c.named['children'];
+            if (kids is ListX) {
+              for (final k in kids.items) {
+                if (k is Call && k.name.startsWith('Positioned')) continue;
+                if (_walkUnboundedHoriz(k, seen)) return true;
+              }
+              return false;
+            }
+            return _walkUnboundedHoriz(kids, seen);
+          default:
+            return _walkUnboundedHoriz(c.named['child'], seen);
+        }
+      default:
+        return false;
+    }
+  }
+
+  /// Whether [x] contains a `LayoutBuilder` reachable by an enclosing
+  /// `IntrinsicWidth` intrinsic-dimension query (violating Flutter/I7).
+  static bool _hasLayoutBuilderForIntrinsic(X? x) {
+    final seen = Set<X>.identity();
+    bool walk(X? node) {
+      if (node == null || !seen.add(node)) return false;
+      switch (node) {
+        case Ref r:
+          return walk(r.body);
+        case Named n:
+          return walk(n.inner);
+        case Cond c:
+          return walk(c.item);
+        case ForX f:
+          return walk(f.body);
+        case Pick p:
+          return p.runs.any((r) => walk(r.$2));
+        case Sel s:
+          return walk(s.on) || walk(s.off);
+        case ListX l:
+          return l.items.any(walk);
+        case Call c when c.name == '?' && c.pos.length == 3:
+          return walk(c.pos[1]) || walk(c.pos[2]);
+        case Call c:
+          if (c.name == 'LayoutBuilder') return true;
+          if (c.name == 'Positioned' || c.name == 'Positioned.fill' || c.name == 'Positioned.fromRect') return false;
+          var found = false;
+          c.visitChildren((child) {
+            if (!found && walk(child)) found = true;
+          });
+          return found;
+        default:
+          return false;
+      }
+    }
+
+    return walk(x);
+  }
+
+  /// Whether [x] contains an unbounded `width: double.infinity` box that would
+  /// return `double.infinity` from `getMaxIntrinsicWidth` inside `IntrinsicWidth`.
+  static bool _hasInfiniteWidthChild(X? x) {
+    final seen = Set<X>.identity();
+    bool walk(X? node) {
+      if (node == null || !seen.add(node)) return false;
+      switch (node) {
+        case Ref r:
+          return walk(r.body);
+        case Named n:
+          return walk(n.inner);
+        case Cond c:
+          return walk(c.item);
+        case ForX f:
+          return walk(f.body);
+        case Pick p:
+          return p.runs.any((r) => walk(r.$2));
+        case Sel s:
+          return walk(s.on) || walk(s.off);
+        case ListX l:
+          return l.items.any(walk);
+        case Call c when c.name == '?' && c.pos.length == 3:
+          return walk(c.pos[1]) || walk(c.pos[2]);
+        case Call c:
+          if (c.name == 'SizedBox.expand') return true;
+          if (c.name == 'SizedBox' || c.name == 'Container' || c.name == 'AnimatedContainer') {
+            final w = c.named['width'];
+            if (w != null && w.render(true) == 'double.infinity') return true;
+            if (_isFiniteExtentX(w) || _hasFiniteMaxWidthConstraints(c.named['constraints'])) return false;
+          }
+          if (c.name == 'ConstrainedBox' && _hasFiniteMaxWidthConstraints(c.named['constraints'])) return false;
+          if (c.name == 'Positioned' || c.name == 'Positioned.fill' || c.name == 'Positioned.fromRect') return false;
+          var found = false;
+          c.visitChildren((child) {
+            if (!found && walk(child)) found = true;
+          });
+          return found;
+        default:
+          return false;
+      }
+    }
+
+    return walk(x);
+  }
+
   /// The width keywords, and a picture at a share of its container, round
   /// the sized box.
   X _keywordWidth(Node n, Ctx ctx, X drawn, _Sizes s) {
     final tag = n.tag, ratio = s.ratio;
+    final hasMaxW = _bb(n, 'max-width', horizontal: true) != null;
     // `width: fit-content` and `max-content` (css-sizing-3 3.2): the
     // content's width, up to the room for fit-content.
     switch (n['width']) {
@@ -494,9 +739,51 @@ extension _Sizing on Emitter {
             : _shrinkWidth(drawn, node: n);
       case 'max-content':
         drawn = Call('IntrinsicWidth', named: {'child': drawn});
+        if (!hasMaxW && _inHorizontalScroll(n)) {
+          _usesCssBox = true;
+          drawn = Call('Spill', named: {'axis': const Lit('Axis.horizontal'), 'child': drawn});
+        }
       case 'min-content':
         _usesCssBox = true;
         drawn = Call('MinContentWidth', named: {'child': drawn});
+    }
+    if (n['min-width'] == 'max-content' && n['width'] != 'max-content' && !hasMaxW) {
+      final isInline = _display(n).startsWith('inline');
+      if (isInline) {
+        final alreadyIntrinsic = drawn is Call && drawn.name == 'IntrinsicWidth';
+        if (!alreadyIntrinsic && !_hasLayoutBuilderForIntrinsic(drawn) && !_hasInfiniteWidthChild(drawn)) {
+          _usesCssBox = true;
+          drawn = Call(
+            'Spill',
+            named: {
+              'axis': const Lit('Axis.horizontal'),
+              'child': Call('IntrinsicWidth', named: {'child': drawn}),
+            },
+          );
+        } else if (!_hasUnboundedHorizHazard(drawn)) {
+          _usesCssBox = true;
+          drawn = Call('Spill', named: {'axis': const Lit('Axis.horizontal'), 'child': drawn});
+        }
+      } else {
+        final stripped = _stripOuterInfiniteWidth(drawn);
+        if (!_hasUnboundedHorizHazard(stripped)) {
+          _usesCssBox = true;
+          drawn = Call(
+            'Spill',
+            named: {'axis': const Lit('Axis.horizontal'), 'fill': const Lit('true'), 'child': stripped},
+          );
+        } else if (!_hasLayoutBuilderForIntrinsic(stripped) && !_hasInfiniteWidthChild(stripped)) {
+          _usesCssBox = true;
+          drawn = Call(
+            'Spill',
+            named: {
+              'axis': const Lit('Axis.horizontal'),
+              'fill': const Lit('true'),
+              'child': Call('IntrinsicWidth', named: {'child': stripped}),
+            },
+          );
+        }
+      }
     }
 
     if (const {'min-content', 'max-content', 'fit-content'}.contains(n['width']) &&

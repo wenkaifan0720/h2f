@@ -104,6 +104,7 @@ String buildSharedControlsSource({
   final needsSurface = needsRange || needsCheckbox || needsRadio;
   final needsBorder = needsCheckbox || needsRadio;
   final needsAccent = needsRange || needsCheckbox || needsRadio;
+  final needsCheckmark = needsSelect || needsCheckbox;
 
   final b = StringBuffer()
     ..writeln()
@@ -128,6 +129,7 @@ String buildSharedControlsSource({
   if (needsAccent) {
     b.writeln('Color _accent(BuildContext context) => _dark(context) ? const Color(0xFF78B5FF) : const Color(0xFF0075FF);');
   }
+  if (needsCheckmark) b.write(_htmlCheckmarkPainterSource);
   if (needsText) b.write(_htmlTextInputSource);
   if (needsRange) b.write(_htmlRangeInputSource);
   if (needsSelect) b.write(_htmlSelectSource);
@@ -1002,13 +1004,9 @@ class _HtmlSelectOptionState extends State<_HtmlSelectOption> {
               ),
               if (widget.selected) ...[
                 const SizedBox(width: 10),
-                Text(
-                  '✓',
-                  style: TextStyle(
-                    fontSize: 13,
-                    fontWeight: FontWeight.w700,
-                    color: widget.accentColor,
-                  ),
+                CustomPaint(
+                  size: const Size(12, 12),
+                  painter: _HtmlCheckmarkPainter(widget.accentColor),
                 ),
               ],
             ],
@@ -1115,6 +1113,36 @@ class _HtmlSelectChevronPainter extends CustomPainter {
 }
 ''';
 
+const _htmlCheckmarkPainterSource = r'''
+
+class _HtmlCheckmarkPainter extends CustomPainter {
+  const _HtmlCheckmarkPainter(this.color);
+
+  final Color color;
+
+  @override
+  void paint(Canvas canvas, Size size) {
+    final w = size.width;
+    final h = size.height;
+    final minDim = w < h ? w : h;
+    final paint = Paint()
+      ..color = color
+      ..style = PaintingStyle.stroke
+      ..strokeWidth = (minDim * 0.16).clamp(1.2, 3.0)
+      ..strokeCap = StrokeCap.round
+      ..strokeJoin = StrokeJoin.round;
+    final path = Path()
+      ..moveTo(w * 0.22, h * 0.52)
+      ..lineTo(w * 0.43, h * 0.73)
+      ..lineTo(w * 0.78, h * 0.29);
+    canvas.drawPath(path, paint);
+  }
+
+  @override
+  bool shouldRepaint(_HtmlCheckmarkPainter oldDelegate) => oldDelegate.color != color;
+}
+''';
+
 const _htmlCheckboxSource = r'''
 
 /// Semantic HTML checkbox (`<input type="checkbox">`).
@@ -1149,14 +1177,10 @@ class HtmlCheckbox extends StatelessWidget {
           borderRadius: const BorderRadius.all(Radius.circular(2.5)),
         ),
         child: checked
-            ? Center(
-                child: Text(
-                  '✓',
-                  style: TextStyle(
-                    color: accent.computeLuminance() > 0.35 ? const Color(0xFF10151D) : const Color(0xFFFFFFFF),
-                    fontSize: 10,
-                    height: 1,
-                    fontWeight: FontWeight.w700,
+            ? SizedBox.expand(
+                child: CustomPaint(
+                  painter: _HtmlCheckmarkPainter(
+                    accent.computeLuminance() > 0.35 ? const Color(0xFF10151D) : const Color(0xFFFFFFFF),
                   ),
                 ),
               )

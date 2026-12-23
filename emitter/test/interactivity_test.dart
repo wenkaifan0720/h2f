@@ -261,12 +261,14 @@ void main() {
     await tester.pump(const Duration(milliseconds: 50));
     expect(findBgColor(const Color(0xFF2563EB)), findsOneWidget);
 
-    // 4. Native visible checkbox g1 paints checkmark AND turns sibling .gx green.
+    // 4. Native visible checkbox g1 paints vector checkmark (zero Text('✓')) AND turns sibling .gx green.
     expect(find.text('✓'), findsNothing);
     final g1Box = find.byWidgetPredicate((w) => w is SizedBox && w.width == 13 && w.height == 13).last;
+    expect(find.descendant(of: g1Box, matching: find.byType(CustomPaint)), findsNothing);
     await tester.tap(g1Box);
     await tester.pump(const Duration(milliseconds: 50));
-    expect(find.text('✓'), findsOneWidget);
+    expect(find.text('✓'), findsNothing);
+    expect(find.descendant(of: g1Box, matching: find.byType(CustomPaint)), findsOneWidget);
 
     // 5. Hover transition on .hover-box animates to accent (#D9420B).
     final hoverTarget = findLabel('Hover Card').first;

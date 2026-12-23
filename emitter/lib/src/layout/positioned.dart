@@ -51,6 +51,23 @@ extension _Positioned on Emitter {
       for (final s in ['left', 'right', 'top', 'bottom'])
         if (inset(s)?.share case final f?) s: f,
     };
+    final vpX = <String, X>{};
+    for (final s in const ['left', 'right', 'top', 'bottom']) {
+      final il = inset(s);
+      if (il == null) continue;
+      final ml = parseLen(a['margin-$s']);
+      final mValid = ml != null && ml.keyword == null;
+      if (!il.viewport && !(mValid && ml.viewport)) continue;
+      final insetExpr = il.dart != null ? Lit(il.dart!, k: false) : _lenX(Len(il.px, null, il.vw, il.vh));
+      if (!mValid || (!ml.viewport && ml.px == 0)) {
+        vpX[s] = insetExpr;
+      } else if (il.dart == null && ml.dart == null) {
+        vpX[s] = _lenX(Len(il.px + ml.px, null, il.vw + ml.vw, il.vh + ml.vh));
+      } else {
+        final marginExpr = ml.dart != null ? Lit(ml.dart!, k: false) : _lenX(Len(ml.px, null, ml.vw, ml.vh));
+        vpX[s] = Lit('(${insetExpr.render(false)}) + (${marginExpr.render(false)})', k: false);
+      }
+    }
     // `_ratio` in [shares] asks for the containing block's size to be read
     // where the box is laid out (the width a ratio gives from the insets).
     var l = inset('left')?.px, r = inset('right')?.px, t = inset('top')?.px, b = inset('bottom')?.px;
@@ -58,6 +75,14 @@ extension _Positioned on Emitter {
     if (r != null) r += mpx('right');
     if (t != null) t += mpx('top');
     if (b != null) b += mpx('bottom');
+    String edgeExpr(String s, double v, String extent) {
+      final f = shares[s] ?? 0;
+      if (vpX[s] case final vx?) {
+        if (f == 0) return vx.render(false);
+        return '${_sharePlus(f, 0, extent)} + (${vx.render(false)})';
+      }
+      return _sharePlus(f, v, extent);
+    }
     // With coincident or conflicting definite bounds, an auto size has
     // one possible used value (CSS 2 §§10.4, 10.7). Solve the opposing
     // insets with that value, before Stack turns them into a tight size.
@@ -87,8 +112,8 @@ extension _Positioned on Emitter {
       if (preferred == null && lo != null && hi != null && lo.isPx && hi.isPx && lo.px >= hi.px) return null;
       final extent = horizontal ? 'box.maxWidth' : 'box.maxHeight';
       String length(Len l) => l.isFixed ? _lenX(l).render(false) : _shareOf(l, extent);
-      final start = _sharePlus(shares[horizontal ? 'left' : 'top'] ?? 0, before, extent);
-      final end = _sharePlus(shares[horizontal ? 'right' : 'bottom'] ?? 0, after, extent);
+      final start = edgeExpr(horizontal ? 'left' : 'top', before, extent);
+      final end = edgeExpr(horizontal ? 'right' : 'bottom', after, extent);
       final space = preferred == null ? '($extent - ($start) - ($end))' : '(${length(preferred)})';
       final frame = _padding(a) + _border(a);
       var value = hi == null ? space : '$space.clamp(0.0, (${length(hi)}).clamp(0.0, double.infinity).toDouble())';
@@ -189,8 +214,8 @@ extension _Positioned on Emitter {
       if (isAuto('left') && isAuto('right')) {
         // CSS 2 §10.3.7: split positive free space; when the item
         // overflows, its inline-start margin is zero.
-        final left = _sharePlus(shares['left'] ?? 0, l, 'box.maxWidth');
-        final right = _sharePlus(shares['right'] ?? 0, r, 'box.maxWidth');
+        final left = edgeExpr('left', l, 'box.maxWidth');
+        final right = edgeExpr('right', r, 'box.maxWidth');
         final half =
             '((box.maxWidth - ($left) - ($right) - (${marginWidth.render(false)})) / 2).clamp(0.0, double.infinity).toDouble()';
         if (_rtl(cb)) {
@@ -226,7 +251,7 @@ extension _Positioned on Emitter {
     }
     if ((l != null || shares.containsKey('left')) &&
         (r != null || shares.containsKey('right')) &&
-        ((w != null && (w.isPx || wShare)) || wPercentExpr != null)) {
+        ((w != null && (w.isFixed || wShare)) || wPercentExpr != null)) {
       if (_rtl(cb)) {
         l = null;
         shares.remove('left');
@@ -252,11 +277,7 @@ extension _Positioned on Emitter {
       b = null;
       shares.remove('bottom');
     } else if (ratioOnly && down && !across && ratioW == null) {
-      String part(String s, double? v) {
-        final f = shares[s];
-        if (f == null) return fmt(v ?? 0);
-        return _sharePlus(f, v ?? 0, 'box.maxHeight');
-      }
+      String part(String s, double? v) => edgeExpr(s, v ?? 0, 'box.maxHeight');
 
       ratioW = Lit('${fmt(stated.$2!)} * (box.maxHeight - (${part('top', t)}) - (${part('bottom', b)}))', k: false);
       shares.putIfAbsent('_ratio', () => 0);
@@ -264,7 +285,7 @@ extension _Positioned on Emitter {
     if (alignY == null &&
         (t != null || shares.containsKey('top')) &&
         (b != null || shares.containsKey('bottom')) &&
-        ((h != null && (h.isPx || hShare)) || hPercentExpr != null)) {
+        ((h != null && (h.isFixed || hShare)) || hPercentExpr != null)) {
       b = null;
       shares.remove('bottom');
     }
@@ -334,8 +355,10 @@ extension _Positioned on Emitter {
         ratioW == null &&
         l == 0 &&
         !shares.containsKey('left') &&
+        !vpX.containsKey('left') &&
         r == null &&
         !shares.containsKey('right') &&
+        !vpX.containsKey('right') &&
         wShare &&
         w.share == 1 &&
         w.px == 0 &&
@@ -349,8 +372,8 @@ extension _Positioned on Emitter {
     final effHasDynamicW = hasDynamicW && !directFullWidth;
     final effDynamicWidthExpr = directFullWidth ? null : dynamicWidthExpr;
     final effDynamicWUsesBox = !directFullWidth && dynamicWUsesBox;
-    final tightW = (l != null && r != null && !centre) || (w?.isPx ?? false) || effHasDynamicW || ratioW != null;
-    final tightH = (t != null && b != null && !centre) || (h?.isPx ?? false) || hasDynamicH;
+    final tightW = (l != null && r != null && !centre) || (w?.isFixed ?? false) || effHasDynamicW || ratioW != null;
+    final tightH = (t != null && b != null && !centre) || (h?.isFixed ?? false) || hasDynamicH;
     X child = _box(a, Ctx(Parent.stack, tightW: tightW, tightH: tightH));
     if (alignY != null) {
       child = Call(
@@ -365,10 +388,10 @@ extension _Positioned on Emitter {
       // The Align that centres one axis loosens both: the other keeps the
       // length the Positioned gives it, a share or both insets, which the
       // box states no length for.
-      if (ax != 0 && tightW && !(w?.isPx ?? false)) {
+      if (ax != 0 && tightW && !(w?.isFixed ?? false)) {
         child = Call('SizedBox', named: {'width': const Lit('double.infinity'), 'child': child});
       }
-      if (ay != 0 && tightH && !(h?.isPx ?? false)) {
+      if (ay != 0 && tightH && !(h?.isFixed ?? false)) {
         child = Call('SizedBox', named: {'height': const Lit('double.infinity'), 'child': child});
       }
       child = Call(
@@ -400,11 +423,17 @@ extension _Positioned on Emitter {
           ratioW != null;
       X side(String s, double? v) {
         final f = shares[s];
+        final vx = v != null ? vpX[s] : null;
         if (f == null || f == 0) {
+          if (vx != null) return vx;
           return len(v ?? (f == 0 ? 0 : null)) ?? const Lit('null');
         }
         usesBox = true;
-        return _sharePlusX(f, v ?? 0, s == 'left' || s == 'right' ? 'box.maxWidth' : 'box.maxHeight');
+        final extent = s == 'left' || s == 'right' ? 'box.maxWidth' : 'box.maxHeight';
+        if (vx != null) {
+          return Lit('${_sharePlus(f, 0, extent)} + (${vx.render(false)})', k: false);
+        }
+        return _sharePlusX(f, v ?? 0, extent);
       }
 
       X? shareSizeX(Len? l, String? rawExpr, String of, {required bool isConst}) {
@@ -485,9 +514,10 @@ extension _Positioned on Emitter {
         },
       );
     }
+    X? edge(String s, double? v) => v == null ? null : (vpX[s] ?? len(v));
     return Call(
       'Positioned',
-      named: {'left': len(l), 'top': len(t), 'right': len(r), 'bottom': len(b), 'child': child},
+      named: {'left': edge('left', l), 'top': edge('top', t), 'right': edge('right', r), 'bottom': edge('bottom', b), 'child': child},
     );
   }
 

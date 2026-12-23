@@ -182,3 +182,26 @@ test("parts: the longhands an author rule declares; Chrome's value width wins; t
   expect(n.p2.parts["progress-value"].style.width).toBe("10px");
   expect(n.m.parts["meter-even-less-good"].style["background-color"]).toBe("red");
 });
+
+test("integer properties fold static numeric calc()/min()/max()/clamp() (Tailwind v4 -z-10, order)", () => {
+  const n = byName(read(`<!doctype html><body>
+    <div layer-name=a style="position:absolute;z-index:calc(-10)">a</div>
+    <div layer-name=b style="position:absolute;z-index:calc(10 * -1)">b</div>
+    <div layer-name=c style="position:absolute;z-index:calc(2 + 3 * 4)">c</div>
+    <div layer-name=d style="position:absolute;z-index:clamp(-5, 2 * 3, 10)">d</div>
+    <div layer-name=e style="position:absolute;z-index:min(5, -2)">e</div>
+    <div layer-name=f style="position:absolute;z-index:max(-10, -3)">f</div>
+    <div layer-name=g style="order:calc(-1 * 2)">g</div>
+    <div layer-name=h style="order:calc(3 / 2)">h</div>
+    <div layer-name=z style="position:absolute;z-index:calc(-0)">z</div>
+  </body>`).root);
+  expect(n.a.style["z-index"]).toBe("-10");
+  expect(n.b.style["z-index"]).toBe("-10");
+  expect(n.c.style["z-index"]).toBe("14");
+  expect(n.d.style["z-index"]).toBe("6");
+  expect(n.e.style["z-index"]).toBe("-2");
+  expect(n.f.style["z-index"]).toBe("-3");
+  expect(n.g.style["order"]).toBe("-2");
+  expect(n.h.style["order"]).toBe("2");
+  expect(n.z.style["z-index"]).toBe("0");
+});
