@@ -212,17 +212,22 @@ export default function ActivityScreen() {
         ..sort();
       expect(screenFiles, ['activityscreen.dart', 'homescreen.dart', 'papersnippet.dart']);
 
-      // HomeScreen should factor AccountRow into a named widget + const repeat table with GestureDetector.
+      // HomeScreen should fold AccountRow into a const repeat table using the promoted shared component.
       final homeCode = File('${outDir.path}/lib/src/screens/homescreen.dart').readAsStringSync();
-      expect(homeCode, contains('class _AccountRow extends StatelessWidget'));
       expect(homeCode, contains('for (final accountRow in _accounts)'));
-      expect(homeCode, contains('GestureDetector('));
+      expect(homeCode, contains('AccountRow('));
+      expect(homeCode, contains('eyebrow:'));
 
-      // Shared stateless MetricBanner used across both screens should promote to components.dart with exact name.
+      // Shared stateless MetricBanner AND callback-only AccountRow used across both screens
+      // should promote to components.dart with exact names, authored prop names, and VoidCallback?.
       final compFile = File('${outDir.path}/lib/src/components/components.dart');
       expect(compFile.existsSync(), isTrue);
       final compCode = compFile.readAsStringSync();
       expect(compCode, contains('class MetricBanner extends StatelessWidget'));
+      expect(compCode, contains('final String eyebrow;'));
+      expect(compCode, contains('class AccountRow extends StatelessWidget'));
+      expect(compCode, contains('final VoidCallback? onSelect;'));
+      expect(compCode, contains('GestureDetector('));
 
       // Manifest lists all 3 screens cleanly.
       final manifest = jsonDecode(File('${outDir.path}/h2f_manifest.json').readAsStringSync()) as Map<String, dynamic>;

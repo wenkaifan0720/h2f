@@ -728,31 +728,32 @@ class SharedComponents {
 
   bool componentUsesSelectPopup(String pubName) => _selectByName[pubName] ?? false;
 
-  /// Renders `components.dart` (at [paths.components]), or null when nothing was shared.
-  String? renderFile({SrcPaths paths = const SrcPaths(PackageLayout.flat)}) {
-    if (isEmpty) return null;
-    final hoverClassName = useCssBoxRuntime ? 'NotifierHoverRegion' : 'HoverRegion';
-    final bodyParts = <String>[
-      if (shareInteract) _publicInteractSource,
-      if (shareFocusWithin) _publicFocusWithinSource,
-      if (shareFocusState) _publicFocusStateSource,
-      if (shareKeyframeDriver) _publicKeyframeDriverSource,
-      if (shareLocalHover)
-        _publicLocalHoverSource(
-          className: hoverClassName,
-          withNotifier: shareLocalHoverNotifier,
-          withCursor: shareLocalHoverCursor,
-        ),
-      if (shareUnfocus) '/// Dismisses the active focus node.\nvoid unfocus() => FocusManager.instance.primaryFocus?.unfocus();',
-      for (final p in _promoted) p.decl,
-      for (final e in _privateSvgs.entries) "const ${e.value} = ${_rawLiteral(e.key)};",
-    ];
-    if (bodyParts.any(usesWordJoinerInterpolation)) {
-      bodyParts.add(
+  static String _camelToSnakeComponent(String name) {
+    final clean = name.replaceFirst(RegExp(r'^_+'), '').replaceAll(RegExp(r'[^A-Za-z0-9]'), '');
+    if (clean.isEmpty) return 'component';
+    final s = clean
+        .replaceAllMapped(RegExp(r'([a-z0-9])([A-Z])'), (m) => '${m[1]}_${m[2]}')
+        .replaceAllMapped(RegExp(r'([A-Z]+)([A-Z][a-z])'), (m) => '${m[1]}_${m[2]}')
+        .toLowerCase();
+    return RegExp(r'^[a-z]').hasMatch(s) ? s : 'component_$s';
+  }
+
+  /// Renders a single Dart library unit at [fromFile] with exact minimal imports
+  /// derived from [bodyParts], updating aggregate [importsMaterial] / [importsCssBox].
+  String _renderUnit(
+    String fromFile,
+    List<String> bodyParts, {
+    required SrcPaths paths,
+    required String header,
+    List<String> extraRelImports = const [],
+  }) {
+    final parts = List<String>.of(bodyParts);
+    if (parts.any(usesWordJoinerInterpolation)) {
+      parts.add(
         "/// Keeps a slash and the next letter together at a line break.\nconst _wordJoiner = '\\u2060';",
       );
     }
-    final joined = bodyParts.join('\n');
+    final joined = parts.join('\n');
     final codeOnly = stripDartStringsAndComments(joined);
     final usesAsync = RegExp(r'(?<![.\w])Timer\b').hasMatch(codeOnly);
     final usesMath = RegExp(r'(?<![.\w])math\.').hasMatch(codeOnly);
@@ -776,8 +777,8 @@ class SharedComponents {
       if (RegExp(r'(?<![.\w])LinearProgressIndicator\s*\(').hasMatch(codeOnly)) 'LinearProgressIndicator',
       if (RegExp(r'(?<![.\w])Radio\s*\(').hasMatch(codeOnly)) 'Radio',
     ];
-    importsMaterial = materialSymbols.isNotEmpty;
-    importsCssBox = coreCssBoxImports.isNotEmpty;
+    if (materialSymbols.isNotEmpty) importsMaterial = true;
+    if (coreCssBoxImports.isNotEmpty) importsCssBox = true;
     final usesServices = RegExp(r'(?<![.\w])LogicalKeyboardKey\.').hasMatch(codeOnly);
     final usesSvg = RegExp(r'(?<![.\w])(?:SvgPicture\.|SvgTheme\s*\()').hasMatch(codeOnly);
     final usesNav = routeScopeGoRx.hasMatch(codeOnly);
@@ -794,18 +795,19 @@ class SharedComponents {
             (codeOnly.contains('context.isDark') ||
                 RegExp(r'\bcontext\.[wh]\b').hasMatch(codeOnly) ||
                 RegExp(r'\.bp(?:<[^>]+>)?\(').hasMatch(codeOnly))) ||
-        dartUnitRefsAnyIdentifier(bodyParts.join('\n\n'), tokenNames);
+        dartUnitRefsAnyIdentifier(parts.join('\n\n'), tokenNames);
     final relImports = <String>[
-      if (!useCssBoxRuntime && usesForms) "import '${SrcPaths.relativeUri(paths.components, paths.formControls)}';",
-      if (!useCssBoxRuntime && usesReq) "import '${SrcPaths.relativeUri(paths.components, paths.htmlRequest)}';",
-      if (!useCssBoxRuntime && usesNav) "import '${SrcPaths.relativeUri(paths.components, paths.navigation)}';",
-      if (usesPlaceholders) "import '${SrcPaths.relativeUri(paths.components, paths.placeholders)}';",
-      if (usesSharedStyles) "import '${SrcPaths.relativeUri(paths.components, paths.sharedStyles)}' as styles;",
-      if (usesTokens) "import '${SrcPaths.relativeUri(paths.components, paths.tokens)}';",
+      if (!useCssBoxRuntime && usesForms) "import '${SrcPaths.relativeUri(fromFile, paths.formControls)}';",
+      if (!useCssBoxRuntime && usesReq) "import '${SrcPaths.relativeUri(fromFile, paths.htmlRequest)}';",
+      if (!useCssBoxRuntime && usesNav) "import '${SrcPaths.relativeUri(fromFile, paths.navigation)}';",
+      if (usesPlaceholders) "import '${SrcPaths.relativeUri(fromFile, paths.placeholders)}';",
+      if (usesSharedStyles) "import '${SrcPaths.relativeUri(fromFile, paths.sharedStyles)}' as styles;",
+      if (usesTokens) "import '${SrcPaths.relativeUri(fromFile, paths.tokens)}';",
+      for (final rel in extraRelImports) "import '$rel';",
     ]..sort();
 
     return [
-      '// Generated by h2f: UI components and helpers shared across screens.',
+      header,
       if (usesAsync) "import 'dart:async' show Timer;",
       if (usesMath) "import 'dart:math' as math;",
       if (usesUi) "import 'dart:ui' show ImageFilter;",
@@ -820,9 +822,152 @@ class SharedComponents {
       if (usesSvg) "import 'package:flutter_svg/flutter_svg.dart';",
       if (relImports.isNotEmpty) '',
       ...relImports,
-      for (final p in bodyParts) ...['', p],
+      for (final p in parts) ...['', p],
       '',
     ].join('\n');
+  }
+
+  /// Renders `components.dart` (at [paths.components]), or null when nothing was shared.
+  String? renderFile({SrcPaths paths = const SrcPaths(PackageLayout.flat)}) {
+    if (isEmpty) return null;
+    importsMaterial = false;
+    importsCssBox = false;
+    final hoverClassName = useCssBoxRuntime ? 'NotifierHoverRegion' : 'HoverRegion';
+    final bodyParts = <String>[
+      if (shareInteract) _publicInteractSource,
+      if (shareFocusWithin) _publicFocusWithinSource,
+      if (shareFocusState) _publicFocusStateSource,
+      if (shareKeyframeDriver) _publicKeyframeDriverSource,
+      if (shareLocalHover)
+        _publicLocalHoverSource(
+          className: hoverClassName,
+          withNotifier: shareLocalHoverNotifier,
+          withCursor: shareLocalHoverCursor,
+        ),
+      if (shareUnfocus) '/// Dismisses the active focus node.\nvoid unfocus() => FocusManager.instance.primaryFocus?.unfocus();',
+      for (final p in _promoted) p.decl,
+      for (final e in _privateSvgs.entries) "const ${e.value} = ${_rawLiteral(e.key)};",
+    ];
+    return _renderUnit(
+      paths.components,
+      bodyParts,
+      paths: paths,
+      header: '// Generated by h2f: UI components and helpers shared across screens.',
+    );
+  }
+
+  /// Renders promoted public components as individual files under
+  /// `lib/src/components/<snake_name>.dart`, optional `components/helpers.dart`
+  /// when local runtime helpers are needed, and a barrel `components/components.dart`
+  /// (plus a thin flat `components.dart` re-export when `paths.layout == PackageLayout.flat`).
+  Map<String, String> renderSplitFiles({SrcPaths paths = const SrcPaths(PackageLayout.flat)}) {
+    if (isEmpty) return const {};
+    if (_promoted.isEmpty) {
+      final single = renderFile(paths: paths);
+      return single == null ? const {} : {paths.components: single};
+    }
+
+    importsMaterial = false;
+    importsCssBox = false;
+    final out = <String, String>{};
+    final hoverClassName = useCssBoxRuntime ? 'NotifierHoverRegion' : 'HoverRegion';
+    final helperParts = <String>[
+      if (shareInteract) _publicInteractSource,
+      if (shareFocusWithin) _publicFocusWithinSource,
+      if (shareFocusState) _publicFocusStateSource,
+      if (shareKeyframeDriver) _publicKeyframeDriverSource,
+      if (shareLocalHover)
+        _publicLocalHoverSource(
+          className: hoverClassName,
+          withNotifier: shareLocalHoverNotifier,
+          withCursor: shareLocalHoverCursor,
+        ),
+      if (shareUnfocus) '/// Dismisses the active focus node.\nvoid unfocus() => FocusManager.instance.primaryFocus?.unfocus();',
+    ];
+    final helperSymbols = <String>[
+      if (shareInteract) 'Interact',
+      if (shareFocusWithin) 'FocusWithin',
+      if (shareFocusState) 'FocusState',
+      if (shareKeyframeDriver) 'KeyframeDriver',
+      if (shareLocalHover) hoverClassName,
+      if (shareUnfocus) 'unfocus',
+    ];
+    final hasHelpers = helperParts.isNotEmpty;
+    if (hasHelpers) {
+      out[paths.componentHelpers] = _renderUnit(
+        paths.componentHelpers,
+        helperParts,
+        paths: paths,
+        header: '// Generated by h2f: shared runtime helpers for components.',
+      );
+    }
+
+    // Assign collision-free snake_case filenames under `components/`.
+    final usedStems = <String>{'components', 'helpers'};
+    final fileByComp = <String, String>{};
+    for (final p in _promoted) {
+      var stem = _camelToSnakeComponent(p.name);
+      if (usedStems.contains(stem)) {
+        final alt = '${stem}_widget';
+        if (!usedStems.contains(alt)) {
+          stem = alt;
+        } else {
+          for (var n = 2; ; n++) {
+            final cand = '${stem}_$n';
+            if (!usedStems.contains(cand)) {
+              stem = cand;
+              break;
+            }
+          }
+        }
+      }
+      usedStems.add(stem);
+      fileByComp[p.name] = '$stem.dart';
+    }
+
+    for (final p in _promoted) {
+      final fileName = fileByComp[p.name]!;
+      final relPath = paths.componentFile(fileName);
+      final codeOnly = stripDartStringsAndComments(p.decl);
+      final extraRelImports = <String>[
+        if (hasHelpers && helperSymbols.any((h) => RegExp('(?<![.\\w])${RegExp.escape(h)}\\b').hasMatch(codeOnly)))
+          'helpers.dart',
+        for (final other in _promoted)
+          if (other.name != p.name && RegExp('(?<![.\\w])${RegExp.escape(other.name)}\\b').hasMatch(codeOnly))
+            fileByComp[other.name]!,
+      ];
+      final localSvgs = <String>[
+        for (final e in _privateSvgs.entries)
+          if (RegExp('(?<![.\\w])${RegExp.escape(e.value)}\\b').hasMatch(codeOnly))
+            "const ${e.value} = ${_rawLiteral(e.key)};",
+      ];
+      out[relPath] = _renderUnit(
+        relPath,
+        [p.decl, ...localSvgs],
+        paths: paths,
+        header: '// Generated by h2f: shared ${p.name} component.',
+        extraRelImports: extraRelImports,
+      );
+    }
+
+    final barrelExports = <String>[
+      if (hasHelpers) 'helpers.dart',
+      ...fileByComp.values,
+    ]..sort();
+    out[paths.componentsBarrel] = [
+      '// Generated by h2f: UI components and helpers shared across screens.',
+      for (final f in barrelExports) "export '$f';",
+      '',
+    ].join('\n');
+
+    if (paths.components != paths.componentsBarrel) {
+      out[paths.components] = [
+        '// Generated by h2f: UI components and helpers shared across screens.',
+        "export '${SrcPaths.relativeUri(paths.components, paths.componentsBarrel)}';",
+        '',
+      ].join('\n');
+    }
+    return out;
   }
 
   static const _publicInteractSource = '''

@@ -48,6 +48,22 @@ const RESERVED_H2F_ATTRS = new Set([
   "data-h2f-props",
   "data-h2f-callbacks",
   "data-h2f-repeat",
+  "data-h2f-list",
+  "data-h2f-item",
+  "data-h2f-slot",
+  "data-h2f-source",
+]);
+const ARRAY_PIPELINE_METHODS = new Set([
+  "filter",
+  "slice",
+  "toSorted",
+  "sort",
+  "reverse",
+  "toReversed",
+  "concat",
+  "flat",
+  "flatMap",
+  "map",
 ]);
 export const MODULE_EXTS = ["", ".tsx", ".jsx", ".ts", ".js", "/index.tsx", "/index.jsx", "/index.ts", "/index.js"];
 
@@ -110,6 +126,7 @@ type PureFn = {
   callbackProps: readonly string[];
   isComponent: boolean;
   isFragment?: boolean;
+  sourceFile?: string;
 };
 
 type BuiltinFn = {
@@ -547,6 +564,7 @@ class Evaluator {
             env,
             callbackProps: meta?.callbackProps ?? [],
             isComponent: /^[A-Z]/.test(name),
+            sourceFile: filePath,
           };
           env.set(name, fn);
         }
@@ -650,6 +668,7 @@ class Evaluator {
                   env,
                   callbackProps: meta?.callbackProps ?? [],
                   isComponent: true,
+                  sourceFile: filePath,
                 } satisfies PureFn;
               }
             } else if (decl.type === "ArrowFunctionExpression") {
@@ -661,6 +680,7 @@ class Evaluator {
                 env,
                 callbackProps: meta?.callbackProps ?? [],
                 isComponent: true,
+                sourceFile: filePath,
               } satisfies PureFn;
             } else {
               defaultExport = this.evalExpr(decl, env, filePath);
@@ -1403,6 +1423,7 @@ class Evaluator {
           env,
           callbackProps: [],
           isComponent: false,
+          sourceFile: file,
         } satisfies PureFn;
       case "CallExpression":
       case "OptionalCallExpression":
@@ -1605,7 +1626,11 @@ class Evaluator {
         switch (method) {
           case "map": {
             this.budget.chargeArray(target.length, file);
-            return target.map((item, idx) => this.invokeCallable(args[0], [item, idx, target], file, "map"));
+            const listName = this.extractRepeatSourceName(callee.object);
+            return target.map((item, idx) => {
+              const res = this.invokeCallable(args[0], [item, idx, target], file, "map");
+              return listName ? this.stampItemProvenance(res, `${listName}:${idx}`, file) : res;
+            });
           }
           case "filter": {
             const out: unknown[] = [];
@@ -1988,18 +2013,22 @@ class Evaluator {
       }
     }
 
-    // Detect if this element directly contains a `.map(...)` repeat expression.
+    // Detect if this element directly contains a `.map(...)` repeat expression
+    // (including pure array pipelines like `items.filter(...).slice(...).map(...)`).
     let repeatName: string | null = null;
     for (const child of el.children ?? []) {
-      if (
-        child.type === "JSXExpressionContainer" &&
-        (child.expression.type === "CallExpression" || child.expression.type === "OptionalCallExpression") &&
-        (child.expression.callee.type === "MemberExpression" || child.expression.callee.type === "OptionalMemberExpression") &&
-        child.expression.callee.property?.name === "map"
-      ) {
-        const src = child.expression.callee.object;
-        if (src?.type === "Identifier") repeatName = src.name;
-        else if (src?.type === "MemberExpression" && src.property?.type === "Identifier") repeatName = src.property.name;
+      if (child.type === "JSXExpressionContainer") {
+        const innerExpr = this.unwrapTsExpr(child.expression);
+        if (
+          innerExpr &&
+          (innerExpr.type === "CallExpression" || innerExpr.type === "OptionalCallExpression") &&
+          (innerExpr.callee.type === "MemberExpression" || innerExpr.callee.type === "OptionalMemberExpression") &&
+          !innerExpr.callee.computed &&
+          innerExpr.callee.property?.name === "map"
+        ) {
+          const srcName = this.extractRepeatSourceName(innerExpr.callee.object);
+          if (srcName) repeatName = srcName;
+        }
       }
     }
 
@@ -2008,6 +2037,7 @@ class Evaluator {
     if (tag.kind === "component") {
       // Strip reserved React keys (`key`, `ref`) before binding component props.
       const componentProps: Record<string, unknown> = Object.create(null);
+      const passedCallbackNames = new Set<string>();
       for (const k in rawProps) {
         if (!Object.prototype.hasOwnProperty.call(rawProps, k)) continue;
         if (k === "key") continue;
@@ -2023,8 +2053,10 @@ class Evaluator {
         if (EVENT_PROP_RX.test(k)) {
           if (isPureFn(v)) {
             const derived = this.extractCallbackName(v.node, v.env) ?? k;
+            passedCallbackNames.add(derived);
             componentProps[k] = { [CALLBACK_SLOT]: true, propName: derived } satisfies CallbackSlot;
           } else {
+            if (isCallbackSlot(v)) passedCallbackNames.add(v.propName);
             componentProps[k] = v;
           }
           continue;
@@ -2036,8 +2068,28 @@ class Evaluator {
         componentProps.children = bodyValues.length === 1 ? bodyValues[0] : bodyValues;
       }
 
+      // Stamp slot provenance (`data-h2f-slot="<propName>"`) on VNode-valued props
+      // and `children` VNodes before invoking the pure JSX component function.
+      if (!tag.fn.isFragment) {
+        for (const k in componentProps) {
+          if (!Object.prototype.hasOwnProperty.call(componentProps, k)) continue;
+          const v = componentProps[k];
+          if (isVNode(v) || Array.isArray(v)) {
+            componentProps[k] = this.stampSlotProvenance(v, k, file);
+          }
+        }
+      }
+
       const wiredCallbacks = new Set<string>();
       const rendered = this.callPureFn(tag.fn, [componentProps], file, wiredCallbacks);
+      // Propagate caller-supplied wired callbacks upward so outer wrapper components
+      // (e.g. `<PricingCard>` wrapping `<GlassCard onClick={onSelect}>`) keep their
+      // wired callback provenance.
+      if (this.currentComponentCallbacks && passedCallbackNames.size > 0) {
+        for (const cb of wiredCallbacks) {
+          if (passedCallbackNames.has(cb)) this.currentComponentCallbacks.add(cb);
+        }
+      }
       const nodes = this.normalizeChildren(rendered, file);
       if (nodes.length === 0) return null;
 
@@ -2053,9 +2105,9 @@ class Evaluator {
           const v = componentProps[k];
           if (k === "children" || isCallbackSlot(v)) continue;
           if (typeof v === "string" || typeof v === "number" || typeof v === "boolean") {
-            if (propCount++ < 12) {
+            if (propCount++ < 20) {
               const est = k.length + (typeof v === "string" ? v.length : String(v).length) + 6;
-              if (scalarChars + est <= 1024) {
+              if (scalarChars + est <= 2048) {
                 scalarProps[k] = v;
                 scalarChars += est;
               }
@@ -2066,7 +2118,7 @@ class Evaluator {
         if (Object.keys(scalarProps).length > 0) {
           this.budget.chargeString(scalarChars, file);
           const serialized = JSON.stringify(scalarProps);
-          if (serialized.length <= 512) propsJson = serialized;
+          if (serialized.length <= 1024) propsJson = serialized;
         }
         const cbSet = new Set<string>();
         let cbChars = 0;
@@ -2091,7 +2143,16 @@ class Evaluator {
           this.budget.chargeString(cbChars, file);
           callbacksCsv = [...cbSet].sort().join(",");
         }
-        const stamped = nodes.map((n) => this.stampComponentProvenance(n, tag.name, propsJson, callbacksCsv, file));
+        let sourceModule: string | null = null;
+        if (tag.fn.sourceFile) {
+          const rel = relative(this.rootReal, tag.fn.sourceFile).split(sep).join("/");
+          if (rel && !rel.startsWith("..") && !rel.startsWith("/")) {
+            sourceModule = rel;
+          }
+        }
+        const stamped = nodes.map((n) =>
+          this.stampComponentProvenance(n, tag.name, propsJson, callbacksCsv, sourceModule, file),
+        );
         if (stamped.length === 1) return stamped[0]!;
         this.budget.chargeNodes(1, file);
         return { [VNODE]: "fragment", children: stamped };
@@ -2150,7 +2211,10 @@ class Evaluator {
 
     const metaAttrs: Record<string, string> = Object.create(null);
     if (callbackOnEl) metaAttrs["data-h2f-callback"] = callbackOnEl;
-    if (repeatName) metaAttrs["data-h2f-repeat"] = repeatName;
+    if (repeatName) {
+      metaAttrs["data-h2f-repeat"] = repeatName;
+      metaAttrs["data-h2f-list"] = repeatName;
+    }
 
     // JSX body children take precedence; otherwise honor forwarded `props.children`.
     const finalChildren = hasBodyChildren
@@ -2163,38 +2227,178 @@ class Evaluator {
     return { [VNODE]: "element", tag: tag.tag, rawAttrs, metaAttrs, children: finalChildren };
   }
 
+  private unwrapTsExpr(expr: any): any {
+    let cur = expr;
+    while (
+      cur &&
+      (cur.type === "TSAsExpression" ||
+        cur.type === "TSSatisfiesExpression" ||
+        cur.type === "TSNonNullExpression" ||
+        cur.type === "TSTypeAssertion" ||
+        cur.type === "ParenthesizedExpression")
+    ) {
+      cur = cur.expression;
+    }
+    return cur;
+  }
+
+  /** Extracts the source collection identifier from a pure array pipeline such as
+   *  `items`, `props.items`, `items.filter(...).slice(0, 4)`, `[...items].reverse()`,
+   *  or `items.toSorted(...)`. */
+  private extractRepeatSourceName(expr: any): string | null {
+    let cur = this.unwrapTsExpr(expr);
+    let hops = 0;
+    while (cur && hops++ < 16) {
+      cur = this.unwrapTsExpr(cur);
+      if (!cur) return null;
+      if (
+        (cur.type === "CallExpression" || cur.type === "OptionalCallExpression") &&
+        (cur.callee?.type === "MemberExpression" || cur.callee?.type === "OptionalMemberExpression") &&
+        !cur.callee.computed &&
+        cur.callee.property?.type === "Identifier" &&
+        ARRAY_PIPELINE_METHODS.has(cur.callee.property.name)
+      ) {
+        cur = cur.callee.object;
+        continue;
+      }
+      if (
+        cur.type === "ArrayExpression" &&
+        Array.isArray(cur.elements) &&
+        cur.elements.length === 1 &&
+        cur.elements[0]?.type === "SpreadElement"
+      ) {
+        cur = cur.elements[0].argument;
+        continue;
+      }
+      break;
+    }
+    if (!cur) return null;
+    if (cur.type === "Identifier") return cur.name;
+    if (
+      (cur.type === "MemberExpression" || cur.type === "OptionalMemberExpression") &&
+      !cur.computed &&
+      cur.property?.type === "Identifier"
+    ) {
+      return cur.property.name;
+    }
+    return null;
+  }
+
+  /** Clones top-level passed VNode(s) in a JSX slot prop or `children` and stamps
+   *  `data-h2f-slot="<slotName>"` without overwriting an already-stamped inner slot
+   *  or mutating shared VNodes / plain data arrays. */
+  private stampSlotProvenance(val: unknown, slotName: string, file: string): unknown {
+    if (isVNode(val)) {
+      if (val[VNODE] === "element") {
+        if (val.tag.toLowerCase() === "html" || val.metaAttrs["data-h2f-slot"]) return val;
+        this.budget.chargeNodes(1, file);
+        const metaAttrs: Record<string, string> = Object.assign(Object.create(null), val.metaAttrs);
+        metaAttrs["data-h2f-slot"] = slotName;
+        return { ...val, metaAttrs };
+      }
+      if (val[VNODE] === "fragment") {
+        this.budget.chargeNodes(1, file);
+        let changed = false;
+        const nextChildren = val.children.map((c) => {
+          const nc = this.stampSlotProvenance(c, slotName, file) as VNode;
+          if (nc !== c) changed = true;
+          return nc;
+        });
+        return changed ? { [VNODE]: "fragment", children: nextChildren } : val;
+      }
+      return val;
+    }
+    if (Array.isArray(val)) {
+      let next: unknown[] | null = null;
+      for (let i = 0; i < val.length; i++) {
+        const item = val[i];
+        if (isVNode(item) || Array.isArray(item)) {
+          this.budget.step(file);
+          const stamped = this.stampSlotProvenance(item, slotName, file);
+          if (stamped !== item) {
+            if (!next) {
+              this.budget.chargeArray(val.length, file);
+              next = val.slice();
+            }
+            next[i] = stamped;
+          }
+        }
+      }
+      return next ?? val;
+    }
+    return val;
+  }
+
+  /** Clones root VNode(s) returned from an array `.map()` callback and stamps
+   *  `data-h2f-item="<list>:<idx>"` without mutating shared VNodes. */
+  private stampItemProvenance(val: unknown, itemTag: string, file: string): unknown {
+    if (!isVNode(val)) return val;
+    if (val[VNODE] === "element") {
+      if (val.tag.toLowerCase() === "html" || val.metaAttrs["data-h2f-item"]) return val;
+      this.budget.chargeNodes(1, file);
+      const metaAttrs: Record<string, string> = Object.assign(Object.create(null), val.metaAttrs);
+      metaAttrs["data-h2f-item"] = itemTag;
+      return { ...val, metaAttrs };
+    }
+    if (val[VNODE] === "fragment") {
+      this.budget.chargeNodes(1, file);
+      let changed = false;
+      const nextChildren = val.children.map((c) => {
+        const nc = this.stampItemProvenance(c, itemTag, file) as VNode;
+        if (nc !== c) changed = true;
+        return nc;
+      });
+      return changed ? { [VNODE]: "fragment", children: nextChildren } : val;
+    }
+    return val;
+  }
+
   /** Clones root VNode(s) before stamping component provenance atomically so
-   *  shared VNodes are never mutated in place and outer component props never
-   *  mix into an inner component's identity. */
+   *  shared VNodes are never mutated in place. Outer domain components win
+   *  over wrapped inner primitives (`Outer>Inner`), replacing props/callbacks
+   *  and `layer-name` with the outermost domain API atomically. */
   stampComponentProvenance(
     node: VNode,
     componentName: string,
     propsJson: string | null,
     callbacksCsv: string | null,
+    sourceModule: string | null,
     file: string,
   ): VNode {
     this.budget.chargeNodes(1, file);
     if (node[VNODE] === "element") {
-      // Never stamp component provenance onto a full-document `<html>` root, and
-      // if an inner component already claimed this root element, leave its
-      // identity, props, and callbacks intact as a single unit.
-      if (node.tag.toLowerCase() === "html" || node.metaAttrs["data-h2f-component"]) return node;
+      // Never stamp component provenance onto a full-document `<html>` root.
+      if (node.tag.toLowerCase() === "html") return node;
       const metaAttrs: Record<string, string> = Object.assign(Object.create(null), node.metaAttrs);
+      const prevComp = metaAttrs["data-h2f-component"];
+      if (prevComp) {
+        const prevParts = prevComp.split(">").map((s) => s.trim()).filter(Boolean);
+        const chain = prevParts[0] === componentName ? prevParts : [componentName, ...prevParts];
+        metaAttrs["data-h2f-component"] = chain.join(">");
+      } else {
+        metaAttrs["data-h2f-component"] = componentName;
+      }
       const hasAuthorLayerName = node.rawAttrs.some(([k, v]) => k.toLowerCase() === "layer-name" && v != null && v !== false);
-      if (!hasAuthorLayerName && !metaAttrs["layer-name"]) metaAttrs["layer-name"] = componentName;
-      metaAttrs["data-h2f-component"] = componentName;
+      if (!hasAuthorLayerName) metaAttrs["layer-name"] = componentName;
+      delete metaAttrs["data-h2f-props"];
       if (propsJson !== null) {
         metaAttrs["data-h2f-props"] = propsJson;
       }
+      delete metaAttrs["data-h2f-callbacks"];
       if (callbacksCsv !== null) {
         metaAttrs["data-h2f-callbacks"] = callbacksCsv;
+      }
+      if (sourceModule !== null) {
+        metaAttrs["data-h2f-source"] = sourceModule;
       }
       return { ...node, metaAttrs };
     }
     if (node[VNODE] === "fragment") {
       return {
         [VNODE]: "fragment",
-        children: node.children.map((c) => this.stampComponentProvenance(c, componentName, propsJson, callbacksCsv, file)),
+        children: node.children.map((c) =>
+          this.stampComponentProvenance(c, componentName, propsJson, callbacksCsv, sourceModule, file),
+        ),
       };
     }
     return node;
@@ -2305,8 +2509,10 @@ function finalizeElementAttrs(
     }
   }
 
+  const isInnerSvg = inSvg && node.tag.toLowerCase() !== "svg";
   for (const [mk, mv] of Object.entries(node.metaAttrs)) {
     if (!VALID_HTML_ATTR_RX.test(mk)) continue;
+    if (isInnerSvg && mk.startsWith("data-h2f-")) continue;
     if (!resolved.has(mk)) resolved.set(mk, mv);
   }
 

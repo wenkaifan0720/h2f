@@ -634,8 +634,12 @@ describe("Pure UI-JSX security, budgets, CSS cascade, and semantics regressions"
     expect(badges[0].component.props.label).toBe("A");
     expect(badges[1].component.props.label).toBe("B");
     const nested = find(provPage.root, (n) => n?.attrs?.id === "nested");
-    expect(nested.component?.name).toBe("Small");
-    expect(nested.component?.props).toBeUndefined();
+    // Outer domain component wins over wrapped inner primitive (`Outer>Inner`),
+    // keeping outer props and `layer-name` atomically while preserving the chain.
+    expect(nested.component?.name).toBe("Big");
+    expect(nested.component?.chain).toEqual(["Big", "Small"]);
+    expect(nested.component?.props).toEqual({ size: "xl" });
+    expect(nested.name).toBe("Big");
 
     // P2.2: export aliases, re-export as default, Fragment alias, type-only specifier import
     put(join(dir, "Tile.tsx"), `import { Fragment as F } from "react"; const Tile = () => <F><span id="t">ok</span></F>; export { Tile };`);
@@ -1163,5 +1167,135 @@ describe("Pure UI-JSX security, budgets, CSS cascade, and semantics regressions"
       }
     `;
     expect(() => lowerJsxSource(bigSrc, "/tmp/ManySelects.tsx", { limits: { maxSteps: 500 } })).toThrow(/budget|steps|limit/i);
+  });
+
+  test("Wave 16B: Outer>Inner wrapper chain, data-h2f-slot, array pipelines + data-h2f-item, bumped props cap, and clean SVG stripping", async () => {
+    const dir = scratch("jsx-wave16-proto-");
+    put(
+      join(dir, "components/GlassCard.tsx"),
+      `
+      export function GlassCard({ children, onClick }: { children?: any; onClick?: () => void }) {
+        return (
+          <div className="rounded-2xl bg-[#141624] p-4" onClick={onClick}>
+            {children}
+          </div>
+        );
+      }
+      `,
+    );
+    put(
+      join(dir, "components/PricingCard.tsx"),
+      `
+      import { GlassCard } from "./GlassCard";
+      export function PricingCard({
+        title,
+        price,
+        featured = false,
+        icon,
+        footer,
+        children,
+        onSelect,
+      }: {
+        title: string;
+        price: string;
+        featured?: boolean;
+        icon?: any;
+        footer?: any;
+        children?: any;
+        onSelect?: () => void;
+      }) {
+        return (
+          <GlassCard onClick={onSelect}>
+            <div className="flex items-center gap-2">
+              {icon}
+              <span>{title}</span>
+              <span>{price}</span>
+            </div>
+            {children}
+            {footer}
+          </GlassCard>
+        );
+      }
+      `,
+    );
+    const entry = join(dir, "Plans.tsx");
+    put(
+      entry,
+      `
+      import { PricingCard } from "./components/PricingCard";
+      const PLANS = [
+        { id: "a", title: "Starter", price: "$0", featured: false, active: true },
+        { id: "b", title: "Pro", price: "$29", featured: true, active: true },
+        { id: "c", title: "Hidden", price: "$99", featured: false, active: false },
+      ];
+      const BigProps = (p: Record<string, any>) => <div id="bigprops">{p.p15}</div>;
+      export default function Plans() {
+        const many = Object.fromEntries(Array.from({ length: 16 }, (_, i) => [\`p\${i}\`, \`v\${i}\`]));
+        return (
+          <div className="flex flex-col gap-4">
+            <div id="plan-list" className="flex flex-col gap-3">
+              {PLANS.filter((x) => x.active).slice(0, 2).reverse().map((plan) => (
+                <PricingCard
+                  key={plan.id}
+                  title={plan.title}
+                  price={plan.price}
+                  featured={plan.featured}
+                  icon={
+                    <svg id={\`icon-\${plan.id}\`} width={16} height={16} viewBox="0 0 24 24">
+                      <path d="M4 12h16" />
+                    </svg>
+                  }
+                  footer={plan.featured ? <button id={\`foot-\${plan.id}\`}>Choose</button> : null}
+                >
+                  <p id={\`body-\${plan.id}\`}>Plan body</p>
+                </PricingCard>
+              ))}
+            </div>
+            <BigProps {...many} />
+          </div>
+        );
+      }
+      `,
+    );
+
+    const { page } = await readPageAsync(entry, { viewport: { width: 390, height: 844 }, siteRoot: dir });
+    const collect = (n: any, out: any[] = []): any[] => {
+      if (n && typeof n === "object" && n.tag) {
+        out.push(n);
+        for (const c of n.children ?? []) collect(c, out);
+      }
+      return out;
+    };
+    const all = collect(page.root);
+
+    // 1. Array pipeline `.filter().slice().reverse().map()` extracts `PLANS` into `repeat`
+    //    and stamps `itemOf` (`PLANS:0`, `PLANS:1`) on each mapped card.
+    const list = all.find((n) => n.attrs?.id === "plan-list");
+    expect(list.component?.repeat).toBe("PLANS");
+
+    const cards = all.filter((n) => n.component?.name === "PricingCard");
+    expect(cards).toHaveLength(2);
+    expect(cards[0].component.chain).toEqual(["PricingCard", "GlassCard"]);
+    expect(cards[0].name).toBe("PricingCard");
+    expect(cards[0].component.props).toEqual({ title: "Pro", price: "$29", featured: true });
+    expect(cards[0].component.callbacks).toEqual(["onSelect"]);
+    expect(cards[0].component.itemOf).toBe("PLANS:0");
+    expect(cards[0].component.sourceModule).toBe("components/PricingCard.tsx");
+    expect(cards[1].component.props).toEqual({ title: "Starter", price: "$0", featured: false });
+    expect(cards[1].component.itemOf).toBe("PLANS:1");
+
+    // 2. Slot provenance (`icon`, `footer`, `children`) stamped cleanly AND stripped from SVG XML.
+    const iconB = all.find((n) => n.attrs?.id === "icon-b");
+    expect(iconB.component?.slot).toBe("icon");
+    expect(iconB.svg).not.toContain("data-h2f-");
+    const footB = all.find((n) => n.attrs?.id === "foot-b");
+    expect(footB.component?.slot).toBe("footer");
+    const bodyB = all.find((n) => n.attrs?.id === "body-b");
+    expect(bodyB.component?.slot).toBe("children");
+
+    // 3. Bumped `data-h2f-props` cap preserves >= 16 scalar props (up to 20 / 1024 bytes).
+    const big = all.find((n) => n.attrs?.id === "bigprops");
+    expect(Object.keys(big.component?.props ?? {}).length).toBe(16);
+    expect(big.component?.props?.p15).toBe("v15");
   });
 });

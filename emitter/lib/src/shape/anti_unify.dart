@@ -398,6 +398,9 @@ class _CrossCandidate {
     required this.paletteKeys,
     required this.hintName,
     required this.doc,
+    this.componentName,
+    this.sourceNodes = const [],
+    this.declaredCallbacks = const {},
   });
 
   final Emitter emitter;
@@ -412,6 +415,9 @@ class _CrossCandidate {
   final List<String> paletteKeys;
   final String hintName;
   final String? doc;
+  final String? componentName;
+  final List<Node> sourceNodes;
+  final Set<String> declaredCallbacks;
 }
 
 /// A cross-screen component promoted to `components.dart` at the AST level.
@@ -604,7 +610,7 @@ class CrossScreenFactorer {
         final (locals, ret) = readSizeOnceBlock(hoistedLocals, renderedBody, reserved: reserved);
         final ctorParams = [
           'super.key',
-          for (final (pName, _) in comp.params) 'required this.$pName',
+          for (final (pName, pType) in comp.params) pType.endsWith('?') ? 'this.$pName' : 'required this.$pName',
         ].join(', ');
         final doc = comp.doc;
         final decl = [
@@ -807,6 +813,22 @@ class CrossScreenFactorer {
       }
       if (candidates.isEmpty) break;
 
+      final touchedRefs = Set<Ref>.identity();
+      final touchedDefs = Set<_Def>.identity();
+      final mutatedEmitters = <Emitter>{};
+      var promotedInRound = 0;
+
+      // Pre-grouping pass by explicit `component.name`: unifies structurally
+      // compatible cross-screen JSX component variants (e.g. `featured: true`
+      // on Screen A vs `featured: false` on Screen B, or differing JSX slots).
+      promotedInRound += _tryPromoteByComponentName(
+        candidates,
+        callCountsByDef,
+        touchedRefs,
+        touchedDefs,
+        mutatedEmitters,
+      );
+
       final groups = <String, List<_CrossCandidate>>{};
       for (final c in candidates) {
         final meta = [for (final l in c.leaves) '${l.type}:${l.role}'].join(',');
@@ -825,16 +847,10 @@ class CrossScreenFactorer {
         }
         tasks.add((minDepth, k, g));
       }
-      if (tasks.isEmpty) break;
       tasks.sort((a, b) {
         final c = a.$1.compareTo(b.$1);
         return c != 0 ? c : a.$2.compareTo(b.$2);
       });
-
-      final touchedRefs = Set<Ref>.identity();
-      final touchedDefs = Set<_Def>.identity();
-      final mutatedEmitters = <Emitter>{};
-      var promotedInRound = 0;
 
       for (final (_, _, rawGroup) in tasks) {
         final filtered = _filterNonOverlapping(rawGroup, touchedRefs, touchedDefs);
@@ -949,13 +965,48 @@ class CrossScreenFactorer {
     // 1. Stateless, ownerless screen-local `_Def`s.
     for (final d in e._defs) {
       if (d.isStateful || d.owners.isNotEmpty) continue;
-      if (d.subst.values.any((v) => v is! Param || v.name.contains('.'))) continue;
-      if (!e.options.factorInteractiveComponents && d.sources.any((n) => n.controlTags.isNotEmpty)) continue;
+      if (d.subst.values.any(
+        (v) =>
+            !(v is Param && !v.name.contains('.')) &&
+            !(v is Then && v.suffix == '!' && v.target is Param && !(v.target as Param).name.contains('.')),
+      )) {
+        continue;
+      }
+      if (!e.options.factorInteractiveComponents &&
+          d.sources.any((n) => n.controlTags.isNotEmpty && !_isCallbackOnlyJsxNode(n))) {
+        continue;
+      }
       if (_hasParentDataRoot(d.body)) continue;
       final uiCount = _uiWidgetCount(d.body);
       if (uiCount < 3) continue;
       if (e._expanded(d.body, expanded) > 12000) continue;
-      if (!_isCrossScreenSafe(e, d.body, enclosingDef: d, svgMap: svgMap, forbiddenOuterBinders: const {})) continue;
+      final compNames = {
+        for (final n in d.sources)
+          if (n.component?.name?.trim() case final cn? when cn.isNotEmpty) cn,
+      };
+      final compName = d.sources.isNotEmpty && compNames.length == 1 && d.sources.every((n) => n.component?.name?.trim() == compNames.single)
+          ? compNames.single
+          : null;
+      final declaredCbs = <String>{};
+      if (d.sources.isNotEmpty && d.sources.every((n) => n.component?.callbacks.isNotEmpty ?? false)) {
+        declaredCbs.addAll(d.sources.first.component!.callbacks);
+        for (final n in d.sources.skip(1)) {
+          declaredCbs.retainAll(n.component!.callbacks);
+        }
+      }
+      final allSourceCbs = <String>{
+        for (final n in d.sources) ...?n.component?.callbacks,
+      };
+      if (!_isCrossScreenSafe(
+        e,
+        d.body,
+        enclosingDef: d,
+        svgMap: svgMap,
+        forbiddenOuterBinders: const {},
+        allowedCallbacks: allSourceCbs,
+      )) {
+        continue;
+      }
       final sig = StringBuffer();
       final leaves = <_CrossLeaf>[];
       final comments = <(X, String)>[];
@@ -972,6 +1023,7 @@ class CrossScreenFactorer {
         visitedSubst: visitedSubst,
         comments: comments,
         paletteKeys: paletteKeys,
+        allowedCallbacks: allSourceCbs,
       );
       if (!ok || visitedSubst.length != d.subst.length) continue;
       final rawName = d.name.replaceFirst(RegExp(r'^_+'), '').replaceFirst(RegExp(r'\d+$'), '');
@@ -990,11 +1042,15 @@ class CrossScreenFactorer {
           paletteKeys: paletteKeys,
           hintName: hint,
           doc: d.doc,
+          componentName: compName,
+          sourceNodes: d.sources,
+          declaredCallbacks: declaredCbs,
         ),
       );
     }
 
-    // 2. Reachable unextracted substantial `Ref`s (`call == null`, `_uiWidgetCount >= 4`).
+    // 2. Reachable unextracted substantial `Ref`s (`call == null`, `_uiWidgetCount >= 4`
+    //    or `>= 3` when carrying explicit JSX `component.name` provenance).
     final seenRefs = Set<Ref>.identity();
     void scanRefs(X x, _Def? enclosingDef, Set<String> outerBinders) {
       switch (x) {
@@ -1006,20 +1062,29 @@ class CrossScreenFactorer {
           if (!seenRefs.add(r)) return;
           scanRefs(r.body, enclosingDef, outerBinders);
           if (!r.extractable || r.pinned || r.paintBoundary) return;
-          if (e._refNode[r]?.hasSlots == true) return;
-          if (!e.options.factorInteractiveComponents && (e._refNode[r]?.controlTags.isNotEmpty ?? false)) return;
+          final refNode = e._refNode[r];
+          if (refNode?.hasSlots == true) return;
+          if (!e.options.factorInteractiveComponents &&
+              (refNode?.controlTags.isNotEmpty ?? false) &&
+              !_isCallbackOnlyJsxNode(refNode!)) {
+            return;
+          }
           if (_hasParentDataRoot(r.body)) return;
           if (enclosingDef != null && (enclosingDef.isStateful || enclosingDef.owners.isNotEmpty)) return;
           if (enclosingDef != null && touches(r.body, enclosingDef.subst)) return;
+          final explicitComp = refNode?.component?.name?.trim();
+          final hasExplicitComp = explicitComp != null && explicitComp.isNotEmpty;
           final uiCount = _uiWidgetCount(r.body);
-          if (uiCount < 4) return;
+          if (uiCount < (hasExplicitComp ? 3 : 4)) return;
           if (e._expanded(r.body, expanded) > 12000) return;
+          final refCbs = <String>{...?refNode?.component?.callbacks};
           if (!_isCrossScreenSafe(
             e,
             r.body,
             enclosingDef: null,
             svgMap: svgMap,
             forbiddenOuterBinders: outerBinders,
+            allowedCallbacks: refCbs,
           )) {
             return;
           }
@@ -1038,10 +1103,10 @@ class CrossScreenFactorer {
             visitedSubst: null,
             comments: comments,
             paletteKeys: paletteKeys,
+            allowedCallbacks: refCbs,
           );
           if (!ok) return;
-          final explicitComp = e._refNode[r]?.component?.name;
-          final rawHint = (explicitComp != null && RegExp(r'^[A-Z][A-Za-z0-9_]*$').hasMatch(explicitComp))
+          final rawHint = (hasExplicitComp && RegExp(r'^[A-Z][A-Za-z0-9_]*$').hasMatch(explicitComp))
               ? explicitComp
               : r.hint.replaceFirst(RegExp(r'^_+'), '').replaceFirst(RegExp(r'\d+$'), '');
           final hint = rawHint.isNotEmpty && RegExp(r'^[A-Z]').hasMatch(rawHint) ? rawHint : 'Section';
@@ -1060,6 +1125,9 @@ class CrossScreenFactorer {
               paletteKeys: paletteKeys,
               hintName: hint,
               doc: layerDoc != null && layerDoc.isNotEmpty ? layerDoc : null,
+              componentName: hasExplicitComp ? explicitComp : null,
+              sourceNodes: [if (refNode != null) refNode],
+              declaredCallbacks: refCbs,
             ),
           );
         case Sel s:
@@ -1112,18 +1180,60 @@ class CrossScreenFactorer {
     }
   }
 
+  /// Whether [n] is a JSX component whose ONLY interactivity is pure
+  /// `VoidCallback?` props declared in `n.component.callbacks` (no form inputs,
+  /// links, ARIA toggle/tab controls, or stateful CSS controllers).
+  static bool _isCallbackOnlyJsxNode(Node n) {
+    final cbs = n.component?.callbacks;
+    if (cbs == null || cbs.isEmpty) return false;
+    final cbSet = <String>{
+      for (final cb in cbs) ...[
+        cb,
+        cb.startsWith('on') && cb.length > 2 ? cb : 'on${Emitter._cap(cb)}',
+      ],
+    };
+    const forbiddenTags = {'input', 'textarea', 'select', 'summary', 'details', 'dialog'};
+    const forbiddenRoles = {'link', 'tab', 'option', 'menuitem', 'switch', 'checkbox', 'radio'};
+    bool walk(Node cur) {
+      if (forbiddenTags.contains(cur.tag)) return false;
+      if (cur.tag == 'a' && cur.attrs.containsKey('href')) return false;
+      if (forbiddenRoles.contains(cur.attrs['role'])) return false;
+      if (cur.hostSlot?.actionId != null) return false;
+      if (cur.attrs.keys.any((k) => k.startsWith('on') || k == 'data-action')) return false;
+      if (cur.interactive) return false;
+      if (cur.callback != null) {
+        final norm = cur.callback!.startsWith('on') && cur.callback!.length > 2
+            ? cur.callback!
+            : 'on${Emitter._cap(cur.callback!)}';
+        if (!cbSet.contains(cur.callback!) && !cbSet.contains(norm)) return false;
+      } else if (cur.tag == 'button' || cur.attrs['role'] == 'button') {
+        return false;
+      }
+      for (final k in cur.elementKids) {
+        if (k.pseudo != null) continue;
+        if (!walk(k)) return false;
+      }
+      return true;
+    }
+
+    return walk(n);
+  }
+
   /// Strictly verifies that [root] has ZERO screen-local state, private
-  /// helpers, private `_Def` calls, private data tables, base64 images, `Tap`
-  /// callbacks, free outer loop/lambda variables, or conflicting CSS custom properties.
+  /// helpers, private `_Def` calls, private data tables, base64 images, free
+  /// outer loop/lambda variables, or conflicting CSS custom properties (while
+  /// permitting explicit component-scoped `VoidCallback?` taps in [allowedCallbacks]).
   bool _isCrossScreenSafe(
     Emitter e,
     X root, {
     required _Def? enclosingDef,
     required Map<String, String> svgMap,
     required Set<String> forbiddenOuterBinders,
+    Set<String> allowedCallbacks = const {},
   }) {
     final activeBinders = <String>{};
     final allowedSubst = enclosingDef?.subst;
+    final enclosingParamNames = enclosingDef == null ? const <String>{} : {for (final (pn, _) in enclosingDef.params) pn};
     final sv = sharedVars;
 
     bool checkCode(String code) {
@@ -1193,11 +1303,11 @@ class CrossScreenFactorer {
     bool walk(X x) {
       if (allowedSubst != null && allowedSubst.containsKey(x)) {
         final repl = allowedSubst[x];
-        return repl is Param;
+        return repl is Param || (repl is Then && repl.suffix == '!' && repl.target is Param);
       }
       switch (x) {
-        case Tap _:
-          return false;
+        case Tap t:
+          return t.explicit && t.type == 'VoidCallback?' && _tapAllowed(t, allowedCallbacks);
         case Param p:
           final rootBinder = p.name.split('.').first;
           return activeBinders.contains(rootBinder);
@@ -1255,7 +1365,12 @@ class CrossScreenFactorer {
         case Pick p:
           return p.runs.every((r) => walk(r.$2));
         case Cond c:
-          return checkCode(c.test) && walk(c.item);
+          final isEnclosingParamGuard =
+              enclosingParamNames.isNotEmpty &&
+              (enclosingParamNames.contains(c.test) ||
+                  (c.test.startsWith('!') && enclosingParamNames.contains(c.test.substring(1))) ||
+                  (c.test.endsWith(' != null') && enclosingParamNames.contains(c.test.substring(0, c.test.length - 8))));
+          return (isEnclosingParamGuard || checkCode(c.test)) && walk(c.item);
         case ForX f:
           if (f.data != null) {
             if (f.data is Lit && (f.data as Lit).code.startsWith('_')) return false;
@@ -1270,6 +1385,22 @@ class CrossScreenFactorer {
     }
 
     return walk(root);
+  }
+
+  static bool _tapAllowed(Tap t, Set<String> allowedCallbacks) {
+    if (allowedCallbacks.isEmpty) return false;
+    for (final cb in allowedCallbacks) {
+      final norm = cb.startsWith('on') && cb.length > 2 ? cb : 'on${Emitter._cap(cb)}';
+      if (cb == t.role || norm == t.role) return true;
+    }
+    return false;
+  }
+
+  static String? _defParamType(_Def def, String paramName) {
+    for (final (pn, pt) in def.params) {
+      if (pn == paramName) return pt;
+    }
+    return null;
   }
 
   /// Walks [root] into a strict cross-screen canonical structural signature
@@ -1287,6 +1418,7 @@ class CrossScreenFactorer {
     required Set<X>? visitedSubst,
     required List<(X, String)> comments,
     required List<String> paletteKeys,
+    Set<String> allowedCallbacks = const {},
   }) {
     final prevWalkLen = e._walkIn.length;
     var inDynamicStyle = false;
@@ -1299,6 +1431,10 @@ class CrossScreenFactorer {
       if (s is Param) {
         visitedSubst?.add(node);
         return s.name;
+      }
+      if (s is Then && s.suffix == '!' && s.target is Param) {
+        visitedSubst?.add(node);
+        return (s.target as Param).name;
       }
       return null;
     }
@@ -1326,6 +1462,13 @@ class CrossScreenFactorer {
     void walk(X x, String curCtx, {String? expectedCalleeType, String? expectedCalleeRole}) {
       if (!ok) return;
       final exParam = existingParamOf(x);
+      if (exParam != null && enclosingDef != null) {
+        final pType = _defParamType(enclosingDef, exParam);
+        if (pType == 'Widget' || pType == 'Widget?' || pType == 'VoidCallback?') {
+          addLeaf(x, 'PARAM:$exParam', pType!, enclosingDef.roles[exParam] ?? exParam, overrideParam: exParam);
+          return;
+        }
+      }
       switch (x) {
         case Lit l:
           final c = l.code;
@@ -1619,8 +1762,12 @@ class CrossScreenFactorer {
             sig.write(',');
           }
           sig.write(')');
-        case Tap _:
-          ok = false;
+        case Tap t:
+          if (t.explicit && t.type == 'VoidCallback?' && _tapAllowed(t, allowedCallbacks)) {
+            addLeaf(t, 'tap:${t.args}', t.type, t.role, overrideParam: exParam);
+          } else {
+            ok = false;
+          }
       }
     }
 
@@ -1714,16 +1861,29 @@ class CrossScreenFactorer {
 
     final first = group.first;
     final leafCount = first.leaves.length;
+    final compCallbackIndices = <int>{
+      for (var i = 0; i < leafCount; i++)
+        if (group.every((c) => c.leaves[i].type == 'VoidCallback?')) i,
+    };
+    final sharedDeclaredCbs = <String>{};
+    if (group.every((c) => c.declaredCallbacks.isNotEmpty)) {
+      sharedDeclaredCbs.addAll(group.first.declaredCallbacks);
+      for (final c in group.skip(1)) {
+        sharedDeclaredCbs.retainAll(c.declaredCallbacks);
+      }
+    }
     final differ = <int>[
       for (var i = 0; i < leafCount; i++)
-        if (group.any((c) => c.leaves[i].existingParam != null) ||
+        if (compCallbackIndices.contains(i) ||
+            group.any((c) => c.leaves[i].existingParam != null) ||
             group.any((c) => c.leaves[i].key != first.leaves[i].key))
           i,
     ];
 
-    String seriesOf(int i, List<_CrossCandidate> g) =>
-        '${g.first.leaves[i].type}::'
-        '${[for (final c in g) c.leaves[i].existingParam != null ? 'P:${c.leaves[i].existingParam}' : 'V:${c.leaves[i].key}'].join('|||')}';
+    String seriesOf(int i, List<_CrossCandidate> g) => compCallbackIndices.contains(i)
+        ? 'cb::$i::${[for (final c in g) c.leaves[i].existingParam != null ? 'P:${c.leaves[i].existingParam}' : 'T:${c.leaves[i].role}'].join('|||')}'
+        : '${g.first.leaves[i].type}::'
+              '${[for (final c in g) c.leaves[i].existingParam != null ? 'P:${c.leaves[i].existingParam}' : 'V:${c.leaves[i].key}'].join('|||')}';
 
     final distinctSeries = {for (final i in differ) seriesOf(i, group)};
 
@@ -1772,15 +1932,20 @@ class CrossScreenFactorer {
     for (final c in group) {
       totalCallSites += c.def != null ? (callCountsByDef[c.emitter]?[c.def!.name] ?? 1) : 1;
     }
-    if (first.uiWidgets < 4 && !(first.uiWidgets >= 3 && totalCallSites >= 3)) return false;
-    if ((totalCallSites - 1) * first.uiWidgets < 4) return false;
+    final explicitCompGroup = first.componentName != null && group.every((c) => c.componentName == first.componentName);
+    if (!explicitCompGroup) {
+      if (first.uiWidgets < 4 && !(first.uiWidgets >= 3 && totalCallSites >= 3)) return false;
+      if ((totalCallSites - 1) * first.uiWidgets < 4) return false;
+    } else if (first.uiWidgets < 3) {
+      return false;
+    }
 
     // Verify every differing leaf is reachable on `first.body`.
     for (final i in differ) {
       if (!touches(first.body, {first.leaves[i].x: const Param('_')})) return false;
     }
 
-    // Verify every `_Def` call site supplies all of its declared params.
+    // Verify every `_Def` call site supplies all of its required params.
     for (final c in group) {
       if (c.def case final d?) {
         if (!_allCallsHaveParams(c.emitter, d)) return false;
@@ -1792,11 +1957,13 @@ class CrossScreenFactorer {
     final paramNamesByIdx = <int, String>{};
     final bySeries = <String, String>{};
     final usedParams = <String>{..._lexicalBinders(first.body)};
+    final jsxPropNames = _matchCrossJsxPropNames(group, differ, seriesOf);
     final roleSeries = <String, Set<String>>{};
     for (final i in differ) {
       roleSeries.putIfAbsent(first.leaves[i].role, () => {}).add(seriesOf(i, group));
     }
     final paramOrder = <(String, String, int)>[]; // (paramName, type, representativeLeafIdx)
+    final claimedCbs = <String>{};
 
     for (final i in differ) {
       final ser = seriesOf(i, group);
@@ -1805,57 +1972,107 @@ class CrossScreenFactorer {
         continue;
       }
       final role = first.leaves[i].role;
+      final leafType = first.leaves[i].type;
+      final isWidgetSlot = leafType == 'Widget' || leafType == 'Widget?';
       String? chosen;
-      // Prefer a clean existing `_Def` parameter name when all `_Def` members agree.
+      // 1. Prefer a clean existing `_Def` parameter name when all `_Def` members agree.
       final exNames = {
         for (final c in group)
           if (c.leaves[i].existingParam case final ep?) ep,
       };
       if (exNames.length == 1) {
         final ep = exNames.single;
-        if (_isCleanParamName(ep, usedParams, first.emitter.tokens)) {
+        if (_isCleanParamName(ep, usedParams, first.emitter.tokens, isWidgetSlot: isWidgetSlot)) {
           chosen = ep;
         }
       }
-      if (chosen == null && (roleSeries[role]!.length > 1 || !_isCleanParamName(role, usedParams, first.emitter.tokens))) {
+      // 2. For component-scoped callbacks, prefer the shared declared callback prop name.
+      if (chosen == null && compCallbackIndices.contains(i)) {
+        final tapRoles = {
+          for (final c in group)
+            if (c.leaves[i].x is Tap) (c.leaves[i].x as Tap).role,
+        };
+        if (tapRoles.length == 1 && _isCleanParamName(tapRoles.single, usedParams, first.emitter.tokens)) {
+          chosen = tapRoles.single;
+          claimedCbs.add(chosen);
+        } else {
+          final avail = sharedDeclaredCbs.where((cb) => !claimedCbs.contains(cb)).toList()..sort();
+          for (final cb in avail) {
+            final norm = cb.startsWith('on') && cb.length > 2 ? cb : 'on${Emitter._cap(cb)}';
+            if (_isCleanParamName(norm, usedParams, first.emitter.tokens)) {
+              chosen = norm;
+              claimedCbs.add(cb);
+              break;
+            }
+          }
+        }
+      }
+      // 3. Authored JSX prop-value match (`<MetricBanner eyebrow="..." value="..." delta="..." />`).
+      if (chosen == null) {
+        if (jsxPropNames[ser] case final matchedProp?) {
+          if (_isCleanParamName(matchedProp, usedParams, first.emitter.tokens, isWidgetSlot: isWidgetSlot, isJsxExplicit: true)) {
+            chosen = matchedProp;
+          }
+        }
+      }
+      // 4. Widget slot name (`icon`, `footer`, `child`).
+      if (chosen == null && isWidgetSlot && _isCleanParamName(role, usedParams, first.emitter.tokens, isWidgetSlot: true)) {
+        chosen = role;
+      }
+      // 5. Contextual heuristic naming (`priceText`, `badgeColor`).
+      if (chosen == null &&
+          (roleSeries[role]!.length > 1 ||
+              !_isCleanParamName(role, usedParams, first.emitter.tokens, isWidgetSlot: isWidgetSlot))) {
         final leafUses = [for (final c in group) c.leaves[i].toEmitterLeaf()];
         for (final cand in first.emitter._paramNames(leafUses, role)) {
-          if (cand.length <= 28 && _isCleanParamName(cand, usedParams, first.emitter.tokens)) {
+          if (cand.length <= 28 &&
+              _isCleanParamName(cand, usedParams, first.emitter.tokens, isWidgetSlot: isWidgetSlot)) {
             chosen = cand;
             break;
           }
         }
       }
       var name = chosen ?? role;
-      if (!_isCleanParamName(name, usedParams, first.emitter.tokens)) {
+      if (!_isCleanParamName(name, usedParams, first.emitter.tokens, isWidgetSlot: isWidgetSlot)) {
         final base = name.replaceFirst(RegExp(r'\d+$'), '');
         if (RegExp(r'^[a-z][A-Za-z0-9_]*$').hasMatch(base)) {
           for (var s = 1; s <= 52; s++) {
             final cand = '$base${Emitter._alphaSuffix(s)}';
-            if (_isCleanParamName(cand, usedParams, first.emitter.tokens)) {
+            if (_isCleanParamName(cand, usedParams, first.emitter.tokens, isWidgetSlot: isWidgetSlot)) {
               name = cand;
               break;
             }
           }
         }
       }
-      if (!_isCleanParamName(name, usedParams, first.emitter.tokens)) return false;
+      if (!_isCleanParamName(name, usedParams, first.emitter.tokens, isWidgetSlot: isWidgetSlot)) return false;
       usedParams.add(name);
       paramNamesByIdx[i] = name;
       bySeries[ser] = name;
-      paramOrder.add((name, first.leaves[i].type, i));
+      paramOrder.add((name, leafType, i));
     }
 
     if (paramOrder.length > _maxExtractedParams) return false;
 
-    // Build proposed substitution on `first.body` and normalize any
-    // `paletteColorCall` whose arms vary or whose CSS var key is not identical
-    // across every screen in `group` into an explicit `darkScheme` conditional.
+    // Build proposed substitution on `first.body` (preserving `Param!` when an
+    // optional slot was wrapped in `Cond('<slot> != null', ...)`) and normalize
+    // any `paletteColorCall`.
     final subst = Map<X, X>.identity();
+    var bodyWithConds = first.body;
     for (final i in differ) {
-      subst[first.leaves[i].x] = Param(paramNamesByIdx[i]!);
+      final newName = paramNamesByIdx[i]!;
+      final prevSub = first.def?.subst[first.leaves[i].x];
+      if (prevSub is Then && prevSub.suffix == '!' && prevSub.target is Param) {
+        final oldName = (prevSub.target as Param).name;
+        if (oldName != newName) {
+          bodyWithConds = _WidgetExtract._rewriteCondNullName(bodyWithConds, oldName, newName);
+        }
+        subst[first.leaves[i].x] = Then(Param(newName), '!');
+      } else {
+        subst[first.leaves[i].x] = Param(newName);
+      }
     }
-    final templateBody = _normalizePaletteCalls(first.body, subst, group);
+    final templateBody = _normalizePaletteCalls(bodyWithConds, subst, group);
 
     // EXPANSION ORACLE: verify bit-for-bit AST equivalence AND final lexical
     // bindings (catching loop/closure shadowing and shared-palette overrides)
@@ -1942,7 +2159,14 @@ class CrossScreenFactorer {
       }
       mutatedEmitters.add(c.emitter);
       if (c.ref case final r?) {
-        r.call = Call(pubName, named: {for (final (pName, _, idx) in paramOrder) pName: c.leaves[idx].x});
+        final callNamed = <String, X>{};
+        for (final (pName, pType, idx) in paramOrder) {
+          final argX = c.leaves[idx].x;
+          if (pType == 'Widget?' && argX is Lit && argX.code == 'null') continue;
+          if (pType == 'VoidCallback?' && argX is Tap && argX.role == pName) continue;
+          callNamed[pName] = argX;
+        }
+        r.call = Call(pubName, named: callNamed);
         touchedRefs.add(r);
         _collectInnerRefs(r.body, touchedRefs.add);
       } else if (c.def case final d?) {
@@ -1955,13 +2179,999 @@ class CrossScreenFactorer {
     return true;
   }
 
-  static bool _isCleanParamName(String name, Set<String> used, Tokens tokens) =>
-      name.isNotEmpty &&
-      RegExp(r'^[a-z][A-Za-z0-9_]*$').hasMatch(name) &&
-      !RegExp(r'\d+$').hasMatch(name) &&
-      !used.contains(name) &&
-      !Emitter._reservedParams.contains(name) &&
-      !tokens.isTaken(name);
+  static bool _isCleanParamName(
+    String name,
+    Set<String> used,
+    Tokens tokens, {
+    bool isWidgetSlot = false,
+    bool isJsxExplicit = false,
+  }) {
+    if (name.isEmpty ||
+        !RegExp(r'^[a-z][A-Za-z0-9_]*$').hasMatch(name) ||
+        RegExp(r'\d+$').hasMatch(name) ||
+        used.contains(name)) {
+      return false;
+    }
+    final allowPlaceholderCb =
+        (isWidgetSlot || isJsxExplicit) &&
+        _WidgetExtract._unreferencedPlaceholderCallbacks.contains(name) &&
+        !tokens.colorRoles.containsValue(name);
+    if (!allowPlaceholderCb && tokens.isTaken(name)) return false;
+    return (isWidgetSlot && name == 'child') || !Emitter._reservedParams.contains(name);
+  }
+
+  /// Matches differing cross-screen leaf series against authored JSX
+  /// `component.props` values across [group]'s source nodes.
+  static Map<String, String> _matchCrossJsxPropNames(
+    List<_CrossCandidate> group,
+    List<int> differ,
+    String Function(int, List<_CrossCandidate>) seriesOf,
+  ) {
+    if (group.any((c) => c.sourceNodes.isEmpty || c.sourceNodes.any((n) => n.component == null))) {
+      return const {};
+    }
+    final allPropKeys = <String>{
+      for (final c in group)
+        for (final n in c.sourceNodes) ...n.component!.props.keys,
+    }.toList()
+      ..sort();
+    if (allPropKeys.isEmpty) return const {};
+
+    final first = group.first;
+    final seriesRep = <String, int>{};
+    for (final i in differ) {
+      final t = first.leaves[i].type;
+      if (t == 'Widget' || t == 'Widget?' || t == 'VoidCallback?') continue;
+      if (group.any((c) => c.leaves[i].existingParam != null)) continue;
+      seriesRep.putIfAbsent(seriesOf(i, group), () => i);
+    }
+    if (seriesRep.isEmpty) return const {};
+
+    final matchesByProp = <String, Set<String>>{};
+    final matchesBySeries = <String, List<String>>{};
+    for (final pk in allPropKeys) {
+      final clean = Emitter._words(pk);
+      if (clean == null || clean.isEmpty || RegExp(r'\d+$').hasMatch(clean)) continue;
+      final propValsPerCand = <List<Object?>>[
+        for (final c in group) [for (final n in c.sourceNodes) n.component!.props[pk]],
+      ];
+      final flatProps = [for (final list in propValsPerCand) ...list];
+      final hasBoolTrue = flatProps.any((v) => v == true) && flatProps.every((v) => v == null || v is bool);
+      for (final MapEntry(key: ser, value: idx) in seriesRep.entries) {
+        final leafType = first.leaves[idx].type;
+        final leafRole = first.leaves[idx].role;
+        var allMatch = true;
+        for (var j = 0; j < group.length; j++) {
+          final scalar = _WidgetExtract._leafScalarValue(group[j].leaves[idx].x, leafType);
+          final cProps = propValsPerCand[j];
+          if (cProps.isEmpty ||
+              !cProps.every(
+                (pv) => _WidgetExtract._propMatchesLeafScalar(
+                  pv,
+                  scalar,
+                  leafType,
+                  leafRole,
+                  allowOmittedBool: hasBoolTrue && leafType == 'bool',
+                ),
+              )) {
+            allMatch = false;
+            break;
+          }
+        }
+        if (allMatch) {
+          (matchesByProp[pk] ??= {}).add(ser);
+          (matchesBySeries[ser] ??= []).add(pk);
+        }
+      }
+    }
+
+    final result = <String, String>{};
+    final claimedProps = <String>{};
+    for (final MapEntry(key: ser, value: pks) in matchesBySeries.entries) {
+      final unique = [
+        for (final pk in pks)
+          if (matchesByProp[pk]!.length == 1) pk,
+      ];
+      if (unique.isEmpty) continue;
+      unique.sort((a, b) {
+        final lc = a.length.compareTo(b.length);
+        return lc != 0 ? lc : a.compareTo(b);
+      });
+      final clean = Emitter._words(unique.first);
+      if (clean != null && clean.isNotEmpty) {
+        result[ser] = clean;
+        claimedProps.add(unique.first);
+      }
+    }
+    // Pass 2: constant-affix match for remaining unmatched String series/props.
+    final affixByProp = <String, Set<String>>{};
+    final affixBySeries = <String, List<String>>{};
+    for (final pk in allPropKeys) {
+      if (claimedProps.contains(pk)) continue;
+      final clean = Emitter._words(pk);
+      if (clean == null || clean.isEmpty || RegExp(r'\d+$').hasMatch(clean)) continue;
+      final propVals = <Object?>[];
+      var uniformPerCand = true;
+      for (final c in group) {
+        final vals = {for (final n in c.sourceNodes) n.component!.props[pk]};
+        if (vals.length != 1) {
+          uniformPerCand = false;
+          break;
+        }
+        propVals.add(vals.single);
+      }
+      if (!uniformPerCand) continue;
+      for (final MapEntry(key: ser, value: idx) in seriesRep.entries) {
+        if (result.containsKey(ser) || first.leaves[idx].type != 'String') continue;
+        final leafVals = [
+          for (var j = 0; j < group.length; j++)
+            _WidgetExtract._leafScalarValue(group[j].leaves[idx].x, 'String') as String?,
+        ];
+        if (_WidgetExtract._propAffixMatchesStringSeries(propVals, leafVals)) {
+          (affixByProp[pk] ??= {}).add(ser);
+          (affixBySeries[ser] ??= []).add(pk);
+        }
+      }
+    }
+    for (final MapEntry(key: ser, value: pks) in affixBySeries.entries) {
+      final unique = [
+        for (final pk in pks)
+          if (affixByProp[pk]!.length == 1) pk,
+      ];
+      if (unique.isEmpty) continue;
+      unique.sort((a, b) {
+        final lc = a.length.compareTo(b.length);
+        return lc != 0 ? lc : a.compareTo(b);
+      });
+      final clean = Emitter._words(unique.first);
+      if (clean != null && clean.isNotEmpty) result[ser] = clean;
+    }
+    return result;
+  }
+
+  /// Cross-screen pre-grouping pass by explicit `component.name`: unifies
+  /// structurally compatible variants of the same named JSX component across
+  /// `>= 2` screens (e.g. `<PricingCard featured={true} />` on Screen A and
+  /// `<PricingCard featured={false} />` on Screen B) into one promoted public
+  /// widget in `components.dart`, strictly verified by `_crossOracleKey`.
+  int _tryPromoteByComponentName(
+    List<_CrossCandidate> candidates,
+    Map<Emitter, Map<String, int>> callCountsByDef,
+    Set<Ref> touchedRefs,
+    Set<_Def> touchedDefs,
+    Set<Emitter> mutatedEmitters,
+  ) {
+    final byComp = <String, List<_CrossCandidate>>{};
+    for (final c in candidates) {
+      final cn = c.componentName;
+      if (cn == null || cn.isEmpty) continue;
+      byComp.putIfAbsent(cn, () => []).add(c);
+    }
+    if (byComp.isEmpty) return 0;
+
+    var promoted = 0;
+    final compNames = byComp.keys.toList()..sort();
+    for (final cn in compNames) {
+      final filtered = _filterNonOverlapping(byComp[cn]!, touchedRefs, touchedDefs);
+      final screens = {for (final c in filtered) c.emitter.page.id};
+      if (screens.length < 2) continue;
+
+      // Group by structural signature; skip if all instances already share one
+      // exact signature (the standard exact-sig pass handles those directly).
+      final bySig = <String, List<_CrossCandidate>>{};
+      for (final c in filtered) {
+        final meta = [for (final l in c.leaves) '${l.type}:${l.role}'].join(',');
+        bySig.putIfAbsent('${c.sig}\n$meta', () => []).add(c);
+      }
+      if (bySig.length != 2) continue;
+
+      final [shapeA, shapeB] = bySig.values.toList();
+      // Verify every `_Def` member supplies all required params at call sites.
+      if (filtered.any((c) => c.def != null && !_allCallsHaveParams(c.emitter, c.def!))) {
+        continue;
+      }
+      if (_tryUnifyNamedComponentPair(
+        cn,
+        shapeA,
+        shapeB,
+        touchedRefs,
+        touchedDefs,
+        mutatedEmitters,
+      )) {
+        promoted++;
+      }
+    }
+    return promoted;
+  }
+
+  /// Unifies two distinct structural shapes [shapeA] and [shapeB] of the same
+  /// explicit JSX component [compName] across screens using a distinguishing
+  /// boolean JSX prop (e.g. `featured`) and optional `Cond`/`Sel` alignment,
+  /// committing ONLY after exact `_crossOracleKey` verification on every screen.
+  bool _tryUnifyNamedComponentPair(
+    String compName,
+    List<_CrossCandidate> shapeA,
+    List<_CrossCandidate> shapeB,
+    Set<Ref> touchedRefs,
+    Set<_Def> touchedDefs,
+    Set<Emitter> mutatedEmitters,
+  ) {
+    final all = [...shapeA, ...shapeB];
+    final screens = {for (final c in all) c.emitter.page.id};
+    if (screens.length < 2) return false;
+
+    // Detect distinguishing boolean JSX prop from `component.props`.
+    String? flagName;
+    var aOn = true;
+    final propKeys = <String>{
+      for (final c in all)
+        for (final n in c.sourceNodes) ...?n.component?.props.keys,
+    }.toList()
+      ..sort();
+    for (final pk in propKeys) {
+      final rawA = [for (final c in shapeA) for (final n in c.sourceNodes) n.component?.props[pk]];
+      final rawB = [for (final c in shapeB) for (final n in c.sourceNodes) n.component?.props[pk]];
+      if (rawA.isEmpty || rawB.isEmpty) continue;
+      if (rawA.any((v) => v != null && v is! bool) || rawB.any((v) => v != null && v is! bool)) continue;
+      if (!rawA.any((v) => v == true) && !rawB.any((v) => v == true)) continue;
+      final va = {for (final v in rawA) v == true};
+      final vb = {for (final v in rawB) v == true};
+      if (va.length == 1 && vb.length == 1 && va.single != vb.single) {
+        final clean = Emitter._words(pk);
+        if (clean != null && _isCleanParamName(clean, const {}, shapeA.first.emitter.tokens)) {
+          flagName = clean;
+          aOn = va.single;
+          break;
+        }
+      }
+    }
+    if (flagName == null) return false;
+
+    final onGroup = aOn ? shapeA : shapeB;
+    final offGroup = aOn ? shapeB : shapeA;
+    final repOn = onGroup.first;
+    final repOff = offGroup.first;
+    final ownerEmitter = repOn.emitter;
+    final ownerSvgMap = _svgByLocal[ownerEmitter]!;
+    final offSvgMap = _svgByLocal[repOff.emitter]!;
+
+    // Translate any screen-local `_svgN` from `repOff` into `ownerEmitter`'s SVG table
+    // so both arms of `Sel` / `Cond` resolve identically under `ownerEmitter`.
+    X importOffSvgs(X root) {
+      if (identical(repOff.emitter, ownerEmitter) || offSvgMap.isEmpty) return root;
+      X walk(X x) {
+        switch (x) {
+          case Lit l:
+            final raw = offSvgMap[l.code];
+            if (raw != null) {
+              final id = ownerEmitter._svgs.putIfAbsent(raw, () => '_svg${ownerEmitter._svgs.length}');
+              ownerSvgMap[id] = raw;
+              return Lit(id, k: l.k);
+            }
+            return l;
+          case Ref r:
+            if (r.call != null) return r;
+            final nb = walk(r.body);
+            return identical(nb, r.body)
+                ? r
+                : Ref(
+                    nb,
+                    hint: r.hint,
+                    forced: r.forced,
+                    name: r.name,
+                    id: r.id,
+                    extractable: r.extractable,
+                    pinned: r.pinned,
+                    paintBoundary: r.paintBoundary,
+                  );
+          default:
+            return x.mapChildren(walk);
+        }
+      }
+
+      return walk(root);
+    }
+
+    final expandedMemo = Expando<int>();
+    final sizeOn = ownerEmitter._expanded(repOn.body, expandedMemo);
+    final sizeOff = repOff.emitter._expanded(repOff.body, expandedMemo);
+    if (sizeOn + sizeOff > 12000) return false;
+
+    final importedOffBody = importOffSvgs(repOff.body);
+    final shapeCache = <(X, String), String>{};
+    String crossShapeOf(Emitter em, X x, String ctx, Map<String, String> svgM, Set<String> cbs) {
+      return shapeCache[(x, ctx)] ??= () {
+        final sb = StringBuffer();
+        final ok = _crossWalk(
+          em,
+          x,
+          sb,
+          <_CrossLeaf>[],
+          ctx,
+          svgMap: svgM,
+          enclosingDef: null,
+          visitedSubst: null,
+          comments: <(X, String)>[],
+          paletteKeys: <String>[],
+          allowedCallbacks: cbs,
+        );
+        return ok ? sb.toString() : '#ERR#${identityHashCode(x)}';
+      }();
+    }
+
+    var diffCost = 0;
+    final flagLeafMarkers = <Lit>[];
+    var usedCondFlag = false;
+
+    X unite(X onX, X offX, String ctx) {
+      if (identical(onX, offX)) return onX;
+      final onS = crossShapeOf(ownerEmitter, onX, ctx, ownerSvgMap, repOn.declaredCallbacks);
+      final offS = crossShapeOf(repOff.emitter, offX, ctx, ownerSvgMap, repOff.declaredCallbacks);
+      if (onS == offS && !onS.startsWith('#ERR#')) {
+        // When both sides have identical structural shape, if they are invariant
+        // style/color leaves that differ solely between `onGroup` and `offGroup`
+        // (and aren't matched by a dedicated scalar prop), keep them as `onX`
+        // and let leaf differencing / `Sel` handle it cleanly.
+        return onX;
+      }
+
+      X apart() {
+        diffCost += ownerEmitter._expanded(onX, expandedMemo) + repOff.emitter._expanded(offX, expandedMemo);
+        final flagLit = Lit('true');
+        flagLeafMarkers.add(flagLit);
+        return Sel(flagName!, flagLit, onX, offX);
+      }
+
+      // Unwrap Ref / Named / decorative Tok transparently so matching widgets align.
+      final a = onX is Ref && onX.call == null
+          ? onX.body
+          : (onX is Tok && (onX.kind == 'd' || onX.kind == 'p') ? onX.value : onX);
+      final b = offX is Ref && offX.call == null
+          ? offX.body
+          : (offX is Tok && (offX.kind == 'd' || offX.kind == 'p') ? offX.value : offX);
+      if (!identical(a, onX) || !identical(b, offX)) {
+        return unite(a, b, ctx);
+      }
+
+      switch ((a, b)) {
+        case (Named na, Named nb):
+          return na.name == nb.name ? Named(na.name, unite(na.inner, nb.inner, ctx)) : unite(na.inner, nb.inner, ctx);
+        case (Sel _, _) || (_, Sel _):
+          return apart();
+        case (Call ca, Call cb)
+            when ca.name == cb.name &&
+                ca.name != paletteColorCall &&
+                ca.pos.length == cb.pos.length &&
+                ca.ctorConst == cb.ctorConst:
+          final nextNamed = <String, X>{};
+          for (final k in {...ca.named.keys, ...cb.named.keys}) {
+            final defVal = argDefaults[ca.name]?[k];
+            final va = ca.named[k] ?? (defVal == null ? null : Lit(defVal));
+            final vb = cb.named[k] ?? (defVal == null ? null : Lit(defVal));
+            if (va == null || vb == null) return apart();
+            nextNamed[k] = unite(va, vb, '${ca.name}.$k');
+          }
+          final nextPos = [for (var i = 0; i < ca.pos.length; i++) unite(ca.pos[i], cb.pos[i], ca.name)];
+          return ca.rebuild(pos: nextPos, named: nextNamed);
+        case (ListX la, ListX lb) when la.items.length == lb.items.length:
+          final merged = [for (var i = 0; i < la.items.length; i++) unite(la.items[i], lb.items[i], ctx)];
+          if (merged.any((m) => m is Sel && (m.on is Cond || m.off is Cond))) return apart();
+          return la.rebuild(merged);
+        case (ListX la, ListX lb) when la.items.length != lb.items.length:
+          final onLonger = la.items.length > lb.items.length;
+          final longer = onLonger ? la.items : lb.items;
+          final shorter = onLonger ? lb.items : la.items;
+          final diff = longer.length - shorter.length;
+          var prefix = 0;
+          while (prefix < shorter.length &&
+              crossShapeOf(ownerEmitter, longer[prefix], ctx, ownerSvgMap, repOn.declaredCallbacks) ==
+                  crossShapeOf(repOff.emitter, shorter[prefix], ctx, ownerSvgMap, repOff.declaredCallbacks)) {
+            prefix++;
+          }
+          var suffix = 0;
+          while (suffix < shorter.length - prefix &&
+              crossShapeOf(ownerEmitter, longer[longer.length - 1 - suffix], ctx, ownerSvgMap, repOn.declaredCallbacks) ==
+                  crossShapeOf(
+                    repOff.emitter,
+                    shorter[shorter.length - 1 - suffix],
+                    ctx,
+                    ownerSvgMap,
+                    repOff.declaredCallbacks,
+                  )) {
+            suffix++;
+          }
+          if (prefix + suffix == shorter.length && diff <= 3) {
+            final condTest = onLonger ? flagName! : '!$flagName';
+            final merged = <X>[];
+            for (var i = 0; i < prefix; i++) {
+              merged.add(unite(la.items[i], lb.items[i], ctx));
+            }
+            for (var i = 0; i < diff; i++) {
+              final extra = longer[prefix + i];
+              diffCost += ownerEmitter._expanded(extra, expandedMemo);
+              merged.add(Cond(condTest, extra));
+            }
+            for (var i = 0; i < suffix; i++) {
+              final ai = la.items.length - suffix + i;
+              final bi = lb.items.length - suffix + i;
+              merged.add(unite(la.items[ai], lb.items[bi], ctx));
+            }
+            usedCondFlag = true;
+            return la.rebuild(merged);
+          }
+          return apart();
+        case (Fn fa, Fn fb) when fa.params == fb.params:
+          return Fn(fa.params, unite(fa.body, fb.body, ctx));
+        case (Then ta, Then tb) when ta.suffix == tb.suffix:
+          return Then(unite(ta.target, tb.target, ctx), ta.suffix);
+        default:
+          // Neutral wrapper insertion (e.g. extra `DecoratedBox` / `Padding` on featured card).
+          for (final (x, y, xIsOn) in [(a, b, true), (b, a, false)]) {
+            if (x is! Call || (y is Call && y.name == x.name) || _hasParentDataRoot(y)) continue;
+            final n = Emitter._neutralWrappers[x.name];
+            if (n == null || x.pos.isNotEmpty || x.named.keys.any((k) => k != n.$1 && k != 'child')) continue;
+            final neutral = n.$2.endsWith('()') ? Call(n.$2.substring(0, n.$2.length - 2)) : Lit(n.$2);
+            final wrapped = Call(x.name, named: {n.$1: neutral, 'child': y}, ctorConst: x.ctorConst)..why = x.why;
+            return xIsOn ? unite(a, wrapped, ctx) : unite(wrapped, b, ctx);
+          }
+          return apart();
+      }
+    }
+
+    final unitedBody = unite(repOn.body, importedOffBody, '');
+    if (unitedBody is Sel || diffCost * 2 > sizeOn + sizeOff) return false;
+    if (flagLeafMarkers.isEmpty && !usedCondFlag) return false;
+
+    final allCbs = <String>{for (final c in all) ...c.declaredCallbacks};
+    // Verify united body is cross-screen safe (temporarily allowing `flagName` as a Cond guard).
+    final dummyDef = _Def(compName, [(flagName, 'bool')], unitedBody, const {}, const {});
+    if (!_isCrossScreenSafe(
+      ownerEmitter,
+      unitedBody,
+      enclosingDef: dummyDef,
+      svgMap: ownerSvgMap,
+      forbiddenOuterBinders: const {},
+      allowedCallbacks: allCbs,
+    )) {
+      return false;
+    }
+
+    // Collect leaves along the united template, tracking which leaves live in
+    // shared positions vs on-only (`Sel.on` / `Cond(flag)`) vs off-only (`Sel.off` / `Cond(!flag)`).
+    final templateSig = StringBuffer();
+    final templateLeaves = <_CrossLeaf>[];
+    final templateComments = <(X, String)>[];
+    final templatePalettes = <String>[];
+    if (!_crossWalk(
+      ownerEmitter,
+      unitedBody,
+      templateSig,
+      templateLeaves,
+      '',
+      svgMap: ownerSvgMap,
+      enclosingDef: null,
+      visitedSubst: null,
+      comments: templateComments,
+      paletteKeys: templatePalettes,
+      allowedCallbacks: allCbs,
+    )) {
+      return false;
+    }
+
+    // Map each candidate's original leaves onto the template leaves by walking
+    // `unitedBody` alongside each candidate's body (`onGroup` takes `on` arms,
+    // `offGroup` takes `off` arms).
+    final markerSet = Set<X>.identity()..addAll(flagLeafMarkers);
+    final candLeafVals = <int, List<X>>{for (var i = 0; i < templateLeaves.length; i++) i: <X>[]};
+    final leafIdxByX = Map<X, int>.identity();
+    for (var i = 0; i < templateLeaves.length; i++) {
+      leafIdxByX[templateLeaves[i].x] = i;
+    }
+
+    bool alignCandidate(_CrossCandidate cand, bool isOn) {
+      final assigned = <int, X>{};
+      bool match(X tpl, X actual) {
+        if (markerSet.contains(tpl)) {
+          final idx = leafIdxByX[tpl];
+          if (idx != null) assigned[idx] = Lit('$isOn');
+          return true;
+        }
+        if (leafIdxByX[tpl] case final idx?) {
+          // Verify actual matches expected leaf type/value structurally.
+          if (actual is Sel) return false;
+          final existingSub = cand.def?.subst[actual];
+          if (existingSub is Param) {
+            assigned[idx] = existingSub;
+          } else if (existingSub is Then && existingSub.suffix == '!' && existingSub.target is Param) {
+            assigned[idx] = existingSub.target;
+          } else {
+            assigned[idx] = actual;
+          }
+          return true;
+        }
+        if (tpl is Sel) {
+          final fIdx = leafIdxByX[tpl.flag];
+          if (fIdx != null) assigned[fIdx] = Lit('$isOn');
+          return match(isOn ? tpl.on : tpl.off, actual);
+        }
+        // Unwrap Ref / Named / decorative Tok symmetrically.
+        final a = actual is Ref && actual.call == null
+            ? actual.body
+            : (actual is Tok && (actual.kind == 'd' || actual.kind == 'p') ? actual.value : actual);
+        if (!identical(a, actual)) return match(tpl, a);
+        final t = tpl is Ref && tpl.call == null
+            ? tpl.body
+            : (tpl is Tok && (tpl.kind == 'd' || tpl.kind == 'p') ? tpl.value : tpl);
+        if (!identical(t, tpl)) return match(t, a);
+        if (t is Named) return match(t.inner, a is Named ? a.inner : a);
+        if (a is Named) return match(t, a.inner);
+
+        switch ((t, a)) {
+          case (Call ct, Call ca) when ct.name == ca.name && ct.pos.length == ca.pos.length:
+            for (var i = 0; i < ct.pos.length; i++) {
+              if (!match(ct.pos[i], ca.pos[i])) return false;
+            }
+            for (final k in ct.named.keys) {
+              final defVal = argDefaults[ct.name]?[k];
+              final va = ca.named[k] ?? (defVal == null ? null : Lit(defVal));
+              if (va == null) return false;
+              if (!match(ct.named[k]!, va)) return false;
+            }
+            return true;
+          case (Call ct, _) when Emitter._neutralWrappers.containsKey(ct.name) && ct.named.containsKey('child'):
+            // Neutral wrapper added around `actual` in `unite`: unwrap to `child`.
+            return match(ct.named['child']!, a);
+          case (ListX lt, ListX la):
+            final activeTpl = <X>[];
+            for (final it in lt.items) {
+              if (it is Cond && (it.test == flagName || it.test == '!$flagName')) {
+                final active = it.test == flagName ? isOn : !isOn;
+                if (active) activeTpl.add(it.item);
+              } else {
+                activeTpl.add(it);
+              }
+            }
+            if (activeTpl.length != la.items.length) return false;
+            for (var i = 0; i < activeTpl.length; i++) {
+              if (!match(activeTpl[i], la.items[i])) return false;
+            }
+            return true;
+          case (Fn ft, Fn fa) when ft.params == fa.params:
+            return match(ft.body, fa.body);
+          case (Then tt, Then ta) when tt.suffix == ta.suffix:
+            return match(tt.target, ta.target);
+          case (Lit lt, Lit la):
+            return lt.code == la.code;
+          default:
+            return _crossOracleKey(ownerEmitter, t, svgMap: ownerSvgMap, inSharedContext: false) ==
+                _crossOracleKey(cand.emitter, a, svgMap: _svgByLocal[cand.emitter]!, inSharedContext: false);
+        }
+      }
+
+      if (!match(unitedBody, cand.body)) return false;
+      for (var i = 0; i < templateLeaves.length; i++) {
+        // Leaves inside the inactive branch of a `Sel`/`Cond` keep their template value.
+        candLeafVals[i]!.add(assigned[i] ?? templateLeaves[i].x);
+      }
+      return true;
+    }
+
+    for (final c in onGroup) {
+      if (!alignCandidate(c, true)) return false;
+    }
+    for (final c in offGroup) {
+      if (!alignCandidate(c, false)) return false;
+    }
+
+    // Determine which leaves actually vary across `all` (or are the `flagName`
+    // markers or declared component callbacks).
+    final usedParams = <String>{..._lexicalBinders(unitedBody), flagName};
+    final subst = Map<X, X>.identity();
+    final params = <(String, String)>[];
+    final paramSpecs = <({String name, String type, String role, int? leafIdx, bool isFlag})>[];
+
+    // Always bind the distinguishing boolean flag (`featured`) first.
+    params.add((flagName, 'bool'));
+    paramSpecs.add((name: flagName, type: 'bool', role: flagName, leafIdx: null, isFlag: true));
+    for (final m in flagLeafMarkers) {
+      subst[m] = Param(flagName);
+    }
+
+    final differ = <int>[];
+    final compCbIndices = <int>{};
+    for (var i = 0; i < templateLeaves.length; i++) {
+      if (markerSet.contains(templateLeaves[i].x)) continue;
+      final vals = candLeafVals[i]!;
+      if (templateLeaves[i].type == 'VoidCallback?' && vals.every((v) => v is Tap || v is Param)) {
+        compCbIndices.add(i);
+        differ.add(i);
+        continue;
+      }
+      final hasParam = vals.any((v) => v is Param);
+      final keys = {
+        for (var j = 0; j < all.length; j++)
+          _crossOracleKey(all[j].emitter, vals[j], svgMap: _svgByLocal[all[j].emitter]!, inSharedContext: false),
+      };
+      if (hasParam || keys.length > 1) differ.add(i);
+    }
+
+    // Match differing leaves against authored JSX `component.props` values.
+    final propKeysSorted = propKeys;
+    final seriesByIdx = <int, String>{};
+    final seriesRep = <String, int>{};
+    for (final i in differ) {
+      final ser =
+          '${templateLeaves[i].type}::${[for (var j = 0; j < all.length; j++) _crossOracleKey(all[j].emitter, candLeafVals[i]![j], svgMap: _svgByLocal[all[j].emitter]!, inSharedContext: false)].join('|||')}';
+      seriesByIdx[i] = ser;
+      seriesRep.putIfAbsent(ser, () => i);
+    }
+    final matchesByProp = <String, Set<String>>{};
+    final matchesBySeries = <String, List<String>>{};
+    for (final pk in propKeysSorted) {
+      final clean = Emitter._words(pk);
+      if (clean == null || clean.isEmpty || clean == flagName || RegExp(r'\d+$').hasMatch(clean)) continue;
+      for (final MapEntry(key: ser, value: idx) in seriesRep.entries) {
+        final lt = templateLeaves[idx].type;
+        if (lt == 'Widget' || lt == 'Widget?' || lt == 'VoidCallback?') continue;
+        final lr = templateLeaves[idx].role;
+        var okMatch = true;
+        var matchedAnyConcrete = false;
+        for (var j = 0; j < all.length; j++) {
+          final val = candLeafVals[idx]![j];
+          if (val is Param) {
+            if (val.name != clean) {
+              okMatch = false;
+              break;
+            }
+            continue;
+          }
+          matchedAnyConcrete = true;
+          final scalar = _WidgetExtract._leafScalarValue(val, lt);
+          final nodes = all[j].sourceNodes;
+          if (nodes.isEmpty ||
+              !nodes.every((n) => _WidgetExtract._propMatchesLeafScalar(n.component?.props[pk], scalar, lt, lr))) {
+            okMatch = false;
+            break;
+          }
+        }
+        if (okMatch && matchedAnyConcrete) {
+          (matchesByProp[pk] ??= {}).add(ser);
+          (matchesBySeries[ser] ??= []).add(pk);
+        }
+      }
+    }
+    // Pass 2: constant-affix match for remaining unmatched String series/props
+    // (handles word-joiner slash splits like "$29/mo" -> "$29/" + "mo").
+    final claimedExactSeries = <String>{};
+    final claimedExactProps = <String>{};
+    for (final MapEntry(key: ser, value: pks) in matchesBySeries.entries) {
+      final unique = [for (final pk in pks) if (matchesByProp[pk]!.length == 1) pk];
+      if (unique.isNotEmpty) {
+        claimedExactSeries.add(ser);
+        claimedExactProps.addAll(unique);
+      }
+    }
+    final affixByProp = <String, Set<String>>{};
+    final affixBySeries = <String, List<String>>{};
+    for (final pk in propKeysSorted) {
+      if (claimedExactProps.contains(pk)) continue;
+      final clean = Emitter._words(pk);
+      if (clean == null || clean.isEmpty || clean == flagName || RegExp(r'\d+$').hasMatch(clean)) continue;
+      for (final MapEntry(key: ser, value: idx) in seriesRep.entries) {
+        if (claimedExactSeries.contains(ser) || templateLeaves[idx].type != 'String') continue;
+        final propVals = <Object?>[];
+        final leafVals = <String?>[];
+        var okConcrete = true;
+        for (var j = 0; j < all.length; j++) {
+          final val = candLeafVals[idx]![j];
+          if (val is Param) {
+            if (val.name != clean) {
+              okConcrete = false;
+              break;
+            }
+            continue;
+          }
+          final nodes = all[j].sourceNodes;
+          final pvs = {for (final n in nodes) n.component?.props[pk]};
+          if (pvs.length != 1) {
+            okConcrete = false;
+            break;
+          }
+          propVals.add(pvs.single);
+          leafVals.add(_WidgetExtract._leafScalarValue(val, 'String') as String?);
+        }
+        if (okConcrete && _WidgetExtract._propAffixMatchesStringSeries(propVals, leafVals)) {
+          (affixByProp[pk] ??= {}).add(ser);
+          (affixBySeries[ser] ??= []).add(pk);
+        }
+      }
+    }
+    for (final MapEntry(key: ser, value: pks) in affixBySeries.entries) {
+      for (final pk in pks) {
+        if (affixByProp[pk]!.length == 1) {
+          (matchesByProp[pk] ??= {}).add(ser);
+          (matchesBySeries[ser] ??= []).add(pk);
+        }
+      }
+    }
+
+    final seriesParam = <String, String>{};
+    final roleSeries = <String, Set<String>>{};
+    for (final i in differ) {
+      roleSeries.putIfAbsent(templateLeaves[i].role, () => {}).add(seriesByIdx[i]!);
+    }
+
+    // Collapse any pure style/color leaf that differs ONLY between `onGroup` (uniform)
+    // and `offGroup` (uniform) and doesn't match a scalar prop into `Sel(flagName, ...)`,
+    // keeping the promoted API clean (`featured`, `title`, `price`) without extra style args!
+    final styleLeafTypes = const {'Color', 'TextStyle', 'EdgeInsets', 'Decoration', 'BoxDecoration'};
+    final selReplacements = Map<X, X>.identity();
+
+    for (final i in differ) {
+      final ser = seriesByIdx[i]!;
+      if (seriesParam[ser] case final existing?) {
+        subst[templateLeaves[i].x] = Param(existing);
+        continue;
+      }
+      final leaf = templateLeaves[i];
+      final uniqueProps = [
+        for (final pk in matchesBySeries[ser] ?? const <String>[])
+          if (matchesByProp[pk]!.length == 1) pk,
+      ];
+      // If a style leaf is constant within `onGroup` and constant within `offGroup`
+      // and has no matching authored prop, fold it directly into `featured ? onVal : offVal`.
+      if (uniqueProps.isEmpty && styleLeafTypes.contains(leaf.type)) {
+        final onKeys = {
+          for (var j = 0; j < onGroup.length; j++)
+            _crossOracleKey(all[j].emitter, candLeafVals[i]![j], svgMap: _svgByLocal[all[j].emitter]!, inSharedContext: false),
+        };
+        final offKeys = {
+          for (var j = onGroup.length; j < all.length; j++)
+            _crossOracleKey(all[j].emitter, candLeafVals[i]![j], svgMap: _svgByLocal[all[j].emitter]!, inSharedContext: false),
+        };
+        if (onKeys.length == 1 && offKeys.length == 1 && onKeys.single != offKeys.single) {
+          final onArm = candLeafVals[i]![0];
+          final offArm = importOffSvgs(candLeafVals[i]![onGroup.length]);
+          selReplacements[leaf.x] = Sel(flagName, Param(flagName), onArm, offArm);
+          continue;
+        }
+      }
+
+      String? chosen;
+      final existingParamNames = {
+        for (final v in candLeafVals[i]!)
+          if (v is Param) v.name,
+      };
+      if (existingParamNames.length == 1 &&
+          _isCleanParamName(
+            existingParamNames.single,
+            usedParams,
+            ownerEmitter.tokens,
+            isWidgetSlot: leaf.type == 'Widget' || leaf.type == 'Widget?',
+          )) {
+        chosen = existingParamNames.single;
+      }
+      if (chosen == null && compCbIndices.contains(i)) {
+        final tapRoles = {for (final v in candLeafVals[i]!) if (v is Tap) v.role};
+        if (tapRoles.length == 1 && _isCleanParamName(tapRoles.single, usedParams, ownerEmitter.tokens)) {
+          chosen = tapRoles.single;
+        } else {
+          final sharedCbs = <String>{...all.first.declaredCallbacks};
+          for (final c in all.skip(1)) {
+            sharedCbs.retainAll(c.declaredCallbacks);
+          }
+          for (final cb in sharedCbs.toList()..sort()) {
+            final norm = cb.startsWith('on') && cb.length > 2 ? cb : 'on${Emitter._cap(cb)}';
+            if (_isCleanParamName(norm, usedParams, ownerEmitter.tokens)) {
+              chosen = norm;
+              break;
+            }
+          }
+        }
+      }
+      if (chosen == null && uniqueProps.isNotEmpty) {
+        uniqueProps.sort((a, b) {
+          final lc = a.length.compareTo(b.length);
+          return lc != 0 ? lc : a.compareTo(b);
+        });
+        final clean = Emitter._words(uniqueProps.first);
+        if (clean != null && _isCleanParamName(clean, usedParams, ownerEmitter.tokens, isJsxExplicit: true)) {
+          chosen = clean;
+        }
+      }
+      if (chosen == null &&
+          (roleSeries[leaf.role]!.length > 1 || !_isCleanParamName(leaf.role, usedParams, ownerEmitter.tokens))) {
+        for (final cand in ownerEmitter._paramNames([leaf.toEmitterLeaf()], leaf.role)) {
+          if (cand.length <= 28 && _isCleanParamName(cand, usedParams, ownerEmitter.tokens)) {
+            chosen = cand;
+            break;
+          }
+        }
+      }
+      var name = chosen ?? leaf.role;
+      if (!_isCleanParamName(name, usedParams, ownerEmitter.tokens)) {
+        final base = name.replaceFirst(RegExp(r'\d+$'), '');
+        if (RegExp(r'^[a-z][A-Za-z0-9_]*$').hasMatch(base)) {
+          for (var s = 1; s <= 52; s++) {
+            final cand = '$base${Emitter._alphaSuffix(s)}';
+            if (_isCleanParamName(cand, usedParams, ownerEmitter.tokens)) {
+              name = cand;
+              break;
+            }
+          }
+        }
+      }
+      if (!_isCleanParamName(name, usedParams, ownerEmitter.tokens)) return false;
+      usedParams.add(name);
+      seriesParam[ser] = name;
+      subst[leaf.x] = Param(name);
+      params.add((name, leaf.type));
+      paramSpecs.add((name: name, type: leaf.type, role: leaf.role, leafIdx: i, isFlag: false));
+    }
+
+    if (params.length > _maxExtractedParams) return false;
+
+    final bodyWithSels = selReplacements.isEmpty ? unitedBody : ownerEmitter._substCopy(unitedBody, selReplacements);
+    final templateBody = _normalizePaletteCalls(bodyWithSels, subst, all);
+
+    // EXPANSION ORACLE: verify bit-for-bit AST equivalence on EVERY candidate
+    // across EVERY participating screen before committing.
+    for (var j = 0; j < all.length; j++) {
+      final cand = all[j];
+      final isOn = j < onGroup.length;
+      final argEnv = <String, String>{};
+      for (final spec in paramSpecs) {
+        if (spec.isFlag) {
+          argEnv[spec.name] = 'L($isOn)';
+        } else {
+          final argNode = candLeafVals[spec.leafIdx!]![j];
+          argEnv[spec.name] = _crossOracleKey(
+            cand.emitter,
+            argNode,
+            svgMap: _svgByLocal[cand.emitter]!,
+            inSharedContext: false,
+          );
+        }
+      }
+      final expanded = _crossOracleKey(
+        ownerEmitter,
+        templateBody,
+        svgMap: ownerSvgMap,
+        templateSubst: subst,
+        envVal: argEnv,
+        inSharedContext: true,
+      );
+      final actual = _crossOracleKey(
+        cand.emitter,
+        cand.body,
+        svgMap: _svgByLocal[cand.emitter]!,
+        templateSubst: cand.def?.subst,
+        inSharedContext: false,
+      );
+      if (expanded != actual) {
+        if (Platform.environment.containsKey('H2F_DEBUG_ORACLE')) {
+          stderr.writeln('CROSS-SCREEN COMP ORACLE DECLINED $compName (${screens.length} screens)');
+        }
+        return false;
+      }
+    }
+
+    final pubName = _claimCleanPublicName(compName);
+    if (pubName == null) return false;
+    for (final (pName, _) in params) {
+      ownerEmitter.tokens.reserve(pName);
+    }
+
+    final silent = Set<X>.identity()..addAll([for (final (x, _) in templateComments) x]);
+    final doc = repOn.doc != null && all.every((c) => c.doc == repOn.doc) ? repOn.doc : null;
+    final sortedScreens = screens.toList()..sort();
+
+    final comp = _PromotedCrossComp(
+      pubName: pubName,
+      ownerEmitter: ownerEmitter,
+      params: params,
+      body: templateBody,
+      subst: subst,
+      silent: silent,
+      doc: doc,
+      sourceScreens: sortedScreens,
+    );
+    _components.add(comp);
+    _oracleDefs[pubName] = _Def(pubName, params, templateBody, subst, silent, doc: doc);
+    _oracleSvgByLocal[pubName] = ownerSvgMap;
+
+    for (var j = 0; j < all.length; j++) {
+      final cand = all[j];
+      final isOn = j < onGroup.length;
+      cand.emitter._promotedPublicNames.add(pubName);
+      final sources = cand.emitter._crossSources.putIfAbsent(
+        pubName,
+        () => _ComponentSources([for (final sp in paramSpecs) _parameter(sp.name, sp.type, sp.role)]),
+      );
+      sources.nodes.addAll(cand.sourceNodes);
+      mutatedEmitters.add(cand.emitter);
+
+      final callNamed = <String, X>{};
+      for (final sp in paramSpecs) {
+        if (sp.isFlag) {
+          callNamed[sp.name] = Lit('$isOn');
+        } else {
+          final argX = candLeafVals[sp.leafIdx!]![j];
+          cand.emitter._dynamicLeaf(argX, sp.role);
+          if (sp.type == 'Widget?' && argX is Lit && argX.code == 'null') continue;
+          if (sp.type == 'VoidCallback?' && argX is Tap && argX.role == sp.name) continue;
+          callNamed[sp.name] = argX;
+        }
+      }
+
+      if (cand.ref case final r?) {
+        r.call = Call(pubName, named: callNamed);
+        touchedRefs.add(r);
+        _collectInnerRefs(r.body, touchedRefs.add);
+      } else if (cand.def case final d?) {
+        _rewriteNamedCompDefCallsToPublic(cand.emitter, d.name, pubName, paramSpecs, candLeafVals, j, isOn);
+        cand.emitter._defs.remove(d);
+        touchedDefs.add(d);
+        _collectInnerRefs(d.body, touchedRefs.add);
+      }
+    }
+    return true;
+  }
+
+  void _rewriteNamedCompDefCallsToPublic(
+    Emitter e,
+    String oldName,
+    String pubName,
+    List<({String name, String type, String role, int? leafIdx, bool isFlag})> paramSpecs,
+    Map<int, List<X>> candLeafVals,
+    int candIndex,
+    bool isOn,
+  ) {
+    final memo = Map<X, X>.identity();
+    X rw(X x) {
+      if (memo[x] case final hit?) return hit;
+      final X out;
+      switch (x) {
+        case Call c when c.name == oldName:
+          final oldNamed = {for (final entry in c.named.entries) entry.key: rw(entry.value)};
+          final nextNamed = <String, X>{};
+          for (final sp in paramSpecs) {
+            if (sp.isFlag) {
+              nextNamed[sp.name] = Lit('$isOn');
+            } else {
+              final argX = candLeafVals[sp.leafIdx!]![candIndex];
+              if (argX is Param) {
+                if (oldNamed.containsKey(argX.name)) {
+                  nextNamed[sp.name] = oldNamed[argX.name]!;
+                }
+              } else {
+                if (sp.type == 'Widget?' && argX is Lit && argX.code == 'null') continue;
+                if (sp.type == 'VoidCallback?' && argX is Tap && argX.role == sp.name) continue;
+                nextNamed[sp.name] = argX;
+              }
+            }
+          }
+          out = Call(pubName, named: nextNamed)..why = c.why;
+        case Ref r:
+          if (r.call != null) {
+            final nc = rw(r.call!);
+            if (!identical(nc, r.call)) r.call = nc as Call;
+          } else {
+            final nb = rw(r.body);
+            if (!identical(nb, r.body)) r.body = nb;
+          }
+          out = r;
+        default:
+          out = x.mapChildren(rw);
+      }
+      return memo[x] = out;
+    }
+
+    if (e._tree != null) e._tree = rw(e._tree!);
+    for (final d in e._defs) {
+      if (d.name != oldName) d.body = rw(d.body);
+    }
+  }
 
   String _pickPublicHint(List<_CrossCandidate> group) {
     // Prefer a shared `_Def` name when available.
@@ -2155,7 +3365,10 @@ class CrossScreenFactorer {
   }
 
   static bool _allCallsHaveParams(Emitter e, _Def def) {
-    final req = [for (final (p, _) in def.params) p];
+    final req = [
+      for (final (p, t) in def.params)
+        if (!t.endsWith('?')) p,
+    ];
     if (req.isEmpty) return true;
     var ok = true;
     final seen = Set<X>.identity();
@@ -2235,11 +3448,15 @@ class CrossScreenFactorer {
           final named = {for (final entry in c.named.entries) entry.key: rw(entry.value)};
           if (c.name == oldName) {
             final newNamed = <String, X>{};
-            for (final (pName, _, idx) in paramOrder) {
+            for (final (pName, pType, idx) in paramOrder) {
               final leaf = leaves[idx];
               if (leaf.existingParam case final oldParam?) {
-                newNamed[pName] = named[oldParam]!;
+                if (named.containsKey(oldParam)) {
+                  newNamed[pName] = named[oldParam]!;
+                }
               } else {
+                if (pType == 'Widget?' && leaf.x is Lit && (leaf.x as Lit).code == 'null') continue;
+                if (pType == 'VoidCallback?' && leaf.x is Tap && (leaf.x as Tap).role == pName) continue;
                 newNamed[pName] = leaf.x;
               }
             }
@@ -2377,14 +3594,17 @@ class CrossScreenFactorer {
     }) {
       if (activeSubst != null && activeSubst.containsKey(x)) {
         final repl = activeSubst[x]!;
-        return eval(
-          repl,
+        final unwrapped = (repl is Then && repl.suffix == '!' && repl.target is Param) ? repl.target : repl;
+        final res = eval(
+          unwrapped,
           activeSvg: activeSvg,
           sharedCtx: sharedCtx,
           activeSubst: null,
           activeEnv: activeEnv,
           memo: Map<X, String>.identity(),
         );
+        if (x is Tap && res == 'L(null)') return 'Tap(${x.args})';
+        return res;
       }
       final activeMemo = memo ?? Map<X, String>.identity();
       if (activeMemo[x] case final hit?) return hit;
@@ -2452,9 +3672,9 @@ class CrossScreenFactorer {
         case Call c:
           if (_oracleDefs[c.name] case final pubDef?) {
             final calleeEnv = <String, String>{};
-            for (final (pName, _) in pubDef.params) {
+            for (final (pName, pType) in pubDef.params) {
               final arg = c.named[pName];
-              calleeEnv[pName] = arg == null ? 'MISSING($pName)' : rec(arg);
+              calleeEnv[pName] = arg == null ? (pType.endsWith('?') ? 'L(null)' : 'MISSING($pName)') : rec(arg);
             }
             out = eval(
               pubDef.body,
@@ -2466,16 +3686,69 @@ class CrossScreenFactorer {
             );
           } else {
             final pos = c.pos.map(rec).join(',');
-            final keys = c.named.keys.toList()..sort();
-            final named = [for (final k in keys) '$k:${rec(c.named[k]!)}'].join(',');
-            out = _RepeatLoops._compactDigest('C(${c.name}|$pos|$named)');
+            final defaults = argDefaults[c.name];
+            final evalNamed = <String, String>{};
+            for (final e in c.named.entries) {
+              final v = rec(e.value);
+              if (defaults?[e.key] case final def? when v == 'L($def)') continue;
+              if (e.key == 'child' && v == 'L(null)' && _WidgetExtract._nullableChildWidgets.contains(c.name)) continue;
+              evalNamed[e.key] = v;
+            }
+            String? unwrappedNeutral;
+            if (Emitter._neutralWrappers[c.name] case (final prop, final def)?
+                when c.pos.isEmpty && evalNamed.length == 2 && evalNamed.containsKey('child')) {
+              final pv = evalNamed[prop];
+              final isNeutral = def.endsWith('()')
+                  ? pv == 'C(${def.substring(0, def.length - 2)}||)'
+                  : (pv == 'L($def)' ||
+                        (def == 'Color(0x00000000)' && pv == 'C(Color|L(0x00000000)|)') ||
+                        (def == 'ColorFilter.mode(Color(0x00000000), BlendMode.dst)' &&
+                            pv == 'C(ColorFilter.mode|C(Color|L(0x00000000)|),L(BlendMode.dst)|)'));
+              if (isNeutral) unwrappedNeutral = evalNamed['child'];
+            }
+            if (unwrappedNeutral != null) {
+              out = unwrappedNeutral;
+            } else {
+              final keys = evalNamed.keys.toList()..sort();
+              final named = [for (final k in keys) '$k:${evalNamed[k]}'].join(',');
+              out = _RepeatLoops._compactDigest('C(${c.name}|$pos|$named)');
+            }
           }
         case MapX m:
           out = _RepeatLoops._compactDigest(
             'M(${[for (var i = 0; i < m.items.length; i++) '${m.keys[i]}:${rec(m.items[i])}'].join(',')})',
           );
         case ListX l:
-          out = _RepeatLoops._compactDigest('A(${l.items.map(rec).join(',')})');
+          final expandedItems = <String>[];
+          for (final item in l.items) {
+            if (item is Cond && activeEnv != null) {
+              final t = item.test;
+              if (t.endsWith(' != null')) {
+                final pName = t.substring(0, t.length - 8);
+                if (activeEnv.containsKey(pName)) {
+                  if (activeEnv[pName] == 'L(null)') continue;
+                  expandedItems.add(rec(item.item));
+                  continue;
+                }
+              } else if (t.startsWith('!') && activeEnv.containsKey(t.substring(1))) {
+                final v = activeEnv[t.substring(1)];
+                if (v == 'L(true)') continue;
+                if (v == 'L(false)') {
+                  expandedItems.add(rec(item.item));
+                  continue;
+                }
+              } else if (activeEnv.containsKey(t)) {
+                final v = activeEnv[t];
+                if (v == 'L(false)') continue;
+                if (v == 'L(true)') {
+                  expandedItems.add(rec(item.item));
+                  continue;
+                }
+              }
+            }
+            expandedItems.add(rec(item));
+          }
+          out = _RepeatLoops._compactDigest('A(${expandedItems.join(',')})');
         case RecordX r:
           out = _RepeatLoops._compactDigest('Rec(${r.fields.map((f) => '${f.$1}:${rec(f.$2)}').join(',')})');
         case Fn f:

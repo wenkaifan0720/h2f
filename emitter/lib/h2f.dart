@@ -283,16 +283,22 @@ Emitted emitPagesDetailed(List<Page> pages, String dir, Options options) {
   if (sharedStylesCode != null) {
     writeSrc(paths.sharedStyles, sharedStylesCode);
   }
+  final componentFiles = <String, String>{};
   if (sharedComponents != null) {
     sharedComponents.tokenNames = {...tokens.declaredNames, ...tokens.colorRoles.values};
+    if (options.splitComponents) {
+      componentFiles.addAll(sharedComponents.renderSplitFiles(paths: paths));
+    } else {
+      final componentsCode = sharedComponents.renderFile(paths: paths);
+      if (componentsCode != null) componentFiles[paths.components] = componentsCode;
+    }
   }
-  final componentsCode = sharedComponents?.renderFile(paths: paths);
-  if (componentsCode != null) {
-    writeSrc(paths.components, componentsCode);
+  for (final MapEntry(key: relPath, value: code) in componentFiles.entries) {
+    writeSrc(relPath, code);
   }
   // Ensure any AppTokens/AppColors fields or declared tokens referenced by
-  // `shared_styles.dart` or `components.dart` remain declared in `tokens.dart`.
-  final sharedJoined = [?sharedStylesCode, ?componentsCode].join('\n');
+  // `shared_styles.dart` or component files remain declared in `tokens.dart`.
+  final sharedJoined = [?sharedStylesCode, ...componentFiles.values].join('\n');
   if (sharedStyles != null) {
     tokens.used.addAll(sharedStyles.usedTokens);
   }

@@ -661,28 +661,44 @@ class HostRepeat {
 class ComponentMeta {
   const ComponentMeta({
     this.name,
+    this.chain = const [],
     this.props = const {},
     this.callbacks = const [],
     this.repeat,
+    this.itemOf,
+    this.slot,
+    this.sourceModule,
   });
 
   final String? name;
+  final List<String> chain;
   final Map<String, Object?> props;
   final List<String> callbacks;
   final String? repeat;
+  final String? itemOf;
+  final String? slot;
+  final String? sourceModule;
 
   factory ComponentMeta.fromJson(Map j) => ComponentMeta(
     name: j['name'] as String?,
+    chain: [for (final c in (j['chain'] as List? ?? const [])) '$c'],
     props: Map<String, Object?>.from(j['props'] as Map? ?? const {}),
     callbacks: [for (final c in (j['callbacks'] as List? ?? const [])) '$c'],
-    repeat: j['repeat'] as String?,
+    repeat: (j['repeat'] ?? j['list']) as String?,
+    itemOf: (j['itemOf'] ?? j['item']) as String?,
+    slot: j['slot'] as String?,
+    sourceModule: (j['sourceModule'] ?? j['source']) as String?,
   );
 
   Map<String, Object?> toJson() => {
     if (name != null) 'name': name,
+    if (chain.isNotEmpty) 'chain': chain,
     if (props.isNotEmpty) 'props': props,
     if (callbacks.isNotEmpty) 'callbacks': callbacks,
     if (repeat != null) 'repeat': repeat,
+    if (itemOf != null) 'itemOf': itemOf,
+    if (slot != null) 'slot': slot,
+    if (sourceModule != null) 'sourceModule': sourceModule,
   };
 }
 
