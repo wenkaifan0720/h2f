@@ -469,6 +469,84 @@ export function containerQueriesMatch(
   return true;
 }
 
+/** Signed threshold residuals `actual - threshold` for every `@container` comparison applicable to container `c` at `(vw, vh)`.
+ *  Sign changes between two viewport samples pinpoint narrow container windows (e.g. `50vw` container with `201px <= width <= 202px`)
+ *  via linear back-projection even when the left and right endpoint query signatures are identical. */
+export function containerQueryResiduals(
+  queries: readonly ContainerQuery[],
+  c: QueryContainer,
+  rootFontSize: number,
+  vw: number,
+  vh: number,
+): { key: string; residual: number }[] {
+  const out: { key: string; residual: number }[] = [];
+  const seen = new Set<string>();
+  const push = (key: string, residual: number) => {
+    if (!Number.isFinite(residual) || seen.has(key)) return;
+    seen.add(key);
+    out.push({ key, residual });
+  };
+  const visitExpr = (e: ContainerExpr, prefix: string) => {
+    if (e.k === "not") { visitExpr(e.a, prefix + "!"); return; }
+    if (e.k === "and" || e.k === "or") {
+      e.xs.forEach((x, idx) => visitExpr(x, `${prefix}.${idx}`));
+      return;
+    }
+    const f = e.raw.replace(/\/\*[\s\S]*?\*\//g, " ").toLowerCase().trim();
+    const dimVal = (name: string): number | null => {
+      if (name === "width" || name === "inline-size") return c.inlineSize;
+      if (name === "height" || name === "block-size") return c.type === "size" ? c.blockSize : null;
+      if (name === "aspect-ratio") return c.type === "size" && c.blockSize && c.blockSize > 0 ? c.inlineSize / c.blockSize : null;
+      return null;
+    };
+    const r = parseContainerRangeFeature(f);
+    if (r) {
+      const val = dimVal(r.name);
+      if (val === null) return;
+      const toNum = (tok: string) =>
+        r.name === "aspect-ratio"
+          ? parseRatio(tok, c.fontSize, rootFontSize, vw, vh)
+          : resolveQueryPx(tok, c.fontSize, rootFontSize, vw, vh);
+      if (r.left !== undefined) {
+        const a = toNum(r.left);
+        if (a !== null) push(`${prefix}:L:${r.name}:${r.left}`, val - a);
+      }
+      if (r.right !== undefined) {
+        const b = toNum(r.right);
+        if (b !== null) push(`${prefix}:R:${r.name}:${r.right}`, val - b);
+      }
+      return;
+    }
+    const m = /^([a-z-]+)\s*(?::\s*(.+))?$/.exec(f);
+    if (!m) return;
+    const prop = m[1]!;
+    const v = (m[2] ?? "").trim();
+    const dim = /^(min-|max-)?(width|inline-size|height|block-size)$/.exec(prop);
+    if (dim && v) {
+      const val = dimVal(dim[2]!);
+      const t = resolveQueryPx(v, c.fontSize, rootFontSize, vw, vh);
+      if (val !== null && t !== null) push(`${prefix}:${prop}:${v}`, val - t);
+      return;
+    }
+    const ar = /^(min-|max-)?aspect-ratio$/.exec(prop);
+    if (ar && v) {
+      const val = dimVal("aspect-ratio");
+      const t = parseRatio(v, c.fontSize, rootFontSize, vw, vh);
+      if (val !== null && t !== null) push(`${prefix}:${prop}:${v}`, val - t);
+      return;
+    }
+    if (prop === "orientation" && c.type === "size" && c.blockSize !== null) {
+      push(`${prefix}:orientation`, c.inlineSize - c.blockSize);
+    }
+  };
+  queries.forEach((q, qi) => {
+    if (!q.expr) return;
+    if (q.name !== null && !c.names.includes(q.name)) return;
+    visitExpr(q.expr, `${qi}:${q.name ?? ""}`);
+  });
+  return out;
+}
+
 // ---------------------------------------------------------------------------
 // Top-down CSS box-model container size estimation (pure static, no browser)
 // ---------------------------------------------------------------------------

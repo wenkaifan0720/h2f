@@ -723,7 +723,11 @@ export function winners(
     if (w.implicit && !nonReset.get(lh) && keyword && w.value.toLowerCase() === "initial" && cs.resolved(lh) === (parentCs ? parentCs.resolved(lh) : cs.resolved(lh))) continue; // getComputedStyle's values: currentcolor resolved
     let v: string;
     if (keyword || w.computed || ((lh === "opacity" || lh === "fill-opacity" || lh === "stroke-opacity" || lh === "stop-opacity") && w.value.includes("("))) v = cs.resolved(lh);
-    else v = cs.absolutize(w.value, lh === "font-size" ? cs.parentFontSize() : cs.fontSize());
+    else v = cs.absolutize(
+      w.value,
+      lh === "font-size" ? cs.parentFontSize() : cs.fontSize(),
+      { emFluid: lh === "font-size" ? cs.fluidParentFontSizeExpr() : cs.fluidFontSizeExpr(), preserveFluid: true },
+    );
     // Physical longhands are the layout contract, including for host adapters.
     // Retain the winning logical spelling separately for directional targets.
     style[lh] = v;

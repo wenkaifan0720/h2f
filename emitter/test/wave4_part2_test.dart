@@ -261,9 +261,10 @@ void main() {
 <html>
 <head>
 <style>
-  body { margin: 0; font-family: Arial, sans-serif; color: #333333; }
+  body { margin: 0; font-family: Georgia, serif; font-size: 16px; line-height: 1.5; color: #111111; }
   .wrap { display: flex; flex-direction: column; gap: 8px; width: 100%; }
   .t-a, .t-b, .t-c, .t-d {
+    font-family: Arial, sans-serif;
     font-size: clamp(18px, 3vw, 32px);
     line-height: 1.25;
     letter-spacing: -0.02em;
@@ -280,6 +281,8 @@ void main() {
 </head>
 <body>
   <div class="wrap">
+    <p>Body 1</p><p>Body 2</p><p>Body 3</p><p>Body 4</p><p>Body 5</p>
+    <p>Body 6</p><p>Body 7</p><p>Body 8</p><p>Body 9</p><p>Body 10</p>
     <p class="t-a">Alpha 1</p><p class="t-a">Alpha 2</p>
     <p class="t-b">Beta 1</p><p class="t-b">Beta 2</p>
     <p class="t-c">Gamma 1</p><p class="t-c">Gamma 2</p>
