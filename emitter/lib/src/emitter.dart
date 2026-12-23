@@ -5951,7 +5951,7 @@ class Emitter {
     final out = <String, Set<String>>{};
     for (final key in page.stateIndex.keys) {
       for (final part in key.split(' ')) {
-        if (part.startsWith('scheme:') || !part.contains(':')) continue;
+        if (part.startsWith('scheme:') || part.startsWith('media:') || !part.contains(':')) continue;
         final at = part.indexOf(':');
         out.putIfAbsent(part.substring(0, at), () => {}).addAll(_statesOf(part.substring(at + 1)));
       }
@@ -6001,27 +6001,115 @@ class Emitter {
       'target',
     ];
     int rank(String key) {
+      if (key == 'scheme:dark') return 0;
+      if (isPureMediaStateKey(key)) {
+        final hasDark = key.startsWith('scheme:dark ') || key.contains(' scheme:dark');
+        return hasDark ? 2 : 1;
+      }
       final parts = key.split(' ');
-      var states = 0, top = -1;
+      var states = 0, top = -1, ownerParts = 0;
       for (final p in parts) {
-        if (p.startsWith('scheme:')) continue;
+        if (p.startsWith('scheme:') || p.startsWith('media:')) continue;
+        ownerParts++;
         for (final s in _statesOf(p.substring(p.indexOf(':') + 1))) {
           states++;
           top = math.max(top, order.indexOf(s));
         }
       }
-      return (parts.length - 1) * 10000 + math.max(states - 1, 0) * 1000 + (top + 1) * 10;
+      return (math.max(parts.length - 1, ownerParts)) * 10000 + math.max(states - 1, 0) * 1000 + (top + 1) * 10 + 10;
     }
 
     final keys = [
       for (final k in page.stateIndex.keys)
         if (options.keys || (!k.contains(':disabled') && !k.contains(':not(:disabled)'))) k,
     ];
+    // If both `scheme:dark` and a pure light `media:...` key touch the same
+    // element, synthesize `scheme:dark media:...` when absent so dark-mode
+    // styling is preserved even if structural widget changes prevent per-arg
+    // merging.
+    final darkIds = page.stateIndex['scheme:dark']?.toSet();
+    if (darkIds != null && darkIds.isNotEmpty) {
+      final seen = keys.toSet();
+      final extras = <String>[];
+      for (final k in keys) {
+        if (!isPureMediaStateKey(k) || k.startsWith('scheme:dark ') || k.contains(' scheme:dark')) continue;
+        final dk = 'scheme:dark $k';
+        if (seen.contains(dk)) continue;
+        final kIds = page.stateIndex[k];
+        if (kIds != null && kIds.any(darkIds.contains)) {
+          seen.add(dk);
+          extras.add(dk);
+        }
+      }
+      keys.addAll(extras);
+    }
     final at = {for (final (i, k) in keys.indexed) k: i};
-    return keys..sort((a, b) {
+    keys.sort((a, b) {
       final r = rank(a).compareTo(rank(b));
       return r != 0 ? r : at[a]!.compareTo(at[b]!);
     });
+    // Topologically order pure media keys within each rank bucket (light vs
+    // dark) so looser predicates always precede stricter ones they are implied
+    // by (e.g. `media:h<=920` before `media:h<=680`), even when a range-only
+    // media predicate appeared later in `stateIndex`.
+    List<String> topoMedia(List<String> bucket) {
+      if (bucket.length <= 1) return bucket;
+      final n = bucket.length;
+      final inDeg = List<int>.filled(n, 0);
+      final adj = List.generate(n, (_) => <int>[]);
+      for (var i = 0; i < n; i++) {
+        for (var j = 0; j < n; j++) {
+          if (i == j) continue;
+          if (mediaStateKeyImplies(bucket[i], bucket[j]) && !mediaStateKeyImplies(bucket[j], bucket[i])) {
+            adj[j].add(i);
+            inDeg[i]++;
+          }
+        }
+      }
+      final used = List<bool>.filled(n, false);
+      final out = <String>[];
+      while (out.length < n) {
+        var pick = -1;
+        for (var i = 0; i < n; i++) {
+          if (!used[i] && inDeg[i] == 0) {
+            pick = i;
+            break;
+          }
+        }
+        if (pick < 0) {
+          for (var i = 0; i < n; i++) {
+            if (!used[i]) {
+              pick = i;
+              break;
+            }
+          }
+        }
+        used[pick] = true;
+        out.add(bucket[pick]);
+        for (final next in adj[pick]) {
+          inDeg[next]--;
+        }
+      }
+      return out;
+    }
+
+    for (var i = 0; i < keys.length;) {
+      final r = rank(keys[i]);
+      if (r != 1 && r != 2) {
+        i++;
+        continue;
+      }
+      var j = i + 1;
+      while (j < keys.length && rank(keys[j]) == r) {
+        j++;
+      }
+      if (j - i > 1) {
+        final ordered = topoMedia(keys.sublist(i, j));
+        keys.setRange(i, j, ordered);
+      }
+      i = j;
+    }
+    return keys;
   }
 
   // ------------------------------------------------------------- controls
@@ -7001,7 +7089,7 @@ class Emitter {
         addKey(part);
         if (dark && part != 'scheme:dark') addKey('scheme:dark $part');
         final at = part.indexOf(':');
-        if (at > 0 && !part.startsWith('scheme:')) {
+        if (at > 0 && !part.startsWith('scheme:') && !part.startsWith('media:')) {
           final owner = part.substring(0, at);
           for (final a in _statesOf(part.substring(at + 1))) {
             final ak = '$owner:$a';
@@ -7029,7 +7117,7 @@ class Emitter {
         final revs = <String>[];
         for (final entry in el.states.entries) {
           final d = entry.value.style['display'];
-          if (d != null && d != 'none' && !entry.key.contains(' ') && entry.key != 'scheme:dark') {
+          if (d != null && d != 'none' && !entry.key.contains(' ') && entry.key != 'scheme:dark' && !entry.key.startsWith('media:')) {
             revs.add(entry.key);
           }
         }
@@ -7038,7 +7126,7 @@ class Emitter {
       final revUseCount = <String, int>{};
       if (revealersOf.isNotEmpty) {
         for (final k in keys.toList()) {
-          if (k == 'scheme:dark' || k.contains(' ')) continue;
+          if (k == 'scheme:dark' || k.startsWith('media:') || k.contains(' ')) continue;
           if (k.contains(':disabled') ||
               k.contains(':focus-visible') ||
               k.contains(':focus-within') ||
@@ -7733,7 +7821,7 @@ class Emitter {
       final isProject =
           !isCapture &&
           prefixKey == null &&
-          (k == local || (needsProjectedBase && !useShared && !k.startsWith('scheme:') && !k.contains(' ')));
+          (k == local || (needsProjectedBase && !useShared && !k.startsWith('scheme:') && !k.startsWith('media:') && !k.contains(' ')));
       if (isCapture || isProject) {
         final t = lowered(page.inState(k), key: k);
         if (k == component) sharedMergedTree = t;
@@ -8027,11 +8115,23 @@ class Emitter {
     // already yield the same value, the compound key is provably redundant
     // (e.g., `scheme:dark card:hover btn:hover` where `btn:hover` changes nothing).
     X? darkVal;
+    final emittedMedia = <(String, X)>[];
     final emitted = <(Set<String>, X)>[];
+    bool redundantMedia(String key, bool isDark, X val) {
+      var effective = isDark && darkVal != null ? darkVal : xs[0];
+      for (final (prevKey, prevVal) in emittedMedia) {
+        if (Emitter.mediaStateKeyImplies(key, prevKey)) effective = prevVal;
+      }
+      return identical(effective, val) || _same(effective, val);
+    }
+
     bool redundant(int idx, X val) {
       final g = v.groups[idx];
       final atoms = g.atoms;
       var effective = g.isDark && darkVal != null ? darkVal : xs[0];
+      for (final (prevKey, prevVal) in emittedMedia) {
+        if (Emitter.mediaStateKeyImplies(g.key, prevKey)) effective = prevVal;
+      }
       for (final (subAtoms, subVal) in emitted) {
         if (subAtoms.length <= atoms.length && subAtoms.every(atoms.contains)) effective = subVal;
       }
@@ -8048,6 +8148,14 @@ class Emitter {
         // change in turn.
         out = _dark(out, xs[i]);
         darkVal = xs[i];
+        continue;
+      }
+      if (g.isPureMedia) {
+        if (redundantMedia(g.key, g.isDark, xs[i])) continue;
+        final cond = Emitter.pureMediaStateKeyToDart(g.key);
+        if (cond == null) continue;
+        emittedMedia.add((g.key, xs[i]));
+        out = _mediaSelect(cond, xs[i], out);
         continue;
       }
       if (redundant(i - 1, xs[i])) continue;
@@ -8088,6 +8196,47 @@ class Emitter {
       );
     }
     return out;
+  }
+
+  /// [onVal] when viewport media predicate [condExpr] holds, else [offVal].
+  /// Pushes the ternary down when both sides are the same constructor call
+  /// differing in a single argument (mirroring [_dark]).
+  X _mediaSelect(String condExpr, X onVal, X offVal) {
+    X open(X x) => x is Tok && x.kind != 'c' && (options.sourceShapeOnly || x.kind != 't') ? x.value : x;
+    final on = open(onVal), off = open(offVal);
+    if (on.runtimeType == Call &&
+        off.runtimeType == Call &&
+        on is Call &&
+        off is Call &&
+        on.name == off.name &&
+        on.name != darkScheme &&
+        on.name != paletteColorCall &&
+        on.pos.length == off.pos.length &&
+        on.named.length == off.named.length &&
+        on.named.keys.every(off.named.containsKey)) {
+      final pos = [
+        for (var i = 0; i < on.pos.length; i++)
+          if (!_same(on.pos[i], off.pos[i])) i,
+      ];
+      final named = [
+        for (final k in on.named.keys)
+          if (!_same(on.named[k]!, off.named[k]!)) k,
+      ];
+      if (pos.length + named.length == 1) {
+        return Call(
+          on.name,
+          pos: [
+            for (var i = 0; i < on.pos.length; i++) pos.contains(i) ? _mediaSelect(condExpr, on.pos[i], off.pos[i]) : on.pos[i],
+          ],
+          named: {
+            for (final e in on.named.entries)
+              e.key: named.contains(e.key) ? _mediaSelect(condExpr, e.value, off.named[e.key]!) : e.value,
+          },
+          ctorConst: on.ctorConst,
+        );
+      }
+    }
+    return Sel('', Lit(condExpr, k: false), onVal, offVal);
   }
 
   /// [light] in the light scheme, [dark] in the dark: the test as deep as
@@ -8245,6 +8394,7 @@ class Emitter {
     final v = _variants!;
     final baseTest = on[0] ? 'true' : 'false';
     String? darkTest;
+    final emittedMedia = <(String, String)>[];
     final emitted = <(Set<String>, String)>[];
     final overrides = <(String, String)>[];
     for (var i = 1; i < on.length; i++) {
@@ -8255,8 +8405,21 @@ class Emitter {
         if (t != baseTest) darkTest = t;
         continue;
       }
+      if (g.isPureMedia) {
+        var effective = g.isDark && darkTest != null ? darkTest : baseTest;
+        for (final (prevKey, prevT) in emittedMedia) {
+          if (Emitter.mediaStateKeyImplies(g.key, prevKey)) effective = prevT;
+        }
+        if (effective == t) continue;
+        emittedMedia.add((g.key, t));
+        overrides.add((g.key, t));
+        continue;
+      }
       final atoms = g.atoms;
       var effective = g.isDark && darkTest != null ? darkTest : baseTest;
+      for (final (prevKey, prevT) in emittedMedia) {
+        if (Emitter.mediaStateKeyImplies(g.key, prevKey)) effective = prevT;
+      }
       for (final (subAtoms, subT) in emitted) {
         if (subAtoms.length <= atoms.length && subAtoms.every(atoms.contains)) {
           effective = subT;
@@ -8275,7 +8438,11 @@ class Emitter {
       expr = _boolIf('context.isDark', darkTest, expr);
     }
     for (final (k, t) in overrides) {
-      final cond = k == 'scheme:dark' ? 'context.isDark' : 'context.isOn(${str(_sk(k))})';
+      final cond = k == 'scheme:dark'
+          ? 'context.isDark'
+          : isPureMediaStateKey(k)
+          ? (pureMediaStateKeyToDart(k) ?? 'false')
+          : 'context.isOn(${str(_sk(k))})';
       expr = _boolIf(cond, t, expr);
     }
     return expr;
@@ -8288,6 +8455,7 @@ class Emitter {
   void _motionTables(List<String> keys) {
     final bands = page.bands;
     for (final k in keys) {
+      if (isPureMediaStateKey(k)) continue;
       for (final id in page.stateIndex[k] ?? const <String>[]) {
         final n = _byId[id];
         if (n == null) continue;
@@ -8367,7 +8535,7 @@ class Emitter {
     for (final part in shortKey.split(' ')) {
       if (part.startsWith(':')) {
         hasLocal = true;
-      } else if (part != 'scheme:dark') {
+      } else if (part != 'scheme:dark' && !part.startsWith('media:')) {
         return false;
       }
     }
@@ -8388,7 +8556,7 @@ class Emitter {
     if (!key.contains(' ')) return key;
     final parts = key.split(' ');
     if (parts.any((p) => p.startsWith('$element:')) &&
-        parts.every((p) => p == 'scheme:dark' || p.startsWith('$element:'))) {
+        parts.every((p) => p == 'scheme:dark' || p.startsWith('media:') || p.startsWith('$element:'))) {
       return [
         for (final p in parts) p.startsWith('$element:') ? p.substring(element.length) : p,
       ].join(' ');
@@ -8414,7 +8582,7 @@ class Emitter {
     // inside its `<label>`'s `StateOwner`) onto their unique enclosing
     // `StateOwner`, so descendants fold cleanly onto `context.state`.
     if (!options.keys && !options.referenceOnly) {
-      final blocked = <String>{'scheme'};
+      final blocked = <String>{'scheme', 'media'};
       void blockKey(String key) {
         for (final part in key.split(' ')) {
           if (ownerOf(part) case (final name, _)) blocked.add(name);
@@ -8449,7 +8617,7 @@ class Emitter {
             }
             continue;
           }
-          if (ownerOf(part) case (final name, final at) when at == 0 && name != 'scheme') {
+          if (ownerOf(part) case (final name, final at) when at == 0 && name != 'scheme' && name != 'media') {
             final atoms = cssStateAtoms(part.substring(name.length + 1));
             ownerAtoms.putIfAbsent(name, () => {}).addAll(atoms);
             refScopes.putIfAbsent(name, () => <Call?>{}).add(curOwner);
@@ -8460,7 +8628,7 @@ class Emitter {
       for (final e in _motion.entries) {
         for (final rawK in e.value.keys) {
           for (final part in _sk(rawK).split(' ')) {
-            if (ownerOf(part) case (final name, final at) when at == 0 && name != 'scheme') {
+            if (ownerOf(part) case (final name, final at) when at == 0 && name != 'scheme' && name != 'media') {
               ownerAtoms.putIfAbsent(name, () => {}).addAll(cssStateAtoms(part.substring(name.length + 1)));
             }
           }
@@ -8518,7 +8686,7 @@ class Emitter {
               final raw = rawLit.code.substring(1, rawLit.code.length - 1);
               if (c.named['group'] != null || !isToggle || raw.contains(' ')) {
                 blockKey(raw);
-              } else if (ownerOf(raw) case (final name, final at) when at == 0 && name != 'scheme') {
+              } else if (ownerOf(raw) case (final name, final at) when at == 0 && name != 'scheme' && name != 'media') {
                 final atom = raw.substring(name.length + 1);
                 if (atom == 'popover-open' || atom == 'not(:popover-open)' || atom == 'modal' || atom == 'not(:modal)') {
                   blocked.add(name);
@@ -9096,7 +9264,7 @@ class Emitter {
     // `--keys` builds keep IDs and all keys so the guard harness can force states by element ID.
     if (!options.keys) {
       // 1. Collect all owners that can actually mutate state at runtime.
-      final liveOwners = <String>{'scheme'};
+      final liveOwners = <String>{'scheme', 'media'};
       void addLiveKey(String key) {
         for (final part in key.split(' ')) {
           if (ownerOf(part) case (final name, _)) liveOwners.add(name);
@@ -9897,7 +10065,7 @@ class Emitter {
 
         void recordKeyRefs(String key, List<Ref> stack, {required bool isRead}) {
           for (final part in key.split(' ')) {
-            if (part.isEmpty || part == 'scheme:dark' || part.startsWith(':')) continue;
+            if (part.isEmpty || part == 'scheme:dark' || part.startsWith('media:') || part.startsWith(':')) continue;
             if (ownerOf(part) case (final name, final at) when at == 0) {
               recordOwnerPath(name, stack);
               final atoms = cssStateAtoms(part.substring(name.length + 1));
@@ -10170,7 +10338,7 @@ class Emitter {
             var changed = false;
             for (var i = 0; i < parts.length; i++) {
               final part = parts[i];
-              if (part.isEmpty || part == 'scheme:dark' || part.startsWith(':')) continue;
+              if (part.isEmpty || part == 'scheme:dark' || part.startsWith('media:') || part.startsWith(':')) continue;
               if (ownerOf(part) case (final name, final at) when at == 0) {
                 final rest = part.substring(name.length + 1);
                 if (toggleOwner != null && name == toggleOwner) {
@@ -11895,7 +12063,7 @@ class Emitter {
     if (options.keys) return key;
     return [
       for (final part in key.split(' '))
-        if (part.startsWith('scheme:'))
+        if (part.startsWith('scheme:') || part.startsWith('media:'))
           part
         else if (part.startsWith('anim:'))
           'anim:${_so(part.substring(5))}'
@@ -14862,7 +15030,7 @@ class Emitter {
           final g = _variants!.groups[i - 1];
           final varOwners = <String>{
             for (final a in g.atoms)
-              if (a != 'scheme:dark' && a.contains(':')) a.substring(0, a.indexOf(':')),
+              if (a != 'scheme:dark' && !a.startsWith('media:') && a.contains(':')) a.substring(0, a.indexOf(':')),
           };
           if (varOwners.isNotEmpty) {
             for (final k in ks) {
@@ -26221,6 +26389,349 @@ class _FocusStateState extends State<_FocusState> {
   // ---------------------------------------------------------------- flex
 
   // ---------------------------------------------------------------- positioned
+
+  /// Whether [key] is a pure viewport/color-scheme media predicate key
+  /// (e.g. `media:o=landscape&h>=760` or `scheme:dark media:h<=680`) with no
+  /// interactive element owner states.
+  static bool isPureMediaStateKey(String key) {
+    final parts = key.split(' ');
+    var hasMedia = false;
+    for (final p in parts) {
+      if (p.startsWith('media:')) {
+        hasMedia = true;
+      } else if (p != 'scheme:dark') {
+        return false;
+      }
+    }
+    return hasMedia;
+  }
+
+  /// Lowers a single `media:<pred>` token into a Dart boolean expression using
+  /// `MediaQuery.sizeOf(context)` (hoisted automatically by [readSizeOnce]).
+  static String? mediaPredToDart(String mediaPart) {
+    final ast = _MediaPred.parsePart(mediaPart);
+    return ast?.toDart();
+  }
+
+  /// Lowers a pure media state key (`media:...`, `media:A media:B`, or
+  /// `scheme:dark media:...`) into a simplified Dart boolean expression.
+  static String? pureMediaStateKeyToDart(String key) {
+    final parts = key.split(' ');
+    var hasDark = false;
+    final preds = <_MediaPred>[];
+    for (final p in parts) {
+      if (p == 'scheme:dark') {
+        hasDark = true;
+      } else if (p.startsWith('media:')) {
+        final ast = _MediaPred.parsePart(p);
+        if (ast == null) return null;
+        if (ast is _MediaAnd) {
+          preds.addAll(ast.items);
+        } else {
+          preds.add(ast);
+        }
+      } else {
+        return null;
+      }
+    }
+    if (preds.isEmpty) return null;
+    // Drop redundant conjuncts already implied by remaining conjuncts
+    // (e.g. `o=portrait & h<=920 & h<=680` -> `o=portrait & h<=680`).
+    final kept = List<_MediaPred>.of(preds);
+    for (var i = kept.length - 1; i >= 0; i--) {
+      if (kept.length <= 1) break;
+      final others = [for (var j = 0; j < kept.length; j++) if (j != i) kept[j]];
+      final rest = others.length == 1 ? others.single : _MediaAnd(others);
+      if (_MediaPred.implies(rest, kept[i])) kept.removeAt(i);
+    }
+    final mediaExpr = (kept.length == 1 ? kept.single : _MediaAnd(kept)).toDart();
+    if (!hasDark) return mediaExpr;
+    return 'context.isDark && ${mediaExpr.contains(' || ') ? '($mediaExpr)' : mediaExpr}';
+  }
+
+  /// Whether state key [a] logically implies pure media/scheme state key [b]
+  /// across all viewport widths and heights.
+  static bool mediaStateKeyImplies(String a, String b) {
+    if (a == b) return true;
+    final partsA = a.split(' ');
+    final partsB = b.split(' ');
+    final darkA = partsA.contains('scheme:dark');
+    final darkB = partsB.contains('scheme:dark');
+    if (darkB && !darkA) return false;
+    final predsB = <_MediaPred>[
+      for (final p in partsB)
+        if (p.startsWith('media:'))
+          if (_MediaPred.parsePart(p) case final ast?) ast,
+    ];
+    if (predsB.isEmpty) return darkB ? darkA : true;
+    final predsA = <_MediaPred>[
+      for (final p in partsA)
+        if (p.startsWith('media:'))
+          if (_MediaPred.parsePart(p) case final ast?) ast,
+    ];
+    if (predsA.isEmpty) return false;
+    final combinedA = predsA.length == 1 ? predsA.single : _MediaAnd(predsA);
+    final combinedB = predsB.length == 1 ? predsB.single : _MediaAnd(predsB);
+    return _MediaPred.implies(combinedA, combinedB);
+  }
+}
+
+/// Parsed representation of a canonical `media:<pred>` viewport predicate.
+sealed class _MediaPred {
+  const _MediaPred();
+
+  bool eval(double w, double h);
+  String toDart({bool parentIsOr = false, bool parentIsNot = false});
+  void collectThresholds(Set<double> heights, Set<double> ratios);
+
+  static _MediaPred? parsePart(String part) {
+    if (!part.startsWith('media:')) return null;
+    final src = part.substring(6).trim();
+    if (src.isEmpty) return null;
+    final p = _MediaPredParser(src);
+    final res = p.parseOr();
+    return res != null && p.atEnd ? res : null;
+  }
+
+  static bool implies(_MediaPred a, _MediaPred b) {
+    final hs = <double>{100, 600, 844, 1024, 1600};
+    final rs = <double>{1};
+    a.collectThresholds(hs, rs);
+    b.collectThresholds(hs, rs);
+    final sortedH = hs.where((x) => x > 0).toList()..sort();
+    final hBounds = <double>[0, ...sortedH, (sortedH.isEmpty ? 1000 : sortedH.last) + 1000];
+    final hSamples = <double>{};
+    for (var i = 0; i < hBounds.length; i++) {
+      final cur = hBounds[i];
+      if (cur > 0) hSamples.add(cur);
+      if (i + 1 < hBounds.length) {
+        final mid = (cur + hBounds[i + 1]) / 2;
+        if (mid > 0) hSamples.add(mid);
+      }
+    }
+    final sortedR = rs.where((x) => x > 0).toList()..sort();
+    final maxW = math.max(
+      4000.0,
+      (sortedH.isEmpty ? 1000.0 : sortedH.last) * (sortedR.isEmpty ? 1.0 : sortedR.last) + 1000.0,
+    );
+    for (final h in hSamples) {
+      final wCrits = <double>{1, maxW};
+      for (final r in sortedR) {
+        final w = h * r;
+        if (w >= 1 && w <= maxW) wCrits.add(w);
+      }
+      final sortedW = wCrits.toList()..sort();
+      final wSamples = <double>{};
+      for (var i = 0; i < sortedW.length; i++) {
+        wSamples.add(sortedW[i]);
+        if (i + 1 < sortedW.length && sortedW[i + 1] - sortedW[i] > 1e-6) {
+          wSamples.add((sortedW[i] + sortedW[i + 1]) / 2);
+        }
+      }
+      for (final w in wSamples) {
+        if (a.eval(w, h) && !b.eval(w, h)) return false;
+      }
+    }
+    return true;
+  }
+}
+
+final class _MediaOrient extends _MediaPred {
+  const _MediaOrient(this.portrait);
+  final bool portrait;
+  @override
+  bool eval(double w, double h) => portrait ? h >= w : w > h;
+  @override
+  String toDart({bool parentIsOr = false, bool parentIsNot = false}) {
+    final expr = portrait
+        ? 'MediaQuery.sizeOf(context).height >= MediaQuery.sizeOf(context).width'
+        : 'MediaQuery.sizeOf(context).width > MediaQuery.sizeOf(context).height';
+    return parentIsNot ? '($expr)' : expr;
+  }
+
+  @override
+  void collectThresholds(Set<double> heights, Set<double> ratios) => ratios.add(1);
+}
+
+final class _MediaHeight extends _MediaPred {
+  const _MediaHeight(this.op, this.val, this.raw);
+  final String op;
+  final double val;
+  final String raw;
+  @override
+  bool eval(double w, double h) => switch (op) {
+    '<' => h < val,
+    '<=' => h <= val,
+    '>' => h > val,
+    '>=' => h >= val,
+    _ => (h - val).abs() < 1e-6,
+  };
+  @override
+  String toDart({bool parentIsOr = false, bool parentIsNot = false}) {
+    final expr = 'MediaQuery.sizeOf(context).height $op $raw';
+    return parentIsNot ? '($expr)' : expr;
+  }
+
+  @override
+  void collectThresholds(Set<double> heights, Set<double> ratios) => heights.add(val);
+}
+
+final class _MediaRatio extends _MediaPred {
+  const _MediaRatio(this.op, this.num, this.den, this.rawNum, this.rawDen);
+  final String op;
+  final double num;
+  final double den;
+  final String rawNum;
+  final String? rawDen;
+  @override
+  bool eval(double w, double h) {
+    if (h <= 0) return false;
+    final ar = w / h;
+    final target = num / den;
+    return switch (op) {
+      '<' => ar < target - 1e-9,
+      '<=' => ar <= target + 1e-6,
+      '>' => ar > target + 1e-9,
+      '>=' => ar >= target - 1e-6,
+      _ => (ar - target).abs() < 1e-6,
+    };
+  }
+
+  @override
+  String toDart({bool parentIsOr = false, bool parentIsNot = false}) {
+    final rhs = rawDen == null ? rawNum : '$rawNum / $rawDen';
+    final cmp = op == '=='
+        ? '(MediaQuery.sizeOf(context).width / MediaQuery.sizeOf(context).height - $rhs).abs() < 1e-6'
+        : 'MediaQuery.sizeOf(context).width / MediaQuery.sizeOf(context).height $op $rhs';
+    final expr = 'MediaQuery.sizeOf(context).height > 0 && $cmp';
+    return (parentIsOr || parentIsNot) ? '($expr)' : expr;
+  }
+
+  @override
+  void collectThresholds(Set<double> heights, Set<double> ratios) => ratios.add(num / den);
+}
+
+final class _MediaNot extends _MediaPred {
+  const _MediaNot(this.inner);
+  final _MediaPred inner;
+  @override
+  bool eval(double w, double h) => !inner.eval(w, h);
+  @override
+  String toDart({bool parentIsOr = false, bool parentIsNot = false}) => '!${inner.toDart(parentIsNot: true)}';
+  @override
+  void collectThresholds(Set<double> heights, Set<double> ratios) => inner.collectThresholds(heights, ratios);
+}
+
+final class _MediaAnd extends _MediaPred {
+  const _MediaAnd(this.items);
+  final List<_MediaPred> items;
+  @override
+  bool eval(double w, double h) => items.every((it) => it.eval(w, h));
+  @override
+  String toDart({bool parentIsOr = false, bool parentIsNot = false}) {
+    final expr = items.map((it) => it is _MediaOr ? '(${it.toDart()})' : it.toDart()).join(' && ');
+    return (parentIsOr || parentIsNot) ? '($expr)' : expr;
+  }
+
+  @override
+  void collectThresholds(Set<double> heights, Set<double> ratios) {
+    for (final it in items) {
+      it.collectThresholds(heights, ratios);
+    }
+  }
+}
+
+final class _MediaOr extends _MediaPred {
+  const _MediaOr(this.items);
+  final List<_MediaPred> items;
+  @override
+  bool eval(double w, double h) => items.any((it) => it.eval(w, h));
+  @override
+  String toDart({bool parentIsOr = false, bool parentIsNot = false}) {
+    final expr = items.map((it) => it.toDart(parentIsOr: true)).join(' || ');
+    return parentIsNot ? '($expr)' : expr;
+  }
+
+  @override
+  void collectThresholds(Set<double> heights, Set<double> ratios) {
+    for (final it in items) {
+      it.collectThresholds(heights, ratios);
+    }
+  }
+}
+
+class _MediaPredParser {
+  _MediaPredParser(this.src);
+  final String src;
+  int pos = 0;
+  bool get atEnd => pos >= src.length;
+
+  _MediaPred? parseOr() {
+    final first = parseAnd();
+    if (first == null) return null;
+    final items = <_MediaPred>[first];
+    while (!atEnd && src[pos] == '|') {
+      pos++;
+      final next = parseAnd();
+      if (next == null) return null;
+      items.add(next);
+    }
+    return items.length == 1 ? items.single : _MediaOr(items);
+  }
+
+  _MediaPred? parseAnd() {
+    final first = parseUnary();
+    if (first == null) return null;
+    final items = <_MediaPred>[first];
+    while (!atEnd && src[pos] == '&') {
+      pos++;
+      final next = parseUnary();
+      if (next == null) return null;
+      items.add(next);
+    }
+    return items.length == 1 ? items.single : _MediaAnd(items);
+  }
+
+  _MediaPred? parseUnary() {
+    if (atEnd) return null;
+    if (src[pos] == '!') {
+      pos++;
+      final inner = parseUnary();
+      return inner == null ? null : _MediaNot(inner);
+    }
+    if (src[pos] == '(') {
+      pos++;
+      final inner = parseOr();
+      if (inner == null || atEnd || src[pos] != ')') return null;
+      pos++;
+      return inner;
+    }
+    final rest = src.substring(pos);
+    if (rest.startsWith('o=landscape')) {
+      pos += 'o=landscape'.length;
+      return const _MediaOrient(false);
+    }
+    if (rest.startsWith('o=portrait')) {
+      pos += 'o=portrait'.length;
+      return const _MediaOrient(true);
+    }
+    final hm = RegExp(r'^h(>=|<=|==|>|<)(\d+(?:\.\d+)?)').firstMatch(rest);
+    if (hm != null) {
+      pos += hm[0]!.length;
+      final v = double.tryParse(hm[2]!);
+      if (v == null) return null;
+      return _MediaHeight(hm[1]!, v, hm[2]!);
+    }
+    final arm = RegExp(r'^ar(>=|<=|==|>|<)(\d+(?:\.\d+)?)(?:/(\d+(?:\.\d+)?))?').firstMatch(rest);
+    if (arm != null) {
+      pos += arm[0]!.length;
+      final a = double.tryParse(arm[2]!);
+      final b = arm[3] == null ? 1.0 : double.tryParse(arm[3]!);
+      if (a == null || b == null || b <= 0) return null;
+      return _MediaRatio(arm[1]!, a, b, arm[2]!, arm[3]);
+    }
+    return null;
+  }
 }
 
 /// A private widget: its name, its parameters (name, type), the subtree
@@ -26274,7 +26785,8 @@ class _Variants {
 class _Group {
   _Group(this.key, {required this.anim, this.track = '', this.offset = 0, this.easing})
     : atoms = _atomsOf(key),
-      isDark = key == 'scheme:dark' || key.startsWith('scheme:dark ') || key.contains(' scheme:dark') {
+      isDark = key == 'scheme:dark' || key.startsWith('scheme:dark ') || key.contains(' scheme:dark'),
+      isPureMedia = Emitter.isPureMediaStateKey(key) {
     nonDarkAtoms = isDark ? {for (final a in atoms) if (a != 'scheme:dark') a} : atoms;
   }
   final String key;
@@ -26284,12 +26796,13 @@ class _Group {
   final String? easing;
   final Set<String> atoms;
   final bool isDark;
+  final bool isPureMedia;
   late final Set<String> nonDarkAtoms;
 
   static Set<String> _atomsOf(String key) {
     final out = <String>{};
     for (final part in key.split(' ')) {
-      if (part.startsWith('scheme:')) {
+      if (part.startsWith('scheme:') || part.startsWith('media:')) {
         out.add(part);
         continue;
       }

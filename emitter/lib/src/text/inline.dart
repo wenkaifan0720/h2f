@@ -879,6 +879,10 @@ extension _Inline on Emitter {
         if (activeLink != null && !inlineToggle && !inlineCallback && !(kn.tag == 'a' && kn.attrs.containsKey('href'))) {
           child = _ownerOf(activeLink, _tapOf(activeLink, child));
         }
+        final bottomBaseline = _baselineAtBottom(kn);
+        if (!options.referenceOnly && !bottomBaseline) {
+          child = _syncInlineAtomBaseline(child);
+        }
         spaces.content();
         out.add(
           Call(
@@ -890,7 +894,7 @@ extension _Inline on Emitter {
               // An inline-block that hides its overflow, or holds no line,
               // stands on its bottom margin edge (CSS 2.1 10.8.1): a
               // textarea, a select, a box of its own.
-              'ownBaseline': _baselineAtBottom(kn) ? const Lit('false') : null,
+              'ownBaseline': bottomBaseline ? const Lit('false') : null,
             },
           ),
         );
@@ -1270,6 +1274,128 @@ extension _Inline on Emitter {
       if (kn.kids.any((c) => c is Node && _isAbs(c))) stats.gap('absolute box inside an inline box');
     }
     return out;
+  }
+
+  /// Synchronizes layout baselines of baseline-aligned `InlineAtom` subtrees
+  /// whose inner `LineBox(ascent: a, child: Text(...))` received a paint-only
+  /// negative `Transform.translate(offset: Offset(dx, dy))` compensation from
+  /// `_Text` (`dy` in `[-1.5, -0.5]`).
+  ///
+  /// When Skia's reported baseline sits more than 0.5px below Blink's integer
+  /// ascent (`a - baseline < -0.5`), `RenderLineBox._box` clamps its internal
+  /// layout shift to `0` while `_Text` translates paint upward by `dy`. Inside
+  /// an `InlineFlow`, `InlineAtom` reads the child's layout baseline to align
+  /// against the line's strut; wrapping that `Transform.translate`/`LineBox`
+  /// pair in `TopBaseline(at: a)` exposes Blink's exact ascent `a` to
+  /// `InlineFlow` (both laid-out and dry) without altering size or paint.
+  X _syncInlineAtomBaseline(X root) {
+    const stopCalls = {
+      'InlineFlow',
+      'TopBaseline',
+      'MiddleBaseline',
+      'IgnoreBaseline',
+      'LastBaseline',
+      'Positioned',
+      'Positioned.fill',
+    };
+    X walk(X x) {
+      switch (x) {
+        case Sel s:
+          final non = walk(s.on);
+          final noff = walk(s.off);
+          if (identical(non, s.on) && identical(noff, s.off)) return s;
+          return Sel(s.attr, s.flag, non, noff, renames: s.renames, otherOn: s.otherOn)
+            ..why = s.why
+            ..sourceNode = s.sourceNode;
+        case Call c when c.name == 'Transform.translate':
+          final offset = c.named['offset'];
+          final inner = c.named['child'];
+          if (offset is Call &&
+              offset.name == 'Offset' &&
+              offset.pos.length == 2 &&
+              inner is Call &&
+              inner.name == 'LineBox') {
+            final dyLit = offset.pos[1];
+            final ascLit = inner.named['ascent'];
+            if (dyLit is Lit && ascLit is Lit) {
+              final dy = double.tryParse(dyLit.code.trim());
+              final asc = double.tryParse(ascLit.code.trim());
+              if (dy != null && dy <= -0.5 + 1e-4 && dy >= -1.5 - 1e-4 && asc != null && asc > 0) {
+                _usesCssBox = true;
+                return Call('TopBaseline', named: {'at': ascLit, 'child': c});
+              }
+            }
+          }
+          return c;
+        case Call c when stopCalls.contains(c.name):
+          return c;
+        case Call c:
+          X? nextChild;
+          var changed = false;
+          if (c.named['child'] case final ch?) {
+            nextChild = walk(ch);
+            if (!identical(nextChild, ch)) changed = true;
+          }
+          X? nextChildren;
+          if (c.named['children'] case final chs?) {
+            nextChildren = walk(chs);
+            if (!identical(nextChildren, chs)) changed = true;
+          }
+          if (!changed) return c;
+          return c.rebuild(
+            named: {
+              ...c.named,
+              if (nextChild != null) 'child': nextChild,
+              if (nextChildren != null) 'children': nextChildren,
+            },
+          );
+        case ListX l:
+          final next = [for (final it in l.items) walk(it)];
+          var changed = false;
+          for (var i = 0; i < l.items.length; i++) {
+            if (!identical(next[i], l.items[i])) {
+              changed = true;
+              break;
+            }
+          }
+          if (!changed) return l;
+          return l is TypedListX ? TypedListX(l.elementType, next) : ListX(next, flexOrder: l.flexOrder);
+        case Named nm:
+          final ni = walk(nm.inner);
+          return identical(ni, nm.inner) ? nm : Named(nm.name, ni);
+        case Ref r:
+          if (r.call != null) return r;
+          final nb = walk(r.body);
+          if (identical(nb, r.body)) return r;
+          final nr = Ref(
+            nb,
+            hint: r.hint,
+            forced: r.forced,
+            name: r.name,
+            id: r.id,
+            extractable: r.extractable,
+            pinned: r.pinned,
+            paintBoundary: r.paintBoundary,
+          );
+          if (_refNode[r] case final rn?) _refNode[nr] = rn;
+          _refs.add(nr);
+          return nr;
+        case Pick p:
+          final next = [for (final (w, v) in p.runs) (w, walk(v))];
+          var changed = false;
+          for (var i = 0; i < p.runs.length; i++) {
+            if (!identical(next[i].$2, p.runs[i].$2)) {
+              changed = true;
+              break;
+            }
+          }
+          return changed ? Pick(next, p.tokens) : p;
+        default:
+          return x;
+      }
+    }
+
+    return walk(root);
   }
 
   String _transformText(String s, Map<String, String> t) => switch (t['text-transform']) {

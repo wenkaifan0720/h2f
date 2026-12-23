@@ -1346,7 +1346,7 @@ extension _PureStates on Emitter {
           final out = <String>{};
           for (final m in RegExp(r"context\.isOn\('([^']*)'\)").allMatches(test)) {
             for (final part in m[1]!.split(' ')) {
-              if (part.isEmpty || part == 'scheme:dark' || part.startsWith(':')) continue;
+              if (part.isEmpty || part == 'scheme:dark' || part.startsWith('media:') || part.startsWith(':')) continue;
               if (ownerOf(part) case (final name, final at) when at == 0) out.add(name);
             }
           }
@@ -1705,7 +1705,7 @@ extension _PureStates on Emitter {
       bool isPause = false,
     }) {
       for (final part in key.split(' ')) {
-        if (part.isEmpty || part == 'scheme:dark') continue;
+        if (part.isEmpty || part == 'scheme:dark' || part.startsWith('media:')) continue;
         if (part.startsWith(':')) {
           if (curOwner != null) {
             recordAtom(
@@ -1754,7 +1754,7 @@ extension _PureStates on Emitter {
       var changed = false;
       for (var i = 0; i < parts.length; i++) {
         final p = parts[i];
-        if (p.isEmpty || p == 'scheme:dark' || p.startsWith(':')) continue;
+        if (p.isEmpty || p == 'scheme:dark' || p.startsWith('media:') || p.startsWith(':')) continue;
         if (ownerOf(p) case (final name, final at) when at == 0) {
           final to = ren[name];
           if (to != null && to != name) {
@@ -1770,7 +1770,7 @@ extension _PureStates on Emitter {
       final inDef = curDef != null;
       final seen = Map<X, Set<(String?, ForX?, Call?, String)>>.identity();
       void markWrite(String owner, String atom, bool inLoop) {
-        if (owner == 'scheme' || owner.isEmpty) return;
+        if (owner == 'scheme' || owner == 'media' || owner.isEmpty) return;
         ownerDefs.putIfAbsent(owner, () => <_Def?>{}).add(curDef);
         atomDefs.putIfAbsent((owner, atom), () => <_Def?>{}).add(curDef);
         if (inLoop) {
@@ -3694,6 +3694,12 @@ extension _PureStates on Emitter {
         if (rawPart.isEmpty) continue;
         if (rawPart == 'scheme:dark') {
           parts.add('context.isDark');
+          continue;
+        }
+        if (rawPart.startsWith('media:')) {
+          if (Emitter.mediaPredToDart(rawPart) case final expr?) {
+            parts.add(expr.contains(' || ') ? '($expr)' : expr);
+          }
           continue;
         }
         if (rawPart.startsWith('~toggle:')) {
@@ -7477,7 +7483,7 @@ extension _PureStates on Emitter {
         if (def != null && def.subst.containsKey(x)) return;
         if (!seen.add(x)) return;
         void mark(String o) {
-          if (o == 'scheme' || o.isEmpty || o.startsWith('~')) return;
+          if (o == 'scheme' || o == 'media' || o.isEmpty || o.startsWith('~')) return;
           ownerDefs.putIfAbsent(o, () => <_Def?>{}).add(def);
           if (inLoop) ownerInLoop.add(o);
         }

@@ -3,8 +3,18 @@ import type { Messages } from "./messages.ts";
 
 /** seen: every media query text read (whether it holds or not), for the width ranges */
 /** scheme: the preferred colour scheme (prefers-color-scheme), light unless a dark read asks; mediaRules: every @media
- *  rule's query an author sheet has, matching or not (the resolver's darkRule looks at CSSMediaRules only) */
-export type Env = { width: number; height: number; seen?: string[]; scheme?: "light" | "dark"; mediaRules?: string[] };
+ *  rule's query an author sheet has, matching or not (the resolver's darkRule looks at CSSMediaRules only);
+ *  deferHeightQueries: when true, height/orientation/aspect-ratio queries stay symbolic instead of freezing at
+ *  env.height; mediaPredicates: canonical `media:...` predicate keys forced true during a media-state read. */
+export type Env = {
+  width: number;
+  height: number;
+  seen?: string[];
+  scheme?: "light" | "dark";
+  mediaRules?: string[];
+  deferHeightQueries?: boolean;
+  mediaPredicates?: Set<string>;
+};
 
 /** Strip CSS block comments, keeping token separation per CSS Syntax 3. */
 function stripComments(s: string): string {
@@ -14,6 +24,12 @@ function stripComments(s: string): string {
 /** Whether a media query list holds at env. Unknown features count false and give a message. */
 export function mediaMatches(q: string, env: Env, msgs?: Messages, at = ""): boolean {
   env.seen?.push(q);
+  if (env.deferHeightQueries) {
+    const sym = evalSymbolicMedia(q, env, msgs, at);
+    if (typeof sym === "boolean") return sym;
+    if (!env.mediaPredicates) return false;
+    return env.mediaPredicates.has("media:" + serializeMediaPred(sym));
+  }
   const cleaned = stripComments(q).trim();
   const list = splitTopComma(cleaned);
   if (!list.length || (list.length === 1 && list[0] === "")) return true;
@@ -340,6 +356,395 @@ export function hasColorSchemeQuery(q: string): boolean {
   return /\bprefers-color-scheme\s*:\s*(?:dark|light)\b/i.test(cleaned);
 }
 
+/** Whether a media query list depends on viewport `height`, `orientation`, or `aspect-ratio`
+ *  (colon, boolean, or Media Queries 4 range syntax). */
+export function hasViewportHeightOrOrientationQuery(q: string): boolean {
+  const cleaned = stripComments(q);
+  return (
+    /\b(?:min-|max-)?(?:device-)?height\s*(?::|\))/i.test(cleaned) ||
+    /\b(?:min-|max-)?(?:device-)?aspect-ratio\s*(?::|\))/i.test(cleaned) ||
+    /\borientation\s*(?::|\))/i.test(cleaned) ||
+    /(?:[<>=]\s*height\b|\bheight\s*[<>=])/i.test(cleaned) ||
+    /(?:[<>=]\s*aspect-ratio\b|\baspect-ratio\s*[<>=])/i.test(cleaned)
+  );
+}
+
+export type MediaCmpOp = "<" | "<=" | ">" | ">=" | "==";
+export type MediaPredAtom =
+  | { kind: "o"; val: "portrait" | "landscape" }
+  | { kind: "h"; op: MediaCmpOp; val: number }
+  | { kind: "ar"; op: MediaCmpOp; num: number; den: number };
+
+export type MediaPred =
+  | MediaPredAtom
+  | { kind: "not"; inner: MediaPred }
+  | { kind: "and"; items: MediaPred[] }
+  | { kind: "or"; items: MediaPred[] };
+
+function cleanPredNum(x: number): number {
+  const r = Math.round(x * 1e4) / 1e4;
+  return Object.is(r, -0) ? 0 : r;
+}
+
+function fmtPredNum(x: number): string {
+  const r = cleanPredNum(x);
+  return Number.isInteger(r) ? String(r) : String(r);
+}
+
+function flipCmpOp(op: RangeOp): MediaCmpOp {
+  if (op === "<") return ">";
+  if (op === "<=") return ">=";
+  if (op === ">") return "<";
+  if (op === ">=") return "<=";
+  return "==";
+}
+
+function normCmpOp(op: RangeOp): MediaCmpOp {
+  return op === "=" ? "==" : op;
+}
+
+function negateCmpOp(op: MediaCmpOp): MediaCmpOp | null {
+  if (op === "<") return ">=";
+  if (op === "<=") return ">";
+  if (op === ">") return "<=";
+  if (op === ">=") return "<";
+  return null;
+}
+
+function parseRatioFrac(v: string, env: { width: number; height: number }): { num: number; den: number } | null {
+  const s = stripComments(v).trim();
+  const frac = /^([\d.]+)\s*\/\s*([\d.]+)$/.exec(s);
+  if (frac) {
+    const a = Number.parseFloat(frac[1]!);
+    const b = Number.parseFloat(frac[2]!);
+    if (Number.isFinite(a) && Number.isFinite(b) && a > 0 && b > 0) {
+      return { num: cleanPredNum(a), den: cleanPredNum(b) };
+    }
+    return null;
+  }
+  const ev = evalMediaExpr(s, env);
+  if (ev && ev.dim === 0 && ev.v > 0) return { num: cleanPredNum(ev.v), den: 1 };
+  return null;
+}
+
+function predRank(p: MediaPred): number {
+  if (p.kind === "o") return 0;
+  if (p.kind === "h") return 1;
+  if (p.kind === "ar") return 2;
+  if (p.kind === "not") return 3;
+  if (p.kind === "and") return 4;
+  return 5;
+}
+
+/** Serialize a symbolic media predicate into a canonical colon-free, space-free token
+ *  (e.g. `o=landscape&h>=760`, `o=portrait&h<=920`, `h<=680`, `ar>=16/9`). */
+export function serializeMediaPred(p: MediaPred): string {
+  switch (p.kind) {
+    case "o":
+      return `o=${p.val}`;
+    case "h":
+      return `h${p.op}${fmtPredNum(p.val)}`;
+    case "ar":
+      return p.den === 1 ? `ar${p.op}${fmtPredNum(p.num)}` : `ar${p.op}${fmtPredNum(p.num)}/${fmtPredNum(p.den)}`;
+    case "not": {
+      const s = serializeMediaPred(p.inner);
+      return p.inner.kind === "and" || p.inner.kind === "or" || p.inner.kind === "not" ? `!(${s})` : `!(${s})`;
+    }
+    case "and":
+      return p.items.map((it) => (it.kind === "or" ? `(${serializeMediaPred(it)})` : serializeMediaPred(it))).join("&");
+    case "or":
+      return p.items.map((it) => serializeMediaPred(it)).join("|");
+  }
+}
+
+function predNot(x: boolean | MediaPred): boolean | MediaPred {
+  if (typeof x === "boolean") return !x;
+  if (x.kind === "not") return x.inner;
+  if (x.kind === "o") return { kind: "o", val: x.val === "portrait" ? "landscape" : "portrait" };
+  if (x.kind === "h") {
+    const neg = negateCmpOp(x.op);
+    if (neg) return { kind: "h", op: neg, val: x.val };
+  }
+  if (x.kind === "ar") {
+    const neg = negateCmpOp(x.op);
+    if (neg) return { kind: "ar", op: neg, num: x.num, den: x.den };
+  }
+  return { kind: "not", inner: x };
+}
+
+function predAnd(xs: (boolean | MediaPred)[]): boolean | MediaPred {
+  const flat: MediaPred[] = [];
+  for (const x of xs) {
+    if (x === false) return false;
+    if (x === true) continue;
+    if (x.kind === "and") flat.push(...x.items);
+    else flat.push(x);
+  }
+  if (!flat.length) return true;
+  const byKey = new Map<string, MediaPred>();
+  for (const item of flat) byKey.set(serializeMediaPred(item), item);
+  const uniq = [...byKey.values()].sort(
+    (a, b) => predRank(a) - predRank(b) || serializeMediaPred(a).localeCompare(serializeMediaPred(b)),
+  );
+  if (uniq.length === 1) return uniq[0]!;
+  return { kind: "and", items: uniq };
+}
+
+function predOr(xs: (boolean | MediaPred)[]): boolean | MediaPred {
+  const flat: MediaPred[] = [];
+  for (const x of xs) {
+    if (x === true) return true;
+    if (x === false) continue;
+    if (x.kind === "or") flat.push(...x.items);
+    else flat.push(x);
+  }
+  if (!flat.length) return false;
+  const byKey = new Map<string, MediaPred>();
+  for (const item of flat) byKey.set(serializeMediaPred(item), item);
+  const uniq = [...byKey.values()].sort(
+    (a, b) => predRank(a) - predRank(b) || serializeMediaPred(a).localeCompare(serializeMediaPred(b)),
+  );
+  if (uniq.length === 1) return uniq[0]!;
+  return { kind: "or", items: uniq };
+}
+
+/** Combine two symbolic media predicates into a simplified canonical conjunction. */
+export function combineMediaPreds(a: MediaPred, b: MediaPred): boolean | MediaPred {
+  const combined = predAnd([a, b]);
+  if (typeof combined === "boolean") return combined;
+  if (!isMediaPredSatisfiable(combined, [a, b])) return false;
+  // Drop any conjunct already implied by the remaining conjuncts (e.g. `h<=680 & h<=920` -> `h<=680`).
+  if (combined.kind === "and" && combined.items.length > 1) {
+    const kept = [...combined.items];
+    for (let i = kept.length - 1; i >= 0; i--) {
+      if (kept.length <= 1) break;
+      const others = kept.filter((_, idx) => idx !== i);
+      const rest = others.length === 1 ? others[0]! : ({ kind: "and", items: others } as MediaPred);
+      if (mediaPredImplies(rest, kept[i]!, [a, b])) kept.splice(i, 1);
+    }
+    return kept.length === 1 ? kept[0]! : { kind: "and", items: kept };
+  }
+  return combined;
+}
+
+function evalSymbolicFeature(f: string, env: Env, msgs?: Messages, at = ""): boolean | MediaPred {
+  const staticEnv = { width: env.width, height: NaN };
+  const range = parseRangeFeature(f);
+  if (range) {
+    if (range.name === "height") {
+      const atoms: MediaPred[] = [];
+      if (range.left !== undefined) {
+        const a = px(range.left, staticEnv);
+        if (a === null) return false;
+        atoms.push({ kind: "h", op: flipCmpOp(range.op1!), val: cleanPredNum(a) });
+      }
+      if (range.right !== undefined) {
+        const b = px(range.right, staticEnv);
+        if (b === null) return false;
+        atoms.push({ kind: "h", op: normCmpOp(range.op2!), val: cleanPredNum(b) });
+      }
+      return predAnd(atoms);
+    }
+    if (range.name === "aspect-ratio") {
+      const atoms: MediaPred[] = [];
+      if (range.left !== undefined) {
+        const a = parseRatioFrac(range.left, staticEnv);
+        if (a === null) return false;
+        atoms.push({ kind: "ar", op: flipCmpOp(range.op1!), num: a.num, den: a.den });
+      }
+      if (range.right !== undefined) {
+        const b = parseRatioFrac(range.right, staticEnv);
+        if (b === null) return false;
+        atoms.push({ kind: "ar", op: normCmpOp(range.op2!), num: b.num, den: b.den });
+      }
+      return predAnd(atoms);
+    }
+    return feature(f, env, msgs, at);
+  }
+  const m = /^([a-z-]+)\s*(?::\s*(.+))?$/.exec(f);
+  if (!m) { msgs?.add(at, "media feature not read: (" + f + ")"); return false; }
+  const name = m[1]!, v = (m[2] ?? "").trim();
+  const hDim = /^(min-|max-)?(device-)?height$/.exec(name);
+  if (hDim) {
+    if (!v) return true;
+    const n = px(v, staticEnv);
+    if (n === null) { msgs?.add(at, "media value not read: (" + f + ")"); return false; }
+    const op: MediaCmpOp = hDim[1] === "min-" ? ">=" : hDim[1] === "max-" ? "<=" : "==";
+    return { kind: "h", op, val: cleanPredNum(n) };
+  }
+  const ar = /^(min-|max-)?(device-)?aspect-ratio$/.exec(name);
+  if (ar) {
+    if (!v) return true;
+    const r = parseRatioFrac(v, staticEnv);
+    if (r === null) { msgs?.add(at, "media value not read: (" + f + ")"); return false; }
+    const op: MediaCmpOp = ar[1] === "min-" ? ">=" : ar[1] === "max-" ? "<=" : "==";
+    return { kind: "ar", op, num: r.num, den: r.den };
+  }
+  if (name === "orientation") {
+    if (!v) return true;
+    if (v === "portrait" || v === "landscape") return { kind: "o", val: v };
+    return false;
+  }
+  return feature(f, env, msgs, at);
+}
+
+function evalSymbolicCondition(s: string, env: Env, msgs?: Messages, at = ""): boolean | MediaPred {
+  s = s.trim();
+  if (s.startsWith("not ")) return predNot(evalSymbolicCondition(s.slice(4), env, msgs, at));
+  const parts: string[] = [];
+  const ops: string[] = [];
+  let d = 0, start = 0;
+  for (let i = 0; i < s.length; i++) {
+    const c = s[i];
+    if (c === "(") { if (d === 0) start = i; d++; }
+    else if (c === ")") { d--; if (d === 0) parts.push(s.slice(start + 1, i)); }
+    else if (d === 0) {
+      const rest = s.slice(i);
+      const o = /^\s*(and|or)\s+/.exec(rest);
+      if (o) { ops.push(o[1]!); i += o[0].length - 1; }
+    }
+  }
+  if (!parts.length) { msgs?.add(at, "media condition not read: " + s); return false; }
+  const vals = parts.map((p) =>
+    /^\s*\(|^\s*not\s|\s(and|or)\s/.test(p) && !/^[a-z-]+\s*:/.test(p.trim())
+      ? evalSymbolicCondition(p, env, msgs, at)
+      : evalSymbolicFeature(p.trim(), env, msgs, at),
+  );
+  if (ops.includes("or")) return predOr(vals);
+  return predAnd(vals);
+}
+
+function evalSymbolicQuery(q: string, env: Env, msgs?: Messages, at = ""): boolean | MediaPred {
+  let s = q.toLowerCase().trim();
+  let not = false;
+  if (s.startsWith("not ")) { not = true; s = s.slice(4).trim(); }
+  if (s.startsWith("only ")) s = s.slice(5).trim();
+  const m = /^(all|screen|print|speech|tv|projection|handheld)\b\s*(?:and\s+)?/.exec(s);
+  let typeOk = true;
+  if (m) { typeOk = m[1] === "all" || m[1] === "screen"; s = s.slice(m[0].length); }
+  const ok: boolean | MediaPred = !typeOk ? false : s === "" ? true : evalSymbolicCondition(s, env, msgs, at);
+  return not ? predNot(ok) : ok;
+}
+
+/** Partially evaluate a media query list at fixed `(env.width, env.scheme)` while keeping
+ *  height/orientation/aspect-ratio conditions symbolic. */
+export function evalSymbolicMedia(q: string, env: Env, msgs?: Messages, at = ""): boolean | MediaPred {
+  const cleaned = stripComments(q).trim();
+  const list = splitTopComma(cleaned);
+  if (!list.length || (list.length === 1 && list[0] === "")) return true;
+  const res = predOr(list.map((one) => evalSymbolicQuery(one.trim(), env, msgs, at)));
+  if (typeof res === "boolean") return res;
+  if (!isMediaPredSatisfiable(res, [res])) return false;
+  const neg = predNot(res);
+  if (typeof neg !== "boolean" && !isMediaPredSatisfiable(neg, [res])) return true;
+  return res;
+}
+
+/** Evaluate a symbolic predicate at concrete viewport `(w, h)`. */
+export function evalMediaPredAt(p: MediaPred, w: number, h: number): boolean {
+  switch (p.kind) {
+    case "o":
+      return p.val === "portrait" ? h >= w : w > h;
+    case "h":
+      return p.op === "<" ? h < p.val : p.op === "<=" ? h <= p.val : p.op === ">" ? h > p.val : p.op === ">=" ? h >= p.val : Math.abs(h - p.val) < 1e-6;
+    case "ar": {
+      if (h <= 0) return false;
+      const ar = w / h;
+      const target = p.num / p.den;
+      return p.op === "<" ? ar < target - 1e-9 : p.op === "<=" ? ar <= target + 1e-6 : p.op === ">" ? ar > target + 1e-9 : p.op === ">=" ? ar >= target - 1e-6 : Math.abs(ar - target) < 1e-6;
+    }
+    case "not":
+      return !evalMediaPredAt(p.inner, w, h);
+    case "and":
+      return p.items.every((it) => evalMediaPredAt(it, w, h));
+    case "or":
+      return p.items.some((it) => evalMediaPredAt(it, w, h));
+  }
+}
+
+function collectPredThresholds(preds: MediaPred[]): { heights: number[]; ratios: number[] } {
+  const hs = new Set<number>([100, 600, 844, 1024, 1600]);
+  const rs = new Set<number>([1]);
+  const walk = (p: MediaPred) => {
+    if (p.kind === "h") hs.add(p.val);
+    else if (p.kind === "ar") rs.add(p.num / p.den);
+    else if (p.kind === "not") walk(p.inner);
+    else if (p.kind === "and" || p.kind === "or") for (const it of p.items) walk(it);
+  };
+  for (const p of preds) walk(p);
+  return { heights: [...hs].filter((x) => x > 0).sort((a, b) => a - b), ratios: [...rs].filter((x) => x > 0).sort((a, b) => a - b) };
+}
+
+function samplePointsForPreds(preds: MediaPred[], wMin = 0, wMax: number | null = null): { w: number; h: number }[] {
+  const { heights, ratios } = collectPredThresholds(preds);
+  const hSamples = new Set<number>();
+  const hBounds = [0, ...heights, (heights[heights.length - 1] ?? 1000) + 1000];
+  for (let i = 0; i < hBounds.length; i++) {
+    const cur = hBounds[i]!;
+    if (cur > 0) hSamples.add(cur);
+    if (i + 1 < hBounds.length) {
+      const mid = (cur + hBounds[i + 1]!) / 2;
+      if (mid > 0) hSamples.add(mid);
+    }
+  }
+  const loW = Math.max(1, wMin);
+  const hiW = wMax !== null ? Math.max(loW, wMax) : Math.max(4000, (heights[heights.length - 1] ?? 1000) * (ratios[ratios.length - 1] ?? 1) + 1000);
+  const pts: { w: number; h: number }[] = [];
+  for (const h of hSamples) {
+    const wCrits = new Set<number>([loW, hiW]);
+    for (const r of ratios) {
+      const w = h * r;
+      if (w >= loW && w <= hiW) wCrits.add(w);
+    }
+    const sortedW = [...wCrits].sort((a, b) => a - b);
+    const wSamples = new Set<number>();
+    for (let i = 0; i < sortedW.length; i++) {
+      const cur = sortedW[i]!;
+      wSamples.add(cur);
+      if (i + 1 < sortedW.length) {
+        const next = sortedW[i + 1]!;
+        if (next - cur > 1e-6) wSamples.add((cur + next) / 2);
+      }
+    }
+    for (const w of wSamples) pts.push({ w, h });
+  }
+  return pts;
+}
+
+/** Whether symbolic predicate `p` can hold at any viewport `(w, h)` within width bounds `[wMin, wMax]`. */
+export function isMediaPredSatisfiable(p: MediaPred, contextPreds: MediaPred[] = [p], wMin = 0, wMax: number | null = null): boolean {
+  const pts = samplePointsForPreds([...contextPreds, p], wMin, wMax);
+  return pts.some(({ w, h }) => evalMediaPredAt(p, w, h));
+}
+
+/** Whether `a` logically implies `b` at every viewport `(w, h)` within width bounds `[wMin, wMax]`. */
+export function mediaPredImplies(a: MediaPred, b: MediaPred, contextPreds: MediaPred[] = [a, b], wMin = 0, wMax: number | null = null): boolean {
+  const pts = samplePointsForPreds([...contextPreds, a, b], wMin, wMax);
+  return pts.every(({ w, h }) => !evalMediaPredAt(a, w, h) || evalMediaPredAt(b, w, h));
+}
+
+/** Extract distinct canonical runtime `media:...` predicates from media queries at fixed `(width, scheme)`,
+ *  preserving stylesheet declaration order (capped at `maxPreds`). */
+export function extractMediaPredicates(
+  queries: string[],
+  env: { width: number; height: number; scheme?: "light" | "dark" },
+  maxPreds = 16,
+): { key: string; pred: MediaPred }[] {
+  const out: { key: string; pred: MediaPred }[] = [];
+  const seen = new Set<string>();
+  for (const q of queries) {
+    if (!hasViewportHeightOrOrientationQuery(q)) continue;
+    const sym = evalSymbolicMedia(q, env);
+    if (typeof sym === "boolean") continue;
+    const key = "media:" + serializeMediaPred(sym);
+    if (seen.has(key)) continue;
+    seen.add(key);
+    out.push({ key, pred: sym });
+    if (out.length >= maxPreds) break;
+  }
+  return out;
+}
+
 /** (M2) The width ranges a page's media texts make, as the resolver's breakpoints() reads them: each min-width,
  *  max-width or range-syntax width bound an integer boundary b (the predicate changes between b-1 and b); em and rem
  *  count 16px. Fractional boundaries also carry optional exact metadata (`minExact`/`maxExact`/`minExclusive`/`maxExclusive`)
@@ -584,7 +989,7 @@ function solveWidthExprRoots(expr: string, envHeight: number): number[] {
 }
 
 /** Collect exact real-valued cut points (with left/right inclusivity) for all media queries. */
-function collectWidthCuts(media: string[], envHeight = 844): Map<number, WidthCut> {
+function collectWidthCuts(media: string[], envHeight = 844, deferHeightQueries = false): Map<number, WidthCut> {
   const cuts = new Map<number, WidthCut>();
   const addCut = (rawV: number | null, before: boolean, after: boolean) => {
     if (rawV === null || !Number.isFinite(rawV)) return;
@@ -653,12 +1058,14 @@ function collectWidthCuts(media: string[], envHeight = 844): Map<number, WidthCu
             if (range.left !== undefined) handleSide(range.left, range.op1!, true);
             if (range.right !== undefined) handleSide(range.right, range.op2!, false);
           } else if (range && range.name === "aspect-ratio") {
-            const handleAr = (expr: string) => {
-              const r = ratio(expr, evalEnv);
-              if (r !== null && envHeight > 0) recordDynCandidate(fullQuery, r * envHeight);
-            };
-            if (range.left !== undefined) handleAr(range.left);
-            if (range.right !== undefined) handleAr(range.right);
+            if (!deferHeightQueries) {
+              const handleAr = (expr: string) => {
+                const r = ratio(expr, evalEnv);
+                if (r !== null && envHeight > 0) recordDynCandidate(fullQuery, r * envHeight);
+              };
+              if (range.left !== undefined) handleAr(range.left);
+              if (range.right !== undefined) handleAr(range.right);
+            }
           } else {
             const mm = /^(min-|max-)?(?:device-)?width\s*:\s*(.+)$/.exec(inner);
             if (mm) {
@@ -683,10 +1090,12 @@ function collectWidthCuts(media: string[], envHeight = 844): Map<number, WidthCu
             } else {
               const ar = /^(min-|max-)?(?:device-)?aspect-ratio\s*:\s*(.+)$/.exec(inner);
               if (ar) {
-                const r = ratio(ar[2]!.trim(), evalEnv);
-                if (r !== null && envHeight > 0) recordDynCandidate(fullQuery, r * envHeight);
+                if (!deferHeightQueries) {
+                  const r = ratio(ar[2]!.trim(), evalEnv);
+                  if (r !== null && envHeight > 0) recordDynCandidate(fullQuery, r * envHeight);
+                }
               } else if (/^orientation\s*:\s*(portrait|landscape)$/.test(inner)) {
-                if (envHeight > 0) recordDynCandidate(fullQuery, envHeight);
+                if (!deferHeightQueries && envHeight > 0) recordDynCandidate(fullQuery, envHeight);
               } else if (inner.includes("(")) {
                 scanParens(inner, fullQuery);
               }
@@ -700,7 +1109,9 @@ function collectWidthCuts(media: string[], envHeight = 844): Map<number, WidthCu
 
   for (const text of media) {
     const cleaned = stripComments(text).toLowerCase();
-    const isDynamic = /(?:s|l|d)?(?:vw|vi|vmin|vmax)\b|\borientation\b|\baspect-ratio\b/i.test(cleaned);
+    const isDynamic = deferHeightQueries
+      ? /(?:s|l|d)?(?:vw|vi|vmin|vmax)\b/i.test(cleaned)
+      : /(?:s|l|d)?(?:vw|vi|vmin|vmax)\b|\borientation\b|\baspect-ratio\b/i.test(cleaned);
     if (isDynamic && !dynamicQueries.has(cleaned)) dynamicQueries.set(cleaned, new Set());
     scanParens(cleaned, cleaned);
   }
@@ -709,7 +1120,11 @@ function collectWidthCuts(media: string[], envHeight = 844): Map<number, WidthCu
     const probeDynamic = (q: string, cands: Set<number>) => {
       const schemes: ("light" | "dark")[] = hasColorSchemeQuery(q) ? ["light", "dark"] : ["light"];
       for (const scheme of schemes) {
-        const evalAt = (w: number) => mediaMatches(q, { width: w, height: envHeight, scheme });
+        const evalAt = (w: number): string | boolean => {
+          if (!deferHeightQueries) return mediaMatches(q, { width: w, height: envHeight, scheme });
+          const sym = evalSymbolicMedia(q, { width: w, height: envHeight, scheme });
+          return typeof sym === "boolean" ? sym : "media:" + serializeMediaPred(sym);
+        };
         // 1. Verify every algebraically solved candidate width exactly (catches equality roots like `width = calc(50vw + 201px)` -> 402
         //    and fractional crossings like `400.5` without adding false cuts from inactive min/max/clamp branches).
         for (const c of cands) {
@@ -772,14 +1187,14 @@ function collectWidthCuts(media: string[], envHeight = 844): Map<number, WidthCu
 }
 
 /** Exact (potentially fractional) critical width boundaries for a page's media queries. */
-export function exactWidthBounds(media: string[], envHeight = 844): number[] {
-  const cuts = collectWidthCuts(media, envHeight);
+export function exactWidthBounds(media: string[], envHeight = 844, deferHeightQueries = false): number[] {
+  const cuts = collectWidthCuts(media, envHeight, deferHeightQueries);
   return [...cuts.keys()].filter((b) => b > 0).sort((a, b) => a - b);
 }
 
 /** Integer viewport width boundaries (legacy contract: each boundary b is where integer widths flip between b-1 and b). */
-export function widthBounds(media: string[], envHeight = 844): number[] {
-  const cuts = collectWidthCuts(media, envHeight);
+export function widthBounds(media: string[], envHeight = 844, deferHeightQueries = false): number[] {
+  const cuts = collectWidthCuts(media, envHeight, deferHeightQueries);
   const bounds = new Set<number>();
   for (const [v, { before, after }] of cuts) {
     if (before) bounds.add(Math.ceil(v - 1e-9));
@@ -800,8 +1215,8 @@ export function inWidthRange(
   return loOk && hiOk;
 }
 
-export function widthRanges(media: string[], base: number, widths: number[], extraBounds: number[] = [], envHeight = 844): WidthRange[] {
-  const cuts = collectWidthCuts(media, envHeight);
+export function widthRanges(media: string[], base: number, widths: number[], extraBounds: number[] = [], envHeight = 844, deferHeightQueries = false): WidthRange[] {
+  const cuts = collectWidthCuts(media, envHeight, deferHeightQueries);
   for (const eb of extraBounds) {
     if (!Number.isFinite(eb) || eb <= 0) continue;
     const v = cleanBound(eb);

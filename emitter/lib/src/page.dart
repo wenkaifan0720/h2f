@@ -1059,7 +1059,7 @@ class Node extends Kid {
 
   static List<String> _ownerAtomKeys(String part) {
     final at = part.indexOf(':');
-    if (at <= 0 || part.startsWith('scheme:')) return [part];
+    if (at <= 0 || part.startsWith('scheme:') || part.startsWith('media:')) return [part];
     final owner = part.substring(0, at);
     final s = part.substring(at + 1);
     final atoms = <String>[];
