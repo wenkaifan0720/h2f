@@ -707,6 +707,7 @@ class Node extends Kid {
     this.parts,
     this.placeholder,
     this.marker,
+    this.backdrop,
     this.markerPosition,
     this.markerSymbol,
     this.fileButton,
@@ -822,6 +823,9 @@ class Node extends Kid {
         ..markerPosition = str(m['position']) ?? 'outside'
         ..markerSymbol = str(m['symbol']);
     }
+    if (((j['pseudo'] as Map?) ?? const {})['backdrop'] case final Map<String, dynamic> bd) {
+      n.backdrop = Node.fromJson(bd, n)..pseudo = 'backdrop';
+    }
     if (((j['parts'] as Map?) ?? const {})['file-selector-button'] case final Map<String, dynamic> fb) {
       n.fileButton = Node(
         id: null,
@@ -902,9 +906,9 @@ class Node extends Kid {
       for (final k in kids)
         if (k is Run) {'text': k.text} else if (k is Node && k.pseudo == null) k.toJson(),
     ],
-    if (placeholder != null || marker != null || elementKids.any((k) => k.pseudo != null))
+    if (placeholder != null || marker != null || backdrop != null || elementKids.any((k) => k.pseudo != null))
       'pseudo': {
-        for (final k in [...elementKids, ?placeholder, ?marker])
+        for (final k in [...elementKids, ?placeholder, ?marker, ?backdrop])
           if (k.pseudo != null) k.pseudo!: k.toJson(),
       },
   };
@@ -952,6 +956,9 @@ class Node extends Kid {
 
   /// FORMAT v2.5: a list item's `::marker` pseudo-element (`outside` or `inside`).
   Node? marker;
+
+  /// FORMAT v2: a top-layer element's `::backdrop` pseudo-element.
+  Node? backdrop;
 
   /// `outside` or `inside` for a `::marker` pseudo-element.
   String? markerPosition;
@@ -1350,6 +1357,26 @@ class Node extends Kid {
       }
       n.marker = mk;
     }
+    if (backdrop != null) {
+      final bdBase = base.backdrop ?? backdrop!;
+      final bdBand = bdBase.bandAt(width);
+      final bdExtra = bdBand?.states ?? const <String, StyleDiff>{};
+      final (bs, bt) = bdBase._overlaid(key, {...bdBase.style}, bdBase.text, bdExtra, n);
+      n.backdrop =
+          bdBase._copy(
+              n,
+              bs,
+              bt,
+              bdBase._svgIn(key, bdBase.svg, bdExtra),
+              bdBase._attrsIn(key, bdBase.attrs, bdExtra),
+              null,
+              null,
+              [key],
+              bdExtra,
+            )
+            ..active = [...bdBase.active, key]
+            ..frame = bdBase.frame;
+    }
     return n;
   }
 
@@ -1361,6 +1388,7 @@ class Node extends Kid {
         ..frame = frame;
       n.placeholder = placeholder?._overlayOnBand(key, width, n, baseBandById, hintIds);
       n.marker = marker?._overlayOnBand(key, width, n, baseBandById, hintIds);
+      n.backdrop = backdrop?._overlayOnBand(key, width, n, baseBandById, hintIds);
       for (final k in kids) {
         n.kids.add(k is Node ? k._overlayOnBand(key, width, n, baseBandById, hintIds) : k);
       }
@@ -1427,6 +1455,26 @@ class Node extends Kid {
       }
       n.marker = mk;
     }
+    if (backdrop != null) {
+      final bdBase = base.backdrop ?? backdrop!;
+      final bdBand = bdBase.bandAt(width);
+      final bdExtra = bdBand?.states ?? const <String, StyleDiff>{};
+      final (bs, bt) = bdBase._overlaid(key, {...bdBase.style}, bdBase.text, bdExtra, n);
+      n.backdrop =
+          bdBase._copy(
+              n,
+              bs,
+              bt,
+              bdBase._svgIn(key, bdBase.svg, bdExtra),
+              bdBase._attrsIn(key, bdBase.attrs, bdExtra),
+              null,
+              null,
+              [key],
+              bdExtra,
+            )
+            ..active = [...bdBase.active, key]
+            ..frame = bdBase.frame;
+    }
     if (nextContent != null) {
       for (final k in kids) {
         if (k is Node) n.kids.add(k._overlayOnBand(key, width, n, baseBandById, hintIds));
@@ -1456,6 +1504,7 @@ class Node extends Kid {
       ..frame = frame;
     n.placeholder = placeholder?.inState(key, n);
     n.marker = marker?.inState(key, n);
+    n.backdrop = backdrop?.inState(key, n);
     if (nextContent != null) {
       for (final k in kids) {
         if (k is Node) n.kids.add(k.inState(key, n));
@@ -1489,6 +1538,7 @@ class Node extends Kid {
       ..frame = mine ? keyframe : frame;
     n.placeholder = placeholder?.atFrame(target, keyframe, n);
     n.marker = marker?.atFrame(target, keyframe, n);
+    n.backdrop = backdrop?.atFrame(target, keyframe, n);
     for (final k in kids) {
       n.kids.add(k is Node ? k.atFrame(target, keyframe, n) : k);
     }
@@ -1523,6 +1573,7 @@ class Node extends Kid {
       ..frame = frame;
     n.placeholder = placeholder?.atWidth(width, n);
     n.marker = marker?.atWidth(width, n);
+    n.backdrop = backdrop?.atWidth(width, n);
     for (final k in kids) {
       n.kids.add(k is Node ? k.atWidth(width, n) : k);
     }

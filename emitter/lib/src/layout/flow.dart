@@ -19,6 +19,7 @@ extension _Flow on Emitter {
   /// grids), with at least two children that are visible in some state.
   bool _hasConditionalChildren(Node n) {
     final orig = (n.id == null ? null : _origin[n.id]) ?? n;
+    if (orig.tag == 'details' && orig.kids.any((k) => k is Run && k.text.trim().isNotEmpty)) return true;
     var dynamicKids = 0;
     var everVisible = 0;
     for (final k in orig.kids) {
@@ -39,8 +40,10 @@ extension _Flow on Emitter {
   List<Kid> _inFlow(Node n) {
     final kids = <Kid>[];
     void collect(Node parent) {
+      final closedDetails = parent.tag == 'details' && !parent.attrs.containsKey('open');
       for (final k in parent.kids) {
         if (k is Run) {
+          if (closedDetails) continue;
           kids.add(k);
         } else if (k is Node && !_isAbs(k) && !_isSrHiddenInput(k)) {
           if (identical(k, _hoistedLegend)) continue;
@@ -56,6 +59,13 @@ extension _Flow on Emitter {
     }
 
     collect(n);
+    // HTML §4.11.1: the first direct `<summary>` child renders before all other `<details>` content.
+    if (n.tag == 'details') {
+      final sumIdx = kids.indexWhere((k) => k is Node && k.tag == 'summary' && identical(k.parent, n));
+      if (sumIdx > 0) {
+        kids.insert(0, kids.removeAt(sumIdx));
+      }
+    }
     int order(Kid k) => k is Node ? (int.tryParse(k['order'] ?? '') ?? 0) : 0;
     if (!const {'flex', 'inline-flex', 'grid', 'inline-grid'}.contains(_display(n)) ||
         kids.every((k) => order(k) == 0)) {
@@ -103,8 +113,10 @@ extension _Flow on Emitter {
     }
 
     void collect(Node parent) {
+      final closedDetails = parent.tag == 'details' && !parent.attrs.containsKey('open');
       for (final k in parent.kids) {
         if (k is Run) {
+          if (closedDetails) continue;
           entries.add((k, 0, docOf(k)));
         } else if (k is Node && !_isAbs(k) && !_isSrHiddenInput(k)) {
           if (identical(k, _hoistedLegend)) continue;
@@ -120,6 +132,14 @@ extension _Flow on Emitter {
     }
 
     collect(n);
+    if (n.tag == 'details') {
+      final sumIdx = entries.indexWhere(
+        (e) => e.$1 is Node && (e.$1 as Node).tag == 'summary' && identical((e.$1 as Node).parent, n),
+      );
+      if (sumIdx > 0) {
+        entries.insert(0, entries.removeAt(sumIdx));
+      }
+    }
     if (!const {'flex', 'inline-flex', 'grid', 'inline-grid'}.contains(_display(n)) ||
         entries.every((e) => e.$2 == 0)) {
       return entries;
@@ -341,6 +361,12 @@ extension _Flow on Emitter {
       }
 
       collectAll(n);
+      if (n.tag == 'details') {
+        final sumIdx = kids.indexWhere((k) => k is Node && k.tag == 'summary' && identical(k.parent, n));
+        if (sumIdx > 0) {
+          kids.insert(0, kids.removeAt(sumIdx));
+        }
+      }
     }
     if (_multiColumn(n, kids) case final columns?) return columns;
     // A flow that places floats, or a plain block in one: css_box's FloatFlow.

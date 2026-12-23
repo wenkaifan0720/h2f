@@ -1527,7 +1527,26 @@ extension _Inline on Emitter {
     return const {};
   }
 
-  ({String family, bool systemOnly}) _resolveFamily(String? v) {
+  static const _genericFontKeywords = {
+    'sans-serif',
+    'serif',
+    'monospace',
+    'cursive',
+    'fantasy',
+    'system-ui',
+    'ui-serif',
+    'ui-sans-serif',
+    'ui-monospace',
+    'ui-rounded',
+    'emoji',
+    'math',
+    'fangsong',
+    '-apple-system',
+    'blinkmacsystemfont',
+    '-webkit-body',
+  };
+
+  ({String family, bool systemOnly, int matchedIndex, bool matchedGeneric}) _resolveFamily(String? v) {
     final parsed = parseFontFamilyList(v ?? '');
     final authorByLower = <String, String>{};
     final systemByLower = <String, String>{};
@@ -1541,14 +1560,20 @@ extension _Inline on Emitter {
     const chromeQuotedSystemUi = {'system-ui', 'blinkmacsystemfont'};
     String? firstFallback;
     var firstFallbackSystemOnly = false;
-    for (final (:name, :quoted) in parsed) {
+    var firstFallbackIndex = -1;
+    for (var i = 0; i < parsed.length; i++) {
+      final (:name, :quoted) = parsed[i];
       final lo = name.toLowerCase();
       // CSS Fonts 4 §5.2: unquoted generic keywords (other than BlinkMacSystemFont)
       // never match author @font-face declarations.
       final isGeneric = !quoted && genericFontAliases.containsKey(lo) && lo != 'blinkmacsystemfont';
       if (!isGeneric) {
-        if (authorByLower[lo] case final matched?) return (family: matched, systemOnly: false);
-        if (systemByLower[lo] case final matched?) return (family: matched, systemOnly: true);
+        if (authorByLower[lo] case final matched?) {
+          return (family: matched, systemOnly: false, matchedIndex: i, matchedGeneric: false);
+        }
+        if (systemByLower[lo] case final matched?) {
+          return (family: matched, systemOnly: true, matchedIndex: i, matchedGeneric: false);
+        }
       }
       final allowAlias = !quoted || chromeQuotedSystemUi.contains(lo);
       if (allowAlias) {
@@ -1556,12 +1581,13 @@ extension _Inline on Emitter {
           // Generic aliases resolve strictly to system faces, never to an
           // author @font-face that happens to share the canonical system name.
           if (systemByLower[alias.toLowerCase()] case final matched?) {
-            return (family: matched, systemOnly: true);
+            return (family: matched, systemOnly: true, matchedIndex: i, matchedGeneric: !quoted);
           }
           if (firstFallback == null) {
             firstFallback = authorByLower.containsKey(alias.toLowerCase()) ? name : alias;
             if (authorByLower.containsKey(firstFallback.toLowerCase())) firstFallback = 'sans-serif';
             firstFallbackSystemOnly = true;
+            firstFallbackIndex = i;
           }
           continue;
         }
@@ -1569,14 +1595,102 @@ extension _Inline on Emitter {
       if (firstFallback == null) {
         firstFallback = name;
         firstFallbackSystemOnly = isGeneric;
+        firstFallbackIndex = i;
       }
     }
     // CSS Fonts 4 §5.2 step 5: when none of the listed families (nor any
     // generic fallback) exists in the page's loaded/system faces, Chrome on
     // macOS falls back to its standard default font (`Times`).
-    if (systemByLower['times'] case final fallback?) return (family: fallback, systemOnly: true);
-    if (firstFallback != null) return (family: firstFallback, systemOnly: firstFallbackSystemOnly);
-    return (family: page.fonts.isEmpty ? 'sans-serif' : page.fonts.first.family, systemOnly: page.fonts.isEmpty);
+    if (systemByLower['times'] case final fallback?) {
+      return (family: fallback, systemOnly: true, matchedIndex: parsed.length, matchedGeneric: true);
+    }
+    if (firstFallback != null) {
+      return (
+        family: firstFallback,
+        systemOnly: firstFallbackSystemOnly,
+        matchedIndex: firstFallbackIndex,
+        matchedGeneric: firstFallbackSystemOnly,
+      );
+    }
+    return (
+      family: page.fonts.isEmpty ? 'sans-serif' : page.fonts.first.family,
+      systemOnly: page.fonts.isEmpty,
+      matchedIndex: parsed.length,
+      matchedGeneric: true,
+    );
+  }
+
+  /// Preserves secondary non-generic CSS `font-family` stack entries as Flutter
+  /// `fontFamilyFallback` while respecting Flutter's `TextStyle(package: ...)`
+  /// prefixing rules.
+  List<String> _fontFamilyFallbacks(
+    Map<String, String> t, {
+    required ({String family, bool systemOnly, int matchedIndex, bool matchedGeneric}) res,
+    required String primaryFamily,
+    required double stretch,
+    required bool primaryBundled,
+    required bool emoji,
+  }) {
+    final out = <String>[];
+    final seen = <String>{primaryFamily.toLowerCase()};
+    final pkg = options.package;
+
+    void addEntry(String name, {required bool entryBundled}) {
+      if (name.isEmpty) return;
+      // When `TextStyle(package: pkg)` is set (`primaryBundled == true`),
+      // Flutter prefixes every entry in `fontFamilyFallback` with
+      // `packages/$pkg/`, so only bundled package faces can safely be listed.
+      if (primaryBundled) {
+        if (!entryBundled) return;
+        if (seen.add(name.toLowerCase())) out.add(name);
+        return;
+      }
+      final qualified = (entryBundled && pkg != null) ? 'packages/$pkg/$name' : name;
+      final qLo = qualified.toLowerCase();
+      final nLo = name.toLowerCase();
+      if (seen.contains(qLo) || seen.contains(nLo)) return;
+      seen
+        ..add(qLo)
+        ..add(nLo);
+      out.add(qualified);
+    }
+
+    if (!res.matchedGeneric) {
+      final parsed = parseFontFamilyList(t['font-family'] ?? '');
+      if (res.matchedIndex >= 0 && res.matchedIndex < parsed.length) {
+        final authorByLower = <String, String>{};
+        final systemByLower = <String, String>{};
+        for (final f in page.fonts) {
+          if (f.system) {
+            systemByLower.putIfAbsent(f.family.toLowerCase(), () => f.family);
+          } else {
+            authorByLower.putIfAbsent(f.family.toLowerCase(), () => f.family);
+          }
+        }
+        for (var i = res.matchedIndex + 1; i < parsed.length; i++) {
+          final (:name, :quoted) = parsed[i];
+          final lo = name.toLowerCase();
+          if (!quoted && (_genericFontKeywords.contains(lo) || lo.startsWith('ui-'))) continue;
+          if (authorByLower[lo] case final authorFam?) {
+            final faces = _stretched(authorFam, stretch, systemOnly: false);
+            final loaded = faces.isEmpty ? authorFam : _loadFamily(faces.first);
+            final isBundled = pkg != null && faces.isNotEmpty && !faces.first.system;
+            addEntry(loaded, entryBundled: isBundled);
+          } else if (systemByLower[lo] case final sysFam?) {
+            final faces = _stretched(sysFam, stretch, systemOnly: true);
+            final loaded = faces.isEmpty ? sysFam : _loadFamily(faces.first);
+            addEntry(loaded, entryBundled: false);
+          } else {
+            addEntry(name, entryBundled: false);
+          }
+        }
+      }
+    }
+
+    if (emoji && !primaryBundled) {
+      addEntry(options.emojiFamily, entryBundled: false);
+    }
+    return out;
   }
 
   String _family(String? v) => _resolveFamily(v).family;
@@ -1639,9 +1753,14 @@ extension _Inline on Emitter {
       // Stated over the page's text style, which the root sets once.
       final base = _textBase;
       if (base == null) return Tok(tokens, 't', call, use: use);
-      // `line-height: normal` under a base that states one: no merge says
-      // it, so the style is whole and inherits nothing.
-      if (base.named.containsKey('height') && !call.named.containsKey('height')) {
+      // `line-height: normal` under a base that states one, or an unbundled
+      // fallback list under a packaged base (`TextStyle.merge` would otherwise
+      // inherit `base._package` and prefix unbundled fallback names): emit a
+      // non-inheriting style.
+      if ((base.named.containsKey('height') && !call.named.containsKey('height')) ||
+          (base.named.containsKey('package') &&
+              !call.named.containsKey('package') &&
+              call.named.containsKey('fontFamilyFallback'))) {
         return Tok(
           tokens,
           't',
@@ -2075,9 +2194,12 @@ extension _Inline on Emitter {
     if (cascade.family) {
       final rawFam = n.text?['font-family'] ?? n['font-family'];
       if (rawFam != null) {
-        final (fam, bundled) = _resolvedFamily(
-          n.text ?? {'font-family': rawFam, 'font-stretch': n['font-stretch'] ?? ''},
-        );
+        final famMap = n.text ?? {'font-family': rawFam, 'font-stretch': n['font-stretch'] ?? ''};
+        final res = _resolveFamily(famMap['font-family']);
+        final stretch = stretchOf(famMap['font-stretch']);
+        final faces = _stretched(res.family, stretch, systemOnly: res.systemOnly);
+        final fam = faces.isEmpty ? res.family : _loadFamily(faces.first);
+        final bundled = options.package != null && faces.isNotEmpty && !faces.first.system;
         final famX = Lit(str(fam));
         mergeNamed['fontFamily'] = famX;
         nextNamed['fontFamily'] = famX;
@@ -2089,6 +2211,23 @@ extension _Inline on Emitter {
         } else {
           nextNamed.remove('package');
           familyTag = fam;
+        }
+        final fallbacks = _fontFamilyFallbacks(
+          famMap,
+          res: res,
+          primaryFamily: fam,
+          stretch: stretch,
+          primaryBundled: bundled,
+          emoji: false,
+        );
+        if (fallbacks.isNotEmpty) {
+          final fbX = ListX([for (final fb in fallbacks) Lit(str(fb))]);
+          mergeNamed['fontFamilyFallback'] = fbX;
+          nextNamed['fontFamilyFallback'] = fbX;
+          familyTag = '$familyTag+${fallbacks.join(",")}';
+        } else if (base.named.containsKey('fontFamilyFallback')) {
+          mergeNamed['fontFamilyFallback'] = ListX([]);
+          nextNamed.remove('fontFamilyFallback');
         }
       }
     }
@@ -2315,6 +2454,14 @@ extension _Inline on Emitter {
     } else {
       colorX = effectiveArgb == null ? _color(effectiveFill.value) : _color(_hex(effectiveArgb));
     }
+    final fallbacks = _fontFamilyFallbacks(
+      t,
+      res: res,
+      primaryFamily: family,
+      stretch: stretch,
+      primaryBundled: bundled,
+      emoji: emoji,
+    );
     return Call(
       'TextStyle',
       named: {
@@ -2342,9 +2489,7 @@ extension _Inline on Emitter {
             ? null
             : nx(double.parse(height.toStringAsFixed(5))),
         'leadingDistribution': height == null ? null : const Lit('TextLeadingDistribution.even'),
-        // The package names its fallbacks too; the system's emoji is no
-        // family of it, and the system falls back to it anyway.
-        'fontFamilyFallback': emoji && !bundled ? ListX([Lit(str(options.emojiFamily))]) : null,
+        'fontFamilyFallback': fallbacks.isEmpty ? null : ListX([for (final fb in fallbacks) Lit(str(fb))]),
         'fontFeatures': features.isEmpty
             ? null
             : ListX([
