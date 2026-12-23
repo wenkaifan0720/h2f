@@ -20840,6 +20840,244 @@ class _FocusStateState extends State<_FocusState> {
     }
   }
 
+  static final _simpleFlagPathRx = RegExp(r'^[A-Za-z_][A-Za-z0-9_]*(?:\.[A-Za-z_][A-Za-z0-9_]*)*$');
+
+  static Set<String> _fnParamIdentifiers(String raw) {
+    final out = <String>{};
+    for (final m in RegExp(r'\b([A-Za-z_][A-Za-z0-9_]*)\b').allMatches(raw)) {
+      final id = m[1]!;
+      if (id == 'required' || id == 'final' || id == 'const' || id == 'var' || id == 'this' || id == 'super') {
+        continue;
+      }
+      if (id.startsWith('_') || (id.codeUnitAt(0) >= 97 && id.codeUnitAt(0) <= 122)) {
+        out.add(id);
+      }
+    }
+    return out;
+  }
+
+  static bool _atomShadowedOrPrivate(String atom, Set<String> shadowed, {required bool inClosure}) {
+    if (_simpleFlagPathRx.hasMatch(atom)) {
+      final root = atom.split('.').first;
+      return shadowed.contains(root) || (inClosure && root.startsWith('_'));
+    }
+    final refs = dartCodeReferencedIdentifiers(atom);
+    return refs.any((r) => shadowed.contains(r) || (inClosure && r.startsWith('_')));
+  }
+
+  static Map<String, bool> _filterKnownFlags(
+    Map<String, bool> known,
+    Set<String> shadowed, {
+    required bool inClosure,
+  }) {
+    if (known.isEmpty) return known;
+    final out = <String, bool>{};
+    for (final e in known.entries) {
+      if (!_atomShadowedOrPrivate(e.key, shadowed, inClosure: inClosure)) {
+        out[e.key] = e.value;
+      }
+    }
+    return out;
+  }
+
+  static ({bool? constVal, String? atom, bool valWhenTrue})? _classifyPureBoolFlag(
+    X flag,
+    Map<X, X> subst,
+    Set<X> silent,
+    Map<String, String> owners,
+    Set<String> shadowed, {
+    bool inClosure = false,
+  }) {
+    final prevSubst = X.subst, prevSilent = X.silent, prevOwners = X.owners;
+    X.subst = subst;
+    X.silent = silent;
+    X.owners = owners;
+    final String raw;
+    try {
+      raw = flag.render(false).trim();
+    } finally {
+      X.subst = prevSubst;
+      X.silent = prevSilent;
+      X.owners = prevOwners;
+    }
+    final code = raw.startsWith('(') ? stripOuterDartParens(raw).trim() : raw;
+    if (code == 'true') return (constVal: true, atom: null, valWhenTrue: true);
+    if (code == 'false') return (constVal: false, atom: null, valWhenTrue: false);
+    final negated = code.startsWith('!');
+    final coreRaw = negated ? code.substring(1).trim() : code;
+    final core = coreRaw.startsWith('(') ? stripOuterDartParens(coreRaw).trim() : coreRaw;
+    if (_simpleFlagPathRx.hasMatch(core)) {
+      final root = core.split('.').first;
+      if (shadowed.contains(root)) return null;
+      if (inClosure && root.startsWith('_')) return null;
+      return (constVal: null, atom: core, valWhenTrue: !negated);
+    }
+    if (isPureDartBoolExpr(code)) {
+      if (_atomShadowedOrPrivate(code, shadowed, inClosure: inClosure)) return null;
+      if (code.startsWith('!')) {
+        final negRaw = negateDartBoolExpr(code).trim();
+        final neg = negRaw.startsWith('(') ? stripOuterDartParens(negRaw).trim() : negRaw;
+        if (!neg.startsWith('!')) return (constVal: null, atom: neg, valWhenTrue: false);
+      }
+      return (constVal: null, atom: code, valWhenTrue: true);
+    }
+    return null;
+  }
+
+  static bool? _evalKnownBoolFlag(
+    ({bool? constVal, String? atom, bool valWhenTrue})? info,
+    Map<String, bool> known,
+  ) {
+    if (info == null) return null;
+    if (info.constVal != null) return info.constVal;
+    final atom = info.atom;
+    if (atom == null) return null;
+    final knownVal = known[atom];
+    if (knownVal == null) return null;
+    return info.valWhenTrue ? knownVal : !knownVal;
+  }
+
+  static Map<String, String> _defParamPathTypes(_Def? def) {
+    if (def == null) return const {};
+    final out = <String, String>{};
+    for (final (pName, pType) in def.params) {
+      if (def.recordFields[pName] case final fields?) {
+        for (final (fName, fType, _) in fields) {
+          if (def.recordFields[fName] case final nested?) {
+            for (final (nfName, nfType, _) in nested) {
+              out['$pName.$fName.$nfName'] = nfType;
+            }
+          } else {
+            out['$pName.$fName'] = fType;
+          }
+        }
+      } else {
+        out[pName] = pType;
+      }
+    }
+    return out;
+  }
+
+  static bool _isProvablyNonNullExpr(
+    X x,
+    Map<X, X> ownerSubst,
+    Map<String, String> ownerTypes, {
+    bool checkSubst = true,
+  }) {
+    if (checkSubst && ownerSubst.containsKey(x)) {
+      return _isProvablyNonNullExpr(ownerSubst[x]!, ownerSubst, ownerTypes, checkSubst: false);
+    }
+    return switch (x) {
+      Lit l => () {
+        final c = l.code.trim();
+        if (c.isEmpty || c == 'null') return false;
+        if (c.startsWith("'") || c.startsWith('"') || c.startsWith("r'") || c.startsWith('r"')) return true;
+        if (c == 'true' || c == 'false' || num.tryParse(c) != null) return true;
+        if (ownerTypes.containsKey(c)) return !ownerTypes[c]!.endsWith('?');
+        if (c.contains('?') || RegExp(r'\bnull\b').hasMatch(c)) return false;
+        return true;
+      }(),
+      Param p => ownerTypes[p.name] != null && !ownerTypes[p.name]!.endsWith('?'),
+      Then t =>
+        t.suffix == '!' ||
+            (!t.suffix.startsWith('?') && _isProvablyNonNullExpr(t.target, ownerSubst, ownerTypes, checkSubst: checkSubst)),
+      Sel s =>
+        _isProvablyNonNullExpr(s.on, ownerSubst, ownerTypes, checkSubst: checkSubst) &&
+            _isProvablyNonNullExpr(s.off, ownerSubst, ownerTypes, checkSubst: checkSubst),
+      Pick p =>
+        p.runs.isNotEmpty && p.runs.every((r) => _isProvablyNonNullExpr(r.$2, ownerSubst, ownerTypes, checkSubst: checkSubst)),
+      Tok t => _isProvablyNonNullExpr(t.value, ownerSubst, ownerTypes, checkSubst: false),
+      Named nm => _isProvablyNonNullExpr(nm.inner, ownerSubst, ownerTypes, checkSubst: checkSubst),
+      Ref r => _isProvablyNonNullExpr(r.call ?? r.body, ownerSubst, ownerTypes, checkSubst: checkSubst),
+      ListX _ || RecordX _ || Fn _ || Tap _ => true,
+      Call c when c.name == darkScheme =>
+        c.pos.length >= 2 &&
+            _isProvablyNonNullExpr(c.pos[0], ownerSubst, ownerTypes, checkSubst: checkSubst) &&
+            _isProvablyNonNullExpr(c.pos[1], ownerSubst, ownerTypes, checkSubst: checkSubst),
+      Call c when c.name == paletteColorCall =>
+        c.pos.length >= 3 &&
+            _isProvablyNonNullExpr(c.pos[1], ownerSubst, ownerTypes, checkSubst: checkSubst) &&
+            _isProvablyNonNullExpr(c.pos[2], ownerSubst, ownerTypes, checkSubst: checkSubst),
+      Call c when c.name.isEmpty && c.pos.length == 1 =>
+        _isProvablyNonNullExpr(c.pos.single, ownerSubst, ownerTypes, checkSubst: checkSubst),
+      Call c => () {
+        final head = c.name.split('.').first;
+        return (head.isNotEmpty && head.codeUnitAt(0) >= 65 && head.codeUnitAt(0) <= 90) ||
+            c.name == 'pictures' ||
+            c.name.startsWith('math.');
+      }(),
+      _ => false,
+    };
+  }
+
+  static X _simplifySelArgWithKnown(
+    X expr,
+    Map<String, bool> known,
+    Map<X, X> ownerSubst,
+    Set<X> ownerSilent,
+    Map<String, String> ownerOwners,
+    Set<String> shadowed, {
+    bool inClosure = false,
+  }) {
+    if (ownerSubst.containsKey(expr)) return expr;
+    if (expr is Sel && expr.renames.isEmpty) {
+      final info = _classifyPureBoolFlag(
+        expr.flag,
+        ownerSubst,
+        ownerSilent,
+        ownerOwners,
+        shadowed,
+        inClosure: inClosure,
+      );
+      final ev = _evalKnownBoolFlag(info, known);
+      if (ev == true) {
+        return _simplifySelArgWithKnown(
+          expr.on,
+          known,
+          ownerSubst,
+          ownerSilent,
+          ownerOwners,
+          shadowed,
+          inClosure: inClosure,
+        );
+      }
+      if (ev == false) {
+        return _simplifySelArgWithKnown(
+          expr.off,
+          known,
+          ownerSubst,
+          ownerSilent,
+          ownerOwners,
+          shadowed,
+          inClosure: inClosure,
+        );
+      }
+      final nextOnKnown = info?.atom == null ? known : {...known, info!.atom!: info.valWhenTrue};
+      final nextOffKnown = info?.atom == null ? known : {...known, info!.atom!: !info.valWhenTrue};
+      final no = _simplifySelArgWithKnown(
+        expr.on,
+        nextOnKnown,
+        ownerSubst,
+        ownerSilent,
+        ownerOwners,
+        shadowed,
+        inClosure: inClosure,
+      );
+      final noff = _simplifySelArgWithKnown(
+        expr.off,
+        nextOffKnown,
+        ownerSubst,
+        ownerSilent,
+        ownerOwners,
+        shadowed,
+        inClosure: inClosure,
+      );
+      if (identical(no, expr.on) && identical(noff, expr.off)) return expr;
+      return Sel(expr.attr, expr.flag, no, noff, renames: expr.renames, otherOn: expr.otherOn);
+    }
+    return expr;
+  }
+
   void _inlineTrivialSingleUseDefs() {
     if (_defs.isEmpty || _tree == null) return;
     const valueCallNames = {
@@ -20859,6 +21097,9 @@ class _FocusStateState extends State<_FocusState> {
       final usedInRoot = <String>{};
       final singleCall = <String, Call>{};
       final singleCallOwner = <String, _Def?>{};
+      final singleCallKnown = <String, Map<String, bool>>{};
+      final singleCallShadowed = <String, Set<String>>{};
+      final singleCallInClosure = <String, bool>{};
       void countUses(X root, {bool inRoot = false, _Def? owner}) {
         // Track `(node, enclosingFn)` so a shared `Ref` rendered in two
         // DIFFERENT `Fn` scopes (e.g. one inside a `LayoutBuilder` and one
@@ -20866,8 +21107,18 @@ class _FocusStateState extends State<_FocusState> {
         // shared `Ref` rendered twice in the SAME `Fn` scope is counted once
         // and tagged in `sharedSameScopeDefs` so only `Pick`-free small widgets
         // (which `code.dart` hoists into one `final` local) can inline.
+        final ownerSubst = owner?.subst ?? const <X, X>{};
+        final ownerSilent = owner?.silent ?? const <X>{};
+        final ownerOwners = owner?.owners ?? const <String, String>{};
         final seenInScope = <Fn?, Set<X>>{};
-        void walk(X x, {bool inLoop = false, Fn? scope}) {
+        void walk(
+          X x, {
+          bool inLoop = false,
+          Fn? scope,
+          Map<String, bool> known = const {},
+          Set<String> shadowed = const {},
+          bool inClosure = false,
+        }) {
           final scopeSet = seenInScope.putIfAbsent(scope, Set<X>.identity);
           if (!inLoop && !scopeSet.add(x)) {
             if (x is Ref && x.call != null && defNameSet.contains(x.call!.name)) {
@@ -20877,48 +21128,80 @@ class _FocusStateState extends State<_FocusState> {
           }
           switch (x) {
             case Ref r:
-              walk(r.call ?? r.body, inLoop: inLoop, scope: scope);
+              walk(
+                r.call ?? r.body,
+                inLoop: inLoop,
+                scope: scope,
+                known: known,
+                shadowed: shadowed,
+                inClosure: inClosure,
+              );
             case Sel s:
-              walk(s.flag, inLoop: inLoop, scope: scope);
-              walk(s.on, inLoop: inLoop, scope: scope);
-              walk(s.off, inLoop: inLoop, scope: scope);
+              walk(s.flag, inLoop: inLoop, scope: scope, known: known, shadowed: shadowed, inClosure: inClosure);
+              var onKnown = known;
+              var offKnown = known;
+              if (s.renames.isEmpty) {
+                final info = _classifyPureBoolFlag(
+                  s.flag,
+                  ownerSubst,
+                  ownerSilent,
+                  ownerOwners,
+                  shadowed,
+                  inClosure: inClosure,
+                );
+                if (info case (constVal: _, atom: final atom?, valWhenTrue: final valWhenTrue)) {
+                  onKnown = {...known, atom: valWhenTrue};
+                  offKnown = {...known, atom: !valWhenTrue};
+                }
+              }
+              walk(s.on, inLoop: inLoop, scope: scope, known: onKnown, shadowed: shadowed, inClosure: inClosure);
+              walk(s.off, inLoop: inLoop, scope: scope, known: offKnown, shadowed: shadowed, inClosure: inClosure);
             case Call c:
               if (defNameSet.contains(c.name)) {
                 useCount[c.name] = (useCount[c.name] ?? 0) + (inLoop ? 2 : 1);
                 if (useCount[c.name] == 1) {
                   singleCall[c.name] = c;
                   singleCallOwner[c.name] = owner;
+                  singleCallKnown[c.name] = known;
+                  singleCallShadowed[c.name] = shadowed;
+                  singleCallInClosure[c.name] = inClosure;
                 }
                 if (inRoot) usedInRoot.add(c.name);
               }
               for (final p in c.pos) {
-                walk(p, inLoop: inLoop, scope: scope);
+                walk(p, inLoop: inLoop, scope: scope, known: known, shadowed: shadowed, inClosure: inClosure);
               }
               for (final v in c.named.values) {
-                walk(v, inLoop: inLoop, scope: scope);
+                walk(v, inLoop: inLoop, scope: scope, known: known, shadowed: shadowed, inClosure: inClosure);
               }
             case ListX l:
               for (final i in l.items) {
-                walk(i, inLoop: inLoop, scope: scope);
+                walk(i, inLoop: inLoop, scope: scope, known: known, shadowed: shadowed, inClosure: inClosure);
               }
             case Named nm:
-              walk(nm.inner, inLoop: inLoop, scope: scope);
+              walk(nm.inner, inLoop: inLoop, scope: scope, known: known, shadowed: shadowed, inClosure: inClosure);
             case Fn f:
-              walk(f.body, inLoop: inLoop, scope: f);
+              final nextShadowed = {...shadowed, ..._fnParamIdentifiers(f.params)};
+              final nextKnown = _filterKnownFlags(known, nextShadowed, inClosure: true);
+              walk(f.body, inLoop: inLoop, scope: f, known: nextKnown, shadowed: nextShadowed, inClosure: true);
             case Then t:
-              walk(t.target, inLoop: inLoop, scope: scope);
+              walk(t.target, inLoop: inLoop, scope: scope, known: known, shadowed: shadowed, inClosure: inClosure);
             case Pick p:
               for (final (_, v) in p.runs) {
-                walk(v, inLoop: inLoop, scope: scope);
+                walk(v, inLoop: inLoop, scope: scope, known: known, shadowed: shadowed, inClosure: inClosure);
               }
             case Cond c:
-              walk(c.item, inLoop: inLoop, scope: scope);
+              walk(c.item, inLoop: inLoop, scope: scope, known: known, shadowed: shadowed, inClosure: inClosure);
             case ForX f:
-              if (f.data != null) walk(f.data!, inLoop: inLoop, scope: scope);
-              walk(f.body, inLoop: true, scope: scope);
+              if (f.data != null) {
+                walk(f.data!, inLoop: inLoop, scope: scope, known: known, shadowed: shadowed, inClosure: inClosure);
+              }
+              final nextShadowed = f.binder.isNotEmpty && f.binder != '_' ? {...shadowed, f.binder} : shadowed;
+              final nextKnown = _filterKnownFlags(known, nextShadowed, inClosure: inClosure);
+              walk(f.body, inLoop: true, scope: scope, known: nextKnown, shadowed: nextShadowed, inClosure: inClosure);
             case RecordX r:
               for (final (_, v) in r.fields) {
-                walk(v, inLoop: inLoop, scope: scope);
+                walk(v, inLoop: inLoop, scope: scope, known: known, shadowed: shadowed, inClosure: inClosure);
               }
             case Lit _ || Param _ || Tap _ || Tok _:
           }
@@ -20968,18 +21251,61 @@ class _FocusStateState extends State<_FocusState> {
             continue;
           }
         }
+        final owner = singleCallOwner[d.name];
+        final ownerSubst = owner?.subst ?? const <X, X>{};
+        final ownerSilent = owner?.silent ?? const <X>{};
+        final ownerOwners = owner?.owners ?? const <String, String>{};
+        final ownerTypes = _defParamPathTypes(owner);
+        final isShared = sharedSameScopeDefs.contains(d.name);
+        final initKnown = isShared ? const <String, bool>{} : (singleCallKnown[d.name] ?? const <String, bool>{});
+        final initShadowed = isShared ? const <String>{} : (singleCallShadowed[d.name] ?? const <String>{});
+        final initInClosure = isShared ? true : (singleCallInClosure[d.name] ?? false);
+
         final paramNames = {for (final p in d.params) p.$1};
         final paramRx = paramNames.isEmpty
             ? null
             : RegExp('\\b(?:${paramNames.map(RegExp.escape).join('|')})\\b');
         final substParamUseCount = <String, int>{};
-        final isRecordForward = d.recordFields.isNotEmpty && singleCallOwner[d.name] != null;
+        final substResolvedByPath = <String, List<X>>{};
+        final isRecordForward = d.recordFields.isNotEmpty && owner != null;
         final maxWidgets = isRecordForward ? 36 : (d.doc == null ? 24 : 18);
         var widgetCalls = 0;
         var ok = true;
         var usesStateScope = false;
-        final seen = Set<X>.identity();
-        void inspect(X x) {
+        final seenByCtx = <String, Set<X>>{};
+        final countedWidgets = Set<X>.identity();
+
+        String ctxKey(Map<String, bool> known, Set<String> shadowed, bool inClosure) {
+          if (known.isEmpty && shadowed.isEmpty) return inClosure ? '1' : '0';
+          final ks = known.keys.toList()..sort();
+          final ss = shadowed.toList()..sort();
+          return '${inClosure ? 1 : 0}|${[for (final k in ks) '$k=${known[k]!}'].join(',')}|${ss.join(',')}';
+        }
+
+        X? resolveFlagInOwner(X flag, Map<String, bool> known, Set<String> shadowed, {required bool inClosure}) {
+          if (d.subst.containsKey(flag)) {
+            final sub = d.subst[flag]!;
+            final String? pPath = sub is Param
+                ? sub.name
+                : (sub is Then && sub.suffix == '!' && sub.target is Param ? (sub.target as Param).name : null);
+            if (pPath == null) return null;
+            final resolved = resolveParamPath(pPath, callSite);
+            if (resolved == null) return null;
+            return _simplifySelArgWithKnown(
+              resolved,
+              known,
+              ownerSubst,
+              ownerSilent,
+              ownerOwners,
+              shadowed,
+              inClosure: inClosure,
+            );
+          }
+          if (flag is Lit || flag is Param) return flag;
+          return null;
+        }
+
+        void inspect(X x, Map<String, bool> known, Set<String> shadowed, {required bool inClosure}) {
           if (!ok) return;
           if (d.subst.containsKey(x)) {
             final sub = d.subst[x]!;
@@ -20996,17 +21322,34 @@ class _FocusStateState extends State<_FocusState> {
               return;
             }
             final resolved = resolveParamPath(pPath, callSite);
-            if (resolved == null || (nonNullBang && resolved is Lit && resolved.code == 'null')) {
+            if (resolved == null) {
+              ok = false;
+              return;
+            }
+            final simplified = _simplifySelArgWithKnown(
+              resolved,
+              known,
+              ownerSubst,
+              ownerSilent,
+              ownerOwners,
+              shadowed,
+              inClosure: inClosure,
+            );
+            // Never strip `!` when substituting a nullable expression (e.g.
+            // `flag ? null : text!` or a nullable caller parameter) into a
+            // non-nullable parameter slot.
+            if (nonNullBang && !_isProvablyNonNullExpr(simplified, ownerSubst, ownerTypes)) {
               ok = false;
               return;
             }
             substParamUseCount[pPath] = (substParamUseCount[pPath] ?? 0) + 1;
+            (substResolvedByPath[pPath] ??= []).add(simplified);
             return;
           }
-          if (!seen.add(x)) return;
+          if (!seenByCtx.putIfAbsent(ctxKey(known, shadowed, inClosure), Set<X>.identity).add(x)) return;
           switch (x) {
             case Ref r:
-              inspect(r.call ?? r.body);
+              inspect(r.call ?? r.body, known, shadowed, inClosure: inClosure);
             case ForX _:
               ok = false;
             case Pick p:
@@ -21015,16 +21358,36 @@ class _FocusStateState extends State<_FocusState> {
                 return;
               }
               for (final (_, v) in p.runs) {
-                inspect(v);
+                inspect(v, known, shadowed, inClosure: inClosure);
               }
             case Sel s:
-              inspect(s.flag);
-              inspect(s.on);
-              inspect(s.off);
+              inspect(s.flag, known, shadowed, inClosure: inClosure);
+              if (!ok) return;
+              var onKnown = known;
+              var offKnown = known;
+              if (s.renames.isEmpty) {
+                final ownerFlag = resolveFlagInOwner(s.flag, known, shadowed, inClosure: inClosure);
+                if (ownerFlag != null) {
+                  final info = _classifyPureBoolFlag(
+                    ownerFlag,
+                    ownerSubst,
+                    ownerSilent,
+                    ownerOwners,
+                    shadowed,
+                    inClosure: inClosure,
+                  );
+                  if (info case (constVal: _, atom: final atom?, valWhenTrue: final valWhenTrue)) {
+                    onKnown = {...known, atom: valWhenTrue};
+                    offKnown = {...known, atom: !valWhenTrue};
+                  }
+                }
+              }
+              inspect(s.on, onKnown, shadowed, inClosure: inClosure);
+              inspect(s.off, offKnown, shadowed, inClosure: inClosure);
             case Cond c:
               if (c.test.contains('StateScope.of(')) usesStateScope = true;
               if (paramRx != null && paramRx.hasMatch(c.test)) ok = false;
-              inspect(c.item);
+              inspect(c.item, known, shadowed, inClosure: inClosure);
             case Lit l:
               if (l.code.contains('StateScope.of(')) usesStateScope = true;
               if (paramRx != null && paramRx.hasMatch(l.code)) ok = false;
@@ -21037,41 +21400,48 @@ class _FocusStateState extends State<_FocusState> {
                 ok = false;
                 return;
               }
-              if (!isValueCall(c.name)) {
+              if (!isValueCall(c.name) && countedWidgets.add(c)) {
                 widgetCalls++;
                 if (widgetCalls > maxWidgets) {
                   ok = false;
                   return;
                 }
               }
-              c.pos.forEach(inspect);
-              c.named.values.forEach(inspect);
+              for (final p in c.pos) {
+                inspect(p, known, shadowed, inClosure: inClosure);
+              }
+              for (final v in c.named.values) {
+                inspect(v, known, shadowed, inClosure: inClosure);
+              }
             case ListX l:
-              l.items.forEach(inspect);
+              for (final it in l.items) {
+                inspect(it, known, shadowed, inClosure: inClosure);
+              }
             case Named nm:
-              inspect(nm.inner);
+              inspect(nm.inner, known, shadowed, inClosure: inClosure);
             case Fn f:
-              inspect(f.body);
+              final nextShadowed = {...shadowed, ..._fnParamIdentifiers(f.params)};
+              final nextKnown = _filterKnownFlags(known, nextShadowed, inClosure: true);
+              inspect(f.body, nextKnown, nextShadowed, inClosure: true);
             case Then t:
               if (t.suffix.contains('StateScope.of(')) usesStateScope = true;
               if (paramRx != null && paramRx.hasMatch(t.suffix)) ok = false;
-              inspect(t.target);
+              inspect(t.target, known, shadowed, inClosure: inClosure);
             case RecordX r:
               for (final (_, v) in r.fields) {
-                inspect(v);
+                inspect(v, known, shadowed, inClosure: inClosure);
               }
             case Tap _ || Tok _:
           }
         }
 
-        inspect(d.body);
+        inspect(d.body, initKnown, initShadowed, inClosure: initInClosure);
         if (ok && substParamUseCount.isNotEmpty) {
-          final ownerSubst = singleCallOwner[d.name]?.subst;
           for (final entry in substParamUseCount.entries) {
             if (entry.value <= 1) continue;
-            final arg = resolveParamPath(entry.key, callSite);
-            if (arg == null ||
-                (arg is! Lit && arg is! Param && !(ownerSubst != null && ownerSubst.containsKey(arg)))) {
+            final resolvedList = substResolvedByPath[entry.key];
+            if (resolvedList == null ||
+                resolvedList.any((arg) => arg is! Lit && arg is! Param && !ownerSubst.containsKey(arg))) {
               ok = false;
               break;
             }
@@ -21082,9 +21452,19 @@ class _FocusStateState extends State<_FocusState> {
       }
       if (toInline.isEmpty) break;
 
-      X instantiateDef(_Def target, Call call) {
+      X instantiateDef(
+        _Def target,
+        Call call,
+        _Def? owner,
+        Map<String, bool> initKnown,
+        Set<String> initShadowed, {
+        required bool initInClosure,
+      }) {
         if (target.subst.isEmpty) return target.body;
-        X sub(X x) {
+        final ownerSubst = owner?.subst ?? const <X, X>{};
+        final ownerSilent = owner?.silent ?? const <X>{};
+        final ownerOwners = owner?.owners ?? const <String, String>{};
+        X sub(X x, Map<String, bool> known, Set<String> shadowed, {required bool inClosure}) {
           if (target.subst.containsKey(x)) {
             final mapped = target.subst[x]!;
             final String? pPath = mapped is Param
@@ -21094,7 +21474,17 @@ class _FocusStateState extends State<_FocusState> {
                       : null);
             if (pPath != null) {
               final resolved = resolveParamPath(pPath, call);
-              if (resolved != null) return resolved;
+              if (resolved != null) {
+                return _simplifySelArgWithKnown(
+                  resolved,
+                  known,
+                  ownerSubst,
+                  ownerSilent,
+                  ownerOwners,
+                  shadowed,
+                  inClosure: inClosure,
+                );
+              }
             }
             return mapped;
           }
@@ -21109,9 +21499,9 @@ class _FocusStateState extends State<_FocusState> {
                     extractable: r.extractable,
                     pinned: r.pinned,
                     paintBoundary: r.paintBoundary,
-                  )..call = sub(r.call!) as Call)
+                  )..call = sub(r.call!, known, shadowed, inClosure: inClosure) as Call)
                 : Ref(
-                    sub(r.body),
+                    sub(r.body, known, shadowed, inClosure: inClosure),
                     hint: r.hint,
                     forced: r.forced,
                     name: r.name,
@@ -21120,24 +21510,61 @@ class _FocusStateState extends State<_FocusState> {
                     pinned: r.pinned,
                     paintBoundary: r.paintBoundary,
                   ),
-            Sel s => Sel(s.attr, sub(s.flag), sub(s.on), sub(s.off), renames: s.renames, otherOn: s.otherOn),
+            Sel s => () {
+              final nf = sub(s.flag, known, shadowed, inClosure: inClosure);
+              var onKnown = known;
+              var offKnown = known;
+              if (s.renames.isEmpty) {
+                final info = _classifyPureBoolFlag(
+                  nf,
+                  ownerSubst,
+                  ownerSilent,
+                  ownerOwners,
+                  shadowed,
+                  inClosure: inClosure,
+                );
+                if (info case (constVal: _, atom: final atom?, valWhenTrue: final valWhenTrue)) {
+                  onKnown = {...known, atom: valWhenTrue};
+                  offKnown = {...known, atom: !valWhenTrue};
+                }
+              }
+              return Sel(
+                s.attr,
+                nf,
+                sub(s.on, onKnown, shadowed, inClosure: inClosure),
+                sub(s.off, offKnown, shadowed, inClosure: inClosure),
+                renames: s.renames,
+                otherOn: s.otherOn,
+              );
+            }(),
             Call c => c.rebuild(
-              pos: [for (final p in c.pos) sub(p)],
-              named: {for (final e in c.named.entries) e.key: sub(e.value)},
+              pos: [for (final p in c.pos) sub(p, known, shadowed, inClosure: inClosure)],
+              named: {for (final e in c.named.entries) e.key: sub(e.value, known, shadowed, inClosure: inClosure)},
             ),
-            ListX l => l.rebuild([for (final i in l.items) sub(i)]),
-            Named nm => Named(nm.name, sub(nm.inner)),
-            Fn f => Fn(f.params, sub(f.body)),
-            Then t => Then(sub(t.target), t.suffix),
-            Pick p => Pick([for (final (w, v) in p.runs) (w, sub(v))], p.tokens),
-            Cond c => c.withItem(sub(c.item)),
-            ForX f => f.withParts(f.data == null ? null : sub(f.data!), sub(f.body)),
-            RecordX r => RecordX([for (final (k, v) in r.fields) (k, sub(v))]),
+            ListX l => l.rebuild([for (final i in l.items) sub(i, known, shadowed, inClosure: inClosure)]),
+            Named nm => Named(nm.name, sub(nm.inner, known, shadowed, inClosure: inClosure)),
+            Fn f => () {
+              final nextShadowed = {...shadowed, ..._fnParamIdentifiers(f.params)};
+              final nextKnown = _filterKnownFlags(known, nextShadowed, inClosure: true);
+              return Fn(f.params, sub(f.body, nextKnown, nextShadowed, inClosure: true));
+            }(),
+            Then t => Then(sub(t.target, known, shadowed, inClosure: inClosure), t.suffix),
+            Pick p => Pick([for (final (w, v) in p.runs) (w, sub(v, known, shadowed, inClosure: inClosure))], p.tokens),
+            Cond c => c.withItem(sub(c.item, known, shadowed, inClosure: inClosure)),
+            ForX f => () {
+              final nd = f.data == null ? null : sub(f.data!, known, shadowed, inClosure: inClosure);
+              final nextShadowed = f.binder.isNotEmpty && f.binder != '_' ? {...shadowed, f.binder} : shadowed;
+              final nextKnown = _filterKnownFlags(known, nextShadowed, inClosure: inClosure);
+              return f.withParts(nd, sub(f.body, nextKnown, nextShadowed, inClosure: inClosure));
+            }(),
+            RecordX r => RecordX([
+              for (final (k, v) in r.fields) (k, sub(v, known, shadowed, inClosure: inClosure)),
+            ]),
             _ => x,
           };
         }
 
-        return sub(target.body);
+        return sub(target.body, initKnown, initShadowed, inClosure: initInClosure);
       }
 
       // Avoid cascading an inline target into another target in the same pass.
@@ -21146,56 +21573,121 @@ class _FocusStateState extends State<_FocusState> {
       for (final d in _defs) {
         parentSubst.addAll(d.subst.keys);
       }
-      X replace(X x) {
+      X replace(
+        X x,
+        _Def? owner,
+        Map<String, bool> known,
+        Set<String> shadowed, {
+        required bool inClosure,
+      }) {
         if (parentSubst.contains(x)) return x;
+        final ownerSubst = owner?.subst ?? const <X, X>{};
+        final ownerSilent = owner?.silent ?? const <X>{};
+        final ownerOwners = owner?.owners ?? const <String, String>{};
         return switch (x) {
           Ref r when r.call != null && toInline.containsKey(r.call!.name) => () {
             final target = toInline[r.call!.name]!;
             final call = r.call!;
+            final isShared = sharedSameScopeDefs.contains(target.name);
             inlined.add(target.name);
             r.call = null;
-            r.body = instantiateDef(target, call);
+            r.body = instantiateDef(
+              target,
+              call,
+              owner,
+              isShared ? const {} : known,
+              isShared ? const {} : shadowed,
+              initInClosure: isShared ? true : inClosure,
+            );
             return r;
           }(),
           Ref r => () {
             if (r.call != null) {
-              r.call = replace(r.call!) as Call;
+              r.call = replace(r.call!, owner, known, shadowed, inClosure: inClosure) as Call;
             } else {
-              r.body = replace(r.body);
+              r.body = replace(r.body, owner, known, shadowed, inClosure: inClosure);
             }
             return r;
           }(),
-          Sel s => Sel(s.attr, replace(s.flag), replace(s.on), replace(s.off), renames: s.renames, otherOn: s.otherOn),
+          Sel s => () {
+            final nf = replace(s.flag, owner, known, shadowed, inClosure: inClosure);
+            var onKnown = known;
+            var offKnown = known;
+            if (s.renames.isEmpty) {
+              final info = _classifyPureBoolFlag(
+                nf,
+                ownerSubst,
+                ownerSilent,
+                ownerOwners,
+                shadowed,
+                inClosure: inClosure,
+              );
+              if (info case (constVal: _, atom: final atom?, valWhenTrue: final valWhenTrue)) {
+                onKnown = {...known, atom: valWhenTrue};
+                offKnown = {...known, atom: !valWhenTrue};
+              }
+            }
+            return Sel(
+              s.attr,
+              nf,
+              replace(s.on, owner, onKnown, shadowed, inClosure: inClosure),
+              replace(s.off, owner, offKnown, shadowed, inClosure: inClosure),
+              renames: s.renames,
+              otherOn: s.otherOn,
+            );
+          }(),
           Call c when toInline.containsKey(c.name) => () {
             final target = toInline[c.name]!;
+            final isShared = sharedSameScopeDefs.contains(target.name);
             inlined.add(target.name);
-            return instantiateDef(target, c);
+            return instantiateDef(
+              target,
+              c,
+              owner,
+              isShared ? const {} : known,
+              isShared ? const {} : shadowed,
+              initInClosure: isShared ? true : inClosure,
+            );
           }(),
           Call c => c.rebuild(
-            pos: [for (final p in c.pos) replace(p)],
-            named: {for (final e in c.named.entries) e.key: replace(e.value)},
+            pos: [for (final p in c.pos) replace(p, owner, known, shadowed, inClosure: inClosure)],
+            named: {for (final e in c.named.entries) e.key: replace(e.value, owner, known, shadowed, inClosure: inClosure)},
           ),
-          ListX l => l.rebuild([for (final i in l.items) replace(i)]),
-          Named nm => Named(nm.name, replace(nm.inner)),
-          Fn f => Fn(f.params, replace(f.body)),
-          Then t => Then(replace(t.target), t.suffix),
-          Pick p => Pick([for (final (w, v) in p.runs) (w, replace(v))], p.tokens),
-          Cond c => c.withItem(replace(c.item)),
-          ForX f => f.withParts(f.data == null ? null : replace(f.data!), replace(f.body)),
-          RecordX r => RecordX([for (final (k, v) in r.fields) (k, replace(v))]),
+          ListX l => l.rebuild([for (final i in l.items) replace(i, owner, known, shadowed, inClosure: inClosure)]),
+          Named nm => Named(nm.name, replace(nm.inner, owner, known, shadowed, inClosure: inClosure)),
+          Fn f => () {
+            final nextShadowed = {...shadowed, ..._fnParamIdentifiers(f.params)};
+            final nextKnown = _filterKnownFlags(known, nextShadowed, inClosure: true);
+            return Fn(f.params, replace(f.body, owner, nextKnown, nextShadowed, inClosure: true));
+          }(),
+          Then t => Then(replace(t.target, owner, known, shadowed, inClosure: inClosure), t.suffix),
+          Pick p => Pick(
+            [for (final (w, v) in p.runs) (w, replace(v, owner, known, shadowed, inClosure: inClosure))],
+            p.tokens,
+          ),
+          Cond c => c.withItem(replace(c.item, owner, known, shadowed, inClosure: inClosure)),
+          ForX f => () {
+            final nd = f.data == null ? null : replace(f.data!, owner, known, shadowed, inClosure: inClosure);
+            final nextShadowed = f.binder.isNotEmpty && f.binder != '_' ? {...shadowed, f.binder} : shadowed;
+            final nextKnown = _filterKnownFlags(known, nextShadowed, inClosure: inClosure);
+            return f.withParts(nd, replace(f.body, owner, nextKnown, nextShadowed, inClosure: inClosure));
+          }(),
+          RecordX r => RecordX([
+            for (final (k, v) in r.fields) (k, replace(v, owner, known, shadowed, inClosure: inClosure)),
+          ]),
           _ => x,
         };
       }
       // Only substitute into non-inline defs and root first so chained targets resolve cleanly across passes.
-      _tree = replace(_tree!);
+      _tree = replace(_tree!, null, const {}, const {}, inClosure: false);
       for (final d in _defs) {
         if (!toInline.containsKey(d.name)) {
-          d.body = replace(d.body);
+          d.body = replace(d.body, d, const {}, const {}, inClosure: false);
         }
       }
       for (final ad in _animWidgetDefs) {
         if (!ad.usesBuilder) {
-          ad.builderBody = replace(ad.builderBody);
+          ad.builderBody = replace(ad.builderBody, null, const {}, const {}, inClosure: false);
         }
       }
       if (inlined.isEmpty) break;
@@ -21646,19 +22138,89 @@ class _FocusStateState extends State<_FocusState> {
   /// state fields (and their write-only `Focus`/`MouseRegion`/`Listener`
   /// wrappers) that are never read after lowering.
   void _pruneDegenerateSelsAndDeadLocalStates() {
+    final defNames = {for (final d in _defs) d.name};
+    bool containsDefCall(X node) {
+      final seen = Set<X>.identity();
+      var found = false;
+      void w(X x) {
+        if (found || !seen.add(x)) return;
+        switch (x) {
+          case Ref r:
+            w(r.call ?? r.body);
+          case Sel s:
+            w(s.flag);
+            w(s.on);
+            w(s.off);
+          case Call c:
+            if (defNames.contains(c.name)) {
+              found = true;
+              return;
+            }
+            c.pos.forEach(w);
+            c.named.values.forEach(w);
+          case ListX l:
+            l.items.forEach(w);
+          case Named nm:
+            w(nm.inner);
+          case Fn f:
+            w(f.body);
+          case Then t:
+            w(t.target);
+          case Pick p:
+            for (final (_, v) in p.runs) {
+              w(v);
+            }
+          case Cond c:
+            w(c.item);
+          case ForX f:
+            if (f.data != null) w(f.data!);
+            w(f.body);
+          case RecordX r:
+            for (final (_, v) in r.fields) {
+              w(v);
+            }
+          default:
+        }
+      }
+
+      w(node);
+      return found;
+    }
+
     X pruneTree(X root, Map<X, X> subst, Set<X> silent, Map<String, String> owners) {
       final prevSubst = X.subst, prevSilent = X.silent, prevOwners = X.owners;
       X.subst = subst;
       X.silent = silent;
       X.owners = owners;
       try {
-        X walk(X x) {
+        X walk(
+          X x, {
+          Map<String, bool> known = const {},
+          Set<String> shadowed = const {},
+          bool inClosure = false,
+        }) {
           if (subst.containsKey(x)) return x;
           switch (x) {
             case Sel s:
-              final nf = walk(s.flag);
-              final non = walk(s.on);
-              final noff = walk(s.off);
+              final nf = walk(s.flag, known: known, shadowed: shadowed, inClosure: inClosure);
+              var onKnown = known;
+              var offKnown = known;
+              if (!options.referenceOnly && s.renames.isEmpty) {
+                final info = _classifyPureBoolFlag(nf, subst, silent, owners, shadowed, inClosure: inClosure);
+                final ev = _evalKnownBoolFlag(info, known);
+                if (ev == true && !containsDefCall(s.off)) {
+                  return walk(s.on, known: known, shadowed: shadowed, inClosure: inClosure);
+                }
+                if (ev == false && !containsDefCall(s.on)) {
+                  return walk(s.off, known: known, shadowed: shadowed, inClosure: inClosure);
+                }
+                if (info case (constVal: _, atom: final atom?, valWhenTrue: final valWhenTrue)) {
+                  onKnown = {...known, atom: valWhenTrue};
+                  offKnown = {...known, atom: !valWhenTrue};
+                }
+              }
+              final non = walk(s.on, known: onKnown, shadowed: shadowed, inClosure: inClosure);
+              final noff = walk(s.off, known: offKnown, shadowed: shadowed, inClosure: inClosure);
               if (s.renames.isEmpty) {
                 final fCode = nf.render(false);
                 if (fCode == 'true') return non;
@@ -21684,12 +22246,14 @@ class _FocusStateState extends State<_FocusState> {
                   ? s
                   : Sel(s.attr, nf, non, noff, renames: s.renames, otherOn: s.otherOn);
             case Pick p:
-              if (p.runs.length == 1) return walk(p.runs.single.$2);
+              if (p.runs.length == 1) {
+                return walk(p.runs.single.$2, known: known, shadowed: shadowed, inClosure: inClosure);
+              }
               var diff = false;
               final runs = [
                 for (final (bp, v) in p.runs)
                   () {
-                    final nv = walk(v);
+                    final nv = walk(v, known: known, shadowed: shadowed, inClosure: inClosure);
                     if (!identical(nv, v)) diff = true;
                     return (bp, nv);
                   }(),
@@ -21700,14 +22264,14 @@ class _FocusStateState extends State<_FocusState> {
               final pos = [
                 for (final p in c.pos)
                   () {
-                    final np = walk(p);
+                    final np = walk(p, known: known, shadowed: shadowed, inClosure: inClosure);
                     if (!identical(np, p)) diff = true;
                     return np;
                   }(),
               ];
               final named = <String, X>{};
               for (final e in c.named.entries) {
-                final nv = walk(e.value);
+                final nv = walk(e.value, known: known, shadowed: shadowed, inClosure: inClosure);
                 if (!identical(nv, e.value)) diff = true;
                 named[e.key] = nv;
               }
@@ -21778,7 +22342,7 @@ class _FocusStateState extends State<_FocusState> {
               final items = [
                 for (final i in m.items)
                   () {
-                    final ni = walk(i);
+                    final ni = walk(i, known: known, shadowed: shadowed, inClosure: inClosure);
                     if (!identical(ni, i)) diff = true;
                     return ni;
                   }(),
@@ -21789,7 +22353,7 @@ class _FocusStateState extends State<_FocusState> {
               final items = [
                 for (final i in tl.items)
                   () {
-                    final ni = walk(i);
+                    final ni = walk(i, known: known, shadowed: shadowed, inClosure: inClosure);
                     if (!identical(ni, i)) diff = true;
                     return ni;
                   }(),
@@ -21800,34 +22364,38 @@ class _FocusStateState extends State<_FocusState> {
               final items = [
                 for (final i in l.items)
                   () {
-                    final ni = walk(i);
+                    final ni = walk(i, known: known, shadowed: shadowed, inClosure: inClosure);
                     if (!identical(ni, i)) diff = true;
                     return ni;
                   }(),
               ];
               return diff ? ListX(items) : l;
             case Named nm:
-              final ni = walk(nm.inner);
+              final ni = walk(nm.inner, known: known, shadowed: shadowed, inClosure: inClosure);
               return identical(ni, nm.inner) ? nm : Named(nm.name, ni);
             case Fn f:
-              final nb = walk(f.body);
+              final nextShadowed = {...shadowed, ..._fnParamIdentifiers(f.params)};
+              final nextKnown = _filterKnownFlags(known, nextShadowed, inClosure: true);
+              final nb = walk(f.body, known: nextKnown, shadowed: nextShadowed, inClosure: true);
               return identical(nb, f.body) ? f : Fn(f.params, nb);
             case Then t:
-              final nt = walk(t.target);
+              final nt = walk(t.target, known: known, shadowed: shadowed, inClosure: inClosure);
               return identical(nt, t.target) ? t : Then(nt, t.suffix);
             case Cond c:
-              final ni = walk(c.item);
+              final ni = walk(c.item, known: known, shadowed: shadowed, inClosure: inClosure);
               return identical(ni, c.item) ? c : c.withItem(ni);
             case ForX f:
-              final nd = f.data == null ? null : walk(f.data!);
-              final nb = walk(f.body);
+              final nd = f.data == null ? null : walk(f.data!, known: known, shadowed: shadowed, inClosure: inClosure);
+              final nextShadowed = f.binder.isNotEmpty && f.binder != '_' ? {...shadowed, f.binder} : shadowed;
+              final nextKnown = _filterKnownFlags(known, nextShadowed, inClosure: inClosure);
+              final nb = walk(f.body, known: nextKnown, shadowed: nextShadowed, inClosure: inClosure);
               return identical(nd, f.data) && identical(nb, f.body) ? f : f.withParts(nd, nb);
             case RecordX r:
               var diff = false;
               final fields = [
                 for (final (k, v) in r.fields)
                   () {
-                    final nv = walk(v);
+                    final nv = walk(v, known: known, shadowed: shadowed, inClosure: inClosure);
                     if (!identical(nv, v)) diff = true;
                     return (k, nv);
                   }(),
@@ -21835,7 +22403,7 @@ class _FocusStateState extends State<_FocusState> {
               return diff ? RecordX(fields) : r;
             case Ref r:
               if (r.call == null) {
-                r.body = walk(r.body);
+                r.body = walk(r.body, known: known, shadowed: shadowed, inClosure: inClosure);
               }
               return r;
             default:
@@ -23566,6 +24134,55 @@ class _FocusStateState extends State<_FocusState> {
 
     _tree = walk(_tree!);
     _nextSkId = nextKeyId;
+  }
+
+  /// Runs [_inlineTrivialSingleUseDefs] and [_pruneDegenerateSelsAndDeadLocalStates]
+  /// on a synthetic `(root, defs)` setup and returns the rendered declarations
+  /// (used by unit tests to verify nullable-ternary and non-null `!` invariants).
+  ({String root, Map<String, String> defs}) inlineAndPruneDefsForTest({
+    required X root,
+    required List<
+      ({
+        String name,
+        List<(String, String)> params,
+        Map<String, List<(String, String, String)>> recordFields,
+        X body,
+        Map<X, X> subst,
+      })
+    >
+    defs,
+  }) {
+    final prevTree = _tree;
+    final prevDefs = List<_Def>.of(_defs);
+    _tree = root;
+    _defs
+      ..clear()
+      ..addAll([
+        for (final d in defs)
+          _Def(
+            d.name,
+            d.params,
+            d.body,
+            Map<X, X>.identity()..addAll(d.subst),
+            Set<X>.identity(),
+            recordFields: d.recordFields,
+          ),
+      ]);
+    try {
+      if (!options.keys && !options.referenceOnly) {
+        _inlineTrivialSingleUseDefs();
+      }
+      _pruneDegenerateSelsAndDeadLocalStates();
+      return (
+        root: _tree!.render(false),
+        defs: {for (final d in _defs) d.name: _renderDef(d)},
+      );
+    } finally {
+      _tree = prevTree;
+      _defs
+        ..clear()
+        ..addAll(prevDefs);
+    }
   }
 
   /// Runs [_keyDynamicStatefulBoundaries] on an arbitrary synthetic widget AST
