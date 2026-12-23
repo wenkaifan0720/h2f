@@ -1058,7 +1058,7 @@ extension _Images on Emitter {
     final ax = _along(at.isNotEmpty ? at[0] : '50%') ?? 0, ay = _along(at.length > 1 ? at[1] : '50%') ?? 0;
     return Call(
       'Image.memory',
-      pos: [Lit(name)],
+      pos: [Lit(name, k: false)],
       named: {'fit': Lit(fit), 'alignment': _alignment(ax, ay, center: true)},
       ctorConst: false,
     );

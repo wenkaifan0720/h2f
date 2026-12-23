@@ -70,10 +70,11 @@ class _LocalGroupSlot {
 /// `late var _open = widget.open;`) owned by a private [StatefulWidget]
 /// lowered from a self-contained `<details>`/`<summary>` toggle.
 class _LocalDisclosureSlot {
-  const _LocalDisclosureSlot(this.fieldName, this.initialExpr, {this.isLate = false});
+  _LocalDisclosureSlot(this.fieldName, this.initialExpr, {this.isLate = false});
   final String fieldName;
   final String initialExpr;
   final bool isLate;
+  bool isFinal = false;
 }
 
 class _SimpleTiming {
@@ -5367,7 +5368,9 @@ extension _LocalStatefulWidgets on Emitter {
               case Sel s:
                 final onX = replaceDisInExpr(s.on, pushRenames(ren, s, true), filterIdx(activeIdx, s, true), curScoped, outerAnimates: outerAnimates);
                 final offX = replaceDisInExpr(s.off, pushRenames(ren, s, false), filterIdx(activeIdx, s, false), curScoped, outerAnimates: outerAnimates);
-                return Sel(s.attr, s.flag, onX, offX, renames: s.renames, otherOn: s.otherOn);
+                return identical(onX, s.on) && identical(offX, s.off)
+                    ? s
+                    : Sel(s.attr, s.flag, onX, offX, renames: s.renames, otherOn: s.otherOn);
               case Call c when (c.name == 'context.state' || c.name == 'context.stateOf') && c.pos.length >= 2 && disOwner != null && openExpr != null:
                 final holderRaw = c.name == 'context.stateOf' && c.pos.length == 3 ? unquote(c.pos[0]) : null;
                 final holder = holderRaw == null ? null : (ren[holderRaw] ?? holderRaw);
@@ -5505,50 +5508,96 @@ extension _LocalStatefulWidgets on Emitter {
                   }
                 }
 
-                final baseRewritten = replaceDisInExpr(c.pos[c.pos.length - 2], ren, activeIdx, curScoped, outerAnimates: outerAnimates);
+                final origBase = c.pos[c.pos.length - 2];
+                final baseRewritten = replaceDisInExpr(origBase, ren, activeIdx, curScoped, outerAnimates: outerAnimates);
                 final rewritten = rewritePayload(c.pos.last, baseRewritten, ren, activeIdx);
                 if (rewritten != null) return rewritten;
+                final lastRewritten = replaceDisInExpr(c.pos.last, ren, activeIdx, curScoped, outerAnimates: outerAnimates);
+                var diff = !identical(baseRewritten, origBase) || !identical(lastRewritten, c.pos.last);
+                final nextNamed = <String, X>{};
+                for (final e in c.named.entries) {
+                  final nv = replaceDisInExpr(e.value, ren, activeIdx, curScoped, outerAnimates: outerAnimates);
+                  if (!identical(nv, e.value)) diff = true;
+                  nextNamed[e.key] = nv;
+                }
+                if (!diff) return c;
                 return Call(
                   c.name,
                   pos: [
                     if (c.pos.length == 3) c.pos[0],
                     baseRewritten,
-                    replaceDisInExpr(c.pos.last, ren, activeIdx, curScoped, outerAnimates: outerAnimates),
+                    lastRewritten,
                   ],
-                  named: {
-                    for (final e in c.named.entries)
-                      e.key: replaceDisInExpr(e.value, ren, activeIdx, curScoped, outerAnimates: outerAnimates),
-                  },
+                  named: nextNamed,
                   ctorConst: c.ctorConst,
                   hostCall: c.hostCall,
                 )..why = c.why;
               case Call c:
-                return c.rebuild(
-                  pos: [for (final p in c.pos) replaceDisInExpr(p, ren, activeIdx, curScoped, outerAnimates: outerAnimates)],
-                  named: {
-                    for (final e in c.named.entries)
-                      e.key: replaceDisInExpr(e.value, ren, activeIdx, curScoped, outerAnimates: outerAnimates),
-                  },
-                );
+                var diff = false;
+                final nextPos = [
+                  for (final p in c.pos)
+                    () {
+                      final np = replaceDisInExpr(p, ren, activeIdx, curScoped, outerAnimates: outerAnimates);
+                      if (!identical(np, p)) diff = true;
+                      return np;
+                    }(),
+                ];
+                final nextNamed = <String, X>{};
+                for (final e in c.named.entries) {
+                  final nv = replaceDisInExpr(e.value, ren, activeIdx, curScoped, outerAnimates: outerAnimates);
+                  if (!identical(nv, e.value)) diff = true;
+                  nextNamed[e.key] = nv;
+                }
+                return diff ? c.rebuild(pos: nextPos, named: nextNamed) : c;
               case ListX l:
-                return l.rebuild([for (final i in l.items) replaceDisInExpr(i, ren, activeIdx, curScoped, outerAnimates: outerAnimates)]);
+                var diff = false;
+                final nextItems = [
+                  for (final i in l.items)
+                    () {
+                      final ni = replaceDisInExpr(i, ren, activeIdx, curScoped, outerAnimates: outerAnimates);
+                      if (!identical(ni, i)) diff = true;
+                      return ni;
+                    }(),
+                ];
+                return diff ? l.rebuild(nextItems) : l;
               case Named nm:
-                return Named(nm.name, replaceDisInExpr(nm.inner, ren, activeIdx, curScoped, outerAnimates: outerAnimates));
+                final ni = replaceDisInExpr(nm.inner, ren, activeIdx, curScoped, outerAnimates: outerAnimates);
+                return identical(ni, nm.inner) ? nm : Named(nm.name, ni);
               case Fn f:
-                return Fn(f.params, replaceDisInExpr(f.body, ren, activeIdx, curScoped, outerAnimates: outerAnimates));
+                final nb = replaceDisInExpr(f.body, ren, activeIdx, curScoped, outerAnimates: outerAnimates);
+                return identical(nb, f.body) ? f : Fn(f.params, nb);
               case Then t:
-                return Then(replaceDisInExpr(t.target, ren, activeIdx, curScoped, outerAnimates: outerAnimates), t.suffix);
+                final nt = replaceDisInExpr(t.target, ren, activeIdx, curScoped, outerAnimates: outerAnimates);
+                return identical(nt, t.target) ? t : Then(nt, t.suffix);
               case Pick p:
-                return Pick([for (final (w, v) in p.runs) (w, replaceDisInExpr(v, ren, activeIdx, curScoped, outerAnimates: outerAnimates))], p.tokens);
+                var diff = false;
+                final nextRuns = <(int, X)>[
+                  for (final (w, v) in p.runs)
+                    () {
+                      final nv = replaceDisInExpr(v, ren, activeIdx, curScoped, outerAnimates: outerAnimates);
+                      if (!identical(nv, v)) diff = true;
+                      return (w, nv);
+                    }(),
+                ];
+                return diff ? Pick(nextRuns, p.tokens) : p;
               case Cond c:
-                return c.withItem(replaceDisInExpr(c.item, ren, activeIdx, curScoped, outerAnimates: outerAnimates));
+                final ni = replaceDisInExpr(c.item, ren, activeIdx, curScoped, outerAnimates: outerAnimates);
+                return identical(ni, c.item) ? c : c.withItem(ni);
               case ForX f:
-                return f.withParts(
-                  f.data == null ? null : replaceDisInExpr(f.data!, ren, activeIdx, curScoped, outerAnimates: outerAnimates),
-                  replaceDisInExpr(f.body, ren, activeIdx, curScoped, outerAnimates: outerAnimates),
-                );
+                final nd = f.data == null ? null : replaceDisInExpr(f.data!, ren, activeIdx, curScoped, outerAnimates: outerAnimates);
+                final nb = replaceDisInExpr(f.body, ren, activeIdx, curScoped, outerAnimates: outerAnimates);
+                return identical(nd, f.data) && identical(nb, f.body) ? f : f.withParts(nd, nb);
               case RecordX r:
-                return RecordX([for (final (k, v) in r.fields) (k, replaceDisInExpr(v, ren, activeIdx, curScoped, outerAnimates: outerAnimates))]);
+                var diff = false;
+                final nextFields = <(String, X)>[
+                  for (final (k, v) in r.fields)
+                    () {
+                      final nv = replaceDisInExpr(v, ren, activeIdx, curScoped, outerAnimates: outerAnimates);
+                      if (!identical(nv, v)) diff = true;
+                      return (k, nv);
+                    }(),
+                ];
+                return diff ? RecordX(nextFields) : r;
               default:
                 return expr;
             }
@@ -5651,6 +5700,22 @@ extension _LocalStatefulWidgets on Emitter {
                   failed = true;
                   return c;
                 }
+                X walkReplacedDiscrete(X replaced) {
+                  if (failed) return replaced;
+                  if (replaced is Call && (replaced.name == 'context.state' || replaced.name == 'context.stateOf')) {
+                    return Call(
+                      replaced.name,
+                      pos: [for (final p in replaced.pos) walkBody(p, ren, activeIdx, curScoped, hasClick)],
+                      named: {
+                        for (final e in replaced.named.entries)
+                          e.key: walkBody(e.value, ren, activeIdx, curScoped, hasClick),
+                      },
+                      ctorConst: replaced.ctorConst,
+                      hostCall: replaced.hostCall,
+                    )..why = replaced.why;
+                  }
+                  return walkBody(replaced, ren, activeIdx, curScoped, hasClick);
+                }
                 if (info.anim != null) {
                   // Discrete widget arms or non-lerpable arms snap immediately under runtime.dart.
                   final discrete = _isDiscreteWidgetArm(c.pos[c.pos.length - 2], defsByName) &&
@@ -5663,13 +5728,13 @@ extension _LocalStatefulWidgets on Emitter {
                   }
                   if (discrete) {
                     final replaced = replaceDisInExpr(c, ren, activeIdx, curScoped, outerAnimates: false);
-                    return walkBody(replaced, ren, activeIdx, curScoped, hasClick);
+                    return walkReplacedDiscrete(replaced);
                   }
                   return replaceDisInExpr(c, ren, activeIdx, curScoped, outerAnimates: false);
                 }
                 final replaced = replaceDisInExpr(c, ren, activeIdx, curScoped, outerAnimates: false);
-                if (!identical(replaced, c) && _isDiscreteWidgetArm(c.pos[c.pos.length - 2], defsByName)) {
-                  return walkBody(replaced, ren, activeIdx, curScoped, hasClick);
+                if (_isDiscreteWidgetArm(c.pos[c.pos.length - 2], defsByName)) {
+                  return walkReplacedDiscrete(replaced);
                 }
                 return replaced;
               case Call c:

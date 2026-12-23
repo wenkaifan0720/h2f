@@ -504,11 +504,17 @@ extension _PureStates on Emitter {
               if (inner != null) go(inner, nextAtoms, insideToggle, insideGroup);
             }
           case Call c when c.name == 'StateToggle':
-            if (c.named['toggle'] case final Lit tLit when tLit.code.length >= 2 && tLit.code.startsWith("'")) {
-              final raw = tLit.code.substring(1, tLit.code.length - 1);
-              if (raw.startsWith('~toggle:') && !insideToggle) ownScoped?.add('~toggleWrite');
-              if (raw.startsWith('~group:') && !insideGroup) ownScoped?.add('~groupWrite');
+            void scanScopedToggle(X? toggleX) {
+              if (toggleX is Sel) {
+                scanScopedToggle(toggleX.on);
+                scanScopedToggle(toggleX.off);
+              } else if (toggleX is Lit && toggleX.code.length >= 2 && toggleX.code.startsWith("'")) {
+                final raw = toggleX.code.substring(1, toggleX.code.length - 1);
+                if (raw.startsWith('~toggle:') && !insideToggle) ownScoped?.add('~toggleWrite');
+                if (raw.startsWith('~group:') && !insideGroup) ownScoped?.add('~groupWrite');
+              }
             }
+            scanScopedToggle(c.named['toggle']);
             for (final v in c.named.values) {
               go(v, activeOwnerAtoms, insideToggle, insideGroup);
             }
@@ -1732,9 +1738,37 @@ extension _PureStates on Emitter {
       slotUsageInDefs.add('__anim__');
     }
 
+    Map<String, String> pushSelRenames(Map<String, String> cur, Sel s, bool onBranch) {
+      if ((onBranch ? s.otherOn : !s.otherOn) && s.renames.isNotEmpty) {
+        return {
+          ...cur,
+          for (final e in s.renames.entries) e.key: cur[e.value] ?? e.value,
+        };
+      }
+      return cur;
+    }
+
+    String applyRenamesToKey(String key, Map<String, String> ren) {
+      if (ren.isEmpty) return key;
+      final parts = key.split(' ');
+      var changed = false;
+      for (var i = 0; i < parts.length; i++) {
+        final p = parts[i];
+        if (p.isEmpty || p == 'scheme:dark' || p.startsWith(':')) continue;
+        if (ownerOf(p) case (final name, final at) when at == 0) {
+          final to = ren[name];
+          if (to != null && to != name) {
+            parts[i] = '$to${p.substring(name.length)}';
+            changed = true;
+          }
+        }
+      }
+      return changed ? parts.join(' ') : key;
+    }
+
     void scanTree(X root, {required _Def? curDef, required Map<String, String> defOwners, required Map<X, X> defSubst}) {
       final inDef = curDef != null;
-      final seen = Map<X, Set<(String?, ForX?, Call?)>>.identity();
+      final seen = Map<X, Set<(String?, ForX?, Call?, String)>>.identity();
       void markWrite(String owner, String atom, bool inLoop) {
         if (owner == 'scheme' || owner.isEmpty) return;
         ownerDefs.putIfAbsent(owner, () => <_Def?>{}).add(curDef);
@@ -1754,34 +1788,36 @@ extension _PureStates on Emitter {
         }
       }
 
-      void walk(X x, String? curOwner, {required bool inLoop}) {
+      void walk(X x, String? curOwner, {required bool inLoop, Map<String, String> renames = const {}}) {
         if (defSubst.containsKey(x)) return;
+        final renSig = renames.isEmpty ? '' : [for (final e in renames.entries) '${e.key}>${e.value}'].join(',');
         final seenKey = (
           curOwner,
           activeLoopStack.isEmpty ? null : activeLoopStack.last,
           activeOwnerCallStack.isEmpty ? null : activeOwnerCallStack.last.$1,
+          renSig,
         );
-        if (!(seen[x] ??= <(String?, ForX?, Call?)>{}).add(seenKey)) return;
+        if (!(seen[x] ??= <(String?, ForX?, Call?, String)>{}).add(seenKey)) return;
         switch (x) {
           case Ref r:
-            walk(r.call ?? r.body, curOwner, inLoop: inLoop);
+            walk(r.call ?? r.body, curOwner, inLoop: inLoop, renames: renames);
           case Sel s:
-            walk(s.flag, curOwner, inLoop: inLoop);
-            walk(s.on, curOwner, inLoop: inLoop);
-            walk(s.off, curOwner, inLoop: inLoop);
+            walk(s.flag, curOwner, inLoop: inLoop, renames: renames);
+            walk(s.on, curOwner, inLoop: inLoop, renames: pushSelRenames(renames, s, true));
+            walk(s.off, curOwner, inLoop: inLoop, renames: pushSelRenames(renames, s, false));
           case Call c when c.name == 'context.keyframes':
             if (curDef != null) defsWithKeyframes.add(curDef);
             for (final p in c.pos) {
-              walk(p, curOwner, inLoop: inLoop);
+              walk(p, curOwner, inLoop: inLoop, renames: renames);
             }
             for (final v in c.named.values) {
-              walk(v, curOwner, inLoop: inLoop);
+              walk(v, curOwner, inLoop: inLoop, renames: renames);
             }
           case Call c when c.name == 'StateOwner':
             final inner = c.named['child'] ?? (c.named['builder'] is Fn ? (c.named['builder']! as Fn).body : null);
             if (c.named['localToggle'] case final initX?) {
               scopedToggleCalls[c] = (curDef: curDef, inLoop: inLoop, initX: initX);
-              if (inner != null) walk(inner, curOwner, inLoop: inLoop);
+              if (inner != null) walk(inner, curOwner, inLoop: inLoop, renames: renames);
             } else if (c.named['localGroup'] case final Lit gSpec) {
               final raw = gSpec.code.length >= 2 && gSpec.code.startsWith("'")
                   ? gSpec.code.substring(1, gSpec.code.length - 1)
@@ -1789,11 +1825,12 @@ extension _PureStates on Emitter {
               final parts = raw.split(':');
               final initIdx = parts.length >= 2 ? (int.tryParse(parts[1]) ?? -1) : -1;
               scopedGroupCalls[c] = (curDef: curDef, inLoop: inLoop, initIdx: initIdx);
-              if (inner != null) walk(inner, curOwner, inLoop: inLoop);
+              if (inner != null) walk(inner, curOwner, inLoop: inLoop, renames: renames);
             } else {
               String owner;
               if (c.named['id'] case final Lit idLit when idLit.code.length >= 2 && idLit.code.startsWith("'")) {
-                owner = idLit.code.substring(1, idLit.code.length - 1);
+                final rawOwner = idLit.code.substring(1, idLit.code.length - 1);
+                owner = renames[rawOwner] ?? rawOwner;
               } else {
                 owner = synthOwners.putIfAbsent(c, () => '_el${++anonCounter}');
               }
@@ -1808,7 +1845,7 @@ extension _PureStates on Emitter {
                   markWrite(owner, 'focus-visible', inLoop);
                 }
                 if (c.named['within'] != null) markWrite(owner, 'focus-within', inLoop);
-                if (inner != null) walk(inner, owner, inLoop: inLoop);
+                if (inner != null) walk(inner, owner, inLoop: inLoop, renames: renames);
               } finally {
                 activeOwnerCallStack.removeLast();
               }
@@ -1821,26 +1858,32 @@ extension _PureStates on Emitter {
                 (inDef ? slotUsageInDefs : slotUsageInRoot).add('g:$gName');
               }
             }
-            if (c.named['toggle'] case final Lit tLit when tLit.code.length >= 2 && tLit.code.startsWith("'")) {
-              final raw = tLit.code.substring(1, tLit.code.length - 1);
-              recordKey(raw, curOwner, curDef: curDef, inLoop: inLoop, defOwners: defOwners);
-              if (raw.startsWith(':') && curOwner != null) {
-                for (final a in cssStateAtoms(raw.substring(1))) {
-                  markWrite(curOwner, stripNot(a), inLoop);
-                }
-              } else if (ownerOf(raw) case (final name, final at) when at == 0) {
-                for (final a in cssStateAtoms(raw.substring(name.length + 1))) {
-                  markWrite(name, stripNot(a), inLoop);
+            void scanToggleExpr(X? toggleX, Map<String, String> ren) {
+              if (toggleX is Sel) {
+                scanToggleExpr(toggleX.on, pushSelRenames(ren, toggleX, true));
+                scanToggleExpr(toggleX.off, pushSelRenames(ren, toggleX, false));
+              } else if (toggleX is Lit && toggleX.code.length >= 2 && toggleX.code.startsWith("'")) {
+                final raw = applyRenamesToKey(toggleX.code.substring(1, toggleX.code.length - 1), ren);
+                recordKey(raw, curOwner, curDef: curDef, inLoop: inLoop, defOwners: defOwners);
+                if (raw.startsWith(':') && curOwner != null) {
+                  for (final a in cssStateAtoms(raw.substring(1))) {
+                    markWrite(curOwner, stripNot(a), inLoop);
+                  }
+                } else if (ownerOf(raw) case (final name, final at) when at == 0) {
+                  for (final a in cssStateAtoms(raw.substring(name.length + 1))) {
+                    markWrite(name, stripNot(a), inLoop);
+                  }
                 }
               }
             }
+            scanToggleExpr(c.named['toggle'], renames);
             for (final v in c.named.values) {
-              walk(v, curOwner, inLoop: inLoop);
+              walk(v, curOwner, inLoop: inLoop, renames: renames);
             }
           case Call c when c.name == 'CssStates.activate' && c.pos.length >= 2 && c.pos[1] is Lit:
             final lit = (c.pos[1] as Lit).code;
             if (lit.length >= 2 && lit.startsWith("'")) {
-              final raw = lit.substring(1, lit.length - 1);
+              final raw = applyRenamesToKey(lit.substring(1, lit.length - 1), renames);
               if (!raw.endsWith(':target')) {
                 recordKey(raw, curOwner, curDef: curDef, inLoop: inLoop, defOwners: defOwners);
                 if (ownerOf(raw) case (final name, final at) when at == 0) {
@@ -1854,25 +1897,27 @@ extension _PureStates on Emitter {
             final oLit = (c.pos[1] as Lit).code;
             final aLit = (c.pos[2] as Lit).code;
             if (oLit.length >= 2 && oLit.startsWith("'") && aLit.length >= 2 && aLit.startsWith("'")) {
-              final o = oLit.substring(1, oLit.length - 1);
+              final rawO = oLit.substring(1, oLit.length - 1);
+              final o = renames[rawO] ?? rawO;
               final a = aLit.substring(1, aLit.length - 1);
               markWrite(o, stripNot(a), inLoop);
             }
           case Call c when (c.name == 'context.state' || c.name == 'context.stateOf') &&
               c.pos.length >= 2 &&
               c.pos.last is MapX:
-            final holder = c.name == 'context.stateOf' && c.pos.length == 3 && c.pos[0] is Lit
+            final rawHolder = c.name == 'context.stateOf' && c.pos.length == 3 && c.pos[0] is Lit
                 ? (c.pos[0] as Lit).code.substring(1, (c.pos[0] as Lit).code.length - 1)
-                : curOwner;
+                : null;
+            final holder = rawHolder == null ? curOwner : (renames[rawHolder] ?? rawHolder);
             final map = c.pos.last as MapX;
             for (final k in map.keys) {
-              recordKey(k, holder, curDef: curDef, inLoop: inLoop, defOwners: defOwners);
+              recordKey(applyRenamesToKey(k, renames), holder, curDef: curDef, inLoop: inLoop, defOwners: defOwners);
             }
             for (final p in c.pos) {
-              walk(p, curOwner, inLoop: inLoop);
+              walk(p, curOwner, inLoop: inLoop, renames: renames);
             }
             for (final v in c.named.values) {
-              walk(v, curOwner, inLoop: inLoop);
+              walk(v, curOwner, inLoop: inLoop, renames: renames);
             }
           case Call c:
             if (curOwner != null) {
@@ -1883,47 +1928,47 @@ extension _PureStates on Emitter {
               }
             }
             for (final p in c.pos) {
-              walk(p, curOwner, inLoop: inLoop);
+              walk(p, curOwner, inLoop: inLoop, renames: renames);
             }
             for (final v in c.named.values) {
-              walk(v, curOwner, inLoop: inLoop);
+              walk(v, curOwner, inLoop: inLoop, renames: renames);
             }
           case MapX m:
             for (final i in m.items) {
-              walk(i, curOwner, inLoop: inLoop);
+              walk(i, curOwner, inLoop: inLoop, renames: renames);
             }
           case ListX l:
             for (final i in l.items) {
-              walk(i, curOwner, inLoop: inLoop);
+              walk(i, curOwner, inLoop: inLoop, renames: renames);
             }
           case Named nm:
-            walk(nm.inner, curOwner, inLoop: inLoop);
+            walk(nm.inner, curOwner, inLoop: inLoop, renames: renames);
           case Fn f:
-            walk(f.body, curOwner, inLoop: inLoop);
+            walk(f.body, curOwner, inLoop: inLoop, renames: renames);
           case Then t:
-            walk(t.target, curOwner, inLoop: inLoop);
+            walk(t.target, curOwner, inLoop: inLoop, renames: renames);
           case Pick p:
             for (final (_, v) in p.runs) {
-              walk(v, curOwner, inLoop: inLoop);
+              walk(v, curOwner, inLoop: inLoop, renames: renames);
             }
           case Cond c:
             for (final m in RegExp(r"context\.isOn\('([^']*)'\)").allMatches(c.test)) {
-              recordKey(m[1]!, curOwner, curDef: curDef, inLoop: inLoop, defOwners: defOwners);
+              recordKey(applyRenamesToKey(m[1]!, renames), curOwner, curDef: curDef, inLoop: inLoop, defOwners: defOwners);
             }
-            walk(c.item, curOwner, inLoop: inLoop);
+            walk(c.item, curOwner, inLoop: inLoop, renames: renames);
           case ForX f:
             final b = f.countExpr != null ? f.binder : (f.count != null ? 'i' : f.binder);
             if (b.isNotEmpty) loopBinders.add(b);
-            if (f.data != null) walk(f.data!, curOwner, inLoop: inLoop);
+            if (f.data != null) walk(f.data!, curOwner, inLoop: inLoop, renames: renames);
             activeLoopStack.add(f);
             try {
-              walk(f.body, curOwner, inLoop: true);
+              walk(f.body, curOwner, inLoop: true, renames: renames);
             } finally {
               activeLoopStack.removeLast();
             }
           case RecordX r:
             for (final (_, v) in r.fields) {
-              walk(v, curOwner, inLoop: inLoop);
+              walk(v, curOwner, inLoop: inLoop, renames: renames);
             }
           case Lit _ || Param _ || Tap _ || Tok _:
         }
@@ -1947,17 +1992,19 @@ extension _PureStates on Emitter {
     final forwardedEdges = <((_Def, String), (_Def, String))>[];
     if (defOwnerWrittenAtoms.isNotEmpty || _defs.any((d) => d.owners.isNotEmpty)) {
       void scanPassed(X root, _Def? callerDef, Map<X, X> subst) {
-        final seen = Set<X>.identity();
+        final seen = Map<X, Set<String>>.identity();
         final callerStringParams = callerDef == null
             ? const <String>{}
             : {for (final p in callerDef.params) if (p.$2 == 'String') p.$1};
-        void go(X x, Map<String, List<X>> activeLoops) {
-          if (subst.containsKey(x) || !seen.add(x)) return;
+        void go(X x, Map<String, List<X>> activeLoops, {Map<String, String> renames = const {}}) {
+          if (subst.containsKey(x)) return;
+          final renSig = renames.isEmpty ? '' : [for (final e in renames.entries) '${e.key}>${e.value}'].join(',');
+          if (!(seen[x] ??= <String>{}).add(renSig)) return;
           switch (x) {
             case Ref r:
-              go(r.call ?? r.body, activeLoops);
+              go(r.call ?? r.body, activeLoops, renames: renames);
             case ForX f:
-              if (f.data != null) go(f.data!, activeLoops);
+              if (f.data != null) go(f.data!, activeLoops, renames: renames);
               var nextLoops = activeLoops;
               if (f.binder.isNotEmpty) {
                 List<X>? loopItems;
@@ -1968,11 +2015,11 @@ extension _PureStates on Emitter {
                 }
                 if (loopItems != null) nextLoops = {...activeLoops, f.binder: loopItems};
               }
-              go(f.body, nextLoops);
+              go(f.body, nextLoops, renames: renames);
             case Sel s:
-              go(s.flag, activeLoops);
-              go(s.on, activeLoops);
-              go(s.off, activeLoops);
+              go(s.flag, activeLoops, renames: renames);
+              go(s.on, activeLoops, renames: pushSelRenames(renames, s, true));
+              go(s.off, activeLoops, renames: pushSelRenames(renames, s, false));
             case Call c:
               if (defByName[c.name] case final callee? when callee.params.isNotEmpty) {
                 for (final p in callee.params) {
@@ -1986,7 +2033,8 @@ extension _PureStates on Emitter {
                   if (refCode != null && activeLoops.containsKey(refCode)) {
                     for (final i in activeLoops[refCode]!) {
                       if (i is Lit && i.code.length >= 2 && i.code.startsWith("'") && i.code.endsWith("'")) {
-                        out.add(i.code.substring(1, i.code.length - 1));
+                        final rawStr = i.code.substring(1, i.code.length - 1);
+                        out.add(renames[rawStr] ?? rawStr);
                       }
                     }
                   } else if (refCode != null && refCode.contains('.')) {
@@ -1998,7 +2046,8 @@ extension _PureStates on Emitter {
                         if (i is RecordX) {
                           for (final (fk, fv) in i.fields) {
                             if (fk == field && fv is Lit && fv.code.length >= 2 && fv.code.startsWith("'") && fv.code.endsWith("'")) {
-                              out.add(fv.code.substring(1, fv.code.length - 1));
+                              final rawStr = fv.code.substring(1, fv.code.length - 1);
+                              out.add(renames[rawStr] ?? rawStr);
                             }
                           }
                         }
@@ -2009,7 +2058,8 @@ extension _PureStates on Emitter {
                   } else if (arg is Lit && callerDef != null && callerStringParams.contains(arg.code)) {
                     forwardedEdges.add(((callerDef, arg.code), (callee, pName)));
                   } else if (arg is Lit && arg.code.length >= 2 && arg.code.startsWith("'") && arg.code.endsWith("'")) {
-                    final rawStr = arg.code.substring(1, arg.code.length - 1);
+                    final rawStr0 = arg.code.substring(1, arg.code.length - 1);
+                    final rawStr = renames[rawStr0] ?? rawStr0;
                     final fwdParam = callerDef?.owners[rawStr];
                     if (callerDef != null && fwdParam != null) {
                       forwardedEdges.add(((callerDef, fwdParam), (callee, pName)));
@@ -2020,38 +2070,38 @@ extension _PureStates on Emitter {
                 }
               }
               for (final p in c.pos) {
-                go(p, activeLoops);
+                go(p, activeLoops, renames: renames);
               }
               for (final v in c.named.values) {
-                go(v, activeLoops);
+                go(v, activeLoops, renames: renames);
               }
             case MapX m:
               for (final i in m.items) {
-                go(i, activeLoops);
+                go(i, activeLoops, renames: renames);
               }
             case TypedListX l:
               for (final i in l.items) {
-                go(i, activeLoops);
+                go(i, activeLoops, renames: renames);
               }
             case ListX l:
               for (final i in l.items) {
-                go(i, activeLoops);
+                go(i, activeLoops, renames: renames);
               }
             case Named nm:
-              go(nm.inner, activeLoops);
+              go(nm.inner, activeLoops, renames: renames);
             case Fn f:
-              go(f.body, activeLoops);
+              go(f.body, activeLoops, renames: renames);
             case Then t:
-              go(t.target, activeLoops);
+              go(t.target, activeLoops, renames: renames);
             case Pick p:
               for (final (_, v) in p.runs) {
-                go(v, activeLoops);
+                go(v, activeLoops, renames: renames);
               }
             case Cond c:
-              go(c.item, activeLoops);
+              go(c.item, activeLoops, renames: renames);
             case RecordX r:
               for (final (_, v) in r.fields) {
-                go(v, activeLoops);
+                go(v, activeLoops, renames: renames);
               }
             case Lit _ || Param _ || Tap _ || Tok _:
           }
@@ -3198,22 +3248,24 @@ extension _PureStates on Emitter {
           var compOk = true;
 
           void collectCompCalls(X root, _Def? callerDef, Map<X, X> subst) {
-            final seen = Set<X>.identity();
+            final seen = Map<X, Set<String>>.identity();
             final callerStringParams = callerDef == null
                 ? const <String>{}
                 : {for (final p in callerDef.params) if (p.$2 == 'String') p.$1};
-            void walk(X x) {
-              if (!compOk || subst.containsKey(x) || !seen.add(x)) return;
+            void walk(X x, {Map<String, String> renames = const {}}) {
+              if (!compOk || subst.containsKey(x)) return;
+              final renSig = renames.isEmpty ? '' : [for (final e in renames.entries) '${e.key}>${e.value}'].join(',');
+              if (!(seen[x] ??= <String>{}).add(renSig)) return;
               switch (x) {
                 case Ref r:
-                  walk(r.call ?? r.body);
+                  walk(r.call ?? r.body, renames: renames);
                 case Sel s:
-                  walk(s.flag);
-                  walk(s.on);
-                  walk(s.off);
+                  walk(s.flag, renames: renames);
+                  walk(s.on, renames: pushSelRenames(renames, s, true));
+                  walk(s.off, renames: pushSelRenames(renames, s, false));
                 case ForX f:
-                  if (f.data != null) walk(f.data!);
-                  walk(f.body);
+                  if (f.data != null) walk(f.data!, renames: renames);
+                  walk(f.body, renames: renames);
                 case Call c:
                   if (compParamsByDef[c.name] case final uParams?) {
                     final targetDef = compDefs[c.name]!;
@@ -3236,7 +3288,8 @@ extension _PureStates on Emitter {
                           arg.code.length >= 2 &&
                           arg.code.startsWith("'") &&
                           arg.code.endsWith("'")) {
-                        final rawStr = arg.code.substring(1, arg.code.length - 1);
+                        final rawStr0 = arg.code.substring(1, arg.code.length - 1);
+                        final rawStr = renames[rawStr0] ?? rawStr0;
                         final fwdParam = callerDef?.owners[rawStr];
                         if (callerDef != null && fwdParam != null) {
                           if (comp.contains((callerDef, fwdParam))) {
@@ -3255,30 +3308,34 @@ extension _PureStates on Emitter {
                     }
                   }
                   for (final p in c.pos) {
-                    walk(p);
+                    walk(p, renames: renames);
                   }
                   for (final v in c.named.values) {
-                    walk(v);
+                    walk(v, renames: renames);
                   }
                 case MapX m:
-                  m.items.forEach(walk);
+                  for (final i in m.items) {
+                    walk(i, renames: renames);
+                  }
                 case ListX l:
-                  l.items.forEach(walk);
+                  for (final i in l.items) {
+                    walk(i, renames: renames);
+                  }
                 case Named nm:
-                  walk(nm.inner);
+                  walk(nm.inner, renames: renames);
                 case Fn f:
-                  walk(f.body);
+                  walk(f.body, renames: renames);
                 case Then t:
-                  walk(t.target);
+                  walk(t.target, renames: renames);
                 case Pick p:
                   for (final (_, v) in p.runs) {
-                    walk(v);
+                    walk(v, renames: renames);
                   }
                 case Cond c:
-                  walk(c.item);
+                  walk(c.item, renames: renames);
                 case RecordX r:
                   for (final (_, v) in r.fields) {
-                    walk(v);
+                    walk(v, renames: renames);
                   }
                 case Lit _ || Param _ || Tap _ || Tok _:
               }
@@ -4207,6 +4264,22 @@ extension _PureStates on Emitter {
                 }();
 
       var localLoopNotifiers = const <(String, String), ({String varName, bool isAutoPopover})>{};
+      var activeRenames = const <String, String>{};
+
+      String renderFlagInDef(X f) {
+        final mapped = defSubst[f] ?? f;
+        if (mapped is Param) return defIsStateful ? 'widget.${mapped.name}' : mapped.name;
+        final prev = X.subst;
+        X.subst = {
+          for (final e in defSubst.entries)
+            e.key: (defIsStateful && e.value is Param) ? Param('widget.${(e.value as Param).name}') : e.value,
+        };
+        try {
+          return f.render(false);
+        } finally {
+          X.subst = prev;
+        }
+      }
 
       ({X node, Set<String> deps, _SimpleTiming? timing}) walk(
         X x,
@@ -4220,24 +4293,57 @@ extension _PureStates on Emitter {
                 (defAmbientParams.containsKey(r.call!.name) || defScopedParams.containsKey(r.call!.name))) {
               return walk(r.call!, curOwner, ownerMotion);
             }
-            if (refMemo[r] case final hit?) {
-              return (node: r, deps: hit.deps, timing: hit.timing);
-            }
-            if (r.call != null) {
-              final res = walk(r.call!, curOwner, ownerMotion);
-              r.call = res.node as Call;
+            if (activeRenames.isEmpty) {
+              if (refMemo[r] case final hit?) {
+                return (node: r, deps: hit.deps, timing: hit.timing);
+              }
+              if (r.call != null) {
+                final res = walk(r.call!, curOwner, ownerMotion);
+                r.call = res.node as Call;
+                refMemo[r] = (deps: res.deps, timing: res.timing);
+                return (node: r, deps: res.deps, timing: res.timing);
+              }
+              final res = walk(r.body, curOwner, ownerMotion);
+              r.body = res.node;
               refMemo[r] = (deps: res.deps, timing: res.timing);
               return (node: r, deps: res.deps, timing: res.timing);
             }
+            if (r.call != null) {
+              return walk(r.call!, curOwner, ownerMotion);
+            }
             final res = walk(r.body, curOwner, ownerMotion);
-            r.body = res.node;
-            refMemo[r] = (deps: res.deps, timing: res.timing);
-            return (node: r, deps: res.deps, timing: res.timing);
+            return (
+              node: Ref(
+                res.node,
+                hint: r.hint,
+                forced: r.forced,
+                name: r.name,
+                id: r.id,
+                extractable: r.extractable,
+                pinned: r.pinned,
+                paintBoundary: r.paintBoundary,
+              ),
+              deps: res.deps,
+              timing: res.timing,
+            );
 
           case Sel s:
             final fRes = walk(s.flag, curOwner, ownerMotion);
-            final onRes = walk(s.on, curOwner, ownerMotion);
-            final offRes = walk(s.off, curOwner, ownerMotion);
+            final prevRenames = activeRenames;
+            late final ({X node, Set<String> deps, _SimpleTiming? timing}) onRes;
+            late final ({X node, Set<String> deps, _SimpleTiming? timing}) offRes;
+            activeRenames = pushSelRenames(prevRenames, s, true);
+            try {
+              onRes = walk(s.on, curOwner, ownerMotion);
+            } finally {
+              activeRenames = prevRenames;
+            }
+            activeRenames = pushSelRenames(prevRenames, s, false);
+            try {
+              offRes = walk(s.off, curOwner, ownerMotion);
+            } finally {
+              activeRenames = prevRenames;
+            }
             return (
               node: Sel(s.attr, fRes.node, onRes.node, offRes.node, renames: s.renames, otherOn: s.otherOn),
               deps: {...fRes.deps, ...onRes.deps, ...offRes.deps},
@@ -4273,7 +4379,9 @@ extension _PureStates on Emitter {
 
           case Call c when c.name == 'CssStates.activate' && c.pos.length >= 2 && c.pos[1] is Lit:
             final raw = (c.pos[1] as Lit).code;
-            final key = raw.length >= 2 && raw.startsWith("'") ? raw.substring(1, raw.length - 1) : '';
+            final key = raw.length >= 2 && raw.startsWith("'")
+                ? applyRenamesToKey(raw.substring(1, raw.length - 1), activeRenames)
+                : '';
             final gLit = c.named['group'];
             final gName = gLit is Lit && gLit.code.length >= 2 && gLit.code.startsWith("'")
                 ? gLit.code.substring(1, gLit.code.length - 1)
@@ -4302,7 +4410,8 @@ extension _PureStates on Emitter {
               c.pos[2] is Lit:
             final oLit = (c.pos[1] as Lit).code;
             final aLit = (c.pos[2] as Lit).code;
-            final owner = oLit.length >= 2 && oLit.startsWith("'") ? oLit.substring(1, oLit.length - 1) : '';
+            final rawOwner = oLit.length >= 2 && oLit.startsWith("'") ? oLit.substring(1, oLit.length - 1) : '';
+            final owner = activeRenames[rawOwner] ?? rawOwner;
             final rawAtom = aLit.length >= 2 && aLit.startsWith("'") ? aLit.substring(1, aLit.length - 1) : '';
             final isNeg = rawAtom.startsWith('not(:') && rawAtom.endsWith(')');
             final base = stripNot(rawAtom);
@@ -4427,9 +4536,10 @@ extension _PureStates on Emitter {
               return (node: out, deps: const {}, timing: null);
             }
             final idVal = c.named['id'];
-            final owner = idVal is Lit && idVal.code.length >= 2 && idVal.code.startsWith("'")
+            final rawOwner = idVal is Lit && idVal.code.length >= 2 && idVal.code.startsWith("'")
                 ? idVal.code.substring(1, idVal.code.length - 1)
-                : (synthOwners[c] ?? '');
+                : null;
+            final owner = rawOwner != null ? (activeRenames[rawOwner] ?? rawOwner) : (synthOwners[c] ?? '');
             final nextMotion = <String, _SimpleTiming>{...ownerMotion};
             if (_LocalStatefulWidgets._extractOwnerMotion(c.named['motion'], aliasToCode) case final m?) {
               for (final e in m.entries) {
@@ -4839,9 +4949,6 @@ extension _PureStates on Emitter {
               child = wrapListenable(child, childRes.deps);
             }
             final rawToggle = c.named['toggle'];
-            final rawKey = rawToggle is Lit && rawToggle.code.length >= 2 && rawToggle.code.startsWith("'")
-                ? rawToggle.code.substring(1, rawToggle.code.length - 1)
-                : '';
             final gLit = c.named['group'];
             final gName = gLit is Lit && gLit.code.length >= 2 && gLit.code.startsWith("'")
                 ? gLit.code.substring(1, gLit.code.length - 1)
@@ -4850,19 +4957,46 @@ extension _PureStates on Emitter {
             final action = actLit is Lit && actLit.code.length >= 2 && actLit.code.startsWith("'")
                 ? actLit.code.substring(1, actLit.code.length - 1)
                 : 'toggle';
-            final mut = mutationFor(
-              rawKey,
-              curOwner,
-              groupName: gName,
-              action: action,
-              curDef: curDef,
-              inDef: inDef,
-              defOwners: defOwners,
-              defIsStateful: defIsStateful,
-              curToggle: curToggle,
-              curGroup: curGroup,
-              localLoopNotifiers: localLoopNotifiers,
-            );
+            ({String stmt, String? popoverGroupExpr, String? closeStmt}) buildToggleMut(
+              X? toggleX,
+              Map<String, String> ren,
+            ) {
+              if (toggleX is Sel) {
+                final onM = buildToggleMut(toggleX.on, pushSelRenames(ren, toggleX, true));
+                final offM = buildToggleMut(toggleX.off, pushSelRenames(ren, toggleX, false));
+                if (onM.stmt == offM.stmt) return onM;
+                final flagCode = renderFlagInDef(toggleX.flag);
+                if (flagCode == 'true') return onM;
+                if (flagCode == 'false') return offM;
+                final stmt = onM.stmt.isEmpty
+                    ? (offM.stmt.isEmpty ? '' : 'if (!($flagCode)) { ${offM.stmt} }')
+                    : (offM.stmt.isEmpty
+                          ? 'if ($flagCode) { ${onM.stmt} }'
+                          : 'if ($flagCode) { ${onM.stmt} } else { ${offM.stmt} }');
+                return (
+                  stmt: stmt,
+                  popoverGroupExpr: onM.popoverGroupExpr == offM.popoverGroupExpr ? onM.popoverGroupExpr : null,
+                  closeStmt: null,
+                );
+              }
+              final rawKey = toggleX is Lit && toggleX.code.length >= 2 && toggleX.code.startsWith("'")
+                  ? applyRenamesToKey(toggleX.code.substring(1, toggleX.code.length - 1), ren)
+                  : '';
+              return mutationFor(
+                rawKey,
+                curOwner,
+                groupName: gName,
+                action: action,
+                curDef: curDef,
+                inDef: inDef,
+                defOwners: defOwners,
+                defIsStateful: defIsStateful,
+                curToggle: curToggle,
+                curGroup: curGroup,
+                localLoopNotifiers: localLoopNotifiers,
+              );
+            }
+            final mut = buildToggleMut(rawToggle, activeRenames);
             if (mut.stmt.isEmpty) {
               return (node: child, deps: const {}, timing: null);
             }
@@ -4916,10 +5050,11 @@ extension _PureStates on Emitter {
           case Call c when (c.name == 'context.state' || c.name == 'context.stateOf') &&
               c.pos.length >= 2 &&
               c.pos.last is MapX:
-            final holder = c.name == 'context.stateOf' && c.pos.length == 3 && c.pos[0] is Lit
+            final rawHolder = c.name == 'context.stateOf' && c.pos.length == 3 && c.pos[0] is Lit
                 ? (c.pos[0] as Lit).code.substring(1, (c.pos[0] as Lit).code.length - 1)
-                : curOwner;
-            final timing = timingForRead(c, holder, ownerMotion);
+                : null;
+            final holder = rawHolder == null ? curOwner : (activeRenames[rawHolder] ?? rawHolder);
+            final timing = timingForRead(c, rawHolder ?? curOwner, ownerMotion);
             final baseRes = walk(c.pos[c.pos.length - 2], curOwner, ownerMotion);
             final map = c.pos.last as MapX;
             final deps = <String>{...baseRes.deps};
@@ -4931,7 +5066,7 @@ extension _PureStates on Emitter {
             for (var i = 0; i < map.keys.length; i++) {
               final itemRes = walk(map.items[i], curOwner, ownerMotion);
               final cond = evalKey(
-                map.keys[i],
+                applyRenamesToKey(map.keys[i], activeRenames),
                 holder,
                 curDef: curDef,
                 inDef: inDef,
@@ -5271,7 +5406,7 @@ extension _PureStates on Emitter {
             final replaced = c.test.replaceAllMapped(RegExp(r"(!)?context\.isOn\('([^']*)'\)"), (m) {
               final negated = m[1] != null;
               final res = evalKey(
-                m[2]!,
+                applyRenamesToKey(m[2]!, activeRenames),
                 curOwner,
                 curDef: curDef,
                 inDef: inDef,
