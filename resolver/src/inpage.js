@@ -682,10 +682,9 @@
       if (tag === "use" && !track.has("color") && color) {
         d.setAttribute("color", color);
       }
-      d.removeAttribute("data-h2f-id");
-      d.removeAttribute("data-h2f-hook");
-      d.removeAttribute("data-h2f-hook-attrs");
-      d.removeAttribute("data-h2f-probe");
+      for (const a of [...d.attributes]) {
+        if (a.name.startsWith("data-h2f-")) d.removeAttribute(a.name);
+      }
       const st = d.getAttribute("style");
       if (st && /currentcolor/i.test(st)) d.setAttribute("style", st.replace(/currentcolor/gi, cur));
       // an empty style the page's state handling left (transitions finished by hand) says nothing
@@ -984,6 +983,42 @@
         if (raw) { try { attrs = JSON.parse(raw); } catch (e) { notes.push(id + ": data-h2f-hook-attrs is not JSON"); } }
         out.hook = { tag: hookTag, attrs: attrs && typeof attrs === "object" && !Array.isArray(attrs) ? attrs : {} };
       }
+      const rawComp = el.getAttribute("data-h2f-component");
+      const repeatName = el.getAttribute("data-h2f-repeat") || el.getAttribute("data-h2f-list");
+      const itemAttr = (el.getAttribute("data-h2f-item") || "").trim();
+      const slotAttr = (el.getAttribute("data-h2f-slot") || "").trim();
+      const sourceAttr = (el.getAttribute("data-h2f-source") || "").trim();
+      const rawProps = el.getAttribute("data-h2f-props");
+      const rawCbs = el.getAttribute("data-h2f-callbacks");
+      if (rawComp || repeatName || itemAttr || slotAttr || sourceAttr || rawProps || rawCbs) {
+        const comp = {};
+        if (rawComp) {
+          const parts = rawComp.split(">").map((s) => s.trim()).filter(Boolean);
+          if (parts.length) {
+            comp.name = parts[0];
+            if (parts.length > 1) comp.chain = parts;
+          }
+        }
+        if (rawProps) {
+          try {
+            const parsed = JSON.parse(rawProps);
+            if (parsed && typeof parsed === "object" && !Array.isArray(parsed)) comp.props = parsed;
+          } catch (e) {
+            notes.push(id + ": data-h2f-props is not JSON");
+          }
+        }
+        if (rawCbs) {
+          const list = rawCbs.split(",").map((s) => s.trim()).filter(Boolean);
+          if (list.length) comp.callbacks = list;
+        }
+        if (repeatName) comp.repeat = repeatName;
+        if (itemAttr) comp.itemOf = itemAttr;
+        if (slotAttr) comp.slot = slotAttr;
+        if (sourceAttr) comp.sourceModule = sourceAttr;
+        if (Object.keys(comp).length) out.component = comp;
+      }
+      const callbackAttr = el.getAttribute("data-h2f-callback");
+      if (callbackAttr && callbackAttr.trim()) out.callback = callbackAttr.trim();
       const cs = getComputedStyle(el);
       if (tag === "svg") {
         out.svg = svgMarkup(el);

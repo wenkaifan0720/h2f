@@ -518,6 +518,8 @@ extension _WidgetExtract on Emitter {
       clock.reset();
     }
 
+    _liftedSlotInfo.clear();
+    _condBoolFlags.clear();
     if (!options.sourceShapeOnly) _fit(_tree!);
     lap('fit');
     final preMemo = Map<X, String>.identity();
@@ -525,8 +527,9 @@ extension _WidgetExtract on Emitter {
       for (final r in _refs)
         if (r.extractable || r.forced) r: _wholeTreeKey(r.body, memo: preMemo),
     };
+    final condHistory = <({Map<Ref, Map<Ref, X>> prevByRoot, String condIdent})>[];
     _uniteByAttribute();
-    _uniteByComponent();
+    _uniteByComponent(condHistory);
     lap('unite');
     final groups = <String, List<Ref>>{};
     final leavesOf = Map<Ref, List<_Leaf>>.identity();
@@ -761,32 +764,63 @@ extension _WidgetExtract on Emitter {
     if (!options.keys && !options.referenceOnly && _defs.isNotEmpty) {
       _optimizeSelDefParams();
     }
-    if (_defs.isNotEmpty) {
+    if (_defs.isNotEmpty || condHistory.isNotEmpty) {
       // Post-extraction whole-tree safety net: verify every extracted widget
-      // expands identically to its pre-extraction subtree after all `alone`
-      // and `_ownerBuilders` edits; roll back any violating `_Def` to a fixpoint.
+      // expands identically to its pre-extraction subtree and never retains an
+      // unbound `Cond` parameter; unwind any unextracted or rolled-back `Cond`
+      // mutations back to their pristine pre-`Cond` bodies to a fixpoint.
       final toneMap = {for (final (nm, rec) in _toneDecls) nm: rec};
       while (true) {
         final defMap = {for (final d in _defs) d.name: d};
         final afterMemo = Map<X, String>.identity();
         final badNames = <String>{};
+        for (final d in _defs) {
+          final bound = {for (final p in d.params) p.$1};
+          if (_hasUnboundParamCond(d.body, bound)) {
+            badNames.add(d.name);
+          }
+        }
         for (final r in _refs) {
           final call = r.call;
-          if (call == null || !defMap.containsKey(call.name)) continue;
-          if (_wholeTreeKey(call, defs: defMap, toneDecls: toneMap, memo: afterMemo) != preDigest[r]) {
+          if (call == null || !defMap.containsKey(call.name) || badNames.contains(call.name)) continue;
+          if (_wholeTreeKeySlotAware(call, defs: defMap, toneDecls: toneMap, memo: afterMemo) != preDigest[r]) {
             badNames.add(call.name);
           }
         }
-        if (badNames.isEmpty) break;
-        if (Platform.environment.containsKey('H2F_DEBUG_ORACLE')) {
-          stderr.writeln('POST-EXTRACT ROLLBACK ${page.id}: $badNames');
+        if (badNames.isNotEmpty) {
+          if (Platform.environment.containsKey('H2F_DEBUG_ORACLE')) {
+            stderr.writeln('POST-EXTRACT ROLLBACK ${page.id}: $badNames');
+          }
+          for (final r in _refs) {
+            if (r.call != null && badNames.contains(r.call!.name)) r.call = null;
+          }
+          _defs.removeWhere((d) => badNames.contains(d.name));
+          _ownerBuilders();
+          _retainUsedWidgets();
         }
-        for (final r in _refs) {
-          if (r.call != null && badNames.contains(r.call!.name)) r.call = null;
+        var restored = false;
+        final liveDefs = {for (final d in _defs) d.name: d};
+        for (var i = condHistory.length - 1; i >= 0; i--) {
+          final entry = condHistory[i];
+          final toRemove = <Ref>[];
+          for (final MapEntry(key: root, value: prevMap) in entry.prevByRoot.entries) {
+            final call = root.call;
+            final extractedLive = call != null && liveDefs.containsKey(call.name);
+            if (!extractedLive) {
+              for (final MapEntry(key: ref, value: origBody) in prevMap.entries) {
+                if (!identical(ref.body, origBody)) {
+                  ref.body = origBody;
+                  restored = true;
+                }
+              }
+              toRemove.add(root);
+            }
+          }
+          for (final r in toRemove) {
+            entry.prevByRoot.remove(r);
+          }
         }
-        _defs.removeWhere((d) => badNames.contains(d.name));
-        _ownerBuilders();
-        _retainUsedWidgets();
+        if (badNames.isEmpty && !restored) break;
       }
     }
     // Which widgets the elements of each CSS class are (an element's own
@@ -804,6 +838,8 @@ extension _WidgetExtract on Emitter {
     }
 
     classes(_tree!, const {});
+    _liftedSlotInfo.clear();
+    _condBoolFlags.clear();
   }
 
   /// Sharing a parent keeps one build body. A widget extracted inside a
@@ -910,7 +946,7 @@ extension _WidgetExtract on Emitter {
   /// (`Node.component.name`) or `.map()` repeat siblings (`_repeatOf`) into a
   /// shared widget parameterized by its distinguishing boolean JSX prop (or a
   /// clean variant boolean when both shapes share `>= 50%` of structure).
-  void _uniteByComponent() {
+  void _uniteByComponent(List<({Map<Ref, Map<Ref, X>> prevByRoot, String condIdent})> condHistory) {
     final widgetsOf = <String, Set<Ref>>{};
     void find(X x, Set<String> inside) {
       if (x is Ref && x.id.isNotEmpty && !inside.contains(x.id)) {
@@ -1053,8 +1089,12 @@ extension _WidgetExtract on Emitter {
     }
 
     final sizes = Expando<int>();
-    for (final rs in byComp.values) {
+    for (final MapEntry(key: compKey, value: rs) in byComp.entries) {
       if (rs.length < 2) continue;
+      if (compKey.contains('|comp:')) {
+        _prepareComponentSlots(rs, condHistory);
+      }
+      final allowCondListAlign = compKey.contains('|comp:');
       final usedFlags = <String>{for (final r in rs) ...selAttrsOf(r.body)};
       for (var round = 0; round < 3; round++) {
         _ownerOrder.clear();
@@ -1065,7 +1105,17 @@ extension _WidgetExtract on Emitter {
         }
         if (shapes.length < 2 || shapes.length > 8) break;
         final shapeList = shapes.values.toList();
-        (List<Ref> on, List<Ref> off, String propName, bool explicitProp, double ratio, Map<Ref, X> bodies)? best;
+        (
+          List<Ref> on,
+          List<Ref> off,
+          String propName,
+          bool explicitProp,
+          double ratio,
+          Map<Ref, X> bodies,
+          Map<Ref, Map<Ref, X>> perRoot,
+          bool usedCond,
+        )?
+        best;
         for (var i = 0; i < shapeList.length; i++) {
           final a = shapeList[i];
           if (selAttrsOf(a.first.body).length >= 2) continue;
@@ -1081,29 +1131,33 @@ extension _WidgetExtract on Emitter {
             final sizeB = _expanded(b.first.body, sizes);
             if (sizeA + sizeB > 20000) continue;
 
-            // Prefer an explicit distinguishing boolean JSX prop from `component.props`.
+            // Prefer an explicit distinguishing boolean JSX prop from `component.props`
+            // (treating omitted prop as `false` when the other shape explicitly sets `true`).
             String? propName;
             var aOn = true;
             var explicitProp = false;
             final propKeys = <String>{
               for (final r in a) ...?_refNode[r]?.component?.props.keys,
               for (final r in b) ...?_refNode[r]?.component?.props.keys,
-            };
+            }.toList()
+              ..sort();
             for (final pk in propKeys) {
-              final va = {for (final r in a) _refNode[r]?.component?.props[pk]};
-              final vb = {for (final r in b) _refNode[r]?.component?.props[pk]};
-              if (va.length == 1 &&
-                  vb.length == 1 &&
-                  va.single is bool &&
-                  vb.single is bool &&
-                  va.single != vb.single) {
+              final rawA = [for (final r in a) _refNode[r]?.component?.props[pk]];
+              final rawB = [for (final r in b) _refNode[r]?.component?.props[pk]];
+              if (rawA.any((v) => v != null && v is! bool) || rawB.any((v) => v != null && v is! bool)) continue;
+              if (!rawA.any((v) => v == true) && !rawB.any((v) => v == true)) continue;
+              final va = {for (final v in rawA) v == true};
+              final vb = {for (final v in rawB) v == true};
+              if (va.length == 1 && vb.length == 1 && va.single != vb.single) {
                 final clean = Emitter._words(pk);
                 if (clean != null &&
                     clean.isNotEmpty &&
                     !usedFlags.contains(clean) &&
+                    !_reservedParams.contains(clean) &&
+                    !tokens.isTaken(clean) &&
                     _RepeatLoops._isLegalRecordField(clean)) {
                   propName = clean;
-                  aOn = va.single as bool;
+                  aOn = va.single;
                   explicitProp = true;
                   break;
                 }
@@ -1124,8 +1178,15 @@ extension _WidgetExtract on Emitter {
             if (propName == null) continue;
 
             final on = aOn ? a : b, off = aOn ? b : a;
+            final canCond =
+                allowCondListAlign &&
+                !_hasAnyInteractiveState(on.first.body) &&
+                !_hasAnyInteractiveState(off.first.body);
             final trial = Map<Ref, X>.identity(), memo = <(X, String), String>{};
             var cost = 0;
+            var emittedCond = false;
+            final onProps = _refNode[on.first]?.component?.props;
+            final offProps = _refNode[off.first]?.component?.props;
             final whole = _unite(
               on.first.body,
               off.first.body,
@@ -1137,31 +1198,98 @@ extension _WidgetExtract on Emitter {
               (n) => cost += n,
               sizes,
               {},
+              allowCondListAlign: canCond,
+              onCondEmitted: () => emittedCond = true,
+              ownProps: onProps,
+              otherProps: offProps,
             );
             if (whole is Sel || cost * 2 > sizeA + sizeB) continue;
             final onBodies = Map<Ref, X>.identity();
+            final perRoot = Map<Ref, Map<Ref, X>>.identity();
+            var overlap = false;
             for (final r in on) {
-              onBodies[r] = _unite(r.body, off.first.body, true, propName, '', onBodies, memo, (_) {}, sizes, {});
+              final local = Map<Ref, X>.identity();
+              local[r] = _unite(
+                r.body,
+                off.first.body,
+                true,
+                propName,
+                '',
+                local,
+                memo,
+                (_) {},
+                sizes,
+                {},
+                allowCondListAlign: canCond,
+                onCondEmitted: () => emittedCond = true,
+                ownProps: _refNode[r]?.component?.props,
+                otherProps: offProps,
+              );
+              if (local.keys.any(onBodies.containsKey)) {
+                overlap = true;
+                break;
+              }
+              perRoot[r] = local;
+              onBodies.addAll(local);
             }
+            if (overlap) continue;
             final offBodies = Map<Ref, X>.identity();
             for (final r in off) {
-              offBodies[r] = _unite(r.body, on.first.body, false, propName, '', offBodies, memo, (_) {}, sizes, {});
+              final local = Map<Ref, X>.identity();
+              local[r] = _unite(
+                r.body,
+                on.first.body,
+                false,
+                propName,
+                '',
+                local,
+                memo,
+                (_) {},
+                sizes,
+                {},
+                allowCondListAlign: canCond,
+                onCondEmitted: () => emittedCond = true,
+                ownProps: _refNode[r]?.component?.props,
+                otherProps: onProps,
+              );
+              if (local.keys.any(offBodies.containsKey) || local.keys.any(onBodies.containsKey)) {
+                overlap = true;
+                break;
+              }
+              perRoot[r] = local;
+              offBodies.addAll(local);
             }
-            if (onBodies.keys.any(offBodies.containsKey)) continue;
+            if (overlap) continue;
             final candBodies = Map<Ref, X>.identity()
               ..addAll(onBodies)
               ..addAll(offBodies);
             if (!mergeWithinBudget([...on, ...off], candBodies)) continue;
             final ratio = cost / (sizeA + sizeB);
             final better = best == null || (explicitProp && !best.$4) || (explicitProp == best.$4 && ratio < best.$5);
-            if (better) best = (on, off, propName, explicitProp, ratio, candBodies);
+            if (better) best = (on, off, propName, explicitProp, ratio, candBodies, perRoot, emittedCond);
           }
         }
         if (best == null) break;
-        final (_, _, propName, _, _, bodies) = best;
+        final (on, off, propName, _, _, bodies, perRoot, usedCond) = best;
         usedFlags.add(propName);
+        Map<Ref, Map<Ref, X>>? prevByRoot;
+        if (usedCond) {
+          prevByRoot = Map<Ref, Map<Ref, X>>.identity();
+          for (final MapEntry(key: root, value: local) in perRoot.entries) {
+            prevByRoot[root] = {for (final ref in local.keys) ref: ref.body};
+          }
+        }
         for (final MapEntry(key: r, value: body) in bodies.entries) {
           r.body = body;
+        }
+        if (usedCond) {
+          condHistory.add((prevByRoot: prevByRoot!, condIdent: propName));
+          for (final r in on) {
+            (_condBoolFlags[r] ??= {})[propName] = true;
+          }
+          for (final r in off) {
+            (_condBoolFlags[r] ??= {})[propName] = false;
+          }
         }
       }
     }
@@ -1243,8 +1371,12 @@ extension _WidgetExtract on Emitter {
     Map<(X, String), String> memo,
     void Function(int) spent,
     Expando<int> sizes,
-    Map<String, String> renames,
-  ) {
+    Map<String, String> renames, {
+    bool allowCondListAlign = false,
+    void Function()? onCondEmitted,
+    Map<String, Object?>? ownProps,
+    Map<String, Object?>? otherProps,
+  }) {
     if (identical(own, other)) return own;
     if (_shapeOf(own, ctx, memo) == _shapeOf(other, ctx, memo)) {
       // Alike, the two name owners of states in one order: the other's by
@@ -1260,7 +1392,22 @@ extension _WidgetExtract on Emitter {
       return Sel(attr, Lit('$ownOn'), ownOn ? own : other, ownOn ? other : own, renames: renames, otherOn: !ownOn);
     }
 
-    X go(X x, X y, String ctx) => _unite(x, y, ownOn, attr, ctx, bodies, memo, spent, sizes, renames);
+    X go(X x, X y, String ctx) => _unite(
+      x,
+      y,
+      ownOn,
+      attr,
+      ctx,
+      bodies,
+      memo,
+      spent,
+      sizes,
+      renames,
+      allowCondListAlign: allowCondListAlign,
+      onCondEmitted: onCondEmitted,
+      ownProps: ownProps,
+      otherProps: otherProps,
+    );
     switch ((own, other)) {
       case (Ref a, Ref b) when a.id.isNotEmpty && b.id.isNotEmpty:
         bodies[a] = go(a.body, b.body, '');
@@ -1297,6 +1444,106 @@ extension _WidgetExtract on Emitter {
         final merged = [for (var i = 0; i < a.items.length; i++) go(a.items[i], b.items[i], ctx)];
         if (merged.any((m) => m is Sel && (m.on is Cond || m.off is Cond))) return apart();
         return ListX(merged);
+      case (ListX a, ListX b) when allowCondListAlign && a.items.length != b.items.length:
+        final ownLonger = a.items.length > b.items.length;
+        final longer = ownLonger ? a.items : b.items;
+        final shorter = ownLonger ? b.items : a.items;
+        final longerProps = ownLonger ? ownProps : otherProps;
+        final shorterProps = ownLonger ? otherProps : ownProps;
+        final itemLeaves = Map<X, List<_Leaf>>.identity();
+        List<_Leaf> leavesFor(X item) => itemLeaves.putIfAbsent(item, () {
+          final prevSlots = _slots, prevRenames = _renames;
+          _slots = {};
+          _renames = null;
+          final out = <_Leaf>[];
+          _walk(item, StringBuffer(), out, ctx);
+          _slots = prevSlots;
+          _renames = prevRenames;
+          return out;
+        });
+        int scorePair(X longItem, X shortItem) {
+          var score = 0;
+          if (_wholeTreeKey(longItem) == _wholeTreeKey(shortItem)) score += 1000;
+          final ll = leavesFor(longItem);
+          final sl = leavesFor(shortItem);
+          const styleTypes = {'TextStyle', 'Color', 'BoxDecoration', 'Decoration', 'EdgeInsets', 'IconData', 'double', 'int'};
+          final sharedPropKeys = (longerProps != null && shorterProps != null)
+              ? [for (final k in longerProps.keys) if (k != attr && shorterProps.containsKey(k)) k]
+              : const <String>[];
+          for (var k = 0; k < ll.length && k < sl.length; k++) {
+            final lLeaf = ll[k], sLeaf = sl[k];
+            if (lLeaf.key == sLeaf.key) {
+              score += styleTypes.contains(lLeaf.type) ? 120 : 80;
+            }
+            if (sharedPropKeys.isNotEmpty && lLeaf.type == sLeaf.type) {
+              final lv = _leafScalarValue(lLeaf.x, lLeaf.type);
+              final sv = _leafScalarValue(sLeaf.x, sLeaf.type);
+              if (lv != null && sv != null) {
+                var matchedProp = false;
+                for (final pk in sharedPropKeys) {
+                  if (_propMatchesLeafScalar(longerProps![pk], lv, lLeaf.type, lLeaf.role) &&
+                      _propMatchesLeafScalar(shorterProps![pk], sv, sLeaf.type, sLeaf.role)) {
+                    score += 500;
+                    matchedProp = true;
+                    break;
+                  }
+                }
+                if (!matchedProp && lLeaf.type == 'String') {
+                  for (final pk in sharedPropKeys) {
+                    if (_propAffixMatchesStringSeries([longerProps![pk], shorterProps![pk]], [lv as String?, sv as String?])) {
+                      score += 450;
+                      break;
+                    }
+                  }
+                }
+              }
+            }
+          }
+          final lRef = longItem is Named ? longItem.inner : longItem;
+          final sRef = shortItem is Named ? shortItem.inner : shortItem;
+          if (lRef is Ref && sRef is Ref) {
+            final ln = _refNode[lRef], sn = _refNode[sRef];
+            if (ln != null && sn != null) {
+              final ls = ln.component?.slot?.trim();
+              final ss = sn.component?.slot?.trim();
+              if (ls != null && ls.isNotEmpty && ls == ss) score += 400;
+              final lc = ln.attrs['class']?.trim();
+              final sc = sn.attrs['class']?.trim();
+              if (lc != null && lc.isNotEmpty && lc == sc) score += 40;
+              if (ln.name != null && ln.name!.isNotEmpty && ln.name == sn.name) score += 20;
+              if (ln.tag == sn.tag) score += 10;
+            }
+          }
+          return score;
+        }
+
+        final mapping = _alignUnequalList(
+          longerLen: longer.length,
+          shorterLen: shorter.length,
+          canMatch: (i, j) => _shapeOf(longer[i], ctx, memo) == _shapeOf(shorter[j], ctx, memo),
+          canSkip: (i) => longer[i] is! Cond && !_hasAnyInteractiveState(longer[i]),
+          pairScore: (i, j) => scorePair(longer[i], shorter[j]),
+        );
+        if (mapping != null) {
+          final condTest = (ownLonger == ownOn) ? attr : '!$attr';
+          final merged = <X>[];
+          var j = 0;
+          for (var i = 0; i < longer.length; i++) {
+            if (j < mapping.length && mapping[j] == i) {
+              final aItem = ownLonger ? longer[i] : shorter[j];
+              final bItem = ownLonger ? shorter[j] : longer[i];
+              merged.add(go(aItem, bItem, ctx));
+              j++;
+            } else {
+              final extra = longer[i];
+              spent(_expanded(extra, sizes));
+              merged.add(Cond(condTest, extra));
+            }
+          }
+          onCondEmitted?.call();
+          return a.rebuild(merged);
+        }
+        return apart();
       case (Fn a, Fn b) when a.params == b.params:
         return Fn(a.params, go(a.body, b.body, ctx));
       case (Then a, Then b) when _ownerless(a.suffix) == _ownerless(b.suffix):
@@ -1353,23 +1600,75 @@ extension _WidgetExtract on Emitter {
     final named = family ?? g;
     final first = leavesOf[g.first]!;
     if (g.length > 1) {
-      // Every member must invoke the exact same inner extracted widgets in order.
-      final baseCalls = _innerRefCalls(g.first.body);
+      // Every member must invoke the exact same inner extracted widgets in order
+      // (excluding lifted JSX Widget slot subtrees passed from the call site).
+      Set<X> slotSkipOf(Ref r) => Set<X>.identity()
+        ..addAll([
+          for (final l in leavesOf[r]!)
+            if (l.type == 'Widget' || l.type == 'Widget?') l.x,
+        ]);
+      final baseCalls = _innerRefCallsSkipping(g.first.body, slotSkipOf(g.first));
       for (final r in g.skip(1)) {
-        final otherCalls = _innerRefCalls(r.body);
+        final otherCalls = _innerRefCallsSkipping(r.body, slotSkipOf(r));
         if (otherCalls.length != baseCalls.length) return;
         for (var c = 0; c < baseCalls.length; c++) {
           if (otherCalls[c] != baseCalls[c]) return;
         }
       }
     }
-    // Parameterize ONLY leaves that actually differ across `g` (never dead
-    // constant String/SVG params).
+    // Detect explicit JSX component-scoped callbacks (`component.callbacks` matching
+    // explicit descendant `Tap` leaves) so extracted components lift `VoidCallback?`
+    // parameters rather than leaking them onto the screen or dropping them to `() {}`.
+    final compCallbackIndices = <int>{};
+    final sharedCompCallbacks = <String>{};
+    if (g.every((r) => _refNode[r]?.component?.callbacks.isNotEmpty ?? false)) {
+      sharedCompCallbacks.addAll(_refNode[g.first]!.component!.callbacks);
+      for (final r in g.skip(1)) {
+        sharedCompCallbacks.retainAll(_refNode[r]!.component!.callbacks);
+      }
+      for (var i = 0; i < first.length; i++) {
+        if (first[i].x is! Tap) continue;
+        final allMatch = g.every((r) {
+          final ls = leavesOf[r]!;
+          if (ls.length <= i || ls[i].x is! Tap) return false;
+          final t = ls[i].x as Tap;
+          return t.explicit &&
+              t.type == 'VoidCallback?' &&
+              _matchesComponentCallback(_refNode[r]!.component!.callbacks, t);
+        });
+        if (allMatch) compCallbackIndices.add(i);
+      }
+    }
+    // Parameterize leaves that actually differ across `g` PLUS declared
+    // component-scoped callback leaves (never dead constant String/SVG params).
     final differ = [
       for (var i = 0; i < first.length; i++)
-        if (g.any((r) => leavesOf[r]!.length <= i || leavesOf[r]![i].key != first[i].key)) i,
+        if (compCallbackIndices.contains(i) ||
+            g.any((r) => leavesOf[r]!.length <= i || leavesOf[r]![i].key != first[i].key))
+          i,
     ];
-    String seriesOf(int i) => '${first[i].type}::${[for (final r in g) leavesOf[r]![i].key].join('|||')}';
+    String seriesOf(int i) => compCallbackIndices.contains(i)
+        ? 'cb::$i::${[for (final r in g) (leavesOf[r]![i].x as Tap).role].join('|||')}'
+        : '${first[i].type}::${[for (final r in g) leavesOf[r]![i].key].join('|||')}';
+
+    // Detect boolean flags required solely by `Cond('<flag>', ...)` items emitted
+    // in `_uniteByComponent` (not already parameterized via a `Sel` bool leaf).
+    final condOnlyBoolFlags = <String>[];
+    if (g.length > 1 && g.every(_condBoolFlags.containsKey)) {
+      final selFlagRoles = {
+        for (final i in differ)
+          if (first[i].type == 'bool') first[i].role,
+      };
+      final allFlags = _condBoolFlags[g.first]!.keys.toList()..sort();
+      for (final flag in allFlags) {
+        if (selFlagRoles.contains(flag)) continue;
+        if (!g.every((r) => _condBoolFlags[r]!.containsKey(flag))) continue;
+        final vals = {for (final r in g) _condBoolFlags[r]![flag]!};
+        if (vals.length >= 2 && _bodyUsesCondFlag(g.first.body, flag)) {
+          condOnlyBoolFlags.add(flag);
+        }
+      }
+    }
 
     // Cap extracted widget parameters at `_maxExtractedParams` (excluding
     // synthetic `--keys` guard `Key` ids when `options.keys == true` and
@@ -1418,11 +1717,16 @@ extension _WidgetExtract on Emitter {
         canHoistTones = true;
       }
     }
-    final effectiveContentCount = canHoistTones
-        ? distinctContentSeries.length - styleRepIndices.length + 1
-        : distinctContentSeries.length;
+    final effectiveContentCount =
+        (canHoistTones ? distinctContentSeries.length - styleRepIndices.length + 1 : distinctContentSeries.length) +
+        condOnlyBoolFlags.length;
+    final hasSlotOrCallback = differ.any(
+      (i) => first[i].type == 'Widget' || first[i].type == 'Widget?' || compCallbackIndices.contains(i),
+    );
 
     final bundleContent =
+        !hasSlotOrCallback &&
+        condOnlyBoolFlags.isEmpty &&
         g.length > 1 &&
         effectiveContentCount + forwardedStateParams > _maxExtractedParams &&
         effectiveContentCount >= 2 &&
@@ -1458,14 +1762,24 @@ extension _WidgetExtract on Emitter {
     }
     final names = <int, String>{};
     final used = <String>{..._lexicalBinders(g.first.body)};
+    // Reserve any `Cond`-only boolean flags upfront so leaf params never collide.
+    final pendingReserve = <String>[];
+    for (final flag in condOnlyBoolFlags) {
+      if (!_isValidParamName(flag, used)) return;
+      used.add(flag);
+      pendingReserve.add(flag);
+    }
+    // Match varying scalar/bool/color/number leaves against authored JSX
+    // `component.props` values as the highest-priority Dart parameter names.
+    final jsxPropNames = _matchJsxPropNames(g, differ, leavesOf, seriesOf);
     // Leaves that are alike in every use are one parameter.
     final bySeries = <String, String>{};
     final roles = <String, Set<String>>{};
     for (final i in differ) {
       roles.putIfAbsent(first[i].role, () => {}).add(seriesOf(i));
     }
-    final pendingReserve = <String>[];
     final namingUses = g;
+    final claimedCompCbs = <String>{};
     for (final i in differ) {
       final series = seriesOf(i);
       if (bySeries[series] case final p?) {
@@ -1473,42 +1787,64 @@ extension _WidgetExtract on Emitter {
         continue;
       }
       final role = first[i].role;
+      final isWidgetSlot = first[i].type == 'Widget' || first[i].type == 'Widget?';
       String? p;
-      // A role more than one takes: each named for where it is
-      // (`priceText`, `badgeColor`), alphabetic suffix as clean fallback.
-      if (roles[role]!.length > 1 || _reservedParams.contains(role) || tokens.isTaken(role) || used.contains(role)) {
+      // 1. Component-scoped JSX callback (`component.callbacks`): prefer the
+      //    shared declared callback prop name (e.g. `onSelect`).
+      if (compCallbackIndices.contains(i)) {
+        final tapRoles = {for (final r in g) (leavesOf[r]![i].x as Tap).role};
+        if (tapRoles.length == 1 && _isValidParamName(tapRoles.single, used)) {
+          p = tapRoles.single;
+          claimedCompCbs.add(p);
+        } else {
+          final avail = sharedCompCallbacks.where((cb) => !claimedCompCbs.contains(cb)).toList()..sort();
+          for (final cb in avail) {
+            final norm = cb.startsWith('on') && cb.length > 2 ? cb : 'on${_cap(cb)}';
+            if (_isValidParamName(norm, used)) {
+              p = norm;
+              claimedCompCbs.add(cb);
+              break;
+            }
+          }
+        }
+      }
+      // 2. Authored JSX prop-value match (`<PricingCard title="Pro" price="$29" />`).
+      if (p == null) {
+        if (jsxPropNames[series] case final matchedProp?) {
+          if (_isValidParamName(matchedProp, used, isWidgetSlot: isWidgetSlot, isJsxExplicit: true)) {
+            p = matchedProp;
+          }
+        }
+      }
+      // 3. Slot parameter name (`icon`, `footer`, `child`) when lifting Widget slots.
+      if (p == null && isWidgetSlot && _isValidParamName(role, used, isWidgetSlot: true)) {
+        p = role;
+      }
+      // 4. Heuristic role / contextual naming (`priceText`, `badgeColor`),
+      //    alphabetic suffix as clean fallback.
+      if (p == null &&
+          (roles[role]!.length > 1 || !_isValidParamName(role, used, isWidgetSlot: isWidgetSlot))) {
         for (final c in _paramNames([for (final r in namingUses) leavesOf[r]![i]], role)) {
-          if (c.length <= 28 &&
-              !used.contains(c) &&
-              !_reservedParams.contains(c) &&
-              !tokens.isTaken(c) &&
-              !RegExp(r'\d+$').hasMatch(c)) {
+          if (c.length <= 28 && _isValidParamName(c, used, isWidgetSlot: isWidgetSlot)) {
             p = c;
             break;
           }
         }
       }
       var name = p ?? role;
-      if (used.contains(name) ||
-          _reservedParams.contains(name) ||
-          tokens.isTaken(name) ||
-          RegExp(r'\d+$').hasMatch(name)) {
+      if (!_isValidParamName(name, used, isWidgetSlot: isWidgetSlot)) {
         final baseParam = name.replaceFirst(RegExp(r'\d+$'), '');
         if (RegExp(r'^[a-z][A-Za-z0-9_]*$').hasMatch(baseParam)) {
           for (var s = 1; s <= 52; s++) {
             final cand = '$baseParam${Emitter._alphaSuffix(s)}';
-            if (!used.contains(cand) && !_reservedParams.contains(cand) && !tokens.isTaken(cand)) {
+            if (_isValidParamName(cand, used, isWidgetSlot: isWidgetSlot)) {
               name = cand;
               break;
             }
           }
         }
       }
-      if (used.contains(name) ||
-          _reservedParams.contains(name) ||
-          tokens.isTaken(name) ||
-          RegExp(r'\d+$').hasMatch(name) ||
-          !RegExp(r'^[a-z][A-Za-z0-9_]*$').hasMatch(name)) {
+      if (!_isValidParamName(name, used, isWidgetSlot: isWidgetSlot)) {
         return;
       }
       used.add(name);
@@ -1728,23 +2064,35 @@ extension _WidgetExtract on Emitter {
     if (toneParam != null) {
       final paramsMap = <String, String>{};
       final directIndices = <int>[];
+      var defBody = g.first.body;
       for (final i in differ) {
         final isContent = first[i].owner == null && !(options.keys && first[i].role == 'id');
         if (isContent && styleSeriesKeys.contains(seriesOf(i))) {
           subst[first[i].x] = Param('$toneParam.${names[i]!}');
         } else {
           final pn = names[i]!;
-          subst[first[i].x] = Param(pn);
+          final slotMeta = _liftedSlotInfo[first[i].x];
+          if (slotMeta != null && slotMeta.bang) {
+            if (pn != slotMeta.slot) {
+              defBody = _rewriteCondNullName(defBody, slotMeta.slot, pn);
+            }
+            subst[first[i].x] = Then(Param(pn), '!');
+          } else {
+            subst[first[i].x] = Param(pn);
+          }
           paramsMap[pn] = first[i].type;
           directIndices.add(i);
         }
+      }
+      for (final flag in condOnlyBoolFlags) {
+        paramsMap[flag] = 'bool';
       }
       paramsMap[toneParam] = toneRecordType!;
       _defs.add(
         _Def(
           name,
           [for (final e in paramsMap.entries) (e.key, e.value)],
-          g.first.body,
+          defBody,
           subst,
           silent,
           doc: doc,
@@ -1753,7 +2101,11 @@ extension _WidgetExtract on Emitter {
             for (final r in g)
               if (_refNode[r] case final node?) node,
           ],
-          roles: {for (final i in directIndices) names[i]!: first[i].role, toneParam: toneParam},
+          roles: {
+            for (final i in directIndices) names[i]!: first[i].role,
+            for (final flag in condOnlyBoolFlags) flag: flag,
+            toneParam: toneParam,
+          },
           recordFields: {
             toneParam: [for (final f in toneFields) (f.$1, f.$2, first[f.$3].role)],
           },
@@ -1763,22 +2115,44 @@ extension _WidgetExtract on Emitter {
         for (final i in differ) {
           _dynamicLeaf(leavesOf[r]![i].x, first[i].role);
         }
-        r.call = Call(
-          name,
-          named: {for (final i in directIndices) names[i]!: leavesOf[r]![i].x, toneParam: toneConstByRef[r]!},
-        );
+        final callNamed = <String, X>{};
+        for (final i in directIndices) {
+          final pn = names[i]!;
+          final argX = leavesOf[r]![i].x;
+          if (first[i].type == 'Widget?' && argX is Lit && argX.code == 'null') continue;
+          if (compCallbackIndices.contains(i) && argX is Tap && argX.role == pn) continue;
+          callNamed[pn] = argX;
+        }
+        for (final flag in condOnlyBoolFlags) {
+          callNamed[flag] = Lit('${_condBoolFlags[r]![flag]}');
+        }
+        callNamed[toneParam] = toneConstByRef[r]!;
+        r.call = Call(name, named: callNamed);
       }
       return;
     }
+    var defBody = g.first.body;
     for (final i in differ) {
-      subst[first[i].x] = Param(names[i]!);
+      final pn = names[i]!;
+      final slotMeta = _liftedSlotInfo[first[i].x];
+      if (slotMeta != null && slotMeta.bang) {
+        if (pn != slotMeta.slot) {
+          defBody = _rewriteCondNullName(defBody, slotMeta.slot, pn);
+        }
+        subst[first[i].x] = Then(Param(pn), '!');
+      } else {
+        subst[first[i].x] = Param(pn);
+      }
     }
-    final params = <String, String>{for (final i in differ) names[i]!: first[i].type};
+    final params = <String, String>{
+      for (final i in differ) names[i]!: first[i].type,
+      for (final flag in condOnlyBoolFlags) flag: 'bool',
+    };
     _defs.add(
       _Def(
         name,
         [for (final e in params.entries) (e.key, e.value)],
-        g.first.body,
+        defBody,
         subst,
         silent,
         doc: doc,
@@ -1787,14 +2161,28 @@ extension _WidgetExtract on Emitter {
           for (final r in g)
             if (_refNode[r] case final node?) node,
         ],
-        roles: {for (final i in differ) names[i]!: first[i].role},
+        roles: {
+          for (final i in differ) names[i]!: first[i].role,
+          for (final flag in condOnlyBoolFlags) flag: flag,
+        },
       ),
     );
     for (final r in g) {
       for (final i in differ) {
         _dynamicLeaf(leavesOf[r]![i].x, first[i].role);
       }
-      r.call = Call(name, named: {for (final i in differ) names[i]!: leavesOf[r]![i].x});
+      final callNamed = <String, X>{};
+      for (final i in differ) {
+        final pn = names[i]!;
+        final argX = leavesOf[r]![i].x;
+        if (first[i].type == 'Widget?' && argX is Lit && argX.code == 'null') continue;
+        if (compCallbackIndices.contains(i) && argX is Tap && argX.role == pn) continue;
+        callNamed[pn] = argX;
+      }
+      for (final flag in condOnlyBoolFlags) {
+        callNamed[flag] = Lit('${_condBoolFlags[r]![flag]}');
+      }
+      r.call = Call(name, named: callNamed);
     }
   }
 
@@ -2462,6 +2850,10 @@ extension _WidgetExtract on Emitter {
         // literals rather than per-instance parameters.
         leaf(t, options.sourceShapeOnly ? 'tap:${t.args}' : 'tap:${t.id}:${t.args}', t.type, t.role);
       case Lit l:
+        if (_liftedSlotInfo[l] case final slotInfo?) {
+          leaf(l, 'slot:null', 'Widget?', slotInfo.slot);
+          return;
+        }
         final c = l.code;
         if (_colorLit.hasMatch(c)) {
           leaf(l, c, 'Color', 'color');
@@ -2688,6 +3080,10 @@ extension _WidgetExtract on Emitter {
         names?.add((nm, nm.name));
         _walk(nm.inner, sig, leaves, ctx, names);
       case Ref r:
+        if (_liftedSlotInfo[r] case final slotInfo?) {
+          leaf(r, 'slot:${_wholeTreeKey(r)}', slotInfo.nullable ? 'Widget?' : 'Widget', slotInfo.slot);
+          return;
+        }
         if (_walkDefsByName != null && r.call != null) {
           final n = _refNode[r];
           if (n != null) _walkIn.add(n);
@@ -2750,6 +3146,1423 @@ extension _WidgetExtract on Emitter {
         }
         sig.write(')');
     }
+  }
+
+  /// Top-level callback hooks declared in `placeholders.dart` that are pre-seeded
+  /// into `tokens.namespace` but never referenced directly inside emitted widget
+  /// bodies (which instantiate `IconSlot`/`StatusBarSlot`/etc.). Allowing them as
+  /// explicit JSX prop or slot fields (`final Widget icon;`) never shadows any
+  /// token or referenced symbol.
+  static const _unreferencedPlaceholderCallbacks = {'icon', 'statusBar', 'tabBar', 'homeIndicator'};
+
+  /// Validates a candidate Dart parameter name, permitting `child` specifically
+  /// for lifted Flutter `Widget` / `Widget?` slot parameters, and permitting
+  /// unreferenced placeholder callback names (such as `icon`) for explicit JSX
+  /// slots/props when no CSS custom property claims that name.
+  bool _isValidParamName(String name, Set<String> used, {bool isWidgetSlot = false, bool isJsxExplicit = false}) {
+    if (name.isEmpty ||
+        !RegExp(r'^[a-z][A-Za-z0-9_]*$').hasMatch(name) ||
+        RegExp(r'\d+$').hasMatch(name) ||
+        used.contains(name)) {
+      return false;
+    }
+    final allowPlaceholderCb =
+        (isWidgetSlot || isJsxExplicit) &&
+        _unreferencedPlaceholderCallbacks.contains(name) &&
+        !tokens.colorRoles.containsValue(name);
+    if (!allowPlaceholderCb && tokens.isTaken(name)) return false;
+    if (isWidgetSlot && name == 'child') return true;
+    return !_reservedParams.contains(name);
+  }
+
+  /// Inner extracted widget calls in walk order, skipping lifted JSX slot nodes
+  /// whose subtrees are passed at the call site rather than inside the body.
+  static List<String?> _innerRefCallsSkipping(X root, Set<X> skip) {
+    final out = <String?>[];
+    void walk(X x) {
+      if (skip.contains(x)) return;
+      switch (x) {
+        case Ref r:
+          out.add(r.call?.name);
+          if (r.call == null) walk(r.body);
+        case Call c:
+          c.pos.forEach(walk);
+          c.named.values.forEach(walk);
+        case ListX l:
+          l.items.forEach(walk);
+        case Named nm:
+          walk(nm.inner);
+        case Fn f:
+          walk(f.body);
+        case Then t:
+          walk(t.target);
+        case Pick p:
+          for (final (_, v) in p.runs) {
+            walk(v);
+          }
+        case Cond c:
+          walk(c.item);
+        case ForX f:
+          if (f.data != null) walk(f.data!);
+          walk(f.body);
+        case RecordX r:
+          for (final (_, v) in r.fields) {
+            walk(v);
+          }
+        default:
+      }
+    }
+
+    walk(root);
+    return out;
+  }
+
+  static bool _matchesComponentCallback(List<String> callbacks, Tap tap) {
+    for (final cb in callbacks) {
+      final norm = cb.startsWith('on') && cb.length > 2 ? cb : 'on${_cap(cb)}';
+      if (cb == tap.role || norm == tap.role) return true;
+    }
+    return false;
+  }
+
+  static String _slotParamName(String rawSlot) => rawSlot == 'children' ? 'child' : (Emitter._words(rawSlot) ?? 'slot');
+
+  /// Whether [root] contains any interactive CSS state / StateOwner machinery
+  /// that could turn an extracted component into a `StatefulWidget` or capture
+  /// component-internal state owners.
+  bool _hasAnyInteractiveState(X root) {
+    var found = false;
+    final seen = Set<X>.identity();
+    void walk(X x) {
+      if (found || !seen.add(x)) return;
+      switch (x) {
+        case Ref r:
+          walk(r.call ?? r.body);
+        case Sel s:
+          if (s.renames.isNotEmpty) {
+            found = true;
+            return;
+          }
+          walk(s.flag);
+          walk(s.on);
+          walk(s.off);
+        case Call c:
+          if (c.name == 'StateOwner' ||
+              c.name == 'StateToggle' ||
+              c.name == 'CssStates' ||
+              c.name == 'context.state' ||
+              c.name == 'context.stateOf' ||
+              c.name == 'context.isOn' ||
+              c.name == 'context.keyframes') {
+            found = true;
+            return;
+          }
+          c.pos.forEach(walk);
+          c.named.values.forEach(walk);
+        case Lit l:
+          if (l.code.contains("'") && _ownerSet.isNotEmpty) {
+            for (final m in RegExp(r"'([^'\\$]*)'").allMatches(l.code)) {
+              final body = m[1]!;
+              final hasOwner =
+                  _isStateOwner(body) ||
+                  body.split(' ').any((part) {
+                    final o = ownerOf(part);
+                    return o != null && _isStateOwner(o.$1);
+                  });
+              if (hasOwner) {
+                found = true;
+                return;
+              }
+            }
+          }
+        case Cond c:
+          if (c.test.contains('context.isOn(')) {
+            found = true;
+            return;
+          }
+          walk(c.item);
+        case ListX l:
+          l.items.forEach(walk);
+        case RecordX r:
+          for (final (_, v) in r.fields) {
+            walk(v);
+          }
+        case Named nm:
+          walk(nm.inner);
+        case Fn f:
+          walk(f.body);
+        case Then t:
+          walk(t.target);
+        case Pick p:
+          for (final (_, v) in p.runs) {
+            walk(v);
+          }
+        case ForX f:
+          if (f.data != null) walk(f.data!);
+          walk(f.body);
+        case Tok t:
+          walk(t.value);
+        case Param _ || Tap _:
+      }
+    }
+
+    walk(root);
+    return found;
+  }
+
+  /// Checks that a slot subtree [x] can safely be passed as a `Widget` / `Widget?`
+  /// argument from the call site without capturing component-local binders or
+  /// state owners.
+  bool _isJsxSlotLiftable(X x, Set<String> enclosingBinders) {
+    if (_hasParentDataRoot(x)) return false;
+    if (_hasAnyInteractiveState(x)) return false;
+    if (enclosingBinders.isEmpty) return true;
+    final rx = RegExp('\\b(?:${enclosingBinders.map(RegExp.escape).join('|')})\\b');
+    var ok = true;
+    final seen = Set<X>.identity();
+    void walk(X n, Set<String> shadowed) {
+      if (!ok || !seen.add(n)) return;
+      switch (n) {
+        case Param p:
+          final root = p.name.split('.').first;
+          if (enclosingBinders.contains(root) && !shadowed.contains(root)) ok = false;
+        case Lit l:
+          if (!l.k && l.stringValue == null) {
+            final code = stripDartStringsAndComments(l.code);
+            for (final m in rx.allMatches(code)) {
+              if (!shadowed.contains(m[0]!)) {
+                ok = false;
+                return;
+              }
+            }
+          }
+        case Ref r:
+          walk(r.call ?? r.body, shadowed);
+        case Sel s:
+          walk(s.flag, shadowed);
+          walk(s.on, shadowed);
+          walk(s.off, shadowed);
+        case Call c:
+          for (final p in c.pos) {
+            walk(p, shadowed);
+          }
+          for (final v in c.named.values) {
+            walk(v, shadowed);
+          }
+        case ListX l:
+          for (final i in l.items) {
+            walk(i, shadowed);
+          }
+        case RecordX r:
+          for (final (_, v) in r.fields) {
+            walk(v, shadowed);
+          }
+        case Named nm:
+          walk(nm.inner, shadowed);
+        case Fn f:
+          final next = {...shadowed, ..._extractFnParamNames(f.params)};
+          walk(f.body, next);
+        case Then t:
+          walk(t.target, shadowed);
+        case Pick p:
+          for (final (_, v) in p.runs) {
+            walk(v, shadowed);
+          }
+        case Cond c:
+          walk(c.item, shadowed);
+        case ForX f:
+          if (f.data != null) walk(f.data!, shadowed);
+          walk(f.body, {...shadowed, f.binder});
+        case Tok t:
+          walk(t.value, shadowed);
+        case Tap _:
+      }
+    }
+
+    walk(x, const {});
+    return ok;
+  }
+
+  static bool _isGapSpacer(X x) {
+    final inner = x is Named ? x.inner : x;
+    if (inner is! Call || inner.name != 'SizedBox' || inner.pos.isNotEmpty) return false;
+    if (inner.named.containsKey('child')) return false;
+    return inner.named.keys.isNotEmpty && inner.named.keys.every((k) => k == 'width' || k == 'height');
+  }
+
+  static const _nullableChildWidgets = {
+    'Container',
+    'SizedBox',
+    'Padding',
+    'DecoratedBox',
+    'Align',
+    'Center',
+    'ColoredBox',
+    'ConstrainedBox',
+    'ClipRRect',
+    'ClipRect',
+    'Opacity',
+    'Transform',
+    'Semantics',
+    'ExcludeSemantics',
+    'GestureDetector',
+    'MouseRegion',
+    'CssBox',
+    'FlexCell',
+    'TrackCell',
+  };
+
+  /// Collects direct JSX slot `Ref`s belonging to component instance [compRoot],
+  /// stopping at slot roots and at nested child components so inner components'
+  /// own slots are never attributed to the outer component.
+  List<({Ref ref, String slot, Set<String> binders})> _collectComponentSlotRefs(Ref compRoot) {
+    final out = <({Ref ref, String slot, Set<String> binders})>[];
+    final seen = Set<X>.identity();
+    void walk(X x, Set<String> binders, {required bool isRoot}) {
+      if (!seen.add(x)) return;
+      switch (x) {
+        case Ref r:
+          if (!isRoot) {
+            final node = _refNode[r];
+            final slot = node?.component?.slot?.trim();
+            if (slot != null && slot.isNotEmpty) {
+              out.add((ref: r, slot: slot, binders: Set<String>.of(binders)));
+              return;
+            }
+            final comp = node?.component?.name?.trim();
+            if (comp != null && comp.isNotEmpty) return;
+          }
+          walk(r.call ?? r.body, binders, isRoot: false);
+        case Sel s:
+          walk(s.on, binders, isRoot: false);
+          walk(s.off, binders, isRoot: false);
+        case Call c:
+          for (final p in c.pos) {
+            walk(p, binders, isRoot: false);
+          }
+          for (final v in c.named.values) {
+            walk(v, binders, isRoot: false);
+          }
+        case ListX l:
+          for (final i in l.items) {
+            walk(i, binders, isRoot: false);
+          }
+        case RecordX r:
+          for (final (_, v) in r.fields) {
+            walk(v, binders, isRoot: false);
+          }
+        case Named nm:
+          walk(nm.inner, binders, isRoot: false);
+        case Fn f:
+          final next = {...binders, ..._extractFnParamNames(f.params)};
+          walk(f.body, next, isRoot: false);
+        case Then t:
+          walk(t.target, binders, isRoot: false);
+        case Pick p:
+          for (final (_, v) in p.runs) {
+            walk(v, binders, isRoot: false);
+          }
+        case Cond c:
+          walk(c.item, binders, isRoot: false);
+        case ForX f:
+          if (f.data != null) walk(f.data!, binders, isRoot: false);
+          walk(f.body, {...binders, f.binder}, isRoot: false);
+        case Tok t:
+          walk(t.value, binders, isRoot: false);
+        case Lit _ || Param _ || Tap _:
+      }
+    }
+
+    walk(compRoot, const {}, isRoot: true);
+    return out;
+  }
+
+  /// Prepares JSX `data-h2f-slot` subtrees across instances [rs] of the same
+  /// explicit component for lifting into `Widget` (mandatory varying slot) or
+  /// `Widget?` (optional slot present in some instances and absent in others).
+  void _prepareComponentSlots(
+    List<Ref> rs,
+    List<({Map<Ref, Map<Ref, X>> prevByRoot, String condIdent})> condHistory,
+  ) {
+    final slotsByRef = Map<Ref, List<({Ref ref, String slot, Set<String> binders})>>.identity();
+    final slotNames = <String>[];
+    final seenSlotNames = <String>{};
+    for (final r in rs) {
+      final list = _collectComponentSlotRefs(r);
+      slotsByRef[r] = list;
+      for (final item in list) {
+        if (seenSlotNames.add(item.slot)) slotNames.add(item.slot);
+      }
+    }
+    if (slotNames.isEmpty) return;
+
+    for (final slotName in slotNames) {
+      final perRef = <Ref, List<({Ref ref, String slot, Set<String> binders})>>{};
+      final withSlot = <Ref>[];
+      final withoutSlot = <Ref>[];
+      for (final r in rs) {
+        final hits = [for (final s in slotsByRef[r]!) if (s.slot == slotName) s];
+        perRef[r] = hits;
+        if (hits.isNotEmpty) {
+          withSlot.add(r);
+        } else {
+          withoutSlot.add(r);
+        }
+      }
+
+      if (withSlot.isNotEmpty && withoutSlot.isNotEmpty) {
+        // Optional slot (`Widget?`): require single occurrence per present instance
+        // and stateless component instances so `Cond('<slot> != null', ...)` is safe.
+        if (!withSlot.every((r) => perRef[r]!.length == 1)) continue;
+        if (rs.any((r) => _hasAnyInteractiveState(r.body))) continue;
+        if (!withSlot.every((r) => _isJsxSlotLiftable(perRef[r]!.single.ref, perRef[r]!.single.binders))) {
+          continue;
+        }
+        final slotRefByInstance = Map<Ref, Ref>.identity();
+        for (final r in withSlot) {
+          slotRefByInstance[r] = perRef[r]!.single.ref;
+        }
+        _alignOptionalSlotInGroup(rs, withSlot, withoutSlot, slotName, slotRefByInstance, condHistory);
+        continue;
+      }
+
+      // Mandatory slot present in all instances (`Widget`).
+      final occCount = perRef[rs.first]!.length;
+      if (occCount == 0 || !rs.every((r) => perRef[r]!.length == occCount)) continue;
+      for (var occ = 0; occ < occCount; occ++) {
+        final entries = [for (final r in rs) perRef[r]![occ]];
+        if (!entries.every((e) => _isJsxSlotLiftable(e.ref, e.binders))) continue;
+        final digests = {for (final e in entries) _wholeTreeKey(e.ref)};
+        if (digests.length <= 1) continue; // Invariant across all instances.
+        final shapes = {for (final e in entries) _shapeOf(e.ref, '', {})};
+        var shouldLift = shapes.length > 1 || slotName != 'children';
+        if (!shouldLift && slotName == 'children') {
+          final isDirectComponent = rs.every((r) => (_refNode[r]?.component?.chain.length ?? 0) <= 1);
+          if (isDirectComponent && !_slotMatchedByScalarProp(rs, [for (final e in entries) e.ref])) {
+            shouldLift = true;
+          }
+        }
+        if (!shouldLift) continue;
+        final pName = _slotParamName(slotName);
+        for (final e in entries) {
+          _liftedSlotInfo[e.ref] = (slot: pName, nullable: false, bang: false);
+        }
+      }
+    }
+  }
+
+  /// Whether [slotRefs]' sole varying text leaf matches a scalar prop on [rs]
+  /// (so wrapper components passing `{title}` as inner `children` keep `String title`).
+  bool _slotMatchedByScalarProp(List<Ref> rs, List<Ref> slotRefs) {
+    final texts = <String>[];
+    for (final s in slotRefs) {
+      final n = _refNode[s];
+      if (n == null) return false;
+      final t = _textOf(n).trim().replaceAll(RegExp(r'\s+'), ' ');
+      if (t.isEmpty) return false;
+      texts.add(t);
+    }
+    final keys = _refNode[rs.first]?.component?.props.keys ?? const <String>[];
+    for (final k in keys) {
+      var allMatch = true;
+      for (var i = 0; i < rs.length; i++) {
+        final pv = _refNode[rs[i]]?.component?.props[k];
+        if (pv is! String || pv.trim().replaceAll(RegExp(r'\s+'), ' ') != texts[i]) {
+          allMatch = false;
+          break;
+        }
+      }
+      if (allMatch) return true;
+    }
+    return false;
+  }
+
+  static bool _containsRefIdentity(X root, Ref target) {
+    if (identical(root, target)) return true;
+    var hit = false;
+    final seen = Set<X>.identity();
+    void walk(X x) {
+      if (hit || !seen.add(x)) return;
+      if (identical(x, target)) {
+        hit = true;
+        return;
+      }
+      if (x is Ref) {
+        walk(x.call ?? x.body);
+        return;
+      }
+      if (x is Sel) {
+        walk(x.flag);
+        walk(x.on);
+        walk(x.off);
+        return;
+      }
+      for (final k in _kids(x)) {
+        walk(k);
+      }
+    }
+
+    walk(root);
+    return hit;
+  }
+
+  /// Replaces [target] inside [root] with [replacement], copying only the spine
+  /// along the path (so sibling/unrelated subtrees keep exact identity).
+  static X _replaceRefInExpr(X root, Ref target, X replacement) {
+    X walk(X x) {
+      if (identical(x, target)) return replacement;
+      if (x is Ref) {
+        if (x.call != null) return x;
+        final nb = walk(x.body);
+        return identical(nb, x.body)
+            ? x
+            : Ref(
+                nb,
+                hint: x.hint,
+                forced: x.forced,
+                name: x.name,
+                id: x.id,
+                extractable: x.extractable,
+                pinned: x.pinned,
+                paintBoundary: x.paintBoundary,
+              );
+      }
+      return x.mapChildren(walk);
+    }
+
+    return walk(root);
+  }
+
+  /// Aligns an optional JSX slot (`Widget?`) that is present in [withSlot]
+  /// instances and omitted in [withoutSlot] instances, either inside a `ListX`
+  /// (`children: [..., if (slot != null) ...]`) or as a nullable `child:` arg.
+  void _alignOptionalSlotInGroup(
+    List<Ref> rs,
+    List<Ref> withSlot,
+    List<Ref> withoutSlot,
+    String slotName,
+    Map<Ref, Ref> slotRefByInstance,
+    List<({Map<Ref, Map<Ref, X>> prevByRoot, String condIdent})> condHistory,
+  ) {
+    final paramName = _slotParamName(slotName);
+    if (!_isValidParamName(paramName, const {}, isWidgetSlot: true)) return;
+
+    final repWith = withSlot.first;
+    final repSlot = slotRefByInstance[repWith]!;
+    final repWithout = withoutSlot.first;
+
+    // Locate the container path from `repWith.body` to the `ListX` or nullable-child
+    // `Call` hosting `repSlot`, and align every `withSlot` and `withoutSlot` body.
+    final prevBodies = Map<Ref, X>.identity()..addAll({for (final r in rs) r: r.body});
+    final newSlotEntries = <X, ({String slot, bool nullable, bool bang})>{};
+    var aligned = false;
+
+    X? alignPair(
+      X withExpr,
+      X withoutExpr,
+      Ref targetSlot, {
+      required bool returnWith,
+      required bool recordMeta,
+    }) {
+      switch ((withExpr, withoutExpr)) {
+        case (Ref a, Ref b) when a.call == null && b.call == null:
+          final inner = alignPair(a.body, b.body, targetSlot, returnWith: returnWith, recordMeta: recordMeta);
+          if (inner == null) return null;
+          return Ref(
+            inner,
+            hint: (returnWith ? a : b).hint,
+            forced: (returnWith ? a : b).forced,
+            name: (returnWith ? a : b).name,
+            id: (returnWith ? a : b).id,
+            extractable: (returnWith ? a : b).extractable,
+            pinned: (returnWith ? a : b).pinned,
+            paintBoundary: (returnWith ? a : b).paintBoundary,
+          );
+        case (Named a, Named b):
+          final inner = alignPair(a.inner, b.inner, targetSlot, returnWith: returnWith, recordMeta: recordMeta);
+          if (inner == null) return null;
+          return Named((returnWith ? a : b).name, inner);
+        case (Call a, Call b) when a.name == b.name && a.pos.length == b.pos.length:
+          // Case 1: Single-child nullable container (`child: slot` vs omitted `child`).
+          if (_nullableChildWidgets.contains(a.name) &&
+              a.named.containsKey('child') &&
+              !b.named.containsKey('child') &&
+              identical(a.named['child'], targetSlot)) {
+            if (recordMeta) {
+              newSlotEntries[targetSlot] = (slot: paramName, nullable: true, bang: false);
+            }
+            if (returnWith) return a;
+            final nullLit = Lit('null');
+            if (recordMeta) {
+              newSlotEntries[nullLit] = (slot: paramName, nullable: true, bang: false);
+            }
+            return b.rebuild(named: {...b.named, 'child': nullLit});
+          }
+          // Recurse into whichever single named/pos arg contains `targetSlot`.
+          for (var i = 0; i < a.pos.length; i++) {
+            if (_containsRefIdentity(a.pos[i], targetSlot)) {
+              final next = alignPair(a.pos[i], b.pos[i], targetSlot, returnWith: returnWith, recordMeta: recordMeta);
+              if (next == null) return null;
+              final base = returnWith ? a : b;
+              final nextPos = List<X>.of(base.pos)..[i] = next;
+              return base.rebuild(pos: nextPos);
+            }
+          }
+          for (final k in a.named.keys) {
+            if (b.named.containsKey(k) && _containsRefIdentity(a.named[k]!, targetSlot)) {
+              final next = alignPair(a.named[k]!, b.named[k]!, targetSlot, returnWith: returnWith, recordMeta: recordMeta);
+              if (next == null) return null;
+              final base = returnWith ? a : b;
+              return base.rebuild(named: {...base.named, k: next});
+            }
+          }
+          return null;
+        case (ListX a, ListX b) when a.items.length > b.items.length:
+          final slotIdx = a.items.indexWhere((it) => _containsRefIdentity(it, targetSlot));
+          if (slotIdx < 0) return null;
+          final extraCount = a.items.length - b.items.length;
+          if (extraCount < 1 || extraCount > 2) return null;
+          var startIdx = slotIdx;
+          var endIdx = slotIdx + 1;
+          if (extraCount == 2) {
+            if (slotIdx > 0 && _isGapSpacer(a.items[slotIdx - 1])) {
+              startIdx = slotIdx - 1;
+            } else if (slotIdx + 1 < a.items.length && _isGapSpacer(a.items[slotIdx + 1])) {
+              endIdx = slotIdx + 2;
+            } else {
+              return null;
+            }
+          }
+          // Verify remaining items match in count.
+          if (a.items.length - (endIdx - startIdx) != b.items.length) return null;
+          final condTest = '$paramName != null';
+          if (returnWith) {
+            if (recordMeta) {
+              newSlotEntries[targetSlot] = (slot: paramName, nullable: true, bang: true);
+            }
+            final nextItems = <X>[
+              for (var i = 0; i < a.items.length; i++)
+                if (i >= startIdx && i < endIdx) Cond(condTest, a.items[i]) else a.items[i],
+            ];
+            return a.rebuild(nextItems);
+          } else {
+            final nullLit = Lit('null');
+            if (recordMeta) {
+              newSlotEntries[nullLit] = (slot: paramName, nullable: true, bang: true);
+            }
+            final nextItems = <X>[
+              ...b.items.take(startIdx),
+              for (var i = startIdx; i < endIdx; i++)
+                i == slotIdx
+                    ? Cond(condTest, _replaceRefInExpr(a.items[i], targetSlot, nullLit))
+                    : Cond(condTest, a.items[i]),
+              ...b.items.skip(startIdx),
+            ];
+            return b.rebuild(nextItems);
+          }
+        default:
+          return null;
+      }
+    }
+
+    final proposed = Map<Ref, X>.identity();
+    aligned = true;
+    for (final r in withSlot) {
+      final res = alignPair(r.body, repWithout.body, slotRefByInstance[r]!, returnWith: true, recordMeta: true);
+      if (res == null) {
+        aligned = false;
+        break;
+      }
+      proposed[r] = res;
+    }
+    if (aligned) {
+      for (final r in withoutSlot) {
+        final res = alignPair(repWith.body, r.body, repSlot, returnWith: false, recordMeta: true);
+        if (res == null) {
+          aligned = false;
+          break;
+        }
+        proposed[r] = res;
+      }
+    }
+    if (!aligned) return;
+
+    for (final MapEntry(key: r, value: body) in proposed.entries) {
+      r.body = body;
+    }
+    final visited = Set<Ref>.identity();
+    final visiting = Set<Ref>.identity();
+    if (rs.any((r) => _hasRefCycle(r, visiting, visited))) {
+      for (final MapEntry(key: r, value: body) in prevBodies.entries) {
+        r.body = body;
+      }
+      return;
+    }
+    _liftedSlotInfo.addAll(newSlotEntries);
+    condHistory.add((
+      prevByRoot: {
+        for (final r in proposed.keys) r: {r: prevBodies[r]!},
+      },
+      condIdent: paramName,
+    ));
+  }
+
+  static final _simpleCondFlagRx = RegExp(r'^!?([a-z][A-Za-z0-9_]*)$');
+  static final _simpleCondNullRx = RegExp(r'^([a-z][A-Za-z0-9_]*)\s*!=\s*null$');
+
+  /// Whether [root] contains a parameterized `Cond` (`if (flag)` / `if (!flag)` /
+  /// `if (slot != null)`) whose identifier is not declared in [boundNames] (or
+  /// an enclosing `ForX` / `Fn` binder).
+  static bool _hasUnboundParamCond(X root, Set<String> boundNames) {
+    var unbound = false;
+    final seen = Set<X>.identity();
+    void walk(X x, Set<String> bound) {
+      if (unbound || !seen.add(x)) return;
+      switch (x) {
+        case Cond c:
+          final m = _simpleCondFlagRx.firstMatch(c.test) ?? _simpleCondNullRx.firstMatch(c.test);
+          if (m != null && !bound.contains(m[1]!)) {
+            unbound = true;
+            return;
+          }
+          walk(c.item, bound);
+        case Ref r:
+          if (r.call != null) {
+            walk(r.call!, bound);
+          } else {
+            walk(r.body, bound);
+          }
+        case Sel s:
+          walk(s.flag, bound);
+          walk(s.on, bound);
+          walk(s.off, bound);
+        case Call c:
+          for (final p in c.pos) {
+            walk(p, bound);
+          }
+          for (final v in c.named.values) {
+            walk(v, bound);
+          }
+        case ListX l:
+          for (final i in l.items) {
+            walk(i, bound);
+          }
+        case RecordX r:
+          for (final (_, v) in r.fields) {
+            walk(v, bound);
+          }
+        case Named nm:
+          walk(nm.inner, bound);
+        case Fn f:
+          walk(f.body, {...bound, ..._extractFnParamNames(f.params)});
+        case Then t:
+          walk(t.target, bound);
+        case Pick p:
+          for (final (_, v) in p.runs) {
+            walk(v, bound);
+          }
+        case ForX f:
+          if (f.data != null) walk(f.data!, bound);
+          walk(f.body, {...bound, f.binder});
+        case Tok t:
+          walk(t.value, bound);
+        case Lit _ || Param _ || Tap _:
+      }
+    }
+
+    walk(root, boundNames);
+    return unbound;
+  }
+
+  /// Weighted order-preserving DP alignment between two unequal-length `ListX`
+  /// child lists (`longerLen > shorterLen`). Returns `mapping[j] = i` mapping
+  /// every item `j` of the shorter list to a strictly increasing index `i` of
+  /// the longer list maximizing `pairScore(i, j)` subject to `canMatch(i, j)`
+  /// and `canSkip(i)` for every skipped extra item, preferring fewer contiguous
+  /// skip gaps (and trailing skips on exact ties). Returns `null` when no valid
+  /// alignment exists within [maxDiff].
+  static List<int>? _alignUnequalList({
+    required int longerLen,
+    required int shorterLen,
+    required bool Function(int i, int j) canMatch,
+    required bool Function(int i) canSkip,
+    required int Function(int i, int j) pairScore,
+    int maxDiff = 3,
+  }) {
+    final diff = longerLen - shorterLen;
+    if (diff <= 0 || diff > maxDiff || longerLen > 48) return null;
+    if (shorterLen == 0) {
+      for (var i = 0; i < longerLen; i++) {
+        if (!canSkip(i)) return null;
+      }
+      return const [];
+    }
+    const negInf = -1000000000;
+    const strideK = 2;
+    final strideJ = (diff + 1) * strideK;
+    final totalStates = (shorterLen + 1) * strideJ;
+    final dp = List<int>.filled(totalStates, negInf);
+    final backChoice = List<int>.filled(totalStates, -1);
+
+    int stateIdx(int j, int k, int ps) => j * strideJ + k * strideK + ps;
+    dp[stateIdx(0, 0, 0)] = 0;
+
+    for (var j = 0; j <= shorterLen; j++) {
+      for (var k = 0; k <= diff; k++) {
+        final i = j + k;
+        if (i >= longerLen) continue;
+        for (var ps = 0; ps < 2; ps++) {
+          final cur = dp[stateIdx(j, k, ps)];
+          if (cur <= negInf ~/ 2) continue;
+          if (j < shorterLen && canMatch(i, j)) {
+            final nextScore = cur + pairScore(i, j);
+            final dst = stateIdx(j + 1, k, 0);
+            if (nextScore > dp[dst]) {
+              dp[dst] = nextScore;
+              backChoice[dst] = ps;
+            }
+          }
+          if (k < diff && canSkip(i)) {
+            final gapPenalty = ps == 1 ? 0 : -4;
+            final nextScore = cur + gapPenalty;
+            final dst = stateIdx(j, k + 1, 1);
+            if (nextScore > dp[dst]) {
+              dp[dst] = nextScore;
+              backChoice[dst] = 2 | ps;
+            }
+          }
+        }
+      }
+    }
+
+    final s0 = dp[stateIdx(shorterLen, diff, 0)];
+    final s1 = dp[stateIdx(shorterLen, diff, 1)];
+    var ps = s1 >= s0 ? 1 : 0;
+    if (dp[stateIdx(shorterLen, diff, ps)] <= negInf ~/ 2) return null;
+
+    final mapping = List<int>.filled(shorterLen, -1);
+    var j = shorterLen;
+    var k = diff;
+    while (j > 0 || k > 0) {
+      final code = backChoice[stateIdx(j, k, ps)];
+      if (code < 0) return null;
+      final action = code >> 1;
+      final prevPs = code & 1;
+      if (action == 0) {
+        j--;
+        mapping[j] = j + k;
+      } else {
+        k--;
+      }
+      ps = prevPs;
+    }
+    return mapping;
+  }
+
+  static bool _bodyUsesCondFlag(X root, String flag) {
+    var hit = false;
+    final seen = Set<X>.identity();
+    void walk(X x) {
+      if (hit || !seen.add(x)) return;
+      if (x is Cond && (x.test == flag || x.test == '!$flag')) {
+        hit = true;
+        return;
+      }
+      if (x is Ref) {
+        walk(x.call ?? x.body);
+        return;
+      }
+      if (x is Sel) {
+        walk(x.on);
+        walk(x.off);
+        return;
+      }
+      for (final k in _kids(x)) {
+        walk(k);
+      }
+    }
+
+    walk(root);
+    return hit;
+  }
+
+  static X _rewriteCondNullName(X root, String oldName, String newName) {
+    final oldTest = '$oldName != null';
+    final newTest = '$newName != null';
+    X walk(X x) {
+      if (x is Cond && x.test == oldTest) {
+        return x.withParts(newTest, walk(x.item));
+      }
+      if (x is Ref) {
+        if (x.call != null) return x;
+        final nb = walk(x.body);
+        if (!identical(nb, x.body)) x.body = nb;
+        return x;
+      }
+      return x.mapChildren(walk);
+    }
+
+    return walk(root);
+  }
+
+  static String? _unquoteDartString(String code) {
+    if (code.length < 2 || !code.startsWith("'") || !code.endsWith("'")) return null;
+    final body = code.substring(1, code.length - 1);
+    return body
+        .replaceAll(r'${_wordJoiner}', '')
+        .replaceAll(r'$_wordJoiner', '')
+        .replaceAll(r'\u2060', '')
+        .replaceAll(r'\u200B', '')
+        .replaceAll(r'\u200b', '')
+        .replaceAll('\u2060', '')
+        .replaceAll('\u200B', '')
+        .replaceAll(r'\n', '\n')
+        .replaceAll(r'\t', '\t')
+        .replaceAll(r'\r', '\r')
+        .replaceAll(r"\'", "'")
+        .replaceAll(r'\$', r'$')
+        .replaceAll(r'\\', '\\');
+  }
+
+  /// Extracts a normalized scalar value (`String`, `bool`, `num`, or ARGB `int`
+  /// for `Color`) from leaf AST [x] of declared Dart [type], or `null`.
+  static Object? _leafScalarValue(X x, String type) {
+    var cur = x;
+    while (cur is Tok || cur is Named) {
+      cur = cur is Tok ? cur.value : (cur as Named).inner;
+    }
+    final baseType = type.endsWith('?') ? type.substring(0, type.length - 1) : type;
+    if (baseType == 'String') {
+      if (cur is Lit) return cur.stringValue ?? _unquoteDartString(cur.code);
+      return null;
+    }
+    if (baseType == 'bool') {
+      if (cur is Lit && (cur.code == 'true' || cur.code == 'false')) return cur.code == 'true';
+      return null;
+    }
+    if (baseType == 'double' || baseType == 'int') {
+      if (cur is Lit) return num.tryParse(cur.code);
+      return null;
+    }
+    if (baseType == 'Color') {
+      if (cur is Lit) {
+        final m = RegExp(r'^(?:const\s+)?Color\(0x([0-9A-Fa-f]{8})\)$').firstMatch(cur.code);
+        if (m != null) return int.parse(m[1]!, radix: 16);
+      } else if (cur is Call && cur.name == 'Color' && cur.pos.length == 1 && cur.pos.first is Lit) {
+        final hex = (cur.pos.first as Lit).code;
+        final m = RegExp(r'^0x([0-9A-Fa-f]{8})$').firstMatch(hex);
+        if (m != null) return int.parse(m[1]!, radix: 16);
+      }
+      return null;
+    }
+    return null;
+  }
+
+  static bool _propMatchesLeafScalar(Object? propVal, Object? leafVal, String type, String role, {bool allowOmittedBool = false}) {
+    if (leafVal == null) return false;
+    final baseType = type.endsWith('?') ? type.substring(0, type.length - 1) : type;
+    if (baseType == 'String' && leafVal is String) {
+      if (propVal is String) {
+        if (propVal == leafVal) return true;
+        final np = propVal.replaceAll(RegExp(r'[\u2060\u200B]'), '').trim().replaceAll(RegExp(r'\s+'), ' ');
+        final nl = leafVal.replaceAll(RegExp(r'[\u2060\u200B]'), '').trim().replaceAll(RegExp(r'\s+'), ' ');
+        if (np == nl || np.toLowerCase() == nl.toLowerCase()) return true;
+        if (role == 'picture' && (propVal == 'picture:$leafVal' || propVal.endsWith('/$leafVal'))) return true;
+        return false;
+      }
+      if (propVal is num) {
+        final intStr = propVal == propVal.toInt() ? '${propVal.toInt()}' : '$propVal';
+        return leafVal.trim() == '$propVal' || leafVal.trim() == intStr;
+      }
+      return false;
+    }
+    if (baseType == 'bool' && leafVal is bool) {
+      if (propVal is bool) return propVal == leafVal;
+      if (allowOmittedBool && propVal == null) return !leafVal;
+      return false;
+    }
+    if ((baseType == 'double' || baseType == 'int') && leafVal is num) {
+      if (propVal is num) return (propVal.toDouble() - leafVal.toDouble()).abs() < 1e-4;
+      if (propVal is String) {
+        final cleaned = propVal.trim().replaceFirst(RegExp(r'(?:px|%)$'), '');
+        final parsed = double.tryParse(cleaned);
+        if (parsed != null) return (parsed - leafVal.toDouble()).abs() < 1e-4;
+      }
+      return false;
+    }
+    if (baseType == 'Color' && leafVal is int) {
+      if (propVal is String) {
+        final parsed = parseCssColor(propVal);
+        return parsed != null && parsed == leafVal;
+      }
+      return false;
+    }
+    return false;
+  }
+
+  /// Fallback string match for `Text.rich` slash/word-joiner splits (e.g.
+  /// `price="$29/mo"` -> leaf `"$29/"` with constant suffix `"mo"`) or wrapped
+  /// scalar templates (`count={42}` -> leaf `"42 items"`): requires every item
+  /// in the series to share the exact same constant `(prefix, suffix)`.
+  static bool _propAffixMatchesStringSeries(List<Object?> propVals, List<String?> leafVals) {
+    if (propVals.length < 2 || propVals.length != leafVals.length) return false;
+    String? normScalar(Object? v) {
+      if (v is String) {
+        final s = v.trim().replaceAll(RegExp(r'\s+'), ' ').toLowerCase();
+        return s.isEmpty ? null : s;
+      }
+      if (v is num) {
+        return v == v.toInt() ? '${v.toInt()}' : '$v';
+      }
+      return null;
+    }
+
+    final ps = <String>[];
+    final ls = <String>[];
+    for (var i = 0; i < propVals.length; i++) {
+      final p = normScalar(propVals[i]);
+      final l = normScalar(leafVals[i]);
+      if (p == null || l == null) return false;
+      ps.add(p);
+      ls.add(l);
+    }
+    // Direction A: prop wraps leaf with constant (prefix, suffix), e.g. "$29/mo" wraps "$29/".
+    final idxA = ps.first.indexOf(ls.first);
+    if (idxA >= 0) {
+      final prefix = ps.first.substring(0, idxA);
+      final suffix = ps.first.substring(idxA + ls.first.length);
+      if (prefix.isNotEmpty || suffix.isNotEmpty) {
+        var ok = true;
+        for (var i = 0; i < ps.length; i++) {
+          if (ps[i] != '$prefix${ls[i]}$suffix') {
+            ok = false;
+            break;
+          }
+        }
+        if (ok) return true;
+      }
+    }
+    // Direction B: leaf wraps prop with constant (prefix, suffix), e.g. "42 items" wraps "42".
+    final idxB = ls.first.indexOf(ps.first);
+    if (idxB >= 0) {
+      final prefix = ls.first.substring(0, idxB);
+      final suffix = ls.first.substring(idxB + ps.first.length);
+      if (prefix.isNotEmpty || suffix.isNotEmpty) {
+        var ok = true;
+        for (var i = 0; i < ls.length; i++) {
+          if (ls[i] != '$prefix${ps[i]}$suffix') {
+            ok = false;
+            break;
+          }
+        }
+        if (ok) return true;
+      }
+    }
+    return false;
+  }
+
+  /// Matches differing leaf series across component instances [g] against
+  /// authored JSX `component.props` values, returning `seriesKey -> cleanDartParamName`
+  /// for every uniquely matched prop.
+  Map<String, String> _matchJsxPropNames(
+    List<Ref> g,
+    List<int> differ,
+    Map<Ref, List<_Leaf>> leavesOf,
+    String Function(int) seriesOf,
+  ) {
+    final nodes = [for (final r in g) _refNode[r]];
+    if (nodes.any((n) => n?.component == null)) return const {};
+    final allPropKeys = <String>{
+      for (final n in nodes) ...n!.component!.props.keys,
+    }.toList()
+      ..sort();
+    if (allPropKeys.isEmpty) return const {};
+
+    final first = leavesOf[g.first]!;
+    final seriesRep = <String, int>{};
+    for (final i in differ) {
+      if (first[i].owner != null) continue;
+      if (options.keys && first[i].role == 'id') continue;
+      if (first[i].type == 'Widget' || first[i].type == 'Widget?' || first[i].type == 'VoidCallback?') continue;
+      seriesRep.putIfAbsent(seriesOf(i), () => i);
+    }
+    if (seriesRep.isEmpty) return const {};
+
+    final matchesByProp = <String, Set<String>>{};
+    final matchesBySeries = <String, List<String>>{};
+    for (final pk in allPropKeys) {
+      final clean = Emitter._words(pk);
+      if (clean == null || clean.isEmpty || RegExp(r'\d+$').hasMatch(clean)) continue;
+      final propVals = [for (final n in nodes) n!.component!.props[pk]];
+      final hasBoolTrue = propVals.any((v) => v == true) && propVals.every((v) => v == null || v is bool);
+      for (final MapEntry(key: ser, value: idx) in seriesRep.entries) {
+        final leafType = first[idx].type;
+        final leafRole = first[idx].role;
+        var allMatch = true;
+        for (var j = 0; j < g.length; j++) {
+          final scalar = _leafScalarValue(leavesOf[g[j]]![idx].x, leafType);
+          if (!_propMatchesLeafScalar(
+            propVals[j],
+            scalar,
+            leafType,
+            leafRole,
+            allowOmittedBool: hasBoolTrue && leafType == 'bool',
+          )) {
+            allMatch = false;
+            break;
+          }
+        }
+        if (allMatch) {
+          (matchesByProp[pk] ??= {}).add(ser);
+          (matchesBySeries[ser] ??= []).add(pk);
+        }
+      }
+    }
+
+    final result = <String, String>{};
+    final claimedProps = <String>{};
+    for (final MapEntry(key: ser, value: pks) in matchesBySeries.entries) {
+      final unique = [
+        for (final pk in pks)
+          if (matchesByProp[pk]!.length == 1) pk,
+      ];
+      if (unique.isEmpty) continue;
+      unique.sort((a, b) {
+        final lc = a.length.compareTo(b.length);
+        return lc != 0 ? lc : a.compareTo(b);
+      });
+      final clean = Emitter._words(unique.first);
+      if (clean != null && clean.isNotEmpty) {
+        result[ser] = clean;
+        claimedProps.add(unique.first);
+      }
+    }
+    // Pass 2: constant-affix match for remaining unmatched String series/props
+    // (handles word-joiner slash splits like "$29/mo" -> "$29/" + "mo").
+    final affixByProp = <String, Set<String>>{};
+    final affixBySeries = <String, List<String>>{};
+    for (final pk in allPropKeys) {
+      if (claimedProps.contains(pk)) continue;
+      final clean = Emitter._words(pk);
+      if (clean == null || clean.isEmpty || RegExp(r'\d+$').hasMatch(clean)) continue;
+      final propVals = [for (final n in nodes) n!.component!.props[pk]];
+      for (final MapEntry(key: ser, value: idx) in seriesRep.entries) {
+        if (result.containsKey(ser) || first[idx].type != 'String') continue;
+        final leafVals = [
+          for (var j = 0; j < g.length; j++) _leafScalarValue(leavesOf[g[j]]![idx].x, 'String') as String?,
+        ];
+        if (_propAffixMatchesStringSeries(propVals, leafVals)) {
+          (affixByProp[pk] ??= {}).add(ser);
+          (affixBySeries[ser] ??= []).add(pk);
+        }
+      }
+    }
+    for (final MapEntry(key: ser, value: pks) in affixBySeries.entries) {
+      final unique = [
+        for (final pk in pks)
+          if (affixByProp[pk]!.length == 1) pk,
+      ];
+      if (unique.isEmpty) continue;
+      unique.sort((a, b) {
+        final lc = a.length.compareTo(b.length);
+        return lc != 0 ? lc : a.compareTo(b);
+      });
+      final clean = Emitter._words(unique.first);
+      if (clean != null && clean.isNotEmpty) result[ser] = clean;
+    }
+    return result;
+  }
+
+  /// Slot-, Cond-, and callback-aware whole-tree expansion verifier used by
+  /// `_finishWidgets` post-extraction rollback so lifted `Widget?` slots,
+  /// `Cond('<flag>', ...)` items, and component-scoped `VoidCallback?` params
+  /// are verified bit-for-bit against pre-extraction `preDigest[r]`.
+  String _wholeTreeKeySlotAware(
+    X root, {
+    Map<String, _Def>? defs,
+    Map<String, RecordX>? toneDecls,
+    Map<X, String>? memo,
+  }) {
+    final hasSpecialDef =
+        defs != null &&
+        defs.values.any(
+          (d) =>
+              d.params.any((p) => p.$2 == 'Widget?' || p.$2 == 'VoidCallback?') ||
+              d.params.any((p) => p.$2 == 'bool' && _bodyUsesCondFlag(d.body, p.$1)),
+        );
+    if (!hasSpecialDef) {
+      return _wholeTreeKey(root, defs: defs, toneDecls: toneDecls, memo: memo);
+    }
+
+    final emptyMemo = memo ?? Map<X, String>.identity();
+    String wrap(String s) => _RepeatLoops._compactDigest(s);
+
+    String eval(
+      X x, {
+      Map<X, String>? substVal,
+      Map<String, String>? envVal,
+      Map<String, String>? owners,
+      Map<String, String>? renames,
+      Map<X, String>? localMemo,
+    }) {
+      if (substVal != null && substVal.containsKey(x)) return substVal[x]!;
+      final activeMemo = localMemo ?? emptyMemo;
+      if (activeMemo[x] case final hit?) return hit;
+      String rec(X n) => eval(
+        n,
+        substVal: substVal,
+        envVal: envVal,
+        owners: owners,
+        renames: renames,
+        localMemo: activeMemo,
+      );
+      String rewriteBody(String body) {
+        final whole = renames?[body] ?? body;
+        if (owners?[whole] case final repl?) return repl;
+        if (whole != body) return whole;
+        final parts = body.split(' ');
+        var hit = false;
+        for (var i = 0; i < parts.length; i++) {
+          if (ownerOf(parts[i]) case (final name, final at)) {
+            final to = renames?[name] ?? name;
+            final repl = owners?[to] ?? to;
+            if (repl != name) {
+              parts[i] = '${parts[i].substring(0, at)}$repl${parts[i].substring(at + name.length)}';
+              hit = true;
+            }
+          }
+        }
+        return hit ? parts.join(' ') : body;
+      }
+
+      String rewrite(String code) {
+        if ((owners == null || owners.isEmpty) && (renames == null || renames.isEmpty)) return code;
+        if (!code.contains("'")) return code;
+        return code.replaceAllMapped(RegExp(r"'((?:[^'\\$]|\\.)*)'"), (m) => "'${rewriteBody(m[1]!)}'");
+      }
+
+      final String out;
+      switch (x) {
+        case Param p:
+          out = (envVal != null && envVal.containsKey(p.name)) ? envVal[p.name]! : 'P(${p.name})';
+        case Lit l:
+          out = 'L(${rewrite(l.code)})';
+        case Tok t:
+          out = rec(t.value);
+        case Tap t:
+          out = 'Tap(${t.args})';
+        case Named nm:
+          out = rec(nm.inner);
+        case Ref r:
+          out = r.call != null ? rec(r.call!) : rec(r.body);
+        case Sel s:
+          final fk = rec(s.flag);
+          Map<String, String>? mergeRenames(bool other) {
+            if (!other || s.renames.isEmpty) return renames;
+            return {...?renames, for (final e in s.renames.entries) e.key: renames?[e.value] ?? e.value};
+          }
+          if (fk == 'L(true)') {
+            final mr = mergeRenames(s.otherOn);
+            out = eval(
+              s.on,
+              substVal: substVal,
+              envVal: envVal,
+              owners: owners,
+              renames: mr,
+              localMemo: identical(mr, renames) ? activeMemo : Map<X, String>.identity(),
+            );
+          } else if (fk == 'L(false)') {
+            final mr = mergeRenames(!s.otherOn);
+            out = eval(
+              s.off,
+              substVal: substVal,
+              envVal: envVal,
+              owners: owners,
+              renames: mr,
+              localMemo: identical(mr, renames) ? activeMemo : Map<X, String>.identity(),
+            );
+          } else {
+            final mrOn = mergeRenames(s.otherOn);
+            final mrOff = mergeRenames(!s.otherOn);
+            final onK = eval(
+              s.on,
+              substVal: substVal,
+              envVal: envVal,
+              owners: owners,
+              renames: mrOn,
+              localMemo: identical(mrOn, renames) ? activeMemo : Map<X, String>.identity(),
+            );
+            final offK = eval(
+              s.off,
+              substVal: substVal,
+              envVal: envVal,
+              owners: owners,
+              renames: mrOff,
+              localMemo: identical(mrOff, renames) ? activeMemo : Map<X, String>.identity(),
+            );
+            out = wrap('Sel($fk?$onK:$offK)');
+          }
+        case Call c:
+          if (defs[c.name] case final d?) {
+            final argVals = <String, String>{};
+            void unpackArg(String prefix, X val) {
+              argVals[prefix] = rec(val);
+              if (val case final RecordX rx) {
+                for (final (fn, fv) in rx.fields) {
+                  unpackArg('$prefix.$fn', fv);
+                }
+              } else if (val case final Lit lit when toneDecls != null && toneDecls.containsKey(lit.code)) {
+                final rx = toneDecls[lit.code]!;
+                for (final (fn, fv) in rx.fields) {
+                  unpackArg('$prefix.$fn', fv);
+                }
+              }
+            }
+
+            final paramTypeMap = {for (final (pn, pt) in d.params) pn: pt};
+            for (final (pName, pType) in d.params) {
+              if (pType.endsWith('?') && !c.named.containsKey(pName)) {
+                argVals[pName] = 'L(null)';
+              }
+            }
+            for (final e in c.named.entries) {
+              unpackArg(e.key, e.value);
+            }
+            final nextSubst = Map<X, String>.identity();
+            for (final e in d.subst.entries) {
+              String? pName;
+              if (e.value case final Param p) {
+                pName = p.name;
+              } else if (e.value case Then(target: final Param p, suffix: '!')) {
+                pName = p.name;
+              }
+              if (pName != null) {
+                final v = argVals[pName] ?? 'MISSING($pName)';
+                if (e.key is Tap && paramTypeMap[pName] == 'VoidCallback?' && v == 'L(null)') {
+                  nextSubst[e.key] = 'Tap(${(e.key as Tap).args})';
+                } else {
+                  nextSubst[e.key] = v;
+                }
+              }
+            }
+            final nextOwners = <String, String>{};
+            for (final e in d.owners.entries) {
+              final raw = argVals[e.value] ?? '';
+              final m = RegExp(r"^L\('(.*)'\)$").firstMatch(raw);
+              if (m != null) nextOwners[e.key] = m[1]!;
+            }
+            out = eval(
+              d.body,
+              substVal: nextSubst.isEmpty ? null : nextSubst,
+              envVal: argVals.isEmpty ? null : argVals,
+              owners: nextOwners.isEmpty ? null : nextOwners,
+              localMemo: Map<X, String>.identity(),
+            );
+          } else {
+            final normNamed = (c.name == 'StateOwner' && c.named['builder'] is Fn)
+                ? {
+                    for (final e in c.named.entries)
+                      if (e.key != 'builder') e.key: e.value,
+                    'child': (c.named['builder']! as Fn).body,
+                  }
+                : c.named;
+            final defaults = argDefaults[c.name];
+            final evalNamed = <String, String>{};
+            for (final e in normNamed.entries) {
+              final v = rec(e.value);
+              if (defaults?[e.key] case final def? when v == 'L($def)') continue;
+              if (e.key == 'child' && v == 'L(null)' && _nullableChildWidgets.contains(c.name)) continue;
+              evalNamed[e.key] = v;
+            }
+            String? unwrappedNeutral;
+            if (c.name == 'SizedBox' &&
+                c.pos.isEmpty &&
+                evalNamed.containsKey('child') &&
+                evalNamed.entries.every(
+                  (e) => e.key == 'child' || ((e.key == 'width' || e.key == 'height') && e.value == 'L(null)'),
+                )) {
+              unwrappedNeutral = evalNamed['child'];
+            } else if (c.name == 'Inset' &&
+                c.pos.isEmpty &&
+                evalNamed.length == 2 &&
+                evalNamed.containsKey('child') &&
+                evalNamed['insets'] == 'L(EdgeInsets.zero)') {
+              unwrappedNeutral = evalNamed['child'];
+            } else if (Emitter._neutralWrappers[c.name] case (final prop, final def)?
+                when c.pos.isEmpty && evalNamed.length == 2 && evalNamed.containsKey('child')) {
+              final pv = evalNamed[prop];
+              final isNeutral = def.endsWith('()')
+                  ? pv == 'C(${def.substring(0, def.length - 2)}||)'
+                  : (pv == 'L($def)' ||
+                        (def == 'Color(0x00000000)' && pv == 'C(Color|L(0x00000000)|)') ||
+                        (def == 'ColorFilter.mode(Color(0x00000000), BlendMode.dst)' &&
+                            pv == 'C(ColorFilter.mode|C(Color|L(0x00000000)|),L(BlendMode.dst)|)'));
+              if (isNeutral) unwrappedNeutral = evalNamed['child'];
+            }
+            if (unwrappedNeutral != null) {
+              out = unwrappedNeutral;
+            } else {
+              final pos = c.pos.map(rec).join(',');
+              final keys = evalNamed.keys.toList()..sort();
+              final named = [for (final k in keys) '$k:${evalNamed[k]}'].join(',');
+              out = wrap('C(${c.name}|$pos|$named)');
+            }
+          }
+        case MapX m:
+          out = wrap(
+            'M(${[for (var i = 0; i < m.items.length; i++) '${rewriteBody(m.keys[i])}:${rec(m.items[i])}'].join(',')})',
+          );
+        case ListX l:
+          final expandedItems = <String>[];
+          for (final item in l.items) {
+            if (item is Cond && envVal != null) {
+              final t = item.test;
+              if (t.endsWith(' != null')) {
+                final pName = t.substring(0, t.length - 8);
+                if (envVal.containsKey(pName)) {
+                  if (envVal[pName] == 'L(null)') continue;
+                  expandedItems.add(rec(item.item));
+                  continue;
+                }
+              } else if (t.startsWith('!') && envVal.containsKey(t.substring(1))) {
+                final v = envVal[t.substring(1)];
+                if (v == 'L(true)') continue;
+                if (v == 'L(false)') {
+                  expandedItems.add(rec(item.item));
+                  continue;
+                }
+              } else if (envVal.containsKey(t)) {
+                final v = envVal[t];
+                if (v == 'L(false)') continue;
+                if (v == 'L(true)') {
+                  expandedItems.add(rec(item.item));
+                  continue;
+                }
+              }
+            }
+            expandedItems.add(rec(item));
+          }
+          out = wrap('A(${expandedItems.join(',')})');
+        case RecordX r:
+          out = wrap('Rec(${r.fields.map((f) => '${f.$1}:${rec(f.$2)}').join(',')})');
+        case Fn f:
+          out = wrap('Fn(${f.params}:${rec(f.body)})');
+        case Then t:
+          out = wrap('Th(${rec(t.target)}${rewrite(t.suffix)})');
+        case Pick p:
+          out = wrap('Pk(${p.runs.map((r) => '${r.$1}:${rec(r.$2)}').join(',')})');
+        case Cond c:
+          out = wrap('Cd(${rewrite(c.test)}:${rec(c.item)})');
+        case ForX f:
+          out = wrap(
+            'Fr(${f.count ?? (f.countExpr != null ? '${f.binder}<${f.countExpr}' : f.binder)}:${f.data == null ? '' : rec(f.data!)}:${rec(f.body)})',
+          );
+      }
+      activeMemo[x] = out;
+      return out;
+    }
+
+    return eval(root);
   }
 }
 

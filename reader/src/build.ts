@@ -1144,12 +1144,22 @@ function readOnce(site: Site, opts: ReadOpts, x: OnceOpts = {}, cache?: PageCach
       if (raw) { try { ha = JSON.parse(raw); } catch { msgs.add(where(el), id + ": data-h2f-hook-attrs is not JSON"); } }
       out.hook = { tag: hookTag, attrs: ha && typeof ha === "object" && !Array.isArray(ha) ? ha : {} };
     }
-    const compName = attr(el, "data-h2f-component");
-    const repeatName = attr(el, "data-h2f-repeat");
-    if (compName || repeatName) {
+    const rawComp = attr(el, "data-h2f-component");
+    const repeatName = attr(el, "data-h2f-repeat") || attr(el, "data-h2f-list");
+    const itemAttr = attr(el, "data-h2f-item")?.trim() || null;
+    const slotAttr = attr(el, "data-h2f-slot")?.trim() || null;
+    const sourceAttr = attr(el, "data-h2f-source")?.trim() || null;
+    const rawProps = attr(el, "data-h2f-props");
+    const rawCbs = attr(el, "data-h2f-callbacks");
+    if (rawComp || repeatName || itemAttr || slotAttr || sourceAttr || rawProps || rawCbs) {
       const comp: Record<string, unknown> = {};
-      if (compName) comp.name = compName;
-      const rawProps = attr(el, "data-h2f-props");
+      if (rawComp) {
+        const parts = rawComp.split(">").map((s) => s.trim()).filter(Boolean);
+        if (parts.length) {
+          comp.name = parts[0];
+          if (parts.length > 1) comp.chain = parts;
+        }
+      }
       if (rawProps) {
         try {
           const parsed = JSON.parse(rawProps);
@@ -1158,13 +1168,15 @@ function readOnce(site: Site, opts: ReadOpts, x: OnceOpts = {}, cache?: PageCach
           msgs.add(where(el), id + ": data-h2f-props is not JSON");
         }
       }
-      const rawCbs = attr(el, "data-h2f-callbacks");
       if (rawCbs) {
         const list = rawCbs.split(",").map((s) => s.trim()).filter(Boolean);
         if (list.length) comp.callbacks = list;
       }
       if (repeatName) comp.repeat = repeatName;
-      out.component = comp;
+      if (itemAttr) comp.itemOf = itemAttr;
+      if (slotAttr) comp.slot = slotAttr;
+      if (sourceAttr) comp.sourceModule = sourceAttr;
+      if (Object.keys(comp).length) out.component = comp;
     }
     const callbackAttr = attr(el, "data-h2f-callback");
     if (callbackAttr && callbackAttr.trim()) out.callback = callbackAttr.trim();
@@ -1182,7 +1194,24 @@ function readOnce(site: Site, opts: ReadOpts, x: OnceOpts = {}, cache?: PageCach
     const cs = st.cs;
     if (tag === "svg") {
       svgAt = where(el);
-      out.svg = svgMarkup(el, svgCtx);
+      const strippedH2f: [Element, [string, string][]][] = [];
+      const stripH2f = (n: Element) => {
+        const saved: [string, string][] = [];
+        for (const k of Object.keys(n.attribs)) {
+          if (k.startsWith("data-h2f-")) {
+            saved.push([k, n.attribs[k]!]);
+            delete n.attribs[k];
+          }
+        }
+        if (saved.length) strippedH2f.push([n, saved]);
+        for (const c of n.children as AnyNode[]) if (isElement(c)) stripH2f(c);
+      };
+      stripH2f(el);
+      try {
+        out.svg = svgMarkup(el, svgCtx);
+      } finally {
+        for (const [n, saved] of strippedH2f) for (const [k, v] of saved) n.attribs[k] = v;
+      }
       if (/currentColor/i.test(out.svg)) out.text = textOfState(st);
       if (x.svgText || probing) out.textAll = textOfState(st);
     } else {

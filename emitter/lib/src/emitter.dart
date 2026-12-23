@@ -86,6 +86,7 @@ class Options {
     this.sourceShapeOnly = true,
     this.splitStyles = false,
     this.splitSections = false,
+    this.splitComponents = false,
     this.autoSplitSectionLines,
     this.webLinks = true,
     this.useCssBoxRuntime = true,
@@ -114,6 +115,7 @@ class Options {
     sourceShapeOnly: sourceShapeOnly,
     splitStyles: splitStyles,
     splitSections: splitSections,
+    splitComponents: splitComponents,
     autoSplitSectionLines: autoSplitSectionLines,
     webLinks: webLinks,
     useCssBoxRuntime: useCssBoxRuntime,
@@ -191,6 +193,11 @@ class Options {
   /// Split large screens into modular `part` files inside `lib/src/<screen>/`
   /// (`<screen>.dart`, `<screen>_styles.dart`, and section/state/animation parts).
   final bool splitSections;
+
+  /// Emit each promoted cross-screen component into its own file under
+  /// `lib/src/components/<snake_name>.dart`, with a barrel `components.dart`
+  /// re-exporting all components (and `helpers.dart` if shared helpers exist).
+  final bool splitComponents;
 
   /// Automatically split screens whose estimated Dart line count reaches this
   /// threshold into modular `part` files under `lib/src/<screen>/` even when
@@ -518,6 +525,13 @@ class Emitter {
   final List<_DataDecl> _dataDecls = [];
 
   final List<(String name, RecordX value)> _toneDecls = [];
+
+  /// Transient JSX slot-lifting metadata populated during `_finishWidgets`.
+  final Map<X, ({String slot, bool nullable, bool bang})> _liftedSlotInfo = Map<X, ({String slot, bool nullable, bool bang})>.identity();
+
+  /// Transient per-Ref boolean flags driving `Cond('<flag>', ...)` items emitted
+  /// during `_uniteByComponent`.
+  final Map<Ref, Map<String, bool>> _condBoolFlags = Map<Ref, Map<String, bool>>.identity();
 
   Map<String, _Def>? _walkDefsByName;
 

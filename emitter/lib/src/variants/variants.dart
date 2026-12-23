@@ -743,6 +743,8 @@ extension _VariantLowering on Emitter {
               hostSlot: old.hostSlot,
               hostRepeat: old.hostRepeat,
               hostHook: old.hostHook,
+              component: old.component,
+              callback: old.callback,
               parts: old.parts,
               originalTag: old.originalTag,
               accessibleName: old.accessibleName,

@@ -23,6 +23,10 @@ class SrcPaths {
   String get tokens => isModular ? 'theme/tokens.dart' : 'tokens.dart';
   String get sharedStyles => isModular ? 'theme/shared_styles.dart' : 'shared_styles.dart';
   String get components => isModular ? 'components/components.dart' : 'components.dart';
+  String get componentsDir => 'components';
+  String get componentsBarrel => '$componentsDir/components.dart';
+  String get componentHelpers => '$componentsDir/helpers.dart';
+  String componentFile(String fileName) => '$componentsDir/$fileName';
   String get cssStates => isModular ? 'runtime/css_states.dart' : 'css_states.dart';
   String get formControls => isModular ? 'runtime/form_controls.dart' : 'form_controls.dart';
   String get htmlRequest => isModular ? 'runtime/html_request.dart' : 'html_request.dart';

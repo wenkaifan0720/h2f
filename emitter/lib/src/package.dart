@@ -238,6 +238,7 @@ Map<String, String> _fontAssetNames(Iterable<String> files) {
       sourceShapeOnly: options.sourceShapeOnly,
       splitStyles: options.splitStyles,
       splitSections: options.splitSections,
+      splitComponents: options.splitComponents,
       autoSplitSectionLines: options.autoSplitSectionLines,
       webLinks: options.webLinks,
       useCssBoxRuntime: options.useCssBoxRuntime,
@@ -306,6 +307,12 @@ Map<String, String> _fontAssetNames(Iterable<String> files) {
   final hasNavigation =
       File('$out/lib/src/${paths.navigation}').existsSync() || emitted.emitters.any((e) => e.usesNavigation);
   final hasComponents = File('$out/lib/src/${paths.components}').existsSync();
+  final splitComponentFiles = options.splitComponents
+      ? ([
+            for (final rel in emitted.sources.keys)
+              if (rel.startsWith('${paths.componentsDir}/') && rel != paths.componentsBarrel) 'lib/src/$rel',
+          ]..sort())
+      : const <String>[];
   final hasSharedStyles = File('$out/lib/src/${paths.sharedStyles}').existsSync();
   final runtimeFiles = <String>[
     for (final rel in [
@@ -359,6 +366,7 @@ Map<String, String> _fontAssetNames(Iterable<String> files) {
       'tokens': 'lib/src/${paths.tokens}',
       'sharedStyles': hasSharedStyles ? 'lib/src/${paths.sharedStyles}' : null,
       'components': hasComponents ? 'lib/src/${paths.components}' : null,
+      if (splitComponentFiles.isNotEmpty) 'componentFiles': splitComponentFiles,
       'runtime': runtimeFiles,
       'screens': [
         for (final e in emitted.emitters)
