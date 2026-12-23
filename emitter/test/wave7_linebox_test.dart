@@ -65,6 +65,15 @@ bool _boxed(String code, String text) {
   return RegExp(r'\bLineBox\((?:[^()]|\([^()]*\))*child: (?:const )?Text\(\s*$').hasMatch(code.substring(0, at));
 }
 
+/// Whether the `Text` of [text] is height-held by a `ConstrainedBox(minHeight: ...)`.
+bool _minHeightBoxed(String code, String text) {
+  final at = code.indexOf("'$text'");
+  expect(at, isNonNegative, reason: '$text is not in the output');
+  return RegExp(
+    r'\bConstrainedBox\(constraints:\s*(?:const )?BoxConstraints\(minHeight:\s*[0-9.]+\),\s*child:\s*(?:const )?Text\(\s*$',
+  ).hasMatch(code.substring(0, at));
+}
+
 const _row = {'display': 'flex', 'flex-direction': 'row', 'column-gap': '8px'};
 
 /// Two of [row], so that what their lines are rounded by adds up to 1px.
@@ -94,9 +103,10 @@ void main() {
   group('lines of one row', () {
     test('the first of two equal lines holds the row and the other is a Text', () {
       final code = _emit(_pairs());
+      expect(_count(code, 'LineBox'), 0);
       for (final n in const ['1', '2']) {
-        expect(_boxed(code, 'Latency $n'), isTrue);
-        expect(_boxed(code, '816ms $n'), isFalse);
+        expect(_minHeightBoxed(code, 'Latency $n'), isTrue);
+        expect(_minHeightBoxed(code, '816ms $n'), isFalse);
       }
       // Set at 16px, under the row's 16.5px; Skia would grow the row to 17px.
       expect(code, contains('height: 1.4546'));
@@ -149,9 +159,10 @@ void main() {
           ),
         ),
       );
+      expect(_count(code, 'LineBox'), 0);
       for (final n in const ['1', '2']) {
-        expect(_boxed(code, 'Limit $n'), isFalse);
-        expect(_boxed(code, 'Sixty$n'), isTrue);
+        expect(_minHeightBoxed(code, 'Limit $n'), isFalse);
+        expect(_minHeightBoxed(code, 'Sixty$n'), isTrue);
       }
     });
 
@@ -159,17 +170,22 @@ void main() {
       final code = _emit(
         _twice((n) => _el('row$n', _row, kids: [_text('a$n', 'One$n'), _text('b$n', 'Two$n'), _text('c$n', 'Six$n')])),
       );
-      expect(code, isNot(contains('height: 1.4546')));
-      expect(_count(code, 'LineBox'), greaterThanOrEqualTo(1));
+      expect(_count(code, 'LineBox'), 0);
+      for (final n in const ['1', '2']) {
+        for (final label in ['One$n', 'Two$n', 'Six$n']) {
+          expect(_minHeightBoxed(code, label), isTrue);
+        }
+      }
     });
 
-    test('a row that wraps keeps every LineBox', () {
+    test('a row that wraps keeps every minHeight box', () {
       final code = _emit(_pairs(style: {'flex-wrap': 'wrap'}));
-      expect(_boxed(code, '816ms 1'), isTrue);
-      expect(_boxed(code, '816ms 2'), isTrue);
+      expect(_count(code, 'LineBox'), 0);
+      expect(_minHeightBoxed(code, '816ms 1'), isTrue);
+      expect(_minHeightBoxed(code, '816ms 2'), isTrue);
     });
 
-    test('a row that is a column in one band keeps every LineBox', () {
+    test('a row that is a column in one band keeps every minHeight box', () {
       final code = _emit(
         _pairs(
           ranges: [
@@ -181,8 +197,9 @@ void main() {
           ],
         ),
       );
-      expect(_boxed(code, '816ms 1'), isTrue);
-      expect(_boxed(code, '816ms 2'), isTrue);
+      expect(_count(code, 'LineBox'), 0);
+      expect(_minHeightBoxed(code, '816ms 1'), isTrue);
+      expect(_minHeightBoxed(code, '816ms 2'), isTrue);
     });
 
     test('a line that may wrap in its row keeps its LineBox', () {
@@ -195,9 +212,10 @@ void main() {
   group('lines that move what is under them', () {
     test('stacked lines keep their height', () {
       final code = _emit([_text('a', 'First'), _text('b', 'Second'), _text('c', 'Third')]);
-      expect(_count(code, 'LineBox'), greaterThanOrEqualTo(1));
-      expect(code, contains('lineHeight: 16.5'));
-      expect(code, isNot(contains('height: 1.4546')));
+      expect(_count(code, 'LineBox'), 0);
+      expect(code, contains('ConstrainedBox('));
+      expect(code, contains('minHeight: 16.5'));
+      expect(code, contains('height: 1.4546'));
     });
 
     test('a paragraph of several lines keeps its height', () {

@@ -1010,7 +1010,10 @@ void main() {
         ),
       );
 
-      expect(_emitCode(allSized), contains('TableBox('));
+      final allSizedCode = _emitCode(allSized);
+      expect(allSizedCode, contains('Table('));
+      expect(allSizedCode, isNot(contains('TableBox(')));
+      expect(allSizedCode, contains('FlexColumnWidth(100)'));
     });
 
     test('table-layout: fixed with width: auto falls back to automatic layout and direct implicit tr runs resolve rowspan="0"', () {

@@ -873,9 +873,12 @@ extension _Sizing on Emitter {
     // the room it reports, and the table inside runs on (css_box's TableBox
     // takes a floor with no ceiling as the width it was given).
     final d = _display(n);
-    if ((d == 'table' || d == 'inline-table') && (parseLen(n['width'])?.share ?? 0) > 0 && !_plainTables.contains(n)) {
+    if ((d == 'table' || d == 'inline-table') &&
+        (parseLen(n['width'])?.share ?? 0) > 0 &&
+        (!_plainTables.contains(n) || _plainSpillTables.contains(n))) {
       _usesCssBox = true;
-      return Call('Spill', named: {'axis': const Lit('Axis.horizontal'), 'fill': const Lit('true'), 'child': box});
+      final inner = _plainSpillTables.contains(n) ? _stripOuterInfiniteWidth(box) : box;
+      return Call('Spill', named: {'axis': const Lit('Axis.horizontal'), 'fill': const Lit('true'), 'child': inner});
     }
     // A table of `auto` width in a block flow is as wide as its columns
     // need, up to the room (CSS 2.1 17.5.2: shrink-to-fit), not stretched
@@ -1076,6 +1079,44 @@ extension _Sizing on Emitter {
       return false;
     }
 
+    bool hasDefiniteNonAutoBasis(Node node) {
+      bool okBasis(String? rawBasis, String? rawMinW, String? rawMaxW) {
+        final b = parseLen(rawBasis);
+        if (b == null || b.keyword != null || b.viewport || b.dart != null) return false;
+        if (!(b.isZero || b.isPx || (b.share != null && b.px == 0))) return false;
+        final mn = parseLen(rawMinW);
+        if (mn != null && mn.keyword != null && mn.keyword != 'auto') return false;
+        final mx = parseLen(rawMaxW);
+        if (mx != null && mx.keyword != null && mx.keyword != 'none') return false;
+        return true;
+      }
+
+      if (!okBasis(node['flex-basis'], node['min-width'], node['max-width'])) return false;
+      bool scrolls(String? v) => v == 'hidden' || v == 'scroll' || v == 'auto' || v == 'overlay';
+      for (final r in node.ranges) {
+        if (r.style.containsKey('flex-basis') || r.style.containsKey('min-width') || r.style.containsKey('max-width')) {
+          if (!okBasis(
+            r.style['flex-basis'] ?? node['flex-basis'],
+            r.style['min-width'] ?? node['min-width'],
+            r.style['max-width'] ?? node['max-width'],
+          )) {
+            return false;
+          }
+        }
+        if (r.style.containsKey('min-width') ||
+            r.style.containsKey('overflow') ||
+            r.style.containsKey('overflow-x') ||
+            r.style.containsKey('overflow-y')) {
+          final rm = parseLen(r.style['min-width'] ?? node['min-width']);
+          final rScroll = scrolls(r.style['overflow-x'] ?? node['overflow-x']) ||
+              scrolls(r.style['overflow-y'] ?? node['overflow-y']) ||
+              scrolls(r.style['overflow'] ?? node['overflow']);
+          if (!((rm != null && rm.isZero) || rScroll)) return false;
+        }
+      }
+      return true;
+    }
+
     for (var c = n; ;) {
       if (_isAbs(c)) return false;
       final p = c.parent;
@@ -1085,6 +1126,24 @@ extension _Sizing on Emitter {
         continue;
       }
       final pd = _display(p);
+      // CSS Flexbox §4.5 / §9.2: a horizontal `flex` container (`RenderFlexLine`)
+      // never queries `c.getMinIntrinsicWidth` when `c` has `min-width: 0` (or
+      // clips overflow) AND a definite non-auto `flex-basis` across all bands.
+      // Skip `p` and continue upward so any enclosing intrinsic ancestor (e.g.
+      // `inline-block` or `table`) is still caught while normal block/viewport
+      // flows cut off cleanly.
+      if (!options.referenceOnly &&
+          includeRowFlex &&
+          pd == 'flex' &&
+          p.ranges.every((b) => (b.style['display'] ?? pd) == 'flex') &&
+          _leastZero(c, row: true) &&
+          hasDefiniteNonAutoBasis(c)) {
+        final pw = _bb(p, 'width', horizontal: true);
+        final hasRangeW = p.ranges.any((b) => b.style.containsKey('width'));
+        if (pw != null && pw.isPx && !hasRangeW) return false;
+        c = p;
+        continue;
+      }
       if (queriesMin(pd, p['grid-template-columns'], p['flex-direction'])) return true;
       for (final b in p.ranges) {
         if (queriesMin(

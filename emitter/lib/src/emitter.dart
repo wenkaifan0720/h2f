@@ -890,6 +890,7 @@ class Emitter {
         _pendingVariantTableBoxIds.clear();
         _forceTableBoxIds = {..._forceTableBoxIds, ...extra};
         _plainTables.clear();
+        _plainSpillTables.clear();
         _refs.clear();
         _refNode.clear();
         _emittedFlexLineIds.clear();
@@ -1218,8 +1219,15 @@ class Emitter {
               },
             );
     } else if (plainRoot) {
+      final rw = _bb(root, 'width', horizontal: true);
+      final fixedW = rw != null && rw.isPx;
       _usesCssBox = true;
-      rootScroll = Call(
+      _liftedRootFixed = [];
+      final body = _box(root, Ctx(Parent.column, tightW: !fixedW));
+      final lifted = _liftedRootFixed!;
+      _liftedRootFixed = null;
+      final under = [for (final l in lifted) if (l.under) l.box], over = [for (final l in lifted) if (!l.under) l.box];
+      final scroller = Call(
         'ScrollBox',
         named: {
           'vertical': const Lit('true'),
@@ -1227,14 +1235,26 @@ class Emitter {
             'OverflowBox',
             named: {
               'alignment': const Lit('Alignment.topLeft'),
+              if (fixedW) 'minWidth': const Lit('0'),
+              if (fixedW) 'maxWidth': const Lit('double.infinity'),
               'minHeight': const Lit('0'),
               'maxHeight': const Lit('double.infinity'),
               'fit': const Lit('.deferToChild'),
-              'child': _box(root, const Ctx(Parent.column, tightW: true)),
+              'child': body,
             },
           ),
         },
       );
+      rootScroll = (lifted.isEmpty && !anyFixed)
+          ? scroller
+          : Call(
+              'Stack',
+              named: {
+                'clipBehavior': const Lit('Clip.none'),
+                'fit': const Lit('StackFit.passthrough'),
+                'children': ListX([...under, scroller, ...over]),
+              },
+            );
     } else {
       _usesCssBox = true;
       rootScroll = Call(
@@ -1312,8 +1332,7 @@ class Emitter {
   /// window's scroller, not on a board of the window's own height.
   bool get _plainRoot {
     if (options.referenceOnly || _isFrameRoot) return false;
-    final sticky = _rootHoldsSticky;
-    return _plainDocRoot(page.root, allowFixed: !sticky) && !(sticky && _rootHoldsFixed);
+    return _plainDocRoot(page.root, allowFixed: true);
   }
 
   /// Whether document [root] (`<html>`) is an unconstrained auto-height block
@@ -5026,6 +5045,7 @@ class Emitter {
   /// `border-collapse: collapse` table has no spacing between its cells
   /// (CSS 2.1 §17.6.2) and must lay out as a table rather than stacked blocks.
   final Set<Node> _plainTables = {};
+  final Set<Node> _plainSpillTables = {};
   final Set<Node> _plainExpandedNodes = {};
   final Set<Node> _boundedFlexSlotNodes = {};
 
@@ -5061,6 +5081,7 @@ class Emitter {
   }
 
   X _table(Node n, {bool tightW = false}) {
+    _plainSpillTables.remove(n);
     final trackStatefulTable = n.id != null && _hasStatefulTableControl(n);
     if (!options.referenceOnly && (!trackStatefulTable || !_forceTableBoxIds.contains(n.id))) {
       if (_plainTable(n, tightW: tightW) case final plain?) {
@@ -5414,14 +5435,48 @@ class Emitter {
     ];
     final rows = <({Node tr, String? bg, List<Node> cells})>[];
     final above = <({Node node, bool abs})>[], below = <({Node node, bool abs})>[];
+    final colSpec = <int, Len>{};
+    var colCursor = 0;
     String? bgOf(Node m) {
       final bg = m['background-color'];
       if (bg == null || bg == 'transparent' || bg == 'rgba(0, 0, 0, 0)') return null;
       return bg;
     }
 
+    bool hasUnsupportedRowDecor(Node m) {
+      if ((m['background-image'] ?? 'none') != 'none') return true;
+      if ((m['box-shadow'] ?? 'none') != 'none') return true;
+      if ((m['transform'] ?? 'none') != 'none') return true;
+      if ((m['filter'] ?? 'none') != 'none') return true;
+      if ((m['clip-path'] ?? 'none') != 'none') return true;
+      if ((m['mix-blend-mode'] ?? 'normal') != 'normal') return true;
+      final op = _opacity(m['opacity']);
+      if ((op != null && op < 1.0) || _changes(m, 'opacity')) return true;
+      return false;
+    }
+
+    bool collectCol(Node colNode, int span) {
+      if (bgOf(colNode) != null || _drawsBorder(colNode.style) || hasUnsupportedRowDecor(colNode)) return false;
+      if ((_absAt[colNode] ?? const []).any((a) => !_placedByParent(a) && a['position'] != 'fixed')) return false;
+      final w = _bb(colNode, 'width', horizontal: true);
+      if (w != null && !w.isAuto) {
+        final okPx = w.isPx && w.px > 0;
+        final okShare = w.share != null && w.px == 0 && !w.viewport && w.share! > 0 && w.share! <= 1;
+        if (!okPx && !okShare) return false;
+        for (var i = 0; i < span; i++) {
+          colSpec[colCursor + i] = w;
+        }
+      }
+      colCursor += span;
+      return true;
+    }
+
     bool collectRow(Node tr, String? groupBg) {
-      if (_drawsBorder(tr.style)) return false;
+      // In `border-collapse: collapse`, `_resolveCollapsed` folds `tr`/`thead`/
+      // `tbody`/`tfoot` borders into `_cellBox(td)` exactly as `_tableBox` does.
+      // In `border-collapse: separate`, CSS 2.1 §17.6.1 ignores row/group borders.
+      if (options.referenceOnly && _drawsBorder(tr.style)) return false;
+      if (hasUnsupportedRowDecor(tr)) return false;
       if ((_absAt[tr] ?? const []).any((a) => !_placedByParent(a) && a['position'] != 'fixed')) return false;
       final h = _bb(tr, 'height', horizontal: false);
       if (h != null && !h.isAuto) return false;
@@ -5459,8 +5514,30 @@ class Emitter {
           if (!collectRow(g, null)) return null;
         case 'table-caption':
           ((g['caption-side'] ?? 'top') == 'bottom' ? below : above).add((node: g, abs: false));
+        case 'table-column-group':
+          if (options.referenceOnly) return null;
+          if (bgOf(g) != null || _drawsBorder(g.style) || hasUnsupportedRowDecor(g)) return null;
+          if ((_absAt[g] ?? const []).any((a) => !_placedByParent(a) && a['position'] != 'fixed')) return null;
+          final colsInGroup = [
+            for (final c in g.kids)
+              if (c is Node && _display(c) == 'table-column') c,
+          ];
+          if (colsInGroup.isEmpty) {
+            final span = math.max(1, int.tryParse(g.attrs['span'] ?? '') ?? 1);
+            if (!collectCol(g, span)) return null;
+          } else {
+            for (final col in colsInGroup) {
+              final span = math.max(1, int.tryParse(col.attrs['span'] ?? '') ?? 1);
+              if (!collectCol(col, span)) return null;
+            }
+          }
+        case 'table-column':
+          if (options.referenceOnly) return null;
+          final span = math.max(1, int.tryParse(g.attrs['span'] ?? '') ?? 1);
+          if (!collectCol(g, span)) return null;
         case 'table-header-group' || 'table-row-group' || 'table-footer-group':
-          if (_drawsBorder(g.style)) return null;
+          if (options.referenceOnly && _drawsBorder(g.style)) return null;
+          if (hasUnsupportedRowDecor(g)) return null;
           if ((_absAt[g] ?? const []).any((a) => !_placedByParent(a) && a['position'] != 'fixed')) return null;
           final gBg = bgOf(g);
           for (final tr in g.kids) {
@@ -5484,37 +5561,86 @@ class Emitter {
     final scanRows = effectiveFixed ? [rows.first] : rows;
     var hasFixedCol = false;
     var hasFracCol = false;
-    final colWidths = <int, X>{};
+    final fixedPxCols = <int, double>{};
+    final fracShareCols = <int, double>{};
     for (var c = 0; c < cols; c++) {
-      X? cw;
+      if (colSpec[c] case final cw?) {
+        if (cw.isPx && cw.px > 0) {
+          fixedPxCols[c] = cw.px;
+          hasFixedCol = true;
+          continue;
+        }
+        if (cw.share != null && cw.px == 0 && !cw.viewport && cw.share! > 0 && cw.share! <= 1) {
+          fracShareCols[c] = cw.share!;
+          hasFracCol = true;
+          continue;
+        }
+      }
       for (final r in scanRows) {
         final td = r.cells[c];
         final w = _bb(td, 'width', horizontal: true);
         if (w != null && w.isPx && w.px > 0) {
           final totalW = w.px + (_borderBox(td) ? 0 : (_padding(td) + _border(td)).h);
-          cw = Call('FixedColumnWidth', pos: [nx(totalW)]);
+          fixedPxCols[c] = totalW;
           hasFixedCol = true;
           break;
         }
-        if (w != null && w.share != null && w.px == 0 && w.share! > 0 && w.share! <= 1) {
-          cw = Call('FractionColumnWidth', pos: [nx(w.share!)]);
+        if (w != null && w.share != null && w.px == 0 && !w.viewport && w.share! > 0 && w.share! <= 1) {
+          fracShareCols[c] = w.share!;
           hasFracCol = true;
           break;
         }
+        if (w != null && !w.isAuto && w.keyword == null) return null;
       }
-      if (cw != null) colWidths[c] = cw;
     }
-    // CSS 2.1 §17.5.2.1: in fixed table layout, mixed fixed + percentage
-    // columns or all-sized columns scale proportionally to fill/fit the table
-    // width in ways Flutter's `Table` does not replicate — keep `TableBox`.
-    if (effectiveFixed && ((hasFixedCol && hasFracCol) || (cols >= 1 && colWidths.length == cols))) {
-      return null;
+    final sizedColCount = fixedPxCols.length + fracShareCols.length;
+    // CSS 2.1 §17.5.2.1: mixed fixed + percentage columns scale percentages
+    // into remaining space after fixed columns — keep on `TableBox`.
+    if (effectiveFixed && hasFixedCol && hasFracCol) return null;
+    final colWidths = <int, X>{};
+    double? minTableContentW;
+    var allFixedFlexCols = false;
+    if (effectiveFixed && cols >= 1 && sizedColCount == cols) {
+      if (options.referenceOnly) return null;
+      if (hasFracCol && !hasFixedCol) {
+        final sumShare = fracShareCols.values.fold<double>(0.0, (a, b) => a + b);
+        if ((sumShare - 1.0).abs() > 0.02) return null;
+        for (var c = 0; c < cols; c++) {
+          final s = fracShareCols[c]!;
+          // Under `fillsWidth` (including `Spill(fill: true)` with `min-width`),
+          // `FlexColumnWidth(s)` distributes width proportionally for both
+          // finite and infinite `maxWidth`, whereas `FractionColumnWidth` returns
+          // 0 when `maxWidth` is infinite.
+          colWidths[c] = Call(fillsWidth ? 'FlexColumnWidth' : 'FractionColumnWidth', pos: [nx(s)]);
+        }
+      } else if (hasFixedCol && !hasFracCol) {
+        final sumPx = fixedPxCols.values.fold<double>(0.0, (a, b) => a + b);
+        if (sumPx <= 0) return null;
+        if (!fillsWidth && tableW.isPx && tableW.px < sumPx - 0.5) return null;
+        for (var c = 0; c < cols; c++) {
+          colWidths[c] = Call('FlexColumnWidth', pos: [nx(fixedPxCols[c]!)]);
+        }
+        allFixedFlexCols = true;
+        if (fillsWidth) minTableContentW = sumPx;
+      } else {
+        return null;
+      }
+    } else {
+      if (effectiveFixed && hasFracCol && fracShareCols.values.fold<double>(0.0, (a, b) => a + b) > 1.0 + 1e-4) {
+        return null;
+      }
+      for (final e in fixedPxCols.entries) {
+        colWidths[e.key] = Call('FixedColumnWidth', pos: [nx(e.value)]);
+      }
+      for (final e in fracShareCols.entries) {
+        colWidths[e.key] = Call('FractionColumnWidth', pos: [nx(e.value)]);
+      }
     }
-    // CSS Tables 3 §8.2: Flutter's `Table` with `IntrinsicColumnWidth(flex: 1)`
-    // distributes width equally (`tableWidth / N`) instead of proportionally to
+    // CSS Tables 3 §8.2: Flutter's `Table` with `IntrinsicColumnWidth` does not
+    // distribute a definite table width across unsized columns proportionally to
     // each column's intrinsic max-content width. Keep `TableBox` for multi-column
-    // `table-layout: auto` tables filling a definite width with unsized columns.
-    if (!effectiveFixed && fillsWidth && cols >= 2 && colWidths.length < cols) {
+    // `table-layout: auto` tables with a definite width and unsized columns.
+    if (!effectiveFixed && (fillsWidth || hasDefiniteW) && cols >= 2 && colWidths.length < cols) {
       return null;
     }
     final X? defaultColW = effectiveFixed
@@ -5526,7 +5652,7 @@ class Emitter {
     final tableRows = <X>[];
     for (final r in rows) {
       final rowCells = <X>[
-        for (final td in r.cells) _cellBox(td),
+        for (final td in r.cells) _cellBox(td, stripFixedW: allFixedFlexCols),
       ];
       tableRows.add(
         Call(
@@ -5542,7 +5668,7 @@ class Emitter {
     final X? colWidthsExpr = colWidths.isEmpty
         ? null
         : Lit('const {${[for (final e in colWidths.entries) '${e.key}: ${e.value.render(true)}'].join(', ')}}');
-    final table = Call(
+    X table = Call(
       'Table',
       named: {
         'columnWidths': colWidthsExpr,
@@ -5552,6 +5678,33 @@ class Emitter {
       },
       ctorConst: false,
     );
+    // Match `RenderTableBox implements HoldsSticky`: wrap a stock `Table` with
+    // sticky cells in a single `StickyBlock` so `Sticky` cells stay bounded to
+    // the table box without falling back to 100+ `TableSlot`/`TableShift` nodes.
+    final hasStickyCell = !options.referenceOnly && rows.any((r) => r.cells.any((td) => _sticks(td) && !_hidden(td)));
+    if (hasStickyCell) {
+      _usesCssBox = true;
+      table = Call('StickyBlock', named: {'child': table});
+    }
+    final cssMinW = _bb(n, 'min-width', horizontal: true);
+    final cssMinInnerPx =
+        cssMinW != null && cssMinW.isPx ? math.max(0.0, cssMinW.px - (_padding(n) + _border(n)).h) : 0.0;
+    if (minTableContentW != null && minTableContentW > cssMinInnerPx + 0.5) {
+      table = Call(
+        'ConstrainedBox',
+        named: {
+          'constraints': Call('BoxConstraints', named: {'minWidth': nx(minTableContentW)}),
+          'child': table,
+        },
+      );
+    }
+    final fixedColFloor = allFixedFlexCols
+        ? (minTableContentW ?? 0.0)
+        : fixedPxCols.values.fold<double>(0.0, (a, b) => a + b);
+    final outerFloorW = math.max(fixedColFloor, cssMinW != null && cssMinW.isPx ? cssMinW.px : 0.0);
+    if (!options.referenceOnly && fillsWidth && outerFloorW > 0) {
+      _plainSpillTables.add(n);
+    }
     if (above.isEmpty && below.isEmpty) return table;
     X buildCap(({Node node, bool abs}) cap) {
       if (!cap.abs) {
@@ -5601,8 +5754,28 @@ class Emitter {
 
   /// The box of [td], a cell of a stock `Table`. Its height is the least its
   /// row may be, which its content deepens (CSS 2.1 17.5.3).
-  X _cellBox(Node td) {
-    final box = _box(td, const Ctx(Parent.column, tightW: true));
+  X _cellBox(Node td, {bool stripFixedW = false}) {
+    var box = _box(td, const Ctx(Parent.column, tightW: true));
+    if (stripFixedW && !options.referenceOnly) {
+      X withoutOuterWidth(X x) {
+        if (x is Ref) return _withBody(x, withoutOuterWidth(x.body));
+        if (x is Call && x.name == 'Sticky' && x.named['child'] != null) {
+          return Call('Sticky', pos: x.pos, named: {...x.named, 'child': withoutOuterWidth(x.named['child']!)}, ctorConst: x.ctorConst)..why = x.why;
+        }
+        if (x is Call && x.name == 'SizedBox' && x.named['width'] != null && x.named['child'] != null) {
+          final rest = {...x.named}..remove('width');
+          if (rest.length == 1 && rest.containsKey('child')) return rest['child']!;
+          return Call('SizedBox', named: rest, ctorConst: x.ctorConst)..why = x.why;
+        }
+        if (x is Call && x.name == 'Container' && x.named['width'] != null && x.named['constraints'] == null) {
+          final rest = {...x.named}..remove('width');
+          return Call('Container', named: rest, ctorConst: x.ctorConst)..why = x.why;
+        }
+        return x;
+      }
+
+      box = withoutOuterWidth(box);
+    }
     final high = _bb(td, 'height', horizontal: false);
     if (options.referenceOnly || high == null || !high.isPx) return box;
     X deepened(X x) {
@@ -6625,11 +6798,14 @@ class Emitter {
     if (!area && !options.referenceOnly) {
       final ch = _bb(n, 'height', horizontal: false);
       final ctlLh = _lineHeightPx(t);
-      final alreadyLineBox = (text is Call && text.name == 'LineBox') ||
-          (text is Call &&
-              text.name == 'IntrinsicWidth' &&
-              text.named['child'] is Call &&
-              (text.named['child'] as Call).name == 'LineBox');
+      bool isSizedLine(X x) =>
+          x is Call &&
+          (x.name == 'LineBox' ||
+              x.name == 'ConstrainedBox' ||
+              ((x.name == 'IntrinsicWidth' || x.name == 'Transform.translate') &&
+                  x.named['child'] != null &&
+                  isSizedLine(x.named['child']!)));
+      final alreadyLineBox = isSizedLine(text);
       if (!alreadyLineBox && (ch == null || ch.isAuto) && (ctlLh - ctlLh.roundToDouble()).abs() >= 0.15) {
         final (a, d, _, _) = _fontBox(t);
         final half = ((ctlLh - a - d) / 2).floorToDouble();
