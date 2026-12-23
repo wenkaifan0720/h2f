@@ -1185,6 +1185,8 @@ extension _WidgetExtract on Emitter {
             final trial = Map<Ref, X>.identity(), memo = <(X, String), String>{};
             var cost = 0;
             var emittedCond = false;
+            final onProps = _refNode[on.first]?.component?.props;
+            final offProps = _refNode[off.first]?.component?.props;
             final whole = _unite(
               on.first.body,
               off.first.body,
@@ -1198,6 +1200,8 @@ extension _WidgetExtract on Emitter {
               {},
               allowCondListAlign: canCond,
               onCondEmitted: () => emittedCond = true,
+              ownProps: onProps,
+              otherProps: offProps,
             );
             if (whole is Sel || cost * 2 > sizeA + sizeB) continue;
             final onBodies = Map<Ref, X>.identity();
@@ -1218,6 +1222,8 @@ extension _WidgetExtract on Emitter {
                 {},
                 allowCondListAlign: canCond,
                 onCondEmitted: () => emittedCond = true,
+                ownProps: _refNode[r]?.component?.props,
+                otherProps: offProps,
               );
               if (local.keys.any(onBodies.containsKey)) {
                 overlap = true;
@@ -1243,6 +1249,8 @@ extension _WidgetExtract on Emitter {
                 {},
                 allowCondListAlign: canCond,
                 onCondEmitted: () => emittedCond = true,
+                ownProps: _refNode[r]?.component?.props,
+                otherProps: onProps,
               );
               if (local.keys.any(offBodies.containsKey) || local.keys.any(onBodies.containsKey)) {
                 overlap = true;
@@ -1366,6 +1374,8 @@ extension _WidgetExtract on Emitter {
     Map<String, String> renames, {
     bool allowCondListAlign = false,
     void Function()? onCondEmitted,
+    Map<String, Object?>? ownProps,
+    Map<String, Object?>? otherProps,
   }) {
     if (identical(own, other)) return own;
     if (_shapeOf(own, ctx, memo) == _shapeOf(other, ctx, memo)) {
@@ -1395,6 +1405,8 @@ extension _WidgetExtract on Emitter {
       renames,
       allowCondListAlign: allowCondListAlign,
       onCondEmitted: onCondEmitted,
+      ownProps: ownProps,
+      otherProps: otherProps,
     );
     switch ((own, other)) {
       case (Ref a, Ref b) when a.id.isNotEmpty && b.id.isNotEmpty:
@@ -1436,38 +1448,100 @@ extension _WidgetExtract on Emitter {
         final ownLonger = a.items.length > b.items.length;
         final longer = ownLonger ? a.items : b.items;
         final shorter = ownLonger ? b.items : a.items;
-        final diff = longer.length - shorter.length;
-        var prefix = 0;
-        while (prefix < shorter.length &&
-            _shapeOf(longer[prefix], ctx, memo) == _shapeOf(shorter[prefix], ctx, memo)) {
-          prefix++;
+        final longerProps = ownLonger ? ownProps : otherProps;
+        final shorterProps = ownLonger ? otherProps : ownProps;
+        final itemLeaves = Map<X, List<_Leaf>>.identity();
+        List<_Leaf> leavesFor(X item) => itemLeaves.putIfAbsent(item, () {
+          final prevSlots = _slots, prevRenames = _renames;
+          _slots = {};
+          _renames = null;
+          final out = <_Leaf>[];
+          _walk(item, StringBuffer(), out, ctx);
+          _slots = prevSlots;
+          _renames = prevRenames;
+          return out;
+        });
+        int scorePair(X longItem, X shortItem) {
+          var score = 0;
+          if (_wholeTreeKey(longItem) == _wholeTreeKey(shortItem)) score += 1000;
+          final ll = leavesFor(longItem);
+          final sl = leavesFor(shortItem);
+          const styleTypes = {'TextStyle', 'Color', 'BoxDecoration', 'Decoration', 'EdgeInsets', 'IconData', 'double', 'int'};
+          final sharedPropKeys = (longerProps != null && shorterProps != null)
+              ? [for (final k in longerProps.keys) if (k != attr && shorterProps.containsKey(k)) k]
+              : const <String>[];
+          for (var k = 0; k < ll.length && k < sl.length; k++) {
+            final lLeaf = ll[k], sLeaf = sl[k];
+            if (lLeaf.key == sLeaf.key) {
+              score += styleTypes.contains(lLeaf.type) ? 120 : 80;
+            }
+            if (sharedPropKeys.isNotEmpty && lLeaf.type == sLeaf.type) {
+              final lv = _leafScalarValue(lLeaf.x, lLeaf.type);
+              final sv = _leafScalarValue(sLeaf.x, sLeaf.type);
+              if (lv != null && sv != null) {
+                var matchedProp = false;
+                for (final pk in sharedPropKeys) {
+                  if (_propMatchesLeafScalar(longerProps![pk], lv, lLeaf.type, lLeaf.role) &&
+                      _propMatchesLeafScalar(shorterProps![pk], sv, sLeaf.type, sLeaf.role)) {
+                    score += 500;
+                    matchedProp = true;
+                    break;
+                  }
+                }
+                if (!matchedProp && lLeaf.type == 'String') {
+                  for (final pk in sharedPropKeys) {
+                    if (_propAffixMatchesStringSeries([longerProps![pk], shorterProps![pk]], [lv as String?, sv as String?])) {
+                      score += 450;
+                      break;
+                    }
+                  }
+                }
+              }
+            }
+          }
+          final lRef = longItem is Named ? longItem.inner : longItem;
+          final sRef = shortItem is Named ? shortItem.inner : shortItem;
+          if (lRef is Ref && sRef is Ref) {
+            final ln = _refNode[lRef], sn = _refNode[sRef];
+            if (ln != null && sn != null) {
+              final ls = ln.component?.slot?.trim();
+              final ss = sn.component?.slot?.trim();
+              if (ls != null && ls.isNotEmpty && ls == ss) score += 400;
+              final lc = ln.attrs['class']?.trim();
+              final sc = sn.attrs['class']?.trim();
+              if (lc != null && lc.isNotEmpty && lc == sc) score += 40;
+              if (ln.name != null && ln.name!.isNotEmpty && ln.name == sn.name) score += 20;
+              if (ln.tag == sn.tag) score += 10;
+            }
+          }
+          return score;
         }
-        var suffix = 0;
-        while (suffix < shorter.length - prefix &&
-            _shapeOf(longer[longer.length - 1 - suffix], ctx, memo) ==
-                _shapeOf(shorter[shorter.length - 1 - suffix], ctx, memo)) {
-          suffix++;
-        }
-        if (prefix + suffix == shorter.length &&
-            diff <= 3 &&
-            !longer.sublist(prefix, prefix + diff).any((x) => x is Cond || _hasAnyInteractiveState(x))) {
+
+        final mapping = _alignUnequalList(
+          longerLen: longer.length,
+          shorterLen: shorter.length,
+          canMatch: (i, j) => _shapeOf(longer[i], ctx, memo) == _shapeOf(shorter[j], ctx, memo),
+          canSkip: (i) => longer[i] is! Cond && !_hasAnyInteractiveState(longer[i]),
+          pairScore: (i, j) => scorePair(longer[i], shorter[j]),
+        );
+        if (mapping != null) {
           final condTest = (ownLonger == ownOn) ? attr : '!$attr';
           final merged = <X>[];
-          for (var i = 0; i < prefix; i++) {
-            merged.add(go(a.items[i], b.items[i], ctx));
-          }
-          for (var i = 0; i < diff; i++) {
-            final extra = longer[prefix + i];
-            spent(_expanded(extra, sizes));
-            merged.add(Cond(condTest, extra));
-          }
-          for (var i = 0; i < suffix; i++) {
-            final ai = a.items.length - suffix + i;
-            final bi = b.items.length - suffix + i;
-            merged.add(go(a.items[ai], b.items[bi], ctx));
+          var j = 0;
+          for (var i = 0; i < longer.length; i++) {
+            if (j < mapping.length && mapping[j] == i) {
+              final aItem = ownLonger ? longer[i] : shorter[j];
+              final bItem = ownLonger ? shorter[j] : longer[i];
+              merged.add(go(aItem, bItem, ctx));
+              j++;
+            } else {
+              final extra = longer[i];
+              spent(_expanded(extra, sizes));
+              merged.add(Cond(condTest, extra));
+            }
           }
           onCondEmitted?.call();
-          return ListX(merged);
+          return a.rebuild(merged);
         }
         return apart();
       case (Fn a, Fn b) when a.params == b.params:
@@ -3798,6 +3872,91 @@ extension _WidgetExtract on Emitter {
 
     walk(root, boundNames);
     return unbound;
+  }
+
+  /// Weighted order-preserving DP alignment between two unequal-length `ListX`
+  /// child lists (`longerLen > shorterLen`). Returns `mapping[j] = i` mapping
+  /// every item `j` of the shorter list to a strictly increasing index `i` of
+  /// the longer list maximizing `pairScore(i, j)` subject to `canMatch(i, j)`
+  /// and `canSkip(i)` for every skipped extra item, preferring fewer contiguous
+  /// skip gaps (and trailing skips on exact ties). Returns `null` when no valid
+  /// alignment exists within [maxDiff].
+  static List<int>? _alignUnequalList({
+    required int longerLen,
+    required int shorterLen,
+    required bool Function(int i, int j) canMatch,
+    required bool Function(int i) canSkip,
+    required int Function(int i, int j) pairScore,
+    int maxDiff = 3,
+  }) {
+    final diff = longerLen - shorterLen;
+    if (diff <= 0 || diff > maxDiff || longerLen > 48) return null;
+    if (shorterLen == 0) {
+      for (var i = 0; i < longerLen; i++) {
+        if (!canSkip(i)) return null;
+      }
+      return const [];
+    }
+    const negInf = -1000000000;
+    const strideK = 2;
+    final strideJ = (diff + 1) * strideK;
+    final totalStates = (shorterLen + 1) * strideJ;
+    final dp = List<int>.filled(totalStates, negInf);
+    final backChoice = List<int>.filled(totalStates, -1);
+
+    int stateIdx(int j, int k, int ps) => j * strideJ + k * strideK + ps;
+    dp[stateIdx(0, 0, 0)] = 0;
+
+    for (var j = 0; j <= shorterLen; j++) {
+      for (var k = 0; k <= diff; k++) {
+        final i = j + k;
+        if (i >= longerLen) continue;
+        for (var ps = 0; ps < 2; ps++) {
+          final cur = dp[stateIdx(j, k, ps)];
+          if (cur <= negInf ~/ 2) continue;
+          if (j < shorterLen && canMatch(i, j)) {
+            final nextScore = cur + pairScore(i, j);
+            final dst = stateIdx(j + 1, k, 0);
+            if (nextScore > dp[dst]) {
+              dp[dst] = nextScore;
+              backChoice[dst] = ps;
+            }
+          }
+          if (k < diff && canSkip(i)) {
+            final gapPenalty = ps == 1 ? 0 : -4;
+            final nextScore = cur + gapPenalty;
+            final dst = stateIdx(j, k + 1, 1);
+            if (nextScore > dp[dst]) {
+              dp[dst] = nextScore;
+              backChoice[dst] = 2 | ps;
+            }
+          }
+        }
+      }
+    }
+
+    final s0 = dp[stateIdx(shorterLen, diff, 0)];
+    final s1 = dp[stateIdx(shorterLen, diff, 1)];
+    var ps = s1 >= s0 ? 1 : 0;
+    if (dp[stateIdx(shorterLen, diff, ps)] <= negInf ~/ 2) return null;
+
+    final mapping = List<int>.filled(shorterLen, -1);
+    var j = shorterLen;
+    var k = diff;
+    while (j > 0 || k > 0) {
+      final code = backChoice[stateIdx(j, k, ps)];
+      if (code < 0) return null;
+      final action = code >> 1;
+      final prevPs = code & 1;
+      if (action == 0) {
+        j--;
+        mapping[j] = j + k;
+      } else {
+        k--;
+      }
+      ps = prevPs;
+    }
+    return mapping;
   }
 
   static bool _bodyUsesCondFlag(X root, String flag) {

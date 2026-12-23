@@ -2479,14 +2479,16 @@ class CrossScreenFactorer {
 
     final importedOffBody = importOffSvgs(repOff.body);
     final shapeCache = <(X, String), String>{};
+    final leavesCache = <(X, String), List<_CrossLeaf>>{};
     String crossShapeOf(Emitter em, X x, String ctx, Map<String, String> svgM, Set<String> cbs) {
       return shapeCache[(x, ctx)] ??= () {
         final sb = StringBuffer();
+        final leaves = <_CrossLeaf>[];
         final ok = _crossWalk(
           em,
           x,
           sb,
-          <_CrossLeaf>[],
+          leaves,
           ctx,
           svgMap: svgM,
           enclosingDef: null,
@@ -2495,8 +2497,84 @@ class CrossScreenFactorer {
           paletteKeys: <String>[],
           allowedCallbacks: cbs,
         );
+        if (ok) leavesCache[(x, ctx)] = leaves;
         return ok ? sb.toString() : '#ERR#${identityHashCode(x)}';
       }();
+    }
+
+    Map<String, Object?> commonPropsOf(List<Node> nodes) {
+      if (nodes.isEmpty) return const {};
+      final out = <String, Object?>{};
+      for (final pk in propKeys) {
+        if (pk == flagName) continue;
+        final vals = {for (final n in nodes) n.component?.props[pk]};
+        if (vals.length == 1 && vals.single != null) out[pk] = vals.single;
+      }
+      return out;
+    }
+
+    final onRepProps = commonPropsOf(repOn.sourceNodes);
+    final offRepProps = commonPropsOf(repOff.sourceNodes);
+    final sharedPropKeys = [for (final pk in propKeys) if (onRepProps.containsKey(pk) && offRepProps.containsKey(pk)) pk];
+    const alignStyleTypes = {'TextStyle', 'Color', 'BoxDecoration', 'Decoration', 'EdgeInsets', 'IconData', 'double', 'int'};
+
+    int scoreCrossListPair(X onItem, X offItem, String ctx) {
+      var score = 0;
+      if (_crossOracleKey(ownerEmitter, onItem, svgMap: ownerSvgMap, inSharedContext: false) ==
+          _crossOracleKey(repOff.emitter, offItem, svgMap: ownerSvgMap, inSharedContext: false)) {
+        score += 1000;
+      }
+      final onLeaves = leavesCache[(onItem, ctx)] ?? const <_CrossLeaf>[];
+      final offLeaves = leavesCache[(offItem, ctx)] ?? const <_CrossLeaf>[];
+      for (var k = 0; k < onLeaves.length && k < offLeaves.length; k++) {
+        final ol = onLeaves[k], fl = offLeaves[k];
+        if (_crossOracleKey(ownerEmitter, ol.x, svgMap: ownerSvgMap, inSharedContext: false) ==
+            _crossOracleKey(repOff.emitter, fl.x, svgMap: ownerSvgMap, inSharedContext: false)) {
+          score += alignStyleTypes.contains(ol.type) ? 120 : 80;
+        }
+        if (sharedPropKeys.isNotEmpty && ol.type == fl.type) {
+          final ov = _WidgetExtract._leafScalarValue(ol.x, ol.type);
+          final fv = _WidgetExtract._leafScalarValue(fl.x, fl.type);
+          if (ov != null && fv != null) {
+            var matchedProp = false;
+            for (final pk in sharedPropKeys) {
+              if (_WidgetExtract._propMatchesLeafScalar(onRepProps[pk], ov, ol.type, ol.role) &&
+                  _WidgetExtract._propMatchesLeafScalar(offRepProps[pk], fv, fl.type, fl.role)) {
+                score += 500;
+                matchedProp = true;
+                break;
+              }
+            }
+            if (!matchedProp && ol.type == 'String') {
+              for (final pk in sharedPropKeys) {
+                if (_WidgetExtract._propAffixMatchesStringSeries([onRepProps[pk], offRepProps[pk]], [ov as String?, fv as String?])) {
+                  score += 450;
+                  break;
+                }
+              }
+            }
+          }
+        }
+      }
+      final onUnwrapped = onItem is Named ? onItem.inner : onItem;
+      final offUnwrapped = offItem is Named ? offItem.inner : offItem;
+      if (onUnwrapped is Ref && offUnwrapped is Ref) {
+        final onNode = ownerEmitter._refNode[onUnwrapped];
+        final offNode = repOff.emitter._refNode[offUnwrapped];
+        if (onNode != null && offNode != null) {
+          final os = onNode.component?.slot?.trim();
+          final fs = offNode.component?.slot?.trim();
+          if (os != null && os.isNotEmpty && os == fs) score += 400;
+          final oc = onNode.attrs['class']?.trim();
+          final fc = offNode.attrs['class']?.trim();
+          if (oc != null && oc.isNotEmpty && oc == fc) score += 40;
+          if (onNode.name != null && onNode.name!.isNotEmpty && onNode.name == offNode.name) score += 20;
+          if (onNode.tag == offNode.tag) score += 10;
+        } else if (onUnwrapped.name != null && onUnwrapped.name!.isNotEmpty && onUnwrapped.name == offUnwrapped.name) {
+          score += 20;
+        }
+      }
+      return score;
     }
 
     var diffCost = 0;
@@ -2561,40 +2639,38 @@ class CrossScreenFactorer {
           final onLonger = la.items.length > lb.items.length;
           final longer = onLonger ? la.items : lb.items;
           final shorter = onLonger ? lb.items : la.items;
-          final diff = longer.length - shorter.length;
-          var prefix = 0;
-          while (prefix < shorter.length &&
-              crossShapeOf(ownerEmitter, longer[prefix], ctx, ownerSvgMap, repOn.declaredCallbacks) ==
-                  crossShapeOf(repOff.emitter, shorter[prefix], ctx, ownerSvgMap, repOff.declaredCallbacks)) {
-            prefix++;
-          }
-          var suffix = 0;
-          while (suffix < shorter.length - prefix &&
-              crossShapeOf(ownerEmitter, longer[longer.length - 1 - suffix], ctx, ownerSvgMap, repOn.declaredCallbacks) ==
-                  crossShapeOf(
-                    repOff.emitter,
-                    shorter[shorter.length - 1 - suffix],
-                    ctx,
-                    ownerSvgMap,
-                    repOff.declaredCallbacks,
-                  )) {
-            suffix++;
-          }
-          if (prefix + suffix == shorter.length && diff <= 3) {
+          final mapping = _WidgetExtract._alignUnequalList(
+            longerLen: longer.length,
+            shorterLen: shorter.length,
+            canMatch: (i, j) {
+              final onItem = onLonger ? longer[i] : shorter[j];
+              final offItem = onLonger ? shorter[j] : longer[i];
+              final sOn = crossShapeOf(ownerEmitter, onItem, ctx, ownerSvgMap, repOn.declaredCallbacks);
+              final sOff = crossShapeOf(repOff.emitter, offItem, ctx, ownerSvgMap, repOff.declaredCallbacks);
+              return !sOn.startsWith('#ERR#') && sOn == sOff;
+            },
+            canSkip: (i) => longer[i] is! Cond,
+            pairScore: (i, j) {
+              final onItem = onLonger ? longer[i] : shorter[j];
+              final offItem = onLonger ? shorter[j] : longer[i];
+              return scoreCrossListPair(onItem, offItem, ctx);
+            },
+          );
+          if (mapping != null) {
             final condTest = onLonger ? flagName! : '!$flagName';
             final merged = <X>[];
-            for (var i = 0; i < prefix; i++) {
-              merged.add(unite(la.items[i], lb.items[i], ctx));
-            }
-            for (var i = 0; i < diff; i++) {
-              final extra = longer[prefix + i];
-              diffCost += ownerEmitter._expanded(extra, expandedMemo);
-              merged.add(Cond(condTest, extra));
-            }
-            for (var i = 0; i < suffix; i++) {
-              final ai = la.items.length - suffix + i;
-              final bi = lb.items.length - suffix + i;
-              merged.add(unite(la.items[ai], lb.items[bi], ctx));
+            var j = 0;
+            for (var i = 0; i < longer.length; i++) {
+              if (j < mapping.length && mapping[j] == i) {
+                final onItem = onLonger ? longer[i] : shorter[j];
+                final offItem = onLonger ? shorter[j] : longer[i];
+                merged.add(unite(onItem, offItem, ctx));
+                j++;
+              } else {
+                final extra = longer[i];
+                diffCost += (onLonger ? ownerEmitter : repOff.emitter)._expanded(extra, expandedMemo);
+                merged.add(Cond(condTest, extra));
+              }
             }
             usedCondFlag = true;
             return la.rebuild(merged);
