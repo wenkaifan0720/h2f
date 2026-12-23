@@ -101,6 +101,63 @@ class _SimpleTiming {
   int get hashCode => Object.hash(ms, curve);
 }
 
+/// What one stateful lowering may still spend (invariant I5): so many node
+/// rewrites and fixpoint rounds ([Options.rewriteFuel]), nested so deep. A
+/// lowering writes its result aside and commits it whole, so one that runs out,
+/// its rewrite meeting its own output again or its fixpoint gaining nothing, is
+/// dropped and the `StateOwner` it was about stays.
+class _RewriteFuel {
+  _RewriteFuel(this._left);
+
+  /// How deep a rewrite may nest: past any page's tree (the deepest seen is
+  /// 72 levels), and well inside the stack.
+  static const maxDepth = 500;
+
+  int _left;
+  int _depth = 0;
+
+  /// Whether it ran out: what was written since is no result.
+  bool get spent => _spent;
+  bool _spent = false;
+
+  /// What [rewrite] makes of the node [x], one level further in; [x] as it is
+  /// once this is spent.
+  X step(X x, X Function() rewrite) {
+    if (!round() || _depth >= maxDepth) {
+      _spent = true;
+      return x;
+    }
+    _depth++;
+    try {
+      return rewrite();
+    } finally {
+      _depth--;
+    }
+  }
+
+  /// Takes one step, false once there is none left.
+  bool round() {
+    if (_left <= 0) _spent = true;
+    if (!_spent) _left--;
+    return !_spent;
+  }
+
+  /// Whether every tree of [roots] ends within [maxDepth] levels, a cycle being
+  /// a tree that does not: by the level, so without recursion of its own.
+  static bool reaches(Iterable<X> roots) {
+    var level = Set<X>.identity()..addAll(roots);
+    for (var depth = 0; level.isNotEmpty; depth++) {
+      if (depth > maxDepth) return false;
+      final next = Set<X>.identity();
+      for (final x in level) {
+        x.visitChildren(next.add);
+      }
+      level = next;
+    }
+    return true;
+  }
+}
+
 /// Lowers self-contained anonymous local [StateOwner]s inside extracted private
 /// widgets into idiomatic Flutter [StatefulWidget]s using `setState`, standard
 /// `MouseRegion`/`Listener`/`Focus`, and Flutter implicit animations
@@ -531,11 +588,13 @@ extension _LocalStatefulWidgets on Emitter {
 
   /// Post-`_foldRepeats` lowering: converts self-contained anonymous local
   /// `StateOwner`s inside extracted `_Def` widgets to pure Flutter
-  /// `StatefulWidget`s. Skipped under `--keys` and `referenceOnly`.
+  /// `StatefulWidget`s. Skipped under `--keys` and `referenceOnly`, and for a
+  /// tree nested past [_RewriteFuel.maxDepth], which keeps its `StateOwner`s.
   void _lowerLocalStatefulWidgets() {
     if (!options.states || !_usesStates || options.keys || options.referenceOnly) {
       return;
     }
+    if (!_RewriteFuel.reaches([?_tree, for (final d in _defs) d.body])) return;
 
     final defsByName = {for (final d in _defs) d.name: d};
     final aliasToCode = {for (final e in _timingNames.entries) e.value: e.key};
@@ -1295,10 +1354,12 @@ extension _LocalStatefulWidgets on Emitter {
       if (!valid || !sawToggle) continue;
 
       // Rewrite `targetDef.body` atomically.
+      final fuel = _RewriteFuel(options.rewriteFuel);
       var rwFailed = false;
       var rewrittenToggles = 0;
       final consumedHolders = <String>{};
-      X rewriteGroup(X x, String? curOwner, Map<String, X> curMotion, bool outerHasClick) {
+      late final X Function(X x, String? curOwner, Map<String, X> curMotion, bool outerHasClick) rewriteGroup;
+      X rewriteGroupNode(X x, String? curOwner, Map<String, X> curMotion, bool outerHasClick) {
         if (rwFailed || targetDef.subst.containsKey(x)) return x;
 
         ({bool ok, _SimpleTiming? anim, bool hasInstant}) inspectGroupTiming(X expr) {
@@ -1386,7 +1447,8 @@ extension _LocalStatefulWidgets on Emitter {
           return (ok: ok, anim: anim, hasInstant: hasInstant);
         }
 
-        X replaceGroupStates(X y, {bool insideAnimated = false}) {
+        late final X Function(X y, {bool insideAnimated}) replaceGroupStates;
+        X replaceGroupStatesNode(X y, {bool insideAnimated = false}) {
           if (targetDef.subst.containsKey(y)) return y;
           X descend(X sub) =>
               insideAnimated ? replaceGroupStates(sub, insideAnimated: true) : rewriteGroup(sub, curOwner, curMotion, outerHasClick);
@@ -1495,6 +1557,9 @@ extension _LocalStatefulWidgets on Emitter {
               return y;
           }
         }
+
+        replaceGroupStates = (y, {insideAnimated = false}) =>
+            fuel.step(y, () => replaceGroupStatesNode(y, insideAnimated: insideAnimated));
 
         switch (x) {
           case Ref r:
@@ -1652,8 +1717,11 @@ extension _LocalStatefulWidgets on Emitter {
         }
       }
 
+      rewriteGroup = (x, curOwner, curMotion, outerHasClick) =>
+          fuel.step(x, () => rewriteGroupNode(x, curOwner, curMotion, outerHasClick));
+
       var rewritten = rewriteGroup(targetDef.body, null, const {}, false);
-      if (rwFailed || rewrittenToggles == 0) continue;
+      if (fuel.spent || rwFailed || rewrittenToggles == 0) continue;
       // Verify no `StateToggle` for this group remained unrewritten (preventing
       // split reads/writes or an unmutated `prefer_final_fields` group index).
       var hasLeftoverGroupToggle = false;
@@ -1844,7 +1912,8 @@ extension _LocalStatefulWidgets on Emitter {
         return found;
       }
 
-      X cleanupGroupOwners(X y) {
+      late final X Function(X y) cleanupGroupOwners;
+      X cleanupGroupOwnersNode(X y) {
         switch (y) {
           case Ref r:
             if (r.call != null) return r;
@@ -1925,15 +1994,19 @@ extension _LocalStatefulWidgets on Emitter {
         }
       }
 
-      rewritten = cleanupGroupOwners(rewritten);
+      // The group is lowered by now: this only tidies, so running out leaves
+      // the owners where they are.
+      final tidyFuel = _RewriteFuel(options.rewriteFuel);
+      cleanupGroupOwners = (y) => tidyFuel.step(y, () => cleanupGroupOwnersNode(y));
+
+      final tidied = cleanupGroupOwners(rewritten);
+      if (!tidyFuel.spent) rewritten = tidied;
       targetDef.body = rewritten;
       targetDef.localGroups.add(_LocalGroupSlot(fieldName, initialIndex));
-      _resetConstCaches(targetDef.body);
       if (pendingRootRef != null) {
         pendingRootRef.call = Call(targetDef.name);
         _defs.add(targetDef);
         defsByName[targetDef.name] = targetDef;
-        if (_tree != null) _resetConstCaches(_tree!);
       }
       anyChanged = true;
     }
@@ -2205,8 +2278,10 @@ extension _LocalStatefulWidgets on Emitter {
     }
 
     // Prune candidates whose callees are ineligible or have mismatched toggle atoms, and propagate atoms bottom-up.
+    // Each round of these drops a candidate or adds an atom, or is the last.
+    final rounds = _RewriteFuel(options.rewriteFuel);
     var pruning = true;
-    while (pruning) {
+    while (pruning && rounds.round()) {
       pruning = false;
       for (final name in eligible.toList()) {
         for (final callee in childCallees[name]!) {
@@ -2222,7 +2297,7 @@ extension _LocalStatefulWidgets on Emitter {
 
     final totalAtoms = <String, Set<String>>{for (final n in eligible) n: {...ownAtoms[n]!}};
     var propChanged = true;
-    while (propChanged) {
+    while (propChanged && rounds.round()) {
       propChanged = false;
       for (final name in eligible) {
         for (final callee in childCallees[name]!) {
@@ -2272,7 +2347,7 @@ extension _LocalStatefulWidgets on Emitter {
 
     // Re-prune after param name checks.
     pruning = true;
-    while (pruning) {
+    while (pruning && rounds.round()) {
       pruning = false;
       for (final name in eligible.toList()) {
         if (childCallees[name]!.any((c) => !eligible.contains(c))) {
@@ -2334,6 +2409,7 @@ extension _LocalStatefulWidgets on Emitter {
         svgByName,
         condExprForChild,
         (_) => '',
+        _RewriteFuel(options.rewriteFuel),
         forwardedChildren: atomParamsByDef,
         forwardExprByAtom: sentinelByAtom,
       );
@@ -2348,7 +2424,7 @@ extension _LocalStatefulWidgets on Emitter {
 
     // Drop any staged child calling a child that failed to stage.
     pruning = true;
-    while (pruning) {
+    while (pruning && rounds.round()) {
       pruning = false;
       for (final name in stagedChildren.keys.toList()) {
         if (childCallees[name]!.any((c) => !stagedChildren.containsKey(c))) {
@@ -2357,10 +2433,11 @@ extension _LocalStatefulWidgets on Emitter {
         }
       }
     }
-    if (stagedChildren.isEmpty) return false;
+    if (stagedChildren.isEmpty || rounds.spent) return false;
 
     // Fixpoint: drop any staged child whose enclosing root StateOwner caller cannot lower.
-    while (stagedChildren.isNotEmpty) {
+    while (stagedChildren.isNotEmpty && rounds.round()) {
+      final stagedBefore = stagedChildren.length;
       final forwardMap = {
         for (final e in stagedChildren.entries) e.key: e.value.atomParams,
       };
@@ -2410,18 +2487,17 @@ extension _LocalStatefulWidgets on Emitter {
           for (final (pName, _) in e.value.addedParams) {
             tokens.reserve(pName);
           }
-          _resetConstCaches(child.body);
         }
         for (final e in stagedParents.entries) {
           e.key.body = e.value.body;
           e.key.localStates.addAll(e.value.slots);
-          _resetConstCaches(e.key.body);
         }
         return true;
       }
       for (final bad in failedChildren) {
         stagedChildren.remove(bad);
       }
+      if (stagedChildren.length >= stagedBefore) return false;
     }
     return false;
   }
@@ -2488,8 +2564,9 @@ extension _LocalStatefulWidgets on Emitter {
       calledDefs[d.name] = calls;
     }
 
+    // Each round marks one def more or is the last: at most one a def.
     var changed = true;
-    while (changed) {
+    for (var round = 0; changed && round <= _defs.length; round++) {
       changed = false;
       for (final d in _defs) {
         if (direct[d.name] == true) continue;
@@ -2632,7 +2709,6 @@ extension _LocalStatefulWidgets on Emitter {
     if (res == null) return false;
     d.body = res.body;
     d.localStates.addAll(res.slots);
-    _resetConstCaches(d.body);
     return true;
   }
 
@@ -2650,8 +2726,10 @@ extension _LocalStatefulWidgets on Emitter {
     final loweredByIdentity = Map<X, X>.identity();
     final addedSlots = <_LocalStateSlot>[];
     var changed = false;
+    final fuel = _RewriteFuel(options.rewriteFuel);
 
-    X visit(X x, {required bool inLoop}) {
+    late final X Function(X x, {required bool inLoop}) visit;
+    X visitNode(X x, {required bool inLoop}) {
       if (d.subst.containsKey(x)) return x;
       if (loweredByIdentity[x] case final prev?) return prev;
       switch (x) {
@@ -2722,6 +2800,7 @@ extension _LocalStatefulWidgets on Emitter {
               readsEnclosing,
               aliasToCode,
               svgByName,
+              fuel,
               forwardedChildren: forwardedChildren,
             );
             if (lowered != null) {
@@ -2826,8 +2905,10 @@ extension _LocalStatefulWidgets on Emitter {
       }
     }
 
+    visit = (x, {required inLoop}) => fuel.step(x, () => visitNode(x, inLoop: inLoop));
+
     final nextBody = visit(d.body, inLoop: false);
-    return changed ? (body: nextBody, slots: addedSlots) : null;
+    return changed && !fuel.spent ? (body: nextBody, slots: addedSlots) : null;
   }
 
   ({X widget, _LocalStateSlot? slot})? _tryLowerOwnerCall(
@@ -2837,7 +2918,8 @@ extension _LocalStatefulWidgets on Emitter {
     Map<String, _Def> defsByName,
     Map<String, bool> readsEnclosing,
     Map<String, String> aliasToCode,
-    Map<String, String> svgByName, {
+    Map<String, String> svgByName,
+    _RewriteFuel fuel, {
     Map<String, List<(String atom, String paramName)>> forwardedChildren = const {},
   }) {
     if (so.named.containsKey('id') ||
@@ -2990,13 +3072,14 @@ extension _LocalStatefulWidgets on Emitter {
       svgByName,
       (k) => Param(_condStringForKey(k, slot)),
       (k) => _condStringForKey(k, slot),
+      fuel,
       forwardedChildren: forwardedChildren,
       slotForForward: slot,
       outerHasClickCursor: outerHasClickCursor,
     );
     if (rewrittenInner == null) return null;
     final loweredCursor = hasCursor
-        ? _replaceScopeStates(cursor, d, (k) => Param(_condStringForKey(k, slot)))
+        ? _replaceScopeStates(cursor, d, (k) => Param(_condStringForKey(k, slot)), fuel)
         : null;
 
     // Trim any local state flags that were present in `rawInner` before
@@ -3128,12 +3211,15 @@ extension _LocalStatefulWidgets on Emitter {
   }
 
   /// Replaces every `context.state` inside a validated argument expression with chained `Sel`s.
-  X _replaceScopeStates(X x, _Def d, X Function(String key) condExprForKey) {
+  X _replaceScopeStates(X x, _Def d, X Function(String key) condExprForKey, _RewriteFuel fuel) =>
+      fuel.step(x, () => _replaceScopeStatesNode(x, d, condExprForKey, fuel));
+
+  X _replaceScopeStatesNode(X x, _Def d, X Function(String key) condExprForKey, _RewriteFuel fuel) {
     if (d.subst.containsKey(x)) return x;
     switch (x) {
       case Ref r:
         if (r.call != null) return r;
-        final nb = _replaceScopeStates(r.body, d, condExprForKey);
+        final nb = _replaceScopeStates(r.body, d, condExprForKey, fuel);
         return identical(nb, r.body)
             ? r
             : Ref(
@@ -3150,45 +3236,45 @@ extension _LocalStatefulWidgets on Emitter {
         return c;
       case Call c when c.name == 'context.state':
         final map = c.pos[1] as MapX;
-        var out = _replaceScopeStates(c.pos[0], d, condExprForKey);
+        var out = _replaceScopeStates(c.pos[0], d, condExprForKey, fuel);
         for (var i = 0; i < map.keys.length; i++) {
           final cond = condExprForKey(map.keys[i]);
-          out = Sel('', cond, _replaceScopeStates(map.items[i], d, condExprForKey), out);
+          out = Sel('', cond, _replaceScopeStates(map.items[i], d, condExprForKey, fuel), out);
         }
         return out;
       case Sel s:
         return Sel(
           s.attr,
-          _replaceScopeStates(s.flag, d, condExprForKey),
-          _replaceScopeStates(s.on, d, condExprForKey),
-          _replaceScopeStates(s.off, d, condExprForKey),
+          _replaceScopeStates(s.flag, d, condExprForKey, fuel),
+          _replaceScopeStates(s.on, d, condExprForKey, fuel),
+          _replaceScopeStates(s.off, d, condExprForKey, fuel),
           renames: s.renames,
           otherOn: s.otherOn,
         );
       case Call c:
         return c.rebuild(
-          pos: [for (final p in c.pos) _replaceScopeStates(p, d, condExprForKey)],
-          named: {for (final e in c.named.entries) e.key: _replaceScopeStates(e.value, d, condExprForKey)},
+          pos: [for (final p in c.pos) _replaceScopeStates(p, d, condExprForKey, fuel)],
+          named: {for (final e in c.named.entries) e.key: _replaceScopeStates(e.value, d, condExprForKey, fuel)},
         );
       case ListX l:
-        return l.rebuild([for (final i in l.items) _replaceScopeStates(i, d, condExprForKey)]);
+        return l.rebuild([for (final i in l.items) _replaceScopeStates(i, d, condExprForKey, fuel)]);
       case Named nm:
-        return Named(nm.name, _replaceScopeStates(nm.inner, d, condExprForKey));
+        return Named(nm.name, _replaceScopeStates(nm.inner, d, condExprForKey, fuel));
       case Fn f:
-        return Fn(f.params, _replaceScopeStates(f.body, d, condExprForKey));
+        return Fn(f.params, _replaceScopeStates(f.body, d, condExprForKey, fuel));
       case Then t:
-        return Then(_replaceScopeStates(t.target, d, condExprForKey), t.suffix);
+        return Then(_replaceScopeStates(t.target, d, condExprForKey, fuel), t.suffix);
       case Pick p:
-        return Pick([for (final (w, v) in p.runs) (w, _replaceScopeStates(v, d, condExprForKey))], p.tokens);
+        return Pick([for (final (w, v) in p.runs) (w, _replaceScopeStates(v, d, condExprForKey, fuel))], p.tokens);
       case Cond c:
-        return c.withItem(_replaceScopeStates(c.item, d, condExprForKey));
+        return c.withItem(_replaceScopeStates(c.item, d, condExprForKey, fuel));
       case ForX f:
         return f.withParts(
-          f.data == null ? null : _replaceScopeStates(f.data!, d, condExprForKey),
-          _replaceScopeStates(f.body, d, condExprForKey),
+          f.data == null ? null : _replaceScopeStates(f.data!, d, condExprForKey, fuel),
+          _replaceScopeStates(f.body, d, condExprForKey, fuel),
         );
       case RecordX r:
-        return RecordX([for (final (k, v) in r.fields) (k, _replaceScopeStates(v, d, condExprForKey))]);
+        return RecordX([for (final (k, v) in r.fields) (k, _replaceScopeStates(v, d, condExprForKey, fuel))]);
       default:
         return x;
     }
@@ -3205,7 +3291,8 @@ extension _LocalStatefulWidgets on Emitter {
     Map<String, String> aliasToCode,
     Map<String, String> svgByName,
     X Function(String key) condExprForKey,
-    String Function(String key) condCodeForKey, {
+    String Function(String key) condCodeForKey,
+    _RewriteFuel fuel, {
     Map<String, List<(String atom, String paramName)>> forwardedChildren = const {},
     _LocalStateSlot? slotForForward,
     Map<String, X>? forwardExprByAtom,
@@ -3277,10 +3364,11 @@ extension _LocalStatefulWidgets on Emitter {
       return (ok: ok, anim: anim, hasInstant: hasInstant);
     }
 
-    X replaceStatesWithSel(X x) => _replaceScopeStates(x, d, condExprForKey);
+    X replaceStatesWithSel(X x) => _replaceScopeStates(x, d, condExprForKey, fuel);
 
     var failed = false;
-    X rewriteBody(X x) {
+    late final X Function(X x) rewriteBody;
+    X rewriteBodyNode(X x) {
       if (failed || d.subst.containsKey(x)) return x;
       switch (x) {
         case Ref r:
@@ -3426,8 +3514,10 @@ extension _LocalStatefulWidgets on Emitter {
       }
     }
 
+    rewriteBody = (x) => fuel.step(x, () => rewriteBodyNode(x));
+
     final out = rewriteBody(rawInner);
-    return failed ? null : out;
+    return failed || fuel.spent ? null : out;
   }
 
   /// Whether [x] evaluates exclusively to decorations with smooth
@@ -4194,8 +4284,9 @@ extension _LocalStatefulWidgets on Emitter {
     // transitively-called `_Def` whose ONLY callers lie within the subgraph.
     Set<String> exclusiveSubgraph(String rootName) {
       final sub = <String>{rootName};
+      // Each round adds a def or is the last: at most one a def.
       var growing = true;
-      while (growing) {
+      for (var round = 0; growing && round <= _defs.length; round++) {
         growing = false;
         for (final name in sub.toList()) {
           for (final callee in calleesOf[name] ?? const <String>{}) {
@@ -4439,6 +4530,7 @@ extension _LocalStatefulWidgets on Emitter {
       };
 
       // Propagate owner & bool param mappings from `parentDef` down through `subNames`.
+      final fuel = _RewriteFuel(options.rewriteFuel);
       var propOk = true;
       final queue = <String>[parentDef.name];
       final visitedDef = <String>{parentDef.name};
@@ -4899,7 +4991,7 @@ extension _LocalStatefulWidgets on Emitter {
 
       // Propagate `defsNeedingOpen` & `defsNeedingToggle` upwards through `subNames` to `parentDef`.
       var propNeeds = true;
-      while (propNeeds) {
+      while (propNeeds && fuel.round()) {
         propNeeds = false;
         for (final name in subNames) {
           for (final callee in calleesOf[name] ?? const <String>{}) {
@@ -5335,7 +5427,15 @@ extension _LocalStatefulWidgets on Emitter {
           }
 
           final replaceMemo = Map<X, X>.identity();
-          X replaceDisInExpr(
+          late final X Function(
+            X expr,
+            Map<String, String> ren,
+            List<int> activeIdx,
+            String? curScoped, {
+            required bool outerAnimates,
+          })
+          replaceDisInExpr;
+          X replaceDisInExprNode(
             X expr,
             Map<String, String> ren,
             List<int> activeIdx,
@@ -5598,8 +5698,15 @@ extension _LocalStatefulWidgets on Emitter {
             }
           }
 
+          replaceDisInExpr = (expr, ren, activeIdx, curScoped, {required outerAnimates}) => fuel.step(
+            expr,
+            () => replaceDisInExprNode(expr, ren, activeIdx, curScoped, outerAnimates: outerAnimates),
+          );
+
           final bodyMemo = Map<X, X>.identity();
-          X walkBody(X x, Map<String, String> ren, List<int> activeIdx, String? curScoped, bool hasClick) {
+          late final X Function(X x, Map<String, String> ren, List<int> activeIdx, String? curScoped, bool hasClick)
+          walkBody;
+          X walkBodyNode(X x, Map<String, String> ren, List<int> activeIdx, String? curScoped, bool hasClick) {
             if (failed || def.subst.containsKey(x)) return x;
             final canMemo = ren.isEmpty && activeIdx.length == nInst && curScoped == startScoped && hasClick == startHasClick;
             if (canMemo) {
@@ -5809,13 +5916,16 @@ extension _LocalStatefulWidgets on Emitter {
             }
           }
 
+          walkBody = (x, ren, activeIdx, curScoped, hasClick) =>
+              fuel.step(x, () => walkBodyNode(x, ren, activeIdx, curScoped, hasClick));
+
           return walkBody(root, const {}, allIdx, startScoped, startHasClick);
         }
 
         stagedBodies[defName] = rewriteDef(def.body, initialScoped, false);
       }
 
-      if (failed) return false;
+      if (failed || fuel.spent) return false;
 
       // Also drop `id:` on any `validScoped` StateOwner in `anonymizeScopedKeys`
       // (and any other `validScoped` owner whose remaining reads inside its own
@@ -5904,7 +6014,8 @@ extension _LocalStatefulWidgets on Emitter {
 
         if (!stillNamedRef) {
           final dropMemo = Map<X, X>.identity();
-          X dropId(X x) {
+          late final X Function(X x) dropId;
+          X dropIdNode(X x) {
             if (dropMemo[x] case final hit?) return hit;
             switch (x) {
               case Ref r:
@@ -5945,9 +6056,13 @@ extension _LocalStatefulWidgets on Emitter {
             }
           }
 
+          dropId = (x) => fuel.step(x, () => dropIdNode(x));
+
           stagedBodies[ownerDefName] = dropId(ownerBody);
         }
       }
+
+      if (fuel.spent) return false;
 
       // Commit all staged def bodies, new params, subst sentinels, and parent disclosure slot!
       for (final defName in subNames) {
@@ -5963,7 +6078,6 @@ extension _LocalStatefulWidgets on Emitter {
             d.subst[toggleSentinelByDef[defName]!] = Param(tp);
           }
         }
-        _resetConstCaches(d.body);
       }
       parentDef.localDisclosures.add(_LocalDisclosureSlot(fieldName, initExpr!, isLate: initIsLate));
 
@@ -5971,7 +6085,6 @@ extension _LocalStatefulWidgets on Emitter {
         pendingRootRef.call = Call(parentDef.name);
         _defs.add(parentDef);
         defsByName[parentDef.name] = parentDef;
-        if (_tree != null) _resetConstCaches(_tree!);
       }
 
       // Clean consumed entries from `_motion`.

@@ -853,10 +853,6 @@ class CrossScreenFactorer {
       if (promotedInRound == 0) break;
       for (final e in mutatedEmitters) {
         e._retainUsedWidgets();
-        if (e._tree != null) e._resetConstCaches(e._tree!);
-        for (final d in e._defs) {
-          e._resetConstCaches(d.body);
-        }
       }
     }
   }

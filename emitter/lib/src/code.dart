@@ -41,6 +41,21 @@ sealed class X {
   static Map<String, String>? renames;
 }
 
+/// The render under way, counted. What [Call.k] and [ListX.k] work out is kept
+/// for one render and no longer: a tree is changed in place between renders.
+var _pass = 0;
+var _rendering = false;
+
+/// Whether a node's [X.k] may be kept for the rest of the render: not outside
+/// one, nor while a shared body or one arm of a [Pick] is written, where it
+/// depends on what the parameters and the arm's widths are.
+bool get _keepsK =>
+    _rendering &&
+    X.subst == null &&
+    X.owners == null &&
+    Pick.activeMinWidth == null &&
+    Pick.activeMaxWidth == null;
+
 final _quoted = RegExp(r"'((?:[^'\\$]|\\.)*)'");
 final _identStart = RegExp(r'^[A-Za-z0-9_]');
 final _tokHexRx = RegExp(r'0x([0-9A-Fa-f]{8})');
@@ -864,7 +879,13 @@ class Sel extends Call {
   X get off => pos[2];
 
   @override
-  bool get k => flag.k && (flag.render(false) == 'true' ? on.k : off.k);
+  bool get k =>
+      flag.k &&
+      switch (flag.render(false)) {
+        'true' => on.k,
+        'false' => off.k,
+        _ => on.k && off.k,
+      };
 
   /// [x] written, as the other use's branch where [other] says.
   String _side(X x, bool other, bool inConst, [String? expectedType]) {
@@ -1116,16 +1137,19 @@ class Call extends X {
   /// naming; never emitted into Dart code).
   Object? sourceNode;
 
-  bool? _k;
+  bool _k = false;
+  int _kPass = 0;
 
-  /// Clears any cached const-ness result after tree transforms (e.g. repeat-loop folding).
-  void resetConstCache() => _k = null;
-
-  // Not kept while a shared body or responsive Pick arm is written.
   @override
-  bool get k => (X.subst == null && Pick.activeMinWidth == null && Pick.activeMaxWidth == null)
-      ? (_k ??= _konst)
-      : (!(X.subst?.containsKey(this) ?? false) && _konst);
+  bool get k {
+    if (!_keepsK) return !(X.subst?.containsKey(this) ?? false) && _konst;
+    if (_kPass != _pass) {
+      _k = _konst;
+      _kPass = _pass;
+    }
+    return _k;
+  }
+
   bool get _konst => ctorConst && pos.every((x) => x.k) && named.values.every((x) => x.k);
 
   /// Sets (or, with null, takes away) a named argument.
@@ -1135,7 +1159,6 @@ class Call extends X {
     } else {
       named[key] = value;
     }
-    _k = null;
   }
 
   /// Rebuilds this call with replaced arguments while preserving subclasses
@@ -1200,6 +1223,17 @@ class Call extends X {
   }
 
   String renderTyped(bool inConst, String? expectedType) {
+    if (_rendering) return _write(inConst, expectedType);
+    _rendering = true;
+    _pass++;
+    try {
+      return _write(inConst, expectedType);
+    } finally {
+      _rendering = false;
+    }
+  }
+
+  String _write(bool inConst, String? expectedType) {
     if (X.subst?[this] case final p?) return p.render(inConst);
     if (name.isEmpty && pos.length == 1 && named.isEmpty) {
       return '(${pos.single.render(inConst)})';
@@ -1407,10 +1441,8 @@ class ListX extends X {
   /// children lists whose items reorder across interactive states so `_mergeList`
   /// can merge per-order buckets without cross-loop state contamination.
   final List<(int, int)>? flexOrder;
-  bool? _k;
-
-  /// Clears any cached const-ness result after in-place item folding.
-  void resetConstCache() => _k = null;
+  bool _k = false;
+  int _kPass = 0;
 
   /// Rebuilds this list with replaced [items], preserving [flexOrder] and
   /// concrete subclasses ([TypedListX], [MapX]).
@@ -1438,11 +1470,28 @@ class ListX extends X {
   }
 
   @override
-  bool get k => (X.subst == null && Pick.activeMinWidth == null && Pick.activeMaxWidth == null)
-      ? (_k ??= items.every((x) => x.k))
-      : (X.subst?[this]?.k ?? items.every((x) => x.k));
+  bool get k {
+    if (!_keepsK) return X.subst?[this]?.k ?? items.every((x) => x.k);
+    if (_kPass != _pass) {
+      _k = items.every((x) => x.k);
+      _kPass = _pass;
+    }
+    return _k;
+  }
+
   @override
   String render(bool inConst) {
+    if (_rendering) return _write(inConst);
+    _rendering = true;
+    _pass++;
+    try {
+      return _write(inConst);
+    } finally {
+      _rendering = false;
+    }
+  }
+
+  String _write(bool inConst) {
     // A list whose items a shared widget is given ([Emitter._share]).
     if (X.subst?[this] case final s?) return s.render(inConst);
     final c = k;
@@ -1460,7 +1509,7 @@ class TypedListX extends ListX {
   TypedListX rebuild(List<X> items) => TypedListX(elementType, items);
 
   @override
-  String render(bool inConst) {
+  String _write(bool inConst) {
     if (X.subst?[this] case final s?) return s.render(inConst);
     final c = k;
     final prefix = !inConst && c ? 'const ' : '';
@@ -1480,7 +1529,7 @@ class MapX extends ListX {
   @override
   bool get k => super.k && !keys.any((key) => owned(str(key)).$2);
   @override
-  String render(bool inConst) {
+  String _write(bool inConst) {
     final c = k;
     final prefix = !inConst && c ? 'const ' : '';
     final entries = [

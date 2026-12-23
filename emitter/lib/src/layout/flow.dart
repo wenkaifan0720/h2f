@@ -280,7 +280,7 @@ extension _Flow on Emitter {
   }
 
   /// A block container: its text, or its block children stacked.
-  X? _flow(Node n, {bool tightW = false, bool tightH = false}) {
+  X? _flow(Node n, {bool tightW = false, bool tightH = false, bool boundedH = true, bool measuredH = false}) {
     // Told again below, where [n] is lowered into another slot than before.
     if (_portFillers.isNotEmpty) n.kids.forEach(_portFillers.remove);
     // The boxes at their static position, in the document's order among the rest.
@@ -400,7 +400,15 @@ extension _Flow on Emitter {
     if (kids.any((k) => k is Node && _display(k) == 'inline-block')) stats.gap('inline-block in a block');
     final forcedFlowFlex = n.id != null && _forceFlexLineIds.contains(n.id);
     if ((!options.referenceOnly || _allowChecked(n, 'flow', 'C-COL', 'FlexLine', 'Column')) && !forcedFlowFlex) {
-      if (_plainFlow(n, kids, tightW: tightW, tightH: tightH, blockAlign: blockAlign) case final column?) {
+      if (_plainFlow(
+        n,
+        kids,
+        tightW: tightW,
+        tightH: tightH,
+        boundedH: boundedH,
+        measuredH: measuredH,
+        blockAlign: blockAlign,
+      ) case final column?) {
         if (n.id != null) _notePlainFlex(n.id!);
         return column;
       }
@@ -540,7 +548,17 @@ extension _Flow on Emitter {
   /// `Padding`. A column stands on its first child with a baseline and a
   /// FlexLine on its first child, so a first child with none is a FlexLine's
   /// where anything asks.
-  X? _plainFlow(Node n, List<Kid> kids, {bool tightW = false, bool tightH = false, Lit? blockAlign}) {
+  /// [boundedH], [measuredH]: what holds of the height [n] is handed
+  /// ([Ctx.boundedH], [Ctx.measuredH]), which a child as tall as [n] takes.
+  X? _plainFlow(
+    Node n,
+    List<Kid> kids, {
+    bool tightW = false,
+    bool tightH = false,
+    bool boundedH = true,
+    bool measuredH = false,
+    Lit? blockAlign,
+  }) {
     X? no(String why) {
       _flowWhy[n] = why;
       return null;
@@ -656,12 +674,15 @@ extension _Flow on Emitter {
         final okH = hFrac != null
             ? (knownPxH != null ||
                 _statedRatio(n) != null ||
-                (tightH && (hFrac == 1.0 || !parentFlexLine)))
+                (tightH && (hFrac == 1.0 || (!parentFlexLine && !measuredH))))
             : (h == null || h.isAuto || h.isFixed);
         if ((wFrac != null || hFrac != null) && okW && okH) {
           if ((wFrac == null || wFrac == 1.0) && hFrac == 1.0 && knownPxH == null) {
             stats.plainFlows++;
-            return _box(node, const Ctx(Parent.column, tightW: true, tightH: true));
+            return _box(
+              node,
+              Ctx(Parent.column, tightW: true, tightH: true, boundedH: boundedH, measuredH: measuredH),
+            );
           }
           if ((wFrac != null && wFrac < 1.0) || (hFrac != null && (hFrac < 1.0 || knownPxH != null))) {
             stats.plainFlows++;
@@ -837,7 +858,10 @@ extension _Flow on Emitter {
         final w = parseLen(node['width']);
         if (w == null || w.isAuto || _isFullWidthShare(node)) {
           stats.plainFlows++;
-          return _box(node, const Ctx(Parent.column, tightW: true, tightH: true));
+          return _box(
+            node,
+            Ctx(Parent.column, tightW: true, tightH: true, boundedH: boundedH, measuredH: measuredH),
+          );
         }
       }
       if (!tightW || _centredMax(node)) return no(_tallWhy(n));
@@ -1024,6 +1048,9 @@ extension _Flow on Emitter {
     // so when `tightH` is true the column's height is guaranteed finite and tight
     // (fixed height, page root, or stretched inside a native Row/IntrinsicHeight).
     final safeFlexH = tightH && (!options.referenceOnly || hasFixedH || identical(n, page.root));
+    // What shares out free space (`Expanded`, `Spacer`) asks for a bounded
+    // height on every pass: a `TrackCell` first measures its child with none.
+    final canExpand = safeFlexH && boundedH;
     if (measured) {
       if (_ratioAtContent(n, kids, row: false, stretch: stretch) || kids.whereType<Node>().any(_ratioLineIn)) {
         return no('a ratio in an item as wide as its content');
@@ -1477,7 +1504,7 @@ extension _Flow on Emitter {
                 (stretchedSingleGrow ||
                     _fixedColumnFits(n, kids, gap, skipGrowing: emptySpacer) ||
                     lastClippingOverflowGrow));
-        if (options.referenceOnly || !safeFlexH || !okGrowMin) return no('an item that grows');
+        if (options.referenceOnly || !canExpand || !okGrowMin) return no('an item that grows');
         if (lastClippingOverflowGrow &&
             !_leastZero(k, row: false) &&
             !stretchedSingleGrow &&
@@ -1502,7 +1529,7 @@ extension _Flow on Emitter {
       if (b != null && !b.isAuto && !(grow > 0 && (inertGrow || zeroBasis))) return no('an item with a stated basis');
       for (final side in ['top', 'bottom']) {
         final m = parseLen(k['margin-$side']);
-        if (m != null && m.isAuto && !options.referenceOnly && !reverse && (noFreeSpaceGrow || (safeFlexH && !hasActiveGrow))) {
+        if (m != null && m.isAuto && !options.referenceOnly && !reverse && (noFreeSpaceGrow || (canExpand && !hasActiveGrow))) {
           continue;
         }
         if (m != null && m.keyword == null && m.share == null && m.px < 0 && hasCompensatedNegMargin) {
@@ -1518,7 +1545,7 @@ extension _Flow on Emitter {
             0,
             flex: true,
             hasNegMargin: hasNegMargin,
-            growsTightH: !options.referenceOnly && safeFlexH && ((grow > 0 && !inertGrow) || (shortens && identical(k, shortened))),
+            growsTightH: !options.referenceOnly && canExpand && ((grow > 0 && !inertGrow) || (shortens && identical(k, shortened))),
             allowAutoCenter: stretch || promoteColStretch,
           )
           case final why?) {
@@ -1557,7 +1584,7 @@ extension _Flow on Emitter {
     }
     final activeGrowPairs = [
       for (final k in kids)
-        if (k is Node && (_num(k['flex-grow']) ?? 0) > 0 && !noFreeSpaceGrow && safeFlexH)
+        if (k is Node && (_num(k['flex-grow']) ?? 0) > 0 && !noFreeSpaceGrow && canExpand)
           (k, _num(k['flex-grow'])!),
     ];
     final totalActiveGrow = activeGrowPairs.fold<double>(0.0, (acc, e) => acc + e.$2);
@@ -1652,8 +1679,8 @@ extension _Flow on Emitter {
       }
       final kn = k as Node;
       final grow = _num(kn['flex-grow']) ?? 0;
-      final autoTop = !options.referenceOnly && safeFlexH && !hasActiveGrow && !noFreeSpaceGrow && kn['margin-top'] == 'auto';
-      final autoBottom = !options.referenceOnly && safeFlexH && !hasActiveGrow && !noFreeSpaceGrow && kn['margin-bottom'] == 'auto';
+      final autoTop = !options.referenceOnly && canExpand && !hasActiveGrow && !noFreeSpaceGrow && kn['margin-top'] == 'auto';
+      final autoBottom = !options.referenceOnly && canExpand && !hasActiveGrow && !noFreeSpaceGrow && kn['margin-bottom'] == 'auto';
       if (autoTop) {
         children.add(Call('Spacer'));
         autoChildren?.add(Call('Spacer'));
@@ -1665,7 +1692,7 @@ extension _Flow on Emitter {
           ? 0.0
           : _pxOf(kn, 'margin-bottom');
       final fullShare = _isFullWidthShare(kn);
-      final growsTightH = !options.referenceOnly && safeFlexH && grow > 0 && !noFreeSpaceGrow;
+      final growsTightH = !options.referenceOnly && canExpand && grow > 0 && !noFreeSpaceGrow;
       final s = _Flex._bare(kn['align-self']);
       final autoCenterAutoW = !options.referenceOnly &&
           (stretch || promoteColStretch) &&

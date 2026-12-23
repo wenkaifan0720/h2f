@@ -997,48 +997,6 @@ extension _RepeatLoops on Emitter {
     }
   }
 
-  /// Clears cached `_k` flags on every `Call` and `ListX` reachable from [root].
-  void _resetConstCaches(X root) {
-    final seen = Set<X>.identity();
-    void walk(X x) {
-      if (!seen.add(x)) return;
-      switch (x) {
-        case Call c:
-          c.resetConstCache();
-          c.pos.forEach(walk);
-          c.named.values.forEach(walk);
-        case ListX l:
-          l.resetConstCache();
-          l.items.forEach(walk);
-        case Ref r:
-          if (r.call != null) walk(r.call!);
-          walk(r.body);
-        case Named nm:
-          walk(nm.inner);
-        case Fn f:
-          walk(f.body);
-        case Then t:
-          walk(t.target);
-        case Pick p:
-          for (final (_, v) in p.runs) {
-            walk(v);
-          }
-        case Cond c:
-          walk(c.item);
-        case ForX f:
-          if (f.data != null) walk(f.data!);
-          walk(f.body);
-        case RecordX r:
-          for (final (_, v) in r.fields) {
-            walk(v);
-          }
-        default:
-      }
-    }
-
-    walk(root);
-  }
-
   /// Whether [x] already contains a folded `ForX` loop (never re-fold inline
   /// across a descendant `ForX` to avoid binder capture/shadowing).
   bool _containsForX(X x) => switch (x) {
@@ -1222,11 +1180,6 @@ extension _RepeatLoops on Emitter {
       }
     } finally {
       _expandedDefsByName = prevExpandedDefs;
-    }
-
-    _resetConstCaches(_tree!);
-    for (final d in _defs) {
-      _resetConstCaches(d.body);
     }
   }
 

@@ -1107,12 +1107,39 @@ final class _AllPatternDeclCollector extends RecursiveAstVisitor<void> {
   }
 }
 
+/// A value or a constructed type that a library reads and does not declare in
+/// scope: its [name], where it is read ([offset]), and the top-level class it
+/// is read in ([owner]), if any.
+typedef DartFreeRef = ({String name, int offset, String? owner});
+
+/// Every free reference of the library [unit], in the order they are read:
+/// what [dartUnitRefsAnyIdentifier] looks for, whatever its name.
+List<DartFreeRef> dartUnitFreeRefs(CompilationUnit unit) {
+  final finder = _UnitFreeRefFinder(null);
+  unit.accept(finder);
+  return finder.free;
+}
+
 final class _UnitFreeRefFinder extends RecursiveAstVisitor<void> {
   _UnitFreeRefFinder(this.targets);
 
-  final Set<String> targets;
+  /// The names looked for, up to the first ([found]); null for all of them,
+  /// into [free].
+  final Set<String>? targets;
+  final List<DartFreeRef> free = [];
   final List<Set<String>> _scopes = [];
   bool found = false;
+  String? _owner;
+
+  void _read(String name, int offset) {
+    if (targets case final targets? when !targets.contains(name)) return;
+    if (_isBound(name)) return;
+    if (targets == null) {
+      free.add((name: name, offset: offset, owner: _owner));
+    } else {
+      found = true;
+    }
+  }
 
   bool _isBound(String name) {
     for (var i = _scopes.length - 1; i >= 0; i--) {
@@ -1322,7 +1349,9 @@ final class _UnitFreeRefFinder extends RecursiveAstVisitor<void> {
       final BlockClassBody b => b.members,
       _ => const <ClassMember>[],
     };
+    _owner = name;
     _visitClassMembers(members, instanceScope, staticScope);
+    _owner = null;
   }
 
   @override
@@ -1669,19 +1698,13 @@ final class _UnitFreeRefFinder extends RecursiveAstVisitor<void> {
   @override
   void visitSimpleIdentifier(SimpleIdentifier node) {
     if (found) return;
-    final name = node.name;
-    if (targets.contains(name) && !_isBound(name)) {
-      found = true;
-    }
+    _read(node.name, node.offset);
   }
 
   @override
   void visitAssignedVariablePattern(AssignedVariablePattern node) {
     if (found) return;
-    final name = node.name.lexeme;
-    if (targets.contains(name) && !_isBound(name)) {
-      found = true;
-    }
+    _read(node.name.lexeme, node.name.offset);
   }
 
   @override
@@ -1722,7 +1745,10 @@ final class _UnitFreeRefFinder extends RecursiveAstVisitor<void> {
   }
 
   @override
-  void visitConstructorName(ConstructorName node) {}
+  void visitConstructorName(ConstructorName node) {
+    // Only a type every name is looked for in: `const _Card()`.
+    if (targets == null && node.type.importPrefix == null) _read(node.type.name.lexeme, node.type.name.offset);
+  }
 
   @override
   void visitConstructorSelector(ConstructorSelector node) {}
