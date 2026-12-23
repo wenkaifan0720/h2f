@@ -570,7 +570,11 @@ final class _Constraints {
           ),
         );
       case 'Table':
-        inside(_Space(_Room.bounded, _Room.unbounded, endless: name));
+        final asksIntrinsic = _tableAsksIntrinsic(c);
+        inside(_Space(_Room.bounded, _Room.unbounded, asked: asksIntrinsic ? name : s.asked, endless: name));
+      case 'TableCell':
+        final asksIntrinsic = _xMentionsToken(c.named['verticalAlignment'], 'intrinsicHeight');
+        inside(asksIntrinsic ? _Space(plain.w, plain.h, asked: name, zero: plain.zero, endless: plain.endless) : plain);
       case 'LayoutBuilder':
         if (s.asked case final by?) {
           _tell(e, 'a LayoutBuilder in $by, which asks its size before it is laid out', c);
@@ -590,6 +594,28 @@ final class _Constraints {
     if (!_walked.add(key)) return;
     _walk(d.body, s, _Env(def: d, args: args, caller: e, widths: e.widths, facts: facts));
   }
+
+  static bool _xMentionsToken(X? root, String token) {
+    if (root == null) return false;
+    final seen = Set<X>.identity();
+    bool walk(X x) {
+      if (!seen.add(x)) return false;
+      if (x is Lit && x.code.contains(token)) return true;
+      if (x is Call && x.name.contains(token)) return true;
+      var found = false;
+      x.visitChildren((child) {
+        if (!found && walk(child)) found = true;
+      });
+      return found;
+    }
+
+    return walk(root);
+  }
+
+  static bool _tableAsksIntrinsic(Call c) =>
+      _xMentionsToken(c.named['defaultVerticalAlignment'], 'intrinsicHeight') ||
+      _xMentionsToken(c.named['defaultColumnWidth'], 'IntrinsicColumnWidth') ||
+      _xMentionsToken(c.named['columnWidths'], 'IntrinsicColumnWidth');
 
   /// The code [x] is wherever it is read, if it is a plain value.
   String? _plain(X x, _Env e) => switch (e.read(x)) {

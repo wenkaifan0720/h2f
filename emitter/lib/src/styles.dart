@@ -221,27 +221,29 @@ class SharedStyleSheet {
       ),
     ];
     final joined = bodyParts.join('\n');
-    final usesMath = joined.contains('math.min<double>(') || joined.contains('math.max<double>(');
-    final usesUi = joined.contains('ImageFilter.');
     final stripped = stripDartStringsAndComments(joined);
+    final usesMath = RegExp(r'(?<![.\w])math\.').hasMatch(stripped);
+    final usesUi = RegExp(r'(?<![.\w])ImageFilter\b').hasMatch(stripped);
     final words = RegExp(r'[A-Z]\w*').allMatches(stripped).map((m) => m[0]).toSet();
-    final cssBoxImports = cssBoxImportsFor(joined);
-    final usesStates = readsCssStates(joined, library: true);
-    final usesDark = joined.contains('context.isDark');
-    final usesViewport = RegExp(r'\bcontext\.[wh]\b').hasMatch(joined);
-    final usesBp = RegExp(r'\.bp(?:<[^>]+>)?\(').hasMatch(joined);
+    final cssBoxImports = cssBoxImportsFor(stripped);
+    final usesStates = readsCssStates(stripped, library: true);
+    final usesDark = stripped.contains('context.isDark');
+    final usesViewport = RegExp(r'\bcontext\.[wh]\b').hasMatch(stripped);
+    final usesBp = RegExp(r'\.bp(?:<[^>]+>)?\(').hasMatch(stripped);
+    final usesPictures = RegExp(r'(?<![.\w])pictures\s*\(').hasMatch(stripped);
     final usesTokens =
         usedTokens.any((t) => RegExp('(?<![.\\w])${RegExp.escape(t)}\\b(?!\\s*:)').hasMatch(stripped)) ||
         usesDark ||
         usesViewport ||
         usesBp ||
         RegExp(r'\b(?:AppTokens|AppColors)\.').hasMatch(stripped) ||
-        joined.contains('pictures(');
+        usesPictures;
     final usesWidgets =
         usesStates ||
         usesDark ||
         usesViewport ||
         usesBp ||
+        usesPictures ||
         words.any(_StyleSheet._widgetTypeNames.contains);
 
     final foundationSymbols = <String>[
@@ -2636,11 +2638,17 @@ class _StyleSheet {
         case '\t':
           buf.write(r'\t');
         default:
-          buf.write(ch);
+          if (hasBidiControlChars(ch)) {
+            buf.write('\\u${ch.codeUnitAt(0).toRadixString(16).toUpperCase().padLeft(4, '0')}');
+          } else {
+            buf.write(ch);
+          }
       }
     }
     return buf.toString();
   }
+
+  static String _safeRaw(String s) => hasBidiControlChars(s) ? str(s) : _raw(s);
 
   /// Scans Dart [sources] for references to identifiers in [candidates] (optionally
   /// qualified by [qualifierPrefix], e.g. `'styles.'`) that occur inside a `const`
@@ -3804,7 +3812,7 @@ class _StyleSheet {
     if (cursor < input.length) out.write(escStatic(input.substring(cursor)));
     out.write("'");
     final expr = out.toString();
-    final baselineLen = isDartTemplate ? input.length + 2 : _raw(input).length;
+    final baselineLen = isDartTemplate ? input.length + 2 : _safeRaw(input).length;
     if (baselineLen - expr.length < 80) return null;
     return (expr: expr, usesSvgNum: anyUsedSvgNum);
   }
@@ -3911,7 +3919,7 @@ class _StyleSheet {
             final nm = trialClaim();
             pendingNames[part] = nm;
             partRefs.add(nm);
-            newChunkDeclChars += 'const $nm = ${_raw(part)};\n'.length;
+            newChunkDeclChars += 'const $nm = ${_safeRaw(part)};\n'.length;
           }
         }
         if (sharedCount == 0) continue;
@@ -3958,7 +3966,7 @@ class _StyleSheet {
         final candidateExprs = <int, String>{};
         for (final idx in indices) {
           final (name, markup) = svgs[idx];
-          beforeChars += 'const $name = ${_raw(markup)};\n'.length;
+          beforeChars += 'const $name = ${_safeRaw(markup)};\n'.length;
           final expr = buildExpr(idx);
           candidateExprs[idx] = expr;
           afterChars += 'const $name = $expr;\n'.length;
@@ -4145,7 +4153,7 @@ class _StyleSheet {
           }
           out.write("'");
           final expr = out.toString();
-          if (expr.length + 20 < _raw(markup).length) {
+          if (expr.length + 20 < _safeRaw(markup).length) {
             exprByIndex[idx] = expr;
           }
         }
@@ -4172,7 +4180,7 @@ class _StyleSheet {
       if (usesSvgNumHelper) "String $svgNumName(int v, int d) => v % d == 0 ? '\${v ~/ d}' : '\${v / d}';",
       ...liveChunkDecls,
       for (var i = 0; i < svgs.length; i++)
-        '${isFinalByIndex.contains(i) ? 'final' : 'const'} ${svgs[i].$1} = ${exprByIndex[i] ?? _raw(svgs[i].$2)};',
+        '${isFinalByIndex.contains(i) ? 'final' : 'const'} ${svgs[i].$1} = ${exprByIndex[i] ?? _safeRaw(svgs[i].$2)};',
     ];
   }
 
@@ -4230,17 +4238,17 @@ class _StyleSheet {
       ],
     ];
     final joined = bodyParts.join('\n');
-    final usesBase64 = _emitter._images.isNotEmpty;
-    final usesMath = joined.contains('math.min<double>(') || joined.contains('math.max<double>(');
-    final usesUi = joined.contains('ImageFilter.');
     final stripped = stripDartStringsAndComments(joined);
+    final usesBase64 = _emitter._images.isNotEmpty;
+    final usesMath = RegExp(r'(?<![.\w])math\.').hasMatch(stripped);
+    final usesUi = RegExp(r'(?<![.\w])ImageFilter\b').hasMatch(stripped);
     final words = RegExp(r'[A-Z]\w*').allMatches(stripped).map((m) => m[0]).toSet();
-    final cssBoxImports = cssBoxImportsFor(joined);
-    final usesStates = importsCssStates = readsCssStates(joined, library: true);
-    final usesDark = joined.contains('context.isDark');
-    final usesViewport = RegExp(r'\bcontext\.[wh]\b').hasMatch(joined);
-    final usesBp = RegExp(r'\.bp(?:<[^>]+>)?\(').hasMatch(joined);
-    final usesPictures = joined.contains('pictures(');
+    final cssBoxImports = cssBoxImportsFor(stripped);
+    final usesStates = importsCssStates = readsCssStates(stripped, library: true);
+    final usesDark = stripped.contains('context.isDark');
+    final usesViewport = RegExp(r'\bcontext\.[wh]\b').hasMatch(stripped);
+    final usesBp = RegExp(r'\.bp(?:<[^>]+>)?\(').hasMatch(stripped);
+    final usesPictures = RegExp(r'(?<![.\w])pictures\s*\(').hasMatch(stripped);
     final usesAppVars = RegExp(r'\b(?:AppTokens|AppColors)\.').hasMatch(stripped);
     final nonVarStripped = stripDartStringsAndComments(bodyParts.skip(screenVarDecls.length).join('\n'));
     final usesTokens =
@@ -4250,7 +4258,9 @@ class _StyleSheet {
         usesBp ||
         usesPictures ||
         usesAppVars;
-    final importedSharedInBody = _usedSharedStyles.any((name) => RegExp('\\b${RegExp.escape(name)}\\b').hasMatch(joined));
+    final importedSharedInBody = _usedSharedStyles.any(
+      (name) => RegExp('(?<![.\\w])${RegExp.escape(name)}\\b').hasMatch(stripped),
+    );
     final usesWidgets =
         usesStates ||
         usesDark ||
@@ -4300,25 +4310,36 @@ class _StyleSheet {
   static const _widgetTypeNames = {
     'Alignment',
     'AlignmentDirectional',
+    'AlignmentGeometry',
     'AssetImage',
+    'Axis',
     'BlendMode',
+    'BlurStyle',
     'Border',
+    'BorderDirectional',
     'BorderRadius',
+    'BorderRadiusDirectional',
+    'BorderRadiusGeometry',
     'BorderSide',
     'BorderStyle',
+    'BoxBorder',
+    'BoxConstraints',
     'BoxDecoration',
     'BoxFit',
     'BoxShadow',
     'BoxShape',
     'BuildContext',
+    'Clip',
     'Color',
     'ColorFilter',
     'Container',
+    'CrossAxisAlignment',
     'Cubic',
     'Curve',
     'Curves',
     'Decoration',
     'DecorationImage',
+    'DecorationPosition',
     'EdgeInsets',
     'EdgeInsetsDirectional',
     'EdgeInsetsGeometry',
@@ -4327,10 +4348,14 @@ class _StyleSheet {
     'FontStyle',
     'FontVariation',
     'FontWeight',
+    'FractionalOffset',
     'Gradient',
     'GradientRotation',
+    'HitTestBehavior',
     'ImageRepeat',
     'LinearGradient',
+    'MainAxisAlignment',
+    'MainAxisSize',
     'MediaQuery',
     'MemoryImage',
     'NetworkImage',
@@ -4340,14 +4365,21 @@ class _StyleSheet {
     'Rect',
     'Shadow',
     'Size',
+    'StackFit',
     'StrutStyle',
     'SweepGradient',
+    'TextAlign',
+    'TextBaseline',
     'TextDecoration',
     'TextDecorationStyle',
+    'TextDirection',
     'TextLeadingDistribution',
+    'TextOverflow',
     'TextStyle',
     'TileMode',
     'WidgetState',
+    'WrapAlignment',
+    'WrapCrossAlignment',
   };
 
   String _rewriteTimingRef(String expr, {String prefix = ''}) {

@@ -285,7 +285,7 @@ String breakpointName(int from) => const {640: 'sm', 768: 'md', 1024: 'lg', 1280
   String body, {
   Set<String> reserved = const {},
 }) {
-  final (sizeLocals, sizeBody) = _readSizeOnceCore(hoistedLocals, body);
+  final (sizeLocals, sizeBody) = _readSizeOnceCore(hoistedLocals, body, reserved: reserved);
   final (colLocals, colBody) = _hoistPaletteColors(sizeLocals, sizeBody, reserved: reserved);
   return _hoistStateScope(colLocals, colBody, reserved: reserved);
 }
@@ -357,6 +357,9 @@ bool isWholeConstExpr(String expr) {
     i++;
   }
   if (i >= s.length) return false;
+  // Untyped dot-shorthands (`const .all(8)`) have no context type on a
+  // standalone `const x = ...;` local declaration.
+  if (s.codeUnitAt(i) == 46 /* . */) return false;
   var angle = 0;
   while (i < s.length) {
     final ch = s.codeUnitAt(i);
@@ -371,6 +374,9 @@ bool isWholeConstExpr(String expr) {
     i++;
   }
   if (i >= s.length) return false;
+  // Untyped dot-shorthands (`const .all(8)`) have no context type on a
+  // standalone `const x = ...;` local declaration.
+  if (s.codeUnitAt(i) == 46 /* . */) return false;
   final open = s.codeUnitAt(i);
   final close = open == 40 ? 41 : (open == 91 ? 93 : 125);
   var depth = 0;
@@ -405,13 +411,24 @@ bool isWholeConstExpr(String expr) {
   return false;
 }
 
-String localDecl(String name, String expr) {
+String localDecl(String name, String expr, {String? type}) {
   final trimmed = expr.trimLeft();
+  if (type != null) {
+    if (isWholeConstExpr(trimmed) ||
+        (trimmed.startsWith('const .') && isWholeConstExpr('const _${trimmed.substring(6)}'))) {
+      return 'const $type $name = ${trimmed.substring(6)};';
+    }
+    return 'final $type $name = $expr;';
+  }
   if (isWholeConstExpr(trimmed)) return 'const $name = ${trimmed.substring(6)};';
   return 'final $name = $expr;';
 }
 
-(List<String>, String) _readSizeOnceCore(List<(String, String)> hoistedLocals, String body) {
+(List<String>, String) _readSizeOnceCore(
+  List<(String, String)> hoistedLocals,
+  String body, {
+  Set<String> reserved = const {},
+}) {
   const w = viewportWidth, h = 'MediaQuery.sizeOf(context).height';
   final reads = w.split('.width').first;
   final allText = [for (final (n, e) in hoistedLocals) '$n = $e', body].join('\n');
@@ -419,7 +436,7 @@ String localDecl(String name, String expr) {
     return ([for (final (n, e) in hoistedLocals) localDecl(n, e)], body);
   }
   final hasH = allText.contains(h);
-  final takenNames = {for (final (n, _) in hoistedLocals) n};
+  final takenNames = {...reserved, for (final (n, _) in hoistedLocals) n};
   // A name the expression already uses for something else is left to it.
   String free(String name) {
     for (var n = name, i = 2; ; n = '$name$i', i++) {
@@ -608,12 +625,12 @@ class Pick extends X {
       return '${tokens.responsive(this)}(context)';
     }
     final armType = active.any((a) => _isNullExpr(a.$3)) ? null : expectedType;
-    String renderArm(int lo, int? hi, X v, {bool armConst = false}) {
+    String renderArm(int lo, int? hi, X v, {bool armConst = false, String? typeOverride}) {
       final prevMin = activeMinWidth, prevMax = activeMaxWidth;
       activeMinWidth = lo;
       activeMaxWidth = hi;
       try {
-        return _renderWithType(v, armConst, armType);
+        return _renderWithType(v, armConst, typeOverride);
       } finally {
         activeMinWidth = prevMin;
         activeMaxWidth = prevMax;
@@ -621,8 +638,8 @@ class Pick extends X {
     }
 
     if (active.length == 2) {
-      final a0 = renderArm(active[0].$1, active[0].$2, active[0].$3);
-      final a1 = renderArm(active[1].$1, active[1].$2, active[1].$3);
+      final a0 = renderArm(active[0].$1, active[0].$2, active[0].$3, typeOverride: armType);
+      final a1 = renderArm(active[1].$1, active[1].$2, active[1].$3, typeOverride: armType);
       final bp = tokens.breakpoint(active[1].$1);
       if (a0 == 'false' && a1 == 'true') return '($viewportWidth >= $bp)';
       if (a0 == 'true' && a1 == 'false') return '($viewportWidth < $bp)';
@@ -633,7 +650,7 @@ class Pick extends X {
     // alternating `A, B, A, B` or `A, B, A`), emit a single boolean interval
     // predicate `((w >= b1 && w < b2) || w >= b3 ? A : B)` (or bare `(cond)`
     // for `bool` arms) whenever shorter than `.bp(...)` / nested ternaries.
-    final renderedArms = [for (final (lo, hi, v) in active) renderArm(lo, hi, v)];
+    final renderedArms = [for (final (lo, hi, v) in active) renderArm(lo, hi, v, typeOverride: armType)];
     String? compactTwoVal;
     final distinctVals = renderedArms.toSet().toList();
     if (distinctVals.length == 2) {
@@ -685,9 +702,14 @@ class Pick extends X {
     int hoistedLen(String s) => s.replaceAll(viewportWidth, 'width').length;
 
     if (active.length >= 3 && active.every((a) => _isBpValue(a.$3) && !_isNullExpr(a.$3))) {
-      final base = renderArm(active.first.$1, active.first.$2, active.first.$3, armConst: false);
+      // Disable dot-shorthands inside `.bp(...)` when the target Flutter
+      // parameter is a supertype (e.g. `EdgeInsetsGeometry`, `AlignmentGeometry`,
+      // `BoxBorder`, `BorderRadiusGeometry`, `Decoration`) where Dart 3.10
+      // generic `T` inference cannot resolve subtype dot-shorthands.
+      final bpArmType = _bpSupertypeArms.contains(armType) ? null : armType;
+      final base = renderArm(active.first.$1, active.first.$2, active.first.$3, armConst: false, typeOverride: bpArmType);
       final vals = [
-        for (final (lo, hi, v) in active.skip(1)) (lo, renderArm(lo, hi, v, armConst: true)),
+        for (final (lo, hi, v) in active.skip(1)) (lo, renderArm(lo, hi, v, armConst: true, typeOverride: bpArmType)),
       ];
       final allRendered = [base, for (final (_, s) in vals) s];
       final allNum = allRendered.every(_numLit.hasMatch);
@@ -905,16 +927,16 @@ class Sel extends Call {
   static final _simpleNegTarget = RegExp(r'^[A-Za-z_][A-Za-z0-9_.]*$');
 
   String _renderChain(bool inConst, String? expectedType) {
-    final f = flag.render(false);
+    final f = flag.render(inConst);
     if (f == 'true') return _side(on, otherOn, inConst, expectedType);
     if (f == 'false') return _side(off, !otherOn, inConst, expectedType);
     final armType = _isNullExpr(on) || _isNullExpr(off) ? null : expectedType;
-    final a = _side(on, otherOn, false, armType);
+    final a = _side(on, otherOn, inConst, armType);
     final String b;
     if (off is Sel && (renames.isEmpty || otherOn)) {
-      b = (off as Sel)._renderChain(false, armType);
+      b = (off as Sel)._renderChain(inConst, armType);
     } else {
-      b = _side(off, !otherOn, false, armType);
+      b = _side(off, !otherOn, inConst, armType);
     }
     if (a == b) return a;
     if (a == 'true' && b == 'false') return f;
@@ -945,7 +967,7 @@ class Sel extends Call {
 
   @override
   String renderTyped(bool inConst, String? expectedType) {
-    final f = flag.render(false);
+    final f = flag.render(inConst);
     if (f == 'true') return _side(on, otherOn, inConst, expectedType);
     if (f == 'false') return _side(off, !otherOn, inConst, expectedType);
     final res = _renderChain(inConst, expectedType);
@@ -1347,6 +1369,22 @@ String _renderWithType(X x, bool inConst, String? expectedType) {
   }
 }
 
+/// Target types whose Flutter parameter types are supertypes (`EdgeInsetsGeometry`,
+/// `AlignmentGeometry`, `BoxBorder`, `BorderRadiusGeometry`, `Decoration`) where
+/// Dart 3.10 generic `T` inference on `.bp<T>(...)` fails dot-shorthand resolution.
+const _bpSupertypeArms = <String>{
+  'EdgeInsets',
+  'EdgeInsetsGeometry',
+  'Alignment',
+  'AlignmentGeometry',
+  'Border',
+  'BoxBorder',
+  'BorderRadius',
+  'BorderRadiusGeometry',
+  'BoxDecoration',
+  'Decoration',
+};
+
 /// Named constructors verified to resolve via Dart 3.10 dot shorthands on
 /// Flutter 3.47 (including `EdgeInsetsGeometry`, `BorderRadiusGeometry`, and `BoxBorder`).
 const _shortenableCtors = <String, Set<String>>{
@@ -1412,8 +1450,18 @@ String? _namedArgType(String callee, String arg) => switch ((callee, arg)) {
   ('TextStyle' || 'StrutStyle' || 'InlineFont', 'fontStyle') => 'FontStyle',
   ('TextStyle' || 'StrutStyle', 'fontSize' || 'letterSpacing' || 'height' || 'decorationThickness') => 'double',
   ('InlineFont', 'size' || 'lineHeight') => 'double',
-  ('SizedBox', 'width' || 'height') => 'double',
-  ('BoxConstraints', 'minWidth' || 'maxWidth' || 'minHeight' || 'maxHeight') => 'double',
+  ('Row' || 'Column' || 'Flex', 'spacing') => 'double',
+  ('Wrap', 'spacing' || 'runSpacing') => 'double',
+  ('SizedBox' || 'Container' || 'AnimatedContainer', 'width' || 'height') => 'double',
+  (
+    'Positioned' || 'AnimatedPositioned' || 'Positioned.directional' || 'PositionedDirectional',
+    'left' || 'top' || 'right' || 'bottom' || 'width' || 'height' || 'start' || 'end',
+  ) => 'double',
+  ('FlexCell', 'mainSize' || 'crossSize' || 'min' || 'max') => 'double',
+  ('BoxConstraints' || 'OverflowBox', 'minWidth' || 'maxWidth' || 'minHeight' || 'maxHeight') => 'double',
+  ('LimitedBox', 'maxWidth' || 'maxHeight') => 'double',
+  ('AspectRatio', 'aspectRatio') => 'double',
+  ('Opacity', 'opacity') => 'double',
   ('TextStyle', 'decoration') => 'TextDecoration',
   ('TextStyle', 'decorationStyle') => 'TextDecorationStyle',
   ('TextStyle' || 'StrutStyle', 'leadingDistribution') => 'TextLeadingDistribution',
@@ -2165,6 +2213,15 @@ String fmt(double v) {
   return s == '-0' ? '0' : s;
 }
 
+final _bidiControlRx = RegExp(r'[\u061C\u200E\u200F\u202A-\u202E\u2066-\u2069]');
+
+/// Whether [s] contains Unicode bidirectional control characters that trigger
+/// Dart analyzer's `text_direction_code_points` warning in raw strings/comments.
+bool hasBidiControlChars(String s) => _bidiControlRx.hasMatch(s);
+
+/// Strips Unicode bidirectional control characters for safe doc comments.
+String stripBidiControlChars(String s) => s.replaceAll(_bidiControlRx, '');
+
 /// A Dart string literal.
 String str(String s) {
   final escaped = s
@@ -2174,7 +2231,11 @@ String str(String s) {
       .replaceAll('\n', '\\n')
       .replaceAll('\t', '\\t')
       .replaceAll('\r', '\\r')
-      .replaceAll(String.fromCharCode(0x200B), r'\u200B');
+      .replaceAll(String.fromCharCode(0x200B), r'\u200B')
+      .replaceAllMapped(
+        _bidiControlRx,
+        (m) => '\\u${m[0]!.codeUnitAt(0).toRadixString(16).toUpperCase().padLeft(4, '0')}',
+      );
   return "'$escaped'";
 }
 

@@ -2389,7 +2389,9 @@ extension _Flow on Emitter {
   X _fitChild(Node k, {double? top, double? bottom}) {
     X child = _box(k, const Ctx(Parent.column, tightW: true));
     if (options.referenceOnly || !_contentWide(child)) {
-      child = !options.referenceOnly && !_unbreakable(k) && _needsTrueMinIntrinsicWidth(k)
+      final canIntrinsic =
+          !_Sizing._hasLayoutBuilderForIntrinsic(child) && !_Sizing._hasInfiniteWidthChild(child);
+      child = !canIntrinsic || (!options.referenceOnly && !_unbreakable(k) && _needsTrueMinIntrinsicWidth(k))
           ? _shrinkWidth(child)
           : Call('IntrinsicWidth', named: {'child': child});
     }
@@ -3412,7 +3414,11 @@ extension _Flow on Emitter {
           }
           if (_atomic(kn)) {
             X child = _box(kn, const Ctx(Parent.row));
-            if (!_contentWide(child)) child = Call('IntrinsicWidth', named: {'child': child});
+            if (!_contentWide(child)) {
+              child = !_Sizing._hasLayoutBuilderForIntrinsic(child) && !_Sizing._hasInfiniteWidthChild(child)
+                  ? Call('IntrinsicWidth', named: {'child': child})
+                  : _shrinkWidth(child);
+            }
             final m = _marginEdges(kn);
             if (!m.isZero) child = _pad(m, child);
             if (activeLink != null &&

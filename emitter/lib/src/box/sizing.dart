@@ -334,13 +334,43 @@ extension _Sizing on Emitter {
       if (fixH != null) cons['maxHeight'] = fixH;
       // An auto width with a ratio is bounded by the height's bounds carried
       // through it (css-sizing-4 5.2): `min-height: 50px; aspect-ratio: 0.5`
-      // is at least 25 wide.
+      // is at least 25 wide. Clamp against both static and viewport-dynamic
+      // width bounds so `BoxConstraints` never violates `minWidth <= maxWidth`.
       if (ratioBounds != null && wAuto) {
         final (lo, hi, _) = ratioBounds;
-        final curLo = minW != null && minW.isPx ? minW.px : 0.0,
-            curHi = maxW != null && maxW.isPx ? maxW.px : double.infinity;
-        if (lo != null && cons['minWidth'] == null && lo <= curHi) cons['minWidth'] = nx(lo);
-        if (hi != null && cons['maxWidth'] == null && hi >= curLo) cons['maxWidth'] = nx(hi);
+        final curLoPx = minW != null && minW.isPx ? math.max(0.0, minW.px) : null;
+        final curHiPx = maxW != null && maxW.isPx ? math.max(0.0, maxW.px) : null;
+        double? appliedLoPx = curLoPx;
+        if (lo != null && cons['minWidth'] == null) {
+          final existingMax = cons['maxWidth'];
+          if (existingMax == null) {
+            cons['minWidth'] = nx(lo);
+            appliedLoPx = lo;
+          } else if (curHiPx != null) {
+            if (lo <= curHiPx) {
+              cons['minWidth'] = nx(lo);
+              appliedLoPx = lo;
+            }
+          } else {
+            cons['minWidth'] = Lit('math.min<double>(${fmt(lo)}, ${existingMax.render(false)})', k: false);
+          }
+        }
+        if (hi != null && cons['maxWidth'] == null) {
+          final existingMin = cons['minWidth'];
+          if (existingMin == null) {
+            cons['maxWidth'] = nx(hi);
+          } else if (appliedLoPx != null) {
+            if (hi >= appliedLoPx) {
+              cons['maxWidth'] = nx(hi);
+            } else if (minW == null) {
+              // Both `lo` and `hi` came from height bounds (`min-height > max-height`):
+              // `min-height` wins per CSS 2.1 §10.7 so clamp `maxWidth >= minWidth`.
+              cons['maxWidth'] = nx(appliedLoPx);
+            }
+          } else {
+            cons['maxWidth'] = Lit('math.max<double>(${fmt(hi)}, ${existingMin.render(false)})', k: false);
+          }
+        }
       }
       final sw = w != null && w.isFixed
           ? _nonNegLenX(w)
@@ -735,11 +765,24 @@ extension _Sizing on Emitter {
     // content's width, up to the room for fit-content.
     switch (n['width']) {
       case 'fit-content' || '-webkit-fit-content':
-        drawn = !options.referenceOnly && (_unbreakable(n) || _shortRigid(n))
+        drawn = !options.referenceOnly &&
+                (_unbreakable(n) || _shortRigid(n)) &&
+                !_hasLayoutBuilderForIntrinsic(drawn) &&
+                !_hasInfiniteWidthChild(drawn)
             ? Call('IntrinsicWidth', named: {'child': drawn})
             : _shrinkWidth(drawn, node: n);
       case 'max-content':
-        drawn = Call('IntrinsicWidth', named: {'child': drawn});
+        if (!_hasLayoutBuilderForIntrinsic(drawn) && !_hasInfiniteWidthChild(drawn)) {
+          drawn = Call('IntrinsicWidth', named: {'child': drawn});
+        } else {
+          final stripped = _stripOuterInfiniteWidth(drawn);
+          if (!_hasLayoutBuilderForIntrinsic(stripped) && !_hasInfiniteWidthChild(stripped)) {
+            drawn = Call('IntrinsicWidth', named: {'child': stripped});
+          } else {
+            _usesCssBox = true;
+            drawn = Call('ShrinkWidth', named: {'child': stripped});
+          }
+        }
         if (!hasMaxW && _inHorizontalScroll(n)) {
           _usesCssBox = true;
           drawn = Call('Spill', named: {'axis': const Lit('Axis.horizontal'), 'child': drawn});
@@ -977,7 +1020,9 @@ extension _Sizing on Emitter {
         node.tag != 'img' &&
         node.tag != 'svg' &&
         (node['aspect-ratio'] ?? 'auto') == 'auto' &&
-        !node.elementKids.any((k) => (k['aspect-ratio'] ?? 'auto') != 'auto' || k.tag == 'img')) {
+        !node.elementKids.any((k) => (k['aspect-ratio'] ?? 'auto') != 'auto' || k.tag == 'img') &&
+        !_hasLayoutBuilderForIntrinsic(child) &&
+        !_hasInfiniteWidthChild(child)) {
       return Call('IntrinsicWidth', named: {'child': child});
     }
     _usesCssBox = true;

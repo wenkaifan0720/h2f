@@ -124,7 +124,19 @@ extension _ScreenRender on Emitter {
         ? rootLocals
         : [for (final (k, v) in rootLocals) (k, v.replaceAll(scopeRead, '_state'))];
     final normText = scopeRead == null ? text : text.replaceAll(scopeRead, '_state');
-    final (sizeLocals, bodyWithSize, hoistedWithSizeRaw) = _readSizeOnceSplit(normRootLocals, normText);
+    final screenReservedSize = {
+      'context',
+      'styles',
+      'pictures',
+      'onRequest',
+      'onNavigate',
+      for (final (nm, _) in screenCallbacks) nm,
+    };
+    final (sizeLocals, bodyWithSize, hoistedWithSizeRaw) = _readSizeOnceSplit(
+      normRootLocals,
+      normText,
+      reserved: screenReservedSize,
+    );
     var body = bodyWithSize;
     var hoistedWithSize = hoistedWithSizeRaw;
     final claimedDefStateClasses = <String>{};
@@ -311,6 +323,8 @@ extension _ScreenRender on Emitter {
       ...screenStateDisposes,
       ...dataDecls,
     ];
+    final screenCodeOnly = stripDartStringsAndComments(allParts.join('\n'));
+    final screenRefsStyles = RegExp(r'(?<![.\w])styles\.').hasMatch(screenCodeOnly);
     final constRequiredSvgs = sheet == null
         ? const <String>{}
         : _StyleSheet._findConstReferencedIds(allParts, {
@@ -324,41 +338,41 @@ extension _ScreenRender on Emitter {
     );
     final hasStyles =
         rawStylesCode != null &&
-        (_motion.isNotEmpty || _anims.isNotEmpty || screenVars.hasUsed || allParts.any((s) => s.contains('styles.')));
+        (screenRefsStyles || _motion.isNotEmpty || _anims.isNotEmpty || screenVars.hasUsed);
     final stylesCode = hasStyles ? rawStylesCode : null;
     stylesSource = stylesCode;
     _emittedStyles = hasStyles ? sheet : null;
     if (hasStyles && sheet != null) {
       tokens.used.addAll(sheet.usedTokens);
     }
-    final combinedParts = [...allParts, if (hasStyles) stylesCode!];
+    final stylesCodeOnly = hasStyles ? stripDartStringsAndComments(stylesCode!) : '';
+    final combinedCodeOnly = hasStyles ? '$screenCodeOnly\n$stylesCodeOnly' : screenCodeOnly;
     // The width tests the lowering wrote (`if (width >= sm)`) name their
     // breakpoints in tokens.dart.
     for (final b in _bandStarts.skip(1)) {
       final name = tokens.declaredBreakpoint(b);
       if (name != null) {
         final pat = RegExp('(?:[<>]=? |[{,]\\s*)${RegExp.escape(name)}\\b');
-        if (allParts.any(pat.hasMatch)) {
+        if (pat.hasMatch(screenCodeOnly)) {
           screenTokensUsed.add(name);
           tokens.used.add(name);
-        } else if (hasStyles && pat.hasMatch(stylesCode!)) {
+        } else if (hasStyles && pat.hasMatch(stylesCodeOnly)) {
           tokens.used.add(name);
         }
       }
     }
     final appVarsRx = RegExp(r'\b(?:AppTokens|AppColors)\.');
-    final screenUsesAppVars = allParts.any(appVarsRx.hasMatch);
+    final screenUsesAppVars = appVarsRx.hasMatch(screenCodeOnly);
     final screenUsesTokens = screenTokensUsed.isNotEmpty || screenUsesAppVars;
-    usesPlaceholders = allParts.any(_slotUse.hasMatch);
-    final screenUsesDark = allParts.any((s) => s.contains('context.isDark'));
-    usesDark = combinedParts.any((s) => s.contains('context.isDark'));
+    usesPlaceholders = _slotUse.hasMatch(screenCodeOnly);
+    final screenUsesDark = screenCodeOnly.contains('context.isDark');
+    usesDark = combinedCodeOnly.contains('context.isDark');
     final viewportRx = RegExp(r'\bcontext\.[wh]\b');
     final bpRx = RegExp(r'\.bp(?:<[^>]+>)?\(');
-    final screenUsesViewport = allParts.any(viewportRx.hasMatch);
-    usesViewport = combinedParts.any(viewportRx.hasMatch);
-    final screenUsesBp = allParts.any(bpRx.hasMatch);
-    usesBp = combinedParts.any(bpRx.hasMatch);
-    final screenCodeOnly = stripDartStringsAndComments(allParts.join('\n'));
+    final screenUsesViewport = viewportRx.hasMatch(screenCodeOnly);
+    usesViewport = viewportRx.hasMatch(combinedCodeOnly);
+    final screenUsesBp = bpRx.hasMatch(screenCodeOnly);
+    usesBp = bpRx.hasMatch(combinedCodeOnly);
     final hasFormControlWidgets = htmlFormControlCallRx.hasMatch(screenCodeOnly);
     final activePublicNames = <String>{..._promotedPublicNames, for (final p in promotedComponents.values) p.pubName};
     final usedPublicNames = [
@@ -393,19 +407,26 @@ extension _ScreenRender on Emitter {
     // import is written.
     _statesNeeded =
         (_usesStates && (_motion.isNotEmpty || _anims.isNotEmpty)) ||
-        allParts.any(readsCssStates) ||
-        (hasStyles && sheet!.importsCssStates);
-    final title = page.root.name ?? page.id;
-    final usesMath = allParts.any((s) => s.contains('math.min<double>(') || s.contains('math.max<double>('));
-    final screenUsesUi = allParts.any((s) => s.contains('ImageFilter.'));
-    final screenUsesSvg = allParts.any((s) => s.contains('SvgPicture.'));
-    final screenUsesBase64 = !hasStyles && _images.isNotEmpty;
+        readsCssStates(screenCodeOnly) ||
+        (hasStyles && screenRefsStyles && sheet!.importsCssStates);
+    final screenImportsStyles =
+        hasStyles && (screenRefsStyles || (_statesNeeded && (_motion.isNotEmpty || _anims.isNotEmpty)));
+    final title = stripBidiControlChars(page.root.name ?? page.id);
+    final usesMath = RegExp(r'(?<![.\w])math\.').hasMatch(screenCodeOnly);
+    final screenUsesUi = RegExp(r'(?<![.\w])ImageFilter\b').hasMatch(screenCodeOnly);
+    final screenUsesSvg = RegExp(r'(?<![.\w])(?:SvgPicture\.|SvgTheme\s*\()').hasMatch(screenCodeOnly);
+    final usedInlineImages = [
+      for (final e in _images.entries)
+        if (!hasStyles && RegExp('(?<![.\\w])${RegExp.escape(e.value)}\\b').hasMatch(screenCodeOnly)) e,
+    ];
+    final screenUsesBase64 = !hasStyles && usedInlineImages.isNotEmpty;
     final screenCssBoxImports = cssBoxImportsFor(screenCodeOnly);
     final rootBodyText = [...hoistedWithSize, body].join('\n');
+    final rootBodyCodeOnly = stripDartStringsAndComments(rootBodyText);
     final bodyReadsState =
         RegExp(r'context\.(state|stateOf|isOn|keyframes)\b|CssStates\.(activate|setOwnerState)\b')
-            .hasMatch(rootBodyText) ||
-        (sheet != null && sheet.stateReadingFns.any((fn) => rootBodyText.contains('styles.$fn(')));
+            .hasMatch(rootBodyCodeOnly) ||
+        (sheet != null && sheet.stateReadingFns.any((fn) => rootBodyCodeOnly.contains('styles.$fn(')));
     final motionArg = _motion.isEmpty ? '' : (hasStyles ? 'motion: styles.motion, ' : 'motion: _motion, ');
     final animsArg = _anims.isEmpty
         ? ''
@@ -451,10 +472,10 @@ extension _ScreenRender on Emitter {
     if (wrapFormOverlay) {
       wrappedReturn = 'FormOverlay(child: $wrappedReturn)';
     }
-    final screenUsesPictures = allParts.any((s) => s.contains('pictures('));
+    final screenUsesPictures = RegExp(r'(?<![.\w])pictures\s*\(').hasMatch(screenCodeOnly);
     final screenUsesAsync =
-        (animDefs.isNotEmpty && !shareKeyframeDriver) || allParts.any((s) => RegExp(r'\bTimer\(').hasMatch(s));
-    final screenUsesServices = _usesServicesImport || allParts.any((s) => s.contains('LogicalKeyboardKey.'));
+        (animDefs.isNotEmpty && !shareKeyframeDriver) || RegExp(r'(?<![.\w])Timer\b').hasMatch(screenCodeOnly);
+    final screenUsesServices = _usesServicesImport || RegExp(r'(?<![.\w])LogicalKeyboardKey\.').hasMatch(screenCodeOnly);
     final screenImportsTokens =
         screenUsesTokens || screenUsesPictures || screenUsesDark || screenUsesViewport || screenUsesBp;
     final screenStateClass = '_${screenClass}State';
@@ -534,7 +555,7 @@ extension _ScreenRender on Emitter {
       if (usesRequests) imp(paths.htmlRequest),
       if (usesNavigation) imp(paths.navigation),
       if (usesPlaceholders) imp(paths.placeholders),
-      if (hasStyles) "import '${SrcPaths.relativeUri(entryRelPath, stylesRelPath)}' as styles;",
+      if (screenImportsStyles) "import '${SrcPaths.relativeUri(entryRelPath, stylesRelPath)}' as styles;",
       if (screenImportsTokens) imp(paths.tokens),
     ]..sort();
     final screenFoundationSymbols = <String>[
@@ -628,16 +649,16 @@ extension _ScreenRender on Emitter {
         for (final d in _StyleSheet._factorSvgTemplates(
           [
             for (final e in _svgs.entries)
-              if (allParts.any((s) => s.contains(e.value))) (e.value, e.key),
+              if (RegExp('(?<![.\\w])${RegExp.escape(e.value)}\\b').hasMatch(screenCodeOnly)) (e.value, e.key),
           ],
           _libraryReservedNames(),
           constRequired: _StyleSheet._findConstReferencedIds(allParts, {
             for (final e in _svgs.entries)
-              if (allParts.any((s) => s.contains(e.value))) e.value,
+              if (RegExp('(?<![.\\w])${RegExp.escape(e.value)}\\b').hasMatch(screenCodeOnly)) e.value,
           }),
           allowLoops: !options.referenceOnly,
         )) ...['', d],
-        for (final e in _images.entries) ...['', "final ${e.value} = base64Decode('${e.key}');"],
+        for (final e in usedInlineImages) ...['', "final ${e.value} = base64Decode('${e.key}');"],
         if (_motion.isNotEmpty) ...[
           '',
           '/// Each element\'s transitions, going to a state (and coming back,',
@@ -654,7 +675,8 @@ extension _ScreenRender on Emitter {
           ].join(' ');
           final usedTimings = [
             for (final t in _timingNames.entries)
-              if (allParts.any((s) => s.contains(t.value)) || motionText.contains(t.value))
+              if (RegExp('(?<![.\\w])${RegExp.escape(t.value)}\\b').hasMatch(screenCodeOnly) ||
+                  motionText.contains(t.value))
                 'const ${t.value} = ${t.key};',
           ];
           return [if (usedTimings.isNotEmpty) '', ...usedTimings];
@@ -733,14 +755,25 @@ extension _ScreenRender on Emitter {
   String _renderDataDecl(_DataDecl d, {_StyleSheet? sheet}) {
     if (sheet == null) return d.render();
     final ctx = _StyleSheet._cleanCtx(d.name);
-    final rendered = [for (final item in d.items) sheet.rewrite(item, ctx: ctx).render(true)];
-    return 'const ${d.name} = <${d.elementType}>[${rendered.join(', ')},];';
+    final rewritten = [for (final item in d.items) sheet.rewrite(item, ctx: ctx)];
+    final allConstExpr = rewritten.every(_isConstDataExpr);
+    if (allConstExpr) {
+      final rendered = [for (final item in rewritten) item.render(true)];
+      if (rendered.every(_isConstSafeRenderedCode)) {
+        return 'const ${d.name} = <${d.elementType}>[${rendered.join(', ')},];';
+      }
+    }
+    final rendered = [for (final item in rewritten) item.render(false)];
+    return 'final ${d.name} = <${d.elementType}>[${rendered.join(', ')},];';
   }
 
   String _renderToneDecl(String name, RecordX rec, {_StyleSheet? sheet}) {
-    if (sheet == null) return 'const $name = ${rec.render(true)};';
-    final ctx = _StyleSheet._cleanCtx(name);
-    return 'const $name = ${sheet.rewrite(rec, ctx: ctx).render(true)};';
+    final target = sheet == null ? rec : sheet.rewrite(rec, ctx: _StyleSheet._cleanCtx(name));
+    if (_isConstDataExpr(target)) {
+      final rendered = target.render(true);
+      if (_isConstSafeRenderedCode(rendered)) return 'const $name = $rendered;';
+    }
+    return 'final $name = ${target.render(false)};';
   }
 
   static String _alphaSuffix(int index) {
@@ -1596,14 +1629,10 @@ extension _ScreenRender on Emitter {
 
   String _renderDef(_Def d, {_StyleSheet? sheet, Set<String>? claimedStateClasses}) {
     final stateful = d.isStateful;
+    final paramNames = {for (final p in d.params) p.$1};
     final renderSubst = stateful
         ? (Map<X, X>.identity()..addAll({
-            for (final e in d.subst.entries)
-              e.key: switch (e.value) {
-                Param p => Param('widget.${p.name}'),
-                Then(target: final Param p, suffix: '!') => Then(Param('widget.${p.name}'), '!'),
-                _ => e.value,
-              },
+            for (final e in d.subst.entries) e.key: _prefixWidgetParams(e.value, paramNames),
           }))
         : d.subst;
     final renderOwners = stateful ? {for (final e in d.owners.entries) e.key: 'widget.${e.value}'} : d.owners;
@@ -1611,11 +1640,8 @@ extension _ScreenRender on Emitter {
     X.subst = renderSubst;
     X.silent = d.silent;
     X.owners = renderOwners;
-    final reservedDefNames = {
+    final defMemberNames = {
       'context',
-      'width',
-      'height',
-      'size',
       'styles',
       'pictures',
       for (final p in d.params) p.$1,
@@ -1623,6 +1649,7 @@ extension _ScreenRender on Emitter {
       for (final g in d.localGroups) g.fieldName,
       for (final dis in d.localDisclosures) dis.fieldName,
     };
+    final reservedDefNames = {...defMemberNames, 'width', 'height', 'size'};
     final (hoistedLocals, body) = _renderWithHoistedLocals(
       d.body,
       reserved: reservedDefNames,
@@ -1634,7 +1661,7 @@ extension _ScreenRender on Emitter {
     X.subst = prev;
     X.silent = prevSilent;
     X.owners = prevOwners;
-    final (locals, ret) = readSizeOnceBlock(hoistedLocals, body, reserved: reservedDefNames);
+    final (locals, ret) = readSizeOnceBlock(hoistedLocals, body, reserved: defMemberNames);
     final ctorArgs = [
       if (d.acceptKey) 'super.key',
       for (final p in d.params) p.$2.endsWith('?') ? 'this.${p.$1}' : 'required this.${p.$1}',
@@ -1731,11 +1758,44 @@ String _camelToSnake(String name) {
   return RegExp(r'^[a-z]').hasMatch(s) ? s : 'part_$s';
 }
 
+/// Recursively prefixes every [Param] referencing one of [paramNames] with
+/// `widget.` so compound expressions inside a stateful widget's `State.build`
+/// resolve against `widget.<param>` while respecting shadowed `Fn`/`ForX` binders.
+X _prefixWidgetParams(X x, Set<String> paramNames, [Set<String> shadowed = const {}]) => switch (x) {
+  Param p => () {
+    if (p.name.startsWith('widget.')) return p;
+    final dot = p.name.indexOf('.');
+    final root = dot < 0 ? p.name : p.name.substring(0, dot);
+    if (shadowed.contains(root)) return p;
+    if (paramNames.isEmpty || paramNames.contains(root)) return Param('widget.${p.name}');
+    return p;
+  }(),
+  Fn f => () {
+    final nextShadow = {
+      ...shadowed,
+      for (final raw in f.params.split(','))
+        if (raw.trim().isNotEmpty) raw.trim().split(RegExp(r'\s+')).last,
+    };
+    final nb = _prefixWidgetParams(f.body, paramNames, nextShadow);
+    return identical(nb, f.body) ? f : Fn(f.params, nb);
+  }(),
+  ForX f => () {
+    final nd = f.data == null ? null : _prefixWidgetParams(f.data!, paramNames, shadowed);
+    final nb = _prefixWidgetParams(f.body, paramNames, {...shadowed, f.binder});
+    return identical(nd, f.data) && identical(nb, f.body) ? f : f.withParts(nd, nb);
+  }(),
+  _ => x.mapChildren((child) => _prefixWidgetParams(child, paramNames, shadowed)),
+};
+
 /// Splits `readSizeOnceBlock` into `(sizeLocals, body, hoistedLocals)` so the
 /// screen root can place `sizeLocals` at the top of `build` and keep
 /// state-reading hoisted widget locals inside `CssStates(child: Builder(...))`.
-(List<String>, String, List<String>) _readSizeOnceSplit(List<(String, String)> hoisted, String body) {
-  final (all, ret) = readSizeOnceBlock(hoisted, body);
+(List<String>, String, List<String>) _readSizeOnceSplit(
+  List<(String, String)> hoisted,
+  String body, {
+  Set<String> reserved = const {},
+}) {
+  final (all, ret) = readSizeOnceBlock(hoisted, body, reserved: reserved);
   final nSize = all.length - hoisted.length;
   return (all.sublist(0, nSize), ret, all.sublist(nSize));
 }

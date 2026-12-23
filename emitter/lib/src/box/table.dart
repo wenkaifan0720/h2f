@@ -515,15 +515,16 @@ extension _TableAndRuby on Emitter {
 
   X _table(Node n, {bool tightW = false}) {
     _plainSpillTables.remove(n);
-    final trackStatefulTable = n.id != null && _hasStatefulTableControl(n);
-    if (!options.referenceOnly && (!trackStatefulTable || !_forceTableBoxIds.contains(n.id))) {
+    final trackTableConsistency =
+        n.id != null && (_hasStatefulTableControl(n) || page.bands.length >= 2);
+    if (!options.referenceOnly && (!trackTableConsistency || !_forceTableBoxIds.contains(n.id))) {
       if (_plainTable(n, tightW: tightW) case final plain?) {
         _plainTables.add(n);
-        if (trackStatefulTable) _notePlainTable(n.id!);
+        if (trackTableConsistency) _notePlainTable(n.id!);
         return plain;
       }
     }
-    if (trackStatefulTable) _noteTableBox(n.id!);
+    if (trackTableConsistency) _noteTableBox(n.id!);
     _usesCssBox = true;
     final kids = <X>[];
     final above = <X>[], below = <X>[];
@@ -896,6 +897,47 @@ extension _TableAndRuby on Emitter {
       return true;
     }
 
+    bool nodeTogglesNone(Node el) {
+      final curNone = _display(el) == 'none';
+      final baseNode = el.id == null ? null : _origin[el.id!];
+      if (baseNode != null && (_display(baseNode) == 'none') != curNone) return true;
+      for (final r in el.ranges) {
+        final rd = r.style['display'];
+        if (rd != null) {
+          if ((rd == 'none') != curNone) return true;
+          if (rd == 'none' && (r.min > 0 || r.max != null)) return true;
+          if (rd != 'none' && rd != 'unset' && curNone) return true;
+        }
+        for (final s in r.states.values) {
+          final sd = s.style['display'];
+          if (sd != null && (sd == 'none') != curNone) return true;
+        }
+      }
+      for (final s in el.states.values) {
+        final sd = s.style['display'];
+        if (sd != null && (sd == 'none') != curNone) return true;
+      }
+      return false;
+    }
+
+    final hiddenBandRowCellCounts = <int>[];
+
+    bool checkHiddenRow(Node tr) {
+      if (!nodeTogglesNone(tr)) return true;
+      var count = 0;
+      for (final td in tr.kids) {
+        if (td is! Node) continue;
+        if (nodeTogglesNone(td)) return false;
+        if (_display(td) == 'none') continue;
+        final cs = int.tryParse(td.attrs['colspan'] ?? '') ?? 1;
+        final rs = int.tryParse(td.attrs['rowspan'] ?? '') ?? 1;
+        if (cs > 1 || rs == 0 || rs > 1) return false;
+        count++;
+      }
+      if (count > 0) hiddenBandRowCellCounts.add(count);
+      return true;
+    }
+
     bool collectRow(Node tr, String? groupBg) {
       // In `border-collapse: collapse`, `_resolveCollapsed` folds `tr`/`thead`/
       // `tbody`/`tfoot` borders into `_cellBox(td)` exactly as `_tableBox` does.
@@ -907,7 +949,12 @@ extension _TableAndRuby on Emitter {
       if (h != null && !h.isAuto) return false;
       final cells = <Node>[];
       for (final td in tr.kids) {
-        if (td is! Node || _display(td) == 'none') continue;
+        if (td is! Node) continue;
+        // RE-4: If any cell toggles `display: none` across responsive bands or
+        // CSS states, merging bands can produce irregular `TableRow` child
+        // counts at a breakpoint. Fall back cleanly to `TableBox`.
+        if (nodeTogglesNone(td)) return false;
+        if (_display(td) == 'none') continue;
         if (_isAbs(td)) return false;
         if (td['vertical-align'] == 'baseline') return false;
         final cs = int.tryParse(td.attrs['colspan'] ?? '') ?? 1;
@@ -966,17 +1013,24 @@ extension _TableAndRuby on Emitter {
           if ((_absAt[g] ?? const []).any((a) => !_placedByParent(a) && a['position'] != 'fixed')) return null;
           final gBg = bgOf(g);
           for (final tr in g.kids) {
-            if (tr is Node && _display(tr) != 'none') {
-              if (_display(tr) != 'table-row' || !collectRow(tr, gBg)) return null;
+            if (tr is! Node) continue;
+            if (_display(tr) == 'none') {
+              if (!checkHiddenRow(tr)) return null;
+              continue;
             }
+            if (_display(tr) != 'table-row' || !collectRow(tr, gBg)) return null;
           }
         default:
           return null;
       }
     }
+    for (final k in n.kids) {
+      if (k is Node && _display(k) == 'none' && !checkHiddenRow(k)) return null;
+    }
     if (rows.isEmpty) return null;
     final cols = rows.first.cells.length;
     if (rows.any((r) => r.cells.length != cols)) return null;
+    if (hiddenBandRowCellCounts.any((c) => c != cols)) return null;
 
     final tableW = parseLen(n['width']);
     final hasDefiniteW = tableW != null && tableW.keyword == null && (tableW.isFixed || (tableW.share ?? 0) > 0);
@@ -1072,9 +1126,38 @@ extension _TableAndRuby on Emitter {
         ? null // Flutter Table defaults to FlexColumnWidth()
         : (fillsWidth ? Call('IntrinsicColumnWidth', named: {'flex': const Lit('1')}) : Call('IntrinsicColumnWidth'));
 
-    final tableRows = <X>[];
+    // Snapshot `_inParentLayout` for cell descendants so if any cell lowers
+    // with a `LayoutBuilder` (incompatible with `Table`'s intrinsic queries)
+    // and we fall back to `TableBox`, no stale placement flags leak.
+    void walkCellNodes(Node node, void Function(Node) visit) {
+      visit(node);
+      for (final k in node.kids) {
+        if (k is Node) walkCellNodes(k, visit);
+      }
+    }
+
+    final prePlaced = <Node>{};
     for (final r in rows) {
-      final rowCells = <X>[for (final td in r.cells) _cellBox(td, stripFixedW: allFixedFlexCols)];
+      for (final td in r.cells) {
+        walkCellNodes(td, (m) {
+          if (_placedByParent(m)) prePlaced.add(m);
+        });
+      }
+    }
+
+    final tableRows = <X>[];
+    var hasLayoutBuilderCell = false;
+    for (final r in rows) {
+      final rowCells = <X>[];
+      for (final td in r.cells) {
+        final cell = _cellBox(td, stripFixedW: allFixedFlexCols);
+        if (_Sizing._hasLayoutBuilderForIntrinsic(cell)) {
+          hasLayoutBuilderCell = true;
+          break;
+        }
+        rowCells.add(cell);
+      }
+      if (hasLayoutBuilderCell) break;
       tableRows.add(
         Call(
           'TableRow',
@@ -1084,6 +1167,18 @@ extension _TableAndRuby on Emitter {
           },
         )..sourceNode = r.tr,
       );
+    }
+    if (hasLayoutBuilderCell) {
+      for (final r in rows) {
+        for (final td in r.cells) {
+          walkCellNodes(td, (m) {
+            if (!prePlaced.contains(m) && _placedByParent(m)) {
+              _Positioned._inParentLayout[m] = false;
+            }
+          });
+        }
+      }
+      return null;
     }
 
     final X? colWidthsExpr = colWidths.isEmpty

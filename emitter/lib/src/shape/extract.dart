@@ -2375,15 +2375,15 @@ extension _WidgetExtract on Emitter {
   static const _reservedParams = {
     'activate', 'build', 'canUpdate', 'child', 'children', 'context', 'createElement', 'createState',
     'deactivate', 'debugDescribeChildren', 'debugFillProperties', 'didChangeDependencies', 'didUpdateWidget',
-    'dispose', 'hashCode', 'initState', 'key', 'mounted', 'noSuchMethod', 'reassemble', 'runtimeType',
-    'setState', 'styles', 'toDiagnosticsNode', 'toString', 'toStringDeep', 'toStringShallow', 'toStringShort',
-    'widget', //
-    'abstract', 'as', 'assert', 'async', 'await', 'break', 'case', 'catch', 'class', 'const', 'continue',
+    'dispose', 'hashCode', 'initState', 'key', 'math', 'mounted', 'noSuchMethod', 'pictures', 'reassemble',
+    'runtimeType', 'setState', 'styles', 'toDiagnosticsNode', 'toString', 'toStringDeep', 'toStringShallow',
+    'toStringShort', 'widget', //
+    'abstract', 'as', 'assert', 'async', 'await', 'base', 'break', 'case', 'catch', 'class', 'const', 'continue',
     'covariant', 'default', 'deferred', 'do', 'dynamic', 'else', 'enum', 'export', 'extends', 'extension',
-    'external', 'factory', 'false', 'final', 'finally', 'for', 'function', 'get', 'hide', 'if', 'implements',
-    'import', 'in', 'interface', 'is', 'late', 'library', 'mixin', 'new', 'null', 'of', 'on', 'operator',
-    'part', 'required', 'rethrow', 'return', 'set', 'show', 'static', 'super', 'switch', 'sync', 'this',
-    'throw', 'true', 'try', 'typedef', 'var', 'void', 'while', 'with', 'yield',
+    'external', 'factory', 'false', 'final', 'finally', 'for', 'Function', 'function', 'get', 'hide', 'if',
+    'implements', 'import', 'in', 'interface', 'is', 'late', 'library', 'mixin', 'new', 'null', 'of', 'on',
+    'operator', 'part', 'required', 'rethrow', 'return', 'sealed', 'set', 'show', 'static', 'super', 'switch',
+    'sync', 'this', 'throw', 'true', 'try', 'typedef', 'var', 'void', 'when', 'while', 'with', 'yield',
   };
 
   /// Constant accessible label of the nearest `<a>` or `<button>` ancestor for
