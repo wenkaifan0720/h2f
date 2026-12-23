@@ -65,6 +65,45 @@ Page _page(String id, List<Object> kids) => Page.fromJson({
   'root': _el('body', {'padding-left': '16px', 'padding-right': '16px'}, tag: 'body', kids: kids),
 }, id: id);
 
+/// A bordered card of a [padding] of its own, holding enough elements one in
+/// another that what is inside the border is made a widget.
+Map<String, Object?> _card(String id, int padding, String title, String detail) => {
+  ..._el(
+    id,
+    {
+      'background-color': 'rgb(226, 238, 255)',
+      for (final side in const ['top', 'left', 'right', 'bottom']) ...{
+        'padding-$side': '${padding}px',
+        'border-$side-width': '1px',
+        'border-$side-style': 'solid',
+      },
+    },
+    kids: [
+      _el(
+        '${id}l',
+        {},
+        kids: [
+          _el(
+            '${id}w',
+            {},
+            kids: [
+              _el(
+                '${id}g',
+                {},
+                kids: [
+                  _el('${id}t', {}, kids: [title]),
+                  _el('${id}d', {}, kids: [detail]),
+                ],
+              ),
+            ],
+          ),
+        ],
+      ),
+    ],
+  ),
+  'component': {'name': 'DeviceCard'},
+};
+
 /// Four prices side by side, each a name and a figure on a line of their own.
 List<Object> _prices({Map<String, String> last = const {}}) => [
   for (final (i, name) in const ['Postpartum doula', 'Elder mobility', 'Pediatric nurse', 'Respite care'].indexed)
@@ -133,10 +172,7 @@ final Map<String, List<Object>> _layouts = {
     _el(
       'line',
       {..._row, 'column-gap': '12px', 'justify-content': 'space-between'},
-      kids: [
-        _text('title', 'The long way home, part two of three', size: 18),
-        _text('count', '5 chapters', size: 18),
-      ],
+      kids: [_text('title', 'The long way home, part two of three', size: 18), _text('count', '5 chapters', size: 18)],
     ),
   ],
   // Labels that fit side by side until text is set larger.
@@ -280,6 +316,17 @@ void main() {
     for (final id in _layouts.keys) {
       expect(_code(id), isNot(contains(RegExp(r'IntrinsicHeight\(\s*child: SizedBox\(\s*width:'))), reason: id);
     }
+  });
+
+  test('cards that share a widget each keep a padding of their own', () {
+    final page = _page('cards', [_card('a', 12, 'Locks', 'Gates'), _card('b', 14, 'Channel', 'Keys')]);
+    const options = Options(plain: true, states: true, sourceShapeOnly: false);
+    final code = (Emitter(page, Tokens(), options: options)..lower()).render();
+    final uses = RegExp(r'_DeviceCard\(\s*padding: (?:const )?EdgeInsets\.all\((\d+)\)').allMatches(code);
+    expect([for (final use in uses) use[1]], anyOf(equals(['12', '14']), equals(['13', '15'])));
+    final card = code.substring(code.indexOf('class _DeviceCard '));
+    expect(card, contains('final EdgeInsets padding;'));
+    expect(card.substring(card.indexOf('Widget build(')), contains('padding: padding'));
   });
 
   test('the reference lowering is as it was', () {

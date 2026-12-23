@@ -11305,6 +11305,8 @@ class Emitter {
   /// remaining `Container.padding` expression and whether all sides became zero.
   (X?, bool)? _subtractBorderFromInsets(X? x, (double, double, double, double) bw) {
     if (x == null) return null;
+    // A parameter of a shared widget, which each use states for itself.
+    if (_defs.any((d) => d.subst.containsKey(x))) return null;
     if (x is Tok) return _subtractBorderFromInsets(x.value, bw);
     if (x is Pick && x.runs.isNotEmpty) {
       final runs = <(int, X)>[];
