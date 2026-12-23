@@ -83,6 +83,7 @@ extension _Positioned on Emitter {
       }
       return _sharePlus(f, v, extent);
     }
+
     // With coincident or conflicting definite bounds, an auto size has
     // one possible used value (CSS 2 §§10.4, 10.7). Solve the opposing
     // insets with that value, before Stack turns them into a tight size.
@@ -414,7 +415,8 @@ extension _Positioned on Emitter {
       // state: the box's size is read where it is laid out. If every share is 0
       // (e.g. `bottom: 0%`) and no dynamic/bounded/centered box-dependent term
       // is present, emit `Positioned` directly without a `LayoutBuilder`.
-      var usesBox = centeredLeft != null ||
+      var usesBox =
+          centeredLeft != null ||
           centeredRight != null ||
           boundedWidth != null ||
           boundedHeight != null ||
@@ -447,7 +449,10 @@ extension _Positioned on Emitter {
               parens++;
             }
             final afterBase = parens + base.length;
-            if (parens > 0 && rawExpr.startsWith(base, parens) && afterBase < rawExpr.length && rawExpr[afterBase] == ')') {
+            if (parens > 0 &&
+                rawExpr.startsWith(base, parens) &&
+                afterBase < rawExpr.length &&
+                rawExpr[afterBase] == ')') {
               X expr = Call('', pos: [_sharePlusX(l.share!, l.px, of, exposeOne: true)], ctorConst: false);
               var segStart = afterBase + 1;
               var depth = parens - 1;
@@ -517,7 +522,13 @@ extension _Positioned on Emitter {
     X? edge(String s, double? v) => v == null ? null : (vpX[s] ?? len(v));
     return Call(
       'Positioned',
-      named: {'left': edge('left', l), 'top': edge('top', t), 'right': edge('right', r), 'bottom': edge('bottom', b), 'child': child},
+      named: {
+        'left': edge('left', l),
+        'top': edge('top', t),
+        'right': edge('right', r),
+        'bottom': edge('bottom', b),
+        'child': child,
+      },
     );
   }
 
@@ -634,4 +645,311 @@ extension _Positioned on Emitter {
     final outer = own.px + (horizontal ? m('left') + m('right') : m('top') + m('bottom'));
     return outer > room.px - (horizontal ? frame.l + frame.r : frame.t + frame.b);
   }
+
+  X? _offsetX(Node n, String a, String b) {
+    // A share is of the containing block's content box: its width for
+    // `left`/`right`, its height for `top`/`bottom`; of a height that is not
+    // stated it is `auto` (CSS 2.1 9.3.2, 10.5), and the other side decides.
+    // CSS 2.1 §9.4.3: when both `left` and `right` are non-auto, `left` wins
+    // in LTR and `right` wins in RTL; vertically, `top` always wins.
+    final horizontal = a == 'left';
+    final cb = n.parent == null ? null : _cbContentPx(n.parent!, horizontal: horizontal);
+    ({X expr, bool zero})? used(Len? l, {required bool negate}) {
+      if (l == null || l.keyword != null) return null;
+      if (l.share != null && cb == null) return null;
+      final sharePx = l.share == null ? 0.0 : l.share! * cb!;
+      if (!l.viewport) {
+        final v = negate ? -(l.px + sharePx) : (l.px + sharePx);
+        return (expr: nx(v), zero: v == 0);
+      }
+      if (l.dart case final d?) {
+        final raw = sharePx == 0 ? d : '($d) + ${fmt(sharePx)}';
+        return (expr: Lit(negate ? '-($raw)' : raw, k: false), zero: false);
+      }
+      final basePx = l.px + sharePx;
+      final signed = negate ? Len(-basePx, null, -l.vw, -l.vh) : Len(basePx, null, l.vw, l.vh);
+      return (expr: _lenX(signed), zero: false);
+    }
+
+    final rtlHoriz = horizontal && _rtl(n.parent ?? n);
+    final first = rtlHoriz ? used(parseLen(n[b]), negate: true) : used(parseLen(n[a]), negate: false);
+    if (first != null) return first.zero ? null : first.expr;
+    final second = rtlHoriz ? used(parseLen(n[a]), negate: false) : used(parseLen(n[b]), negate: true);
+    if (second != null) return second.zero ? null : second.expr;
+    return null;
+  }
+
+  /// The width or height of [p]'s content box where [p] states it in px, so a
+  /// share of it is known before layout; the page's root box is the viewport.
+  double? _cbContentPx(Node p, {required bool horizontal}) {
+    if (p == page.root) return horizontal ? page.width : page.height;
+    final l = _bb(p, horizontal ? 'width' : 'height', horizontal: horizontal);
+    if (l == null || !l.isPx) return null;
+    final f = _padding(p) + _border(p);
+    return math.max(0, l.px - (horizontal ? f.h : f.v));
+  }
+
+  int _z(Node n) => _cssInt(n['z-index']);
+
+  int _orderOf(Node n) => _orderPatch?[n] ?? _order[n]!;
+
+  /// Whether [a], placed in [n] at `z-index` auto or 0, paints under the
+  /// box's flow. CSS paints positioned boxes of one level in tree order
+  /// (CSS 2.1 Appendix E, step 8), so a backdrop written before a flow of
+  /// relatively positioned boxes is under them. A Stack paints the flow as
+  /// one child, so this holds only where every box of the flow is
+  /// positioned and comes after [a].
+  bool _underFlow(Node n, Node a) {
+    if (_z(a) != 0) return false;
+    // A hidden child or a hook lowered to an empty box contributes no
+    // paint phase. A visible tab-bar slot can paint app-provided content.
+    final flow = n.elementKids.where(
+      (k) => !_isAbs(k) && k['display'] != 'none' && !(tagHooks.contains(k.tag) && k.tag != 'tab-bar'),
+    );
+    if (flow.isEmpty) return false;
+    final at = _orderOf(a);
+    return flow.every((k) => const {'relative', 'sticky'}.contains(k['position']) && _orderOf(k) > at);
+  }
+
+  /// Whether nothing of the document stands beside [n] and its ancestors that
+  /// a `z-index` 0 box in [n] would not paint under too: every other box of
+  /// the flows on the way up is positioned and comes after.
+  bool _firstInDocument(Node n) {
+    for (var q = n; q.parent != null; q = q.parent!) {
+      final beside = q.parent!.elementKids.where(
+        (k) => !identical(k, q) && !_isAbs(k) && k['display'] != 'none' && !tagHooks.contains(k.tag),
+      );
+      if (!beside.every((k) => const {'relative', 'sticky'}.contains(k['position']) && _orderOf(k) > _orderOf(q))) {
+        return false;
+      }
+    }
+    return true;
+  }
+
+  /// The box in whose flow's back fixed [a] paints, though it is placed in the
+  /// window: CSS paints a `z-index` 0 backdrop after the backgrounds of the
+  /// boxes it is in and before the positioned boxes that follow it, and one
+  /// under 0 at the back of its stacking context (CSS 2.1 Appendix E). Null
+  /// where it paints over the document's flow.
+  Node? _flowOver(Node a) {
+    final z = _z(a);
+    if (z > 0) return null;
+    if (z == 0) {
+      final p = a.parent!;
+      return _underFlow(p, a) && _firstInDocument(p) ? p : null;
+    }
+    for (var p = a.parent!; p.parent != null; p = p.parent!) {
+      if (_stacks(p) ||
+          const {'fixed', 'sticky'}.contains(p['position']) ||
+          _isPositioned(p) && (p['z-index'] ?? 'auto') != 'auto') {
+        return p;
+      }
+    }
+    return page.root;
+  }
+
+  /// Whether [n] draws a background or a border of its own.
+  bool _paintsBox(Node n) =>
+      (_paintColorArgb(n, n['background-color']) ?? 0) >>> 24 != 0 ||
+      _changes(n, 'background-color') ||
+      _hasLayers(n) ||
+      !_border(n).isZero;
+
+  /// Places a `position: fixed` box inside `FixedLayer` (or lifted root `Stack`).
+  /// For a modal `<dialog>` with a visible `::backdrop`, wraps the full-viewport
+  /// opaque scrim (`background-color`, `backdrop-filter`, `closedby="any"` tap
+  /// close) beneath the centered/positioned dialog in a single top-layer `Stack`.
+  X _positionedFixed(Node a, Node cb) {
+    if (a.tag == 'dialog' && a.backdrop != null && a.backdrop!['display'] != 'none') {
+      final bd = a.backdrop!;
+      final bdFilter = _filterParts(bd['backdrop-filter']);
+      final bdDecos = _decorations(bd, Edges.zero, shadows: false);
+      X? bdWidget = _decorated(bd, bdDecos, null);
+      if (bdFilter != null) {
+        // `::backdrop` paints in the viewport top-layer Stack, not clipped by
+        // `<dialog>`'s own `overflow: auto`, so pass `page.root` so
+        // `_paintBackdrop` emits standard Flutter `BackdropFilter`.
+        bdWidget = Call('ClipRect', named: {'child': _paintBackdrop(page.root, bdFilter, bdWidget)});
+      }
+      final bdOpacity = _opacity(bd['opacity']);
+      if (bdOpacity != null && bdOpacity < 1) {
+        bdWidget = Call('Opacity', named: {'opacity': nx(bdOpacity), 'child': bdWidget ?? Call('SizedBox.expand')});
+      }
+      bdWidget ??= Call('SizedBox.expand');
+      final closedbyAny = (a.attrs['closedby'] ?? '').trim().toLowerCase() == 'any';
+      final X scrim;
+      if (closedbyAny && options.states && a.id != null) {
+        _usesStates = true;
+        scrim = Call(
+          'StateToggle',
+          named: {'toggle': Lit(str(_sk('${a.id}:modal'))), 'action': const Lit("'close'"), 'child': bdWidget},
+        );
+      } else {
+        scrim = Call(
+          'GestureDetector',
+          named: {'behavior': const Lit('HitTestBehavior.opaque'), 'child': bdWidget},
+          ctorConst: false,
+        );
+      }
+      return Call(
+        'Positioned.fill',
+        named: {
+          'child': Call(
+            'Stack',
+            named: {
+              'clipBehavior': const Lit('Clip.none'),
+              'children': ListX([
+                Call('Positioned.fill', named: {'child': scrim}),
+                _positionedDialog(a, cb),
+              ]),
+            },
+          ),
+        },
+      );
+    }
+    return _positioned(a, cb);
+  }
+
+  /// Positions a modal `<dialog>` inside its viewport `Stack`.
+  /// Handles CSS UA modal centering (`inset: 0; margin: auto; width/height: fit-content;
+  /// max-width/height: calc(100% - 6px - 2em)`) without stretching shrink-to-fit axes
+  /// to fill the viewport.
+  X _positionedDialog(Node a, Node cb) {
+    bool isSet(String s) => a[s] != null && a[s] != 'auto';
+    bool isAutoMargin(String s) => parseLen(a['margin-$s'])?.isAuto ?? false;
+    final autoCenterX = isSet('left') && isSet('right') && isAutoMargin('left') && isAutoMargin('right');
+    final autoCenterY = isSet('top') && isSet('bottom') && isAutoMargin('top') && isAutoMargin('bottom');
+    final w = _bb(a, 'width', horizontal: true);
+    final h = _bb(a, 'height', horizontal: false);
+    final shrinkW = w == null || w.isAuto || w.keyword != null;
+    final shrinkH = h == null || h.isAuto || h.keyword != null;
+    if (!((autoCenterX && shrinkW) || (autoCenterY && shrinkH))) {
+      return _positioned(a, cb);
+    }
+    Len? insetLen(String s) {
+      final l = parseLen(a[s]);
+      return (l == null || l.keyword != null) ? null : l;
+    }
+
+    final lLen = insetLen('left');
+    final rLen = insetLen('right');
+    final tLen = insetLen('top');
+    final bLen = insetLen('bottom');
+    final maxW = _bb(a, 'max-width', horizontal: true);
+    final maxH = _bb(a, 'max-height', horizontal: false);
+    final minW = _bb(a, 'min-width', horizontal: true);
+    final minH = _bb(a, 'min-height', horizontal: false);
+    final wShare = w != null && w.keyword == null && w.share != null;
+    final hShare = h != null && h.keyword == null && h.share != null;
+    final needsBox =
+        (maxW != null && maxW.share != null) ||
+        (maxH != null && maxH.share != null) ||
+        (minW != null && minW.share != null) ||
+        (minH != null && minH.share != null) ||
+        wShare ||
+        hShare;
+
+    X dialogBox = _box(a, Ctx(Parent.stack, tightW: w?.isPx ?? false, tightH: h?.isPx ?? false));
+    final ax = autoCenterX ? 0.0 : (lLen == null && rLen != null ? 1.0 : -1.0);
+    final ay = autoCenterY ? 0.0 : (tLen == null && bLen != null ? 1.0 : -1.0);
+
+    X wrapAligned(X inner) {
+      if (ax == 0.0 && ay == 0.0) {
+        return Call('Center', named: {'child': inner});
+      }
+      return Call(
+        'Align',
+        named: {
+          'alignment': Call('Alignment', pos: [nx(ax), nx(ay)]),
+          'child': inner,
+        },
+      );
+    }
+
+    X content;
+    if (needsBox) {
+      String dimExpr(Len l, String extent) =>
+          l.isFixed ? _nonNegLenX(l).render(false) : '(${_shareOf(l, extent)}).clamp(0.0, double.infinity).toDouble()';
+      final cons = <String, X?>{};
+      if (minW != null && minW.share != null) cons['minWidth'] = Lit(dimExpr(minW, 'box.maxWidth'), k: false);
+      if (maxW != null && maxW.share != null) cons['maxWidth'] = Lit(dimExpr(maxW, 'box.maxWidth'), k: false);
+      if (minH != null && minH.share != null) cons['minHeight'] = Lit(dimExpr(minH, 'box.maxHeight'), k: false);
+      if (maxH != null && maxH.share != null) cons['maxHeight'] = Lit(dimExpr(maxH, 'box.maxHeight'), k: false);
+      if (wShare) {
+        dialogBox = Call('SizedBox', named: {'width': Lit(dimExpr(w, 'box.maxWidth'), k: false), 'child': dialogBox});
+      }
+      if (hShare) {
+        dialogBox = Call('SizedBox', named: {'height': Lit(dimExpr(h, 'box.maxHeight'), k: false), 'child': dialogBox});
+      }
+      if (cons.isNotEmpty) {
+        dialogBox = Call(
+          'ConstrainedBox',
+          named: {
+            'constraints': Call('BoxConstraints', named: cons),
+            'child': dialogBox,
+          },
+        );
+      }
+      content = Call('LayoutBuilder', named: {'builder': Fn('context, box', wrapAligned(dialogBox))});
+    } else {
+      content = wrapAligned(dialogBox);
+    }
+
+    final allZero =
+        (lLen == null || (lLen.isPx && lLen.px == 0)) &&
+        (rLen == null || (rLen.isPx && rLen.px == 0)) &&
+        (tLen == null || (tLen.isPx && tLen.px == 0)) &&
+        (bLen == null || (bLen.isPx && bLen.px == 0));
+    if (allZero) {
+      return Call('Positioned.fill', named: {'child': content});
+    }
+    return Call(
+      'Positioned',
+      named: {
+        'left': lLen != null && lLen.isFixed ? _lenX(lLen) : nx(0),
+        'top': tLen != null && tLen.isFixed ? _lenX(tLen) : nx(0),
+        'right': rLen != null && rLen.isFixed ? _lenX(rLen) : nx(0),
+        'bottom': bLen != null && bLen.isFixed ? _lenX(bLen) : nx(0),
+        'child': content,
+      },
+    );
+  }
+
+  /// The box that fixed [a] is built in: the root, whose layer lies over the
+  /// document or under it, or the box [a] paints over the background of and
+  /// under the flow of ([_flowOver]) where a background lies between them. The
+  /// body's is the canvas's where the root has none, and is under every box.
+  Node _fixedHost(Node a) {
+    final root = page.root;
+    final over = options.referenceOnly ? null : _flowOver(a);
+    if (over == null) return root;
+    final canvas = _canvasSource();
+    final host = identical(over, root) ? canvas ?? root : over;
+    if (tagHooks.contains(host.tag) || !const {'block', 'flow-root', 'flex', 'grid'}.contains(_display(host))) {
+      return root;
+    }
+    for (Node? p = host; p != null; p = p.parent) {
+      if (_paintsBox(p)) return host;
+    }
+    return root;
+  }
+
+  /// Whether fixed [a], built beside the document's flow, paints under it.
+  bool _paintsUnderRoot(Node a) => !options.referenceOnly && _flowOver(a) != null;
+}
+
+/// Evaluates a CSS `<integer>` property value (`z-index`, `order`), folding
+/// static `calc(...)`/`min(...)`/`max(...)`/`clamp(...)` expressions such as
+/// Tailwind v4's `z-index: calc(-10)`.
+int _cssInt(String? raw) {
+  if (raw == null || raw.isEmpty) return 0;
+  final trimmed = raw.trim();
+  final direct = int.tryParse(trimmed);
+  if (direct != null) return direct;
+  final low = trimmed.toLowerCase();
+  if (low.startsWith('calc(') || low.startsWith('min(') || low.startsWith('max(') || low.startsWith('clamp(')) {
+    final v = _evalCssExpr(low, angle: false);
+    if (v != null && v.isFinite) return v.round();
+  }
+  return 0;
 }

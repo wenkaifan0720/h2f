@@ -1,0 +1,765 @@
+part of '../emitter.dart';
+
+/// Native form control detection, sizing, and line-level rendering.
+extension _Controls on Emitter {
+  bool _baselineAtBottom(Node n) {
+    if (n.tag == 'textarea' || n.tag == 'progress' || n.tag == 'meter') return true;
+    if (n.tag == 'input' && const {'checkbox', 'radio', 'range', 'color'}.contains(_controlKind(n))) return true;
+    final ox = n['overflow-x'] ?? n['overflow'], oy = n['overflow-y'] ?? n['overflow'];
+    bool hides(String? o) => o != null && o != 'visible' && o != 'clip';
+    return (hides(ox) || hides(oy)) && _display(n) == 'inline-block';
+  }
+
+  String _controlKind(Node n) => '${n.control?['kind'] ?? n.attrs['type'] ?? n.tag}'.toLowerCase();
+
+  (List<({String label, String value, bool disabled})>, int)? _selectOptions(Node n) {
+    final raw = n.control?['options'];
+    if (raw is! List || raw.isEmpty) return null;
+    final opts = <({String label, String value, bool disabled})>[];
+    var initIdx = -1;
+    for (final item in raw) {
+      if (item is String) {
+        opts.add((label: item, value: item, disabled: false));
+        continue;
+      }
+      if (item is! Map) continue;
+      final label = '${item['label'] ?? item['value'] ?? ''}'.trim();
+      if (item['selected'] == true) initIdx = opts.length;
+      opts.add((label: label, value: '${item['value'] ?? label}', disabled: item['disabled'] == true));
+    }
+    if (initIdx < 0 && n.control?['value'] != null) {
+      initIdx = opts.indexWhere((o) => !o.disabled && o.value == n.control!['value']);
+    }
+    if (initIdx < 0) initIdx = opts.indexWhere((o) => !o.disabled);
+    return opts.isEmpty ? null : (opts, math.max(0, initIdx));
+  }
+
+  X? _firstGradientColor(String? bgImage) {
+    if (bgImage == null || bgImage == 'none') return null;
+    final m = RegExp(r'rgba?\([^)]+\)|#[0-9a-fA-F]{3,8}').firstMatch(bgImage);
+    return m == null ? null : _color(m[0]);
+  }
+
+  /// Whether [n] is rendered as a text-bearing control line (with an alphabetic
+  /// text baseline), independent of widget construction.
+  bool _hasTextControlLine(Node n) {
+    final c = n.control;
+    if (c == null) return false;
+    final kind = _controlKind(n);
+    if (n.tag == 'input' &&
+        kind == 'file' &&
+        !_isSrHiddenInput(n) &&
+        !((px(n['width']) ?? 99) <= 2 && (px(n['height']) ?? 99) <= 2)) {
+      return true;
+    }
+    return n.tag == 'textarea' || n.tag == 'select' || (n.tag == 'input' && _lineInputs.contains(kind));
+  }
+
+  /// Side-effect-free predicate mirroring `_controlLine(n) != null` without
+  /// constructing widgets or querying layout helpers (preventing recursion
+  /// cycles between `_controlLine`, `_widthFromAbove`, and `_leastZero`).
+  bool _hasControlLine(Node n) {
+    if (!options.referenceOnly &&
+        (n.tag == 'progress' || n.tag == 'meter') &&
+        n.kids.isEmpty &&
+        (n['background-image'] ?? 'none') == 'none') {
+      final isProgress = n.tag == 'progress';
+      final hasValAttr = n.attrs.containsKey('value') || (n.control != null && n.control!['value'] != null);
+      if (!isProgress || hasValAttr) return true;
+    }
+    final c = n.control;
+    if (c == null) return false;
+    final kind = _controlKind(n);
+    if (n.tag == 'input' &&
+        (kind == 'checkbox' || kind == 'radio') &&
+        !options.referenceOnly &&
+        (n['appearance'] ?? 'auto') != 'none' &&
+        !_isSrHiddenInput(n)) {
+      return true;
+    }
+    if (n.tag == 'input' && kind == 'range' && !options.referenceOnly && !_isDisabled(n) && !_isSrHiddenInput(n)) {
+      return true;
+    }
+    return _hasTextControlLine(n);
+  }
+
+  /// What a control shows on its one line (a textarea, its lines): the
+  /// value, a select's chosen option, or the placeholder in its
+  /// `::placeholder` colour; null for a control that draws no text.
+  X? _controlLine(Node n) {
+    // HTML5 `<progress>` and `<meter>` (HTML §§4.10.13–14): render determinate
+    // value bars using stock Flutter `Align` + `FractionallySizedBox` + `ColoredBox`
+    // with Flutter semantics. Indeterminate progress has no numeric value.
+    if (!options.referenceOnly &&
+        (n.tag == 'progress' || n.tag == 'meter') &&
+        n.kids.isEmpty &&
+        (n['background-image'] ?? 'none') == 'none') {
+      final isProgress = n.tag == 'progress';
+      final hasValAttr = n.attrs.containsKey('value') || (n.control != null && n.control!['value'] != null);
+      final indeterminate = isProgress && !hasValAttr;
+      double? numAttr(String key) {
+        final ctrlVal = n.control?[key];
+        if (ctrlVal is num) return ctrlVal.toDouble();
+        return double.tryParse(n.attrs[key] ?? '');
+      }
+
+      final double frac;
+      final String? meterRegion;
+      if (isProgress) {
+        final rawMax = numAttr('max');
+        final maxVal = (rawMax != null && rawMax > 0) ? rawMax : 1.0;
+        final val = (numAttr('value') ?? 0.0).clamp(0.0, maxVal);
+        frac = val / maxVal;
+        meterRegion = null;
+      } else {
+        final minVal = numAttr('min') ?? 0.0;
+        final maxVal = math.max(minVal, numAttr('max') ?? math.max(minVal, 1.0));
+        final val = (numAttr('value') ?? 0.0).clamp(minVal, maxVal);
+        final low = (numAttr('low') ?? minVal).clamp(minVal, maxVal);
+        final high = math.max(low, (numAttr('high') ?? maxVal).clamp(minVal, maxVal));
+        final opt = (numAttr('optimum') ?? (minVal + maxVal) / 2).clamp(minVal, maxVal);
+        frac = maxVal > minVal ? (val - minVal) / (maxVal - minVal) : 0.0;
+        if (opt < low) {
+          meterRegion = val <= low ? 'optimum' : (val <= high ? 'suboptimum' : 'even-less-good');
+        } else if (high < opt) {
+          meterRegion = high <= val ? 'optimum' : (low <= val ? 'suboptimum' : 'even-less-good');
+        } else {
+          meterRegion = (low <= val && val <= high) ? 'optimum' : 'suboptimum';
+        }
+      }
+      final partStyle = n.parts?[isProgress ? 'progress-value' : 'meter-$meterRegion'];
+      final trackPart = n.parts?[isProgress ? 'progress-bar' : 'meter-bar'];
+      final defaultBarHex = isProgress
+          ? '0xFF0075FF'
+          : switch (meterRegion) {
+              'suboptimum' => '0xFFF59E0B',
+              'even-less-good' => '0xFFEF4444',
+              _ => '0xFF4CAF50',
+            };
+      final barColor =
+          _color(partStyle?['background-color']) ??
+          _color(n['accent-color']) ??
+          (isProgress ? _color(n['color']) : null) ??
+          Call('Color', pos: [Lit(defaultBarHex)]);
+      final trackBgRaw = trackPart?['background-color'];
+      final trackBg =
+          _color(trackBgRaw ?? n['background-color']) ??
+          (isProgress ? Call('Color', pos: [const Lit('0x33767676')]) : null);
+      final trackRadiusPx =
+          parseRadiusLen(trackPart?['border-top-left-radius'] ?? n['border-top-left-radius'])?.px ??
+          (isProgress ? 4.0 : 0.0);
+      final cw = _bb(n, 'width', horizontal: true);
+      final ch = _bb(n, 'height', horizontal: false);
+      final boundedW =
+          (cw != null && cw.isPx) ||
+          (cw != null && cw.share != null && _display(n) == 'block' && _widthFromAbove(n, forLayout: true));
+      final boundedH = ch != null && ch.isPx;
+      final fs = px((n.text ?? _inheritedText(n))['font-size']) ?? 16.0;
+      final defaultW = isProgress ? fs * 10 : fs * 5;
+      final defaultH = fs;
+      X bar = indeterminate
+          ? Call(
+              'LinearProgressIndicator',
+              named: {
+                'color': barColor,
+                'backgroundColor': Call('Color', pos: [const Lit('0x00000000')]),
+              },
+            )
+          : frac <= 0
+          ? Call('SizedBox.shrink')
+          : Call(
+              'Align',
+              named: {
+                'alignment': const Lit('AlignmentDirectional.centerStart'),
+                'child': Call(
+                  'FractionallySizedBox',
+                  named: {
+                    'widthFactor': nx(double.parse(frac.toStringAsFixed(4))),
+                    'heightFactor': const Lit('1'),
+                    'child': Call('ColoredBox', named: {'color': barColor}),
+                  },
+                ),
+              },
+            );
+      if (trackBg != null) {
+        if (trackRadiusPx > 0) {
+          final radX = Call(
+            'BorderRadius.all',
+            pos: [
+              Call('Radius.circular', pos: [nx(trackRadiusPx)]),
+            ],
+          );
+          if (frac > 0 || indeterminate) {
+            bar = Call('ClipRRect', named: {'borderRadius': radX, 'child': bar});
+          }
+          bar = Call(
+            'DecoratedBox',
+            named: {
+              'decoration': Call('BoxDecoration', named: {'color': trackBg, 'borderRadius': radX}),
+              'child': bar,
+            },
+          );
+        } else {
+          bar = Call('ColoredBox', named: {'color': trackBg, 'child': bar});
+        }
+      }
+      if (!boundedW || !boundedH) {
+        bar = Call(
+          'SizedBox',
+          named: {if (!boundedW) 'width': nx(defaultW), if (!boundedH) 'height': nx(defaultH), 'child': bar},
+        );
+      }
+      final ariaLabel = n.label?.trim();
+      final labelArg = ariaLabel != null && ariaLabel.isNotEmpty ? Lit.string(ariaLabel) : null;
+      return Call(
+        'Semantics',
+        named: {
+          if (labelArg != null) 'label': labelArg,
+          if (!indeterminate) 'value': Lit(str('${(frac * 100).round()}%')),
+          'child': bar,
+        },
+        ctorConst: false,
+      );
+    }
+
+    final c = n.control;
+    if (c == null) return null;
+    final kind = _controlKind(n);
+    if (n.tag == 'input' &&
+        (kind == 'checkbox' || kind == 'radio') &&
+        !options.referenceOnly &&
+        (n['appearance'] ?? 'auto') != 'none' &&
+        !_isSrHiddenInput(n)) {
+      final customAccent = _color(n['accent-color']);
+      final isDefaultAccent = customAccent == null || customAccent.render(false) == 'const Color(0xFF0075FF)';
+      final hasAccentVariant = _variesProp(n, 'accent-color');
+      final isDisabled = _isDisabled(n);
+      final ariaLabel = n.label?.trim();
+      final labelArg = ariaLabel != null && ariaLabel.isNotEmpty ? Lit.string(ariaLabel) : null;
+      final isRadio = kind == 'radio';
+      Call buildControl(X stateExpr) => Call(
+        isRadio ? 'HtmlRadio' : 'HtmlCheckbox',
+        named: {
+          if (isRadio) 'selected': stateExpr else 'checked': stateExpr,
+          if (!isDefaultAccent || hasAccentVariant)
+            'accentColor': customAccent ?? Call('Color', pos: [const Lit('0xFF0075FF')]),
+          if (labelArg != null) 'label': labelArg,
+          if (isDisabled) 'enabled': const Lit('false'),
+        },
+      );
+
+      final initChecked = c['checked'] == true || n.attrs.containsKey('checked');
+      final isChecked =
+          n.active.any((k) => k == '${n.id}:checked' || k.endsWith(' ${n.id}:checked')) ||
+          (initChecked && !n.active.any((k) => k == '${n.id}:not(:checked)' || k.endsWith(' ${n.id}:not(:checked)')));
+      final orig = (n.id == null ? null : _origin[n.id]) ?? n;
+      final selfCheckedInStates =
+          n.id != null &&
+          orig.states.keys.any((k) => k.contains('${n.id}:checked') || k.contains('${n.id}:not(:checked)'));
+      final inRadioGroup =
+          isRadio &&
+          n.id != null &&
+          (() {
+            final rname = n.attrs['name']?.trim();
+            if (rname == null || rname.isEmpty) return false;
+            final formId = _enclosingForm(n)?.id ?? '';
+            var total = 0;
+            var enabledPeers = 0;
+            for (final e in _elements) {
+              if (e.tag == 'input' &&
+                  (e.attrs['type'] ?? '').toLowerCase() == 'radio' &&
+                  e.attrs['name']?.trim() == rname &&
+                  (_enclosingForm(e)?.id ?? '') == formId) {
+                total++;
+                if (!_isDisabled(e)) enabledPeers++;
+              }
+            }
+            return total >= 2 && enabledPeers >= 1;
+          })();
+      if (options.states && !options.keys && (!isDisabled || inRadioGroup) && n.id != null && !selfCheckedInStates) {
+        final flipKey = initChecked ? '${n.id}:not(:checked)' : '${n.id}:checked';
+        final holder = _so(n.id!);
+        _stateHolders.add(holder);
+        _usesStates = true;
+        return buildControl(
+          Call(
+            'context.stateOf',
+            pos: [
+              Lit.string(holder),
+              Lit('$initChecked'),
+              MapX([_sk(flipKey)], [Lit('${!initChecked}')]),
+            ],
+            ctorConst: false,
+          ),
+        );
+      }
+      return buildControl(Lit('$isChecked'));
+    }
+    if (n.tag == 'input' && kind == 'range' && !options.referenceOnly && !_isDisabled(n) && !_isSrHiddenInput(n)) {
+      final minVal = double.tryParse(n.attrs['min'] ?? '') ?? 0.0;
+      var maxVal = double.tryParse(n.attrs['max'] ?? '') ?? 100.0;
+      if (maxVal <= minVal) maxVal = minVal + 100.0;
+      final stepRaw = double.tryParse(n.attrs['step'] ?? '');
+      final stepVal = stepRaw == null ? 1.0 : (stepRaw <= 0 ? 0.0 : stepRaw);
+      final rawVal = double.tryParse('${c['value'] ?? n.attrs['value'] ?? ''}');
+      final initVal = (rawVal ?? (minVal + maxVal) / 2).clamp(minVal, maxVal);
+      final bgImg = n['background-image'];
+      final accent =
+          _color(n.parts?['slider-thumb']?['background-color']) ??
+          _color(n['accent-color']) ??
+          _firstGradientColor(bgImg);
+      final hasGradientBg = bgImg != null && bgImg != 'none';
+      final trackBg = _color(n['background-color']);
+      final isNative = (n['appearance'] ?? 'auto') != 'none';
+      final rawBg = n['background-color']?.trim().toLowerCase();
+      final isDefaultNativeBg =
+          rawBg == null ||
+          rawBg == 'rgb(255, 255, 255)' ||
+          rawBg == 'rgba(255, 255, 255, 1)' ||
+          rawBg == '#ffffff' ||
+          rawBg == '#fff' ||
+          rawBg == 'white' ||
+          rawBg == 'transparent' ||
+          rawBg == 'rgba(0, 0, 0, 0)';
+      final hasRangeVariant =
+          _variesProp(n, 'appearance') || _variesProp(n, 'background-color') || _variesProp(n, 'background-image');
+      final hasSolidCustomTrack = !isNative && !hasGradientBg && trackBg != null;
+      final showTrackColor = isNative && trackBg != null && !isDefaultNativeBg;
+      final rangeMeta = _formFieldMeta(n);
+      return Call(
+        'HtmlRangeInput',
+        named: {
+          if (minVal != 0) 'min': Lit(fmt(minVal)),
+          if (maxVal != 100) 'max': Lit(fmt(maxVal)),
+          'initialValue': Lit(fmt(initVal)),
+          if (stepVal != 1) 'step': Lit(fmt(stepVal)),
+          'accentColor': accent,
+          'trackColor': _color(n.parts?['slider-track']?['background-color']) ?? (showTrackColor ? trackBg : null),
+          if (hasRangeVariant || isNative) 'thumbSize': isNative ? const Lit('16') : const Lit('18'),
+          if (hasRangeVariant || isNative || hasSolidCustomTrack)
+            'solidThumb': (isNative || hasSolidCustomTrack) ? const Lit('true') : const Lit('false'),
+          if (hasRangeVariant || isNative || (!hasGradientBg && trackBg == null))
+            'paintTrackAtRest': (isNative || (!hasGradientBg && trackBg == null))
+                ? const Lit('true')
+                : const Lit('false'),
+          if (hasRangeVariant || hasSolidCustomTrack)
+            'paintTrackOnDrag': hasSolidCustomTrack ? const Lit('false') : const Lit('true'),
+          if (rangeMeta != null) 'fieldName': Lit.string(rangeMeta.name),
+          if (rangeMeta != null && rangeMeta.order != 0) 'fieldOrder': Lit('${rangeMeta.order}'),
+        },
+      );
+    }
+    if (n.tag == 'input' &&
+        kind == 'file' &&
+        !_isSrHiddenInput(n) &&
+        !((px(n['width']) ?? 99) <= 2 && (px(n['height']) ?? 99) <= 2)) {
+      final fb = n.fileButton;
+      final t = n.text ?? _inheritedText(n);
+      final btnStyle = fb != null
+          ? <String, String>{
+              ...fb.style,
+              'display': 'inline-flex',
+              'align-items': 'center',
+              'justify-content': 'center',
+              'box-sizing': 'border-box',
+              'white-space': 'nowrap',
+            }
+          : <String, String>{
+              'display': 'inline-flex',
+              'align-items': 'center',
+              'justify-content': 'center',
+              'box-sizing': 'border-box',
+              'background-color': 'rgb(239, 239, 239)',
+              'border-top-width': '1px',
+              'border-right-width': '1px',
+              'border-bottom-width': '1px',
+              'border-left-width': '1px',
+              'border-top-style': 'solid',
+              'border-right-style': 'solid',
+              'border-bottom-style': 'solid',
+              'border-left-style': 'solid',
+              'border-top-color': 'rgb(118, 118, 118)',
+              'border-right-color': 'rgb(118, 118, 118)',
+              'border-bottom-color': 'rgb(118, 118, 118)',
+              'border-left-color': 'rgb(118, 118, 118)',
+              'border-top-left-radius': '2px',
+              'border-top-right-radius': '2px',
+              'border-bottom-right-radius': '2px',
+              'border-bottom-left-radius': '2px',
+              'padding-top': '1px',
+              'padding-bottom': '1px',
+              'padding-left': '6px',
+              'padding-right': '6px',
+              'margin-right': '4px',
+              'white-space': 'nowrap',
+            };
+      final btnText = fb?.text ?? <String, String>{...t, 'color': btnStyle['color'] ?? 'rgb(0, 0, 0)'};
+      final btnMarginR = px(btnStyle['margin-right'] ?? '') ?? 4.0;
+      btnStyle.remove('margin-right');
+      btnStyle.remove('margin-left');
+      btnStyle.remove('margin-top');
+      btnStyle.remove('margin-bottom');
+      final btnNode = Node(
+        id: null,
+        tag: 'button',
+        name: null,
+        attrs: const {},
+        style: btnStyle,
+        text: {...btnText, 'white-space': 'pre', 'white-space-collapse': 'preserve', 'text-wrap-mode': 'nowrap'},
+        svg: null,
+        parent: n,
+      )..kids.add(Run(n.attrs.containsKey('multiple') ? 'Choose Files' : 'Choose File'));
+      final statusNode = Node(
+        id: null,
+        tag: 'span',
+        name: null,
+        attrs: const {},
+        style: const {'display': 'block'},
+        text: {
+          ...t,
+          'line-height': '${fmt(_lineHeightPx(t))}px',
+          'white-space': 'pre',
+          'white-space-collapse': 'preserve',
+          'text-wrap-mode': 'nowrap',
+        },
+        svg: null,
+        parent: n,
+      )..kids.add(Run('No file chosen'));
+      final btnW = _box(btnNode, const Ctx(Parent.row));
+      final statusW = Call('Flexible', named: {'child': _text(statusNode, statusNode.kids)});
+      return Call(
+        'Row',
+        named: {
+          'mainAxisSize': const Lit('MainAxisSize.min'),
+          'crossAxisAlignment': const Lit('CrossAxisAlignment.center'),
+          'children': ListX([
+            btnW,
+            if (btnMarginR > 0) Call('SizedBox', named: {'width': nx(btnMarginR)}),
+            statusW,
+          ]),
+        },
+      );
+    }
+    final area = n.tag == 'textarea';
+    if (!area && n.tag != 'select' && !(n.tag == 'input' && _lineInputs.contains(kind))) return null;
+    var value = '${(n.tag == 'select' ? c['selectedLabel'] : c['value']) ?? ''}';
+    if (kind == 'password') value = '•' * value.length;
+    // HTML §4.10.5.1.12: `<input type="date">` stores ISO YYYY-MM-DD but renders
+    // in locale short form (en-US MM/DD/YYYY in Chrome).
+    if (kind == 'date') {
+      final m = RegExp(r'^(\d{4})-(\d{2})-(\d{2})$').firstMatch(value.trim());
+      if (m != null) value = '${m[2]}/${m[3]}/${m[1]}';
+    }
+    final placeholder = '${c['placeholder'] ?? ''}';
+    final hint = value.isEmpty && placeholder.isNotEmpty;
+    final t = n.text ?? _inheritedText(n);
+    final ph = n.placeholder;
+    final line = Node(
+      id: null,
+      tag: 'div',
+      name: null,
+      attrs: const {},
+      style: const {'display': 'block'},
+      text: {
+        ...t,
+        // `normal` as Blink takes it: the face's rounded ascent and descent.
+        'line-height': '${fmt(_lineHeightPx(t))}px',
+        if (!area) ...{'white-space': 'pre', 'white-space-collapse': 'preserve', 'text-wrap-mode': 'nowrap'},
+        if (hint) 'color': ph?.text?['color'] ?? ph?['color'] ?? 'rgb(117, 117, 117)',
+        if (const {'submit', 'button', 'reset'}.contains(kind)) 'text-align': 'center',
+      },
+      svg: null,
+      parent: n,
+    );
+    // An empty one is a line tall all the same.
+    line.kids.add(Run(hint ? placeholder : (value.isEmpty ? '\u{200b}' : value)));
+    var text = _text(line, line.kids);
+    // Skia rounds a single-line control's fractional line-height (e.g.
+    // `16px * 1.4 = 22.4px` -> `22px`), causing cumulative drift across stacked
+    // form fields when `height: auto`. Keep exact CSS line height via `LineBox`.
+    if (!area && !options.referenceOnly) {
+      final ch = _bb(n, 'height', horizontal: false);
+      final ctlLh = _lineHeightPx(t);
+      bool isSizedLine(X x) =>
+          x is Call &&
+          (x.name == 'LineBox' ||
+              x.name == 'ConstrainedBox' ||
+              ((x.name == 'IntrinsicWidth' || x.name == 'Transform.translate') &&
+                  x.named['child'] != null &&
+                  isSizedLine(x.named['child']!)));
+      final alreadyLineBox = isSizedLine(text);
+      if (!alreadyLineBox && (ch == null || ch.isAuto) && (ctlLh - ctlLh.roundToDouble()).abs() >= 0.15) {
+        final (a, d, _, _) = _fontBox(t);
+        final half = ((ctlLh - a - d) / 2).floorToDouble();
+        _usesCssBox = true;
+        text = Call(
+          'LineBox',
+          named: {
+            'keepWords': const Lit('false'),
+            'lineHeight': nx(double.parse(ctlLh.toStringAsFixed(4))),
+            'ascent': nx(double.parse((a + half).toStringAsFixed(4))),
+            'child': text,
+          },
+        );
+      }
+      // Blink renders a native calendar picker indicator on the trailing edge of
+      // date/month/week/datetime-local inputs even with `appearance: none`,
+      // unless suppressed by `::-webkit-calendar-picker-indicator { display: none }`.
+      if (n.tag == 'input' && const {'date', 'month', 'week', 'datetime-local'}.contains(kind)) {
+        final pickerPart = n.parts?['calendar-picker-indicator'];
+        final hidePicker =
+            pickerPart != null &&
+            (pickerPart['display'] == 'none' ||
+                pickerPart['visibility'] == 'hidden' ||
+                (_opacity(pickerPart['opacity']) ?? 1.0) <= 0.01);
+        final cw = _bb(n, 'width', horizontal: true);
+        final mw = _bb(n, 'max-width', horizontal: true);
+        final insetH = (_padding(n) + _border(n)).h;
+        final ancRoomW = _ancestorRoomW(n, allowRootFloor: false, bandFloor: true);
+        final double? ownW = cw == null
+            ? null
+            : (cw.isPx
+                  ? cw.px
+                  : (cw.share != null && cw.px == 0 && !cw.viewport && ancRoomW != null ? ancRoomW * cw.share! : null));
+        final double? capW = mw == null || mw.keyword == 'none'
+            ? null
+            : (mw.isPx
+                  ? mw.px
+                  : (mw.share != null && mw.px == 0 && !mw.viewport && ancRoomW != null ? ancRoomW * mw.share! : null));
+        double? effOuterW = ownW;
+        if (capW != null) effOuterW = effOuterW == null ? capW : math.min(effOuterW, capW);
+        final double? innerCapW = effOuterW != null
+            ? effOuterW - insetH
+            : (ancRoomW != null ? ancRoomW - insetH : null);
+        final tooNarrow = innerCapW != null && innerCapW < 24.0;
+        if (!hidePicker && !tooNarrow) {
+          final iconColor = _color(pickerPart?['color']) ?? (c['nativeColor'] == true ? null : _color(n['color']));
+          final icon = Call('HtmlDatePickerIcon', named: {'color': iconColor});
+          final boundedW = _widthFromAbove(n, forLayout: true);
+          text = Call('HtmlDateField', named: {if (boundedW) 'expand': const Lit('true'), 'icon': icon, 'child': text});
+        }
+      }
+      // Blink UA stylesheet (`input::-webkit-datetime-edit-fields-wrapper`):
+      // temporal picker inputs wrap their editable fields with `padding: 1px 0`
+      // (+2px vertical content height when `height: auto`).
+      if ((ch == null || ch.isAuto) &&
+          n.tag == 'input' &&
+          const {'date', 'time', 'month', 'week', 'datetime-local'}.contains(kind)) {
+        text = Call(
+          'Padding',
+          named: {
+            'padding': Call('EdgeInsets.symmetric', named: {'vertical': nx(1)}),
+            'child': text,
+          },
+        );
+      }
+    }
+    final editable =
+        !options.referenceOnly &&
+        !_isDisabled(n) &&
+        !n.attrs.containsKey('readonly') &&
+        (area ||
+            (n.tag == 'input' && const {'text', 'email', 'password', 'search', 'tel', 'url', 'number'}.contains(kind)));
+    if (editable) {
+      final align = switch (t['text-align']) {
+        'center' || '-webkit-center' => 'TextAlign.center',
+        'right' || 'end' || '-webkit-right' => 'TextAlign.right',
+        'justify' => 'TextAlign.justify',
+        _ => null,
+      };
+      final owned = n.id != null && options.states ? _owned[n.id] : null;
+      final ownerName = n.id != null ? _so(n.id!) : null;
+      X? onFocusChanged;
+      if (ownerName != null && owned != null && (owned.contains('focus') || owned.contains('focus-within'))) {
+        _usesStates = true;
+        onFocusChanged = Fn(
+          'focused',
+          Call(
+            'CssStates.setOwnerState',
+            pos: [const Lit('context'), Lit(str(ownerName)), const Lit("'focus'"), const Lit('focused')],
+            ctorConst: false,
+          ),
+        );
+      }
+      X? onEmptyChanged;
+      if (ownerName != null &&
+          owned != null &&
+          (owned.contains('placeholder-shown') || owned.contains('not(:placeholder-shown)'))) {
+        _usesStates = true;
+        final neg = owned.contains('not(:placeholder-shown)');
+        onEmptyChanged = Fn(
+          'empty',
+          Call(
+            'CssStates.setOwnerState',
+            pos: [
+              const Lit('context'),
+              Lit(str(ownerName)),
+              Lit(str(neg ? 'not(:placeholder-shown)' : 'placeholder-shown')),
+              Lit(neg ? '!empty' : 'empty'),
+            ],
+            ctorConst: false,
+          ),
+        );
+      }
+      final kbType = switch (kind) {
+        'email' => 'TextInputType.emailAddress',
+        'number' => 'TextInputType.number',
+        'tel' => 'TextInputType.phone',
+        'url' => 'TextInputType.url',
+        _ => null,
+      };
+      final textMeta = _formFieldMeta(n);
+      final textLabel = n.label?.trim();
+      text = Call(
+        'HtmlTextInput',
+        named: {
+          'restChild': text,
+          if (value.isNotEmpty) 'initialValue': Lit.string(value),
+          if (placeholder.isNotEmpty) 'placeholder': Lit.string(placeholder),
+          'style': _textStyle(t, emoji: false, node: n),
+          if (align != null) 'textAlign': Lit(align),
+          if (kind == 'password') 'obscureText': const Lit('true'),
+          if (area) 'multiline': const Lit('true'),
+          if (kbType != null) 'keyboardType': Lit(kbType),
+          if (textMeta != null) 'fieldName': Lit.string(textMeta.name),
+          if (textMeta != null && textMeta.order != 0) 'fieldOrder': Lit('${textMeta.order}'),
+          if (textLabel != null && textLabel.isNotEmpty) 'label': Lit.string(textLabel),
+          if (onFocusChanged != null) 'onFocusChanged': onFocusChanged,
+          if (onEmptyChanged != null) 'onEmptyChanged': onEmptyChanged,
+        },
+      );
+    } else if (n.tag == 'select' &&
+        !options.referenceOnly &&
+        !n.attrs.containsKey('disabled') &&
+        _selectOptions(n) != null) {
+      final hasCustomBg = n['background-image'] != null && n['background-image'] != 'none';
+      final nativeSelect = (n['appearance'] ?? 'auto') != 'none' && !hasCustomBg;
+      text = Call(
+        'HtmlSelectValue',
+        named: {
+          'restChild': text,
+          'style': _textStyle(t, emoji: false, node: n),
+          if (nativeSelect) 'showChevron': const Lit('true'),
+        },
+      );
+      if (nativeSelect) {
+        final h = _bb(n, 'height', horizontal: false);
+        final minH = parseLen(n['min-height']);
+        final autoH = (h == null || h.isAuto) && (minH == null || minH.isAuto || minH.isZero);
+        text = Call(
+          'Padding',
+          named: {
+            'padding': Call(
+              'EdgeInsetsDirectional.fromSTEB',
+              pos: [nx(4), nx(autoH ? 1 : 0), nx(0), nx(autoH ? 1 : 0)],
+            ),
+            'child': text,
+          },
+        );
+        if (_rtl(n)) {
+          text = Call('Directionality', named: {'textDirection': const Lit('TextDirection.rtl'), 'child': text});
+        }
+      }
+    }
+    // HTML §15.5.3 (single-line text/button input controls): the inner line box
+    // is vertically centered inside the control's content box, carrying its
+    // alphabetic baseline with it.
+    if (!area && (n.tag == 'input' || (!options.referenceOnly && n.tag == 'select'))) {
+      if (!options.referenceOnly) {
+        final h = _bb(n, 'height', horizontal: false);
+        final minH = parseLen(n['min-height']);
+        if ((h == null || h.isAuto) && (minH == null || minH.isAuto || minH.isZero)) {
+          return text;
+        }
+        if (h != null && h.isPx && h.px - (_padding(n) + _border(n)).v >= _lineHeightPx(t) - 0.01) {
+          return Call(
+            'Column',
+            named: {
+              'mainAxisAlignment': const Lit('MainAxisAlignment.center'),
+              'crossAxisAlignment': const Lit('CrossAxisAlignment.stretch'),
+              'children': ListX([text]),
+            },
+          );
+        }
+      }
+      _usesCssBox = true;
+      return Call(
+        'FlexLine',
+        named: {
+          'direction': const Lit('Axis.vertical'),
+          'mainAxisAlignment': const Lit('MainAxisAlignment.center'),
+          'children': ListX([text]),
+        },
+      );
+    }
+    return text;
+  }
+
+  /// A control's width and height where the page leaves them `auto`,
+  /// written into its style: a text field 20 characters wide (Blink's
+  /// average character, the face's x-height where its OS/2 average is not
+  /// used), a check box or radio 13 px square, a range 129 by 16.
+  void _controlSize(Node n) {
+    final kind = _controlKind(n);
+    bool auto(String p) => n[p] == null || n[p] == 'auto';
+    final pad = _padding(n), bor = _border(n);
+    final border = n['box-sizing'] == 'border-box';
+    void set(String p, double content, double extra) {
+      if (auto(p)) n.setUsedSize(p, '${fmt(content + (border ? extra : 0))}px');
+    }
+
+    final dx = pad.l + pad.r + bor.l + bor.r, dy = pad.t + pad.b + bor.t + bor.b;
+    if (n.tag == 'input' && (kind == 'checkbox' || kind == 'radio')) {
+      set('width', 13, dx);
+      set('height', 13, dy);
+      return;
+    }
+    if (n.tag == 'input' && kind == 'range') {
+      set('width', 129, dx);
+      set('height', 16, dy);
+      return;
+    }
+    // HTML §15.5.14: `<textarea>` has an intrinsic block size of `rows` lines
+    // (default 2) when `height: auto`, independent of whether `width` is auto.
+    if (n.tag == 'textarea' && auto('height')) {
+      final t = n.text ?? _inheritedText(n);
+      final rows = math.max(1, int.tryParse(n.attrs['rows'] ?? '') ?? 2);
+      set('height', rows * _lineHeightPx(t), dy);
+    }
+    final text =
+        n.tag == 'textarea' ||
+        (n.tag == 'input' && const {'text', 'email', 'password', 'search', 'tel', 'url', 'number'}.contains(kind));
+    if (!text || !auto('width')) return;
+    // CSS Flexbox 1 §9.4 step 11: a text form control with `width: auto` in a
+    // column flex container stretches across the cross axis when cross alignment
+    // is `stretch`/`normal` and neither horizontal margin is `auto`. Do not lock
+    // its computed width to the 20-character intrinsic default there.
+    final bp = _boxParent(n);
+    if (bp != null &&
+        _isFlexBox(bp) &&
+        (bp['flex-direction'] ?? 'row').startsWith('column') &&
+        !_isAbs(n) &&
+        (n['margin-left'] != 'auto') &&
+        (n['margin-right'] != 'auto')) {
+      final self = n['align-self'];
+      final align = (self == null || self == 'auto') ? (bp['align-items'] ?? 'normal') : self;
+      if (align == 'normal' || align == 'stretch') return;
+    }
+    final t = n.text ?? _inheritedText(n);
+    final size = px(t['font-size'] ?? '') ?? 13.333;
+    final face = _face(t);
+    final m = face == null ? null : fontMetrics(face.file);
+    final cw = m == null || m.xHeight == 0 ? (size / 2).roundToDouble() : (m.xHeight * size / m.upem).roundToDouble();
+    final cols = n.tag == 'textarea'
+        ? (int.tryParse(n.attrs['cols'] ?? '') ?? 20)
+        : (int.tryParse(n.attrs['size'] ?? '') ?? 20);
+    stats.gap('control width from the face');
+    set('width', n.tag == 'textarea' ? cols * cw : cols * cw + size.roundToDouble() - cw, dx);
+  }
+}
+
+const _lineInputs = {
+  'text', 'email', 'password', 'search', 'tel', 'url', 'number', //
+  'date', 'time', 'month', 'week', 'datetime-local', //
+  'submit', 'button', 'reset',
+};
