@@ -504,7 +504,8 @@ class _BoxCache {
         // only their containing block (and its ancestors) need re-lowering.
         if (current._isAbs(n) && reference._isAbs(old) && n['position'] == old['position']) {
           if (n['position'] == 'fixed') {
-            _ancestors(current.page.root, dirty);
+            // Or in the box it paints under the flow of ([_fixedHost]).
+            _ancestors(n.parent, dirty);
           } else {
             var cb = n.parent;
             while (cb != null && cb != current.page.root && !current._isPositioned(cb)) {

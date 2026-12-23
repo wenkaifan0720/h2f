@@ -7285,7 +7285,7 @@ extension _PureStates on Emitter {
 
   /// Upgrades a Flutter layout/paint widget carrying a CSS transition timing
   /// into its corresponding standard Flutter implicit animation widget.
-  static Call _upgradeToImplicitAnimated(Call c, _SimpleTiming timing) {
+  Call _upgradeToImplicitAnimated(Call c, _SimpleTiming timing) {
     final dur = timing.durationExpr();
     final crv = timing.curveExpr();
     switch (c.name) {
@@ -7300,16 +7300,14 @@ extension _PureStates on Emitter {
           ctorConst: false,
         );
       case 'DecoratedBox':
-        if (c.named['position'] != null) return c;
-        return Call(
-          'AnimatedContainer',
-          named: {
-            'duration': dur,
-            'curve': crv,
-            ...c.named,
-          },
-          ctorConst: false,
-        );
+        return _animatedDecoratedBox(
+              c,
+              decoration: c.named['decoration']!,
+              child: c.named['child'],
+              duration: dur,
+              curve: crv,
+            ) ??
+            c;
       case 'Container':
         if (c.named.keys.any((k) => k != 'child' && !_LocalStatefulWidgets._animatedContainerArgs.contains(k))) {
           return c;

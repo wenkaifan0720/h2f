@@ -360,7 +360,18 @@ class _HtmlTextInputState extends State<HtmlTextInput> {
           child: GestureDetector(
             behavior: HitTestBehavior.translucent,
             onTap: _activate,
-            child: widget.restChild,
+            // A `<textarea>` cuts the lines past its rows, which it scrolls to.
+            child: widget.multiline
+                ? ClipRect(
+                    child: OverflowBox(
+                      alignment: Alignment.topLeft,
+                      minHeight: 0,
+                      maxHeight: double.infinity,
+                      fit: .deferToChild,
+                      child: widget.restChild,
+                    ),
+                  )
+                : widget.restChild,
           ),
         ),
       );

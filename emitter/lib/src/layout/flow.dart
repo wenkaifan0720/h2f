@@ -2746,11 +2746,7 @@ extension _Flow on Emitter {
   bool _contentTall(Node n, {bool flex = false, bool grid = false}) {
     final p = n.parent;
     if (p == null || identical(n, page.root)) {
-      if (!options.referenceOnly &&
-          !grid &&
-          identical(n, page.root) &&
-          !_isFrameRoot &&
-          _plainDocRoot(n, allowFixed: !_elements.any((e) => e['position'] == 'sticky' && !_hidden(e)))) {
+      if (!grid && identical(n, page.root) && _plainRoot) {
         final rh = _bb(n, 'height', horizontal: false);
         if (rh == null || rh.isAuto) return true;
       }
