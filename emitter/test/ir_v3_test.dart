@@ -313,7 +313,8 @@ void main() {
     expect(main, contains("value: 'b'"));
     expect(main, contains("disabled: true"));
     expect(main, contains('initialIndex: 1'));
-    expect(source, contains('class HtmlSelectOption'));
+    expect(main, contains("import 'package:css_box/runtime.dart';"));
+    expect(source, isNot(contains('class HtmlSelectOption')));
     final multiple = result.manifest.diagnostics.where(
       (d) => d.property == 'multiple' || d.message.contains('multiple select'),
     );
@@ -322,8 +323,34 @@ void main() {
     expect(result.manifest.runtimeCapabilities.usesFormControls, isTrue);
     expect(result.manifest.runtimeCapabilities.usesCssBoxRuntime, isTrue);
     expect(result.manifest.runtimeCapabilities.usesMaterial, isTrue);
+
+    // Standalone runtime (`useCssBoxRuntime: false`) still bundles form_controls.dart.
+    final (legacyResult, legacySource) = emit([
+      page([
+        element(
+          'plan',
+          'select',
+          attrs: {'multiple': ''},
+          style: {...square},
+          extra: {
+            'accessibleName': 'Plan choice',
+            'accessibleDescription': 'Pick one plan',
+            'control': {
+              'kind': 'select',
+              'value': 'b',
+              'selectedLabel': 'Test',
+              'options': [
+                {'label': 'Test', 'value': 'a', 'disabled': true},
+                {'label': 'Test', 'value': 'b', 'selected': true},
+              ],
+            },
+          },
+        ),
+      ]),
+    ], const Options(webLinks: false, useCssBoxRuntime: false));
+    expect(legacySource, contains('class HtmlSelectOption'));
     expect(
-      result.manifest.declarations.any((d) => d.name == 'HtmlSelectOption' && d.module == 'form_controls.dart'),
+      legacyResult.manifest.declarations.any((d) => d.name == 'HtmlSelectOption' && d.module == 'form_controls.dart'),
       isTrue,
     );
   });
@@ -718,7 +745,8 @@ void main() {
           },
         },
       ]) {
-        final result = emit([
+        final hasDark = metadata.isNotEmpty;
+        final pages = [
           page([
             element(
               'mail',
@@ -734,12 +762,40 @@ void main() {
             id: 'second',
             extra: metadata,
           ),
-        ], Options(webLinks: request)).$1;
-        final file = result.files.singleWhere(
+        ];
+        // Default css_box runtime: passes `hasDarkStyles: false` only when NO screen in the package has dark styles.
+        final runtimePages = request
+            ? pages
+            : [
+                page([
+                  element(
+                    'plan',
+                    'select',
+                    style: square,
+                    extra: {
+                      'control': {
+                        'kind': 'select',
+                        'value': 'a',
+                        'selectedLabel': 'A',
+                        'options': [
+                          {'label': 'A', 'value': 'a', 'selected': true},
+                        ],
+                      },
+                    },
+                  ),
+                ]),
+                pages[1],
+              ];
+        final runtimeResult = emit(runtimePages, Options(webLinks: request)).$1;
+        expect(runtimeResult.manifest.screens.any((screen) => screen.hasDarkScheme), hasDark);
+        final sampleCode = File(runtimeResult.files.singleWhere((s) => s.endsWith('/sample.dart'))).readAsStringSync();
+        expect(sampleCode.contains('hasDarkStyles: false'), !hasDark);
+
+        // Standalone runtime (`useCssBoxRuntime: false`): sets `const _hasDarkStyles` in the bundled runtime file.
+        final legacyResult = emit(pages, Options(webLinks: request, useCssBoxRuntime: false)).$1;
+        final file = legacyResult.files.singleWhere(
           (s) => s.endsWith(request ? '/html_request.dart' : '/form_controls.dart'),
         );
-        final hasDark = metadata.isNotEmpty;
-        expect(result.manifest.screens.any((screen) => screen.hasDarkScheme), hasDark);
         expect(File(file).readAsStringSync(), contains('const _hasDarkStyles = $hasDark;'));
       }
     }

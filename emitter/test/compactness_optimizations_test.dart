@@ -655,7 +655,8 @@ void main() {
       expect(anim.hasInteractiveControls, isFalse);
       final oneSrc = File('${tmp.path}/one.dart').readAsStringSync();
       final compSrc = File('${tmp.path}/components.dart').readAsStringSync();
-      expect(compSrc, contains('class KeyframeDriver extends StatefulWidget'));
+      expect(compSrc, contains("import 'package:css_box/runtime.dart';"));
+      expect(compSrc, isNot(contains('class KeyframeDriver extends StatefulWidget')));
       expect(compSrc, contains('KeyframeDriver('));
       expect(compSrc, contains('class Div2Anim extends StatelessWidget'));
       expect(oneSrc, contains('Div2Anim('));

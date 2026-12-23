@@ -160,9 +160,12 @@ void main() {
       name: 'nav_pkg',
     );
 
-    expect(File('${dir.path}/lib/src/html_request.dart').existsSync(), isTrue);
+    expect(File('${dir.path}/lib/src/html_request.dart').existsSync(), isFalse);
     final barrel = File('${dir.path}/lib/nav_pkg.dart').readAsStringSync();
-    expect(barrel.replaceAll(RegExp(r'\s+'), ' '), contains("export 'src/html_request.dart' show HtmlRequest, HtmlRequestHandler, HtmlRequestKind;"));
+    expect(
+      barrel.replaceAll(RegExp(r'\s+'), ' '),
+      contains("export 'package:css_box/runtime.dart' show HtmlRequest, HtmlRequestHandler, HtmlRequestKind, HtmlRequestScope;"),
+    );
 
     File('${dir.path}/test/request_test.dart').writeAsStringSync(r'''
 import 'package:flutter/widgets.dart';

@@ -89,7 +89,7 @@ void main() {
       expect(code, contains("label: 'Newsletter'"));
       expect(code, contains('HtmlRadio('));
       expect(code, contains("label: 'Option A'"));
-      expect(code, contains("import 'form_controls.dart';"));
+      expect(code, contains("import 'package:css_box/runtime.dart';"));
       expect(code, isNot(contains("Text('✓'")));
     });
 
@@ -968,13 +968,12 @@ void main() {
             options: Options(splitStyles: true, states: true, webLinks: webLinks),
           );
 
-          final runtimeImport = webLinks ? 'html_request.dart' : 'form_controls.dart';
           File('${pkgDir.path}/test/live_semantics_test.dart').writeAsStringSync('''
 import 'dart:ui' show CheckedState, SemanticsAction;
+import 'package:css_box/runtime.dart' show HtmlCheckbox, HtmlDateField, HtmlDatePickerIcon, HtmlRadio;
 import 'package:flutter/widgets.dart';
 import 'package:flutter_test/flutter_test.dart';
 import 'package:sem_pkg/sem_pkg.dart';
-import 'package:sem_pkg/src/$runtimeImport' show HtmlCheckbox, HtmlDateField, HtmlDatePickerIcon, HtmlRadio;
 
 void main() {
   testWidgets('adversarial semantic controls mount without exception and expose exact a11y + disabled behavior', (

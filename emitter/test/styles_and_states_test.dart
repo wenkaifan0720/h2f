@@ -878,9 +878,10 @@ void main() {
     expect(screen, isNot(contains('marqueeItemId')));
     expect(screen, isNot(contains('spanId')));
     expect(screen, isNot(contains('CssState(')));
-    // Responsive extensions & .bp(...) + dot shorthands
-    expect(tokens, contains('extension ResponsiveContext on BuildContext'));
-    expect(tokens, contains('extension ResponsiveWidth on double'));
+    // Responsive extensions come from package:css_box/runtime.dart + .bp(...) + dot shorthands
+    expect(tokens, isNot(contains('extension ResponsiveContext')));
+    expect(screen, contains("import 'package:css_box/runtime.dart';"));
+    expect(styles, contains("import 'package:css_box/runtime.dart';"));
     expect(styles, contains('.bp('));
     expect('$screen\n$styles', contains('fontWeight: .w700'));
     expect(screen, contains('const .symmetric('));
@@ -1046,12 +1047,12 @@ void main() {
     expect(screen, contains('Listener('));
     expect(screen, contains('Focus('));
     // The `:focus-visible` border is in the padding already, and an
-    // AnimatedContainer would pad by it again: the decoration is tweened.
-    expect(screen, contains('TweenAnimationBuilder<Decoration>('));
+    // AnimatedContainer would pad by it again: AnimatedDecoratedBox tweens the decoration.
+    expect(screen, contains('AnimatedDecoratedBox('));
     expect(screen, isNot(contains('AnimatedContainer(')));
     expect(screen, contains('AnimatedOpacity('));
     expect(screen, contains('AnimatedDefaultTextStyle('));
-    expect(screen, contains('TweenAnimationBuilder<Offset>('));
+    expect(screen, contains('AnimatedTranslate('));
     expect(screen, isNot(contains('StateOwner(')));
     expect(screen, isNot(contains('CssStates(')));
     expect(screen, isNot(contains("import 'css_states.dart'")));
@@ -3059,8 +3060,10 @@ void main() {
       final screen = File('${dir.path}/lib/src/wave25_shell.dart').readAsStringSync();
       final styles = File('${dir.path}/lib/src/wave25_shell_styles.dart').readAsStringSync();
 
-      // 1. Zero css_box imports/widgets (pure Flutter SingleChildScrollView + fused Containers).
-      expect(screen, isNot(contains('package:css_box/')));
+      // 1. Zero css_box layout/paint widgets (pure Flutter SingleChildScrollView + fused Containers;
+      //    only package:css_box/runtime.dart for form/request controls).
+      expect(screen, isNot(contains('package:css_box/css_box.dart')));
+      expect(screen, isNot(contains('package:css_box/legacy.dart')));
       expect(screen, isNot(contains('FlexLine(')));
       expect(screen, isNot(contains('ScrollBox(')));
       expect(screen, contains('SingleChildScrollView('));
@@ -3265,8 +3268,9 @@ void main() {
       );
 
       final screen = File('${dir.path}/lib/src/wave29_polish.dart').readAsStringSync();
-      // Zero css_box widgets/import: min-height space-between Column, rigid Row, and full-pill concentric BoxShadow all lower natively!
-      expect(screen, isNot(contains('package:css_box/')));
+      // Zero css_box layout/paint widgets: min-height space-between Column, rigid Row, and full-pill concentric BoxShadow all lower natively!
+      expect(screen, isNot(contains('package:css_box/css_box.dart')));
+      expect(screen, isNot(contains('package:css_box/legacy.dart')));
       expect(screen, isNot(contains('FlexLine(')));
       expect(screen, isNot(contains('OuterShadow(')));
       expect(screen, contains('mainAxisAlignment: .spaceBetween'));
@@ -3667,10 +3671,11 @@ void main() {
         ),
       );
 
-      // 1) Clean app-scaffold mode: NO html_request.dart, NO HtmlRequestScope/HtmlLink/HtmlAnchorTarget!
+      // 1) Clean app-scaffold mode: NO local html_request.dart / navigation.dart / form_controls.dart
+      //    (RouteScope & FormOverlay come from package:css_box/runtime.dart), NO HtmlRequestScope/HtmlLink/HtmlAnchorTarget!
       expect(File('${dir.path}/lib/src/html_request.dart').existsSync(), isFalse);
-      expect(File('${dir.path}/lib/src/navigation.dart').existsSync(), isTrue);
-      expect(File('${dir.path}/lib/src/form_controls.dart').existsSync(), isTrue);
+      expect(File('${dir.path}/lib/src/navigation.dart').existsSync(), isFalse);
+      expect(File('${dir.path}/lib/src/form_controls.dart').existsSync(), isFalse);
 
       // 2) Modular split layout under lib/src/landing/.
       final landingDir = Directory('${dir.path}/lib/src/landing');

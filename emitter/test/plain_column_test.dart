@@ -58,7 +58,9 @@ void main() {
 
   test('a column that centres its items gives each its fit-content width', () {
     final code = emit({'display': 'block'}, {'align-items': 'center', 'row-gap': '4px'});
-    expect(code, contains("Column(key: Key('col'), crossAxisAlignment: .center, spacing: 4"));
+    // CrossAxisAlignment.center is Flutter's Column default, so argDefaults strips it.
+    expect(code, contains("Column(key: Key('col'), spacing: 4"));
+    expect(code, isNot(contains('crossAxisAlignment:')));
     expect(code, isNot(contains('FlexLine')));
     // A block holding a multi-child column (not inherently content-wide) still gets IntrinsicWidth.
     final withNested = emit(
@@ -66,7 +68,8 @@ void main() {
       {'align-items': 'center', 'row-gap': '4px'},
       second: {'display': 'flex', 'flex-direction': 'column'},
     );
-    expect(withNested, contains("Column(key: Key('col'), crossAxisAlignment: .center, spacing: 4"));
+    expect(withNested, contains("Column(key: Key('col'), spacing: 4"));
+    expect(withNested, isNot(contains('crossAxisAlignment:')));
   });
 
   test('a centred column with an item that stretches itself lowers in plain mode and stays a flex line in reference mode', () {
@@ -78,7 +81,8 @@ void main() {
     );
     expect(ref, isNot(contains("Column(key: Key('col')")));
     final plain = emit({'display': 'block'}, {'align-items': 'center'}, second: {'align-self': 'stretch'});
-    expect(plain, contains("Column(key: Key('col'), crossAxisAlignment: .center"));
+    expect(plain, contains("Column(key: Key('col'), children:"));
+    expect(plain, isNot(contains('crossAxisAlignment:')));
     expect(plain, contains('SizedBox(width: double.infinity'));
   });
 

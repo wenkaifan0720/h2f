@@ -757,8 +757,8 @@ void main() {
 import 'package:flutter/services.dart' show LogicalKeyboardKey;
 import 'package:flutter/widgets.dart';
 import 'package:flutter_test/flutter_test.dart';
+import 'package:css_box/runtime.dart' show HtmlRangeInput, HtmlSelect;
 import 'package:pkg/pkg.dart';
-import 'package:pkg/src/html_request.dart' show HtmlRangeInput, HtmlSelect;
 
 void main() {
   testWidgets('range slider, select popup, marquee, and minmax(0,1fr) grid work cleanly', (tester) async {

@@ -1523,7 +1523,8 @@ void main() {
         expect(compSrc, contains('/// Promo Section.\nclass Section extends StatelessWidget'));
         expect(compSrc, contains('/// Plan Picker.'));
         expect(compSrc, contains('HtmlSelect('));
-        expect(compSrc, contains("import 'form_controls.dart';"));
+        expect(compSrc, contains("import 'package:css_box/runtime.dart';"));
+        expect(compSrc, isNot(contains("import 'form_controls.dart';")));
         expect(homeSrc, contains('Section('));
         expect(homeSrc, isNot(contains('RouteScope.go(')));
         expect(homeSrc, isNot(contains('HtmlSelect(')));
@@ -1594,7 +1595,8 @@ void main() {
         expect(compSrc, contains('/// Promo Section.\nclass Section extends StatelessWidget'));
         expect(compSrc, contains('/// Plan Picker.'));
         expect(compSrc, contains('HtmlSelect('));
-        expect(compSrc, contains("import 'html_request.dart';"));
+        expect(compSrc, contains("import 'package:css_box/runtime.dart';"));
+        expect(compSrc, isNot(contains("import 'html_request.dart';")));
         expect(compSrc, isNot(contains("import 'form_controls.dart';")));
         expect(homeSrc, contains('Section('));
         expect(homeSrc, isNot(contains('HtmlLink(')));
@@ -2134,22 +2136,19 @@ void main() {
         expect(compSrc, contains('HtmlDateField('));
         expect(compSrc, isNot(contains("placeholders.dart';")));
         expect(File('${dateDir.path}/lib/src/placeholders.dart').existsSync(), isFalse);
-        if (webLinks) {
-          expect(compSrc, contains("html_request.dart';"));
-          expect(compSrc, isNot(contains("form_controls.dart';")));
-          expect(File('${dateDir.path}/lib/src/form_controls.dart').existsSync(), isFalse);
-        } else {
-          expect(compSrc, contains("form_controls.dart';"));
-          expect(File('${dateDir.path}/lib/src/html_request.dart').existsSync(), isFalse);
-        }
+        expect(compSrc, contains("import 'package:css_box/runtime.dart';"));
+        expect(compSrc, isNot(contains("html_request.dart';")));
+        expect(compSrc, isNot(contains("form_controls.dart';")));
+        expect(File('${dateDir.path}/lib/src/form_controls.dart').existsSync(), isFalse);
+        expect(File('${dateDir.path}/lib/src/html_request.dart').existsSync(), isFalse);
         runPubAnalyzeAndTest(
           dateDir,
           'mixed_date_live_test.dart',
           '''
+import 'package:css_box/runtime.dart';
 import 'package:flutter/widgets.dart';
 import 'package:flutter_test/flutter_test.dart';
 import 'package:mixed_date_${modeName}_pkg/mixed_date_${modeName}_pkg.dart';
-import 'package:mixed_date_${modeName}_pkg/src/${webLinks ? 'html_request.dart' : 'form_controls.dart'}';
 
 void main() {
   testWidgets('direct and promoted HtmlDateField share one runtime and pass strict analysis', (tester) async {

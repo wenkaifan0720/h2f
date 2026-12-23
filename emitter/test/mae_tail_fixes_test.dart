@@ -228,7 +228,7 @@ void main() {
         },
         webLinks: false,
       );
-      expect(bounded, contains("import 'form_controls.dart';"));
+      expect(bounded, contains("import 'package:css_box/runtime.dart';"));
       expect(bounded, contains('HtmlDateField('));
       expect(bounded, contains('expand: true'));
       expect(bounded, contains('HtmlDatePickerIcon('));

@@ -2,7 +2,7 @@
 ///
 /// ```
 /// <out>/
-///   pubspec.yaml            Flutter 3.47; css_box (^0.2.2) and flutter_svg
+///   pubspec.yaml            Flutter 3.47; css_box (^0.2.3) and flutter_svg
 ///   analysis_options.yaml
 ///   lib/<name>.dart         exports every screen
 ///   lib/src/<screen>.dart   one file a page, its own widgets in it
@@ -23,6 +23,7 @@ import 'dart:io';
 import 'dart:math' as math;
 
 import '../h2f.dart';
+import 'code.dart' show str;
 import 'fonts.dart' show systemFontsDir;
 import 'layout_paths.dart';
 
@@ -39,10 +40,10 @@ class Converted {
 }
 
 /// Published `css_box` version constraint used when no local path override is given.
-const cssBoxVersion = '^0.2.2';
+const cssBoxVersion = '^0.2.3';
 
 /// [pages] as the Flutter package [name] in [out]. By default depends on
-/// `css_box: ^0.2.2` from pub.dev; pass [cssBoxPath] to depend on a local
+/// `css_box: ^0.2.3` from pub.dev; pass [cssBoxPath] to depend on a local
 /// checkout instead, or [cssBox] to copy a local checkout into `packages/css_box`.
 Converted writePackage(
   List<Page> pages,
@@ -237,7 +238,9 @@ Map<String, String> _fontAssetNames(Iterable<String> files) {
       sourceShapeOnly: options.sourceShapeOnly,
       splitStyles: options.splitStyles,
       splitSections: options.splitSections,
+      autoSplitSectionLines: options.autoSplitSectionLines,
       webLinks: options.webLinks,
+      useCssBoxRuntime: options.useCssBoxRuntime,
       foldRepeats: options.foldRepeats,
       reservedNames: options.reservedNames,
       factorInteractiveComponents: options.factorInteractiveComponents,
@@ -298,8 +301,10 @@ Map<String, String> _fontAssetNames(Iterable<String> files) {
   final paths = SrcPaths(options.layout);
   final screens = [for (final e in emitted.emitters) (e.screenClass, e.relativePath, e.page.root.name ?? e.page.id)];
   final hasPlaceholders = File('$out/lib/src/${paths.placeholders}').existsSync();
-  final hasRequests = File('$out/lib/src/${paths.htmlRequest}').existsSync();
-  final hasNavigation = File('$out/lib/src/${paths.navigation}').existsSync();
+  final hasRequests =
+      File('$out/lib/src/${paths.htmlRequest}').existsSync() || emitted.emitters.any((e) => e.usesRequests);
+  final hasNavigation =
+      File('$out/lib/src/${paths.navigation}').existsSync() || emitted.emitters.any((e) => e.usesNavigation);
   final hasComponents = File('$out/lib/src/${paths.components}').existsSync();
   final hasSharedStyles = File('$out/lib/src/${paths.sharedStyles}').existsSync();
   final runtimeFiles = <String>[
@@ -312,7 +317,7 @@ Map<String, String> _fontAssetNames(Iterable<String> files) {
     ])
       if (File('$out/lib/src/$rel').existsSync()) 'lib/src/$rel',
   ];
-  var usesCssBox = false;
+  var usesCssBox = options.useCssBoxRuntime && (hasRequests || hasNavigation);
   var usesFlutterSvg = false;
   for (final entity in Directory('$out/lib').listSync(recursive: true, followLinks: false)) {
     if (entity is! File || !entity.path.endsWith('.dart')) continue;
@@ -341,6 +346,7 @@ Map<String, String> _fontAssetNames(Iterable<String> files) {
       requests: hasRequests,
       navigation: hasNavigation,
       components: hasComponents,
+      useCssBoxRuntime: options.useCssBoxRuntime,
     ),
   );
   _write(
@@ -661,27 +667,39 @@ String _library(
   bool requests = false,
   bool navigation = false,
   bool components = false,
-}) => [
-  '/// Screens converted from HTML by h2f.',
-  'library;',
-  '',
-  "import 'package:flutter/widgets.dart' show Widget;",
-  '',
-  for (final (_, file, _) in screens) "import 'src/$file';",
-  '',
-  for (final (_, file, _) in screens) "export 'src/$file';",
-  "export 'src/${paths.tokens}';",
-  if (components) "export 'src/${paths.components}';",
-  if (placeholders) "export 'src/${paths.placeholders}';",
-  if (requests) "export 'src/${paths.htmlRequest}' show HtmlRequest, HtmlRequestHandler, HtmlRequestKind;",
-  if (navigation) "export 'src/${paths.navigation}' show RouteHandler;",
-  '',
-  "/// Every screen in the package, with its page's title.",
-  'const screens = <(String, Widget)>[',
-  for (final (cls, _, title) in screens) '  (${_quote(title.replaceAll(RegExp(r'\s+'), ' ').trim())}, $cls()),',
-  '];',
-  '',
-].join('\n');
+  bool useCssBoxRuntime = true,
+}) {
+  final runtimeExports = useCssBoxRuntime
+      ? ([
+          if (requests) ...const ['HtmlRequest', 'HtmlRequestHandler', 'HtmlRequestKind', 'HtmlRequestScope'],
+          if (navigation) 'RouteHandler',
+        ]..sort())
+      : const <String>[];
+  return [
+    '/// Screens converted from HTML by h2f.',
+    'library;',
+    '',
+    "import 'package:flutter/widgets.dart' show Widget;",
+    '',
+    for (final (_, file, _) in screens) "import 'src/$file';",
+    '',
+    if (runtimeExports.isNotEmpty) "export 'package:css_box/runtime.dart' show ${runtimeExports.join(', ')};",
+    if (runtimeExports.isNotEmpty) '',
+    for (final (_, file, _) in screens) "export 'src/$file';",
+    "export 'src/${paths.tokens}';",
+    if (components) "export 'src/${paths.components}';",
+    if (placeholders) "export 'src/${paths.placeholders}';",
+    if (!useCssBoxRuntime && requests)
+      "export 'src/${paths.htmlRequest}' show HtmlRequest, HtmlRequestHandler, HtmlRequestKind;",
+    if (!useCssBoxRuntime && navigation) "export 'src/${paths.navigation}' show RouteHandler;",
+    '',
+    "/// Every screen in the package, with its page's title.",
+    'const screens = <(String, Widget)>[',
+    for (final (cls, _, title) in screens) '  (${_quote(title.replaceAll(RegExp(r'\s+'), ' ').trim())}, $cls()),',
+    '];',
+    '',
+  ].join('\n');
+}
 
 String _preview(String pkg, List<Emitter> emitters) {
   final hasRouter = emitters.length >= 2 && emitters.any((e) => e.usesNavigation || e.usesRequests);
@@ -964,7 +982,7 @@ String _smokeTest(
   return b.toString();
 }
 
-String _quote(String s) => "'${s.replaceAll(r'\', r'\\').replaceAll("'", r"\'").replaceAll(r'$', r'\$')}'";
+String _quote(String s) => str(s);
 
 const _analysisOptions = '''
 include: package:flutter_lints/flutter.yaml

@@ -5,6 +5,7 @@ import 'dart:convert';
 import 'dart:io';
 
 import 'src/code.dart';
+import 'src/codegen/runtime_names.dart';
 import 'src/components.dart';
 import 'src/defaults.dart';
 import 'src/emitter.dart';
@@ -108,7 +109,10 @@ Emitted emitPagesDetailed(List<Page> pages, String dir, Options options) {
     ...htmlRequestNames,
     ...navigationNames,
     ...formControlNames,
+    if (options.useCssBoxRuntime) ...cssBoxRuntimeNames,
+    if (options.useCssBoxRuntime) ...cssBoxStatesNames,
     if (pages.length >= 2) ...sharedComponentHelperNames,
+    if (options.useCssBoxRuntime && pages.length >= 2) 'NotifierHoverRegion',
     if (pages.length >= 2) 'AppTokens',
     if (pages.length >= 2) 'AppColors',
     ...flutterSdkPublicNames,
@@ -144,9 +148,15 @@ Emitted emitPagesDetailed(List<Page> pages, String dir, Options options) {
       ),
     );
   }
-  final darkExtension = names.claim('DarkScheme', alternative: 'DarkSchemeContext');
-  final viewportExtension = names.claim('ResponsiveContext', alternative: 'ViewportContext');
-  final bpExtension = names.claim('ResponsiveWidth', alternative: 'BreakpointWidth');
+  final darkExtension = options.useCssBoxRuntime
+      ? 'DarkScheme'
+      : names.claim('DarkScheme', alternative: 'DarkSchemeContext');
+  final viewportExtension = options.useCssBoxRuntime
+      ? 'ResponsiveContext'
+      : names.claim('ResponsiveContext', alternative: 'ViewportContext');
+  final bpExtension = options.useCssBoxRuntime
+      ? 'ResponsiveWidth'
+      : names.claim('ResponsiveWidth', alternative: 'BreakpointWidth');
   for (final e in emitters) {
     e.lower();
   }
@@ -166,6 +176,10 @@ Emitted emitPagesDetailed(List<Page> pages, String dir, Options options) {
   }
   crossFactorer?.countTokens();
   tokens.frozen = true;
+  final anyDarkScheme = emitters.any((e) => e.hasDarkScheme);
+  for (final e in emitters) {
+    e.packageHasDarkScheme = anyDarkScheme;
+  }
 
   // Multi-page cross-screen sharing: promote identical styles/SVGs to
   // `shared_styles.dart` and identical helpers/self-contained widgets to
@@ -174,7 +188,7 @@ Emitted emitPagesDetailed(List<Page> pages, String dir, Options options) {
   SharedComponents? sharedComponents;
   if (emitters.length >= 2) {
     if (options.splitStyles) {
-      sharedStyles = SharedStyleSheet(tokens);
+      sharedStyles = SharedStyleSheet(tokens, useCssBoxRuntime: options.useCssBoxRuntime);
       for (final e in emitters) {
         e.sharedStyles = sharedStyles;
       }
@@ -188,6 +202,7 @@ Emitted emitPagesDetailed(List<Page> pages, String dir, Options options) {
       sharedStyleNames: sharedStyles?.promotedNames ?? const {},
       tokenNames: {...tokens.declaredNames, ...tokens.colorRoles.values},
       webLinks: options.webLinks,
+      useCssBoxRuntime: options.useCssBoxRuntime,
     );
     var interactCount = 0,
         focusWithinCount = 0,
@@ -201,7 +216,7 @@ Emitted emitPagesDetailed(List<Page> pages, String dir, Options options) {
       if (e.usesFocusWithinHelper) focusWithinCount++;
       if (e.usesFocusStateHelper) focusStateCount++;
       if (e.usesKeyframeDriverHelper) keyframeDriverCount++;
-      if (e.usesLocalHoverHelper) {
+      if (e.usesLocalHoverHelper && (!options.useCssBoxRuntime || e.localHoverHasNotifier)) {
         localHoverCount++;
         if (e.localHoverHasNotifier) localHoverNotifier = true;
         if (e.localHoverHasCursor) localHoverCursor = true;
@@ -209,14 +224,14 @@ Emitted emitPagesDetailed(List<Page> pages, String dir, Options options) {
       if (e.usesUnfocusHelper) unfocusCount++;
     }
     sharedComponents
-      ..shareInteract = interactCount >= 2
-      ..shareFocusWithin = focusWithinCount >= 2
-      ..shareFocusState = focusStateCount >= 2
-      ..shareKeyframeDriver = keyframeDriverCount >= 1
+      ..shareInteract = !options.useCssBoxRuntime && interactCount >= 2
+      ..shareFocusWithin = !options.useCssBoxRuntime && focusWithinCount >= 2
+      ..shareFocusState = !options.useCssBoxRuntime && focusStateCount >= 2
+      ..shareKeyframeDriver = !options.useCssBoxRuntime && keyframeDriverCount >= 1
       ..shareLocalHover = localHoverCount >= 2
       ..shareLocalHoverNotifier = localHoverNotifier
       ..shareLocalHoverCursor = localHoverCursor
-      ..shareUnfocus = unfocusCount >= 2;
+      ..shareUnfocus = !options.useCssBoxRuntime && unfocusCount >= 2;
     crossFactorer?.emitInto(sharedComponents, sharedStyles);
     for (final e in emitters) {
       e.sharedComponents = sharedComponents;
@@ -314,7 +329,12 @@ Emitted emitPagesDetailed(List<Page> pages, String dir, Options options) {
   }
   final sharedVarDecls = sharedVars?.declarations() ?? const <String>[];
   final decls = [...sharedVarDecls, ...tokens.declarations()];
-  final cssBoxImports = cssBoxImportsFor(decls.join('\n'));
+  final declsJoined = decls.join('\n');
+  final cssBoxImports = [
+    ...cssBoxImportsFor(declsJoined),
+    if (options.useCssBoxRuntime && usesCssBoxRuntime(declsJoined)) "import 'package:css_box/runtime.dart';",
+    if (options.useCssBoxRuntime && usesCssBoxStates(declsJoined, library: true)) "import 'package:css_box/states.dart';",
+  ];
   final needsDark = emitters.any((e) => e.usesDark) || sharedJoined.contains('context.isDark');
   final needsViewport =
       emitters.any((e) => e.usesViewport) ||
@@ -324,6 +344,7 @@ Emitted emitPagesDetailed(List<Page> pages, String dir, Options options) {
       emitters.any((e) => e.usesBp) ||
       decls.any((d) => RegExp(r'\.bp(?:<[^>]+>)?\(').hasMatch(d)) ||
       RegExp(r'\.bp(?:<[^>]+>)?\(').hasMatch(sharedJoined);
+  final emitResponsiveInTokens = !options.useCssBoxRuntime;
   final rawPicFiles = <String, File>{};
   for (final e in emitters) {
     for (final id in e.pictureIds) {
@@ -402,14 +423,14 @@ Emitted emitPagesDetailed(List<Page> pages, String dir, Options options) {
         ],
       };
     }(),
-    if (needsDark) ...[
+    if (emitResponsiveInTokens && needsDark) ...[
       '',
       '/// The dark scheme (`prefers-color-scheme: dark`): the platform\'s.',
       'extension $darkExtension on BuildContext {',
       '  bool get isDark => MediaQuery.platformBrightnessOf(this) == Brightness.dark;',
       '}',
     ],
-    if (needsViewport) ...[
+    if (emitResponsiveInTokens && needsViewport) ...[
       '',
       '/// Viewport size shortcuts.',
       'extension $viewportExtension on BuildContext {',
@@ -417,7 +438,7 @@ Emitted emitPagesDetailed(List<Page> pages, String dir, Options options) {
       '  double get h => MediaQuery.sizeOf(this).height;',
       '}',
     ],
-    if (needsBp) ...[
+    if (emitResponsiveInTokens && needsBp) ...[
       '',
       '/// Selects the value for the largest breakpoint `<= this`, falling back to [base].',
       'extension $bpExtension on double {',
@@ -464,42 +485,46 @@ Emitted emitPagesDetailed(List<Page> pages, String dir, Options options) {
   if (emitters.any((e) => e.usesPlaceholders) || sharedNeedsPlaceholders) {
     writeSrc(paths.placeholders, placeholdersSource);
   }
-  final sharedNeedsReq = sharedJoined.contains("html_request.dart';");
-  final sharedNeedsNav = sharedJoined.contains("navigation.dart';");
-  final sharedNeedsForms = sharedJoined.contains("form_controls.dart';");
-  if (sources.values.any((s) => s.contains("css_states.dart';"))) {
-    writeSrc(paths.cssStates, cssStatesSource);
-  }
-  // Both control runtimes are shared by the package. Only follow device
-  // brightness if a screen can also switch to a dark color scheme, and only
-  // emit the control widgets actually referenced across screens/components.
-  final hasDarkStyles = emitters.any((e) => e.hasDarkScheme);
-  final allEmittedCodeOnly = stripDartStringsAndComments(sources.values.join('\n'));
-  final usedControls = detectFormControlGroups(allEmittedCodeOnly);
-  final usesForms = RegExp(r'(?<![.\w])(?:HtmlFormScope|HtmlFormField)\s*\(|HtmlRequest\.form\s*\(').hasMatch(allEmittedCodeOnly);
-  final usesFormOverlay = RegExp(r'(?<![.\w])FormOverlay\s*\(').hasMatch(allEmittedCodeOnly);
-  if (emitters.any((e) => e.usesRequests) || sharedNeedsReq) {
-    writeSrc(
-      paths.htmlRequest,
-      buildHtmlRequestSource(
-        usedControls: usedControls,
-        hasDarkStyles: hasDarkStyles,
-        usesForms: usesForms,
-      ),
-    );
-  }
-  if (emitters.any((e) => e.usesNavigation) || sharedNeedsNav) {
-    writeSrc(paths.navigation, navigationSource);
-  }
-  if (emitters.any((e) => e.usesFormControls) || sharedNeedsForms) {
-    writeSrc(
-      paths.formControls,
-      buildFormControlsSource(
-        usedControls: usedControls,
-        hasDarkStyles: hasDarkStyles,
-        usesFormOverlay: usesFormOverlay,
-      ),
-    );
+  if (!options.useCssBoxRuntime) {
+    final sharedNeedsReq = sharedJoined.contains("html_request.dart';");
+    final sharedNeedsNav = sharedJoined.contains("navigation.dart';");
+    final sharedNeedsForms = sharedJoined.contains("form_controls.dart';");
+    if (sources.values.any((s) => s.contains("css_states.dart';"))) {
+      writeSrc(paths.cssStates, cssStatesSource);
+    }
+    // Both control runtimes are shared by the package. Only follow device
+    // brightness if a screen can also switch to a dark color scheme, and only
+    // emit the control widgets actually referenced across screens/components.
+    final hasDarkStyles = emitters.any((e) => e.hasDarkScheme);
+    final allEmittedCodeOnly = stripDartStringsAndComments(sources.values.join('\n'));
+    final usedControls = detectFormControlGroups(allEmittedCodeOnly);
+    final usesForms = RegExp(
+      r'(?<![.\w])(?:HtmlFormScope|HtmlFormField)\s*\(|HtmlRequest\.form\s*\(',
+    ).hasMatch(allEmittedCodeOnly);
+    final usesFormOverlay = RegExp(r'(?<![.\w])FormOverlay\s*\(').hasMatch(allEmittedCodeOnly);
+    if (emitters.any((e) => e.usesRequests) || sharedNeedsReq) {
+      writeSrc(
+        paths.htmlRequest,
+        buildHtmlRequestSource(
+          usedControls: usedControls,
+          hasDarkStyles: hasDarkStyles,
+          usesForms: usesForms,
+        ),
+      );
+    }
+    if (emitters.any((e) => e.usesNavigation) || sharedNeedsNav) {
+      writeSrc(paths.navigation, navigationSource);
+    }
+    if (emitters.any((e) => e.usesFormControls) || sharedNeedsForms) {
+      writeSrc(
+        paths.formControls,
+        buildFormControlsSource(
+          usedControls: usedControls,
+          hasDarkStyles: hasDarkStyles,
+          usesFormOverlay: usesFormOverlay,
+        ),
+      );
+    }
   }
   final manifest = collectManifest(
     emitters,
@@ -508,16 +533,16 @@ Emitted emitPagesDetailed(List<Page> pages, String dir, Options options) {
     sharedStyles,
     sharedComponents,
     sharedVars,
-    tokenUsesCssBox: cssBoxImports.isNotEmpty,
+    tokenUsesCssBox: cssBoxImportsFor(declsJoined).isNotEmpty,
     usesResponsiveHelpers: needsDark || needsViewport || needsBp,
     modules: modules,
     helpers: {
       paths.tokens: {
         'pictures',
         if (needsPictureTable) 'pictureFiles',
-        if (needsDark) darkExtension,
-        if (needsViewport) viewportExtension,
-        if (needsBp) bpExtension,
+        if (emitResponsiveInTokens && needsDark) darkExtension,
+        if (emitResponsiveInTokens && needsViewport) viewportExtension,
+        if (emitResponsiveInTokens && needsBp) bpExtension,
       },
       if (modules.contains(paths.htmlRequest)) paths.htmlRequest: htmlRequestNames,
       if (modules.contains(paths.formControls)) paths.formControls: formControlNames,
@@ -539,8 +564,40 @@ Emitted emitPagesDetailed(List<Page> pages, String dir, Options options) {
 /// makes [emitPages] throw what this finds.
 List<IrViolation> verifyEmitterInvariants(Emitted emitted) => [
   for (final e in emitted.emitters) ...e.verifyIr(),
-  ...verifyLibraries(emitted.sources),
+  ...verifyLibraries(_adaptCssBoxRuntimeForVerify(emitted.sources)),
 ];
+
+Map<String, String> _adaptCssBoxRuntimeForVerify(Map<String, String> sources) {
+  var needsRuntime = false;
+  var needsStates = false;
+  for (final code in sources.values) {
+    if (!needsRuntime && code.contains("'package:css_box/runtime.dart'")) needsRuntime = true;
+    if (!needsStates && code.contains("'package:css_box/states.dart'")) needsStates = true;
+  }
+  if (!needsRuntime && !needsStates) return sources;
+  final runtimeStubPath = !sources.containsKey('html_request.dart') ? 'html_request.dart' : 'form_controls.dart';
+  const statesStubPath = 'css_states.dart';
+  final out = <String, String>{};
+  for (final MapEntry(key: path, value: code) in sources.entries) {
+    var next = code;
+    final depth = path.split('/').length - 1;
+    final up = '../' * depth;
+    if (needsRuntime && next.contains("'package:css_box/runtime.dart'")) {
+      next = next.replaceAll("'package:css_box/runtime.dart'", "'$up$runtimeStubPath'");
+    }
+    if (needsStates && next.contains("'package:css_box/states.dart'")) {
+      next = next.replaceAll("'package:css_box/states.dart'", "'$up$statesStubPath'");
+    }
+    out[path] = next;
+  }
+  if (needsRuntime && !out.containsKey(runtimeStubPath)) {
+    out[runtimeStubPath] = cssBoxRuntimeVerifyStub;
+  }
+  if (needsStates && !out.containsKey(statesStubPath)) {
+    out[statesStubPath] = cssBoxStatesVerifyStub;
+  }
+  return out;
+}
 
 /// Builds the cross-page `AppTokens` / `AppColors` table for CSS custom
 /// properties whose resolved values agree across `>= 2` pages.

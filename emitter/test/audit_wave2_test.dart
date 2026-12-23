@@ -51,7 +51,7 @@ void main() {
       ),
     }, id: 'links_only');
 
-    writePackage([page], tmp.path, name: 'slim_links');
+    writePackage([page], tmp.path, name: 'slim_links', options: const Options(useCssBoxRuntime: false));
     final reqSrc = File('${tmp.path}/lib/src/html_request.dart').readAsStringSync();
     expect(reqSrc, contains('class HtmlLink'));
     expect(reqSrc, isNot(contains('class HtmlTextInput')));
@@ -351,10 +351,10 @@ void main() {
     writePackage([page], tmp.path, name: 'w2_live_pkg');
 
     File('${tmp.path}/test/wave2_widget_test.dart').writeAsStringSync(r'''
+import 'package:css_box/runtime.dart' show HtmlTextInput;
 import 'package:flutter/widgets.dart';
 import 'package:flutter_test/flutter_test.dart';
 import 'package:w2_live_pkg/w2_live_pkg.dart';
-import 'package:w2_live_pkg/src/html_request.dart' show HtmlTextInput;
 
 void main() {
   testWidgets('named onSave callback, live form submit, duplicate entries, placeholder, and semantics', (tester) async {

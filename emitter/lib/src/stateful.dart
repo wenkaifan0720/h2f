@@ -182,6 +182,9 @@ extension _LocalStatefulWidgets on Emitter {
 
   static const _discreteWidgetNames = {
     'Align',
+    'AnimatedDecoratedBox',
+    'AnimatedRotate',
+    'AnimatedTranslate',
     'AspectRatio',
     'BackdropFilter',
     'Center',
@@ -207,6 +210,7 @@ extension _LocalStatefulWidgets on Emitter {
     'FractionalTranslation',
     'FractionallySizedBox',
     'GestureDetector',
+    'HoverRegion',
     'HtmlCheckbox',
     'HtmlDateField',
     'HtmlDatePickerIcon',
@@ -3537,6 +3541,41 @@ extension _LocalStatefulWidgets on Emitter {
     _ => false,
   };
 
+  /// Upgrades `_animatedDecoratedBox`'s `TweenAnimationBuilder<Decoration>`
+  /// fallback into compact `AnimatedDecoratedBox` from `package:css_box/runtime.dart`
+  /// when [Options.useCssBoxRuntime] is enabled, while preserving stock
+  /// `AnimatedContainer` whenever border-free/border-subtracted.
+  Call? _animatedDecoratedBoxForRuntime(
+    Call box, {
+    required X decoration,
+    required X? child,
+    required X duration,
+    required X curve,
+  }) {
+    final lowered = _animatedDecoratedBox(
+      box,
+      decoration: decoration,
+      child: child,
+      duration: duration,
+      curve: curve,
+    );
+    if (lowered == null || !options.useCssBoxRuntime || lowered.name != 'TweenAnimationBuilder<Decoration>') {
+      return lowered;
+    }
+    final key = box.named['key'];
+    return Call(
+      'AnimatedDecoratedBox',
+      named: {
+        if (key != null) 'key': key,
+        'decoration': decoration,
+        'duration': duration,
+        'curve': curve,
+        if (child != null) 'child': child,
+      },
+      ctorConst: false,
+    );
+  }
+
   /// Lowers a Flutter widget [c] whose own non-child properties contain animated
   /// `context.state(...)` reads into a standard Flutter implicitly-animated
   /// widget (`AnimatedContainer`, `AnimatedPadding`, `AnimatedOpacity`,
@@ -3587,7 +3626,7 @@ extension _LocalStatefulWidgets on Emitter {
         if (deco == null || child == null) return null;
         final info = inspectTiming(deco);
         if (!info.ok || info.anim == null || info.hasInstant || !_allAnimatedDecorations(deco)) return null;
-        return _animatedDecoratedBox(
+        return _animatedDecoratedBoxForRuntime(
           c,
           decoration: replaceStatesWithSel(deco),
           child: rewriteBody(child),
@@ -3725,6 +3764,20 @@ extension _LocalStatefulWidgets on Emitter {
           if (e.key == 'offset' || e.key == 'child') continue;
           if (inspectTiming(e.value).anim != null) return null;
         }
+        if (options.useCssBoxRuntime) {
+          return Call(
+            'AnimatedTranslate',
+            named: {
+              'duration': info.anim!.durationExpr(),
+              'curve': info.anim!.curveExpr(),
+              'offset': replaceStatesWithSel(offset),
+              for (final e in c.named.entries)
+                if (e.key != 'offset' && e.key != 'child') e.key: rewriteBody(e.value),
+              'child': rewriteBody(child),
+            },
+            ctorConst: false,
+          );
+        }
         return Call(
           'TweenAnimationBuilder<Offset>',
           named: {
@@ -3757,6 +3810,20 @@ extension _LocalStatefulWidgets on Emitter {
         for (final e in c.named.entries) {
           if (e.key == 'angle' || e.key == 'child') continue;
           if (inspectTiming(e.value).anim != null) return null;
+        }
+        if (options.useCssBoxRuntime) {
+          return Call(
+            'AnimatedRotate',
+            named: {
+              'duration': info.anim!.durationExpr(),
+              'curve': info.anim!.curveExpr(),
+              'angle': replaceStatesWithSel(angle),
+              for (final e in c.named.entries)
+                if (e.key != 'angle' && e.key != 'child') e.key: rewriteBody(e.value),
+              'child': rewriteBody(child),
+            },
+            ctorConst: false,
+          );
         }
         return Call(
           'TweenAnimationBuilder<double>',
