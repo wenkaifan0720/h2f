@@ -32,7 +32,7 @@ const SUBSELECT = new Set(["is", "where", "not", "has", "matches", "-webkit-any"
 const AT_REST_FALSE = new Set(["hover", "active", "focus", "focus-visible", "focus-within", "visited", "autofill", "-webkit-autofill",
   "-internal-autofill-previewed", "-internal-autofill-selected", "modal", "fullscreen", "-webkit-full-screen", "picture-in-picture", "user-invalid", "user-valid", "-moz-ui-invalid",
   "playing", "seeking", "buffering", "stalled", "muted", "volume-locked", "xr-overlay", "past", "current", "future", "drop", "-webkit-drag", "local-link", "interest-source",
-  "interest-target", "has-slotted", "-internal-popover-in-top-layer", "-internal-dialog-in-top-layer", "-internal-is-html", "-internal-modal", "-internal-shadow-host-has-non-auto-appearance",
+  "interest-target", "has-slotted", "-internal-is-html", "-internal-modal", "-internal-shadow-host-has-non-auto-appearance",
   "-internal-multi-select-focus", "-internal-spatial-navigation-focus", "-internal-video-persistent", "-internal-video-persistent-ancestor",
   "-internal-html-document-fullscreen", "-internal-uses-overlay-scrollbars", "-internal-has-datalist", "-internal-is-html", "-webkit-full-page-media", "-internal-starting-style",
   "-internal-select-has-child-button", "-internal-select-autofill-preview", "-internal-select-autofill-preview-option", "-internal-reveal-password-button-is-disabled",
@@ -48,7 +48,7 @@ export type Force = { states: Map<Element, Set<string>>; checked: Map<Element, b
 let FORCE: Force | null = null;
 export function setForce(f: Force | null) { FORCE = f; }
 /** The pseudo-classes a condition can force (false at rest). */
-const FORCEABLE = new Set(["hover", "active", "focus", "focus-visible", "focus-within", "target", "target-within", "popover-open", "modal"]);
+const FORCEABLE = new Set(["hover", "active", "focus", "focus-visible", "focus-within", "target", "target-within", "popover-open", "modal", "-internal-dialog-in-top-layer", "-internal-popover-in-top-layer"]);
 /** :checked at rest, as css-select's alias reads it: a checkbox or radio with the checked attribute, or an option's
  *  selectedness: its selected attribute, else (HTML 4.10.7, "selectedness setting algorithm") the first option that is
  *  not disabled, of a select without multiple whose display size is 1, when none is selected. */

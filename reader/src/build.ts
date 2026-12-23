@@ -24,6 +24,7 @@ import { ORIGIN, Site } from "./site.ts";
 import { basename, dirname, resolve } from "node:path";
 import { createHash } from "node:crypto";
 import SYSFONTS from "./sysfonts.json" with { type: "json" };
+import { Element as DomElement, Text as DomText } from "domhandler";
 import { type AnyNode, type Document, type Element, attr, documentElement, elementChildren, getById, isElement, isText, locOf, parentElement, parseHtml, parseXhtml, isXhtmlPath, tagOf, textContent } from "./parse.ts";
 import { isJsxPath, lowerJsxFile, prepareTailwind } from "./jsx/index.ts";
 
@@ -135,6 +136,34 @@ function buildPageCacheFromHtml(html: string, isXhtml: boolean, boardId?: string
     if (kids.length !== 1) throw new Error("the board holds " + kids.length + " elements, not one root");
     root = kids[0]!;
   }
+  // HTML §4.11.1: a <details> with no direct <summary> child gets an implicit
+  // UA disclosure summary labelled "Details".
+  const synthImplicitSummaries = (el: Element) => {
+    const t = tagOf(el);
+    if (SKIP_TAGS.has(t) || t === "svg" || FALLBACK_HOSTS.has(t)) return;
+    const ns = (el as any).namespace ?? "http://www.w3.org/1999/xhtml";
+    if (t === "details" && ns === "http://www.w3.org/1999/xhtml") {
+      if (!elementChildren(el).some((k) => tagOf(k) === "summary")) {
+        const txt = new DomText("Details");
+        const sum = new DomElement("summary", {}, [txt]);
+        txt.parent = sum;
+        txt.prev = null;
+        txt.next = null;
+        (sum as any).namespace = ns;
+        (sum as any).sourceCodeLocation = (el as any).sourceCodeLocation;
+        (sum as any).__h2fImplicitSummary = true;
+        const kids = el.children as AnyNode[];
+        const first = kids[0] ?? null;
+        sum.parent = el;
+        sum.prev = null;
+        sum.next = first;
+        if (first) first.prev = sum;
+        kids.unshift(sum);
+      }
+    }
+    for (const k of elementChildren(el)) synthImplicitSummaries(k);
+  };
+  synthImplicitSummaries(root);
   const ids = new Map<Element, string>();
   const fallbackHosts = new Set<string>();
   let n = 0;
@@ -327,6 +356,8 @@ function readOnce(site: Site, opts: ReadOpts, x: OnceOpts = {}, cache?: PageCach
   let probeCountersDirty = false;
   let probeAll = false;
   let probing = false;
+  let activeForce: Force | null = null;
+  const NO_AUTHOR = { rules: [], fonts: [], keyframes: {}, cssBytes: 0, layers: [] };
   const displayParent = (el: Element): Element | null => {
     let p = parentElement(el);
     while (p && stateOf(p).cs.get("display") === "contents") p = parentElement(p);
@@ -419,7 +450,8 @@ function readOnce(site: Site, opts: ReadOpts, x: OnceOpts = {}, cache?: PageCach
       }
     }
     const at = where(el);
-    const cands = prev ? prev.cands : candsFor(el, null, ua, author, inlineDecls(el, htmlPath, msgs, site), hintsOf(el, at), containerCtxFor(parent));
+    const effAuthor = (el as any).__h2fImplicitSummary ? NO_AUTHOR : author;
+    const cands = prev ? prev.cands : candsFor(el, null, ua, effAuthor, inlineDecls(el, htmlPath, msgs, site), hintsOf(el, at), containerCtxFor(parent));
     const dp = parent ? displayParent(el) : null;
     const flexParent = !!dp && /^(inline-)?(flex|grid)$/.test(stateOf(dp).cs.get("display"));
     const containerSize = () => {
@@ -523,7 +555,6 @@ function readOnce(site: Site, opts: ReadOpts, x: OnceOpts = {}, cache?: PageCach
     };
   }
 
-  const NO_AUTHOR = { rules: [], fonts: [], keyframes: {}, cssBytes: 0, layers: [] };
   let svgAt = "";
   const svgCtx: SvgCtx = {
     cs: (el) => stateOf(el).cs,
@@ -575,7 +606,8 @@ function readOnce(site: Site, opts: ReadOpts, x: OnceOpts = {}, cache?: PageCach
         return bv;
       }
     }
-    const cands = candsFor(el, which, ua, author, [], [], containerCtxFor(el));
+    const effAuthor = (el as any).__h2fImplicitSummary ? NO_AUTHOR : author;
+    const cands = candsFor(el, which, ua, effAuthor, [], [], containerCtxFor(el));
     let res: WinnerOut | null;
     if (!cands.length && which !== "marker" && which !== "placeholder") {
       res = null;
@@ -1172,6 +1204,24 @@ function readOnce(site: Site, opts: ReadOpts, x: OnceOpts = {}, cache?: PageCach
       }
       const marker = markerOf(el, id, cs);
       if (marker) pseudo.marker = marker;
+      const forcedElStates = activeForce?.states.get(el);
+      if ((tag === "dialog" && forcedElStates?.has("modal")) || (attr(el, "popover") !== null && forcedElStates?.has("popover-open"))) {
+        const bp = pseudoOf(el, "backdrop");
+        if (bp && bp.cs.get("display") !== "none") {
+          pseudo.backdrop = {
+            id: id + "::backdrop",
+            tag: "::backdrop",
+            name: null,
+            attrs: {},
+            style: bp.style,
+            ...styleMetadata(bp),
+            ...(Object.keys(bp.vars).length ? { vars: bp.vars } : {}),
+            children: [],
+            states: {},
+            ranges: [],
+          };
+        }
+      }
       const parts = partsOf(el, tag, itype);
       if (parts) out.parts = parts;
       if (Object.keys(pseudo).length) out.pseudo = pseudo;
@@ -1630,7 +1680,7 @@ function readOnce(site: Site, opts: ReadOpts, x: OnceOpts = {}, cache?: PageCach
   const KIND_RE: Record<string, RegExp> = {
     hover: /:hover\b/i, active: /:active\b/i, focus: /:focus(?![-\w])/i, "focus-visible": /:focus-visible/i, "focus-within": /:focus-within/i,
     checked: /:checked/i, disabled: /disabled|enabled|read-only|read-write/i, "placeholder-shown": /placeholder-shown/i,
-    open: /open|closed|details/i, modal: /modal|dialog|open|backdrop/i, "popover-open": /popover/i,
+    open: /open|closed|details/i, modal: /modal|dialog|open|backdrop/i, "popover-open": /popover|backdrop/i,
     target: /:target(?![-\w])/i, "target-within": /:target-within\b/i, "user-invalid": /user-invalid/i,
   };
   const pseudoSig = (o: any) => JSON.stringify(Object.entries(o.pseudo ?? {}).map(([w, p]: [string, any]) => [w, p.style, p.text ?? null]));  const kindsOfRule = new Map<Rule, Set<string>>();
@@ -1786,6 +1836,7 @@ function readOnce(site: Site, opts: ReadOpts, x: OnceOpts = {}, cache?: PageCach
       if (v === null) delete e.attribs[name];
       else e.attribs[name] = v;
     }
+    activeForce = c.force;
     setForce(c.force);
     const keepG = { states, boxMemo, rootState, noneMemo, pseudoMemo, msgs, wsKeys };
     try {
@@ -1962,6 +2013,7 @@ function readOnce(site: Site, opts: ReadOpts, x: OnceOpts = {}, cache?: PageCach
       baseStates = null; baseRootState = null; baseBoxMemo = null; probeBoxDirty = null; basePseudoMemo = null; baseNoneMemo = null;
       probeAffected = null; probeChanged = null; probeHasChangedDesc = null; probeImpact = null; probeNeedWalk = null;
       probeCountersDirty = false; probeDisplayDirty = null; probeAll = false; probing = false;
+      activeForce = null;
       setForce(null);
       for (const u of undo.reverse()) u();
       setFaceMetrics(null);
@@ -2049,7 +2101,7 @@ function readOnce(site: Site, opts: ReadOpts, x: OnceOpts = {}, cache?: PageCach
     const want = (w: string) => {
       if (tagOf(X) === "dialog") {
         if (w === "close") return now.open && !rest.open;
-        if (w === "show-modal") return !now.open && rest.open && rest.modal;
+        if (w === "show-modal") return !now.open && rest.open;
         return false;
       }
       if (rest.pop === null) return false;
@@ -2264,7 +2316,11 @@ function readOnce(site: Site, opts: ReadOpts, x: OnceOpts = {}, cache?: PageCach
           const name = attr(e, "name");
           if (!neg && tagOf(e) === "details" && name) for (const x of allEls) if (x !== e && tagOf(x) === "details" && attr(x, "name") === name && attr(x, "open") !== null) attrs.push([x, "open", null]);
         } else if (s === "modal" || s === "popover-open") {
-          on(e, s);
+          if (!neg) {
+            on(e, s);
+            if (s === "modal") on(e, "-internal-dialog-in-top-layer");
+            if (s === "popover-open") on(e, "-internal-popover-in-top-layer");
+          }
           if (s === "modal") attrs.push([e, "open", neg ? null : ""]);
         }
       }
@@ -2549,7 +2605,10 @@ function readPageWithCache(site: Site, cache: PageCache, opts: ReadOpts): { page
           // a pseudo-element this range does not generate (display: none, content none) while its owner is there: as
           // the states pass writes one a condition removes, content none (the resolver's range pass)
           const m = /^(.*)::(before|after|marker|backdrop)$/.exec(id);
-          if (m && at.has(m[1]!) && node.style?.content !== "none") node.ranges.push({ ...rangeBoundsFields(r), style: { content: "none" } });
+          if (m && at.has(m[1]!)) {
+            const hideProp = m[2] === "backdrop" ? "display" : "content";
+            if (node.style?.[hideProp] !== "none") node.ranges.push({ ...rangeBoundsFields(r), style: { [hideProp]: "none" } });
+          }
           continue;
         }
         const entry: any = { ...rangeBoundsFields(r), style: diffStyle(node.style ?? {}, other.style ?? {}) };
@@ -2715,7 +2774,8 @@ function pageStates(site: Site, opts: ReadOpts, base: Once, index: Map<string, a
   };
   const conditionalPseudo = (ownerId: string, which: string) => {
     const node = index.get(ownerId);
-    const p: any = { id: `${ownerId}::${which}`, tag: `::${which}`, name: null, attrs: {}, style: { content: "none" }, children: [], states: {}, ranges: [] };
+    const baseStyle = which === "backdrop" ? { display: "none" } : { content: "none" };
+    const p: any = { id: `${ownerId}::${which}`, tag: `::${which}`, name: null, attrs: {}, style: baseStyle, children: [], states: {}, ranges: [] };
     node.pseudo = { ...(node.pseudo ?? {}), [which]: p };
     index.set(p.id, p);
     return p;
@@ -2745,7 +2805,7 @@ function pageStates(site: Site, opts: ReadOpts, base: Once, index: Map<string, a
         let bp = index.get(pid);
         if (cp && !bp && which !== "placeholder") bp = conditionalPseudo(id, which);
         if (!bp) continue;
-        if (!cp) eff.set(pid, { style: { ...bp.style, content: "none" }, text: bp.text });
+        if (!cp) eff.set(pid, { style: which === "backdrop" ? { ...bp.style, display: "none" } : { ...bp.style, content: "none" }, text: bp.text });
         else eff.set(pid, { style: cp.style, text: bp.text ? (cp.textAll ?? cp.text) : cp.text });
       }
     }
@@ -2773,7 +2833,12 @@ function pageStates(site: Site, opts: ReadOpts, base: Once, index: Map<string, a
       if (id.includes("::")) continue;
       const bn = index.get(id);
       if (!bn) continue;
-      if (!eff.has(id) && changes(fieldDelta(bn, o))) eff.set(id, { fields: o });
+      const e = eff.get(id);
+      if (!e) {
+        if (changes(fieldDelta(bn, o))) eff.set(id, { fields: o });
+      } else if (!e.fields && changes(fieldDelta(bn, o))) {
+        e.fields = o;
+      }
     }
     return eff;
   };

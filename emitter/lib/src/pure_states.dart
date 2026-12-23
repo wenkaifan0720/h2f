@@ -71,6 +71,7 @@ class _PureStateSlot {
     required this.initialBool,
     this.toggleOff = false,
     this.isAutoPopover = false,
+    this.isEscapeDialog = false,
     this.ownerName,
   });
 
@@ -80,6 +81,7 @@ class _PureStateSlot {
   final bool initialBool;
   final bool toggleOff;
   final bool isAutoPopover;
+  final bool isEscapeDialog;
   final String? ownerName;
 }
 
@@ -357,6 +359,7 @@ extension _PureStates on Emitter {
     final targetDomIdByOwner = <String, String>{};
     final targetWithinDomIdsByOwner = <String, Set<String>>{};
     final autoPopoverOwners = _autoPopoverOwners;
+    final escapeDialogOwners = _escapeDialogOwners;
     final ownerInitialChecked = <String, bool>{};
     final ownerInitialOpen = <String, bool>{};
     final ownerInitialPopover = <String, bool>{};
@@ -2776,9 +2779,9 @@ extension _PureStates on Emitter {
       return 'idx$s';
     }
     final loopCallNotifiers =
-        Map<Call, List<({String owner, String atom, String varName, bool initialBool, bool isAutoPopover})>>.identity();
+        Map<Call, List<({String owner, String atom, String varName, bool initialBool, bool isAutoPopover, bool isEscapeDialog})>>.identity();
     final loopWrapNotifiers =
-        Map<Call, List<({String owner, String atom, String varName, bool initialBool, bool isAutoPopover})>>.identity();
+        Map<Call, List<({String owner, String atom, String varName, bool initialBool, bool isAutoPopover, bool isEscapeDialog})>>.identity();
     final localToggleBinding =
         Map<Call, ({bool isLocal, bool isLoopLocal, String field, X initArg})>.identity();
     final localGroupBinding = Map<Call, ({bool isLocal, bool isLoopLocal, String field, int initInt})>.identity();
@@ -3006,6 +3009,7 @@ extension _PureStates on Emitter {
       final singleDef = defs.single;
       if (singleDef != null && singleDef.owners.containsKey(owner)) continue;
       final isPop = baseAtom == 'popover-open' && autoPopoverOwners.contains(owner);
+      final isEscDlg = baseAtom == 'modal' && escapeDialogOwners.contains(owner);
       final initVal = switch (baseAtom) {
         'checked' => ownerInitialChecked[owner] ?? false,
         'open' => ownerInitialOpen[owner] ?? false,
@@ -3028,6 +3032,7 @@ extension _PureStates on Emitter {
             varName: vName,
             initialBool: initVal,
             isAutoPopover: isPop,
+            isEscapeDialog: isEscDlg,
           ));
         }
         readBoolKeys.remove(key);
@@ -3047,6 +3052,7 @@ extension _PureStates on Emitter {
             varName: vName,
             initialBool: initVal,
             isAutoPopover: isPop,
+            isEscapeDialog: isEscDlg,
           ));
           readBoolKeys.remove(key);
           slotUsageInRoot.remove('b:$owner:$baseAtom');
@@ -3057,6 +3063,7 @@ extension _PureStates on Emitter {
       final writePaths = ownerWriteLoopPaths[owner];
       final readPaths = ownerReadLoopPaths[owner];
       if (!isPop &&
+          !isEscDlg &&
           !ownerUnkeyableWritePath.contains(owner) &&
           !ownerUnkeyableReadPath.contains(owner) &&
           writePaths != null &&
@@ -3127,6 +3134,7 @@ extension _PureStates on Emitter {
       if (!writtenBoolKeys.contains(key)) continue;
       final (owner, baseAtom) = key;
       final isPop = baseAtom == 'popover-open' && autoPopoverOwners.contains(owner);
+      final isEscDlg = baseAtom == 'modal' && escapeDialogOwners.contains(owner);
       final initVal = switch (baseAtom) {
         'checked' => ownerInitialChecked[owner] ?? false,
         'open' => ownerInitialOpen[owner] ?? false,
@@ -3141,6 +3149,7 @@ extension _PureStates on Emitter {
         initialInt: 0,
         initialBool: initVal,
         isAutoPopover: isPop,
+        isEscapeDialog: isEscDlg,
         ownerName: owner,
       );
     }
@@ -3150,6 +3159,7 @@ extension _PureStates on Emitter {
     //     by named controller slots (zero stringly-typed `_flags` map lookups).
     final typedNotifierParam = <(_Def, String, String), String>{};
     final typedAutoPopoverParams = <(_Def, String)>{};
+    final typedEscapeDialogParams = <(_Def, String)>{};
     final typedParamByDefParam = <(_Def, String, String), String>{};
     final pendingNotifierCallRewrites = <(Call, _Def?, String, String, String, String?)>[];
     String notifierParamBase(String atom) => switch (atom) {
@@ -3160,12 +3170,14 @@ extension _PureStates on Emitter {
       'focus-within' => 'focusWithin',
       'checked' => 'checked',
       'open' => 'open',
+      'modal' => 'open',
       'popover-open' => 'open',
       'placeholder-shown' => 'empty',
       _ => Emitter._words(atom) ?? 'flag',
     };
     _PureStateSlot ensureBoolSlot(String owner, String baseAtom) => boolSlots.putIfAbsent((owner, baseAtom), () {
       final isPop = baseAtom == 'popover-open' && autoPopoverOwners.contains(owner);
+      final isEscDlg = baseAtom == 'modal' && escapeDialogOwners.contains(owner);
       final initVal = switch (baseAtom) {
         'checked' => ownerInitialChecked[owner] ?? false,
         'open' => ownerInitialOpen[owner] ?? false,
@@ -3180,6 +3192,7 @@ extension _PureStates on Emitter {
         initialInt: 0,
         initialBool: initVal,
         isAutoPopover: isPop,
+        isEscapeDialog: isEscDlg,
         ownerName: owner,
       );
     });
@@ -3384,6 +3397,11 @@ extension _PureStates on Emitter {
                 concretePopOwners.isNotEmpty &&
                 concretePopOwners.every(autoPopoverOwners.contains);
             if (isTypedAutoPop) typedAutoPopoverParams.add((u, nParam));
+            final isTypedEscDlg =
+                atom == 'modal' &&
+                concretePopOwners.isNotEmpty &&
+                concretePopOwners.every(escapeDialogOwners.contains);
+            if (isTypedEscDlg) typedEscapeDialogParams.add((u, nParam));
             for (final oe in u.owners.entries) {
               if (oe.value == uParam) {
                 typedNotifierParam[(u, oe.key, atom)] = nParam;
@@ -3657,7 +3675,7 @@ extension _PureStates on Emitter {
     }
 
     // Build condition expression & collect notifier expressions for one CSS key.
-    ({String expr, Set<String> notifiers, String? autoPopoverNotifier}) evalKey(
+    ({String expr, Set<String> notifiers, String? autoPopoverNotifier, String? escapeDialogNotifier}) evalKey(
       String key,
       String? curOwner, {
       required _Def? curDef,
@@ -3666,11 +3684,12 @@ extension _PureStates on Emitter {
       required bool defIsStateful,
       ({String readExpr, String toggleStmt, String? dep, String? forwardCb})? curToggle,
       ({String readExpr, String Function(String) selectStmt, String? dep, String? forwardCb})? curGroup,
-      Map<(String, String), ({String varName, bool isAutoPopover})> localLoopNotifiers = const {},
+      Map<(String, String), ({String varName, bool isAutoPopover, bool isEscapeDialog})> localLoopNotifiers = const {},
     }) {
       final parts = <String>[];
       final deps = <String>{};
       String? autoPopNf;
+      String? escDlgNf;
       for (final rawPart in key.split(' ')) {
         if (rawPart.isEmpty) continue;
         if (rawPart == 'scheme:dark') {
@@ -3678,7 +3697,7 @@ extension _PureStates on Emitter {
           continue;
         }
         if (rawPart.startsWith('~toggle:')) {
-          if (curToggle == null) return (expr: 'false', notifiers: const {}, autoPopoverNotifier: null);
+          if (curToggle == null) return (expr: 'false', notifiers: const {}, autoPopoverNotifier: null, escapeDialogNotifier: null);
           if (curToggle.dep case final d?) deps.add(d);
           final rest = rawPart.substring('~toggle:'.length);
           final isNeg = rest.startsWith('not(:') && rest.endsWith(')');
@@ -3686,13 +3705,13 @@ extension _PureStates on Emitter {
           continue;
         }
         if (rawPart.startsWith('~group:')) {
-          if (curGroup == null) return (expr: 'false', notifiers: const {}, autoPopoverNotifier: null);
+          if (curGroup == null) return (expr: 'false', notifiers: const {}, autoPopoverNotifier: null, escapeDialogNotifier: null);
           if (curGroup.dep case final d?) deps.add(d);
           final rest = rawPart.substring('~group:'.length);
           final isNeg = rest.startsWith('not(:') && rest.endsWith(')');
           final idxStr = isNeg ? rest.substring(5, rest.length - 1) : rest;
           final idx = int.tryParse(idxStr);
-          if (idx == null) return (expr: 'false', notifiers: const {}, autoPopoverNotifier: null);
+          if (idx == null) return (expr: 'false', notifiers: const {}, autoPopoverNotifier: null, escapeDialogNotifier: null);
           parts.add(isNeg ? '${curGroup.readExpr} != $idx' : '${curGroup.readExpr} == $idx');
           continue;
         }
@@ -3717,7 +3736,7 @@ extension _PureStates on Emitter {
                 if (allMatched) continue;
               }
             }
-            return (expr: 'false', notifiers: const {}, autoPopoverNotifier: null);
+            return (expr: 'false', notifiers: const {}, autoPopoverNotifier: null, escapeDialogNotifier: null);
           }
           owner = curOwner;
           rawAtom = rawPart.substring(1);
@@ -3731,7 +3750,7 @@ extension _PureStates on Emitter {
           if (atom == 'target') {
             _usesTargetFragment = true;
             final domId = targetDomIdByOwner[owner];
-            if (domId == null) return (expr: 'false', notifiers: const {}, autoPopoverNotifier: null);
+            if (domId == null) return (expr: 'false', notifiers: const {}, autoPopoverNotifier: null, escapeDialogNotifier: null);
             parts.add('HtmlRequestScope.fragmentOf(context) == ${str(domId)}');
             continue;
           }
@@ -3739,7 +3758,7 @@ extension _PureStates on Emitter {
             _usesTargetFragment = true;
             final ids = targetWithinDomIdsByOwner[owner];
             if (ids == null || ids.isEmpty) {
-              return (expr: 'false', notifiers: const {}, autoPopoverNotifier: null);
+              return (expr: 'false', notifiers: const {}, autoPopoverNotifier: null, escapeDialogNotifier: null);
             } else if (ids.length == 1) {
               parts.add('HtmlRequestScope.fragmentOf(context) == ${str(ids.single)}');
             } else {
@@ -3753,6 +3772,7 @@ extension _PureStates on Emitter {
           if (localLoopNotifiers[(owner, base)] case final ln?) {
             deps.add(ln.varName);
             if (ln.isAutoPopover && !isNeg) autoPopNf = ln.varName;
+            if (ln.isEscapeDialog && !isNeg) escDlgNf = ln.varName;
             parts.add(isNeg ? '!${ln.varName}.value' : '${ln.varName}.value');
             continue;
           }
@@ -3766,6 +3786,9 @@ extension _PureStates on Emitter {
               deps.add(nf);
               if (base == 'popover-open' && typedAutoPopoverParams.contains((curDef, np)) && !isNeg) {
                 autoPopNf = nf;
+              }
+              if (base == 'modal' && typedEscapeDialogParams.contains((curDef, np)) && !isNeg) {
+                escDlgNf = nf;
               }
               parts.add(isNeg ? '!$nf.value' : '$nf.value');
               continue;
@@ -3793,12 +3816,13 @@ extension _PureStates on Emitter {
                 parts.add('true');
                 continue;
               }
-              return (expr: 'false', notifiers: const {}, autoPopoverNotifier: null);
+              return (expr: 'false', notifiers: const {}, autoPopoverNotifier: null, escapeDialogNotifier: null);
             }
             final refParam = defIsStateful ? 'widget.$paramName' : paramName;
             final nf = dynamicFlagExpr(refParam, base, inDef: inDef);
             deps.add(nf);
             if (base == 'popover-open' && autoPopoverOwners.contains(owner) && !isNeg) autoPopNf = nf;
+            if (base == 'modal' && escapeDialogOwners.contains(owner) && !isNeg) escDlgNf = nf;
             parts.add(isNeg ? '!$nf.value' : '$nf.value');
             continue;
           }
@@ -3807,6 +3831,7 @@ extension _PureStates on Emitter {
             final nf = notifierExpr(bSlot.fieldName, inDef: inDef);
             deps.add(nf);
             if (bSlot.isAutoPopover && !isNeg) autoPopNf = nf;
+            if (bSlot.isEscapeDialog && !isNeg) escDlgNf = nf;
             parts.add(isNeg ? '!$nf.value' : '$nf.value');
             continue;
           }
@@ -3818,10 +3843,10 @@ extension _PureStates on Emitter {
             parts.add(wantNeg ? '!$rawHas' : rawHas);
             continue;
           }
-          return (expr: 'false', notifiers: const {}, autoPopoverNotifier: null);
+          return (expr: 'false', notifiers: const {}, autoPopoverNotifier: null, escapeDialogNotifier: null);
         }
       }
-      if (parts.isEmpty) return (expr: 'false', notifiers: const {}, autoPopoverNotifier: null);
+      if (parts.isEmpty) return (expr: 'false', notifiers: const {}, autoPopoverNotifier: null, escapeDialogNotifier: null);
       // Algebraically prune redundant conjuncts: `x == N && x != M` (N != M) -> `x == N`.
       if (parts.length > 1) {
         final eqs = <(String, int)>[];
@@ -3843,7 +3868,7 @@ extension _PureStates on Emitter {
         }
       }
       final expr = parts.length == 1 ? parts.single : '(${parts.join(' && ')})';
-      return (expr: expr, notifiers: deps, autoPopoverNotifier: autoPopNf);
+      return (expr: expr, notifiers: deps, autoPopoverNotifier: autoPopNf, escapeDialogNotifier: escDlgNf);
     }
 
     // Build mutation Dart statement for activating/toggling a key.
@@ -3858,7 +3883,7 @@ extension _PureStates on Emitter {
       required bool defIsStateful,
       ({String readExpr, String toggleStmt, String? dep, String? forwardCb})? curToggle,
       ({String readExpr, String Function(String) selectStmt, String? dep, String? forwardCb})? curGroup,
-      Map<(String, String), ({String varName, bool isAutoPopover})> localLoopNotifiers = const {},
+      Map<(String, String), ({String varName, bool isAutoPopover, bool isEscapeDialog})> localLoopNotifiers = const {},
     }) {
       if (rawKey.startsWith('~toggle:')) {
         if (curToggle == null) return (stmt: '', popoverGroupExpr: null, closeStmt: null);
@@ -3884,12 +3909,23 @@ extension _PureStates on Emitter {
         return (stmt: '', popoverGroupExpr: null, closeStmt: null);
       }
       final atom = cssStateAtoms(rawAtom).firstOrNull ?? rawAtom;
+      final isNeg = atom.startsWith('not(:') && atom.endsWith(')');
       final base = stripNot(atom);
       if (isTargetAtom(atom)) return (stmt: '', popoverGroupExpr: null, closeStmt: null);
+      // For negated open-state keys (e.g. `<dialog open>`'s `not(:open)`),
+      // entering the key (`action == 'open'`) closes the underlying `open` bool
+      // and leaving the key (`action == 'close'`) re-opens it.
+      final effAction = (isNeg && (base == 'open' || base == 'modal' || base == 'popover-open'))
+          ? switch (action) {
+              'open' => 'close',
+              'close' => 'open',
+              _ => action,
+            }
+          : action;
 
       if (localLoopNotifiers[(owner, base)] case final ln?) {
         final nf = ln.varName;
-        final stmt = switch (action) {
+        final stmt = switch (effAction) {
           'open' => '$nf.value = true;',
           'close' => '$nf.value = false;',
           _ => '$nf.value = !$nf.value;',
@@ -3903,7 +3939,7 @@ extension _PureStates on Emitter {
 
       if (curDef != null) {
         if (localDefField[(curDef, owner, base)] case final lf?) {
-          final stmt = switch (action) {
+          final stmt = switch (effAction) {
             'open' => 'setState(() => $lf = true);',
             'close' => 'setState(() => $lf = false);',
             _ => 'setState(() => $lf = !$lf);',
@@ -3912,7 +3948,7 @@ extension _PureStates on Emitter {
         }
         if (typedNotifierParam[(curDef, owner, base)] case final np?) {
           final nf = defIsStateful ? 'widget.$np' : np;
-          final stmt = switch (action) {
+          final stmt = switch (effAction) {
             'open' => '$nf.value = true;',
             'close' => '$nf.value = false;',
             _ => '$nf.value = !$nf.value;',
@@ -3933,7 +3969,7 @@ extension _PureStates on Emitter {
         if (defOwners[owner] case final paramName?) {
           final refParam = defIsStateful ? 'widget.$paramName' : paramName;
           final idxExpr = '$controllerClass._${slot.fieldName}Slots[$refParam] ?? -1';
-          final stmt = switch (action) {
+          final stmt = switch (effAction) {
             'close' => '$nf.value = -1;',
             'open' => '$nf.value = $idxExpr;',
             _ => slot.toggleOff
@@ -3942,7 +3978,7 @@ extension _PureStates on Emitter {
           };
           return (stmt: stmt, popoverGroupExpr: null, closeStmt: '$nf.value = -1;');
         }
-        final stmt = switch (action) {
+        final stmt = switch (effAction) {
           'close' => '$nf.value = -1;',
           'open' => '$nf.value = ${gHit.index};',
           _ => slot.toggleOff
@@ -3955,7 +3991,7 @@ extension _PureStates on Emitter {
       if (defOwners[owner] case final paramName?) {
         final refParam = defIsStateful ? 'widget.$paramName' : paramName;
         final nf = dynamicFlagExpr(refParam, base, inDef: inDef);
-        final stmt = switch (action) {
+        final stmt = switch (effAction) {
           'open' => '$nf.value = true;',
           'close' => '$nf.value = false;',
           _ => '$nf.value = !$nf.value;',
@@ -3967,7 +4003,7 @@ extension _PureStates on Emitter {
       final bSlot = boolSlots[(owner, base)];
       if (bSlot != null) {
         final nf = notifierExpr(bSlot.fieldName, inDef: inDef);
-        final stmt = switch (action) {
+        final stmt = switch (effAction) {
           'open' => '$nf.value = true;',
           'close' => '$nf.value = false;',
           _ => '$nf.value = !$nf.value;',
@@ -3982,7 +4018,7 @@ extension _PureStates on Emitter {
         final nf = notifierExpr(bs.fieldName, inDef: inDef);
         final addExpr = '{...$nf.value, ${bs.keyExpr}}';
         final remExpr = '{for (final ${bs.tmpVar} in $nf.value) if (${bs.tmpVar} != ${bs.keyExpr}) ${bs.tmpVar}}';
-        final stmt = switch (action) {
+        final stmt = switch (effAction) {
           'open' => '${setBoolSetExpr(nf, bs.keyExpr, bs.tmpVar, 'true', bs.initialBool)};',
           'close' => '${setBoolSetExpr(nf, bs.keyExpr, bs.tmpVar, 'false', bs.initialBool)};',
           _ => '$nf.value = $nf.value.contains(${bs.keyExpr}) ? $remExpr : $addExpr;',
@@ -4211,7 +4247,7 @@ extension _PureStates on Emitter {
                   );
                 }();
 
-      var localLoopNotifiers = const <(String, String), ({String varName, bool isAutoPopover})>{};
+      var localLoopNotifiers = const <(String, String), ({String varName, bool isAutoPopover, bool isEscapeDialog})>{};
       var activeRenames = const <String, String>{};
 
       String renderFlagInDef(X f) {
@@ -4500,7 +4536,12 @@ extension _PureStates on Emitter {
             if (callLns != null && callLns.isNotEmpty) {
               localLoopNotifiers = {
                 ...localLoopNotifiers,
-                for (final ln in callLns) (ln.owner, ln.atom): (varName: ln.varName, isAutoPopover: ln.isAutoPopover),
+                for (final ln in callLns)
+                  (ln.owner, ln.atom): (
+                    varName: ln.varName,
+                    isAutoPopover: ln.isAutoPopover,
+                    isEscapeDialog: ln.isEscapeDialog,
+                  ),
               };
             }
             late final ({X node, Set<String> deps, _SimpleTiming? timing}) innerRes;
@@ -4513,7 +4554,11 @@ extension _PureStates on Emitter {
                 ? {
                     ...prevLoopNotifiers,
                     for (final ln in callLns)
-                      (ln.owner, ln.atom): (varName: ln.varName, isAutoPopover: ln.isAutoPopover),
+                      (ln.owner, ln.atom): (
+                        varName: ln.varName,
+                        isAutoPopover: ln.isAutoPopover,
+                        isEscapeDialog: ln.isEscapeDialog,
+                      ),
                   }
                 : prevLoopNotifiers;
             var out = innerRes.node;
@@ -5057,6 +5102,21 @@ extension _PureStates on Emitter {
                     ctorConst: false,
                   );
                 }
+              } else if (cond.escapeDialogNotifier case final nf?) {
+                if (arm is Call && _isWrapSafeWidget(arm, defNames)) {
+                  _usesServicesImport = true;
+                  arm = Call(
+                    'CallbackShortcuts',
+                    named: {
+                      'bindings': Lit(
+                        '<ShortcutActivator, VoidCallback>{const SingleActivator(LogicalKeyboardKey.escape): () => $nf.value = false}',
+                        k: false,
+                      ),
+                      'child': Call('Focus', named: {'autofocus': const Lit('true'), 'child': arm}, ctorConst: false),
+                    },
+                    ctorConst: false,
+                  );
+                }
               }
               branches.add((cond.expr, arm));
             }
@@ -5144,7 +5204,12 @@ extension _PureStates on Emitter {
             if (wrapLns != null && wrapLns.isNotEmpty) {
               localLoopNotifiers = {
                 ...localLoopNotifiers,
-                for (final ln in wrapLns) (ln.owner, ln.atom): (varName: ln.varName, isAutoPopover: ln.isAutoPopover),
+                for (final ln in wrapLns)
+                  (ln.owner, ln.atom): (
+                    varName: ln.varName,
+                    isAutoPopover: ln.isAutoPopover,
+                    isEscapeDialog: ln.isEscapeDialog,
+                  ),
               };
             }
             final deps = <String>{};
@@ -5337,6 +5402,7 @@ extension _PureStates on Emitter {
           case Cond c:
             final deps = <String>{};
             String? popNotifier;
+            final escDlgNotifiers = <String>{};
             String negateExpr(String expr) {
               final e = expr.trim();
               if (e == 'false') return 'true';
@@ -5365,7 +5431,12 @@ extension _PureStates on Emitter {
                 localLoopNotifiers: localLoopNotifiers,
               );
               deps.addAll(res.notifiers);
-              if (!negated) popNotifier ??= res.autoPopoverNotifier;
+              if (!negated) {
+                popNotifier ??= res.autoPopoverNotifier;
+                if (res.escapeDialogNotifier case final dlgNf?) {
+                  escDlgNotifiers.add(dlgNf);
+                }
+              }
               return negated ? negateExpr(res.expr) : res.expr;
             });
             String stripParens(String s) {
@@ -5470,6 +5541,10 @@ extension _PureStates on Emitter {
             if (popNotifier case final nf? when !c.test.trimLeft().startsWith('!')) {
               _usesTapRegionSurface = true;
               _usesServicesImport = true;
+              final escAll = <String>{nf, ...escDlgNotifiers};
+              final escCb = escAll.length == 1
+                  ? '() => ${escAll.first}.value = false'
+                  : '() { ${escAll.map((n) => '$n.value = false;').join(' ')} }';
               // Wrap popover content (inside Positioned/FixedLayer/Cond if needed) in TapRegion + Escape shortcut.
               X wrapPop(X target) {
                 if (target is Cond) {
@@ -5512,7 +5587,7 @@ extension _PureStates on Emitter {
                       'CallbackShortcuts',
                       named: {
                         'bindings': Lit(
-                          '<ShortcutActivator, VoidCallback>{const SingleActivator(LogicalKeyboardKey.escape): () => $nf.value = false}',
+                          '<ShortcutActivator, VoidCallback>{const SingleActivator(LogicalKeyboardKey.escape): $escCb}',
                           k: false,
                         ),
                         'child': Call('Focus', named: {'autofocus': const Lit('true'), 'child': target}, ctorConst: false),
@@ -5525,6 +5600,43 @@ extension _PureStates on Emitter {
               }
 
               item = wrapPop(item);
+            } else if (escDlgNotifiers.isNotEmpty && !c.test.trimLeft().startsWith('!')) {
+              _usesServicesImport = true;
+              final escCb = escDlgNotifiers.length == 1
+                  ? '() => ${escDlgNotifiers.first}.value = false'
+                  : '() { ${escDlgNotifiers.map((n) => '$n.value = false;').join(' ')} }';
+              // Wrap modal <dialog> layer (inside Positioned/FixedLayer/Cond if needed) in Escape shortcut without outside-tap light-dismiss.
+              X wrapEsc(X target) {
+                if (target is Cond) {
+                  return target.withItem(wrapEsc(target.item));
+                }
+                if (target is Pick) {
+                  return Pick([for (final (bp, v) in target.runs) (bp, wrapEsc(v))], target.tokens);
+                }
+                if (target is Call &&
+                    (target.name == 'Positioned' || target.name == 'Positioned.fill' || target.name == 'FixedLayer') &&
+                    target.named['child'] != null) {
+                  return Call(
+                    target.name,
+                    pos: target.pos,
+                    named: {...target.named, 'child': wrapEsc(target.named['child']!)},
+                    ctorConst: false,
+                  )..why = target.why;
+                }
+                return Call(
+                  'CallbackShortcuts',
+                  named: {
+                    'bindings': Lit(
+                      '<ShortcutActivator, VoidCallback>{const SingleActivator(LogicalKeyboardKey.escape): $escCb}',
+                      k: false,
+                    ),
+                    'child': Call('Focus', named: {'autofocus': const Lit('true'), 'child': target}, ctorConst: false),
+                  },
+                  ctorConst: false,
+                );
+              }
+
+              item = wrapEsc(item);
             }
             return (
               node: c.withParts(newTest, item, disjointTags: c.disjointTags, emitterOwned: c.emitterOwned),
@@ -7486,7 +7598,8 @@ extension _PureStates on Emitter {
           animOwners.contains(owner) ||
           ownerHasStateOwner.contains(owner) ||
           ownerInLoop.contains(owner) ||
-          _autoPopoverOwners.contains(owner)) {
+          _autoPopoverOwners.contains(owner) ||
+          _escapeDialogOwners.contains(owner)) {
         continue;
       }
       final defs = ownerDefs[owner];

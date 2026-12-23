@@ -1363,6 +1363,7 @@ class Emitter {
 
       final hasRootOrFixedState = _elements.any((e) {
         if (e == root || _isSrHiddenInput(e)) return false;
+        if (e.tag == 'dialog' && e.backdrop != null) return true;
         if (e['position'] == 'fixed') return !allowFixed;
         if (_isAbs(e) && atRootCb(e)) return !hasFixedH && !unseen(e);
         return e.states.values.any((d) {
@@ -3092,14 +3093,23 @@ class Emitter {
           // at no scroll is the top of the page, as wide and as tall as the
           // window.
           bool isFixed(Node a) => a['position'] == 'fixed';
-          final fixed = sorted.where(isFixed).toList();
+          bool isTopLayerModal(Node a) =>
+              a.tag == 'dialog' && a.backdrop != null && a.backdrop!['display'] != 'none';
+          final fixed = sorted.where(isFixed).toList()
+            ..sort((a, b) {
+              final ta = isTopLayerModal(a) ? 1 : 0;
+              final tb = isTopLayerModal(b) ? 1 : 0;
+              if (ta != tb) return ta.compareTo(tb);
+              final z = _z(a).compareTo(_z(b));
+              return z != 0 ? z : _orderOf(a).compareTo(_orderOf(b));
+            });
           final liftFixed = identical(n, page.root) && _liftedRootFixed != null && fixed.isNotEmpty;
           // A box that hosts a fixed one ([_fixedHost]) has it under its flow.
           bool under(Node a) => !identical(n, page.root) || _paintsUnderRoot(a);
           // Under the document, but over the root's own background.
           bool lifts(Node a) => liftFixed && !(under(a) && _paintsBox(n));
           for (final a in fixed.where(lifts)) {
-            _liftedRootFixed!.add((under: under(a), box: _positioned(a, n)));
+            _liftedRootFixed!.add((under: under(a), box: _positionedFixed(a, n)));
           }
           X fixedLayer(Iterable<Node> boxes) => Call(
             'Positioned',
@@ -3118,7 +3128,7 @@ class Emitter {
                     'Stack',
                     named: {
                       'clipBehavior': const Lit('Clip.none'),
-                      'children': ListX([for (final a in boxes) _positioned(a, page.root)]),
+                      'children': ListX([for (final a in boxes) _positionedFixed(a, page.root)]),
                     },
                   ),
                 },
@@ -4011,6 +4021,179 @@ class Emitter {
       _hasLayers(n) ||
       !_border(n).isZero;
 
+  /// Places a `position: fixed` box inside `FixedLayer` (or lifted root `Stack`).
+  /// For a modal `<dialog>` with a visible `::backdrop`, wraps the full-viewport
+  /// opaque scrim (`background-color`, `backdrop-filter`, `closedby="any"` tap
+  /// close) beneath the centered/positioned dialog in a single top-layer `Stack`.
+  X _positionedFixed(Node a, Node cb) {
+    if (a.tag == 'dialog' && a.backdrop != null && a.backdrop!['display'] != 'none') {
+      final bd = a.backdrop!;
+      final bdFilter = _filterParts(bd['backdrop-filter']);
+      final bdDecos = _decorations(bd, Edges.zero, shadows: false);
+      X? bdWidget = _decorated(bd, bdDecos, null);
+      if (bdFilter != null) {
+        // `::backdrop` paints in the viewport top-layer Stack, not clipped by
+        // `<dialog>`'s own `overflow: auto`, so pass `page.root` so
+        // `_paintBackdrop` emits standard Flutter `BackdropFilter`.
+        bdWidget = Call('ClipRect', named: {'child': _paintBackdrop(page.root, bdFilter, bdWidget)});
+      }
+      final bdOpacity = _opacity(bd['opacity']);
+      if (bdOpacity != null && bdOpacity < 1) {
+        bdWidget = Call('Opacity', named: {'opacity': nx(bdOpacity), 'child': bdWidget ?? Call('SizedBox.expand')});
+      }
+      bdWidget ??= Call('SizedBox.expand');
+      final closedbyAny = (a.attrs['closedby'] ?? '').trim().toLowerCase() == 'any';
+      final X scrim;
+      if (closedbyAny && options.states && a.id != null) {
+        _usesStates = true;
+        scrim = Call(
+          'StateToggle',
+          named: {
+            'toggle': Lit(str(_sk('${a.id}:modal'))),
+            'action': const Lit("'close'"),
+            'child': bdWidget,
+          },
+        );
+      } else {
+        scrim = Call(
+          'GestureDetector',
+          named: {
+            'behavior': const Lit('HitTestBehavior.opaque'),
+            'child': bdWidget,
+          },
+          ctorConst: false,
+        );
+      }
+      return Call(
+        'Positioned.fill',
+        named: {
+          'child': Call(
+            'Stack',
+            named: {
+              'clipBehavior': const Lit('Clip.none'),
+              'children': ListX([
+                Call('Positioned.fill', named: {'child': scrim}),
+                _positionedDialog(a, cb),
+              ]),
+            },
+          ),
+        },
+      );
+    }
+    return _positioned(a, cb);
+  }
+
+  /// Positions a modal `<dialog>` inside its viewport `Stack`.
+  /// Handles CSS UA modal centering (`inset: 0; margin: auto; width/height: fit-content;
+  /// max-width/height: calc(100% - 6px - 2em)`) without stretching shrink-to-fit axes
+  /// to fill the viewport.
+  X _positionedDialog(Node a, Node cb) {
+    bool isSet(String s) => a[s] != null && a[s] != 'auto';
+    bool isAutoMargin(String s) => parseLen(a['margin-$s'])?.isAuto ?? false;
+    final autoCenterX = isSet('left') && isSet('right') && isAutoMargin('left') && isAutoMargin('right');
+    final autoCenterY = isSet('top') && isSet('bottom') && isAutoMargin('top') && isAutoMargin('bottom');
+    final w = _bb(a, 'width', horizontal: true);
+    final h = _bb(a, 'height', horizontal: false);
+    final shrinkW = w == null || w.isAuto || w.keyword != null;
+    final shrinkH = h == null || h.isAuto || h.keyword != null;
+    if (!((autoCenterX && shrinkW) || (autoCenterY && shrinkH))) {
+      return _positioned(a, cb);
+    }
+    Len? insetLen(String s) {
+      final l = parseLen(a[s]);
+      return (l == null || l.keyword != null) ? null : l;
+    }
+
+    final lLen = insetLen('left');
+    final rLen = insetLen('right');
+    final tLen = insetLen('top');
+    final bLen = insetLen('bottom');
+    final maxW = _bb(a, 'max-width', horizontal: true);
+    final maxH = _bb(a, 'max-height', horizontal: false);
+    final minW = _bb(a, 'min-width', horizontal: true);
+    final minH = _bb(a, 'min-height', horizontal: false);
+    final wShare = w != null && w.keyword == null && w.share != null;
+    final hShare = h != null && h.keyword == null && h.share != null;
+    final needsBox =
+        (maxW != null && maxW.share != null) ||
+        (maxH != null && maxH.share != null) ||
+        (minW != null && minW.share != null) ||
+        (minH != null && minH.share != null) ||
+        wShare ||
+        hShare;
+
+    X dialogBox = _box(a, Ctx(Parent.stack, tightW: w?.isPx ?? false, tightH: h?.isPx ?? false));
+    final ax = autoCenterX ? 0.0 : (lLen == null && rLen != null ? 1.0 : -1.0);
+    final ay = autoCenterY ? 0.0 : (tLen == null && bLen != null ? 1.0 : -1.0);
+
+    X wrapAligned(X inner) {
+      if (ax == 0.0 && ay == 0.0) {
+        return Call('Center', named: {'child': inner});
+      }
+      return Call(
+        'Align',
+        named: {
+          'alignment': Call('Alignment', pos: [nx(ax), nx(ay)]),
+          'child': inner,
+        },
+      );
+    }
+
+    X content;
+    if (needsBox) {
+      String dimExpr(Len l, String extent) =>
+          l.isFixed ? _nonNegLenX(l).render(false) : '(${_shareOf(l, extent)}).clamp(0.0, double.infinity).toDouble()';
+      final cons = <String, X?>{};
+      if (minW != null && minW.share != null) cons['minWidth'] = Lit(dimExpr(minW, 'box.maxWidth'), k: false);
+      if (maxW != null && maxW.share != null) cons['maxWidth'] = Lit(dimExpr(maxW, 'box.maxWidth'), k: false);
+      if (minH != null && minH.share != null) cons['minHeight'] = Lit(dimExpr(minH, 'box.maxHeight'), k: false);
+      if (maxH != null && maxH.share != null) cons['maxHeight'] = Lit(dimExpr(maxH, 'box.maxHeight'), k: false);
+      if (wShare) {
+        dialogBox = Call(
+          'SizedBox',
+          named: {'width': Lit(dimExpr(w, 'box.maxWidth'), k: false), 'child': dialogBox},
+        );
+      }
+      if (hShare) {
+        dialogBox = Call(
+          'SizedBox',
+          named: {'height': Lit(dimExpr(h, 'box.maxHeight'), k: false), 'child': dialogBox},
+        );
+      }
+      if (cons.isNotEmpty) {
+        dialogBox = Call(
+          'ConstrainedBox',
+          named: {
+            'constraints': Call('BoxConstraints', named: cons),
+            'child': dialogBox,
+          },
+        );
+      }
+      content = Call('LayoutBuilder', named: {'builder': Fn('context, box', wrapAligned(dialogBox))});
+    } else {
+      content = wrapAligned(dialogBox);
+    }
+
+    final allZero =
+        (lLen == null || (lLen.isPx && lLen.px == 0)) &&
+        (rLen == null || (rLen.isPx && rLen.px == 0)) &&
+        (tLen == null || (tLen.isPx && tLen.px == 0)) &&
+        (bLen == null || (bLen.isPx && bLen.px == 0));
+    if (allZero) {
+      return Call('Positioned.fill', named: {'child': content});
+    }
+    return Call(
+      'Positioned',
+      named: {
+        'left': lLen != null && lLen.isFixed ? _lenX(lLen) : nx(0),
+        'top': tLen != null && tLen.isFixed ? _lenX(tLen) : nx(0),
+        'right': rLen != null && rLen.isFixed ? _lenX(rLen) : nx(0),
+        'bottom': bLen != null && bLen.isFixed ? _lenX(bLen) : nx(0),
+        'child': content,
+      },
+    );
+  }
+
   /// The box that fixed [a] is built in: the root, whose layer lies over the
   /// document or under it, or the box [a] paints over the background of and
   /// under the flow of ([_flowOver]) where a background lies between them. The
@@ -4689,7 +4872,10 @@ class Emitter {
     final fs = px(mt['font-size']) ?? 16.0;
     final lh = _lineHeightPx(mt);
     final col = _color(mt['color'] ?? 'rgb(0, 0, 0)');
-    final sym = mk.markerSymbol;
+    final sym = switch (li['list-style-type']) {
+      final s? when const {'disc', 'circle', 'square', 'disclosure-open', 'disclosure-closed'}.contains(s) => s,
+      _ => mk.markerSymbol,
+    };
     X? widget;
     double outsideGap = 0;
     if (sym != null) {
@@ -8334,7 +8520,7 @@ class Emitter {
                 blockKey(raw);
               } else if (ownerOf(raw) case (final name, final at) when at == 0 && name != 'scheme') {
                 final atom = raw.substring(name.length + 1);
-                if (atom == 'popover-open' || atom == 'not(:popover-open)') {
+                if (atom == 'popover-open' || atom == 'not(:popover-open)' || atom == 'modal' || atom == 'not(:modal)') {
                   blocked.add(name);
                 } else {
                   toggleAtoms.putIfAbsent(name, () => {}).add(atom);
@@ -8443,7 +8629,7 @@ class Emitter {
 
       scanMerge(_tree!, null, null);
       for (final el in _elements) {
-        if (el.id != null && el.attrs.containsKey('popover')) {
+        if (el.id != null && (el.attrs.containsKey('popover') || el.tag == 'dialog')) {
           blocked.add(_so(el.id!));
         }
       }
@@ -9622,11 +9808,11 @@ class Emitter {
             if (ownerOf(part) case (final name, _)) blockedLocalOwners.add(name);
           }
         }
-        // Any owner that is an element with `popover` or `:target` or has pointer states stays global/named.
+        // Any owner that is an element with `popover`, `<dialog>`, or `:target` or has pointer states stays global/named.
         for (final el in _elements) {
           if (el.id == null) continue;
           final oName = _so(el.id!);
-          if (el.attrs.containsKey('popover')) blockedLocalOwners.add(oName);
+          if (el.attrs.containsKey('popover') || el.tag == 'dialog') blockedLocalOwners.add(oName);
         }
         final groupMemberOwners = <String, String>{}; // owner -> groupName
         final validLocalGroups = <String, ({List<String> owners, int initIdx})>{};
@@ -18832,18 +19018,27 @@ class Emitter {
         if ((e.attrs['popover'] ?? '').trim().toLowerCase() != 'manual') _so(e.id!),
   };
 
-  /// Whether two shapes have identical auto-vs-manual popover ownership across
-  /// their state-owner slots (so `_uniteByAttribute`/`_uniteByComponent` never
-  /// merge an auto-dismiss popover with a manual popover).
+  /// State-owner names of `<dialog>` elements that close on Escape key
+  /// (`closedby` absent, `"closerequest"`, or `"any"`, i.e. anything other than `"none"`).
+  late final Set<String> _escapeDialogOwners = {
+    for (final e in _elements)
+      if (e.id != null && e.tag == 'dialog')
+        if ((e.attrs['closedby'] ?? '').trim().toLowerCase() != 'none') _so(e.id!),
+  };
+
+  /// Whether two shapes have identical auto-vs-manual popover and dialog-escape
+  /// ownership across their state-owner slots (so `_uniteByAttribute`/`_uniteByComponent`
+  /// never merge incompatible dismissal modes).
   bool _samePopoverModeShape(X a, X b) {
     final oa = _ownerOrder[(a, '')] ?? const <String>[];
     final ob = _ownerOrder[(b, '')] ?? const <String>[];
-    final aHasAuto = oa.any(_autoPopoverOwners.contains);
-    final bHasAuto = ob.any(_autoPopoverOwners.contains);
-    if (!aHasAuto && !bHasAuto) return true;
+    final aHasSpecial = oa.any((o) => _autoPopoverOwners.contains(o) || _escapeDialogOwners.contains(o));
+    final bHasSpecial = ob.any((o) => _autoPopoverOwners.contains(o) || _escapeDialogOwners.contains(o));
+    if (!aHasSpecial && !bHasSpecial) return true;
     if (oa.length != ob.length) return false;
     for (var i = 0; i < oa.length; i++) {
       if (_autoPopoverOwners.contains(oa[i]) != _autoPopoverOwners.contains(ob[i])) return false;
+      if (_escapeDialogOwners.contains(oa[i]) != _escapeDialogOwners.contains(ob[i])) return false;
     }
     return true;
   }
@@ -18868,7 +19063,9 @@ class Emitter {
         );
         return slots.length;
       });
-      final popTag = _autoPopoverOwners.contains(name) ? '!auto' : '';
+      final popTag = _autoPopoverOwners.contains(name)
+          ? '!auto'
+          : (_escapeDialogOwners.contains(name) ? '!esc' : '');
       return '⟨$idx$popTag⟩';
     }
     final renames = _renames ?? const {};
