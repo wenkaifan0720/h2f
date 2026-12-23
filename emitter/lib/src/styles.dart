@@ -705,7 +705,9 @@ class _StyleSheet {
       if (usesScreenPrivateState(test)) return false;
       for (final m in RegExp(r'\b([A-Za-z_]\w*)\b').allMatches(test)) {
         final id = m[1]!;
-        if (!const {'context', 'isDark', 'w', 'h', 'true', 'false'}.contains(id)) return false;
+        if (!const {'context', 'isDark', 'w', 'h', 'true', 'false', 'MediaQuery', 'sizeOf', 'width', 'height', 'abs'}.contains(id)) {
+          return false;
+        }
       }
       return true;
     }
@@ -4252,6 +4254,8 @@ class _StyleSheet {
     final usesWidgets =
         usesStates ||
         usesDark ||
+        usesViewport ||
+        usesBp ||
         usesPictures ||
         usesAppVars ||
         _emitter.screenVars.hasUsed ||

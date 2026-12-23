@@ -17,7 +17,20 @@ import { analysePart, HAS_STATE, ORDER, type Analysed } from "./states.ts";
 import { INHERITED, setFaceMetrics, setScheme, setViewport, topLevelItems, type Style, type FaceMetrics } from "./computed.ts";
 import { expand } from "./expand.ts";
 import { parts, splitComma, tokenize } from "./values.ts";
-import { exactWidthBounds, hasColorSchemeQuery, inWidthRange, widthRanges, type WidthRange } from "./media.ts";
+import {
+  combineMediaPreds,
+  exactWidthBounds,
+  extractMediaPredicates,
+  hasColorSchemeQuery,
+  hasViewportHeightOrOrientationQuery,
+  inWidthRange,
+  mediaPredImplies,
+  serializeMediaPred,
+  widthRanges,
+  type Env,
+  type MediaPred,
+  type WidthRange,
+} from "./media.ts";
 import { densityAdjusted, imageCandidate } from "./srcset.ts";
 import { Messages } from "./messages.ts";
 import { ORIGIN, Site } from "./site.ts";
@@ -73,7 +86,14 @@ export type ReadOpts = { viewport: { width: number; height: number }; boardId?: 
 /** One reading at one width. allText: every node's computed text as textAll (a range pass diffs it); keepWs: whitespace
  *  runs another range keeps (parent id/child index); svgText: an svg's computed text as textAll too (a state entry
  *  compares an svg's currentColor text; a plain range entry does not). */
-type OnceOpts = { allText?: boolean; keepWs?: Set<string>; svgText?: boolean; containerSigOnly?: boolean };
+type OnceOpts = {
+  allText?: boolean;
+  keepWs?: Set<string>;
+  svgText?: boolean;
+  containerSigOnly?: boolean;
+  deferHeightQueries?: boolean;
+  mediaPredicates?: Set<string>;
+};
 /** faces: the fonts entries, each with its @font-face index (null: a system face) */
 type Once = { page: any; messages: Messages; media: string[]; mediaRules: string[]; wsKeys: Set<string>; faces: { f: any; order: number | null }[];
   /** (step 4) a condition's node outputs (probe), the owners (plan), a condition's force (condOf), declared openers and closers */
@@ -238,7 +258,13 @@ function readOnce(site: Site, opts: ReadOpts, x: OnceOpts = {}, cache?: PageCach
   const { buf, html, doc, docEl, root, ids, fallbackHosts, allEls, elOf, byIdAttrMap, svgBytes, sources, fragmentTargets } = pc;
   const scheme = opts.scheme ?? "light";
   setScheme(scheme);
-  const env = { width: opts.viewport.width, height: opts.viewport.height, scheme };
+  const env: Env = {
+    width: opts.viewport.width,
+    height: opts.viewport.height,
+    scheme,
+    ...(x.deferHeightQueries ? { deferHeightQueries: true } : {}),
+    ...(x.mediaPredicates ? { mediaPredicates: x.mediaPredicates } : {}),
+  };
   const ua = uaSheets(env, msgs);
   const seen: string[] = [], mediaRules: string[] = [];
   const author = authorSheets(doc, htmlPath, { ...env, seen, mediaRules }, msgs, site, pc.cssAstCache, opts.extraCss ?? []);
@@ -2379,12 +2405,12 @@ function readOnce(site: Site, opts: ReadOpts, x: OnceOpts = {}, cache?: PageCach
  *  back-projecting container threshold residuals (`actual - threshold`) across adjacent seeds so
  *  narrow windows like a `50vw` container with `@container (201px <= width <= 202px)` (`402..404px`)
  *  are never skipped when left and right endpoint signatures match. */
-function containerWidthBounds(site: Site, opts: ReadOpts, media: string[], cache: PageCache, thresholds: number[] = []): number[] {
+function containerWidthBounds(site: Site, opts: ReadOpts, media: string[], cache: PageCache, thresholds: number[] = [], deferHeightQueries = false): number[] {
   const probeCache = new Map<number, { sig: string; residuals: Map<string, number> }>();
   const probeAt = (w: number) => {
     const hit = probeCache.get(w);
     if (hit !== undefined) return hit;
-    const r = readOnce(site, { ...opts, viewport: { width: w, height: opts.viewport.height } }, { allText: false, containerSigOnly: true }, cache);
+    const r = readOnce(site, { ...opts, viewport: { width: w, height: opts.viewport.height } }, { allText: false, containerSigOnly: true, deferHeightQueries }, cache);
     const val = { sig: r.containerSig, residuals: r.containerResiduals };
     probeCache.set(w, val);
     return val;
@@ -2404,7 +2430,7 @@ function containerWidthBounds(site: Site, opts: ReadOpts, media: string[], cache
     1, 320, 390, 480, 560, 640, 768, 900, 1024, 1200, 1280, 1440, 1680, 1920, 2400,
     Math.max(1, Math.round(opts.viewport.width)),
     ...extraSeeds,
-    ...widthRanges(media, opts.viewport.width, opts.widths ?? [], [], opts.viewport.height).map((r) => r.min).filter((w) => w >= 1 && w <= 2400),
+    ...widthRanges(media, opts.viewport.width, opts.widths ?? [], [], opts.viewport.height, deferHeightQueries).map((r) => r.min).filter((w) => w >= 1 && w <= 2400),
   ]);
 
   // Back-project `@container` threshold crossings from signed residuals across adjacent seeds (up to 3 secant passes
@@ -2440,7 +2466,7 @@ function containerWidthBounds(site: Site, opts: ReadOpts, media: string[], cache
     for (const c of discovered) seedSet.add(c);
   }
 
-  const fracMediaCuts = exactWidthBounds(media, opts.viewport.height).filter((c) => Math.abs(c - Math.round(c)) >= 1e-6);
+  const fracMediaCuts = exactWidthBounds(media, opts.viewport.height, deferHeightQueries).filter((c) => Math.abs(c - Math.round(c)) >= 1e-6);
   const seeds = [...seedSet].sort((a, b) => a - b);
   const bounds = new Set<number>();
   const findTransitions = (start: number, end: number, sStart: string, sEnd: string) => {
@@ -2556,15 +2582,16 @@ function mergePageFonts(base: Once, extraReads: Once[]): void {
 
 function readPageWithCache(site: Site, cache: PageCache, opts: ReadOpts): { page: any; messages: Messages } {
   site.setBaseHref(cache.baseHref);
-  const base0 = readOnce(site, opts, {}, cache);
+  const deferHeight = opts.states !== false;
+  const base0 = readOnce(site, opts, { deferHeightQueries: deferHeight }, cache);
   const optWidths = opts.widths ?? [390, 768, 1440];
-  const extraContainerBounds = opts.ranges !== false && base0.hasContainer ? containerWidthBounds(site, opts, base0.media, cache, base0.containerThresholds) : [];
-  let list = opts.ranges === false ? [] : widthRanges(base0.media, opts.viewport.width, optWidths, extraContainerBounds, opts.viewport.height);
+  const extraContainerBounds = opts.ranges !== false && base0.hasContainer ? containerWidthBounds(site, opts, base0.media, cache, base0.containerThresholds, deferHeight) : [];
+  let list = opts.ranges === false ? [] : widthRanges(base0.media, opts.viewport.width, optWidths, extraContainerBounds, opts.viewport.height, deferHeight);
   const readByAt = new Map<number, Once>();
   const getReadAt = (w: number): Once => {
     const hit = readByAt.get(w);
     if (hit) return hit;
-    const got = readOnce(site, { ...opts, viewport: { width: w, height: opts.viewport.height } }, { allText: true }, cache);
+    const got = readOnce(site, { ...opts, viewport: { width: w, height: opts.viewport.height } }, { allText: true, deferHeightQueries: deferHeight }, cache);
     readByAt.set(w, got);
     return got;
   };
@@ -2585,7 +2612,7 @@ function readPageWithCache(site: Site, cache: PageCache, opts: ReadOpts): { page
       }
     }
     if (fluidSplitBounds.length > 0) {
-      list = widthRanges(base0.media, opts.viewport.width, optWidths, [...extraContainerBounds, ...fluidSplitBounds], opts.viewport.height);
+      list = widthRanges(base0.media, opts.viewport.width, optWidths, [...extraContainerBounds, ...fluidSplitBounds], opts.viewport.height, deferHeight);
       others = list.filter((r) => !r.base);
       reads = others.map((r) => ({ r, got: getReadAt(r.at) }));
     }
@@ -2593,7 +2620,7 @@ function readPageWithCache(site: Site, cache: PageCache, opts: ReadOpts): { page
   // a whitespace run another range keeps (between children that are blocks here and inline there) is in the base tree
   const extra = new Set<string>();
   for (const { got } of reads) for (const k of got.wsKeys) if (!base0.wsKeys.has(k)) extra.add(k);
-  const base = extra.size ? readOnce(site, opts, { keepWs: new Set([...base0.wsKeys, ...extra]) }, cache) : base0;
+  const base = extra.size ? readOnce(site, opts, { keepWs: new Set([...base0.wsKeys, ...extra]), deferHeightQueries: deferHeight }, cache) : base0;
   setViewport(opts.viewport);
   const index = indexTree(base.page.root);
   if (reads.length) {
@@ -2636,12 +2663,13 @@ function readPageWithCache(site: Site, cache: PageCache, opts: ReadOpts): { page
   }
   const darkResult = opts.states !== false || opts.scheme !== "light"
     ? pageStates(site, opts, base, index, reads, cache)
-    : { dark: null as Once | null, darkAt: new Map<number, Once>() };
-  // fonts: union faces loaded across all light & dark width reads, @font-face faces in declaration order then system faces
+    : { dark: null as Once | null, darkAt: new Map<number, Once>(), mediaReads: [] as { label: string; got: Once }[] };
+  // fonts: union faces loaded across all light, dark & media-predicate width reads, @font-face faces in declaration order then system faces
   const allExtraReads: Once[] = [
     ...reads.map((x) => x.got),
     ...(darkResult.dark ? [darkResult.dark] : []),
     ...darkResult.darkAt.values(),
+    ...darkResult.mediaReads.map((x) => x.got),
   ];
   mergePageFonts(base, allExtraReads);
   setScheme("light");
@@ -2668,6 +2696,7 @@ function readPageWithCache(site: Site, cache: PageCache, opts: ReadOpts): { page
     const dr = darkResult.darkAt.get(r.at);
     if (dr) collectMsgs(dr.messages, `scheme:dark ${formatRangeContext(r)}`);
   }
+  for (const { label, got } of darkResult.mediaReads) collectMsgs(got.messages, label);
   for (const entry of extraMsgs.values()) {
     base.messages.add(entry.at, `${entry.what} [${entry.contexts.join(", ")}]`);
   }
@@ -2754,8 +2783,10 @@ const idOrder = (a: string, b: string) => {
  *  color-scheme listing dark), and each condition under it where layering differs; 5. in each other width range, every
  *  condition again, as differences from the composition there. Openers and closers: only those static HTML declares
  *  (lead msg_e09cd8ac51ae). */
-function pageStates(site: Site, opts: ReadOpts, base: Once, index: Map<string, any>, reads: { r: WidthRange; got: Once }[], cache: PageCache): { dark: Once | null; darkAt: Map<number, Once> } {
+function pageStates(site: Site, opts: ReadOpts, base: Once, index: Map<string, any>, reads: { r: WidthRange; got: Once }[], cache: PageCache): { dark: Once | null; darkAt: Map<number, Once>; mediaReads: { label: string; got: Once }[] } {
   const doStates = opts.states !== false, doDark = opts.scheme !== "light";
+  const deferHeight = doStates;
+  const mediaReads: { label: string; got: Once }[] = [];
   const conds = new Map<string, Cond>();
   const keyIds = new Map<string, Set<string>>();
   const idx = new Map<Once, Map<string, any>>();
@@ -2985,7 +3016,7 @@ function pageStates(site: Site, opts: ReadOpts, base: Once, index: Map<string, a
     const listsDark = (o: Once) => { for (const n of idxOf(o).values()) if (/\bdark\b/i.test(n.style?.["color-scheme"] ?? "")) return true; return false; };
     if (ruled || [base, ...reads.map((x) => x.got)].some(listsDark)) {
       // an svg's text (its currentColor) is compared in a state entry, not in a plain range entry (svgText)
-      dark = readOnce(site, { ...opts, scheme: "dark" }, { allText: true, svgText: true, keepWs: base.wsKeys }, cache);
+      dark = readOnce(site, { ...opts, scheme: "dark" }, { allText: true, svgText: true, keepWs: base.wsKeys, deferHeightQueries: deferHeight }, cache);
       const darkTokens: Record<string, string> = {};
       for (const [k, v] of Object.entries(dark.page.tokens ?? {})) {
         if ((base.page.tokens ?? {})[k] !== v) darkTokens[k] = v as string;
@@ -3018,7 +3049,171 @@ function pageStates(site: Site, opts: ReadOpts, base: Once, index: Map<string, a
           }
         }
       }
-      for (const { r } of reads) darkAt.set(r.at, readOnce(site, { ...opts, scheme: "dark", viewport: { width: r.at, height: opts.viewport.height } }, { allText: true, svgText: true }, cache));
+      for (const { r } of reads) darkAt.set(r.at, readOnce(site, { ...opts, scheme: "dark", viewport: { width: r.at, height: opts.viewport.height } }, { allText: true, svgText: true, deferHeightQueries: deferHeight }, cache));
+    }
+  }
+  // 4b. live runtime height / orientation / aspect-ratio `@media` predicates (`media:...`):
+  //     evaluate each distinct predicate (with all predicates it implies active) at base width (light & dark)
+  //     and attach diffs as pure stateless `media:...` entries on affected nodes; also emit compound keys
+  //     when two non-implying overlapping predicates differ from sequential cascade layering.
+  const allMediaSources = [
+    base,
+    ...reads.map((x) => x.got),
+    ...(dark ? [dark] : []),
+    ...darkAt.values(),
+  ];
+  const hasHeightMedia = deferHeight && allMediaSources.some(
+    (o) => o.mediaRules.some(hasViewportHeightOrOrientationQuery) || o.media.some(hasViewportHeightOrOrientationQuery),
+  );
+  const allSeenQueries: string[] = [];
+  if (hasHeightMedia) {
+    const qSet = new Set<string>();
+    for (const o of allMediaSources) {
+      for (const q of [...o.mediaRules, ...o.media]) {
+        if (hasViewportHeightOrOrientationQuery(q) && !qSet.has(q)) {
+          qSet.add(q);
+          allSeenQueries.push(q);
+        }
+      }
+    }
+  }
+  type MediaPredItem = { key: string; pred: MediaPred };
+  const sortMediaPreds = (items: MediaPredItem[]): MediaPredItem[] => {
+    if (items.length <= 1) return items;
+    const allP = items.map((x) => x.pred);
+    const n = items.length;
+    const inDeg = new Array<number>(n).fill(0);
+    const adj: number[][] = Array.from({ length: n }, () => []);
+    for (let i = 0; i < n; i++) {
+      for (let j = 0; j < n; j++) {
+        if (i === j) continue;
+        // If `items[i]` implies `items[j]` (strictly more specific), `items[j]` must precede `items[i]`.
+        if (mediaPredImplies(items[i]!.pred, items[j]!.pred, allP) && !mediaPredImplies(items[j]!.pred, items[i]!.pred, allP)) {
+          adj[j]!.push(i);
+          inDeg[i]!++;
+        }
+      }
+    }
+    const out: MediaPredItem[] = [];
+    const used = new Array<boolean>(n).fill(false);
+    while (out.length < n) {
+      let pick = -1;
+      for (let i = 0; i < n; i++) {
+        if (!used[i] && inDeg[i] === 0) { pick = i; break; }
+      }
+      if (pick < 0) {
+        for (let i = 0; i < n; i++) if (!used[i]) { pick = i; break; }
+      }
+      used[pick] = true;
+      out.push(items[pick]!);
+      for (const next of adj[pick]!) inDeg[next]!--;
+    }
+    return out;
+  };
+  const impliedKeySet = (target: MediaPred, pool: MediaPredItem[]): Set<string> => {
+    const allP = pool.map((x) => x.pred);
+    const out = new Set<string>(["media:" + serializeMediaPred(target)]);
+    for (const q of pool) {
+      if (mediaPredImplies(target, q.pred, allP)) out.add(q.key);
+    }
+    return out;
+  };
+  const layerMediaOn = (id: string, keysToApply: string[], baseIsDark: boolean) => {
+    const node = index.get(id);
+    const st = node.states ?? {};
+    const fields: Fields = { logicalStyle: node.logicalStyle, uaProperties: node.uaProperties, attrs: node.attrs, control: node.control, parts: node.parts, vars: node.vars, svg: node.svg };
+    const style: Record<string, string> = { ...(node.style ?? {}) };
+    const text: Record<string, string> | undefined = node.text ? { ...node.text } : undefined;
+    const add = (e: any) => { if (!e) return; overlayFields(fields, e); overlay(style, e.style); if (text) overlay(text, e.text); };
+    if (baseIsDark) add(st["scheme:dark"]);
+    for (const k of keysToApply) add(st[k]);
+    return { style, text, fields };
+  };
+  const baseLightMedia: MediaPredItem[] = hasHeightMedia
+    ? sortMediaPreds(extractMediaPredicates(allSeenQueries, { width: opts.viewport.width, height: opts.viewport.height, scheme: "light" }, 16))
+    : [];
+  const emittedBaseMedia: MediaPredItem[] = [];
+  const mediaAffectedByKey = new Map<string, Set<string>>();
+  if (hasHeightMedia) {
+    for (const mp of baseLightMedia) {
+      const activeSet = impliedKeySet(mp.pred, baseLightMedia);
+      const gotM = readOnce(site, opts, { allText: true, svgText: true, keepWs: base.wsKeys, deferHeightQueries: true, mediaPredicates: activeSet }, cache);
+      mediaReads.push({ label: mp.key, got: gotM });
+      const eff = effectiveOf(gotM.everything(), false);
+      const cond: Cond = { key: mp.key, owners: [], dark: false };
+      const changedIds = new Set<string>();
+      for (const [id, e] of eff) {
+        const entry = entryOf(id, e);
+        if (entry) { put(cond, id, entry); changedIds.add(id); }
+      }
+      if (changedIds.size) {
+        emittedBaseMedia.push(mp);
+        mediaAffectedByKey.set(mp.key, changedIds);
+      }
+    }
+    // Check non-implying overlapping pairs that touch at least one common element: emit a compound key
+    // only where Chrome's cascade under `A & B` differs from layering `A` then `B`.
+    const baseMediaCount = emittedBaseMedia.length;
+    const allBaseP = emittedBaseMedia.map((x) => x.pred);
+    for (let i = 0; i < baseMediaCount; i++) {
+      for (let j = i + 1; j < baseMediaCount; j++) {
+        const a = emittedBaseMedia[i]!, b = emittedBaseMedia[j]!;
+        if (mediaPredImplies(a.pred, b.pred, allBaseP) || mediaPredImplies(b.pred, a.pred, allBaseP)) continue;
+        const setA = mediaAffectedByKey.get(a.key), setB = mediaAffectedByKey.get(b.key);
+        if (!setA || !setB) continue;
+        let shares = false;
+        for (const id of setA) if (setB.has(id)) { shares = true; break; }
+        if (!shares) continue;
+        const comb = combineMediaPreds(a.pred, b.pred);
+        if (typeof comb === "boolean") continue;
+        // Space-separated compound key (`media:A media:B`) so `Node._parts` and `layerKeys`
+        // automatically inherit unchanged elements from both `media:A` and `media:B`.
+        const combKey = `${a.key} ${b.key}`;
+        if (conds.has(combKey)) continue;
+        const activeSet = impliedKeySet(comb, baseLightMedia);
+        const gotC = readOnce(site, opts, { allText: true, svgText: true, keepWs: base.wsKeys, deferHeightQueries: true, mediaPredicates: activeSet }, cache);
+        mediaReads.push({ label: combKey, got: gotC });
+        const eff = effectiveOf(gotC.everything(), false);
+        const impliedOrder = emittedBaseMedia.filter((m) => mediaPredImplies(comb, m.pred, [...allBaseP, comb])).map((m) => m.key);
+        const cond: Cond = { key: combKey, owners: [], dark: false };
+        const combChanged = new Set<string>();
+        for (const [id, e] of eff) {
+          const l = layerMediaOn(id, impliedOrder, false);
+          const styleSame = !e.style || sameMap(l.style, e.style);
+          const textSame = !e.text || !l.text || sameMap(l.text, e.text);
+          if (styleSame && textSame && (!e.fields || !changes(fieldDelta(l.fields, e.fields)))) continue;
+          const entry = entryOf(id, { ...e, style: e.style ?? l.style, text: e.text ?? l.text });
+          if (entry) { put(cond, id, entry); combChanged.add(id); }
+        }
+        if (combChanged.size > 0) {
+          emittedBaseMedia.push({ key: combKey, pred: comb });
+          mediaAffectedByKey.set(combKey, combChanged);
+        }
+      }
+    }
+    if (dark) {
+      const darkMediaRaw = extractMediaPredicates(allSeenQueries, { width: opts.viewport.width, height: opts.viewport.height, scheme: "dark" }, 16);
+      const darkMediaMap = new Map<string, MediaPredItem>();
+      for (const m of [...emittedBaseMedia, ...darkMediaRaw]) if (!darkMediaMap.has(m.key)) darkMediaMap.set(m.key, m);
+      const darkMediaList = sortMediaPreds([...darkMediaMap.values()]);
+      const allDarkP = darkMediaList.map((x) => x.pred);
+      for (const mp of darkMediaList) {
+        const activeSet = impliedKeySet(mp.pred, darkMediaList);
+        const gotDM = readOnce(site, { ...opts, scheme: "dark" }, { allText: true, svgText: true, keepWs: base.wsKeys, deferHeightQueries: true, mediaPredicates: activeSet }, cache);
+        const fullKey = `scheme:dark ${mp.key}`;
+        mediaReads.push({ label: fullKey, got: gotDM });
+        const eff = effectiveOf(gotDM.everything(), false);
+        const impliedOrder = emittedBaseMedia.filter((m) => mediaPredImplies(mp.pred, m.pred, [...allDarkP, mp.pred])).map((m) => m.key);
+        const cond: Cond = { key: fullKey, owners: [], dark: true };
+        for (const [id, e] of eff) {
+          const l = layerMediaOn(id, impliedOrder, true);
+          const styleSame = !e.style || sameMap(l.style, e.style);
+          const textSame = !e.text || !l.text || sameMap(l.text, e.text);
+          if (styleSame && textSame && (!e.fields || !changes(fieldDelta(l.fields, e.fields)))) continue;
+          const entry = entryOf(id, { ...e, style: e.style ?? l.style, text: e.text ?? l.text });
+          if (entry) put(cond, id, entry);
+        }
+      }
     }
   }
   // 5. range × state: in each other width range, every condition written at the base (and each owner × state only that
@@ -3046,8 +3241,8 @@ function pageStates(site: Site, opts: ReadOpts, base: Once, index: Map<string, a
     }
     if (darkR) byKey.set("scheme:dark", byKey.get("scheme:dark") ?? darkOnly);
     const kind = (c: Cond) => {
+      if (!c.owners.length) return c.key.startsWith("scheme:dark media:") ? 3.6 : c.key.startsWith("media:") ? 3.5 : 3;
       if (!c.dark) return c.owners.length > 1 ? 2 : c.owners[0]!.states.length > 1 ? 1 : 0;
-      if (!c.owners.length) return 3;
       return c.owners.length > 1 ? 6 : c.owners[0]!.states.length > 1 ? 5 : 4;
     };
     const list = [...byKey.values()].sort((a, b) => kind(a) - kind(b));
@@ -3069,6 +3264,7 @@ function pageStates(site: Site, opts: ReadOpts, base: Once, index: Map<string, a
       return out;
     };
     const runCond = (cond: Cond) => {
+      if (!cond.owners.length && (cond.key.startsWith("media:") || cond.key.startsWith("scheme:dark media:"))) return;
       const once = cond.dark ? darkR : got;
       if (!once) return;
       let eff: Map<string, Eff>;
@@ -3106,10 +3302,60 @@ function pageStates(site: Site, opts: ReadOpts, base: Once, index: Map<string, a
       }
     };
     for (const cond of list) runCond(cond);
+    // 5b. range × media predicates: evaluate height/orientation/aspect-ratio predicates in this width band.
+    if (hasHeightMedia) {
+      const bandMediaRaw = extractMediaPredicates(allSeenQueries, { width: r.at, height: opts.viewport.height, scheme: "light" }, 16);
+      const bandMap = new Map<string, MediaPredItem>();
+      for (const m of [...emittedBaseMedia, ...bandMediaRaw]) if (!bandMap.has(m.key)) bandMap.set(m.key, m);
+      const bandMedia = sortMediaPreds([...bandMap.values()]);
+      const writeRangeMedia = (fullKey: string, isDark: boolean, gotRM: Once) => {
+        const eff = effectiveOf(gotRM.everything(), false);
+        const cond: Cond = { key: fullKey, owners: [], dark: isDark };
+        for (const [id, e] of eff) {
+          const node = index.get(id);
+          if (!node) continue;
+          const comp = composeAt(node, r.at, fullKey);
+          const ds = e.style ? diffStyle(comp.style, e.style) : {};
+          const dt = e.text ? (comp.text ? diffStateText0(comp.text, e.text) : e.text) : null;
+          const entry = e.fields ? fieldDelta(comp.fields, e.fields) : {};
+          if (!Object.keys(ds).length && !dt && !changes(entry)) continue;
+          let re = (node.ranges ?? []).find((x: any) => sameRangeBounds(x, r));
+          if (!re) {
+            re = { ...rangeBoundsFields(r), style: {} };
+            node.ranges = [...(node.ranges ?? []), re].sort((a: any, b: any) => (a.minExact ?? a.min) - (b.minExact ?? b.min));
+          }
+          if (Object.keys(ds).length) entry.style = ds;
+          if (dt) entry.text = dt;
+          re.states = { ...(re.states ?? {}), [fullKey]: entry };
+          if (!conds.has(fullKey)) conds.set(fullKey, cond);
+          if (!keyIds.has(fullKey)) keyIds.set(fullKey, new Set());
+          keyIds.get(fullKey)!.add(id);
+        }
+      };
+      for (const mp of bandMedia) {
+        const activeSet = impliedKeySet(mp.pred, bandMediaRaw);
+        const gotRM = readOnce(site, { ...opts, viewport: { width: r.at, height: opts.viewport.height } }, { allText: true, svgText: true, deferHeightQueries: true, mediaPredicates: activeSet }, cache);
+        mediaReads.push({ label: `${mp.key} ${formatRangeContext(r)}`, got: gotRM });
+        writeRangeMedia(mp.key, false, gotRM);
+      }
+      if (darkR) {
+        const bandDarkRaw = extractMediaPredicates(allSeenQueries, { width: r.at, height: opts.viewport.height, scheme: "dark" }, 16);
+        const darkBandMap = new Map<string, MediaPredItem>();
+        for (const m of [...bandMedia, ...bandDarkRaw]) if (!darkBandMap.has(m.key)) darkBandMap.set(m.key, m);
+        const bandDarkMedia = sortMediaPreds([...darkBandMap.values()]);
+        for (const mp of bandDarkMedia) {
+          const activeSet = impliedKeySet(mp.pred, bandDarkRaw);
+          const gotDRM = readOnce(site, { ...opts, scheme: "dark", viewport: { width: r.at, height: opts.viewport.height } }, { allText: true, svgText: true, deferHeightQueries: true, mediaPredicates: activeSet }, cache);
+          const fullKey = `scheme:dark ${mp.key}`;
+          mediaReads.push({ label: `${fullKey} ${formatRangeContext(r)}`, got: gotDRM });
+          writeRangeMedia(fullKey, true, gotDRM);
+        }
+      }
+    }
     if (darkR && doStates) {
       const listKeys = new Set(list.map((x) => x.key));
       for (const c of [...conds.values()]) {
-        if (c.dark) continue;
+        if (c.dark || !c.owners.length) continue;
         const key = condKey(c.owners, true);
         if (!listKeys.has(key)) runCond({ key, owners: c.owners, dark: true });
       }
@@ -3129,7 +3375,7 @@ function pageStates(site: Site, opts: ReadOpts, base: Once, index: Map<string, a
     for (const k of Object.keys(page)) delete page[k];
     Object.assign(page, { openers: sel(declared), closers: sel(closers) }, rest);
   }
-  return { dark, darkAt };
+  return { dark, darkAt, mediaReads };
 }
 
 /** A state's text, as the resolver takes it: an element's where its base node has text; a pseudo-element's also where
@@ -3146,9 +3392,15 @@ function layerKeys(states: Record<string, unknown> | undefined, key: string): st
   const parts = key.split(" ");
   let darkK = false;
   if (parts[0] === "scheme:dark") { darkK = true; parts.shift(); }
+  const mediaParts: string[] = [];
+  while (parts.length && parts[0]!.startsWith("media:")) mediaParts.push(parts.shift()!);
   const owners = parts.map((p) => { const i = p.indexOf(":"); return { id: p.slice(0, i), states: p.slice(i + 1).match(/not\(:[a-z-]+\)|[a-z-]+/g) ?? [] }; });
   const out: string[] = [];
   if (darkK && st["scheme:dark"]) out.push("scheme:dark");
+  for (const mp of mediaParts) {
+    if (darkK && st[`scheme:dark ${mp}`]) out.push(`scheme:dark ${mp}`);
+    else if (st[mp]) out.push(mp);
+  }
   if (!owners.length) return out;
   const hasDarkPart = darkK && owners.some((o) => {
     const k = ownerKey(o);
