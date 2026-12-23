@@ -3494,20 +3494,15 @@ extension _LocalStatefulWidgets on Emitter {
       case 'DecoratedBox':
         final deco = c.named['decoration'];
         final child = c.named['child'];
-        final pos = c.named['position'];
-        final isForeground = pos is Lit && (pos.code == 'DecorationPosition.foreground' || pos.code == '.foreground');
-        if (deco == null || child == null || (pos != null && !isForeground)) return null;
+        if (deco == null || child == null) return null;
         final info = inspectTiming(deco);
         if (!info.ok || info.anim == null || info.hasInstant || !_allAnimatedDecorations(deco)) return null;
-        return Call(
-          'AnimatedContainer',
-          named: {
-            'duration': info.anim!.durationExpr(),
-            'curve': info.anim!.curveExpr(),
-            isForeground ? 'foregroundDecoration' : 'decoration': replaceStatesWithSel(deco),
-            'child': rewriteBody(child),
-          },
-          ctorConst: false,
+        return _animatedDecoratedBox(
+          c,
+          decoration: replaceStatesWithSel(deco),
+          child: rewriteBody(child),
+          duration: info.anim!.durationExpr(),
+          curve: info.anim!.curveExpr(),
         );
 
       case 'ColoredBox':

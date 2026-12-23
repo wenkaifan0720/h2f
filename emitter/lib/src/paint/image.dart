@@ -3358,6 +3358,54 @@ extension _ResponsiveSvg on Emitter {
       final hExpr = dynamicH
           ? '(box.maxHeight.isFinite && box.maxHeight > 0 ? box.maxHeight : $hFallback)'
           : _fmtSvgNum(staticH);
+      // A `LayoutBuilder` cannot be measured before it is laid out: a dry
+      // layout of it is `Size.zero`, and the line, track or cell around it
+      // comes out the picture's height too short. A box of the picture's own
+      // size is what is measured, and the builder fills it. An axis with no
+      // room of its own takes the fallback length (`LimitedBox` caps only an
+      // unbounded one), so `double.infinity` never reaches the layout.
+      X measured(String bodyCode) {
+        final ratioH = dynamicH && hFactor == null && wFactor != null;
+        final ratioW = dynamicW && wFactor == null && hFactor != null;
+        X? extent(bool dynamic_, bool byRatio, double? fixed) =>
+            byRatio ? null : (dynamic_ ? const Lit('double.infinity') : Lit(_fmtSvgNum(fixed!)));
+        X? limit(bool dynamic_, bool byRatio, String fallback) =>
+            dynamic_ && !byRatio ? Lit(fallback, k: double.tryParse(fallback) != null) : null;
+        X room = Call(
+          'SizedBox',
+          named: {
+            'width': extent(dynamicW, ratioW, staticW),
+            'height': extent(dynamicH, ratioH, staticH),
+            if (ratioW || ratioH)
+              'child': Call('AspectRatio', named: {'aspectRatio': Lit(_fmtSvgNum(vw / vh))}),
+          },
+        );
+        final maxWidth = limit(dynamicW, ratioW, wFallback), maxHeight = limit(dynamicH, ratioH, hFallback);
+        if (maxWidth != null || maxHeight != null) {
+          room = Call('LimitedBox', named: {'maxWidth': maxWidth, 'maxHeight': maxHeight, 'child': room});
+        }
+        return Call(
+          'Stack',
+          named: {
+            'children': ListX([
+              room,
+              Call(
+                'Positioned.fill',
+                named: {
+                  'child': Call(
+                    'LayoutBuilder',
+                    named: {'builder': Fn('context, box', Lit(bodyCode, k: false))},
+                    ctorConst: false,
+                  ),
+                },
+                ctorConst: false,
+              ),
+            ]),
+          },
+          ctorConst: false,
+        );
+      }
+
       final escKept = _escapeDartTemplateLiteral(keptAttrs);
       final escDefs = _escapeDartTemplateLiteral(defsPart);
       final escBody = _escapeDartTemplateLiteral(bodyPart);
@@ -3433,7 +3481,7 @@ extension _ResponsiveSvg on Emitter {
             '})($wExpr, $hExpr)';
         return (
           staticMarkup: null,
-          widget: Call('LayoutBuilder', named: {'builder': Fn('context, box', Lit(bodyCode, k: false))}, ctorConst: false),
+          widget: measured(bodyCode),
         );
       }
       final tpl =
@@ -3458,7 +3506,7 @@ extension _ResponsiveSvg on Emitter {
           '})($wExpr, $hExpr)';
       return (
         staticMarkup: null,
-        widget: Call('LayoutBuilder', named: {'builder': Fn('context, box', Lit(bodyCode, k: false))}, ctorConst: false),
+        widget: measured(bodyCode),
       );
     }
 

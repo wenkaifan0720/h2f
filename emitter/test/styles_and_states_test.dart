@@ -1045,7 +1045,10 @@ void main() {
     expect(screen, contains('MouseRegion('));
     expect(screen, contains('Listener('));
     expect(screen, contains('Focus('));
-    expect(screen, contains('AnimatedContainer('));
+    // The `:focus-visible` border is in the padding already, and an
+    // AnimatedContainer would pad by it again: the decoration is tweened.
+    expect(screen, contains('TweenAnimationBuilder<Decoration>('));
+    expect(screen, isNot(contains('AnimatedContainer(')));
     expect(screen, contains('AnimatedOpacity('));
     expect(screen, contains('AnimatedDefaultTextStyle('));
     expect(screen, contains('TweenAnimationBuilder<Offset>('));
@@ -1085,10 +1088,10 @@ void main() {
     await tester.pump();
     await tester.pump(const Duration(milliseconds: 250));
 
-    final animContainer = tester.widget<AnimatedContainer>(
-      find.ancestor(of: alpha, matching: find.byType(AnimatedContainer)).first,
+    final box = tester.widget<DecoratedBox>(
+      find.ancestor(of: alpha, matching: find.byType(DecoratedBox)).first,
     );
-    final deco = animContainer.decoration as BoxDecoration;
+    final deco = box.decoration as BoxDecoration;
     expect(deco.color, const Color(0xFFF1F5F9));
 
     // Press Alpha card and verify AnimatedOpacity target changes to 0.8.

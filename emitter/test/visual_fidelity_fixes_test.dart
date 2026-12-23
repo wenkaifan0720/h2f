@@ -528,8 +528,10 @@ void main() {
         ),
       );
       expect(dart, contains('crossSizeFraction: 0.5'));
-      expect(dart, contains('box.maxWidth.isFinite && box.maxWidth > 0 ? box.maxWidth : context.w * 0.5'));
-      expect(dart, isNot(contains('? box.maxWidth : context.w) * 0.5')));
+      // The window's width is read once, for the box and for the picture in it.
+      expect(dart, contains('final width2 = context.w;'));
+      expect(dart, contains('box.maxWidth.isFinite && box.maxWidth > 0 ? box.maxWidth : width2 * 0.5'));
+      expect(dart, isNot(contains('? box.maxWidth : width2) * 0.5')));
     });
 
     test('fluid 100% overflow="visible" SVG computes dynamic letterbox centering offset', () {

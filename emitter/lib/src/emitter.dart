@@ -349,6 +349,7 @@ class Emitter {
        _vertFracRef = ref,
        _vertFracPatched = Set<Node>.identity()..addAll(oldToNew.values) {
     _isFrameRoot = ref._isFrameRoot;
+    _rootHolds = ref._rootHolds;
     _svgRefCache = ref._svgRefCache;
     _bandCaches = ref._bandCaches;
     _reuseBoxes = ref._recordBoxes ?? ref._reuseBoxes;
@@ -843,6 +844,7 @@ class Emitter {
         }
       }
       _cascadePlan ??= _buildCascadePlan();
+      _rootHolds = _holdsOver([page, ...pages.values]);
       if (bands.length > 1 || options.states && (page.stateIndex.isNotEmpty || page.keyframes.isNotEmpty)) {
         _bandCaches = _LoweringCache(_owned, this);
         _recordBoxes = _BoxCache();
@@ -1117,12 +1119,15 @@ class Emitter {
         }
       }
     }
-    final hasSticky = _elements.any((e) => e['position'] == 'sticky' && !_hidden(e));
-    final hasFixed = _elements.any((e) => e['position'] == 'fixed' && !_hidden(e));
-    final anyFixed = _elements.any(
-      (e) => e['position'] == 'fixed' || (_origin[e.id] ?? e).states.values.any((m) => m.style['position'] == 'fixed'),
-    );
-    final plainRoot = !options.referenceOnly && !frame && _plainDocRoot(root, allowFixed: !hasSticky);
+    final hasSticky = _rootHoldsSticky, hasFixed = _rootHoldsFixed;
+    final anyFixed =
+        (_rootHolds?.anyFixed ?? false) ||
+        _elements.any(
+          (e) =>
+              e['position'] == 'fixed' ||
+              (_origin[e.id] ?? e).states.values.any((m) => m.style['position'] == 'fixed'),
+        );
+    final plainRoot = _plainRoot;
     final X rootScroll;
     if (frame) {
       final frameBox = _box(root, const Ctx(Parent.root, tightW: true, tightH: true, boundedH: false), frame: true);
@@ -1139,6 +1144,7 @@ class Emitter {
       X body = _box(root, Ctx(Parent.column, tightW: !fixedW));
       final lifted = _liftedRootFixed!;
       _liftedRootFixed = null;
+      final under = [for (final l in lifted) if (l.under) l.box], over = [for (final l in lifted) if (!l.under) l.box];
       if (fixedW) {
         body = Call(
           'OverflowBox',
@@ -1161,13 +1167,10 @@ class Emitter {
               named: {
                 'clipBehavior': const Lit('Clip.none'),
                 'fit': const Lit('StackFit.passthrough'),
-                'children': ListX([
-                  scroller,
-                  ...lifted,
-                ]),
+                'children': ListX([...under, scroller, ...over]),
               },
             );
-    } else if (plainRoot && !hasFixed) {
+    } else if (plainRoot) {
       _usesCssBox = true;
       rootScroll = Call(
         'ScrollBox',
@@ -1217,7 +1220,54 @@ class Emitter {
   static final _skelNumRx = RegExp(r'\d+(\.\d+)?');
 
   bool _isFrameRoot = false;
-  List<X>? _liftedRootFixed;
+
+  /// The `position: fixed` boxes placed beside the document's scroller, not
+  /// in it, and whether each paints under the document ([_paintsUnderRoot]).
+  List<({bool under, X box})>? _liftedRootFixed;
+
+  /// What the window's scroller holds in any band of widths: a sticky box or
+  /// a fixed one in view, or a fixed one at all. The bands share one scroller,
+  /// so a rail that is `position: sticky` over 1024px alone does not leave the
+  /// narrower bands under a scroller of another kind, with the page in it
+  /// written twice.
+  ({bool sticky, bool fixed, bool anyFixed})? _rootHolds;
+
+  /// [_rootHolds] over [pages], one per band, and what [_rootHolds] has.
+  ({bool sticky, bool fixed, bool anyFixed}) _holdsOver(Iterable<Page> pages) {
+    var sticky = _rootHolds?.sticky ?? false;
+    var fixed = _rootHolds?.fixed ?? false;
+    var anyFixed = _rootHolds?.anyFixed ?? false;
+    bool shown(Node n) {
+      for (Node? p = n; p != null; p = p.parent) {
+        if (p['display'] == 'none') return false;
+      }
+      return true;
+    }
+
+    for (final p in pages) {
+      for (final e in p.elements) {
+        if (e['position'] == 'fixed') {
+          anyFixed = true;
+          fixed = fixed || shown(e);
+        } else if (!sticky && _sticks(e)) {
+          sticky = shown(e);
+        }
+      }
+    }
+    return (sticky: sticky, fixed: fixed, anyFixed: anyFixed);
+  }
+
+  bool get _rootHoldsSticky => (_rootHolds?.sticky ?? false) || _elements.any((e) => _sticks(e) && !_hidden(e));
+  bool get _rootHoldsFixed =>
+      (_rootHolds?.fixed ?? false) || _elements.any((e) => e['position'] == 'fixed' && !_hidden(e));
+
+  /// Whether the document is laid out as tall as its content under the
+  /// window's scroller, not on a board of the window's own height.
+  bool get _plainRoot {
+    if (options.referenceOnly || _isFrameRoot) return false;
+    final sticky = _rootHoldsSticky;
+    return _plainDocRoot(page.root, allowFixed: !sticky) && !(sticky && _rootHoldsFixed);
+  }
 
   /// Whether document [root] (`<html>`) is an unconstrained auto-height block
   /// document root with no percentage-height direct child, allowing standard
@@ -2221,7 +2271,7 @@ class Emitter {
       final parent = n.parent!;
       final staticOnly = const ['top', 'right', 'bottom', 'left'].every(auto);
       if (n['position'] == 'fixed') {
-        cb = page.root;
+        cb = _fixedHost(n);
       } else if (staticOnly &&
           const {
             'block',
@@ -3041,46 +3091,55 @@ class Emitter {
           bool isFixed(Node a) => a['position'] == 'fixed';
           final fixed = sorted.where(isFixed).toList();
           final liftFixed = identical(n, page.root) && _liftedRootFixed != null && fixed.isNotEmpty;
-          if (liftFixed) {
-            for (final a in fixed) {
-              _liftedRootFixed!.add(_positioned(a, n));
-            }
+          // A box that hosts a fixed one ([_fixedHost]) has it under its flow.
+          bool under(Node a) => !identical(n, page.root) || _paintsUnderRoot(a);
+          // Under the document, but over the root's own background.
+          bool lifts(Node a) => liftFixed && !(under(a) && _paintsBox(n));
+          for (final a in fixed.where(lifts)) {
+            _liftedRootFixed!.add((under: under(a), box: _positioned(a, n)));
           }
+          X fixedLayer(Iterable<Node> boxes) => Call(
+            'Positioned',
+            named: {
+              'left': const Lit('0'),
+              'top': const Lit('0'),
+              if (identical(n, page.root))
+                'right': const Lit('0')
+              else
+                'width': const Lit('MediaQuery.sizeOf(context).width', k: false),
+              'height': const Lit('MediaQuery.sizeOf(context).height', k: false),
+              'child': Call(
+                'FixedLayer',
+                named: {
+                  'child': Call(
+                    'Stack',
+                    named: {
+                      'clipBehavior': const Lit('Clip.none'),
+                      'children': ListX([for (final a in boxes) _positioned(a, page.root)]),
+                    },
+                  ),
+                },
+              ),
+            },
+            ctorConst: false,
+          );
+          final layered = fixed.where((a) => !lifts(a)).toList();
+          final underFixed = layered.where(under).toList();
+          final overFixed = layered.where((a) => !under(a)).toList();
           final nonFixed = sorted.where((a) => !isFixed(a)).toList();
-          if (fixed.isNotEmpty && !liftFixed) _usesCssBox = true;
-          if (nonFixed.isNotEmpty || (fixed.isNotEmpty && !liftFixed)) {
+          if (layered.isNotEmpty) _usesCssBox = true;
+          if (nonFixed.isNotEmpty || layered.isNotEmpty) {
             body = Call(
               'Stack',
               named: {
                 'clipBehavior': const Lit('Clip.none'),
                 'fit': const Lit('StackFit.passthrough'),
                 'children': ListX([
+                  if (underFixed.isNotEmpty) fixedLayer(underFixed),
                   for (final a in nonFixed.where((a) => _z(a) < 0 || _underFlow(n, a))) _positioned(a, n),
                   body ?? Call('SizedBox.shrink'),
                   for (final a in nonFixed.where((a) => _z(a) >= 0 && !_underFlow(n, a))) _positioned(a, n),
-                  if (fixed.isNotEmpty && !liftFixed)
-                    Call(
-                      'Positioned',
-                      named: {
-                        'left': const Lit('0'),
-                        'top': const Lit('0'),
-                        'right': const Lit('0'),
-                        'height': const Lit('MediaQuery.sizeOf(context).height', k: false),
-                        'child': Call(
-                          'FixedLayer',
-                          named: {
-                            'child': Call(
-                              'Stack',
-                              named: {
-                                'clipBehavior': const Lit('Clip.none'),
-                                'children': ListX([for (final a in fixed) _positioned(a, n)]),
-                              },
-                            ),
-                          },
-                        ),
-                      },
-                      ctorConst: false,
-                    ),
+                  if (overFixed.isNotEmpty) fixedLayer(overFixed),
                 ]),
               },
             );
@@ -3306,7 +3365,7 @@ class Emitter {
     // of its containing block (the parent, a StickyBlock). Keep `Sticky` as
     // the outermost render box of the sticky element so parent layout boxes
     // (e.g. `SizedBox(width: 248)`) never clip its shifted hit-test region.
-    if (n['position'] == 'sticky') {
+    if (_sticks(n)) {
       X? inset(String side) {
         final l = parseLen(n[side]);
         return l == null || l.keyword != null || l.share != null ? null : nx(l.px);
@@ -3872,6 +3931,72 @@ class Emitter {
     final at = _orderOf(a);
     return flow.every((k) => const {'relative', 'sticky'}.contains(k['position']) && _orderOf(k) > at);
   }
+
+  /// Whether nothing of the document stands beside [n] and its ancestors that
+  /// a `z-index` 0 box in [n] would not paint under too: every other box of
+  /// the flows on the way up is positioned and comes after.
+  bool _firstInDocument(Node n) {
+    for (var q = n; q.parent != null; q = q.parent!) {
+      final beside = q.parent!.elementKids.where(
+        (k) => !identical(k, q) && !_isAbs(k) && k['display'] != 'none' && !tagHooks.contains(k.tag),
+      );
+      if (!beside.every((k) => const {'relative', 'sticky'}.contains(k['position']) && _orderOf(k) > _orderOf(q))) {
+        return false;
+      }
+    }
+    return true;
+  }
+
+  /// The box in whose flow's back fixed [a] paints, though it is placed in the
+  /// window: CSS paints a `z-index` 0 backdrop after the backgrounds of the
+  /// boxes it is in and before the positioned boxes that follow it, and one
+  /// under 0 at the back of its stacking context (CSS 2.1 Appendix E). Null
+  /// where it paints over the document's flow.
+  Node? _flowOver(Node a) {
+    final z = _z(a);
+    if (z > 0) return null;
+    if (z == 0) {
+      final p = a.parent!;
+      return _underFlow(p, a) && _firstInDocument(p) ? p : null;
+    }
+    for (var p = a.parent!; p.parent != null; p = p.parent!) {
+      if (_stacks(p) ||
+          const {'fixed', 'sticky'}.contains(p['position']) ||
+          _isPositioned(p) && (p['z-index'] ?? 'auto') != 'auto') {
+        return p;
+      }
+    }
+    return page.root;
+  }
+
+  /// Whether [n] draws a background or a border of its own.
+  bool _paintsBox(Node n) =>
+      (_paintColorArgb(n, n['background-color']) ?? 0) >>> 24 != 0 ||
+      _changes(n, 'background-color') ||
+      _hasLayers(n) ||
+      !_border(n).isZero;
+
+  /// The box that fixed [a] is built in: the root, whose layer lies over the
+  /// document or under it, or the box [a] paints over the background of and
+  /// under the flow of ([_flowOver]) where a background lies between them. The
+  /// body's is the canvas's where the root has none, and is under every box.
+  Node _fixedHost(Node a) {
+    final root = page.root;
+    final over = options.referenceOnly ? null : _flowOver(a);
+    if (over == null) return root;
+    final canvas = _canvasSource();
+    final host = identical(over, root) ? canvas ?? root : over;
+    if (tagHooks.contains(host.tag) || !const {'block', 'flow-root', 'flex', 'grid'}.contains(_display(host))) {
+      return root;
+    }
+    for (Node? p = host; p != null; p = p.parent) {
+      if (_paintsBox(p)) return host;
+    }
+    return root;
+  }
+
+  /// Whether fixed [a], built beside the document's flow, paints under it.
+  bool _paintsUnderRoot(Node a) => !options.referenceOnly && _flowOver(a) != null;
 
   static const _transformKeys = ['translate', 'rotate', 'scale', 'transform'];
 
@@ -7124,6 +7249,7 @@ class Emitter {
         .._bandCaches = cache
         .._reuseBoxes = previous
         .._recordBoxes = null
+        .._rootHolds = _rootHolds
         .._textBase = expectedTextBase
         .._cascadePlan = _cascadePlan
         .._forceFlexLineIds = cache?.forceFlexLineIds ?? _forceFlexLineIds
@@ -7235,6 +7361,7 @@ class Emitter {
         .._bandCaches = cache
         .._reuseBoxes = previous
         .._recordBoxes = record
+        .._rootHolds = _holdsOver([p, ...pages.values])
         .._textBase = (isDarkKey ? _textBaseDark : null) ?? _textBase
         .._cascadePlan = _cascadePlan
         .._forceFlexLineIds = cache?.forceFlexLineIds ?? _forceFlexLineIds
@@ -10284,6 +10411,106 @@ class Emitter {
     return null;
   }
 
+  /// The `Decoration.padding` a [Container] adds around its child for
+  /// [decoration]: the `(left, top, right, bottom)` border widths every arm
+  /// has in common, or null where they differ or cannot be read.
+  static (double, double, double, double)? _decorationInsets(X decoration) {
+    const none = (0.0, 0.0, 0.0, 0.0);
+    // A decoration of css_box's own has no border, so no padding.
+    const borderless = {'OuterShadow', 'InnerShadow', 'GradientBand'};
+    (double, double, double, double)? common(Iterable<X> arms) {
+      (double, double, double, double)? first;
+      for (final arm in arms) {
+        final q = _decorationInsets(arm);
+        if (q == null || (first != null && !_sameQuad(first, q))) return null;
+        first ??= q;
+      }
+      return first;
+    }
+
+    return switch (decoration) {
+      Tok t => _decorationInsets(t.value),
+      Sel s => common([s.on, s.off]),
+      Pick p => common([for (final (_, v) in p.runs) v]),
+      Call c when borderless.contains(c.name) => none,
+      Call c when c.name == darkScheme => common(c.pos),
+      Call c when c.name == 'context.state' || c.name == 'context.stateOf' => switch (_stateValues(c)) {
+        final vals? => common(vals),
+        null => null,
+      },
+      _ => _staticBorderWidths(decoration),
+    };
+  }
+
+  /// [box], a `DecoratedBox` whose [decoration] (and [child]) are written for
+  /// the state it is in, as the widget that animates it over [duration].
+  ///
+  /// `AnimatedContainer` pads its child by the decoration's border, which a
+  /// `DecoratedBox` does not, and the box's own padding holds that border
+  /// already. So a bordered box is an `AnimatedContainer` only where the
+  /// border can be taken out of the padding under it, and else tweens its
+  /// decoration around a child laid out as it was. Null where [box] is placed
+  /// in a way neither can state.
+  Call? _animatedDecoratedBox(
+    Call box, {
+    required X decoration,
+    required X? child,
+    required X duration,
+    required X curve,
+  }) {
+    final pos = box.named['position'];
+    final foreground = pos is Lit && (pos.code == 'DecorationPosition.foreground' || pos.code == '.foreground');
+    if (pos != null && !foreground) return null;
+    final key = box.named['key'];
+    Call container({X? padding, required X? child}) => Call(
+      'AnimatedContainer',
+      named: {
+        'key': key,
+        'duration': duration,
+        'curve': curve,
+        'padding': padding,
+        foreground ? 'foregroundDecoration' : 'decoration': decoration,
+        'child': child,
+      },
+      ctorConst: false,
+    );
+
+    // A foreground decoration pads nothing (Container._paddingIncludingDecoration).
+    if (foreground) return container(child: child);
+    final insets = _decorationInsets(decoration);
+    if (insets != null) {
+      if (_sameQuad(insets, (0.0, 0.0, 0.0, 0.0))) return container(child: child);
+      var inner = child;
+      while (inner is Ref && !inner.forced && !inner.extractable && inner.call == null) {
+        inner = inner.body;
+      }
+      if (_plainPadding(inner) case final pad?) {
+        if (_subtractBorderFromInsets(pad.named['padding'], insets) case (final rest, final isZero)?) {
+          return container(padding: isZero ? null : rest, child: pad.named['child']);
+        }
+      }
+    }
+    return Call(
+      'TweenAnimationBuilder<Decoration>',
+      named: {
+        'key': key,
+        'tween': Call('DecorationTween', named: {'end': decoration}, ctorConst: false),
+        'duration': duration,
+        'curve': curve,
+        'builder': Fn(
+          child == null ? '_, value, _' : '_, value, child',
+          Call(
+            'DecoratedBox',
+            named: {'decoration': const Param('value'), 'child': child == null ? null : const Param('child')},
+            ctorConst: false,
+          ),
+        ),
+        'child': child,
+      },
+      ctorConst: false,
+    );
+  }
+
   static ({X alignment, X child})? _plainAlign(X? x) {
     if (x is! Call || x.pos.isNotEmpty) return null;
     if (x.named['key'] != null || x.named['widthFactor'] != null || x.named['heightFactor'] != null) return null;
@@ -11704,6 +11931,7 @@ class Emitter {
         .._reuseBoxes = fresh ? null : (caches?.bands[from.toDouble()] ?? caches?.bands[page.width])
         .._bandCaches = caches
         .._recordBoxes = record
+        .._rootHolds = _rootHolds
         .._textBase = _textBase
         .._cascadePlan = _cascadePlan
         .._forceFlexLineIds = _forceFlexLineIds
@@ -13077,21 +13305,30 @@ class Emitter {
   /// [xs] with each element subtree they hold made one widget: its bodies
   /// merged over the bands or variants, the same widget wherever a side of
   /// the fork holds it, so a fork copies only what is around elements.
+  ///
+  /// One side can itself hold an element more than once, each over other
+  /// widths (a root that is one scroller below 1024 and another from there).
+  /// Those are the element's forms over the widths each is shown at, and its
+  /// one widget is them merged over those widths ([_mergeForms]).
   List<X> _hoist(List<X> xs, {Set<String>? only}) {
     // Memoize by AST object identity so shared subtrees across hundreds of
     // variants are scanned and rewritten at most once, preserving object
     // identity (and all structural-id caches) everywhere nothing is hoisted.
-    final refsOf = Map<X, List<Ref>>.identity();
-    List<Ref> scanRefs(X x) {
+    // Each element is found with the widths the forks inside [x] show it over.
+    final refsOf = Map<X, List<(Ref, int, int)>>.identity();
+    List<(Ref, int, int)> within(List<(Ref, int, int)> refs, int lo, int hi) => lo <= 0 && hi >= _infWidth
+        ? refs
+        : [for (final (r, l, h) in refs) (r, math.max(l, lo), math.min(h, hi))];
+    List<(Ref, int, int)> scanRefs(X x) {
       if (refsOf[x] case final cached?) return cached;
-      late final List<Ref> res;
+      late final List<(Ref, int, int)> res;
       switch (x) {
         case Ref r when r.id.isNotEmpty && !r.pinned && !r.paintBoundary && (only == null || only.contains(r.id)):
-          res = [r];
+          res = [(r, 0, _infWidth)];
         case Ref r:
           res = scanRefs(r.body);
         case Call c:
-          final out = <Ref>[];
+          final out = <(Ref, int, int)>[];
           for (final p in c.pos) {
             out.addAll(scanRefs(p));
           }
@@ -13100,7 +13337,7 @@ class Emitter {
           }
           res = out;
         case ListX l:
-          final out = <Ref>[];
+          final out = <(Ref, int, int)>[];
           for (final item in l.items) {
             out.addAll(scanRefs(item));
           }
@@ -13112,13 +13349,14 @@ class Emitter {
         case Then t:
           res = scanRefs(t.target);
         case Pick p:
-          final out = <Ref>[];
-          for (final (_, v) in p.runs) {
-            out.addAll(scanRefs(v));
+          final out = <(Ref, int, int)>[];
+          for (final (i, (from, v)) in p.runs.indexed) {
+            out.addAll(within(scanRefs(v), i == 0 ? 0 : from, i + 1 < p.runs.length ? p.runs[i + 1].$1 : _infWidth));
           }
           res = out;
         case Cond c:
-          res = scanRefs(c.item);
+          final (lo, hi) = _narrowWidth(c.test, 0, _infWidth) ?? (0, _infWidth);
+          res = within(scanRefs(c.item), lo, hi);
         case ForX f:
           res = [if (f.data != null) ...scanRefs(f.data!), ...scanRefs(f.body)];
         default:
@@ -13127,23 +13365,31 @@ class Emitter {
       return refsOf[x] = res;
     }
 
-    final found = <String, List<Ref?>>{};
+    final overBands = _variants == null && xs.length == _bandStarts.length;
+    final found = <String, List<List<(Ref, int, int)>>>{};
     for (final (i, x) in xs.indexed) {
-      for (final r in scanRefs(x)) {
-        (found[r.id] ??= List<Ref?>.filled(xs.length, null))[i] ??= r;
+      final lo = overBands && i > 0 ? _bandStarts[i] : 0;
+      final hi = overBands && i + 1 < xs.length ? _bandStarts[i + 1] : _infWidth;
+      for (final (r, l, h) in within(scanRefs(x), lo, hi)) {
+        // Shown over no width at all: a fork within a band it is not of.
+        if (l >= h) continue;
+        final side = (found[r.id] ??= [for (final _ in xs) []])[i];
+        if (!side.any((o) => identical(o.$1, r) && o.$2 == l && o.$3 == h)) side.add((r, l, h));
       }
     }
     if (found.isEmpty) return xs;
     final shared = <String, Ref>{};
-    for (final MapEntry(key: id, value: rs) in found.entries) {
+    for (final MapEntry(key: id, value: sides) in found.entries) {
+      final rs = [for (final side in sides) side.firstOrNull?.$1];
       final b = rs.firstWhere((r) => r != null)!;
-      if (rs.every((r) => r == null || identical(r, b))) {
+      final forked = sides.any((side) => side.any((o) => !identical(o.$1, side.first.$1)));
+      if (!forked && rs.every((r) => r == null || identical(r, b))) {
         shared[id] = _bandCaches != null ? _withBody(b, b.body, forced: true) : (b..forced = true);
         continue;
       }
       final owner = _mergeOwner;
       _mergeOwner = id;
-      final body = _merge([for (final r in rs) r?.body]);
+      final body = forked ? _mergeForms(sides) : _merge([for (final r in rs) r?.body]);
       _mergeOwner = owner;
       shared[id] = Ref(
         body,
@@ -13169,6 +13415,52 @@ class Emitter {
     }
 
     return [for (final x in xs) swap(x)];
+  }
+
+  /// One body for an element that a side of a fork holds in more than one form,
+  /// each [sides] entry being (the form, the widths it is shown over): merged
+  /// over the sides at each run of widths, and those merged as bands are.
+  X _mergeForms(List<List<(Ref, int, int)>> sides) {
+    // Of two forms shown at one width (a state picks between them) the one
+    // whose fork says most of the width, then the first, is that width's.
+    Ref? at(List<(Ref, int, int)> side, int width) {
+      (Ref, int, int)? best;
+      for (final o in side) {
+        if (o.$2 > width || o.$3 <= width) continue;
+        if (best == null || o.$3 - o.$2 < best.$3 - best.$2) best = o;
+      }
+      return best?.$1;
+    }
+
+    final edges = {
+      for (final side in sides)
+        for (final (_, lo, hi) in side) ...[lo, if (hi < _infWidth) hi],
+    }.toList()..sort();
+    final forms = <(int, List<Ref?>)>[];
+    for (final from in edges) {
+      final row = [for (final side in sides) at(side, from)];
+      if (row.every((r) => r == null)) continue;
+      if (forms.isNotEmpty && row.indexed.every((r) => identical(r.$2, forms.last.$2[r.$1]))) continue;
+      forms.add((from, row));
+    }
+    X over(List<Ref?> row) {
+      final there = [for (final r in row) ?r];
+      return there.length == 1 && _variants == null ? there.single.body : _merge([for (final r in row) r?.body]);
+    }
+
+    final bodies = [for (final (_, row) in forms) over(row)];
+    if (bodies.length == 1) return bodies.single;
+    final variants = _variants, bandStarts = _bandStarts, baseBand = _baseBand;
+    _variants = null;
+    _bandStarts = [for (final (from, _) in forms) from];
+    _baseBand = math.max(0, _bandStarts.lastIndexWhere((s) => s <= page.width.round()));
+    try {
+      return _merge(bodies);
+    } finally {
+      _variants = variants;
+      _bandStarts = bandStarts;
+      _baseBand = baseBand;
+    }
   }
 
   /// The ids of the outermost element widgets in [x].
@@ -24439,6 +24731,21 @@ class _FocusStateState extends State<_FocusState> {
     }
   }
 
+  /// Runs [_hoist] on the trees of a page at rest and in one state (used by
+  /// unit tests to verify that an element a tree holds over two runs of widths
+  /// keeps its form over each).
+  List<X> hoistForTest(X rest, X state) {
+    final prevVars = _variants, prevCaches = _bandCaches;
+    _variants = _Variants([_Group('a:checked', anim: false)]);
+    _bandCaches ??= _LoweringCache(_owned, this);
+    try {
+      return _hoist([rest, state]);
+    } finally {
+      _variants = prevVars;
+      _bandCaches = prevCaches;
+    }
+  }
+
   /// Unifies 0-param post-state `_Def` widgets whose lowered bodies became
   /// structurally identical after pure-states lowering and `!=` -> `==` /
   /// `<details open>` normalization (e.g. initially-checked radio cards or
@@ -25099,7 +25406,49 @@ class _FocusStateState extends State<_FocusState> {
   }
 
   /// Whether [n] has a sticky child in view, whose block it is.
-  bool _holdsSticky(Node n) => n.elementKids.any((k) => k['position'] == 'sticky' && !_hidden(k));
+  bool _holdsSticky(Node n) => n.elementKids.any((k) => _sticks(k) && !_hidden(k));
+
+  /// Whether `position: sticky` [n] can be moved by a scroll.
+  bool _sticks(Node n) => n['position'] == 'sticky' && (options.referenceOnly || !_stuckInFlow(n));
+
+  /// Whether the scroll container sticky [n] is held in is a box as tall as
+  /// its content, which never scrolls down: [n] then stays where the flow
+  /// puts it, whatever the window scrolls (css-position-3 3.4). `hidden` on
+  /// either axis makes a scroll container and `clip` none (css-overflow-3
+  /// 3.1); the root's own is the window's, and so is the body's where the root
+  /// has none (3.3). With `overflow-x: hidden` on both, the body holds a
+  /// `bottom: 0` bar at the foot of the page, not of the window.
+  static bool _stuckInFlow(Node n) {
+    String flow(Node p, String side) => p['overflow-$side'] ?? p['overflow'] ?? 'visible';
+    for (var p = n.parent; p?.parent != null; p = p.parent) {
+      final sides = {flow(p!, 'x'), flow(p, 'y')};
+      if (sides.contains('auto') || sides.contains('scroll')) return false;
+      if (!sides.contains('hidden')) continue;
+      final up = p.parent!;
+      final rootShows = up.parent == null && flow(up, 'x') == 'visible' && flow(up, 'y') == 'visible';
+      if (p.tag == 'body' && rootShows) return false;
+      return !_heldHeight(p);
+    }
+    return false;
+  }
+
+  /// Whether something other than its content may set [n]'s height: a stated
+  /// one, a greatest one, both insets, or a line or track it stretches in.
+  static bool _heldHeight(Node n) {
+    for (Node? p = n; p != null; p = p.parent) {
+      final h = parseLen(p['height']), most = parseLen(p['max-height']);
+      if (most != null && most.keyword == null) return true;
+      final stated = h != null && h.keyword == null;
+      if (stated && h.share == null) return true;
+      if (const {'absolute', 'fixed'}.contains(p['position'])) {
+        return stated || (p['top'] ?? 'auto') != 'auto' && (p['bottom'] ?? 'auto') != 'auto';
+      }
+      final up = p.parent;
+      if (up == null) return stated;
+      if (!stated && !const {'flex', 'inline-flex', 'grid', 'inline-grid'}.contains(up['display'])) return false;
+    }
+    return false;
+  }
 
   /// Whether [n] scrolls what runs past it on either axis.
   bool _scrolls(Node n) => _scrollsOn(n, 'x') || _scrollsOn(n, 'y');
