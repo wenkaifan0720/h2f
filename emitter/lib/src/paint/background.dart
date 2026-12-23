@@ -2679,19 +2679,25 @@ List<(String, P)> _compensateStops<P>(List<(String, P)> stops, {int? overlayArgb
 /// differ. (study3's `#632479 0%, transparent 62%` card glow came out a
 /// third darker halfway.)
 ///
+/// Between two stops that both show, of different colours and alphas, the
+/// colour CSS passes is added wherever the straight run would draw it off by
+/// more than a level, halving each part up to 8 parts: white at 90% to blue at
+/// 10% stays whiter than its channels halfway between.
+///
 /// Not in a [polar] space (`in hsl`, `hwb`, `lch`, `oklch`): there the hue
 /// is not premultiplied (css-color-4 12.3) and a clear stop's own hue is
 /// blended toward, `red` to a clear `hwb(120deg ...)` passing yellow
 /// (gradient-powerless-hue-hwb); the stops are left as written.
-List<(String, P)> _premultiplied<P>(List<(String, P)> stops, {bool polar = false}) {
+List<(String, (double, double))> _premultiplied(List<(String, (double, double))> stops, {bool polar = false}) {
   if (polar) return stops;
   int? argb(String c) => cssColor(c);
   String clear(int c) => 'rgba(${(c >> 16) & 0xFF}, ${(c >> 8) & 0xFF}, ${c & 0xFF}, 0)';
-  final out = <(String, P)>[];
+  final out = <(String, (double, double))>[];
   for (var i = 0; i < stops.length; i++) {
     final (c, p) = stops[i];
     final v = argb(c);
     if (v == null || (v >>> 24) != 0) {
+      if (i > 0) out.addAll(_fadedBetween(stops[i - 1], stops[i]));
       out.add(stops[i]);
       continue;
     }
@@ -2708,6 +2714,50 @@ List<(String, P)> _premultiplied<P>(List<(String, P)> stops, {bool polar = false
     }
   }
   return out;
+}
+
+/// The stops [_premultiplied] adds between [from] and [to].
+List<(String, (double, double))> _fadedBetween(
+  (String, (double, double)) from,
+  (String, (double, double)) to,
+) {
+  final (a, pa) = from;
+  final (b, pb) = to;
+  final ca = cssColor(a), cb = cssColor(b);
+  if (ca == null || cb == null || pa == pb) return const [];
+  final a0 = ca >>> 24, a1 = cb >>> 24;
+  if (a0 == 0 || a1 == 0 || a0 == a1 || (ca & 0xFFFFFF) == (cb & 0xFFFFFF)) return const [];
+  int channel(int c, int shift) => (c >> shift) & 0xFF;
+  int mix(double t) {
+    final alpha = a0 + (a1 - a0) * t;
+    var c = alpha.round() << 24;
+    for (final shift in const [16, 8, 0]) {
+      final drawn = channel(ca, shift) * a0 * (1 - t) + channel(cb, shift) * a1 * t;
+      c |= (drawn / alpha).round().clamp(0, 255) << shift;
+    }
+    return c;
+  }
+
+  final added = <(String, (double, double))>[];
+  void part(double t0, int c0, double t1, int c1, int depth) {
+    if (depth == 3) return;
+    final t = (t0 + t1) / 2, c = mix(t);
+    // How far off it is where it is drawn, faint as it is there.
+    final off = [
+      for (final shift in const [16, 8, 0])
+        (channel(c, shift) - (channel(c0, shift) + channel(c1, shift)) / 2).abs() * (c >>> 24) / 255,
+    ].reduce(math.max);
+    if (off <= 1) return;
+    part(t0, c0, t, c, depth + 1);
+    added.add((
+      'rgba(${channel(c, 16)}, ${channel(c, 8)}, ${channel(c, 0)}, ${_round6((c >>> 24) / 255)})',
+      (pa.$1 + (pb.$1 - pa.$1) * t, pa.$2 + (pb.$2 - pa.$2) * t),
+    ));
+    part(t, c, t1, c1, depth + 1);
+  }
+
+  part(0, ca, 1, cb, 0);
+  return added;
 }
 
 /// Stop positions, each a share of the line and px along it, with the

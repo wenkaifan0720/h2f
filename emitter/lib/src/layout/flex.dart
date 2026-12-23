@@ -1434,6 +1434,7 @@ extension _Flex on Emitter {
       if (whole) {
         child = Call('SizedBox', named: {'width': const Lit('double.infinity'), 'child': child});
       } else if (!selfSized && kn.slotExpr == null && !_contentWide(child)) {
+        if (_unmeasured(child)) return null;
         child = Emitter._wrapInsideSticky(child, (inner) => Call('IntrinsicWidth', named: {'child': inner}));
       }
       if (!m.isZero) child = Emitter._wrapInsideSticky(child, (inner) => _pad(m, inner));
@@ -1510,7 +1511,9 @@ extension _Flex on Emitter {
         // The item is as wide as its text, as FlexLine lays it out.
         'child': () {
           final txt = _text(n, [kids.first as Run]);
-          return (!options.referenceOnly && _contentWide(txt)) ? txt : Call('IntrinsicWidth', named: {'child': txt});
+          return (!options.referenceOnly && _contentWide(txt)) || _unmeasured(txt)
+              ? txt
+              : Call('IntrinsicWidth', named: {'child': txt});
         }(),
       },
     );
@@ -1829,6 +1832,9 @@ extension _Flex on Emitter {
               _plainRowNodes.remove(n);
             }
             if ((parted && ends > 0) || (hasRem && !parted && justify != 'MainAxisAlignment.end')) rowKids.add(spacer(remFlex));
+            if (rowStretch && !inner.tightH && !hasOwnSizedH && rowKids.any(_unmeasured)) {
+              return no('an item built by its constraints, whose depth IntrinsicHeight cannot ask');
+            }
             stats.plainFlex++;
             X row = Call(
               'Row',
@@ -3223,6 +3229,9 @@ extension _Flex on Emitter {
                   _columnFlex(kn) &&
                   !_contentRigid(kn, n, asItem: true) &&
                   _needsTrueMinIntrinsicWidth(n)))) {
+        if (_unmeasured(child)) {
+          return no('an item built by its constraints, whose width IntrinsicWidth cannot ask');
+        }
         final useShrink =
             !options.referenceOnly && kinds[i] == _Along.shrinks && !_unbreakable(kn) && _needsTrueMinIntrinsicWidth(n);
         child = Emitter._wrapInsideSticky(
@@ -3671,15 +3680,19 @@ extension _Flex on Emitter {
     final typical = _closeText && !isAhem && (face == null || fontMetrics(face.file) == null);
     final mono = typical && isMonoFamily(st['font-family'] ?? '');
     final weight = parseFontWeight(st['font-weight'] ?? '400');
+    // `hmtx` has the advances of the file's own weight, 300 in some files.
+    final heavier = useMetrics && face.variable && !options.referenceOnly
+        ? math.max(weight, 400 + weight - _Text._drawnWeight(face))
+        : weight;
     final boldScale = typical
         ? (!mono && weight > 450 ? 1.02 + ((weight - 400) / 500.0) * 0.14 : 1.02)
         : !useMetrics
         ? 1.0
         : _closeText
-            ? (face.variable && weight > 450 ? 1.02 + ((weight - 400) / 500.0) * 0.14 : 1.02)
+            ? (face.variable && heavier > 450 ? 1.02 + ((heavier - 400) / 500.0) * 0.14 : 1.02)
         : bundled
-            ? (face.variable && weight > 450 ? 1.0 + ((weight - 400) / 500.0) * 0.14 : 1.04)
-            : (face.variable && weight > 450 ? 1.12 + ((weight - 400) / 500.0) * 0.14 : 1.12);
+            ? (face.variable && heavier > 450 ? 1.0 + ((heavier - 400) / 500.0) * 0.14 : 1.04)
+            : (face.variable && heavier > 450 ? 1.12 + ((heavier - 400) / 500.0) * 0.14 : 1.12);
     var lineW = 0.0;
     for (final cp in s.runes) {
       if (typical) {
@@ -3964,6 +3977,12 @@ extension _Flex on Emitter {
       } else if (page.bands.length <= 1 || page.bands.lastIndexWhere((b) => b <= page.width) <= 0) {
         // The lowest band is reckoned at 375px, and a phone may be 320 wide.
         room -= 55;
+        if (!options.referenceOnly) room -= _windowShares(n);
+      } else if (!options.referenceOnly) {
+        // A higher band is reckoned at the very width it starts at, where its
+        // columns are at their narrowest: a fiftieth to spare, and more where
+        // a length round the line follows the window.
+        room -= _windowShares(n) + (_fluidRound(n) ? math.max(12.0, room * 0.08) : math.min(12.0, room * 0.02));
       }
     }
     final most = _bb(n, 'max-width', horizontal: true), least = _bb(n, 'min-width', horizontal: true);
@@ -3972,6 +3991,35 @@ extension _Flex on Emitter {
     }
     if (least != null && least.isPx && least.px > (room ?? 0)) room = least.px;
     return room == null ? null : room - frame;
+  }
+
+  /// What the paddings and margins round [n] stated in `vw` take at the
+  /// narrowest window of the band: [_ancestorRoomW] counts only their px.
+  double _windowShares(Node n) {
+    const across = ['padding-left', 'padding-right', 'margin-left', 'margin-right'];
+    var taken = 0.0;
+    for (Node? c = n; c != null; c = c.parent) {
+      for (final prop in across) {
+        taken += math.max(0, parseLen(c[prop])?.vw ?? 0) * _narrowestWindow;
+      }
+      if (_isAbs(c) || (_bb(c, 'width', horizontal: true)?.isPx ?? false)) break;
+    }
+    return taken;
+  }
+
+  /// Whether a length [n]'s room or its text is reckoned by reads the window
+  /// (`vw`, `clamp()`), and so is another at the other widths of the band.
+  bool _fluidRound(Node n) {
+    bool reads(Node c, String prop) => parseLen(c[prop])?.viewport ?? false;
+    const across = ['width', 'max-width', 'padding-left', 'padding-right', 'margin-left', 'margin-right', 'column-gap'];
+    bool text(Node c, int depth) =>
+        (c.text != null && _fluidFontSize(c, c.text!) != null) ||
+        (depth < 3 && c.elementKids.any((k) => text(k, depth + 1)));
+    if (text(n, 0)) return true;
+    for (Node? c = n; c != null && !_isAbs(c); c = c.parent) {
+      if (across.any((p) => reads(c!, p))) return true;
+    }
+    return false;
   }
 
   /// How many of its grid's [columns] [n] takes; null where its lines do not
@@ -4193,7 +4241,10 @@ extension _Flex on Emitter {
       if (_contentRigid(items[i], n, asItem: true)) kinds[i] = _Along.rigid;
     }
     final left = shrinks();
-    if (left.isEmpty && !demoteAll && !fits) {
+    // With little to spare, a face a hair wider than reckoned would set a line
+    // of rigid items past its end.
+    final roomy = fits && (options.referenceOnly || _naturalFit(n, items, gap, spare: 8, scale: 1.05));
+    if (left.isEmpty && !demoteAll && !roomy) {
       // The line may be shorter than its items, and a Row draws that apart.
       for (final i in declared) {
         kinds[i] = _Along.shrinks;
@@ -4560,6 +4611,13 @@ extension _Flex on Emitter {
     return [for (final w in widths) math.max(1, w.ceil())];
   }
 
+  /// Whether [n] states no least width of its own: `min-width` is unset, or
+  /// `0`, which only lets it be narrower still.
+  bool _leastOpen(Node n) {
+    final least = parseLen(n['min-width']);
+    return least == null || least.isAuto || (!options.referenceOnly && least.isZero);
+  }
+
   /// Whether [k], handed less width than its content asks for, wraps text in
   /// it instead of standing out of its slot.
   bool _wrapsToFit(Kid k, Node line, [int depth = 0]) {
@@ -4581,7 +4639,7 @@ extension _Flex on Emitter {
         d.contains('grid') ||
         d.startsWith('table') ||
         !(_bb(kn, 'width', horizontal: true)?.isAuto ?? true) ||
-        !(parseLen(kn['min-width'])?.isAuto ?? true)) {
+        !_leastOpen(kn)) {
       return false;
     }
     return _inFlow(kn).any((c) => _wrapsToFit(c, kn, depth + 1));
@@ -4731,6 +4789,17 @@ extension _Flex on Emitter {
     // A line measured by its content has no shares: it would be as wide as if
     // each were as wide as the widest makes it.
     if (oneHolds && !shared && !_widthFromAbove(n, forLayout: true)) return outgrows([keep]) ? null : one;
+    // A badge beside a label keeps its width and leaves the label the rest: a
+    // share would break the label with room to spare round the badge.
+    bool badge(int i) {
+      final k = items[i];
+      final text = (k is Run ? k.text : Emitter._textOf(k as Node)).trim();
+      return text.length <= 12 && own[i]! <= own[keep]! * 0.6;
+    }
+
+    if (!shared && oneHolds && phrase(keep) && able.every((i) => i == keep || badge(i)) && !outgrows([keep])) {
+      return one;
+    }
     var free = _lineRoom(n, own: true)! - gap * (items.length - 1);
     for (final (i, w) in own.indexed) {
       if (!able.contains(i)) free -= w!;
@@ -6514,6 +6583,12 @@ extension _Flex on Emitter {
     return false;
   }
 
+  /// Whether an `IntrinsicWidth` or `IntrinsicHeight` round [x] would ask a
+  /// `LayoutBuilder` for its size before it is laid out, which throws. (A box
+  /// as wide as the line, `SizedBox(width: double.infinity)`, may be asked: it
+  /// gives its child's width, and in a `Row` it needs one round it.)
+  bool _unmeasured(X x) => !options.referenceOnly && _Sizing._hasLayoutBuilderForIntrinsic(x);
+
   /// [kid] as tall as its content under a loose height: a plain flow's
   /// `Column` told to take no more than its children, and a box not known to
   /// be as tall as its content held to it by an [IntrinsicHeight].
@@ -6573,7 +6648,7 @@ extension _Flex on Emitter {
       Call c => _contentTallWidgets.contains(c.name),
       _ => false,
     };
-    if (walk(kid)) return kid;
+    if (walk(kid) || _unmeasured(kid)) return kid;
     // A box of a stated width asks what is in it at the width it is asked at
     // itself: what is in it is held to its depth inside the box.
     final box = _drawn(kid);

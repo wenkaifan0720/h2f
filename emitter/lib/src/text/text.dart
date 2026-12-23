@@ -732,6 +732,7 @@ extension _Text on Emitter {
         () {
           final allText = plainOut.map((p) => p.$1).join();
           return !_breakOpportunity.hasMatch(allText) &&
+              (wb == 'keep-all' || !_cjkBreakable.hasMatch(allText)) &&
               plainOut.any((p) => _longestWord(p.$1, p.$2, node: styleNodes[p.$2] ?? n) > 100);
         }();
     final named = <String, X?>{
@@ -921,7 +922,8 @@ extension _Text on Emitter {
     final wideWord =
         wraps && !breaks && !singleWideWord && plainOut.any((p) => _longestWord(p.$1, p.$2, node: styleNodes[p.$2] ?? n) > 120);
     // Inside a narrow `minmax(0, fr)` multi-column grid cell (or a flex-column
-    // item directly inside one, e.g. a 12-column bar chart's month label), CSS
+    // item directly inside one, e.g. a 12-column bar chart's month label), or a
+    // `table-layout: fixed` cell, whose column takes no width from its words, CSS
     // `overflow-wrap: normal` keeps each word on a single line (overflowing
     // horizontally) whereas Flutter `Text` breaks overlong words mid-word into
     // extra vertical lines. Keep `LineBox(keepWords: true)` there.
@@ -936,6 +938,7 @@ extension _Text on Emitter {
             0,
             (m, p) => math.max(m, _longestWord(p.$1, p.$2, node: styleNodes[p.$2] ?? n)),
           );
+          if (_fixedCellRoom(n) case final room?) return lw > room - 2 || _likeCellOutgrown(n);
           Node? gridP;
           var extraPad = 0.0;
           var prev = n;
@@ -964,7 +967,6 @@ extension _Text on Emitter {
           final tracks = _Grid._plainGridTracks(gtc);
           if (tracks == null || tracks.length < 2) return false;
           if (!gtc.contains('minmax(0') && tracks.length < 6) return false;
-          if (lw <= (tracks.length >= 6 ? 20 : 50)) return false;
           if (_wordFitsLines(n, _widestToken(plainOut, styleNodes, n))) return false;
           final avail = _gridMinAvailW(gridP);
           final share =
@@ -1786,7 +1788,10 @@ extension _Text on Emitter {
     // ancestors never query minIntrinsicWidth need no IntrinsicWidth wrapper.
     if (!wraps && named['maxLines'] == null && named['overflow']?.render(true) != 'TextOverflow.ellipsis') {
       final allText = plainOut.map((p) => p.$1).join();
-      final singleToken = !options.referenceOnly && !hasGapSpan && !_breakOpportunity.hasMatch(allText);
+      final singleToken = !options.referenceOnly &&
+          !hasGapSpan &&
+          !_breakOpportunity.hasMatch(allText) &&
+          (wb == 'keep-all' || !_cjkBreakable.hasMatch(allText));
       if (!singleToken && needsMinW) {
         text = Call('IntrinsicWidth', named: {'child': text});
       }
@@ -1986,6 +1991,15 @@ extension _Text on Emitter {
   static final _slashBeforeLetter = RegExp(r'/(?=[A-Za-z])');
   static final _breakableHyphen = RegExp(r'(?<=[\p{L}\p{N}%])-(?=[\p{L}\p{N}])', unicode: true);
   static final _startsWithLetter = RegExp(r'^[A-Za-z]');
+
+  /// The East Asian characters a line may be broken around with no space
+  /// (UAX #14 class ID, and the kana, Hangul and full-width forms next to it):
+  /// Han, Hiragana, Katakana, Hangul and CJK punctuation. `word-break:
+  /// keep-all` keeps them together (css-text-3 §5.2).
+  static final _cjkBreakable = RegExp(
+    r'[\u{3000}-\u{30FF}\u{3400}-\u{4DBF}\u{4E00}-\u{9FFF}\u{AC00}-\u{D7AF}\u{F900}-\u{FAFF}\u{FF00}-\u{FFEF}]',
+    unicode: true,
+  );
   static final _breakOpportunity = RegExp(r'[\s\-/\u200B\u00AD]');
   static const _spanStateStyleProps = {
     'color',
@@ -2226,6 +2240,134 @@ extension _Text on Emitter {
   bool _wordFitsLines(Node n, double w) {
     if (options.referenceOnly) return false;
     return _fits(w, _lineRoomFloor(n));
+  }
+
+  /// The least width a line of [n] has in the `table-layout: fixed` cell it is
+  /// in (CSS 2.1 §17.5.2.1): the column's share of the table, whatever the
+  /// words in it, less the padding and borders round [n]; null in no such cell,
+  /// or where a box between them states a width of its own.
+  double? _fixedCellRoom(Node n) {
+    var frame = (_padding(n) + _border(n)).h;
+    Node cell = n;
+    while (_display(cell) != 'table-cell') {
+      final up = cell.parent;
+      if (up == null || _isAbs(cell)) return null;
+      if (_bb(cell, 'width', horizontal: true) case final w? when !w.isAuto && !_isFullWidthShare(cell)) return null;
+      final d = _display(up);
+      if (d != 'table-cell' && !const {'block', 'flow-root', 'list-item'}.contains(d) && !_columnFlex(up)) return null;
+      frame += _marginEdges(cell).h + (_padding(up) + _border(up)).h;
+      cell = up;
+    }
+    Node? table = cell.parent;
+    while (table != null && _display(table).startsWith('table-')) {
+      table = table.parent;
+    }
+    if (table == null || table['table-layout'] != 'fixed') return null;
+    final tw = _bb(table, 'width', horizontal: true);
+    if (tw == null || tw.isAuto || tw.viewport) return null;
+    final rows = <Node>[], cols = <Node>[];
+    void walk(Node x) {
+      for (final k in x.elementKids) {
+        switch (_display(k)) {
+          case 'table-row':
+            rows.add(k);
+          case 'table-column':
+            cols.add(k);
+          case 'table-column-group' || 'table-header-group' || 'table-row-group' || 'table-footer-group':
+            walk(k);
+        }
+      }
+    }
+
+    walk(table);
+    int span(Node td, String side) => math.max(1, int.tryParse(td.attrs[side] ?? '') ?? 1);
+    List<Node> cellsOf(Node tr) => [
+      for (final td in tr.elementKids)
+        if (_display(td) == 'table-cell') td,
+    ];
+    // A cell held over from the row above moves the ones after it.
+    if (rows.isEmpty || rows.any((tr) => cellsOf(tr).any((td) => span(td, 'rowspan') > 1))) return null;
+    // Each column's own width (px, share): its `col`'s, or its cell's in the
+    // first row.
+    final widths = <(double, double)?>[];
+    for (final td in cellsOf(rows.first)) {
+      final many = span(td, 'colspan'), w = _bb(td, 'width', horizontal: true);
+      final box = w == null || !w.isPx || _borderBox(td) ? 0.0 : (_padding(td) + _border(td)).h;
+      for (var i = 0; i < many; i++) {
+        final own = widths.length < cols.length ? _bb(cols[widths.length], 'width', horizontal: true) : null;
+        widths.add(
+          own != null && !own.isAuto
+              ? (own.px, own.share ?? 0)
+              : w == null || w.isAuto || w.viewport
+              ? null
+              : ((w.px + box) / many, (w.share ?? 0) / many),
+        );
+      }
+    }
+    var at = 0;
+    for (final td in cellsOf(cell.parent!)) {
+      if (identical(td, cell)) break;
+      at += span(td, 'colspan');
+    }
+    final many = span(cell, 'colspan');
+    if (at + many > widths.length) return null;
+    final room = tw.isPx ? tw.px : _ancestorRoomW(table, allowRootFloor: true, bandFloor: true, least: true);
+    if (room == null) return null;
+    final least = _bb(table, 'min-width', horizontal: true);
+    final all = [
+      tw.isPx ? tw.px : room * (tw.share ?? 1) + tw.px,
+      if (least != null && least.isPx) least.px,
+      widths.nonNulls.fold<double>(0, (a, w) => a + w.$1),
+    ].reduce(math.max);
+    double of((double, double) w) => w.$1 + w.$2 * all;
+    final taken = widths.nonNulls.fold<double>(0, (a, w) => a + of(w));
+    final free = widths.where((w) => w == null).length;
+    var wide = 0.0;
+    for (final w in widths.skip(at).take(many)) {
+      wide += w == null
+          ? math.max(0.0, all - taken) / free
+          : of(w) * (free == 0 && taken > 0 ? math.max(1.0, all / taken) : 1);
+    }
+    return wide - frame;
+  }
+
+  /// Whether a word is wider than its [_fixedCellRoom] in a cell written like
+  /// the one [n] is in: one of its column, or for a heading of its row. All of
+  /// them then keep their words the same way, and stay one widget.
+  bool _likeCellOutgrown(Node n) {
+    final path = <int>[];
+    var cell = n;
+    while (_display(cell) != 'table-cell') {
+      path.insert(0, cell.parent!.elementKids.toList().indexOf(cell));
+      cell = cell.parent!;
+    }
+    final row = cell.parent!, at = row.elementKids.toList().indexOf(cell);
+    var table = row;
+    while (table.parent != null && _display(table) != 'table') {
+      table = table.parent!;
+    }
+    Node? leaf(Node from) {
+      Node? to = from;
+      for (final i in path) {
+        to = to!.elementKids.elementAtOrNull(i);
+        if (to == null) return null;
+      }
+      return to!.tag == n.tag && _isTextLeaf(to) ? to : null;
+    }
+
+    bool outgrown(Node like) {
+      final x = like.tag == cell.tag ? leaf(like) : null, t = x?.text;
+      if (x == null || t == null) return false;
+      final said = Emitter._textOf(x).trim();
+      final word = _longestWord(t['text-transform'] == 'uppercase' ? said.toUpperCase() : said, t, node: x);
+      final room = _fixedCellRoom(x);
+      return room != null && word > room - 2;
+    }
+
+    if (cell.tag == 'th') return row.elementKids.any(outgrown);
+    Iterable<Node> rows(Node x) =>
+        x.elementKids.expand((k) => _display(k) == 'table-row' ? [k] : _display(k).startsWith('table-') ? rows(k) : const []);
+    return rows(table).any((r) => r.elementKids.elementAtOrNull(at) is Node && outgrown(r.elementKids.elementAt(at)));
   }
 
   bool _fits(double w, double? room) => room != null && w * 1.04 + 1 <= room;
@@ -3639,6 +3781,37 @@ extension _Text on Emitter {
     'children',
     'pictures',
     'color',
+    'rethrow',
+    // Built-in identifiers: legal names in places, a syntax error in others.
+    'abstract',
+    'covariant',
+    'deferred',
+    'dynamic',
+    'export',
+    'extension',
+    'external',
+    'factory',
+    'get',
+    'implements',
+    'import',
+    'interface',
+    'late',
+    'library',
+    'mixin',
+    'operator',
+    'part',
+    'required',
+    'set',
+    'static',
+    'typedef',
+    // The members every class has from `Object`.
+    'hashCode',
+    'noSuchMethod',
+    'runtimeType',
+    'toString',
+    // The import prefixes the package is written with.
+    'math',
+    'styles',
   };
 
   /// A custom property's name as a Dart name: `--ink-2` is `ink2`,
@@ -3671,9 +3844,12 @@ extension _Text on Emitter {
   /// Horizontal advance of [s] set in [t], in px, from the face's own glyph
   /// advances (falling back to `size * 0.6` per rune when unavailable, `size`
   /// for emoji-presentation runes, and `size * 0.28` for spaces).
+  /// Every character is followed by the `letter-spacing`, the last too, as
+  /// Flutter sets it.
   double _runAdvance(String s, Map<String, String> t, {Node? node}) {
     if (s.isEmpty) return 0.0;
     final face = _face(t);
+    final heavy = _heavierAdvance(face, parseFontWeight(t['font-weight'] ?? '400').toDouble());
     final size = px(t['font-size']) ?? 16.0;
     final spacing = (px(t['letter-spacing']) ?? 0.0) + _trak(t, size, node: node);
     final wordSpacing = px(t['word-spacing']) ?? 0.0;
@@ -3687,13 +3863,27 @@ extension _Text on Emitter {
       }
       final adv = face == null ? null : glyphAdvance(face.file, cp);
       if (adv != null) {
-        w += adv.$1 * size / adv.$2 + spacing;
+        w += adv.$1 * size / adv.$2 * heavy + spacing;
       } else {
-        final isEm = cp >= 0x1F000 && cp <= 0x1FAFF;
+        final isEm = (cp >= 0x1F000 && cp <= 0x1FAFF) ||
+            (!options.referenceOnly && _cjkBreakable.hasMatch(String.fromCharCode(cp)));
         w += (isEm ? size : size * 0.6) + spacing;
       }
     }
     return w;
+  }
+
+  /// The weight `hmtx` of the variable [face] has the advances of: the default
+  /// of its `wght` axis, 400 where it does not say.
+  static double _drawnWeight(Face face) => (face.axes['wght']?.$2 ?? 400.0).clamp(100.0, 900.0);
+
+  /// How much wider than `hmtx` says the glyphs of [face] are at [weight]: a
+  /// variable face has there the advances of its own weight ([_drawnWeight]),
+  /// and a bold text face is about a fifteenth wider than its regular.
+  double _heavierAdvance(Face? face, double weight) {
+    if (options.referenceOnly || face == null || !face.variable || weight < 600) return 1;
+    if (!face.axes.containsKey('wght') || isMonoFamily(face.family)) return 1;
+    return 1 + ((weight - _drawnWeight(face)) / 500 * 0.11).clamp(0.0, 0.12);
   }
 
   /// The advance of the widest word of [s] set in [t], in px, from the
@@ -3706,6 +3896,14 @@ extension _Text on Emitter {
     // allow soft wrap opportunities between typographic characters, so the
     // min-content inline size is the widest single character, not the word.
     final breakAnywhere = !ignoreBreakAnywhere && (t['word-break'] == 'break-all' || t['overflow-wrap'] == 'anywhere');
+    // A line may be broken at any of the East Asian characters of a word.
+    final breakCjk =
+        !options.referenceOnly &&
+        !ignoreBreakAnywhere &&
+        t['word-break'] != 'keep-all' &&
+        !const {'nowrap', 'pre'}.contains(t['white-space']) &&
+        t['text-wrap-mode'] != 'nowrap' &&
+        _cjkBreakable.hasMatch(s);
     var widest = 0.0;
     for (final word in s.split(RegExp(r'[\s\u200B]+'))) {
       var w = 0.0;
@@ -3715,6 +3913,9 @@ extension _Text on Emitter {
         final cw = (adv == null ? size * 0.6 : adv.$1 * size / adv.$2) + spacing;
         if (breakAnywhere) {
           if (cw > widest) widest = cw;
+        } else if (breakCjk && _cjkBreakable.hasMatch(String.fromCharCode(cp))) {
+          widest = math.max(widest, math.max(w, adv == null ? size + spacing : cw));
+          w = 0;
         } else {
           w += cw;
         }
@@ -3870,7 +4071,7 @@ extension _Text on Emitter {
               for (final f in page.fonts)
                 if (f.file != primary.file && f.family.toLowerCase() == fam) f,
             for (final f in page.fonts)
-              if (f.file != primary.file && f.file.startsWith(systemFontsDir) && f.family != options.emojiFamily) f,
+              if (f.file != primary.file && _ofSystem(f) && f.family != options.emojiFamily) f,
           ];
           for (final cp in missingCps) {
             for (final f in candidates) {

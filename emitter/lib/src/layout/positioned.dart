@@ -697,19 +697,69 @@ extension _Positioned on Emitter {
   /// box's flow. CSS paints positioned boxes of one level in tree order
   /// (CSS 2.1 Appendix E, step 8), so a backdrop written before a flow of
   /// relatively positioned boxes is under them. A Stack paints the flow as
-  /// one child, so this holds only where every box of the flow is
-  /// positioned and comes after [a].
+  /// one child, so this holds only where every box of the flow that paints is
+  /// positioned and comes after [a], or is raised over it (`z-index` 1 up).
+  /// Where only bare text of the flow is not, [a] is still under the boxes
+  /// raised after it: a map with the search bar of the page over it.
   bool _underFlow(Node n, Node a) {
     if (_z(a) != 0) return false;
     // A hidden child or a hook lowered to an empty box contributes no
     // paint phase. A visible tab-bar slot can paint app-provided content.
     final flow = n.elementKids.where(
-      (k) => !_isAbs(k) && k['display'] != 'none' && !(tagHooks.contains(k.tag) && k.tag != 'tab-bar'),
+      (k) =>
+          !_isAbs(k) &&
+          k['display'] != 'none' &&
+          !(tagHooks.contains(k.tag) && k.tag != 'tab-bar') &&
+          (options.referenceOnly || !_paintsNothing(k)),
     );
     if (flow.isEmpty) return false;
     final at = _orderOf(a);
-    return flow.every((k) => const {'relative', 'sticky'}.contains(k['position']) && _orderOf(k) > at);
+    bool placed(Node k) => const {'relative', 'sticky'}.contains(k['position']);
+    if (flow.every((k) => placed(k) && _orderOf(k) > at)) return true;
+    if (options.referenceOnly) return false;
+    // A flex or grid item has a level without being positioned
+    // (css-flexbox-1 5.4, css-grid-1 9.5).
+    final items = _isFlexBox(n) || _display(n).contains('grid');
+    bool raised(Node k) => (placed(k) || items) && _z(k) > 0;
+    if (!flow.any(raised)) return false;
+    return flow.every(
+      (k) =>
+          raised(k) ||
+          (placed(k) && _orderOf(k) > at) ||
+          (!_paintsAsBox(k) && flow.any((r) => raised(r) && _orderOf(r) > at)),
+    );
   }
+
+  /// Whether [k] is a spacer: an empty box that draws nothing of its own, in
+  /// any state.
+  bool _paintsNothing(Node k) =>
+      k.kids.every((c) => c is Run && c.text.trim().isEmpty) &&
+      (_absAt[k] ?? const []).isEmpty &&
+      !k.hasSlot &&
+      !k.hasRepeat &&
+      !_paintsAsBox(k);
+
+  /// Whether [n], or a box in its flow, draws more than text: a background, a
+  /// border, a shadow or a picture.
+  bool _paintsAsBox(Node n) =>
+      _paintsBox(n) ||
+      _Flex._pictureTags.contains(n.tag) ||
+      _Flex._formTags.contains(n.tag) ||
+      _Flex._embedTags.contains(n.tag) ||
+      n.tag == 'icon' ||
+      n.hostSlot != null ||
+      n.slotExpr != null ||
+      (n['box-shadow'] ?? 'none') != 'none' ||
+      (n['backdrop-filter'] ?? 'none') != 'none' ||
+      (n['outline-style'] ?? 'none') != 'none' ||
+      const [
+        'border-top-width',
+        'border-width',
+        'background-image',
+        'box-shadow',
+        'outline-style',
+      ].any((p) => _changes(n, p)) ||
+      n.elementKids.any((k) => k['display'] != 'none' && _paintsAsBox(k));
 
   /// Whether nothing of the document stands beside [n] and its ancestors that
   /// a `z-index` 0 box in [n] would not paint under too: every other box of
@@ -871,10 +921,24 @@ extension _Positioned on Emitter {
       String dimExpr(Len l, String extent) =>
           l.isFixed ? _nonNegLenX(l).render(false) : '(${_shareOf(l, extent)}).clamp(0.0, double.infinity).toDouble()';
       final cons = <String, X?>{};
+      // A least size over the most wins (CSS 2.1 10.4), and `BoxConstraints`
+      // of a most under the least throws.
+      X most(Len max, Len? min, String extent) {
+        final raw = dimExpr(max, extent);
+        bool plain(Len l) => l.px == 0 && !l.viewport;
+        final under =
+            options.referenceOnly ||
+            min == null ||
+            min.keyword != null ||
+            min.isZero ||
+            (min.share != null && plain(min) && plain(max) && min.share! <= max.share!);
+        return Lit(under ? raw : 'math.max<double>(${dimExpr(min, extent)}, $raw)', k: false);
+      }
+
       if (minW != null && minW.share != null) cons['minWidth'] = Lit(dimExpr(minW, 'box.maxWidth'), k: false);
-      if (maxW != null && maxW.share != null) cons['maxWidth'] = Lit(dimExpr(maxW, 'box.maxWidth'), k: false);
+      if (maxW != null && maxW.share != null) cons['maxWidth'] = most(maxW, minW, 'box.maxWidth');
       if (minH != null && minH.share != null) cons['minHeight'] = Lit(dimExpr(minH, 'box.maxHeight'), k: false);
-      if (maxH != null && maxH.share != null) cons['maxHeight'] = Lit(dimExpr(maxH, 'box.maxHeight'), k: false);
+      if (maxH != null && maxH.share != null) cons['maxHeight'] = most(maxH, minH, 'box.maxHeight');
       if (wShare) {
         dialogBox = Call('SizedBox', named: {'width': Lit(dimExpr(w, 'box.maxWidth'), k: false), 'child': dialogBox});
       }
