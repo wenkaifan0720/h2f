@@ -2,7 +2,7 @@
 /// (`components.dart`), emitted when `emitPages` lowers `>= 2` pages together.
 library;
 
-import 'code.dart' show str;
+import 'code.dart' show hasBidiControlChars, str;
 import 'dart_rename.dart' show dartUnitRefsAnyIdentifier;
 import 'defaults.dart' show cssBoxImportsFor, stripDartStringsAndComments;
 import 'layout_paths.dart';
@@ -231,7 +231,8 @@ class SharedComponents {
   String addPrivateSvg(String markup) =>
       _privateSvgs.putIfAbsent(markup, () => '_compSvg${_privateSvgs.length}');
 
-  static String _rawLiteral(String s) => s.contains("'''") || s.endsWith("'") ? str(s) : "r'''$s'''";
+  static String _rawLiteral(String s) =>
+      s.contains("'''") || s.endsWith("'") || hasBidiControlChars(s) ? str(s) : "r'''$s'''";
 
   static final _classDeclRx = RegExp(
     r'^((?:///[^\n]*\n)*)class\s+(_[A-Za-z][A-Za-z0-9]*)\s+extends\s+(StatelessWidget|StatefulWidget)\b',
@@ -739,9 +740,9 @@ class SharedComponents {
     }
     final joined = bodyParts.join('\n');
     final codeOnly = stripDartStringsAndComments(joined);
-    final usesAsync = RegExp(r'(?<![.\w])Timer\s*\(').hasMatch(codeOnly);
-    final usesMath = codeOnly.contains('math.min<double>(') || codeOnly.contains('math.max<double>(');
-    final usesUi = RegExp(r'(?<![.\w])ImageFilter\.').hasMatch(codeOnly);
+    final usesAsync = RegExp(r'(?<![.\w])Timer\b').hasMatch(codeOnly);
+    final usesMath = RegExp(r'(?<![.\w])math\.').hasMatch(codeOnly);
+    final usesUi = RegExp(r'(?<![.\w])ImageFilter\b').hasMatch(codeOnly);
     final cssBoxImports = cssBoxImportsFor(codeOnly);
     final foundationSymbols = <String>[
       if (RegExp(r'(?<![.\w])TargetPlatform\.').hasMatch(codeOnly)) 'TargetPlatform',
@@ -757,7 +758,7 @@ class SharedComponents {
     importsMaterial = materialSymbols.isNotEmpty;
     importsCssBox = cssBoxImports.isNotEmpty;
     final usesServices = RegExp(r'(?<![.\w])LogicalKeyboardKey\.').hasMatch(codeOnly);
-    final usesSvg = RegExp(r'(?<![.\w])SvgPicture\.').hasMatch(codeOnly);
+    final usesSvg = RegExp(r'(?<![.\w])(?:SvgPicture\.|SvgTheme\s*\()').hasMatch(codeOnly);
     final usesNav = routeScopeGoRx.hasMatch(codeOnly);
     final hasFormWidgets = htmlFormControlCallRx.hasMatch(codeOnly);
     final directReq = htmlRequestRuntimeRx.hasMatch(codeOnly);

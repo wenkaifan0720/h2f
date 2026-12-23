@@ -10,9 +10,58 @@ class _DataDecl {
   final List<X> items;
 
   String render() {
-    final rendered = [for (final item in items) item.render(true)];
+    final allConst = items.every(_isConstDataExpr);
+    final rendered = [for (final item in items) item.render(allConst)];
+    final allSafe = allConst && rendered.every(_isConstSafeRenderedCode);
+    if (!allSafe) {
+      final nonConst = [for (final item in items) item.render(false)];
+      return 'final $name = <$elementType>[${nonConst.join(', ')},];';
+    }
     return 'const $name = <$elementType>[${rendered.join(', ')},];';
   }
+}
+
+final _nonConstDataCodeRx = RegExp(
+  r'(?<![.\w])(?:context\b|MediaQuery\b|colors\.|MemoryImage\b|base64Decode\b|pictures\s*\(|_image\d+\b|styles\.[A-Za-z_]\w*\s*\(|styles\.img\d*\b)',
+);
+
+bool _isConstSafeRenderedCode(String code) => !_nonConstDataCodeRx.hasMatch(stripDartStringsAndComments(code));
+
+bool _isConstDataExpr(X x) {
+  if (!x.k) return false;
+  bool safe(X n) => switch (n) {
+    Lit l =>
+      l.k &&
+          (l.stringValue != null ||
+              (!l.code.contains('context') &&
+                  !l.code.contains('MediaQuery') &&
+                  !l.code.contains('colors.') &&
+                  !l.code.contains('MemoryImage') &&
+                  !l.code.contains('base64Decode') &&
+                  !l.code.contains('pictures(') &&
+                  !RegExp(r'\b_image\d+\b').hasMatch(l.code) &&
+                  !RegExp(r'\bstyles\.[A-Za-z_]\w*\s*\(').hasMatch(l.code))),
+    Tok t =>
+      t.value.k &&
+          !(t.screenVars != null && t.cssVar != null && t.screenVars!.themedColors.containsKey(t.cssVar)) &&
+          safe(t.value),
+    Call c =>
+      c.ctorConst &&
+          c.name != 'MemoryImage' &&
+          c.name != paletteColorCall &&
+          c.name != darkScheme &&
+          c.name != 'context.state' &&
+          c.name != 'context.stateOf' &&
+          !c.name.startsWith('styles.') &&
+          c.pos.every(safe) &&
+          c.named.values.every(safe),
+    ListX l => l.items.every(safe),
+    RecordX r => r.fields.every((f) => safe(f.$2)),
+    Named nm => safe(nm.inner),
+    Ref r => r.call != null ? safe(r.call!) : safe(r.body),
+    Param _ || Tap _ || Pick _ || Cond _ || ForX _ || Fn _ || Then _ => false,
+  };
+  return safe(x);
 }
 
 /// Outer single-child wrapper chain around an extracted `_Def` call
@@ -675,23 +724,7 @@ extension _RepeatLoops on Emitter {
   }
 
   /// Whether [x] can safely live inside a top-level `const` list declaration.
-  bool _isHoistableConst(X x) {
-    if (!x.k) return false;
-    bool safe(X n) => switch (n) {
-      Lit l =>
-        !l.code.contains('context') &&
-            !l.code.contains('MediaQuery') &&
-            !RegExp(r'\b_image\d+\b').hasMatch(l.code),
-      Tok t => t.value.k && safe(t.value),
-      Call c => c.ctorConst && c.pos.every(safe) && c.named.values.every(safe),
-      ListX l => l.items.every(safe),
-      RecordX r => r.fields.every((f) => safe(f.$2)),
-      Named nm => safe(nm.inner),
-      Ref r => r.call != null ? safe(r.call!) : safe(r.body),
-      Param _ || Tap _ || Pick _ || Cond _ || ForX _ || Fn _ || Then _ => false,
-    };
-    return safe(x);
-  }
+  bool _isHoistableConst(X x) => _isConstDataExpr(x);
 
   /// Whether [x] contains any `Tap`, `Key`, `StateOwner`, or live pure-state
   /// listener/callback that makes identical repetition unsafe.

@@ -2736,11 +2736,14 @@ extension _PureStates on Emitter {
     //    loop-owned states) and notifier fallback for canonicalized `localToggle` /
     //    `localGroup` `StateOwner`s.
     final usedFieldNames = DartNames({
+      ...Emitter._reservedParams,
       'dispose',
       'flag',
       'of',
       'controller',
       'child',
+      '_flags',
+      '_initialTrueFlags',
       for (final b in loopBinders) ...[b, if (b.startsWith('_')) b.substring(1)],
     });
     final localLoopVarNames = DartNames({
@@ -4262,7 +4265,7 @@ extension _PureStates on Emitter {
         final prev = X.subst;
         X.subst = {
           for (final e in defSubst.entries)
-            e.key: (defIsStateful && e.value is Param) ? Param('widget.${(e.value as Param).name}') : e.value,
+            e.key: defIsStateful ? _prefixWidgetParams(e.value, const {}) : e.value,
         };
         try {
           return f.render(false);
@@ -6162,6 +6165,15 @@ extension _PureStates on Emitter {
       }
     }
 
+    final cancelRefsText = [..._pureStateDecls, ..._screenStateDisposes].join('\n');
+    final emitSetHoverCancel = cancelRefsText.contains('$setHoverClass.cancel(');
+    final emitSetPressCancel = cancelRefsText.contains('$setPressClass.cancel(');
+    final emitSetFocusCancel = cancelRefsText.contains('$setFocusClass.cancel(');
+    final emitLocalHoverCancel =
+        (emittedLocalNotifier && emittedLocalHoverNotifier) || cancelRefsText.contains('$localHoverClass.cancel(');
+    final emitLocalPressCancel =
+        (emittedLocalNotifier && emittedLocalPressNotifier) || cancelRefsText.contains('$localPressClass.cancel(');
+
     if (emittedSetHover) {
       _pureStateDecls.add(
         [
@@ -6180,18 +6192,20 @@ extension _PureStates on Emitter {
           '  static final _pending = Expando<Set<void Function(PointerEvent)>>();',
           '  static final _disposed = Expando<bool>();',
           '',
-          '  static void cancel(ValueNotifier<Object?> notifier) {',
-          '    _disposed[notifier] = true;',
-          '    final routes = _pending[notifier];',
-          '    if (routes != null) {',
-          '      for (final r in routes.toList()) {',
-          '        WidgetsBinding.instance.pointerRouter.removeGlobalRoute(r);',
-          '      }',
-          '      routes.clear();',
-          '    }',
-          '    _active[notifier]?.clear();',
-          '  }',
-          '',
+          if (emitSetHoverCancel) ...[
+            '  static void cancel(ValueNotifier<Object?> notifier) {',
+            '    _disposed[notifier] = true;',
+            '    final routes = _pending[notifier];',
+            '    if (routes != null) {',
+            '      for (final r in routes.toList()) {',
+            '        WidgetsBinding.instance.pointerRouter.removeGlobalRoute(r);',
+            '      }',
+            '      routes.clear();',
+            '    }',
+            '    _active[notifier]?.clear();',
+            '  }',
+            '',
+          ],
           '  @override',
           '  State<$setHoverClass<T>> createState() => ${setHoverClass}State<T>();',
           '}',
@@ -6307,18 +6321,20 @@ extension _PureStates on Emitter {
           '  static final _pending = Expando<Set<void Function(PointerEvent)>>();',
           '  static final _disposed = Expando<bool>();',
           '',
-          '  static void cancel(ValueNotifier<Object?> notifier) {',
-          '    _disposed[notifier] = true;',
-          '    final routes = _pending[notifier];',
-          '    if (routes != null) {',
-          '      for (final r in routes.toList()) {',
-          '        WidgetsBinding.instance.pointerRouter.removeGlobalRoute(r);',
-          '      }',
-          '      routes.clear();',
-          '    }',
-          '    _active[notifier]?.clear();',
-          '  }',
-          '',
+          if (emitSetPressCancel) ...[
+            '  static void cancel(ValueNotifier<Object?> notifier) {',
+            '    _disposed[notifier] = true;',
+            '    final routes = _pending[notifier];',
+            '    if (routes != null) {',
+            '      for (final r in routes.toList()) {',
+            '        WidgetsBinding.instance.pointerRouter.removeGlobalRoute(r);',
+            '      }',
+            '      routes.clear();',
+            '    }',
+            '    _active[notifier]?.clear();',
+            '  }',
+            '',
+          ],
           '  @override',
           '  State<$setPressClass<T>> createState() => ${setPressClass}State<T>();',
           '}',
@@ -6448,12 +6464,14 @@ extension _PureStates on Emitter {
           '  static final _mounted = Expando<Map<Object?, Set<bool Function(int)>>>();',
           '  static final _disposed = Expando<bool>();',
           '',
-          '  static void cancel(ValueNotifier<Object?> notifier) {',
-          '    _disposed[notifier] = true;',
-          '    _active[notifier]?.clear();',
-          '    _mounted[notifier]?.clear();',
-          '  }',
-          '',
+          if (emitSetFocusCancel) ...[
+            '  static void cancel(ValueNotifier<Object?> notifier) {',
+            '    _disposed[notifier] = true;',
+            '    _active[notifier]?.clear();',
+            '    _mounted[notifier]?.clear();',
+            '  }',
+            '',
+          ],
           '  @override',
           '  State<$setFocusClass<T>> createState() => ${setFocusClass}State<T>();',
           '}',
@@ -6761,18 +6779,20 @@ extension _PureStates on Emitter {
           '  static final _pending = Expando<Set<void Function(PointerEvent)>>();',
           '  static final _disposed = Expando<bool>();',
           '',
-          '  static void cancel(ValueNotifier<Object?> notifier) {',
-          '    _disposed[notifier] = true;',
-          '    final routes = _pending[notifier];',
-          '    if (routes != null) {',
-          '      for (final r in routes.toList()) {',
-          '        WidgetsBinding.instance.pointerRouter.removeGlobalRoute(r);',
-          '      }',
-          '      routes.clear();',
-          '    }',
-          '    _active[notifier]?.clear();',
-          '  }',
-          '',
+          if (emitLocalHoverCancel) ...[
+            '  static void cancel(ValueNotifier<Object?> notifier) {',
+            '    _disposed[notifier] = true;',
+            '    final routes = _pending[notifier];',
+            '    if (routes != null) {',
+            '      for (final r in routes.toList()) {',
+            '        WidgetsBinding.instance.pointerRouter.removeGlobalRoute(r);',
+            '      }',
+            '      routes.clear();',
+            '    }',
+            '    _active[notifier]?.clear();',
+            '  }',
+            '',
+          ],
           '  @override',
           '  State<$localHoverClass> createState() => ${localHoverClass}State();',
           '}',
@@ -6964,18 +6984,20 @@ extension _PureStates on Emitter {
             '  static final _pending = Expando<Set<void Function(PointerEvent)>>();',
             '  static final _disposed = Expando<bool>();',
             '',
-            '  static void cancel(ValueNotifier<Object?> notifier) {',
-            '    _disposed[notifier] = true;',
-            '    final routes = _pending[notifier];',
-            '    if (routes != null) {',
-            '      for (final r in routes.toList()) {',
-            '        WidgetsBinding.instance.pointerRouter.removeGlobalRoute(r);',
-            '      }',
-            '      routes.clear();',
-            '    }',
-            '    _active[notifier]?.clear();',
-            '  }',
-            '',
+            if (emitLocalPressCancel) ...[
+              '  static void cancel(ValueNotifier<Object?> notifier) {',
+              '    _disposed[notifier] = true;',
+              '    final routes = _pending[notifier];',
+              '    if (routes != null) {',
+              '      for (final r in routes.toList()) {',
+              '        WidgetsBinding.instance.pointerRouter.removeGlobalRoute(r);',
+              '      }',
+              '      routes.clear();',
+              '    }',
+              '    _active[notifier]?.clear();',
+              '  }',
+              '',
+            ],
             '  @override',
             '  State<$localPressClass> createState() => ${localPressClass}State();',
             '}',
@@ -8404,7 +8426,8 @@ extension _PureStates on Emitter {
       tweenDecls.add('  late final ${tr.field} = $initCode;');
     }
 
-    final isInfinite = spec.iterations < 0;
+    final isInfinite = spec.iterations < 0 || spec.iterations.isInfinite;
+    final finiteIterations = spec.iterations.isFinite ? spec.iterations.ceil() : 1;
     final isReverse = spec.direction == 'reverse' || spec.direction == 'alternate-reverse';
     final isAlternate = spec.direction == 'alternate' || spec.direction == 'alternate-reverse';
     final hasDelay = spec.delay > 0;
@@ -8431,19 +8454,20 @@ extension _PureStates on Emitter {
 
     final defaultMs = spec.ms <= 0 ? 1 : spec.ms;
     final defaultDelay = spec.delay <= 0 ? 'Duration.zero' : 'const Duration(milliseconds: ${spec.delay})';
+    final hasOwnChild = !def.usesBuilder && def.hasChild;
     final ctorParams = <String>[
       if (def.hasDurationParam) 'this.duration = const Duration(milliseconds: $defaultMs)',
       if (def.hasDelayParam) 'this.delay = $defaultDelay',
       if (def.hasDynamicPause) 'this.paused = ${spec.pausedAtRest}',
       if (def.usesBuilder) 'required this.builder',
-      if (!def.usesBuilder && def.hasChild) 'required this.child',
+      if (hasOwnChild) 'required this.child',
     ];
     final fields = <String>[
       if (def.hasDurationParam) '  final Duration duration;',
       if (def.hasDelayParam) '  final Duration delay;',
       if (def.hasDynamicPause) '  final bool paused;',
       if (def.usesBuilder) '  final $builderFieldType builder;',
-      if (!def.usesBuilder && def.hasChild) '  final Widget child;',
+      if (hasOwnChild) '  final Widget child;',
     ];
 
     final resolvedBody = def.usesBuilder ? def.builderBody : resolveKfColors(def.builderBody);
@@ -8451,8 +8475,9 @@ extension _PureStates on Emitter {
         ? 'builder(${evalArgs.join(', ')})'
         : renderVal(resolvedBody).replaceAll(RegExp(r'\b_controller\b'), 'anim');
     final codeForDeps = def.usesBuilder ? '${tweenDecls.join('\n')}\n$rawBuilderCode' : rawBuilderCode;
-    final needsSize = RegExp(r'\bsize\.').hasMatch(codeForDeps);
-    final needsColors = screenVars.usedThemed.isNotEmpty && RegExp(r'\bcolors\.').hasMatch(codeForDeps);
+    final strippedDeps = stripDartStringsAndComments(codeForDeps);
+    final needsSize = RegExp(r'\bsize\.').hasMatch(strippedDeps);
+    final needsColors = screenVars.usedThemed.isNotEmpty && RegExp(r'\bcolors\.').hasMatch(strippedDeps);
     final colorsExpr = sheet != null ? 'styles.${screenVars.colorsClass}.of(context)' : '${screenVars.colorsClass}.of(context)';
 
     final staticTweens = <String>[];
@@ -8460,7 +8485,7 @@ extension _PureStates on Emitter {
     var builderCode = rawBuilderCode;
     for (final d in tweenDecls) {
       final rhs = d.replaceFirst(RegExp(r'^\s*late final '), '');
-      if (RegExp(r'\b(context|colors|size)\b').hasMatch(rhs)) {
+      if (RegExp(r'\b(context|colors|size)\b').hasMatch(stripDartStringsAndComments(rhs))) {
         final m = RegExp(r'^(_[A-Za-z0-9_]+)\s*=').firstMatch(rhs);
         if (m != null) {
           final oldName = m[1]!;
@@ -8478,12 +8503,12 @@ extension _PureStates on Emitter {
     final driverArgs = <String>[
       def.hasDurationParam ? '      duration: duration,' : '      duration: const Duration(milliseconds: $defaultMs),',
       if (def.hasDelayParam) '      delay: delay,' else if (hasDelay) '      delay: const Duration(milliseconds: ${spec.delay}),',
-      if (!isInfinite) '      iterations: ${spec.iterations.ceil()},',
+      if (!isInfinite) '      iterations: $finiteIterations,',
       if (isReverse) '      reverse: true,',
       if (isAlternate) '      alternate: true,',
       if (def.hasDynamicPause) '      paused: paused,' else if (spec.pausedAtRest) '      paused: true,',
       if (restVal != '0.0') '      restValue: $restVal,',
-      if (def.hasChild) '      child: child,',
+      if (hasOwnChild) '      child: child,',
       '      builder: (context, anim, child) => $builderCode,',
     ];
 

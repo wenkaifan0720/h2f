@@ -6,8 +6,13 @@ extension _ScrollAndSticky on Emitter {
     final constColors = <String, ({String field, int argb})>{};
     final constLengths = <String, ({String field, double px})>{};
     final themedColors = <String, ({String field, int light, int dark})>{};
-    final constNames = DartNames({'light', 'dark', 'of'});
-    final themedNames = DartNames({'light', 'dark', 'of'});
+    const reservedVarNames = {
+      ...Emitter._reservedParams,
+      'light',
+      'dark',
+    };
+    final constNames = DartNames(reservedVarNames);
+    final themedNames = DartNames(reservedVarNames);
 
     for (final MapEntry(:key, :value) in page.tokens.entries) {
       final rawId = _Text._identifier(key);
