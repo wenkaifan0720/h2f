@@ -17,6 +17,13 @@ extension _PostStateOpt on Emitter {
     final trackedExitRx = RegExp(
       r'^\(event\)\s*\{\s*if\s*\((_(?:hoverDevices|pressPointers)(?:[A-Z][a-z]*|\d+)?)\.remove\(event\.(?:device|pointer)\)\s*&&\s*\1\.isEmpty\s*&&\s*mounted\)\s*\{\s*setState\(\(\)\s*=>\s*(_(?:hovered|pressed)(?:[A-Z][a-z]*|\d+)?)\s*=\s*false\);\s*\}\s*\}$',
     );
+    final onChangedSetterRx = RegExp(
+      r'^\(([A-Za-z_]\w*)\)\s*(?:=>|\{)\s*(?:if\s*\(mounted\)\s*\{?\s*)?setState\(\(\)\s*(?:=>\s*(_(?:hovered|pressed)(?:[A-Z][a-z]*|\d+)?)\s*=\s*\1|\{\s*(_(?:hovered|pressed)(?:[A-Z][a-z]*|\d+)?)\s*=\s*\1;\s*\})\)\s*;?\s*\}?\s*\}?$',
+    );
+    final localHoverNameRx = RegExp(r'^_LocalHoverRegion\d*$');
+    final localPressNameRx = RegExp(r'^_LocalPressRegion\d*$');
+    bool isHoverRegionName(String name) => name == 'HoverRegion' || localHoverNameRx.hasMatch(name);
+    bool isPressRegionName(String name) => name == 'PressRegion' || localPressNameRx.hasMatch(name);
     final fwSetterRx = RegExp(
       r'^\(hasFocus\)\s*(?:=>\s*setState\(\(\)\s*=>\s*(_focusWithin(?:[A-Z][a-z]*|\d+)?)\s*=\s*hasFocus\)|\{\s*setState\(\(\)\s*=>\s*(_focusWithin(?:[A-Z][a-z]*|\d+)?)\s*=\s*hasFocus;\s*\})$',
     );
@@ -47,6 +54,16 @@ extension _PostStateOpt on Emitter {
         if (isPureDef(d)) d,
     ];
     if (eligible.length < 3) return;
+
+    String? exactOnChangedField(X? fn, Set<String> pool) {
+      if (fn == null || pool.isEmpty) return null;
+      final code = fn.render(false).replaceAll(RegExp(r'\s+'), ' ').trim();
+      if (onChangedSetterRx.firstMatch(code) case final m?) {
+        final field = (m[2] ?? m[3])!;
+        if (pool.contains(field)) return field;
+      }
+      return null;
+    }
 
     String? exactSetterField(X? fn, Set<String> pool, bool expected) {
       if (fn == null) return null;
@@ -103,7 +120,9 @@ extension _PostStateOpt on Emitter {
         case Sel s:
           return mentionsField(s.flag, rx) || mentionsField(s.on, rx) || mentionsField(s.off, rx);
         case Call c:
-          return c.pos.any((e) => mentionsField(e, rx)) || c.named.values.any((e) => mentionsField(e, rx));
+          return rx.hasMatch(c.name) ||
+              c.pos.any((e) => mentionsField(e, rx)) ||
+              c.named.values.any((e) => mentionsField(e, rx));
         case ListX l:
           return l.items.any((e) => mentionsField(e, rx));
         case Named nm:
@@ -172,6 +191,8 @@ extension _PostStateOpt on Emitter {
           return Sel(s.attr, nf, no, noff, renames: s.renames, otherOn: s.otherOn);
         case Call c:
           var diff = false;
+          final newName = ren(c.name);
+          if (newName != c.name) diff = true;
           final pos = [
             for (final p in c.pos)
               () {
@@ -186,7 +207,11 @@ extension _PostStateOpt on Emitter {
             if (!identical(nv, e.value)) diff = true;
             named[e.key] = nv;
           }
-          return diff ? c.rebuild(pos: pos, named: named) : c;
+          if (!diff) return c;
+          if (newName == c.name) return c.rebuild(pos: pos, named: named);
+          return Call(newName, pos: pos, named: named, ctorConst: c.ctorConst, hostCall: c.hostCall)
+            ..why = c.why
+            ..sourceNode = c.sourceNode;
         case ListX l:
           var diff = false;
           final items = [
@@ -302,8 +327,7 @@ extension _PostStateOpt on Emitter {
       var defUsesFocusWithin = false;
       var defUsesFocusState = false;
 
-      Call buildInteract({required X? cursor, String? hField, String? pField, required X inner}) {
-        defUsesInteract = true;
+      X buildInteract({required X? cursor, String? hField, String? pField, required X inner}) {
         var curCursor = cursor;
         var curInner = inner;
         while (curInner is Call &&
@@ -327,6 +351,16 @@ extension _PostStateOpt on Emitter {
         final pParam = pField == null ? '_' : pField.substring(1);
         final hUsed = hField != null && mentionsField(renamed, RegExp('\\b${RegExp.escape(hParam)}\\b'));
         final pUsed = pField != null && mentionsField(renamed, RegExp('\\b${RegExp.escape(pParam)}\\b'));
+        if (!hUsed && !pUsed) {
+          return curCursor == null
+              ? renamed
+              : Call(
+                  'MouseRegion',
+                  named: {'cursor': curCursor, 'opaque': const Lit('false'), 'child': renamed},
+                  ctorConst: false,
+                );
+        }
+        defUsesInteract = true;
         return Call(
           '_Interact',
           named: {
@@ -395,65 +429,76 @@ extension _PostStateOpt on Emitter {
               }
             }
           }
-          if (x.name == 'MouseRegion' && x.named['onHover'] == null) {
-            final hf = exactSetterField(x.named['onEnter'], hoverFields, true);
-            if (hf != null && exactSetterField(x.named['onExit'], hoverFields, false) == hf) {
-              var inner = x.named['child'];
-              if (inner != null) {
-                var peeled = inner;
-                while (peeled is Ref && peeled.call == null) {
-                  peeled = peeled.body;
-                }
-                String? pf;
-                if (peeled is Call && peeled.name == 'Listener' && peeled.named['key'] == null) {
-                  final cand = exactSetterField(peeled.named['onPointerDown'], pressFields, true);
-                  if (cand != null &&
-                      exactSetterField(peeled.named['onPointerUp'], pressFields, false) == cand &&
-                      (peeled.named['onPointerCancel'] == null ||
-                          exactSetterField(peeled.named['onPointerCancel'], pressFields, false) == cand) &&
-                      peeled.named['child'] != null) {
-                    pf = cand;
-                    inner = peeled.named['child']!;
-                  }
-                }
-                matchedFields.add(hf);
-                if (pf != null) matchedFields.add(pf);
-                final cursor = x.named['cursor'] == null ? null : rewrite(x.named['cursor']!);
-                return buildInteract(cursor: cursor, hField: hf, pField: pf, inner: rewrite(inner));
+          String? matchHoverRegion(Call c) {
+            if (c.named['key'] != null) return null;
+            if (c.name == 'MouseRegion' && c.named['onHover'] == null) {
+              final hf = exactSetterField(c.named['onEnter'], hoverFields, true);
+              if (hf != null && exactSetterField(c.named['onExit'], hoverFields, false) == hf) return hf;
+              return null;
+            }
+            if (isHoverRegionName(c.name) && c.named['notifier'] == null) {
+              return exactOnChangedField(c.named['onChanged'], hoverFields);
+            }
+            return null;
+          }
+
+          String? matchPressRegion(Call c) {
+            if (c.named['key'] != null) return null;
+            if (c.name == 'Listener') {
+              final pf = exactSetterField(c.named['onPointerDown'], pressFields, true);
+              if (pf != null &&
+                  exactSetterField(c.named['onPointerUp'], pressFields, false) == pf &&
+                  (c.named['onPointerCancel'] == null ||
+                      exactSetterField(c.named['onPointerCancel'], pressFields, false) == pf)) {
+                return pf;
               }
+              return null;
+            }
+            if (isPressRegionName(c.name) && c.named['notifier'] == null) {
+              return exactOnChangedField(c.named['onChanged'], pressFields);
+            }
+            return null;
+          }
+
+          if (matchHoverRegion(x) case final hf?) {
+            var inner = x.named['child'];
+            if (inner != null) {
+              var peeled = inner;
+              while (peeled is Ref && peeled.call == null) {
+                peeled = peeled.body;
+              }
+              String? pf;
+              if (peeled is Call && peeled.named['child'] != null) {
+                if (matchPressRegion(peeled) case final cand?) {
+                  pf = cand;
+                  inner = peeled.named['child']!;
+                }
+              }
+              matchedFields.add(hf);
+              if (pf != null) matchedFields.add(pf);
+              final cursor = x.named['cursor'] == null ? null : rewrite(x.named['cursor']!);
+              return buildInteract(cursor: cursor, hField: hf, pField: pf, inner: rewrite(inner));
             }
           }
-          if (x.name == 'Listener') {
-            final pf = exactSetterField(x.named['onPointerDown'], pressFields, true);
-            if (pf != null &&
-                exactSetterField(x.named['onPointerUp'], pressFields, false) == pf &&
-                (x.named['onPointerCancel'] == null ||
-                    exactSetterField(x.named['onPointerCancel'], pressFields, false) == pf)) {
-              var inner = x.named['child'];
-              if (inner != null) {
-                var peeled = inner;
-                while (peeled is Ref && peeled.call == null) {
-                  peeled = peeled.body;
-                }
-                String? hf;
-                X? cursor;
-                if (peeled is Call &&
-                    peeled.name == 'MouseRegion' &&
-                    peeled.named['key'] == null &&
-                    peeled.named['onHover'] == null) {
-                  final cand = exactSetterField(peeled.named['onEnter'], hoverFields, true);
-                  if (cand != null &&
-                      exactSetterField(peeled.named['onExit'], hoverFields, false) == cand &&
-                      peeled.named['child'] != null) {
-                    hf = cand;
-                    cursor = peeled.named['cursor'] == null ? null : rewrite(peeled.named['cursor']!);
-                    inner = peeled.named['child']!;
-                  }
-                }
-                matchedFields.add(pf);
-                if (hf != null) matchedFields.add(hf);
-                return buildInteract(cursor: cursor, hField: hf, pField: pf, inner: rewrite(inner));
+          if (matchPressRegion(x) case final pf?) {
+            var inner = x.named['child'];
+            if (inner != null) {
+              var peeled = inner;
+              while (peeled is Ref && peeled.call == null) {
+                peeled = peeled.body;
               }
+              String? hf;
+              X? cursor;
+              if (peeled is Call && peeled.named['child'] != null) {
+                if (matchHoverRegion(peeled) case final cand?) {
+                  hf = cand;
+                  cursor = peeled.named['cursor'] == null ? null : rewrite(peeled.named['cursor']!);
+                  inner = peeled.named['child']!;
+                }
+              }
+              matchedFields.add(pf);
+              if (hf != null) matchedFields.add(hf);
+              return buildInteract(cursor: cursor, hField: hf, pField: pf, inner: rewrite(inner));
             }
           }
         }
@@ -537,16 +582,52 @@ extension _PostStateOpt on Emitter {
     final interactCount = staged.where((e) => e.$3).length;
     final fwCount = staged.where((e) => e.$4).length;
     final fsCount = staged.where((e) => e.$5).length;
+    var collapsedAny = false;
     for (final (d, next, uI, uF, uS) in staged) {
       if (uI && interactCount < 3) continue;
-      if (uF && fwCount < 2) continue;
-      if (uS && fsCount < 2) continue;
+      if (uF && fwCount < 3) continue;
+      if (uS && fsCount < 3) continue;
       d.body = next;
       d.localStates.clear();
       d.localDisclosures.clear();
       if (uI) _usesInteractHelper = true;
       if (uF) _usesFocusWithinHelper = true;
       if (uS) _usesFocusStateHelper = true;
+      collapsedAny = true;
+    }
+    if (collapsedAny) {
+      // Prune `_LocalHoverRegion` / `_LocalPressRegion` helper declarations if
+      // collapsing hover/press widgets eliminated every remaining call site.
+      bool isHelperUsed(String name, {int skipPureDeclIndex = -1}) {
+        final rx = RegExp('\\b${RegExp.escape(name)}\\b');
+        if (_tree != null && mentionsField(_tree!, rx)) return true;
+        for (final d in _defs) {
+          if (mentionsField(d.body, rx)) return true;
+        }
+        for (final ad in _animWidgetDefs) {
+          if (!ad.usesBuilder && mentionsField(ad.builderBody, rx)) return true;
+        }
+        for (final disp in _screenStateDisposes) {
+          if (rx.hasMatch(disp)) return true;
+        }
+        for (var idx = 0; idx < _pureStateDecls.length; idx++) {
+          if (idx == skipPureDeclIndex) continue;
+          if (rx.hasMatch(_pureStateDecls[idx])) return true;
+        }
+        return false;
+      }
+
+      if (_usesLocalHoverHelper && !isHelperUsed('_LocalHoverRegion')) {
+        _usesLocalHoverHelper = false;
+        _localHoverHelperSource = null;
+      }
+      final helperDeclRx = RegExp(r'^class\s+(_Local(?:Hover|Press)Region\d*)\s+extends\s+StatefulWidget\b');
+      for (var idx = _pureStateDecls.length - 1; idx >= 0; idx--) {
+        final m = helperDeclRx.firstMatch(_pureStateDecls[idx]);
+        if (m != null && !isHelperUsed(m[1]!, skipPureDeclIndex: idx)) {
+          _pureStateDecls.removeAt(idx);
+        }
+      }
     }
   }
 
@@ -863,7 +944,11 @@ extension _PostStateOpt on Emitter {
               if (f.data != null) {
                 walk(f.data!, inLoop: inLoop, scope: scope, known: known, shadowed: shadowed, inClosure: inClosure);
               }
-              final nextShadowed = f.binder.isNotEmpty && f.binder != '_' ? {...shadowed, f.binder} : shadowed;
+              final nextShadowed = {
+                ...shadowed,
+                if (f.binder.isNotEmpty && f.binder != '_') f.binder,
+                if (f.indexBinder != null && f.indexBinder!.isNotEmpty && f.indexBinder != '_') f.indexBinder!,
+              };
               final nextKnown = _filterKnownFlags(known, nextShadowed, inClosure: inClosure);
               walk(f.body, inLoop: true, scope: scope, known: nextKnown, shadowed: nextShadowed, inClosure: inClosure);
             case RecordX r:
@@ -904,9 +989,52 @@ extension _PostStateOpt on Emitter {
         return cur;
       }
 
+      int estAstLines(X root) {
+        final seen = Set<X>.identity();
+        int walkEst(X x) {
+          if (!seen.add(x)) return 1;
+          return switch (x) {
+            Ref r => walkEst(r.call ?? r.body),
+            Sel s => 1 + walkEst(s.on) + walkEst(s.off),
+            Pick p => p.runs.fold<int>(1, (acc, r) => acc + walkEst(r.$2)),
+            Cond c => 1 + walkEst(c.item),
+            ForX f => 2 + (f.data == null ? 0 : walkEst(f.data!)) + walkEst(f.body),
+            Named nm => walkEst(nm.inner),
+            Fn f => 1 + walkEst(f.body),
+            Then t => walkEst(t.target),
+            ListX l => l.items.fold<int>(0, (acc, i) => acc + walkEst(i)),
+            RecordX r => r.fields.fold<int>(1, (acc, f) => acc + walkEst(f.$2)),
+            Call c when isValueCall(c.name) =>
+              c.named.length <= 2 && c.pos.length <= 4 ? 1 : 1 + c.named.length,
+            Call c =>
+              1 +
+                  c.pos.fold<int>(0, (acc, p) => acc + walkEst(p)) +
+                  c.named.entries.fold<int>(
+                    0,
+                    (acc, e) => acc + (e.key == 'child' || e.key == 'children' || e.key == 'builder' ? walkEst(e.value) : 1),
+                  ),
+            _ => 0,
+          };
+        }
+
+        return walkEst(root);
+      }
+
+      bool hasExplicitComponentBoundary(_Def d) => d.sources.any(
+        (s) =>
+            (s.component?.name != null && s.component!.name!.trim().isNotEmpty) ||
+            (s.attrs['data-h2f-component'] != null && s.attrs['data-h2f-component']!.trim().isNotEmpty),
+      );
+
       final toInline = <String, _Def>{};
       for (final d in _defs) {
-        if (d.isStateful || d.owners.isNotEmpty || d.silent.isNotEmpty) continue;
+        if (d.isStateful || d.owners.isNotEmpty) continue;
+        final isTinyParameterless =
+            d.params.isEmpty &&
+            d.subst.isEmpty &&
+            !hasExplicitComponentBoundary(d) &&
+            estAstLines(d.body) <= 25;
+        if (d.silent.isNotEmpty && !isTinyParameterless) continue;
         if (options.sourceShapeOnly && d.recordFields.isNotEmpty && d.sources.any(_hasSourceName)) continue;
         if (d.params.any((p) => p.$2 == 'bool')) continue;
         if (useCount[d.name] != 1) continue;
@@ -919,6 +1047,8 @@ extension _PostStateOpt on Emitter {
           }
         }
         final owner = singleCallOwner[d.name];
+        final ownerRoot = owner == null ? _tree! : owner.body;
+        if (isTinyParameterless && _buildDepth(ownerRoot) + _buildDepth(d.body) > 56) continue;
         final ownerSubst = owner?.subst ?? const <X, X>{};
         final ownerSilent = owner?.silent ?? const <X>{};
         final ownerOwners = owner?.owners ?? const <String, String>{};
@@ -933,7 +1063,7 @@ extension _PostStateOpt on Emitter {
         final substParamUseCount = <String, int>{};
         final substResolvedByPath = <String, List<X>>{};
         final isRecordForward = d.recordFields.isNotEmpty && owner != null;
-        final maxWidgets = isRecordForward ? 36 : (d.doc == null ? 24 : 18);
+        final maxWidgets = isRecordForward ? 36 : (isTinyParameterless || d.doc == null ? 24 : 18);
         var widgetCalls = 0;
         var ok = true;
         var usesStateScope = false;
@@ -1125,7 +1255,7 @@ extension _PostStateOpt on Emitter {
         Set<String> initShadowed, {
         required bool initInClosure,
       }) {
-        if (target.subst.isEmpty) return target.body;
+        if (target.subst.isEmpty && target.silent.isEmpty) return target.body;
         final ownerSubst = owner?.subst ?? const <X, X>{};
         final ownerSilent = owner?.silent ?? const <X>{};
         final ownerOwners = owner?.owners ?? const <String, String>{};
@@ -1208,7 +1338,9 @@ extension _PostStateOpt on Emitter {
               named: {for (final e in c.named.entries) e.key: sub(e.value, known, shadowed, inClosure: inClosure)},
             ),
             ListX l => l.rebuild([for (final i in l.items) sub(i, known, shadowed, inClosure: inClosure)]),
-            Named nm => Named(nm.name, sub(nm.inner, known, shadowed, inClosure: inClosure)),
+            Named nm => target.silent.contains(nm)
+                ? sub(nm.inner, known, shadowed, inClosure: inClosure)
+                : Named(nm.name, sub(nm.inner, known, shadowed, inClosure: inClosure)),
             Fn f => () {
               final nextShadowed = {...shadowed, ..._fnParamIdentifiers(f.params)};
               final nextKnown = _filterKnownFlags(known, nextShadowed, inClosure: true);
@@ -1219,7 +1351,11 @@ extension _PostStateOpt on Emitter {
             Cond c => c.withItem(sub(c.item, known, shadowed, inClosure: inClosure)),
             ForX f => () {
               final nd = f.data == null ? null : sub(f.data!, known, shadowed, inClosure: inClosure);
-              final nextShadowed = f.binder.isNotEmpty && f.binder != '_' ? {...shadowed, f.binder} : shadowed;
+              final nextShadowed = {
+                ...shadowed,
+                if (f.binder.isNotEmpty && f.binder != '_') f.binder,
+                if (f.indexBinder != null && f.indexBinder!.isNotEmpty && f.indexBinder != '_') f.indexBinder!,
+              };
               final nextKnown = _filterKnownFlags(known, nextShadowed, inClosure: inClosure);
               return f.withParts(nd, sub(f.body, nextKnown, nextShadowed, inClosure: inClosure));
             }(),
@@ -1327,7 +1463,11 @@ extension _PostStateOpt on Emitter {
           Cond c => c.withItem(replace(c.item, owner, known, shadowed, inClosure: inClosure)),
           ForX f => () {
             final nd = f.data == null ? null : replace(f.data!, owner, known, shadowed, inClosure: inClosure);
-            final nextShadowed = f.binder.isNotEmpty && f.binder != '_' ? {...shadowed, f.binder} : shadowed;
+            final nextShadowed = {
+              ...shadowed,
+              if (f.binder.isNotEmpty && f.binder != '_') f.binder,
+              if (f.indexBinder != null && f.indexBinder!.isNotEmpty && f.indexBinder != '_') f.indexBinder!,
+            };
             final nextKnown = _filterKnownFlags(known, nextShadowed, inClosure: inClosure);
             return f.withParts(nd, replace(f.body, owner, nextKnown, nextShadowed, inClosure: inClosure));
           }(),
@@ -1987,13 +2127,23 @@ extension _PostStateOpt on Emitter {
     }
   }
 
-  /// Unifies 0-param post-state `_Def` widgets whose lowered bodies became
-  /// structurally identical after pure-states lowering and `!=` -> `==` /
-  /// `<details open>` normalization (e.g. initially-checked radio cards or
-  /// initially-open `<details>` panels).
+  /// Unifies equivalence groups (`>= 2`) of 0-param post-state `_Def` widgets
+  /// whose lowered bodies became structurally compatible after pure-states
+  /// lowering, hover/press collapse, and degenerate-`Sel` pruning — including
+  /// defs with identical `localStates` structure — parameterizing differences
+  /// in `String`, `int` slot, `ValueNotifier<bool>`, `Color`, `TextStyle`,
+  /// `Decoration`, `EdgeInsets`, `double`, `VoidCallback`, and `Widget` slots
+  /// (`<= 6` params), strictly gated by exact symbolic expansion verification.
   void _unifyPostStateDefs() {
+    // Re-run peephole cleanup right after `_pruneDegenerateSelsAndDeadLocalStates`
+    // so newly exposed no-op wrappers (`Opacity(1)`, `Padding(zero)`, etc.)
+    // are stripped before unifying defs.
+    if (!options.keys && !options.referenceOnly) {
+      _fuseContainersFinal();
+    }
     if (_defs.length < 2 || _tree == null) return;
     final scopePfx = _screenScopeClass == null ? null : '${_screenScopeClass!}.of(context).';
+    final defNameSet = {for (final d in _defs) d.name};
 
     X unwrap(X x) {
       var cur = x;
@@ -2003,8 +2153,8 @@ extension _PostStateOpt on Emitter {
       return cur;
     }
 
-    // Track defs called in root `_tree`, inside `ForX.data`, inside a `Fn`
-    // shadowing `context`, or with non-empty call args (unsafe to rewrite).
+    // Track defs called in root `_tree`, inside `ForX.data` / `_dataDecls`,
+    // inside a `Fn` shadowing `context`, or with non-empty call args.
     final unsafeScopeCall = <String>{};
     final hasNonEmptyCallArgs = <String>{};
     void scanCalls(X x, Set<X> seen, {required bool canReadScope}) {
@@ -2057,12 +2207,1099 @@ extension _PostStateOpt on Emitter {
     for (final d in _defs) {
       scanCalls(d.body, Set<X>.identity(), canReadScope: true);
     }
+    for (final ad in _animWidgetDefs) {
+      if (!ad.usesBuilder) scanCalls(ad.builderBody, Set<X>.identity(), canReadScope: true);
+    }
+    for (final dd in _dataDecls) {
+      for (final item in dd.items) {
+        scanCalls(item, Set<X>.identity(), canReadScope: false);
+      }
+    }
 
+    String localStateSig(_Def d) {
+      final b = StringBuffer();
+      for (final s in d.localStates) {
+        b
+          ..write('S(')
+          ..write(s.suffix)
+          ..write(':')
+          ..write(s.hover ? 1 : 0)
+          ..write(s.press ? 1 : 0)
+          ..write(s.focus ? 1 : 0)
+          ..write(s.focusVisible ? 1 : 0)
+          ..write(s.focusWithin ? 1 : 0)
+          ..write(':')
+          ..write(s.toggleAtom ?? '')
+          ..write(':')
+          ..write(s.toggleAltAtom ?? '')
+          ..write(')');
+      }
+      for (final dis in d.localDisclosures) {
+        b
+          ..write('D(')
+          ..write(dis.fieldName)
+          ..write(':')
+          ..write(dis.isLate ? 1 : 0)
+          ..write(')');
+      }
+      return b.toString();
+    }
+
+    Set<String> calledDefNames(X root) {
+      final out = <String>{};
+      final seen = Set<X>.identity();
+      void w(X x) {
+        if (!seen.add(x)) return;
+        switch (x) {
+          case Ref r:
+            w(r.call ?? r.body);
+          case Sel s:
+            w(s.flag);
+            w(s.on);
+            w(s.off);
+          case Call c:
+            if (defNameSet.contains(c.name)) out.add(c.name);
+            c.pos.forEach(w);
+            c.named.values.forEach(w);
+          case ListX l:
+            l.items.forEach(w);
+          case Named nm:
+            w(nm.inner);
+          case Fn f:
+            w(f.body);
+          case Then t:
+            w(t.target);
+          case Pick p:
+            for (final (_, v) in p.runs) {
+              w(v);
+            }
+          case Cond c:
+            w(c.item);
+          case ForX f:
+            if (f.data != null) w(f.data!);
+            w(f.body);
+          case RecordX r:
+            for (final (_, v) in r.fields) {
+              w(v);
+            }
+          default:
+        }
+      }
+
+      w(root);
+      return out;
+    }
+
+    const doubleNamedArgs = {
+      'width',
+      'height',
+      'minWidth',
+      'maxWidth',
+      'minHeight',
+      'maxHeight',
+      'left',
+      'top',
+      'right',
+      'bottom',
+      'spacing',
+      'runSpacing',
+      'opacity',
+      'fontSize',
+      'letterSpacing',
+      'wordSpacing',
+      'radius',
+      'blurRadius',
+      'spreadRadius',
+      'strokeWidth',
+      'thickness',
+      'sigma',
+      'angle',
+      'scale',
+      'scaleX',
+      'scaleY',
+      'widthFactor',
+      'heightFactor',
+      'aspectRatio',
+      'grow',
+      'shrink',
+      'x',
+      'y',
+      'dx',
+      'dy',
+      'horizontal',
+      'vertical',
+      'indent',
+      'endIndent',
+      'elevation',
+    };
+
+    const nonWidgetCallNames = {
+      'TableRow',
+      'TextSpan',
+      'WidgetSpan',
+      'InlineText',
+      'InlineBox',
+      'InlineAtom',
+      'InlineBreak',
+      'InlineFont',
+      'FaceMetrics',
+      'BoxDecoration',
+      'LayeredDecoration',
+      'GradientBand',
+      'InnerShadow',
+      'OuterShadow',
+      'DashedBorder',
+      'DashedBorder.fromBorderSide',
+      'MiteredBorder',
+      'BoxShadow',
+      'Shadow',
+      'Border',
+      'Border.all',
+      'Border.fromBorderSide',
+      'BorderSide',
+      'BorderRadius',
+      'BorderRadius.all',
+      'BorderRadius.circular',
+      'BorderRadius.only',
+      'Radius.circular',
+      'Radius.elliptical',
+      'EdgeInsets.all',
+      'EdgeInsets.symmetric',
+      'EdgeInsets.only',
+      'EdgeInsets.fromLTRB',
+      'EdgeInsetsDirectional.only',
+      'EdgeInsetsDirectional.fromSTEB',
+      'TextStyle',
+      'StrutStyle',
+      'Color',
+      'Color.fromARGB',
+      'Color.fromRGBO',
+      'ColorFilter.matrix',
+      'ColorFilter.mode',
+      'ImageFilter.blur',
+      'ImageFilter.compose',
+      'Offset',
+      'Size',
+      'Alignment',
+      'BoxConstraints',
+      'BoxConstraints.tightFor',
+      'LinearGradient',
+      'RadialGradient',
+      'SweepGradient',
+      'GradientRotation',
+      'GradientAngle',
+      'GradientAngle.toward',
+      'GradientStripe',
+      'GradientStripe.toward',
+      'GradientOval',
+      'LengthStopsGradient',
+      'LengthStopsRadialGradient',
+      'Duration',
+      'Cubic',
+      'FontFeature',
+      'FontVariation',
+      'DecorationImage',
+      'SvgTheme',
+      'Matrix4',
+      'ClipPoint',
+      'PolygonClip',
+      'InsetClip',
+      'RoundInsetClip',
+      'TrackSize',
+      'AutoEdges',
+      'HtmlRequest',
+      'HtmlRequest.link',
+      'HtmlRequest.form',
+      'Key',
+      'ValueKey',
+      'Listenable.merge',
+      'FocusNode',
+      'ValueNotifier',
+      'FixedColumnWidth',
+      'FlexColumnWidth',
+      'FractionColumnWidth',
+      'IntrinsicColumnWidth',
+      'TextDecoration.combine',
+    };
+
+    const widgetChildrenParents = {'Row', 'Column', 'Stack', 'Flex', 'Wrap', 'FlexLine', 'Tracks', 'TableRow'};
+
+    ({String type, bool nullable})? slotSpec(String callName, String argName) {
+      final base = callName.contains('<') ? callName.substring(0, callName.indexOf('<')) : callName;
+      switch ((base, argName)) {
+        case ('ColoredBox', 'color'):
+          return (type: 'Color', nullable: false);
+        case (
+          'BoxDecoration' || 'TextStyle' || 'BorderSide' || 'BoxShadow' || 'Shadow' || 'Container' || 'Icon' || 'Divider' || 'SvgTheme',
+          'color' || 'backgroundColor' || 'decorationColor',
+        ):
+          return (type: 'Color', nullable: true);
+        case ('DefaultTextStyle' || 'HtmlTextInput' || 'HtmlSelectValue', 'style'):
+          return (type: 'TextStyle', nullable: false);
+        case ('Text' || 'Text.rich' || 'TextSpan' || 'DefaultTextStyle.merge' || 'InlineText' || 'InlineBox' || 'InlineFlow' || 'LineBox', 'style'):
+          return (type: 'TextStyle', nullable: true);
+        case ('DecoratedBox' || 'AnimatedDecoratedBox', 'decoration'):
+          return (type: 'Decoration', nullable: false);
+        case ('Container' || 'AnimatedContainer' || 'TableRow' || 'InlineBox', 'decoration' || 'foregroundDecoration'):
+          return (type: 'Decoration', nullable: true);
+        case ('Padding' || 'AnimatedPadding', 'padding'):
+          return (type: 'EdgeInsets', nullable: false);
+        case ('Container' || 'AnimatedContainer', 'padding' || 'margin'):
+          return (type: 'EdgeInsets', nullable: true);
+        case ('FlexCell' || 'TrackCell' || 'Sticky', 'margin'):
+          return (type: 'EdgeInsets', nullable: false);
+        case ('Inset' || 'InnerShadow', 'insets' || 'inset'):
+          return (type: 'EdgeInsets', nullable: base == 'InnerShadow');
+        case ('TapAction', 'onTap'):
+          return (type: 'VoidCallback', nullable: false);
+        case ('GestureDetector' || 'InkWell', 'onTap' || 'onDoubleTap' || 'onLongPress'):
+          return (type: 'VoidCallback', nullable: true);
+        case ('AnimatedContainer' || 'AnimatedDecoratedBox' || 'AnimatedOpacity' || 'AnimatedPadding' || 'AnimatedTranslate' || 'AnimatedRotate', 'onEnd'):
+          return (type: 'VoidCallback', nullable: true);
+        default:
+          if (doubleNamedArgs.contains(argName)) {
+            final nullable = const {
+              'width',
+              'height',
+              'left',
+              'top',
+              'right',
+              'bottom',
+              'fontSize',
+              'letterSpacing',
+              'wordSpacing',
+              'widthFactor',
+              'heightFactor',
+              'indent',
+              'endIndent',
+              'elevation',
+            }.contains(argName);
+            return (type: 'double', nullable: nullable);
+          }
+          return null;
+      }
+    }
+
+    bool isPosDoubleSlot(String callName, int idx) => switch (callName) {
+      'Offset' || 'Size' || 'Radius.elliptical' => idx == 0 || idx == 1,
+      'Radius.circular' || 'EdgeInsets.all' => idx == 0,
+      'EdgeInsets.fromLTRB' || 'EdgeInsetsDirectional.fromSTEB' => idx >= 0 && idx <= 3,
+      _ => false,
+    };
+
+    bool isColorExpr(X x) => switch (x) {
+      Tok t => isColorExpr(t.value),
+      Lit l =>
+        l.code.startsWith('Color(') ||
+            l.code.startsWith('Colors.') ||
+            l.code.startsWith('colors.') ||
+            l.code.startsWith('AppColors.') ||
+            l.code == 'null',
+      Call c when c.name == 'Color' || c.name == 'Color.fromARGB' || c.name == 'Color.fromRGBO' => true,
+      Call c when c.name == darkScheme && c.pos.length == 2 => c.pos.every(isColorExpr),
+      Call c when c.name == paletteColorCall && c.pos.length >= 3 => isColorExpr(c.pos[1]) && isColorExpr(c.pos[2]),
+      Sel s => isColorExpr(s.on) && isColorExpr(s.off),
+      Pick p => p.runs.isNotEmpty && p.runs.every((r) => isColorExpr(r.$2)),
+      _ => false,
+    };
+
+    bool isTextStyleExpr(X x) => switch (x) {
+      Tok t => isTextStyleExpr(t.value),
+      Lit l => l.code == 'null',
+      Call c when c.name == 'TextStyle' => true,
+      Call c when c.name == darkScheme && c.pos.length == 2 => c.pos.every(isTextStyleExpr),
+      Sel s => isTextStyleExpr(s.on) && isTextStyleExpr(s.off),
+      Pick p => p.runs.isNotEmpty && p.runs.every((r) => isTextStyleExpr(r.$2)),
+      _ => false,
+    };
+
+    bool isDecorationExpr(X x) => switch (x) {
+      Tok t => isDecorationExpr(t.value),
+      Lit l => l.code == 'null',
+      Call c
+          when const {'BoxDecoration', 'LayeredDecoration', 'GradientBand', 'InnerShadow', 'OuterShadow'}.contains(
+            c.name,
+          ) =>
+        true,
+      Call c when c.name == darkScheme && c.pos.length == 2 => c.pos.every(isDecorationExpr),
+      Sel s => isDecorationExpr(s.on) && isDecorationExpr(s.off),
+      Pick p => p.runs.isNotEmpty && p.runs.every((r) => isDecorationExpr(r.$2)),
+      _ => false,
+    };
+
+    bool isEdgeInsetsExpr(X x) => switch (x) {
+      Tok t => isEdgeInsetsExpr(t.value),
+      Lit l => l.code == 'EdgeInsets.zero' || l.code == 'null',
+      Call c when c.name.startsWith('EdgeInsets.') => true,
+      Call c when c.name == darkScheme && c.pos.length == 2 => c.pos.every(isEdgeInsetsExpr),
+      Sel s => isEdgeInsetsExpr(s.on) && isEdgeInsetsExpr(s.off),
+      Pick p => p.runs.isNotEmpty && p.runs.every((r) => isEdgeInsetsExpr(r.$2)),
+      _ => false,
+    };
+
+    bool isVoidCallbackExpr(X x) => switch (x) {
+      Lit l => l.code == 'null' || RegExp(r'^\(\s*\)\s*(?:=>|\{)').hasMatch(l.code.trim()),
+      Fn f => f.params.trim().isEmpty,
+      _ => false,
+    };
+
+    bool isWidgetExpr(X x) {
+      final u = unwrap(x);
+      return switch (u) {
+        Named nm => isWidgetExpr(nm.inner),
+        Sel s => isWidgetExpr(s.on) && isWidgetExpr(s.off),
+        Pick p => p.runs.isNotEmpty && p.runs.every((r) => isWidgetExpr(r.$2)),
+        Call c => () {
+          if (c.name.isEmpty ||
+              c.name == darkScheme ||
+              c.name == paletteColorCall ||
+              nonWidgetCallNames.contains(c.name) ||
+              c.name.startsWith('context.') ||
+              c.name.startsWith('styles.') ||
+              c.name.startsWith('math.') ||
+              c.name.startsWith('CssStates.') ||
+              c.name.startsWith('HtmlRequestScope.') ||
+              c.name.startsWith('RouteScope.') ||
+              c.name.startsWith('pictures') ||
+              c.name == _skClassName) {
+            return false;
+          }
+          if (defNameSet.contains(c.name) ||
+              const {'_Interact', '_FocusWithin', '_FocusState', '_LocalHoverRegion', '_LocalPressRegion'}.contains(
+                c.name,
+              )) {
+            return true;
+          }
+          final first = c.name.codeUnitAt(0);
+          return first >= 65 && first <= 90;
+        }(),
+        _ => false,
+      };
+    }
+
+    bool canLiftExpr(X root, Set<String> boundHere, {required bool allowContext}) {
+      var safe = true;
+      final seen = Set<X>.identity();
+      void checkIdentCode(String code) {
+        if (!safe) return;
+        final stripped = stripDartStringsAndComments(code);
+        if (stripped.contains('setState') || stripped.contains('widget.') || stripped.contains(_skClassName)) {
+          safe = false;
+          return;
+        }
+        if (!allowContext &&
+            (RegExp(r'\b(?:context|MediaQuery|colors|styles)\b').hasMatch(stripped) ||
+                stripped.contains(darkScheme) ||
+                stripped.contains(paletteColorCall))) {
+          safe = false;
+          return;
+        }
+        for (final id in dartCodeReferencedIdentifiers(stripped)) {
+          if (boundHere.contains(id)) {
+            safe = false;
+            return;
+          }
+        }
+      }
+
+      void walk(X x) {
+        if (!safe || !seen.add(x)) return;
+        switch (x) {
+          case Tap _ || ForX _:
+            safe = false;
+          case Lit l:
+            if (l.stringValue == null) checkIdentCode(l.code);
+          case Param p:
+            checkIdentCode(p.name);
+          case Tok t:
+            if (!allowContext && t.screenVars != null && t.cssVar != null && t.screenVars!.themedColors.containsKey(t.cssVar)) {
+              safe = false;
+              return;
+            }
+            walk(t.value);
+          case Ref r:
+            walk(r.call ?? r.body);
+          case Sel s:
+            walk(s.flag);
+            walk(s.on);
+            walk(s.off);
+          case Call c:
+            if (!allowContext && (c.name == darkScheme || c.name == paletteColorCall || c.name.startsWith('context.'))) {
+              safe = false;
+              return;
+            }
+            if (c.name == _skClassName || c.name.startsWith('widget.') || c.name == 'setState') {
+              safe = false;
+              return;
+            }
+            checkIdentCode(c.name);
+            c.pos.forEach(walk);
+            c.named.values.forEach(walk);
+          case ListX l:
+            l.items.forEach(walk);
+          case Named nm:
+            walk(nm.inner);
+          case Fn f:
+            final inner = {...boundHere}..removeAll(_fnParamIdentifiers(f.params));
+            if (!canLiftExpr(f.body, inner, allowContext: allowContext)) safe = false;
+          case Then t:
+            walk(t.target);
+            checkIdentCode(t.suffix);
+          case Pick p:
+            if (!allowContext) {
+              safe = false;
+              return;
+            }
+            for (final (_, v) in p.runs) {
+              walk(v);
+            }
+          case Cond c:
+            checkIdentCode(c.test);
+            walk(c.item);
+          case RecordX r:
+            for (final (_, v) in r.fields) {
+              walk(v);
+            }
+        }
+      }
+
+      walk(root);
+      return safe;
+    }
+
+    const maxUnifyParams = 6;
     final removed = <String>{};
     final intSlotRx = RegExp(
       r'^(.+\.value\s*(?:==|=)\s*)(-?\d+)((?:;\s*(?:return null;\s*\}\)\}|\}?))?)$',
       dotAll: true,
     );
+
+    // Symbolically substitutes each parameter back with member `m`'s value to
+    // verify exact AST equivalence (Expansion Oracle) before committing.
+    X reconstructForMember(X root, int m, List<_UnifyParam> params, {required bool isStateful}) {
+      final paramByRef = <String, X>{};
+      final inlineReps = <(RegExp, String)>[];
+      for (final p in params) {
+        final ref = isStateful ? 'widget.${p.name}' : p.name;
+        paramByRef[ref] = p.vals[m];
+        if (p.inlineCode) {
+          inlineReps.add((RegExp('\\b${RegExp.escape(ref)}\\b'), p.vals[m].render(false)));
+        }
+      }
+
+      String replInline(String s) {
+        var out = s;
+        for (final (rx, to) in inlineReps) {
+          out = out.replaceAll(rx, to);
+        }
+        return out;
+      }
+
+      X walk(X x) => switch (x) {
+        Param p when paramByRef.containsKey(p.name) => paramByRef[p.name]!,
+        Param p => inlineReps.isEmpty ? p : Param(replInline(p.name)),
+        Lit l => inlineReps.isEmpty || l.stringValue != null ? l : Lit(replInline(l.code), k: l.k),
+        Ref r => r.call != null ? walk(r.call!) : walk(r.body),
+        Sel s => Sel(s.attr, walk(s.flag), walk(s.on), walk(s.off), renames: s.renames, otherOn: s.otherOn),
+        Call c => () {
+          final pos = [for (final p in c.pos) walk(p)];
+          final named = <String, X>{};
+          for (final e in c.named.entries) {
+            final v = walk(e.value);
+            // Omit `null` introduced only by an optional nullable param whose
+            // member originally omitted the named argument.
+            if (e.value is Param && paramByRef.containsKey((e.value as Param).name) && v is Lit && v.code == 'null') {
+              continue;
+            }
+            named[e.key] = v;
+          }
+          return c.rebuild(pos: pos, named: named);
+        }(),
+        ListX l => l.rebuild([for (final it in l.items) walk(it)]),
+        Named nm => Named(nm.name, walk(nm.inner)),
+        Fn f => Fn(f.params, walk(f.body)),
+        Then t => Then(walk(t.target), inlineReps.isEmpty ? t.suffix : replInline(t.suffix)),
+        Pick p => Pick([for (final (w, v) in p.runs) (w, walk(v))], p.tokens),
+        Cond c => c.withParts(
+          inlineReps.isEmpty ? c.test : replInline(c.test),
+          walk(c.item),
+          disjointTags: c.disjointTags,
+          emitterOwned: c.emitterOwned,
+        ),
+        ForX f => f.withParts(f.data == null ? null : walk(f.data!), walk(f.body)),
+        RecordX r => RecordX([for (final (k, v) in r.fields) (k, walk(v))]),
+        _ => x,
+      };
+
+      return walk(root);
+    }
+
+    _UnifyPlan? tryUnifyGroup(List<_Def> members) {
+      final d1 = members.first;
+      final isStateful = d1.isStateful;
+      final hasDisc = d1.localDisclosures.length == 1;
+      final anyUnsafeScope = members.any((m) => unsafeScopeCall.contains(m.name));
+      final reserved = <String>{
+        ...Emitter._reservedParams,
+        for (final m in members) ..._lexicalBinders(m.body),
+        'state',
+        'width',
+        'colors',
+        'theme',
+        'widget',
+        'context',
+        for (final s in d1.localStates) ...s.fieldNames,
+        for (final dis in d1.localDisclosures) dis.fieldName,
+      };
+      final baseBound = <String>{
+        for (final s in d1.localStates) ...s.fieldNames,
+        for (final dis in d1.localDisclosures) dis.fieldName,
+      };
+
+      final usedNames = Set<String>.from(reserved);
+      String? claimParam(String base) {
+        var cand = base;
+        if (!RegExp(r'^[a-z][A-Za-z0-9_]*$').hasMatch(cand) || usedNames.contains(cand) || tokens.isTaken(cand)) {
+          cand = '';
+          for (var s = 1; s <= 26; s++) {
+            final c = '$base${Emitter._alphaSuffix(s)}';
+            if (RegExp(r'^[a-z][A-Za-z0-9_]*$').hasMatch(c) && !usedNames.contains(c) && !tokens.isTaken(c)) {
+              cand = c;
+              break;
+            }
+          }
+        }
+        if (cand.isEmpty) return null;
+        usedNames.add(cand);
+        return cand;
+      }
+
+      String? initParamName;
+      List<String>? initExprs;
+      if (hasDisc) {
+        final exprs = [for (final m in members) m.localDisclosures.single.initialExpr];
+        if (exprs.toSet().length > 1) {
+          if (exprs.every((e) => e == 'true' || e == 'false')) {
+            initParamName = claimParam('initialOpen');
+            if (initParamName == null) return null;
+            initExprs = exprs;
+          } else {
+            return null;
+          }
+        }
+      }
+
+      final seriesMap = <String, _UnifyParam>{};
+      final paramList = <_UnifyParam>[];
+      final paramCap = maxUnifyParams - (initParamName != null ? 1 : 0);
+      var widgetParamCount = 0;
+      var ok = true;
+
+      String? getOrAddParam(String type, String baseRole, List<X> vals, {bool inlineCode = false}) {
+        final key = '$type|${vals.map(_exprKey).join('\u001F')}';
+        if (seriesMap[key] case final hit?) return hit.name;
+        if (paramList.length >= paramCap) {
+          ok = false;
+          return null;
+        }
+        final pName = claimParam(baseRole);
+        if (pName == null) {
+          ok = false;
+          return null;
+        }
+        final rec = (name: pName, type: type, vals: vals, inlineCode: inlineCode);
+        seriesMap[key] = rec;
+        paramList.add(rec);
+        return pName;
+      }
+
+      String? diffCodeExprN(List<String> codes) {
+        if (codes.every((c) => c == codes.first)) return codes.first;
+        // 1) Integer index in `...Index.value = k` or `...Index.value == k`.
+        final matches = [for (final c in codes) intSlotRx.firstMatch(c.trim())];
+        if (matches.every((m) => m != null)) {
+          final m0 = matches.first!;
+          if (matches.every((m) => m![1] == m0[1] && m[3] == m0[3])) {
+            final vals = [for (final m in matches) Lit(m![2]!)];
+            final p = getOrAddParam('int', 'index', vals, inlineCode: true);
+            if (p == null) return null;
+            final ref = isStateful ? 'widget.$p' : p;
+            return '${m0[1]!}$ref${m0[3]!}';
+          }
+        }
+        // 2) `ValueNotifier<bool>` controller field difference.
+        if (scopePfx != null && !anyUnsafeScope && codes.every((c) => c.contains(scopePfx))) {
+          final fieldRx = RegExp('${RegExp.escape(scopePfx)}([A-Za-z_][A-Za-z0-9_]*)\\b');
+          final allMs = [for (final c in codes) fieldRx.allMatches(c).toList()];
+          if (allMs.every((ms) => ms.length == 1)) {
+            final fields = [for (final ms in allMs) ms.single[1]!];
+            if (fields.every(_controllerBoolNotifierFields.contains)) {
+              final before0 = codes.first.substring(0, allMs.first.single.start);
+              final after0 = codes.first.substring(allMs.first.single.end);
+              var sameFrame = true;
+              for (var idx = 1; idx < codes.length; idx++) {
+                if (codes[idx].substring(0, allMs[idx].single.start) != before0 ||
+                    codes[idx].substring(allMs[idx].single.end) != after0) {
+                  sameFrame = false;
+                  break;
+                }
+              }
+              if (sameFrame) {
+                final vals = [for (final f in fields) Lit('$scopePfx$f', k: false)];
+                final p = getOrAddParam('ValueNotifier<bool>', 'focusVisible', vals, inlineCode: true);
+                if (p == null) return null;
+                final ref = isStateful ? 'widget.$p' : p;
+                return '$before0$ref$after0';
+              }
+            }
+          }
+        }
+        return null;
+      }
+
+      X? tryLiftTyped(
+        List<X> nodes,
+        String roleHint,
+        Set<String> boundHere, {
+        String? expectedType,
+        bool expectedNullable = false,
+        bool allowWidget = false,
+        required int depth,
+      }) {
+        final hasNull = nodes.any((n) => n is Lit && n.code == 'null');
+        if (hasNull && !expectedNullable) return null;
+        final suffix = hasNull ? '?' : '';
+
+        if (expectedType == 'double' &&
+            nodes.every((n) => (n is Lit && n.code == 'null') || ((n is Lit || n is Tok) && Emitter._staticNum(n) != null)) &&
+            nodes.every((n) => canLiftExpr(n, boundHere, allowContext: !anyUnsafeScope))) {
+          final p = getOrAddParam('double$suffix', roleHint, nodes);
+          if (p == null) return null;
+          return Param(isStateful ? 'widget.$p' : p);
+        }
+        if (expectedType == 'Color' &&
+            nodes.every(isColorExpr) &&
+            nodes.every((n) => canLiftExpr(n, boundHere, allowContext: !anyUnsafeScope))) {
+          final p = getOrAddParam('Color$suffix', roleHint == 'text' ? 'color' : roleHint, nodes);
+          if (p == null) return null;
+          return Param(isStateful ? 'widget.$p' : p);
+        }
+        if (expectedType == 'TextStyle' &&
+            nodes.every(isTextStyleExpr) &&
+            nodes.every((n) => canLiftExpr(n, boundHere, allowContext: !anyUnsafeScope))) {
+          final p = getOrAddParam('TextStyle$suffix', roleHint == 'text' ? 'style' : roleHint, nodes);
+          if (p == null) return null;
+          return Param(isStateful ? 'widget.$p' : p);
+        }
+        if (expectedType == 'Decoration' &&
+            nodes.every(isDecorationExpr) &&
+            nodes.every((n) => canLiftExpr(n, boundHere, allowContext: !anyUnsafeScope))) {
+          final p = getOrAddParam('Decoration$suffix', roleHint == 'text' ? 'decoration' : roleHint, nodes);
+          if (p == null) return null;
+          return Param(isStateful ? 'widget.$p' : p);
+        }
+        if (expectedType == 'EdgeInsets' &&
+            nodes.every(isEdgeInsetsExpr) &&
+            nodes.every((n) => canLiftExpr(n, boundHere, allowContext: !anyUnsafeScope))) {
+          final p = getOrAddParam('EdgeInsets$suffix', roleHint == 'text' ? 'padding' : roleHint, nodes);
+          if (p == null) return null;
+          return Param(isStateful ? 'widget.$p' : p);
+        }
+        if (expectedType == 'VoidCallback' &&
+            nodes.every(isVoidCallbackExpr) &&
+            nodes.every((n) => canLiftExpr(n, boundHere, allowContext: !anyUnsafeScope))) {
+          final p = getOrAddParam('VoidCallback$suffix', roleHint == 'text' ? 'onTap' : roleHint, nodes);
+          if (p == null) return null;
+          return Param(isStateful ? 'widget.$p' : p);
+        }
+        if (allowWidget &&
+            !hasNull &&
+            depth > 0 &&
+            widgetParamCount < 2 &&
+            nodes.every(isWidgetExpr) &&
+            nodes.every((n) => canLiftExpr(n, boundHere, allowContext: !anyUnsafeScope))) {
+          final p = getOrAddParam('Widget', roleHint == 'text' ? 'child' : roleHint, nodes);
+          if (p == null) return null;
+          widgetParamCount++;
+          return Param(isStateful ? 'widget.$p' : p);
+        }
+        return null;
+      }
+
+      X? au(
+        List<X> rawNodes,
+        String roleHint,
+        Set<String> boundHere, {
+        String? expectedType,
+        bool expectedNullable = false,
+        bool allowWidget = false,
+        int depth = 0,
+      }) {
+        if (!ok) return null;
+        final nodes = [for (final n in rawNodes) unwrap(n)];
+        final k0 = _exprKey(nodes.first);
+        if (nodes.skip(1).every((n) => _exprKey(n) == k0)) return nodes.first;
+
+        // 1) Pure string literals (or top-level const SVG string identifiers).
+        if (nodes.every((n) => n is Lit && n.stringValue != null)) {
+          final p = getOrAddParam('String', roleHint, nodes);
+          if (p == null) return null;
+          return Param(isStateful ? 'widget.$p' : p);
+        }
+        if (expectedType == 'String' &&
+            nodes.every(
+              (n) =>
+                  n is Lit &&
+                  (n.stringValue != null || RegExp(r'^_svg\d+$').hasMatch(n.code.trim())),
+            )) {
+          final p = getOrAddParam('String', roleHint, nodes);
+          if (p == null) return null;
+          return Param(isStateful ? 'widget.$p' : p);
+        }
+
+        // 2) Numeric literals in a double slot.
+        if (expectedType == 'double' &&
+            nodes.every((n) => (n is Lit && n.code == 'null') || ((n is Lit || n is Tok) && Emitter._staticNum(n) != null))) {
+          final lifted = tryLiftTyped(
+            nodes,
+            roleHint,
+            boundHere,
+            expectedType: expectedType,
+            expectedNullable: expectedNullable,
+            depth: depth,
+          );
+          if (lifted != null) return lifted;
+        }
+
+        // 3) Code-diff on Lit or Param (int index slot or ValueNotifier<bool>).
+        if (nodes.every((n) => n is Lit)) {
+          final codeDiff = diffCodeExprN([for (final n in nodes) (n as Lit).code]);
+          if (codeDiff != null) return Lit(codeDiff, k: false);
+        } else if (nodes.every((n) => n is Param)) {
+          final codeDiff = diffCodeExprN([for (final n in nodes) (n as Param).name]);
+          if (codeDiff != null) return Param(codeDiff);
+        }
+
+        // Snapshot param state so we can fall back cleanly to lifting a whole
+        // typed value/widget expression when deep structural recursion fails.
+        final savedParamLen = paramList.length;
+        final savedSeries = Map<String, _UnifyParam>.of(seriesMap);
+        final savedUsed = Set<String>.of(usedNames);
+        final savedWidgetCount = widgetParamCount;
+        void restoreSnap() {
+          ok = true;
+          paramList.length = savedParamLen;
+          seriesMap
+            ..clear()
+            ..addAll(savedSeries);
+          usedNames
+            ..clear()
+            ..addAll(savedUsed);
+          widgetParamCount = savedWidgetCount;
+        }
+
+        X? deep;
+        final first = nodes.first;
+        if (first is Sel && nodes.every((n) => n is Sel && n.renames.isEmpty)) {
+          final sels = [for (final n in nodes) n as Sel];
+          final nf = au([for (final s in sels) s.flag], 'flag', boundHere, depth: depth + 1);
+          final no = au(
+            [for (final s in sels) s.on],
+            roleHint,
+            boundHere,
+            expectedType: expectedType,
+            expectedNullable: expectedNullable,
+            allowWidget: allowWidget,
+            depth: depth + 1,
+          );
+          final noff = au(
+            [for (final s in sels) s.off],
+            roleHint,
+            boundHere,
+            expectedType: expectedType,
+            expectedNullable: expectedNullable,
+            allowWidget: allowWidget,
+            depth: depth + 1,
+          );
+          if (ok && nf != null && no != null && noff != null) {
+            deep = Sel(first.attr, nf, no, noff);
+          }
+        } else if (first is Call &&
+            first.name != paletteColorCall &&
+            nodes.every(
+              (n) =>
+                  n is Call &&
+                  n.name == first.name &&
+                  n.hostCall == first.hostCall &&
+                  n.pos.length == first.pos.length,
+            )) {
+          final calls = [for (final n in nodes) n as Call];
+          final allKeys = <String>{for (final c in calls) ...c.named.keys};
+          var keysCompatible = true;
+          for (final k in allKeys) {
+            if (calls.any((c) => !c.named.containsKey(k))) {
+              final spec = slotSpec(first.name, k);
+              if (spec == null || !spec.nullable) {
+                keysCompatible = false;
+                break;
+              }
+            }
+          }
+          if (keysCompatible) {
+            final pos = <X>[];
+            for (var k = 0; k < first.pos.length; k++) {
+              final isDbl = isPosDoubleSlot(first.name, k);
+              final isSvgStr = first.name == 'SvgPicture.string' && k == 0;
+              final m = au(
+                [for (final c in calls) c.pos[k]],
+                first.name == 'Text' ? 'text' : (isSvgStr ? 'svg' : roleHint),
+                boundHere,
+                expectedType: isDbl ? 'double' : (isSvgStr ? 'String' : null),
+                depth: depth + 1,
+              );
+              if (!ok || m == null) {
+                ok = false;
+                break;
+              }
+              pos.add(m);
+            }
+            if (ok) {
+              final named = <String, X>{};
+              for (final k in allKeys) {
+                final spec = slotSpec(first.name, k);
+                final isChildWidget =
+                    k == 'child' || (k == 'children' && widgetChildrenParents.contains(first.name));
+                final vals = [for (final c in calls) c.named[k] ?? const Lit('null')];
+                final m = au(
+                  vals,
+                  _RepeatLoops._isLegalRecordField(k) ? k : roleHint,
+                  boundHere,
+                  expectedType: spec?.type,
+                  expectedNullable: spec?.nullable ?? false,
+                  allowWidget: isChildWidget,
+                  depth: depth + 1,
+                );
+                if (!ok || m == null) {
+                  ok = false;
+                  break;
+                }
+                named[k] = m;
+              }
+              if (ok) {
+                final allConst = calls.every((c) => c.ctorConst);
+                deep = first.rebuild(pos: pos, named: named, ctorConst: allConst);
+              }
+            }
+          } else {
+            ok = false;
+          }
+        } else if (first is TypedListX &&
+            nodes.every((n) => n is TypedListX && n.elementType == first.elementType && n.items.length == first.items.length)) {
+          final lists = [for (final n in nodes) n as TypedListX];
+          final items = <X>[];
+          for (var k = 0; k < first.items.length; k++) {
+            final m = au(
+              [for (final l in lists) l.items[k]],
+              roleHint,
+              boundHere,
+              allowWidget: allowWidget || first.elementType == 'Widget',
+              depth: depth + 1,
+            );
+            if (!ok || m == null) {
+              ok = false;
+              break;
+            }
+            items.add(m);
+          }
+          if (ok) deep = TypedListX(first.elementType, items);
+        } else if (first is ListX &&
+            first is! MapX &&
+            first is! TypedListX &&
+            nodes.every((n) => n is ListX && n is! MapX && n is! TypedListX && n.items.length == first.items.length)) {
+          final lists = [for (final n in nodes) n as ListX];
+          final items = <X>[];
+          for (var k = 0; k < first.items.length; k++) {
+            final m = au(
+              [for (final l in lists) l.items[k]],
+              roleHint,
+              boundHere,
+              allowWidget: allowWidget,
+              depth: depth + 1,
+            );
+            if (!ok || m == null) {
+              ok = false;
+              break;
+            }
+            items.add(m);
+          }
+          if (ok) deep = ListX(items);
+        } else if (first is Named && nodes.every((n) => n is Named && n.name == first.name)) {
+          final m = au(
+            [for (final n in nodes) (n as Named).inner],
+            roleHint,
+            boundHere,
+            expectedType: expectedType,
+            expectedNullable: expectedNullable,
+            allowWidget: allowWidget,
+            depth: depth,
+          );
+          if (ok && m != null) deep = Named(first.name, m);
+        } else if (first is Fn && nodes.every((n) => n is Fn && n.params == first.params)) {
+          final nextBound = {...boundHere, ..._fnParamIdentifiers(first.params)};
+          final m = au(
+            [for (final n in nodes) (n as Fn).body],
+            roleHint,
+            nextBound,
+            allowWidget: first.params.contains('context'),
+            depth: depth + 1,
+          );
+          if (ok && m != null) deep = Fn(first.params, m);
+        } else if (first is Then && nodes.every((n) => n is Then && n.suffix == first.suffix)) {
+          final m = au([for (final n in nodes) (n as Then).target], roleHint, boundHere, depth: depth + 1);
+          if (ok && m != null) deep = Then(m, first.suffix);
+        } else if (first is Cond && nodes.every((n) => n is Cond)) {
+          final conds = [for (final n in nodes) n as Cond];
+          final testDiff = diffCodeExprN([for (final c in conds) c.test]);
+          if (testDiff != null) {
+            final m = au([for (final c in conds) c.item], roleHint, boundHere, allowWidget: allowWidget, depth: depth + 1);
+            if (ok && m != null) {
+              deep = Cond(testDiff, m, emitterOwned: conds.every((c) => c.emitterOwned));
+            }
+          } else {
+            ok = false;
+          }
+        } else if (first is Pick &&
+            nodes.every(
+              (n) =>
+                  n is Pick &&
+                  n.runs.length == first.runs.length &&
+                  [for (var k = 0; k < first.runs.length; k++) n.runs[k].$1 == first.runs[k].$1].every((b) => b),
+            )) {
+          final picks = [for (final n in nodes) n as Pick];
+          final runs = <(int, X)>[];
+          for (var k = 0; k < first.runs.length; k++) {
+            final m = au(
+              [for (final p in picks) p.runs[k].$2],
+              roleHint,
+              boundHere,
+              expectedType: expectedType,
+              expectedNullable: expectedNullable,
+              allowWidget: allowWidget,
+              depth: depth + 1,
+            );
+            if (!ok || m == null) {
+              ok = false;
+              break;
+            }
+            runs.add((first.runs[k].$1, m));
+          }
+          if (ok) deep = Pick(runs, first.tokens);
+        } else if (first is ForX &&
+            nodes.every(
+              (n) =>
+                  n is ForX &&
+                  n.binder == first.binder &&
+                  n.indexBinder == first.indexBinder &&
+                  n.count == first.count &&
+                  n.countExpr == first.countExpr &&
+                  (n.data == null) == (first.data == null),
+            )) {
+          final fors = [for (final n in nodes) n as ForX];
+          X? nextData;
+          if (first.data != null) {
+            final dataNodes = [for (final f in fors) unwrap(f.data!)];
+            final dk0 = _exprKey(dataNodes.first);
+            if (dataNodes.skip(1).every((d) => _exprKey(d) == dk0)) {
+              nextData = dataNodes.first;
+            } else {
+              final declByName = {for (final dd in _dataDecls) dd.name: dd};
+              final decls = [
+                for (final d in dataNodes)
+                  if (d is Lit) declByName[d.code.trim()] else null,
+              ];
+              if (decls.every((dd) => dd != null && dd.elementType == decls.first!.elementType)) {
+                final elemType = decls.first!.elementType;
+                final p = getOrAddParam('List<$elemType>', 'items', dataNodes);
+                if (p != null) nextData = Param(isStateful ? 'widget.$p' : p);
+              } else {
+                ok = false;
+              }
+            }
+          }
+          if (ok) {
+            final nextBound = {
+              ...boundHere,
+              if (first.binder.isNotEmpty) first.binder,
+              if (first.indexBinder != null && first.indexBinder!.isNotEmpty) first.indexBinder!,
+            };
+            final nb = au(
+              [for (final f in fors) f.body],
+              roleHint,
+              nextBound,
+              allowWidget: allowWidget,
+              depth: depth + 1,
+            );
+            if (ok && nb != null) {
+              deep = first.withParts(nextData, nb);
+            }
+          }
+        } else {
+          ok = false;
+        }
+
+        if (ok && deep != null) return deep;
+
+        // Structural recursion failed: restore snapshot and try lifting as a
+        // clean typed parameter (`Color`, `TextStyle`, `Decoration`,
+        // `EdgeInsets`, `double`, `VoidCallback`, or `Widget`).
+        restoreSnap();
+        final lifted = tryLiftTyped(
+          nodes,
+          roleHint,
+          boundHere,
+          expectedType: expectedType,
+          expectedNullable: expectedNullable,
+          allowWidget: allowWidget,
+          depth: depth,
+        );
+        if (lifted != null) return lifted;
+        ok = false;
+        return null;
+      }
+
+      final unifiedBody = au([for (final m in members) m.body], 'text', baseBound);
+      if (!ok || unifiedBody == null) return null;
+
+      // Reject obscure merges where lifted Widget slots dominate the skeleton.
+      if (widgetParamCount > 0) {
+        final skelWidgets = Emitter._widgets(unifiedBody);
+        final avgWidgets =
+            members.fold<int>(0, (acc, m) => acc + Emitter._widgets(m.body)) / members.length;
+        final minSkel = members.length >= 3 ? 2 : 4;
+        if (skelWidgets < minSkel || skelWidgets * 2 < avgWidgets) return null;
+      }
+
+      // Expansion Oracle gate: every member must expand identically to its
+      // pre-unification AST under exact parameter substitution.
+      final defMap = {for (final d in _defs) d.name: d};
+      final declMap = {for (final dd in _dataDecls) dd.name: dd.items};
+      final toneMap = {for (final (nm, rec) in _toneDecls) nm: rec};
+      for (var m = 0; m < members.length; m++) {
+        final reconstructed = reconstructForMember(unifiedBody, m, paramList, isStateful: isStateful);
+        final gotKey = _wholeTreeKey(reconstructed, defs: defMap, dataDecls: declMap, toneDecls: toneMap);
+        final expKey = _wholeTreeKey(members[m].body, defs: defMap, dataDecls: declMap, toneDecls: toneMap);
+        if (gotKey != expKey) return null;
+      }
+
+      return (
+        members: members,
+        unifiedBody: unifiedBody,
+        params: paramList,
+        initParamName: initParamName,
+        initExprs: initExprs,
+        isStateful: isStateful,
+      );
+    }
 
     for (var i = 0; i < _defs.length; i++) {
       final d1 = _defs[i];
@@ -2071,15 +3308,17 @@ extension _PostStateOpt on Emitter {
           d1.owners.isNotEmpty ||
           d1.subst.isNotEmpty ||
           d1.silent.isNotEmpty ||
-          d1.localStates.isNotEmpty ||
           d1.localGroups.isNotEmpty ||
           d1.localDisclosures.length > 1 ||
           (d1.localDisclosures.isNotEmpty && d1.sources.length > 1) ||
+          (d1.localStates.isNotEmpty && d1.sources.length > 1) ||
           hasNonEmptyCallArgs.contains(d1.name)) {
         continue;
       }
-      final isDisc = d1.localDisclosures.length == 1;
-      final group = <_Def>[d1];
+      if (Emitter._widgets(d1.body) < 2) continue;
+      final sig1 = localStateSig(d1);
+      final calls1 = calledDefNames(d1.body);
+      final candidates = <_Def>[];
       for (var j = i + 1; j < _defs.length; j++) {
         final d2 = _defs[j];
         if (removed.contains(d2.name)) continue;
@@ -2087,330 +3326,141 @@ extension _PostStateOpt on Emitter {
             d2.owners.isNotEmpty ||
             d2.subst.isNotEmpty ||
             d2.silent.isNotEmpty ||
-            d2.localStates.isNotEmpty ||
             d2.localGroups.isNotEmpty ||
             d2.localDisclosures.length != d1.localDisclosures.length ||
-            (isDisc && d2.sources.length > 1) ||
+            (d2.localDisclosures.isNotEmpty && d2.sources.length > 1) ||
+            (d2.localStates.isNotEmpty && d2.sources.length > 1) ||
             hasNonEmptyCallArgs.contains(d2.name)) {
           continue;
         }
-        if (isDisc && d2.localDisclosures.single.fieldName != d1.localDisclosures.single.fieldName) continue;
-        group.add(d2);
+        if (localStateSig(d2) != sig1) continue;
+        if (calls1.contains(d2.name) || calledDefNames(d2.body).contains(d1.name)) continue;
+        candidates.add(d2);
       }
-      if (group.length < 2) continue;
+      if (candidates.isEmpty) continue;
 
-      // Pairwise exact structural diff against `d1` (requiring >= 8 widgets so
-      // we only unify substantial widgets like radio cards / disclosure rows).
-      if (Emitter._widgets(d1.body) < 8) continue;
+      // Greedily grow the maximal compatible equivalence group around `d1`.
+      var matched = <_Def>[d1];
+      _UnifyPlan? bestPlan;
+      final matchedNames = <String>{d1.name};
+      final matchedCalls = Set<String>.of(calls1);
+      for (final cand in candidates) {
+        final candCalls = calledDefNames(cand.body);
+        if (matchedCalls.contains(cand.name) || candCalls.any(matchedNames.contains)) continue;
+        final trial = tryUnifyGroup([...matched, cand]);
+        if (trial != null) {
+          matched = trial.members;
+          bestPlan = trial;
+          matchedNames.add(cand.name);
+          matchedCalls.addAll(candCalls);
+        }
+      }
+      if (bestPlan == null || bestPlan.members.length < 2) continue;
 
-      final reserved = <String>{
-        ...Emitter._reservedParams,
-        ..._lexicalBinders(d1.body),
-        'state',
-        'width',
-        'colors',
-        'theme',
-        'widget',
-        'context',
-        if (isDisc) d1.localDisclosures.single.fieldName,
+      // Require >= 8 widgets for 2-member groups so tiny pairs aren't merged noisily.
+      if (bestPlan.members.length == 2 && Emitter._widgets(d1.body) < 8) continue;
+
+      // Commit multi-member unification into `d1`.
+      for (final p in bestPlan.params) {
+        tokens.reserve(p.name);
+      }
+      if (bestPlan.initParamName != null) tokens.reserve(bestPlan.initParamName!);
+
+      final nextParams = <(String, String)>[
+        if (bestPlan.initParamName != null) (bestPlan.initParamName!, 'bool'),
+        for (final p in bestPlan.params) (p.name, p.type),
+      ];
+      if (bestPlan.isStateful) d1.acceptKey = true;
+
+      final callArgsByName = <String, Map<String, X>>{};
+      for (var m = 0; m < bestPlan.members.length; m++) {
+        final mem = bestPlan.members[m];
+        callArgsByName[mem.name] = <String, X>{
+          if (bestPlan.isStateful) 'key': Call(_skClassName, pos: [Lit("'u_${mem.name}'")], ctorConst: true),
+          if (bestPlan.initParamName != null) bestPlan.initParamName!: Lit(bestPlan.initExprs![m]),
+          for (final p in bestPlan.params)
+            if (!(p.type.endsWith('?') && p.vals[m] is Lit && (p.vals[m] as Lit).code == 'null')) p.name: p.vals[m],
+        };
+      }
+
+      d1.params
+        ..clear()
+        ..addAll(nextParams);
+      d1.body = bestPlan.unifiedBody;
+      if (bestPlan.initParamName != null) {
+        final dis = d1.localDisclosures.single;
+        d1.localDisclosures[0] = _LocalDisclosureSlot(dis.fieldName, 'widget.${bestPlan.initParamName!}', isLate: true);
+      }
+      for (final mem in bestPlan.members.skip(1)) {
+        removed.add(mem.name);
+      }
+
+      X rewriteCalls(X x) => switch (x) {
+        Ref r => () {
+          if (r.call != null) {
+            r.call = rewriteCalls(r.call!) as Call;
+          } else {
+            r.body = rewriteCalls(r.body);
+          }
+          return r;
+        }(),
+        Sel s => Sel(
+          s.attr,
+          rewriteCalls(s.flag),
+          rewriteCalls(s.on),
+          rewriteCalls(s.off),
+          renames: s.renames,
+          otherOn: s.otherOn,
+        ),
+        Call c when callArgsByName.containsKey(c.name) && c.pos.isEmpty && c.named.isEmpty => Call(
+          d1.name,
+          named: callArgsByName[c.name]!,
+          ctorConst: c.ctorConst,
+        )..why = c.why,
+        Call c => c.rebuild(
+          pos: [for (final p in c.pos) rewriteCalls(p)],
+          named: {for (final e in c.named.entries) e.key: rewriteCalls(e.value)},
+        ),
+        ListX l => l.rebuild([for (final it in l.items) rewriteCalls(it)]),
+        Named nm => Named(nm.name, rewriteCalls(nm.inner)),
+        Fn f => Fn(f.params, rewriteCalls(f.body)),
+        Then t => Then(rewriteCalls(t.target), t.suffix),
+        Pick p => Pick([for (final (w, v) in p.runs) (w, rewriteCalls(v))], p.tokens),
+        Cond c => c.withItem(rewriteCalls(c.item)),
+        ForX f => f.withParts(f.data == null ? null : rewriteCalls(f.data!), rewriteCalls(f.body)),
+        RecordX r => RecordX([for (final (k, v) in r.fields) (k, rewriteCalls(v))]),
+        _ => x,
       };
 
-      for (final d2 in group.skip(1)) {
-        final usedNames = Set<String>.from(reserved);
-        final seriesMap = <String, ({String name, String type, X v1, X v2})>{};
-        final paramList = <({String name, String type, X v1, X v2})>[];
-        var ok = true;
-
-        String? claimParam(String base) {
-          var cand = base;
-          if (!RegExp(r'^[a-z][A-Za-z0-9_]*$').hasMatch(cand) || usedNames.contains(cand) || tokens.isTaken(cand)) {
-            cand = '';
-            for (var s = 1; s <= 26; s++) {
-              final c = '$base${Emitter._alphaSuffix(s)}';
-              if (RegExp(r'^[a-z][A-Za-z0-9_]*$').hasMatch(c) && !usedNames.contains(c) && !tokens.isTaken(c)) {
-                cand = c;
-                break;
-              }
-            }
-          }
-          if (cand.isEmpty) return null;
-          usedNames.add(cand);
-          return cand;
-        }
-
-        String? getOrAddParam(String type, String baseRole, X v1, X v2) {
-          final key = '$type|${_exprKey(v1)}|${_exprKey(v2)}';
-          if (seriesMap[key] case final hit?) return hit.name;
-          if (paramList.length >= _maxExtractedParams - (isDisc ? 1 : 0)) {
-            ok = false;
-            return null;
-          }
-          final pName = claimParam(baseRole);
-          if (pName == null) {
-            ok = false;
-            return null;
-          }
-          final rec = (name: pName, type: type, v1: v1, v2: v2);
-          seriesMap[key] = rec;
-          paramList.add(rec);
-          return pName;
-        }
-
-        String? diffCodeExpr(String s1, String s2) {
-          if (s1 == s2) return s1;
-          // 1) Integer index in `...Index.value = k` or `...Index.value == k`.
-          final m1 = intSlotRx.firstMatch(s1.trim());
-          final m2 = intSlotRx.firstMatch(s2.trim());
-          if (m1 != null && m2 != null && m1[1] == m2[1] && m1[3] == m2[3] && m1[2] != m2[2]) {
-            final p = getOrAddParam('int', 'index', Lit(m1[2]!), Lit(m2[2]!));
-            if (p == null) return null;
-            final ref = isDisc ? 'widget.$p' : p;
-            return '${m1[1]!}$ref${m1[3]!}';
-          }
-          // 2) `ValueNotifier<bool>` controller field difference (only when
-          //    every call site of both defs is safely beneath `_StateScope`).
-          if (scopePfx != null &&
-              !unsafeScopeCall.contains(d1.name) &&
-              !unsafeScopeCall.contains(d2.name) &&
-              s1.contains(scopePfx) &&
-              s2.contains(scopePfx)) {
-            final fieldRx = RegExp('${RegExp.escape(scopePfx)}([A-Za-z_][A-Za-z0-9_]*)\\b');
-            final ms1 = fieldRx.allMatches(s1).toList();
-            final ms2 = fieldRx.allMatches(s2).toList();
-            if (ms1.length == 1 && ms2.length == 1) {
-              final f1 = ms1.single[1]!;
-              final f2 = ms2.single[1]!;
-              if (f1 != f2 &&
-                  _controllerBoolNotifierFields.contains(f1) &&
-                  _controllerBoolNotifierFields.contains(f2)) {
-                final before1 = s1.substring(0, ms1.single.start);
-                final after1 = s1.substring(ms1.single.end);
-                final before2 = s2.substring(0, ms2.single.start);
-                final after2 = s2.substring(ms2.single.end);
-                if (before1 == before2 && after1 == after2) {
-                  final p = getOrAddParam(
-                    'ValueNotifier<bool>',
-                    'focusVisible',
-                    Lit('$scopePfx$f1', k: false),
-                    Lit('$scopePfx$f2', k: false),
-                  );
-                  if (p == null) return null;
-                  final ref = isDisc ? 'widget.$p' : p;
-                  return '$before1$ref$after1';
-                }
-              }
-            }
-          }
-          return null;
-        }
-
-        X? au(X rawA, X rawB, String roleHint) {
-          if (!ok) return null;
-          final a = unwrap(rawA), b = unwrap(rawB);
-          if (_exprKey(a) == _exprKey(b)) return a;
-          switch ((a, b)) {
-            case (Lit l1, Lit l2):
-              if (l1.stringValue != null && l2.stringValue != null) {
-                final p = getOrAddParam('String', roleHint, l1, l2);
-                if (p == null) return null;
-                return Param(isDisc ? 'widget.$p' : p);
-              }
-              final codeDiff = diffCodeExpr(l1.code, l2.code);
-              if (codeDiff != null) return Lit(codeDiff, k: false);
-              ok = false;
-              return null;
-            case (Param p1, Param p2):
-              final codeDiff = diffCodeExpr(p1.name, p2.name);
-              if (codeDiff != null) return Param(codeDiff);
-              ok = false;
-              return null;
-            case (Sel s1, Sel s2) when s1.renames.isEmpty && s2.renames.isEmpty:
-              final nf = au(s1.flag, s2.flag, 'flag');
-              final no = au(s1.on, s2.on, roleHint);
-              final noff = au(s1.off, s2.off, roleHint);
-              if (!ok || nf == null || no == null || noff == null) return null;
-              return Sel(s1.attr, nf, no, noff);
-            case (Call c1, Call c2)
-                when c1.name == c2.name &&
-                    c1.name != paletteColorCall &&
-                    c1.ctorConst == c2.ctorConst &&
-                    c1.hostCall == c2.hostCall &&
-                    c1.pos.length == c2.pos.length &&
-                    c1.named.length == c2.named.length &&
-                    c1.named.keys.every(c2.named.containsKey):
-              final pos = <X>[];
-              for (var k = 0; k < c1.pos.length; k++) {
-                final m = au(c1.pos[k], c2.pos[k], c1.name == 'Text' ? 'text' : roleHint);
-                if (!ok || m == null) return null;
-                pos.add(m);
-              }
-              final named = <String, X>{};
-              for (final k in c1.named.keys) {
-                final m = au(c1.named[k]!, c2.named[k]!, _RepeatLoops._isLegalRecordField(k) ? k : roleHint);
-                if (!ok || m == null) return null;
-                named[k] = m;
-              }
-              return c1.rebuild(pos: pos, named: named);
-            case (TypedListX l1, TypedListX l2)
-                when l1.elementType == l2.elementType && l1.items.length == l2.items.length:
-              final items = <X>[];
-              for (var k = 0; k < l1.items.length; k++) {
-                final m = au(l1.items[k], l2.items[k], roleHint);
-                if (!ok || m == null) return null;
-                items.add(m);
-              }
-              return TypedListX(l1.elementType, items);
-            case (ListX l1, ListX l2)
-                when l1 is! MapX &&
-                    l2 is! MapX &&
-                    l1 is! TypedListX &&
-                    l2 is! TypedListX &&
-                    l1.items.length == l2.items.length:
-              final items = <X>[];
-              for (var k = 0; k < l1.items.length; k++) {
-                final m = au(l1.items[k], l2.items[k], roleHint);
-                if (!ok || m == null) return null;
-                items.add(m);
-              }
-              return ListX(items);
-            case (Named n1, Named n2) when n1.name == n2.name:
-              final m = au(n1.inner, n2.inner, roleHint);
-              return m == null ? null : Named(n1.name, m);
-            case (Fn f1, Fn f2) when f1.params == f2.params:
-              final m = au(f1.body, f2.body, roleHint);
-              return m == null ? null : Fn(f1.params, m);
-            case (Then t1, Then t2) when t1.suffix == t2.suffix:
-              final m = au(t1.target, t2.target, roleHint);
-              return m == null ? null : Then(m, t1.suffix);
-            case (Cond c1, Cond c2):
-              final testDiff = diffCodeExpr(c1.test, c2.test);
-              if (testDiff == null) {
-                ok = false;
-                return null;
-              }
-              final m = au(c1.item, c2.item, roleHint);
-              return m == null ? null : Cond(testDiff, m, emitterOwned: c1.emitterOwned && c2.emitterOwned);
-            case (Pick p1, Pick p2) when p1.runs.length == p2.runs.length:
-              final runs = <(int, X)>[];
-              for (var k = 0; k < p1.runs.length; k++) {
-                if (p1.runs[k].$1 != p2.runs[k].$1) {
-                  ok = false;
-                  return null;
-                }
-                final m = au(p1.runs[k].$2, p2.runs[k].$2, roleHint);
-                if (!ok || m == null) return null;
-                runs.add((p1.runs[k].$1, m));
-              }
-              return Pick(runs, p1.tokens);
-            default:
-              ok = false;
-              return null;
-          }
-        }
-
-        final unifiedBody = au(d1.body, d2.body, 'text');
-        if (!ok || unifiedBody == null) continue;
-
-        String? initParamName;
-        String? init1, init2;
-        if (isDisc && d1.localDisclosures.single.initialExpr != d2.localDisclosures.single.initialExpr) {
-          init1 = d1.localDisclosures.single.initialExpr;
-          init2 = d2.localDisclosures.single.initialExpr;
-          if ((init1 == 'true' || init1 == 'false') && (init2 == 'true' || init2 == 'false')) {
-            initParamName = claimParam('initialOpen');
-            if (initParamName == null) continue;
-          } else {
-            continue;
-          }
-        }
-
-        // Commit unification of `d2` into `d1` (1-to-1 pair; clean & exact).
-        for (final p in paramList) {
-          tokens.reserve(p.name);
-        }
-        if (initParamName != null) tokens.reserve(initParamName);
-
-        final nextParams = <(String, String)>[
-          if (initParamName != null) (initParamName, 'bool'),
-          for (final p in paramList) (p.name, p.type),
-        ];
-        final key1 = isDisc ? Call(_skClassName, pos: [Lit("'u_${d1.name}'")], ctorConst: true) : null;
-        final key2 = isDisc ? Call(_skClassName, pos: [Lit("'u_${d2.name}'")], ctorConst: true) : null;
-        if (isDisc) d1.acceptKey = true;
-        final callArgs1 = <String, X>{
-          if (key1 != null) 'key': key1,
-          if (initParamName != null) initParamName: Lit(init1!),
-          for (final p in paramList) p.name: p.v1,
-        };
-        final callArgs2 = <String, X>{
-          if (key2 != null) 'key': key2,
-          if (initParamName != null) initParamName: Lit(init2!),
-          for (final p in paramList) p.name: p.v2,
-        };
-
-        d1.params
-          ..clear()
-          ..addAll(nextParams);
-        d1.body = unifiedBody;
-        if (initParamName != null) {
-          final dis = d1.localDisclosures.single;
-          d1.localDisclosures[0] = _LocalDisclosureSlot(dis.fieldName, 'widget.$initParamName', isLate: true);
-        }
-        removed.add(d2.name);
-
-        X rewriteCalls(X x) => switch (x) {
-          Ref r => () {
-            if (r.call != null) {
-              r.call = rewriteCalls(r.call!) as Call;
-            } else {
-              r.body = rewriteCalls(r.body);
-            }
-            return r;
-          }(),
-          Sel s => Sel(
-            s.attr,
-            rewriteCalls(s.flag),
-            rewriteCalls(s.on),
-            rewriteCalls(s.off),
-            renames: s.renames,
-            otherOn: s.otherOn,
-          ),
-          Call c when c.name == d1.name && c.pos.isEmpty && c.named.isEmpty => Call(
-            d1.name,
-            named: callArgs1,
-            ctorConst: c.ctorConst,
-          )..why = c.why,
-          Call c when c.name == d2.name && c.pos.isEmpty && c.named.isEmpty => Call(
-            d1.name,
-            named: callArgs2,
-            ctorConst: c.ctorConst,
-          )..why = c.why,
-          Call c => c.rebuild(
-            pos: [for (final p in c.pos) rewriteCalls(p)],
-            named: {for (final e in c.named.entries) e.key: rewriteCalls(e.value)},
-          ),
-          ListX l => l.rebuild([for (final it in l.items) rewriteCalls(it)]),
-          Named nm => Named(nm.name, rewriteCalls(nm.inner)),
-          Fn f => Fn(f.params, rewriteCalls(f.body)),
-          Then t => Then(rewriteCalls(t.target), t.suffix),
-          Pick p => Pick([for (final (w, v) in p.runs) (w, rewriteCalls(v))], p.tokens),
-          Cond c => c.withItem(rewriteCalls(c.item)),
-          ForX f => f.withParts(f.data == null ? null : rewriteCalls(f.data!), rewriteCalls(f.body)),
-          RecordX r => RecordX([for (final (k, v) in r.fields) (k, rewriteCalls(v))]),
-          _ => x,
-        };
-
-        _tree = rewriteCalls(_tree!);
-        for (final other in _defs) {
-          if (removed.contains(other.name)) continue;
-          other.body = rewriteCalls(other.body);
-        }
-        break; // Re-run only pairwise cleanly per outer def.
+      _tree = rewriteCalls(_tree!);
+      for (final other in _defs) {
+        if (removed.contains(other.name)) continue;
+        other.body = rewriteCalls(other.body);
+      }
+      for (final ad in _animWidgetDefs) {
+        if (!ad.usesBuilder) ad.builderBody = rewriteCalls(ad.builderBody);
       }
     }
 
     if (removed.isNotEmpty) {
       _defs.removeWhere((d) => removed.contains(d.name));
     }
+    // Re-run single-use tiny wrapper inlining after `Sel` pruning and post-state
+    // unification (both of which can drop helper defs down to a single call site).
+    final beforeInlineCount = _defs.length;
+    _inlineTrivialSingleUseDefs();
+    if (_defs.length != beforeInlineCount && !options.keys && !options.referenceOnly) {
+      _fuseContainersFinal();
+    }
   }
 }
+
+typedef _UnifyParam = ({String name, String type, List<X> vals, bool inlineCode});
+typedef _UnifyPlan = ({
+  List<_Def> members,
+  X unifiedBody,
+  List<_UnifyParam> params,
+  String? initParamName,
+  List<String>? initExprs,
+  bool isStateful,
+});

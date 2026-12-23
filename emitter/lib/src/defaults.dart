@@ -303,6 +303,7 @@ const Map<String, Map<String, String>> argDefaults = {
   'TableBand': {'row': '0', 'column': '0'},
   'TableSlot': {'rowSpan': '1', 'colSpan': '1', 'align': 'TableAlign.baseline', 'z': '0'},
   'TableBox': {'spacing': 'Size.zero', 'fixed': 'false'},
+  'CssBackdropFilter': {'sigma': '0'},
 };
 
 /// The `package:css_box/css_box.dart` exports (css_box 0.2): the widgets,
@@ -312,6 +313,7 @@ const cssBoxCoreNames = <String>{
   'Blend',
   'CanvasFiltered',
   'ClippedBackdropBlur',
+  'CssBackdropFilter',
   'LastBaseline',
   'MiddleBaseline',
   'TopBaseline',
@@ -326,6 +328,7 @@ const cssBoxCoreNames = <String>{
   'FixedLayer',
   'NaturalSize',
   'Inset',
+  'LayeredDecoration',
   'Lifted',
   'LineBox',
   'MiteredBorder',

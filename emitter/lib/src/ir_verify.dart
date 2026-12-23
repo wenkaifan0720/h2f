@@ -443,6 +443,7 @@ final class _Constraints {
     'ClipRSuperellipse',
     'ClipRect',
     'ColorFiltered',
+    'CssBackdropFilter',
     'CustomPaint',
     'DecoratedBox',
     'DefaultTextStyle',

@@ -790,24 +790,43 @@ extension _Peephole on Emitter {
     return (_edgeInsets(rem), false);
   }
 
+  bool _hasProtectedNode(X? x, Set<X> protected) {
+    if (x == null || protected.isEmpty) return false;
+    if (protected.contains(x)) return true;
+    var hit = false;
+    void walk(X n) {
+      if (hit) return;
+      if (protected.contains(n)) {
+        hit = true;
+        return;
+      }
+      n.visitChildren(walk);
+    }
+
+    x.visitChildren(walk);
+    return hit;
+  }
+
   /// Strips constant no-op identity wrappers (e.g. `Transform.translate(0, 0)`,
   /// `Transform.scale(1)`, `Opacity(1)`, `Padding(EdgeInsets.zero)`, empty
   /// `SizedBox`/`DecoratedBox`/`ConstrainedBox`) in plain mode.
-  X _pruneIdentity(Call c) {
-    if (options.referenceOnly) return c;
+  X _pruneIdentity(Call c, {Set<X> protected = const {}}) {
+    if (options.referenceOnly || protected.contains(c)) return c;
     if (c.name == 'Text') {
       final rawStyle = c.named['style'];
-      final ts = rawStyle is Tok ? rawStyle.value : rawStyle;
-      if (ts is Call && ts.name == 'TextStyle' && ts.pos.isEmpty && ts.named.isEmpty) {
-        return Call(
-          c.name,
-          pos: c.pos,
-          named: {
-            for (final e in c.named.entries)
-              if (e.key != 'style') e.key: e.value,
-          },
-          ctorConst: c.ctorConst,
-        )..why = c.why;
+      if (!_hasProtectedNode(rawStyle, protected)) {
+        final ts = rawStyle is Tok ? rawStyle.value : rawStyle;
+        if (ts is Call && ts.name == 'TextStyle' && ts.pos.isEmpty && ts.named.isEmpty) {
+          return Call(
+            c.name,
+            pos: c.pos,
+            named: {
+              for (final e in c.named.entries)
+                if (e.key != 'style') e.key: e.value,
+            },
+            ctorConst: c.ctorConst,
+          )..why = c.why;
+        }
       }
     }
     if (c.pos.isNotEmpty || c.named['key'] != null) return c;
@@ -815,23 +834,31 @@ extension _Peephole on Emitter {
     if (child == null) return c;
     switch (c.name) {
       case 'Transform.translate':
-        if (c.named.keys.every((k) => k == 'offset' || k == 'child') && _isZeroOffset(c.named['offset'])) {
+        if (c.named.keys.every((k) => k == 'offset' || k == 'child') &&
+            !_hasProtectedNode(c.named['offset'], protected) &&
+            _isZeroOffset(c.named['offset'])) {
           return child;
         }
       case 'Transform.scale':
         if (c.named.keys.every((k) => const {'scale', 'scaleX', 'scaleY', 'alignment', 'child'}.contains(k))) {
           final s = c.named['scale'], sx = c.named['scaleX'], sy = c.named['scaleY'];
+          if (_hasProtectedNode(s, protected) || _hasProtectedNode(sx, protected) || _hasProtectedNode(sy, protected)) {
+            return c;
+          }
           final okS = s == null || _staticNum(s) == 1.0;
           final okX = sx == null || _staticNum(sx) == 1.0;
           final okY = sy == null || _staticNum(sy) == 1.0;
           if ((s != null || sx != null || sy != null) && okS && okX && okY) return child;
         }
       case 'Opacity':
-        if (c.named.keys.every((k) => k == 'opacity' || k == 'child') && _staticNum(c.named['opacity']) == 1.0) {
+        if (c.named.keys.every((k) => k == 'opacity' || k == 'child') &&
+            !_hasProtectedNode(c.named['opacity'], protected) &&
+            _staticNum(c.named['opacity']) == 1.0) {
           return child;
         }
       case 'Padding':
-        if (c.named.keys.every((k) => k == 'padding' || k == 'child')) {
+        if (c.named.keys.every((k) => k == 'padding' || k == 'child') &&
+            !_hasProtectedNode(c.named['padding'], protected)) {
           final pe = _staticEdgeInsets(c.named['padding']);
           if (pe != null && _sameQuad(pe, (0.0, 0.0, 0.0, 0.0))) return child;
         }
@@ -840,6 +867,7 @@ extension _Peephole on Emitter {
       case 'IntrinsicWidth' || 'IntrinsicHeight':
         if (c.named.keys.every((k) => k == 'child') &&
             child is Call &&
+            !protected.contains(child) &&
             child.name == c.name &&
             child.pos.isEmpty &&
             child.named['key'] == null &&
@@ -847,27 +875,50 @@ extension _Peephole on Emitter {
           return child;
         }
       case 'DecoratedBox':
-        if (c.named.keys.every((k) => k == 'decoration' || k == 'child')) {
+        if (c.named.keys.every((k) => k == 'decoration' || k == 'child') &&
+            !_hasProtectedNode(c.named['decoration'], protected)) {
           final d = c.named['decoration'];
           final innerD = d is Tok ? d.value : d;
           if (innerD is Call && innerD.name == 'BoxDecoration' && innerD.pos.isEmpty && innerD.named.isEmpty) {
             return child;
           }
+          if (innerD is Call &&
+              innerD.name == 'LayeredDecoration' &&
+              innerD.pos.length == 1 &&
+              innerD.named.isEmpty &&
+              innerD.pos.single is ListX) {
+            final layers = (innerD.pos.single as ListX).items;
+            if (layers.isEmpty) return child;
+            if (layers.length == 1) {
+              return _pruneIdentity(c.rebuild(named: {...c.named, 'decoration': layers.single}), protected: protected);
+            }
+          }
         }
       case 'ClipRect':
         if (c.named.keys.every((k) => k == 'child') &&
             child is Call &&
+            !protected.contains(child) &&
             child.name == 'SingleChildScrollView' &&
             child.named['clipBehavior'] == null) {
           return child;
         }
       case 'ConstrainedBox':
-        if (c.named.keys.every((k) => k == 'constraints' || k == 'child')) {
-          final k = c.named['constraints'];
-          final innerK = k is Tok ? k.value : k;
-          if (innerK is Call && innerK.name == 'BoxConstraints' && innerK.pos.isEmpty && innerK.named.isEmpty) {
-            return child;
-          }
+        if (c.named.keys.every((k) => k == 'constraints' || k == 'child') &&
+            !_hasProtectedNode(c.named['constraints'], protected) &&
+            _isIdentityBoxConstraints(c.named['constraints'])) {
+          return child;
+        }
+      case 'Container':
+        if (c.named.keys.every((k) => k == 'child')) return child;
+        if (c.named['constraints'] != null &&
+            !_hasProtectedNode(c.named['constraints'], protected) &&
+            _isIdentityBoxConstraints(c.named['constraints'])) {
+          final nextNamed = {
+            for (final e in c.named.entries)
+              if (e.key != 'constraints') e.key: e.value,
+          };
+          if (nextNamed.keys.every((k) => k == 'child')) return child;
+          return c.rebuild(named: nextNamed);
         }
     }
     return c;
@@ -1086,7 +1137,10 @@ extension _Peephole on Emitter {
         case ForX f:
           final nb = rewrite(f.body);
           final nd = f.data == null ? null : rewrite(f.data!);
-          if (f.count == null && f.countExpr == null && !usesBinder(nb, f.binder)) {
+          if (f.count == null &&
+              f.countExpr == null &&
+              !usesBinder(nb, f.binder) &&
+              (f.indexBinder == null || !usesBinder(nb, f.indexBinder!))) {
             if (nd is TypedListX) {
               changed = true;
               out = ForX.repeat(nd.items.length, nb);
@@ -1239,14 +1293,23 @@ extension _Peephole on Emitter {
   /// Final post-extraction widget cleanup sweep:
   /// 1) Unwraps nested `ListenableBuilder`s subscribing only to listenables
   ///    already active in an enclosing `ListenableBuilder` of the same widget.
-  /// 2) Merges adjacent `MouseRegion -> MouseRegion` wrappers and drops
-  ///    cursor-only `MouseRegion(cursor: click)` directly wrapping `HtmlLink`.
-  /// 3) Bottom-up `Container` fusion peeling un-extracted inline `Ref`s while
+  /// 2) Top-down propagation of provably opaque background color & same-bounds
+  ///    rectangular clip status to strip duplicate `ColoredBox`/`ClipRect`.
+  /// 3) Post-state `_pruneIdentity` (including default `BoxConstraints`, no-op
+  ///    `Opacity(1)`, `Padding(zero)`, `Transform.translate(zero)`).
+  /// 4) Collapses nested `DecoratedBox` chains (non-overlapping `BoxDecoration`
+  ///    merge + `LayeredDecoration([d1, d2, ...])` + `DecoratedBox->Padding`).
+  /// 5) Safe single-child `Stack`/`Row`/`Column`/`FlexLine` unwrapping and
+  ///    `IntrinsicWidth/IntrinsicHeight -> Align(.topLeft) -> SvgPicture` cleanup.
+  /// 6) Complementary responsive branch prefix/suffix factoring in `ListX`.
+  /// 7) Bottom-up `Container` fusion peeling un-extracted inline `Ref`s while
   ///    preserving AST object identity for `subst`-keyed parameter nodes.
   void _fuseContainersFinal() {
     final protected = Set<X>.identity();
+    final defsByName = <String, _Def>{};
     for (final d in _defs) {
       protected.addAll(d.subst.keys);
+      defsByName[d.name] = d;
     }
 
     Set<String>? listenableLeaves(X? x) {
@@ -1268,11 +1331,463 @@ extension _Peephole on Emitter {
       return rendered.isEmpty ? null : {rendered};
     }
 
-    X walk(X x, Set<String> activeListenables) {
+    bool isDefaultBgPosition(X? pos) =>
+        pos == null || (pos is Lit && (pos.code == 'DecorationPosition.background' || pos.code == '.background'));
+
+    bool isNonPositionedWidget(X item, {int depth = 0}) {
+      if (depth > 4) return false;
+      if (item is Cond || item is ForX || item is Pick || item is Sel) return false;
+      var cur = item;
+      while ((cur is Ref && cur.call == null) || cur is Named) {
+        cur = cur is Ref ? cur.body : (cur as Named).inner;
+      }
+      if (cur is Ref && cur.call != null) {
+        final def = defsByName[cur.call!.name];
+        return def != null && isNonPositionedWidget(def.body, depth: depth + 1);
+      }
+      if (cur is Call) {
+        if (defsByName[cur.name] case final def?) {
+          return isNonPositionedWidget(def.body, depth: depth + 1);
+        }
+        if (const {
+          'Positioned',
+          'Positioned.fill',
+          'Positioned.directional',
+          'Positioned.fromRect',
+          'Positioned.fromRelativeRect',
+          'AnimatedPositioned',
+          'PositionedDirectional',
+        }.contains(cur.name)) {
+          return false;
+        }
+        return true;
+      }
+      return false;
+    }
+
+    bool isFlexItemWrapper(X item, {int depth = 0}) {
+      if (depth > 4) return true;
+      var cur = item;
+      while ((cur is Ref && cur.call == null) || cur is Named) {
+        cur = cur is Ref ? cur.body : (cur as Named).inner;
+      }
+      if (cur is Ref && cur.call != null) {
+        final def = defsByName[cur.call!.name];
+        return def == null || isFlexItemWrapper(def.body, depth: depth + 1);
+      }
+      if (cur is Call) {
+        if (defsByName[cur.name] case final def?) {
+          return isFlexItemWrapper(def.body, depth: depth + 1);
+        }
+        return const {'Expanded', 'Flexible', 'FlexCell', 'Sticky', 'Lifted'}.contains(cur.name);
+      }
+      return true;
+    }
+
+    bool isBoundedNonExpandingChild(X item) {
+      var cur = item;
+      while ((cur is Ref && cur.call == null) || cur is Named) {
+        cur = cur is Ref ? cur.body : (cur as Named).inner;
+      }
+      if (cur is! Call) return false;
+      if (cur.name == 'SizedBox' || cur.name == 'Container') {
+        final w = cur.named['width'];
+        if (w != null && Emitter._staticNum(w) != null) return true;
+      }
+      if (cur.name == 'SvgPicture.string') {
+        return Emitter._staticNum(cur.named['width']) != null && Emitter._staticNum(cur.named['height']) != null;
+      }
+      if (cur.name == 'IntrinsicWidth') return true;
+      if ((cur.name == 'Text' || cur.name == 'Text.rich') && cur.named['softWrap']?.render(true) == 'false') {
+        return true;
+      }
+      return false;
+    }
+
+    bool isFixedSizeChild(X item) {
+      var cur = item;
+      while ((cur is Ref && cur.call == null) || cur is Named) {
+        cur = cur is Ref ? cur.body : (cur as Named).inner;
+      }
+      if (cur is! Call) return false;
+      if (cur.name == 'SizedBox' || cur.name == 'Container' || cur.name == 'SvgPicture.string') {
+        final w = Emitter._staticNum(cur.named['width']);
+        final h = Emitter._staticNum(cur.named['height']);
+        return w != null && w.isFinite && h != null && h.isFinite;
+      }
+      return false;
+    }
+
+    bool isLitOneOf(X? x, Set<String> vals) => x is Lit && vals.contains(x.code.trim());
+    bool isNullOrFalse(X? x) => x == null || (x is Lit && x.code.trim() == 'false');
+
+    // Merges two background `BoxDecoration`s into ONE stock `BoxDecoration`
+    // when they have identical shape/borderRadius, disjoint paint keys, and
+    // strictly increasing Flutter BoxDecoration paint order:
+    //   1: boxShadow < 2: color/gradient (mutually exclusive!) < 3: image < 4: border.
+    Call? tryMergeBoxDecorations(X rawOuter, X rawInner) {
+      if (_hasProtectedNode(rawOuter, protected) || _hasProtectedNode(rawInner, protected)) return null;
+      final dOuter = rawOuter is Tok ? rawOuter.value : rawOuter;
+      final dInner = rawInner is Tok ? rawInner.value : rawInner;
+      if (dOuter is! Call || dOuter.name != 'BoxDecoration' || dOuter.pos.isNotEmpty) return null;
+      if (dInner is! Call || dInner.name != 'BoxDecoration' || dInner.pos.isNotEmpty) return null;
+      if (dOuter.named['backgroundBlendMode'] != null || dInner.named['backgroundBlendMode'] != null) return null;
+      final s1 = dOuter.named['shape'], s2 = dInner.named['shape'];
+      if ((s1 == null) != (s2 == null) || (s1 != null && !_same(s1, s2))) return null;
+      final r1 = dOuter.named['borderRadius'], r2 = dInner.named['borderRadius'];
+      if ((r1 == null) != (r2 == null) || (r1 != null && !_same(r1, r2))) return null;
+
+      int? stageOf(String key) => switch (key) {
+        'boxShadow' => 1,
+        'color' || 'gradient' => 2,
+        'image' => 3,
+        'border' => 4,
+        'borderRadius' || 'shape' => 0,
+        _ => null,
+      };
+      var maxOuter = 0;
+      var minInner = 99;
+      for (final k in dOuter.named.keys) {
+        final st = stageOf(k);
+        if (st == null) return null;
+        if (st > 0 && st > maxOuter) maxOuter = st;
+      }
+      for (final k in dInner.named.keys) {
+        final st = stageOf(k);
+        if (st == null) return null;
+        if (st > 0) {
+          if (dOuter.named.containsKey(k)) return null;
+          if (st < minInner) minInner = st;
+        }
+      }
+      if (maxOuter == 0 || minInner == 99) {
+        // One of them only has shape/borderRadius (no paint).
+        return Call('BoxDecoration', named: {...dOuter.named, ...dInner.named}, ctorConst: dOuter.ctorConst && dInner.ctorConst);
+      }
+      if (maxOuter >= minInner) return null;
+      return Call('BoxDecoration', named: {...dOuter.named, ...dInner.named}, ctorConst: dOuter.ctorConst && dInner.ctorConst);
+    }
+
+    List<X> flattenDecorationLayers(X deco) {
+      if (deco is Call &&
+          deco.name == 'LayeredDecoration' &&
+          deco.pos.length == 1 &&
+          deco.named.isEmpty &&
+          deco.pos.single is ListX) {
+        return [...(deco.pos.single as ListX).items];
+      }
+      return [deco];
+    }
+
+    // Collapses a list of stacked background decorations into minimal layers:
+    // merges adjacent compatible `BoxDecoration`s, and emits `LayeredDecoration`
+    // when >= 2 layers remain.
+    X combineBackgroundDecorations(X dOuter, X dInner) {
+      final raw = [...flattenDecorationLayers(dOuter), ...flattenDecorationLayers(dInner)];
+      final merged = <X>[];
+      for (final layer in raw) {
+        if (merged.isNotEmpty) {
+          if (tryMergeBoxDecorations(merged.last, layer) case final combined?) {
+            merged[merged.length - 1] = combined;
+            continue;
+          }
+        }
+        merged.add(layer);
+      }
+      if (merged.length == 1) return merged.single;
+      _usesCssBox = true;
+      return _cssBox(Call('LayeredDecoration', pos: [ListX(merged)]), 'layered decorations');
+    }
+
+    // Peels `IntrinsicWidth`/`IntrinsicHeight` off `Align(alignment: .topLeft)`
+    // wrapping a fixed-size SVG by stamping unit `widthFactor`/`heightFactor`
+    // onto the `Align` so loose parents never expand the `Align` past the SVG.
+    Call? stampAlignUnitFactor(Call root, {required bool setWidth, required bool setHeight}) {
+      if (root.name == 'Align' &&
+          root.pos.isEmpty &&
+          root.named['key'] == null &&
+          root.named['child'] != null &&
+          root.named.keys.every((k) => k == 'alignment' || k == 'widthFactor' || k == 'heightFactor' || k == 'child')) {
+        final alignX = root.named['alignment'];
+        final alignCode = alignX is Lit ? alignX.code.trim() : null;
+        if (alignCode == 'Alignment.topLeft' || alignCode == '.topLeft') {
+          return root.rebuild(
+            named: {
+              ...root.named,
+              if (setWidth && root.named['widthFactor'] == null) 'widthFactor': const Lit('1'),
+              if (setHeight && root.named['heightFactor'] == null) 'heightFactor': const Lit('1'),
+            },
+          );
+        }
+        return null;
+      }
+      if (_pureLayoutProxyWrappers.contains(root.name) && root.named['child'] is Call) {
+        final inner = stampAlignUnitFactor(root.named['child']! as Call, setWidth: setWidth, setHeight: setHeight);
+        if (inner != null) return root.rebuild(named: {...root.named, 'child': inner});
+      }
+      return null;
+    }
+
+    bool containsPlainAlign(X x) {
+      X? cur = x;
+      while (cur != null) {
+        if (cur is Ref && cur.call == null) {
+          cur = cur.body;
+          continue;
+        }
+        if (cur is Named) {
+          cur = cur.inner;
+          continue;
+        }
+        if (cur is! Call) return false;
+        if (cur.name == 'Align') return true;
+        if (_pureLayoutProxyWrappers.contains(cur.name)) {
+          cur = cur.named['child'];
+          continue;
+        }
+        return false;
+      }
+      return false;
+    }
+
+    // Checks if two `Cond.test` strings are mutually exclusive & exhaustive
+    // complementary responsive width guards (e.g. `width >= 768` vs
+    // `width < 768`, optionally sharing a leading `P && ...` guard).
+    ({String? sharedGuard})? complementaryCondTests(Cond a, Cond b) {
+      final t1 = a.test.trim();
+      final t2 = b.test.trim();
+      if (t1 == t2 || t1.contains('||') || t2.contains('||')) return null;
+
+      bool isWidthComplement(String x, String y) {
+        final geRx = RegExp(r'^([A-Za-z_][A-Za-z0-9_.]*)\s*>=\s*(\d+(?:\.\d+)?)$');
+        final ltRx = RegExp(r'^([A-Za-z_][A-Za-z0-9_.]*)\s*<\s*(\d+(?:\.\d+)?)$');
+        final gtRx = RegExp(r'^([A-Za-z_][A-Za-z0-9_.]*)\s*>\s*(\d+(?:\.\d+)?)$');
+        final leRx = RegExp(r'^([A-Za-z_][A-Za-z0-9_.]*)\s*<=\s*(\d+(?:\.\d+)?)$');
+        bool pair(RegExp r1, RegExp r2) {
+          if (r1.firstMatch(x) case final m1?) {
+            if (r2.firstMatch(y) case final m2?) {
+              return m1[1] == m2[1] && m1[2] == m2[2];
+            }
+          }
+          if (r2.firstMatch(x) case final m1?) {
+            if (r1.firstMatch(y) case final m2?) {
+              return m1[1] == m2[1] && m1[2] == m2[2];
+            }
+          }
+          return false;
+        }
+
+        return pair(geRx, ltRx) || pair(gtRx, leRx);
+      }
+
+      if (isWidthComplement(t1, t2)) return (sharedGuard: null);
+
+      final p1 = t1.split('&&').map((s) => s.trim()).toList();
+      final p2 = t2.split('&&').map((s) => s.trim()).toList();
+      if (p1.length == p2.length && p1.length >= 2) {
+        final diffIdx = <int>[];
+        for (var k = 0; k < p1.length; k++) {
+          if (p1[k] != p2[k]) diffIdx.add(k);
+        }
+        if (diffIdx.length == 1 && isWidthComplement(p1[diffIdx.single], p2[diffIdx.single])) {
+          final shared = [
+            for (var k = 0; k < p1.length; k++)
+              if (k != diffIdx.single) p1[k],
+          ].join(' && ');
+          return (sharedGuard: shared);
+        }
+      }
+      return null;
+    }
+
+    // Factors common prefixes/suffixes (or identical children) across adjacent
+    // complementary `if (w >= X)` / `if (w < X)` Cond runs inside a `ListX`.
+    List<X>? factorComplementaryBranches(List<X> items, Map<X, X>? subst, Map<String, String>? owners) {
+      if (items.length < 2) return null;
+      var current = items;
+      var anyChanged = false;
+      var passChanged = true;
+      while (passChanged) {
+        passChanged = false;
+        final out = <X>[];
+        var i = 0;
+        while (i < current.length) {
+          if (current[i] is! Cond) {
+            out.add(current[i++]);
+            continue;
+          }
+          final c1 = current[i] as Cond;
+          final run1 = <Cond>[c1];
+          var j = i + 1;
+          while (j < current.length && current[j] is Cond && (current[j] as Cond).test == c1.test) {
+            run1.add(current[j] as Cond);
+            j++;
+          }
+          if (j >= current.length || current[j] is! Cond) {
+            out.addAll(run1);
+            i = j;
+            continue;
+          }
+          final c2 = current[j] as Cond;
+          final comp = complementaryCondTests(c1, c2);
+          if (comp == null) {
+            out.addAll(run1);
+            i = j;
+            continue;
+          }
+          final run2 = <Cond>[c2];
+          var k = j + 1;
+          while (k < current.length && current[k] is Cond && (current[k] as Cond).test == c2.test) {
+            run2.add(current[k] as Cond);
+            k++;
+          }
+
+          bool sameItem(Cond x, Cond y) =>
+              !protected.contains(x) &&
+              !protected.contains(y) &&
+              !protected.contains(x.item) &&
+              !protected.contains(y.item) &&
+              _exprKey(x.item, subst: subst, owners: owners) == _exprKey(y.item, subst: subst, owners: owners);
+
+          var pref = 0;
+          while (pref < run1.length && pref < run2.length && sameItem(run1[pref], run2[pref])) {
+            pref++;
+          }
+          var suff = 0;
+          while (suff < run1.length - pref &&
+              suff < run2.length - pref &&
+              sameItem(run1[run1.length - 1 - suff], run2[run2.length - 1 - suff])) {
+            suff++;
+          }
+          if (pref == 0 && suff == 0) {
+            out.addAll(run1);
+            i = j;
+            continue;
+          }
+
+          X wrapFactored(Cond src) =>
+              comp.sharedGuard == null ? src.item : Cond(comp.sharedGuard!, src.item, emitterOwned: src.emitterOwned);
+
+          for (var p = 0; p < pref; p++) {
+            out.add(wrapFactored(run1[p]));
+          }
+          for (var p = pref; p < run1.length - suff; p++) {
+            out.add(run1[p]);
+          }
+          for (var p = pref; p < run2.length - suff; p++) {
+            out.add(run2[p]);
+          }
+          for (var s = suff - 1; s >= 0; s--) {
+            out.add(wrapFactored(run1[run1.length - 1 - s]));
+          }
+          passChanged = true;
+          anyChanged = true;
+          i = k;
+        }
+        current = out;
+      }
+      return anyChanged ? current : null;
+    }
+
+    const bgPassthroughWrappers = {
+      'SingleChildScrollView',
+      'Align',
+      'Center',
+      'FractionallySizedBox',
+      'DefaultTextStyle',
+      'DefaultTextStyle.merge',
+      'ConstrainedBox',
+      'SizedBox',
+      'Padding',
+      'ClipRect',
+      'ClipRRect',
+      'ClipBox',
+      'MouseRegion',
+      'Listener',
+      'GestureDetector',
+      'Focus',
+      'Semantics',
+      'ExcludeSemantics',
+      'IgnorePointer',
+      'MediaQuery',
+      'Directionality',
+      'SafeArea',
+      'ScrollBox',
+      'KeyedSubtree',
+    };
+
+    const sameBoundsClipWrappers = {
+      'ColoredBox',
+      'DecoratedBox',
+      'DefaultTextStyle',
+      'DefaultTextStyle.merge',
+      'MouseRegion',
+      'Listener',
+      'GestureDetector',
+      'Focus',
+      'Semantics',
+      'ExcludeSemantics',
+      'IgnorePointer',
+      'MediaQuery',
+      'Directionality',
+      'KeyedSubtree',
+    };
+
+    const layoutPassthroughWrappers = {
+      'Padding',
+      'DecoratedBox',
+      'ColoredBox',
+      'ClipRect',
+      'ClipRRect',
+      'MouseRegion',
+      'Listener',
+      'GestureDetector',
+      'Focus',
+      'DefaultTextStyle',
+      'DefaultTextStyle.merge',
+      'Opacity',
+      'Semantics',
+      'ExcludeSemantics',
+      'IgnorePointer',
+      'KeyedSubtree',
+    };
+
+    X walk(
+      X x,
+      Set<String> activeListenables, {
+      Map<X, X>? subst,
+      Map<String, String>? owners,
+      X? enclosingOpaqueBg,
+      bool enclosingClipRect = false,
+      bool tightWidth = false,
+      bool looseWidth = false,
+      bool unboundedHeight = false,
+    }) {
       if (protected.contains(x)) return x;
       switch (x) {
         case Sel s:
-          final on = walk(s.on, activeListenables), off = walk(s.off, activeListenables);
+          final on = walk(
+            s.on,
+            activeListenables,
+            subst: subst,
+            owners: owners,
+            enclosingOpaqueBg: enclosingOpaqueBg,
+            enclosingClipRect: enclosingClipRect,
+            tightWidth: tightWidth,
+            looseWidth: looseWidth,
+            unboundedHeight: unboundedHeight,
+          );
+          final off = walk(
+            s.off,
+            activeListenables,
+            subst: subst,
+            owners: owners,
+            enclosingOpaqueBg: enclosingOpaqueBg,
+            enclosingClipRect: enclosingClipRect,
+            tightWidth: tightWidth,
+            looseWidth: looseWidth,
+            unboundedHeight: unboundedHeight,
+          );
           if (identical(on, s.on) && identical(off, s.off)) return s;
           return Sel(s.attr, s.flag, on, off, renames: s.renames, otherOn: s.otherOn);
         case Call c:
@@ -1286,7 +1801,17 @@ extension _Peephole on Emitter {
             final leaves = listenableLeaves(c.named['listenable']);
             if (leaves != null && fn.params.contains(',') && !protected.contains(fn) && !protected.contains(fn.body)) {
               if (leaves.every(activeListenables.contains)) {
-                return walk(fn.body, activeListenables);
+                return walk(
+                  fn.body,
+                  activeListenables,
+                  subst: subst,
+                  owners: owners,
+                  enclosingOpaqueBg: enclosingOpaqueBg,
+                  enclosingClipRect: enclosingClipRect,
+                  tightWidth: tightWidth,
+                  looseWidth: looseWidth,
+                  unboundedHeight: unboundedHeight,
+                );
               }
               final remaining = [
                 for (final l in leaves)
@@ -1304,7 +1829,7 @@ extension _Peephole on Emitter {
                           ))
                   : c.named['listenable']!;
               final nextActive = {...activeListenables, ...leaves};
-              final nb = walk(fn.body, nextActive);
+              final nb = walk(fn.body, nextActive, subst: subst, owners: owners);
               if (identical(nb, fn.body) && identical(trimmedListenable, c.named['listenable'])) return c;
               return Call(
                 c.name,
@@ -1313,11 +1838,118 @@ extension _Peephole on Emitter {
               )..why = c.why;
             }
           }
+
+          // 1b) Top-down opaque root ColoredBox & same-bounds ClipRect stripping.
+          if (!options.referenceOnly && c.pos.isEmpty && c.named['key'] == null) {
+            if (c.name == 'ColoredBox' &&
+                c.named['color'] != null &&
+                !_hasProtectedNode(c.named['color'], protected) &&
+                c.named['child'] != null &&
+                c.named.keys.every((k) => k == 'color' || k == 'child') &&
+                enclosingOpaqueBg != null &&
+                _same(enclosingOpaqueBg, c.named['color']!)) {
+              return walk(
+                c.named['child']!,
+                activeListenables,
+                subst: subst,
+                owners: owners,
+                enclosingOpaqueBg: enclosingOpaqueBg,
+                enclosingClipRect: enclosingClipRect,
+                tightWidth: tightWidth,
+                looseWidth: looseWidth,
+                unboundedHeight: unboundedHeight,
+              );
+            }
+            if (c.name == 'ClipRect' &&
+                c.named['clipper'] == null &&
+                !_hasProtectedNode(c.named['clipBehavior'], protected) &&
+                c.named['child'] != null &&
+                enclosingClipRect &&
+                _isUnconditionalClip(c)) {
+              return walk(
+                c.named['child']!,
+                activeListenables,
+                subst: subst,
+                owners: owners,
+                enclosingOpaqueBg: enclosingOpaqueBg,
+                enclosingClipRect: true,
+                tightWidth: tightWidth,
+                looseWidth: looseWidth,
+                unboundedHeight: unboundedHeight,
+              );
+            }
+          }
+
+          // Compute child propagation state for `child` / `children`.
+          X? childBg;
+          if (c.name == 'ColoredBox' &&
+              c.pos.isEmpty &&
+              c.named['color'] != null &&
+              !_hasProtectedNode(c.named['color'], protected)) {
+            childBg = _isProvablyOpaqueColor(c.named['color']) ? c.named['color'] : null;
+          } else if (bgPassthroughWrappers.contains(c.name)) {
+            childBg = enclosingOpaqueBg;
+          }
+
+          bool childClip = false;
+          if ((c.name == 'ClipRect' || c.name == 'ClipRRect') &&
+              c.pos.isEmpty &&
+              c.named['clipper'] == null &&
+              !_hasProtectedNode(c.named['clipBehavior'], protected) &&
+              _isUnconditionalClip(c)) {
+            childClip = true;
+          } else if (sameBoundsClipWrappers.contains(c.name)) {
+            childClip = enclosingClipRect;
+          }
+
+          var childTightW = false;
+          var childLooseW = false;
+          var childUnboundedH = false;
+          if (c.name == 'Column' && c.pos.isEmpty) {
+            final cross = c.named['crossAxisAlignment'];
+            if (isLitOneOf(cross, const {'CrossAxisAlignment.stretch', '.stretch'})) {
+              childTightW = true;
+            } else if (cross == null ||
+                isLitOneOf(cross, const {
+                  'CrossAxisAlignment.start',
+                  '.start',
+                  'CrossAxisAlignment.center',
+                  '.center',
+                  'CrossAxisAlignment.end',
+                  '.end',
+                })) {
+              childLooseW = true;
+            }
+            childUnboundedH = true;
+          } else if (c.name == 'SingleChildScrollView' && c.pos.isEmpty) {
+            final dir = c.named['scrollDirection'];
+            if (dir == null || isLitOneOf(dir, const {'Axis.vertical', '.vertical'})) {
+              childUnboundedH = true;
+            }
+          } else if (layoutPassthroughWrappers.contains(c.name)) {
+            childTightW = tightWidth;
+            childLooseW = looseWidth;
+            childUnboundedH = unboundedHeight;
+          } else if ((c.name == 'SizedBox' || c.name == 'Container') &&
+              c.pos.isEmpty &&
+              c.named['alignment'] == null &&
+              c.named['height'] == null &&
+              Emitter._staticNum(c.named['width']) != null) {
+            childTightW = true;
+            childUnboundedH = unboundedHeight;
+          } else if ((c.name == 'Align' || c.name == 'Center') &&
+              c.pos.isEmpty &&
+              c.named['widthFactor'] == null &&
+              c.named['heightFactor'] == null) {
+            childLooseW = true;
+            childUnboundedH = unboundedHeight;
+          }
+
           var diff = false;
           final pos = [
             for (final p in c.pos)
               () {
-                final np = walk(p, activeListenables);
+                final np = walk(p, activeListenables, subst: subst, owners: owners);
                 if (!identical(np, p)) diff = true;
                 return np;
               }(),
@@ -1326,8 +1958,11 @@ extension _Peephole on Emitter {
           final baseCall = c.name.contains('<') ? c.name.substring(0, c.name.indexOf('<')) : c.name;
           final preservesListenables = const {
             '_Interact',
+            'Interact',
             '_FocusWithin',
+            'FocusWithin',
             '_FocusState',
+            'FocusState',
             'LayoutBuilder',
             'TweenAnimationBuilder',
             'AnimatedBuilder',
@@ -1335,16 +1970,46 @@ extension _Peephole on Emitter {
           }.contains(baseCall);
           for (final e in c.named.entries) {
             final v = e.value;
-            final nv = (e.key == 'builder' && preservesListenables && v is Fn && !protected.contains(v))
-                ? () {
-                    final nb = walk(v.body, activeListenables);
-                    return identical(nb, v.body) ? v : Fn(v.params, nb);
-                  }()
-                : walk(v, activeListenables);
+            final X nv;
+            if (e.key == 'builder' && preservesListenables && v is Fn && !protected.contains(v)) {
+              final nb = walk(v.body, activeListenables, subst: subst, owners: owners);
+              nv = identical(nb, v.body) ? v : Fn(v.params, nb);
+            } else if (e.key == 'child') {
+              nv = walk(
+                v,
+                activeListenables,
+                subst: subst,
+                owners: owners,
+                enclosingOpaqueBg: childBg,
+                enclosingClipRect: childClip,
+                tightWidth: childTightW,
+                looseWidth: childLooseW,
+                unboundedHeight: childUnboundedH,
+              );
+            } else if (e.key == 'children') {
+              nv = walk(
+                v,
+                activeListenables,
+                subst: subst,
+                owners: owners,
+                tightWidth: childTightW,
+                looseWidth: childLooseW,
+                unboundedHeight: childUnboundedH,
+              );
+            } else {
+              nv = walk(v, activeListenables, subst: subst, owners: owners);
+            }
             if (!identical(nv, v)) diff = true;
             named[e.key] = nv;
           }
           var cur = diff ? c.rebuild(pos: pos, named: named) : c;
+
+          // 1c) Post-state identity pruning (`Opacity(1)`, `Padding(zero)`,
+          //     `Transform.translate(zero)`, default `ConstrainedBox`, etc.).
+          final prePruned = _pruneIdentity(cur, protected: protected);
+          if (prePruned is! Call) return prePruned;
+          cur = prePruned;
+
           final rawChild = cur.named['child'];
           if (rawChild != null && !protected.contains(rawChild)) {
             var peeled = rawChild;
@@ -1403,7 +2068,8 @@ extension _Peephole on Emitter {
               // 2b) Collapse redundant nested IntrinsicWidth/IntrinsicHeight wrappers,
               // redundant IntrinsicWidth around naturally content-wide Text, and
               // redundant IntrinsicWidth/IntrinsicHeight around fixed finite-size
-              // SvgPicture.string (directly or through pure RenderProxyBox wrappers).
+              // SvgPicture.string (directly, through pure RenderProxyBox wrappers,
+              // or through Align(alignment: .topLeft) with unit factors).
               if ((cur.name == 'IntrinsicWidth' || cur.name == 'IntrinsicHeight') &&
                   cur.pos.isEmpty &&
                   cur.named['key'] == null &&
@@ -1419,7 +2085,16 @@ extension _Peephole on Emitter {
                   return peeled;
                 }
                 if (_isFixedSizeSvgThroughProxy(peeled)) {
-                  return peeled;
+                  if (containsPlainAlign(peeled)) {
+                    final stamped = stampAlignUnitFactor(
+                      peeled,
+                      setWidth: cur.name == 'IntrinsicWidth',
+                      setHeight: cur.name == 'IntrinsicHeight',
+                    );
+                    if (stamped != null) return stamped;
+                  } else {
+                    return peeled;
+                  }
                 }
               }
               // 2c) Fuse redundant back-to-back ClipRect / ClipRRect wrappers
@@ -1467,8 +2142,6 @@ extension _Peephole on Emitter {
                     box2.named['height'] != null &&
                     _same(cur.named['width']!, box2.named['width']!) &&
                     _same(cur.named['height']!, box2.named['height']!)) {
-                  // Read-only probe through extracted Refs and DefaultTextStyle wrappers
-                  // to detect when the Container's body already starts with a ClipRect/ClipRRect.
                   var innerClip = box2.named['child'];
                   for (var hops = 0; hops < 4; hops++) {
                     if (innerClip is Ref) {
@@ -1490,8 +2163,7 @@ extension _Peephole on Emitter {
                 }
               }
               // 2e) Collapse duplicate nested ColoredBox(C) -> ColoredBox(C) and
-              // ColoredBox(C) -> ClipRect -> ColoredBox(C) chains (pure proxy boxes
-              // sharing identical layout bounds).
+              // ColoredBox(C) -> ClipRect -> ColoredBox(C) chains (provably opaque).
               if (cur.name == 'ColoredBox' &&
                   cur.pos.isEmpty &&
                   cur.named['key'] == null &&
@@ -1502,6 +2174,7 @@ extension _Peephole on Emitter {
                   peeled.named['key'] == null) {
                 if (peeled.name == 'ColoredBox' &&
                     peeled.named['color'] != null &&
+                    _isProvablyOpaqueColor(cur.named['color']) &&
                     _same(cur.named['color']!, peeled.named['color']!) &&
                     peeled.named['child'] != null) {
                   cur = Call(
@@ -1511,7 +2184,8 @@ extension _Peephole on Emitter {
                   )..why = cur.why ?? peeled.why;
                 } else if (peeled.name == 'ClipRect' &&
                     peeled.named['clipper'] == null &&
-                    peeled.named['child'] != null) {
+                    peeled.named['child'] != null &&
+                    _isProvablyOpaqueColor(cur.named['color'])) {
                   var innerBox = peeled.named['child']!;
                   while (innerBox is Ref && innerBox.call == null) {
                     innerBox = innerBox.body;
@@ -1607,21 +2281,331 @@ extension _Peephole on Emitter {
                   }
                 }
               }
-              // 3) Bottom-up Container fusion.
+              // 2g) Collapse nested background decoration stacks into either a
+              // single merged `BoxDecoration` (when disjoint & order-preserving)
+              // or `LayeredDecoration([...])`, covering `DecoratedBox -> DecoratedBox`,
+              // `DecoratedBox -> Container`, `Container -> DecoratedBox`,
+              // `Container -> Container`, and `ColoredBox -> DecoratedBox` with
+              // strict border-padding equivalence.
+              bool isZeroBorderDeco(X? d) {
+                if (d == null || _hasProtectedNode(d, protected)) return false;
+                final bw = _staticBorderWidths(d);
+                return bw != null && _sameQuad(bw, (0.0, 0.0, 0.0, 0.0));
+              }
+
+              Call collapseLayeredStacks(Call start) {
+                var out = start;
+                if (options.referenceOnly || out.pos.isNotEmpty || out.named['key'] != null) return out;
+                for (var iter = 0; iter < 6; iter++) {
+                  final rawC = out.named['child'];
+                  if (rawC == null || protected.contains(rawC)) break;
+                  var inner = rawC;
+                  while (inner is Ref && inner.call == null) {
+                    inner = inner.body;
+                  }
+                  if (protected.contains(inner) || inner is! Call || inner.pos.isNotEmpty || inner.named['key'] != null) {
+                    break;
+                  }
+                  // Case 1: DecoratedBox(bg) -> DecoratedBox(bg)
+                  if (out.name == 'DecoratedBox' &&
+                      isDefaultBgPosition(out.named['position']) &&
+                      out.named['decoration'] != null &&
+                      !_hasProtectedNode(out.named['decoration'], protected) &&
+                      inner.name == 'DecoratedBox' &&
+                      isDefaultBgPosition(inner.named['position']) &&
+                      inner.named['decoration'] != null &&
+                      !_hasProtectedNode(inner.named['decoration'], protected)) {
+                    final combined = combineBackgroundDecorations(out.named['decoration']!, inner.named['decoration']!);
+                    out = Call(
+                      'DecoratedBox',
+                      named: {
+                        'decoration': combined,
+                        if (inner.named['child'] != null) 'child': inner.named['child']!,
+                      },
+                      ctorConst: out.ctorConst && inner.ctorConst,
+                    )..why = out.why ?? inner.why;
+                    continue;
+                  }
+                  // Case 2: DecoratedBox(zero-border bg) -> Container(no margin/transform/clip/fg)
+                  if (out.name == 'DecoratedBox' &&
+                      isDefaultBgPosition(out.named['position']) &&
+                      isZeroBorderDeco(out.named['decoration']) &&
+                      inner.name == 'Container' &&
+                      inner.named['margin'] == null &&
+                      inner.named['transform'] == null &&
+                      inner.named['transformAlignment'] == null &&
+                      inner.named['clipBehavior'] == null &&
+                      inner.named['foregroundDecoration'] == null &&
+                      (inner.named['decoration'] != null || inner.named['color'] != null)) {
+                    final innerDeco = inner.named['decoration'] ??
+                        Call('BoxDecoration', named: {'color': inner.named['color']!});
+                    if (!_hasProtectedNode(innerDeco, protected)) {
+                      final combined = combineBackgroundDecorations(out.named['decoration']!, innerDeco);
+                      final nextNamed = <String, X>{
+                        for (final e in inner.named.entries)
+                          if (e.key != 'color' && e.key != 'decoration') e.key: e.value,
+                        'decoration': combined,
+                      };
+                      out = Call('Container', named: nextNamed, ctorConst: false)..why = out.why ?? inner.why;
+                      continue;
+                    }
+                  }
+                  // Case 3: Container(no pad/align/fg/transform/clip, zero-border deco) -> Container(no margin/size/constraints/fg/transform/clip)
+                  if (out.name == 'Container' &&
+                      out.named['padding'] == null &&
+                      out.named['alignment'] == null &&
+                      out.named['foregroundDecoration'] == null &&
+                      out.named['transform'] == null &&
+                      out.named['transformAlignment'] == null &&
+                      out.named['clipBehavior'] == null &&
+                      out.named['color'] == null &&
+                      isZeroBorderDeco(out.named['decoration']) &&
+                      inner.name == 'Container' &&
+                      inner.named['margin'] == null &&
+                      inner.named['width'] == null &&
+                      inner.named['height'] == null &&
+                      inner.named['constraints'] == null &&
+                      inner.named['foregroundDecoration'] == null &&
+                      inner.named['transform'] == null &&
+                      inner.named['transformAlignment'] == null &&
+                      inner.named['clipBehavior'] == null &&
+                      (inner.named['decoration'] != null || inner.named['color'] != null)) {
+                    final innerDeco = inner.named['decoration'] ??
+                        Call('BoxDecoration', named: {'color': inner.named['color']!});
+                    if (!_hasProtectedNode(innerDeco, protected)) {
+                      final combined = combineBackgroundDecorations(out.named['decoration']!, innerDeco);
+                      final nextNamed = <String, X>{
+                        for (final e in out.named.entries)
+                          if (e.key != 'child' && e.key != 'decoration') e.key: e.value,
+                        for (final e in inner.named.entries)
+                          if (e.key != 'color' && e.key != 'decoration') e.key: e.value,
+                        'decoration': combined,
+                      };
+                      out = Call('Container', named: nextNamed, ctorConst: false)..why = out.why ?? inner.why;
+                      continue;
+                    }
+                  }
+                  // Case 4: Container(no pad/align/fg/transform/clip, zero-border deco) -> DecoratedBox(zero-border bg)
+                  if (out.name == 'Container' &&
+                      out.named['padding'] == null &&
+                      out.named['alignment'] == null &&
+                      out.named['foregroundDecoration'] == null &&
+                      out.named['transform'] == null &&
+                      out.named['transformAlignment'] == null &&
+                      out.named['clipBehavior'] == null &&
+                      out.named['color'] == null &&
+                      isZeroBorderDeco(out.named['decoration']) &&
+                      inner.name == 'DecoratedBox' &&
+                      isDefaultBgPosition(inner.named['position']) &&
+                      isZeroBorderDeco(inner.named['decoration'])) {
+                    final combined = combineBackgroundDecorations(out.named['decoration']!, inner.named['decoration']!);
+                    final nextNamed = <String, X>{
+                      for (final e in out.named.entries)
+                        if (e.key != 'child' && e.key != 'decoration') e.key: e.value,
+                      'decoration': combined,
+                      if (inner.named['child'] != null) 'child': inner.named['child']!,
+                    };
+                    out = Call('Container', named: nextNamed, ctorConst: false)..why = out.why ?? inner.why;
+                    continue;
+                  }
+                  // Case 5: ColoredBox -> DecoratedBox(bg)
+                  if (out.name == 'ColoredBox' &&
+                      out.named['color'] != null &&
+                      !_hasProtectedNode(out.named['color'], protected) &&
+                      out.named.keys.every((k) => k == 'color' || k == 'child') &&
+                      inner.name == 'DecoratedBox' &&
+                      isDefaultBgPosition(inner.named['position']) &&
+                      inner.named['decoration'] != null &&
+                      !_hasProtectedNode(inner.named['decoration'], protected)) {
+                    final colorBoxDeco = Call('BoxDecoration', named: {'color': out.named['color']!});
+                    final innerDeco = inner.named['decoration']!;
+                    if (tryMergeBoxDecorations(colorBoxDeco, innerDeco) case final merged?) {
+                      out = Call(
+                        'DecoratedBox',
+                        named: {
+                          'decoration': merged,
+                          if (inner.named['child'] != null) 'child': inner.named['child']!,
+                        },
+                        ctorConst: out.ctorConst && inner.ctorConst,
+                      )..why = out.why ?? inner.why;
+                      continue;
+                    } else {
+                      final unwrappedInner = innerDeco is Tok ? innerDeco.value : innerDeco;
+                      if (unwrappedInner is Call &&
+                          const {'LayeredDecoration', 'GradientBand', 'InnerShadow', 'OuterShadow'}.contains(
+                            unwrappedInner.name,
+                          )) {
+                        final combined = combineBackgroundDecorations(colorBoxDeco, innerDeco);
+                        out = Call(
+                          'DecoratedBox',
+                          named: {
+                            'decoration': combined,
+                            if (inner.named['child'] != null) 'child': inner.named['child']!,
+                          },
+                          ctorConst: out.ctorConst && inner.ctorConst,
+                        )..why = out.why ?? inner.why;
+                        continue;
+                      }
+                    }
+                  }
+                  break;
+                }
+                return out;
+              }
+
+              cur = collapseLayeredStacks(cur);
+              // 3) Bottom-up Container fusion + second layered-stack sweep for
+              //    newly fused `Container` wrappers.
               for (var step = 0; step < 3; step++) {
                 final next = _fuseContainer(cur, peelInlineRefs: true);
                 if (identical(next, cur)) break;
-                cur = next;
+                cur = collapseLayeredStacks(next);
               }
             }
           }
-          return cur;
+
+          // 4) Safe single-child layout unwrapping (`Stack`, `Row`, `Column`, `FlexLine`).
+          if (!options.referenceOnly && cur.pos.isEmpty && cur.named['key'] == null && cur.named['children'] is ListX) {
+            final kidsList = cur.named['children']! as ListX;
+            if (!protected.contains(kidsList) && kidsList.items.length == 1) {
+              final sole = kidsList.items.single;
+              if (!protected.contains(sole) && sole is! Cond && sole is! ForX && sole is! Pick && sole is! Sel) {
+                if (cur.name == 'Stack' &&
+                    cur.named['alignment'] == null &&
+                    cur.named['textDirection'] == null &&
+                    isLitOneOf(cur.named['clipBehavior'], const {'Clip.none', '.none'}) &&
+                    isLitOneOf(cur.named['fit'], const {'StackFit.passthrough', '.passthrough'}) &&
+                    isNonPositionedWidget(sole)) {
+                  return sole;
+                }
+                if (cur.name == 'Row' &&
+                    cur.named['textBaseline'] == null &&
+                    cur.named['verticalDirection'] == null &&
+                    cur.named['textDirection'] == null &&
+                    (cur.named['clipBehavior'] == null ||
+                        isLitOneOf(cur.named['clipBehavior'], const {'Clip.none', '.none'}))) {
+                  final mainA = cur.named['mainAxisAlignment'];
+                  final crossA = cur.named['crossAxisAlignment'];
+                  final mainS = cur.named['mainAxisSize'];
+                  final crossSafe = crossA == null ||
+                      isLitOneOf(crossA, const {
+                        'CrossAxisAlignment.start',
+                        '.start',
+                        'CrossAxisAlignment.center',
+                        '.center',
+                      });
+                  var solePeeled = sole;
+                  while (solePeeled is Ref && solePeeled.call == null) {
+                    solePeeled = solePeeled.body;
+                  }
+                  // Row(children: [Expanded(child: inner)]) under tightWidth + unboundedHeight -> inner.
+                  if (tightWidth &&
+                      unboundedHeight &&
+                      crossSafe &&
+                      (mainA == null || isLitOneOf(mainA, const {'MainAxisAlignment.start', '.start'})) &&
+                      (mainS == null || isLitOneOf(mainS, const {'MainAxisSize.max', '.max'})) &&
+                      solePeeled is Call &&
+                      solePeeled.name == 'Expanded' &&
+                      solePeeled.pos.isEmpty &&
+                      solePeeled.named['key'] == null &&
+                      solePeeled.named['child'] != null) {
+                    return solePeeled.named['child']!;
+                  }
+                  if (!isFlexItemWrapper(sole)) {
+                    // Row(mainAxisAlignment: .center, children: [c]) in Column -> Center(child: c).
+                    if (unboundedHeight &&
+                        (tightWidth || looseWidth) &&
+                        isLitOneOf(mainA, const {'MainAxisAlignment.center', '.center'}) &&
+                        (crossA == null || isLitOneOf(crossA, const {'CrossAxisAlignment.center', '.center'})) &&
+                        (mainS == null || isLitOneOf(mainS, const {'MainAxisSize.max', '.max'})) &&
+                        isBoundedNonExpandingChild(sole)) {
+                      return Call('Center', named: {'child': sole}, ctorConst: cur.ctorConst)..why = cur.why;
+                    }
+                    // Row(mainAxisSize: .min, children: [fixedBox]) under looseWidth + unboundedHeight -> fixedBox.
+                    if (looseWidth &&
+                        unboundedHeight &&
+                        crossSafe &&
+                        isLitOneOf(mainS, const {'MainAxisSize.min', '.min'}) &&
+                        (mainA == null || isLitOneOf(mainA, const {'MainAxisAlignment.start', '.start'})) &&
+                        isFixedSizeChild(sole)) {
+                      return sole;
+                    }
+                  }
+                }
+                if (cur.name == 'Column' &&
+                    cur.named['textBaseline'] == null &&
+                    cur.named['verticalDirection'] == null &&
+                    cur.named['textDirection'] == null &&
+                    (cur.named['clipBehavior'] == null ||
+                        isLitOneOf(cur.named['clipBehavior'], const {'Clip.none', '.none'})) &&
+                    (cur.named['mainAxisAlignment'] == null ||
+                        isLitOneOf(cur.named['mainAxisAlignment'], const {'MainAxisAlignment.start', '.start'})) &&
+                    !isFlexItemWrapper(sole)) {
+                  final crossA = cur.named['crossAxisAlignment'];
+                  final isStretch = isLitOneOf(crossA, const {'CrossAxisAlignment.stretch', '.stretch'});
+                  final isLooseCross = crossA == null ||
+                      isLitOneOf(crossA, const {
+                        'CrossAxisAlignment.start',
+                        '.start',
+                        'CrossAxisAlignment.center',
+                        '.center',
+                      });
+                  if (unboundedHeight && ((isStretch && tightWidth) || (isLooseCross && looseWidth))) {
+                    return sole;
+                  }
+                }
+                if (cur.name == 'FlexLine' &&
+                    isNullOrFalse(cur.named['reverse']) &&
+                    cur.named['maxExtent'] == null &&
+                    isNullOrFalse(cur.named['wrap']) &&
+                    isNullOrFalse(cur.named['reverseLines']) &&
+                    isNullOrFalse(cur.named['balance']) &&
+                    isNullOrFalse(cur.named['liftScope']) &&
+                    cur.named['alignContent'] == null &&
+                    isNullOrFalse(cur.named['safeMainAxis']) &&
+                    isNullOrFalse(cur.named['safeCrossAxis']) &&
+                    (cur.named['mainAxisAlignment'] == null ||
+                        isLitOneOf(cur.named['mainAxisAlignment'], const {'MainAxisAlignment.start', '.start'}))) {
+                  final dir = cur.named['direction'];
+                  final crossA = cur.named['crossAxisAlignment'];
+                  final isVert = isLitOneOf(dir, const {'Axis.vertical', '.vertical'});
+                  final isHoriz = dir == null || isLitOneOf(dir, const {'Axis.horizontal', '.horizontal'});
+                  final isStretch = crossA == null || isLitOneOf(crossA, const {'CrossAxisAlignment.stretch', '.stretch'});
+                  if (isVert && !isFlexItemWrapper(sole)) {
+                    if (unboundedHeight &&
+                        ((isStretch && tightWidth) ||
+                            (isLitOneOf(crossA, const {'CrossAxisAlignment.start', '.start'}) && looseWidth))) {
+                      return sole;
+                    }
+                  } else if (isHoriz && tightWidth && unboundedHeight && isStretch) {
+                    var solePeeled = sole;
+                    while (solePeeled is Ref && solePeeled.call == null) {
+                      solePeeled = solePeeled.body;
+                    }
+                    if (solePeeled is Call &&
+                        solePeeled.name == 'FlexCell' &&
+                        solePeeled.pos.isEmpty &&
+                        solePeeled.named['key'] == null &&
+                        solePeeled.named['child'] != null &&
+                        Emitter._staticNum(solePeeled.named['grow']) == 1.0 &&
+                        solePeeled.named.keys.every((k) => k == 'grow' || k == 'shrink' || k == 'child') &&
+                        !isFlexItemWrapper(solePeeled.named['child']!)) {
+                      return solePeeled.named['child']!;
+                    }
+                  }
+                }
+              }
+            }
+          }
+
+          final postPruned = _pruneIdentity(cur);
+          return postPruned;
         case MapX m:
           var diff = false;
           final items = [
             for (final i in m.items)
               () {
-                final ni = walk(i, activeListenables);
+                final ni = walk(i, activeListenables, subst: subst, owners: owners);
                 if (!identical(ni, i)) diff = true;
                 return ni;
               }(),
@@ -1632,7 +2616,15 @@ extension _Peephole on Emitter {
           final items = [
             for (final i in tl.items)
               () {
-                final ni = walk(i, activeListenables);
+                final ni = walk(
+                  i,
+                  activeListenables,
+                  subst: subst,
+                  owners: owners,
+                  tightWidth: tightWidth,
+                  looseWidth: looseWidth,
+                  unboundedHeight: unboundedHeight,
+                );
                 if (!identical(ni, i)) diff = true;
                 return ni;
               }(),
@@ -1640,45 +2632,103 @@ extension _Peephole on Emitter {
           return diff ? TypedListX(tl.elementType, items) : tl;
         case ListX l:
           var diff = false;
-          final items = [
+          final walkedItems = [
             for (final i in l.items)
               () {
-                final ni = walk(i, activeListenables);
+                final ni = walk(
+                  i,
+                  activeListenables,
+                  subst: subst,
+                  owners: owners,
+                  tightWidth: tightWidth,
+                  looseWidth: looseWidth,
+                  unboundedHeight: unboundedHeight,
+                );
                 if (!identical(ni, i)) diff = true;
                 return ni;
               }(),
           ];
-          return diff ? ListX(items) : l;
+          final factored = !options.referenceOnly
+              ? factorComplementaryBranches(walkedItems, subst, owners)
+              : null;
+          if (factored != null) return l.rebuild(factored);
+          return diff ? l.rebuild(walkedItems) : l;
         case Named nm:
-          final ni = walk(nm.inner, activeListenables);
+          final ni = walk(
+            nm.inner,
+            activeListenables,
+            subst: subst,
+            owners: owners,
+            enclosingOpaqueBg: enclosingOpaqueBg,
+            enclosingClipRect: enclosingClipRect,
+            tightWidth: tightWidth,
+            looseWidth: looseWidth,
+            unboundedHeight: unboundedHeight,
+          );
           return identical(ni, nm.inner) ? nm : Named(nm.name, ni);
         case Fn f:
-          final nb = walk(f.body, const {});
+          final nb = walk(f.body, const {}, subst: subst, owners: owners);
           return identical(nb, f.body) ? f : Fn(f.params, nb);
         case Then t:
-          final nt = walk(t.target, activeListenables);
+          final nt = walk(t.target, activeListenables, subst: subst, owners: owners);
           return identical(nt, t.target) ? t : Then(nt, t.suffix);
         case Pick p:
           var diff = false;
           final runs = [
             for (final (bp, v) in p.runs)
               () {
-                final nv = walk(v, activeListenables);
+                final nv = walk(
+                  v,
+                  activeListenables,
+                  subst: subst,
+                  owners: owners,
+                  enclosingOpaqueBg: enclosingOpaqueBg,
+                  enclosingClipRect: enclosingClipRect,
+                  tightWidth: tightWidth,
+                  looseWidth: looseWidth,
+                  unboundedHeight: unboundedHeight,
+                );
                 if (!identical(nv, v)) diff = true;
                 return (bp, nv);
               }(),
           ];
           return diff ? Pick(runs, p.tokens) : p;
         case Cond c:
-          final ni = walk(c.item, activeListenables);
+          final ni = walk(
+            c.item,
+            activeListenables,
+            subst: subst,
+            owners: owners,
+            tightWidth: tightWidth,
+            looseWidth: looseWidth,
+            unboundedHeight: unboundedHeight,
+          );
           return identical(ni, c.item) ? c : c.withItem(ni);
         case ForX f:
-          final nd = f.data == null ? null : walk(f.data!, activeListenables);
-          final nb = walk(f.body, activeListenables);
+          final nd = f.data == null ? null : walk(f.data!, activeListenables, subst: subst, owners: owners);
+          final nb = walk(
+            f.body,
+            activeListenables,
+            subst: subst,
+            owners: owners,
+            tightWidth: tightWidth,
+            looseWidth: looseWidth,
+            unboundedHeight: unboundedHeight,
+          );
           return identical(nd, f.data) && identical(nb, f.body) ? f : f.withParts(nd, nb);
         case Ref r:
           if (r.call == null) {
-            r.body = walk(r.body, activeListenables);
+            r.body = walk(
+              r.body,
+              activeListenables,
+              subst: subst,
+              owners: owners,
+              enclosingOpaqueBg: enclosingOpaqueBg,
+              enclosingClipRect: enclosingClipRect,
+              tightWidth: tightWidth,
+              looseWidth: looseWidth,
+              unboundedHeight: unboundedHeight,
+            );
           }
           return r;
         default:
@@ -1688,7 +2738,12 @@ extension _Peephole on Emitter {
 
     if (_tree != null) _tree = walk(_tree!, const {});
     for (final d in _defs) {
-      d.body = walk(d.body, const {});
+      d.body = walk(
+        d.body,
+        const {},
+        subst: d.subst.isEmpty ? null : d.subst,
+        owners: d.owners.isEmpty ? null : d.owners,
+      );
     }
   }
 }
@@ -1864,7 +2919,8 @@ bool _containsBackdropFilter(X? x) {
       if (cur.call == null) walk(cur.body);
       return;
     }
-    if (cur is Call && (cur.name == 'BackdropFilter' || cur.name == 'ClippedBackdropBlur')) {
+    if (cur is Call &&
+        (cur.name == 'BackdropFilter' || cur.name == 'ClippedBackdropBlur' || cur.name == 'CssBackdropFilter')) {
       found = true;
       return;
     }
@@ -1877,6 +2933,61 @@ bool _containsBackdropFilter(X? x) {
 
 final _borderWidthCache = Expando<((double, double, double, double)?,)>();
 
+(double, double, double, double)? _maxLayerQuads(Iterable<X> layers, (double, double, double, double)? Function(X) measure) {
+  var l = 0.0, t = 0.0, r = 0.0, b = 0.0;
+  for (final layer in layers) {
+    final q = measure(layer);
+    if (q == null) return null;
+    if (q.$1 > l) l = q.$1;
+    if (q.$2 > t) t = q.$2;
+    if (q.$3 > r) r = q.$3;
+    if (q.$4 > b) b = q.$4;
+  }
+  return (l, t, r, b);
+}
+
+bool _isIdentityBoxConstraints(X? x) {
+  if (x == null) return false;
+  if (x is Tok) return _isIdentityBoxConstraints(x.value);
+  if (x is! Call || x.name != 'BoxConstraints' || x.pos.isNotEmpty) return false;
+  for (final e in x.named.entries) {
+    final v = e.value is Tok ? (e.value as Tok).value : e.value;
+    switch (e.key) {
+      case 'minWidth' || 'minHeight':
+        if (Emitter._staticNum(v) != 0.0) return false;
+      case 'maxWidth' || 'maxHeight':
+        if (v is! Lit || v.code.trim() != 'double.infinity') return false;
+      default:
+        return false;
+    }
+  }
+  return true;
+}
+
+bool _isProvablyOpaqueColor(X? x) => switch (x) {
+  Tok t => _isProvablyOpaqueColor(t.value),
+  Lit l => () {
+    final c = l.code.trim();
+    if (c == 'Colors.white' || c == 'Colors.black') return true;
+    final m = RegExp(r'^Color\(0x([0-9A-Fa-f]{8})\)$').firstMatch(c);
+    if (m != null) return m[1]!.substring(0, 2).toUpperCase() == 'FF';
+    return false;
+  }(),
+  Call c when c.name == 'Color' && c.pos.length == 1 && c.named.isEmpty => () {
+    final arg = c.pos.single;
+    if (arg is! Lit) return false;
+    final m = RegExp(r'^0x([0-9A-Fa-f]{8})$').firstMatch(arg.code.trim());
+    return m != null && m[1]!.substring(0, 2).toUpperCase() == 'FF';
+  }(),
+  Call c when c.name == 'Color.fromARGB' && c.pos.length == 4 => Emitter._staticNum(c.pos[0]) == 255.0,
+  Call c when c.name == 'Color.fromRGBO' && c.pos.length == 4 => Emitter._staticNum(c.pos[3]) == 1.0,
+  Call c when c.name == darkScheme && c.pos.length == 2 =>
+    _isProvablyOpaqueColor(c.pos[0]) && _isProvablyOpaqueColor(c.pos[1]),
+  Call c when c.name == paletteColorCall && c.pos.length >= 3 =>
+    _isProvablyOpaqueColor(c.pos[1]) && _isProvablyOpaqueColor(c.pos[2]),
+  _ => false,
+};
+
 (double, double, double, double)? _staticBorderWidths(X? x) {
   if (x == null) return (0.0, 0.0, 0.0, 0.0);
   if (x is Lit) return x.code == 'null' ? (0.0, 0.0, 0.0, 0.0) : null;
@@ -1884,6 +2995,9 @@ final _borderWidthCache = Expando<((double, double, double, double)?,)>();
   final res = switch (x) {
     Tok t => _staticBorderWidths(t.value),
     Call c when c.name == 'BoxDecoration' => _staticBorderExpr(c.named['border']),
+    Call c when const {'OuterShadow', 'InnerShadow', 'GradientBand'}.contains(c.name) => (0.0, 0.0, 0.0, 0.0),
+    Call c when c.name == 'LayeredDecoration' && c.pos.length == 1 && c.pos.single is ListX =>
+      _maxLayerQuads((c.pos.single as ListX).items, _staticBorderWidths),
     Call c when c.name == darkScheme && c.pos.length == 2 => _allSameQuad(c.pos),
     Call c when c.name == 'context.state' || c.name == 'context.stateOf' => () {
       final vals = _stateValues(c);
@@ -1954,6 +3068,8 @@ final _borderWidthCache = Expando<((double, double, double, double)?,)>();
     Sel s => common([s.on, s.off]),
     Pick p => common([for (final (_, v) in p.runs) v]),
     Call c when borderless.contains(c.name) => none,
+    Call c when c.name == 'LayeredDecoration' && c.pos.length == 1 && c.pos.single is ListX =>
+      _maxLayerQuads((c.pos.single as ListX).items, _decorationInsets),
     Call c when c.name == darkScheme => common(c.pos),
     Call c when c.name == 'context.state' || c.name == 'context.stateOf' => switch (_stateValues(c)) {
       final vals? => common(vals),

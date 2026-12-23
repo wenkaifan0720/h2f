@@ -293,9 +293,11 @@ extension _Filters on Emitter {
       'BackdropFilter',
       named: {'filter': filter, 'blendMode': replace ? const Lit('BlendMode.src') : null, 'child': body},
     );
-    X body = child ?? Call('SizedBox');
-    if (matrix != null) body = layer(_matrix(matrix), body, replace: blur > 0);
-    if (blur <= 0) return body;
+    if (blur <= 0) {
+      X body = child ?? Call('SizedBox');
+      if (matrix != null) body = layer(_matrix(matrix), body);
+      return body;
+    }
     for (var p = n.parent; p != null && p != page.root; p = p.parent) {
       if (_clips(p)) {
         // A sole full-viewport root frame chain (e.g. `html > body > #h2f-board > .screen`)
@@ -321,14 +323,27 @@ extension _Filters on Emitter {
           }
         }
         if (soleRootFrame) continue;
+        X body = child ?? Call('SizedBox');
+        if (matrix != null) body = layer(_matrix(matrix), body, replace: true);
         _usesCssBox = true;
-        return _cssBox(Call('ClippedBackdropBlur', named: {'sigma': nx(blur), 'child': body}),
-            'a backdrop blur clipped by an ancestor');
+        return _cssBox(
+          Call('ClippedBackdropBlur', named: {'sigma': nx(blur), 'child': body}),
+          'a backdrop blur clipped by an ancestor',
+        );
       }
     }
-    body = layer(_blur(blur, backdrop: true), body, replace: true);
-    // A no-op blend mode or identity transform is elided by the engine.
-    return layer(_matrix([1, 0, 0, 0, 0, 0, 1, 0, 0, 0, 0, 0, 1, 0, 0, 0, 0, 0, 1, 0]), body);
+    _usesCssBox = true;
+    return _cssBox(
+      Call(
+        'CssBackdropFilter',
+        named: {
+          'sigma': nx(blur),
+          if (matrix != null) 'matrix': ListX([for (final v in matrix) nx(_round6(v))]),
+          'child': child,
+        },
+      ),
+      'a backdrop blur',
+    );
   }
 
   /// Maps a drop-shadow wrapper `Stack` to its non-shadow base child so deep

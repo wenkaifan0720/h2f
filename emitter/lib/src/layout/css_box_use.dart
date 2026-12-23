@@ -74,7 +74,8 @@ extension _CssBoxUse on Emitter {
     'FractionalWidth': 'a percentage size', 'FractionalConstraints': 'a percentage size',
     'MiddleBaseline': 'a baseline', 'TopBaseline': 'a baseline', 'LastBaseline': 'a baseline',
     'DocumentExtent': 'the document extent', 'InnerShadow': 'an inset shadow',
-    'ClippedBackdropBlur': 'a clipped backdrop blur', 'SnappedBackground': 'a background on whole pixels',
+    'ClippedBackdropBlur': 'a clipped backdrop blur', 'CssBackdropFilter': 'a backdrop blur',
+    'LayeredDecoration': 'layered decorations', 'SnappedBackground': 'a background on whole pixels',
     'SnappedClipRRect': 'a rounded overflow clip on whole pixels',
     'SnappedPicture': 'a picture on whole pixels', 'Lifted': 'a stacking context lifted out of its item',
   };
