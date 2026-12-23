@@ -2,7 +2,7 @@
 ///
 /// ```
 /// <out>/
-///   pubspec.yaml            Flutter 3.47; css_box (^0.2.0) and flutter_svg
+///   pubspec.yaml            Flutter 3.47; css_box (^0.2.2) and flutter_svg
 ///   analysis_options.yaml
 ///   lib/<name>.dart         exports every screen
 ///   lib/src/<screen>.dart   one file a page, its own widgets in it
@@ -39,10 +39,10 @@ class Converted {
 }
 
 /// Published `css_box` version constraint used when no local path override is given.
-const cssBoxVersion = '^0.2.0';
+const cssBoxVersion = '^0.2.2';
 
 /// [pages] as the Flutter package [name] in [out]. By default depends on
-/// `css_box: ^0.2.0` from pub.dev; pass [cssBoxPath] to depend on a local
+/// `css_box: ^0.2.2` from pub.dev; pass [cssBoxPath] to depend on a local
 /// checkout instead, or [cssBox] to copy a local checkout into `packages/css_box`.
 Converted writePackage(
   List<Page> pages,

@@ -365,8 +365,9 @@ void main() {
             },
         ],
       });
-      expect(stacked, contains('LineBox('));
-      expect(stacked, contains('lineHeight: 16.5'));
+      expect(stacked, isNot(contains('LineBox(')));
+      expect(stacked, contains('ConstrainedBox('));
+      expect(stacked, contains('minHeight: 16.5'));
 
       // Fixed-height bar (up to depth 4) absorbs ±0.5px internally -> still emits plain Text.
       final fixedBar = _emit({
