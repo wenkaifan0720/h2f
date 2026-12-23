@@ -327,14 +327,16 @@ void main() {
 
   group('a word wider than its column is kept whole', () {
     test('in seven narrow tracks', () {
+      // Each letter is 4.5px and each track 13.5px: three letters fill one.
       final code = _emit(
-        '<div style="width:94.5px;display:grid;grid-template-columns:repeat(7,minmax(0,1fr));font-size:9px">'
-        '<p>Mon</p><p>Tue</p><p>Wed</p><p>Thu</p><p>Fri</p><p>Sat</p><p>Sun</p></div>',
+        '<div style="width:94.5px;display:grid;grid-template-columns:repeat(7,minmax(0,1fr));font:9px/24px Even">'
+        '<p>Mon</p><p>Tue</p><p>Wed</p><p>Thu</p><p>Fr</p><p>Sat</p><p>Sun</p></div>',
+        css: "@font-face{font-family:Even;src:url('${_font('Even.ttf', [_ascii]).split('/').last}')}",
       );
       for (final day in const ['Mon', 'Tue', 'Wed', 'Thu', 'Sat', 'Sun']) {
         expect(code, contains("LineBox(child: Text('$day'))"));
       }
-      expect(code, contains("Expanded(child: Text('Fri'))"));
+      expect(code, contains("Expanded(child: Text('Fr'))"));
     });
 
     String table(String layout, int column) => _emit(
