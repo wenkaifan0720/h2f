@@ -774,14 +774,14 @@ extension _Flow on Emitter {
 
     // A box as wide and as deep as the text in it: a column that stretches
     // nothing.
-    final shrinksInRow = _boundedFlexSlotNodes.contains(n);
+    final shrinksInRow = _shrinksInSlot(n);
     final shrinkWrapped = !options.referenceOnly &&
         (shrinksInRow || (!normalTall && !tightH)) &&
         blockAlign == null &&
         !tightW &&
         parts.length > 1 &&
         _shrinkWrapped(n) &&
-        parts.every((p) => p.$2 != null && !p.$5 && _fillsAsText(p.$2!, n));
+        parts.every((p) => p.$2 != null && !p.$5 && _startsInColumn(p.$2!, n));
     if (!normalTall && !shrinkWrapped) {
       // Single-child block container (e.g. aspect-ratio photo wrapper or
       // fixed-height card): avoids FlexLine/FlexCell with zero RenderFlex
@@ -997,7 +997,7 @@ extension _Flow on Emitter {
         (const {'center', 'start', 'end', 'flex-start', 'flex-end', 'self-start', 'self-end'}.contains(pAlign) ||
             n['margin-top'] == 'auto' ||
             n['margin-bottom'] == 'auto');
-    return Call(
+    final column = Call(
       'Column',
       named: {
         'mainAxisSize': (aligned || shrinkWrapH || alignedInBoundedParent) ? const Lit('MainAxisSize.min') : null,
@@ -1007,21 +1007,92 @@ extension _Flow on Emitter {
         'children': ListX([for (final p in parts) buildPart(p)]),
       },
     );
+    return tightH && _pastAsked(n, column) ? _standsPast(column) : column;
   }
+
+  /// Whether [column], [n]'s, may be laid out deeper than it answers the
+  /// `IntrinsicHeight` round the row it is stretched to. A `LineBox` of a
+  /// stated line answers by the lines it has and is laid out by their baseline
+  /// too: the same but where text is set larger than the line was stated for,
+  /// where the second is up to a fifth of a pixel more. A `Column` held to the
+  /// first overflows by that.
+  bool _pastAsked(Node n, X column) {
+    if (options.referenceOnly) return false;
+    for (Node? c = n; ; c = c.parent) {
+      if (c == null || _isAbs(c) || (_bb(c, 'height', horizontal: false)?.isFixed ?? false)) return false;
+      final p = c.parent;
+      if (p == null) return false;
+      final d = _display(p);
+      if (d.contains('grid') || (const {'flex', 'inline-flex'}.contains(d) && !_columnFlex(p))) {
+        if (_bb(p, 'height', horizontal: false)?.isFixed ?? false) return false;
+        break;
+      }
+    }
+    return _pressedLines(column);
+  }
+
+  /// Whether [column] holds a `LineBox` of a stated line (one of none is as
+  /// deep as its text) and parts none of its height among its items: laid out
+  /// at the height it answers, it may be deeper ([_pastAsked]).
+  static bool _pressedLines(X column) {
+    var lines = false, parts = false;
+    void walk(X x) {
+      if (lines && parts) return;
+      if (x is Ref) return walk(x.body);
+      if (x is Call) {
+        lines = lines || (x.name == 'LineBox' && (x.named['lineHeight'] ?? x.named['height']) != null);
+        if (x.name == 'Positioned' || (x.name == 'SizedBox' && x.named['height'] != null)) return;
+      }
+      x.visitChildren(walk);
+    }
+
+    walk(column);
+    if (column is Call && column.named['children'] is ListX) {
+      parts = (column.named['children'] as ListX).items.any(
+        (c) => c is Call && const {'Expanded', 'Flexible', 'Spacer'}.contains(c.name),
+      );
+    }
+    return lines && !parts;
+  }
+
+  /// [column] no shorter than the room it is held to, and as deep as it is.
+  static X _standsPast(X column) => Call(
+    'OverflowBox',
+    named: {
+      'alignment': const Lit('Alignment.topLeft'),
+      'maxHeight': const Lit('double.infinity'),
+      'fit': const Lit('.deferToChild'),
+      'child': column,
+    },
+  );
 
   /// Whether [n] is a box of `auto` size as wide and as deep as its content:
   /// an absolute one held at one edge or none on each axis (css-position-3
   /// 4.1), or one that shrinks in a `Row` (css-flexbox-1 9.7).
   bool _shrinkWrapped(Node n) {
     bool unset(String p, String none) => (n[p] ?? none) == none;
-    if (!const ['width', 'height', 'min-width', 'min-height', 'aspect-ratio'].every((p) => unset(p, 'auto')) ||
+    final shrinks = _shrinksInSlot(n);
+    if (!const ['width', 'height', 'min-height', 'aspect-ratio'].every((p) => unset(p, 'auto')) ||
+        !(unset('min-width', 'auto') || (shrinks && !options.referenceOnly && (parseLen(n['min-width'])?.isZero ?? false))) ||
         !unset('max-width', 'none') ||
         !unset('max-height', 'none')) {
       return false;
     }
     return _isAbs(n)
         ? (unset('left', 'auto') || unset('right', 'auto')) && (unset('top', 'auto') || unset('bottom', 'auto'))
-        : _boundedFlexSlotNodes.contains(n);
+        : shrinks;
+  }
+
+  /// Whether [n] is an item that shrinks in a `Row`, or one of a `Wrap`: as
+  /// wide as its content, or as the line lets it be.
+  bool _shrinksInSlot(Node n) {
+    if (_boundedFlexSlotNodes.contains(n)) return true;
+    final p = n.parent;
+    return !options.referenceOnly &&
+        p != null &&
+        !_isAbs(n) &&
+        _plainRowNodes.contains(p) &&
+        (p['flex-wrap'] ?? 'nowrap') != 'nowrap';
   }
 
   /// A flex column as tall as its items, or one that puts nothing in the
@@ -1306,8 +1377,19 @@ extension _Flow on Emitter {
       n,
       kids,
       allowJustify: !options.referenceOnly && !hasActiveGrow && !hasActiveAutoTop && !hasActiveAutoBottom,
-      tightH: safeFlexH && boundedH,
+      fills: tightH && _fillsStretched(n),
     );
+    // Grown by the column it is in to a height it is laid out at, and measured
+    // in none: no taller than its items where it is asked, and they part what it
+    // is given past them (RenderFlex holds to its least height).
+    final cellJustified = !options.referenceOnly &&
+        !contentTall &&
+        !aligned &&
+        startWhy == null &&
+        justify != 'MainAxisAlignment.start' &&
+        (_num(n['flex-grow']) ?? 0) > 0 &&
+        n.parent != null &&
+        _columnFlex(n.parent!);
     // The one item that may be shorter than its content, where all the others
     // keep theirs: a list that scrolls under a heading. It gives up what the
     // column is short of (css-flexbox-1 9.7), as a loose `Flexible` does.
@@ -1845,7 +1927,13 @@ extension _Flow on Emitter {
       named: {
         // Not stretched, it is as tall as its items, in more room.
         'mainAxisSize': shrinkFullSvgNodes.isEmpty &&
-                (aligned || shrinkWrapH || canMinHJustify || canOverflowCol || canOverflowUnstretchedRow || inUnstretchedRowFlex)
+                (aligned ||
+                    shrinkWrapH ||
+                    canMinHJustify ||
+                    canOverflowCol ||
+                    canOverflowUnstretchedRow ||
+                    inUnstretchedRowFlex ||
+                    cellJustified)
             ? const Lit('MainAxisSize.min')
             : null,
         'mainAxisAlignment': (justify == 'MainAxisAlignment.start' || aligned || canOverflowCol) ? null : Lit(justify),
@@ -1911,7 +1999,7 @@ extension _Flow on Emitter {
             _isScrollContainer(item));
     final pressed =
         !options.referenceOnly &&
-        (hasFixedH || inLine || safeFlexH) &&
+        (hasFixedH || inLine || safeFlexH || cellJustified) &&
         !canOverflowCol &&
         !canOverflowUnstretchedRow &&
         !children.any((c) => c is Call && const {'Expanded', 'Flexible', 'Spacer'}.contains(c.name)) &&
@@ -1931,6 +2019,8 @@ extension _Flow on Emitter {
           'child': col,
         },
       );
+    } else if (cellJustified ? _pressedLines(col) : tightH && !canOverflowCol && !canOverflowUnstretchedRow && _pastAsked(n, col)) {
+      col = _standsPast(col);
     }
     if (canOverflowCol || canOverflowUnstretchedRow) {
       final vAl = canOverflowCol
@@ -2322,7 +2412,10 @@ extension _Flow on Emitter {
   /// item grows and they start at its top, so the room it has past them is left
   /// empty below them (css-flexbox-1 9.7, 9.5). Its items are never pressed
   /// shorter than their content, the least an item takes (4.5).
-  String? _startColumnWhy(Node n, List<Kid> kids, {bool allowJustify = false, bool tightH = false}) {
+  ///
+  /// [fills]: whether it is as tall as a box that is given its own height
+  /// ([_fillsStretched]).
+  String? _startColumnWhy(Node n, List<Kid> kids, {bool allowJustify = false, bool fills = false}) {
     final p = n.parent;
     if (p == null || identical(n, page.root)) return 'the page root';
     final pd = _display(p);
@@ -2332,12 +2425,13 @@ extension _Flow on Emitter {
         (_num(n['flex-grow']) ?? 0) > 0 &&
         !_clips(n) &&
         (parseLen(n['min-height'])?.isAuto ?? true);
-    if (!inRow && !growingInCol && pd != 'grid' && pd != 'inline-grid') return 'not in a flex row or a grid';
+    if (!inRow && !growingInCol && !fills && pd != 'grid' && pd != 'inline-grid') return 'not in a flex row or a grid';
     if (_display(n) != 'flex' || !_blockInFlowItem(n)) return 'out of the flow';
     // Only a stretched item is given its line's (or area's) height; one the
     // parent aligns otherwise is as tall as its content, which a Column
     // given that room would not be.
-    if (!growingInCol) {
+    final fillsArea = _fillsArea(n);
+    if (!growingInCol && !fills && !fillsArea) {
       final self = n['align-self'];
       final along = self == null || self == 'auto' ? (p['align-items'] ?? 'normal') : self;
       if (along != 'normal' && along != 'stretch') return 'not stretched';
@@ -2345,17 +2439,54 @@ extension _Flow on Emitter {
     if (n['margin-top'] == 'auto' || n['margin-bottom'] == 'auto') return 'an auto margin';
     if (n['aspect-ratio'] != null && n['aspect-ratio'] != 'auto') return 'a ratio';
     final h = _bb(n, 'height', horizontal: false);
-    if (h != null && !h.isAuto) return 'a stated height';
+    if (h != null && !h.isAuto && !fills && !fillsArea) return 'a stated height';
     final mh = parseLen(n['max-height']);
     if (mh != null && mh.keyword != 'none') return 'a greatest height';
     final j = n['justify-content'];
-    if ((!allowJustify || (growingInCol && !tightH)) && j != null && !const {'normal', 'flex-start', 'start'}.contains(j)) {
+    if (!allowJustify && j != null && !const {'normal', 'flex-start', 'start'}.contains(j)) {
       return 'items justified';
     }
     if (allowJustify && j != null && _Flex._isSafe(j)) return 'items justified';
     if (!kids.every((k) => k is! Node || (_num(k['flex-grow']) ?? 0) == 0)) return 'an item that grows';
     return null;
   }
+
+  /// Whether [n], a grid's item, is as tall as its area by a height of 100%,
+  /// however it is aligned there (css-grid-1 6.2): the row is sized as if it
+  /// were `auto` (css-sizing-3 5.2.1), so that its content fits, and lays it
+  /// out at the row's height, as a stretched item. An item of a flex row is not
+  /// stretched by it (css-flexbox-1 8.3 asks for `auto`).
+  bool _fillsArea(Node n) {
+    final p = n.parent;
+    return !options.referenceOnly &&
+        p != null &&
+        _display(p).contains('grid') &&
+        // In a grid of a stated height the rows are what that leaves them.
+        (_bb(p, 'height', horizontal: false)?.isAuto ?? true) &&
+        (parseLen(p['max-height'])?.keyword ?? 'none') == 'none' &&
+        _roomFits(p) &&
+        _fillsWhole(n);
+  }
+
+  /// Whether [n] is the one box in a stretched one, and as tall by a height of
+  /// 100%: a stretched item's height is definite (css-grid-1 6.2, css-flexbox-1
+  /// 9.8), and no less than its content's.
+  bool _fillsStretched(Node n) {
+    final p = n.parent;
+    return !options.referenceOnly &&
+        p != null &&
+        const {'block', 'flow-root'}.contains(_display(p)) &&
+        _inFlow(p).every((k) => identical(k, n) || (k is Run && k.text.trim().isEmpty)) &&
+        _fillsWhole(n) &&
+        (_stretchedFlow(p) || (_fillsArea(p) && _blockInFlowItem(p)) || _fillsStretched(p));
+  }
+
+  /// Whether [n]'s border box is all of the height a share is of, by 100%.
+  bool _fillsWhole(Node n) =>
+      _isFullHeightShare(n) &&
+      (_borderBox(n) || (_padding(n) + _border(n)).v == 0) &&
+      _pxOf(n, 'margin-top') == 0 &&
+      _pxOf(n, 'margin-bottom') == 0;
 
   /// Whether [n], a block container that is a flex row's or a grid's item,
   /// is stretched to a height its content fits in: the parent gives it its
@@ -2377,13 +2508,14 @@ extension _Flow on Emitter {
         : const {'block', 'flow-root', 'list-item', 'inline-block'};
     if (!shapes.contains(_display(n))) return false;
     if (!_blockInFlowItem(n) || _inClosedDetails(n)) return false;
+    final fillsArea = _fillsArea(n);
     final self = n['align-self'];
     final along = self == null || self == 'auto' ? (p['align-items'] ?? 'normal') : self;
-    if (along != 'normal' && along != 'stretch') return false;
+    if (along != 'normal' && along != 'stretch' && !fillsArea) return false;
     if (n['margin-top'] == 'auto' || n['margin-bottom'] == 'auto') return false;
     if (n['aspect-ratio'] != null && n['aspect-ratio'] != 'auto') return false;
     final h = _bb(n, 'height', horizontal: false);
-    if (h != null && !h.isAuto) return false;
+    if (h != null && !h.isAuto && !fillsArea) return false;
     final mh = parseLen(n['max-height']);
     if (mh != null && mh.keyword != 'none') return false;
     final ac = n['align-content'];
