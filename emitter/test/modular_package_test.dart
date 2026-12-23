@@ -141,7 +141,8 @@ body { font-family: sans-serif; background: var(--surface); color: var(--ink); p
       expect(File('$outDir/lib/src/theme/tokens.dart').existsSync(), isTrue);
       expect(File('$outDir/lib/src/theme/shared_styles.dart').existsSync(), isTrue);
       expect(File('$outDir/lib/src/components/components.dart').existsSync(), isTrue);
-      expect(File('$outDir/lib/src/runtime/html_request.dart').existsSync(), isTrue);
+      expect(File('$outDir/lib/src/runtime/html_request.dart').existsSync(), isFalse);
+      expect(File('$outDir/lib/modular_demo_pkg.dart').readAsStringSync(), contains("package:css_box/runtime.dart"));
       expect(File('$outDir/lib/src/screens/state/state.dart').existsSync(), isTrue);
       // Verify `state/state.dart` is a library (not overwritten by a `part of 'state.dart'` collision!).
       final stateEntry = File('$outDir/lib/src/screens/state/state.dart').readAsStringSync();

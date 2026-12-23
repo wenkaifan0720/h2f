@@ -359,7 +359,7 @@ EmittedManifest collectManifest(
       if (components.shareFocusState) 'FocusState',
       if (components.shareFocusWithin) 'FocusWithin',
       if (components.shareKeyframeDriver) 'KeyframeDriver',
-      if (components.shareLocalHover) 'HoverRegion',
+      if (components.shareLocalHover) (components.useCssBoxRuntime ? 'NotifierHoverRegion' : 'HoverRegion'),
       if (components.shareUnfocus) 'unfocus',
     ]) {
       declare(paths.components, name, 'helper', context: name != 'unfocus');
@@ -394,16 +394,19 @@ EmittedManifest collectManifest(
     vars(e.screenVars, styleModule);
     if (sheet != null) {
       for (final name in sheet._featurePresetNames.values) {
-        declare(styleModule, name, 'helper', constant: true);
+        if (sheet._isLiveDecl(name)) declare(styleModule, name, 'helper', constant: true);
       }
       for (final name in sheet._constByCode.values) {
-        style(styleModule, name, sheet.manifestStyles[name], true);
+        if (sheet._isLiveDecl(name)) {
+          style(styleModule, name, sheet.manifestStyles[name], !sheet._finalizedConstNames.contains(name));
+        }
       }
       for (final name in sheet._fnByKey.values) {
-        style(styleModule, name, sheet.manifestStyles[name], false);
+        if (sheet._isLiveDecl(name)) style(styleModule, name, sheet.manifestStyles[name], false);
       }
       for (final key in sheet._usedSvgs) {
-        if (sheet._svgAliases[key] case final name? when !sheet._sharedSvgLocalKeys.contains(key)) {
+        if (sheet._svgAliases[key] case final name?
+            when !sheet._sharedSvgLocalKeys.contains(key) && sheet._isLiveDecl(name)) {
           declare(styleModule, name, 'helper', constant: true);
         }
       }
@@ -671,9 +674,9 @@ EmittedManifest collectManifest(
     );
   }
   final forms = emitters.any((e) => e._hasControls || e.usesFormControls);
-  final requests = modules.contains(paths.htmlRequest);
-  final states = modules.contains(paths.cssStates);
-  final nav = modules.contains(paths.navigation);
+  final requests = modules.contains(paths.htmlRequest) || emitters.any((e) => e.usesRequests);
+  final states = modules.contains(paths.cssStates) || emitters.any((e) => e._statesNeeded);
+  final nav = modules.contains(paths.navigation) || emitters.any((e) => e.usesNavigation);
   final placeholders = modules.contains(paths.placeholders);
   return EmittedManifest(
     icons: icons,
@@ -692,8 +695,10 @@ EmittedManifest collectManifest(
           usesResponsiveHelpers ||
           nav ||
           forms ||
+          requests ||
           emitters.any(
             (e) =>
+                e._importsCssBoxRuntime ||
                 e.usesInteractHelper ||
                 e.usesKeyframeDriverHelper ||
                 e.usesFocusStateHelper ||

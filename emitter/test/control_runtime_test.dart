@@ -101,7 +101,7 @@ dev_dependencies:
         },
       }, id: 'sample');
       final out = '${project.path}/build/$dark-$request';
-      final emitted = emitPagesDetailed([page], out, Options(webLinks: request));
+      final emitted = emitPagesDetailed([page], out, Options(webLinks: request, useCssBoxRuntime: false));
       final file = request ? 'html_request.dart' : 'form_controls.dart';
       File(emitted.files.singleWhere((path) => path.endsWith('/$file')))
           .copySync('${dir.path}/${dark ? '' : 'light_'}$file');

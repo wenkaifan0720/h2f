@@ -1672,16 +1672,11 @@ void main() {
           );
           expect(refRun.exitCode, 0, reason: 'r10_ref_mount_test failed:\n${refRun.stdout}\n${refRun.stderr}');
 
-          final formsFile = Directory('$plainDir/lib')
-              .listSync(recursive: true)
-              .whereType<File>()
-              .firstWhere((f) => f.path.endsWith('.dart') && f.readAsStringSync().contains('class HtmlTextInput'));
-          final formsRel = formsFile.path.substring('$plainDir/lib/'.length);
           final testBuf = StringBuffer()
+            ..writeln("import 'package:css_box/runtime.dart' show HtmlTextInput;")
             ..writeln("import 'package:flutter/material.dart';")
             ..writeln("import 'package:flutter_test/flutter_test.dart';")
             ..writeln("import 'package:r10_plain/r10_plain.dart';")
-            ..writeln("import 'package:r10_plain/$formsRel' show HtmlTextInput;")
             ..writeln('final class _Sk extends ValueKey<Object> { const _Sk(super.value); }')
             ..writeln("extension _TestFlags on BuildContext { bool isOn(WidgetState state, String id) => false; bool get isDark => true; }")
             ..writeln('int k = 0;')
@@ -4056,9 +4051,9 @@ void main() {
           File('${outDir.path}/test/wave4_p2_runtime_test.dart').writeAsStringSync(r'''
 import 'dart:ui' show Brightness, PointerDeviceKind;
 
+import 'package:css_box/runtime.dart' show HtmlCheckbox, HtmlTextInput;
 import 'package:flutter/widgets.dart';
 import 'package:flutter_test/flutter_test.dart';
-import 'package:wave4_p2_pkg/src/html_request.dart' show HtmlCheckbox, HtmlTextInput;
 import 'package:wave4_p2_pkg/wave4_p2_pkg.dart';
 
 Future<void> _pumpAt(

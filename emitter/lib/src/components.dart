@@ -3,6 +3,7 @@
 library;
 
 import 'code.dart' show hasBidiControlChars, str;
+import 'codegen/runtime_names.dart';
 import 'dart_rename.dart' show dartUnitRefsAnyIdentifier;
 import 'defaults.dart' show cssBoxImportsFor, stripDartStringsAndComments;
 import 'layout_paths.dart';
@@ -103,7 +104,12 @@ class PromotedComponentRef {
 /// and recurring interaction helpers across `>= 2` pages in a multi-page
 /// conversion and emits them once in `lib/src/components.dart`.
 class SharedComponents {
-  SharedComponents({required this.sharedStyleNames, this.tokenNames = const {}, this.webLinks = false});
+  SharedComponents({
+    required this.sharedStyleNames,
+    this.tokenNames = const {},
+    this.webLinks = false,
+    this.useCssBoxRuntime = true,
+  });
 
   /// Identifiers exported by `shared_styles.dart` (safe to reference via `styles.<name>`).
   final Set<String> sharedStyleNames;
@@ -115,6 +121,9 @@ class SharedComponents {
   /// Whether the conversion runs in web-links mode (`html_request.dart` hosts
   /// form controls and `HtmlSelect` popups instead of `form_controls.dart`).
   final bool webLinks;
+
+  /// Whether runtime/state helpers come from `package:css_box/runtime.dart` / `states.dart`.
+  final bool useCssBoxRuntime;
 
   /// Package-wide runtime selection for form controls inside `components.dart`,
   /// ensuring screens and promoted components always share the same runtime.
@@ -722,13 +731,18 @@ class SharedComponents {
   /// Renders `components.dart` (at [paths.components]), or null when nothing was shared.
   String? renderFile({SrcPaths paths = const SrcPaths(PackageLayout.flat)}) {
     if (isEmpty) return null;
+    final hoverClassName = useCssBoxRuntime ? 'NotifierHoverRegion' : 'HoverRegion';
     final bodyParts = <String>[
       if (shareInteract) _publicInteractSource,
       if (shareFocusWithin) _publicFocusWithinSource,
       if (shareFocusState) _publicFocusStateSource,
       if (shareKeyframeDriver) _publicKeyframeDriverSource,
       if (shareLocalHover)
-        _publicLocalHoverSource(withNotifier: shareLocalHoverNotifier, withCursor: shareLocalHoverCursor),
+        _publicLocalHoverSource(
+          className: hoverClassName,
+          withNotifier: shareLocalHoverNotifier,
+          withCursor: shareLocalHoverCursor,
+        ),
       if (shareUnfocus) '/// Dismisses the active focus node.\nvoid unfocus() => FocusManager.instance.primaryFocus?.unfocus();',
       for (final p in _promoted) p.decl,
       for (final e in _privateSvgs.entries) "const ${e.value} = ${_rawLiteral(e.key)};",
@@ -743,7 +757,14 @@ class SharedComponents {
     final usesAsync = RegExp(r'(?<![.\w])Timer\b').hasMatch(codeOnly);
     final usesMath = RegExp(r'(?<![.\w])math\.').hasMatch(codeOnly);
     final usesUi = RegExp(r'(?<![.\w])ImageFilter\b').hasMatch(codeOnly);
-    final cssBoxImports = cssBoxImportsFor(codeOnly);
+    final coreCssBoxImports = cssBoxImportsFor(codeOnly);
+    final usesRuntime = useCssBoxRuntime && usesCssBoxRuntime(codeOnly, stripped: true);
+    final usesStates = useCssBoxRuntime && usesCssBoxStates(codeOnly, library: true);
+    final cssBoxImports = <String>[
+      ...coreCssBoxImports,
+      if (usesRuntime) "import 'package:css_box/runtime.dart';",
+      if (usesStates) "import 'package:css_box/states.dart';",
+    ];
     final foundationSymbols = <String>[
       if (RegExp(r'(?<![.\w])TargetPlatform\.').hasMatch(codeOnly)) 'TargetPlatform',
       if (RegExp(r'(?<![.\w])defaultTargetPlatform\b').hasMatch(codeOnly)) 'defaultTargetPlatform',
@@ -756,7 +777,7 @@ class SharedComponents {
       if (RegExp(r'(?<![.\w])Radio\s*\(').hasMatch(codeOnly)) 'Radio',
     ];
     importsMaterial = materialSymbols.isNotEmpty;
-    importsCssBox = cssBoxImports.isNotEmpty;
+    importsCssBox = coreCssBoxImports.isNotEmpty;
     final usesServices = RegExp(r'(?<![.\w])LogicalKeyboardKey\.').hasMatch(codeOnly);
     final usesSvg = RegExp(r'(?<![.\w])(?:SvgPicture\.|SvgTheme\s*\()').hasMatch(codeOnly);
     final usesNav = routeScopeGoRx.hasMatch(codeOnly);
@@ -768,15 +789,16 @@ class SharedComponents {
     final usesSharedStyles = codeOnly.contains('styles.');
     final usesTokens =
         RegExp(r'\b(?:AppTokens|AppColors)\.').hasMatch(codeOnly) ||
-        codeOnly.contains('context.isDark') ||
         codeOnly.contains('pictures(') ||
-        RegExp(r'\bcontext\.[wh]\b').hasMatch(codeOnly) ||
-        RegExp(r'\.bp(?:<[^>]+>)?\(').hasMatch(codeOnly) ||
+        (!useCssBoxRuntime &&
+            (codeOnly.contains('context.isDark') ||
+                RegExp(r'\bcontext\.[wh]\b').hasMatch(codeOnly) ||
+                RegExp(r'\.bp(?:<[^>]+>)?\(').hasMatch(codeOnly))) ||
         dartUnitRefsAnyIdentifier(bodyParts.join('\n\n'), tokenNames);
     final relImports = <String>[
-      if (usesForms) "import '${SrcPaths.relativeUri(paths.components, paths.formControls)}';",
-      if (usesReq) "import '${SrcPaths.relativeUri(paths.components, paths.htmlRequest)}';",
-      if (usesNav) "import '${SrcPaths.relativeUri(paths.components, paths.navigation)}';",
+      if (!useCssBoxRuntime && usesForms) "import '${SrcPaths.relativeUri(paths.components, paths.formControls)}';",
+      if (!useCssBoxRuntime && usesReq) "import '${SrcPaths.relativeUri(paths.components, paths.htmlRequest)}';",
+      if (!useCssBoxRuntime && usesNav) "import '${SrcPaths.relativeUri(paths.components, paths.navigation)}';",
       if (usesPlaceholders) "import '${SrcPaths.relativeUri(paths.components, paths.placeholders)}';",
       if (usesSharedStyles) "import '${SrcPaths.relativeUri(paths.components, paths.sharedStyles)}' as styles;",
       if (usesTokens) "import '${SrcPaths.relativeUri(paths.components, paths.tokens)}';",
@@ -1041,7 +1063,12 @@ class _KeyframeDriverState extends State<KeyframeDriver> with SingleTickerProvid
   }
 }''';
 
-  static String _publicLocalHoverSource({required bool withNotifier, required bool withCursor}) {
+  static String _publicLocalHoverSource({
+    String className = 'HoverRegion',
+    required bool withNotifier,
+    required bool withCursor,
+  }) {
+    final stateName = '_${className}State';
     final params = [
       'super.key',
       if (withNotifier) 'this.notifier',
@@ -1052,8 +1079,8 @@ class _KeyframeDriverState extends State<KeyframeDriver> with SingleTickerProvid
     if (withNotifier) {
       return [
         '/// Tracks pointer hover state per device across rebuilds.',
-        'class HoverRegion extends StatefulWidget {',
-        '  const HoverRegion({$params});',
+        'class $className extends StatefulWidget {',
+        '  const $className({$params});',
         '',
         '  final ValueNotifier<Object?>? notifier;',
         '  final void Function(bool) onChanged;',
@@ -1077,10 +1104,10 @@ class _KeyframeDriverState extends State<KeyframeDriver> with SingleTickerProvid
         '  }',
         '',
         '  @override',
-        '  State<HoverRegion> createState() => _HoverRegionState();',
+        '  State<$className> createState() => $stateName();',
         '}',
         '',
-        'class _HoverRegionState extends State<HoverRegion> {',
+        'class $stateName extends State<$className> {',
         '  final _devices = <int, (ValueNotifier<Object?>?, void Function(bool))>{};',
         '  var _stateDisposed = false;',
         '',
@@ -1089,8 +1116,8 @@ class _KeyframeDriverState extends State<KeyframeDriver> with SingleTickerProvid
         '    if (prev == null) return;',
         '    final (notifier, onChanged) = prev;',
         '    if (notifier != null) {',
-        '      if (HoverRegion._disposed[notifier] == true) return;',
-        '      final active = HoverRegion._active[notifier];',
+        '      if ($className._disposed[notifier] == true) return;',
+        '      final active = $className._active[notifier];',
         '      active?.remove((this, device));',
         '      if (active == null || active.isEmpty) onChanged(false);',
         '      return;',
@@ -1109,19 +1136,19 @@ class _KeyframeDriverState extends State<KeyframeDriver> with SingleTickerProvid
         '      final (notifier, onChanged) = entry.value;',
         '      if (notifier == null) continue;',
         '      final token = (this, device);',
-        '      if (HoverRegion._disposed[notifier] == true) {',
-        '        HoverRegion._active[notifier]?.remove(token);',
+        '      if ($className._disposed[notifier] == true) {',
+        '        $className._active[notifier]?.remove(token);',
         '        continue;',
         '      }',
-        '      final routes = HoverRegion._pending[notifier] ??= <void Function(PointerEvent)>{};',
+        '      final routes = $className._pending[notifier] ??= <void Function(PointerEvent)>{};',
         '      late final void Function(PointerEvent) route;',
         '      route = (event) {',
         '        if (event.device != device) return;',
         '        WidgetsBinding.instance.pointerRouter.removeGlobalRoute(route);',
         '        routes.remove(route);',
         '        Future<void>.microtask(() {',
-        '          if (HoverRegion._disposed[notifier] == true) return;',
-        '          final active = HoverRegion._active[notifier];',
+        '          if ($className._disposed[notifier] == true) return;',
+        '          final active = $className._active[notifier];',
         '          active?.remove(token);',
         '          if (active == null || active.isEmpty) onChanged(false);',
         '        });',
@@ -1143,8 +1170,8 @@ class _KeyframeDriverState extends State<KeyframeDriver> with SingleTickerProvid
         '        if (_devices.containsKey(device)) _releaseDevice(device);',
         '        final notifier = widget.notifier;',
         '        if (notifier != null) {',
-        '          if (HoverRegion._disposed[notifier] == true) return;',
-        '          final active = HoverRegion._active[notifier] ??= <Object>{};',
+        '          if ($className._disposed[notifier] == true) return;',
+        '          final active = $className._active[notifier] ??= <Object>{};',
         '          final wasEmpty = active.isEmpty;',
         '          active.add((this, device));',
         '          _devices[device] = (notifier, widget.onChanged);',
@@ -1164,18 +1191,18 @@ class _KeyframeDriverState extends State<KeyframeDriver> with SingleTickerProvid
     }
     return [
       '/// Tracks pointer hover state per device.',
-      'class HoverRegion extends StatefulWidget {',
-      '  const HoverRegion({$params});',
+      'class $className extends StatefulWidget {',
+      '  const $className({$params});',
       '',
       '  final void Function(bool) onChanged;',
       if (withCursor) '  final MouseCursor cursor;',
       '  final Widget child;',
       '',
       '  @override',
-      '  State<HoverRegion> createState() => _HoverRegionState();',
+      '  State<$className> createState() => $stateName();',
       '}',
       '',
-      'class _HoverRegionState extends State<HoverRegion> {',
+      'class $stateName extends State<$className> {',
       '  final _devices = <int>{};',
       '  var _disposed = false;',
       '',

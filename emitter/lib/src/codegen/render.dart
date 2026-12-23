@@ -147,28 +147,43 @@ extension _ScreenRender on Emitter {
       for (final d in _dataDecls) _renderDataDecl(d, sheet: sheet),
     ];
     const unfocusStmt = 'FocusManager.instance.primaryFocus?.unfocus();';
+    final useRuntime = options.useCssBoxRuntime;
     final unfocusParts = [body, ...hoistedWithSize, ...defs, ...animDefs, ...dataDecls];
     final unfocusCount = unfocusParts.fold<int>(0, (acc, s) => acc + unfocusStmt.allMatches(s).length);
-    final useUnfocusHelper = unfocusCount >= 3 && !unfocusParts.any((s) => s.contains('_unfocus'));
+    final useUnfocusHelper = useRuntime
+        ? (unfocusCount >= 1 && !unfocusParts.any((s) => RegExp(r'(?<![.\w])unfocus\b').hasMatch(s)))
+        : (unfocusCount >= 3 && !unfocusParts.any((s) => s.contains('_unfocus')));
     usesUnfocusHelper = useUnfocusHelper;
     final sc = sharedComponents;
-    final shareInteract = sc != null && sc.shareInteract && _usesInteractHelper;
-    final shareFocusWithin = sc != null && sc.shareFocusWithin && _usesFocusWithinHelper;
-    final shareFocusState = sc != null && sc.shareFocusState && _usesFocusStateHelper;
-    final shareKeyframeDriver = sc != null && sc.shareKeyframeDriver && animDefs.isNotEmpty;
-    final shareLocalHover = sc != null && sc.shareLocalHover && _usesLocalHoverHelper;
-    final shareUnfocus = sc != null && sc.shareUnfocus && useUnfocusHelper;
+    final runtimeInteract = useRuntime && _usesInteractHelper;
+    final runtimeFocusWithin = useRuntime && _usesFocusWithinHelper;
+    final runtimeFocusState = useRuntime && _usesFocusStateHelper;
+    final runtimeKeyframeDriver = useRuntime && animDefs.isNotEmpty;
+    final runtimeHover = useRuntime && _usesLocalHoverHelper && !_localHoverHasNotifier;
+    final runtimeUnfocus = useRuntime && useUnfocusHelper;
+    final shareInteract = !useRuntime && sc != null && sc.shareInteract && _usesInteractHelper;
+    final shareFocusWithin = !useRuntime && sc != null && sc.shareFocusWithin && _usesFocusWithinHelper;
+    final shareFocusState = !useRuntime && sc != null && sc.shareFocusState && _usesFocusStateHelper;
+    final shareKeyframeDriver = !useRuntime && sc != null && sc.shareKeyframeDriver && animDefs.isNotEmpty;
+    final shareLocalHover =
+        sc != null && sc.shareLocalHover && _usesLocalHoverHelper && (!useRuntime || _localHoverHasNotifier);
+    final sharedHoverName = useRuntime ? 'NotifierHoverRegion' : 'HoverRegion';
+    final shareUnfocus = !useRuntime && sc != null && sc.shareUnfocus && useUnfocusHelper;
     String rewriteSharedHelpers(String s) {
       var out = s;
-      if (useUnfocusHelper) out = out.replaceAll(unfocusStmt, shareUnfocus ? 'unfocus();' : '_unfocus();');
-      if (shareInteract) out = out.replaceAll('_Interact(', 'Interact(');
-      if (shareFocusWithin) out = out.replaceAll('_FocusWithin(', 'FocusWithin(');
-      if (shareFocusState) out = out.replaceAll('_FocusState(', 'FocusState(');
-      if (shareKeyframeDriver) out = out.replaceAll('_KeyframeDriver(', 'KeyframeDriver(');
-      if (shareLocalHover) {
+      if (useUnfocusHelper) {
+        out = out.replaceAll(unfocusStmt, (runtimeUnfocus || shareUnfocus) ? 'unfocus();' : '_unfocus();');
+      }
+      if (runtimeInteract || shareInteract) out = out.replaceAll('_Interact(', 'Interact(');
+      if (runtimeFocusWithin || shareFocusWithin) out = out.replaceAll('_FocusWithin(', 'FocusWithin(');
+      if (runtimeFocusState || shareFocusState) out = out.replaceAll('_FocusState(', 'FocusState(');
+      if (runtimeKeyframeDriver || shareKeyframeDriver) out = out.replaceAll('_KeyframeDriver(', 'KeyframeDriver(');
+      if (runtimeHover) {
+        out = out.replaceAll('_LocalHoverRegion(', 'HoverRegion(');
+      } else if (shareLocalHover) {
         out = out
-            .replaceAll('_LocalHoverRegion(', 'HoverRegion(')
-            .replaceAll('_LocalHoverRegion.cancel(', 'HoverRegion.cancel(');
+            .replaceAll('_LocalHoverRegion(', '$sharedHoverName(')
+            .replaceAll('_LocalHoverRegion.cancel(', '$sharedHoverName.cancel(');
       }
       return out;
     }
@@ -177,6 +192,11 @@ extension _ScreenRender on Emitter {
     var screenStateFields = List<String>.of(_screenStateFields);
     var screenStateDisposes = List<String>.of(_screenStateDisposes);
     if (useUnfocusHelper ||
+        runtimeInteract ||
+        runtimeFocusWithin ||
+        runtimeFocusState ||
+        runtimeKeyframeDriver ||
+        runtimeHover ||
         shareInteract ||
         shareFocusWithin ||
         shareFocusState ||
@@ -291,17 +311,32 @@ extension _ScreenRender on Emitter {
       ...stateDecls,
       ...dataDecls,
     ].any((s) => s.contains(_skClassName) && dartCodeReferencedIdentifiers(s).contains(_skClassName));
+    final emitLocalInteract = _usesInteractHelper && !shareInteract && !runtimeInteract;
+    final emitLocalFocusWithin = _usesFocusWithinHelper && !shareFocusWithin && !runtimeFocusWithin;
+    final emitLocalFocusState = _usesFocusStateHelper && !shareFocusState && !runtimeFocusState;
+    final emitLocalHover = _usesLocalHoverHelper && !shareLocalHover && !runtimeHover;
+    final emitLocalKeyframeDriver = animDefs.isNotEmpty && !shareKeyframeDriver && !runtimeKeyframeDriver;
+    final emitLocalUnfocus = useUnfocusHelper && !shareUnfocus && !runtimeUnfocus;
     final hasHelperParts =
-        (_usesInteractHelper && !shareInteract) ||
-        (_usesFocusWithinHelper && !shareFocusWithin) ||
-        (_usesFocusStateHelper && !shareFocusState) ||
-        (_usesLocalHoverHelper && !shareLocalHover) ||
-        (animDefs.isNotEmpty && !shareKeyframeDriver) ||
-        (useUnfocusHelper && !shareUnfocus) ||
+        emitLocalInteract ||
+        emitLocalFocusWithin ||
+        emitLocalFocusState ||
+        emitLocalHover ||
+        emitLocalKeyframeDriver ||
+        emitLocalUnfocus ||
         usesSkKey;
     final paths = SrcPaths(options.layout);
     final stem = fileName.replaceFirst(RegExp(r'\.dart$'), '');
     final autoSplitModular = options.layout == PackageLayout.modular && defs.length >= 2 && estLines >= 800;
+    final autoSplitThreshold = options.autoSplitSectionLines;
+    final autoSplitByLines =
+        autoSplitThreshold != null &&
+        autoSplitThreshold > 0 &&
+        estLines >= autoSplitThreshold &&
+        (defs.length >= 2 ||
+            (defs.isNotEmpty &&
+                (animDefs.isNotEmpty || stateDecls.isNotEmpty || dataDecls.isNotEmpty || hasHelperParts)) ||
+            totalSplitItems >= 2);
     final splitIntoDir =
         tokens.frozen &&
         ((options.splitSections &&
@@ -309,7 +344,8 @@ extension _ScreenRender on Emitter {
                     (defs.isNotEmpty &&
                         (animDefs.isNotEmpty || stateDecls.isNotEmpty || dataDecls.isNotEmpty || hasHelperParts)) ||
                     (totalSplitItems >= 2 && estLines >= 120))) ||
-            autoSplitModular);
+            autoSplitModular ||
+            autoSplitByLines);
     final entryRelPath = paths.screenEntry(stem, fileName, splitIntoDir: splitIntoDir);
     final stylesRelPath = paths.screenStyles(stem, stylesFileName, splitIntoDir: splitIntoDir);
     final allParts = [
@@ -324,6 +360,11 @@ extension _ScreenRender on Emitter {
       ...dataDecls,
     ];
     final screenCodeOnly = stripDartStringsAndComments(allParts.join('\n'));
+    final referencedStyleIds = <String>{
+      for (final m in RegExp(r'(?<![.\w])styles\.([A-Za-z_][A-Za-z0-9_]*)\b').allMatches(screenCodeOnly)) m[1]!,
+      if (_motion.isNotEmpty) 'motion',
+      if (_anims.isNotEmpty) 'animations',
+    };
     final screenRefsStyles = RegExp(r'(?<![.\w])styles\.').hasMatch(screenCodeOnly);
     final constRequiredSvgs = sheet == null
         ? const <String>{}
@@ -331,10 +372,19 @@ extension _ScreenRender on Emitter {
             for (final e in _svgs.entries)
               if (sheet._usedSvgs.contains(e.value)) sheet._svgAliases[e.value]!,
           }, qualifierPrefix: 'styles.');
+    final constRequiredStyleIds = sheet == null
+        ? const <String>{}
+        : _StyleSheet._findConstReferencedIds(
+            allParts,
+            sheet._constByCode.values.toSet(),
+            qualifierPrefix: 'styles.',
+          );
     final rawStylesCode = sheet?.renderFile(
       paths: paths,
       fromFile: stylesRelPath,
       constRequiredSvgs: constRequiredSvgs,
+      referencedIds: referencedStyleIds,
+      constRequiredStyleIds: constRequiredStyleIds,
     );
     final hasStyles =
         rawStylesCode != null &&
@@ -385,7 +435,10 @@ extension _ScreenRender on Emitter {
             (shareFocusWithin && RegExp(r'(?<![.\w])FocusWithin\s*\(').hasMatch(screenCodeOnly)) ||
             (shareFocusState && RegExp(r'(?<![.\w])FocusState\s*\(').hasMatch(screenCodeOnly)) ||
             (shareKeyframeDriver && RegExp(r'(?<![.\w])KeyframeDriver\s*\(').hasMatch(screenCodeOnly)) ||
-            (shareLocalHover && RegExp(r'(?<![.\w])HoverRegion(?:\s*\(|\.cancel\s*\()').hasMatch(screenCodeOnly)) ||
+            (shareLocalHover &&
+                RegExp('(?<![.\\w])${RegExp.escape(sharedHoverName)}(?:\\s*\\(|\\.cancel\\s*\\()').hasMatch(
+                  screenCodeOnly,
+                )) ||
             (shareUnfocus && RegExp(r'(?<![.\w])unfocus\s*\(\s*\)\s*;').hasMatch(screenCodeOnly)) ||
             usedPublicNames.isNotEmpty));
     final hasPromotedForms = sc != null && usedPublicNames.any(sc.componentUsesFormControls);
@@ -467,27 +520,30 @@ extension _ScreenRender on Emitter {
       wrappedReturn = 'RouteScope(onNavigate: $navArg, child: $navChild)';
     }
     if (usesRequests) {
-      wrappedReturn = 'HtmlRequestScope(onRequest: $reqArg, child: $wrappedReturn)';
+      final darkArg = useRuntime && _hasControls && !effectiveHasDarkScheme ? ', hasDarkStyles: false' : '';
+      wrappedReturn = 'HtmlRequestScope(onRequest: $reqArg$darkArg, child: $wrappedReturn)';
     }
     if (wrapFormOverlay) {
-      wrappedReturn = 'FormOverlay(child: $wrappedReturn)';
+      final darkArg = useRuntime && !effectiveHasDarkScheme ? 'hasDarkStyles: false, ' : '';
+      wrappedReturn = 'FormOverlay(${darkArg}child: $wrappedReturn)';
     }
     final screenUsesPictures = RegExp(r'(?<![.\w])pictures\s*\(').hasMatch(screenCodeOnly);
-    final screenUsesAsync =
-        (animDefs.isNotEmpty && !shareKeyframeDriver) || RegExp(r'(?<![.\w])Timer\b').hasMatch(screenCodeOnly);
+    final screenUsesAsync = emitLocalKeyframeDriver || RegExp(r'(?<![.\w])Timer\b').hasMatch(screenCodeOnly);
     final screenUsesServices = _usesServicesImport || RegExp(r'(?<![.\w])LogicalKeyboardKey\.').hasMatch(screenCodeOnly);
     final screenImportsTokens =
-        screenUsesTokens || screenUsesPictures || screenUsesDark || screenUsesViewport || screenUsesBp;
+        screenUsesTokens ||
+        screenUsesPictures ||
+        (!useRuntime && (screenUsesDark || screenUsesViewport || screenUsesBp));
     final screenStateClass = '_${screenClass}State';
     final interactUsesCursor =
-        _usesInteractHelper && !shareInteract && (options.referenceOnly || interactCallsPassCursor(allParts));
+        emitLocalInteract && (options.referenceOnly || interactCallsPassCursor(allParts));
     final helperDecls = <String>[
-      if (animDefs.isNotEmpty && !shareKeyframeDriver) keyframeDriverSource,
-      if (_usesInteractHelper && !shareInteract) interactHelperSource(withCursor: interactUsesCursor),
-      if (_usesFocusWithinHelper && !shareFocusWithin) focusWithinHelperSource,
-      if (_usesFocusStateHelper && !shareFocusState) focusStateHelperSource,
-      if (_usesLocalHoverHelper && !shareLocalHover && _localHoverHelperSource != null) _localHoverHelperSource!,
-      if (useUnfocusHelper && !shareUnfocus) 'void _unfocus() => FocusManager.instance.primaryFocus?.unfocus();',
+      if (emitLocalKeyframeDriver) keyframeDriverSource,
+      if (emitLocalInteract) interactHelperSource(withCursor: interactUsesCursor),
+      if (emitLocalFocusWithin) focusWithinHelperSource,
+      if (emitLocalFocusState) focusStateHelperSource,
+      if (emitLocalHover && _localHoverHelperSource != null) _localHoverHelperSource!,
+      if (emitLocalUnfocus) 'void _unfocus() => FocusManager.instance.primaryFocus?.unfocus();',
       if (usesSkKey) 'final class $_skClassName extends ValueKey<Object> {\n  const $_skClassName(super.value);\n}',
       if (allParts.any(usesWordJoinerInterpolation))
         "/// Keeps a slash and the next letter together at a line break.\nconst _wordJoiner = r'\\u2060';".replaceAll(
@@ -499,12 +555,12 @@ extension _ScreenRender on Emitter {
     _screenHelpers
       ..clear()
       ..addAll([
-        if (animDefs.isNotEmpty && !shareKeyframeDriver) '_KeyframeDriver',
-        if (_usesInteractHelper && !shareInteract) '_Interact',
-        if (_usesFocusWithinHelper && !shareFocusWithin) '_FocusWithin',
-        if (_usesFocusStateHelper && !shareFocusState) '_FocusState',
-        if (_usesLocalHoverHelper && !shareLocalHover) '_LocalHoverRegion',
-        if (useUnfocusHelper && !shareUnfocus) '_unfocus',
+        if (emitLocalKeyframeDriver) '_KeyframeDriver',
+        if (emitLocalInteract) '_Interact',
+        if (emitLocalFocusWithin) '_FocusWithin',
+        if (emitLocalFocusState) '_FocusState',
+        if (emitLocalHover) '_LocalHoverRegion',
+        if (emitLocalUnfocus) '_unfocus',
         if (usesSkKey) _skClassName,
         if (allParts.any(usesWordJoinerInterpolation)) '_wordJoiner',
       ]);
@@ -548,12 +604,28 @@ extension _ScreenRender on Emitter {
       for (final (nm, _) in screenCallbacks) 'this.$nm',
     ].join(', ');
     String imp(String to) => "import '${SrcPaths.relativeUri(entryRelPath, to)}';";
+    final screenUsesCssBoxRuntime =
+        useRuntime &&
+        (usesRequests ||
+            usesNavigation ||
+            wrapFormOverlay ||
+            hasFormControlWidgets ||
+            screenUsesDark ||
+            screenUsesViewport ||
+            screenUsesBp ||
+            usesCssBoxRuntime(screenCodeOnly, stripped: true));
+    final screenUsesCssBoxStates = useRuntime && _statesNeeded;
+    final allScreenCssBoxImports = <String>[
+      ...screenCssBoxImports,
+      if (screenUsesCssBoxRuntime) "import 'package:css_box/runtime.dart';",
+      if (screenUsesCssBoxStates) "import 'package:css_box/states.dart';",
+    ];
     final relImports = <String>[
       if (usesComponents) imp(paths.components),
-      if (_statesNeeded) imp(paths.cssStates),
-      if (usesFormControls) imp(paths.formControls),
-      if (usesRequests) imp(paths.htmlRequest),
-      if (usesNavigation) imp(paths.navigation),
+      if (!useRuntime && _statesNeeded) imp(paths.cssStates),
+      if (!useRuntime && usesFormControls) imp(paths.formControls),
+      if (!useRuntime && usesRequests) imp(paths.htmlRequest),
+      if (!useRuntime && usesNavigation) imp(paths.navigation),
       if (usesPlaceholders) imp(paths.placeholders),
       if (screenImportsStyles) "import '${SrcPaths.relativeUri(entryRelPath, stylesRelPath)}' as styles;",
       if (screenImportsTokens) imp(paths.tokens),
@@ -570,6 +642,7 @@ extension _ScreenRender on Emitter {
       if (RegExp(r'(?<![.\w])Radio\s*\(').hasMatch(screenCodeOnly)) 'Radio',
     ];
     _importsCssBox = screenCssBoxImports.isNotEmpty;
+    _importsCssBoxRuntime = screenUsesCssBoxRuntime;
     _importsMaterial = screenMaterialSymbols.isNotEmpty;
     return [
       '// Generated by h2f from ${page.id}.',
@@ -578,7 +651,7 @@ extension _ScreenRender on Emitter {
       if (screenUsesBase64) "import 'dart:convert' show base64Decode;",
       if (screenUsesUi) "import 'dart:ui' show ImageFilter;",
       if (screenUsesAsync || usesMath || screenUsesUi || screenUsesBase64) '',
-      ...screenCssBoxImports,
+      ...allScreenCssBoxImports,
       if (screenFoundationSymbols.isNotEmpty)
         "import 'package:flutter/foundation.dart' show ${screenFoundationSymbols.join(', ')};",
       if (screenMaterialSymbols.isNotEmpty) '// ignore: deprecated_member_use',

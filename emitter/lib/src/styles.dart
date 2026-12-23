@@ -4,7 +4,7 @@ part of 'emitter.dart';
 /// closed style constants and inline SVGs used across `>= 2` pages when
 /// `emitPages` lowers multiple pages with `splitStyles: true`.
 class SharedStyleSheet {
-  SharedStyleSheet(Tokens tokens) {
+  SharedStyleSheet(Tokens tokens, {this.useCssBoxRuntime = true}) {
     _taken
       ..addAll(_StyleSheet._reservedStyleNames)
       ..addAll(tokens.declaredNames)
@@ -13,6 +13,7 @@ class SharedStyleSheet {
       ..add('AppColors');
   }
 
+  final bool useCssBoxRuntime;
   bool frozen = false;
   final Set<String> _taken = {};
 
@@ -207,13 +208,21 @@ class SharedStyleSheet {
         }(),
     ];
     final (baseDecls, factoredFns) = _StyleSheet._factorStyleCopyWith(rawConsts, rawFns, _taken);
+    final hoisted = _StyleSheet._hoistStyleLiterals(
+      [rawConsts, baseDecls, factoredFns],
+      _taken,
+    );
+    final hConsts = hoisted.groups[0];
+    final hBases = hoisted.groups[1];
+    final hFns = hoisted.groups[2];
 
     final bodyParts = <String>[
+      ...hoisted.decls,
       for (final MapEntry(key: presetKey, value: name) in _promotedFeaturePresets.entries)
         'const $name = ${_StyleSheet._fontFeaturePresets[presetKey]!};',
-      ...rawConsts,
-      ...baseDecls,
-      ...factoredFns,
+      ...hConsts,
+      ...hBases,
+      ...hFns,
       ..._StyleSheet._factorSvgTemplates(
         [for (final MapEntry(key: rawSvg, value: name) in _promotedSvgs.entries) (name, rawSvg)],
         _taken,
@@ -225,17 +234,21 @@ class SharedStyleSheet {
     final usesMath = RegExp(r'(?<![.\w])math\.').hasMatch(stripped);
     final usesUi = RegExp(r'(?<![.\w])ImageFilter\b').hasMatch(stripped);
     final words = RegExp(r'[A-Z]\w*').allMatches(stripped).map((m) => m[0]).toSet();
-    final cssBoxImports = cssBoxImportsFor(stripped);
     final usesStates = readsCssStates(stripped, library: true);
     final usesDark = stripped.contains('context.isDark');
     final usesViewport = RegExp(r'\bcontext\.[wh]\b').hasMatch(stripped);
     final usesBp = RegExp(r'\.bp(?:<[^>]+>)?\(').hasMatch(stripped);
+    final usesRuntime =
+        useCssBoxRuntime && (usesDark || usesViewport || usesBp || usesCssBoxRuntime(stripped, stripped: true));
+    final cssBoxImports = <String>[
+      ...cssBoxImportsFor(stripped),
+      if (usesRuntime) "import 'package:css_box/runtime.dart';",
+      if (useCssBoxRuntime && usesStates) "import 'package:css_box/states.dart';",
+    ];
     final usesPictures = RegExp(r'(?<![.\w])pictures\s*\(').hasMatch(stripped);
     final usesTokens =
         usedTokens.any((t) => RegExp('(?<![.\\w])${RegExp.escape(t)}\\b(?!\\s*:)').hasMatch(stripped)) ||
-        usesDark ||
-        usesViewport ||
-        usesBp ||
+        (!useCssBoxRuntime && (usesDark || usesViewport || usesBp)) ||
         RegExp(r'\b(?:AppTokens|AppColors)\.').hasMatch(stripped) ||
         usesPictures;
     final usesWidgets =
@@ -252,7 +265,7 @@ class SharedStyleSheet {
       if (RegExp(r'(?<![.\w])kIsWeb\b').hasMatch(stripped)) 'kIsWeb',
     ];
     final relImports = <String>[
-      if (usesStates) "import '${SrcPaths.relativeUri(paths.sharedStyles, paths.cssStates)}';",
+      if (!useCssBoxRuntime && usesStates) "import '${SrcPaths.relativeUri(paths.sharedStyles, paths.cssStates)}';",
       if (usesTokens) "import '${SrcPaths.relativeUri(paths.sharedStyles, paths.tokens)}';",
     ]..sort();
 
@@ -1588,6 +1601,7 @@ class _StyleSheet {
       case (
         'SnappedBackground' ||
             'DecoratedBox' ||
+            'AnimatedDecoratedBox' ||
             'Container' ||
             'AnimatedContainer' ||
             'InlineFrameSpan',
@@ -1627,9 +1641,12 @@ class _StyleSheet {
         return ('motion', 'Map<String, Timing>', false);
       case (
         'AnimatedContainer' ||
+            'AnimatedDecoratedBox' ||
             'AnimatedPadding' ||
             'AnimatedOpacity' ||
+            'AnimatedRotate' ||
             'AnimatedScale' ||
+            'AnimatedTranslate' ||
             'AnimatedDefaultTextStyle' ||
             'AnimatedSlide' ||
             'AnimatedRotation' ||
@@ -1640,9 +1657,12 @@ class _StyleSheet {
         return ('duration', 'Duration', false);
       case (
         'AnimatedContainer' ||
+            'AnimatedDecoratedBox' ||
             'AnimatedPadding' ||
             'AnimatedOpacity' ||
+            'AnimatedRotate' ||
             'AnimatedScale' ||
+            'AnimatedTranslate' ||
             'AnimatedDefaultTextStyle' ||
             'AnimatedSlide' ||
             'AnimatedRotation' ||
@@ -4184,81 +4204,678 @@ class _StyleSheet {
     ];
   }
 
-  /// Whether the file last rendered imports `css_states.dart`.
+  /// Whether the file last rendered imports `css_states.dart` / `css_box/states.dart`.
   bool importsCssStates = false;
+
+  /// Exported names that survived dead-style pruning in the last [renderFile].
+  Set<String>? _liveDeclaredNames;
+
+  /// Top-level `const` style declarations lowered to `final ...copyWith(...)`.
+  final Set<String> _finalizedConstNames = {};
+
+  bool _isLiveDecl(String name) => _liveDeclaredNames == null || _liveDeclaredNames!.contains(name);
+
+  static final _constDeclNameRx = RegExp(r'^const\s+(?:[A-Za-z_]\w*\s+)?([A-Za-z_]\w*)\s*=');
+  static final _finalDeclNameRx = RegExp(r'^final\s+(?:[A-Za-z_]\w*\s+)?([A-Za-z_]\w*)\s*=');
+  static final _fnDeclNameRx = RegExp(r'^[A-Za-z_][\w<>?,\s]*\s+([A-Za-z_]\w*)\s*\(');
+  static final _wordIdentRx = RegExp(r'(?<!\.)\b([A-Za-z_]\w*)\b');
+
+  static int _estFormattedLines(String decl) {
+    if (decl.length <= 120 && !decl.contains('\n')) return 1;
+    return 2 + ','.allMatches(decl).length;
+  }
+
+  static String _reconstConstArg(String v) {
+    final s = v.trim();
+    if (s.startsWith('const ')) return s;
+    if (s.startsWith('[') || s.startsWith('{') || RegExp(r'^<[^>]+>[\[\{]').hasMatch(s)) {
+      return 'const $s';
+    }
+    if (RegExp(r'^(?:[A-Z][A-Za-z0-9_]*(?:\.[a-z][A-Za-z0-9_]*)?|\.[a-z][A-Za-z0-9_]*)\s*\(').hasMatch(s)) {
+      return 'const $s';
+    }
+    return s;
+  }
+
+  static const _tsCopyWithKeys = {
+    'color',
+    'backgroundColor',
+    'fontSize',
+    'fontWeight',
+    'fontStyle',
+    'letterSpacing',
+    'wordSpacing',
+    'textBaseline',
+    'height',
+    'leadingDistribution',
+    'shadows',
+    'fontFeatures',
+    'fontVariations',
+    'decoration',
+    'decorationColor',
+    'decorationStyle',
+    'decorationThickness',
+    'overflow',
+    'inherit',
+  };
+
+  static const _bdCopyWithKeys = {
+    'color',
+    'image',
+    'border',
+    'borderRadius',
+    'boxShadow',
+    'gradient',
+    'backgroundBlendMode',
+  };
+
+  /// Factors non-const-required near-duplicate `const TextStyle(...)` and
+  /// `const BoxDecoration(...)` declarations into `final foo = base.copyWith(...)`
+  /// whenever doing so saves >= 2 formatted lines while keeping every
+  /// [constRequired] style strictly `const`.
+  static ({
+    List<String> constDecls,
+    List<String> extraBases,
+    List<String> derivedFinals,
+    Set<String> finalizedNames,
+  })
+  _factorConstDeclsCopyWith(
+    List<String> constDecls,
+    Set<String> taken, {
+    required Set<String> constRequired,
+  }) {
+    if (constDecls.length < 2) {
+      return (constDecls: constDecls, extraBases: const [], derivedFinals: const [], finalizedNames: const {});
+    }
+    final headRx = RegExp(r'^const\s+([A-Za-z_]\w*)\s*=\s*(TextStyle|BoxDecoration)\(([\s\S]+)\);$');
+    final parsed =
+        <
+          int,
+          ({
+            String name,
+            String ctor,
+            List<(String, String)> args,
+            Map<String, String> map,
+            String decl,
+          })
+        >{};
+
+    for (var i = 0; i < constDecls.length; i++) {
+      final raw = constDecls[i].trim();
+      final m = headRx.firstMatch(raw);
+      if (m == null) continue;
+      final args = _splitNamedArgs(m[3]!);
+      if (args == null || args.length < 3) continue;
+      final map = <String, String>{for (final (k, v) in args) k: _stripConstOutsideStrings(v)};
+      parsed[i] = (name: m[1]!, ctor: m[2]!, args: args, map: map, decl: raw);
+    }
+    if (parsed.length < 2) {
+      return (constDecls: constDecls, extraBases: const [], derivedFinals: const [], finalizedNames: const {});
+    }
+
+    final localTaken = <String>{
+      ...taken,
+      for (final d in constDecls)
+        for (final m in _wordIdentRx.allMatches(stripDartStringsAndComments(d))) m[1]!,
+    };
+    String claimPrivateBase(String seed) {
+      var cand = '_${seed}Base';
+      if (localTaken.add(cand)) return cand;
+      for (var n = 2; ; n++) {
+        cand = '_${seed}Base$n';
+        if (localTaken.add(cand)) return cand;
+      }
+    }
+
+    final converted = <int, String>{};
+    final pinnedConst = <int>{};
+    final extraBases = <String>[];
+    final finalizedNames = <String>{};
+
+    void processGroup(List<int> indices, String ctor, Set<String> allowedKeys, int minSharedArgs) {
+      final active = [for (final idx in indices) if (!converted.containsKey(idx)) idx];
+      if (active.length < 2) return;
+
+      // Step 1: Try reusing an existing member as a const base (preferring one
+      // already const-required or with the fewest named arguments).
+      final baseOrder = [...active]..sort((a, b) {
+        final aReq = constRequired.contains(parsed[a]!.name) ? 0 : 1;
+        final bReq = constRequired.contains(parsed[b]!.name) ? 0 : 1;
+        if (aReq != bReq) return aReq.compareTo(bReq);
+        return parsed[a]!.args.length.compareTo(parsed[b]!.args.length);
+      });
+      for (final bIdx in baseOrder) {
+        if (converted.containsKey(bIdx)) continue;
+        final base = parsed[bIdx]!;
+        final derived = <(int, String)>[];
+        for (final dIdx in active) {
+          if (dIdx == bIdx || converted.containsKey(dIdx) || pinnedConst.contains(dIdx)) continue;
+          final cand = parsed[dIdx]!;
+          if (constRequired.contains(cand.name)) continue;
+          // Every key in base must exist in cand (copyWith cannot reset to null).
+          var ok = true;
+          for (final bk in base.map.keys) {
+            if (!cand.map.containsKey(bk)) {
+              ok = false;
+              break;
+            }
+          }
+          if (!ok) continue;
+          final diff = <String>[];
+          for (final (k, _) in cand.args) {
+            final cv = cand.map[k]!;
+            if (base.map[k] == cv) continue;
+            if (!allowedKeys.contains(k) || cv == 'null') {
+              ok = false;
+              break;
+            }
+            diff.add('$k: ${_reconstConstArg(cv)}');
+          }
+          if (!ok || diff.isEmpty) continue;
+          final outDecl = 'final ${cand.name} = ${base.name}.copyWith(${diff.join(', ')});';
+          if (_estFormattedLines(cand.decl) - _estFormattedLines(outDecl) >= 2) {
+            derived.add((dIdx, outDecl));
+          }
+        }
+        if (derived.isNotEmpty) {
+          pinnedConst.add(bIdx);
+          for (final (dIdx, outDecl) in derived) {
+            converted[dIdx] = outDecl;
+            finalizedNames.add(parsed[dIdx]!.name);
+          }
+        }
+      }
+
+      // Step 2: Synthesize a private const base for remaining non-const members
+      // sharing a large common property subset.
+      final rem = [
+        for (final idx in active)
+          if (!converted.containsKey(idx) && !pinnedConst.contains(idx) && !constRequired.contains(parsed[idx]!.name))
+            idx,
+      ];
+      if (rem.length < 2) return;
+      final first = parsed[rem.first]!;
+      final shared = <(String, String)>[];
+      for (final (k, _) in first.args) {
+        final v0 = first.map[k]!;
+        if (rem.skip(1).every((idx) => parsed[idx]!.map[k] == v0)) {
+          shared.add((k, v0));
+        }
+      }
+      if (shared.length < minSharedArgs) return;
+      final sharedMap = {for (final (k, v) in shared) k: v};
+      final baseArgsCode = [for (final (k, v) in shared) '$k: $v'].join(', ');
+      if (baseArgsCode.length < 45) return;
+
+      final trialBaseName = '_${first.name}Base';
+      final trialBaseDecl = 'const $trialBaseName = $ctor($baseArgsCode);';
+      var beforeLines = 0;
+      var afterLines = _estFormattedLines(trialBaseDecl);
+      final pending = <(int, String)>[];
+      for (final idx in rem) {
+        final m = parsed[idx]!;
+        var ok = true;
+        final diff = <String>[];
+        for (final (k, _) in m.args) {
+          final mv = m.map[k]!;
+          if (sharedMap[k] == mv) continue;
+          if (!allowedKeys.contains(k) || mv == 'null') {
+            ok = false;
+            break;
+          }
+          diff.add('$k: ${_reconstConstArg(mv)}');
+        }
+        if (!ok || diff.isEmpty) return;
+        final trialDecl = 'final ${m.name} = $trialBaseName.copyWith(${diff.join(', ')});';
+        beforeLines += _estFormattedLines(m.decl);
+        afterLines += _estFormattedLines(trialDecl);
+        pending.add((idx, diff.join(', ')));
+      }
+      if (beforeLines - afterLines < 2) return;
+
+      final baseName = claimPrivateBase(first.name);
+      extraBases.add('const $baseName = $ctor($baseArgsCode);');
+      for (final (idx, diffCode) in pending) {
+        final m = parsed[idx]!;
+        converted[idx] = 'final ${m.name} = $baseName.copyWith($diffCode);';
+        finalizedNames.add(m.name);
+      }
+    }
+
+    // Group TextStyles sharing `(fontFamily, package, fontSize, fontWeight, height)`.
+    final tsGroups = <String, List<int>>{};
+    for (final entry in parsed.entries) {
+      if (entry.value.ctor != 'TextStyle') continue;
+      final m = entry.value.map;
+      final coreHits =
+          (m.containsKey('fontFamily') ? 1 : 0) +
+          (m.containsKey('fontSize') ? 1 : 0) +
+          (m.containsKey('fontWeight') ? 1 : 0) +
+          (m.containsKey('height') ? 1 : 0);
+      if (coreHits < 2) continue;
+      final sig =
+          '${m['fontFamily'] ?? ''}|${m['package'] ?? ''}|${m['fontSize'] ?? ''}|${m['fontWeight'] ?? ''}|${m['height'] ?? ''}';
+      tsGroups.putIfAbsent(sig, () => []).add(entry.key);
+    }
+    for (final indices in tsGroups.values) {
+      processGroup(indices, 'TextStyle', _tsCopyWithKeys, 3);
+    }
+
+    // Group BoxDecorations sharing shape (`borderRadius` + border/shadow/gradient).
+    final bdStrict = <String, List<int>>{};
+    final bdShadow = <String, List<int>>{};
+    final bdBorder = <String, List<int>>{};
+    final bdGradient = <String, List<int>>{};
+    for (final entry in parsed.entries) {
+      if (entry.value.ctor != 'BoxDecoration') continue;
+      final m = entry.value.map;
+      final shape = m['shape'] ?? '';
+      final rad = m['borderRadius'] ?? '';
+      final hasHeavy = m.containsKey('border') || m.containsKey('boxShadow') || m.containsKey('gradient');
+      if (!hasHeavy) continue;
+      final strictKey = '$shape|$rad|${m['border'] ?? ''}|${m['boxShadow'] ?? ''}|${m['gradient'] ?? ''}';
+      bdStrict.putIfAbsent(strictKey, () => []).add(entry.key);
+      if (m.containsKey('boxShadow')) {
+        bdShadow.putIfAbsent('$shape|$rad|${m['boxShadow']!}', () => []).add(entry.key);
+      }
+      if (m.containsKey('border') && rad.isNotEmpty) {
+        bdBorder.putIfAbsent('$shape|$rad|${m['border']!}', () => []).add(entry.key);
+      }
+      if (m.containsKey('gradient')) {
+        bdGradient.putIfAbsent('$shape|$rad|${m['gradient']!}', () => []).add(entry.key);
+      }
+    }
+    for (final indices in bdStrict.values) {
+      processGroup(indices, 'BoxDecoration', _bdCopyWithKeys, 2);
+    }
+    for (final indices in bdShadow.values) {
+      processGroup(indices, 'BoxDecoration', _bdCopyWithKeys, 2);
+    }
+    for (final indices in bdBorder.values) {
+      processGroup(indices, 'BoxDecoration', _bdCopyWithKeys, 2);
+    }
+    for (final indices in bdGradient.values) {
+      processGroup(indices, 'BoxDecoration', _bdCopyWithKeys, 2);
+    }
+
+    if (converted.isEmpty) {
+      return (constDecls: constDecls, extraBases: const [], derivedFinals: const [], finalizedNames: const {});
+    }
+    final remainingConsts = <String>[];
+    final derivedFinals = <String>[];
+    for (var i = 0; i < constDecls.length; i++) {
+      if (converted[i] case final f?) {
+        derivedFinals.add(f);
+      } else {
+        remainingConsts.add(constDecls[i]);
+      }
+    }
+    return (
+      constDecls: remainingConsts,
+      extraBases: extraBases,
+      derivedFinals: derivedFinals,
+      finalizedNames: finalizedNames,
+    );
+  }
+
+  /// Hoists repeated `package: '<pkg>'` (>= 4 uses) and
+  /// `[FontVariation('wght', N)]` (>= 3 uses) literals across style declaration
+  /// groups into private `const _pkg` / `const _wN` constants.
+  static ({List<String> decls, List<List<String>> groups}) _hoistStyleLiterals(
+    List<List<String>> groups,
+    Set<String> taken,
+  ) {
+    final pkgRx = RegExp(r"(?<=[\(,]\s*)package:\s*'([^'\\]+)'");
+    final wghtRx = RegExp(r"(?:const\s+)?\[FontVariation\('wght',\s*(\d+(?:\.\d+)?)\s*,?\)\s*,?\]");
+    final pkgCounts = <String, int>{};
+    final wghtCounts = <String, int>{};
+    final usedIdents = <String>{...taken};
+    for (final g in groups) {
+      for (final d in g) {
+        for (final m in _wordIdentRx.allMatches(stripDartStringsAndComments(d))) {
+          usedIdents.add(m[1]!);
+        }
+        for (final m in pkgRx.allMatches(d)) {
+          pkgCounts[m[1]!] = (pkgCounts[m[1]!] ?? 0) + 1;
+        }
+        for (final m in wghtRx.allMatches(d)) {
+          wghtCounts[m[1]!] = (wghtCounts[m[1]!] ?? 0) + 1;
+        }
+      }
+    }
+
+    String claimPrivate(String seed) {
+      if (usedIdents.add(seed)) return seed;
+      for (var n = 2; ; n++) {
+        final cand = '$seed$n';
+        if (usedIdents.add(cand)) return cand;
+      }
+    }
+
+    final hoistedDecls = <String>[];
+    final pkgMap = <String, String>{};
+    for (final entry in pkgCounts.entries) {
+      if (entry.value < 4) continue;
+      final name = claimPrivate('_pkg');
+      pkgMap[entry.key] = name;
+      hoistedDecls.add("const $name = '${entry.key}';");
+    }
+
+    final wghtMap = <String, String>{};
+    final hotWeights = [
+      for (final e in wghtCounts.entries)
+        if (e.value >= 3) e.key,
+    ]..sort((a, b) => (double.tryParse(a) ?? 0).compareTo(double.tryParse(b) ?? 0));
+    for (final w in hotWeights) {
+      final slug = w.replaceAll('.', '_');
+      final name = claimPrivate('_w$slug');
+      wghtMap[w] = name;
+      hoistedDecls.add("const $name = [FontVariation('wght', $w)];");
+    }
+
+    if (hoistedDecls.isEmpty) return (decls: const [], groups: groups);
+
+    String rewrite(String d) {
+      var out = d;
+      if (pkgMap.isNotEmpty) {
+        out = out.replaceAllMapped(pkgRx, (m) {
+          final name = pkgMap[m[1]!];
+          return name == null ? m[0]! : 'package: $name';
+        });
+      }
+      if (wghtMap.isNotEmpty) {
+        out = out.replaceAllMapped(wghtRx, (m) => wghtMap[m[1]!] ?? m[0]!);
+      }
+      return out;
+    }
+
+    return (
+      decls: hoistedDecls,
+      groups: [
+        for (final g in groups) [for (final d in g) rewrite(d)],
+      ],
+    );
+  }
 
   /// Renders `<screen>_styles.dart`, or null if nothing was hoisted into it.
   String? renderFile({
     SrcPaths paths = const SrcPaths(PackageLayout.flat),
     String? fromFile,
     Set<String> constRequiredSvgs = const {},
+    Set<String>? referencedIds,
+    Set<String> constRequiredStyleIds = const {},
   }) {
+    _liveDeclaredNames = null;
+    _finalizedConstNames.clear();
     if (isEmpty) return null;
-    final screenVarDecls = _emitter.screenVars.declarations();
-    final (baseDecls, factoredFns) = _factorStyleCopyWith(_constDecls, _fnDecls, _taken);
-    final localSvgNames = <String>{
+
+    // 1. Prune unreachable style declarations (dead styles orphaned when
+    //    private widgets were pruned or promoted into `components.dart`).
+    final motionCode = _emitter._motion.isEmpty
+        ? null
+        : [
+            "/// Each element's transitions, going to a state (and coming back, where that differs).",
+            'const motion = <String, Map<String, Timing>>{',
+            for (final e in _emitter._motion.entries)
+              "  ${str(_emitter._so(e.key))}: {${[for (final m in e.value.entries) "${str(Emitter._motionKey(_emitter._so(e.key), _emitter._sk(m.key)))}: ${_rewriteTimingRef(_emitter._bandTiming(m.value))}"].join(', ')}},",
+            '};',
+          ].join('\n');
+    final animsCode = _emitter._anims.isEmpty
+        ? null
+        : [
+            '/// The CSS @keyframes animations, by element.',
+            'const animations = <String, CssAnimation>{',
+            for (final e in _emitter._anims.entries) '  ${str(_emitter._sk(e.key))}: ${e.value},',
+            '};',
+          ].join('\n');
+
+    var liveConstDecls = List<String>.of(_constDecls);
+    var liveFinalDecls = List<String>.of(_finalDecls);
+    var liveFnDecls = List<String>.of(_fnDecls);
+    var liveFeaturePresets = Map<String, String>.of(_featurePresetNames);
+    var liveSvgEntries = [
       for (final e in _emitter._svgs.entries)
-        if (_usedSvgs.contains(e.value)) _svgAliases[e.value]!,
+        if (_usedSvgs.contains(e.value)) (_svgAliases[e.value]!, e.key),
+    ];
+    var liveImageEntries = [for (final e in _emitter._images.entries) (_imgAliases[e.value]!, e.key)];
+    var liveTimingEntries = [for (final t in _emitter._timingNames.entries) (_timingAliases[t.value]!, t.key)];
+    var liveSharedStyles = Set<String>.from(_usedSharedStyles);
+    var emitMotion = motionCode != null;
+    var emitAnims = animsCode != null;
+
+    if (referencedIds != null) {
+      final codeByName = <String, String>{};
+      for (final d in liveConstDecls) {
+        if (_constDeclNameRx.firstMatch(d)?[1] case final nm?) codeByName[nm] = d;
+      }
+      for (final d in liveFinalDecls) {
+        if (_finalDeclNameRx.firstMatch(d)?[1] case final nm?) codeByName[nm] = d;
+      }
+      for (final d in liveFnDecls) {
+        if (_fnDeclNameRx.firstMatch(d)?[1] case final nm?) codeByName[nm] = d;
+      }
+      for (final MapEntry(key: presetKey, value: name) in liveFeaturePresets.entries) {
+        codeByName[name] = 'const $name = ${_fontFeaturePresets[presetKey]!};';
+      }
+      for (final (name, _) in liveSvgEntries) {
+        codeByName[name] = '';
+      }
+      for (final (name, _) in liveImageEntries) {
+        codeByName[name] = '';
+      }
+      for (final (name, expr) in liveTimingEntries) {
+        codeByName[name] = 'const $name = $expr;';
+      }
+      if (motionCode != null) codeByName['motion'] = motionCode;
+      if (animsCode != null) codeByName['animations'] = animsCode;
+      final sv = _emitter.screenVars;
+      if (sv.emitInStyles && sv.flatConstInStyles) {
+        for (final k in sv.usedConst) {
+          codeByName[sv.flatConstNameOf(k)] = '';
+        }
+      } else if (sv.usedConst.isNotEmpty) {
+        codeByName[sv.tokensClass] = '';
+      }
+      if (sv.usedThemed.isNotEmpty) {
+        codeByName[sv.colorsClass] = '';
+      }
+
+      final live = <String>{...referencedIds};
+      final queue = <String>[
+        for (final id in live)
+          if (codeByName.containsKey(id)) id,
+      ];
+      for (var i = 0; i < queue.length; i++) {
+        final code = codeByName[queue[i]] ?? '';
+        if (code.isEmpty) continue;
+        final strippedCode = stripDartStringsAndComments(code);
+        for (final m in _wordIdentRx.allMatches(strippedCode)) {
+          final id = m[1]!;
+          if (live.add(id) && codeByName.containsKey(id)) {
+            queue.add(id);
+          }
+        }
+      }
+
+      if (sv.emitInStyles && sv.flatConstInStyles) {
+        sv.usedConst.removeWhere((k) => !live.contains(sv.flatConstNameOf(k)));
+      } else if (!live.contains(sv.tokensClass)) {
+        sv.usedConst.clear();
+      }
+      if (!live.contains(sv.colorsClass)) {
+        sv.usedThemed.clear();
+      }
+
+      liveConstDecls = [
+        for (final d in liveConstDecls)
+          if (_constDeclNameRx.firstMatch(d)?[1] case final nm? when live.contains(nm)) d,
+      ];
+      liveFinalDecls = [
+        for (final d in liveFinalDecls)
+          if (_finalDeclNameRx.firstMatch(d)?[1] case final nm? when live.contains(nm)) d,
+      ];
+      liveFnDecls = [
+        for (final d in liveFnDecls)
+          if (_fnDeclNameRx.firstMatch(d)?[1] case final nm? when live.contains(nm)) d,
+      ];
+      liveFeaturePresets = {
+        for (final e in liveFeaturePresets.entries)
+          if (live.contains(e.value)) e.key: e.value,
+      };
+      liveSvgEntries = [
+        for (final s in liveSvgEntries)
+          if (live.contains(s.$1)) s,
+      ];
+      liveImageEntries = [
+        for (final img in liveImageEntries)
+          if (live.contains(img.$1)) img,
+      ];
+      liveTimingEntries = [
+        for (final t in liveTimingEntries)
+          if (live.contains(t.$1)) t,
+      ];
+      liveSharedStyles = {
+        for (final name in liveSharedStyles)
+          if (live.contains(name)) name,
+      };
+      emitMotion = emitMotion && live.contains('motion');
+      emitAnims = emitAnims && live.contains('animations');
+      _liveDeclaredNames = live;
+    }
+
+    final screenVarDecls = _emitter.screenVars.declarations();
+    if (screenVarDecls.isEmpty &&
+        liveFeaturePresets.isEmpty &&
+        liveConstDecls.isEmpty &&
+        liveFinalDecls.isEmpty &&
+        liveFnDecls.isEmpty &&
+        liveSvgEntries.isEmpty &&
+        liveImageEntries.isEmpty &&
+        liveTimingEntries.isEmpty &&
+        liveSharedStyles.isEmpty &&
+        !emitMotion &&
+        !emitAnims) {
+      importsCssStates = false;
+      return null;
+    }
+
+    // 2. Factor function styles & non-const-required const styles via `.copyWith`.
+    final (baseDecls, factoredFns) = _factorStyleCopyWith(liveConstDecls, liveFnDecls, _taken);
+
+    final liveConstNames = <String>{
+      for (final d in liveConstDecls)
+        if (_constDeclNameRx.firstMatch(d)?[1] case final nm?) nm,
     };
+    final constRhsProbes = <String>[
+      for (final d in liveConstDecls)
+        if (d.indexOf('=') case final eq when eq >= 0) 'const _ = ${d.substring(eq + 1)}',
+    ];
+    final internalConstRequired = _findConstReferencedIds(
+      [
+        ...constRhsProbes,
+        ...baseDecls,
+        ...factoredFns,
+        if (emitMotion && motionCode != null) motionCode,
+        if (emitAnims && animsCode != null) animsCode,
+      ],
+      liveConstNames,
+    );
+    // Keep any existing `const` style reused directly as a `.copyWith` receiver by `factoredFns`.
+    for (final fn in factoredFns) {
+      for (final m in RegExp(r'\b([A-Za-z_]\w*)\.copyWith\(').allMatches(stripDartStringsAndComments(fn))) {
+        if (liveConstNames.contains(m[1]!)) internalConstRequired.add(m[1]!);
+      }
+    }
+    final allConstRequiredStyles = {...constRequiredStyleIds, ...internalConstRequired};
+    final factoredConsts = _factorConstDeclsCopyWith(
+      liveConstDecls,
+      {
+        ..._taken,
+        for (final d in baseDecls)
+          for (final m in _wordIdentRx.allMatches(stripDartStringsAndComments(d))) m[1]!,
+      },
+      constRequired: allConstRequiredStyles,
+    );
+    _finalizedConstNames.addAll(factoredConsts.finalizedNames);
+
+    // 3. Hoist repeated `package: '<pkg>'` and `[FontVariation('wght', N)]`.
+    final hoisted = _hoistStyleLiterals(
+      [
+        factoredConsts.constDecls,
+        baseDecls,
+        factoredConsts.extraBases,
+        liveFinalDecls,
+        factoredConsts.derivedFinals,
+        factoredFns,
+      ],
+      {
+        ..._taken,
+        for (final d in screenVarDecls)
+          for (final m in _wordIdentRx.allMatches(stripDartStringsAndComments(d))) m[1]!,
+      },
+    );
+    final hConsts = hoisted.groups[0];
+    final hFnBases = hoisted.groups[1];
+    final hConstBases = hoisted.groups[2];
+    final hFinals = hoisted.groups[3];
+    final hDerivedFinals = hoisted.groups[4];
+    final hFns = hoisted.groups[5];
+
+    final localSvgNames = <String>{for (final (name, _) in liveSvgEntries) name};
     final allConstRequiredSvgs = <String>{
       ...constRequiredSvgs,
-      ..._findConstReferencedIds([..._constDecls, ...baseDecls], localSvgNames),
+      ..._findConstReferencedIds([...hConsts, ...hFnBases, ...hConstBases], localSvgNames),
     };
     final bodyParts = <String>[
       for (final d in screenVarDecls) d,
-      for (final MapEntry(key: presetKey, value: name) in _featurePresetNames.entries)
+      for (final d in hoisted.decls) d,
+      for (final MapEntry(key: presetKey, value: name) in liveFeaturePresets.entries)
         'const $name = ${_fontFeaturePresets[presetKey]!};',
-      for (final d in _constDecls) d,
-      for (final d in baseDecls) d,
-      for (final d in _finalDecls) d,
-      for (final d in factoredFns) d,
+      for (final d in hConsts) d,
+      for (final d in hFnBases) d,
+      for (final d in hConstBases) d,
+      for (final d in hFinals) d,
+      for (final d in hDerivedFinals) d,
+      for (final d in hFns) d,
       ..._factorSvgTemplates(
-        [
-          for (final e in _emitter._svgs.entries)
-            if (_usedSvgs.contains(e.value)) (_svgAliases[e.value]!, e.key),
-        ],
+        liveSvgEntries,
         _taken,
         constRequired: allConstRequiredSvgs,
         allowLoops: !_emitter.options.referenceOnly,
       ),
-      for (final e in _emitter._images.entries) "final ${_imgAliases[e.value]!} = base64Decode('${e.key}');",
-      for (final t in _emitter._timingNames.entries) 'const ${_timingAliases[t.value]!} = ${t.key};',
-      if (_emitter._motion.isNotEmpty) ...[
-        "/// Each element's transitions, going to a state (and coming back, where that differs).",
-        'const motion = <String, Map<String, Timing>>{',
-        for (final e in _emitter._motion.entries)
-          "  ${str(_emitter._so(e.key))}: {${[for (final m in e.value.entries) "${str(Emitter._motionKey(_emitter._so(e.key), _emitter._sk(m.key)))}: ${_rewriteTimingRef(_emitter._bandTiming(m.value))}"].join(', ')}},",
-        '};',
-      ],
-      if (_emitter._anims.isNotEmpty) ...[
-        '/// The CSS @keyframes animations, by element.',
-        'const animations = <String, CssAnimation>{',
-        for (final e in _emitter._anims.entries) '  ${str(_emitter._sk(e.key))}: ${e.value},',
-        '};',
-      ],
+      for (final (name, rawB64) in liveImageEntries) "final $name = base64Decode('$rawB64');",
+      for (final (name, expr) in liveTimingEntries) 'const $name = $expr;',
+      if (emitMotion && motionCode != null) motionCode,
+      if (emitAnims && animsCode != null) animsCode,
     ];
     final joined = bodyParts.join('\n');
     final stripped = stripDartStringsAndComments(joined);
-    final usesBase64 = _emitter._images.isNotEmpty;
+    final useRuntime = _emitter.options.useCssBoxRuntime;
+    final usesBase64 = liveImageEntries.isNotEmpty;
     final usesMath = RegExp(r'(?<![.\w])math\.').hasMatch(stripped);
     final usesUi = RegExp(r'(?<![.\w])ImageFilter\b').hasMatch(stripped);
     final words = RegExp(r'[A-Z]\w*').allMatches(stripped).map((m) => m[0]).toSet();
-    final cssBoxImports = cssBoxImportsFor(stripped);
     final usesStates = importsCssStates = readsCssStates(stripped, library: true);
     final usesDark = stripped.contains('context.isDark');
     final usesViewport = RegExp(r'\bcontext\.[wh]\b').hasMatch(stripped);
     final usesBp = RegExp(r'\.bp(?:<[^>]+>)?\(').hasMatch(stripped);
+    final usesRuntime =
+        useRuntime && (usesDark || usesViewport || usesBp || usesCssBoxRuntime(stripped, stripped: true));
+    final cssBoxImports = <String>[
+      ...cssBoxImportsFor(stripped),
+      if (usesRuntime) "import 'package:css_box/runtime.dart';",
+      if (useRuntime && usesStates) "import 'package:css_box/states.dart';",
+    ];
     final usesPictures = RegExp(r'(?<![.\w])pictures\s*\(').hasMatch(stripped);
     final usesAppVars = RegExp(r'\b(?:AppTokens|AppColors)\.').hasMatch(stripped);
     final nonVarStripped = stripDartStringsAndComments(bodyParts.skip(screenVarDecls.length).join('\n'));
+    usedTokens.removeWhere((t) => !RegExp('(?<![.\\w])${RegExp.escape(t)}\\b(?!\\s*:)').hasMatch(nonVarStripped));
     final usesTokens =
-        usedTokens.any((t) => RegExp('(?<![.\\w])${RegExp.escape(t)}\\b(?!\\s*:)').hasMatch(nonVarStripped)) ||
-        usesDark ||
-        usesViewport ||
-        usesBp ||
+        usedTokens.isNotEmpty ||
+        (!useRuntime && (usesDark || usesViewport || usesBp)) ||
         usesPictures ||
         usesAppVars;
-    final importedSharedInBody = _usedSharedStyles.any(
+    final importedSharedInBody = liveSharedStyles.any(
       (name) => RegExp('(?<![.\\w])${RegExp.escape(name)}\\b').hasMatch(stripped),
     );
     final usesWidgets =
@@ -4270,7 +4887,7 @@ class _StyleSheet {
         usesAppVars ||
         _emitter.screenVars.hasUsed ||
         words.any(_widgetTypeNames.contains);
-    final sortedShared = [..._usedSharedStyles]..sort();
+    final sortedShared = [...liveSharedStyles]..sort();
     final selfPath = fromFile ?? _emitter.stylesFileName;
     final statesUri = SrcPaths.relativeUri(selfPath, paths.cssStates);
     final sharedUri = SrcPaths.relativeUri(selfPath, paths.sharedStyles);
@@ -4281,7 +4898,7 @@ class _StyleSheet {
       if (RegExp(r'(?<![.\w])kIsWeb\b').hasMatch(stripped)) 'kIsWeb',
     ];
     final relImports = <String>[
-      if (usesStates) "import '$statesUri';",
+      if (!useRuntime && usesStates) "import '$statesUri';",
       if (importedSharedInBody) "import '$sharedUri';",
       if (usesTokens) "import '$tokensUri';",
     ]..sort();

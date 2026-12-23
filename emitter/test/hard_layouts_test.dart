@@ -352,10 +352,10 @@ void main() {
     File('${tmp.path}/test/hard_layouts_mount_test.dart').writeAsStringSync(r'''
 import 'package:css_box/css_box.dart';
 import 'package:css_box/legacy.dart';
+import 'package:css_box/runtime.dart';
 import 'package:flutter/widgets.dart';
 import 'package:flutter_test/flutter_test.dart';
 import 'package:h2f_hard_layouts_test/h2f_hard_layouts_test.dart';
-import 'package:h2f_hard_layouts_test/src/form_controls.dart';
 
 void main() {
   for (final width in [320.0, 390.0, 1440.0]) {

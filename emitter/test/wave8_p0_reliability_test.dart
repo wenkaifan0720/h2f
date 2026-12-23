@@ -1014,10 +1014,20 @@ void main() {
     });
 
     test('Bug 5a: _Interact omits unused cursor parameter when no call passes cursor, keeps it when used', () {
+      const legacyWave8 = Options(
+        states: true,
+        plain: true,
+        fillFrame: true,
+        sourceShapeOnly: true,
+        splitStyles: true,
+        webLinks: true,
+        foldRepeats: true,
+        useCssBoxRuntime: false,
+      );
       final noCursorCode = (Emitter(
         _makeBug5aInteractPage(id: 'bug5a_no_cursor', withPointerCursor: false),
         Tokens(),
-        options: _wave8Options,
+        options: legacyWave8,
       )..lower())
           .render();
       expect(noCursorCode, contains('class _Interact extends StatefulWidget'));
@@ -1027,7 +1037,7 @@ void main() {
       final withCursorCode = (Emitter(
         _makeBug5aInteractPage(id: 'bug5a_with_cursor', withPointerCursor: true),
         Tokens(),
-        options: _wave8Options,
+        options: legacyWave8,
       )..lower())
           .render();
       expect(withCursorCode, contains('class _Interact extends StatefulWidget'));
@@ -1035,11 +1045,22 @@ void main() {
       expect(withCursorCode, contains('final MouseCursor cursor;'));
       expect(withCursorCode, contains('cursor: widget.cursor,'));
 
+      // Default css_box runtime uses Interact from package:css_box/runtime.dart without duplicating _Interact.
+      final runtimeCode = (Emitter(
+        _makeBug5aInteractPage(id: 'bug5a_runtime', withPointerCursor: false),
+        Tokens(),
+        options: _wave8Options,
+      )..lower())
+          .render();
+      expect(runtimeCode, contains("import 'package:css_box/runtime.dart';"));
+      expect(runtimeCode, contains('Interact('));
+      expect(runtimeCode, isNot(contains('class _Interact')));
+
       // referenceOnly stays untouched.
       final refCode = (Emitter(
         _makeBug5aInteractPage(id: 'bug5a_ref', withPointerCursor: false),
         Tokens(),
-        options: const Options(states: true, plain: true, referenceOnly: true),
+        options: const Options(states: true, plain: true, referenceOnly: true, useCssBoxRuntime: false),
       )..lower())
           .render();
       if (refCode.contains('class _Interact extends StatefulWidget')) {

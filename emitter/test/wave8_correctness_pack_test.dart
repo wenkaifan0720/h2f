@@ -823,9 +823,25 @@ void main() {
   group('Wave 8 correctness pack', () {
     test('Fix 1: an even border comes off the padding, a border that widens is tweened', () {
       final code = _emit(_bordersPage());
-      expect(code, contains('DecorationTween('));
-      expect(code, contains(RegExp(r'DecoratedBox\(\s*decoration: value,\s*child: child')));
+      expect(code, contains('AnimatedDecoratedBox('));
       expect(code, contains(RegExp(r'AnimatedContainer\([^;]*?padding: [^;(]*\.all\(16\)')));
+
+      // Standalone runtime (`useCssBoxRuntime: false`) emits TweenAnimationBuilder + DecorationTween.
+      final legacyCode = _emit(
+        _bordersPage(),
+        options: const Options(
+          states: true,
+          plain: true,
+          fillFrame: true,
+          sourceShapeOnly: true,
+          splitStyles: true,
+          webLinks: true,
+          foldRepeats: true,
+          useCssBoxRuntime: false,
+        ),
+      );
+      expect(legacyCode, contains('DecorationTween('));
+      expect(legacyCode, contains(RegExp(r'DecoratedBox\(\s*decoration: value,\s*child: child')));
     });
 
     test('Fix 2: the scaled SVG stands on a box of its own height', () {

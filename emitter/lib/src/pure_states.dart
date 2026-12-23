@@ -4829,18 +4829,30 @@ extension _PureStates on Emitter {
             if (hasHover || cursor != null) {
               final localHover = hasHover && curDef != null ? localDefField[(curDef, owner, 'hover')] : null;
               if (localHover != null) {
-                emittedLocalHover = true;
-                if (cursor != null) emittedLocalHoverCursor = true;
                 final p = freshCbParam('isHovered');
-                out = Call(
-                  localHoverClass,
-                  named: {
-                    'onChanged': Lit('($p) { if (mounted) { setState(() => $localHover = $p); } }', k: false),
-                    if (cursor != null) 'cursor': cursor,
-                    'child': out,
-                  },
-                  ctorConst: false,
-                );
+                if (options.useCssBoxRuntime) {
+                  out = Call(
+                    'HoverRegion',
+                    named: {
+                      'onChanged': Lit('($p) { if (mounted) { setState(() => $localHover = $p); } }', k: false),
+                      if (cursor != null) 'cursor': cursor,
+                      'child': out,
+                    },
+                    ctorConst: false,
+                  );
+                } else {
+                  emittedLocalHover = true;
+                  if (cursor != null) emittedLocalHoverCursor = true;
+                  out = Call(
+                    localHoverClass,
+                    named: {
+                      'onChanged': Lit('($p) { if (mounted) { setState(() => $localHover = $p); } }', k: false),
+                      if (cursor != null) 'cursor': cursor,
+                      'child': out,
+                    },
+                    ctorConst: false,
+                  );
+                }
               } else if (hasHover && boolSetSlots[(owner, 'hover')] != null) {
                 final bs = boolSetSlots[(owner, 'hover')]!;
                 final nf = notifierExpr(bs.fieldName, inDef: inDef);
@@ -5010,32 +5022,41 @@ extension _PureStates on Emitter {
               mut.stmt,
               if (callOnChanged && onChanged is Param) '${onChanged.name}?.call(true);',
             ];
-            X out = Call(
-              'FocusableActionDetector',
-              named: {
-                'mouseCursor': const Lit('SystemMouseCursors.click'),
-                'shortcuts': const Lit(
-                  '<ShortcutActivator, Intent>{'
-                  'SingleActivator(LogicalKeyboardKey.enter): ActivateIntent(), '
-                  'SingleActivator(LogicalKeyboardKey.space): ActivateIntent()'
-                  '}',
-                ),
-                'actions': Lit(
-                  '<Type, Action<Intent>>{ActivateIntent: CallbackAction<ActivateIntent>(onInvoke: (_) { ${bodyStmts.join(' ')} return null; })}',
-                  k: false,
-                ),
-                'child': Call(
-                  'GestureDetector',
-                  named: {
-                    'behavior': const Lit('HitTestBehavior.opaque'),
-                    'onTap': Lit('() { ${bodyStmts.join(' ')} }', k: false),
-                    'child': child,
-                  },
-                  ctorConst: false,
-                ),
-              },
-              ctorConst: false,
-            );
+            X out = options.useCssBoxRuntime
+                ? Call(
+                    'TapAction',
+                    named: {
+                      'onTap': Lit('() { ${bodyStmts.join(' ')} }', k: false),
+                      'child': child,
+                    },
+                    ctorConst: false,
+                  )
+                : Call(
+                    'FocusableActionDetector',
+                    named: {
+                      'mouseCursor': const Lit('SystemMouseCursors.click'),
+                      'shortcuts': const Lit(
+                        '<ShortcutActivator, Intent>{'
+                        'SingleActivator(LogicalKeyboardKey.enter): ActivateIntent(), '
+                        'SingleActivator(LogicalKeyboardKey.space): ActivateIntent()'
+                        '}',
+                      ),
+                      'actions': Lit(
+                        '<Type, Action<Intent>>{ActivateIntent: CallbackAction<ActivateIntent>(onInvoke: (_) { ${bodyStmts.join(' ')} return null; })}',
+                        k: false,
+                      ),
+                      'child': Call(
+                        'GestureDetector',
+                        named: {
+                          'behavior': const Lit('HitTestBehavior.opaque'),
+                          'onTap': Lit('() { ${bodyStmts.join(' ')} }', k: false),
+                          'child': child,
+                        },
+                        ctorConst: false,
+                      ),
+                    },
+                    ctorConst: false,
+                  );
             if (mut.popoverGroupExpr case final popGroup?) {
               _usesTapRegionSurface = true;
               out = Call(
@@ -7388,7 +7409,7 @@ extension _PureStates on Emitter {
           ctorConst: false,
         );
       case 'DecoratedBox':
-        return _animatedDecoratedBox(
+        return _animatedDecoratedBoxForRuntime(
               c,
               decoration: c.named['decoration']!,
               child: c.named['child'],
@@ -7439,6 +7460,32 @@ extension _PureStates on Emitter {
             'scale': c.named['scale']!,
             if (c.named['alignment'] != null) 'alignment': c.named['alignment']!,
             if (c.named['child'] != null) 'child': c.named['child']!,
+          },
+          ctorConst: false,
+        );
+      case 'Transform.translate':
+        if (!options.useCssBoxRuntime || c.named['offset'] == null || _StyleSheet._containsNull(c.named['offset']!)) {
+          return c;
+        }
+        return Call(
+          'AnimatedTranslate',
+          named: {
+            'duration': dur,
+            'curve': crv,
+            ...c.named,
+          },
+          ctorConst: false,
+        );
+      case 'Transform.rotate':
+        if (!options.useCssBoxRuntime || c.named['angle'] == null || _StyleSheet._containsNull(c.named['angle']!)) {
+          return c;
+        }
+        return Call(
+          'AnimatedRotate',
+          named: {
+            'duration': dur,
+            'curve': crv,
+            ...c.named,
           },
           ctorConst: false,
         );

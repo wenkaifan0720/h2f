@@ -17,6 +17,7 @@ import 'dart_rename.dart';
 import 'css/color.dart';
 import 'css/font.dart';
 import 'css/length.dart';
+import 'codegen/runtime_names.dart';
 import 'codegen/templates.dart';
 import 'css/media_pred.dart' as media_pred;
 import 'css/named.dart';
@@ -85,7 +86,9 @@ class Options {
     this.sourceShapeOnly = true,
     this.splitStyles = false,
     this.splitSections = false,
+    this.autoSplitSectionLines,
     this.webLinks = true,
+    this.useCssBoxRuntime = true,
     this.foldRepeats = false,
     this.familyPerPage = false,
     this.keyedFamilies = const {},
@@ -111,7 +114,9 @@ class Options {
     sourceShapeOnly: sourceShapeOnly,
     splitStyles: splitStyles,
     splitSections: splitSections,
+    autoSplitSectionLines: autoSplitSectionLines,
     webLinks: webLinks,
+    useCssBoxRuntime: useCssBoxRuntime,
     foldRepeats: foldRepeats,
     familyPerPage: familyPerPage,
     keyedFamilies: families,
@@ -187,11 +192,23 @@ class Options {
   /// (`<screen>.dart`, `<screen>_styles.dart`, and section/state/animation parts).
   final bool splitSections;
 
+  /// Automatically split screens whose estimated Dart line count reaches this
+  /// threshold into modular `part` files under `lib/src/<screen>/` even when
+  /// [splitSections] is `false`. Defaults to `null` (flat `lib/src/<screen>.dart`
+  /// unless [splitSections] is `true` or [layout] is [PackageLayout.modular]).
+  final int? autoSplitSectionLines;
+
   /// Emit HTML web-link/request runtime (`HtmlRequestScope`, `HtmlLink`,
   /// `HtmlAnchorTarget`, `html_request.dart`). When `false` (app-scaffold mode),
   /// links lower to lightweight `RouteScope.go` callbacks (`onNavigate`) and
   /// form controls use standalone `form_controls.dart` only when needed.
   final bool webLinks;
+
+  /// Import runtime interaction, form control, navigation, responsive, and CSS
+  /// state helpers from `package:css_box/runtime.dart` and
+  /// `package:css_box/states.dart` (`css_box ^0.2.3`) instead of copying
+  /// standalone runtime files or per-screen helper classes into the output.
+  final bool useCssBoxRuntime;
 
   /// Fold contiguous repeated siblings into collection-`for` loops backed by
   /// hoisted data tables. Off by default so emitted trees mirror the HTML
@@ -489,7 +506,7 @@ class Emitter {
 
   final _screenHelpers = <String>{};
 
-  bool _importsCssBox = false, _importsMaterial = false, _hasControls = false;
+  bool _importsCssBox = false, _importsCssBoxRuntime = false, _importsMaterial = false, _hasControls = false;
 
   void _dynamicLeaf(X x, String role) {
     if (x is! Lit || x.stringValue == null) return;
@@ -1663,6 +1680,12 @@ class Emitter {
   /// does not read the dark extension directly.
   bool get hasDarkScheme =>
       usesDark || page.darkTokens.isNotEmpty || page.stateIndex.keys.any((k) => k.startsWith('scheme:dark'));
+
+  /// Package-wide dark-scheme flag set by `emitPagesDetailed` so form overlays
+  /// and request scopes honor dark styles declared on sibling screens too.
+  bool? packageHasDarkScheme;
+
+  bool get effectiveHasDarkScheme => packageHasDarkScheme ?? hasDarkScheme;
 
   /// Whether the page's code uses `context.w` / `context.h` (tokens.dart).
   bool usesViewport = false;

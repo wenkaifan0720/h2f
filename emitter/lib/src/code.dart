@@ -2,6 +2,7 @@
 library;
 
 import 'dart_rename.dart' show dartExprRefsIdentifier, formatLessThanRhs, isSimplePostfixReceiver;
+import 'defaults.dart' show argDefaults;
 import 'names.dart';
 
 /// A Dart expression being built.
@@ -1316,14 +1317,65 @@ class Call extends X {
       ...named.keys.where((n) => n != 'child' && n != 'children' && (!skipWidthHeight || (n != 'width' && n != 'height'))),
       ...named.keys.where((n) => n == 'child' || n == 'children'),
     ];
-    final args = [
+    final defaults = hostCall ? null : (argDefaults[name] ?? _runtimeArgDefaults[name]);
+    final args = <String>[
       for (var i = 0; i < pos.length; i++) _renderWithType(pos[i], inner, _posArgType(name, i)),
-      for (final n in keys) '$n: ${_renderWithType(named[n]!, inner, _namedArgType(name, n))}',
     ];
+    for (final n in keys) {
+      final argVal = named[n]!;
+      final argType = _namedArgType(name, n);
+      final rendered = _renderWithType(argVal, inner, argType);
+      if (defaults != null &&
+          argVal.k &&
+          !(X.subst?.containsKey(argVal) ?? false) &&
+          defaults[n] != null &&
+          _matchesArgDefault(rendered, defaults[n]!, argType)) {
+        continue;
+      }
+      args.add('$n: $rendered');
+    }
     final prefix = !inConst && c ? 'const ' : '';
     final multi = args.length > 1 || args.any((a) => a.length > 40);
     return '$prefix$callName(${args.join(', ')}${multi ? ',' : ''})';
   }
+}
+
+const Map<String, Map<String, String>> _runtimeArgDefaults = {
+  'AnimatedDecoratedBox': {'position': 'DecorationPosition.background', 'curve': 'Curves.linear'},
+  'AnimatedTranslate': {'transformHitTests': 'true', 'curve': 'Curves.linear'},
+  'AnimatedRotate': {'alignment': 'Alignment.center', 'transformHitTests': 'true', 'curve': 'Curves.linear'},
+  'TapAction': {'cursor': 'SystemMouseCursors.click', 'autofocus': 'false', 'canRequestFocus': 'true'},
+  'HoverRegion': {'cursor': 'MouseCursor.defer'},
+  'Interact': {'cursor': 'MouseCursor.defer'},
+  'HtmlTextInput': {
+    'initialValue': "''",
+    'placeholder': "''",
+    'textAlign': 'TextAlign.start',
+    'obscureText': 'false',
+    'multiline': 'false',
+    'fieldOrder': '0',
+  },
+  'HtmlSelect': {'fieldOrder': '0'},
+  'HtmlSelectOption': {'disabled': 'false'},
+  'HtmlSelectValue': {'showChevron': 'false'},
+  'HtmlFormField': {'order': '0', 'active': 'true'},
+  'HtmlRequest.form': {'method': "'GET'"},
+};
+
+String _stripLeadingConst(String s) => s.startsWith('const ') ? s.substring(6) : s;
+
+bool _matchesArgDefault(String rendered, String expectedDefault, String? expectedType) {
+  if (rendered == expectedDefault) return true;
+  final r = _stripLeadingConst(rendered);
+  final d = _stripLeadingConst(expectedDefault);
+  if (r == d) return true;
+  if (d == '0' && r == '0.0') return true;
+  if (d == '1' && r == '1.0') return true;
+  if (d == '-1' && r == '-1.0') return true;
+  if (expectedType != null && d.startsWith('$expectedType.') && r == '.${d.substring(expectedType.length + 1)}') {
+    return true;
+  }
+  return false;
 }
 
 final _staticMemberName = RegExp(r'^[a-z][A-Za-z0-9_]*$');
@@ -1414,7 +1466,7 @@ String? _namedArgType(String callee, String arg) => switch ((callee, arg)) {
   ('Wrap', 'alignment' || 'runAlignment') => 'WrapAlignment',
   ('Wrap', 'crossAxisAlignment') => 'WrapCrossAlignment',
   ('Stack', 'fit') => 'StackFit',
-  ('Stack' || 'Align' || 'Container' || 'AnimatedContainer' || 'OverflowBox' || 'FractionallySizedBox' || 'FittedBox' || 'Transform' || 'Transform.scale' || 'AnimatedScale' || 'Transform.rotate' || 'Image' || 'DecorationImage' || 'SnappedPicture' || 'SvgPicture.string' || 'FractionalWidth', 'alignment') => 'Alignment',
+  ('Stack' || 'Align' || 'Container' || 'AnimatedContainer' || 'OverflowBox' || 'FractionallySizedBox' || 'FittedBox' || 'Transform' || 'Transform.scale' || 'AnimatedScale' || 'Transform.rotate' || 'AnimatedRotate' || 'Image' || 'DecorationImage' || 'SnappedPicture' || 'SvgPicture.string' || 'FractionalWidth', 'alignment') => 'Alignment',
   ('LinearGradient', 'begin' || 'end') => 'Alignment',
   ('RadialGradient' || 'SweepGradient', 'center' || 'focal') => 'Alignment',
   ('LinearGradient' || 'RadialGradient' || 'SweepGradient' || 'ImageFilter.blur', 'tileMode') => 'TileMode',
@@ -1437,7 +1489,7 @@ String? _namedArgType(String callee, String arg) => switch ((callee, arg)) {
   ('BoxDecoration', 'backgroundBlendMode') => 'BlendMode',
   ('Border' || 'DashedBorder', 'top' || 'right' || 'bottom' || 'left') => 'BorderSide',
   ('BorderSide', 'style') => 'BorderStyle',
-  ('DecoratedBox', 'position') => 'DecorationPosition',
+  ('DecoratedBox' || 'AnimatedDecoratedBox', 'position') => 'DecorationPosition',
   ('ConstrainedBox' || 'Container' || 'AnimatedContainer', 'constraints') => 'BoxConstraints',
   ('ColorFiltered', 'colorFilter') => 'ColorFilter',
   ('ShaderMask' || 'InlineBox', 'blendMode') => 'BlendMode',

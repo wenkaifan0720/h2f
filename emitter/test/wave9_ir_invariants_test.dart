@@ -550,7 +550,9 @@ void main() {
     test('a column in a cell as tall as its content is a FlexLine', () {
       final emitted = _emit([_stretchedCellPage()]);
       final code = emitted.sources['stretched_cell.dart']!;
-      expect(code, contains('align: .stretch'));
+      // CellAlign.stretch is Tracks' default, so argDefaults omits `align: .stretch`.
+      expect(code, contains('Tracks('));
+      expect(code, isNot(contains('align:')));
       expect(code, contains('TrackCell('));
       expect(code, contains('direction: .vertical'));
       expect(code, isNot(contains('Expanded(')));
