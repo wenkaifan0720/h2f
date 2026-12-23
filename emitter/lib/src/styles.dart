@@ -2674,18 +2674,32 @@ class _StyleSheet {
       var i = 0;
       var prevDot = false;
 
-      // Skips a balanced `<...>` type argument list starting at `pos`; returns
-      // the index after `>` or -1 if unbalanced.
+      // Skips a balanced `<...>` type argument list starting at `pos` (including
+      // Dart 3 named record types `<({String a})>` and function types with named
+      // parameters `<void Function({int a})>`); returns the index after `>` or -1.
       int skipTypeArgs(int pos) {
         var depth = 0;
+        var paren = 0;
+        var brace = 0;
         for (var j = pos; j < n; j++) {
           final cu = src.codeUnitAt(j);
           if (cu == 0x3C) {
             depth++;
           } else if (cu == 0x3E) {
             depth--;
-            if (depth == 0) return j + 1;
-          } else if (cu == 0x3B || cu == 0x7B || cu == 0x7D) {
+            if (depth == 0) return (paren == 0 && brace == 0) ? j + 1 : -1;
+          } else if (cu == 0x28) {
+            paren++;
+          } else if (cu == 0x29) {
+            if (paren == 0) return -1;
+            paren--;
+          } else if (cu == 0x7B) {
+            if (paren == 0) return -1;
+            brace++;
+          } else if (cu == 0x7D) {
+            if (brace == 0) return -1;
+            brace--;
+          } else if (cu == 0x3B) {
             return -1;
           }
         }
@@ -2742,12 +2756,28 @@ class _StyleSheet {
             i += 2;
             continue;
           }
-          if (!isRaw && src.codeUnitAt(i) == 0x24 && i + 1 < n && src.codeUnitAt(i + 1) == 0x7B) {
-            // Enter `${...}` interpolation while keeping current const context.
-            delimStack.add((isConst: false, resumeQuote: quote, resumeRaw: false));
-            i += 2;
-            prevDot = false;
-            return;
+          if (!isRaw && src.codeUnitAt(i) == 0x24 && i + 1 < n) {
+            final nextCu = src.codeUnitAt(i + 1);
+            if (nextCu == 0x7B) {
+              // Enter `${...}` interpolation while keeping current const context.
+              delimStack.add((isConst: false, resumeQuote: quote, resumeRaw: false));
+              i += 2;
+              prevDot = false;
+              return;
+            }
+            if (isIdentStart(nextCu) && nextCu != 0x24) {
+              final idStart = i + 1;
+              var j = idStart + 1;
+              while (j < n && isIdentPart(src.codeUnitAt(j)) && src.codeUnitAt(j) != 0x24) {
+                j++;
+              }
+              final ident = src.substring(idStart, j);
+              if (prefixIdent == null && candidates.contains(ident) && (constDepth > 0 || inConstDecl)) {
+                result.add(ident);
+              }
+              i = j;
+              continue;
+            }
           }
           if (src.startsWith(quote, i)) {
             i += qLen;

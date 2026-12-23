@@ -1829,9 +1829,11 @@ class Emitter {
     final screenImportsTokens =
         screenUsesTokens || screenUsesPictures || screenUsesDark || screenUsesViewport || screenUsesBp;
     final screenStateClass = '_${screenClass}State';
+    final interactUsesCursor =
+        _usesInteractHelper && !shareInteract && (options.referenceOnly || _interactCallsPassCursor(allParts));
     final helperDecls = <String>[
       if (animDefs.isNotEmpty && !shareKeyframeDriver) _keyframeDriverSource,
-      if (_usesInteractHelper && !shareInteract) _interactHelperSource,
+      if (_usesInteractHelper && !shareInteract) _interactHelperSource(withCursor: interactUsesCursor),
       if (_usesFocusWithinHelper && !shareFocusWithin) _focusWithinHelperSource,
       if (_usesFocusStateHelper && !shareFocusState) _focusStateHelperSource,
       if (_usesLocalHoverHelper && !shareLocalHover && _localHoverHelperSource != null) _localHoverHelperSource!,
@@ -2634,6 +2636,7 @@ class Emitter {
           named: {
             'alignment': const Lit('Alignment.topLeft'),
             'maxHeight': const Lit('double.infinity'),
+            if (!options.referenceOnly) 'fit': const Lit('.deferToChild'),
             'child': Call('Offstage', named: {'child': box}),
           },
         ),
@@ -4376,6 +4379,7 @@ class Emitter {
                 'alignment': Lit(under ? 'Alignment.bottomCenter' : 'Alignment.topCenter'),
                 'minHeight': const Lit('0'),
                 'maxHeight': const Lit('double.infinity'),
+                if (!options.referenceOnly) 'fit': const Lit('.deferToChild'),
                 'child': rtW,
               },
             ),
@@ -9645,10 +9649,19 @@ class Emitter {
         }
 
         // Only canonicalize toggles/radio-groups that appear on repeated (>= 2)
-        // same-identity or sibling subtrees so single-use groups keep their
-        // semantic names or lower directly via `stateful.dart`.
-        final toggleKeyCounts = <String, int>{};
+        // distinct same-identity or sibling subtrees, and skip any container
+        // `targetRef` that collects multiple checkboxes (since a single
+        // `StateOwner(localToggle: ...)` can only hold one toggle and hijacking
+        // one sibling out of a multi-checkbox container breaks symmetry/factoring).
+        final toggleCandidatesPerRef = Map<Ref, int>.identity();
         for (final (targetRef, _, _, _) in toggleCandidates) {
+          toggleCandidatesPerRef[targetRef] = (toggleCandidatesPerRef[targetRef] ?? 0) + 1;
+        }
+        final toggleKeyCounts = <String, int>{};
+        final countedToggleRefs = Set<Ref>.identity();
+        for (final (targetRef, _, _, _) in toggleCandidates) {
+          if ((toggleCandidatesPerRef[targetRef] ?? 0) != 1) continue;
+          if (!countedToggleRefs.add(targetRef)) continue;
           if (repeatKey(targetRef) case final rk?) {
             toggleKeyCounts[rk] = (toggleKeyCounts[rk] ?? 0) + 1;
           }
@@ -9656,6 +9669,7 @@ class Emitter {
         // Prefer deepest (most tightly scoped) candidates first; skip overlapping Refs.
         toggleCandidates.sort((a, b) => b.$4.compareTo(a.$4));
         for (final (targetRef, owner, initChecked, _) in toggleCandidates) {
+          if ((toggleCandidatesPerRef[targetRef] ?? 0) != 1) continue;
           final rk = repeatKey(targetRef);
           if (rk == null || (toggleKeyCounts[rk] ?? 0) < 2) continue;
           if (localToggleByRef.containsKey(targetRef)) continue;
@@ -18919,59 +18933,78 @@ class Emitter {
     Map<String, String>? owners,
   }) {
     final counts = Map<Ref, int>.identity();
+    final unguardedRef = Set<Ref>.identity();
     final postOrder = <Ref>[];
 
-    void scan(X x) {
+    void scan(X x, {required bool inGuard}) {
       switch (x) {
         case Ref r:
           if (r.call != null) {
-            scan(r.call!);
+            scan(r.call!, inGuard: inGuard);
             return;
           }
           if (r.pinned) {
-            scan(r.body);
+            scan(r.body, inGuard: inGuard);
             return;
           }
+          if (!inGuard) unguardedRef.add(r);
           final prev = counts[r];
           if (prev != null) {
             counts[r] = prev + 1;
             return; // Stop: don't over-count inner Refs of an already-shared Ref.
           }
           counts[r] = 1;
-          scan(r.body);
+          scan(r.body, inGuard: inGuard);
           postOrder.add(r);
         case Fn _ || ForX _:
           return; // Separate lexical scope (`builder: (context) =>` or loop binder).
+        case Sel s:
+          scan(s.flag, inGuard: inGuard);
+          scan(s.on, inGuard: true);
+          scan(s.off, inGuard: true);
         case Call c:
-          c.pos.forEach(scan);
-          c.named.values.forEach(scan);
+          for (final p in c.pos) {
+            scan(p, inGuard: inGuard);
+          }
+          for (final v in c.named.values) {
+            scan(v, inGuard: inGuard);
+          }
         case MapX m:
-          m.items.forEach(scan);
+          for (final i in m.items) {
+            scan(i, inGuard: inGuard);
+          }
         case ListX l:
-          l.items.forEach(scan);
+          for (final i in l.items) {
+            scan(i, inGuard: inGuard);
+          }
         case RecordX r:
           for (final (_, v) in r.fields) {
-            scan(v);
+            scan(v, inGuard: inGuard);
           }
         case Named nm:
-          scan(nm.inner);
+          scan(nm.inner, inGuard: inGuard);
         case Then t:
-          scan(t.target);
+          scan(t.target, inGuard: inGuard);
         case Pick p:
+          final guarded = inGuard || p.runs.length > 1;
           for (final (_, v) in p.runs) {
-            scan(v);
+            scan(v, inGuard: guarded);
           }
         case Cond c:
-          scan(c.item);
+          scan(c.item, inGuard: true);
         case Lit _ || Tok _ || Param _ || Tap _:
           return;
       }
     }
 
-    scan(root);
+    scan(root, inGuard: false);
+    final initSubst = subst ?? const <X, X>{};
     final shared = [
       for (final r in postOrder)
-        if (counts[r]! >= 2 && _widgets(r.body) >= 3) r,
+        if (counts[r]! >= 2 &&
+            _widgets(r.body) >= 3 &&
+            (unguardedRef.contains(r) || !_hasNullAssertion(r.body, initSubst)))
+          r,
     ];
     final usedNames = Set<String>.from(reserved)..addAll(_reservedParams);
 
@@ -19243,6 +19276,7 @@ class Emitter {
       // already-substituted Refs).
       final codeOf = Map<Call, String>.identity();
       final codeCounts = <String, int>{};
+      final unguardedCode = <String>{};
       final codeOrder = <String>[];
       final sampleCall = <String, Call>{};
 
@@ -19252,18 +19286,19 @@ class Emitter {
           code.contains('$_skClassName(') ||
           code.contains('Key(');
 
-      void collect(X x) {
+      void collect(X x, {required bool inGuard}) {
         if (activeSubst.containsKey(x)) return;
         switch (x) {
           case Sel s:
-            collect(s.on);
-            collect(s.off);
+            collect(s.on, inGuard: true);
+            collect(s.off, inGuard: true);
           case Call c:
             if (isHoistableWidgetCall(c)) {
               final code = c.render(false);
               final minLen = c.name.startsWith('_') ? 65 : 110;
               if (code.length >= minLen && !hasUnsafeKey(code)) {
                 codeOf[c] = code;
+                if (!inGuard) unguardedCode.add(code);
                 final prev = codeCounts[code];
                 if (prev == null) {
                   codeCounts[code] = 1;
@@ -19276,40 +19311,49 @@ class Emitter {
               }
             }
             for (final p in c.pos) {
-              collect(p);
+              collect(p, inGuard: inGuard);
             }
             for (final v in c.named.values) {
-              collect(v);
+              collect(v, inGuard: inGuard);
             }
           case MapX m:
-            m.items.forEach(collect);
+            for (final i in m.items) {
+              collect(i, inGuard: inGuard);
+            }
           case ListX l:
-            l.items.forEach(collect);
+            for (final i in l.items) {
+              collect(i, inGuard: inGuard);
+            }
           case Named nm:
-            collect(nm.inner);
+            collect(nm.inner, inGuard: inGuard);
           case Then t:
-            collect(t.target);
+            collect(t.target, inGuard: inGuard);
           case Pick p:
+            final guarded = inGuard || p.runs.length > 1;
             for (final (_, v) in p.runs) {
-              collect(v);
+              collect(v, inGuard: guarded);
             }
           case Cond c:
-            collect(c.item);
+            collect(c.item, inGuard: true);
           case Ref r:
-            collect(r.call ?? r.body);
+            collect(r.call ?? r.body, inGuard: inGuard);
           case Fn _ || ForX _ || Lit _ || Tok _ || Param _ || Tap _ || RecordX _:
             return;
         }
       }
 
-      collect(node);
+      collect(node, inGuard: false);
 
       // Keep only outer repeated candidates (if a smaller repeated code only occurs
       // strictly inside a larger repeated code, skip it by recounting after
-      // stopping at repeated calls).
+      // stopping at repeated calls). Never hoist a branch-guarded expression
+      // containing a postfix null-check `!` above its guarding `Sel`/`Cond`.
       final repeated = <String>{
         for (final code in codeOrder)
-          if ((codeCounts[code] ?? 0) >= 2) code,
+          if ((codeCounts[code] ?? 0) >= 2 &&
+              (unguardedCode.contains(code) ||
+                  (!_codeHasNullAssertion(code) && !_hasNullAssertion(sampleCall[code]!, activeSubst))))
+            code,
       };
       if (repeated.isEmpty) return node;
 
@@ -19794,79 +19838,154 @@ class _KeyframeDriverState extends State<_KeyframeDriver> with SingleTickerProvi
   }
 }''';
 
-  static const _interactHelperSource = '''
-class _Interact extends StatefulWidget {
-  const _Interact({this.cursor = MouseCursor.defer, required this.builder});
+  static final _postfixBangRx = RegExp(r'(?:[A-Za-z0-9_$\)\]])!(?!=)');
 
-  final MouseCursor cursor;
-  final Widget Function(BuildContext context, bool hovered, bool pressed) builder;
+  static bool _codeHasNullAssertion(String code) => _postfixBangRx.hasMatch(stripDartStringsAndComments(code));
 
-  @override
-  State<_Interact> createState() => _InteractState();
-}
-
-class _InteractState extends State<_Interact> {
-  var _hovered = false;
-  var _pressed = false;
-  final _devices = <int>{};
-  final _pointers = <int>{};
-  var _disposed = false;
-
-  void _releasePointer(int pointer) {
-    if (!_pointers.remove(pointer) || _disposed || !mounted) {
-      return;
+  static bool _hasNullAssertion(X root, Map<X, X> activeSubst) {
+    final seen = Set<X>.identity();
+    bool walk(X x) {
+      if (activeSubst[x] case final mapped?) return _hasNullAssertion(mapped, const {});
+      if (!seen.add(x)) return false;
+      return switch (x) {
+        Then t =>
+          _postfixBangRx.hasMatch(stripDartStringsAndComments('x${t.suffix}')) || walk(t.target),
+        Param p => _postfixBangRx.hasMatch(p.name),
+        Lit l => l.stringValue == null && _codeHasNullAssertion(l.code),
+        Ref r => walk(r.call ?? r.body),
+        Tok t => walk(t.value),
+        Sel s => walk(s.flag) || walk(s.on) || walk(s.off),
+        Call c => c.pos.any(walk) || c.named.values.any(walk),
+        MapX m => m.items.any(walk),
+        ListX l => l.items.any(walk),
+        RecordX r => r.fields.any((f) => walk(f.$2)),
+        Named nm => walk(nm.inner),
+        Fn f => walk(f.body),
+        Pick p => p.runs.any((r) => walk(r.$2)),
+        Cond c => walk(c.item),
+        ForX f => (f.data != null && walk(f.data!)) || walk(f.body),
+        Tap _ => false,
+      };
     }
-    if (_pointers.isEmpty) {
-      setState(() => _pressed = false);
+
+    return walk(root);
+  }
+
+  /// Returns true when any `_Interact(...)` call in [sources] passes a top-level
+  /// `cursor:` named argument (ignoring nested `cursor:` args inside `builder:`).
+  static bool _interactCallsPassCursor(Iterable<String> sources) {
+    final callRx = RegExp(r'\b_Interact\s*\(');
+    final cursorArgRx = RegExp(r'cursor\s*:');
+    for (final raw in sources) {
+      if (!raw.contains('_Interact(')) continue;
+      final src = stripDartStringsAndComments(raw);
+      for (final m in callRx.allMatches(src)) {
+        var depth = 1;
+        var i = m.end;
+        var atArgStart = true;
+        while (i < src.length && depth > 0) {
+          final cu = src.codeUnitAt(i);
+          if (cu == 0x20 || cu == 0x09 || cu == 0x0A || cu == 0x0D) {
+            i++;
+            continue;
+          }
+          if (depth == 1 && atArgStart && cursorArgRx.matchAsPrefix(src, i) != null) {
+            return true;
+          }
+          if (cu == 0x28 || cu == 0x5B || cu == 0x7B) {
+            depth++;
+            atArgStart = false;
+          } else if (cu == 0x29 || cu == 0x5D || cu == 0x7D) {
+            depth--;
+            atArgStart = false;
+          } else if (depth == 1 && cu == 0x2C) {
+            atArgStart = true;
+          } else {
+            atArgStart = false;
+          }
+          i++;
+        }
+      }
     }
+    return false;
   }
 
-  @override
-  void dispose() {
-    _disposed = true;
-    _devices.clear();
-    _pointers.clear();
-    super.dispose();
-  }
-
-  @override
-  Widget build(BuildContext context) {
-    return MouseRegion(
-      cursor: widget.cursor,
-      opaque: false,
-      onEnter: (event) {
-        if (_disposed || !mounted) {
-          return;
-        }
-        if (_devices.add(event.device) && _devices.length == 1) {
-          setState(() => _hovered = true);
-        }
-      },
-      onExit: (event) {
-        if (!_devices.remove(event.device) || _disposed || !mounted) {
-          return;
-        }
-        if (_devices.isEmpty) {
-          setState(() => _hovered = false);
-        }
-      },
-      child: Listener(
-        behavior: .translucent,
-        onPointerDown: (event) {
-          if (_disposed || !mounted) {
-            return;
-          }
-          if (_pointers.add(event.pointer) && _pointers.length == 1) {
-            setState(() => _pressed = true);
-          }
-        },
-        onPointerUp: (event) => _releasePointer(event.pointer),
-        onPointerCancel: (event) => _releasePointer(event.pointer),
-        child: widget.builder(context, _hovered, _pressed),
-      ),
-    );
-  }
-}''';
+  static String _interactHelperSource({required bool withCursor}) => [
+    'class _Interact extends StatefulWidget {',
+    withCursor
+        ? '  const _Interact({this.cursor = MouseCursor.defer, required this.builder});'
+        : '  const _Interact({required this.builder});',
+    '',
+    if (withCursor) '  final MouseCursor cursor;',
+    '  final Widget Function(BuildContext context, bool hovered, bool pressed) builder;',
+    '',
+    '  @override',
+    '  State<_Interact> createState() => _InteractState();',
+    '}',
+    '',
+    'class _InteractState extends State<_Interact> {',
+    '  var _hovered = false;',
+    '  var _pressed = false;',
+    '  final _devices = <int>{};',
+    '  final _pointers = <int>{};',
+    '  var _disposed = false;',
+    '',
+    '  void _releasePointer(int pointer) {',
+    '    if (!_pointers.remove(pointer) || _disposed || !mounted) {',
+    '      return;',
+    '    }',
+    '    if (_pointers.isEmpty) {',
+    '      setState(() => _pressed = false);',
+    '    }',
+    '  }',
+    '',
+    '  @override',
+    '  void dispose() {',
+    '    _disposed = true;',
+    '    _devices.clear();',
+    '    _pointers.clear();',
+    '    super.dispose();',
+    '  }',
+    '',
+    '  @override',
+    '  Widget build(BuildContext context) {',
+    '    return MouseRegion(',
+    if (withCursor) '      cursor: widget.cursor,',
+    '      opaque: false,',
+    '      onEnter: (event) {',
+    '        if (_disposed || !mounted) {',
+    '          return;',
+    '        }',
+    '        if (_devices.add(event.device) && _devices.length == 1) {',
+    '          setState(() => _hovered = true);',
+    '        }',
+    '      },',
+    '      onExit: (event) {',
+    '        if (!_devices.remove(event.device) || _disposed || !mounted) {',
+    '          return;',
+    '        }',
+    '        if (_devices.isEmpty) {',
+    '          setState(() => _hovered = false);',
+    '        }',
+    '      },',
+    '      child: Listener(',
+    '        behavior: .translucent,',
+    '        onPointerDown: (event) {',
+    '          if (_disposed || !mounted) {',
+    '            return;',
+    '          }',
+    '          if (_pointers.add(event.pointer) && _pointers.length == 1) {',
+    '            setState(() => _pressed = true);',
+    '          }',
+    '        },',
+    '        onPointerUp: (event) => _releasePointer(event.pointer),',
+    '        onPointerCancel: (event) => _releasePointer(event.pointer),',
+    '        child: widget.builder(context, _hovered, _pressed),',
+    '      ),',
+    '    );',
+    '  }',
+    '}',
+  ].join('\n');
 
   static const _focusWithinHelperSource = '''
 class _FocusWithin extends StatefulWidget {
@@ -22660,6 +22779,87 @@ class _FocusStateState extends State<_FocusState> {
         ..clear()
         ..addAll(nextSlots);
     }
+
+    // Hygiene for local disclosure fields: drop completely unused fields and
+    // mark read-only (never-assigned) disclosure fields `final` so generated
+    // StatefulWidgets never emit `prefer_final_fields` / `unused_field` infos.
+    for (final d in _defs) {
+      if (d.localDisclosures.isEmpty) continue;
+      final bodyText = StringBuffer();
+      final seenD = Set<X>.identity();
+      void collectAllText(X x) {
+        if (d.subst[x] case final mapped?) {
+          collectAllText(mapped);
+          return;
+        }
+        if (!seenD.add(x)) return;
+        switch (x) {
+          case Param p:
+            bodyText..write(' ')..write(p.name);
+          case Lit l:
+            bodyText..write(' ')..write(l.code);
+          case Tok t:
+            collectAllText(t.value);
+          case Ref r:
+            collectAllText(r.call ?? r.body);
+          case Sel s:
+            collectAllText(s.flag);
+            collectAllText(s.on);
+            collectAllText(s.off);
+          case Call c:
+            bodyText..write(' ')..write(c.name);
+            c.pos.forEach(collectAllText);
+            c.named.values.forEach(collectAllText);
+          case MapX m:
+            m.items.forEach(collectAllText);
+          case ListX l:
+            l.items.forEach(collectAllText);
+          case Named nm:
+            collectAllText(nm.inner);
+          case Fn f:
+            collectAllText(f.body);
+          case Then t:
+            bodyText..write(' ')..write(t.suffix);
+            collectAllText(t.target);
+          case Pick p:
+            for (final (_, v) in p.runs) {
+              collectAllText(v);
+            }
+          case Cond c:
+            bodyText..write(' ')..write(c.test);
+            collectAllText(c.item);
+          case ForX f:
+            if (f.data != null) collectAllText(f.data!);
+            collectAllText(f.body);
+          case RecordX r:
+            for (final (_, v) in r.fields) {
+              collectAllText(v);
+            }
+          default:
+        }
+      }
+
+      collectAllText(d.body);
+      final code = stripDartStringsAndComments(bodyText.toString());
+      final kept = <_LocalDisclosureSlot>[];
+      for (final dis in d.localDisclosures) {
+        final esc = RegExp.escape(dis.fieldName);
+        final used = RegExp('\\b$esc\\b').hasMatch(code);
+        if (!used) continue;
+        final written = RegExp('\\b$esc\\s*(?:=(?!=)|\\+\\+|--)').hasMatch(code);
+        dis.isFinal = !written;
+        kept.add(dis);
+      }
+      if (kept.length != d.localDisclosures.length) {
+        final wouldBecomeStateless =
+            kept.isEmpty && d.localStates.isEmpty && d.localGroups.isEmpty;
+        if (!(wouldBecomeStateless && d.params.isNotEmpty && RegExp(r'\bwidget\.').hasMatch(code))) {
+          d.localDisclosures
+            ..clear()
+            ..addAll(kept);
+        }
+      }
+    }
   }
 
   static const _persistentStatefulWidgets = {
@@ -24772,7 +24972,7 @@ class _FocusStateState extends State<_FocusState> {
       'class $stateClass extends State<${d.name}> {',
       for (final g in d.localGroups) '  var ${g.fieldName} = ${g.initialIndex};',
       for (final dis in d.localDisclosures)
-        dis.isLate ? '  late var ${dis.fieldName} = ${dis.initialExpr};' : '  var ${dis.fieldName} = ${dis.initialExpr};',
+        '  ${dis.isLate ? 'late ' : ''}${dis.isFinal ? 'final' : 'var'} ${dis.fieldName} = ${dis.initialExpr};',
       for (final s in d.localStates) ...[
         if (s.hover) '  var ${s.hoverField} = false;',
         if (s.hover) '  final ${s.hoverDevicesField} = <int>{};',
