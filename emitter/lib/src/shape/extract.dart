@@ -4009,6 +4009,13 @@ extension _WidgetExtract on Emitter {
     if (code.length < 2 || !code.startsWith("'") || !code.endsWith("'")) return null;
     final body = code.substring(1, code.length - 1);
     return body
+        .replaceAll(r'${_wordJoiner}', '')
+        .replaceAll(r'$_wordJoiner', '')
+        .replaceAll(r'\u2060', '')
+        .replaceAll(r'\u200B', '')
+        .replaceAll(r'\u200b', '')
+        .replaceAll('\u2060', '')
+        .replaceAll('\u200B', '')
         .replaceAll(r'\n', '\n')
         .replaceAll(r'\t', '\t')
         .replaceAll(r'\r', '\r')
@@ -4057,8 +4064,8 @@ extension _WidgetExtract on Emitter {
     if (baseType == 'String' && leafVal is String) {
       if (propVal is String) {
         if (propVal == leafVal) return true;
-        final np = propVal.trim().replaceAll(RegExp(r'\s+'), ' ');
-        final nl = leafVal.trim().replaceAll(RegExp(r'\s+'), ' ');
+        final np = propVal.replaceAll(RegExp(r'[\u2060\u200B]'), '').trim().replaceAll(RegExp(r'\s+'), ' ');
+        final nl = leafVal.replaceAll(RegExp(r'[\u2060\u200B]'), '').trim().replaceAll(RegExp(r'\s+'), ' ');
         if (np == nl || np.toLowerCase() == nl.toLowerCase()) return true;
         if (role == 'picture' && (propVal == 'picture:$leafVal' || propVal.endsWith('/$leafVal'))) return true;
         return false;
