@@ -8,7 +8,7 @@ import { coverageOf, fontInfo } from "./cmap.ts";
 import { fallbackClass, sysCoverage, systemFallback } from "./fallback.ts";
 import { authorSheets, inlineDecls, nonWs, uaSheets } from "./sheets.ts";
 import { candsFor, customProps, hintsOf, resolveVars, varSource, subst, physical, setRegistered, winners, type Cand, type ContainerCtx, type WinnerOut } from "./cascade.ts";
-import { containerQueriesMatch, estimateBox, resolveContainerUnits, type BoxEst } from "./container.ts";
+import { containerQueriesMatch, containerQueryResiduals, estimateBox, resolveContainerUnits, type BoxEst, type ContainerQuery } from "./container.ts";
 import { clearFontPending, fontPending } from "./registered.ts";
 import { compileList, disabledEl as isEffectivelyDisabled, menuSelect, selectSize, setForce, type Compiled, type Force } from "./selectors.ts";
 import type { Rule } from "./sheets.ts";
@@ -17,7 +17,7 @@ import { analysePart, HAS_STATE, ORDER, type Analysed } from "./states.ts";
 import { INHERITED, setFaceMetrics, setScheme, setViewport, topLevelItems, type Style, type FaceMetrics } from "./computed.ts";
 import { expand } from "./expand.ts";
 import { parts, splitComma, tokenize } from "./values.ts";
-import { widthRanges } from "./media.ts";
+import { exactWidthBounds, hasColorSchemeQuery, inWidthRange, widthRanges, type WidthRange } from "./media.ts";
 import { densityAdjusted, imageCandidate } from "./srcset.ts";
 import { Messages } from "./messages.ts";
 import { ORIGIN, Site } from "./site.ts";
@@ -82,7 +82,9 @@ type Once = { page: any; messages: Messages; media: string[]; mediaRules: string
   everything: () => ProbeOut;
   hasContainer: boolean;
   containerThresholds: number[];
-  containerSig: string };
+  containerSig: string;
+  containerResiduals: Map<string, number>;
+  hasWidthFluidFontSize: boolean };
 /** (step 4) a condition's truth: node outputs of what was built again, the elements whose style is taken (built), and
  *  those the condition reaches (affected: the text under them and their svgs are taken) */
 type ProbeOut = { out: Map<string, any>; built: Set<string>; affected: Set<string> };
@@ -104,6 +106,7 @@ type PageCache = {
   fragmentTargets: Set<string>;
   cssAstCache: Map<string, Root>;
   baseHref: string | null;
+  jsxWarnings?: { at: string; what: string }[];
 };
 
 const compileOne = (text: string): Compiled | null => { const r = compileList(text); return r.ok.length === 1 && !r.dropped.length ? r.ok[0]! : null; };
@@ -435,9 +438,18 @@ function readOnce(site: Site, opts: ReadOpts, x: OnceOpts = {}, cache?: PageCach
   };
   stateOf(docEl);
 
-  const computeContainerSig = (): string => {
-    if (!author.hasContainer) return "";
+  const computeContainerProbe = (): { sig: string; residuals: Map<string, number> } => {
+    const residuals = new Map<string, number>();
+    if (!author.hasContainer) return { sig: "", residuals };
     const cRules = author.rules.filter((r) => r.containers?.length);
+    const allQueries: ContainerQuery[] = [];
+    const seenQ = new Set<string>();
+    for (const r of cRules) {
+      for (const cq of r.containers!) {
+        const qk = (cq.name ?? "") + "|" + cq.raw;
+        if (!seenQ.has(qk)) { seenQ.add(qk); allQueries.push(cq); }
+      }
+    }
     const declRules = author.rules.filter((r) =>
       r.decls.some((d) => d.name === "container-type" || d.name === "container" || d.name === "all"),
     );
@@ -460,8 +472,11 @@ function readOnce(site: Site, opts: ReadOpts, x: OnceOpts = {}, cache?: PageCach
         containerQueriesMatch(r.containers!, st.containers, rootFs, opts.viewport.width, opts.viewport.height) ? "1" : "0",
       ).join("");
       bits.push(`${id}:${last.names.join(",")}:${matchedBits}`);
+      for (const { key, residual } of containerQueryResiduals(allQueries, last, rootFs, opts.viewport.width, opts.viewport.height)) {
+        residuals.set(`${id}|${key}`, residual);
+      }
     }
-    return bits.join("|");
+    return { sig: bits.join("|"), residuals };
   };
   const collectContainerThresholds = (): number[] => {
     if (!author.hasContainer) return [];
@@ -496,7 +511,7 @@ function readOnce(site: Site, opts: ReadOpts, x: OnceOpts = {}, cache?: PageCach
     return [...out].sort((a, b) => a - b);
   };
   if (x.containerSigOnly) {
-    const containerSig = computeContainerSig();
+    const cProbe = computeContainerProbe();
     setFaceMetrics(null);
     setRegistered(new Map());
     return {
@@ -504,7 +519,7 @@ function readOnce(site: Site, opts: ReadOpts, x: OnceOpts = {}, cache?: PageCach
       probe: () => ({ out: new Map(), built: new Set(), affected: new Set() }),
       plan: () => [], condOf: () => null, declaredOpeners: () => ({}), declaredClosers: () => [],
       everything: () => ({ out: new Map(), built: new Set(), affected: new Set() }),
-      hasContainer: !!author.hasContainer, containerThresholds: [], containerSig,
+      hasContainer: !!author.hasContainer, containerThresholds: [], containerSig: cProbe.sig, containerResiduals: cProbe.residuals, hasWidthFluidFontSize: false,
     };
   }
 
@@ -1495,7 +1510,10 @@ function readOnce(site: Site, opts: ReadOpts, x: OnceOpts = {}, cache?: PageCach
         if (name.startsWith("animation")) continue;
         for (const [lh0, v0] of expand(name, value)) {
           const lh = physical(lh0, wm, rtl);
-          style[lh] = cs.absolutize(v0, lh === "font-size" ? parentSize : ownSize);
+          style[lh] = cs.absolutize(v0, lh === "font-size" ? parentSize : ownSize, {
+            emFluid: lh === "font-size" ? cs.fluidParentFontSizeExpr() : cs.fluidFontSizeExpr(),
+            preserveFluid: true,
+          });
         }
       }
       for (const o of offsets) frames.push(easing ? { offset: Math.round(o * 1e6) / 1e6, style, easing } : { offset: Math.round(o * 1e6) / 1e6, style });
@@ -2289,21 +2307,33 @@ function readOnce(site: Site, opts: ReadOpts, x: OnceOpts = {}, cache?: PageCach
     const every = new Set([...out.keys()].filter((id) => !id.includes("::")));
     return { out, built: every, affected: every };
   });
-  const containerSig = computeContainerSig();
+  const cProbe = computeContainerProbe();
   const containerThresholds = collectContainerThresholds();
-  return { page, messages: msgs, media: [...sources, ...seen], mediaRules, wsKeys, probe, plan: (d: Set<string>) => withGlobals(() => plan(d)), condOf, declaredOpeners, declaredClosers, everything, faces: fonts.map((f) => ({ f, order: fontOrder.get(f) ?? null })), hasContainer: !!author.hasContainer, containerThresholds, containerSig };
+  let hasWidthFluidFontSize = false;
+  for (const [el, st] of states) {
+    if ((ids.has(el) || el === docEl) && st.cs.hasWidthFluidFontSize()) {
+      hasWidthFluidFontSize = true;
+      break;
+    }
+  }
+  return { page, messages: msgs, media: [...sources, ...seen], mediaRules, wsKeys, probe, plan: (d: Set<string>) => withGlobals(() => plan(d)), condOf, declaredOpeners, declaredClosers, everything, faces: fonts.map((f) => ({ f, order: fontOrder.get(f) ?? null })), hasContainer: !!author.hasContainer, containerThresholds, containerSig: cProbe.sig, containerResiduals: cProbe.residuals, hasWidthFluidFontSize };
 }
 
-/** Discover integer viewport widths where any `@container` query flips truth value across [320, 1920]. */
+/** Discover integer viewport widths where any `@container` query flips truth value across [1, 2400],
+ *  back-projecting container threshold residuals (`actual - threshold`) across adjacent seeds so
+ *  narrow windows like a `50vw` container with `@container (201px <= width <= 202px)` (`402..404px`)
+ *  are never skipped when left and right endpoint signatures match. */
 function containerWidthBounds(site: Site, opts: ReadOpts, media: string[], cache: PageCache, thresholds: number[] = []): number[] {
-  const sigCache = new Map<number, string>();
-  const sigAt = (w: number): string => {
-    const hit = sigCache.get(w);
+  const probeCache = new Map<number, { sig: string; residuals: Map<string, number> }>();
+  const probeAt = (w: number) => {
+    const hit = probeCache.get(w);
     if (hit !== undefined) return hit;
-    const s = readOnce(site, { ...opts, viewport: { width: w, height: opts.viewport.height } }, { allText: false, containerSigOnly: true }, cache).containerSig;
-    sigCache.set(w, s);
-    return s;
+    const r = readOnce(site, { ...opts, viewport: { width: w, height: opts.viewport.height } }, { allText: false, containerSigOnly: true }, cache);
+    const val = { sig: r.containerSig, residuals: r.containerResiduals };
+    probeCache.set(w, val);
+    return val;
   };
+  const sigAt = (w: number): string => probeAt(w).sig;
   const extraSeeds: number[] = [];
   for (const w of opts.widths ?? []) {
     if (w >= 1 && w <= 2400) extraSeeds.push(Math.round(w));
@@ -2314,14 +2344,48 @@ function containerWidthBounds(site: Site, opts: ReadOpts, media: string[], cache
       if (w >= 1 && w <= 2400) extraSeeds.push(w);
     }
   }
-  const seeds = [
-    ...new Set([
-      320, 390, 480, 560, 640, 768, 900, 1024, 1200, 1280, 1440, 1680, 1920,
-      opts.viewport.width,
-      ...extraSeeds,
-      ...widthRanges(media, opts.viewport.width, opts.widths ?? [], [], opts.viewport.height).map((r) => r.min).filter((w) => w >= 1 && w <= 2400),
-    ]),
-  ].sort((a, b) => a - b);
+  const seedSet = new Set<number>([
+    1, 320, 390, 480, 560, 640, 768, 900, 1024, 1200, 1280, 1440, 1680, 1920, 2400,
+    Math.max(1, Math.round(opts.viewport.width)),
+    ...extraSeeds,
+    ...widthRanges(media, opts.viewport.width, opts.widths ?? [], [], opts.viewport.height).map((r) => r.min).filter((w) => w >= 1 && w <= 2400),
+  ]);
+
+  // Back-project `@container` threshold crossings from signed residuals across adjacent seeds (up to 3 secant passes
+  // to converge cleanly even across `min-width`/`max-width`/`flex-wrap` layout kinks).
+  for (let pass = 0; pass < 3; pass++) {
+    const sorted = [...seedSet].sort((a, b) => a - b);
+    const discovered: number[] = [];
+    const addNear = (wPred: number, lo: number, hi: number) => {
+      for (const c of [Math.floor(wPred) - 1, Math.floor(wPred), Math.ceil(wPred), Math.ceil(wPred) + 1]) {
+        if (c > lo && c < hi && c >= 1 && c <= 4000 && !seedSet.has(c)) discovered.push(c);
+      }
+    };
+    for (let i = 0; i + 1 < sorted.length; i++) {
+      const a = sorted[i]!, b = sorted[i + 1]!;
+      if (b - a <= 1) continue;
+      const pa = probeAt(a), pb = probeAt(b);
+      for (const [k, ga] of pa.residuals) {
+        const gb = pb.residuals.get(k);
+        if (gb === undefined) continue;
+        const denom = gb - ga;
+        if (Math.abs(denom) <= 1e-9) continue;
+        if ((ga <= 0 && gb >= 0) || (ga >= 0 && gb <= 0)) {
+          const wPred = a + (-ga / denom) * (b - a);
+          if (wPred > a && wPred < b) addNear(wPred, a, b);
+        } else if (i + 2 === sorted.length && Math.abs(gb) < Math.abs(ga)) {
+          // Extrapolate rightmost segment up to 4000px for narrow containers (e.g. `25vw` with a `700px` threshold).
+          const wPred = a + (-ga / denom) * (b - a);
+          if (wPred > b && wPred <= 4000) addNear(wPred, b, 4001);
+        }
+      }
+    }
+    if (!discovered.length) break;
+    for (const c of discovered) seedSet.add(c);
+  }
+
+  const fracMediaCuts = exactWidthBounds(media, opts.viewport.height).filter((c) => Math.abs(c - Math.round(c)) >= 1e-6);
+  const seeds = [...seedSet].sort((a, b) => a - b);
   const bounds = new Set<number>();
   const findTransitions = (start: number, end: number, sStart: string, sEnd: string) => {
     if (sStart === sEnd || end - start < 1) return;
@@ -2331,8 +2395,11 @@ function containerWidthBounds(site: Site, opts: ReadOpts, media: string[], cache
       if (sigAt(mid) === sStart) lo = mid;
       else hi = mid;
     }
-    bounds.add(hi);
     const sCut = sigAt(hi);
+    // If a fractional @media cut `c` inside `(hi - 1, hi)` already accounts for the transition
+    // (i.e. `sigAt(c) === sigAt(hi)`), do not emit a redundant integer bound `hi`.
+    const coveredByFracMedia = fracMediaCuts.some((c) => c > hi - 1 + 1e-6 && c < hi - 1e-6 && sigAt(c) === sCut);
+    if (!coveredByFracMedia) bounds.add(hi);
     if (sCut !== sEnd && hi < end) {
       findTransitions(hi, end, sCut, sEnd);
     }
@@ -2349,6 +2416,7 @@ function containerWidthBounds(site: Site, opts: ReadOpts, media: string[], cache
  *  the states and the dark scheme, at the base width and in each range (pageStates). */
 function buildPageCache(htmlPath: string, boardId?: string, siteRoot?: string, jsxOpts?: { tailwind?: boolean; componentName?: string }): PageCache {
   let html: string;
+  let jsxWarnings: { at: string; what: string }[] | undefined;
   if (isJsxPath(htmlPath)) {
     const lowered = lowerJsxFile(htmlPath, {
       siteRoot: siteRoot ?? dirname(htmlPath),
@@ -2356,10 +2424,15 @@ function buildPageCache(htmlPath: string, boardId?: string, siteRoot?: string, j
       componentName: jsxOpts?.componentName,
     });
     html = lowered.html;
+    if (lowered.warnings.length) {
+      jsxWarnings = lowered.warnings.map((what) => ({ at: htmlPath, what }));
+    }
   } else {
     html = readFileSync(htmlPath, "utf8");
   }
-  return buildPageCacheFromHtml(html, !isJsxPath(htmlPath) && isXhtmlPath(htmlPath), boardId);
+  const cache = buildPageCacheFromHtml(html, !isJsxPath(htmlPath) && isXhtmlPath(htmlPath), boardId);
+  if (jsxWarnings) cache.jsxWarnings = jsxWarnings;
+  return cache;
 }
 
 export function readPage(htmlPath: string, opts: ReadOpts): { page: any; messages: Messages } {
@@ -2380,13 +2453,87 @@ export function readHtml(html: string, opts: ReadOpts): { page: any; messages: M
   return readPageWithCache(site, cache, opts);
 }
 
+function rangeBoundsFields(r: WidthRange) {
+  return {
+    min: r.min,
+    max: r.max,
+    ...(r.minExact !== undefined ? { minExact: r.minExact } : {}),
+    ...(r.maxExact !== undefined ? { maxExact: r.maxExact } : {}),
+    ...(r.minExclusive ? { minExclusive: true } : {}),
+    ...(r.maxExclusive ? { maxExclusive: true } : {}),
+  };
+}
+
+function sameRangeBounds(a: any, b: WidthRange): boolean {
+  return (
+    a.min === b.min &&
+    a.max === b.max &&
+    a.minExact === b.minExact &&
+    a.maxExact === b.maxExact &&
+    !!a.minExclusive === !!b.minExclusive &&
+    !!a.maxExclusive === !!b.maxExclusive
+  );
+}
+
+function formatRangeContext(r: WidthRange): string {
+  const lo = r.minExact ?? r.min;
+  const hi = r.maxExact !== undefined ? r.maxExact : r.max;
+  return `width=${r.at}px (${lo}..${hi === null ? "∞" : hi})`;
+}
+
+function mergePageFonts(base: Once, extraReads: Once[]): void {
+  if (!extraReads.length) return;
+  const key = (f: any) => [f.family, f.weight, f.style, f.stretch ?? "", typeof f.file === "string" ? f.file : JSON.stringify(f.file)].join("|");
+  const all = new Map<string, { f: any; order: number | null; seq: number }>();
+  let seq = 0;
+  for (const o of [base, ...extraReads]) {
+    for (const e of o.faces) {
+      if (!all.has(key(e.f))) all.set(key(e.f), { ...e, seq: seq++ });
+    }
+  }
+  const faces = [...all.values()];
+  base.page.fonts = [
+    ...faces.filter((e) => e.order !== null).sort((a, b) => a.order! - b.order! || a.seq - b.seq),
+    ...faces.filter((e) => e.order === null).sort((a, b) => a.seq - b.seq),
+  ].map((e) => e.f);
+}
+
 function readPageWithCache(site: Site, cache: PageCache, opts: ReadOpts): { page: any; messages: Messages } {
   site.setBaseHref(cache.baseHref);
   const base0 = readOnce(site, opts, {}, cache);
+  const optWidths = opts.widths ?? [390, 768, 1440];
   const extraContainerBounds = opts.ranges !== false && base0.hasContainer ? containerWidthBounds(site, opts, base0.media, cache, base0.containerThresholds) : [];
-  const list = opts.ranges === false ? [] : widthRanges(base0.media, opts.viewport.width, opts.widths ?? [390, 768, 1440], extraContainerBounds, opts.viewport.height);
-  const others = list.filter((r) => !r.base);
-  const reads = others.map((r) => ({ r, got: readOnce(site, { ...opts, viewport: { width: r.at, height: opts.viewport.height } }, { allText: true }, cache) }));
+  let list = opts.ranges === false ? [] : widthRanges(base0.media, opts.viewport.width, optWidths, extraContainerBounds, opts.viewport.height);
+  const readByAt = new Map<number, Once>();
+  const getReadAt = (w: number): Once => {
+    const hit = readByAt.get(w);
+    if (hit) return hit;
+    const got = readOnce(site, { ...opts, viewport: { width: w, height: opts.viewport.height } }, { allText: true }, cache);
+    readByAt.set(w, got);
+    return got;
+  };
+  let others = list.filter((r) => !r.base);
+  let reads = others.map((r) => ({ r, got: getReadAt(r.at) }));
+  // When a range contains a viewport-width-dependent `font-size` (`vw`/`clamp(...)`) and multiple requested widths
+  // fall inside that band, split at those widths so computed `text` (font-size, letter-spacing, line-height) matches
+  // direct reads at every sampled width rather than freezing at the first breakpoint edge.
+  if (opts.ranges !== false && list.length > 0) {
+    const sampleWidths = [...new Set([opts.viewport.width, ...optWidths])].sort((a, b) => a - b);
+    const fluidSplitBounds: number[] = [];
+    for (const r of list) {
+      const sampleRead = r.base ? base0 : readByAt.get(r.at);
+      if (!sampleRead?.hasWidthFluidFontSize) continue;
+      const insideWs = sampleWidths.filter((w) => inWidthRange(w, r));
+      if (insideWs.length >= 2) {
+        for (let i = 1; i < insideWs.length; i++) fluidSplitBounds.push(insideWs[i]!);
+      }
+    }
+    if (fluidSplitBounds.length > 0) {
+      list = widthRanges(base0.media, opts.viewport.width, optWidths, [...extraContainerBounds, ...fluidSplitBounds], opts.viewport.height);
+      others = list.filter((r) => !r.base);
+      reads = others.map((r) => ({ r, got: getReadAt(r.at) }));
+    }
+  }
   // a whitespace run another range keeps (between children that are blocks here and inline there) is in the base tree
   const extra = new Set<string>();
   for (const { got } of reads) for (const k of got.wsKeys) if (!base0.wsKeys.has(k)) extra.add(k);
@@ -2394,13 +2541,6 @@ function readPageWithCache(site: Site, cache: PageCache, opts: ReadOpts): { page
   setViewport(opts.viewport);
   const index = indexTree(base.page.root);
   if (reads.length) {
-    // fonts: the faces text laid out at any of the widths loads, @font-face faces in their order, then system faces
-    const key = (f: any) => [f.family, f.weight, f.style, f.stretch ?? "", typeof f.file === "string" ? f.file : JSON.stringify(f.file)].join("|");
-    const all = new Map<string, { f: any; order: number | null; seq: number }>();
-    let seq = 0;
-    for (const o of [base, ...reads.map((x) => x.got)]) for (const e of o.faces) if (!all.has(key(e.f))) all.set(key(e.f), { ...e, seq: seq++ });
-    const faces = [...all.values()];
-    base.page.fonts = [...faces.filter((e) => e.order !== null).sort((a, b) => a.order! - b.order!), ...faces.filter((e) => e.order === null).sort((a, b) => a.seq - b.seq)].map((e) => e.f);
     for (const { r, got } of reads) {
       const at = indexTree(got.page.root);
       for (const [id, node] of index) {
@@ -2409,10 +2549,10 @@ function readPageWithCache(site: Site, cache: PageCache, opts: ReadOpts): { page
           // a pseudo-element this range does not generate (display: none, content none) while its owner is there: as
           // the states pass writes one a condition removes, content none (the resolver's range pass)
           const m = /^(.*)::(before|after|marker|backdrop)$/.exec(id);
-          if (m && at.has(m[1]!) && node.style?.content !== "none") node.ranges.push({ min: r.min, max: r.max, style: { content: "none" } });
+          if (m && at.has(m[1]!) && node.style?.content !== "none") node.ranges.push({ ...rangeBoundsFields(r), style: { content: "none" } });
           continue;
         }
-        const entry: any = { min: r.min, max: r.max, style: diffStyle(node.style ?? {}, other.style ?? {}) };
+        const entry: any = { ...rangeBoundsFields(r), style: diffStyle(node.style ?? {}, other.style ?? {}) };
         const t = node.text ? diffText(node.text, other.textAll) : (other.text ?? null);
         if (t) entry.text = t;
         const fields = fieldDelta(node, other);
@@ -2429,17 +2569,51 @@ function readPageWithCache(site: Site, cache: PageCache, opts: ReadOpts): { page
         const p: any = { id: pid, tag: "::" + which, name: null, attrs: {}, style: { content: "none" }, children: [], states: {}, ranges: [] };
         owner.pseudo = { ...(owner.pseudo ?? {}), [which]: p };
         index.set(pid, p);
-        const entry: any = { min: r.min, max: r.max, style: diffStyle(p.style, other.style ?? {}) };
+        const entry: any = { ...rangeBoundsFields(r), style: diffStyle(p.style, other.style ?? {}) };
         if (other.text) entry.text = other.text;
         p.ranges.push(entry);
       }
     }
   }
-  if (opts.states !== false || opts.scheme !== "light") pageStates(site, opts, base, index, reads, cache);
+  const darkResult = opts.states !== false || opts.scheme !== "light"
+    ? pageStates(site, opts, base, index, reads, cache)
+    : { dark: null as Once | null, darkAt: new Map<number, Once>() };
+  // fonts: union faces loaded across all light & dark width reads, @font-face faces in declaration order then system faces
+  const allExtraReads: Once[] = [
+    ...reads.map((x) => x.got),
+    ...(darkResult.dark ? [darkResult.dark] : []),
+    ...darkResult.darkAt.values(),
+  ];
+  mergePageFonts(base, allExtraReads);
   setScheme("light");
   setViewport(opts.viewport);
+  // Union JSX lowering warnings and non-base per-width/dark diagnostics (deduplicated with predicate/width context).
+  for (const w of cache.jsxWarnings ?? []) base.messages.add(w.at, w.what);
+  const baseMsgKeys = new Set(base.messages.list.map((m) => m.at + "|" + m.what));
+  const extraMsgs = new Map<string, { at: string; what: string; contexts: string[] }>();
+  const collectMsgs = (msgs: Messages, ctxLabel: string) => {
+    for (const m of msgs.list) {
+      const k = m.at + "|" + m.what;
+      if (baseMsgKeys.has(k)) continue;
+      let entry = extraMsgs.get(k);
+      if (!entry) {
+        entry = { at: m.at, what: m.what, contexts: [] };
+        extraMsgs.set(k, entry);
+      }
+      if (!entry.contexts.includes(ctxLabel)) entry.contexts.push(ctxLabel);
+    }
+  };
+  for (const { r, got } of reads) collectMsgs(got.messages, formatRangeContext(r));
+  if (darkResult.dark) collectMsgs(darkResult.dark.messages, "scheme:dark");
+  for (const { r } of reads) {
+    const dr = darkResult.darkAt.get(r.at);
+    if (dr) collectMsgs(dr.messages, `scheme:dark ${formatRangeContext(r)}`);
+  }
+  for (const entry of extraMsgs.values()) {
+    base.messages.add(entry.at, `${entry.what} [${entry.contexts.join(", ")}]`);
+  }
   if (Object.keys(site.pics.map).length) {
-    const refs = JSON.stringify([base.page.root, base.page.keyframes, base.page.tokens]).matchAll(/picture:([\w-]+)/g);
+    const refs = JSON.stringify([base.page.root, base.page.keyframes, base.page.tokens, base.page.darkTokens]).matchAll(/picture:([\w-]+)/g);
     const pictures: typeof site.pics.map = {};
     for (const [, id] of refs) {
       if (id && Object.hasOwn(site.pics.map, id)) pictures[id] = site.pics.map[id]!;
@@ -2521,7 +2695,7 @@ const idOrder = (a: string, b: string) => {
  *  color-scheme listing dark), and each condition under it where layering differs; 5. in each other width range, every
  *  condition again, as differences from the composition there. Openers and closers: only those static HTML declares
  *  (lead msg_e09cd8ac51ae). */
-function pageStates(site: Site, opts: ReadOpts, base: Once, index: Map<string, any>, reads: { r: { min: number; max: number | null; at: number }; got: Once }[], cache: PageCache) {
+function pageStates(site: Site, opts: ReadOpts, base: Once, index: Map<string, any>, reads: { r: WidthRange; got: Once }[], cache: PageCache): { dark: Once | null; darkAt: Map<number, Once> } {
   const doStates = opts.states !== false, doDark = opts.scheme !== "light";
   const conds = new Map<string, Cond>();
   const keyIds = new Map<string, Set<string>>();
@@ -2624,15 +2798,8 @@ function pageStates(site: Site, opts: ReadOpts, base: Once, index: Map<string, a
     const style: Record<string, string> = { ...(node.style ?? {}) };
     const text: Record<string, string> | undefined = node.text ? { ...node.text } : undefined;
     const add = (k: string) => { const e = k === cond.key ? null : st[k]; if (!e) return; overlayFields(fields, e); overlay(style, e.style); if (text) overlay(text, e.text); };
-    if (cond.dark) add("scheme:dark");
-    if (!cond.owners.length) return { style, text, fields };
-    const chain = condKey(cond.owners, false);
-    if (chain !== cond.key && st[chain]) { add(chain); return { style, text, fields }; }
-    for (const o of cond.owners) {
-      const k = ownerKey(o);
-      if (o.states.length > 1 && k !== cond.key && st[k]) add(k);
-      else for (const s of o.states) add(`${o.id}:${s}`);
-    }
+    const stWithoutSelf = cond.key in st ? Object.fromEntries(Object.entries(st).filter(([k]) => k !== cond.key)) : st;
+    for (const k of layerKeys(stWithoutSelf, cond.key)) add(k);
     return { style, text, fields };
   };
   let dark: Once | null = null;
@@ -2702,11 +2869,54 @@ function pageStates(site: Site, opts: ReadOpts, base: Once, index: Map<string, a
       combine(cond, chain.flatMap((x) => [ownerKey(x), ...x.states.map((s) => `${x.id}:${s}`)]));
     }
   }
-  // 4. the dark scheme: on a page with an @media rule for prefers-color-scheme: dark (matched or not), or an element
-  // whose color-scheme lists dark (at any width read), read again preferring dark; then each condition under it
+  // 4. the dark scheme: on a page with any scheme-conditional @media rule (including `prefers-color-scheme: dark`
+  // or `not (prefers-color-scheme: light)`), or an element whose color-scheme lists dark (at any width read),
+  // read again preferring dark; then discover and combine BOTH light and dark-only state owners under dark.
+  const ownerSpecsFromPlan = (planList: any[]) => {
+    const singles: OwnerSpec[][] = [];
+    const pairs: OwnerSpec[][] = [];
+    const nested: OwnerSpec[][] = [];
+    const ownsMap = new Map(planList.map((o: any) => [o.id, new Set<string>(o.states)]));
+    for (const o of planList) {
+      for (const s of o.states) singles.push([{ id: o.id, states: [tokenOf(o, s)] }]);
+    }
+    for (const o of planList) {
+      const pairList: [string, string][] = [["hover", "active"], ["focus", "focus-visible"], ...(o.pairs ?? [])];
+      const seenPair = new Set<string>();
+      for (const pair of pairList) {
+        if (!pair.every((s) => ownsMap.get(o.id)!.has(s))) continue;
+        const toks = pair.map((s) => tokenOf(o, s));
+        const os = [{ id: o.id, states: toks }];
+        const k = condKey(os, false);
+        if (seenPair.has(k)) continue;
+        seenPair.add(k);
+        pairs.push(os);
+      }
+      for (const press of [false, true]) {
+        const wantSt = press ? ["hover", "active"] : ["hover"];
+        if (!ownsMap.get(o.id)!.has(press ? "active" : "hover")) continue;
+        const chain = [...ancestors(o.id), o.id]
+          .map((id) => ({ id, states: wantSt.filter((s) => ownsMap.get(id)?.has(s)) }))
+          .filter((x) => x.states.length);
+        if (chain.length >= 2) nested.push(chain);
+      }
+    }
+    return { singles, pairs, nested };
+  };
+  const darkPartKeys = (os: OwnerSpec[]) => {
+    const out = ["scheme:dark", condKey(os, false)];
+    for (const o of os) {
+      const ok = ownerKey(o);
+      out.push(ok, `scheme:dark ${ok}`);
+      for (const s of o.states) out.push(`${o.id}:${s}`, `scheme:dark ${o.id}:${s}`);
+    }
+    return out;
+  };
   const darkAt = new Map<number, Once>();
   if (doDark) {
-    const ruled = [base, ...reads.map((x) => x.got)].some((o) => o.mediaRules.some((q) => /prefers-color-scheme\s*:\s*dark/i.test(q)));
+    const ruled = [base, ...reads.map((x) => x.got)].some(
+      (o) => o.mediaRules.some(hasColorSchemeQuery) || o.media.some(hasColorSchemeQuery),
+    );
     const listsDark = (o: Once) => { for (const n of idxOf(o).values()) if (/\bdark\b/i.test(n.style?.["color-scheme"] ?? "")) return true; return false; };
     if (ruled || [base, ...reads.map((x) => x.got)].some(listsDark)) {
       // an svg's text (its currentColor) is compared in a state entry, not in a plain range entry (svgText)
@@ -2719,47 +2929,78 @@ function pageStates(site: Site, opts: ReadOpts, base: Once, index: Map<string, a
       const darkCond: Cond = { key: "scheme:dark", owners: [], dark: true };
       const eff = effectiveOf(dark.everything(), false);
       for (const [id, e] of eff) { const entry = entryOf(id, e); if (entry) put(darkCond, id, entry); }
-      if (doStates) for (const c of [...conds.values()]) {
-        if (c.dark) continue;
-        combine({ key: condKey(c.owners, true), owners: c.owners, dark: true }, ["scheme:dark", c.key]);
+      if (doStates) {
+        const darkDeclared = dark.declaredOpeners();
+        for (const [k, v] of Object.entries(darkDeclared)) if (!(k in declared)) declared[k] = v;
+        const darkDeclaredSet = new Set([...declaredSet, ...Object.keys(darkDeclared)]);
+        const darkPlan = dark.plan(darkDeclaredSet);
+        const darkSpecs = ownerSpecsFromPlan(darkPlan);
+        const lightConds = [...conds.values()].filter((c) => !c.dark);
+        const lightSingles = lightConds.filter((c) => c.owners.length === 1 && c.owners[0]!.states.length === 1).map((c) => c.owners);
+        const lightPairs = lightConds.filter((c) => c.owners.length === 1 && c.owners[0]!.states.length > 1).map((c) => c.owners);
+        const lightNested = lightConds.filter((c) => c.owners.length > 1).map((c) => c.owners);
+        const tried = new Set<string>();
+        for (const phase of [
+          [...lightSingles, ...darkSpecs.singles],
+          [...lightPairs, ...darkSpecs.pairs],
+          [...lightNested, ...darkSpecs.nested],
+        ]) {
+          for (const os of phase) {
+            const key = condKey(os, true);
+            if (tried.has(key)) continue;
+            tried.add(key);
+            combine({ key, owners: os, dark: true }, darkPartKeys(os));
+          }
+        }
       }
       for (const { r } of reads) darkAt.set(r.at, readOnce(site, { ...opts, scheme: "dark", viewport: { width: r.at, height: opts.viewport.height } }, { allText: true, svgText: true }, cache));
     }
   }
   // 5. range × state: in each other width range, every condition written at the base (and each owner × state only that
-  // range has) again at the range's width; an element keeps, as the range entry's states, what differs from the
-  // composition there
+  // range has, in both light and dark schemes) again at the range's width; an element keeps, as the range entry's states,
+  // what differs from the composition there
   const darkOnly: Cond = { key: "scheme:dark", owners: [], dark: true };
   const baseConds = [...conds.values()];
   for (const { r, got } of reads) {
     const darkR = darkAt.get(r.at) ?? null;
     const byKey = new Map<string, Cond>();
     for (const c of baseConds) byKey.set(c.key, c);
-    const want = (os: OwnerSpec[]) => { const key = condKey(os, false); if (!byKey.has(key)) byKey.set(key, { key, owners: os, dark: false }); };
+    const want = (os: OwnerSpec[], isDark = false) => {
+      const key = condKey(os, isDark);
+      if (!byKey.has(key)) byKey.set(key, { key, owners: os, dark: isDark });
+    };
     if (doStates) {
       const planR = got.plan(new Set(Object.keys(got.declaredOpeners())));
-      const ownsR = new Map(planR.map((o: any) => [o.id, new Set<string>(o.states)]));
-      for (const o of planR) for (const s of o.states) want([{ id: o.id, states: [tokenOf(o, s)] }]);
-      for (const o of planR) {
-        for (const pair of [["hover", "active"], ["focus", "focus-visible"], ...(o.pairs ?? [])]) {
-          if (pair.every((s) => ownsR.get(o.id)!.has(s))) want([{ id: o.id, states: pair.map((s) => tokenOf(o, s)) }]);
-        }
-        for (const press of [false, true]) {
-          const st2 = press ? ["hover", "active"] : ["hover"];
-          if (!ownsR.get(o.id)!.has(press ? "active" : "hover")) continue;
-          const chain = [...ancestors(o.id), o.id].map((id) => ({ id, states: st2.filter((s) => ownsR.get(id)?.has(s)) })).filter((x) => x.states.length);
-          if (chain.length >= 2) want(chain);
-        }
+      const specsR = ownerSpecsFromPlan(planR);
+      for (const os of [...specsR.singles, ...specsR.pairs, ...specsR.nested]) want(os, false);
+      if (darkR) {
+        const darkPlanR = darkR.plan(new Set(Object.keys(darkR.declaredOpeners())));
+        const darkSpecsR = ownerSpecsFromPlan(darkPlanR);
+        for (const os of [...darkSpecsR.singles, ...darkSpecsR.pairs, ...darkSpecsR.nested]) want(os, true);
       }
     }
     if (darkR) byKey.set("scheme:dark", byKey.get("scheme:dark") ?? darkOnly);
-    const kind = (c: Cond) => (c.dark ? (c.owners.length ? 4 : 3) : c.owners.length > 1 ? 2 : c.owners[0]!.states.length > 1 ? 1 : 0);
+    const kind = (c: Cond) => {
+      if (!c.dark) return c.owners.length > 1 ? 2 : c.owners[0]!.states.length > 1 ? 1 : 0;
+      if (!c.owners.length) return 3;
+      return c.owners.length > 1 ? 6 : c.owners[0]!.states.length > 1 ? 5 : 4;
+    };
     const list = [...byKey.values()].sort((a, b) => kind(a) - kind(b));
     const partKeysOf = (cond: Cond) => {
       const out = [cond.key];
       if (cond.dark && !cond.owners.length) out.push("scheme:dark");
-      if (cond.owners.length > 1) out.push(condKey(cond.owners, false));
-      for (const o of cond.owners) out.push(ownerKey(o), ...o.states.map((s) => `${o.id}:${s}`));
+      if (cond.owners.length) {
+        if (cond.dark) out.push(condKey(cond.owners, false));
+        if (cond.owners.length > 1) {
+          out.push(condKey(cond.owners, false));
+          if (cond.dark) out.push(condKey(cond.owners, true));
+        }
+        for (const o of cond.owners) {
+          const ok = ownerKey(o);
+          out.push(ok, ...o.states.map((s) => `${o.id}:${s}`));
+          if (cond.dark) out.push(`scheme:dark ${ok}`, ...o.states.map((s) => `scheme:dark ${o.id}:${s}`));
+        }
+      }
       return out;
     };
     const runCond = (cond: Cond) => {
@@ -2786,10 +3027,10 @@ function pageStates(site: Site, opts: ReadOpts, base: Once, index: Map<string, a
         const dt = e.text ? (comp.text ? diffStateText0(comp.text, e.text) : e.text) : null;
         const entry = e.fields ? fieldDelta(comp.fields, e.fields) : {};
         if (!Object.keys(ds).length && !dt && !changes(entry)) continue;
-        let re = (node.ranges ?? []).find((x: any) => x.min === r.min && x.max === r.max);
+        let re = (node.ranges ?? []).find((x: any) => sameRangeBounds(x, r));
         if (!re) {
-          re = { min: r.min, max: r.max, style: {} };
-          node.ranges = [...(node.ranges ?? []), re].sort((a: any, b: any) => a.min - b.min);
+          re = { ...rangeBoundsFields(r), style: {} };
+          node.ranges = [...(node.ranges ?? []), re].sort((a: any, b: any) => (a.minExact ?? a.min) - (b.minExact ?? b.min));
         }
         if (Object.keys(ds).length) entry.style = ds;
         if (dt) entry.text = dt;
@@ -2816,13 +3057,14 @@ function pageStates(site: Site, opts: ReadOpts, base: Once, index: Map<string, a
   // (v2.5) openers and closers static HTML declares, for the open states the page has; first in page.json
   if (Object.keys(page.stateIndex).some((k) => /:(?:not\(:)?(?:open|modal|popover-open)\)?$/.test(k))) {
     const si = page.stateIndex;
-    const sel = (m: Record<string, string[]>) => Object.fromEntries(Object.entries(m).filter(([k]) => k in si));
+    const sel = (m: Record<string, string[]>) => Object.fromEntries(Object.entries(m).filter(([k]) => k in si || (`scheme:dark ${k}` in si)));
     const closers: Record<string, string[]> = {};
     for (const k of Object.keys(declared)) { const c = base.declaredClosers(k); if (c.length) closers[k] = c; }
     const rest = { ...page };
     for (const k of Object.keys(page)) delete page[k];
     Object.assign(page, { openers: sel(declared), closers: sel(closers) }, rest);
   }
+  return { dark, darkAt };
 }
 
 /** A state's text, as the resolver takes it: an element's where its base node has text; a pseudo-element's also where
@@ -2869,16 +3111,16 @@ function layerKeys(states: Record<string, unknown> | undefined, key: string): st
 /** An element's style and text at width w under a condition key, as the emitter layers them (compose.ts composeAt): the
  *  base, each range entry holding w, then the entries the key layers, each followed by the same key's entry in those
  *  ranges; last a range's entry for the key itself when the layering did not use it. */
-function composeAt(el: any, w: number, key: string) {
+export function composeAt(el: any, w: number, key: string) {
   const fields: Fields = { logicalStyle: el.logicalStyle, uaProperties: el.uaProperties, attrs: el.attrs, control: el.control, parts: el.parts, vars: el.vars, svg: el.svg };
   const style: Record<string, string> = { ...(el.style ?? {}) };
   let text: Record<string, string> | undefined = el.text ? { ...el.text } : undefined;
-  const rs = (el.ranges ?? []).filter((r: any) => w >= r.min && (r.max === null || w <= r.max));
+  const rs = (el.ranges ?? []).filter((r: any) => inWidthRange(w, r));
   const add = (e: any) => { if (!e) return; overlayFields(fields, e); overlay(style, e.style); if (e.text) { text = text ?? {}; overlay(text, e.text); } };
   for (const r of rs) add(r);
-  const keys = layerKeys(el.states, key);
+  const keys = key ? layerKeys(el.states, key) : [];
   for (const k of keys) { add(el.states[k]); for (const r of rs) add(r.states?.[k]); }
-  if (!keys.includes(key)) for (const r of rs) add(r.states?.[key]);
+  if (key && !keys.includes(key)) for (const r of rs) add(r.states?.[key]);
   return { style, text, fields };
 }
 /** A state's text: what differs (a property the state lacks is not unset). */

@@ -172,6 +172,7 @@ export class Style {
   }
 
   private fsMemo: FontSizeInfo | null = null;
+  private fluidFsMemo: string | null | undefined = undefined;
   /** The font size as Chrome carries it: the size, the keyword it came from, and whether it is absolute (a length that is
    * not font-relative, here or in an ancestor). Moving into or out of font-family: monospace rescales a size that is not
    * absolute: a keyword is looked up again in monospace's table (medium 13px), anything else scales by 13/16
@@ -196,6 +197,55 @@ export class Style {
     if (!info.abs && mono !== parentMono) info.px = info.kw ? keywordSize(info.kw, mono) : parentMono ? info.px * 16 / 13 : info.px * 13 / 16;
     this.fsMemo = info;
     return info;
+  }
+  /** If this element's font-size depends on viewport units (`vw`/`vh`/`clamp(...)`), return its normalized live CSS
+   *  length expression so dependent `em`/`rem`/`lh` lengths stay responsive rather than freezing at one viewport width. */
+  fluidFontSizeExpr(): string | null {
+    if (this.fluidFsMemo !== undefined) return this.fluidFsMemo;
+    this.fluidFsMemo = null; // cycle guard
+    const w = this.winners.get("font-size");
+    const k = w ? w.value.trim().toLowerCase() : "inherit";
+    if (k === "initial" || (!this.parent && /^(inherit|unset|revert|revert-layer)$/.test(k))) return null;
+    if (/^(inherit|unset|revert|revert-layer)$/.test(k)) {
+      this.fluidFsMemo = this.parent ? this.parent.fluidFontSizeExpr() : null;
+      return this.fluidFsMemo;
+    }
+    if (k in FONT_KW || k === "-webkit-xxx-large") return null;
+    if (k === "larger" || k === "smaller") {
+      const p = this.parent?.fluidFontSizeExpr() ?? null;
+      if (!p) return null;
+      this.fluidFsMemo = formatFluidScaled(k === "larger" ? 1.2 : 1 / 1.2, p, false);
+      return this.fluidFsMemo;
+    }
+    const raw = w!.value.trim();
+    const pctM = /^([+-]?(?:\d+\.?\d*|\.\d+)(?:e[+-]?\d+)?)%$/i.exec(raw);
+    if (pctM) {
+      const p = this.parent?.fluidFontSizeExpr() ?? null;
+      if (!p) return null;
+      const n = parseFloat(pctM[1]!) / 100;
+      if (!Number.isFinite(n) || n <= 0) return null;
+      this.fluidFsMemo = formatFluidScaled(n, p, false);
+      return this.fluidFsMemo;
+    }
+    const parentFluid = this.parent?.fluidFontSizeExpr() ?? null;
+    const resolved = this.absolutize(raw, this.parentFontSize(), { emFluid: parentFluid, preserveFluid: true });
+    if (!VIEWPORT_UNIT_RE.test(resolved)) return null;
+    const toks = parts(tokenize(resolved));
+    if (toks.length !== 1) return null;
+    const check = this.evalLen(toks[0]!, this.parentFontSize(), this.parentFontSize());
+    if (check === null || !Number.isFinite(check)) return null;
+    this.fluidFsMemo = resolved;
+    return resolved;
+  }
+  fluidParentFontSizeExpr(): string | null {
+    return this.parent ? this.parent.fluidFontSizeExpr() : null;
+  }
+  fluidRootFontSizeExpr(): string | null {
+    return this.opts.root ? this.opts.root.fluidFontSizeExpr() : this.fluidFontSizeExpr();
+  }
+  hasWidthFluidFontSize(): boolean {
+    const e = this.fluidFontSizeExpr();
+    return e !== null && WIDTH_VIEWPORT_UNIT_RE.test(e);
   }
   rootFontSize(): number {
     return this.opts.root ? this.opts.root.fontSize() : this.fontSize();
@@ -516,14 +566,24 @@ export class Style {
     return { v: total, dim: totalDim };
   }
 
-  /** em, rem and absolute units in px, the rest as written (the resolver's absolutize). */
-  absolutize(value: string, emBase: number): string {
+  /** em, rem and absolute units in px, the rest as written (the resolver's absolutize).
+   *  When `fluid.preserveFluid` is enabled and `font-size` is viewport-dependent (e.g. `clamp(12px, 4vw, 52px)`),
+   *  `em`/`rem` (and unitless-based `lh`/`rlh`) expand symbolically to live viewport CSS expressions instead of freezing at one width. */
+  absolutize(value: string, emBase: number, fluid?: { emFluid?: string | null; preserveFluid?: boolean }): string {
     if (!/\d(?:r?em|in|cm|mm|q|pt|pc|r?ex|r?ch|r?cap|r?ic|r?lh|cq(?:w|h|i|b|min|max))\b/i.test(value)) return value;
-    const re = /(?<![\w.-])(-?(?:\d+\.?\d*|\.\d+)(?:e[+-]?\d+)?)(rem|em|in|cm|mm|q|pt|pc|rex|ex|rch|ch|rcap|cap|ric|ic|rlh|lh|cqw|cqh|cqi|cqb|cqmin|cqmax)\b/gi;
-    return outsideQuotedAndUrls(value, (s) => s.replace(re, (all, num, unit) => {
+    const preserve = !!fluid?.preserveFluid;
+    const emFluid = preserve ? (fluid!.emFluid !== undefined ? fluid!.emFluid : this.fluidFontSizeExpr()) : null;
+    const remFluid = preserve && !this.opts.isRoot ? this.fluidRootFontSizeExpr() : null;
+    return outsideQuotedAndUrls(value, (s) => replaceUnitsWithMathContext(s, (all, num, unit, inMath) => {
       const u = unit.toLowerCase(), n = parseFloat(num);
-      if (u === "rem") return fmt(n * this.rootFontSize()) + "px";
-      if (u === "em") return fmt(n * emBase) + "px";
+      if (u === "rem") {
+        if (remFluid) return formatFluidScaled(n, remFluid, inMath);
+        return fmt(n * this.rootFontSize()) + "px";
+      }
+      if (u === "em") {
+        if (emFluid) return formatFluidScaled(n, emFluid, inMath);
+        return fmt(n * emBase) + "px";
+      }
       if (u in ABS_UNIT) return fmt(n * ABS_UNIT[u]!) + "px";
       if (u.startsWith("cq")) {
         const c = this.opts.containerSize?.() ?? { w: VIEWPORT.width, h: VIEWPORT.height };
@@ -531,8 +591,22 @@ export class Style {
         return fmt((n / 100) * base) + "px";
       }
       const laidOut = !this.inNoneTree();
-      if (u === "lh") { const lh = this.resolved("line-height"); if (/px$/.test(lh)) return fmt(n * probeUnit(parseFloat(lh), laidOut)) + "px"; }
-      if (u === "rlh" && this.opts.root) { const lh = this.opts.root.resolved("line-height"); if (/px$/.test(lh)) return fmt(n * probeUnit(parseFloat(lh), laidOut)) + "px"; }
+      if (u === "lh") {
+        if (emFluid) {
+          const lhRaw = this.get("line-height");
+          if (/^-?[\d.]+(e[+-]?\d+)?$/i.test(lhRaw)) return formatFluidScaled(n * parseFloat(lhRaw), emFluid, inMath);
+        }
+        const lh = this.resolved("line-height");
+        if (/px$/.test(lh)) return fmt(n * probeUnit(parseFloat(lh), laidOut)) + "px";
+      }
+      if (u === "rlh" && this.opts.root) {
+        if (remFluid) {
+          const lhRaw = this.opts.root.get("line-height");
+          if (/^-?[\d.]+(e[+-]?\d+)?$/i.test(lhRaw)) return formatFluidScaled(n * parseFloat(lhRaw), remFluid, inMath);
+        }
+        const lh = this.opts.root.resolved("line-height");
+        if (/px$/.test(lh)) return fmt(n * probeUnit(parseFloat(lh), laidOut)) + "px";
+      }
       if (u === "ch" || u === "ex") {
         const m = metricsOf ? metricsOf(this) : null;
         const per = u === "ch" ? m?.zero : m?.xHeight;
@@ -675,6 +749,90 @@ export class Style {
       return [color, ...lens, inset ? "inset" : ""].filter(Boolean).join(" ");
     }).join(", ");
   }
+}
+
+const VIEWPORT_UNIT_RE = /(?<![\w.-])(?:\d+\.?\d*|\.\d+)(?:e[+-]?\d+)?(?:s|l|d)?(?:vw|vh|vi|vb|vmin|vmax)\b/i;
+const WIDTH_VIEWPORT_UNIT_RE = /(?<![\w.-])(?:\d+\.?\d*|\.\d+)(?:e[+-]?\d+)?(?:s|l|d)?(?:vw|vi|vmin|vmax)\b/i;
+const CSS_MATH_FN_RE = /^(?:calc|min|max|clamp|abs|round|mod|rem|sign|sin|cos|tan|asin|acos|atan|atan2|pow|sqrt|hypot|log|exp)$/i;
+const UNIT_TOK_RE = /(?<![\w.-])(-?(?:\d+\.?\d*|\.\d+)(?:e[+-]?\d+)?)(rem|em|in|cm|mm|q|pt|pc|rex|ex|rch|ch|rcap|cap|ric|ic|rlh|lh|cqw|cqh|cqi|cqb|cqmin|cqmax)\b/iy;
+
+function isBalancedSingleMathFn(expr: string): boolean {
+  const m = /^(calc|min|max|clamp|abs)\(/i.exec(expr);
+  if (!m) return false;
+  let d = 0;
+  for (let i = m[0].length - 1; i < expr.length; i++) {
+    const ch = expr[i];
+    if (ch === "(") d++;
+    else if (ch === ")") {
+      d--;
+      if (d === 0) return i === expr.length - 1;
+    }
+  }
+  return false;
+}
+
+function unwrapFluidAtom(expr: string): string {
+  const s = expr.trim();
+  if (/^calc\(/i.test(s) && isBalancedSingleMathFn(s)) {
+    return "(" + s.slice(5, -1).trim() + ")";
+  }
+  if (isBalancedSingleMathFn(s)) return s;
+  if (/^[+-]?(?:\d+\.?\d*|\.\d+)(?:e[+-]?\d+)?(?:s|l|d)?(?:vw|vh|vi|vb|vmin|vmax)$/i.test(s)) return s;
+  return "(" + s + ")";
+}
+
+function formatFluidScaled(n: number, expr: string, insideMathFn: boolean): string {
+  if (!Number.isFinite(n) || Math.abs(n) <= 1e-12) return "0px";
+  const s = expr.trim();
+  const atom = unwrapFluidAtom(s);
+  if (insideMathFn) {
+    if (Math.abs(n - 1) <= 1e-12) return atom;
+    return `(${fmt(n)} * ${atom})`;
+  }
+  if (Math.abs(n - 1) <= 1e-12 && isBalancedSingleMathFn(s)) return s;
+  return `calc(${fmt(n)} * ${atom})`;
+}
+
+/** Walk a quote/url-free CSS slice tracking whether each unit token sits inside a CSS math function (`calc`/`min`/`max`/`clamp`). */
+function replaceUnitsWithMathContext(
+  s: string,
+  replaceFn: (all: string, num: string, unit: string, inMath: boolean) => string,
+): string {
+  const mathStack: boolean[] = [];
+  let out = "";
+  let i = 0;
+  while (i < s.length) {
+    const ch = s[i]!;
+    if (ch === "(") {
+      let j = i - 1;
+      while (j >= 0 && /[a-z0-9_-]/i.test(s[j]!)) j--;
+      const fnName = s.slice(j + 1, i);
+      const parentInMath = mathStack.length > 0 && mathStack[mathStack.length - 1]!;
+      mathStack.push(fnName ? CSS_MATH_FN_RE.test(fnName) : parentInMath);
+      out += ch;
+      i++;
+      continue;
+    }
+    if (ch === ")") {
+      if (mathStack.length > 0) mathStack.pop();
+      out += ch;
+      i++;
+      continue;
+    }
+    if ((ch >= "0" && ch <= "9") || ch === "." || ch === "-") {
+      UNIT_TOK_RE.lastIndex = i;
+      const m = UNIT_TOK_RE.exec(s);
+      if (m) {
+        const inMath = mathStack.length > 0 && mathStack[mathStack.length - 1]!;
+        out += replaceFn(m[0]!, m[1]!, m[2]!, inMath);
+        i += m[0]!.length;
+        continue;
+      }
+    }
+    out += ch;
+    i++;
+  }
+  return out;
 }
 
 function evalMathConst(t: Tok): number | null {

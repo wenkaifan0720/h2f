@@ -213,16 +213,74 @@ export function isUnitlessCssProp(prop: string): boolean {
   return unprefixed !== prop && UNITLESS_PROPS.has(unprefixed);
 }
 
-/** Validates that a React style-object string value represents a single CSS
- *  declaration value (no unquoted `;`, `{`, `}`, comments, or newlines that
- *  could inject extra declarations), while preserving quoted strings and
- *  `url(...)` (including `url(data:image/svg+xml;base64,...)`). */
-export function isSafeSingleCssValue(val: string): boolean {
+/** Strip CSS block comments (`/* ... *\/`) outside quoted strings and unquoted
+ *  `url(...)` tokens per CSS Syntax 3 (preserving token separation). Returns
+ *  `null` on unterminated comments or NUL bytes. */
+export function stripCssValueComments(val: string): string | null {
+  let out = "";
   let quote = "";
   let inUrl = false;
   let parenDepth = 0;
   for (let i = 0; i < val.length; i++) {
     const c = val[i]!;
+    if (c === "\0") return null;
+    if (quote) {
+      if (c === "\r" || c === "\n") return null;
+      out += c;
+      if (c === "\\") {
+        if (i + 1 >= val.length) return null;
+        out += val[++i]!;
+        continue;
+      }
+      if (c === quote) quote = "";
+      continue;
+    }
+    if (c === '"' || c === "'") {
+      quote = c;
+      out += c;
+      continue;
+    }
+    if (!inUrl && c === "/" && val[i + 1] === "*") {
+      const end = val.indexOf("*/", i + 2);
+      if (end < 0) return null;
+      if (val.slice(i + 2, end).includes("\0")) return null;
+      out += " ";
+      i = end + 1;
+      continue;
+    }
+    if (!inUrl && (c === "u" || c === "U") && /^url\(/i.test(val.slice(i, i + 4))) {
+      inUrl = true;
+      parenDepth = 1;
+      out += val.slice(i, i + 4);
+      i += 3;
+      continue;
+    }
+    if (inUrl) {
+      if (c === "(") parenDepth++;
+      else if (c === ")") {
+        parenDepth--;
+        if (parenDepth === 0) inUrl = false;
+      }
+      out += c;
+      continue;
+    }
+    out += c;
+  }
+  return quote === "" && !inUrl ? out.trim() : null;
+}
+
+/** Validates that a React style-object string value represents a single CSS
+ *  declaration value (no unquoted `;`, `{`, `}`, unterminated comments, or newlines
+ *  that could inject extra declarations), while preserving quoted strings,
+ *  valid CSS block comments, and `url(...)` (including `url(data:image/svg+xml;base64,...)`). */
+export function isSafeSingleCssValue(val: string): boolean {
+  const cleaned = stripCssValueComments(val);
+  if (cleaned === null) return false;
+  let quote = "";
+  let inUrl = false;
+  let parenDepth = 0;
+  for (let i = 0; i < cleaned.length; i++) {
+    const c = cleaned[i]!;
     if (c === "\0" || c === "\r" || c === "\n") return false;
     if (quote) {
       if (c === "\\") {
@@ -236,11 +294,7 @@ export function isSafeSingleCssValue(val: string): boolean {
       quote = c;
       continue;
     }
-    if (c === "/" && val[i + 1] === "*") {
-      // Disallow CSS comments in style object values to prevent comment-based injection.
-      return false;
-    }
-    if (!inUrl && (c === "u" || c === "U") && /^url\(/i.test(val.slice(i, i + 4))) {
+    if (!inUrl && (c === "u" || c === "U") && /^url\(/i.test(cleaned.slice(i, i + 4))) {
       inUrl = true;
       parenDepth = 1;
       i += 3;
@@ -259,24 +313,42 @@ export function isSafeSingleCssValue(val: string): boolean {
   return quote === "" && !inUrl;
 }
 
-export function styleObjectToCss(obj: Record<string, unknown>): string {
+export function styleObjectToCss(
+  obj: Record<string, unknown>,
+  onReject?: (prop: string, reason: string, value: unknown) => void,
+): string {
   const decls: string[] = [];
   for (const [rawKey, rawVal] of Object.entries(obj)) {
     if (rawVal === null || rawVal === undefined || rawVal === false) continue;
     const prop = cssPropName(rawKey);
-    if (!VALID_CSS_PROP_RX.test(prop)) continue;
+    if (!VALID_CSS_PROP_RX.test(prop)) {
+      onReject?.(rawKey, "invalid CSS property name", rawVal);
+      continue;
+    }
     if (typeof rawVal === "number") {
-      if (!Number.isFinite(rawVal)) continue;
+      if (!Number.isFinite(rawVal)) {
+        onReject?.(prop, "non-finite numeric value", rawVal);
+        continue;
+      }
       if (rawVal === 0 || isUnitlessCssProp(prop)) {
         decls.push(`${prop}: ${rawVal}`);
       } else {
         decls.push(`${prop}: ${rawVal}px`);
       }
     } else if (typeof rawVal === "string") {
-      const trimmed = rawVal.trim();
-      if (trimmed !== "" && isSafeSingleCssValue(trimmed)) {
-        decls.push(`${prop}: ${trimmed}`);
+      const cleaned = stripCssValueComments(rawVal);
+      if (cleaned === null) {
+        onReject?.(prop, "unterminated CSS comment or invalid character", rawVal);
+        continue;
       }
+      if (cleaned === "") continue;
+      if (isSafeSingleCssValue(cleaned)) {
+        decls.push(`${prop}: ${cleaned}`);
+      } else {
+        onReject?.(prop, "unsafe or multi-declaration CSS value", rawVal);
+      }
+    } else {
+      onReject?.(prop, "unsupported inline style value type", rawVal);
     }
   }
   return decls.join("; ");

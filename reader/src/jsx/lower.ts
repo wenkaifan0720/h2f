@@ -405,7 +405,14 @@ class Evaluator {
   readonly cssFiles: string[] = [];
   private readonly cssSeen = new Set<string>();
   readonly warnings: string[] = [];
+  private readonly warnSeen = new Set<string>();
   readonly rootReal: string;
+
+  warn(msg: string): void {
+    if (this.warnSeen.has(msg)) return;
+    this.warnSeen.add(msg);
+    this.warnings.push(msg);
+  }
 
   constructor(siteRoot: string, limits?: JsxLimits) {
     this.rootReal = canonicalRootDir(siteRoot);
@@ -1949,6 +1956,8 @@ class Evaluator {
         const spread = this.evalExpr(attr.argument, env, file);
         if (spread && typeof spread === "object" && !isVNode(spread) && !isPureFn(spread) && !isCallbackSlot(spread) && !isBuiltinFn(spread)) {
           this.copyOwnEntriesBounded(spread as Record<string, unknown>, rawProps, file);
+        } else if (spread !== null && spread !== undefined && spread !== false) {
+          this.warn(`ignored unsupported JSX spread attribute on <${tag.kind === "component" ? tag.name : tag.tag}>`);
         }
       } else if (attr.type === "JSXAttribute") {
         const name =
@@ -2001,7 +2010,13 @@ class Evaluator {
       const componentProps: Record<string, unknown> = Object.create(null);
       for (const k in rawProps) {
         if (!Object.prototype.hasOwnProperty.call(rawProps, k)) continue;
-        if (k === "key" || k === "ref") continue;
+        if (k === "key") continue;
+        if (k === "ref") {
+          if (rawProps[k] !== null && rawProps[k] !== undefined) {
+            this.warn(`ignored unsupported JSX prop "ref" on <${tag.name}>`);
+          }
+          continue;
+        }
         this.budget.step(file);
         this.budget.chargeArray(1, file);
         const v = rawProps[k];
@@ -2098,7 +2113,13 @@ class Evaluator {
     const rawAttrs: [string, unknown][] = [];
     for (const k in rawProps) {
       if (!Object.prototype.hasOwnProperty.call(rawProps, k)) continue;
-      if (k === "key" || k === "ref" || k === "children" || k === "dangerouslySetInnerHTML") continue;
+      if (k === "key" || k === "children" || k === "dangerouslySetInnerHTML") continue;
+      if (k === "ref") {
+        if (rawProps[k] !== null && rawProps[k] !== undefined) {
+          this.warn(`ignored unsupported JSX prop "ref" on <${tag.tag}>`);
+        }
+        continue;
+      }
       this.budget.step(file);
       const v = rawProps[k];
       if (EVENT_PROP_RX.test(k)) {
@@ -2109,11 +2130,20 @@ class Evaluator {
             this.currentComponentCallbacks?.add(cb);
           } else if (v === null || v === undefined || v === false) {
             callbackOnEl = null;
+          } else {
+            this.warn(`dropped non-callable JSX activation handler "${k}" on <${tag.tag}>`);
           }
+        } else if (v !== null && v !== undefined && v !== false) {
+          this.warn(`dropped non-activation JSX event handler "${k}" on <${tag.tag}>`);
         }
         continue;
       }
-      if (/^on[a-z]/i.test(k)) continue;
+      if (/^on[a-z]/i.test(k)) {
+        if (v !== null && v !== undefined && v !== false) {
+          this.warn(`dropped inline event attribute "${k}" on <${tag.tag}>`);
+        }
+        continue;
+      }
       this.budget.chargeArray(1, file);
       rawAttrs.push([k, v]);
     }
@@ -2218,13 +2248,19 @@ class Evaluator {
       }
       if (isVNode(cur)) {
         out.push(cur);
+      } else {
+        this.warn("dropped unsupported non-renderable JSX child value");
       }
     }
     return out;
   }
 }
 
-function finalizeElementAttrs(node: VElement, inSvg: boolean): [string, string | true][] {
+function finalizeElementAttrs(
+  node: VElement,
+  inSvg: boolean,
+  warn?: (msg: string) => void,
+): [string, string | true][] {
   const selfInSvg = inSvg || node.tag.toLowerCase() === "svg";
   const resolved = new Map<string, string | true>();
 
@@ -2235,13 +2271,22 @@ function finalizeElementAttrs(node: VElement, inSvg: boolean): [string, string |
         const trimmed = v.trim();
         if (trimmed) resolved.set("style", trimmed);
       } else if (typeof v === "object" && !isVNode(v) && !isPureFn(v) && !isCallbackSlot(v) && !isBuiltinFn(v)) {
-        const css = styleObjectToCss(v as Record<string, unknown>);
+        const css = styleObjectToCss(v as Record<string, unknown>, (prop, reason) => {
+          warn?.(`dropped inline style "${prop}" on <${node.tag}>: ${reason}`);
+        });
         if (css) resolved.set("style", css);
+      } else if (v !== false) {
+        warn?.(`ignored unsupported inline style prop on <${node.tag}>`);
       }
       continue;
     }
     const htmlAttr = jsxAttrToHtml(k, selfInSvg);
-    if (!htmlAttr || RESERVED_H2F_ATTRS.has(htmlAttr)) continue;
+    if (!htmlAttr || RESERVED_H2F_ATTRS.has(htmlAttr)) {
+      if (k !== "key" && k !== "ref" && k !== "children" && k !== "dangerouslySetInnerHTML") {
+        warn?.(`dropped unsupported or reserved JSX attribute "${k}" on <${node.tag}>`);
+      }
+      continue;
+    }
     if (typeof v === "boolean") {
       if (!selfInSvg && HTML_BOOLEAN_ATTRS.has(htmlAttr)) {
         if (v) resolved.set(htmlAttr, true);
@@ -2255,6 +2300,8 @@ function finalizeElementAttrs(node: VElement, inSvg: boolean): [string, string |
       }
     } else if (typeof v === "string" || typeof v === "number") {
       resolved.set(htmlAttr, String(v));
+    } else {
+      warn?.(`dropped non-primitive JSX attribute "${k}" on <${node.tag}>`);
     }
   }
 
@@ -2321,6 +2368,7 @@ function serializeVNode(
   budget: Budget,
   file: string,
   selectedValues?: Set<string>,
+  warn?: (msg: string) => void,
 ): string {
   const charge = !(isVElement(node) && node.isSynthetic);
   if (charge) budget.chargeNodes(1, file);
@@ -2331,7 +2379,7 @@ function serializeVNode(
   }
   if (node[VNODE] === "fragment") {
     let out = "";
-    for (const c of node.children) out += serializeVNode(c, inSvg, budget, file, selectedValues);
+    for (const c of node.children) out += serializeVNode(c, inSvg, budget, file, selectedValues, warn);
     return out;
   }
   const tagLower = node.tag.toLowerCase();
@@ -2365,7 +2413,7 @@ function serializeVNode(
     }
   }
 
-  let attrs = finalizeElementAttrs(node, selfInSvg);
+  let attrs = finalizeElementAttrs(node, selfInSvg, warn);
   if (!selfInSvg && (tagLower === "textarea" || tagLower === "select")) {
     attrs = attrs.filter(([k]) => k !== "value");
   }
@@ -2418,7 +2466,7 @@ function serializeVNode(
     out += escaped;
   } else {
     for (const c of node.children) {
-      out += serializeVNode(c, childrenInSvg, budget, file, childSelectedValues);
+      out += serializeVNode(c, childrenInSvg, budget, file, childSelectedValues, warn);
     }
   }
   const closeTag = `</${node.tag}>`;
@@ -2489,6 +2537,7 @@ function buildHtmlDocument(
   cssFiles: string[],
   tailwindCss: string,
   budget: Budget,
+  warn?: (msg: string) => void,
 ): string {
   // Derive the entry URL directory using the exact same lexical site-relative
   // base that `Site.pageUrl` uses, so in-root file symlinks AND directory
@@ -2533,14 +2582,14 @@ function buildHtmlDocument(
       nextChildren = [newHead, ...htmlRoot.children];
     }
     const updatedHtml: VElement = { ...htmlRoot, children: nextChildren };
-    return `<!doctype html>\n${serializeVNode(updatedHtml, false, budget, entryFilePath)}\n`;
+    return `<!doctype html>\n${serializeVNode(updatedHtml, false, budget, entryFilePath, undefined, warn)}\n`;
   }
 
   const headHtml = [
     '<meta name="viewport" content="width=device-width, initial-scale=1">',
-    ...headNodes.map((n) => serializeVNode(n, false, budget, entryFilePath)),
+    ...headNodes.map((n) => serializeVNode(n, false, budget, entryFilePath, undefined, warn)),
   ].join("\n");
-  const bodyHtml = nodes.map((n) => serializeVNode(n, false, budget, entryFilePath)).join("\n");
+  const bodyHtml = nodes.map((n) => serializeVNode(n, false, budget, entryFilePath, undefined, warn)).join("\n");
   return `<!doctype html>\n<html>\n<head>\n${headHtml}\n</head>\n<body>\n${bodyHtml}\n</body>\n</html>\n`;
 }
 
@@ -2555,7 +2604,7 @@ function finalizeLowered(
   const classes = new Set<string>();
   for (const n of nodes) collectClasses(n, classes, ev.budget, entryPath);
   const tailwindCss = opts.tailwind === false ? "" : compileTailwindClasses(classes);
-  const html = buildHtmlDocument(nodes, entryPath, siteRoot, ev.rootReal, ev.cssFiles, tailwindCss, ev.budget);
+  const html = buildHtmlDocument(nodes, entryPath, siteRoot, ev.rootReal, ev.cssFiles, tailwindCss, ev.budget, (m) => ev.warn(m));
   return {
     html,
     cssFiles: ev.cssFiles,
